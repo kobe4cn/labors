@@ -186,6 +186,55 @@ describe("i18n 字典", () => {
     }
   });
 
+  // #1168（术语统一 1/5）：Requester 字典的 zh-CN 值不再出现「译成中文」
+  // 栏的英文术语；Dispute、Variation、Call-out Fee、Organization 等保留的
+  // 专有词不匹配。键前缀覆盖 requester.ts 与其他字典里 requester. 开头的键。
+  it("Requester 字典的 zh-CN 值不含 Job / Worker / Requester / Operator / Assignment（#1168）", () => {
+    const scoped = Object.entries(dictionaries["zh-CN"]).filter(([key]) =>
+      key.startsWith("requester."),
+    );
+    expect(scoped.length).toBeGreaterThan(0);
+    for (const [key, message] of scoped) {
+      expect(message, `${key} 仍含英文术语`).not.toMatch(
+        /Job|Worker|Requester|Operator|Assignment/,
+      );
+    }
+  });
+
+  // #1168：上一条只挡英文残留，这里钉住 render 测试没断言到的译名（错成
+  // 别的中文也会红），以及 Requester / Operator / Worker 三侧共用的徽章
+  // common.status.disputed。
+  it("Requester 字典与 Dispute 徽章的 zh-CN 译名（#1168）", () => {
+    const expected: [MessageKey, string][] = [
+      ["requester.shell.navLabel", "发单方主导航"],
+      ["requester.shell.mobileNavLabel", "发单方手机导航"],
+      ["requester.postJob.review.autoAcceptPrefix", "工人提交完工凭证后，"],
+      ["requester.jobDetail.acceptance.payPrefix", "将向工人支付 "],
+      [
+        "requester.jobDetail.cancelJob.afterGrabBody",
+        "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
+      ],
+      [
+        "requester.jobDetail.cancelJob.stale",
+        "打开页面后工人的状态有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      ],
+      ["requester.jobDetail.dispute.resolved.payWorker", "全额付给工人。"],
+      [
+        "requester.jobDetail.dispute.escalateConflict",
+        "这一单已无法在这里交运营终裁，刷新后查看最新状态。",
+      ],
+      ["requester.jobDetail.workerMark.title", "这位工人"],
+      [
+        "requester.jobDetail.workerMark.conflict",
+        "这位工人已无法在这里标记，刷新后查看最新状态。",
+      ],
+      ["common.status.disputed", "Dispute 中"],
+    ];
+    for (const [key, value] of expected) {
+      expect(t("zh-CN", key), key).toBe(value);
+    }
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });

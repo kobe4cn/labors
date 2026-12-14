@@ -707,8 +707,8 @@ test.describe.serial("主链路", () => {
     );
 
     // zh-CN：发布页「发布工单」高亮（看完切回 en，不把语言偏好漏给后面）。
-    // 导航的 aria-label 也随语言变（「Requester 主导航」），这段用 header nav
-    // 定位，不按可访问名找。
+    // 导航的 aria-label 也随语言变（#1168 起是「发单方主导航」），这段用
+    // header nav 定位，不按可访问名找。
     await switchLang(page, "zh-CN", "/requester/jobs/new");
     await expect(
       page.locator("header nav").getByRole("link", { name: "发布工单" }),
@@ -1915,11 +1915,12 @@ test.describe.serial("主链路", () => {
     await expect(grabButton).toBeEnabled();
   });
 
-  test("worker-2 抢时间窗重叠的单：按钮上方出现拦截原因，按钮仍可点（#483）", async () => {
+  test("worker-2 抢时间窗重叠的单：打开详情就显示拦截原因，按钮禁用（#483，#746）", async () => {
     // worker-2 已 Grab 的单（夹具代抢）与这张单的 Time Window 完全重叠
-    //（#479）：点 Grab 被 action 以 409 + grabRejected 拦下，原位显示
-    // role=alert 的原因提示；Job 仍是 open，按钮保持可点（不是 Already
-    // grabbed）。并发上限的提示走路由测试（e2e 的 newcomer 上限已放宽）。
+    //（#479）：#746 起 loader 事先评估，打开详情就显示 role=alert 的
+    // 原因提示，按钮禁用（不再渲染可提交的 form）；Job 仍是 open，
+    // 不是 Already grabbed。并发上限的提示走路由测试（e2e 的 newcomer
+    // 上限已放宽）。
     const page = worker2Page!;
     const held = await publishE2eJob("requester-1", "E2E overlap held job");
     await grab("worker-2", held.id);
@@ -1931,30 +1932,29 @@ test.describe.serial("主链路", () => {
 
     await page.goto(`/worker/jobs/${overlap.id}`);
     const grabButton = page.getByRole("button", { name: "Grab this job" });
-    await expect(grabButton).toBeVisible();
-    await grabButton.click();
-
     const alert = page.getByRole("alert");
     await expect(alert).toContainText(
       "You already have a job that overlaps this time window.",
     );
-    await expect(grabButton).toBeEnabled();
+    await expect(grabButton).toBeDisabled();
     await expect(
       page.getByRole("button", { name: "Already grabbed" }),
     ).toHaveCount(0);
-    // 拦下不等于被抢走：刷新后这张单仍可抢（不是 taken）。
+    // 拦下不等于被抢走：刷新后这张单仍 open（提示与禁用态原样）。
     await page.reload();
-    await expect(
-      page.getByRole("button", { name: "Grab this job" }),
-    ).toBeVisible();
+    await expect(alert).toContainText(
+      "You already have a job that overlaps this time window.",
+    );
+    await expect(grabButton).toBeDisabled();
   });
 
-  // #501：Job 要求 Credential 而 Worker 没有——Grab 前详情页就列出所
-  // 需项，点 Grab 被 409 + credentialMissing 拦下，alert 逐项给名称并附
-  // 去 /worker/credentials 申请的链接。worker-2 整场没有 Credential，
-  // 正好当「缺」的一方；「持有有效 Credential 后抢单成功」造已核验
-  // Credential 要写库夹具，走路由测试（worker.jobs.$jobId.test.ts）。
-  test("worker-2 缺所需 Credential 抢单被拒：alert 列名称并给申请链接（#501）", async () => {
+  // #501：Job 要求 Credential 而 Worker 没有——详情页列出所需项，
+  // #746 起原因事先评估：打开详情就显示 role=alert 的拦截提示（不再
+  // 需要点 Grab 才暴露 409），alert 逐项给名称并附去 /worker/credentials
+  // 申请的链接，按钮禁用。worker-2 整场没有 Credential，正好当「缺」的
+  // 一方；「持有有效 Credential 后抢单成功」造已核验 Credential 要写库
+  // 夹具，走路由测试（worker.jobs.$jobId.test.ts）。
+  test("worker-2 缺所需 Credential：详情页事先显示拦截原因，按钮禁用（#501，#746）", async () => {
     const page = worker2Page!;
     const job = await publishE2eJob(
       "requester-1",
@@ -1964,12 +1964,21 @@ test.describe.serial("主链路", () => {
     );
 
     await page.goto(`/worker/jobs/${job.id}`);
+    const requiredHeading = page.getByRole("heading", {
+      name: "Required credentials",
+      exact: true,
+    });
+    await expect(requiredHeading).toBeVisible();
+    // #746 起 alert 一打开就在、也列 Credential 名称，这里只在
+    // Required credentials 区块里找，避免同名文本命中两处。
     await expect(
-      page.getByRole("heading", { name: "Required credentials", exact: true }),
+      page
+        .locator("section")
+        .filter({ has: requiredHeading })
+        .getByText("Licensed Electrician"),
     ).toBeVisible();
-    await expect(page.getByText("Licensed Electrician")).toBeVisible();
 
-    await page.getByRole("button", { name: "Grab this job" }).click();
+    // 打开详情就看到原因（loader 事先评估），不用点按钮。
     const alert = page.getByRole("alert");
     await expect(alert).toContainText(
       "You don't have the credentials this job requires:",
@@ -1979,12 +1988,15 @@ test.describe.serial("主链路", () => {
       name: "Apply for credentials",
     });
     await expect(applyLink).toHaveAttribute("href", "/worker/credentials");
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeDisabled();
 
-    // 拦下不是被抢走：刷新后这张单仍可抢（不是 taken）。
+    // 拦下不是被抢走：刷新后这张单仍 open（提示与禁用态原样）。
     await page.reload();
     await expect(
       page.getByRole("button", { name: "Grab this job" }),
-    ).toBeVisible();
+    ).toBeDisabled();
     // #718：worker-2 缺 electrician，这张单不再出现在 /worker/jobs 可抢
     // 列表（服务端按 Credential 过滤；详情页直开仍可见，上面已验证）。
     await page.goto("/worker/jobs");
@@ -3972,6 +3984,26 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #1168（票面 Browser check）：同一张 disputed 单切 zh-CN 后，裁决卡
+  // 是「Dispute 裁决 / 等待运营裁决」，状态徽章「Dispute 中」，整页不出现
+  // 英文 Worker / Operator（断言完切回 en，不把语言偏好漏给后面）。
+  test("Dispute 详情页（zh-CN）：Dispute 裁决、等待运营裁决、徽章 Dispute 中（#1168）", async () => {
+    const page = requesterPage!;
+    await switchLang(page, "zh-CN", `/requester/jobs/${disputeJobId}`);
+
+    await expect(
+      page.getByRole("heading", { name: "Dispute 裁决" }),
+    ).toBeVisible();
+    await expect(page.getByText("等待运营裁决")).toBeVisible();
+    await expect(page.getByText("Dispute 中")).toBeVisible();
+    const body = await page.locator("body").innerText();
+    expect(body).not.toContain("Operator");
+    expect(body).not.toContain("Worker");
+    expect(body).not.toContain("Requester");
+
+    await switchLang(page, "en", `/requester/jobs/${disputeJobId}`);
+  });
+
   // #824（票面 Browser check 2）：Operator 下 Rework、Worker 重交证据后，
   // 详情页只剩「确认」和「交 Operator 终裁」两个操作；点终裁后显示
   // 等待 Operator 裁决，两个按钮都消失。
@@ -5092,42 +5124,6 @@ test.describe.serial("主链路", () => {
     await expect(goingRow).toBeVisible();
   });
 
-  // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
-  // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
-  // 都在此前完成），新发的单也不进前面用例的列表与统计断言。worker-2
-  // 此前没有放弃记录（worker-1 只在 #631 放弃过一次），连造三次「抢了
-  // 就放弃」（时间窗在明天，light 档）即触发 7 天内 3 次的暂停；再发第
-  // 4 张，点 Grab 被 409 + suspended 拦下，原位显示 role=alert 的原因提
-  // 示，Job 仍 open、按钮保持可点（写法同 #483 的 timeWindowOverlap）。
-  test("worker-2 Reliability 暂停：三次放弃后抢单被拒，alert 显示原因（#898）", async () => {
-    for (let i = 1; i <= 3; i++) {
-      const job = await publishE2eJob("requester-1", `E2E abandon job ${i}`);
-      const assignment = await grab("worker-2", job.id);
-      await abandon("worker-2", assignment.id);
-    }
-
-    const blocked = await publishE2eJob("requester-1", "E2E blocked grab job");
-    const page = worker2Page!;
-    await page.goto(`/worker/jobs/${blocked.id}`);
-    const grabButton = page.getByRole("button", { name: "Grab this job" });
-    await expect(grabButton).toBeVisible();
-    await grabButton.click();
-
-    const alert = page.getByRole("alert");
-    await expect(alert).toContainText(
-      "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
-    );
-    await expect(grabButton).toBeEnabled();
-    await expect(
-      page.getByRole("button", { name: "Already grabbed" }),
-    ).toHaveCount(0);
-    // 拦下不等于被抢走：刷新后这张单仍可抢（不是 taken）。
-    await page.reload();
-    await expect(
-      page.getByRole("button", { name: "Grab this job" }),
-    ).toBeVisible();
-  });
-
   // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页（#910 起可从
   // 底栏「Earnings」进入，仍按 URL 直开验证页面本身）。跑到这里主链路
   // 的钱况：worker-1 第一张 Job 已验收
@@ -5136,9 +5132,9 @@ test.describe.serial("主链路", () => {
   // 进行中、dispute 与 dispute photo（#658）两张 disputed、variation 一张
   // checkedIn 且加价 5000、reject UI 一张 rejected（#1094，rejected 仍占锁定
   // 中），锁定中 = 12000×8 + 17000 = 113000；worker-2 是 overlap held（grabbed）
-  // 与中文 Job（evidenceSubmitted）两张锁定中，另有三张放弃的单
-  //（withdrawn，不计入），加上 #839 的 operator list going job（checkedIn）
-  // 一共三张，锁定中 = 36000。
+  // 与中文 Job（evidenceSubmitted）两张锁定中（#898 的三张放弃单排在
+  // 后面，此时还没有；放弃后是 withdrawn，本来也不计入），加上 #839 的
+  // operator list going job（checkedIn）一共三张，锁定中 = 36000。
   test("Worker 收入页：四个数与本人 Payout 记录，别人的金额不出现（#686 拆 1/3）", async () => {
     const page = workerPage!;
     await page.goto("/worker/earnings");
@@ -5253,7 +5249,9 @@ test.describe.serial("主链路", () => {
       await expect(card).toContainText(/Opens in (9|10) min/);
 
       // 详情页：同一条提示，Grab 按钮禁用（409 openPhase 的兜底由
-      // 路由测试覆盖，e2e 不点禁用的按钮）。
+      // 路由测试覆盖，e2e 不点禁用的按钮）。worker-2 此时没有别的不能
+      // Grab 的原因（#898 的暂停用例排在本用例之后），#746 的事先评估
+      // 只剩 openPhase，详情页显示「X 分钟后开放」。
       await page.goto(`/worker/jobs/${job.id}`);
       const grabButton = page.getByRole("button", { name: "Grab this job" });
       const opensHint = page.getByText(/Opens in \d+ min/);
@@ -5290,6 +5288,68 @@ test.describe.serial("主链路", () => {
     } finally {
       await repo.saveTierRules(originalRules);
     }
+  });
+
+  // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
+  // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
+  // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在
+  // #1049/#744 之后，那条要 worker-2 除开放阶段外没有别的原因（#746
+  // 只显示一个原因，暂停会盖住「X 分钟后开放」）。worker-2
+  // 此前没有放弃记录（worker-1 只在 #631 放弃过一次），连造三次「抢了
+  // 就放弃」（时间窗在明天，light 档）即触发 7 天内 3 次的暂停；再发第
+  // 4 张，#746 起打开详情就显示 role=alert 的暂停提示（loader 事先评估，
+  // 不用点按钮），Job 仍 open、按钮禁用（写法同 #483 的 timeWindowOverlap）。
+  test("worker-2 Reliability 暂停：三次放弃后详情页事先显示原因，按钮禁用（#898，#746）", async () => {
+    for (let i = 1; i <= 3; i++) {
+      const job = await publishE2eJob("requester-1", `E2E abandon job ${i}`);
+      const assignment = await grab("worker-2", job.id);
+      await abandon("worker-2", assignment.id);
+    }
+
+    const blocked = await publishE2eJob("requester-1", "E2E blocked grab job");
+    const page = worker2Page!;
+    await page.goto(`/worker/jobs/${blocked.id}`);
+    const grabButton = page.getByRole("button", { name: "Grab this job" });
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText(
+      "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
+    );
+    await expect(grabButton).toBeDisabled();
+    await expect(
+      page.getByRole("button", { name: "Already grabbed" }),
+    ).toHaveCount(0);
+    // 拦下不等于被抢走：刷新后这张单仍 open（提示与禁用态原样）。
+    await page.reload();
+    await expect(alert).toContainText(
+      "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
+    );
+    await expect(grabButton).toBeDisabled();
+
+    // #746 票面 Browser check：同时缺 Credential 又在暂停期——worker-2
+    // 整场没有 Credential（#501 同款），再发一张要求 electrician 的单。
+    // 多个原因只显示一个（Credential > Reliability）：唯一一条 alert 是
+    // 缺 Credential 的文案并列出名称，不出现暂停文案，按钮禁用。
+    const credentialJob = await publishE2eJob(
+      "requester-1",
+      "E2E credential and suspended job",
+      undefined,
+      ["electrician"],
+    );
+    await page.goto(`/worker/jobs/${credentialJob.id}`);
+    const credentialAlert = page.getByRole("alert");
+    await expect(credentialAlert).toHaveCount(1);
+    await expect(credentialAlert).toContainText(
+      "You don't have the credentials this job requires:",
+    );
+    await expect(credentialAlert).toContainText("Licensed Electrician");
+    await expect(
+      page.getByText("You've abandoned jobs too many times recently", {
+        exact: false,
+      }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeDisabled();
   });
 
   // Warranty 7c/8（#1048）：Recovery 扣分进「我的」页的 Reliability 卡片，

@@ -817,6 +817,112 @@ describe("/worker/jobs/:jobId loader：开放阶段（#744）", () => {
   });
 });
 
+// #746：loader 事先评估不能 Grab 的原因。Reliability 暂停 + 缺
+// Credential 同时成立时只下发优先级最高的 credentialMissing（AC1：
+// 多个原因只显示一个）；直接 POST 返回 409 且同码（AC3：事先评估与
+// grab 判定一致）。造 suspended 的写法照下面 #898 的 action 用例
+//（grab + abandon 三次，slot 错开 3 小时）。
+describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746）", () => {
+  /** 造一个暂停中的 worker-1 和一张要求 electrician 的 open Job：
+   * 三次 Grab 后 Abandon 触发 Reliability 暂停（light），目标单在
+   * slot 3（与前三个时间窗不重叠）。 */
+  async function seedSuspendedWorkerAndTargetJob(): Promise<Job> {
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    for (let slot = 0; slot < 3; slot += 1) {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+      });
+      const assignment = await marketplace.grab("worker-1", job.id);
+      await marketplace.abandon("worker-1", assignment.id);
+    }
+    const target = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 3,
+    });
+    await workerRouteState.repo!.updateJob({
+      ...target,
+      requiredCredentials: ["electrician"],
+    });
+    return target;
+  }
+
+  it("suspended 且缺 Credential（AC1 + AC3）：loader 只下发 credentialMissing 和 missing，不出现 suspended；直接 POST 409 同码，Job 仍 open、无 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const target = await seedSuspendedWorkerAndTargetJob();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // loader：页面请求与 .data 请求同价（#483 起的口径）。
+    for (const url of [
+      `http://x/worker/jobs/${target.id}`,
+      `http://x/worker/jobs/${target.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: target.id },
+        context: {},
+      } as Route.LoaderArgs)) as Record<string, unknown>;
+      expect(result.grabBlocker).toBe("credentialMissing");
+      expect(result.missing).toEqual(["electrician"]);
+      // 只显示一个原因：suspended 同时成立，但不下发（AC1 的优先级
+      // credentialMissing > suspended）。
+      expect(JSON.stringify(result)).not.toContain("suspended");
+    }
+
+    // 直接 POST（AC3）：同一个 Worker 点 Grab 也被拒，码与页面显示的
+    // 一致，且带同一份 missing。
+    for (const args of [
+      actionArgs(target.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(target.id, cookie, GRAB_FORM),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string; missing: string[] };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("credentialMissing");
+      expect(result.data.missing).toEqual(["electrician"]);
+    }
+    // 拒绝不留副作用：目标单仍 open、没有针对它的 Assignment。
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === target.id)?.status).toBe("open");
+    expect(
+      (await workerRouteState.repo!.listAssignments()).filter(
+        (a) => a.jobId === target.id,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("可抢、没有任何原因：grabBlocker 与 missing 都是 null（页面渲染可点的抢单按钮）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+    expect(result.grabBlocker).toBe(null);
+    expect(result.missing).toBe(null);
+  });
+
+  it("已被抢走（非 open）：grabBlocker 是 null（没有「不能 Grab 的原因」可显示）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await getServerMarketplace().grab("worker-2", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+    expect(result.taken).toBe(true);
+    expect(result.grabBlocker).toBe(null);
+    expect(result.missing).toBe(null);
+  });
+});
+
 describe("/worker/jobs/:jobId loader：内容翻译（#807）", () => {
   /** 中文原文的 open 单（阅读者 worker-1 没设 lang、默认 en）。 */
   async function seedChineseJob() {

@@ -225,13 +225,18 @@ class ProdServer {
           // CI 用 fake、不依赖外部网络」）。空串按「没配」处理，补全返回 unavailable。
           ADDRESSFINDER_KEY: "",
           ADDRESSFINDER_SECRET: "",
-          // Stripe 密钥配假值（#1010 验收）：不能留 undefined——marketplace.server
-          // 的 readStripeEnv 在缺键时会读本地 .env；配了假值生产发布页才走
-          // 收款分支（不再 503）。假密钥只会被 [8/9] / [9/9] 的 400 用例
+          // Stripe 密钥配假值（#1010、#1179 验收）：不能留 undefined——
+          // marketplace.server 的 readStripeEnv 在缺键时会读本地 .env；
+          // 配了假值（sk_test_/pk_test_ 测试密钥）生产发布要能走收款分支，
+          // 必须同时给 STRIPE_ALLOW_TEST_KEYS=true 显式放行测试密钥并配
+          // STRIPE_WEBHOOK_SECRET，否则 #1179 起发布会 503，[8/9] / [9/9]
+          // 期望 400 的用例全挂。假密钥只会被 [8/9] / [9/9] 的 400 用例
           // 碰到，两条分别在 Core 的 Category 校验和表单层的字符校验就被
           // 拒，不会真连 Stripe。
           STRIPE_SECRET_KEY: "sk_test_smoke_fake",
           STRIPE_PUBLISHABLE_KEY: "pk_test_smoke_fake",
+          STRIPE_ALLOW_TEST_KEYS: "true",
+          STRIPE_WEBHOOK_SECRET: "whsec_smoke_fake",
           ...envOverrides,
         },
         stdio: ["ignore", "pipe", "pipe"],
@@ -529,7 +534,9 @@ async function checkAddressLeak(port: number): Promise<void> {
     });
 
     // 生产构建下页面发码会真连 AWS（假凭据被拒）打出错误；发布页 action
-    // #1010 起配了 Stripe 密钥不再 503、但会真连 Stripe（假密钥被拒），
+    // #1010 起配了 Stripe 密钥不再 503、但会真连 Stripe（假密钥被拒）——
+    // #1179 起 spawnServer 还要配 STRIPE_ALLOW_TEST_KEYS=true 和回调密钥，
+    // 测试密钥才放得行、发布才不会 503。
     // 所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）；
     // #693：withInstantPayment 在 Fake 网关下模拟支付 webhook。
     const marketplace = withInstantPayment(
@@ -913,7 +920,8 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
 
 /**
  * 发布页收款分支的 400 用例（#1010 验收 3，#520 从 #169 转来）：生产服务
- * 配了假的 Stripe 密钥（spawnServer，收款可用、发布不再 503），以
+ * 配了假的 Stripe 测试密钥并用 STRIPE_ALLOW_TEST_KEYS=true 显式放行、配了
+ * 回调密钥（spawnServer，收款可用、发布不再 503，#1179），以
  * requester 会话 POST 发布页（intent=publish、不存在的 categoryId），
  * 断言 400（不是 503 / 500）、错误落在 categoryId 字段、库里不新增
  * Job。Category 校验先于 saveJobAwaitingPayment 和 createPaymentIntent

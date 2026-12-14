@@ -281,7 +281,7 @@ export async function autoRejectVariationDue(
 }
 
 export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCommands {
-  const { clock, repo, photos, payments } = ctx;
+  const { clock, repo, photos, payments, notifier } = ctx;
 
   return {
     async accept(requesterId, assignmentId) {
@@ -341,6 +341,23 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         throw new Error(
           `assignment ${assignmentId} is no longer evidenceSubmitted`,
         );
+      }
+      // 打回通知只发给落库成功的那次并发请求（条件更新失败在前面就抛
+      // 409 / undefined），收件人与 disputed 都取 next：下一状态按重读
+      // 的 latest 算，ABA 里 current 的 rejections 是 0 条但结果是
+      // disputed。事件不带打回原因（#27 的红线）。
+      // 通知写入失败不影响打回结果（同 jobAccepted，#468）：只记一条
+      // 日志，kind 与 id，不打错误文本。
+      try {
+        await notifier.publish(next.workerId, {
+          kind: "evidenceRejected",
+          jobId: next.jobId,
+          assignmentId: next.id,
+          disputed: next.status === "disputed",
+        });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(`notification evidenceRejected ${next.id}: ${errorName}`);
       }
       // 打回不碰账本：钱只在 Acceptance 时从 SECURED 转 PAYABLE（ADR 0004）
       return next;

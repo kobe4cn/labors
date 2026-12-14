@@ -48,8 +48,9 @@ import {
 } from "../core/marketplace";
 import type { PublishJobRejectedField } from "../core/marketplace/jobs";
 import {
+  checkPaymentCollectionForPublish,
   getServerMarketplace,
-  isPaymentCollectionAvailable,
+  paymentCollectionStatus,
 } from "../core/marketplace.server";
 import type { ServiceFeeRate } from "../core/ports";
 import type { AddressSuggestion } from "../core/ports/address-lookup";
@@ -187,9 +188,14 @@ export async function loader({ request }: Route.LoaderArgs) {
   const { getServerAddressLookup, unavailableAddressLookup } = await import(
     "../address/address-lookup.server"
   );
+  // #1181：一次拿全开关状态——testPaymentMode 决定「测试支付」提示
+  // 显示与否（dev 恒为测试模式；生产 live 密钥不是），只下发布尔值，
+  // 不把密钥前缀等任何密钥信息带给浏览器。
+  const collection = paymentCollectionStatus();
   return {
     lang,
-    paymentsAvailable: isPaymentCollectionAvailable(),
+    paymentsAvailable: collection.available,
+    testPaymentMode: collection.testMode,
     addressAutocomplete: getServerAddressLookup() !== unavailableAddressLookup,
     prefill,
     defaults: { date: nzTomorrow(now), start: "09:00", end: "11:00" },
@@ -214,11 +220,14 @@ export async function action({ request }: Route.ActionArgs) {
   // 确认步骤）、edit（返回修改价格）以及字段缺失 / 被篡改的 intent 都走
   // 不扣款的路径——恶意或过期的表单最多拿到确认视图，不会动钱。
   const wantsPublish = form.get("intent") === "publish";
-  // #1010：生产配齐两个 Stripe 密钥才开收款（isPaymentCollectionAvailable），
-  // 没配时 publish 给明确的 503，不碰库也不扣款（网关是不可用桩，放行
-  // 会变无提示的 500）。review / edit 不动钱，不受收款开关影响（确认
-  // 步骤的付款按钮由组件按 paymentsAvailable 隐藏）。
-  if (wantsPublish && !isPaymentCollectionAvailable()) {
+  // #1010：生产收款配置合格才开收款；#1179 起 publish 用
+  // checkPaymentCollectionForPublish——不合格给明确的 503，不碰库也不
+  // 扣款（网关是不可用桩，放行会变无提示的 500），测试密钥、模式不一致
+  // 等配错的情况还会发一次运营告警（不能在 loader 里发）。判断在
+  // parsePublishForm 和写库之前，失败路径不留副作用。review / edit 不动
+  // 钱，不受收款开关影响（确认步骤的付款按钮由组件按 paymentsAvailable
+  // 隐藏）。
+  if (wantsPublish && !checkPaymentCollectionForPublish()) {
     return data({ paymentsUnavailable: true }, { status: 503 });
   }
   const parsed = parsePublishForm(form);
@@ -379,6 +388,7 @@ export default function RequesterNewJobPage() {
     openPhaseConfig,
     now,
     paymentsAvailable,
+    testPaymentMode,
     addressAutocomplete,
     categories,
     credentialTypes,
@@ -733,6 +743,7 @@ export default function RequesterNewJobPage() {
         <ReviewStep
           lang={lang}
           paymentsAvailable={paymentsAvailable}
+          testPaymentMode={testPaymentMode}
           openPhaseConfig={openPhaseConfig}
           now={now}
           review={review}
@@ -1242,24 +1253,26 @@ export default function RequesterNewJobPage() {
             config={openPhaseConfig}
             now={now}
           />
+          {/* #1181：「测试支付」提示只在测试模式显示（dev，或生产 +
+              放行开关的测试密钥）；生产 live 密钥是真实扣款，不提示。 */}
+          {paymentsAvailable && testPaymentMode && (
+            <Alert
+              tone="warning"
+              title={t(lang, "requester.postJob.testPayment.title")}
+            >
+              {t(lang, "requester.postJob.testPayment.body")}
+            </Alert>
+          )}
           {paymentsAvailable ? (
-            <>
-              <Alert
-                tone="warning"
-                title={t(lang, "requester.postJob.testPayment.title")}
-              >
-                {t(lang, "requester.postJob.testPayment.body")}
-              </Alert>
-              <Button
-                type="submit"
-                name="intent"
-                value="review"
-                loading={submitting}
-                loadingLabel={t(lang, "common.ui.loading")}
-              >
-                {t(lang, "requester.postJob.submit")}
-              </Button>
-            </>
+            <Button
+              type="submit"
+              name="intent"
+              value="review"
+              loading={submitting}
+              loadingLabel={t(lang, "common.ui.loading")}
+            >
+              {t(lang, "requester.postJob.submit")}
+            </Button>
           ) : (
             // 真实网关接入前生产环境没有支付入口（打回 3）：不渲染测试支付
             // 提示与付款按钮，说明在线支付尚未开放。
@@ -1340,6 +1353,7 @@ function ReviewRow({ label, value }: { label: string; value: string }) {
 function ReviewStep({
   lang,
   paymentsAvailable,
+  testPaymentMode,
   openPhaseConfig,
   now,
   review,
@@ -1352,6 +1366,8 @@ function ReviewStep({
 }: {
   lang: Lang;
   paymentsAvailable: boolean;
+  /** 「测试支付」提示只在测试模式显示（#1181，语义同表单页）。 */
+  testPaymentMode: boolean;
   /** 预计公开时间用（#736）：与表单右栏同一份配置与发布时刻。 */
   openPhaseConfig: OpenPhaseConfig;
   now: string;
@@ -1503,14 +1519,18 @@ function ReviewStep({
           {t(lang, "requester.postJob.review.outOfAreaBody")}
         </Alert>
       )}
+      {/* #1181：「测试支付」提示只在测试模式显示，生产 live 密钥不提示；
+          付款 / 返回按钮的可用性与提示无关，仍按 paymentsAvailable 走。 */}
+      {paymentsAvailable && testPaymentMode && (
+        <Alert
+          tone="warning"
+          title={t(lang, "requester.postJob.testPayment.title")}
+        >
+          {t(lang, "requester.postJob.testPayment.body")}
+        </Alert>
+      )}
       {paymentsAvailable ? (
         <>
-          <Alert
-            tone="warning"
-            title={t(lang, "requester.postJob.testPayment.title")}
-          >
-            {t(lang, "requester.postJob.testPayment.body")}
-          </Alert>
           <div className="flex flex-col gap-3 sm:flex-row">
             <Button
               type="submit"
