@@ -930,6 +930,39 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     expect(detach).not.toHaveBeenCalled();
   });
 
+  it("status 不是 succeeded 时即使已挂付款方式也拒（真实 Stripe 的 processing / requires_action 可能带 payment_method）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const customerId = await repo.getOrganizationStripeCustomerId(
+      organization.id,
+    );
+    expect(customerId).toBeDefined();
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+
+    for (const status of ["processing", "requires_action"] as const) {
+      vi.spyOn(gateway, "getSetupIntent").mockResolvedValueOnce({
+        id: "seti_fake_processing",
+        clientSecret: "seti_fake_processing_secret",
+        customerId: customerId!,
+        status,
+        paymentMethodId: "pm_x",
+      });
+      await expect(
+        orgs.confirmPaymentMethodSetup(
+          owner,
+          organization.id,
+          "seti_fake_processing",
+        ),
+      ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+    }
+
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({ customerId, paymentMethodId: first.paymentMethodId });
+    expect(detach).toHaveBeenCalledTimes(0);
+  });
+
   it("Member、非成员、不存在的 org（含没有 Customer 的）抛 OrganizationAdminRequiredError，getSetupIntent / detach 都零调用", async () => {
     const { owner, organization } = await ownerWithOrg();
     const member = await requester(4);
