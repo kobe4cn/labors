@@ -884,6 +884,90 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
     expect(mod.checkPaymentCollectionForPublish()).toBe(true);
     expect(alert).not.toHaveBeenCalled();
   });
+
+  // #1180：新防护只管生产——dev 配错（测试密钥没放行、模式不一致、缺
+  // 回调密钥、未知前缀）也不影响收款开关与告警。开发语义由 isProduction
+  // 分支决定，任何组合都恒可用；去掉任一分支本组用例变红。
+  it.each([
+    {
+      label: "测试密钥、没放行",
+      env: { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PUBLISHABLE_KEY: "pk_test_fake" },
+    },
+    {
+      label: "测试密钥、放行了（预发布同款配置）",
+      env: {
+        STRIPE_SECRET_KEY: "sk_test_fake",
+        STRIPE_PUBLISHABLE_KEY: "pk_test_fake",
+        STRIPE_ALLOW_TEST_KEYS: "true",
+      },
+    },
+    {
+      label: "模式不一致（sk_live + pk_test）",
+      env: { STRIPE_SECRET_KEY: "sk_live_fake", STRIPE_PUBLISHABLE_KEY: "pk_test_fake" },
+    },
+    {
+      // 放行的测试密钥 + 缺回调密钥：与「没放行」那组区分开，坏因不同。
+      label: "放行测试密钥但缺回调密钥",
+      env: {
+        STRIPE_SECRET_KEY: "sk_test_fake",
+        STRIPE_PUBLISHABLE_KEY: "pk_test_fake",
+        STRIPE_ALLOW_TEST_KEYS: "true",
+      },
+    },
+    {
+      label: "未知前缀",
+      env: { STRIPE_SECRET_KEY: "sk_hello_world", STRIPE_PUBLISHABLE_KEY: "pk_live_fake" },
+    },
+  ])("dev + $label：收款可用、发布检查 true、不发告警", async ({ env }) => {
+    const mod = await import("./marketplace.server");
+    for (const [name, value] of Object.entries(env)) {
+      vi.stubEnv(name, value);
+    }
+    const alert = spyOpsAlert();
+
+    expect(mod.isPaymentCollectionAvailable()).toBe(true);
+    expect(mod.checkPaymentCollectionForPublish()).toBe(true);
+    expect(mod.paymentCollectionStatus()).toEqual({
+      available: true,
+      testMode: true,
+    });
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("dev + 配错（测试密钥没放行、缺回调密钥）：仍用 Fake 网关并即时确认付款——发布后 Job 直接 open，不建 Stripe 网关", async () => {
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    // resetModules 后 ./fakes 会重新求值：FakePaymentGateway 要从同一份
+    // 模块注册表里取，instanceof 才有意义。
+    const { FakePaymentGateway } = await import("./fakes");
+    const { getServerMarketplace, getServerPaymentGateway } =
+      await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 15000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date(Date.now() + 24 * 3600 * 1000),
+        end: new Date(Date.now() + 26 * 3600 * 1000),
+      },
+    });
+
+    expect(getServerPaymentGateway()).toBeInstanceOf(FakePaymentGateway);
+    expect(state.instantWraps).toHaveLength(1);
+    expect(job.status).toBe("open");
+    expect(state.stripeKeys).toEqual([]);
+    expect(alert).not.toHaveBeenCalled();
+  });
 });
 
 describe("paymentCollectionStatus（#1179：开关的完整状态，给 #1118 提示票）", () => {
