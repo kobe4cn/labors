@@ -5160,10 +5160,12 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(2);
     const cards = page.locator("div.grid > div");
     // disputed 的单仍在锁定中（含 #658 带照片发起 Dispute 的那张
-    // NZ$120.00）；欠款已被 #376 的 Payout 扣清：没有「未结 Recovery」这一项。
+    // NZ$120.00；#1182 组织工单照片用例那张 evidenceSubmitted 的
+    // NZ$120.00 也算在内）；欠款已被 #376 的 Payout 扣清：没有「未结
+    // Recovery」这一项。
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("Locked in assignments");
-    await expect(cards.nth(0)).toContainText("NZ$1,130.00");
+    await expect(cards.nth(0)).toContainText("NZ$1,250.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
     await expect(cards.nth(2)).toContainText("Total paid out");
@@ -5191,7 +5193,7 @@ test.describe.serial("主链路", () => {
     await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");
     await expect(worker2Cards.nth(1)).toContainText("NZ$0.00");
     await expect(worker2Cards.nth(2)).toContainText("NZ$0.00");
-    await expect(worker2.getByText("NZ$1,130.00")).toHaveCount(0);
+    await expect(worker2.getByText("NZ$1,250.00")).toHaveCount(0);
     await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
     await expect(worker2.getByText("No payouts yet.")).toBeVisible();
