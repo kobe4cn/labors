@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "./fakes";
 import {
@@ -9,6 +9,7 @@ import {
   OrganizationAdminRequiredError,
   OrganizationMemberNotFoundError,
   OrganizationValidationError,
+  PaymentMethodSetupRejectedError,
   PhoneNotRegisteredError,
   RequesterRoleRequiredError,
 } from "./organization";
@@ -763,6 +764,258 @@ describe("startPaymentMethodSetup / getPaymentMethodSummary（#1242，ADR 0010�
     const summary = await orgs.getPaymentMethodSummary(owner, organization.id);
     expect(summary).toEqual({ type: "nz_bank_account", last4: "0000" });
     expect("brand" in summary!).toBe(false);
+  });
+});
+
+describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）", () => {
+  /**
+   * 发起并完成一个 SetupIntent（模拟客户端在网关侧完成授权）：start →
+   * completeSetupIntent（默认 visa 4242），返回 SetupIntent id 与挂上的
+   * 付款方式 id。
+   */
+  async function completedSetup(
+    actor: User,
+    orgId: string,
+    paymentMethod?: Parameters<FakePaymentGateway["completeSetupIntent"]>[1],
+  ) {
+    await orgs.startPaymentMethodSetup(actor, orgId);
+    const intentId = [...gateway.setupIntents.keys()].at(-1)!;
+    await gateway.completeSetupIntent(intentId, paymentMethod);
+    return {
+      intentId,
+      paymentMethodId: gateway.setupIntents.get(intentId)!.paymentMethodId!,
+    };
+  }
+
+  /** 建第二个管理员（core 的 addMember 只加普通 Member，只能经仓库建）。 */
+  async function addCoAdmin(organizationId: string) {
+    const coAdmin = await requester(2);
+    await repo.addOrganizationMember({
+      orgId: organizationId,
+      userId: coAdmin.id,
+      role: "admin",
+    });
+    return coAdmin;
+  }
+
+  it("任一管理员都能确认绑定：写入库后 summary 读得到掩码；另一个管理员也能替换", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const coAdmin = await addCoAdmin(organization.id);
+
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({
+      customerId: await repo.getOrganizationStripeCustomerId(organization.id),
+      paymentMethodId: first.paymentMethodId,
+    });
+    expect(await orgs.getPaymentMethodSummary(owner, organization.id)).toEqual({
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+
+    // 另一个管理员替换：新的 visa 0002 覆盖旧的，paymentMethodId 变了。
+    const second = await completedSetup(
+      coAdmin,
+      organization.id,
+      { type: "card", brand: "visa", last4: "0002" },
+    );
+    expect(second.paymentMethodId).not.toBe(first.paymentMethodId);
+    await orgs.confirmPaymentMethodSetup(
+      coAdmin,
+      organization.id,
+      second.intentId,
+    );
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({
+      customerId: await repo.getOrganizationStripeCustomerId(organization.id),
+      paymentMethodId: second.paymentMethodId,
+    });
+    expect(await orgs.getPaymentMethodSummary(coAdmin, organization.id)).toEqual(
+      { type: "card", brand: "visa", last4: "0002" },
+    );
+  });
+
+  it("替换时写成功之后才 detach 旧的：用旧 pm 调 1 次；新旧相同时不调", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    // 首次绑定不是替换：没有旧付款方式，不调 detach。
+    expect(detach).not.toHaveBeenCalled();
+
+    const second = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, second.intentId);
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(detach).toHaveBeenCalledWith(first.paymentMethodId);
+
+    // 重复确认同一个 SetupIntent（新旧相同）：不再 detach。
+    detach.mockClear();
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, second.intentId);
+    expect(detach).not.toHaveBeenCalled();
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({
+      customerId: await repo.getOrganizationStripeCustomerId(organization.id),
+      paymentMethodId: second.paymentMethodId,
+    });
+  });
+
+  it("detach 失败只记一条日志（orgId + 错误名，不带 id 与错误文本），新付款方式保持写入", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const detach = vi
+      .spyOn(gateway, "detachPaymentMethod")
+      .mockRejectedValueOnce(new Error("boom stripe pm_123"));
+    const second = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, second.intentId);
+
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    // 固定文案只有 orgId 和错误名：pm id、错误 message 都不进日志。
+    expect(errorLog).toHaveBeenCalledWith(
+      `payment method detach ${organization.id}: Error`,
+    );
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain("pm_123");
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain("boom");
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain(
+      first.paymentMethodId,
+    );
+    // 新付款方式保持写入。
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({
+      customerId: await repo.getOrganizationStripeCustomerId(organization.id),
+      paymentMethodId: second.paymentMethodId,
+    });
+  });
+
+  it("别人的 SetupIntent、没 complete 的 SetupIntent 都抛 PaymentMethodSetupRejectedError，paymentMethod 不变、不 detach", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+
+    // 别家 org 的 SetupIntent（succeeded，但挂在别人的 Customer 上）。
+    const { owner: otherOwner, organization: otherOrg } = await registerOrg(
+      await requester(3),
+      "Other Ltd",
+    );
+    const other = await completedSetup(otherOwner, otherOrg.id);
+    await expect(
+      orgs.confirmPaymentMethodSetup(owner, organization.id, other.intentId),
+    ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+
+    // 本 org 没完成绑定的 SetupIntent（requires_payment_method）。
+    await orgs.startPaymentMethodSetup(owner, organization.id);
+    const pendingId = [...gateway.setupIntents.keys()].at(-1)!;
+    await expect(
+      orgs.confirmPaymentMethodSetup(owner, organization.id, pendingId),
+    ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+
+    // 库里的绑定没变，也没 detach 任何东西。
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({
+      customerId: await repo.getOrganizationStripeCustomerId(organization.id),
+      paymentMethodId: first.paymentMethodId,
+    });
+    expect(detach).not.toHaveBeenCalled();
+  });
+
+  it("Member、非成员、不存在的 org（含没有 Customer 的）抛 OrganizationAdminRequiredError，getSetupIntent / detach 都零调用", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(4);
+    await orgs.addMember(owner, organization.id, "+64210000004");
+    const outsider = await requester(5);
+    const done = await completedSetup(owner, organization.id);
+    // 先以管理员身份绑定成功，被拒的调用不能动这条已有的绑定。
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, done.intentId);
+    const unknownOrgId = "00000000-0000-0000-0000-000000000000";
+    const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+
+    for (const [actor, orgId] of [
+      [member, organization.id],
+      [outsider, organization.id],
+      [owner, unknownOrgId],
+    ] as const) {
+      await expect(
+        orgs.confirmPaymentMethodSetup(actor, orgId, done.intentId),
+      ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+      await expect(
+        orgs.removePaymentMethod(actor, orgId),
+      ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+    }
+    expect(getSetupIntent).not.toHaveBeenCalled();
+    expect(detach).not.toHaveBeenCalled();
+    // 被拒的调用没有写入。
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({
+      customerId: await repo.getOrganizationStripeCustomerId(organization.id),
+      paymentMethodId: done.paymentMethodId,
+    });
+    expect(
+      (await repo.getOrganization(unknownOrgId)) === undefined,
+    ).toBe(true);
+  });
+
+  it("解绑：paymentMethod 键消失、Customer id 保留，detach 用旧 pm 调 1 次；detach 失败解绑仍生效", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+
+    await orgs.removePaymentMethod(owner, organization.id);
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toBeUndefined();
+    expect(await repo.getOrganizationStripeCustomerId(organization.id)).toBe(
+      await repo.getOrganizationStripeCustomerId(organization.id),
+    );
+    expect(
+      await repo.getOrganizationStripeCustomerId(organization.id),
+    ).toBeDefined();
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(detach).toHaveBeenCalledWith(first.paymentMethodId);
+    // 解绑后 summary 回到 null。
+    expect(await orgs.getPaymentMethodSummary(owner, organization.id)).toBeNull();
+
+    // detach 失败：解绑照样生效，错误只记一条日志。
+    detach.mockRejectedValueOnce(new Error("boom stripe pm_456"));
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const second = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, second.intentId);
+    await orgs.removePaymentMethod(owner, organization.id);
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toBeUndefined();
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    expect(errorLog).toHaveBeenCalledWith(
+      `payment method detach ${organization.id}: Error`,
+    );
+  });
+
+  it("没绑定时解绑什么都不做：网关零调用；本 org 没有 Customer 时确认也拒", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    await orgs.removePaymentMethod(owner, organization.id);
+    expect(detach).not.toHaveBeenCalled();
+
+    // 没绑定过也没建过 Customer（start 都没调过）：确认绑定没有可
+    // 比对的 Customer，同样拒。
+    await expect(
+      orgs.confirmPaymentMethodSetup(owner, organization.id, "seti_fake_x"),
+    ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+    expect(detach).not.toHaveBeenCalled();
   });
 });
 

@@ -145,7 +145,11 @@ import {
   type MoneyVerdictKind,
   validateDisputeRaiseInput,
 } from "../core/dispute";
-import { isValidOrgId, isPlausibleUserId } from "../core/ids";
+import {
+  isPlausibleSetupIntentId,
+  isValidOrgId,
+  isPlausibleUserId,
+} from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { jobViewFor } from "../core/job-view";
@@ -167,6 +171,7 @@ import {
   OrganizationAdminRequiredError,
   OrganizationMemberNotFoundError,
   OrganizationValidationError,
+  PaymentMethodSetupRejectedError,
   PhoneNotRegisteredError,
   RequesterRoleRequiredError,
 } from "../core/organization";
@@ -514,6 +519,18 @@ export interface Commands {
     orgId: string,
   ): Promise<PaymentMethodSummary | null>;
   /**
+   * Organization 管理员确认绑定结果（#1243，ADR 0010，含替换）：
+   * SetupIntent 不属于本 org 或没成功是 400（PaymentMethodSetup
+   * RejectedError），其余拒绝条件同
+   * startOrganizationPaymentMethodSetup（403，不碰网关）。
+   */
+  confirmOrganizationPaymentMethodSetup(
+    orgId: string,
+    setupIntentId: string,
+  ): Promise<void>;
+  /** Organization 管理员解绑付款方式（#1243，ADR 0010）。拒绝条件同上。 */
+  removeOrganizationPaymentMethod(orgId: string): Promise<void>;
+  /**
    * Member（含管理员）列出 Organization 名下的全部 Job——所有 Member
    * 发布的，不含个人名义发布的（#186，ADR 0007：列表对全体 Member 可
    * 见，成员关系每次实时查）。
@@ -681,6 +698,11 @@ export interface Commands {
  */
 function organizationErrorResponse(error: unknown): unknown {
   if (error instanceof OrganizationValidationError) {
+    return data(null, { status: 400 });
+  }
+  if (error instanceof PaymentMethodSetupRejectedError) {
+    // SetupIntent 不属于本 org、没成功、没挂付款方式（#1243）：调用方
+    // 提供的东西不合法，400。
     return data(null, { status: 400 });
   }
   if (
@@ -1824,6 +1846,33 @@ export function commandsFor(
       const orgs = denyIfNoOrganizations();
       try {
         return await orgs.getPaymentMethodSummary(user, orgId);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    // #1243（ADR 0010）：顺序同上面两条——先角色、再两个 id 的形状
+    // （非法的 setupIntentId 绝不进网关），再门面；SetupIntent 不属于
+    // 本 org / 没成功由 organizationErrorResponse 转 400。
+    async confirmOrganizationPaymentMethodSetup(orgId, setupIntentId) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId) || !isPlausibleSetupIntentId(setupIntentId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        await orgs.confirmPaymentMethodSetup(user, orgId, setupIntentId);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    async removeOrganizationPaymentMethod(orgId) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        await orgs.removePaymentMethod(user, orgId);
       } catch (error) {
         throw organizationErrorResponse(error);
       }
