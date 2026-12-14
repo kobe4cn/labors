@@ -27,6 +27,12 @@ import {
   payoutRouteState as state,
   resetPayoutRouteState,
 } from "../test/payout-routes";
+import {
+  controlChars,
+  emptyAndLong,
+  nonStrings,
+  type MaliciousCase,
+} from "../test/malicious-inputs";
 import type { Payout } from "../core/ports";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
@@ -117,6 +123,35 @@ function statusOf(caught: unknown): number | undefined {
   return (caught as { init?: ResponseInit }).init?.status;
 }
 
+/** 不该进财务页面的角色（loader 与逐行登记的 action 共用）：各登录一次，
+ *  拿到 cookie。 */
+const DENIED: ReadonlyArray<readonly [string, () => Promise<string>]> = [
+  [
+    "Worker",
+    () => createUserAndLogin("worker-9", "+64210000092", "worker"),
+  ],
+  [
+    "Requester",
+    () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+  ],
+  [
+    "general Operator",
+    () => createOperator("operator-2", "+64210000005", "general"),
+  ],
+  [
+    "未设权限的 Operator",
+    () => createOperator("operator-3", "+64210000015"),
+  ],
+];
+
+/** 形状非法的批次 id（loader 与逐行登记的 action 共用）：门禁排在它前面，
+ *  所以同一组 id 还要拿来验证「非财务角色是 403，不是 404」。 */
+const BAD_PAYOUT_IDS: ReadonlyArray<readonly [string, string]> = [
+  ["路径穿越 ../1", "../1"],
+  ["全角字母", "ａ"],
+  ["空串", ""],
+];
+
 describe.each(ENTRANCES)("$name：财务门禁", (entrance) => {
   // 这一组都不建批次：请求的是不存在的批次，非财务角色仍必须得到 403
   //（404 判断在门禁之后）。
@@ -142,25 +177,6 @@ describe.each(ENTRANCES)("$name：财务门禁", (entrance) => {
     }
   });
 
-  const DENIED: ReadonlyArray<readonly [string, () => Promise<string>]> = [
-    [
-      "Worker",
-      () => createUserAndLogin("worker-9", "+64210000092", "worker"),
-    ],
-    [
-      "Requester",
-      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
-    ],
-    [
-      "general Operator",
-      () => createOperator("operator-2", "+64210000005", "general"),
-    ],
-    [
-      "未设权限的 Operator",
-      () => createOperator("operator-3", "+64210000015"),
-    ],
-  ];
-
   it.each(DENIED)("%s：403", async (_name, login) => {
     for (const caught of await rejected(await login())) {
       expect(statusOf(caught)).toBe(403);
@@ -178,11 +194,7 @@ describe.each(ENTRANCES)("$name：财务门禁", (entrance) => {
 
   // 门禁排在 id 形状检查之前：非法形状的 id 对财务是 404，对非财务角色
   // 必须还是 403，否则顺序调换后测试不会变红。
-  it.each([
-    ["路径穿越 ../1", "../1"],
-    ["全角字母", "ａ"],
-    ["空串", ""],
-  ])("id %s（形状非法）：非财务角色是 403，不是 404", async (_label, payoutId) => {
+  it.each(BAD_PAYOUT_IDS)("id %s（形状非法）：非财务角色是 403，不是 404", async (_label, payoutId) => {
     const cookie = await createOperator("operator-2", "+64210000005", "general");
 
     for (const caught of await rejected(cookie, payoutId)) {
@@ -796,5 +808,489 @@ describe("/operator/payouts/:payoutId 逐行登记：财务登记成功", () => 
 
     expect(actionDataOf(result)).toBeNull();
     expect(await paidTotalOf("worker-1")).toBe(batch.lines[0]!.amount);
+  });
+});
+
+// ---- 逐行登记：被拒的提交不改状态、不写账本（验收标准 2）----------------
+// 400（没填原因、恶意输入、intent 不合法）/ 404（行不属于这个批次、批次或
+// 行的 id 不合法）/ 409（已登记过的行）都断言三样不变：批次行（含状态）、
+// 账本分录、登记记录。流水号与原因的内容校验在 core（payout-result.ts），
+// 这里只验证路由把 core 的拒绝原样映射成 400、拒绝前后没有写库。
+
+type RecordCall = { status: number | undefined; data: unknown };
+
+/** 调一次 action，返回与抛出都收进来（catchThrown 只收抛出的）：状态码
+ *  取返回值的 init.status，或抛出的 Response / DataWithResponseInit 上的。 */
+async function callRecord(args: PageRoute.ActionArgs): Promise<RecordCall> {
+  const { batchPage } = await loadRoutes();
+  let returned: unknown;
+  let thrown: unknown;
+  try {
+    returned = await batchPage.action(args);
+  } catch (error) {
+    thrown = error;
+  }
+  if (thrown !== undefined) {
+    return { status: statusOf(thrown), data: undefined };
+  }
+  const result = returned as { data: unknown; init?: ResponseInit };
+  return { status: result.init?.status ?? 200, data: result.data };
+}
+
+/** 被拒的登记提交（400 / 404 / 409 / 403 共用）：跑前跑后比对快照，
+ *  批次行（含状态）、账本分录、登记记录都不变。 */
+async function rejectedRecord(
+  args: PageRoute.ActionArgs,
+): Promise<RecordCall> {
+  const before = await payoutSnapshot();
+  const call = await callRecord(args);
+  expect(await payoutSnapshot()).toBe(before);
+  return call;
+}
+
+/** 批次各行的状态，按行号。 */
+async function lineStatusesOf(payoutId: string): Promise<string[]> {
+  const routes = await loadRoutes();
+  const batch = await routes.getServerMarketplace().getPayoutBatch(payoutId);
+  if (batch === undefined) {
+    throw new Error("批次读不回来");
+  }
+  return batch.lines.map((line) => line.status);
+}
+
+/** seedTwoLineBatch 的两行都还是「待转账」，且没有任何登记记录。 */
+async function expectNothingRecorded(payoutId: string): Promise<void> {
+  expect(await lineStatusesOf(payoutId)).toEqual(["pending", "pending"]);
+  expect(await state.repo!.listPayoutLineResults()).toEqual([]);
+}
+
+type RecordIntent = "line-paid" | "line-failed";
+
+/** 行内两个表单各自带的字段：「已转账」只带流水号，「转账失败」只带原因
+ *  （已转账带原因 core 判 400，所以两个表单互不放对方的字段）。 */
+function recordFormFor(intent: RecordIntent, lineId: string): FormData {
+  return intent === "line-paid"
+    ? recordForm(
+        ["intent", intent],
+        ["lineId", lineId],
+        ["reference", "TX123"],
+      )
+    : recordForm(
+        ["intent", intent],
+        ["lineId", lineId],
+        ["reason", "Account closed"],
+      );
+}
+
+describe("/operator/payouts/:payoutId 逐行登记：转账失败不填原因", () => {
+  it.each([
+    ["没带 reason 字段", undefined],
+    ["空串", ""],
+    ["只有空白", "   "],
+  ])("%s：400 并提示原因必填，行仍是待转账，不写账本、不写登记记录", async (_label, reason) => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const form = recordForm(["intent", "line-failed"], ["lineId", batch.lines[0]!.id]);
+    if (reason !== undefined) {
+      form.set("reason", reason);
+    }
+
+    const call = await rejectedRecord(
+      recordArgs(payout.id, { Cookie: cookie }, { body: form }),
+    );
+
+    expect(call).toEqual({ status: 400, data: { error: "reasonRequired" } });
+    await expectNothingRecorded(payout.id);
+  });
+});
+
+/** 流水号选填：纯空串 trim 后算「没填」（core 的 parseBankReference），
+ *  是合法的「已转账不带流水号」，所以必须拒绝的用例里去掉它；带 TAB 的
+ *  「只有空白」含控制字符，照拒。原因必填，空串与空白都要拒。 */
+const HOSTILE_REFERENCE: readonly MaliciousCase<string>[] = [
+  ...controlChars,
+  ...emptyAndLong.filter((testCase) => testCase.value !== ""),
+];
+
+/** 原因被拒时的错误码：只有空白的按「没填原因」提示，其余是输入不合法。 */
+function reasonErrorOf(value: string): "reasonRequired" | "invalidInput" {
+  return value.trim() === "" ? "reasonRequired" : "invalidInput";
+}
+
+describe.each([
+  { field: "reference", intent: "line-paid", cases: HOSTILE_REFERENCE },
+  { field: "reason", intent: "line-failed", cases: [...controlChars, ...emptyAndLong] },
+] as const)("逐行登记：$field 是恶意输入", ({ field, intent, cases }) => {
+  it.each(cases)("「$label」：400，行仍是待转账，不写账本、不写登记记录", async (testCase) => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const lineId = batch.lines[1]!.id;
+
+    const call = await rejectedRecord(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        { body: recordForm(["intent", intent], ["lineId", lineId], [field, testCase.value]) },
+      ),
+    );
+
+    expect(call).toEqual({
+      status: 400,
+      data: {
+        error: field === "reason" ? reasonErrorOf(testCase.value) : "invalidInput",
+      },
+    });
+    await expectNothingRecorded(payout.id);
+  });
+});
+
+describe.each([
+  { field: "reference", intent: "line-paid" },
+  { field: "reason", intent: "line-failed" },
+  { field: "lineId", intent: "line-paid" },
+] as const)("逐行登记：$field 不是恰好一个字符串值", ({ field, intent }) => {
+  /** 提交一次：被测字段按 make 取值，其余字段合法。 */
+  async function submit(
+    make: (lineId: string) => [string, string | File][],
+  ): Promise<void> {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const lineId = batch.lines[0]!.id;
+    const entries: [string, string | File][] = [["intent", intent]];
+    if (field !== "lineId") {
+      entries.push(["lineId", lineId]);
+    }
+    entries.push(...make(lineId));
+
+    const call = await rejectedRecord(
+      recordArgs(payout.id, { Cookie: cookie }, { body: recordForm(...entries) }),
+    );
+
+    expect(call).toEqual({ status: 400, data: { error: "invalidInput" } });
+    await expectNothingRecorded(payout.id);
+  }
+
+  // 表单编码里的非字符串只有 File 一种形态（FormData 的值只有 string 与
+  // File）：nonStrings 的每个用例都以 File 提交。不能当成「没填」放行，
+  // 否则流水号传 File 会登记成不带流水号的已转账。
+  it.each(nonStrings)("是 $label（以 File 提交）：400，行仍是待转账，不写账本、不写登记记录", async () => {
+    await submit(() => [[field, new File(["evil"], "evil.txt")]]);
+  });
+
+  it("同名字段重复提交（数组形态）：400，行仍是待转账，不写账本、不写登记记录", async () => {
+    await submit((lineId) => [
+      [field, lineId],
+      [field, lineId],
+    ]);
+  });
+
+  it("请求体是 JSON（字段不是表单编码）：400，行仍是待转账，不写账本、不写登记记录", async () => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+
+    const call = await rejectedRecord(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie, "Content-Type": "application/json" },
+        {
+          body: JSON.stringify({
+            intent,
+            lineId: batch.lines[0]!.id,
+            [field]: field === "lineId" ? [batch.lines[0]!.id] : 42,
+          }),
+        },
+      ),
+    );
+
+    expect(call).toEqual({ status: 400, data: undefined });
+    await expectNothingRecorded(payout.id);
+  });
+});
+
+const BAD_INTENTS: ReadonlyArray<
+  readonly [string, [string, string | File][]]
+> = [
+  ["没带 intent", []],
+  ["空串", [["intent", ""]]],
+  ["Line-Paid（大小写变体）", [["intent", "Line-Paid"]]],
+  ["LINE-FAILED（大小写变体）", [["intent", "LINE-FAILED"]]],
+  ["line-paid 两边带空白", [["intent", " line-paid "]]],
+  ["没登记过的值", [["intent", "delete-everything"]]],
+  ["重复键 line-paid + line-paid", [["intent", "line-paid"], ["intent", "line-paid"]]],
+  ["重复键 line-paid + line-failed", [["intent", "line-paid"], ["intent", "line-failed"]]],
+  ["File", [["intent", new File(["line-paid"], "evil.txt")]]],
+];
+
+describe("/operator/payouts/:payoutId 逐行登记：intent 不合法", () => {
+  it.each(BAD_INTENTS)("intent %s：400，行仍是待转账，不写账本、不写登记记录", async (_label, entries) => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+
+    const call = await rejectedRecord(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        { body: recordForm(["lineId", batch.lines[0]!.id], ...entries) },
+      ),
+    );
+
+    expect(call).toEqual({ status: 400, data: { error: "invalidInput" } });
+    await expectNothingRecorded(payout.id);
+  });
+});
+
+describe("/operator/payouts/:payoutId 逐行登记：行不属于 URL 里的批次、批次或行的 id 不合法", () => {
+  it("lineId 属于别的批次（或 URL 里的批次不存在）：404，两边的行都还是待转账，不写账本、不写登记记录", async () => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const other = await secondBatch();
+    const ownLine = batch.lines[0]!;
+    const foreignLine = (await state.repo!.listPayoutLines()).find(
+      (line) => line.payoutId === other.id,
+    );
+    if (foreignLine === undefined) {
+      throw new Error("第二批没有批次行");
+    }
+
+    const directions: readonly (readonly [string, string])[] = [
+      // URL 是第一批，登记的是第二批的行；反过来；URL 是不存在的批次。
+      [payout.id, foreignLine.id],
+      [other.id, ownLine.id],
+      [MISSING_ID, ownLine.id],
+    ];
+    for (const [urlPayoutId, lineId] of directions) {
+      const call = await rejectedRecord(
+        recordArgs(
+          urlPayoutId,
+          { Cookie: cookie },
+          { body: recordFormFor("line-paid", lineId) },
+        ),
+      );
+      expect(call, `URL 批次 ${urlPayoutId}、行 ${lineId}`).toEqual({
+        status: 404,
+        data: undefined,
+      });
+    }
+
+    const lines = await state.repo!.listPayoutLines();
+    expect(lines.map((line) => line.status)).toEqual(lines.map(() => "pending"));
+    expect(await state.repo!.listPayoutLineResults()).toEqual([]);
+  });
+
+  it.each([
+    ["没带 lineId", undefined],
+    ["空串", ""],
+    ["形状不对（../1）", "../1"],
+    ["全角字母", "ａ"],
+  ])("lineId %s：400，行仍是待转账，不写账本、不写登记记录", async (_label, lineId) => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const form = recordForm(["intent", "line-paid"]);
+    if (lineId !== undefined) {
+      form.set("lineId", lineId);
+    }
+
+    const call = await rejectedRecord(
+      recordArgs(payout.id, { Cookie: cookie }, { body: form }),
+    );
+
+    expect(call).toEqual({ status: 400, data: { error: "invalidInput" } });
+    await expectNothingRecorded(payout.id);
+  });
+
+  it("lineId 形状合法但不存在：404，行仍是待转账，不写账本、不写登记记录", async () => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+
+    const call = await rejectedRecord(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        { body: recordFormFor("line-paid", MISSING_ID) },
+      ),
+    );
+
+    expect(call).toEqual({ status: 404, data: undefined });
+    expect(batch.lines.map((line) => line.id)).not.toContain(MISSING_ID);
+    await expectNothingRecorded(payout.id);
+  });
+
+  // 形状非法的字符串之外，路由参数还可能不是字符串：数字、数组、缺失。
+  const NOT_A_PAYOUT_ID: ReadonlyArray<readonly [string, unknown]> = [
+    ...BAD_PAYOUT_IDS,
+    ["数字 123", 123],
+    ["数组 [id]", [MISSING_ID]],
+    ["undefined（路由参数缺失）", undefined],
+  ];
+
+  it.each(NOT_A_PAYOUT_ID)("payoutId %s：404，不查库、不上锁、不写库", async (_label, payoutId) => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const exclusive = vi.spyOn(state.repo!, "exclusive");
+    const getPayoutBatch = vi.spyOn(state.repo!, "getPayoutBatch");
+    const before = await payoutSnapshot();
+
+    const call = await callRecord(
+      recordArgs(
+        payoutId,
+        { Cookie: cookie },
+        { body: recordFormFor("line-paid", batch.lines[0]!.id) },
+      ),
+    );
+
+    expect(call).toEqual({ status: 404, data: undefined });
+    // core 的登记在 exclusive("payout") 里做；没进临界区就不可能读行、写库。
+    expect(exclusive).not.toHaveBeenCalled();
+    expect(getPayoutBatch).not.toHaveBeenCalled();
+    expect(await payoutSnapshot()).toBe(before);
+    await expectNothingRecorded(payout.id);
+  });
+});
+
+describe("/operator/payouts/:payoutId 逐行登记：已登记过的行再提交", () => {
+  it.each([
+    ["已转账后再登记已转账", "line-paid", "line-paid"],
+    ["已转账后再登记转账失败", "line-paid", "line-failed"],
+    ["转账失败后再登记已转账", "line-failed", "line-paid"],
+    ["转账失败后再登记转账失败", "line-failed", "line-failed"],
+  ] as const)("%s：409，行状态、账本分录、登记记录都不再变", async (_label, first, second) => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const line = batch.lines[0]!;
+    const submit = (intent: RecordIntent) =>
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        { body: recordFormFor(intent, line.id) },
+      );
+
+    expect((await callRecord(submit(first))).status).toBe(200);
+    const settled = await payoutSnapshot();
+    const statusAfterFirst = first === "line-paid" ? "paid" : "failed";
+    expect(await lineStatusesOf(payout.id)).toEqual([statusAfterFirst, "pending"]);
+
+    const call = await rejectedRecord(submit(second));
+
+    expect(call).toEqual({ status: 409, data: { error: "alreadyRecorded" } });
+    expect(await lineStatusesOf(payout.id)).toEqual([statusAfterFirst, "pending"]);
+    expect(await payoutSnapshot()).toBe(settled);
+  });
+});
+
+// ---- 逐行登记：只有财务能登记（验收标准 3）------------------------------
+// 检查顺序：跨站 → 财务门禁 → 批次 id 形状。被拒的请求带着合法的表单和
+// 真实的待转账行：门禁一旦失守就会写库，所以每条都比对快照。
+
+describe.each(RECORD_ENTRANCES)("$name：逐行登记的财务门禁", (entrance) => {
+  /** 带合法表单的登记提交；cookie 为 undefined 表示未登录。 */
+  function args(
+    cookie: string | undefined,
+    payoutId: unknown,
+    lineId: string,
+    headers: Record<string, string> = {},
+    options: { noOrigin?: boolean } = {},
+  ): PageRoute.ActionArgs {
+    return recordArgs(
+      payoutId,
+      cookie === undefined ? headers : { Cookie: cookie, ...headers },
+      {
+        url: entrance.url(String(payoutId)),
+        noOrigin: options.noOrigin,
+        body: recordFormFor("line-paid", lineId),
+      },
+    );
+  }
+
+  it("未登录：302 到登录页，redirectTo 带页面地址（.data 请求也回到页面地址），不写库", async () => {
+    const { batchPage } = await loadRoutes();
+    const { payout, batch } = await seedTwoLineBatch();
+    const before = await payoutSnapshot();
+
+    const caught = await catchThrown(() =>
+      batchPage.action(args(undefined, payout.id, batch.lines[0]!.id)),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/login?redirectTo=${encodeURIComponent(entrance.path(payout.id))}`,
+    );
+    expect(await payoutSnapshot()).toBe(before);
+    await expectNothingRecorded(payout.id);
+  });
+
+  it.each(DENIED)("%s：403，不写库", async (_name, login) => {
+    const { payout, batch } = await seedTwoLineBatch();
+
+    const call = await rejectedRecord(
+      args(await login(), payout.id, batch.lines[0]!.id),
+    );
+
+    expect(call).toEqual({ status: 403, data: undefined });
+    await expectNothingRecorded(payout.id);
+  });
+
+  it.each(DIRTY_PERMISSIONS)("权限列是 %s：按最小权限处理，403，不写库", async (_label, permission) => {
+    const { payout, batch } = await seedTwoLineBatch();
+    const cookie = await createOperator("operator-4", "+64210000016");
+    dirtyOperatorPermission(state.repo!, permission);
+
+    const call = await rejectedRecord(
+      args(cookie, payout.id, batch.lines[0]!.id),
+    );
+
+    expect(call).toEqual({ status: 403, data: undefined });
+    await expectNothingRecorded(payout.id);
+  });
+
+  // 门禁排在 id 形状检查之前：非法形状的 id 对财务是 404，对非财务角色
+  // 必须还是 403，否则顺序调换后测试不会变红。
+  it.each(BAD_PAYOUT_IDS)("id %s（形状非法）：非财务角色是 403，不是 404", async (_label, payoutId) => {
+    const { payout, batch } = await seedTwoLineBatch();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const call = await rejectedRecord(args(cookie, payoutId, batch.lines[0]!.id));
+
+    expect(call).toEqual({ status: 403, data: undefined });
+    await expectNothingRecorded(payout.id);
+  });
+
+  /** 跨站的五种形态（rejectCrossSitePost 的口径）：有 Origin 就只比 Origin；
+   *  没有 Origin 才看 Referer；两个都没有只认 Sec-Fetch-Site: same-origin。
+   *  第三项为 true 表示去掉默认的同站 Origin。 */
+  const CROSS_SITE: ReadonlyArray<
+    readonly [string, Record<string, string>, boolean]
+  > = [
+    ["外站 Origin", { Origin: "https://evil.example" }, false],
+    ["Origin: null", { Origin: "null" }, false],
+    ["只带外站 Referer（无 Origin）", { Referer: "https://evil.example/x" }, true],
+    ["不带任何来源头", {}, true],
+    ["Sec-Fetch-Site: cross-site", { "Sec-Fetch-Site": "cross-site" }, true],
+  ];
+
+  it.each(CROSS_SITE)("跨站 POST（%s）：财务和未登录都是抛出 403，不写库", async (_label, headers, noOrigin) => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const lineId = batch.lines[0]!.id;
+
+    // 跨站检查排在登录判断之前：未登录的跨站 POST 是 403，不是 302。
+    for (const who of [cookie, undefined]) {
+      const call = await rejectedRecord(
+        args(who, payout.id, lineId, headers, { noOrigin }),
+      );
+      expect(call, who === undefined ? "未登录" : "财务").toEqual({
+        status: 403,
+        data: undefined,
+      });
+    }
+    await expectNothingRecorded(payout.id);
+  });
+
+  it("同源证据齐全（Sec-Fetch-Site: same-origin，没有 Origin / Referer）：放行，登记成功", async () => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const lineId = batch.lines[0]!.id;
+
+    const call = await callRecord(
+      args(
+        cookie,
+        payout.id,
+        lineId,
+        { "Sec-Fetch-Site": "same-origin" },
+        { noOrigin: true },
+      ),
+    );
+
+    expect(call.status).toBe(200);
+    expect(await lineStatusesOf(payout.id)).toEqual(["paid", "pending"]);
   });
 });

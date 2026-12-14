@@ -6,7 +6,8 @@
 // 有两个表单——「已转账」（银行流水号选填）、「转账失败」（原因必填）；
 // 已登记的行显示操作人、时间与流水号或原因。权限判断在命令层
 //（#1440），流水号与原因的校验在 core（控制字符、长度、非字符串），路由
-// 只做跨站检查、批次 id 形状与错误映射，不重复校验。
+// 只做跨站检查、批次 id 形状、表单字段的单值字符串形态与错误映射，
+// 内容不重复校验。
 // 完整银行账号只下发给财务：loader 经 loadFinancePayoutBatch
 //（app/operator/payout-batch.server）先过财务门禁（ADR 0006），headers 让
 // 页面与 .data 响应都不被缓存（同 photos.tsx）。
@@ -188,6 +189,15 @@ function recordErrorMessage(lang: Lang, error: RecordError): string {
   }
 }
 
+/** 表单里选填的单行字段：没带是 undefined（core 当没填）；带了就必须恰好
+ *  一个字符串值，File 或重复键是 null，由 action 判 400——不能当成没填。 */
+function optionalField(
+  form: FormData,
+  name: string,
+): string | undefined | null {
+  return form.has(name) ? singleString(form, name) : undefined;
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 检查顺序固定：跨站 → 权限 → 批次 id → 表单 → core，任何拒绝都发生在
   // 写库之前。403 / 404 要 throw 交给 root ErrorBoundary：return 裸 Response
@@ -218,18 +228,21 @@ export async function action({ request, params }: Route.ActionArgs) {
       status: 400,
     });
   }
-  // 表单里取不到的字段是 null，转成 undefined：core 只把 undefined 当没填，
-  // null 会被判成非字符串。lineId 取不到同样交给 core 判 invalid_line。
-  const reason = singleString(form, "reason") ?? undefined;
+  // 表单里没带的字段是 undefined（core 只把它当没填）。带了但不是恰好一个
+  // 字符串值（File、重复键）的不能也当成没填：流水号传 File 会登记成不带
+  // 流水号的已转账，所以一律 400。没带 lineId 同样交 core 判 invalid_line。
+  const lineId = optionalField(form, "lineId");
+  const bankReference = optionalField(form, "reference");
+  const reason = optionalField(form, "reason");
+  if (lineId === null || bankReference === null || reason === null) {
+    return data({ error: "invalidInput" } satisfies RecordActionResult, {
+      status: 400,
+    });
+  }
   try {
     await commandsFor(user, getServerMarketplace()).recordPayoutLineResult(
       payoutId,
-      {
-        lineId: singleString(form, "lineId") ?? undefined,
-        outcome,
-        bankReference: singleString(form, "reference") ?? undefined,
-        reason,
-      },
+      { lineId, outcome, bankReference, reason },
     );
   } catch (error) {
     if (isPayoutResultInputError(error)) {

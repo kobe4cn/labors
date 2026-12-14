@@ -1,6 +1,7 @@
-// Payout 批次明细页渲染测试（#1310，ADR 0015）：表头八列、每行的户名 /
+// Payout 批次明细页渲染测试（#1310，ADR 0015）：表头九列、每行的户名 /
 // 完整账号 / 金额 / Particulars / Code / Reference / 状态、下载 CSV 链接、
-// 旧批次的空态与中英文文案。写法照 app/routes/operator.payouts.render.test.tsx
+// 旧批次的空态与中英文文案；#1441 起还有逐行登记——待转账行的两个登记
+// 表单、已登记行的操作人 / 时间 / 流水号或原因、登记被拒的固定提示。写法照 app/routes/operator.payouts.render.test.tsx
 //（createRoutesStub + hydrationData）；组件渲染不碰库，无需 mock——门禁、
 // 404 与 loader 下发的字段在 operator.payouts.$payoutId.test.ts。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -56,7 +57,27 @@ const LEGACY: LoaderData = {
   total: "NZ$0.00",
 };
 
-function renderBatch(data: LoaderData): string {
+/** 登记成转账失败的一行：原因回显，没有流水号。 */
+const FAILED_LINE: LoaderData["lines"][number] = {
+  id: "line-3",
+  lineNo: 3,
+  accountName: "Wang, Lei",
+  accountNumber: "12-3456-0000003-000",
+  amount: "NZ$30.00",
+  reference: "P3-3",
+  status: "failed",
+  statusLabel: "Failed",
+  record: {
+    outcome: "failed",
+    operatorName: "Operator 2",
+    at: "9 Dec 2026, 9:15 am",
+    reason: "Account closed",
+  },
+};
+
+/** actionData：登记被 action 拒绝（400 / 409）后框架交给组件的返回值；
+ *  不传表示没有提交被拒（成功时 action 返回 data(null)，页面重新取数）。 */
+function renderBatch(data: LoaderData, actionData?: unknown): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.payouts.$payoutId",
@@ -69,6 +90,9 @@ function renderBatch(data: LoaderData): string {
       initialEntries={["/operator/payouts/payout-3"]}
       hydrationData={{
         loaderData: { "routes/operator.payouts.$payoutId": data },
+        ...(actionData === undefined
+          ? {}
+          : { actionData: { "routes/operator.payouts.$payoutId": actionData } }),
       }}
     />,
   );
@@ -91,6 +115,95 @@ function cells(html: string): string[][] {
     }
   }
   return rows;
+}
+
+/** 去掉内层标签、还原静态标记里的 HTML 转义，只留文字。 */
+function textOf(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, "")
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+/** 标签的属性（只认 name="value" 形态）。 */
+function attrs(source: string): Record<string, string> {
+  return Object.fromEntries(
+    [...source.matchAll(/([\w-]+)="([^"]*)"/g)].map((match) => [
+      match[1]!,
+      match[2]!,
+    ]),
+  );
+}
+
+/** 数据行（带 <td> 的 <tr>）各自的 HTML，按行号升序。 */
+function rowHtmls(html: string): string[] {
+  return [...html.matchAll(/<tr\b[^>]*>(.*?)<\/tr>/gs)]
+    .map((match) => match[1]!)
+    .filter((row) => /<td\b/.test(row));
+}
+
+/** 一行的登记列（最后一个单元格）。先断言这一行有九个单元格。 */
+function recordCell(row: string): string {
+  const cellsOfRow = [...row.matchAll(/<td\b[^>]*>(.*?)<\/td>/gs)].map(
+    (cell) => cell[1]!,
+  );
+  expect(cellsOfRow).toHaveLength(9);
+  return cellsOfRow[8]!;
+}
+
+/** 页面上每个 <form>：提交地址与方法、input 的 name / value / type /
+ *  maxLength、提交按钮的文字。 */
+function forms(html: string) {
+  return [...html.matchAll(/<form\b([^>]*)>(.*?)<\/form>/gs)].map((match) => {
+    const { method, action } = attrs(match[1]!);
+    return {
+      method: method ?? "",
+      action: action ?? "",
+      inputs: [...match[2]!.matchAll(/<input\b([^>]*)>/g)].map((input) => {
+        const { name, value, type, maxLength } = attrs(input[1]!);
+        return {
+          name,
+          value: value ?? "",
+          type: type ?? "",
+          maxLength: maxLength ?? "",
+        };
+      }),
+      buttons: [
+        ...match[2]!.matchAll(/<button\b([^>]*)>(.*?)<\/button>/gs),
+      ].map((button) => ({
+        type: attrs(button[1]!).type ?? "",
+        text: textOf(button[2]!),
+      })),
+    };
+  });
+}
+
+/** 登记信息里「术语 → 说明」的对（<dl> 的 <dt> / <dd>），按出现顺序。 */
+function recordPairs(cell: string): string[][] {
+  return [
+    ...cell.matchAll(/<dt\b[^>]*>(.*?)<\/dt><dd\b[^>]*>(.*?)<\/dd>/gs),
+  ].map((match) => [textOf(match[1]!), textOf(match[2]!)]);
+}
+
+/** 页面上打断性提示（role="alert"）各自的完整正文（已还原转义）。 */
+function alertTexts(html: string): string[] {
+  return [
+    ...html.matchAll(
+      /<div role="alert"[^>]*>.*?<div class="text-sm">(?:<p class="font-semibold">.*?<\/p>)?<div>(.*?)<\/div>/gs,
+    ),
+  ].map((match) => textOf(match[1]!));
+}
+
+/** 提示所在的整段标记：从第一条 role="alert" 到表格之前。 */
+function alertMarkup(html: string): string {
+  const start = html.indexOf('role="alert"');
+  expect(start).toBeGreaterThanOrEqual(0);
+  const end = html.indexOf("<table");
+  expect(end).toBeGreaterThan(start);
+  return html.slice(start, end);
 }
 
 describe("批次明细页：表格", () => {
@@ -210,5 +323,183 @@ describe("批次明细页：zh-CN 文案", () => {
     expect(html).toContain(">合计</span>");
     expect(html).not.toContain("Download CSV");
     expect(html).not.toContain(">Line</th>");
+  });
+});
+
+describe("批次明细页：逐行登记（#1441）", () => {
+  it("待转账的行有两个登记表单：「已转账」只带流水号输入框，「转账失败」只带原因输入框，各自带这一行的 hidden intent 与 lineId", () => {
+    const html = renderBatch(WITH_LINES);
+
+    // 两个数据行里只有待转账的第 1 行有表单：页面上正好两个。
+    const rows = rowHtmls(html);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.match(/<form\b/g)).toHaveLength(2);
+    expect(rows[1]!.match(/<form\b/g)).toBeNull();
+    // 两个表单都 POST 回本页（同源检查与财务门禁在 action 里）。
+    const page = "/operator/payouts/payout-3";
+    expect(forms(html)).toEqual([
+      {
+        method: "post",
+        action: page,
+        inputs: [
+          { name: "intent", value: "line-paid", type: "hidden", maxLength: "" },
+          { name: "lineId", value: "line-1", type: "hidden", maxLength: "" },
+          { name: "reference", value: "", type: "text", maxLength: "50" },
+        ],
+        buttons: [{ type: "submit", text: "Transferred" }],
+      },
+      {
+        method: "post",
+        action: page,
+        inputs: [
+          { name: "intent", value: "line-failed", type: "hidden", maxLength: "" },
+          { name: "lineId", value: "line-1", type: "hidden", maxLength: "" },
+          { name: "reason", value: "", type: "text", maxLength: "500" },
+        ],
+        buttons: [{ type: "submit", text: "Transfer failed" }],
+      },
+    ]);
+    // 输入框的标签跟着各自的表单。
+    expect(
+      [...html.matchAll(/<label\b[^>]*>(.*?)<\/label>/gs)].map((match) =>
+        textOf(match[1]!),
+      ),
+    ).toEqual(["Bank reference (optional)", "Failure reason"]);
+  });
+
+  it("登记成已转账的行：按「操作人 / 登记时间 / 银行流水号」显示登记信息，没有失败原因，也没有登记表单", () => {
+    const html = renderBatch(WITH_LINES);
+
+    const rows = rowHtmls(html);
+    expect(rows).toHaveLength(2);
+    const cell = recordCell(rows[1]!);
+    expect(recordPairs(cell)).toEqual([
+      ["Operator", "Operator 1"],
+      ["Recorded at", "8 Dec 2026, 8:00 pm"],
+      ["Bank reference", "TX123"],
+    ]);
+    expect(cell).not.toContain("Failure reason");
+    expect(cell).not.toMatch(/<form\b/);
+    expect(cell).not.toMatch(/<input\b/);
+    expect(cell).not.toMatch(/<button\b/);
+  });
+
+  it("登记成转账失败的行：按「操作人 / 登记时间 / 失败原因」显示登记信息，原因原样回显，没有银行流水号和登记表单", () => {
+    const html = renderBatch({ ...WITH_LINES, lines: [FAILED_LINE] });
+
+    const rows = rowHtmls(html);
+    expect(rows).toHaveLength(1);
+    const cell = recordCell(rows[0]!);
+    expect(recordPairs(cell)).toEqual([
+      ["Operator", "Operator 2"],
+      ["Recorded at", "9 Dec 2026, 9:15 am"],
+      ["Failure reason", "Account closed"],
+    ]);
+    expect(cell).not.toContain("Bank reference");
+    expect(cell).not.toMatch(/<form\b/);
+  });
+
+  it("已转账但不带流水号的行：只显示操作人与登记时间，没有空着的流水号一栏", () => {
+    const { bankReference: _omitted, ...withoutReference } =
+      WITH_LINES.lines[1]!.record!;
+    const html = renderBatch({
+      ...WITH_LINES,
+      lines: [{ ...WITH_LINES.lines[1]!, record: withoutReference }],
+    });
+
+    const rows = rowHtmls(html);
+    expect(rows).toHaveLength(1);
+    expect(recordPairs(recordCell(rows[0]!))).toEqual([
+      ["Operator", "Operator 1"],
+      ["Recorded at", "8 Dec 2026, 8:00 pm"],
+    ]);
+  });
+
+  it("没有提交被拒：页面没有任何打断性提示", () => {
+    const html = renderBatch(WITH_LINES);
+
+    expect(html).not.toMatch(/role="alert"/);
+  });
+});
+
+describe("批次明细页：登记被拒的提示（#1441）", () => {
+  it.each([
+    [
+      "reasonRequired",
+      "Enter a failure reason before marking this line as transfer failed.",
+    ],
+    [
+      "invalidInput",
+      "Some of the information you entered is not valid. Check the bank reference and failure reason, then try again.",
+    ],
+    [
+      "alreadyRecorded",
+      "This line already has a transfer result. Check the line's current status before trying again.",
+    ],
+  ])("action 返回 %s：表格上方一条 role=\"alert\"，只显示这一种错误的固定文案", (error, message) => {
+    const html = renderBatch(WITH_LINES, { error });
+
+    expect(alertTexts(html)).toEqual([message]);
+    // 提示在表格之前（财务先看到为什么被拒，再对照表格改）；被拒的行
+    // 还在，两个登记表单照样可用。
+    const alertAt = html.indexOf('role="alert"');
+    expect(alertAt).toBeGreaterThanOrEqual(0);
+    expect(alertAt).toBeLessThan(html.indexOf("<table"));
+    expect(forms(html)).toHaveLength(2);
+  });
+
+  it("提示里只有固定文案：actionData 只有错误码，提示里没有任何输入框或用户填过的值（ADR 0013）", () => {
+    const html = renderBatch(WITH_LINES, { error: "invalidInput" });
+
+    const markup = alertMarkup(html);
+    expect(markup.match(/<input\b/g)).toBeNull();
+    expect(markup).not.toContain("TX123");
+    expect(markup).not.toContain("Account closed");
+  });
+
+  it.each([
+    ["字典外的错误码", { error: "something-else" }],
+    ["没有 error 键的对象", { ok: true }],
+    ["字符串", "invalidInput"],
+    ["null", null],
+  ])("actionData 是%s：没有提示，页面照常渲染（不 500，同 #226）", (_label, actionData) => {
+    const html = renderBatch(WITH_LINES, actionData);
+
+    expect(html).not.toMatch(/role="alert"/);
+    expect(forms(html)).toHaveLength(2);
+    expect(headers(html)).toHaveLength(9);
+  });
+});
+
+describe("批次明细页：逐行登记的 zh-CN 文案", () => {
+  it("按钮、输入框标签与登记信息的术语随语言切换", () => {
+    const html = renderBatch({ ...WITH_LINES, lang: "zh-CN" });
+
+    expect(
+      forms(html).map((form) => form.buttons.map((button) => button.text)),
+    ).toEqual([["已转账"], ["转账失败"]]);
+    expect(
+      [...html.matchAll(/<label\b[^>]*>(.*?)<\/label>/gs)].map((match) =>
+        textOf(match[1]!),
+      ),
+    ).toEqual(["银行流水号（选填）", "失败原因"]);
+    expect(recordPairs(recordCell(rowHtmls(html)[1]!))).toEqual([
+      ["操作人", "Operator 1"],
+      ["登记时间", "8 Dec 2026, 8:00 pm"],
+      ["银行流水号", "TX123"],
+    ]);
+    expect(html).not.toContain("Transfer failed");
+    expect(html).not.toContain("Bank reference (optional)");
+    expect(html).not.toContain("Failure reason");
+    expect(html).not.toContain("Recorded at");
+  });
+
+  it("登记被拒的提示是中文", () => {
+    const html = renderBatch(
+      { ...WITH_LINES, lang: "zh-CN" },
+      { error: "reasonRequired" },
+    );
+
+    expect(alertTexts(html)).toEqual(["登记「转账失败」必须填写原因。"]);
   });
 });
