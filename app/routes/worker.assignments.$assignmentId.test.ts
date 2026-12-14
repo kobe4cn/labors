@@ -1239,6 +1239,8 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
     )) as DeliveryData;
     expect(before.pickupReference).toBe("PM-48213");
     expect(before.dropoff.street).toBe("128 Ponsonby Road");
+    expect(JSON.stringify(before).match(/PM-48213/g)?.length).toBe(1);
+    expect(JSON.stringify(before).match(/128 Ponsonby Road/g)?.length).toBe(1);
 
     // FakeClock 停在 2027-01-10T08:00Z，早于开工时间 01-11T20:00Z：
     // 开工前放弃，Job 回 open（#629）。
@@ -1293,6 +1295,8 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
     )) as DeliveryData;
     expect(before.pickupReference).toBe("PM-48213");
     expect(before.dropoff.street).toBe("128 Ponsonby Road");
+    expect(JSON.stringify(before).match(/PM-48213/g)?.length).toBe(1);
+    expect(JSON.stringify(before).match(/128 Ponsonby Road/g)?.length).toBe(1);
 
     // grabbed 状态取消（#19）：Assignment 转 withdrawn、不写 abandonedAt
     // （区别于放弃回 open），Job 转 cancelled、不回 open。
