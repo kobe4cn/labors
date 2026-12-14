@@ -10,8 +10,11 @@
 // 里执行（#649 的决定）：单个 Job 推送抛错只记日志，不标记、下一轮
 // 重试，不拖垮同一轮的其他 Job（安全与部署约定）。
 //
-// 本票只按「open 且未推过」推：按开放阶段（Favorite 专属期、Priority
-// Window，#741）筛选推送对象留给 #652。
+// 规则只挑「open 且未推过」的 Job。推送对象的开放阶段筛选（Favorite
+// 专属期、Priority Window，#741）在 pushNewJob 里做（#652 拆 1/3，
+// #1229）：首轮只推推送时刻所处阶段里有资格 Grab 的 Worker，公开阶段
+// 或没有阶段记录的照旧推所有匹配 Worker；进入下一阶段后给新获得资格
+// 的人补推在 #1230。
 //
 // 本文件静态引入 new-job-push（连带 worker-visibility 的 nz-suburbs 约
 // 234KB 数据表）：只能被测试与调度接线（#826 的 marketplace.server.ts）
