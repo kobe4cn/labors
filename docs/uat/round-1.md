@@ -1,7 +1,10 @@
 # Labors 第一轮部分验收（UAT）指引
 
-> 基线：`main` 的 046b2e2（2026-12-14）。第 1–4 步已在临时容器里实测：迁移、5 个账号、9 张演示 Job、验证码登录、Worker 找活列表都正常。
-> 本轮只验已经能端到端走通的核心闭环，收款（Stripe）、Organization、自动抢单、Warranty 申请不在本轮。
+> 基线：`main` 的 399506a（2026-12-14）。剧本在 cd96df6 上实测；其后合入的 #1298（Organization 绑卡命令，无页面）、#1299（Operator 侧栏 Dispute 入口）已按代码更新到第 J 段。
+>
+> 第 6 节的 C 主线和 G–L 新功能段，已在全新数据库（migrate + seed + seed-demo）上用真实浏览器按本文顺序走过一遍。剧本里的按钮文字、提示和金额都来自那次实测。没走到的少数步骤按代码和 e2e 写成，已在步骤旁注明「按代码」。
+>
+> 界面默认是英文。剧本写英文按钮原文，必要时在方括号里附中文界面的文字，例如 **Grab this job**［抢单］。
 
 ---
 
@@ -9,19 +12,24 @@
 
 | 能验 | 不在本轮（原因） |
 |---|---|
-| 手机号加验证码登录、首次选角色 | 真实收款：付款页 #1012 正在做，开发环境发布后自动当作已付款 |
-| Requester 发单（含送货类）、改价、取消、重新发布 | Organization（企业账号）：数据层刚在做，没有页面 |
-| Worker 浏览、Grab（抢单）、开工签到、上传前后照片、提交完工证据、Variation（追加工作）、退出、放弃 | 自动抢单（#1111）、SSE 实时推单（#1107/#1108） |
-| Requester 验收或打回、评分、标记 Favorite | Requester 发起 Warranty Claim：还没有页面 |
-| Operator 后台：Job 列表与详情、Category、Tier、Credential、开放阶段、Payout 打款 | 翻译：没配 Google Key 时只显示原文 |
-| Worker 收入页：锁定中、待打款、已打款 | 按时间自动推进的事（过期、超时、质保到期）要另开调度进程，见第 5 步 |
-| 中英文切换（中文术语还在逐批统一，#1170–1172） | 小程序、App |
+| 手机号加验证码登录，新号码选角色；中英文切换；`/account` 显示名 | **真实收款页** `/requester/jobs/:id/pay`：开发环境用模拟网关，发布即视为已付款，永远不会进入付款页（手动打开这个地址也会跳回详情页）。要配生产 Stripe 才能验 |
+| Requester 发单（含送货类）、费用预览、改价、取消（退款明细）、重新发布 | **Operator 对 Dispute 作出裁决**：证据页目前只读，显示 "Ruling status: Not ruled"，没有裁决按钮 |
+| Worker 浏览、Grab、签到或取货、拍照、提交完工证据、Variation、放弃 | |
+| Requester 验收、打回（必须附照片）、第二次打回转为 Dispute、评分、Favorite / Block | **新建 Recovery**：没有页面能产生 Recovery，本轮用第 K 段的一条命令造一笔，再到页面上处理 |
+| Worker 收到打回通知、看打回原因、发起 Dispute | Requester 发起 Warranty Claim：没有页面 |
+| Operator 查看 Dispute 列表和证据页（只读） | Organization（企业账号）：只有数据层和管理员命令，没有页面 |
+| Operator 处理 Recovery：Write off、Mark as collecting、Record collection | 自动抢单（#1111）、SSE 实时推单（#1107/#1108） |
+| Operator 发放 Additional Bonus，执行 Payout | 翻译：没配 Google Key 时只显示原文 |
+| Worker 收入页：锁定中、待打款、已打款、打款记录 | 小程序、App |
+| Operator 后台：Job 列表和详情、Category、Tier、开放阶段、Credential 审核；普通 Operator 被挡在财务页外 | 真实时间窗口（如 7 天质保到期）无法快进 |
+| 开放阶段：Favorite 优先期、Priority Window（「10 分钟后开放」） | |
+| 聊天（要手动输入地址，见第 D 段） | |
 
 ---
 
 ## 1. 准备一个独立的验收目录（不受流水线影响）
 
-流水线会不断往 main 合代码，并在主仓库里 `git pull`。验收用一个固定版本的独立目录，过程中代码不会变。
+流水线会不断往 main 合代码，并在主仓库里 `git pull`。验收要用一个固定版本的独立目录，这样过程中代码不会变。
 
 ```bash
 cd ~/dev/labors
@@ -33,7 +41,7 @@ npm ci
 
 ## 2. 起一个专用的数据库（和开发库、测试库都分开）
 
-用 Apple `container` 起一个新的 Postgres，端口用 5544，避免和已有实例冲突：
+用 Apple `container` 起一个新的 Postgres。端口用 5544，避免和已有实例冲突：
 
 ```bash
 container run -d --name labors-uat-pg \
@@ -48,15 +56,15 @@ DATABASE_URL=postgres://postgres:uatpass@127.0.0.1:5544/labors_uat
 ```
 
 > ⚠️ 不要把开发用的 `.env` 整个拷过来。**不能配 `AWS_SMS_*`**，否则验证码会真的发短信到虚构号码。
-> 也不需要配 Stripe、AddressFinder、Google 翻译。开发环境里支付走模拟，地址用手动输入，用户内容显示原文。
-> 开发环境的 SESSION_SECRET 有内置默认值，不用配。
+> 也不需要配 Stripe、AddressFinder、Google 翻译：开发环境里支付走模拟，地址手动输入，用户内容显示原文。
+> 开发环境的 SESSION_SECRET 有内置默认值，不用配。照片默认存到 `.data/photos`。
 
 ## 3. 建表、建测试账号、灌演示数据
 
 ```bash
 npm run db:migrate       # 建全部表
 npm run db:seed          # 建 5 个测试账号
-npm run db:seed-demo     # 给 requester-1 造 9 张处在不同状态的演示 Job（可选，但建议跑）
+npm run db:seed-demo     # 给 requester-1 造 9 张处在不同状态的演示 Job（第 6 节的金额以跑过这一步为准）
 ```
 
 ### 测试账号（登录时输入手机号即可）
@@ -65,11 +73,11 @@ npm run db:seed-demo     # 给 requester-1 造 9 张处在不同状态的演示 
 |---|---|---|---|
 | requester-1 | 0210000001（或 +64210000001） | Requester 发单方 | 演示 Job 都在它名下 |
 | worker-1 | 0210000002 | Worker 工人 | 常驻 Ōtāhuhu，半径 50km，全部工种和设备 |
-| worker-2 | 0210000003 | Worker 工人 | 同上 |
-| operator-1 | 0210000004 | Operator 财务权限 | 能执行 Payout 打款 |
-| operator-2 | 0210000005 | Operator 普通权限 | 不能打款 |
+| worker-2 | 0210000003 | Worker 工人 | 同上；演示数据里已有几单（见 B 段） |
+| operator-1 | 0210000004 | Operator，财务权限 | 能打款、发 Bonus、处理 Recovery |
+| operator-2 | 0210000005 | Operator，普通权限 | 不能进 Payout 和 Recovery 页 |
 
-输入一个新手机号会进入「选角色」，可以用来验证新用户注册。
+输入一个新手机号会进入选角色页面，可以用来验证新用户注册。
 
 ## 4. 启动平台
 
@@ -79,77 +87,387 @@ npm run dev 2>&1 | tee /tmp/labors-uat.log
 
 打开 http://localhost:5173 。
 
-**登录**：输入手机号，点「获取验证码」，然后在另一个终端查看验证码：
+**登录**：在 "Mobile number" 填手机号（如 `0210000001`），点 **Send code**［获取验证码］。页面会提示 "Dev environment: the code is printed in the server log"。在另一个终端查看验证码：
 
 ```bash
 grep "\[sms\]" /tmp/labors-uat.log | tail -1
 ```
 
-**多角色同时测**：一个浏览器只能登录一个账号。建议用三个窗口，比如 Chrome 普通窗口登 Requester、Chrome 无痕窗口登 Worker、Safari 登 Operator。
+把 6 位数字填进 "Enter verification code"，点 **Log in**［登录］。
+
+> **建议直接打开角色页面。** 登录后会回到首页 `/`。首页没有进入各角色的入口，还会继续显示一个 "Log in" 按钮（已知问题，见第 7 节）。
+> 所以请直接在地址栏打开要去的页面，例如 `/requester/jobs`、`/worker/jobs`、`/operator/jobs`。没登录时会先跳到登录页，登录后自动回到这个页面。
+
+**多角色同时测**：登录状态按「主机名」保存，一个主机名同时只能登录一个账号。两种做法：
+
+- 用不同浏览器或窗口：Chrome 普通窗口、Chrome 无痕窗口、Safari 各登一个账号。
+- 在同一个 Chrome 里用不同主机名（实测可行）。`*.localhost` 都指向本机，各自的登录互不影响：
+  - Requester 用 `http://localhost:5173`
+  - worker-2 用 `http://w2.localhost:5173`
+  - worker-1 用 `http://w1.localhost:5173`
+  - operator-1 用 `http://op.localhost:5173`
+  - operator-2 用 `http://op2.localhost:5173`
+
+  下文写的 `http://localhost:5173/...`，在其他窗口里换成对应的主机名即可。
+
+### 4.1 上传照片前必读：电脑上的照片会不会被拒？
+
+**会。** 签到照片、取货照片和完工照片都要校验拍摄时间。系统取的是浏览器读到的文件「修改时间」，这个时间必须在 **Grab 前 10 分钟到提交后 10 分钟** 之间，否则提示：
+
+> The photos were taken outside the allowed time. Please retake them.
+
+在电脑上随手选一张旧图片会被拒（已实测）。做法任选一种：
+
+1. **Grab 之后再截一张图**（macOS 用 ⌘⇧4），上传这张新截图。
+2. 或者在上传前更新旧图片的修改时间：`touch ~/Desktop/test1.jpg ~/Desktop/test2.jpg`。只把文件复制一份通常不够，复制的文件会保留原来的修改时间。
+3. 在手机上测时直接现拍。
+
+另外：
+
+- "Take photo"［拍照］在电脑上会打开文件选择框，选的是本地文件。每选一次累加一张，页面显示 "Photos taken: N photos"。
+- 完工照片至少 **2 张**（预置 Category 都是 2 张，Operator 可以在 Category 页里修改）。少于 2 张会提示 "Not enough photos. Please retake them following this category's requirements."。
+- 打回时 Requester 附的照片和 Dispute 照片**不校验拍摄时间**。
+
+### 4.2 位置权限
+
+点 **Check in**、**Pick up** 或 **Submit evidence** 时，浏览器会弹出「是否允许获取位置」。**请点「允许」或「阻止」，都能继续提交。** 如果不理这个弹窗，按钮会一直停在 "Getting location…"（已知问题，见第 7 节）。
 
 ## 5.（可选）开调度进程，验证按时间自动发生的事
 
-Job 过期、待付款超时、新 Job 推送这类事要靠调度进程推进。只有要验这些时才开：
+Job 过期、新 Job 短信推送、"no worker has grabbed your job yet" 提醒这类事，要靠调度进程推进。只有要验这些时才开。
+
+> ⚠️ 旧文档写的 `npm run build && npm run scheduler` 在本地**跑不起来**。构建后的调度程序按生产环境处理，会报「生产环境缺 AWS 短信配置」后退出。本地请改用下面这条（已实测）：
 
 ```bash
-npm run build
-ADVANCE_INTERVAL_MS=10000 npm run scheduler     # 每 10 秒推进一次
+ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-uat-scheduler.log
 ```
 
-真实的时间窗口（比如质保期）不能快进，这类场景本轮不验。
+启动后应看到两行：
+
+- `[scheduler] 定时推进已启动：每 10000 毫秒执行一次 advanceToNow`
+- `[scheduler] 已 LISTEN job_opened，新 Job 通知即时触发推进（定时扫描兜底）`
+
+之后新发的 Job 会立刻在日志里出现 `[sms] … A new job is available to grab.`。
 
 ---
 
-## 6. 验收剧本（建议按顺序走，每步记下「通过 / 问题 + 截图」）
+## 6. 验收剧本（按顺序走，每步记下「通过」或「问题 + 截图」）
+
+> 金额是在全新的 seed-demo 数据上按本顺序走出来的。Service Fee 的规则是 **工单价格 × 5% + NZ$0.30**；Variation 的追加 Service Fee 只收 5%，不加 0.30。
+> **Worker 拿到的是全额工单价格，没有抽成**，Service Fee 由 Requester 另外支付。旧文档写的「价格减去平台抽成」是错的。
 
 ### A. 登录与语言
-1. 用 requester-1 登录，确认进入发单方首页。
-2. 切换中文和英文，确认界面文案切换、刷新后语言保持。
-3. 用一个新号码（例如 0210000099）登录，确认要求选角色；选 Worker 后进入工人首页。
 
-### B. 先看演示数据（requester-1）
-4. 「我的 Job」列表应能看到 9 张状态不同的单：待抢、已被抢、进行中、待验收、被打回、已验收等。
-5. 逐张打开详情，检查状态、金额、时间窗口、地址、照片和时间线是否说得通。
+1. **requester-1**（窗口 localhost）：打开 `http://localhost:5173/requester/jobs`，按第 4 节登录。
+   - 预期：回到 "My jobs" 列表。页头有语言下拉框、**Switch** 按钮和 **Account** 链接。
+2. 语言下拉框选「简体中文」，点 **Switch**。
+   - 预期：变成「我的工单」，列名为「标题 / 状态 / 时间窗口 / 工单价格 / 平台服务费」。刷新后仍是中文。
+   - 再切回 English。
+3. **新用户**（新窗口，例如 `http://nu.localhost:5173/login`）：手机号填 `0210000099`，Send code，填验证码，点 Log in。
+   - 预期：出现 "Choose your role / This number is new to Labors."，有两个按钮：
+     - **Requester — post jobs with a fixed price**
+     - **Worker — grab and complete jobs**
+4. 点 **Worker — grab and complete jobs**。
+   - 预期：回到首页（这里没有入口，见第 4 节）。
+   - 再打开 `/worker/jobs`：可以看到 "Jobs" 页和底部导航 Jobs / Assignments / Earnings / Me。新 Worker 没设工种和地点，所以显示 "No open jobs right now"。
 
-### C. 新单完整闭环（主线，最重要）
-6. **Requester 发单**：选一个 Category（例如「花园」），填标题、描述、Auckland 内的地址（suburb 需要是真实的，例如 Mount Eden）、时间窗口、价格，然后发布。确认发布后状态是「待抢」，并显示 Service Fee 和总额。
-7. **Worker 抢单**（worker-2）：在「找活」列表里找到这张单，打开详情，点 Grab。确认单子出现在「我的工作」里。
-8. Requester 刷新：状态变为「已被抢」，能看到 Worker 信息。
-9. **Worker 开工签到**：在 Assignment 页点签到，上传 Before Photo（施工前照片，任意图片）。
-10. **Worker 提交完工证据**：上传完工照片和说明后提交。
-11. **Requester 打回一次**：写原因，并附照片。确认 Worker 端看到打回原因，可以重新提交。
-12. Worker 重新提交 → **Requester 验收**通过，并给 Worker 评分。
-13. **Worker 收入页**：这笔钱应出现在「锁定中」或「待打款」，金额等于价格减去平台抽成。
-14. **Operator 打款**（operator-1）：进「Payout」页执行打款。确认 Worker 收入页变成「已打款」。
-15. 用 operator-2（普通权限）再进 Payout 页，确认不能打款。
+### B. 先看演示数据
+
+5. **requester-1**：打开 `/requester/jobs`。
+   - 预期：9 张演示单，状态各不相同：Waiting for a worker、Grabbed、Checked in、Evidence submitted、Rejected、In dispute、Accepted 等。
+6. 逐张打开详情，检查状态、金额、时间窗口和描述是否说得通。
+   - 注意：演示照片是 1×1 的占位图，看起来是空白，不算问题。
+   - 详情页没有时间线（旧文档提到的时间线目前不存在）。
+7. **worker-2**（窗口 w2.localhost）：打开 `/worker/assignments`。
+   - 预期能看到：
+     - "Assemble two flat-pack wardrobes"（Checked in）
+     - "Water-blast exterior walls"（Rejected）
+     - "Steam-clean lounge carpet"（In dispute）
+   - 它们在 D、J 段还会用到。
+
+### C. 新单完整闭环（主线，最重要，已实测）
+
+8. **requester-1**：打开 `http://localhost:5173/requester/jobs/new`，填写：
+   - Category：**Gardening / lawn mowing / weeding**
+   - Job title：`UAT garden tidy-up`
+   - Description：`Trim the hedge and take away the green waste.`
+   - Date / Start time / End time：保持默认（明天 09:00–11:00）
+   - Street address：`12 Valley Road`，Suburb：`Mount Eden`，City：`Auckland`，Postcode：`1024`
+   - Job price NZ$：`200`
+
+   预期：
+   - 下方小结显示 Job price **NZ$200.00**、Service Fee **NZ$10.30**、Total due **NZ$210.30**。
+   - 有一个 "Test payment — no real money will be charged." 提示。
+   - 页面写明 "The worker receives this amount. The Service Fee is charged on top."
+9. 点 **Confirm and pay**［确认并付款］。
+   - 预期：进入 "Review your job" 预览页，可以选 **Post at this price**［仍按此价发布］或 **Change price**。
+10. 点 **Post at this price**。
+    - 预期：进入 Job 详情页，状态 **Waiting for a worker**［等待接单］，金额 200.00 / 10.30 / 210.30。
+    - 页面上有 "Change price or cancel" 区。
+11. **worker-2**：打开 `http://w2.localhost:5173/worker/jobs`。
+    - 预期：卡片 "UAT garden tidy-up"，显示 NZ$200.00、Mount Eden 和时间窗口。
+    - 点开后显示 "You receive NZ$200.00" 和 Warranty 7 days，有按钮 **Grab this job**［抢单］。
+12. 点 **Grab this job**。
+    - 预期：跳到 `/worker/assignments/<id>`，状态 **Grabbed**。
+    - 时间线依次是 Grabbed / Checked in / Evidence submitted / Accepted / Paid out。
+    - 下方是 Check in 区：标题 "Photo before starting"，有 "Take photo" 和 **Check in**［到场签到］。
+    - 开工前只有 **Abandon this assignment**［放弃这单］，没有单独的「退出」按钮。
+13. **验证旧照片被拒**：点 Take photo，选一张很久以前的图片，点 **Check in**，位置弹窗点允许或阻止。
+    - 预期：红字 "The photos were taken outside the allowed time. Please retake them."
+14. 按 4.1 节准备 2 张新图片，Take photo 选第 1 张（按钮变为 "Take another photo"［再拍一张］），再选第 2 张，点 **Check in**。
+    - 预期：状态 **Checked in**，出现两个区：
+      - "Completion evidence"：Completion photos、Note、**Submit evidence**［提交完工凭证］
+      - "Propose a variation"
+15. **少于 2 张照片会被拒**：只选 1 张完工照片，Note 填 `Hedge trimmed, waste removed.`，点 **Submit evidence**。
+    - 预期：提示 "Not enough photos. Please retake them following this category's requirements."
+16. 选够 2 张新图片，再点 **Submit evidence**。
+    - 预期：状态 **Evidence submitted**。
+17. **requester-1**：刷新 Job 详情。
+    - 预期："Review and accept" 区显示 Before start 和 After completion 照片、Completion note，以及 **Confirm acceptance**。
+    - 下面是 "Not satisfied? Reject and ask for rework" 区。
+18. **打回一次**：在 "Reason for the rejection" 填 `The green waste is still on the driveway.`，在 "Photos of the issue" 选 1 张任意图片（必填），点 **Reject and request rework**［打回并要求返工］。
+    - 预期：状态 **Rejected**。
+    - 不附照片时提交不了（浏览器会提示该项必填）。
+19. **worker-2**（即 G 段的打回通知）：打开 `/worker/notifications`。
+    - 预期："Unread: 1"，消息为 "Completion evidence for job "UAT garden tidy-up" was rejected. Please rework the job."
+    - 点这条消息，跳到 Assignment：
+      - 有 "Rejection reason" 卡片，显示原因和照片
+      - 时间线多了 "Sent back"
+      - 有 "Raise a dispute" 表单（本单不用）
+      - 可以重新提交完工证据
+20. 再选 2 张新图片，点 **Submit evidence**。
+    - 预期：回到 **Evidence submitted**。
+21. **requester-1**：刷新后点 **Confirm acceptance**［确认验收］。
+    - 预期：弹出 "Confirm acceptance / The worker will receive NZ$200.00 / Cancel / Confirm"。点 **Confirm** 后状态变为 **Accepted**［已验收］。
+22. 在 "Rate the worker" 选 5，点 **Submit rating**［提交评分］。
+    - 预期：显示 "Rated 5"。
+23. 在 "This worker" 区点 **Favorite this worker**［收藏这位工人］。
+    - 预期：变成 "Favorited" 和 "Remove"。旁边有 **Block this worker**。
+    - **保留这个收藏**，H 段要用。
+24. **worker-2**：打开 `/worker/earnings`。
+    - 预期：
+      - "Ready for payout" **NZ$200.00**（这一单的全额）
+      - "Locked in assignments" 显示演示单的锁定金额
+      - "Total paid out" 显示历史打款
+25. **operator-1**（窗口 op.localhost）：打开 `http://op.localhost:5173/operator/payouts`。
+    - 预期：顶部有 "Test payout" 提示，"Payable now" 为 **NZ$340.00**（本单 200 加上演示数据里的 140）。
+    - 另有 "Workers"、"Last payout" 和 **Run payout**［执行打款］。
+    - 打款记录里已有一行演示数据 NZ$90.00。
+26. **发放 Additional Bonus**：在 "Grant Additional Bonus" 区填：
+    - Worker id：`worker-2`
+    - Amount (NZD)：`25`
+    - Reason：`UAT thank-you bonus`
+
+    点 **Grant bonus**［发放奖励］。
+    - 预期：显示 "Additional Bonus granted."，Payable now 变为 **NZ$365.00**。
+    - worker-2 的收入页 Ready for payout 变为 **NZ$225.00**。
+27. 点 **Run payout**。
+    - 预期：弹窗 "Confirm payout / Workers to pay: 2 / Actual payout: NZ$365.00"。点 **Confirm payout NZ$365.00** 后，打款记录新增一行。
+28. **worker-2**：刷新 `/worker/earnings`。
+    - 预期：Ready for payout **NZ$0.00**，Total paid out 增加 **NZ$225.00**，Payout history 新增一行 NZ$225.00。
+29. **operator-2**（窗口 op2.localhost）：分别打开 `/operator/payouts` 和 `/operator/recoveries`。
+    - 预期：都显示 403 "You don't have access to this page"。
+    - 侧栏里没有 Recovery。
 
 ### D. 支线
-16. **Variation**：Worker 在进行中的单上提出追加工作和金额，Requester 分别试「同意」和「拒绝」。
-17. **改价 / 取消**：Requester 对还没被抢的单改价，再取消一张，确认退款提示。
-18. **Worker 退出 / 放弃**：在开工前退出一张单、在开工后放弃一张单。确认 Requester 端的提示，以及「一键重新发布」会预填原单内容。
-19. **Favorite**：Requester 在已完成的单上标记 Worker 为 Favorite，再取消标记。
-20. **送货类发单**：选 delivery，填取货地址、送达地址、取货单号、货物尺寸和重量，确认 Worker 端都能看到。
-21. **沟通**：Assignment 页的聊天，双方互发消息。
-22. **Credential**：Worker 上传资质，Operator 在「Credential」页审核。确认需要该资质的 Category 只对审核通过的 Worker 可见。
+
+30. **Variation（追加工作）**：已实测，步骤在 I 段的送货单里。
+31. **改价**（已实测）：requester-1 发一张新单，例如：
+    - Category：House cleaning
+    - Job title：`UAT kitchen deep clean`
+    - Job price：`150`
+
+    预期小结为 7.80 / 157.80。发布后在 "Change price or cancel" 区把 New job price 改为 `180`，点 **Update price**［更新价格］。
+    - 预期：不弹窗，直接显示 Job price **NZ$180.00**、Service Fee **NZ$9.30**、Total due **NZ$189.30**。
+    - 如果先走 H 段，就用 H 段这张单。
+32. **取消**（已实测）：在同一张单上点 **Cancel job**［取消工单］。
+    - 预期：弹窗 "Cancel this job / Cancelling will refund what you paid for this job: Job price NZ$180.00, Service Fee NZ$9.30"。
+    - 点弹窗里的 **Cancel job** 后，状态 **Cancelled**［已取消］，出现 "Refunded" 卡片：Job price NZ$180.00 和 Service Fee NZ$9.30。
+    - 列表里这一单的平台服务费显示 NZ$0.00。
+33. **开工后放弃 → 重新发布**（已实测）：
+    - worker-2 打开演示单 "Assemble two flat-pack wardrobes" 的 Assignment（在 `/worker/assignments` 点进去），点 **Abandon this assignment**。
+      - 预期弹窗："Abandon this assignment? / Abandoning now will take the heaviest deduction from your Reliability score, and this job will expire."
+      - 点弹窗里的 **Abandon this assignment** 后，跳到 `/worker/assignments`，显示 "Assignment abandoned."，这一单在 Completed 下显示 Withdrawn。
+    - requester-1 打开这张单的详情：
+      - 预期：状态 **Expired**［已过期］，提示 "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded."
+      - 有按钮 **Re-publish this job**［重新发布］。
+      - 点它会进入发布页，标题、描述、Category、地址和价格 NZ$150.00 都已预填，日期重置为明天 09:00。
+    - 开工前放弃、Grab 后取消（会显示 "Amounts after cancelling" 和 Call-out Fee）本轮按代码和 e2e，没有实测。
+34. **Favorite / Block**：C 段第 23 步已收藏。点 **Remove** 可以取消收藏；**Block this worker** 按代码。
+35. **送货类发单**：见 I 段。
+36. **聊天**（已实测）：页面上**没有进入聊天的链接**（已知问题），要手动输入地址。
+    - worker-2 打开任一个自己的 Assignment，地址是 `/worker/assignments/<id>`。把 `<id>` 告诉 Requester。
+    - 双方各自打开 `/assignments/<id>/chat`，在 "Message" 输入框里打字，点 **Send**。
+    - 预期：双方都能看到对方的消息，标为 "Worker · 时间" 或 "Requester · 时间"。
+37. **Credential**（按代码）：
+    - Worker 打开 `/worker/credentials`，在 "Submit an application" 区选 Credential type、填 Licence number（例如 `EW 123456`），在 ID photo 选 1 张图片，点 **Submit application**［提交申请］。
+      - 预期：状态 "Under review"。
+    - operator 打开 `/operator/credentials`（侧栏 "Credential review"），点 **Approve**［通过］或 **Reject**。
+    - 需要该资质的 Category（如 Plumbing）只对审核通过的 Worker 可见。
 
 ### E. Operator 后台
-23. Job 列表的筛选，Job 详情里的时间线和账目。
-24. Category：新建、编辑费率。Tier：看等级规则。开放阶段：Priority Window 的配置。
 
-### F. 手机端体验
-25. 用 Chrome DevTools 的手机尺寸（iPhone 14）走一遍 C 段的 Worker 部分：找活、抢单、签到、拍照上传、收入。
+38. **Job 列表和详情**（已实测）：
+    - `/operator/jobs` 有筛选 All / Open / In progress。
+    - 详情显示 Job、Address、Time window、Job price、Status、Requester（Name / Phone）、Current worker（Name / Phone / Tier）、Assignment status。
+    - **没有时间线和账目**（旧文档写错了）。
+    - 注意：列表的 Status 列对已验收的单也显示 "Grabbed"（见第 7 节）。
+39. **Category**（按代码）：`/operator/categories` 列出 Call-out Fee、Min. photos、Warranty (days)、Service Fee、Price Guide。
+    - 点 **Edit** 可以修改参数，点 **Save changes**［保存修改］保存。
+    - 可以 **Deactivate** / **Activate**。
+40. **Tier 和开放阶段**：见 H 段。
+
+### F. 手机端体验（按代码，未实测）
+
+41. 用 Chrome DevTools 的手机尺寸（iPhone 14），走一遍 C 段的 Worker 部分：找活、抢单、签到、上传照片、收入。
+    - 真机上 "Take photo" 会直接打开后置相机。
+
+### G. 打回通知（已实测）
+
+42. 已并入 C 段第 18–19 步。
+    - 另外检查：有未读消息时，worker-2 页头的铃铛显示 "Notifications (1 unread)"。
+
+### H. 开放阶段：Favorite 优先期和 Priority Window（已实测）
+
+> 开放阶段只对开始时间在 1 小时之后的单生效。默认时间是明天 09:00，满足这个条件。
+
+43. **Favorite 优先期**：前提是 C 段第 23 步 requester-1 已收藏 worker-2。
+    - requester-1 发 "UAT kitchen deep clean"（House cleaning，NZ$150）。
+    - worker-1（窗口 w1.localhost）打开 `/worker/jobs`：
+      - 预期：**看不到这张单**；直接输入它的详情地址会返回 404。
+      - 默认的 Favorite 优先期是 30 分钟。
+    - worker-2 能看到这张单，也能抢。
+    - 这张单留给 D 段第 31–32 步改价和取消。
+44. **operator-1** 打开 `/operator/tiers`：
+    - 把 Skilled 的 "Min. completed Jobs" 改为 `1`，Senior 的也改为 `1`，点 **Save changes**。
+    - 目的：让 worker-2（演示数据里已有完成单）升到 Senior，Priority Window 才会生效。
+    - 高一级 Tier 的门槛不能低于低一级，否则保存会报错。所以两个都要改。
+45. **operator-1** 打开 `/operator/open-phases`：
+    - 把 "Favorite-only period (minutes)" 改为 `0`，"Priority Window (minutes)" 保持 `10`，点 **Save changes**。
+    - 保存后没有成功提示（见第 7 节），刷新能看到新值。
+46. requester-1 发 I 段的送货单（发单后先别抢）。worker-1 打开 `/worker/jobs`：
+    - 预期：卡片和详情都显示 **"Opens in 10 min"**［10 分钟后开放］，**Grab this job** 不可点。
+    - worker-2（Senior）可以直接抢。
+
+### I. 送货类单 + Variation + Requester 一方转为 Dispute（已实测）
+
+47. requester-1 在 `/requester/jobs/new` 填写：
+    - Category：**Delivery**
+    - Job title：`UAT deliver a bookshelf`
+    - 取货地址：`12 Valley Road / Mount Eden / Auckland / 1024`
+    - Drop-off 地址：`5 Queen Street / Auckland Central / Auckland / 1010`
+    - Pickup reference：`ORDER-123`
+    - Size：选一项，Weight (kg)：`25`
+    - Job price：`80`
+
+    预期：小结 80.00 / 4.30 / 84.30。发布后状态 Waiting for a worker。
+48. worker-2 打开这张单的详情。
+    - 预期：显示 Size、Weight 和 "No warranty"。
+    - 点 **Grab this job**。时间线里多了 "Picked up"，签到区换成 "Photo at pickup" 和 **Pick up**［取货］。
+49. 选 1 张新图片，点 **Pick up**（送货类 1 张即可）。
+    - 预期：状态 Picked up，出现 Completion evidence 和 Propose a variation 两个区。
+50. **Variation**：在 Propose a variation 区填：
+    - Additional amount (NZD)：`20`
+    - What's the extra work?：`Carry it up to the 3rd floor, no lift.`
+
+    点 **Send for approval**［提交待批准］。
+51. requester-1 刷新详情。
+    - 预期：卡片 "Variation from the worker"，显示：
+      - Additional amount **NZ$20.00**
+      - Details
+      - Additional Service Fee **NZ$1.00**
+      - 按钮 **Approve** / **Reject**
+52. 点 **Approve**。
+    - 预期：卡片变为 "Approved variations (charged separately, not included in the total above)"。
+    - 列表里这一单的平台服务费变为 NZ$5.30（4.30 + 1.00）。
+    - Reject 的分支可以另提一个 Variation 来试（按代码）。
+53. worker-2 选 2 张新图片，点 **Submit evidence**。requester-1 按 C 段第 18 步打回一次。worker-2 再提交一次。
+54. requester-1 刷新。
+    - 预期：打回区变成 "Dispute this work … Submitting again opens a Dispute…"，按钮是 **Open a Dispute**［提交 Dispute］。
+    - 填原因和照片后提交：状态变为 **In dispute**［Dispute 中］，显示 "Waiting for the Operator's decision"。
+
+### J. Worker 一方发起 Dispute + Operator 查看证据（已实测）
+
+55. worker-2 打开演示单 "Water-blast exterior walls"（状态 Rejected）。
+    - 在 "Raise a dispute" 区，"Describe what went wrong" 填 `The stains were there before I started.`（必填）。
+    - "Add photos" 可选，最多 5 张。
+    - 点 **Submit dispute**［提交 Dispute］。
+    - 预期：状态 **In dispute**，表单消失。
+56. operator-1 或 operator-2：点侧栏的 **Dispute**（天平图标，#1299；中文界面也显示 "Dispute"），进入 `/operator/disputes`，侧栏 Dispute 高亮。
+    - 预期：列表包含 "Water-blast exterior walls"、"Steam-clean lounge carpet" 和 "UAT deliver a bookshelf"。
+57. 点进任一条，进入证据页 `/operator/disputes/<assignmentId>`。
+    - 预期分区：
+      - "Ruling status: Not ruled"
+      - Completion evidence
+      - Rework（打回原因，以及 "Completion photos at the time of this rejection"）
+      - Variations（送货单显示上面那笔 NZ$20）
+      - Dispute statement
+      - Chat history
+    - **没有裁决按钮**，这是预期的，属于不在本轮的范围。
+
+### K. Recovery（追偿）处理（已实测）
+
+58. 页面上没有能产生 Recovery 的操作。在 `~/labors-uat` 下运行这条命令，给 worker-1 造一笔 NZ$50 的 Recovery：
+
+```bash
+npx tsx --env-file=.env -e '
+import { Pool } from "pg";
+import { PostgresRepository } from "./app/db/postgres-repository";
+(async () => {
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  await new PostgresRepository(pool).appendLedgerEntry({ at: new Date(), from: "RECOVERY:worker-1", to: "GUARANTEE", amount: 5000, memo: "UAT recovery fixture" });
+  await pool.end();
+  console.log("已写入 worker-1 的 NZ$50.00 Recovery");
+})();
+'
+```
+
+59. operator-1 打开 `/operator/recoveries`。
+    - 预期：一行 "Worker 1 / NZ$50.00" 和按钮 **Handle**［处理］。
+    - 没有数据时显示 "No outstanding recovery."
+60. 点 **Handle**，打开 "Handle recovery" 抽屉，里面有三个表单。先在 Write off 表单填 Amount `20`、Reason `Negotiated settlement`，点 **Write off**［核销］。
+    - 预期：余额变为 **NZ$30.00**，显示 "Write-off NZ$20.00"。
+61. 在 Mark as collecting 表单填 Reason `Reminder letter sent`，点 **Mark as collecting**［标为催收中］。
+    - 预期：状态显示 "Collecting"。
+62. 在 Record collection 表单填 Amount `30`、Reason `Paid in cash`，点 **Record collection**［登记收回］。
+    - 预期：余额归零，这一行从列表消失。
+
+### L. `/account` 显示名（已实测）
+
+63. requester-1 点页头的 **Account**（`/account`）。在 "Display name" 填 `Alice Requester`，点 **Save**。
+    - 预期：刷新后还在。
+    - 注意：保存后没有成功提示（见第 7 节）。
+64. operator-1 打开这位 Requester 的任一张单 `/operator/jobs/<id>`。
+    - 预期：Requester 的 Name 显示 "Alice Requester"。
+65. 清空 Display name 后点 Save，名字被清除。输入超过 80 个字符：
+    - 预期：提示 "The name is limited to 80 characters."
 
 ---
 
-## 7. 问题怎么反馈给我
+## 7. 已知问题（实测发现，验收时遇到不用重复报）
 
-每条问题写上：步骤编号、账号、预期、实际，附截图。
-直接贴给我即可，我会归到对应的票或父票上；会阻断的问题马上开票修。
+| 位置 | 现象 |
+|---|---|
+| `/`（登录后） | 首页没有进入各角色的入口，还显示 "Log in" 按钮 |
+| `/worker/assignments/:id` 提交时 | 获取位置没有超时；不理浏览器的位置弹窗，按钮会一直停在 "Getting location…" |
+| `/account` | 点 Save 后没有任何成功提示 |
+| `/operator/open-phases` | 点 Save changes 后没有成功提示 |
+| 全站 | 没有进入 `/assignments/:id/chat` 的链接 |
+| `/operator/jobs` | 已验收的单在 Status 列仍显示 "Grabbed" |
+| `/operator/payouts` | 打款完成后，之前的 "Additional Bonus granted." 提示还留在页面上 |
+| `/requester/jobs/new` 预览 | 没有任何优先候选人时，"Expected to go public" 仍按最坏情况显示约 40 分钟，实际发布后可以立即抢 |
+| `/worker/assignments/:id` | Variation 被批准后，Worker 页面上看不到批准状态 |
+| `npm run scheduler` | 构建后的产物按生产环境处理，本地缺 AWS 短信配置时直接退出；本地请用第 5 节的 tsx 命令 |
 
-## 8. 收尾
+## 8. 问题怎么反馈给我
+
+每条问题写上：步骤编号、账号、页面地址、预期、实际，附截图。
+直接贴给我即可，我会归到对应的票或父票上；阻断验收的问题会马上开票修。
+
+## 9. 收尾
 
 ```bash
-# 停掉 npm run dev（Ctrl-C），然后：
+# 停掉 npm run dev（和调度进程，如果开了）：在各自终端按 Ctrl-C，然后：
 container stop labors-uat-pg && container rm labors-uat-pg
 cd ~/dev/labors && git worktree remove --force ~/labors-uat
 ```
