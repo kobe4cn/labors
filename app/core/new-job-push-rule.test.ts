@@ -55,7 +55,12 @@ async function setup() {
       jobExpiryRule({ repo }),
       newJobPushRule({
         repo,
-        notifier: new SmsNotifier({ inner: pushNotifier, sms, users: repo }),
+        notifier: new SmsNotifier({
+          inner: pushNotifier,
+          sms,
+          users: repo,
+          clock,
+        }),
         clock,
       }),
     ],

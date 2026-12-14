@@ -26,6 +26,7 @@ const state = vi.hoisted(() => ({
   poolCalls: 0,
   repoCalls: 0,
   marketplaceSms: [] as unknown[],
+  marketplaceClock: [] as unknown[],
   stores: [] as WarrantyClaimStore[],
   notifiers: [] as FakeNotifier[],
   smsNotifierDeps: [] as SmsNotifierDeps[],
@@ -183,6 +184,7 @@ vi.mock("./marketplace", async (importOriginal) => {
     ...actual,
     createMarketplace: (deps: Parameters<typeof actual.createMarketplace>[0]) => {
       state.marketplaceSms.push(deps.sms);
+      state.marketplaceClock.push(deps.clock);
       return actual.createMarketplace(deps);
     },
   };
@@ -205,6 +207,7 @@ beforeEach(() => {
   state.poolCalls = 0;
   state.repoCalls = 0;
   state.marketplaceSms = [];
+  state.marketplaceClock = [];
   state.stores = [];
   state.notifiers = [];
   state.smsNotifierDeps = [];
@@ -1206,6 +1209,9 @@ describe("通知的服务端组装（#538）", () => {
     expect(deps.users).toBe(state.repo);
     // #796：短信出口来自 getServerSmsSender（同一个实例，一条短信出口）。
     expect(deps.sms).toBe(getServerSmsSender());
+    // #1178：SmsNotifier 与 createMarketplace 共用同一份 serverClock。
+    expect(state.marketplaceClock).toHaveLength(1);
+    expect(deps.clock).toBe(state.marketplaceClock[0]);
     // createMarketplace 的 sms（Requester 侧提醒短信）也是同一个出口。
     expect(state.marketplaceSms).toHaveLength(1);
     expect(state.marketplaceSms[0]).toBe(getServerSmsSender());
