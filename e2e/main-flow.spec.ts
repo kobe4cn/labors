@@ -2200,6 +2200,26 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #1171（zh-CN 术语统一 4/5）：Operator 侧栏导航的「争议」改成 Dispute。
+  // 单跑（-g 过滤）时上一步的登录被跳过，落在 /login 才补登录。断言完
+  // 切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
+  test("Operator 侧栏 zh-CN：Dispute 入口保留英文，导航不含「争议」（#1171）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/categories");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/categories");
+    }
+    await switchLang(page, "zh-CN", "/operator/categories");
+    const nav = page.getByRole("navigation", { name: "运营主导航" });
+    // 正向：Dispute 入口存在且唯一（#1101：否定断言之前先断言目标存在）。
+    await expect(nav.getByRole("link", { name: "Dispute" })).toHaveCount(1);
+    await expect(nav).not.toContainText("争议");
+    await switchLang(page, "en", "/operator/categories");
+    await expect(
+      page.getByRole("navigation", { name: "Operator main navigation" }),
+    ).toHaveCount(1);
+  });
+
   // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
   // 步已登录（发码 60 秒限频，整场只登录一次），这里直接复用会话。
   // run.ts 起场会把 newcomer 并发上限放宽到 10（#482 决定 A：主链路里
@@ -5627,6 +5647,11 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", "/worker/me");
     await expect(reliabilityCard).toContainText("拒绝返修");
     await expect(reliabilityCard).toContainText("返修超时");
+    // #1171：Worker 主导航 zh-CN 的 aria-label 是「工人主导航」，页面
+    // 不再有「争议」（先断言导航存在，再做否定断言）。
+    const workerNav = page.getByRole("navigation", { name: "工人主导航" });
+    await expect(workerNav).toHaveCount(1);
+    await expect(page.locator("body")).not.toContainText("争议");
     // 切回英文键（否定断言之前先断言目标存在，见上）。
     await expect(
       reliabilityCard.getByText("Warranty repair refused"),

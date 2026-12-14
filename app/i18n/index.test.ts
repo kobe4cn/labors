@@ -235,6 +235,78 @@ describe("i18n 字典", () => {
     }
   });
 
+  // #1171（术语统一 4/5）：Worker 字典的 zh-CN 值不再出现「译成中文」栏的
+  // 英文术语；Dispute、Variation、Tier、Reliability、Credential、Service
+  // Area 等保留的专有词不匹配。按词扫描，避免子串误伤（如 Grabed）。
+  it("Worker 字典的 zh-CN 值不含 Job / Worker / Requester / Operator / Assignment / Grab / Payout / Check-in（#1171）", () => {
+    const scoped = Object.entries(dictionaries["zh-CN"]).filter(([key]) =>
+      key.startsWith("worker."),
+    );
+    expect(scoped.length).toBeGreaterThan(0);
+    for (const [key, message] of scoped) {
+      expect(message, `${key} 仍含英文术语`).not.toMatch(
+        /\b(Job|Worker|Requester|Operator|Assignment|Grab|Payout|Check-in)\b/,
+      );
+    }
+  });
+
+  // #1171：钉住 Worker 侧 5 个新译名与 Operator 导航的 Dispute（错成别的
+  // 中文也会红）。
+  it("Worker 字典与 Operator 导航 Dispute 的 zh-CN 译名（#1171）", () => {
+    const expected: [MessageKey, string][] = [
+      ["worker.shell.navLabel", "工人主导航"],
+      [
+        "worker.assignment.variation.pending.hint",
+        "发单方回应后才能提交完工凭证。",
+      ],
+      [
+        "worker.assignment.variation.rejected.timeoutHint",
+        "发单方未在 2 小时内回应，这条 Variation 超时视为拒绝。",
+      ],
+      [
+        "worker.assignment.variation.error.amount.cumulativeCapExceeded",
+        "改动太大，请让发单方另发一张工单。",
+      ],
+      ["worker.me.reliability.disputeLoss", "Dispute 败诉"],
+      ["common.nav.operator.disputes", "Dispute"],
+    ];
+    for (const [key, value] of expected) {
+      expect(t("zh-CN", key), key).toBe(value);
+    }
+  });
+
+  // #1171：「争议」一律写 Dispute（#1115 译名表），此后 zh-CN 字典的值里
+  // 不再有「争议」。
+  it("zh-CN 字典的值不含「争议」（#1171）", () => {
+    for (const [key, message] of Object.entries(dictionaries["zh-CN"])) {
+      expect(message, `${key} 仍写「争议」`).not.toContain("争议");
+    }
+  });
+
+  // #1171 对应验收标准 3：en 字典不受影响，6 个改动的键保持原文。
+  it("en 字典的 6 个改动键保持原文（#1171）", () => {
+    const expected: [MessageKey, string][] = [
+      ["worker.shell.navLabel", "Worker main navigation"],
+      [
+        "worker.assignment.variation.pending.hint",
+        "You can submit completion evidence once the requester responds.",
+      ],
+      [
+        "worker.assignment.variation.rejected.timeoutHint",
+        "The requester didn't respond within 2 hours, so this variation is treated as rejected.",
+      ],
+      [
+        "worker.assignment.variation.error.amount.cumulativeCapExceeded",
+        "This change is too big. Ask the Requester to post a new Job.",
+      ],
+      ["worker.me.reliability.disputeLoss", "Dispute lost"],
+      ["common.nav.operator.disputes", "Dispute"],
+    ];
+    for (const [key, value] of expected) {
+      expect(t("en", key), key).toBe(value);
+    }
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });
