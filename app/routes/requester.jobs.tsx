@@ -23,7 +23,7 @@ import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
 import { ClipboardList } from "../ui/icons";
-import { requesterJobRows } from "../requester/job-rows";
+import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import { requesterStatusKey } from "../requester/status-label";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
@@ -56,6 +56,12 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 不是成员的 Organization 静默不显示（不走 commands.listOrganizationJobs，
   // 它对非成员抛 403）。仍然内存过滤、不加 SQL 查询（#48 的决定评论）。
   const memberOrganizations = await repo.listOrganizationsForUser(user.id);
+  // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：这两格取付款记录。
+  // 候选只含本人和所属 Organization 名下的这两种单，一次批量取回。
+  const payments = await paymentsForJobRows(repo, jobs, [
+    user.id,
+    ...memberOrganizations.map((org) => org.id),
+  ]);
   // 个人行与各 Organization 的行合并后按 publishedAt 倒序（比较写法同
   // app/requester/job-rows.ts：同秒按 id 稳定排序）。合并前从 jobs 取出
   // publishedAt 带在每一项上，取不到的项过滤掉。
@@ -72,12 +78,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     });
   const merged = [
     ...withPublishedAt(
-      requesterJobRows(user.id, jobs, assignments, ledger),
+      requesterJobRows(user.id, jobs, assignments, ledger, payments),
       null,
     ),
     ...memberOrganizations.flatMap((org) =>
       withPublishedAt(
-        requesterJobRows(org.id, jobs, assignments, ledger),
+        requesterJobRows(org.id, jobs, assignments, ledger, payments),
         org.name,
       ),
     ),

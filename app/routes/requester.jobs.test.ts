@@ -429,6 +429,173 @@ describe("/requester/jobs loader：Organization 名下的 Job（#985）", () => 
     expect(data.rows[0]!.id).toBe(mine.id);
     expect(data.rows.some((row) => row.id === strangerJob.id)).toBe(false);
   });
+
+  describe("/requester/jobs loader：待付款 / 支付失败的单金额取付款记录（#695 Q1=A）", () => {
+    const timeWindow = {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    };
+
+    /** 走待付款流程落一张单（price / fee 就是付款记录里的金额）。 */
+    async function saveAwaitingPaymentJob(
+      requesterId: string,
+      price: number,
+      fee: number,
+    ) {
+      return state.repo!.saveJobAwaitingPayment(
+        {
+          requesterId,
+          title: `Job ${price}`,
+          description: { text: "Pay first", lang: "en" },
+          price,
+          timeWindow,
+          status: "open",
+          publishedAt: new Date("2027-01-04T00:00:00Z"),
+        },
+        { price, fee },
+      );
+    }
+
+    /** 付款成功时记的两笔分录（金额与付款记录相同）。 */
+    function paidEntries(jobId: string, price: number, fee: number) {
+      const at = new Date("2027-01-05T00:00:00Z");
+      return [
+        {
+          at,
+          from: "REQUESTER:requester-1",
+          to: `SECURED:${jobId}`,
+          amount: price,
+          jobId,
+          memo: "Secure Job price",
+        },
+        {
+          at,
+          from: "REQUESTER:requester-1",
+          to: "FEE",
+          amount: fee,
+          jobId,
+          memo: "Service Fee",
+        },
+      ];
+    }
+
+    it("一页列表只调一次 getJobPayments，参数只含本人和所属 Organization 名下的待付款类 Job；getJobPayment 一次都不调；两格是付款记录的金额", async () => {
+      const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+      // 本人：待付款的单。
+      const myPending = await saveAwaitingPaymentJob("requester-1", 30_000, 1_500);
+      // 本人：付款成功、已记账的单（status 回到 open，付款记录还留着）。
+      const myPaid = await saveAwaitingPaymentJob("requester-1", 45_000, 2_000);
+      await state.repo!.settleJobPayment(
+        myPaid.id,
+        "succeeded",
+        paidEntries(myPaid.id, 45_000, 2_000),
+      );
+      // 本人所属的 Organization：支付失败的单。
+      const organization = await state.repo!.createOrganizationWithAdmin(
+        { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+        "requester-1",
+      );
+      const orgFailed = await saveAwaitingPaymentJob(
+        organization.id,
+        50_000,
+        2_500,
+      );
+      await state.repo!.settleJobPayment(orgFailed.id, "failed", []);
+      // 别人的待付款单、不是本人所属的 Organization 的支付失败单。
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000009",
+        role: "requester",
+      });
+      const strangerPending = await saveAwaitingPaymentJob(
+        "requester-2",
+        60_000,
+        3_000,
+      );
+      const otherOrg = await state.repo!.createOrganizationWithAdmin(
+        { name: "Other Co", nzbn: "9429035681279", createdAt: new Date() },
+        "requester-2",
+      );
+      const otherOrgFailed = await saveAwaitingPaymentJob(
+        otherOrg.id,
+        70_000,
+        3_500,
+      );
+      await state.repo!.settleJobPayment(otherOrgFailed.id, "failed", []);
+
+      const paymentsSpy = vi.spyOn(state.repo!, "getJobPayments");
+      const singleSpy = vi.spyOn(state.repo!, "getJobPayment");
+
+      const data = (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }),
+      )) as {
+        rows: Array<{
+          id: string;
+          status: string;
+          jobPriceCents: number;
+          serviceFeeCents: number;
+          organizationName: string | null;
+        }>;
+      };
+
+      // 先断言行数，再逐行断言（每张单恰好一行，否定断言不空过）。
+      expect(data.rows).toHaveLength(4);
+      expect(data.rows.some((row) => row.id === strangerPending.id)).toBe(false);
+      expect(data.rows.some((row) => row.id === otherOrgFailed.id)).toBe(false);
+      const rowOf = (id: string) => {
+        const matches = data.rows.filter((row) => row.id === id);
+        expect(matches).toHaveLength(1);
+        return matches[0]!;
+      };
+      expect(rowOf(myPending.id)).toMatchObject({
+        status: "pendingPayment",
+        jobPriceCents: 30_000,
+        serviceFeeCents: 1_500,
+        organizationName: null,
+      });
+      expect(rowOf(orgFailed.id)).toMatchObject({
+        status: "paymentFailed",
+        jobPriceCents: 50_000,
+        serviceFeeCents: 2_500,
+        organizationName: "Kiwi Builders Ltd",
+      });
+      // 已记账的单照旧取账本，付款记录不改变它。
+      expect(rowOf(myPaid.id)).toMatchObject({
+        status: "open",
+        jobPriceCents: 45_000,
+        serviceFeeCents: 2_000,
+        organizationName: null,
+      });
+      expect(rowOf(mine.id)).toMatchObject({
+        status: "open",
+        jobPriceCents: 12_000,
+        serviceFeeCents: 0,
+        organizationName: null,
+      });
+
+      expect(paymentsSpy).toHaveBeenCalledTimes(1);
+      expect(paymentsSpy.mock.calls).toHaveLength(1);
+      // 按集合比对，不依赖顺序。
+      expect(new Set(paymentsSpy.mock.calls[0]![0])).toEqual(
+        new Set([myPending.id, orgFailed.id]),
+      );
+      expect(singleSpy).toHaveBeenCalledTimes(0);
+    });
+
+    it("列表里没有待付款类的 Job 时，getJobPayments 一次都不调", async () => {
+      const { requesterJobs, cookie } = await loginWithPersonalJob();
+
+      const paymentsSpy = vi.spyOn(state.repo!, "getJobPayments");
+      const data = (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }),
+      )) as { rows: unknown[] };
+
+      expect(data.rows).toHaveLength(1);
+      expect(paymentsSpy).toHaveBeenCalledTimes(0);
+    });
+  });
+
+
 });
 
 describe("/requester loader：入口 302 到 /requester/jobs", () => {

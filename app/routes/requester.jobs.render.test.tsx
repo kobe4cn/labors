@@ -174,6 +174,94 @@ describe("/requester/jobs 渲染（en）", () => {
   });
 });
 
+describe("/requester/jobs 渲染：待付款 / 支付失败的单金额取付款记录（#695 Q1=A）", () => {
+  // 支付失败的单还没记账：loader 下发的两格是付款记录里的金额（12000 /
+  // 630），不是账本净额 0。
+  const FAILED_ROW: (typeof ROWS)[number] = {
+    id: "job-failed",
+    title: "Fence painting",
+    status: "paymentFailed",
+    isDelivery: false,
+    timeWindow: "9 Jan 2027, 9:00 am – 11:00 am",
+    jobPriceCents: 12000,
+    serviceFeeCents: 630,
+    organizationName: null,
+  };
+
+  /** PC 表格里标题链接指向某张 Job 的那一行（<tr>…</tr>），恰好一行。 */
+  function tableRowOf(html: string, jobId: string): string {
+    const matches = (html.match(/<tr\b[\s\S]*?<\/tr>/g) ?? []).filter(
+      (row) => row.includes(`href="/requester/jobs/${jobId}"`),
+    );
+    expect(matches).toHaveLength(1);
+    return matches[0]!;
+  }
+
+  /** 一行里的各个单元格（<td>…</td>）。 */
+  function cellsOf(row: string): string[] {
+    return row.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
+  }
+
+  /** 手机卡片里标题链接指向某张 Job 的那一张（<li>…</li>），恰好一张。 */
+  function phoneCardOf(html: string, jobId: string): string {
+    const matches = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter(
+      (card) => card.includes(`href="/requester/jobs/${jobId}"`),
+    );
+    expect(matches).toHaveLength(1);
+    return matches[0]!;
+  }
+
+  it("PC 表格：徽章「Payment failed」，Job 价格与 Service Fee 两格是付款记录的金额，不是 NZ$0.00", () => {
+    const html = renderJobs([FAILED_ROW]);
+
+    // 先断言这一行存在且唯一、列数齐全（标题、状态、时间窗口、Job
+    // 价格、Service Fee、Organization），再按下标取格。
+    const row = tableRowOf(html, "job-failed");
+    const cells = cellsOf(row);
+    expect(cells).toHaveLength(6);
+    expect(statusBadges(cells[1]!)).toHaveLength(1);
+    expect(statusBadges(cells[1]!)[0]).toContain("Payment failed");
+    expect(cells[3]).toContain("NZ$120.00");
+    expect(cells[4]).toContain("NZ$6.30");
+    expect(row).not.toContain("NZ$0.00");
+  });
+
+  it("手机卡片：同样的徽章与两笔金额，标签与金额成对出现", () => {
+    const html = renderJobs([FAILED_ROW]);
+
+    const card = phoneCardOf(html, "job-failed");
+    const badges = statusBadges(card);
+    expect(badges).toHaveLength(1);
+    expect(badges[0]).toContain("Payment failed");
+    expect(card).toMatch(
+      /Job price<\/span><span class="tabular-nums">NZ\$120\.00<\/span>/,
+    );
+    expect(card).toMatch(
+      /Service Fee<\/span><span class="tabular-nums">NZ\$6\.30<\/span>/,
+    );
+    expect(card).not.toContain("NZ$0.00");
+  });
+
+  it("zh-CN：徽章「支付失败」，两格金额相同", () => {
+    const html = renderJobs([FAILED_ROW], "zh-CN");
+
+    const cells = cellsOf(tableRowOf(html, "job-failed"));
+    expect(cells).toHaveLength(6);
+    expect(statusBadges(cells[1]!)[0]).toContain("支付失败");
+    expect(cells[3]).toContain("NZ$120.00");
+    expect(cells[4]).toContain("NZ$6.30");
+
+    const card = phoneCardOf(html, "job-failed");
+    expect(statusBadges(card)[0]).toContain("支付失败");
+    expect(card).toMatch(
+      /工单价格<\/span><span class="tabular-nums">NZ\$120\.00<\/span>/,
+    );
+    expect(card).toMatch(
+      /平台服务费<\/span><span class="tabular-nums">NZ\$6\.30<\/span>/,
+    );
+  });
+});
+
 describe("/requester/jobs 渲染：Organization 名下的 Job（#985）", () => {
   it("Organization 的行在表格单元格与手机卡片里都显示名称；个人行不显示", () => {
     const html = renderJobs(ORG_ROWS);
