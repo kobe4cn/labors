@@ -6592,6 +6592,14 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       nzbn: "1234567890123",
     });
 
+    // 管理员先发起一个 SetupIntent（本 org 有了 Customer）：被拒的调用
+    // 带的是真实存在的 intent id，权限检查若晚于 getSetupIntent，下面
+    // 的 spy 能看出来。spy 在所有被拒调用之前建。
+    const started = await a.startOrganizationPaymentMethodSetup(org.id);
+    const intentId = [...payments.setupIntents.keys()][0];
+    const getSetupIntent = vi.spyOn(payments, "getSetupIntent");
+    const detach = vi.spyOn(payments, "detachPaymentMethod");
+
     // worker 直接造成 org 的管理员：403 只能来自角色检查（同 #1242）。
     const workerUser = await repo.createUser({
       id: "worker-9",
@@ -6605,7 +6613,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
     const w = commandsFor(workerUser, marketplace, organizations);
     await expectForbidden("worker 管理员确认绑定", () =>
-      w.confirmOrganizationPaymentMethodSetup(org.id, "seti_fake_1"),
+      w.confirmOrganizationPaymentMethodSetup(org.id, intentId),
     );
     await expectForbidden("worker 管理员解绑", () =>
       w.removeOrganizationPaymentMethod(org.id),
@@ -6624,7 +6632,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
     const b = commandsFor(userB, marketplace, organizations);
     await expectForbidden("Member 确认绑定", () =>
-      b.confirmOrganizationPaymentMethodSetup(org.id, "seti_fake_1"),
+      b.confirmOrganizationPaymentMethodSetup(org.id, intentId),
     );
     await expectForbidden("Member 解绑", () =>
       b.removeOrganizationPaymentMethod(org.id),
@@ -6636,7 +6644,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
     const c = commandsFor(userC, marketplace, organizations);
     await expectForbidden("非成员确认绑定", () =>
-      c.confirmOrganizationPaymentMethodSetup(org.id, "seti_fake_1"),
+      c.confirmOrganizationPaymentMethodSetup(org.id, intentId),
     );
     await expectForbidden("非成员解绑", () =>
       c.removeOrganizationPaymentMethod(org.id),
@@ -6646,7 +6654,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("不存在的 org 确认绑定", () =>
       a.confirmOrganizationPaymentMethodSetup(
         "00000000-0000-0000-0000-000000000000",
-        "seti_fake_1",
+        intentId,
       ),
     );
     await expectForbidden("不存在的 org 解绑", () =>
@@ -6656,16 +6664,12 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
 
     // 被拒的调用网关零调用（getSetupIntent 连读都没有，解绑没 detach）。
-    expect(payments.customers.size).toBe(0);
-    expect(payments.setupIntents.size).toBe(0);
-    const getSetupIntent = vi.spyOn(payments, "getSetupIntent");
-    const detach = vi.spyOn(payments, "detachPaymentMethod");
-    expect(getSetupIntent).not.toHaveBeenCalled();
-    expect(detach).not.toHaveBeenCalled();
+    expect(getSetupIntent).toHaveBeenCalledTimes(0);
+    expect(detach).toHaveBeenCalledTimes(0);
+    getSetupIntent.mockClear();
+    detach.mockClear();
 
-    // 管理员走通：发起 → 客户端完成 → 确认写入；summary 读得到掩码。
-    const started = await a.startOrganizationPaymentMethodSetup(org.id);
-    const intentId = [...payments.setupIntents.keys()][0];
+    // 管理员走通：客户端完成 → 确认写入；summary 读得到掩码。
     expect(started.clientSecret).toBe(
       payments.setupIntents.get(intentId)!.clientSecret,
     );
