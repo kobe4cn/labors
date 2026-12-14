@@ -6,9 +6,12 @@
 // scheduler.server.ts（测试只测那份）。
 //
 // 需要的环境变量：DATABASE_URL 与照片存储（S3_* 或 PHOTO_DIR）；不需要
-// SESSION_SECRET、APP_ORIGIN。启动第一步是外部服务配置的统一判定（#1352，
-// 规则在 app/config/external-services.ts）：不通过就打印点名变量的错误、
-// 退出码 1，此时还没连库、没起定时器。运行中收到 SIGTERM / SIGINT 时优雅退出
+// SESSION_SECRET、APP_ORIGIN。生产还必须配 BANK_ACCOUNT_ENCRYPTION_KEYS
+//（#1380）：调度进程本身不读写银行账号，但和 Web 服务共用同一个启动判定，
+// 没配、格式不对、等于开发回退密钥都起不来。启动第一步是外部服务配置的
+// 统一判定（#1352，规则在 app/config/external-services.ts）：不通过就打印
+// 点名变量的错误、退出码 1，此时还没连库、没起定时器。运行中收到
+// SIGTERM / SIGINT 时优雅退出
 // （#789）：createShutdown 先停 LISTEN 连接（独立 Client，不在
 // closeServerRepository 关的池里）、停表、等在飞的一轮（最多 25 秒）、
 // 关连接池后 exit(0)，超时则记一行日志后 exit(1)；连库检查或首次 LISTEN

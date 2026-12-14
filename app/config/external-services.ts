@@ -9,14 +9,25 @@
 // 服务的规则（缺 key、错 key 等），不要在别处另写启动校验（#1302 第 5 条
 // 「适配器选择收口到一处」）。
 //
-// 目前的规则（#1302 的决定）：
+// 目前的规则：
 // - Q1：PAYMENT_GATEWAY 是只给自动化测试（Vitest，由 vite.config.ts 的
 //   test.env 统一设）用的支付替身开关，生产环境设了任何非空值都拒绝启动。
 // - D2：开发和生产的差别只在 key——非生产环境遇到 Stripe 正式 key
 //   （STRIPE_SECRET_KEY 以 sk_live_ 开头、STRIPE_PUBLISHABLE_KEY 以
 //   pk_live_ 开头）拒绝启动，和 #1118「生产拒绝测试密钥」对称。
+//   （Q1、D2 是 #1302 的决定。）
+// - 银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEYS（#1380）：生产未配置、
+//   格式不对、等于开发回退密钥都拒绝启动；非生产未配置时放行（运行时
+//   回退到开发回退密钥）。规则表外的单独一段，见 evaluateExternalServices。
+//   调度进程走的是同一个判定：它本身不读写银行账号，生产也必须配这个变量。
 //
 // 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥。
+
+// 带 .ts 扩展名、引用只依赖 node 内置模块的密钥规则文件：本文件被
+// vite.config.ts 引用，Vite 8 对配置文件里不带扩展名的相对导入会打兼容性
+// 警告（#1352）。不要改成从 bank-account-crypto.server 引用——它一路 import
+// 仓库里不带扩展名的模块（env、ids……），警告会回来。
+import { bankAccountKeysProblem } from "../worker/bank-account-encryption-keys.ts";
 
 export type ExternalServicesInput = {
   /** 是否生产环境：调用方用 isProduction() 判好传进来。 */
@@ -96,6 +107,17 @@ export function evaluateExternalServices(
     if (rule.violated(configured(env[rule.variable]))) {
       errors.push(rule.message);
     }
+  }
+  // 银行账号加密密钥（#1380）。没进规则表：它的原因随配置而变（未设置、
+  // 第几项格式不对、用了开发回退密钥），Rule 的固定文案表达不了；解析规则
+  // 和文案都在 crypto 模块（#1376），运行时读取用的是同一份。只在生产判，
+  // 且必须拿原始值——configured() 会去掉首尾空白、把空白串当成没配，而
+  // 运行时的解析不 trim、含空白就拒绝：过了 configured()，「␠1:密钥␠」启动
+  // 能过、第一次加解密才报错；「␠␠␠」启动时报「未设置」、运行时却报
+  // 「格式不对」。
+  if (production) {
+    const problem = bankAccountKeysProblem(env.BANK_ACCOUNT_ENCRYPTION_KEYS, true);
+    if (problem !== undefined) errors.push(problem);
   }
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }

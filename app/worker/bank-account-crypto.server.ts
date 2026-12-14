@@ -8,8 +8,13 @@
 //（轮换时把新密钥放第一项、旧密钥留在后面，重新加密跑完再删）。
 // 调用时才读、每次重新解析、不缓存：Web 服务多实例，进程里不保存跨请求的
 // 状态；路由模块在 `npm run build` 时会被静态执行，不能在模块顶层读 env
-//（同 app/auth/secret.server.ts）。生产环境的启动校验由 #1380 接进
-// app/config/external-services.ts；在那之前，生产缺密钥会在第一次加解密时报错。
+//（同 app/auth/secret.server.ts）。密钥的格式、解析规则和「这份配置能不能
+// 用」的判定在同目录的 bank-account-encryption-keys.ts（#1380 拆出；本文件
+// 再导出它对外的东西，调用方照旧从本文件取）。生产 Web 和调度进程启动时
+// 先经统一判定检查这份配置（app/config/external-services.ts，#1380，调
+// bankAccountKeysProblem）：未配置、格式不对、等于开发回退密钥都拒绝启动。
+// 运行时的读取仍自己校验一遍——判定只在启动时做，脚本单独调用本模块
+// （回填、轮换）时拦住坏配置的还是这里。
 //
 // 银行账号是隐私数据：错误信息只写原因，绝不带明文、密文片段或密钥——
 // 加解密失败一律换成下面的固定文案，不把 Node 的原始错误（可能带 buffer
@@ -19,21 +24,27 @@ import { existsSync } from "node:fs";
 import {
   createCipheriv,
   createDecipheriv,
-  createHash,
   randomBytes,
 } from "node:crypto";
 
 import { isPlausibleUserId } from "../core/ids";
 import { isProduction } from "../env.server";
 import { parseNzBankAccount } from "./bank-account";
+import {
+  decodeBase64,
+  resolveBankAccountKeys,
+  type BankAccountKeys,
+} from "./bank-account-encryption-keys";
+
+export {
+  DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+  bankAccountKeysProblem,
+} from "./bank-account-encryption-keys";
+export type { BankAccountKeys } from "./bank-account-encryption-keys";
 
 const ENV_VAR = "BANK_ACCOUNT_ENCRYPTION_KEYS";
-const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
-
-const KEY_SPEC =
-  "应为逗号分隔的 <版本>:<32 字节 base64>，第一项是当前加密用的密钥，其余项只用于解密";
 
 const BAD_USER_ID = "银行账号加解密失败：userId 不是合法的用户 id";
 const REJECTED_PLAINTEXT = "银行账号加密失败：明文不是规范化的新西兰银行账号";
@@ -42,112 +53,11 @@ const UNKNOWN_KEY_VERSION = "银行账号解密失败：密文用的密钥版本
 const AUTH_FAILED =
   "银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker";
 
-/**
- * 开发 / 测试没有 BANK_ACCOUNT_ENCRYPTION_KEYS 时的回退密钥：版本 1，
- * 密钥是公开种子串的 SHA-256。只影响本地库里的密文；生产配了它会直接
- * 抛错（readBankAccountKeys）。不要改：改了本地库里已加密的账号就解不开。
- */
-export const DEV_BANK_ACCOUNT_ENCRYPTION_KEYS = `1:${createHash("sha256")
-  .update("labors-dev-bank-account-encryption-key")
-  .digest("base64")}`;
-
-// ---- 密钥配置 ----------------------------------------------------------
-
-interface ParsedKey {
-  version: number;
-  key: Buffer;
-}
-
-function keysFormatError(reason: string): Error {
-  return new Error(
-    `BANK_ACCOUNT_ENCRYPTION_KEYS 格式不对：${reason}。${KEY_SPEC}`,
-  );
-}
-
-/** 版本号：不带前导零的十进制正整数（同一个版本只有一种写法）。 */
-const VERSION_PATTERN = /^[1-9][0-9]*$/;
-/**
- * 先整体挡掉非可打印 ASCII（空白含「只有空白」、控制字符、非 ASCII 近形
- * 字符），不做 trim；之后的检查逐项给出更具体的原因。
- */
-const KEY_LIST_CHARS = /^[\x21-\x7e]*$/;
-/**
- * base64 文本只许这些字符：Buffer.from(text, "base64") 会静默跳过非法
- * 字符（`!`、空白都跳），不先挡的话拼错的密钥也能解码出 32 字节。
- */
-const BASE64_CHARS = /^[A-Za-z0-9+/]+={0,2}$/;
+// ---- 密钥配置（读 env；规则见 bank-account-encryption-keys.ts）----------
 
 /**
- * 严格 base64 解码：含非法字符、补位不对、末尾多余比特不规范（同一个字节
- * 串只认一种拼写）时返回 undefined。
- */
-function decodeBase64(text: string): Buffer | undefined {
-  if (!BASE64_CHARS.test(text)) return undefined;
-  const decoded = Buffer.from(text, "base64");
-  if (decoded.toString("base64") !== text) return undefined;
-  return decoded;
-}
-
-/**
- * 解析密钥列表（纯函数，#1380 的启动校验可以直接复用）。任何一项不合格
- * 都抛错；文案写第几项、哪里不对，不带密钥值。
- */
-function parseKeyList(raw: string): ParsedKey[] {
-  if (!KEY_LIST_CHARS.test(raw)) {
-    throw keysFormatError("含空白、控制字符或 base64 之外的字符");
-  }
-  // 前后多余的逗号、连续的逗号都会切出空项。
-  const items = raw.split(",");
-  if (items.includes("")) {
-    throw keysFormatError("多了逗号（前后多余或连续出现，切出了空项）");
-  }
-  const keys = items.map((item, index) => {
-    const parts = item.split(":");
-    const [versionText, keyText] = parts;
-    if (parts.length !== 2 || versionText === undefined || keyText === undefined) {
-      throw keysFormatError(`第 ${index + 1} 项不是 <版本>:<密钥>`);
-    }
-    const version = Number(versionText);
-    if (!VERSION_PATTERN.test(versionText) || !Number.isSafeInteger(version)) {
-      throw keysFormatError(`第 ${index + 1} 项的版本不是正整数`);
-    }
-    const key = decodeBase64(keyText);
-    if (!key) {
-      throw keysFormatError(`第 ${index + 1} 项的密钥不是合法的 base64`);
-    }
-    if (key.length !== KEY_BYTES) {
-      throw keysFormatError(`第 ${index + 1} 项的密钥解码后不是 32 字节`);
-    }
-    return { version, key };
-  });
-  const seen = new Set<number>();
-  for (const { version } of keys) {
-    if (seen.has(version)) throw keysFormatError(`版本 ${version} 重复`);
-    seen.add(version);
-  }
-  return keys;
-}
-
-function toKeys(keys: readonly ParsedKey[]): BankAccountKeys {
-  const current = keys[0];
-  if (!current) throw new Error("密钥列表为空");
-  return {
-    current: { version: current.version, key: current.key },
-    all: new Map(keys.map(({ version, key }) => [version, key])),
-  };
-}
-
-export interface BankAccountKeys {
-  /** 第一项：当前加密用的密钥。 */
-  current: { version: number; key: Buffer };
-  /** 全部版本（含当前密钥），解密时按密文前缀的版本号取。 */
-  all: Map<number, Buffer>;
-}
-
-/**
- * 读 BANK_ACCOUNT_ENCRYPTION_KEYS：未配置时非生产回退到 DEV 常量；生产
- * 未配置、格式不对（开发和生产都抛）或用了开发回退密钥时抛错。每次调用
- * 重新读 env、重新解析，返回的 Map 和 Buffer 都是新对象。
+ * 读 BANK_ACCOUNT_ENCRYPTION_KEYS 并解析（规则见 resolveBankAccountKeys）。
+ * 每次调用重新读 env、重新解析，返回的 Map 和 Buffer 都是新对象。
  */
 export function readBankAccountKeys(): BankAccountKeys {
   // Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读
@@ -156,26 +66,7 @@ export function readBankAccountKeys(): BankAccountKeys {
   if (process.env[ENV_VAR] === undefined && existsSync(".env")) {
     process.loadEnvFile(".env");
   }
-  const raw = process.env[ENV_VAR];
-  if (raw === undefined || raw === "") {
-    if (isProduction()) {
-      throw new Error(
-        "未设置 BANK_ACCOUNT_ENCRYPTION_KEYS：生产环境必须配置银行账号加密密钥",
-      );
-    }
-    return toKeys(parseKeyList(DEV_BANK_ACCOUNT_ENCRYPTION_KEYS));
-  }
-  const keys = parseKeyList(raw);
-  if (isProduction()) {
-    // 仓库里公开的开发密钥谁都能拿到，排在只用于解密的位置也一样不能用。
-    const devKey = parseKeyList(DEV_BANK_ACCOUNT_ENCRYPTION_KEYS)[0];
-    if (devKey && keys.some(({ key }) => key.equals(devKey.key))) {
-      throw new Error(
-        "BANK_ACCOUNT_ENCRYPTION_KEYS 不能使用开发回退密钥：生产环境必须配置独立的银行账号加密密钥",
-      );
-    }
-  }
-  return toKeys(keys);
+  return resolveBankAccountKeys(process.env[ENV_VAR], isProduction());
 }
 
 // ---- 加解密 ------------------------------------------------------------

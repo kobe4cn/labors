@@ -2,12 +2,17 @@
 // 正反各一例，报错断言完整文案——文案只写变量名和规则，不写变量的值
 // （密钥不进日志），所以下面一律拿「完整报错数组」做等值比较：值一旦被
 // 回显、或规则被删掉，等值比较都会变红。
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
+import { PRODUCTION_BANK_ACCOUNT_KEYS, testBankAccountKey } from "../test/bank-account-keys";
 import { allMaliciousStrings } from "../test/malicious-inputs";
+import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "../worker/bank-account-crypto.server";
 import {
   assertExternalServices,
   evaluateExternalServices,
+  type ExternalServicesVerdict,
 } from "./external-services";
 
 const PAYMENT_FAKE_SWITCH_MESSAGE =
@@ -19,6 +24,16 @@ const LIVE_SECRET_MESSAGE =
 const LIVE_PUBLISHABLE_MESSAGE =
   "非生产环境不允许 STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：" +
   "开发环境只能用 Stripe 测试 key（pk_test_ 前缀），正式 key 只能用在生产环境。";
+// #1380：银行账号加密密钥的三条文案（与 crypto 模块逐字对应，判定在那里）。
+const KEYS_SPEC =
+  "应为逗号分隔的 <版本>:<32 字节 base64>，第一项是当前加密用的密钥，其余项只用于解密";
+const KEYS_MISSING_MESSAGE =
+  "未设置 BANK_ACCOUNT_ENCRYPTION_KEYS：生产环境必须配置银行账号加密密钥";
+const KEYS_DEV_MESSAGE =
+  "BANK_ACCOUNT_ENCRYPTION_KEYS 不能使用开发回退密钥：生产环境必须配置独立的银行账号加密密钥";
+function keysFormatMessage(reason: string): string {
+  return `BANK_ACCOUNT_ENCRYPTION_KEYS 格式不对：${reason}。${KEYS_SPEC}`;
+}
 
 const OK = { ok: true } as const;
 
@@ -34,11 +49,19 @@ function evaluate(
   return evaluateExternalServices({ production, env });
 }
 
+/**
+ * 生产环境的 env：银行账号加密密钥是生产必填（#1380），默认给一把合法的；
+ * 其余变量由各用例覆盖（传 undefined 即「没配」）。
+ */
+function productionEnv(env: Record<string, string | undefined> = {}) {
+  return { BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS, ...env };
+}
+
 describe("Q1：生产环境拒绝支付替身开关 PAYMENT_GATEWAY", () => {
   it.each(["fake", "anything", "开关值前后带空白 fake "])(
     "生产 + PAYMENT_GATEWAY=%j：拒绝，报错只点名变量、不回显开关的值",
     (value) => {
-      expect(evaluate(true, { PAYMENT_GATEWAY: value })).toEqual({
+      expect(evaluate(true, productionEnv({ PAYMENT_GATEWAY: value }))).toEqual({
         ok: false,
         errors: [PAYMENT_FAKE_SWITCH_MESSAGE],
       });
@@ -51,11 +74,11 @@ describe("Q1：生产环境拒绝支付替身开关 PAYMENT_GATEWAY", () => {
     ["只有空格", "   "],
     ["只有 TAB / 换行", "\t\n"],
   ])("生产 + PAYMENT_GATEWAY %s：按没配算，放行", (_label, value) => {
-    expect(evaluate(true, { PAYMENT_GATEWAY: value })).toEqual(OK);
+    expect(evaluate(true, productionEnv({ PAYMENT_GATEWAY: value }))).toEqual(OK);
   });
 
   it("开关的值不回显：报错里连 fake 这个词都没有", () => {
-    const verdict = evaluate(true, { PAYMENT_GATEWAY: SWITCH_VALUE });
+    const verdict = evaluate(true, productionEnv({ PAYMENT_GATEWAY: SWITCH_VALUE }));
 
     expect(verdict).toEqual({ ok: false, errors: [PAYMENT_FAKE_SWITCH_MESSAGE] });
     expect(JSON.stringify(verdict)).not.toContain(SWITCH_VALUE);
@@ -124,12 +147,122 @@ describe("D2：非生产环境拒绝 Stripe 正式 key", () => {
 
   it("生产 + sk_live_ / pk_live_：放行（正式 key 就该用在生产，D2 只管非生产）", () => {
     expect(
-      evaluate(true, {
-        STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
-        STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
-      }),
+      evaluate(
+        true,
+        productionEnv({
+          STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
+          STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
+        }),
+      ),
     ).toEqual(OK);
   });
+});
+
+// #1380：银行账号加密密钥在生产必填。解析规则复用 crypto 模块（#1376），
+// 这里断言的是「统一判定确实做了这一项」和完整文案——把 external-services.ts
+// 里那一段删掉，除放行用例外全变红。
+describe("生产环境校验银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEYS（#1380）", () => {
+  const ROTATED_KEY = testBankAccountKey(2, 0x22);
+  /** 密钥列表一项里 base64 的那段（去掉「版本:」）。 */
+  const keyBody = (keys: string): string => keys.slice(keys.indexOf(":") + 1);
+  /** 出现在报错里就算泄漏的密钥正文：生产用的、轮换后的、开发回退的。 */
+  const KEY_BODIES = [
+    PRODUCTION_BANK_ACCOUNT_KEYS,
+    ROTATED_KEY,
+    DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+  ].map(keyBody);
+
+  /** 判定结果（整份序列化）里不能出现任何一把密钥的正文。 */
+  function expectNoKeyLeak(verdict: ExternalServicesVerdict): void {
+    const dumped = JSON.stringify(verdict);
+    for (const body of KEY_BODIES) {
+      expect(dumped, "判定结果里出现了密钥正文").not.toContain(body);
+    }
+  }
+
+  it.each([
+    ["未配置（undefined）", undefined],
+    ["空串", ""],
+  ])("生产 + BANK_ACCOUNT_ENCRYPTION_KEYS %s：拒绝，点名变量、写出原因", (_label, value) => {
+    const verdict = evaluate(true, productionEnv({ BANK_ACCOUNT_ENCRYPTION_KEYS: value }));
+
+    expect(verdict).toEqual({ ok: false, errors: [KEYS_MISSING_MESSAGE] });
+    expectNoKeyLeak(verdict);
+  });
+
+  it.each([
+    ["首尾带空格", ` ${PRODUCTION_BANK_ACCOUNT_KEYS} `, "含空白、控制字符或 base64 之外的字符"],
+    ["只有空格", "   ", "含空白、控制字符或 base64 之外的字符"],
+    ["末尾带换行", `${PRODUCTION_BANK_ACCOUNT_KEYS}\n`, "含空白、控制字符或 base64 之外的字符"],
+    [
+      "末尾多一个逗号",
+      `${PRODUCTION_BANK_ACCOUNT_KEYS},`,
+      "多了逗号（前后多余或连续出现，切出了空项）",
+    ],
+    [
+      "两项之间是分号",
+      `${PRODUCTION_BANK_ACCOUNT_KEYS};${ROTATED_KEY}`,
+      "第 1 项不是 <版本>:<密钥>",
+    ],
+    ["只有版本号", "1", "第 1 项不是 <版本>:<密钥>"],
+    ["版本带前导零", `01:${keyBody(PRODUCTION_BANK_ACCOUNT_KEYS)}`, "第 1 项的版本不是正整数"],
+    ["版本是 0", `0:${keyBody(PRODUCTION_BANK_ACCOUNT_KEYS)}`, "第 1 项的版本不是正整数"],
+    ["密钥里有 base64 之外的字符", "1:***", "第 1 项的密钥不是合法的 base64"],
+    ["密钥长度不是 4 的倍数", "1:AAAAA", "第 1 项的密钥不是合法的 base64"],
+    [
+      "密钥解码后只有 16 字节",
+      `1:${Buffer.alloc(16, 0x11).toString("base64")}`,
+      "第 1 项的密钥解码后不是 32 字节",
+    ],
+    [
+      "版本重复",
+      `${PRODUCTION_BANK_ACCOUNT_KEYS},${PRODUCTION_BANK_ACCOUNT_KEYS}`,
+      "版本 1 重复",
+    ],
+    ["第一项合格、第二项不合格", `${PRODUCTION_BANK_ACCOUNT_KEYS},2`, "第 2 项不是 <版本>:<密钥>"],
+  ])(
+    "生产 + BANK_ACCOUNT_ENCRYPTION_KEYS %s：拒绝，报错写第几项、哪里不对",
+    (_label, value, reason) => {
+      const verdict = evaluate(true, productionEnv({ BANK_ACCOUNT_ENCRYPTION_KEYS: value }));
+
+      expect(verdict).toEqual({ ok: false, errors: [keysFormatMessage(reason)] });
+      expectNoKeyLeak(verdict);
+    },
+  );
+
+  // 开发回退密钥的版本号是 1：和版本 1 的测试密钥排在同一份列表里会先报
+  // 「版本 1 重复」，所以前面放的是版本 2、3 的密钥。
+  it.each([
+    ["第一项", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS],
+    ["第二项（只用于解密）", `${ROTATED_KEY},${DEV_BANK_ACCOUNT_ENCRYPTION_KEYS}`],
+    [
+      "第三项",
+      `${ROTATED_KEY},${testBankAccountKey(3, 0x33)},${DEV_BANK_ACCOUNT_ENCRYPTION_KEYS}`,
+    ],
+  ])("生产 + BANK_ACCOUNT_ENCRYPTION_KEYS 的%s是开发回退密钥（仓库里公开）：拒绝", (_label, value) => {
+    const verdict = evaluate(true, productionEnv({ BANK_ACCOUNT_ENCRYPTION_KEYS: value }));
+
+    expect(verdict).toEqual({ ok: false, errors: [KEYS_DEV_MESSAGE] });
+    expectNoKeyLeak(verdict);
+  });
+
+  it.each([
+    ["一把密钥", PRODUCTION_BANK_ACCOUNT_KEYS],
+    ["轮换中：新密钥在前、旧密钥在后", `${ROTATED_KEY},${PRODUCTION_BANK_ACCOUNT_KEYS}`],
+  ])("生产 + BANK_ACCOUNT_ENCRYPTION_KEYS 是合法的%s：放行", (_label, value) => {
+    expect(evaluate(true, productionEnv({ BANK_ACCOUNT_ENCRYPTION_KEYS: value }))).toEqual(OK);
+  });
+
+  it.each([
+    ["未配置", undefined],
+    ["空串", ""],
+    ["开发回退密钥", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS],
+  ])(
+    "非生产 + BANK_ACCOUNT_ENCRYPTION_KEYS %s：放行（运行时回退到开发回退密钥，#1376）",
+    (_label, value) => {
+      expect(evaluate(false, { BANK_ACCOUNT_ENCRYPTION_KEYS: value })).toEqual(OK);
+    },
+  );
 });
 
 describe("报错不回显变量值（共用恶意输入用例集，#119）", () => {
@@ -138,7 +271,7 @@ describe("报错不回显变量值（共用恶意输入用例集，#119）", () 
   it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
     "生产 + PAYMENT_GATEWAY=$label",
     (_label, value) => {
-      const verdict = evaluate(true, { PAYMENT_GATEWAY: value });
+      const verdict = evaluate(true, productionEnv({ PAYMENT_GATEWAY: value }));
 
       // 空串和只有空白按没配算（放行）；其余一律拒绝。
       const expected = value.trim() === "" ? OK : { ok: false, errors: [PAYMENT_FAKE_SWITCH_MESSAGE] };
@@ -154,12 +287,34 @@ describe("报错不回显变量值（共用恶意输入用例集，#119）", () 
       expect(verdict).toEqual({ ok: false, errors: [LIVE_SECRET_MESSAGE] });
     },
   );
+
+  // 空串按「未设置」报；其余（空白、控制字符、斜杠反斜杠、非 ASCII 近形
+  // 字符、超长串）都过不了密钥列表的字符检查，一律是「格式不对」这一族。
+  it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
+    "生产 + BANK_ACCOUNT_ENCRYPTION_KEYS=$label",
+    (_label, value) => {
+      const verdict = evaluate(true, productionEnv({ BANK_ACCOUNT_ENCRYPTION_KEYS: value }));
+
+      const expected =
+        value === ""
+          ? KEYS_MISSING_MESSAGE
+          : expect.stringMatching(
+              /^BANK_ACCOUNT_ENCRYPTION_KEYS 格式不对：.+。应为逗号分隔的 <版本>:<32 字节 base64>，第一项是当前加密用的密钥，其余项只用于解密$/,
+            );
+      expect(verdict).toEqual({ ok: false, errors: [expected] });
+      // 原值不回显：比对报错原文（不是序列化后的 JSON——控制字符在 JSON
+      // 里是转义过的，比对不出来）。
+      if (value !== "" && !verdict.ok) {
+        expect(verdict.errors.join("\n")).not.toContain(value);
+      }
+    },
+  );
 });
 
 describe("assertExternalServices", () => {
   it("判定通过时不抛错", () => {
     expect(() =>
-      assertExternalServices({ production: true, env: { PAYMENT_GATEWAY: "" } }),
+      assertExternalServices({ production: true, env: productionEnv({ PAYMENT_GATEWAY: "" }) }),
     ).not.toThrow();
   });
 
@@ -186,5 +341,66 @@ describe("assertExternalServices", () => {
         `- ${LIVE_SECRET_MESSAGE}\n` +
         `- ${LIVE_PUBLISHABLE_MESSAGE}`,
     );
+  });
+
+  it("生产同时设了支付替身开关、又没配银行密钥：两条报错都列出，银行密钥的排在规则表后面", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: true,
+        env: productionEnv({
+          PAYMENT_GATEWAY: SWITCH_VALUE,
+          BANK_ACCOUNT_ENCRYPTION_KEYS: "",
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        `- ${PAYMENT_FAKE_SWITCH_MESSAGE}\n` +
+        `- ${KEYS_MISSING_MESSAGE}`,
+    );
+    expect(caught.message).not.toContain(SWITCH_VALUE);
+  });
+});
+
+// 本文件被 vite.config.ts 引用，而 Vite 8 对配置文件里不带扩展名的相对导入
+// 会打兼容性警告（#1352 为此开了 allowImportingTsExtensions）。所以密钥规则
+// 单独放在只 import node 内置模块的文件里，本文件引用它时带 .ts 扩展名。
+// 改回从 bank-account-crypto.server 引用（或密钥规则文件开始 import env、
+// ids 等）时单测照样全绿，警告只出现在 typecheck / dev 的输出里——在这里守住。
+describe("vite.config.ts 的引用链：相对导入带扩展名（#1352、#1380）", () => {
+  /** 文件里全部 import / re-export 的来源路径（行首的 import / export … from "…"）。 */
+  function importSources(path: URL): string[] {
+    const source = readFileSync(path, "utf8");
+    return [
+      ...source.matchAll(/^(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
+    ].map((match) => match[1] ?? "");
+  }
+
+  it("external-services.ts 引用密钥规则文件时带 .ts 扩展名，其余相对导入也都带", () => {
+    const sources = importSources(new URL("./external-services.ts", import.meta.url));
+    // 先断言找得到这一条 import，否则正则失效时空过。
+    expect(sources).toContain("../worker/bank-account-encryption-keys.ts");
+    for (const path of sources.filter((source) => source.startsWith("."))) {
+      expect(path, "引用链上的相对导入要带 .ts 扩展名").toMatch(/\.ts$/);
+    }
+  });
+
+  it("密钥规则文件只 import node 内置模块，不引用仓库里的其他模块", () => {
+    const sources = importSources(
+      new URL("../worker/bank-account-encryption-keys.ts", import.meta.url),
+    );
+    // 先断言找得到 import，否则正则失效时空过。
+    expect(sources.length).toBeGreaterThan(0);
+    for (const path of sources) {
+      expect(path).toMatch(/^node:/);
+    }
   });
 });

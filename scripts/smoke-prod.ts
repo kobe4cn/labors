@@ -5,8 +5,11 @@
 //   2. NODE_ENV=production 在随机空闲端口起两个正常服务：APP_ORIGIN 正常
 //      的、显式设为空串的；另验证 AWS_SMS_* 缺一项的服务启动即退出
 //      （#901），生产设了支付替身开关 PAYMENT_GATEWAY 的服务同样启动即
-//      退出（#1352）；服务都配假 AWS_SMS_* 凭据（#796 生产要求配齐），CI
-//      不需要真实 AWS 凭据，也不会真发短信；
+//      退出（#1352），生产银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEYS
+//      没配、格式不对、等于开发回退密钥的服务也一样（#1380，日志只点名
+//      变量和原因、不带密钥）；服务都配假 AWS_SMS_* 凭据（#796 生产要求
+//      配齐）和一把合法的测试用银行密钥，CI 不需要真实 AWS 凭据，也不会
+//      真发短信；
 //   3. 用 Host: app.example、X-Forwarded-Proto: https、Origin 头模拟代理
 //      转发来的浏览器请求（服务端不信任 X-Forwarded-*，这里只为还原场景）。
 //
@@ -75,6 +78,8 @@ import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { runMigrations } from "../app/db/migrate";
 import { createS3Client, S3PhotoStore } from "../app/photos/s3-photo-store";
+import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
+import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "../app/worker/bank-account-crypto.server";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -89,6 +94,8 @@ const HOST_HEADER = "app.example";
 const SMOKE_SESSION_SECRET = "smoke-prod-test-session-secret";
 /** [6/10] 给生产服务设的支付替身开关的值：带标记，断言日志不回显它。 */
 const SMOKE_FAKE_GATEWAY_MARKER = "smoke-payment-gateway-marker";
+/** [6/10] 给生产服务设的、格式不对的银行账号加密密钥：带标记，断言日志不回显它。 */
+const SMOKE_BAD_BANK_KEYS_MARKER = "smoke-bank-keys-marker";
 
 /**
  * 本进程的 S3 桩（#1356）：顶层 try 里最先起、finally 里最后关，中间经
@@ -278,6 +285,10 @@ class ProdServer {
           // 支付替身开关，生产设了任何非空值都拒绝启动。置空后冒烟结果不受
           // 开发者 shell 里有没有导出它的影响；[6/10] 用 envOverrides 显式设。
           PAYMENT_GATEWAY: "",
+          // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
+          // 密钥都拒绝启动。显式给一把合法的测试密钥，宿主机 shell 里导出的
+          // 值混不进来。
+          BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
           // 照片走真实的 S3PhotoStore，指向本进程起的 S3 桩（#1356）：4 个
           // S3_* 全配，生产组装才选 S3 而不是磁盘；S3_REGION 显式给空串，宿主
           // 机 shell 里导出的值混不进来。与本进程预置照片用的是同一个桩。
@@ -1433,6 +1444,52 @@ async function main(): Promise<void> {
     !fakeGateway.hasLogged(SMOKE_FAKE_GATEWAY_MARKER),
     fakeGateway.log(),
   );
+
+  console.log(
+    "[6/10] 生产银行账号加密密钥配错的服务（#1380：没配、格式不对、等于开发回退密钥都启动即退出）",
+  );
+  // 三种坏配置各起一个服务，其余配置都是能正常启动的值。secret 是这个值
+  // 里不能进日志的那一段：没配时值是空串，没有可泄漏的内容，不查。
+  const badBankKeys: { label: string; value: string; reason: string; secret?: string }[] = [
+    {
+      label: 'server(BANK_ACCOUNT_ENCRYPTION_KEYS="")',
+      value: "",
+      reason: "未设置 BANK_ACCOUNT_ENCRYPTION_KEYS",
+    },
+    {
+      label: `server(BANK_ACCOUNT_ENCRYPTION_KEYS="${SMOKE_BAD_BANK_KEYS_MARKER}")`,
+      value: SMOKE_BAD_BANK_KEYS_MARKER,
+      reason: "BANK_ACCOUNT_ENCRYPTION_KEYS 格式不对：第 1 项不是 <版本>:<密钥>",
+      secret: SMOKE_BAD_BANK_KEYS_MARKER,
+    },
+    {
+      label: "server(BANK_ACCOUNT_ENCRYPTION_KEYS=开发回退密钥)",
+      value: DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+      reason: "BANK_ACCOUNT_ENCRYPTION_KEYS 不能使用开发回退密钥",
+      secret: DEV_BANK_ACCOUNT_ENCRYPTION_KEYS.slice(2),
+    },
+  ];
+  for (const { label, value, reason, secret } of badBankKeys) {
+    const badKeys = await ProdServer.startExpectingExit(
+      label,
+      await freePort(),
+      APP_ORIGIN,
+      { BANK_ACCOUNT_ENCRYPTION_KEYS: value },
+    );
+    check(
+      `${label}：Web 服务启动即退出（退出码非 0，#1380）`,
+      badKeys.exitCode !== null && badKeys.exitCode !== 0,
+      `期望非 0 退出码，实际 ${badKeys.exitCode}`,
+    );
+    check(
+      `${label}：日志点名变量并写出原因`,
+      badKeys.hasLogged(reason),
+      badKeys.log(),
+    );
+    if (secret !== undefined) {
+      check(`${label}：日志不含密钥的值`, !badKeys.hasLogged(secret), badKeys.log());
+    }
+  }
 
   console.log("[7/10] 地址泄露检查（#203，Grab 前后各一遍）");
   await checkAddressLeak(port);

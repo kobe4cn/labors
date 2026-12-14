@@ -1,7 +1,8 @@
 // 银行账号加密模块的测试（#1376，#1329 拆 1/5）：密钥配置的读取与校验、
 // AES-256-GCM 往返、解密失败时的固定文案与不泄漏。
 //
-// 测试用密钥是 32 个相同字节的 base64（testKey），一眼能认出是哪一把，也
+// 测试用密钥是 32 个相同字节的 base64（app/test/bank-account-keys.ts 的
+// testBankAccountKey），一眼能认出是哪一把，也
 // 不会和开发回退密钥混淆。断言错误时比对完整的固定文案（不是只查被调用
 // 过），并逐个检查 message / stack / cause 里没有明文、密文片段和密钥。
 import { execFileSync } from "node:child_process";
@@ -9,6 +10,7 @@ import { createCipheriv } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { testBankAccountKey as testKey } from "../test/bank-account-keys";
 import {
   allMaliciousStrings,
   controlChars,
@@ -20,6 +22,7 @@ import {
 } from "../test/malicious-inputs";
 import {
   DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+  bankAccountKeysProblem,
   ciphertextKeyVersion,
   decryptBankAccountNumber,
   encryptBankAccountNumber,
@@ -59,10 +62,7 @@ const ENV = "BANK_ACCOUNT_ENCRYPTION_KEYS";
 const asEnvValue = (cases: readonly { label: string; value: string }[]) =>
   cases.filter(({ value }) => !value.includes("\u0000"));
 
-/** 测试用密钥：32 个相同的字节。 */
-function testKey(version: number, fill: number): string {
-  return `${version}:${Buffer.alloc(32, fill).toString("base64")}`;
-}
+/** 测试用密钥：版本 1、2 各一把（testKey 来自共用的夹具）。 */
 const KEY_V1 = testKey(1, 0x11);
 const KEY_V2 = testKey(2, 0x22);
 
@@ -445,6 +445,99 @@ describe("readBankAccountKeys：生产环境", () => {
     expect(readBankAccountKeys().current.version).toBe(1);
   });
 });
+
+// #1380：启动判定（bankAccountKeysProblem，app/config/external-services.ts 用它）
+// 和运行时读取（readBankAccountKeys）必须是同一份判定——启动时放行的配置
+// 运行时才能用，启动时拦下的运行时也拦，文案逐字相同。两边各改各的都会变红。
+describe.each(["production", "development"] as const)(
+  "bankAccountKeysProblem 与 readBankAccountKeys 是同一份判定（%s，#1380）",
+  (nodeEnv) => {
+    /** 配置的种类：能用（ok）、格式不对（format）、没配（fallback）、用了开发回退密钥（devKey）。 */
+    type Outcome = "ok" | "format" | "fallback" | "devKey";
+    const CONFIGS: readonly { label: string; value: string | undefined; outcome: Outcome }[] = [
+      { label: "没配", value: undefined, outcome: "fallback" },
+      { label: "空串", value: "", outcome: "fallback" },
+      { label: "只有空格", value: "   ", outcome: "format" },
+      { label: "合法的单把密钥", value: KEY_V1, outcome: "ok" },
+      { label: "合法的轮换列表", value: `${KEY_V2},${KEY_V1}`, outcome: "ok" },
+      { label: "首尾带空格", value: ` ${KEY_V1} `, outcome: "format" },
+      { label: "缺冒号", value: "not-a-key", outcome: "format" },
+      { label: "末尾多一个逗号", value: `${KEY_V1},`, outcome: "format" },
+      { label: "版本重复", value: `${KEY_V1},${KEY_V1}`, outcome: "format" },
+      { label: "等于开发回退密钥", value: DEV_BANK_ACCOUNT_ENCRYPTION_KEYS, outcome: "devKey" },
+      {
+        label: "开发回退密钥排在第二项",
+        value: `${KEY_V2},${DEV_BANK_ACCOUNT_ENCRYPTION_KEYS}`,
+        outcome: "devKey",
+      },
+    ];
+
+    /** 这个环境下该有的结论：undefined（能用）、一段固定文案，或「格式不对」这一族。 */
+    function expectedProblem(outcome: Outcome): string | undefined | "format" {
+      switch (outcome) {
+        case "ok":
+          return undefined;
+        case "format":
+          return "format";
+        case "fallback":
+          return nodeEnv === "production" ? MISSING_IN_PRODUCTION : undefined;
+        case "devKey":
+          return nodeEnv === "production" ? DEV_IN_PRODUCTION : undefined;
+      }
+    }
+
+    it.each(CONFIGS)("$label：启动判定的结论和文案就是运行时读取的", ({ value, outcome }) => {
+      vi.stubEnv("NODE_ENV", nodeEnv);
+      const check = () => {
+        let runtime: string | undefined;
+        try {
+          readBankAccountKeys();
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          runtime = error.message;
+        }
+        const startup = bankAccountKeysProblem(process.env[ENV], nodeEnv === "production");
+
+        const expected = expectedProblem(outcome);
+        if (expected === "format") {
+          expect(isFormatError(String(runtime))).toBe(true);
+          expect(isFormatError(String(startup))).toBe(true);
+        } else {
+          expect(runtime).toBe(expected);
+          expect(startup).toBe(expected);
+        }
+      };
+      if (value === undefined) {
+        withEnvUnset(check);
+      } else {
+        vi.stubEnv(ENV, value);
+        check();
+      }
+    });
+
+    it("只看传进来的值，不读 process.env（判定用的 env 由调用方给，可能是 loadEnv 或 .env 合并的结果）", () => {
+      const production = nodeEnv === "production";
+      if (production) {
+        // process.env 里没配（运行时读取会抛「未设置」），传进来的值合法：放行。
+        withEnvUnset(() => {
+          expect(bankAccountKeysProblem(KEY_V1, true)).toBeUndefined();
+        });
+        // process.env 里配了合法密钥，传进来的值是开发回退密钥：照样拒绝。
+        vi.stubEnv(ENV, KEY_V1);
+        expect(bankAccountKeysProblem(DEV_BANK_ACCOUNT_ENCRYPTION_KEYS, true)).toBe(
+          DEV_IN_PRODUCTION,
+        );
+      } else {
+        withEnvUnset(() => {
+          expect(bankAccountKeysProblem("", false)).toBeUndefined();
+          expect(bankAccountKeysProblem("not-a-key", false)).toBe(
+            `${formatError("第 1 项不是 <版本>:<密钥>")}`,
+          );
+        });
+      }
+    });
+  },
+);
 
 // 格式不对的值在生产、开发下都要抛错：开发下悄悄回退到 DEV 密钥的话，
 // 开发者以为自己配了密钥、修好拼写之后之前写的数据就解不开了。
@@ -1167,5 +1260,11 @@ describe(".env.example 的写法（验收标准 1）", () => {
     expect([...all.keys()]).toEqual([1]);
     // 每次生成的是新的随机密钥
     expect(documented().generated).not.toBe(first.generated);
+  });
+
+  it("注释写明生产没配、格式不对、等于开发回退密钥都拒绝启动，调度进程也一样（#1380）", () => {
+    const text = documented().comments;
+    expect(text).toContain("没配、格式不对、等于开发回退密钥都拒绝启动");
+    expect(text).toContain("调度进程");
   });
 });

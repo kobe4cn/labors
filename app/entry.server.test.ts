@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DrizzleQueryError } from "drizzle-orm";
 
+import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
 import { handleError } from "./entry.server";
 import { SMS_ENV_VARS } from "./sms/sms-sender.server";
+import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./worker/bank-account-crypto.server";
 
 // #257：框架捕获的服务端错误默认整只 console.error，DrizzleQueryError
 // 的 message/stack 自带查询参数（手机号）。handleError 要先脱敏再打。
@@ -85,7 +87,7 @@ describe("handleError", () => {
 
 // 生产环境加载 entry.server（服务启动）时的两道启动校验，都用 resetModules
 // + 动态 import 重放「进程启动加载 entry.server」这一步：外部服务配置的
-// 统一判定（#1352，在外）和短信配置校验（#901，在内）。
+// 统一判定（#1352、#1380，在外）和短信配置校验（#901，在内）。
 
 // 已配变量的标记值：断言错误信息不回显任何变量的值（凭据不进日志）。
 const CONFIGURED_MARKER = "entry-test-configured";
@@ -97,6 +99,14 @@ function stubSmsEnv(missing: Record<string, string>): void {
   for (const name of SMS_ENV_VARS) {
     vi.stubEnv(name, missing[name] ?? CONFIGURED_MARKER);
   }
+}
+
+/**
+ * 生产必填的银行账号加密密钥（#1380）：用例不关心它时给一把合法的。显式
+ * 给值、不留 undefined——缺的键会被 startupEnv 从宿主机 .env 补上。
+ */
+function stubBankAccountKeys(): void {
+  vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
 }
 
 /** 动态 import entry.server，返回抛出的错误（没抛则返回 undefined）。 */
@@ -133,6 +143,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
+    stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", SWITCH_VALUE);
 
     const message = messageOf(await importEntryServer());
@@ -149,10 +160,57 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
+    stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
 
     expect(await importEntryServer()).toBeUndefined();
   });
+});
+
+// #1380：银行账号加密密钥接进统一判定——生产加载 entry.server 时就校验，
+// 不是等第一次加解密才报错。三种不能启动的配置和各自完整的报错文案。
+describe("生产环境启动即校验银行账号加密密钥（#1380）", () => {
+  const BAD_BANK_KEYS = [
+    {
+      label: "没配（空串）",
+      value: "",
+      problem:
+        "未设置 BANK_ACCOUNT_ENCRYPTION_KEYS：生产环境必须配置银行账号加密密钥",
+    },
+    {
+      label: "格式不对",
+      value: "not-a-key",
+      problem:
+        "BANK_ACCOUNT_ENCRYPTION_KEYS 格式不对：第 1 项不是 <版本>:<密钥>。" +
+        "应为逗号分隔的 <版本>:<32 字节 base64>，第一项是当前加密用的密钥，其余项只用于解密",
+    },
+    {
+      label: "等于开发回退密钥",
+      value: DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+      problem:
+        "BANK_ACCOUNT_ENCRYPTION_KEYS 不能使用开发回退密钥：生产环境必须配置独立的银行账号加密密钥",
+    },
+  ];
+
+  it.each(BAD_BANK_KEYS)(
+    "生产 + BANK_ACCOUNT_ENCRYPTION_KEYS $label：import 即 reject，错误点名变量、写出原因",
+    async ({ value, problem }) => {
+      vi.resetModules();
+      vi.stubEnv("NODE_ENV", "production");
+      stubSmsEnv({});
+      vi.stubEnv("PAYMENT_GATEWAY", "");
+      // 显式给坏值（空串也显式给）：已有的键不会被 startupEnv 从 .env 补成合法值。
+      vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", value);
+
+      const message = messageOf(await importEntryServer());
+
+      expect(message).toBe(`外部服务配置校验不通过，拒绝启动：\n- ${problem}`);
+      // 密钥的值不回显（空串那条没有可比的正文）。
+      if (value !== "") {
+        expect(message).not.toContain(value.slice(value.indexOf(":") + 1));
+      }
+    },
+  );
 });
 
 // #901：生产环境加载 entry.server（服务启动）时就校验短信配置：4 个
@@ -166,6 +224,8 @@ describe("生产环境启动即校验短信配置（#901）", () => {
     // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：这里测的是短信
     // 校验，先把支付替身开关置空（按没配算），不然会先被统一判定拦下。
     vi.stubEnv("PAYMENT_GATEWAY", "");
+    // 同理给上生产必填的银行密钥（#1380）。
+    stubBankAccountKeys();
 
     const message = messageOf(await importEntryServer());
     // 「缺：」后面的列表只能是这一个变量（文案末尾会列出全部 4 个变量名，
@@ -180,6 +240,7 @@ describe("生产环境启动即校验短信配置（#901）", () => {
     const allEmpty = Object.fromEntries(SMS_ENV_VARS.map((name) => [name, ""]));
     stubSmsEnv(allEmpty);
     vi.stubEnv("PAYMENT_GATEWAY", "");
+    stubBankAccountKeys();
 
     const message = messageOf(await importEntryServer());
     expect(message).toContain(
