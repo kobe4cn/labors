@@ -1,0 +1,164 @@
+// StripeSetupForm 渲染与确认逻辑测试（#1319，#1124 拆 4/5）：mock 掉 Stripe
+// 两个包（沙箱不联网，门槛也不配密钥），锁住渲染接线与 confirmStripeSetup：
+// loadStripe 只在组件内调用（模块顶层调用会让下面的调用次数变成 2）、
+// Elements 的 options 带 clientSecret 与 locale 且不传 appearance（no-raw-
+// colors）、提交 / 取消按钮文案走字典、confirmStripeSetup 走
+// redirect: "if_required" 并从 setupIntent.id 取 id。浏览器里的提交路径
+// 要真 Stripe.js（沙箱联不上，完整绑定流程由路由测试覆盖）。
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+// 被 vi.mock 拦下：loadStripe 是 mock 函数，类型上仍按包的类型导出。
+import { loadStripe } from "@stripe/stripe-js";
+
+vi.mock("@stripe/stripe-js", () => ({
+  loadStripe: vi.fn(() => Promise.resolve({ _fakeStripe: true })),
+}));
+
+vi.mock("@stripe/react-stripe-js", () => ({
+  Elements: ({
+    children,
+    options,
+  }: {
+    children: ReactNode;
+    options: unknown;
+  }) =>
+    createElement(
+      "div",
+      // options 序列化进 DOM 才能静态断言（clientSecret 下发给了 Elements）。
+      { "data-elements-options": JSON.stringify(options) },
+      children,
+    ),
+  PaymentElement: () => createElement("div", { "data-payment-element": "" }),
+  useStripe: () => ({}),
+  useElements: () => ({}),
+}));
+
+import { StripeSetupForm, confirmStripeSetup } from "./stripe-setup-form";
+
+const mockLoadStripe = vi.mocked(loadStripe);
+
+function renderSetupForm(
+  extra: Partial<Parameters<typeof StripeSetupForm>[0]> = {},
+): string {
+  return renderToStaticMarkup(
+    createElement(StripeSetupForm, {
+      publishableKey: "pk_test_setup",
+      clientSecret: "seti_123_secret_abc",
+      lang: "en",
+      confirming: false,
+      onConfirmed: () => {},
+      onCancel: () => {},
+      ...extra,
+    }),
+  );
+}
+
+describe("StripeSetupForm", () => {
+  it("loadStripe 以 publishableKey 调用且只在组件内调用，Elements 带 clientSecret、不传 appearance", () => {
+    const html = renderSetupForm();
+
+    // 恰好 1 次：模块顶层也调用的话这里是 2 次（跨请求状态，见头注释）。
+    expect(mockLoadStripe).toHaveBeenCalledTimes(1);
+    expect(mockLoadStripe).toHaveBeenCalledWith("pk_test_setup");
+    expect(html.match(/data-elements-options/g)).toHaveLength(1);
+    expect(html).toContain("seti_123_secret_abc");
+    expect(html).toContain("data-payment-element");
+    // appearance 带色值会违反 no-raw-colors：Stripe 默认主题，不传。
+    expect(html).not.toContain("appearance");
+  });
+
+  it.each([
+    {
+      lang: "en" as const,
+      submit: "Save payment method",
+      submitting: "Saving payment method…",
+      cancel: "Cancel",
+      locale: "en",
+    },
+    {
+      lang: "zh-CN" as const,
+      submit: "确认绑定",
+      submitting: "正在绑定…",
+      cancel: "取消",
+      locale: "zh",
+    },
+  ])(
+    "$lang：提交 / 取消按钮文案走字典，Elements 的 locale 跟应用语言",
+    ({ lang, submit, submitting, cancel, locale }) => {
+      const idleHtml = renderSetupForm({ lang });
+
+      expect(idleHtml.match(/<button/g)).toHaveLength(2);
+      expect(idleHtml).toMatch(
+        new RegExp(`<button[^>]*type="submit"[^>]*>${submit}</button>`),
+      );
+      expect(idleHtml).toMatch(
+        new RegExp(`<button[^>]*type="button"[^>]*>${cancel}</button>`),
+      );
+      expect(idleHtml).not.toContain("disabled");
+      // Stripe 表单文案跟应用语言，不跟浏览器语言（Stripe 的简体中文是 zh）
+      expect(idleHtml).toContain(
+        `&quot;locale&quot;:&quot;${locale}&quot;`,
+      );
+
+      // 服务端 confirm 在途：提交按钮禁用并换成进行中文案。
+      const confirmingHtml = renderSetupForm({ lang, confirming: true });
+      expect(confirmingHtml).toMatch(
+        new RegExp(
+          `<button[^>]*type="submit"[^>]*disabled=""[^>]*>${submitting}</button>`,
+        ),
+      );
+    },
+  );
+});
+
+describe("confirmStripeSetup", () => {
+  const elements = { _fakeElements: true } as never;
+
+  it("不整页跳转（redirect: if_required），从 setupIntent.id 取 id交给调用方", async () => {
+    const confirmSetup = vi.fn(() =>
+      Promise.resolve({
+        setupIntent: { id: "seti_confirm_1", status: "succeeded" },
+      }),
+    );
+
+    const result = await confirmStripeSetup(
+      { confirmSetup } as never,
+      elements,
+    );
+
+    expect(confirmSetup).toHaveBeenCalledTimes(1);
+    expect(confirmSetup).toHaveBeenCalledWith({
+      elements,
+      redirect: "if_required",
+    });
+    expect(result).toEqual({ ok: true, setupIntentId: "seti_confirm_1" });
+  });
+
+  it("Stripe 返回错误时带回它的文案", async () => {
+    const confirmSetup = vi.fn(() =>
+      Promise.resolve({ error: { message: "Your card was declined." } }),
+    );
+
+    const result = await confirmStripeSetup(
+      { confirmSetup } as never,
+      elements,
+    );
+
+    expect(result).toEqual({
+      ok: false,
+      message: "Your card was declined.",
+    });
+  });
+
+  it("没有 error 却拿不到 setupIntent.id：判为失败，不把 undefined 当 id 交给服务端", async () => {
+    const confirmSetup = vi.fn(() => Promise.resolve({}));
+
+    const result = await confirmStripeSetup(
+      { confirmSetup } as never,
+      elements,
+    );
+
+    expect(result).toEqual({ ok: false, message: undefined });
+  });
+});
