@@ -356,6 +356,14 @@ test.describe.serial("主链路", () => {
   // 造单：rejected 的 SECURED 金额仍计入收入页 Locked in，多造一张单会
   // 改坏 #686 收入页用例的金额断言）。
   let rejectUiAssignmentId = "";
+  // #376 用例执行 Payout 建出的批次（#1441 的逐行登记用它的批次行）。要等
+  // #686 收入页用例断言完「待转账不算已打款」才能登记，所以登记步骤排在
+  // describe 最后。
+  let payoutBatchId = "";
+  let payoutLineId = "";
+  // #1295 用例里被全额付款的 Worker：名下有一笔应付、没有银行账户，#1441
+  // 另建一批（走「转账失败」）时给它存银行账户。
+  let financeConfirmedWorkerId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -6988,6 +6996,7 @@ test.describe.serial("主链路", () => {
     expect(created).toHaveLength(1);
     const payout = created[0]!;
     expect(payout.operatorId).toBe("operator-1");
+    payoutBatchId = payout.id;
 
     // 批次行：worker-1 一行「待转账」，实付 NZ$107.66（12000 − 1234）+
     // 扣回 NZ$12.34 = Job 价格 NZ$120.00。账本记 PAYOUT_PENDING、不进
@@ -6997,6 +7006,7 @@ test.describe.serial("主链路", () => {
       (line) => line.payoutId === payout.id,
     );
     expect(lines).toHaveLength(1);
+    payoutLineId = lines[0]!.id;
     expect(lines[0]).toMatchObject({
       workerId: "worker-1",
       status: "pending",
@@ -7107,9 +7117,9 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL(batchUrl);
     await expect(drawer).toBeHidden();
 
-    // 明细页按元素断言：八列表头齐全；worker-1 一行依次是行号、建批时的
-    // 户名快照、完整账号、实付、Labors / Payout / P<seq>-1、「待转账」；
-    // 表下合计 = 批次行之和。
+    // 明细页按元素断言：九列表头齐全（#1441 起末列是「转账登记」）；worker-1
+    // 一行前八格依次是行号、建批时的户名快照、完整账号、实付、Labors /
+    // Payout / P<seq>-1、「待转账」；表下合计 = 批次行之和。
     await expect(page.locator("h1")).toHaveText(`Payout batch P${payout.seq}`);
     const batchTables = page.getByRole("table");
     await expect(batchTables).toHaveCount(1);
@@ -7122,10 +7132,13 @@ test.describe.serial("主链路", () => {
       "Code",
       "Reference",
       "Status",
+      "Transfer record",
     ]);
     const batchRows = batchTables.locator("tbody tr");
     await expect(batchRows).toHaveCount(lines.length);
-    await expect(batchRows.first().getByRole("cell")).toHaveText([
+    const batchCells = batchRows.first().getByRole("cell");
+    await expect(batchCells).toHaveCount(9);
+    for (const [index, text] of [
       "1",
       "Worker 1",
       "12-3456-0000001-000",
@@ -7134,7 +7147,33 @@ test.describe.serial("主链路", () => {
       "Payout",
       `P${payout.seq}-1`,
       "Pending transfer",
-    ]);
+    ].entries()) {
+      await expect(batchCells.nth(index)).toHaveText(text);
+    }
+    // 待转账的行有两个登记表单（#1441），各带自己的 hidden intent 与这一行
+    // 的 lineId；「已转账」只收流水号、「转账失败」只收原因（已转账带原因
+    // core 判 400）。登记步骤本身排在 describe 最后的 #1441 用例。
+    const recordForms = batchCells.nth(8).locator("form");
+    await expect(recordForms).toHaveCount(2);
+    const [transferForm, failForm] = [recordForms.nth(0), recordForms.nth(1)];
+    await expect(transferForm.locator("input[name=intent]")).toHaveValue(
+      "line-paid",
+    );
+    await expect(transferForm.locator("input[name=lineId]")).toHaveValue(
+      payoutLineId,
+    );
+    await expect(transferForm.locator("input[name=reference]")).toHaveCount(1);
+    await expect(transferForm.locator("input[name=reason]")).toHaveCount(0);
+    await expect(transferForm.getByRole("button")).toHaveText("Transferred");
+    await expect(failForm.locator("input[name=intent]")).toHaveValue(
+      "line-failed",
+    );
+    await expect(failForm.locator("input[name=lineId]")).toHaveValue(
+      payoutLineId,
+    );
+    await expect(failForm.locator("input[name=reason]")).toHaveCount(1);
+    await expect(failForm.locator("input[name=reference]")).toHaveCount(0);
+    await expect(failForm.getByRole("button")).toHaveText("Transfer failed");
     const totalLabel = page.getByText("Total", { exact: true });
     await expect(totalLabel).toHaveCount(1);
     await expect(totalLabel.locator("..")).toHaveText("TotalNZ$107.66");
@@ -8881,6 +8920,7 @@ test.describe.serial("主链路", () => {
       phone: "+64210000094",
       role: "worker",
     });
+    financeConfirmedWorkerId = disputeWorker.id;
     const job = await publishE2eJob(
       "requester-1",
       "E2E finance confirm dispute job",
@@ -8929,6 +8969,197 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByRole("button", { name: "Confirm ruling" }),
     ).toHaveCount(0);
+  });
+
+  // #1441（票面 Browser check 的沉淀）：财务在批次明细页逐行登记转账结果。
+  // 紧接在 #1295 之后、#1523 之前：必须在 #686 收入页用例之后——它断言
+  // #376 那一批「待转账不算已打款」（已打款累计 NZ$0.00）；operatorPage 在
+  // #1295 用例末已登录 operator-1（finance）。不能排到 describe 最后：
+  // 后面的 #1595（另派返修全程）会给 worker-2 记一笔返修费，本用例第二批
+  // Run payout 断言只有 1 个 Worker、NZ$120.00，排在它后面会多出一行。先看
+  // 被拒的提交（转账失败不填原因：400、行与账本都不动），再登记已转账；
+  // 第二批由 #1295 用例全额付款的 Worker 经页面 Run payout 建出，走
+  //「转账失败」。登记与账本分录同事务（ADR 0015）：已转账记
+  // PAYOUT_PENDING → PAIDOUT，Worker 收入页的已打款累计随之增加。
+  test("批次明细页：转账失败不填原因被拒且行不变；登记已转账 / 转账失败后行显示操作人、时间与流水号或原因；Worker 收入页已打款累计增加（#1441）", async () => {
+    const page = operatorPage!;
+    const batchPath = `/operator/payouts/${payoutBatchId}`;
+    // 登记表单（<Form method="post">）POST 到本路由的 .data。
+    const recordPost = (path: string) =>
+      page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.request().url()).pathname === `${path}.data`,
+      );
+    const lineOf = async (lineId: string) =>
+      (await repo.listPayoutLines()).find((line) => line.id === lineId);
+    const resultsOn = async (lineId: string) =>
+      (await repo.listPayoutLineResults()).filter(
+        (result) => result.payoutLineId === lineId,
+      );
+    const paidOutAmountsOf = async (workerId: string) =>
+      (await repo.listLedgerEntries())
+        .filter((entry) => entry.to === `PAIDOUT:${workerId}`)
+        .map((entry) => entry.amount);
+
+    await page.goto(batchPath);
+    const table = page.getByRole("table");
+    await expect(table).toHaveCount(1);
+    const line = table.locator("tbody tr");
+    await expect(line).toHaveCount(1);
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Pending transfer");
+    const transferForm = line.locator("form").filter({
+      has: page.getByRole("button", { name: "Transferred", exact: true }),
+    });
+    const failForm = line.locator("form").filter({
+      has: page.getByRole("button", { name: "Transfer failed", exact: true }),
+    });
+    await expect(transferForm).toHaveCount(1);
+    await expect(failForm).toHaveCount(1);
+
+    // 「转账失败」不填原因：400，表格上方是原因必填的固定文案（不回显
+    // 原文）；行仍是待转账，登记记录与账本都没动。
+    const rejectedPost = recordPost(batchPath);
+    await failForm.getByRole("button").click();
+    expect((await rejectedPost).status()).toBe(400);
+    await expect(page.getByRole("alert")).toHaveText(
+      "Enter a failure reason before marking this line as transfer failed.",
+    );
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Pending transfer");
+    expect(await resultsOn(payoutLineId)).toEqual([]);
+    expect(await lineOf(payoutLineId)).toMatchObject({ status: "pending" });
+    expect(await paidOutAmountsOf("worker-1")).toEqual([]);
+
+    // 填流水号登记「已转账」：状态变「已转账」，同一行显示操作人、登记
+    // 时间与流水号，登记表单消失。
+    await transferForm.getByLabel("Bank reference (optional)").fill("TX123");
+    const paidPost = recordPost(batchPath);
+    await transferForm.getByRole("button").click();
+    expect((await paidPost).status()).toBe(200);
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Transferred");
+    const record = line.getByRole("cell").nth(8);
+    await expect(record.locator("dt")).toHaveText([
+      "Operator",
+      "Recorded at",
+      "Bank reference",
+    ]);
+    await expect(record.locator("dd")).toContainText([
+      "Operator 1",
+      /\d{4}/,
+      "TX123",
+    ]);
+    await expect(line.locator("form")).toHaveCount(0);
+    expect(await lineOf(payoutLineId)).toMatchObject({ status: "paid" });
+    expect(await resultsOn(payoutLineId)).toMatchObject([
+      {
+        payoutLineId: payoutLineId,
+        outcome: "paid",
+        bankReference: "TX123",
+        operatorId: "operator-1",
+      },
+    ]);
+    expect(await paidOutAmountsOf("worker-1")).toEqual([10_766]);
+
+    // 第二批：给 #1295 用例全额付款的 Worker 存银行账户（账号合法、虚构），
+    // 页面 Run payout 建批——此刻只有它有名下应付。
+    await repo.saveWorkerBankAccount(
+      {
+        userId: financeConfirmedWorkerId,
+        accountName: "E2E Finance Worker",
+        accountNumber: "12-3456-0000009-401",
+      },
+      new Date(),
+    );
+    await page.goto("/operator/payouts");
+    const runButton = page.getByRole("button", { name: "Run payout" });
+    await expect(runButton).toBeEnabled();
+    const payoutsBefore = await repo.listPayouts();
+    await runButton.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
+    await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
+    const payoutPost = recordPost("/operator/payouts");
+    await dialog
+      .getByRole("button", { name: "Confirm payout NZ$120.00" })
+      .click();
+    await payoutPost;
+    await expect(dialog).toBeHidden();
+    const created = (await repo.listPayouts()).filter(
+      (payout) => !payoutsBefore.some((before) => before.id === payout.id),
+    );
+    expect(created).toHaveLength(1);
+    const failedBatchPath = `/operator/payouts/${created[0]!.id}`;
+    const failedLines = (await repo.listPayoutLines()).filter(
+      (batchLine) => batchLine.payoutId === created[0]!.id,
+    );
+    expect(failedLines).toMatchObject([
+      { workerId: financeConfirmedWorkerId, status: "pending", amount: 12_000 },
+    ]);
+    const failedLineId = failedLines[0]!.id;
+
+    // 填原因登记「转账失败」：状态变「转账失败」，同一行显示原因。
+    await page.goto(failedBatchPath);
+    const failedRow = page.getByRole("table").locator("tbody tr");
+    await expect(failedRow).toHaveCount(1);
+    await expect(failedRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    await failedRow.getByLabel("Failure reason").fill("Account closed");
+    const failedPost = recordPost(failedBatchPath);
+    await failedRow
+      .getByRole("button", { name: "Transfer failed", exact: true })
+      .click();
+    expect((await failedPost).status()).toBe(200);
+    await expect(failedRow.getByRole("cell").nth(7)).toHaveText("Failed");
+    const failedRecord = failedRow.getByRole("cell").nth(8);
+    await expect(failedRecord.locator("dt")).toHaveText([
+      "Operator",
+      "Recorded at",
+      "Failure reason",
+    ]);
+    await expect(failedRecord.locator("dd")).toContainText([
+      "Operator 1",
+      /\d{4}/,
+      "Account closed",
+    ]);
+    await expect(failedRow.locator("form")).toHaveCount(0);
+    expect(await lineOf(failedLineId)).toMatchObject({ status: "failed" });
+    expect(await resultsOn(failedLineId)).toMatchObject([
+      { outcome: "failed", reason: "Account closed", operatorId: "operator-1" },
+    ]);
+    // 转账失败不进 PAIDOUT：这个 Worker 没有已打款分录。
+    expect(await paidOutAmountsOf(financeConfirmedWorkerId)).toEqual([]);
+
+    // zh-CN：行状态「转账失败」与登记按钮的措辞对齐（#1441 顺带改的
+    // 文案），登记信息三项的标签是中文。看完切回 en，不把语言偏好漏给
+    // 后面的 spec。
+    await switchLang(page, "zh-CN", failedBatchPath);
+    await expect(page.locator("h1")).toHaveText(
+      `打款批次 P${created[0]!.seq}`,
+    );
+    await expect(failedRow.getByRole("cell").nth(7)).toHaveText("转账失败");
+    await expect(failedRecord.locator("dt")).toHaveText([
+      "操作人",
+      "登记时间",
+      "失败原因",
+    ]);
+    await expect(failedRecord.locator("dd")).toContainText([
+      "运营 1",
+      /\d{4}/,
+      "Account closed",
+    ]);
+    await switchLang(page, "en", failedBatchPath);
+    await expect(failedRow.getByRole("cell").nth(7)).toHaveText("Failed");
+
+    // Worker 收入页的「已打款累计」按 PAIDOUT 余额算（#1308）：登记成
+    // 已转账后增加这一行的金额（NZ$0.00 → NZ$107.66）；转账失败的那一批
+    // 不算。
+    const worker = workerPage!;
+    await switchLang(worker, "en", "/worker/earnings");
+    const cards = worker.locator("div.grid > div");
+    await expect(cards).toHaveCount(3);
+    await expect(cards.nth(2)).toContainText("Total paid out");
+    await expect(cards.nth(2)).toContainText("NZ$107.66");
   });
 
   // #1523（票面验收 2）：证据页的 Check-in 与完工定位。另建 Worker、另造
