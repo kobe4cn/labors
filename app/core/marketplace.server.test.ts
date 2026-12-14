@@ -1523,7 +1523,13 @@ describe("getServerOrganizations", () => {
     // Organizations 拿到的网关与 marketplace 的单例是同一个：建出的
     // Customer 落在 getServerPaymentGateway() 这一份 Fake 上，落库的
     // id 也与它一致。若接了另一个网关实例，这里会查不到。
+    // resetModules 后 ./fakes 会重新求值：FakePaymentGateway 要从同一份
+    // 模块图里取，instanceof 才成立（同时把类型收窄到 Fake 才能读 customers）。
+    const { FakePaymentGateway } = await import("./fakes");
     const gateway = getServerPaymentGateway();
+    if (!(gateway instanceof FakePaymentGateway)) {
+      throw new Error("非生产应注入 FakePaymentGateway");
+    }
     expect(gateway.customers.size).toBe(1);
     expect([...gateway.customers.values()][0]).toBe(org.id);
     expect(await state.repo!.getOrganizationStripeCustomerId(org.id)).toBe(
