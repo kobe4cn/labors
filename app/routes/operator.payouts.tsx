@@ -38,8 +38,10 @@ import { ConfirmDialog } from "../ui/dialog";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { Drawer } from "../ui/drawer";
 import { EmptyState } from "../ui/empty-state";
+import { Field, Input, Textarea } from "../ui/field";
 import { Banknote } from "../ui/icons";
 import { Money } from "../ui/money";
+import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { StatCard } from "../ui/stat-card";
 
@@ -314,8 +316,133 @@ function bonusErrorStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+/** bonus fetcher 数据的收窄（写法同 payoutErrorCode，#226）：data(null,
+ *  { status: 400 })——intent 不是恰好一个 grantBonus，或发放分支的金额 /
+ *  原因两侧校验不一致——序列化成 null，按 invalidIntent 提示；undefined
+ *  是还没提交过。 */
+type BonusResult =
+  | { kind: "granted" }
+  | { kind: "error"; error: BonusActionError }
+  | { kind: "invalidIntent" };
+
+function bonusResultOf(actionData: unknown): BonusResult | undefined {
+  if (actionData === null) {
+    return { kind: "invalidIntent" };
+  }
+  if (typeof actionData !== "object") {
+    return undefined;
+  }
+  if (!("intent" in actionData) || actionData.intent !== "grantBonus") {
+    return undefined;
+  }
+  if ("granted" in actionData && actionData.granted === true) {
+    return { kind: "granted" };
+  }
+  if ("error" in actionData && isBonusActionError(actionData.error)) {
+    return { kind: "error", error: actionData.error };
+  }
+  return undefined;
+}
+
 export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "operator.payouts.metaTitle") }];
+}
+
+/** 发放 Additional Bonus 表单（#1020 拆 3/3，#1223）：独立的 useFetcher，
+ *  不与打款 fetcher 共用（两边都 POST 本路由，data 形状不同）。校验都在
+ *  action，组件只按错误码就近显示；invalidIntent / duplicate 是表单级
+ *  提示。网关未接生产时照常渲染——发放不经过网关（ADR 0004 边界 2）。 */
+function GrantBonusForm({ lang }: { lang: "en" | "zh-CN" }) {
+  const fetcher = useFetcher<typeof action>();
+  const submitting = fetcher.state !== "idle";
+  const result = bonusResultOf(fetcher.data);
+  const errorCode = result?.kind === "error" ? result.error : undefined;
+  const workerIdError =
+    errorCode === "workerNotFound"
+      ? t(lang, "operator.payouts.bonus.error.workerNotFound")
+      : undefined;
+  const amountError =
+    errorCode === "amount"
+      ? t(lang, "operator.payouts.bonus.error.amount")
+      : undefined;
+  const reasonError =
+    errorCode === "reason"
+      ? t(lang, "operator.payouts.bonus.error.reason")
+      : undefined;
+
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-base font-semibold">
+        {t(lang, "operator.payouts.bonus.title")}
+      </h2>
+      <p className="text-sm text-muted-foreground">
+        {t(lang, "operator.payouts.bonus.description")}
+      </p>
+      {result?.kind === "granted" ? (
+        <Alert tone="success">
+          {t(lang, "operator.payouts.bonus.success")}
+        </Alert>
+      ) : null}
+      {result?.kind === "invalidIntent" || errorCode === "duplicate" ? (
+        <Alert tone="destructive">
+          {t(
+            lang,
+            errorCode === "duplicate"
+              ? "operator.payouts.bonus.error.duplicate"
+              : "operator.payouts.bonus.error.invalidIntent",
+          )}
+        </Alert>
+      ) : null}
+      <fetcher.Form
+        method="post"
+        action="."
+        className="flex max-w-md flex-col gap-3"
+      >
+        <input type="hidden" name="intent" value="grantBonus" />
+        <Field
+          label={t(lang, "operator.payouts.bonus.workerId")}
+          help={t(lang, "operator.payouts.bonus.workerIdHelp")}
+          error={workerIdError}
+          disabled={submitting}
+        >
+          {(control) => (
+            <Input {...control} name="workerId" autoComplete="off" required />
+          )}
+        </Field>
+        <Field
+          label={t(lang, "operator.payouts.bonus.amount")}
+          help={t(lang, "operator.payouts.bonus.amountHelp")}
+          error={amountError}
+          disabled={submitting}
+        >
+          {(control) => (
+            <MoneyInput {...control} name="amount" autoComplete="off" required />
+          )}
+        </Field>
+        <Field
+          label={t(lang, "operator.payouts.bonus.reason")}
+          error={reasonError}
+          disabled={submitting}
+        >
+          {(control) => (
+            <Textarea
+              {...control}
+              name="reason"
+              maxLength={MAX_ADDITIONAL_BONUS_REASON_LENGTH}
+              required
+            />
+          )}
+        </Field>
+        <Button
+          type="submit"
+          loading={submitting}
+          loadingLabel={t(lang, "operator.payouts.bonus.submitting")}
+        >
+          {t(lang, "operator.payouts.bonus.submit")}
+        </Button>
+      </fetcher.Form>
+    </section>
+  );
 }
 
 export default function OperatorPayoutsPage() {
@@ -493,6 +620,9 @@ export default function OperatorPayoutsPage() {
           value={lastPayoutAt}
         />
       </div>
+      {/* 发放 Additional Bonus（#1223）：财务手动单笔发放，与打款互不
+          影响；网关未接生产时也照常渲染（发放不经过网关）。 */}
+      <GrantBonusForm lang={lang} />
       <section className="flex flex-col gap-3">
         <h2 className="text-base font-semibold">
           {t(lang, "operator.payouts.history.title")}
