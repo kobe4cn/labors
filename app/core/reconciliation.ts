@@ -1,0 +1,216 @@
+// 财务对账（#1313 第一片，#24 第 (d) 步）：把账本余额和 Payout 批次行逐项
+// 对上，返回四组数据，每组都有账本值（ledger）、对照值（expected）和差异
+// （diff = ledger − expected），全部是整数分。正常数据下四组差异都是 0；
+// 不为 0 说明账和批次行、或者 Recovery 各分项之间对不上，页面上标出来
+// （#1446）。这里只有纯函数：账本、批次行、批次由调用方查好传入，不碰
+// Repository。
+// 口径按账户方向判断，不靠 memo（账户语义见 ledger.ts 头注释）：
+// - PAYOUT_PENDING：`PAYOUT_PENDING:<w>` 余额对这位 Worker 全部 pending 行的
+//   金额之和。建批记 `PAYABLE:<w>` → `PAYOUT_PENDING:<w>`（payout-batch.ts），
+//   登记已转账转到 `PAIDOUT:<w>`、登记失败退回 `PAYABLE:<w>`（payout-result.ts），
+//   所以 paid / failed 行不进这一组。
+// - PAIDOUT：`PAIDOUT:<w>` 余额合计对 paid 行金额之和，加上老批次（#1307
+//   之前直接记 `PAYABLE:<w>` → `PAIDOUT:<w>`、只有 jsonb lines）的金额；
+//   老批次按已转账计（#1313 代拍板）。
+// - GUARANTEE：净额恒为 0（赔付、另派返修都配一条等额的 Recovery 记回）。
+// - Recovery：Guarantee 产生的 Recovery 总额 = 已扣回（扣回减去失败反记）
+//   + Write-off + External receipt + 未结（ADR 0012）。
+import { balances, type LedgerEntry } from "./ledger";
+import type { Cents } from "./money";
+import type { Payout, PayoutBatchLine } from "./ports/payout";
+import { EXTERNAL_RECEIPT_ACCOUNT, WRITEOFF_ACCOUNT } from "./recovery-actions";
+
+const PAYOUT_PENDING_PREFIX = "PAYOUT_PENDING:";
+const PAIDOUT_PREFIX = "PAIDOUT:";
+const PAYABLE_PREFIX = "PAYABLE:";
+const RECOVERY_PREFIX = "RECOVERY:";
+const GUARANTEE_ACCOUNT = "GUARANTEE";
+
+/** 一组的对账结果，金额都是整数分。 */
+export interface ReconRow {
+  /** 账本值。 */
+  ledger: Cents;
+  /** 对照值：按批次行、老批次或 Recovery 各分项推出的应有金额。 */
+  expected: Cents;
+  /** 差异 = ledger − expected，0 表示对得上。 */
+  diff: Cents;
+}
+
+/** 一位 Worker 的对账结果（PAYOUT_PENDING 按 Worker 逐个比）。 */
+export interface ReconWorkerRow extends ReconRow {
+  workerId: string;
+}
+
+/** 四组对账结果；页面只读它，不再自己查库算（#1446）。 */
+export interface Reconciliation {
+  payoutPending: {
+    total: ReconRow;
+    /**
+     * 按 workerId 排序，输出稳定。取两边 workerId 的并集：有待转账行的
+     * Worker，和 `PAYOUT_PENDING:<w>` 余额不为 0 的 Worker——只在一边出现
+     * 的也列出来（余额 0 对对照值 > 0，或反过来），差异一眼能看出在谁
+     * 身上。登记结果后余额清零、又没有待转账行的 Worker 没有可比的，不列。
+     */
+    byWorker: ReconWorkerRow[];
+  };
+  paidOut: ReconRow;
+  /** GUARANTEE 余额对 0：expected 恒为 0。 */
+  guarantee: ReconRow;
+  /** ledger 是 Guarantee 产生的 Recovery 总额；expected 是四项之和。 */
+  recovery: ReconRow & {
+    /** 已扣回：扣回减去登记失败时反记回去的。 */
+    recovered: Cents;
+    /** 核销（ADR 0012）。 */
+    writeOff: Cents;
+    /** 平台外收款（ADR 0012）。 */
+    externalReceipt: Cents;
+    /** 未结：各 Worker 还欠着的合计。 */
+    outstanding: Cents;
+  };
+}
+
+function reconRow(ledger: Cents, expected: Cents): ReconRow {
+  return { ledger, expected, diff: ledger - expected };
+}
+
+/** PAYOUT_PENDING：按 Worker 逐个比，再给总计。 */
+function reconcilePayoutPending(
+  snapshot: Map<string, Cents>,
+  lines: readonly PayoutBatchLine[],
+): Reconciliation["payoutPending"] {
+  const expectedByWorker = new Map<string, Cents>();
+  let ledgerTotal: Cents = 0;
+  let expectedTotal: Cents = 0;
+  for (const line of lines) {
+    if (line.status !== "pending") {
+      continue;
+    }
+    const expected = (expectedByWorker.get(line.workerId) ?? 0) + line.amount;
+    expectedByWorker.set(line.workerId, expected);
+    expectedTotal += line.amount;
+  }
+  const ledgerByWorker = new Map<string, Cents>();
+  for (const [account, balance] of snapshot) {
+    if (!account.startsWith(PAYOUT_PENDING_PREFIX)) {
+      continue;
+    }
+    ledgerTotal += balance;
+    if (balance !== 0) {
+      ledgerByWorker.set(account.slice(PAYOUT_PENDING_PREFIX.length), balance);
+    }
+  }
+  const workerIds = [...new Set([...ledgerByWorker.keys(), ...expectedByWorker.keys()])];
+  workerIds.sort((a, b) => a.localeCompare(b));
+  const byWorker = workerIds.map((workerId) => ({
+    workerId,
+    ...reconRow(ledgerByWorker.get(workerId) ?? 0, expectedByWorker.get(workerId) ?? 0),
+  }));
+  return { total: reconRow(ledgerTotal, expectedTotal), byWorker };
+}
+
+/**
+ * PAIDOUT：`PAIDOUT:<w>` 余额合计对 paid 行金额之和，加上老批次的金额
+ * （#1307 之前 runPayout 调网关后直接记 `PAYABLE:<w>` → `PAIDOUT:<w>`，
+ * 金额是行上扣回后的实付）。老批次只有 jsonb lines、没有批次行，所以
+ * 按它识别：jsonb lines 不为空。#1308 起新批次的 jsonb lines 写空数组、
+ * 明细在批次行里（上面已经计过），不重复计——调用方可以直接把
+ * listPayouts() 的全部批次传进来。
+ */
+function reconcilePaidOut(
+  snapshot: Map<string, Cents>,
+  lines: readonly PayoutBatchLine[],
+  legacyPayouts: readonly Payout[],
+): ReconRow {
+  let ledger: Cents = 0;
+  for (const [account, balance] of snapshot) {
+    if (account.startsWith(PAIDOUT_PREFIX)) {
+      ledger += balance;
+    }
+  }
+  let expected: Cents = 0;
+  for (const line of lines) {
+    if (line.status === "paid") {
+      expected += line.amount;
+    }
+  }
+  for (const payout of legacyPayouts) {
+    for (const line of payout.lines) {
+      expected += line.amount;
+    }
+  }
+  return reconRow(ledger, expected);
+}
+
+/**
+ * Guarantee 与 Recovery。两组共用一次遍历，各分项按账户方向取：
+ * - GUARANTEE：赔付（→ `REQUESTER:<r>`）、另派返修（→ `PAYABLE:<w>`）时
+ *   同时各记一条等额的 `RECOVERY:<原w>` → `GUARANTEE`（warranty-claim.ts），
+ *   一出一进净额恒为 0（ADR 0004 边界 3：平台出资，不从 Worker 预扣），
+ *   所以对照值恒为 0。
+ * - Recovery：Guarantee 产生的 Recovery 总额（Σ `RECOVERY:<w>` → `GUARANTEE`）
+ *   应等于下面四项之和，任何一个 `RECOVERY:<w>` 账户只能从扣回、核销、
+ *   平台外收款转入，只能转向 GUARANTEE 或失败反记转出（ADR 0012）：
+ *   已扣回 + Write-off + External receipt + 未结。记错科目的账会让它对不上。
+ *   未结 = −Σ（`RECOVERY:<w>` 余额）：余额为负表示欠着（ledger.ts）。
+ */
+function reconcileGuaranteeAndRecovery(
+  snapshot: Map<string, Cents>,
+  entries: readonly LedgerEntry[],
+): Pick<Reconciliation, "guarantee" | "recovery"> {
+  let produced: Cents = 0;
+  let recovered: Cents = 0;
+  let writeOff: Cents = 0;
+  let externalReceipt: Cents = 0;
+  for (const entry of entries) {
+    const fromRecovery = entry.from.startsWith(RECOVERY_PREFIX);
+    const toRecovery = entry.to.startsWith(RECOVERY_PREFIX);
+    if (fromRecovery && entry.to === GUARANTEE_ACCOUNT) {
+      produced += entry.amount;
+    }
+    if (entry.from.startsWith(PAYABLE_PREFIX) && toRecovery) {
+      recovered += entry.amount;
+    }
+    // 登记失败时把建批扣回的 Recovery 反记回 PAYABLE，从已扣回里减掉
+    if (fromRecovery && entry.to.startsWith(PAYABLE_PREFIX)) {
+      recovered -= entry.amount;
+    }
+    if (entry.from === WRITEOFF_ACCOUNT) {
+      writeOff += entry.amount;
+    }
+    if (entry.from === EXTERNAL_RECEIPT_ACCOUNT) {
+      externalReceipt += entry.amount;
+    }
+  }
+  let recoveryBalance: Cents = 0;
+  for (const [account, balance] of snapshot) {
+    if (account.startsWith(RECOVERY_PREFIX)) {
+      recoveryBalance += balance;
+    }
+  }
+  // 写成 0 − x 而不是 −x：余额合计为 0 时 −x 得到的是 −0，这里保证对得上时是 +0。
+  const outstanding = 0 - recoveryBalance;
+  return {
+    guarantee: reconRow(snapshot.get(GUARANTEE_ACCOUNT) ?? 0, 0),
+    recovery: {
+      ...reconRow(produced, recovered + writeOff + externalReceipt + outstanding),
+      recovered,
+      writeOff,
+      externalReceipt,
+      outstanding,
+    },
+  };
+}
+
+/** 对账（纯函数）：空账本、无批次行、无批次时四组都是 0。 */
+export function reconcile(
+  entries: readonly LedgerEntry[],
+  lines: readonly PayoutBatchLine[],
+  legacyPayouts: readonly Payout[],
+): Reconciliation {
+  const snapshot = balances(entries);
+  return {
+    payoutPending: reconcilePayoutPending(snapshot, lines),
+    paidOut: reconcilePaidOut(snapshot, lines, legacyPayouts),
+    ...reconcileGuaranteeAndRecovery(snapshot, entries),
+  };
+}

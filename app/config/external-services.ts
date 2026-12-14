@@ -20,13 +20,19 @@
 //   格式不对、等于开发回退密钥都拒绝启动；非生产未配置时放行（运行时
 //   回退到开发回退密钥）。规则表外的单独一段，见 evaluateExternalServices。
 //   调度进程走的是同一个判定：它本身不读写银行账号，生产也必须配这个变量。
+// - STRIPE_API_BASE（#1451）：Stripe SDK 的请求地址，可选。开发和生产都查：
+//   配了但不合规（不是 https:// 地址，也不是本机 http 地址；或带了路径、
+//   查询、片段、userinfo）拒绝启动；没配、空串放行（用 SDK 的官方地址）。
+//   判定和文案都来自 api-base-url.ts 的 parseApiBaseUrl——运行时建 Stripe
+//   网关读这个变量用的是同一个函数，启动放行的值运行时不会抛错。
 //
 // 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥。
 
-// 带 .ts 扩展名、引用只依赖 node 内置模块的密钥规则文件：本文件被
-// vite.config.ts 引用，Vite 8 对配置文件里不带扩展名的相对导入会打兼容性
-// 警告（#1352）。不要改成从 bank-account-crypto.server 引用——它一路 import
-// 仓库里不带扩展名的模块（env、ids……），警告会回来。
+// 带 .ts 扩展名、引用只依赖 node 内置模块的密钥规则文件和地址校验文件：本
+// 文件被 vite.config.ts 引用，Vite 8 对配置文件里不带扩展名的相对导入会打
+// 兼容性警告（#1352）。不要改成从 bank-account-crypto.server 引用——它一路
+// import 仓库里不带扩展名的模块（env、ids……），警告会回来。
+import { apiBaseUrlRequirement, parseApiBaseUrl } from "./api-base-url.ts";
 import { bankAccountKeysProblem } from "../worker/bank-account-encryption-keys.ts";
 
 export type ExternalServicesInput = {
@@ -63,6 +69,24 @@ function hasPrefix(prefix: string) {
     value !== undefined && value.startsWith(prefix);
 }
 
+// #1451：地址变量 STRIPE_API_BASE。开发和生产都查，所以规则表里两种环境各
+// 一条（Rule.scope 只认一种环境），共用这一份判定和文案。入参已经过
+// configured()：空串、只有空白是 undefined（放行），所以 parseApiBaseUrl
+// 只会在「配了但不合规」时抛错。
+const STRIPE_API_BASE_RULE: Pick<Rule, "variable" | "violated" | "message"> = {
+  variable: "STRIPE_API_BASE",
+  violated: (value) => {
+    if (value === undefined) return false;
+    try {
+      parseApiBaseUrl("STRIPE_API_BASE", value);
+      return false;
+    } catch {
+      return true;
+    }
+  },
+  message: apiBaseUrlRequirement("STRIPE_API_BASE"),
+};
+
 const RULES: readonly Rule[] = [
   {
     scope: "production",
@@ -88,6 +112,8 @@ const RULES: readonly Rule[] = [
       "非生产环境不允许 STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：" +
       "开发环境只能用 Stripe 测试 key（pk_test_ 前缀），正式 key 只能用在生产环境。",
   },
+  { scope: "production", ...STRIPE_API_BASE_RULE },
+  { scope: "development", ...STRIPE_API_BASE_RULE },
 ];
 
 /** 空串和只有空白按「没配」算；其余去掉首尾空白后使用。 */

@@ -6,8 +6,11 @@
 // 日志、缺配置组装即报错），Service Fee 按 Job 的 Category
 // 快照费率算。#1010 起支付网关也在这里接线：生产配了
 // STRIPE_SECRET_KEY 用 Stripe 适配器（ADR 0010），没配用不可用桩，
-// 开发用 Fake（开发配了 key 也是 Fake 加 withInstantPayment）。生产的
-// 收款开关（isPaymentCollectionAvailable）按
+// 开发用 Fake（开发配了 key 也是 Fake 加 withInstantPayment）。#1451：
+// 生产建 Stripe 网关时读可选的 STRIPE_API_BASE，经 app/config/api-base-url
+// 的 parseApiBaseUrl 校验后作为 apiBase 传入——配了就把 SDK 的请求发到
+// 这个地址，不配或空串用官方地址；不合规时建网关抛错、不发请求。
+// 生产的收款开关（isPaymentCollectionAvailable）按
 // app/payments/stripe-config 的 evaluateStripeCollection 判定：两个密钥
 // 都配、前缀模式一致、测试密钥要 STRIPE_ALLOW_TEST_KEYS=true 显式放行、
 // 还要配了 STRIPE_WEBHOOK_SECRET；去掉首尾空白后为空的值当没配。配错
@@ -25,6 +28,7 @@
 // app/db/repository.server.ts）——store、claims 两个单例都必须懒加载。
 import { existsSync } from "node:fs";
 
+import { parseApiBaseUrl } from "../config/api-base-url";
 import { PostgresWarrantyClaimStore } from "../db/postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "../db/postgres-dispute-store";
 import { PostgresNotifier } from "../db/postgres-notifier";
@@ -67,7 +71,8 @@ function readStripeEnv(
     | "STRIPE_SECRET_KEY"
     | "STRIPE_PUBLISHABLE_KEY"
     | "STRIPE_WEBHOOK_SECRET"
-    | "STRIPE_ALLOW_TEST_KEYS",
+    | "STRIPE_ALLOW_TEST_KEYS"
+    | "STRIPE_API_BASE",
 ): string | undefined {
   if (process.env[name] === undefined && existsSync(".env")) {
     process.loadEnvFile(".env");
@@ -104,7 +109,15 @@ function buildServerPaymentGateway(): PaymentGateway {
   if (isProduction()) {
     const secretKey = readStripeEnv("STRIPE_SECRET_KEY");
     if (secretKey !== undefined) {
-      return createStripeGateway(secretKey);
+      // #1451：读法和启动判定（app/config/external-services.ts）一致——先去
+      // 首尾空白、空串当没配，所以启动放行的值在这里不会抛错。不合规的
+      // 值照样抛错、不建网关：带密钥的请求不能发到没校验过的地址。
+      return createStripeGateway(secretKey, {
+        apiBase: parseApiBaseUrl(
+          "STRIPE_API_BASE",
+          readStripeEnv("STRIPE_API_BASE"),
+        ),
+      });
     }
     const unavailable = (): Promise<never> =>
       Promise.reject(
