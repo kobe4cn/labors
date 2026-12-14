@@ -120,6 +120,7 @@ function buildServerPaymentGateway(): PaymentGateway {
       createSetupIntent: unavailable,
       getSetupIntent: unavailable,
       getPaymentMethodSummary: unavailable,
+      getPaymentMethodCustomerId: unavailable,
       detachPaymentMethod: unavailable,
     };
   }

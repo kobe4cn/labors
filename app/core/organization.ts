@@ -103,6 +103,18 @@ export class LastOrganizationAdminError extends Error {
   }
 }
 
+/**
+ * SetupIntent 不满足确认绑定的条件（#1243，ADR 0010）：没成功、不是
+ * 本 Organization 的 Customer、或没挂上付款方式。错误信息只说原因
+ * 类别，不带 SetupIntent id、Customer id、付款方式 id 等敏感值。
+ */
+export class PaymentMethodSetupRejectedError extends Error {
+  constructor(reason: string) {
+    super(`confirmPaymentMethodSetup: ${reason}`);
+    this.name = "PaymentMethodSetupRejectedError";
+  }
+}
+
 /** C0 控制字符与 DEL：trim 之后仍留在串里捣乱的字符（NUL 会被 PG 拒绝）。 */
 const C0_AND_DEL = /[\u0000-\u001f\u007f]/;
 /** C1 控制字符 U+0080–U+009F（#249）：trim 不认它，会原样存进单行文本。 */
@@ -277,6 +289,24 @@ export interface Organizations {
     actor: User,
     orgId: string,
   ): Promise<PaymentMethodSummary | null>;
+  /**
+   * 管理员确认绑定结果（#1243，ADR 0010，含替换）：SetupIntent 必须
+   * 同时满足「succeeded、customerId 是本 Organization 已存的 Customer、
+   * 挂上了付款方式」三条，否则 PaymentMethodSetupRejectedError 且什么
+   * 都不写。满足时写入新的付款方式 id；替换时写成功后才 detach 旧的，
+   * detach 失败只记日志，新付款方式保持写入。
+   */
+  confirmPaymentMethodSetup(
+    actor: User,
+    orgId: string,
+    setupIntentId: string,
+  ): Promise<void>;
+  /**
+   * 管理员解绑付款方式（#1243，ADR 0010）：先清库再 detach 旧的，
+   * detach 失败只记日志、解绑照样生效。Customer id 保留。还没绑定时
+   * 什么都不做，也不调网关。
+   */
+  removePaymentMethod(actor: User, orgId: string): Promise<void>;
 }
 
 export function createOrganizations(deps: OrganizationsDeps): Organizations {
@@ -448,6 +478,93 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       }
       // 掩码信息每次实时从网关取，不落库、不缓存。
       return payments.getPaymentMethodSummary(paymentMethodId);
+    },
+
+    // #1243（ADR 0010）：权限判断在最前，被拒时网关零调用。三条门槛
+    // 全过才写库：SetupIntent 没成功、挂在别的 Customer 上、或还没挂
+    // 付款方式，都一样是 PaymentMethodSetupRejectedError，什么都不写。
+    async confirmPaymentMethodSetup(actor, orgId, setupIntentId) {
+      await requireAdmin(actor, orgId);
+      // 与本 Organization 已存的 Customer 比对（不能用 setOrganization
+      // StripeCustomer 的返回值代替：本 org 还没有 Customer 时那会把
+      // 别人的 Customer 写进来）。
+      const customerId = await repo.getOrganizationStripeCustomerId(orgId);
+      if (customerId === undefined) {
+        throw new PaymentMethodSetupRejectedError(
+          "organization has no stripe customer",
+        );
+      }
+      const intent = await payments.getSetupIntent(setupIntentId);
+      if (intent.customerId !== customerId) {
+        throw new PaymentMethodSetupRejectedError(
+          "setup intent belongs to another customer",
+        );
+      }
+      if (intent.status !== "succeeded") {
+        throw new PaymentMethodSetupRejectedError(
+          `setup intent is ${intent.status}, not succeeded`,
+        );
+      }
+      const newPaymentMethodId = intent.paymentMethodId;
+      if (newPaymentMethodId === undefined) {
+        throw new PaymentMethodSetupRejectedError(
+          "setup intent has no payment method attached",
+        );
+      }
+      // 付款方式必须仍挂在本 Organization 的 Customer 上：Stripe 的
+      // SetupIntent 在付款方式解绑后仍是 succeeded，重放旧的 SetupIntent
+      // 会把已解绑（不能再离线扣款）的付款方式写回、再把在用的解绑掉
+      //（#1243 审查）。
+      if (
+        (await payments.getPaymentMethodCustomerId(newPaymentMethodId)) !==
+        customerId
+      ) {
+        throw new PaymentMethodSetupRejectedError(
+          "payment method is no longer attached to this customer",
+        );
+      }
+      const previousPaymentMethodId =
+        (await repo.getOrganization(orgId))?.paymentMethod?.paymentMethodId;
+      // 先写库再 detach：detach 失败只记日志（Stripe 适配器的报错文案
+      // 带付款方式 id，所以只取 error.name），新付款方式保持写入。
+      if (
+        !(await repo.setOrganizationPaymentMethod(orgId, newPaymentMethodId))
+      ) {
+        throw new PaymentMethodSetupRejectedError(
+          "organization has no stripe customer to attach the payment method to",
+        );
+      }
+      if (
+        previousPaymentMethodId !== undefined &&
+        previousPaymentMethodId !== newPaymentMethodId
+      ) {
+        try {
+          await payments.detachPaymentMethod(previousPaymentMethodId);
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(`payment method detach ${orgId}: ${errorName}`);
+        }
+      }
+    },
+
+    // #1243（ADR 0010）：解绑同理——先清库再 detach，detach 失败只记
+    // 日志、解绑照样生效；没绑定时什么都不做，网关零调用。
+    async removePaymentMethod(actor, orgId) {
+      await requireAdmin(actor, orgId);
+      const previousPaymentMethodId =
+        (await repo.getOrganization(orgId))?.paymentMethod?.paymentMethodId;
+      if (previousPaymentMethodId === undefined) {
+        return;
+      }
+      if (!(await repo.setOrganizationPaymentMethod(orgId, null))) {
+        return;
+      }
+      try {
+        await payments.detachPaymentMethod(previousPaymentMethodId);
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(`payment method detach ${orgId}: ${errorName}`);
+      }
     },
 
     async isMember(orgId, userId) {

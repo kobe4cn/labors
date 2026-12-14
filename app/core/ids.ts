@@ -39,3 +39,15 @@ export function isPlausibleUserId(v: unknown): v is string {
 export function isPlausibleId(v: unknown): v is string {
   return typeof v === "string" && USER_ID_PATTERN.test(v);
 }
+
+/**
+ * SetupIntent id 形状是否说得过去（#1243）：网关侧 id 以 seti_ 前缀起
+ * （Fake 的是 seti_fake_<uuid>，字符集含连字符），只挡明显不是 id 的
+ * 串——控制字符、斜杠、非 ASCII 近形字符、超长串都过不了。存在性与
+ * 归属（是否本 Organization 的）不在这里查，由调用方核对。
+ */
+const SETUP_INTENT_ID_PATTERN = /^seti_[A-Za-z0-9_-]{1,128}$/;
+
+export function isPlausibleSetupIntentId(v: unknown): v is string {
+  return typeof v === "string" && SETUP_INTENT_ID_PATTERN.test(v);
+}

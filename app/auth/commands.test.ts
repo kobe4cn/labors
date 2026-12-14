@@ -528,6 +528,23 @@ const FORBIDDEN_CELLS: Array<{
       ),
   },
   {
+    command: "confirmOrganizationPaymentMethodSetup",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.confirmOrganizationPaymentMethodSetup(
+        "00000000-0000-0000-0000-000000000000",
+        "seti_fake_1",
+      ),
+  },
+  {
+    command: "removeOrganizationPaymentMethod",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.removeOrganizationPaymentMethod(
+        "00000000-0000-0000-0000-000000000000",
+      ),
+  },
+  {
     command: "listOrganizationJobs",
     roles: ["worker", "operator"],
     call: (c) => c.listOrganizationJobs("00000000-0000-0000-0000-000000000000"),
@@ -6563,6 +6580,155 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         a.getOrganizationPaymentMethodSummary(value),
       );
       expect(payments.customers.size).toBe(0);
+      expect(payments.setupIntents.size).toBe(0);
+    },
+  );
+
+  it("确认绑定 / 解绑命令（#1243，ADR 0010）：worker / operator 即使是 org 的管理员也 403；Member、非成员、不存在的 org 403，网关零调用；管理员走通确认与解绑", async () => {
+    const { repo, marketplace, payments, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await organizations.register(USERS.requester, {
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+
+    // 管理员先发起一个 SetupIntent（本 org 有了 Customer）：被拒的调用
+    // 带的是真实存在的 intent id，权限检查若晚于 getSetupIntent，下面
+    // 的 spy 能看出来。spy 在所有被拒调用之前建。
+    const started = await a.startOrganizationPaymentMethodSetup(org.id);
+    const intentId = [...payments.setupIntents.keys()][0];
+    const getSetupIntent = vi.spyOn(payments, "getSetupIntent");
+    const detach = vi.spyOn(payments, "detachPaymentMethod");
+
+    // worker 直接造成 org 的管理员：403 只能来自角色检查（同 #1242）。
+    const workerUser = await repo.createUser({
+      id: "worker-9",
+      phone: "+64210000099",
+      role: "worker",
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: workerUser.id,
+      role: "admin",
+    });
+    const w = commandsFor(workerUser, marketplace, organizations);
+    await expectForbidden("worker 管理员确认绑定", () =>
+      w.confirmOrganizationPaymentMethodSetup(org.id, intentId),
+    );
+    await expectForbidden("worker 管理员解绑", () =>
+      w.removeOrganizationPaymentMethod(org.id),
+    );
+
+    // Member（非管理员）与 非成员 requester 被 core 的 requireAdmin 拒（403）。
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: userB.id,
+      role: "member",
+    });
+    const b = commandsFor(userB, marketplace, organizations);
+    await expectForbidden("Member 确认绑定", () =>
+      b.confirmOrganizationPaymentMethodSetup(org.id, intentId),
+    );
+    await expectForbidden("Member 解绑", () =>
+      b.removeOrganizationPaymentMethod(org.id),
+    );
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace, organizations);
+    await expectForbidden("非成员确认绑定", () =>
+      c.confirmOrganizationPaymentMethodSetup(org.id, intentId),
+    );
+    await expectForbidden("非成员解绑", () =>
+      c.removeOrganizationPaymentMethod(org.id),
+    );
+
+    // 形状合法但不存在的 org：与「不是管理员」同为 403。
+    await expectForbidden("不存在的 org 确认绑定", () =>
+      a.confirmOrganizationPaymentMethodSetup(
+        "00000000-0000-0000-0000-000000000000",
+        intentId,
+      ),
+    );
+    await expectForbidden("不存在的 org 解绑", () =>
+      a.removeOrganizationPaymentMethod(
+        "00000000-0000-0000-0000-000000000000",
+      ),
+    );
+
+    // 被拒的调用网关零调用（getSetupIntent 连读都没有，解绑没 detach）。
+    expect(getSetupIntent).toHaveBeenCalledTimes(0);
+    expect(detach).toHaveBeenCalledTimes(0);
+    getSetupIntent.mockClear();
+    detach.mockClear();
+
+    // 管理员走通：客户端完成 → 确认写入；summary 读得到掩码。
+    expect(started.clientSecret).toBe(
+      payments.setupIntents.get(intentId)!.clientSecret,
+    );
+    // 没完成绑定的 SetupIntent：确认是 400（不是 403）。
+    await expectStatus("没成功的 SetupIntent 400", 400, () =>
+      a.confirmOrganizationPaymentMethodSetup(org.id, intentId),
+    );
+    await payments.completeSetupIntent(intentId, {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    // 别的 org 的 SetupIntent：确认也是 400。
+    const other = await organizations.register(USERS.requester, {
+      name: "Other Ltd",
+      nzbn: "1234567890124",
+    });
+    const otherStart = await a.startOrganizationPaymentMethodSetup(other.id);
+    const otherIntentId = [...payments.setupIntents.keys()].at(-1)!;
+    await payments.completeSetupIntent(otherIntentId, {
+      type: "card",
+      last4: "4243",
+    });
+    await expectStatus("别人的 SetupIntent 400", 400, () =>
+      a.confirmOrganizationPaymentMethodSetup(org.id, otherIntentId),
+    );
+    expect(otherStart.clientSecret).toBe(
+      payments.setupIntents.get(otherIntentId)!.clientSecret,
+    );
+
+    // 本 org 的 SetupIntent：确认成功，解绑后 summary 回到 null。
+    await a.confirmOrganizationPaymentMethodSetup(org.id, intentId);
+    expect(await a.getOrganizationPaymentMethodSummary(org.id)).toEqual({
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    await a.removeOrganizationPaymentMethod(org.id);
+    expect(await a.getOrganizationPaymentMethodSummary(org.id)).toBeNull();
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(detach).toHaveBeenCalledWith(
+      payments.setupIntents.get(intentId)!.paymentMethodId!,
+    );
+  });
+
+  it.each(allMaliciousStrings)(
+    "确认绑定的 setupIntentId 形状不合法（$label）：一律先 403，不碰网关（AC）",
+    async ({ value }) => {
+      const { marketplace, payments, organizations } = setup();
+      const a = commandsFor(USERS.requester, marketplace, organizations);
+      const org = await a.registerOrganization({
+        name: "Acme Ltd",
+        nzbn: "1234567890123",
+      });
+      const getSetupIntent = vi.spyOn(payments, "getSetupIntent");
+      await expectForbidden(`确认绑定 setupIntentId ${value}`, () =>
+        a.confirmOrganizationPaymentMethodSetup(org.id, value),
+      );
+      expect(getSetupIntent).not.toHaveBeenCalled();
       expect(payments.setupIntents.size).toBe(0);
     },
   );

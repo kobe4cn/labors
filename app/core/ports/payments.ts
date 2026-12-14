@@ -142,6 +142,16 @@ export interface PaymentGateway {
   getPaymentMethodSummary(paymentMethodId: string): Promise<PaymentMethodSummary>;
 
   /**
+   * 付款方式当前挂在哪个 Customer 上；已解绑（或从未挂上）返回
+   * undefined（#1243）。确认绑定时用它核对：Stripe 的 SetupIntent 在
+   * 付款方式解绑后仍是 succeeded，只看 SetupIntent 会把已解绑的付款
+   * 方式写回来。
+   */
+  getPaymentMethodCustomerId(
+    paymentMethodId: string,
+  ): Promise<string | undefined>;
+
+  /**
    * 解绑付款方式（Organization 管理员解除绑定用，ADR 0010）。解绑后
    * Stripe 侧仍可按 id 读到摘要，但不能再用于扣款。
    */

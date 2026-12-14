@@ -58,6 +58,8 @@ export class FakePaymentGateway implements PaymentGateway {
    * 仍可按 id retrieve 到摘要，只是不能再用于扣款。
    */
   readonly paymentMethods = new Map<string, PaymentMethodSummary>();
+  /** 付款方式 id → 当前挂着的 Customer；解绑即删除（#1243）。 */
+  private readonly paymentMethodCustomers = new Map<string, string>();
   private shouldFailNextCharge = false;
   private shouldFailNextPaymentIntent = false;
   /** #1122 的离线扣款旋钮：只作用于下一次带 customer 的创建。 */
@@ -230,6 +232,14 @@ export class FakePaymentGateway implements PaymentGateway {
     // 摘要留在 paymentMethods 里：Stripe 解绑后仍可 retrieve（见
     // paymentMethods 的注释），只是不能再用于扣款
     this.findPaymentMethod(paymentMethodId);
+    this.paymentMethodCustomers.delete(paymentMethodId);
+  }
+
+  async getPaymentMethodCustomerId(
+    paymentMethodId: string,
+  ): Promise<string | undefined> {
+    this.findPaymentMethod(paymentMethodId);
+    return this.paymentMethodCustomers.get(paymentMethodId);
   }
 
   /**
@@ -259,6 +269,7 @@ export class FakePaymentGateway implements PaymentGateway {
       summary = { type: "nz_bank_account", last4: paymentMethod.last4 };
     }
     this.paymentMethods.set(paymentMethodId, summary);
+    this.paymentMethodCustomers.set(paymentMethodId, intent.customerId);
     intent.status = "succeeded";
     intent.paymentMethodId = paymentMethodId;
   }
