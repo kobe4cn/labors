@@ -338,6 +338,34 @@ describe("loadDisputeEvidence", () => {
     expect(result!.ruling.confirmedAt).toBeUndefined();
   });
 
+  it("资金类裁决经财务确认：ruling 为已结案，下发提交人 / 提交时刻与确认人 / 确认时刻", async () => {
+    const assignment = await seedAssignment({ status: "disputed" });
+    const { viewer, chat, disputes } = await depsFor();
+    await disputes.recordRaise("worker-1", assignment.id, {
+      statement: en("Carpet was wet before I arrived."),
+      photos: [],
+    });
+    // 走真实命令：operator-2 提交资金类裁决，财务 operator-1 确认即结案。
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.ruling).toEqual({
+      status: "resolved",
+      submittedBy: "operator-2",
+      submittedAt: NOW,
+      confirmedBy: "operator-1",
+      confirmedAt: NOW,
+    });
+  });
+
   it("Job 标题查不到（脏数据）：回落 jobId，不抛错", async () => {
     // jobId 指向不存在的 Job：getJobTitles 的 Map 里没有它。
     const assignment = await seedAssignment({ jobId: "job-gone" });
