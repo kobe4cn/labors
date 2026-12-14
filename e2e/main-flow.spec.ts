@@ -5172,4 +5172,57 @@ test.describe.serial("主链路", () => {
       await repo.saveTierRules(originalRules);
     }
   });
+
+  // Warranty 7c/8（#1048）：Recovery 扣分进「我的」页的 Reliability 卡片，
+  // 分「拒绝返修」「返修超时」两种，各显示日期与扣分；不显示关联的
+  // Claim / Job（#635 的隐私决定，页面上本来就没有字段可显示）。事件直插
+  // 库（表无外键、列全 NOT NULL，写法照 #655 的通知插库）。放在 #635 用例
+  // 之后（那边断言 worker-1 是 95 分）、也不用 worker-2（#898 用例已把它
+  // 暂停），插完后 worker-1 是 95 − 20 − 10 = 65 分。
+  test("Worker「我的」页 Reliability 卡片显示拒绝返修 / 返修超时扣分（#1048）", async () => {
+    await pool.query(
+      `insert into warranty_recovery_events (claim_id, worker_id, cause, source, at)
+       values ('e2e-wc-1', 'worker-1', 'refused', 'guarantee', now()),
+              ('e2e-wc-2', 'worker-1', 'timedOut', 'guarantee', now())`,
+    );
+
+    // 复用 #1049 用例刚建好的 worker-1 会话（发码 60 秒限频，再 login 会
+    // too_soon）；单跑（-g 过滤）时前面用例被跳过，落在 /login 才补登录。
+    const page = workerPage!;
+    await page.goto("/worker/me");
+    if (page.url().includes("/login")) {
+      await login(page, WORKER_PHONE, "/worker/me");
+      await page.goto("/worker/me");
+    }
+    const reliabilityCard = page
+      .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+      .locator("..");
+    // 65 分：Recovery 不触发暂停、也没低于阈值 60，无暂停 / 过低提示。
+    await expect(reliabilityCard).toContainText("65");
+    await expect(
+      reliabilityCard.getByText("too low to grab jobs"),
+    ).toHaveCount(0);
+    await expect(
+      reliabilityCard.getByText("can't grab new jobs"),
+    ).toHaveCount(0);
+    // 两条各出现一次：文案按 cause 区分，带日期与扣分数值。
+    const today = formatDayKey(localDayKey(new Date()), "en");
+    await expect(
+      reliabilityCard.getByText(`Warranty repair refused · ${today} · −20`),
+    ).toHaveCount(1);
+    await expect(
+      reliabilityCard.getByText(`Warranty repair timed out · ${today} · −10`),
+    ).toHaveCount(1);
+
+    // zh-CN：「拒绝返修」「返修超时」（看完切回 en，不把语言偏好漏给
+    // 后面可能新增的用例）。
+    await switchLang(page, "zh-CN", "/worker/me");
+    await expect(reliabilityCard).toContainText("拒绝返修");
+    await expect(reliabilityCard).toContainText("返修超时");
+    // 切回英文键（否定断言之前先断言目标存在，见上）。
+    await expect(
+      reliabilityCard.getByText("Warranty repair refused"),
+    ).toHaveCount(0);
+    await switchLang(page, "en", "/worker/me");
+  });
 });
