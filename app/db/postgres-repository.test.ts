@@ -2283,6 +2283,120 @@ describePg("transitionAssignmentWithEntries 事务回滚（#99）", () => {
   });
 });
 
+// transitionAssignmentAndJobWithEntries（#629，#963 免责退出也走这里）
+// 的记账失败回滚：PG 侧此前只有 Fake 有这条（#1064 review 提出），
+// 真实故障用超出 bigint 的 amount 让 INSERT 失败，写法同上 #99 的用例。
+describePg("transitionAssignmentAndJobWithEntries 事务回滚（#629）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  // 免责退出的两笔结算（callOutSettlementEntries 的形状）：先
+  // Call-out Fee 给 Worker，余额退 Requester。
+  function settlementEntries(jobId: string, at: Date): NewLedgerEntry[] {
+    return [
+      {
+        at,
+        from: `SECURED:${jobId}`,
+        to: "PAYABLE:worker-1",
+        amount: 4_000,
+        jobId,
+        memo: "Call-out Fee",
+      },
+      {
+        at,
+        from: `SECURED:${jobId}`,
+        to: "REQUESTER:requester-1",
+        amount: 8_000,
+        jobId,
+        memo: "Refund",
+      },
+    ];
+  }
+
+  it("账本写入在事务内失败：Job 与 Assignment 的状态更新一起回滚，重试从原状态重做、三处一起落库", async () => {
+    const job = await repo.saveJob(openJob("原子 免责退出"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+    const expected = {
+      status: "grabbed" as const,
+      rejections: 0,
+      variations: 0,
+      variationPending: false,
+      disputed: false,
+    };
+    const withdrawnAt = new Date(GRAB_AT.getTime() + 60 * 60_000);
+    const withdrawn: Assignment = {
+      ...claimed,
+      status: "withdrawn",
+      variations: [
+        {
+          amount: job.price,
+          status: "rejected",
+          note: { text: "Extra stairs", lang: "en" },
+          proposedAt: withdrawnAt,
+          respondedAt: withdrawnAt,
+          withdrawnAt,
+        },
+      ],
+    };
+
+    // 第二笔 Refund 的 amount 超出 bigint 范围：INSERT 在事务内真实
+    // 失败（真实故障，不是注入；此时 Job 与 Assignment 的 UPDATE 都
+    // 已在事务里执行过，必须一起回滚）
+    await expect(
+      repo.transitionAssignmentAndJobWithEntries(
+        withdrawn,
+        expected,
+        "cancelled",
+        [
+          settlementEntries(job.id, withdrawnAt)[0],
+          {
+            ...settlementEntries(job.id, withdrawnAt)[1],
+            amount: 10_000_000_000_000_000_000,
+          },
+        ],
+      ),
+    ).rejects.toThrow(/ledger_entries/);
+
+    // 两处状态更新跟着回滚：Assignment 仍 grabbed、Job 仍 grabbed、
+    // 账本一条都没有
+    expect((await repo.getAssignment(claimed.id))?.status).toBe("grabbed");
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 重试（金额合法）：Assignment 转 withdrawn、Job 转 cancelled
+    //（不回 open）、两笔账按顺序一起落
+    const done = await repo.transitionAssignmentAndJobWithEntries(
+      withdrawn,
+      expected,
+      "cancelled",
+      settlementEntries(job.id, withdrawnAt),
+    );
+    expect(done?.status).toBe("withdrawn");
+    expect((await repo.getJob(job.id))?.status).toBe("cancelled");
+    expect(await repo.listLedgerEntries()).toEqual([
+      { ...settlementEntries(job.id, withdrawnAt)[0], id: expect.any(String) },
+      { ...settlementEntries(job.id, withdrawnAt)[1], id: expect.any(String) },
+    ]);
+  });
+});
+
 // settleJobPayment 的记账失败回滚（#517）：真实故障用超出 bigint 的
 // amount 让 INSERT 失败（写法同上 #99 的用例），fake 侧的注入钩子
 // （failNextLedgerAppend）在 app/core/fakes.test.ts。
