@@ -1,9 +1,12 @@
-// app/operator/dispute-verdict-form.ts 的纯函数（#1293，Dispute 8b/10）：
+// app/operator/dispute-verdict-form.ts 的纯函数（#1293，Dispute 8b/10；
+// #1294 加 Rework 选项的出现判定与「Rework 后终裁」提示的推断）：
 // 百分比输入 → bps 的解析（parseWorkerPercent，恶意输入类别必须全拒）、
 // 拆分预览的金额拆法（splitPreview，对照 core 的 disputeSettlementEntries
 // ——页面预览与确认时落账本是同一条规则）、可提交判定
-//（canSubmitVerdict，disputed 且未裁决才出表单）。路由接线与门禁在
-// app/routes/operator.disputes.$assignmentId.test.ts。
+//（canSubmitVerdict，disputed 且未裁决才出表单）、能否要求 Rework
+//（canOrderRework，没下过才允许）、Rework 后终裁提示
+//（escalatedAfterRework，靠 reworkOrdered 加状态推断，不新增字段）。
+// 路由接线与门禁在 app/routes/operator.disputes.$assignmentId.test.ts。
 import { describe, expect, it } from "vitest";
 
 import {
@@ -12,7 +15,11 @@ import {
   parseWorkerBps,
 } from "../core/dispute";
 import { parseWorkerPercent, splitPreview } from "./dispute-verdict-form";
-import { canSubmitVerdict } from "./dispute-verdict-form";
+import {
+  canOrderRework,
+  canSubmitVerdict,
+  escalatedAfterRework,
+} from "./dispute-verdict-form";
 import {
   controlChars,
   emptyAndLong,
@@ -224,6 +231,64 @@ describe("canSubmitVerdict", () => {
       "withdrawn",
     ] as const) {
       expect(canSubmitVerdict(status, "none")).toBe(false);
+    }
+  });
+});
+
+describe("canOrderRework", () => {
+  it("disputed 且未裁决且没下过 Rework：true（general 和 finance 都能下，#22 决定 2A）", () => {
+    expect(canOrderRework("disputed", "none", false)).toBe(true);
+  });
+
+  // 每个 Dispute 只能下一次 Rework（#659 / #660）：escalate 回 disputed
+  // 后 canSubmitVerdict 仍是 true，但 Rework 选项必须消失，终裁只出
+  // 资金类选项。
+  it("下过 Rework 后 escalate 回 disputed（仍 none）：false", () => {
+    expect(canOrderRework("disputed", "none", true)).toBe(false);
+  });
+
+  it("已有裁决或不在 disputed：false（先满足 canSubmitVerdict）", () => {
+    expect(canOrderRework("disputed", "pendingFinance", false)).toBe(false);
+    expect(canOrderRework("disputed", "resolved", false)).toBe(false);
+    expect(canOrderRework("disputed", "reworkOrdered", false)).toBe(false);
+    for (const status of [
+      "grabbed",
+      "checkedIn",
+      "evidenceSubmitted",
+      "rejected",
+      "accepted",
+      "withdrawn",
+    ] as const) {
+      expect(canOrderRework(status, "none", false)).toBe(false);
+    }
+  });
+});
+
+describe("escalatedAfterRework", () => {
+  // 两次打回自动进 Dispute 的单子没有 reworkOrderedAt：不显示提示。
+  it("disputed 但没下过 Rework：false（两次打回自动进 Dispute）", () => {
+    expect(escalatedAfterRework("disputed", false)).toBe(false);
+  });
+
+  // 提示条件只看「disputed + 下过 Rework」，不看裁决状态：资金裁决
+  // 提交后、待财务确认期间（status 是 pendingFinance）提示不消失。
+  it("disputed 且下过 Rework：true（escalate 回来待终裁；已提交资金裁决待确认也一样）", () => {
+    expect(escalatedAfterRework("disputed", true)).toBe(true);
+  });
+
+  it("下了 Rework 但 Assignment 还在 rejected（没 escalate）：false", () => {
+    expect(escalatedAfterRework("rejected", true)).toBe(false);
+  });
+
+  it("其他状态（已结案等）：false", () => {
+    for (const status of [
+      "grabbed",
+      "checkedIn",
+      "evidenceSubmitted",
+      "accepted",
+      "withdrawn",
+    ] as const) {
+      expect(escalatedAfterRework(status, true)).toBe(false);
     }
   });
 });

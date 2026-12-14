@@ -1,9 +1,11 @@
-// Operator Dispute 证据页资金类裁决表单的纯函数（#1293，Dispute 8b/10）：
+// Operator Dispute 证据页资金类裁决表单的纯函数（#1293，Dispute 8b/10；
+// #1294 加 Rework 选项的出现判定与「Rework 后终裁」提示的推断）：
 // 百分比输入的解析（parseWorkerPercent）、拆分预览的金额拆法
-//（splitPreview）、表单是否可提交（canSubmitVerdict）。不 import
-// *.server：客户端预览与服务端共用同一条解析与拆法，页面预览和确认时
-// 落账本（app/core/dispute.ts 的 disputeSettlementEntries）不出现两套
-// 算法。路由接线与权限门禁在
+//（splitPreview）、表单是否可提交（canSubmitVerdict）、能否要求
+// Rework（canOrderRework）、是否处于「Rework 后交 Operator 终裁」
+//（escalatedAfterRework）。不 import *.server：客户端预览与服务端共用
+// 同一条解析与拆法，页面预览和确认时落账本（app/core/dispute.ts 的
+// disputeSettlementEntries）不出现两套算法。路由接线与权限门禁在
 // app/routes/operator.disputes.$assignmentId.tsx。
 import { parseWorkerBps } from "../core/dispute";
 import { parseNzdToCents } from "../i18n/money";
@@ -56,4 +58,32 @@ export function canSubmitVerdict(
   rulingStatus: DisputeRulingStatus,
 ): boolean {
   return assignmentStatus === "disputed" && rulingStatus === "none";
+}
+
+/**
+ * 证据页是否显示「要求 Rework」选项（#1294）：表单可提交（disputed 且
+ * 未裁决）且这个 Dispute 还没下过 Rework——每个 Dispute 只能下一次
+ *（#659 / #660）。Rework 后经 escalate 回 disputed 时 ruling.status
+ * 也是 none，只看状态挡不住第二次，必须看 reworkOrdered。
+ */
+export function canOrderRework(
+  assignmentStatus: AssignmentStatus,
+  rulingStatus: DisputeRulingStatus,
+  reworkOrdered: boolean,
+): boolean {
+  return canSubmitVerdict(assignmentStatus, rulingStatus) && !reworkOrdered;
+}
+
+/**
+ * 证据页是否显示「Rework 后交 Operator 终裁」提示（#1294）：只靠已有
+ * 的 reworkOrderedAt 与 Assignment 状态推断（escalate 不写 Dispute
+ * 记录），不新增字段。只看「disputed + 下过 Rework」，不看裁决状态——
+ * 资金裁决提交后、待财务确认期间提示也不消失。两次打回自动进 Dispute
+ * 的单子没有 Rework 留痕，不显示。
+ */
+export function escalatedAfterRework(
+  assignmentStatus: AssignmentStatus,
+  reworkOrdered: boolean,
+): boolean {
+  return assignmentStatus === "disputed" && reworkOrdered;
 }

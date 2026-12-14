@@ -24,6 +24,7 @@ import {
 } from "../core/marketplace.server";
 import { isNothingToPayError } from "../core/marketplace";
 import { planPayout } from "../core/payout-summary";
+import { formatErrorForLog } from "../db/db-error-log";
 import { readFormData } from "../form.server";
 import { parseFreeText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
@@ -176,7 +177,9 @@ export async function action({ request }: Route.ActionArgs) {
     }
     // 网关中途失败：已付 Worker 的账本条目留下（core 先转账后记账），
     // 不回滚也不吞错——细节进日志供排查，页面只拿到错误码（决定 3A）。
-    console.error("[operator.payouts] runPayout failed:", error);
+    console.error(
+      `[operator.payouts] runPayout failed: ${formatErrorForLog(error)}`,
+    );
     return data({ error: "payoutFailed" }, { status: 502 });
   }
 }

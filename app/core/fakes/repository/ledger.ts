@@ -62,8 +62,11 @@ export class InMemoryLedgerStore implements LedgerRepository {
     this.ledger.push(saved);
   }
 
-  /** 每次账本写入前过一遍失败钩子（appendLedger / appendLedgerEntries 共用）。 */
-  private maybeFailLedgerAppend(): void {
+  /**
+   * 每次账本写入前过一遍失败钩子（appendLedger / appendLedgerEntries 共用；
+   * 子类暂存后一次提交的写法，如 savePayoutWithLines，也调它）。
+   */
+  protected maybeFailLedgerAppend(): void {
     if (this.skipLedgerAppends > 0) {
       this.skipLedgerAppends -= 1;
       return;

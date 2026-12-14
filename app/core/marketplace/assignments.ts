@@ -571,8 +571,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (input.beforePhotos.length < 1) {
         throw new EvidenceRejectedError("tooFewPhotos");
       }
-      // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入
-      rejectInvalidCapture(input.beforePhotos, {
+      // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入。
+      // 核对过的拍摄时间按下标收好（#412），随 ref 一起写进 Assignment。
+      const beforePhotoCapturedAt = rejectInvalidCapture(input.beforePhotos, {
         grabbedAt: current.grabbedAt,
         now: clock.now(),
       });
@@ -592,6 +593,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           status: "checkedIn",
           checkedInAt: clock.now(),
           beforePhotoRefs,
+          beforePhotoCapturedAt,
           ...(location === undefined ? {} : { checkInLocation: location }),
         },
         preconditionOf("grabbed", current),
