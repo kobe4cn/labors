@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
@@ -20,6 +21,7 @@ import { balances, type LedgerEntry } from "./ledger";
 import { createMarketplace } from "./marketplace";
 import { preconditionOf } from "./marketplace/shared";
 import {
+  BadFaithFlagStateError,
   createDisputes,
   DisputeAccessError,
   DisputeStateError,
@@ -614,10 +616,14 @@ describe("Disputes 门面（createDisputes，#423）", () => {
   /** setup 后把一个 Job 推进到首次提交完工（status = evidenceSubmitted，
    * 没有打回、没有 Dispute）：rejectedCtx 的前半段，#549 的「没 Rework 过
    * 就到了 evidenceSubmitted」拒绝路径直接用。 */
-  async function firstEvidenceCtx(): Promise<Ctx> {
-    const ctx = await setup();
+  async function firstEvidenceCtx(
+    requesterId = "r1",
+    base?: Awaited<ReturnType<typeof setup>>,
+  ): Promise<Ctx> {
+    // base 省略时自己 setup；要在一个 ctx 里推进第二个 Requester 的单时传入
+    const ctx = base ?? (await setup());
     const job = await ctx.marketplace.publishJob({
-      requesterId: "r1",
+      requesterId,
       title: "Steam-clean lounge carpet",
       description: { text: "Lounge carpet 25 m².", lang: "en" },
       price: 10_000,
@@ -643,9 +649,12 @@ describe("Disputes 门面（createDisputes，#423）", () => {
   }
 
   /** setup 后把一个 Job 推进到第一次打回（status = rejected）。 */
-  async function rejectedCtx(): Promise<Ctx> {
-    const ctx = await firstEvidenceCtx();
-    const rejected = await ctx.marketplace.reject("r1", ctx.assignmentId, {
+  async function rejectedCtx(
+    requesterId = "r1",
+    base?: Awaited<ReturnType<typeof setup>>,
+  ): Promise<Ctx> {
+    const ctx = await firstEvidenceCtx(requesterId, base);
+    const rejected = await ctx.marketplace.reject(requesterId, ctx.assignmentId, {
       reason: { text: "Stain is still there.", lang: "en" },
       photos: ["rejection-photo-bytes"],
     });
@@ -653,8 +662,11 @@ describe("Disputes 门面（createDisputes，#423）", () => {
   }
 
   /** rejectedCtx 再 raiseDispute（status = disputed）：裁决用例的公共起点。 */
-  async function disputedCtx(): Promise<Ctx> {
-    const ctx = await rejectedCtx();
+  async function disputedCtx(
+    requesterId = "r1",
+    base?: Awaited<ReturnType<typeof setup>>,
+  ): Promise<Ctx> {
+    const ctx = await rejectedCtx(requesterId, base);
     ctx.clock.advance(60_000);
     const disputed = await ctx.marketplace.raiseDispute("w1", ctx.assignmentId);
     return { ...ctx, assignment: disputed, assignmentId: disputed.id };
@@ -1364,5 +1376,447 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     const retried = await disputes.confirmVerdict("operator-finance", assignmentId);
     expect(retried.confirmedBy).toBe("operator-finance");
     expect(await store.lossEventsForWorker("w1")).toHaveLength(1);
+  });
+  // ---- Bad-faith Flag（#1322，#438 拆 1/3）----
+  // 这组用例的 Job 都由 r1 发布：资金类裁决带 badFaith 时，被标记的就是
+  // 本单的 Requester r1（assignment.requesterId）。
+
+  const BAD_FAITH_REASON = "Raised the dispute only to dodge payment";
+
+  /**
+   * 不合法的理由（提交裁决的 badFaith 与撤销共用）：规则见
+   * parseBadFaithReason，逐类别的恶意输入用例集在
+   * app/test/malicious-inputs.test.ts；这里锁的是门面——校验先于存储，
+   * 被挡下时不留任何写入。
+   */
+  const INVALID_REASONS: readonly { label: string; reason: unknown }[] = [
+    { label: "空串", reason: "" },
+    { label: "只有空白", reason: " \t " },
+    { label: "全角空格", reason: "　" },
+    { label: "超过 500 字符", reason: "x".repeat(501) },
+    { label: "含 NUL", reason: "dodges\u0000payment" },
+    { label: "含 TAB", reason: "dodges\tpayment" },
+    { label: "含 LF / CR", reason: "dodges\npayment\r" },
+    { label: "含 DEL", reason: "dodges\u007fpayment" },
+    { label: "非字符串：数组", reason: ["dodges payment"] },
+    { label: "非字符串：null", reason: null },
+    { label: "非字符串：对象", reason: { text: "dodges payment" } },
+    { label: "缺失", reason: undefined },
+  ];
+
+  it.each([
+    { kind: "payWorker" as const },
+    { kind: "refundRequester" as const },
+    { kind: "split" as const, workerBps: 7_000 },
+  ])(
+    "资金类裁决（$kind）带 badFaith：裁决成功后恰好多一条 flag 事件，对象 / 来源 Assignment / 操作人 / 理由 / 时刻都对（#1322 验收标准 1）",
+    async ({ kind, workerBps }) => {
+      const ctx = await disputedCtx();
+      const { disputes, clock, store, repo, assignmentId } = ctx;
+      clock.advance(60_000);
+      expect(await store.badFaithFlagEventsFor("r1")).toEqual([]);
+
+      const submitted = await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind,
+        workerBps,
+        badFaith: { reason: BAD_FAITH_REASON },
+      });
+
+      expect(submitted.verdictKind).toBe(kind);
+      const events = await store.badFaithFlagEventsFor("r1");
+      expect(events).toEqual([
+        {
+          seq: expect.any(Number),
+          requesterId: "r1",
+          action: "flag",
+          assignmentId,
+          operatorId: "operator-1",
+          reason: BAD_FAITH_REASON,
+          // 与裁决提交留痕是同一个 clock.now()
+          at: clock.now(),
+        },
+      ]);
+      expect(submitted.submittedAt).toEqual(clock.now());
+      // 只有本单的 Requester 被标记；打标记不动账（账要等财务确认才写）
+      expect(await store.badFaithFlagEventsFor("r2")).toEqual([]);
+      expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+      // 之后财务确认、裁决结案，都不再动这条标记
+      clock.advance(60_000);
+      await disputes.confirmVerdict("operator-finance", assignmentId);
+      expect(await store.badFaithFlagEventsFor("r1")).toEqual(events);
+    },
+  );
+
+  it("资金类裁决不带 badFaith：不写事件，裁决照常提交（#1322 验收标准 1）", async () => {
+    const ctx = await disputedCtx();
+    const submitted = await ctx.disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+      kind: "payWorker",
+    });
+    expect(submitted.verdictKind).toBe("payWorker");
+    expect(await ctx.store.badFaithFlagEventsFor("r1")).toEqual([]);
+    // badFaith 显式传 undefined 等同没带
+    const again = await disputedCtx();
+    await again.disputes.submitMoneyVerdict("operator-1", again.assignmentId, {
+      kind: "payWorker",
+      badFaith: undefined,
+    });
+    expect(await again.store.badFaithFlagEventsFor("r1")).toEqual([]);
+  });
+
+  it("理由里的斜杠、协议、@、非 ASCII 近形字符是自由文本：按原文保存，不被改写", async () => {
+    const ctx = await disputedCtx();
+    // 两端空白也照原样保留（审计记录不做 trim）
+    const reason = "  //user@evil.com dodges ／ pays  ";
+    await ctx.disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+      kind: "payWorker",
+      badFaith: { reason },
+    });
+    expect(await ctx.store.badFaithFlagEventsFor("r1")).toEqual([
+      expect.objectContaining({ action: "flag", reason }),
+    ]);
+  });
+
+  it("带 badFaith 但裁决被拒（已裁决 / 状态不对 / Assignment 不存在）：抛 DisputeStateError，不写事件、不动账（#1322 验收标准 1）", async () => {
+    const flag = { kind: "payWorker" as const, badFaith: { reason: BAD_FAITH_REASON } };
+
+    // 已裁决（终局）：另一个人再带 badFaith 提交
+    const done = await disputedCtx();
+    await done.disputes.submitMoneyVerdict("operator-1", done.assignmentId, {
+      kind: "payWorker",
+    });
+    await expect(
+      done.disputes.submitMoneyVerdict("operator-2", done.assignmentId, {
+        ...flag,
+        kind: "refundRequester",
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    expect(await done.store.badFaithFlagEventsFor("r1")).toEqual([]);
+    // 原裁决没被换掉
+    expect(await done.disputes.get(done.assignmentId)).toMatchObject({
+      verdictKind: "payWorker",
+      submittedBy: "operator-1",
+    });
+    expect(await done.repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    // 状态不对：Assignment 还在 rejected，没进 disputed
+    const rejected = await rejectedCtx();
+    await expect(
+      rejected.disputes.submitMoneyVerdict("operator-1", rejected.assignmentId, flag),
+    ).rejects.toThrow(DisputeStateError);
+    expect(await rejected.store.badFaithFlagEventsFor("r1")).toEqual([]);
+    expect(await rejected.disputes.get(rejected.assignmentId)).toBeUndefined();
+    expect(await rejected.repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    // Assignment 不存在
+    const missing = await disputedCtx();
+    await expect(
+      missing.disputes.submitMoneyVerdict("operator-1", "assignment-missing", flag),
+    ).rejects.toThrow(DisputeStateError);
+    expect(await missing.store.badFaithFlagEventsFor("r1")).toEqual([]);
+  });
+
+  it("并发两次带 badFaith 提交同一单：裁决只成功一次，恰好一条 flag 事件，属于成功的那一次（#1322 验收标准 1）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, store, assignmentId } = ctx;
+    const results = await Promise.allSettled([
+      disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind: "payWorker",
+        badFaith: { reason: BAD_FAITH_REASON },
+      }),
+      disputes.submitMoneyVerdict("operator-2", assignmentId, {
+        kind: "refundRequester",
+        badFaith: { reason: BAD_FAITH_REASON },
+      }),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const failure = results.find((r) => r.status === "rejected");
+    assertDefined(failure);
+    expect(failure.status === "rejected" && failure.reason).toBeInstanceOf(DisputeStateError);
+
+    const events = await store.badFaithFlagEventsFor("r1");
+    expect(events).toHaveLength(1);
+    const record = await disputes.get(assignmentId);
+    assertDefined(record);
+    expect(events[0]).toMatchObject({
+      action: "flag",
+      assignmentId,
+      operatorId: record.submittedBy,
+      reason: BAD_FAITH_REASON,
+      at: record.submittedAt,
+    });
+  });
+
+  it.each(INVALID_REASONS)(
+    "带 badFaith 但理由不合法（$label）：抛 DisputeVerdictError，裁决和事件都不写，也不留 Dispute 记录（#1322 验收标准 2）",
+    async ({ reason }) => {
+      const ctx = await disputedCtx();
+      const { disputes, store, repo, assignmentId } = ctx;
+      await expect(
+        disputes.submitMoneyVerdict("operator-1", assignmentId, {
+          kind: "payWorker",
+          badFaith: { reason },
+        }),
+      ).rejects.toThrow(DisputeVerdictError);
+      // 校验先于 ensure 与裁决提交：没有留下空的 Dispute 记录，Assignment 还在 disputed
+      expect(await disputes.get(assignmentId)).toBeUndefined();
+      expect(await store.badFaithFlagEventsFor("r1")).toEqual([]);
+      expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      const stored = await repo.getAssignment(assignmentId);
+      assertDefined(stored);
+      expect(stored.status).toBe("disputed");
+
+      // 被拒不留副作用：换成合法理由重试成功，恰好一条事件
+      await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind: "payWorker",
+        badFaith: { reason: BAD_FAITH_REASON },
+      });
+      expect(await store.badFaithFlagEventsFor("r1")).toEqual([
+        expect.objectContaining({ action: "flag", reason: BAD_FAITH_REASON }),
+      ]);
+    },
+  );
+
+  it("badFaith 不是带 reason 的对象（null / 字符串）：按理由不合法拒绝，不抛 TypeError、不留写入", async () => {
+    for (const badFaith of [null, "dodges payment", ["dodges payment"]]) {
+      const ctx = await disputedCtx();
+      await expect(
+        ctx.disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+          kind: "payWorker",
+          // 故意绕过类型：命令层把表单载荷原样透传时会出现的形状
+          badFaith: badFaith as never,
+        }),
+      ).rejects.toThrow(DisputeVerdictError);
+      expect(await ctx.disputes.get(ctx.assignmentId)).toBeUndefined();
+      expect(await ctx.store.badFaithFlagEventsFor("r1")).toEqual([]);
+    }
+  });
+
+  it("本单 Requester 的 id 形状不合法：带 badFaith 的裁决按 fail-closed 拒绝，裁决不提交、不写事件", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, store, assignmentId } = ctx;
+    const submit = vi.spyOn(store, "submitVerdict");
+    vi.spyOn(ctx.repo, "getAssignment").mockResolvedValue({
+      ...ctx.assignment,
+      requesterId: "bad\u0000id",
+    });
+
+    await expect(
+      disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind: "payWorker",
+        badFaith: { reason: BAD_FAITH_REASON },
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    // 根本没到存储：裁决没提交，也没留下 Dispute 记录
+    expect(submit).not.toHaveBeenCalled();
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+  });
+  // ---- 撤销与按 Requester 查询（#1322 验收标准 3）----
+
+  const REVOKE_REASON = "Evidence shows the dispute was legitimate";
+
+  /**
+   * disputedCtx 再带 badFaith 裁决：requesterId（默认 r1）处于标记状态——
+   * 恰好多一条 flag 事件。base 省略时自己 setup（用例的公共起点）；要在
+   * 同一个 ctx 里再标记一次时传入。
+   */
+  async function flaggedCtx(
+    requesterId = "r1",
+    base?: Awaited<ReturnType<typeof setup>>,
+  ): Promise<Ctx> {
+    const ctx = await disputedCtx(requesterId, base);
+    const before = (await ctx.store.badFaithFlagEventsFor(requesterId)).length;
+    await ctx.disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+      kind: "payWorker",
+      badFaith: { reason: BAD_FAITH_REASON },
+    });
+    const events = await ctx.store.badFaithFlagEventsFor(requesterId);
+    expect(events).toHaveLength(before + 1);
+    expect(events.at(-1)).toMatchObject({
+      action: "flag",
+      assignmentId: ctx.assignmentId,
+    });
+    return ctx;
+  }
+
+  /** 该 Requester 的事件动作序列（按发生顺序），断言长度与顺序用。 */
+  async function flagActionsOf(ctx: Ctx, requesterId: string): Promise<string[]> {
+    const events = await ctx.store.badFaithFlagEventsFor(requesterId);
+    return events.map((event) => event.action);
+  }
+
+  it("撤销成功：恰好多一条 revoke 事件（不针对某一单，操作人 / 理由 / 时刻是本次的），原 flag 事件、裁决留痕和账都不动（#1322 验收标准 3）", async () => {
+    const ctx = await flaggedCtx();
+    const { disputes, clock, store, repo, assignmentId } = ctx;
+    const [flag] = await store.badFaithFlagEventsFor("r1");
+    assertDefined(flag);
+    clock.advance(60_000);
+
+    await disputes.revokeBadFaithFlag("operator-2", "r1", REVOKE_REASON);
+
+    const events = await store.badFaithFlagEventsFor("r1");
+    expect(events).toHaveLength(2);
+    // 打标记的记录原样保留（审计记录只追加，不靠改或删旧事件来撤）
+    expect(events[0]).toEqual(flag);
+    assertDefined(events[1]);
+    expect(events[1]).toEqual({
+      seq: expect.any(Number),
+      requesterId: "r1",
+      action: "revoke",
+      assignmentId: null,
+      operatorId: "operator-2",
+      reason: REVOKE_REASON,
+      at: clock.now(),
+    });
+    expect(events[1].seq).toBeGreaterThan(flag.seq);
+    // 撤销只动标记：Dispute 记录、裁决留痕与账本都没变（还没财务确认）
+    const record = await disputes.get(assignmentId);
+    expect(record).toMatchObject({
+      verdictKind: "payWorker",
+      submittedBy: "operator-1",
+      submittedAt: flag.at,
+    });
+    assertDefined(record);
+    expect(record.confirmedBy).toBeUndefined();
+    expect(record.confirmedAt).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Requester 不在标记状态（从未标记 / 已撤销过）：抛 BadFaithFlagStateError，不写事件（#1322 验收标准 3）", async () => {
+    // 从未标记：裁决没带 badFaith
+    const never = await disputedCtx();
+    await never.disputes.submitMoneyVerdict("operator-1", never.assignmentId, {
+      kind: "payWorker",
+    });
+    await expect(
+      never.disputes.revokeBadFaithFlag("operator-2", "r1", REVOKE_REASON),
+    ).rejects.toThrow(BadFaithFlagStateError);
+    expect(await flagActionsOf(never, "r1")).toEqual([]);
+
+    // 已撤销过：再撤一次
+    const done = await flaggedCtx();
+    await done.disputes.revokeBadFaithFlag("operator-2", "r1", REVOKE_REASON);
+    const before = await done.store.badFaithFlagEventsFor("r1");
+    expect(before).toHaveLength(2);
+    await expect(
+      done.disputes.revokeBadFaithFlag("operator-3", "r1", "Another reason"),
+    ).rejects.toThrow(BadFaithFlagStateError);
+    expect(await done.store.badFaithFlagEventsFor("r1")).toEqual(before);
+    expect(await done.repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it.each(INVALID_REASONS)(
+    "撤销的理由不合法（$label）：抛 DisputeVerdictError，不碰存储、不写事件；换合法理由可重试（#1322 验收标准 2、3）",
+    async ({ reason }) => {
+      const ctx = await flaggedCtx();
+      const { disputes, store } = ctx;
+      const revoke = vi.spyOn(store, "revokeBadFaithFlag");
+
+      await expect(disputes.revokeBadFaithFlag("operator-2", "r1", reason)).rejects.toThrow(
+        DisputeVerdictError,
+      );
+      // 校验先于存储：根本没碰它，标记还在
+      expect(revoke).not.toHaveBeenCalled();
+      expect(await flagActionsOf(ctx, "r1")).toEqual(["flag"]);
+
+      await disputes.revokeBadFaithFlag("operator-2", "r1", REVOKE_REASON);
+      expect(await store.badFaithFlagEventsFor("r1")).toEqual([
+        expect.objectContaining({ action: "flag" }),
+        expect.objectContaining({ action: "revoke", operatorId: "operator-2", reason: REVOKE_REASON }),
+      ]);
+    },
+  );
+
+  it("撤销只动指定的 Requester：同时被标记的另一个 Requester（Organization 名下的单是 orgId）不受影响，之后仍可撤销（#1322 验收标准 3）", async () => {
+    // 同一个 ctx 里两单：r1 的单与 org-1 名下的单各打一次标记
+    const ctx = await disputedCtx();
+    const org = await disputedCtx("org-1", ctx);
+    await ctx.disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+      kind: "payWorker",
+      badFaith: { reason: BAD_FAITH_REASON },
+    });
+    await ctx.disputes.submitMoneyVerdict("operator-1", org.assignmentId, {
+      kind: "refundRequester",
+      badFaith: { reason: BAD_FAITH_REASON },
+    });
+    expect(await flagActionsOf(ctx, "r1")).toEqual(["flag"]);
+    expect(await flagActionsOf(ctx, "org-1")).toEqual(["flag"]);
+
+    await ctx.disputes.revokeBadFaithFlag("operator-2", "r1", REVOKE_REASON);
+
+    expect(await flagActionsOf(ctx, "r1")).toEqual(["flag", "revoke"]);
+    expect(await flagActionsOf(ctx, "org-1")).toEqual(["flag"]);
+    await ctx.disputes.revokeBadFaithFlag("operator-2", "org-1", REVOKE_REASON);
+    expect(await flagActionsOf(ctx, "org-1")).toEqual(["flag", "revoke"]);
+    // 两个被标记的对象互不混入
+    const orgEvents = await ctx.store.badFaithFlagEventsFor("org-1");
+    expect(orgEvents).toHaveLength(2);
+    expect(orgEvents.every((event) => event.requesterId === "org-1")).toBe(true);
+  });
+
+  it("requesterId 形状不合法（恶意输入用例集、非字符串）：按冲突拒绝，不碰存储、不写事件", async () => {
+    const ctx = await flaggedCtx();
+    const revoke = vi.spyOn(ctx.store, "revokeBadFaithFlag");
+    const badIds: readonly { label: string; value: unknown }[] = [
+      ...allMaliciousStrings,
+      ...nonStrings,
+    ];
+    for (const { label, value } of badIds) {
+      await expect(
+        ctx.disputes.revokeBadFaithFlag("operator-2", value as never, REVOKE_REASON),
+        label,
+      ).rejects.toThrow(BadFaithFlagStateError);
+    }
+    expect(revoke).not.toHaveBeenCalled();
+    expect(await flagActionsOf(ctx, "r1")).toEqual(["flag"]);
+  });
+
+  it("并发两次撤销同一 Requester：恰好一次成功、只多一条 revoke 事件（#1322 验收标准 3）", async () => {
+    const ctx = await flaggedCtx();
+    const attempts = [
+      { operatorId: "operator-2", reason: REVOKE_REASON },
+      { operatorId: "operator-3", reason: "Reviewed again with the Worker" },
+    ];
+    const results = await Promise.allSettled(
+      attempts.map((attempt) =>
+        ctx.disputes.revokeBadFaithFlag(attempt.operatorId, "r1", attempt.reason),
+      ),
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const failure = results.find((r) => r.status === "rejected");
+    assertDefined(failure);
+    expect(failure.status === "rejected" && failure.reason).toBeInstanceOf(BadFaithFlagStateError);
+
+    const events = await ctx.store.badFaithFlagEventsFor("r1");
+    expect(events.map((event) => event.action)).toEqual(["flag", "revoke"]);
+    // 多出的那一条 revoke 属于成功的那一次
+    const winner = results.findIndex((r) => r.status === "fulfilled");
+    expect(events[1]).toMatchObject({
+      requesterId: "r1",
+      assignmentId: null,
+      ...attempts[winner],
+      at: ctx.clock.now(),
+    });
+  });
+
+  it("门面 badFaithFlagEventsFor：按发生顺序返回该 Requester 的全部事件（标记与撤销交错），别的 Requester 与形状不合法的 id 都是空数组（#1322 验收标准 3）", async () => {
+    const ctx = await flaggedCtx();
+    await ctx.disputes.revokeBadFaithFlag("operator-2", "r1", REVOKE_REASON);
+    // 再标记（另一单的裁决）、再撤销：顺序是 flag、revoke、flag、revoke
+    const again = await flaggedCtx("r1", ctx);
+    await ctx.disputes.revokeBadFaithFlag("operator-3", "r1", REVOKE_REASON);
+
+    const events = await ctx.disputes.badFaithFlagEventsFor("r1");
+    expect(events.map((event) => event.action)).toEqual(["flag", "revoke", "flag", "revoke"]);
+    expect(events.map((event) => event.assignmentId)).toEqual([
+      ctx.assignmentId,
+      null,
+      again.assignmentId,
+      null,
+    ]);
+    const seqs = events.map((event) => event.seq);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+    expect(await ctx.disputes.badFaithFlagEventsFor("r2")).toEqual([]);
+    expect(await ctx.disputes.badFaithFlagEventsFor("bad\u0000id")).toEqual([]);
   });
 });

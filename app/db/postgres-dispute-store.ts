@@ -1,9 +1,12 @@
-import { and, asc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { NewLedgerEntry } from "../core/ledger";
 import {
+  type BadFaithFlagEvent,
+  type BadFaithFlagFields,
+  type BadFaithFlagRevocation,
   DisputeAlreadyExistsError,
   type DisputeLossEvent,
   type DisputeRaiseFields,
@@ -29,7 +32,25 @@ import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
  */
 
 type Db = NodePgDatabase<typeof schema>;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DisputeRow = typeof schema.disputes.$inferSelect;
+
+/**
+ * Bad-faith Flag 写入用的双 int 形式 advisory lock 的命名空间（"BADF"
+ * 四个字母的 ASCII 字节拼成，须在 int4 范围内）。按 Requester 一把锁：
+ * 打标记与撤销都在锁内写事件，同一 Requester 事件的 seq 顺序与提交顺序
+ * 一致（序列值在 INSERT 时分配、并发事务可能乱序提交），撤销的「读最后
+ * 一条再写」也不会与并发的打标记交错。与 exclusive（EXCL）、PUSH、TRNS
+ * 以及 claimJob 的单参数 hashtext(workerId) 处在不同键空间，互不排队。
+ */
+const BAD_FAITH_FLAG_LOCK_NAMESPACE = 0x4241_4446;
+
+/** 拿住该 Requester 的 Bad-faith Flag 事务级锁（事务结束自动释放）。 */
+async function lockFlagEventsOf(tx: Tx, requesterId: string): Promise<void> {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(${BAD_FAITH_FLAG_LOCK_NAMESPACE}, hashtext(${requesterId}))`,
+  );
+}
 
 function recordFromRow(row: DisputeRow): DisputeRecord {
   // 可空列 NULL 表示没有该值，读回时不带该键（对齐内存实现，写法同
@@ -155,13 +176,16 @@ export class PostgresDisputeStore implements DisputeStore {
     return recordFromRow(rows[0]!);
   }
 
-  async submitVerdict(
+  /**
+   * 条件提交裁决：前置是还没提交过（verdict_kind 为空），裁决终局后不再
+   * 放行。db 传事务时与后续的标记事件同一事务。
+   */
+  private async setVerdict(
+    db: Db | Tx,
     assignmentId: string,
     submission: DisputeVerdictSubmission,
   ): Promise<DisputeRecord | undefined> {
-    if (!isPlausibleId(assignmentId)) return undefined;
-    // 前置：还没提交过（verdict_kind 为空），裁决终局后不再放行
-    const rows = await this.db
+    const rows = await db
       .update(schema.disputes)
       .set({
         verdictKind: submission.verdictKind,
@@ -177,6 +201,37 @@ export class PostgresDisputeStore implements DisputeStore {
       )
       .returning();
     return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  async submitVerdict(
+    assignmentId: string,
+    submission: DisputeVerdictSubmission,
+    flag?: BadFaithFlagFields,
+  ): Promise<DisputeRecord | undefined> {
+    if (!isPlausibleId(assignmentId)) return undefined;
+    if (flag === undefined) {
+      // 单句条件 UPDATE，不需要事务：并发下第二个 UPDATE 被行锁挡住，
+      // 放行后重新判前置条件得 0 行，返回 undefined
+      return this.setVerdict(this.db, assignmentId, submission);
+    }
+    // 带 Bad-faith 标记（#438 拆 1/3）：裁决提交与 flag 事件在同一个
+    // 数据库事务里落库，不能出现裁决提交了标记没记（或反过来）。先拿该
+    // Requester 的事件锁再写（seq 顺序见 BAD_FAITH_FLAG_LOCK_NAMESPACE）；
+    // 条件 UPDATE 得 0 行（已提交过 / 记录不存在）就直接返回，不插事件。
+    return this.db.transaction(async (tx) => {
+      await lockFlagEventsOf(tx, flag.requesterId);
+      const next = await this.setVerdict(tx, assignmentId, submission);
+      if (next === undefined) return undefined;
+      await tx.insert(schema.badFaithFlagEvents).values({
+        requesterId: flag.requesterId,
+        action: "flag",
+        assignmentId,
+        operatorId: submission.submittedBy,
+        reason: flag.reason,
+        at: submission.submittedAt,
+      });
+      return next;
+    });
   }
 
   async orderRework(
@@ -279,6 +334,53 @@ export class PostgresDisputeStore implements DisputeStore {
     return rows.map((row) => ({
       workerId: row.workerId,
       assignmentId: row.assignmentId,
+      at: row.at,
+    }));
+  }
+
+  async revokeBadFaithFlag(revocation: BadFaithFlagRevocation): Promise<boolean> {
+    // 含 NUL 的 id 会让 PG 抛错：形状不合法按「不在标记状态」返回，不碰库
+    if (!isPlausibleId(revocation.requesterId)) return false;
+    // 先拿该 Requester 的事务级锁再「读最后一条事件、是 flag 才插 revoke」
+    // （写法参照 postgres-repository.ts 的 exclusive）：并发的两次撤销、
+    // 撤销与打标记都排成先后，不会读到旧状态后把后来打的标记一并撤掉。
+    return this.db.transaction(async (tx) => {
+      await lockFlagEventsOf(tx, revocation.requesterId);
+      const last = await tx
+        .select({ action: schema.badFaithFlagEvents.action })
+        .from(schema.badFaithFlagEvents)
+        .where(eq(schema.badFaithFlagEvents.requesterId, revocation.requesterId))
+        .orderBy(desc(schema.badFaithFlagEvents.seq))
+        .limit(1);
+      if (last[0]?.action !== "flag") return false;
+      await tx.insert(schema.badFaithFlagEvents).values({
+        requesterId: revocation.requesterId,
+        action: "revoke",
+        assignmentId: null,
+        operatorId: revocation.operatorId,
+        reason: revocation.reason,
+        at: revocation.at,
+      });
+      return true;
+    });
+  }
+
+  async badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]> {
+    if (!isPlausibleId(requesterId)) return [];
+    // 一次查询：(requester_id, seq) 索引同时管过滤与排序，不随表变大
+    // 全表扫（#1324 的证据页每个请求查一次）
+    const rows = await this.db
+      .select()
+      .from(schema.badFaithFlagEvents)
+      .where(eq(schema.badFaithFlagEvents.requesterId, requesterId))
+      .orderBy(asc(schema.badFaithFlagEvents.seq));
+    return rows.map((row) => ({
+      seq: row.seq,
+      requesterId: row.requesterId,
+      action: row.action,
+      assignmentId: row.assignmentId,
+      operatorId: row.operatorId,
+      reason: row.reason,
       at: row.at,
     }));
   }

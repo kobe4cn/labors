@@ -19,7 +19,7 @@ import {
 
 import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
-import type { DisputeVerdictKind } from "../core/dispute";
+import type { BadFaithFlagAction, DisputeVerdictKind } from "../core/dispute";
 import type { NotificationEvent } from "../core/ports";
 import type { RequesterMarkKind } from "../core/ports/open-phase";
 import type {
@@ -477,6 +477,42 @@ export const disputeLossEvents = pgTable(
   },
   // 按 Worker 查（Reliability 计算按 Worker 汇总），照 warranty_claims。
   (table) => [index("dispute_loss_events_worker_id_idx").on(table.workerId)],
+);
+
+/**
+ * Bad-faith Flag 事件（#438 拆 1/3，GLOSSARY「Bad-faith Flag」）：Operator
+ * 打标记、撤销各一条的审计记录，只插入不回改（只插入触发器在迁移 0057
+ * 里手写，写法同 recovery_actions 的 0047）。Requester 当前是否被标记看
+ * 他最后一条事件，不另存状态列。requester_id / operator_id /
+ * assignment_id 都不设外键：Organization 名下的单 requester_id 是 orgId、
+ * 不在 users 表里（ADR 0007），assignment_id 只有打标记时有值。
+ */
+export const badFaithFlagEvents = pgTable(
+  "bad_faith_flag_events",
+  {
+    seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    requesterId: text("requester_id").notNull(),
+    action: text("action").$type<BadFaithFlagAction>().notNull(),
+    /** 打标记时的来源 Assignment（Dispute 所在的单）；撤销为 NULL。 */
+    assignmentId: text("assignment_id"),
+    /** 操作的 Operator（打标记时就是提交裁决的那个人）。 */
+    operatorId: text("operator_id").notNull(),
+    /** Operator 写明的理由（自由文本，只给 Operator 看，不进日志）。 */
+    reason: text("reason").notNull(),
+    at: at("at"),
+  },
+  (table) => [
+    // 按 Requester 查事件并按发生顺序读：照 notifications 的 (user_id, seq)。
+    index("bad_faith_flag_events_requester_id_seq_idx").on(
+      table.requesterId,
+      table.seq,
+    ),
+    // 存储层兜底（#216）：只认 flag / revoke，防绕过 core 直接写库。
+    check(
+      "bad_faith_flag_events_action_check",
+      sql`${table.action} in ('flag', 'revoke')`,
+    ),
+  ],
 );
 
 /**
