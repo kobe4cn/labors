@@ -4138,6 +4138,17 @@ test.describe.serial("主链路", () => {
   // 的 NZ$12.34 欠款还在，#376 的 Payout 才把它扣掉）。
   test("Recovery 页：general Operator 403（#1026）", async () => {
     const page = operatorPage!;
+    // #1027：general 的侧栏没有 Recovery 入口。403 页走 root
+    // ErrorBoundary、不渲染外壳，所以先在 general 能进的 Job 列表页看导航。
+    await page.goto("/operator/jobs");
+    const nav = page.getByRole("navigation");
+    await expect(
+      nav.getByRole("link", { name: "Credential review" }),
+    ).toHaveCount(1);
+    await expect(
+      nav.getByRole("link", { name: "Recovery", exact: true }),
+    ).toHaveCount(0);
+
     const response = await page.goto("/operator/recoveries");
     expect(response?.status()).toBe(403);
     await expect(
@@ -4200,7 +4211,19 @@ test.describe.serial("主链路", () => {
       memo: "Recovery for operator recoveries page (e2e fixture)",
     });
 
-    await page.goto("/operator/recoveries");
+    // #1027：从侧栏入口进入（operator-1 在 #374 用例末已登录、停在
+    // Payout 页）。入口唯一，点开后地址变成 /operator/recoveries、
+    // 入口标 aria-current="page"，原来的当前项 Payouts 不再高亮。
+    const nav = page.getByRole("navigation");
+    const recoveryLink = nav.getByRole("link", { name: "Recovery", exact: true });
+    await expect(recoveryLink).toHaveCount(1);
+    await recoveryLink.click();
+    await expect(page).toHaveURL(/\/operator\/recoveries$/);
+    await expect(recoveryLink).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Payouts & reconciliation" }),
+    ).not.toHaveAttribute("aria-current", "page");
+
     // worker-2 的行：欠款 NZ$50.00，最新处理是「—」（没有处理记录）。
     const row = page.getByRole("row", { name: /Worker 2/ });
     await expect(row).toBeVisible();

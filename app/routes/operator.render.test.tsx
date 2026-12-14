@@ -35,6 +35,11 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           Component: () => null,
         },
         {
+          id: "routes/operator.recoveries",
+          path: "recoveries",
+          Component: () => null,
+        },
+        {
           id: "routes/operator.credentials",
           path: "credentials",
           Component: () => null,
@@ -64,6 +69,23 @@ const currentLink = (href: string) =>
 /** 品牌旁的小标签（#573）：外壳里唯一 rounded-sm 的元素，取其文字。 */
 const badgeText = (html: string) =>
   html.match(/<span class="rounded-sm[^"]*">([^<]*)<\/span>/)?.[1];
+
+/** 侧栏 <nav> 里的链接，按元素取出可访问名 / href / aria-current，
+ * 不在整段 HTML 上搜字（#1101）。 */
+function navLinks(html: string): { name: string; href: string; current: boolean }[] {
+  const nav = html.match(/<nav\b[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? "";
+  return [...nav.matchAll(/<a\s([^>]*)>([\s\S]*?)<\/a>/g)].map((m) => ({
+    href: m[1].match(/href="([^"]*)"/)?.[1] ?? "",
+    name: m[2].replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim(),
+    current: m[1].includes('aria-current="page"'),
+  }));
+}
+
+/** 按 href 取唯一链接；没有或重复都返回 undefined，让 toBe 定义失败。 */
+function navLink(html: string, href: string) {
+  const found = navLinks(html).filter((link) => link.href === href);
+  return found.length === 1 ? found[0] : undefined;
+}
 
 describe("/operator 外壳渲染（en）", () => {
   it("general：导航不含「Payouts & reconciliation」，权限显示 General", () => {
@@ -162,7 +184,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(html).not.toMatch(currentLink("/operator/payouts"));
   });
 
-  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → categories，finance 在 credentials 后多 payouts（#946 验收补测）", () => {
+  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → categories，finance 在 credentials 后多 payouts、recoveries（#946 验收补测、#1027）", () => {
     const order = (html: string, hrefs: string[]) =>
       hrefs
         .filter((h) => html.includes(`href="${h}"`))
@@ -173,6 +195,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       "/operator/jobs",
       "/operator/credentials",
       "/operator/payouts",
+      "/operator/recoveries",
       "/operator/categories",
     ];
 
@@ -212,6 +235,67 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(html).toMatch(currentLink("/operator/credentials"));
     expect(html).not.toMatch(currentLink("/operator/categories"));
     expect(html).not.toMatch(currentLink("/operator/payouts"));
+  });
+});
+
+describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
+  it("finance：导航有唯一 Recovery 链接，指向 /operator/recoveries（en）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    const recovery = navLink(html, "/operator/recoveries");
+    expect(recovery).toBeDefined();
+    expect(recovery!.name).toBe("Recovery");
+    // 不在 Recovery 页时不高亮。
+    expect(recovery!.current).toBe(false);
+  });
+
+  it("general：先确认 Credential review 在且唯一，再断言没有 Recovery 链接", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+
+    const credential = navLink(html, "/operator/credentials");
+    expect(credential).toBeDefined();
+    expect(credential!.name).toBe("Credential review");
+    // 权限列为空的 Operator 走同一映射（loader 把空权限映射成
+    // isFinance=false，见 operator.test.ts），这里同样没有入口。
+    expect(navLinks(html).some((link) => link.href === "/operator/recoveries")).toBe(false);
+  });
+
+  it("/operator/recoveries：Recovery 项是当前项，payouts 与 config 不高亮", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/recoveries",
+    );
+
+    const recovery = navLink(html, "/operator/recoveries");
+    expect(recovery).toBeDefined();
+    expect(recovery!.current).toBe(true);
+    expect(navLink(html, "/operator/payouts")!.current).toBe(false);
+    expect(navLink(html, "/operator/categories")!.current).toBe(false);
+  });
+
+  it("zh-CN：finance 的入口文案是「Recovery 处理」，general 没有这个入口", () => {
+    const finance = renderLayout(
+      { lang: "zh-CN", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    const recovery = navLink(finance, "/operator/recoveries");
+    expect(recovery).toBeDefined();
+    expect(recovery!.name).toBe("Recovery 处理");
+
+    const general = renderLayout(
+      { lang: "zh-CN", userId: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+    expect(
+      navLinks(general).some((link) => link.href === "/operator/recoveries"),
+    ).toBe(false);
   });
 });
 

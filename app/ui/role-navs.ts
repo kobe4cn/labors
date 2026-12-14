@@ -9,6 +9,7 @@ import {
   Briefcase,
   ClipboardList,
   Plus,
+  Receipt,
   Settings,
   ShieldCheck,
   User,
@@ -92,9 +93,10 @@ export function requesterNavItems(lang: Lang): {
 /**
  * Operator 侧栏：顺序照 app/routes/dev.ui.tsx 的 operatorNav（jobs、
  * credentials、payouts 在 config 之前）；Jobs（#840）与资质审核
- * （credentials）两档 Operator 都显示，财务专属入口（Payouts）只对
- * finance 显示，权限判断（user.operatorPermission === "finance"，
- * 未设按 general，ADR 0006）由调用方做完再把 isFinance 传进来。
+ * （credentials）两档 Operator 都显示，财务专属入口（Payouts 与
+ * Recovery，#375、#1027）只对 finance 显示，权限判断
+ * （user.operatorPermission === "finance"，未设按 general，ADR 0006）
+ * 由调用方做完再把 isFinance 传进来。
  */
 export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
   const nav: NavItem[] = [];
@@ -116,6 +118,12 @@ export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
       label: t(lang, "common.nav.operator.payouts"),
       icon: Banknote,
       to: "/operator/payouts",
+    });
+    nav.push({
+      key: "recoveries",
+      label: t(lang, "common.nav.operator.recoveries"),
+      icon: Receipt,
+      to: "/operator/recoveries",
     });
   }
   nav.push({
