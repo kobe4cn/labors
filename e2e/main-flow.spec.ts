@@ -1317,7 +1317,7 @@ test.describe.serial("主链路", () => {
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await expect(unread).toContainText(
-      `Your job ${jobTitle} has been grabbed.`,
+      `Your job "${jobTitle}" has been grabbed.`,
     );
 
     // #1056：通知列表显示 Job 标题，不出现 jobId 或 UUID 形态的回落
@@ -1362,7 +1362,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Unread: 0")).toBeVisible();
     await expect(page.locator("[data-unread]")).toHaveCount(0);
     await expect(
-      page.getByText(`Your job ${jobTitle} has been grabbed.`),
+      page.getByText(`Your job "${jobTitle}" has been grabbed.`),
     ).toBeVisible();
   });
 
@@ -1579,7 +1579,7 @@ test.describe.serial("主链路", () => {
     // Assignment 编号（#1052 刻意保留）。1280 宽（默认视口）截一张。
     // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
     const newJobRow = page.locator("ul li").filter({
-      hasText: `New job ${jobTitle} is available to grab.`,
+      hasText: `New job "${jobTitle}" is available to grab.`,
     });
     await expect(newJobRow).toBeVisible();
     const newJobRowText = (await newJobRow.textContent()) ?? "";
@@ -1598,7 +1598,8 @@ test.describe.serial("主链路", () => {
     try {
       await expect(page.locator("header h1")).toHaveText("Notifications");
       await expect(page.locator('[aria-current="page"]')).toHaveCount(0);
-      // #1056：带标题的那一行在 390 宽下同样可见。
+      // #1056：带标题的那一行在 390 宽下同样可见（引号写法即 #1184 的
+      // 断言）。#1148：390 宽的引号浏览器验收证据，en 一张。
       await expect(newJobRow).toBeVisible();
       await page.screenshot({
         path: "test-results/worker-1051-notifications-390.png",
@@ -1606,6 +1607,26 @@ test.describe.serial("主链路", () => {
       await page.screenshot({
         path: "test-results/worker-1056-notifications-390.png",
       });
+      await page.screenshot({
+        path: "test-results/worker-1148-notifications-390-en.png",
+      });
+
+      // #1148（票面 Browser check）：切 zh-CN 后同一行用「」括住标题，
+      // 再截一张；switchLang 只提交表单不等跳转，用中文文案断言等页面
+      // 稳定（写法同 #362 / #383 的用例）。
+      const zhNewJobRow = page.locator("ul li").filter({
+        hasText: `新工单「${jobTitle}」可以抢单。`,
+      });
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      await expect(zhNewJobRow).toBeVisible();
+      await page.screenshot({
+        path: "test-results/worker-1148-notifications-390-zh-CN.png",
+      });
+
+      // 切回英文，不把语言偏好漏给后面的用例（error-pages.spec.ts 也会改
+      // worker-1 的 users.lang，见那边的注释）；等英文文案出现再继续。
+      await switchLang(page, "en", "/worker/notifications");
+      await expect(newJobRow).toBeVisible();
     } finally {
       if (originalViewport) {
         await page.setViewportSize(originalViewport);
