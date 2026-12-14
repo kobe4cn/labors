@@ -14,7 +14,7 @@ import {
   validateAdditionalBonusReason,
 } from "../core/additional-bonus";
 import { EQUIPMENT_IDS, isEquipmentId } from "../core/equipment";
-import { InMemoryRepository } from "../core/fakes";
+import { FakePaymentGateway, InMemoryRepository } from "../core/fakes";
 import {
   parseDisplayName,
   type ParsedDisplayName,
@@ -347,8 +347,14 @@ describe("isPlausibleSetupIntentId × 恶意输入用例集", () => {
     expect(isPlausibleSetupIntentId(value)).toBe(false);
   });
 
-  it("合法形状：Fake 生成的 id 与 seti_1Abc（含连字符）返回 true", () => {
-    expect(isPlausibleSetupIntentId("seti_fake_0b8f7e2a")).toBe(true);
+  it("合法形状：Fake 实际生成的 id（seti_fake_<uuid>，含连字符）与 seti_1Abc 返回 true", async () => {
+    const gateway = new FakePaymentGateway();
+    const { customerId } = await gateway.createCustomer({
+      organizationId: "org-1",
+    });
+    const { id } = await gateway.createSetupIntent(customerId);
+    expect(id).toContain("-");
+    expect(isPlausibleSetupIntentId(id)).toBe(true);
     expect(isPlausibleSetupIntentId("seti_1Abc")).toBe(true);
     expect(isPlausibleSetupIntentId("seti_")).toBe(false);
   });
