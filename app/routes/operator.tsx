@@ -1,9 +1,9 @@
 // Operator 区的布局路由：loader 挡住未登录与非 Operator，组件渲染
 // OperatorShell 并把页面放进 <Outlet/>。财务专属入口（Payouts &
-// reconciliation，#375 接上链接）只对 finance Operator 显示；权限标签只做
-// 展示，判断一律看 user.operatorPermission === "finance"（未设权限按
-// General 展示，ADR 0006）。当前项由 pathname 前缀判断（写法同
-// app/routes/worker.tsx）。
+// reconciliation，#375 接上链接；Recovery 处理，#1027）只对 finance
+// Operator 显示；权限标签只做展示，判断一律看
+// user.operatorPermission === "finance"（未设权限按 General 展示，
+// ADR 0006）。当前项由 pathname 前缀判断（写法同 app/routes/worker.tsx）。
 import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/operator";
 
@@ -34,6 +34,8 @@ export default function OperatorLayout() {
   let activeKey = "config";
   if (pathname.startsWith("/operator/payouts")) {
     activeKey = "payouts";
+  } else if (pathname.startsWith("/operator/recoveries")) {
+    activeKey = "recoveries";
   } else if (pathname.startsWith("/operator/credential")) {
     activeKey = "credentials";
   } else if (pathname.startsWith("/operator/jobs")) {

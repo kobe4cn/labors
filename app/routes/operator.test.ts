@@ -143,6 +143,13 @@ describe("/operator 布局 loader：权限门禁", () => {
     )) as { isFinance: boolean };
 
     expect(data.isFinance).toBe(false);
+    // 同一 loader 结果喂给导航拼装，也不出财务专属的 Recovery 入口（#1027）。
+    const { operatorNavItems } = await import("../ui/role-navs");
+    expect(
+      operatorNavItems("en", data.isFinance).some(
+        (item) => item.key === "recoveries",
+      ),
+    ).toBe(false);
   });
 
   it("finance Operator：放行，isFinance 为 true", async () => {
