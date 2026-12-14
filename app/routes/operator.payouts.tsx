@@ -507,7 +507,7 @@ function BatchLink({ row }: { row: PayoutRow }) {
         }
       }}
     >
-      P{row.seq}
+      {`P${row.seq}`}
     </Link>
   );
 }
