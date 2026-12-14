@@ -52,7 +52,7 @@
 
 ## 5. 双语规则
 
-- 界面文案全部走字典（`app/i18n/<lang>/<page>.ts`），包括标点（中文全角、英文半角）。领域术语按统一译名表（见 #39 的 decided 评论）。
+- 界面文案全部走字典（`app/i18n/<lang>/<page>.ts`），包括标点（中文全角、英文半角）。领域术语按统一译名表（`app/i18n/terms.ts`）。
 - 用户内容（Job 描述、完工说明、聊天、Variation 说明）显示为当前语言的译文，旁边固定有「查看原文 / View original」切换，标注原文语言。翻译未完成时显示原文并标「翻译中」。
 - 金额 `formatNzd`（en → en-NZ，zh-CN → zh-CN 格式，币种始终 NZD）；日期时间用 `Intl.DateTimeFormat`，时区显示为新西兰本地时间；中文用 24 小时制补零。
 - 语言切换：Worker 在「我的」页和顶栏；Requester 和 Operator 在顶栏右侧用户菜单。
@@ -70,7 +70,7 @@
 - 「发布工单」是 Requester 的主要行动，PC 顶栏常驻一个 primary 按钮。
 
 ### Operator（PC）
-- 左侧固定侧栏 240px（可折叠到 64px 只显示图标）：概览 / 工单 / 履约 / 争议 / 资质审核 / 打款与对账 / 配置 / 用户（英文界面：Overview / Jobs / Assignments / Disputes / Credential review / Payouts & reconciliation / Settings / Users）。顶栏显示当前 Operator 与权限（普通 / 财务）。
+- 左侧固定侧栏 240px（可折叠到 64px 只显示图标）：概览 / 工单 / 履约 / Dispute / 资质审核 / 打款与对账 / 配置 / 用户（英文界面：Overview / Jobs / Assignments / Disputes / Credential review / Payouts & reconciliation / Settings / Users）。顶栏显示当前 Operator 与权限（普通 / 财务）。
 - 内容区全宽，以表格 + 筛选条 + 右侧详情抽屉为主。
 
 ### 开发切换条（只在开发环境）
@@ -108,7 +108,7 @@
 | paidOut | 已打款 | success | banknote |
 | cancelled / rejected | 已取消 / 已拒绝 | destructive | x-circle |
 | withdrawn | 已退出 | neutral（`muted` 底 + `muted-foreground` 字，不算过错） | x-circle |
-| disputed | 争议中 | destructive | alert-triangle |
+| disputed | Dispute 中 | destructive | alert-triangle |
 
 ## 9. 交互与可访问性底线
 

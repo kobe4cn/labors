@@ -481,13 +481,25 @@ const KNOWN_INTENTS = new Set([
   "reject",
 ]);
 
-/** 改价的字段错误码：parsePrice 的三种之外，本页自有的两个（等于原价、
- * 网关未接入不能加价）。集中成一个类型，action 的返回与组件的回显共用。 */
-type PriceFieldErrorCode = PublishErrorCode | "priceUnchanged" | "priceIncreaseUnavailable";
+/** 改价的字段错误码：parsePrice 的三种之外，本页自有的四个（等于原价、
+ * 网关未接入不能加价、以 Organization 名义加价没权限 #1038 决定 B、超
+ * 本人单张上限 #867）。集中成一个类型，action 的返回与组件的回显共用。 */
+type PriceFieldErrorCode =
+  | PublishErrorCode
+  | "priceUnchanged"
+  | "priceIncreaseUnavailable"
+  | "paymentNotAuthorized"
+  | "paymentLimitExceeded";
 
-/** 改价的 400：字段错误码 + 原样回传的输入（组件只在输入未变时回显）。 */
-function priceErrorData(price: PriceFieldErrorCode, priceValue: string) {
-  return data({ fieldErrors: { price }, priceValue }, { status: 400 });
+/** 改价的字段错误：字段错误码 + 原样回传的输入（组件只在输入未变时回
+ * 显）。默认 400；付款权限 / 上限带命令层的原状态码（403 / 400），页面
+ * 请求与 .data 请求都按它返回。 */
+function priceErrorData(
+  price: PriceFieldErrorCode,
+  priceValue: string,
+  status = 400,
+) {
+  return data({ fieldErrors: { price }, priceValue }, { status });
 }
 
 /** 改价 / 取消撞上状态变化的 409（不回显 Core 的英文 message）。 */
@@ -588,6 +600,24 @@ export async function action({ request, params }: Route.ActionArgs) {
       await commands.changeJobPrice(job.id, parsed.cents, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
+      // 先按状态码回表单字段错误（#1038 决定 B、#867）：未授权 Member
+      // 以 Organization 名义加价 403、已授权 Member 超本人上限 400——
+      // 命令层抛的是 data(null, { status })（DataWithResponseInit 不是
+      // Response，读 init.status，写法同 worker.assignments.
+      // $assignmentId）。要放在重读 Job 之前：这两种情况 Job 仍是 open，
+      // 落到下面的核对会原样抛出、冒到根 ErrorBoundary。
+      // 只在确实加价时映射：命令层的 403 还可能来自别处（如核对之后被
+      // 移出 Organization，requesterIdFor / paymentLimitFor 抛 403），
+      // 降价遇到时不能显示「没有加价的权限」，照旧往下走。
+      const status = (error as { init?: ResponseInit } | null)?.init?.status;
+      if (parsed.cents > job.price) {
+        if (status === 403) {
+          return priceErrorData("paymentNotAuthorized", priceValue, 403);
+        }
+        if (status === 400) {
+          return priceErrorData("paymentLimitExceeded", priceValue, 400);
+        }
+      }
       // 同 accept 的写法：Core 抛普通 Error，重读 Job 状态已不是 open →
       // 409 + 字典文案（不回显 Core 的英文 message）；仍 open → 原样抛。
       const latest = await repo.getJob(job.id);
@@ -992,13 +1022,21 @@ export default function RequesterJobDetailPage() {
   }
   const priceSubmitDisabled =
     busy || price.trim() === "" || priceError !== undefined;
-  // 字段错误码 → 文案：本页自有的两个键之外复用发布页的价格文案。
+  // 字段错误码 → 文案：本页自有的四个键之外复用发布页的价格文案。
   let priceErrorText: string | undefined = undefined;
   if (priceError !== undefined) {
-    if (priceError === "priceUnchanged" || priceError === "priceIncreaseUnavailable") {
-      priceErrorText = t(lang, `requester.jobDetail.changePrice.error.${priceError}`);
-    } else {
-      priceErrorText = t(lang, `requester.postJob.error.${priceError}`);
+    switch (priceError) {
+      case "priceUnchanged":
+      case "priceIncreaseUnavailable":
+      case "paymentNotAuthorized":
+      case "paymentLimitExceeded":
+        priceErrorText = t(
+          lang,
+          `requester.jobDetail.changePrice.error.${priceError}`,
+        );
+        break;
+      default:
+        priceErrorText = t(lang, `requester.postJob.error.${priceError}`);
     }
   }
 
