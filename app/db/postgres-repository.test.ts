@@ -2736,6 +2736,35 @@ describePg("settleJobPayment 事务回滚（#517）", () => {
     expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
     expect(await repo.listLedgerEntries()).toHaveLength(2);
   });
+
+  it("listPendingPaymentsWithoutIntent（PG）：customer_id 或 payment_method_id 任一为空的脏行不返回，只返回两列齐备的记录（#1127）", async () => {
+    const valid = await repo.saveJobAwaitingPayment(openJob("两列齐备"), {
+      price: 10_000,
+      fee: 530,
+      customer: { customerId: "cus_pg_valid", paymentMethodId: "pm_pg_valid" },
+    });
+    const onlyCustomer = await repo.saveJobAwaitingPayment(openJob("只有 customer"), {
+      price: 10_000,
+      fee: 530,
+      customer: { customerId: "cus_pg_half", paymentMethodId: "pm_pg_drop" },
+    });
+    const onlyMethod = await repo.saveJobAwaitingPayment(openJob("只有 method"), {
+      price: 10_000,
+      fee: 530,
+      customer: { customerId: "cus_pg_drop", paymentMethodId: "pm_pg_half" },
+    });
+    await pool.query(
+      "UPDATE job_payments SET payment_method_id = NULL WHERE job_id = $1",
+      [onlyCustomer.id],
+    );
+    await pool.query(
+      "UPDATE job_payments SET customer_id = NULL WHERE job_id = $1",
+      [onlyMethod.id],
+    );
+
+    const listed = await repo.listPendingPaymentsWithoutIntent();
+    expect(listed.map((p) => p.jobId)).toEqual([valid.id]);
+  });
 });
 
 // Job 进入可抢状态（open）时的 NOTIFY（#1107 拆 1/3）：另开一条
