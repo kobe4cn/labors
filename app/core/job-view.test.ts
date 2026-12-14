@@ -26,7 +26,7 @@ const OTHER_REQUESTER = viewer("requester-2", "requester");
 const WORKER = viewer("worker-1", "worker");
 const OTHER_WORKER = viewer("worker-2", "worker");
 
-/** 覆盖 Job 全部 23 个键的 fixture：地址、送货字段与 category 快照都在。 */
+/** 覆盖 Job 全部键的 fixture：地址、送货字段与 category 快照都在（键数由下面第一条用例对齐 JOB_FIELD_ACCESS）。 */
 function jobWithAddress(): Job {
   return {
     id: "job-1",
@@ -62,6 +62,7 @@ function jobWithAddress(): Job {
     requiredCredentials: ["electrician", "police-vetting"],
     expiryReminderSentAt: new Date("2026-12-08T20:00:00.000Z"),
     newJobPushedAt: new Date("2026-12-08T20:05:00.000Z"),
+    hiddenAt: new Date("2026-12-08T20:10:00.000Z"),
   };
 }
 
@@ -250,6 +251,16 @@ describe("jobViewFor", () => {
     expect(view).not.toHaveProperty("newJobPushedAt");
   });
 
+  it("hiddenAt 是 restricted：无权限查看者的裁剪视图里没有该键，本单 Requester 看得到（#1409）", () => {
+    expect(jobViewFor(OTHER_WORKER, jobWithAddress(), undefined)).not.toHaveProperty(
+      "hiddenAt",
+    );
+    expect(jobViewFor(REQUESTER, jobWithAddress(), undefined)).toHaveProperty(
+      "hiddenAt",
+      new Date("2026-12-08T20:10:00.000Z"),
+    );
+  });
+
   it("不改入参：裁剪后原 Job 的四个地址字段都还在", () => {
     const job = jobWithAddress();
     jobViewFor(OTHER_WORKER, job, undefined);
@@ -271,6 +282,7 @@ describe("jobViewFor", () => {
     delete job.publishedBy; // restricted（#184 新增），本用例只看地址缺失的情况
     delete job.expiryReminderSentAt; // restricted（#392 新增），同上
     delete job.newJobPushedAt; // restricted（#825 新增），同上
+    delete job.hiddenAt; // restricted（#1409 新增），同上
     delete job.dropoffStreet; // restricted（#473 新增），同上
     delete job.dropoffSuburb;
     delete job.dropoffCity;

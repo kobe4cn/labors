@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
@@ -38,6 +39,7 @@ import type {
   CompletionEvidence,
   CredentialType,
   Job,
+  JobStatus,
   NewJob,
   OtpChallenge,
   RatingSide,
@@ -237,6 +239,113 @@ export function repositoryContract(
       async ({ value }) => {
         const titles = await repo.getJobTitles([value]);
         expect(titles.size).toBe(0);
+      },
+    );
+
+    // 批量取付款记录（#1409，#695 拆 4d-1/7）：Requester 列表一次取一页
+    // 的付款记录，免得逐张调 getJobPayment。口径同 getJobTitles——不存在
+    // 的（含形状非法的）与重复的 id 按不存在处理，不能让列表页 500。
+    it("getJobPayments：结果只含有付款记录的 Job，记录与 getJobPayment 读回的一致；不存在的、形状非法的、重复的 id 不进结果也不抛错", async () => {
+      const customer: SavedPaymentMethod = {
+        customerId: "cus_1409_org",
+        paymentMethodId: "pm_1409_card",
+      };
+      // 三条付款记录各处一种状态、各带一组可选字段：pending（有 intent
+      // 与 customer）、failed（有 failureReason）、succeeded。
+      const first = await repo.saveJobAwaitingPayment(newJob(11), {
+        price: 10_011,
+        fee: 511,
+        customer,
+      });
+      await repo.setJobPaymentIntent(first.id, "pi_1409_pending");
+      const second = await repo.saveJobAwaitingPayment(newJob(12), {
+        price: 10_012,
+        fee: 512,
+      });
+      await repo.setJobPaymentIntent(second.id, "pi_1409_failed");
+      expect(await repo.settleJobPayment(second.id, "failed", [], "card_declined")).toBe(true);
+      const third = await repo.saveJobAwaitingPayment(newJob(13), {
+        price: 10_013,
+        fee: 513,
+      });
+      expect(await repo.settleJobPayment(third.id, "succeeded", [])).toBe(true);
+      // 走 saveJob 落的 Job 没有付款记录
+      const plain = await repo.saveJob(newJob(14));
+
+      const payments = await repo.getJobPayments([
+        first.id,
+        "missing-job",
+        "\u0000bad id",
+        first.id,
+        second.id,
+        third.id,
+        plain.id,
+      ]);
+
+      expect(payments).toBeInstanceOf(Map);
+      expect([...payments.keys()].sort()).toEqual(
+        [first.id, second.id, third.id].sort(),
+      );
+      expect(payments.get(first.id)).toMatchObject({
+        jobId: first.id,
+        price: 10_011,
+        fee: 511,
+        status: "pending",
+        paymentIntentId: "pi_1409_pending",
+        customer,
+      });
+      expect(payments.get(second.id)).toMatchObject({
+        jobId: second.id,
+        status: "failed",
+        paymentIntentId: "pi_1409_failed",
+        failureReason: "card_declined",
+      });
+      expect(payments.get(third.id)).toMatchObject({
+        jobId: third.id,
+        status: "succeeded",
+      });
+      // 与逐张 getJobPayment 读回的完全一致（含可选字段有没有键）
+      for (const job of [first, second, third]) {
+        expect(payments.get(job.id)).toEqual(await repo.getJobPayment(job.id));
+      }
+
+      // 返回的是副本：改它不动存储
+      const record = payments.get(first.id);
+      if (record === undefined) throw new Error("第一条付款记录不在结果里");
+      record.status = "failed";
+      record.customer = { customerId: "cus_hacked", paymentMethodId: "pm_hacked" };
+      expect(await repo.getJobPayment(first.id)).toMatchObject({
+        status: "pending",
+        customer,
+      });
+    });
+
+    it("getJobPayments：空数组返回空 Map", async () => {
+      const payments = await repo.getJobPayments([]);
+
+      expect(payments).toBeInstanceOf(Map);
+      expect(payments.size).toBe(0);
+    });
+
+    // 同 getRating 的口径（#325）：接口不假设调用方传什么，五类恶意
+    // 输入（控制字符、斜杠反斜杠、协议与 @、非 ASCII 近形、空串与超长）
+    // 与非字符串都按「不存在」处理——含 NUL 的串直接进 PG 会抛 invalid
+    // byte sequence。
+    it.each(allMaliciousStrings)(
+      "非法形状的 id（$label）：getJobPayments 返回空 Map，不抛错",
+      async ({ value }) => {
+        const payments = await repo.getJobPayments([value]);
+
+        expect(payments.size).toBe(0);
+      },
+    );
+
+    it.each(nonStrings)(
+      "非字符串的 id（$label）：getJobPayments 返回空 Map，不抛错",
+      async ({ value }) => {
+        const payments = await repo.getJobPayments([value as string]);
+
+        expect(payments.size).toBe(0);
       },
     );
 
@@ -3107,6 +3216,245 @@ export function repositoryContract(
         "succeeded",
       );
       expect(await repo.listLedgerEntries()).toHaveLength(4);
+    });
+
+    // 隐藏支付失败的单（#1409，#695 拆 4d-1/7，决定 Q2=A：支付失败的单
+    // 只读、Requester 可以隐藏它）。隐藏只是打标记、不删单：job_payments
+    // 有外键指向 jobs，晚到的成功 webhook 还要经 recoverFailedJobPayment
+    // 把单转回 open。
+
+    /** 造一张支付失败的单：待付款落库，再结算 failed。 */
+    async function failedPaymentJob(
+      repo: Repository,
+      n: number,
+    ): Promise<Job> {
+      const { job } = await awaitingPaymentJob(repo, n);
+      expect(
+        await repo.settleJobPayment(job.id, "failed", [], "card_declined"),
+      ).toBe(true);
+      return job;
+    }
+
+    it("hideFailedJob：paymentFailed 且还没隐藏的单写入 hiddenAt 并返回 true；status 与付款记录不变", async () => {
+      const failed = await failedPaymentJob(repo, 1);
+      const before = await repo.getJob(failed.id);
+      const paymentBefore = await repo.getJobPayment(failed.id);
+      if (before === undefined || paymentBefore === undefined) {
+        throw new Error("前置：支付失败的 Job 与它的付款记录都要读得到");
+      }
+      expect(before.status).toBe("paymentFailed");
+      expect(before).not.toHaveProperty("hiddenAt");
+
+      const at = new Date("2026-01-06T08:00:00.000Z");
+      expect(await repo.hideFailedJob(failed.id, at)).toBe(true);
+
+      // 只多出 hiddenAt 一个键：status 等其余字段都没变；付款记录不动
+      expect(await repo.getJob(failed.id)).toEqual({ ...before, hiddenAt: at });
+      expect(await repo.getJobPayment(failed.id)).toEqual(paymentBefore);
+
+      // 存的不是调用方那个 Date 对象：调用方之后改它，不动已存的 hiddenAt
+      at.setUTCFullYear(2000);
+      expect((await repo.getJob(failed.id))?.hiddenAt).toEqual(
+        new Date("2026-01-06T08:00:00.000Z"),
+      );
+    });
+
+    it("hideFailedJob：已隐藏的单再隐藏返回 false，重读后整条 Job 没变（hiddenAt 仍是第一次的时间）", async () => {
+      const failed = await failedPaymentJob(repo, 1);
+      const firstAt = new Date("2026-01-06T08:00:00.000Z");
+      expect(await repo.hideFailedJob(failed.id, firstAt)).toBe(true);
+      const hidden = await repo.getJob(failed.id);
+      expect(hidden?.hiddenAt).toEqual(firstAt);
+
+      expect(
+        await repo.hideFailedJob(failed.id, new Date("2026-01-07T08:00:00.000Z")),
+      ).toBe(false);
+
+      expect(await repo.getJob(failed.id)).toEqual(hidden);
+    });
+
+    // 状态不是 paymentFailed 的单不能隐藏：其余五个状态逐个断言返回
+    // false，再重读整条 Job——hiddenAt 没有多出来，status 等其余字段都没变。
+    const NOT_FAILED: ReadonlyArray<{
+      label: string;
+      status: JobStatus;
+      make: (repo: Repository) => Promise<Job>;
+    }> = [
+      {
+        label: "pendingPayment（还在等支付结果）",
+        status: "pendingPayment",
+        make: async (repo) => (await awaitingPaymentJob(repo, 1)).job,
+      },
+      {
+        label: "open（支付成功、已发布）",
+        status: "open",
+        make: async (repo) => {
+          const { job, entries } = await awaitingPaymentJob(repo, 1);
+          expect(await repo.settleJobPayment(job.id, "succeeded", entries)).toBe(
+            true,
+          );
+          return job;
+        },
+      },
+      ...(["grabbed", "cancelled", "expired"] as const).map((status) => ({
+        label: status,
+        status,
+        make: async (repo: Repository) => {
+          const { job } = await awaitingPaymentJob(repo, 1);
+          return repo.updateJob({ ...job, status });
+        },
+      })),
+    ];
+
+    it.each(NOT_FAILED)(
+      "状态是 $label 的 Job：hideFailedJob 返回 false，重读后没有 hiddenAt、整条 Job 没变",
+      async ({ status, make }) => {
+        const job = await make(repo);
+        const before = await repo.getJob(job.id);
+        if (before === undefined) {
+          throw new Error(`前置：Job ${job.id} 要读得到`);
+        }
+        expect(before.status).toBe(status);
+
+        expect(
+          await repo.hideFailedJob(job.id, new Date("2026-01-06T08:00:00.000Z")),
+        ).toBe(false);
+
+        const after = await repo.getJob(job.id);
+        expect(after).not.toHaveProperty("hiddenAt");
+        expect(after).toEqual(before);
+      },
+    );
+
+    it("已隐藏的单经 recoverFailedJobPayment 转回 open：hiddenAt 保留不清，之后 hideFailedJob 返回 false", async () => {
+      // 支付路径不碰 hiddenAt（#1409）：恢复的单重新出现在列表里，靠
+      // 后续子票的过滤条件 status === 'paymentFailed' && hiddenAt。
+      const { job, entries } = await awaitingPaymentJob(repo, 1);
+      await repo.setJobPaymentIntent(job.id, "pi_1409_recover");
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+      const hiddenAt = new Date("2026-01-06T08:00:00.000Z");
+      expect(await repo.hideFailedJob(job.id, hiddenAt)).toBe(true);
+
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_1409_recover", entries),
+      ).toBe(true);
+      expect(await repo.getJob(job.id)).toMatchObject({
+        status: "open",
+        hiddenAt,
+      });
+
+      // 已不是 paymentFailed：不能隐藏，hiddenAt 也没被改写
+      expect(
+        await repo.hideFailedJob(job.id, new Date("2026-01-07T08:00:00.000Z")),
+      ).toBe(false);
+      expect(await repo.getJob(job.id)).toMatchObject({
+        status: "open",
+        hiddenAt,
+      });
+    });
+
+    it("hideFailedJob：id 不存在返回 false，不抛错，别的 Job 不受影响", async () => {
+      const failed = await failedPaymentJob(repo, 1);
+      const at = new Date("2026-01-06T08:00:00.000Z");
+
+      expect(await repo.hideFailedJob("missing-job", at)).toBe(false);
+
+      const reread = await repo.getJob(failed.id);
+      expect(reread).not.toHaveProperty("hiddenAt");
+      expect(reread?.status).toBe("paymentFailed");
+      expect(await repo.listJobs()).toHaveLength(1);
+    });
+
+    // 同 getRating 的口径（#325）：五类恶意输入与非字符串的 id 都按
+    // 「不存在」处理、不抛错——含 NUL 的串直接进 PG 会抛 invalid byte
+    // sequence。
+    it.each(allMaliciousStrings)(
+      "非法形状的 id（$label）：hideFailedJob 返回 false，不抛错",
+      async ({ value }) => {
+        expect(
+          await repo.hideFailedJob(value, new Date("2026-01-06T08:00:00.000Z")),
+        ).toBe(false);
+      },
+    );
+
+    it.each(nonStrings)(
+      "非字符串的 id（$label）：hideFailedJob 返回 false，不抛错",
+      async ({ value }) => {
+        expect(
+          await repo.hideFailedJob(
+            value as string,
+            new Date("2026-01-06T08:00:00.000Z"),
+          ),
+        ).toBe(false);
+      },
+    );
+
+    it("同一 Job 并发两次 hideFailedJob：恰好一次生效，hiddenAt 是生效那一次的时间", async () => {
+      const failed = await failedPaymentJob(repo, 1);
+      const earlier = new Date("2026-01-06T08:00:00.000Z");
+      const later = new Date("2026-01-07T08:00:00.000Z");
+
+      const results = await Promise.all([
+        repo.hideFailedJob(failed.id, earlier),
+        repo.hideFailedJob(failed.id, later),
+      ]);
+      // 恰好一次 true、一次 false（写法同 settleJobPayment 的并发用例）
+      expect(results.filter((r) => r === true)).toHaveLength(1);
+      expect(results.filter((r) => r === false)).toHaveLength(1);
+      const stored = (await repo.getJob(failed.id))?.hiddenAt?.getTime();
+      expect(stored === earlier.getTime() || stored === later.getTime()).toBe(
+        true,
+      );
+    });
+
+    // hiddenAt 的读写口径（#1409）：getJob / listJobs 读得出；整体写入
+    // 不碰这一列——updateJob 传入的 Job 是隐藏前读出的副本时，也不能把
+    // 已存的 hiddenAt 清掉。
+    it("隐藏后 getJob 与 listJobs 都读得出 hiddenAt；没隐藏的 Job 读回没有该键", async () => {
+      const failed = await failedPaymentJob(repo, 1);
+      const untouched = await failedPaymentJob(repo, 2);
+      const at = new Date("2026-01-06T08:00:00.000Z");
+      expect(await repo.hideFailedJob(failed.id, at)).toBe(true);
+
+      expect((await repo.getJob(failed.id))?.hiddenAt).toEqual(at);
+      expect(await repo.getJob(untouched.id)).not.toHaveProperty("hiddenAt");
+
+      const listed = await repo.listJobs();
+      expect(listed.map((job) => job.id)).toEqual([failed.id, untouched.id]);
+      expect(listed[0].hiddenAt).toEqual(at);
+      expect(listed[1]).not.toHaveProperty("hiddenAt");
+    });
+
+    it("updateJob 改别的字段时保留已有的 hiddenAt：传入隐藏前读出的 Job 副本也不会清掉", async () => {
+      const failed = await failedPaymentJob(repo, 1);
+      // 隐藏之前读出的副本：没有 hiddenAt 键
+      const stale = await repo.getJob(failed.id);
+      if (stale === undefined) {
+        throw new Error("前置：Job 要读得到");
+      }
+      expect(stale).not.toHaveProperty("hiddenAt");
+      const at = new Date("2026-01-06T08:00:00.000Z");
+      expect(await repo.hideFailedJob(failed.id, at)).toBe(true);
+
+      const updated = await repo.updateJob({ ...stale, title: "改了标题" });
+
+      const expected: Job = { ...stale, title: "改了标题", hiddenAt: at };
+      expect(updated).toEqual(expected);
+      expect(await repo.getJob(failed.id)).toEqual(expected);
+    });
+
+    it("saveJob / saveJobAwaitingPayment 传入的 hiddenAt 不落库：这一列只由 hideFailedJob 写", async () => {
+      const at = new Date("2026-01-06T08:00:00.000Z");
+      const plain = await repo.saveJob({ ...newJob(1), hiddenAt: at });
+      const awaiting = await repo.saveJobAwaitingPayment(
+        { ...newJob(2), hiddenAt: at },
+        { price: 10_002, fee: 502 },
+      );
+
+      expect(plain).not.toHaveProperty("hiddenAt");
+      expect(awaiting).not.toHaveProperty("hiddenAt");
+      expect(await repo.getJob(plain.id)).not.toHaveProperty("hiddenAt");
+      expect(await repo.getJob(awaiting.id)).not.toHaveProperty("hiddenAt");
     });
 
     // 发布时的付款方式与失败原因（#1121，真实收款 9b/11）：付款记录记下

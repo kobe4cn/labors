@@ -895,6 +895,80 @@ describePg("getJobTitles SQL 次数（PG 专属）", () => {
   });
 });
 
+// getJobPayments 的 SQL 形状（#1409）：契约只看结果，这里 spy 连接池证明
+// 「一次调用最多一条 SQL、空数组与全是非法 id 时一条都不发」——Requester
+// 列表按它保证一页只查一次、不是 N+1，含 NUL 的串也不会冒成 PG 的
+// invalid byte sequence 500。
+describePg("getJobPayments SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("空数组不发 SQL；两张 Job 一次调用只发一条 SQL（混进不存在的 id 也是一条）", async () => {
+    const first = await repo.saveJobAwaitingPayment(openJob("付款记录甲"), {
+      price: 10_000,
+      fee: 500,
+    });
+    const second = await repo.saveJobAwaitingPayment(openJob("付款记录乙"), {
+      price: 20_000,
+      fee: 1_000,
+    });
+    const query = vi.spyOn(pool, "query");
+    try {
+      const empty = await repo.getJobPayments([]);
+      expect(empty.size).toBe(0);
+      expect(query).not.toHaveBeenCalled();
+
+      const payments = await repo.getJobPayments([
+        first.id,
+        second.id,
+        "missing-job",
+      ]);
+      expect(payments.get(first.id)).toMatchObject({
+        jobId: first.id,
+        price: 10_000,
+        fee: 500,
+        status: "pending",
+      });
+      expect(payments.get(second.id)).toMatchObject({
+        jobId: second.id,
+        price: 20_000,
+        fee: 1_000,
+        status: "pending",
+      });
+      expect(payments.size).toBe(2);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("传进来的 id 全是形状非法的：一条 SQL 都不发，返回空 Map", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      const payments = await repo.getJobPayments(["\u0000bad id", "bad/id"]);
+
+      expect(payments.size).toBe(0);
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // listOrganizationsForUser 的 SQL 形状（#1162）：契约只看结果，这里 spy
 // 连接池证明「userId 形状不对在查库前就返回空数组、合法调用只发一条
 // SQL」——「我的工单」loader 按它保证不是 N+1，含 NUL 的串也不会冒成

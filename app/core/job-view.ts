@@ -55,6 +55,9 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   expiryReminderSentAt: "restricted",
   // 新 Job 短信推送已执行的时间（#825）：平台运营内部数据，同上不对外。
   newJobPushedAt: "restricted",
+  // 支付失败的单被 Requester 隐藏的时间（#1409）：发布者自己的操作记录，
+  // 只对本单 Requester 与 Operator 有意义，对其他查看者不对外。
+  hiddenAt: "restricted",
 };
 /**
  * 返回按查看者裁剪过地址的 Job。可见时原样返回同一个对象，

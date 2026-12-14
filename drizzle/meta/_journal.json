@@ -414,6 +414,13 @@
       "when": 1797279679116,
       "tag": "0058_gateway_refund_shortfalls",
       "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1797283701589,
+      "tag": "0059_jobs_hidden_at",
+      "breakpoints": true
     }
   ]
 }

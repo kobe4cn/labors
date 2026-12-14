@@ -185,6 +185,13 @@ export const jobs = pgTable("jobs", {
     withTimezone: true,
     mode: "date",
   }),
+  /**
+   * 支付失败的单被 Requester 隐藏的时间（#1409，#695 决定 Q2=A）：
+   * NULL = 没隐藏。只经 hideFailedJob 条件写入（paymentFailed 且还是
+   * NULL 时），jobColumns 不含这一列——整体覆盖不碰它、保留已存的值。
+   * 单被转回 open 后不清，读的一方先看 status。
+   */
+  hiddenAt: timestamp("hidden_at", { withTimezone: true, mode: "date" }),
 });
 
 /**

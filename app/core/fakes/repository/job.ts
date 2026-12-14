@@ -26,6 +26,9 @@ export function copyJob(job: Job): Job {
       end: new Date(job.timeWindow.end),
     },
     publishedAt: new Date(job.publishedAt),
+    // hiddenAt（#1409）同理换新 Date：hideFailedJob 写入的时间不被调用方
+    // 改副本时动到存储。
+    ...(job.hiddenAt === undefined ? {} : { hiddenAt: new Date(job.hiddenAt) }),
     ...(job.category === undefined
       ? {}
       : { category: copyCategorySnapshot(job.category) }),
@@ -38,6 +41,23 @@ export function copyJob(job: Job): Job {
       ? {}
       : { requiredCredentials: [...job.requiredCredentials] }),
   };
+}
+
+/**
+ * 整体写入前的整理（#1409）：hiddenAt 只由 hideFailedJob 写——PG 的
+ * jobColumns 不含这一列，saveJob / saveJobAwaitingPayment 新建行时传入的
+ * hiddenAt 不落库，updateJob 覆盖时沿用已存的值（stored 是读出来的那
+ * 条；新建传 undefined），传入 Job 里的（可能是隐藏前读出的旧副本）不采信。
+ */
+function withStoredHiddenAt(job: NewJob, stored: Job | undefined): NewJob {
+  const next: NewJob = { ...job };
+  // 没有已存的值就删键：存进去的 Job 不带这个键，读回的形状与 PG 一致。
+  if (stored?.hiddenAt === undefined) {
+    delete next.hiddenAt;
+  } else {
+    next.hiddenAt = stored.hiddenAt;
+  }
+  return next;
 }
 
 /** 同上：Job 里的 Category 参数快照深拷贝。 */
@@ -84,7 +104,10 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     if (job.category !== undefined && !this.categories.has(job.category.categoryId)) {
       throw new CategoryNotFoundError(job.category.categoryId);
     }
-    const saved: Job = { ...job, id: crypto.randomUUID() };
+    const saved: Job = {
+      ...withStoredHiddenAt(job, undefined),
+      id: crypto.randomUUID(),
+    };
     this.jobs.set(saved.id, copyJob(saved));
     return copyJob(saved);
   }
@@ -99,7 +122,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       throw new CategoryNotFoundError(job.category.categoryId);
     }
     const saved: Job = {
-      ...job,
+      ...withStoredHiddenAt(job, undefined),
       id: crypto.randomUUID(),
       status: "pendingPayment",
     };
@@ -143,6 +166,21 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return payment === undefined ? undefined : copyJobPayment(payment);
   }
 
+  async getJobPayments(
+    jobIds: readonly string[],
+  ): Promise<Map<string, JobPayment>> {
+    // 契约（#1409）：只含有付款记录的 Job；重复的 id 由 Map 去重，
+    // 不存在的（含形状非法的）查不到就是没有，不抛错。
+    const payments = new Map<string, JobPayment>();
+    for (const jobId of jobIds) {
+      const payment = this.jobPayments.get(jobId);
+      if (payment !== undefined) {
+        payments.set(jobId, copyJobPayment(payment));
+      }
+    }
+    return payments;
+  }
+
   async listPendingPaymentsWithoutIntent(): Promise<JobPayment[]> {
     const pending: JobPayment[] = [];
     for (const payment of this.jobPayments.values()) {
@@ -179,10 +217,15 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   }
 
   async updateJob(job: Job): Promise<Job> {
-    if (!this.jobs.has(job.id)) {
+    const previous = this.jobs.get(job.id);
+    if (previous === undefined) {
       throw new Error(`job ${job.id} not found`);
     }
-    const stored = copyJob(job);
+    // hiddenAt 沿用已存的值（见 withStoredHiddenAt，#1409）。
+    const stored = copyJob({
+      ...withStoredHiddenAt(job, previous),
+      id: job.id,
+    });
     this.jobs.set(job.id, stored);
     return copyJob(stored);
   }
@@ -319,6 +362,21 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       this.ledger.splice(this.ledger.length - appended.length, appended.length);
       throw error;
     }
+    return true;
+  }
+
+  async hideFailedJob(jobId: string, at: Date): Promise<boolean> {
+    const previous = this.jobs.get(jobId);
+    // 检查与写入之间不能 await（同 settleJobPayment）：并发的第二次
+    // 隐藏会看到已写入的 hiddenAt 而返回 false，不会改写成别的时间。
+    if (
+      previous === undefined ||
+      previous.status !== "paymentFailed" ||
+      previous.hiddenAt !== undefined
+    ) {
+      return false;
+    }
+    this.jobs.set(jobId, copyJob({ ...previous, hiddenAt: at }));
     return true;
   }
 }
