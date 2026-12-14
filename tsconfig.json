@@ -18,6 +18,9 @@
     },
     "esModuleInterop": true,
     "verbatimModuleSyntax": true,
+    // 允许相对导入写 .ts 扩展名：vite.config.ts 要 import 项目里的 TS 模块，
+    // 带扩展名才兼容 vite 将来默认的 configLoader: "native"（#1352）；只许用，不强制
+    "allowImportingTsExtensions": true,
     "noEmit": true,
     "resolveJsonModule": true,
     "skipLibCheck": true,
