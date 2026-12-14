@@ -264,11 +264,14 @@ export function tierOf(
  * 决定兜底。规则缺失不影响判档：tierOf 的 newcomer 兜底与排序不要求
  * 四档齐全。
  */
+/** tierForWorker 需要的仓库读取（规则、统计、Credential）。 */
+export type TierRepository = Pick<
+  AssignmentRepository & WorkerProfileRepository,
+  "listTierRules" | "workerTierStats" | "listWorkerCredentials"
+>;
+
 export async function tierForWorker(
-  repo: Pick<
-    AssignmentRepository & WorkerProfileRepository,
-    "listTierRules" | "workerTierStats" | "listWorkerCredentials"
-  >,
+  repo: TierRepository,
   workerId: string,
   now: Date,
 ): Promise<TierAssessment & { rule: TierRule | undefined }> {
@@ -282,4 +285,34 @@ export async function tierForWorker(
   );
   const assessment = tierOf(stats, rules, hasCredential);
   return { ...assessment, rule: rules.find((item) => item.tier === assessment.tier) };
+}
+
+/**
+ * 请求内的 Tier 缓存格（#1050）：一个请求（一次可抢列表、一次 Grab）
+ * 里 tierForWorker 最多算一次。current 存 Promise 而不是结果——同一
+ * 请求里的并发调用共用同一次查询；格子由命令函数局部新建，不跨请求、
+ * 不放模块级或进程级变量（多实例约束：规则 / Credential 改动要立即
+ * 生效）。判档按第一次调用时的时刻算，同一请求内不再重算。
+ */
+export type TierMemo = {
+  current?: Promise<TierAssessment & { rule: TierRule | undefined }>;
+};
+
+/**
+ * tierForWorker 的请求内记忆化包装（#1050）：memo?.current 已有值就
+ * 复用，否则调 tierForWorker 并把 Promise 存进格子。不传 memo 时等同
+ * tierForWorker，现有调用方行为不变。算挂了格子留在同一个被拒的
+ * Promise 上，同一请求的后续调用拿到同一个失败，不重复查库。
+ */
+export async function tierForWorkerOnce(
+  repo: TierRepository,
+  workerId: string,
+  now: Date,
+  memo?: TierMemo,
+): Promise<TierAssessment & { rule: TierRule | undefined }> {
+  if (memo === undefined) {
+    return tierForWorker(repo, workerId, now);
+  }
+  memo.current ??= tierForWorker(repo, workerId, now);
+  return memo.current;
 }
