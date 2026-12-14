@@ -50,6 +50,7 @@ import type { PublishJobRejectedField } from "../core/marketplace/jobs";
 import {
   checkPaymentCollectionForPublish,
   getServerMarketplace,
+  getServerOrganizations,
   paymentCollectionStatus,
 } from "../core/marketplace.server";
 import type { ServiceFeeRate } from "../core/ports";
@@ -148,9 +149,11 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 走门面读（conventions 的 DIRECT_JOB_READ 检查）：Requester 本人
     // 视角 jobViewFor 原样返回完整 Job（含地址四字段），别人的单裁剪后
     // requesterId 仍是 public、归属比对照常生效。
-    const source = await commandsFor(user, getServerMarketplace()).getJob(
-      from,
-    );
+    const source = await commandsFor(
+      user,
+      getServerMarketplace(),
+      getServerOrganizations(),
+    ).getJob(from);
     if (source !== undefined && source.requesterId === user.id) {
       prefill = {
         title: source.title,
@@ -281,7 +284,14 @@ export async function action({ request }: Route.ActionArgs) {
   }
   const lang = await getLang(request);
   try {
-    const job = await commandsFor(user, getServerMarketplace()).publishJob({
+    // 本路由目前不传 onBehalfOf（下面的 publishJob 入参没有它，#1125 只
+    // 接线）：第三个参数接上 Organizations，发布页「以 Organization 名义
+    // 发布」的选择器在 #1128。
+    const job = await commandsFor(
+      user,
+      getServerMarketplace(),
+      getServerOrganizations(),
+    ).publishJob({
       title: parsed.input.title,
       description: { text: parsed.input.description, lang },
       price: parsed.input.price,

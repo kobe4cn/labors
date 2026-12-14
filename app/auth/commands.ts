@@ -208,13 +208,14 @@ import type {
 import type { RequesterJobRow } from "../requester/job-rows";
 
 /**
- * 发布命令不含 requesterId / publishedBy / paymentLimitCents：操作者
- * 取自会话、发布者与付款上限由成员关系决定，调用方不能指定。
+ * 发布命令不含 requesterId / publishedBy / paymentLimitCents / customer：
+ * 操作者取自会话、发布者与付款上限由成员关系决定、离线扣款的付款方式
+ * 实时读 Organization 的绑定（#1125），调用方不能指定。
  * onBehalfOf 是要以其名义发布的 Organization id，缺省 = 个人名义。
  */
 export type PublishJobCommand = Omit<
   PublishJobInput,
-  "requesterId" | "publishedBy" | "paymentLimitCents"
+  "requesterId" | "publishedBy" | "paymentLimitCents" | "customer"
 > & { onBehalfOf?: string };
 type CheckInInput = Parameters<Marketplace["checkIn"]>[2];
 type EvidenceInput = Parameters<Marketplace["submitCompletionEvidence"]>[2];
@@ -1186,6 +1187,19 @@ export function commandsFor(
         input.onBehalfOf === undefined
           ? undefined
           : (await paymentLimitFor(input.onBehalfOf, true)).limitCents;
+      // 离线扣款的付款方式（#1125，ADR 0010）：在权限判断之后、进 core
+      // 之前实时读 Organization 的绑定——还没绑定 409（#523 拆票决定 4），
+      // 不落库、不建 PaymentIntent。取到的值写在展开之后覆盖输入，输入
+      // 夹带的 customer 到不了 core。
+      const customer =
+        input.onBehalfOf === undefined
+          ? undefined
+          : await denyIfNoOrganizations().getSavedPaymentMethod(
+              input.onBehalfOf,
+            );
+      if (input.onBehalfOf !== undefined && customer === undefined) {
+        throw data(null, { status: 409 });
+      }
       // requesterId / publishedBy / paymentLimitCents 以会话与成员关系
       // 为准：放在展开之后，输入里夹带的值（含个人发布时夹带的
       // publishedBy）一律被覆盖（publishedBy / paymentLimitCents 为
@@ -1196,6 +1210,7 @@ export function commandsFor(
           requesterId,
           publishedBy: input.onBehalfOf === undefined ? undefined : user.id,
           paymentLimitCents,
+          customer,
         });
       } catch (error) {
         // 超过单张上限（#866）：金额是发布者自己填的（不是权限问题），

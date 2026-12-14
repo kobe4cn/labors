@@ -1956,6 +1956,10 @@ describe("命令门面的角色收口", () => {
       "requester-2",
       String(MAX_PAYMENT_LIMIT_CENTS),
     );
+    // #1125 起以 org 名义发布要 Organization 已绑定付款方式（否则 409）：
+    // 写法同下面 orgWithMemberB 的绑定。
+    await repo.setOrganizationStripeCustomer(org.id, "cus_test_org");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_test_org");
     const member = commandsFor(
       { ...USERS.requester, id: "requester-2", phone: "+64210000011" },
       marketplace,
@@ -5707,6 +5711,11 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       userB.id,
       String(MAX_PAYMENT_LIMIT_CENTS),
     );
+    // #1125 起以 org 名义发布要 Organization 已绑定付款方式（否则 409）：
+    // helper 一并绑好，不影响本文件的既有用例。先有 Customer 才能写付款
+    // 方式（#1120 的仓库约束）。
+    await repo.setOrganizationStripeCustomer(org.id, "cus_test_org");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_test_org");
     const b = commandsFor(userB, marketplace, organizations, warrantyClaims);
     return {
       repo,
@@ -6025,6 +6034,60 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       { jobId: job.id, amount: 10_530 },
     ]);
     expect((await repo.listJobs()).length).toBe(jobsBefore + 1);
+  });
+
+  it("已授权的 Member 以 Organization 名义发布离线扣款：网关收到 Organization 的付款方式、夹带的 customer 被覆盖，返回值与页面不泄露付款方式细节（#1125）", async () => {
+    const { repo, payments, b, org } = await orgWithMemberB();
+    const spy = vi.spyOn(payments, "createPaymentIntent");
+
+    const job = await b.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      // 运行时模拟表单展开夹带别人的付款方式：命令层显式覆盖
+      customer: { customerId: "cus_hijack", paymentMethodId: "pm_hijack" },
+    } as unknown as PublishJobCommand);
+    // mockRestore 会清调用记录，先取值再恢复
+    const gatewayInput = spy.mock.calls[0]?.[0];
+    spy.mockRestore();
+
+    // 离线扣款用的是 Organization 已绑定的付款方式，不是夹带值
+    expect(gatewayInput).toMatchObject({
+      jobId: job.id,
+      customer: { customerId: "cus_test_org", paymentMethodId: "pm_test_org" },
+    });
+    // Member 在任何页面和 .data 响应里都看不到卡号或账号（#23 验收 8）：
+    // Job 命令的返回值不出现付款方式 id、Customer id 或 last4
+    const serialized = JSON.stringify(job);
+    expect(serialized).not.toContain("pm_test_org");
+    expect(serialized).not.toContain("cus_test_org");
+    expect(serialized).not.toContain("pm_hijack");
+    expect(serialized).not.toContain("cus_hijack");
+    expect(serialized).not.toContain("last4");
+    // 付款记录存的是 Organization 的绑定（重放 #1127 用）
+    const payment = await repo.getJobPayment(job.id);
+    expect(payment?.customer).toEqual({
+      customerId: "cus_test_org",
+      paymentMethodId: "pm_test_org",
+    });
+  });
+
+  it("Organization 还没绑定付款方式：以它名义发布 409，不落库、网关没有 PaymentIntent；个人名义发布不受影响（#1125）", async () => {
+    const { repo, payments, a, b, org } = await orgWithMemberB();
+    // 解绑付款方式（Customer 保留）：回到「没绑定」状态
+    await a.removeOrganizationPaymentMethod(org.id);
+
+    const jobsBefore = (await repo.listJobs()).length;
+    await expectStatus("没绑定付款方式 409", 409, () =>
+      b.publishJob({ ...publishInput(), onBehalfOf: org.id }),
+    );
+    // 不产生任何副作用：Job 数不变、网关一个意图都没有
+    expect((await repo.listJobs()).length).toBe(jobsBefore);
+    expect(payments.paymentIntents).toEqual([]);
+
+    // 个人名义照常发布（B 的个人单，requesterId 是本人）
+    const personal = await b.publishJob(publishInput());
+    expect(personal.requesterId).toBe("requester-2");
+    expect(payments.paymentIntents).toHaveLength(1);
   });
 
   it("已授权的 Member 以 Organization 名义加价：新总额（新价 + 按新价重算的 Service Fee）超本人上限 400、恰好等于上限放行；上限用操作人的（B 400、发布人 A 同价放行）、每次实时读取、夹带的 paymentLimitCents 被覆盖；个人名义不受影响（#867 AC1、AC3）", async () => {
