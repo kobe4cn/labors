@@ -2258,10 +2258,15 @@ export class PostgresRepository implements Repository {
   async setOrganizationPaymentMethod(
     orgId: string,
     paymentMethodId: string | null,
+    expectedPrevious: string | null,
   ): Promise<boolean> {
     // 单条条件 UPDATE（ADR 0005）：org 必须已有 Customer id（付款方式挂
     // 在 Customer 上，#1120），否则一行都不匹配、返回 false。null 是
     // 解绑：只清 payment_method，Customer 原样保留。
+    //
+    // 还要求当前值等于调用方读到的旧值（#1318）：并发下后到的 UPDATE 在
+    // 行锁上等待，拿到锁后重判条件已不满足，盖不掉并发方写入的值。期望
+    // 「未绑定」必须写 isNull——eq(col, null) 是 = NULL，一行都匹配不到。
     const rows = await this.db
       .update(schema.organizations)
       .set({ stripePaymentMethodId: paymentMethodId })
@@ -2269,6 +2274,9 @@ export class PostgresRepository implements Repository {
         and(
           eq(schema.organizations.id, orgId),
           isNotNull(schema.organizations.stripeCustomerId),
+          expectedPrevious === null
+            ? isNull(schema.organizations.stripePaymentMethodId)
+            : eq(schema.organizations.stripePaymentMethodId, expectedPrevious),
         ),
       )
       .returning({ id: schema.organizations.id });

@@ -526,7 +526,8 @@ export interface Commands {
    * Organization 管理员确认绑定结果（#1243，ADR 0010，含替换）：
    * SetupIntent 不属于本 org 或没成功是 400（PaymentMethodSetup
    * RejectedError），其余拒绝条件同
-   * startOrganizationPaymentMethodSetup（403，不碰网关）。
+   * startOrganizationPaymentMethodSetup（403，不碰网关）。另一个管理员
+   * 并发换过付款方式、本次没写进去时也是 400（#1318）。
    */
   confirmOrganizationPaymentMethodSetup(
     orgId: string,

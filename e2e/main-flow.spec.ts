@@ -12,7 +12,13 @@
 // Requester 端的确认验收也走 UI；#1094 起打回（Requester 详情页的打回
 // 按钮）也走 UI）。Payout 也走 UI（#1309）：财务二次确认后执行（#375 的执行
 // 按钮），打款页统计与历史行抽屉有真实断言。
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type APIResponse,
+  type Locator,
+  type Page,
+} from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
 import {
@@ -164,6 +170,52 @@ async function expectThumbnailGrid(page: Page, alt: string) {
   }
   expect(layout.square).toBe(true);
   expect(layout.sideBySide).toBe(true);
+}
+
+/**
+ * 付款方式页绑定流程 action（#1319）的两个表单：发起绑定（intent=start）和
+ * 完成绑定（intent=confirm）。门禁在读表单之前，所以 confirm 带的
+ * setupIntentId 用不到，随便给一个形状合法的值。
+ */
+const PAYMENT_METHOD_ACTION_FORMS = [
+  { intent: "start" },
+  { intent: "confirm", setupIntentId: "seti_e2e_never_reaches_gateway" },
+] as const;
+
+/**
+ * 付款方式页 action（#1319）的两种 POST 地址：页面上的 fetcher 发的是
+ * `.data` POST（单次抓取），直接提交表单地址是文档 POST。两者走同一个
+ * action 和同一串门禁，所以都测。
+ */
+const PAYMENT_METHOD_ACTION_TARGETS = ["", ".data"] as const;
+
+/**
+ * 付款方式页 action（#1319）被门禁挡下：状态码符合预期，并且不带
+ * Set-Cookie（被拒的请求不能动会话 cookie）。
+ *
+ * expected 是 "4xx" 时只要求是 4xx、不是 5xx，不写死状态码：带外站 Origin
+ * 的请求在生产构建下先被 React Router 的 CSRF 检查挡下（400），去掉框架
+ * 这一层时由路由的 rejectCrossSitePost 挡（403），被谁拦下都算安全，口径同
+ * scripts/smoke-prod.ts。能精确到 403 的是框架放行、只能靠路由自己挡的请求。
+ */
+async function expectActionRejected(
+  responsePromise: Promise<APIResponse>,
+  expected: "4xx" | 403,
+  label: string,
+) {
+  const response = await responsePromise;
+  const status = response.status();
+  expect(status, `${label}：是 4xx`).toBeGreaterThanOrEqual(400);
+  expect(status, `${label}：不是 5xx`).toBeLessThan(500);
+  if (expected === 403) {
+    expect(status, `${label}：状态码`).toBe(403);
+  }
+  expect(
+    response
+      .headersArray()
+      .filter((header) => header.name.toLowerCase() === "set-cookie"),
+    `${label}：不带 Set-Cookie`,
+  ).toEqual([]);
 }
 
 /** 文件 input 里当前各文件的 lastModified 串（#555 的比对基准）。 */
@@ -324,6 +376,46 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL(
       /\/login\?redirectTo=%2Frequester%2Forganizations%2F[0-9a-f-]+%2Fpayment-method$/,
     );
+  });
+
+  // #1319：绑定流程 action 的门禁之一。未登录直接 POST intent=start / confirm
+  // 到不了 action：requireRole 抛 302。文档 POST 是 HTTP 302；.data POST 是
+  // 单次抓取，重定向不算错误，HTTP 状态是 202，302 和目标地址在响应体里
+  //（"redirect" 描述符）。用独立的未登录 context，不依赖主链路里
+  // requesterPage 当时的登录状态。
+  test("付款方式页：未登录直接 POST 绑定流程跳登录页（#1319）", async ({
+    browser,
+  }) => {
+    const path =
+      "/requester/organizations/00000000-0000-4000-8000-000000000131/payment-method";
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const loginUrl = `/login?redirectTo=${encodeURIComponent(path)}`;
+    const anonymous = await browser.newContext();
+    try {
+      for (const form of PAYMENT_METHOD_ACTION_FORMS) {
+        for (const target of PAYMENT_METHOD_ACTION_TARGETS) {
+          const response = await anonymous.request.post(
+            `${origin}${path}${target}`,
+            { form, headers: { Origin: origin }, maxRedirects: 0 },
+          );
+          if (target === "") {
+            expect(response.status(), `intent=${form.intent}`).toBe(302);
+            expect(response.headers()["location"]).toBe(loginUrl);
+          } else {
+            expect(response.status(), `intent=${form.intent}`).toBe(202);
+            const payload: unknown = await response.json();
+            // 线格式是 turbo-stream 的 JSON 数组：第 0 个是长度表，之后才是
+            // 描述符。只比对描述符的四个值，不写死长度表。
+            expect(
+              Array.isArray(payload) ? payload.slice(1, 5) : payload,
+              `intent=${form.intent}`,
+            ).toEqual(["redirect", loginUrl, "status", 302]);
+          }
+        }
+      }
+    } finally {
+      await anonymous.close();
+    }
   });
 
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
@@ -1381,6 +1473,80 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByRole("heading", { name: "Something went wrong" }),
     ).toBeVisible();
+  });
+
+  // #1319：绑定流程 action（intent=start / confirm）的门禁，文档 POST 与页面
+  // 实际发的 .data POST 都测。
+  // - Worker：角色门禁在前，403。
+  // - 跨站 POST（管理员会话）：带外站 Origin / Origin: null 的请求先被框架的
+  //   CSRF 检查挡下（400），只断言 4xx（见 expectActionRejected）；框架放行、
+  //   只能靠路由自己的同源校验（rejectCrossSitePost）挡的是「只带外站
+  //   Referer」和「不带任何来源头」两种，必须是 403。这几种都用管理员发：
+  //   去掉同源校验，请求会进到 action（start 得 503、confirm 得 400），403
+  //   只能来自它。被拒的响应都不带 Set-Cookie。
+  // - 管理员同源发 intent=start：生产构建没配 Stripe 密钥，收款开关关闭，
+  //   action 返回 503（不建 Customer / SetupIntent 由路由测试锁住）。
+  test("付款方式页：绑定流程 action 的门禁——Worker 403、跨站 POST 被拒、开关关闭时 start 得 503（#1319）", async () => {
+    const path = await demoOrganizationPaymentMethodPath();
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const requester = requesterPage!;
+    const crossSiteCases: Array<[string, Record<string, string>, "4xx" | 403]> =
+      [
+        ["外站 Origin", { Origin: "https://evil.example" }, "4xx"],
+        ["Origin: null", { Origin: "null" }, "4xx"],
+        ["只带外站 Referer", { Referer: "https://evil.example/" }, 403],
+        ["不带任何来源头", {}, 403],
+      ];
+
+    for (const form of PAYMENT_METHOD_ACTION_FORMS) {
+      for (const target of PAYMENT_METHOD_ACTION_TARGETS) {
+        const label = `intent=${form.intent}${target}`;
+        // Worker（上一步已登录、英文）。
+        await expectActionRejected(
+          workerPage!.request.post(`${origin}${path}${target}`, {
+            form,
+            headers: { Origin: origin },
+            maxRedirects: 0,
+          }),
+          403,
+          `Worker 同源 ${label}`,
+        );
+
+        // 管理员：跨站与缺同源证据的 POST。
+        for (const [caseLabel, headers, expected] of crossSiteCases) {
+          await expectActionRejected(
+            requester.request.post(`${origin}${path}${target}`, {
+              form,
+              headers,
+              maxRedirects: 0,
+            }),
+            expected,
+            `管理员 ${caseLabel} ${label}`,
+          );
+        }
+      }
+    }
+
+    // 管理员同源发 intent=start：收款开关关闭 → 503。文档 POST 由 root 错误
+    // 页接住；.data POST 保留状态码，返回体是 action 返回的数据。
+    const startDocument = await requester.request.post(`${origin}${path}`, {
+      form: { intent: "start" },
+      headers: { Origin: origin },
+      maxRedirects: 0,
+    });
+    expect(startDocument.status()).toBe(503);
+    expect(await startDocument.text()).toContain("Something went wrong");
+
+    const startData = await requester.request.post(`${origin}${path}.data`, {
+      form: { intent: "start" },
+      headers: { Origin: origin },
+      maxRedirects: 0,
+    });
+    expect(startData.status()).toBe(503);
+    // 单次抓取的线格式（turbo-stream 的 JSON 数组）：只有 paymentsUnavailable
+    // 一个字段，整个响应体里没有 clientSecret，所以整条比对。
+    const payload: unknown = await startData.json();
+    expect(payload).toEqual([{ _1: 2 }, "data", { _3: 4 }, "paymentsUnavailable", true]);
   });
 
   // #829：worker-1 已登录时直接 POST 地址查询资源路由，requireRole 挡成 403。
@@ -6674,6 +6840,66 @@ test.describe.serial("主链路", () => {
     );
     await expect(
       page.getByRole("heading", { level: 2, name: "Dispute statement" }),
+    ).toBeVisible();
+  });
+
+  // #1330（票面 Browser check）：Worker 详情页的裁决状态卡里显示 Worker
+  // 自己写的 Dispute 说明。排在 #1213 / #810 之后：复用同一条 Dispute
+  //（worker-2 发起、说明是英文原文）；此刻单子未裁决，裁决卡是「等待运营
+  // 裁决」。只读页面不加状态。E2E 没配翻译 Key：zh-CN 阅读者看到的也是
+  // 英文原文，不出现「机器翻译」标记（配 Key 的分支由路由 / 渲染测试覆
+  // 盖）。断言完切回 en，不把语言偏好漏给后面的用例（#898 按英文断言）。
+  test("Worker 详情页裁决卡显示自己写的 Dispute 说明：en 与 zh-CN 都有小标题和原文，无 Key 时没有机器翻译标记（#1330）", async () => {
+    const statement =
+      "The work was finished as described; the marks were there before.";
+    const page = worker2Page!;
+
+    // en：小标题与说明原文都在裁决卡里（卡 = 标题的父元素），各一次。
+    await page.goto(`/worker/assignments/${raiseDisputeAssignmentId}`);
+    await expect(
+      page.getByRole("heading", { name: "Waiting for the Operator's decision" }),
+    ).toBeVisible();
+    const enCard = page
+      .getByRole("heading", { name: "Waiting for the Operator's decision" })
+      .locator("..");
+    await expect(
+      enCard.getByText("Your dispute statement", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      enCard.getByText(statement, { exact: true }),
+    ).toBeVisible();
+    await expect(enCard.getByText("Machine translated")).toHaveCount(0);
+
+    // zh-CN：小标题换成中文，说明原文照常显示，没有「机器翻译」与
+    // 「查看原文」（没有译文）。
+    await switchLang(
+      page,
+      "zh-CN",
+      `/worker/assignments/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByRole("heading", { name: "等待运营裁决" }),
+    ).toBeVisible();
+    const zhCard = page
+      .getByRole("heading", { name: "等待运营裁决" })
+      .locator("..");
+    await expect(
+      zhCard.getByText("你提交的 Dispute 说明", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      zhCard.getByText(statement, { exact: true }),
+    ).toBeVisible();
+    await expect(zhCard.getByText("机器翻译")).toHaveCount(0);
+    await expect(zhCard.getByText("查看原文")).toHaveCount(0);
+
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(
+      page,
+      "en",
+      `/worker/assignments/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByText("Your dispute statement", { exact: true }),
     ).toBeVisible();
   });
 

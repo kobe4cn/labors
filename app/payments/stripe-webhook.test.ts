@@ -30,10 +30,19 @@ function signedEvent(
   };
 }
 
-/** 一个 PaymentIntent 事件体（metadata / id / customer 可覆盖成缺失形态）。 */
+/**
+ * 一个 PaymentIntent 事件体（metadata / id / customer / amount /
+ * currency 可覆盖成缺失形态）。
+ */
 function intentEvent(
   type: string,
-  overrides: { metadata?: unknown; id?: unknown; customer?: unknown } = {},
+  overrides: {
+    metadata?: unknown;
+    id?: unknown;
+    customer?: unknown;
+    amount?: unknown;
+    currency?: unknown;
+  } = {},
 ): Record<string, unknown> {
   const object: Record<string, unknown> = {
     id: "id" in overrides ? overrides.id : "pi_860",
@@ -43,6 +52,14 @@ function intentEvent(
   // undefined 会被 JSON.stringify 丢掉，正好是「customer 缺失」的形态。
   if ("customer" in overrides) {
     object.customer = overrides.customer;
+  }
+  // 缺省不带金额币种：现有用例靠它锁住「不带金额的事件解析结果不变」
+  //（#1126 之前 Stripe 发出的事件、以及这里的手写夹具）。
+  if ("amount" in overrides) {
+    object.amount = overrides.amount;
+  }
+  if ("currency" in overrides) {
+    object.currency = overrides.currency;
   }
   return {
     id: "evt_860",
@@ -60,6 +77,33 @@ describe("parseStripeEvent：事件类型映射", () => {
       paymentIntentId: "pi_860",
     });
   });
+
+  // #1126（#523 决定 1 (c)）：事件带金额与币种，供 Core 在付款记录
+  // 没有 intent 时按 metadata.jobId 兜底关联。
+  it.each([
+    { type: "payment_intent.succeeded", customer: undefined, kind: "succeeded" },
+    { type: "payment_intent.payment_failed", customer: "cus_x", kind: "failed" },
+    { type: "payment_intent.canceled", customer: undefined, kind: "failed" },
+  ])(
+    "$type 带 amount（最小货币单位）与 currency → $kind，带出 amount 与 currency（#1126）",
+    ({ type, customer, kind }) => {
+      const { body, signature } = signedEvent(
+        intentEvent(type, {
+          amount: 10_500,
+          currency: "nzd",
+          // undefined 会被 JSON.stringify 丢掉 = 不带 customer
+          customer,
+        }),
+      );
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+        kind,
+        jobId: "job-860",
+        paymentIntentId: "pi_860",
+        amount: 10_500,
+        currency: "nzd",
+      });
+    },
+  );
 
   it.each(["payment_intent.payment_failed", "payment_intent.canceled"])(
     "%s 带 customer → failed（离线 off_session 扣款，ADR 0010）",
@@ -152,6 +196,96 @@ describe("parseStripeEvent：metadata.jobId 与 PaymentIntent id 的判型", () 
       intentEvent("payment_intent.succeeded", { id }),
     );
     expect(parseStripeEvent(body, signature, SECRET)).toEqual({ kind: "ignored" });
+  });
+});
+
+describe("parseStripeEvent：金额与币种的判型（#1126）", () => {
+  // 不带金额的事件（#1126 之前 Stripe 发出的、以及旧夹具）形状不变：
+  // 解析结果里不出现 amount / currency 键。
+  const WITHOUT_AMOUNT = {
+    kind: "succeeded",
+    jobId: "job-860",
+    paymentIntentId: "pi_860",
+  };
+
+  // 金额不是推进的依据（推进只看付款记录的 price / fee），缺失或类型
+  // 不对时只省略字段、不判 ignored：否则带 intent 的正常付款事件也会
+  // 被丢掉，Stripe 返回 200 后不再重投。
+  it.each([
+    { label: "缺失", value: undefined },
+    { label: "null", value: null },
+    { label: "负数", value: -1 },
+    { label: "小数", value: 10_500.5 },
+    { label: "数字字符串", value: "10500" },
+    { label: "布尔", value: true },
+    { label: "对象", value: { amount: 10_500 } },
+    { label: "只有一个合法值的数组", value: [10_500] },
+    { label: "超出安全整数范围（2^53）", value: Number.MAX_SAFE_INTEGER + 2 },
+  ])(
+    "amount 是「$label」（不是非负整数）→ 省略 amount，事件照常是 succeeded",
+    ({ value }) => {
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.succeeded", { amount: value }),
+      );
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual(WITHOUT_AMOUNT);
+    },
+  );
+
+  it.each([
+    { label: "0", value: 0 },
+    { label: "恰好等于价格加 Service Fee", value: 10_500 },
+  ])("amount 是非负整数（$label）→ 原样带出", ({ value }) => {
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.succeeded", { amount: value }),
+    );
+    expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+      ...WITHOUT_AMOUNT,
+      amount: value,
+    });
+  });
+
+  it.each([
+    { label: "缺失", value: undefined },
+    { label: "空串", value: "" },
+    ...nonStrings,
+  ])(
+    "currency 是「$label」（不是非空字符串）→ 省略 currency，事件照常是 succeeded",
+    ({ value }) => {
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.succeeded", { currency: value }),
+      );
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual(WITHOUT_AMOUNT);
+    },
+  );
+
+  it.each([
+    ["nzd", "nzd"],
+    ["NZD", "NZD"],
+    [" nzd", " nzd"],
+  ])("currency 是字符串 %j → 原样带出、不归一化（Core 只认小写 nzd）", (currency) => {
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.succeeded", { currency }),
+    );
+    expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+      ...WITHOUT_AMOUNT,
+      currency,
+    });
+  });
+
+  it("只带 amount、不带 currency（或反过来）：只带出有的那个", () => {
+    const onlyAmount = signedEvent(
+      intentEvent("payment_intent.succeeded", { amount: 10_500 }),
+    );
+    expect(parseStripeEvent(onlyAmount.body, onlyAmount.signature, SECRET)).toEqual({
+      ...WITHOUT_AMOUNT,
+      amount: 10_500,
+    });
+    const onlyCurrency = signedEvent(
+      intentEvent("payment_intent.succeeded", { currency: "nzd" }),
+    );
+    expect(
+      parseStripeEvent(onlyCurrency.body, onlyCurrency.signature, SECRET),
+    ).toEqual({ ...WITHOUT_AMOUNT, currency: "nzd" });
   });
 });
 

@@ -1386,6 +1386,46 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     expect(rows[0].n).toBe(0);
   });
 
+  it("同时替换付款方式（预热连接池，两边带同一个旧值作条件，#1318）：恰好一次 true、一次 false，库里是成功一方的值；解绑撞上替换同样只有一方成功", async () => {
+    // 两个管理员都读到旧值 pm_old、再各写各的新付款方式：后到的 UPDATE
+    // 在行锁上等待，拿到锁后重判「当前值 = pm_old」已不满足，盖不掉先
+    // 到的一方（内存 fake 演不出行锁，只有 PG 能锁住）。
+    await Promise.all([pool.query("select 1"), pool.query("select 1")]);
+    const org = await repo.createOrganization({
+      name: "并发替换付款方式",
+      nzbn: "9429035681278",
+      createdAt: OTP_NOW,
+    });
+    expect(await repo.setOrganizationStripeCustomer(org.id, "cus_1318")).toBe(
+      true,
+    );
+    expect(
+      await repo.setOrganizationPaymentMethod(org.id, "pm_old", null),
+    ).toBe(true);
+    const boundTo = async () =>
+      (await repo.getOrganization(org.id))?.paymentMethod?.paymentMethodId;
+
+    // ① 替换对替换。
+    const replaced = await Promise.all([
+      repo.setOrganizationPaymentMethod(org.id, "pm_a", "pm_old"),
+      repo.setOrganizationPaymentMethod(org.id, "pm_b", "pm_old"),
+    ]);
+    expect(replaced.filter((written) => written)).toHaveLength(1);
+    const winner = replaced[0] ? "pm_a" : "pm_b";
+    expect(await boundTo()).toBe(winner);
+
+    // ② 解绑对替换：双方都以为在用的是 winner，同样只有一方成功。
+    const previous = winner;
+    const mixed = await Promise.all([
+      repo.setOrganizationPaymentMethod(org.id, null, previous),
+      repo.setOrganizationPaymentMethod(org.id, "pm_c", previous),
+    ]);
+    expect(mixed.filter((written) => written)).toHaveLength(1);
+    expect(await boundTo()).toBe(mixed[0] ? undefined : "pm_c");
+    // Customer 两种结果下都原样保留。
+    expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe("cus_1318");
+  });
+
   it("并发移除管理员（预热连接池，5 个 admin、10 轮 Promise.all）：每轮恰好 4 个 removed、1 个 lastAdmin，剩一个 admin（#184、#247）", async () => {
     // 预热连接池：5 个并发删除各占一条连接，冷启动时建连接的耗时会把
     // 并发错开成串行，测不出 organizations 行锁（#247 加固）。
@@ -4552,7 +4592,7 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     // #1125 起以 org 名义发布要 Organization 已绑定付款方式（否则 409）：
     // 先有 Customer 才能写付款方式（#1120 的仓库约束）。
     await repo.setOrganizationStripeCustomer(org.id, "cus_pg_test");
-    await repo.setOrganizationPaymentMethod(org.id, "pm_pg_test");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_pg_test", null);
     const b = commandsFor(userB, marketplace, organizations);
 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
