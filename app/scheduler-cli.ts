@@ -1,28 +1,27 @@
 // npm run scheduler 的 CLI 入口（#662，父票 #560）：生产环境常驻的独立
 // 调度进程，与 Web 服务共用同一个生产镜像，只是启动命令不同（Web 服务
 // 不起任何定时器）。只做副作用：解析间隔变量、启动前连库检查（#788）、
-// 启动调度器保持常驻、注册优雅退出（#789）；纯函数在 scheduler.server.ts
-// （测试只测那份）。
+// LISTEN 新 Job 通知（#1167，收到 NOTIFY 立即 trigger，定时扫描兜底）、
+// 启动调度器保持常驻、注册优雅退出（#789）；纯函数与接线在
+// scheduler.server.ts（测试只测那份）。
 //
 // 需要的环境变量：DATABASE_URL 与照片存储（S3_* 或 PHOTO_DIR）；不需要
 // SESSION_SECRET、APP_ORIGIN。运行中收到 SIGTERM / SIGINT 时优雅退出
-// （#789）：createShutdown 停表、等在飞的一轮（最多 25 秒）、关连接池后
-// exit(0)，超时则记一行日志后 exit(1)；连库检查失败的退出路径在这里就
-// 关池退出。连库检查阶段（定时器还没启动）不注册处理器，信号走 Node
-// 默认处理直接终止。
+// （#789）：createShutdown 先停 LISTEN 连接（独立 Client，不在
+// closeServerRepository 关的池里）、停表、等在飞的一轮（最多 25 秒）、
+// 关连接池后 exit(0)，超时则记一行日志后 exit(1)；连库检查或首次 LISTEN
+// 失败的退出路径在这里就关池退出。连库检查阶段（定时器还没启动）不注册
+// 处理器，信号走 Node 默认处理直接终止。
 //
 // 一律相对路径 import：本文件由 vite.scheduler.config.ts 以 SSR 入口打包
 // （tsconfigPaths 已开，但入口保持相对路径更直观）。
-import type { AdvanceScheduler } from "./advance-scheduler.server";
 import { getServerMarketplace } from "./core/marketplace.server";
+import { createPgListener } from "./db/pg-listener";
 import { closeServerRepository, getServerPool } from "./db/repository.server";
 import {
-  bootScheduler,
+  bootSchedulerWithListener,
   checkDatabase,
-  createShutdown,
   parseAdvanceIntervalMs,
-  SHUTDOWN_TIMEOUT_MS,
-  startScheduler,
 } from "./scheduler.server";
 
 async function main(): Promise<void> {
@@ -31,38 +30,31 @@ async function main(): Promise<void> {
   // 缺失时立即以退出码 1 失败，让容器重启或告警，而不是常驻后每轮只记错误
   // （#781 审查）。
   const marketplace = getServerMarketplace();
-  // 连库检查（#788）：DATABASE_URL 配错（密码错、地址连不上）时同样立即
-  // 失败——关连接池、退出码 1、不启动定时器，否则进程常驻，每轮只记一次
-  // 认证失败。
-  // 分支逻辑在 bootScheduler（有测试），这里只接真实依赖。
-  let scheduler: AdvanceScheduler | undefined;
-  const exitCode = await bootScheduler({
+  // 连库检查（#788）失败、首次 LISTEN（#1167）失败都关池、退出码 1；成功
+  // 则调度器常驻，收到 NOTIFY 立即 trigger，定时扫描兜底。分支与接线在
+  // bootSchedulerWithListener（有测试），这里只接真实依赖。
+  const result = await bootSchedulerWithListener({
+    intervalMs,
+    advance: () => marketplace.advanceToNow(),
     check: () => checkDatabase(getServerPool()),
     close: closeServerRepository,
-    start: () => {
-      scheduler = startScheduler({
-        advance: () => marketplace.advanceToNow(),
-        intervalMs,
-      });
+    createListener: ({ channel, onNotify }) => {
+      // 到这之前 getServerPool 已读过 .env 并校验过 DATABASE_URL 非空
+      // （checkDatabase），再判一次只为收窄类型。
+      const connectionString = process.env.DATABASE_URL;
+      if (!connectionString) throw new Error("DATABASE_URL 未设置");
+      return createPgListener({ connectionString, channel, onNotify });
     },
-  });
-  if (exitCode !== undefined) {
-    process.exitCode = exitCode;
-    return;
-  }
-  // exitCode === undefined 意味着 start 已执行、scheduler 已赋值；再判一次
-  // undefined 只为收窄类型，不指望它挡真实路径。
-  if (scheduler === undefined) return;
-  const shutdown = createShutdown({
-    scheduler,
-    close: closeServerRepository,
-    timeoutMs: SHUTDOWN_TIMEOUT_MS,
     exit: (code) => process.exit(code),
   });
+  if ("exitCode" in result) {
+    process.exitCode = result.exitCode;
+    return;
+  }
   // 用 on 注册、靠 createShutdown 的幂等标志挡第二个信号；once 会让第二个
   // 信号落回 Node 默认处理，直接杀进程（退出码 143/130）。
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", result.shutdown);
+  process.on("SIGINT", result.shutdown);
 }
 
 try {

@@ -9,6 +9,10 @@ const en = {
   "notifications.event.newJobAvailable": "New job {title} is available to grab.",
   "notifications.event.evidenceSubmitted":
     "Completion evidence has been submitted for job {title}.",
+  "notifications.event.evidenceRejected":
+    "Completion evidence for job {title} was rejected. Please rework the job.",
+  "notifications.event.evidenceRejectedDisputed":
+    "Completion evidence for job {title} was rejected and opened as a Dispute; an Operator will decide.",
   "notifications.event.jobPaymentFailed":
     "Payment for job {title} failed.",
   "notifications.event.jobPaymentSucceeded":
