@@ -3827,6 +3827,43 @@ describe("grabBlockerFor 与 grab 的事先评估（#746）", () => {
     expect(await repo.listAssignments()).toEqual([]);
   });
 
+  // 并发上限与时间窗重叠同时成立：claimJob 原子段先判重叠（会拒
+  // timeWindowOverlap），事先评估按优先级给 concurrencyLimit。grab 必须
+  // 先走事先评估，直接 POST 的 409 码才与详情页一致（AC3）。
+  it("并发上限与时间窗重叠同时成立：grabBlockerFor 与 grab 都给 concurrencyLimit（grab 先走事先评估，不落到原子段的 timeWindowOverlap）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsAs(marketplace, "worker", "worker-1");
+    // newcomer 上限降到 1；两张单同一时间窗（publishInput 相同）。
+    await repo.saveTierRules(
+      DEFAULT_TIER_RULES.map((rule) =>
+        rule.tier === "newcomer"
+          ? { ...rule, maxConcurrentAssignments: 1 }
+          : rule,
+      ),
+    );
+    const first = await openJob(marketplace, true);
+    await worker.grab(first.id);
+    const second = await openJob(marketplace, true);
+
+    await expect(worker.grabBlockerFor(second.id)).resolves.toEqual({
+      code: "concurrencyLimit",
+    });
+    const rejection = await worker.grab(second.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("concurrencyLimit");
+    }
+    expect((await repo.getJob(second.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toHaveLength(1);
+  });
+
   it("可抢、没有原因：grabBlockerFor 返回 undefined，grab 照常成功", async () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-1", "+64210000002");
