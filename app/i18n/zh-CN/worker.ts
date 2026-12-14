@@ -4,7 +4,7 @@ import enWorker from "../en/worker";
 
 const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.shell.title": "可抢工单",
-  "worker.shell.navLabel": "Worker 主导航",
+  "worker.shell.navLabel": "工人主导航",
   // 可抢列表（#235）
   "worker.jobs.metaTitle": "抢单 · Labors",
   "worker.jobs.empty.title": "现在没有可抢的工单",
@@ -111,14 +111,14 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.noteLabel": "追加内容说明",
   "worker.assignment.variation.submit": "提交待批准",
   "worker.assignment.variation.pending.title": "Variation 待批准",
-  "worker.assignment.variation.pending.hint": "Requester 回应后才能提交完工凭证。",
+  "worker.assignment.variation.pending.hint": "发单方回应后才能提交完工凭证。",
   "worker.assignment.variation.pending.amountLabel": "追加金额",
   "worker.assignment.variation.pending.noteLabel": "追加说明",
   // 最后一条 Variation 被拒（含超时视为拒绝，#403 拆 2/2）：被拒提示、
   // 免责退出按钮与 Call-out Fee 预算（金额由 loader formatNzd 后拼接）。
   "worker.assignment.variation.rejected.title": "Variation 已被拒绝",
   "worker.assignment.variation.rejected.timeoutHint":
-    "Requester 未在 2 小时内回应，这条 Variation 超时视为拒绝。",
+    "发单方未在 2 小时内回应，这条 Variation 超时视为拒绝。",
   "worker.assignment.variation.withdraw.submit": "免责退出",
   "worker.assignment.variation.withdraw.callOutFee":
     "本次退出可得的 Call-out Fee：",
@@ -127,7 +127,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.error.amount.invalidPrice": "请输入有效的金额。",
   "worker.assignment.variation.error.amount.priceNotPositive": "金额必须大于 0。",
   "worker.assignment.variation.error.amount.priceTooHigh": "金额超出上限。",
-  "worker.assignment.variation.error.amount.cumulativeCapExceeded": "改动太大，请让 Requester 另发一张 Job。",
+  "worker.assignment.variation.error.amount.cumulativeCapExceeded": "改动太大，请让发单方另发一张工单。",
   "worker.assignment.variation.error.note.required": "请填写追加内容说明。",
   "worker.assignment.variation.error.note.invalidCharacters": "说明里有无法保存的字符。",
   "worker.assignment.variation.error.note.tooLong": "说明最多 1000 字。",
@@ -224,7 +224,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.reliability.light": "轻度放弃",
   "worker.me.reliability.heavy": "重度放弃",
   "worker.me.reliability.afterStart": "开工后放弃",
-  "worker.me.reliability.disputeLoss": "争议败诉",
+  "worker.me.reliability.disputeLoss": "Dispute 败诉",
   // Recovery 扣分（#1048）：拒绝返修 / 返修超时，原因照 warranty 的 cause。
   "worker.me.reliability.recoveryRefused": "拒绝返修",
   "worker.me.reliability.recoveryTimedOut": "返修超时",

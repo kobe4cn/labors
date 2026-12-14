@@ -4520,7 +4520,7 @@ describe("/worker/assignments/:assignmentId 页面：Variation（#399）", () =>
     ["variationAmount", "priceNotPositive", "金额必须大于 0。"],
     ["variationAmount", "priceTooHigh", "金额超出上限。"],
     // 累计超限（#644）：Core 的错误码也走同一渲染路径。
-    ["variationAmount", "cumulativeCapExceeded", "改动太大，请让 Requester 另发一张 Job。"],
+    ["variationAmount", "cumulativeCapExceeded", "改动太大，请让发单方另发一张工单。"],
     ["variationNote", "required", "请填写追加内容说明。"],
     ["variationNote", "invalidCharacters", "说明里有无法保存的字符。"],
     ["variationNote", "tooLong", "说明最多 1000 字。"],
