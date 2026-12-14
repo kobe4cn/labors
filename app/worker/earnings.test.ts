@@ -58,8 +58,10 @@ function payout(
   id: string,
   at: Date,
   lines: PayoutLine[],
+  // workerEarnings 不读 seq（按 at 倒序），默认值只为补齐 Payout 形状。
+  seq = 1,
 ): Payout {
-  return { id, at, operatorId: "operator-1", lines };
+  return { id, seq, at, operatorId: "operator-1", lines };
 }
 
 describe("workerEarnings：验收 1 的六种情况", () => {
