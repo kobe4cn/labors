@@ -217,10 +217,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.error.invalid": "这个值无效。",
   "worker.me.error.outOfRange": "半径必须是 1 到 200 的整数。",
   "worker.me.error.notFound": "查不到这个城区和城市的组合。",
-  // 短信推送卡片（#651）：免打扰时段与每日上限，全部留空 = 不限
+  // 短信推送卡片（#651、#1178）：免打扰时段与每日上限，全部留空 = 不限；
+  // 打回通知同样遵守免打扰与上限为 0 不发（不计入每日次数）
   "worker.me.sms.section": "短信推送",
   "worker.me.sms.description":
-    "有匹配你的新工单时我们会发短信通知。可设置免打扰时段（24 小时制 HH:MM，如 22:00）和每日短信上限，全部留空表示不限。",
+    "有匹配你的新工单时我们会发短信通知。可设置免打扰时段（24 小时制 HH:MM，如 22:00）和每日短信上限，全部留空表示不限。打回返工通知也会发短信，但在免打扰时段内或每日上限为 0 时不发。",
   "worker.me.sms.field.quietStart": "免打扰开始",
   "worker.me.sms.field.quietEnd": "免打扰结束",
   "worker.me.sms.field.dailySmsLimit": "每日短信上限",
