@@ -153,6 +153,14 @@ describe("90 天窗口", () => {
     const expired = reliabilityFor([recovery("refused", ago(24 * 91))], NOW);
     expect(expired).toEqual({ score: 100, factors: [] });
   });
+
+  it("正好 90 天前的事件已出窗口（窗口不含左端点）：不扣分", () => {
+    const result = reliabilityFor(
+      [abandonment("light", ago(24 * 90)), recovery("refused", ago(24 * 90))],
+      NOW,
+    );
+    expect(result).toEqual({ score: 100, factors: [] });
+  });
 });
 
 describe("暂停与到期恢复", () => {
@@ -165,6 +173,16 @@ describe("暂停与到期恢复", () => {
     const result = reliabilityFor(events, NOW);
     expect(result.grabBlock).toBe("suspended");
     expect(result.suspendedUntil).toEqual(new Date(ago(24 * 4).getTime() + 7 * 24 * HOUR));
+  });
+
+  it("正好 7 天前的那次仍算在暂停窗口内（含左端点）：3 次即暂停", () => {
+    const events = [
+      abandonment("light", ago(24 * 7), "a1"),
+      abandonment("light", ago(24 * 5), "a2"),
+      abandonment("light", ago(24 * 4), "a3"),
+    ];
+    const result = reliabilityFor(events, NOW);
+    expect(result.grabBlock).toBe("suspended");
   });
 
   it("3 次里有一次在 7 天窗口外则不暂停", () => {

@@ -57,7 +57,12 @@ export type ReliabilityEvent =
       assignmentId: string;
     }
   | { kind: "disputeLoss"; at: Date; assignmentId: string }
-  | { kind: "recovery"; cause: "refused" | "timedOut"; at: Date; claimId: string };
+  | {
+      kind: "recovery";
+      cause: "refused" | "timedOut";
+      at: Date;
+      claimId: string;
+    };
 
 /** 一条扣分记录：哪个 Assignment / Warranty Claim 的什么事件、什么时候、扣了多少分。 */
 export type ReliabilityFactor =
