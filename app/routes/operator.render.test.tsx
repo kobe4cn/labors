@@ -49,6 +49,16 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           path: "credential-types",
           Component: () => null,
         },
+        {
+          id: "routes/operator.disputes",
+          path: "disputes",
+          Component: () => null,
+        },
+        {
+          id: "routes/operator.disputes.$assignmentId",
+          path: "disputes/:assignmentId",
+          Component: () => null,
+        },
       ],
     },
   ]);
@@ -305,6 +315,72 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
     expect(
       navLinks(general).some((link) => link.href === "/operator/recoveries"),
     ).toBe(false);
+  });
+});
+
+describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
+  it("general：导航有唯一 Dispute 链接指向 /operator/disputes，非 Dispute 页不高亮（en）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+
+    const disputes = navLink(html, "/operator/disputes");
+    expect(disputes).toBeDefined();
+    expect(disputes!.name).toBe("Dispute");
+    expect(disputes!.current).toBe(false);
+    // 此时当前项是 config（先确认在且唯一，否定断言才不空过）。
+    expect(navLink(html, "/operator/categories")!.current).toBe(true);
+  });
+
+  it("finance：导航同样有唯一 Dispute 链接，两档权限都可见（en）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    const disputes = navLink(html, "/operator/disputes");
+    expect(disputes).toBeDefined();
+    expect(disputes!.name).toBe("Dispute");
+    expect(disputes!.current).toBe(false);
+  });
+
+  it("/operator/disputes：Dispute 项是当前项，config 项不高亮", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/disputes",
+    );
+
+    expect(navLink(html, "/operator/disputes")!.current).toBe(true);
+    expect(navLink(html, "/operator/categories")).toBeDefined();
+    expect(navLink(html, "/operator/categories")!.current).toBe(false);
+  });
+
+  it("/operator/disputes/a1：证据页下 Dispute 项仍是当前项，config 项不高亮", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/disputes/a1",
+    );
+
+    expect(navLink(html, "/operator/disputes")!.current).toBe(true);
+    expect(navLink(html, "/operator/categories")).toBeDefined();
+    expect(navLink(html, "/operator/categories")!.current).toBe(false);
+  });
+
+  it("zh-CN：两档权限的入口文案都是「Dispute」（沿用译名，不改成「争议」）", () => {
+    const general = renderLayout(
+      { lang: "zh-CN", userId: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+    // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
+    expect(navLink(general, "/operator/credentials")?.name).toBe("资质审核");
+    expect(navLink(general, "/operator/disputes")?.name).toBe("Dispute");
+
+    const finance = renderLayout(
+      { lang: "zh-CN", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+    expect(navLink(finance, "/operator/disputes")?.name).toBe("Dispute");
   });
 });
 

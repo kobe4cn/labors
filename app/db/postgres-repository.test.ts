@@ -4174,7 +4174,7 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     }));
-    const organizations = createOrganizations({ repo, clock });
+    const organizations = createOrganizations({ repo, clock, payments });
     return { marketplace, payments, organizations };
   }
 
@@ -4194,6 +4194,27 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
       requester.publishJob({ ...orgPublishInput(), onBehalfOf: "a\u0000b" }),
     );
     expect(payments.charges).toHaveLength(0);
+  });
+
+  it("orgId 含 NUL：发起绑定付款方式与读掩码也是 403，不是 PG 原始错误，不碰网关（#1242）", async () => {
+    const { marketplace, payments, organizations } = setupPg();
+    const requesterUser = await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(requesterUser, marketplace, organizations);
+
+    // 命令层必须先过 isValidOrgId：内存 fake 对任何 orgId 都返回查无
+    // 成员（403），只有 PG 会因 NUL 抛原始错误——去掉校验这条才会变红。
+    await expectForbidden("发起绑定的 orgId 含 NUL", () =>
+      requester.startOrganizationPaymentMethodSetup("a\u0000b"),
+    );
+    await expectForbidden("读掩码的 orgId 含 NUL", () =>
+      requester.getOrganizationPaymentMethodSummary("a\u0000b"),
+    );
+    expect(payments.customers.size).toBe(0);
+    expect(payments.setupIntents.size).toBe(0);
   });
 
   it("以 Org 名义发布（PG 仓库）：requesterId 是 orgId、publishedBy 落库，扣款方是 orgId（AC2）", async () => {
