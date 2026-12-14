@@ -5802,6 +5802,15 @@ test.describe.serial("主链路", () => {
     await expect(badge("Rejected")).toBeVisible();
     await expect(disputeForm).toHaveCount(1);
 
+    // 验收补：说明是单行（#427），textarea 里按回车换行会被拒，报错要
+    // 直接说「写成一行」，不能只说「有无法保存的字符」。
+    await statement.fill("Line one\nLine two");
+    await submit.click();
+    await expect(statement).toHaveAccessibleDescription(
+      "Write the description on one line, without line breaks or special characters.",
+    );
+    await expect(badge("Rejected")).toBeVisible();
+
     // 3. 填好说明再提交：等徽章变 In dispute（loader 重跑），表单消失；
     // Requester 一侧同样是 In dispute。
     await statement.fill(

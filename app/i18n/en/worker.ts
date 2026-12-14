@@ -181,7 +181,7 @@ export default {
   "worker.assignment.dispute.raise.error.statement.required":
     "Please describe what went wrong.",
   "worker.assignment.dispute.raise.error.statement.invalidCharacters":
-    "The description contains characters that can't be saved.",
+    "Write the description on one line, without line breaks or special characters.",
   "worker.assignment.dispute.raise.error.statement.tooLong":
     "The description must be 500 characters or fewer.",
   "worker.assignment.dispute.raise.error.photo.tooMany":

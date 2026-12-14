@@ -5504,6 +5504,31 @@ describe("/worker/assignments/:assignmentId action：发起 Dispute（#1213）",
     expect(record?.statement).toBeUndefined();
   });
 
+  // 验收补（#1213）：状态已推进到 disputed 之后写 Dispute 记录失败
+  //（照片上传或写库出错，#427 接受的降级）——catch 里重读到 disputed，
+  // 判 409 而不是冒 500。
+  it("推进到 disputed 后写记录失败：409 不冒 500，状态停在 disputed", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const recordRaise = vi
+      .spyOn(getServerDisputes(), "recordRaise")
+      .mockRejectedValue(new Error("photo store down"));
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(rejected.id, disputeForm("Upload fails."), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(recordRaise).toHaveBeenCalledTimes(1);
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await assignmentStatus(rejected.id)).toBe("disputed");
+  });
+
   it("状态不是 rejected（checkedIn）提交：409，状态不变", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -5727,7 +5752,7 @@ describe("/worker/assignments/:assignmentId 页面：发起 Dispute 表单（#12
 
   it.each([
     ["tooLong", "The description must be 500 characters or fewer."],
-    ["invalidCharacters", "The description contains characters"],
+    ["invalidCharacters", "Write the description on one line"],
   ] as const)(
     "400 disputeStatement=%s：对应文案出现在说明字段旁",
     async (code, message) => {
