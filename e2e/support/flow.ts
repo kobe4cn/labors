@@ -18,8 +18,7 @@ import type {
 import { commandsFor } from "../../app/auth/commands";
 import type { MoneyVerdictKind } from "../../app/core/dispute";
 import { assertCents } from "../../app/core/money";
-import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
-import { disputes, marketplace, repo } from "./db";
+import { disputes, e2ePhotoStore, marketplace, repo } from "./db";
 
 /** 1×1 灰色 PNG，充当 Before Photo / 完工照片 / 打回照片（写法同 seed-demo）。 */
 const PLACEHOLDER_PNG = Uint8Array.from(
@@ -392,7 +391,8 @@ export function submitMoneyVerdict(
 /**
  * Worker 带说明与一张照片发起 Dispute（#658 的 Dispute 照片门禁）：发起
  * Dispute 的页面还没有，走真实的命令层 commandsFor(worker).raiseDispute
- * ——与服务端同一套校验、同一个 PHOTO_DIR 上传、同一张 disputes 表。
+ * ——与服务端同一套校验、同一个 S3 桩上传（e2ePhotoStore）、同一张
+ * disputes 表。
  * 前提同命令本身：单是 rejected、本人、没进过 Dispute。照片用 JPEG
  * （带 contentType），/photos/:ref 回的 Content-Type 才有得比。返回
  * disputes.photo_refs 里这张照片的 ref（只在 Dispute 记录里，任何
@@ -446,8 +446,8 @@ export function approveVariationE2e(
 /**
  * 造一条待审核的 Worker Credential（#497 的 Operator 审核页）：Worker
  * 申请页是 #495、还没落地，主链路由测试进程经真实仓库直接插入 pending
- * 申请；证件照片走与 Marketplace 同一个 PHOTO_DIR 的 DiskPhotoStore，
- * /photos/:ref（#496 的 Operator 分支）读同一目录。许可号由调用方给
+ * 申请；证件照片走与 Marketplace 同一个 S3 桩（e2ePhotoStore），
+ * /photos/:ref（#496 的 Operator 分支）读同一个桩。许可号由调用方给
  * （带唯一后缀，断言按整串匹配不撞历史行；worker_credentials 每轮开跑
  * 都会被 TRUNCATE，只是保险）。
  */
@@ -456,8 +456,7 @@ export async function submitE2eCredential(
   typeId: string,
   licenceNumber: string,
 ): Promise<WorkerCredential> {
-  const photos = new DiskPhotoStore(process.env.PHOTO_DIR ?? ".data/photos");
-  const photoRef = await photos.put(PLACEHOLDER_PNG, "image/png");
+  const photoRef = await e2ePhotoStore().put(PLACEHOLDER_PNG, "image/png");
   return repo.createWorkerCredential({
     id: `cred-e2e-${Date.now().toString(36)}`,
     workerId,

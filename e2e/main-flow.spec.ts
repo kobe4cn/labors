@@ -5957,7 +5957,7 @@ test.describe.serial("主链路", () => {
         .getByRole("link", { name: "Credential review" }),
     ).toHaveAttribute("aria-current", "page");
 
-    // 夹具造一条 pending 申请（真实仓库 + 同一 PHOTO_DIR 的证件照片）。
+    // 夹具造一条 pending 申请（真实仓库 + 同一个 S3 桩里的证件照片）。
     const licenceNumber = `E2E-EL-${Date.now().toString(36)}`;
     await submitE2eCredential("worker-1", "electrician", licenceNumber);
 

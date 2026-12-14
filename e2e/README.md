@@ -20,11 +20,13 @@ npm run e2e
 
 run.ts 依次完成：建临时 PostgreSQL 库 → 迁移 → seed → `npm run build` → 起
 `react-router-serve`（随机端口）→ 跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、
-DROP 临时库、删临时照片目录）。失败也要清理，且退出码非 0。
+DROP 临时库、关进程内 S3 桩）。失败也要清理，且退出码非 0。照片走真实的
+`S3PhotoStore`，存到 run.ts 在本进程起的 S3 桩（`scripts/s3-stub.ts`）里，
+CI 和沙箱不需要 docker / MinIO。
 
-- Ctrl-C / SIGTERM 中断后同样清理（停服务、DROP 临时库、删临时照片目录），清理
+- Ctrl-C / SIGTERM 中断后同样清理（停服务、DROP 临时库、关 S3 桩），清理
   完成才退出：SIGINT 退出码 130，SIGTERM 143。清理期间再收到一次信号会直接强退，
-  可能留下没清干净的临时库或目录，需要手工处理。
+  可能留下没清干净的临时库，需要手工处理。
 - 测试失败（playwright 退出码非 0，或编排中途出错）时，run.ts 会把服务端日志
   （`react-router-serve` 的输出）打印到 stderr，方便定位服务端的问题。
 

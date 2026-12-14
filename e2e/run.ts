@@ -1,6 +1,6 @@
 // e2e 编排（#194）：npm run e2e 一条命令完成——建临时 PostgreSQL 库 → 迁移
 // → seed → 生产构建 → 起 react-router-serve → 跑 e2e/ 下的 Playwright 场景
-// → 清理（停服务、DROP 临时库、删临时照片目录），失败也要清理且退出码
+// → 清理（停服务、DROP 临时库、关 S3 桩），失败也要清理且退出码
 // 不为 0。Ctrl-C / SIGTERM 中断后同样清理（第二次中断直接强退，可能留下
 // 残留）；测试失败时把服务端日志打印到 stderr 方便定位。用法详见
 // e2e/README.md；本地第一次跑之前先执行
@@ -13,14 +13,18 @@
 //
 // 全程不读本地 .env（验收标准 2）：本脚本不走 drizzle.config.ts（它会
 // loadEnvFile），传给 build 与服务进程的 APP_ORIGIN、S3_* 等变量逐个
-// 显式给值（S3 给空串，即本地磁盘照片存储；AWS_SMS_* 给假值，生产组装
-// 要求 4 个全配，#796）——下游模块只在变量为 undefined 时才回落读 .env，
-// 显式给值后一条都不会触发。
+// 显式给值（AWS_SMS_* 给假值，生产组装要求 4 个全配，#796）——下游模块
+// 只在变量为 undefined 时才回落读 .env，显式给值后一条都不会触发。
+//
+// 照片存储（#1356，#1302 的 E1）：本进程起一个进程内 S3 桩
+// （scripts/s3-stub.ts），构建、服务进程、测试进程的 S3_* 都指向它，生产
+// 组装走真实的 S3PhotoStore——CI 和沙箱不需要 docker / MinIO。测试进程
+// 预置的照片传到同一个桩、同一个 bucket，服务端的 /photos/:ref 才读得到。
+// PHOTO_DIR 不再给值（照片不落盘）：宿主机有 .env 时照片模块会为它读一次
+// .env，但 loadEnvFile 不覆盖已有的变量，S3_* 仍是桩的值。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client, Pool } from "pg";
@@ -32,6 +36,7 @@ import type { TierRule } from "../app/core/ports";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { createSignalHandler, once } from "../scripts/e2e-cleanup";
 import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
+import { s3Env, startS3Stub, type S3Stub } from "../scripts/s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -302,11 +307,11 @@ async function main(): Promise<number> {
     await admin.end();
   }
 
-  // 这三步也可能失败（连不上库、临时目录写不进、端口探测出错），失败时
-  // 同样要清理：DROP 刚建的临时库、删已经建好的照片目录。所以都放进
+  // 这几步也可能失败（连不上库、S3 桩起不来、端口探测出错），失败时同样
+  // 要清理：DROP 刚建的临时库、关掉已经起好的 S3 桩。所以都放进
   // try/finally，用 let + undefined 让 cleanup 判空。
   let pool: Pool | undefined;
-  let photoDir: string | undefined;
+  let s3Stub: S3Stub | undefined;
   let port: number | undefined;
   let server: ProdServer | undefined;
   let exitCode = 1;
@@ -314,7 +319,7 @@ async function main(): Promise<number> {
   // 清理只跑一次（once）：Ctrl-C 时 serve / playwright 子进程和本进程同
   // 一个进程组，runInherit 会返回非 0，main 的 finally 和信号处理器会同时
   // 开始清理。顺序：停服务 → 断开连接池 → 只在本次新建库时 DROP（复用库
-  // 不删）→ 删照片目录。信号处理器通过模块级 runCleanup 拿到它。
+  // 不删）→ 关 S3 桩。信号处理器通过模块级 runCleanup 拿到它。
   const cleanup = once(async () => {
     await server?.stop();
     // try 中段（迁移 seed 完成后）可能已经 end 过一次，再调会 reject，
@@ -356,15 +361,19 @@ async function main(): Promise<number> {
         await restore.end().catch(() => {});
       }
     }
-    if (photoDir) {
-      await rm(photoDir, { recursive: true, force: true }).catch(() => {});
+    // 放在最后：服务进程、测试进程都是桩的客户端，都停了再关。关失败只
+    // 记日志——桩随本进程退出，不能让它把已经跑完的结果改成失败退出。
+    if (s3Stub) {
+      await s3Stub.close().catch((error: unknown) => {
+        console.error(`关闭 S3 桩失败：${String(error)}`);
+      });
     }
   });
   runCleanup = cleanup;
 
   try {
     pool = new Pool({ connectionString: databaseUrl });
-    photoDir = await mkdtemp(join(tmpdir(), "labors-e2e-photos-"));
+    s3Stub = await startS3Stub();
     port = await freePort();
     // baseURL 必须是 localhost（Chromium 只对 localhost 放宽 Secure cookie），
     // APP_ORIGIN 构建时写进 allowedActionOrigins，所以先定端口再构建。
@@ -402,11 +411,7 @@ async function main(): Promise<number> {
     const build = await run("npm", ["run", "build"], {
       ...process.env,
       APP_ORIGIN: appOrigin,
-      S3_ENDPOINT: "",
-      S3_BUCKET: "",
-      S3_ACCESS_KEY_ID: "",
-      S3_SECRET_ACCESS_KEY: "",
-      S3_REGION: "",
+      ...s3Env(s3Stub),
     });
     if (!build.ok) {
       console.error(build.output);
@@ -422,12 +427,8 @@ async function main(): Promise<number> {
       APP_ORIGIN: appOrigin,
       SESSION_SECRET: sessionSecret,
       DATABASE_URL: databaseUrl,
-      PHOTO_DIR: photoDir,
-      S3_ENDPOINT: "",
-      S3_BUCKET: "",
-      S3_ACCESS_KEY_ID: "",
-      S3_SECRET_ACCESS_KEY: "",
-      S3_REGION: "",
+      // 照片走真实的 S3PhotoStore，指向本进程起的桩（与下面的测试进程同一份）。
+      ...s3Env(s3Stub),
       // AWS_SMS_* 给假值（#796）：生产要求 4 个全配，假凭据让启动时的配置
       // 校验通过（#901）、不需要真实 AWS。现在 Web 上唯一会发短信的路径是
       // 页面上发验证码（POST /login；pushNewJob 还没接到发布流程上）。真
@@ -458,9 +459,10 @@ async function main(): Promise<number> {
     });
     console.log(`生产服务就绪：${appOrigin}`);
 
-    // 测试进程要拿同一套 SESSION_SECRET / DATABASE_URL / PHOTO_DIR：
+    // 测试进程要拿同一套 SESSION_SECRET / DATABASE_URL / S3_*：
     // SESSION_SECRET 在 import app/auth/* 之前就必须就位，验证码哈希才与
-    // 服务端一致。
+    // 服务端一致；S3_* 让 support/db.ts 的照片存储和服务端指向同一个桩、
+    // 同一个 bucket。
     exitCode = await runInherit(
       "npx",
       ["playwright", "test", ...process.argv.slice(2)],
@@ -469,7 +471,7 @@ async function main(): Promise<number> {
         E2E_BASE_URL: appOrigin,
         SESSION_SECRET: sessionSecret,
         DATABASE_URL: databaseUrl,
-        PHOTO_DIR: photoDir,
+        ...s3Env(s3Stub),
       },
     );
     if (exitCode !== 0 && server) {
