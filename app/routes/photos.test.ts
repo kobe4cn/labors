@@ -719,51 +719,47 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
     return { beforeRef, evidenceRef, rejectionRef };
   }
 
-  it.each([
-    { viewerLabel: "普通 Member", userId: "org-m1" },
-    { viewerLabel: "管理员", userId: "org-admin" },
-  ])("$viewerLabel 读开工前照片：200", async ({ userId }) => {
-    await stubDiskEnv();
-    routes = await loadRoutes();
-    const orgId = await seedOrganization();
-    const { beforeRef } = await seedOrgAssignment(orgId);
-    const cookie = await routes.commitLogin(new Request("http://x/"), userId);
-
-    const response = await routes.loader(loadPhoto(beforeRef, cookie));
-
-    expect(response.status).toBe(200);
-  });
-
-  it.each([
-    { viewerLabel: "普通 Member", userId: "org-m1" },
-    { viewerLabel: "管理员", userId: "org-admin" },
-  ])("$viewerLabel 读完工凭证照片（.data 请求）：200", async ({ userId }) => {
-    await stubDiskEnv();
-    routes = await loadRoutes();
-    const orgId = await seedOrganization();
-    const { evidenceRef } = await seedOrgAssignment(orgId);
-    const cookie = await routes.commitLogin(new Request("http://x/"), userId);
-
-    const response = await routes.loader(
-      loadPhoto(evidenceRef, cookie, ".data"),
-    );
-
-    expect(response.status).toBe(200);
-  });
-
-  it.each([
-    { viewerLabel: "普通 Member", userId: "org-m1" },
-    { viewerLabel: "管理员", userId: "org-admin" },
-  ])(
-    "$viewerLabel 读打回照片：200（#238 的放行对 Member 同样成立）",
-    async ({ userId }) => {
+  // 放行矩阵（#411 顺手项，来自 #1182 / PR #1256 的验收）：3 类照片
+  //（开工前 / 完工凭证 / 打回）× 页面请求 / .data 请求 × 普通 Member /
+  // 管理员，共 12 个用例。此前开工前与打回只测了页面请求、完工只测了
+  // .data，其余组合没锁。
+  const orgPhotoViews = [
+    { photoLabel: "开工前", refKey: "beforeRef" },
+    { photoLabel: "完工凭证", refKey: "evidenceRef" },
+    { photoLabel: "打回", refKey: "rejectionRef" },
+  ] as const;
+  it.each(
+    orgPhotoViews.flatMap(({ photoLabel, refKey }) =>
+      [
+        { requestLabel: "页面请求", urlSuffix: "" },
+        { requestLabel: ".data 请求", urlSuffix: ".data" },
+      ].flatMap(({ requestLabel, urlSuffix }) =>
+        [
+          { viewerLabel: "普通 Member", userId: "org-m1" },
+          { viewerLabel: "管理员", userId: "org-admin" },
+        ].map(({ viewerLabel, userId }) => ({
+          photoLabel,
+          requestLabel,
+          viewerLabel,
+          refKey,
+          urlSuffix,
+          userId,
+        })),
+      ),
+    ),
+  )(
+    "$viewerLabel 读$photoLabel照片（$requestLabel）：200",
+    async ({ refKey, urlSuffix, userId }) => {
       await stubDiskEnv();
       routes = await loadRoutes();
       const orgId = await seedOrganization();
-      const { rejectionRef } = await seedOrgAssignment(orgId);
+      const refs = await seedOrgAssignment(orgId);
+      const ref = refs[refKey];
       const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
-      const response = await routes.loader(loadPhoto(rejectionRef, cookie));
+      const response = await routes.loader(
+        loadPhoto(ref, cookie, urlSuffix),
+      );
 
       expect(response.status).toBe(200);
     },
