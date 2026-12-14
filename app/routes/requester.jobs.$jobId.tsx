@@ -606,12 +606,17 @@ export async function action({ request, params }: Route.ActionArgs) {
       // Response，读 init.status，写法同 worker.assignments.
       // $assignmentId）。要放在重读 Job 之前：这两种情况 Job 仍是 open，
       // 落到下面的核对会原样抛出、冒到根 ErrorBoundary。
+      // 只在确实加价时映射：命令层的 403 还可能来自别处（如核对之后被
+      // 移出 Organization，requesterIdFor / paymentLimitFor 抛 403），
+      // 降价遇到时不能显示「没有加价的权限」，照旧往下走。
       const status = (error as { init?: ResponseInit } | null)?.init?.status;
-      if (status === 403) {
-        return priceErrorData("paymentNotAuthorized", priceValue, 403);
-      }
-      if (status === 400) {
-        return priceErrorData("paymentLimitExceeded", priceValue, 400);
+      if (parsed.cents > job.price) {
+        if (status === 403) {
+          return priceErrorData("paymentNotAuthorized", priceValue, 403);
+        }
+        if (status === 400) {
+          return priceErrorData("paymentLimitExceeded", priceValue, 400);
+        }
       }
       // 同 accept 的写法：Core 抛普通 Error，重读 Job 状态已不是 open →
       // 409 + 字典文案（不回显 Core 的英文 message）；仍 open → 原样抛。
