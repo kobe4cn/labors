@@ -512,7 +512,7 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
     const html = renderNewJob(true, "zh-CN", { review, outOfArea: true });
 
     expect(html).toContain("该地址不在可匹配范围内");
-    expect(html).toContain("Worker 可能看不到这一单");
+    expect(html).toContain("工人可能看不到这一单");
   });
 });
 

@@ -43,6 +43,9 @@ const DETAIL = {
   cargoWeightKg: null as number | null,
   // Priority Window 的开放时刻（#744）：loader 总会下发，可抢是 null。
   opensAt: null as string | null,
+  // 事先评估的唯一原因（#746）：loader 总会下发，无原因两个都是 null。
+  grabBlocker: null as GrabRejectedCode | null,
+  missing: null as string[] | null,
 };
 
 const DELIVERY = {
@@ -435,6 +438,84 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
     expect(html).not.toMatch(/<button[^>]*disabled/);
     expect(html).not.toContain("已被抢走");
+  });
+});
+
+// #746：loader 事先评估的唯一原因（grabBlocker）→ 抢单按钮禁用 +
+// 一条原因提示（无 form，提交入口撤掉）。多个原因时 loader 只下发
+// 优先级最高的一个（命令层 / marketplace 已测），这里断言页面只渲染
+// 那一条、不出现其余原因的文案。openPhase 除外——落回 #744 的
+// 「X 分钟后开放」禁用态，不用拒绝文案表达。
+describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746）", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("suspended（en）：按钮禁用、恰好一条暂停提示、无 form；不出现缺 Credential 的文案（只显示一个）", () => {
+    const html = renderDetail({ ...DETAIL, grabBlocker: "suspended" }, "en");
+
+    // 提示先断言存在且唯一，再比对内容（renderToStaticMarkup 把撇号
+    // 转义成 &#x27;，写法同上面 #898 的用例）。
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    expect(html).toContain(
+      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab jobs for a while.",
+    );
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+    // 只显示一个原因：suspended 在，credentialMissing 的引导语不在。
+    expect(html).not.toContain("You don&#x27;t have the credentials");
+    expect(html).not.toContain("Already grabbed");
+  });
+
+  it("credentialMissing（zh-CN）：alert 列缺少项名称 + 去申请链接，按钮禁用、无 form（#501 的事先评估版）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "credentialMissing",
+        missing: ["gasfitter"],
+        requiredCredentials: [
+          { id: "electrician", name: "持牌电工" },
+          { id: "gasfitter", name: "持牌燃气工" },
+        ],
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("你没有这张单要求的资质：");
+    // 提示恰一条；缺的名称切出 alert 区块比对（详情区的所需列表也列
+    // 持牌电工，整页搜会误中）。alert 区块里没有 <button（去申请是
+    // 链接），截到禁用的抢单按钮为止。
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<button"),
+    );
+    expect(alert).toContain("<li>持牌燃气工</li>");
+    expect(alert).not.toContain("持牌电工");
+    expect(html).toContain('href="/worker/credentials"');
+    expect(html).toContain("去申请资质");
+    // 与 action 409 的版本不同：按钮禁用、没有可提交的 form。
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+  });
+
+  it("openPhase（waiting）：落回「X 分钟后开放」的禁用态，不出现 Priority Window 的拒绝文案", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "openPhase",
+        opensAt: "2027-01-10T09:00:00.000Z",
+      },
+      "en",
+    );
+
+    expect(html.match(/Opens in 10 min/g)).toHaveLength(1);
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain('role="alert"');
+    expect(html).not.toContain("open to higher-tier workers");
   });
 });
 
