@@ -317,6 +317,20 @@ export class DisputeStateError extends Error {
 }
 
 /**
+ * Requester 当前不在 Bad-faith 标记状态，撤销不了（#438 拆 1/3）：从未
+ * 标记、已撤销过，含并发下同时撤销时输的那一次。不复用 DisputeStateError：
+ * 它的消息以 Assignment 为主体，撤销的对象是 Requester。消息里不带
+ * requesterId——id 形状不合法（控制字符、NUL）也归到这个错，不把它写进
+ * 可能进日志的消息；调用方自己知道传的是哪个 id。
+ */
+export class BadFaithFlagStateError extends Error {
+  constructor() {
+    super("requester is not currently flagged as bad faith");
+    this.name = "BadFaithFlagStateError";
+  }
+}
+
+/**
  * Assignment 不存在或该用户不是本单 Requester。两种情况故意用同一个
  * 错误：不向调用方暴露 id 是否存在（写法同 WarrantyClaimAccessError，
  * #803 审查）。
@@ -530,10 +544,6 @@ export interface DisputeStore {
    */
   lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]>;
   /**
-   * 读该 Requester 的全部 Bad-faith Flag 事件，按发生顺序升序（#438
-   * 拆 1/3）；id 形状不合法时返回空数组，不碰存储。
-   */
-  /**
    * 撤销该 Requester 的 Bad-faith 标记（#438 拆 1/3）：只有他当前处于
    * 标记状态（最后一条事件是 flag）时才追加一条 revoke 事件并返回 true。
    * 从未标记、已撤销过（含并发下同时撤销，恰好一次成功）时返回 false，
@@ -541,6 +551,10 @@ export interface DisputeStore {
    * 不碰存储。
    */
   revokeBadFaithFlag(revocation: BadFaithFlagRevocation): Promise<boolean>;
+  /**
+   * 读该 Requester 的全部 Bad-faith Flag 事件，按发生顺序升序（#438
+   * 拆 1/3）；id 形状不合法时返回空数组，不碰存储。
+   */
   badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]>;
 }
 
@@ -891,6 +905,30 @@ export interface Disputes {
     financeOperatorId: string,
     assignmentId: string,
   ): Promise<DisputeRecord>;
+  /**
+   * Operator 附理由撤销某 Requester 的 Bad-faith 标记（#438 拆 1/3，
+   * GLOSSARY「Bad-faith Flag」）：只有他当前处于标记状态（最后一条事件是
+   * flag）才追加一条 revoke 事件，操作人、理由、时刻（clock.now()）都记
+   * 在这条事件上；撤销不针对某一单（事件里 assignmentId 为 null），不动
+   * 裁决与账。
+   *
+   * reason 是外部输入，这里校验（parseBadFaithReason），不合法抛
+   * DisputeVerdictError。不在标记状态——从未标记、已撤销过（含并发下
+   * 同时撤销时输的那一次）——抛 BadFaithFlagStateError。被挡下时什么都
+   * 不写：校验先于存储。requesterId 形状不合法同样按冲突拒绝（没有这样
+   * 的 Requester，谈不上标记中），不交给存储。
+   */
+  revokeBadFaithFlag(
+    operatorId: string,
+    requesterId: string,
+    reason: unknown,
+  ): Promise<void>;
+  /**
+   * 该 Requester 的全部 Bad-faith Flag 事件，按发生顺序升序（#438 拆
+   * 1/3），id 形状不合法时返回空数组。只给 Operator 侧的页面与命令用：
+   * 事件里的理由不下发给 Worker（#439 只做中性提示）。
+   */
+  badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]>;
 }
 
 export function createDisputes(deps: DisputesDeps): Disputes {
@@ -1181,6 +1219,30 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         );
       }
       return next;
+    },
+
+    async revokeBadFaithFlag(operatorId, requesterId, reason) {
+      // 校验全部完成（纯函数）后才碰存储：被挡下时不留任何写入
+      const parsedReason = parseBadFaithReason(reason);
+      // 形状不合法的 id fail-closed（同 submitMoneyVerdict）：不交给存储
+      if (!isPlausibleId(requesterId)) {
+        throw new BadFaithFlagStateError();
+      }
+      // 「是否标记中」只看这个 Requester 的最后一条事件，由存储在锁内
+      // 判断（PG 是事务级 advisory lock）；并发的另一次撤销返回 false
+      const revoked = await store.revokeBadFaithFlag({
+        requesterId,
+        operatorId,
+        reason: parsedReason,
+        at: clock.now(),
+      });
+      if (!revoked) {
+        throw new BadFaithFlagStateError();
+      }
+    },
+
+    badFaithFlagEventsFor(requesterId) {
+      return store.badFaithFlagEventsFor(requesterId);
     },
   };
 }
