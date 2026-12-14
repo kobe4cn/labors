@@ -1226,6 +1226,160 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
     }
   });
 
+  it("放弃（Abandonment）后的送货单：Pickup Reference 和送达地址不再下发（页面与 .data 请求都不含特征串），Job 回 open", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, assignment } = await seedGrabbedAssignment({ delivery: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 对照：放弃前 Pickup Reference 与送达街道都在下发，证明下面的
+    // null 来自放弃的裁剪，而不是造数缺字段（串唯一，#1101）。
+    const before = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as DeliveryData;
+    expect(before.pickupReference).toBe("PM-48213");
+    expect(before.dropoff.street).toBe("128 Ponsonby Road");
+
+    // FakeClock 停在 2027-01-10T08:00Z，早于开工时间 01-11T20:00Z：
+    // 开工前放弃，Job 回 open（#629）。
+    await marketplace.abandon("worker-1", assignment.id);
+    // getJob 的在用记录口径跳过 abandonedAt 有值的记录（#892），裁剪
+    // 走「非本单 Worker」分支；Assignment 状态直接查 repo 断言，不从
+    // loader 返回值里读。
+    const abandoned = await workerRouteState.repo!.getAssignment(
+      assignment.id,
+    );
+    expect(abandoned).toMatchObject({ status: "withdrawn" });
+    expect(abandoned!.abandonedAt).toEqual(workerRouteState.clock!.now());
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${assignment.id}${suffix}`,
+          { headers: { Cookie: cookie } },
+        ),
+        params: { assignmentId: assignment.id },
+        context: {},
+      } as Route.LoaderArgs;
+      const result = (await loader(args)) as DeliveryData;
+
+      expect(result.isDelivery).toBe(true);
+      expect(result.pickupReference).toBeNull();
+      expect(result.dropoff).toEqual({
+        street: null,
+        suburb: null,
+        city: null,
+        postcode: null,
+      });
+      // 尺寸和重量是公开字段，放弃后仍可见（#12 决定 5）。
+      expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
+      expect(result.cargoWeightKg).toBe(180);
+      // restricted 字段整个响应里都不出现（提货单号与送达街道是隐私数据）。
+      expect(JSON.stringify(result)).not.toContain("PM-48213");
+      expect(JSON.stringify(result)).not.toContain("128 Ponsonby Road");
+    }
+  });
+
+  it("Grab 后被 Requester 取消的送货单：Pickup Reference 和送达地址不再下发（页面与 .data 请求都不含特征串），Job 转 cancelled", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, assignment } = await seedGrabbedAssignment({ delivery: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 对照：取消前 Pickup Reference 与送达街道都在下发（串唯一，#1101）。
+    const before = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as DeliveryData;
+    expect(before.pickupReference).toBe("PM-48213");
+    expect(before.dropoff.street).toBe("128 Ponsonby Road");
+
+    // grabbed 状态取消（#19）：Assignment 转 withdrawn、不写 abandonedAt
+    // （区别于放弃回 open），Job 转 cancelled、不回 open。
+    await marketplace.cancelJob("requester-1", job.id);
+    const withdrawn = await workerRouteState.repo!.getAssignment(
+      assignment.id,
+    );
+    expect(withdrawn).toMatchObject({ status: "withdrawn" });
+    expect(withdrawn!.abandonedAt).toBeUndefined();
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${assignment.id}${suffix}`,
+          { headers: { Cookie: cookie } },
+        ),
+        params: { assignmentId: assignment.id },
+        context: {},
+      } as Route.LoaderArgs;
+      const result = (await loader(args)) as DeliveryData;
+
+      expect(result.isDelivery).toBe(true);
+      expect(result.pickupReference).toBeNull();
+      expect(result.dropoff).toEqual({
+        street: null,
+        suburb: null,
+        city: null,
+        postcode: null,
+      });
+      // 尺寸和重量是公开字段，取消后仍可见（#12 决定 5）。
+      expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
+      expect(result.cargoWeightKg).toBe(180);
+      // restricted 字段整个响应里都不出现（提货单号与送达街道是隐私数据）。
+      expect(JSON.stringify(result)).not.toContain("PM-48213");
+      expect(JSON.stringify(result)).not.toContain("128 Ponsonby Road");
+    }
+  });
+
+  it("Dispute 裁决已提交、财务还没确认的送货单：Pickup Reference 和送达地址仍下发（页面与 .data），送达地址完整", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace, {
+      delivery: true,
+    });
+    // 结案 = 资金类裁决经财务确认（resolvedAt 已设，确认即结案）：只
+    // 提交裁决、不调 confirmVerdict，地址照常下发。这是上面结案用例的
+    // 反向对照：裁剪过度（提交即裁）时这里变红。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+      kind: "payWorker",
+    });
+    expect((await disputes.get(disputed.id))?.resolvedAt).toBeUndefined();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${disputed.id}${suffix}`,
+          { headers: { Cookie: cookie } },
+        ),
+        params: { assignmentId: disputed.id },
+        context: {},
+      } as Route.LoaderArgs;
+      const result = (await loader(args)) as DeliveryData & { status: string };
+
+      // Assignment 状态仍停在 disputed（提交裁决不转移状态），裁剪以
+      // Dispute 记录的 resolvedAt 为准（#426）。
+      expect(result.status).toBe("disputed");
+      expect(result.isDelivery).toBe(true);
+      expect(result.pickupReference).toBe("PM-48213");
+      expect(result.dropoff).toEqual({
+        street: "128 Ponsonby Road",
+        suburb: "Ponsonby",
+        city: "Auckland",
+        postcode: "1011",
+      });
+      expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
+      expect(result.cargoWeightKg).toBe(180);
+      // 提货单号恰好出现一次：重复下发 / 泄露到别的键都能测出来（#1101）。
+      expect(JSON.stringify(result).match(/PM-48213/g)?.length).toBe(1);
+    }
+  });
+
   it("非送货单：isDelivery 为 false，送货字段全空、响应不含送货特征串", async () => {
     const { loader, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
