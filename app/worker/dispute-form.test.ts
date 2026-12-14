@@ -3,9 +3,11 @@
 // 非冲突错误原样重抛（用户看到 500），所以它的每条校验都要在表单层先
 // 挡住（空 / 超长 / 控制字符说明、超 5 张 / 单张超 10 MB / 字符串条目
 // 照片）。写法照 app/requester/reject-form.test.ts：每个校验一个
-// describe、每个类别一个 it.each。Dispute 说明与打回理由同一档单行
-// 文本：控制字符（含 TAB/LF/CR）全拒（parseStrictText），反斜杠、
-// `//` 开头、全角近形字符与中文是正常正文、照原文放行（#657 decided）。
+// describe、每个类别一个 it.each。Dispute 说明可以分行写（#1328 /
+// #1374）：LF、CRLF、单独的 CR 放行并统一存成 LF，TAB 与其余控制字符
+// 照旧拒（parseFreeText 另挡 TAB）；反斜杠、`//` 开头、全角近形字符与
+// 中文是正常正文、照原文放行（#657 decided）。表单与 Core
+//（validateDisputeStatement）的规则必须一致。
 import { describe, expect, it } from "vitest";
 
 import { MAX_DISPUTE_PHOTOS } from "../core/dispute";
@@ -52,12 +54,25 @@ async function parseErrors(fd: FormData): Promise<FieldErrors> {
 }
 
 describe("parseDisputeForm × 恶意输入用例集（说明）", () => {
-  it.each(controlChars)(
+  // #1374：说明允许换行，controlChars 里含 LF / CR 的几条不再是「拒绝」
+  // 的用例（换行按新规则在下面「说明可以分行」里断言）。按 value 过滤，
+  // 并锁住过滤后仍有用例——全被滤掉时 it.each 会空过。
+  const rejectedControlChars = controlChars.filter(
+    ({ value }) => !/[\r\n]/.test(value),
+  );
+  it("controlChars 过滤掉含换行的用例后仍非空（否则下面的 it.each 空过）", () => {
+    expect(rejectedControlChars.length).toBeGreaterThan(0);
+    // 被滤掉的只是 LF / CR 那几条：TAB、NUL、VT、FF、DEL 都还在。
+    expect(rejectedControlChars.map(({ value }) => value)).toContain("\u0000");
+    expect(rejectedControlChars.map(({ value }) => value)).toContain("\t");
+    expect(controlChars.length - rejectedControlChars.length).toBeGreaterThan(0);
+  });
+  it.each(rejectedControlChars)(
     "$label：400 disputeStatement invalidCharacters，不冒 Core 的普通 Error",
     async ({ value }) => {
       // 控制字符夹在正常文本中间（单独的空串另由 emptyAndLong 覆盖）。
       const fieldErrors = await parseErrors(disputeForm(`a${value}b`));
-      expect(fieldErrors.disputeStatement).toBe("invalidCharacters");
+      expect(fieldErrors).toEqual({ disputeStatement: "invalidCharacters" });
     },
   );
 
@@ -99,6 +114,82 @@ describe("parseDisputeForm × 恶意输入用例集（说明）", () => {
       (parsed as { ok: true; value: { statement: { text: string } } }).value
         .statement.text,
     ).toBe(value);
+  });
+});
+
+describe("parseDisputeForm：说明可以分行（#1374，#1328 拆 1/2）", () => {
+  const okStatement = (text: string) => ({
+    ok: true,
+    value: { statement: { text, lang: "en" }, photos: [] },
+  });
+
+  it.each([
+    { label: "中间一个 LF", value: "a\nb", expected: "a\nb" },
+    {
+      label: "空行分段",
+      value: "First point.\n\nSecond point.",
+      expected: "First point.\n\nSecond point.",
+    },
+    { label: "CRLF", value: "a\r\nb", expected: "a\nb" },
+    { label: "单独的 CR", value: "a\rb", expected: "a\nb" },
+    {
+      label: "CRLF 与 CR 混在多行里",
+      value: "a\r\nb\rc\r\n",
+      expected: "a\nb\nc",
+    },
+    {
+      label: "首尾的空白和换行",
+      value: " \r\nline one\nline two\r\n ",
+      expected: "line one\nline two",
+    },
+  ])("$label：放行，换行统一存成 LF（首尾空白照旧 trim）", async ({
+    value,
+    expected,
+  }) => {
+    const parsed = await parseDisputeForm(disputeForm(value), "en");
+    expect(parsed).toEqual(okStatement(expected));
+  });
+
+  it(`浏览器提交的 ${MAX_CLAIM_DESCRIPTION_LENGTH + 1} 个码元（${
+    MAX_CLAIM_DESCRIPTION_LENGTH - 2
+  } 字 + CRLF + 1 字）：归一后正好 ${MAX_CLAIM_DESCRIPTION_LENGTH}，不算超长`, async () => {
+    const head = "x".repeat(MAX_CLAIM_DESCRIPTION_LENGTH - 2);
+    const parsed = await parseDisputeForm(
+      disputeForm(`${head}\r\ny`),
+      "en",
+    );
+    expect(parsed).toEqual(okStatement(`${head}\ny`));
+  });
+
+  it(`归一后超过 ${MAX_CLAIM_DESCRIPTION_LENGTH} 字：400 disputeStatement tooLong（上限没放宽）`, async () => {
+    // 499 字 + CRLF + 1 字：原始 502 个码元，归一后 501 个。
+    const fieldErrors = await parseErrors(
+      disputeForm(`${"x".repeat(499)}\r\nx`),
+    );
+    expect(fieldErrors).toEqual({ disputeStatement: "tooLong" });
+  });
+
+  it.each([
+    { label: "NUL 夹在文本里 a<NUL>b", value: "a\u0000b" },
+    { label: "NUL 夹在两行之间 a<NUL>b\nc", value: "a\u0000b\nc" },
+    { label: "TAB 夹在文本里 a<TAB>b", value: "a\tb" },
+    { label: "行首缩进的 TAB \tline", value: "\tline" },
+    { label: "TAB 夹在两行之间 a\n<TAB>b", value: "a\n\tb" },
+  ])("$label：仍拒绝，400 disputeStatement invalidCharacters", async ({ value }) => {
+    const fieldErrors = await parseErrors(disputeForm(value));
+    expect(fieldErrors).toEqual({ disputeStatement: "invalidCharacters" });
+  });
+
+  it.each([
+    { label: "只有 LF", value: "\n" },
+    { label: "只有两个 LF", value: "\n\n" },
+    { label: "只有 CRLF", value: "\r\n" },
+    { label: "只有 CR", value: "\r" },
+    { label: "空白夹着 CRLF", value: " \r\n " },
+    { label: "几行都只有空格和 TAB", value: " \n \n\t\n " },
+  ])("$label：只有空白和换行，400 disputeStatement required", async ({ value }) => {
+    const fieldErrors = await parseErrors(disputeForm(value));
+    expect(fieldErrors).toEqual({ disputeStatement: "required" });
   });
 });
 

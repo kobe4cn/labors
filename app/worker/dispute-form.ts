@@ -10,7 +10,7 @@
 import { MAX_DISPUTE_PHOTOS } from "../core/dispute";
 import { MAX_CLAIM_DESCRIPTION_LENGTH } from "../core/warranty-claim";
 import type { LocalizedText } from "../core/ports";
-import { parseStrictText } from "../form-text";
+import { parseFreeText, type TextErrorCode } from "../form-text";
 import type { Lang } from "../i18n";
 import { collectPhotos, photoBytes, type UploadedPhoto } from "./evidence-form";
 
@@ -22,10 +22,35 @@ export interface DisputeFieldErrors {
 }
 
 /**
+ * Dispute 说明的文本判定，与 Core 的 validateDisputeStatement 同一套
+ * 规则（#1328 / #1374：说明可以分行写）：
+ * 1. CRLF 和单独的 CR 先归一成 LF。浏览器提交 textarea 时换行一律是
+ *    CRLF，而长度按 UTF-16 码元计：不归一的话正好 500 个码元的说明会
+ *    多出换行的个数，被判超长。入库值就是这个归一后的文本。
+ * 2. parseFreeText：换行保留（LF 不再算控制字符），首尾空白 trim 掉。
+ * 3. parseFreeText 连 TAB 一起放行，但 Dispute 说明只放开换行：TAB
+ *    照旧拒（#1328 decided）。不在这里挡，它会穿过表单层、在 Core 抛
+ *    普通 Error（用户看到 500）。
+ */
+function parseDisputeStatementText(
+  raw: FormDataEntryValue | null,
+): { text: string } | { error: TextErrorCode } {
+  const statement =
+    typeof raw === "string" ? raw.replace(/\r\n?/g, "\n") : "";
+  const parsed = parseFreeText(statement, MAX_CLAIM_DESCRIPTION_LENGTH);
+  if ("error" in parsed) {
+    return parsed;
+  }
+  // 按 trim 前的文本判：首尾的 TAB 会被 parseFreeText trim 掉，不能就此
+  // 放过去。parseFreeText 已通过，说明不是空白，含 TAB 就是唯一的错。
+  return statement.includes("\t") ? { error: "invalidCharacters" } : parsed;
+}
+
+/**
  * intent=raiseDispute 的表单 → Commands.raiseDispute 的输入。说明是
  * File（篡改）或缺失时按空说明处理 → required，与打回理由、完工说明
- * 同一约定。说明是单行文本：Core（validateClaimDescription）拒绝全部
- * C0 控制字符（含 TAB/LF/CR），用 parseStrictText 而不是 parseFreeText。
+ * 同一约定。说明的文本规则见 parseDisputeStatementText（可以分行写，
+ * TAB 照旧拒）。
  */
 export async function parseDisputeForm(
   fd: FormData,
@@ -39,11 +64,7 @@ export async function parseDisputeForm(
 > {
   const fieldErrors: DisputeFieldErrors = {};
   const photos = collectPhotos(fd, "photos", MAX_DISPUTE_PHOTOS);
-  const statementRaw = fd.get("statement");
-  const statementParsed = parseStrictText(
-    typeof statementRaw === "string" ? statementRaw : "",
-    MAX_CLAIM_DESCRIPTION_LENGTH,
-  );
+  const statementParsed = parseDisputeStatementText(fd.get("statement"));
   if ("error" in statementParsed) {
     fieldErrors.disputeStatement = statementParsed.error;
   }

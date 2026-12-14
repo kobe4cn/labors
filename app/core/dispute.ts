@@ -4,7 +4,7 @@ import { workerPayableOnAcceptance } from "./payable";
 import { isPlausibleId } from "./ids";
 import { preconditionOf } from "./marketplace/shared";
 import { isPhotoUpload } from "./photo-limits";
-import { validateClaimDescription } from "./warranty-claim";
+import { MAX_CLAIM_DESCRIPTION_LENGTH } from "./warranty-claim";
 import { putPhoto, type PhotoUpload } from "./marketplace/context";
 import type {
   Assignment,
@@ -258,9 +258,70 @@ export class DisputeAccessError extends Error {
 export const MAX_DISPUTE_PHOTOS = 5;
 
 /**
+ * Dispute 说明里照旧拒绝的控制字符：TAB 与其余 C0（NUL、VT、FF 等）、
+ * DEL。只放行 LF（\n）——换行是说明的正常写法（#1328 用户已决定）。
+ * 表单层（app/worker/dispute-form.ts）的判定必须与这里一致。
+ */
+const DISPUTE_STATEMENT_CONTROL_CHARS = /[\u0000-\u0009\u000b-\u001f\u007f]/;
+
+/**
+ * 校验 Worker 发起 Dispute 时写的说明（外部输入，#657；换行规则见
+ * #1328 / #1374）：LocalizedText，结构与 validateClaimDescription 相同
+ *（text 非空、不超过 MAX_CLAIM_DESCRIPTION_LENGTH、无控制字符与孤立
+ * 代理项，lang 是不含控制字符的非空字符串），但说明可以分行写。与
+ * Warranty Claim 描述的规则只有两处不同，两边不要合并成一个函数：
+ * - 先把 CRLF 和单独的 CR 归一成 LF、再判长度（写法同 validateChatBody）。
+ *   浏览器提交 textarea 时换行一律是 CRLF，不归一的话每个换行多占一个
+ *   码元，正好 500 字的说明会被判超长；归一后的值就是入库值。
+ * - 控制字符只拒 TAB 与其余 C0、DEL，LF 放行；只有空白和换行按空处理。
+ * 失败抛普通 Error（与 validateClaimDescription 一致），调用方在抛错前
+ * 不得产生任何副作用（不上传照片、不推进 Assignment、不写记录）。
+ */
+export function validateDisputeStatement(input: unknown): LocalizedText {
+  if (typeof input !== "object" || input === null) {
+    throw new Error("dispute statement must be an object");
+  }
+  const { text: raw, lang } = input as { text?: unknown; lang?: unknown };
+  if (typeof raw !== "string") {
+    throw new Error("dispute statement text must be a string");
+  }
+  const text = raw.replace(/\r\n?/g, "\n");
+  if (text.length === 0 || text.trim().length === 0) {
+    throw new Error("dispute statement must not be empty or blank");
+  }
+  if (text.length > MAX_CLAIM_DESCRIPTION_LENGTH) {
+    throw new Error(
+      `dispute statement must not exceed ${MAX_CLAIM_DESCRIPTION_LENGTH} characters`,
+    );
+  }
+  // NUL 必须挡掉：PostgreSQL 的 text 和 jsonb 都不接受 NUL。
+  if (DISPUTE_STATEMENT_CONTROL_CHARS.test(text)) {
+    throw new Error("dispute statement must not contain control characters");
+  }
+  // 孤立代理项不是合法字符：JSON 序列化会产出非法 UTF-8，pg 会拒。
+  // for...of 按码点迭代，配对的代理项得到完整码点，不会误伤 emoji。
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if (code !== undefined && code >= 0xd800 && code <= 0xdfff) {
+      throw new Error("dispute statement must not contain lone surrogates");
+    }
+  }
+  if (
+    typeof lang !== "string" ||
+    lang.length === 0 ||
+    /[\u0000-\u001f\u007f]/.test(lang)
+  ) {
+    throw new Error(
+      "dispute statement lang must be a non-empty string without control characters",
+    );
+  }
+  return { text, lang };
+}
+
+/**
  * 校验 Worker 发起 Dispute 的输入（外部输入，#657）：`{ statement, photos? }`。
- * `statement` 复用 Warranty Claim 描述的规则（validateClaimDescription：
- * #427 decided）；`photos` 缺省为 []，必须是数组、不超过
+ * `statement` 走 validateDisputeStatement（可以分行写，#1328；长度上限与
+ * Warranty Claim 描述同一档）；`photos` 缺省为 []，必须是数组、不超过
  * MAX_DISPUTE_PHOTOS 张，且每个元素在任何 put 之前先检查形状（对齐
  * PhotoUpload：Uint8Array、string，或 data 是 Uint8Array 的对象——元素
  * 形状不对会让 photos.put 中途失败，前几张已上传、留下没有记录引用的
@@ -279,7 +340,7 @@ export function validateDisputeRaiseInput(input: unknown): {
     statement?: unknown;
     photos?: unknown;
   };
-  const parsedStatement = validateClaimDescription(statement);
+  const parsedStatement = validateDisputeStatement(statement);
   return { statement: parsedStatement, photos: parseDisputePhotos(photos) };
 }
 
