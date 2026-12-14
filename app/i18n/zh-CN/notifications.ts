@@ -12,6 +12,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.jobGrabbed": "你的工单 {title} 已被抢单。",
   "notifications.event.newJobAvailable": "新工单 {title} 可以抢单。",
   "notifications.event.evidenceSubmitted": "工单 {title} 已提交完工凭证。",
+  // 打回（#1117）：Rework 译「返工」，Dispute 保留英文、Operator 译
+  // 「运营」（#990、#1115 译名表）。
+  "notifications.event.evidenceRejected":
+    "工单 {title} 的完工凭证已打回，请返工后再提交。",
+  "notifications.event.evidenceRejectedDisputed":
+    "工单 {title} 的完工凭证已打回并转为 Dispute，由运营裁决。",
   "notifications.event.jobPaymentFailed": "工单 {title} 支付失败。",
   "notifications.event.jobPaymentSucceeded": "工单 {title} 支付已成功。",
   "notifications.event.jobAccepted": "工单 {title} 已验收。",

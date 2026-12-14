@@ -81,6 +81,25 @@ export function notifierContract(
       ]);
     });
 
+    it("evidenceRejected 带多余字段：只留 jobId、assignmentId、disputed（#1175）", async () => {
+      // 打回原因、电话、地址不进通知（#27 的红线）：Worker 要看原因就
+      // 点进 Assignment 详情。
+      const event = {
+        kind: "evidenceRejected",
+        jobId: "job-9",
+        assignmentId: "a-9",
+        disputed: true,
+        reason: "Edges are uneven",
+        phone: "0210000002",
+        street: "12 Kelvin Grove",
+      } as NotificationEvent;
+      await notifier.publish("u1", event);
+
+      expect((await notifier.listFor("u1", { limit: 50 })).map((n) => n.event)).toEqual([
+        { kind: "evidenceRejected", jobId: "job-9", assignmentId: "a-9", disputed: true },
+      ]);
+    });
+
     it("Notification 带 id、userId、event、createdAt，未读时 readAt 为 null", async () => {
       await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
 
