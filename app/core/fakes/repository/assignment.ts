@@ -84,6 +84,14 @@ function copyAssignment(assignment: Assignment): Assignment {
         ? undefined
         : {
             photoRefs: [...assignment.evidence.photoRefs],
+            // 拍摄时间逐项拷 Date（#412），没有时不放键
+            ...(assignment.evidence.photoCapturedAt === undefined
+              ? {}
+              : {
+                  photoCapturedAt: assignment.evidence.photoCapturedAt.map(
+                    (at) => new Date(at.getTime()),
+                  ),
+                }),
             note: { ...assignment.evidence.note },
             submittedAt: new Date(assignment.evidence.submittedAt),
             ...(assignment.evidence.location === undefined

@@ -113,12 +113,14 @@ export function isGrabRejectedError(error: unknown): error is GrabRejectedError 
  * EvidenceRejectedError("capturedAtMissing")，越界（或值无效）抛
  * EvidenceRejectedError("capturedOutOfWindow")：逐张核对、遇到第一张
  * 不合格就抛，整单只报一个错误码。核对在定位校验和上传之前：被拒时
- * 不留任何写入。
+ * 不留任何写入。全部通过时按下标返回每张的拍摄时间（#412），调用方
+ * 不必再对 capturedAt 做类型断言。
  */
 function rejectInvalidCapture(
   photos: PhotoUpload[],
   window: { grabbedAt: Date; now: Date },
-): void {
+): Date[] {
+  const capturedAt: Date[] = [];
   for (const photo of photos) {
     const raw =
       typeof photo === "object" && photo !== null && !(photo instanceof Uint8Array)
@@ -128,10 +130,14 @@ function rejectInvalidCapture(
     if (verdict === "missing") {
       throw new EvidenceRejectedError("capturedAtMissing");
     }
-    if (verdict === "outOfWindow") {
+    // checkCapturedAt 只对有效 Date 放行；这里再收窄一次换掉类型断言，
+    // 万一两边规则走偏也按越界拒绝（fail-closed）
+    if (verdict === "outOfWindow" || !(raw instanceof Date)) {
       throw new EvidenceRejectedError("capturedOutOfWindow");
     }
+    capturedAt.push(new Date(raw.getTime()));
   }
+  return capturedAt;
 }
 
 /** Grab 与 Assignment 履约相关命令（#466）。 */
@@ -789,8 +795,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       }
       // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入。
       // Rework 重交可能离 Grab 已好几天，期间只看 grabbedAt 下界，不用
-      // Job 的 Time Window。
-      rejectInvalidCapture(input.photos, {
+      // Job 的 Time Window。核对过的拍摄时间按下标收好（#412），随 ref
+      // 一起写进 evidence。
+      const photoCapturedAt = rejectInvalidCapture(input.photos, {
         grabbedAt: current.grabbedAt,
         now,
       });
@@ -817,6 +824,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           status: "evidenceSubmitted",
           evidence: {
             photoRefs,
+            photoCapturedAt,
             note: input.note,
             submittedAt: now,
             ...(location === undefined ? {} : { location }),
