@@ -30,6 +30,28 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-8");
   });
 
+  it("paymentVerificationRequired → 该 Organization 的付款方式页（#1449）", () => {
+    const event: NotificationEvent = {
+      kind: "paymentVerificationRequired",
+      jobId: "j-9",
+      orgId: "org-9",
+    };
+    expect(notificationHref("requester", event)).toBe(
+      "/requester/organizations/org-9/payment-method",
+    );
+  });
+
+  it("paymentVerificationRequired：orgId 编码进单个路径段，带 / ? # 也拼不出别的站内路径（#1449 验收补测）", () => {
+    const event: NotificationEvent = {
+      kind: "paymentVerificationRequired",
+      jobId: "j-9",
+      orgId: "../../admin?x=1#y",
+    };
+    expect(notificationHref("requester", event)).toBe(
+      "/requester/organizations/..%2F..%2Fadmin%3Fx%3D1%23y/payment-method",
+    );
+  });
+
   it("evidenceSubmitted → /requester/jobs/:jobId", () => {
     const event: NotificationEvent = {
       kind: "evidenceSubmitted",
@@ -112,6 +134,15 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBeNull();
   });
 
+  it("paymentVerificationRequired：Worker → null（付款方式页只对管理员开放，#1449）", () => {
+    const event: NotificationEvent = {
+      kind: "paymentVerificationRequired",
+      jobId: "j-7",
+      orgId: "org-7",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
   it("evidenceRejected → /worker/assignments/:assignmentId（#1175）", () => {
     const event: NotificationEvent = {
       kind: "evidenceRejected",
@@ -160,6 +191,16 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "jobPaymentSucceeded", jobId: "j" }),
     ).toBe("notifications.event.jobPaymentSucceeded");
+  });
+
+  it("paymentVerificationRequired（#1449）", () => {
+    expect(
+      notificationTextKey({
+        kind: "paymentVerificationRequired",
+        jobId: "j",
+        orgId: "org",
+      }),
+    ).toBe("notifications.event.paymentVerificationRequired");
   });
 
   it("evidenceSubmitted", () => {

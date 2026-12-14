@@ -981,6 +981,110 @@ describe("/requester/notifications action：标记已读并跳转", () => {
   });
 });
 
+describe("paymentVerificationRequired（#1449）：文案插 Job 标题，点击跳付款方式页并标记已读", () => {
+  const ORG_ID = "org-pv";
+
+  /**
+   * 两种语言各一条：完整固定文案（Job 标题是 seedOpenJob 的
+   * "Garden tidy-up"）与票面要求的三层意思——付款需要验证、到付款方式页
+   * 重新绑定、提示重新发布。
+   */
+  const COPY = [
+    {
+      lang: "en",
+      userId: "requester-1",
+      phone: "+64210000001",
+      text: 'Payment for job "Garden tidy-up" needs verification and the job was not published. Re-add your card under Payment method, then republish the job.',
+      mentions: [
+        /needs verification/,
+        /Re-add your card under Payment method/,
+        /republish the job/,
+      ],
+    },
+    {
+      lang: "zh-CN",
+      userId: "requester-zh",
+      phone: "+64219900001",
+      text: "工单「Garden tidy-up」付款需要验证，未能发布。请到「付款方式」重新绑定，完成后重新发布工单。",
+      mentions: [/付款需要验证/, /「付款方式」重新绑定/, /重新发布/],
+    },
+  ] as const;
+
+  it.each(COPY)(
+    "$lang：通知条目显示完整文案（插 Job 标题），点击 302 到该 Organization 的付款方式页并标记已读",
+    async ({ lang, userId, phone, text, mentions }) => {
+      const { loader, action, commitLogin, notifier, Page } =
+        await loadNotifications();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      if (userId !== "requester-1") {
+        await workerRouteState.repo!.createUser({
+          id: userId,
+          phone,
+          role: "requester",
+          lang,
+        });
+      }
+      // 真实 Job（标题 "Garden tidy-up"）：文案插标题而不是 jobId。
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const mine = await publish(notifier, userId, {
+        kind: "paymentVerificationRequired",
+        jobId: job.id,
+        orgId: ORG_ID,
+      });
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      type LoaderPage = {
+        lang: string;
+        rows: Array<{ id: string; text: string; read: boolean; createdAt: string }>;
+        unread: number;
+      };
+      const data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderPage;
+      expect(data.lang).toBe(lang);
+      expect(data.unread).toBe(1);
+      expect(data.rows).toHaveLength(1);
+      expect(data.rows[0]).toMatchObject({ id: mine, text, read: false });
+
+      // 按元素：整页恰好一条通知，它的文案就是上面这句（三层意思都在）；
+      // 文案里是 Job 标题，不出现 jobId、orgId（orgId 只进跳转地址）。
+      const html = renderNotificationsPage(Page, {
+        ...data,
+        olderHref: null,
+        before: null,
+      });
+      expect(html.match(/<li\b/g)).toHaveLength(1);
+      const shown = notificationTexts(html);
+      expect(shown).toHaveLength(1);
+      expect(shown[0]).toBe(text);
+      for (const part of mentions) {
+        expect(shown[0]).toMatch(part);
+      }
+      expect(shown[0]).not.toContain(job.id);
+      expect(shown[0]).not.toContain(ORG_ID);
+
+      // 点击：标记已读，302 到该 Organization 的付款方式页。
+      const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+      expect(result.status).toBe(302);
+      expect(result.headers.get("Location")).toBe(
+        `/requester/organizations/${ORG_ID}/payment-method`,
+      );
+      expect(await notifier.unreadCount(userId)).toBe(0);
+
+      // 再看通知页：这条已是已读（条目不带 data-unread），文案不变。
+      const after = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderPage;
+      expect(after.unread).toBe(0);
+      expect(after.rows).toHaveLength(1);
+      expect(after.rows[0]).toMatchObject({ id: mine, text, read: true });
+      const afterHtml = renderNotificationsPage(Page, {
+        ...after,
+        olderHref: null,
+        before: null,
+      });
+      expect(afterHtml.match(/<li\b/g)).toHaveLength(1);
+      expect(afterHtml.match(/data-unread/g)).toBeNull();
+    },
+  );
+});
+
 describe("/requester/notifications action：翻页中点通知回本页保留 before（#994）", () => {
   it("chatMessage 查不到 Assignment：表单带 before 时 302 严格回 ?before=<值>", async () => {
     const { action, commitLogin, notifier } = await loadNotifications();
@@ -1118,32 +1222,48 @@ describe("/requester/notifications action：翻页中点通知回本页保留 be
   });
 });
 
-describe("/requester/notifications 页面组件", () => {
-  function renderNotificationsPage(
-    Page: ComponentType,
-    hydration: {
-      lang: string;
-      rows: Array<{ id: string; text: string; read: boolean; createdAt: string }>;
-      unread: number;
-      olderHref: string | null;
-      before: string | null;
+/** 用 loader 的返回值（或同形的夹具）把通知页组件渲染成 HTML。 */
+function renderNotificationsPage(
+  Page: ComponentType,
+  hydration: {
+    lang: string;
+    rows: Array<{ id: string; text: string; read: boolean; createdAt: string }>;
+    unread: number;
+    olderHref: string | null;
+    before: string | null;
+  },
+): string {
+  const Stub = createRoutesStub([
+    {
+      id: "page",
+      path: "/requester/notifications",
+      Component: Page,
     },
-  ): string {
-    const Stub = createRoutesStub([
-      {
-        id: "page",
-        path: "/requester/notifications",
-        Component: Page,
-      },
-    ]);
-    return renderToStaticMarkup(
-      createElement(Stub, {
-        initialEntries: ["/requester/notifications"],
-        hydrationData: { loaderData: { page: hydration } },
-      }),
-    );
-  }
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: ["/requester/notifications"],
+      hydrationData: { loaderData: { page: hydration } },
+    }),
+  );
+}
 
+/**
+ * 页面上每条通知各自的文案（NotificationList 把文案放在每个 <li> 里的
+ * <span class="min-w-0">），按元素取出：断言文案落在通知条目上，不在
+ * 整段 HTML 里搜字（#1101）。引号与 & 在 HTML 里被转义，这里还原成
+ * 字典里的原文。条目找不到时是空串，让比对定义失败而不是空过。
+ */
+function notificationTexts(html: string): string[] {
+  return [...html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)].map((m) =>
+    (m[1].match(/<span class="min-w-0">([^<]*)<\/span>/)?.[1] ?? "")
+      .replaceAll("&quot;", '"')
+      .replaceAll("&#x27;", "'")
+      .replaceAll("&amp;", "&"),
+  );
+}
+
+describe("/requester/notifications 页面组件", () => {
   it("每条通知是 POST 表单：未读带 data-unread，已读不带；页头有未读数", async () => {
     const { Page } = await loadNotifications();
     const html = renderNotificationsPage(Page, {
