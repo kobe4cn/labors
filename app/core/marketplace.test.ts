@@ -359,19 +359,22 @@ describe("publishJob", () => {
     });
     const spy = vi.spyOn(payments, "createPaymentIntent");
 
+    // 用带 Service Fee 的 Category（plumbing 预置 5% + $0.30），
+    // 价格和总额不相等，金额断言才能区分「只扣价格」和「价格 + Fee」
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
+      categoryId: "plumbing",
       customer: savedMethod,
     });
     // mockRestore 会清调用记录，先取值再恢复
     const gatewayInput = spy.mock.calls[0]?.[0];
     spy.mockRestore();
 
-    // 网关收到的 customer 原样传过去（金额仍 = 价格 + Service Fee，
-    // 测试 Category 零费率 → 总额 = 价格）
+    // 网关收到的 customer 原样传过去，金额 = 价格 + Service Fee：
+    // 10000 + 10000 × 5% + 30 = 10530
     expect(gatewayInput).toMatchObject({
       jobId: job.id,
-      amount: 10_000,
+      amount: 10_530,
       customer: savedMethod,
     });
     // Fake 离线意图默认 processing：不在发布请求里结算，等 webhook 推进
