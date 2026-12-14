@@ -21,7 +21,7 @@ import {
   variationServiceFee,
 } from "../variation";
 import { VariationRejectedError } from "../variation-rejected";
-import type { MarketplaceContext } from "./context";
+import { type MarketplaceContext, putPhoto, type PhotoUpload } from "./context";
 import {
   completeAcceptance,
   preconditionOf,
@@ -35,11 +35,13 @@ export interface AcceptanceCommands {
   /**
    * 该 Job 的 Requester 打回完工（#102）：evidenceSubmitted → rejected，
    * 第二次打回 → disputed。理由必填、照片至少一张；不碰账本。
+   * 照片是 PhotoUpload（#1402）：对象形式带客户端 File.type 的
+   * contentType，put 前过白名单；裸字节 / 字符串是旧形式，照旧合法。
    */
   reject(
     requesterId: string,
     assignmentId: string,
-    input: { reason: LocalizedText; photos: (Uint8Array | string)[] },
+    input: { reason: LocalizedText; photos: PhotoUpload[] },
   ): Promise<Assignment>;
   /**
    * 该 Job 的 Requester 批准待批准的 Variation（#400 拆 1/2）：补付
@@ -308,7 +310,7 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       validateRejection(input);
       const photoRefs: string[] = [];
       for (const photo of input.photos) {
-        photoRefs.push(await photos.put(photo));
+        photoRefs.push(await putPhoto(photos, photo));
       }
       // 上传可能耗时：期间 Assignment 可能被打回又重交（Rework 让状态能
       // 转一圈回到 evidenceSubmitted），重读最新数据计算下一状态；

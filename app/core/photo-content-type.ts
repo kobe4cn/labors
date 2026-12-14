@@ -23,8 +23,8 @@ export function safePhotoContentType(value: unknown): string | undefined {
 }
 
 // 魔数（#1369 拆 1/2）：响应头的类型只看字节，不信存储里的 contentType，
-// 也不看文件名 / ref 的扩展名。两头都靠它：打回照片写入时不带
-// contentType（#138 的既有行为），旧数据按魔数才认得出类型；反过来，
+// 也不看文件名 / ref 的扩展名。两头都靠它：历史打回照片（#1402 之前）
+// 和旧形式的照片写入时不带 contentType，按魔数才认得出类型；反过来，
 // 伪造成 image/png 的 HTML / SVG 字节没有图片的魔数，只能当附件下载。
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const JPEG_SIGNATURE = [0xff, 0xd8, 0xff];

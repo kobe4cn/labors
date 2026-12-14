@@ -894,9 +894,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     try {
       // 理由记原文与原文语言（LocalizedText，#5）：lang 取当前界面语言
-      // （同 worker 端 evidence 表单的取法）。照片只给字节：Core 的 reject
-      // 不收 contentType（#138 的既有行为，本票不改）。ADR 0004：打回不
-      // 动账本，只有 Acceptance 时才把钱从 SECURED 转到 PAYABLE。
+      // （同 worker 端 evidence 表单的取法）。照片是对象形式，带客户端
+      // 类型的 contentType 由 Core 在 put 前过白名单（#1402）。ADR 0004：
+      // 打回不动账本，只有 Acceptance 时才把钱从 SECURED 转到 PAYABLE。
       const lang = await getLang(request);
       await commands.reject(
         assignment.id,

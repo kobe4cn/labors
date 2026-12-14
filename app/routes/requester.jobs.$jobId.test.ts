@@ -1822,11 +1822,13 @@ function multipartActionArgs(
   } as Route.ActionArgs;
 }
 
-/** 一张合法 jpg（与 worker 端路由测试的照片夹具同一形状）。 */
+/** 一张照片文件（与 worker 端路由测试的照片夹具同一形状）：默认是
+ * 类型 image/jpeg 的 jpg；type 可换（#1402 核对白名单外的类型）。 */
 function rejectPhoto(
   bytes: Uint8Array<ArrayBuffer> = new Uint8Array([7, 7]),
+  type = "image/jpeg",
 ): File {
-  return new File([bytes], "a.jpg", { type: "image/jpeg" });
+  return new File([bytes], "a.jpg", { type });
 }
 
 /** 打回表单：默认一张照片 + 指定理由（reason 传 null 表示不写该字段；
@@ -1907,11 +1909,66 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
     // PhotoStore 里存的就是上传的那几个字节（不是空的、不是别的照片）。
     const saved = await photos.get(stored!.rejections[0].photoRefs[0]);
     expect(saved?.data).toEqual(new Uint8Array([11, 22, 33]));
+    // 客户端 File.type（image/jpeg，在白名单内）原样存下（#1402）。
+    expect(saved?.contentType).toBe("image/jpeg");
     expect(photos.puts).toHaveLength(1);
+    expect(photos.puts[0]).toStrictEqual({
+      ref: stored!.rejections[0].photoRefs[0],
+      contentType: "image/jpeg",
+    });
     expect(stored?.rejections[0].rejectedAt).toBeDefined();
     // 打回不动账本：钱只在 Acceptance 时从 SECURED 转 PAYABLE。
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
+
+  /** 打回一张指定类型的照片，返回响应、照片仓库与落库的 Assignment（#1402）。 */
+  async function rejectPhotoOfType(type: string) {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+    const photos = new InMemoryPhotoStore();
+    workerRouteState.photos = photos;
+    const fd = rejectForm("Corner not cleaned", 0);
+    fd.append("photos", rejectPhoto(new Uint8Array([11, 22, 33]), type));
+
+    const result = await requesterJobDetail.action(
+      multipartActionArgs(job.id, fd, { Cookie: cookie }),
+    );
+    const stored = await workerRouteState.repo!.getAssignment(assignment.id);
+    return { result, photos, stored };
+  }
+
+  // 上传照片的类型（客户端 File.type）跟着字节一起写进照片存储
+  //（#1402）：白名单内的原样存，白名单外的存 undefined——白名单只有
+  // Core 的一份（putPhoto），路由不过滤。
+  it.each([
+    { label: "image/jpeg（白名单内）", type: "image/jpeg", stored: "image/jpeg" },
+    { label: "text/html（白名单外）", type: "text/html", stored: undefined },
+    {
+      label: "空串（浏览器认不出类型）",
+      type: "",
+      stored: undefined,
+    },
+  ])(
+    "打回上传的照片类型是 $label：照片存储里的 contentType 是 $stored，打回照常成功（#1402）",
+    async ({ type, stored: expectedContentType }) => {
+      const { result, photos, stored } = await rejectPhotoOfType(type);
+
+      expect(result).toBeInstanceOf(Response);
+      expect((result as Response).status).toBe(302);
+      expect(stored?.status).toBe("rejected");
+      expect(stored?.rejections).toHaveLength(1);
+      expect(stored?.rejections[0].photoRefs).toHaveLength(1);
+      const ref = stored!.rejections[0].photoRefs[0];
+      // 恰好上传了一张，就是 rejections 里引用的那张
+      expect(photos.puts).toHaveLength(1);
+      expect(photos.puts[0].ref).toBe(ref);
+      expect(photos.puts[0].contentType).toBe(expectedContentType);
+      const saved = await photos.get(ref);
+      expect(saved?.contentType).toBe(expectedContentType);
+      // 字节原样存下，不因类型白名单外而丢
+      expect(saved?.data).toEqual(new Uint8Array([11, 22, 33]));
+    },
+  );
 
   // 理由是自由文本：反斜杠、`//` 开头、全角字符和中文都是正常输入，
   // 照原文保存（同 marketplace.test.ts 的打回用例）。

@@ -41,6 +41,9 @@ function rejectForm(
 
 type FieldErrors = { reason?: string; photo?: string };
 
+/** 解析通过时的一张照片：字节 + 客户端 File.type（#1402）。 */
+type RejectPhoto = { data: Uint8Array; contentType: string };
+
 async function parseErrors(fd: FormData): Promise<FieldErrors> {
   const parsed = await parseRejectForm(fd);
   expect(parsed).toHaveProperty("ok", false);
@@ -128,8 +131,33 @@ describe("parseRejectForm：照片字段（#768 拆 1）", () => {
       rejectForm("x".repeat(MAX_REJECTION_REASON_LENGTH)),
     );
     expect(parsed).toHaveProperty("ok", true);
-    expect((parsed as { ok: true; photos: Uint8Array[] }).photos).toHaveLength(
-      1,
-    );
+    const photos = (parsed as { ok: true; photos: RejectPhoto[] }).photos;
+    expect(photos).toHaveLength(1);
+    expect(photos[0].contentType).toBe("image/jpeg");
   });
+
+  // 照片带上客户端 File.type 作为 contentType 交给 Core（#1402）。表单层
+  // 不过滤：白名单外的类型也原样往下传，由 Core 在 put 前过白名单
+  //（这里只断言「原样带下去」，白名单在 marketplace.test.ts 的 reject 里测）。
+  it.each([
+    { label: "image/jpeg", type: "image/jpeg" },
+    { label: "image/png", type: "image/png" },
+    { label: "text/html（白名单外）", type: "text/html" },
+    { label: "空串（浏览器认不出类型）", type: "" },
+  ])(
+    "照片带上上传 File 的类型 $label 作为 contentType，字节原样（#1402）",
+    async ({ type }) => {
+      const bytes = new Uint8Array([4, 5, 6]);
+      const fd = rejectForm("Redo please", 0);
+      fd.append("photos", new File([bytes], "a.jpg", { type }));
+
+      const parsed = await parseRejectForm(fd);
+
+      expect(parsed).toHaveProperty("ok", true);
+      const photos = (parsed as { ok: true; photos: RejectPhoto[] }).photos;
+      expect(photos).toHaveLength(1);
+      expect(photos[0].contentType).toBe(type);
+      expect(photos[0].data).toEqual(bytes);
+    },
+  );
 });

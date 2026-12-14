@@ -2,9 +2,9 @@
 // File.type 是未校验的外部输入，白名单只认完全相同的小写字符串，
 // 其余一律返回 undefined（写入时不存、读回时回退 octet-stream）。
 // sniffPhotoContentType / photoResponseContentType（#1369 拆 1/2，#1401）：
-// 读回照片时按字节魔数识别类型，不信存储里的 contentType——改之前
-// 存下的打回照片没有 contentType，也要能当图片看；伪造的 contentType、
-// HTML / SVG 字节都不能变成可执行的页面。
+// 读回照片时按字节魔数识别类型，不信存储里的 contentType——历史上以
+// 旧形式（裸字节 / 字符串）存下的打回照片没有 contentType，也要能当图片
+// 看；伪造的 contentType、HTML / SVG 字节都不能变成可执行的页面。
 import { describe, expect, it } from "vitest";
 
 import {

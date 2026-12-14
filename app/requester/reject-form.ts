@@ -17,14 +17,19 @@ export interface RejectFieldErrors {
 }
 
 /**
- * intent=reject 的表单 → Core 的打回输入（photos 只给字节：Core 不收
- * contentType，见 #138 的既有行为）。reason 是 File（篡改）或缺失时按
- * 空理由处理 → required，与完工证据的 note 同一约定。
+ * intent=reject 的表单 → Core 的打回输入（#1402：photos 是对象形式的
+ * 照片，字节 + 客户端 File.type 直通的 contentType；这里不过滤，白名单
+ * 由 Core 在 put 前处理）。reason 是 File（篡改）或缺失时按空理由
+ * 处理 → required，与完工证据的 note 同一约定。
  */
 export async function parseRejectForm(
   fd: FormData,
 ): Promise<
-  | { ok: true; reason: string; photos: Uint8Array[] }
+  | {
+      ok: true;
+      reason: string;
+      photos: { data: Uint8Array; contentType: string }[];
+    }
   | { ok: false; fieldErrors: RejectFieldErrors }
 > {
   const fieldErrors: RejectFieldErrors = {};
@@ -45,8 +50,6 @@ export async function parseRejectForm(
   if ("error" in reasonParsed || "error" in photos) {
     return { ok: false, fieldErrors };
   }
-  const loaded = await Promise.all(
-    photos.files.map(async (file) => (await photoBytes(file)).data),
-  );
+  const loaded = await Promise.all(photos.files.map(photoBytes));
   return { ok: true, reason: reasonParsed.text, photos: loaded };
 }
