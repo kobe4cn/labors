@@ -190,6 +190,21 @@ export default {
     "One of the photos is too large.",
   "worker.assignment.dispute.raise.error.photo.invalid":
     "The photos couldn't be read. Please choose image files again.",
+  // Worker 视角的 Dispute 裁决状态卡（#1214）：等待 / 返工 / 三种已确认
+  // 结果。带金额的一条用前后缀键拼（t 不支持插值，写法同 requester 侧）；
+  // 已确认的三条都注明裁决为终局（GLOSSARY「Dispute」）。
+  "worker.assignment.dispute.status.title.awaiting":
+    "Waiting for the Operator's decision",
+  "worker.assignment.dispute.status.title.rework": "Rework ordered",
+  "worker.assignment.dispute.status.title.resolved": "Decision confirmed",
+  "worker.assignment.dispute.status.resolved.payWorker":
+    "the full amount goes to you.",
+  "worker.assignment.dispute.status.resolved.refundRequester":
+    "the full amount goes back to the requester.",
+  "worker.assignment.dispute.status.resolved.splitPrefix":
+    "the amount was split (you get ",
+  "worker.assignment.dispute.status.resolved.splitSuffix": ").",
+  "worker.assignment.dispute.status.final": "This decision is final.",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "My assignments · Labors",
   "worker.assignments.title": "My assignments",

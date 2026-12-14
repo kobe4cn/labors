@@ -253,6 +253,31 @@ async function seedDisputedBySecondRejection(marketplace: Marketplace) {
   });
 }
 
+/**
+ * Dispute 裁决造数（#589 的评分用例与 #1214 的裁决状态用例共用）：
+ * operator-1 由 seedWorkerRouteUsers 建、是 finance。只调
+ * submitMoneyVerdict 不调 confirmVerdict 即「只提交裁决」（财务还没
+ * 确认，resolvedAt 未设）；confirm 为 true 时财务确认结案。
+ */
+async function verdictDispute(
+  assignmentId: string,
+  opts: {
+    confirm?: boolean;
+    kind?: "payWorker" | "refundRequester" | "split";
+    workerBps?: number;
+  } = {},
+) {
+  const { getServerDisputes } = await import("../core/marketplace.server");
+  const disputes = getServerDisputes();
+  await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+    kind: opts.kind ?? "payWorker",
+    ...(opts.workerBps === undefined ? {} : { workerBps: opts.workerBps }),
+  });
+  if (opts.confirm ?? false) {
+    await disputes.confirmVerdict("operator-1", assignmentId);
+  }
+}
+
 describe("/worker/assignments/:assignmentId loader：角色门禁", () => {
   it("未登录：302 到 /login，Location 带回跳地址", async () => {
     const { loader } = await loadAssignment();
@@ -3995,25 +4020,6 @@ describe("/worker/assignments/:assignmentId loader：被拒 Variation 与退出�
 });
 
 describe("/worker/assignments/:assignmentId loader：自己的评分（#589）", () => {
-  /**
-   * Dispute 结案造数（写法照「Dispute 经财务确认结案后」用例）：
-   * operator-1 由 seedWorkerRouteUsers 建、是 finance；只调
-   * submitMoneyVerdict 不调 confirmVerdict 即「只提交裁决」。
-   */
-  async function verdictDispute(
-    assignmentId: string,
-    opts: { confirm: boolean },
-  ) {
-    const { getServerDisputes } = await import("../core/marketplace.server");
-    const disputes = getServerDisputes();
-    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
-      kind: "payWorker",
-    });
-    if (opts.confirm) {
-      await disputes.confirmVerdict("operator-1", assignmentId);
-    }
-  }
-
   it("accepted 未评分：myRating 为 null；经 action 提交 4 后为 4", async () => {
     const { loader, action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -4196,6 +4202,13 @@ function renderPage(
     /** #1213 发起 Dispute 表单开关：rejected 且无 disputedAt 时下发
      * true；缺省 false（不渲染表单）。 */
     canRaiseDispute?: boolean;
+    /** #1214 裁决状态卡：进过 Dispute（disputedAt 有值）时下发，金额
+     * 已在服务端格式化成串；缺省 null（不渲染裁决卡）。 */
+    disputeView?:
+      | { kind: "awaiting" }
+      | { kind: "rework" }
+      | { kind: "resolved"; verdict: string; workerAmount: string }
+      | null;
     /** #809 拆 3/3：noteEn 是英文版本（原文非英文时才有），
      * translatedNote 是原文按阅读者语言的译文（展开区用）。 */
     pendingVariation?: {
@@ -4272,6 +4285,9 @@ function renderPage(
             // #1213 发起 Dispute 的表单开关（rejected 且无 disputedAt 时
             // loader 下发 true；缺省 false，旧用例不渲染新表单）。
             canRaiseDispute: hydration.canRaiseDispute ?? false,
+            // #1214 裁决状态卡（进过 Dispute 才下发；缺省 null，旧用例
+            // 不渲染裁决卡）。
+            disputeView: hydration.disputeView ?? null,
           },
         },
         actionData: { page: hydration.actionData },
@@ -5788,4 +5804,307 @@ describe("/worker/assignments/:assignmentId 页面：发起 Dispute 表单（#12
       expect(form).toContain(message);
     },
   );
+});
+
+describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", () => {
+  it("disputed 且没有 Dispute 记录（第二次打回自动进）：disputeView 为 awaiting", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedBySecondRejection(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { disputeView: unknown; status: string };
+
+    expect(result.status).toBe("disputed");
+    expect(result.disputeView).toEqual({ kind: "awaiting" });
+  });
+
+  it("第一次打回（rejected、没进过 Dispute）：disputeView 为 null，不提前露裁决", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(rejected.id, { Cookie: cookie }),
+    )) as { disputeView: unknown; canRaiseDispute: boolean };
+
+    expect(result.disputeView).toBeNull();
+    expect(result.canRaiseDispute).toBe(true);
+  });
+
+  it("资金裁决已提交但财务还没确认：仍 awaiting，响应不含裁决种类（#22 决定 2A）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    await verdictDispute(disputed.id, { kind: "split", workerBps: 4000 });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { disputeView: unknown };
+
+    expect(result.disputeView).toEqual({ kind: "awaiting" });
+    const json = JSON.stringify(result);
+    expect(json).not.toContain("split");
+    expect(json).not.toContain("workerBps");
+    expect(json).not.toContain("verdictKind");
+    expect(json).not.toContain("submittedBy");
+  });
+
+  it.each([
+    ["payWorker", undefined, "NZ$120.00"],
+    ["refundRequester", undefined, "NZ$0.00"],
+    ["split", 4000, "NZ$48.00"],
+  ] as const)(
+    "财务确认 %s 结案：resolved，Worker 金额 %s（seed Job 价格 NZ$120，ADR 0004 口径）",
+    async (kind, workerBps, workerAmount) => {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const disputed = await seedDisputedAssignment(marketplace);
+      await verdictDispute(disputed.id, {
+        confirm: true,
+        kind,
+        ...(workerBps === undefined ? {} : { workerBps }),
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+      )) as { disputeView: unknown };
+
+      expect(result.disputeView).toEqual({
+        kind: "resolved",
+        verdict: kind,
+        workerAmount,
+      });
+    },
+  );
+
+  it("Rework 裁决（orderRework）：disputeView 为 rework，状态回到 rejected", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { disputeView: unknown; status: string; canRaiseDispute: boolean };
+
+    expect(result.status).toBe("rejected");
+    expect(result.disputeView).toEqual({ kind: "rework" });
+    // 发起表单不回流：disputedAt 保留，每个 Assignment 至多一次 Dispute。
+    expect(result.canRaiseDispute).toBe(false);
+  });
+
+  it("本单 Worker：数据里先有 disputeView，再断言不含记录原文与 Operator 的 id", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    // 记录带上说明原文（照 action 用例的写法）与财务确认留痕，覆盖
+    // raisedBy / statement / submittedBy / confirmedBy 四个敏感键。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().recordRaise("worker-1", disputed.id, {
+      statement: { text: "Hedges were not trimmed.", lang: "en" },
+      photos: [],
+    });
+    await verdictDispute(disputed.id, { confirm: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    expect(result.disputeView).toEqual({
+      kind: "resolved",
+      verdict: "payWorker",
+      workerAmount: "NZ$120.00",
+    });
+    const json = JSON.stringify(result);
+    for (const secret of [
+      "operator-1",
+      "submittedBy",
+      "confirmedBy",
+      "reworkOrderedBy",
+      "raisedBy",
+      "statement",
+      "photoRefs",
+      "Hedges were not trimmed",
+    ]) {
+      expect(json, `响应不应含 ${secret}`).not.toContain(secret);
+    }
+  });
+
+  it("别的 Worker：disputed 单的页面和 .data 都是 404（含裁决记录的单）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    await verdictDispute(disputed.id, { confirm: true });
+    const other = await commitLogin(new Request("http://x/"), "worker-2");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${disputed.id}${suffix}`,
+          { headers: { Cookie: other } },
+        ),
+        params: { assignmentId: disputed.id },
+        context: {},
+      } as Route.LoaderArgs;
+
+      const caught = await catchThrown(() => loader(args));
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      // 404 响应不带该单内容：裁决结果与 Worker 份额都不下发。
+      expect(JSON.stringify(caught)).not.toContain("disputeView");
+      expect(JSON.stringify(caught)).not.toContain("workerAmount");
+    }
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）", () => {
+  /** 加载路由模块后按 hydration 最小形状渲染（renderPage 共用）。 */
+  async function renderDisputeStatusPage(
+    hydration: Parameters<typeof renderPage>[1],
+  ) {
+    const { Page } = await loadAssignment();
+    return renderPage(Page, hydration);
+  }
+
+  /** h3 标题文案列表（元素级断言用，#1101：整段 HTML 搜字区分不出
+   *  裁决卡标题与同页其他卡的标题）。撇号按 renderToStaticMarkup 的
+   *  转义形式断言。 */
+  function headings(html: string): string[] {
+    return [...html.matchAll(/<h3[^>]*>([^<]*)<\/h3>/g)].map(
+      (match) => match[1]!,
+    );
+  }
+
+  function headingsWith(html: string, text: string): number {
+    return headings(html).filter((heading) => heading === text).length;
+  }
+
+  it("awaiting（en）：恰有一个「Waiting for the Operator's decision」标题，没有终局注记与发起表单", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "en",
+      disputeView: { kind: "awaiting" },
+    });
+
+    // 先断言目标存在且唯一，再断言它不带别的内容（#1101）。
+    expect(
+      headingsWith(html, "Waiting for the Operator&#x27;s decision"),
+    ).toBe(1);
+    expect(html.match(/This decision is final\./g) ?? []).toHaveLength(0);
+    expect(disputeFormBlocks(html)).toHaveLength(0);
+  });
+
+  it("awaiting（zh-CN）：标题「等待运营裁决」", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: { kind: "awaiting" },
+    });
+
+    expect(headingsWith(html, "等待运营裁决")).toBe(1);
+  });
+
+  it("rework：恰有一个「Rework ordered」标题，返工凭证表单恰好一个，发起表单不回流", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "rejected",
+      lang: "en",
+      disputeView: { kind: "rework" },
+    });
+
+    expect(headingsWith(html, "Rework ordered")).toBe(1);
+    // 返工凭证表单（intent=evidence）恰好一个：Rework 后 Worker 要再交。
+    expect(html.match(/name="intent" value="evidence"/g)).toHaveLength(1);
+    expect(disputeFormBlocks(html)).toHaveLength(0);
+  });
+
+  it("resolved payWorker（en）：「Decision confirmed」标题、全额付给你、终局注记一次", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "en",
+      disputeView: {
+        kind: "resolved",
+        verdict: "payWorker",
+        workerAmount: "NZ$120.00",
+      },
+    });
+
+    expect(headingsWith(html, "Decision confirmed")).toBe(1);
+    expect(html.match(/the full amount goes to you\./g)).toHaveLength(1);
+    expect(
+      html.match(/<span class="block text-muted-foreground">This decision is final\.<\/span>/g),
+    ).toHaveLength(1);
+  });
+
+  it("resolved refundRequester（en）：全额退给 requester，没有 Worker 金额", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "en",
+      disputeView: {
+        kind: "resolved",
+        verdict: "refundRequester",
+        workerAmount: "NZ$0.00",
+      },
+    });
+
+    expect(headingsWith(html, "Decision confirmed")).toBe(1);
+    expect(
+      html.match(/the full amount goes back to the requester\./g),
+    ).toHaveLength(1);
+    // 全退时页面不出现 Worker 份额数字。
+    expect(html.match(/NZ\$0\.00/g) ?? []).toHaveLength(0);
+  });
+
+  it("resolved split（en）：按比例拆分，金额拼进前后缀之间", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "en",
+      disputeView: {
+        kind: "resolved",
+        verdict: "split",
+        workerAmount: "NZ$48.00",
+      },
+    });
+
+    expect(headingsWith(html, "Decision confirmed")).toBe(1);
+    expect(html.match(/the amount was split \(you get NZ\$48\.00\)\./g)).toHaveLength(1);
+  });
+
+  it("resolved split（zh-CN）：「裁决已确认」标题、金额、终局注记", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: {
+        kind: "resolved",
+        verdict: "split",
+        workerAmount: "NZ$48.00",
+      },
+    });
+
+    expect(headingsWith(html, "裁决已确认")).toBe(1);
+    expect(html.match(/按比例拆分（你得 NZ\$48\.00）。/g)).toHaveLength(1);
+    expect(
+      html.match(/<span class="block text-muted-foreground">裁决为终局<\/span>/g),
+    ).toHaveLength(1);
+  });
+
+  it("disputeView 为 null（旧 hydration 形状）：裁决卡不渲染", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "en",
+    });
+
+    expect(headingsWith(html, "Decision confirmed")).toBe(0);
+    expect(
+      headingsWith(html, "Waiting for the Operator&#x27;s decision"),
+    ).toBe(0);
+  });
 });
