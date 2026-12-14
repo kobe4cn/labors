@@ -19,20 +19,29 @@ import type {
  *   都不输出。
  * - 构造时不读 env，密钥由调用方传入（接线在 address-lookup.server.ts，
  *   先例：app/payments/stripe-gateway.server.ts 的 createStripeGateway）。
+ * - 上游地址默认是官方的 api.addressfinder.nz；调用方可以传 apiBase 换掉
+ *   协议、主机、端口（#1358，e2e / smoke 指到本地桩），路径不变。
+ *   带密钥的请求不能发到没校验过的地址：apiBase 必须是接线处经
+ *   parseApiBaseUrl（app/config/api-base-url.ts）校验过的 URL。
  * - 不在进程内缓存候选、不限流：Web 服务多实例部署，跨请求状态
  *   不能放在进程里。
  */
 
-const AUTOCOMPLETE_URL =
-  "https://api.addressfinder.nz/api/nz/address/autocomplete";
-const METADATA_URL =
-  "https://api.addressfinder.nz/api/nz/address/metadata";
+/** 没传 apiBase 时的上游：AddressFinder NZ 官方地址。 */
+const DEFAULT_API_BASE = "https://api.addressfinder.nz";
+const AUTOCOMPLETE_PATH = "/api/nz/address/autocomplete";
+const METADATA_PATH = "/api/nz/address/metadata";
 
 const DEFAULT_TIMEOUT_MS = 3000;
 
 export interface AddressFinderOptions {
   key: string;
   secret: string;
+  /**
+   * 可选的上游地址（#1358）：只用它的协议、主机、端口，路径写死在下面。
+   * 不传用官方地址。必须是接线处经 parseApiBaseUrl 校验过的 URL。
+   */
+  apiBase?: URL;
   /** 注入的 fetch（测试用），默认全局 fetch。只用到「URL 字符串 + init」。 */
   fetch?: (input: string, init: RequestInit) => Promise<Response>;
   /** 请求超时，默认 3000：联想是打字时的辅助，慢了不如没有。 */
@@ -48,10 +57,15 @@ export function createAddressFinderLookup(
   const fetchImpl =
     options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  // 以 / 开头的路径会整个替换 base 的路径：apiBase 即使带路径也只用它的
+  // 协议、主机、端口，请求地址恒为「apiBase + 原来的路径」。
+  const apiBase = options.apiBase ?? DEFAULT_API_BASE;
+  const autocompleteUrl = new URL(AUTOCOMPLETE_PATH, apiBase);
+  const metadataUrl = new URL(METADATA_PATH, apiBase);
 
   // 请求上游并解析 JSON：失败（含上游错误体）不读、不带出，统一 undefined。
   async function callUpstream(
-    endpoint: string,
+    endpoint: URL,
     params: Record<string, string>,
   ): Promise<unknown> {
     const search = new URLSearchParams({
@@ -84,7 +98,7 @@ export function createAddressFinderLookup(
         return { ok: true as const, suggestions: [] };
       }
       const suggestions = completionsOf(
-        await callUpstream(AUTOCOMPLETE_URL, { q: query }),
+        await callUpstream(autocompleteUrl, { q: query }),
       );
       return suggestions === undefined
         ? { ok: false as const }
@@ -97,7 +111,7 @@ export function createAddressFinderLookup(
         return { ok: false as const };
       }
       const address = addressDetailsOf(
-        await callUpstream(METADATA_URL, { pxid }),
+        await callUpstream(metadataUrl, { pxid }),
       );
       return address === undefined
         ? { ok: false as const }
