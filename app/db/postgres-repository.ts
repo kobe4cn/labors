@@ -709,6 +709,60 @@ function isForeignKeyViolationOn(error: unknown, constraint: string): boolean {
 }
 
 /**
+ * 不带查询参数的数据库写入错误（#1307）：只留 SQLSTATE（code）与约束名
+ * （constraint），由 redactedDbError 构造。
+ */
+class RedactedDbError extends Error {
+  readonly code: string | undefined;
+  readonly constraint: string | undefined;
+
+  constructor(
+    operation: string,
+    code: string | undefined,
+    constraint: string | undefined,
+  ) {
+    super(
+      `${operation} 写入失败（SQLSTATE ${code ?? "未知"}` +
+        `${constraint === undefined ? "" : ` constraint=${constraint}`}）`,
+    );
+    this.name = "RedactedDbError";
+    this.code = code;
+    this.constraint = constraint;
+  }
+}
+
+/**
+ * 把写库错误换成 RedactedDbError（#1307）：DrizzleQueryError 的 message
+ * 与 stack 带查询参数（个人信息），只取 SQLSTATE 与约束名（同
+ * formatErrorForLog 的 formatCause：只输出库结构标识符）。code /
+ * constraint 在 DrizzleQueryError 本身或 cause 上，两层都看（同
+ * isPgViolationOn）；原错误不挂 cause，免得被整只打进日志。
+ */
+function redactedDbError(operation: string, error: unknown): RedactedDbError {
+  let candidate: unknown = error;
+  for (
+    let depth = 0;
+    depth < 2 && typeof candidate === "object" && candidate !== null;
+    depth++
+  ) {
+    const { code, constraint, cause } = candidate as {
+      code?: unknown;
+      constraint?: unknown;
+      cause?: unknown;
+    };
+    if (typeof code === "string") {
+      return new RedactedDbError(
+        operation,
+        code,
+        typeof constraint === "string" ? constraint : undefined,
+      );
+    }
+    candidate = cause;
+  }
+  return new RedactedDbError(operation, undefined, undefined);
+}
+
+/**
  * transitionAssignmentAndJobWithEntries 的内部哨兵（#629）：Job 已被
  * 条件更新而 Assignment 条件不符（含已放弃，#631 拆 4/4）时，靠抛它
  * 让事务回滚（事务回调里直接 return undefined 不会回滚已改的 Job），
@@ -1769,45 +1823,60 @@ export class PostgresRepository implements Repository {
   }
 
   async savePayoutWithLines(
-    payout: Omit<Payout, "id" | "seq">,
+    payout: Omit<Payout, "id" | "seq" | "lines">,
     lines: NewPayoutBatchLine[],
+    entries: NewLedgerEntry[],
   ): Promise<{ payout: Payout; lines: PayoutBatchLine[] }> {
-    // 批次与批次行在同一个事务里（#1307）：任何一行写失败（如 FK 对
-    // 不上的 worker）整批回滚，不留只有批次的半批。
-    return this.db.transaction(async (tx) => {
-      const rows = await tx
-        .insert(schema.payouts)
-        .values({
-          id: crypto.randomUUID(),
-          at: payout.at,
-          operatorId: payout.operatorId,
-          // 明细在批次行里（payout_lines），jsonb lines 写空数组。
-          lines: [],
-        })
-        .returning();
-      const saved = payoutFromRow(rows[0]);
-      // 空批（这一轮没有可付的 Worker）与 InMemory 一致：建出没有行的
-      // 批次。drizzle 的 values([]) 会直接抛错，所以跳过行的 insert。
-      if (lines.length === 0) return { payout: saved, lines: [] };
-      const lineRows = await tx
-        .insert(schema.payoutLines)
-        .values(
-          lines.map((line, index) => ({
+    // 批次、批次行与账本条目在同一个事务里（#1307）：任何一行或一条
+    // 写失败（如 FK 对不上的 worker）整批回滚，不留只有批次的半批，
+    // 也不留没有批次的 PAYOUT_PENDING 条目（#1308）。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const rows = await tx
+          .insert(schema.payouts)
+          .values({
             id: crypto.randomUUID(),
-            payoutId: saved.id,
-            lineNo: index + 1,
-            workerId: line.workerId,
-            amount: line.amount,
-            recovered: line.recovered,
-            status: "pending" as const,
-            accountName: line.accountName,
-            accountNumber: line.accountNumber,
-            payableEntryIds: line.payableEntryIds,
-          })),
-        )
-        .returning();
-      return { payout: saved, lines: lineRows.map(payoutLineFromRow) };
-    });
+            at: payout.at,
+            operatorId: payout.operatorId,
+            // 明细在批次行里（payout_lines），jsonb lines 写空数组。
+            lines: [],
+          })
+          .returning();
+        const saved = payoutFromRow(rows[0]);
+        // drizzle 的 values([]) 会直接抛错，空数组时跳过对应的 insert。
+        if (entries.length > 0) {
+          await tx
+            .insert(schema.ledgerEntries)
+            .values(entries.map(ledgerValues));
+        }
+        // 空批（这一轮没有可付的 Worker）与 InMemory 一致：建出没有行的
+        // 批次。
+        if (lines.length === 0) return { payout: saved, lines: [] };
+        const lineRows = await tx
+          .insert(schema.payoutLines)
+          .values(
+            lines.map((line, index) => ({
+              id: crypto.randomUUID(),
+              payoutId: saved.id,
+              lineNo: index + 1,
+              workerId: line.workerId,
+              amount: line.amount,
+              recovered: line.recovered,
+              status: "pending" as const,
+              accountName: line.accountName,
+              accountNumber: line.accountNumber,
+              payableEntryIds: line.payableEntryIds,
+            })),
+          )
+          .returning();
+        return { payout: saved, lines: lineRows.map(payoutLineFromRow) };
+      });
+    } catch (error) {
+      // DrizzleQueryError 的 message / stack 带全部行的 params（完整账号、
+      // 户名，PROJECT.md 隐私红线）：换成只带 SQLSTATE 与约束名的错误，
+      // 原错误不挂 cause（同 formatErrorForLog 对 cause 只取库结构标识符）。
+      throw redactedDbError("savePayoutWithLines", error);
+    }
   }
 
   async listPayoutLines(): Promise<PayoutBatchLine[]> {

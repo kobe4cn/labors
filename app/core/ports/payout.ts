@@ -1,5 +1,6 @@
 // Payout 领域类型与 PayoutRepository（#466 从 ports.ts 拆出）。
 
+import type { NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
 
 /** Operator 触发的一次 Payout（GLOSSARY：Payout）里的单笔转账。 */
@@ -64,13 +65,18 @@ export interface PayoutRepository {
   /** 保存一次 Payout，id 与批次序号由 Repository 分配。 */
   savePayout(payout: Omit<Payout, "id" | "seq">): Promise<Payout>;
   /**
-   * 同一个事务里写批次与批次行（#1307）：批次 jsonb lines 写空数组
-   * （明细在批次行里），行号从 1 起按传入顺序分配、初始状态 pending；
-   * 任一行写失败整批回滚。
+   * 同一个事务里写批次、批次行与账本条目（#1307）：批次 jsonb lines
+   * 写空数组（明细在批次行里，入参不带 lines），行号从 1 起按传入顺序
+   * 分配、初始状态 pending；entries 与批次同事务追加——#1308 建批时
+   * PAYABLE→PAYOUT_PENDING 的条目随批次一起落，不能出现钱停在
+   * PAYOUT_PENDING 却没有批次行。任一行或条目写失败整批回滚（批次、
+   * 行、条目都不留）；PG 侧抛出的错误只带 SQLSTATE 与约束名，不带
+   * 查询参数（账号、户名）。
    */
   savePayoutWithLines(
-    payout: Omit<Payout, "id" | "seq">,
+    payout: Omit<Payout, "id" | "seq" | "lines">,
     lines: NewPayoutBatchLine[],
+    entries: NewLedgerEntry[],
   ): Promise<{ payout: Payout; lines: PayoutBatchLine[] }>;
   /** 全部批次行，按批次序号、行号排序（一次查出，常数查库次数）。 */
   listPayoutLines(): Promise<PayoutBatchLine[]>;

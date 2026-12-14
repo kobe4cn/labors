@@ -4050,7 +4050,7 @@ export function repositoryContract(
       });
 
       const { payout, lines } = await repo.savePayoutWithLines(
-        { at: PUBLISHED_AT, operatorId: "operator-1", lines: [] },
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
         [
           {
             workerId: workerA.id,
@@ -4069,6 +4069,7 @@ export function repositoryContract(
             payableEntryIds: ["entry-3"],
           },
         ],
+        [],
       );
 
       expect(typeof payout.id).toBe("string");
@@ -4121,7 +4122,7 @@ export function repositoryContract(
       });
 
       const first = await repo.savePayoutWithLines(
-        { at: PUBLISHED_AT, operatorId: "operator-1", lines: [] },
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
         [
           {
             workerId: workerA.id,
@@ -4140,9 +4141,13 @@ export function repositoryContract(
             payableEntryIds: [],
           },
         ],
+        [],
       );
       const second = await repo.savePayoutWithLines(
-        { at: new Date(PUBLISHED_AT.getTime() + 60_000), operatorId: "operator-1", lines: [] },
+        {
+          at: new Date(PUBLISHED_AT.getTime() + 60_000),
+          operatorId: "operator-1",
+        },
         [
           {
             workerId: workerB.id,
@@ -4153,6 +4158,7 @@ export function repositoryContract(
             payableEntryIds: ["e2", "e3"],
           },
         ],
+        [],
       );
       expect(second.payout.seq).toBeGreaterThan(first.payout.seq);
 
@@ -4174,7 +4180,8 @@ export function repositoryContract(
 
     it("savePayoutWithLines 行为空数组时建出没有行的批次（#1307）", async () => {
       const { payout, lines } = await repo.savePayoutWithLines(
-        { at: PUBLISHED_AT, operatorId: "operator-1", lines: [] },
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [],
         [],
       );
       expect(lines).toEqual([]);
@@ -4185,6 +4192,92 @@ export function repositoryContract(
       });
       expect(await repo.listPayouts()).toEqual([payout]);
       expect(await repo.listPayoutLines()).toEqual([]);
+    });
+
+    it("savePayoutWithLines 带 entries 时账本条目与批次一起落（#1307，#1308 PAYABLE→PAYOUT_PENDING 同事务）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234523",
+        role: "worker",
+      });
+      const entries: NewLedgerEntry[] = [
+        {
+          at: PUBLISHED_AT,
+          from: `PAYABLE:${worker.id}`,
+          to: `PAYOUT_PENDING:${worker.id}`,
+          amount: 12_345,
+          memo: "Payout batch pending",
+        },
+        {
+          at: PUBLISHED_AT,
+          from: `PAYABLE:${worker.id}`,
+          to: "RECOVERY",
+          amount: 234,
+          memo: "Recovery deduction",
+        },
+      ];
+
+      const { payout } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [
+          {
+            workerId: worker.id,
+            amount: 12_345,
+            recovered: 234,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-12",
+            payableEntryIds: ["entry-1"],
+          },
+        ],
+        entries,
+      );
+
+      expect(await repo.listPayouts()).toEqual([payout]);
+      // 条目按传入顺序落账，id 由仓库分配
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entries[0], id: expect.any(String) },
+        { ...entries[1], id: expect.any(String) },
+      ]);
+    });
+
+    it("savePayoutWithLines 返回与读回的 payableEntryIds 改了不影响已存数据（两侧都是副本）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234524",
+        role: "worker",
+      });
+      const { payout, lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [
+          {
+            workerId: worker.id,
+            amount: 100,
+            recovered: 0,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-12",
+            payableEntryIds: ["e1", "e2"],
+          },
+        ],
+        [],
+      );
+      const stored = async () =>
+        (await repo.getPayoutBatch(payout.id))?.lines[0].payableEntryIds;
+
+      // 改 savePayoutWithLines 返回行的数组
+      lines[0].payableEntryIds.push("from-save");
+      expect(await stored()).toEqual(["e1", "e2"]);
+
+      // 改 getPayoutBatch 读回行的数组
+      const batch = await repo.getPayoutBatch(payout.id);
+      batch?.lines[0].payableEntryIds.push("from-batch");
+      expect(await stored()).toEqual(["e1", "e2"]);
+
+      // 改 listPayoutLines 读回行的数组
+      const listed = await repo.listPayoutLines();
+      listed[0].payableEntryIds.splice(0);
+      expect(await stored()).toEqual(["e1", "e2"]);
+      expect((await repo.listPayoutLines())[0].payableEntryIds).toEqual([
+        "e1",
+        "e2",
+      ]);
     });
 
     it("getSystemState 未保存时为 undefined；saveSystemState 后读回最后保存的值", async () => {

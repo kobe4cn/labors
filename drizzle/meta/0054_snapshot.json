@@ -1,5 +1,5 @@
 {
-  "id": "72a3aee4-5f04-4855-84da-cbee69249efe",
+  "id": "c194a95f-e0d3-4d9a-94ab-94f7af763a4f",
   "prevId": "a88630c4-5f29-4548-ad89-752f8fc276b5",
   "version": "7",
   "dialect": "postgresql",
@@ -1789,6 +1789,18 @@
         "payout_lines_status_check": {
           "name": "payout_lines_status_check",
           "value": "\"payout_lines\".\"status\" in ('pending', 'paid', 'failed')"
+        },
+        "payout_lines_amount_check": {
+          "name": "payout_lines_amount_check",
+          "value": "\"payout_lines\".\"amount\" > 0"
+        },
+        "payout_lines_recovered_check": {
+          "name": "payout_lines_recovered_check",
+          "value": "\"payout_lines\".\"recovered\" >= 0"
+        },
+        "payout_lines_payable_entry_ids_check": {
+          "name": "payout_lines_payable_entry_ids_check",
+          "value": "jsonb_typeof(\"payout_lines\".\"payable_entry_ids\") = 'array'"
         }
       },
       "isRLSEnabled": false

@@ -713,6 +713,13 @@ export const payoutLines = pgTable(
       "payout_lines_status_check",
       sql`${table.status} in ('pending', 'paid', 'failed')`,
     ),
+    // 实付必须为正（零额的 Worker 不进批次）；扣回不为负。
+    check("payout_lines_amount_check", sql`${table.amount} > 0`),
+    check("payout_lines_recovered_check", sql`${table.recovered} >= 0`),
+    check(
+      "payout_lines_payable_entry_ids_check",
+      sql`jsonb_typeof(${table.payableEntryIds}) = 'array'`,
+    ),
   ],
 );
 

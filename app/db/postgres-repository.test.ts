@@ -456,20 +456,150 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
     payableEntryIds: ["entry-1"],
   });
 
-  it("一行写失败（worker FK 对不上）整批回滚：批次和批次行都不留", async () => {
+  const pendingEntry = (workerId: string): NewLedgerEntry => ({
+    at: new Date("2026-01-01T08:00:00.000Z"),
+    from: `PAYABLE:${workerId}`,
+    to: `PAYOUT_PENDING:${workerId}`,
+    amount: 12_345,
+    memo: "Payout batch pending",
+  });
+
+  it("一行写失败（worker FK 对不上）整批回滚：批次、批次行、账本条目都不留", async () => {
     const worker = await repo.createUser({
       phone: "+64211234531",
       role: "worker",
     });
     await expect(
       repo.savePayoutWithLines(
-        { at: new Date("2026-01-01T08:00:00.000Z"), operatorId: "operator-1", lines: [] },
+        { at: new Date("2026-01-01T08:00:00.000Z"), operatorId: "operator-1" },
         [lineFor(worker.id), lineFor("no-such-worker")],
+        [pendingEntry(worker.id), pendingEntry("no-such-worker")],
       ),
     ).rejects.toThrow();
-    // 半批不留：payouts 与 payout_lines 都没有这一批
+    // 半批不留：payouts 与 payout_lines 都没有这一批，账本条目随事务
+    // 回滚（#1308：不能有停在 PAYOUT_PENDING 却没有批次的钱）
     expect(await repo.listPayouts()).toEqual([]);
     expect(await repo.listPayoutLines()).toEqual([]);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+  });
+
+  it("行写失败抛出的错误只带 SQLSTATE 与约束名，不带账号、户名（隐私红线）", async () => {
+    const worker = await repo.createUser({
+      phone: "+64211234533",
+      role: "worker",
+    });
+    const secretLine = {
+      workerId: "no-such-worker",
+      amount: 6_789,
+      recovered: 0,
+      accountName: "Secret Holder",
+      accountNumber: "12-3456-7890123-45",
+      payableEntryIds: ["entry-9"],
+    };
+    let caught: unknown;
+    try {
+      await repo.savePayoutWithLines(
+        { at: new Date("2026-01-01T08:00:00.000Z"), operatorId: "operator-1" },
+        [lineFor(worker.id), secretLine],
+        [pendingEntry(worker.id)],
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const error = caught as Error;
+    expect(error).toMatchObject({
+      code: "23503",
+      constraint: "payout_lines_worker_id_users_id_fk",
+    });
+    // 原始 DrizzleQueryError 不挂 cause：整只打日志也带不出 params
+    expect(error.cause).toBeUndefined();
+    for (const text of [String(error), error.message, error.stack ?? ""]) {
+      for (const secret of [
+        secretLine.accountNumber,
+        secretLine.accountName,
+        "01-0123-4567890-12",
+        "A Ngata",
+      ]) {
+        expect(text).not.toContain(secret);
+      }
+    }
+    // 整批回滚
+    expect(await repo.listPayouts()).toEqual([]);
+    expect(await repo.listPayoutLines()).toEqual([]);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+  });
+
+  // payout_lines 的存储层兜底（#1307）：唯一约束与 CHECK 在迁移里，
+  // 绕过 Repository 直接写库也进不来（写法同上面 additional_bonuses）。
+  it("payout_lines 约束：重复 (payout_id, line_no) 23505；非法 status、amount ≤ 0、recovered < 0、payable_entry_ids 非数组 23514", async () => {
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('payout-line-worker', '+64219993001', 'worker', now())`,
+    );
+    await pool.query(
+      `INSERT INTO payouts (id, at, operator_id, lines)
+       VALUES ('payout-line-batch', now(), 'operator-1', '[]'::jsonb)`,
+    );
+    const insert = (
+      id: string,
+      lineNo: number,
+      overrides: {
+        status?: string;
+        amount?: number;
+        recovered?: number;
+        payableEntryIds?: string;
+      } = {},
+    ) =>
+      pool.query(
+        `INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, recovered, status, account_name, account_number, payable_entry_ids)
+         VALUES ($1, 'payout-line-batch', $2, 'payout-line-worker', $3, $4, $5, 'A Ngata', '01-0123-4567890-12', $6::jsonb)`,
+        [
+          id,
+          lineNo,
+          overrides.amount ?? 100,
+          overrides.recovered ?? 0,
+          overrides.status ?? "pending",
+          overrides.payableEntryIds ?? '["entry-1"]',
+        ],
+      );
+    await insert("line-ok", 1);
+    await expect(insert("line-dup", 1)).rejects.toMatchObject({
+      code: "23505",
+      constraint: "payout_lines_payout_id_line_no_unique",
+    });
+    await expect(
+      insert("line-status", 2, { status: "refunded" }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "payout_lines_status_check",
+    });
+    await expect(insert("line-zero", 3, { amount: 0 })).rejects.toMatchObject({
+      code: "23514",
+      constraint: "payout_lines_amount_check",
+    });
+    await expect(
+      insert("line-negative", 4, { amount: -1 }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "payout_lines_amount_check",
+    });
+    await expect(
+      insert("line-recovered", 5, { recovered: -1 }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "payout_lines_recovered_check",
+    });
+    await expect(
+      insert("line-ids", 6, { payableEntryIds: '{"id": "entry-1"}' }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "payout_lines_payable_entry_ids_check",
+    });
+    // 被拒的行都没进表，只剩合法的一行
+    expect((await pool.query("SELECT id FROM payout_lines")).rows).toEqual([
+      { id: "line-ok" },
+    ]);
   });
 
   it("listPayoutLines 与 getPayoutBatch 查库次数是常数，不随批次数增长", async () => {
@@ -479,8 +609,9 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
     });
     for (let i = 0; i < 3; i++) {
       await repo.savePayoutWithLines(
-        { at: new Date("2026-01-01T08:00:00.000Z"), operatorId: "operator-1", lines: [] },
+        { at: new Date("2026-01-01T08:00:00.000Z"), operatorId: "operator-1" },
         [lineFor(worker.id)],
+        [],
       );
     }
     const query = vi.spyOn(pool, "query");

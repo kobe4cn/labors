@@ -574,6 +574,65 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
   });
 });
 
+// savePayoutWithLines 的原子性（#1307）：注入钩子不在 port 上，契约测
+// 不了；PG 侧在 app/db/postgres-repository.test.ts 用 FK 对不上的 worker
+// 让行 insert 真实失败。放行第一条、第二条抛错：批次、行、条目都不留。
+describe("InMemoryRepository savePayoutWithLines 写账失败不留半批（#1307）", () => {
+  it("failNextLedgerAppend(1)：批次、批次行、账本条目都不留，序号不前进；重试只建一批", async () => {
+    const repo = new InMemoryRepository();
+    const at = new Date("2026-01-05T08:00:00.000Z");
+    const entries: NewLedgerEntry[] = [
+      {
+        at,
+        from: "PAYABLE:worker-1",
+        to: "PAYOUT_PENDING:worker-1",
+        amount: 4_500,
+        memo: "Payout batch pending",
+      },
+      {
+        at,
+        from: "PAYABLE:worker-2",
+        to: "PAYOUT_PENDING:worker-2",
+        amount: 3_000,
+        memo: "Payout batch pending",
+      },
+    ];
+    const lines = [
+      {
+        workerId: "worker-1",
+        amount: 4_500,
+        recovered: 0,
+        accountName: "A Ngata",
+        accountNumber: "01-0123-4567890-12",
+        payableEntryIds: ["entry-1"],
+      },
+    ];
+
+    repo.failNextLedgerAppend(1);
+    await expect(
+      repo.savePayoutWithLines(
+        { at, operatorId: "operator-1" },
+        lines,
+        entries,
+      ),
+    ).rejects.toThrow(/ledger append failed/);
+    expect(await repo.listPayouts()).toEqual([]);
+    expect(await repo.listPayoutLines()).toEqual([]);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 重试（故障一次后钩子自动复位）：三样一起落，批次序号从 1 起
+    const { payout } = await repo.savePayoutWithLines(
+      { at, operatorId: "operator-1" },
+      lines,
+      entries,
+    );
+    expect(payout.seq).toBe(1);
+    expect(await repo.listPayouts()).toEqual([payout]);
+    expect(await repo.listPayoutLines()).toHaveLength(1);
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
+});
+
 // #629 审查补测：fake 的 transitionAssignmentAndJobWithEntries 在账本写入
 // 失败时要像 PG 事务一样整体回滚（PG 由事务自动保证，契约用例覆盖不到
 // fake 的手工恢复）。放行第一笔、第二笔抛错，三处都必须恢复原样。

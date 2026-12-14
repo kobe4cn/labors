@@ -1,5 +1,6 @@
 // 内存 Repository 的 Payout 部分（#466 从 fakes.ts 拆出）。
 
+import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type {
   NewPayoutBatchLine,
   Payout,
@@ -41,17 +42,20 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
   }
 
   async savePayoutWithLines(
-    payout: Omit<Payout, "id" | "seq">,
+    payout: Omit<Payout, "id" | "seq" | "lines">,
     lines: NewPayoutBatchLine[],
+    entries: NewLedgerEntry[],
   ): Promise<{ payout: Payout; lines: PayoutBatchLine[] }> {
+    // 对齐 PG 同一个事务的语义：批次、行、账本条目先全部算好（条目逐条
+    // 过失败钩子，测试用 failNextLedgerAppend 注入），都成功后才一起
+    // 提交，中途抛错时什么都不留，序号也不前进。全程同步，没有 await。
     // 与 PG 相同的落库形状：批次 jsonb lines 写空数组，明细在批次行。
     const saved = copyPayout({
       ...payout,
       lines: [],
       id: crypto.randomUUID(),
-      seq: ++this.payoutSeq,
+      seq: this.payoutSeq + 1,
     });
-    this.payouts.push(saved);
     const savedLines = lines.map((line, index) =>
       copyLine({
         ...line,
@@ -61,7 +65,15 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
         status: "pending",
       }),
     );
+    const savedEntries: LedgerEntry[] = [];
+    for (const entry of entries) {
+      this.maybeFailLedgerAppend();
+      savedEntries.push({ ...entry, id: crypto.randomUUID() });
+    }
+    this.payoutSeq = saved.seq;
+    this.payouts.push(saved);
     this.payoutLines.push(...savedLines);
+    this.ledger.push(...savedEntries);
     return { payout: copyPayout(saved), lines: savedLines.map(copyLine) };
   }
 
