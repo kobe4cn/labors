@@ -4065,6 +4065,15 @@ export function repositoryContract(
         new Set([entry.id]),
       );
 
+      // 同一分录重复落、金额和 reference 不同：保留第一次。按 PaymentIntent
+      // 汇总已退金额（7a-4）依赖这一点，覆盖写会把已退金额算错。
+      await repo.recordGatewayRefund({
+        ...record,
+        amount: 1,
+        reference: "refund-1-retry",
+      });
+      expect(await repo.listGatewayRefunds()).toEqual([record]);
+
       // 多条记录全部读出（不是只读第一条），每条的字段原样带回
       const other = await repo.appendLedgerEntry({
         at: PUBLISHED_AT,
