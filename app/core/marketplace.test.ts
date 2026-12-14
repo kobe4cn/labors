@@ -43,6 +43,7 @@ import { planPayout } from "./payout-summary";
 import { isEvidenceRejectedError } from "./evidence-rejected";
 import { VariationRejectedError } from "./variation-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
+import type { PhotoUpload } from "./marketplace/context";
 import { MAX_PHOTOS } from "./photo-limits";
 import { DEFAULT_TIER_RULES } from "./tier";
 import { VARIATION_RESPONSE_WINDOW_MS } from "./variation";
@@ -5348,12 +5349,17 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
         {
           data: new Uint8Array([1, 2, 3]),
           contentType: "image/png",
+          capturedAt: activeClock.now(),
         },
       ],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
       photos: [
-        { data: new Uint8Array([4, 5]), contentType: "image/png" },
+        {
+          data: new Uint8Array([4, 5]),
+          contentType: "image/png",
+          capturedAt: activeClock.now(),
+        },
         withCapture("after-photo-bytes"),
       ],
       note: { text: "Fridge moved.", lang: "en" },
@@ -5374,12 +5380,17 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
         {
           data: new Uint8Array([1, 2, 3]),
           contentType: "text/html",
+          capturedAt: activeClock.now(),
         },
       ],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
       photos: [
-        { data: new Uint8Array([4, 5]), contentType: "text/html" },
+        {
+          data: new Uint8Array([4, 5]),
+          contentType: "text/html",
+          capturedAt: activeClock.now(),
+        },
         withCapture("after-photo-bytes"),
       ],
       note: { text: "Fridge moved.", lang: "en" },
@@ -5599,12 +5610,12 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
 
-    // worker 路由的实际形状：{ data, contentType }（capturedAt 不传，
-    // 拍摄时间窗口只对提供的值核对）
+    // worker 路由的实际形状：{ data, contentType, capturedAt }
     const next = await marketplace.submitCompletionEvidence("w1", assignment.id, {
       photos: Array.from({ length: MAX_PHOTOS }, (_, index) => ({
         data: new Uint8Array([index + 1]),
         contentType: "image/jpeg",
+        capturedAt: activeClock.now(),
       })),
       note: { text: "Fridge moved.", lang: "en" },
     });
@@ -5710,7 +5721,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(photos.puts).toEqual([]);
   });
 
-  it("照片拍摄时间在两端边界放行，无 capturedAt 本票放行（#409）", async () => {
+  it("照片拍摄时间在两端边界放行（#409）", async () => {
     const { marketplace, photos, assignment, clock } = await grabbedAssignment();
 
     // 下界：正好 Grab 前 10 分钟
@@ -5722,8 +5733,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(checkedIn.status).toBe("checkedIn");
     expect(checkedIn.beforePhotoRefs).toHaveLength(1);
 
-    // 上界：正好提交后 10 分钟（提交时刻 NOW + 1h）；第二张不带
-    // capturedAt（missing 本票放行，7/8 接上客户端后改拒）
+    // 上界：正好提交后 10 分钟（提交时刻 NOW + 1h）
     clock.advance(60 * 60 * 1000);
     const submitted = await marketplace.submitCompletionEvidence(
       "w1",
@@ -5731,14 +5741,96 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       {
         photos: [
           { data: new Uint8Array([2]), capturedAt: new Date(NOW.getTime() + 60 * 60 * 1000 + CAPTURE_TOLERANCE_MS) },
-          { data: new Uint8Array([3]) },
-          "after-photo-bytes",
+          withCapture(new Uint8Array([3])),
+          withCapture("after-photo-bytes"),
         ],
         note: { text: "Fridge moved.", lang: "en" },
       },
     );
     expect(submitted.status).toBe("evidenceSubmitted");
     expect(submitted.evidence?.photoRefs).toHaveLength(3);
+    expect(photos.puts).toHaveLength(4);
+  });
+
+  it("缺拍摄时间的照片被拒（capturedAtMissing，#667）：不上传、不推进状态，原始形式与对象缺省都算 missing", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    // 三种形式都算 missing：原始 Uint8Array、原始 string、对象缺 capturedAt
+    const missingPhotos: PhotoUpload[] = [
+      new Uint8Array([1]),
+      "before-photo-bytes",
+      { data: new Uint8Array([2]) },
+    ];
+    for (const photo of missingPhotos) {
+      const rejected = await marketplace
+        .checkIn("w1", assignment.id, { beforePhotos: [photo] })
+        .catch((error: unknown) => error);
+      expect(isEvidenceRejectedError(rejected)).toBe(true);
+      expect(
+        isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+      ).toBe("capturedAtMissing");
+    }
+
+    // 被拒时不上传照片、状态不变
+    expect(photos.puts).toEqual([]);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+
+    // 完工同样拒：混一张合规的，缺的那张（第一张）整单拒绝
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    for (const photo of missingPhotos) {
+      const rejected = await marketplace
+        .submitCompletionEvidence("w1", assignment.id, {
+          photos: [withCapture(new Uint8Array([2])), photo],
+          note: { text: "Fridge moved.", lang: "en" },
+        })
+        .catch((error: unknown) => error);
+      expect(isEvidenceRejectedError(rejected)).toBe(true);
+      expect(
+        isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+      ).toBe("capturedAtMissing");
+    }
+    expect(photos.puts).toHaveLength(1);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "checkedIn",
+    );
+  });
+
+  it("Rework 重交缺拍摄时间同样被拒（capturedAtMissing，#667）：状态停在 rejected", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture(new Uint8Array([2])),
+        withCapture(new Uint8Array([3])),
+      ],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "Corner missed", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    const rejected = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [withCapture(new Uint8Array([4])), "after-photo-bytes"],
+        note: { text: "Redone.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(rejected)).toBe(true);
+    expect(
+      isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+    ).toBe("capturedAtMissing");
+    // 状态停在 rejected，不上传新照片（已传的 4 张：签到 1 + 首次提交 2
+    // + 打回 1）
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "rejected",
+    );
     expect(photos.puts).toHaveLength(4);
   });
 
@@ -5749,8 +5841,8 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [
-        { data: first, contentType: "image/png" },
-        { data: second, contentType: "image/jpeg" },
+        { data: first, contentType: "image/png", capturedAt: activeClock.now() },
+        { data: second, contentType: "image/jpeg", capturedAt: activeClock.now() },
       ],
     });
     expect(checkedIn.status).toBe("checkedIn");
