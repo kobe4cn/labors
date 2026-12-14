@@ -84,6 +84,9 @@ async function expectStatementWithLineBreaks(card: Locator): Promise<void> {
   }
   const paragraph = card.locator("p.whitespace-pre-line");
   await expect(paragraph).toHaveCount(1);
+  // 隐藏元素的 innerText 退回 textContent（照样含 \n），先锁住可见，
+  // 换行断言才证明是按 whitespace-pre-line 渲染出来的。
+  await expect(paragraph).toBeVisible();
   await expect
     .poll(() => paragraph.innerText())
     .toBe(RAISE_DISPUTE_STATEMENT);
