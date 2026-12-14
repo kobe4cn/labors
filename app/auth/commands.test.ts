@@ -1888,6 +1888,125 @@ describe("命令门面的角色收口", () => {
     }
   });
 
+  it("getAssignment 对组织工单的 Member（含管理员）返回完整数据；非成员、被移出后、没接 organizations 都照旧裁剪（#1135）", async () => {
+    const { marketplace, organizations, repo } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    // A（requester-1）建组织，B（requester-2）是已授权付款的 Member
+    // （写法同下面 #250 describe 的 orgWithMemberB）。
+    const admin = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await admin.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    await admin.addOrganizationMember(org.id, "+64210000011");
+    await admin.setOrganizationMemberPaymentLimit(
+      org.id,
+      "requester-2",
+      String(MAX_PAYMENT_LIMIT_CENTS),
+    );
+    const member = commandsFor(
+      { ...USERS.requester, id: "requester-2", phone: "+64210000011" },
+      marketplace,
+      organizations,
+    );
+    const worker = commandsFor(USERS.worker, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+    // 同一带了 organizations 门面但不是成员的 Requester。
+    const nonMember = commandsFor(
+      { ...USERS.requester, id: "requester-3", phone: "+64210000031" },
+      marketplace,
+      organizations,
+    );
+    // 没接 organizations 的调用（现有路由的两参写法）：哪怕是组织的管理
+    // 员，命令层查不了成员关系，也照旧裁剪。
+    const noOrganizations = commandsFor(USERS.requester, marketplace);
+
+    // Worker 只看得到可见的 Job（#387）：带上与夹具 Worker 常驻 suburb
+    // 同城的地址，可见性预检才放行（写法同上面 #167 的裁剪用例）。
+    const job = await member.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      onBehalfOf: org.id,
+    });
+    const assignment = await worker.grab(job.id);
+    const checkInFix = {
+      lat: -36.848461,
+      lng: 174.763331,
+      accuracyM: 12.6,
+      capturedAt: new Date(NOW.getTime() + 30_000),
+    };
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+      location: checkInFix,
+    });
+    // 提一条 Variation 并由管理员以组织名义拒绝（不扣款），让 variations
+    // 非空：完整视图要带 Variation（#1135 部分 2 验收标准）。
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    await admin.rejectVariation(assignment.id, { onBehalfOf: org.id });
+    await worker.submitCompletionEvidence(assignment.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    // 打回一次，让 rejections 非空：完整视图要带打回记录（#321）。
+    await admin.reject(
+      assignment.id,
+      {
+        reason: { text: "Photo is blurry.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+      },
+      { onBehalfOf: org.id },
+    );
+
+    // Member 与管理员拿到完整数据：照片 ref、定位、完工说明、打回记录。
+    for (const commands of [member, admin, worker, operator]) {
+      const view = await commands.getAssignment(assignment.id);
+      // Check-in 的新数据只写 beforePhotoRefs（#407，不再设旧列）；
+      // 传入的字节经照片仓库存成 ref（fake 从 photo-1 起编号）。
+      expect(view, String(view?.requesterId)).toHaveProperty(
+        "beforePhotoRefs",
+        ["photo-1"],
+      );
+      expect(view).toHaveProperty("checkInLocation");
+      expect(view?.evidence?.photoRefs).toEqual(["photo-2", "photo-3"]);
+      expect(view?.rejections).toHaveLength(1);
+      expect(view?.rejections[0]?.photoRefs).toEqual(["photo-4"]);
+      expect(view?.variations).toHaveLength(1);
+      expect(view?.variations[0]?.note.text).toBe("Tap needs replacing.");
+    }
+
+    // 非成员照旧裁剪（拿掉裁剪这条就红），Assignment 本身仍可见。
+    const trimmed = await nonMember.getAssignment(assignment.id);
+    expect(trimmed).not.toHaveProperty("beforePhotoRefs");
+    expect(trimmed).not.toHaveProperty("checkInLocation");
+    expect(trimmed).not.toHaveProperty("evidence");
+    expect(trimmed?.rejections).toEqual([]);
+    expect(trimmed?.variations).toEqual([]);
+    expect(trimmed).toMatchObject({ id: assignment.id, workerId: "worker-1" });
+
+    // 被移出后下一次回到裁剪结果（成员关系实时查，ADR 0007）。
+    await admin.removeOrganizationMember(org.id, "requester-2");
+    const afterRemoval = await member.getAssignment(assignment.id);
+    expect(afterRemoval).not.toHaveProperty("beforePhotoRefs");
+    expect(afterRemoval).not.toHaveProperty("evidence");
+    expect(afterRemoval?.rejections).toEqual([]);
+    expect(afterRemoval?.variations).toEqual([]);
+
+    // 没接 organizations：命令层无从查成员关系，管理员视角也裁剪。
+    const withoutOrgs = await noOrganizations.getAssignment(assignment.id);
+    expect(withoutOrgs).not.toHaveProperty("beforePhotoRefs");
+    expect(withoutOrgs).not.toHaveProperty("evidence");
+    expect(withoutOrgs?.rejections).toEqual([]);
+    expect(withoutOrgs?.variations).toEqual([]);
+  });
+
   it("publishJob 落库的 requesterId 是会话用户，忽略输入里夹带的值", async () => {
     const { repo, marketplace } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
