@@ -103,6 +103,8 @@ describe("dev-login-code-cli：数据库不可用", () => {
       "发码失败：Error: 未设置 DATABASE_URL：请配置 PostgreSQL 连接串（本地写在 .env），并先跑 npm run db:migrate 建表",
     );
     expect(run.stderr).not.toContain("0000002");
+    expect(run.stderr).not.toContain(WORKER_PHONE);
+    expect(run.stderr).not.toContain("000 0002");
   });
 
   it("连不上数据库：退出码 1，stderr 只有一行，带脱敏后的原因，不带查询参数（手机号、验证码哈希）", () => {
