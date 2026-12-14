@@ -177,8 +177,11 @@ describe("assertExternalServices", () => {
       caught = error;
     }
 
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toBe(
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
       "外部服务配置校验不通过，拒绝启动：\n" +
         `- ${LIVE_SECRET_MESSAGE}\n` +
         `- ${LIVE_PUBLISHABLE_MESSAGE}`,
