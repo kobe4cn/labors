@@ -836,6 +836,60 @@ describe("parseBankReference × 恶意输入用例集", () => {
     },
   );
 
+  // 不可见 / 双向控制字符、单独代理字符与不可见格式字符（#1393）：流水
+  // 号是财务对账用的审计字段，看不见的字符一律拒，没有 text-fields 那
+  // 种「夹在中间放行」的例外。
+  it.each(invisibleAndBidi)(
+    "不可见 / 双向字符 $label：抛 PayoutResultInputError",
+    ({ value }) => {
+      expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
+    },
+  );
+
+  it.each(invisibleFormatting)(
+    "不可见格式字符 $label：抛 PayoutResultInputError",
+    ({ value }) => {
+      expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
+    },
+  );
+
+  // U+FEFF、U+2028 / U+2029 会被 JS trim 当空白剥掉：放在首尾时 trim 之后
+  // 的值看着干净，必须在 trim 之前的原串上拦，不能落库一个肉眼分不出的
+  // 流水号。
+  it.each([
+    { label: "开头的 BOM \\uFEFFTRF-1", value: "\uFEFFTRF-1" },
+    { label: "结尾的 BOM TRF-1\\uFEFF", value: "TRF-1\uFEFF" },
+    { label: "开头的行分隔符 \\u2028TRF-1", value: "\u2028TRF-1" },
+    { label: "结尾的段分隔符 TRF-1\\u2029", value: "TRF-1\u2029" },
+  ])(
+    "首尾的不可见字符 $label：抛 PayoutResultInputError（trim 之前拦）",
+    ({ value }) => {
+      expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
+    },
+  );
+
+  it("不可见字符的错误：code = invalid_bank_reference，信息是固定文案、不带原文", () => {
+    for (const input of ["TRF\u202E123", "\uFEFFTRF-1", "TRF-\uD800123"]) {
+      let caught: unknown;
+      try {
+        parseBankReference(input);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toMatchObject({
+        name: "PayoutResultInputError",
+        code: "invalid_bank_reference",
+        message:
+          "invalid payout result invalid_bank_reference: bank reference must not contain control or invisible characters",
+      });
+    }
+  });
+
+  // 挡的是单独的代理字符：成对的（emoji 一类可见字符）照常放行。
+  it("成对的代理字符（emoji）放行且原样保留", () => {
+    expect(parseBankReference("TRF-\u{1F600}-1")).toBe("TRF-\u{1F600}-1");
+  });
+
   it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
     "$label：放行且原样保留（trim 后）",
     ({ value }) => {

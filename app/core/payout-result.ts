@@ -11,6 +11,13 @@
 
 import { MAX_REJECTION_REASON_LENGTH } from "./acceptance";
 import { isPlausibleId } from "./ids";
+import {
+  BIDI_CONTROL,
+  BIDI_MARKS,
+  INVISIBLE_FORMATTING,
+  ZERO_WIDTH,
+  ZERO_WIDTH_JOINERS,
+} from "./invisible-chars";
 import type { NewLedgerEntry } from "./ledger";
 import type {
   ExclusiveRepository,
@@ -105,6 +112,20 @@ export function isPayoutLineAlreadySettledError(
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 /**
+ * 银行流水号里的不可见或非法字符（#1393）：C1 控制字符、双向控制符与
+ * 双向标记、零宽字符（含 ZWNJ / ZWJ）、不可见格式字符与 U+FFFD，字符类
+ * 从 app/core/invisible-chars.ts 的共享常量拼出。流水号是财务对账用的
+ * 审计字段，看不见的字符一律拒——比 app/core/text-fields.ts 严：那边
+ * 为多语言排版放行 LRM / RLM / ALM 和夹在中间的 ZWJ，流水号里它们
+ * 没有合法用途。按 trim 之前的原串查（U+FEFF、U+2028 / U+2029 会被
+ * JS trim 当空白去掉）；单独的代理字符另用 isWellFormed 挡。
+ */
+const BANK_REFERENCE_INVISIBLE_CHARS = new RegExp(
+  `[\\u0080-\\u009f${BIDI_CONTROL}${BIDI_MARKS}${ZERO_WIDTH}` +
+    `${ZERO_WIDTH_JOINERS}${INVISIBLE_FORMATTING}\\ufffd]`,
+);
+
+/**
  * 校验失败原因（外部输入）：非字符串、含控制字符、trim 后为空、trim 后
  * 超过 MAX_REJECTION_REASON_LENGTH 都抛 invalid_reason，返回 trim 后的
  * 入库值。单行文本，写法对齐 parseRecoveryReason（长度上限与打回理由
@@ -142,8 +163,10 @@ export function parsePayoutFailureReason(input: unknown): string {
 /**
  * 校验银行流水号（外部输入，选填）：只有 undefined 算没填（表单里取不到
  * 是 null，路由层先转成 undefined），其余非字符串都校验失败；含控制
- * 字符同样失败——`" \t "` 是脏输入，不当成没填；trim 后为空串返回
- * undefined；trim 后超过 MAX_BANK_REFERENCE_LENGTH 失败。
+ * 字符同样失败——`" \t "` 是脏输入，不当成没填；含不可见字符（C1、双向
+ * 控制符 / 标记、零宽、格式字符、U+FFFD）或单独代理字符也失败，按
+ * trim 之前的原串查（#1393）；trim 后为空串返回 undefined；trim 后超过
+ * MAX_BANK_REFERENCE_LENGTH 失败。
  */
 export function parseBankReference(input: unknown): string | undefined {
   if (input === undefined) {
@@ -155,10 +178,14 @@ export function parseBankReference(input: unknown): string | undefined {
       "bank reference must be a string",
     );
   }
-  if (CONTROL_CHARS.test(input)) {
+  if (
+    CONTROL_CHARS.test(input) ||
+    BANK_REFERENCE_INVISIBLE_CHARS.test(input) ||
+    !input.isWellFormed()
+  ) {
     throw new PayoutResultInputError(
       "invalid_bank_reference",
-      "bank reference must not contain control characters",
+      "bank reference must not contain control or invisible characters",
     );
   }
   const reference = input.trim();
