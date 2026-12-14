@@ -1406,6 +1406,39 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(financeData.isFinance).toBe(true);
   });
 
+  // 票面：确认入口只对 finance 显示，权限列脏值按 general 处理——loader
+  // 与命令层同样严格比较，不 trim、不忽略大小写（#1295 验收补）。
+  it.each([
+    ['"Finance"（大小写不对）', "Finance"],
+    ['" finance "（带空白）', " finance "],
+    ['"admin"（非法值）', "admin"],
+    ["null（空值）", null],
+  ] as const)(
+    "权限列为 %s 的 Operator：loader 下发 isFinance 为 false",
+    async (_label, permission) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      const dirtyCookie = await createOperator(
+        "operator-dirty",
+        "+64219941098",
+      );
+      const repo = state.repo!;
+      const getUser = repo.getUser.bind(repo);
+      vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+        const user = await getUser(id);
+        return user === undefined
+          ? user
+          : { ...user, operatorPermission: permission as never };
+      });
+
+      const data = await route.loader(
+        loaderArgs(assignmentId, { Cookie: dirtyCookie }),
+      );
+
+      expect(data.isFinance).toBe(false);
+    },
+  );
+
   it.each([PAGE_URL, DATA_URL])(
     "general POST %s（intent=confirm）：抛出 403，账本不变，Dispute 仍待确认",
     async (url) => {
