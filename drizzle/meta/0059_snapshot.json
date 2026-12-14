@@ -1,5 +1,5 @@
 {
-  "id": "bf0c6cab-794e-4125-8bbc-98fb813a7d2b",
+  "id": "bdc32f5a-7518-4a3b-874f-992025805eb7",
   "prevId": "76ee4553-f9d6-488b-894e-738f8e5cd6ed",
   "version": "7",
   "dialect": "postgresql",
@@ -1381,12 +1381,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
-        },
-        "hidden_at": {
-          "name": "hidden_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -1923,6 +1917,13 @@
           "nullsNotDistinct": false,
           "columns": [
             "seq"
+          ]
+        },
+        "payout_line_results_payout_line_id_unique": {
+          "name": "payout_line_results_payout_line_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "payout_line_id"
           ]
         }
       },

@@ -1,0 +1,41 @@
+// smoke:prod 的照片存储接线（#1356，#1302 的 E1）的守护测试。
+//
+// smoke:prod 自己不经过服务进程读写照片：把 spawnServer 里的 S3_* 接线删掉、
+// 或把预置照片改回磁盘存储，服务进程会静默回落到 DiskPhotoStore，冒烟照样
+// 全绿（浏览器上传照片、/photos/:ref 取回的生产构建由 e2e 验证）。接线只在
+// 这一个脚本的源码里，脚本一 import 就 build、起服务，没法经公开接口观察，
+// 所以照 app/conventions.test.ts 的做法读源码断言。
+import { readFileSync } from "node:fs";
+
+import { describe, expect, it } from "vitest";
+
+const source = readFileSync(new URL("./smoke-prod.ts", import.meta.url), "utf8");
+
+/** ProdServer.spawnServer 的函数体：服务进程的 env 只在这里构造。 */
+function spawnServerBody(): string {
+  const start = source.indexOf("private static spawnServer(");
+  // 定位不到就让断言失败：否则 indexOf 在空串上返回 -1，下面的断言会空过。
+  expect(start).toBeGreaterThan(-1);
+  const end = source.indexOf("static async start(", start);
+  expect(end).toBeGreaterThan(start);
+  return source.slice(start, end);
+}
+
+describe("smoke:prod 的照片存储接线", () => {
+  it("起的服务进程的 env 带指向进程内 S3 桩的 S3_*", () => {
+    expect(spawnServerBody()).toContain("...s3Env(stub())");
+  });
+
+  it("S3_* 排在 ...envOverrides 之前：个别服务仍能显式改写变量", () => {
+    const body = spawnServerBody();
+    const s3 = body.indexOf("...s3Env(stub())");
+    const overrides = body.indexOf("...envOverrides");
+    expect(s3).toBeGreaterThan(-1);
+    expect(overrides).toBeGreaterThan(s3);
+  });
+
+  it("不再用磁盘照片存储：两处预置照片都走指向同一个桩的 photoStore()", () => {
+    expect(source).not.toContain("DiskPhotoStore");
+    expect(source.match(/photos: photoStore\(\)/g)).toHaveLength(2);
+  });
+});

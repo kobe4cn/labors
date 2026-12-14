@@ -796,7 +796,8 @@ export const payoutLines = pgTable(
  * 为「已转账」（银行流水号选填）或「失败」（原因必填）。只追加：UPDATE /
  * DELETE 由迁移 0056 的触发器拒绝（写法同 recovery_actions）。登记记录、
  * 批次行改状态与账本条目在同一个事务里写入（recordPayoutLineResult）；
- * 一行只登记一次，由改行状态的条件更新挡下重复登记。
+ * 一行只登记一次，由改行状态的条件更新挡下重复登记，UNIQUE
+ * （payout_line_results_payout_line_id_unique）兜底绕过条件更新的直接写库。
  */
 export const payoutLineResults = pgTable(
   "payout_line_results",
@@ -817,8 +818,10 @@ export const payoutLineResults = pgTable(
     at: at("at"),
   },
   // 存储层兜底（#216）：登记内容与 outcome 的搭配由 core 校验，这里防
-  // 绕过 core 直接写库——已转账没有原因，失败必须带原因。
+  // 绕过 core 直接写库——已转账没有原因，失败必须带原因；一个批次行只
+  // 有一条登记（#1393）。
   (table) => [
+    unique("payout_line_results_payout_line_id_unique").on(table.payoutLineId),
     check(
       "payout_line_results_outcome_check",
       sql`${table.outcome} in ('paid', 'failed')`,

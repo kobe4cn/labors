@@ -1,0 +1,217 @@
+// 进程内 S3 桩（#1356，#1302 的 E1）的测试。桩是给 e2e 与 smoke:prod 起的
+// 生产构建当对象存储用的，所以往返用例走真实的 S3PhotoStore（真 S3Client、
+// 真 HTTP），不用假客户端：path-style 寻址、请求头、Content-Type 的解析都以
+// SDK 实际发出 / 收到的为准。桩自己的 HTTP 契约另用 fetch 直接断言。
+import { randomUUID } from "node:crypto";
+import { connect } from "node:net";
+import {
+  type NetworkInterfaceInfo,
+  networkInterfaces,
+} from "node:os";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  closeServerPhotoStore,
+  getServerPhotoStore,
+} from "../app/photos/photo-store.server";
+import { createS3Client, S3PhotoStore } from "../app/photos/s3-photo-store";
+import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
+
+/** 含非 UTF-8 字节、NUL、CR / LF 的图片字节：中途被当文本转码过就对不上。 */
+const BYTES = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x0d, 0x0a,
+  0x80, 0xc3, 0x28, 0xfe, 0xff, 0x00,
+]);
+
+let stub: S3Stub;
+let client: ReturnType<typeof createS3Client>;
+let store: S3PhotoStore;
+
+beforeEach(async () => {
+  stub = await startS3Stub();
+  client = createS3Client(stub);
+  store = new S3PhotoStore({ client, bucket: stub.bucket });
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await closeServerPhotoStore();
+  await client.destroy();
+  await stub.close();
+});
+
+function objectUrl(bucket: string, key: string): string {
+  return `${stub.endpoint}/${bucket}/${key}`;
+}
+
+/** 本机全部非回环的 IPv4 地址；没有（network none 的容器）时是空数组。 */
+function nonLoopbackIPv4(): string[] {
+  return Object.values(networkInterfaces())
+    .flat()
+    .filter(
+      (iface): iface is NetworkInterfaceInfo =>
+        iface !== undefined && iface.family === "IPv4" && !iface.internal,
+    )
+    .map((iface) => iface.address);
+}
+
+/** host:port 能不能建立 TCP 连接：用来探测桩在哪些地址上监听。 */
+function acceptsConnection(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host, port });
+    // 中间有防火墙丢包时会一直等下去：超时按「连不上」算。
+    socket.setTimeout(5000, () => {
+      socket.destroy();
+      resolve(false);
+    });
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => {
+      resolve(false);
+    });
+  });
+}
+
+describe("S3 桩：真实的 S3PhotoStore 对它往返", () => {
+  it("put 后 get 得到相同的字节与 Content-Type", async () => {
+    const ref = await store.put(BYTES, "image/jpeg");
+
+    const photo = await store.get(ref);
+    expect(photo?.data).toEqual(BYTES);
+    expect(photo?.contentType).toBe("image/jpeg");
+  });
+
+  it("get 合法格式但不存在的 ref 得到 undefined", async () => {
+    expect(await store.get(randomUUID())).toBeUndefined();
+  });
+});
+
+describe("S3 桩：HTTP 契约（fetch 直接请求）", () => {
+  it("PUT /<bucket>/<key> 回 200 并带 ETag", async () => {
+    const response = await fetch(objectUrl(stub.bucket, "photo.bin"), {
+      method: "PUT",
+      headers: { "content-type": "image/png" },
+      body: BYTES,
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("etag")).toMatch(/^"[0-9a-f]+"$/);
+  });
+
+  it("GET /<bucket>/<key> 原样返回存入的 body 和 Content-Type", async () => {
+    await fetch(objectUrl(stub.bucket, "photo.bin"), {
+      method: "PUT",
+      headers: { "content-type": "image/png" },
+      body: BYTES,
+    });
+
+    const response = await fetch(objectUrl(stub.bucket, "photo.bin"));
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(BYTES);
+    expect(response.headers.get("content-type")).toBe("image/png");
+  });
+
+  it("PUT 没带 Content-Type 时 GET 也不带（不替调用方编一个）", async () => {
+    await fetch(objectUrl(stub.bucket, "photo.bin"), {
+      method: "PUT",
+      body: BYTES,
+    });
+
+    const response = await fetch(objectUrl(stub.bucket, "photo.bin"));
+    expect(response.status).toBe(200);
+    expect(response.headers.has("content-type")).toBe(false);
+  });
+
+  it("对象不存在时回 404、Content-Type 是 application/xml，body 含 <Code>NoSuchKey</Code>", async () => {
+    const response = await fetch(objectUrl(stub.bucket, "missing.bin"));
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("content-type")).toBe("application/xml");
+    expect(await response.text()).toContain("<Code>NoSuchKey</Code>");
+  });
+
+  it("对象按 bucket 隔离：另一个 bucket 下的同名 key 互不可见", async () => {
+    await fetch(objectUrl(stub.bucket, "photo.bin"), {
+      method: "PUT",
+      body: BYTES,
+    });
+    // 先确认本 bucket 下确实存进去了，否则下面的 404 可能只是根本没存上。
+    expect((await fetch(objectUrl(stub.bucket, "photo.bin"))).status).toBe(200);
+
+    expect(
+      (await fetch(objectUrl("other-bucket", "photo.bin"))).status,
+    ).toBe(404);
+  });
+
+  it.each([
+    ["DELETE", "/some-bucket/photo.bin", 405],
+    ["POST", "/some-bucket/photo.bin", 405],
+    ["GET", "/some-bucket", 400],
+    ["PUT", "/", 400],
+  ])("不支持的请求 %s %s 回 %i", async (method, path, status) => {
+    const response = await fetch(`${stub.endpoint}${path}`, {
+      method,
+      body: method === "PUT" ? BYTES : undefined,
+    });
+
+    expect(response.status).toBe(status);
+  });
+});
+
+describe("S3 桩：监听地址、配置与关闭", () => {
+  // endpoint 字段是写死的字符串，证明不了实际绑在哪个地址上：改成监听
+  // 0.0.0.0 时它照样是 127.0.0.1。所以真连一次。没有非回环地址的环境
+  // （network none 的容器）无从验证，显式跳过，不当通过。
+  it.skipIf(nonLoopbackIPv4().length === 0)(
+    "只监听 127.0.0.1：回环地址连得上，本机的非回环地址连不上",
+    async () => {
+      expect(stub.endpoint).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      const port = Number(new URL(stub.endpoint).port);
+      // 正向对照：回环地址连得上，证明桩在听、探测本身有效。
+      expect(await acceptsConnection("127.0.0.1", port)).toBe(true);
+      const addresses = nonLoopbackIPv4();
+      expect(addresses.length).toBeGreaterThan(0);
+      for (const address of addresses) {
+        expect(await acceptsConnection(address, port), address).toBe(false);
+      }
+    },
+  );
+
+  it("s3Env 把桩的连接信息摊成 4 个 S3_*，S3_REGION 留空串", () => {
+    expect(s3Env(stub)).toEqual({
+      S3_ENDPOINT: stub.endpoint,
+      S3_BUCKET: stub.bucket,
+      S3_ACCESS_KEY_ID: stub.accessKeyId,
+      S3_SECRET_ACCESS_KEY: stub.secretAccessKey,
+      S3_REGION: "",
+    });
+  });
+
+  it("按 s3Env 配好后，生产组装 getServerPhotoStore 返回 S3PhotoStore，能对桩往返", async () => {
+    // 5 个变量都显式给值：留 undefined 的话 getServerPhotoStore 会去读宿主机 .env。
+    for (const [name, value] of Object.entries(s3Env(stub))) {
+      vi.stubEnv(name, value);
+    }
+    vi.stubEnv("PHOTO_DIR", "");
+
+    const serverStore = getServerPhotoStore();
+    expect(serverStore).toBeInstanceOf(S3PhotoStore);
+
+    const ref = await serverStore.put(BYTES, "image/jpeg");
+    const photo = await serverStore.get(ref);
+    expect(photo?.data).toEqual(BYTES);
+    expect(photo?.contentType).toBe("image/jpeg");
+  });
+
+  it("close() 之后同一个地址不再有服务：再请求失败", async () => {
+    const url = objectUrl(stub.bucket, "photo.bin");
+    // 先确认桩在应答（否则下面的「失败」可能只是地址本来就没人听）。
+    expect((await fetch(url)).status).toBe(404);
+
+    await stub.close();
+
+    await expect(fetch(url)).rejects.toThrow();
+  });
+});
