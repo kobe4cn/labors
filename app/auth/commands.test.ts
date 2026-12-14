@@ -45,6 +45,7 @@ import {
 import { requesterJobRows } from "../requester/job-rows";
 import { saveWorkerProfileFixture } from "../test/worker-routes";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   nonStrings,
@@ -85,7 +86,7 @@ function setup(opts?: { sharePhotos?: boolean }) {
     sms: new FakeSmsSender(),
   }));
   // #250：命令门面第三个参数（Organizations）在这里造好，按用例决定传不传。
-  const organizations = createOrganizations({ repo, clock });
+  const organizations = createOrganizations({ repo, clock, payments });
   // #356：第四个参数（WarrantyClaims）同样按用例决定传不传；#331 起
   // guarantee 要原子记账，store 传同一个 repo；#458 起用例还要直接读
   // store 断言落下的返修单，把它暴露出来。
@@ -508,6 +509,22 @@ const FORBIDDEN_CELLS: Array<{
       c.revokeOrganizationMemberPaymentLimit(
         "00000000-0000-0000-0000-000000000000",
         "requester-1",
+      ),
+  },
+  {
+    command: "startOrganizationPaymentMethodSetup",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.startOrganizationPaymentMethodSetup(
+        "00000000-0000-0000-0000-000000000000",
+      ),
+  },
+  {
+    command: "getOrganizationPaymentMethodSummary",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.getOrganizationPaymentMethodSummary(
+        "00000000-0000-0000-0000-000000000000",
       ),
   },
   {
@@ -6302,6 +6319,13 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("两参调用撤销付款上限", () =>
       plain.revokeOrganizationMemberPaymentLimit(org.id, userB.id),
     );
+    // #1242：发起绑定与读掩码同样只有带 Organizations 门面才有。
+    await expectForbidden("两参调用发起绑定付款方式", () =>
+      plain.startOrganizationPaymentMethodSetup(org.id),
+    );
+    await expectForbidden("两参调用读付款方式掩码", () =>
+      plain.getOrganizationPaymentMethodSummary(org.id),
+    );
   });
 
   it("组织管理命令的 core 错误映射：校验 400、角色 / 管理员 403、查无 404、冲突 409（#185 选 A）", async () => {
@@ -6422,6 +6446,126 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     const revoked = await repo.getOrganizationMember(org.id, userB.id);
     expect("paymentLimitCents" in revoked!).toBe(false);
   });
+
+  it("绑定付款方式命令（#1242，ADR 0010）：worker / operator 即使是 org 的管理员也 403；Member、非成员、不存在的 org 403，网关零调用；管理员走通发起与读掩码", async () => {
+    const { repo, marketplace, payments, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await organizations.register(USERS.requester, {
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+
+    // worker 直接造成 org 的管理员（addMember 只收 requester）：去掉
+    // denyIfNot 后命令会真的建 Customer（core 的 requireAdmin 会放行），
+    // 这条才会变红——403 只能来自角色检查。
+    const workerUser = await repo.createUser({
+      id: "worker-9",
+      phone: "+64210000099",
+      role: "worker",
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: workerUser.id,
+      role: "admin",
+    });
+    const w = commandsFor(workerUser, marketplace, organizations);
+    await expectForbidden("worker 管理员发起绑定", () =>
+      w.startOrganizationPaymentMethodSetup(org.id),
+    );
+    await expectForbidden("worker 管理员读掩码", () =>
+      w.getOrganizationPaymentMethodSummary(org.id),
+    );
+
+    // Member（非管理员）被 core 的 requireAdmin 拒（403）。
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: userB.id,
+      role: "member",
+    });
+    const b = commandsFor(userB, marketplace, organizations);
+    await expectForbidden("Member 发起绑定", () =>
+      b.startOrganizationPaymentMethodSetup(org.id),
+    );
+    await expectForbidden("Member 读掩码", () =>
+      b.getOrganizationPaymentMethodSummary(org.id),
+    );
+
+    // 非成员 requester 同样 403。
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace, organizations);
+    await expectForbidden("非成员发起绑定", () =>
+      c.startOrganizationPaymentMethodSetup(org.id),
+    );
+    await expectForbidden("非成员读掩码", () =>
+      c.getOrganizationPaymentMethodSummary(org.id),
+    );
+
+    // 形状合法但不存在的 org：与「不是管理员」同为 403。
+    await expectForbidden("不存在的 org 发起绑定", () =>
+      a.startOrganizationPaymentMethodSetup(
+        "00000000-0000-0000-0000-000000000000",
+      ),
+    );
+    await expectForbidden("不存在的 org 读掩码", () =>
+      a.getOrganizationPaymentMethodSummary(
+        "00000000-0000-0000-0000-000000000000",
+      ),
+    );
+
+    // 被拒的调用网关零调用、库零写入（AC：网关一次都没被调用）。
+    expect(payments.customers.size).toBe(0);
+    expect(payments.setupIntents.size).toBe(0);
+    expect(
+      await repo.getOrganizationStripeCustomerId(org.id),
+    ).toBeUndefined();
+
+    // 管理员走通：拿到 clientSecret；summary 未绑定为 null，绑定后是掩码。
+    const started = await a.startOrganizationPaymentMethodSetup(org.id);
+    expect(started).toEqual({
+      clientSecret: expect.stringMatching(/^seti_fake_/),
+    });
+    expect(await a.getOrganizationPaymentMethodSummary(org.id)).toBeNull();
+    const intentId = [...payments.setupIntents.keys()][0];
+    await payments.completeSetupIntent(intentId, {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    await repo.setOrganizationPaymentMethod(
+      org.id,
+      payments.setupIntents.get(intentId)!.paymentMethodId!,
+    );
+    expect(await a.getOrganizationPaymentMethodSummary(org.id)).toEqual({
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+  });
+
+  it.each(allMaliciousStrings)(
+    "绑定 / 读掩码的 orgId 形状不合法（$label）：一律先 403，不碰网关（AC3）",
+    async ({ value }) => {
+      const { marketplace, payments, organizations } = setup();
+      const a = commandsFor(USERS.requester, marketplace, organizations);
+      await expectForbidden(`发起绑定 orgId ${value}`, () =>
+        a.startOrganizationPaymentMethodSetup(value),
+      );
+      await expectForbidden(`读掩码 orgId ${value}`, () =>
+        a.getOrganizationPaymentMethodSummary(value),
+      );
+      expect(payments.customers.size).toBe(0);
+      expect(payments.setupIntents.size).toBe(0);
+    },
+  );
 
   it("命令层的 id 校验：NUL 和非字符串各一条走完整路径，一律 403、不落库、不扣款（AC3）", async () => {
     const { repo, marketplace, payments, organizations } = setup();

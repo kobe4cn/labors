@@ -176,6 +176,7 @@ import type {
   LocalizedText,
   Organization,
   OrganizationMember,
+  PaymentMethodSummary,
   Payout,
   User,
   UserRole,
@@ -495,6 +496,23 @@ export interface Commands {
     orgId: string,
     userId: string,
   ): Promise<void>;
+  /**
+   * Organization 管理员发起绑定付款方式（#1242，ADR 0010）：返回
+   * SetupIntent 的 clientSecret 供客户端确认。角色不符、orgId 形状
+   * 不合法、Member / 非成员 / 不存在的 org、门面没接 Organizations
+   * 一律 403，不碰网关。
+   */
+  startOrganizationPaymentMethodSetup(
+    orgId: string,
+  ): Promise<{ clientSecret: string }>;
+  /**
+   * Organization 管理员读已绑定付款方式的掩码信息（#1242，ADR 0010）：
+   * 只透传网关给的 type / brand / last4；还没绑定时返回 null。
+   * 拒绝条件同 startOrganizationPaymentMethodSetup。
+   */
+  getOrganizationPaymentMethodSummary(
+    orgId: string,
+  ): Promise<PaymentMethodSummary | null>;
   /**
    * Member（含管理员）列出 Organization 名下的全部 Job——所有 Member
    * 发布的，不含个人名义发布的（#186，ADR 0007：列表对全体 Member 可
@@ -1779,6 +1797,33 @@ export function commandsFor(
       const orgs = denyIfNoOrganizations();
       try {
         await orgs.revokeMemberPaymentLimit(user, orgId, userId);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    // #1242（ADR 0010）：顺序同 setOrganizationMemberPaymentLimit——
+    // 先角色、再 orgId 形状、再门面；非法 id（含 NUL）在这层挡下，
+    // 绝不进 PostgreSQL，更不碰网关。
+    async startOrganizationPaymentMethodSetup(orgId) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        return await orgs.startPaymentMethodSetup(user, orgId);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    async getOrganizationPaymentMethodSummary(orgId) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        return await orgs.getPaymentMethodSummary(user, orgId);
       } catch (error) {
         throw organizationErrorResponse(error);
       }
