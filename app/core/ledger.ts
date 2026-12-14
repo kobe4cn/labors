@@ -9,7 +9,13 @@ import type { Cents } from "./money";
  * - `SECURED:<jobId>`：平台托管、锁定给某个 Job 的 Secured Amount
  * - `FEE`：平台收取的 Service Fee
  * - `PAYABLE:<workerId>`：Worker 应付，Acceptance 时由 `SECURED:<jobId>` 全额转入（不扣 Retention，ADR 0004）
- * - `PAIDOUT:<workerId>`：Payout（按周汇总转账）时引入，见 #38
+ * - `PAYOUT_PENDING:<workerId>`：待转账（#1308，ADR 0015）。runPayout 建批时
+ *   由 `PAYABLE:<workerId>` 的净额（扣回 Recovery 后）转入；财务登记转账
+ *   后转入 `PAIDOUT:<workerId>`，登记失败则退回 `PAYABLE:<workerId>`
+ *   （#24、#1311）
+ * - `PAIDOUT:<workerId>`：已转账。财务登记批次行「已转账」时由
+ *   `PAYOUT_PENDING:<workerId>` 转入（#1311）；#1307 之前是 runPayout 调
+ *   网关后直接从 `PAYABLE:<workerId>` 转入，见 #38
  * - `GUARANTEE`：平台 Guarantee 资金（#331）。Guarantee 退款从这里出资
  *   赔给 Requester、由 Recovery 记回，净额恒 0（ADR 0004 边界 3：平台
  *   自有资金赔付，不从 Worker 未结的 `PAYABLE:` 预扣）；

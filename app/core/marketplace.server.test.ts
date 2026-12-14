@@ -503,7 +503,7 @@ describe("getServerMarketplace", () => {
     expect(assignment.status).toBe("grabbed");
   });
 
-  it("生产环境：charge / payout 抛「支付网关尚未接入」，且不写库", async () => {
+  it("生产环境：charge 抛「支付网关尚未接入」且不发布；runPayout 不调网关，照常建待转账批次", async () => {
     state.production = true;
     stubFakeSmsEnv();
     const { getServerMarketplace } = await import("./marketplace.server");
@@ -539,7 +539,9 @@ describe("getServerMarketplace", () => {
       expect.objectContaining({ status: "paymentFailed" }),
     ]);
 
-    // payout：先在账本造一笔 PAYABLE 余额，runPayout 转账时调网关。
+    // payout：#1308 起 runPayout 不调网关（ADR 0015），只建「待转账」
+    // 批次——生产环境网关没接入也能建批：先在账本造一笔 PAYABLE 余额，
+    // 给 worker-1 存银行账户（缺账户不入批）。
     await state.repo!.appendLedgerEntry({
       at: new Date(),
       from: "SECURED:job-1",
@@ -548,9 +550,35 @@ describe("getServerMarketplace", () => {
       jobId: "job-1",
       memo: "Acceptance",
     });
-    await expect(marketplace.runPayout("operator-1")).rejects.toThrow(
-      /支付网关尚未接入/,
+    await state.repo!.saveWorkerBankAccount(
+      {
+        userId: "worker-1",
+        accountName: "Worker One",
+        accountNumber: "12-3456-0000000-001",
+      },
+      new Date(),
     );
+    const payout = await marketplace.runPayout("operator-1");
+
+    // 建了批次、行待转账、账本记到 PAYOUT_PENDING（没有 PAIDOUT）。
+    expect((await marketplace.getPayoutBatch(payout.id))!.lines).toEqual([
+      expect.objectContaining({
+        workerId: "worker-1",
+        amount: 1000,
+        recovered: 0,
+        status: "pending",
+      }),
+    ]);
+    const payoutEntries = (await state.repo!.listLedgerEntries()).filter(
+      (entry) => entry.from === "PAYABLE:worker-1",
+    );
+    expect(payoutEntries).toEqual([
+      expect.objectContaining({
+        from: "PAYABLE:worker-1",
+        to: "PAYOUT_PENDING:worker-1",
+        amount: 1000,
+      }),
+    ]);
   });
 
   it("生产缺 AWS 短信配置：getServerMarketplace 第一次组装就抛错，信息含 4 个变量名与「生产」，且不缓存、不建池", async () => {

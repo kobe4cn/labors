@@ -1,6 +1,6 @@
 // Worker 收入页的汇总口径（#686 拆 1/3，只读，不写账本）：从本人的
-// Assignment、账本快照与 Payout 批次算四个数——锁定中、待打款、未结
-// Recovery、已打款累计——和本人的 Payout 记录（倒序）。#686 的口径：
+// Assignment、账本快照与 Payout 批次算五个数——锁定中、待打款、转账中、
+// 未结 Recovery、已打款累计——和本人的 Payout 记录（倒序）。#686 的口径：
 // - locked：本人状态在 IN_PROGRESS_STATUSES 或 disputed 的 Assignment，
 //   各取 SECURED:<jobId> 余额（已含批准的 Variation），只加正数。
 //   Secured Amount 没有对应列，只能从账本取；开始前放弃不记账，同一笔
@@ -11,9 +11,14 @@
 // - recoveryOutstanding / recoveryNextDeduction：直接复用 #334 / #375 的
 //   同一份算法（outstandingRecovery、planPayout），保证「我的」页与
 //   Operator 打款弹窗看到的口径一致。
-// - paidTotal / payouts：从每次 Payout 的 lines 里筛本人那行，amount 是
-//   实付；recovered 缺（老批次 jsonb 没有该字段）或为 0 时不写这个键
-//   （页面不显示这一列的值）。
+// - inTransfer：`PAYOUT_PENDING:<workerId>` 余额（#1308）。runPayout 建批
+//   只记 PAYABLE → PAYOUT_PENDING，财务登记转账（#1311）后才进 PAIDOUT。
+// - paidTotal：`PAIDOUT:<workerId>` 余额（#1308）。不从 Payout 记录累加：
+//   新批次的明细在批次行里、jsonb lines 是空的，待转账的钱也不算已打款。
+// - payouts：仍从 Payout 记录的 jsonb lines 里筛本人那行（#1307 之前调
+//   网关建的历史批次），amount 是实付；recovered 缺（老批次没有该字段）
+//   或为 0 时不写这个键（页面不显示这一列的值）。新批次按行显示由
+//   #1314 做，在那之前不出现在记录里。
 // 金额都是敏感数据：调用方（路由 loader）只下发本函数的返回对象，
 // 不带账本条目、余额表或批次的 reference / operatorId。
 import type { Cents } from "../core/money";
@@ -42,9 +47,14 @@ export interface WorkerEarnings {
   recoveryOutstanding: Cents;
   /** 下一次打款会扣回的 Recovery（与 planPayout 的 recovered 一致）。 */
   recoveryNextDeduction: Cents;
-  /** 已打款累计：历次 Payout 里本人各行实付之和。 */
+  /** 转账中：已入「待转账」批次、财务还没登记转账的钱（PAYOUT_PENDING 余额）。 */
+  inTransfer: Cents;
+  /** 已打款累计：PAIDOUT 余额（财务登记转账后的钱）。 */
   paidTotal: Cents;
-  /** 按时间倒序（Repository 按写入序升序返回）；at 相同保写入序。 */
+  /**
+   * 本人的 Payout 记录（历史批次，按时间倒序，Repository 按写入序升序
+   * 返回；at 相同保写入序）。#1308 起新批次没有 jsonb lines，不在这里。
+   */
   payouts: WorkerEarningsPayout[];
 }
 
@@ -84,14 +94,12 @@ export function workerEarnings(
   const planLine = planPayout(ledgerEntries).lines.find(
     (l) => l.workerId === workerId,
   );
-  let paidTotal: Cents = 0;
   const rows: WorkerEarningsPayout[] = [];
   for (const p of payouts) {
     for (const l of p.lines) {
       if (l.workerId !== workerId) {
         continue;
       }
-      paidTotal += l.amount;
       rows.push({
         id: p.id,
         at: p.at,
@@ -108,7 +116,8 @@ export function workerEarnings(
     payable,
     recoveryOutstanding: outstandingRecovery(ledgerEntries, workerId),
     recoveryNextDeduction: planLine?.recovered ?? 0,
-    paidTotal,
+    inTransfer: snapshot.get(`PAYOUT_PENDING:${workerId}`) ?? 0,
+    paidTotal: snapshot.get(`PAIDOUT:${workerId}`) ?? 0,
     payouts: rows,
   };
 }

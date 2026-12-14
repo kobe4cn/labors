@@ -88,7 +88,7 @@ describe("seedDemo", () => {
     ).toBe(true);
   });
 
-  it("给 worker-1 造出锁定中、待打款和 Payout 记录，worker-2 看不到 worker-1 的数", async () => {
+  it("给 worker-1 造出锁定中、待打款和一个待转账批次，worker-2 看不到 worker-1 的数", async () => {
     const repo = await seededRepo();
     await seedDemo(repo, new InMemoryPhotoStore(), NOW);
 
@@ -102,20 +102,46 @@ describe("seedDemo", () => {
     const w1 = await read("worker-1");
     expect(w1.locked).toBeGreaterThan(0);
     expect(w1.payable).toBeGreaterThan(0);
-    expect(w1.paidTotal).toBeGreaterThan(0);
-    expect(w1.payouts.length).toBeGreaterThanOrEqual(1);
+    // #1308：runPayout 建的是「待转账」批次，钱在转账中，没登记转账前
+    // 不算已打款；新批次没有 jsonb lines，所以也没有 Payout 记录行。
+    expect(w1.inTransfer).toBeGreaterThan(0);
+    expect(w1.paidTotal).toBe(0);
+    expect(w1.payouts).toEqual([]);
 
-    // worker-2 的单没有一张走到 Acceptance：待打款、已打款都是 0，
-    // Payout 记录为空（locked 本来就大于 0，不断言它为 0）。
+    // 批次里 worker-1 一行，待转账，带脚本存的银行账户快照。
+    const [payout] = await repo.listPayouts();
+    expect(payout!.operatorId).toBe("operator-1");
+    expect(payout!.lines).toEqual([]);
+    expect(await repo.listPayoutLines()).toEqual([
+      {
+        id: expect.any(String),
+        payoutId: payout!.id,
+        lineNo: 1,
+        workerId: "worker-1",
+        amount: w1.inTransfer,
+        recovered: 0,
+        status: "pending",
+        accountName: expect.any(String),
+        accountNumber: "12-3456-0000000-001",
+        payableEntryIds: expect.any(Array<string>),
+      },
+    ]);
+    const account = await repo.getWorkerBankAccount("worker-1");
+    expect(account).toMatchObject({ userId: "worker-1", accountNumber: "12-3456-0000000-001" });
+
+    // worker-2 的单没有一张走到 Acceptance：待打款、转账中、已打款都是
+    // 0，Payout 记录为空（locked 本来就大于 0，不断言它为 0）；也没有
+    // 银行账户、不进批次。
     const w2 = await read("worker-2");
     expect(w2.payable).toBe(0);
+    expect(w2.inTransfer).toBe(0);
     expect(w2.paidTotal).toBe(0);
     expect(w2.payouts).toEqual([]);
+    expect(await repo.getWorkerBankAccount("worker-2")).toBeUndefined();
 
     // 时间线自洽（#911 验收补）：Payout 晚于 worker-1 其他单进 PAYABLE
     // 的时刻，早于 afterPayout 单的证据与 Acceptance——否则收入页上
     // 「已打款」会早于它付掉的那笔，或新单的 Acceptance 早于 Payout。
-    const [payout] = await repo.listPayouts();
     const jobs = await repo.listJobs();
     const moving = jobs.find(
       (job) => job.title === "Move packed boxes to a storage unit",
@@ -149,5 +175,32 @@ describe("seedDemo", () => {
     expect(again).toEqual({ created: 0, skipped: true });
     expect(await repo.listJobs()).toHaveLength(DEMO_JOBS.length);
     expect(await repo.listPayouts()).toHaveLength(1);
+    // 银行账户也只有一份（整批跳过，不会走到建批那一步）
+    expect(await repo.listWorkerBankAccounts()).toHaveLength(1);
+  });
+
+  it("worker-1 已有银行账户时沿用，不覆盖成演示账号；批次行的快照是它（#1308）", async () => {
+    const repo = await seededRepo();
+    const mine = {
+      userId: "worker-1",
+      accountName: "Sam Hill",
+      accountNumber: "03-1587-0098765-00",
+    };
+    await repo.saveWorkerBankAccount(mine, new Date(NOW.getTime() - 86_400_000));
+
+    await seedDemo(repo, new InMemoryPhotoStore(), NOW);
+
+    expect(await repo.getWorkerBankAccount("worker-1")).toEqual({
+      ...mine,
+      updatedAt: new Date(NOW.getTime() - 86_400_000),
+    });
+    const lines = await repo.listPayoutLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      workerId: "worker-1",
+      status: "pending",
+      accountName: "Sam Hill",
+      accountNumber: "03-1587-0098765-00",
+    });
   });
 });

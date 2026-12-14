@@ -14,12 +14,27 @@ import {
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import type { Cents } from "../core/money";
-import type { LocalizedText, PhotoStore, Repository } from "../core/ports";
+import type {
+  LocalizedText,
+  PhotoStore,
+  Repository,
+  WorkerBankAccount,
+} from "../core/ports";
 import { isProduction } from "../env.server";
 
 const REQUESTER = "requester-1";
 const WORKER_1 = "worker-1";
 const WORKER_2 = "worker-2";
+
+/**
+ * 演示用的 worker-1 收款账户（#1308）：虚构的户名与新西兰格式的账号，
+ * 只为让演示的 Payout 能建出批次；不是真人的银行信息。
+ */
+const DEMO_BANK_ACCOUNT: Omit<WorkerBankAccount, "updatedAt"> = {
+  userId: WORKER_1,
+  accountName: "Demo Worker",
+  accountNumber: "12-3456-0000000-001",
+};
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -355,14 +370,22 @@ export async function seedDemo(
 
   // #911：分三段——先跑完没有标记的单（sofa 走到 Acceptance，PAYABLE 有
   // 余额；worker-1 的进行中数量也降回 2，新单才抢得进来），触发一次
-  // Payout 留下「已打款累计」，再跑 afterPayout 的单把新的 Secured
-  // Amount 转成「待打款」。Payout.at（now−15min）早于这些单的证据与
+  // Payout 留下一个批次，再跑 afterPayout 的单把新的 Secured Amount
+  // 转成「待打款」。Payout.at（now−15min）早于这些单的证据与
   // Acceptance（now−10min / now−5min）。
+  // #1308（ADR 0015）：runPayout 建的是「待转账」批次，没有银行账户的
+  // Worker 不入批——演示里只有 worker-1 有应付，所以先给 worker-1 存一个
+  // 演示用的收款账户（虚构的账号，新西兰格式），否则整批不入、抛
+  // NothingToPayError。开发者已经在页面上给 worker-1 存过账户时沿用
+  // 那一份，不覆盖。批次行的户名 / 账号快照取自它。
   for (const demo of DEMO_JOBS) {
     if (demo.afterPayout) continue;
     await runDemoJob(marketplace, clock, now, demo);
   }
   clock.set(new Date(now.getTime() - 15 * 60 * 1000));
+  if ((await repo.getWorkerBankAccount(WORKER_1)) === undefined) {
+    await repo.saveWorkerBankAccount(DEMO_BANK_ACCOUNT, clock.now());
+  }
   await marketplace.runPayout("operator-1");
   for (const demo of DEMO_JOBS) {
     if (!demo.afterPayout) continue;

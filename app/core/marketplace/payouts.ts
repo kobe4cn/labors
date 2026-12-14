@@ -8,14 +8,16 @@ import {
 } from "../additional-bonus";
 import { isPlausibleUserId } from "../ids";
 import type { LedgerEntry } from "../ledger";
-import { planPayout } from "../payout-summary";
-import type { Payout, PayoutLine } from "../ports";
+import { draftPayoutBatch, splitPayoutPlan } from "../payout-batch";
+import { planPayout, type PayoutPlanLine } from "../payout-summary";
+import type { Payout, PayoutBatchLine } from "../ports";
 import type { MarketplaceContext } from "./context";
 
 /**
- * runPayout 时没有任何应付（PAYABLE 正余额）：不写 Payout 批次、不记账、
- * 不调网关（#375）。判断在 exclusive("payout") 锁内，并发 / 重复提交的
- * 后到者拿到的就是它；调用方用 isNothingToPayError 判断（打款页映射成 409）。
+ * runPayout 时没有可入批的行——没有应付（PAYABLE 正余额，#375），或
+ * 应付的 Worker 都没有银行账户（ADR 0015）：不写 Payout 批次、不记账、
+ * 不调网关。判断在 exclusive("payout") 锁内，并发 / 重复提交的后到者
+ * 拿到的就是它；调用方用 isNothingToPayError 判断（打款页映射成 409）。
  */
 export class NothingToPayError extends Error {
   constructor() {
@@ -43,13 +45,37 @@ export function isNothingToPayError(
 export interface PayoutCommands {
   getLedger(): Promise<LedgerEntry[]>;
   /**
-   * Operator 触发 Payout：触发时刻之前 Acceptance 的应付（PAYABLE 余额）
-   * 按 Worker 汇总转出（扣除 Recovery），之后的计入下一次。没有应付时
-   * 抛 NothingToPayError：不写批次、不记账、不调网关（#375）。
+   * Operator 触发 Payout（#24、ADR 0015）：触发时刻之前 Acceptance 的应付
+   *（PAYABLE 余额）按 Worker 汇总，扣除 Recovery 后生成「待转账」批次
+   * ——不调支付网关，账本记 `PAYABLE:<w>` → `PAYOUT_PENDING:<w>`，财务
+   * 登记转账后才进 PAIDOUT（#1311）；之后的应付计入下一次。没有银行
+   * 账户的 Worker 不进批次，应付留在 PAYABLE。没有可入批的行时抛
+   * NothingToPayError：不写批次、不记账、不调网关（#375）。
+   *
+   * 返回的 Payout 的 lines 是空数组：新批次的明细在批次行里
+   *（getPayoutBatch / listPayoutLines），jsonb lines 只留给 #1307 之前
+   * 调网关建的历史批次。
    */
   runPayout(operatorId: string): Promise<Payout>;
-  /** 已发生的 Payout 记录（时间、Operator、每位 Worker 的金额）。 */
+  /**
+   * 打款预览（只读，给财务页的确认弹窗用）：这次 runPayout 会入批的
+   * 行（金额、扣回额与随后的批次一致）和有应付但没有银行账户的
+   * Worker。不拿 exclusive("payout") 锁：只是调用那一刻的快照，
+   * runPayout 自己在锁内重算，预览与实际建批之间隔了一次 Payout 时
+   * 以锁内的为准。
+   */
+  previewPayout(): Promise<{
+    lines: PayoutPlanLine[];
+    missingBankAccount: string[];
+  }>;
+  /** 已发生的 Payout 记录（时间、Operator）。新批次的 lines 为空。 */
   listPayouts(): Promise<Payout[]>;
+  /** 一个批次和它的批次行（行按行号排序）；批次不存在时 undefined。 */
+  getPayoutBatch(
+    id: string,
+  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined>;
+  /** 全部批次行，按批次序号、行号排序。 */
+  listPayoutLines(): Promise<PayoutBatchLine[]>;
   /**
    * 发放 Additional Bonus（#161 / #1018）：平台自有资金（BONUS 账户）
    * 记一条 `BONUS → PAYABLE:<workerId>`（不带 jobId，ADR 0004 边界 2），
@@ -71,48 +97,54 @@ export interface PayoutCommands {
 /**
  * 「之前 / 之后 Acceptance」以这次调用读到的余额快照为界，
  * 不比较账本条目的 at：时钟不动时 Acceptance 与 Payout 的时间戳相同。
- * 在 exclusive("payout") 锁里执行：读快照、判空、转账、记账、存批次
- * 是一整段，并发的下一次读到的已是这次记完账的余额。
+ * 在 exclusive("payout") 锁里执行：读快照、判空、查银行账户、去重、
+ * 建批记账是一整段，并发的下一次读到的已是这次记完账的余额。
  */
 export async function executePayout(
   ctx: MarketplaceContext,
   operatorId: string,
 ): Promise<Payout> {
-  const { clock, repo, payments } = ctx;
+  const { clock, repo } = ctx;
   const at = clock.now();
-  // 每位 Worker 的应付、Recovery 扣回、实付都由 planPayout 算（与打款页
-  // 确认弹窗同一个函数，#375）。Recovery 只在这里扣，不在 Guarantee /
+  // 每位 Worker 的应付、Recovery 扣回、实付都由 planPayout 算（打款页
+  // 预览同一个函数，#375）。Recovery 只在这里扣，不在 Guarantee /
   // Acceptance 时动 PAYABLE:（ADR 0004 边界 3），也不延后支付 Job 价格。
-  const plan = planPayout(await repo.listLedgerEntries());
+  const ledgerEntries = await repo.listLedgerEntries();
+  const plan = planPayout(ledgerEntries);
+  // 没有应付不落批次、不记账（#375）：判断在锁内，并发 / 重复提交的
+  // 后到者读到已清零的余额走这里。先判空再去查银行账户和批次行。
   if (plan.lines.length === 0) {
-    // 没有应付不落批次、不记账、不调网关（#375）：判断在锁内，并发 /
-    // 重复提交的后到者读到已清零的余额走这里。
     throw new NothingToPayError();
   }
 
-  const lines: PayoutLine[] = [];
-  for (const { workerId, recovered, amount } of plan.lines) {
-    // 先转账后记账：网关中途失败时，已经付过的 Worker 必须已经记账
-    const { reference } = await payments.payout(workerId, amount);
-    if (recovered > 0) {
-      await repo.appendLedgerEntry({
-        at: clock.now(),
-        from: `PAYABLE:${workerId}`,
-        to: `RECOVERY:${workerId}`,
-        amount: recovered,
-        memo: "Recovery",
-      });
-    }
-    await repo.appendLedgerEntry({
-      at: clock.now(),
-      from: `PAYABLE:${workerId}`,
-      to: `PAIDOUT:${workerId}`,
-      amount,
-      memo: "Payout",
-    });
-    lines.push({ workerId, amount, reference, recovered });
+  // 有没有银行账户只看这一次查出的列表，不对每个 Worker 单独查。
+  const [accounts, existingLines] = await Promise.all([
+    repo.listWorkerBankAccounts(),
+    repo.listPayoutLines(),
+  ]);
+  const { lines: planLines } = splitPayoutPlan(plan, accounts);
+  // 应付的 Worker 都没有银行账户：同样没有可入批的行，应付留在 PAYABLE。
+  if (planLines.length === 0) {
+    throw new NothingToPayError();
   }
-  return repo.savePayout({ at, operatorId, lines });
+
+  // 批次行与账本条目（先 `PAYABLE:<w>` → `RECOVERY:<w>` 的扣回，再
+  // `PAYABLE:<w>` → `PAYOUT_PENDING:<w>` 的净额）由 savePayoutWithLines
+  // 同一个事务写入：锁内不许先 appendLedgerEntry，否则会出现钱停在
+  // PAYOUT_PENDING 却没有批次行（#1307 验收）。
+  const draft = draftPayoutBatch({
+    at,
+    planLines,
+    accounts,
+    ledgerEntries,
+    existingLines,
+  });
+  const { payout } = await repo.savePayoutWithLines(
+    { at, operatorId },
+    draft.lines,
+    draft.entries,
+  );
+  return payout;
 }
 
 export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
@@ -129,12 +161,31 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       }
       // 互斥由 Repository 的 exclusive 提供（fake 是进程内 promise 链，
       // PostgreSQL 是 advisory lock）：并发 / 跨进程的下一次等这一次
-      // 记账完成后才读余额快照，读到 0 就抛 NothingToPayError、不落批次。
+      // 建批记账完成后才读余额快照，读到 0 就抛 NothingToPayError、不落
+      // 批次。去重（已覆盖的 PAYABLE 条目）也在这把锁里算。
       return repo.exclusive("payout", () => executePayout(ctx, operatorId));
+    },
+
+    async previewPayout() {
+      // 与 executePayout 共用 planPayout 和 splitPayoutPlan：预览里能入批
+      // 的 Worker、金额就是随后建批的（锁内重算，见接口注释）。
+      const [ledgerEntries, accounts] = await Promise.all([
+        repo.listLedgerEntries(),
+        repo.listWorkerBankAccounts(),
+      ]);
+      return splitPayoutPlan(planPayout(ledgerEntries), accounts);
     },
 
     listPayouts() {
       return repo.listPayouts();
+    },
+
+    getPayoutBatch(id) {
+      return repo.getPayoutBatch(id);
+    },
+
+    listPayoutLines() {
+      return repo.listPayoutLines();
     },
 
     async grantAdditionalBonus(operatorId, workerId, amount, reason) {

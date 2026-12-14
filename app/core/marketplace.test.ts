@@ -75,6 +75,7 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
+import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -10346,7 +10347,7 @@ describe("advanceToNow / runPayout", () => {
   /**
    * 给 Worker 造账号与收款银行账户（#1308，ADR 0015）：没有银行账户的
    * Worker 不进批次；fake 的 saveWorkerBankAccount 要求用户已存在。
-   * 户名、账号按 workerId 派生，账号是合法的新西兰格式。
+   * 户名、账号用共用的夹具派生（app/test/worker-routes.ts）。
    */
   async function bankedWorker(repo: InMemoryRepository, workerId: string) {
     await repo.createUser({
@@ -10354,14 +10355,7 @@ describe("advanceToNow / runPayout", () => {
       phone: `+64219990${workerId.replace(/\D/g, "").padStart(3, "0")}`,
       role: "worker",
     });
-    await repo.saveWorkerBankAccount(
-      {
-        userId: workerId,
-        accountName: `Worker ${workerId}`,
-        accountNumber: `12-3456-00000${workerId.replace(/\D/g, "")}-000`,
-      },
-      NOW,
-    );
+    await saveWorkerBankAccountFixture(repo, workerId, NOW);
   }
 
   /** 账本里记到某账户的条目 id（按账本顺序）。 */
@@ -10399,7 +10393,7 @@ describe("advanceToNow / runPayout", () => {
         recovered: 0,
         status: "pending",
         accountName: "Worker w1",
-        accountNumber: "12-3456-000001-000",
+        accountNumber: "12-3456-0000001-000",
         payableEntryIds: w1Entries,
       },
     ]);
@@ -10422,7 +10416,7 @@ describe("advanceToNow / runPayout", () => {
         recovered: 0,
         status: "pending",
         accountName: "Worker w2",
-        accountNumber: "12-3456-000002-000",
+        accountNumber: "12-3456-0000002-000",
         payableEntryIds: await entryIdsTo(marketplace, "PAYABLE:w2"),
       },
     ]);
@@ -10745,7 +10739,7 @@ describe("advanceToNow / runPayout", () => {
     // w2 补上银行账户后，下一次批次只有 w2
     clock.advance(hour);
     await repo.saveWorkerBankAccount(
-      { userId: "w2", accountName: "Worker w2", accountNumber: "12-3456-000002-000" },
+      { userId: "w2", accountName: "Worker w2", accountNumber: "12-3456-0000002-000" },
       clock.now(),
     );
     const second = await marketplace.runPayout("op-2");
@@ -10756,7 +10750,7 @@ describe("advanceToNow / runPayout", () => {
         amount: 10_000,
         status: "pending",
         accountName: "Worker w2",
-        accountNumber: "12-3456-000002-000",
+        accountNumber: "12-3456-0000002-000",
         payableEntryIds: await entryIdsTo(marketplace, "PAYABLE:w2"),
       },
     ]);
@@ -10876,7 +10870,7 @@ describe("grantAdditionalBonus（#161）", () => {
       {
         userId: workerId,
         accountName: `Worker ${workerId}`,
-        accountNumber: "12-3456-000001-000",
+        accountNumber: "12-3456-0000001-000",
       },
       NOW,
     );
