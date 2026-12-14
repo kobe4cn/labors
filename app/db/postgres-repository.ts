@@ -51,6 +51,7 @@ import type {
   User,
   UserRole,
   Variation,
+  WorkerBankAccount,
   WorkerCredential,
   WorkerProfile,
   WorkerTierStats,
@@ -117,6 +118,7 @@ type OrganizationRow = typeof schema.organizations.$inferSelect;
 type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
+type WorkerBankAccountRow = typeof schema.workerBankAccounts.$inferSelect;
 type WorkerCredentialRow = typeof schema.workerCredentials.$inferSelect;
 type RatingRow = typeof schema.ratings.$inferSelect;
 type TierRuleRow = typeof schema.tierRules.$inferSelect;
@@ -596,6 +598,18 @@ function workerProfileValues(profile: WorkerProfile) {
     quietEnd: profile.quietEnd ?? null,
     dailySmsLimit: profile.dailySmsLimit ?? null,
     updatedAt: new Date(),
+  };
+}
+
+/** worker_bank_accounts 行到 WorkerBankAccount（#1305）：Date 复制返回。 */
+function workerBankAccountFromRow(
+  row: WorkerBankAccountRow,
+): WorkerBankAccount {
+  return {
+    userId: row.userId,
+    accountName: row.accountName,
+    accountNumber: row.accountNumber,
+    updatedAt: new Date(row.updatedAt),
   };
 }
 
@@ -2354,6 +2368,72 @@ export class PostgresRepository implements Repository {
       .from(schema.workerProfiles)
       .orderBy(schema.workerProfiles.userId);
     return rows.map(workerProfileFromRow);
+  }
+
+  async getWorkerBankAccount(
+    userId: string,
+  ): Promise<WorkerBankAccount | undefined> {
+    // 同 getWorkerProfile / getUser（#325）：路由 / 表单传来的 userId 先过形状检查。
+    if (!isPlausibleUserId(userId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerBankAccounts)
+      .where(eq(schema.workerBankAccounts.userId, userId));
+    return rows.length === 0 ? undefined : workerBankAccountFromRow(rows[0]);
+  }
+
+  async saveWorkerBankAccount(
+    account: Omit<WorkerBankAccount, "updatedAt">,
+    at: Date,
+  ): Promise<WorkerBankAccount> {
+    // 形状非法的 userId 不查库（同 getWorkerProfile），也不把非法原串拼进错误信息。
+    if (!isPlausibleUserId(account.userId)) {
+      throw new Error("saveWorkerBankAccount: user not found");
+    }
+    const updatedAt = new Date(at);
+    try {
+      // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveWorkerProfile）。
+      const rows = await this.db
+        .insert(schema.workerBankAccounts)
+        .values({
+          userId: account.userId,
+          accountName: account.accountName,
+          accountNumber: account.accountNumber,
+          updatedAt,
+        })
+        .onConflictDoUpdate({
+          target: schema.workerBankAccounts.userId,
+          set: {
+            accountName: account.accountName,
+            accountNumber: account.accountNumber,
+            updatedAt,
+          },
+        })
+        .returning();
+      return workerBankAccountFromRow(rows[0]);
+    } catch (error) {
+      if (
+        isForeignKeyViolationOn(
+          error,
+          "worker_bank_accounts_user_id_users_id_fk",
+        )
+      ) {
+        // 只带 userId，不挂原错误作 cause：DrizzleQueryError 的 message /
+        // stack 带查询参数（完整账号与户名，隐私红线）。
+        throw new Error(`saveWorkerBankAccount: user ${account.userId} not found`);
+      }
+      // 其余写库错误同样剥离查询参数（同 savePayoutWithLines，#1307）。
+      throw redactedDbError("saveWorkerBankAccount", error);
+    }
+  }
+
+  async listWorkerBankAccounts(): Promise<WorkerBankAccount[]> {
+    // 一次查出全部（顺序契约上不做保证，按 userId 排便于复现）。
+    const rows = await this.db
+      .select()
+      .from(schema.workerBankAccounts)
+      .orderBy(schema.workerBankAccounts.userId);
+    return rows.map(workerBankAccountFromRow);
   }
 
   async claimJobPush(input: {

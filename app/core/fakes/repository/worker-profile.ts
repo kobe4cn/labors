@@ -1,7 +1,9 @@
 // 内存 Repository 的 Worker 资料部分（#466 从 fakes.ts 拆出）。
 
+import { isPlausibleUserId } from "../../ids";
 import { DuplicatePendingCredentialError } from "../../ports/worker-profile";
 import type {
+  WorkerBankAccount,
   WorkerCredential,
   WorkerProfile,
   WorkerProfileRepository,
@@ -14,6 +16,16 @@ function copyWorkerProfile(profile: WorkerProfile): WorkerProfile {
     ...profile,
     categoryIds: [...profile.categoryIds],
     equipment: [...profile.equipment],
+  };
+}
+
+/** Worker 银行账户存取都复制（#1305），调用方改 Date 或字段不动存储。 */
+function copyWorkerBankAccount(account: WorkerBankAccount): WorkerBankAccount {
+  return {
+    userId: account.userId,
+    accountName: account.accountName,
+    accountNumber: account.accountNumber,
+    updatedAt: new Date(account.updatedAt),
   };
 }
 
@@ -66,6 +78,38 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
   async listWorkerProfiles(): Promise<WorkerProfile[]> {
     // 插入顺序返回（顺序契约上不做保证，调用方别依赖）。
     return [...this.workerProfiles.values()].map(copyWorkerProfile);
+  }
+
+  /** Worker 收款银行账户（#1305）：键是 userId，每个 Worker 至多一条。 */
+  private readonly workerBankAccounts = new Map<string, WorkerBankAccount>();
+
+  async getWorkerBankAccount(userId: string): Promise<WorkerBankAccount | undefined> {
+    const stored = this.workerBankAccounts.get(userId);
+    return stored === undefined ? undefined : copyWorkerBankAccount(stored);
+  }
+
+  async saveWorkerBankAccount(
+    account: Omit<WorkerBankAccount, "updatedAt">,
+    at: Date,
+  ): Promise<WorkerBankAccount> {
+    // 与 PG 一致：形状非法的 userId 直接拒绝，不把非法原串拼进错误信息。
+    if (!isPlausibleUserId(account.userId)) {
+      throw new Error("saveWorkerBankAccount: user not found");
+    }
+    // 用户不存在抛错，错误信息只带 userId（同 updateUserDisplayName）。
+    // PG 靠 worker_bank_accounts → users 的外键挡，这里查 users。
+    if (!this.users.has(account.userId)) {
+      throw new Error(`saveWorkerBankAccount: user ${account.userId} not found`);
+    }
+    // 按 userId 覆盖（与 PG 的 upsert 同语义）；检查与写入之间没有 await。
+    const saved = copyWorkerBankAccount({ ...account, updatedAt: at });
+    this.workerBankAccounts.set(account.userId, saved);
+    return copyWorkerBankAccount(saved);
+  }
+
+  async listWorkerBankAccounts(): Promise<WorkerBankAccount[]> {
+    // 插入顺序返回（顺序契约上不做保证，调用方别依赖）。
+    return [...this.workerBankAccounts.values()].map(copyWorkerBankAccount);
   }
 
   async claimJobPush(input: {

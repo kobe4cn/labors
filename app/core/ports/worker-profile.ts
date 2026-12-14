@@ -71,6 +71,19 @@ export interface WorkerProfile {
   dailySmsLimit?: number;
 }
 
+/**
+ * Worker 的收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
+ * 按 userId 覆盖保存。accountNumber 是 parseNzBankAccount 规范化后的
+ * `BB-bbbb-AAAAAAA-SSS`；完整账号与户名是隐私数据，不进日志、不进错误
+ * 信息，只有财务路由与导出能读完整账号，页面只显示掩码。
+ */
+export interface WorkerBankAccount {
+  userId: string;
+  accountName: string;
+  accountNumber: string;
+  updatedAt: Date;
+}
+
 /** Worker 资料的持久化（#466 从 Repository 拆出）。 */
 export interface WorkerProfileRepository {
   /**
@@ -84,6 +97,24 @@ export interface WorkerProfileRepository {
    * Worker 数，不另做服务端过滤）。顺序不做保证，调用方别依赖。
    */
   listWorkerProfiles(): Promise<WorkerProfile[]>;
+  /**
+   * Worker 收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
+   * 没存过时返回 undefined。完整账号只给财务路由和导出读，页面上用
+   * maskNzBankAccount 掩码后展示。
+   */
+  getWorkerBankAccount(userId: string): Promise<WorkerBankAccount | undefined>;
+  /**
+   * 覆盖保存 Worker 收款银行账户，记录传入的 updatedAt（at）。账号与户名
+   * 已由调用方校验（parseNzBankAccount / parseBankAccountName），仓库不查。
+   * 用户不存在时抛错，错误信息只带 userId，不带账号、户名，也不挂底层
+   * cause（数据库报错带查询参数）。
+   */
+  saveWorkerBankAccount(
+    account: Omit<WorkerBankAccount, "updatedAt">,
+    at: Date,
+  ): Promise<WorkerBankAccount>;
+  /** 一次查出全部已保存的 Worker 银行账户；顺序不做保证，调用方别依赖。 */
+  listWorkerBankAccounts(): Promise<WorkerBankAccount[]>;
   /**
    * 新 Job 推送的去重记录（#648）：同一 (jobId, workerId) 只推一次，
    * 用 insert … on conflict do nothing 抢占，抢到返回 true。带
