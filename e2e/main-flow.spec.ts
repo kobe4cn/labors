@@ -15,7 +15,11 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
-import { formatDayKey, localDayKey } from "../app/i18n/datetime";
+import {
+  formatDateTime,
+  formatDayKey,
+  localDayKey,
+} from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, repo } from "./support/db";
 import { switchLang } from "./support/lang";
@@ -4107,15 +4111,13 @@ test.describe.serial("主链路", () => {
       .filter({ has: page.getByText("Time Window", { exact: true }) });
     await expect(timeWindowCard.getByRole("heading")).toHaveCount(0);
 
-    await checkIn("worker-1", assignmentId);
+    const checkedIn = await checkIn("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Checked in");
 
-    await submitEvidence("worker-1", assignmentId);
+    const evidenceSubmitted = await submitEvidence("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Evidence submitted");
 
-    // 待验收：详情页出现验收区——开工前 / 完工后照片（夹具不带定位，
-    // 水印按 #49 决定 4 对 Requester 显示「Location not provided」）与
-    // 完工说明原文。
+    // 待验收：详情页出现验收区——开工前 / 完工后照片与完工说明原文。
     await expect(
       page.getByRole("heading", { name: "Before start" }),
     ).toBeVisible();
@@ -4125,7 +4127,24 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("All done, photos attached."),
     ).toBeVisible();
-    await expect(page.getByText("Location not provided").first()).toBeVisible();
+    // 水印按完整文字断言（#412）：夹具不带定位、每张照片带自己的拍摄
+    // 时间，对 Requester 显示「拍摄时间 · Location not provided」（#49
+    // 决定 4 的「未提供定位」在后面）。夹具给 Check-in 1 张、完工 2 张
+    // 照片各带时间，水印按页面顺序（开工前在前、完工后在后）逐个核对。
+    const checkInTimes = checkedIn.beforePhotoCapturedAt ?? [];
+    const evidenceTimes = evidenceSubmitted.evidence?.photoCapturedAt ?? [];
+    expect(checkInTimes).toHaveLength(1);
+    expect(evidenceTimes).toHaveLength(2);
+    const watermarkLayers = page.locator('main img[src^="/photos/"] + p');
+    await expect(watermarkLayers).toHaveCount(3);
+    await expect(watermarkLayers).toHaveText([
+      ...checkInTimes,
+      ...evidenceTimes,
+    ].map((at) => `${formatDateTime(at, "en")} · Location not provided`));
+    // 不再有不带拍摄时间的「Location not provided」。
+    await expect(
+      page.getByText("Location not provided", { exact: true }),
+    ).toHaveCount(0);
 
     // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
     // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。

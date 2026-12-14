@@ -873,6 +873,9 @@ type AcceptanceData = {
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
   evidencePhotoSrcs: string[];
+  /** 每张照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串；
+   * 没有拍摄时间的照片（旧数据）没有键。 */
+  photoCapturedAt: Record<string, string>;
   noteText: string;
   evidenceLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
@@ -904,6 +907,16 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
     expect(acceptance.evidencePhotoSrcs).toEqual(
       assignment.evidence!.photoRefs.map((ref) => `/photos/${ref}`),
     );
+    // 每张照片自己的拍摄时间（#412）：Check-in 照片和完工照片各按自己的
+    // ref 下发，值是 ISO 字符串（不是 Date）。withCapture 取的是测试时钟
+    // 的当前时刻，是确定值。
+    const capturedIso = workerRouteState.clock!.now().toISOString();
+    expect(acceptance.photoCapturedAt).toEqual({
+      [`/photos/${assignment.beforePhotoRefs![0]}`]: capturedIso,
+      ...Object.fromEntries(
+        assignment.evidence!.photoRefs.map((ref) => [`/photos/${ref}`, capturedIso]),
+      ),
+    });
     expect(acceptance.noteText).toBe("All done.");
     expect(acceptance.evidenceLocation).toEqual({
       ...EVIDENCE_LOCATION,
@@ -938,6 +951,125 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
     expect(result.acceptance!.beforePhotoSrcs).toEqual(
       checkedIn.beforePhotoRefs!.map((ref) => `/photos/${ref}`),
     );
+    // 拍摄时间（#412）按 ref 对应：2 张 Check-in + 2 张完工照片，四张
+    // 各有一项，键正好是下发的四个照片 src。
+    const acceptance = result.acceptance!;
+    const capturedIso = workerRouteState.clock!.now().toISOString();
+    expect(Object.keys(acceptance.photoCapturedAt).sort()).toEqual(
+      [
+        ...acceptance.beforePhotoSrcs,
+        ...acceptance.evidencePhotoSrcs,
+      ].sort(),
+    );
+    expect(acceptance.photoCapturedAt).toEqual({
+      ...Object.fromEntries(
+        acceptance.beforePhotoSrcs.map((src) => [src, capturedIso]),
+      ),
+      ...Object.fromEntries(
+        acceptance.evidencePhotoSrcs.map((src) => [src, capturedIso]),
+      ),
+    });
+  });
+
+  it("拍摄时间按 ref 对应、不按合并后的下标（#412）：旧单值 beforePhotoRef 排在最前也不让新列的照片错位，它自己没有时间", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    // 旧数据 + 新数据混排：旧单值列 1 张（没有时间），新列 2 张各有时间，
+    // 完工照片 2 张各有时间。合并后的顺序是「旧、新 1、新 2」，按合并
+    // 下标配对会把新列的时间整体错位一格。
+    const LEGACY_REF = "legacy-before-ref";
+    const CHECK_IN_TIMES = [
+      new Date("2027-01-10T06:40:00.000Z"),
+      new Date("2027-01-10T06:45:00.000Z"),
+    ];
+    const EVIDENCE_TIMES = [
+      new Date("2027-01-10T07:10:00.000Z"),
+      new Date("2027-01-10T07:15:00.000Z"),
+    ];
+    const overwritten = await workerRouteState.repo!.transitionAssignment(
+      {
+        ...assignment,
+        beforePhotoRef: LEGACY_REF,
+        beforePhotoRefs: ["before-new-1", "before-new-2"],
+        beforePhotoCapturedAt: CHECK_IN_TIMES,
+        evidence: {
+          ...assignment.evidence!,
+          photoRefs: ["after-1", "after-2"],
+          photoCapturedAt: EVIDENCE_TIMES,
+        },
+      },
+      {
+        status: "evidenceSubmitted",
+        rejections: assignment.rejections.length,
+        variations: assignment.variations.length,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    expect(overwritten).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { acceptance: AcceptanceData | null };
+
+    expect(result.acceptance).not.toBeNull();
+    const acceptance = result.acceptance!;
+    expect(acceptance.beforePhotoSrcs).toEqual([
+      `/photos/${LEGACY_REF}`,
+      "/photos/before-new-1",
+      "/photos/before-new-2",
+    ]);
+    expect(acceptance.photoCapturedAt).toEqual({
+      "/photos/before-new-1": CHECK_IN_TIMES[0].toISOString(),
+      "/photos/before-new-2": CHECK_IN_TIMES[1].toISOString(),
+      "/photos/after-1": EVIDENCE_TIMES[0].toISOString(),
+      "/photos/after-2": EVIDENCE_TIMES[1].toISOString(),
+    });
+  });
+
+  it("旧数据没有拍摄时间（#412）：只有旧单值 beforePhotoRef、两组都没有时间键时，photoCapturedAt 是空对象", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    // 旧数据的形状：Check-in 只有单值列 beforePhotoRef，没有新列、没有
+    // 两组的拍摄时间键。
+    const overwritten = await workerRouteState.repo!.transitionAssignment(
+      {
+        ...assignment,
+        beforePhotoRef: "legacy-before-ref",
+        beforePhotoRefs: undefined,
+        beforePhotoCapturedAt: undefined,
+        evidence: {
+          ...assignment.evidence!,
+          photoRefs: ["legacy-after-1", "legacy-after-2"],
+          photoCapturedAt: undefined,
+        },
+      },
+      {
+        status: "evidenceSubmitted",
+        rejections: assignment.rejections.length,
+        variations: assignment.variations.length,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    expect(overwritten).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { acceptance: AcceptanceData | null };
+
+    expect(result.acceptance).not.toBeNull();
+    const acceptance = result.acceptance!;
+    // 夹具确实是旧数据的形状：照片照常下发（Check-in 1 张 + 完工 2 张）。
+    expect(acceptance.beforePhotoSrcs).toEqual(["/photos/legacy-before-ref"]);
+    expect(acceptance.evidencePhotoSrcs).toEqual([
+      "/photos/legacy-after-1",
+      "/photos/legacy-after-2",
+    ]);
+    // 没有任何一张照片有拍摄时间。
+    expect(acceptance.photoCapturedAt).toEqual({});
   });
 
   it("带已批准 Variation 时 payableCents 计入（Job 价格 + 已批准金额）", async () => {
