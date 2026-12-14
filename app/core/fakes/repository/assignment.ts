@@ -79,6 +79,14 @@ function copyAssignment(assignment: Assignment): Assignment {
     ...(assignment.beforePhotoRefs === undefined
       ? {}
       : { beforePhotoRefs: [...assignment.beforePhotoRefs] }),
+    // 拍摄时间逐项拷 Date（#412），两层深拷贝（新数组 + 每个 Date 新建）
+    ...(assignment.beforePhotoCapturedAt === undefined
+      ? {}
+      : {
+          beforePhotoCapturedAt: assignment.beforePhotoCapturedAt.map(
+            (at) => new Date(at.getTime()),
+          ),
+        }),
     evidence:
       assignment.evidence === undefined
         ? undefined

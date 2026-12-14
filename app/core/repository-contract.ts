@@ -1328,6 +1328,79 @@ export function repositoryContract(
       expect(readBack).not.toHaveProperty("beforePhotoRefs");
     });
 
+    it("transitionAssignment 存取 beforePhotoCapturedAt：有值时原样读回（Date[]，顺序不变）；没有时返回对象不带这个键（#412）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      // 至少两项、毫秒不同，且故意让后一项早于前一项，证明顺序不变。
+      const capturedAt = [
+        new Date("2026-01-05T09:05:01.123Z"),
+        new Date("2026-01-05T09:04:59.456Z"),
+      ];
+      const checkedIn: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRefs: ["photo-before-2", "photo-before-3"],
+        beforePhotoCapturedAt: capturedAt,
+      };
+      expect(
+        await repo.transitionAssignment(checkedIn, {
+          status: "grabbed",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+          disputed: false,
+        }),
+      ).toEqual(checkedIn);
+      const read = await repo.getAssignment(claimed.id);
+      expect(read?.beforePhotoCapturedAt).toEqual(capturedAt);
+      // 存进库里的拍摄时间要还原成 Date，不是 ISO 字符串
+      for (const at of read?.beforePhotoCapturedAt ?? []) {
+        expect(at).toBeInstanceOf(Date);
+      }
+      // 顺序不变：后一项写的是更早的时刻
+      const order = read?.beforePhotoCapturedAt;
+      expect(order?.[1]).toEqual(capturedAt[1]);
+      expect(order?.[1]?.getTime()).toBeLessThan(
+        order?.[0]?.getTime() ?? Infinity,
+      );
+
+      // 存取都是副本（验收补）：改调用方传入的数组与 Date、改读回结果的
+      // 数组与 Date，重新读回都不受影响——数组和每个 Date 都不能共享引用。
+      const expected = [
+        new Date("2026-01-05T09:05:01.123Z"),
+        new Date("2026-01-05T09:04:59.456Z"),
+      ];
+      capturedAt.push(new Date("2026-01-05T09:06:00.000Z"));
+      capturedAt[0].setTime(0);
+      read!.beforePhotoCapturedAt!.push(new Date("2026-01-05T09:06:00.000Z"));
+      read!.beforePhotoCapturedAt![1].setTime(0);
+      const reread = await repo.getAssignment(claimed.id);
+      expect(reread?.beforePhotoCapturedAt).toEqual(expected);
+
+      // 整体覆盖：再推一版不带 beforePhotoCapturedAt，列被置回 NULL，
+      // 读回没有这个键（#412：与本票新增的写入面无关，覆盖语义同
+      // beforePhotoRefs）。
+      const without: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:06:00.000Z"),
+        beforePhotoRefs: ["photo-before-2", "photo-before-3"],
+      };
+      expect(
+        await repo.transitionAssignment(without, {
+          status: "checkedIn",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+          disputed: false,
+        }),
+      ).toEqual(without);
+      const readBack = await repo.getAssignment(claimed.id);
+      expect(readBack).not.toHaveProperty("beforePhotoCapturedAt");
+    });
+
     it("transitionAssignment 推进到 evidenceSubmitted / accepted 后，证据与时间完整读回", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");
