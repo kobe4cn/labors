@@ -222,6 +222,40 @@ export interface DisputeLossEvent {
   at: Date;
 }
 
+/** Bad-faith Flag 的一次动作：flag = 打标记，revoke = 撤销。 */
+export type BadFaithFlagAction = "flag" | "revoke";
+
+/**
+ * Bad-faith Flag 事件（#438 拆 1/3，GLOSSARY「Bad-faith Flag」）：打和撤
+ * 各一条的审计记录，只插入不回改。Requester 当前是否被标记看他最后的
+ * 一条事件（flag = 标记中；最后一条是 revoke 或没有事件 = 未标记），不
+ * 另存状态列。requesterId 是打标记时那单 Assignment 的 requesterId——
+ * Organization 名下的单就是 orgId（ADR 0007；#438 decided：#439 要按 Job
+ * 的 requesterId 判断）。assignmentId 是打标记时的来源 Assignment
+ * （Dispute 所在的单），撤销不针对某一单、为 null。理由只给 Operator
+ * 看，不下发给 Worker（#439 只做中性提示）。
+ */
+export interface BadFaithFlagEvent {
+  /** 事件序号：存储分配，同一 Requester 的事件按发生顺序递增。 */
+  seq: number;
+  requesterId: string;
+  action: BadFaithFlagAction;
+  assignmentId: string | null;
+  operatorId: string;
+  reason: string;
+  at: Date;
+}
+
+/**
+ * 裁决提交时一并写下的标记：调用方只给对象与理由；assignmentId、
+ * operatorId、at 取裁决提交的同一组值，由存储填——事件与它所依据的那次
+ * 裁决对不上（别的单、别的操作人、别的时刻）在类型上就写不出来。
+ */
+export interface BadFaithFlagFields {
+  requesterId: string;
+  reason: string;
+}
+
 /** 同一 Assignment 已有 Dispute 记录：每个 Assignment 至多一条（GLOSSARY）。 */
 export class DisputeAlreadyExistsError extends Error {
   constructor(assignmentId: string) {
@@ -396,10 +430,16 @@ export interface DisputeStore {
   /**
    * 提交裁决：只有该 Assignment 的记录 verdict_kind 还是空时才写入
    * submission 并返回新值；已提交过（终局）或记录不存在时返回 undefined。
+   *
+   * 可选 flag（#438 拆 1/3：资金类裁决给本单 Requester 打 Bad-faith
+   * 标记）与裁决提交在同一步里写入，assignmentId、operatorId、at 取
+   * submission 的同一组值；提交没成功（返回 undefined）时什么都不写。
+   * 是否带标记由门面决定，存储层不判断裁决种类。
    */
   submitVerdict(
     assignmentId: string,
     submission: DisputeVerdictSubmission,
+    flag?: BadFaithFlagFields,
   ): Promise<DisputeRecord | undefined>;
   /**
    * 下 Rework 指令（#548）：只有该 Assignment 的记录 rework_ordered_at
@@ -445,6 +485,11 @@ export interface DisputeStore {
    * （isPlausibleId 不过）时返回空数组，不碰存储。
    */
   lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]>;
+  /**
+   * 读该 Requester 的全部 Bad-faith Flag 事件，按发生顺序升序（#438
+   * 拆 1/3）；id 形状不合法时返回空数组，不碰存储。
+   */
+  badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]>;
 }
 
 /**
@@ -455,6 +500,9 @@ export interface DisputeStore {
 export class InMemoryDisputeStore implements DisputeStore {
   private readonly records: DisputeRecord[] = [];
   private readonly lossEvents: DisputeLossEvent[] = [];
+  /** Bad-faith Flag 事件（全平台共用一个 seq，对齐 PG 的单个序列）。 */
+  private readonly flagEvents: BadFaithFlagEvent[] = [];
+  private nextFlagSeq = 1;
   private readonly ledger?: Pick<Repository, "appendLedgerEntry">;
 
   constructor(ledger?: Pick<Repository, "appendLedgerEntry">) {
@@ -519,6 +567,7 @@ export class InMemoryDisputeStore implements DisputeStore {
   async submitVerdict(
     assignmentId: string,
     submission: DisputeVerdictSubmission,
+    flag?: BadFaithFlagFields,
   ): Promise<DisputeRecord | undefined> {
     const found = this.find(assignmentId);
     if (found === undefined || found.verdictKind !== undefined) {
@@ -530,6 +579,21 @@ export class InMemoryDisputeStore implements DisputeStore {
     }
     found.submittedBy = submission.submittedBy;
     found.submittedAt = new Date(submission.submittedAt);
+    // 标记事件与裁决提交在同一步里落（对应 PG 适配器的同一事务）：上面
+    // 的条件写入没通过时已经返回，走不到这里
+    if (flag !== undefined) {
+      this.flagEvents.push(
+        copyBadFaithFlagEvent({
+          seq: this.nextFlagSeq++,
+          requesterId: flag.requesterId,
+          action: "flag",
+          assignmentId,
+          operatorId: submission.submittedBy,
+          reason: flag.reason,
+          at: submission.submittedAt,
+        }),
+      );
+    }
     return copyDisputeRecord(found);
   }
 
@@ -621,10 +685,24 @@ export class InMemoryDisputeStore implements DisputeStore {
       .filter((event) => event.workerId === workerId)
       .map(copyDisputeLossEvent);
   }
+
+  async badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]> {
+    if (!isPlausibleId(requesterId)) {
+      return [];
+    }
+    return this.flagEvents
+      .filter((event) => event.requesterId === requesterId)
+      .map(copyBadFaithFlagEvent);
+  }
 }
 
 /** 深拷贝一条败诉事件（时间换新 Date），调用方改副本不影响存储。 */
 function copyDisputeLossEvent(event: DisputeLossEvent): DisputeLossEvent {
+  return { ...event, at: new Date(event.at) };
+}
+
+/** 深拷贝一条 Bad-faith Flag 事件（时间换新 Date），调用方改副本不影响存储。 */
+function copyBadFaithFlagEvent(event: BadFaithFlagEvent): BadFaithFlagEvent {
   return { ...event, at: new Date(event.at) };
 }
 

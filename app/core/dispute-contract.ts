@@ -25,6 +25,8 @@ export interface DisputeStoreHandle {
 
 const SUBMITTED_AT = new Date("2026-12-11T08:00:00.000Z");
 const CONFIRMED_AT = new Date("2026-12-11T09:00:00.000Z");
+/** Operator 打 Bad-faith 标记时写明的理由（#1322）。 */
+const FLAG_REASON = "Repeatedly raises disputes to dodge payment";
 
 function newRecord(assignmentId: string): DisputeRecord {
   return {
@@ -613,5 +615,107 @@ export function disputeStoreContract(
         { workerId: "worker-1", assignmentId: "assignment-2", at: CONFIRMED_AT },
       ]);
     });
+
+    // ---- Bad-faith Flag（#1322，#438 拆 1/3）----
+    // 契约种子里 assignment-1 / assignment-2 的 Requester 都是 requester-1。
+
+    /** 提交资金类裁决时一并打标记（requester-1，操作人 operator-1）。 */
+    const submitVerdictWithFlag = (
+      assignmentId: string,
+      reason = FLAG_REASON,
+    ) =>
+      store.submitVerdict(
+        assignmentId,
+        {
+          verdictKind: "payWorker",
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+        },
+        { requesterId: "requester-1", reason },
+      );
+
+    it("submitVerdict 带 flag：提交成功后恰好多一条 flag 事件，对象 / 来源 Assignment / 操作人 / 理由 / 时刻都对（#1322 验收标准 1）", async () => {
+      await store.create(newRecord("assignment-1"));
+      const submitted = await submitVerdictWithFlag("assignment-1");
+      expect(submitted?.verdictKind).toBe("payWorker");
+      expect(submitted?.submittedBy).toBe("operator-1");
+
+      const events = await store.badFaithFlagEventsFor("requester-1");
+      expect(events).toEqual([
+        {
+          seq: expect.any(Number),
+          requesterId: "requester-1",
+          action: "flag",
+          assignmentId: "assignment-1",
+          operatorId: "operator-1",
+          reason: FLAG_REASON,
+          at: SUBMITTED_AT,
+        },
+      ]);
+      // 其他 Requester 看不到这条事件
+      expect(await store.badFaithFlagEventsFor("requester-2")).toEqual([]);
+
+      // 读出的是副本：调用方改返回值不影响存储
+      events[0]!.reason = "tampered";
+      events[0]!.at.setTime(0);
+      expect(await store.badFaithFlagEventsFor("requester-1")).toEqual([
+        expect.objectContaining({ reason: FLAG_REASON, at: SUBMITTED_AT }),
+      ]);
+    });
+
+    it("submitVerdict 不带 flag：不写事件（#1322 验收标准 1）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(await store.badFaithFlagEventsFor("requester-1")).toEqual([]);
+    });
+
+    it("submitVerdict 带 flag 但被拒（记录不存在 / 已提交过裁决）：不写事件（#1322 验收标准 1）", async () => {
+      // 记录不存在：裁决没提交，事件也不写
+      expect(await submitVerdictWithFlag("assignment-missing")).toBeUndefined();
+      expect(await store.badFaithFlagEventsFor("requester-1")).toEqual([]);
+
+      // 已提交过（终局）：再带 flag 提交返回 undefined，仍然没有事件
+      await store.create(newRecord("assignment-1"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(await submitVerdictWithFlag("assignment-1")).toBeUndefined();
+      expect(await store.badFaithFlagEventsFor("requester-1")).toEqual([]);
+      const record = await store.get("assignment-1");
+      // 原裁决没有被换掉
+      expect(record?.verdictKind).toBe("payWorker");
+      expect(record?.submittedBy).toBe("operator-1");
+    });
+
+    it("并发两次 submitVerdict 各带 flag：裁决只提交一次，恰好一条 flag 事件（#1322 验收标准 1）", async () => {
+      await store.create(newRecord("assignment-1"));
+      const results = await Promise.allSettled([
+        submitVerdictWithFlag("assignment-1"),
+        submitVerdictWithFlag("assignment-1"),
+      ]);
+      expect(
+        results.filter((r) => r.status === "fulfilled" && r.value !== undefined),
+      ).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected")).toHaveLength(0);
+      expect(await store.badFaithFlagEventsFor("requester-1")).toHaveLength(1);
+    });
+
+    it("badFaithFlagEventsFor：非法形状的 id 返回空数组，其他 Requester 的事件不混入（#1322 验收标准 3）", async () => {
+      // 先写一条，证明空数组不是「没数据」
+      await store.create(newRecord("assignment-1"));
+      await submitVerdictWithFlag("assignment-1");
+      expect(await store.badFaithFlagEventsFor("a\0b")).toEqual([]);
+      expect(await store.badFaithFlagEventsFor("../x")).toEqual([]);
+      expect(await store.badFaithFlagEventsFor("x".repeat(500))).toEqual([]);
+      expect(await store.badFaithFlagEventsFor("requester-2")).toEqual([]);
+      expect(await store.badFaithFlagEventsFor("requester-1")).toHaveLength(1);
+    });
+
   });
 }
