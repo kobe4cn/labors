@@ -55,6 +55,7 @@ vi.mock("../db/repository.server", async () => {
 
 vi.mock("../core/marketplace.server", async () => {
   const { createMarketplace } = await import("../core/marketplace");
+  const { createOrganizations } = await import("../core/organization");
   const {
     FakeClock,
     FakeNotifier,
@@ -64,6 +65,23 @@ vi.mock("../core/marketplace.server", async () => {
     InMemoryRepository,
   } = await import("../core/fakes");
   return {
+    // #1125：路由的 commandsFor 第三个参数从这里拿（与生产一致），测试
+    // 用同一个内存仓库组装，成员关系与绑定走真实实现。路由先调
+    // getServerMarketplace 再调 getServerOrganizations，repo 一定已建。
+    getServerOrganizations: () => {
+      if (
+        state.repo === undefined ||
+        state.gateway === undefined ||
+        state.clock === undefined
+      ) {
+        throw new Error("getServerMarketplace must be built first");
+      }
+      return createOrganizations({
+        clock: state.clock,
+        repo: state.repo,
+        payments: state.gateway,
+      });
+    },
     getServerMarketplace: () => {
       const assembled = createMarketplace({
         clock: (state.clock ??= new FakeClock(new Date("2027-01-10T08:00:00.000Z"))),

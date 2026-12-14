@@ -190,6 +190,51 @@ describePg("迁移", () => {
     ]);
   });
 
+  it("assignments 新增可空数组列 before_photo_captured_at（timestamptz[]），已有行保持 NULL（#412）", async () => {
+    const result = await pool.query<{
+      column_name: string;
+      data_type: string;
+      udt_name: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, udt_name, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'assignments'
+         AND column_name IN ('before_photo_captured_at')`,
+    );
+    expect(result.rows).toEqual([
+      {
+        column_name: "before_photo_captured_at",
+        data_type: "ARRAY",
+        udt_name: "_timestamptz",
+        is_nullable: "YES",
+        column_default: null,
+      },
+    ]);
+    // 已有行保持 NULL：迁移只加列，不写值（#412 拆 2/5 的验收 1）。
+    // 造一行「加列之前就存在」的旧数据（只给 NOT NULL 列赋值），
+    // 迁移后新列应是 NULL。行自带清理，不污染其他用例。
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, variations)
+       VALUES ('migration-before-captured-at', 'job-migration-bca', 'worker-1', 'requester-1', 'grabbed', $1, '[]'::jsonb)`,
+      [GRAB_AT],
+    );
+    try {
+      const values = await pool.query<{
+        before_photo_captured_at: unknown;
+      }>(
+        `SELECT before_photo_captured_at FROM assignments
+         WHERE id = 'migration-before-captured-at'`,
+      );
+      expect(values.rows).toEqual([{ before_photo_captured_at: null }]);
+    } finally {
+      await pool.query(
+        "DELETE FROM assignments WHERE id = 'migration-before-captured-at'",
+      );
+    }
+  });
+
   it("ledger_entries 只允许插入：改写与移除都被拒绝", async () => {
     await pool.query(
       `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, memo)
@@ -4242,6 +4287,10 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
       userB.id,
       String(MAX_PAYMENT_LIMIT_CENTS),
     );
+    // #1125 起以 org 名义发布要 Organization 已绑定付款方式（否则 409）：
+    // 先有 Customer 才能写付款方式（#1120 的仓库约束）。
+    await repo.setOrganizationStripeCustomer(org.id, "cus_pg_test");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_pg_test");
     const b = commandsFor(userB, marketplace, organizations);
 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
@@ -4255,6 +4304,10 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     await expect(repo.getJob(job.id)).resolves.toMatchObject({
       requesterId: org.id,
       publishedBy: "requester-2",
+    });
+    // 发布那一刻用的付款方式落进付款记录（#1125，重放 #1127 用）
+    await expect(repo.getJobPayment(job.id)).resolves.toMatchObject({
+      customer: { customerId: "cus_pg_test", paymentMethodId: "pm_pg_test" },
     });
   });
 });

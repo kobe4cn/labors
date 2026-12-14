@@ -142,6 +142,8 @@ test.describe.serial("主链路", () => {
   let disputeJobId = "";
   /** Dispute 支线的 Assignment id（#824 的 Rework 支线夹具要用）。 */
   let disputeAssignmentId = "";
+  /** Worker 主动发起 Dispute 的 Assignment id（#810 的译文断言要用）。 */
+  let raiseDisputeAssignmentId = "";
   /** requester-1 的 no-warranty open Job id（#739 拉黑过滤的断言用）。 */
   let noWarrantyJobId = "";
   /** 别的 Requester（OTHER_REQUESTER_PHONE）发的 Job id（#637 ?from= 反例用）。 */
@@ -6208,6 +6210,69 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Raise a dispute" }),
     ).toHaveCount(0);
     await expectJobStatus(requesterPage!, job.id, "In dispute");
+    // #810 的译文断言用这条单：Dispute 说明是 worker-2 刚写的英文原文。
+    raiseDisputeAssignmentId = assignment.id;
+  });
+
+  // #810（票面 Browser check）：Operator 证据页的 Dispute 说明与聊天按
+  // 阅读者语言显示译文。E2E 没配 GOOGLE_TRANSLATE_API_KEY，翻译服务为
+  // null——zh-CN 阅读者看到的也是英文原文，不出现「机器翻译」标记和
+  // 「查看原文」入口（配 Key 的分支无法离线验证，路由 / 渲染测试已覆盖）。
+  // 排在 #1213 之后：复用它发起的 Dispute（说明英文、无照片）；此刻这条
+  // 单未裁决，只读页面不加状态。operator-2 复用登录会话。
+  test("Operator 证据页 Dispute 说明与聊天：zh-CN 无 Key 时显示原文、无机器翻译标记（#810）", async () => {
+    // worker-2 先在聊天里发一条英文消息：证据页的聊天区块才有内容可断言。
+    const worker = worker2Page!;
+    await worker.goto(`/assignments/${raiseDisputeAssignmentId}/chat`);
+    const body = worker.getByPlaceholder("Type a message");
+    await expect(body).toBeVisible();
+    await body.fill("I can come back on Monday to clean it again.");
+    await worker.getByRole("button", { name: "Send" }).click();
+    await expect(
+      worker
+        .locator("li")
+        .filter({ hasText: "I can come back on Monday to clean it again." }),
+    ).toHaveCount(1);
+
+    // operator-2 切到 zh-CN 打开证据页：说明与聊天正文都显示英文原文。
+    const page = operatorPage!;
+    await switchLang(
+      page,
+      "zh-CN",
+      `/operator/disputes/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Dispute 说明" }),
+    ).toBeVisible();
+    const statementCard = page
+      .getByRole("heading", { name: "Dispute 说明" })
+      .locator("..");
+    await expect(
+      statementCard.getByText(
+        "The work was finished as described; the marks were there before.",
+      ),
+    ).toBeVisible();
+    await expect(page.getByText("机器翻译")).toHaveCount(0);
+    await expect(page.getByText("查看原文")).toHaveCount(0);
+
+    // 聊天区块：正文同样是原文、无标记；发送人显示为工人 2。
+    const chatCard = page
+      .getByRole("heading", { name: "聊天记录" })
+      .locator("..");
+    await expect(
+      chatCard.getByText("I can come back on Monday to clean it again."),
+    ).toBeVisible();
+    await expect(chatCard.getByText("工人 2")).toBeVisible();
+
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(
+      page,
+      "en",
+      `/operator/disputes/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Dispute statement" }),
+    ).toBeVisible();
   });
 
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
