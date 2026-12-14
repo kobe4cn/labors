@@ -6,7 +6,7 @@
 // app/db/postgres-repository.test.ts）。失败后重新入批的端到端用例在
 // marketplace.test.ts 的 runPayout 一节（夹具在那里）。
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { balances } from "./ledger";
 import {
@@ -36,12 +36,15 @@ import {
   isPayoutResultInputError,
   parseBankReference,
   parsePayoutFailureReason,
+  recordPayoutBatchResult,
   recordPayoutResult,
   type PayoutResultDeps,
   type PayoutResultErrorCode,
+  type RecordPayoutBatchResultInput,
   type RecordPayoutResultInput,
 } from "./payout-result";
 import { recoveryActionLedgerEntry } from "./recovery-actions";
+import { allMaliciousStrings, nonStrings } from "../test/malicious-inputs";
 import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 
 const NOW = new Date("2026-12-14T08:00:00.000Z");
@@ -55,13 +58,8 @@ function deps(clock: FakeClock, repo: InMemoryRepository) {
   return { repo, now: () => clock.now() };
 }
 
-/**
- * 造一个只有一行「待转账」的批次：Worker 有银行账户，验收已把 payable
- * 记进 PAYABLE:<w>，recovery > 0 时另有一笔未结 Recovery（夹具同
- * marketplace.test.ts 的 oweRecovery：直接记 RECOVERY:<w> → GUARANTEE）。
- * 走真实的 runPayout 建批，行金额与扣回额由 planPayout 算出。
- */
-async function pendingBatch(options: { payable: number; recovery?: number }) {
+/** 一套走真实 runPayout 建批的夹具：内存仓库 + 可拨动的假时钟。 */
+function payoutFixture() {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const payouts = createPayoutCommands(
@@ -74,16 +72,25 @@ async function pendingBatch(options: { payable: number; recovery?: number }) {
       sms: new FakeSmsSender(),
     }),
   );
-  await repo.createUser({
-    id: WORKER,
-    phone: "+64219990111",
-    role: "worker",
-  });
-  await saveWorkerBankAccountFixture(repo, WORKER, NOW);
+  return { clock, repo, payouts };
+}
+
+/**
+ * 建一位有银行账户、有一笔验收应付的 Worker：验收已把 payable 记进
+ * PAYABLE:<w>，recovery > 0 时另有一笔未结 Recovery（夹具同
+ * marketplace.test.ts 的 oweRecovery：直接记 RECOVERY:<w> → GUARANTEE）。
+ */
+async function workerWithPayable(
+  repo: InMemoryRepository,
+  workerId: string,
+  options: { phone: string; job: string; payable: number; recovery?: number },
+) {
+  await repo.createUser({ id: workerId, phone: options.phone, role: "worker" });
+  await saveWorkerBankAccountFixture(repo, workerId, NOW);
   await repo.appendLedgerEntry({
     at: NOW,
-    from: "SECURED:job-1",
-    to: `PAYABLE:${WORKER}`,
+    from: `SECURED:${options.job}`,
+    to: `PAYABLE:${workerId}`,
     amount: options.payable,
     memo: "Acceptance",
   });
@@ -91,23 +98,82 @@ async function pendingBatch(options: { payable: number; recovery?: number }) {
   if (recovery > 0) {
     await repo.appendLedgerEntry({
       at: NOW,
-      from: `RECOVERY:${WORKER}`,
+      from: `RECOVERY:${workerId}`,
       to: "GUARANTEE",
       amount: recovery,
       memo: "Guarantee refund recovery",
     });
   }
+}
+
+/**
+ * 造一个只有一行「待转账」的批次：Worker 有银行账户，验收已把 payable
+ * 记进 PAYABLE:<w>，recovery > 0 时另有一笔未结 Recovery。走真实的
+ * runPayout 建批，行金额与扣回额由 planPayout 算出。
+ */
+async function pendingBatch(options: { payable: number; recovery?: number }) {
+  const { clock, repo, payouts } = payoutFixture();
+  await workerWithPayable(repo, WORKER, {
+    phone: "+64219990111",
+    job: "job-1",
+    ...options,
+  });
   const payout = await payouts.runPayout("op-1");
   const lines = (await repo.getPayoutBatch(payout.id))!.lines;
   // 只有一行、待转账：后面的用例直接拿它登记
   expect(lines.map((line) => line.status)).toEqual(["pending"]);
-  const recovered = recoveryDeduction(options.payable, recovery);
+  const recovered = recoveryDeduction(
+    options.payable,
+    options.recovery ?? 0,
+  );
   expect(lines[0]).toMatchObject({
     workerId: WORKER,
     amount: options.payable - recovered,
     recovered,
   });
   return { clock, repo, payouts, line: lines[0]! };
+}
+
+/**
+ * 三行批次里的三位 Worker（全批登记用，#1440）：各有 10 000 应付，
+ * worker-3 另有 5 000 未结 Recovery（建批时全额扣回），行金额是扣回后
+ * 的 5 000（扣回额由 planPayout 算，下面断言）。
+ */
+const BATCH_WORKERS = [
+  { workerId: "worker-1", phone: "+64219990201", amount: 10_000, recovered: 0 },
+  { workerId: "worker-2", phone: "+64219990202", amount: 10_000, recovered: 0 },
+  { workerId: "worker-3", phone: "+64219990203", amount: 5_000, recovered: 5_000 },
+] as const;
+
+/** 造一个三行全是「待转账」的批次（全批登记用），行按行号排序。 */
+async function threeLineBatch() {
+  const { clock, repo, payouts } = payoutFixture();
+  for (const [index, worker] of BATCH_WORKERS.entries()) {
+    await workerWithPayable(repo, worker.workerId, {
+      phone: worker.phone,
+      job: `job-${index + 1}`,
+      payable: 10_000,
+      recovery: worker.recovered,
+    });
+  }
+  const payout = await payouts.runPayout("op-1");
+  const lines = (await repo.getPayoutBatch(payout.id))!.lines;
+  expect(
+    lines.map((line) => [
+      line.workerId,
+      line.amount,
+      line.recovered,
+      line.status,
+    ]),
+  ).toEqual(
+    BATCH_WORKERS.map((worker) => [
+      worker.workerId,
+      worker.amount,
+      worker.recovered,
+      "pending",
+    ]),
+  );
+  return { clock, repo, payouts, payoutId: payout.id, lines };
 }
 
 /**
@@ -251,9 +317,11 @@ describe("recordPayoutResult：登记「已转账」（验收 1）", () => {
 function trackedDeps(clock: FakeClock, repo: InMemoryRepository) {
   const lockKeys: string[] = [];
   const readsInLock: boolean[] = [];
+  const batchReadsInLock: boolean[] = [];
   const writesInLock: boolean[] = [];
   let inLock = false;
   const listLines = repo.listPayoutLines.bind(repo);
+  const getBatch = repo.getPayoutBatch.bind(repo);
   const record = repo.recordPayoutLineResult.bind(repo);
   const tracked: PayoutResultDeps["repo"] = {
     exclusive: async (key, fn) => {
@@ -269,6 +337,10 @@ function trackedDeps(clock: FakeClock, repo: InMemoryRepository) {
       readsInLock.push(inLock);
       return listLines();
     },
+    getPayoutBatch: (id) => {
+      batchReadsInLock.push(inLock);
+      return getBatch(id);
+    },
     recordPayoutLineResult: (result, entries) => {
       writesInLock.push(inLock);
       return record(result, entries);
@@ -278,6 +350,7 @@ function trackedDeps(clock: FakeClock, repo: InMemoryRepository) {
     deps: { repo: tracked, now: () => clock.now() },
     lockKeys,
     readsInLock,
+    batchReadsInLock,
     writesInLock,
   };
 }
@@ -731,6 +804,553 @@ describe("recordPayoutResult 带 payoutId：核对行属于这个批次（#1440�
 
     expect(await storedState(repo)).toEqual(before);
     expect(tracked.writesInLock).toEqual([]);
+  });
+});
+
+/**
+ * 断言 promise 以 PayoutResultInputError（指定 code）拒绝，is* 判断也认
+ * （全批登记的校验用例共用）。
+ */
+async function expectInputError(
+  promise: Promise<unknown>,
+  code: PayoutResultErrorCode,
+) {
+  await expect(promise).rejects.toBeInstanceOf(PayoutResultInputError);
+  const error = await promise.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  expect(error).toMatchObject({ name: "PayoutResultInputError", code });
+  expect(isPayoutResultInputError(error)).toBe(true);
+}
+
+/** 全批登记逐项被拒的输入：批次真实存在，被拒时不进锁、不读、一行都不写。 */
+const INVALID_BATCH_INPUTS: Array<{
+  name: string;
+  input: (payoutId: string) => RecordPayoutBatchResultInput;
+  code: PayoutResultErrorCode;
+}> = [
+  // outcome
+  { name: "outcome 不是 paid / failed", code: "invalid_outcome", input: (payoutId) => ({ payoutId, outcome: "settled", operatorId: OPERATOR }) },
+  { name: "outcome 大小写不同（PAID）", code: "invalid_outcome", input: (payoutId) => ({ payoutId, outcome: "PAID", operatorId: OPERATOR }) },
+  { name: "outcome 带空格", code: "invalid_outcome", input: (payoutId) => ({ payoutId, outcome: " failed", operatorId: OPERATOR }) },
+  { name: "outcome 没传", code: "invalid_outcome", input: (payoutId) => ({ payoutId, outcome: undefined, operatorId: OPERATOR }) },
+  { name: "outcome 是数组", code: "invalid_outcome", input: (payoutId) => ({ payoutId, outcome: ["paid"], operatorId: OPERATOR }) },
+  { name: "outcome 是 Symbol（隐式转字符串会抛 TypeError）", code: "invalid_outcome", input: (payoutId) => ({ payoutId, outcome: Symbol("paid"), operatorId: OPERATOR }) },
+  // bankReference
+  { name: "流水号 51 字符", code: "invalid_bank_reference", input: (payoutId) => ({ payoutId, outcome: "paid", bankReference: "a".repeat(MAX_BANK_REFERENCE_LENGTH + 1), operatorId: OPERATOR }) },
+  { name: "流水号带 TAB", code: "invalid_bank_reference", input: (payoutId) => ({ payoutId, outcome: "paid", bankReference: "TRF\t123", operatorId: OPERATOR }) },
+  { name: "流水号带 NUL", code: "invalid_bank_reference", input: (payoutId) => ({ payoutId, outcome: "paid", bankReference: "TRF\u0000123", operatorId: OPERATOR }) },
+  { name: "流水号带零宽空格", code: "invalid_bank_reference", input: (payoutId) => ({ payoutId, outcome: "paid", bankReference: "TRF​123", operatorId: OPERATOR }) },
+  { name: "流水号带单独代理字符", code: "invalid_bank_reference", input: (payoutId) => ({ payoutId, outcome: "paid", bankReference: "TRF-\ud800123", operatorId: OPERATOR }) },
+  { name: "流水号 null", code: "invalid_bank_reference", input: (payoutId) => ({ payoutId, outcome: "paid", bankReference: null, operatorId: OPERATOR }) },
+  { name: "流水号是数字", code: "invalid_bank_reference", input: (payoutId) => ({ payoutId, outcome: "paid", bankReference: 42, operatorId: OPERATOR }) },
+  // 已转账不能带原因（表的 CHECK：paid 时 reason 为空）
+  { name: "已转账却带原因", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "paid", reason: REASON, operatorId: OPERATOR }) },
+  { name: "已转账带的原因是 null", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "paid", reason: null, operatorId: OPERATOR }) },
+  // 失败原因必填
+  { name: "失败原因是空串", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "failed", reason: "", operatorId: OPERATOR }) },
+  { name: "失败原因只有空白", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "failed", reason: "   ", operatorId: OPERATOR }) },
+  { name: "失败原因带 LF", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "failed", reason: "Account closed\n", operatorId: OPERATOR }) },
+  { name: "失败原因带 NUL", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "failed", reason: "Account\u0000closed", operatorId: OPERATOR }) },
+  { name: "失败原因超长（501 字符）", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "failed", reason: "あ".repeat(501), operatorId: OPERATOR }) },
+  { name: "失败原因没传", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "failed", operatorId: OPERATOR }) },
+  { name: "失败原因是 null", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "failed", reason: null, operatorId: OPERATOR }) },
+  { name: "失败原因是数组", code: "invalid_reason", input: (payoutId) => ({ payoutId, outcome: "failed", reason: [REASON], operatorId: OPERATOR }) },
+];
+
+describe("recordPayoutBatchResult：全批登记（验收 2，#1440）", () => {
+  it("混合 pending / paid / failed：只登记仍是 pending 的行，{ recorded: 1, skipped: 2 }；账本只多那一行的条目，已登记行的登记记录和账目不变", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const [first, second, third] = lines;
+    // 先逐行登记第 2 行「已转账」、第 3 行「失败」，操作人是别人
+    const settled = [
+      await recordPayoutResult(deps(clock, repo), {
+        payoutId,
+        lineId: second.id,
+        outcome: "paid",
+        bankReference: "TRF-SETTLED",
+        operatorId: "operator-9",
+      }),
+      await recordPayoutResult(deps(clock, repo), {
+        payoutId,
+        lineId: third.id,
+        outcome: "failed",
+        reason: REASON,
+        operatorId: "operator-9",
+      }),
+    ];
+    const settledLineIds = new Set(settled.map((result) => result.payoutLineId));
+    clock.advance(REGISTERED_OFFSET_MS);
+    const registeredAt = clock.now();
+    const ledgerBefore = await repo.listLedgerEntries();
+    const tracked = trackedDeps(clock, repo);
+
+    await expect(
+      recordPayoutBatchResult(tracked.deps, {
+        payoutId,
+        outcome: "paid",
+        bankReference: " TRF-BATCH-1 ",
+        operatorId: OPERATOR,
+      }),
+    ).resolves.toEqual({ recorded: 1, skipped: 2 });
+
+    // 第 1 行已转账；已登记的两行停在原来的结果
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "paid",
+      "paid",
+      "failed",
+    ]);
+    const results = await repo.listPayoutLineResults();
+    expect(results).toHaveLength(3);
+    // 已登记行的登记记录原样不动
+    expect(results.filter((r) => settledLineIds.has(r.payoutLineId))).toEqual(
+      settled,
+    );
+    // 新登记的只有第 1 行：操作人是入参的 operatorId，流水号去掉首尾空白
+    expect(results.filter((r) => !settledLineIds.has(r.payoutLineId))).toEqual([
+      {
+        id: expect.any(String),
+        payoutLineId: first.id,
+        outcome: "paid",
+        bankReference: "TRF-BATCH-1",
+        operatorId: OPERATOR,
+        at: registeredAt,
+      },
+    ]);
+
+    // 账本只多第 1 行的一条，不带 jobId；前面的账目原样保留
+    const ledgerAfter = await repo.listLedgerEntries();
+    expect(ledgerAfter).toHaveLength(ledgerBefore.length + 1);
+    expect(ledgerAfter.slice(0, -1)).toEqual(ledgerBefore);
+    expect(ledgerAfter.at(-1)).toMatchObject({
+      at: registeredAt,
+      from: "PAYOUT_PENDING:worker-1",
+      to: "PAIDOUT:worker-1",
+      amount: first.amount,
+    });
+    expect(ledgerAfter.at(-1)!.jobId).toBeUndefined();
+    // 仓库的写库只被调了一次（已登记的两行跳过、不写）
+    expect(tracked.writesInLock).toEqual([true]);
+  });
+
+  it("全部待转账、登记「已转账」：{ recorded: 3, skipped: 0 }；三行的登记记录是同一个操作人、同一时刻、同一个流水号，账本每行一条 PAYOUT_PENDING:<w> → PAIDOUT:<w>（金额 = 行金额）", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const ledgerBefore = await repo.listLedgerEntries();
+    clock.advance(REGISTERED_OFFSET_MS);
+    const registeredAt = clock.now();
+
+    await expect(
+      recordPayoutBatchResult(deps(clock, repo), {
+        payoutId,
+        outcome: "paid",
+        bankReference: " TRF-BATCH-1 ",
+        operatorId: OPERATOR,
+      }),
+    ).resolves.toEqual({ recorded: 3, skipped: 0 });
+
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "paid",
+      "paid",
+      "paid",
+    ]);
+    expect(await repo.listPayoutLineResults()).toEqual(
+      lines.map((line) => ({
+        id: expect.any(String),
+        payoutLineId: line.id,
+        outcome: "paid",
+        bankReference: "TRF-BATCH-1",
+        operatorId: OPERATOR,
+        at: registeredAt,
+      })),
+    );
+    const ledgerAfter = await repo.listLedgerEntries();
+    expect(ledgerAfter).toHaveLength(ledgerBefore.length + 3);
+    expect(ledgerAfter.slice(0, -3)).toEqual(ledgerBefore);
+    expect(ledgerAfter.slice(-3)).toEqual(
+      lines.map((line) =>
+        expect.objectContaining({
+          at: registeredAt,
+          from: `PAYOUT_PENDING:${line.workerId}`,
+          to: `PAIDOUT:${line.workerId}`,
+          amount: line.amount,
+        }),
+      ),
+    );
+    for (const entry of ledgerAfter.slice(-3)) {
+      expect(entry.jobId).toBeUndefined();
+    }
+  });
+
+  it("登记「失败」：{ recorded: 3, skipped: 0 }，每行带同一个原因、没有流水号；账本按行记 PAYOUT_PENDING → PAYABLE（行金额），行上有扣回的再记一条 RECOVERY → PAYABLE 反记", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const ledgerBefore = await repo.listLedgerEntries();
+    clock.advance(REGISTERED_OFFSET_MS);
+    const registeredAt = clock.now();
+
+    await expect(
+      recordPayoutBatchResult(deps(clock, repo), {
+        payoutId,
+        outcome: "failed",
+        reason: ` ${REASON} `,
+        operatorId: OPERATOR,
+      }),
+    ).resolves.toEqual({ recorded: 3, skipped: 0 });
+
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "failed",
+      "failed",
+      "failed",
+    ]);
+    const results = await repo.listPayoutLineResults();
+    expect(results).toEqual(
+      lines.map((line) => ({
+        id: expect.any(String),
+        payoutLineId: line.id,
+        outcome: "failed",
+        reason: REASON,
+        operatorId: OPERATOR,
+        at: registeredAt,
+      })),
+    );
+    for (const result of results) {
+      expect("bankReference" in result).toBe(false);
+    }
+
+    // 账本多 4 条：三行各一条退回应付，worker-3 行上的扣回再反记一条
+    const ledgerAfter = await repo.listLedgerEntries();
+    expect(ledgerAfter).toHaveLength(ledgerBefore.length + 4);
+    expect(ledgerAfter.slice(0, -4)).toEqual(ledgerBefore);
+    expect(
+      ledgerAfter.slice(-4).map((entry) => [
+        entry.from,
+        entry.to,
+        entry.amount,
+        entry.at,
+      ]),
+    ).toEqual([
+      ["PAYOUT_PENDING:worker-1", "PAYABLE:worker-1", 10_000, registeredAt],
+      ["PAYOUT_PENDING:worker-2", "PAYABLE:worker-2", 10_000, registeredAt],
+      ["PAYOUT_PENDING:worker-3", "PAYABLE:worker-3", 5_000, registeredAt],
+      ["RECOVERY:worker-3", "PAYABLE:worker-3", 5_000, registeredAt],
+    ]);
+    // 余额：待转账清空，三人的应付回到建批前，worker-3 的未结 Recovery 恢复
+    const after = balances(ledgerAfter);
+    for (const worker of BATCH_WORKERS) {
+      expect(after.get(`PAYOUT_PENDING:${worker.workerId}`)).toBe(0);
+      expect(after.get(`PAIDOUT:${worker.workerId}`) ?? 0).toBe(0);
+      expect(after.get(`PAYABLE:${worker.workerId}`)).toBe(10_000);
+    }
+    expect(outstandingRecovery(ledgerAfter, "worker-1")).toBe(0);
+    expect(outstandingRecovery(ledgerAfter, "worker-3")).toBe(5_000);
+  });
+
+  it("没有待转账的行：{ recorded: 0, skipped: 3 }，账本、登记表、批次行都不变，不写库", async () => {
+    const { clock, repo, payoutId } = await threeLineBatch();
+    await recordPayoutBatchResult(deps(clock, repo), {
+      payoutId,
+      outcome: "failed",
+      reason: REASON,
+      operatorId: OPERATOR,
+    });
+    const before = await storedState(repo);
+    const tracked = trackedDeps(clock, repo);
+
+    await expect(
+      recordPayoutBatchResult(tracked.deps, {
+        payoutId,
+        outcome: "paid",
+        operatorId: OPERATOR,
+      }),
+    ).resolves.toEqual({ recorded: 0, skipped: 3 });
+
+    expect(await storedState(repo)).toEqual(before);
+    // 进锁读了批次，但一行都没写
+    expect(tracked.lockKeys).toEqual(["payout"]);
+    expect(tracked.batchReadsInLock).toEqual([true]);
+    expect(tracked.writesInLock).toEqual([]);
+  });
+
+  it("批次不存在：抛 PayoutLineNotFoundError，账本、登记表、批次行都不变，不写库", async () => {
+    const { clock, repo } = await threeLineBatch();
+    const before = await storedState(repo);
+    const tracked = trackedDeps(clock, repo);
+
+    const promise = recordPayoutBatchResult(tracked.deps, {
+      payoutId: crypto.randomUUID(),
+      outcome: "paid",
+      operatorId: OPERATOR,
+    });
+    await expect(promise).rejects.toBeInstanceOf(PayoutLineNotFoundError);
+    expect(
+      isPayoutLineNotFoundError(
+        await promise.then(
+          () => undefined,
+          (reason: unknown) => reason,
+        ),
+      ),
+    ).toBe(true);
+
+    expect(await storedState(repo)).toEqual(before);
+    expect(tracked.writesInLock).toEqual([]);
+  });
+
+  it("整批在一把 exclusive(\"payout\") 锁里完成：批次只读一次（getPayoutBatch），不逐行全表读 listPayoutLines，读和写都在锁里", async () => {
+    const { clock, repo, payoutId } = await threeLineBatch();
+    const tracked = trackedDeps(clock, repo);
+
+    await recordPayoutBatchResult(tracked.deps, {
+      payoutId,
+      outcome: "paid",
+      operatorId: OPERATOR,
+    });
+
+    // 只拿一次锁（不嵌套）；listPayoutLines 一次都没调，getPayoutBatch 只调一次
+    expect(tracked.lockKeys).toEqual(["payout"]);
+    expect(tracked.readsInLock).toEqual([]);
+    expect(tracked.batchReadsInLock).toEqual([true]);
+    expect(tracked.writesInLock).toEqual([true, true, true]);
+  });
+
+  it("读批次之后、写之前这一行被别处登记了（Repo 条件更新抛 PayoutLineAlreadySettledError）：算进 skipped、不报错，后面的行照常登记", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const [first, second, third] = lines;
+    const record = repo.recordPayoutLineResult.bind(repo);
+    const racing: PayoutResultDeps["repo"] = {
+      exclusive: (key, fn) => repo.exclusive(key, fn),
+      listPayoutLines: () => repo.listPayoutLines(),
+      getPayoutBatch: (id) => repo.getPayoutBatch(id),
+      recordPayoutLineResult: (result, entries) => {
+        if (result.payoutLineId === second.id) {
+          return Promise.reject(new PayoutLineAlreadySettledError());
+        }
+        return record(result, entries);
+      },
+    };
+
+    await expect(
+      recordPayoutBatchResult(
+        { repo: racing, now: () => clock.now() },
+        { payoutId, outcome: "paid", operatorId: OPERATOR },
+      ),
+    ).resolves.toEqual({ recorded: 2, skipped: 1 });
+
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "paid",
+      "pending",
+      "paid",
+    ]);
+    expect(
+      (await repo.listPayoutLineResults()).map((r) => r.payoutLineId),
+    ).toEqual([first.id, third.id]);
+  });
+
+  it("中途一行写库失败：错误原样抛出，那一行什么都不留，前面已登记的行留下（每行是自己的事务）", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const ledgerBefore = await repo.listLedgerEntries();
+    // 第 2 行的那条账目写失败（先放行第 1 行的一条）
+    repo.failNextLedgerAppend(1);
+
+    await expect(
+      recordPayoutBatchResult(deps(clock, repo), {
+        payoutId,
+        outcome: "paid",
+        operatorId: OPERATOR,
+      }),
+    ).rejects.toThrow(/ledger append failed/);
+
+    // 第 1 行已登记；第 2 行整行回滚（状态、账目、登记记录都不留），第 3 行没轮到
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "paid",
+      "pending",
+      "pending",
+    ]);
+    const results = await repo.listPayoutLineResults();
+    expect(results.map((r) => r.payoutLineId)).toEqual([lines[0].id]);
+    const ledgerAfter = await repo.listLedgerEntries();
+    expect(ledgerAfter).toHaveLength(ledgerBefore.length + 1);
+    expect(ledgerAfter.at(-1)).toMatchObject({
+      from: "PAYOUT_PENDING:worker-1",
+      to: "PAIDOUT:worker-1",
+    });
+  });
+});
+
+describe("recordPayoutBatchResult 校验失败：抛 PayoutResultInputError，不进锁、不读、一行都不写", () => {
+  it.each(INVALID_BATCH_INPUTS)("$name：code = $code", async ({ input, code }) => {
+    const { clock, repo, payoutId } = await threeLineBatch();
+    const before = await storedState(repo);
+    const tracked = trackedDeps(clock, repo);
+
+    await expectInputError(
+      recordPayoutBatchResult(tracked.deps, input(payoutId)),
+      code,
+    );
+
+    expect(tracked.lockKeys).toEqual([]);
+    expect(tracked.readsInLock).toEqual([]);
+    expect(tracked.batchReadsInLock).toEqual([]);
+    expect(tracked.writesInLock).toEqual([]);
+    expect(await storedState(repo)).toEqual(before);
+  });
+
+  it.each(allMaliciousStrings)("payoutId $label：code = invalid_payout", async ({ value }) => {
+    const { clock, repo } = await threeLineBatch();
+    const before = await storedState(repo);
+    const tracked = trackedDeps(clock, repo);
+
+    await expectInputError(
+      recordPayoutBatchResult(tracked.deps, {
+        payoutId: value,
+        outcome: "paid",
+        operatorId: OPERATOR,
+      }),
+      "invalid_payout",
+    );
+
+    expect(tracked.lockKeys).toEqual([]);
+    expect(tracked.readsInLock).toEqual([]);
+    expect(tracked.batchReadsInLock).toEqual([]);
+    expect(tracked.writesInLock).toEqual([]);
+    expect(await storedState(repo)).toEqual(before);
+  });
+
+  it.each(nonStrings)("payoutId $label：code = invalid_payout", async ({ value }) => {
+    const { clock, repo } = await threeLineBatch();
+    const before = await storedState(repo);
+    const tracked = trackedDeps(clock, repo);
+
+    await expectInputError(
+      recordPayoutBatchResult(tracked.deps, {
+        payoutId: value,
+        outcome: "paid",
+        operatorId: OPERATOR,
+      }),
+      "invalid_payout",
+    );
+
+    expect(tracked.lockKeys).toEqual([]);
+    expect(tracked.batchReadsInLock).toEqual([]);
+    expect(tracked.writesInLock).toEqual([]);
+    expect(await storedState(repo)).toEqual(before);
+  });
+
+  it("payoutId 形状不合格时报 invalid_payout、不是 PayoutLineNotFoundError：原文不进错误信息", async () => {
+    const { clock, repo } = await threeLineBatch();
+    const marker = "marker-9f3a";
+    let caught: unknown;
+    try {
+      await recordPayoutBatchResult(deps(clock, repo), {
+        payoutId: `batch\u0000${marker}`,
+        outcome: "paid",
+        operatorId: OPERATOR,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(isPayoutResultInputError(caught)).toBe(true);
+    expect(isPayoutLineNotFoundError(caught)).toBe(false);
+    expect(String(caught)).not.toContain(marker);
+  });
+
+  it("operatorId 为空串：拒绝（同 runPayout、recordPayoutResult），不进锁、什么都不写", async () => {
+    const { clock, repo, payoutId } = await threeLineBatch();
+    const before = await storedState(repo);
+    const tracked = trackedDeps(clock, repo);
+
+    await expect(
+      recordPayoutBatchResult(tracked.deps, {
+        payoutId,
+        outcome: "paid",
+        operatorId: "",
+      }),
+    ).rejects.toThrow(/operator id must not be empty/);
+
+    expect(tracked.lockKeys).toEqual([]);
+    expect(tracked.batchReadsInLock).toEqual([]);
+    expect(tracked.writesInLock).toEqual([]);
+    expect(await storedState(repo)).toEqual(before);
+  });
+});
+
+describe("listPayoutLineResults：本批各行的登记记录（#1440）", () => {
+  it("只返回本批行的登记记录：别的批次的记录不混进来；还没有登记记录、批次不存在时是空数组", async () => {
+    const { clock, repo, payouts, payoutId, lines } = await threeLineBatch();
+    expect(await payouts.listPayoutLineResults(payoutId)).toEqual([]);
+    expect(await payouts.listPayoutLineResults(crypto.randomUUID())).toEqual(
+      [],
+    );
+
+    // 本批登记两行（一行已转账、一行失败）；再建第二个批次并登记其中一行
+    const paid = await recordPayoutResult(deps(clock, repo), {
+      payoutId,
+      lineId: lines[0].id,
+      outcome: "paid",
+      bankReference: "TRF-1",
+      operatorId: OPERATOR,
+    });
+    const failed = await recordPayoutResult(deps(clock, repo), {
+      payoutId,
+      lineId: lines[2].id,
+      outcome: "failed",
+      reason: REASON,
+      operatorId: OPERATOR,
+    });
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: "SECURED:job-9",
+      to: "PAYABLE:worker-2",
+      amount: 500,
+      memo: "Acceptance",
+    });
+    // 失败退回的应付也会入批：第二个批次不止一行，取 worker-2 的那行登记
+    const other = await payouts.runPayout("op-1");
+    const otherBatch = (await repo.getPayoutBatch(other.id))!;
+    expect(otherBatch.payout.id).not.toBe(payoutId);
+    const otherLine = otherBatch.lines.find(
+      (line) => line.workerId === "worker-2",
+    )!;
+    const otherPaid = await recordPayoutResult(deps(clock, repo), {
+      lineId: otherLine.id,
+      outcome: "paid",
+      operatorId: OPERATOR,
+    });
+    expect(await repo.listPayoutLineResults()).toHaveLength(3);
+
+    expect(await payouts.listPayoutLineResults(payoutId)).toEqual([
+      paid,
+      failed,
+    ]);
+    expect(await payouts.listPayoutLineResults(other.id)).toEqual([
+      otherPaid,
+    ]);
+  });
+
+  it.each(allMaliciousStrings)("payoutId $label：不查库，返回空数组", async ({ value }) => {
+    const { repo, payouts } = await threeLineBatch();
+    const getBatch = vi.spyOn(repo, "getPayoutBatch");
+
+    expect(await payouts.listPayoutLineResults(value)).toEqual([]);
+    expect(getBatch).not.toHaveBeenCalled();
+  });
+
+  it("查库固定两次（批次一次、全部登记一次），不逐行查、不读全部批次行", async () => {
+    const { clock, repo, payouts, payoutId } = await threeLineBatch();
+    await recordPayoutBatchResult(deps(clock, repo), {
+      payoutId,
+      outcome: "paid",
+      operatorId: OPERATOR,
+    });
+    const getBatch = vi.spyOn(repo, "getPayoutBatch");
+    const listResults = vi.spyOn(repo, "listPayoutLineResults");
+    const listLines = vi.spyOn(repo, "listPayoutLines");
+
+    expect(await payouts.listPayoutLineResults(payoutId)).toHaveLength(3);
+
+    expect(getBatch).toHaveBeenCalledTimes(1);
+    expect(listResults).toHaveBeenCalledTimes(1);
+    expect(listLines).not.toHaveBeenCalled();
   });
 });
 

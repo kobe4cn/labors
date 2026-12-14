@@ -6,11 +6,11 @@ import {
   parseAdditionalBonusAmount,
   validateAdditionalBonusReason,
 } from "../additional-bonus";
-import { isPlausibleUserId } from "../ids";
+import { isPlausibleId, isPlausibleUserId } from "../ids";
 import type { LedgerEntry } from "../ledger";
 import { draftPayoutBatch, splitPayoutPlan } from "../payout-batch";
 import { planPayout, type PayoutPlanLine } from "../payout-summary";
-import type { Payout, PayoutBatchLine } from "../ports";
+import type { Payout, PayoutBatchLine, PayoutLineResult } from "../ports";
 import type { MarketplaceContext } from "./context";
 
 /**
@@ -76,6 +76,12 @@ export interface PayoutCommands {
   ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined>;
   /** 全部批次行，按批次序号、行号排序。 */
   listPayoutLines(): Promise<PayoutBatchLine[]>;
+  /**
+   * 一个批次各行的转账结果登记（#1440，只读）：按写入顺序返回本批行的
+   * 登记记录；批次不存在或 id 形状不合格时是空数组。查库固定两次
+   * （批次一次、全部登记一次），不逐行查。
+   */
+  listPayoutLineResults(payoutId: string): Promise<PayoutLineResult[]>;
   /**
    * 发放 Additional Bonus（#161 / #1018）：平台自有资金（BONUS 账户）
    * 记一条 `BONUS → PAYABLE:<workerId>`（不带 jobId，ADR 0004 边界 2），
@@ -186,6 +192,22 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
 
     listPayoutLines() {
       return repo.listPayoutLines();
+    },
+
+    async listPayoutLineResults(payoutId) {
+      // PostgresRepository.getPayoutBatch 不检查 id 形状（含 NUL 的串 PG 会
+      // 直接报错变 500）：形状不合格按「没有登记记录」处理，不查库（同
+      // app/operator/payout-batch.server.ts 的处理）。
+      if (!isPlausibleId(payoutId)) {
+        return [];
+      }
+      const batch = await repo.getPayoutBatch(payoutId);
+      if (batch === undefined) {
+        return [];
+      }
+      const lineIds = new Set(batch.lines.map((line) => line.id));
+      const results = await repo.listPayoutLineResults();
+      return results.filter((result) => lineIds.has(result.payoutLineId));
     },
 
     async grantAdditionalBonus(operatorId, workerId, amount, reason) {
