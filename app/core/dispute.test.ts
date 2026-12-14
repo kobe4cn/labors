@@ -28,7 +28,9 @@ import {
   InMemoryDisputeStore,
   parseWorkerBps,
   validateDisputeRaiseInput,
+  validateDisputeStatement,
 } from "./dispute";
+import { MAX_CLAIM_DESCRIPTION_LENGTH } from "./warranty-claim";
 import type { Assignment, Job } from "./ports";
 import { disputeStoreContract } from "./dispute-contract";
 
@@ -346,17 +348,33 @@ describe("validateDisputeRaiseInput（外部输入，#657）", () => {
   });
 
   it("statement 缺失或不是对象时拒绝", () => {
-    expect(() => validateDisputeRaiseInput({})).toThrow(/claim description/);
+    expect(() => validateDisputeRaiseInput({})).toThrow(/dispute statement/);
     expect(() =>
       validateDisputeRaiseInput({ statement: "not an object" }),
-    ).toThrow(/claim description/);
+    ).toThrow(/dispute statement/);
   });
 
-  it.each(controlChars)("statement.text 拒绝控制字符：$label", ({ value }) => {
-    expect(() =>
-      validateDisputeRaiseInput({ statement: { text: value, lang: "en" } }),
-    ).toThrow(/empty|blank|control characters/);
+  // #1374：说明允许换行，controlChars 里含 LF / CR 的几条不再是「拒绝」
+  // 的用例（改由下面 validateDisputeStatement 的换行用例按新规则断言）。
+  // 按 value 过滤，并锁住过滤后仍有用例——全被滤掉时 it.each 会空过。
+  const rejectedControlChars = controlChars.filter(
+    ({ value }) => !/[\r\n]/.test(value),
+  );
+  it("controlChars 过滤掉含换行的用例后仍非空（否则下面的 it.each 空过）", () => {
+    expect(rejectedControlChars.length).toBeGreaterThan(0);
+    // 被滤掉的正是 LF / CR 那几条：TAB、NUL、VT、FF、DEL 都还在。
+    expect(rejectedControlChars.map(({ value }) => value)).toContain("\u0000");
+    expect(rejectedControlChars.map(({ value }) => value)).toContain("\t");
+    expect(controlChars.length - rejectedControlChars.length).toBeGreaterThan(0);
   });
+  it.each(rejectedControlChars)(
+    "statement.text 拒绝控制字符：$label",
+    ({ value }) => {
+      expect(() =>
+        validateDisputeRaiseInput({ statement: { text: value, lang: "en" } }),
+      ).toThrow(/empty|blank|control characters/);
+    },
+  );
 
   it.each(emptyAndLong)("statement.text 拒绝空串与超长：$label", ({ value }) => {
     expect(() =>
@@ -429,6 +447,98 @@ describe("validateDisputeRaiseInput（外部输入，#657）", () => {
         photos: photos.slice(0, 5),
       }),
     ).toEqual({ statement: { text: "ok", lang: "en" }, photos: photos.slice(0, 5) });
+  });
+
+  it("说明带换行：statement 交给 validateDisputeStatement（CRLF 归一成 LF 后返回）", () => {
+    expect(
+      validateDisputeRaiseInput({
+        statement: { text: "line1\r\nline2", lang: "en" },
+      }),
+    ).toEqual({ statement: { text: "line1\nline2", lang: "en" }, photos: [] });
+  });
+});
+
+describe("validateDisputeStatement（外部输入，#1374：说明可以分行写）", () => {
+  const statement = (text: unknown, lang: unknown = "en") =>
+    validateDisputeStatement({ text, lang });
+
+  it.each([
+    { label: "中间一个 LF", value: "a\nb" },
+    { label: "空行分段", value: "First point.\n\nSecond point." },
+    { label: "多行里带中文与斜杠", value: "角落没打扫干净。\n详见 //photos" },
+  ])("含换行合法：$label，照原样放行（LF 不改写）", ({ value }) => {
+    expect(statement(value)).toEqual({ text: value, lang: "en" });
+  });
+
+  it.each([
+    { label: "CRLF", value: "a\r\nb", expected: "a\nb" },
+    { label: "单独的 CR", value: "a\rb", expected: "a\nb" },
+    { label: "CRLF 与 CR 混在多行里", value: "a\r\nb\rc\r\n", expected: "a\nb\nc\n" },
+  ])("换行归一：$label 统一存成 LF", ({ value, expected }) => {
+    expect(statement(value)).toEqual({ text: expected, lang: "en" });
+  });
+
+  it(`归一后再判长度：${MAX_CLAIM_DESCRIPTION_LENGTH - 1} 字 + CRLF 不算超长`, () => {
+    const body = "x".repeat(MAX_CLAIM_DESCRIPTION_LENGTH - 1);
+    expect(statement(`${body}\r\n`)).toEqual({
+      text: `${body}\n`,
+      lang: "en",
+    });
+  });
+
+  it(`长度上限（${MAX_CLAIM_DESCRIPTION_LENGTH}）不变：归一后超长仍拒绝`, () => {
+    // 正好 500 个码元（含一个换行）：放行，上限没有因为归一放宽。
+    expect(statement(`${"x".repeat(499)}\n`)).toEqual({
+      text: `${"x".repeat(499)}\n`,
+      lang: "en",
+    });
+    const tooLong = new RegExp(
+      `^dispute statement must not exceed ${MAX_CLAIM_DESCRIPTION_LENGTH} characters$`,
+    );
+    expect(() => statement("x".repeat(MAX_CLAIM_DESCRIPTION_LENGTH + 1))).toThrow(
+      tooLong,
+    );
+    // 499 字 + CRLF + 1 字：原始 502 个码元，归一后 501 个，照样超长。
+    expect(() => statement(`${"x".repeat(499)}\r\nx`)).toThrow(tooLong);
+  });
+
+  it.each([
+    { label: "NUL（单独）", value: "\u0000" },
+    { label: "NUL 夹在文本里 a<NUL>b", value: "a\u0000b" },
+    { label: "NUL 夹在两行之间 a<NUL>b\nc", value: "a\u0000b\nc" },
+    { label: "TAB 夹在文本里 a<TAB>b", value: "a\tb" },
+    { label: "TAB 夹在两行之间 a<TAB>b\nc", value: "a\tb\nc" },
+    { label: "行首缩进的 TAB \tline", value: "\tline" },
+    { label: "VT 夹在文本里 a<VT>b", value: "a\u000Bb" },
+    { label: "FF 夹在文本里 a<FF>b", value: "a\u000Cb" },
+    { label: "DEL 夹在文本里 a<DEL>b", value: "a\u007Fb" },
+  ])("TAB 与其余 C0 控制字符、DEL 照旧拒绝：$label", ({ value }) => {
+    expect(() => statement(value)).toThrow(
+      /^dispute statement must not contain control characters$/,
+    );
+  });
+
+  it.each([
+    { label: "只有 LF", value: "\n" },
+    { label: "只有两个 LF", value: "\n\n" },
+    { label: "只有 CRLF", value: "\r\n" },
+    { label: "只有 CR", value: "\r" },
+    { label: "空白夹着 CRLF", value: " \r\n " },
+    { label: "几行都只有空格和 TAB", value: " \n \n\t\n " },
+  ])("只有空白和换行按空处理（与空串同一个错）：$label", ({ value }) => {
+    expect(() => statement(value)).toThrow(
+      /^dispute statement must not be empty or blank$/,
+    );
+    // 对照：空串的报错一字不差，调用方不必区分这两种空。
+    expect(() => statement("")).toThrow(
+      /^dispute statement must not be empty or blank$/,
+    );
+  });
+
+  it("多行说明同样挡孤立代理项", () => {
+    expect(() => statement("a\nb\uD800c")).toThrow(
+      /^dispute statement must not contain lone surrogates$/,
+    );
   });
 });
 

@@ -163,7 +163,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.dispute.raise.error.statement.required":
     "请说明哪里有问题。",
   "worker.assignment.dispute.raise.error.statement.invalidCharacters":
-    "说明请写成一行，不要换行或使用特殊字符。",
+    "说明里有无法保存的特殊字符，请删掉后再提交。",
   "worker.assignment.dispute.raise.error.statement.tooLong":
     "说明最多 500 字。",
   "worker.assignment.dispute.raise.error.photo.tooMany":

@@ -5737,7 +5737,9 @@ describe("/worker/assignments/:assignmentId action：发起 Dispute（#1213）",
     expect(JSON.stringify(result)).not.toContain("MARKER");
   });
 
-  it.each(["a\u0000b", "line1\nline2", "tab\tinside"] as const)(
+  // #1374（#1328 用户已决定）：说明可以分行写，LF 不再算控制字符；
+  // TAB 与其余 C0（NUL 等）照旧拒。
+  it.each(["a\u0000b", "tab\tinside"] as const)(
     "说明含控制字符（%s）：400 disputeStatement invalidCharacters，状态仍 rejected",
     async (statement) => {
       const { action, commitLogin, marketplace } = await loadAssignment();
@@ -5759,6 +5761,34 @@ describe("/worker/assignments/:assignmentId action：发起 Dispute（#1213）",
         "invalidCharacters",
       );
       expect(await assignmentStatus(rejected.id)).toBe("rejected");
+    },
+  );
+
+  // 浏览器提交 textarea 时换行一律是 CRLF，单独的 CR 也可能是粘贴带进来的：
+  // 两种都归一成 LF 入库（#1374）。
+  it.each([
+    ["CRLF", "line1\r\nline2"],
+    ["单独的 CR", "line1\rline2"],
+  ] as const)(
+    "说明含换行（%s）：302 回详情，状态 disputed，存下的 statement.text 归一成 LF",
+    async (_, statement) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const rejected = await seedRejectedAssignment(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = await action(
+        assignmentActionArgs(rejected.id, disputeForm(statement), {
+          Cookie: cookie,
+        }),
+      );
+
+      expect(result).toBeInstanceOf(Response);
+      expect((result as Response).status).toBe(302);
+      expect(await assignmentStatus(rejected.id)).toBe("disputed");
+      const { getServerDisputes } = await import("../core/marketplace.server");
+      const record = await getServerDisputes().get(rejected.id);
+      expect(record?.statement).toEqual({ text: "line1\nline2", lang: "en" });
     },
   );
 
@@ -6133,7 +6163,11 @@ describe("/worker/assignments/:assignmentId 页面：发起 Dispute 表单（#12
 
   it.each([
     ["tooLong", "The description must be 500 characters or fewer."],
-    ["invalidCharacters", "Write the description on one line"],
+    // #1374：说明可以分行写，invalidCharacters 只提示特殊字符、不提换行。
+    [
+      "invalidCharacters",
+      "The description contains characters that cannot be saved. Remove special characters and try again.",
+    ],
   ] as const)(
     "400 disputeStatement=%s：对应文案出现在说明字段旁",
     async (code, message) => {

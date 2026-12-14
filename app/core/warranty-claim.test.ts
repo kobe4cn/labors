@@ -1797,6 +1797,21 @@ describe("validateClaimDescription（外部输入）", () => {
     );
   });
 
+  // #1374：Dispute 说明放开了换行（validateDisputeStatement），Claim 描述
+  // 的规则不变，仍是单行文本——锁住它没被顺手放开。断言撞的是控制字符
+  // 检查（不是空白检查），放宽那条正则就会变红。
+  it.each([
+    { label: "LF", value: "a\nb" },
+    { label: "CRLF", value: "a\r\nb" },
+    { label: "单独的 CR", value: "a\rb" },
+    { label: "空行分段", value: "First point.\n\nSecond point." },
+    { label: "TAB", value: "a\tb" },
+  ])("多行描述仍拒绝（Claim 描述是单行文本，#1374）：$label", ({ value }) => {
+    expect(() =>
+      validateClaimDescription({ text: value, lang: "en" }),
+    ).toThrow(/^claim description must not contain control characters$/);
+  });
+
   it.each(emptyAndLong)("拒绝空串与超长：$label", ({ value }) => {
     expect(() => validateClaimDescription({ text: value, lang: "en" })).toThrow(
       /empty|exceed/,
