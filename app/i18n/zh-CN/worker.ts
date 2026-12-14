@@ -183,6 +183,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.dispute.status.resolved.splitPrefix": "按比例拆分（你得 ",
   "worker.assignment.dispute.status.resolved.splitSuffix": "）。",
   "worker.assignment.dispute.status.final": "裁决为终局",
+  // 卡里的 Dispute 说明小标题（#1330）：Worker 自己发起 Dispute 时写的
+  // 说明。
+  "worker.assignment.dispute.status.statementTitle": "你提交的 Dispute 说明",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "我的工单 · Labors",
   "worker.assignments.title": "我的工单",
