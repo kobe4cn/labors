@@ -28,6 +28,11 @@ export default [
     route("requester/jobs/:jobId", "routes/requester.jobs.$jobId.tsx"),
     // Requester 的通知列表页（#654，站内通知 4b）。
     route("requester/notifications", "routes/requester.notifications.tsx"),
+    // Organization 管理员的付款方式页（#1316，#1124 拆 1/5）：骨架、门禁与只读掩码显示。
+    route(
+      "requester/organizations/:orgId/payment-method",
+      "routes/requester.organizations.$orgId.payment-method.tsx",
+    ),
   ]),
   // 个人 Requester 的付款页（#1011，#520 拆）：登记在 Requester 布局之外——
   // 布局 loader 的 requireRole(request, "requester") 会让 Worker / Operator
