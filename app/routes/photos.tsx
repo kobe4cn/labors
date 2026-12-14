@@ -22,7 +22,7 @@ import { requireUser } from "../auth/session.server";
 import { canViewAssignmentNow } from "../core/assignment-view";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { getServerDisputes } from "../core/marketplace.server";
-import { safePhotoContentType } from "../core/photo-content-type";
+import { photoResponseContentType } from "../core/photo-content-type";
 import { getServerRepository } from "../db/repository.server";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import { getServerPhotoStore } from "../photos/photo-store.server";
@@ -105,13 +105,13 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   // 存储层可能给出 ArrayBuffer 视图（如 Buffer），BodyInit 要 ArrayBuffer
-  // 背书的 Uint8Array，复制一份装进新 buffer。contentType 再过一遍白名单
-  // （#319）：写入侧已挡，这里兜住旧数据或存储被写入的脏值（text/html
-  // 一类直接当附件下载，不给浏览器当页面渲染的机会），并加 nosniff。
+  // 背书的 Uint8Array，复制一份装进新 buffer。Content-Type 按字节魔数识别
+  // （#1369 的子票，#319 的白名单与 nosniff 不变）：打回照片写入时不带
+  // contentType，按魔数才认得出；存储里的 contentType 与魔数对不上就不
+  // 采信，识别不出的一律当附件下载，不给浏览器当页面渲染的机会。
   return new Response(new Uint8Array(photo.data), {
     headers: {
-      "Content-Type":
-        safePhotoContentType(photo.contentType) ?? "application/octet-stream",
+      "Content-Type": photoResponseContentType(photo.data, photo.contentType),
       "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
     },

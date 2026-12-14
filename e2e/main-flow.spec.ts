@@ -5246,11 +5246,13 @@ test.describe.serial("主链路", () => {
   // 分支的可见性判断，worker-2 那条就会变红。本单 Requester、finance
   // Operator、别的 Requester 由 app/routes/photos.test.ts 覆盖。#1297 起
   // 同一张照片在 Operator 证据页上按网格缩略图点开看原图，也在这里断言。
+  // #1401：rejectOnce 走真实打回命令存下的打回照片没有 contentType，读回
+  // 按字节魔数识别成 image/png，同样在证据页上点开看原图——也在这里断言。
   test("Dispute 说明照片：本单 Worker 与 general Operator 200，别的 Worker 404（#658）", async () => {
     const job = await publishE2eJob("requester-1", "E2E dispute photo job");
     const assignment = await grabAndCheckIn("worker-1", job.id);
     await submitEvidence("worker-1", assignment.id);
-    await rejectOnce("requester-1", assignment.id);
+    const rejected = await rejectOnce("requester-1", assignment.id);
     const ref = await raiseE2eDisputeWithPhoto("worker-1", assignment.id);
 
     const own = await workerPage!.request.get(`/photos/${ref}`);
@@ -5293,6 +5295,49 @@ test.describe.serial("主链路", () => {
       .toBeGreaterThan(0);
     expect(page.url()).toBe(`${origin}/operator/disputes/${assignment.id}`);
     await original.close();
+
+    // #1401（票面 Browser check）：上面的 rejectOnce 经真实打回命令存下
+    // 一张打回照片（不带 contentType，只有字节）。/photos/:ref 按字节魔数
+    // 识别成 image/png + nosniff；它在证据页「打回」区块是指向原图的
+    // 缩略图，点开在新标签页直接显示原图并解码成功——改之前这个地址回
+    // application/octet-stream，点开是下载。
+    const rejectionRef = rejected.rejections.at(-1)?.photoRefs[0];
+    if (rejectionRef === undefined) {
+      throw new Error(`打回记录里没有照片 ref：${assignment.id}`);
+    }
+    const reworkPhoto = await page.request.get(`/photos/${rejectionRef}`);
+    expect(reworkPhoto.status()).toBe(200);
+    expect(reworkPhoto.headers()["content-type"]).toBe("image/png");
+    expect(reworkPhoto.headers()["x-content-type-options"]).toBe("nosniff");
+    // ref 带伪造扩展名不是合法的照片地址：404，不会按扩展名当图片或页面返回。
+    const forgedExtension = await page.request.get(
+      `/photos/${rejectionRef}.png`,
+    );
+    expect(forgedExtension.status()).toBe(404);
+
+    await expectThumbnailLinks(page, "Rework", 1);
+    const reworkThumbnail = page.getByRole("link", {
+      name: "Rework",
+      exact: true,
+    });
+    await expect(reworkThumbnail).toHaveAttribute(
+      "href",
+      `/photos/${rejectionRef}`,
+    );
+    const reworkOpened = page.waitForEvent("popup");
+    await reworkThumbnail.click();
+    const reworkOriginal = await reworkOpened;
+    await reworkOriginal.waitForLoadState("load");
+    expect(reworkOriginal.url()).toBe(`${origin}/photos/${rejectionRef}`);
+    await expect
+      .poll(() =>
+        reworkOriginal
+          .locator("img")
+          .evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
+    expect(page.url()).toBe(`${origin}/operator/disputes/${assignment.id}`);
+    await reworkOriginal.close();
   });
 
   test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
