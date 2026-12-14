@@ -5073,9 +5073,9 @@ export function repositoryContract(
       expect(await repo.setOrganizationStripeCustomer(org.id, "cus_456")).toBe(
         false,
       );
-      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
-        true,
-      );
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_123", null),
+      ).toBe(true);
       expect(await repo.getOrganization(org.id)).toMatchObject({
         paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_123" },
       });
@@ -5097,9 +5097,10 @@ export function repositoryContract(
       });
 
       // 还没有 Customer id：拒绝写，读取对象没有 paymentMethod 键。
-      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
-        false,
-      );
+      // 第三个参数是期望旧值（#1318）：还没绑过付款方式，期望 null。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_123", null),
+      ).toBe(false);
       const before = await repo.getOrganization(org.id);
       expect(before).toBeDefined();
       expect("paymentMethod" in before!).toBe(false);
@@ -5111,14 +5112,16 @@ export function repositoryContract(
       );
       const customerOnly = await repo.getOrganization(org.id);
       expect("paymentMethod" in customerOnly!).toBe(false);
-      expect(await repo.setOrganizationPaymentMethod(org.id, null)).toBe(true);
+      expect(await repo.setOrganizationPaymentMethod(org.id, null, null)).toBe(
+        true,
+      );
       const stillNone = await repo.getOrganization(org.id);
       expect("paymentMethod" in stillNone!).toBe(false);
 
       // 绑定：getOrganization 读到 customerId + paymentMethodId。
-      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
-        true,
-      );
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_123", null),
+      ).toBe(true);
       expect(await repo.getOrganization(org.id)).toEqual({
         id: org.id,
         name: "Kiwi Plumbing Ltd",
@@ -5127,34 +5130,113 @@ export function repositoryContract(
         createdAt: new Date("2026-01-05T08:00:00.000Z"),
       });
 
-      // 换绑另一个 id（Customer 已在）：写入并读回新值。
-      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_456")).toBe(
-        true,
-      );
+      // 换绑另一个 id（Customer 已在）：带旧值 pm_123 作条件，写入并
+      // 读回新值。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_456", "pm_123"),
+      ).toBe(true);
       expect(await repo.getOrganization(org.id)).toMatchObject({
         paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_456" },
       });
 
-      // 解绑（null）：返回 true，paymentMethod 键消失；Customer 原样保留，
-      // 之后可以重新绑定。
-      expect(await repo.setOrganizationPaymentMethod(org.id, null)).toBe(true);
+      // 解绑（null）：带在用的旧值作条件，返回 true，paymentMethod 键
+      // 消失；Customer 原样保留，之后可以重新绑定。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, null, "pm_456"),
+      ).toBe(true);
       const unbound = await repo.getOrganization(org.id);
       expect(unbound).toBeDefined();
       expect("paymentMethod" in unbound!).toBe(false);
-      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_789")).toBe(
-        true,
-      );
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_789", null),
+      ).toBe(true);
       expect(await repo.getOrganization(org.id)).toMatchObject({
         paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_789" },
       });
 
       // 不存在的 orgId：两个方法都返回 false，不写任何行。
-      expect(await repo.setOrganizationPaymentMethod("missing", "pm_000")).toBe(
-        false,
+      expect(
+        await repo.setOrganizationPaymentMethod("missing", "pm_000", null),
+      ).toBe(false);
+      expect(
+        await repo.setOrganizationPaymentMethod("missing", null, null),
+      ).toBe(false);
+    });
+
+    it("setOrganizationPaymentMethod 带期望旧值（#1318）：当前值与期望一致才写；不一致（含有 ↔ 未绑定）返回 false 且原值不变；解绑同样比对旧值", async () => {
+      // #1318：调用方把读到的旧值当条件写库，两个管理员同时替换付款
+      // 方式时后到的写不进去（false），由调用方收回自己刚挂上的付款
+      // 方式。期望 null 表示「当前未绑定」。
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      expect(await repo.setOrganizationStripeCustomer(org.id, "cus_123")).toBe(
+        true,
       );
-      expect(await repo.setOrganizationPaymentMethod("missing", null)).toBe(
-        false,
-      );
+      const boundTo = async () =>
+        (await repo.getOrganization(org.id))?.paymentMethod?.paymentMethodId;
+
+      // ① 当前未绑定、期望 null：写入。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_old", null),
+      ).toBe(true);
+      expect(await boundTo()).toBe("pm_old");
+
+      // ② 期望旧值与当前值一致：替换成功。新旧相同（重复写同一个值、
+      // 期望旧值也是它）时条件同样成立。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_new", "pm_old"),
+      ).toBe(true);
+      expect(await boundTo()).toBe("pm_new");
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_new", "pm_new"),
+      ).toBe(true);
+      expect(await boundTo()).toBe("pm_new");
+
+      // ③ 期望某值、但当前是别的值（并发方已经换过）：false，仍是原值。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_other", "pm_old"),
+      ).toBe(false);
+      expect(await repo.getOrganization(org.id)).toMatchObject({
+        paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_new" },
+      });
+
+      // ④ 期望 null（以为还没绑定）、但当前有值：false，仍绑定。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_other", null),
+      ).toBe(false);
+      expect(await repo.getOrganization(org.id)).toMatchObject({
+        paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_new" },
+      });
+
+      // ⑤ 期望某值、但当前未绑定（并发方已经解绑）：false，仍未绑定。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, null, "pm_new"),
+      ).toBe(true);
+      expect(await boundTo()).toBeUndefined();
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_other", "pm_new"),
+      ).toBe(false);
+      const stillUnbound = await repo.getOrganization(org.id);
+      expect(stillUnbound).toBeDefined();
+      expect("paymentMethod" in stillUnbound!).toBe(false);
+
+      // ⑥ 解绑（null）带错误的旧值：false，仍绑定；带在用的值才解绑。
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_new", null),
+      ).toBe(true);
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, null, "pm_old"),
+      ).toBe(false);
+      expect(await repo.getOrganization(org.id)).toMatchObject({
+        paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_new" },
+      });
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, null, "pm_new"),
+      ).toBe(true);
+      expect(await boundTo()).toBeUndefined();
     });
 
     it("getOrganizationStripeCustomerId 有 Customer 就读到（不依赖付款方式）；没写或 org 不存在返回 undefined；解绑付款方式后 Customer id 原样保留（#1241）", async () => {
@@ -5186,13 +5268,15 @@ export function repositoryContract(
 
       // ③ 绑上付款方式再解绑：Customer id 原样保留，getOrganization 的键
       // 集合回到写入前的样子（读方法不改变 Organization 形状）。
-      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
+      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123", null)).toBe(
         true,
       );
       expect(
         (await repo.getOrganization(org.id))?.paymentMethod,
       ).toMatchObject({ customerId: "cus_123", paymentMethodId: "pm_123" });
-      expect(await repo.setOrganizationPaymentMethod(org.id, null)).toBe(true);
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, null, "pm_123"),
+      ).toBe(true);
       expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe(
         "cus_123",
       );

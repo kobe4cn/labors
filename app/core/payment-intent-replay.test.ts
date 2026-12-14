@@ -196,7 +196,7 @@ describe("paymentIntentReplayRule（advanceToNow 注入 dueRules）", () => {
       createdAt: NOW,
     });
     await repo.setOrganizationStripeCustomer(org.id, "cus_org_new");
-    await repo.setOrganizationPaymentMethod(org.id, "pm_org_new");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_org_new", null);
     const job = await stuckPendingJob(repo, {
       requesterId: org.id,
       customer: SAVED_CUSTOMER,

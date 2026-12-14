@@ -742,6 +742,7 @@ describe("startPaymentMethodSetup / getPaymentMethodSummary（#1242，ADR 0010�
     await repo.setOrganizationPaymentMethod(
       organization.id,
       gateway.setupIntents.get(intentId)!.paymentMethodId!,
+      null,
     );
 
     const summary = await orgs.getPaymentMethodSummary(owner, organization.id);
@@ -760,6 +761,7 @@ describe("startPaymentMethodSetup / getPaymentMethodSummary（#1242，ADR 0010�
     await repo.setOrganizationPaymentMethod(
       organization.id,
       gateway.setupIntents.get(intentId)!.paymentMethodId!,
+      null,
     );
     const summary = await orgs.getPaymentMethodSummary(owner, organization.id);
     expect(summary).toEqual({ type: "nz_bank_account", last4: "0000" });
@@ -797,6 +799,30 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     });
     return coAdmin;
   }
+
+  /**
+   * 模拟并发（#1318）：命令读旧值（repo.getOrganization）时，另一个
+   * 管理员已经带着同一个旧值把 paymentMethodId 写了进去；命令拿到的
+   * 仍是写之前读到的快照 stale。
+   */
+  function concurrentWriteBeforeRead(
+    orgId: string,
+    paymentMethodId: string | null,
+    expectedPrevious: string | null,
+    stale: Awaited<ReturnType<Repository["getOrganization"]>>,
+  ) {
+    vi.spyOn(repo, "getOrganization").mockImplementationOnce(async () => {
+      await repo.setOrganizationPaymentMethod(
+        orgId,
+        paymentMethodId,
+        expectedPrevious,
+      );
+      return stale;
+    });
+  }
+
+  const attachedTo = (paymentMethodId: string) =>
+    gateway.getPaymentMethodCustomerId(paymentMethodId);
 
   // #1243 审查：Stripe 的 SetupIntent 在付款方式解绑后仍是 succeeded。
   // 重放被替换掉的旧 SetupIntent 必须被拒，库里保持在用的付款方式，
@@ -926,20 +952,229 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     expect(detach).toHaveBeenCalledWith(first.paymentMethodId);
     // 顺序：先写库，后 detach。
     expect(write).toHaveBeenCalledTimes(1);
+    // 写库带读到的旧值作条件（#1318）。
+    expect(write).toHaveBeenCalledWith(
+      organization.id,
+      second.paymentMethodId,
+      first.paymentMethodId,
+    );
     expect(write.mock.invocationCallOrder[0]).toBeLessThan(
       detach.mock.invocationCallOrder[0],
     );
 
     // 重复确认同一个 SetupIntent（新旧相同）：不再 detach。
     detach.mockClear();
+    write.mockClear();
     await orgs.confirmPaymentMethodSetup(owner, organization.id, second.intentId);
     expect(detach).not.toHaveBeenCalled();
+    // 新旧相同时条件照样成立：这次重复确认写库成功（期望旧值 = 新值），
+    // 不是被条件挡下之后当作冲突处理。
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(await write.mock.results[0].value).toBe(true);
+    expect(write).toHaveBeenCalledWith(
+      organization.id,
+      second.paymentMethodId,
+      second.paymentMethodId,
+    );
     expect(
       (await repo.getOrganization(organization.id))?.paymentMethod,
     ).toEqual({
       customerId: await repo.getOrganizationStripeCustomerId(organization.id),
       paymentMethodId: second.paymentMethodId,
     });
+  });
+
+  // #1318：两个管理员同时替换付款方式。两边都读到旧值，并发方先写了
+  // 进去；后到的一方带旧值作条件的写库失败——库里保持在并发方写入的
+  // 值，网关侧不碰旧 pm（它归并发方处理），只收回自己这一侧刚挂上的新
+  // pm，不留孤儿付款方式，并报 PaymentMethodSetupRejectedError（400）。
+  it("并发替换、写库条件不满足：抛 PaymentMethodSetupRejectedError，库保持并发方写入的值，旧 pm 不 detach，本次新 pm detach 1 次（#1318）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const stale = await repo.getOrganization(organization.id);
+    expect(stale?.paymentMethod?.paymentMethodId).toBe(first.paymentMethodId);
+    // 并发方确认的是另一条 SetupIntent；本次要确认的是第三条。
+    const other = await completedSetup(owner, organization.id, {
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
+    const mine = await completedSetup(owner, organization.id, {
+      type: "card",
+      brand: "mastercard",
+      last4: "0003",
+    });
+    expect(other.paymentMethodId).not.toBe(first.paymentMethodId);
+    expect(mine.paymentMethodId).not.toBe(other.paymentMethodId);
+    concurrentWriteBeforeRead(
+      organization.id,
+      other.paymentMethodId,
+      first.paymentMethodId,
+      stale,
+    );
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
+
+    const error: unknown = await orgs
+      .confirmPaymentMethodSetup(owner, organization.id, mine.intentId)
+      .catch((caught: unknown) => caught);
+
+    // ① 报冲突（命令层映射成 400）；文案不带付款方式 id。
+    expect(error).toBeInstanceOf(PaymentMethodSetupRejectedError);
+    expect((error as Error).message).toBe(
+      "confirmPaymentMethodSetup: organization has no stripe customer or payment method changed concurrently",
+    );
+    // 写库带的是读到的旧值；并发方那一次不算，本次只写了这一回、没写进去。
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(
+      organization.id,
+      mine.paymentMethodId,
+      first.paymentMethodId,
+    );
+    expect(await write.mock.results[1].value).toBe(false);
+    // ② 库里是并发方写入的值（条件写失败不改库）。
+    const saved = (await repo.getOrganization(organization.id))?.paymentMethod;
+    const customerId = await repo.getOrganizationStripeCustomerId(
+      organization.id,
+    );
+    expect(saved).toEqual({
+      customerId,
+      paymentMethodId: other.paymentMethodId,
+    });
+    // ③ 只 detach 本次的新 pm，恰好 1 次。
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(detach).toHaveBeenCalledWith(mine.paymentMethodId);
+    // ④ 旧 pm 与并发方的 pm 都没被 detach，仍挂在 Customer 上；本次的
+    // 新 pm 已解绑（之后不能再拿这条 SetupIntent 把它写回来）。
+    expect(await attachedTo(first.paymentMethodId)).toBe(customerId);
+    expect(await attachedTo(other.paymentMethodId)).toBe(customerId);
+    expect(await attachedTo(mine.paymentMethodId)).toBeUndefined();
+  });
+
+  // #1318：首次绑定也会撞并发。双方都读到「未绑定」（期望旧值 null），
+  // 并发方先写，后到的一方同样收回自己的 pm。
+  it("首次绑定撞上并发（期望旧值 null）：抛 PaymentMethodSetupRejectedError，库是并发方的 pm，本次新 pm detach 1 次，不 detach 并发方的（#1318）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const stale = await repo.getOrganization(organization.id);
+    expect("paymentMethod" in stale!).toBe(false);
+    const other = await completedSetup(owner, organization.id);
+    const mine = await completedSetup(owner, organization.id, {
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
+    expect(other.paymentMethodId).not.toBe(mine.paymentMethodId);
+    concurrentWriteBeforeRead(organization.id, other.paymentMethodId, null, stale);
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
+
+    await expect(
+      orgs.confirmPaymentMethodSetup(owner, organization.id, mine.intentId),
+    ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+
+    // 读到「未绑定」时期望旧值传 null（不是 undefined 或别的值）。
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(
+      organization.id,
+      mine.paymentMethodId,
+      null,
+    );
+    const customerId = await repo.getOrganizationStripeCustomerId(
+      organization.id,
+    );
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({ customerId, paymentMethodId: other.paymentMethodId });
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(detach).toHaveBeenCalledWith(mine.paymentMethodId);
+    expect(await attachedTo(mine.paymentMethodId)).toBeUndefined();
+    expect(await attachedTo(other.paymentMethodId)).toBe(customerId);
+  });
+
+  // #1318：两人确认同一条 SetupIntent。先到的一方已经把这个 pm 写成
+  // 在用值，后到的一方写库失败时不能把它 detach 掉——那会解绑正在
+  // 用的付款方式。照样报 400，让用户刷新后看到已绑定的结果。
+  it("并发方写入的正是本次同一个新 pm（两人确认同一 SetupIntent）：抛 PaymentMethodSetupRejectedError，但 detach 0 次，在用的 pm 仍挂在 Customer 上（#1318）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const stale = await repo.getOrganization(organization.id);
+    const second = await completedSetup(owner, organization.id);
+    concurrentWriteBeforeRead(
+      organization.id,
+      second.paymentMethodId,
+      first.paymentMethodId,
+      stale,
+    );
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+
+    await expect(
+      orgs.confirmPaymentMethodSetup(owner, organization.id, second.intentId),
+    ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+
+    // 目标存在且唯一：库里确实是这个 pm，下面「不 detach」才不是空过。
+    const customerId = await repo.getOrganizationStripeCustomerId(
+      organization.id,
+    );
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toEqual({ customerId, paymentMethodId: second.paymentMethodId });
+    expect(detach).not.toHaveBeenCalled();
+    // 在用的 pm 仍挂在 Customer 上，没被后到的一方解绑。
+    expect(await attachedTo(second.paymentMethodId)).toBe(customerId);
+  });
+
+  // #1318：收回新 pm 时 detach 失败，与写成功后的 detach 一样只记一条
+  // 日志、照常报冲突——不把网关的错冒成 500，也不吞掉冲突。
+  it("并发冲突时 detach 本次新 pm 失败：只记一条日志（orgId + 错误名），照样抛 PaymentMethodSetupRejectedError，库保持并发方的值（#1318）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const stale = await repo.getOrganization(organization.id);
+    const other = await completedSetup(owner, organization.id, {
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
+    const mine = await completedSetup(owner, organization.id, {
+      type: "card",
+      brand: "mastercard",
+      last4: "0003",
+    });
+    concurrentWriteBeforeRead(
+      organization.id,
+      other.paymentMethodId,
+      first.paymentMethodId,
+      stale,
+    );
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const detach = vi
+      .spyOn(gateway, "detachPaymentMethod")
+      .mockRejectedValueOnce(new Error("boom stripe pm_secret"));
+    expect(mine.paymentMethodId).not.toBe("pm_secret");
+
+    const error: unknown = await orgs
+      .confirmPaymentMethodSetup(owner, organization.id, mine.intentId)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(PaymentMethodSetupRejectedError);
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(detach).toHaveBeenCalledWith(mine.paymentMethodId);
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    // 固定文案只有 orgId 和错误名：pm id、错误 message 都不进日志。
+    expect(errorLog).toHaveBeenCalledWith(
+      `payment method detach ${organization.id}: Error`,
+    );
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain("pm_secret");
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain("boom");
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain(
+      mine.paymentMethodId,
+    );
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod
+        ?.paymentMethodId,
+    ).toBe(other.paymentMethodId);
   });
 
   it("detach 失败只记一条日志（orgId + 错误名，不带 id 与错误文本），新付款方式保持写入", async () => {
@@ -1154,7 +1389,8 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     await orgs.removePaymentMethod(owner, organization.id);
     // 顺序：先把付款方式写成 null，后 detach。
     expect(write).toHaveBeenCalledTimes(1);
-    expect(write).toHaveBeenCalledWith(organization.id, null);
+    // 解绑同样带读到的旧值作条件（#1318）。
+    expect(write).toHaveBeenCalledWith(organization.id, null, first.paymentMethodId);
     expect(write.mock.invocationCallOrder[0]).toBeLessThan(
       detach.mock.invocationCallOrder[0],
     );
