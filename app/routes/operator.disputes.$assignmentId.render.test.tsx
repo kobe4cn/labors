@@ -55,8 +55,19 @@ type LoaderData = {
     note: string;
     proposedAt: string;
   }>;
-  dispute: { statement: string; photos: Array<{ src: string }> } | null;
-  chat: Array<{ id: string; sender: string; body: string; sentAt: string }>;
+  dispute: {
+    statement: string;
+    /** 译文（#810）：loader 按阅读者语言取到才下发，缺省只显示原文。 */
+    translatedStatement?: string;
+    photos: Array<{ src: string }>;
+  } | null;
+  chat: Array<{
+    id: string;
+    sender: string;
+    body: string;
+    translated?: string;
+    sentAt: string;
+  }>;
 };
 
 /** 有完整数据的视图：裁决已结案（全付 Worker）、两次打回（第二次没有旧照片快照）、一条已批准 Variation。 */
@@ -234,6 +245,30 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).toContain("Carpet was wet before I arrived, see photos.");
     expect(html).toContain("On my way.");
     expect(html).toContain("Worker 2");
+    // 没有译文：不出现「机器翻译」标记和「查看原文」入口（#810）。
+    expect(html.match(/>Machine translated</g)).toBeNull();
+    expect(html.match(/>Show original</g)).toBeNull();
+  });
+
+  it("说明与聊天有译文（#810）：显示译文、带「机器翻译」标记，原文收进展开区，各恰好一次", () => {
+    const html = renderPage({
+      ...FULL,
+      dispute: {
+        ...FULL.dispute!,
+        translatedStatement: "我到之前地毯是湿的，见照片。",
+      },
+      chat: [{ ...FULL.chat[0]!, translated: "[zh-CN] On my way." }],
+    });
+
+    // 译文按元素各渲染一次（不在整页 HTML 里搜词，#1101）。
+    expect(html.match(/>我到之前地毯是湿的，见照片。</g)).toHaveLength(1);
+    expect(html.match(/>\[zh-CN\] On my way\.</g)).toHaveLength(1);
+    // 「机器翻译」标记、「查看原文」入口：说明与聊天各一个，共两个。
+    expect(html.match(/>Machine translated</g)).toHaveLength(2);
+    expect(html.match(/>Show original</g)).toHaveLength(2);
+    // 原文仍在 <details> 里各一次（TranslatedText 收起时浏览器折叠，SSR 输出齐全）。
+    expect(html.match(/>Carpet was wet before I arrived, see photos.</g)).toHaveLength(1);
+    expect(html.match(/>On my way.</g)).toHaveLength(1);
   });
 
   it("Variation 显示金额、状态名与说明", () => {
