@@ -4499,7 +4499,7 @@ test.describe.serial("主链路", () => {
       page.getByText("No completion evidence submitted yet."),
     ).toHaveCount(0);
     await expect(
-      page.getByText("This assignment has never been sent back."),
+      page.getByText("No Rework has been ordered for this assignment."),
     ).toHaveCount(0);
     await expect(
       page.getByText("No variations on this assignment."),
@@ -4682,7 +4682,7 @@ test.describe.serial("主链路", () => {
       .locator("..");
     await expect(rulingCard.getByText("Not ruled")).toBeVisible();
     await expect(
-      rulingCard.getByText("This dispute was sent back for rework before"),
+      rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toBeVisible();
     for (const option of [
       "Pay worker in full",
