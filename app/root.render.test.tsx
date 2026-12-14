@@ -294,6 +294,42 @@ function renderApp(loaderData: {
   );
 }
 
+// 语言下拉的服务端渲染（#1208）：下拉是非受控 select，当前语言只靠
+// defaultValue 落到 option 的 selected 上（没有 JS 时浏览器也据此显示）。
+// 逐个 option 元素取出 value、selected 和文案，不在整段 HTML 里搜字。
+function langOptions(html: string) {
+  const select = html.match(/<select[^>]*>[\s\S]*?<\/select>/)?.[0];
+  if (select === undefined) {
+    throw new Error("页面里没有语言下拉（<select>）");
+  }
+  return [
+    ...select.matchAll(
+      /<option value="([^"]*)"( selected="")?>([^<]*)<\/option>/g,
+    ),
+  ].map(([, value, selected, label]) => ({
+    value,
+    selected: selected !== undefined,
+    label,
+  }));
+}
+
+describe("语言切换条：下拉按 lang 选中（#1208）", () => {
+  it.each([
+    { lang: "en" as Lang, selectedLabel: "English" },
+    { lang: "zh-CN" as Lang, selectedLabel: "简体中文" },
+  ])("lang=$lang：只有 $selectedLabel 选项带 selected", ({ lang, selectedLabel }) => {
+    const html = renderApp({ lang, homePath: "/", loggedIn: true });
+    const options = langOptions(html);
+
+    expect(options).toEqual([
+      { value: "en", selected: lang === "en", label: "English" },
+      { value: "zh-CN", selected: lang === "zh-CN", label: "简体中文" },
+    ]);
+    // 下拉存在、两个选项都在（上面没有抛），再数整页：selected 只此一处。
+    expect(html.split(" selected").length).toBe(2);
+  });
+});
+
 describe("语言切换条：账号页入口（#1030）", () => {
   it("已登录：出现指向 /account 的链接（每条文案只出现一次）", () => {
     const html = renderApp({ lang: "en", homePath: "/", loggedIn: true });
