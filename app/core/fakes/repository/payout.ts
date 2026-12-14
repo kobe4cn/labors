@@ -1,10 +1,13 @@
 // 内存 Repository 的 Payout 部分（#466 从 fakes.ts 拆出）。
 
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
+import { PayoutLineAlreadySettledError } from "../../payout-result";
 import type {
   NewPayoutBatchLine,
+  NewPayoutLineResult,
   Payout,
   PayoutBatchLine,
+  PayoutLineResult,
   PayoutRepository,
 } from "../../ports";
 import { InMemoryAssignmentStore } from "./assignment";
@@ -15,6 +18,10 @@ function copyPayout(payout: Payout): Payout {
     at: new Date(payout.at),
     lines: payout.lines.map((line) => ({ ...line })),
   };
+}
+
+function copyResult(result: PayoutLineResult): PayoutLineResult {
+  return { ...result, at: new Date(result.at) };
 }
 
 function copyLine(line: PayoutBatchLine): PayoutBatchLine {
@@ -28,6 +35,7 @@ function copyLine(line: PayoutBatchLine): PayoutBatchLine {
 export class InMemoryPayoutStore extends InMemoryAssignmentStore implements PayoutRepository {
   private readonly payouts: Payout[] = [];
   private readonly payoutLines: PayoutBatchLine[] = [];
+  private readonly payoutLineResults: PayoutLineResult[] = [];
   /** 对齐 PG payouts.seq 的自增批次序号。 */
   private payoutSeq = 0;
 
@@ -75,6 +83,36 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
     this.payoutLines.push(...savedLines);
     this.ledger.push(...savedEntries);
     return { payout: copyPayout(saved), lines: savedLines.map(copyLine) };
+  }
+
+  async recordPayoutLineResult(
+    result: NewPayoutLineResult,
+    entries: NewLedgerEntry[],
+  ): Promise<PayoutLineResult> {
+    // 对齐 PG 同一个事务的语义（写法同 savePayoutWithLines）：先找到行，
+    // 不是待转账就抛冲突、什么都不写；账目逐条过失败钩子
+    // （failNextLedgerAppend），全部通过后才一起改行状态、追加账目、
+    // 插登记记录，中途抛错时三样都不留。全程同步，没有 await。
+    const line = this.payoutLines.find(
+      (candidate) => candidate.id === result.payoutLineId,
+    );
+    if (line === undefined || line.status !== "pending") {
+      throw new PayoutLineAlreadySettledError();
+    }
+    const savedEntries: LedgerEntry[] = [];
+    for (const entry of entries) {
+      this.maybeFailLedgerAppend();
+      savedEntries.push({ ...entry, id: crypto.randomUUID() });
+    }
+    line.status = result.outcome;
+    const saved: PayoutLineResult = { id: crypto.randomUUID(), ...result };
+    this.payoutLineResults.push(saved);
+    this.ledger.push(...savedEntries);
+    return copyResult(saved);
+  }
+
+  async listPayoutLineResults(): Promise<PayoutLineResult[]> {
+    return this.payoutLineResults.map(copyResult);
   }
 
   async listPayoutLines(): Promise<PayoutBatchLine[]> {

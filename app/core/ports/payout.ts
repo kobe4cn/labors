@@ -102,6 +102,20 @@ export interface PayoutRepository {
     lines: NewPayoutBatchLine[],
     entries: NewLedgerEntry[],
   ): Promise<{ payout: Payout; lines: PayoutBatchLine[] }>;
+  /**
+   * 同一个事务里登记一行批次的转账结果（#1311，ADR 0015）：把行从
+   * pending 改成 outcome、追加 entries、插入登记记录，三步同事务——
+   * 不能出现行改了状态账没记（或反过来）。行不存在或已不是 pending
+   * 时抛 PayoutLineAlreadySettledError，什么都不写（app/core/
+   * payout-result.ts）；改行状态用「status = pending」的条件更新，
+   * 不靠调用方拿锁兜底，两池并发登记同一行只成功一次。
+   */
+  recordPayoutLineResult(
+    result: NewPayoutLineResult,
+    entries: NewLedgerEntry[],
+  ): Promise<PayoutLineResult>;
+  /** 全部转账结果登记，按写入顺序返回。 */
+  listPayoutLineResults(): Promise<PayoutLineResult[]>;
   /** 全部批次行，按批次序号、行号排序（一次查出，常数查库次数）。 */
   listPayoutLines(): Promise<PayoutBatchLine[]>;
   /** 一个批次和它的行（行按行号排序）；批次不存在时 undefined。 */

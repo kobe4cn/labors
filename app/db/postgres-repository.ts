@@ -17,6 +17,7 @@ import {
 } from "../core/additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
+import { PayoutLineAlreadySettledError } from "../core/payout-result";
 import type {
   NewRecoveryAction,
   RecoveryAction,
@@ -34,6 +35,7 @@ import type {
   JobPayment,
   NewJob,
   NewPayoutBatchLine,
+  NewPayoutLineResult,
   NewRating,
   Organization,
   OrganizationMember,
@@ -42,6 +44,7 @@ import type {
   OperatorPermission,
   Payout,
   PayoutBatchLine,
+  PayoutLineResult,
   Rating,
   RatingSide,
   Rejection,
@@ -113,6 +116,7 @@ type AssignmentRow = typeof schema.assignments.$inferSelect;
 type LedgerRow = typeof schema.ledgerEntries.$inferSelect;
 type PayoutRow = typeof schema.payouts.$inferSelect;
 type PayoutLineRow = typeof schema.payoutLines.$inferSelect;
+type PayoutLineResultRow = typeof schema.payoutLineResults.$inferSelect;
 type UserRow = typeof schema.users.$inferSelect;
 type OrganizationRow = typeof schema.organizations.$inferSelect;
 type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
@@ -527,6 +531,21 @@ function payoutLineFromRow(row: PayoutLineRow): PayoutBatchLine {
     accountNumber: row.accountNumber,
     payableEntryIds: row.payableEntryIds,
   };
+}
+
+function payoutLineResultFromRow(row: PayoutLineResultRow): PayoutLineResult {
+  const result: PayoutLineResult = {
+    id: row.id,
+    payoutLineId: row.payoutLineId,
+    outcome: row.outcome,
+    operatorId: row.operatorId,
+    at: row.at,
+  };
+  // 列可空：null 时省略属性，与 fake 的不带键记录一致（写法同
+  // additionalBonusFromRow）。
+  if (row.bankReference !== null) result.bankReference = row.bankReference;
+  if (row.reason !== null) result.reason = row.reason;
+  return result;
 }
 
 function userFromRow(row: UserRow): User {
@@ -1909,6 +1928,69 @@ export class PostgresRepository implements Repository {
       // 原错误不挂 cause（同 formatErrorForLog 对 cause 只取库结构标识符）。
       throw redactedDbError("savePayoutWithLines", error);
     }
+  }
+
+  async recordPayoutLineResult(
+    result: NewPayoutLineResult,
+    entries: NewLedgerEntry[],
+  ): Promise<PayoutLineResult> {
+    // 批次行改状态、账本条目、登记记录在同一个事务里（ADR 0015；安全
+    // 与部署约定：不能行改了状态账没记）。改行状态用「status =
+    // pending」的条件更新并先做：行不存在或已被登记时 0 行，抛冲突让
+    // 事务回滚，什么都不写——两池并发登记同一行时后到的事务在这一句
+    // 上等先到的提交，再按新状态重新判断，只成功一次，不靠调用方的
+    // advisory lock 兜底。调用方在 exclusive("payout") 里调用。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const updated = await tx
+          .update(schema.payoutLines)
+          .set({ status: result.outcome })
+          .where(
+            and(
+              eq(schema.payoutLines.id, result.payoutLineId),
+              eq(schema.payoutLines.status, "pending"),
+            ),
+          )
+          .returning({ id: schema.payoutLines.id });
+        if (updated.length === 0) {
+          throw new PayoutLineAlreadySettledError();
+        }
+        if (entries.length > 0) {
+          await tx
+            .insert(schema.ledgerEntries)
+            .values(entries.map(ledgerValues));
+        }
+        const rows = await tx
+          .insert(schema.payoutLineResults)
+          .values({
+            id: crypto.randomUUID(),
+            payoutLineId: result.payoutLineId,
+            outcome: result.outcome,
+            bankReference: result.bankReference ?? null,
+            reason: result.reason ?? null,
+            operatorId: result.operatorId,
+            at: result.at,
+          })
+          .returning();
+        return payoutLineResultFromRow(rows[0]);
+      });
+    } catch (error) {
+      // 冲突是业务错误，原样抛给调用方；其余写库错误换成不带查询
+      // 参数的 RedactedDbError（原因等自由文本不进错误信息）。
+      if (error instanceof PayoutLineAlreadySettledError) {
+        throw error;
+      }
+      throw redactedDbError("recordPayoutLineResult", error);
+    }
+  }
+
+  async listPayoutLineResults(): Promise<PayoutLineResult[]> {
+    // 按写入顺序返回：排序不靠 SQL 语义，按 seq 排（同 listRecoveryActions）。
+    const rows = await this.db
+      .select()
+      .from(schema.payoutLineResults)
+      .orderBy(schema.payoutLineResults.seq);
+    return rows.map(payoutLineResultFromRow);
   }
 
   async listPayoutLines(): Promise<PayoutBatchLine[]> {
