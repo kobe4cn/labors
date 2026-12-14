@@ -10343,10 +10343,40 @@ describe("advanceToNow / runPayout", () => {
     return job;
   }
 
+  /**
+   * 给 Worker 造账号与收款银行账户（#1308，ADR 0015）：没有银行账户的
+   * Worker 不进批次；fake 的 saveWorkerBankAccount 要求用户已存在。
+   * 户名、账号按 workerId 派生，账号是合法的新西兰格式。
+   */
+  async function bankedWorker(repo: InMemoryRepository, workerId: string) {
+    await repo.createUser({
+      id: workerId,
+      phone: `+64219990${workerId.replace(/\D/g, "").padStart(3, "0")}`,
+      role: "worker",
+    });
+    await repo.saveWorkerBankAccount(
+      {
+        userId: workerId,
+        accountName: `Worker ${workerId}`,
+        accountNumber: `12-3456-00000${workerId.replace(/\D/g, "")}-000`,
+      },
+      NOW,
+    );
+  }
+
+  /** 账本里记到某账户的条目 id（按账本顺序）。 */
+  async function entryIdsTo(marketplace: Marketplace, account: string) {
+    return (await marketplace.getLedger())
+      .filter((entry) => entry.to === account)
+      .map((entry) => entry.id);
+  }
+
   it("runPayout 汇总这次之前的 Acceptance 应付，之后的计入下一次；listPayouts 可查时间与金额", async () => {
     const hour = 60 * 60 * 1000;
-    const { marketplace, payments, clock } = await setup();
-    // w1 接两个 Job，都 Acceptance：按 Worker 汇总成一笔
+    const { marketplace, repo, clock } = await setup();
+    // w1 接两个 Job，都 Acceptance：按 Worker 汇总成一行
+    await bankedWorker(repo, "w1");
+    await bankedWorker(repo, "w2");
     await acceptedJob(marketplace, "r1", "w1");
     await acceptedJob(marketplace, "r2", "w1");
 
@@ -10354,10 +10384,24 @@ describe("advanceToNow / runPayout", () => {
 
     expect(first.operatorId).toBe("op-1");
     expect(first.at).toEqual(NOW);
-    // #694 起发布创建 PaymentIntent，意图 id 不进网关引用计数器，
-    // payout 引用从 payout-1 起
-    expect(first.lines).toEqual([
-      { workerId: "w1", amount: 20_000, reference: "payout-1", recovered: 0 },
+    // 新批次的明细在批次行里（payout_lines），批次的 lines 是空数组
+    expect(first.lines).toEqual([]);
+    const w1Entries = await entryIdsTo(marketplace, "PAYABLE:w1");
+    expect(w1Entries).toHaveLength(2);
+    const firstLines = (await marketplace.getPayoutBatch(first.id))!.lines;
+    expect(firstLines).toEqual([
+      {
+        id: expect.any(String),
+        payoutId: first.id,
+        lineNo: 1,
+        workerId: "w1",
+        amount: 20_000,
+        recovered: 0,
+        status: "pending",
+        accountName: "Worker w1",
+        accountNumber: "12-3456-000001-000",
+        payableEntryIds: w1Entries,
+      },
     ]);
 
     clock.advance(hour);
@@ -10367,23 +10411,51 @@ describe("advanceToNow / runPayout", () => {
 
     expect(second.operatorId).toBe("op-2");
     expect(second.at.getTime()).toBe(NOW.getTime() + hour);
-    expect(second.lines).toEqual([
-      { workerId: "w2", amount: 10_000, reference: "payout-2", recovered: 0 },
+    expect(second.lines).toEqual([]);
+    const secondLines = (await marketplace.getPayoutBatch(second.id))!.lines;
+    expect(secondLines).toMatchObject([
+      {
+        payoutId: second.id,
+        lineNo: 1,
+        workerId: "w2",
+        amount: 10_000,
+        recovered: 0,
+        status: "pending",
+        accountName: "Worker w2",
+        accountNumber: "12-3456-000002-000",
+        payableEntryIds: await entryIdsTo(marketplace, "PAYABLE:w2"),
+      },
     ]);
 
     const payouts = await marketplace.listPayouts();
     expect(payouts.map((p) => p.at)).toEqual([NOW, new Date(NOW.getTime() + hour)]);
     expect(payouts.map((p) => p.operatorId)).toEqual(["op-1", "op-2"]);
-
-    // 网关按 Worker 各转一笔，金额是汇总后的
-    expect(payments.payouts).toEqual([
-      { workerId: "w1", amount: 20_000 },
-      { workerId: "w2", amount: 10_000 },
+    // listPayoutLines 按批次序号、行号列出全部批次行
+    expect(await marketplace.listPayoutLines()).toEqual([
+      ...firstLines,
+      ...secondLines,
     ]);
+    // 不存在的批次 undefined
+    expect(await marketplace.getPayoutBatch("no-such-batch")).toBeUndefined();
+  });
+
+  it("runPayout 不调支付网关（ADR 0015）：payout 一被调用就让用例失败", async () => {
+    const { marketplace, repo, payments } = await setup();
+    const payoutSpy = vi
+      .spyOn(payments, "payout")
+      .mockRejectedValue(new Error("Payout 不调支付网关"));
+    await bankedWorker(repo, "w1");
+    await acceptedJob(marketplace, "r1", "w1");
+
+    await marketplace.runPayout("op-1");
+
+    expect(payoutSpy).not.toHaveBeenCalled();
+    expect(payments.payouts).toEqual([]);
   });
 
   it("完整路径（发布 → Grab → Check-in → Completion Evidence → Acceptance → Payout）后账本收支平衡", async () => {
     const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
     // plumbing 预置要求 plumber（#717）：Grab 前给 w1 造一张有效的。
     await grantPlumberCredential(repo);
     // plumbing 预置费率（5% + $0.30）：Service Fee = 500 + 30 = 530，
@@ -10403,7 +10475,9 @@ describe("advanceToNow / runPayout", () => {
     expect(sum).toBe(0);
     expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
     expect(accountBalances.get("PAYABLE:w1")).toBe(0);
-    expect(accountBalances.get("PAIDOUT:w1")).toBe(10_000);
+    // 建批只记 PAYOUT_PENDING：财务登记「已转账」后才进 PAIDOUT（#1311）
+    expect(accountBalances.get("PAYOUT_PENDING:w1")).toBe(10_000);
+    expect(accountBalances.get("PAIDOUT:w1")).toBeUndefined();
     expect(accountBalances.get("FEE")).toBe(530);
     expect(accountBalances.get("REQUESTER:r1")).toBe(-10_530);
   });
@@ -10430,6 +10504,8 @@ describe("advanceToNow / runPayout", () => {
 
   it("runPayout 扣回未结 Recovery：扣减额 = min(余额, floor(应付 × 50%))，实付 = 应付 − 扣减额；无 Recovery 的 Worker 全额支付（验收 1）", async () => {
     const { marketplace, repo, payments } = await setup();
+    await bankedWorker(repo, "w1");
+    await bankedWorker(repo, "w2");
     await acceptedJob(marketplace, "r1", "w1");
     await acceptedJob(marketplace, "r2", "w2");
     // w1 欠 8_000：min(8_000, floor(10_000 / 2)) = 5_000，实付 5_000
@@ -10437,18 +10513,22 @@ describe("advanceToNow / runPayout", () => {
 
     const payout = await marketplace.runPayout("op-1");
 
-    // #694 起发布创建 PaymentIntent，意图 id 不进网关引用计数器，
-    // payout 引用从 payout-1 起
-    expect(payout.lines).toEqual([
-      { workerId: "w1", amount: 5_000, reference: "payout-1", recovered: 5_000 },
-      { workerId: "w2", amount: 10_000, reference: "payout-2", recovered: 0 },
+    expect(
+      (await marketplace.getPayoutBatch(payout.id))!.lines.map((line) => [
+        line.lineNo,
+        line.workerId,
+        line.amount,
+        line.recovered,
+        line.status,
+      ]),
+    ).toEqual([
+      [1, "w1", 5_000, 5_000, "pending"],
+      [2, "w2", 10_000, 0, "pending"],
     ]);
-    expect(payments.payouts).toEqual([
-      { workerId: "w1", amount: 5_000 },
-      { workerId: "w2", amount: 10_000 },
-    ]);
+    // 不调网关
+    expect(payments.payouts).toEqual([]);
 
-    // 扣减额和实付都记入账本，收支平衡；RECOVERY 余额从 -8_000 回到 -3_000
+    // 扣回和转出都记入账本，收支平衡；RECOVERY 余额从 -8_000 回到 -3_000
     const accountBalances = balances(await marketplace.getLedger());
     let sum = 0;
     for (const amount of accountBalances.values()) {
@@ -10457,45 +10537,66 @@ describe("advanceToNow / runPayout", () => {
     expect(sum).toBe(0);
     expect(accountBalances.get("RECOVERY:w1")).toBe(-3_000);
     expect(accountBalances.get("PAYABLE:w1")).toBe(0);
-    expect(accountBalances.get("PAIDOUT:w1")).toBe(5_000);
+    expect(accountBalances.get("PAYOUT_PENDING:w1")).toBe(5_000);
     expect(accountBalances.get("PAYABLE:w2")).toBe(0);
-    expect(accountBalances.get("PAIDOUT:w2")).toBe(10_000);
+    expect(accountBalances.get("PAYOUT_PENDING:w2")).toBe(10_000);
+    expect(accountBalances.get("PAIDOUT:w1")).toBeUndefined();
+    expect(accountBalances.get("PAIDOUT:w2")).toBeUndefined();
+    // 账本条目：w1 先扣回（PAYABLE → RECOVERY，memo 照旧）再转出
+    // （PAYABLE → PAYOUT_PENDING，净额）；w2 只有一条转出
+    const payoutEntries = (await marketplace.getLedger()).filter(
+      (entry) => entry.to.startsWith("PAYOUT_PENDING:"),
+    );
+    expect(payoutEntries.map((entry) => [entry.from, entry.to, entry.amount, entry.memo])).toEqual([
+      ["PAYABLE:w1", "PAYOUT_PENDING:w1", 5_000, "Payout"],
+      ["PAYABLE:w2", "PAYOUT_PENDING:w2", 10_000, "Payout"],
+    ]);
+    expect(
+      (await marketplace.getLedger())
+        .filter((entry) => entry.from === "PAYABLE:w1" && entry.to === "RECOVERY:w1")
+        .map((entry) => [entry.amount, entry.memo]),
+    ).toEqual([[5_000, "Recovery"]]);
   });
 
   it("多次 Payout 把 Recovery 余额扣清：余额小于 50% 时只扣到余额为止，扣清后恢复全额（验收 2）", async () => {
     const hour = 60 * 60 * 1000;
     const { marketplace, repo, clock } = await setup();
+    await bankedWorker(repo, "w1");
     await oweRecovery(repo, "w1", 8_000);
 
     await acceptedJob(marketplace, "r1", "w1");
     const first = await marketplace.runPayout("op-1");
-    expect(first.lines).toEqual([
-      { workerId: "w1", amount: 5_000, reference: "payout-1", recovered: 5_000 },
-    ]);
+    expect(
+      (await marketplace.getPayoutBatch(first.id))!.lines.map((line) => [line.amount, line.recovered]),
+    ).toEqual([[5_000, 5_000]]);
 
     clock.advance(hour);
     await acceptedJob(marketplace, "r2", "w1");
     const second = await marketplace.runPayout("op-2");
     // 只剩 3_000：min(3_000, 5_000) = 3_000，实付 7_000
-    expect(second.lines).toEqual([
-      { workerId: "w1", amount: 7_000, reference: "payout-2", recovered: 3_000 },
-    ]);
+    expect(
+      (await marketplace.getPayoutBatch(second.id))!.lines.map((line) => [line.amount, line.recovered]),
+    ).toEqual([[7_000, 3_000]]);
 
     clock.advance(hour);
     await acceptedJob(marketplace, "r3", "w1");
     const third = await marketplace.runPayout("op-3");
-    expect(third.lines).toEqual([
-      { workerId: "w1", amount: 10_000, reference: "payout-3", recovered: 0 },
-    ]);
+    expect(
+      (await marketplace.getPayoutBatch(third.id))!.lines.map((line) => [line.amount, line.recovered]),
+    ).toEqual([[10_000, 0]]);
 
     const accountBalances = balances(await marketplace.getLedger());
     expect(accountBalances.get("RECOVERY:w1")).toBe(0);
     expect(accountBalances.get("PAYABLE:w1")).toBe(0);
-    expect(accountBalances.get("PAIDOUT:w1")).toBe(22_000);
+    // 三批都还没登记转账：净额全在 PAYOUT_PENDING（5_000 + 7_000 + 10_000）
+    expect(accountBalances.get("PAYOUT_PENDING:w1")).toBe(22_000);
+    expect(accountBalances.get("PAIDOUT:w1")).toBeUndefined();
   });
 
   it("没有应付时 runPayout 抛 NothingToPayError：不写批次、不记账、不调网关（#375）", async () => {
-    const { marketplace, payments } = await setup();
+    const { marketplace, repo, payments } = await setup();
+    // 有银行账户但没有应付：同样没有可入批的行
+    await bankedWorker(repo, "w1");
 
     await expect(marketplace.runPayout("op-1")).rejects.toBeInstanceOf(
       NothingToPayError,
@@ -10503,11 +10604,13 @@ describe("advanceToNow / runPayout", () => {
 
     expect(payments.payouts).toEqual([]);
     expect(await marketplace.listPayouts()).toEqual([]);
+    expect(await marketplace.listPayoutLines()).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
   });
 
   it("打完一次后再 runPayout：抛 NothingToPayError，批次与账本条数不变（#375）", async () => {
-    const { marketplace } = await setup();
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
     await acceptedJob(marketplace, "r1", "w1");
     await marketplace.runPayout("op-1");
     const ledgerCount = (await marketplace.getLedger()).length;
@@ -10517,25 +10620,34 @@ describe("advanceToNow / runPayout", () => {
     );
 
     expect(await marketplace.listPayouts()).toHaveLength(1);
+    expect(await marketplace.listPayoutLines()).toHaveLength(1);
     expect(await marketplace.getLedger()).toHaveLength(ledgerCount);
   });
 
   it("有 Recovery 时 planPayout 的实付合计与 Worker 数 = runPayout 写出的批次合计与行数（#375 人工决定 2）", async () => {
     const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+    await bankedWorker(repo, "w2");
     await acceptedJob(marketplace, "r1", "w1");
     await acceptedJob(marketplace, "r2", "w2");
     await oweRecovery(repo, "w1", 8_000);
     const plan = planPayout(await marketplace.getLedger());
 
     const payout = await marketplace.runPayout("op-1");
+    const lines = (await marketplace.getPayoutBatch(payout.id))!.lines;
 
     expect(plan.recoveredTotal).toBe(5_000);
     expect(plan.payableTotal).toBe(20_000);
     expect(plan.payoutTotal).toBe(
-      payout.lines.reduce((sum, line) => sum + line.amount, 0),
+      lines.reduce((sum, line) => sum + line.amount, 0),
     );
     expect(plan.payoutTotal).toBe(15_000);
-    expect(plan.lines).toHaveLength(payout.lines.length);
+    expect(plan.lines).toHaveLength(lines.length);
+    // 批次里没有 PAIDOUT：待转账的净额与实付合计一致
+    const snapshot = balances(await marketplace.getLedger());
+    expect(
+      [...snapshot].filter(([account]) => account.startsWith("PAYOUT_PENDING:")).reduce((sum, [, amount]) => sum + amount, 0),
+    ).toBe(plan.payoutTotal);
   });
 
   it("operatorId 为空时抛错，不保存 Payout", async () => {
@@ -10546,65 +10658,50 @@ describe("advanceToNow / runPayout", () => {
     expect(await marketplace.listPayouts()).toEqual([]);
   });
 
-  it("网关中途失败：已转账的 Worker 已记账，Payout 记录不保存", async () => {
-    const underlying = new FakePaymentGateway();
-    let payoutCalls = 0;
-    const { marketplace } = await setup({
-      payments: {
-        charge: (requesterId, amount) => underlying.charge(requesterId, amount),
-        // 其余方法照旧走 underlying（本用例只关心 payout 中途失败）
-        createPaymentIntent: (input) => underlying.createPaymentIntent(input),
-        getPaymentIntent: (id) => underlying.getPaymentIntent(id),
-        findSucceededPaymentIntentByJob: (jobId) =>
-          underlying.findSucceededPaymentIntentByJob(jobId),
-        refund: (input) => underlying.refund(input),
-        createCustomer: (input) => underlying.createCustomer(input),
-        createSetupIntent: (customerId) =>
-          underlying.createSetupIntent(customerId),
-        getSetupIntent: (id) => underlying.getSetupIntent(id),
-        getPaymentMethodSummary: (paymentMethodId) =>
-          underlying.getPaymentMethodSummary(paymentMethodId),
-        getPaymentMethodCustomerId: (paymentMethodId) =>
-          underlying.getPaymentMethodCustomerId(paymentMethodId),
-        detachPaymentMethod: (paymentMethodId) =>
-          underlying.detachPaymentMethod(paymentMethodId),
-        payout: (workerId, amount) => {
-          payoutCalls += 1;
-          if (payoutCalls === 2) {
-            // 第二位 Worker（按 workerId 排序在后）转账失败
-            return Promise.reject(new Error("payment gateway payout failed"));
-          }
-          return underlying.payout(workerId, amount);
-        },
-      },
-    });
+  it("账本写入中途失败：整批回滚，账本、批次、批次行都不变，应付留给下一次", async () => {
+    const { marketplace, repo, payments } = await setup();
+    await bankedWorker(repo, "w1");
+    await bankedWorker(repo, "w2");
     await acceptedJob(marketplace, "r1", "w1");
+    await oweRecovery(repo, "w1", 8_000);
     await acceptedJob(marketplace, "r2", "w2");
+    const ledgerBefore = await marketplace.getLedger();
+    const balancesBefore = balances(ledgerBefore);
 
+    // 第一位 Worker（w1）的扣回条目写成功，第二条（w1 的转出）失败
+    repo.failNextLedgerAppend(1);
     await expect(marketplace.runPayout("op-1")).rejects.toThrow(
-      /payment gateway payout failed/,
+      /ledger append failed/,
     );
 
-    // w1 已转账也已记账；w2 没转账也没记账，应付留给下一次
-    expect(underlying.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
-    const accountBalances = balances(await marketplace.getLedger());
-    expect(accountBalances.get("PAYABLE:w1")).toBe(0);
-    expect(accountBalances.get("PAIDOUT:w1")).toBe(10_000);
-    expect(accountBalances.get("PAYABLE:w2")).toBe(10_000);
-    expect(accountBalances.get("PAIDOUT:w2")).toBeUndefined();
+    // 先写的扣回条目也一起回滚：账本、余额、批次都没有变化
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(balances(await marketplace.getLedger())).toEqual(balancesBefore);
     expect(await marketplace.listPayouts()).toEqual([]);
+    expect(await marketplace.listPayoutLines()).toEqual([]);
+    expect(payments.payouts).toEqual([]);
+
+    // 故障过去后重跑：两位 Worker 照常入批（批次序号不跳号）
+    const retry = await marketplace.runPayout("op-1");
+    expect(retry.seq).toBe(1);
+    expect((await marketplace.getPayoutBatch(retry.id))!.lines.map((line) => line.workerId)).toEqual([
+      "w1",
+      "w2",
+    ]);
   });
 
-  it("并发 runPayout（Promise.allSettled）串行执行：只转一次账、只多 1 条批次，另一次抛 NothingToPayError（#375）", async () => {
-    const { marketplace, payments } = await setup();
+  it("并发 runPayout（Promise.allSettled）串行执行：只建一批、只记一次账，另一次抛 NothingToPayError（#375）", async () => {
+    const { marketplace, repo, payments } = await setup();
+    await bankedWorker(repo, "w1");
     await acceptedJob(marketplace, "r1", "w1");
+    const ledgerBefore = (await marketplace.getLedger()).length;
 
     const results = await Promise.allSettled([
       marketplace.runPayout("op-1"),
       marketplace.runPayout("op-2"),
     ]);
 
-    expect(payments.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
+    expect(payments.payouts).toEqual([]);
     // 一次成功、一次没有应付；不依赖哪次先拿到锁
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const rejected = results.filter((r) => r.status === "rejected");
@@ -10614,8 +10711,135 @@ describe("advanceToNow / runPayout", () => {
     );
     const payouts = await marketplace.listPayouts();
     expect(payouts).toHaveLength(1);
-    expect(payouts[0].lines.map((l) => l.amount)).toEqual([10_000]);
-    expect(balances(await marketplace.getLedger()).get("PAYABLE:w1")).toBe(0);
+    const lines = await marketplace.listPayoutLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ payoutId: payouts[0]!.id, amount: 10_000 });
+    // 只记一次账：账本只多转出的那一条
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 1);
+    const snapshot = balances(await marketplace.getLedger());
+    expect(snapshot.get("PAYABLE:w1")).toBe(0);
+    expect(snapshot.get("PAYOUT_PENDING:w1")).toBe(10_000);
+  });
+
+  it("缺银行账户的 Worker 不进批次：PAYABLE 余额不变、不记账；有账户的 Worker 照常入批", async () => {
+    const hour = 60 * 60 * 1000;
+    const { marketplace, repo, clock } = await setup();
+    await bankedWorker(repo, "w1");
+    await repo.createUser({ id: "w2", phone: "+64219990002", role: "worker" });
+    await acceptedJob(marketplace, "r1", "w1");
+    await acceptedJob(marketplace, "r2", "w2");
+
+    const payout = await marketplace.runPayout("op-1");
+
+    expect((await marketplace.getPayoutBatch(payout.id))!.lines.map((line) => line.workerId)).toEqual(["w1"]);
+    const snapshot = balances(await marketplace.getLedger());
+    expect(snapshot.get("PAYABLE:w1")).toBe(0);
+    expect(snapshot.get("PAYOUT_PENDING:w1")).toBe(10_000);
+    // w2 的应付原样留在 PAYABLE，没有任何 PAYOUT_PENDING 账目
+    expect(snapshot.get("PAYABLE:w2")).toBe(10_000);
+    expect(snapshot.has("PAYOUT_PENDING:w2")).toBe(false);
+    expect(
+      (await marketplace.getLedger()).some((entry) => entry.from.includes("w2") && entry.to.startsWith("PAYOUT_PENDING")),
+    ).toBe(false);
+
+    // w2 补上银行账户后，下一次批次只有 w2
+    clock.advance(hour);
+    await repo.saveWorkerBankAccount(
+      { userId: "w2", accountName: "Worker w2", accountNumber: "12-3456-000002-000" },
+      clock.now(),
+    );
+    const second = await marketplace.runPayout("op-2");
+    const secondLines = (await marketplace.getPayoutBatch(second.id))!.lines;
+    expect(secondLines).toMatchObject([
+      {
+        workerId: "w2",
+        amount: 10_000,
+        status: "pending",
+        accountName: "Worker w2",
+        accountNumber: "12-3456-000002-000",
+        payableEntryIds: await entryIdsTo(marketplace, "PAYABLE:w2"),
+      },
+    ]);
+    expect(balances(await marketplace.getLedger()).get("PAYABLE:w2")).toBe(0);
+  });
+
+  it("所有应付 Worker 都没有银行账户时抛 NothingToPayError：不写批次、不记账、不调网关", async () => {
+    const { marketplace, repo, payments } = await setup();
+    await repo.createUser({ id: "w1", phone: "+64219990001", role: "worker" });
+    await acceptedJob(marketplace, "r1", "w1");
+    const ledgerBefore = await marketplace.getLedger();
+
+    await expect(marketplace.runPayout("op-1")).rejects.toBeInstanceOf(
+      NothingToPayError,
+    );
+
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(await marketplace.listPayouts()).toEqual([]);
+    expect(await marketplace.listPayoutLines()).toEqual([]);
+    expect(payments.payouts).toEqual([]);
+    expect(balances(ledgerBefore).get("PAYABLE:w1")).toBe(10_000);
+  });
+
+  it("previewPayout 返回可入批的行和 missingBankAccount：与随后 runPayout 建出的批次一致，自己不写任何东西", async () => {
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+    await repo.createUser({ id: "w2", phone: "+64219990002", role: "worker" });
+    await acceptedJob(marketplace, "r1", "w1");
+    await acceptedJob(marketplace, "r2", "w2");
+    await acceptedJob(marketplace, "r3", "w2");
+    // w1 欠 8_000：扣 min(8_000, floor(10_000 / 2)) = 5_000，实付 5_000
+    await oweRecovery(repo, "w1", 8_000);
+    const ledgerBefore = await marketplace.getLedger();
+
+    const preview = await marketplace.previewPayout();
+
+    expect(preview).toEqual({
+      lines: [{ workerId: "w1", payable: 10_000, recovered: 5_000, amount: 5_000 }],
+      missingBankAccount: ["w2"],
+    });
+    // 只读：账本、批次都不变
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(await marketplace.listPayouts()).toEqual([]);
+
+    // 预览里能入批的行就是随后建批的行（金额、扣回额一致）
+    const payout = await marketplace.runPayout("op-1");
+    expect(
+      (await marketplace.getPayoutBatch(payout.id))!.lines.map((line) => [line.workerId, line.amount, line.recovered]),
+    ).toEqual(preview.lines.map((line) => [line.workerId, line.amount, line.recovered]));
+  });
+
+  it("previewPayout 没有应付时两边都是空数组", async () => {
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+
+    expect(await marketplace.previewPayout()).toEqual({ lines: [], missingBankAccount: [] });
+  });
+
+  it("同一 PAYABLE 条目不会进两批：第二批的行只覆盖新入账的条目，金额仍按余额", async () => {
+    const hour = 60 * 60 * 1000;
+    const { marketplace, repo, clock } = await setup();
+    await bankedWorker(repo, "w1");
+    await acceptedJob(marketplace, "r1", "w1");
+    const first = await marketplace.runPayout("op-1");
+    const firstIds = (await marketplace.getPayoutBatch(first.id))!.lines[0]!.payableEntryIds;
+    expect(firstIds).toHaveLength(1);
+
+    // 第一批还是待转账；w1 又验收了一单（新的 PAYABLE 入账条目）
+    clock.advance(hour);
+    await acceptedJob(marketplace, "r2", "w1");
+    const second = await marketplace.runPayout("op-2");
+
+    const allPayableIds = await entryIdsTo(marketplace, "PAYABLE:w1");
+    expect(allPayableIds).toHaveLength(2);
+    const secondLine = (await marketplace.getPayoutBatch(second.id))!.lines[0]!;
+    // 只覆盖新条目，第一批已覆盖的那条不再出现；金额是这次的余额 10_000
+    expect(secondLine.payableEntryIds).toEqual([allPayableIds[1]]);
+    expect(secondLine.amount).toBe(10_000);
+    // 全部批次行合起来，同一条目只出现在一行里
+    const covered = (await marketplace.listPayoutLines()).flatMap((line) => line.payableEntryIds);
+    expect(covered).toHaveLength(2);
+    expect(new Set(covered).size).toBe(2);
+    expect(new Set(covered)).toEqual(new Set(allPayableIds));
   });
 });
 
@@ -10643,9 +10867,34 @@ describe("grantAdditionalBonus（#161）", () => {
     });
   }
 
+  /**
+   * 给已建账号的 Worker 存收款银行账户（#1308）：没有银行账户的 Worker
+   * 不进批次，下面几条 runPayout 用例都要先存。
+   */
+  async function saveBankAccount(repo: InMemoryRepository, workerId: string) {
+    await repo.saveWorkerBankAccount(
+      {
+        userId: workerId,
+        accountName: `Worker ${workerId}`,
+        accountNumber: "12-3456-000001-000",
+      },
+      NOW,
+    );
+  }
+
+  /** 这一批次的行（按行号），只取金额与扣回额。 */
+  async function batchAmounts(marketplace: Marketplace, payout: { id: string }) {
+    return (await marketplace.getPayoutBatch(payout.id))!.lines.map((line) => [
+      line.workerId,
+      line.amount,
+      line.recovered,
+    ]);
+  }
+
   it("发放成功：账本多一条 BONUS → PAYABLE:<workerId>（不带 jobId），operatorId 记录调用方；下一次 runPayout 把 Bonus 一起打出，只有 Bonus 没有 Job 应付也能打出", async () => {
     const { marketplace, repo, payments } = await setup();
     await createUser(repo, "w1", "worker");
+    await saveBankAccount(repo, "w1");
 
     const bonus = await marketplace.grantAdditionalBonus(
       "op-1",
@@ -10671,15 +10920,15 @@ describe("grantAdditionalBonus（#161）", () => {
 
     const payout = await marketplace.runPayout("op-2");
 
-    expect(payout.lines).toEqual([
-      { workerId: "w1", amount: 2_550, reference: "payout-1", recovered: 0 },
-    ]);
-    expect(payments.payouts).toEqual([{ workerId: "w1", amount: 2_550 }]);
+    // 入「待转账」批次，不调网关
+    expect(await batchAmounts(marketplace, payout)).toEqual([["w1", 2_550, 0]]);
+    expect(payments.payouts).toEqual([]);
   });
 
   it("打完后再 runPayout：抛 NothingToPayError，批次与账本条数不变（Bonus 的 PAYABLE 已清零）", async () => {
     const { marketplace, repo } = await setup();
     await createUser(repo, "w1", "worker");
+    await saveBankAccount(repo, "w1");
     await marketplace.grantAdditionalBonus("op-1", "w1", "25.50", "周末加班");
     await marketplace.runPayout("op-1");
     const ledgerCount = (await marketplace.getLedger()).length;
@@ -10695,6 +10944,7 @@ describe("grantAdditionalBonus（#161）", () => {
   it("Bonus 与同一 Worker 的 Job 应付合并成一行打出（批次金额 = 应付 + Bonus）", async () => {
     const { marketplace, repo } = await setup();
     await createUser(repo, "w1", "worker");
+    await saveBankAccount(repo, "w1");
     // acceptedJob 在本 describe 外层不可见，这里用完整链路：发布价
     // 10_000（零费率 Category），Acceptance 后 PAYABLE:w1 = 10_000。
     const job = await marketplace.publishJob({
@@ -10714,28 +10964,20 @@ describe("grantAdditionalBonus（#161）", () => {
 
     const payout = await marketplace.runPayout("op-2");
 
-    expect(payout.lines).toEqual([
-      { workerId: "w1", amount: 12_000, reference: "payout-1", recovered: 0 },
-    ]);
+    expect(await batchAmounts(marketplace, payout)).toEqual([["w1", 12_000, 0]]);
   });
 
   it("Worker 有未结 Recovery 时 Bonus 照现有规则被扣（决定 3A）：扣减额 = min(未结, floor(应付 × 50%))", async () => {
     const { marketplace, repo } = await setup();
     await createUser(repo, "w1", "worker");
+    await saveBankAccount(repo, "w1");
     await oweRecovery(repo, "w1");
     await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
 
     const payout = await marketplace.runPayout("op-2");
 
-    // 应付 2_000，扣 min(8_000, floor(2_000 / 2)) = 1_000
-    expect(payout.lines).toEqual([
-      {
-        workerId: "w1",
-        amount: 1_000,
-        reference: "payout-1",
-        recovered: 1_000,
-      },
-    ]);
+    // 应付 2_000，扣 min(8_000, floor(2_000 / 2)) = 1_000，实付 1_000
+    expect(await batchAmounts(marketplace, payout)).toEqual([["w1", 1_000, 1_000]]);
     // 扣回的账照常记：PAYABLE:w1 → RECOVERY:w1
     expect(balances(await marketplace.getLedger()).get("RECOVERY:w1")).toBe(
       -7_000,
