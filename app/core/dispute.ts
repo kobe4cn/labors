@@ -577,6 +577,8 @@ export interface DisputesDeps {
 export interface Disputes {
   /** 读出该 Assignment 的 Dispute 记录；没有时 undefined。 */
   get(assignmentId: string): Promise<DisputeRecord | undefined>;
+  /** 全部记录，按插入顺序返回（#1210：Operator Dispute 列表页固定查一次）。 */
+  listAll(): Promise<DisputeRecord[]>;
   /**
    * 按说明照片的 ref 查记录（#658：/photos/:ref 的 Dispute 授权分支）；
    * 没有时 undefined。
@@ -664,6 +666,10 @@ export function createDisputes(deps: DisputesDeps): Disputes {
   return {
     get(assignmentId) {
       return store.get(assignmentId);
+    },
+
+    listAll() {
+      return store.listAll();
     },
 
     findByPhotoRef(ref) {

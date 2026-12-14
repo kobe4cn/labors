@@ -603,6 +603,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       // Job 列表页（#839，运营人工核对 1a）与详情页（#706）。
       "/operator/jobs",
       `/operator/jobs/${job.id}`,
+      // Dispute 列表页（#1210，Dispute 7a/10）：只读，门禁一并挡非 Operator。
+      "/operator/disputes",
       "/worker",
       "/worker/jobs",
       `/worker/jobs/${job.id}`,
