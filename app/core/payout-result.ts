@@ -108,8 +108,10 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
  * 校验失败原因（外部输入）：非字符串、含控制字符、trim 后为空、trim 后
  * 超过 MAX_REJECTION_REASON_LENGTH 都抛 invalid_reason，返回 trim 后的
  * 入库值。单行文本，写法对齐 parseRecoveryReason（长度上限与打回理由
- * 共用同一常量）；NUL 进 PostgreSQL 的 text 会直接抛错。core 不 import
- * app/form-text.ts（依赖方向见 invisible-chars.ts）。
+ * 共用同一常量）；NUL 进 PostgreSQL 的 text 会直接抛错。这里保留自己的
+ * 判定，不复用 app/core/text-fields.ts 的 parseStrictText（报错形式不
+ * 同：那边按字段返回 required → invalidCharacters → tooLong，这里只抛
+ * invalid_reason）；合并不在 #1131 的范围。
  */
 export function parsePayoutFailureReason(input: unknown): string {
   if (typeof input !== "string") {
