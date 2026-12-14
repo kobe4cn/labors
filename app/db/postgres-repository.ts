@@ -578,6 +578,14 @@ function organizationFromRow(row: OrganizationRow): Organization {
   };
   // gstNumber 可空：NULL 不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
   if (row.gstNumber !== null) organization.gstNumber = row.gstNumber;
+  // Stripe 的两列（#1120，ADR 0010）：两列都非 NULL 才放 paymentMethod 键
+  // （付款方式必须挂在 Customer 上，单有 Customer 时读不出付款方式）。
+  if (row.stripeCustomerId !== null && row.stripePaymentMethodId !== null) {
+    organization.paymentMethod = {
+      customerId: row.stripeCustomerId,
+      paymentMethodId: row.stripePaymentMethodId,
+    };
+  }
   return organization;
 }
 
@@ -1965,6 +1973,49 @@ export class PostgresRepository implements Repository {
         ),
       )
       .returning({ orgId: schema.organizationMembers.orgId });
+    return rows.length > 0;
+  }
+
+  async setOrganizationStripeCustomer(
+    orgId: string,
+    customerId: string,
+  ): Promise<boolean> {
+    // 单条条件 UPDATE（ADR 0005，#1120）：org 存在且 customer id 为空或
+    // 与新值相同才写——Customer 一经绑定不换，并发下后到的 UPDATE 在行
+    // 锁上等待、拿到锁后重判条件已不满足（同 bumpSessionVersion 的语义）。
+    const rows = await this.db
+      .update(schema.organizations)
+      .set({ stripeCustomerId: customerId })
+      .where(
+        and(
+          eq(schema.organizations.id, orgId),
+          or(
+            isNull(schema.organizations.stripeCustomerId),
+            eq(schema.organizations.stripeCustomerId, customerId),
+          ),
+        ),
+      )
+      .returning({ id: schema.organizations.id });
+    return rows.length > 0;
+  }
+
+  async setOrganizationPaymentMethod(
+    orgId: string,
+    paymentMethodId: string | null,
+  ): Promise<boolean> {
+    // 单条条件 UPDATE（ADR 0005）：org 必须已有 Customer id（付款方式挂
+    // 在 Customer 上，#1120），否则一行都不匹配、返回 false。null 是
+    // 解绑：只清 payment_method，Customer 原样保留。
+    const rows = await this.db
+      .update(schema.organizations)
+      .set({ stripePaymentMethodId: paymentMethodId })
+      .where(
+        and(
+          eq(schema.organizations.id, orgId),
+          isNotNull(schema.organizations.stripeCustomerId),
+        ),
+      )
+      .returning({ id: schema.organizations.id });
     return rows.length > 0;
   }
 

@@ -607,6 +607,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker/earnings",
       // Assignment 聊天页（#105）。
       "/assignments/x/chat",
+      // 账号页（#1030）：三个角色共用的个人资料页，未登录 302。
+      "/account",
       // Stripe webhook（#860）：只有 action 的资源路由，GET 返回 4xx、无 body。
       "/payments/stripe/webhook",
       "/no-such-page",
