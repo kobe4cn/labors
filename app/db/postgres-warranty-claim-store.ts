@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -11,10 +11,12 @@ import {
   type GuaranteeCap,
   type NewWarrantyClaim,
   type NewWarrantyRepair,
+  type NewWarrantyRecoveryEvent,
   type WarrantyClaim,
   type WarrantyClaimStatus,
   type WarrantyClaimStore,
   type WarrantyClaimUpdate,
+  type WarrantyRecoveryEvent,
   type WarrantyRepair,
   type WarrantyRepairStatus,
 } from "../core/warranty-claim";
@@ -225,6 +227,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     update: WarrantyClaimUpdate,
     entries: readonly NewLedgerEntry[],
     cap?: GuaranteeCap,
+    recoveryEvent?: NewWarrantyRecoveryEvent,
   ): Promise<WarrantyClaim | undefined> {
     if (!isPlausibleId(id) || expected.length === 0) return undefined;
     // Claim 状态与账本条目在同一个数据库事务里落库（安全与部署约定：
@@ -276,6 +279,18 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       }
       for (const entry of entries) {
         await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+      }
+      // Recovery 事件与状态、账本同一事务（#1046）：走到这里说明 cap 检查
+      // 与状态 UPDATE 都已通过；抛错 / 返回 undefined 的路径不经过这里。
+      // claimId / workerId 取 RETURNING 行（该 Claim 自己的原 Worker）。
+      if (recoveryEvent !== undefined) {
+        await tx.insert(schema.warrantyRecoveryEvents).values({
+          claimId: rows[0].id,
+          workerId: rows[0].workerId,
+          cause: recoveryEvent.cause,
+          source: recoveryEvent.source,
+          at: recoveryEvent.at,
+        });
       }
       return claimFromRow(rows[0]);
     });
@@ -377,6 +392,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     claimId: string,
     claimUpdate: WarrantyClaimUpdate & { closedAt: Date },
     entries: readonly NewLedgerEntry[],
+    recoveryEvent?: NewWarrantyRecoveryEvent,
   ): Promise<WarrantyClaim | undefined> {
     if (!isPlausibleId(claimId)) return undefined;
     // 照 assignRepair：Assignment 行**无条件**先锁。本方法不做 cap 检查，
@@ -429,6 +445,18 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
         }
         for (const entry of entries) {
           await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+        }
+        // Recovery 事件与状态、账本同一事务（#1046）。cause 必须由命令层
+        // 传入：RETURNING 拿到的 Claim 行 closedAt 已被本次 UPDATE 覆盖，
+        // 在适配器里推会永远得到 timedOut。
+        if (recoveryEvent !== undefined) {
+          await tx.insert(schema.warrantyRecoveryEvents).values({
+            claimId: claimUpdated[0].id,
+            workerId: claimUpdated[0].workerId,
+            cause: recoveryEvent.cause,
+            source: recoveryEvent.source,
+            at: recoveryEvent.at,
+          });
         }
         return claimFromRow(claimUpdated[0]);
       });
@@ -661,5 +689,25 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       .where(inArray(schema.warrantyClaims.status, [...statuses]))
       .orderBy(schema.warrantyClaims.seq);
     return rows.map(claimFromRow);
+  }
+
+  async recoveryEventsForWorker(
+    workerId: string,
+  ): Promise<WarrantyRecoveryEvent[]> {
+    // 形状不对的 id 不碰数据库（写法同 lossEventsForWorker）
+    if (!isPlausibleId(workerId)) return [];
+    // ORDER BY seq = 写入顺序，与内存实现的保存顺序对齐
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyRecoveryEvents)
+      .where(eq(schema.warrantyRecoveryEvents.workerId, workerId))
+      .orderBy(asc(schema.warrantyRecoveryEvents.seq));
+    return rows.map((row) => ({
+      claimId: row.claimId,
+      workerId: row.workerId,
+      cause: row.cause,
+      source: row.source,
+      at: row.at,
+    }));
   }
 }

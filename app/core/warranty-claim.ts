@@ -13,6 +13,7 @@ import { localDayKey } from "../i18n/datetime";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
+import { isPlausibleId } from "./ids";
 import type { Cents } from "./money";
 import { isNzPublicHoliday } from "./nz-public-holidays";
 import { workerPayableOnAcceptance } from "./payable";
@@ -145,6 +146,25 @@ export interface WarrantyClaimUpdate {
   closedAt?: Date;
 }
 
+/**
+ * 产生 Recovery 那一刻随原子写入落库的事件内容（#1046）：cause 与
+ * source 由命令层在写入前从 Claim 推出——赔付 / 确认之后状态已变
+ *（guaranteed / closed），closedAt 会被覆盖，事后读表分不清原来是拒绝
+ * 还是超时（#335 decided）；workerId 由 store 取 Claim 自己的，调用方
+ * 不传。
+ */
+export interface NewWarrantyRecoveryEvent {
+  cause: "refused" | "timedOut";
+  source: "guarantee" | "reassignedRepair";
+  at: Date;
+}
+
+/** Recovery 事件读回的形状（GLOSSARY「Recovery」）：Reliability 扣分（#19）按 workerId 查。 */
+export interface WarrantyRecoveryEvent extends NewWarrantyRecoveryEvent {
+  claimId: string;
+  workerId: string;
+}
+
 /** Warranty Claim 存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。 */
 export interface WarrantyClaimStore {
   /**
@@ -183,6 +203,7 @@ export interface WarrantyClaimStore {
     update: WarrantyClaimUpdate,
     entries: readonly NewLedgerEntry[],
     cap?: GuaranteeCap,
+    recoveryEvent?: NewWarrantyRecoveryEvent,
   ): Promise<WarrantyClaim | undefined>;
   /**
    * 条件流转 Claim + 落一张返修单是一个原子操作（#458）：只有该 id 的
@@ -228,6 +249,7 @@ export interface WarrantyClaimStore {
     claimId: string,
     claimUpdate: WarrantyClaimUpdate & { closedAt: Date },
     entries: readonly NewLedgerEntry[],
+    recoveryEvent?: NewWarrantyRecoveryEvent,
   ): Promise<WarrantyClaim | undefined>;
   /**
    * 释放进行中的返修单（#758，#460 决定 Q1 = A）：一次原子写入——返修单
@@ -295,6 +317,12 @@ export interface WarrantyClaimStore {
     repairId: string,
     at: Date,
   ): Promise<WarrantyRepair | undefined>;
+  /**
+   * 该 Worker（Claim 的原 Worker）的 Recovery 事件，按写入顺序返回
+   *（#1046）：Reliability 扣分按 Worker 汇总，事件只在产生那一刻落
+   * （guarantee / completeRepair 的同一次原子写入），这里只读。
+   */
+  recoveryEventsForWorker(workerId: string): Promise<WarrantyRecoveryEvent[]>;
   /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
   findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
   /** 按状态列出 Claim，按插入顺序返回。 */
@@ -323,6 +351,7 @@ export interface AtomicLedger {
 export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   private readonly claims: WarrantyClaim[] = [];
   private readonly repairs: WarrantyRepair[] = [];
+  private readonly recoveryEvents: WarrantyRecoveryEvent[] = [];
   private readonly ledger?: AtomicLedger;
 
   constructor(ledger?: AtomicLedger) {
@@ -390,6 +419,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     update: WarrantyClaimUpdate,
     entries: readonly NewLedgerEntry[],
     cap?: GuaranteeCap,
+    recoveryEvent?: NewWarrantyRecoveryEvent,
   ): Promise<WarrantyClaim | undefined> {
     if (this.ledger === undefined) {
       throw new Error(
@@ -440,6 +470,16 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       found.repairSubmittedAt = previous.repairSubmittedAt;
       found.closedAt = previous.closedAt;
       throw error;
+    }
+    // 事件只在账本写成功之后落（同一事务）：上面的失败路径不经过这里
+    if (recoveryEvent !== undefined) {
+      this.recoveryEvents.push({
+        claimId: id,
+        workerId: found.workerId,
+        cause: recoveryEvent.cause,
+        source: recoveryEvent.source,
+        at: new Date(recoveryEvent.at),
+      });
     }
     return copyClaim(found);
   }
@@ -511,6 +551,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     claimId: string,
     claimUpdate: WarrantyClaimUpdate & { closedAt: Date },
     entries: readonly NewLedgerEntry[],
+    recoveryEvent?: NewWarrantyRecoveryEvent,
   ): Promise<WarrantyClaim | undefined> {
     if (this.ledger === undefined) {
       throw new Error(
@@ -557,6 +598,16 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       repair.status = previousRepair.status;
       repair.completedAt = previousRepair.completedAt;
       throw error;
+    }
+    // 事件只在账本写成功之后落（同一事务）：上面的失败路径不经过这里
+    if (recoveryEvent !== undefined) {
+      this.recoveryEvents.push({
+        claimId,
+        workerId: found.workerId,
+        cause: recoveryEvent.cause,
+        source: recoveryEvent.source,
+        at: new Date(recoveryEvent.at),
+      });
     }
     return copyClaim(found);
   }
@@ -680,6 +731,18 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     return copyRepair(found);
   }
 
+  async recoveryEventsForWorker(
+    workerId: string,
+  ): Promise<WarrantyRecoveryEvent[]> {
+    if (!isPlausibleId(workerId)) {
+      return [];
+    }
+    // 保存顺序即写入顺序（对齐 PG 的 ORDER BY seq），返回副本
+    return this.recoveryEvents
+      .filter((event) => event.workerId === workerId)
+      .map(copyRecoveryEvent);
+  }
+
   async findOpenByAssignment(
     assignmentId: string,
   ): Promise<WarrantyClaim | undefined> {
@@ -732,6 +795,10 @@ function copyRepair(repair: WarrantyRepair): WarrantyRepair {
       ? {}
       : { recoverySettledAt: new Date(repair.recoverySettledAt) }),
   };
+}
+
+function copyRecoveryEvent(event: WarrantyRecoveryEvent): WarrantyRecoveryEvent {
+  return { ...event, at: new Date(event.at) };
 }
 
 /**
@@ -1103,6 +1170,13 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       claim.id,
       { status: "closed", closedAt: at },
       entries,
+      // cause 由确认前的 Claim 推（写入会覆盖 closedAt，事后读不出）：
+      // 推法同 releaseRepair——closedAt 有值说明指派前是 timedOut
+      {
+        cause: claim.closedAt === undefined ? "refused" : "timedOut",
+        source: "reassignedRepair",
+        at,
+      },
     );
     if (next === undefined) {
       throw new WarrantyClaimStateError(
@@ -1288,6 +1362,9 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         { status: "guaranteed" },
         entries,
         { jobId: claim.jobId, limit: jobCap },
+        // cause = 赔付前的状态（上面已校验只会是 refused / timedOut）：
+        // 赔付后 Claim 变 guaranteed 且不写时间列，事后读表推不出
+        { cause: claim.status, source: "guarantee", at },
       );
       if (next === undefined) {
         throw new WarrantyClaimStateError(

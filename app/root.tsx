@@ -1,5 +1,6 @@
 import {
   Form,
+  Link,
   isRouteErrorResponse,
   Links,
   Meta,
@@ -34,46 +35,60 @@ export async function loader({ request }: Route.LoaderArgs) {
   // homePath（issue 155）：错误页「回到首页」指向本角色首页——Requester 有
   // /requester/jobs，Worker、Operator 还没有首页，和未登录一样回 /。
   // lang 与 homePath 基于同一个 user，只读一次库（#252）。
-  // 只返回这两个字段，手机号、id 等用户信息不进 hydration 数据。
+  // 只返回这两个字段加登录与否的布尔，手机号、id 等用户信息不进 hydration
+  // 数据；姓名只在 /account 自己的 loader 里下发给本人（#1030）。
   const user = await getCurrentUser(request);
   const homePath = user?.role === "requester" ? "/requester/jobs" : "/";
-  return { lang: await getLang(request, { user }), homePath };
+  return {
+    lang: await getLang(request, { user }),
+    homePath,
+    loggedIn: user !== undefined,
+  };
 }
 
 // 语言切换器条（#76）：POST 到 /lang 保存偏好（已登录写 users.lang，未登录
 // 写 lang cookie），跳回当前页。生产环境也显示，不依赖开发会话；角色页面
 // 做出顶栏入口（MASTER.md 第 4 节）前的全局过渡方案。可点元素 ≥ 44px（#52）。
-function LanguageSwitcher({ lang }: { lang: Lang }) {
+function LanguageSwitcher({ lang, loggedIn }: { lang: Lang; loggedIn: boolean }) {
   const { pathname, search } = useLocation();
   return (
-    <Form
-      method="post"
-      action="/lang"
-      className="flex flex-none items-center justify-end gap-3 bg-muted px-4 py-1.5"
-    >
-      <input type="hidden" name="redirectTo" value={`${pathname}${search}`} />
-      <label
-        htmlFor="lang"
-        className="text-sm text-muted-foreground"
-      >
-        {t(lang, "common.switcher.lang")}
-      </label>
-      <select
-        id="lang"
-        name="lang"
-        defaultValue={lang}
-        className="min-h-11 cursor-pointer rounded-control border border-input bg-card px-3 text-sm text-foreground"
-      >
-        {SUPPORTED_LANGS.map((supported) => (
-          <option key={supported} value={supported}>
-            {t(lang, `common.lang.${supported}`)}
-          </option>
-        ))}
-      </select>
-      <Button type="submit" variant="secondary">
-        {t(lang, "common.switcher.submit")}
-      </Button>
-    </Form>
+    <div className="flex flex-none items-center justify-end gap-3 bg-muted px-4 py-1.5">
+      <Form method="post" action="/lang" className="flex items-center gap-3">
+        <input type="hidden" name="redirectTo" value={`${pathname}${search}`} />
+        <label
+          htmlFor="lang"
+          className="text-sm text-muted-foreground"
+        >
+          {t(lang, "common.switcher.lang")}
+        </label>
+        <select
+          id="lang"
+          name="lang"
+          defaultValue={lang}
+          className="min-h-11 cursor-pointer rounded-control border border-input bg-card px-3 text-sm text-foreground"
+        >
+          {SUPPORTED_LANGS.map((supported) => (
+            <option key={supported} value={supported}>
+              {t(lang, `common.lang.${supported}`)}
+            </option>
+          ))}
+        </select>
+        <Button type="submit" variant="secondary">
+          {t(lang, "common.switcher.submit")}
+        </Button>
+      </Form>
+      {/* 账号页入口（#1030）：只在已登录时出现，放在 /lang 的 Form 之外，
+          免得点它把语言一起提交；可点元素 ≥ 44px（#52）。错误页拿不到
+          loader 数据时按未登录处理（不出现）。 */}
+      {loggedIn && (
+        <Link
+          to="/account"
+          className="flex min-h-11 items-center text-sm font-semibold text-primary hover:underline"
+        >
+          {t(lang, "account.link")}
+        </Link>
+      )}
+    </div>
   );
 }
 
@@ -103,8 +118,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <Links />
       </head>
       <body className="flex h-dvh flex-col">
-        {/* 语言切换不依赖开发会话，生产环境也显示（#76）。 */}
-        <LanguageSwitcher lang={lang} />
+        {/* 语言切换不依赖开发会话，生产环境也显示（#76）；账号页入口
+            只在已登录时出现（#1030）。错误页拿不到 loader 数据时按
+            未登录处理（不出现）。 */}
+        <LanguageSwitcher lang={lang} loggedIn={root?.loggedIn ?? false} />
         {/* 高度链（150）：body 占满动态视口、语言条 flex-none 固定高，
             页面内容放进占满剩余高度的包裹层里单独滚动，外壳的 h-full 因此
             落在「视口减语言条」上，底部 TabBar 贴视口底部。不在外壳里的页面
