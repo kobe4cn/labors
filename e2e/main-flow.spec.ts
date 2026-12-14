@@ -22,7 +22,7 @@ import {
 } from "@playwright/test";
 import { createCookie } from "react-router";
 
-import { PRESET_CATEGORIES } from "../app/core/category";
+import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import {
   formatDateTime,
   formatDayKey,
@@ -1062,6 +1062,90 @@ test.describe.serial("主链路", () => {
     // 列顺序：标题、状态、Time Window、Job price、Service Fee。
     await expect(row.getByRole("cell").nth(3)).toContainText("NZ$120.00");
     await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.30");
+  });
+
+  // #695 决定 Q1=A：支付失败的单还没记账，列表的 Job price 与 Service Fee
+  // 两格取付款记录的金额，不显示账本净额 NZ$0.00。支付失败的单在测试
+  // 进程里直写库（同 e2e/requester-pay.spec.ts：生产构建不配 Stripe，UI
+  // 发布到不了 pendingPayment），再结算成 failed。
+  test("列表页：支付失败的单徽章 Payment failed，Job price 与 Service Fee 取付款记录的金额（#695 Q1=A）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const title = "E2E failed payment job";
+    const failedJob = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title,
+        description: { text: "Payment failed.", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start,
+          end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+        },
+        status: "open",
+        publishedAt: new Date(),
+        category: snapshotOf(preset),
+      },
+      { price: 12_000, fee: 630 },
+    );
+    expect(await repo.settleJobPayment(failedJob.id, "failed", [])).toBe(
+      true,
+    );
+
+    await page.goto("/requester/jobs");
+    // PC 表格：先断言这一行存在且唯一，再做「不是 NZ$0.00」的否定断言。
+    // 列顺序：标题、状态、Time Window、Job price、Service Fee。
+    const row = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: title });
+    await expect(row).toHaveCount(1);
+    await expect(row.getByRole("cell").nth(1)).toContainText("Payment failed");
+    await expect(row.getByRole("cell").nth(3)).toContainText("NZ$120.00");
+    await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.30");
+    await expect(row).not.toContainText("NZ$0.00");
+
+    // 手机卡片（桌面视口被 md:hidden 收起来，文本断言不要求可见）。
+    const card = page
+      .locator('ul[class*="md:hidden"]')
+      .locator("li", { hasText: title });
+    await expect(card).toHaveCount(1);
+    await expect(card).toContainText("Payment failed");
+    await expect(card).toContainText("NZ$120.00");
+    await expect(card).toContainText("NZ$6.30");
+    await expect(card).not.toContainText("NZ$0.00");
+
+    // zh-CN：徽章「支付失败」，两格金额相同。看完切回英文，不把语言
+    // 偏好漏给后面的步骤（同 #506 的写法）。
+    await switchLang(page, "zh-CN", "/requester/jobs");
+    const zhRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: title });
+    await expect(zhRow).toHaveCount(1);
+    await expect(zhRow.getByRole("cell").nth(1)).toContainText("支付失败");
+    await expect(zhRow.getByRole("cell").nth(3)).toContainText("NZ$120.00");
+    await expect(zhRow.getByRole("cell").nth(4)).toContainText("NZ$6.30");
+    await expect(zhRow).not.toContainText("NZ$0.00");
+    const zhCard = page
+      .locator('ul[class*="md:hidden"]')
+      .locator("li", { hasText: title });
+    await expect(zhCard).toHaveCount(1);
+    await expect(zhCard).toContainText("支付失败");
+    await expect(zhCard).toContainText("NZ$6.30");
+    await switchLang(page, "en", "/requester/jobs");
+    await expect(
+      page
+        .getByRole("table")
+        .getByRole("row")
+        .filter({ hasText: title })
+        .getByRole("cell")
+        .nth(1),
+    ).toContainText("Payment failed");
   });
 
   // #506：zh-CN 的金额与时间窗口按新西兰格式显示——年月日、24 小时制

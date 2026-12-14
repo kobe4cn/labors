@@ -1,10 +1,16 @@
-// 「我的工单」列表行的纯函数汇总（#142）：从 Repository 的三份列表数据里
+// 「我的工单」列表行的纯函数汇总（#142）：从 Repository 的列表数据里
 // 拼出每个 Job 的展示行。不在 SQL / Repository 加按 Requester 查询的方法
 //（#48 的决定评论），过滤在内存里做。
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { netForJob } from "../core/job-refund";
-import type { Assignment, Job, TimeWindow } from "../core/ports";
+import type {
+  Assignment,
+  Job,
+  JobPayment,
+  Repository,
+  TimeWindow,
+} from "../core/ports";
 import type { BadgeStatus } from "../ui/status-badge";
 
 export interface RequesterJobRow {
@@ -30,12 +36,19 @@ export interface RequesterJobRow {
  * Job 汇到 FEE 账户的净额（ADR 0004 价格透明——费率以后改了，旧单仍显示
  * 当时实际收的钱，不按当前费率重算；改价 / 取消退掉的差额要从净额里扣，
  * #394：按毛额算会把已退的 Service Fee 显示成还在收）。
+ *
+ * 待付款、支付失败的单还没记账（#695 决定 Q1=A）：这两格改取付款记录
+ * 的 price 和 fee（payments 按 jobId 索引，由调用方一次 getJobPayments
+ * 取回），不显示账本净额 NZ$0.00。只看 Job 的状态、不看付款记录的
+ * status——乱序 recover 回 open 的单（#859）还留着付款记录，但已经记账，
+ * 照旧取账本。这两种状态下查不到付款记录的旧单也照旧取账本。
  */
 export function requesterJobRows(
   requesterId: string,
   jobs: readonly Job[],
   assignments: readonly Assignment[],
   ledger: readonly LedgerEntry[],
+  payments: ReadonlyMap<string, JobPayment> = new Map(),
 ): RequesterJobRow[] {
   // 不改传入的数组（调用方还会用它）；发布时间相同（同秒）时按 id 稳定排序。
   const mine = [...jobs]
@@ -51,6 +64,9 @@ export function requesterJobRows(
     const assignment = assignments.find(
       (a) => a.jobId === job.id && a.abandonedAt === undefined,
     );
+    const unpostedPayment = UNPOSTED_STATUSES.has(job.status)
+      ? payments.get(job.id)
+      : undefined;
     return {
       id: job.id,
       title: job.title,
@@ -62,10 +78,39 @@ export function requesterJobRows(
       // 迁移前的旧 Job 没有 category 键，按非送货处理。
       isDelivery: job.category?.categoryId === "delivery",
       timeWindow: job.timeWindow,
-      jobPriceCents: job.price,
-      serviceFeeCents: serviceFeeCentsFor(job.id, ledger),
+      jobPriceCents: unpostedPayment?.price ?? job.price,
+      serviceFeeCents:
+        unpostedPayment?.fee ?? serviceFeeCentsFor(job.id, ledger),
     };
   });
+}
+
+/** 金额要改取付款记录的 Job 状态（#695 决定 Q1=A）：还没记账的两种单。 */
+const UNPOSTED_STATUSES: ReadonlySet<Job["status"]> = new Set([
+  "pendingPayment",
+  "paymentFailed",
+]);
+
+/**
+ * 给 requesterJobRows 取付款记录（#695 决定 Q1=A）：只取 requesterId 在
+ * requesterIds 里、状态属于待付款类的 Job，一次 getJobPayments 批量取回
+ *（#1101：查库次数不随 Job 数量增长，不逐张调 getJobPayment）。没有
+ * 候选时不碰 Repository，直接返回空 Map。本模块唯一碰 Repository 的
+ * 地方。
+ */
+export async function paymentsForJobRows(
+  repo: Pick<Repository, "getJobPayments">,
+  jobs: readonly Job[],
+  requesterIds: readonly string[],
+): Promise<ReadonlyMap<string, JobPayment>> {
+  const jobIds = jobs
+    .filter(
+      (job) =>
+        requesterIds.includes(job.requesterId) &&
+        UNPOSTED_STATUSES.has(job.status),
+    )
+    .map((job) => job.id);
+  return jobIds.length === 0 ? new Map() : repo.getJobPayments(jobIds);
 }
 
 /** 账本里该 Job 的 Service Fee 净额（to FEE 加、from FEE 减；没有时为 0）。 */

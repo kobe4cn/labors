@@ -1491,4 +1491,52 @@ describe("listJobRows（#186）", () => {
       expect.arrayContaining([byOwner.id, byMember.id]),
     );
   });
+
+  it("待付款 / 支付失败的单金额取付款记录（#695 Q1=A）：getJobPayments 恰好一次、只传 Organization 名下的候选 id，getJobPayment 不调", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    const orgPending = await repo.saveJobAwaitingPayment(
+      newJob(organization.id, owner.id),
+      { price: 12_000, fee: 630 },
+    );
+    const orgFailed = await repo.saveJobAwaitingPayment(
+      newJob(organization.id, owner.id),
+      { price: 80_000, fee: 4_000 },
+    );
+    await repo.settleJobPayment(orgFailed.id, "failed", []);
+    // Member 以个人名义发布的待付款单、别人的支付失败单：不是这个
+    // Organization 的行，不该进参数。
+    await repo.saveJobAwaitingPayment(newJob(member.id), {
+      price: 20_000,
+      fee: 1_000,
+    });
+    const other = await requester(3);
+    const otherFailed = await repo.saveJobAwaitingPayment(newJob(other.id), {
+      price: 30_000,
+      fee: 1_500,
+    });
+    await repo.settleJobPayment(otherFailed.id, "failed", []);
+
+    const paymentsSpy = vi.spyOn(repo, "getJobPayments");
+    const singleSpy = vi.spyOn(repo, "getJobPayment");
+
+    const rows = await orgs.listJobRows(organization.id);
+
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.id).sort()).toEqual(
+      [orgPending.id, orgFailed.id].sort(),
+    );
+    expect(
+      rows.find((row) => row.id === orgPending.id),
+    ).toMatchObject({ jobPriceCents: 12_000, serviceFeeCents: 630 });
+    expect(
+      rows.find((row) => row.id === orgFailed.id),
+    ).toMatchObject({ jobPriceCents: 80_000, serviceFeeCents: 4_000 });
+    expect(paymentsSpy).toHaveBeenCalledTimes(1);
+    // 按集合比对，不依赖顺序。
+    expect(new Set(paymentsSpy.mock.calls[0]![0])).toEqual(
+      new Set([orgPending.id, orgFailed.id]),
+    );
+    expect(singleSpy).toHaveBeenCalledTimes(0);
+  });
 });

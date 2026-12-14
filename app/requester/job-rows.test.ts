@@ -4,7 +4,8 @@
 import { describe, expect, it } from "vitest";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
-import type { Assignment, Job } from "../core/ports";
+import type { LedgerEntry } from "../core/ledger";
+import type { Assignment, Job, JobPayment } from "../core/ports";
 import { requesterJobRows } from "./job-rows";
 
 function job(overrides: Partial<Job> & { id: string }): Job {
@@ -248,6 +249,108 @@ describe("requesterJobRows", () => {
 
     expect(rows.find((row) => row.id === "job-1")?.serviceFeeCents).toBe(0);
     expect(rows.find((row) => row.id === "job-2")?.serviceFeeCents).toBe(0);
+  });
+
+  describe("金额取付款记录（#695 决定 Q1=A）", () => {
+    // 付款记录里的金额与 job.price、账本分录都故意写成不同的值：
+    // 每一格的断言都能分清金额取自哪里（去掉改动时变红）。
+    const paymentFor = (jobId: string, status: JobPayment["status"]): JobPayment => ({
+      jobId,
+      price: 23456,
+      fee: 789,
+      status,
+      createdAt: new Date("2027-01-02T00:00:00Z"),
+    });
+    const feeEntry = (jobId: string, amount: number): LedgerEntry => ({
+      id: `fee-${jobId}`,
+      at: new Date("2027-01-02T00:00:00Z"),
+      from: "REQUESTER:requester-1",
+      to: "FEE",
+      amount,
+      jobId,
+      memo: "Service Fee",
+    });
+
+    it("待付款的单还没记账：Job 价格与 Service Fee 取付款记录", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "pendingPayment", price: 12000 })],
+        [],
+        [],
+        new Map([["job-1", paymentFor("job-1", "pending")]]),
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.jobPriceCents).toBe(23456);
+      expect(rows[0]!.serviceFeeCents).toBe(789);
+      expect(rows[0]!.status).toBe("pendingPayment");
+    });
+
+    it("支付失败的单同样取付款记录", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "paymentFailed", price: 12000 })],
+        [],
+        [],
+        new Map([["job-1", paymentFor("job-1", "failed")]]),
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.jobPriceCents).toBe(23456);
+      expect(rows[0]!.serviceFeeCents).toBe(789);
+      expect(rows[0]!.status).toBe("paymentFailed");
+    });
+
+    it("待付款 / 支付失败但没有付款记录的旧单：照旧取 job.price 和账本 FEE 净额", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [
+          job({ id: "job-1", status: "pendingPayment", price: 12000 }),
+          job({ id: "job-2", status: "paymentFailed", price: 8000 }),
+        ],
+        [],
+        [feeEntry("job-1", 900), feeEntry("job-2", 100)],
+        // 只有别的 Job 的付款记录，这两张都查不到。
+        new Map([["job-9", paymentFor("job-9", "pending")]]),
+      );
+
+      expect(rows).toHaveLength(2);
+      expect(rows.find((row) => row.id === "job-1")).toMatchObject({
+        jobPriceCents: 12000,
+        serviceFeeCents: 900,
+      });
+      expect(rows.find((row) => row.id === "job-2")).toMatchObject({
+        jobPriceCents: 8000,
+        serviceFeeCents: 100,
+      });
+    });
+
+    it("不传付款记录（默认空 Map）时，待付款的单也回落到 job.price 和账本", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "pendingPayment", price: 12000 })],
+        [],
+        [feeEntry("job-1", 900)],
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.jobPriceCents).toBe(12000);
+      expect(rows[0]!.serviceFeeCents).toBe(900);
+    });
+
+    it("open 的单即使留着付款记录（乱序 recover 回 open，#859）也仍取账本", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "open", price: 12000 })],
+        [],
+        [feeEntry("job-1", 900)],
+        new Map([["job-1", paymentFor("job-1", "succeeded")]]),
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.jobPriceCents).toBe(12000);
+      expect(rows[0]!.serviceFeeCents).toBe(900);
+    });
   });
 
   it("按发布时间倒序，最新的在最前面", () => {

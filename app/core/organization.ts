@@ -1,5 +1,5 @@
 import { normalizePhone } from "../auth/otp";
-import { requesterJobRows } from "../requester/job-rows";
+import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import type { RequesterJobRow } from "../requester/job-rows";
 import { parsePaymentLimitCents } from "./payment-limit";
 import {
@@ -652,7 +652,10 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
         repo.listAssignments(),
         repo.listLedgerEntries(),
       ]);
-      return requesterJobRows(orgId, jobs, assignments, ledger);
+      // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：金额取付款记录，
+      // 只取 Organization 名下的候选，一次批量取回。
+      const payments = await paymentsForJobRows(repo, jobs, [orgId]);
+      return requesterJobRows(orgId, jobs, assignments, ledger, payments);
     },
   };
 }
