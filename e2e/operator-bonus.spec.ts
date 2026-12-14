@@ -56,6 +56,17 @@ test("财务 Operator 发放 Additional Bonus：网关不可用照常发放，�
   ).toBeVisible();
   await expect(page.getByText("Additional Bonus granted.")).toHaveCount(0);
   expect(await worker1BonusEntries()).toHaveLength(before.length + 1);
+
+  // Worker 不存在：命令层的 404 在生产构建里映射成 Worker 字段错误，不写库。
+  await page.getByLabel("Worker id").fill("worker-999");
+  await page.getByLabel("Amount (NZD)").fill("25.00");
+  await page.getByRole("button", { name: "Grant bonus" }).click();
+  await expect(
+    page.getByText(
+      "No Worker with this id was found. Check the id and try again.",
+    ),
+  ).toBeVisible();
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 1);
 });
 
 test("general Operator 打开打款页：403，发放表单不渲染", async ({ page }) => {
