@@ -5954,6 +5954,77 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #1213（票面 Browser check 1–3）：Worker 在详情页发起 Dispute。独立造
+  // 一张首次被打回的单（rejected、没有 disputedAt；造数照「第二张 Job」
+  // 只打回一次），不与已有 Dispute 支线共用。放在这里：本单从 rejected
+  // 进 disputed 仍占收入页锁定中，排在 #686 收入页用例（写死锁定金额）和
+  // #1210 Operator Dispute 列表用例（写死行数）之后才不改坏它们；又要
+  // 排在 #898 之前：那条让 worker-2 三次放弃后被暂停抢单。Worker
+  // 用 worker-2（同票面 Browser check）：worker-1 跑到这里名下没结的单
+  // 已到 Tier 并发上限，抢不了新单。
+  test("Worker 详情页发起 Dispute：空白说明字段旁报错，填好后进 In dispute、表单消失（#1213）", async () => {
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E worker raise dispute job",
+    );
+    const assignment = await grabAndCheckIn("worker-2", job.id);
+    await submitEvidence("worker-2", assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await expectJobStatus(requesterPage!, job.id, "Rejected");
+
+    const page = worker2Page!;
+    await page.goto(`/worker/assignments/${assignment.id}`);
+    // 状态徽章在页面 PageHeader 的 h1 里（外壳顶栏的 h1 是栏目名，不含状态）。
+    const badge = (status: string) =>
+      page.getByRole("heading", { level: 1 }).getByText(status, { exact: true });
+    const disputeForm = page.locator(
+      'form:has(input[name="intent"][value="raiseDispute"])',
+    );
+
+    // 1. 表单可见。
+    await expect(
+      page.getByRole("heading", { name: "Raise a dispute" }),
+    ).toBeVisible();
+    await expect(disputeForm).toHaveCount(1);
+    await expect(badge("Rejected")).toBeVisible();
+
+    // 2. 说明只填空格：textarea 带 required，完全为空会被浏览器原生校验
+    // 拦下、到不了服务端；纯空白能放行，服务端 parseStrictText 判成
+    // required 返回 400，错误挂在说明字段旁（aria-describedby），状态不变。
+    const statement = page.getByLabel("Describe what went wrong (required)");
+    const submit = page.getByRole("button", { name: "Submit dispute" });
+    await statement.fill("   ");
+    await submit.click();
+    await expect(statement).toHaveAccessibleDescription(
+      "Please describe what went wrong.",
+    );
+    await expect(statement).toHaveAttribute("aria-invalid", "true");
+    await expect(badge("Rejected")).toBeVisible();
+    await expect(disputeForm).toHaveCount(1);
+
+    // 验收补：说明是单行（#427），textarea 里按回车换行会被拒，报错要
+    // 直接说「写成一行」，不能只说「有无法保存的字符」。
+    await statement.fill("Line one\nLine two");
+    await submit.click();
+    await expect(statement).toHaveAccessibleDescription(
+      "Write the description on one line, without line breaks or special characters.",
+    );
+    await expect(badge("Rejected")).toBeVisible();
+
+    // 3. 填好说明再提交：等徽章变 In dispute（loader 重跑），表单消失；
+    // Requester 一侧同样是 In dispute。
+    await statement.fill(
+      "The work was finished as described; the marks were there before.",
+    );
+    await submit.click();
+    await expect(badge("In dispute")).toBeVisible();
+    await expect(disputeForm).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Raise a dispute" }),
+    ).toHaveCount(0);
+    await expectJobStatus(requesterPage!, job.id, "In dispute");
+  });
+
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
   // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
   // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在
@@ -6308,5 +6379,4 @@ test.describe.serial("主链路", () => {
     await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
     expect(await recordedCapturedAt(page)).toEqual([mergedLastModified]);
   });
-
 });
