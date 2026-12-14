@@ -121,17 +121,23 @@ async function expectJobStatus(page: Page, jobId: string, status: string) {
 }
 
 /**
- * seed 建的演示 Organization（#1316，app/db/seed.ts）的付款方式页路径：
- * requester-1 当管理员。主链路里 requester-1 还是 "E2E Organization Ltd"
- *（seedE2eOrganization）的管理员，按名字区分。
+ * seed 建的演示 Organization（#1316，app/db/seed.ts）：requester-1 当管理员。
+ * 主链路里 requester-1 还是 "E2E Organization Ltd"（seedE2eOrganization）
+ * 的管理员，按名字区分。
  */
-async function demoOrganizationPaymentMethodPath(): Promise<string> {
+async function demoOrganization() {
   const demoOrg = (await repo.listOrganizationsForUser("requester-1")).find(
     (org) => org.name === "Demo Organization Ltd",
   );
   if (demoOrg === undefined) {
     throw new Error("seed 没建出演示 Organization（#1316）");
   }
+  return demoOrg;
+}
+
+/** 演示 Organization 的付款方式页路径。 */
+async function demoOrganizationPaymentMethodPath(): Promise<string> {
+  const demoOrg = await demoOrganization();
   return `/requester/organizations/${demoOrg.id}/payment-method`;
 }
 
@@ -1990,6 +1996,76 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("link", { name: "Older notifications" }),
     ).toBeVisible();
+  });
+
+  // 站内通知（#1449，票面 Browser check；#1339 的拆）：离线扣卡需要验证
+  // 的 paymentVerificationRequired 通知，点它跳该 Organization 的付款
+  // 方式页（回来完成验证 = 管理员重新绑卡），不是 Job 详情。这里直插
+  //（真正发出在 #1450），必须排在翻页用例之后——翻页用例依赖它之前
+  // requester-1 恰好 26 条通知。
+  //
+  // 暂时 fixme：通知列表经 PostgresNotifier.eventFromRow 读回，新 kind 的
+  // PG 读回在 #1450（#1449 按票面不改 eventFromRow），现在直插的行被当
+  // 坏行跳过（unknownKind），页面上是空列表、「Unread: 1」。#1450 补上
+  // 读回后把 test.fixme 改成 test（步骤体还没在 Playwright 里跑过）。
+  // 生产构建没配 Stripe 密钥，付款方式页 loader 是 503（同 #1316 的用
+  // 例），所以只断言地址和错误页；付款方式页的标题在浏览器验收里看。
+  test.fixme("requester-1 点 paymentVerificationRequired 通知：标记已读并跳到该 Organization 的付款方式页（#1449）", async () => {
+    const page = requesterPage!;
+    const demoOrg = await demoOrganization();
+    const paymentMethodPath = `/requester/organizations/${demoOrg.id}/payment-method`;
+    await pool.query(
+      `insert into notifications (id, user_id, kind, params, created_at)
+       values ($1, 'requester-1', 'paymentVerificationRequired', $2::jsonb, now())`,
+      [
+        crypto.randomUUID(),
+        JSON.stringify({ jobId, orgId: demoOrg.id }),
+      ],
+    );
+
+    // 最新一条排在最前：未读恰好 1 条，文案是完整固定文案（插 Job 标题，
+    // exact：整段文字一字不差）。文案 span 在按钮里，按元素定位。
+    await page.goto("/requester/notifications");
+    await expect(page.getByText("Unread: 1")).toBeVisible();
+    const unread = page.locator("main li [data-unread]");
+    await expect(unread).toHaveCount(1);
+    const englishText =
+      `Payment for job "${jobTitle}" needs verification and the job was not ` +
+      "published. Re-add your card under Payment method, then republish the job.";
+    await expect(
+      page.getByText(englishText, { exact: true }),
+    ).toHaveCount(1);
+
+    // 点它：action 先标记已读，再 302 到付款方式页（不是 Job 详情）。
+    // 收款开关关闭，页面是 503 错误页。
+    await unread.click();
+    await expect(page).toHaveURL(paymentMethodPath);
+    await expect(page.getByText("503", { exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Something went wrong" }),
+    ).toBeVisible();
+
+    // 回通知页：未读清零，条目还在但已是已读样式。
+    await page.goto("/requester/notifications");
+    await expect(page.getByText("Unread: 0")).toBeVisible();
+    await expect(page.locator("[data-unread]")).toHaveCount(0);
+    await expect(
+      page.getByText(englishText, { exact: true }),
+    ).toBeVisible();
+
+    // 中文文案：同一条通知是完整固定文案。断言完切回英文，不把语言
+    // 偏好漏给后面的步骤（同 #362 的写法）。
+    await switchLang(page, "zh-CN", "/requester/notifications");
+    await expect(
+      page.getByText(
+        `工单「${jobTitle}」付款需要验证，未能发布。请到「付款方式」重新绑定，完成后重新发布工单。`,
+        { exact: true },
+      ),
+    ).toHaveCount(1);
+    await switchLang(page, "en", "/requester/notifications");
+    await expect(
+      page.getByText(englishText, { exact: true }),
+    ).toHaveCount(1);
   });
 
   // #578：本单 Worker 重开自己抢到的 Job 详情，底部是去 Assignment 详情
