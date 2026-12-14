@@ -1,30 +1,109 @@
-// getServerSmsSender 的配置解析契约（#668）：4 个 AWS_SMS_* 要么全配
-// （AWS 适配器）、要么全不配（开发退回 ConsoleSmsSender、生产抛错），
-// 只配一部分直接报错且只报缺的变量名。stubEnv 写法同
-// app/photos/photo-store.server.test.ts，生产模拟同
-// app/sms/console-sms-sender.test.ts。
+// getServerSmsSender 的配置解析契约（#668，#1454 改）：开发和生产是同一条
+// 规则——3 个必填的 AWS_SMS_*（名单 SMS_REQUIRED_ENV_VARS）缺任何一个都
+// 抛错，报错只点名缺的变量、不带已配变量的值；没有日志退路
+// （ConsoleSmsSender 已删，验证码不进日志）。AWS_SMS_ORIGINATION_IDENTITY
+// 可选：没配（空串、只有空白）时请求里没有 OriginationIdentity 这个键，配了
+// 传 trim 后的值。stubEnv 写法同 app/photos/photo-store.server.test.ts。
 import {
   PinpointSMSVoiceV2Client,
-  type SendTextMessageCommand,
+  SendTextMessageCommand,
+  type SendTextMessageCommandInput,
 } from "@aws-sdk/client-pinpoint-sms-voice-v2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { SmsSender } from "../core/ports";
 import { emptyAndLong } from "~/test/malicious-inputs";
 import { AwsSmsSender } from "./aws-sms-sender";
-import { ConsoleSmsSender } from "./console-sms-sender";
 import {
   SMS_ENV_VARS,
+  SMS_REQUIRED_ENV_VARS,
   closeServerSmsSender,
   getServerSmsSender,
 } from "./sms-sender.server";
 
-// 4 个变量都要 stub 成非 undefined：留 undefined 的话 getServerSmsSender
-// 会从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理）。
+// 让 cwd 下的 .env「存在」：getServerSmsSender 只在 .env 存在时才读它，而
+// CI 里没有这个文件——不替换的话下面「读不读 .env」的两条用例在 CI 里怎么
+// 改都不会红。其余路径照旧交给真的 existsSync（AWS SDK 也 import node:fs）。
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    existsSync: (path: Parameters<typeof actual.existsSync>[0]) =>
+      path === ".env" || actual.existsSync(path),
+  };
+});
+
+// 3 个必填项的假值：报错里出现任何一个就算泄漏（凭据不进日志、不进错误信息）。
+const REQUIRED_FAKE_VALUES = {
+  AWS_SMS_REGION: "ap-southeast-2",
+  AWS_SMS_ACCESS_KEY_ID: "AKID-value-xyzzy",
+  AWS_SMS_SECRET_ACCESS_KEY: "SECRET-value-xyzzy",
+} as const;
+const ORIGINATION = "pool-076d";
+
+// 4 个变量都要 stub 成非 undefined：留 undefined 的话 getServerSmsSender 会
+// 从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理）。
 function stubEmptySmsEnv(): void {
-  vi.stubEnv("AWS_SMS_REGION", "");
-  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "");
-  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "");
-  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+  for (const name of SMS_ENV_VARS) {
+    vi.stubEnv(name, "");
+  }
+}
+
+/** 3 个必填项给假值；origination 默认空串（可选，按没配处理）。 */
+function stubConfiguredSmsEnv(originationIdentity: string = ""): void {
+  for (const [name, value] of Object.entries(REQUIRED_FAKE_VALUES)) {
+    vi.stubEnv(name, value);
+  }
+  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", originationIdentity);
+}
+
+/** 调 getServerSmsSender，返回抛出的错误（没抛则用例直接失败）。 */
+function thrownByGet(): Error {
+  let caught: unknown;
+  try {
+    getServerSmsSender();
+  } catch (error) {
+    caught = error;
+  }
+  if (!(caught instanceof Error)) {
+    throw new Error("期望 getServerSmsSender 抛出 Error");
+  }
+  return caught;
+}
+
+/**
+ * 报错里「缺：」到「。」之间的变量列表。只认这一段：文案还会提到别的变量名
+ * （可选的 AWS_SMS_ORIGINATION_IDENTITY），单查变量名查不出 missing 判断错。
+ */
+function missingVariables(message: string): string[] {
+  const match = /缺：([^。]*)。/.exec(message);
+  if (match === null) {
+    throw new Error(`报错里没有「缺：…。」这一段：${message}`);
+  }
+  return match[1].split(", ");
+}
+
+/** 发一条短信，截获 SDK 客户端的 send（不发真实请求），返回命令里带的参数。 */
+async function sendAndCaptureInput(
+  sender: SmsSender,
+): Promise<SendTextMessageCommandInput> {
+  const inputs: SendTextMessageCommandInput[] = [];
+  const send = vi
+    .spyOn(PinpointSMSVoiceV2Client.prototype, "send")
+    .mockImplementation(function (command: unknown) {
+      if (!(command instanceof SendTextMessageCommand)) {
+        throw new Error("期望 SendTextMessageCommand");
+      }
+      inputs.push(command.input);
+      return Promise.resolve({});
+    } as never);
+  try {
+    await sender.sendSms("+64210000002", "x");
+  } finally {
+    send.mockRestore();
+  }
+  expect(inputs).toHaveLength(1);
+  return inputs[0];
 }
 
 afterEach(async () => {
@@ -32,140 +111,158 @@ afterEach(async () => {
   await closeServerSmsSender();
 });
 
+// 只有空白（空格、TAB、换行、全角空格）按没配处理：emptyAndLong 里 trim 后
+// 为空的用例（超长串对 env 是合法值，不在「按没配」之列），加上另两种空白。
+const BLANK_VALUES: readonly { label: string; value: string }[] = [
+  ...emptyAndLong.filter((c) => c.value.trim() === ""),
+  { label: "只有换行", value: "\n" },
+  { label: "只有全角空格", value: "　" },
+];
+
 describe("getServerSmsSender", () => {
-  it("4 个 AWS_SMS_* 都配了时返回 AwsSmsSender（只构造，不发请求）", async () => {
+  it("3 个必填项和 origination 都配了时返回 AwsSmsSender（只构造，不发请求）", () => {
     stubEmptySmsEnv();
-    vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
-    vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
-    vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
-    vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "pool-076d");
+    stubConfiguredSmsEnv(ORIGINATION);
 
-    const sender = getServerSmsSender();
-
-    expect(sender).toBeInstanceOf(AwsSmsSender);
+    expect(getServerSmsSender()).toBeInstanceOf(AwsSmsSender);
   });
 
-  it("只配了一部分时抛错：信息列出缺的变量名，不含已配变量的值", async () => {
-    stubEmptySmsEnv();
-    vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
-    vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "AKID-value-xyzzy");
-    vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "SECRET-value-xyzzy");
-    // AWS_SMS_ORIGINATION_IDENTITY 留空：缺的就是它。
+  // 「没传」要单独用 in 查键：toEqual 忽略值为 undefined 的键，实现改成
+  // OriginationIdentity: undefined 时其余断言照样绿。
+  it.each<readonly [string, string]>([
+    ["空串", ""],
+    ...BLANK_VALUES.map((c) => [c.label, c.value] as const),
+  ])(
+    "只配 3 个必填项、origination 为「$label」：返回 AwsSmsSender，请求参数里没有 OriginationIdentity 这个键",
+    async (_label, value) => {
+      stubConfiguredSmsEnv(value);
 
-    let caught: unknown;
-    try {
-      getServerSmsSender();
-    } catch (error) {
-      caught = error;
-    }
+      const input = await sendAndCaptureInput(getServerSmsSender());
 
-    expect(caught).toBeInstanceOf(Error);
-    const message = (caught as Error).message;
-    expect(message).toContain("AWS_SMS_ORIGINATION_IDENTITY");
-    // 「缺：」后面的列表只能是这一个变量（文案末尾会列出全部 4 个变量名，
-    // 单查变量名查不出 missing 判断错）。
-    expect(message).toContain("缺：AWS_SMS_ORIGINATION_IDENTITY。");
-    // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
-    expect(message).not.toContain("AKID-value-xyzzy");
-    expect(message).not.toContain("SECRET-value-xyzzy");
-    expect(message).not.toContain("ap-southeast-2");
+      expect("OriginationIdentity" in input).toBe(false);
+      expect(input).toEqual({
+        DestinationPhoneNumber: "+64210000002",
+        MessageBody: "x",
+        MessageType: "TRANSACTIONAL",
+      });
+    },
+  );
+
+  it("origination 没配（必填项都在）：不因为它去读 .env，请求参数里同样没有 OriginationIdentity", async () => {
+    stubConfiguredSmsEnv();
+    // 等价于 shell 和 .env 里都没有这个键。
+    vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", undefined);
+    const loadEnvFile = vi.spyOn(process, "loadEnvFile").mockImplementation(() => {});
+
+    const input = await sendAndCaptureInput(getServerSmsSender());
+
+    expect(loadEnvFile).not.toHaveBeenCalled();
+    expect("OriginationIdentity" in input).toBe(false);
   });
 
-  it("全不配、开发环境：退回 ConsoleSmsSender", async () => {
-    stubEmptySmsEnv();
+  it("必填项没配：先读一次 .env 再判定（本地开发靠它读 .env 里的值），读不到还是报缺", () => {
+    stubConfiguredSmsEnv();
+    vi.stubEnv("AWS_SMS_REGION", undefined);
+    const loadEnvFile = vi.spyOn(process, "loadEnvFile").mockImplementation(() => {});
 
-    const sender = getServerSmsSender();
-
-    expect(sender).toBeInstanceOf(ConsoleSmsSender);
+    expect(missingVariables(thrownByGet().message)).toEqual(["AWS_SMS_REGION"]);
+    expect(loadEnvFile).toHaveBeenCalledOnce();
+    expect(loadEnvFile).toHaveBeenCalledWith(".env");
   });
 
-  it("全不配、生产环境：抛错，信息列出 4 个变量名和「生产必须全配」", async () => {
+  it("origination 带首尾空白：请求参数里 OriginationIdentity 是 trim 后的值", async () => {
+    stubConfiguredSmsEnv(` \t${ORIGINATION} \n`);
+
+    const input = await sendAndCaptureInput(getServerSmsSender());
+
+    expect(input.OriginationIdentity).toBe(ORIGINATION);
+  });
+
+  // 开发和生产同一条规则（#1302 的 D3）：缺任何一个必填项都抛错，报错只
+  // 点名缺的那一个，已配变量的值一个都不出现。
+  describe.each([
+    ["开发环境", "development"],
+    ["生产环境", "production"],
+  ] as const)("%s缺必填项", (_label, nodeEnv) => {
+    it.each(SMS_REQUIRED_ENV_VARS)("缺 %s：抛错，只报缺它", (missing) => {
+      stubConfiguredSmsEnv();
+      vi.stubEnv("NODE_ENV", nodeEnv);
+      vi.stubEnv(missing, "");
+
+      const message = thrownByGet().message;
+
+      expect(missingVariables(message)).toEqual([missing]);
+      expect(message).not.toContain("AKID-value-xyzzy");
+      expect(message).not.toContain("SECRET-value-xyzzy");
+      expect(message).not.toContain("ap-southeast-2");
+    });
+
+    it("全不配：抛错，按固定顺序点名 3 个必填项", () => {
+      stubEmptySmsEnv();
+      vi.stubEnv("NODE_ENV", nodeEnv);
+
+      expect(missingVariables(thrownByGet().message)).toEqual([
+        "AWS_SMS_REGION",
+        "AWS_SMS_ACCESS_KEY_ID",
+        "AWS_SMS_SECRET_ACCESS_KEY",
+      ]);
+    });
+
+    // 文案逐字比较：缺哪几个只差「缺：…。」这一段，其余不许随环境变。
+    it("全不配的报错全文（开发和生产同一句）", () => {
+      stubEmptySmsEnv();
+      vi.stubEnv("NODE_ENV", nodeEnv);
+
+      expect(thrownByGet().message).toBe(
+        "AWS 短信配置缺：AWS_SMS_REGION, AWS_SMS_ACCESS_KEY_ID, AWS_SMS_SECRET_ACCESS_KEY。" +
+          "开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）",
+      );
+    });
+  });
+
+  // 两种环境报的是同一句话：上面逐字比较过，这里再钉一次两边相等。
+  it("dev 和生产缺同一组变量时报错完全相同（没有只给开发的退路）", () => {
     stubEmptySmsEnv();
+    const development = thrownByGet().message;
     vi.stubEnv("NODE_ENV", "production");
-
-    let caught: unknown;
-    try {
-      getServerSmsSender();
-    } catch (error) {
-      caught = error;
-    }
-
-    expect(caught).toBeInstanceOf(Error);
-    const message = (caught as Error).message;
-    for (const name of [
-      "AWS_SMS_REGION",
-      "AWS_SMS_ACCESS_KEY_ID",
-      "AWS_SMS_SECRET_ACCESS_KEY",
-      "AWS_SMS_ORIGINATION_IDENTITY",
-    ]) {
-      expect(message).toContain(name);
-    }
-    expect(message).toContain("生产");
+    expect(thrownByGet().message).toBe(development);
   });
 
-  it("同一进程内是单例，close 后再取是新实例", async () => {
+  it("抛错后不缓存：补齐配置再取，返回 AwsSmsSender", () => {
     stubEmptySmsEnv();
+    thrownByGet();
+
+    stubConfiguredSmsEnv();
+
+    expect(getServerSmsSender()).toBeInstanceOf(AwsSmsSender);
+  });
+
+  it("同一进程内是单例，close 后再取是新实例", () => {
+    stubConfiguredSmsEnv();
 
     const first = getServerSmsSender();
     expect(getServerSmsSender()).toBe(first);
 
-    await closeServerSmsSender();
-    expect(getServerSmsSender()).not.toBe(first);
+    return closeServerSmsSender().then(() => {
+      expect(getServerSmsSender()).not.toBe(first);
+    });
   });
 
-  // 只有空白（空格、TAB 等）按没配处理：emptyAndLong 里 trim 后为空
-  // 的用例（超长串对 env 是合法值，不在「按没配」之列）。
-  const blankValues = emptyAndLong.filter((c) => c.value.trim() === "");
-
-  it.each(blankValues)(
-    "生产环境 AWS_SMS_ORIGINATION_IDENTITY 为「$label」时按没配处理：报缺它，不含已配变量的值",
-    async ({ value }) => {
-      stubEmptySmsEnv();
-      vi.stubEnv("NODE_ENV", "production");
-      vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
-      vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "AKID-value-xyzzy");
-      vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "SECRET-value-xyzzy");
-      vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", value);
-
-      let caught: unknown;
-      try {
-        getServerSmsSender();
-      } catch (error) {
-        caught = error;
-      }
-
-      expect(caught).toBeInstanceOf(Error);
-      const message = (caught as Error).message;
-      expect(message).toContain("AWS_SMS_ORIGINATION_IDENTITY");
-      // 「缺：」后面的列表只能是这一个变量（文案末尾会列出全部 4 个变量名，
-      // 单查变量名查不出 missing 判断错）。
-      expect(message).toContain("缺：AWS_SMS_ORIGINATION_IDENTITY。");
-      // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
-      expect(message).not.toContain("AKID-value-xyzzy");
-      expect(message).not.toContain("SECRET-value-xyzzy");
-      expect(message).not.toContain("ap-southeast-2");
-    },
-  );
-
-  it("生产环境 4 个 AWS_SMS_* 都只有空白时按全不配处理：抛错，信息列出 4 个变量名和「生产」", () => {
+  it.each(
+    SMS_REQUIRED_ENV_VARS.flatMap((name) =>
+      BLANK_VALUES.map((c) => [name, c.label, c.value] as const),
+    ),
+  )("必填项 %s 为「%s」时按没配处理：抛错，只报缺它", (name, _label, value) => {
+    stubConfiguredSmsEnv();
     vi.stubEnv("NODE_ENV", "production");
-    for (const name of SMS_ENV_VARS) {
-      vi.stubEnv(name, " \t ");
-    }
+    vi.stubEnv(name, value);
 
-    let caught: unknown;
-    try {
-      getServerSmsSender();
-    } catch (error) {
-      caught = error;
-    }
+    const message = thrownByGet().message;
 
-    expect(caught).toBeInstanceOf(Error);
-    const message = (caught as Error).message;
-    for (const name of SMS_ENV_VARS) {
-      expect(message).toContain(name);
-    }
-    expect(message).toContain("生产");
+    expect(missingVariables(message)).toEqual([name]);
+    expect(message).not.toContain("AKID-value-xyzzy");
+    expect(message).not.toContain("SECRET-value-xyzzy");
+    expect(message).not.toContain("ap-southeast-2");
   });
 
   it("4 个值都带前后空白时用 trim 后的值构造，仍返回 AwsSmsSender", async () => {

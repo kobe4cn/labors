@@ -1,15 +1,16 @@
 import { existsSync } from "node:fs";
 
+import { SMS_REQUIRED_ENV_VARS } from "../config/external-services";
 import type { SmsSender } from "../core/ports";
-import { isProduction } from "../env.server";
 import { AwsSmsSender, createAwsSmsClient } from "./aws-sms-sender";
-import { ConsoleSmsSender } from "./console-sms-sender";
 
 /**
  * 服务端短信出口单例（#668）：页面统一从这里拿 SmsSender。
- * 4 个 AWS_SMS_* 变量都配了用 AwsSmsSender，开发环境全不配退回
- * ConsoleSmsSender（打印到日志），生产环境全不配直接抛错；
- * 只配一部分直接报错，不让「配了一半静默落到日志」溜过去。
+ * 开发和生产是同一条规则（#1454，#1302 的 D3）：3 个必填的 AWS_SMS_*
+ *（名单 SMS_REQUIRED_ENV_VARS，启动判定在 app/config/external-services.ts）
+ * 缺任何一个都抛错、点名缺的变量，没有日志退路——验证码不进日志。
+ * AWS_SMS_ORIGINATION_IDENTITY 可选：没配（空串、只有空白）时请求里不带
+ * OriginationIdentity，走共享池；配了传 trim 后的值。
  *
  * 顶层不读环境变量、不建客户端：路由模块在 `npm run build` 时会被静态
  * 执行（collect exports），建客户端的话没配 AWS_SMS 连 build 都过不了
@@ -20,11 +21,12 @@ import { ConsoleSmsSender } from "./console-sms-sender";
 // 值前后带空白时用 trim 后的值构造（#795，防 .env 里手滑多敲空格
 // 把凭据或号码池 ID 弄成「配了一半」或带空格的值）。
 export const SMS_ENV_VARS = [
-  "AWS_SMS_REGION",
-  "AWS_SMS_ACCESS_KEY_ID",
-  "AWS_SMS_SECRET_ACCESS_KEY",
+  ...SMS_REQUIRED_ENV_VARS,
   "AWS_SMS_ORIGINATION_IDENTITY",
 ] as const;
+
+/** 必填的 3 个变量：名单只有一份（启动判定也用它），这里再导出给调用方和测试。 */
+export { SMS_REQUIRED_ENV_VARS };
 
 let singleton: SmsSender | undefined;
 let singletonClient: ReturnType<typeof createAwsSmsClient> | undefined;
@@ -40,10 +42,11 @@ export function getServerSmsSender(): SmsSender {
     return singleton;
   }
   // Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读
-  //（写法同 photo-store.server.ts）。只在 undefined 时读：测试把值 stub
-  // 成 "" 时不能被本地 .env 覆盖。
+  //（写法同 photo-store.server.ts）。只看 3 个必填项、只在 undefined 时读：
+  // origination 平时就不配，不能因为它去读 .env；测试把值 stub 成 "" 时
+  // 不能被本地 .env 覆盖。
   if (
-    SMS_ENV_VARS.some((name) => process.env[name] === undefined) &&
+    SMS_REQUIRED_ENV_VARS.some((name) => process.env[name] === undefined) &&
     existsSync(".env")
   ) {
     process.loadEnvFile(".env");
@@ -52,29 +55,21 @@ export function getServerSmsSender(): SmsSender {
   const accessKeyId = trimSmsEnv("AWS_SMS_ACCESS_KEY_ID");
   const secretAccessKey = trimSmsEnv("AWS_SMS_SECRET_ACCESS_KEY");
   const originationIdentity = trimSmsEnv("AWS_SMS_ORIGINATION_IDENTITY");
-  // 报错只列变量名，不带任何变量的值（凭据、号码池 ID 都不进日志）。
-  const missing = SMS_ENV_VARS.filter((name) => !trimSmsEnv(name));
-  if (region && accessKeyId && secretAccessKey && originationIdentity) {
-    singletonClient = createAwsSmsClient({
-      region,
-      accessKeyId,
-      secretAccessKey,
-    });
-    singleton = new AwsSmsSender(singletonClient, originationIdentity);
-    return singleton;
-  }
-  if (missing.length === SMS_ENV_VARS.length) {
-    if (isProduction()) {
-      throw new Error(
-        `生产环境缺 AWS 短信配置，缺：${missing.join(", ")}。生产必须 4 个全配（${SMS_ENV_VARS.join("、")}），全不配只允许在开发环境（此时短信打印到服务器日志）`,
-      );
-    }
-    singleton = new ConsoleSmsSender();
-  } else {
+  if (!region || !accessKeyId || !secretAccessKey) {
+    // 报错只列变量名，不带任何变量的值（凭据、号码池 ID 都不进日志）。
+    const missing = SMS_REQUIRED_ENV_VARS.filter((name) => !trimSmsEnv(name));
     throw new Error(
-      `AWS_SMS_* 环境变量只配了一部分，缺：${missing.join(", ")}。4 个要么全配（${SMS_ENV_VARS.join("、")}），要么全不配（开发环境不配时短信打印到服务器日志；生产环境必须 4 个全配）`,
+      `AWS 短信配置缺：${missing.join(", ")}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`,
     );
   }
+  singletonClient = createAwsSmsClient({
+    region,
+    accessKeyId,
+    secretAccessKey,
+  });
+  // 没配（trim 后为空）传 undefined：AwsSmsSender 这时请求里不带
+  // OriginationIdentity 这个键。
+  singleton = new AwsSmsSender(singletonClient, originationIdentity || undefined);
   return singleton;
 }
 

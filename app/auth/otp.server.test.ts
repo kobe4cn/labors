@@ -1,13 +1,26 @@
 // getOtpService 的组装（#796）：短信出口统一来自 getServerSmsSender（#668），
-// 不再各建一个 ConsoleSmsSender；而且先取 sms 再取 Repository——生产缺
-// AWS 短信配置的错误必须第一个报出，不能被「未设置 DATABASE_URL」盖掉
-// （smoke 的缺配置服务不配库，也要能测到短信配置错误）。
-// ConsoleSmsSender 自身的日志契约在 app/sms/console-sms-sender.test.ts。
+// 不另建替身；而且先取 sms 再取 Repository——缺 AWS 短信配置的错误必须
+// 第一个报出，不能被「未设置 DATABASE_URL」盖掉（smoke 的缺配置服务不配库，
+// 也要能测到短信配置错误）。开发和生产是同一条规则（#1454）：缺配置时
+// 组装抛错、点名缺的变量，没有打印到日志的退路。
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ConsoleSmsSender } from "../sms/console-sms-sender";
 import { AwsSmsSender } from "../sms/aws-sms-sender";
-import { closeServerSmsSender, getServerSmsSender } from "../sms/sms-sender.server";
+import {
+  SMS_ENV_VARS,
+  SMS_REQUIRED_ENV_VARS,
+  closeServerSmsSender,
+  getServerSmsSender,
+} from "../sms/sms-sender.server";
+
+// 全不配时的报错全文（与 app/sms/sms-sender.server.ts 逐字对应，这里写死）。
+const ALL_MISSING_MESSAGE =
+  "AWS 短信配置缺：AWS_SMS_REGION, AWS_SMS_ACCESS_KEY_ID, AWS_SMS_SECRET_ACCESS_KEY。" +
+  "开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）";
+/** 只缺一个必填项时的报错全文。 */
+function missingMessage(variable: string): string {
+  return `AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
+}
 
 const state = vi.hoisted(() => ({
   repoFails: false,
@@ -42,12 +55,20 @@ vi.mock("../db/repository.server", async () => {
 });
 
 // 4 个变量都要 stub 成非 undefined：留 undefined 的话 getServerSmsSender
-// 会从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理）。
+// 会从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理；origination
+// 可选，空串就是「没配」）。
 function stubEmptySmsEnv(): void {
-  vi.stubEnv("AWS_SMS_REGION", "");
-  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "");
-  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "");
-  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+  for (const name of SMS_ENV_VARS) {
+    vi.stubEnv(name, "");
+  }
+}
+
+/** 3 个必填项给假值；origination 保持空串（可选，按没配处理）。 */
+function stubConfiguredSmsEnv(): void {
+  stubEmptySmsEnv();
+  vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
+  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
 }
 
 afterEach(async () => {
@@ -59,43 +80,8 @@ afterEach(async () => {
 });
 
 describe("getOtpService", () => {
-  it("开发环境未配短信：sms 是 getServerSmsSender 的开发回退（ConsoleSmsSender），发码打印到日志", async () => {
+  it("开发环境未配短信：组装抛错，点名 3 个必填变量（没有打印到日志的退路）", async () => {
     stubEmptySmsEnv();
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const sendSms = vi.spyOn(ConsoleSmsSender.prototype, "sendSms");
-    const { getOtpService } = await import("./otp.server");
-
-    const otp = getOtpService();
-    const requested = await otp.requestCode("+64211234567");
-
-    expect(requested.ok).toBe(true);
-    // 注入的短信出口就是开发回退的 ConsoleSmsSender（真实现会把验证码
-    // 打进日志，被 spy 记到），不是各建一个的新实例。
-    expect(sendSms).toHaveBeenCalledOnce();
-    expect(state.otpSms).toHaveLength(1);
-    expect(state.otpSms[0]).toBe(getServerSmsSender());
-  });
-
-  it("生产配齐 4 个 AWS_SMS_*：组装成功（AwsSmsSender 只构造，不发请求）", async () => {
-    stubEmptySmsEnv();
-    vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
-    vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
-    vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
-    vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "test-pool");
-    const { getOtpService } = await import("./otp.server");
-
-    expect(() => getOtpService()).not.toThrow();
-    // 注入的是 getServerSmsSender() 那个 AwsSmsSender 实例，不是另建的替身。
-    expect(state.otpSms).toHaveLength(1);
-    expect(state.otpSms[0]).toBeInstanceOf(AwsSmsSender);
-    expect(state.otpSms[0]).toBe(getServerSmsSender());
-  });
-
-  it("生产缺 AWS 短信配置：第一次组装就报缺配置的错误，不被 DATABASE_URL 盖掉", async () => {
-    stubEmptySmsEnv();
-    vi.stubEnv("NODE_ENV", "production");
-    state.repoFails = true;
     const { getOtpService } = await import("./otp.server");
 
     let caught: unknown;
@@ -106,15 +92,47 @@ describe("getOtpService", () => {
     }
 
     expect(caught).toBeInstanceOf(Error);
-    const message = (caught as Error).message;
-    for (const name of [
-      "AWS_SMS_REGION",
-      "AWS_SMS_ACCESS_KEY_ID",
-      "AWS_SMS_SECRET_ACCESS_KEY",
-      "AWS_SMS_ORIGINATION_IDENTITY",
-    ]) {
-      expect(message).toContain(name);
-    }
-    expect(message).not.toContain("DATABASE_URL");
+    expect((caught as Error).message).toBe(ALL_MISSING_MESSAGE);
+    // 没走到 createOtpService：没有注入任何短信出口，发码更无从谈起。
+    expect(state.otpSms).toHaveLength(0);
   });
+
+  it("生产配齐 3 个必填项（不配 origination）：组装成功（AwsSmsSender 只构造，不发请求）", async () => {
+    stubConfiguredSmsEnv();
+    vi.stubEnv("NODE_ENV", "production");
+    const { getOtpService } = await import("./otp.server");
+
+    expect(() => getOtpService()).not.toThrow();
+    // 注入的是 getServerSmsSender() 那个 AwsSmsSender 实例，不是另建的替身。
+    expect(state.otpSms).toHaveLength(1);
+    expect(state.otpSms[0]).toBeInstanceOf(AwsSmsSender);
+    expect(state.otpSms[0]).toBe(getServerSmsSender());
+  });
+
+  it.each(SMS_REQUIRED_ENV_VARS)(
+    "生产缺 %s：第一次组装就报缺配置的错误，只点名它，不被 DATABASE_URL 盖掉",
+    async (missing) => {
+      stubConfiguredSmsEnv();
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv(missing, "");
+      state.repoFails = true;
+      const { getOtpService } = await import("./otp.server");
+
+      let caught: unknown;
+      try {
+        getOtpService();
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      const message = (caught as Error).message;
+      // 整条逐字比较：「缺：」后面只有这一个变量（文案末尾会提到可选的
+      // AWS_SMS_ORIGINATION_IDENTITY，单查变量名查不出 missing 判断错）。
+      expect(message).toBe(missingMessage(missing));
+      expect(message).not.toContain("DATABASE_URL");
+      // 错误信息只列变量名，不带任何变量的值（凭据不进日志）。
+      expect(message).not.toContain("test-secret");
+    },
+  );
 });

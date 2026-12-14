@@ -3,7 +3,7 @@ import { DrizzleQueryError } from "drizzle-orm";
 
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
 import { handleError } from "./entry.server";
-import { SMS_ENV_VARS } from "./sms/sms-sender.server";
+import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./sms/sms-sender.server";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./worker/bank-account-crypto.server";
 
 // #257：框架捕获的服务端错误默认整只 console.error，DrizzleQueryError
@@ -85,15 +85,15 @@ describe("handleError", () => {
   });
 });
 
-// 生产环境加载 entry.server（服务启动）时的两道启动校验，都用 resetModules
-// + 动态 import 重放「进程启动加载 entry.server」这一步：外部服务配置的
-// 统一判定（#1352、#1380，在外）和短信配置校验（#901，在内）。
+// 生产环境加载 entry.server（服务启动）时的启动校验，用 resetModules + 动态
+// import 重放「进程启动加载 entry.server」这一步：外部服务配置的统一判定
+//（#1352、#1380；短信的 3 个必填项 #901 也并在里面，#1454）。
 
 // 已配变量的标记值：断言错误信息不回显任何变量的值（凭据不进日志）。
 const CONFIGURED_MARKER = "entry-test-configured";
 
-// 4 个变量都 stub 成非 undefined：留 undefined 时 getServerSmsSender 会
-// 去读宿主机 .env（"" 空串按「没配」处理），写法同
+// 4 个变量都 stub 成非 undefined：留 undefined 时会被 startupEnv 从宿主机
+// .env 补上（"" 空串按「没配」处理），写法同
 // app/sms/sms-sender.server.test.ts 的 stubEmptySmsEnv。
 function stubSmsEnv(missing: Record<string, string>): void {
   for (const name of SMS_ENV_VARS) {
@@ -213,39 +213,59 @@ describe("生产环境启动即校验银行账号加密密钥（#1380）", () =>
   );
 });
 
-// #901：生产环境加载 entry.server（服务启动）时就校验短信配置：4 个
-// AWS_SMS_* 缺任何一项，模块顶层直接抛错——react-router-serve 加载 build
-// 时进程以退出码 1 退出，不是等第一次 POST /login 组装时才 500。
-describe("生产环境启动即校验短信配置（#901）", () => {
-  it("缺一项：import 即 reject，错误含缺的变量名、不含已配变量的值", async () => {
+// #901、#1454：生产环境加载 entry.server（服务启动）时就校验短信配置——
+// 3 个必填的 AWS_SMS_* 缺任何一项，模块顶层直接抛错：react-router-serve 加载
+// build 时进程以退出码 1 退出，不是等第一次 POST /login 组装时才 500。校验
+// 并在外部服务配置的统一判定里，报错格式也是它的（整条逐字比较）。
+describe("生产环境启动即校验短信配置（#901，并入统一判定 #1454）", () => {
+  const REJECT_PREFIX = "外部服务配置校验不通过，拒绝启动：\n";
+  /** 短信必填项的报错行（与 app/config/external-services.ts 逐字对应，这里写死）。 */
+  function smsMissingRule(variable: string): string {
+    return `- AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
+  }
+
+  it.each(SMS_REQUIRED_ENV_VARS)(
+    "缺 %s：import 即 reject，错误只点名它、不含已配变量的值",
+    async (missing) => {
+      vi.resetModules();
+      vi.stubEnv("NODE_ENV", "production");
+      stubSmsEnv({ [missing]: "" });
+      // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：这里测的是短信
+      // 校验，先把支付替身开关置空（按没配算），不然会先被统一判定拦下。
+      vi.stubEnv("PAYMENT_GATEWAY", "");
+      // 同理给上生产必填的银行密钥（#1380）。
+      stubBankAccountKeys();
+
+      const message = messageOf(await importEntryServer());
+
+      // 整条逐字比较：「缺：」后面只有这一个变量（文案末尾会提到可选的
+      // AWS_SMS_ORIGINATION_IDENTITY，单查变量名查不出 missing 判断错）。
+      expect(message).toBe(`${REJECT_PREFIX}${smsMissingRule(missing)}`);
+      expect(message).not.toContain(CONFIGURED_MARKER);
+    },
+  );
+
+  it("全不配：import 即 reject，错误按固定顺序列出 3 个必填变量", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
-    stubSmsEnv({ AWS_SMS_SECRET_ACCESS_KEY: "" });
-    // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：这里测的是短信
-    // 校验，先把支付替身开关置空（按没配算），不然会先被统一判定拦下。
+    stubSmsEnv(Object.fromEntries(SMS_REQUIRED_ENV_VARS.map((name) => [name, ""])));
     vi.stubEnv("PAYMENT_GATEWAY", "");
-    // 同理给上生产必填的银行密钥（#1380）。
     stubBankAccountKeys();
 
     const message = messageOf(await importEntryServer());
-    // 「缺：」后面的列表只能是这一个变量（文案末尾会列出全部 4 个变量名，
-    // 单查变量名查不出 missing 判断错）。
-    expect(message).toContain("缺：AWS_SMS_SECRET_ACCESS_KEY。");
-    expect(message).not.toContain(CONFIGURED_MARKER);
+
+    expect(message).toBe(
+      REJECT_PREFIX + SMS_REQUIRED_ENV_VARS.map(smsMissingRule).join("\n"),
+    );
   });
 
-  it("全不配：import 即 reject，错误列出 4 个变量名", async () => {
+  it("3 个必填项都在、不配 origination：短信这一项不拦启动，import 成功", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
-    const allEmpty = Object.fromEntries(SMS_ENV_VARS.map((name) => [name, ""]));
-    stubSmsEnv(allEmpty);
+    stubSmsEnv({ AWS_SMS_ORIGINATION_IDENTITY: "" });
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
 
-    const message = messageOf(await importEntryServer());
-    expect(message).toContain(
-      "缺：AWS_SMS_REGION, AWS_SMS_ACCESS_KEY_ID, "
-        + "AWS_SMS_SECRET_ACCESS_KEY, AWS_SMS_ORIGINATION_IDENTITY。",
-    );
+    expect(await importEntryServer()).toBeUndefined();
   });
 });

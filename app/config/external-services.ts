@@ -25,13 +25,20 @@
 //   查询、片段、userinfo）拒绝启动；没配、空串放行（用 SDK 的官方地址）。
 //   判定和文案都来自 api-base-url.ts 的 parseApiBaseUrl——运行时建 Stripe
 //   网关读这个变量用的是同一个函数，启动放行的值运行时不会抛错。
+// - AWS 短信的 3 个必填项（#1454，#1302 的 D3）：AWS_SMS_REGION、
+//   AWS_SMS_ACCESS_KEY_ID、AWS_SMS_SECRET_ACCESS_KEY 开发和生产都必须配，
+//   缺任何一个都拒绝启动，没有只给开发的退路（dev 不再把验证码打印到
+//   日志）。AWS_SMS_ORIGINATION_IDENTITY 可选，不在这里查。报错里的
+//   「缺：<变量名>。」这一段 scripts/smoke-prod.ts 按它匹配，不要改格式。
 //
 // 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥。
 
 // 带 .ts 扩展名、引用只依赖 node 内置模块的密钥规则文件和地址校验文件：本
 // 文件被 vite.config.ts 引用，Vite 8 对配置文件里不带扩展名的相对导入会打
 // 兼容性警告（#1352）。不要改成从 bank-account-crypto.server 引用——它一路
-// import 仓库里不带扩展名的模块（env、ids……），警告会回来。
+// import 仓库里不带扩展名的模块（env、ids……），警告会回来。同理不能 import
+// app/sms/*：那会把 AWS SDK 拉进 vite 配置。短信的变量名单定义在这里，由
+// app/sms/sms-sender.server.ts import（方向只能是这样）。
 import { apiBaseUrlRequirement, parseApiBaseUrl } from "./api-base-url.ts";
 import { bankAccountKeysProblem } from "../worker/bank-account-encryption-keys.ts";
 
@@ -61,6 +68,27 @@ interface Rule {
 
 function isSet(value: string | undefined): boolean {
   return value !== undefined;
+}
+
+/**
+ * AWS 短信的 3 个必填变量（#1454）。开发和生产同一条规则，运行时组装
+ *（app/sms/sms-sender.server.ts 的 getServerSmsSender）从这里 import 名单：
+ * 启动判定和组装报的是同一组变量。
+ */
+export const SMS_REQUIRED_ENV_VARS = [
+  "AWS_SMS_REGION",
+  "AWS_SMS_ACCESS_KEY_ID",
+  "AWS_SMS_SECRET_ACCESS_KEY",
+] as const;
+
+/** 短信必填项的规则：没配就拒绝（入参已过 configured()，空串、只有空白都是 undefined）。 */
+function smsRequiredRule(variable: string, scope: Scope): Rule {
+  return {
+    scope,
+    variable,
+    violated: (value) => value === undefined,
+    message: `AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`,
+  };
 }
 
 /** 值以 prefix 开头即拒绝（没配不算）。 */
@@ -114,6 +142,10 @@ const RULES: readonly Rule[] = [
   },
   { scope: "production", ...STRIPE_API_BASE_RULE },
   { scope: "development", ...STRIPE_API_BASE_RULE },
+  ...SMS_REQUIRED_ENV_VARS.flatMap((variable) => [
+    smsRequiredRule(variable, "production"),
+    smsRequiredRule(variable, "development"),
+  ]),
 ];
 
 /** 空串和只有空白按「没配」算；其余去掉首尾空白后使用。 */
