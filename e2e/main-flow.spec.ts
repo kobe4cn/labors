@@ -5896,8 +5896,8 @@ test.describe.serial("主链路", () => {
   // 填户名和账号保存后，卡片只显示户名和掩码、账号输入框清空，整页
   //（含序列化进 <script> 的 loaderData / actionData）不含完整账号的
   // 数字段；位数不对时出现格式错误、掩码不变；换账号覆盖旧的；zh-CN
-  // 有对应文案。种子数据没有银行账户，主链路和单跑（-g 过滤）起点
-  // 一致。
+  // 有对应文案。起点可能是「未填写」（单跑），也
+  // 可能已有 Payout 用例存的账户（完整主链路，#1308），见下方断言。
   test("Worker 设置页：收款银行账户卡片保存后只回显掩码，完整账号不进页面（#1306）", async () => {
     const page = workerPage!;
     // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。
@@ -5917,8 +5917,15 @@ test.describe.serial("主链路", () => {
     const bankSave = form.getByRole("button", { name: "Save", exact: true });
     const mask = page.getByText("12-••••-•••••67-00", { exact: true });
 
-    // 种子没有银行账户：卡片显示「未填写」。
-    await expect(page.getByText("No bank account yet.")).toBeVisible();
+    // 起点：单跑（-g 过滤）时种子没有银行账户，卡片显示「未填写」；
+    // 跑完整主链路时，前面的 Payout 用例已经由 runE2ePayout 给 worker-1
+    // 存过一份账户（#1308，掩码 …01-000），卡片显示「已保存」。两种起点
+    // 都不含本用例要保存的掩码。
+    await expect(
+      page
+        .getByText("No bank account yet.")
+        .or(page.getByText("Currently saved", { exact: true })),
+    ).toBeVisible();
     await expect(mask).toHaveCount(0);
     await expect(accountNumber).toHaveValue("");
 
