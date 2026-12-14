@@ -1261,4 +1261,10 @@ describe(".env.example 的写法（验收标准 1）", () => {
     // 每次生成的是新的随机密钥
     expect(documented().generated).not.toBe(first.generated);
   });
+
+  it("注释写明生产没配、格式不对、等于开发回退密钥都拒绝启动，调度进程也一样（#1380）", () => {
+    const text = documented().comments;
+    expect(text).toContain("没配、格式不对、等于开发回退密钥都拒绝启动");
+    expect(text).toContain("调度进程");
+  });
 });
