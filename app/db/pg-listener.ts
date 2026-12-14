@@ -11,6 +11,9 @@ import { Client } from "pg";
  * - error / end 都挂监听（被服务端断开先出 error 再出 end，不挂 error
  *   就是未处理事件、整个进程直接退出，参考 #373 / #210），用标志去重，
  *   断开只排一次重连；断开的 Client 不能复用，重连 new 一个新的。
+ * - 断开（含只发 error 不发 end）或 LISTEN 失败时主动 end 旧连接再排
+ *   重连：不关的话旧连接可能还活着，重连后叠出两条监听，一条 NOTIFY
+ *   触发两次。
  * - 重连只用 setTimeout 退避（连接失败走同一个退避），不用 setInterval
  *   （PROJECT.md「安全与部署 → 推送连接」）。
  * - 重连成功、LISTEN 完成后补发一次 onNotify：断开期间漏掉的 NOTIFY
@@ -38,6 +41,27 @@ export interface PgListener {
   stop(): Promise<void>;
 }
 
+/** 监听器用到的那部分 pg Client（测试注入假 Client 用）。 */
+export interface ListenerClient {
+  connect(): Promise<unknown>;
+  query(sql: string): Promise<unknown>;
+  end(): Promise<void>;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  on(event: "end" | "notification", listener: () => void): unknown;
+}
+
+/** 退避定时器（测试注入，断言「没有挂起的重连」不靠真实等待）。 */
+export interface ListenerTimers {
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const defaultTimers: ListenerTimers = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: (handle) =>
+    clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 export function createPgListener(opts: {
   connectionString: string;
   /** LISTEN 的 channel 名（标识符加引号后下发，引号会被转义）。 */
@@ -46,14 +70,23 @@ export function createPgListener(opts: {
   log?: (line: string) => void;
   /** 断线（或连接失败）后的重连退避，毫秒，默认 5000。 */
   retryMs?: number;
+  /** 测试注入：造连接，默认 new pg.Client。 */
+  createClient?: (config: {
+    connectionString: string;
+    connectionTimeoutMillis: number;
+  }) => ListenerClient;
+  /** 测试注入：退避定时器，默认全局 setTimeout / clearTimeout。 */
+  timers?: ListenerTimers;
 }): PgListener {
   const log = opts.log ?? ((line: string) => console.error(line));
   const retryMs = opts.retryMs ?? DEFAULT_RETRY_MS;
+  const createClient = opts.createClient ?? ((config) => new Client(config));
+  const timers = opts.timers ?? defaultTimers;
   let stopped = false;
   let connectedOnce = false;
   /** 当前这条连接；断开或 stop 后清空。断开的 Client 不复用。 */
-  let client: Client | undefined;
-  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let client: ListenerClient | undefined;
+  let reconnectTimer: unknown;
 
   let readyResolve!: () => void;
   let readyReject!: (reason: unknown) => void;
@@ -64,7 +97,7 @@ export function createPgListener(opts: {
 
   function clearReconnectTimer(): void {
     if (reconnectTimer !== undefined) {
-      clearTimeout(reconnectTimer);
+      timers.clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
     }
   }
@@ -72,7 +105,7 @@ export function createPgListener(opts: {
   /** 断线（或连接失败）后排一次重连：error 与 end 都会来，只排一次。 */
   function scheduleReconnect(): void {
     if (stopped || reconnectTimer !== undefined) return;
-    reconnectTimer = setTimeout(() => {
+    reconnectTimer = timers.setTimeout(() => {
       reconnectTimer = undefined;
       void openConnection();
     }, retryMs);
@@ -104,19 +137,21 @@ export function createPgListener(opts: {
 
   async function openConnection(): Promise<void> {
     if (stopped) return;
-    const next = new Client({
+    const next = createClient({
       connectionString: opts.connectionString,
       connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
     });
     client = next;
     // 本次连接最多排一次重连：被 pg_terminate_backend 断开时先出 error
     // （57P01）再出 end，两个都到也不重复排。正常 stop() 也会走到 end，
-    // 靠 stopped 挡住。
+    // 靠 stopped 挡住。断开时主动 end 旧连接：只发 error 不发 end 的
+    // 情况下它可能还活着，不关就会和重连的新连接叠成两条监听。
     let reconnectScheduled = false;
     const markLost = (): void => {
       if (client === next) client = undefined;
       if (reconnectScheduled || stopped) return;
       reconnectScheduled = true;
+      next.end().catch(() => {});
       scheduleReconnect();
     };
     let listened = false;

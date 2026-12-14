@@ -88,6 +88,7 @@ import { loader as categoryLoader } from "../routes/operator.categories.$categor
 import { loader as categoryNewLoader } from "../routes/operator.categories.new";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 import { createPgListener } from "./pg-listener";
+import type { ListenerTimers } from "./pg-listener";
 import { allMaliciousStrings } from "../test/malicious-inputs";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
@@ -3428,9 +3429,7 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
         notifier: new FakeNotifier(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
-        dueRules: [
-          newJobPushRule({ repo, notifier: pushNotifier, clock }),
-        ],
+        dueRules: [newJobPushRule({ repo, notifier: pushNotifier, clock })],
       }),
     );
   }
@@ -3440,12 +3439,14 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
     onNotify: () => void;
     retryMs?: number;
     logs?: string[];
+    timers?: ListenerTimers;
   }) {
     return createPgListener({
       connectionString: withApplicationName(opts.app),
       channel: JOB_OPENED_CHANNEL,
       onNotify: opts.onNotify,
       retryMs: opts.retryMs,
+      timers: opts.timers,
       log: (line) => {
         opts.logs?.push(line);
         // 不让断线日志混进 Vitest 报告（disableConsoleIntercept）。
@@ -3455,11 +3456,20 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
 
   it("收到 NOTIFY 就调 onNotify，一条一次", async () => {
     const onNotify = vi.fn();
-    const listener = listen({ app: `pg-listener-dispatch-${process.pid}`, onNotify });
+    const listener = listen({
+      app: `pg-listener-dispatch-${process.pid}`,
+      onNotify,
+    });
     try {
       await listener.ready;
-      await admin.query("SELECT pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "job-1"]);
-      await admin.query("SELECT pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "job-2"]);
+      await admin.query("SELECT pg_notify($1, $2)", [
+        JOB_OPENED_CHANNEL,
+        "job-1",
+      ]);
+      await admin.query("SELECT pg_notify($1, $2)", [
+        JOB_OPENED_CHANNEL,
+        "job-2",
+      ]);
       await vi.waitFor(() => expect(onNotify).toHaveBeenCalledTimes(2));
     } finally {
       await listener.stop();
@@ -3493,7 +3503,24 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
   it("stop 之后连接关闭且不再重连，NOTIFY 不再分发", async () => {
     const onNotify = vi.fn();
     const app = `pg-listener-stop-${process.pid}`;
-    const listener = listen({ app, onNotify, retryMs: 20 });
+    // 记下挂起的重连定时器：「stop 后不再重连」直接断言没有挂起的定时器，
+    // 不靠真实等待一段时间再看有没有新连接。
+    const pending = new Set<unknown>();
+    const timers: ListenerTimers = {
+      setTimeout: (callback, ms) => {
+        const handle = setTimeout(() => {
+          pending.delete(handle);
+          callback();
+        }, ms);
+        pending.add(handle);
+        return handle;
+      },
+      clearTimeout: (handle) => {
+        pending.delete(handle);
+        clearTimeout(handle as ReturnType<typeof setTimeout>);
+      },
+    };
+    const listener = listen({ app, onNotify, retryMs: 20, timers });
     try {
       await listener.ready;
       await vi.waitFor(async () => {
@@ -3503,10 +3530,12 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
       await vi.waitFor(async () => {
         expect(await countListenerConnections(app)).toBe(0);
       });
-      await admin.query("SELECT pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "after-stop"]);
-      // 实现若错误地去重连，retryMs=20 的退避会在几百毫秒内露出新连接
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(await countListenerConnections(app)).toBe(0);
+      // 连接关掉（end 事件已到）之后没有挂起的重连
+      expect(pending.size).toBe(0);
+      await admin.query("SELECT pg_notify($1, $2)", [
+        JOB_OPENED_CHANNEL,
+        "after-stop",
+      ]);
       expect(onNotify).not.toHaveBeenCalled();
       // 幂等：再 stop 一次不抛错
       await listener.stop();
@@ -3527,7 +3556,10 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
       intervalMs: 0,
     });
     const onNotify = vi.fn(() => scheduler.trigger());
-    const listener = listen({ app: `pg-listener-ac1-${process.pid}`, onNotify });
+    const listener = listen({
+      app: `pg-listener-ac1-${process.pid}`,
+      onNotify,
+    });
     try {
       await listener.ready;
       // 预跑一轮：把 system_state 推进到当前时刻，之后时钟不动的轮次
@@ -3536,7 +3568,9 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
       await market.advanceToNow();
       // 先拨动时钟再发布：NOTIFY 触发的那轮会看到新时刻，执行推送规则
       clock.advance(60_000);
-      const job = await market.publishJob(publishInput(requester.id, "Move a fridge"));
+      const job = await market.publishJob(
+        publishInput(requester.id, "Move a fridge"),
+      );
       // 发布同步返回时收件箱为空：推送不在发布请求里执行（#649 的决定），
       // NOTIFY 触发的轮次还要多趟查库才可能推送，赶在 publishJob 返回前
       // 完成不了，这个断言是确定的。
@@ -3544,7 +3578,12 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
       await vi.waitFor(() => expect(pushNotifier.items).toHaveLength(1));
       expect(
         pushNotifier.items.map((n) => ({ userId: n.userId, event: n.event })),
-      ).toEqual([{ userId: worker.id, event: { kind: "newJobAvailable", jobId: job.id } }]);
+      ).toEqual([
+        {
+          userId: worker.id,
+          event: { kind: "newJobAvailable", jobId: job.id },
+        },
+      ]);
       // 只推一轮：trigger 再来一轮，Job 已标 newJobPushedAt，不重推
       clock.advance(60_000);
       scheduler.trigger();
@@ -3587,7 +3626,9 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
       expect(rows).toHaveLength(1);
       await admin.query("SELECT pg_terminate_backend($1)", [rows[0].pid]);
       // 断开期间发布：NOTIFY 丢了
-      const job1 = await market.publishJob(publishInput(requester.id, "Fridge move"));
+      const job1 = await market.publishJob(
+        publishInput(requester.id, "Fridge move"),
+      );
       // 重连成功（同一 application_name 的连接回来了），补跑推送 job1
       await vi.waitFor(async () => {
         expect(await countListenerConnections(app)).toBe(1);
@@ -3595,7 +3636,12 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
       await vi.waitFor(() => expect(pushNotifier.items).toHaveLength(1));
       expect(
         pushNotifier.items.map((n) => ({ userId: n.userId, event: n.event })),
-      ).toEqual([{ userId: worker.id, event: { kind: "newJobAvailable", jobId: job1.id } }]);
+      ).toEqual([
+        {
+          userId: worker.id,
+          event: { kind: "newJobAvailable", jobId: job1.id },
+        },
+      ]);
       // 断线有日志且不带连接串（脱敏约束）
       expect(logs.join("\n")).toContain("重连成功");
       for (const line of logs) {
@@ -3604,7 +3650,9 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
 
       // (b) 重连后再发布一张新 Job：NOTIFY → trigger → 推送照常工作
       clock.advance(60_000);
-      const job2 = await market.publishJob(publishInput(requester.id, "Second fridge"));
+      const job2 = await market.publishJob(
+        publishInput(requester.id, "Second fridge"),
+      );
       await vi.waitFor(() => expect(pushNotifier.items).toHaveLength(2));
       expect(pushNotifier.items[1]?.event).toMatchObject({
         kind: "newJobAvailable",
@@ -3613,7 +3661,8 @@ describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
       // 每个 Job 只推一轮：job1 只有一条
       expect(
         pushNotifier.items.filter(
-          (n) => n.event.kind === "newJobAvailable" && n.event.jobId === job1.id,
+          (n) =>
+            n.event.kind === "newJobAvailable" && n.event.jobId === job1.id,
         ),
       ).toHaveLength(1);
     } finally {

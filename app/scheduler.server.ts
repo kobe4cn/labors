@@ -12,6 +12,8 @@ import type { Pool } from "pg";
 import { createAdvanceScheduler } from "./advance-scheduler.server";
 import type { AdvanceScheduler } from "./advance-scheduler.server";
 import { formatErrorForLog } from "./db/db-error-log";
+import { JOB_OPENED_CHANNEL } from "./db/job-events";
+import type { PgListener } from "./db/pg-listener";
 
 /** 间隔未设置时的默认值：每分钟推进一轮。 */
 export const DEFAULT_ADVANCE_INTERVAL_MS = 60000;
@@ -176,4 +178,73 @@ export function createShutdown(opts: {
     await opts.close();
     opts.exit(0);
   };
+}
+
+/**
+ * 调度进程的启动接线（#1167）：连库检查（bootScheduler）→ 按 intervalMs
+ * 启动调度器（定时扫描兜底）→ LISTEN JOB_OPENED_CHANNEL，收到 NOTIFY
+ * 立即 trigger 一轮推进 → 等首次 LISTEN 完成（awaitListenerReady）→
+ * 生成优雅退出处理器，退出时先停 listener（独立 Client，不在 close 关的
+ * 池里）再停调度器。启动失败返回 { exitCode }，成功返回 { shutdown }
+ * 交给 CLI 注册信号。依赖全部注入：scheduler-cli.ts 只传真实的连接池、
+ * createPgListener 和 process.exit，接线有测试守着。
+ */
+export async function bootSchedulerWithListener(deps: {
+  intervalMs: number;
+  advance: () => Promise<void>;
+  check: () => Promise<boolean>;
+  close: () => Promise<void>;
+  createListener: (opts: {
+    channel: string;
+    onNotify: () => void;
+  }) => PgListener;
+  exit: (code: number) => void;
+  timeoutMs?: number;
+  startScheduler?: typeof startScheduler;
+  log?: (line: string) => void;
+}): Promise<
+  { exitCode: number } | { shutdown: (signal: string) => Promise<void> }
+> {
+  const log = deps.log ?? ((line: string) => console.error(line));
+  const start = deps.startScheduler ?? startScheduler;
+  let scheduler: AdvanceScheduler | undefined;
+  const bootExitCode = await bootScheduler({
+    check: deps.check,
+    close: deps.close,
+    start: () => {
+      scheduler = start({ advance: deps.advance, intervalMs: deps.intervalMs });
+    },
+  });
+  if (bootExitCode !== undefined) return { exitCode: bootExitCode };
+  // bootScheduler 返回 undefined 意味着 start 已执行；再判一次只为收窄类型。
+  if (scheduler === undefined) return { exitCode: 1 };
+  const runningScheduler = scheduler;
+  const listener = deps.createListener({
+    channel: JOB_OPENED_CHANNEL,
+    onNotify: () => runningScheduler.trigger(),
+  });
+  // 首次 LISTEN 失败：停 listener 的重连、停调度器的定时器、关池，退出码 1。
+  const listenExitCode = await awaitListenerReady({
+    ready: listener.ready,
+    stopListener: () => listener.stop(),
+    stopScheduler: () => runningScheduler.stop(),
+    close: deps.close,
+  });
+  if (listenExitCode !== undefined) return { exitCode: listenExitCode };
+  log(
+    `[scheduler] 已 LISTEN ${JOB_OPENED_CHANNEL}，新 Job 通知即时触发推进（定时扫描兜底）`,
+  );
+  const shutdown = createShutdown({
+    scheduler: {
+      stop: async () => {
+        await listener.stop();
+        await runningScheduler.stop();
+      },
+    },
+    close: deps.close,
+    timeoutMs: deps.timeoutMs ?? SHUTDOWN_TIMEOUT_MS,
+    exit: deps.exit,
+    log,
+  });
+  return { shutdown };
 }
