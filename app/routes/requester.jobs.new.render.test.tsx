@@ -22,6 +22,9 @@ import { formatDateTime } from "../i18n/datetime";
 const LOADER_DATA = {
   lang: "en" as Lang,
   paymentsAvailable: true,
+  // #1181：只在测试模式（dev，或生产 + 放行开关 + 测试密钥）显示「测试
+  // 支付」提示；生产 live 密钥为 false。
+  testPaymentMode: true,
   // #830：默认关闭（开发 / CI 不配 ADDRESSFINDER_*），开启的用例走
   // loaderOverrides。
   addressAutocomplete: false,
@@ -57,6 +60,9 @@ function renderNewJob(
   actionData?: unknown,
   // 覆盖 LOADER_DATA 的个别键（#736：Time Window 很近的用例改 defaults）。
   loaderOverrides?: Record<string, unknown>,
+  // #1181：默认 true（dev / 生产放行的测试密钥——显示「测试支付」提示），
+  // 生产 live 密钥的用例传 false。
+  testPaymentMode = true,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -74,6 +80,7 @@ function renderNewJob(
             ...LOADER_DATA,
             lang,
             paymentsAvailable,
+            testPaymentMode,
             ...loaderOverrides,
           },
         },
@@ -108,6 +115,19 @@ describe("/requester/jobs/new 渲染：支付入口（打回 3）", () => {
     expect(html).not.toContain("测试支付");
     expect(html).not.toContain("确认并付款");
     expect(html).toContain("在线支付尚未开放");
+  });
+
+  // #1181：收款可用但不是测试模式（生产 live 密钥）——提示不显示，
+  // 付款按钮照常（live 模式是真实扣款，不再叫「测试支付」）。
+  it("生产 + live 密钥（testPaymentMode: false）：表单页不显示「测试支付」提示，付款按钮照常", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      testPaymentMode: false,
+    });
+
+    expect(html).not.toContain("Test payment");
+    // 收款可用：不是「尚未开放」分支，付款入口还在。
+    expect(html).not.toContain("Online payments are not available yet");
+    expect(html).toContain("Confirm and pay");
   });
 });
 
@@ -452,6 +472,19 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
     expect(html).not.toContain("Test payment");
     expect(html).toContain("Online payments are not available yet");
     // 「返回修改价格」不受支付开关影响。
+    expect(html).toContain("Change price");
+  });
+
+  // #1181：生产 + live 密钥（收款可用、非测试模式）——确认步骤同样
+  // 不显示「测试支付」提示，发布按钮照常。
+  it("生产 + live 密钥（testPaymentMode: false）：确认步骤不显示「测试支付」提示，发布按钮照常", () => {
+    const html = renderNewJob(true, "en", { review }, {
+      testPaymentMode: false,
+    });
+
+    expect(html).not.toContain("Test payment");
+    expect(html).not.toContain("Online payments are not available yet");
+    expect(html).toContain("Post at this price");
     expect(html).toContain("Change price");
   });
 

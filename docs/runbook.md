@@ -133,3 +133,56 @@ npm run scheduler:health
     正常的，接入告警时把「部署后前几分钟」考虑进去。
   - 调度进程每轮全失败时 `last_advanced_at` 不更新（只在整轮成功后写），
     这条检查能发现「进程活着但每轮都报错」的状态，别只盯进程存活。
+
+## Stripe 收款配置（#1180）
+
+发布 Job 收款（创建 PaymentIntent）走 Stripe（ADR 0010）。生产环境
+三个变量都必须配、且必须用 live 密钥；任何一项不满足时收款开关关闭，
+Requester 发布 Job 得到 503（页面上是「在线支付尚未开放」），Job 不会
+创建。开发环境不配走 Fake 网关（发布即确认、不扣款），不受这些检查
+影响，`.env.example` 里的变量全空也能跑。
+
+- **必配变量**（`.env.example` 有注释模板，值去首尾空白后判空）：
+  - `STRIPE_SECRET_KEY`：必须 `sk_live_` 前缀。
+  - `STRIPE_PUBLISHABLE_KEY`：必须 `pk_live_` 前缀，且与 secret 同为
+    live（一 live 一 test 判模式不一致、开关关闭）。
+  - `STRIPE_WEBHOOK_SECRET`：必填——缺了回调推不动付款，Job 会卡在
+    pendingPayment，开关同样关闭（不发告警，只有发布 503）。
+  受限密钥 `rk_live_` 前缀目前不认（判成未知格式、开关关闭）；要支持
+  另开票。
+- **放行开关 `STRIPE_ALLOW_TEST_KEYS`**：只给预发布环境在生产配置上用
+  测试密钥临时联调时设置，只有字面 `true`（去首尾空白后）放行，
+  `1`、`TRUE` 都不放行。生产 live 环境不应设置；联调结束立即去掉。
+  开着的测试模式页面上会显示「测试支付」提示。
+- **发布 503 怎么排查**：先看日志有没有下面的 ops-alert 行——有就按
+  原因修；没有通常是缺密钥或缺回调密钥（没配全不发告警），直接核对
+  三个环境变量。判定逻辑在 `app/payments/stripe-config.ts`
+  （`evaluateStripeCollection`）。
+
+### 告警 `[ops-alert] stripe-collection-disabled`
+
+配置错误（不是没配全）的发布请求被拒时打一行，每次被拒恰好一行，
+内容只有变量名和原因，不含任何密钥值：
+
+```
+[ops-alert] stripe-collection-disabled var=STRIPE_SECRET_KEY reason=test-key
+```
+
+`reason=` 的取值与处理：
+
+- `test-key`：生产配了测试密钥且没放行。`var` 固定显示
+  `STRIPE_SECRET_KEY`，但走到这一步时两个密钥都是 test（模式不一致
+  会先报 `mode-mismatch`），所以 secret 和 publishable **都**换成 live；
+  只换 secret 下一次会变成 `mode-mismatch`。预发布联调则改为临时设置
+  `STRIPE_ALLOW_TEST_KEYS=true`。
+- `mode-mismatch`：secret 与 publishable 一 live 一 test（`var` 同样
+  固定显示 `STRIPE_SECRET_KEY`）。生产上把 test 的那个换成 live，两个
+  都用 live；不要把 live 的换成 test，否则接着会被 `test-key` 拒。
+- `unknown-key-format`：`var` 指向的密钥前缀既非 live 也非 test
+  （占位符、受限密钥 `rk_live_` 等）。换成正确前缀的密钥。
+
+处理步骤：按原因在配置源里换/补正确的密钥 → 重新部署或重启 Web 实例
+（开关判定是调用时读的，但网关是进程内单例、创建后不再换密钥，只改环境
+变量不重启会出现「判定已放行、网关仍用旧 secret」；不用等定时任务）→ 让 Requester 重新发布一次确认
+恢复。告警按行计数聚合：偶发一两行通常是单个请求，持续出现说明配置
+没修对。
