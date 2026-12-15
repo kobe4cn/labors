@@ -12,6 +12,14 @@ export default {
     "Read-only history of this assignment for the decision: evidence, Rework, variations, dispute and chat.",
   "operator.disputeEvidence.backToList": "Back to disputes",
   "operator.disputeEvidence.section.evidence": "Completion evidence",
+  "operator.disputeEvidence.section.location": "Location",
+  // Location rows (#1523): Check-in and completion coordinates with a link
+  // that opens Google Maps in a new tab (same wording as the Worker page's
+  // "Open in Maps"); "Location not provided" when no location was captured.
+  "operator.disputeEvidence.location.checkIn": "Check-in",
+  "operator.disputeEvidence.location.completion": "Completion",
+  "operator.disputeEvidence.location.openInMaps": "Open in Maps",
+  "operator.disputeEvidence.location.none": "Location not provided",
   "operator.disputeEvidence.section.ruling": "Ruling status",
   "operator.disputeEvidence.section.rework": "Rework",
   "operator.disputeEvidence.section.variations": "Variations",

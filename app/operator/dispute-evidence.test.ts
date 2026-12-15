@@ -170,6 +170,152 @@ describe("loadDisputeEvidence", () => {
     expect(titlesSpy).toHaveBeenCalledWith([assignment.jobId]);
   });
 
+  // #1523（#40 决定 2）：证据页下发 Check-in 与完工定位，但只有经纬度
+  //（精度、采集时间本页不用）；没有定位的行为 null。
+  it("Check-in 与完工定位：各只下发经纬度，不带精度与采集时间", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      checkInLocation: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 10,
+        capturedAt: new Date("2026-12-13T20:05:00Z"),
+      },
+      evidence: {
+        photoRefs: ["done-1"],
+        note: en("All done."),
+        submittedAt: new Date("2026-12-13T21:45:00Z"),
+        location: {
+          lat: -36.8501,
+          lng: 174.7644,
+          accuracyM: 25,
+          capturedAt: new Date("2026-12-13T21:40:00Z"),
+        },
+      },
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.checkInLocation).toEqual({ lat: -36.8485, lng: 174.7633 });
+    expect(result!.evidenceLocation).toEqual({ lat: -36.8501, lng: 174.7644 });
+  });
+
+  it("Check-in 与完工定位都没有：两个字段都是 null（页面显示「未提供定位」）", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      evidence: {
+        photoRefs: ["done-1"],
+        note: en("All done."),
+        submittedAt: new Date("2026-12-13T21:45:00Z"),
+      },
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.checkInLocation).toBeNull();
+    expect(result!.evidenceLocation).toBeNull();
+  });
+
+  it("只有 Check-in 定位（完工证据不带定位）：完工定位为 null", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      checkInLocation: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 10,
+        capturedAt: new Date("2026-12-13T20:05:00Z"),
+      },
+      evidence: {
+        photoRefs: ["done-1"],
+        note: en("All done."),
+        submittedAt: new Date("2026-12-13T21:45:00Z"),
+      },
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.checkInLocation).toEqual({ lat: -36.8485, lng: 174.7633 });
+    expect(result!.evidenceLocation).toBeNull();
+  });
+
+  it("只有完工定位（Check-in 没带定位）：Check-in 定位为 null", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      evidence: {
+        photoRefs: ["done-1"],
+        note: en("All done."),
+        submittedAt: new Date("2026-12-13T21:45:00Z"),
+        location: {
+          lat: -36.8501,
+          lng: 174.7644,
+          accuracyM: 25,
+          capturedAt: new Date("2026-12-13T21:40:00Z"),
+        },
+      },
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.checkInLocation).toBeNull();
+    expect(result!.evidenceLocation).toEqual({ lat: -36.8501, lng: 174.7644 });
+  });
+
+  // 落库前 normalizeGeoFix 已拒收非有限坐标，这里兜住脏数据：拼不出
+  // 合法坐标就当没有定位，页面不因为一条坏记录变成 500。
+  it("定位坐标不是有限数（NaN / Infinity，脏数据）：当作没有定位，下发 null", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      checkInLocation: {
+        lat: Number.NaN,
+        lng: 174.7633,
+        accuracyM: 10,
+        capturedAt: new Date("2026-12-13T20:05:00Z"),
+      },
+      evidence: {
+        photoRefs: ["done-1"],
+        note: en("All done."),
+        submittedAt: new Date("2026-12-13T21:45:00Z"),
+        location: {
+          lat: -36.8501,
+          lng: Number.POSITIVE_INFINITY,
+          accuracyM: 25,
+          capturedAt: new Date("2026-12-13T21:40:00Z"),
+        },
+      },
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result).toBeDefined();
+    expect(result!.checkInLocation).toBeNull();
+    expect(result!.evidenceLocation).toBeNull();
+  });
+
   it("Variation 全部列出：金额、状态、说明与提出时刻都带出", async () => {
     const assignment = await seedAssignment({
       status: "checkedIn",
