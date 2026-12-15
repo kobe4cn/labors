@@ -29,11 +29,18 @@ CI 和沙箱不需要 docker / MinIO。
 （`scripts/external-api-stub.ts`）。桩对没注册路由的请求一律 503，CI 和沙箱不连
 外网，带假凭据的请求不会真的发给 AddressFinder——所以 e2e 里输入地址没有候选
 （补全退回手动输入），手填照常发布。要成功响应的场景（#1158 的补全候选）用桩的
-`route(pathname, handler)` 另注册。桩只记录请求的 pathname（不记查询串和请求头，
-里面有 key、secret 和用户输入的地址），spec 经 `EXTERNAL_API_STUB_URL` 读桩的控制
-路由 `GET /__stub/requests` 来断言请求确实打到了桩：helper 是
-`e2e/support/external-api-stub.ts` 的 `stubRequests()`，整场 e2e 共用一个桩、记录
-跨用例累积，只断言某个用例前后的增量。
+`route(pathname, handler)` 另注册。桩只记录请求的方法、pathname 和请求体（不记查询串
+和请求头，里面有 key、secret 和用户输入的地址），spec 经 `EXTERNAL_API_STUB_URL` 读桩的
+控制路由来断言请求确实打到了桩：`GET /__stub/requests` 只有 pathname，helper 是
+`e2e/support/external-api-stub.ts` 的 `stubRequests()`；`GET /__stub/request-bodies` 带方法
+和请求体，退款用 `stubRefundRequests()`（筛出 `POST /v1/refunds`，取 `payment_intent`、
+`amount`、`metadata[ledgerEntryId]`）。整场 e2e 共用一个桩、记录跨用例累积，只断言某个
+用例前后的增量，或者先按本单的 PaymentIntent 过滤。
+
+Stripe 退款（#1573）：run.ts 用 `routeStripeRefunds(apiStub)` 给桩注册 `POST /v1/refunds`，
+按请求体回一笔成功退款。服务进程收款开关关着，不向 Stripe 发请求；退款由测试进程的
+`advanceRefunds()`（`e2e/support/db.ts`，Stripe 网关指向桩）推进到期规则时发出，场景在
+`e2e/refund-flow.spec.ts`。
 
 - Ctrl-C / SIGTERM 中断后同样清理（停服务、DROP 临时库、关 S3 桩和外部服务桩），清理
   完成才退出：SIGINT 退出码 130，SIGTERM 143。清理期间再收到一次信号会直接强退，

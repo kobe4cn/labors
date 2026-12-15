@@ -1,0 +1,229 @@
+// 退款链走通的浏览器验收（#1573，#1501 拆 1/3）：已付款的 Job 被 Requester
+// 在详情页取消 → 测试进程推进一次 → Stripe（run.ts 起的进程内外部服务桩）
+// 收到退款请求 → 详情页显示已退款，账本这张单抵平。
+//
+// 付款这一步用夹具 publishE2eJob 代替：e2e 用生产构建、收款开关关着
+//（Payment Element 要从 js.stripe.com 加载，沙箱不连外网），真实付款页的
+// 走查在人工验收票（#1501）。服务进程不向 Stripe 发任何请求——退款只在
+// 测试进程的 advanceRefunds() 里发出。
+import { expect, test, type Page } from "@playwright/test";
+
+import { netForJob } from "../app/core/job-refund";
+import type { LedgerEntry } from "../app/core/ledger";
+import { advanceRefunds, pool, repo } from "./support/db";
+import { publishE2eJob } from "./support/flow";
+import { stubRefundRequests } from "./support/external-api-stub";
+import { login } from "./support/login";
+
+const REQUESTER_PHONE = "+64210000001";
+
+/** 金额在界面上的文案（Money 组件：NZ$ 加两位小数）。 */
+function nzd(cents: number): string {
+  return `NZ$${(cents / 100).toFixed(2)}`;
+}
+
+/** 详情页 h1 里的状态徽章文案（Requester 视角）。 */
+function statusBadge(page: Page, status: string) {
+  return page.getByRole("heading", { level: 1 }).getByText(status, {
+    exact: true,
+  });
+}
+
+/**
+ * 桩上发给某个 PaymentIntent 的退款请求。推进规则扫的是整个 e2e 库，
+ * 前面用例取消、过期过的单的退款也在记录里——断言前先按本单过滤。
+ */
+async function refundRequestsFor(paymentIntent: string) {
+  return (await stubRefundRequests()).filter(
+    (refund) => refund.paymentIntent === paymentIntent,
+  );
+}
+
+/** gateway_refunds 里某张 Job 的行。 */
+async function gatewayRefundsFor(jobId: string) {
+  return (await repo.listGatewayRefunds()).filter(
+    (record) => record.jobId === jobId,
+  );
+}
+
+/**
+ * gateway_refunds 的行按分录 id 归位：值是 [金额, PaymentIntent id]。
+ * 断言用 Map 比对，不依赖库返回的顺序。
+ */
+function refundRecordsByEntry(
+  records: Awaited<ReturnType<typeof gatewayRefundsFor>>,
+) {
+  return new Map(
+    records.map((record) => [
+      record.ledgerEntryId,
+      [record.amount, record.paymentIntentId] as const,
+    ]),
+  );
+}
+
+/** 上次推进时间（system_state.lastAdvancedAt）的毫秒数；从没推进过是 null。 */
+async function lastAdvancedAt(): Promise<number | null> {
+  const state = await repo.getSystemState();
+  return state === undefined ? null : state.lastAdvancedAt.getTime();
+}
+
+/** 这张 Job 在账本里 memo 对应的那条退款分录（先断言恰好一条）。 */
+function refundEntryOf(
+  ledger: readonly LedgerEntry[],
+  jobId: string,
+  memo: string,
+): LedgerEntry {
+  const entries = ledger.filter(
+    (entry) => entry.jobId === jobId && entry.memo === memo,
+  );
+  expect(entries).toHaveLength(1);
+  const [entry] = entries;
+  if (entry === undefined) {
+    throw new Error(`账本里没有 memo 为 ${memo} 的分录`);
+  }
+  return entry;
+}
+
+test("取消后退款：详情页取消 → 推进一次 → Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee 两笔退款，详情页显示已退款；再推进不重复退款（#1573）", async ({
+  page,
+}) => {
+  const job = await publishE2eJob(
+    "requester-1",
+    "E2E refund after cancel job",
+  );
+  // 夹具发布即付款：job_payments 里有 PaymentIntent，退款原路退到它上面。
+  const payment = await repo.getJobPayment(job.id);
+  const paymentIntent = payment?.paymentIntentId;
+  if (payment === undefined || paymentIntent === undefined) {
+    throw new Error("publishE2eJob 之后 job_payments 里没有这张单的 PaymentIntent");
+  }
+
+  // 从导航进详情（不用 page.goto）：登录落在角色首页，点「My jobs」到
+  // 列表页，再点列表里这张单的标题链接。
+  await login(page, REQUESTER_PHONE, "/");
+  const nav = page.getByRole("navigation", {
+    name: "Requester main navigation",
+  });
+  const myJobs = nav.getByRole("link", { name: "My jobs" });
+  await myJobs.click();
+  await expect(page).toHaveURL(/\/requester\/jobs$/);
+  await expect(myJobs).toHaveAttribute("aria-current", "page");
+
+  const detailPath = `/requester/jobs/${job.id}`;
+  // 该行 = 标题链接指向这张 Job 的表格行（先断言恰好一行）。e2e 只跑
+  // Desktop Chrome，手机卡片的 md:hidden 链接不可见、getByRole 不命中。
+  const row = page
+    .getByRole("row")
+    .filter({ has: page.locator(`a[href="${detailPath}"]`) });
+  await expect(row).toHaveCount(1);
+  const titleLink = row.getByRole("link", { name: job.title });
+  await expect(titleLink).toHaveCount(1);
+  await titleLink.click();
+  await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
+  await expect(page.getByRole("heading", { name: job.title })).toBeVisible();
+
+  // 取消：按钮 → 确认框（标题「Cancel this job」）→ 确认按钮。等提交回合
+  // 完成（徽章、退款卡只在 loader 重读到 cancelled 后出现）再往下。
+  const cancelButton = page.getByRole("button", { name: "Cancel job" });
+  await expect(cancelButton).toHaveCount(1);
+  await cancelButton.click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("heading", { name: "Cancel this job" }),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel job" }).click();
+  const refundedHeading = page.getByRole("heading", {
+    name: "Refunded",
+    exact: true,
+  });
+  await expect(refundedHeading).toHaveCount(1);
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+
+  // 取消本身不碰 Stripe：服务进程收款开关关着，推进之前桩上这张单的
+  // PaymentIntent 一笔退款都没有（下面的 2 笔只能是推进发出去的）。
+  expect(await refundRequestsFor(paymentIntent)).toEqual([]);
+
+  // 推进一次：规则确实执行了（不是「时钟不动」分支直接返回）——上次
+  // 推进时间变了。
+  const advancedBefore = await lastAdvancedAt();
+  await advanceRefunds();
+  const advancedAfter = await lastAdvancedAt();
+  expect(advancedAfter).not.toBeNull();
+  expect(advancedAfter).not.toBe(advancedBefore);
+  if (advancedAfter === null) {
+    throw new Error(
+      `推进之后 system_state 里没有 lastAdvancedAt：before=${advancedBefore} after=${advancedAfter}`,
+    );
+  }
+
+  // 桩上这张单的 PaymentIntent 恰好收到 2 个退款请求（价格、Service Fee
+  // 各一笔），一一对应账本里的两条退款分录：金额相等，metadata 里带分录 id。
+  const refunds = await refundRequestsFor(paymentIntent);
+  expect(refunds).toHaveLength(2);
+  const ledger = await repo.listLedgerEntries();
+  const securedRefund = refundEntryOf(ledger, job.id, "Refund Secured Amount");
+  const feeRefund = refundEntryOf(ledger, job.id, "Refund Service Fee");
+  // 两条分录的金额就是发布时的 Job 价格与 Service Fee。
+  expect(securedRefund.amount).toBe(payment.price);
+  expect(feeRefund.amount).toBe(payment.fee);
+  const refundByEntry = new Map(
+    refunds.map((refund) => [refund.ledgerEntryId, refund]),
+  );
+  expect(refundByEntry.get(securedRefund.id)?.amount).toBe(securedRefund.amount);
+  expect(refundByEntry.get(feeRefund.id)?.amount).toBe(feeRefund.amount);
+  // gateway_refunds 落了这两笔（分录 id、金额、PaymentIntent 一一对应）。
+  const expectedRecords = new Map([
+    [securedRefund.id, [securedRefund.amount, paymentIntent] as const],
+    [feeRefund.id, [feeRefund.amount, paymentIntent] as const],
+  ]);
+  expect(refundRecordsByEntry(await gatewayRefundsFor(job.id))).toEqual(
+    expectedRecords,
+  );
+
+  // 重新加载详情页：徽章 Cancelled，「Refunded」卡片两行金额与退款请求
+  // 一致（Job 价格、Service Fee 分开两行，ADR 0004）。
+  await page.reload();
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+  const refundCard = refundedHeading.locator("..");
+  await expect(
+    refundCard.getByText("Job price", { exact: true }).locator(".."),
+  ).toContainText(nzd(securedRefund.amount));
+  await expect(
+    refundCard.getByText("Service Fee", { exact: true }).locator(".."),
+  ).toContainText(nzd(feeRefund.amount));
+  await expect(
+    page.getByRole("button", { name: "Cancel job" }),
+  ).toHaveCount(0);
+
+  // 再推进一次不重复退款。同一毫秒内 advanceToNow 直接返回（测不到去
+  // 重）：先等时钟越过上次推进时间，推进后再核对上次推进时间变大了。
+  await expect.poll(() => Date.now()).toBeGreaterThan(advancedAfter);
+  await advanceRefunds();
+  const advancedAgain = await lastAdvancedAt();
+  expect(advancedAgain).toBeGreaterThan(advancedAfter);
+  expect(await refundRequestsFor(paymentIntent)).toEqual(refunds);
+
+  const records = await gatewayRefundsFor(job.id);
+  expect(records).toHaveLength(2);
+  expect(refundRecordsByEntry(records)).toEqual(expectedRecords);
+  // reference 是桩给的退款 id（网关 refund() 返回的就是它）。
+  expect(
+    records.every((record) => /^re_e2e_\d+$/.test(record.reference)),
+  ).toBe(true);
+  // 两条分录第二轮不再派发：钱没有退第二次（上面桩上的请求数没变），
+  // 也没有被当成「超出可退余额」去写差额记录——gateway_refund_shortfalls
+  // 是等人工处理的终态，这里多出一行就是误告警。只看请求数的话，去掉
+  // 规则里按分录 id 的去重也发现不了（可退余额为 0 时规则不调网关）。
+  // 这张表没有读接口，照别的用例用 SQL 直查。
+  const shortfalls = await pool.query(
+    "select ledger_entry_id from gateway_refund_shortfalls where job_id = $1",
+    [job.id],
+  );
+  expect(shortfalls.rows).toEqual([]);
+
+  // 账本这张单抵平：SECURED 与 FEE 两个账户上该 Job 的净额都是 0。
+  expect(netForJob(job.id, await repo.listLedgerEntries())).toEqual({
+    securedNet: 0,
+    feeNet: 0,
+  });
+});
