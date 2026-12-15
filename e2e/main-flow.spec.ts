@@ -7264,6 +7264,9 @@ test.describe.serial("主链路", () => {
     ].entries()) {
       await expect(batchCells.nth(index)).toHaveText(text);
     }
+    // 账号在登记范围内的行（12-3456）不标「银行 / 支行号不在登记范围内」
+    // （#1605）：上面账号格恰好是账号本身，全页也没有这个标记。
+    await expect(page.getByTestId("branch-unregistered-badge")).toHaveCount(0);
     // 待转账的行有两个登记表单（#1441），各带自己的 hidden intent 与这一行
     // 的 lineId；「已转账」只收流水号、「转账失败」只收原因（已转账带原因
     // core 判 400）。登记步骤本身在 #1295 之后的 #1441 用例。
@@ -9102,7 +9105,11 @@ test.describe.serial("主链路", () => {
   //「全批已转账」（登记 1 行、跳过 0 行）。登记与账本分录同事务
   // （ADR 0015）：已转账记 PAYOUT_PENDING → PAIDOUT，Worker 收入页的
   // 已打款累计随之增加。
-  test("批次明细页：全批 / 逐行的转账失败不填原因被拒且行不变；逐行登记已转账 / 转账失败、全批登记已转账后行显示操作人、时间与流水号或原因；全部登记过后再全批是登记 0 行、跳过 N 行；Worker 收入页已打款累计增加（#1441、#1442）", async () => {
+  // #1605（票面 Browser check 的沉淀）搭在第三批上：建批前把这个 Worker
+  // 的账号直接写库改成银行 / 支行号不在登记范围内的历史账号——范围表之前
+  // 存的账号不自动改、不删，建批时照样抄进批次行快照，明细页在账号下面
+  // 标出提示（中英文），提醒打款前人工核对。
+  test("批次明细页：全批 / 逐行的转账失败不填原因被拒且行不变；逐行登记已转账 / 转账失败、全批登记已转账后行显示操作人、时间与流水号或原因；全部登记过后再全批是登记 0 行、跳过 N 行；Worker 收入页已打款累计增加；银行 / 支行号不在登记范围内的历史账号在账号格标出（#1441、#1442、#1605）", async () => {
     const page = operatorPage!;
     const batchPath = `/operator/payouts/${payoutBatchId}`;
     // 登记表单（<Form method="post">）POST 到本路由的 .data。
@@ -9361,6 +9368,16 @@ test.describe.serial("主链路", () => {
 
     // 第三批：转账失败把应付退回（PAYOUT_PENDING → PAYABLE），再 Run payout
     // 给同一个 Worker 建一批，用「全批已转账」带流水号登记。
+    // #1605：建批前把账号直接写库改成历史账号（银行 99 不在范围表里）。
+    // 仓库不校验账号，页面表单（#1606 起）会挡掉这种账号，所以不走页面。
+    await repo.saveWorkerBankAccount(
+      {
+        userId: financeConfirmedWorkerId,
+        accountName: "E2E Finance Worker",
+        accountNumber: "99-8888-7777777-000",
+      },
+      new Date(),
+    );
     await page.goto("/operator/payouts");
     await expect(runButton).toBeEnabled();
     const payoutsBeforeThird = await repo.listPayouts();
@@ -9381,8 +9398,14 @@ test.describe.serial("主链路", () => {
     const thirdLines = (await repo.listPayoutLines()).filter(
       (batchLine) => batchLine.payoutId === thirdCreated[0]!.id,
     );
+    // 批次行快照原样抄了写库的历史账号。
     expect(thirdLines).toMatchObject([
-      { workerId: financeConfirmedWorkerId, status: "pending", amount: 12_000 },
+      {
+        workerId: financeConfirmedWorkerId,
+        status: "pending",
+        amount: 12_000,
+        accountNumber: "99-8888-7777777-000",
+      },
     ]);
     const thirdLineId = thirdLines[0]!.id;
 
@@ -9392,6 +9415,24 @@ test.describe.serial("主链路", () => {
     await expect(thirdRow.getByRole("cell").nth(7)).toHaveText(
       "Pending transfer",
     );
+    // #1605：账号格是「账号 + 提示」——等宽字体的账号 span 里恰好是账号本身，
+    // 标记排在它后面另起一行，全页恰好一个，在这一格里面。
+    const thirdAccountCell = thirdRow.getByRole("cell").nth(2);
+    const branchBadge = page.getByTestId("branch-unregistered-badge");
+    await expect(branchBadge).toHaveCount(1);
+    await expect(
+      thirdAccountCell.getByTestId("branch-unregistered-badge"),
+    ).toHaveCount(1);
+    await expect(thirdAccountCell.locator("span.font-mono")).toHaveText(
+      "99-8888-7777777-000",
+    );
+    await expect(branchBadge).toHaveText(
+      "Bank / branch number not in the register — verify before paying",
+    );
+    // 打开页面只是读：仓库里的 Worker 账号行还在，没有被改掉。
+    expect(
+      await repo.getWorkerBankAccount(financeConfirmedWorkerId),
+    ).toMatchObject({ accountNumber: "99-8888-7777777-000" });
     await batchTransferForm
       .getByLabel("Bank reference (optional, written to every line)")
       .fill("TX-BATCH");
@@ -9441,6 +9482,11 @@ test.describe.serial("主链路", () => {
       /\d{4}/,
       "TX-BATCH",
     ]);
+    // #1605：历史账号的标记是中文；登记过转账结果后标记照样在。
+    await expect(branchBadge).toHaveCount(1);
+    await expect(branchBadge).toHaveText(
+      "银行 / 支行号不在登记范围内，打款前请人工核对",
+    );
     expect(await resultsOn(thirdLineId)).toHaveLength(1);
     await switchLang(page, "en", thirdBatchPath);
     await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("Transferred");

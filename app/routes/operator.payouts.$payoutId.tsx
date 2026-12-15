@@ -14,6 +14,10 @@
 //（app/operator/payout-batch.server）先过财务门禁（ADR 0006），headers 让
 // 页面与 .data 响应都不被缓存（同 photos.tsx）。
 // 明细页只显示建批时的户名快照，不显示 Worker 名（显示名另见 #1396）。
+// #1605 起账号格标出「银行 / 支行号不在登记范围内」：范围表（#1511）之前
+// 存的历史账号不自动改、不删，标记由 loader 按批次行的账号快照当场算出
+//（纯函数，不加查库），提醒打款前人工核对。只标在页面上，付款文件 CSV
+// 的格式不变。
 import {
   data,
   Form,
@@ -44,6 +48,7 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { singleString } from "../operator/category-form";
 import { loadFinancePayoutBatch } from "../operator/payout-batch.server";
+import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import {
   PAYOUT_CODE,
   PAYOUT_PARTICULARS,
@@ -56,7 +61,7 @@ import { Card, CardHeader, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { EmptyState } from "../ui/empty-state";
 import { Field, Input } from "../ui/field";
-import { Banknote } from "../ui/icons";
+import { AlertTriangle, Banknote } from "../ui/icons";
 import { PageHeader } from "../ui/page-header";
 
 /** 一行的转账结果登记（ADR 0015）：每行至多一条（payout_line_results 的
@@ -79,6 +84,9 @@ type PayoutBatchLineView = {
   accountName: string;
   /** 建批时的完整账号快照。 */
   accountNumber: string;
+  /** 账号快照的银行 / 支行号不在登记范围内（#1605）：页面上标出，提醒
+   *  打款前人工核对。按快照当场算，不改账号、不查库。 */
+  branchUnregistered: boolean;
   /** 带 NZ$ 前缀的展示串。 */
   amount: string;
   reference: string;
@@ -118,6 +126,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           lineNo: line.lineNo,
           accountName: line.accountName,
           accountNumber: line.accountNumber,
+          // 快照建批时抄的是 Worker 账户的规范化账号；形状不对或银行不在
+          // 范围表里都算不在登记范围内（isRegisteredNzBankBranch 不抛错）。
+          branchUnregistered: !isRegisteredNzBankBranch(line.accountNumber),
           amount: formatNzd(line.amount, lang),
           reference: payoutReference(payout.seq, line.lineNo),
           status: line.status,
@@ -658,12 +669,27 @@ export default function OperatorPayoutBatchPage() {
     },
     {
       key: "accountNumber",
-      // 账号逐位抄录或核对：等宽字体，避免 0 / O 一类误读。
+      // 账号逐位抄录或核对：等宽字体，避免 0 / O 一类误读。银行 / 支行号
+      // 不在登记范围内的行（#1605）在账号下面另起一行标出提示：不塞进
+      // 等宽字体的账号 span，账号本身保持一整串。
       header: t(lang, "operator.payoutBatch.column.accountNumber"),
       render: (line) => (
-        <span className="whitespace-nowrap font-mono font-medium tabular-nums">
-          {line.accountNumber}
-        </span>
+        <>
+          <span className="whitespace-nowrap font-mono font-medium tabular-nums">
+            {line.accountNumber}
+          </span>
+          {line.branchUnregistered ? (
+            <div className="mt-1.5">
+              <span
+                data-testid="branch-unregistered-badge"
+                className="bg-warning-soft text-warning inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[13px] font-semibold"
+              >
+                <AlertTriangle size={14} />
+                {t(lang, "operator.payoutBatch.line.branchUnregistered")}
+              </span>
+            </div>
+          ) : null}
+        </>
       ),
     },
     {

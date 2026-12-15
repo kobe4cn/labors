@@ -5,7 +5,9 @@
 // 必须排在 404 之前，否则非财务角色能凭 403 / 404 探测批次是否存在。
 // 放行后断言：明细页按行号列出建批时的户名、完整账号、金额、Reference
 // 与状态（建批后 Worker 改绑账户也不变）；CSV 的响应头与内容；旧批次
-//（没有批次行）的空态；不存在的批次与非法形状的 id 都是 404。
+//（没有批次行）的空态；不存在的批次与非法形状的 id 都是 404。#1605
+// 起 loader 按批次行的账号快照逐行算 branchUnregistered（银行 / 支行号
+// 不在登记范围内的历史账号），打开页面不改、不删这些账号。
 // 夹具（mock、共享 state、账号 / 批次数据）在 app/test/payout-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -358,6 +360,96 @@ describe("/operator/payouts/:payoutId 明细页：财务", () => {
       accountName: "Worker worker-1",
       accountNumber: "12-3456-0000001-000",
     });
+  });
+
+  it("历史账号的银行 / 支行号不在登记范围内（#1605）：这些行标出 branchUnregistered，范围内的行不标；打开明细页不改、不删 Worker 账号和批次行快照", async () => {
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    // 历史账号直接写库（仓库不校验账号，建批时原样抄进批次行快照）：
+    // worker-2 的银行 99 不在范围表里，worker-3 的银行 12 在表里但支行号
+    // 9999 不在它的任何区间内；worker-1 用夹具默认的 12-3456（范围内）。
+    await bankedWorker("worker-1", "+64210000012");
+    await state.repo!.createUser({
+      id: "worker-2",
+      phone: "+64210000013",
+      role: "worker",
+    });
+    await state.repo!.saveWorkerBankAccount(
+      {
+        userId: "worker-2",
+        accountName: "Li, Ming",
+        accountNumber: "99-8888-7777777-000",
+      },
+      PAYOUT_ROUTE_NOW,
+    );
+    await state.repo!.createUser({
+      id: "worker-3",
+      phone: "+64210000014",
+      role: "worker",
+    });
+    await state.repo!.saveWorkerBankAccount(
+      {
+        userId: "worker-3",
+        accountName: "Wang, Lei",
+        accountNumber: "12-9999-0000003-000",
+      },
+      PAYOUT_ROUTE_NOW,
+    );
+    const routes = await loadRoutes();
+    await acceptedJob(routes.getServerMarketplace(), "worker-1", 10_000);
+    await acceptedJob(routes.getServerMarketplace(), "worker-2", 5_500);
+    await acceptedJob(routes.getServerMarketplace(), "worker-3", 3_300);
+    await routes.getServerMarketplace().runPayout("operator-1");
+    const payout = (await state.repo!.listPayouts())[0];
+    if (payout === undefined) {
+      throw new Error("runPayout 没有建出批次");
+    }
+    // 仓库里的 Worker 账号与批次行快照（顺序不做保证，排序后比）。
+    const storedAccounts = async () =>
+      (await state.repo!.listWorkerBankAccounts())
+        .map((account) => [account.userId, account.accountNumber] as const)
+        .sort();
+    const batchAccounts = async () => {
+      const batch = await routes.getServerMarketplace().getPayoutBatch(payout.id);
+      if (batch === undefined) {
+        throw new Error("刚建的批次读不回来");
+      }
+      return batch.lines
+        .map((line) => [line.lineNo, line.accountNumber] as const)
+        .sort();
+    };
+    const accountsBefore = await storedAccounts();
+    const batchBefore = await batchAccounts();
+    expect(accountsBefore).toEqual([
+      ["worker-1", "12-3456-0000001-000"],
+      ["worker-2", "99-8888-7777777-000"],
+      ["worker-3", "12-9999-0000003-000"],
+    ]);
+    expect(batchBefore).toEqual([
+      [1, "12-3456-0000001-000"],
+      [2, "99-8888-7777777-000"],
+      [3, "12-9999-0000003-000"],
+    ]);
+
+    const data = await routes.batchPage.loader(pageArgs(payout.id, cookie));
+
+    expect(data.lines).toHaveLength(3);
+    expect(
+      data.lines
+        .map((line) => [line.accountNumber, line.branchUnregistered] as const)
+        .sort(),
+    ).toEqual([
+      ["12-3456-0000001-000", false],
+      ["12-9999-0000003-000", true],
+      ["99-8888-7777777-000", true],
+    ]);
+    // 打开页面只是读：仓库里的 Worker 账号行、批次行快照都原样保留
+    //（不自动改掉、不删）。
+    expect(await storedAccounts()).toEqual(accountsBefore);
+    expect(await batchAccounts()).toEqual(batchBefore);
   });
 
   it("旧批次（只有 jsonb lines、没有批次行）：lines 为空", async () => {
