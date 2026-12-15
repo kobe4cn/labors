@@ -12,6 +12,7 @@ import {
   GuaranteeAmountError,
   WarrantyClaimAlreadyOpenError,
 } from "./warranty-claim";
+import { allMaliciousStrings, nonStrings } from "../test/malicious-inputs";
 
 /**
  * WarrantyClaimStore 契约用例：同一套用例分别跑 InMemoryWarrantyClaimStore
@@ -1469,7 +1470,7 @@ export function warrantyClaimStoreContract(
 
     // ---- Recovery 事件（#1046）----
 
-    /** 造一张已 refused 的 Claim（#1046 用例的公共起点，写法同上文用例）。 */
+    /** 造一张已 refused 的 Claim（#1046、#1568 用例的公共起点，写法同上文用例）。 */
     async function refusedClaimForEvents(assignmentId: string) {
       const saved = await store.insert(newClaim(assignmentId));
       await store.transition(saved.id, ["open"], {
@@ -1668,5 +1669,135 @@ export function warrantyClaimStoreContract(
       expect(await store.recoveryEventsForWorker("../x")).toEqual([]);
       expect(await store.recoveryEventsForWorker("x".repeat(500))).toEqual([]);
     });
+
+    // ---- 按 Assignment / 按 Worker 一次查出（#1568，#1486 拆 1/3）----
+    // 给 Worker 的 Assignment 详情页（#1569）和列表徽章（#1570）用：两个
+    // 方法都返回副本，列表顺序是写入顺序（PG 的 seq）。
+
+    it("listByAssignment（#1568 验收标准 1）：只返回这个 Assignment 的全部 Claim，含已结束的，按写入顺序", async () => {
+      // assignment-1 的三张：前两张已结束，第三张未结
+      const first = await refusedClaimForEvents("assignment-1");
+      const second = await refusedClaimForEvents("assignment-1");
+      const open = await store.insert(newClaim("assignment-1"));
+      // 别的 Assignment 的（含别的 Worker 的）不混入
+      const other = await store.insert(newClaim("assignment-2"));
+      const otherWorkersClaim = await store.insert({
+        ...newClaim("assignment-3"),
+        workerId: "worker-x",
+      });
+      // 最早的那张最后再动一次（refused → guaranteed，写法同
+      // seedGuaranteedClaim）：PG 上这次 UPDATE 把它的行挪到表尾，
+      // 不按 seq 排序时它会跑到最后
+      await store.transition(first.id, ["refused", "timedOut"], {
+        status: "guaranteed",
+      });
+
+      const listed = await store.listByAssignment("assignment-1");
+      expect(listed.map((claim) => claim.id)).toEqual([
+        first.id,
+        second.id,
+        open.id,
+      ]);
+      // 已结束的在列，状态与时间戳原样带回
+      expect(listed.map((claim) => claim.status)).toEqual([
+        "guaranteed",
+        "refused",
+        "open",
+      ]);
+      expect(listed[1]?.respondedAt).toEqual(RAISED_AT);
+      expect(listed[2]?.respondedAt).toBeUndefined();
+
+      expect(
+        (await store.listByAssignment("assignment-2")).map((claim) => claim.id),
+      ).toEqual([other.id]);
+      expect(
+        (await store.listByAssignment("assignment-3")).map((claim) => claim.id),
+      ).toEqual([otherWorkersClaim.id]);
+
+      // 返回的是副本：调用方改返回值（含就地改 Date）不污染存储。
+      // 期望值在改动之前先取好，改完再查一遍比对
+      const before = await Promise.all(
+        [first.id, second.id, open.id].map((id) => store.get(id)),
+      );
+      const returned = await store.listByAssignment("assignment-1");
+      returned[0].status = "open";
+      returned[0].description.text = "changed";
+      returned[0].raisedAt.setTime(0);
+      expect(await store.listByAssignment("assignment-1")).toEqual(before);
+    });
+
+    it("listByWorker（#1568 验收标准 1）：只返回这个 Worker 的全部 Claim，含已结束的，不含别的 Worker 的，按写入顺序", async () => {
+      const first = await store.insert(newClaim("assignment-1"));
+      // 夹一条别的 Worker 的：newClaim 的 workerId 固定 worker-1，覆盖成 worker-x
+      const other = await store.insert({
+        ...newClaim("assignment-2"),
+        workerId: "worker-x",
+      });
+      const second = await store.insert(newClaim("assignment-3"));
+      // 第二张写入之后才把第一张改成 refused：PG 上这次 UPDATE 把第一张
+      // 的行挪到表尾，不按 seq 排序时两张的顺序会反过来
+      await store.transition(first.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+
+      const mine = await store.listByWorker("worker-1");
+      expect(mine.map((claim) => claim.id)).toEqual([first.id, second.id]);
+      expect(mine.map((claim) => claim.status)).toEqual(["refused", "open"]);
+      expect(mine[0]?.respondedAt).toEqual(RAISED_AT);
+
+      expect(
+        (await store.listByWorker("worker-x")).map((claim) => claim.id),
+      ).toEqual([other.id]);
+
+      // 返回的是副本：调用方改返回值（含就地改 Date）不污染存储。
+      // 期望值在改动之前先取好，改完再查一遍比对
+      const before = await Promise.all(
+        [first.id, second.id].map((id) => store.get(id)),
+      );
+      const returned = await store.listByWorker("worker-1");
+      returned[0].status = "open";
+      returned[0].description.text = "changed";
+      returned[0].raisedAt.setTime(0);
+      expect(await store.listByWorker("worker-1")).toEqual(before);
+    });
+
+    it("listByAssignment / listByWorker（#1568 验收标准 2）：id 形状合法但没有对应的 Claim 时返回 []，不抛错", async () => {
+      // 先落数据，证明空数组不是「没数据」
+      await store.insert(newClaim("assignment-1"));
+      expect(await store.listByAssignment("assignment-1")).toHaveLength(1);
+      expect(await store.listByWorker("worker-1")).toHaveLength(1);
+
+      // 别的 Assignment、没有 Claim 的 Worker、不存在的 UUID
+      expect(await store.listByAssignment("assignment-4")).toEqual([]);
+      expect(await store.listByWorker("worker-nobody")).toEqual([]);
+      expect(
+        await store.listByAssignment("00000000-0000-4000-8000-000000000000"),
+      ).toEqual([]);
+      expect(
+        await store.listByWorker("00000000-0000-4000-8000-000000000000"),
+      ).toEqual([]);
+    });
+
+    // 非法形状的 id：用共用的恶意输入用例集，PG 上含 NUL 的串会冒成
+    // invalid byte sequence 的 500——查库前就返回空数组才挡得住。
+    it.each(allMaliciousStrings)(
+      "listByAssignment / listByWorker：非法形状的 id（$label）返回 []，不抛错（#1568 验收标准 2）",
+      async ({ value }) => {
+        await store.insert(newClaim("assignment-1"));
+        await expect(store.listByAssignment(value)).resolves.toEqual([]);
+        await expect(store.listByWorker(value)).resolves.toEqual([]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "listByAssignment / listByWorker：id 不是字符串（$label）返回 []，不抛错（#1568 验收标准 2）",
+      async ({ value }) => {
+        await store.insert(newClaim("assignment-1"));
+        const id = value as unknown as string;
+        await expect(store.listByAssignment(id)).resolves.toEqual([]);
+        await expect(store.listByWorker(id)).resolves.toEqual([]);
+      },
+    );
   });
 }
