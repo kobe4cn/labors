@@ -686,8 +686,6 @@ function rejectConflictData() {
   return data({ conflict: true, intent: "reject" as const }, { status: 409 });
 }
 
-/** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
- * 结束的 Claim。 */
 /** 质保区块下发的一张 Claim（#1543）：只带格式化好的串、状态和 id
  *  （id 只给列表项当 React key；没有译文时不放 translatedDescriptionText）。 */
 type WarrantyClaimView = {
@@ -698,6 +696,8 @@ type WarrantyClaimView = {
   status: WarrantyClaimStatus;
 };
 
+/** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
+ * 结束的 Claim。 */
 type WarrantyClaimConflictReason =
   | "notAccepted"
   | "periodEnded"
