@@ -10,6 +10,11 @@
 // spawnServer 里的 ADDRESSFINDER_* 换回显式置空（补全关闭）或漏起外部服务
 // 桩，冒烟照样全绿——而服务进程会带着没校验过的上游地址、或回落去读本地
 // .env 里的真 Key。
+//
+// 翻译接线（#1359，#1302 的 E2）同理：冒烟不断言桩收到的翻译请求（可能一条
+// 都收不到），把 spawnServer 里的 GOOGLE_TRANSLATE_* 换回显式置空（翻译
+// 关闭，#1551 的旧写法）或删掉，冒烟照样全绿——删掉后服务进程会回落去读
+// 本地 .env 里的真 Key、真调 Google 翻译。
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
@@ -76,8 +81,23 @@ describe("smoke:prod 的地址补全接线", () => {
   });
 });
 
-describe("smoke:prod 不让服务进程读到宿主机 .env 里的翻译 Key（#1551）", () => {
-  it("GOOGLE_TRANSLATE_API_KEY 显式置空：translator.server 只在 undefined 时读 .env", () => {
-    expect(spawnServerBody()).toContain('GOOGLE_TRANSLATE_API_KEY: ""');
+describe("smoke:prod 的翻译接线（#1359，#1302 的 E2）", () => {
+  it("起的服务进程的 env 带指向进程内外部服务桩的 GOOGLE_TRANSLATE_*（#1551：不回落去读本地 .env 的真 Key）", () => {
+    expect(spawnServerBody()).toContain("...googleTranslateEnv(apiStub())");
+  });
+
+  it("GOOGLE_TRANSLATE_* 排在 ...envOverrides 之前：个别服务仍能显式改写变量", () => {
+    const body = spawnServerBody();
+    const translate = body.indexOf("...googleTranslateEnv(apiStub())");
+    const overrides = body.indexOf("...envOverrides");
+    expect(translate).toBeGreaterThan(-1);
+    expect(overrides).toBeGreaterThan(translate);
+  });
+
+  it("不再显式置空 GOOGLE_TRANSLATE_API_KEY，也不在别处另写 GOOGLE_TRANSLATE_*：置空会把翻译关掉", () => {
+    expect(source).not.toMatch(/GOOGLE_TRANSLATE_API_(KEY|BASE)\s*:/);
+    expect(source.match(/\.\.\.googleTranslateEnv\(apiStub\(\)\)/g)).toHaveLength(
+      1,
+    );
   });
 });

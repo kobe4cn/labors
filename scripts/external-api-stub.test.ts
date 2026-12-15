@@ -2,7 +2,8 @@
 // 走 fetch 断言它的 HTTP 契约；另有一组让真实的接线（getServerAddressLookup）
 // 和真实的 AddressFinder 适配器打到桩上，证明 e2e / smoke:prod 配上
 // addressFinderEnv(stub) 之后「补全开启、上游一律失败」——这正是 e2e 里
-// 「候选为 0、手填地址照常往下走」的前提。
+// 「候选为 0、手填地址照常往下走」的前提。翻译（#1359）同理：
+// googleTranslateEnv(stub) 配上后翻译开启、请求打到桩并失败（只显示原文）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -12,9 +13,15 @@ import {
   unavailableAddressLookup,
 } from "../app/address/address-lookup.server";
 import { parseApiBaseUrl } from "../app/config/api-base-url";
+import { TranslateError } from "../app/translate/google-translator";
+import {
+  closeServerTranslator,
+  getServerTranslator,
+} from "../app/translate/translator.server";
 import {
   addressFinderEnv,
   type ExternalApiRouteHandler,
+  googleTranslateEnv,
   startExternalApiStub,
   type ExternalApiStub,
   routeStripeRefunds,
@@ -29,6 +36,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.unstubAllEnvs();
   closeServerAddressLookup();
+  closeServerTranslator();
   await stub.close();
 });
 
@@ -305,5 +313,39 @@ describe("addressFinderEnv", () => {
       "/api/nz/address/autocomplete",
       "/api/nz/address/metadata",
     ]);
+  });
+});
+
+describe("googleTranslateEnv", () => {
+  it("两个值都不是空串（生产组装把空串 Key 当成「没配」），上游地址就是桩", () => {
+    const env = googleTranslateEnv(stub);
+    expect(env.GOOGLE_TRANSLATE_API_KEY.length).toBeGreaterThan(0);
+    expect(env.GOOGLE_TRANSLATE_API_BASE).toBe(stub.baseUrl);
+    // 接线处原样过 parseApiBaseUrl（先 trim）：桩地址必须被它放行。
+    expect(
+      parseApiBaseUrl(
+        "GOOGLE_TRANSLATE_API_BASE",
+        env.GOOGLE_TRANSLATE_API_BASE.trim(),
+      )?.origin,
+    ).toBe(stub.baseUrl);
+  });
+
+  it("配上这组变量后翻译开启：真实适配器打到桩的 /language/translate/v2，桩回 503、翻译失败", async () => {
+    const env = googleTranslateEnv(stub);
+    for (const [name, value] of Object.entries(env)) {
+      vi.stubEnv(name, value);
+    }
+    const translator = getServerTranslator();
+    if (translator === null) {
+      throw new Error("配上假 Key 后翻译不应是 null（关闭）");
+    }
+    // 桩对没注册路由的请求一律 503：适配器抛只带状态码的 TranslateError，
+    // 页面据此只显示原文（createContentTranslator 兜住）。
+    await expect(translator.translate("Hello", "zh-CN")).rejects.toMatchObject({
+      name: "TranslateError",
+      status: 503,
+    });
+    // 桩收到了翻译请求：记录里只有 pathname，没有请求头里的 Key。
+    expect(stub.requests).toEqual(["/language/translate/v2"]);
   });
 });

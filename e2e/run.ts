@@ -29,6 +29,11 @@
 // 的请求全部打到桩（一律 503），不连外网、也不会读到本地 .env 里的真
 // Key。桩地址经 EXTERNAL_API_STUB_URL 传给测试进程，spec 通过桩的控制
 // 路由读请求记录。
+//
+// 翻译（#1359，#1302 的 E2）也指向同一个桩：服务进程的 GOOGLE_TRANSLATE_*
+// 显式给假 Key 和指向桩的上游地址，翻译在 e2e 里是开启的，请求打到桩
+//（一律 503）后显示原文——各页面「只显示原文」的结论和凭据没配时一样，
+// 不会读到本地 .env 里的真 Key。spec 同样读桩的请求记录来断言没出外网。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer, request as httpRequest } from "node:http";
@@ -46,6 +51,7 @@ import { createSignalHandler, once } from "../scripts/e2e-cleanup";
 import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
 import {
   addressFinderEnv,
+  googleTranslateEnv,
   routeStripeRefunds,
   startExternalApiStub,
   type ExternalApiStub,
@@ -469,6 +475,13 @@ async function main(): Promise<number> {
       // 依赖外部网络」）。凭据是假的，请求全部打到桩（一律 503），补全返回
       // unavailable：候选为 0，手填地址照常往下走。
       ...addressFinderEnv(apiStub),
+      // 翻译同理（#1359，#1302 的 E2）：两个变量都显式给值——translator.server
+      // 在 Key 为 undefined 时读本地 .env，配了真 Key 时测试会真调 Google
+      // 翻译（同样违反 #441），Job 标题被译掉，断言英文原文的用例就挂。
+      // Key 是假的，请求全部打到桩（一律 503）：每次翻译失败服务端日志多
+      // 一条「内容翻译失败，显示原文」的 warn，属预期；失败不写缓存，所以
+      // 不对桩收到的翻译请求数做精确断言。
+      ...googleTranslateEnv(apiStub),
       // STRIPE_* 同理显式给值（#1319 验收、#1452）：readStripeEnv 缺键时也读
       // 本地 .env，配了真密钥时管理员 intent=start 会真去 Stripe 建
       // Customer / SetupIntent。三个必填项启动判定要求配（#1452），给测试
@@ -485,11 +498,6 @@ async function main(): Promise<number> {
       // 服务，设了任何非空值都拒绝启动。置空后不受跑 e2e 的 shell 里有没有
       // 导出它的影响。
       PAYMENT_GATEWAY: "",
-      // 翻译显式置空（#1551）：translator.server 在变量为 undefined 时读本地
-      // .env，配了真 Key 时 e2e 服务会真调 Google 翻译，Job 标题被译掉，断言
-      // 英文原文的用例就挂（也违反 #441）。空串 = 没配，翻译服务为 null，
-      // 各页面只显示原文。
-      GOOGLE_TRANSLATE_API_KEY: "",
       // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
       // 密钥都拒绝启动。显式给一把合法的测试密钥，跑 e2e 的 shell 里导出的
       // 值混不进来。

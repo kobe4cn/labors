@@ -57,6 +57,8 @@
 // （scripts/external-api-stub.ts），起的服务进程 ADDRESSFINDER_* 显式给
 // 假凭据、ADDRESSFINDER_API_BASE 指向它——补全是开启的，带假凭据的请求
 // 全部打到桩（一律 503），不连外网，也不会读到本地 .env 里的真 Key。
+// 翻译（#1359）同理：GOOGLE_TRANSLATE_* 给假 Key、GOOGLE_TRANSLATE_API_BASE
+// 指向同一个桩，请求打到桩（一律 503）后显示原文。
 // 结束时无论成败都关掉服务和两个桩；失败时打印每条断言和服务端日志。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomInt } from "node:crypto";
@@ -87,6 +89,7 @@ import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "../app/worker/bank-account-crypto.server";
 import {
   addressFinderEnv,
+  googleTranslateEnv,
   startExternalApiStub,
   type ExternalApiStub,
 } from "./external-api-stub";
@@ -293,6 +296,11 @@ class ProdServer {
           // fake、不依赖外部网络」）。凭据是假的，请求全部打到桩（一律 503）。
           // 冒烟没有用例打地址查询，不对桩收到的请求数断言。
           ...addressFinderEnv(apiStub()),
+          // 翻译同理（#1359，#1302 的 E2）：GOOGLE_TRANSLATE_* 两个变量都显式给
+          // 假 Key 和指向桩的上游地址——translator.server 在 Key 为 undefined 时
+          // 读本地 .env，配了真 Key 时服务会真调 Google 翻译（违反 #441）。
+          // 冒烟不断言桩收到的翻译请求（可能一条都收不到）。
+          ...googleTranslateEnv(apiStub()),
           // Stripe 密钥配假值（#1010、#1179 验收）：不能留 undefined——
           // marketplace.server 的 readStripeEnv 在缺键时会读本地 .env；
           // 配了假值（sk_test_/pk_test_ 测试密钥）生产发布要能走收款分支，
@@ -309,10 +317,6 @@ class ProdServer {
           // 支付替身开关，生产设了任何非空值都拒绝启动。置空后冒烟结果不受
           // 开发者 shell 里有没有导出它的影响；[6/10] 用 envOverrides 显式设。
           PAYMENT_GATEWAY: "",
-          // 翻译显式置空（#1551）：translator.server 在变量为 undefined 时读
-          // 本地 .env，配了真 Key 时服务会真调 Google 翻译（违反 #441）。空串
-          // = 没配，翻译服务为 null。
-          GOOGLE_TRANSLATE_API_KEY: "",
           // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
           // 密钥都拒绝启动。显式给一把合法的测试密钥，宿主机 shell 里导出的
           // 值混不进来。

@@ -88,6 +88,22 @@ export function addressFinderEnv(stub: ExternalApiStub): {
 }
 
 /**
+ * 假的 Google 翻译 Key 和指向桩的上游地址（#1359，#1302 的 E2）：Key 不能
+ * 是空串——生产组装把空串当成「没配」，翻译就关了。桩没给翻译注册路由，
+ * 请求一律 503：页面照常只显示原文，和凭据没配时一样。值是固定的假
+ * 字符串，不校验。
+ */
+export function googleTranslateEnv(stub: ExternalApiStub): {
+  GOOGLE_TRANSLATE_API_KEY: string;
+  GOOGLE_TRANSLATE_API_BASE: string;
+} {
+  return {
+    GOOGLE_TRANSLATE_API_KEY: "google-translate-stub-key",
+    GOOGLE_TRANSLATE_API_BASE: stub.baseUrl,
+  };
+}
+
+/**
  * 让桩应答 Stripe 的退款接口（#1573）：之后 POST /v1/refunds 回一笔 Stripe
  * 形状的成功退款——amount、payment_intent 取自请求体，id 是每个桩自增的
  * re_e2e_<n>。只给测试进程里的 Stripe 网关用（createStripeGateway 的
