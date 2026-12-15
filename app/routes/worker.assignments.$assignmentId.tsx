@@ -167,6 +167,16 @@ function OpenInMapsLink({ href, lang }: { href: string; lang: Lang }) {
   );
 }
 
+/** 返修区块下发给页面的一条 Warranty Claim（#1569）：只有展示要用的
+ *  字段，不带 requesterId / workerId。 */
+type WarrantyClaimView = {
+  id: string;
+  status: WarrantyClaimStatus;
+  raisedAt: string;
+  description: { text: string; lang: string };
+  translated?: string;
+};
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
@@ -421,13 +431,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.status === "accepted"
       ? await getServerWarrantyClaimStore().listByAssignment(assignment.id)
       : [];
-  const warrantyClaims: Array<{
-    id: string;
-    status: WarrantyClaimStatus;
-    raisedAt: string;
-    description: { text: string; lang: string };
-    translated?: string;
-  }> = [];
+  const warrantyClaims: WarrantyClaimView[] = [];
   for (const claim of claims) {
     const translated = await translateContent(claim.description, lang);
     warrantyClaims.push({
@@ -1191,13 +1195,7 @@ function WarrantyClaimsCard({
   busy,
 }: {
   lang: Lang;
-  claims: Array<{
-    id: string;
-    status: WarrantyClaimStatus;
-    raisedAt: string;
-    description: { text: string; lang: string };
-    translated?: string;
-  }>;
+  claims: WarrantyClaimView[];
   conflict: boolean;
   busy: boolean;
 }) {
