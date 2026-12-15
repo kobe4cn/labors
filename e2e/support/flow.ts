@@ -374,7 +374,8 @@ export function proposeVariation(
 
 /**
  * Worker 提出原文是 zh-CN、带英文版本的待批准 Variation（#809 拆 3/3）：
- * 直调真实 proposeVariation 并显式传 noteEn。e2e 没配翻译服务，UI 上用
+ * 直调真实 proposeVariation 并显式传 noteEn。e2e 的翻译上游是回 503 的桩
+ * （#1359），UI 上用
  * 中文提出会被 #932 拒（拿不到英文版本），两页「以英文为准」的展示由
  * 这条支线覆盖（同 approveVariationE2e 的先例：测试进程直调、UI 只断言）。
  */

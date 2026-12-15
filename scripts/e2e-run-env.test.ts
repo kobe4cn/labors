@@ -1,4 +1,4 @@
-// e2e/run.ts 给生产服务进程的环境变量的守护测试（#1551）。
+// e2e/run.ts 给生产服务进程的环境变量的守护测试（#1551、#1359）。
 //
 // 下游模块（translator.server.ts 等）在变量为 undefined 时会读本地 .env；
 // 宿主机 .env 配了真 GOOGLE_TRANSLATE_API_KEY 时，e2e 服务会真调 Google
@@ -6,6 +6,12 @@
 // fake、不依赖外部网络」）。CI 没有 .env，漏设也照样全绿，所以照
 // scripts/smoke-prod.test.ts 的做法读源码断言。放在 scripts/ 下：e2e/** 被
 // Vitest 的 exclude 排掉了。
+//
+// #1359（#1302 的 E2）起 e2e 里翻译是开启的：服务进程的 GOOGLE_TRANSLATE_*
+// 由 ...googleTranslateEnv(apiStub) 给——假 Key 加指向进程内外部服务桩的
+// 上游地址，两个变量都显式给值，桩一律回 503、页面只显示原文。把这一行
+// 换回显式置空，CI 照样全绿（只是翻译关了，#1302 要的「按凭据已配起生产
+// 构建」不再成立）；直接删掉，则回落去读宿主机 .env 的真 Key。所以在这里守。
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
@@ -23,8 +29,23 @@ function serverStartCall(): string {
   return source.slice(start, end);
 }
 
-describe("e2e 服务进程不读宿主机 .env 里的翻译 Key（#1551）", () => {
-  it("GOOGLE_TRANSLATE_API_KEY 显式置空", () => {
-    expect(serverStartCall()).toContain('GOOGLE_TRANSLATE_API_KEY: ""');
+describe("e2e 服务进程的翻译接线（#1359，#1302 的 E2）", () => {
+  it("GOOGLE_TRANSLATE_* 来自 ...googleTranslateEnv(apiStub)：假 Key + 指向桩的上游地址", () => {
+    expect(serverStartCall()).toContain("...googleTranslateEnv(apiStub)");
+  });
+
+  it("排在 ...process.env 之后：宿主机 shell 里的真 Key、真地址混不进来", () => {
+    const call = serverStartCall();
+    const translate = call.indexOf("...googleTranslateEnv(apiStub)");
+    const inherited = call.indexOf("...process.env");
+    // 定位不到就让断言失败：否则 indexOf 返回 -1，下面的比较会空过。
+    expect(translate).toBeGreaterThan(-1);
+    expect(inherited).toBeGreaterThan(-1);
+    expect(translate).toBeGreaterThan(inherited);
+  });
+
+  it("不再显式置空 GOOGLE_TRANSLATE_API_KEY，也不在别处另写 GOOGLE_TRANSLATE_*：置空会把翻译关掉", () => {
+    expect(source).not.toMatch(/GOOGLE_TRANSLATE_API_(KEY|BASE)\s*:/);
+    expect(source.match(/\.\.\.googleTranslateEnv\(apiStub\)/g)).toHaveLength(1);
   });
 });

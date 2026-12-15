@@ -37,6 +37,13 @@ CI 和沙箱不需要 docker / MinIO。
 `amount`、`metadata[ledgerEntryId]`）。整场 e2e 共用一个桩、记录跨用例累积，只断言某个
 用例前后的增量，或者先按本单的 PaymentIntent 过滤。
 
+内容翻译同理（#1359）：run.ts 给服务进程配假的 `GOOGLE_TRANSLATE_API_KEY`，
+`GOOGLE_TRANSLATE_API_BASE` 指向同一个桩。翻译在 e2e 里是开启的，请求打到桩
+（一律 503）后页面显示原文，结论和凭据没配时一样；失败不写缓存，每次渲染都会
+再请求，所以不对桩收到的翻译请求数做精确断言，只断言增量里有翻译路径。
+桩会记录请求体，翻译请求体里是用户原文：断言只用 `stubRequests()`（pathname），
+不要把请求体打进断言输出。
+
 Stripe 退款（#1573）：run.ts 用 `routeStripeRefunds(apiStub)` 给桩注册 `POST /v1/refunds`，
 按请求体回一笔成功退款。服务进程收款开关关着，不向 Stripe 发请求；退款由测试进程的
 `advanceRefunds()`（`e2e/support/db.ts`，Stripe 网关指向桩）推进到期规则时发出，场景在
