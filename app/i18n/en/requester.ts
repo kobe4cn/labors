@@ -331,6 +331,9 @@ export default {
     "Recovery of the refund escalated",
   "requester.jobDetail.warranty.status.reassigned":
     "Repair reassigned to another worker",
+  // #1595：另派的新 Worker 已提交返修，等 Requester 确认（确认时返修费入账）。
+  "requester.jobDetail.warranty.status.reassignedRepairSubmitted":
+    "Reassigned repair submitted, waiting for your review",
   // 说明的字段错误码（parseStrictText 的三种）：不回显提交的说明。
   "requester.jobDetail.warranty.error.required":
     "Describe what needs fixing.",

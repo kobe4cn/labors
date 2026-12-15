@@ -109,6 +109,8 @@ type WarrantyView = {
     translatedDescriptionText?: string;
     raisedAtText: string;
     status: WarrantyClaimStatus;
+    displayStatus: WarrantyClaimStatus | "reassignedRepairSubmitted";
+    canConfirm: boolean;
   }[];
 };
 
@@ -2475,12 +2477,36 @@ function confirmForms(html: string): number {
   return html.match(/value="confirmWarrantyRepair"/g)?.length ?? 0;
 }
 
+/** 一条 Claim 停在 status（其余同 RAISED_CLAIM，#1583）：displayStatus 与
+ *  canConfirm 按 loader 的算法给（#1595）——原 Worker 返修已提交的带确认
+ *  按钮；另派的由调用方自己改写这两个字段。 */
+function claimWithStatus(
+  status: WarrantyClaimStatus,
+  overrides: Partial<WarrantyView["claims"][number]> = {},
+): WarrantyView["claims"][number] {
+  return {
+    ...RAISED_CLAIM.claims[0]!,
+    status,
+    displayStatus: status,
+    canConfirm: status === "repairSubmitted",
+    ...overrides,
+  };
+}
+
 /** 一条 Claim 停在 status 的质保数据（其余同 RAISED_CLAIM，#1583）。 */
 function warrantyWithClaimStatus(status: WarrantyClaimStatus): WarrantyView {
-  return {
-    ...RAISED_CLAIM,
-    claims: [{ ...RAISED_CLAIM.claims[0]!, status }],
-  };
+  return { ...RAISED_CLAIM, claims: [claimWithStatus(status)] };
+}
+
+/** 另派返修（#1595）：Claim 是 reassigned，repairSubmitted 为 true 表示
+ *  最新返修单已提交（loader 下发 displayStatus =
+ *  reassignedRepairSubmitted、canConfirm = true），否则只显示 reassigned、
+ *  不带按钮。 */
+function reassignedClaim(repairSubmitted: boolean): WarrantyView["claims"][number] {
+  return claimWithStatus("reassigned", {
+    displayStatus: repairSubmitted ? "reassignedRepairSubmitted" : "reassigned",
+    canConfirm: repairSubmitted,
+  });
 }
 
 const CONFIRM_REPAIR = "Confirm repair is done";
@@ -2505,6 +2531,8 @@ const RAISED_CLAIM: WarrantyView = {
       descriptionText: CLAIM_TEXT,
       raisedAtText: RAISED_AT,
       status: "open",
+      displayStatus: "open",
+      canConfirm: false,
     },
   ],
 };
@@ -2517,6 +2545,8 @@ const CLOSED_CLAIM: WarrantyView["claims"][number] = {
   descriptionText: CLOSED_CLAIM_TEXT,
   raisedAtText: CLOSED_RAISED_AT,
   status: "closed",
+  displayStatus: "closed",
+  canConfirm: false,
 };
 const CLAIM_HISTORY: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
@@ -2579,7 +2609,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
         warranty: {
           ...RAISED_CLAIM,
           claims: [
-            { ...RAISED_CLAIM.claims[0]!, status: status as WarrantyClaimStatus },
+            { ...RAISED_CLAIM.claims[0]!, status: status as WarrantyClaimStatus, displayStatus: status as WarrantyClaimStatus },
           ],
         },
       });
@@ -2664,7 +2694,13 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
         status: "accepted" as BadgeStatus,
         warranty: {
           ...WARRANTY_IN_PERIOD,
-          claims: [{ ...CLOSED_CLAIM, status: status as WarrantyClaimStatus }],
+          claims: [
+            {
+              ...CLOSED_CLAIM,
+              status: status as WarrantyClaimStatus,
+              displayStatus: status as WarrantyClaimStatus,
+            },
+          ],
         },
       });
       const cards = warrantyCards(html, "Warranty");
@@ -2815,7 +2851,8 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     ).toHaveLength(1);
     // 表单只有 intent：不带 claimId（服务端按 jobId 找未结束的 Claim）。
     expect(confirmForms(html)).toBe(1);
-    expect(html).not.toContain('name="claimId"');
+    // 表单带 claimId 指明是哪一条（#1595），值是这条 Claim 的 id。
+    expect(html).toMatch(/name="claimId" value="claim-1"/);
     expect(hasClaimForm(html)).toBe(false);
   });
 
@@ -2849,7 +2886,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
       status: "accepted" as BadgeStatus,
       warranty: {
         ...WARRANTY_IN_PERIOD,
-        claims: [{ ...RAISED_CLAIM.claims[0]!, status: "closed" }],
+        claims: [claimWithStatus("closed")],
       },
     });
 
@@ -3008,7 +3045,8 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
       textsOf(card, "button").filter((text) => text === "确认返修完成"),
     ).toHaveLength(1);
     expect(confirmForms(html)).toBe(1);
-    expect(html).not.toContain('name="claimId"');
+    // 表单带 claimId 指明是哪一条（#1595），值是这条 Claim 的 id。
+    expect(html).toMatch(/name="claimId" value="claim-1"/);
     expect(hasClaimForm(html)).toBe(false);
     // 英文按钮不出现（字典按语言取，不串）。
     expect(html).not.toContain(CONFIRM_REPAIR);
@@ -3021,7 +3059,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
         status: "accepted" as BadgeStatus,
         warranty: {
           ...WARRANTY_IN_PERIOD,
-          claims: [{ ...RAISED_CLAIM.claims[0]!, status: "closed" }],
+          claims: [claimWithStatus("closed")],
         },
       },
       "zh-CN",

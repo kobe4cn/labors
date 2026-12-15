@@ -287,6 +287,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.status.guaranteed": "已由平台兜底赔付",
   "requester.jobDetail.warranty.status.recoveryEscalated": "Recovery 追偿已升级",
   "requester.jobDetail.warranty.status.reassigned": "已改派其他工人返修",
+  // #1595：另派的新 Worker 已提交返修，等 Requester 确认。
+  "requester.jobDetail.warranty.status.reassignedRepairSubmitted":
+    "另派返修已提交，等你确认",
   // 说明的字段错误码（parseStrictText 的三种）：不回显提交的说明。
   "requester.jobDetail.warranty.error.required": "请写明需要返修的问题。",
   "requester.jobDetail.warranty.error.invalidCharacters":
