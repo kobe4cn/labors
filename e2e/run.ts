@@ -20,8 +20,6 @@
 // （scripts/s3-stub.ts），构建、服务进程、测试进程的 S3_* 都指向它，生产
 // 组装走真实的 S3PhotoStore——CI 和沙箱不需要 docker / MinIO。测试进程
 // 预置的照片传到同一个桩、同一个 bucket，服务端的 /photos/:ref 才读得到。
-// PHOTO_DIR 不再给值（照片不落盘）：宿主机有 .env 时照片模块会为它读一次
-// .env，但 loadEnvFile 不覆盖已有的变量，S3_* 仍是桩的值。
 //
 // 地址补全（#1358，#1302 的 E2）：本进程另起一个进程内外部服务桩
 // （scripts/external-api-stub.ts），服务进程的 ADDRESSFINDER_* 显式给假

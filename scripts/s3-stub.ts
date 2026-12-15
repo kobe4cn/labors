@@ -56,10 +56,11 @@ export function s3Env(stub: S3Stub): {
 }
 
 /**
- * 起桩：监听 127.0.0.1 的随机端口（不对外网暴露）。close() 由调用方在
- * 清理路径上负责调——包括失败和被信号中断的路径，否则 runner 退不干净。
+ * 起桩：监听 127.0.0.1（不对外网暴露），默认随机端口；沙箱浏览器验收用
+ * scripts/s3-stub-cli.ts 指定固定端口。close() 由调用方在清理路径上负责
+ * 调——包括失败和被信号中断的路径，否则 runner 退不干净。
  */
-export function startS3Stub(): Promise<S3Stub> {
+export function startS3Stub(port = 0): Promise<S3Stub> {
   const objects = new Map<string, StoredObject>();
   const server = createServer((req, res) => {
     void handle(req, res, objects);
@@ -70,7 +71,7 @@ export function startS3Stub(): Promise<S3Stub> {
     // 只在 listen 阶段接错误（端口被占等）；起来之后摘掉，真出错就当未捕获
     // 异常暴露出来，不被已经 resolve 的 Promise 吞掉。
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(port, "127.0.0.1", () => {
       server.off("error", reject);
       const address = server.address();
       if (address === null || typeof address === "string") {

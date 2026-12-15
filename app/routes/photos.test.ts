@@ -8,10 +8,16 @@
 // ref 都是同一个 404（不区分「无权」和「不存在」）。repository.server
 // 换成内存 fake + commitLogin 的写法同 app/routes/requester.jobs.$jobId.test.ts。
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { Route } from "./+types/photos";
 
 import type { InMemoryDisputeStore } from "../core/dispute";
@@ -38,6 +44,7 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
+import { s3Env, startS3Stub, type S3Stub } from "../../scripts/s3-stub";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -78,19 +85,32 @@ vi.mock("../core/marketplace.server", async () => {
   };
 });
 
-// env 设置同 photo-store.server.test.ts：5 个变量都 stub 成非 undefined，
-// S3_* 设成 ""（空字符串按「没配」算），PHOTO_DIR 指向临时目录。
-let tempDirs: string[] = [];
+// 照片存储只有 S3 一条路（#1357，#1302 的 D3、E1）：整个文件共用一个进程内
+// S3 桩（scripts/s3-stub.ts），每个用例把 4 个 S3_* 指过去，loader 经生产
+// 组装的 S3PhotoStore 真读写桩。5 个变量都 stub 成非 undefined（S3_REGION
+// 给空串），getServerPhotoStore 才不会去读宿主机 .env。
+let stub: S3Stub | undefined;
 
-async function stubDiskEnv(): Promise<string> {
-  const photoDir = await mkdtemp(path.join(tmpdir(), "labors-photos-route-"));
-  tempDirs.push(photoDir);
-  vi.stubEnv("S3_ENDPOINT", "");
-  vi.stubEnv("S3_BUCKET", "");
-  vi.stubEnv("S3_ACCESS_KEY_ID", "");
-  vi.stubEnv("S3_SECRET_ACCESS_KEY", "");
-  vi.stubEnv("PHOTO_DIR", photoDir);
-  return photoDir;
+beforeAll(async () => {
+  stub = await startS3Stub();
+});
+
+afterAll(async () => {
+  await stub?.close();
+});
+
+/** 起好的桩；beforeAll 没跑时直接抛错，不用非空断言。 */
+function runningStub(): S3Stub {
+  if (stub === undefined) {
+    throw new Error("S3 桩还没起：beforeAll 没跑");
+  }
+  return stub;
+}
+
+function stubS3Env(): void {
+  for (const [name, value] of Object.entries(s3Env(runningStub()))) {
+    vi.stubEnv(name, value);
+  }
 }
 
 /**
@@ -287,15 +307,11 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   await routes?.closeServerPhotoStore();
   routes = undefined;
-  await Promise.all(
-    tempDirs.map((dir) => rm(dir, { recursive: true, force: true })),
-  );
-  tempDirs = [];
 });
 
 describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   it("本单 Worker（beforePhotoRef 引用）：200、原字节和 contentType，Cache-Control 私有不缓存", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     // 真 PNG：响应类型按魔数识别（#1369 拆 1/2），只有签名的头几个字节不够。
     const bytes = PNG_BYTES;
@@ -317,7 +333,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("本单 Worker（beforePhotoRefs 引用，#407 合并读取）：200、原字节", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const bytes = new Uint8Array([11, 12, 13]);
     const ref = await routes.getServerPhotoStore().put(bytes, "image/png");
@@ -334,7 +350,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("本单 Requester（evidence.photoRefs 引用）：200", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const bytes = new Uint8Array([9, 9, 9]);
     const ref = await routes.getServerPhotoStore().put(bytes, "image/jpeg");
@@ -351,7 +367,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("本单 Requester（beforePhotoRefs 引用，#407 合并读取）：200", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -368,7 +384,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("Operator：200", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -385,7 +401,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("Operator（beforePhotoRefs 引用，#407 合并读取）：200", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -402,7 +418,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("未登录：302 到 /login，Location 带回跳地址", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -426,7 +442,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("别的 Worker 用已知 ref：404，与「不存在」不可区分", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -441,7 +457,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("别的 Worker 用已知 ref（beforePhotoRefs 引用，#407）：404，与「不存在」不可区分", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -456,7 +472,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("别的 Requester 用已知 ref：404", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -508,7 +524,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   it.each(PARTY_VIEWERS)(
     "$viewerLabel 读打回照片（rejections[].photoRefs）：200（#238 推翻 #49 决定 B1）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { rejectionRef } = await seedRejectedAndResubmitted();
       const cookie = await routes.commitLogin(
@@ -525,7 +541,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   it.each(PARTY_VIEWERS)(
     "$viewerLabel 读历史完工照片（rejections[].evidencePhotoRefs，重交已覆盖 evidence）：200",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { historicalRef } = await seedRejectedAndResubmitted();
       const cookie = await routes.commitLogin(
@@ -545,7 +561,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   ])(
     "$viewerLabel 读打回照片与历史完工照片：404 且存储的 get 没被调用（判权先于读存储）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { rejectionRef, historicalRef } = await seedRejectedAndResubmitted();
       const cookie = await routes.commitLogin(
@@ -561,7 +577,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   );
 
   it("打回照片没存 contentType（旧形式的裸字节 / 历史打回照片）：按魔数回 image/png + nosniff，原字节不变（#1369 拆 1/2）", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     // 与 seedRejectedAndResubmitted 不同：不传 contentType，字节是真 PNG
     // ——打回命令以旧形式（裸字节 / 字符串）写入的照片没有 contentType
@@ -586,7 +602,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("未知但格式合法的 ref（当事人登录）：404", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -601,7 +617,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("非法 ref（路径穿越、非 UUID）：404", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -617,7 +633,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("没传 contentType、字节也不是图片魔数的照片回落到 application/octet-stream", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -637,7 +653,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("存储里的 contentType 不在白名单（text/html）：读回回退 application/octet-stream（#319，挡旧数据或存储脏值）", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -656,7 +672,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("别的 Worker 用已知合法 ref：404 且存储的 get 没被调用（#319：判权先于读存储）", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -673,7 +689,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 
   it("生产构建下当事人能读：不再整体 404（去掉 requireDev）", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     // PROD=true 会让会话按生产读取 SESSION_SECRET，stub 一个非开发回退值。
     vi.stubEnv("PROD", true);
     vi.stubEnv("SESSION_SECRET", "photos-route-prod-check-secret");
@@ -787,7 +803,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
   )(
     "$viewerLabel 读$photoLabel照片（$requestLabel）：200",
     async ({ refKey, urlSuffix, userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const orgId = await seedOrganization();
       const refs = await seedOrgAssignment(orgId);
@@ -803,7 +819,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
   );
 
   it("非成员读同一批 ref：404 且存储的 get 没被调用（判权先于读存储）", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const orgId = await seedOrganization();
     const { beforeRef, evidenceRef, rejectionRef } =
@@ -818,7 +834,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
   });
 
   it("Member 被移出后读同一个 ref：404 且存储的 get 没被调用（成员关系实时查，ADR 0007）", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const orgId = await seedOrganization();
     const { beforeRef } = await seedOrgAssignment(orgId);
@@ -831,7 +847,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
   });
 
   it("另一个 Organization 的成员读这张组织单的 ref：404 且存储的 get 没被调用（只认本单 orgId 的成员关系）", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const orgId = await seedOrganization();
     const { beforeRef, evidenceRef, rejectionRef } =
@@ -859,7 +875,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
   });
 
   it("同一个 Member 先读到 200、被移出后再读同一个 ref：404 且移出后存储的 get 没被调用（成员关系不缓存）", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const orgId = await seedOrganization();
     const { beforeRef } = await seedOrgAssignment(orgId);
@@ -906,7 +922,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
   ])(
     "$viewerLabel 读组织单的 Dispute 说明照片（页面与 .data 请求）：200",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const orgId = await seedOrganization();
       const ref = await seedOrgDisputePhoto(orgId);
@@ -920,7 +936,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
   );
 
   it("非成员与被移出的 Member 读组织单的 Dispute 说明照片：404 且存储的 get 没被调用", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const orgId = await seedOrganization();
     const ref = await seedOrgDisputePhoto(orgId);
@@ -936,7 +952,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
   });
 
   it("个人单行为不变：Member 对 requesterId 是用户 id 的单没有特权，404", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     await seedOrganization();
     const ref = await routes
@@ -998,7 +1014,7 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
   it.each(OPERATOR_TIERS)(
     "$viewerLabel 读证件照片：200、原字节和 contentType（#496）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { ref, bytes } = await seedCredentialPhoto();
       const cookie = await routes.commitLogin(
@@ -1018,7 +1034,7 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
   it.each(OPERATOR_TIERS)(
     "$viewerLabel 用 .data 请求读证件照片：同样 200、原字节（门禁不能只挡页面）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { ref, bytes } = await seedCredentialPhoto();
       const cookie = await routes.commitLogin(
@@ -1036,7 +1052,7 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
   it.each(NON_OPERATORS)(
     "$viewerLabel 用已知证件照片 ref：404，与「不存在」不可区分；存储的 get 没被调用",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedCredentialPhoto();
       const cookie = await routes.commitLogin(
@@ -1061,7 +1077,7 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
   it.each(NON_OPERATORS)(
     "$viewerLabel 用 .data 请求已知证件照片 ref：同样 404（与「不存在」不可区分）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedCredentialPhoto();
       const cookie = await routes.commitLogin(
@@ -1129,7 +1145,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
   it.each(DISPUTE_VIEWERS)(
     "$viewerLabel 读 Dispute 说明照片：200、原字节和 contentType（#658）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { ref, bytes } = await seedDisputePhoto();
       const cookie = await routes.commitLogin(
@@ -1148,7 +1164,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
   it.each(DISPUTE_VIEWERS)(
     "$viewerLabel 用 .data 请求读 Dispute 说明照片：同样 200（门禁不能只挡页面）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedDisputePhoto();
       const cookie = await routes.commitLogin(
@@ -1165,7 +1181,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
   it.each(NON_PARTIES)(
     "$viewerLabel 用已知 Dispute 照片 ref：404，与「不存在」不可区分；存储的 get 没被调用",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedDisputePhoto();
       const cookie = await routes.commitLogin(
@@ -1184,7 +1200,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
   it.each(NON_PARTIES)(
     "$viewerLabel 用 .data 请求已知 Dispute 照片 ref：同样 404（与「不存在」不可区分）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedDisputePhoto();
       const cookie = await routes.commitLogin(
@@ -1199,7 +1215,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
   it.each(DISPUTE_VIEWERS)(
     "$viewerLabel：Dispute 记录命中但它指向的 Assignment 不存在：404，存储的 get 没被调用（#658 审查）",
     async ({ userId }) => {
-      await stubDiskEnv();
+      stubS3Env();
       routes = await loadRoutes();
       const ref = await routes
         .getServerPhotoStore()
@@ -1221,7 +1237,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
   );
 
   it("未登录用已知 Dispute 照片 ref：302 到 /login", async () => {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const { ref } = await seedDisputePhoto();
 
@@ -1246,7 +1262,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
    * 校验一旦放行就会去读存储（spy 兜住）。
    */
   async function setupPartySession() {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
@@ -1346,9 +1362,9 @@ describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1
   // 打回照片、#1402 之前存下的历史打回照片）按魔数才认得出；存储里的
   // contentType 可能是伪造的，和魔数对不上就不采信。magic number 的
   // 逐个品牌由 app/core/photo-content-type.test.ts 覆盖，这里过一遍真实
-  // 存储（磁盘读回的是 Buffer）和响应头。
+  // 存储（S3PhotoStore 对进程内桩）和响应头。
   async function loadAsParty(bytes: Uint8Array, contentType?: string) {
-    await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes.getServerPhotoStore().put(bytes, contentType);
     await seedAssignment({ before: ref });
@@ -1397,7 +1413,7 @@ describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1
     async ({ bytes, stored }) => {
       const { response, ref } = await loadAsParty(bytes, stored);
 
-      // 真实存储（磁盘 sidecar）读回的确实是写入的 contentType
+      // 真实存储（S3 对象的元数据）读回的确实是写入的 contentType
       const saved = await routes!.getServerPhotoStore().get(ref);
       expect(saved?.contentType).toBe(stored);
       expectHeaders(response, stored);
@@ -1458,14 +1474,26 @@ describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1
   });
 
   it("ref 带伪造扩展名（.png / .html / .svg / .json 等）：404 且不读存储——类型不从 ref 或文件名来", async () => {
-    const photoDir = await stubDiskEnv();
+    stubS3Env();
     routes = await loadRoutes();
     const ref = await routes
       .getServerPhotoStore()
       .put(HTML_BYTES, "text/html");
     await seedAssignment({ before: ref });
-    // 存储目录里真有带扩展名的「同名文件」（HTML 字节）也不读。
-    await writeFile(path.join(photoDir, `${ref}.html`), HTML_BYTES);
+    // 桩里真有带扩展名的「同名对象」（HTML 字节，Content-Type 也是
+    // text/html）也不读：直接往桩 PUT 一个自选 Key 的对象，再读回确认它在。
+    const forgedUrl = `${runningStub().endpoint}/${runningStub().bucket}/${ref}.html`;
+    const put = await fetch(forgedUrl, {
+      method: "PUT",
+      // 复制成 ArrayBuffer 背书的视图才是 fetch 收的 BodyInit。
+      body: new Uint8Array(HTML_BYTES),
+      headers: { "Content-Type": "text/html" },
+    });
+    expect(put.status).toBe(200);
+    const stored = await fetch(forgedUrl);
+    expect(stored.status).toBe(200);
+    expect(stored.headers.get("Content-Type")).toBe("text/html");
+    expect(new Uint8Array(await stored.arrayBuffer())).toEqual(HTML_BYTES);
     const cookie = await routes.commitLogin(
       new Request("http://x/"),
       "worker-1",
@@ -1480,7 +1508,6 @@ describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1
       ".heic",
       ".html",
       ".svg",
-      // 磁盘实现的 contentType 旁路文件也不能经路由读到。
       ".json",
     ]) {
       expect(await catchStatus(routes, `${ref}${extension}`, cookie)).toBe(

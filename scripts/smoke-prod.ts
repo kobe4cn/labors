@@ -4,8 +4,9 @@
 //      的 allowedActionOrigins）；
 //   2. NODE_ENV=production 在随机空闲端口起两个正常服务：APP_ORIGIN 正常
 //      的、显式设为空串的；另验证 AWS_SMS_* 缺一项的服务启动即退出
-//      （#901），生产设了支付替身开关 PAYMENT_GATEWAY 的服务同样启动即
-//      退出（#1352），生产银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEYS
+//      （#901），S3_* 缺一项、全不配的服务同样启动即退出（#1357，照片没有
+//      存本地磁盘的退路），生产设了支付替身开关 PAYMENT_GATEWAY 的服务
+//      同样启动即退出（#1352），生产银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEYS
 //      没配、格式不对、等于开发回退密钥的服务也一样（#1380，日志只点名
 //      变量和原因、不带密钥）；服务都配假 AWS_SMS_* 凭据（#796 生产要求
 //      配齐）和一把合法的测试用银行密钥，CI 不需要真实 AWS 凭据，也不会
@@ -109,10 +110,24 @@ const SMOKE_SESSION_SECRET = "smoke-prod-test-session-secret";
 const SMOKE_FAKE_GATEWAY_MARKER = "smoke-payment-gateway-marker";
 /** [6/10] 给生产服务设的、格式不对的银行账号加密密钥：带标记，断言日志不回显它。 */
 const SMOKE_BAD_BANK_KEYS_MARKER = "smoke-bank-keys-marker";
+/**
+ * [5/10] 照片存储的 4 个必填 S3 变量（#1357），按启动判定列出的顺序；
+ * 「只缺密钥」那台服务上已配的是另外三个。不 import 名单：冒烟是对构建
+ * 产物的黑盒检查。
+ */
+const S3_REQUIRED_NAMES = [
+  "S3_ENDPOINT",
+  "S3_BUCKET",
+  "S3_ACCESS_KEY_ID",
+  "S3_SECRET_ACCESS_KEY",
+] as const;
+const S3_CONFIGURED_NAMES = S3_REQUIRED_NAMES.filter(
+  (name) => name !== "S3_SECRET_ACCESS_KEY",
+);
 
 /**
  * 本进程的 S3 桩（#1356）：顶层 try 里最先起、finally 里最后关，中间经
- * stub() 取——那时还没起是编排顺序写错了，直接抛错，不回落磁盘。
+ * stub() 取——那时还没起是编排顺序写错了，直接抛错。
  */
 let s3Stub: S3Stub | undefined;
 
@@ -322,8 +337,9 @@ class ProdServer {
           // 值混不进来。
           BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
           // 照片走真实的 S3PhotoStore，指向本进程起的 S3 桩（#1356）：4 个
-          // S3_* 全配，生产组装才选 S3 而不是磁盘；S3_REGION 显式给空串，宿主
-          // 机 shell 里导出的值混不进来。与本进程预置照片用的是同一个桩。
+          // S3_* 是必填项（#1357，没有磁盘退路），不给的话服务进程拒绝启动；
+          // S3_REGION 显式给空串，宿主机 shell 里导出的值混不进来。与本进程
+          // 预置照片用的是同一个桩。
           ...s3Env(stub()),
           ...envOverrides,
         },
@@ -1458,6 +1474,57 @@ async function main(): Promise<void> {
       !missingSms.hasLogged("smoke-fake-pool") &&
       !missingSms.hasLogged("ap-southeast-2"),
     missingSms.log(),
+  );
+
+  // 照片存储（#1357，#1302 的 D3）：照片只剩 S3 一条路、没有存本地磁盘的
+  // 退路，生产缺配置和短信同一个形状——启动判定里就拦下，不是等第一次
+  // 读 /photos/:ref 才 500。变量名在这里写死不 import：冒烟是对构建产物的
+  // 黑盒检查。
+  console.log("[5/10] 照片存储缺配置的服务（#1357：缺配置启动即退出）");
+  const missingS3 = await ProdServer.startExpectingExit(
+    'server(S3_SECRET_ACCESS_KEY="")',
+    await freePort(),
+    APP_ORIGIN,
+    // 其余三项用 spawnServer 里指向桩的值，只把密钥显式改回空串（不能删掉：
+    // 变量为 undefined 时会去读宿主机 .env）。
+    { S3_SECRET_ACCESS_KEY: "" },
+  );
+  check(
+    "S3_* 缺一项时 Web 服务启动即退出（退出码非 0，#1357）",
+    missingS3.exitCode !== null && missingS3.exitCode !== 0,
+    `期望非 0 退出码，实际 ${missingS3.exitCode}`,
+  );
+  check(
+    // 文案末尾会提到可选的 S3_REGION，只匹配变量名抓不住缺项判断错；要匹配
+    // 「缺：<变量名>。」这一段。
+    "该服务的日志里出现「缺：S3_SECRET_ACCESS_KEY。」（只列缺的变量名）",
+    missingS3.hasLogged("缺：S3_SECRET_ACCESS_KEY。"),
+    missingS3.log(),
+  );
+  check(
+    "日志不列已配的三个 S3 变量，也不含它们的值（桩的 endpoint、bucket、access key）",
+    !S3_CONFIGURED_NAMES.some((name) => missingS3.hasLogged(`缺：${name}。`)) &&
+      !missingS3.hasLogged(stub().endpoint) &&
+      !missingS3.hasLogged(stub().bucket) &&
+      !missingS3.hasLogged(stub().accessKeyId),
+    missingS3.log(),
+  );
+  const missingAllS3 = await ProdServer.startExpectingExit(
+    "server(S3_* 全不配)",
+    await freePort(),
+    APP_ORIGIN,
+    { S3_ENDPOINT: "", S3_BUCKET: "", S3_ACCESS_KEY_ID: "", S3_SECRET_ACCESS_KEY: "" },
+  );
+  const missingPositions = S3_REQUIRED_NAMES.map((name) =>
+    missingAllS3.log().indexOf(`缺：${name}。`),
+  );
+  check(
+    "S3_* 全不配：Web 服务启动即退出（退出码非 0），日志按顺序列出 4 个变量",
+    missingAllS3.exitCode !== null && missingAllS3.exitCode !== 0 &&
+      missingPositions.every((position, index) =>
+        position > (index === 0 ? -1 : missingPositions[index - 1]),
+      ),
+    missingAllS3.log(),
   );
 
   console.log("[6/10] 生产设了支付替身开关的服务（#1352：设了 PAYMENT_GATEWAY 启动即退出）");

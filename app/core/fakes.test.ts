@@ -19,8 +19,8 @@ repositoryContract("InMemoryRepository", async () => ({
   reset: async () => {},
 }));
 
-// PhotoStore 同理（app/core/photo-store-contract.ts）：fake 与磁盘适配器
-// 行为一致；S3 适配器不连真实服务，只有单元测试（#78）。
+// PhotoStore 同理（app/core/photo-store-contract.ts）：fake 与真实适配器
+// 行为一致——S3 适配器对进程内 S3 桩跑同一套用例（scripts/s3-stub.test.ts）。
 photoStoreContract("InMemoryPhotoStore", async () => ({
   store: new InMemoryPhotoStore(),
   reset: async () => {},

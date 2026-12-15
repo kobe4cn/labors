@@ -35,15 +35,22 @@
 //   缺任何一个都拒绝启动，没有只给开发的退路（dev 不再把验证码打印到
 //   日志）。AWS_SMS_ORIGINATION_IDENTITY 可选，不在这里查。报错里的
 //   「缺：<变量名>。」这一段 scripts/smoke-prod.ts 按它匹配，不要改格式。
+// - 照片存储的 4 个必填项（#1357，#1302 的 D3、E1）：S3_ENDPOINT、
+//   S3_BUCKET、S3_ACCESS_KEY_ID、S3_SECRET_ACCESS_KEY 开发和生产都必须
+//   配，缺任何一个都拒绝启动。照片只走 S3 兼容存储，没有存本地磁盘的
+//   退路（Web 服务多实例，照片不能落在某一台的本机盘）。S3_REGION 可选，
+//   不在这里查。报错格式同短信。
 //
-// 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥。
+// 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥
+//（照片的 bucket、endpoint 也算——Worker 的证件照片存在那里）。
 
 // 带 .ts 扩展名、引用只依赖 node 内置模块的密钥规则文件和地址校验文件：本
 // 文件被 vite.config.ts 引用，Vite 8 对配置文件里不带扩展名的相对导入会打
 // 兼容性警告（#1352）。不要改成从 bank-account-crypto.server 引用——它一路
 // import 仓库里不带扩展名的模块（env、ids……），警告会回来。同理不能 import
-// app/sms/*：那会把 AWS SDK 拉进 vite 配置。短信的变量名单定义在这里，由
-// app/sms/sms-sender.server.ts import（方向只能是这样）。
+// app/sms/*、app/photos/*：那会把 AWS SDK 拉进 vite 配置。短信和照片存储的
+// 变量名单定义在这里，由 app/sms/sms-sender.server.ts、
+// app/photos/photo-store.server.ts import（方向只能是这样）。
 import { apiBaseUrlRequirement, parseApiBaseUrl } from "./api-base-url.ts";
 import { bankAccountKeysProblem } from "../worker/bank-account-encryption-keys.ts";
 
@@ -94,6 +101,34 @@ function smsRequiredRule(variable: string, scope: Scope): Rule {
     variable,
     violated: (value) => value === undefined,
     message: `AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`,
+  };
+}
+
+/**
+ * 照片存储（S3 兼容对象存储）的 4 个必填变量（#1357，#1302 的 D3、E1）。
+ * 开发和生产同一条规则，没有存本地磁盘的退路；S3_REGION 可选，不在名单
+ * 里。运行时组装（app/photos/photo-store.server.ts 的 getServerPhotoStore）
+ * 从这里 import 名单：启动判定和组装查的是同一组变量。
+ */
+export const S3_REQUIRED_ENV_VARS = [
+  "S3_ENDPOINT",
+  "S3_BUCKET",
+  "S3_ACCESS_KEY_ID",
+  "S3_SECRET_ACCESS_KEY",
+] as const;
+
+/** 照片必填项的报错文案：启动规则和运行时组装共用同一句，只写变量名。 */
+export function s3RequiredMessage(variable: string): string {
+  return `S3 照片存储配置缺：${variable}。开发和生产都必须配 4 个必填项（S3_REGION 可选）`;
+}
+
+/** 照片必填项的规则：没配就拒绝（入参已过 configured()，空串、只有空白都是 undefined）。 */
+function s3RequiredRule(variable: string, scope: Scope): Rule {
+  return {
+    scope,
+    variable,
+    violated: (value) => value === undefined,
+    message: s3RequiredMessage(variable),
   };
 }
 
@@ -199,10 +234,18 @@ const RULES: readonly Rule[] = [
     smsRequiredRule(variable, "production"),
     smsRequiredRule(variable, "development"),
   ]),
+  ...S3_REQUIRED_ENV_VARS.flatMap((variable) => [
+    s3RequiredRule(variable, "production"),
+    s3RequiredRule(variable, "development"),
+  ]),
 ];
 
-/** 空串和只有空白按「没配」算；其余去掉首尾空白后使用。 */
-function configured(value: string | undefined): string | undefined {
+/**
+ * 「配了没有」的统一定义：空串和只有空白按「没配」算（undefined）；其余
+ * 去掉首尾空白后使用。运行时组装必填项时（如 getServerPhotoStore）也用
+ * 它，和启动判定对同一个值给出同一个结论。
+ */
+export function configured(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   return value.trim() || undefined;
 }

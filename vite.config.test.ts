@@ -1,4 +1,4 @@
-// vite dev server 的启动挂点（#1352、#1454）：npm run dev 起服务前先做外部
+// vite dev server 的启动挂点（#1352、#1454、#1357）：npm run dev 起服务前先做外部
 // 服务配置的统一判定（规则在 app/config/external-services.ts），不通过 dev
 // 就起不来。这里直接调插件的 configureServer，.env 写在临时目录里，不真的
 // 起 dev server；另外锁住三件只写在 vite.config.ts 里的事：插件确实登记进
@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { S3_REQUIRED_ENV_VARS } from "./app/config/external-services";
 import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./app/sms/sms-sender.server";
 import viteConfig, { externalServicesStartupCheck } from "./vite.config";
 
@@ -36,12 +37,27 @@ function smsMissingRule(variable: string): string {
   return `- AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
 }
 
+/** 照片存储必填规则的报错行（#1357）：文案固定，只随变量名变。 */
+function s3MissingRule(variable: string): string {
+  return `- S3 照片存储配置缺：${variable}。开发和生产都必须配 4 个必填项（S3_REGION 可选）`;
+}
+
 // key 的值带标记：断言报错不回显变量的值（密钥不进日志）。
 const LIVE_SECRET_VALUE = "sk_live_vite-config-test-marker";
 const LIVE_PUBLISHABLE_VALUE = "pk_live_vite-config-test-marker";
 const SMS_FAKE_MARKER = "vite-config-test-marker";
 const SMS_FAKE_KEY_ID = `${SMS_FAKE_MARKER}-key-id`;
 const SMS_FAKE_SECRET = `${SMS_FAKE_MARKER}-secret`;
+// 照片存储 4 个必填项的假值（endpoint、bucket、密钥都带标记：报错一个都
+// 不能回显——Worker 的证件照片存在那里）。只做配置判定，不会去连它。
+const S3_FAKE_MARKER = "vite-config-test-s3-marker";
+const S3_FAKE_VALUES: Record<(typeof S3_REQUIRED_ENV_VARS)[number], string> = {
+  S3_ENDPOINT: `https://${S3_FAKE_MARKER}.example`,
+  S3_BUCKET: `${S3_FAKE_MARKER}-photos`,
+  S3_ACCESS_KEY_ID: `${S3_FAKE_MARKER}-key-id`,
+  S3_SECRET_ACCESS_KEY: `${S3_FAKE_MARKER}-secret`,
+};
+const S3_ENV_VARS = [...S3_REQUIRED_ENV_VARS, "S3_REGION"] as const;
 
 let envDir: string;
 
@@ -62,6 +78,12 @@ beforeEach(() => {
   vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", SMS_FAKE_KEY_ID);
   vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", SMS_FAKE_SECRET);
   vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+  // 照片存储的 4 个必填项开发和生产同样都要求（#1357，没有存本地磁盘的
+  // 退路）：默认给假值，可选的 S3_REGION 按没配给；照片存储的用例自己再改。
+  for (const name of S3_REQUIRED_ENV_VARS) {
+    vi.stubEnv(name, S3_FAKE_VALUES[name]);
+  }
+  vi.stubEnv("S3_REGION", "");
   // Vitest 自己设了 process.env.VITEST：这些用例模拟 react-router dev，
   // 把它去掉；「Vitest 下不触发」那一例不动它。
   vi.stubEnv("VITEST", undefined);
@@ -100,6 +122,13 @@ function rejectionMessage(): string {
  */
 function stubNoSmsInProcessEnv(): void {
   for (const name of SMS_ENV_VARS) {
+    vi.stubEnv(name, undefined);
+  }
+}
+
+/** 同 stubNoSmsInProcessEnv：清掉 process.env 里照片存储的假值，改由 .env 决定配没配。 */
+function stubNoS3InProcessEnv(): void {
+  for (const name of S3_ENV_VARS) {
     vi.stubEnv(name, undefined);
   }
 }
@@ -270,6 +299,78 @@ describe("vite dev 启动即校验 AWS 短信必填项（#1454）", () => {
 
   it("短信必填项只在 shell 里导出（.env 里不配）：同样放行", () => {
     // beforeEach 已在 process.env 给了 3 个假值（相当于 shell 里导出）。
+    writeDotEnv("DATABASE_URL=postgres://localhost/labors\n");
+
+    expect(() => startDevServer()).not.toThrow();
+  });
+});
+
+// #1357（#1302 的 D3）：照片存储的 4 个必填项开发和生产同一条规则，dev 挂点
+// 也按它判——本地 npm run dev 缺配置同样起不来，没有存本地磁盘的退路。
+describe("vite dev 启动即校验照片存储必填项（#1357）", () => {
+  /** .env 的内容：只写 names 列出的必填项，其余不配。 */
+  function dotEnvFor(
+    names: readonly (typeof S3_REQUIRED_ENV_VARS)[number][],
+  ): string {
+    return `${names.map((name) => `${name}=${S3_FAKE_VALUES[name]}`).join("\n")}\n`;
+  }
+
+  it.each(S3_REQUIRED_ENV_VARS)(
+    ".env 里缺 %s：dev 起不来，报错只点名它、不含已配变量的值",
+    (missing) => {
+      stubNoS3InProcessEnv();
+      // 另外三个必填项在 .env 里配好，只不配 missing。
+      writeDotEnv(
+        dotEnvFor(S3_REQUIRED_ENV_VARS.filter((name) => name !== missing)),
+      );
+
+      const message = rejectionMessage();
+
+      // 整条逐字比较：「缺：」后面只有这一个变量（文案末尾会提到可选的
+      // S3_REGION，单查变量名查不出 missing 判断错）。
+      expect(message).toBe(`${REJECT_PREFIX}${s3MissingRule(missing)}`);
+      expect(message).not.toContain(S3_FAKE_MARKER);
+    },
+  );
+
+  it(".env 里 4 个必填项只配了一半：dev 起不来，按顺序只列出没配的两个", () => {
+    stubNoS3InProcessEnv();
+    writeDotEnv(dotEnvFor(["S3_ENDPOINT", "S3_BUCKET"]));
+
+    const message = rejectionMessage();
+
+    expect(message).toBe(
+      `${REJECT_PREFIX}${s3MissingRule("S3_ACCESS_KEY_ID")}\n${s3MissingRule("S3_SECRET_ACCESS_KEY")}`,
+    );
+    expect(message).not.toContain(S3_FAKE_MARKER);
+  });
+
+  it("哪里都没配照片存储变量（没有 .env，shell 里也没导出）：dev 起不来，按顺序一次列出 4 条", () => {
+    stubNoS3InProcessEnv();
+
+    expect(rejectionMessage()).toBe(
+      `${REJECT_PREFIX}${S3_REQUIRED_ENV_VARS.map(s3MissingRule).join("\n")}`,
+    );
+  });
+
+  it(".env 里 S3_SECRET_ACCESS_KEY 只有空白（按没配算）：dev 起不来，报错点名它", () => {
+    stubNoS3InProcessEnv();
+    writeDotEnv(
+      `${dotEnvFor(["S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY_ID"])}S3_SECRET_ACCESS_KEY="  \t "\n`,
+    );
+
+    expect(rejectionMessage()).toBe(`${REJECT_PREFIX}${s3MissingRule("S3_SECRET_ACCESS_KEY")}`);
+  });
+
+  it(".env 里只配 4 个必填项、不配 S3_REGION（可选）：放行", () => {
+    stubNoS3InProcessEnv();
+    writeDotEnv(dotEnvFor(S3_REQUIRED_ENV_VARS));
+
+    expect(() => startDevServer()).not.toThrow();
+  });
+
+  it("照片必填项只在 shell 里导出（.env 里不配）：同样放行", () => {
+    // beforeEach 已在 process.env 给了 4 个假值（相当于 shell 里导出）。
     writeDotEnv("DATABASE_URL=postgres://localhost/labors\n");
 
     expect(() => startDevServer()).not.toThrow();

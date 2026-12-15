@@ -59,6 +59,11 @@ describe("startupEnv（#1397 验收：.env 里的开关不能绕过启动判定�
             STRIPE_SECRET_KEY: "sk_test_startup-env",
             STRIPE_PUBLISHABLE_KEY: "pk_test_startup-env",
             STRIPE_WEBHOOK_SECRET: "whsec_startup-env",
+            // 照片存储的 4 个必填项（#1357）同理。
+            S3_ENDPOINT: "https://s3.startup-env.example",
+            S3_BUCKET: "startup-env-photos",
+            S3_ACCESS_KEY_ID: "startup-env-s3-key-id",
+            S3_SECRET_ACCESS_KEY: "startup-env-s3-secret",
           },
           path,
         ),

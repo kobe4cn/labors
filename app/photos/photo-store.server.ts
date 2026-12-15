@@ -1,28 +1,27 @@
 import { existsSync } from "node:fs";
 
+import {
+  configured,
+  S3_REQUIRED_ENV_VARS,
+  s3RequiredMessage,
+} from "../config/external-services";
 import type { PhotoStore } from "../core/ports";
-import { DiskPhotoStore } from "./disk-photo-store";
 import { createS3Client, S3PhotoStore } from "./s3-photo-store";
 
 /**
  * 服务端照片存储单例（#79）：页面统一从这里拿 PhotoStore。
- * 4 个 S3_* 变量都配了用 S3PhotoStore，全不配用 DiskPhotoStore（PHOTO_DIR，
- * 默认 .data/photos）；只配一部分直接报错，不让「配了一半静默落到磁盘」溜过去。
+ * 开发和生产是同一条规则（#1357，#1302 的 D3）：4 个必填的 S3_*
+ *（名单 S3_REQUIRED_ENV_VARS，启动判定在 app/config/external-services.ts）
+ * 缺任何一个都抛错、点名缺的变量，没有存本地磁盘的退路（Web 服务多实例，
+ * 照片不能落在某一台的本机盘）。S3_REGION 可选：没配（空串、只有空白）
+ * 时客户端用默认 region。
  *
  * 顶层不读环境变量、不建 S3Client：路由模块在 `npm run build` 时会被静态
  * 执行（collect exports），建客户端的话没配 S3 连 build 都过不了（写法同
  * app/db/repository.server.ts）。
  */
 
-// 空字符串按「没配」算；S3_REGION 可选，不参与「全配 / 全不配」判断。
-const S3_ENV_VARS = [
-  "S3_ENDPOINT",
-  "S3_BUCKET",
-  "S3_ACCESS_KEY_ID",
-  "S3_SECRET_ACCESS_KEY",
-] as const;
-
-const ALL_ENV_VARS = [...S3_ENV_VARS, "S3_REGION", "PHOTO_DIR"] as const;
+const ALL_ENV_VARS = [...S3_REQUIRED_ENV_VARS, "S3_REGION"] as const;
 
 let singleton: PhotoStore | undefined;
 let singletonS3Client: ReturnType<typeof createS3Client> | undefined;
@@ -40,29 +39,32 @@ export function getServerPhotoStore(): PhotoStore {
   ) {
     process.loadEnvFile(".env");
   }
-  const endpoint = process.env.S3_ENDPOINT;
-  const bucket = process.env.S3_BUCKET;
-  const accessKeyId = process.env.S3_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY;
-  if (endpoint && bucket && accessKeyId && secretAccessKey) {
-    singletonS3Client = createS3Client({
-      endpoint,
-      accessKeyId,
-      secretAccessKey,
-      region: process.env.S3_REGION || undefined,
-    });
-    singleton = new S3PhotoStore({
-      client: singletonS3Client,
-      bucket,
-    });
-  } else if (!endpoint && !bucket && !accessKeyId && !secretAccessKey) {
-    singleton = new DiskPhotoStore(process.env.PHOTO_DIR || ".data/photos");
-  } else {
-    const missing = S3_ENV_VARS.filter((name) => !process.env[name]);
+  // 读值用启动判定同一个 configured()：空串和只有空白算「没配」，值前后
+  // 带空白时用 trim 后的值构造（#795），启动放行的配置这里不会报缺。
+  const endpoint = configured(process.env.S3_ENDPOINT);
+  const bucket = configured(process.env.S3_BUCKET);
+  const accessKeyId = configured(process.env.S3_ACCESS_KEY_ID);
+  const secretAccessKey = configured(process.env.S3_SECRET_ACCESS_KEY);
+  if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
+    // 报错只列变量名，不带任何变量的值（密钥、bucket、endpoint 都不进
+    // 日志）；每个缺的变量一条，文案与启动判定逐字相同。
+    const missing = S3_REQUIRED_ENV_VARS.filter(
+      (name) => !configured(process.env[name]),
+    );
     throw new Error(
-      `S3_* 环境变量只配了一部分，缺：${missing.join(", ")}。4 个要么全配（S3_ENDPOINT、S3_BUCKET、S3_ACCESS_KEY_ID、S3_SECRET_ACCESS_KEY），要么全不配（不配时照片存磁盘，PHOTO_DIR 默认 .data/photos）`,
+      `照片存储配置不完整，无法组装 PhotoStore：\n${missing.map((name) => `- ${s3RequiredMessage(name)}`).join("\n")}`,
     );
   }
+  singletonS3Client = createS3Client({
+    endpoint,
+    accessKeyId,
+    secretAccessKey,
+    region: configured(process.env.S3_REGION),
+  });
+  singleton = new S3PhotoStore({
+    client: singletonS3Client,
+    bucket,
+  });
   return singleton;
 }
 
