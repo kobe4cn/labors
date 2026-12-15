@@ -465,18 +465,27 @@ async function main(): Promise<number> {
       // 依赖外部网络」）。凭据是假的，请求全部打到桩（一律 503），补全返回
       // unavailable：候选为 0，手填地址照常往下走。
       ...addressFinderEnv(apiStub),
-      // STRIPE_* 同理显式置空（#1319 验收）：readStripeEnv 缺键时也读本地
-      // .env，配了真密钥时管理员 intent=start 会真去 Stripe 建 Customer /
-      // SetupIntent。空串按「没配」处理，收款开关关闭，start 得 503。
-      STRIPE_SECRET_KEY: "",
-      STRIPE_PUBLISHABLE_KEY: "",
-      STRIPE_WEBHOOK_SECRET: "",
+      // STRIPE_* 同理显式给值（#1319 验收、#1452）：readStripeEnv 缺键时也读
+      // 本地 .env，配了真密钥时管理员 intent=start 会真去 Stripe 建
+      // Customer / SetupIntent。三个必填项启动判定要求配（#1452），给测试
+      // 前缀的假值；STRIPE_ALLOW_TEST_KEYS 置空 = 生产不放行测试 key，收款
+      // 开关关闭：发布 503、付款页「暂时无法付款」、start 得 503，服务进程
+      // 不向 Stripe 发任何请求。每次发布被拒会多一条
+      // stripe-collection-disabled 告警日志，属预期。
+      STRIPE_SECRET_KEY: "sk_test_e2e",
+      STRIPE_PUBLISHABLE_KEY: "pk_test_e2e",
+      STRIPE_WEBHOOK_SECRET: "whsec_e2e",
       STRIPE_ALLOW_TEST_KEYS: "",
       // PAYMENT_GATEWAY 显式置空（#1352，#1302 的 D1）：它是只给 Vitest 的
       // 支付替身开关（由 vite.config.ts 的 test.env 设），e2e 起的是生产
       // 服务，设了任何非空值都拒绝启动。置空后不受跑 e2e 的 shell 里有没有
       // 导出它的影响。
       PAYMENT_GATEWAY: "",
+      // 翻译显式置空（#1551）：translator.server 在变量为 undefined 时读本地
+      // .env，配了真 Key 时 e2e 服务会真调 Google 翻译，Job 标题被译掉，断言
+      // 英文原文的用例就挂（也违反 #441）。空串 = 没配，翻译服务为 null，
+      // 各页面只显示原文。
+      GOOGLE_TRANSLATE_API_KEY: "",
       // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
       // 密钥都拒绝启动。显式给一把合法的测试密钥，跑 e2e 的 shell 里导出的
       // 值混不进来。

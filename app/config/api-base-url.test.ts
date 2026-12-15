@@ -188,6 +188,9 @@ describe("parseApiBaseUrl", () => {
     ["本机地址带路径", "http://127.0.0.1:4010/stripe"],
     ["带查询", "https://api.stripe.com?x=1"],
     ["带片段", "https://api.stripe.com#frag"],
+    // #1452：末尾只有空的 ? 或 #，URL 归一后 search / hash 是空串，事后查不出来。
+    ["末尾只有空的查询 ?", "https://api.stripe.com?"],
+    ["末尾只有空的片段 #", "http://127.0.0.1:4010#"],
     ["端口超出范围", "http://127.0.0.1:99999"],
     ["端口不是数字", "http://127.0.0.1:abc"],
     ["超长的合法形态地址", `https://${"a".repeat(10_000)}`],

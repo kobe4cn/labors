@@ -4,17 +4,19 @@
 // marketplace 的通知渠道包一层短信组合（站内照常 + newJobAvailable 发
 // 短信）、短信统一走 getServerSmsSender（#668：生产 AWS、开发打印到
 // 日志、缺配置组装即报错），Service Fee 按 Job 的 Category
-// 快照费率算。#1010 起支付网关也在这里接线：生产配了
-// STRIPE_SECRET_KEY 用 Stripe 适配器（ADR 0010），没配用不可用桩，
-// 开发用 Fake（开发配了 key 也是 Fake 加 withInstantPayment）。#1451：
-// 生产建 Stripe 网关时读可选的 STRIPE_API_BASE，经 app/config/api-base-url
-// 的 parseApiBaseUrl 校验后作为 apiBase 传入——配了就把 SDK 的请求发到
-// 这个地址，不配或空串用官方地址；不合规时建网关抛错、不发请求。
-// 生产的收款开关（isPaymentCollectionAvailable）按
+// 快照费率算。#1010 起支付网关也在这里接线（ADR 0010）；#1452 起 dev
+// 和生产走同一个 Stripe 适配器，只有 Vitest 经 PAYMENT_GATEWAY=fake 选
+// Fake（加 withInstantPayment）。三个 STRIPE 变量由启动判定保证已配，建
+// 网关时缺 STRIPE_SECRET_KEY 仍抛错兜底。#1451：建 Stripe 网关时读可选的
+// STRIPE_API_BASE，经 app/config/api-base-url 的 parseApiBaseUrl 校验后
+// 作为 apiBase 传入——配了就把 SDK 的请求发到这个地址，不配或空串用官方
+// 地址；不合规时建网关抛错、不发请求。
+// 收款开关（isPaymentCollectionAvailable）：Fake 恒可用；Stripe 网关按
 // app/payments/stripe-config 的 evaluateStripeCollection 判定：两个密钥
-// 都配、前缀模式一致、测试密钥要 STRIPE_ALLOW_TEST_KEYS=true 显式放行、
-// 还要配了 STRIPE_WEBHOOK_SECRET；去掉首尾空白后为空的值当没配。配错
-// （测试密钥、模式不一致、未知前缀）时发布入口发一次运营告警。
+// 都配、前缀模式一致、还要配了 STRIPE_WEBHOOK_SECRET，测试密钥在 dev
+// 视同放行、生产要 STRIPE_ALLOW_TEST_KEYS=true 显式放行；去掉首尾空白后
+// 为空的值当没配。配错（测试密钥、模式不一致、未知前缀）时发布入口发
+// 一次运营告警。动钱开关（isPaymentGatewayAvailable）只在 Fake 时打开。
 // #356：Warranty Claim 的 Postgres store 与 5 个工作日超时规则也在这里
 // 接线；#423：Dispute 的 Postgres store 与 Disputes 门面同样在这里接线
 // （命令层在 #424）；#393：#391 的 Job 过期规则注入 dueRules，
@@ -29,6 +31,8 @@
 import { existsSync } from "node:fs";
 
 import { parseApiBaseUrl } from "../config/api-base-url";
+import { selectsFakePaymentGateway } from "../config/external-services";
+import { startupEnv } from "../config/startup-env.server";
 import { PostgresWarrantyClaimStore } from "../db/postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "../db/postgres-dispute-store";
 import { PostgresNotifier } from "../db/postgres-notifier";
@@ -89,13 +93,22 @@ export function readStripePublishableKey(): string | undefined {
 let paymentGatewaySingleton: PaymentGateway | undefined;
 
 /**
- * 支付网关的服务端单例（#1010 接线，ADR 0010）：生产配了
- * STRIPE_SECRET_KEY 用 Stripe 适配器（只实现收款三方法），没配（含全空白）
- * 保持惰性的不可用桩（#235、#49 人的决定 A1——组装 Marketplace 不抛错，
- * grab 等不动钱的命令在生产可用，但动钱的方法一旦被调用就抛「支付网关
- * 尚未接入」；静默回退到 fake 会把动钱的路径跑在假网关上）；开发用
- * Fake。懒加载：Stripe 客户端构造时不联网，但 env 要调用时才读。只是
- * 一个无状态的 SDK 客户端（多实例约束），不缓存 PaymentIntent 或
+ * 是否选支付替身（#1452，#1302 的 D1）：只认 PAYMENT_GATEWAY 去掉首尾空白后
+ * 等于 "fake"——只有 Vitest（vite.config.ts 的 test.env）会这样设，生产设了
+ * 这个开关由启动判定拒绝。读法同启动判定：startupEnv()（process.env 优先、
+ * .env 补缺），所以 e2e / smoke 显式置空的值不会被 .env 里的 fake 顶掉。
+ */
+function usesFakePaymentGateway(): boolean {
+  return selectsFakePaymentGateway(startupEnv().PAYMENT_GATEWAY);
+}
+
+/**
+ * 支付网关的服务端单例（#1010 接线，ADR 0010；#1452 起 dev 和生产同一条
+ * 路）：PAYMENT_GATEWAY=fake（只有 Vitest）用 Fake；否则 dev 和生产都用
+ * Stripe 适配器（只实现收款相关方法，charge / payout 调用即抛）。三个
+ * STRIPE 变量由启动判定保证已配；这里缺 STRIPE_SECRET_KEY 仍抛错兜底，
+ * 只点名变量。懒加载：Stripe 客户端构造时不联网，但 env 要调用时才读。
+ * 只是一个无状态的 SDK 客户端（多实例约束），不缓存 PaymentIntent 或
  * client secret。
  */
 export function getServerPaymentGateway(): PaymentGateway {
@@ -106,41 +119,23 @@ export function getServerPaymentGateway(): PaymentGateway {
 }
 
 function buildServerPaymentGateway(): PaymentGateway {
-  if (isProduction()) {
-    const secretKey = readStripeEnv("STRIPE_SECRET_KEY");
-    if (secretKey !== undefined) {
-      // #1451：读法和启动判定（app/config/external-services.ts）一致——先去
-      // 首尾空白、空串当没配，所以启动放行的值在这里不会抛错。不合规的
-      // 值照样抛错、不建网关：带密钥的请求不能发到没校验过的地址。
-      return createStripeGateway(secretKey, {
-        apiBase: parseApiBaseUrl(
-          "STRIPE_API_BASE",
-          readStripeEnv("STRIPE_API_BASE"),
-        ),
-      });
-    }
-    const unavailable = (): Promise<never> =>
-      Promise.reject(
-        new Error(
-          "支付网关尚未接入：生产环境没有配置 STRIPE_SECRET_KEY，不能收款或打款",
-        ),
-      );
-    return {
-      charge: unavailable,
-      payout: unavailable,
-      createPaymentIntent: unavailable,
-      getPaymentIntent: unavailable,
-      findSucceededPaymentIntentByJob: unavailable,
-      refund: unavailable,
-      createCustomer: unavailable,
-      createSetupIntent: unavailable,
-      getSetupIntent: unavailable,
-      getPaymentMethodSummary: unavailable,
-      getPaymentMethodCustomerId: unavailable,
-      detachPaymentMethod: unavailable,
-    };
+  if (usesFakePaymentGateway()) {
+    return new FakePaymentGateway();
   }
-  return new FakePaymentGateway();
+  const secretKey = readStripeEnv("STRIPE_SECRET_KEY");
+  if (secretKey === undefined) {
+    // 启动判定（app/config/external-services.ts）已先拦下；这里是防御。
+    throw new Error("支付网关无法组装：没有配置 STRIPE_SECRET_KEY");
+  }
+  // #1451：读法和启动判定一致——先去首尾空白、空串当没配，所以启动放行
+  // 的值在这里不会抛错。不合规的值照样抛错、不建网关：带密钥的请求不能
+  // 发到没校验过的地址。
+  return createStripeGateway(secretKey, {
+    apiBase: parseApiBaseUrl(
+      "STRIPE_API_BASE",
+      readStripeEnv("STRIPE_API_BASE"),
+    ),
+  });
 }
 
 /** marketplace 与 warrantyClaims 共用同一份时钟（读系统时间）。 */
@@ -230,7 +225,10 @@ export function getServerMarketplace(): Marketplace {
     dueRules: [
       warrantyClaimTimeoutRule({ store: getServerWarrantyClaimStore() }),
       warrantyRepairTimeoutRule({ store: getServerWarrantyClaimStore() }),
-      recoveryStaleRule({ repo: getServerRepository(), store: getServerWarrantyClaimStore() }),
+      recoveryStaleRule({
+        repo: getServerRepository(),
+        store: getServerWarrantyClaimStore(),
+      }),
       paymentIntentReplayRule({
         repo: getServerRepository(),
         payments,
@@ -241,19 +239,23 @@ export function getServerMarketplace(): Marketplace {
         repo: getServerRepository(),
         payments,
         // settle 闭包懒取 assembled：规则只在 advanceToNow 时执行，那时
-        // 组装已完成（不会撞 TDZ）。不传 singleton：非生产它包着
+        // 组装已完成（不会撞 TDZ）。不传 singleton：Fake 网关时它包着
         // withInstantPayment，而 webhook / 调度推进走组装结果本身。
         settle: () => assembled,
       }),
       jobExpiryRule({ repo: getServerRepository() }),
-      newJobPushRule({ repo: getServerRepository(), notifier, clock: serverClock }),
+      newJobPushRule({
+        repo: getServerRepository(),
+        notifier,
+        clock: serverClock,
+      }),
     ],
   });
-  // #693：只在 Fake 网关（开发那一支）包 withInstantPayment 模拟支付
-  // webhook，发布后立即确认。生产那一支不包（#1010 起也含配了 Stripe
-  // 密钥的情况）——真实网关下由 payments.stripe.webhook 推进；收款配置
-  // 不合格（含没配密钥）时发布入口已按 checkPaymentCollectionForPublish
-  // 返回 503，不会走到这里。
+  // #693：只在 Fake 网关（#1452 起只有 Vitest 的 PAYMENT_GATEWAY=fake）包
+  // withInstantPayment 模拟支付 webhook，发布后立即确认。Stripe 网关（dev
+  // 和生产）不包——由 payments.stripe.webhook 推进（dev 靠 stripe listen
+  // 转发回调）；收款配置不合格时发布入口已按
+  // checkPaymentCollectionForPublish 返回 503，不会走到这里。
   singleton =
     payments instanceof FakePaymentGateway
       ? withInstantPayment(assembled)
@@ -333,44 +335,47 @@ export function getServerOrganizations(): Organizations {
 }
 
 /**
- * 动钱的入口（Job 详情页加价、批准 Variation、Operator 的 Payout）是否
- * 可用（#520 的 decided 决定：收款开关和动钱开关分开）。Stripe 适配器
- * 只实现收款三方法，charge / payout 调用即抛（app/payments/
- * stripe-gateway.server.ts），这些入口在生产必须保持关闭，否则会从
- * 503 变成 500。判断留在网关工厂这一层，路由不读环境（conventions：
- * NODE_ENV 只在 env.server.ts）。
+ * 动钱的入口（Job 详情页加价、批准 Variation）是否可用（#520 的 decided
+ * 决定：收款开关和动钱开关分开）。Stripe 适配器的 charge 调用即抛
+ * （app/payments/stripe-gateway.server.ts），#1452 起 dev 和生产都用它，
+ * 所以只有 Fake 网关（Vitest 的 PAYMENT_GATEWAY=fake）时可用，否则入口
+ * 必须走「暂不可用」拦截，不然会从 503 变成 500。判断留在网关工厂这一层，
+ * 路由不读环境（conventions：NODE_ENV 只在 env.server.ts）。
  */
 export function isPaymentGatewayAvailable(): boolean {
-  return !isProduction();
+  return usesFakePaymentGateway();
 }
 
 /**
- * 生产语义的收款配置判定：读齐 4 个 STRIPE_*（去掉首尾空白，空串当没配）
- * 交给 evaluateStripeCollection。放行开关只认严格等于 "true"（"1"、
- * "TRUE"、空白都不放行，#1118 人的拍板）。
+ * Stripe 收款配置判定：读齐 4 个 STRIPE_*（去掉首尾空白，空串当没配）交给
+ * evaluateStripeCollection。#1452：dev 视同已放行测试密钥（dev 本来就只
+ * 允许测试 key，启动判定拒绝正式 key）；生产的放行开关只认严格等于
+ * "true"（"1"、"TRUE"、空白都不放行，#1118 人的拍板）。
  */
-function evaluateProductionCollection() {
+function evaluateCollection() {
   return evaluateStripeCollection({
     secret: readStripeEnv("STRIPE_SECRET_KEY"),
     publishable: readStripeEnv("STRIPE_PUBLISHABLE_KEY"),
     webhookSecret: readStripeEnv("STRIPE_WEBHOOK_SECRET"),
-    allowTestKeys: readStripeEnv("STRIPE_ALLOW_TEST_KEYS") === "true",
+    allowTestKeys:
+      !isProduction() || readStripeEnv("STRIPE_ALLOW_TEST_KEYS") === "true",
   });
 }
 
 /**
- * 收款（发布 Job 时创建 PaymentIntent）是否可用（#1010；#1179 起生产
- * 语义按 evaluateStripeCollection 判定）：开发恒可用（Fake 网关加
- * withInstantPayment），生产要求两个密钥都配、前缀模式一致、测试密钥要
- * STRIPE_ALLOW_TEST_KEYS=true 显式放行、还要配了 STRIPE_WEBHOOK_SECRET。
+ * 收款（发布 Job 时创建 PaymentIntent）是否可用（#1010；#1179 起按
+ * evaluateStripeCollection 判定；#1452 起看网关而不看环境）：Fake 网关
+ * （Vitest）恒可用（加 withInstantPayment）；Stripe 网关在 dev 和生产都要求
+ * 两个密钥都配、前缀模式一致、还要配了 STRIPE_WEBHOOK_SECRET，测试密钥在
+ * dev 视同放行、生产要 STRIPE_ALLOW_TEST_KEYS=true 显式放行。
  * 发布页 loader 据此决定确认步骤要不要藏付款按钮；publish 走不走 503
  * 用 checkPaymentCollectionForPublish（告警只在发布路径发）。
  */
 export function isPaymentCollectionAvailable(): boolean {
-  if (!isProduction()) {
+  if (usesFakePaymentGateway()) {
     return true;
   }
-  return evaluateProductionCollection().available;
+  return evaluateCollection().available;
 }
 
 /**
@@ -382,10 +387,10 @@ export function paymentCollectionStatus(): {
   available: boolean;
   testMode: boolean;
 } {
-  if (!isProduction()) {
+  if (usesFakePaymentGateway()) {
     return { available: true, testMode: true };
   }
-  const result = evaluateProductionCollection();
+  const result = evaluateCollection();
   return result.available
     ? { available: true, testMode: result.testMode }
     : { available: false, testMode: false };
@@ -401,10 +406,10 @@ export function paymentCollectionStatus(): {
  * 平台按行数聚合）。缺密钥、缺回调密钥只是没配全，不发告警。
  */
 export function checkPaymentCollectionForPublish(): boolean {
-  if (!isProduction()) {
+  if (usesFakePaymentGateway()) {
     return true;
   }
-  const result = evaluateProductionCollection();
+  const result = evaluateCollection();
   if (result.available) {
     return true;
   }

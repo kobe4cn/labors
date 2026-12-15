@@ -2,13 +2,15 @@
 // 填手机号 → 填验证码 → 新号码选角色；action 按 intent 分派，成功后写
 // 30 天 cookie 会话（app/auth/session.server）并跳 redirectTo 指向的
 // 站内页面（#75：目标全程随查询参数 / 表单隐藏域携带，过 safeRedirectTo，
-// 外站一律回落 /）。界面语言读 lang cookie（#76 的机制；登录页只有未登录
-// 用户看得到，不走 users.lang）。
+// 外站一律回落 /）。目标是缺省的 / 时改落角色首页（#1480 拆 1、#1524）：
+// 已登录再打开 /login 也直接去角色首页。界面语言读 lang cookie（#76 的
+// 机制；登录页只有未登录用户看得到，不走 users.lang）。
 import { Form, Link, data, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
 import type { Route } from "./+types/login";
 
 import type { OtpService } from "../auth/otp-service";
 import { getOtpService } from "../auth/otp.server";
+import { loginRedirectTo } from "../auth/role-home";
 import {
   commitLogin,
   getCurrentUser,
@@ -72,9 +74,10 @@ function formString(form: FormData, key: string): string {
 export async function loader({ request }: Route.LoaderArgs) {
   const url = new URL(request.url);
   const redirectTo = safeRedirectTo(url.searchParams.get("redirectTo"));
-  // 已登录就不再看登录页，直接回目标页。
-  if (await getCurrentUser(request)) {
-    throw redirect(redirectTo);
+  // 已登录就不再看登录页，直接回目标页；没带目标（或被收口成 /）时是角色首页。
+  const user = await getCurrentUser(request);
+  if (user) {
+    throw redirect(loginRedirectTo(redirectTo, user.role));
   }
   // 未登录：界面语言读 lang cookie；上面已查明未登录，传 undefined 免得
   // getLang 再读一次会话。
@@ -133,7 +136,7 @@ export async function action({ request }: Route.ActionArgs) {
     const role = SELF_SIGNUP_ROLES.find((option) => option === submitted);
     const result = await otp.verifyCode(phone, code, role);
     if (result.ok) {
-      return redirect(redirectTo, {
+      return redirect(loginRedirectTo(redirectTo, result.user.role), {
         headers: { "Set-Cookie": await commitLogin(request, result.user.id) },
       });
     }

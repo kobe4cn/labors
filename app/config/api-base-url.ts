@@ -53,11 +53,15 @@ export function parseApiBaseUrl(name: string, raw: unknown): URL | undefined {
   // （IDNA），解析之后再看就只剩一个合法地址了。
   // `@` 也在这里整串拒：地址的协议、主机、端口里用不到它，而空的
   // userinfo（http://@127.0.0.1）解析后 username 是空串，事后查不出来。
+  // `?`、`#` 同理（#1452）：末尾只有一个空的 ? 或 #，解析后 search / hash
+  // 都是空串。
   if (
     raw.length > MAX_LENGTH ||
     !PRINTABLE_ASCII.test(raw) ||
     raw.includes("\\") ||
     raw.includes("@") ||
+    raw.includes("?") ||
+    raw.includes("#") ||
     !SCHEME_PREFIX.test(raw)
   ) {
     return invalid();

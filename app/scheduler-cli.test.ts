@@ -44,7 +44,8 @@ const CHILD_SMS_FAKE_VALUE = "scheduler-test-fake";
 // 给了值——留 undefined 的话各模块会去读 .env，见 repository.server.ts 的
 // getServerPool）。PATH / HOME 之外的环境变量一概不继承。短信的 3 个必填项
 // 开发和生产都要求（#1454，没有日志退路），所以默认给假值；可选的
-// AWS_SMS_ORIGINATION_IDENTITY 按没配给，要测缺配置的用例自己置空。
+// AWS_SMS_ORIGINATION_IDENTITY 按没配给，要测缺配置的用例自己置空。Stripe 的
+// 3 个必填项同理（#1452，开发和生产都要求），给测试前缀的假值。
 const CHILD_BASE_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "",
   HOME: process.env.HOME ?? "",
@@ -53,10 +54,16 @@ const CHILD_BASE_ENV: Record<string, string> = {
   AWS_SMS_ACCESS_KEY_ID: `${CHILD_SMS_FAKE_VALUE}-key-id`,
   AWS_SMS_SECRET_ACCESS_KEY: `${CHILD_SMS_FAKE_VALUE}-secret`,
   AWS_SMS_ORIGINATION_IDENTITY: "",
+  STRIPE_SECRET_KEY: "sk_test_scheduler-test-fake",
+  STRIPE_PUBLISHABLE_KEY: "pk_test_scheduler-test-fake",
+  STRIPE_WEBHOOK_SECRET: "whsec_scheduler-test-fake",
 };
 
 /** 跑一次调度进程，返回退出码和 stderr（子进程起不来或被杀掉都会让用例失败）。 */
-function runScheduler(env: Record<string, string>): { status: number; stderr: string } {
+function runScheduler(env: Record<string, string>): {
+  status: number;
+  stderr: string;
+} {
   const result = spawnSync(TSX, [CLI], {
     cwd: ROOT,
     encoding: "utf8",
@@ -122,7 +129,9 @@ describe.each([
 ])("调度进程启动即校验 AWS 短信必填项（%s）", (_label, nodeEnv) => {
   // 生产还必须配银行账号加密密钥（#1380，规则排在短信前面）：给了合法的
   // 密钥，stderr 里才只剩短信的报错。
-  const VALID_BANK_KEYS = { BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS };
+  const VALID_BANK_KEYS = {
+    BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+  };
 
   it("3 个必填项全不配：退出码 1，stderr 按顺序列出 3 条", () => {
     // 坏值显式给（空串也算）：留 undefined 会被 startupEnv 从宿主机 .env 补上。
@@ -169,7 +178,11 @@ describe("调度进程启动即校验银行账号加密密钥（#1380）", () =>
   const BAD_KEYS = [
     { label: "没配（空串）", value: "", rule: KEYS_MISSING_RULE },
     { label: "格式不对", value: "not-a-key", rule: KEYS_FORMAT_RULE },
-    { label: "等于开发回退密钥", value: DEV_BANK_ACCOUNT_ENCRYPTION_KEYS, rule: KEYS_DEV_RULE },
+    {
+      label: "等于开发回退密钥",
+      value: DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+      rule: KEYS_DEV_RULE,
+    },
   ];
 
   it.each(BAD_KEYS)(
@@ -182,7 +195,10 @@ describe("调度进程启动即校验银行账号加密密钥（#1380）", () =>
         BANK_ACCOUNT_ENCRYPTION_KEYS: value,
       });
 
-      expect({ status, stderr }).toEqual({ status: 1, stderr: `${REJECT_PREFIX}${rule}\n` });
+      expect({ status, stderr }).toEqual({
+        status: 1,
+        stderr: `${REJECT_PREFIX}${rule}\n`,
+      });
       expect(stderr).not.toContain(DEV_KEY_BODY);
     },
   );
@@ -199,5 +215,25 @@ describe("调度进程启动即校验银行账号加密密钥（#1380）", () =>
     // 证明执行越过了启动判定。
     expect(stderr).not.toContain(REJECT_PREFIX);
     expect(stderr).not.toContain("BANK_ACCOUNT_ENCRYPTION_KEYS");
+  });
+});
+
+describe("调度进程启动即校验 Stripe 必填项（#1452）", () => {
+  it("生产缺 STRIPE_WEBHOOK_SECRET：退出码 1，stderr 只点名它、不含已配 key 的值", () => {
+    const { status, stderr } = runScheduler({
+      NODE_ENV: "production",
+      PAYMENT_GATEWAY: "",
+      BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+      STRIPE_WEBHOOK_SECRET: "",
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr:
+        `${REJECT_PREFIX}- Stripe 配置缺：STRIPE_WEBHOOK_SECRET。开发和生产都必须配 ` +
+        "STRIPE_SECRET_KEY、STRIPE_PUBLISHABLE_KEY、STRIPE_WEBHOOK_SECRET" +
+        "（只有自动化测试用 PAYMENT_GATEWAY 选支付替身时不查）\n",
+    });
+    expect(stderr).not.toContain("scheduler-test-fake");
   });
 });

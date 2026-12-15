@@ -55,6 +55,10 @@ describe("startupEnv（#1397 验收：.env 里的开关不能绕过启动判定�
             AWS_SMS_REGION: "ap-southeast-2",
             AWS_SMS_ACCESS_KEY_ID: "test-key",
             AWS_SMS_SECRET_ACCESS_KEY: "test-secret",
+            // Stripe 的 3 个必填项（#1452）：PAYMENT_GATEWAY 置空时照查。
+            STRIPE_SECRET_KEY: "sk_test_startup-env",
+            STRIPE_PUBLISHABLE_KEY: "pk_test_startup-env",
+            STRIPE_WEBHOOK_SECRET: "whsec_startup-env",
           },
           path,
         ),

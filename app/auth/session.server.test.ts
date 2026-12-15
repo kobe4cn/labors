@@ -84,7 +84,8 @@ describe("登录会话 cookie", () => {
 
   it("生产构建且未设 SESSION_SECRET 时抛错", async () => {
     vi.stubEnv("PROD", true);
-    vi.stubEnv("SESSION_SECRET", undefined);
+    // 空串按没配算；不 stub 成 undefined：那样会读宿主机 .env 补回真值（#1551）。
+    vi.stubEnv("SESSION_SECRET", "");
     const { commitLogin } = await loadSessionServer();
 
     await expect(
@@ -105,7 +106,8 @@ describe("登录会话 cookie", () => {
 
   it("NODE_ENV=production（不看构建模式）且未设 SESSION_SECRET 时抛错", async () => {
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("SESSION_SECRET", undefined);
+    // 空串按没配算；不 stub 成 undefined：那样会读宿主机 .env 补回真值（#1551）。
+    vi.stubEnv("SESSION_SECRET", "");
     const { commitLogin } = await loadSessionServer();
 
     await expect(
