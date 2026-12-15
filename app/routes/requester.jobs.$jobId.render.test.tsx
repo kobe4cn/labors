@@ -186,6 +186,9 @@ type DetailActionData =
       intent: "raiseWarrantyClaim";
       reason: "notAccepted" | "periodEnded" | "alreadyOpen";
     }
+  // #1583 确认返修完成：409 只有一种（这张 Claim 已不是「已提交返修」），
+  // 不带 reason。
+  | { conflict: true; intent: "confirmWarrantyRepair" }
   | { fieldErrors: { description: string } };
 
 function renderDetail(
@@ -2444,17 +2447,19 @@ function claimStatusOf(item: string): string {
   );
 }
 
-/** 一条 Claim 的说明（列表项末尾那个说明块里的文字，原文加译文）：
- *  去掉标签、把撇号与 & 的转义还原成原文（同 alertTexts）；结构对不上
- *  时返回空串。 */
+/** 一条 Claim 的说明（说明块里的文字，原文加译文）：去掉标签、把撇号
+ *  与 & 的转义还原成原文（同 alertTexts）；结构对不上时返回空串。
+ *  已提交返修的那条在说明块后面带「确认返修完成」表单（#1583），只取到
+ *  表单之前。 */
 function claimDescriptionOf(item: string): string {
   const opening = '<div class="mt-1 text-sm text-foreground">';
   const start = item.indexOf(opening);
   if (start < 0) {
     return "";
   }
+  const formStart = item.indexOf("<form", start);
   return item
-    .slice(start + opening.length)
+    .slice(start + opening.length, formStart < 0 ? undefined : formStart)
     .replaceAll(/<[^>]*>/g, "")
     .replaceAll("&#x27;", "'")
     .replaceAll("&amp;", "&");
@@ -2464,6 +2469,24 @@ function claimDescriptionOf(item: string): string {
 function paragraphsStartingWith(html: string, prefix: string): string[] {
   return textsOf(html, "p").filter((text) => text.startsWith(prefix));
 }
+/** 确认返修完成的表单在页面上的个数（intent=confirmWarrantyRepair 隐藏域，
+ *  #1583；没有 repairSubmitted 的 Claim 时为 0，有则恰好 1）。 */
+function confirmForms(html: string): number {
+  return html.match(/value="confirmWarrantyRepair"/g)?.length ?? 0;
+}
+
+/** 一条 Claim 停在 status 的质保数据（其余同 RAISED_CLAIM，#1583）。 */
+function warrantyWithClaimStatus(status: WarrantyClaimStatus): WarrantyView {
+  return {
+    ...RAISED_CLAIM,
+    claims: [{ ...RAISED_CLAIM.claims[0]!, status }],
+  };
+}
+
+const CONFIRM_REPAIR = "Confirm repair is done";
+const CONFIRM_CONFLICT =
+  "This Warranty Claim can't be confirmed right now. Refresh to see its latest status.";
+
 
 const WARRANTY_ENDS_ON = "9 Feb 2027";
 const WARRANTY_IN_PERIOD: WarrantyView = {
@@ -2767,6 +2790,105 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
       expect(hasClaimForm(html)).toBe(false);
     }
   });
+
+  // 确认返修完成（#1583，#1487 拆 2/2）：原 Worker 提交返修（repairSubmitted）
+  // 后按钮出现在这张 Claim 里；Requester 确认后（closed）区块仍显示这张、
+  // 不再给按钮，仍在期内的话发起表单和它同时出现。
+  it("repairSubmitted：状态「Repair submitted, waiting for your review」，确认按钮恰好一个，没有发起表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: warrantyWithClaimStatus("repairSubmitted"),
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe(
+      "Repair submitted, waiting for your review",
+    );
+    expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
+    expect(
+      textsOf(card, "button").filter((text) => text === CONFIRM_REPAIR),
+    ).toHaveLength(1);
+    // 表单只有 intent：不带 claimId（服务端按 jobId 找未结束的 Claim）。
+    expect(confirmForms(html)).toBe(1);
+    expect(html).not.toContain('name="claimId"');
+    expect(hasClaimForm(html)).toBe(false);
+  });
+
+  it("open / accepted / closed：各自的状态名，都没有确认按钮", () => {
+    const cases: ReadonlyArray<["open" | "accepted" | "closed", string]> = [
+      ["open", "Waiting for Worker response"],
+      ["accepted", "Worker accepted the repair"],
+      ["closed", "Warranty Claim closed"],
+    ];
+    for (const [status, name] of cases) {
+      const html = renderDetail({
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: warrantyWithClaimStatus(status),
+      });
+
+      const cards = warrantyCards(html, "Warranty");
+      expect(cards).toHaveLength(1);
+      const items = claimItems(cards[0]!);
+      expect(items).toHaveLength(1);
+      expect(claimStatusOf(items[0]!)).toBe(name);
+      expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
+      expect(textsOf(cards[0]!, "button")).not.toContain(CONFIRM_REPAIR);
+      expect(confirmForms(html)).toBe(0);
+    }
+  });
+
+  it("Requester 确认后（closed，仍在期内）：状态「Warranty Claim closed」，没有确认按钮，发起表单和它同时出现", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [{ ...RAISED_CLAIM.claims[0]!, status: "closed" }],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("Warranty Claim closed");
+    // 这张 Claim 的发起时间和说明照旧显示。
+    expect(paragraphsStartingWith(card, "Requested on ")).toEqual([
+      `Requested on ${RAISED_AT}`,
+    ]);
+    expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
+    // 区块里唯一的按钮是发起表单的提交：确认按钮不在。
+    expect(textsOf(card, "button")).toEqual(["Request a Warranty Claim"]);
+    expect(confirmForms(html)).toBe(0);
+    expect(hasClaimForm(html)).toBe(true);
+    // 关闭的 Claim 不算未结束：期内仍给发起表单，不是「已结束」。
+    expect(textsOf(card, "p")).not.toContain(
+      "The warranty period has ended.",
+    );
+  });
+
+  it("确认撞上状态变化（409）：页面只有确认专用的一条提示，不是通用的编辑冲突", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },
+      "en",
+      { conflict: true, intent: "confirmWarrantyRepair" },
+    );
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(alertTexts(html)).toHaveLength(1);
+    expect(alertTexts(html)).toContain(CONFIRM_CONFLICT);
+    expect(alertTexts(html)).not.toContain(
+      "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
+    );
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
@@ -2821,7 +2943,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(items).toHaveLength(2);
     expect(items.map(claimStatusOf)).toEqual([
       "等待工人回应",
-      "返修申请已结束",
+      "返修申请已关闭",
     ]);
     expect(paragraphsStartingWith(card, "发起时间：")).toEqual([
       `发起时间：${RAISED_AT}`,
@@ -2841,7 +2963,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(html).not.toContain("Warranty Claim closed");
   });
 
-  it("#1543 只有已结束的 Claim、质保期外：仍列出这条 Claim（状态「返修申请已结束」），提示「质保期已结束」，没有表单", () => {
+  it("#1543 只有已结束的 Claim、质保期外：仍列出这条 Claim（状态「返修申请已关闭」），提示「质保期已结束」，没有表单", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -2856,11 +2978,91 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     const [card] = cards;
     const items = claimItems(card);
     expect(items).toHaveLength(1);
-    expect(claimStatusOf(items[0]!)).toBe("返修申请已结束");
+    expect(claimStatusOf(items[0]!)).toBe("返修申请已关闭");
     expect(items.map(claimDescriptionOf)).toEqual([CLOSED_CLAIM_TEXT]);
     expect(textsOf(card, "p")).toContain("质保期已结束。");
     expect(hasClaimForm(html)).toBe(false);
     expect(textsOf(card, "button")).not.toContain("发起返修申请");
+  });
+
+  // 确认返修完成（#1583，#1487 拆 2/2）：中文的按钮、确认后的状态名和
+  // 409 提示。
+  it("repairSubmitted：状态「已提交返修，等待你确认」，确认按钮「确认返修完成」恰好一个，没有发起表单", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: warrantyWithClaimStatus("repairSubmitted"),
+      },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("已提交返修，等待你确认");
+    expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
+    expect(
+      textsOf(card, "button").filter((text) => text === "确认返修完成"),
+    ).toHaveLength(1);
+    expect(confirmForms(html)).toBe(1);
+    expect(html).not.toContain('name="claimId"');
+    expect(hasClaimForm(html)).toBe(false);
+    // 英文按钮不出现（字典按语言取，不串）。
+    expect(html).not.toContain(CONFIRM_REPAIR);
+  });
+
+  it("Requester 确认后（closed，仍在期内）：状态「返修申请已关闭」，没有确认按钮，发起表单和它同时出现", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [{ ...RAISED_CLAIM.claims[0]!, status: "closed" }],
+        },
+      },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("返修申请已关闭");
+    expect(paragraphsStartingWith(card, "发起时间：")).toEqual([
+      `发起时间：${RAISED_AT}`,
+    ]);
+    expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
+    expect(textsOf(card, "button")).toEqual(["发起返修申请"]);
+    expect(confirmForms(html)).toBe(0);
+    expect(hasClaimForm(html)).toBe(true);
+    expect(textsOf(card, "p")).not.toContain("质保期已结束。");
+    // 旧的译名「已结束」与英文状态名都不出现。
+    expect(textsOf(card, "span")).not.toContain("返修申请已结束");
+    expect(html).not.toContain("Warranty Claim closed");
+  });
+
+  it("确认撞上状态变化（409）：页面只有中文的确认专用提示，不是通用的编辑冲突", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },
+      "zh-CN",
+      { conflict: true, intent: "confirmWarrantyRepair" },
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    expect(alertTexts(html)).toHaveLength(1);
+    expect(alertTexts(html)).toContain(
+      "这张返修申请现在不能确认，刷新后查看最新状态。",
+    );
+    expect(alertTexts(html)).not.toContain(
+      "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
+    );
+    expect(alertTexts(html)).not.toContain(CONFIRM_CONFLICT);
   });
 
   it("质保期外：「质保期已结束」，没有表单", () => {

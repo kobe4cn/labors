@@ -297,11 +297,12 @@ export default {
   // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
   "requester.jobDetail.dispute.escalateConflict":
     "This job can no longer be escalated here. Refresh to see the latest status.",
-  // 质保区块（#1542，#1484 拆 1/2）：已验收的 Job 显示质保到期日；仍在
-  // 质保期内且没有未结束的 Warranty Claim 时给发起表单，否则显示当前
-  // 那张 Claim。一律写完整的「Warranty Claim」，不单独写 Claim
-  //（GLOSSARY「Dispute」把它列为要避免的词）。九种状态名各一条：键的
-  // 齐全由 app/requester/warranty-claim-status.ts 的 Record 保证。
+  // 质保区块（#1542，#1484 拆 1/2）：已验收的 Job 显示质保到期日；列出
+  // 这张 Assignment 的全部 Warranty Claim（#1543），没有未结束的 Claim
+  // 且仍在质保期内时给发起表单。一律写完整
+  // 的「Warranty Claim」，不单独写 Claim（GLOSSARY「Dispute」把它列为要
+  // 避免的词）。九种状态名各一条：键的齐全由
+  // app/requester/warranty-claim-status.ts 的 Record 保证。
   "requester.jobDetail.warranty.title": "Warranty",
   "requester.jobDetail.warranty.endsOnPrefix": "Warranty ends on ",
   // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
@@ -344,6 +345,11 @@ export default {
     "The warranty period for this job has ended, so a Warranty Claim can't be requested.",
   "requester.jobDetail.warranty.conflict.alreadyOpen":
     "This job already has a Warranty Claim. Refresh to see its status.",
+  // 确认返修完成（#1583，#1487 拆 2/2）：原 Worker 提交返修后，按钮出现
+  // 在已提交返修的那条里；撞上状态变化（已不是「已提交返修」）的 409。
+  "requester.jobDetail.warranty.confirmRepair": "Confirm repair is done",
+  "requester.jobDetail.warranty.confirmConflict":
+    "This Warranty Claim can't be confirmed right now. Refresh to see its latest status.",
   // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
   //「Block」）：未标记时两个按钮；已标记时显示当前状态和「取消」
   //（互斥，后写覆盖，UI 只有一个状态）。不带 Worker 名字。

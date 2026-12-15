@@ -620,9 +620,9 @@ export function meta({ loaderData }: Route.MetaArgs) {
 
 /** action 认识的 intent（#394，#590 加 rate，#601 加 approveVariation /
  * rejectVariation，#431 拆 1/2 加 escalate，#739 加 markWorker /
- * unmarkWorker，#768 加 reject，#1542 加 raiseWarrantyClaim）：必填——
- * 缺失（null）或未知都 400。验收的 POST 由 useSubmit({ intent: "accept" })
- * 显式发出。 */
+ * unmarkWorker，#768 加 reject，#1542 加 raiseWarrantyClaim，#1583 加
+ * confirmWarrantyRepair）：必填——缺失（null）或未知都 400。验收的 POST
+ * 由 useSubmit({ intent: "accept" }) 显式发出。 */
 const KNOWN_INTENTS = new Set([
   "accept",
   "changePrice",
@@ -635,6 +635,7 @@ const KNOWN_INTENTS = new Set([
   "unmarkWorker",
   "reject",
   "raiseWarrantyClaim",
+  "confirmWarrantyRepair",
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的四个（等于原价、
@@ -716,6 +717,17 @@ function warrantyClaimConflictData(reason: WarrantyClaimConflictReason) {
 const WARRANTY_CLAIM_CONFLICT_REASONS: readonly WarrantyClaimConflictReason[] =
   ["notAccepted", "periodEnded", "alreadyOpen"];
 
+/** 确认返修完成撞上状态变化的 409（#1583，#1487 拆 2/2；形状同 escalate：
+ * conflict + intent，不带 reason——页面加载后 Claim 已不是「已提交返修」
+ *（被别处确认、没有未结束的 Claim、已另派返修）时都用这一条，不回显
+ * Core 的英文 message）。 */
+function confirmRepairConflictData() {
+  return data(
+    { conflict: true, intent: "confirmWarrantyRepair" as const },
+    { status: 409 },
+  );
+}
+
 /** actionData 里发起 Warranty Claim 的冲突原因（组件取 409 文案用）。
  *  accept 的 409 不带 intent，TS 的 in 收窄排不掉它，按 reason 键读出来
  *  只剩 unknown——这里改按白名单在运行时读；不是这三种时返回 undefined
@@ -771,7 +783,8 @@ export async function action({ request, params }: Route.ActionArgs) {
   // #431 拆 1/2 起 escalate 走 Disputes 门面（escalateDispute）：
   // 不传时 commandsFor 对它一律 403；#767 拆 2+3 起 organizations 传
   // getServerOrganizations（onBehalfOf 的成员关系由命令层实时查库）。
-  // #1542 起 raiseWarrantyClaim 走 WarrantyClaims 门面（同样不传就 403）。
+  // #1542 起 raiseWarrantyClaim、#1583 起 confirmWarrantyRepair 走
+  // WarrantyClaims 门面（同样不传就 403）。
   const commands = commandsFor(
     user,
     getServerMarketplace(),
@@ -1145,6 +1158,51 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
   }
+  if (intent === "confirmWarrantyRepair") {
+    // 确认返修完成（#1583，#1487 拆 2/2）。表单只有 intent、不带 claimId：
+    // assignmentId 同发起，服务端按 jobId 取本单在用的那条 Assignment，
+    // 再按它找未结束的 Claim。没有 Assignment（不可能已验收）、没有未
+    // 结束的 Claim、或者 Claim 还不是 repairSubmitted（open / accepted）
+    // 都按冲突处理；reassigned 不算未结束，这里仍显式比状态——Core 的
+    // confirm 遇到 reassigned 走的是另派确认（#459，会记账），而 #1546
+    // 起另派入口已上线，必须在路由里先挡住。不动钱、不记账（ADR 0004：
+    // 原 Worker 返修只是期限）。
+    const assignment = assignments.find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    );
+    const submittedClaim =
+      assignment === undefined
+        ? undefined
+        : await getServerWarrantyClaimStore().findOpenByAssignment(
+            assignment.id,
+          );
+    if (
+      submittedClaim === undefined ||
+      submittedClaim.status !== "repairSubmitted"
+    ) {
+      return confirmRepairConflictData();
+    }
+    try {
+      // 归属由 Core 比对 requesterId（ADR 0007：onBehalfOf 时是 orgId，
+      // 组织单以 Organization 名义确认）；是否仍是 repairSubmitted 由
+      // Core 按最新数据条件更新。
+      await commands.confirmWarrantyRepair(submittedClaim.id, { onBehalfOf });
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // 映射按 error.name 判断、不用 instanceof（写法同发起分支）。
+      // 不存在与非本人（WarrantyClaimAccessError）→ 404：归属门之外的
+      // 第二道防线；并发落败（预检之后被别处确认，WarrantyClaimStateError）
+      // → 409；其他错误原样抛出。
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "WarrantyClaimAccessError") {
+        throw data(null, { status: 404 });
+      }
+      if (errorName === "WarrantyClaimStateError") {
+        return confirmRepairConflictData();
+      }
+      throw error;
+    }
+  }
   // 收藏 / 拉黑接单的 Worker（#739）：目标 Worker 取自服务端读到的本单
   // 在用的 Assignment（写法同 rate 分支），表单不提交 workerId——夹带的
   // 字段被忽略。kind 用 getAll 取（挡重复字段与 File，写法同 rate 的
@@ -1393,9 +1451,9 @@ export default function RequesterJobDetailPage() {
 
   // 409 的冲突文案按 intent 区分（#591、#602、#824、#768）：rate 是评分
   // 专用的（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation、
-  // escalate、reject、raiseWarrantyClaim（再按 reason 分三种，#1542）的
-  // 各自一条，accept（无 intent）与改价 / 取消沿用各自文案。不用嵌套
-  // 三元，这里先算好再渲染。
+  // escalate、reject、raiseWarrantyClaim（再按 reason 分三种，#1542）、
+  // confirmWarrantyRepair（#1583）的各自一条，accept（无 intent）与改价 /
+  // 取消沿用各自文案。不用嵌套三元，这里先算好再渲染。
   //
   // 批准超出累计上限（#727）排在最前：它不是状态冲突（Assignment 没变，
   // 409 重读 loader 后 Variation 卡片与「拒绝」按钮仍在），action 返回的
@@ -1416,6 +1474,9 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.dispute.escalateConflict");
     } else if (actionData.intent === "reject") {
       conflictText = t(lang, "requester.jobDetail.reject.conflict");
+    } else if (actionData.intent === "confirmWarrantyRepair") {
+      // 确认返修完成的冲突（#1583）一条文案：不能落到通用的 editConflict。
+      conflictText = t(lang, "requester.jobDetail.warranty.confirmConflict");
     } else if (claimConflict !== undefined) {
       // 发起 Warranty Claim 的三种冲突（#1542）按 reason 各一条文案。
       conflictText = t(
@@ -2184,9 +2245,10 @@ export default function RequesterJobDetailPage() {
           的 Job 才有（warranty 为 null 时不渲染）。显示到期日；列出这个
           Assignment 的全部 Warranty Claim（含已结束的，新的在前；每条
           状态、发起时间、说明——用户内容，译文按阅读者语言，原文可
-          展开；列表骨架同 Worker 详情页的返修区块）。没有未结束的
-          Claim 时，仍在质保期内给发起表单，期外只显示到期日和「已
-          结束」。说明框是单行
+          展开；列表骨架同 Worker 详情页的返修区块；状态是「已提交返
+          修」的那条带「确认返修完成」，#1583）。没有未结束的 Claim 时，
+          仍在质保期内给发起表单，期外只显示到期日和「已结束」。说明
+          框是单行
           Input：Core 拒绝 TAB / 换行，不用 textarea。assignmentId 不从
           表单取（服务端按 jobId 找本单在用的 Assignment）。409 的冲突
           文案在上方冲突区——409 会强制重读 loader，表单可能已换成
@@ -2233,6 +2295,24 @@ export default function RequesterJobDetailPage() {
                       />
                     </div>
                   </div>
+                  {/* 确认返修完成（#1583，#1487 拆 2/2）：只在原 Worker 提交
+                      返修（repairSubmitted）的那条上出现，这样的 Claim 至多
+                      一张。表单只有 intent，不带 claimId（服务端按 jobId 找
+                      未结束的 Claim 并先认状态）。状态被别处推进时 409，
+                      文案在上方冲突区——409 会强制重读 loader，按钮可能
+                      已换成关闭的 Claim 或发起表单。 */}
+                  {claim.status === "repairSubmitted" && (
+                    <Form method="post">
+                      <input
+                        type="hidden"
+                        name="intent"
+                        value="confirmWarrantyRepair"
+                      />
+                      <Button type="submit" disabled={busy}>
+                        {t(lang, "requester.jobDetail.warranty.confirmRepair")}
+                      </Button>
+                    </Form>
+                  )}
                 </li>
               ))}
             </ul>
