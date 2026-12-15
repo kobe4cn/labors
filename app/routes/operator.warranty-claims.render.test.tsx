@@ -218,10 +218,10 @@ describe("/operator/warranty-claims 渲染（en）", () => {
 });
 
 describe("/operator/warranty-claims 渲染（zh-CN）", () => {
-  it("标题与表头：Warranty Claim 保留英文、表头「工单 / 发单方 / 原工人 / 状态 / 提出时间」", () => {
+  it("标题与表头：Warranty Claim 译作「返修申请」、表头「工单 / 发单方 / 原工人 / 状态 / 提出时间」", () => {
     const html = renderList(ROWS, "zh-CN");
 
-    expect(html).toContain(">Warranty Claim</h1>");
+    expect(html).toContain(">返修申请</h1>");
     expect(headers(html)).toEqual(["工单", "发单方", "原工人", "状态", "提出时间"]);
   });
 
@@ -263,9 +263,7 @@ describe("/operator/warranty-claims 渲染（zh-CN）", () => {
     const html = renderList([], "zh-CN");
 
     expect(dataRows(html)).toHaveLength(1);
-    expect(text(dataRows(html)[0][0])).toBe(
-      "没有等待运营处理的 Warranty Claim。",
-    );
+    expect(text(dataRows(html)[0][0])).toBe("没有等待运营处理的返修申请。");
   });
 });
 
@@ -373,8 +371,8 @@ describe("/operator/warranty-claims/:claimId 渲染（zh-CN）", () => {
       },
     });
 
-    expect(html).toContain(">Warranty Claim</h1>");
-    expect(html).toContain(">返回 Warranty Claim 队列</a>");
+    expect(html).toContain(">返修申请</h1>");
+    expect(html).toContain(">返回返修申请队列</a>");
     expect(definitionRows(html)).toEqual([
       ["工单", "Paint the fence"],
       ["发单方", "发单方 1"],
