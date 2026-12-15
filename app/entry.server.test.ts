@@ -124,6 +124,22 @@ function stubStripeEnv(missing: Record<string, string> = {}): void {
   }
 }
 
+/**
+ * 照片存储的 4 个必填项（#1357）：开发和生产都要求，没有存本地磁盘的
+ * 退路。显式给值、不留 undefined——缺的键会被 startupEnv 从宿主机 .env 补上。
+ */
+function stubPhotoEnv(): void {
+  const values: Record<string, string> = {
+    S3_ENDPOINT: "https://s3.entry-test.example",
+    S3_BUCKET: "entry-test-photos",
+    S3_ACCESS_KEY_ID: "entry-test-key-id",
+    S3_SECRET_ACCESS_KEY: "entry-test-secret",
+  };
+  for (const [name, value] of Object.entries(values)) {
+    vi.stubEnv(name, value);
+  }
+}
+
 /** 动态 import entry.server，返回抛出的错误（没抛则返回 undefined）。 */
 async function importEntryServer(): Promise<unknown> {
   try {
@@ -159,6 +175,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
     stubStripeEnv();
+    stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", SWITCH_VALUE);
 
@@ -177,6 +194,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
     stubStripeEnv();
+    stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
 
@@ -191,6 +209,7 @@ describe("生产环境启动即校验 Stripe 必填项（#1452）", () => {
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
     stubStripeEnv({ STRIPE_WEBHOOK_SECRET: "" });
+    stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
 
@@ -237,6 +256,7 @@ describe("生产环境启动即校验银行账号加密密钥（#1380）", () =>
       vi.stubEnv("NODE_ENV", "production");
       stubSmsEnv({});
       stubStripeEnv();
+      stubPhotoEnv();
       vi.stubEnv("PAYMENT_GATEWAY", "");
       // 显式给坏值（空串也显式给）：已有的键不会被 startupEnv 从 .env 补成合法值。
       vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", value);
@@ -270,6 +290,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
       vi.stubEnv("NODE_ENV", "production");
       stubSmsEnv({ [missing]: "" });
       stubStripeEnv();
+      stubPhotoEnv();
       // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：这里测的是短信
       // 校验，先把支付替身开关置空（按没配算），不然会先被统一判定拦下。
       vi.stubEnv("PAYMENT_GATEWAY", "");
@@ -290,6 +311,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv(Object.fromEntries(SMS_REQUIRED_ENV_VARS.map((name) => [name, ""])));
     stubStripeEnv();
+    stubPhotoEnv();
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
 
@@ -305,6 +327,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({ AWS_SMS_ORIGINATION_IDENTITY: "" });
     stubStripeEnv();
+    stubPhotoEnv();
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
 

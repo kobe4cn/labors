@@ -57,6 +57,11 @@ const CHILD_BASE_ENV: Record<string, string> = {
   STRIPE_SECRET_KEY: "sk_test_scheduler-test-fake",
   STRIPE_PUBLISHABLE_KEY: "pk_test_scheduler-test-fake",
   STRIPE_WEBHOOK_SECRET: "whsec_scheduler-test-fake",
+  // 照片存储的 4 个必填项同理（#1357，开发和生产都要求，没有磁盘退路）。
+  S3_ENDPOINT: "https://s3.scheduler-test.example",
+  S3_BUCKET: "scheduler-test-photos",
+  S3_ACCESS_KEY_ID: "scheduler-test-s3-key-id",
+  S3_SECRET_ACCESS_KEY: "scheduler-test-s3-secret",
 };
 
 /** 跑一次调度进程，返回退出码和 stderr（子进程起不来或被杀掉都会让用例失败）。 */
