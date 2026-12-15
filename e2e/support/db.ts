@@ -130,6 +130,27 @@ export async function advanceRefunds(): Promise<void> {
 }
 
 /**
+ * 把一张 Job 的 Time Window 挪到过去（#1574，#1501 拆 2/3）：开工时间 2
+ * 小时前、结束时间 1 小时前，下一次 advanceRefunds() 时过期规则判它到期
+ *（条件：open 且 now >= start，app/core/job-expiry.ts）。publishJob 不接受
+ * 过去的开工时间，jobs 表在时间窗上也没有约束，所以只能直接改库：只动
+ * 本单的两列，状态和账本不碰——转 expired、写退款分录都留给推进规则，
+ * 用例才能断言这些是推进做出来的。
+ *
+ * 造到期只改这一张单：不往 system_state 注入未来时间（那是共享的，之后
+ * 的推进会抛 clock moved backwards）。
+ */
+export async function moveJobStartToPast(jobId: string): Promise<void> {
+  const result = await pool.query(
+    "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() - interval '1 hour' where id = $1",
+    [jobId],
+  );
+  if (result.rowCount !== 1) {
+    throw new Error(`moveJobStartToPast 没有改到 Job（rowCount=${result.rowCount}）`);
+  }
+}
+
+/**
  * 组装走真实命令的 Disputes 门面（#824 的 Rework 支线夹具用）：依赖注入
  * 与 marketplace() 同一套（repo、真实墙钟、同一个 S3 桩），store 用
  * PostgresDisputeStore——与服务端 getServerDisputes 同一个表。
