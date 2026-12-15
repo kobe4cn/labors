@@ -713,6 +713,28 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     return rows.map(claimFromRow);
   }
 
+  async listRepairsByWorker(
+    workerId: string,
+  ): Promise<Array<{ repair: WarrantyRepair; claim: WarrantyClaim }>> {
+    if (!isPlausibleId(workerId)) return [];
+    // inner join 一次带上每张返修单的 Claim（不逐条查），顺带把 Claim 已
+    // 不存在的返修单排除掉，与内存实现对齐；worker_id 上没有索引，不另
+    // 加迁移（#1594）。ORDER BY seq DESC = 最新派的在前，与内存实现的对齐。
+    const rows = await this.db
+      .select({ repair: schema.warrantyRepairs, claim: schema.warrantyClaims })
+      .from(schema.warrantyRepairs)
+      .innerJoin(
+        schema.warrantyClaims,
+        eq(schema.warrantyRepairs.claimId, schema.warrantyClaims.id),
+      )
+      .where(eq(schema.warrantyRepairs.workerId, workerId))
+      .orderBy(desc(schema.warrantyRepairs.seq));
+    return rows.map((row) => ({
+      repair: repairFromRow(row.repair),
+      claim: claimFromRow(row.claim),
+    }));
+  }
+
   async recoveryEventsForWorker(
     workerId: string,
   ): Promise<WarrantyRecoveryEvent[]> {
