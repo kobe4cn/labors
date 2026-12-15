@@ -12,7 +12,7 @@
 // 是按页面上的返修费提交的，不能替他提交没见过的返修单（取消后另派给同一
 // 个人时会换一张，#1546 / #1586）。先例：抢单表单的 expectedPrice、财务取消
 // 表单的 repairId。
-// 列表入口（/worker/assignments 的返修分组）由 #1594 接上。
+// 列表入口是 /worker/assignments 的返修分组（#1594）。
 import {
   data,
   Form,
