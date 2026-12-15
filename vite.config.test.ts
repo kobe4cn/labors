@@ -1,8 +1,9 @@
 // vite dev server 的启动挂点（#1352、#1454）：npm run dev 起服务前先做外部
 // 服务配置的统一判定（规则在 app/config/external-services.ts），不通过 dev
 // 就起不来。这里直接调插件的 configureServer，.env 写在临时目录里，不真的
-// 起 dev server；另外锁住两件只写在 vite.config.ts 里的事：插件确实登记进
-// 了 plugins，Vitest 的 test.env 确实把 PAYMENT_GATEWAY 设成 fake。
+// 起 dev server；另外锁住三件只写在 vite.config.ts 里的事：插件确实登记进
+// 了 plugins，Vitest 的 test.env 确实把 PAYMENT_GATEWAY 设成 fake，
+// test.exclude 确实排掉了 .sandcastle/（#1550）。
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -284,5 +285,9 @@ describe("vite.config.ts 的登记（#1352）", () => {
   it("Vitest 的 test.env 把 PAYMENT_GATEWAY 设成 fake（只给自动化测试的支付替身开关）", () => {
     vi.unstubAllEnvs(); // 去掉 beforeEach 的 stub，看 test.env 原本给的值
     expect(process.env.PAYMENT_GATEWAY).toBe("fake");
+  });
+
+  it("Vitest 不收 .sandcastle/ 下的文件（#1550：其他 agent 的 worktree 会带来假失败和 PG 死锁）", () => {
+    expect(viteConfig.test?.exclude).toContain(".sandcastle/**");
   });
 });

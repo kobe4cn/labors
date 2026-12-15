@@ -309,6 +309,10 @@ class ProdServer {
           // 支付替身开关，生产设了任何非空值都拒绝启动。置空后冒烟结果不受
           // 开发者 shell 里有没有导出它的影响；[6/10] 用 envOverrides 显式设。
           PAYMENT_GATEWAY: "",
+          // 翻译显式置空（#1551）：translator.server 在变量为 undefined 时读
+          // 本地 .env，配了真 Key 时服务会真调 Google 翻译（违反 #441）。空串
+          // = 没配，翻译服务为 null。
+          GOOGLE_TRANSLATE_API_KEY: "",
           // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
           // 密钥都拒绝启动。显式给一把合法的测试密钥，宿主机 shell 里导出的
           // 值混不进来。

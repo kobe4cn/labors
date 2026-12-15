@@ -38,14 +38,16 @@ describe("rejectCrossSitePost 的站点来源", () => {
   });
 
   it("开发 / 测试没设 APP_ORIGIN：回退到 request.url 的 origin", () => {
-    vi.stubEnv("APP_ORIGIN", undefined);
+    // 空串按没配算；不 stub 成 undefined：那样会读宿主机 .env 补回真值（#1551）。
+    vi.stubEnv("APP_ORIGIN", "");
     expect(rejectCrossSitePost(post("http://x/login", "http://x"))).toBeUndefined();
     expect(rejectCrossSitePost(post("http://x/login", "https://evil.example"))?.status).toBe(403);
   });
 
   it("生产环境没设 APP_ORIGIN：抛错", () => {
     vi.stubEnv("PROD", true);
-    vi.stubEnv("APP_ORIGIN", undefined);
+    // 空串按没配算；不 stub 成 undefined：那样会读宿主机 .env 补回真值（#1551）。
+    vi.stubEnv("APP_ORIGIN", "");
     expect(() =>
       rejectCrossSitePost(post("http://app.example.com/login", "https://app.example.com")),
     ).toThrow(/APP_ORIGIN/);
@@ -79,7 +81,8 @@ describe("rejectCrossSitePost 的站点来源", () => {
 // 开发 / 测试没设 APP_ORIGIN：本站回退到 request.url 的 origin（http://x）。
 describe("无 Origin/Referer 时的判定", () => {
   beforeEach(() => {
-    vi.stubEnv("APP_ORIGIN", undefined);
+    // 空串按没配算；不 stub 成 undefined：那样会读宿主机 .env 补回真值（#1551）。
+    vi.stubEnv("APP_ORIGIN", "");
   });
 
   it("无 Origin、无 Referer → 403", () => {
