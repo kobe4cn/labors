@@ -31,6 +31,16 @@ const STRIPE_API_BASE_MESSAGE =
   "（http://127.0.0.1 或 http://localhost），不带路径、查询、片段和用户名";
 /** 地址变量的标记值：出现在判定结果里就算泄漏。 */
 const API_BASE_MARKER = "api-base-marker-1451.example";
+// #1454：短信必填项的文案（与 external-services.ts 逐字对应，判定在那里；
+// 这里写死，不从实现 import）。「缺：<变量名>。」这一段 smoke:prod 按它匹配。
+const SMS_REQUIRED_VARIABLES = [
+  "AWS_SMS_REGION",
+  "AWS_SMS_ACCESS_KEY_ID",
+  "AWS_SMS_SECRET_ACCESS_KEY",
+] as const;
+function smsMissingMessage(variable: string): string {
+  return `AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
+}
 // #1380：银行账号加密密钥的三条文案（与 crypto 模块逐字对应，判定在那里）。
 const KEYS_SPEC =
   "应为逗号分隔的 <版本>:<32 字节 base64>，第一项是当前加密用的密钥，其余项只用于解密";
@@ -48,6 +58,24 @@ const OK = { ok: true } as const;
 const SWITCH_VALUE = "switch-marker-value";
 const LIVE_SECRET_VALUE = "sk_live_secret-marker-value";
 const LIVE_PUBLISHABLE_VALUE = "pk_live_publishable-marker-value";
+// #1454：短信的 3 个必填项开发和生产都要配，所以两种环境的 env 默认都给
+// 假值，各用例再按需覆盖（传 undefined 或 "" 即「没配」）。
+const SMS_FAKE_ENV: Record<string, string> = {
+  AWS_SMS_REGION: "ap-southeast-2",
+  AWS_SMS_ACCESS_KEY_ID: "AKIA-sms-marker-key",
+  AWS_SMS_SECRET_ACCESS_KEY: "sms-secret-marker-value",
+};
+// 只有空白按没配处理：共用用例集里 trim 后为空的那些（空串、空格加 TAB、
+// 单独的 LF / CR / VT / FF 控制字符），加上用例集里没有的全角空格。
+const BLANK_SMS_VALUES: readonly { label: string; value: string }[] = [
+  ...allMaliciousStrings.filter((c) => c.value.trim() === ""),
+  { label: "只有全角空格", value: "\u3000" },
+];
+
+/** 3 个必填项都「没配」（键在、值是 undefined）：叠在 base env 上把它们抹掉。 */
+function withoutSms(): Record<string, string | undefined> {
+  return Object.fromEntries(SMS_REQUIRED_VARIABLES.map((name) => [name, undefined]));
+}
 
 function evaluate(
   production: boolean,
@@ -57,11 +85,27 @@ function evaluate(
 }
 
 /**
- * 生产环境的 env：银行账号加密密钥是生产必填（#1380），默认给一把合法的；
- * 其余变量由各用例覆盖（传 undefined 即「没配」）。
+ * 非生产环境的 env：短信的 3 个必填项（#1454）默认给假值；其余变量由
+ * 各用例覆盖（传 undefined 即「没配」）。
  */
-function productionEnv(env: Record<string, string | undefined> = {}) {
-  return { BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS, ...env };
+function developmentEnv(
+  env: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  return { ...SMS_FAKE_ENV, ...env };
+}
+
+/**
+ * 生产环境的 env：短信的 3 个必填项（#1454）和银行账号加密密钥（#1380，
+ * 生产必填）默认给合法的假值；其余变量由各用例覆盖（传 undefined 即「没配」）。
+ */
+function productionEnv(
+  env: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  return {
+    ...developmentEnv(),
+    BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+    ...env,
+  };
 }
 
 describe("Q1：生产环境拒绝支付替身开关 PAYMENT_GATEWAY", () => {
@@ -92,22 +136,23 @@ describe("Q1：生产环境拒绝支付替身开关 PAYMENT_GATEWAY", () => {
   });
 
   it("非生产 + PAYMENT_GATEWAY=fake：放行（开关只给 Vitest，D1）", () => {
-    expect(evaluate(false, { PAYMENT_GATEWAY: "fake" })).toEqual(OK);
+    expect(evaluate(false, developmentEnv({ PAYMENT_GATEWAY: "fake" }))).toEqual(OK);
   });
 });
 
 describe("D2：非生产环境拒绝 Stripe 正式 key", () => {
   it("非生产 + STRIPE_SECRET_KEY 以 sk_live_ 开头：拒绝，点名变量、不回显 key", () => {
-    const verdict = evaluate(false, { STRIPE_SECRET_KEY: LIVE_SECRET_VALUE });
+    const verdict = evaluate(false, developmentEnv({ STRIPE_SECRET_KEY: LIVE_SECRET_VALUE }));
 
     expect(verdict).toEqual({ ok: false, errors: [LIVE_SECRET_MESSAGE] });
     expect(JSON.stringify(verdict)).not.toContain("secret-marker-value");
   });
 
   it("非生产 + STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：拒绝，点名变量、不回显 key", () => {
-    const verdict = evaluate(false, {
-      STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
-    });
+    const verdict = evaluate(
+      false,
+      developmentEnv({ STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE }),
+    );
 
     expect(verdict).toEqual({ ok: false, errors: [LIVE_PUBLISHABLE_MESSAGE] });
     expect(JSON.stringify(verdict)).not.toContain("publishable-marker-value");
@@ -115,10 +160,13 @@ describe("D2：非生产环境拒绝 Stripe 正式 key", () => {
 
   it("非生产 + 两个都是正式 key：两条报错都列出，顺序固定（先 secret 后 publishable）", () => {
     expect(
-      evaluate(false, {
-        STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
-        STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
-      }),
+      evaluate(
+        false,
+        developmentEnv({
+          STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
+          STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
+        }),
+      ),
     ).toEqual({
       ok: false,
       errors: [LIVE_SECRET_MESSAGE, LIVE_PUBLISHABLE_MESSAGE],
@@ -129,7 +177,7 @@ describe("D2：非生产环境拒绝 Stripe 正式 key", () => {
     ["只有前缀 sk_live_", "sk_live_"],
     ["前缀前带空白", " sk_live_x"],
   ])("非生产 + STRIPE_SECRET_KEY 是「%s」：同样拒绝", (_label, value) => {
-    expect(evaluate(false, { STRIPE_SECRET_KEY: value })).toEqual({
+    expect(evaluate(false, developmentEnv({ STRIPE_SECRET_KEY: value }))).toEqual({
       ok: false,
       errors: [LIVE_SECRET_MESSAGE],
     });
@@ -141,7 +189,7 @@ describe("D2：非生产环境拒绝 Stripe 正式 key", () => {
     ["只有空白", "  "],
     ["测试 key", "sk_test_marker"],
   ])("非生产 + STRIPE_SECRET_KEY %s：放行", (_label, value) => {
-    expect(evaluate(false, { STRIPE_SECRET_KEY: value })).toEqual(OK);
+    expect(evaluate(false, developmentEnv({ STRIPE_SECRET_KEY: value }))).toEqual(OK);
   });
 
   it.each([
@@ -149,7 +197,7 @@ describe("D2：非生产环境拒绝 Stripe 正式 key", () => {
     ["空串", ""],
     ["测试 key", "pk_test_marker"],
   ])("非生产 + STRIPE_PUBLISHABLE_KEY %s：放行", (_label, value) => {
-    expect(evaluate(false, { STRIPE_PUBLISHABLE_KEY: value })).toEqual(OK);
+    expect(evaluate(false, developmentEnv({ STRIPE_PUBLISHABLE_KEY: value }))).toEqual(OK);
   });
 
   it("生产 + sk_live_ / pk_live_：放行（正式 key 就该用在生产，D2 只管非生产）", () => {
@@ -163,6 +211,56 @@ describe("D2：非生产环境拒绝 Stripe 正式 key", () => {
       ),
     ).toEqual(OK);
   });
+});
+
+// #1454（#1302 的 D3）：短信的 3 个必填项开发和生产是同一条规则，缺任何
+// 一个都拒绝启动，没有只给开发的退路。AWS_SMS_ORIGINATION_IDENTITY 可选
+//（AWS 对新西兰只支持短代码，沙箱阶段没有专用的 origination identity），不在
+// 必填之列。两种环境的判定结果一起做等值比较——规则只加给一种环境时，
+// [非生产, 生产] 里对应的位置变绿、比较变红。
+describe("AWS 短信：开发和生产都要求 3 个必填项，origination 可选（#1454）", () => {
+  /** 同一组 env 在 [非生产, 生产] 各判一次。 */
+  function evaluateInBoth(env: Record<string, string | undefined>) {
+    return [evaluate(false, developmentEnv(env)), evaluate(true, productionEnv(env))];
+  }
+
+  it.each(SMS_REQUIRED_VARIABLES)("开发和生产各缺 %s：都拒绝，只报缺它，逐字比较", (missing) => {
+    const rejected = { ok: false, errors: [smsMissingMessage(missing)] };
+    const verdict = evaluateInBoth({ [missing]: undefined });
+
+    expect(verdict).toEqual([rejected, rejected]);
+    // 已配的另外两个变量只点名、不回显值。
+    expect(JSON.stringify(verdict)).not.toContain("sms-marker-key");
+    expect(JSON.stringify(verdict)).not.toContain("sms-secret-marker-value");
+  });
+
+  it("全不配：两种环境都报 3 条，顺序固定（region、access key id、secret access key）", () => {
+    const rejected = { ok: false, errors: SMS_REQUIRED_VARIABLES.map(smsMissingMessage) };
+
+    expect(evaluateInBoth(withoutSms())).toEqual([rejected, rejected]);
+  });
+
+  it.each(
+    SMS_REQUIRED_VARIABLES.flatMap((name) =>
+      BLANK_SMS_VALUES.map((c) => [name, c.label, c.value] as const),
+    ),
+  )("开发和生产 + %s 是「%s」：按没配处理，只报缺它", (name, _label, value) => {
+    const rejected = { ok: false, errors: [smsMissingMessage(name)] };
+
+    expect(evaluateInBoth({ [name]: value })).toEqual([rejected, rejected]);
+  });
+
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+    ["只有空白", " \t "],
+    ["配了", "pool-076d"],
+  ])(
+    "3 个必填项都在、AWS_SMS_ORIGINATION_IDENTITY %s：两种环境都放行",
+    (_label, origination) => {
+      expect(evaluateInBoth({ AWS_SMS_ORIGINATION_IDENTITY: origination })).toEqual([OK, OK]);
+    },
+  );
 });
 
 // #1380：银行账号加密密钥在生产必填。解析规则复用 crypto 模块（#1376），
@@ -267,7 +365,7 @@ describe("生产环境校验银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEY
   ])(
     "非生产 + BANK_ACCOUNT_ENCRYPTION_KEYS %s：放行（运行时回退到开发回退密钥，#1376）",
     (_label, value) => {
-      expect(evaluate(false, { BANK_ACCOUNT_ENCRYPTION_KEYS: value })).toEqual(OK);
+      expect(evaluate(false, developmentEnv({ BANK_ACCOUNT_ENCRYPTION_KEYS: value }))).toEqual(OK);
     },
   );
 });
@@ -284,7 +382,7 @@ describe("STRIPE_API_BASE：开发和生产都要求合法的地址（#1451）",
   /** 同一个值在 [非生产, 生产] 各判一次。 */
   function evaluateInBoth(value: string | undefined) {
     return [
-      evaluate(false, { STRIPE_API_BASE: value }),
+      evaluate(false, developmentEnv({ STRIPE_API_BASE: value })),
       evaluate(true, productionEnv({ STRIPE_API_BASE: value })),
     ];
   }
@@ -391,7 +489,7 @@ describe("报错不回显变量值（共用恶意输入用例集，#119）", () 
   it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
     "非生产 + STRIPE_SECRET_KEY=sk_live_$label",
     (_label, value) => {
-      const verdict = evaluate(false, { STRIPE_SECRET_KEY: `sk_live_${value}` });
+      const verdict = evaluate(false, developmentEnv({ STRIPE_SECRET_KEY: `sk_live_${value}` }));
 
       expect(verdict).toEqual({ ok: false, errors: [LIVE_SECRET_MESSAGE] });
     },
@@ -418,6 +516,22 @@ describe("报错不回显变量值（共用恶意输入用例集，#119）", () 
       }
     },
   );
+
+  // #1454：短信必填项的报错是固定文案。空串和只有空白（含单独的 TAB / LF /
+  // CR / VT / FF 控制字符）按没配报缺；其余值不查格式，配了就算、判定放行。
+  // 两种结果都拿固定文案等值比较：值被回显就变红。
+  it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
+    "生产 + AWS_SMS_SECRET_ACCESS_KEY=$label",
+    (_label, value) => {
+      const verdict = evaluate(true, productionEnv({ AWS_SMS_SECRET_ACCESS_KEY: value }));
+
+      const expected =
+        value.trim() === ""
+          ? { ok: false, errors: [smsMissingMessage("AWS_SMS_SECRET_ACCESS_KEY")] }
+          : OK;
+      expect(verdict).toEqual(expected);
+    },
+  );
 });
 
 describe("assertExternalServices", () => {
@@ -432,10 +546,10 @@ describe("assertExternalServices", () => {
     try {
       assertExternalServices({
         production: false,
-        env: {
+        env: developmentEnv({
           STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
           STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
-        },
+        }),
       });
     } catch (error) {
       caught = error;
@@ -478,8 +592,9 @@ describe("assertExternalServices", () => {
     expect(caught.message).not.toContain(SWITCH_VALUE);
   });
 
-  // #1451：地址规则在规则表的最后。和其他规则同时违规时整条报错逐字比较，
-  // 两条都在、顺序固定——删掉任何一条规则、或换了个位置都变红。
+  // #1451：地址规则排在规则表里两个 Stripe key 的后面（后面还有 #1454 的
+  // 短信规则，见下面两例）。和其他规则同时违规时整条报错逐字比较，两条都
+  // 在、顺序固定——删掉任何一条规则、或换了个位置都变红。
   it("生产同时设了支付替身开关、不合规的地址、又没配银行密钥：三条报错都列出，地址的在规则表后面、银行密钥前面", () => {
     let caught: unknown;
     try {
@@ -514,11 +629,11 @@ describe("assertExternalServices", () => {
     try {
       assertExternalServices({
         production: false,
-        env: {
+        env: developmentEnv({
           STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
           STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
           STRIPE_API_BASE: `http://${API_BASE_MARKER}`,
-        },
+        }),
       });
     } catch (error) {
       caught = error;
@@ -533,6 +648,73 @@ describe("assertExternalServices", () => {
         `- ${LIVE_SECRET_MESSAGE}\n` +
         `- ${LIVE_PUBLISHABLE_MESSAGE}\n` +
         `- ${STRIPE_API_BASE_MESSAGE}`,
+    );
+    expect(caught.message).not.toContain("secret-marker-value");
+    expect(caught.message).not.toContain("publishable-marker-value");
+    expect(caught.message).not.toContain(API_BASE_MARKER);
+  });
+
+  // #1454：短信规则加在地址规则后面（规则表的最后），银行密钥那段之前。
+  // 整条报错逐字比较，四条都在、顺序固定。这也是 smoke:prod [5/10] 的场景：
+  // 只把 secret access key 显式置空。
+  it("生产同时设了支付替身开关、不合规的地址、缺短信密钥、又没配银行密钥：四条报错都列出，短信的在地址后面、银行密钥前面", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: true,
+        env: productionEnv({
+          PAYMENT_GATEWAY: SWITCH_VALUE,
+          STRIPE_API_BASE: `http://${API_BASE_MARKER}`,
+          AWS_SMS_SECRET_ACCESS_KEY: "",
+          BANK_ACCOUNT_ENCRYPTION_KEYS: "",
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        `- ${PAYMENT_FAKE_SWITCH_MESSAGE}\n` +
+        `- ${STRIPE_API_BASE_MESSAGE}\n` +
+        `- ${smsMissingMessage("AWS_SMS_SECRET_ACCESS_KEY")}\n` +
+        `- ${KEYS_MISSING_MESSAGE}`,
+    );
+    expect(caught.message).not.toContain(SWITCH_VALUE);
+    expect(caught.message).not.toContain(API_BASE_MARKER);
+    expect(caught.message).not.toContain("sms-marker-key");
+  });
+
+  it("非生产同时配了 Stripe 正式 key、不合规的地址、又全不配短信：六条报错都列出，短信的 3 条排在最后", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: false,
+        env: developmentEnv({
+          STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
+          STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
+          STRIPE_API_BASE: `http://${API_BASE_MARKER}`,
+          ...withoutSms(),
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        `- ${LIVE_SECRET_MESSAGE}\n` +
+        `- ${LIVE_PUBLISHABLE_MESSAGE}\n` +
+        `- ${STRIPE_API_BASE_MESSAGE}\n` +
+        SMS_REQUIRED_VARIABLES.map((name) => `- ${smsMissingMessage(name)}`).join("\n"),
     );
     expect(caught.message).not.toContain("secret-marker-value");
     expect(caught.message).not.toContain("publishable-marker-value");

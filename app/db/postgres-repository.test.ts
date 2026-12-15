@@ -4198,11 +4198,20 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
 
   beforeEach(async () => {
     await truncateAll(pool);
+    // 组装经 getServerSmsSender 读 AWS_SMS_*（#1454：开发和生产都要求 3 个
+    // 必填项，没有日志退路）。4 个变量都显式给值：留 undefined 的话它会去读
+    // 宿主机的 .env，CI 里没有这个文件、开发者本地可能有。
+    vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+    vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
+    vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
+    vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
   });
 
   afterEach(() => {
-    // 失败也要恢复：假 Date 泄漏会影响本文件其他用例的 new Date()
+    // 失败也要恢复：假 Date 泄漏会影响本文件其他用例的 new Date()，
+    // stub 的环境变量会泄漏给后面读 AWS_SMS_* 的用例。
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   afterAll(async () => {

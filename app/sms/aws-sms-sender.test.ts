@@ -42,6 +42,41 @@ describe("AwsSmsSender", () => {
     });
   });
 
+  // #1454：origination identity 可选（新西兰只用短代码，沙箱阶段没有专用的
+  // origination identity）。「没传」要单独用 in 查键：toEqual 忽略值为
+  // undefined 的键，实现改成 OriginationIdentity: undefined 时它照样绿。
+  it("没传 origination identity：请求参数里没有 OriginationIdentity 这个键（走共享池），其余参数照常", async () => {
+    const client = new FakeSmsClient();
+    const sender = new AwsSmsSender(client);
+
+    await sender.sendSms("+64211234567", "code 123456");
+
+    expect(client.commands).toHaveLength(1);
+    expect(client.commands[0]).toBeInstanceOf(SendTextMessageCommand);
+    expect("OriginationIdentity" in client.commands[0]!.input).toBe(false);
+    expect(client.commands[0]!.input).toEqual({
+      DestinationPhoneNumber: "+64211234567",
+      MessageBody: "code 123456",
+      MessageType: "TRANSACTIONAL",
+    });
+  });
+
+  it("传了 origination identity：请求参数 OriginationIdentity 等于传入的值", async () => {
+    const client = new FakeSmsClient();
+    const sender = new AwsSmsSender(client, "pool-076d");
+
+    await sender.sendSms("+64211234567", "code 123456");
+
+    expect(client.commands).toHaveLength(1);
+    expect("OriginationIdentity" in client.commands[0]!.input).toBe(true);
+    expect(client.commands[0]!.input).toEqual({
+      DestinationPhoneNumber: "+64211234567",
+      MessageBody: "code 123456",
+      OriginationIdentity: "pool-076d",
+      MessageType: "TRANSACTIONAL",
+    });
+  });
+
   it("SDK 抛错时抛 SmsSendError：只带 name 和 httpStatusCode，不含手机号和短信内容", async () => {
     const phone = "+64211234567";
     const message = "Your Labors verification code is 123456";

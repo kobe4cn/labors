@@ -48,7 +48,14 @@ describe("startupEnv（#1397 验收：.env 里的开关不能绕过启动判定�
       assertExternalServices({
         production: true,
         env: startupEnv(
-          { PAYMENT_GATEWAY: "", BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS },
+          {
+            PAYMENT_GATEWAY: "",
+            BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+            // 短信的 3 个必填项（#1454）也必须配，不然判定会先报缺它们。
+            AWS_SMS_REGION: "ap-southeast-2",
+            AWS_SMS_ACCESS_KEY_ID: "test-key",
+            AWS_SMS_SECRET_ACCESS_KEY: "test-secret",
+          },
           path,
         ),
       }),
