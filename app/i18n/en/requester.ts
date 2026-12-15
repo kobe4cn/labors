@@ -14,6 +14,9 @@ export default {
   // Organization 名下的 Job 的名称列（#985，ADR 0007）。zh-CN 译名照
   // design-system/labors/MASTER.md 第 6 节译作「组织」。
   "requester.jobs.column.organization": "Organization",
+  // 本人待付款的行回付款页的入口（#1482）：与详情页按钮、付款页的提交
+  // 按钮同一个说法。
+  "requester.jobs.payNow": "Pay now",
   "requester.jobs.empty.title": "No jobs yet",
   "requester.jobs.empty.description":
     "Post your first job and workers can grab it.",
@@ -241,6 +244,9 @@ export default {
   "requester.jobDetail.republish.hint":
     "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
+  // 本人待付款的单回付款页的按钮（#1482）：在价格卡三行金额之下，不写
+  // 金额（价格与 Service Fee 由上面的三行分开列，ADR 0004）。
+  "requester.jobDetail.payNow": "Pay now",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
   "requester.jobDetail.cancelJob.stale":

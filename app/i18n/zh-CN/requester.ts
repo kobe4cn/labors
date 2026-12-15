@@ -16,6 +16,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Organization 名下的 Job 的名称列（#985，ADR 0007）：Organization 按术语表
   // 当专有词保留英文，与 zh-CN/operator-job-detail.ts、operator-jobs.ts 一致。
   "requester.jobs.column.organization": "Organization",
+  "requester.jobs.payNow": "去付款",
   "requester.jobs.empty.title": "还没有工单",
   "requester.jobs.empty.description": "发布第一单，工人就可以抢单。",
   // Requester 视角的状态文案（#159）：与 en/requester.ts 同一批 key，
@@ -215,6 +216,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.republish.hint":
     "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
+  "requester.jobDetail.payNow": "去付款",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
   "requester.jobDetail.cancelJob.stale":
