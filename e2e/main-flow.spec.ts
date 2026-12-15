@@ -9580,10 +9580,13 @@ test.describe.serial("主链路", () => {
 
   // #1593（质保 5a/6）：被另派的 Worker 打开返修单并提交。造数同上一个用例
   //（#1546；Claim id、手机号、Job 标题都换一套）：财务另派 worker-2、NZ$50
-  // 后，worker-2 打开 /worker/warranty-repairs/:claimId 看到 Job 标题、城区、
-  // 返修费和说明，提交后状态 Submitted；原 Worker 打开同一地址 404。提交不
-  // 写账本（返修费等 Requester 确认才付），排在最后不影响前面的金额断言。
-  test("被另派的 Worker 打开返修单并提交：标题、城区、返修费和说明都在，没有门牌街道，提交后状态 Submitted，原 Worker 404（#1593）", async ({
+  // 后，worker-2 从「我的工单」列表的 Repairs 分组点进返修单页（列表入口是
+  // #1594 接上的：分组标题恰好一个、卡片恰好一张，带 Job 标题、NZ$50.00 和
+  // 状态），看到 Job 标题、城区、返修费和说明，提交后状态 Submitted，回列表
+  // 卡片状态也是 Submitted；原 Worker 打开同一地址 404、列表里没有 Repairs
+  // 分组。提交不写账本（返修费等 Requester 确认才付），排在最后不影响前面
+  // 的金额断言。
+  test("被另派的 Worker 从「我的工单」列表的 Repairs 分组进返修单页并提交：列表卡片有 Job 标题、返修费和状态，详情有标题、城区、返修费和说明，没有门牌街道，提交后状态 Submitted，原 Worker 列表没有该分组、详情 404（#1593）", async ({
     browser,
   }) => {
     const claimWorkerPhone = "+64210000163";
@@ -9633,17 +9636,57 @@ test.describe.serial("主链路", () => {
       }),
     ).toHaveCount(1);
 
-    // 1. worker-2 打开返修单页（#1594 接上列表入口前没有站内链接，直接开地
-    //    址）：页标题「Warranty repair」恰好一个；明细行 Job = 标题、Suburb =
-    //    Mount Wellington、Repair fee = NZ$50.00、Status = Assigned；说明卡
-    //    里只有原文一段（e2e 没配翻译服务，没有「Machine translated」标记）；
-    //    「Submit repair」按钮恰好一个。
+    // 1. worker-2 从导航点「Assignments」进列表（#1594 的入口；复用登好的
+    //    worker2Page，单跑时落在 /login 才补登录）：「Repairs」小节标题恰好
+    //    一个、排在「In progress」之前；指向返修单页的链接恰好一个，卡片上有
+    //    Job 标题、NZ$50.00 和状态 Assigned。
     const worker2 = worker2Page!;
     const repairUrl = `/worker/warranty-repairs/${claimId}`;
-    await worker2.goto(repairUrl);
+    await worker2.goto("/worker/me");
     if (worker2.url().includes("/login")) {
-      await login(worker2, WORKER2_PHONE, repairUrl);
+      await login(worker2, WORKER2_PHONE, "/worker/me");
     }
+    await worker2
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Assignments", exact: true })
+      .click();
+    await expect(worker2).toHaveURL(/\/worker\/assignments$/);
+    const repairsHeading = worker2.getByRole("heading", {
+      name: "Repairs",
+      exact: true,
+    });
+    await expect(repairsHeading).toHaveCount(1);
+    const inProgressHeading = worker2.getByRole("heading", {
+      name: "In progress",
+      exact: true,
+    });
+    await expect(inProgressHeading).toHaveCount(1);
+    // DOM 顺序：返修分组的小节标题在「In progress」之前。
+    expect(
+      await repairsHeading.evaluate(
+        (a, b) =>
+          (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+        await inProgressHeading.elementHandle(),
+      ),
+    ).toBe(true);
+    const repairLinks = worker2.locator('a[href^="/worker/warranty-repairs/"]');
+    await expect(repairLinks).toHaveCount(1);
+    const repairCard = worker2.locator(`a[href="${repairUrl}"]`);
+    await expect(repairCard).toHaveCount(1);
+    await expect(repairCard.getByText(jobTitle, { exact: true })).toHaveCount(1);
+    await expect(repairCard.getByText("NZ$50.00", { exact: true })).toHaveCount(1);
+    await expect(
+      repairCard.getByText("Assigned", { exact: true }),
+    ).toHaveCount(1);
+    await expect(repairCard.getByText("Repair fee", { exact: true })).toHaveCount(1);
+
+    // 2. 点这张卡进返修单页：地址是 /worker/warranty-repairs/:claimId，页标题
+    //    「Warranty repair」恰好一个；明细行 Job = 标题、Suburb = Mount
+    //    Wellington、Repair fee = NZ$50.00、Status = Assigned；说明卡里只有
+    //    原文一段（e2e 没配翻译服务，没有「Machine translated」标记）；
+    //    「Submit repair」按钮恰好一个。
+    await repairCard.click();
+    await expect(worker2).toHaveURL(new RegExp(`${repairUrl}$`));
     const pageTitle = worker2.getByRole("heading", {
       name: "Warranty repair",
       exact: true,
@@ -9681,7 +9724,7 @@ test.describe.serial("主链路", () => {
     await expect(worker2.getByText("1 Smoke Test Lane")).toHaveCount(0);
     await expect(worker2.getByText("1060", { exact: true })).toHaveCount(0);
 
-    // 2. 切到 zh-CN：页标题「返修单」恰好一个，状态「已指派」，按钮「提交返
+    // 3. 切到 zh-CN：页标题「返修单」恰好一个，状态「已指派」，按钮「提交返
     //    修」恰好一个，英文按钮和状态不出现。
     await switchLang(worker2, "zh-CN", repairUrl);
     const pageTitleZh = worker2.getByRole("heading", {
@@ -9698,7 +9741,7 @@ test.describe.serial("主链路", () => {
     await expect(submit).toHaveCount(0);
     await expect(detail("Status")).toHaveCount(0);
 
-    // 3. 点「提交返修」：回到同一地址，状态「已提交」并出现等发单方确认的
+    // 4. 点「提交返修」：回到同一地址，状态「已提交」并出现等发单方确认的
     //    提示；先断言页标题仍唯一，再断言提交按钮为 0。
     await submitZh.click();
     await expect(detail("状态")).toHaveText(/^已提交$/);
@@ -9708,15 +9751,33 @@ test.describe.serial("主链路", () => {
     await expect(pageTitleZh).toHaveCount(1);
     await expect(submitZh).toHaveCount(0);
 
-    // 4. 切回 en：同一页状态 Submitted，仍然没有提交按钮（看完切回 en，不把
-    //    语言偏好漏给别的用例）。
+    // 5. 切回 en：同一页状态 Submitted，仍然没有提交按钮（看完切回 en，不把
+    //    语言偏好漏给别的用例）。再从导航回列表：还是同一张卡（指向返修单页
+    //    的链接恰好一个），状态变成 Submitted，卡上不再有 Assigned。
     await switchLang(worker2, "en", repairUrl);
     await expect(pageTitle).toHaveCount(1);
     await expect(detail("Status")).toHaveText(/^Submitted$/);
     await expect(submit).toHaveCount(0);
+    await worker2
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Assignments", exact: true })
+      .click();
+    await expect(worker2).toHaveURL(/\/worker\/assignments$/);
+    await expect(repairsHeading).toHaveCount(1);
+    await expect(repairLinks).toHaveCount(1);
+    await expect(repairCard.getByText(jobTitle, { exact: true })).toHaveCount(1);
+    await expect(repairCard.getByText("NZ$50.00", { exact: true })).toHaveCount(1);
+    await expect(
+      repairCard.getByText("Submitted", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      repairCard.getByText("Assigned", { exact: true }),
+    ).toHaveCount(0);
 
-    // 5. 原 Worker（claimWorker）打开同一地址：不是返修单上的 Worker，404
-    //    错误页，页面上没有 Job 标题。
+    // 6. 原 Worker（claimWorker）：打开同一地址不是返修单上的 Worker，404 错误
+    //    页，页面上没有 Job 标题；打开「我的工单」列表，页标题和两个固定分组
+    //    都在（先确认页面渲染了），没有 Repairs 小节标题，也没有指向返修单页
+    //    的链接。
     const claimWorkerContext = await browser.newContext({
       baseURL: process.env.E2E_BASE_URL,
     });
@@ -9729,6 +9790,26 @@ test.describe.serial("主链路", () => {
         claimWorkerPage.getByRole("heading", { name: "Page not found" }),
       ).toBeVisible();
       await expect(claimWorkerPage.getByText(jobTitle)).toHaveCount(0);
+
+      await claimWorkerPage.goto("/worker/assignments");
+      await expect(
+        claimWorkerPage.getByRole("heading", {
+          name: "My assignments",
+          exact: true,
+        }),
+      ).toHaveCount(1);
+      await expect(
+        claimWorkerPage.getByRole("heading", { name: "In progress", exact: true }),
+      ).toHaveCount(1);
+      await expect(
+        claimWorkerPage.getByRole("heading", { name: "Completed", exact: true }),
+      ).toHaveCount(1);
+      await expect(
+        claimWorkerPage.getByRole("heading", { name: "Repairs", exact: true }),
+      ).toHaveCount(0);
+      await expect(
+        claimWorkerPage.locator('a[href^="/worker/warranty-repairs/"]'),
+      ).toHaveCount(0);
     } finally {
       await claimWorkerContext.close();
     }
