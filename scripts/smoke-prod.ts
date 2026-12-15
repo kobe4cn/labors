@@ -711,6 +711,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker/notifications",
       // Worker 的收入页（#686 拆 1/3）。
       "/worker/earnings",
+      // 被另派的 Worker 的返修单页（#1593）。
+      "/worker/warranty-repairs/x",
       // Assignment 聊天页（#105）。
       "/assignments/x/chat",
       // 账号页（#1030）：三个角色共用的个人资料页，未登录 302。

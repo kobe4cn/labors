@@ -46,6 +46,10 @@ const JOB_READ_EXEMPT = new Map<string, string>([
     "routes/operator.jobs.tsx",
     "Operator 只读核对页（#612）：jobViewFor 对 Operator 本来就返回整个 Job（app/core/job-view.ts:70），loader 逐字段下发",
   ],
+  [
+    "routes/worker.warranty-repairs.$claimId.tsx",
+    "被另派的 Worker 的返修单页（#1593）：他不是本单 Worker，commandsFor().getJob 会按 Service Area / 开放阶段判不可见而 404；loader 先校验返修单派给本人再读 Job，只下发标题和城区（public 字段），不下发 street / postcode",
+  ],
 ]);
 
 const ACTION_EXPORT =

@@ -33,8 +33,8 @@ export type RouteEntry = { path: string; file: string };
 export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // 质保：入口由 #1483 接上（Requester 确认返修完成的入口已由 #1583 的
   // Requester Job 详情页接上，另派 / 取消另派已由 #1546 的 Claim 详情页
-  // 接上，都不在名单里）。
-  submitAssignedWarrantyRepair: "#1483",
+  // 接上，被另派的 Worker 提交返修已由 #1593 的返修单页接上，都不在
+  // 名单里）。
   guaranteeWarrantyClaim: "#1483",
   // Organization：入口由 #1478 接上；删除付款方式由 #1320 接上。
   registerOrganization: "#1478",
@@ -61,6 +61,8 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
 
 // 页面豁免名单：键是路由表里的路径（含 :param），值是补入口的票号或永久豁免的原因。
 export const PAGE_EXEMPTIONS: Readonly<Record<string, string>> = {
+  // 被另派的 Worker 的返修单页（#1593）：列表入口由 #1594 接上。
+  "/worker/warranty-repairs/:claimId": "#1594",
   "/dev/ui": "永久豁免：开发用的组件展示页，只在开发环境可见（生产构建下 404），直接输入地址打开",
 };
 

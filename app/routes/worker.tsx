@@ -55,7 +55,12 @@ export function workerShellState(pathname: string): WorkerShellState {
   if (pathname.startsWith("/worker/credentials")) {
     return { activeKey: "me", titleKey: "worker.credentials.title" };
   }
-  if (pathname.startsWith("/worker/assignments")) {
+  // 返修单页（#1593）：入口是「我的工单」列表里的返修分组（#1594），
+  // 归「我的工单」，否则会落到兜底的「抢单」。
+  if (
+    pathname.startsWith("/worker/assignments") ||
+    pathname.startsWith("/worker/warranty-repairs")
+  ) {
     return {
       activeKey: "assignments",
       titleKey: "common.nav.worker.assignments",
