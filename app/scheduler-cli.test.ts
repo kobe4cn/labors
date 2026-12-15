@@ -9,8 +9,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
+import { SMS_REQUIRED_ENV_VARS } from "./config/external-services";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
-import { SMS_ENV_VARS } from "./sms/sms-sender.server";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./worker/bank-account-crypto.server";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -32,14 +32,27 @@ const KEYS_FORMAT_RULE =
 const KEYS_DEV_RULE =
   "- BANK_ACCOUNT_ENCRYPTION_KEYS 不能使用开发回退密钥：生产环境必须配置独立的银行账号加密密钥";
 
+/** 短信必填规则的报错行（#1454）：文案固定，只随变量名变。 */
+function smsMissingRule(variable: string): string {
+  return `- AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
+}
+
+// 短信的假值带标记（scheduler-test-fake）：断言 stderr 不回显已配变量的值。
+const CHILD_SMS_FAKE_VALUE = "scheduler-test-fake";
+
 // 子进程里不读宿主机的 .env、也不连库：相关变量全部显式给值（空串也算
 // 给了值——留 undefined 的话各模块会去读 .env，见 repository.server.ts 的
-// getServerPool）。PATH / HOME 之外的环境变量一概不继承。
+// getServerPool）。PATH / HOME 之外的环境变量一概不继承。短信的 3 个必填项
+// 开发和生产都要求（#1454，没有日志退路），所以默认给假值；可选的
+// AWS_SMS_ORIGINATION_IDENTITY 按没配给，要测缺配置的用例自己置空。
 const CHILD_BASE_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "",
   HOME: process.env.HOME ?? "",
   DATABASE_URL: "",
-  ...Object.fromEntries(SMS_ENV_VARS.map((name) => [name, ""])),
+  AWS_SMS_REGION: "ap-southeast-2",
+  AWS_SMS_ACCESS_KEY_ID: `${CHILD_SMS_FAKE_VALUE}-key-id`,
+  AWS_SMS_SECRET_ACCESS_KEY: `${CHILD_SMS_FAKE_VALUE}-secret`,
+  AWS_SMS_ORIGINATION_IDENTITY: "",
 };
 
 /** 跑一次调度进程，返回退出码和 stderr（子进程起不来或被杀掉都会让用例失败）。 */
@@ -84,7 +97,7 @@ describe("调度进程启动即做外部服务配置判定（#1352）", () => {
     });
   });
 
-  it("生产 + PAYMENT_GATEWAY 为空串：判定通过，不被拦下（接着停在后面的短信配置校验）", () => {
+  it("生产 + PAYMENT_GATEWAY 为空串：判定通过，不被拦下（接着停在后面的连库配置）", () => {
     const { status, stderr } = runScheduler({
       NODE_ENV: "production",
       PAYMENT_GATEWAY: "",
@@ -92,10 +105,57 @@ describe("调度进程启动即做外部服务配置判定（#1352）", () => {
     });
 
     expect(status).toBe(1);
-    // 子进程里短信 4 个变量全空，生产下必然停在短信配置校验（#901）——
-    // 证明执行越过了启动判定，stderr 里没有统一判定的文案。
-    expect(stderr).toContain("生产环境缺 AWS 短信配置");
+    // 子进程里 DATABASE_URL 是空串，启动判定通过后停在后面的组装（连库
+    // 配置）——证明执行越过了启动判定，stderr 里没有统一判定的文案。
     expect(stderr).not.toContain(REJECT_PREFIX);
+    expect(stderr).not.toContain("PAYMENT_GATEWAY");
+    expect(stderr).not.toContain("AWS_SMS");
+  });
+});
+
+// #1454（#1302 的 D3）：短信的 3 个必填项开发和生产都要求，调度进程没有
+// 日志退路——dev 下缺配置同样起不来。报错来自统一判定（短信的规则在
+// app/config/external-services.ts），不是组装时的兜底。
+describe.each([
+  ["生产", "production"],
+  ["非生产", "development"],
+])("调度进程启动即校验 AWS 短信必填项（%s）", (_label, nodeEnv) => {
+  // 生产还必须配银行账号加密密钥（#1380，规则排在短信前面）：给了合法的
+  // 密钥，stderr 里才只剩短信的报错。
+  const VALID_BANK_KEYS = { BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS };
+
+  it("3 个必填项全不配：退出码 1，stderr 按顺序列出 3 条", () => {
+    // 坏值显式给（空串也算）：留 undefined 会被 startupEnv 从宿主机 .env 补上。
+    const { status, stderr } = runScheduler({
+      NODE_ENV: nodeEnv,
+      PAYMENT_GATEWAY: "",
+      ...VALID_BANK_KEYS,
+      AWS_SMS_REGION: "",
+      AWS_SMS_ACCESS_KEY_ID: "",
+      AWS_SMS_SECRET_ACCESS_KEY: "",
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr: `${REJECT_PREFIX}${SMS_REQUIRED_ENV_VARS.map(smsMissingRule).join("\n")}\n`,
+    });
+  });
+
+  it("只缺 AWS_SMS_SECRET_ACCESS_KEY：退出码 1，stderr 只点名它、不含已配变量的值", () => {
+    // 其余两个必填项用 CHILD_BASE_ENV 的假值，只把密钥显式置空。
+    const { status, stderr } = runScheduler({
+      NODE_ENV: nodeEnv,
+      PAYMENT_GATEWAY: "",
+      ...VALID_BANK_KEYS,
+      AWS_SMS_SECRET_ACCESS_KEY: "",
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr: `${REJECT_PREFIX}${smsMissingRule("AWS_SMS_SECRET_ACCESS_KEY")}\n`,
+    });
+    expect(stderr).not.toContain(CHILD_SMS_FAKE_VALUE);
+    expect(stderr).not.toContain("ap-southeast-2");
   });
 });
 

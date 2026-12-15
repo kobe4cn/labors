@@ -8,7 +8,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { StripeGatewayOptions } from "../payments/stripe-gateway.server";
-import { SMS_ENV_VARS } from "../sms/sms-sender.server";
+import {
+  SMS_ENV_VARS,
+  SMS_REQUIRED_ENV_VARS,
+} from "../sms/sms-sender.server";
 import type { InMemoryDisputeStore } from "./dispute";
 import { FakeNotifier, InMemoryRepository } from "./fakes";
 import { preconditionOf } from "./marketplace/shared";
@@ -224,7 +227,7 @@ beforeEach(() => {
   state.stripeKeys = [];
   state.stripeOptions = [];
   state.stripeStub = undefined;
-  stubEmptySmsEnv();
+  stubFakeSmsEnv();
   stubStripeEnv();
   vi.resetModules();
 });
@@ -233,25 +236,28 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-// #796：组装经 getServerSmsSender 读 AWS_SMS_*。4 个变量都要 stub 成非
-// undefined——留 undefined 的话它会从宿主机 .env 读进值（设成 ""，空串按
-// 「没配」处理，开发环境回退 ConsoleSmsSender）。生产环境的组装用例再
-// 覆盖成假值，否则缺配置直接抛错。
-function stubEmptySmsEnv(): void {
+// #796、#1454：组装经 getServerSmsSender 读 AWS_SMS_*，开发和生产是同一条
+// 规则——3 个必填项缺任何一个都抛错，没有只给开发的日志退路。所以每条
+// 用例默认就配好 3 个假值（可选的 origination 留空串），要测缺配置的用例
+// 再调 stubMissingSmsEnv()。4 个变量都要 stub 成非 undefined：留 undefined
+// 的话 getServerSmsSender 会从宿主机 .env 读进值，结果取决于开发者本地
+// 的 .env。
+function stubFakeSmsEnv(): void {
+  vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
+  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
+  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+}
+
+/** 全不配（4 个变量都是空串）：给测「缺配置」的用例用。 */
+function stubMissingSmsEnv(): void {
   for (const name of SMS_ENV_VARS) {
     vi.stubEnv(name, "");
   }
 }
 
-function stubFakeSmsEnv(): void {
-  vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
-  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
-  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
-  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "test-pool");
-}
-
 // #1010：网关与收款开关读 STRIPE_*。五个变量都 stub 成空串（写法同
-// stubEmptySmsEnv）——留 undefined 的话真模块会 loadEnvFile 读宿主机
+// stubMissingSmsEnv）——留 undefined 的话真模块会 loadEnvFile 读宿主机
 // .env，开发者本地配过 key（或 #1451 的 STRIPE_API_BASE）就会让「生产
 // 没配」的用例翻车。要配的用例自己再 stub 成假值。
 function stubStripeEnv(): void {
@@ -305,7 +311,6 @@ describe("getServerMarketplace", () => {
     vi.resetModules();
     state.instantWraps = [];
     state.production = true;
-    stubFakeSmsEnv();
     const prod = await import("./marketplace.server");
     const prodMarketplace = prod.getServerMarketplace();
     expect(state.instantWraps).toHaveLength(0);
@@ -324,7 +329,6 @@ describe("getServerMarketplace", () => {
 
   it("#1010：生产配了 STRIPE_SECRET_KEY 时网关是 Stripe 适配器（懒加载单例）；空串当没配、用不可用桩", async () => {
     state.production = true;
-    stubFakeSmsEnv();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     const withKey = await import("./marketplace.server");
     expect(withKey.getServerPaymentGateway()).toBe(
@@ -348,7 +352,6 @@ describe("getServerMarketplace", () => {
 
   it("#1010：生产配齐两个 Stripe 密钥时 Marketplace 用 Stripe 网关收款——publishJob 调一次 createPaymentIntent（价格 + Service Fee），Job 停在 pendingPayment、付款记录存替身返回的 intent id", async () => {
     state.production = true;
-    stubFakeSmsEnv();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     const intents: CreatePaymentIntentInput[] = [];
@@ -447,7 +450,6 @@ describe("getServerMarketplace", () => {
 
   it("#1010：生产的 STRIPE_SECRET_KEY 全是空白当没配——收款开关关（发布 503）、网关是不可用桩、不建 Stripe 网关", async () => {
     state.production = true;
-    stubFakeSmsEnv();
     vi.stubEnv("STRIPE_SECRET_KEY", "  \n\t ");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     const mod = await import("./marketplace.server");
@@ -470,7 +472,6 @@ describe("getServerMarketplace", () => {
 
   it("#1010：生产的 Stripe 密钥带末尾换行——传给 createStripeGateway 与下发的公钥都是去掉空白后的值", async () => {
     state.production = true;
-    stubFakeSmsEnv();
     // #1179 起生产收款开关还按前缀判模式，用 live 前缀（回调密钥配上，
     // 否则开关仍关）。
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake\n");
@@ -487,7 +488,6 @@ describe("getServerMarketplace", () => {
 
   it("生产环境：组装成功，grab 等不动钱的命令照常可用（#49 人的决定 A1）", async () => {
     state.production = true;
-    stubFakeSmsEnv();
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({
@@ -515,7 +515,6 @@ describe("getServerMarketplace", () => {
 
   it("生产环境：charge 抛「支付网关尚未接入」且不发布；runPayout 不调网关，照常建待转账批次", async () => {
     state.production = true;
-    stubFakeSmsEnv();
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({
@@ -591,32 +590,72 @@ describe("getServerMarketplace", () => {
     ]);
   });
 
-  it("生产缺 AWS 短信配置：getServerMarketplace 第一次组装就抛错，信息含 4 个变量名与「生产」，且不缓存、不建池", async () => {
-    state.production = true;
-    // beforeEach 已把 4 个变量 stub 成空串：生产全不配的场景。
-    const { getServerMarketplace } = await import("./marketplace.server");
+  // 开发和生产是同一条规则（#1454，#1302 的 D3）：没有只给开发的日志
+  // 退路，两个环境下缺配置的表现完全一样。
+  describe.each([
+    ["非生产环境", false],
+    ["生产环境", true],
+  ] as const)("%s缺 AWS 短信配置", (_label, production) => {
+    beforeEach(() => {
+      state.production = production;
+    });
 
-    let caught: unknown;
-    try {
-      getServerMarketplace();
-    } catch (error) {
-      caught = error;
-    }
+    // 每次用例里 beforeEach 留的是「3 个必填项 + 空的 origination」，下面逐个
+    // 把必填项置空：只缺它时报错只点名它，已配的值一个都不出现。
+    it.each(SMS_REQUIRED_ENV_VARS)(
+      "只缺 %s：getServerMarketplace 第一次组装就抛错、只点名它，且不缓存、不建池",
+      async (missing) => {
+        vi.stubEnv(missing, "");
+        const { getServerMarketplace } = await import("./marketplace.server");
 
-    expect(caught).toBeInstanceOf(Error);
-    const message = (caught as Error).message;
-    for (const name of SMS_ENV_VARS) {
-      expect(message).toContain(name);
-    }
-    expect(message).toContain("生产");
-    // 错误信息只列变量名，不带任何变量的值（凭据不进日志）。
-    expect(message).not.toContain("test-secret");
-    expect(message).not.toContain("ap-southeast-2");
-    // sms 在建池之前先取：报错时不能已经建了数据库连接池；抛错不缓存
-    // 单例，再调还是抛。
-    expect(state.poolCalls).toBe(0);
-    expect(state.repoCalls).toBe(0);
-    expect(() => getServerMarketplace()).toThrow(/AWS_SMS/);
+        let caught: unknown;
+        try {
+          getServerMarketplace();
+        } catch (error) {
+          caught = error;
+        }
+        if (!(caught instanceof Error)) {
+          throw new Error("期望 getServerMarketplace 抛出 Error");
+        }
+
+        expect(caught.message).toBe(
+          `AWS 短信配置缺：${missing}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`,
+        );
+        // 错误信息只写变量名，不带已配变量的值（凭据不进日志）。
+        expect(caught.message).not.toContain("test-key");
+        expect(caught.message).not.toContain("test-secret");
+        expect(caught.message).not.toContain("ap-southeast-2");
+        // sms 在建池之前先取：报错时不能已经建了数据库连接池；抛错不缓存
+        // 单例，再调还是抛、照样不建池。
+        expect(state.poolCalls).toBe(0);
+        expect(state.repoCalls).toBe(0);
+        expect(() => getServerMarketplace()).toThrow(
+          `AWS 短信配置缺：${missing}。`,
+        );
+        expect(state.poolCalls).toBe(0);
+        expect(state.repoCalls).toBe(0);
+      },
+    );
+
+    it("全不配：报错按固定顺序点名 3 个必填项，可选的 origination 不算在内", async () => {
+      stubMissingSmsEnv();
+      const { getServerMarketplace } = await import("./marketplace.server");
+
+      let caught: unknown;
+      try {
+        getServerMarketplace();
+      } catch (error) {
+        caught = error;
+      }
+      if (!(caught instanceof Error)) {
+        throw new Error("期望 getServerMarketplace 抛出 Error");
+      }
+
+      expect(caught.message).toBe(
+        "AWS 短信配置缺：AWS_SMS_REGION, AWS_SMS_ACCESS_KEY_ID, AWS_SMS_SECRET_ACCESS_KEY。" +
+          "开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）",
+      );
+    });
   });
 
   it("#587：disputes 接的是组装的 store 单例——Dispute 结案的单 Worker 能评 Requester，未结案仍拒", async () => {
@@ -768,7 +807,6 @@ describe("Stripe API 地址 STRIPE_API_BASE 的接线（#1451）", () => {
     "生产配了 %s：值先去掉首尾空白、经 parseApiBaseUrl 校验后作为 apiBase 传给 createStripeGateway",
     async (_label, raw, protocol, hostname, port) => {
       state.production = true;
-      stubFakeSmsEnv();
       vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
       // 首尾带空白：启动判定先去空白再判，运行时读取也要一样，启动放行的
       // 值才不会在建网关时抛错。
@@ -798,7 +836,6 @@ describe("Stripe API 地址 STRIPE_API_BASE 的接线（#1451）", () => {
     "生产的 STRIPE_API_BASE 是%s：按没配算，apiBase 是 undefined（SDK 用官方地址）",
     async (_label, raw) => {
       state.production = true;
-      stubFakeSmsEnv();
       vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
       vi.stubEnv("STRIPE_API_BASE", raw);
       const mod = await import("./marketplace.server");
@@ -819,7 +856,6 @@ describe("Stripe API 地址 STRIPE_API_BASE 的接线（#1451）", () => {
     "生产配了不合规的地址（%s）：建网关抛错，文案逐字是固定文案（点名变量、不回显值），不建 Stripe 客户端",
     async (_label, raw) => {
       state.production = true;
-      stubFakeSmsEnv();
       vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
       vi.stubEnv("STRIPE_API_BASE", raw);
       const mod = await import("./marketplace.server");
@@ -1446,7 +1482,6 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
     state.production = true;
-    stubFakeSmsEnv();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     // 网关替身（写法同 #1010 的收款用例）：createPaymentIntent 记下
@@ -1540,7 +1575,6 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
     state.production = true;
-    stubFakeSmsEnv();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
 
@@ -1644,7 +1678,6 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
     state.production = true;
-    stubFakeSmsEnv();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
 
@@ -1864,7 +1897,6 @@ describe("getServerOrganizations", () => {
 
   it("生产没配 Stripe：组装不抛（网关是惰性桩），发起绑定才抛「支付网关尚未接入」；summary 未绑定仍返回 null（#1242）", async () => {
     state.production = true;
-    stubFakeSmsEnv();
     const { getServerOrganizations } = await import("./marketplace.server");
     const orgs = getServerOrganizations();
     const owner = await state.repo!.createUser({

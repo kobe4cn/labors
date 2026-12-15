@@ -1,13 +1,14 @@
-// vite dev server 的启动挂点（#1352）：npm run dev 起服务前先做外部服务配置
-// 的统一判定（规则在 app/config/external-services.ts），不通过 dev 就起不来。
-// 这里直接调插件的 configureServer，.env 写在临时目录里，不真的起 dev server；
-// 另外锁住两件只写在 vite.config.ts 里的事：插件确实登记进了 plugins，
-// Vitest 的 test.env 确实把 PAYMENT_GATEWAY 设成 fake。
+// vite dev server 的启动挂点（#1352、#1454）：npm run dev 起服务前先做外部
+// 服务配置的统一判定（规则在 app/config/external-services.ts），不通过 dev
+// 就起不来。这里直接调插件的 configureServer，.env 写在临时目录里，不真的
+// 起 dev server；另外锁住两件只写在 vite.config.ts 里的事：插件确实登记进
+// 了 plugins，Vitest 的 test.env 确实把 PAYMENT_GATEWAY 设成 fake。
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./app/sms/sms-sender.server";
 import viteConfig, { externalServicesStartupCheck } from "./vite.config";
 
 const REJECT_PREFIX = "外部服务配置校验不通过，拒绝启动：\n";
@@ -18,9 +19,17 @@ const LIVE_PUBLISHABLE_RULE =
   "- 非生产环境不允许 STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：" +
   "开发环境只能用 Stripe 测试 key（pk_test_ 前缀），正式 key 只能用在生产环境。";
 
+/** 短信必填规则的报错行（#1454）：文案固定，只随变量名变。 */
+function smsMissingRule(variable: string): string {
+  return `- AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
+}
+
 // key 的值带标记：断言报错不回显变量的值（密钥不进日志）。
 const LIVE_SECRET_VALUE = "sk_live_vite-config-test-marker";
 const LIVE_PUBLISHABLE_VALUE = "pk_live_vite-config-test-marker";
+const SMS_FAKE_MARKER = "vite-config-test-marker";
+const SMS_FAKE_KEY_ID = `${SMS_FAKE_MARKER}-key-id`;
+const SMS_FAKE_SECRET = `${SMS_FAKE_MARKER}-secret`;
 
 let envDir: string;
 
@@ -30,6 +39,13 @@ beforeEach(() => {
   // 变量先清掉，各用例自己给值。
   vi.stubEnv("STRIPE_SECRET_KEY", undefined);
   vi.stubEnv("STRIPE_PUBLISHABLE_KEY", undefined);
+  // 短信的 3 个必填项开发和生产都要求（#1454）：默认给假值，可选的
+  // origination 按没配给（留 undefined 的话宿主机环境里配过就会影响判定）；
+  // 短信的用例自己再改。
+  vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", SMS_FAKE_KEY_ID);
+  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", SMS_FAKE_SECRET);
+  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
   // Vitest 自己设了 process.env.VITEST：这些用例模拟 react-router dev，
   // 把它去掉；「Vitest 下不触发」那一例不动它。
   vi.stubEnv("VITEST", undefined);
@@ -60,6 +76,16 @@ function rejectionMessage(): string {
     return error.message;
   }
   throw new Error("期望启动挂点拒绝启动，但没有抛错");
+}
+
+/**
+ * 清掉 beforeEach 在 process.env 里给的短信假值（改由 .env 提供，或者哪里
+ * 都不配）：process.env 优先于 .env，留着它的话 .env 里配没配都看不出来。
+ */
+function stubNoSmsInProcessEnv(): void {
+  for (const name of SMS_ENV_VARS) {
+    vi.stubEnv(name, undefined);
+  }
 }
 
 describe("vite dev 启动即做外部服务配置判定（#1352）", () => {
@@ -127,6 +153,73 @@ describe("vite dev 启动即做外部服务配置判定（#1352）", () => {
     vi.unstubAllEnvs();
     expect(process.env.VITEST).toBe("true");
     writeDotEnv(`STRIPE_SECRET_KEY=${LIVE_SECRET_VALUE}\n`);
+
+    expect(() => startDevServer()).not.toThrow();
+  });
+});
+
+// #1454（#1302 的 D3）：短信的 3 个必填项开发和生产同一条规则，dev 挂点
+// 也按它判——本地 npm run dev 缺配置同样起不来，没有把验证码打印到日志的
+// 退路。
+describe("vite dev 启动即校验 AWS 短信必填项（#1454）", () => {
+  // 3 个必填项在 .env 里的值（密钥带标记：断言报错不回显已配变量的值）。
+  const SMS_DOT_ENV_VALUES = {
+    AWS_SMS_REGION: "ap-southeast-2",
+    AWS_SMS_ACCESS_KEY_ID: SMS_FAKE_KEY_ID,
+    AWS_SMS_SECRET_ACCESS_KEY: SMS_FAKE_SECRET,
+  } as const;
+
+  /** .env 的内容：只写 names 列出的必填项，其余不配。 */
+  function dotEnvFor(
+    names: readonly (keyof typeof SMS_DOT_ENV_VALUES)[],
+  ): string {
+    return `${names.map((name) => `${name}=${SMS_DOT_ENV_VALUES[name]}`).join("\n")}\n`;
+  }
+
+  it.each(SMS_REQUIRED_ENV_VARS)(
+    ".env 里缺 %s：dev 起不来，报错只点名它、不含已配变量的值",
+    (missing) => {
+      stubNoSmsInProcessEnv();
+      // 另外两个必填项在 .env 里配好，只不配 missing。
+      writeDotEnv(
+        dotEnvFor(SMS_REQUIRED_ENV_VARS.filter((name) => name !== missing)),
+      );
+
+      const message = rejectionMessage();
+
+      expect(message).toBe(`${REJECT_PREFIX}${smsMissingRule(missing)}`);
+      expect(message).not.toContain(SMS_FAKE_MARKER);
+      expect(message).not.toContain("ap-southeast-2");
+    },
+  );
+
+  it("哪里都没配短信变量（没有 .env，shell 里也没导出）：dev 起不来，按顺序一次列出 3 条", () => {
+    stubNoSmsInProcessEnv();
+
+    expect(rejectionMessage()).toBe(
+      `${REJECT_PREFIX}${SMS_REQUIRED_ENV_VARS.map(smsMissingRule).join("\n")}`,
+    );
+  });
+
+  it(".env 里 AWS_SMS_REGION 只有空白（按没配算）：dev 起不来，报错点名它", () => {
+    stubNoSmsInProcessEnv();
+    writeDotEnv(
+      `${dotEnvFor(["AWS_SMS_ACCESS_KEY_ID", "AWS_SMS_SECRET_ACCESS_KEY"])}AWS_SMS_REGION="  \t "\n`,
+    );
+
+    expect(rejectionMessage()).toBe(`${REJECT_PREFIX}${smsMissingRule("AWS_SMS_REGION")}`);
+  });
+
+  it(".env 里只配 3 个必填项、不配 AWS_SMS_ORIGINATION_IDENTITY（可选）：放行", () => {
+    stubNoSmsInProcessEnv();
+    writeDotEnv(dotEnvFor(SMS_REQUIRED_ENV_VARS));
+
+    expect(() => startDevServer()).not.toThrow();
+  });
+
+  it("短信必填项只在 shell 里导出（.env 里不配）：同样放行", () => {
+    // beforeEach 已在 process.env 给了 3 个假值（相当于 shell 里导出）。
+    writeDotEnv("DATABASE_URL=postgres://localhost/labors\n");
 
     expect(() => startDevServer()).not.toThrow();
   });
