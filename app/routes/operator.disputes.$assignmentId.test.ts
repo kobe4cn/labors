@@ -1884,6 +1884,48 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(actual).toEqual(expected);
   });
 
+  // 门面的同人检查排在「已确认」判断之前（#1632 验收的后续）：裁决已被
+  // 另一位 finance 确认结案后，提交人本人再 POST confirm 得到的仍是 403
+  //（不是 409），同样不写账、不改记录。页面上已结案就没有确认入口，这条
+  // 路径只有绕过页面才走得到。
+  it("裁决被另一位 finance 确认结案后，提交人本人再 POST（intent=confirm）：仍是 403，账本与记录不变", async () => {
+    const { route } = await loadRoute();
+    const submitter = await financeCookie();
+    const { assignmentId } = await seedPendingFinance(
+      route,
+      "payWorker",
+      undefined,
+      submitter,
+    );
+    const otherFinance = await otherFinanceCookie();
+    const confirmed = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "confirm", omitPercent: true }),
+        { Cookie: otherFinance },
+      ),
+    );
+    expect((confirmed as Response).status).toBe(302);
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const recordBefore = await disputeRecord(assignmentId);
+    expect(recordBefore?.submittedBy).toBe("operator-1");
+    expect(recordBefore?.confirmedBy).toBe("operator-3");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent: "confirm", omitPercent: true }),
+          { Cookie: submitter },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toEqual(recordBefore);
+  });
+
   it.each([
     ["payWorker", verdictForm({ intent: "payWorker", omitPercent: true })],
     [
