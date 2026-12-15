@@ -1,15 +1,15 @@
 // English dictionary, keys for the Operator warranty claim pages
-// (operator.warranty.*: the queue list and the read-only detail page,
-// #1544) plus the sidebar label common.nav.operator.warranty. The sidebar
-// entry itself is wired in #1545; its key lives here so that ticket does not
-// need to touch the i18n files. Key sets across languages are kept identical
-// via Record<keyof typeof en, string>. Claim and repair statuses use their
-// own keys here: common.status.* names Job / Assignment statuses, where
-// open / accepted mean something else.
+// (operator.warranty.*: the queue list, the detail page, and the detail
+// page's reassign / cancel forms, #1544 and #1546) plus the sidebar label
+// common.nav.operator.warranty. The sidebar entry itself is wired in #1545;
+// its key lives here so that ticket does not need to touch the i18n files.
+// Key sets across languages are kept identical via Record<keyof typeof en,
+// string>. Claim and repair statuses use their own keys here: common.status.*
+// names Job / Assignment statuses, where open / accepted mean something else.
 export default {
   "common.nav.operator.warranty": "Warranty claims",
   "operator.warranty.metaTitle": "Warranty claims · Labors",
-  // Queue list page: read-only. Handling forms come in #1546.
+  // Queue list page: read-only.
   "operator.warranty.title": "Warranty claims",
   "operator.warranty.description":
     "Warranty claims waiting for an Operator: refused by the original Worker, timed out, or reassigned to another Worker.",
@@ -22,7 +22,7 @@ export default {
   "operator.warranty.claimStatus.refused": "Refused",
   "operator.warranty.claimStatus.timedOut": "Timed out",
   "operator.warranty.claimStatus.reassigned": "Reassigned",
-  // Detail page: the claim and its reassigned repair, read-only.
+  // Detail page: the claim and its latest reassigned repair.
   "operator.warranty.detail.metaTitle": "Warranty claim · Labors",
   "operator.warranty.detail.title": "Warranty claim",
   "operator.warranty.detail.back": "Back to warranty claims",
@@ -39,4 +39,29 @@ export default {
   "operator.warranty.repair.status.completed": "Completed",
   "operator.warranty.repair.status.timedOut": "Timed out",
   "operator.warranty.repair.status.cancelled": "Cancelled",
+  // Detail page forms (#1546): reassigning and cancelling are finance only (ADR 0006).
+  "operator.warranty.assign.title": "Reassign repair",
+  "operator.warranty.assign.description": "Assign another Worker to redo the work.",
+  "operator.warranty.assign.workerId": "Worker id",
+  "operator.warranty.assign.workerIdHelp":
+    "The account id of another Worker, e.g. worker-2. It cannot be the original Worker.",
+  "operator.warranty.assign.fee": "Repair fee (NZD)",
+  "operator.warranty.assign.feeHelp":
+    "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
+  "operator.warranty.assign.submit": "Reassign",
+  "operator.warranty.assign.submitting": "Reassigning…",
+  "operator.warranty.cancel.submit": "Cancel reassignment",
+  "operator.warranty.cancel.submitting": "Cancelling…",
+  "operator.warranty.cancel.title": "Cancel reassignment",
+  "operator.warranty.cancel.body":
+    "The reassigned Worker is released and the claim goes back to the queue. Nothing is paid.",
+  "operator.warranty.cancel.button": "Cancel reassignment",
+  "operator.warranty.form.error.workerId":
+    "This Worker cannot be assigned. Enter the account id of another Worker; it cannot be the original Worker.",
+  "operator.warranty.form.error.fee":
+    "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
+  "operator.warranty.form.error.conflict":
+    "This claim has changed since you opened the page. Refresh it to see the current state.",
+  "operator.warranty.form.error.invalid_intent":
+    "The form wasn't submitted correctly. Refresh the page and try again.",
 };

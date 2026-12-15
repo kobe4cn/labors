@@ -5,7 +5,10 @@
 // describePg；核对总数可用 netForJob（app/core/job-refund.ts）。
 import { describe, expect, it } from "vitest";
 
-import { postGrabCancelAmounts } from "./cancel-settlement";
+import {
+  expiredRefundAmounts,
+  postGrabCancelAmounts,
+} from "./cancel-settlement";
 import { netForJob } from "../core/job-refund";
 import type { LedgerEntry } from "../core/ledger";
 
@@ -142,6 +145,102 @@ describe("postGrabCancelAmounts", () => {
     expect(postGrabCancelAmounts("job-1", [])).toEqual({
       refundCents: 0,
       callOutFeeCents: 0,
+    });
+  });
+});
+
+describe("expiredRefundAmounts（#1574）", () => {
+  /** 发布时的入账两笔（写法同 refundEntriesForJob 的测试）。 */
+  const funding = [
+    entry({
+      amount: 12000,
+      from: "REQUESTER:requester-1",
+      to: "SECURED:job-1",
+      memo: "Secured Amount",
+    }),
+    entry({
+      amount: 630,
+      from: "REQUESTER:requester-1",
+      to: "FEE",
+      memo: "Service Fee",
+    }),
+  ];
+
+  it("到点过期：Job 价格与 Service Fee 取两条退款分录的金额", () => {
+    const ledger = [
+      ...funding,
+      entry({ amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(expiredRefundAmounts("job-1", ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+  });
+
+  it("降价后过期：各取最后一条（过期那笔），不把同 memo 的分录加总", () => {
+    const ledger = [
+      ...funding,
+      // 降价到 11000：先退价差 1000 与 Service Fee 差额 50。
+      entry({ amount: 1000, memo: "Refund Secured Amount" }),
+      entry({ amount: 50, from: "FEE", memo: "Refund Service Fee" }),
+      // 到点过期：剩下的 11000 与 580。
+      entry({ amount: 11000, memo: "Refund Secured Amount" }),
+      entry({ amount: 580, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(expiredRefundAmounts("job-1", ledger)).toEqual({
+      jobPriceCents: 11000,
+      serviceFeeCents: 580,
+    });
+  });
+
+  it("没有整单退款分录时为 null：账本为空、只有入账、只有开工后 Abandonment 的退回", () => {
+    expect(expiredRefundAmounts("job-1", [])).toBeNull();
+    expect(expiredRefundAmounts("job-1", funding)).toBeNull();
+    // 开工后放弃：memo 带 "(Abandonment)" 后缀（按 memo 精确匹配不算），
+    // 且 Service Fee 不退——不能显示成两行都退。
+    expect(
+      expiredRefundAmounts("job-1", [
+        ...funding,
+        entry({ amount: 12000, memo: "Refund Secured Amount (Abandonment)" }),
+      ]),
+    ).toBeNull();
+    // 只有 Service Fee 的退款分录（没退 Job 价格）同样不算。
+    expect(
+      expiredRefundAmounts("job-1", [
+        ...funding,
+        entry({ amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+      ]),
+    ).toBeNull();
+  });
+
+  it("Job 价格退了、Service Fee 分录没有：Service Fee 是 0", () => {
+    const ledger = [
+      ...funding,
+      entry({ amount: 12000, memo: "Refund Secured Amount" }),
+    ];
+    expect(expiredRefundAmounts("job-1", ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 0,
+    });
+  });
+
+  it("别的 Job 的分录不计入", () => {
+    const ledger = [
+      ...funding,
+      entry({ amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+      entry({ amount: 9999, memo: "Refund Secured Amount", jobId: "job-2" }),
+      entry({
+        amount: 9999,
+        from: "FEE",
+        memo: "Refund Service Fee",
+        jobId: "job-2",
+      }),
+    ];
+    expect(expiredRefundAmounts("job-1", ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
     });
   });
 });

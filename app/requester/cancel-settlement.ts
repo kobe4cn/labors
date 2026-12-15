@@ -47,3 +47,42 @@ export function postGrabCancelAmounts(
   }
   return { refundCents, callOutFeeCents };
 }
+
+/** 到点过期的展示金额：整单退回的 Job 价格与 Service Fee 各一行。 */
+export interface ExpiredRefundAmounts {
+  readonly jobPriceCents: Cents;
+  readonly serviceFeeCents: Cents;
+}
+
+/**
+ * 本 Job 账本里 memo 精确等于 "Refund Secured Amount" / "Refund Service
+ * Fee" 的各最后一条的金额（#1574；退款的 memo 见
+ * app/core/job-refund.ts 的 refundEntriesForJob）。取最后一条、不加总：
+ * 降价也写这两种分录（先退价差，app/core/marketplace/jobs.ts 的
+ * changeJobPrice），最后一条才是过期整单退的那笔；顺序按账本数组的
+ * 顺序（PG 按 seq 排，FakeClock 不走时 at 相同，不能按 at 比）。没有
+ * "Refund Secured Amount"（没托管过就不退）时返回 null，页面不显示
+ * 退款卡；Service Fee 那条没有时是 0。
+ *
+ * 调用方必须先确认这是「没人抢、到点过期」的单：开工后 Abandonment
+ * 过期的单 Service Fee 不退（ADR 0004），不该显示这张卡；放弃写的那条
+ * 分录 memo 是 "Refund Secured Amount (Abandonment)"，但降过价的单账本
+ * 里另有降价写的同 memo 分录，所以不能只靠 memo 精确匹配排除。
+ */
+export function expiredRefundAmounts(
+  jobId: string,
+  ledger: readonly LedgerEntry[],
+): ExpiredRefundAmounts | null {
+  const lastAmount = (memo: string) =>
+    ledger
+      .filter((entry) => entry.jobId === jobId && entry.memo === memo)
+      .at(-1)?.amount;
+  const jobPriceCents = lastAmount("Refund Secured Amount");
+  if (jobPriceCents === undefined) {
+    return null;
+  }
+  return {
+    jobPriceCents,
+    serviceFeeCents: lastAmount("Refund Service Fee") ?? 0,
+  };
+}

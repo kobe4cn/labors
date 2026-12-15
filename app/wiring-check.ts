@@ -31,12 +31,11 @@ export type RouteEntry = { path: string; file: string };
 // 带票号的项是已知的缺口：那张票合并时把对应的项删掉，不删会被下面的真实仓库用例
 // 报成「已不是缺口」。
 export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
-  // 质保：入口由 #1483 接上。
+  // 质保：入口由 #1483 接上（另派 / 取消另派的入口已由 #1546 的 Claim
+  // 详情页接上，不在名单里）。
   confirmWarrantyRepair: "#1483",
   submitAssignedWarrantyRepair: "#1483",
   guaranteeWarrantyClaim: "#1483",
-  assignWarrantyRepair: "#1483",
-  cancelWarrantyRepair: "#1483",
   // Organization：入口由 #1478 接上；删除付款方式由 #1320 接上。
   registerOrganization: "#1478",
   addOrganizationMember: "#1478",
