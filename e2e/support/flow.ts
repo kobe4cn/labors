@@ -18,7 +18,14 @@ import type {
 import { commandsFor } from "../../app/auth/commands";
 import type { MoneyVerdictKind } from "../../app/core/dispute";
 import { assertCents } from "../../app/core/money";
-import { disputes, e2ePhotoStore, marketplace, repo } from "./db";
+import type { WarrantyClaim } from "../../app/core/warranty-claim";
+import {
+  disputes,
+  e2ePhotoStore,
+  marketplace,
+  repo,
+  warrantyClaims,
+} from "./db";
 
 /** 1×1 灰色 PNG，充当 Before Photo / 完工照片 / 打回照片（写法同 seed-demo）。 */
 const PLACEHOLDER_PNG = Uint8Array.from(
@@ -300,6 +307,36 @@ export function acceptAssignment(
   assignmentId: string,
 ): Promise<Assignment> {
   return marketplace().accept(requesterId, assignmentId);
+}
+
+/**
+ * Requester 对已验收的 Assignment 发起一张 Warranty Claim（#1543 的
+ * 夹具）：走真实的命令门面——与服务端同一套校验、同一张 warranty_claims
+ * 表。前提同命令本身：在质保期内、这张单没有未结束的 Claim。返回
+ * Claim，调用方接着让 Worker 接受或拒绝（下面两个函数）。
+ */
+export function raiseWarrantyClaim(
+  requesterId: string,
+  assignmentId: string,
+  description: string,
+): Promise<WarrantyClaim> {
+  return warrantyClaims().raise(requesterId, assignmentId, en(description));
+}
+
+/** 原 Worker 接受 Claim：open → accepted（返修中，仍是未结束的 Claim）。 */
+export function acceptWarrantyClaim(
+  workerId: string,
+  claimId: string,
+): Promise<WarrantyClaim> {
+  return warrantyClaims().accept(workerId, claimId);
+}
+
+/** 原 Worker 拒绝 Claim：open → refused（已结束的 Claim，不挡再次发起）。 */
+export function refuseWarrantyClaim(
+  workerId: string,
+  claimId: string,
+): Promise<WarrantyClaim> {
+  return warrantyClaims().refuse(workerId, claimId);
 }
 
 /**

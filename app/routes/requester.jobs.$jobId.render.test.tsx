@@ -2427,6 +2427,44 @@ function hasClaimForm(html: string): boolean {
   return html.includes('value="raiseWarrantyClaim"');
 }
 
+/** 质保卡里 Claim 列表的各项（#1543）：按页面上的出现顺序，每项是从
+ *  <li> 到 </li> 的片段。卡里只有这一个列表（发起表单里没有 <li>），
+ *  项内不再嵌套 <li>。 */
+function claimItems(card: string): string[] {
+  return [...card.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/g)].map((m) => m[1]!);
+}
+
+/** 一条 Claim 的状态名：状态标签 <span> 后面紧跟的那个 <span>（写法同
+ *  priceRows），按元素取；结构对不上时返回空串，让调用方的比对变红。 */
+function claimStatusOf(item: string): string {
+  return (
+    item.match(
+      /<span class="text-muted-foreground">[^<]*<\/span><span class="font-medium text-foreground">([^<]*)<\/span>/,
+    )?.[1] ?? ""
+  );
+}
+
+/** 一条 Claim 的说明（列表项末尾那个说明块里的文字，原文加译文）：
+ *  去掉标签、把撇号与 & 的转义还原成原文（同 alertTexts）；结构对不上
+ *  时返回空串。 */
+function claimDescriptionOf(item: string): string {
+  const opening = '<div class="mt-1 text-sm text-foreground">';
+  const start = item.indexOf(opening);
+  if (start < 0) {
+    return "";
+  }
+  return item
+    .slice(start + opening.length)
+    .replaceAll(/<[^>]*>/g, "")
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&amp;", "&");
+}
+
+/** 片段里以某个前缀开头的 <p>（Claim 的「发起时间」行）：按元素取。 */
+function paragraphsStartingWith(html: string, prefix: string): string[] {
+  return textsOf(html, "p").filter((text) => text.startsWith(prefix));
+}
+
 const WARRANTY_ENDS_ON = "9 Feb 2027";
 const WARRANTY_IN_PERIOD: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
@@ -2446,6 +2484,21 @@ const RAISED_CLAIM: WarrantyView = {
       status: "open",
     },
   ],
+};
+// #1543：一张已结束（先发起）+ 一张未结束（后发起）。loader 已按发起
+// 时间倒序下发（新的在上），组件照顺序渲染。
+const CLOSED_RAISED_AT = "2 Jan 2027, 7:30 pm";
+const CLOSED_CLAIM_TEXT = "The oven door wouldn't close";
+const CLOSED_CLAIM: WarrantyView["claims"][number] = {
+  id: "claim-older",
+  descriptionText: CLOSED_CLAIM_TEXT,
+  raisedAtText: CLOSED_RAISED_AT,
+  status: "closed",
+};
+const CLAIM_HISTORY: WarrantyView = {
+  endsOnText: WARRANTY_ENDS_ON,
+  canRaise: false,
+  claims: [RAISED_CLAIM.claims[0]!, CLOSED_CLAIM],
 };
 
 describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
@@ -2533,6 +2586,120 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     const cards = warrantyCards(html, "质保");
     expect(cards).toHaveLength(1);
     expect(cards[0]).toContain("厨房水龙头还在滴水");
+  });
+
+  it("#1543 一张已结束、一张未结束：恰好一张质保卡，两条按发起时间倒序（新的在上），各显示自己的状态、发起时间、说明，没有表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: CLAIM_HISTORY,
+    });
+
+    expect(textsOf(html, "h2").filter((h) => h === "Warranty")).toHaveLength(1);
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(2);
+    // 新的在上：未结束的那张（后发起）第一，已结束的那张第二；每条
+    // 带自己的状态名、发起时间和说明。
+    expect(items.map(claimStatusOf)).toEqual([
+      "Waiting for Worker response",
+      "Warranty Claim closed",
+    ]);
+    expect(paragraphsStartingWith(card, "Requested on ")).toEqual([
+      `Requested on ${RAISED_AT}`,
+      `Requested on ${CLOSED_RAISED_AT}`,
+    ]);
+    expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT, CLOSED_CLAIM_TEXT]);
+    expect(textsOf(card, "h3")).toEqual([
+      "Your Warranty Claim",
+      "Your Warranty Claim",
+    ]);
+    // 有未结束的 Claim：到期日还在，但没有发起表单，也没有「已结束」提示。
+    expect(textsOf(card, "span")).toContain(WARRANTY_ENDS_ON);
+    expect(hasClaimForm(html)).toBe(false);
+    expect(textsOf(card, "button")).not.toContain("Request a Warranty Claim");
+    expect(textsOf(card, "p")).not.toContain(
+      "The warranty period has ended.",
+    );
+  });
+
+  it("#1543 已结束的六种状态在列表里各显示对应状态名", () => {
+    const expected: Record<string, string> = {
+      closed: "Warranty Claim closed",
+      refused: "Worker declined the repair",
+      timedOut: "Warranty Claim timed out",
+      guaranteed: "Refunded under the Guarantee",
+      recoveryEscalated: "Recovery of the refund escalated",
+      reassigned: "Repair reassigned to another worker",
+    };
+    expect(Object.keys(expected)).toHaveLength(6);
+    for (const [status, text] of Object.entries(expected)) {
+      const html = renderDetail({
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [{ ...CLOSED_CLAIM, status: status as WarrantyClaimStatus }],
+        },
+      });
+      const cards = warrantyCards(html, "Warranty");
+      expect(cards, status).toHaveLength(1);
+      const items = claimItems(cards[0]!);
+      expect(items, status).toHaveLength(1);
+      expect(claimStatusOf(items[0]!), status).toBe(text);
+    }
+  });
+
+  it("#1543 只有已结束的 Claim、仍在质保期内：这条 Claim 照常列出，发起表单还在", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: { ...WARRANTY_IN_PERIOD, claims: [CLOSED_CLAIM] },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("Warranty Claim closed");
+    expect(paragraphsStartingWith(card, "Requested on ")).toEqual([
+      `Requested on ${CLOSED_RAISED_AT}`,
+    ]);
+    expect(items.map(claimDescriptionOf)).toEqual([CLOSED_CLAIM_TEXT]);
+    // 已结束的 Claim 不拦发起表单（表单只看有没有未结束的 Claim）。
+    expect(hasClaimForm(html)).toBe(true);
+    expect(textsOf(card, "label")).toContain("What needs fixing");
+    expect(textsOf(card, "button")).toContain("Request a Warranty Claim");
+    expect(textsOf(card, "p")).not.toContain(
+      "The warranty period has ended.",
+    );
+  });
+
+  it("#1543 只有已结束的 Claim、质保期外：仍列出这条 Claim，提示「已结束」，没有表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        canRaise: false,
+        claims: [CLOSED_CLAIM],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("Warranty Claim closed");
+    expect(items.map(claimDescriptionOf)).toEqual([CLOSED_CLAIM_TEXT]);
+    expect(textsOf(card, "span")).toContain(WARRANTY_ENDS_ON);
+    expect(textsOf(card, "p")).toContain("The warranty period has ended.");
+    expect(hasClaimForm(html)).toBe(false);
+    expect(textsOf(card, "button")).not.toContain("Request a Warranty Claim");
   });
 
   it("质保期外：仍显示质保卡和到期日，换成「已结束」提示，没有表单", () => {
@@ -2638,6 +2805,62 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(card).toContain(CLAIM_TEXT);
     expect(hasClaimForm(html)).toBe(false);
     expect(html).not.toContain("Waiting for Worker response");
+  });
+
+  it("#1543 一张已结束、一张未结束：标题「质保」恰好一个，两条、新的在上、状态名各是中文，没有表单", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: CLAIM_HISTORY },
+      "zh-CN",
+    );
+
+    expect(textsOf(html, "h2").filter((h) => h === "质保")).toHaveLength(1);
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(2);
+    expect(items.map(claimStatusOf)).toEqual([
+      "等待工人回应",
+      "返修申请已结束",
+    ]);
+    expect(paragraphsStartingWith(card, "发起时间：")).toEqual([
+      `发起时间：${RAISED_AT}`,
+      `发起时间：${CLOSED_RAISED_AT}`,
+    ]);
+    expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT, CLOSED_CLAIM_TEXT]);
+    expect(textsOf(card, "h3")).toEqual([
+      "你发起的返修申请",
+      "你发起的返修申请",
+    ]);
+    expect(textsOf(card, "span")).toContain(WARRANTY_ENDS_ON);
+    expect(hasClaimForm(html)).toBe(false);
+    expect(textsOf(card, "button")).not.toContain("发起返修申请");
+    expect(textsOf(card, "p")).not.toContain("质保期已结束。");
+    // 英文状态名不出现（字典按语言取，不串）。
+    expect(html).not.toContain("Waiting for Worker response");
+    expect(html).not.toContain("Warranty Claim closed");
+  });
+
+  it("#1543 只有已结束的 Claim、质保期外：仍列出这条 Claim（状态「返修申请已结束」），提示「质保期已结束」，没有表单", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: { ...WARRANTY_IN_PERIOD, canRaise: false, claims: [CLOSED_CLAIM] },
+      },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("返修申请已结束");
+    expect(items.map(claimDescriptionOf)).toEqual([CLOSED_CLAIM_TEXT]);
+    expect(textsOf(card, "p")).toContain("质保期已结束。");
+    expect(hasClaimForm(html)).toBe(false);
+    expect(textsOf(card, "button")).not.toContain("发起返修申请");
   });
 
   it("质保期外：「质保期已结束」，没有表单", () => {

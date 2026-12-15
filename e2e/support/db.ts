@@ -16,6 +16,7 @@ import {
 import { withInstantPayment } from "../../app/core/fakes/instant-payment";
 import { createMarketplace } from "../../app/core/marketplace";
 import { createDisputes } from "../../app/core/dispute";
+import { createWarrantyClaims } from "../../app/core/warranty-claim";
 import { jobExpiryRule } from "../../app/core/job-expiry";
 import { refundDispatchRule } from "../../app/core/refund-dispatch";
 import type { PaymentGateway, PhotoStore } from "../../app/core/ports";
@@ -23,6 +24,7 @@ import { createStripeGateway } from "../../app/payments/stripe-gateway.server";
 import { createS3Client, S3PhotoStore } from "../../app/photos/s3-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
 import { PostgresDisputeStore } from "../../app/db/postgres-dispute-store";
+import { PostgresWarrantyClaimStore } from "../../app/db/postgres-warranty-claim-store";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
@@ -161,5 +163,19 @@ export function disputes() {
     repo,
     store: new PostgresDisputeStore(pool),
     photos: e2ePhotoStore(),
+  });
+}
+
+/**
+ * 组装走真实命令的 WarrantyClaims 门面（#1543 的主链路夹具用）：依赖
+ * 注入与 disputes() 同一套（真实墙钟、同一个库），store 用
+ * PostgresWarrantyClaimStore——与服务端 getServerWarrantyClaimStore 同
+ * 一个表。命令门面自己核对当事人身份（同 marketplace() 的做法）。
+ */
+export function warrantyClaims() {
+  return createWarrantyClaims({
+    clock: { now: () => new Date() },
+    repo,
+    store: new PostgresWarrantyClaimStore(pool),
   });
 }
