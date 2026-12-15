@@ -3,7 +3,8 @@
 // 旧批次的空态与中英文文案；#1441 起还有逐行登记——待转账行的两个登记
 // 表单、已登记行的操作人 / 时间 / 流水号或原因、登记被拒的固定提示；
 // #1442 起表格上方有全批登记的两个表单与「已登记 N 行，跳过 M 行」的
-// 结果提示。写法照 app/routes/operator.payouts.render.test.tsx
+// 结果提示；#1605 起账号不在登记范围内的行在账号格标出提示。写法照
+// app/routes/operator.payouts.render.test.tsx
 //（createRoutesStub + hydrationData）；组件渲染不碰库，无需 mock——门禁、
 // 404 与 loader 下发的字段在 operator.payouts.$payoutId.test.ts。
 // createRoutesStub 的初始渲染只有 idle 的 navigation，「提交中」的忙碌态
@@ -45,6 +46,7 @@ const WITH_LINES: LoaderData = {
       lineNo: 1,
       accountName: "Demo Worker",
       accountNumber: "12-3456-0000000-001",
+      branchUnregistered: false,
       amount: "NZ$123.45",
       reference: "P3-1",
       status: "pending",
@@ -55,6 +57,7 @@ const WITH_LINES: LoaderData = {
       lineNo: 2,
       accountName: "Li, Ming",
       accountNumber: "12-3456-0000002-000",
+      branchUnregistered: false,
       amount: "NZ$55.00",
       reference: "P3-2",
       status: "paid",
@@ -85,6 +88,7 @@ const FAILED_LINE: LoaderData["lines"][number] = {
   lineNo: 3,
   accountName: "Wang, Lei",
   accountNumber: "12-3456-0000003-000",
+  branchUnregistered: false,
   amount: "NZ$30.00",
   reference: "P3-3",
   status: "failed",
@@ -96,6 +100,35 @@ const FAILED_LINE: LoaderData["lines"][number] = {
     reason: "Account closed",
   },
 };
+
+/** 第 1 行的账号是银行 / 支行号不在登记范围内的历史账号（#1605）：
+ *  loader 把这一行标成 branchUnregistered，第 2 行（范围内）不标。 */
+const WITH_UNREGISTERED: LoaderData = {
+  ...WITH_LINES,
+  lines: WITH_LINES.lines.map((line) =>
+    line.id === "line-1" ? { ...line, branchUnregistered: true } : line,
+  ),
+};
+
+/** 行里的历史账号标记（#1605）：属性、内层标记与文字。先断言恰好一个。 */
+function branchBadge(row: string) {
+  const badges = [
+    ...row.matchAll(
+      /<span\b([^>]*\bdata-testid="branch-unregistered-badge"[^>]*)>(.*?)<\/span>/gs,
+    ),
+  ];
+  expect(badges).toHaveLength(1);
+  return {
+    attrs: badges[0]![1]!,
+    inner: badges[0]![2]!,
+    text: textOf(badges[0]![2]!),
+  };
+}
+
+/** 每个数据行的账号格（第 3 格）文字，按行号升序。 */
+function accountCells(html: string): (string | undefined)[] {
+  return cells(html).map((row) => row[2]);
+}
 
 /** actionData：登记被 action 拒绝（400 / 409）后框架交给组件的返回值；
  *  不传表示没有提交被拒（成功时 action 返回 data(null)，页面重新取数）。 */
@@ -324,6 +357,54 @@ describe("批次明细页：表格", () => {
   });
 });
 
+describe("批次明细页：历史账号的标记（#1605）", () => {
+  it("branchUnregistered 的行：账号格是「账号 + 提示文案」，标记排在等宽字体的账号 span 之后（span 里只有账号）、带警示图标与 warning 色；范围内的行账号格恰好是账号本身", () => {
+    const html = renderBatch(WITH_UNREGISTERED);
+    const rows = rowHtmls(html);
+
+    // 先断言行数，再比单元格：行漏渲染时下面的比对会变红。
+    expect(rows).toHaveLength(2);
+    expect(accountCells(html)).toEqual([
+      "12-3456-0000000-001Bank / branch number not in the register — verify before paying",
+      "12-3456-0000002-000",
+    ]);
+    // 全页恰好一个标记，在账号不在登记范围内的那一行里。
+    expect(html.match(/data-testid="branch-unregistered-badge"/g)).toHaveLength(
+      1,
+    );
+    // 账号 span 里只有账号本身（逐位核对用的等宽字体不被打断）：标记排在
+    // 它后面，不塞进去。
+    expect(rows[0]).toContain(
+      '<span class="whitespace-nowrap font-mono font-medium tabular-nums">12-3456-0000000-001</span>',
+    );
+    expect(
+      rows[0]!.indexOf("</span>"),
+    ).toBeLessThan(rows[0]!.indexOf('data-testid="branch-unregistered-badge"'));
+    const badge = branchBadge(rows[0]!);
+    expect(badge.text).toBe(
+      "Bank / branch number not in the register — verify before paying",
+    );
+    // 警示图标在前（保持 14×14：文案在窄列里折行时 flex 不能把它压扁）、
+    // 文案在后；语义 warning 色（浅底、深字）。
+    expect(badge.inner).toMatch(
+      /^<svg\b[^>]*\bwidth="14"[^>]*\bheight="14"[^>]*\bclass="[^"]*\bshrink-0\b/,
+    );
+    expect(badge.attrs).toContain("bg-warning-soft");
+    expect(badge.attrs).toContain("text-warning");
+  });
+
+  it("账号都在登记范围内的行：没有任何标记（先确认两行都渲染了）", () => {
+    const html = renderBatch(WITH_LINES);
+
+    expect(accountCells(html)).toEqual([
+      "12-3456-0000000-001",
+      "12-3456-0000002-000",
+    ]);
+    expect(html).not.toContain('data-testid="branch-unregistered-badge"');
+    expect(html).not.toContain("not in the register");
+  });
+});
+
 describe("批次明细页：下载 CSV 与返回链接", () => {
   it("有批次行时：「下载 CSV」链接指向 /operator/payouts/<id>/csv，带 download；返回链接指向打款页", () => {
     const links = [
@@ -381,6 +462,20 @@ describe("批次明细页：zh-CN 文案", () => {
     expect(html).toContain(">合计</span>");
     expect(html).not.toContain("Download CSV");
     expect(html).not.toContain(">Line</th>");
+  });
+
+  it("历史账号的标记是中文：「银行 / 支行号不在登记范围内，打款前请人工核对」，范围内的行账号格只有账号", () => {
+    const html = renderBatch({ ...WITH_UNREGISTERED, lang: "zh-CN" });
+    const rows = rowHtmls(html);
+
+    expect(rows).toHaveLength(2);
+    expect(accountCells(html)).toEqual([
+      "12-3456-0000000-001银行 / 支行号不在登记范围内，打款前请人工核对",
+      "12-3456-0000002-000",
+    ]);
+    expect(branchBadge(rows[0]!).text).toBe(
+      "银行 / 支行号不在登记范围内，打款前请人工核对",
+    );
   });
 });
 

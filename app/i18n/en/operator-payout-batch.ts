@@ -20,6 +20,9 @@ export default {
   "operator.payoutBatch.column.particulars": "Particulars",
   "operator.payoutBatch.column.code": "Code",
   "operator.payoutBatch.column.reference": "Reference",
+  // 历史账号的标记（#1605）：账号的银行 / 支行号不在登记范围内，打款前人工核对。
+  "operator.payoutBatch.line.branchUnregistered":
+    "Bank / branch number not in the register — verify before paying",
   "operator.payoutBatch.empty.title": "This batch has no line details.",
   "operator.payoutBatch.empty.description":
     "Batches created before line details were recorded have no payment file to download.",

@@ -20,6 +20,8 @@ const zhCN: Record<keyof typeof enOperatorPayoutBatch, string> = {
   "operator.payoutBatch.column.particulars": "Particulars",
   "operator.payoutBatch.column.code": "Code",
   "operator.payoutBatch.column.reference": "Reference",
+  "operator.payoutBatch.line.branchUnregistered":
+    "银行 / 支行号不在登记范围内，打款前请人工核对",
   "operator.payoutBatch.empty.title": "这个批次没有明细。",
   "operator.payoutBatch.empty.description":
     "开始记录明细之前建的批次没有可下载的付款文件。",
