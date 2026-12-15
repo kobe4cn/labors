@@ -8552,4 +8552,87 @@ test.describe.serial("主链路", () => {
       }
     }
   });
+
+  // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只
+  // 读）。另建 Worker 与新单并排在 describe 最后：不用 worker-1 / worker-2，
+  // 免得改坏前面 Payout、收入页与 Reliability 的断言；新造的 Job 与 Claim
+  // 也不进前面用例的列表。Claim 直插表（写法照 #1048 用例）：
+  // db:seed-demo 不造 Claim，队列只收 refused / timedOut / reassigned，这里
+  // 插一张 refused。复用 #1295 用例登好的 operatorPage（operator-1，
+  // finance；普通 / 财务两档都能看，ADR 0006，再登录会撞发码 60 秒限频）；
+  // 单跑（-g 过滤）时前面用例被跳过，落在 /login 才补登录。
+  test("运营质保 Claim 队列与详情页（只读）：队列行、状态与说明原文，不存在的 Claim 404（#1544）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000161",
+      role: "worker",
+    });
+    const job = await publishE2eJob("requester-1", "E2E warranty claim job");
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ('e2e-wc-refused-1', $1, $2, 'requester-1', $3,
+          '{"text":"Tap still leaks","lang":"en"}'::jsonb, 'refused', now())`,
+      [assignment.id, job.id, claimWorker.id],
+    );
+
+    const page = operatorPage!;
+    await page.goto("/operator/warranty-claims");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000004", "/operator/warranty-claims");
+      await page.goto("/operator/warranty-claims");
+    }
+
+    // 1. 队列：表头五列；含本单标题的行恰好一行，五个单元格按列断言
+    //    （Job 是指向详情页的标题链接、Requester、原 Worker、状态 Refused）。
+    await expect(page.locator("table thead th")).toHaveText([
+      "Job",
+      "Requester",
+      "Original Worker",
+      "Status",
+      "Raised",
+    ]);
+    const row = page
+      .locator("table tbody tr")
+      .filter({ hasText: "E2E warranty claim job" });
+    await expect(row).toHaveCount(1);
+    const cells = row.locator("td");
+    await expect(cells).toHaveCount(5);
+    const titleLink = cells.nth(0).getByRole("link", {
+      name: "E2E warranty claim job",
+    });
+    await expect(titleLink).toHaveAttribute(
+      "href",
+      "/operator/warranty-claims/e2e-wc-refused-1",
+    );
+    await expect(cells.nth(1)).toHaveText("Requester 1");
+    await expect(cells.nth(3)).toHaveText("Refused");
+
+    // 2. 点标题链接进详情：URL 是本 Claim；说明显示原文「Tap still leaks」，
+    //    原文语言 English，状态行 Refused。
+    await titleLink.click();
+    await expect(page).toHaveURL(
+      /\/operator\/warranty-claims\/e2e-wc-refused-1$/,
+    );
+    await expect(
+      page.locator("p", { hasText: "Tap still leaks" }),
+    ).toHaveCount(1);
+    const detailRow = (label: string) =>
+      page.locator("dt", { hasText: new RegExp(`^${label}$`) }).locator("..");
+    await expect(detailRow("Original language").locator("dd")).toHaveText(
+      "English",
+    );
+    await expect(detailRow("Status").locator("dd")).toHaveText("Refused");
+
+    // 3. 不存在的 Claim：404 错误页。
+    const missing = await page.goto(
+      "/operator/warranty-claims/does-not-exist",
+    );
+    expect(missing?.status()).toBe(404);
+    await expect(
+      page.getByRole("heading", { name: "Page not found" }),
+    ).toBeVisible();
+  });
 });

@@ -42,6 +42,13 @@ import { createStripeGateway } from "./stripe-gateway.server";
 
 const secretKey = process.env.STRIPE_SECRET_KEY;
 
+/**
+ * sandbox 两组的超时（#1561）：走真实 Stripe 网络，一条用例会连发好几次
+ * 请求（部分退款重放那条实测约 3.5 秒），默认的 5 秒在网络慢时会误报超时。
+ * 设在 describe 上，paymentGatewayContract 里嵌套的用例继承同一个值。
+ */
+const SANDBOX_TEST_TIMEOUT_MS = 30_000;
+
 // 离线打桩用：在 SDK 资源的原型上打桩（实例上没有这些方法），不发网络请求。
 function protoOf<T extends object>(resource: T): T {
   return Object.getPrototypeOf(resource) as T;
@@ -964,7 +971,7 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
 });
 
 // 只拿测试密钥跑：live 密钥（sk_live_）一律跳过，避免契约测试动真钱
-describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sandbox 契约）", () => {
+describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sandbox 契约）", { timeout: SANDBOX_TEST_TIMEOUT_MS }, () => {
   // describe.skipIf 也会执行回调体收集用例，SDK 客户端必须惰性建，
   // 否则没配密钥时收集阶段就抛错、整组变失败而不是跳过
   const stripe = () => new Stripe(secretKey!);
@@ -1106,6 +1113,7 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
 // 载体字段沿用核心用例（#525 决定 1）：categoryId 与 address.postcode。
 describe.skipIf(!secretKey?.startsWith("sk_test_"))(
   "publishJob 的输入校验先于 Stripe createPaymentIntent（#525）",
+  { timeout: SANDBOX_TEST_TIMEOUT_MS },
   () => {
     const NOW = new Date("2026-12-08T08:00:00.000Z");
 

@@ -44,6 +44,18 @@ export const OPEN_WARRANTY_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
   "repairSubmitted",
 ];
 
+/**
+ * 运营后台 Claim 队列里的状态（#1544）：等运营处理的 refused /
+ * timedOut，以及已另派返修的 reassigned。页面只为这三种状态备了文案。
+ */
+export const OPERATOR_QUEUE_CLAIM_STATUSES = [
+  "refused",
+  "timedOut",
+  "reassigned",
+] as const satisfies readonly WarrantyClaimStatus[];
+export type OperatorQueueClaimStatus =
+  (typeof OPERATOR_QUEUE_CLAIM_STATUSES)[number];
+
 export interface WarrantyClaim {
   id: string;
   assignmentId: string;
@@ -1123,6 +1135,19 @@ export interface WarrantyClaims {
   cancelRepair(operatorId: string, claimId: string): Promise<WarrantyRepair>;
   /** refused / timedOut 的 Claim，留给 #331 / #332 的 Operator 处理。 */
   listPending(): Promise<WarrantyClaim[]>;
+  /**
+   * 运营后台的 Claim 队列（#1544）：refused / timedOut / reassigned 三种
+   * 状态（OPERATOR_QUEUE_CLAIM_STATUSES）。只读，不做权限判断——两档
+   * Operator 都能看（ADR 0006），门禁在路由的 requireOperator。
+   */
+  listOperatorQueue(): Promise<WarrantyClaim[]>;
+  /**
+   * 运营后台的 Claim 详情（#1544）：Claim 加它的最新一张返修单（没有时
+   * 不带 repair）；Claim 不存在返回 undefined。
+   */
+  getForOperator(
+    claimId: string,
+  ): Promise<{ claim: WarrantyClaim; repair?: WarrantyRepair } | undefined>;
 }
 
 export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
@@ -1505,6 +1530,19 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
 
     listPending() {
       return store.listByStatuses(["refused", "timedOut"]);
+    },
+
+    listOperatorQueue() {
+      return store.listByStatuses(OPERATOR_QUEUE_CLAIM_STATUSES);
+    },
+
+    async getForOperator(claimId) {
+      const claim = await store.get(claimId);
+      if (claim === undefined) {
+        return undefined;
+      }
+      const repair = await store.getRepairByClaim(claimId);
+      return repair === undefined ? { claim } : { claim, repair };
     },
   };
 }
