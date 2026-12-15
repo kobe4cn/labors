@@ -5,7 +5,8 @@
 //   不泄漏 Claim 是否存在）；Requester / Operator → 403；未登录 302 到
 //   /login；跨站 POST → 403。被挡下的请求不动返修单（仍 assigned、
 //   submittedAt 为空）。
-// - 脏 claimId（app/test/malicious-inputs.ts 的全部类别）→ 404，不 500。
+// - 脏 claimId（app/test/malicious-inputs.ts 的全部类别）→ 404，不 500，而且
+//   在碰库之前挡下（不查返修单存储和 Job）。
 // mock 夹具见 app/test/worker-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
@@ -463,32 +464,61 @@ const DIRTY_STRING_CATEGORIES: ReadonlyArray<
   ["空串与超长", emptyAndLong],
 ];
 
-describe("脏 claimId（验收标准 1）：404，不是 500", () => {
+/**
+ * 脏 claimId 必须在碰库之前被 isPlausibleId 挡下：PG 版拿到含 \0 的串会抛错
+ * 变 500，所以返修单存储和 Job 一次都不能被查。内存 fake 对什么 id 都只是
+ * 回 undefined，只断言 404 的话去掉 isPlausibleId 也不会变红，所以同时断言
+ * 「没查库」（spy 盯不盯得住调用，见下面的对照用例）。
+ */
+async function expectDirtyClaimIdRejected(
+  loader: (args: Route.LoaderArgs) => Promise<unknown>,
+  action: (args: Route.ActionArgs) => Promise<unknown>,
+  cookie: string,
+  dirty: unknown,
+  repairId: string,
+) {
+  const get = vi.spyOn(claimStore(), "get");
+  const getRepairByClaim = vi.spyOn(claimStore(), "getRepairByClaim");
+  const getJob = vi.spyOn(workerRouteState.repo!, "getJob");
+
+  for (const suffix of ["", ".data"]) {
+    const outcome = await runLoader(
+      loader,
+      loaderArgsOf(dirty, { Cookie: cookie }, suffix),
+    );
+    expect(outcome.status, suffix || "页面请求").toBe(404);
+    expect(outcome.thrown, suffix || "页面请求").toBe(true);
+  }
+  const posted = await runAction(
+    action,
+    actionArgsOf(dirty, submitForm(repairId), {
+      Cookie: cookie,
+      Origin: "http://x",
+    }),
+  );
+  expect(posted.status).toBe(404);
+  expect(posted.thrown).toBe(true);
+  expect(get).not.toHaveBeenCalled();
+  expect(getRepairByClaim).not.toHaveBeenCalled();
+  expect(getJob).not.toHaveBeenCalled();
+}
+
+describe("脏 claimId（验收标准 1）：404，不是 500，也没碰库", () => {
   for (const [label, cases] of DIRTY_STRING_CATEGORIES) {
     it.each(cases.map((malicious) => [malicious.label, malicious.value]))(
-      `${label}：%s：页面请求、.data 请求、POST 都 404`,
+      `${label}：%s：页面请求、.data 请求、POST 都 404，没查库`,
       async (_caseLabel, dirty) => {
         const { loader, action, commitLogin } = await loadRoute();
         const { claimId, repairId } = await seedReassignedRepair();
         const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
-        for (const suffix of ["", ".data"]) {
-          const outcome = await runLoader(
-            loader,
-            loaderArgsOf(dirty, { Cookie: cookie }, suffix),
-          );
-          expect(outcome.status, suffix || "页面请求").toBe(404);
-          expect(outcome.thrown, suffix || "页面请求").toBe(true);
-        }
-        const posted = await runAction(
+        await expectDirtyClaimIdRejected(
+          loader,
           action,
-          actionArgsOf(dirty, submitForm(repairId), {
-            Cookie: cookie,
-            Origin: "http://x",
-          }),
+          cookie,
+          dirty,
+          repairId,
         );
-        expect(posted.status).toBe(404);
-        expect(posted.thrown).toBe(true);
         // 真的那张返修单没被碰到。
         await expectStillAssigned(claimId);
       },
@@ -496,32 +526,44 @@ describe("脏 claimId（验收标准 1）：404，不是 500", () => {
   }
 
   it.each(nonStrings.map((malicious) => [malicious.label, malicious.value]))(
-    "非字符串：%s：页面请求、.data 请求、POST 都 404",
+    "非字符串：%s：页面请求、.data 请求、POST 都 404，没查库",
     async (_caseLabel, dirty) => {
       const { loader, action, commitLogin } = await loadRoute();
       const { claimId, repairId } = await seedReassignedRepair();
       const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
-      for (const suffix of ["", ".data"]) {
-        const outcome = await runLoader(
-          loader,
-          loaderArgsOf(dirty, { Cookie: cookie }, suffix),
-        );
-        expect(outcome.status, suffix || "页面请求").toBe(404);
-        expect(outcome.thrown, suffix || "页面请求").toBe(true);
-      }
-      const posted = await runAction(
+      await expectDirtyClaimIdRejected(
+        loader,
         action,
-        actionArgsOf(dirty, submitForm(repairId), {
-          Cookie: cookie,
-          Origin: "http://x",
-        }),
+        cookie,
+        dirty,
+        repairId,
       );
-      expect(posted.status).toBe(404);
-      expect(posted.thrown).toBe(true);
       await expectStillAssigned(claimId);
     },
   );
+
+  it("对照：形状合法但不存在的 claimId 同样 404，但查过返修单存储（证明上面的「没查库」断言盯得住调用）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const get = vi.spyOn(claimStore(), "get");
+    const getRepairByClaim = vi.spyOn(claimStore(), "getRepairByClaim");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+    const missingClaimId = crypto.randomUUID();
+
+    const outcome = await runLoader(
+      loader,
+      loaderArgsOf(missingClaimId, { Cookie: cookie }),
+    );
+    expect(outcome.status).toBe(404);
+    expect(outcome.thrown).toBe(true);
+    // Claim 不存在也是 404（不泄漏）：合法形状的 id 走到了存储这一步，查不到
+    // 才 404，所以 spy 确实盯得到调用。
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledWith(missingClaimId);
+    expect(getRepairByClaim).toHaveBeenCalledTimes(1);
+    expect(getRepairByClaim).toHaveBeenCalledWith(missingClaimId);
+  });
 });
 
 const ENDED_AT = new Date("2027-01-10T07:00:00.000Z");

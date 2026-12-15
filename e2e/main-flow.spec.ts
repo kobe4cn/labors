@@ -9577,4 +9577,160 @@ test.describe.serial("主链路", () => {
       }),
     ).toHaveCount(0);
   });
+
+  // #1593（质保 5a/6）：被另派的 Worker 打开返修单并提交。造数同上一个用例
+  //（#1546；Claim id、手机号、Job 标题都换一套）：财务另派 worker-2、NZ$50
+  // 后，worker-2 打开 /worker/warranty-repairs/:claimId 看到 Job 标题、城区、
+  // 返修费和说明，提交后状态 Submitted；原 Worker 打开同一地址 404。提交不
+  // 写账本（返修费等 Requester 确认才付），排在最后不影响前面的金额断言。
+  test("被另派的 Worker 打开返修单并提交：标题、城区、返修费和说明都在，没有门牌街道，提交后状态 Submitted，原 Worker 404（#1593）", async ({
+    browser,
+  }) => {
+    const claimWorkerPhone = "+64210000163";
+    const claimWorker = await repo.createUser({
+      phone: claimWorkerPhone,
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty repair submit job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    const claimId = "e2e-wc-repair-submit";
+    const description = "Drawer jams halfway again";
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ($1, $2, $3, 'requester-1', $4, $5::jsonb, 'refused', now())`,
+      [
+        claimId,
+        assignment.id,
+        job.id,
+        claimWorker.id,
+        JSON.stringify({ text: description, lang: "en" }),
+      ],
+    );
+
+    // 财务另派 worker-2、NZ$50：界面流程由上一个用例（#1546）覆盖，这里在
+    // 详情页直接另派。复用登好的 operatorPage（operator-1，finance；再登录会
+    // 撞发码 60 秒限频）；单跑（-g 过滤）时落在 /login 才补登，已登录但页头
+    // 不是 Finance 档位（被同批单跑的别的用例登成 operator-2）时同样补登。
+    const operator = operatorPage!;
+    const claimDetailUrl = `/operator/warranty-claims/${claimId}`;
+    await operator.goto(claimDetailUrl);
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", claimDetailUrl);
+    }
+    await expect(financeTag).toBeVisible();
+    await operator.getByLabel("Worker id", { exact: true }).fill("worker-2");
+    await operator.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
+    await operator.getByRole("button", { name: "Reassign", exact: true }).click();
+    await expect(
+      operator.getByRole("heading", {
+        name: "Reassigned repair",
+        exact: true,
+      }),
+    ).toHaveCount(1);
+
+    // 1. worker-2 打开返修单页（#1594 接上列表入口前没有站内链接，直接开地
+    //    址）：页标题「Warranty repair」恰好一个；明细行 Job = 标题、Suburb =
+    //    Mount Wellington、Repair fee = NZ$50.00、Status = Assigned；说明卡
+    //    里只有原文一段（e2e 没配翻译服务，没有「Machine translated」标记）；
+    //    「Submit repair」按钮恰好一个。
+    const worker2 = worker2Page!;
+    const repairUrl = `/worker/warranty-repairs/${claimId}`;
+    await worker2.goto(repairUrl);
+    if (worker2.url().includes("/login")) {
+      await login(worker2, WORKER2_PHONE, repairUrl);
+    }
+    const pageTitle = worker2.getByRole("heading", {
+      name: "Warranty repair",
+      exact: true,
+    });
+    await expect(pageTitle).toHaveCount(1);
+    // 明细行取页面上唯一的 <dl>；说明取「What needs fixing」卡（标题的父元
+    // 素）里的 <p>：没有译文时只有原文一个（有译文时是译文加原文两个）。
+    const detailRows = worker2.locator("dl");
+    await expect(detailRows).toHaveCount(1);
+    const detail = (label: string) =>
+      detailRows
+        .locator("dt", { hasText: new RegExp(`^${label}$`) })
+        .locator("..")
+        .locator("dd");
+    await expect(detail("Job")).toHaveText(jobTitle);
+    await expect(detail("Suburb")).toHaveText("Mount Wellington");
+    await expect(detail("Repair fee")).toHaveText(/^NZ\$50\.00$/);
+    await expect(detail("Status")).toHaveText(/^Assigned$/);
+    const descriptionCard = worker2
+      .getByRole("heading", { name: "What needs fixing", exact: true })
+      .locator("..");
+    await expect(descriptionCard).toHaveCount(1);
+    const descriptionText = descriptionCard.locator("p");
+    await expect(descriptionText).toHaveCount(1);
+    await expect(descriptionText).toHaveText(description);
+    await expect(descriptionCard.getByText("Machine translated")).toHaveCount(0);
+    const submit = worker2.getByRole("button", {
+      name: "Submit repair",
+      exact: true,
+    });
+    await expect(submit).toHaveCount(1);
+
+    // 门牌街道和邮编不下发（ADR 0009 / #40：Acceptance 之前只给城区）：上面
+    // 已断言城区行唯一，这里断言街道门牌、邮编在页面上为 0。
+    await expect(worker2.getByText("1 Smoke Test Lane")).toHaveCount(0);
+    await expect(worker2.getByText("1060", { exact: true })).toHaveCount(0);
+
+    // 2. 切到 zh-CN：页标题「返修单」恰好一个，状态「已指派」，按钮「提交返
+    //    修」恰好一个，英文按钮和状态不出现。
+    await switchLang(worker2, "zh-CN", repairUrl);
+    const pageTitleZh = worker2.getByRole("heading", {
+      name: "返修单",
+      exact: true,
+    });
+    await expect(pageTitleZh).toHaveCount(1);
+    await expect(detail("状态")).toHaveText(/^已指派$/);
+    const submitZh = worker2.getByRole("button", {
+      name: "提交返修",
+      exact: true,
+    });
+    await expect(submitZh).toHaveCount(1);
+    await expect(submit).toHaveCount(0);
+    await expect(detail("Status")).toHaveCount(0);
+
+    // 3. 点「提交返修」：回到同一地址，状态「已提交」并出现等发单方确认的
+    //    提示；先断言页标题仍唯一，再断言提交按钮为 0。
+    await submitZh.click();
+    await expect(detail("状态")).toHaveText(/^已提交$/);
+    await expect(
+      worker2.getByText("已提交，等待发单方确认返修。", { exact: true }),
+    ).toBeVisible();
+    await expect(pageTitleZh).toHaveCount(1);
+    await expect(submitZh).toHaveCount(0);
+
+    // 4. 切回 en：同一页状态 Submitted，仍然没有提交按钮（看完切回 en，不把
+    //    语言偏好漏给别的用例）。
+    await switchLang(worker2, "en", repairUrl);
+    await expect(pageTitle).toHaveCount(1);
+    await expect(detail("Status")).toHaveText(/^Submitted$/);
+    await expect(submit).toHaveCount(0);
+
+    // 5. 原 Worker（claimWorker）打开同一地址：不是返修单上的 Worker，404
+    //    错误页，页面上没有 Job 标题。
+    const claimWorkerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const claimWorkerPage = await claimWorkerContext.newPage();
+    try {
+      await login(claimWorkerPage, claimWorkerPhone, "/");
+      const denied = await claimWorkerPage.goto(repairUrl);
+      expect(denied?.status()).toBe(404);
+      await expect(
+        claimWorkerPage.getByRole("heading", { name: "Page not found" }),
+      ).toBeVisible();
+      await expect(claimWorkerPage.getByText(jobTitle)).toHaveCount(0);
+    } finally {
+      await claimWorkerContext.close();
+    }
+  });
 });
