@@ -325,6 +325,17 @@ export interface WarrantyClaimStore {
   recoveryEventsForWorker(workerId: string): Promise<WarrantyRecoveryEvent[]>;
   /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
   findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
+  /**
+   * 该 Assignment 的全部 Claim，含已结束的（#1568，Worker 的 Assignment
+   * 详情页用），按写入顺序一次查回。id 形状不对或没有 Claim 时返回空数组。
+   */
+  listByAssignment(assignmentId: string): Promise<WarrantyClaim[]>;
+  /**
+   * 该 Worker（Claim 的原 Worker）的全部 Claim，含已结束的（#1568，
+   * Worker 列表的质保徽章用），按写入顺序一次查回。id 形状不对或没有
+   * Claim 时返回空数组。
+   */
+  listByWorker(workerId: string): Promise<WarrantyClaim[]>;
   /** 按状态列出 Claim，按插入顺序返回。 */
   listByStatuses(
     statuses: readonly WarrantyClaimStatus[],
@@ -748,6 +759,25 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   ): Promise<WarrantyClaim | undefined> {
     const found = this.openClaimOf(assignmentId);
     return found === undefined ? undefined : copyClaim(found);
+  }
+
+  async listByAssignment(assignmentId: string): Promise<WarrantyClaim[]> {
+    if (!isPlausibleId(assignmentId)) {
+      return [];
+    }
+    // 保存顺序即写入顺序（对齐 PG 的 ORDER BY seq），返回副本
+    return this.claims
+      .filter((claim) => claim.assignmentId === assignmentId)
+      .map(copyClaim);
+  }
+
+  async listByWorker(workerId: string): Promise<WarrantyClaim[]> {
+    if (!isPlausibleId(workerId)) {
+      return [];
+    }
+    return this.claims
+      .filter((claim) => claim.workerId === workerId)
+      .map(copyClaim);
   }
 
   async listByStatuses(

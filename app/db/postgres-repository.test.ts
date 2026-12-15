@@ -73,6 +73,7 @@ import {
   WarrantyClaimAlreadyOpenError,
   WarrantyClaimStateError,
   warrantyRepairTimeoutRule,
+  type NewWarrantyClaim,
 } from "../core/warranty-claim";
 import { warrantyClaimStoreContract } from "../core/warranty-claim-contract";
 import { RECOVERY_STALE_MS, recoveryStaleRule } from "../core/recovery";
@@ -5475,6 +5476,85 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     ledger: () => new PostgresRepository(pool).listLedgerEntries(),
     reset: seedContractAssignments,
   }));
+
+  // #1568：listByAssignment / listByWorker 给 Worker 的 Assignment 详情页
+  //（#1569）和列表徽章（#1570）用，查库次数必须是常数。契约只看结果，
+  // 这里 spy 连接池证明「id 形状不对在查库前就返回空数组、合法调用只发
+  // 一条 SQL」（写法同 listOrganizationsForUser）。
+  /** PG 专属用例的 Claim，字段同契约的 newClaim；worker-1 之外要显式传。 */
+  function claimOf(assignmentId: string, workerId = "worker-1"): NewWarrantyClaim {
+    return {
+      assignmentId,
+      jobId: `job-${assignmentId}`,
+      requesterId: "requester-1",
+      workerId,
+      description: { text: "Leaking again", lang: "en" },
+      status: "open",
+      raisedAt: CLAIM_NOW,
+    };
+  }
+
+  it.each(allMaliciousStrings)(
+    "listByAssignment / listByWorker：形状不对的 id（$label）返回 []，pool.query 一次都没调（#1568 验收标准 2）",
+    async ({ value }) => {
+      await seedContractAssignments();
+      await store.insert(claimOf("assignment-1"));
+      const query = vi.spyOn(pool, "query");
+      try {
+        await expect(store.listByAssignment(value)).resolves.toEqual([]);
+        await expect(store.listByWorker(value)).resolves.toEqual([]);
+        expect(query).not.toHaveBeenCalled();
+      } finally {
+        query.mockRestore();
+      }
+    },
+  );
+
+  it("listByAssignment / listByWorker 一次调用只发一条 SQL，不随 Claim 数增长（#1568 验收标准 2）", async () => {
+    await seedContractAssignments();
+    // assignment-1 两张（一张已 refused、一张未结），都归 worker-1；
+    // worker-1 在 assignment-2 上还有一张，worker-2 在 assignment-3、4 上各一张
+    const ended = await store.insert(claimOf("assignment-1"));
+    await store.transition(ended.id, ["open"], {
+      status: "refused",
+      respondedAt: CLAIM_NOW,
+    });
+    const open = await store.insert(claimOf("assignment-1"));
+    const onAssignment2 = await store.insert(claimOf("assignment-2"));
+    await store.insert(claimOf("assignment-3", "worker-2"));
+    await store.insert(claimOf("assignment-4", "worker-2"));
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      const byAssignment = await store.listByAssignment("assignment-1");
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(byAssignment.map((claim) => claim.id)).toEqual([ended.id, open.id]);
+      query.mockClear();
+
+      const ofWorker1 = await store.listByWorker("worker-1");
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(ofWorker1.map((claim) => claim.id)).toEqual([
+        ended.id,
+        open.id,
+        onAssignment2.id,
+      ]);
+      query.mockClear();
+
+      expect(await store.listByWorker("worker-2")).toHaveLength(2);
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      expect(await store.listByAssignment("assignment-4")).toHaveLength(1);
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      // 没有 Claim 的 id 同样只发一条
+      expect(await store.listByWorker("worker-nobody")).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
 
   /**
    * 用本节的池建 Marketplace；PG 预置 categories 由迁移 0007 写入。
