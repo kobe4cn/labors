@@ -23,4 +23,20 @@ export default {
   "operator.payoutBatch.empty.title": "This batch has no line details.",
   "operator.payoutBatch.empty.description":
     "Batches created before line details were recorded have no payment file to download.",
+  // 逐行登记转账结果（#1441，ADR 0015）：登记列、行内两个表单与登记被拒的固定文案。
+  "operator.payoutBatch.column.record": "Transfer record",
+  "operator.payoutBatch.record.operator": "Operator",
+  "operator.payoutBatch.record.at": "Recorded at",
+  "operator.payoutBatch.record.reference": "Bank reference",
+  "operator.payoutBatch.record.referenceInput": "Bank reference (optional)",
+  "operator.payoutBatch.record.reason": "Failure reason",
+  "operator.payoutBatch.record.paid": "Transferred",
+  "operator.payoutBatch.record.failed": "Transfer failed",
+  "operator.payoutBatch.record.saving": "Saving",
+  "operator.payoutBatch.error.reasonRequired":
+    "Enter a failure reason before marking this line as transfer failed.",
+  "operator.payoutBatch.error.invalidInput":
+    "Some of the information you entered is not valid. Check the bank reference and failure reason, then try again.",
+  "operator.payoutBatch.error.alreadyRecorded":
+    "This line already has a transfer result. Check the line's current status before trying again.",
 };

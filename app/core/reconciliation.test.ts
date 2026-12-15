@@ -6,7 +6,10 @@
 // 覆盖：空输入四组都是 0；正常数据（建批、登记已转账、登记失败带扣回
 // 反记、老批次、Guarantee 赔付、另派返修、核销、平台外收款都走一遍）
 // 四组差异都是 0；每组各一例不一致数据——只有本组有差异，其他组仍为 0；
-// 按 Worker 比较取账本和批次行两边 workerId 的并集。
+// 按 Worker 比较取账本和批次行两边 workerId 的并集，按 workerId 的码点
+// 顺序排、和 locale 无关（#1497）；Recovery 组逐个 Worker 标出
+// `RECOVERY:<w>` 余额为正的（overRecovered，#1497）——一个人的多扣抵掉
+// 另一个人的欠款时，守恒式对得上，只看汇总发现不了。
 import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "./ledger";
@@ -58,13 +61,14 @@ function payout(id: string, lines: PayoutLine[]): Payout {
 /** 对得上的一组：账本值、对照值、差异都是 0。 */
 const ZERO: ReconRow = { ledger: 0, expected: 0, diff: 0 };
 
-/** 对得上的 Recovery 组（多出四个分项）。 */
+/** 对得上的 Recovery 组（多出四个分项；没有余额为正的 `RECOVERY:<w>`）。 */
 const RECOVERY_ZERO = {
   ...ZERO,
   recovered: 0,
   writeOff: 0,
   externalReceipt: 0,
   outstanding: 0,
+  overRecovered: [],
 };
 
 /** 整份结果都没有差异：四组全 0，没有按 Worker 的行。 */
@@ -110,6 +114,43 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     expect(result.paidOut).toEqual(ZERO);
     expect(result.guarantee).toEqual(ZERO);
     expect(result.recovery).toEqual(RECOVERY_ZERO);
+  });
+
+  it("PAYOUT_PENDING：按 workerId 的码点顺序排、和 locale 无关——大小写混排、带重音字母的 workerId 也是", () => {
+    // 码点顺序只看编码：大写（0x41 起）< 小写（0x61 起）< 带重音的字母
+    // （0xC9 起），所以 ANDRÉ < Alpha（第二个字符 N < l）< bob < zoe < Émile
+    // < élise。localeCompare 按字母的读音排（Alpha < ANDRÉ < bob < élise <
+    // Émile < zoe），和码点顺序不一样。输入两边的顺序都故意打乱。
+    const entries = [
+      entry("PAYABLE:zoe", "PAYOUT_PENDING:zoe", 6_000),
+      entry("PAYABLE:ANDRÉ", "PAYOUT_PENDING:ANDRÉ", 1_000),
+      entry("PAYABLE:élise", "PAYOUT_PENDING:élise", 5_000),
+      entry("PAYABLE:bob", "PAYOUT_PENDING:bob", 3_000),
+      entry("PAYABLE:Émile", "PAYOUT_PENDING:Émile", 4_000),
+      entry("PAYABLE:Alpha", "PAYOUT_PENDING:Alpha", 2_000),
+    ];
+    const lines = [
+      batchLine("Alpha", 2_000, "pending"),
+      batchLine("Émile", 4_000, "pending"),
+      batchLine("ANDRÉ", 1_000, "pending"),
+      batchLine("zoe", 6_000, "pending"),
+      batchLine("élise", 5_000, "pending"),
+      batchLine("bob", 3_000, "pending"),
+    ];
+
+    const result = reconcile(entries, lines, []);
+
+    expect(result.payoutPending).toEqual({
+      total: { ledger: 21_000, expected: 21_000, diff: 0 },
+      byWorker: [
+        { workerId: "ANDRÉ", ledger: 1_000, expected: 1_000, diff: 0 },
+        { workerId: "Alpha", ledger: 2_000, expected: 2_000, diff: 0 },
+        { workerId: "bob", ledger: 3_000, expected: 3_000, diff: 0 },
+        { workerId: "zoe", ledger: 6_000, expected: 6_000, diff: 0 },
+        { workerId: "Émile", ledger: 4_000, expected: 4_000, diff: 0 },
+        { workerId: "élise", ledger: 5_000, expected: 5_000, diff: 0 },
+      ],
+    });
   });
 
   it("PAYOUT_PENDING：登记结果后余额为 0 的 Worker 不列——已转账、已失败的行退出这一组", () => {
@@ -180,6 +221,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       writeOff: 0,
       externalReceipt: 0,
       outstanding: 0,
+      overRecovered: [],
     });
   });
 
@@ -260,6 +302,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
         writeOff: 0,
         externalReceipt: 0,
         outstanding: 3_000,
+        overRecovered: [],
       },
     });
   });
@@ -337,6 +380,8 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
         externalReceipt: 4_000,
         // 未结：w2 9_000 + w4 8_000（w1 已结清）
         outstanding: 17_000,
+        // 没有 `RECOVERY:<w>` 余额为正的 Worker：没有人被多扣
+        overRecovered: [],
       },
     });
   });
@@ -369,6 +414,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       writeOff: 0,
       externalReceipt: 0,
       outstanding: 8_000,
+      overRecovered: [],
     });
   });
 
@@ -390,6 +436,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       writeOff: 0,
       externalReceipt: 0,
       outstanding: 8_500,
+      overRecovered: [],
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
@@ -410,6 +457,71 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       writeOff: 500,
       externalReceipt: 0,
       outstanding: 0,
+      overRecovered: [],
+    });
+    expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
+    expect(result.paidOut).toEqual(ZERO);
+    expect(result.guarantee).toEqual(ZERO);
+  });
+
+  it("Recovery：一个 Worker 的 RECOVERY 余额为正、另一个为负、两者相抵——守恒式照样对得上（diff 是 0），overRecovered 恰好列出余额为正的 Worker 和金额", () => {
+    // w1：Guarantee 赔付 5_000，还没扣回，欠 5_000（余额为负）
+    // w2：没有欠款却被扣回 5_000（多扣），余额为正
+    const entries = [
+      entry("GUARANTEE", "REQUESTER:r1", 5_000),
+      entry("RECOVERY:w1", "GUARANTEE", 5_000),
+      entry("PAYABLE:w2", "RECOVERY:w2", 5_000),
+    ];
+
+    const result = reconcile(entries, [], []);
+
+    expect(result.recovery).toEqual({
+      ledger: 5_000,
+      expected: 5_000,
+      diff: 0,
+      recovered: 5_000,
+      writeOff: 0,
+      externalReceipt: 0,
+      // w2 的多扣抵掉了 w1 的欠款：合计是 0，只看合计发现不了
+      outstanding: 0,
+      overRecovered: [{ workerId: "w2", amount: 5_000 }],
+    });
+    expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
+    expect(result.paidOut).toEqual(ZERO);
+    expect(result.guarantee).toEqual(ZERO);
+  });
+
+  it("Recovery：overRecovered 按同一种码点顺序排（和 locale 无关）；余额为负（还欠着）和余额为 0 的 Worker 不列", () => {
+    // 账户按第一次出现的顺序进快照，这里故意不是码点顺序：Émile（0xC9）
+    // 排在 zoe（0x7A）前面
+    const entries = [
+      // Émile、zoe 没有欠款却被扣回：各多扣了
+      entry("PAYABLE:Émile", "RECOVERY:Émile", 5_000),
+      entry("PAYABLE:zoe", "RECOVERY:zoe", 3_000),
+      // Bob：赔付 8_000 产生欠款，还没扣回
+      entry("GUARANTEE", "REQUESTER:r1", 8_000),
+      entry("RECOVERY:Bob", "GUARANTEE", 8_000),
+      // Alpha：扣回 2_000 后登记失败又反记回去，余额回到 0
+      entry("PAYABLE:Alpha", "RECOVERY:Alpha", 2_000),
+      entry("RECOVERY:Alpha", "PAYABLE:Alpha", 2_000),
+    ];
+
+    const result = reconcile(entries, [], []);
+
+    expect(result.recovery).toEqual({
+      ledger: 8_000,
+      expected: 8_000,
+      diff: 0,
+      // 扣回 5_000 + 3_000 + 2_000，减去失败反记的 2_000
+      recovered: 8_000,
+      writeOff: 0,
+      externalReceipt: 0,
+      // Bob 欠的 8_000 正好被 Émile、zoe 多扣的抵掉
+      outstanding: 0,
+      overRecovered: [
+        { workerId: "zoe", amount: 3_000 },
+        { workerId: "Émile", amount: 5_000 },
+      ],
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
