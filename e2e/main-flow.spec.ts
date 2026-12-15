@@ -3190,6 +3190,10 @@ test.describe.serial("主链路", () => {
     const nav = page.getByRole("navigation", { name: "运营主导航" });
     // 正向锚点（#1101）：先断言导航里的 zh 项目存在，再做否定断言。
     await expect(nav.getByRole("link", { name: "资质审核" })).toHaveCount(1);
+    // #1545：general 档的侧栏同样有质保入口（zh-CN 文案「质保」）。
+    await expect(
+      nav.getByRole("link", { name: "质保", exact: true }),
+    ).toHaveCount(1);
     await expect(nav).not.toContainText("争议");
     await switchLang(page, "en", "/operator/categories");
     await expect(
@@ -8700,8 +8704,9 @@ test.describe.serial("主链路", () => {
   // db:seed-demo 不造 Claim，队列只收 refused / timedOut / reassigned，这里
   // 插一张 refused。复用 #1295 用例登好的 operatorPage（operator-1，
   // finance；普通 / 财务两档都能看，ADR 0006，再登录会撞发码 60 秒限频）；
-  // 单跑（-g 过滤）时前面用例被跳过，落在 /login 才补登录。
-  test("运营质保 Claim 队列与详情页（只读）：队列行、状态与说明原文，不存在的 Claim 404（#1544）", async () => {
+  // 单跑（-g 过滤）时前面用例被跳过，落在 /login 才补登录。#1545：改成
+  // 从侧栏「Warranty claims」入口点进队列，断言入口顺序与当前项高亮。
+  test("运营质保 Claim 队列与详情页（只读）：从侧栏点入并高亮、队列行、状态与说明原文，不存在的 Claim 404（#1544、#1545）", async () => {
     const claimWorker = await repo.createUser({
       phone: "+64210000161",
       role: "worker",
@@ -8719,11 +8724,73 @@ test.describe.serial("主链路", () => {
     );
 
     const page = operatorPage!;
-    await page.goto("/operator/warranty-claims");
+    // #1545（票面 Browser check）：从侧栏入口点进队列，不直接敲地址。先落
+    // 到配置页（此刻当前项是 Settings）。
+    await page.goto("/operator/categories");
     if (page.url().includes("/login")) {
-      await login(page, "+64210000004", "/operator/warranty-claims");
-      await page.goto("/operator/warranty-claims");
+      await login(page, "+64210000004", "/operator/categories");
+      await page.goto("/operator/categories");
     }
+
+    // 0. 侧栏入口唯一，排在 Dispute 之后、财务专属入口之前。两档 Operator
+    //    都显示质保入口，payouts、recoveries 只在 finance 的侧栏里：整场跑
+    //    时 operatorPage 已由 #1295 登成 operator-1（finance）；单跑（-g
+    //    过滤）时它可能被同批单跑的别的用例登成 operator-2，所以按页头的
+    //    权限标签选预期顺序——两种都是整表比对，不是按存在性过滤。
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    const warrantyLink = nav.getByRole("link", {
+      name: "Warranty claims",
+      exact: true,
+    });
+    const settingsLink = nav.getByRole("link", {
+      name: "Settings",
+      exact: true,
+    });
+    await expect(warrantyLink).toHaveCount(1);
+    await expect(warrantyLink).toHaveAttribute(
+      "href",
+      "/operator/warranty-claims",
+    );
+    const isFinance = await page
+      .getByText("Finance", { exact: true })
+      .isVisible();
+    let expectedNav = [
+      "/operator/jobs",
+      "/operator/credentials",
+      "/operator/disputes",
+      "/operator/warranty-claims",
+      "/operator/categories",
+    ];
+    if (isFinance) {
+      expectedNav = [
+        "/operator/jobs",
+        "/operator/credentials",
+        "/operator/disputes",
+        "/operator/warranty-claims",
+        "/operator/payouts",
+        "/operator/recoveries",
+        "/operator/categories",
+      ];
+    }
+    await expect
+      .poll(() =>
+        nav.getByRole("link").evaluateAll((links) =>
+          links.map((a) => a.getAttribute("href")),
+        ),
+      )
+      .toEqual(expectedNav);
+    await expect(settingsLink).toHaveCount(1);
+    await expect(settingsLink).toHaveAttribute("aria-current", "page");
+
+    // 点入口：地址变成队列页，当前项换成质保（侧栏里带 aria-current 的
+    // 链接恰好一条），Settings 不再高亮。
+    await warrantyLink.click();
+    await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+    await expect(warrantyLink).toHaveAttribute("aria-current", "page");
+    await expect(nav.locator('a[aria-current="page"]')).toHaveCount(1);
+    await expect(settingsLink).not.toHaveAttribute("aria-current", "page");
 
     // 1. 队列：表头五列；含本单标题的行恰好一行，五个单元格按列断言
     //    （Job 是指向详情页的标题链接、Requester、原 Worker、状态 Refused）。
@@ -8765,6 +8832,10 @@ test.describe.serial("主链路", () => {
       "English",
     );
     await expect(detailRow("Status").locator("dd")).toHaveText("Refused");
+    // #1545：详情页 /operator/warranty-claims/<id> 下质保入口仍是当前项
+    //（侧栏里带 aria-current 的链接仍恰好一条）。
+    await expect(warrantyLink).toHaveAttribute("aria-current", "page");
+    await expect(nav.locator('a[aria-current="page"]')).toHaveCount(1);
 
     // 3. 不存在的 Claim：404 错误页。
     const missing = await page.goto(

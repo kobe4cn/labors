@@ -61,6 +61,16 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           path: "disputes/:assignmentId",
           Component: () => null,
         },
+        {
+          id: "routes/operator.warranty-claims",
+          path: "warranty-claims",
+          Component: () => null,
+        },
+        {
+          id: "routes/operator.warranty-claims.$claimId",
+          path: "warranty-claims/:claimId",
+          Component: () => null,
+        },
       ],
     },
   ]);
@@ -201,7 +211,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(html).not.toMatch(currentLink("/operator/payouts"));
   });
 
-  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → categories，finance 在 credentials 后多 payouts、recoveries（#946 验收补测、#1027）", () => {
+  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → disputes → warranty-claims → categories，finance 在 warranty-claims 后多 payouts、recoveries（#946 验收补测、#1027、#1545）", () => {
     const order = (html: string, hrefs: string[]) =>
       hrefs
         .filter((h) => html.includes(`href="${h}"`))
@@ -211,6 +221,8 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     const all = [
       "/operator/jobs",
       "/operator/credentials",
+      "/operator/disputes",
+      "/operator/warranty-claims",
       "/operator/payouts",
       "/operator/recoveries",
       "/operator/categories",
@@ -223,6 +235,8 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(order(general, all)).toEqual([
       "/operator/jobs",
       "/operator/credentials",
+      "/operator/disputes",
+      "/operator/warranty-claims",
       "/operator/categories",
     ]);
 
@@ -383,6 +397,85 @@ describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
       "/operator/categories",
     );
     expect(navLink(finance, "/operator/disputes")?.name).toBe("Dispute");
+  });
+});
+
+describe("/operator 外壳渲染：质保入口（#1545）", () => {
+  it("general：导航有唯一质保链接指向 /operator/warranty-claims，非质保页不高亮（en）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+
+    const warranty = navLink(html, "/operator/warranty-claims");
+    expect(warranty).toBeDefined();
+    expect(warranty!.name).toBe("Warranty claims");
+    expect(warranty!.current).toBe(false);
+    // 此时当前项是 config（先确认在且唯一，否定断言才不空过）。
+    expect(navLink(html, "/operator/categories")!.current).toBe(true);
+  });
+
+  it("finance：导航同样有唯一质保链接，两档权限都可见（en）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    const warranty = navLink(html, "/operator/warranty-claims");
+    expect(warranty).toBeDefined();
+    expect(warranty!.name).toBe("Warranty claims");
+    expect(warranty!.current).toBe(false);
+  });
+
+  it("zh-CN：两档权限的入口文案都是「质保」", () => {
+    const general = renderLayout(
+      { lang: "zh-CN", userId: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+    expect(navLink(general, "/operator/warranty-claims")?.name).toBe("质保");
+
+    const finance = renderLayout(
+      { lang: "zh-CN", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+    expect(navLink(finance, "/operator/warranty-claims")?.name).toBe("质保");
+  });
+
+  it("/operator/warranty-claims：质保项是当前项，其余项都不高亮（general）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/warranty-claims",
+    );
+
+    // 侧栏整表按元素比对：当前项恰好一个且是质保，其余项不高亮一并断言到。
+    expect(
+      navLinks(html).map((link) => [link.href, link.current]),
+    ).toEqual([
+      ["/operator/jobs", false],
+      ["/operator/credentials", false],
+      ["/operator/disputes", false],
+      ["/operator/warranty-claims", true],
+      ["/operator/categories", false],
+    ]);
+  });
+
+  it("/operator/warranty-claims/c1：详情页下质保项仍是当前项，其余项都不高亮（finance）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/warranty-claims/c1",
+    );
+
+    expect(
+      navLinks(html).map((link) => [link.href, link.current]),
+    ).toEqual([
+      ["/operator/jobs", false],
+      ["/operator/credentials", false],
+      ["/operator/disputes", false],
+      ["/operator/warranty-claims", true],
+      ["/operator/payouts", false],
+      ["/operator/recoveries", false],
+      ["/operator/categories", false],
+    ]);
   });
 });
 
