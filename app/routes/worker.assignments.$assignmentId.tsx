@@ -58,6 +58,8 @@ import type { Assignment, GeoFix, LocalizedText } from "../core/ports";
 import {
   getServerDisputes,
   getServerMarketplace,
+  getServerWarrantyClaimStore,
+  getServerWarrantyClaims,
 } from "../core/marketplace.server";
 import {
   callOutFeeFor,
@@ -67,7 +69,11 @@ import {
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { warrantyEndsAt } from "../core/warranty";
-import { MAX_CLAIM_DESCRIPTION_LENGTH } from "../core/warranty-claim";
+import {
+  MAX_CLAIM_DESCRIPTION_LENGTH,
+  type WarrantyClaimStatus,
+} from "../core/warranty-claim";
+import { isPlausibleId } from "../core/ids";
 import { resolveVariationNoteEn } from "../core/variation-english";
 import { t, type Lang } from "../i18n";
 import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
@@ -87,6 +93,7 @@ import { PhotoWatermark } from "../ui/photo-watermark";
 import { StatusBadge } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
 import { assignmentTimeline } from "../worker/assignment-timeline";
+import { warrantyClaimStatusText } from "../worker/warranty-claim-status";
 import {
   workerDisputeView,
   type WorkerDisputeViewData,
@@ -175,7 +182,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     user,
     marketplace,
     undefined,
-    undefined,
+    getServerWarrantyClaims(),
     disputes,
   );
   const assignment = await commands.getAssignment(params.assignmentId);
@@ -405,6 +412,36 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         : { translated: translatedStatement }),
     };
   }
+  // 返修区块（#1569，#1486 拆 2/3）：已验收的单列出这个 Assignment 的
+  // 全部 Warranty Claim（含已结束的），一次查回；没进质保期的单不查
+  //（空列表）。说明是用户内容：原文下发，译文按阅读者语言算（#807），
+  // 接在上面逐条串行 await（#806 的决定）。只下发 id、状态、发起时间与
+  // 说明——不下发 requesterId / workerId，也不下发整条 Claim。
+  const claims =
+    assignment.status === "accepted"
+      ? await getServerWarrantyClaimStore().listByAssignment(assignment.id)
+      : [];
+  const warrantyClaims: Array<{
+    id: string;
+    status: WarrantyClaimStatus;
+    raisedAt: string;
+    description: { text: string; lang: string };
+    translated?: string;
+  }> = [];
+  for (const claim of claims) {
+    const translated = await translateContent(claim.description, lang);
+    warrantyClaims.push({
+      id: claim.id,
+      status: claim.status,
+      raisedAt: formatDateTime(claim.raisedAt, lang),
+      description: {
+        text: claim.description.text,
+        lang: claim.description.lang,
+      },
+      // 没有译文时不放键（序列化后与 undefined 同形）。
+      ...(translated === undefined ? {} : { translated }),
+    });
+  }
   const byRef = capturedAtByRef(assignment);
   return {
     lang,
@@ -451,6 +488,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canRaiseDispute,
     disputeView,
     disputeStatement,
+    warrantyClaims,
     pendingVariation,
     rejectedVariation,
     withdrawCallOutFee,
@@ -674,7 +712,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     user,
     marketplace,
     undefined,
-    undefined,
+    // 返修区块的 acceptWarrantyClaim / refuseWarrantyClaim 要走它（#1569）：
+    // 不接的话 denyIfNoWarrantyClaims 把命令一律挡成 403。
+    getServerWarrantyClaims(),
     getServerDisputes(),
   );
   // 与 loader 同一个 404 门：不是本人的 Assignment 与不存在的 id 同响应。
@@ -915,8 +955,63 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
+  // 回应 Warranty Claim（#1569，#1486 拆 2/3）：接受返修 / 拒绝。两个
+  // intent 只差最后调的命令，claimId 的校验与错误映射共用。
+  if (
+    intent === "acceptWarrantyClaim" ||
+    intent === "refuseWarrantyClaim"
+  ) {
+    // claimId 是不可信输入，先整体校验再做有副作用的事：getAll 挡重复
+    // 字段（只取第一个会让「同一个合法值两遍」落库），typeof 挡缺字段与
+    // File；isPlausibleId 挡控制字符、斜杠、非 ASCII 近形字符、超长串。
+    // 400 只带固定错误码：不回显提交的 claimId（可能夹带用户内容），
+    // 也不写日志。
+    const claimIds = fd.getAll("claimId");
+    const claimId = claimIds.length === 1 ? claimIds[0] : undefined;
+    if (!isPlausibleId(claimId)) {
+      return data({ intentError: true }, { status: 400 });
+    }
+    // Core 只校验 claimId 是不是本人（workerId）的 Claim，不认路由参数：
+    // 本人另一张单的 Claim 也要挡成 404。归属核对本 Assignment，一次
+    // 查回（形状没过不会走到这里，不查库）。
+    const owned = (
+      await getServerWarrantyClaimStore().listByAssignment(
+        params.assignmentId,
+      )
+    ).some((claim) => claim.id === claimId);
+    if (!owned) {
+      throw data(null, { status: 404 });
+    }
+    try {
+      if (intent === "acceptWarrantyClaim") {
+        await commands.acceptWarrantyClaim(claimId);
+      } else {
+        await commands.refuseWarrantyClaim(claimId);
+      }
+      return redirect(`/worker/assignments/${params.assignmentId}`);
+    } catch (error) {
+      // 映射按 error.name 判断、不用 instanceof（测试的 resetModules 后
+      // class 不是同一个，写法同 requester.jobs.$jobId.tsx）。Claim 不存在
+      // 或不是本人的（WarrantyClaimAccessError）→ 404：归属门之外的
+      // 第二道防线；已经不是 open（重复提交、页面过期）→ 409。409 不用
+      // conflict 键：组件见到它会另显示整单级的通用冲突文案。
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "WarrantyClaimAccessError") {
+        throw data(null, { status: 404 });
+      }
+      if (errorName === "WarrantyClaimStateError") {
+        return data(
+          { warrantyClaimConflict: true, intent },
+          { status: 409 },
+        );
+      }
+      throw error;
+    }
+  }
+
   // 既不是 checkIn、evidence、proposeVariation、withdraw、abandon、
-  // raiseDispute 也不是 rate 的 intent：只可能是手工构造的请求体。
+  // raiseDispute、rate、回应 Warranty Claim 的 intent：只可能是手工构造的
+  // 请求体。
   return data({ intentError: true }, { status: 400 });
 }
 
@@ -1085,8 +1180,104 @@ function GeoLocatingForm({
   );
 }
 
+/** 返修区块（#1569，#1486 拆 2/3）：这个 Assignment 的全部 Warranty
+ *  Claim（含已结束的），每条显示状态、发起时间和说明（用户内容，按阅读者
+ *  语言带译文）；open 的那张给「接受返修」「拒绝」两个按钮。回应撞上状态
+ *  变化（409）的专用文案显示在区块里，不走整单级的通用冲突提示。 */
+function WarrantyClaimsCard({
+  lang,
+  claims,
+  conflict,
+  busy,
+}: {
+  lang: Lang;
+  claims: Array<{
+    id: string;
+    status: WarrantyClaimStatus;
+    raisedAt: string;
+    description: { text: string; lang: string };
+    translated?: string;
+  }>;
+  conflict: boolean;
+  busy: boolean;
+}) {
+  return (
+    <Card>
+      <h3 className="text-base font-semibold">
+        {t(lang, "worker.assignment.warranty.title")}
+      </h3>
+      <ul className="mt-3 flex flex-col gap-4">
+        {claims.map((claim) => (
+          <li
+            key={claim.id}
+            className="flex flex-col gap-2 border-t border-border pt-4 first:border-t-0 first:pt-0"
+          >
+            <div className="flex flex-col gap-0.5 text-sm">
+              <span className="text-muted-foreground">
+                {t(lang, "worker.assignment.warranty.statusLabel")}
+              </span>
+              <span className="font-medium text-foreground">
+                {warrantyClaimStatusText(lang, claim.status)}
+              </span>
+            </div>
+            <p className="text-sm text-foreground">
+              {t(lang, "worker.assignment.warranty.raisedAtPrefix")}
+              <span className="tabular-nums">{claim.raisedAt}</span>
+            </p>
+            <div>
+              <h4 className="text-sm font-medium">
+                {t(lang, "worker.assignment.warranty.descriptionLabel")}
+              </h4>
+              <div className="mt-1 text-sm text-foreground">
+                <TranslatedText
+                  lang={lang}
+                  original={claim.description.text}
+                  translated={claim.translated}
+                />
+              </div>
+            </div>
+            {/* 只有 open 的 Claim 能回应：接受 / 拒绝之后（以及已结束的
+                Claim）按钮消失。两个表单只差 intent，各带隐藏的 claimId。 */}
+            {claim.status === "open" && (
+              <div className="flex flex-wrap gap-2">
+                <Form method="post">
+                  <input
+                    type="hidden"
+                    name="intent"
+                    value="acceptWarrantyClaim"
+                  />
+                  <input type="hidden" name="claimId" value={claim.id} />
+                  <Button type="submit" disabled={busy}>
+                    {t(lang, "worker.assignment.warranty.accept")}
+                  </Button>
+                </Form>
+                <Form method="post">
+                  <input
+                    type="hidden"
+                    name="intent"
+                    value="refuseWarrantyClaim"
+                  />
+                  <input type="hidden" name="claimId" value={claim.id} />
+                  <Button type="submit" variant="secondary" disabled={busy}>
+                    {t(lang, "worker.assignment.warranty.refuse")}
+                  </Button>
+                </Form>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {conflict && (
+        <p className="mt-3 text-sm text-destructive">
+          {t(lang, "worker.assignment.warranty.conflict")}
+        </p>
+      )}
+    </Card>
+  );
+}
+
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1094,6 +1285,10 @@ export default function WorkerAssignmentPage() {
   const [abandonOpen, setAbandonOpen] = useState(false);
   // 提交期间禁用按钮（防双击重复 POST），写法同 requester 详情的取消。
   const busy = navigation.state !== "idle";
+  // 回应 Warranty Claim 撞上状态变化（409，#1569）：专用文案显示在返修
+  // 区块里，不走下面 "conflict" 的整单级提示（否则两段重复出现）。
+  const warrantyClaimConflict =
+    actionData !== undefined && "warrantyClaimConflict" in actionData;
   // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
   // 四个字段都没有，地址卡片整块不渲染。
   const addressLine = addressLineOf([
@@ -1359,6 +1554,16 @@ export default function WorkerAssignmentPage() {
             </span>
           </p>
         </Card>
+      )}
+      {/* 返修区块（#1569）：已验收且这个单有 Warranty Claim 时显示。409 的
+          专用文案要显示在区块里，所以有冲突提示时也渲染。 */}
+      {(warrantyClaims.length > 0 || warrantyClaimConflict) && (
+        <WarrantyClaimsCard
+          lang={lang}
+          claims={warrantyClaims}
+          conflict={warrantyClaimConflict}
+          busy={busy}
+        />
       )}
       {/* 409 / 未知 intent：表单外的整单级提示。 */}
       {actionData !== undefined && "conflict" in actionData && (

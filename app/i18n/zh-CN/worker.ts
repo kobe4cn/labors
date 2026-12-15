@@ -103,6 +103,29 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.error.intent": "未知的表单提交。",
   // Acceptance 之后显示质保到期日（#329）
   "worker.assignment.warrantyEndsAt": "质保到期日",
+  // 返修区块（#1569，#1486 拆 2/3）：Warranty Claim 在 GLOSSARY 没有中文
+  // 译名，界面按 Rework 词条写「返修」（专指 Warranty Claim；打回重做叫
+  //「返工」），不写「售后」「投诉」。Worker / Requester 用术语表的译名；
+  // 拒绝后的状态不单独写「已拒绝」（只用于 Variation 被拒）。
+  "worker.assignment.warranty.title": "返修",
+  "worker.assignment.warranty.descriptionLabel": "需要返修的问题",
+  "worker.assignment.warranty.statusLabel": "状态",
+  "worker.assignment.warranty.raisedAtPrefix": "发起时间：",
+  "worker.assignment.warranty.status.open": "等待你回应",
+  "worker.assignment.warranty.status.accepted": "返修中",
+  "worker.assignment.warranty.status.repairSubmitted": "已提交返修，等待对方确认",
+  "worker.assignment.warranty.status.closed": "返修申请已结束",
+  "worker.assignment.warranty.status.refused": "已拒绝返修",
+  "worker.assignment.warranty.status.timedOut": "返修申请超时",
+  "worker.assignment.warranty.status.guaranteed": "已由平台兜底赔付",
+  "worker.assignment.warranty.status.recoveryEscalated": "Recovery 追偿已升级",
+  "worker.assignment.warranty.status.reassigned": "已改派其他工人返修",
+  "worker.assignment.warranty.accept": "接受返修",
+  "worker.assignment.warranty.refuse": "拒绝",
+  // 回应撞上状态变化的 409：这张 Claim 已经不是 open（重复提交、页面
+  // 过期）。专用文案显示在返修区块里，不用 worker.assignment.error.conflict。
+  "worker.assignment.warranty.conflict":
+    "这张返修申请已经回应过了，刷新页面查看最新状态。",
   // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
   "worker.assignment.address": "地址",
   // 送货类 Assignment（#690）：Check-in 就是取货；提货单号按 GLOSSARY
