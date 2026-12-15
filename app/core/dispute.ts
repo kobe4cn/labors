@@ -317,6 +317,23 @@ export class DisputeStateError extends Error {
 }
 
 /**
+ * 四眼原则（#1512，#1608）：资金类裁决的确认人就是提交人本人。推翻了
+ * #22 决定 2A 里「同一个 finance 可以先提交再确认」；Rework 不走确认，
+ * 不会抛这个错。不复用 DisputeStateError：路由要按 error.name 把它和
+ * 「状态不允许」分开映射。消息里不带 operatorId——id 形状不合法时也
+ * 不把它写进可能进日志的消息（同 BadFaithFlagStateError）；只带
+ * assignmentId，能走到这里说明记录读得到、id 是合法形状。
+ */
+export class DisputeSelfConfirmationError extends Error {
+  constructor(assignmentId: string) {
+    super(
+      `dispute on assignment ${assignmentId}: the verdict cannot be confirmed by the operator who submitted it`,
+    );
+    this.name = "DisputeSelfConfirmationError";
+  }
+}
+
+/**
  * Requester 当前不在 Bad-faith 标记状态，撤销不了（#438 拆 1/3）：从未
  * 标记、已撤销过，含并发下同时撤销时输的那一次。不复用 DisputeStateError：
  * 它的消息以 Assignment 为主体，撤销的对象是 Requester。消息里不带
@@ -528,6 +545,10 @@ export interface DisputeStore {
    * undefined，什么都不写。确认留痕与账本分录必须在同一次写入里完成
    * （安全与部署约定），PostgreSQL 侧由同一个数据库事务保证。
    *
+   * 四眼原则（#1512，#1608）：确认人就是提交人时同样返回 undefined，
+   * 「同一人」的判断与写入确认在同一个原子操作里完成（不先读再写）。
+   * 提交人缺失（submittedBy 未设）的记录无从核对，同样拒绝。
+   *
    * 可选 lossEvent（#437：全退裁决的 Worker 败诉事件）与确认在同一事务
    * 里落库；存储层不判断裁决种类，是否带事件由门面决定。一个 Dispute
    * 至多一条（表主键兜底），前置不满足时同样什么都不写。
@@ -713,7 +734,13 @@ export class InMemoryDisputeStore implements DisputeStore {
     if (
       found === undefined ||
       found.submittedAt === undefined ||
-      found.confirmedAt !== undefined
+      found.confirmedAt !== undefined ||
+      // 四眼原则（#1512，#1608）：确认人不能是提交人。提交人缺失同样
+      // 拒绝，与 PG 的 submitted_by <> confirmedBy 对 NULL 得 NULL、
+      // UPDATE 得 0 行一致。同步 find 到下面写 confirmedBy 之间没有
+      // await，判断与写入本身原子。
+      found.submittedBy === undefined ||
+      found.submittedBy === confirm.confirmedBy
     ) {
       return undefined;
     }
