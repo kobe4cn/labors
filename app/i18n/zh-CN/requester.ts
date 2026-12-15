@@ -174,6 +174,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "打回理由不能包含制表符、换行等控制字符。",
   "requester.jobDetail.reject.error.reason.tooLong":
     "打回理由不能超过 500 字。",
+  // 打回记录（#1614）：Requester 自己的工单详情页按先后列出每一次打回的
+  // 原因和照片。译名同打回表单（requester.jobDetail.reject.*）与 Worker 端
+  // 的打回原因卡片（worker.assignment.lastRejection.*）：「打回」「打回照片」。
+  "requester.jobDetail.rejections.title": "打回记录",
+  "requester.jobDetail.rejections.rejectedAtPrefix": "打回时间：",
+  "requester.jobDetail.rejections.photoAlt": "打回照片",
   // Grab 前的改价与取消（#394）：入口只对 open 的单显示。
   "requester.jobDetail.manage.title": "改价或取消",
   "requester.jobDetail.changePrice.label": "新的工单价格",
