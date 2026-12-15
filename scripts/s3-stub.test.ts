@@ -240,9 +240,15 @@ describe("S3 桩命令行（沙箱浏览器验收用，#1357）", () => {
   }
 
   function runCli(args: string[]) {
-    const child = spawn("npx", ["tsx", "scripts/s3-stub-cli.ts", ...args], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    // 直接用 node 加载 tsx，不经 npx / tsx 的包装进程：包装进程收到 SIGTERM
+    // 时未必转发给子进程，退出码会变成 null（CI 上出现过）。
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "scripts/s3-stub-cli.ts", ...args],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => (stdout += String(chunk)));
