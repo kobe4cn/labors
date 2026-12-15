@@ -221,3 +221,29 @@ Requester 发布 Job 得到 503（页面上是「在线支付尚未开放」）�
 变量不重启会出现「判定已放行、网关仍用旧 secret」；不用等定时任务）→ 让 Requester 重新发布一次确认
 恢复。告警按行计数聚合：偶发一两行通常是单个请求，持续出现说明配置
 没修对。
+
+## 地址补全配置（#441、#1358）
+
+发布 Job 时输入地址的自动补全走 AddressFinder NZ（ADR 0011）。两个凭据
+`ADDRESSFINDER_KEY` / `ADDRESSFINDER_SECRET` 可选，要么全配、要么全不配：
+全不配时补全关闭，发布页退回手动输入，开发和生产都照常发布；只配一个是
+配置错误，开发和生产都抛错，报错只列变量名。`.env.example` 有注释模板。
+
+- **可选的上游地址 `ADDRESSFINDER_API_BASE`**（#1358）：把补全的 autocomplete /
+  metadata 请求发到指定地址，只给本机的测试替身用（e2e 和 `npm run smoke:prod`
+  就是这样指向进程内的桩，`scripts/external-api-stub.ts`）。必须是
+  `https://主机[:端口]`，或本机的 `http://127.0.0.1[:端口]` /
+  `http://localhost[:端口]`，不带路径、查询、片段和用户名。不配或留空用官方
+  地址 `https://api.addressfinder.nz`，生产正常运行不要配。只在两个凭据都
+  配了时才读：凭据全不配时它不生效，也不报错。
+- **配了不合规的值**：开发和生产都在第一次组装地址补全时抛错，报错只写变量名
+  `ADDRESSFINDER_API_BASE` 和规则、不带值。服务照常启动（启动判定目前不查
+  这个变量，#1360 起加），之后 Requester 打开发布页 `/requester/jobs/new`
+  得到 500（错误页「Something went wrong」），发布页的地址查询
+  `/requester/address-lookup` 也是 500，其余页面不受影响。排查：在日志里搜
+  `ADDRESSFINDER_API_BASE`，在配置源里改成合规的地址或删掉，再重新部署或
+  重启 Web 实例。
+- **判定位置**：`app/config/api-base-url.ts`（`parseApiBaseUrl`），和上面
+  `STRIPE_API_BASE` 是同一个函数、同一套规则；接线在
+  `app/address/address-lookup.server.ts`。补全请求本身失败（上游超时、非 2xx）
+  不走这里：适配器不抛错，发布页退回手动输入（ADR 0011）。

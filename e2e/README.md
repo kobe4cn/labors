@@ -20,11 +20,22 @@ npm run e2e
 
 run.ts 依次完成：建临时 PostgreSQL 库 → 迁移 → seed → `npm run build` → 起
 `react-router-serve`（随机端口）→ 跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、
-DROP 临时库、关进程内 S3 桩）。失败也要清理，且退出码非 0。照片走真实的
+DROP 临时库、关进程内 S3 桩和外部服务桩）。失败也要清理，且退出码非 0。照片走真实的
 `S3PhotoStore`，存到 run.ts 在本进程起的 S3 桩（`scripts/s3-stub.ts`）里，
 CI 和沙箱不需要 docker / MinIO。
 
-- Ctrl-C / SIGTERM 中断后同样清理（停服务、DROP 临时库、关 S3 桩），清理
+地址补全是**开启**的（#1358）：run.ts 给服务进程配假的 `ADDRESSFINDER_KEY` /
+`ADDRESSFINDER_SECRET`，`ADDRESSFINDER_API_BASE` 指向它在进程内起的外部服务桩
+（`scripts/external-api-stub.ts`）。桩对没注册路由的请求一律 503，CI 和沙箱不连
+外网，带假凭据的请求不会真的发给 AddressFinder——所以 e2e 里输入地址没有候选
+（补全退回手动输入），手填照常发布。要成功响应的场景（#1158 的补全候选）用桩的
+`route(pathname, handler)` 另注册。桩只记录请求的 pathname（不记查询串和请求头，
+里面有 key、secret 和用户输入的地址），spec 经 `EXTERNAL_API_STUB_URL` 读桩的控制
+路由 `GET /__stub/requests` 来断言请求确实打到了桩：helper 是
+`e2e/support/external-api-stub.ts` 的 `stubRequests()`，整场 e2e 共用一个桩、记录
+跨用例累积，只断言某个用例前后的增量。
+
+- Ctrl-C / SIGTERM 中断后同样清理（停服务、DROP 临时库、关 S3 桩和外部服务桩），清理
   完成才退出：SIGINT 退出码 130，SIGTERM 143。清理期间再收到一次信号会直接强退，
   可能留下没清干净的临时库，需要手工处理。
 - 测试失败（playwright 退出码非 0，或编排中途出错）时，run.ts 会把服务端日志
