@@ -1,0 +1,1240 @@
+// /operator/warranty-claims/:claimId 的 action 契约与处理表单的渲染
+//（#1546，质保 4c/6）：财务 Operator 在 Claim 详情页另派返修 / 取消另派。
+// 两个 intent 都只归财务（ADR 0006）：Worker / Requester、普通运营、权限列
+// 空值 / 脏值一律 403（在读表单之前判断，带非法返修费、发不出表单的请求体
+// 也是 403 不是 400），外站 Origin 403，拒绝路径 Claim 与返修单都不变。
+// 另派的字段错误（返修费、被指派的 Worker）是 400 + 错误键，Claim 不变、
+// 不留返修单；按过期页面提交 409；Claim 不存在 404。loader 契约（含
+// isFinance / canAssign / canCancel 的下发）在 operator.warranty-claims.test.ts，
+// 这里只测 action 接线，以及普通运营的详情页不出两个表单。mock 与夹具照
+// operator.warranty-claims.test.ts 与 operator.disputes.$assignmentId.test.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+
+import type { Route } from "./+types/operator.warranty-claims.$claimId";
+import OperatorWarrantyClaimDetailPage from "./operator.warranty-claims.$claimId";
+import { InMemoryRepository } from "../core/fakes";
+import {
+  InMemoryWarrantyClaimStore,
+  type NewWarrantyClaim,
+} from "../core/warranty-claim";
+import { allMaliciousStrings } from "../test/malicious-inputs";
+import { seedClaimedAssignment } from "../test/worker-routes";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+  // getServerWarrantyClaims 与测试共用的 store：懒建挂到 state——vi.mock
+  // 工厂的结果跨 resetModules 缓存，不能在工厂体里建；beforeEach 清掉即与
+  // repo 同轮换新（写法同 operator.warranty-claims.test.ts）。
+  claimStore: undefined as InMemoryWarrantyClaimStore | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+// marketplace.server 拉进 Postgres 连接池、SMS、Stripe 等依赖，mock 成
+// 只提供 getServerWarrantyClaims 与 getServerMarketplace：内存组装（与生产
+// 同构：单例、共用 repo；action 经 commandsFor 两个都要）。
+vi.mock("../core/marketplace.server", async () => {
+  const { createWarrantyClaims } = await import("../core/warranty-claim");
+  const { createMarketplace } = await import("../core/marketplace");
+  const {
+    FakeClock,
+    FakeNotifier,
+    FakePaymentGateway,
+    FakeSmsSender,
+    InMemoryPhotoStore,
+  } = await import("../core/fakes");
+  return {
+    getServerWarrantyClaims: () =>
+      createWarrantyClaims({
+        clock: new FakeClock(new Date()),
+        repo: state.repo!,
+        store: claimStore(),
+      }),
+    getServerMarketplace: () =>
+      createMarketplace({
+        clock: new FakeClock(new Date()),
+        repo: state.repo!,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
+  };
+});
+
+/** 测试与 getServerWarrantyClaims 共用的 claim store：懒建——造数据发生在
+ *  路由之前，不能等路由第一次调用时才建。 */
+function claimStore(): InMemoryWarrantyClaimStore {
+  return (state.claimStore ??= new InMemoryWarrantyClaimStore(state.repo));
+}
+
+/**
+ * 路由模块在 resetModules 之后重新导入；建账号、登录、提交都在它之后做
+ *（commitLogin 与路由用的是同一份 session 模块）。
+ */
+async function loadRoute() {
+  vi.resetModules();
+  return import("./operator.warranty-claims.$claimId");
+}
+
+type LoaderData = Awaited<ReturnType<Awaited<ReturnType<typeof loadRoute>>["loader"]>>;
+
+// 夹具里的账号 id：原 Worker 是 worker-2（seedClaimedAssignment 由它 Grab），
+// 被另派的是另一名 Worker worker-1（有展示名：Worker 1）。
+const FINANCE_ID = "operator-1";
+const ORIGINAL_WORKER_ID = "worker-2";
+const ASSIGNEE_ID = "worker-1";
+// 夹具的时间：en 下 8 / 9 Dec 2026, 9:00 pm。
+const RAISED_AT = new Date("2026-12-08T08:00:00.000Z");
+const ASSIGNED_AT = new Date("2026-12-09T08:00:00.000Z");
+const TIMED_OUT_AT = new Date("2026-12-10T08:00:00.000Z");
+const DESCRIPTION = "Tap is leaking again after the repair.";
+
+async function createUser(
+  id: string,
+  phone: string,
+  role: "worker" | "requester" | "operator",
+  operatorPermission?: "general" | "finance",
+): Promise<void> {
+  await state.repo!.createUser({
+    id,
+    phone,
+    role,
+    ...(operatorPermission === undefined ? {} : { operatorPermission }),
+  });
+}
+
+/** 给已有账号签会话，返回 Cookie。 */
+async function login(id: string): Promise<string> {
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
+}
+
+/** 建一个账号并登录，返回 Cookie。 */
+async function createUserAndLogin(
+  id: string,
+  phone: string,
+  role: "worker" | "requester" | "operator",
+  operatorPermission?: "general" | "finance",
+): Promise<string> {
+  await createUser(id, phone, role, operatorPermission);
+  return login(id);
+}
+
+function financeCookie(): Promise<string> {
+  return createUserAndLogin(FINANCE_ID, "+64210000004", "operator", "finance");
+}
+
+/**
+ * 建一个权限列是脏值的 Operator 并登录：createUser 的 fail-closed 校验造不
+ * 进，绕过它——建一个不带权限的 Operator 登录，再让 getUser 返回脏值
+ *（模拟库里已有的脏数据，写法同 operator.warranty-claims.test.ts）。
+ */
+async function loginDirtyOperator(
+  index: number,
+  permission: string | null,
+): Promise<string> {
+  const cookie = await createUserAndLogin(
+    `operator-dirty-${index}`,
+    `+6421000015${index}`,
+    "operator",
+  );
+  const repo = state.repo!;
+  const getUser = repo.getUser.bind(repo);
+  vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+    const user = await getUser(id);
+    return user === undefined
+      ? user
+      : { ...user, operatorPermission: permission as never };
+  });
+  return cookie;
+}
+
+const DIRTY_PERMISSIONS = [
+  ['权限列 "Finance"（大小写不对）', "Finance"],
+  ['权限列 " finance "（带空白）', " finance "],
+  ['权限列 "admin"（未知值）', "admin"],
+  ["权限列 null（空值）", null],
+] as const;
+
+/** 能进详情页、但不是财务的 Operator：普通运营、权限列未设置、权限列是脏值。 */
+const NON_FINANCE_OPERATORS: ReadonlyArray<{
+  name: string;
+  login: () => Promise<string>;
+}> = [
+  {
+    name: "普通 Operator（general）",
+    login: () =>
+      createUserAndLogin("operator-2", "+64210000005", "operator", "general"),
+  },
+  {
+    name: "Operator（权限列未设置）",
+    login: () => createUserAndLogin("operator-none", "+64210000143", "operator"),
+  },
+  ...DIRTY_PERMISSIONS.map(([name, permission], index) => ({
+    name: `Operator（${name}）`,
+    login: () => loginDirtyOperator(index, permission),
+  })),
+];
+
+/** 被挡的调用方：角色或权限不够的，对两个 intent 都必须 403。 */
+const DENIED_VIEWERS: ReadonlyArray<{
+  name: string;
+  login: () => Promise<string>;
+}> = [
+  {
+    name: "Worker",
+    login: () => createUserAndLogin("worker-9", "+64210000141", "worker"),
+  },
+  {
+    name: "Requester",
+    login: () => createUserAndLogin("requester-9", "+64210000142", "requester"),
+  },
+  ...NON_FINANCE_OPERATORS,
+];
+
+/** 种子账号：原 Worker、被另派的 Worker、Claim 的 Requester、另一个 Requester。 */
+async function seedUsers(): Promise<void> {
+  await createUser(ORIGINAL_WORKER_ID, "+64210000003", "worker");
+  await createUser(ASSIGNEE_ID, "+64210000002", "worker");
+  await createUser("requester-1", "+64210000001", "requester");
+  await createUser("requester-2", "+64210000007", "requester");
+}
+
+/** Claim 所属 Job 的 id：seedClaim 记下来（seedRepair 造返修单时用）。 */
+let jobId = "";
+
+/**
+ * 造一张待处理的 Claim，挂在真实的 Job 与 Assignment 上（价格 12000，
+ * 返修费上限 NZ$120——store 里没有 Assignment 时上限是 0，任何返修费都
+ * 会被拒，成功与「超上限」用例都要走这里）。id 由 store 分配。
+ */
+async function seedClaim(overrides: Partial<NewWarrantyClaim> = {}): Promise<string> {
+  const assignment = await seedClaimedAssignment(state.repo!, 0);
+  jobId = assignment.jobId;
+  const claim = await claimStore().insert({
+    assignmentId: assignment.id,
+    jobId,
+    requesterId: "requester-1",
+    workerId: ORIGINAL_WORKER_ID,
+    description: { text: DESCRIPTION, lang: "en" },
+    status: "refused",
+    raisedAt: RAISED_AT,
+    respondedAt: new Date("2026-12-08T09:00:00.000Z"),
+    ...overrides,
+  });
+  return claim.id;
+}
+
+/** refused 的待处理 Claim（另派用例的起点）。 */
+async function seedRefused(): Promise<string> {
+  await seedUsers();
+  return seedClaim();
+}
+
+/** 直接走 store 端口给 Claim 另派一张返修单（不经被测的 action）。 */
+async function seedRepair(claimId: string): Promise<void> {
+  const reassigned = await claimStore().assignRepair(
+    claimId,
+    ["refused", "timedOut"],
+    { status: "reassigned" },
+    {
+      claimId,
+      jobId,
+      workerId: ASSIGNEE_ID,
+      fee: 8000,
+      status: "assigned",
+      assignedBy: FINANCE_ID,
+      assignedAt: ASSIGNED_AT,
+    },
+    // 额度上限给足：上限算法在 core 测。
+    { jobId, limit: 1_000_000 },
+  );
+  expect(reassigned?.status).toBe("reassigned");
+}
+
+function claimStatus(claimId: string) {
+  return claimStore().get(claimId);
+}
+
+function repairOf(claimId: string) {
+  return claimStore().getRepairByClaim(claimId);
+}
+
+/** 页面上看到的那张返修单（loader 下发的 repair.id，取消表单带回的值）。 */
+function shownRepairId(page: LoaderData): string {
+  if (page.repair === null) {
+    throw new Error("页面上没有返修单");
+  }
+  return page.repair.id;
+}
+
+function actionArgs(
+  claimId: string,
+  body: BodyInit,
+  headers: Record<string, string> = {},
+): Route.ActionArgs {
+  return {
+    request: new Request(
+      `http://x/operator/warranty-claims/${encodeURIComponent(claimId)}`,
+      { method: "post", body, headers },
+    ),
+    params: { claimId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+function loaderArgs(claimId: string, cookie: string): Route.LoaderArgs {
+  return {
+    request: new Request(
+      `http://x/operator/warranty-claims/${encodeURIComponent(claimId)}`,
+      { headers: { Cookie: cookie } },
+    ),
+    params: { claimId },
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+/** 同站 POST 的请求头：Origin 是本站 + 会话 Cookie。 */
+function sameOrigin(cookie: string): Record<string, string> {
+  return { Cookie: cookie, Origin: "http://x" };
+}
+
+function assignForm(
+  fields: { workerId?: string | File; fee?: string | File } = {},
+): FormData {
+  const form = new FormData();
+  form.set("intent", "assign");
+  for (const name of ["workerId", "fee"] as const) {
+    const value = fields[name];
+    if (value !== undefined) {
+      form.set(name, value);
+    }
+  }
+  return form;
+}
+
+/** 合法的另派表单：另一名 Worker、返修费 NZ$50。 */
+function validAssignForm(): FormData {
+  return assignForm({ workerId: ASSIGNEE_ID, fee: "50" });
+}
+
+function cancelForm(repairId: string | File = "repair-1"): FormData {
+  const form = new FormData();
+  form.set("intent", "cancel");
+  form.set("repairId", repairId);
+  return form;
+}
+
+/** nonStrings 在表单里只能表现为这三种形态（字段已是合法值，再动它）。 */
+const NON_STRING_FORMS: ReadonlyArray<
+  [string, (form: FormData, name: string) => void]
+> = [
+  ["缺字段", (form, name) => void form.delete(name)],
+  ["File", (form, name) => void form.set(name, new File(["50"], "value"))],
+  ["重复键（50 与 60）", (form, name) => void form.append(name, "60")],
+];
+
+/** 把 action 抛出的值收下来。 */
+async function catchThrown(fn: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await fn();
+  } catch (error) {
+    caught = error;
+  }
+  return caught;
+}
+
+/**
+ * action 抛出的状态码，没抛（return 了结果）是 undefined。两种形状：跨站
+ * 检查与未登录的重定向抛的是 Response，权限门禁 / 404 抛的是
+ * data(null, { status })。
+ */
+/** 任意对象当字典读：值一律是 unknown，取到的字段再逐个收窄。 */
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function thrownStatus(caught: unknown): number | undefined {
+  if (caught instanceof Response) {
+    return caught.status;
+  }
+  const status = recordOf(recordOf(caught)?.init)?.status;
+  return typeof status === "number" ? status : undefined;
+}
+
+/** action return 的重定向：状态码与 Location（return 的不是 Response 就失败）。 */
+function redirectOf(result: unknown): { status: number; location: string | null } {
+  if (!(result instanceof Response)) {
+    throw new Error(`action 没有 return Response：${String(result)}`);
+  }
+  return { status: result.status, location: result.headers.get("Location") };
+}
+
+/** action return 的失败结果：状态码与下发的数据（data(...)）。 */
+async function failureOf(fn: () => Promise<unknown>): Promise<{ status: number; data: unknown }> {
+  const result = recordOf(await fn());
+  if (result === undefined || !("data" in result) || !("init" in result)) {
+    throw new Error(`action 没有 return data(...)：${String(result)}`);
+  }
+  const status = recordOf(result.init)?.status;
+  if (typeof status !== "number") {
+    throw new Error("action 的返回值没有 status");
+  }
+  return { status, data: result.data };
+}
+
+/** Claim 状态没变，也没有返修单。 */
+async function expectRefusedUntouched(claimId: string): Promise<void> {
+  expect((await claimStatus(claimId))?.status).toBe("refused");
+  expect(await repairOf(claimId)).toBeUndefined();
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+  state.claimStore = undefined;
+});
+
+describe.each(["assign", "cancel"] as const)("action（intent=%s）：只归财务", (intent) => {
+  /** Claim 在提交前的状态：取消要先有一张 assigned 的返修单。 */
+  async function seedQueue(): Promise<string> {
+    const claimId = await seedRefused();
+    if (intent === "cancel") {
+      await seedRepair(claimId);
+    }
+    return claimId;
+  }
+
+  /** 按当前状态拼一个本来会成功的表单（取消带页面上那张返修单的 id）。 */
+  async function validForm(claimId: string): Promise<FormData> {
+    if (intent === "assign") {
+      return validAssignForm();
+    }
+    return cancelForm((await repairOf(claimId))?.id);
+  }
+
+  const statusBefore = intent === "cancel" ? "reassigned" : "refused";
+
+  /** 被挡之后 Claim 与返修单都没动。 */
+  async function expectUntouched(claimId: string): Promise<void> {
+    expect((await claimStatus(claimId))?.status).toBe(statusBefore);
+    const repair = await repairOf(claimId);
+    if (intent === "cancel") {
+      // 先断言返修单在，否定断言才有定位。
+      expect(repair?.status).toBe("assigned");
+      expect(repair?.endedAt).toBeUndefined();
+      expect(repair?.cancelledBy).toBeUndefined();
+    } else {
+      expect(repair).toBeUndefined();
+    }
+  }
+
+  it("未登录：302 到 /login?redirectTo=<本页>，不写库", async () => {
+    const claimId = await seedQueue();
+    const route = await loadRoute();
+
+    const form = await validForm(claimId);
+    // 同站、不带会话：过得了跨站检查，走到权限门禁。
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, form, { Origin: "http://x" })),
+    );
+
+    const { status, location } = redirectOf(caught);
+    expect(status).toBe(302);
+    const target = new URL(location ?? "", "http://x");
+    expect(target.pathname).toBe("/login");
+    expect(target.searchParams.get("redirectTo")).toBe(
+      `/operator/warranty-claims/${claimId}`,
+    );
+    await expectUntouched(claimId);
+  });
+
+  it.each(DENIED_VIEWERS)("$name：抛出 403，Claim 与返修单不变", async ({ login: loginAs }) => {
+    const claimId = await seedQueue();
+    const route = await loadRoute();
+    const cookie = await loginAs();
+
+    // 带一个本来会被 400 的返修费：权限在前，非财务拿不到字段错误。
+    const form = await validForm(claimId);
+    if (intent === "assign") {
+      form.set("fee", "abc");
+    }
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, form, sameOrigin(cookie))),
+    );
+    expect(thrownStatus(caught)).toBe(403);
+
+    // 发不出表单的请求体也一样：还没走到读表单就被挡，不是 400。
+    const unparsable = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, '{"intent":"assign"}', {
+          ...sameOrigin(cookie),
+          "Content-Type": "application/json",
+        }),
+      ),
+    );
+    expect(thrownStatus(unparsable)).toBe(403);
+
+    await expectUntouched(claimId);
+  });
+
+  it.each([
+    ["外站 Origin", { Origin: "https://evil.example" }],
+    ["只带外站 Referer（无 Origin）", { Referer: "https://evil.example/x" }],
+    ["不带任何来源头", {}],
+  ])("跨站 POST（%s）：抛出 403，Claim 与返修单不变", async (_label, headers) => {
+    const claimId = await seedQueue();
+    const route = await loadRoute();
+    // 财务本人提交：403 只可能来自同源检查。
+    const cookie = await financeCookie();
+
+    const form = await validForm(claimId);
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, form, { Cookie: cookie, ...headers })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect(thrownStatus(caught)).toBe(403);
+    await expectUntouched(claimId);
+  });
+
+  it("Claim 不存在：抛出 404", async () => {
+    await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const form = intent === "assign" ? validAssignForm() : cancelForm();
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs("no-such-claim", form, sameOrigin(cookie))),
+    );
+
+    expect(thrownStatus(caught)).toBe(404);
+  });
+});
+
+/** intent 字段不严格等于 assign / cancel 的几种提交（在合法表单上改）。 */
+const BAD_INTENTS: ReadonlyArray<readonly [string, (form: FormData) => void]> = [
+  ["缺字段", (form) => void form.delete("intent")],
+  ["空串", (form) => void form.set("intent", "")],
+  ["大小写变体 Assign", (form) => void form.set("intent", "Assign")],
+  ["带空白", (form) => void form.set("intent", " assign ")],
+  ["未知值 delete", (form) => void form.set("intent", "delete")],
+  ["File", (form) => void form.set("intent", new File(["assign"], "intent"))],
+  ["重复键", (form) => void form.append("intent", "assign")],
+];
+
+describe("action：另派返修", () => {
+  it("finance 另派：302 回本页，Claim 变 reassigned，落一张 assigned 的返修单，不记账", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(claimId, validAssignForm(), sameOrigin(cookie)),
+    );
+
+    expect(redirectOf(result)).toEqual({
+      status: 302,
+      location: `/operator/warranty-claims/${claimId}`,
+    });
+    expect((await claimStatus(claimId))?.status).toBe("reassigned");
+    expect(await repairOf(claimId)).toMatchObject({
+      claimId,
+      jobId,
+      workerId: ASSIGNEE_ID,
+      fee: 5000,
+      status: "assigned",
+      assignedBy: FINANCE_ID,
+    });
+    // 只占用 Guarantee 额度、不记账（ADR 0004：返修费在 Requester 确认后入账）。
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("timedOut 的 Claim 同样能另派：302 回本页，Claim 变 reassigned", async () => {
+    await seedUsers();
+    const claimId = await seedClaim({ status: "timedOut", closedAt: TIMED_OUT_AT });
+    expect((await claimStatus(claimId))?.status).toBe("timedOut");
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const result = await route.action(
+      actionArgs(claimId, validAssignForm(), sameOrigin(cookie)),
+    );
+
+    expect(redirectOf(result).status).toBe(302);
+    expect((await claimStatus(claimId))?.status).toBe("reassigned");
+    expect((await repairOf(claimId))?.status).toBe("assigned");
+  });
+
+  it.each(BAD_INTENTS)("intent %s：400 invalid_intent，Claim 不变、没有返修单", async (_label, mutate) => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const form = validAssignForm();
+    mutate(form);
+
+    expect(await failureOf(() => route.action(actionArgs(claimId, form, sameOrigin(cookie))))).toEqual({
+      status: 400,
+      data: { error: "invalid_intent" },
+    });
+    await expectRefusedUntouched(claimId);
+  });
+
+  it("Claim 已另派（reassigned）：再提交另派 → 409，返修单不变", async () => {
+    const claimId = await seedRefused();
+    await seedRepair(claimId);
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(actionArgs(claimId, validAssignForm(), sameOrigin(cookie))),
+      ),
+    ).toEqual({ status: 409, data: { error: "conflict" } });
+    expect((await claimStatus(claimId))?.status).toBe("reassigned");
+    expect((await repairOf(claimId))?.workerId).toBe(ASSIGNEE_ID);
+    expect((await repairOf(claimId))?.fee).toBe(8000);
+  });
+});
+
+describe("action：另派的字段错误（400，Claim 不变、没有返修单）", () => {
+  /**
+   * 被拒的返修费：上限是 NZ$120（Job 价格 12000）；空串 / 空白 / 超长 /
+   * 控制字符（含 TAB、LF、CR、NUL、DEL）、反斜杠、非 ASCII 近形字符来自
+   * 共用的恶意输入集 allMaliciousStrings（含 emptyAndLong、controlChars）。
+   */
+  const BAD_FEES: ReadonlyArray<readonly [string, string | File | undefined]> = [
+    ["超上限（120.01）", "120.01"],
+    ["整数超上限（121）", "121"],
+    ["远超上限（1000000）", "1000000"],
+    ["0", "0"],
+    ["0.00", "0.00"],
+    ["负数（-1）", "-1"],
+    ["不是数字（abc）", "abc"],
+    ["科学计数（1e2）", "1e2"],
+    ["三位小数（50.001）", "50.001"],
+    ["全角数字（５０）", "５０"],
+    // nonStrings 在表单里的三种形态之一：缺字段；其余两种见下面的用例。
+    ["缺字段", undefined],
+    ["File", new File(["50"], "fee.txt")],
+    ...allMaliciousStrings.map(({ label, value }) => [label, value] as const),
+  ];
+
+  it.each(BAD_FEES)("返修费 %s：400 fee", async (_label, fee) => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(
+          actionArgs(claimId, assignForm({ workerId: ASSIGNEE_ID, fee }), sameOrigin(cookie)),
+        ),
+      ),
+    ).toEqual({ status: 400, data: { error: "fee" } });
+    await expectRefusedUntouched(claimId);
+  });
+
+  it.each(NON_STRING_FORMS)("返修费%s：400 fee", async (_label, mutate) => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const form = validAssignForm();
+    mutate(form, "fee");
+
+    expect(await failureOf(() => route.action(actionArgs(claimId, form, sameOrigin(cookie))))).toEqual({
+      status: 400,
+      data: { error: "fee" },
+    });
+    await expectRefusedUntouched(claimId);
+  });
+
+  /**
+   * 被拒的 Worker id：账号不存在、角色不是 worker、就是原 Worker；空串 /
+   * 超长 / 控制字符 / 反斜杠 / 非 ASCII 近形字符来自共用的恶意输入集。
+   */
+  const BAD_WORKERS: ReadonlyArray<readonly [string, string]> = [
+    ["账号不存在", "worker-404"],
+    ["角色是 requester", "requester-2"],
+    ["角色是 operator", FINANCE_ID],
+    ["就是原 Worker", ORIGINAL_WORKER_ID],
+    ...allMaliciousStrings.map(({ label, value }) => [label, value] as const),
+  ];
+
+  it.each(BAD_WORKERS)("Worker（%s）：400 workerId", async (_label, workerId) => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(
+          actionArgs(claimId, assignForm({ workerId, fee: "50" }), sameOrigin(cookie)),
+        ),
+      ),
+    ).toEqual({ status: 400, data: { error: "workerId" } });
+    await expectRefusedUntouched(claimId);
+  });
+
+  it.each(NON_STRING_FORMS)("Worker%s：400 workerId", async (_label, mutate) => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const form = validAssignForm();
+    mutate(form, "workerId");
+
+    expect(await failureOf(() => route.action(actionArgs(claimId, form, sameOrigin(cookie))))).toEqual({
+      status: 400,
+      data: { error: "workerId" },
+    });
+    await expectRefusedUntouched(claimId);
+  });
+
+  it("返修费与 Worker 都不合法：先报 Worker（核心先校验被指派者），只有这一个错误键", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(
+          actionArgs(claimId, assignForm({ workerId: ORIGINAL_WORKER_ID, fee: "abc" }), sameOrigin(cookie)),
+        ),
+      ),
+    ).toEqual({ status: 400, data: { error: "workerId" } });
+    await expectRefusedUntouched(claimId);
+  });
+});
+
+/** 取消表单带的返修单 id 不是页面上那一张的几种提交（在合法表单上改）。 */
+const BAD_REPAIR_IDS: ReadonlyArray<readonly [string, (form: FormData) => void]> = [
+  ["缺字段", (form) => void form.delete("repairId")],
+  ["File", (form) => void form.set("repairId", new File(["r"], "repairId"))],
+  ["重复键", (form) => void form.append("repairId", "another-repair")],
+  ["不存在的返修单 id", (form) => void form.set("repairId", "no-such-repair")],
+];
+
+describe("action：取消另派", () => {
+  it.each([
+    ["refused", "refused", undefined],
+    ["timedOut", "timedOut", TIMED_OUT_AT],
+    // 取消后 Claim 退回指派前的状态：refused 的退回 refused，timedOut 的保留
+    // 原来的超时时刻、退回 timedOut（由 core 按 closedAt 推导，路由不写状态）。
+  ] as const)(
+    "finance 取消（指派前是 %s）：302 回本页，返修单变 cancelled，Claim 退回 %s，不记账",
+    async (statusBefore, _statusAfter, closedAt) => {
+      await seedUsers();
+      const claimId = await seedClaim({ status: statusBefore, closedAt });
+      await seedRepair(claimId);
+      const route = await loadRoute();
+      const cookie = await financeCookie();
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+      const repairId = (await repairOf(claimId))?.id;
+      if (repairId === undefined) {
+        throw new Error("夹具里没有返修单");
+      }
+
+      const result = await route.action(
+        actionArgs(claimId, cancelForm(repairId), sameOrigin(cookie)),
+      );
+
+      expect(redirectOf(result)).toEqual({
+        status: 302,
+        location: `/operator/warranty-claims/${claimId}`,
+      });
+      expect((await claimStatus(claimId))?.status).toBe(statusBefore);
+      const repair = await repairOf(claimId);
+      expect(repair).toMatchObject({ id: repairId, status: "cancelled", cancelledBy: FINANCE_ID });
+      expect(repair?.endedAt).toBeInstanceOf(Date);
+      // 不记账、不退款。
+      expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+
+      // 重定向后的页面：Claim 回到队列（能再另派），返修单卡留着标「已取消」，
+      // 取消入口消失。
+      const page = await route.loader(loaderArgs(claimId, cookie));
+      expect(page).toMatchObject({
+        statusLabel: statusBefore === "refused" ? "Refused" : "Timed out",
+        isFinance: true,
+        canAssign: true,
+        canCancel: false,
+        repair: { id: repairId, statusLabel: "Cancelled" },
+      });
+      expect(buttons(renderPage(page))).toEqual(["Reassign"]);
+    },
+  );
+
+  it("返修单已提交（submitted）：页面 canCancel 是 false，finance 也没有取消入口", async () => {
+    const claimId = await seedRefused();
+    await seedRepair(claimId);
+    const repairId = (await repairOf(claimId))?.id;
+    if (repairId === undefined) {
+      throw new Error("夹具里没有返修单");
+    }
+    await claimStore().submitRepair(repairId, ASSIGNED_AT);
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const page = await route.loader(loaderArgs(claimId, cookie));
+    expect(page).toMatchObject({
+      isFinance: true,
+      canAssign: false,
+      canCancel: false,
+      statusLabel: "Reassigned",
+      repair: { id: repairId, statusLabel: "Submitted" },
+    });
+    const html = renderPage(page);
+
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    expect(h2s(html)).toEqual(["Claim", "Reassigned repair"]);
+    expect(buttons(html)).toEqual([]);
+    expect(html).not.toContain("<form");
+  });
+
+  it("页面过期：带着旧返修单的 id 提交 → 409，后来另派的那张仍是 assigned", async () => {
+    const claimId = await seedRefused();
+    await seedRepair(claimId);
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    // 页面 A 打开时看到的是返修单 #1。
+    const pageA = await route.loader(loaderArgs(claimId, cookie));
+    const staleRepairId = shownRepairId(pageA);
+    // 之后：#1 被取消，又另派了 #2（页面 A 上没见过）。
+    const cancelled = await route.action(
+      actionArgs(claimId, cancelForm(staleRepairId), sameOrigin(cookie)),
+    );
+    expect(redirectOf(cancelled).status).toBe(302);
+    const reassigned = await route.action(
+      actionArgs(claimId, validAssignForm(), sameOrigin(cookie)),
+    );
+    expect(redirectOf(reassigned).status).toBe(302);
+    const current = await repairOf(claimId);
+    expect(current?.status).toBe("assigned");
+    expect(current?.id).not.toBe(staleRepairId);
+
+    // 页面 A 上的取消按钮这时才按下。
+    expect(
+      await failureOf(() =>
+        route.action(actionArgs(claimId, cancelForm(staleRepairId), sameOrigin(cookie))),
+      ),
+    ).toEqual({ status: 409, data: { error: "conflict" } });
+    // #2 没被动：Claim 仍 reassigned，返修单还是 #2、仍 assigned。
+    expect((await claimStatus(claimId))?.status).toBe("reassigned");
+    expect((await repairOf(claimId))?.id).toBe(current?.id);
+    expect((await repairOf(claimId))?.status).toBe("assigned");
+  });
+
+  it.each(BAD_REPAIR_IDS)("repairId %s：409，返修单不变", async (_label, mutate) => {
+    const claimId = await seedRefused();
+    await seedRepair(claimId);
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const repairId = (await repairOf(claimId))?.id;
+    if (repairId === undefined) {
+      throw new Error("夹具里没有返修单");
+    }
+    const form = cancelForm(repairId);
+    mutate(form);
+
+    expect(await failureOf(() => route.action(actionArgs(claimId, form, sameOrigin(cookie))))).toEqual({
+      status: 409,
+      data: { error: "conflict" },
+    });
+    expect((await claimStatus(claimId))?.status).toBe("reassigned");
+    expect((await repairOf(claimId))?.status).toBe("assigned");
+  });
+
+  it("返修单已提交（submitted）：409，返修单与 Claim 不变", async () => {
+    const claimId = await seedRefused();
+    await seedRepair(claimId);
+    const repairId = (await repairOf(claimId))?.id;
+    if (repairId === undefined) {
+      throw new Error("夹具里没有返修单");
+    }
+    await claimStore().submitRepair(repairId, ASSIGNED_AT);
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(actionArgs(claimId, cancelForm(repairId), sameOrigin(cookie))),
+      ),
+    ).toEqual({ status: 409, data: { error: "conflict" } });
+    expect((await claimStatus(claimId))?.status).toBe("reassigned");
+    expect(await repairOf(claimId)).toMatchObject({ id: repairId, status: "submitted" });
+  });
+
+  it("返修单已取消后重复提交：409，Claim 仍 refused", async () => {
+    const claimId = await seedRefused();
+    await seedRepair(claimId);
+    const repairId = (await repairOf(claimId))?.id;
+    if (repairId === undefined) {
+      throw new Error("夹具里没有返修单");
+    }
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const first = await route.action(
+      actionArgs(claimId, cancelForm(repairId), sameOrigin(cookie)),
+    );
+    expect(redirectOf(first).status).toBe(302);
+
+    expect(
+      await failureOf(() =>
+        route.action(actionArgs(claimId, cancelForm(repairId), sameOrigin(cookie))),
+      ),
+    ).toEqual({ status: 409, data: { error: "conflict" } });
+    expect((await claimStatus(claimId))?.status).toBe("refused");
+    expect((await repairOf(claimId))?.status).toBe("cancelled");
+  });
+});
+
+/** 手拼的详情页数据（refused 的 Claim，类型就是 loader 的返回值）。 */
+const DETAIL: LoaderData = {
+  lang: "en",
+  claimId: "c-1",
+  jobId: "job-1",
+  title: "Garden tidy-up",
+  requesterName: "Requester 1",
+  workerName: "Worker 2",
+  statusLabel: "Refused",
+  raisedAt: "8 Dec 2026, 9:00 pm",
+  description: "Tap is leaking again after the repair.",
+  descriptionLangLabel: "English",
+  repair: null,
+  isFinance: false,
+  canAssign: true,
+  canCancel: false,
+};
+
+/** reassigned 的详情页数据：带一张 assigned 的返修单。 */
+const ASSIGNED_REPAIR = {
+  id: "repair-1",
+  workerName: "Worker 1",
+  fee: "NZ$80.00",
+  statusLabel: "Assigned",
+  assignedAt: "9 Dec 2026, 9:00 pm",
+} as const;
+
+/** 用 loader 的真实输出渲染（静态标记；关着的 <dialog> 也在标记里）。 */
+function renderPage(loaderData: LoaderData, actionData?: unknown): string {
+  const Stub = createRoutesStub([
+    {
+      id: "routes/operator.warranty-claims.$claimId",
+      path: "/operator/warranty-claims/:claimId",
+      Component: OperatorWarrantyClaimDetailPage,
+    },
+  ]);
+  return renderToStaticMarkup(
+    <Stub
+      initialEntries={["/operator/warranty-claims/c-1"]}
+      hydrationData={{
+        loaderData: {
+          "routes/operator.warranty-claims.$claimId": loaderData,
+        },
+        ...(actionData === undefined
+          ? {}
+          : {
+              actionData: { "routes/operator.warranty-claims.$claimId": actionData },
+            }),
+      }}
+    />,
+  );
+}
+
+/** 在手拼的 DETAIL 上改几项再渲染。 */
+function renderDetail(overrides: Partial<LoaderData> = {}, actionData?: unknown): string {
+  return renderPage({ ...DETAIL, ...overrides }, actionData);
+}
+
+/** 标签里的文本（去掉嵌套标签）。 */
+function text(fragment: string): string {
+  return fragment.replace(/<[^>]+>/g, "");
+}
+
+/** 所有 <h1> 的文本（详情页的标题）。 */
+function h1s(html: string): string[] {
+  return [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/g)].map((match) => text(match[1]));
+}
+
+/** 所有 <h2> 的文本，不含 <dialog> 里的（那是卡片标题；弹窗的标题在 dialog 里）。 */
+function h2s(html: string): string[] {
+  const outsideDialogs = html.replace(/<dialog[^>]*>[\s\S]*?<\/dialog>/g, "");
+  return [...outsideDialogs.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/g)].map((match) =>
+    text(match[1]),
+  );
+}
+
+/** 所有 <button> 的文本（关着的 <dialog> 里的也在标记里）。 */
+function buttons(html: string): string[] {
+  return [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map((match) =>
+    text(match[1]),
+  );
+}
+
+/** 所有 <input> 的 name（按出现顺序）。 */
+function inputNames(html: string): string[] {
+  return inputTags(html)
+    .map((tag) => tag.match(/\sname="([^"]*)"/)?.[1])
+    .filter((name): name is string => name !== undefined);
+}
+
+/** 被标成无效（aria-invalid="true"）的 <input> 的 name。 */
+function invalidInputNames(html: string): string[] {
+  return inputNames(
+    inputTags(html)
+      .filter((tag) => tag.includes('aria-invalid="true"'))
+      .map((tag) => `<input${tag}>`)
+      .join(""),
+  );
+}
+
+/**
+ * 控件用 aria-describedby 指到的各段文字（帮助、错误）：读屏软件念的就是
+ * 它们。控件不存在、指向的元素找不到都直接失败。
+ */
+function describedTexts(html: string, inputName: string): string[] {
+  const tag = inputTags(html).find(
+    (candidate) => candidate.match(/\sname="([^"]*)"/)?.[1] === inputName,
+  );
+  if (tag === undefined) {
+    throw new Error(`没有 name="${inputName}" 的控件`);
+  }
+  const ids = tag.match(/aria-describedby="([^"]*)"/)?.[1].split(/\s+/) ?? [];
+  return ids.map((id) => {
+    const fragment = html.match(
+      new RegExp(`<p[^>]*\\sid="${id}"[^>]*>([\\s\\S]*?)</p>`),
+    )?.[1];
+    if (fragment === undefined) {
+      throw new Error(`没有 id="${id}" 的说明元素`);
+    }
+    return text(fragment);
+  });
+}
+
+function inputTags(html: string): string[] {
+  return [...html.matchAll(/<input([^>]*)>/g)].map((match) => match[1]);
+}
+
+describe("详情页（loader → 页面）：非财务的 Operator 看不到两个表单", () => {
+  it.each(NON_FINANCE_OPERATORS)(
+    "$name 看 refused 的 Claim：标题唯一，isFinance 是 false，没有另派表单",
+    async ({ login: loginAs }) => {
+      const claimId = await seedRefused();
+      const route = await loadRoute();
+      const cookie = await loginAs();
+
+      // 用真实 loader 的输出渲染（不是手拼的数据）。
+      const page = await route.loader(loaderArgs(claimId, cookie));
+      expect(page).toMatchObject({
+        claimId,
+        isFinance: false,
+        canAssign: true,
+        canCancel: false,
+        repair: null,
+      });
+      const html = renderPage(page);
+
+      // 先断言标题存在且唯一，否定断言才有定位。
+      expect(h1s(html)).toEqual(["Warranty claim"]);
+      expect(h2s(html)).toEqual(["Claim"]);
+      expect(html).not.toContain("<form");
+      expect(inputNames(html)).toEqual([]);
+      expect(buttons(html)).toEqual([]);
+    },
+  );
+
+  it.each(NON_FINANCE_OPERATORS)(
+    "$name 看 reassigned 的 Claim：标题唯一、返修单卡片在，没有取消入口",
+    async ({ login: loginAs }) => {
+      const claimId = await seedRefused();
+      await seedRepair(claimId);
+      const route = await loadRoute();
+      const cookie = await loginAs();
+
+      const page = await route.loader(loaderArgs(claimId, cookie));
+      expect(page).toMatchObject({
+        claimId,
+        isFinance: false,
+        canAssign: false,
+        canCancel: true,
+        statusLabel: "Reassigned",
+        repair: { workerName: "Worker 1", statusLabel: "Assigned" },
+      });
+      const html = renderPage(page);
+
+      expect(h1s(html)).toEqual(["Warranty claim"]);
+      expect(h2s(html)).toEqual(["Claim", "Reassigned repair"]);
+      expect(html).not.toContain("<form");
+      expect(html).not.toContain("<dialog");
+      expect(buttons(html)).toEqual([]);
+    },
+  );
+
+  it("finance：refused 的 Claim 有另派表单，reassigned 的 Claim 有取消入口", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const refusedPage = await route.loader(loaderArgs(claimId, cookie));
+    expect(refusedPage).toMatchObject({ isFinance: true, canAssign: true, canCancel: false });
+    const refusedHtml = renderPage(refusedPage);
+    expect(h1s(refusedHtml)).toEqual(["Warranty claim"]);
+    expect(inputNames(refusedHtml)).toEqual(["intent", "workerId", "fee"]);
+
+    await seedRepair(claimId);
+    const reassignedPage = await route.loader(loaderArgs(claimId, cookie));
+    expect(reassignedPage).toMatchObject({ isFinance: true, canAssign: false, canCancel: true });
+    const reassignedHtml = renderPage(reassignedPage);
+    expect(h1s(reassignedHtml)).toEqual(["Warranty claim"]);
+    expect(buttons(reassignedHtml)).toEqual(["Cancel reassignment", "Cancel", "Cancel reassignment"]);
+  });
+});
+
+describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务出现", () => {
+  it("普通 Operator 看 refused 的 Claim：标题唯一，没有另派表单", () => {
+    const html = renderDetail({ isFinance: false, canAssign: true });
+
+    // 先断言标题存在且唯一，否定断言才有定位。
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    expect(h2s(html)).toEqual(["Claim"]);
+    expect(html).not.toContain("<form");
+    expect(inputNames(html)).toEqual([]);
+    expect(buttons(html)).toEqual([]);
+  });
+
+  it("普通 Operator 看 reassigned 的 Claim：标题唯一、返修单卡片在，没有取消入口", () => {
+    const html = renderDetail({
+      isFinance: false,
+      canAssign: false,
+      canCancel: true,
+      statusLabel: "Reassigned",
+      repair: ASSIGNED_REPAIR,
+    });
+
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    expect(h2s(html)).toEqual(["Claim", "Reassigned repair"]);
+    expect(buttons(html)).toEqual([]);
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("<dialog");
+  });
+
+  it("财务看 refused 的 Claim：另派表单（Worker id、返修费、提交按钮）", () => {
+    const html = renderDetail({ isFinance: true, canAssign: true });
+
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    expect(h2s(html)).toEqual(["Claim", "Reassign repair"]);
+    expect(html.match(/<form/g)).toHaveLength(1);
+    expect(inputNames(html)).toEqual(["intent", "workerId", "fee"]);
+    expect(html).toContain('name="intent" value="assign"');
+    expect(buttons(html)).toEqual(["Reassign"]);
+    // 控件都挂在可见的 label 上。
+    expect(html).toContain(">Worker id</label>");
+    expect(html).toContain(">Repair fee (NZD)</label>");
+  });
+
+  it("财务看 reassigned 的 Claim：返修单卡片底部有取消入口，没有另派表单", () => {
+    const html = renderDetail({
+      isFinance: true,
+      canAssign: false,
+      canCancel: true,
+      statusLabel: "Reassigned",
+      repair: ASSIGNED_REPAIR,
+    });
+
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    expect(h2s(html)).toEqual(["Claim", "Reassigned repair"]);
+    expect(html).not.toContain("<form");
+    expect(inputNames(html)).toEqual([]);
+    // 入口按钮 + 弹窗里的确认按钮。
+    expect(buttons(html)).toEqual(["Cancel reassignment", "Cancel", "Cancel reassignment"]);
+    // 弹窗写明工单、Worker 与返修费（关着的 <dialog> 也在标记里）。
+    const dialog = html.match(/<dialog[^>]*>([\s\S]*?)<\/dialog>/)?.[1] ?? "";
+    expect(text(dialog)).toContain("Garden tidy-up");
+    expect(text(dialog)).toContain("Worker 1");
+    expect(text(dialog)).toContain("NZ$80.00");
+  });
+
+  it("返修单已提交：财务也没有取消入口", () => {
+    const html = renderDetail({
+      isFinance: true,
+      canAssign: false,
+      canCancel: false,
+      statusLabel: "Reassigned",
+      repair: { ...ASSIGNED_REPAIR, statusLabel: "Submitted" },
+    });
+
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    expect(h2s(html)).toEqual(["Claim", "Reassigned repair"]);
+    expect(buttons(html)).toEqual([]);
+  });
+
+  it("字段错误落在对应的控件上：fee 只有返修费标错，workerId 只有 Worker id 标错", () => {
+    const feeWrong = renderDetail({ isFinance: true, canAssign: true }, { error: "fee" });
+    const workerWrong = renderDetail({ isFinance: true, canAssign: true }, { error: "workerId" });
+
+    expect(feeWrong).toContain(
+      "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
+    );
+    expect(feeWrong).not.toContain("This Worker cannot be assigned.");
+    expect(invalidInputNames(feeWrong)).toEqual(["fee"]);
+    // 错误文字挂在返修费控件上（读屏软件经 aria-describedby 念出来），
+    // Worker id 那格只有帮助文字。
+    expect(describedTexts(feeWrong, "fee")).toEqual([
+      "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
+      "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
+    ]);
+    expect(describedTexts(feeWrong, "workerId")).toEqual([
+      "The account id of another Worker, e.g. worker-2. It cannot be the original Worker.",
+    ]);
+
+    expect(workerWrong).toContain("This Worker cannot be assigned.");
+    expect(workerWrong).not.toContain("Enter a repair fee above NZ$0");
+    expect(invalidInputNames(workerWrong)).toEqual(["workerId"]);
+    expect(describedTexts(workerWrong, "workerId")).toEqual([
+      "The account id of another Worker, e.g. worker-2. It cannot be the original Worker.",
+      "This Worker cannot be assigned. Enter the account id of another Worker; it cannot be the original Worker.",
+    ]);
+    expect(describedTexts(workerWrong, "fee")).toEqual([
+      "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
+    ]);
+  });
+
+  it("页面过期（409）：表单消失后冲突提示还在", () => {
+    const html = renderDetail(
+      { isFinance: true, canAssign: false, statusLabel: "Reassigned", repair: ASSIGNED_REPAIR },
+      { error: "conflict" },
+    );
+
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    expect(html).not.toContain("<form");
+    expect(html).toContain("This claim has changed since you opened the page.");
+  });
+
+  it("zh-CN：另派、取消的文案都走字典", () => {
+    const refused = renderDetail({ lang: "zh-CN", isFinance: true, canAssign: true });
+    const reassigned = renderDetail({
+      lang: "zh-CN",
+      isFinance: true,
+      canAssign: false,
+      canCancel: true,
+      repair: ASSIGNED_REPAIR,
+    });
+
+    expect(h2s(refused)).toEqual(["申请", "另派返修"]);
+    expect(buttons(refused)).toEqual(["另派"]);
+    expect(refused).toContain(">工人 id</label>");
+    expect(refused).toContain(">返修费（NZD）</label>");
+    expect(buttons(reassigned)).toEqual(["取消另派", "取消", "取消另派"]);
+  });
+});
