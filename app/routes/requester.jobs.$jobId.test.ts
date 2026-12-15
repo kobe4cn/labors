@@ -34,6 +34,7 @@ import { jobExpiryRule } from "../core/job-expiry";
 import {
   InMemoryWarrantyClaimStore,
   type WarrantyClaim,
+  type WarrantyClaims,
   type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
@@ -6716,8 +6717,9 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
 
 // ---------------------------------------------------------------------------
 // 质保区块 / Warranty Claim（#1542，#1484 拆 1/2）：Requester 在已验收的
-// Job 详情页发起 Claim。只显示当前未结束的那张；完整历史由后续子票补。
-// 失败路径逐条断言 Claim store 里没有新增记录（直读 store，不经过路由）。
+// Job 详情页发起 Claim。失败路径逐条断言 Claim store 里没有新增记录
+// （直读 store，不经过路由）。#1543（拆 2/2）起区块列出这个 Assignment 的
+// 全部 Claim（含已结束的），发起表单仍按「有没有未结束的 Claim」显示。
 // ---------------------------------------------------------------------------
 const ALL_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
   "open",
@@ -6740,16 +6742,43 @@ async function allClaims(): Promise<WarrantyClaim[]> {
   return store.listByStatuses(ALL_CLAIM_STATUSES);
 }
 
+/** loader 下发的质保区块里的一张 Claim（#1543）：id 只给列表项当 React
+ *  key；没有译文时不放 translatedDescriptionText 键。 */
+type LoaderClaim = {
+  id: string;
+  descriptionText: string;
+  translatedDescriptionText?: string;
+  raisedAtText: string;
+  status: WarrantyClaimStatus;
+};
+
+/** loader 下发的质保区块：claims 是这个 Assignment 的全部 Claim，按发起
+ *  时间倒序（#1543）；canRaise = 在质保期内且其中没有未结束的 Claim。 */
 type LoaderWarranty = {
   endsOnText: string;
   canRaise: boolean;
-  claim: {
-    descriptionText: string;
-    translatedDescriptionText?: string;
-    raisedAtText: string;
-    status: WarrantyClaimStatus;
-  } | null;
+  claims: LoaderClaim[];
 };
+
+/** loader 下发的 Claim 列表压成 [说明原文, 状态]（断言顺序和内容用）。 */
+function claimSummary(warranty: LoaderWarranty | null): string[][] {
+  return (warranty?.claims ?? []).map((claim) => [
+    claim.descriptionText,
+    claim.status,
+  ]);
+}
+
+/** 把一张 open 的 Claim 按命令链关掉（#1543 造已结束的 Claim）：原
+ *  Worker（seedWorkerRouteUsers 的 worker-1）接受、提交返修，Requester
+ *  确认 → closed。 */
+async function closeClaim(
+  warrantyClaims: WarrantyClaims,
+  claim: WarrantyClaim,
+): Promise<void> {
+  const accepted = await warrantyClaims.accept("worker-1", claim.id);
+  const submitted = await warrantyClaims.submitRepair("worker-1", accepted.id);
+  await warrantyClaims.confirm("requester-1", submitted.id);
+}
 
 type JobDetailModule = typeof import("./requester.jobs.$jobId");
 
@@ -6873,7 +6902,7 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     // 发起前：在期内、没有未结束 Claim，给表单。
     expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
       canRaise: true,
-      claim: null,
+      claims: [],
     });
 
     const result = await requesterJobDetail.action(
@@ -6897,18 +6926,20 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
     expect(warranty).toMatchObject({
       canRaise: false,
-      claim: { descriptionText: DESCRIPTION, status: "open" },
+      claims: [{ descriptionText: DESCRIPTION, status: "open" }],
     });
-    expect(warranty!.claim!.raisedAtText).not.toBe("");
-    // 只下发格式化好的串和状态：键集合固定，不带 Date、workerId、
-    // requesterId、assignmentId 或整条 Claim。
+    expect(warranty!.claims[0]!.raisedAtText).not.toBe("");
+    // 只下发格式化好的串和状态（#1543 起 id 也下发，只给列表项当 React
+    // key）：键集合固定，不带 Date、workerId、requesterId、assignmentId
+    // 或整条 Claim。
     expect(Object.keys(warranty!).sort()).toEqual([
       "canRaise",
-      "claim",
+      "claims",
       "endsOnText",
     ]);
-    expect(Object.keys(warranty!.claim!).sort()).toEqual([
+    expect(Object.keys(warranty!.claims[0]!).sort()).toEqual([
       "descriptionText",
+      "id",
       "raisedAtText",
       "status",
     ]);
@@ -6927,8 +6958,8 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     expect(en).not.toBeNull();
     expect(zh).not.toBeNull();
     expect(zh!.endsOnText).not.toBe(en!.endsOnText);
-    expect(zh!.claim!.raisedAtText).not.toBe(en!.claim!.raisedAtText);
-    expect(zh!.claim!.descriptionText).toBe(DESCRIPTION);
+    expect(zh!.claims[0]!.raisedAtText).not.toBe(en!.claims[0]!.raisedAtText);
+    expect(zh!.claims[0]!.descriptionText).toBe(DESCRIPTION);
   });
 
   it("界面语言是 zh-CN 时发起：Claim 记的原文语言是 zh-CN", async () => {
@@ -7160,7 +7191,7 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     // loader 的「现在」是生产时钟 new Date()（上面已同步拨动）：仍显示
     // 区块和到期日，但不给表单。
     const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
-    expect(warranty).toMatchObject({ canRaise: false, claim: null });
+    expect(warranty).toMatchObject({ canRaise: false, claims: [] });
     expect(warranty!.endsOnText).not.toBe("");
   });
 
@@ -7218,7 +7249,7 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
       // 区块里显示的就是这张（Member 打开同一页）。
       expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
         canRaise: false,
-        claim: { descriptionText: DESCRIPTION, status: "open" },
+        claims: [{ descriptionText: DESCRIPTION, status: "open" }],
       });
     });
 
@@ -7283,7 +7314,7 @@ describe("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
     )) as unknown as { warranty: LoaderWarranty | null };
     expect(result.warranty).toMatchObject({
       canRaise: false,
-      claim: { descriptionText: "First claim", status: "open" },
+      claims: [{ descriptionText: "First claim", status: "open" }],
     });
     const serialized = JSON.stringify(result.warranty);
     for (const secret of ["worker-1", "requester-1", assignment.id, '"raisedAt"']) {
@@ -7292,8 +7323,153 @@ describe("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
   });
 });
 
+describe("/requester/jobs/:jobId loader：质保区块列出全部 Claim（#1543，#1484 拆 2/2）", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  it("一张已结束 + 一张未结束：按发起时间倒序下发两张和各自状态，canRaise 为 false；别的 Assignment 的 Claim 不出现（验收标准 1）", async () => {
+    const { requesterJobDetail, marketplace, warrantyClaims, commitLogin } =
+      await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    const first = await warrantyClaims.raise("requester-1", assignment.id, {
+      text: "First claim, fixed",
+      lang: "en",
+    });
+    await closeClaim(warrantyClaims, first);
+    // 隔开一天再发起第二张：两张的发起时间不同，顺序断言才分得清
+    // 「按发起时间倒序」和「按写入顺序」。
+    workerRouteState.clock!.advance(DAY_MS);
+    await warrantyClaims.raise("requester-1", assignment.id, {
+      text: "Second claim, still open",
+      lang: "en",
+    });
+    // 别的单的 Claim：同一 Requester 另一张单一张、别的 Requester 一张。
+    const other = await seedAcceptedJob(marketplace);
+    await warrantyClaims.raise("requester-1", other.assignment.id, {
+      text: "Same requester, other job",
+      lang: "en",
+    });
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const foreign = await seedAcceptedJob(marketplace, "requester-2");
+    await warrantyClaims.raise("requester-2", foreign.assignment.id, {
+      text: "Other requester's job",
+      lang: "en",
+    });
+    expect(await allClaims()).toHaveLength(4);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as unknown as { warranty: LoaderWarranty | null };
+    // 区块数据存在且只有这一份；两张新的在前，状态各是各的。
+    expect(result.warranty).not.toBeNull();
+    expect(result.warranty!.canRaise).toBe(false);
+    expect(claimSummary(result.warranty)).toEqual([
+      ["Second claim, still open", "open"],
+      ["First claim, fixed", "closed"],
+    ]);
+    // 发起时间按展示串下发，新的不早于旧的。
+    const [newest, oldest] = result.warranty!.claims;
+    expect(newest!.raisedAtText).not.toBe("");
+    expect(oldest!.raisedAtText).not.toBe("");
+    // 别的 Assignment 的 Claim 不出现；也不下发 workerId、requesterId、
+    // assignmentId 或 Date（键集合由 #1542 的用例钉住）。
+    const serialized = JSON.stringify(result.warranty);
+    for (const secret of [
+      "Same requester, other job",
+      "Other requester's job",
+      "worker-1",
+      "requester-1",
+      "requester-2",
+      assignment.id,
+      other.assignment.id,
+      foreign.assignment.id,
+      '"raisedAt"',
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("只有已结束的 Claim 且仍在质保期：列出这张，发起表单照旧给；再发起后两张都在、新的在前、表单消失", async () => {
+    const { requesterJobDetail, marketplace, warrantyClaims, commitLogin } =
+      await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const first = await warrantyClaims.raise("requester-1", assignment.id, {
+      text: "First claim, fixed",
+      lang: "en",
+    });
+    await closeClaim(warrantyClaims, first);
+
+    // 表单的显示规则不变：只看有没有未结束的 Claim，已结束的不拦。
+    const before = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(before).toMatchObject({ canRaise: true });
+    expect(claimSummary(before)).toEqual([["First claim, fixed", "closed"]]);
+
+    workerRouteState.clock!.advance(DAY_MS);
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "raiseWarrantyClaim", description: "Second claim" },
+        { Cookie: cookie },
+      ),
+    );
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+
+    const after = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(after).toMatchObject({ canRaise: false });
+    expect(claimSummary(after)).toEqual([
+      ["Second claim", "open"],
+      ["First claim, fixed", "closed"],
+    ]);
+  });
+
+  it("顺序按发起时间倒序、同一时刻按 id：和写入顺序无关", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    // 直接往 Claim store 写四张已结束的（写入顺序 X → Y → Z → W）：
+    // 发起时间 X 最早、Y 最新，Z 和 W 同一时刻居中。
+    const base = workerRouteState.clock!.now().getTime();
+    const at = (days: number) => new Date(base + days * DAY_MS);
+    const ended = (text: string, raisedAt: Date) =>
+      workerRouteState.warrantyClaimStore!.insert({
+        assignmentId: assignment.id,
+        jobId: job.id,
+        requesterId: "requester-1",
+        workerId: "worker-1",
+        description: { text, lang: "en" },
+        status: "closed",
+        raisedAt,
+      });
+    const x = await ended("X", at(1));
+    const y = await ended("Y", at(3));
+    const z = await ended("Z", at(2));
+    const w = await ended("W", at(2));
+    // 同一时刻的两张按 id 升序（这里用码点序算期望值，不照抄实现）。
+    const sameMoment = [z, w].sort((left, right) =>
+      left.id < right.id ? -1 : 1,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+    // 写入顺序是 X Y Z W、倒过来是 W Z Y X，都不是期望值。
+    expect(
+      warranty!.claims.map((claim) => [claim.descriptionText, claim.id]),
+    ).toEqual([
+      ["Y", y.id],
+      [sameMoment[0]!.description.text, sameMoment[0]!.id],
+      [sameMoment[1]!.description.text, sameMoment[1]!.id],
+      ["X", x.id],
+    ]);
+  });
+});
+
 describe("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）", () => {
-  it("该 Requester 名下 1 张和多张 Claim 时，loader 对仓库与 Claim store 的调用次数相同（findOpenByAssignment 只 1 次）", async () => {
+  it("该 Requester 名下 1 张和多张 Claim（别的单）时，loader 对仓库与 Claim store 的调用次数相同（listByAssignment 只 1 次）", async () => {
     const repoCounted = countingProxy(workerRouteState.repo!);
     workerRouteState.repo = repoCounted.proxy;
     const storeCounted = countingProxy(
@@ -7320,7 +7496,7 @@ describe("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）
       return {
         repo: { ...repoCounted.calls },
         store: { ...storeCounted.calls },
-        claimText: loaded.warranty.claim?.descriptionText,
+        claimTexts: loaded.warranty.claims.map((claim) => claim.descriptionText),
       };
     };
     const withOne = await countLoader();
@@ -7336,11 +7512,80 @@ describe("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）
     expect(await allClaims()).toHaveLength(6);
     const withSix = await countLoader();
 
-    // 看的还是第一张单：区块里是这一单自己的 Claim。
-    expect(withSix.claimText).toBe("Viewed job's claim");
+    // 看的还是第一张单：区块里只有这一单自己的 Claim。
+    expect(withSix.claimTexts).toEqual(["Viewed job's claim"]);
     expect(storeCounted.calls).toEqual(withOne.store);
     expect(repoCounted.calls).toEqual(withOne.repo);
-    expect(storeCounted.calls).toEqual({ findOpenByAssignment: 1 });
+    expect(storeCounted.calls).toEqual({ listByAssignment: 1 });
+  });
+
+  // #1543 验收标准 3：Claim 数量变多的是「这一单自己的」——1 张（未结束）
+  // 和 4 张（3 张已结束 + 1 张未结束）各跑一次 loader，对仓库与 Claim
+  // store 的调用次数相同（listByAssignment 一次查回，不逐张查）。
+  it("这一单自己的 Claim 从 1 张变 4 张时，loader 对仓库与 Claim store 的调用次数相同（#1543）", async () => {
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const storeCounted = countingProxy(
+      new InMemoryWarrantyClaimStore(repoCounted.proxy),
+    );
+    workerRouteState.warrantyClaimStore = storeCounted.proxy;
+    const { requesterJobDetail, commitLogin, marketplace, warrantyClaims } =
+      await loadRoutes();
+    await seedWorkerRouteUsers(repoCounted.proxy);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const viewed = await seedAcceptedJob(marketplace);
+    let current = await warrantyClaims.raise("requester-1", viewed.assignment.id, {
+      text: "Claim 0",
+      lang: "en",
+    });
+
+    const countLoader = async () => {
+      repoCounted.reset();
+      storeCounted.reset();
+      const loaded = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(viewed.job.id, { Cookie: cookie }),
+      )) as unknown as { warranty: LoaderWarranty };
+      return {
+        repo: { ...repoCounted.calls },
+        store: { ...storeCounted.calls },
+        claims: claimSummary(loaded.warranty),
+      };
+    };
+    const withOne = await countLoader();
+    expect(withOne.claims).toEqual([["Claim 0", "open"]]);
+
+    // 三轮「关掉当前这张 → 再发起一张」：这一单名下变成 3 张 closed +
+    // 1 张 open（直读 store 确认，不经路由）。
+    for (let i = 1; i <= 3; i++) {
+      // 隔开一天，四张的发起时间各不相同（同刻时按 id 排，分不出新旧）。
+      workerRouteState.clock!.advance(24 * 60 * 60 * 1000);
+      await closeClaim(warrantyClaims, current);
+      current = await warrantyClaims.raise("requester-1", viewed.assignment.id, {
+        text: `Claim ${i}`,
+        lang: "en",
+      });
+    }
+    const mine = (await allClaims()).filter(
+      (claim) => claim.assignmentId === viewed.assignment.id,
+    );
+    expect(mine.map((claim) => claim.status)).toEqual([
+      "closed",
+      "closed",
+      "closed",
+      "open",
+    ]);
+    const withFour = await countLoader();
+
+    // 四张都下发，新的在前。
+    expect(withFour.claims).toEqual([
+      ["Claim 3", "open"],
+      ["Claim 2", "closed"],
+      ["Claim 1", "closed"],
+      ["Claim 0", "closed"],
+    ]);
+    expect(storeCounted.calls).toEqual(withOne.store);
+    expect(repoCounted.calls).toEqual(withOne.repo);
+    expect(storeCounted.calls).toEqual({ listByAssignment: 1 });
   });
 });
 

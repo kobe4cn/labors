@@ -59,6 +59,8 @@ import {
 } from "../core/acceptance";
 import {
   MAX_CLAIM_DESCRIPTION_LENGTH,
+  OPEN_WARRANTY_CLAIM_STATUSES,
+  type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import {
   getServerDisputes,
@@ -479,12 +481,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const dispute = disputeView !== null && disputeView.kind !== "none"
     ? disputeView
     : null;
-  // 质保区块（#1542，#1484 拆 1/2）：只对已验收（status === "accepted"）
-  // 且有质保的 Job 下发——以资金类裁决结案的单状态是 disputed，不进质保
-  // 期；到期日取自 Job 发布时的 Category 快照（口径同 Worker 详情页，
-  // #329），无质保为 null（页面不渲染区块）。只显示当前未结束的那张
-  // Claim：findOpenByAssignment 每次请求只查 1 次，不随 Claim 数量增长
-  //（完整历史由后续子票补）。只下发格式化好的串、状态和 canRaise：不带
+  // 质保区块（#1542，#1484 拆 1/2；#1543，拆 2/2 补上完整历史）：只对
+  // 已验收（status === "accepted"）且有质保的 Job 下发——以资金类裁决结
+  // 案的单状态是 disputed，不进质保期；到期日取自 Job 发布时的 Category
+  // 快照（口径同 Worker 详情页，#329），无质保为 null（页面不渲染区块）。
+  // 列出这个 Assignment 的全部 Claim（含已结束的），按发起时间倒序：
+  // listByAssignment 每次请求只查 1 次，不随 Claim 数量增长。发起表单的
+  // 规则不变，仍只看有没有未结束的 Claim（查回来在内存里判断）。只下发
+  // 格式化好的串、状态、id（只给列表项当 React key）和 canRaise：不带
   // Date、workerId、requesterId、assignmentId 或整条 Claim（loader 数据
   // 要过 JSON 序列化）。「现在」用生产时钟 new Date()（同上面 Variation
   // 的过期判断）；提交时是否仍在期内由 action 调 Core 再判一次。
@@ -502,18 +506,36 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       : warrantyEndsAt(acceptedAt, job.category?.warrantyDays);
   // 质保期过了也可能有未结束的 Claim（期内提出、Worker 还在返修），所以
   // 只要进了质保期就查，不按是否在期内短路。
-  const openClaim =
+  const assignmentClaims =
     acceptedAssignment === undefined || warrantyDayKey === null
-      ? undefined
-      : await getServerWarrantyClaimStore().findOpenByAssignment(
+      ? []
+      : await getServerWarrantyClaimStore().listByAssignment(
           acceptedAssignment.id,
         );
-  // 说明是用户内容：原文下发，译文按阅读者语言算（#807），串行 await
-  //（#806 的决定）；只有存在未结束的 Claim 时才翻。
-  const translatedClaimDescription =
-    openClaim === undefined
-      ? undefined
-      : await translateContent(openClaim.description, lang);
+  const openClaim = assignmentClaims.find((claim) =>
+    OPEN_WARRANTY_CLAIM_STATUSES.includes(claim.status),
+  );
+  // 新的在前：store 按写入顺序返回，这里按发起时间倒序（同刻按 id，
+  // 比较写法同 app/requester/job-rows.ts）。说明是用户内容：原文下发，
+  // 译文按阅读者语言算（#807），逐条串行 await（#806 的决定）。
+  const claimViews: WarrantyClaimView[] = [];
+  for (const claim of [...assignmentClaims].sort(
+    (a, b) =>
+      b.raisedAt.getTime() - a.raisedAt.getTime() ||
+      a.id.localeCompare(b.id),
+  )) {
+    const translated = await translateContent(claim.description, lang);
+    claimViews.push({
+      id: claim.id,
+      descriptionText: claim.description.text,
+      // 没有译文时不放键（序列化后与 undefined 同形）。
+      ...(translated === undefined
+        ? {}
+        : { translatedDescriptionText: translated }),
+      raisedAtText: formatDateTime(claim.raisedAt, lang),
+      status: claim.status,
+    });
+  }
   const warranty =
     acceptedAssignment === undefined || warrantyDayKey === null
       ? null
@@ -527,18 +549,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
               job.category?.warrantyDays,
               new Date(),
             ),
-          claim:
-            openClaim === undefined
-              ? null
-              : {
-                  descriptionText: openClaim.description.text,
-                  // 没有译文时不放键（序列化后与 undefined 同形）。
-                  ...(translatedClaimDescription === undefined
-                    ? {}
-                    : { translatedDescriptionText: translatedClaimDescription }),
-                  raisedAtText: formatDateTime(openClaim.raisedAt, lang),
-                  status: openClaim.status,
-                },
+          claims: claimViews,
         };
   return {
     lang,
@@ -676,6 +687,16 @@ function rejectConflictData() {
 
 /** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
  * 结束的 Claim。 */
+/** 质保区块下发的一张 Claim（#1543）：只带格式化好的串、状态和 id
+ *  （id 只给列表项当 React key；没有译文时不放 translatedDescriptionText）。 */
+type WarrantyClaimView = {
+  id: string;
+  descriptionText: string;
+  translatedDescriptionText?: string;
+  raisedAtText: string;
+  status: WarrantyClaimStatus;
+};
+
 type WarrantyClaimConflictReason =
   | "notAccepted"
   | "periodEnded"
@@ -1361,6 +1382,13 @@ export default function RequesterJobDetailPage() {
           `requester.jobDetail.warranty.error.${actionData.fieldErrors.description}`,
         )
       : undefined;
+  // 发起表单和「已结束」提示只跟未结束的 Claim 互斥（#1543）：区块列出
+  // 全部 Claim 之后，已结束的不拦表单。
+  const hasOpenClaim =
+    warranty !== null &&
+    warranty.claims.some((claim) =>
+      OPEN_WARRANTY_CLAIM_STATUSES.includes(claim.status),
+    );
 
   // 409 的冲突文案按 intent 区分（#591、#602、#824、#768）：rate 是评分
   // 专用的（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation、
@@ -2151,11 +2179,13 @@ export default function RequesterJobDetailPage() {
           </p>
         </Card>
       )}
-      {/* 质保区块（#1542，#1484 拆 1/2）：已验收且有质保的 Job 才有
-          （warranty 为 null 时不渲染）。显示到期日；有未结束的 Warranty
-          Claim 时只显示这一张（状态、发起时间、说明——用户内容，译文按
-          阅读者语言，原文可展开），没有未结束的 Claim 时，仍在质保期
-          内给发起表单，期外只显示到期日和「已结束」。说明框是单行
+      {/* 质保区块（#1542，#1484 拆 1/2；#1543，拆 2/2）：已验收且有质保
+          的 Job 才有（warranty 为 null 时不渲染）。显示到期日；列出这个
+          Assignment 的全部 Warranty Claim（含已结束的，新的在前；每条
+          状态、发起时间、说明——用户内容，译文按阅读者语言，原文可
+          展开；列表骨架同 Worker 详情页的返修区块）。没有未结束的
+          Claim 时，仍在质保期内给发起表单，期外只显示到期日和「已
+          结束」。说明框是单行
           Input：Core 拒绝 TAB / 换行，不用 textarea。assignmentId 不从
           表单取（服务端按 jobId 找本单在用的 Assignment）。409 的冲突
           文案在上方冲突区——409 会强制重读 loader，表单可能已换成
@@ -2171,35 +2201,42 @@ export default function RequesterJobDetailPage() {
               {warranty.endsOnText}
             </span>
           </p>
-          {warranty.claim !== null && (
-            <div className="mt-3 flex flex-col gap-3">
-              <div className="flex flex-col gap-0.5 text-sm">
-                <span className="text-muted-foreground">
-                  {t(lang, "requester.jobDetail.warranty.statusLabel")}
-                </span>
-                <span className="font-medium text-foreground">
-                  {warrantyClaimStatusText(lang, warranty.claim.status)}
-                </span>
-              </div>
-              <p className="text-sm text-foreground">
-                {t(lang, "requester.jobDetail.warranty.raisedAtPrefix")}
-                {warranty.claim.raisedAtText}
-              </p>
-              <div>
-                <h3 className="text-sm font-medium">
-                  {t(lang, "requester.jobDetail.warranty.claimDescriptionTitle")}
-                </h3>
-                <div className="mt-1 text-sm text-foreground">
-                  <TranslatedText
-                    lang={lang}
-                    original={warranty.claim.descriptionText}
-                    translated={warranty.claim.translatedDescriptionText}
-                  />
-                </div>
-              </div>
-            </div>
+          {warranty.claims.length > 0 && (
+            <ul className="mt-3 flex flex-col gap-4">
+              {warranty.claims.map((claim) => (
+                <li
+                  key={claim.id}
+                  className="flex flex-col gap-2 border-t border-border pt-4 first:border-t-0 first:pt-0"
+                >
+                  <div className="flex flex-col gap-0.5 text-sm">
+                    <span className="text-muted-foreground">
+                      {t(lang, "requester.jobDetail.warranty.statusLabel")}
+                    </span>
+                    <span className="font-medium text-foreground">
+                      {warrantyClaimStatusText(lang, claim.status)}
+                    </span>
+                  </div>
+                  <p className="text-sm text-foreground">
+                    {t(lang, "requester.jobDetail.warranty.raisedAtPrefix")}
+                    {claim.raisedAtText}
+                  </p>
+                  <div>
+                    <h3 className="text-sm font-medium">
+                      {t(lang, "requester.jobDetail.warranty.claimDescriptionTitle")}
+                    </h3>
+                    <div className="mt-1 text-sm text-foreground">
+                      <TranslatedText
+                        lang={lang}
+                        original={claim.descriptionText}
+                        translated={claim.translatedDescriptionText}
+                      />
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
           )}
-          {warranty.claim === null && warranty.canRaise && (
+          {!hasOpenClaim && warranty.canRaise && (
             <Form method="post" className="mt-3 flex flex-col gap-4">
               <input type="hidden" name="intent" value="raiseWarrantyClaim" />
               <p className="text-sm text-muted-foreground">
@@ -2223,7 +2260,7 @@ export default function RequesterJobDetailPage() {
               </Button>
             </Form>
           )}
-          {warranty.claim === null && !warranty.canRaise && (
+          {!hasOpenClaim && !warranty.canRaise && (
             <p className="mt-3 text-sm text-muted-foreground">
               {t(lang, "requester.jobDetail.warranty.ended")}
             </p>

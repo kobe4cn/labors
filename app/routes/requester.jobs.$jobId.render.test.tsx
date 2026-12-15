@@ -98,16 +98,18 @@ const DETAIL_BASE = {
 };
 
 /** #1542 loader 下发的质保区块：endsOnText 是已格式化的到期日；canRaise
- * = 在质保期内且没有未结束的 Claim；claim 是当前那张未结束的 Claim。 */
+ * = 在质保期内且没有未结束的 Claim；claims 是这个 Assignment 的全部
+ *  Claim，按发起时间倒序（#1543）。 */
 type WarrantyView = {
   endsOnText: string;
   canRaise: boolean;
-  claim: null | {
+  claims: {
+    id: string;
     descriptionText: string;
     translatedDescriptionText?: string;
     raisedAtText: string;
     status: WarrantyClaimStatus;
-  };
+  }[];
 };
 
 /** #824 loader 下发的裁决状态（app/requester/dispute-status.ts 的视图；
@@ -2429,14 +2431,21 @@ const WARRANTY_ENDS_ON = "9 Feb 2027";
 const WARRANTY_IN_PERIOD: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
   canRaise: true,
-  claim: null,
+  claims: [],
 };
 const RAISED_AT = "10 Jan 2027, 8:00 am";
 const CLAIM_TEXT = "Tap in the kitchen is still dripping";
 const RAISED_CLAIM: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
   canRaise: false,
-  claim: { descriptionText: CLAIM_TEXT, raisedAtText: RAISED_AT, status: "open" },
+  claims: [
+    {
+      id: "claim-1",
+      descriptionText: CLAIM_TEXT,
+      raisedAtText: RAISED_AT,
+      status: "open",
+    },
+  ],
 };
 
 describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
@@ -2493,7 +2502,9 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
         ...DETAIL,
         warranty: {
           ...RAISED_CLAIM,
-          claim: { ...RAISED_CLAIM.claim!, status: status as WarrantyClaimStatus },
+          claims: [
+            { ...RAISED_CLAIM.claims[0]!, status: status as WarrantyClaimStatus },
+          ],
         },
       });
       const cards = warrantyCards(html, "Warranty");
@@ -2509,7 +2520,12 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
         ...DETAIL,
         warranty: {
           ...RAISED_CLAIM,
-          claim: { ...RAISED_CLAIM.claim!, translatedDescriptionText: "厨房水龙头还在滴水" },
+          claims: [
+            {
+              ...RAISED_CLAIM.claims[0]!,
+              translatedDescriptionText: "厨房水龙头还在滴水",
+            },
+          ],
         },
       },
       "zh-CN",
