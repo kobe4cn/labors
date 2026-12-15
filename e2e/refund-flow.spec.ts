@@ -10,7 +10,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 import { netForJob } from "../app/core/job-refund";
 import type { LedgerEntry } from "../app/core/ledger";
-import { advanceRefunds, repo } from "./support/db";
+import { advanceRefunds, pool, repo } from "./support/db";
 import { publishE2eJob } from "./support/flow";
 import { stubRefundRequests } from "./support/external-api-stub";
 import { login } from "./support/login";
@@ -84,9 +84,7 @@ function refundEntryOf(
   return entry;
 }
 
-// 上次会话（2026-12-15）写完用例后上下文用尽，交接时先标 fixme：桩的退款
-// 路由还没在 e2e/run.ts 注册（routeStripeRefunds），注册并跑绿后改回 test。
-test.fixme("取消后退款：详情页取消 → 推进一次 → Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee 两笔退款，详情页显示已退款；再推进不重复退款（#1573）", async ({
+test("取消后退款：详情页取消 → 推进一次 → Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee 两笔退款，详情页显示已退款；再推进不重复退款（#1573）", async ({
   page,
 }) => {
   const job = await publishE2eJob(
@@ -212,6 +210,16 @@ test.fixme("取消后退款：详情页取消 → 推进一次 → Stripe 桩按
   expect(
     records.every((record) => /^re_e2e_\d+$/.test(record.reference)),
   ).toBe(true);
+  // 两条分录第二轮不再派发：钱没有退第二次（上面桩上的请求数没变），
+  // 也没有被当成「超出可退余额」去写差额记录——gateway_refund_shortfalls
+  // 是等人工处理的终态，这里多出一行就是误告警。只看请求数的话，去掉
+  // 规则里按分录 id 的去重也发现不了（可退余额为 0 时规则不调网关）。
+  // 这张表没有读接口，照别的用例用 SQL 直查。
+  const shortfalls = await pool.query(
+    "select ledger_entry_id from gateway_refund_shortfalls where job_id = $1",
+    [job.id],
+  );
+  expect(shortfalls.rows).toEqual([]);
 
   // 账本这张单抵平：SECURED 与 FEE 两个账户上该 Job 的净额都是 0。
   expect(netForJob(job.id, await repo.listLedgerEntries())).toEqual({

@@ -72,9 +72,7 @@ export interface StubRefundRequest {
  */
 export async function stubRefundRequests(): Promise<StubRefundRequest[]> {
   const payload = await readControlRoute("/__stub/request-bodies");
-  if (
-    !Array.isArray(payload) ||
-    !payload.every(isRequestRecord)) {
+  if (!Array.isArray(payload) || !payload.every(isRequestRecord)) {
     throw new Error(
       "外部服务桩的请求记录不是 { method, pathname, body } 数组",
     );

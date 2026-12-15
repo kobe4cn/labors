@@ -88,10 +88,6 @@ export function addressFinderEnv(stub: ExternalApiStub): {
 }
 
 /**
- * 起桩：监听 127.0.0.1 的随机端口（不对外网暴露）。close() 由调用方在
- * 清理路径上负责调——包括失败和被信号中断的路径，否则 runner 退不干净。
- */
-/**
  * 让桩应答 Stripe 的退款接口（#1573）：之后 POST /v1/refunds 回一笔 Stripe
  * 形状的成功退款——amount、payment_intent 取自请求体，id 是每个桩自增的
  * re_e2e_<n>。只给测试进程里的 Stripe 网关用（createStripeGateway 的
@@ -115,6 +111,10 @@ export function routeStripeRefunds(stub: ExternalApiStub): void {
   });
 }
 
+/**
+ * 起桩：监听 127.0.0.1 的随机端口（不对外网暴露）。close() 由调用方在
+ * 清理路径上负责调——包括失败和被信号中断的路径，否则 runner 退不干净。
+ */
 export function startExternalApiStub(): Promise<ExternalApiStub> {
   // 记录只有这一份：requests 和控制路由 GET /__stub/requests 是它的
   // pathname 投影，GET /__stub/request-bodies 给出整条。
