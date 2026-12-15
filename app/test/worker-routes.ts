@@ -439,6 +439,97 @@ export async function seedClaimedAssignment(
   return claimed;
 }
 
+/** seedReassignedRepair 默认的 Claim 说明（返修单页的文案用例按它断言）。 */
+export const REASSIGNED_REPAIR_DESCRIPTION =
+  "Tap is leaking again after the repair.";
+
+/**
+ * 财务 operator-1 另派给某个 Worker 的返修单（#1593 的返修单页、#1594 的
+ * 列表返修分组共用）：插一张 refused 的 Claim（原 Worker 是 worker-1，
+ * assignmentId 只是夹具占位，不对应真实的 Assignment），再经 store 的
+ * assignRepair 派给被另派的 Worker，返修单状态 assigned。走 store 而不是
+ * WarrantyClaims.assignRepair 命令：命令要真实的 Assignment 与额度，这里
+ * 只需要一张 assigned 的返修单。要先挂好 workerRouteState.warrantyClaimStore
+ *（路由里的 getServerWarrantyClaimStore() 拿到的就是同一个内存 store）；
+ * 登录态在调用之后才签（造数先于被测的 loader）。同一用例里造多张时用
+ * title 区分 Job。
+ */
+export async function seedReassignedRepair(
+  options: {
+    /** Claim 说明（返修单页显示的「需要返修的问题」），默认英文的一段。 */
+    description?: { text: string; lang: "en" | "zh-CN" };
+    /** Job 标题，默认 "Fix kitchen tap"。 */
+    title?: string;
+    /** 返修费（cents），默认 NZ$50。 */
+    fee?: number;
+    /** 被另派的 Worker，默认 worker-2。 */
+    workerId?: string;
+  } = {},
+): Promise<{ job: Job; claimId: string; repairId: string }> {
+  const repo = workerRouteState.repo!;
+  const store = workerRouteState.warrantyClaimStore;
+  if (store === undefined) {
+    throw new Error(
+      "seedReassignedRepair：先给 workerRouteState.warrantyClaimStore 挂一个 InMemoryWarrantyClaimStore",
+    );
+  }
+  await seedWorkerRouteUsers(repo);
+  const job = await seedOpenJob(repo, undefined, {
+    content: {
+      title: options.title ?? "Fix kitchen tap",
+      text: "The kitchen tap drips.",
+      lang: "en",
+    },
+  });
+  const claim = await store.insert({
+    assignmentId: "a-1",
+    jobId: job.id,
+    requesterId: "requester-1",
+    workerId: "worker-1",
+    description: options.description ?? {
+      text: REASSIGNED_REPAIR_DESCRIPTION,
+      lang: "en",
+    },
+    status: "refused",
+    raisedAt: new Date("2027-01-09T01:00:00.000Z"),
+    respondedAt: new Date("2027-01-09T02:00:00.000Z"),
+  });
+  await store.assignRepair(
+    claim.id,
+    ["refused"],
+    { status: "reassigned" },
+    {
+      claimId: claim.id,
+      jobId: job.id,
+      workerId: options.workerId ?? "worker-2",
+      fee: options.fee ?? 5000,
+      status: "assigned",
+      assignedBy: "operator-1",
+      assignedAt: new Date("2027-01-09T06:00:00.000Z"),
+    },
+    // 额度上限给足：同一个 Job 上会连派几张返修单（上限算法在 core 测）。
+    { jobId: job.id, limit: 1_000_000 },
+  );
+  return {
+    job,
+    claimId: claim.id,
+    repairId: (await store.getRepairByClaim(claim.id))!.id,
+  };
+}
+
+/**
+ * 与返修单无关的第三个 Worker（#1593 的门禁用例、#1594 的「别人的列表
+ * 里没有」用例）：worker-3。seedWorkerRouteUsers 的种子里没有它。不幂等
+ *（createUser 会撞手机号唯一约束），一个用例只调一次。
+ */
+export async function seedOtherWorker(): Promise<void> {
+  await workerRouteState.repo!.createUser({
+    id: "worker-3",
+    phone: "+64210000009",
+    role: "worker",
+  });
+}
+
 /** loader / action 抛出的重定向与 403 / 404 捕下来，返回抛出的值。 */
 export async function catchThrown(fn: () => Promise<unknown>): Promise<unknown> {
   let caught: unknown;

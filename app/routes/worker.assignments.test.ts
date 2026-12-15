@@ -10,6 +10,9 @@
 // 翻译失败都不带、显示原标题），中间字段 titleLang 不下发。
 // #1570：有 open 状态 Warranty Claim 的行加 hasOpenWarrantyClaim: true
 //（其余行不写这个键），Claim 只按 Worker 一次查回、次数不随单数增长。
+// #1594：另下发 repairs——指派给本人、还在进行中（assigned / submitted）
+// 的返修单，行只有 claimId / title / fee / status（不带地址和 Claim
+// 说明）；只列本人的、已结束的不列，返修单也只按 Worker 查一次。
 // mock 夹具见 app/test/worker-routes.ts，
 // 状态推进走 marketplace 命令（grab → checkIn → evidence → accept）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +26,8 @@ import {
   resetWorkerRouteState,
   saveWorkerBankAccountFixture,
   seedOpenJob,
+  seedOtherWorker,
+  seedReassignedRepair,
   seedWorkerRouteUsers,
   snapshotOfPreset,
   workerRouteRepositoryModule,
@@ -335,7 +340,7 @@ describe("/worker/assignments loader：未结 Recovery 余额（#334）", () => 
     }
   });
 
-  it("loader 返回的 key 只多 recoveryOutstanding 一个数字字段，不下发账本条目或余额表", async () => {
+  it("loader 返回的 key 就是这六个：recoveryOutstanding 只是一个数字字段，不下发账本条目或余额表", async () => {
     const { loader, commitLogin } = await loadAssignments();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await oweRecovery("worker-1", 8_000);
@@ -352,6 +357,8 @@ describe("/worker/assignments loader：未结 Recovery 余额（#334）", () => 
       "inProgress",
       "lang",
       "recoveryOutstanding",
+      // #1594：返修分组（没有进行中的返修单时是空数组）。
+      "repairs",
     ]);
     expect(typeof result.recoveryOutstanding).toBe("number");
   });
@@ -584,7 +591,7 @@ describe("/worker/assignments loader：质保待处理标记（#1570）", () => 
     }
   });
 
-  it("Claim 查询次数不随 Assignment 数量增长：1 张和 6 张已验收单（各带一张 Claim）时 store 调用相同，都是 { listByWorker: 1 }", async () => {
+  it("Claim 查询次数不随 Assignment 数量增长：1 张和 6 张已验收单（各带一张 Claim）时 store 调用相同，都是 { listByWorker: 1, listRepairsByWorker: 1 }（#1594 起列表页另查一次本人的返修单）", async () => {
     const storeCounted = countingProxy(
       new InMemoryWarrantyClaimStore(workerRouteState.repo!),
     );
@@ -626,7 +633,250 @@ describe("/worker/assignments loader：质保待处理标记（#1570）", () => 
     const withSix = await countLoader();
 
     expect(withSix.flagged).toBe(6);
-    expect(withOne.calls).toEqual({ listByWorker: 1 });
-    expect(withSix.calls).toEqual({ listByWorker: 1 });
+    expect(withOne.calls).toEqual({ listByWorker: 1, listRepairsByWorker: 1 });
+    expect(withSix.calls).toEqual({ listByWorker: 1, listRepairsByWorker: 1 });
+  });
+});
+
+/** 返修分组用例的造数入口：先挂好 store，夹具与路由里的
+ * getServerWarrantyClaimStore() 拿到的才是同一个。 */
+function claimStoreForRepairs(): InMemoryWarrantyClaimStore {
+  return (workerRouteState.warrantyClaimStore ??=
+    new InMemoryWarrantyClaimStore(workerRouteState.repo!));
+}
+
+type RepairRow = Record<string, unknown>;
+
+/** 以某个 Worker 打开列表页，只取返修分组的行。 */
+async function loadRepairsAs(
+  loader: Awaited<ReturnType<typeof loadAssignments>>["loader"],
+  commitLogin: Awaited<ReturnType<typeof loadAssignments>>["commitLogin"],
+  userId: string,
+): Promise<RepairRow[]> {
+  const cookie = await commitLogin(new Request("http://x/"), userId);
+  const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+    repairs: RepairRow[];
+  };
+  return result.repairs;
+}
+
+const ENDED_AT = new Date("2027-01-10T07:00:00.000Z");
+
+/** 让一张 assigned 的返修单离开进行中状态的三条路（#1594 验收标准 1：
+ * 已取消、已超时、已完成）。完成要先提交再由发单方确认（store 的
+ * completeRepair：返修单 submitted → completed、Claim closed）。 */
+const ENDED_REPAIRS: ReadonlyArray<
+  readonly [string, (claimId: string, repairId: string) => Promise<unknown>]
+> = [
+  [
+    "cancelled",
+    (_claimId, repairId) =>
+      claimStoreForRepairs().releaseRepair(
+        repairId,
+        "cancelled",
+        ENDED_AT,
+        "operator-1",
+      ),
+  ],
+  [
+    "timedOut",
+    (_claimId, repairId) =>
+      claimStoreForRepairs().releaseRepair(repairId, "timedOut", ENDED_AT),
+  ],
+  [
+    "completed",
+    async (claimId, repairId) => {
+      await claimStoreForRepairs().submitRepair(repairId, ENDED_AT);
+      await claimStoreForRepairs().completeRepair(
+        claimId,
+        { status: "closed", closedAt: ENDED_AT },
+        // 账本条目给空：这里只关心状态流转（记账在 core 测）。
+        [],
+      );
+    },
+  ],
+];
+
+describe("/worker/assignments loader：返修分组（#1594）", () => {
+  it("assigned：被另派的 worker-2 拿到恰好一条，行只有 claimId / title / fee / status，不带地址和 Claim 说明（验收标准 1）", async () => {
+    claimStoreForRepairs();
+    const { loader, commitLogin } = await loadAssignments();
+    const { claimId } = await seedReassignedRepair({
+      title: "Fix kitchen tap",
+      fee: 5000,
+    });
+
+    const repairs = await loadRepairsAs(loader, commitLogin, "worker-2");
+
+    expect(repairs).toEqual([
+      { claimId, title: "Fix kitchen tap", fee: 5000, status: "assigned" },
+    ]);
+    expect(Object.keys(repairs[0]!).sort()).toEqual([
+      "claimId",
+      "fee",
+      "status",
+      "title",
+    ]);
+    // 不下发的两样（先确认上面恰好一条且 claimId 对得上，再断言不出现）：
+    // Job 的地址（夹具是 12 Main Street）和 Claim 说明。
+    expect(JSON.stringify(repairs)).not.toContain("Main Street");
+    expect(JSON.stringify(repairs)).not.toContain(
+      "Tap is leaking again after the repair.",
+    );
+  });
+
+  it("submitted：worker-2 提交后同一条状态变 submitted，其余字段不变（验收标准 1）", async () => {
+    claimStoreForRepairs();
+    const { loader, commitLogin } = await loadAssignments();
+    const { claimId, repairId } = await seedReassignedRepair();
+    const before = await loadRepairsAs(loader, commitLogin, "worker-2");
+    expect(before).toEqual([
+      { claimId, title: "Fix kitchen tap", fee: 5000, status: "assigned" },
+    ]);
+
+    await claimStoreForRepairs().submitRepair(repairId, ENDED_AT);
+    const repairs = await loadRepairsAs(loader, commitLogin, "worker-2");
+
+    expect(repairs).toEqual([
+      { claimId, title: "Fix kitchen tap", fee: 5000, status: "submitted" },
+    ]);
+  });
+
+  it("原 Worker（worker-1）和无关的 worker-3 拿到的都是空数组；对照：worker-2 恰好一条（验收标准 1）", async () => {
+    claimStoreForRepairs();
+    const { loader, commitLogin } = await loadAssignments();
+    await seedReassignedRepair();
+    await seedOtherWorker();
+
+    const mine = await loadRepairsAs(loader, commitLogin, "worker-2");
+    const originalWorker = await loadRepairsAs(loader, commitLogin, "worker-1");
+    const unrelated = await loadRepairsAs(loader, commitLogin, "worker-3");
+
+    expect(mine).toHaveLength(1);
+    expect(originalWorker).toEqual([]);
+    expect(unrelated).toEqual([]);
+  });
+
+  it.each(ENDED_REPAIRS)(
+    "返修单已%s：worker-2 的返修分组为空（之前恰好一条）",
+    async (_label, end) => {
+      claimStoreForRepairs();
+      const { loader, commitLogin } = await loadAssignments();
+      const { claimId, repairId } = await seedReassignedRepair();
+      const before = await loadRepairsAs(loader, commitLogin, "worker-2");
+      expect(before.map((row) => row.claimId)).toEqual([claimId]);
+
+      await end(claimId, repairId);
+      const repairs = await loadRepairsAs(loader, commitLogin, "worker-2");
+
+      expect(repairs).toEqual([]);
+    },
+  );
+
+  it("没有返修单时 repairs 是空数组（分组标题不显示由渲染用例断言）", async () => {
+    const { loader, commitLogin } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+
+    expect(await loadRepairsAs(loader, commitLogin, "worker-1")).toEqual([]);
+    expect(await loadRepairsAs(loader, commitLogin, "worker-2")).toEqual([]);
+  });
+
+  it("多张返修单：最新派的在前，各带自己 Job 的标题和返修费；进行中的夹在已结束的中间也只留进行中的", async () => {
+    claimStoreForRepairs();
+    const { loader, commitLogin } = await loadAssignments();
+    const first = await seedReassignedRepair({ title: "First repair", fee: 3000 });
+    const second = await seedReassignedRepair({
+      title: "Second repair",
+      fee: 4000,
+    });
+    await claimStoreForRepairs().releaseRepair(
+      second.repairId,
+      "cancelled",
+      ENDED_AT,
+      "operator-1",
+    );
+    const third = await seedReassignedRepair({ title: "Third repair", fee: 6000 });
+
+    const repairs = await loadRepairsAs(loader, commitLogin, "worker-2");
+
+    expect(repairs).toEqual([
+      { claimId: third.claimId, title: "Third repair", fee: 6000, status: "assigned" },
+      { claimId: first.claimId, title: "First repair", fee: 3000, status: "assigned" },
+    ]);
+  });
+
+  it("返修单的 Job 已不存在：这一条跳过，不 500，其余照常", async () => {
+    const store = claimStoreForRepairs();
+    // 夹具的 assignRepair 不校验 Job 存在：直接造一张指向不存在 Job 的返修单。
+    const orphanClaim = await store.insert({
+      assignmentId: "a-orphan",
+      jobId: "job-missing",
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Orphan repair", lang: "en" },
+      status: "refused",
+      raisedAt: new Date("2027-01-09T01:00:00.000Z"),
+      respondedAt: new Date("2027-01-09T02:00:00.000Z"),
+    });
+    await store.assignRepair(
+      orphanClaim.id,
+      ["refused"],
+      { status: "reassigned" },
+      {
+        claimId: orphanClaim.id,
+        jobId: "job-missing",
+        workerId: "worker-2",
+        fee: 5000,
+        status: "assigned",
+        assignedBy: "operator-1",
+        assignedAt: new Date("2027-01-09T06:00:00.000Z"),
+      },
+      { jobId: "job-missing", limit: 1_000_000 },
+    );
+    const { loader, commitLogin } = await loadAssignments();
+    const kept = await seedReassignedRepair({ title: "Kept repair" });
+
+    const repairs = await loadRepairsAs(loader, commitLogin, "worker-2");
+
+    // 先确认 store 里确实有两张（漏掉过滤时空数组会让下面的断言空过）。
+    expect(await store.listRepairsByWorker("worker-2")).toHaveLength(2);
+    expect(repairs).toEqual([
+      { claimId: kept.claimId, title: "Kept repair", fee: 5000, status: "assigned" },
+    ]);
+  });
+
+  it("查库次数不随返修单数量增长：1 张和 3 张时 store 调用相同，都是 { listByWorker: 1, listRepairsByWorker: 1 }，且不逐条查 Job（验收标准 2）", async () => {
+    const storeCounted = countingProxy(
+      new InMemoryWarrantyClaimStore(workerRouteState.repo!),
+    );
+    workerRouteState.warrantyClaimStore = storeCounted.proxy;
+    // 标题从同一次 Promise.all 取回的 jobs 里拿：循环里不调 getJob。
+    const getJob = vi.spyOn(workerRouteState.repo!, "getJob");
+    const { loader, commitLogin } = await loadAssignments();
+    const first = await seedReassignedRepair({ title: "Repair one" });
+
+    // 造数的调用不计入：每次跑 loader 之前清零，跑完断言整份调用表。
+    const countLoader = async () => {
+      storeCounted.reset();
+      getJob.mockClear();
+      const repairs = await loadRepairsAs(loader, commitLogin, "worker-2");
+      return {
+        calls: { ...storeCounted.calls },
+        claimIds: repairs.map((row) => row.claimId),
+        getJobCalls: getJob.mock.calls.length,
+      };
+    };
+    const withOne = await countLoader();
+
+    await seedReassignedRepair({ title: "Repair two" });
+    await seedReassignedRepair({ title: "Repair three" });
+    const withThree = await countLoader();
+
+    expect(withOne.claimIds).toEqual([first.claimId]);
+    expect(withThree.claimIds).toHaveLength(3);
+    expect(withOne.calls).toEqual({ listByWorker: 1, listRepairsByWorker: 1 });
+    expect(withThree.calls).toEqual({ listByWorker: 1, listRepairsByWorker: 1 });
+    expect(withOne.getJobCalls).toBe(0);
+    expect(withThree.getJobCalls).toBe(0);
   });
 });

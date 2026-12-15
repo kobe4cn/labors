@@ -11,6 +11,9 @@
 // renderToStaticMarkup 查串），布局与页面两层一起挂进 stub。
 // #1570：行带 hasOpenWarrantyClaim 时卡片出「质保待处理」徽章（en / zh-CN
 // 各测），不带的行不出。
+// #1594：loader 下发进行中的返修单（repairs）时页面最前出「返修」分组
+//（小节标题恰好一个、每张卡整卡链到返修单页）；repairs 为空时整块
+//（含标题）不渲染。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
@@ -18,6 +21,7 @@ import { describe, expect, it } from "vitest";
 import WorkerLayout from "./worker";
 import WorkerAssignmentsPage from "./worker.assignments";
 import type { Lang } from "../i18n";
+import { headingTagsByName } from "../test/markup";
 
 // 与 worker.assignments.tsx loader 下发的行结构一致（titleLang 不下发，
 // 有译文时多一个 translatedTitle，#808；isDelivery 可选——旧夹具不带，
@@ -32,12 +36,27 @@ type Row = {
   hasOpenWarrantyClaim?: boolean;
 };
 
+// #1594：与 loader 下发的返修行一致（claimId / title / fee / status；loader
+// 已筛过，status 只会是 assigned / submitted）。fee 是 cents。
+type RepairRow = {
+  claimId: string;
+  title: string;
+  fee: number;
+  status: "assigned" | "submitted";
+};
+
 const IN_PROGRESS: Row[] = [
   { id: "a-1", title: "Garden tidy-up", status: "grabbed" },
 ];
 const COMPLETED: Row[] = [
   { id: "a-2", title: "House cleaning", status: "accepted" },
 ];
+const ASSIGNED_REPAIR: RepairRow = {
+  claimId: "c-1",
+  title: "Fix kitchen tap",
+  fee: 5000,
+  status: "assigned",
+};
 
 function renderAssignments(
   inProgress: Row[],
@@ -45,6 +64,7 @@ function renderAssignments(
   lang: Lang = "en",
   recoveryOutstanding = 0,
   abandoned = false,
+  repairs: RepairRow[] = [],
 ): string {
   const Stub = createRoutesStub([
     {
@@ -72,11 +92,24 @@ function renderAssignments(
             completed,
             abandoned,
             recoveryOutstanding,
+            repairs,
           },
         },
       }}
     />,
   );
+}
+
+/** 否定断言之前先确认页面确实渲染了：页标题与两个固定分组的小节标题各
+ *  恰好一个（h1 / h2 按元素断言，不在整段 HTML 里搜字，#1101）。 */
+function expectFixedHeadings(html: string, lang: Lang = "en"): void {
+  const [pageTitle, inProgress, completed] =
+    lang === "en"
+      ? (["My assignments", "In progress", "Completed"] as const)
+      : (["我的工单", "进行中", "已完成"] as const);
+  expect(headingTagsByName(html, 1, pageTitle)).toHaveLength(1);
+  expect(headingTagsByName(html, 2, inProgress)).toHaveLength(1);
+  expect(headingTagsByName(html, 2, completed)).toHaveLength(1);
 }
 
 describe("/worker/assignments 渲染（en）", () => {
