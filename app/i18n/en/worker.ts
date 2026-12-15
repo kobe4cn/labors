@@ -107,6 +107,34 @@ export default {
   "worker.assignment.error.intent": "Unknown form submission.",
   // Acceptance 之后显示质保到期日（#329）
   "worker.assignment.warrantyEndsAt": "Warranty ends",
+  // 返修区块（#1569，#1486 拆 2/3）：已验收的 Assignment 列出这个单的
+  // 全部 Warranty Claim（含已结束的），open 的那张给「接受返修」「拒绝」。
+  // 标题与状态一律写完整的「Warranty Claim」，不单独写 Claim（GLOSSARY
+  //「Dispute」把它列为要避免的词）。九种状态名是 Worker 视角，各一条：
+  // 键的齐全由 app/worker/warranty-claim-status.ts 的 Record 保证。
+  "worker.assignment.warranty.title": "Warranty Claim",
+  "worker.assignment.warranty.descriptionLabel": "What needs fixing",
+  "worker.assignment.warranty.statusLabel": "Status",
+  "worker.assignment.warranty.raisedAtPrefix": "Requested on ",
+  "worker.assignment.warranty.status.open": "Waiting for your response",
+  "worker.assignment.warranty.status.accepted": "Repair in progress",
+  "worker.assignment.warranty.status.repairSubmitted":
+    "Repair submitted, waiting for the requester's review",
+  "worker.assignment.warranty.status.closed": "Warranty Claim closed",
+  "worker.assignment.warranty.status.refused": "Warranty Claim refused",
+  "worker.assignment.warranty.status.timedOut": "Warranty Claim timed out",
+  "worker.assignment.warranty.status.guaranteed":
+    "Refunded under the Guarantee",
+  "worker.assignment.warranty.status.recoveryEscalated":
+    "Recovery of the refund escalated",
+  "worker.assignment.warranty.status.reassigned":
+    "Repair reassigned to another worker",
+  "worker.assignment.warranty.accept": "Accept repair",
+  "worker.assignment.warranty.refuse": "Refuse",
+  // 回应撞上状态变化的 409：这张 Claim 已经不是 open（重复提交、页面
+  // 过期）。专用文案显示在返修区块里，不用 worker.assignment.error.conflict。
+  "worker.assignment.warranty.conflict":
+    "This Warranty Claim has already been answered. Refresh the page to see its latest status.",
   // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
   "worker.assignment.address": "Address",
   // 送货类 Assignment（#690）：Check-in 就是取货（GLOSSARY「Check-in」），

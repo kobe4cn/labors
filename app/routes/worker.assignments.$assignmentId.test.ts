@@ -30,6 +30,8 @@ import {
 } from "../core/fakes/translation";
 import { respondToLatestVariation } from "../core/variation";
 import type { Assignment, Translator } from "../core/ports";
+// #1569 返修区块：store 读回 Claim 的类型（与 resetModules 前后的模块实例无关，只用类型）。
+import type { WarrantyClaim } from "../core/warranty-claim";
 import type { TranslateContent } from "../core/translation";
 import {
   EvidenceRejectedError,
@@ -41,6 +43,7 @@ import { VariationRejectedError } from "../core/variation-rejected";
 import { RatingAlreadyExistsError } from "../core/ports";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   fullWidthDigits,
@@ -60,7 +63,7 @@ import {
   workerRouteState,
 } from "../test/worker-routes";
 // 页面测试里按可访问名找链接（vitest 没有 DOM，代替 getByRole）。
-import { linkHrefsByName } from "../test/markup";
+import { buttonTagsByName, formTags, linkHrefsByName } from "../test/markup";
 // zh-CN 阅读者的 lang cookie（值是签名的，不能手拼 lang=zh-CN）。
 import { serializeLangCookie } from "../i18n/lang.server";
 
@@ -104,11 +107,22 @@ beforeEach(() => {
 /** loader 返回值里 Timeline 的形状（state 用宽串，断言写起来短）。 */
 type TimelineData = Array<{ label: string; state: string; time?: string }>;
 
+/** #1569 loader 下发的返修区块里一条 Claim 的形状（状态用宽串）。 */
+type WarrantyClaimView = {
+  id: string;
+  status: string;
+  raisedAt: string;
+  description: { text: string; lang: string };
+  translated?: string;
+};
+
 async function loadAssignment() {
   vi.resetModules();
   const route = await import("./worker.assignments.$assignmentId");
   const { commitLogin } = await import("../auth/session.server");
-  const { getServerMarketplace } = await import("../core/marketplace.server");
+  const { getServerMarketplace, getServerWarrantyClaims } = await import(
+    "../core/marketplace.server"
+  );
   // checkedIn 的推进走 marketplace 命令（grab → checkIn），与列表页测试同构。
   return {
     loader: route.loader,
@@ -116,6 +130,8 @@ async function loadAssignment() {
     Page: route.default,
     commitLogin,
     marketplace: getServerMarketplace(),
+    // #1569 返修区块：resetModules 后与路由模块同一份 WarrantyClaims 单例。
+    warrantyClaims: getServerWarrantyClaims(),
   };
 }
 
@@ -4930,6 +4946,9 @@ function renderPage(
     /** #1528 聊天入口的 href 用 loader 下发的 assignmentId 拼：用例传
      * 一个和路由参数（a-1）不同的值，组件改去读 useParams 就会变红。 */
     assignmentId?: string;
+    /** #1569 返修区块：这个 Assignment 的 Warranty Claim 列表（loader
+     *  的形状）；缺省 []，旧用例不渲染返修区块。 */
+    warrantyClaims?: WarrantyClaimView[];
     actionData?: unknown;
   },
 ): string {
@@ -4986,6 +5005,8 @@ function renderPage(
             disputeStatement: hydration.disputeStatement ?? null,
             // #1528 聊天入口的 href 用的 Assignment id（缺省同路由参数）。
             assignmentId: hydration.assignmentId ?? "a-1",
+            // #1569 返修区块（已验收才查 Claim；缺省空列表，不渲染区块）。
+            warrantyClaims: hydration.warrantyClaims ?? [],
           },
         },
         actionData: { page: hydration.actionData },
@@ -7520,5 +7541,891 @@ describe("/worker/assignments/:assignmentId 页面：照片水印拍摄时间（
       "/photos/before-new": "9 Dec 2026, 9:30 pm",
     });
     expect(html).not.toContain("Location not provided");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1569（#1486 拆 2/3）：返修区块——Worker 在 Assignment 详情页查看这个单的
+// Warranty Claim 并接受 / 拒绝。loader 只在已验收时查一次 listByAssignment，
+// 逐条串行翻译说明；action 两个 intent 的门禁顺序与 Dispute 分支一致
+//（跨站 403 → 角色 403 → 不是本人的单 404 → claimId 形状 400 → 不属于
+// 本单 404 → Core 的状态 409），每一道门被挡下时 Claim 都不变。
+// ---------------------------------------------------------------------------
+
+type ClaimIntent = "acceptWarrantyClaim" | "refuseWarrantyClaim";
+
+const CLAIM_INTENTS: readonly ClaimIntent[] = [
+  "acceptWarrantyClaim",
+  "refuseWarrantyClaim",
+];
+
+/** 回应 Claim 的表单：intent + claimId（不传 claimId 时没有这个字段）。 */
+function claimResponseForm(intent: ClaimIntent, claimId?: string): FormData {
+  const fd = new FormData();
+  fd.set("intent", intent);
+  if (claimId !== undefined) {
+    fd.set("claimId", claimId);
+  }
+  return fd;
+}
+
+/** 已验收的单（质保 7 天，时钟 2027-01-10T08:00Z）上由 requester-1 发起
+ *  一张 Claim（status open）。 */
+async function seedOpenClaim(
+  marketplace: Marketplace,
+  description: { text: string; lang: string } = {
+    text: "The shelf is loose.",
+    lang: "en",
+  },
+) {
+  const assignment = await seedAcceptedAssignment(marketplace);
+  const claim = await workerRouteState.warrantyClaims!.raise(
+    "requester-1",
+    assignment.id,
+    description,
+  );
+  return { assignment, claim };
+}
+
+/** 这个单的全部 Claim（经 store 读回，断言落库结果）。 */
+function claimsOf(assignmentId: string): Promise<WarrantyClaim[]> {
+  return workerRouteState.warrantyClaimStore!.listByAssignment(assignmentId);
+}
+
+/** 这张 Claim 没被回应过：还在这个单下，status 是 open、respondedAt 为空。 */
+async function expectClaimUntouched(
+  assignmentId: string,
+  claimId: string,
+): Promise<void> {
+  const claims = await claimsOf(assignmentId);
+  expect(claims.filter((claim) => claim.id === claimId)).toHaveLength(1);
+  const claim = claims.find((c) => c.id === claimId)!;
+  expect(claim.status).toBe("open");
+  expect(claim.respondedAt).toBeUndefined();
+}
+
+/** action 的结果归一成 { status, body }：return 的 data()、throw 的 403
+ *  Response 与 data() 都算数；其余异常（如 Core 的普通 Error 冒上来）按
+ *  500 记——恶意输入用例靠它抓住「路由没先挡」。 */
+async function runAssignmentAction(
+  action: (args: Route.ActionArgs) => Promise<unknown>,
+  args: Route.ActionArgs,
+): Promise<{ status: number; body: unknown }> {
+  const thrownToOutcome = (error: unknown) => {
+    if (error instanceof Response) {
+      return { status: error.status, body: null };
+    }
+    const { data: body, init } = (error ?? {}) as {
+      data?: unknown;
+      init?: ResponseInit;
+    };
+    if (init?.status === undefined) {
+      return { status: 500, body: null };
+    }
+    return { status: init.status, body: body ?? null };
+  };
+  try {
+    const result = (await action(args)) as unknown;
+    if (result instanceof Response) {
+      return { status: result.status, body: null };
+    }
+    const { data: body, init } = result as {
+      data: unknown;
+      init?: ResponseInit;
+    };
+    return { status: init?.status ?? 200, body };
+  } catch (error) {
+    return thrownToOutcome(error);
+  }
+}
+
+/** 盯住 store 的 listByAssignment：loader / action 的查库次数断言用。 */
+function spyOnListByAssignment() {
+  return vi.spyOn(workerRouteState.warrantyClaimStore!, "listByAssignment");
+}
+
+describe("返修区块 loader：下发本单的 Warranty Claim（#1569）", () => {
+  it("已验收且有一张 open Claim：恰好一条，只含 id / status / raisedAt / description，不带 requesterId 与 workerId", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedOpenClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // loadAssignment 之后 store 已建好：盯住它数查库次数。
+    const spy = spyOnListByAssignment();
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { status: string; warrantyClaims: unknown[] };
+
+    expect(result.status).toBe("accepted");
+    expect(result.warrantyClaims).toEqual([
+      {
+        id: claim.id,
+        status: "open",
+        // raise 发生在 FakeClock 的 2027-01-10T08:00Z（NZ 本地 10 Jan 21:00）。
+        raisedAt: "10 Jan 2027, 9:00 pm",
+        description: { text: "The shelf is loose.", lang: "en" },
+      },
+    ]);
+    // 每次请求只查一次。
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(assignment.id);
+  });
+
+  it("说明语言与界面语言不同：带译文，Translator 收到说明原文和目标语言", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedOpenClaim(marketplace, {
+      text: "层板松了。",
+      lang: "zh-CN",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { warrantyClaims: Array<{ id: string; translated?: string }> };
+
+    expect(result.warrantyClaims).toHaveLength(1);
+    expect(result.warrantyClaims[0]!.id).toBe(claim.id);
+    expect(result.warrantyClaims[0]!.translated).toBe("[en] 层板松了。");
+    // 串行（#806）：说明排在标题之后。
+    expect(translator.calls).toContainEqual({
+      text: "层板松了。",
+      toLang: "en",
+    });
+  });
+
+  it("说明语言与界面语言相同：没有 translated 键", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedOpenClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { warrantyClaims: Array<Record<string, unknown>> };
+
+    expect(result.warrantyClaims).toHaveLength(1);
+    expect(result.warrantyClaims[0]).not.toHaveProperty("translated");
+  });
+
+  it("含已结束的 Claim：全部按写入顺序下发", async () => {
+    const { loader, commitLogin, marketplace, warrantyClaims } =
+      await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim: first } = await seedOpenClaim(marketplace);
+    await warrantyClaims.refuse("worker-1", first.id);
+    const second = await warrantyClaims.raise(
+      "requester-1",
+      assignment.id,
+      { text: "It came loose again.", lang: "en" },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { warrantyClaims: Array<{ id: string; status: string }> };
+
+    expect(result.warrantyClaims.map((c) => [c.id, c.status])).toEqual([
+      [first.id, "refused"],
+      [second.id, "open"],
+    ]);
+  });
+
+  // 串行 await 的锁定（#806）：上面的 toContainEqual 分不出「先把几条说明
+  // 的翻译都发出去、再一起 await」。两张说明都要翻译时，替身记下的同时在跑
+  // 的请求数最大值恒为 1（写法同 Dispute 说明的串行用例）。
+  it("两张 Claim 的说明都要翻译：按写入顺序逐条翻，同时在跑的翻译请求最多 1 个（串行 await，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace, warrantyClaims } =
+      await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim: first } = await seedOpenClaim(marketplace, {
+      text: "层板松了。",
+      lang: "zh-CN",
+    });
+    await warrantyClaims.refuse("worker-1", first.id);
+    await warrantyClaims.raise("requester-1", assignment.id, {
+      text: "层板又松了。",
+      lang: "zh-CN",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { warrantyClaims: Array<{ translated?: string }> };
+
+    // 先确认两条说明都真的去翻了（计数才有意义），再断言没有并发。
+    expect(result.warrantyClaims.map((c) => c.translated)).toEqual([
+      "[en] 层板松了。",
+      "[en] 层板又松了。",
+    ]);
+    expect(
+      translator.calls.filter((call) => call.text.startsWith("层板")),
+    ).toEqual([
+      { text: "层板松了。", toLang: "en" },
+      { text: "层板又松了。", toLang: "en" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
+  });
+
+  it("已验收但没有 Claim：空列表", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { warrantyClaims: unknown[] };
+
+    expect(result.warrantyClaims).toEqual([]);
+  });
+
+  it("没进质保期的单（未验收）：空列表，不查 Claim", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const spy = spyOnListByAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { status: string; warrantyClaims: unknown[] };
+
+    expect(result.status).toBe("grabbed");
+    expect(result.warrantyClaims).toEqual([]);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("zh-CN 阅读者：说明带中文界面下的译文，发起时间是中文格式", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedOpenClaim(marketplace, {
+      text: "The shelf is loose.",
+      lang: "en",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, {
+        Cookie: `${cookie}; ${langCookie}`,
+      }),
+    )) as { lang: string; warrantyClaims: Array<Record<string, unknown>> };
+
+    expect(result.lang).toBe("zh-CN");
+    expect(result.warrantyClaims[0]!.translated).toBe(
+      "[zh-CN] The shelf is loose.",
+    );
+    expect(result.warrantyClaims[0]!.raisedAt).toContain("2027");
+  });
+});
+
+describe("返修区块 action：接受 / 拒绝 Warranty Claim（#1569）", () => {
+  it.each([
+    ["acceptWarrantyClaim", "accepted"],
+    ["refuseWarrantyClaim", "refused"],
+  ] as const)(
+    "%s：302 回详情页，状态变 %s，respondedAt 落库",
+    async (intent, expectedStatus) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { assignment, claim } = await seedOpenClaim(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = await action(
+        assignmentActionArgs(
+          assignment.id,
+          claimResponseForm(intent, claim.id),
+          { Cookie: cookie },
+        ),
+      );
+
+      expect(result).toBeInstanceOf(Response);
+      expect((result as Response).status).toBe(302);
+      expect((result as Response).headers.get("Location")).toBe(
+        `/worker/assignments/${assignment.id}`,
+      );
+      const claims = await claimsOf(assignment.id);
+      expect(claims).toHaveLength(1);
+      expect(claims[0]!.status).toBe(expectedStatus);
+      expect(claims[0]!.respondedAt).toEqual(
+        workerRouteState.clock!.now(),
+      );
+    },
+  );
+
+  it.each(CLAIM_INTENTS)(
+    "跨站 POST（外站 Origin）%s：403（页面与 .data），Claim 不变",
+    async (intent) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { assignment, claim } = await seedOpenClaim(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      for (const suffix of ["", ".data"]) {
+        const outcome = await runAssignmentAction(
+          action,
+          assignmentActionArgs(
+            assignment.id,
+            claimResponseForm(intent, claim.id),
+            { Cookie: cookie, Origin: "https://evil.example" },
+            suffix,
+          ),
+        );
+
+        expect(outcome).toEqual({ status: 403, body: null });
+      }
+      await expectClaimUntouched(assignment.id, claim.id);
+    },
+  );
+
+  it.each(
+    // Operator 两档（finance / general）各一次；general 账号这里现建。
+    [
+      ["requester-1"],
+      ["operator-1"],
+      ["operator-2"],
+    ] as const,
+  )("%s 提交：两个 intent 都是 403（页面与 .data），Claim 不变", async (userId) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "operator-2",
+      phone: "+64210000005",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const { assignment, claim } = await seedOpenClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), userId);
+
+    for (const intent of CLAIM_INTENTS) {
+      for (const suffix of ["", ".data"]) {
+        const outcome = await runAssignmentAction(
+          action,
+          assignmentActionArgs(
+            assignment.id,
+            claimResponseForm(intent, claim.id),
+            { Cookie: cookie },
+            suffix,
+          ),
+        );
+
+        expect(outcome).toEqual({ status: 403, body: null });
+      }
+    }
+    await expectClaimUntouched(assignment.id, claim.id);
+  });
+
+  it.each(CLAIM_INTENTS)(
+    "别的 Worker 提交 %s：404（不泄露该单是否存在），Claim 不变",
+    async (intent) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { assignment, claim } = await seedOpenClaim(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+      for (const suffix of ["", ".data"]) {
+        const outcome = await runAssignmentAction(
+          action,
+          assignmentActionArgs(
+            assignment.id,
+            claimResponseForm(intent, claim.id),
+            { Cookie: cookie },
+            suffix,
+          ),
+        );
+
+        expect(outcome).toEqual({ status: 404, body: null });
+      }
+      await expectClaimUntouched(assignment.id, claim.id);
+    },
+  );
+
+  it.each(CLAIM_INTENTS)(
+    "claimId 属于同一 Worker 的另一张单：%s → 404，两张 Claim 都不变",
+    async (intent) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { assignment, claim } = await seedOpenClaim(marketplace);
+      const { assignment: other, claim: foreign } =
+        await seedOpenClaim(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const outcome = await runAssignmentAction(
+        action,
+        assignmentActionArgs(
+          assignment.id,
+          claimResponseForm(intent, foreign.id),
+          { Cookie: cookie },
+        ),
+      );
+
+      expect(outcome).toEqual({ status: 404, body: null });
+      await expectClaimUntouched(assignment.id, claim.id);
+      // 被冒用的那张也不动：它属于别的单，不是这次提交的目标。
+      await expectClaimUntouched(other.id, foreign.id);
+    },
+  );
+
+  it.each(
+    allMaliciousStrings.flatMap((malicious) =>
+      CLAIM_INTENTS.map(
+        (intent) => [intent, malicious.label, malicious.value] as const,
+      ),
+    ),
+  )("%s 恶意 claimId（%s）：400 或 404、不 500、不查库、不落库、响应不回显", async (intent, _label, value) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedOpenClaim(marketplace);
+    const spy = spyOnListByAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const outcome = await runAssignmentAction(
+      action,
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm(intent, value),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect([400, 404]).toContain(outcome.status);
+    // claimId 形状不对时不查库（isPlausibleId 在 listByAssignment 之前）。
+    expect(spy).not.toHaveBeenCalled();
+    await expectClaimUntouched(assignment.id, claim.id);
+    // 400 响应只带固定错误码，不回显提交的 claimId。
+    if (value.trim() !== "") {
+      expect(JSON.stringify(outcome.body)).not.toContain(
+        JSON.stringify(value).slice(1, -1),
+      );
+    }
+  });
+
+  // nonStrings 在 FormData 里的三种形态（表单值只可能是字符串或 File）：
+  // 缺字段（null / undefined）、File 值、重复字段（「只有一个合法值的
+  // 数组 [uuid]」——getAll 取到两个相同的合法值，只取第一个就会落库）。
+  it.each(
+    (
+      [
+        ["缺字段", (fd: FormData) => fd],
+        [
+          "File 值",
+          (fd: FormData) =>
+            fd.set(
+              "claimId",
+              new File(["x"], "claim.txt", { type: "text/plain" }),
+            ),
+        ],
+        [
+          "重复字段（同一个合法值两遍）",
+          (fd: FormData, claimId: string) => {
+            fd.append("claimId", claimId);
+            fd.append("claimId", claimId);
+          },
+        ],
+      ] as const
+    ).flatMap(([shape, build]) =>
+      CLAIM_INTENTS.map((intent) => [intent, shape, build] as const),
+    ),
+  )("%s claimId 是非字符串（%s）：400、不查库、不落库", async (intent, _shape, build) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedOpenClaim(marketplace);
+    const spy = spyOnListByAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = claimResponseForm(intent);
+    fd.delete("claimId");
+    build(fd, claim.id);
+
+    const outcome = await runAssignmentAction(
+      action,
+      assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+    );
+
+    expect(outcome).toEqual({ status: 400, body: { intentError: true } });
+    // 形状没过就不查库。
+    expect(spy).not.toHaveBeenCalled();
+    await expectClaimUntouched(assignment.id, claim.id);
+  });
+
+  it("重复的 claimId（两个都是合法值）：400、不落库——改成 fd.get 只取第一个就会落库", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedOpenClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const intent of CLAIM_INTENTS) {
+      const fd = claimResponseForm(intent, claim.id);
+      fd.append("claimId", claim.id);
+
+      const outcome = await runAssignmentAction(
+        action,
+        assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+      );
+
+      expect(outcome).toEqual({ status: 400, body: { intentError: true } });
+    }
+    await expectClaimUntouched(assignment.id, claim.id);
+  });
+
+  it.each([
+    ["acceptWarrantyClaim", "acceptWarrantyClaim"],
+    ["refuseWarrantyClaim", "refuseWarrantyClaim"],
+    ["acceptWarrantyClaim", "refuseWarrantyClaim"],
+  ] as const)(
+    "Claim 已不是 open（先 %s 再 %s）：409 { warrantyClaimConflict, intent }，不改写已落库的回应",
+    async (first, second) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { assignment, claim } = await seedOpenClaim(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      await action(
+        assignmentActionArgs(
+          assignment.id,
+          claimResponseForm(first, claim.id),
+          { Cookie: cookie },
+        ),
+      );
+      const afterFirst = (await claimsOf(assignment.id))[0]!;
+
+      // 重复提交（页面过期）：把时钟拨过回应时刻，确认 respondedAt 没被改写。
+      workerRouteState.clock!.advance(60_000);
+      const result = (await action(
+        assignmentActionArgs(
+          assignment.id,
+          claimResponseForm(second, claim.id),
+          { Cookie: cookie },
+        ),
+      )) as { data: unknown; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      // 专用键，不用 conflict：组件见到 conflict 会另显示整单级的通用文案。
+      expect(result.data).toEqual({
+        warrantyClaimConflict: true,
+        intent: second,
+      });
+      const afterSecond = (await claimsOf(assignment.id))[0]!;
+      expect(afterSecond.status).toBe(afterFirst.status);
+      expect(afterSecond.respondedAt).toEqual(afterFirst.respondedAt);
+    },
+  );
+
+  it("查库次数：一次 action 只调一次 listByAssignment（核对归属之后才交给 Core）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedOpenClaim(marketplace);
+    const spy = spyOnListByAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    await action(
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm("acceptWarrantyClaim", claim.id),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(assignment.id);
+  });
+});
+
+/** 页面测试用的一条 Claim（loader 下发的形状；状态用宽串）。 */
+const OPEN_CLAIM_VIEW: WarrantyClaimView = {
+  id: "claim-1",
+  status: "open",
+  raisedAt: "10 Jan 2027, 9:00 pm",
+  description: { text: "The shelf is loose.", lang: "en" },
+};
+
+const ZH_OPEN_CLAIM_VIEW: WarrantyClaimView = {
+  id: "claim-1",
+  status: "open",
+  raisedAt: "2027年1月10日 21:00",
+  description: { text: "层板松了。", lang: "zh-CN" },
+};
+
+/** 返修区块的标记：从区块标题起到下一张卡片（或页面末尾）为止。标题
+ *  必须恰好出现一次（「区块存在且唯一」），取不到时断言失败。 */
+function warrantyBlock(html: string, title: string): string {
+  const heading = `<h3 class="text-base font-semibold">${title}</h3>`;
+  expect(html.split(heading), `返修区块标题「${title}」要恰好一个`).toHaveLength(2);
+  const start = html.indexOf(heading);
+  const rest = html.slice(start + heading.length);
+  const nextCard = rest.indexOf('<div class="bg-card');
+  return nextCard === -1 ? rest : rest.slice(0, nextCard);
+}
+
+/** 区块里指定 intent 的 <form> 块：按隐藏字段过滤（接受与拒绝两个表单
+ *  只差 intent，整段 HTML 搜字区分不了，#1101）。 */
+function claimForms(html: string, intent: ClaimIntent): string[] {
+  return (html.match(/<form[\s\S]*?<\/form>/g) ?? []).filter((form) =>
+    form.includes(`name="intent" value="${intent}"`),
+  );
+}
+
+/** 文本恰为 text 的元素个数（按元素断言文案，不在整段 HTML 里搜字）。 */
+function elementCount(html: string, tag: string, text: string): number {
+  const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return [
+    ...html.matchAll(new RegExp(`<${tag}\\b[^>]*>${escaped}</${tag}>`, "g")),
+  ].length;
+}
+
+/** 回应入口不在：先确认区块在（标题唯一），再断言两个按钮和表单都是 0。 */
+function expectNoResponseControls(html: string, title: string): void {
+  const block = warrantyBlock(html, title);
+  expect(formTags(block).length).toBe(0);
+  expect(buttonTagsByName(block, "Accept repair")).toHaveLength(0);
+  expect(buttonTagsByName(block, "Refuse")).toHaveLength(0);
+  expect(buttonTagsByName(block, "接受返修")).toHaveLength(0);
+  expect(buttonTagsByName(block, "拒绝")).toHaveLength(0);
+  expect(claimForms(block, "acceptWarrantyClaim")).toHaveLength(0);
+  expect(claimForms(block, "refuseWarrantyClaim")).toHaveLength(0);
+}
+
+describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", () => {
+  it("open Claim（en）：区块只有一个，显示状态、发起时间、说明和「Accept repair」「Refuse」两个按钮", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      warrantyClaims: [OPEN_CLAIM_VIEW],
+    });
+    // 先确认页面主体渲染出来了（否定断言不空过）。
+    expect(html).toContain("<h1");
+    const block = warrantyBlock(html, "Warranty Claim");
+
+    expect(elementCount(block, "span", "Status")).toBe(1);
+    expect(
+      elementCount(block, "span", "Waiting for your response"),
+    ).toBe(1);
+    expect(elementCount(block, "h4", "What needs fixing")).toBe(1);
+    expect(elementCount(block, "p", "The shelf is loose.")).toBe(1);
+    expect(block).toContain("Requested on ");
+    expect(elementCount(block, "span", "10 Jan 2027, 9:00 pm")).toBe(1);
+    // 说明与界面语言相同：没有译文，不显示「Show original」。
+    expect(block).not.toContain("Show original");
+
+    const acceptForms = claimForms(block, "acceptWarrantyClaim");
+    const refuseForms = claimForms(block, "refuseWarrantyClaim");
+    expect(acceptForms).toHaveLength(1);
+    expect(refuseForms).toHaveLength(1);
+    for (const form of [acceptForms[0]!, refuseForms[0]!]) {
+      expect(formTags(form)[0]).toContain('method="post"');
+      expect(form).toContain('type="hidden"');
+      expect(form).toContain('name="claimId"');
+      expect(form).toContain('value="claim-1"');
+    }
+    // 按钮各一个，各自在自己的表单里；接受是 primary，拒绝是 secondary。
+    expect(buttonTagsByName(acceptForms[0]!, "Accept repair")).toHaveLength(1);
+    expect(buttonTagsByName(refuseForms[0]!, "Refuse")).toHaveLength(1);
+    expect(buttonTagsByName(acceptForms[0]!, "Refuse")).toHaveLength(0);
+    expect(buttonTagsByName(refuseForms[0]!, "Accept repair")).toHaveLength(0);
+  });
+
+  it("说明语言与界面语言不同（带译文）：显示译文、机器翻译标记和「Show original」展开的原文", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      warrantyClaims: [
+        {
+          ...OPEN_CLAIM_VIEW,
+          description: { text: "层板松了。", lang: "zh-CN" },
+          translated: "The shelf is loose.",
+        },
+      ],
+    });
+    const block = warrantyBlock(html, "Warranty Claim");
+
+    expect(elementCount(block, "p", "The shelf is loose.")).toBe(1);
+    expect(elementCount(block, "p", "层板松了。")).toBe(1);
+    expect(block).toContain("Show original");
+    expect(buttonTagsByName(block, "Accept repair")).toHaveLength(1);
+  });
+
+  it("accepted（返修中）：状态「Repair in progress」，两个按钮消失", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      warrantyClaims: [{ ...OPEN_CLAIM_VIEW, status: "accepted" }],
+    });
+    const block = warrantyBlock(html, "Warranty Claim");
+
+    expect(elementCount(block, "span", "Repair in progress")).toBe(1);
+    expectNoResponseControls(html, "Warranty Claim");
+    expect(block).toContain("The shelf is loose.");
+  });
+
+  it("refused（已拒绝返修）：状态「Warranty Claim refused」，两个按钮消失", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      warrantyClaims: [{ ...OPEN_CLAIM_VIEW, status: "refused" }],
+    });
+
+    expect(
+      elementCount(warrantyBlock(html, "Warranty Claim"), "span", "Warranty Claim refused"),
+    ).toBe(1);
+    expectNoResponseControls(html, "Warranty Claim");
+  });
+
+  it("zh-CN 的 open Claim：标题「返修」、状态「等待你回应」、按钮「接受返修」「拒绝」", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [ZH_OPEN_CLAIM_VIEW],
+    });
+    const block = warrantyBlock(html, "返修");
+
+    expect(elementCount(block, "span", "状态")).toBe(1);
+    expect(elementCount(block, "span", "等待你回应")).toBe(1);
+    expect(elementCount(block, "h4", "需要返修的问题")).toBe(1);
+    expect(block).toContain("发起时间：");
+    expect(elementCount(block, "span", "2027年1月10日 21:00")).toBe(1);
+    expect(buttonTagsByName(block, "接受返修")).toHaveLength(1);
+    expect(buttonTagsByName(block, "拒绝")).toHaveLength(1);
+    expect(claimForms(block, "acceptWarrantyClaim")).toHaveLength(1);
+    expect(claimForms(block, "refuseWarrantyClaim")).toHaveLength(1);
+    // zh-CN 的文案里没有英文残留。
+    expect(block).not.toContain("Warranty Claim");
+    expect(block).not.toContain("Accept repair");
+  });
+
+  it("zh-CN 的 accepted：状态「返修中」，没有按钮", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [{ ...ZH_OPEN_CLAIM_VIEW, status: "accepted" }],
+    });
+    const block = warrantyBlock(html, "返修");
+
+    expect(elementCount(block, "span", "返修中")).toBe(1);
+    expectNoResponseControls(html, "返修");
+  });
+
+  it("zh-CN 的 refused：状态「已拒绝返修」，没有按钮", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [{ ...ZH_OPEN_CLAIM_VIEW, status: "refused" }],
+    });
+
+    expect(
+      elementCount(warrantyBlock(html, "返修"), "span", "已拒绝返修"),
+    ).toBe(1);
+    expectNoResponseControls(html, "返修");
+  });
+
+  it("没有 Claim（未进质保期或还没人发起）：不渲染返修区块", async () => {
+    const { Page } = await loadAssignment();
+
+    for (const lang of ["en", "zh-CN"] as const) {
+      const html = renderPage(Page, { status: "accepted", lang });
+
+      // 先确认页面主体渲染出来了，再断言返修区块不存在。
+      expect(html).toContain("<h1");
+      expect(html).not.toContain(">Warranty Claim</h3>");
+      expect(html).not.toContain(">返修</h3>");
+      expect(buttonTagsByName(html, "Accept repair")).toHaveLength(0);
+    }
+  });
+
+  it("已结束的和 open 的各一张：都列出，只有 open 的那张带按钮", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      warrantyClaims: [
+        { ...OPEN_CLAIM_VIEW, id: "claim-0", status: "closed", description: { text: "Door hinge.", lang: "en" } },
+        { ...OPEN_CLAIM_VIEW, id: "claim-1" },
+      ],
+    });
+    const block = warrantyBlock(html, "Warranty Claim");
+
+    expect(block.match(/<li\b/g)).toHaveLength(2);
+    expect(elementCount(block, "span", "Warranty Claim closed")).toBe(1);
+    expect(elementCount(block, "span", "Waiting for your response")).toBe(1);
+    expect(block).toContain("Door hinge.");
+    expect(elementCount(block, "p", "The shelf is loose.")).toBe(1);
+    // 先确认回应入口恰好一组（在 open 那张里），再断言它不在已结束的那张里。
+    const acceptForms = claimForms(block, "acceptWarrantyClaim");
+    expect(acceptForms).toHaveLength(1);
+    expect(acceptForms[0]).toContain('value="claim-1"');
+    const [closedItem, openItem] = block.match(/<li\b[\s\S]*?<\/li>/g) ?? [];
+    expect(closedItem).toContain("Door hinge.");
+    expect(openItem).toContain("The shelf is loose.");
+    expect(claimForms(closedItem!, "acceptWarrantyClaim")).toHaveLength(0);
+    expect(claimForms(closedItem!, "refuseWarrantyClaim")).toHaveLength(0);
+    expect(claimForms(openItem!, "acceptWarrantyClaim")).toHaveLength(1);
+    expect(claimForms(openItem!, "refuseWarrantyClaim")).toHaveLength(1);
+  });
+
+  it("回应撞上状态变化（409）：返修区块里显示专用冲突文案，不重复显示整单级的通用冲突文案", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      // 409 会强制重读 loader：重读后这张 Claim 已不是 open。
+      warrantyClaims: [{ ...OPEN_CLAIM_VIEW, status: "accepted" }],
+      actionData: { warrantyClaimConflict: true, intent: "acceptWarrantyClaim" },
+    });
+    const block = warrantyBlock(html, "Warranty Claim");
+
+    expect(
+      elementCount(
+        block,
+        "p",
+        "This Warranty Claim has already been answered. Refresh the page to see its latest status.",
+      ),
+    ).toBe(1);
+    // 专用文案在，再断言通用冲突文案不出现（两段重复提示）。
+    expect(
+      elementCount(
+        html,
+        "p",
+        "This assignment can no longer accept this. Please refresh the page.",
+      ),
+    ).toBe(0);
+    expectNoResponseControls(html, "Warranty Claim");
+  });
+
+  it("zh-CN 的 409：专用冲突文案是中文", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [{ ...ZH_OPEN_CLAIM_VIEW, status: "accepted" }],
+      actionData: { warrantyClaimConflict: true, intent: "refuseWarrantyClaim" },
+    });
+
+    expect(
+      elementCount(
+        warrantyBlock(html, "返修"),
+        "p",
+        "这张返修申请已经回应过了，刷新页面查看最新状态。",
+      ),
+    ).toBe(1);
   });
 });
