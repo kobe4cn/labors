@@ -142,6 +142,7 @@ export default function RequesterJobPayPage() {
       userMenuLabel={t(lang, "common.ui.userMenu")}
       navLabel={t(lang, "requester.shell.navLabel")}
       mobileNavLabel={t(lang, "requester.shell.mobileNavLabel")}
+      signOutLabel={t(lang, "common.ui.signOut")}
     >
       <div className="flex flex-col gap-4">
         <PageHeader
