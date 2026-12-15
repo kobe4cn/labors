@@ -10,6 +10,7 @@ import RequesterLayout from "./requester";
 import RequesterJobDetailPage from "./requester.jobs.$jobId";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
+import { linkHrefsByName } from "../test/markup";
 
 // 与 requester.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化）。
 // acceptance 是 #239 的验收数据（GeoFix 已串行化；这里不带定位，
@@ -55,6 +56,9 @@ const DETAIL_BASE = {
   // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
   // false），按钮在价格卡里。
   canPay: false,
+  // #1529 loader 新增：页头「聊天」链接的地址（有未放弃的 Assignment
+  // 才有值；没有、或只有已放弃的 Assignment 是 null，不渲染链接）。
+  chatHref: null as string | null,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
   // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
@@ -431,6 +435,64 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(cards[windowIndex]).toContain("时间窗口");
     expect(windowIndex).toBeLessThan(cards.indexOf(descriptionCard!));
   });
+});
+
+// #1529 聊天入口 2/3：页头操作区的「聊天」链接，排在「返回我的工单」
+// 前面（写法同 Worker 的 Assignment 详情页，#1528）。地址由 loader 下发
+// （chatHref）：有未放弃的 Assignment 才有值，没有就是 null、不渲染。
+describe("/requester/jobs/:jobId 渲染：聊天入口（#1529）", () => {
+  const BACK_LABEL = {
+    en: "Back to my jobs",
+    "zh-CN": "返回我的工单",
+  } as const;
+
+  // 按链接的可访问名找（vitest 没有 DOM，用 linkHrefsByName 代替
+  // getByRole("link", { name })）：必须恰好一个，地址就是 loader 下发的
+  // chatHref——组件改去读 useParams 拼地址就会变红。
+  it.each([
+    ["en", "Chat"],
+    ["zh-CN", "聊天"],
+  ] as const)(
+    "%s：chatHref 有值时渲染「聊天」链接，指向 loader 下发的地址",
+    (lang, label) => {
+      const html = renderDetail(
+        {
+          ...DETAIL,
+          status: "grabbed",
+          canEdit: false,
+          chatHref: "/assignments/a-1/chat",
+        },
+        lang,
+      );
+
+      expect(linkHrefsByName(html, label)).toEqual([
+        "/assignments/a-1/chat",
+      ]);
+      // 原有的返回链接不受影响：还是指向我的工单列表。
+      expect(linkHrefsByName(html, BACK_LABEL[lang])).toEqual([
+        "/requester/jobs",
+      ]);
+    },
+  );
+
+  // 没有 Assignment、或只有已放弃 Assignment 的单：loader 给 null。
+  it.each([
+    ["en", "Chat"],
+    ["zh-CN", "聊天"],
+  ] as const)(
+    "%s：chatHref 为 null（没有未放弃的 Assignment）时不渲染「聊天」链接",
+    (lang, label) => {
+      const html = renderDetail(DETAIL, lang);
+
+      // 否定断言之前先确认详情页主内容渲染出来了：标题 h1 存在且唯一、
+      // 就是本页的标题。不用 textsOf——h1 里有 span 和 StatusBadge 子元素，
+      // 它只认不带子元素的元素，会匹配不到、断言空过。
+      const headings = html.match(/<h1\b[\s\S]*?<\/h1>/g);
+      expect(headings).toHaveLength(1);
+      expect(headings![0]).toContain("Garden tidy-up");
+      expect(linkHrefsByName(html, label)).toEqual([]);
+    },
+  );
 });
 
 // #695 决定 Q1=A（#1411）：待付款、支付失败的单还没记账，价格卡的两行
