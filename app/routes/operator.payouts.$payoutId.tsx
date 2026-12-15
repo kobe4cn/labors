@@ -405,80 +405,161 @@ export function headers() {
   return { "Cache-Control": "private, no-store" };
 }
 
-/** 待转账的行的两个登记表单（#1441）：「已转账」只收流水号，「转账失败」
- *  只收原因——已转账带原因 core 判 400，所以两个表单互不放对方的字段。 */
+/** 一个登记表单（逐行与全批共用同一副骨架）：hidden intent（逐行的再加
+ *  这一行的 lineId）、一个单行输入框和紧挨着的提交按钮。两个表单互不
+ *  放对方的字段——「已转账」只收流水号，「转账失败」只收原因（已转账带
+ *  原因 core 判 400）。 */
+function RecordForm({
+  lang,
+  intent,
+  lineId,
+  field,
+  button,
+  busy,
+  disabled,
+}: {
+  lang: Lang;
+  intent: "line-paid" | "line-failed" | BatchIntent;
+  /** 逐行登记的表单带这一行的 lineId；全批登记的不带（全批 intent 不读行）。 */
+  lineId?: string;
+  /** 输入框的字段名、标签与最大长度（与 core 的上限一致）。 */
+  field: { name: "reference" | "reason"; label: string; maxLength: number };
+  button: { label: string; variant: "primary" | "secondary" };
+  /** 正在提交的是这个表单：按钮转圈。 */
+  busy: boolean;
+  /** 有登记表单在提交（含自己）：按钮禁用，防重复提交。 */
+  disabled: boolean;
+}) {
+  return (
+    <Form method="post" className="flex flex-col gap-1">
+      <input type="hidden" name="intent" value={intent} />
+      {lineId === undefined ? null : (
+        <input type="hidden" name="lineId" value={lineId} />
+      )}
+      <Field label={field.label}>
+        {(control) => (
+          <span className="flex gap-2">
+            <Input
+              {...control}
+              name={field.name}
+              type="text"
+              maxLength={field.maxLength}
+              autoComplete="off"
+              className="min-w-0"
+            />
+            <Button
+              type="submit"
+              variant={button.variant}
+              className="shrink-0"
+              loading={busy}
+              loadingLabel={t(lang, "operator.payoutBatch.record.saving")}
+              disabled={disabled}
+            >
+              {button.label}
+            </Button>
+          </span>
+        )}
+      </Field>
+    </Form>
+  );
+}
+
+/** 待转账的行的两个登记表单（#1441）：提交中的那一行按钮转圈，有登记
+ *  表单在提交时（含全批的）按钮都禁用。 */
 function RecordForms({
   line,
   lang,
   submittingLineId,
+  locked,
 }: {
   line: PayoutBatchLineView;
   lang: Lang;
-  /** 正在提交的表单带来的 lineId；没有表单在提交时是 null。 */
+  /** 正在提交的行内表单带来的 lineId；没有行内表单在提交时是 null。 */
   submittingLineId: string | null;
+  /** 有登记表单（行内或全批）正在提交。 */
+  locked: boolean;
 }) {
-  // 提交中的那一行按钮转圈，其余待转账行的按钮禁用，防重复提交。
   const busy = submittingLineId === line.id;
-  const disabled = submittingLineId !== null;
-  const savingLabel = t(lang, "operator.payoutBatch.record.saving");
   return (
     <div className="flex min-w-72 flex-col gap-3">
-      <Form method="post" className="flex flex-col gap-1">
-        <input type="hidden" name="intent" value="line-paid" />
-        <input type="hidden" name="lineId" value={line.id} />
-        <Field label={t(lang, "operator.payoutBatch.record.referenceInput")}>
-          {(control) => (
-            <span className="flex gap-2">
-              <Input
-                {...control}
-                name="reference"
-                type="text"
-                maxLength={MAX_BANK_REFERENCE_LENGTH}
-                autoComplete="off"
-                className="min-w-0"
-              />
-              <Button
-                type="submit"
-                className="shrink-0"
-                loading={busy}
-                loadingLabel={savingLabel}
-                disabled={disabled}
-              >
-                {t(lang, "operator.payoutBatch.record.paid")}
-              </Button>
-            </span>
-          )}
-        </Field>
-      </Form>
-      <Form method="post" className="flex flex-col gap-1">
-        <input type="hidden" name="intent" value="line-failed" />
-        <input type="hidden" name="lineId" value={line.id} />
-        <Field label={t(lang, "operator.payoutBatch.record.reason")}>
-          {(control) => (
-            <span className="flex gap-2">
-              <Input
-                {...control}
-                name="reason"
-                type="text"
-                maxLength={MAX_REJECTION_REASON_LENGTH}
-                autoComplete="off"
-                className="min-w-0"
-              />
-              <Button
-                type="submit"
-                variant="secondary"
-                className="shrink-0"
-                loading={busy}
-                loadingLabel={savingLabel}
-                disabled={disabled}
-              >
-                {t(lang, "operator.payoutBatch.record.failed")}
-              </Button>
-            </span>
-          )}
-        </Field>
-      </Form>
+      <RecordForm
+        lang={lang}
+        intent="line-paid"
+        lineId={line.id}
+        field={{
+          name: "reference",
+          label: t(lang, "operator.payoutBatch.record.referenceInput"),
+          maxLength: MAX_BANK_REFERENCE_LENGTH,
+        }}
+        button={{ label: t(lang, "operator.payoutBatch.record.paid"), variant: "primary" }}
+        busy={busy}
+        disabled={locked}
+      />
+      <RecordForm
+        lang={lang}
+        intent="line-failed"
+        lineId={line.id}
+        field={{
+          name: "reason",
+          label: t(lang, "operator.payoutBatch.record.reason"),
+          maxLength: MAX_REJECTION_REASON_LENGTH,
+        }}
+        button={{ label: t(lang, "operator.payoutBatch.record.failed"), variant: "secondary" }}
+        busy={busy}
+        disabled={locked}
+      />
     </div>
+  );
+}
+
+/** 全批登记（#1442，ADR 0015）：表格上方的卡片，两个表单——「全批已
+ *  转账」只收流水号（每一行都记这一个），「全批转账失败」只收原因（一个
+ *  原因）。所有行都登记过后照样显示、照样可以提交：再提交是登记 0 行、
+ *  跳过 N 行，不报错。 */
+function BatchRecordForms({
+  lang,
+  submittingIntent,
+  locked,
+}: {
+  lang: Lang;
+  /** 正在提交的全批 intent；没有全批表单在提交时是 undefined。 */
+  submittingIntent: BatchIntent | undefined;
+  /** 有登记表单（全批或行内）正在提交。 */
+  locked: boolean;
+}) {
+  return (
+    <Card>
+      <CardTitle>{t(lang, "operator.payoutBatch.batch.title")}</CardTitle>
+      <p className="mt-2 text-sm text-muted-foreground">
+        {t(lang, "operator.payoutBatch.batch.description")}
+      </p>
+      <div className="mt-4 flex max-w-2xl flex-col gap-6">
+        <RecordForm
+          lang={lang}
+          intent="batch-paid"
+          field={{
+            name: "reference",
+            label: t(lang, "operator.payoutBatch.record.batchReferenceInput"),
+            maxLength: MAX_BANK_REFERENCE_LENGTH,
+          }}
+          button={{ label: t(lang, "operator.payoutBatch.record.batchPaid"), variant: "primary" }}
+          busy={submittingIntent === "batch-paid"}
+          disabled={locked}
+        />
+        <RecordForm
+          lang={lang}
+          intent="batch-failed"
+          field={{
+            name: "reason",
+            label: t(lang, "operator.payoutBatch.record.batchReason"),
+            maxLength: MAX_REJECTION_REASON_LENGTH,
+          }}
+          button={{ label: t(lang, "operator.payoutBatch.record.batchFailed"), variant: "secondary" }}
+          busy={submittingIntent === "batch-failed"}
+          disabled={locked}
+        />
+      </div>
+    </Card>
   );
 }
 
@@ -525,13 +606,19 @@ function renderRecord(
   line: PayoutBatchLineView,
   lang: Lang,
   submittingLineId: string | null,
+  locked: boolean,
 ) {
   if (line.record !== undefined) {
     return <LineRecord record={line.record} lang={lang} />;
   }
   if (line.status === "pending") {
     return (
-      <RecordForms line={line} lang={lang} submittingLineId={submittingLineId} />
+      <RecordForms
+        line={line}
+        lang={lang}
+        submittingLineId={submittingLineId}
+        locked={locked}
+      />
     );
   }
   return null;
@@ -539,14 +626,24 @@ function renderRecord(
 
 export default function OperatorPayoutBatchPage() {
   const { lang, id, seq, at, lines, total } = useLoaderData<typeof loader>();
-  const error = recordErrorOf(useActionData<typeof action>());
+  const actionData = useActionData<typeof action>();
+  const error = recordErrorOf(actionData);
   const message =
     error === undefined ? undefined : recordErrorMessage(lang, error);
-  // 有表单在提交时带得出它属于哪一行（表单里的 lineId），那一行的按钮
-  // 转圈；没有表单在提交、或值不是字符串时是 null。
-  const submittedLineId = useNavigation().formData?.get("lineId");
+  // 全批登记成功：登记数与跳过数的提示（登记被拒时 actionData 只有
+  // error，没有 batchResult）。
+  const counts = batchResultOf(actionData);
+  // 有登记表单在提交时带得出是哪一个：全批的只带 intent（所以全批提交时
+  // lineId 是 null，不能只看 lineId），行内的带 lineId。没有表单在提交、
+  // 或值不是字符串时都是 null / undefined。
+  const formData = useNavigation().formData;
+  const submittingBatchIntent = batchIntentOf(formData?.get("intent"));
+  const submittedLineId =
+    submittingBatchIntent === undefined ? formData?.get("lineId") : null;
   const submittingLineId =
     typeof submittedLineId === "string" ? submittedLineId : null;
+  // 有登记表单（全批或行内）在提交时，其余登记按钮都禁用，防重复提交。
+  const locked = submittingLineId !== null || submittingBatchIntent !== undefined;
 
   const columns: DataTableColumn<PayoutBatchLineView>[] = [
     {
@@ -600,7 +697,7 @@ export default function OperatorPayoutBatchPage() {
     {
       key: "record",
       header: t(lang, "operator.payoutBatch.column.record"),
-      render: (line) => renderRecord(line, lang, submittingLineId),
+      render: (line) => renderRecord(line, lang, submittingLineId, locked),
     },
   ];
 
@@ -636,6 +733,20 @@ export default function OperatorPayoutBatchPage() {
           用户填的原文（ADR 0013）。 */}
       {message !== undefined ? (
         <Alert tone="destructive">{message}</Alert>
+      ) : null}
+      {/* 全批登记的结果：登记了几行、跳过了几行（两个数之外没有别的
+          内容）。 */}
+      {counts === undefined ? null : (
+        <Alert tone="success">{batchResultMessage(lang, counts)}</Alert>
+      )}
+      {/* 没有批次行（#1307 之前的旧批次）就没有可登记的行，同「下载
+          CSV」按钮：不显示全批登记。 */}
+      {lines.length > 0 ? (
+        <BatchRecordForms
+          lang={lang}
+          submittingIntent={submittingBatchIntent}
+          locked={locked}
+        />
       ) : null}
       <Card>
         <CardHeader>
