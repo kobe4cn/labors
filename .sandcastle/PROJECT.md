@@ -6,7 +6,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 代码已走出 create-react-router 模板阶段，现有能力：
 
-- 手机号验证码登录（`app/auth/otp*.ts`，路由 `login`、`logout`）。生产走 AWS 短信，4 个 `AWS_SMS_*` 必须配齐（开发环境未配置时打印到日志）。
+- 手机号验证码登录（`app/auth/otp*.ts`，路由 `login`、`logout`）。开发和生产都走 AWS 短信，`AWS_SMS_REGION`、`AWS_SMS_ACCESS_KEY_ID`、`AWS_SMS_SECRET_ACCESS_KEY` 缺一个就拒绝启动（#1454），dev 不再把验证码打印到日志；开发和验收取码一律用 `scripts/dev-login-code-cli.ts`（见「浏览器验收」）。
 - cookie 会话（`app/auth/session.server.ts`）：cookie 名 `labors_session`，用 `SESSION_SECRET` 签名，跳转地址走 `safeRedirectTo`；改状态 POST 的同源校验在 `app/http.server.ts`。
 - 账号与角色：`requireUser` / `requireRole`，各角色命令走 `app/auth/commands.ts` 的 `commandsFor`；测试账号由 `app/db/seed.ts` 建。
 - 照片存储（`app/photos/photo-store.server.ts`）：4 个 `S3_*` 全配时用 S3 兼容存储，全不配时存本地磁盘 `PHOTO_DIR`（默认 `.data/photos`），对外路由 `photos/:ref`。
@@ -136,8 +136,9 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 ## 浏览器验收
 
-1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`），再跑 `npm run db:seed` 建测试账号（可重复运行）：`requester-1`（+64210000001）、`worker-1`（+64210000002）、`worker-2`（+64210000003）、`operator-1`（+64210000004，财务权限 finance）、`operator-2`（+64210000005，普通运营 general）。
-2. 起服务：内联传 4 个假的 `AWS_SMS_*`（都是占位值，不接真实短信；4 个全配时 dev 服务走 AWS 短信出口，不回落到把验证码打印到日志，取码一律走第 3 步的脚本）：`AWS_SMS_REGION=ap-southeast-2 AWS_SMS_ACCESS_KEY_ID=dev-fake AWS_SMS_SECRET_ACCESS_KEY=dev-fake AWS_SMS_ORIGINATION_IDENTITY=dev-fake npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
+1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`），再跑 `npm run db:seed` 建测试账号（可重复运行），需要现成工单时接着跑 `npm run db:seed-demo`（在 `requester-1` 名下灌一批各状态的演示 Job：等待接单、已接单、已签到、已提交凭证、打回、已验收、Dispute 中等）。测试账号：`requester-1`（+64210000001）、`worker-1`（+64210000002）、`worker-2`（+64210000003）、`operator-1`（+64210000004，财务权限 finance）、`operator-2`（+64210000005，普通运营 general）。
+2. 起服务：内联传 4 个假的 `AWS_SMS_*` 和 3 个假的 `STRIPE_*`（都是占位值，不接真实短信、不连真实 Stripe；dev 启动时这 3 个 `STRIPE_*` 必须配，#1452，缺了拒绝启动）：`AWS_SMS_REGION=ap-southeast-2 AWS_SMS_ACCESS_KEY_ID=dev-fake AWS_SMS_SECRET_ACCESS_KEY=dev-fake AWS_SMS_ORIGINATION_IDENTITY=dev-fake STRIPE_SECRET_KEY=sk_test_dev-fake STRIPE_PUBLISHABLE_KEY=pk_test_dev-fake STRIPE_WEBHOOK_SECRET=whsec_dev-fake npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
+   - Stripe 是假 key，**沙箱里发布不了新 Job、也付不了款**（发布和付款要真去 Stripe 建 PaymentIntent，会失败）。要看各状态的工单，用第 1 步 `db:seed-demo` 灌的演示 Job；演示数据里没有、又必须现发新单才能走到的状态，不在浏览器里硬造：由 loader / 渲染测试覆盖，在 RESULT.md 里标 ⚠️ 并写明「沙箱用假 Stripe key，发布不了新单」和覆盖它的测试名。
 3. 登录：取码走脚本，全程不点页面上的「Send code」（假凭据会被 AWS 拒绝：页面提示「短信发送失败」、返回 503，而且挑战已经落库，这个号码 60 秒内脚本也发不了码）。
    - 取码：在仓库根目录跑 `npx tsx scripts/dev-login-code-cli.ts "<手机号>"`（如 `"021 000 0002"`，带空格要加引号），stdout 只输出 6 位验证码，退出码 0。脚本不发短信，走和 dev 服务同一个库、同一套校验与限频（两边读同一份 `.env`，所以要在同一个目录下跑）；验证码 5 分钟内有效、最多比对 5 次，同一号码 60 秒内只能发一次（失败时退出码 1，stderr 是固定文案）。
    - 提交：打开 `http://127.0.0.1:5173/login`，在这个页面里现建原生表单提交 POST `/login`，字段 `intent=verify`、`phone`、`code`、`redirectTo`（要落到的站内路径，如 `/worker`）；新号码还要带 `role`（`worker` 或 `requester`，不带会停在选角色那一步）。登录后落到 `redirectTo` 指向的页面（下面命令输出的 Page URL）。写法照 `e2e/support/login.ts`，`playwright-cli` 里这样提交：
