@@ -3568,13 +3568,16 @@ test.describe.serial("主链路", () => {
       ).toHaveCount(0);
       await expect(mask).toHaveCount(0);
 
-      // 焦点不被浮层逻辑抢走：焦点放在宽屏 ☰ 上再 Tab，焦点进主区域
-      // 第一个可聚焦元素（状态筛选的第一个链接），不是被拉进侧栏导航。
+      // 焦点不被浮层逻辑抢走：焦点放在宽屏 ☰ 上再 Tab，先到同在顶栏右侧的
+      // 「退出登录」（#1526，DOM 顺序在 ☰ 之后），再 Tab 进主区域第一个可聚焦
+      // 元素（状态筛选的第一个链接），全程不被拉进侧栏导航。
       const firstFilterLink = page
         .getByRole("navigation", { name: "Filter by status" })
         .getByRole("link")
         .first();
       await desktopToggle.focus();
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("button", { name: "Sign out" })).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(firstFilterLink).toBeFocused();
 
@@ -3588,8 +3591,11 @@ test.describe.serial("主链路", () => {
       expect(collapsed!.width).toBeLessThan(100);
       await expect(mask).toHaveCount(0);
 
-      // 折叠后主区域链接仍可聚焦：焦点回 ☰ 再 Tab，仍进主区域。
+      // 折叠后主区域链接仍可聚焦：焦点回 ☰ 再 Tab，经过顶栏「退出登录」后
+      // 仍进主区域。
       await desktopToggle.focus();
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("button", { name: "Sign out" })).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(firstFilterLink).toBeFocused();
 
