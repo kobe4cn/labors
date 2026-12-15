@@ -21,15 +21,20 @@ function pad4(n: number): string {
 
 /**
  * #1604 实现指引列出的参考区间，原样照抄一份（独立于范围表的第二次
- * 转写）：表里的数字区间渲染回 `NNNN-NNNN` 必须和它逐字相同。
+ * 转写），并上 Payments NZ 登记表 2026-11-27 版里落在这些区间外的在册
+ * 支行（#1628 验收补）：表里的数字区间渲染回 `NNNN-NNNN` 必须和它逐字
+ * 相同。
  */
 const REFERENCE_RANGES = [
-  "01: 0001-0999, 1100-1199, 1800-1899",
-  "02: 0001-0999, 1200-1299",
-  "03: 0001-0999, 1300-1399, 1500-1599, 1700-1799, 1900-1999",
+  "01: 0001-0999, 1100-1199, 1800-1899, 6150-6150",
+  "02: 0001-0999, 1200-1299, 2025-2055",
+  "03: 0001-0999, 1300-1399, 1500-1599, 1700-1799, 1900-1999, 5050-5050, 7355-7355",
+  "04: 2014-2024",
+  "05: 8884-8889",
   "06: 0001-0999, 1400-1499",
   "08: 6500-6599",
   "09: 0000-0000",
+  "10: 5165-5169",
   "11: 5000-6499, 6600-8999",
   "12: 3000-3299, 3400-3499, 3600-3699",
   "13: 4900-4999",
@@ -54,6 +59,7 @@ const REFERENCE_RANGES = [
   "33: 6700-6799",
   "35: 2400-2499",
   "38: 9000-9499",
+  "88: 8800-8805",
 ];
 
 describe("isRegisteredNzBankBranch", () => {
@@ -72,6 +78,27 @@ describe("isRegisteredNzBankBranch", () => {
     { bankBranch: "38-9000", registered: true },
     { bankBranch: "38-0001", registered: false },
   ])("$bankBranch → $registered", ({ bankBranch, registered }) => {
+    expect(isRegisteredNzBankBranch(account(bankBranch))).toBe(registered);
+  });
+
+  // 登记表 2026-11-27 版里在册、但不在 IRD 区间内的支行（#1628 验收补）：
+  // 硬拒会让这些银行的 Worker 填不了收款账户。
+  it.each([
+    { bankBranch: "01-6150", registered: true },
+    { bankBranch: "02-2025", registered: true },
+    { bankBranch: "02-2055", registered: true },
+    { bankBranch: "02-2056", registered: false },
+    { bankBranch: "03-5050", registered: true },
+    { bankBranch: "03-7355", registered: true },
+    { bankBranch: "04-2014", registered: true },
+    { bankBranch: "04-2024", registered: true },
+    { bankBranch: "04-2025", registered: false },
+    { bankBranch: "05-8884", registered: true },
+    { bankBranch: "10-5165", registered: true },
+    { bankBranch: "88-8800", registered: true },
+    { bankBranch: "88-8805", registered: true },
+    { bankBranch: "88-8806", registered: false },
+  ])("登记表补充 $bankBranch → $registered", ({ bankBranch, registered }) => {
     expect(isRegisteredNzBankBranch(account(bankBranch))).toBe(registered);
   });
 
