@@ -7028,7 +7028,9 @@ test.describe.serial("主链路", () => {
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("NZ$0.00");
 
-    // 历史表格新增本次批次的一行：按批次行显示 1 个 Worker，合计 = 实付。
+    // 历史表格新增本次批次的一行：按批次行显示 1 个 Worker。三项合计
+    //（#1443）：还没登记，整笔在「待转账」列，「已转账」与「转账失败」都是
+    // NZ$0.00；批次链接在最后一格（第 7 格）。
     // 点开后抽屉能开能关（抽屉里也有表格，行定位限定在历史小节内）。
     const historySection = page.locator("section", {
       has: page.getByRole("heading", { name: "Payout history" }),
@@ -7036,7 +7038,9 @@ test.describe.serial("主链路", () => {
     const historyRow = historySection.locator("tbody tr").first();
     await expect(historyRow).toBeVisible();
     await expect(historyRow.getByRole("cell").nth(2)).toHaveText("1");
-    await expect(historyRow.getByRole("cell").nth(3)).toHaveText("NZ$107.66");
+    await expect(historyRow.getByRole("cell").nth(3)).toHaveText("NZ$0.00");
+    await expect(historyRow.getByRole("cell").nth(4)).toHaveText("NZ$107.66");
+    await expect(historyRow.getByRole("cell").nth(5)).toHaveText("NZ$0.00");
     await historyRow.click();
 
     const drawer = page.getByRole("dialog");
@@ -7098,13 +7102,13 @@ test.describe.serial("主链路", () => {
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
 
-    // 批次链接（#1310）：历史行最后一格有且只有一个链接 P<seq>，指向批次
-    // 明细页。行本身可点击（开抽屉），键盘激活链接时 Enter 的 keydown 不能
-    // 被父行截走；聚焦与按键沿用上面 CDP 聚焦怪癖的写法（第一下没送到
-    // 就再按一下，最终由下面的全超时断言说了算）。
+    // 批次链接（#1310）：历史行最后一格（七列，#1443 起是第 7 格）有且只有
+    // 一个链接 P<seq>，指向批次明细页。行本身可点击（开抽屉），键盘激活链接时
+    // Enter 的 keydown 不能被父行截走；聚焦与按键沿用上面 CDP 聚焦怪癖的
+    // 写法（第一下没送到就再按一下，最终由下面的全超时断言说了算）。
     const batchPath = `/operator/payouts/${payout.id}`;
     const batchUrl = new RegExp(`${batchPath}$`);
-    const batchLink = historyRow.getByRole("cell").nth(4).getByRole("link");
+    const batchLink = historyRow.getByRole("cell").nth(6).getByRole("link");
     await expect(batchLink).toHaveCount(1);
     await expect(batchLink).toHaveText(`P${payout.seq}`);
     await expect(batchLink).toHaveAttribute("href", batchPath);

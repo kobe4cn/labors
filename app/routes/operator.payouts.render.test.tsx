@@ -2,11 +2,13 @@
 // 文案，以及 #1309 的「缺银行账户」提醒。写法照
 // app/routes/operator.categories.render.test.tsx（createRoutesStub +
 // hydrationData）；组件渲染不碰库，无需 mock。
+// #1443：历史行的三项合计「已转账 / 待转账 / 转账失败」逐格断言；抽屉要
+// 选中行才渲染，底部的三项合计直接对导出的 PayoutTotals 组件渲染。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import OperatorPayoutsPage, { type loader } from "./operator.payouts";
+import OperatorPayoutsPage, { PayoutTotals, type loader } from "./operator.payouts";
 import type { Lang } from "../i18n";
 
 // 夹具直接用 loader 的返回类型（金额仍为 cents）：loader 改了下发的形状，
@@ -29,15 +31,56 @@ const WITH_HISTORY: LoaderData = {
   total: 155_000,
   payoutTotal: 155_000,
   workerCount: 2,
-  lastPayoutAt: "8 Dec 2026, 5:02 pm",
+  lastPayoutAt: "15 Dec 2026, 5:02 pm",
   rows: [
+    {
+      // 财务登记过的批次（#1443）：已转账两行、待转账一行、转账失败一行，
+      // 金额互不相同——哪一项算进了别项都会红。
+      id: "payout-3",
+      seq: 3,
+      at: "15 Dec 2026, 5:02 pm",
+      operatorName: "Operator 3",
+      workerCount: 4,
+      totals: { paid: 11_266, pending: 6_150, failed: 12_000 },
+      lines: [
+        {
+          workerId: "worker-1",
+          workerName: "Worker 1",
+          amount: 10_766,
+          recovered: null,
+          status: "paid",
+        },
+        {
+          workerId: "worker-2",
+          workerName: "Worker 2",
+          amount: 6_150,
+          recovered: 1_00,
+          status: "pending",
+        },
+        {
+          workerId: "worker-3",
+          workerName: "Worker 3",
+          amount: 12_000,
+          recovered: null,
+          status: "failed",
+        },
+        {
+          workerId: "worker-4",
+          workerName: "Worker 4",
+          amount: 500,
+          recovered: null,
+          status: "paid",
+        },
+      ],
+    },
     {
       id: "payout-1",
       seq: 2,
       at: "8 Dec 2026, 5:02 pm",
       operatorName: "Operator 1",
       workerCount: 2,
-      total: 111_50,
+      // 刚建批：整笔在「待转账」，「实付合计」（已转账）是 0。
+      totals: { paid: 0, pending: 111_50, failed: 0 },
       // 新批次（#1307 起）：行来自批次行，带状态。
       lines: [
         {
@@ -62,8 +105,9 @@ const WITH_HISTORY: LoaderData = {
       at: "1 Dec 2026, 5:00 pm",
       operatorName: "Operator 2",
       workerCount: 1,
-      // 旧批次（jsonb lines）：行上没有 status 键。
-      total: 60_00,
+      // 旧批次（jsonb lines）：行上没有 status 键，也没有三项合计（显示
+      // 「—」，不把整笔猜成已转账）。
+      totals: null,
       lines: [
         {
           workerId: "worker-1",
@@ -75,6 +119,34 @@ const WITH_HISTORY: LoaderData = {
     },
   ],
 };
+
+function stripTags(markup: string): string {
+  return markup.replace(/<[^>]+>/g, "");
+}
+
+/** 历史表格的数据行：每格去掉标签后的文字，按页面行序。SSR 只渲染历史
+ *  这一张表（抽屉要选中行才渲染），表头行没有 td、自然被滤掉。 */
+function historyRows(html: string): string[][] {
+  return [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/gs)]
+    .map((row) =>
+      [...row[1]!.matchAll(/<td\b[^>]*>(.*?)<\/td>/gs)].map((cell) =>
+        stripTags(cell[1]!),
+      ),
+    )
+    .filter((cells) => cells.length > 0);
+}
+
+function headerTexts(html: string): string[] {
+  return [...html.matchAll(/<th\b[^>]*>(.*?)<\/th>/gs)].map((match) =>
+    stripTags(match[1]!),
+  );
+}
+
+function paragraphTexts(html: string): string[] {
+  return [...html.matchAll(/<p\b[^>]*>(.*?)<\/p>/gs)].map((match) =>
+    stripTags(match[1]!),
+  );
+}
 
 function renderPayouts(data: LoaderData): string {
   const Stub = createRoutesStub([
@@ -118,28 +190,81 @@ describe("打款页：统计卡", () => {
     expect(html).toContain(">NZ$1,550.00</span>");
     // Worker 数是纯数字节点，不是金额
     expect(html).toMatch(/<p class="[^"]*">2<\/p>/);
-    expect(html).toContain("8 Dec 2026, 5:02 pm");
+    expect(html).toContain("15 Dec 2026, 5:02 pm");
   });
 });
 
 describe("打款页：历史表格", () => {
-  it("表头五列（按顺序）：时间、执行人、Worker 数、总金额、批次；金额列右对齐", () => {
+  it("表头七列（按顺序）：时间、执行人、Worker 数、已转账、待转账、转账失败、批次；数字列右对齐", () => {
     const html = renderPayouts(WITH_HISTORY);
 
     // 按元素取全部表头再比顺序：整段 HTML 里搜字的话，列漏渲染也不会红。
-    expect(
-      [...html.matchAll(/<th\b[^>]*>(.*?)<\/th>/g)].map((match) => match[1]),
-    ).toEqual(["Time", "Run by", "Workers", "Total", "Batch"]);
-    // 金额列的 th / td 都带 text-right tabular-nums（DataTable 的 align）
+    // 三项合计的表头沿用行状态的文案（#1443），和抽屉里逐行的状态对应。
+    expect(headerTexts(html)).toEqual([
+      "Time",
+      "Run by",
+      "Workers",
+      "Transferred",
+      "Pending transfer",
+      "Failed",
+      "Batch",
+    ]);
+    // 数字列（Worker 数 + 三项合计）的 th / td 都带 text-right
+    // tabular-nums（DataTable 的 align）：表头 4 个，数据 3 行 × 4 个。
     expect(html.match(/<th [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
-      2,
-    );
-    expect(html.match(/<td [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
       4,
     );
-    expect(html).toContain(">NZ$111.50</span>");
-    expect(html).toContain(">NZ$60.00</span>");
-    expect(html).toContain(">Operator 2</td>");
+    expect(html.match(/<td [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
+      12,
+    );
+  });
+
+  // #1443（人决定方案 B）：三项合计按行状态各算各的，逐格断言——转账
+  // 失败与待转账的金额不能出现在「已转账」格，三格也不会互相串。
+  it("三项合计逐格断言：同一批里已转账、待转账、转账失败的金额互不混入；全部待转账的批次「已转账」是 NZ$0.00；旧批次三格都是「—」（#1443）", () => {
+    const html = renderPayouts(WITH_HISTORY);
+
+    const rows = historyRows(html);
+    // 先断言三行都在（每行七格），下面的逐格比对才不是空过。
+    expect(rows.map((cells) => cells.length)).toEqual([7, 7, 7]);
+    // 已转账 10,766 + 500、待转账 6,150、转账失败 12,000。
+    expect(rows[0]).toEqual([
+      "15 Dec 2026, 5:02 pm",
+      "Operator 3",
+      "4",
+      "NZ$112.66",
+      "NZ$61.50",
+      "NZ$120.00",
+      "P3",
+    ]);
+    // 失败那一行的 12,000 只在「转账失败」格；两行已转账的合计只在
+    // 「已转账」格。
+    expect(rows[0]!.slice(3, 6)).toEqual([
+      "NZ$112.66",
+      "NZ$61.50",
+      "NZ$120.00",
+    ]);
+    // 刚建批、还没登记：整笔 11,150 在「待转账」，「已转账」与
+    // 「转账失败」都是 NZ$0.00。
+    expect(rows[1]).toEqual([
+      "8 Dec 2026, 5:02 pm",
+      "Operator 1",
+      "2",
+      "NZ$0.00",
+      "NZ$111.50",
+      "NZ$0.00",
+      "P2",
+    ]);
+    // #1307 之前的旧批次没有转账状态：三格都是「—」。
+    expect(rows[2]).toEqual([
+      "1 Dec 2026, 5:00 pm",
+      "Operator 2",
+      "1",
+      "—",
+      "—",
+      "—",
+      "P1",
+    ]);
   });
 
   // #1310：历史行末尾是批次链接 P<seq>，指向批次明细页。每行恰好一个，
@@ -149,6 +274,7 @@ describe("打款页：历史表格", () => {
 
     const links = [...html.matchAll(/<a [^>]*href="([^"]*)"[^>]*>(P\d+)<\/a>/g)];
     expect(links.map((match) => [match[1], match[2]])).toEqual([
+      ["/operator/payouts/payout-3", "P3"],
       ["/operator/payouts/payout-1", "P2"],
       ["/operator/payouts/payout-2", "P1"],
     ]);
@@ -156,11 +282,28 @@ describe("打款页：历史表格", () => {
     expect(html).toContain(">Batch</th></tr>");
   });
 
-  it("zh-CN：批次列的表头是「批次」", () => {
+  it("zh-CN：表头七列是「时间 / 执行人 / 工人数 / 已转账 / 待转账 / 转账失败 / 批次」", () => {
     const html = renderPayouts({ ...WITH_HISTORY, lang: "zh-CN" });
 
+    expect(headerTexts(html)).toEqual([
+      "时间",
+      "执行人",
+      "工人数",
+      "已转账",
+      "待转账",
+      "转账失败",
+      "批次",
+    ]);
     expect(html).toContain(">批次</th></tr>");
     expect(html).not.toContain(">Batch</th>");
+    // 旧表头「总金额」不再出现：合计已拆成三项。
+    expect(html).not.toContain(">总金额</th>");
+    // zh-CN 下三格的金额与「—」和 en 一致（金额仍带 NZ$）。
+    expect(historyRows(html).map((cells) => cells.slice(3, 6))).toEqual([
+      ["NZ$112.66", "NZ$61.50", "NZ$120.00"],
+      ["NZ$0.00", "NZ$111.50", "NZ$0.00"],
+      ["—", "—", "—"],
+    ]);
   });
 
   it("无记录时显示空状态「还没有打款记录」的英文文案", () => {
@@ -178,9 +321,11 @@ describe("打款页：历史表格", () => {
     // 交互由 e2e 覆盖（vitest 环境没有 DOM）。
     expect(html).toContain("Payout detail");
     expect(html).toContain(">Close</button>");
-    // 未选中行：抽屉内容（按 Worker 列头与合计）不在标记里。
+    // 未选中行：抽屉内容（按 Worker 列头与三项合计）不在标记里。
     expect(html).not.toContain(">Worker</th>");
     expect(html).not.toContain("Total paid");
+    expect(html).not.toContain("Total pending transfer");
+    expect(html).not.toContain("Total failed");
     // 历史数据行带 cursor-pointer（可点击提示）。
     expect(html).toMatch(/<tr[^>]*cursor-pointer/);
   });
@@ -190,6 +335,77 @@ describe("打款页：历史表格", () => {
 
     expect(html).toContain("打款明细");
     expect(html).toContain(">关闭</button>");
+  });
+});
+
+// #1443（人决定方案 B）：抽屉底部的合计拆成「实付合计（已转账）/ 待转账
+// 合计 / 转账失败合计」三行，和历史行的三列是同一个 totals。项目没装
+// jsdom，抽屉要选中行才渲染，所以直接渲染导出的 PayoutTotals 组件。
+describe("打款页：抽屉底部的三项合计（#1443）", () => {
+  const MIXED = { paid: 11_266, pending: 6_150, failed: 12_000 };
+  const renderTotals = (totals: typeof MIXED | null, lang: Lang) =>
+    renderToStaticMarkup(<PayoutTotals totals={totals} lang={lang} />);
+
+  it("按已转账、待转账、转账失败的顺序渲染三行，每行是标签 + 金额；失败金额只在「转账失败合计」", () => {
+    const html = renderTotals(MIXED, "en");
+
+    // 先断言恰好三行，再逐行比对文字。
+    const rows = paragraphTexts(html);
+    expect(rows).toHaveLength(3);
+    expect(rows).toEqual([
+      "Total paidNZ$112.66",
+      "Total pending transferNZ$61.50",
+      "Total failedNZ$120.00",
+    ]);
+  });
+
+  it("全部待转账的批次：「实付合计」是 NZ$0.00，不把待转账的金额算成实付", () => {
+    const html = renderTotals({ paid: 0, pending: 111_50, failed: 0 }, "en");
+
+    expect(paragraphTexts(html)).toEqual([
+      "Total paidNZ$0.00",
+      "Total pending transferNZ$111.50",
+      "Total failedNZ$0.00",
+    ]);
+  });
+
+  it("只有转账失败的批次：「实付合计」是 NZ$0.00", () => {
+    const html = renderTotals({ paid: 0, pending: 0, failed: 12_000 }, "en");
+
+    expect(paragraphTexts(html)).toEqual([
+      "Total paidNZ$0.00",
+      "Total pending transferNZ$0.00",
+      "Total failedNZ$120.00",
+    ]);
+  });
+
+  it("旧批次（totals 为 null）：三行都是「—」", () => {
+    const html = renderTotals(null, "en");
+
+    expect(paragraphTexts(html)).toEqual([
+      "Total paid—",
+      "Total pending transfer—",
+      "Total failed—",
+    ]);
+  });
+
+  it("zh-CN：「实付合计 / 待转账合计 / 转账失败合计」，金额仍带 NZ$", () => {
+    const html = renderTotals(MIXED, "zh-CN");
+
+    expect(paragraphTexts(html)).toEqual([
+      "实付合计NZ$112.66",
+      "待转账合计NZ$61.50",
+      "转账失败合计NZ$120.00",
+    ]);
+    expect(html).not.toContain("Total paid");
+  });
+
+  it("zh-CN 旧批次：三行都是「—」", () => {
+    expect(paragraphTexts(renderTotals(null, "zh-CN"))).toEqual([
+      "实付合计—",
+      "待转账合计—",
+      "转账失败合计—",
+    ]);
   });
 });
 

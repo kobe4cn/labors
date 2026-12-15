@@ -7,6 +7,9 @@
 // 打款不调支付网关（ADR 0015，#1309）：生产环境照样能 Run payout，生成
 // 「待转账」批次，等财务手工转账后登记（#1311）。预览与执行同源
 //（previewPayout）：没有银行账户的 Worker 不进批次，页面上单独列出提醒。
+// 历史行与抽屉的合计是「已转账 / 待转账 / 转账失败」三项（#1443，人决定
+// 方案 B）：「实付合计」只算登记为已转账的行，转账失败的金额不算实付；
+// #1307 之前没有批次行的旧批次三项都显示「—」。只改展示，不碰账本。
 import { useState } from "react";
 import { data, Link, useFetcher, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.payouts";
@@ -22,12 +25,16 @@ import type { Cents } from "../core/money";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { isNothingToPayError } from "../core/marketplace";
 import type { PayoutBatchLine, PayoutLineStatus } from "../core/ports";
+import {
+  sumPayoutLinesByStatus,
+  type PayoutLineTotals,
+} from "../core/payout-totals";
 import { formatErrorForLog } from "../db/db-error-log";
 import { readFormData } from "../form.server";
 import { parseFreeText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
 import { singleString } from "../operator/category-form";
-import { t, userNameKey } from "../i18n";
+import { t, userNameKey, type Lang, type MessageKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
@@ -66,7 +73,10 @@ type PayoutRow = {
   at: string;
   operatorName: string;
   workerCount: number;
-  total: Cents;
+  /** 三项合计「已转账 / 待转账 / 转账失败」（#1443 方案 B）：按批次行的
+   *  转账状态各算各的。#1307 之前的旧批次没有批次行、没有转账状态，
+   *  为 null（页面显示「—」，不编一个）。 */
+  totals: PayoutLineTotals | null;
   lines: PayoutRowLine[];
 };
 
@@ -145,7 +155,9 @@ export async function loader({ request }: Route.LoaderArgs) {
         at: formatDateTime(payout.at, lang),
         operatorName: t(lang, userNameKey(payout.operatorId)),
         workerCount: source.length,
-        total: source.reduce((sum, line) => sum + line.amount, 0),
+        // 三项合计只按批次行的转账状态算：转账失败的金额不进「实付」。
+        // 旧批次没有批次行，也就没有状态数据，合计为 null。
+        totals: lines === undefined ? null : sumPayoutLinesByStatus(lines),
         lines:
           lines === undefined
             ? payout.lines.map((line) => toRowLine(line))
@@ -512,6 +524,62 @@ function BatchLink({ row }: { row: PayoutRow }) {
   );
 }
 
+/** 三项合计的固定顺序：已转账、待转账、转账失败（历史表格的三列与抽屉
+ *  底部的三行都按它）。元素只能是 PayoutLineTotals 的键，写错过不了类型
+ *  检查。 */
+const PAYOUT_TOTAL_STATUSES = [
+  "paid",
+  "pending",
+  "failed",
+] as const satisfies readonly (keyof PayoutLineTotals)[];
+
+/** 一项合计的金额：历史行的格与抽屉底部的行共用，两处必然是同一个数。
+ *  旧批次没有批次行、没有转账状态（合计为 null），显示「—」——不把整笔
+ *  猜成已转账或待转账（#1443 decided 评论）。 */
+function PayoutTotalValue({
+  status,
+  totals,
+  lang,
+}: {
+  status: (typeof PAYOUT_TOTAL_STATUSES)[number];
+  totals: PayoutLineTotals | null;
+  lang: Lang;
+}) {
+  return totals === null ? "—" : <Money cents={totals[status]} lang={lang} />;
+}
+
+/** 抽屉底部的三项合计（#1443 方案 B）：「实付合计」只算登记为已转账的
+ *  行，转账失败的金额另列，待转账的行也单独显示。导出只为渲染测试：
+ *  项目没装 jsdom，抽屉要选中行才渲染。 */
+export function PayoutTotals({
+  totals,
+  lang,
+}: {
+  totals: PayoutLineTotals | null;
+  lang: Lang;
+}) {
+  return (
+    <div className="flex flex-col gap-1 border-t border-border pt-3 text-sm font-semibold">
+      {PAYOUT_TOTAL_STATUSES.map((status) => (
+        <p key={status} className="flex items-center justify-between">
+          <span>{t(lang, PAYOUT_TOTAL_LABELS[status])}</span>
+          <span className="tabular-nums">
+            <PayoutTotalValue status={status} totals={totals} lang={lang} />
+          </span>
+        </p>
+      ))}
+    </div>
+  );
+}
+
+/** 抽屉底部三行的标签：已转账沿用「实付合计 / Total paid」（#376），另
+ *  两项是新增的「…合计」。 */
+const PAYOUT_TOTAL_LABELS = {
+  paid: "operator.payouts.drawer.total",
+  pending: "operator.payouts.drawer.totalPending",
+  failed: "operator.payouts.drawer.totalFailed",
+} as const satisfies Record<(typeof PAYOUT_TOTAL_STATUSES)[number], MessageKey>;
+
 export default function OperatorPayoutsPage() {
   const {
     lang,
@@ -551,12 +619,16 @@ export default function OperatorPayoutsPage() {
       align: "right",
       render: (row) => row.workerCount,
     },
-    {
-      key: "total",
-      header: t(lang, "operator.payouts.column.total"),
-      align: "right",
-      render: (row) => <Money cents={row.total} lang={lang} />,
-    },
+    // 三项合计（#1443 方案 B）：原来的「总金额」一列拆成已转账、待转账、
+    // 转账失败三列，表头沿用行状态的文案，和抽屉里逐行的状态对应。
+    ...PAYOUT_TOTAL_STATUSES.map((status) => ({
+      key: status,
+      header: t(lang, `operator.payouts.lineStatus.${status}`),
+      align: "right" as const,
+      render: (row: PayoutRow) => (
+        <PayoutTotalValue status={status} totals={row.totals} lang={lang} />
+      ),
+    })),
     {
       key: "batch",
       header: t(lang, "operator.payouts.column.batch"),
@@ -565,7 +637,8 @@ export default function OperatorPayoutsPage() {
   ];
 
   // 抽屉里的按 Worker 明细（#376 decided 评论）：实付是 line.amount（已扣
-  // Recovery），扣回没有时显示「—」；合计只算实付，与历史行的总金额一致。
+  // Recovery），扣回没有时显示「—」；底部是三项合计，与历史行的三列同
+  // 一个 totals。
   // 状态来自批次行（#1307）：旧批次没有批次行，显示「—」。
   const drawerColumns: DataTableColumn<PayoutRow["lines"][number]>[] = [
     {
@@ -736,12 +809,7 @@ export default function OperatorPayoutsPage() {
               getRowKey={(line) => line.workerId}
               empty={null}
             />
-            <p className="flex items-center justify-between border-t border-border pt-3 text-sm font-semibold">
-              <span>{t(lang, "operator.payouts.drawer.total")}</span>
-              <span className="tabular-nums">
-                <Money cents={selected.total} lang={lang} />
-              </span>
-            </p>
+            <PayoutTotals totals={selected.totals} lang={lang} />
           </div>
         ) : null}
       </Drawer>

@@ -349,12 +349,17 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     const after = await operatorPayouts.loader(
       payoutsLoaderArgs({ Cookie: cookie }),
     );
-    // 历史行按批次行显示（#1309）：Worker 数与合计就是弹窗里的那两个数，
-    // 每行带状态（刚建批是「待转账」，等财务登记，#1311）。
+    // 历史行按批次行显示（#1309）：Worker 数就是弹窗里的那个数，每行带
+    // 状态（刚建批是「待转账」，等财务登记，#1311）。三项合计（#1443 方案
+    // B）：还没登记时全部算「待转账」，「实付合计」（已转账）是 0。
     expect(after.rows).toHaveLength(1);
     expect(after.rows[0]!.at).toBe(formatDateTime(NOW, "en"));
     expect(after.rows[0]!.workerCount).toBe(2);
-    expect(after.rows[0]!.total).toBe(before.payoutTotal);
+    expect(after.rows[0]!.totals).toEqual({
+      paid: 0,
+      pending: before.payoutTotal,
+      failed: 0,
+    });
     expect(after.rows[0]!.lines).toEqual([
       { workerId: "w1", workerName: "Unknown user", amount: 5_000, recovered: 5_000, status: "pending" },
       { workerId: "w2", workerName: "Unknown user", amount: 5_500, recovered: null, status: "pending" },
@@ -452,7 +457,8 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       at: formatDateTime(latest, "en"),
       operatorName: "Operator 1",
       workerCount: 1,
-      total: 10_000,
+      // 刚建批：整笔 10_000 都在「待转账」。
+      totals: { paid: 0, pending: 10_000, failed: 0 },
       lines: [
         { workerId: "w1", workerName: "Unknown user", amount: 10_000, recovered: null, status: "pending" },
       ],
@@ -474,7 +480,9 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       at: formatDateTime(earlier, "en"),
       operatorName: "Operator 2",
       workerCount: 2,
-      total: 11_150,
+      // 旧批次没有批次行，也就没有转账状态：三项合计不下发（页面显示
+      // 「—」），不把整笔猜成已转账或待转账（#1443 decided 评论）。
+      totals: null,
       lines: [
         { workerId: "w1", workerName: "Unknown user", amount: 6_000, recovered: null },
         { workerId: "w2", workerName: "Unknown user", amount: 5_150, recovered: null },
@@ -566,12 +574,13 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     const payableAfter = balances(await state.repo!.listLedgerEntries());
     expect(payableAfter.get("PAYABLE:worker-2")).toBe(payableBefore.get("PAYABLE:worker-2"));
     expect(payableAfter.get("PAYABLE:worker-2")).toBe(5_500);
-    // 历史多一批：1 个 Worker、10_000，行状态「待转账」。
+    // 历史多一批：1 个 Worker、10_000，行状态「待转账」，整笔在「待转账」
+    // 合计里。
     expect(after.rows).toHaveLength(1);
     expect(after.rows[0]).toMatchObject({
       operatorName: "Operator 1",
       workerCount: 1,
-      total: 10_000,
+      totals: { paid: 0, pending: 10_000, failed: 0 },
       lines: [
         { workerId: "worker-1", workerName: "Worker 1", amount: 10_000, status: "pending" },
       ],
@@ -630,6 +639,71 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     ]);
     // toEqual 把缺键和值为 undefined 看成一样：旧批次的行单独断言没有键。
     expect(data.rows[0]!.lines[0]).not.toHaveProperty("status");
+  });
+
+  // #1443（人决定方案 B）：历史行的三项合计按批次行的转账状态各算各的。
+  // 同一批里三种行都有，金额互不相同，哪一项算错都会红；「实付合计」
+  //（已转账）不含待转账与转账失败的行。
+  it("历史行的三项合计按行状态各算各的：同一批里已转账、待转账、转账失败的金额互不混入（#1443）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    // 三位有银行账户的 Worker 各有一单已验收（金额互不相同）：一次建批
+    // 出三行。
+    await bankedWorker("w1", "+64210000012");
+    await bankedWorker("w2", "+64210000013");
+    await bankedWorker("w3", "+64210000014");
+    await acceptedJob(getServerMarketplace(), "w1", 10_766);
+    await acceptedJob(getServerMarketplace(), "w2", 6_150);
+    await acceptedJob(getServerMarketplace(), "w3", 12_000);
+    await getServerMarketplace().runPayout("operator-1");
+    // 建批后整批都在「待转账」。
+    const before = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    expect(before.rows).toHaveLength(1);
+    expect(before.rows[0]!.workerCount).toBe(3);
+    expect(before.rows[0]!.totals).toEqual({
+      paid: 0,
+      pending: 28_916,
+      failed: 0,
+    });
+
+    // 财务登记后（w1 已转账、w3 转账失败、w2 还没登记）：登记入口在
+    // #1311，这里把行改成登记后的状态，写法同上一个用例。
+    const listPayoutLines = state.repo!.listPayoutLines.bind(state.repo!);
+    vi.spyOn(state.repo!, "listPayoutLines").mockImplementation(async () => {
+      const lines = await listPayoutLines();
+      const statusOf: Record<string, "paid" | "pending" | "failed"> = {
+        "w1": "paid",
+        "w2": "pending",
+        "w3": "failed",
+      };
+      return lines.map((line) => ({ ...line, status: statusOf[line.workerId]! }));
+    });
+
+    const after = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+
+    expect(after.rows).toHaveLength(1);
+    expect(after.rows[0]!.workerCount).toBe(3);
+    expect(after.rows[0]!.totals).toEqual({
+      paid: 10_766,
+      pending: 6_150,
+      failed: 12_000,
+    });
+    // 行上带的状态与合计的口径一致（抽屉逐行显示用）。
+    expect(
+      after.rows[0]!.lines.map((line) => [line.workerId, line.amount, line.status]),
+    ).toEqual([
+      ["w1", 10_766, "paid"],
+      ["w2", 6_150, "pending"],
+      ["w3", 12_000, "failed"],
+    ]);
   });
 
   it("历史行带 lines（预置名、amount、recovered），序列化结果不含 reference（#376）", async () => {

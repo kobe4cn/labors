@@ -182,7 +182,8 @@ export default {
   "operator.payouts.column.time": "Time",
   "operator.payouts.column.runBy": "Run by",
   "operator.payouts.column.workers": "Workers",
-  "operator.payouts.column.total": "Total",
+  // 历史表格原来的「总金额」一列（#1443）拆成已转账、待转账、转账失败
+  // 三列，表头直接复用下面 operator.payouts.lineStatus.* 的文案。
   // 行尾的批次链接 P<批次序号>（#1310），点开批次明细页。
   "operator.payouts.column.batch": "Batch",
   "operator.payouts.empty": "No payouts yet.",
@@ -210,14 +211,18 @@ export default {
     "There is nothing to pay out right now. It may already have been paid out — refresh to see the latest batch.",
   "operator.payouts.error.payoutFailed":
     "The payout failed. Check the server logs and try again.",
-  // Per-batch drawer (#376): paid amounts per Worker; the total counts the
-  // paid amounts only (this ticket's decided comment) and matches the
-  // history row's total. The close button reuses common.ui.close.
+  // Per-batch drawer (#376): paid amounts per Worker and, at the bottom,
+  // three totals (#1443, human decision B): "Total paid" counts the lines
+  // recorded as transferred only; lines pending transfer and lines whose
+  // transfer failed get their own totals, matching the three history
+  // columns. The close button reuses common.ui.close.
   "operator.payouts.drawer.title": "Payout detail",
   "operator.payouts.drawer.column.worker": "Worker",
   "operator.payouts.drawer.column.paid": "Paid",
   "operator.payouts.drawer.column.recovered": "Recovered",
   "operator.payouts.drawer.total": "Total paid",
+  "operator.payouts.drawer.totalPending": "Total pending transfer",
+  "operator.payouts.drawer.totalFailed": "Total failed",
   // Transfer status of a batch line (#1307): pending until finance records
   // the result (#1311). Batches from before #1307 have no status and show
   // an em dash.
