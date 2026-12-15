@@ -454,7 +454,8 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     serviceFeeCents: 2_500,
     publishServiceFeeCents: 2_500,
   };
-  /** 价格卡不是 PriceBreakdown 的状态（#783：已取消的单不渲染）。 */
+  /** 已记账、照旧渲染价格卡的状态（合计标签不变）。已取消的单不渲染
+   *  PriceBreakdown（#783），不在这里。 */
   const POSTED_STATUSES = ["open", "grabbed", "expired", "accepted"] as const;
 
   it("en 待付款：三行依次是付款记录的 Job 价格、Service Fee 和合计，合计标签是「Total due (awaiting payment)」；页面不出现 NZ$0.00", () => {
