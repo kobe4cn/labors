@@ -2,8 +2,8 @@
 // 逐条原路退回该 Job 的 PaymentIntent，幂等键是分录 id。规则经
 // createMarketplace 的 dueRules 注入，与 jobExpiryRule 同一轮执行，测试
 // 用 FakeClock 推进后调 advanceToNow 验证（结构同 job-expiry.test.ts）。
-// 生产 dueRules 的接入是后续子票，本文件只验证规则本身。
-import { describe, expect, it, vi } from "vitest";
+// 生产 dueRules 的接入在 marketplace.server.test.ts 验证（#863）。
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   FakeClock,
@@ -18,6 +18,13 @@ import { jobExpiryRule } from "./job-expiry";
 import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
 import { refundDispatchRule } from "./refund-dispatch";
+
+// 用例里的 vi.spyOn（console.error、网关的 refund、Repository 的落记录）
+// 用完就还原：不还原的话 console.error 的替身会漏到后面的用例，后面
+// 用例里真正的失败日志被吞掉、断言「没打日志」也会空过
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 const START = new Date("2026-12-09T08:00:00.000Z");
@@ -198,11 +205,12 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
       payments.refunds.map((refund) => refund.paymentIntentId),
     ).toEqual([second.intentId, second.intentId]);
 
-    // 日志只写分录 id、job id 与错误类型，不打金额和 message。也不打
-    // 「refund succeeded but record failed」：那是退款已发出的告警
+    // 日志写分录 id、job id、PaymentIntent id 与错误类型，不打金额和
+    // message。也不打「refund succeeded but record failed」：那是退款已
+    // 发出的告警
     expect(error).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(
-      `refund dispatch failed for entry ${failedEntry.id} (job ${first.job.id}): Error`,
+      `refund dispatch failed for entry ${failedEntry.id} (job ${first.job.id}, paymentIntent ${first.intentId}): Error`,
     );
     const logged = error.mock.calls.flat().join(" ");
     expect(logged).not.toContain("refund succeeded but record failed");
@@ -228,6 +236,62 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     const keys = payments.refunds.map((refund) => refund.idempotencyKey);
     expect(new Set(keys).size).toBe(4);
     // 补发成功，不再告警
+    expect(error).toHaveBeenCalledTimes(1);
+  });
+
+  it("查付款记录抛错：这条分录打「refund dispatch failed」时还拿不到 PaymentIntent id，不写这个字段、也不调网关；下一轮重试补发，总数不重复", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", job.id);
+    const refundEntries = (await marketplace.getLedger()).filter(
+      (entry) => entry.to === "REQUESTER:r1",
+    );
+    expect(refundEntries).toHaveLength(2);
+    // 账本按插入顺序处理：第一条（Secured Amount）查付款记录时抛错，
+    // mockRejectedValueOnce 只拦这一次；第二条重新查得到
+    const failedEntry = refundEntries[0];
+    if (failedEntry === undefined) {
+      throw new Error("refund entry for r1 not found");
+    }
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const paymentLookup = vi
+      .spyOn(repo, "getJobPayment")
+      .mockRejectedValueOnce(new Error("db down"));
+    const refundCalls = vi.spyOn(payments, "refund");
+    clock.advance(3_600_000);
+    await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+
+    // 第一条没调网关：查不到付款记录就不知道退到哪个 PaymentIntent。第二条
+    // 重新查到了付款记录，照常发出
+    expect(paymentLookup).toHaveBeenCalledTimes(2);
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(
+      payments.refunds.map((refund) => [
+        refund.paymentIntentId,
+        refund.idempotencyKey,
+        refund.amount,
+      ]),
+    ).toEqual([[intentId, refundEntries[1]?.id, 530]]);
+    // 只告警一次。PaymentIntent id 还没拿到：告警里不写这个字段，其余
+    // （分录 id、job id、错误类型）照写
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `refund dispatch failed for entry ${failedEntry.id} (job ${job.id}): Error`,
+    );
+    expect(error.mock.calls.flat().join(" ")).not.toContain("paymentIntent");
+    expect(error.mock.calls.flat().join(" ")).not.toContain(intentId);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 下一轮重试：第一条补发到同一个 PaymentIntent。两条各退一次，没有
+    // 重复；补发成功，不再告警
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(payments.refunds).toHaveLength(2);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(
+      new Set(refundEntries.map((entry) => entry.id)),
+    );
     expect(error).toHaveBeenCalledTimes(1);
   });
 
@@ -285,7 +349,7 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     // 只告警一次，是新文案：和「退款没发出」的 refund dispatch failed 分开
     expect(error).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(
-      `refund succeeded but record failed for entry ${failedEntry.id} (job ${first.job.id}, reference ${refunded.reference}): Error`,
+      `refund succeeded but record failed for entry ${failedEntry.id} (job ${first.job.id}, paymentIntent ${first.intentId}, reference ${refunded.reference}): Error`,
     );
     // 不写金额和 message
     const logged = error.mock.calls.flat().join(" ");
@@ -699,7 +763,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     // 是「没退出去、没记上」那一种告警，不是封顶告警
     expect(error).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(
-      `refund dispatch failed for entry ${extra.id} (job ${job.id}): Error`,
+      `refund dispatch failed for entry ${extra.id} (job ${job.id}, paymentIntent ${intentId}): Error`,
     );
 
     // 下一轮重试：差额记录写成，这时才打封顶告警
@@ -743,7 +807,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     expect(shortfallRecord).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(
-      `refund succeeded but record failed for entry ${first.id} (job ${job.id}, reference ${payments.refunds[0]?.reference}): Error`,
+      `refund succeeded but record failed for entry ${first.id} (job ${job.id}, paymentIntent ${intentId}, reference ${payments.refunds[0]?.reference}): Error`,
     );
 
     clock.advance(3_600_000);
@@ -802,8 +866,8 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     expect(shortfallRecord).not.toHaveBeenCalled();
     expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
     expect(error).toHaveBeenCalledTimes(1);
-    expect(error.mock.calls.flat().join(" ")).toContain(
-      "refund dispatch failed",
+    expect(error).toHaveBeenCalledWith(
+      `refund dispatch failed for entry ${over.id} (job ${job.id}, paymentIntent ${intentId}): Error`,
     );
 
     clock.advance(3_600_000);
