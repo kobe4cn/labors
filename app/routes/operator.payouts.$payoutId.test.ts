@@ -450,6 +450,19 @@ describe("/operator/payouts/:payoutId 明细页：财务", () => {
     //（不自动改掉、不删）。
     expect(await storedAccounts()).toEqual(accountsBefore);
     expect(await batchAccounts()).toEqual(batchBefore);
+
+    // 付款文件 CSV 不受标记影响（#1605 验收补）：范围外的行与范围内的行
+    // 一样只有六列，不带提示文字，账号原样输出。
+    const { body } = await readCsv(
+      await routes.payoutCsv.loader(csvArgs(payout.id, cookie)),
+    );
+    expect(csvRows(body)).toEqual([
+      CSV_HEADER,
+      "Worker worker-1,12-3456-0000001-000,100.00,Labors,Payout,P1-1",
+      '"Li, Ming",99-8888-7777777-000,55.00,Labors,Payout,P1-2',
+      '"Wang, Lei",12-9999-0000003-000,33.00,Labors,Payout,P1-3',
+      "",
+    ]);
   });
 
   it("旧批次（只有 jsonb lines、没有批次行）：lines 为空", async () => {
