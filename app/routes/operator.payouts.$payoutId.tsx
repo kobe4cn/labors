@@ -2,9 +2,11 @@
 // 供财务对照着逐笔手工转账；付款文件在子路由 /csv（上传网银做批量
 // 付款）。表格按行号列出每行建批时的户名快照、完整账号、金额、
 // Particulars / Code / Reference 与批次行状态（ADR 0015）。
-// #1441 起逐行登记转账结果（#1312 拆 2/3，全批登记在 #1442）：待转账的行
-// 有两个表单——「已转账」（银行流水号选填）、「转账失败」（原因必填）；
-// 已登记的行显示操作人、时间与流水号或原因。权限判断在命令层
+// #1441 起逐行登记转账结果（#1312 拆 2/3）：待转账的行有两个表单——「已
+// 转账」（银行流水号选填）、「转账失败」（原因必填）；已登记的行显示操作
+// 人、时间与流水号或原因。#1442 起表格上方另有全批登记（#1312 拆 3/3）：
+// 「全批已转账」「全批转账失败」只登记仍是待转账的行，已登记过的行跳过，
+// 页面提示登记了几行、跳过了几行。权限判断在命令层
 //（#1440），流水号与原因的校验在 core（控制字符、长度、非字符串），路由
 // 只做跨站检查、批次 id 形状、表单字段的单值字符串形态与错误映射，
 // 内容不重复校验。
@@ -33,6 +35,7 @@ import {
   isPayoutLineNotFoundError,
   isPayoutResultInputError,
   MAX_BANK_REFERENCE_LENGTH,
+  type PayoutBatchResultCounts,
 } from "../core/payout-result";
 import { readFormData } from "../form.server";
 import { t, userNameKey, type Lang } from "../i18n";
@@ -148,13 +151,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
  *  （operator.payoutBatch.error.*）。不回显用户填的原文（ADR 0013）。 */
 const RECORD_ERRORS = [
   "reasonRequired",
+  "batchReasonRequired",
   "invalidInput",
   "alreadyRecorded",
 ] as const;
 
 type RecordError = (typeof RECORD_ERRORS)[number];
 
-type RecordActionResult = { error: RecordError };
+/** action 的返回：登记被拒（error），或全批登记成功（batchResult：登记数与
+ *  跳过数，#1442）。逐行登记成功返回 data(null)。 */
+type RecordActionResult =
+  | { error: RecordError }
+  | { batchResult: PayoutBatchResultCounts };
 
 function isRecordError(value: unknown): value is RecordError {
   return (
@@ -182,10 +190,140 @@ function recordErrorMessage(lang: Lang, error: RecordError): string {
   switch (error) {
     case "reasonRequired":
       return t(lang, "operator.payoutBatch.error.reasonRequired");
+    case "batchReasonRequired":
+      return t(lang, "operator.payoutBatch.error.batchReasonRequired");
     case "invalidInput":
       return t(lang, "operator.payoutBatch.error.invalidInput");
     case "alreadyRecorded":
       return t(lang, "operator.payoutBatch.error.alreadyRecorded");
+  }
+}
+
+/** actionData 过了序列化，batchResult 只能当 unknown 读：登记数与跳过数必须
+ *  都是非负整数才用，其余（正常不会出现）回落到无提示，不让页面 500
+ *  （同 recordErrorOf，#226）。 */
+function batchResultOf(
+  actionData: unknown,
+): PayoutBatchResultCounts | undefined {
+  if (
+    typeof actionData !== "object" ||
+    actionData === null ||
+    !("batchResult" in actionData)
+  ) {
+    return undefined;
+  }
+  const raw: unknown = actionData.batchResult;
+  if (
+    typeof raw !== "object" ||
+    raw === null ||
+    !("recorded" in raw) ||
+    !("skipped" in raw)
+  ) {
+    return undefined;
+  }
+  return isCount(raw.recorded) && isCount(raw.skipped)
+    ? { recorded: raw.recorded, skipped: raw.skipped }
+    : undefined;
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** 全批登记的结果提示：t() 不支持插值，占位符自己替换（split / join，值里
+ *  的 $ 等字符不会被当成替换模式，写法同 notifications-page.server）。 */
+function batchResultMessage(
+  lang: Lang,
+  counts: PayoutBatchResultCounts,
+): string {
+  return t(lang, "operator.payoutBatch.record.batchResult")
+    .split("{recorded}")
+    .join(String(counts.recorded))
+    .split("{skipped}")
+    .join(String(counts.skipped));
+}
+
+/** 全批登记的两个 intent（#1442）。 */
+const BATCH_INTENTS = ["batch-paid", "batch-failed"] as const;
+
+type BatchIntent = (typeof BATCH_INTENTS)[number];
+
+/** 组件也用它判断正在提交的是不是全批表单，所以导出。 */
+export function batchIntentOf(value: unknown): BatchIntent | undefined {
+  return typeof value === "string" &&
+    (BATCH_INTENTS as readonly string[]).includes(value)
+    ? (value as BatchIntent)
+    : undefined;
+}
+
+/** core 拒绝登记时的结果（逐行与全批共用）：输入不合法 400（原因没填单独
+ *  提示原因必填，逐行 / 全批各一句）、行或批次不存在 404（抛出）、这一行
+ *  已登记过 409（全批登记走不到：被别处抢先登记的行算跳过）；其余原样抛出。 */
+function recordRejection(
+  error: unknown,
+  batch: boolean,
+  reason: string | undefined,
+): { result: RecordActionResult; status: 400 | 409 } {
+  if (isPayoutResultInputError(error)) {
+    // 「转账失败」没填原因单独提示原因必填；其余（流水号或原因含控制
+    // 字符 / 超长 / 非字符串、lineId 形状不对、已转账带了原因）都是输入不合法。
+    const reasonMissing =
+      error.code === "invalid_reason" && (reason ?? "").trim() === "";
+    return reasonMissing
+      ? {
+          result: { error: batch ? "batchReasonRequired" : "reasonRequired" },
+          status: 400,
+        }
+      : { result: { error: "invalidInput" }, status: 400 };
+  }
+  // 行不存在或不属于这个批次、批次不存在：404（不从错误类型上暴露别的批次的行）。
+  if (isPayoutLineNotFoundError(error)) {
+    throw data(null, { status: 404 });
+  }
+  // 这一行已经登记过（含两次提交的后到者）：账本与登记表都没动。
+  if (isPayoutLineAlreadySettledError(error)) {
+    return { result: { error: "alreadyRecorded" }, status: 409 };
+  }
+  throw error;
+}
+
+function rejectedData(rejection: {
+  result: RecordActionResult;
+  status: number;
+}) {
+  return data(rejection.result, { status: rejection.status });
+}
+
+/** 全批登记（#1442，ADR 0015）：只调一次 recordPayoutBatchResult——由它在
+ *  一把锁里登记仍是「待转账」的行、跳过已登记过的行并返回登记数与跳过数，
+ *  不在路由里逐行循环。全批 intent 不读 lineId，两个表单也互不放对方的
+ *  字段：「全批已转账」只带流水号，「全批转账失败」只带原因。 */
+async function recordBatch(
+  payoutId: string,
+  user: Awaited<ReturnType<typeof requireOperator>>,
+  intent: BatchIntent,
+  form: FormData,
+) {
+  const paid = intent === "batch-paid";
+  const bankReference = paid ? optionalField(form, "reference") : undefined;
+  const reason = paid ? undefined : optionalField(form, "reason");
+  if (bankReference === null || reason === null) {
+    return data({ error: "invalidInput" } satisfies RecordActionResult, {
+      status: 400,
+    });
+  }
+  try {
+    const batchResult = await commandsFor(
+      user,
+      getServerMarketplace(),
+    ).recordPayoutBatchResult(payoutId, {
+      outcome: paid ? "paid" : "failed",
+      bankReference,
+      reason,
+    });
+    return data({ batchResult } satisfies RecordActionResult);
+  } catch (error) {
+    return rejectedData(recordRejection(error, true, reason));
   }
 }
 
@@ -215,9 +353,13 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const form = await readFormData(request);
   // intent 严格取值：恰好一个值且完全相等，空串、大小写变体、重复键、File
-  // 一律 400（batch-* 全批登记在 #1442）。
+  // 一律 400。
   const intents = form.getAll("intent");
   const rawIntent = intents.length === 1 ? intents[0] : undefined;
+  const batchIntent = batchIntentOf(rawIntent);
+  if (batchIntent !== undefined) {
+    return recordBatch(payoutId, user, batchIntent, form);
+  }
   let outcome: PayoutLineOutcome;
   if (rawIntent === "line-paid") {
     outcome = "paid";
@@ -245,29 +387,7 @@ export async function action({ request, params }: Route.ActionArgs) {
       { lineId, outcome, bankReference, reason },
     );
   } catch (error) {
-    if (isPayoutResultInputError(error)) {
-      // 「转账失败」没填原因单独提示原因必填；其余（流水号或原因含控制
-      // 字符 / 超长 / 非字符串、lineId 形状不对、已转账带了原因）都是输入不合法。
-      const reasonMissing =
-        error.code === "invalid_reason" && (reason ?? "").trim() === "";
-      return data(
-        {
-          error: reasonMissing ? "reasonRequired" : "invalidInput",
-        } satisfies RecordActionResult,
-        { status: 400 },
-      );
-    }
-    // 行不存在或不属于这个批次：404（不从错误类型上暴露别的批次的行）。
-    if (isPayoutLineNotFoundError(error)) {
-      throw data(null, { status: 404 });
-    }
-    // 这一行已经登记过（含两次提交的后到者）：账本与登记表都没动。
-    if (isPayoutLineAlreadySettledError(error)) {
-      return data({ error: "alreadyRecorded" } satisfies RecordActionResult, {
-        status: 409,
-      });
-    }
-    throw error;
+    return rejectedData(recordRejection(error, false, reason));
   }
   return data(null);
 }

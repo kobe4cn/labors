@@ -1294,3 +1294,228 @@ describe.each(RECORD_ENTRANCES)("$name：逐行登记的财务门禁", (entrance
     expect(await lineStatusesOf(payout.id)).toEqual(["paid", "pending"]);
   });
 });
+
+// ---- 全批登记转账结果（#1442，ADR 0015）：action 契约 ----------------------
+// batch-paid / batch-failed 不读 lineId：流水号只属于「全批已转账」，原因
+// 只属于「全批转账失败」。路由只调一次 recordPayoutBatchResult，登记数与
+// 跳过数原样返回给页面；已登记过的行状态与登记记录都不变。
+
+type BatchIntent = "batch-paid" | "batch-failed";
+
+/** 全批表单：只带自己的那个字段（value 为 undefined 时不带）。 */
+function batchForm(intent: BatchIntent, value?: string): FormData {
+  const form = recordForm(["intent", intent]);
+  if (value !== undefined) {
+    form.set(intent === "batch-paid" ? "reference" : "reason", value);
+  }
+  return form;
+}
+
+/** 批次各行的登记记录，按行号（每行至多一条；没有时是 undefined）。 */
+async function resultsOf(payoutId: string) {
+  const routes = await loadRoutes();
+  const batch = await routes.getServerMarketplace().getPayoutBatch(payoutId);
+  if (batch === undefined) {
+    throw new Error("批次读不回来");
+  }
+  const results = await state.repo!.listPayoutLineResults();
+  return batch.lines.map((line) => {
+    const own = results.filter((result) => result.payoutLineId === line.id);
+    expect(own.length).toBeLessThanOrEqual(1);
+    return own[0];
+  });
+}
+
+/** 三行的批次（runBatch 只能在还没有批次时建）。 */
+async function seedThreeLineBatch() {
+  const { cookie } = await createFinanceOperator();
+  const payoutId = await runBatch(cookie, [1_000, 2_000, 3_000]);
+  const routes = await loadRoutes();
+  const batch = (await routes.getServerMarketplace().getPayoutBatch(payoutId))!;
+  return { cookie, payoutId, batchPage: routes.batchPage, lines: batch.lines };
+}
+
+describe("/operator/payouts/:payoutId 全批登记：财务登记成功", () => {
+  it("先逐行登记一行，再全批已转账（带流水号）：登记 2 行、跳过 1 行；待转账的两行变已转账并各记这个流水号，先登记那一行的状态与登记记录完全不变", async () => {
+    const { cookie, payoutId, batchPage, lines } = await seedThreeLineBatch();
+    const first = lines[0]!;
+    const second = lines[1]!;
+    const third = lines[2]!;
+    expect(
+      (
+        await callRecord(
+          recordArgs(
+            payoutId,
+            { Cookie: cookie },
+            { body: recordForm(["intent", "line-failed"], ["lineId", first.id], ["reason", "Account closed"]) },
+          ),
+        )
+      ).status,
+    ).toBe(200);
+    const settledFirst = (await resultsOf(payoutId))[0];
+    expect(settledFirst).toMatchObject({
+      payoutLineId: first.id,
+      outcome: "failed",
+      reason: "Account closed",
+    });
+
+    const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+
+    const result = await batchPage.action(
+      recordArgs(
+        payoutId,
+        { Cookie: cookie },
+        { body: batchForm("batch-paid", "  TX-BATCH  ") },
+      ),
+    );
+
+    expect(actionDataOf(result)).toEqual({
+      batchResult: { recorded: 2, skipped: 1 },
+    });
+    expect(await lineStatusesOf(payoutId)).toEqual(["failed", "paid", "paid"]);
+    const after = await resultsOf(payoutId);
+    // 先登记的那一行：状态与登记记录前后完全一样（不是被重新登记）。
+    expect(after[0]).toEqual(settledFirst);
+    expect(after.slice(1)).toEqual([
+      {
+        id: expect.any(String),
+        payoutLineId: second.id,
+        outcome: "paid",
+        bankReference: "TX-BATCH",
+        operatorId: "operator-1",
+        at: PAYOUT_ROUTE_NOW,
+      },
+      {
+        id: expect.any(String),
+        payoutLineId: third.id,
+        outcome: "paid",
+        bankReference: "TX-BATCH",
+        operatorId: "operator-1",
+        at: PAYOUT_ROUTE_NOW,
+      },
+    ]);
+    // 账本：登记的两行各记一笔 PAYOUT_PENDING → PAIDOUT（金额 = 行金额），
+    // 跳过的那一行没有新分录；已打款累计随之增加。
+    const ledger = await state.repo!.listLedgerEntries();
+    expect(ledger).toHaveLength(ledgerBefore + 2);
+    expect(ledger.slice(-2)).toEqual([
+      expect.objectContaining({
+        from: "PAYOUT_PENDING:batch-worker-2",
+        to: "PAIDOUT:batch-worker-2",
+        amount: 2_000,
+      }),
+      expect.objectContaining({
+        from: "PAYOUT_PENDING:batch-worker-3",
+        to: "PAIDOUT:batch-worker-3",
+        amount: 3_000,
+      }),
+    ]);
+    expect(await paidTotalOf("batch-worker-2")).toBe(2_000);
+    expect(await paidTotalOf("batch-worker-3")).toBe(3_000);
+    expect(await paidTotalOf("batch-worker-1")).toBe(0);
+
+    // 明细页下发登记后的状态与登记信息。
+    const page = await batchPage.loader(pageArgs(payoutId, cookie));
+    expect(page.lines.map((row) => [row.status, row.record?.bankReference])).toEqual([
+      ["failed", undefined],
+      ["paid", "TX-BATCH"],
+      ["paid", "TX-BATCH"],
+    ]);
+  });
+
+  it("全批转账失败（一个原因）：待转账的三行都变转账失败、各记同一个原因，账本各记一笔 PAYOUT_PENDING → PAYABLE，已打款累计不变", async () => {
+    const { cookie, payoutId, batchPage, lines } = await seedThreeLineBatch();
+
+    const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+
+    const result = await batchPage.action(
+      recordArgs(
+        payoutId,
+        { Cookie: cookie },
+        { body: batchForm("batch-failed", "Bank rejected the batch") },
+      ),
+    );
+
+    expect(actionDataOf(result)).toEqual({
+      batchResult: { recorded: 3, skipped: 0 },
+    });
+    expect(await lineStatusesOf(payoutId)).toEqual(["failed", "failed", "failed"]);
+    expect(await resultsOf(payoutId)).toEqual(
+      lines.map((line) => ({
+        id: expect.any(String),
+        payoutLineId: line.id,
+        outcome: "failed",
+        reason: "Bank rejected the batch",
+        operatorId: "operator-1",
+        at: PAYOUT_ROUTE_NOW,
+      })),
+    );
+    const ledger = await state.repo!.listLedgerEntries();
+    expect(ledger).toHaveLength(ledgerBefore + 3);
+    expect(ledger.slice(-3)).toEqual(
+      ["batch-worker-1", "batch-worker-2", "batch-worker-3"].map((workerId) =>
+        expect.objectContaining({
+          from: `PAYOUT_PENDING:${workerId}`,
+          to: `PAYABLE:${workerId}`,
+          at: PAYOUT_ROUTE_NOW,
+        }),
+      ),
+    );
+    expect(await paidTotalOf("batch-worker-1")).toBe(0);
+    expect(await paidTotalOf("batch-worker-2")).toBe(0);
+    expect(await paidTotalOf("batch-worker-3")).toBe(0);
+  });
+
+  it("全批已转账不带流水号：登记成功，登记记录上没有 bankReference 键", async () => {
+    const { cookie, payoutId, batchPage } = await seedThreeLineBatch();
+
+    const result = await batchPage.action(
+      recordArgs(payoutId, { Cookie: cookie }, { body: batchForm("batch-paid", "") }),
+    );
+
+    expect(actionDataOf(result)).toEqual({
+      batchResult: { recorded: 3, skipped: 0 },
+    });
+    for (const stored of await state.repo!.listPayoutLineResults()) {
+      expect(stored).not.toHaveProperty("bankReference");
+      expect(stored).not.toHaveProperty("reason");
+    }
+    expect(await lineStatusesOf(payoutId)).toEqual(["paid", "paid", "paid"]);
+  });
+
+  it(".data 请求与页面请求行为一致：全批登记成功", async () => {
+    const { cookie, payoutId, batchPage } = await seedThreeLineBatch();
+    const data = RECORD_ENTRANCES[1]!;
+
+    const result = await batchPage.action(
+      recordArgs(
+        payoutId,
+        { Cookie: cookie },
+        { url: data.url(payoutId), body: batchForm("batch-failed", "Account closed") },
+      ),
+    );
+
+    expect(actionDataOf(result)).toEqual({
+      batchResult: { recorded: 3, skipped: 0 },
+    });
+    expect(await lineStatusesOf(payoutId)).toEqual(["failed", "failed", "failed"]);
+  });
+
+  it("全部登记过再全批一次：登记 0 行、跳过 3 行，不报错，批次行、账本分录、登记记录都不变", async () => {
+    const { cookie, payoutId, batchPage } = await seedThreeLineBatch();
+    const submit = (intent: BatchIntent) =>
+      recordArgs(payoutId, { Cookie: cookie }, { body: batchForm(intent) });
+
+    expect((await callRecord(submit("batch-paid"))).status).toBe(200);
+    const settled = await payoutSnapshot();
+
+    const call = await callRecord(submit("batch-paid"));
+
+    expect(call).toEqual({
+      status: 200,
+      data: { batchResult: { recorded: 0, skipped: 3 } },
+    });
+    expect(await payoutSnapshot()).toBe(settled);
+    expect(await lineStatusesOf(payoutId)).toEqual(["paid", "paid", "paid"]);
+  });
+});
