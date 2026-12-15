@@ -33,6 +33,7 @@
 //（一律 503）后显示原文——各页面「只显示原文」的结论和凭据没配时一样，
 // 不会读到本地 .env 里的真 Key。spec 同样读桩的请求记录来断言没出外网。
 import { spawn, type ChildProcess } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { createServer, request as httpRequest } from "node:http";
 import { join } from "node:path";
@@ -57,6 +58,24 @@ import {
 import { s3Env, startS3Stub, type S3Stub } from "../scripts/s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+// 失败时终端只打服务端日志的最后 SERVER_LOG_TAIL 行，完整日志写进
+// test-results/server.log（CI 失败时随 test-results/ 一起上传）。整份日志
+// 打到终端会一次撑大沙箱 agent 的上下文，定位问题通常只要最后一段。
+const SERVER_LOG_TAIL = 80;
+const SERVER_LOG_FILE = join("test-results", "server.log");
+
+function tailServerLog(log: string): string {
+  const lines = log.split("\n");
+  if (lines.length <= SERVER_LOG_TAIL) return log;
+  try {
+    mkdirSync("test-results", { recursive: true });
+    writeFileSync(SERVER_LOG_FILE, log);
+  } catch {
+    return log;
+  }
+  return `（共 ${lines.length} 行，只显示最后 ${SERVER_LOG_TAIL} 行，完整日志见 ${SERVER_LOG_FILE}）\n${lines.slice(-SERVER_LOG_TAIL).join("\n")}`;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -522,7 +541,7 @@ async function main(): Promise<number> {
     );
     if (exitCode !== 0 && server) {
       process.stderr.write(
-        `\n服务端日志（playwright 退出码 ${exitCode}）：\n${server.log()}\n`,
+        `\n服务端日志（playwright 退出码 ${exitCode}）：\n${tailServerLog(server.log())}\n`,
       );
     }
     return exitCode;
@@ -530,7 +549,7 @@ async function main(): Promise<number> {
     // ProdServer.start 抛错时 server 还没赋值，跳过打印（start 的错误信息
     // 里已经带了服务端日志）。
     if (server) {
-      process.stderr.write(`\n服务端日志（编排出错）：\n${server.log()}\n`);
+      process.stderr.write(`\n服务端日志（编排出错）：\n${tailServerLog(server.log())}\n`);
     }
     throw error;
   } finally {

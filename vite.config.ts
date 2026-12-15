@@ -45,6 +45,9 @@ export default defineConfig({
     // CI 是生产构建，不经过这里。生产 Web 和调度进程设了它就拒绝启动
     // （app/config/external-services.ts 的 Q1）。读它的代码由支付子票接上。
     env: { PAYMENT_GATEWAY: "fake" },
+    // Sandcastle 沙箱里的 agent（设了 SANDCASTLE_PROFILE）改用 dot：default
+    // 会逐个文件列出通过的用例，整套输出都会进 agent 的上下文；dot 只打失败详情。
+    reporters: process.env.SANDCASTLE_PROFILE ? ["dot"] : ["default"],
     // 整组跳过的测试文件（test-db.ts 的 describePg）不回放被拦截的 console
     // 输出，关掉拦截才能把「跳过 PostgreSQL 测试」的提示送到终端。
     disableConsoleIntercept: true,

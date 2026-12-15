@@ -15,7 +15,12 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   // list 给终端看进度；html 生成 playwright-report/ 供失败后从 Actions
   // artifact 下载排查（CI 没有可开的浏览器，open: never）。
-  reporter: [["list"], ["html", { open: "never" }]],
+  // Sandcastle 沙箱里的 agent（设了 SANDCASTLE_PROFILE）改用 dot：list 每个
+  // 用例一行，整套输出都会进 agent 的上下文；dot 只打失败详情。
+  reporter: [
+    [process.env.SANDCASTLE_PROFILE ? "dot" : "list"],
+    ["html", { open: "never" }],
+  ],
   use: {
     baseURL: process.env.E2E_BASE_URL,
     trace: "retain-on-failure",
