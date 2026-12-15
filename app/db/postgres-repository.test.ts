@@ -24,6 +24,8 @@ import {
   recordPayoutResult,
 } from "../core/payout-result";
 import { getServerMarketplace } from "../core/marketplace.server";
+import { closeServerPhotoStore } from "../photos/photo-store.server";
+import { s3Env, startS3Stub, type S3Stub } from "../../scripts/s3-stub";
 import { createAdvanceScheduler } from "../advance-scheduler.server";
 import { newJobPushRule } from "../core/new-job-push-rule";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
@@ -4286,12 +4288,14 @@ describePg("服务端 Repository 单例重启", () => {
 
 describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
   let pool: Pool;
+  let stub: S3Stub | undefined;
 
   beforeAll(async () => {
     // 本用例自己的查询池；marketplace / repository 单例另经 getServerPool
     // 共用一个池，不与这里的连接混用（同「服务端 Repository 单例重启」）。
     pool = new Pool({ connectionString: pgTestUrl() });
     await runMigrations(pool);
+    stub = await startS3Stub();
   });
 
   beforeEach(async () => {
@@ -4303,11 +4307,20 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
     vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
     vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
     vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+    // 照片存储只有 S3 一条路（#1357，#1302 的 D3）：组装经 getServerPhotoStore
+    // 读 4 个必填的 S3_*，指向本 describe 的 beforeAll 起的进程内桩
+    //（E1）。同样 5 个变量都显式给值，不去读宿主机的 .env。
+    if (stub === undefined) {
+      throw new Error("S3 桩还没起：beforeAll 没跑");
+    }
+    for (const [name, value] of Object.entries(s3Env(stub))) {
+      vi.stubEnv(name, value);
+    }
   });
 
   afterEach(() => {
     // 失败也要恢复：假 Date 泄漏会影响本文件其他用例的 new Date()，
-    // stub 的环境变量会泄漏给后面读 AWS_SMS_* 的用例。
+    // stub 的环境变量会泄漏给后面读 AWS_SMS_* / S3_* 的用例。
     vi.useRealTimers();
     vi.unstubAllEnvs();
   });
@@ -4315,6 +4328,10 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
   afterAll(async () => {
     // marketplace 单例经 getServerRepository 持有的池
     await closeServerRepository();
+    // 照片存储单例持有连到桩的 S3 客户端：先销毁它，再关桩（同
+    // scripts/s3-stub.test.ts）。
+    await closeServerPhotoStore();
+    await stub?.close();
     await pool.end();
   });
 
