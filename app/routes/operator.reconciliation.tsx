@@ -27,23 +27,32 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireOperator(request, "finance");
   const lang = await getLang(request);
   const commands = commandsFor(user, getServerMarketplace());
-  // 固定三次查询（查库次数不随 Worker 数增长）：账本、批次行、批次在这里
-  // 查好，传给纯函数 reconcile。
-  const [entries, lines, payouts] = await Promise.all([
+  // 查询次数固定（不随 Worker 数增长）：账本、批次行、批次在这里查好，
+  // 传给纯函数 reconcile；第四个 previewPayout 固定两次查询（它自己再读
+  // 一次账本、读一次银行账户），这里只取「缺银行账户的 Worker id」给
+  // reconcile——金额仍取上面那份账本，和其他四组同一份快照（#1448）。
+  const [entries, lines, payouts, preview] = await Promise.all([
     commands.getLedger(),
     commands.listPayoutLines(),
     commands.listPayouts(),
+    commands.previewPayout(),
   ]);
   // 第三个参数直接传全部批次：PAIDOUT 的对照值要加上老批次（只有 jsonb
   // lines，#1307 之前）的金额；#1308 起新批次的 jsonb lines 是空数组，
   // 明细在批次行里，不会重复计。
-  const reconciliation = reconcile(entries, lines, payouts);
+  const reconciliation = reconcile(
+    entries,
+    lines,
+    payouts,
+    preview.missingBankAccount,
+  );
   // 显示名走 userNameKey 的静态映射，不查库（写法同 Recovery 处理页），
   // 下发的是名字不是 id。Object.fromEntries 把每个 id 定义成自有属性，
   // 叫 __proto__ 的 id 也不会落到对象原型上。
   const workerIds = new Set([
     ...reconciliation.payoutPending.byWorker.map((row) => row.workerId),
     ...reconciliation.recovery.overRecovered.map((row) => row.workerId),
+    ...reconciliation.missingBankAccount.byWorker.map((row) => row.workerId),
   ]);
   const workerNames = Object.fromEntries(
     [...workerIds].map((workerId) => [

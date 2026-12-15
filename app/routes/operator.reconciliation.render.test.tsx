@@ -23,6 +23,12 @@ type LoaderData = Awaited<ReturnType<typeof loader>>;
 
 const ZERO = { ledger: 0, expected: 0, diff: 0 };
 
+/** 缺银行账户的待付是空组：没有缺账户的 Worker。 */
+const MISSING_EMPTY: Reconciliation["missingBankAccount"] = {
+  byWorker: [],
+  total: 0,
+};
+
 /** 正常数据：四组都对得上。 */
 const CLEAN: Reconciliation = {
   payoutPending: {
@@ -41,6 +47,7 @@ const CLEAN: Reconciliation = {
     outstanding: 500,
     overRecovered: [],
   },
+  missingBankAccount: MISSING_EMPTY,
 };
 
 /** 批次行是 pending、账本里没有 PAYOUT_PENDING 条目：只有 PAYOUT_PENDING 组有差异。 */
