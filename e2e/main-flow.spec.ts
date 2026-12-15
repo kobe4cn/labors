@@ -6754,6 +6754,14 @@ test.describe.serial("主链路", () => {
     await expect(
       nav.getByRole("link", { name: "Recovery", exact: true }),
     ).toHaveCount(0);
+    // #1498：general 的侧栏同样没有对账入口（finance 在 #374 的 Payout
+    // 用例里从这个入口进对账页）。
+    await expect(
+      nav.getByRole("link", { name: "Reconciliation", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      nav.locator('a[href="/operator/reconciliation"]'),
+    ).toHaveCount(0);
 
     const response = await page.goto("/operator/recoveries");
     expect(response?.status()).toBe(403);
@@ -6799,6 +6807,66 @@ test.describe.serial("主链路", () => {
     await expect(
       financeNav.getByRole("link", { name: "Dispute", exact: true }),
     ).not.toHaveAttribute("aria-current", "page");
+
+    // #1498（票面 Browser check）：从侧栏「Reconciliation」进对账页。入口
+    // 唯一，点开后它是当前项，「Payouts & reconciliation」不再高亮。
+    const reconciliationLink = financeNav.getByRole("link", {
+      name: "Reconciliation",
+      exact: true,
+    });
+    await expect(reconciliationLink).toHaveCount(1);
+    await reconciliationLink.click();
+    await expect(page).toHaveURL(/\/operator\/reconciliation$/);
+    await expect(reconciliationLink).toHaveAttribute("aria-current", "page");
+    await expect(
+      financeNav.getByRole("link", { name: "Payouts & reconciliation" }),
+    ).not.toHaveAttribute("aria-current", "page");
+    // 四组标题都在，按页面顺序。
+    const groupTitles = [
+      "Payouts pending transfer",
+      "Paid out",
+      "Guarantee",
+      "Recovery",
+    ];
+    for (const title of groupTitles) {
+      await expect(
+        page.getByRole("heading", { level: 2, name: title, exact: true }),
+      ).toBeVisible();
+    }
+    await expect
+      .poll(() => page.locator("main h2").allTextContents())
+      .toEqual(groupTitles);
+    const group = (title: string) =>
+      page.locator("main div.rounded-card").filter({
+        has: page.getByRole("heading", { level: 2, name: title, exact: true }),
+      });
+    // 主链路此刻还没有打款，PAYOUT_PENDING、PAIDOUT、Recovery 三组都对得上。
+    // Guarantee 组例外：#334 的夹具只记了 Guarantee 赔付的半边
+    //（RECOVERY:worker-1 → GUARANTEE 1234，没有配对的 GUARANTEE → REQUESTER），
+    // GUARANTEE 余额 +NZ$12.34，对账页如实把这一组标红；整页只有这一个
+    // 「Difference found」。
+    for (const title of ["Payouts pending transfer", "Paid out", "Recovery"]) {
+      await expect(group(title)).toHaveCount(1);
+      await expect(group(title).getByText("Difference found")).toHaveCount(0);
+    }
+    await expect(page.getByText("Difference found")).toHaveCount(1);
+    await expect(
+      group("Guarantee").getByText("Difference found"),
+    ).toBeVisible();
+
+    // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
+    await financeNav
+      .getByRole("link", { name: "Payouts & reconciliation" })
+      .click();
+    await expect(page).toHaveURL(/\/operator\/payouts$/);
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name: "Payouts & reconciliation",
+        exact: true,
+      }),
+    ).toBeVisible();
+
     // 三张统计卡只算入批的行（有银行账户的 Worker）：worker-1 此刻不在
     // 其中，待打款 NZ$0.00、Worker 0；上次打款占位。数值按卡片里的第二个
     //<p> 取，不按文本找 0 / 1。
@@ -9368,6 +9436,7 @@ test.describe.serial("主链路", () => {
         "/operator/warranty-claims",
         "/operator/payouts",
         "/operator/recoveries",
+        "/operator/reconciliation",
         "/operator/categories",
       ];
     }
