@@ -138,6 +138,13 @@ export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
       icon: Receipt,
       to: "/operator/recoveries",
     });
+    // 财务对账页（#1446）：只对 finance Operator 显示。
+    nav.push({
+      key: "reconciliation",
+      label: t(lang, "common.nav.operator.reconciliation"),
+      icon: Wallet,
+      to: "/operator/reconciliation",
+    });
   }
   nav.push({
     key: "config",

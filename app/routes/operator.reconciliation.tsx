@@ -1,0 +1,297 @@
+// Operator 对账页（#1446 第二片，#1498）：四组对账数据——PAYOUT_PENDING
+//（按 Worker 分行，另有总计）、PAIDOUT、Guarantee、Recovery，每组都有
+//「账本」「对照」「差异」三列。差异不为 0 的组标红并显示「有差异」；
+// Recovery 组另外逐个 Worker 看「未结 < 0」（多扣，#1497）。算法在
+// app/core/reconciliation.ts（纯函数），这里只查数据、算一次、渲染：每次
+// 请求都重新算，Web 进程不存跨请求状态。
+// 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 自己
+// requireOperator(request, "finance")（两个 loader 并行执行，见 app/routes.ts）。
+import type { ReactNode } from "react";
+import { useLoaderData } from "react-router";
+import type { Route } from "./+types/operator.reconciliation";
+
+import { commandsFor } from "../auth/commands";
+import { requireOperator } from "../auth/session.server";
+import type { Cents } from "../core/money";
+import { getServerMarketplace } from "../core/marketplace.server";
+import { reconcile, type ReconRow } from "../core/reconciliation";
+import { t, userNameKey, type Lang } from "../i18n";
+import { getLang } from "../i18n/lang.server";
+import { Alert } from "../ui/alert";
+import { Card, CardHeader, CardTitle } from "../ui/card";
+import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { PageHeader } from "../ui/page-header";
+import { Money } from "../ui/money";
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const user = await requireOperator(request, "finance");
+  const lang = await getLang(request);
+  const commands = commandsFor(user, getServerMarketplace());
+  // 固定三次查询（查库次数不随 Worker 数增长）：账本、批次行、批次在这里
+  // 查好，传给纯函数 reconcile。
+  const [entries, lines, payouts] = await Promise.all([
+    commands.getLedger(),
+    commands.listPayoutLines(),
+    commands.listPayouts(),
+  ]);
+  // 第三个参数直接传全部批次：PAIDOUT 的对照值要加上老批次（只有 jsonb
+  // lines，#1307 之前）的金额；#1308 起新批次的 jsonb lines 是空数组，
+  // 明细在批次行里，不会重复计。
+  const reconciliation = reconcile(entries, lines, payouts);
+  // 显示名走 userNameKey 的静态映射，不查库（写法同 Recovery 处理页），
+  // 下发的是名字不是 id。Object.fromEntries 把每个 id 定义成自有属性，
+  // 叫 __proto__ 的 id 也不会落到对象原型上。
+  const workerIds = new Set([
+    ...reconciliation.payoutPending.byWorker.map((row) => row.workerId),
+    ...reconciliation.recovery.overRecovered.map((row) => row.workerId),
+  ]);
+  const workerNames = Object.fromEntries(
+    [...workerIds].map((workerId) => [
+      workerId,
+      t(lang, userNameKey(workerId)),
+    ]),
+  );
+  return { lang, reconciliation, workerNames };
+}
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  return [{ title: t(loaderData.lang, "operator.reconciliation.metaTitle") }];
+}
+
+const COLUMN_KEY = {
+  worker: "operator.reconciliation.column.worker",
+  ledger: "operator.reconciliation.column.ledger",
+  expected: "operator.reconciliation.column.expected",
+  diff: "operator.reconciliation.column.diff",
+  amount: "operator.reconciliation.column.amount",
+} as const;
+
+/** PAYOUT_PENDING 表的一行：一位 Worker，或最后一带名字的总计行。 */
+type PendingRow = ReconRow & {
+  key: string;
+  name: string;
+  total: boolean;
+};
+
+/** 「未结 < 0」的一行：多扣的 Worker 和多扣的金额。 */
+type OverRecoveredRow = {
+  workerId: string;
+  name: string;
+  amount: Cents;
+};
+
+/** 差异金额：不为 0 时标红加粗，一眼看到差在哪。 */
+function DiffAmount({ cents, lang }: { cents: Cents; lang: Lang }) {
+  return (
+    <span className={cents === 0 ? undefined : "font-semibold text-destructive"}>
+      <Money cents={cents} lang={lang} />
+    </span>
+  );
+}
+
+/** 总计行整行加粗。 */
+function pendingCell(row: PendingRow, content: ReactNode): ReactNode {
+  return row.total ? <span className="font-semibold">{content}</span> : content;
+}
+
+function singleRowKey(): string {
+  return "row";
+}
+
+/** 每组都有的「账本 / 对照 / 差异」三列；wrap 给 PAYOUT_PENDING 的总计行加粗。 */
+function amountColumns<T extends ReconRow>(
+  lang: Lang,
+  wrap: (row: T, content: ReactNode) => ReactNode = (_row, content) => content,
+): DataTableColumn<T>[] {
+  return [
+    {
+      key: "ledger",
+      header: t(lang, COLUMN_KEY.ledger),
+      align: "right",
+      render: (row) => wrap(row, <Money cents={row.ledger} lang={lang} />),
+    },
+    {
+      key: "expected",
+      header: t(lang, COLUMN_KEY.expected),
+      align: "right",
+      render: (row) => wrap(row, <Money cents={row.expected} lang={lang} />),
+    },
+    {
+      key: "diff",
+      header: t(lang, COLUMN_KEY.diff),
+      align: "right",
+      render: (row) => wrap(row, <DiffAmount cents={row.diff} lang={lang} />),
+    },
+  ];
+}
+
+/** 一组：卡片 + 标题。有差异时边框和标题标红，并给出「有差异」。 */
+function ReconGroup({
+  title,
+  hasDiff,
+  lang,
+  children,
+}: {
+  title: string;
+  hasDiff: boolean;
+  lang: Lang;
+  children: ReactNode;
+}) {
+  return (
+    <Card className={hasDiff ? "border-destructive" : undefined}>
+      <CardHeader>
+        <CardTitle className={hasDiff ? "text-destructive" : undefined}>
+          {title}
+        </CardTitle>
+      </CardHeader>
+      {hasDiff ? (
+        <div className="mt-3">
+          <Alert tone="destructive">
+            {t(lang, "operator.reconciliation.hasDiff")}
+          </Alert>
+        </div>
+      ) : null}
+      <div className="mt-4 flex flex-col gap-4">{children}</div>
+    </Card>
+  );
+}
+
+export default function OperatorReconciliationPage() {
+  const { lang, reconciliation, workerNames } = useLoaderData<typeof loader>();
+  const { payoutPending, paidOut, guarantee, recovery } = reconciliation;
+
+  // PAYOUT_PENDING：总计和逐个 Worker 的行，任一有差异就算有差异。两位
+  // Worker 的差异可能在总计里相抵（总计是 0），按 Worker 列出来就是为了
+  // 看出差在谁身上。
+  const payoutPendingHasDiff =
+    payoutPending.total.diff !== 0 ||
+    payoutPending.byWorker.some((row) => row.diff !== 0);
+  // Recovery：守恒式之外还要看多扣的 Worker——一个人的多扣会抵掉另一个
+  // 人的欠款，守恒式对得上也发现不了（#1497）。
+  const recoveryHasDiff =
+    recovery.diff !== 0 || recovery.overRecovered.length > 0;
+
+  // 待转账的每位 Worker 一行，总计放最后一行。
+  const pendingRows: PendingRow[] = [
+    ...payoutPending.byWorker.map((row) => ({
+      key: row.workerId,
+      name: workerNames[row.workerId],
+      total: false,
+      ledger: row.ledger,
+      expected: row.expected,
+      diff: row.diff,
+    })),
+    {
+      key: "total",
+      name: t(lang, "operator.reconciliation.total"),
+      total: true,
+      ledger: payoutPending.total.ledger,
+      expected: payoutPending.total.expected,
+      diff: payoutPending.total.diff,
+    },
+  ];
+  const pendingColumns: DataTableColumn<PendingRow>[] = [
+    {
+      key: "worker",
+      header: t(lang, COLUMN_KEY.worker),
+      render: (row) => pendingCell(row, row.name),
+    },
+    ...amountColumns(lang, pendingCell),
+  ];
+
+  const overRecoveredColumns: DataTableColumn<OverRecoveredRow>[] = [
+    {
+      key: "worker",
+      header: t(lang, COLUMN_KEY.worker),
+      render: (row) => row.name,
+    },
+    {
+      key: "amount",
+      header: t(lang, COLUMN_KEY.amount),
+      align: "right",
+      render: (row) => <Money cents={row.amount} lang={lang} />,
+    },
+  ];
+  const overRecoveredRows: OverRecoveredRow[] = recovery.overRecovered.map(
+    (row) => ({ workerId: row.workerId, name: workerNames[row.workerId], amount: row.amount }),
+  );
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        title={t(lang, "operator.reconciliation.title")}
+        description={t(lang, "operator.reconciliation.description")}
+      />
+      <ReconGroup
+        title={t(lang, "operator.reconciliation.group.payoutPending")}
+        hasDiff={payoutPendingHasDiff}
+        lang={lang}
+      >
+        <DataTable
+          columns={pendingColumns}
+          rows={pendingRows}
+          getRowKey={(row) => row.key}
+          empty={null}
+        />
+      </ReconGroup>
+      <ReconGroup
+        title={t(lang, "operator.reconciliation.group.paidOut")}
+        hasDiff={paidOut.diff !== 0}
+        lang={lang}
+      >
+        <DataTable
+          columns={amountColumns(lang)}
+          rows={[paidOut]}
+          getRowKey={singleRowKey}
+          empty={null}
+        />
+        {/* 说明放在表格下方、用弱化的文字：它解释的是历史数据，不是当前的问题。 */}
+        <p className="text-sm text-muted-foreground">
+          {t(lang, "operator.reconciliation.paidOutNote")}
+        </p>
+      </ReconGroup>
+      <ReconGroup
+        title={t(lang, "operator.reconciliation.group.guarantee")}
+        hasDiff={guarantee.diff !== 0}
+        lang={lang}
+      >
+        <DataTable
+          columns={amountColumns(lang)}
+          rows={[guarantee]}
+          getRowKey={singleRowKey}
+          empty={null}
+        />
+      </ReconGroup>
+      <ReconGroup
+        title={t(lang, "operator.reconciliation.group.recovery")}
+        hasDiff={recoveryHasDiff}
+        lang={lang}
+      >
+        <DataTable
+          columns={amountColumns(lang)}
+          rows={[recovery]}
+          getRowKey={singleRowKey}
+          empty={null}
+        />
+        {recovery.overRecovered.length > 0 ? (
+          <div className="flex flex-col gap-2">
+            <div>
+              <h3 className="text-sm font-semibold">
+                {t(lang, "operator.reconciliation.overRecovered.title")}
+              </h3>
+              <p className="mt-1 text-sm text-muted-foreground">
+                {t(lang, "operator.reconciliation.overRecovered.description")}
+              </p>
+            </div>
+            <DataTable
+              columns={overRecoveredColumns}
+              rows={overRecoveredRows}
+              getRowKey={(row) => row.workerId}
+              empty={null}
+            />
+          </div>
+        ) : null}
+      </ReconGroup>
+    </div>
+  );
+}

@@ -39,6 +39,8 @@ export default function OperatorLayout() {
     activeKey = "payouts";
   } else if (pathname.startsWith("/operator/recoveries")) {
     activeKey = "recoveries";
+  } else if (pathname.startsWith("/operator/reconciliation")) {
+    activeKey = "reconciliation";
   } else if (pathname.startsWith("/operator/credential")) {
     activeKey = "credentials";
   } else if (pathname.startsWith("/operator/disputes")) {
