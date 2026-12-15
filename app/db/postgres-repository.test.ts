@@ -64,7 +64,7 @@ import { PostgresTranslationCache } from "./postgres-translation-cache";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "./postgres-dispute-store";
 import { PostgresNotifier } from "./postgres-notifier";
-import { DisputeAlreadyExistsError } from "../core/dispute";
+import { DisputeAlreadyExistsError, type DisputeRecord } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
 import { notifierContract } from "../core/notifier-contract";
 import {
@@ -6844,6 +6844,96 @@ describePg("PostgresDisputeStore（#423）", () => {
     ledger: () => new PostgresRepository(pool).listLedgerEntries(),
     reset: seedContractAssignments,
   }));
+
+  it("「同一人」的判断在条件 UPDATE 里、不先读再写（#1608 验收标准 3）：确认的 UPDATE 等行锁期间提交人被改成确认人本人，放行后重新判定，返回 undefined、账本与确认留痕都不动", async () => {
+    await seedContractAssignments();
+    await store.create({ assignmentId: "assignment-1", jobId: "job-1", photoRefs: [] });
+    // 提交时是另一个人：先读再写的实现会按这份快照放行，等到行锁之后
+    // 照常写入确认。去掉 confirmWithEntries 的 where 里的 submitted_by <>
+    // confirmedBy（改成先 SELECT 再判断），这条用例变红。
+    await store.submitVerdict("assignment-1", {
+      verdictKind: "payWorker",
+      submittedBy: "operator-2",
+      submittedAt: DISPUTE_NOW,
+    });
+    const ledger = new PostgresRepository(pool);
+    const ledgerBefore = await ledger.listLedgerEntries();
+    // 确认走独立的连接池并带 application_name：同库里可能还有别的用例
+    //（含并行 worker）的连接在等锁，按名字只数被测的这一条。
+    const APP = "dispute-four-eyes";
+    const poolB = new Pool({
+      connectionString: pgTestUrl(),
+      max: 1,
+      application_name: APP,
+    });
+    const lockerPool = new Pool({ connectionString: pgTestUrl(), max: 1 });
+    const entry: NewLedgerEntry = {
+      at: DISPUTE_NOW,
+      from: "SECURED:job-1",
+      to: "PAYABLE:worker-1",
+      amount: 10_000,
+      jobId: "job-1",
+      memo: "Dispute: Pay Worker",
+    };
+    const CONFIRMED_AT = new Date("2026-12-11T09:00:00.000Z");
+    type ConfirmOutcome =
+      | { ok: true; value: DisputeRecord | undefined }
+      | { ok: false; error: unknown };
+    try {
+      const storeB = new PostgresDisputeStore(poolB);
+      // 预热连接（写法同 #247 的并发用例）：冷启动建连接的耗时会错开并发
+      await poolB.query("select 1");
+      const locker = await lockerPool.connect();
+      let outcome: Promise<ConfirmOutcome> | undefined;
+      let released = false;
+      try {
+        // 另一条连接把提交人改成确认人本人，先不提交：持有这一行的锁
+        await locker.query("BEGIN");
+        await locker.query(
+          `UPDATE disputes SET submitted_by = 'operator-1' WHERE assignment_id = 'assignment-1'`,
+        );
+        outcome = storeB
+          .confirmWithEntries(
+            "assignment-1",
+            { confirmedBy: "operator-1", confirmedAt: CONFIRMED_AT, resolvedAt: CONFIRMED_AT },
+            [entry],
+          )
+          .then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({ ok: false as const, error }),
+          );
+        // 确认的条件 UPDATE 卡在行锁上，才说明判断落在写入这一步
+        await vi.waitFor(async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE application_name = $1 AND wait_event_type = 'Lock'`,
+            [APP],
+          );
+          expect(rows[0].n).toBe(1);
+        }, { timeout: 5_000 });
+        await locker.query("COMMIT");
+        released = true;
+
+        // 放行后按改过的提交人重新判定：拒绝，什么都不写
+        expect(await outcome).toEqual({ ok: true, value: undefined });
+        const after = await store.get("assignment-1");
+        expect(after?.submittedBy).toBe("operator-1");
+        expect(after?.confirmedBy).toBeUndefined();
+        expect(after?.confirmedAt).toBeUndefined();
+        expect(after?.resolvedAt).toBeUndefined();
+        expect(await ledger.listLedgerEntries()).toEqual(ledgerBefore);
+      } finally {
+        if (!released) {
+          await locker.query("ROLLBACK").catch(() => {});
+        }
+        locker.release();
+        // 行锁放开后确认才结束：不论成败都等它，不留悬空的事务
+        await outcome?.catch(() => {});
+      }
+    } finally {
+      await Promise.all([poolB.end(), lockerPool.end()]);
+    }
+  });
 
   it("并发两次 create（两个连接）：主键只放一条过，另一条转成业务错误", async () => {
     await seedContractAssignments();

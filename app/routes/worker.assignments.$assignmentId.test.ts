@@ -295,7 +295,9 @@ async function verdictDispute(
 ) {
   const { getServerDisputes } = await import("../core/marketplace.server");
   const disputes = getServerDisputes();
-  await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+  // 四眼原则（#1608）：提交人与确认人不能是同一个人，提交用 operator-2、
+  // 确认仍是 finance 的 operator-1。
+  await disputes.submitMoneyVerdict("operator-2", assignmentId, {
     kind: opts.kind ?? "payWorker",
     ...(opts.workerBps === undefined ? {} : { workerBps: opts.workerBps }),
   });
@@ -1116,7 +1118,7 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
     // operator-1 是 finance。
     const { getServerDisputes } = await import("../core/marketplace.server");
     const disputes = getServerDisputes();
-    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+    await disputes.submitMoneyVerdict("operator-2", disputed.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", disputed.id);
@@ -1303,7 +1305,7 @@ describe("/worker/assignments/:assignmentId loader：在地图中打开（#1522�
     // 结案用 core 门面直接造（写法同「地址与电话」的结案用例）。
     const { getServerDisputes } = await import("../core/marketplace.server");
     const disputes = getServerDisputes();
-    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+    await disputes.submitMoneyVerdict("operator-2", disputed.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", disputed.id);
@@ -1759,7 +1761,7 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
     // operator-1 是 finance。
     const { getServerDisputes } = await import("../core/marketplace.server");
     const disputes = getServerDisputes();
-    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+    await disputes.submitMoneyVerdict("operator-2", disputed.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", disputed.id);
@@ -4241,7 +4243,7 @@ describe("/worker/assignments/:assignmentId action：给 Requester 评分（#587
     // 这里会 409——本用例守住夹具与生产的同构接线（#587）。
     const { getServerDisputes } = await import("../core/marketplace.server");
     const disputes = getServerDisputes();
-    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+    await disputes.submitMoneyVerdict("operator-2", disputed.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", disputed.id);

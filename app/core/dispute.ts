@@ -317,6 +317,23 @@ export class DisputeStateError extends Error {
 }
 
 /**
+ * 四眼原则（#1512，#1608）：资金类裁决的确认人就是提交人本人。推翻了
+ * #22 决定 2A 里「同一个 finance 可以先提交再确认」；Rework 不走确认，
+ * 不会抛这个错。不复用 DisputeStateError：路由要按 error.name 把它和
+ * 「状态不允许」分开映射。消息里不带 operatorId——id 形状不合法时也
+ * 不把它写进可能进日志的消息（同 BadFaithFlagStateError）；只带
+ * assignmentId，能走到这里说明记录读得到、id 是合法形状。
+ */
+export class DisputeSelfConfirmationError extends Error {
+  constructor(assignmentId: string) {
+    super(
+      `dispute on assignment ${assignmentId}: the verdict cannot be confirmed by the operator who submitted it`,
+    );
+    this.name = "DisputeSelfConfirmationError";
+  }
+}
+
+/**
  * Requester 当前不在 Bad-faith 标记状态，撤销不了（#438 拆 1/3）：从未
  * 标记、已撤销过，含并发下同时撤销时输的那一次。不复用 DisputeStateError：
  * 它的消息以 Assignment 为主体，撤销的对象是 Requester。消息里不带
@@ -528,6 +545,10 @@ export interface DisputeStore {
    * undefined，什么都不写。确认留痕与账本分录必须在同一次写入里完成
    * （安全与部署约定），PostgreSQL 侧由同一个数据库事务保证。
    *
+   * 四眼原则（#1512，#1608）：确认人就是提交人时同样返回 undefined，
+   * 「同一人」的判断与写入确认在同一个原子操作里完成（不先读再写）。
+   * 提交人缺失（submittedBy 未设）的记录无从核对，同样拒绝。
+   *
    * 可选 lossEvent（#437：全退裁决的 Worker 败诉事件）与确认在同一事务
    * 里落库；存储层不判断裁决种类，是否带事件由门面决定。一个 Dispute
    * 至多一条（表主键兜底），前置不满足时同样什么都不写。
@@ -713,7 +734,13 @@ export class InMemoryDisputeStore implements DisputeStore {
     if (
       found === undefined ||
       found.submittedAt === undefined ||
-      found.confirmedAt !== undefined
+      found.confirmedAt !== undefined ||
+      // 四眼原则（#1512，#1608）：确认人不能是提交人。提交人缺失同样
+      // 拒绝，与 PG 的 submitted_by <> confirmedBy 对 NULL 得 NULL、
+      // UPDATE 得 0 行一致。同步 find 到下面写 confirmedBy 之间没有
+      // await，判断与写入本身原子。
+      found.submittedBy === undefined ||
+      found.submittedBy === confirm.confirmedBy
     ) {
       return undefined;
     }
@@ -833,8 +860,10 @@ export interface DisputesDeps {
 
 /**
  * Dispute 门面（#423）：core 层只记录操作人 id——general 和 finance 都能
- * 提交、只有 finance 能确认的权限判断在 #424 的命令层（#22 人工决定
- * 2A：同一人两步都可以做，两步都留痕）。
+ * 提交、只有 finance 能确认的权限判断在 #424 的命令层，两步都留痕。
+ * #22 人工决定 2A 原本允许同一人做两步，已被 #1512 的四眼原则推翻
+ * （#1608）：资金类裁决必须由提交人之外的另一位 Operator 确认，这一条
+ * 在门面和存储层自己判断，不靠命令层。
  */
 export interface Disputes {
   /** 读出该 Assignment 的 Dispute 记录；没有时 undefined。 */
@@ -900,6 +929,11 @@ export interface Disputes {
    * disputeSettlementEntries 的分录，与确认留痕（confirmedBy /
    * confirmedAt / resolvedAt）在存储的同一事务里落库。Assignment 保持
    * disputed、不写 acceptedAt（#22 人工决定）。
+   *
+   * 四眼原则（#1512，#1608）：确认人就是提交人时抛
+   * DisputeSelfConfirmationError，账本、记录、Assignment 都不变（推翻
+   * #22 决定 2A 里「同一个 finance 可以先提交再确认」）。Rework 不走
+   * 确认，照旧抛 DisputeStateError。其余前置不符同样抛 DisputeStateError。
    */
   confirmVerdict(
     financeOperatorId: string,
@@ -1174,6 +1208,13 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           "no money verdict pending confirmation",
         );
       }
+      // 四眼原则（#1512，#1608）：确认人不能是提交人本人。这里是按
+      // 刚读到的记录做的快速检查（省掉下面的读 job / assignment）；
+      // 权威判断在存储层的原子操作里（confirmWithEntries），记录是
+      // 旧快照时由下面 next === undefined 的重读分支兜住。
+      if (record.submittedBy === financeOperatorId) {
+        throw new DisputeSelfConfirmationError(assignmentId);
+      }
       const job = await repo.getJob(record.jobId);
       const assignment = await repo.getAssignment(assignmentId);
       // 外键下不该发生；读不到按 fail-closed 拒绝，不用 undefined 算账
@@ -1212,7 +1253,14 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         lossEvent,
       );
       if (next === undefined) {
-        // 已确认过（终局）或还没提交，含并发下同时确认
+        // 存储层拒绝：已确认过（终局）、还没提交、并发下同时确认，或
+        // 四眼原则。最后一种只有读到的记录是旧快照时才会走到这里（上面
+        // 的快速检查已经放行），重读一次区分——路由按 error.name 把它和
+        // 「状态不允许」分开映射，不能笼统抛 DisputeStateError。
+        const latest = await store.get(assignmentId);
+        if (latest?.submittedBy === financeOperatorId) {
+          throw new DisputeSelfConfirmationError(assignmentId);
+        }
         throw new DisputeStateError(
           assignmentId,
           "verdict is not pending confirmation",

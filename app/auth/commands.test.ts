@@ -20,6 +20,7 @@ import {
 } from "../core/chat";
 import {
   createDisputes,
+  DisputeSelfConfirmationError,
   DisputeVerdictError,
   type Disputes,
   InMemoryDisputeStore,
@@ -5356,9 +5357,16 @@ describe("Dispute 裁决命令（#424）", () => {
     expect(record?.verdictKind).toBeUndefined();
   });
 
-  it("同一个 finance 先提交、再确认：submittedBy 与 confirmedBy 都是他，确认时才写账本（AC3）", async () => {
+  it("另一个 Operator 提交、财务确认：submittedBy 与 confirmedBy 各是各的，确认时才写账本（AC3，#1608）", async () => {
     const { repo, marketplace, disputes } = setup();
     const assignmentId = await disputedAssignmentId(marketplace);
+    const submitter = commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
       marketplace,
@@ -5368,13 +5376,14 @@ describe("Dispute 裁决命令（#424）", () => {
     );
     const ledgerBefore = (await repo.listLedgerEntries()).length;
 
-    const submitted = await financeOperator.submitDisputeVerdict(assignmentId, {
+    const submitted = await submitter.submitDisputeVerdict(assignmentId, {
       kind: "payWorker",
     });
     const confirmed = await financeOperator.confirmDisputeVerdict(assignmentId);
 
-    // 同一人两步都可以做，两步都留痕（#22 决定 2A）
-    expect(confirmed.submittedBy).toBe("operator-1");
+    // 两步都留痕，各是各的人（#1608：四眼原则取代 #22 决定 2A）
+    expect(submitted.submittedBy).toBe("operator-2");
+    expect(confirmed.submittedBy).toBe("operator-2");
     expect(confirmed.confirmedBy).toBe("operator-1");
     expect(confirmed.confirmedAt).toEqual(NOW);
     expect(confirmed.resolvedAt).toEqual(NOW);
@@ -5387,6 +5396,41 @@ describe("Dispute 裁决命令（#424）", () => {
       amount: 10_000,
       jobId: submitted.jobId,
     });
+  });
+
+  it("同一个 finance 先提交、再确认自己提交的裁决：抛 DisputeSelfConfirmationError，账本与记录都不变，换另一位财务才确认得了（#1608 验收标准 1）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const submitted = await financeOperator.submitDisputeVerdict(assignmentId, {
+      kind: "payWorker",
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    await expect(
+      financeOperator.confirmDisputeVerdict(assignmentId),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+
+    // 被拒后什么都不写：账本不多分录，裁决仍待确认、确认人未设
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputes.get(assignmentId)).toEqual(submitted);
+    // 提交人之外的另一位财务照常确认
+    const confirmed = await commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    ).confirmDisputeVerdict(assignmentId);
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-2");
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore.length + 1);
   });
 
   it("kind 非法时提交抛 DisputeVerdictError 且不留任何写入：未知值与非对象输入都挡下", async () => {
@@ -5450,6 +5494,21 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
     );
   }
 
+  /**
+   * 提交裁决的另一位 Operator（普通运营，不是 USERS.operator 本人）：
+   * 四眼原则下提交人与确认人不能是同一个人（#1512，#1608），这组用例
+   * 要的是「财务已确认结案」的数据，提交换成别人、确认仍由财务做。
+   */
+  function submitterCommands(marketplace: Marketplace, disputes?: Disputes) {
+    return commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+  }
+
   function expectSuburbOnly(label: string, view: Job | undefined) {
     expect(view, label).not.toHaveProperty("addressStreet");
     expect(view, label).not.toHaveProperty("addressPostcode");
@@ -5481,7 +5540,7 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         undefined,
         disputes,
       );
-      await financeOperator.submitDisputeVerdict(assignmentId, {
+      await submitterCommands(marketplace, disputes).submitDisputeVerdict(assignmentId, {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
@@ -5574,7 +5633,7 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
       undefined,
       disputes,
     );
-    await financeOperator.submitDisputeVerdict(assignmentId, {
+    await submitterCommands(marketplace, disputes).submitDisputeVerdict(assignmentId, {
       kind: "payWorker",
     });
     await financeOperator.confirmDisputeVerdict(assignmentId);
@@ -5664,7 +5723,7 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         postcode: "1062",
       });
 
-      await financeOperator.submitDisputeVerdict(assignmentId, {
+      await submitterCommands(marketplace, disputes).submitDisputeVerdict(assignmentId, {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
@@ -5707,7 +5766,7 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         postcode: "1062",
       });
 
-      await financeOperator.submitDisputeVerdict(assignmentId, {
+      await submitterCommands(marketplace, disputes).submitDisputeVerdict(assignmentId, {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
