@@ -21,6 +21,7 @@ import enRequester from "./en/requester";
 import enWorker from "./en/worker";
 import enWorkerCredentials from "./en/worker-credentials";
 import enWorkerOpenPhase from "./en/workerOpenPhase";
+import enWorkerWarrantyRepair from "./en/worker-warranty-repair";
 import zhCnAccount from "./zh-CN/account";
 import zhCnAuth from "./zh-CN/auth";
 import zhCnChat from "./zh-CN/chat";
@@ -42,6 +43,7 @@ import zhCnRequester from "./zh-CN/requester";
 import zhCnWorker from "./zh-CN/worker";
 import zhCnWorkerCredentials from "./zh-CN/worker-credentials";
 import zhCnWorkerOpenPhase from "./zh-CN/workerOpenPhase";
+import zhCnWorkerWarrantyRepair from "./zh-CN/worker-warranty-repair";
 
 export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
@@ -68,6 +70,7 @@ const en = {
   ...enWorker,
   ...enWorkerCredentials,
   ...enWorkerOpenPhase,
+  ...enWorkerWarrantyRepair,
 };
 const zhCN: Record<keyof typeof en, string> = {
   ...zhCnCommon,
@@ -91,6 +94,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnWorker,
   ...zhCnWorkerCredentials,
   ...zhCnWorkerOpenPhase,
+  ...zhCnWorkerWarrantyRepair,
 };
 
 export const dictionaries: Record<Lang, Record<string, string>> = {
