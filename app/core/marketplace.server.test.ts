@@ -45,7 +45,20 @@ const state = vi.hoisted(() => ({
   stripeKeys: [] as string[],
   stripeOptions: [] as (StripeGatewayOptions | undefined)[],
   stripeStub: undefined as PaymentGateway | undefined,
+  // #1452 的 .env 用例：startupEnv 读这个路径的 .env，代替 process.chdir
+  // （Stryker 在 worker 线程里跑 vitest，worker 里不支持 chdir）。
+  dotenvPath: undefined as string | undefined,
 }));
+
+vi.mock("../config/startup-env.server", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../config/startup-env.server")>();
+  return {
+    ...actual,
+    startupEnv: (env?: Record<string, string | undefined>) =>
+      actual.startupEnv(env, state.dotenvPath),
+  };
+});
 
 vi.mock("../db/repository.server", async () => {
   const { InMemoryRepository } = await import("./fakes");
@@ -230,6 +243,7 @@ beforeEach(() => {
   state.stripeKeys = [];
   state.stripeOptions = [];
   state.stripeStub = undefined;
+  state.dotenvPath = undefined;
   stubFakeSmsEnv();
   stubStripeEnv();
   vi.resetModules();
@@ -399,10 +413,9 @@ describe("getServerMarketplace", () => {
 
   it(".env 里写 PAYMENT_GATEWAY=fake、process.env 里是空串：以 process.env 为准，用 Stripe 网关（#1452，读法同启动判定）", async () => {
     const dir = mkdtempSync(join(tmpdir(), "marketplace-env-"));
-    const cwd = process.cwd();
     try {
       writeFileSync(join(dir, ".env"), "PAYMENT_GATEWAY=fake\n");
-      process.chdir(dir);
+      state.dotenvPath = join(dir, ".env");
       useStripeGateway();
       stubTestStripeKeys();
       const { FakePaymentGateway } = await import("./fakes");
@@ -412,17 +425,15 @@ describe("getServerMarketplace", () => {
       expect(mod.getServerPaymentGateway()).not.toBeInstanceOf(FakePaymentGateway);
       expect(state.stripeKeys).toEqual(["sk_test_fake"]);
     } finally {
-      process.chdir(cwd);
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it(".env 里写 PAYMENT_GATEWAY=fake、process.env 里没有：.env 补缺，用 Fake 网关（#1452）", async () => {
     const dir = mkdtempSync(join(tmpdir(), "marketplace-env-"));
-    const cwd = process.cwd();
     try {
       writeFileSync(join(dir, ".env"), "PAYMENT_GATEWAY=fake\n");
-      process.chdir(dir);
+      state.dotenvPath = join(dir, ".env");
       vi.stubEnv("PAYMENT_GATEWAY", undefined);
       const { FakePaymentGateway } = await import("./fakes");
       const mod = await import("./marketplace.server");
@@ -430,7 +441,6 @@ describe("getServerMarketplace", () => {
       expect(mod.isPaymentGatewayAvailable()).toBe(true);
       expect(mod.getServerPaymentGateway()).toBeInstanceOf(FakePaymentGateway);
     } finally {
-      process.chdir(cwd);
       rmSync(dir, { recursive: true, force: true });
     }
   });
