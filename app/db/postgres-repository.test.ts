@@ -34,6 +34,7 @@ import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
 import { outstandingRecovery } from "../core/recovery";
+import { planPayout } from "../core/payout-summary";
 import {
   FakeClock,
   FakeNotifier,
@@ -2582,7 +2583,101 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
         line.status,
       ]),
     ).toEqual([["w1", 10_000, 0, "pending"]]);
-    expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore + 1);
+    const entriesAfter = await repoA.listLedgerEntries();
+    expect(entriesAfter).toHaveLength(ledgerBefore + 1);
+    // #1386：记到 PAYOUT_PENDING:w1 的只有一笔，金额就是 w1 的应付
+    // 10_000——后到的那一次没有再记一笔，也没有记错金额。
+    const pendingForW1 = entriesAfter.filter(
+      (entry) => entry.to === "PAYOUT_PENDING:w1",
+    );
+    expect(pendingForW1).toHaveLength(1);
+    expect(pendingForW1[0]!.amount).toBe(10_000);
+    expect(balances(entriesAfter).get("PAYOUT_PENDING:w1")).toBe(10_000);
+  });
+
+  it("runPayout 建批写到第二行才失败：批次、批次行、账本条目整批回滚，条数和调用前一样（#1386）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const marketA = marketplace(repoA);
+    await repoA.createUser({ id: "w1", phone: "+64219993016", role: "worker" });
+    await repoA.createUser({ id: "w2", phone: "+64219993017", role: "worker" });
+    await saveWorkerBankAccountFixture(repoA, "w1");
+    await saveWorkerBankAccountFixture(repoA, "w2");
+    await acceptedJob(marketA, "r1", "w1");
+    await acceptedJob(marketA, "r1", "w2");
+
+    /** 三张表按原生 SQL 数行数：listPayoutLines 内连接 payouts，读回方法
+     *  漏掉的行（如没有批次的批次行）也藏不住。 */
+    const countRows = async () =>
+      (
+        await poolA.query(
+          `SELECT (SELECT count(*)::int FROM payouts) AS payouts,
+                  (SELECT count(*)::int FROM payout_lines) AS payout_lines,
+                  (SELECT count(*)::int FROM ledger_entries) AS ledger_entries`,
+        )
+      ).rows[0];
+
+    const payoutsBefore = await repoA.listPayouts();
+    const linesBefore = await repoA.listPayoutLines();
+    const ledgerBefore = await repoA.listLedgerEntries();
+    const countsBefore = await countRows();
+    // 前提：还没有批次；两位 Worker 各有一笔 10_000 的应付，都进了计划
+    //（计划行按 workerId 排序，w1 在 w2 前面）。
+    expect(payoutsBefore).toHaveLength(0);
+    expect(linesBefore).toHaveLength(0);
+    expect(ledgerBefore.length).toBeGreaterThan(0);
+    expect(countsBefore).toEqual({
+      payouts: 0,
+      payout_lines: 0,
+      ledger_entries: ledgerBefore.length,
+    });
+    expect(
+      planPayout(ledgerBefore).lines.map((line) => [line.workerId, line.amount]),
+    ).toEqual([
+      ["w1", 10_000],
+      ["w2", 10_000],
+    ]);
+
+    // 触发器只挡 w2 的批次行：w1 那一行（连同批次、账本条目）已经写进
+    // 事务才失败，断言三张表都没留，才能证明整批是一个事务。
+    // truncateAll 不删触发器：建之前先清掉上次中途被杀可能留下的，建了
+    // 之后在 finally 里删，测试库不能一直带着它。名字带 test_ 前缀，不跟
+    // 迁移里的 *_append_only_trigger 重名。
+    const dropFailW2Line = `
+      DROP TRIGGER IF EXISTS test_1386_fail_w2_line ON payout_lines;
+      DROP FUNCTION IF EXISTS test_1386_fail_w2_line();
+    `;
+    // savePayoutWithLines 把写库错误换成只带 SQLSTATE 与约束名的
+    // RedactedDbError（#1307 隐私红线），触发器的文案到不了调用方：
+    // 按触发器专用的 SQLSTATE 认这一次失败。
+    const failW2LineSqlState = "P1386";
+    await poolA.query(dropFailW2Line);
+    try {
+      await poolA.query(`
+        CREATE FUNCTION test_1386_fail_w2_line() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.worker_id = 'w2' THEN
+            RAISE EXCEPTION 'test_1386: w2 payout line must fail'
+              USING ERRCODE = '${failW2LineSqlState}';
+          END IF;
+          RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER test_1386_fail_w2_line
+          BEFORE INSERT ON payout_lines
+          FOR EACH ROW EXECUTE FUNCTION test_1386_fail_w2_line();
+      `);
+      await expect(marketA.runPayout("op-1")).rejects.toMatchObject({
+        name: "RedactedDbError",
+        code: failW2LineSqlState,
+      });
+      expect(await repoA.listPayouts()).toHaveLength(payoutsBefore.length);
+      expect(await repoA.listPayoutLines()).toHaveLength(linesBefore.length);
+      expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore.length);
+      expect(await countRows()).toEqual(countsBefore);
+    } finally {
+      await poolA.query(dropFailW2Line);
+    }
   });
 
   // #1024：处理与扣回拿同一把 advisory lock（exclusive("payout")），锁内
