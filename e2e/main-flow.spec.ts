@@ -8015,6 +8015,191 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "en", "/worker/me");
   });
 
+  // #1613（#1540 部分 3，UAT 小缺陷 4/5）：银行账户校验失败后保留刚填的
+  // 户名和账号。带 JS 时账号框是受控输入，值留在 React 的 state 里，改代码
+  // 前就是这样；无 JS 时表单是整页 POST，页面按 400 的响应重新渲染，账号框
+  // 只能拿 action 的回显——所以另开一个关掉 JS 的 context 走一遍整页提交，
+  // 那一段才是「去掉修复就变红」的 e2e。三条路径（带 JS、无 JS、zh-CN
+  // 390 宽）都断言：格式错误挂在账号字段上（户名字段没有错），两个框仍
+  // 是刚填的值。保存成功的路径都断言：只显示掩码、账号框清空、整页源码
+  //（含序列化进 <script> 的 loaderData / actionData）不含完整账号的数字
+  // 段。收尾把账户存回 #1306 用例留下的那一份，语言和视口切回原样。
+  test("Worker 设置页：收款银行账户校验失败后户名和账号框保留刚填的值（带 JS、无 JS、zh-CN 390 宽三条路径），错误挂在账号字段；改对后保存成功只显示掩码、账号框清空（#1613）", async ({
+    browser,
+  }) => {
+    const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。登录后
+    // 从导航进「我的」。
+    await login(page, WORKER_PHONE, "/worker/jobs");
+    await page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Me", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/worker\/me$/);
+
+    const heading = page.getByRole("heading", {
+      name: "Bank account for payouts",
+      exact: true,
+    });
+    const form = heading.locator("xpath=ancestor::form");
+    const accountName = form.getByLabel("Account name", { exact: true });
+    const accountNumber = form.getByLabel("Bank account number", {
+      exact: true,
+    });
+    const bankSave = form.getByRole("button", { name: "Save", exact: true });
+    const formatError = form.getByText(
+      "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+    );
+    const nameError = form.getByText(
+      "Enter the account name (1–50 characters).",
+    );
+    // 带 JS 保存的账号（2 位后缀规范成 3 位）打点后的掩码。
+    const savedMask = page.getByText("12-••••-•••••67-00", {
+      exact: true,
+    });
+
+    // 起点：单跑时没有银行账户（「未填写」），完整主链路时 #1306 用例已存
+    // 过一份（「已保存」）。等到页面渲染完、账号框是空的（已保存的账号不
+    // 预填）再填。
+    await expect(
+      page
+        .getByText("No bank account yet.")
+        .or(page.getByText("Currently saved", { exact: true })),
+    ).toBeVisible();
+    await expect(accountNumber).toHaveValue("");
+
+    // 带 JS：位数不对的账号提交后，字段下出现格式错误，两个框仍是刚填的值。
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("12-3456-7654367");
+    await bankSave.click();
+    await expect(formatError).toBeVisible();
+    // 错误只挂在账号字段上：账号框 aria-invalid，户名框没有。
+    await expect(accountNumber).toHaveAttribute("aria-invalid", "true");
+    await expect(nameError).toHaveCount(0);
+    await expect(accountName).not.toHaveAttribute("aria-invalid");
+    await expect(accountName).toHaveValue("Test Worker");
+    await expect(accountNumber).toHaveValue("12-3456-7654367");
+
+    // 改成合法账号再提交：保存成功，只显示掩码，账号框清空（保存后清掉
+    // 刚敲的原串的 effect 在带 JS 的路径上才起作用），整页源码不含完整
+    // 账号的数字段。
+    await accountNumber.fill("12-3456-7654367-00");
+    await bankSave.click();
+    await expect(page.getByText("Bank account saved.")).toBeVisible();
+    await expect(savedMask).toHaveCount(1);
+    await expect(formatError).toHaveCount(0);
+    await expect(accountNumber).toHaveValue("");
+    expect(await page.content()).not.toContain("7654367");
+
+    // 无 JS：新开一个关掉 JS 的 context，带上 worker-1 的会话 cookie（login
+    // 辅助靠 page.evaluate，无 JS 下用不了，所以复用已登录 context 的
+    // storageState）。表单是整页 POST，页面换成 400 的响应重新渲染。
+    const noJsContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      javaScriptEnabled: false,
+      storageState: await page.context().storageState(),
+    });
+    try {
+      const noJs = await noJsContext.newPage();
+      await noJs.goto("/worker/me");
+      const noJsHeading = noJs.getByRole("heading", {
+        name: "Bank account for payouts",
+        exact: true,
+      });
+      const noJsForm = noJsHeading.locator("xpath=ancestor::form");
+      const noJsName = noJsForm.getByLabel("Account name", {
+        exact: true,
+      });
+      const noJsNumber = noJsForm.getByLabel("Bank account number", {
+        exact: true,
+      });
+      const noJsSave = noJsForm.getByRole("button", {
+        name: "Save",
+        exact: true,
+      });
+      const noJsError = noJsForm.getByText(
+        "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+      );
+      // 起点是上面带 JS 保存的那一份：只有掩码，账号框不预填。
+      await expect(noJs.getByText("Currently saved", { exact: true })).toBeVisible();
+      await expect(
+        noJs.getByText("12-••••-•••••67-00", { exact: true }),
+      ).toHaveCount(1);
+      await expect(noJsNumber).toHaveValue("");
+
+      // 整页提交位数不对的账号：错误文案只在 400 的响应里才有，它出现
+      // 说明页面已经换成响应；两个框保留刚提交的原串，错误挂在账号字段。
+      await noJsName.fill("Test Worker");
+      await noJsNumber.fill("12-3456-765");
+      await noJsSave.click();
+      await expect(noJsError).toBeVisible();
+      await expect(noJsNumber).toHaveAttribute("aria-invalid", "true");
+      await expect(noJsName).not.toHaveAttribute("aria-invalid");
+      await expect(noJsName).toHaveValue("Test Worker");
+      await expect(noJsNumber).toHaveValue("12-3456-765");
+      // 失败不写库：上方仍是刚才保存的那一份的掩码。
+      await expect(
+        noJs.getByText("12-••••-•••••67-00", { exact: true }),
+      ).toHaveCount(1);
+
+      // 改对后再整页提交：保存成功，只显示掩码、账号框是空的，整页源码
+      // 里没有完整账号的数字段。顺带把账户存回 #1306 用例留下的那一份。
+      await noJsNumber.fill("06-0901-1234567-02");
+      await noJsSave.click();
+      await expect(noJs.getByText("Bank account saved.")).toBeVisible();
+      await expect(
+        noJs.getByText("06-••••-•••••67-02", { exact: true }),
+      ).toHaveCount(1);
+      await expect(noJsError).toHaveCount(0);
+      await expect(noJsNumber).toHaveValue("");
+      expect(await noJs.content()).not.toContain("1234567");
+    } finally {
+      await noJsContext.close();
+    }
+
+    // zh-CN + 390 宽（票面 Browser check 的另外两张截图）：切到 zh-CN、视口
+    // 设成手机宽度，再提交一次位数不对的账号，错误文案是中文，仍只挂在
+    // 账号字段上，两个框保留刚填的值。
+    const originalViewport = page.viewportSize();
+    await switchLang(page, "zh-CN", "/worker/me");
+    const zhHeading = page.getByRole("heading", {
+      name: "收款银行账户",
+      exact: true,
+    });
+    await expect(zhHeading).toBeVisible();
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      const zhForm = zhHeading.locator("xpath=ancestor::form");
+      const zhName = zhForm.getByLabel("收款户名", { exact: true });
+      const zhNumber = zhForm.getByLabel("银行账号", { exact: true });
+      const zhSave = zhForm.getByRole("button", { name: "保存", exact: true });
+      const zhFormatError = zhForm.getByText(
+        "请按 BB-bbbb-AAAAAAA-SSS 的格式填写银行账号，例如 00-0000-0000000-000（只用数字）。",
+      );
+
+      await zhName.fill("Test Worker");
+      await zhNumber.fill("12-3456-765");
+      await zhSave.click();
+      await expect(zhFormatError).toBeVisible();
+      await expect(zhNumber).toHaveAttribute("aria-invalid", "true");
+      await expect(zhName).not.toHaveAttribute("aria-invalid");
+      await expect(zhName).toHaveValue("Test Worker");
+      await expect(zhNumber).toHaveValue("12-3456-765");
+      // 失败不写库：上方「已保存的账户」里仍是刚保存的那一份的掩码。
+      await expect(
+        page.getByText("06-••••-•••••67-02", { exact: true }),
+      ).toHaveCount(1);
+
+      // 切回英文：后面的用例（#761 等）还在断言英文文案。
+      await switchLang(page, "en", "/worker/me");
+      await expect(heading).toBeVisible();
+    } finally {
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
+  });
+
   // #761（Credential 11b/11，「我的」页的「我的 Credential」链接与提醒
   // 标记）：/worker/me 的 PageHeader 下有「My credentials」链接。主链路
   // 跑到这里 #497 已给 worker-1 造了一条一年后到期的 verified

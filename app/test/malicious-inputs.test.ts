@@ -43,8 +43,10 @@ import { parseExpiryDate } from "../operator/credential-review-form";
 import { supportedLang } from "../operator/warranty-claims";
 import { isValidPhotoRef } from "../photos/photo-ref";
 import {
+  bankEchoValue,
   parseBankAccountName,
   parseNzBankAccount,
+  MAX_BANK_INPUT_ECHO_LENGTH,
 } from "../worker/bank-account";
 import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import { parseFreeText, parseStrictText } from "../form-text";
@@ -393,6 +395,49 @@ describe("parseBankAccountName × 恶意输入用例集", () => {
 
   it.each(nonStrings)("$label：一律校验失败，不抛错", ({ value }) => {
     expect(parseBankAccountName(value)).toEqual({ ok: false });
+  });
+});
+
+describe("bankEchoValue × 恶意输入用例集", () => {
+  // 回填进「我的」页输入框的值（#1613）：不是校验，安全的结果是「一定是
+  // 字符串、不超过回填上限」——它随 actionData 序列化进 HTML。字符串
+  // 原样回到输入框（下次提交再过一遍 parse*，所以不在这里 trim 或改写）。
+  const expectBounded = (value: unknown): string => {
+    const echoed = bankEchoValue(value);
+    expect(typeof echoed).toBe("string");
+    expect(echoed!.length).toBeLessThanOrEqual(MAX_BANK_INPUT_ECHO_LENGTH);
+    return echoed as string;
+  };
+
+  it.each(controlChars)("$label：原样回填，不抛错", ({ value }) => {
+    expect(expectBounded(value)).toBe(value);
+  });
+
+  it.each(slashBackslash)("$label：原样回填，不抛错", ({ value }) => {
+    expect(expectBounded(value)).toBe(value);
+  });
+
+  it.each(protocolAndAt)("$label：原样回填，不抛错", ({ value }) => {
+    expect(expectBounded(value)).toBe(value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：原样回填，不抛错", ({ value }) => {
+    expect(expectBounded(value)).toBe(value);
+  });
+
+  it.each(emptyAndLong)("$label：回填值是字符串、不超过回填上限", ({ value }) => {
+    const echoed = expectBounded(value);
+    if (value.length > MAX_BANK_INPUT_ECHO_LENGTH) {
+      // 超长串截断：只回到上限，且是原串的前缀。
+      expect(echoed).toHaveLength(MAX_BANK_INPUT_ECHO_LENGTH);
+      expect(value.startsWith(echoed)).toBe(true);
+    } else {
+      expect(echoed).toBe(value);
+    }
+  });
+
+  it.each(nonStrings)("$label：回填空串，不抛 TypeError", ({ value }) => {
+    expect(expectBounded(value)).toBe("");
   });
 });
 
