@@ -8200,6 +8200,147 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #1606（#1511 拆 3/3）：「我的」页收款银行账户表单挡住不在登记范围内
+  // 的银行 / 支行号——父票 Scenario 从入口走到报错的 e2e。Worker 从底部
+  // 导航进「我的」，填一个位数正确、但支行号不在银行 12 区间内的账号
+  //（12-9999-…：银行 12 只有 3000-3299、3400-3499、3600-3699）提交：
+  // 账号字段下出现「这个银行 / 支行号不存在」的文案（恰好一处），页面上
+  // 没有该账号的掩码，已保存的账户原样不变（没写库）。账号框按 #1613
+  // 保留刚填的原串，不算回显掩码。「掩码不出现」先有对照再断言（#1101）：
+  // 起点先记下页面上已有的掩码和「未填写 / 已保存」是哪一态，提交后逐项
+  // 比对。完整主链路里起点是 #1306 / #1613 留下的账户，单跑（-g 过滤）
+  // 时是「未填写」，两种起点走同一套断言。en、zh-CN 各截一张图，收尾切
+  // 回 en（后面的用例断言英文）。本用例不保存任何账户，不改库；改对后
+  // 保存成功的路径由上一个用例（#1613）在同一张表单上覆盖。
+  test("Worker 设置页：从底部导航进「我的」，收款银行账户填支行号不在登记范围内的账号提交，账号字段下报「这个银行 / 支行号不存在」，页面上没有该账号的掩码、已保存的账户不变（#1606）", async () => {
+    const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。先落在
+    // 抢单页，再点底部导航进「我的」——入口照父票 #1511 的 Scenario。
+    await login(page, WORKER_PHONE, "/worker/jobs");
+    await page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Me", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/worker\/me$/);
+
+    const heading = page.getByRole("heading", {
+      name: "Bank account for payouts",
+      exact: true,
+    });
+    const form = heading.locator("xpath=ancestor::form");
+    const accountName = form.getByLabel("Account name", { exact: true });
+    const accountNumber = form.getByLabel("Bank account number", {
+      exact: true,
+    });
+    const bankSave = form.getByRole("button", { name: "Save", exact: true });
+    const unknownBranchError = form.getByText(
+      "This bank / branch number doesn't exist. Please check it.",
+    );
+    const formatError = form.getByText(
+      "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+    );
+    const nameError = form.getByText(
+      "Enter the account name (1–50 characters).",
+    );
+    // 「已保存」里的掩码（maskNzBankAccount 的形状：银行两位、后缀只留
+    // 两位），以及提交 12-9999-0000001-00 之后不该出现的那一个。前面
+    // Payout 用例给 worker-1 存过的 12-3456-0000001-000 的掩码只差后缀
+    // 一位（…01-000），所以按整串精确匹配。
+    const anyMask = page.getByText(/^\d{2}-••••-•••••\d{2}-\d{2}$/);
+    const draftMask = page.getByText("12-••••-•••••01-00", {
+      exact: true,
+    });
+    const savedLabel = page.getByText("Currently saved", { exact: true });
+    const noneLabel = page.getByText("No bank account yet.");
+
+    // 起点：等到卡片渲染出「未填写」或「已保存」、账号框是空的（已保存
+    // 的账号不预填），记下掩码，再填。
+    await expect(noneLabel.or(savedLabel)).toBeVisible();
+    await expect(accountNumber).toHaveValue("");
+    const hadSavedAccount = await savedLabel.isVisible();
+    const masksBefore = await anyMask.allTextContents();
+    expect(masksBefore).toHaveLength(hadSavedAccount ? 1 : 0);
+
+    // 提交后的对照（两种语言各调一次，标签文案按语言传）：已保存的账户
+    //（或「未填写」）原样不变，新账号的掩码没有出现。有已保存账户时先
+    // 断言它的掩码恰好一处，后面的「不变」才不是空过。
+    const expectSavedStateUnchanged = async (
+      savedText: string,
+      noneText: string,
+    ) => {
+      const saved = page.getByText(savedText, { exact: true });
+      const none = page.getByText(noneText);
+      if (hadSavedAccount) {
+        await expect(saved).toBeVisible();
+        await expect(none).toHaveCount(0);
+        await expect(anyMask).toHaveCount(1);
+      } else {
+        await expect(none).toBeVisible();
+        await expect(saved).toHaveCount(0);
+        await expect(anyMask).toHaveCount(0);
+      }
+      expect(await anyMask.allTextContents()).toEqual(masksBefore);
+      await expect(draftMask).toHaveCount(0);
+    };
+
+    // en：支行号不在登记范围内的账号提交后，错误文案只挂在账号字段下
+    //（不是格式错误，户名字段没有错），两个框仍是刚填的值。
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("12-9999-0000001-00");
+    await bankSave.click();
+    await expect(unknownBranchError).toHaveCount(1);
+    await expect(unknownBranchError).toBeVisible();
+    await expect(accountNumber).toHaveAttribute("aria-invalid", "true");
+    await expect(accountName).not.toHaveAttribute("aria-invalid");
+    await expect(formatError).toHaveCount(0);
+    await expect(nameError).toHaveCount(0);
+    await expect(accountName).toHaveValue("Test Worker");
+    await expect(accountNumber).toHaveValue("12-9999-0000001-00");
+    await expectSavedStateUnchanged("Currently saved", "No bank account yet.");
+    // 整页截图（e2e/support/screenshot.ts）：票面要的报错状态。
+    await fullPageScreenshot(
+      page,
+      "test-results/worker-me-1606-unknown-bank-branch-en.png",
+    );
+
+    // zh-CN：切语言会重新加载页面（400 的回显不在了），在中文表单上再
+    // 提交一次同一个账号，文案是中文，其余断言同上。
+    await switchLang(page, "zh-CN", "/worker/me");
+    const zhHeading = page.getByRole("heading", {
+      name: "收款银行账户",
+      exact: true,
+    });
+    await expect(zhHeading).toBeVisible();
+    try {
+      const zhForm = zhHeading.locator("xpath=ancestor::form");
+      const zhName = zhForm.getByLabel("收款户名", { exact: true });
+      const zhNumber = zhForm.getByLabel("银行账号", { exact: true });
+      const zhSave = zhForm.getByRole("button", { name: "保存", exact: true });
+      const zhUnknownBranchError = zhForm.getByText(
+        "这个银行 / 支行号不存在，请核对。",
+      );
+      await expect(zhNumber).toHaveValue("");
+      await zhName.fill("Test Worker");
+      await zhNumber.fill("12-9999-0000001-00");
+      await zhSave.click();
+      await expect(zhUnknownBranchError).toHaveCount(1);
+      await expect(zhUnknownBranchError).toBeVisible();
+      await expect(zhNumber).toHaveAttribute("aria-invalid", "true");
+      await expect(zhName).not.toHaveAttribute("aria-invalid");
+      await expect(zhName).toHaveValue("Test Worker");
+      await expect(zhNumber).toHaveValue("12-9999-0000001-00");
+      await expectSavedStateUnchanged("已保存的账户", "尚未填写银行账户。");
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-me-1606-unknown-bank-branch-zh-CN.png",
+      );
+    } finally {
+      // 切回英文：后面的用例（#761 等）还在断言英文文案。
+      await switchLang(page, "en", "/worker/me");
+    }
+    await expect(heading).toBeVisible();
+  });
+
   // #761（Credential 11b/11，「我的」页的「我的 Credential」链接与提醒
   // 标记）：/worker/me 的 PageHeader 下有「My credentials」链接。主链路
   // 跑到这里 #497 已给 worker-1 造了一条一年后到期的 verified

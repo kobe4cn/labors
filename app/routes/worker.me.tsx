@@ -25,6 +25,9 @@
 // 掩码，保存成功的返回值不带账号——loaderData / actionData 都会序列化
 // 进 HTML 和 .data 响应。唯一的例外是校验失败（400）：回填 Worker 自己
 // 这次刚提交、没通过校验的户名和账号原串（#1613），不用整串重填。
+// #1606（#1511 拆 3/3）起保存前另查银行 / 支行号是否在登记范围内
+//（isRegisteredNzBankBranch）：位数对了但不在范围内的报
+// unknownBankBranch、同样 400 不写库；库里已有的历史账号不受影响。
 // #1525（#1480 拆 2/4）起页尾另有「退出登录」按钮：独立的原生表单 POST
 // /logout 作废会话、回到首页，不经过本 action。
 import { useEffect, useState } from "react";
@@ -72,6 +75,7 @@ import {
   parseBankAccountName,
   parseNzBankAccount,
 } from "../worker/bank-account";
+import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import {
   MAX_PROFILE_TEXT_LENGTH,
   parseWorkerProfileForm,
@@ -126,9 +130,13 @@ type ReliabilityView = {
 };
 
 /** 收款银行账户表单的字段与错误码（#1306）：校验都在
- *  app/worker/bank-account.ts，这里只把失败落到对应字段。 */
+ *  app/worker/bank-account.ts（位数、户名）和 nz-bank-branches.ts（银行 /
+ *  支行范围，#1606），这里只把失败落到对应字段。 */
 type BankAccountField = "accountName" | "accountNumber";
-type BankAccountErrorCode = "invalidAccountName" | "invalidBankAccount";
+type BankAccountErrorCode =
+  | "invalidAccountName"
+  | "invalidBankAccount"
+  | "unknownBankBranch";
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -279,7 +287,17 @@ export async function action({ request }: Route.ActionArgs) {
   if (intent === "bank-account") {
     const accountName = parseBankAccountName(form.get("accountName"));
     const accountNumber = parseNzBankAccount(form.get("accountNumber"));
-    if (!accountName.ok || !accountNumber.ok) {
+    // 先位数、后范围（#1606，#1511 拆 3/3）：格式不对报 invalidBankAccount；
+    // 格式对了再查银行 / 支行号是否在登记范围内，不在的报
+    // unknownBankBranch。范围校验只接在这个保存入口，查的是 parse 之后的
+    // 规范形——不进 parseNzBankAccount（mask、加密、历史账号的显示都调
+    // 它），库里的历史账号不受影响（#1511）。两处调用的是同一个纯函数，
+    // 结果一致。
+    if (
+      !accountName.ok ||
+      !accountNumber.ok ||
+      !isRegisteredNzBankBranch(accountNumber.value)
+    ) {
       const errors: Partial<Record<BankAccountField, BankAccountErrorCode>> =
         {};
       if (!accountName.ok) {
@@ -287,6 +305,8 @@ export async function action({ request }: Route.ActionArgs) {
       }
       if (!accountNumber.ok) {
         errors.accountNumber = "invalidBankAccount";
+      } else if (!isRegisteredNzBankBranch(accountNumber.value)) {
+        errors.accountNumber = "unknownBankBranch";
       }
       // 回填 Worker 这次自己刚提交的原串（#1613：校验失败后不用整串
       // 重填），账号也一样——没写库，值只来自本次表单、只回到提交者本人

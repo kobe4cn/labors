@@ -321,6 +321,10 @@ export default {
   "worker.me.error.invalidBankAccount":
     "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
   "worker.me.error.invalidAccountName": "Enter the account name (1–50 characters).",
+  // #1606（#1511 拆 3/3）：位数对了、但银行代码或支行号不在登记范围内。
+  // 文案是固定文字，不回显 Worker 填的账号（ADR 0015）。
+  "worker.me.error.unknownBankBranch":
+    "This bank / branch number doesn't exist. Please check it.",
   // Tier 卡片（#489）：四档名称沿用 #481 的约定；数字由组件拼
   //（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
   "worker.me.tier.section": "Tier",
