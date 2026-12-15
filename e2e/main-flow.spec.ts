@@ -5268,9 +5268,10 @@ test.describe.serial("主链路", () => {
   // 表单；填说明提交后区块换成这张 Claim，状态「Waiting for Worker
   // response」，表单消失；zh-CN 有译文。整场跑时用主链路那张单：发起
   // Claim 只写 warranty_claims 一行，不动 Job / Assignment / 账本，
-  // Worker、Operator 的页面都不读 Claim，后面的用例不受影响（另造一张
-  // 已验收的单会让新 Worker 出现在 Payout 页的「缺银行账户」清单里，
-  // 改坏 #374 的断言）。
+  // Operator 的页面不读 Claim，后面的用例不受影响（另造一张已验收的单
+  // 会让新 Worker 出现在 Payout 页的「缺银行账户」清单里，改坏 #374 的
+  // 断言）。Worker 的 Assignment 详情读这张 Claim，由下一条用例（#1569）
+  // 接着回应。
   test("requester-1 在已验收的工单详情发起 Warranty Claim：质保区块换成这张 Claim（#1542）", async () => {
     const page = requesterPage!;
     // 单跑（-g 过滤）时前面用例被跳过：没有主链路的单，自己造一张并用
@@ -5377,6 +5378,173 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Waiting for Worker response")).toHaveCount(0);
     await switchLang(page, "en", detailUrl);
     await expect(warrantyHeading).toHaveCount(1);
+  });
+
+  // 返修区块（#1569，#1486 拆 2/3，票面 Browser check）：原 Worker 打开
+  // 已验收、有 open Claim 的 Assignment 详情，返修区块恰好一个，显示
+  // 说明、状态「Waiting for your response」和「Accept repair」「Refuse」
+  // 两个按钮。点「Refuse」变「Warranty Claim refused」、按钮消失；
+  // Requester 再发起一张（refused 不算未结束的 Claim），区块里两条都有，
+  // 按钮只跟在 open 的那条后面；点「Accept repair」变「Repair in
+  // progress」；zh-CN 标题「返修」、状态「返修中」。拒绝也在主链路这张
+  // 单上做（票面写的是另一张单）：另造一张已验收的单会多出一条 Payout，
+  // 改坏后面收入 / Payout 页的断言。结束时这张单留下一张 accepted 的
+  // Claim，不改 Job / Assignment / 账本，后面的用例不受影响。
+  test("worker-1 在已验收的 Assignment 详情回应 Warranty Claim：拒绝、Requester 再发起、接受后返修中（#1569）", async () => {
+    const page = workerPage!;
+    // 单跑（-g 过滤）时前面用例被跳过：没有主链路的单，自己造一张并用
+    // worker-1 推进到已验收（写法同 #1542 的用例）。
+    let claimJobId = jobId;
+    let claimAssignmentId = assignmentId;
+    if (claimJobId === "") {
+      claimJobId = (
+        await publishE2eJob("requester-1", "E2E warranty response job")
+      ).id;
+      const assignment = await grabAndCheckIn("worker-1", claimJobId);
+      await submitEvidence("worker-1", assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      claimAssignmentId = assignment.id;
+    }
+
+    // Requester 在 Job 详情的质保区块发起一张 Claim：没有未结束的 Claim
+    // 时发起表单才出现，提交后重定向回本页、表单换成这张 Claim。
+    const raiseClaim = async () => {
+      const requester = requesterPage!;
+      const requesterUrl = `/requester/jobs/${claimJobId}`;
+      await requester.goto(requesterUrl);
+      if (requester.url().includes("/login")) {
+        await login(requester, REQUESTER_PHONE, requesterUrl);
+      }
+      const description = requester.getByLabel("What needs fixing");
+      await expect(description).toBeVisible();
+      await description.fill("The kitchen tap is still dripping");
+      await requester
+        .getByRole("button", { name: "Request a Warranty Claim" })
+        .click();
+      await expect(
+        requester.getByText("Waiting for Worker response", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(requester.getByLabel("What needs fixing")).toHaveCount(0);
+    };
+    if (jobId === "") {
+      await raiseClaim();
+    }
+
+    const detailUrl = `/worker/assignments/${claimAssignmentId}`;
+    await page.goto(detailUrl);
+    if (page.url().includes("/login")) {
+      await login(page, WORKER_PHONE, detailUrl);
+    }
+
+    // 返修区块恰好一个（三级标题「Warranty Claim」；Card 的直接子元素是
+    // 标题，上一级就是整张卡）：open 的 Claim 那一条显示说明、状态
+    // 「Waiting for your response」和两个按钮，各恰好一个。
+    const blockTitle = page.getByRole("heading", {
+      level: 3,
+      name: "Warranty Claim",
+      exact: true,
+    });
+    await expect(blockTitle).toHaveCount(1);
+    const warrantyCard = blockTitle.locator("..");
+    const claims = warrantyCard.getByRole("listitem");
+    await expect(claims).toHaveCount(1);
+    await expect(
+      claims.getByText("Waiting for your response", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      claims.getByText("The kitchen tap is still dripping"),
+    ).toBeVisible();
+    const accept = page.getByRole("button", { name: "Accept repair" });
+    const refuse = page.getByRole("button", { name: "Refuse", exact: true });
+    await expect(accept).toHaveCount(1);
+    await expect(refuse).toHaveCount(1);
+
+    // 点「Refuse」：重定向回本页，这条 Claim 变「Warranty Claim refused」，
+    // 两个按钮都消失；刷新后不变（已落库）。
+    await refuse.click();
+    await expect(
+      claims.getByText("Warranty Claim refused", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      claims.getByText("Waiting for your response", { exact: true }),
+    ).toHaveCount(0);
+    await expect(accept).toHaveCount(0);
+    await expect(refuse).toHaveCount(0);
+    await page.reload();
+    await expect(blockTitle).toHaveCount(1);
+    await expect(
+      claims.getByText("Warranty Claim refused", { exact: true }),
+    ).toBeVisible();
+    await expect(accept).toHaveCount(0);
+
+    // Requester 再发起一张：区块里两条都有（按写入顺序，已拒绝的在前），
+    // 按钮只跟在 open 的那条后面，已拒绝的那条没有。
+    await raiseClaim();
+    await page.reload();
+    await expect(blockTitle).toHaveCount(1);
+    await expect(claims).toHaveCount(2);
+    const refusedClaim = claims.nth(0);
+    const openClaim = claims.nth(1);
+    await expect(
+      refusedClaim.getByText("Warranty Claim refused", { exact: true }),
+    ).toBeVisible();
+    await expect(refusedClaim.getByRole("button")).toHaveCount(0);
+    await expect(
+      openClaim.getByText("Waiting for your response", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      openClaim.getByText("The kitchen tap is still dripping"),
+    ).toBeVisible();
+    await expect(openClaim.getByRole("button")).toHaveCount(2);
+    await expect(
+      openClaim.getByRole("button", { name: "Accept repair" }),
+    ).toHaveCount(1);
+    await expect(
+      openClaim.getByRole("button", { name: "Refuse", exact: true }),
+    ).toHaveCount(1);
+
+    // 点「Accept repair」：open 的那条变「Repair in progress」，两个按钮
+    // 都消失；刷新后不变。
+    await openClaim.getByRole("button", { name: "Accept repair" }).click();
+    await expect(
+      openClaim.getByText("Repair in progress", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      openClaim.getByText("Waiting for your response", { exact: true }),
+    ).toHaveCount(0);
+    await expect(accept).toHaveCount(0);
+    await expect(refuse).toHaveCount(0);
+    await page.reload();
+    await expect(blockTitle).toHaveCount(1);
+    await expect(
+      openClaim.getByText("Repair in progress", { exact: true }),
+    ).toBeVisible();
+    await expect(accept).toHaveCount(0);
+
+    // zh-CN：标题「返修」恰好一个，两条的状态都是中文（「已拒绝返修」
+    // 「返修中」），英文标题和状态不出现（看完切回 en，不把语言偏好漏给
+    // 后面的用例）。
+    await switchLang(page, "zh-CN", detailUrl);
+    const zhTitle = page.getByRole("heading", {
+      level: 3,
+      name: "返修",
+      exact: true,
+    });
+    await expect(zhTitle).toHaveCount(1);
+    const zhCard = zhTitle.locator("..");
+    await expect(zhCard.getByText("返修中", { exact: true })).toBeVisible();
+    await expect(
+      zhCard.getByText("已拒绝返修", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Repair in progress")).toHaveCount(0);
+    await expect(blockTitle).toHaveCount(0);
+    await switchLang(page, "en", detailUrl);
+    await expect(blockTitle).toHaveCount(1);
+    await expect(
+      openClaim.getByText("Repair in progress", { exact: true }),
+    ).toBeVisible();
   });
 
   // 给 Requester 的评分（#589，票面 Browser check）：验收后的 Assignment
