@@ -1535,7 +1535,7 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -1556,7 +1556,7 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "refundRequester",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -1577,7 +1577,7 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "split",
       workerBps: 4000,
     });
@@ -2039,10 +2039,11 @@ describe("/requester/jobs/:jobId action：交 Operator 终裁（#431 拆 1/2）"
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    // 终裁流程：资金类裁决 + 财务确认（operator-1 是 finance 权限）。
+    // 终裁流程：资金类裁决 + 财务确认（operator-1 是 finance 权限；
+    // 四眼原则 #1608：提交换成 operator-2）。
     // 确认后 Assignment 仍停在 disputed（#22 决定 2A），结案以 Dispute
     // 记录的 resolvedAt 为准。
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     const confirmed = await disputes.confirmVerdict(
@@ -5351,7 +5352,7 @@ describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -5369,7 +5370,7 @@ describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -5653,7 +5654,7 @@ describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);

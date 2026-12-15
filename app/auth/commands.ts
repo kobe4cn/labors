@@ -112,7 +112,9 @@
 //   （#22 决定 2A），confirmDisputeVerdict 只有财务权限能调
 //   （denyIfNotFinance），escalateDispute 只有 Requester 能调（返工提交
 //   证据后交 Operator 终裁）；不传时一律 403。core 抛的错
-//   （DisputeVerdictError、DisputeStateError）同样原样抛出。
+//   （DisputeVerdictError、DisputeStateError，以及四眼原则的
+//   DisputeSelfConfirmationError——提交人本人确认自己的资金类裁决，
+//   #1512 / #1608）同样原样抛出。
 //   getJob 也读 disputes 做地址裁剪（#426）：Dispute 结案
 //   （resolvedAt 已设）后本单 Worker 只剩 Suburb 和城市；不传时
 //   不查记录，行为与接之前一致。getJobContact 则必须传 disputes
@@ -485,7 +487,9 @@ export interface Commands {
   /**
    * 财务 Operator 确认已提交的资金类裁决（#424，#22 决定 2A）：确认时
    * 才写账本（确认留痕与分录在存储同一事务里落库）。普通运营（含未设
-   * 权限）和其他角色 403；同一个 finance 可以先提交再确认。
+   * 权限）和其他角色 403。四眼原则（#1512，#1608）：确认人不能是提交
+   * 这份裁决的人本人，同一个 finance 先提交再确认时 core 抛
+   * DisputeSelfConfirmationError、原样抛出，账本与记录都不变。
    */
   confirmDisputeVerdict(assignmentId: string): Promise<DisputeRecord>;
   /** Requester 注册 Organization，创建者自动成为管理员（ADR 0007）。 */
@@ -1610,7 +1614,9 @@ export function commandsFor(
     },
     async confirmDisputeVerdict(assignmentId) {
       // 只有财务能确认（#22 决定 2A）：确认即写账本，归财务（ADR 0006）；
-      // 先挡角色 / 权限，再看 disputes 有没有接，最后进 core。
+      // 先挡角色 / 权限，再看 disputes 有没有接，最后进 core。四眼原则
+      // （#1512，#1608：确认人不能是提交人）在 core 的门面和存储层自己
+      // 判断，这层不读记录、不重复检查。
       denyIfNotFinance();
       return denyIfNoDisputes().confirmVerdict(user.id, assignmentId);
     },

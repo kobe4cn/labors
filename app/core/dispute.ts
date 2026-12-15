@@ -860,8 +860,10 @@ export interface DisputesDeps {
 
 /**
  * Dispute 门面（#423）：core 层只记录操作人 id——general 和 finance 都能
- * 提交、只有 finance 能确认的权限判断在 #424 的命令层（#22 人工决定
- * 2A：同一人两步都可以做，两步都留痕）。
+ * 提交、只有 finance 能确认的权限判断在 #424 的命令层，两步都留痕。
+ * #22 人工决定 2A 原本允许同一人做两步，已被 #1512 的四眼原则推翻
+ * （#1608）：资金类裁决必须由提交人之外的另一位 Operator 确认，这一条
+ * 在门面和存储层自己判断，不靠命令层。
  */
 export interface Disputes {
   /** 读出该 Assignment 的 Dispute 记录；没有时 undefined。 */
@@ -927,6 +929,11 @@ export interface Disputes {
    * disputeSettlementEntries 的分录，与确认留痕（confirmedBy /
    * confirmedAt / resolvedAt）在存储的同一事务里落库。Assignment 保持
    * disputed、不写 acceptedAt（#22 人工决定）。
+   *
+   * 四眼原则（#1512，#1608）：确认人就是提交人时抛
+   * DisputeSelfConfirmationError，账本、记录、Assignment 都不变（推翻
+   * #22 决定 2A 里「同一个 finance 可以先提交再确认」）。Rework 不走
+   * 确认，照旧抛 DisputeStateError。其余前置不符同样抛 DisputeStateError。
    */
   confirmVerdict(
     financeOperatorId: string,
@@ -1201,6 +1208,13 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           "no money verdict pending confirmation",
         );
       }
+      // 四眼原则（#1512，#1608）：确认人不能是提交人本人。这里是按
+      // 刚读到的记录做的快速检查（省掉下面的读 job / assignment）；
+      // 权威判断在存储层的原子操作里（confirmWithEntries），记录是
+      // 旧快照时由下面 next === undefined 的重读分支兜住。
+      if (record.submittedBy === financeOperatorId) {
+        throw new DisputeSelfConfirmationError(assignmentId);
+      }
       const job = await repo.getJob(record.jobId);
       const assignment = await repo.getAssignment(assignmentId);
       // 外键下不该发生；读不到按 fail-closed 拒绝，不用 undefined 算账
@@ -1239,7 +1253,14 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         lossEvent,
       );
       if (next === undefined) {
-        // 已确认过（终局）或还没提交，含并发下同时确认
+        // 存储层拒绝：已确认过（终局）、还没提交、并发下同时确认，或
+        // 四眼原则。最后一种只有读到的记录是旧快照时才会走到这里（上面
+        // 的快速检查已经放行），重读一次区分——路由按 error.name 把它和
+        // 「状态不允许」分开映射，不能笼统抛 DisputeStateError。
+        const latest = await store.get(assignmentId);
+        if (latest?.submittedBy === financeOperatorId) {
+          throw new DisputeSelfConfirmationError(assignmentId);
+        }
         throw new DisputeStateError(
           assignmentId,
           "verdict is not pending confirmation",
