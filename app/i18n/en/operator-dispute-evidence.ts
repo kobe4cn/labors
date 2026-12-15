@@ -82,6 +82,8 @@ export default {
   "operator.disputeEvidence.confirm.object": "Job: ",
   "operator.disputeEvidence.confirm.hint":
     "Confirming writes this ruling to the ledger and resolves the dispute. It cannot be undone.",
+  "operator.disputeEvidence.confirm.selfSubmitted":
+    "A ruling you submitted must be confirmed by another finance operator.",
   "operator.disputeEvidence.variationStatus.pending": "Pending approval",
   "operator.disputeEvidence.variationStatus.approved": "Approved",
   "operator.disputeEvidence.variationStatus.rejected": "Rejected",

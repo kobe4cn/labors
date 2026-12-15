@@ -76,6 +76,8 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.confirm.object": "工单：",
   "operator.disputeEvidence.confirm.hint":
     "确认后会按这条裁决写账本并结案，不可撤销。",
+  "operator.disputeEvidence.confirm.selfSubmitted":
+    "你提交的裁决需要另一位财务确认。",
   "operator.disputeEvidence.variationStatus.pending": "待批准",
   "operator.disputeEvidence.variationStatus.approved": "已批准",
   "operator.disputeEvidence.variationStatus.rejected": "已拒绝",
