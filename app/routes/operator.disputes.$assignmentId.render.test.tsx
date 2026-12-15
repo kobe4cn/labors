@@ -1,6 +1,6 @@
 // /operator/disputes/:assignmentId 渲染测试（#1211，Dispute 7b/10；
 // #1293 加资金类裁决表单与裁决内容行；#1294 加 Rework 选项与「Rework
-// 后终裁」提示）：六个区块标题按 <h2>、空态文案按元素、照片按 <img> 的
+// 后终裁」提示；#1523 加 Check-in 与完工定位区块）：区块标题按 <h2>、空态文案按元素、照片按 <img> 的
 // src 断言，#1297 起另按「链接包原图」对断言网格缩略图的数量与顺序；
 // en / zh-CN 两套文案；有数据时空态不出现（否定断言前先断言
 // 目标存在且唯一，#1101）。裁决状态区块（#1212）的行按 <dt>/<dd> 断言
@@ -42,6 +42,11 @@ type LoaderData = {
   canSubmitVerdict: boolean;
   canOrderRework: boolean;
   splitBase: number | null;
+  /** 定位（#1523）：没有定位为 null；拼不出地图链接（坐标越界）时 mapUrl 为 null。 */
+  location: {
+    checkIn: { lat: number; lng: number; mapUrl: string | null } | null;
+    completion: { lat: number; lng: number; mapUrl: string | null } | null;
+  };
   /** 权限列严格等于 finance 才为 true（#1295 财务确认入口的出现条件之一）。 */
   isFinance: boolean;
   evidence: {
@@ -76,6 +81,9 @@ type LoaderData = {
   }>;
 };
 
+/** Google Maps 搜索地址的前缀（#1522 的 mapPointUrl）：坐标固定 6 位小数。 */
+const MAPS_SEARCH = "https://www.google.com/maps/search/?api=1&query=";
+
 /** 有完整数据的视图：裁决已结案（全付 Worker）、两次打回（第二次没有旧照片快照）、一条已批准 Variation。 */
 const FULL: LoaderData = {
   lang: "en",
@@ -95,6 +103,20 @@ const FULL: LoaderData = {
   canSubmitVerdict: false,
   canOrderRework: false,
   splitBase: 22_000,
+  // Check-in 与完工都带定位（#1523）；链接是 loader 手算的期望值，不调
+  // mapPointUrl。
+  location: {
+    checkIn: {
+      lat: -36.8485,
+      lng: 174.7633,
+      mapUrl: `${MAPS_SEARCH}-36.848500,174.763300`,
+    },
+    completion: {
+      lat: -36.8501,
+      lng: 174.7644,
+      mapUrl: `${MAPS_SEARCH}-36.850100,174.764400`,
+    },
+  },
   isFinance: false,
   evidence: {
     photos: [{ src: "/photos/redone-1" }, { src: "/photos/redone-2" }],
@@ -137,7 +159,7 @@ const FULL: LoaderData = {
   ],
 };
 
-/** 六个区块全空的视图：没有 Dispute 记录、没有消息（第二次打回自动进
+/** 七个区块全空的视图：没有 Dispute 记录、没有消息（第二次打回自动进
     disputed、还没人建记录的正常形态，#1211 验收标准 1）——裁决状态
     未裁决，没有提交 / 确认留痕；状态非 disputed，不出表单。 */
 function emptyData(lang: Lang): LoaderData {
@@ -159,6 +181,7 @@ function emptyData(lang: Lang): LoaderData {
     canSubmitVerdict: false,
     canOrderRework: false,
     splitBase: null,
+    location: { checkIn: null, completion: null },
     isFinance: false,
     evidence: null,
     rejections: [],
@@ -231,8 +254,8 @@ function dialogMarkup(html: string): string {
   return html.slice(start, end);
 }
 
-/** 切出裁决状态区块（从它的 <h2> 到下一个 <h2>），断言限定在区块内。 */
-function rulingSection(html: string, heading: string): string {
+/** 切出一个区块（从它的 <h2> 到下一个 <h2>），断言限定在区块内。 */
+function sectionOf(html: string, heading: string): string {
   const start = html.indexOf(`>${heading}</h2>`);
   expect(start).toBeGreaterThan(-1);
   const next = html.indexOf("<h2", start + heading.length);
@@ -275,13 +298,14 @@ function renderPage(data: LoaderData, actionData?: unknown): string {
 }
 
 describe("/operator/disputes/:assignmentId 渲染（en）", () => {
-  it("页首是 Job 标题，六个区块标题按 <h2> 断言，返回链接指向列表页", () => {
+  it("页首是 Job 标题，七个区块标题按 <h2> 断言，返回链接指向列表页", () => {
     const html = renderPage(FULL);
 
     expect(html).toContain(">Steam-clean lounge carpet</h1>");
     // 区块标题按元素断言，不在整页 HTML 里搜词（#1101）。
     expect(html).toContain(">Ruling status</h2>");
     expect(html).toContain(">Completion evidence</h2>");
+    expect(html).toContain(">Location</h2>");
     expect(html).toContain(">Rework</h2>");
     expect(html).toContain(">Variations</h2>");
     expect(html).toContain(">Dispute statement</h2>");
@@ -389,11 +413,14 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).toContain("Extra dehumidifier needed.");
   });
 
-  it("有数据时五个空态都不出现（先断言目标存在，断言才有定位）", () => {
+  it("有数据时六个空态都不出现（先断言目标存在，断言才有定位）", () => {
     const html = renderPage(FULL);
 
     // 先证明页面确实渲染了空态容器之外的数据（图片、金额），否定断言才有效。
     expect(html).toContain('src="/photos/redone-1"');
+    // 定位区块存在且唯一（#1523），里面的两行都有定位。
+    expect(html.split(">Location</h2>").length - 1).toBe(1);
+    expect(html).not.toContain(">Location not provided<");
     expect(html).not.toContain(">No completion evidence submitted yet.<");
     expect(html).not.toContain(
       ">No Rework has been ordered for this assignment.<",
@@ -403,10 +430,12 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).not.toContain(">No messages in this assignment.<");
   });
 
-  it("全空：五个空态按元素出现，没有照片、金额与消息", () => {
+  it("全空：六个空态按元素出现，没有照片、金额与消息", () => {
     const html = renderPage(emptyData("en"));
 
     expect(html).toContain(">No completion evidence submitted yet.<");
+    // 定位两行都没有定位：各显示一次「未提供定位」（#1523）。
+    expect(html.split(">Location not provided<").length - 1).toBe(2);
     expect(html).toContain(
       ">No Rework has been ordered for this assignment.<",
     );
@@ -415,6 +444,130 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).toContain(">No messages in this assignment.<");
     expect(html).not.toContain('src="/photos/');
     expect(html).not.toContain(">$50.00<");
+  });
+
+  // #1523：定位区块。先断言区块标题存在且唯一，再把断言限定在区块内。
+  it("定位（#1523）：Check-in 与完工各显示坐标（4 位小数）和「Open in Maps」链接，href / target / rel 精确断言", () => {
+    const html = renderPage(FULL);
+    expect(html.split(">Location</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "Location");
+
+    // 两行的标签与坐标：Check-in 在前、完工在后。
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatch(/^ class="[^"]*">Check-in<\/dt>/);
+    expect(rows[0]).toContain(">-36.8485, 174.7633<");
+    expect(rows[1]).toMatch(/^ class="[^"]*">Completion<\/dt>/);
+    expect(rows[1]).toContain(">-36.8501, 174.7644<");
+
+    // 链接的期望值手写（不调 mapPointUrl 算）：按坐标搜 Google Maps，
+    // 6 位小数；两条链接按行序。静态标记里属性值的 & 序列化成 &amp;。
+    const links = [
+      ...section.matchAll(/<a href="([^"]+)"([^>]*)>Open in Maps<\/a>/g),
+    ];
+    expect(links.map((link) => link[1])).toEqual([
+      "https://www.google.com/maps/search/?api=1&amp;query=-36.848500,174.763300",
+      "https://www.google.com/maps/search/?api=1&amp;query=-36.850100,174.764400",
+    ]);
+    for (const link of links) {
+      expect(link[2]).toContain('target="_blank"');
+      expect(link[2]).toContain('rel="noopener noreferrer"');
+    }
+    // 每行的链接在自己的行里（Check-in 的链接不在完工那一行）。
+    expect(rows[0]).toContain("-36.848500,174.763300");
+    expect(rows[0]).not.toContain("-36.850100,174.764400");
+    expect(rows[1]).toContain("-36.850100,174.764400");
+    expect(rows[1]).not.toContain("-36.848500,174.763300");
+    // 有定位：区块里没有空态文案。
+    expect(section).not.toContain("Location not provided");
+  });
+
+  it("定位（#1523）：都没有定位时两行各显示一次「Location not provided」，没有地图链接", () => {
+    const html = renderPage(emptyData("en"));
+    expect(html.split(">Location</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "Location");
+
+    // 两个标签都在，各跟一条空态文案。
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain(">Check-in</dt>");
+    expect(rows[0]).toContain(">Location not provided<");
+    expect(rows[1]).toContain(">Completion</dt>");
+    expect(rows[1]).toContain(">Location not provided<");
+    expect(section.match(/>Location not provided</g)).toHaveLength(2);
+    // 没有任何链接（地图链接是区块里唯一的 <a>），也没有坐标文本。
+    expect(section).not.toContain("<a ");
+    expect(section).not.toContain("google.com/maps");
+    expect(section).not.toContain(", 174.");
+  });
+
+  it("定位（#1523）：只有 Check-in 定位时一条链接，完工那一行显示「Location not provided」", () => {
+    const html = renderPage({
+      ...emptyData("en"),
+      location: {
+        checkIn: {
+          lat: -36.8485,
+          lng: 174.7633,
+          mapUrl: "https://www.google.com/maps/search/?api=1&query=-36.848500,174.763300",
+        },
+        completion: null,
+      },
+    });
+    expect(html.split(">Location</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "Location");
+
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain(">-36.8485, 174.7633<");
+    expect(rows[0]).toContain(">Open in Maps</a>");
+    expect(rows[0]).not.toContain("Location not provided");
+    expect(rows[1]).toContain(">Location not provided<");
+    expect(rows[1]).not.toContain("<a ");
+    expect(section.match(/>Open in Maps<\/a>/g)).toHaveLength(1);
+    expect(section.match(/>Location not provided</g)).toHaveLength(1);
+  });
+
+  it("定位（#1523）：只有完工定位时同理，链接指向完工坐标", () => {
+    const html = renderPage({
+      ...emptyData("en"),
+      location: {
+        checkIn: null,
+        completion: {
+          lat: -36.8501,
+          lng: 174.7644,
+          mapUrl: "https://www.google.com/maps/search/?api=1&query=-36.850100,174.764400",
+        },
+      },
+    });
+    const section = sectionOf(html, "Location");
+
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain(">Location not provided<");
+    expect(rows[0]).not.toContain("<a ");
+    expect(rows[1]).toContain(">-36.8501, 174.7644<");
+    expect(section).toContain(
+      'href="https://www.google.com/maps/search/?api=1&amp;query=-36.850100,174.764400"',
+    );
+    expect(section.match(/>Open in Maps<\/a>/g)).toHaveLength(1);
+  });
+
+  it("定位（#1523）：拼不出地图链接（mapUrl 为 null）时只显示坐标，不渲染链接", () => {
+    const html = renderPage({
+      ...emptyData("en"),
+      location: {
+        checkIn: { lat: 999, lng: 174.7633, mapUrl: null },
+        completion: null,
+      },
+    });
+    expect(html.split(">Location</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "Location");
+
+    expect(section).toContain(">999.0000, 174.7633<");
+    expect(section).not.toContain("<a ");
+    expect(section).not.toContain("Open in Maps");
+    // 完工那一行仍显示空态。
+    expect(section.match(/>Location not provided</g)).toHaveLength(1);
   });
 
   it("Assignment 状态徽章按状态渲染（disputed）", () => {
@@ -427,7 +580,7 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
 describe("裁决状态区块（#1212，只读）", () => {
   it("已结案：状态名与提交 / 确认的人、时间按 <dt>/<dd> 渲染", () => {
     const html = renderPage(FULL);
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Resolved</p>");
     expect(section).toMatch(/<dt[^>]*>Submitted by<\/dt>/);
@@ -452,7 +605,7 @@ describe("裁决状态区块（#1212，只读）", () => {
         workerBps: null,
       },
     });
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(section).toMatch(/<dd[^>]*>Operator 2<\/dd>/);
@@ -476,7 +629,7 @@ describe("裁决状态区块（#1212，只读）", () => {
         workerBps: null,
       },
     });
-    const section = rulingSection(html, "裁决状态");
+    const section = sectionOf(html, "裁决状态");
 
     expect(section).toContain(">已要求返工</p>");
     expect(section).toMatch(/<dt[^>]*>提交人<\/dt>/);
@@ -487,7 +640,7 @@ describe("裁决状态区块（#1212，只读）", () => {
 
   it("未裁决（zh-CN）：只渲染状态名，不渲染提交 / 确认行（先断言状态名存在且唯一）", () => {
     const html = renderPage(emptyData("zh-CN"));
-    const section = rulingSection(html, "裁决状态");
+    const section = sectionOf(html, "裁决状态");
 
     expect(section.match(/>未裁决</g)).toHaveLength(1);
     expect(section).not.toContain("<dl");
@@ -500,7 +653,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
   // 裁决内容行：提交过裁决的两种状态（待确认 / 已结案）显示裁的是什么。
   it("已结案（全付 Worker）：裁决内容行显示「Pay worker in full」", () => {
     const html = renderPage(FULL);
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toMatch(/<dt[^>]*>Ruling<\/dt>/);
     expect(section).toMatch(/<dd[^>]*>Pay worker in full<\/dd>/);
@@ -521,7 +674,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
         workerBps: 1_234,
       },
     });
-    const section = rulingSection(html, "裁决状态");
+    const section = sectionOf(html, "裁决状态");
 
     expect(section).toMatch(/<dt[^>]*>裁决内容<\/dt>/);
     expect(section).toContain(">按比例拆分 · 工人份额 12.34%</dd>");
@@ -534,7 +687,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
 
     // 仍未裁决：提示 + 资金类表单（没有 Rework 选项，下面单独断言）。
     const html = renderPage(base);
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
     expect(section).toContain(">Not ruled</p>");
     expect(section).toContain("A Rework was ordered for this dispute");
 
@@ -549,14 +702,14 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
         submittedAt: "14 Dec, 13:30",
       },
     });
-    const pendingSection = rulingSection(pending, "Ruling status");
+    const pendingSection = sectionOf(pending, "Ruling status");
     expect(pendingSection).toContain(">Pending finance confirmation</p>");
     expect(pendingSection).toContain("A Rework was ordered for this dispute");
   });
 
   it("两次打回自动进 Dispute（没下过 Rework）：不出现提示", () => {
     const html = renderPage(submittableData("en"));
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Not ruled</p>");
     expect(section).not.toContain("A Rework was ordered for this dispute");
@@ -572,7 +725,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
       // 没 escalate：状态名是「已要求 Rework」而不是未裁决。
       ruling: { ...base.ruling, status: "reworkOrdered" },
     });
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Rework ordered</p>");
     expect(section).not.toContain("A Rework was ordered for this dispute");
@@ -580,7 +733,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
 
   it("可提交状态：表单出现，三个资金类选项加 Rework 是 required radio，没有默认选中", () => {
     const html = renderPage(submittableData("en"));
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Ruling</legend>");
     expect(section).toContain(">Pay worker in full</span>");
@@ -600,7 +753,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
 
   it("Rework 已下过（escalate 回 disputed）：只剩三个资金类选项，没有 Rework radio", () => {
     const html = renderPage(escalatedAfterReworkData("en"));
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     // 先断言表单存在且三个资金类选项齐全（否定断言才有定位，#1101）。
     expect(section).toContain(">Ruling</legend>");
@@ -641,7 +794,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
       error: "conflict",
       echo: { intent: "split", workerPercent: "30" },
     });
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     // 回填：radio 选中、输入值保留；冲突提示按元素出现（409）。
     expect(section).toMatch(
@@ -666,7 +819,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
       error: "invalid_percent",
       echo: { intent: "split", workerPercent: "３０" },
     });
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toMatch(/value="３０"/);
     expect(section).toContain('aria-invalid="true"');
@@ -680,7 +833,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     const html = renderPage(submittableData("en"), {
       error: "invalid_kind",
     });
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain("Choose one of the ruling options.");
     expect(section).not.toContain("checked=");
@@ -691,7 +844,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
   // .test.ts），这里只锁「看不到入口」与确认弹窗写明的对象与金额。
   it("待财务确认 + finance：确认入口恰好一个，带两行资金去向与不可撤销提示", () => {
     const html = renderPage(pendingFinanceData("en", true));
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(section).not.toContain('type="radio"');
@@ -728,7 +881,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
         workerBps: 3_000,
       }),
     );
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
     expect(countButtons(section, "Confirm ruling")).toBe(1);
     expect(section).toContain(">Worker receives</dt>");
     expect(section).toContain(">NZ$66.00</dd>");
@@ -746,7 +899,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
   it("待财务确认 + general：先断言裁决区块存在且唯一，再断言没有确认入口与弹窗", () => {
     const html = renderPage(pendingFinanceData("en", false));
     expect(html.split(">Ruling status</h2>").length - 1).toBe(1);
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(countButtons(section, "Confirm ruling")).toBe(0);
@@ -758,7 +911,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
   it("已结案：即使 finance 也没有确认入口（先断言裁决区块存在、状态是已结案）", () => {
     const html = renderPage({ ...FULL, isFinance: true });
     expect(html.split(">Ruling status</h2>").length - 1).toBe(1);
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Resolved</p>");
     expect(countButtons(section, "Confirm ruling")).toBe(0);
@@ -778,7 +931,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
       ...patch,
       ruling: { ...base.ruling, ...("ruling" in patch ? patch.ruling : {}) },
     });
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(countButtons(section, "Confirm ruling")).toBe(0);
@@ -787,7 +940,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
 
   it("已结案后再提交裁决 / 再确认（409）：冲突 Alert 恰好一个，且没有提交表单", () => {
     const html = renderPage({ ...FULL, isFinance: true }, { error: "conflict" });
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Resolved</p>");
     expect(section.split('role="alert"').length - 1).toBe(1);
@@ -800,7 +953,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     const html = renderPage(pendingFinanceData("en", true), {
       error: "conflict",
     });
-    const section = rulingSection(html, "Ruling status");
+    const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(section.split('role="alert"').length - 1).toBe(1);
@@ -836,7 +989,7 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
 
   it("财务确认入口与弹窗用 zh-CN 文案（金额仍是 NZ$）", () => {
     const html = renderPage(pendingFinanceData("zh-CN", true));
-    const section = rulingSection(html, "裁决状态");
+    const section = sectionOf(html, "裁决状态");
 
     expect(section).toContain(">待财务确认</p>");
     expect(countButtons(section, "确认裁决")).toBe(1);
@@ -855,5 +1008,42 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
       '>裁决内容：<span class="font-semibold text-foreground">全付工人</span></p>',
     );
     expect(countButtons(dialog, "确认结案")).toBe(1);
+  });
+
+  it("定位（#1523）：区块「定位」，两行「到场签到」「完工」带「在地图中打开」链接；没有定位显示「未提供定位」", () => {
+    const html = renderPage({ ...FULL, lang: "zh-CN" });
+    expect(html.split(">定位</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "定位");
+
+    // Check-in 按译名表译成「到场签到」；链接文案与 Worker 详情页相同。
+    expect(section).toContain(">到场签到</dt>");
+    expect(section).toContain(">完工</dt>");
+    expect(section).toContain(">-36.8485, 174.7633<");
+    expect(section).toContain(">-36.8501, 174.7644<");
+    const links = [
+      ...section.matchAll(/<a href="([^"]+)"([^>]*)>在地图中打开<\/a>/g),
+    ];
+    expect(links.map((link) => link[1])).toEqual([
+      "https://www.google.com/maps/search/?api=1&amp;query=-36.848500,174.763300",
+      "https://www.google.com/maps/search/?api=1&amp;query=-36.850100,174.764400",
+    ]);
+    for (const link of links) {
+      expect(link[2]).toContain('target="_blank"');
+      expect(link[2]).toContain('rel="noopener noreferrer"');
+    }
+    // 整个定位区块不混英文文案。
+    expect(section).not.toContain("Open in Maps");
+    expect(section).not.toContain("Location not provided");
+    expect(section).not.toContain("Check-in");
+
+    // 没有定位：两行各显示一次「未提供定位」，没有链接。
+    const empty = renderPage(emptyData("zh-CN"));
+    expect(empty.split(">定位</h2>").length - 1).toBe(1);
+    const emptySection = sectionOf(empty, "定位");
+    expect(emptySection).toContain(">到场签到</dt>");
+    expect(emptySection).toContain(">完工</dt>");
+    expect(emptySection.match(/>未提供定位</g)).toHaveLength(2);
+    expect(emptySection).not.toContain("<a ");
+    expect(emptySection).not.toContain("Location not provided");
   });
 });

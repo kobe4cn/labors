@@ -159,6 +159,33 @@ async function seedMyJob(repo: InMemoryRepository) {
   return mine;
 }
 
+/**
+ * Organization 名下的测试单（#767 拆 2+3）：seedOrganization 让 requester-1
+ * 当 admin，requester-2（普通 requester）按用例需要加入（member）或不
+ * 加入。返回 `{ org, job }`。
+ */
+async function seedOrgJob(member: boolean) {
+  await seedWorkerRouteUsers(workerRouteState.repo!);
+  await workerRouteState.repo!.createUser({
+    id: "requester-2",
+    phone: "+64210000009",
+    role: "requester",
+  });
+  const org = await seedOrganization(workerRouteState.repo!);
+  if (member) {
+    await workerRouteState.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+  }
+  const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+    requesterId: org.id,
+    publishedBy: "requester-1",
+  });
+  return { org, job };
+}
+
 /** 签到定位（#165 原生字段，normalizeGeoFix 校验；FakeClock 是 2027-01-10T08:00Z）。 */
 const CHECK_IN_LOCATION = {
   lat: -36.8485,
@@ -523,6 +550,101 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
       assignment.evidence!.photoRefs.map((ref) => `/photos/${ref}`),
     );
     expect(data.acceptance!.noteText).toBe("All done.");
+  });
+});
+
+// #1529 聊天入口 2/3：Job 有未放弃的 Assignment 时，详情页页头的「聊天」
+// 链接。href 由 loader 拼好下发（只下发拼好的链接，不另外下发裸的
+// assignmentId）；本人与 Organization 的 Member（admin / member）都能
+// 看到。不看 Job 状态，只看有没有未放弃的 Assignment——门禁不在这里
+// 加：详情页的归属门与聊天页的 canViewAssignmentNow 是同一条规则。
+describe("/requester/jobs/:jobId loader：聊天入口（#1529）", () => {
+  it("本人的单被 Grab：chatHref 指向在用 Assignment 的聊天页", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const assignment = await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; chatHref: string | null };
+
+    expect(data.status).toBe("grabbed");
+    // 地址取 Grab 返回的 Assignment id：loader 改去读别的字段拼就变红。
+    expect(data.chatHref).toBe(`/assignments/${assignment.id}/chat`);
+  });
+
+  it("Organization Member 打开被 Grab 的组织单：chatHref 同样指向在用 Assignment 的聊天页", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { org, job } = await seedOrgJob(true);
+    const assignment = await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      organizationName: string | null;
+      chatHref: string | null;
+    };
+
+    // 前提：走的是 Member 代看的放行路径（onBehalfOf 有值），不是本人的单。
+    expect(data.organizationName).toBe(org.name);
+    expect(data.status).toBe("grabbed");
+    expect(data.chatHref).toBe(`/assignments/${assignment.id}/chat`);
+  });
+
+  it("没有 Assignment 的 open 单：chatHref 为 null（不显示入口）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const mine = await seedMyJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(mine.id, { Cookie: cookie }),
+    )) as { status: string; chatHref: string | null };
+
+    expect(data.status).toBe("open");
+    expect(data.chatHref).toBeNull();
+  });
+
+  it("只有已放弃 Assignment 的单：chatHref 为 null（被放弃的记录不算）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const abandoned = await marketplace.grab("worker-1", job.id);
+    await marketplace.abandon("worker-1", abandoned.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; chatHref: string | null };
+
+    // 前提：这张单上确实有一条 Assignment，但已放弃（页面状态回 open）。
+    // grab 返回的是放弃前的快照，要回库重读才看得到 abandonedAt。
+    const abandonedRow = await workerRouteState.repo!.getAssignment(
+      abandoned.id,
+    );
+    expect(abandonedRow?.abandonedAt).toBeInstanceOf(Date);
+    expect(data.status).toBe("open");
+    expect(data.chatHref).toBeNull();
+  });
+
+  // #775：一张 Job 可能有多条 Assignment，入口只认未放弃的那条。
+  it("放弃后别的 Worker 重新 Grab：chatHref 指向新 Assignment，不是被放弃的那条", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, abandoned, assignment } = await seedAbandonedAndRegrabbed(
+      marketplace,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; chatHref: string | null };
+
+    expect(data.status).toBe("grabbed");
+    expect(data.chatHref).toBe(`/assignments/${assignment.id}/chat`);
+    expect(data.chatHref).not.toBe(`/assignments/${abandoned.id}/chat`);
   });
 });
 
@@ -936,30 +1058,7 @@ describe("/requester/jobs/:jobId loader：404", () => {
 
   // #767 拆 2+3：Organization 名下的单放行给 Member（admin / member 都
   // 放行，成员关系实时查）；非成员与不存在的 id 同一个 404，响应里不含
-  // 该单内容。造数：seedOrganization 让 requester-1 当 admin，requester-2
-  //（普通 requester）按用例需要加入或不加入。
-  async function seedOrgJob(member: boolean) {
-    await seedWorkerRouteUsers(workerRouteState.repo!);
-    await workerRouteState.repo!.createUser({
-      id: "requester-2",
-      phone: "+64210000009",
-      role: "requester",
-    });
-    const org = await seedOrganization(workerRouteState.repo!);
-    if (member) {
-      await workerRouteState.repo!.addOrganizationMember({
-        orgId: org.id,
-        userId: "requester-2",
-        role: "member",
-      });
-    }
-    const job = await seedOpenJob(workerRouteState.repo!, undefined, {
-      requesterId: org.id,
-      publishedBy: "requester-1",
-    });
-    return { org, job };
-  }
-
+  // 该单内容。造数用 seedOrgJob。
   it("非成员打开 Organization 的单（页面请求）：404，与不存在的 id 同响应，抛出值里不含该单标题", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const { job } = await seedOrgJob(false);

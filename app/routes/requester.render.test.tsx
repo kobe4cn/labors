@@ -11,8 +11,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import RequesterLayout from "./requester";
 import type { Lang } from "../i18n";
+import { buttonTagsByName, formTags } from "../test/markup";
+import RequesterLayout from "./requester";
 
 /** 布局的 loaderData：unreadCount 只在铃铛用例里喂（#837），其余靠 ?? 0 兜底。 */
 function renderLayout(
@@ -161,5 +162,29 @@ describe("/requester 外壳渲染：顶栏通知铃铛（#837）", () => {
     // Requester 顶栏的发布按钮就是 bg-primary，不能用整页 not.toContain 判
     // 角标：角标是唯一「aria-hidden 的 span 里直接放数字」的节点。
     expect(html).not.toMatch(/<span[^>]*aria-hidden="true"[^>]*>\d/);
+  });
+});
+
+describe("/requester 外壳渲染：顶栏退出登录按钮（#1480 拆 3/4，#1526）", () => {
+  // 外壳不 import 字典：布局从字典取 common.ui.signOut 传给外壳。
+  it.each([
+    ["en", "Sign out"],
+    ["zh-CN", "退出登录"],
+  ] as const)("%s：页头有唯一的「%s」按钮，所在表单原生 POST /logout", (lang, label) => {
+    const html = renderLayout(lang, "/requester/jobs");
+
+    const buttons = buttonTagsByName(html, label);
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toContain('type="submit"');
+    // /logout 是没有组件的 resource route：按钮在原生 <form> 里整页提交，
+    // 不是 React Router 的 <Form>（走 fetch，不会整页跳转）。
+    const forms = formTags(html);
+    expect(forms).toHaveLength(1);
+    expect(forms[0]).toContain('method="post"');
+    expect(forms[0]).toContain('action="/logout"');
+    // 位置：在页头里。
+    const formAt = html.indexOf('action="/logout"');
+    expect(formAt).toBeGreaterThan(html.indexOf("<header"));
+    expect(html.indexOf("</header>")).toBeGreaterThan(formAt);
   });
 });
