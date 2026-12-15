@@ -358,6 +358,24 @@ describe("对账页：有差异的组标红", () => {
     expect(tables(html)[1].rows).toEqual([["NZ$60.00", "NZ$0.00", "NZ$60.00"]]);
     expect(redAmounts(html)).toEqual(["NZ$60.00"]);
   });
+
+  it("Guarantee 组自己的差异不为 0：这一组标红，差异金额标红，其余三组不标红", () => {
+    const guaranteeOff: Reconciliation = {
+      ...CLEAN,
+      guarantee: { ledger: 2_500, expected: 5_000, diff: -2_500 },
+    };
+
+    const html = render(guaranteeOff);
+
+    expect(diffFlags(html)).toEqual(["Difference found"]);
+    expect(groupTitles(html).filter((group) => group.red)).toEqual([
+      { title: "Guarantee", red: true },
+    ]);
+    expect(tables(html)[2].rows).toEqual([
+      ["NZ$25.00", "NZ$50.00", "-NZ$25.00"],
+    ]);
+    expect(redAmounts(html)).toEqual(["-NZ$25.00"]);
+  });
 });
 
 describe("对账页：zh-CN", () => {
