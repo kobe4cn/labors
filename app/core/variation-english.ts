@@ -12,8 +12,9 @@ import type { TranslateContent } from "./translation";
  * - 原文是 en：不需要译文，不调用 translate，返回 { ok: true }（没有
  *   noteEn 键——英文原文自己就是有约束力的版本）。
  * - 原文不是 en：调用 translate(content, "en")。trim 后非空的译文返回
- *   { ok: true, noteEn }；undefined（TranslateContent 的失败语义：没配
- *   Key、超时、超额、Key 无效、同语言）、空串、纯白都算拿不到译文，
+ *   { ok: true, noteEn }；undefined（TranslateContent 的失败语义：翻译
+ *   失败——超时、超额、Key 无效——和同语言；缺 Key 不在其中，组装时就
+ *   抛错，见 translation.ts）、空串、纯白都算拿不到译文，
  *   返回 { ok: false }，调用方应拒绝提交而不是降级存原文。
  *
  * 注意要先判断 lang !== "en" 再调 translate：TranslateContent 对「同

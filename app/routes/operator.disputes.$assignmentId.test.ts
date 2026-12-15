@@ -756,7 +756,7 @@ describe("/operator/disputes/:assignmentId 说明与聊天译文（#810）", () 
   });
 
   it("Translator 抛错：loader 照常返回，说明与聊天只带原文（translated 全部缺省）", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     mockTranslation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -779,14 +779,14 @@ describe("/operator/disputes/:assignmentId 说明与聊天译文（#810）", () 
       "Please bring the fan.",
     ]);
     expect(data.chat.map((m) => m.translated)).toEqual([undefined, undefined]);
-    // 失败的 warn 每次都打（createContentTranslator 只对「没配 Key」去重）：
-    // 说明 + 两条聊天共 3 次，文案完整固定、不带正文与 Key。
-    expect(warn.mock.calls).toEqual([
+    // 每次失败记一行 console.error（#1361；缺 Key 不再走这里，组装时就
+    // 抛错）：说明 + 两条聊天共 3 次，文案完整固定、不带正文与 Key。
+    expect(error.mock.calls).toEqual([
       ["内容翻译失败，显示原文（Error）"],
       ["内容翻译失败，显示原文（Error）"],
       ["内容翻译失败，显示原文（Error）"],
     ]);
-    warn.mockRestore();
+    error.mockRestore();
   });
 });
 
