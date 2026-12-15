@@ -65,8 +65,9 @@ export interface ExpiredRefundAmounts {
  * 退款卡；Service Fee 那条没有时是 0。
  *
  * 调用方必须先确认这是「没人抢、到点过期」的单：开工后 Abandonment
- * 过期写的 "Refund Secured Amount (Abandonment)" 按 memo 精确匹配不算，
- * 且那种单 Service Fee 不退（ADR 0004），不该显示这张卡。
+ * 过期的单 Service Fee 不退（ADR 0004），不该显示这张卡；放弃写的那条
+ * 分录 memo 是 "Refund Secured Amount (Abandonment)"，但降过价的单账本
+ * 里另有降价写的同 memo 分录，所以不能只靠 memo 精确匹配排除。
  */
 export function expiredRefundAmounts(
   jobId: string,

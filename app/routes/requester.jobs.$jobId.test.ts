@@ -3132,6 +3132,43 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toBeNull();
   });
 
+  it("降价后开工再放弃而过期：refund 仍为 null（账本里有降价写的同 memo 退款分录，靠 abandonedAfterStart 挡住，#1574）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    // 降价写的两种退款分录 memo 与过期整单退相同；之后 Worker 抢单、
+    // 开工后放弃，Job 过期。
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(job.timeWindow.start.getTime() - clock.now().getTime() + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 账本里确实有 memo 不带后缀的退款分录（降价的价差 1000、Service Fee
+    // 差额 50）：只按 memo 找会把它当成过期整单退。
+    const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
+    );
+    expect(entries.map((entry) => [entry.memo, entry.amount])).toEqual([
+      ["Refund Secured Amount", 1000],
+      ["Refund Service Fee", 50],
+      ["Refund Secured Amount (Abandonment)", 11000],
+    ]);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      abandonedAfterStart: boolean;
+      refund: unknown;
+    };
+
+    expect(data.status).toBe("expired");
+    expect(data.abandonedAfterStart).toBe(true);
+    // ADR 0004：开工后放弃的单不显示退款卡，哪怕账本里有降价的两笔退款。
+    expect(data.refund).toBeNull();
+  });
+
   it("Grab 后取消：loader 状态显示 cancelled、refund 为 null、postGrabCancel 按账本下发（#782、#893）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);

@@ -299,8 +299,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // #1574：没人抢、到点过期的单也显示同一张退款卡（整单退，含
   // Service Fee），金额取自账本（expiredRefundAmounts）。开工后放弃而
   // 过期的单不显示（ADR 0004：Service Fee 不退，照旧只给重新发布的
-  // 退款提示）——它写的分录 memo 带 "(Abandonment)" 后缀，按 memo 精确
-  // 匹配本来就不会算进来，abandonedAfterStart 再挡一道。
+  // 退款提示），靠 abandonedAfterStart 挡：放弃写的那条分录 memo 带
+  // "(Abandonment)" 后缀，但降过价的单账本里还有降价写的同 memo 分录，
+  // 只按 memo 排除不住。
   const preGrabCancelRefund =
     row.status === "cancelled" && assignment === undefined
       ? {
