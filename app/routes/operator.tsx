@@ -4,6 +4,8 @@
 // Operator 显示；权限标签只做展示，判断一律看
 // user.operatorPermission === "finance"（未设权限按 General 展示，
 // ADR 0006）。当前项由 pathname 前缀判断（写法同 app/routes/worker.tsx）。
+// #1526 起页头右侧有「退出登录」：外壳不 import 字典，文案由这里取
+// common.ui.signOut 传入。
 import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/operator";
 
@@ -59,6 +61,7 @@ export default function OperatorLayout() {
       expandLabel={t(lang, "common.ui.expandSidebar")}
       navLabel={t(lang, "operator.shell.navLabel")}
       badgeLabel={t(lang, "operator.shell.badge")}
+      signOutLabel={t(lang, "common.ui.signOut")}
     >
       <Outlet />
     </OperatorShell>

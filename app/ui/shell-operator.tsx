@@ -1,5 +1,6 @@
 // Operator 应用外壳（MASTER.md 第 6 节）：左侧 240px 侧栏可折叠到 64px 只显示图标，
-// 顶栏显示当前 Operator 名字与权限标签。权限只是展示传入的文字，判断不在这层（红线）。
+// 顶栏显示当前 Operator 名字与权限标签，右侧可带「退出登录」（传 signOutLabel 才有，
+// #1526）。权限只是展示传入的文字，判断不在这层（红线）。
 // 窄屏（< 1024px，#813）：侧栏默认不占位，点顶栏 ☰ 以完整 w-60 浮层展开，点导航项
 // 或遮罩后收起；显隐全靠 max-lg: 前缀的 CSS 类，不在 JS 里读宽度（SSR 水合一致），
 // lg: 下桌面布局与原先完全一样。
@@ -12,6 +13,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { BRAND_INITIAL } from "./brand";
+import { Button } from "./button";
 import { Menu, User } from "./icons";
 import { NavItemControl, type NavItem } from "./nav";
 
@@ -24,6 +26,7 @@ export function OperatorShell({
   expandLabel,
   navLabel,
   badgeLabel,
+  signOutLabel,
   collapsed = false,
   children,
 }: {
@@ -37,6 +40,8 @@ export function OperatorShell({
   navLabel: string;
   /** 品牌旁的小标签文字（由页面从字典取），不传则不渲染。 */
   badgeLabel?: string;
+  /** 「退出登录」按钮文字（由页面从字典取，#1526），不传则不渲染。 */
+  signOutLabel?: string;
   /** 折叠初值；之后由组件内部状态控制。 */
   collapsed?: boolean;
   children: React.ReactNode;
@@ -229,12 +234,25 @@ export function OperatorShell({
           >
             <Menu size={20} />
           </button>
-          <div className="ml-auto flex items-center gap-2 text-sm">
-            <User size={20} className="text-muted-foreground" />
-            <span className="font-medium">{operatorName}</span>
-            <span className="rounded-control bg-muted px-2 py-0.5 text-xs font-semibold text-muted-foreground">
+          {/* 右侧这一组自己能收缩（min-w-0）、名字可截断、其余不收缩（flex-none）：
+              lg 以下宽度不够时省略的是名字，权限标签和退出按钮不会被挤出屏幕。
+              外层不写 min-w-0 的话，flex 项的最小宽度是内容宽度，truncate 不生效。 */}
+          <div className="ml-auto flex min-w-0 items-center gap-2 text-sm">
+            <User size={20} className="flex-none text-muted-foreground" />
+            <span className="min-w-0 truncate font-medium">{operatorName}</span>
+            <span className="flex-none rounded-control bg-muted px-2 py-0.5 text-xs font-semibold text-muted-foreground">
               {permissionLabel}
             </span>
+            {/* 退出登录（#1480 拆 3/4）：/logout 是没有组件的 resource route，必须用
+                原生 <form> 整页提交（React Router 的 <Form> 走 fetch）。form 是行内
+                button 的容器，设成 flex 高度才收成按钮的 44px、不留行距。 */}
+            {signOutLabel !== undefined && (
+              <form method="post" action="/logout" className="flex flex-none">
+                <Button type="submit" variant="secondary">
+                  {signOutLabel}
+                </Button>
+              </form>
+            )}
           </div>
         </header>
         {/* data-scroll-reset（#160）：pathname 变化时由 root 布局归零，见 scroll-reset.tsx。 */}

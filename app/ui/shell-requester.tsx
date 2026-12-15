@@ -1,5 +1,6 @@
 // Requester 应用外壳（MASTER.md 第 6 节，PC + 手机响应式）：
 // md: 以上是 64px 顶栏（Labors 标识、导航、常驻 primary「发布工单」、用户菜单），
+// 用户菜单之后可带「退出登录」（传 signOutLabel 才有，#1526）；
 // md: 以下隐藏顶栏导航、显示底部 4 项标签栏；内容区最大 1200px 居中。
 // layout="mobile" 强制只渲染手机布局——展示页的窄预览框宽度触发不了 md: 断点，
 // 且此时完全不输出桌面导航（不是 CSS 隐藏）。外壳不 import 字典，文案由页面传入。
@@ -44,6 +45,7 @@ export function RequesterShell({
   navLabel,
   mobileNavLabel,
   headerActions,
+  signOutLabel,
   layout = "responsive",
   children,
 }: {
@@ -62,6 +64,9 @@ export function RequesterShell({
   mobileNavLabel: string;
   /** 顶栏右侧的动作区（发布按钮与用户菜单之间），如通知铃铛（#837）。 */
   headerActions?: React.ReactNode;
+  /** 「退出登录」按钮文字（由页面从字典取，#1526），不传则不渲染；
+   *  responsive 与 mobile 两种布局都渲染在顶栏用户菜单之后。 */
+  signOutLabel?: string;
   layout?: "responsive" | "mobile";
   children: React.ReactNode;
 }) {
@@ -122,6 +127,16 @@ export function RequesterShell({
             <User size={20} />
             <ChevronDown size={16} />
           </button>
+          {/* 退出登录（#1480 拆 3/4）：/logout 是没有组件的 resource route，必须用
+              原生 <form> 整页提交（React Router 的 <Form> 走 fetch）。form 是行内
+              button 的容器，设成 flex 高度才收成按钮的 44px、不留行距。 */}
+          {signOutLabel !== undefined && (
+            <form method="post" action="/logout" className="flex flex-none">
+              <Button type="submit" variant="secondary">
+                {signOutLabel}
+              </Button>
+            </form>
+          )}
         </div>
       </header>
       {/* data-scroll-reset（#160）：pathname 变化时由 root 布局归零，见 scroll-reset.tsx。 */}
