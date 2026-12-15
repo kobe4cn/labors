@@ -148,7 +148,7 @@ let claimStoreSingleton: WarrantyClaimStore | undefined;
  * Repository 共享 getServerPool 的同一个连接池。懒加载——getServerPool
  * 会读 env、建池，不能在模块加载时执行。
  */
-function getServerWarrantyClaimStore(): WarrantyClaimStore {
+export function getServerWarrantyClaimStore(): WarrantyClaimStore {
   if (claimStoreSingleton === undefined) {
     claimStoreSingleton = new PostgresWarrantyClaimStore(getServerPool());
   }

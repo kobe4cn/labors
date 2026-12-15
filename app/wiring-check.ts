@@ -32,7 +32,6 @@ export type RouteEntry = { path: string; file: string };
 // 报成「已不是缺口」。
 export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // 质保：入口由 #1483 接上。
-  raiseWarrantyClaim: "#1483",
   confirmWarrantyRepair: "#1483",
   acceptWarrantyClaim: "#1483",
   refuseWarrantyClaim: "#1483",
