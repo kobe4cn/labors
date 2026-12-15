@@ -9588,6 +9588,118 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #1609（票面验收 3；父票 #1512 的 Scenario）：Dispute 四眼原则——资金类
+  // 裁决的确认人不能是提交人本人。另建 Worker、另造一张单并排在 describe
+  // 最后（理由同上面的 #1523）：新单会留在 Dispute 列表里，不能排到 #1210
+  // 写死 1 行的断言前面。裁决由 operator-1（finance）自己提交（走命令
+  // 层，与页面的提交同一个门面），复用 #1295 用例登好的 operatorPage
+  //（operator-1）：再登录会撞发码 60 秒限频。入口照票面：Operator 导航 →
+  // Dispute → 列表里按 Job 标题进证据页，不 goto。「另一位财务确认成功」
+  // 演示数据里走不了（只有 operator-1 一位 finance），由路由单测覆盖
+  //（operator.disputes.$assignmentId.test.ts）。
+  test("证据页四眼原则：提交人本人（finance）从导航进证据页，「Confirm ruling」不可用并写明原因，Dispute 仍待确认（#1609）", async () => {
+    const page = operatorPage!;
+    const disputeWorker = await repo.createUser({
+      phone: "+64210000165",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E self-submitted ruling job",
+    );
+    const assignment = await grabAndCheckIn(disputeWorker.id, job.id);
+    await submitEvidence(disputeWorker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await submitEvidence(disputeWorker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    // operator-1（finance）自己提交资金类裁决：待财务确认，不动账本。
+    await submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    const disputeLink = nav.getByRole("link", { name: "Dispute", exact: true });
+    await expect(disputeLink).toHaveCount(1);
+    await disputeLink.click();
+    await expect(page).toHaveURL(/\/operator\/disputes$/);
+
+    const evidenceLink = page.getByRole("link", {
+      name: "E2E self-submitted ruling job",
+      exact: true,
+    });
+    await expect(evidenceLink).toHaveCount(1);
+    await expect(evidenceLink).toHaveAttribute(
+      "href",
+      `/operator/disputes/${assignment.id}`,
+    );
+    await evidenceLink.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/disputes/${assignment.id}$`),
+    );
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name: "E2E self-submitted ruling job",
+      }),
+    ).toBeVisible();
+    // networkidle 等 JS 加载完、hydration 结束：下面的「不可用」「没有弹窗」
+    // 要在已水合的页面上查才作数（SSR 的标记本来就带 disabled）。
+    await page.waitForLoadState("networkidle");
+
+    // 裁决区块先断言唯一；提交人是 operator-1 本人，状态仍是待财务确认。
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(rulingCard).toHaveCount(1);
+    await expect(
+      rulingCard.getByText("Pending finance confirmation"),
+    ).toBeVisible();
+    const submittedByRow = rulingCard
+      .locator("dt", { hasText: /^Submitted by$/ })
+      .locator("..");
+    await expect(submittedByRow).toHaveCount(1);
+    await expect(submittedByRow.locator("dd")).toHaveText("Operator 1");
+
+    // 票面验收 3：确认入口恰好一个、不可用，旁边写明原因；没有确认人。
+    const confirmTrigger = rulingCard.getByRole("button", {
+      name: "Confirm ruling",
+    });
+    await expect(confirmTrigger).toHaveCount(1);
+    await expect(confirmTrigger).toBeDisabled();
+    await expect(
+      rulingCard.getByText(
+        "A ruling you submitted must be confirmed by another finance operator.",
+      ),
+    ).toBeVisible();
+    // 禁用的入口打不开确认弹窗：页面上没有 dialog、没有「确认结案」。
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Confirm and resolve" }),
+    ).toHaveCount(0);
+    await expect(
+      rulingCard.locator("dt", { hasText: /^Confirmed by$/ }),
+    ).toHaveCount(0);
+
+    // Dispute 仍待确认：查库，提交人是 operator-1，确认留痕与结案时间都是空。
+    const disputes = await pool.query(
+      `select submitted_by, verdict_kind, confirmed_by, confirmed_at, resolved_at
+         from disputes
+        where assignment_id = $1`,
+      [assignment.id],
+    );
+    expect(disputes.rows).toEqual([
+      {
+        submitted_by: "operator-1",
+        verdict_kind: "payWorker",
+        confirmed_by: null,
+        confirmed_at: null,
+        resolved_at: null,
+      },
+    ]);
+  });
+
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只
   // 读）。另建 Worker 与新单并排在 describe 最后：不用 worker-1 / worker-2，
   // 免得改坏前面 Payout、收入页与 Reliability 的断言；新造的 Job 与 Claim
