@@ -2,6 +2,9 @@
 // 生产构建当对象存储用的，所以往返用例走真实的 S3PhotoStore（真 S3Client、
 // 真 HTTP），不用假客户端：path-style 寻址、请求头、Content-Type 的解析都以
 // SDK 实际发出 / 收到的为准。桩自己的 HTTP 契约另用 fetch 直接断言。
+// PhotoStore 契约（app/core/photo-store-contract.ts）也在这里跑一遍
+// S3PhotoStore：照片存储只剩 S3 一条路（#1357 删掉了 DiskPhotoStore），
+// 真实适配器与 InMemoryPhotoStore（app/core/fakes.test.ts）行为一致由这里守。
 import { randomUUID } from "node:crypto";
 import { connect } from "node:net";
 import {
@@ -14,6 +17,7 @@ import {
   closeServerPhotoStore,
   getServerPhotoStore,
 } from "../app/photos/photo-store.server";
+import { photoStoreContract } from "../app/core/photo-store-contract";
 import { createS3Client, S3PhotoStore } from "../app/photos/s3-photo-store";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
 
@@ -39,6 +43,16 @@ afterEach(async () => {
   await client.destroy();
   await stub.close();
 });
+
+// 每个用例本来就拿到一个全新的桩和客户端（上面的 beforeEach）：没有上一条
+// 用例留下的数据可清，reset 是空的（同 app/core/fakes.test.ts 的写法）。
+// unsetContentType：PUT 不带 ContentType 时 SDK（Smithy 序列化器）自己填
+// application/octet-stream，桩原样存、原样回，S3PhotoStore 也就读到它。
+photoStoreContract("S3PhotoStore（进程内桩）", async () => ({
+  store,
+  reset: async () => {},
+  unsetContentType: "application/octet-stream",
+}));
 
 function objectUrl(bucket: string, key: string): string {
   return `${stub.endpoint}/${bucket}/${key}`;
@@ -194,7 +208,6 @@ describe("S3 桩：监听地址、配置与关闭", () => {
     for (const [name, value] of Object.entries(s3Env(stub))) {
       vi.stubEnv(name, value);
     }
-    vi.stubEnv("PHOTO_DIR", "");
 
     const serverStore = getServerPhotoStore();
     expect(serverStore).toBeInstanceOf(S3PhotoStore);

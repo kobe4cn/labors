@@ -41,7 +41,7 @@ import { resolveLang } from "../i18n";
 import { isInQuietHours } from "../core/quiet-hours";
 import { parseExpiryDate } from "../operator/credential-review-form";
 import { supportedLang } from "../operator/warranty-claims";
-import { isValidPhotoRef } from "../photos/disk-photo-store";
+import { isValidPhotoRef } from "../photos/photo-ref";
 import {
   parseBankAccountName,
   parseNzBankAccount,

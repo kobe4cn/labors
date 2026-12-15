@@ -24,7 +24,7 @@ import { beforePhotoRefsOf } from "../core/before-photos";
 import { getServerDisputes } from "../core/marketplace.server";
 import { photoResponseContentType } from "../core/photo-content-type";
 import { getServerRepository } from "../db/repository.server";
-import { isValidPhotoRef } from "../photos/disk-photo-store";
+import { isValidPhotoRef } from "../photos/photo-ref";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 
 // 路由级响应头：loader 自己的 Response 已带这些头，但 `/photos/<ref>.data`

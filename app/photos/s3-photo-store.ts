@@ -7,7 +7,7 @@ import {
 } from "@aws-sdk/client-s3";
 
 import type { PhotoStore } from "../core/ports";
-import { isValidPhotoRef } from "./disk-photo-store";
+import { isValidPhotoRef } from "./photo-ref";
 
 /**
  * S3PhotoStore 依赖的 S3 客户端子集：只用到 send，
@@ -43,7 +43,7 @@ export function createS3Client(options: S3ClientOptions): S3Client {
 
 /**
  * S3 兼容对象存储的照片存储（#78）：Key 即返回给调用方的 ref
- * （randomUUID()，与 DiskPhotoStore 同一 ref 格式，共用 isValidPhotoRef）。
+ * （randomUUID()；形状由 photo-ref.ts 的 isValidPhotoRef 把关）。
  * 字符串按 UTF-8 编码成 Uint8Array 上传。
  */
 export class S3PhotoStore implements PhotoStore {

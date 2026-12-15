@@ -5,7 +5,7 @@ import type { PhotoStore } from "../ports";
 /**
  * 内存照片存储，记录上传、返回递增 ref（`photo-${n}`，业务测试断言这个格式）。
  * 字符串按 UTF-8 编码成 Uint8Array 保存，读出一律是 Uint8Array，
- * 与磁盘 / S3 适配器行为一致（app/core/photo-store-contract.ts）。
+ * 与 S3 适配器行为一致（app/core/photo-store-contract.ts）。
  */
 export class InMemoryPhotoStore implements PhotoStore {
   readonly puts: { ref: string; contentType?: string }[] = [];

@@ -109,7 +109,7 @@ const SMOKE_BAD_BANK_KEYS_MARKER = "smoke-bank-keys-marker";
 
 /**
  * 本进程的 S3 桩（#1356）：顶层 try 里最先起、finally 里最后关，中间经
- * stub() 取——那时还没起是编排顺序写错了，直接抛错，不回落磁盘。
+ * stub() 取——那时还没起是编排顺序写错了，直接抛错。
  */
 let s3Stub: S3Stub | undefined;
 
@@ -318,8 +318,9 @@ class ProdServer {
           // 值混不进来。
           BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
           // 照片走真实的 S3PhotoStore，指向本进程起的 S3 桩（#1356）：4 个
-          // S3_* 全配，生产组装才选 S3 而不是磁盘；S3_REGION 显式给空串，宿主
-          // 机 shell 里导出的值混不进来。与本进程预置照片用的是同一个桩。
+          // S3_* 是必填项（#1357，没有磁盘退路），不给的话服务进程拒绝启动；
+          // S3_REGION 显式给空串，宿主机 shell 里导出的值混不进来。与本进程
+          // 预置照片用的是同一个桩。
           ...s3Env(stub()),
           ...envOverrides,
         },
