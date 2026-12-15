@@ -205,8 +205,6 @@ export async function markReadAndRedirect(
   user: User,
   role: NotificationRole,
   formData: FormData,
-  /** Requester 的 chatMessage 只带 assignmentId，用它查 jobId；Worker 侧不查。 */
-  resolveJobId: (assignmentId: string) => Promise<string | undefined>,
 ): Promise<Response> {
   const all = formData.getAll("id");
   if (all.length !== 1 || !isPlausibleId(all[0])) {
@@ -225,16 +223,7 @@ export async function markReadAndRedirect(
   if (!(await notifier.markRead(user.id, id))) {
     throw data(null, { status: 404 });
   }
-  // Requester 的聊天通知：查出 Assignment 的 jobId 再拼链接，查不到
-  // （已删除等）时 notificationHref 返回 null，落回本通知页。
-  let jobIdOfAssignment: string | undefined;
-  if (
-    role === "requester" &&
-    notification.event.kind === "chatMessage"
-  ) {
-    jobIdOfAssignment = await resolveJobId(notification.event.assignmentId);
-  }
-  const href = notificationHref(role, notification.event, jobIdOfAssignment);
+  const href = notificationHref(role, notification.event);
   if (href !== null) {
     return redirect(href);
   }

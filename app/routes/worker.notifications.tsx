@@ -1,9 +1,9 @@
 // /worker/notifications（#654，站内通知 4b）：Worker 的通知列表页。
 // 列表、未读数与「点一条 = 标记已读再跳转」的共用逻辑在
 // app/notifications/notifications-page.server.ts（与 Requester 页共享，
-// 翻页子票只改那一处）；本文件只做角色门禁、语言。Worker 的跳转都在
-// Worker 侧（jobAccepted / chatMessage 都带 assignmentId），不需要查
-// jobId，resolveJobId 恒 undefined。action 先挡跨站 POST（throw 给
+// 翻页子票只改那一处）；本文件只做角色门禁、语言。跳转地址只凭通知事件
+// 自带的 assignmentId 拼（jobAccepted → Assignment 详情，chatMessage →
+// 聊天页，#1530），action 不查库。action 先挡跨站 POST（throw 给
 // root ErrorBoundary，#226）再读表单。
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.notifications";
@@ -33,8 +33,7 @@ export async function action({ request }: Route.ActionArgs) {
   }
   const user = await requireRole(request, "worker");
   const formData = await readFormData(request);
-  // Worker 侧的跳转地址都由 assignmentId 直接拼出，没有查 jobId 的分支。
-  return markReadAndRedirect(user, "worker", formData, async () => undefined);
+  return markReadAndRedirect(user, "worker", formData);
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
