@@ -9,6 +9,8 @@
 // 写法照 app/routes/
 // worker.jobs.render.test.tsx（createRoutesStub + 两层 hydrationData +
 // renderToStaticMarkup 查串），布局与页面两层一起挂进 stub。
+// #1570：行带 hasOpenWarrantyClaim 时卡片出「质保待处理」徽章（en / zh-CN
+// 各测），不带的行不出。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
@@ -19,13 +21,15 @@ import type { Lang } from "../i18n";
 
 // 与 worker.assignments.tsx loader 下发的行结构一致（titleLang 不下发，
 // 有译文时多一个 translatedTitle，#808；isDelivery 可选——旧夹具不带，
-// 视同非送货）。路由下发行要求 isDelivery: boolean，这里放宽给夹具用。
+// 视同非送货；hasOpenWarrantyClaim 只在为 true 时带，#1570）。路由下发
+// 行要求 isDelivery: boolean，这里放宽给夹具用。
 type Row = {
   id: string;
   title: string;
   status: string;
   isDelivery?: boolean;
   translatedTitle?: string;
+  hasOpenWarrantyClaim?: boolean;
 };
 
 const IN_PROGRESS: Row[] = [
@@ -195,6 +199,75 @@ describe("/worker/assignments 被打回（rejected）卡片的徽章（#1259）"
 
     expect(html.match(/>被打回</g)).toHaveLength(1);
     expect(html).not.toContain(">已拒绝<");
+  });
+});
+
+describe("/worker/assignments 质保待处理徽章（#1570）", () => {
+  // 两张已验收的单：第一张有 open 的 Claim，第二张没有。
+  const WITH_OPEN_CLAIM: Row[] = [
+    {
+      id: "a-claim",
+      title: "Fix the kitchen shelf",
+      status: "accepted",
+      hasOpenWarrantyClaim: true,
+    },
+    { id: "a-none", title: "House cleaning", status: "accepted" },
+  ];
+
+  /** 徽章元素：按 data-testid 定位，捕获它的完整文案。 */
+  const BADGE_RE =
+    /<span data-testid="warranty-pending-badge"[^>]*>(?:<svg[\s\S]*?<\/svg>)?([^<]*)<\/span>/g;
+
+  /**
+   * 按卡片上的详情链接（整张卡是一个 <a>）把渲染结果切成每张卡的片段
+   * （片段从本卡链接之后到下一卡链接之前），用来断言徽章落在哪张卡里。
+   * 返回顺序即卡片渲染顺序；侧栏导航的 /worker/assignments 不带 id，不切。
+   */
+  function cardsOf(html: string): { id: string; markup: string }[] {
+    // split 带捕获组：[链接前, id₁, 片段₁, id₂, 片段₂, …]
+    const parts = html.split(
+      /<a [^>]*href="\/worker\/assignments\/([^"]+)"[^>]*>/,
+    );
+    const cards: { id: string; markup: string }[] = [];
+    for (let i = 1; i < parts.length; i += 2) {
+      cards.push({ id: parts[i]!, markup: parts[i + 1]! });
+    }
+    return cards;
+  }
+
+  it("en：有 open Claim 的那一行出「Warranty Claim pending」徽章，没有的行不出", () => {
+    const html = renderAssignments([], WITH_OPEN_CLAIM);
+
+    // 否定断言之前先确认两张卡都渲染了、各恰好一张（#1101）。
+    const cards = cardsOf(html);
+    expect(cards.map((card) => card.id)).toEqual(["a-claim", "a-none"]);
+
+    // 徽章按元素断言：全页只有一个，文案完整，落在第一张卡里。
+    const badges = [...html.matchAll(BADGE_RE)];
+    expect(badges.map((match) => match[1])).toEqual(["Warranty Claim pending"]);
+    expect(cards[0]!.markup.match(BADGE_RE)).toHaveLength(1);
+    expect(cards[1]!.markup).not.toContain('data-testid="warranty-pending-badge"');
+    expect(html).not.toContain(">返修申请待处理<");
+  });
+
+  it("zh-CN：有 open Claim 的那一行出「返修申请待处理」徽章，没有的行不出", () => {
+    const html = renderAssignments([], WITH_OPEN_CLAIM, "zh-CN");
+
+    const cards = cardsOf(html);
+    expect(cards.map((card) => card.id)).toEqual(["a-claim", "a-none"]);
+
+    const badges = [...html.matchAll(BADGE_RE)];
+    expect(badges.map((match) => match[1])).toEqual(["返修申请待处理"]);
+    expect(cards[0]!.markup.match(BADGE_RE)).toHaveLength(1);
+    expect(cards[1]!.markup).not.toContain('data-testid="warranty-pending-badge"');
+    expect(html).not.toContain(">Warranty Claim pending<");
+  });
+
+  it("行不带 hasOpenWarrantyClaim 时整页没有徽章元素", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED);
+
+    expect(cardsOf(html).map((card) => card.id)).toEqual(["a-1", "a-2"]);
+    expect(html).not.toContain('data-testid="warranty-pending-badge"');
   });
 });
 

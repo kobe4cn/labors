@@ -226,6 +226,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 我的工单：未结 Recovery 余额提示（#334，金额由 Money 渲染）
   "worker.assignments.recovery.title": "待扣回金额",
   "worker.assignments.recovery.body": "这笔欠款会从你之后的打款里扣回：",
+  // 我的工单列表：「质保待处理」徽章（#1570）——这一单有等 Worker 回应的
+  // Warranty Claim（只认 open 状态，与详情页返修区块的状态文案不同义）
+  "worker.assignments.warrantyPending": "返修申请待处理",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
   "worker.me.metaTitle": "我的设置 · Labors",
   "worker.me.title": "我的设置",
