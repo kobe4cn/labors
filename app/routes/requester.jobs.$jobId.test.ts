@@ -539,11 +539,11 @@ describe("/requester/jobs/:jobId loader：待付款 / 支付失败的单金额�
   }
 
   it.each([
-    { failed: false, status: "pendingPayment" },
-    { failed: true, status: "paymentFailed" },
+    { failed: false, status: "pendingPayment", canPay: true },
+    { failed: true, status: "paymentFailed", canPay: false },
   ])(
     "$status：下发的状态与两格金额是付款记录的，不给改价 / 取消入口",
-    async ({ failed, status }) => {
+    async ({ failed, status, canPay }) => {
       const { requesterJobDetail, commitLogin } = await loadRoutes();
       const job = await seedUnpaidJob(failed);
       const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -557,6 +557,7 @@ describe("/requester/jobs/:jobId loader：待付款 / 支付失败的单金额�
         publishServiceFeeCents: number;
         canEdit: boolean;
         canCancel: boolean;
+        canPay: boolean;
       };
 
       expect(data).toMatchObject({
@@ -567,8 +568,80 @@ describe("/requester/jobs/:jobId loader：待付款 / 支付失败的单金额�
         canEdit: false,
         canCancel: false,
       });
+      // #1482：去付款入口只给本人待付款的单（支付失败的单付款页不放行）。
+      expect(data.canPay).toBe(canPay);
     },
   );
+});
+
+// #1482：详情页「去付款」入口的判定。canPay 只看两点——Job 是
+// pendingPayment、且是本人的单（onBehalfOf 为空）：付款页对 Organization
+// 名义的单一律 404（ADR 0007），Member 代看时不给按钮；paymentFailed 的单
+// 付款页不放行（302 回详情），同样不给（上一组 it.each 已断言）。
+describe("/requester/jobs/:jobId loader：去付款（#1482）", () => {
+  it("open 的单：canPay false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canPay: boolean };
+
+    expect(data.status).toBe("open");
+    expect(data.canPay).toBe(false);
+  });
+
+  it("Organization Member 代看待付款单：canPay false（按钮不显示）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    // Organization 名义的待付款单：requesterId 是 orgId、publishedBy 是
+    // 发布它的 Member（ADR 0007）。
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: org.id,
+        publishedBy: "requester-1",
+        title: "Garden tidy-up",
+        description: { text: "Mow the lawn", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: new Date("2027-01-11T20:00:00Z"),
+          end: new Date("2027-01-11T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-10T08:00:00Z"),
+      },
+      { price: 12_000, fee: 630 },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      canPay: boolean;
+      organizationName: string | null;
+    };
+
+    // 单本身是 pendingPayment，但付款页对 Organization 名义的单一律 404，
+    // 按钮不下发。
+    expect(data.status).toBe("pendingPayment");
+    expect(data.organizationName).not.toBeNull();
+    expect(data.canPay).toBe(false);
+  });
 });
 
 /**

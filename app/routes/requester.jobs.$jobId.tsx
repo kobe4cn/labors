@@ -200,6 +200,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 链接。assignments 已由 loadRequesterJobAccess 带出，不另查库。
   const canRepublish =
     job.status === "expired" && access.onBehalfOf === undefined;
+  // 去付款（#1482）：只有本人的单且待付款才给按钮——付款页对 Organization
+  // 名义的单一律 404（ADR 0007），Member 代看的单显示了就是死链；
+  // paymentFailed 的单付款页不放行（302 回详情），同样不给。这里不再查
+  // 付款记录：待付款但还没补 Payment Intent 的异常单点进去会被付款页
+  // 送回详情页，属付款页现有的门禁。
+  const canPay =
+    job.status === "pendingPayment" && access.onBehalfOf === undefined;
   const abandonedAfterStart = assignments.some(
     (a) =>
       a.jobId === job.id &&
@@ -490,6 +497,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     jobId: job.id,
     canRepublish,
     abandonedAfterStart,
+    // 去付款按钮（#1482）：href 用同一个 jobId 拼。
+    canPay,
   };
 }
 
@@ -1032,6 +1041,7 @@ export default function RequesterJobDetailPage() {
     jobId,
     canRepublish,
     abandonedAfterStart,
+    canPay,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1271,6 +1281,17 @@ export default function RequesterJobDetailPage() {
               labels={priceLabels}
               lang={lang}
             />
+          )}
+          {/* 去付款（#1482）：本人待付款的单在明细下方给回付款页的按钮
+             （金额与确认扣款都在付款页，这里只放链接，按钮本身不写金额）。
+             只跟 loader 的 canPay 走、不看 status：Organization Member 代看
+             的待付款单付款页是 404，不能显示。 */}
+          {canPay && (
+            <div className="mt-4">
+              <Button as="link" to={`/requester/jobs/${jobId}/pay`}>
+                {t(lang, "requester.jobDetail.payNow")}
+              </Button>
+            </div>
           )}
           {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写两行
              （PriceBreakdown 的 props 固定为价格 / 费用 / 合计三行），不加
