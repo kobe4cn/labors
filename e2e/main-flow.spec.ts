@@ -31,9 +31,11 @@ import {
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, repo, warrantyClaims } from "./support/db";
+import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
+import { fullPageScreenshot } from "./support/screenshot";
 import {
   abandon,
   approveVariationE2e,
@@ -1838,30 +1840,9 @@ test.describe.serial("主链路", () => {
     }
     await expectPhotosLoaded(page.getByAltText("Before start"), 1);
     await expectPhotosLoaded(page.getByAltText("After completion"), 2);
-    // 整页截图：body 是 h-dvh、内容在内层滚动容器（main）里滚，单靠
-    // fullPage 只截到视口高。截图前把视口临时拉高「最大溢出量」，让标题、
-    // 状态徽章、验收区块与两组照片都在图里，截完恢复。
-    async function fullScreenshot(path: string) {
-      const original = page.viewportSize();
-      const height = await page.evaluate(() => {
-        let overflow = 0;
-        for (const el of document.querySelectorAll("*")) {
-          overflow = Math.max(overflow, el.scrollHeight - el.clientHeight);
-        }
-        return Math.ceil(window.innerHeight + overflow);
-      });
-      await page.setViewportSize({
-        width: original?.width ?? 1280,
-        height: Math.max(height, original?.height ?? 0),
-      });
-      try {
-        await page.screenshot({ path, fullPage: true });
-      } finally {
-        if (original) {
-          await page.setViewportSize(original);
-        }
-      }
-    }
+    // 整页截图（e2e/support/screenshot.ts）：让标题、状态徽章、验收区块与
+    // 两组照片都在图里。
+    const fullScreenshot = (path: string) => fullPageScreenshot(page, path);
     await fullScreenshot("test-results/requester-1182-org-photos-en.png");
 
     // zh-CN 视角：同一页照片 alt 换成中文，同样真加载。
@@ -8733,30 +8714,10 @@ test.describe.serial("主链路", () => {
     await worker.goto(`/worker/assignments/${assignment.id}`);
     await expect(h1Badge("Sent back")).toHaveCount(1);
 
-    // 390 宽截图（#1177 票面 Browser check）。整页截图照 #1182 的
-    // fullScreenshot：body 是 h-dvh、内容在内层滚动容器里滚，截图前把
-    // 视口拉高「最大溢出量」，让打回卡片与时间线都在图里。
-    async function fullScreenshot(path: string) {
-      const original = worker.viewportSize();
-      const height = await worker.evaluate(() => {
-        let overflow = 0;
-        for (const el of document.querySelectorAll("*")) {
-          overflow = Math.max(overflow, el.scrollHeight - el.clientHeight);
-        }
-        return Math.ceil(window.innerHeight + overflow);
-      });
-      await worker.setViewportSize({
-        width: original?.width ?? 390,
-        height: Math.max(height, original?.height ?? 0),
-      });
-      try {
-        await worker.screenshot({ path, fullPage: true });
-      } finally {
-        if (original) {
-          await worker.setViewportSize(original);
-        }
-      }
-    }
+    // 390 宽截图（#1177 票面 Browser check）。整页截图用共用的
+    // fullPageScreenshot（e2e/support/screenshot.ts），让打回卡片与时间线
+    // 都在图里。
+    const fullScreenshot = (path: string) => fullPageScreenshot(worker, path);
     const originalViewport = worker.viewportSize();
     await worker.setViewportSize({ width: 390, height: 844 });
     try {
@@ -9482,23 +9443,13 @@ test.describe.serial("主链路", () => {
     });
     await expect(pageTitle).toHaveCount(1);
 
-    // 详情页的卡片取 h2 的父元素（写法同 #1570 用例的返修区块）；卡内明细
-    // 取直接挂在卡片下的 <dl>：取消弹窗（关着的 <dialog> 不进可访问性树，
-    // 但 DOM 在返修单卡里）里还有一个 <dl>，带同名的「Worker」「Repair
-    // fee」行，整卡找 dt 会匹配到两个。状态文案用整串比对（「Assigned」是
+    // 详情页的卡片取 h2 的父元素，卡内明细取直接挂在卡片下的 <dl>
+    // （e2e/support/detail-rows.ts）。状态文案用整串比对（「Assigned」是
     //「Reassigned」的子串，子串比对分不出另派前后）。
-    const cardOf = (title: string) =>
-      page.getByRole("heading", { name: title, exact: true }).locator("..");
-    const rowsOf = (card: Locator) => card.locator("xpath=./dl");
-    const cell = (rows: Locator, label: string) =>
-      rows
-        .locator("dt", { hasText: new RegExp(`^${label}$`) })
-        .locator("..")
-        .locator("dd");
-    const claimRows = rowsOf(cardOf("Claim"));
-    const repairCard = cardOf("Reassigned repair");
+    const claimRows = rowsOf(cardOf(page, "Claim"));
+    const repairCard = cardOf(page, "Reassigned repair");
     const repairRows = rowsOf(repairCard);
-    const assignFormTitle = cardOf("Reassign repair");
+    const assignFormTitle = cardOf(page, "Reassign repair");
 
     // 2. 另派前：Claim 卡状态 Refused，还没有返修单卡（同一个定位器在另派后
     //    断言恰好一个），财务专属的另派表单在。
@@ -9696,15 +9647,10 @@ test.describe.serial("主链路", () => {
     // 素）里的 <p>：没有译文时只有原文一个（有译文时是译文加原文两个）。
     const detailRows = worker2.locator("dl");
     await expect(detailRows).toHaveCount(1);
-    const detail = (label: string) =>
-      detailRows
-        .locator("dt", { hasText: new RegExp(`^${label}$`) })
-        .locator("..")
-        .locator("dd");
-    await expect(detail("Job")).toHaveText(jobTitle);
-    await expect(detail("Suburb")).toHaveText("Mount Wellington");
-    await expect(detail("Repair fee")).toHaveText(/^NZ\$50\.00$/);
-    await expect(detail("Status")).toHaveText(/^Assigned$/);
+    await expect(cell(detailRows, "Job")).toHaveText(jobTitle);
+    await expect(cell(detailRows, "Suburb")).toHaveText("Mount Wellington");
+    await expect(cell(detailRows, "Repair fee")).toHaveText(/^NZ\$50\.00$/);
+    await expect(cell(detailRows, "Status")).toHaveText(/^Assigned$/);
     const descriptionCard = worker2
       .getByRole("heading", { name: "What needs fixing", exact: true })
       .locator("..");
@@ -9732,19 +9678,19 @@ test.describe.serial("主链路", () => {
       exact: true,
     });
     await expect(pageTitleZh).toHaveCount(1);
-    await expect(detail("状态")).toHaveText(/^已指派$/);
+    await expect(cell(detailRows, "状态")).toHaveText(/^已指派$/);
     const submitZh = worker2.getByRole("button", {
       name: "提交返修",
       exact: true,
     });
     await expect(submitZh).toHaveCount(1);
     await expect(submit).toHaveCount(0);
-    await expect(detail("Status")).toHaveCount(0);
+    await expect(cell(detailRows, "Status")).toHaveCount(0);
 
     // 4. 点「提交返修」：回到同一地址，状态「已提交」并出现等发单方确认的
     //    提示；先断言页标题仍唯一，再断言提交按钮为 0。
     await submitZh.click();
-    await expect(detail("状态")).toHaveText(/^已提交$/);
+    await expect(cell(detailRows, "状态")).toHaveText(/^已提交$/);
     await expect(
       worker2.getByText("已提交，等待发单方确认返修。", { exact: true }),
     ).toBeVisible();
@@ -9756,7 +9702,7 @@ test.describe.serial("主链路", () => {
     //    的链接恰好一个），状态变成 Submitted，卡上不再有 Assigned。
     await switchLang(worker2, "en", repairUrl);
     await expect(pageTitle).toHaveCount(1);
-    await expect(detail("Status")).toHaveText(/^Submitted$/);
+    await expect(cell(detailRows, "Status")).toHaveText(/^Submitted$/);
     await expect(submit).toHaveCount(0);
     await worker2
       .locator("nav[aria-label]")
@@ -9931,20 +9877,15 @@ test.describe.serial("主链路", () => {
     await expect(worker2).toHaveURL(new RegExp(`${repairUrl}$`));
     const detailRows = worker2.locator("dl");
     await expect(detailRows).toHaveCount(1);
-    const detail = (label: string) =>
-      detailRows
-        .locator("dt", { hasText: new RegExp(`^${label}$`) })
-        .locator("..")
-        .locator("dd");
-    await expect(detail("Repair fee")).toHaveText(/^NZ\$50\.00$/);
-    await expect(detail("Status")).toHaveText(/^Assigned$/);
+    await expect(cell(detailRows, "Repair fee")).toHaveText(/^NZ\$50\.00$/);
+    await expect(cell(detailRows, "Status")).toHaveText(/^Assigned$/);
     const submit = worker2.getByRole("button", {
       name: "Submit repair",
       exact: true,
     });
     await expect(submit).toHaveCount(1);
     await submit.click();
-    await expect(detail("Status")).toHaveText(/^Submitted$/);
+    await expect(cell(detailRows, "Status")).toHaveText(/^Submitted$/);
     await expect(
       worker2.getByText(
         "Submitted. Waiting for the requester to confirm the repair.",
