@@ -1762,6 +1762,88 @@ export function warrantyClaimStoreContract(
       expect(await store.listByWorker("worker-1")).toEqual(before);
     });
 
+    /**
+     * #1594：一张 refused 的 Claim 另派给被另派的新 Worker（返修单的
+     * workerId；原 Worker 仍只在 Claim 上），返回两张单。
+     */
+    const seedRepaired = async (assignmentId: string, workerId: string) => {
+      const claim = await store.insert(newClaim(assignmentId));
+      await store.transition(claim.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        claim.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        { ...newRepair(claim.id, `job-${assignmentId}`, 5_000), workerId },
+        { jobId: `job-${assignmentId}`, limit: 10_000 },
+      );
+      const repair = await store.getRepairByClaim(claim.id);
+      return { claim, repair: repair! };
+    };
+
+    it("listRepairsByWorker（#1594 验收标准 2）：只返回指派给这个 Worker 的返修单，每条带上它的 Claim（含已取消 / 已超时的，由调用方筛），按 seq 倒序（最新派的在前）", async () => {
+      const first = await seedRepaired("assignment-1", "worker-2");
+      const second = await seedRepaired("assignment-2", "worker-2");
+      const third = await seedRepaired("assignment-3", "worker-2");
+      // 别的 Worker 的一张
+      const other = await seedRepaired("assignment-4", "worker-x");
+      // 三张都写入之后才推进第二、三张：PG 上 UPDATE 把这两行挪到表尾，
+      // 物理顺序变成第一、二、三张——不按 seq 倒序排时顺序正好反过来。
+      await store.releaseRepair(
+        second.repair.id,
+        "cancelled",
+        RELEASED_AT,
+        "operator-1",
+      );
+      await store.releaseRepair(third.repair.id, "timedOut", RELEASED_AT);
+
+      const mine = await store.listRepairsByWorker("worker-2");
+      // 最新派的在前；已取消 / 已超时的照样返回（进行中的由调用方筛）
+      expect(mine.map((entry) => entry.repair.id)).toEqual([
+        third.repair.id,
+        second.repair.id,
+        first.repair.id,
+      ]);
+      expect(mine.map((entry) => entry.repair.status)).toEqual([
+        "timedOut",
+        "cancelled",
+        "assigned",
+      ]);
+      // 每条带上它自己的 Claim：整条读回（不只 id），且就是 repair.claimId 那张
+      const newestFirst = [third, second, first];
+      expect(mine.map((entry) => entry.claim)).toEqual(
+        await Promise.all(
+          newestFirst.map(({ claim }) => store.get(claim.id)),
+        ),
+      );
+      expect(mine.map((entry) => entry.repair)).toEqual(
+        await Promise.all(
+          newestFirst.map(({ claim }) => store.getRepairByClaim(claim.id)),
+        ),
+      );
+
+      // 别的 Worker 只拿到他自己那一张；原 Worker（只记在 Claim 上）和没有
+      // 返修单的 Worker 都是空数组
+      const theirs = await store.listRepairsByWorker("worker-x");
+      expect(
+        theirs.map((entry) => [entry.repair.id, entry.claim.id]),
+      ).toEqual([[other.repair.id, other.claim.id]]);
+      expect(await store.listRepairsByWorker("worker-1")).toEqual([]);
+      expect(await store.listRepairsByWorker("worker-nobody")).toEqual([]);
+
+      // 返回的是副本：调用方改返回值（含就地改 Date）不污染存储。
+      // 期望值在改动之前先取好，改完再查一遍比对
+      const before = await store.listRepairsByWorker("worker-2");
+      const returned = await store.listRepairsByWorker("worker-2");
+      returned[0]!.repair.status = "completed";
+      returned[0]!.repair.assignedAt.setTime(0);
+      returned[0]!.claim.description.text = "changed";
+      returned[0]!.claim.status = "open";
+      expect(await store.listRepairsByWorker("worker-2")).toEqual(before);
+    });
+
     it("listByAssignment / listByWorker（#1568 验收标准 2）：id 形状合法但没有对应的 Claim 时返回 []，不抛错", async () => {
       // 先落数据，证明空数组不是「没数据」
       await store.insert(newClaim("assignment-1"));
@@ -1781,22 +1863,27 @@ export function warrantyClaimStoreContract(
 
     // 非法形状的 id：用共用的恶意输入用例集，PG 上含 NUL 的串会冒成
     // invalid byte sequence 的 500——查库前就返回空数组才挡得住。
+    // 返修单先落一张（#1594），证明空数组不是「没数据」。
     it.each(allMaliciousStrings)(
-      "listByAssignment / listByWorker：非法形状的 id（$label）返回 []，不抛错（#1568 验收标准 2）",
+      "listByAssignment / listByWorker / listRepairsByWorker：非法形状的 id（$label）返回 []，不抛错（#1568 / #1594 验收标准 2）",
       async ({ value }) => {
         await store.insert(newClaim("assignment-1"));
+        await seedRepaired("assignment-2", "worker-2");
         await expect(store.listByAssignment(value)).resolves.toEqual([]);
         await expect(store.listByWorker(value)).resolves.toEqual([]);
+        await expect(store.listRepairsByWorker(value)).resolves.toEqual([]);
       },
     );
 
     it.each(nonStrings)(
-      "listByAssignment / listByWorker：id 不是字符串（$label）返回 []，不抛错（#1568 验收标准 2）",
+      "listByAssignment / listByWorker / listRepairsByWorker：id 不是字符串（$label）返回 []，不抛错（#1568 / #1594 验收标准 2）",
       async ({ value }) => {
         await store.insert(newClaim("assignment-1"));
+        await seedRepaired("assignment-2", "worker-2");
         const id = value as unknown as string;
         await expect(store.listByAssignment(id)).resolves.toEqual([]);
         await expect(store.listByWorker(id)).resolves.toEqual([]);
+        await expect(store.listRepairsByWorker(id)).resolves.toEqual([]);
       },
     );
   });

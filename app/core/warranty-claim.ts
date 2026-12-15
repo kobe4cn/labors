@@ -348,6 +348,16 @@ export interface WarrantyClaimStore {
    * Claim 时返回空数组。
    */
   listByWorker(workerId: string): Promise<WarrantyClaim[]>;
+  /**
+   * 指派给该 Worker 的返修单（返修单的 workerId，即被另派的新 Worker，
+   * 不是 Claim 的原 Worker），每条带上它的 Claim（#1594，Worker 列表的
+   * 返修分组用）。返回这个 Worker 全部状态的返修单，由调用方筛；按 seq
+   * 倒序（最新派的在前）。一次查回，Claim 已不存在的返修单不返回。
+   * id 形状不对或没有返修单时返回空数组。
+   */
+  listRepairsByWorker(
+    workerId: string,
+  ): Promise<Array<{ repair: WarrantyRepair; claim: WarrantyClaim }>>;
   /** 按状态列出 Claim，按插入顺序返回。 */
   listByStatuses(
     statuses: readonly WarrantyClaimStatus[],
@@ -790,6 +800,34 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     return this.claims
       .filter((claim) => claim.workerId === workerId)
       .map(copyClaim);
+  }
+
+  async listRepairsByWorker(
+    workerId: string,
+  ): Promise<Array<{ repair: WarrantyRepair; claim: WarrantyClaim }>> {
+    if (!isPlausibleId(workerId)) {
+      return [];
+    }
+    const result: Array<{ repair: WarrantyRepair; claim: WarrantyClaim }> = [];
+    for (const repair of this.repairs) {
+      if (repair.workerId !== workerId) {
+        continue;
+      }
+      // 对齐 PG 适配器的 inner join：Claim 已不存在的返修单不返回。
+      const claim = this.claims.find(
+        (candidate) => candidate.id === repair.claimId,
+      );
+      if (claim === undefined) {
+        continue;
+      }
+      result.push({
+        repair: copyRepair(repair),
+        claim: copyClaim(claim),
+      });
+    }
+    // 保存顺序即指派顺序：反过来就是最新派的在前（对齐 PG 的 ORDER BY
+    // seq DESC）。
+    return result.reverse();
   }
 
   async listByStatuses(

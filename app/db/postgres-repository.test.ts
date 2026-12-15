@@ -5494,15 +5494,43 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     };
   }
 
+  /** #1594：该 Assignment 上的一张 Claim（refused）另派给被另派的新 Worker。 */
+  async function seedRepairFor(assignmentId: string, workerId = "worker-2") {
+    const claim = await store.insert(claimOf(assignmentId));
+    await store.transition(claim.id, ["open"], {
+      status: "refused",
+      respondedAt: CLAIM_NOW,
+    });
+    await store.assignRepair(
+      claim.id,
+      ["refused", "timedOut"],
+      { status: "reassigned" },
+      {
+        claimId: claim.id,
+        jobId: `job-${assignmentId}`,
+        workerId,
+        fee: 5_000,
+        status: "assigned",
+        assignedBy: "operator-1",
+        assignedAt: CLAIM_NOW,
+      },
+      { jobId: `job-${assignmentId}`, limit: 10_000 },
+    );
+    return claim;
+  }
+
+  // 返修单先落一张（#1594 的 listRepairsByWorker），证明空数组不是「没数据」。
   it.each(allMaliciousStrings)(
-    "listByAssignment / listByWorker：形状不对的 id（$label）返回 []，pool.query 一次都没调（#1568 验收标准 2）",
+    "listByAssignment / listByWorker / listRepairsByWorker：形状不对的 id（$label）返回 []，pool.query 一次都没调（#1568 / #1594 验收标准 2）",
     async ({ value }) => {
       await seedContractAssignments();
       await store.insert(claimOf("assignment-1"));
+      await seedRepairFor("assignment-2");
       const query = vi.spyOn(pool, "query");
       try {
         await expect(store.listByAssignment(value)).resolves.toEqual([]);
         await expect(store.listByWorker(value)).resolves.toEqual([]);
+        await expect(store.listRepairsByWorker(value)).resolves.toEqual([]);
         expect(query).not.toHaveBeenCalled();
       } finally {
         query.mockRestore();
@@ -5550,6 +5578,48 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
 
       // 没有 Claim 的 id 同样只发一条
       expect(await store.listByWorker("worker-nobody")).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  // #1594：listRepairsByWorker 给 Worker 列表的返修分组用，查库次数同样是
+  // 常数——返修单 1 张和 3 张时都只发一条 SQL（inner join 一次带上 Claim，
+  // 不逐条查）。
+  it("listRepairsByWorker：返修单 1 张和 3 张时一次调用都只发一条 SQL，每条带上的 Claim 就是 repair.claimId 那张（#1594 验收标准 2）", async () => {
+    await seedContractAssignments();
+    const query = vi.spyOn(pool, "query");
+    try {
+      const first = await seedRepairFor("assignment-1");
+      const claimIds = [first.id];
+      query.mockClear();
+      const withOne = await store.listRepairsByWorker("worker-2");
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(withOne.map((entry) => entry.repair.claimId)).toEqual(claimIds);
+      expect(withOne.map((entry) => entry.claim.id)).toEqual(claimIds);
+
+      claimIds.push(
+        (await seedRepairFor("assignment-2")).id,
+        (await seedRepairFor("assignment-3")).id,
+      );
+      // 别人的返修单不计入
+      await seedRepairFor("assignment-4", "worker-3");
+      query.mockClear();
+      const withThree = await store.listRepairsByWorker("worker-2");
+      expect(query).toHaveBeenCalledTimes(1);
+      // 最新派的在前；每条带上它自己的 Claim
+      const newestFirst = [...claimIds].reverse();
+      expect(withThree.map((entry) => entry.repair.claimId)).toEqual(newestFirst);
+      expect(withThree.map((entry) => entry.claim.id)).toEqual(newestFirst);
+
+      query.mockClear();
+      expect(await store.listRepairsByWorker("worker-3")).toHaveLength(1);
+      expect(query).toHaveBeenCalledTimes(1);
+
+      // 没有返修单的 Worker 同样只发一条
+      query.mockClear();
+      expect(await store.listRepairsByWorker("worker-nobody")).toEqual([]);
       expect(query).toHaveBeenCalledTimes(1);
     } finally {
       query.mockRestore();
