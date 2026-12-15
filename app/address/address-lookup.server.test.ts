@@ -1,21 +1,46 @@
-// getServerAddressLookup 的配置解析契约（#828，ADR 0011）：
-// ADDRESSFINDER_KEY / ADDRESSFINDER_SECRET 要么全配（AddressFinder
-// 适配器）、要么全不配（「不可用」实现——开发和生产都一样，不抛错，
-// 发布页退回手动输入），只配一部分直接报错且只报缺的变量名。
+// getServerAddressLookup 的配置解析契约（#828，ADR 0011；#1360，ADR 0016）：
+// ADDRESSFINDER_KEY / ADDRESSFINDER_SECRET 开发和生产都必须配，缺任何
+// 一个（含全不配）都抛错，报错逐字是固定文案——点名缺的变量、不含已配
+// 变量的值。没有「全不配就关闭补全、发布页退回手动输入」的退路；名单和
+// 启动判定（app/config/external-services.ts）是同一份。
 // #1358：两个都配了时另读可选的 ADDRESSFINDER_API_BASE（上游地址），
-// 经 parseApiBaseUrl 校验；它不参与「全配 / 全不配」的判定。
+// 经 parseApiBaseUrl 校验；它在凭据之后才读，不参与必填判定。
 // stubEnv 写法同 app/sms/sms-sender.server.test.ts，生产模拟同
 // app/translate/translator.server.test.ts。
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { allMaliciousStrings, emptyAndLong } from "~/test/malicious-inputs";
+import { ADDRESS_LOOKUP_ENV_VARS as STARTUP_ADDRESS_LOOKUP_ENV_VARS } from "~/config/external-services";
 import {
   ADDRESS_LOOKUP_ENV_VARS,
   closeServerAddressLookup,
   getServerAddressLookup,
-  isAddressLookupConfigured,
-  unavailableAddressLookup,
 } from "./address-lookup.server";
+
+/** 缺凭据时的完整固定文案：在这里写死，不从实现 import——否则等值比较是空过。 */
+function missingMessage(...missing: string[]): string {
+  return `地址补全配置缺：${missing.join(", ")}。开发和生产都必须配 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET`;
+}
+
+/**
+ * 调 getServerAddressLookup，断言抛出 Error、文案逐字等于 expected，且不
+ * 含任何已配变量的值。
+ */
+function assembleAndExpectError(expected: string, ...configuredValues: string[]): void {
+  let caught: unknown;
+  try {
+    getServerAddressLookup();
+  } catch (error) {
+    caught = error;
+  }
+  if (!(caught instanceof Error)) {
+    throw new Error("期望组装地址补全时抛出 Error");
+  }
+  expect(caught.message).toBe(expected);
+  for (const value of configuredValues) {
+    expect(caught.message).not.toContain(value);
+  }
+}
 
 // 本文件不读宿主机 .env：「undefined」用例会走到 loadEnvFile 分支，
 // 本机 .env 填了真 Key 时用例会失败、断言 diff 还会打印出 Key（写法同
@@ -70,72 +95,69 @@ describe("getServerAddressLookup", () => {
         { id: "pxid-1", label: "1 Bayswater Lane, Bayswater, Auckland 0620" },
       ],
     });
-    expect(lookup).not.toBe(unavailableAddressLookup);
   });
 
-  it("全不配（空字符串）时返回不可用实现：开发环境", async () => {
-    stubEmptyAddressEnv();
+  it.each([false, true])(
+    "全不配（空字符串）时抛错，生产环境 = %s 也一样：逐字点名两个变量",
+    (production) => {
+      stubEmptyAddressEnv();
+      vi.stubEnv("NODE_ENV", production ? "production" : "development");
 
-    const lookup = getServerAddressLookup();
+      assembleAndExpectError(missingMessage("ADDRESSFINDER_KEY", "ADDRESSFINDER_SECRET"));
+    },
+  );
 
-    expect(lookup).toBe(unavailableAddressLookup);
-    await expect(lookup.suggest("1 bays")).resolves.toEqual({ ok: false });
-    await expect(lookup.details("pxid-1")).resolves.toEqual({ ok: false });
-  });
-
-  it("全不配（空字符串）时返回不可用实现：生产环境也一样，不抛错（ADR 0011 的例外）", () => {
-    stubEmptyAddressEnv();
-    vi.stubEnv("NODE_ENV", "production");
-
-    expect(getServerAddressLookup()).toBe(unavailableAddressLookup);
-  });
-
-  it("全不配（undefined，模拟连 .env 都没有）时返回不可用实现", () => {
+  it("全不配（undefined，模拟连 .env 都没有）时同样抛错", () => {
     vi.stubEnv("ADDRESSFINDER_KEY", undefined);
     vi.stubEnv("ADDRESSFINDER_SECRET", undefined);
     vi.stubEnv("ADDRESSFINDER_API_BASE", undefined);
 
-    expect(getServerAddressLookup()).toBe(unavailableAddressLookup);
+    assembleAndExpectError(missingMessage("ADDRESSFINDER_KEY", "ADDRESSFINDER_SECRET"));
   });
 
-  it("只配了一部分时抛错：信息列出缺的变量名，不含已配变量的值", () => {
+  it("缺任何一个都抛错：报错逐字是固定文案，只点名缺的那个，不含已配变量的值", () => {
     stubEmptyAddressEnv();
     vi.stubEnv("ADDRESSFINDER_KEY", "KEY-value-xyzzy");
     // ADDRESSFINDER_SECRET 留空：缺的就是它。
 
-    let caught: unknown;
-    try {
-      getServerAddressLookup();
-    } catch (error) {
-      caught = error;
-    }
-
-    expect(caught).toBeInstanceOf(Error);
-    const message = (caught as Error).message;
-    // 「缺：」后面的列表只能是这一个变量（文案会列出全部变量名，单查
-    // 变量名查不出 missing 判断错）。
-    expect(message).toContain("缺：ADDRESSFINDER_SECRET。");
-    // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
-    expect(message).not.toContain("KEY-value-xyzzy");
+    // 逐字比较：「缺：」后面只能列这一个变量——只查包含的话，missing
+    // 判断错（把两个都列上）查不出来。
+    assembleAndExpectError(missingMessage("ADDRESSFINDER_SECRET"), "KEY-value-xyzzy");
   });
 
-  it("只配了一部分时生产环境也抛错：信息列出缺的变量名，不含已配变量的值", () => {
+  it("缺任何一个时生产环境也抛错：报错相同，不含已配变量的值", () => {
     stubEmptyAddressEnv();
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("ADDRESSFINDER_KEY", "KEY-value-xyzzy");
 
-    let caught: unknown;
-    try {
-      getServerAddressLookup();
-    } catch (error) {
-      caught = error;
-    }
-
-    expect(caught).toBeInstanceOf(Error);
-    const message = (caught as Error).message;
-    expect(message).toContain("缺：ADDRESSFINDER_SECRET。");
-    expect(message).not.toContain("KEY-value-xyzzy");
+    assembleAndExpectError(missingMessage("ADDRESSFINDER_SECRET"), "KEY-value-xyzzy");
   });
+
+  it("只配了 Secret、缺 Key：报错点名 Key，不含 Secret 的值", () => {
+    stubEmptyAddressEnv();
+    vi.stubEnv("ADDRESSFINDER_SECRET", "SECRET-value-xyzzy");
+
+    assembleAndExpectError(missingMessage("ADDRESSFINDER_KEY"), "SECRET-value-xyzzy");
+  });
+
+  // 共用恶意输入用例集：空串和只有空白按没配报缺，报错是固定文案（值被
+  // 回显就变红）；其余值不查格式，配了就算、组装不抛错。NUL 例外：
+  // process.env 存不下 NUL，Node 在 NUL 处截断，实现读到的已经是截断后
+  // 的值——期望值按截断后的值算（单独一个 NUL 读回来是空串）。
+  it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
+    "ADDRESSFINDER_SECRET 是「$label」：空白的报缺它，其余配了就算",
+    (_label, value) => {
+      stubEmptyAddressEnv();
+      vi.stubEnv("ADDRESSFINDER_KEY", "KEY-value-xyzzy");
+      vi.stubEnv("ADDRESSFINDER_SECRET", value);
+
+      if (value.split("\u0000")[0].trim() === "") {
+        assembleAndExpectError(missingMessage("ADDRESSFINDER_SECRET"), "KEY-value-xyzzy");
+      } else {
+        expect(() => getServerAddressLookup()).not.toThrow();
+      }
+    },
+  );
 
   // 只有空白（空格、TAB 等）按没配处理：emptyAndLong 里 trim 后为空
   // 的用例（超长串对 env 是合法值，不在「按没配」之列）。
@@ -148,17 +170,7 @@ describe("getServerAddressLookup", () => {
       vi.stubEnv("ADDRESSFINDER_KEY", value);
       vi.stubEnv("ADDRESSFINDER_SECRET", "SECRET-value-xyzzy");
 
-      let caught: unknown;
-      try {
-        getServerAddressLookup();
-      } catch (error) {
-        caught = error;
-      }
-
-      expect(caught).toBeInstanceOf(Error);
-      const message = (caught as Error).message;
-      expect(message).toContain("缺：ADDRESSFINDER_KEY。");
-      expect(message).not.toContain("SECRET-value-xyzzy");
+      assembleAndExpectError(missingMessage("ADDRESSFINDER_KEY"), "SECRET-value-xyzzy");
     },
   );
 
@@ -194,33 +206,16 @@ describe("getServerAddressLookup", () => {
   });
 });
 
-describe("isAddressLookupConfigured", () => {
-  it("两个都配了返回 true", () => {
-    stubEmptyAddressEnv();
-    vi.stubEnv("ADDRESSFINDER_KEY", "fake-key");
-    vi.stubEnv("ADDRESSFINDER_SECRET", "fake-secret");
-
-    expect(isAddressLookupConfigured()).toBe(true);
-  });
-
-  it("全不配返回 false", () => {
-    stubEmptyAddressEnv();
-
-    expect(isAddressLookupConfigured()).toBe(false);
-  });
-
-  it("只配一个返回 false（此时 getServerAddressLookup 会抛错）", () => {
-    stubEmptyAddressEnv();
-    vi.stubEnv("ADDRESSFINDER_KEY", "fake-key");
-
-    expect(isAddressLookupConfigured()).toBe(false);
-  });
-
+describe("ADDRESS_LOOKUP_ENV_VARS", () => {
   it("变量名常量列出两个 ADDRESSFINDER_* 名字", () => {
     expect([...ADDRESS_LOOKUP_ENV_VARS]).toEqual([
       "ADDRESSFINDER_KEY",
       "ADDRESSFINDER_SECRET",
     ]);
+  });
+
+  it("和启动判定用的是同一份名单（名单只在 app/config/external-services.ts 定义一份）", () => {
+    expect(ADDRESS_LOOKUP_ENV_VARS).toBe(STARTUP_ADDRESS_LOOKUP_ENV_VARS);
   });
 });
 
@@ -400,11 +395,23 @@ describe("ADDRESSFINDER_API_BASE 的接线（#1358）", () => {
     ]);
   });
 
-  it("不参与「全配 / 全不配」的判定：Key / Secret 全不配时，配了不合规的地址也照常是「不可用」实现、不抛错", () => {
+  it("凭据缺一个时先报缺凭据：这时配了不合规的地址也不读它，报错里只有缺的变量", () => {
     stubEmptyAddressEnv();
+    vi.stubEnv("ADDRESSFINDER_SECRET", "fake-addressfinder-secret");
     vi.stubEnv("ADDRESSFINDER_API_BASE", `http://${MARKER}`);
 
-    expect(getServerAddressLookup()).toBe(unavailableAddressLookup);
-    expect(isAddressLookupConfigured()).toBe(false);
+    let caught: unknown;
+    try {
+      getServerAddressLookup();
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望组装地址补全时抛出 Error");
+    }
+    expect(caught.message).toBe(missingMessage("ADDRESSFINDER_KEY"));
+    expect(caught.message).not.toContain("fake-addressfinder-secret");
+    expect(caught.message).not.toContain(MARKER);
   });
 });

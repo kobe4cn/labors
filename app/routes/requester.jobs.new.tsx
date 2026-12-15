@@ -182,15 +182,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 输出一致。defaults 的「明天」与 now 取同一时刻。
   const openPhaseConfig = await getServerRepository().getOpenPhaseConfig();
   const now = new Date();
-  // 地址自动补全（#830，ADR 0011）：按下发的 AddressLookup 是不是「不可用」
-  // 实现判断，不用 isAddressLookupConfigured() 预判——只配一个凭据时它
-  // 返回 false，补全会被悄悄关掉（#938 验收后续项）；这里让半配置直接
-  // 抛错（不 catch），与 /requester/address-lookup 的行为一致。动态
-  // import：该模块读环境变量、引用 .server 依赖，不进客户端 bundle
-  //（先例：下面 action 里 nz-suburbs 的动态 import）。
-  const { getServerAddressLookup, unavailableAddressLookup } = await import(
-    "../address/address-lookup.server"
-  );
+  // 地址自动补全（#830，ADR 0011）恒开启、不按配置切换（#1360，ADR 0016）：
+  // 凭据缺失的进程在启动挂点就起不来，补全由 /requester/address-lookup
+  // 在请求时组装，本页 loader 不读地址补全的配置、不下发开关。
   // #1181：一次拿全开关状态——testPaymentMode 决定「测试支付」提示
   // 显示与否（dev 恒为测试模式；生产 live 密钥不是），只下发布尔值，
   // 不把密钥前缀等任何密钥信息带给浏览器。
@@ -199,7 +193,6 @@ export async function loader({ request }: Route.LoaderArgs) {
     lang,
     paymentsAvailable: collection.available,
     testPaymentMode: collection.testMode,
-    addressAutocomplete: getServerAddressLookup() !== unavailableAddressLookup,
     prefill,
     defaults: { date: nzTomorrow(now), start: "09:00", end: "11:00" },
     openPhaseConfig,
@@ -399,7 +392,6 @@ export default function RequesterNewJobPage() {
     now,
     paymentsAvailable,
     testPaymentMode,
-    addressAutocomplete,
     categories,
     credentialTypes,
   } = useLoaderData<typeof loader>();
@@ -543,7 +535,6 @@ export default function RequesterNewJobPage() {
   // 输入 3 个以上字符（trim 后）防抖约 300ms 才查候选；更短不发请求、清空
   // 候选。setTimeout 在浏览器端组件里跑，不受多实例部署约束。
   useEffect(() => {
-    if (!addressAutocomplete) return;
     if (skipNextSuggestRef.current) {
       skipNextSuggestRef.current = false;
       return;
@@ -567,7 +558,7 @@ export default function RequesterNewJobPage() {
     // suggestFetcher 故意不进依赖：它的对象身份随 fetcher 状态变化，进了
     // 会让每次状态翻动都重置防抖并重复提交（闭包里的 submit 绑定的是同
     // 一个 router 实例，不会过期）。
-  }, [addressStreet, addressAutocomplete]);
+  }, [addressStreet]);
   // suggest 返回：unavailable / 结构不对时 parseSuggestions 给空数组——
   // 下拉隐藏、不报错，表单照常手动输入（#830 验收标准 2）。晚到的响应
   // 仍会 set 候选，但下拉弹不弹由渲染层的 shouldShowSuggestions 挡
@@ -903,11 +894,9 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="addressStreet"
                     maxLength={MAX_ADDRESS_FIELD_LENGTH}
-                    autoComplete={
-                      // 补全开着时关掉浏览器原生自动填充：两层候选叠在一起
-                      // 会互相挡（写法同下面的送达地址字段）。
-                      addressAutocomplete ? "off" : undefined
-                    }
+                    // 关掉浏览器原生自动填充：两层候选叠在一起会互相挡
+                    //（写法同下面的送达地址字段）。
+                    autoComplete="off"
                     value={addressStreet}
                     onChange={(event) => {
                       setAddressStreet(event.target.value);
@@ -917,54 +906,46 @@ export default function RequesterNewJobPage() {
                       setAddressHintKey(undefined);
                       setActiveIndex(-1);
                     }}
-                    {...(addressAutocomplete
-                      ? {
-                          // combobox 语义（#1071 部分 3）：aria 属性与 control
-                          // 的 id / aria-describedby / aria-invalid 不冲突，
-                          // 放在 {...control} 之后合进来。补全关闭时一个
-                          // 都不加。
-                          role: "combobox" as const,
-                          "aria-expanded": suggestionsOpen,
-                          "aria-controls": suggestionsListId,
-                          "aria-autocomplete": "list" as const,
-                          "aria-activedescendant":
-                            activeIndex >= 0
-                              ? `${suggestionsListId}-option-${activeIndex}`
-                              : undefined,
-                          onKeyDown: onStreetKeyDown,
-                          // 失焦（含点外面）关闭；候选的 onMouseDown 有
-                          // preventDefault，点候选不会先触发这里。
-                          onBlur: closeSuggestions,
-                        }
-                      : {})}
+                    // combobox 语义（#1071 部分 3）：aria 属性与 control 的
+                    // id / aria-describedby / aria-invalid 不冲突，放在
+                    // {...control} 之后合进来。
+                    role="combobox"
+                    aria-expanded={suggestionsOpen}
+                    aria-controls={suggestionsListId}
+                    aria-autocomplete="list"
+                    aria-activedescendant={
+                      activeIndex >= 0
+                        ? `${suggestionsListId}-option-${activeIndex}`
+                        : undefined
+                    }
+                    onKeyDown={onStreetKeyDown}
+                    // 失焦（含点外面）关闭；候选的 onMouseDown 有
+                    // preventDefault，点候选不会先触发这里。
+                    onBlur={closeSuggestions}
                   />
                 )}
               </Field>
-              {/* 候选下拉（#830）：容器常驻（补全开启时）便于 SSR 断言与样式
-                  稳定，没候选或晚到响应被 shouldShowSuggestions 挡掉时
-                  display:none；listbox / option 语义与高亮在
-                  AddressSuggestionList（#1157：候选项里不再嵌套 button）。
-                  #1071 部分 3：高亮跟随 aria-activedescendant。 */}
-              {addressAutocomplete && (
-                <AddressSuggestionList
-                  listId={suggestionsListId}
-                  suggestions={suggestions}
-                  activeIndex={activeIndex}
-                  open={suggestionsOpen}
-                  onSelect={selectSuggestion}
-                  label={t(lang, "requester.postJob.address.suggestionsLabel")}
-                />
-              )}
+              {/* 候选下拉（#830）：容器常驻便于 SSR 断言与样式稳定，没候选或
+                  晚到响应被 shouldShowSuggestions 挡掉时 display:none；
+                  listbox / option 语义与高亮在 AddressSuggestionList（#1157：
+                  候选项里不再嵌套 button）。#1071 部分 3：高亮跟随
+                  aria-activedescendant。 */}
+              <AddressSuggestionList
+                listId={suggestionsListId}
+                suggestions={suggestions}
+                activeIndex={activeIndex}
+                open={suggestionsOpen}
+                onSelect={selectSuggestion}
+                label={t(lang, "requester.postJob.address.suggestionsLabel")}
+              />
               {/* resolve 映射不到 LINZ 规范名或补全缺字段时只提示、不拦发布
                   （#969 部分 2，原 #955：unmatched 回填上游给的街道和邮编，
                   suburb / city 留给手动填；#1156：缺字段挂 incomplete 的
                   文案）。#1071 部分 3：role=status 容器常驻、只切换文字
                   ——条件挂载的 live region 读屏常常不播报。 */}
-              {addressAutocomplete && (
-                <p role="status" className="text-[13px] text-muted-foreground">
-                  {addressHintKey ? t(lang, addressHintKey) : ""}
-                </p>
-              )}
+              <p role="status" className="text-[13px] text-muted-foreground">
+                {addressHintKey ? t(lang, addressHintKey) : ""}
+              </p>
               <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                 <Field
                   label={t(lang, "requester.postJob.field.addressSuburb")}
@@ -1012,12 +993,10 @@ export default function RequesterNewJobPage() {
                 </Field>
               </div>
               {/* 隐私说明（#830，ADR 0011）：输入的地址会发给 AddressFinder
-                  用于联想，只在补全开启（配了凭据）时显示。 */}
-              {addressAutocomplete && (
-                <p className="text-[13px] text-muted-foreground">
-                  {t(lang, "requester.postJob.address.privacyNote")}
-                </p>
-              )}
+                  用于联想。 */}
+              <p className="text-[13px] text-muted-foreground">
+                {t(lang, "requester.postJob.address.privacyNote")}
+              </p>
               {/* 送货字段（#598）：送达地址照取货地址四字段写（label 带
                   Drop-off 前缀区分），autoComplete 关掉——浏览器按
                   street / suburb 一类通用名自动填充会填成取货地址；

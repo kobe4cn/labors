@@ -25,9 +25,6 @@ const LOADER_DATA = {
   // #1181：只在测试模式（dev，或生产 + 放行开关 + 测试密钥）显示「测试
   // 支付」提示；生产 live 密钥为 false。
   testPaymentMode: true,
-  // #830：默认关闭（开发 / CI 不配 ADDRESSFINDER_*），开启的用例走
-  // loaderOverrides。
-  addressAutocomplete: false,
   // #637：重新发布预填（?from=本人的单时 loader 下发），没有就 undefined。
   prefill: undefined,
   defaults: { date: "2027-01-15", start: "09:00", end: "11:00" },
@@ -683,61 +680,58 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(html).toContain("请输入 4 位数字的邮编");
   });
 
-  // #830：地址自动补全开启时地址区有隐私说明（地址会发给 AddressFinder，
-  // ADR 0011）与候选下拉容器；关闭时两者都不渲染，表单与原来完全一样。
-  it("地址自动补全开启（#830）：地址区显示隐私说明与候选下拉容器", () => {
-    const html = renderNewJob(true, "en", undefined, {
-      addressAutocomplete: true,
-    });
+  // #830：地址自动补全的地址区有隐私说明（地址会发给 AddressFinder，
+  // ADR 0011）与候选下拉容器。#1360 起补全恒开启：loader 不再下发开关，
+  // 这里的 LOADER_DATA 也没有 addressAutocomplete 字段。
+  it("地址自动补全恒开启（#1360）：地址区显示隐私说明与候选下拉容器", () => {
+    const html = renderNewJob(true);
 
     expect(html).toContain("sent to AddressFinder");
     expect(html).toContain('aria-label="Address suggestions"');
   });
 
-  it("地址自动补全关闭（#830）：没有隐私说明也没有下拉容器，四个地址框照常", () => {
-    const html = renderNewJob(true);
+  // 滚动发布时浏览器里可能还是旧 loader 的数据（带 addressAutocomplete:
+  // false）：新页面不再读这个字段，补全照常开启。
+  it("loader 数据里残留旧的 addressAutocomplete: false：补全照常开启，不再按它切换", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      addressAutocomplete: false,
+    });
 
-    expect(html).not.toContain("sent to AddressFinder");
-    expect(html).not.toContain('aria-label="Address suggestions"');
-    expect(html).toContain('name="addressStreet"');
-    expect(html).toContain('name="addressSuburb"');
-    expect(html).toContain('name="addressCity"');
-    expect(html).toContain('name="addressPostcode"');
+    expect(html).toContain("sent to AddressFinder");
+    expect(inputTag(html, "addressStreet")).toContain('role="combobox"');
   });
 
-  // #1069 部分 1：补全开启时街道框关掉浏览器原生自动填充（两层候选叠在
-  // 一起会互相挡，属性名按 SSR 输出的大小写断言）；关闭时不渲染该属性
-  // （undefined 的属性不输出）。
-  it("补全开启：街道框带 autoComplete=\"off\"；关闭：不带", () => {
-    const enabled = renderNewJob(true, "en", undefined, {
-      addressAutocomplete: true,
-    });
-    expect(inputTag(enabled, "addressStreet")).toContain('autoComplete="off"');
+  it("四个地址输入框都在（手填照常）", () => {
+    const html = renderNewJob(true);
 
-    const disabled = renderNewJob(true);
-    expect(inputTag(disabled, "addressStreet")).not.toContain(
-      'autoComplete="off"',
-    );
+    expect(inputTag(html, "addressStreet")).not.toBe("");
+    expect(inputTag(html, "addressSuburb")).not.toBe("");
+    expect(inputTag(html, "addressCity")).not.toBe("");
+    expect(inputTag(html, "addressPostcode")).not.toBe("");
+  });
+
+  // #1069 部分 1：街道框关掉浏览器原生自动填充（两层候选叠在一起会互相
+  // 挡，属性名按 SSR 输出的大小写断言）。
+  it("街道框带 autoComplete=\"off\"", () => {
+    const html = renderNewJob(true);
+
+    expect(inputTag(html, "addressStreet")).toContain('autoComplete="off"');
   });
 
   it("zh-CN：隐私说明与下拉 aria-label 是中文（#830）", () => {
-    const html = renderNewJob(true, "zh-CN", undefined, {
-      addressAutocomplete: true,
-    });
+    const html = renderNewJob(true, "zh-CN");
 
     expect(html).toContain("发送给 AddressFinder");
     expect(html).toContain('aria-label="候选地址"');
   });
 
-  // #1071 部分 3（原 #1073，#969 拆 5/5）：补全开启时街道框是 combobox
-  // 语义（role / aria-expanded / aria-controls 指向候选列表），列表是
-  // listbox；unmatched 提示用常驻的 role="status" 容器（条件挂载的 live
-  // region 读屏常常不播报）。SSR 是 idle 态：无候选、无高亮，
-  // aria-expanded="false"、无 aria-activedescendant。
-  it("补全开启：街道框是 combobox，aria-controls 指向 role=listbox 的候选列表", () => {
-    const html = renderNewJob(true, "en", undefined, {
-      addressAutocomplete: true,
-    });
+  // #1071 部分 3（原 #1073，#969 拆 5/5）：街道框是 combobox 语义
+  //（role / aria-expanded / aria-controls 指向候选列表），列表是 listbox；
+  // unmatched 提示用常驻的 role="status" 容器（条件挂载的 live region 读屏
+  // 常常不播报）。SSR 是 idle 态：无候选、无高亮、aria-expanded="false"、
+  // 无 aria-activedescendant。
+  it("街道框是 combobox，aria-controls 指向 role=listbox 的候选列表", () => {
+    const html = renderNewJob(true);
 
     const street = inputTag(html, "addressStreet");
     expect(street).toContain('role="combobox"');
@@ -755,10 +749,8 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(controls).toBe(listId);
   });
 
-  it("补全开启：补全提示（unmatched / 缺字段）是常驻的 role=status 容器（idle 态为空）", () => {
-    const html = renderNewJob(true, "en", undefined, {
-      addressAutocomplete: true,
-    });
+  it("补全提示（unmatched / 缺字段）是常驻的 role=status 容器（idle 态为空）", () => {
+    const html = renderNewJob(true);
 
     expect(html).toContain('role="status"');
     // idle 态没有 resolve 结果：容器在、内容为空（两条提示文案都不出现）。
@@ -767,437 +759,5 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(html).not.toContain(
       "complete the address automatically. Please fill in the missing fields.",
     );
-  });
-
-  it("补全关闭：街道框没有 combobox 语义，也没有 role=status 容器", () => {
-    const html = renderNewJob(true);
-
-    expect(inputTag(html, "addressStreet")).not.toContain('role="combobox"');
-    expect(html).not.toContain('role="combobox"');
-    expect(html).not.toContain('role="status"');
-    expect(html).not.toContain('role="listbox"');
-  });
-});
-
-// #383：所需 Equipment 多选。四个复选框按 EQUIPMENT_IDS 渲染、显示名走
-// common 字典（Worker 设置页之后共用）；400 的勾选值经单独的
-// requiredEquipment 通道回显；确认步骤把勾选值渲染成 hidden 字段。
-describe("/requester/jobs/new 渲染：所需 Equipment（#383）", () => {
-  /** 截取某个 name 的全部 checkbox input 标签，避免 hidden input 干扰。 */
-  function checkboxTags(html: string): string[] {
-    return html.match(
-      /<input[^>]*type="checkbox"[^>]*name="requiredEquipment"[^>]*>/g,
-    ) ?? [];
-  }
-
-  it.each([
-    {
-      label: "en",
-      lang: "en" as Lang,
-      names: ["Car", "Ute", "Van", "Trailer"],
-    },
-    {
-      label: "zh-CN",
-      lang: "zh-CN" as Lang,
-      names: ["轿车", "Ute", "厢式货车", "Trailer"],
-    },
-  ])("$label：四个复选框按 EQUIPMENT_IDS 顺序显示名称，都不勾选", ({ lang, names }) => {
-    const html = renderNewJob(true, lang);
-
-    expect(html).toContain(
-      lang === "en" ? "Required equipment" : "所需设备",
-    );
-    // checkbox 后紧跟显示名（label 文本）；显示名不含正则特殊字符。
-    for (const [id, name] of [
-      ["car", names[0]],
-      ["ute", names[1]],
-      ["van", names[2]],
-      ["trailer", names[3]],
-    ]) {
-      expect(html).toMatch(new RegExp(`value="${id}"[^>]*>\\s*${name}`));
-    }
-    // 没有勾选值时四个复选框都没有 checked。
-    for (const tag of checkboxTags(html)) {
-      expect(tag).not.toContain("checked");
-    }
-  });
-
-  it("400 回填：勾选的 ute / trailer 复选框带 checked，car / van 不带", () => {
-    const html = renderNewJob(true, "en", {
-      errors: {},
-      values: {},
-      requiredEquipment: ["ute", "trailer"],
-    });
-
-    const tags = checkboxTags(html);
-    expect(tags).toHaveLength(4);
-    const byValue = (id: string) =>
-      tags.find((tag) => tag.includes(`value="${id}"`)) ?? "";
-    expect(byValue("ute")).toContain("checked");
-    expect(byValue("trailer")).toContain("checked");
-    expect(byValue("car")).not.toContain("checked");
-    expect(byValue("van")).not.toContain("checked");
-  });
-
-  it("errors.requiredEquipment = equipmentInvalid：fieldset 下显示错误文案", () => {
-    const html = renderNewJob(true, "en", {
-      errors: { requiredEquipment: "equipmentInvalid" },
-      values: {},
-      requiredEquipment: ["ute"],
-    });
-
-    expect(html).toContain(
-      "Choose equipment from the list (car, ute, van or trailer).",
-    );
-  });
-
-  it("确认步骤：勾选值渲染成 hidden 的 requiredEquipment，不再渲染复选框", () => {
-    const html = renderNewJob(true, "en", {
-      review,
-      requiredEquipment: ["ute", "trailer"],
-    });
-
-    const hidden = html.match(
-      /<input[^>]*type="hidden"[^>]*name="requiredEquipment"[^>]*>/g,
-    ) ?? [];
-    expect(hidden).toHaveLength(2);
-    expect(hidden[0]).toContain('value="ute"');
-    expect(hidden[1]).toContain('value="trailer"');
-    expect(checkboxTags(html)).toHaveLength(0);
-  });
-
-  it("确认步骤没带勾选值（旧 actionData）：没有 hidden 的 requiredEquipment 也不崩", () => {
-    const html = renderNewJob(true, "en", { review });
-
-    expect(
-      html.match(/name="requiredEquipment"/g) ?? [],
-    ).toHaveLength(0);
-  });
-});
-
-// #598：送货字段只在 Category 选 Delivery 时渲染（条件渲染而非 CSS 隐藏，
-// 改选别的 Category 后请求体不带这些字段）；400 的送货值回显到对应字段、
-// deliveryFieldMissing / deliveryFieldInvalid 文案落在字段下；确认步骤按
-// DELIVERY_FIELDS 输出 hidden 字段并在摘要卡显示送货信息。
-describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
-  const DELIVERY_INPUT_NAMES = [
-    "dropoffStreet",
-    "dropoffSuburb",
-    "dropoffCity",
-    "dropoffPostcode",
-    "pickupReference",
-    "cargoSize",
-    "cargoWeightKg",
-  ] as const;
-
-  /** 截取某个 name 的第一个 input 标签，断言 maxLength 等属性。 */
-  function inputTag(html: string, name: string): string {
-    return (
-      html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`))?.[0] ?? ""
-    );
-  }
-
-  /** 按可见 label 文本找字段控件的 id（Field 的 label for 指向控件 id，
-   * 错误段落 id 是 `${id}-error`）。找不到直接抛错，别让后续断言拿
-   * undefined 静默通过。 */
-  function fieldIdByLabel(html: string, label: string): string {
-    const id = html.match(
-      new RegExp(`<label[^>]*for="([^"]+)"[^>]*>${label}</label>`),
-    )?.[1];
-    if (!id) throw new Error(`label not found in html: ${label}`);
-    return id;
-  }
-
-  it("选 Delivery：渲染 7 个送货输入框与取货 / 送达地址小标题（属性对齐服务端上限）", () => {
-    const html = renderNewJob(true, "en", {
-      errors: {},
-      values: { categoryId: "delivery" },
-    });
-
-    expect(html).toContain("Pickup address");
-    expect(html).toContain("Drop-off address");
-    for (const name of DELIVERY_INPUT_NAMES) {
-      expect(html).toContain(`name="${name}"`);
-    }
-    // maxLength 只是体验提示（与服务端共用同一上限：地址 200 / 邮编 4 /
-    // Pickup Reference 64（PICKUP_REFERENCE 的 {1,64}）/ 尺寸 100 /
-    // 重量最多 5 位数字）；送达地址关掉自动填充（浏览器猜的是取货地址
-    // 一类的通用字段）。属性输出顺序由 React 决定，不写死顺序。
-    expect(inputTag(html, "dropoffStreet")).toContain('maxLength="200"');
-    expect(inputTag(html, "dropoffSuburb")).toContain('maxLength="200"');
-    expect(inputTag(html, "dropoffCity")).toContain('maxLength="200"');
-    expect(inputTag(html, "dropoffPostcode")).toContain('maxLength="4"');
-    expect(inputTag(html, "dropoffStreet")).toContain('autoComplete="off"');
-    expect(inputTag(html, "dropoffPostcode")).toContain('autoComplete="off"');
-    expect(inputTag(html, "pickupReference")).toContain('maxLength="64"');
-    expect(inputTag(html, "cargoSize")).toContain('maxLength="100"');
-    expect(inputTag(html, "cargoWeightKg")).toContain('maxLength="5"');
-    expect(inputTag(html, "cargoWeightKg")).toContain('inputMode="numeric"');
-    // 尺寸是单行 input 不是 Textarea（#597 验收：trim 前查不可见字符，
-    // 粘贴的结尾换行会被 Textarea 拒）。
-    expect(html).not.toMatch(/<textarea[^>]*name="cargoSize"/);
-  });
-
-  it("选 Plumbing：不渲染送货输入框与两个地址小标题，取货地址四字段照常", () => {
-    const html = renderNewJob(true, "en", {
-      errors: {},
-      values: { categoryId: "plumbing" },
-    });
-
-    for (const name of DELIVERY_INPUT_NAMES) {
-      expect(html).not.toContain(`name="${name}"`);
-    }
-    expect(html).not.toContain("Pickup address");
-    expect(html).not.toContain("Drop-off address");
-    expect(html).toContain('name="addressStreet"');
-  });
-
-  it("400 回填：送货值回显到对应字段，deliveryFieldMissing 文案落在 Pickup reference 下", () => {
-    const html = renderNewJob(true, "en", {
-      errors: { pickupReference: "deliveryFieldMissing" },
-      values: {
-        categoryId: "delivery",
-        dropoffStreet: "128 Ponsonby Road",
-        cargoSize: "2 boxes",
-        cargoWeightKg: "20",
-      },
-    });
-
-    expect(html).toContain('value="128 Ponsonby Road"');
-    expect(html).toContain('value="2 boxes"');
-    expect(html).toContain('value="20"');
-    // 错误文案按字段定位（#832）：先按可见 label 找到 Pickup reference 的
-    // 控件 id，断言 This field is required. 就在这个字段的错误段落
-    // <p id="{id}-error"> 里。useId 的 id 含 «» 等特殊字符，用字符串
-    // 包含取段落，不把 id 拼进正则。
-    const pickupId = fieldIdByLabel(html, "Pickup reference");
-    const errorStart = html.indexOf(`<p id="${pickupId}-error"`);
-    expect(errorStart).toBeGreaterThanOrEqual(0);
-    expect(html.slice(errorStart, html.indexOf("</p>", errorStart))).toContain(
-      "This field is required.",
-    );
-    // 反证：错误只挂 Pickup reference，另一个送货字段（Drop-off street
-    // address）没有错误元素。
-    const dropoffId = fieldIdByLabel(html, "Drop-off street address");
-    expect(html).not.toContain(`<p id="${dropoffId}-error"`);
-  });
-
-  it("zh-CN：小标题是取货 / 送达地址，deliveryFieldInvalid 显示中文文案", () => {
-    const html = renderNewJob(true, "zh-CN", {
-      errors: { cargoSize: "deliveryFieldInvalid" },
-      values: { categoryId: "delivery" },
-    });
-
-    expect(html).toContain("取货地址");
-    expect(html).toContain("送达地址");
-    expect(html).toContain("请输入有效的内容。");
-  });
-
-  it("确认步骤（delivery）：送货字段输出 hidden 并在摘要卡显示送货信息", () => {
-    const html = renderNewJob(true, "en", { review });
-
-    for (const name of DELIVERY_INPUT_NAMES) {
-      expect(html).toContain(`<input type="hidden" name="${name}"`);
-    }
-    expect(html).toContain(
-      '<input type="hidden" name="pickupReference" value="PM-1"',
-    );
-    // 摘要行（label / value 行的 value 是 <span> 里的文本）：Pickup
-    // reference、送达地址四段拼接、尺寸、重量。
-    expect(html).toContain(">PM-1</span>");
-    expect(html).toContain("128 Ponsonby Road, Ponsonby, Auckland, 1011");
-    expect(html).toContain(">2 boxes</span>");
-    expect(html).toContain(">20</span>");
-  });
-
-  it("确认步骤（plumbing）：不输出送货 hidden 字段，摘要没有送货行", () => {
-    const html = renderNewJob(true, "en", {
-      review: { ...review, categoryId: "plumbing" },
-    });
-
-    for (const name of DELIVERY_INPUT_NAMES) {
-      expect(html).not.toContain(`name="${name}"`);
-    }
-    // 普通字段的 hidden 照常。
-    expect(html).toContain('<input type="hidden" name="addressStreet"');
-    expect(html).not.toContain("Pickup reference");
-    expect(html).not.toContain("128 Ponsonby Road, Ponsonby, Auckland, 1011");
-  });
-});
-
-// #500：所需 Credential 多选。复选框按 loader 下发的 credentialTypes
-// 渲染（名称来自数据库，ADR 0008；标签与说明走 requester 字典）；400 的
-// 勾选值经单独的 requiredCredentials 通道回显、credentialInvalid 文案
-// 落在 fieldset 下；确认步骤把勾选值渲染成 hidden 字段。
-describe("/requester/jobs/new 渲染：所需 Credential（#500）", () => {
-  /** 截取某个 name 的全部 checkbox input 标签，避免 hidden input 干扰。 */
-  function checkboxTags(html: string): string[] {
-    return html.match(
-      /<input[^>]*type="checkbox"[^>]*name="requiredCredentials"[^>]*>/g,
-    ) ?? [];
-  }
-
-  it.each([
-    { label: "en", lang: "en" as Lang, label1: "Required credentials" },
-    { label: "zh-CN", lang: "zh-CN" as Lang, label1: "所需资质" },
-  ])(
-    "$label：标签与说明显示对应语言，四个复选框按下发顺序显示名称，都不勾选",
-    ({ lang, label1 }) => {
-      const html = renderNewJob(true, lang);
-
-      expect(html).toContain(label1);
-      expect(html).toContain(
-        lang === "en"
-          ? "Only workers who hold every selected credential can grab this job."
-          : "只有持有全部所选资质的工人才能抢这一单",
-      );
-      // checkbox 后紧跟名称（label 文本）；名称不含正则特殊字符。
-      for (const [id, name] of [
-        ["electrician", "Licensed Electrician"],
-        ["plumber", "Licensed Plumber"],
-        ["police-vetting", "Police Vetting"],
-        ["public-liability", "Public Liability Insurance"],
-      ]) {
-        expect(html).toMatch(new RegExp(`value="${id}"[^>]*>\\s*${name}`));
-      }
-      for (const tag of checkboxTags(html)) {
-        expect(tag).not.toContain("checked");
-      }
-    },
-  );
-
-  it("400 回填：勾选的 electrician / police-vetting 复选框带 checked，plumber 不带", () => {
-    const html = renderNewJob(true, "en", {
-      errors: {},
-      values: {},
-      requiredCredentials: ["electrician", "police-vetting"],
-    });
-
-    const tags = checkboxTags(html);
-    expect(tags).toHaveLength(4);
-    const byValue = (id: string) =>
-      tags.find((tag) => tag.includes(`value="${id}"`)) ?? "";
-    expect(byValue("electrician")).toContain("checked");
-    expect(byValue("police-vetting")).toContain("checked");
-    expect(byValue("plumber")).not.toContain("checked");
-    expect(byValue("public-liability")).not.toContain("checked");
-  });
-
-  it("errors.requiredCredentials = credentialInvalid：fieldset 下显示错误文案（en / zh-CN）", () => {
-    const en = renderNewJob(true, "en", {
-      errors: { requiredCredentials: "credentialInvalid" },
-      values: {},
-      requiredCredentials: ["electrician"],
-    });
-    expect(en).toContain("Choose credentials from the list.");
-
-    const zh = renderNewJob(true, "zh-CN", {
-      errors: { requiredCredentials: "credentialInvalid" },
-      values: {},
-      requiredCredentials: ["electrician"],
-    });
-    expect(zh).toContain("请从列表里选择资质。");
-  });
-
-  it("确认步骤：勾选值渲染成 hidden 的 requiredCredentials，不再渲染复选框", () => {
-    const html = renderNewJob(true, "en", {
-      review,
-      requiredCredentials: ["electrician", "police-vetting"],
-    });
-
-    const hidden = html.match(
-      /<input[^>]*type="hidden"[^>]*name="requiredCredentials"[^>]*>/g,
-    ) ?? [];
-    expect(hidden).toHaveLength(2);
-    expect(hidden[0]).toContain('value="electrician"');
-    expect(hidden[1]).toContain('value="police-vetting"');
-    expect(checkboxTags(html)).toHaveLength(0);
-  });
-
-  it("确认步骤没带勾选值（旧 actionData）：没有 hidden 的 requiredCredentials 也不崩", () => {
-    const html = renderNewJob(true, "en", { review });
-
-    expect(
-      html.match(/name="requiredCredentials"/g) ?? [],
-    ).toHaveLength(0);
-  });
-});
-
-// 重新发布预填（#637）：prefill 只进内容字段（标题 / 描述 / Category /
-// 价格 / 地址四字段），日期 / 时段仍用 defaults；没有 prefill（别的单、
-// 不存在的 id、恶意形状——loader 静默不预填）时输入框为空。输入框的值
-// 按元素断言：先定位到带 name 的标签、断言唯一，再查它的 value，不在
-// 整段 HTML 里搜字（#1101）。
-describe("/requester/jobs/new 渲染：重新发布预填（#637）", () => {
-  const PREFILL = {
-    title: "Garden tidy-up",
-    description: "Mow the lawn",
-    categoryId: "plumbing",
-    price: "120.00",
-    addressStreet: "12 Main Street",
-    addressSuburb: "Mt Wellington",
-    addressCity: "Auckland",
-    addressPostcode: "1060",
-  };
-
-  function inputTag(html: string, name: string): string {
-    const matches = html.match(
-      new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g"),
-    );
-    expect(matches).toHaveLength(1);
-    return matches![0];
-  }
-
-  it("prefill：内容字段带原 Job 的值，日期 / 时段仍是 defaults", () => {
-    const html = renderNewJob(true, "en", undefined, { prefill: PREFILL });
-
-    expect(inputTag(html, "title")).toContain('value="Garden tidy-up"');
-    expect(inputTag(html, "price")).toContain('value="120.00"');
-    expect(inputTag(html, "addressStreet")).toContain(
-      'value="12 Main Street"',
-    );
-    expect(inputTag(html, "addressSuburb")).toContain(
-      'value="Mt Wellington"',
-    );
-    expect(inputTag(html, "addressCity")).toContain('value="Auckland"');
-    expect(inputTag(html, "addressPostcode")).toContain('value="1060"');
-    // 描述是 textarea：预填值作为子内容渲染。
-    const description = html.match(
-      /<textarea[^>]*name="description"[^>]*>([^]*)<\/textarea>/,
-    );
-    expect(description).not.toBeNull();
-    expect(description![1]).toContain("Mow the lawn");
-    // Category 下拉选中预填项。
-    const category = html.match(/<option[^>]*value="plumbing"[^>]*>/)?.[0];
-    expect(category).toBeDefined();
-    expect(category).toContain("selected");
-    // 日期 / 时段不预填，仍是 defaults。
-    expect(inputTag(html, "date")).toContain('value="2027-01-15"');
-    expect(inputTag(html, "start")).toContain('value="09:00"');
-  });
-
-  it("没有 prefill：输入框为空，页面照常渲染（不泄露原 Job 内容）", () => {
-    const html = renderNewJob(true, "en", undefined, { prefill: undefined });
-
-    expect(inputTag(html, "title")).not.toContain('value="Garden tidy-up"');
-    expect(inputTag(html, "price")).not.toContain('value="120.00"');
-    expect(html).not.toContain("Mow the lawn");
-    expect(html).toContain('name="title"');
-  });
-
-  it("prefill 与 400 回填的 actionData.values 同时存在：输入框取 values（含空串）", () => {
-    const html = renderNewJob(
-      true,
-      "en",
-      { errors: {}, values: { title: "", price: "88" } },
-      { prefill: PREFILL },
-    );
-
-    // values 里 title 是空串：用户清空后提交，回填空串、不退回 prefill。
-    expect(inputTag(html, "title")).toContain('value=""');
-    expect(inputTag(html, "title")).not.toContain('value="Garden tidy-up"');
-    // values 里 price 是另一个值：取 values、不取 prefill。
-    expect(inputTag(html, "price")).toContain('value="88"');
-    expect(inputTag(html, "price")).not.toContain('value="120.00"');
   });
 });

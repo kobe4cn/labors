@@ -35,6 +35,14 @@
 //   缺任何一个都拒绝启动，没有只给开发的退路（dev 不再把验证码打印到
 //   日志）。AWS_SMS_ORIGINATION_IDENTITY 可选，不在这里查。报错里的
 //   「缺：<变量名>。」这一段 scripts/smoke-prod.ts 按它匹配，不要改格式。
+// - 地址补全的上游地址 ADDRESSFINDER_API_BASE（#1358、#1360，#1302 的 E2）：
+//   可选，规则和 STRIPE_API_BASE 完全一样（同一个工厂出）——带密钥的请求
+//   不能发到没校验过的地址。
+// - 地址补全的 2 个凭据（#1360，#1302 的 D3，ADR 0016）：
+//   ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET 开发和生产都必须配，缺任何
+//   一个都拒绝启动——没有「全不配就关闭补全」的退路（它取代了 ADR 0011
+//   对「生产环境缺配置就失败」的例外），发布页的补全恒开启。
+//   PAYMENT_GATEWAY=fake 时照样查：支付替身和地址补全无关。
 //
 // 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥。
 
@@ -42,8 +50,10 @@
 // 文件被 vite.config.ts 引用，Vite 8 对配置文件里不带扩展名的相对导入会打
 // 兼容性警告（#1352）。不要改成从 bank-account-crypto.server 引用——它一路
 // import 仓库里不带扩展名的模块（env、ids……），警告会回来。同理不能 import
-// app/sms/*：那会把 AWS SDK 拉进 vite 配置。短信的变量名单定义在这里，由
-// app/sms/sms-sender.server.ts import（方向只能是这样）。
+// app/sms/*：那会把 AWS SDK 拉进 vite 配置。同理不能 import
+// app/address/*。短信、地址补全的变量名单定义在这里，由
+// app/sms/sms-sender.server.ts、app/address/address-lookup.server.ts import
+//（方向只能是这样）。
 import { apiBaseUrlRequirement, parseApiBaseUrl } from "./api-base-url.ts";
 import { bankAccountKeysProblem } from "../worker/bank-account-encryption-keys.ts";
 
@@ -98,6 +108,27 @@ function smsRequiredRule(variable: string, scope: Scope): Rule {
 }
 
 /**
+ * 地址补全（AddressFinder）的 2 个凭据变量（#1360）。开发和生产同一条
+ * 规则，运行时组装（app/address/address-lookup.server.ts 的
+ * getServerAddressLookup）从这里 import 名单：启动判定和组装报的是同一组
+ * 变量。
+ */
+export const ADDRESS_LOOKUP_ENV_VARS = [
+  "ADDRESSFINDER_KEY",
+  "ADDRESSFINDER_SECRET",
+] as const;
+
+/** 地址补全凭据的规则：没配就拒绝（入参已过 configured()，空串、只有空白都是 undefined）。 */
+function addressRequiredRule(variable: string, scope: Scope): Rule {
+  return {
+    scope,
+    variable,
+    violated: (value) => value === undefined,
+    message: `地址补全配置缺：${variable}。开发和生产都必须配 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET`,
+  };
+}
+
+/**
  * Stripe 的 3 个必填变量（#1452，#1302 的 D3、E4）。dev 和生产走同一个
  * Stripe 适配器，缺任何一个都拒绝启动。
  */
@@ -138,23 +169,26 @@ function hasPrefix(prefix: string) {
     value !== undefined && value.startsWith(prefix);
 }
 
-// #1451：地址变量 STRIPE_API_BASE。开发和生产都查，所以规则表里两种环境各
-// 一条（Rule.scope 只认一种环境），共用这一份判定和文案。入参已经过
+// #1451、#1360：外部服务的上游地址变量（STRIPE_API_BASE、
+// ADDRESSFINDER_API_BASE）。开发和生产都查，所以规则表里两种环境各一条
+//（Rule.scope 只认一种环境），共用这一份判定和文案。入参已经过
 // configured()：空串、只有空白是 undefined（放行），所以 parseApiBaseUrl
 // 只会在「配了但不合规」时抛错。
-const STRIPE_API_BASE_RULE: Pick<Rule, "variable" | "violated" | "message"> = {
-  variable: "STRIPE_API_BASE",
-  violated: (value) => {
-    if (value === undefined) return false;
-    try {
-      parseApiBaseUrl("STRIPE_API_BASE", value);
-      return false;
-    } catch {
-      return true;
-    }
-  },
-  message: apiBaseUrlRequirement("STRIPE_API_BASE"),
-};
+function apiBaseUrlRule(variable: string): Pick<Rule, "variable" | "violated" | "message"> {
+  return {
+    variable,
+    violated: (value) => {
+      if (value === undefined) return false;
+      try {
+        parseApiBaseUrl(variable, value);
+        return false;
+      } catch {
+        return true;
+      }
+    },
+    message: apiBaseUrlRequirement(variable),
+  };
+}
 
 const RULES: readonly Rule[] = [
   {
@@ -189,8 +223,8 @@ const RULES: readonly Rule[] = [
       "非生产环境不允许 STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：" +
       "开发环境只能用 Stripe 测试 key（pk_test_ 前缀），正式 key 只能用在生产环境。",
   },
-  { scope: "production", ...STRIPE_API_BASE_RULE },
-  { scope: "development", ...STRIPE_API_BASE_RULE },
+  { scope: "production", ...apiBaseUrlRule("STRIPE_API_BASE") },
+  { scope: "development", ...apiBaseUrlRule("STRIPE_API_BASE") },
   ...STRIPE_REQUIRED_ENV_VARS.flatMap((variable) => [
     stripeRequiredRule(variable, "production"),
     stripeRequiredRule(variable, "development"),
@@ -198,6 +232,12 @@ const RULES: readonly Rule[] = [
   ...SMS_REQUIRED_ENV_VARS.flatMap((variable) => [
     smsRequiredRule(variable, "production"),
     smsRequiredRule(variable, "development"),
+  ]),
+  { scope: "production", ...apiBaseUrlRule("ADDRESSFINDER_API_BASE") },
+  { scope: "development", ...apiBaseUrlRule("ADDRESSFINDER_API_BASE") },
+  ...ADDRESS_LOOKUP_ENV_VARS.flatMap((variable) => [
+    addressRequiredRule(variable, "production"),
+    addressRequiredRule(variable, "development"),
   ]),
 ];
 
