@@ -680,11 +680,14 @@ export default function OperatorPayoutBatchPage() {
           </span>
           {line.branchUnregistered ? (
             <div className="mt-1.5">
+              {/* 文案比账号列宽，在格内折成多行：图标不参与收缩（否则 flex
+                  先按不折行的宽度分配，会把它压成几像素宽的细条），并对齐
+                  第一行文字，而不是浮在整段的垂直中点。 */}
               <span
                 data-testid="branch-unregistered-badge"
-                className="bg-warning-soft text-warning inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[13px] font-semibold"
+                className="bg-warning-soft text-warning inline-flex items-start gap-1.5 rounded-full px-2.5 py-1 text-[13px] font-semibold"
               >
-                <AlertTriangle size={14} />
+                <AlertTriangle size={14} className="mt-0.5 shrink-0" />
                 {t(lang, "operator.payoutBatch.line.branchUnregistered")}
               </span>
             </div>

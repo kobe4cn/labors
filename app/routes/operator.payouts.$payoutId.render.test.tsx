@@ -384,8 +384,11 @@ describe("批次明细页：历史账号的标记（#1605）", () => {
     expect(badge.text).toBe(
       "Bank / branch number not in the register — verify before paying",
     );
-    // 警示图标在前、文案在后；语义 warning 色（浅底、深字）。
-    expect(badge.inner).toMatch(/^<svg\b/);
+    // 警示图标在前（保持 14×14：文案在窄列里折行时 flex 不能把它压扁）、
+    // 文案在后；语义 warning 色（浅底、深字）。
+    expect(badge.inner).toMatch(
+      /^<svg\b[^>]*\bwidth="14"[^>]*\bheight="14"[^>]*\bclass="[^"]*\bshrink-0\b/,
+    );
     expect(badge.attrs).toContain("bg-warning-soft");
     expect(badge.attrs).toContain("text-warning");
   });
