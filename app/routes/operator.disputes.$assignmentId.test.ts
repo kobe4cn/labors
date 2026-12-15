@@ -25,7 +25,7 @@ import {
   InMemoryTranslationCache,
   RecordingTranslator,
 } from "../core/fakes/translation";
-import type { Assignment, LocalizedText, Translator } from "../core/ports";
+import type { Assignment, GeoFix, LocalizedText, Translator } from "../core/ports";
 import type { TranslateContent } from "../core/translation";
 import {
   controlChars,
@@ -194,8 +194,13 @@ function en(text: string): LocalizedText {
   return { text, lang: "en" };
 }
 
-/** 造一条 disputed、带完工证据与两次打回的 Assignment，返回它的 id。 */
-async function seedDisputedAssignment(): Promise<string> {
+/**
+ * 造一条 disputed、带完工证据与两次打回的 Assignment，返回它的 id。
+ * locations 给 Check-in / 完工定位（#1523），不传即两边都没有定位。
+ */
+async function seedDisputedAssignment(
+  locations: { checkIn?: GeoFix; evidence?: GeoFix } = {},
+): Promise<string> {
   const repo = state.repo!;
   await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
   await repo.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
@@ -217,10 +222,12 @@ async function seedDisputedAssignment(): Promise<string> {
       ...grabbed!,
       status: "disputed",
       disputedAt: new Date("2026-12-13T23:00:00Z"),
+      ...(locations.checkIn === undefined ? {} : { checkInLocation: locations.checkIn }),
       evidence: {
         photoRefs: ["redone-1", "redone-2"],
         note: en("Redone as requested."),
         submittedAt: new Date("2026-12-13T22:45:00Z"),
+        ...(locations.evidence === undefined ? {} : { location: locations.evidence }),
       },
       rejections: [
         {
@@ -530,6 +537,158 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
     );
 
     expect(data.title).toBe("Steam-clean lounge carpet");
+  });
+});
+
+// #1523（#40 决定 2）：证据页下发 Check-in 与完工定位的经纬度，地图
+// 链接在 loader 里拼好（mapPointUrl）。期望的链接在这里手写（不调
+// mapPointUrl 算期望值），锁住链接格式：6 位小数。定位是隐私数据，
+// 只在这个 loader 下发。
+describe("/operator/disputes/:assignmentId loader：定位与地图链接（#1523）", () => {
+  const CHECK_IN: GeoFix = {
+    lat: -36.8485,
+    lng: 174.7633,
+    accuracyM: 10,
+    capturedAt: new Date("2026-12-13T20:05:00Z"),
+  };
+  const COMPLETION: GeoFix = {
+    lat: -36.8501,
+    lng: 174.7644,
+    accuracyM: 25,
+    capturedAt: new Date("2026-12-13T22:40:00Z"),
+  };
+  const MAPS = "https://www.google.com/maps/search/?api=1&query=";
+
+  it("Check-in 与完工都有定位：下发经纬度（4 位小数）与各自的地图链接（6 位小数）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment({
+      checkIn: CHECK_IN,
+      evidence: COMPLETION,
+    });
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.location).toEqual({
+      checkIn: {
+        lat: -36.8485,
+        lng: 174.7633,
+        mapUrl: `${MAPS}-36.848500,174.763300`,
+      },
+      completion: {
+        lat: -36.8501,
+        lng: 174.7644,
+        mapUrl: `${MAPS}-36.850100,174.764400`,
+      },
+    });
+    // 只下发经纬度：没有精度与采集时间（页面不展示，也不外泄）。
+    expect(Object.keys(data.location.checkIn!).sort()).toEqual([
+      "lat",
+      "lng",
+      "mapUrl",
+    ]);
+    expect(JSON.stringify(data)).not.toContain("accuracyM");
+    expect(JSON.stringify(data)).not.toContain("capturedAt");
+  });
+
+  it("都没有定位：两行都是 null（页面显示「未提供定位」）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.location).toEqual({ checkIn: null, completion: null });
+  });
+
+  it("只有 Check-in 定位：完工那一行为 null", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment({ checkIn: CHECK_IN });
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.location).toEqual({
+      checkIn: {
+        lat: -36.8485,
+        lng: 174.7633,
+        mapUrl: `${MAPS}-36.848500,174.763300`,
+      },
+      completion: null,
+    });
+  });
+
+  it("finance Operator：同样下发定位与链接（坐标对两档 Operator 都可见，ADR 0006）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment({
+      checkIn: CHECK_IN,
+      evidence: COMPLETION,
+    });
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.isFinance).toBe(true);
+    expect(data.location).toEqual({
+      checkIn: {
+        lat: -36.8485,
+        lng: 174.7633,
+        mapUrl: `${MAPS}-36.848500,174.763300`,
+      },
+      completion: {
+        lat: -36.8501,
+        lng: 174.7644,
+        mapUrl: `${MAPS}-36.850100,174.764400`,
+      },
+    });
+  });
+
+  // 坐标越界落库前就被拒（normalizeGeoFix），这里锁住兜底：拼不出链接
+  // 时 mapUrl 是 null，页面只显示坐标、不渲染链接，不 500。
+  it("坐标越界（脏数据）：坐标照常下发，但不拼地图链接（mapUrl 为 null）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment({
+      checkIn: { ...CHECK_IN, lat: 999 },
+      evidence: { ...COMPLETION, lng: 181 },
+    });
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.location).toEqual({
+      checkIn: { lat: 999, lng: 174.7633, mapUrl: null },
+      completion: { lat: -36.8501, lng: 181, mapUrl: null },
+    });
   });
 });
 

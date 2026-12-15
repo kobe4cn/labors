@@ -10,6 +10,8 @@ import RequesterLayout from "./requester";
 import RequesterJobDetailPage from "./requester.jobs.$jobId";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
+import type { WarrantyClaimStatus } from "../core/warranty-claim";
+import { linkHrefsByName } from "../test/markup";
 
 // 与 requester.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化）。
 // acceptance 是 #239 的验收数据（GeoFix 已串行化；这里不带定位，
@@ -55,6 +57,9 @@ const DETAIL_BASE = {
   // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
   // false），按钮在价格卡里。
   canPay: false,
+  // #1529 loader 新增：页头「聊天」链接的地址（有未放弃的 Assignment
+  // 才有值；没有、或只有已放弃的 Assignment 是 null，不渲染链接）。
+  chatHref: null as string | null,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
   // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
@@ -86,6 +91,22 @@ const DETAIL_BASE = {
   publishServiceFeeCents: 900,
   // #824 loader 新增：裁决状态（没有可显示的裁决信息时 null）。
   dispute: null as DisputeView | null,
+  // #1542 loader 新增：质保区块（不是已验收的单、或 Category 没有质保期
+  // 时 null，整块不显示）。
+  warranty: null as WarrantyView | null,
+};
+
+/** #1542 loader 下发的质保区块：endsOnText 是已格式化的到期日；canRaise
+ * = 在质保期内且没有未结束的 Claim；claim 是当前那张未结束的 Claim。 */
+type WarrantyView = {
+  endsOnText: string;
+  canRaise: boolean;
+  claim: null | {
+    descriptionText: string;
+    translatedDescriptionText?: string;
+    raisedAtText: string;
+    status: WarrantyClaimStatus;
+  };
 };
 
 /** #824 loader 下发的裁决状态（app/requester/dispute-status.ts 的视图；
@@ -155,7 +176,14 @@ type DetailActionData =
   | { variationRejected: "cumulativeCapExceeded"; intent: "approveVariation" }
   | { fieldErrors: { price: string }; priceValue: string }
   | { fieldErrors: { score: string } }
-  | { fieldErrors: { reason?: string; photo?: string } };
+  | { fieldErrors: { reason?: string; photo?: string } }
+  // #1542 发起 Warranty Claim：409 带冲突原因，400 只有说明字段的错误码。
+  | {
+      conflict: true;
+      intent: "raiseWarrantyClaim";
+      reason: "notAccepted" | "periodEnded" | "alreadyOpen";
+    }
+  | { fieldErrors: { description: string } };
 
 function renderDetail(
   loaderData: DetailData,
@@ -431,6 +459,64 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(cards[windowIndex]).toContain("时间窗口");
     expect(windowIndex).toBeLessThan(cards.indexOf(descriptionCard!));
   });
+});
+
+// #1529 聊天入口 2/3：页头操作区的「聊天」链接，排在「返回我的工单」
+// 前面（写法同 Worker 的 Assignment 详情页，#1528）。地址由 loader 下发
+// （chatHref）：有未放弃的 Assignment 才有值，没有就是 null、不渲染。
+describe("/requester/jobs/:jobId 渲染：聊天入口（#1529）", () => {
+  const BACK_LABEL = {
+    en: "Back to my jobs",
+    "zh-CN": "返回我的工单",
+  } as const;
+
+  // 按链接的可访问名找（vitest 没有 DOM，用 linkHrefsByName 代替
+  // getByRole("link", { name })）：必须恰好一个，地址就是 loader 下发的
+  // chatHref——组件改去读 useParams 拼地址就会变红。
+  it.each([
+    ["en", "Chat"],
+    ["zh-CN", "聊天"],
+  ] as const)(
+    "%s：chatHref 有值时渲染「聊天」链接，指向 loader 下发的地址",
+    (lang, label) => {
+      const html = renderDetail(
+        {
+          ...DETAIL,
+          status: "grabbed",
+          canEdit: false,
+          chatHref: "/assignments/a-1/chat",
+        },
+        lang,
+      );
+
+      expect(linkHrefsByName(html, label)).toEqual([
+        "/assignments/a-1/chat",
+      ]);
+      // 原有的返回链接不受影响：还是指向我的工单列表。
+      expect(linkHrefsByName(html, BACK_LABEL[lang])).toEqual([
+        "/requester/jobs",
+      ]);
+    },
+  );
+
+  // 没有 Assignment、或只有已放弃 Assignment 的单：loader 给 null。
+  it.each([
+    ["en", "Chat"],
+    ["zh-CN", "聊天"],
+  ] as const)(
+    "%s：chatHref 为 null（没有未放弃的 Assignment）时不渲染「聊天」链接",
+    (lang, label) => {
+      const html = renderDetail(DETAIL, lang);
+
+      // 否定断言之前先确认详情页主内容渲染出来了：标题 h1 存在且唯一、
+      // 就是本页的标题。不用 textsOf——h1 里有 span 和 StatusBadge 子元素，
+      // 它只认不带子元素的元素，会匹配不到、断言空过。
+      const headings = html.match(/<h1\b[\s\S]*?<\/h1>/g);
+      expect(headings).toHaveLength(1);
+      expect(headings![0]).toContain("Garden tidy-up");
+      expect(linkHrefsByName(html, label)).toEqual([]);
+    },
+  );
 });
 
 // #695 决定 Q1=A（#1411）：待付款、支付失败的单还没记账，价格卡的两行
@@ -2237,5 +2323,241 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     expect(textsOf(html, "a")).toContain("重新发布");
     // 英文文案不出现（字典按语言取，不串）。
     expect(html).not.toContain("Re-publish this job");
+  });
+});
+
+/** 质保卡（#1542）：标题是质保标题的那张 Card；调用方先断言恰好一张
+ *  （否定断言之前先确认目标存在且唯一，#1101）。 */
+function warrantyCards(html: string, title: string): string[] {
+  return cardContents(html).filter((card) =>
+    textsOf(card, "h2").includes(title),
+  );
+}
+
+/** 发起 Claim 的表单在页面上（唯一的 intent=raiseWarrantyClaim 隐藏域）。 */
+function hasClaimForm(html: string): boolean {
+  return html.includes('value="raiseWarrantyClaim"');
+}
+
+const WARRANTY_ENDS_ON = "9 Feb 2027";
+const WARRANTY_IN_PERIOD: WarrantyView = {
+  endsOnText: WARRANTY_ENDS_ON,
+  canRaise: true,
+  claim: null,
+};
+const RAISED_AT = "10 Jan 2027, 8:00 am";
+const CLAIM_TEXT = "Tap in the kitchen is still dripping";
+const RAISED_CLAIM: WarrantyView = {
+  endsOnText: WARRANTY_ENDS_ON,
+  canRaise: false,
+  claim: { descriptionText: CLAIM_TEXT, raisedAtText: RAISED_AT, status: "open" },
+};
+
+describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
+  it("已验收、在质保期内、没有未结束的 Claim：恰好一张质保卡，显示到期日和发起表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: WARRANTY_IN_PERIOD,
+    });
+
+    expect(textsOf(html, "h2").filter((h) => h === "Warranty")).toHaveLength(1);
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    expect(card).toContain("Warranty ends on ");
+    expect(textsOf(card, "span")).toContain(WARRANTY_ENDS_ON);
+    // 发起表单：说明字段（单行、服务端上限 500）与提交按钮。
+    expect(hasClaimForm(html)).toBe(true);
+    expect(textsOf(card, "label")).toContain("What needs fixing");
+    expect(card).toContain('name="description"');
+    expect(card).toContain('maxLength="500"');
+    expect(textsOf(card, "button")).toContain("Request a Warranty Claim");
+    // 还没有 Claim：不显示状态和发起时间。
+    expect(textsOf(card, "span")).not.toContain("Status");
+  });
+
+  it("有未结束的 Claim：显示状态「Waiting for Worker response」、发起时间和说明，发起表单消失", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: RAISED_CLAIM,
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    expect(textsOf(card, "span")).toContain("Status");
+    expect(textsOf(card, "span")).toContain("Waiting for Worker response");
+    expect(textsOf(card, "p")).toContain(`Requested on ${RAISED_AT}`);
+    expect(textsOf(card, "h3")).toContain("Your Warranty Claim");
+    expect(card).toContain(CLAIM_TEXT);
+    // 表单消失：页面唯一的 intent 隐藏域也不在了。
+    expect(hasClaimForm(html)).toBe(false);
+    expect(textsOf(card, "button")).not.toContain("Request a Warranty Claim");
+  });
+
+  it("Claim 另外两种未结束状态的显示名", () => {
+    const expected: Record<"accepted" | "repairSubmitted", string> = {
+      accepted: "Worker accepted the repair",
+      repairSubmitted: "Repair submitted, waiting for your review",
+    };
+    for (const [status, text] of Object.entries(expected)) {
+      const html = renderDetail({
+        ...DETAIL,
+        warranty: {
+          ...RAISED_CLAIM,
+          claim: { ...RAISED_CLAIM.claim!, status: status as WarrantyClaimStatus },
+        },
+      });
+      const cards = warrantyCards(html, "Warranty");
+      expect(cards).toHaveLength(1);
+      expect(textsOf(cards[0], "span")).toContain(text);
+      expect(hasClaimForm(html)).toBe(false);
+    }
+  });
+
+  it("有译文时 Claim 的说明显示译文", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        warranty: {
+          ...RAISED_CLAIM,
+          claim: { ...RAISED_CLAIM.claim!, translatedDescriptionText: "厨房水龙头还在滴水" },
+        },
+      },
+      "zh-CN",
+    );
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toContain("厨房水龙头还在滴水");
+  });
+
+  it("质保期外：仍显示质保卡和到期日，换成「已结束」提示，没有表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: { ...WARRANTY_IN_PERIOD, canRaise: false },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(textsOf(cards[0], "span")).toContain(WARRANTY_ENDS_ON);
+    expect(textsOf(cards[0], "p")).toContain("The warranty period has ended.");
+    expect(hasClaimForm(html)).toBe(false);
+  });
+
+  it("不是已验收的单（warranty 为 null）：没有质保卡", () => {
+    const html = renderDetail(DETAIL);
+
+    expect(textsOf(html, "h2")).not.toContain("Warranty");
+    expect(hasClaimForm(html)).toBe(false);
+  });
+
+  it("说明字段的错误码换成文案显示在表单里", () => {
+    const expected: Record<string, string> = {
+      required: "Describe what needs fixing.",
+      invalidCharacters:
+        "The description can't contain control characters such as tabs or line breaks.",
+      tooLong: "The description must be 500 characters or fewer.",
+    };
+    for (const [code, text] of Object.entries(expected)) {
+      const html = renderDetail(
+        { ...DETAIL, status: "accepted" as BadgeStatus, warranty: WARRANTY_IN_PERIOD },
+        "en",
+        { fieldErrors: { description: code } },
+      );
+      // 撇号在 HTML 里被转义，还原后比对（同 alertTexts）。
+      expect(
+        textsOf(html, "p").map((p) => p.replaceAll("&#x27;", "'")),
+      ).toContain(text);
+      // 出错时表单还在，可以改了重提。
+      expect(hasClaimForm(html)).toBe(true);
+    }
+  });
+
+  it("409 的三种冲突各有文案，表单按 loader 的数据走（这里已不给）", () => {
+    const expected: Record<string, string> = {
+      notAccepted:
+        "This job can't have a Warranty Claim yet because it hasn't been accepted. Refresh to see the latest status.",
+      periodEnded:
+        "The warranty period for this job has ended, so a Warranty Claim can't be requested.",
+      alreadyOpen: "This job already has a Warranty Claim. Refresh to see its status.",
+    };
+    for (const [reason, text] of Object.entries(expected)) {
+      const html = renderDetail(
+        { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },
+        "en",
+        {
+          conflict: true,
+          intent: "raiseWarrantyClaim",
+          reason: reason as "notAccepted" | "periodEnded" | "alreadyOpen",
+        },
+      );
+      expect(alertTexts(html)).toContain(text);
+      expect(hasClaimForm(html)).toBe(false);
+    }
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
+  it("在质保期内：标题「质保」恰好一个，显示到期日和中文的发起表单", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: WARRANTY_IN_PERIOD },
+      "zh-CN",
+    );
+
+    expect(textsOf(html, "h2").filter((h) => h === "质保")).toHaveLength(1);
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    expect(card).toContain("质保到期日：");
+    expect(textsOf(card, "span")).toContain(WARRANTY_ENDS_ON);
+    expect(textsOf(card, "label")).toContain("需要返修的问题");
+    expect(textsOf(card, "button")).toContain("发起返修申请");
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(html).not.toContain("Request a Warranty Claim");
+    expect(textsOf(html, "h2")).not.toContain("Warranty");
+  });
+
+  it("有未结束的 Claim：状态「等待工人回应」、发起时间和说明，发起表单消失", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    expect(textsOf(card, "span")).toContain("状态");
+    expect(textsOf(card, "span")).toContain("等待工人回应");
+    expect(textsOf(card, "p")).toContain(`发起时间：${RAISED_AT}`);
+    expect(textsOf(card, "h3")).toContain("你发起的返修申请");
+    expect(card).toContain(CLAIM_TEXT);
+    expect(hasClaimForm(html)).toBe(false);
+    expect(html).not.toContain("Waiting for Worker response");
+  });
+
+  it("质保期外：「质保期已结束」，没有表单", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: { ...WARRANTY_IN_PERIOD, canRaise: false },
+      },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    expect(textsOf(cards[0], "p")).toContain("质保期已结束。");
+    expect(hasClaimForm(html)).toBe(false);
+  });
+
+  it("未验收的单（warranty 为 null）：没有质保卡、没有表单", () => {
+    const html = renderDetail(DETAIL, "zh-CN");
+
+    expect(textsOf(html, "h2")).not.toContain("质保");
+    expect(hasClaimForm(html)).toBe(false);
   });
 });

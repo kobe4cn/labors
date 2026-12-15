@@ -8,8 +8,9 @@
 // 正文按阅读者语言带译文（#806 的 TranslatedText；同语言、没配翻译服务、
 // 翻译失败都只显示原文）、只经 React 默认转义渲染（JSX 文本节点）；
 // 不做轮询定时器（多实例约束），刷新页面才看到新消息。
-// 入口：Worker 的 Assignment 详情页（#1528）；Requester Job 详情页的入口
-// 见 #1529。页面顶部的返回详情链接由 loader 按角色下发地址（backHref）：
+// 入口：Worker 的 Assignment 详情页（#1528）、Requester Job 详情页（#1529，
+// 有未放弃的 Assignment 才显示）。页面顶部的返回详情链接由 loader 按角色
+// 下发地址（backHref）：
 // Worker 回 Assignment 详情，Requester（含组织单的 Member）回 Job 详情，
 // Operator 为 null、不渲染（Operator 外壳自带侧栏）。
 import {
@@ -320,6 +321,7 @@ export default function AssignmentChatPage() {
         userMenuLabel={t(lang, "common.ui.userMenu")}
         navLabel={t(lang, "requester.shell.navLabel")}
         mobileNavLabel={t(lang, "requester.shell.mobileNavLabel")}
+        signOutLabel={t(lang, "common.ui.signOut")}
       >
         {content}
       </RequesterShell>

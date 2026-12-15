@@ -17,7 +17,12 @@ import {
   type DisputeStore,
   InMemoryDisputeStore,
 } from "../core/dispute";
-import type { WarrantyClaimStore } from "../core/warranty-claim";
+import {
+  createWarrantyClaims,
+  InMemoryWarrantyClaimStore,
+  type WarrantyClaimStore,
+  type WarrantyClaims,
+} from "../core/warranty-claim";
 import { normalizeDeliveryFields } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
@@ -65,6 +70,12 @@ export const workerRouteState = {
   // Dispute 记录 store（#587）：marketplace 的 rateAssignment 与
   // getServerDisputes 共用同一个（与生产同构），与 repo 同轮重置。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
+  // WarrantyClaim 记录 store（#1542）：getServerWarrantyClaims 与详情页
+  // loader 的 findOpenByAssignment 共用同一个（与生产同构），与 repo 同轮重置。
+  warrantyClaimStore: undefined as InMemoryWarrantyClaimStore | undefined,
+  // WarrantyClaims 单例（#1542）：getServerWarrantyClaims 懒建在这，与 repo
+  // 同轮重置——requester 详情页 action 的 commandsFor 从这里取。
+  warrantyClaims: undefined as WarrantyClaims | undefined,
   // marketplace 的 disputes 依赖桩（#635）：设了就代替 disputeStore 传给
   // createMarketplace（getServerDisputes 不受影响，仍用完整 store）——
   // 只需要固定 lossEventsForWorker 的返回时用，写法照
@@ -107,6 +118,8 @@ export function resetWorkerRouteState(): void {
   workerRouteState.disputes = undefined;
   workerRouteState.organizations = undefined;
   workerRouteState.disputeStore = undefined;
+  workerRouteState.warrantyClaimStore = undefined;
+  workerRouteState.warrantyClaims = undefined;
   workerRouteState.disputesStub = undefined;
   workerRouteState.recoveriesStub = undefined;
   workerRouteState.notifier = new FakeNotifier();
@@ -202,6 +215,23 @@ export async function workerRouteMarketplaceModule() {
         photos: new InMemoryPhotoStore(),
       }));
     },
+    // #1542：requester 详情页 action 的 commandsFor 传 warrantyClaims，loader
+    // 从 getServerWarrantyClaimStore 读未结束的 Claim；与生产同构：单例、
+    // 两个入口共用同一个 store（同 clock、repo）。
+    getServerWarrantyClaims: () => {
+      const repo = (workerRouteState.repo ??= new InMemoryRepository());
+      return (workerRouteState.warrantyClaims ??= createWarrantyClaims({
+        clock: (workerRouteState.clock ??= new FakeClock(new Date())),
+        repo,
+        store: (workerRouteState.warrantyClaimStore ??=
+          new InMemoryWarrantyClaimStore(repo)),
+      }));
+    },
+    getServerWarrantyClaimStore: () =>
+      (workerRouteState.warrantyClaimStore ??=
+        new InMemoryWarrantyClaimStore(
+          workerRouteState.repo ??= new InMemoryRepository(),
+        )),
     // #767 拆 2+3：requester 详情页 action 的 commandsFor 传 organizations
     //（onBehalfOf 实时查成员关系）；与生产同构：单例、与 marketplace
     // 共享 clock 和 repo。

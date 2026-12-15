@@ -261,6 +261,43 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
   "requester.jobDetail.dispute.escalateConflict":
     "这一单已无法在这里交运营终裁，刷新后查看最新状态。",
+  // 质保区块（#1542，#1484 拆 1/2）：已验收的 Job 显示质保到期日；仍在
+  // 质保期内且没有未结束的 Warranty Claim 时给发起表单，否则显示当前
+  // 那张 Claim。Warranty Claim 在 GLOSSARY 没有中文译名，界面按 #1542
+  // 的代拍板写「返修申请」（Rework 词条：返修指 Warranty Claim），不写
+  //「售后」「投诉」；Worker / Job 用术语表的译名。
+  "requester.jobDetail.warranty.title": "质保",
+  "requester.jobDetail.warranty.endsOnPrefix": "质保到期日：",
+  // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
+  "requester.jobDetail.warranty.ended": "质保期已结束。",
+  "requester.jobDetail.warranty.hint":
+    "已完工的部分有问题？写明需要返修的地方，工人会在质保期内免费返修。",
+  "requester.jobDetail.warranty.descriptionLabel": "需要返修的问题",
+  "requester.jobDetail.warranty.submit": "发起返修申请",
+  "requester.jobDetail.warranty.claimDescriptionTitle": "你发起的返修申请",
+  "requester.jobDetail.warranty.statusLabel": "状态",
+  "requester.jobDetail.warranty.raisedAtPrefix": "发起时间：",
+  "requester.jobDetail.warranty.status.open": "等待工人回应",
+  "requester.jobDetail.warranty.status.accepted": "工人已接受返修",
+  "requester.jobDetail.warranty.status.repairSubmitted": "已提交返修，等待你确认",
+  "requester.jobDetail.warranty.status.closed": "返修申请已结束",
+  "requester.jobDetail.warranty.status.refused": "工人拒绝返修",
+  "requester.jobDetail.warranty.status.timedOut": "返修申请超时",
+  "requester.jobDetail.warranty.status.guaranteed": "已由平台兜底赔付",
+  "requester.jobDetail.warranty.status.recoveryEscalated": "Recovery 追偿已升级",
+  "requester.jobDetail.warranty.status.reassigned": "已改派其他工人返修",
+  // 说明的字段错误码（parseStrictText 的三种）：不回显提交的说明。
+  "requester.jobDetail.warranty.error.required": "请写明需要返修的问题。",
+  "requester.jobDetail.warranty.error.invalidCharacters":
+    "说明不能包含制表符、换行等控制字符。",
+  "requester.jobDetail.warranty.error.tooLong": "说明不能超过 500 字。",
+  // 发起撞上状态变化的 409：未验收 / 质保期已过 / 已有未结束的 Claim。
+  "requester.jobDetail.warranty.conflict.notAccepted":
+    "这一单还没有验收，暂时不能发起返修申请，刷新后查看最新状态。",
+  "requester.jobDetail.warranty.conflict.periodEnded":
+    "这一单的质保期已结束，不能再发起返修申请。",
+  "requester.jobDetail.warranty.conflict.alreadyOpen":
+    "这一单已经有一张进行中的返修申请，刷新后查看它的状态。",
   // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
   //「Block」，不用「黑名单」「熟人」）：未标记时两个按钮；已标记时显示
   // 当前状态和「取消」（互斥，后写覆盖，UI 只有一个状态）。不带 Worker

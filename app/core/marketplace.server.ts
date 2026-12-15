@@ -24,7 +24,9 @@
 // dueRules，advanceToNow 会推送新发布的 Job；#1127：离线扣款补存
 // PaymentIntent id 的重放规则注入 dueRules，排在 #1033 待付款超时对账规则
 // 之前（同一轮先补上 intent id，对账规则接着处理）；#1033：待付款超时对账
-// 规则排在 Job 过期规则之前，兜底对齐网关与本地状态。
+// 规则排在 Job 过期规则之前，兜底对齐网关与本地状态；#863：#862 的退款
+// 派发规则注入 dueRules，排在 Job 过期规则之后，同一轮里过期产生的退款
+// 分录当轮原路退回 PaymentIntent。
 // 顶层不建实例：路由模块在 `npm run build` 时会被静态执行（collect
 // exports），顶层组装会在构建期就建出数据库连接等副作用（写法同
 // app/db/repository.server.ts）——store、claims 两个单例都必须懒加载。
@@ -54,6 +56,7 @@ import { newJobPushRule } from "./new-job-push-rule";
 import { createOrganizations, type Organizations } from "./organization";
 import { opsAlert } from "./ops-alert";
 import { recoveryStaleRule } from "./recovery";
+import { refundDispatchRule } from "./refund-dispatch";
 import { SmsNotifier } from "./sms-notifier";
 import {
   createWarrantyClaims,
@@ -148,7 +151,7 @@ let claimStoreSingleton: WarrantyClaimStore | undefined;
  * Repository 共享 getServerPool 的同一个连接池。懒加载——getServerPool
  * 会读 env、建池，不能在模块加载时执行。
  */
-function getServerWarrantyClaimStore(): WarrantyClaimStore {
+export function getServerWarrantyClaimStore(): WarrantyClaimStore {
   if (claimStoreSingleton === undefined) {
     claimStoreSingleton = new PostgresWarrantyClaimStore(getServerPool());
   }
@@ -211,10 +214,11 @@ export function getServerMarketplace(): Marketplace {
     // #355 的 5 个工作日超时规则注入生产（#356）、#758 的另派返修单
     // 5 个工作日超时规则、#333 的 Recovery 90 天滞留规则、#1127 的离线扣款
     // PaymentIntent 重放补存规则、#1033 的待付款超时对账规则、#391 的 Job
-    // 过期规则（#393 接线）、#825 的新 Job 推送规则（#826 接线）：都在
-    // advanceToNow 的 exclusive("advance") 锁里执行，规则内部不能再包
-    // repo.exclusive。store 与 getServerWarrantyClaims 用同一个单例，
-    // repo 与 getServerRepository 共享账本。七条规则里重放补存排在超时
+    // 过期规则（#393 接线）、#862 的退款派发规则（#863 接线）、#825 的新
+    // Job 推送规则（#826 接线）：都在 advanceToNow 的 exclusive("advance")
+    // 锁里执行，规则内部不能再包 repo.exclusive。store 与
+    // getServerWarrantyClaims 用同一个单例，repo 与 getServerRepository
+    // 共享账本。八条规则里重放补存排在超时
     // 对账之前：24 小时内补上 intent id 后，同一轮对账规则可以直接按
     // getPaymentIntent 接着处理；对账规则排在 Job 过期规则之前：Time Window
     // 已开始的超时单这一轮先确认成 open 并记账、再被过期规则转 expired 整单
@@ -222,6 +226,10 @@ export function getServerMarketplace(): Marketplace {
     // 推送规则排末尾、Job 过期规则在它之前：同一轮里到 Time Window 的
     // Job 先 expired，推送规则只认 open，不会推出刚过期的 Job。推送不在
     // 发布请求里同步执行（#649 的决定），只在调度轮里跑。
+    // 退款派发规则（#863）排在 Job 过期规则之后，和 marketplace 共用上面
+    // 取的同一个支付网关实例：过期规则同一轮写出的退款分录当轮就原路
+    // 退回 PaymentIntent（排在它前面的要等下一轮）。规则只照账本分录调
+    // 网关、不改 Job 状态，和推送规则谁先谁后互不影响。
     dueRules: [
       warrantyClaimTimeoutRule({ store: getServerWarrantyClaimStore() }),
       warrantyRepairTimeoutRule({ store: getServerWarrantyClaimStore() }),
@@ -244,6 +252,7 @@ export function getServerMarketplace(): Marketplace {
         settle: () => assembled,
       }),
       jobExpiryRule({ repo: getServerRepository() }),
+      refundDispatchRule({ repo: getServerRepository(), payments }),
       newJobPushRule({
         repo: getServerRepository(),
         notifier,

@@ -13,6 +13,13 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
     "这单工单裁决所需的只读历史：完工凭证、打回、Variation、Dispute 说明与聊天。",
   "operator.disputeEvidence.backToList": "返回 Dispute 列表",
   "operator.disputeEvidence.section.evidence": "完工凭证",
+  // 定位（#1523）：「到场签到」按译名表（Check-in）；「在地图中打开」
+  // 「未提供定位」与 Worker 详情页、照片水印同一文案。
+  "operator.disputeEvidence.section.location": "定位",
+  "operator.disputeEvidence.location.checkIn": "到场签到",
+  "operator.disputeEvidence.location.completion": "完工",
+  "operator.disputeEvidence.location.openInMaps": "在地图中打开",
+  "operator.disputeEvidence.location.none": "未提供定位",
   "operator.disputeEvidence.section.ruling": "裁决状态",
   "operator.disputeEvidence.section.rework": "打回",
   "operator.disputeEvidence.section.variations": "Variation",

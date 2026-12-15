@@ -1,7 +1,7 @@
 // 通知事件的跳转地址与文案键（#654，站内通知 4b）：两个通知页
 // （/requester/notifications、/worker/notifications）共用的纯函数，
-// 不碰数据库——Requester 的 chatMessage 只有 assignmentId，jobId 由
-// 调用方（notifications-page.server）查库后经 jobIdOfAssignment 传入。
+// 不碰数据库——地址只凭事件自带的 id 拼，调用方不需要为它查库
+// （#1530：chatMessage 两个角色都直达聊天页，不再查 jobId）。
 import type { NotificationEvent } from "../core/ports";
 import type { MessageKey } from "../i18n";
 
@@ -10,14 +10,12 @@ export type NotificationRole = "requester" | "worker";
 
 /**
  * 点一条通知后跳到哪（#539 票面的跳转表）：null 表示跳回本通知页
- * （表里是「—」的格子、不在表里的事件如 newJobAvailable，以及
- * Requester 的 chatMessage 查不到 jobId 时）。跳转地址只由服务端
- * 按事件算出，不接受用户传入的地址。
+ * （表里是「—」的格子、不在表里的事件如 newJobAvailable）。跳转地址
+ * 只由服务端按事件算出，不接受用户传入的地址。
  */
 export function notificationHref(
   role: NotificationRole,
   event: NotificationEvent,
-  jobIdOfAssignment?: string,
 ): string | null {
   switch (event.kind) {
     case "jobGrabbed":
@@ -29,13 +27,9 @@ export function notificationHref(
         ? `/worker/assignments/${event.assignmentId}`
         : null;
     case "chatMessage":
-      if (role === "worker") {
-        return `/worker/assignments/${event.assignmentId}`;
-      }
-      // Requester 只拿到 assignmentId，查出的 jobId 缺席时回本页。
-      return jobIdOfAssignment === undefined
-        ? null
-        : `/requester/jobs/${jobIdOfAssignment}`;
+      // 两个角色都直达聊天页（#1530）：聊天页自己按登录人校验是不是
+      // 本单当事人，这里只凭事件里的 assignmentId 拼地址。
+      return `/assignments/${event.assignmentId}/chat`;
     case "newJobAvailable":
       // Worker 的跳转按 #539 的 decided 评论：先回本页。
       return null;

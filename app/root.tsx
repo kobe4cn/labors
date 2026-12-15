@@ -13,6 +13,7 @@ import {
 } from "react-router";
 
 import type { Route } from "./+types/root";
+import { roleHomePath } from "./auth/role-home";
 import { getCurrentUser } from "./auth/session.server";
 import {
   SUPPORTED_LANGS,
@@ -32,13 +33,13 @@ import "./app.css";
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 界面语言来自用户偏好 / lang cookie（#76），不再依赖开发会话。
-  // homePath（issue 155）：错误页「回到首页」指向本角色首页——Requester 有
-  // /requester/jobs，Worker、Operator 还没有首页，和未登录一样回 /。
+  // homePath（issue 155）：错误页「回到首页」按角色指向本角色首页
+  // （roleHomePath），未登录回 /——Worker、Operator 不再经 / 多跳一次。
   // lang 与 homePath 基于同一个 user，只读一次库（#252）。
   // 只返回这两个字段加登录与否的布尔，手机号、id 等用户信息不进 hydration
   // 数据；姓名只在 /account 自己的 loader 里下发给本人（#1030）。
   const user = await getCurrentUser(request);
-  const homePath = user?.role === "requester" ? "/requester/jobs" : "/";
+  const homePath = user === undefined ? "/" : roleHomePath(user.role);
   return {
     lang: await getLang(request, { user }),
     homePath,

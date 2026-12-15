@@ -23,6 +23,7 @@ import {
 import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
+import type { GeoFix } from "../app/core/ports";
 import {
   formatDateTime,
   formatDayKey,
@@ -38,6 +39,7 @@ import {
   approveVariationE2e,
   cancelE2eJob,
   changeE2eJobPrice,
+  acceptAssignment,
   checkIn,
   grab,
   grabAndCheckIn,
@@ -2488,9 +2490,21 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  test("requester-1 打开同一聊天页：看到 worker 的消息并回复，再返回 Job 详情（#105、#1528）", async () => {
+  // 入口（#1529；#1530 聊天入口 3/3 的全程点击）：Requester 不再直接输
+  // 聊天页网址，从 Job 详情页的「Chat」链接点进去（详情页有未放弃的
+  // Assignment 时才出现，#1529），回复后照旧点「Back to details」回详情。
+  // 只回复一条：下一用例靠「worker-1 的未读恰好是 1」断言铃铛角标。
+  test("requester-1 从 Job 详情页点「Chat」进入聊天页：看到 worker 的消息并回复，再返回 Job 详情（#105、#1529、#1530）", async () => {
     const page = requesterPage!;
-    await page.goto(`/assignments/${assignmentId}/chat`);
+    await page.goto(`/requester/jobs/${jobId}`);
+
+    const chatLink = page.getByRole("link", { name: "Chat", exact: true });
+    await expect(chatLink).toHaveAttribute(
+      "href",
+      `/assignments/${assignmentId}/chat`,
+    );
+    await chatLink.click();
+    await expect(page).toHaveURL(`/assignments/${assignmentId}/chat`);
 
     // Requester 外壳下同一份列表：worker 刚发的消息在，靠角色标签区分。
     await expect(page.getByText("Hello from worker")).toBeVisible();
@@ -2513,8 +2527,8 @@ test.describe.serial("主链路", () => {
     await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
 
     // 返回详情（#1528）：Requester 的返回链接指向这张 Job 的详情页，点击后
-    // 回到详情。Requester 详情页上的聊天入口是下一张子票（#1529），这里
-    // 只走返回方向。
+    // 回到详情。进入方向见本用例开头的「Chat」链接（#1529），回到详情后
+    // 链接还在，入口和返回形成闭环。
     const backToDetail = page.getByRole("link", {
       name: "Back to details",
       exact: true,
@@ -2522,6 +2536,9 @@ test.describe.serial("主链路", () => {
     await expect(backToDetail).toHaveAttribute("href", `/requester/jobs/${jobId}`);
     await backToDetail.click();
     await expect(page).toHaveURL(`/requester/jobs/${jobId}`);
+    await expect(
+      page.getByRole("link", { name: "Chat", exact: true }),
+    ).toHaveAttribute("href", `/assignments/${assignmentId}/chat`);
   });
 
   // 站内通知 5a（#836，票面 Browser check）：上一用例 requester 回复后
@@ -2529,8 +2546,10 @@ test.describe.serial("主链路", () => {
   // FakeNotifier 不落库，聊天 action 走服务端 PostgresNotifier，所以这一步
   // 必须排在 requester 回复之后——此前 worker 没有别的通知，未读恰好是 1）。
   // 顶栏铃铛显示未读角标、aria-label 带数；点铃铛进通知页，点这条通知
-  // 标记已读并跳 Assignment 详情；布局 loader 重跑，角标消失。
-  test("worker-1 顶栏铃铛：未读角标，点通知标记已读后角标消失（#836）", async () => {
+  // 标记已读并直达聊天页（#1530：不再跳 Assignment 详情）。聊天页不在
+  // Worker 布局里、没有铃铛，所以断言完 URL 后回 Assignment 详情页，布局
+  // loader 重跑，角标消失。
+  test("worker-1 顶栏铃铛：未读角标，点聊天通知标记已读后直达聊天页、角标消失（#836、#1530）", async () => {
     const page = workerPage!;
     // #1056：直插一条已读的 newJobAvailable（requester-1 那张 Job），
     // Worker 通知页因此有一条带 Job 标题的通知（现有那条 chatMessage
@@ -2614,9 +2633,13 @@ test.describe.serial("主链路", () => {
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await unread.click();
-    await expect(page).toHaveURL(`/worker/assignments/${assignmentId}`);
+    // #1530：聊天通知直达本单聊天页，落到的就是刚才那段对话。
+    await expect(page).toHaveURL(`/assignments/${assignmentId}/chat`);
+    await expect(page.getByText("Hi from requester")).toBeVisible();
 
-    // 布局 loader 随导航重跑：未读清零，角标消失，aria-label 不再带数。
+    // 角标消失要在 Worker 布局里看（聊天页没有铃铛）：回 Assignment 详情
+    // 页，布局 loader 重跑后未读清零，角标消失，aria-label 不再带数。
+    await page.goto(`/worker/assignments/${assignmentId}`);
     const quiet = page.getByRole("link", { name: "Notifications", exact: true });
     await expect(quiet).toBeVisible();
     await expect(quiet.locator("span")).toHaveCount(0);
@@ -3568,13 +3591,19 @@ test.describe.serial("主链路", () => {
       ).toHaveCount(0);
       await expect(mask).toHaveCount(0);
 
-      // 焦点不被浮层逻辑抢走：焦点放在宽屏 ☰ 上再 Tab，焦点进主区域
-      // 第一个可聚焦元素（状态筛选的第一个链接），不是被拉进侧栏导航。
+      // 焦点不被浮层逻辑抢走：焦点放在宽屏 ☰ 上再 Tab，先到同在顶栏右侧的
+      // 「退出登录」（#1526，DOM 顺序在 ☰ 之后），再 Tab 进主区域第一个可聚焦
+      // 元素（状态筛选的第一个链接），全程不被拉进侧栏导航。
       const firstFilterLink = page
         .getByRole("navigation", { name: "Filter by status" })
         .getByRole("link")
         .first();
+      const signOut = page
+        .locator("header")
+        .getByRole("button", { name: "Sign out", exact: true });
       await desktopToggle.focus();
+      await page.keyboard.press("Tab");
+      await expect(signOut).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(firstFilterLink).toBeFocused();
 
@@ -3588,8 +3617,11 @@ test.describe.serial("主链路", () => {
       expect(collapsed!.width).toBeLessThan(100);
       await expect(mask).toHaveCount(0);
 
-      // 折叠后主区域链接仍可聚焦：焦点回 ☰ 再 Tab，仍进主区域。
+      // 折叠后主区域链接仍可聚焦：焦点回 ☰ 再 Tab，经过顶栏「退出登录」后
+      // 仍进主区域。
       await desktopToggle.focus();
+      await page.keyboard.press("Tab");
+      await expect(signOut).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(firstFilterLink).toBeFocused();
 
@@ -5229,6 +5261,122 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(page.getByText("1 Smoke Test Lane")).toHaveCount(0);
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
+  });
+
+  // 质保区块（#1542，#1484 拆 1/2，票面 Browser check）：Requester 打开
+  // 已验收、在质保期内的 Job 详情，质保区块恰好一个，显示到期日和发起
+  // 表单；填说明提交后区块换成这张 Claim，状态「Waiting for Worker
+  // response」，表单消失；zh-CN 有译文。整场跑时用主链路那张单：发起
+  // Claim 只写 warranty_claims 一行，不动 Job / Assignment / 账本，
+  // Worker、Operator 的页面都不读 Claim，后面的用例不受影响（另造一张
+  // 已验收的单会让新 Worker 出现在 Payout 页的「缺银行账户」清单里，
+  // 改坏 #374 的断言）。
+  test("requester-1 在已验收的工单详情发起 Warranty Claim：质保区块换成这张 Claim（#1542）", async () => {
+    const page = requesterPage!;
+    // 单跑（-g 过滤）时前面用例被跳过：没有主链路的单，自己造一张并用
+    // worker-1 推进到已验收（单跑时没有别的用例的金额断言要顾）；落在
+    // /login 才补登录。
+    let claimJobId = jobId;
+    if (claimJobId === "") {
+      claimJobId = (
+        await publishE2eJob("requester-1", "E2E warranty claim job")
+      ).id;
+      const assignment = await grabAndCheckIn("worker-1", claimJobId);
+      await submitEvidence("worker-1", assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+    }
+    const detailUrl = `/requester/jobs/${claimJobId}`;
+    await page.goto(detailUrl);
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, detailUrl);
+    }
+
+    // 未验收的单没有质保区块、没有发起表单：用 requester-1 还开着的
+    // no-warranty 单（#689 造的；单跑时没有这张，跳过这一步）。
+    if (noWarrantyJobId !== "") {
+      await page.goto(`/requester/jobs/${noWarrantyJobId}`);
+      await expect(
+        page.getByRole("heading", { name: "E2E no-warranty job" }),
+      ).toBeVisible();
+      await expect(page.getByLabel("What needs fixing")).toHaveCount(0);
+    }
+
+    // 已验收、在质保期内（general-repair 快照 30 天）、没有未结束的
+    // Claim：二级标题「Warranty」恰好一个，区块里有到期日和发起表单
+    //（说明输入框 + 提交按钮）。Card 的直接子元素是标题，上一级就是
+    // 整张卡（写法同 Ruling status 卡）。
+    await page.goto(detailUrl);
+    const warrantyHeading = page.getByRole("heading", {
+      level: 2,
+      name: "Warranty",
+      exact: true,
+    });
+    await expect(warrantyHeading).toHaveCount(1);
+    const warrantyCard = warrantyHeading.locator("..");
+    // 到期日是 NZ 本地日期（#329）；具体数值由 app/core/warranty.test.ts
+    // 与路由用例覆盖，这里断言格式（en：「14 Jan 2027」）。
+    await expect(
+      warrantyCard.getByText(/^\d{1,2} [A-Z][a-z]{2} \d{4}$/),
+    ).toBeVisible();
+    await expect(warrantyCard.getByText("Warranty ends on")).toBeVisible();
+    const description = warrantyCard.getByLabel("What needs fixing");
+    await expect(description).toBeVisible();
+    const submit = warrantyCard.getByRole("button", {
+      name: "Request a Warranty Claim",
+    });
+    await expect(submit).toBeVisible();
+    await expect(
+      warrantyCard.getByText("Waiting for Worker response"),
+    ).toHaveCount(0);
+
+    // 填写说明并提交：重定向回本页，区块里出现这张 Claim（状态、发起
+    // 时间、说明），发起表单消失。
+    await description.fill("The kitchen tap is still dripping");
+    await submit.click();
+    await expect(page).toHaveURL(detailUrl);
+    await expect(
+      warrantyCard.getByText("Waiting for Worker response", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      warrantyCard.getByText("The kitchen tap is still dripping"),
+    ).toBeVisible();
+    await expect(warrantyCard.getByText(/^Requested on /)).toBeVisible();
+    await expect(page.getByLabel("What needs fixing")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Request a Warranty Claim" }),
+    ).toHaveCount(0);
+    // 刷新后还是这张 Claim（已落库，表单不再出现）。
+    await page.reload();
+    await expect(warrantyHeading).toHaveCount(1);
+    await expect(
+      warrantyCard.getByText("Waiting for Worker response", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("What needs fixing")).toHaveCount(0);
+
+    // zh-CN：标题「质保」恰好一个，状态「等待工人回应」，到期日、发起
+    // 时间的标签都是中文，英文文案不出现（看完切回 en，不把语言偏好漏
+    // 给后面的用例）。
+    await switchLang(page, "zh-CN", detailUrl);
+    const zhHeading = page.getByRole("heading", {
+      level: 2,
+      name: "质保",
+      exact: true,
+    });
+    await expect(zhHeading).toHaveCount(1);
+    const zhCard = zhHeading.locator("..");
+    await expect(
+      zhCard.getByText("等待工人回应", { exact: true }),
+    ).toBeVisible();
+    await expect(zhCard.getByText(/^质保到期日：/)).toBeVisible();
+    await expect(zhCard.getByText(/^发起时间：/)).toBeVisible();
+    await expect(zhCard.getByText("你发起的返修申请")).toBeVisible();
+    // 说明是 Requester 自己写的内容，不翻译。
+    await expect(
+      zhCard.getByText("The kitchen tap is still dripping"),
+    ).toBeVisible();
+    await expect(page.getByText("Waiting for Worker response")).toHaveCount(0);
+    await switchLang(page, "en", detailUrl);
+    await expect(warrantyHeading).toHaveCount(1);
   });
 
   // 给 Requester 的评分（#589，票面 Browser check）：验收后的 Assignment
@@ -8105,6 +8253,138 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #1523（票面验收 2）：证据页的 Check-in 与完工定位。另建 Worker、另造
+  // 一张单并排在 describe 最后（理由同上面的 #1295）：新单会留在 Dispute
+  // 列表里，放到前面会改坏 #1210 写死 1 行的断言。号码 91–99 已被别的
+  // 用例占用（93 是 role-home 的 Worker）。两处定位取不同的坐标，每一行
+  // 断言自己的链接——Check-in 与完工调换了也会变红。入口照票面：Operator
+  // 导航 → Dispute → 列表里按 Job 标题进证据页，不 goto。复用 #1295 结束
+  // 时 operatorPage 的登录会话（operator-1，finance）：发码 60 秒限频，
+  // 紧接着再登录会撞上。
+  test("Operator Dispute 证据页：从导航进入，Check-in 与完工各显示坐标和「Open in Maps」链接（#1523）", async () => {
+    const page = operatorPage!;
+    const disputeWorker = await repo.createUser({
+      phone: "+64210000090",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E dispute location job",
+    );
+    const checkInLocation: GeoFix = {
+      lat: -36.8485,
+      lng: 174.7633,
+      accuracyM: 10,
+      capturedAt: new Date(),
+    };
+    const completionLocation: GeoFix = {
+      lat: -36.8523,
+      lng: 174.7691,
+      accuracyM: 12,
+      capturedAt: new Date(),
+    };
+    const assignment = await grab(disputeWorker.id, job.id);
+    await checkIn(disputeWorker.id, assignment.id, checkInLocation);
+    await submitEvidence(
+      disputeWorker.id,
+      assignment.id,
+      undefined,
+      completionLocation,
+    );
+    await rejectOnce("requester-1", assignment.id);
+    // 重交时也要带定位：证据页显示的是重交后的完工定位。
+    await submitEvidence(
+      disputeWorker.id,
+      assignment.id,
+      undefined,
+      completionLocation,
+    );
+    await rejectOnce("requester-1", assignment.id);
+
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await expect(
+      nav.getByRole("link", { name: "Dispute", exact: true }),
+    ).toHaveCount(1);
+    await nav.getByRole("link", { name: "Dispute", exact: true }).click();
+    await expect(page).toHaveURL(/\/operator\/disputes$/);
+
+    const evidenceLink = page.getByRole("link", {
+      name: "E2E dispute location job",
+      exact: true,
+    });
+    await expect(evidenceLink).toHaveCount(1);
+    await expect(evidenceLink).toHaveAttribute(
+      "href",
+      `/operator/disputes/${assignment.id}`,
+    );
+    await evidenceLink.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/disputes/${assignment.id}$`),
+    );
+    await expect(
+      page.getByRole("heading", { level: 1, name: "E2E dispute location job" }),
+    ).toBeVisible();
+
+    // 定位区块先断言唯一，后面的「未提供定位」不出现才有意义（#1101）。
+    const locationCard = page
+      .getByRole("heading", { name: "Location", exact: true })
+      .locator("..");
+    await expect(locationCard).toHaveCount(1);
+    const checkInRow = locationCard
+      .locator("dt", { hasText: /^Check-in$/ })
+      .locator("..");
+    const completionRow = locationCard
+      .locator("dt", { hasText: /^Completion$/ })
+      .locator("..");
+    await expect(checkInRow).toHaveCount(1);
+    await expect(completionRow).toHaveCount(1);
+
+    // 坐标按 4 位小数显示；链接的期望值手写（6 位小数），不在 spec 里调
+    // mapPointUrl 算——改了链接格式，这里才会变红。
+    await expect(checkInRow.locator("dd p")).toHaveText("-36.8485, 174.7633");
+    await expect(completionRow.locator("dd p")).toHaveText(
+      "-36.8523, 174.7691",
+    );
+    const checkInLink = checkInRow.getByRole("link", { name: "Open in Maps" });
+    const completionLink = completionRow.getByRole("link", {
+      name: "Open in Maps",
+    });
+    await expect(checkInLink).toHaveCount(1);
+    await expect(completionLink).toHaveCount(1);
+    await expect(checkInLink).toHaveAttribute(
+      "href",
+      "https://www.google.com/maps/search/?api=1&query=-36.848500,174.763300",
+    );
+    await expect(completionLink).toHaveAttribute(
+      "href",
+      "https://www.google.com/maps/search/?api=1&query=-36.852300,174.769100",
+    );
+    for (const link of [checkInLink, completionLink]) {
+      await expect(link).toHaveAttribute("target", "_blank");
+      await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    }
+    await expect(
+      locationCard.getByText("Location not provided"),
+    ).toHaveCount(0);
+
+    // 票面验收 2：375 宽截图一张（写法同 #1056 的 390 宽截图：记下原视口
+    // → 改宽 → 截图 → finally 恢复）。先滚到定位区块，截图里才看得到它。
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 375, height: 812 });
+    try {
+      await locationCard.scrollIntoViewIfNeeded();
+      await page.screenshot({
+        path: "test-results/operator-1523-dispute-location-375.png",
+      });
+    } finally {
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
+  });
+
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只
   // 读）。另建 Worker 与新单并排在 describe 最后：不用 worker-1 / worker-2，
   // 免得改坏前面 Payout、收入页与 Reliability 的断言；新造的 Job 与 Claim
@@ -8115,7 +8395,7 @@ test.describe.serial("主链路", () => {
   // 单跑（-g 过滤）时前面用例被跳过，落在 /login 才补登录。
   test("运营质保 Claim 队列与详情页（只读）：队列行、状态与说明原文，不存在的 Claim 404（#1544）", async () => {
     const claimWorker = await repo.createUser({
-      phone: "+64210000153",
+      phone: "+64210000161",
       role: "worker",
     });
     const job = await publishE2eJob("requester-1", "E2E warranty claim job");

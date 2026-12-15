@@ -1,6 +1,7 @@
 // root loader 契约（#155）：除界面语言外返回 homePath——错误页「回到首页」
-// 按角色指向本角色首页（Requester → /requester/jobs；Worker、Operator 还没有
-// 首页，和未登录一样回 /）。repository.server 换成内存 fake，写法照
+// 按角色指向本角色首页（Requester → /requester/jobs、Worker → /worker/jobs、
+// Operator → /operator/jobs，与 app/auth/role-home.ts 的 roleHomePath 同一份；
+// 未登录回 /）。repository.server 换成内存 fake，写法照
 // app/routes/requester.jobs.test.ts；在 app/ 根下，mock 与 import 路径不带
 // routes/ 前缀。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,7 +57,7 @@ describe("root loader：homePath 按角色指向本角色首页", () => {
     expect(data.lang).toBe("zh-CN");
   });
 
-  it("Worker 登录：还没有首页，回 /", async () => {
+  it("Worker 登录：/worker/jobs", async () => {
     const { root, commitLogin } = await loadRoot();
     await state.repo!.createUser({
       id: "worker-1",
@@ -67,10 +68,10 @@ describe("root loader：homePath 按角色指向本角色首页", () => {
 
     const data = await root.loader(getLoaderArgs({ Cookie: cookie }));
 
-    expect(data.homePath).toBe("/");
+    expect(data.homePath).toBe("/worker/jobs");
   });
 
-  it("Operator 登录：还没有首页，回 /", async () => {
+  it("Operator 登录：/operator/jobs", async () => {
     const { root, commitLogin } = await loadRoot();
     await state.repo!.createUser({
       id: "operator-1",
@@ -81,7 +82,7 @@ describe("root loader：homePath 按角色指向本角色首页", () => {
 
     const data = await root.loader(getLoaderArgs({ Cookie: cookie }));
 
-    expect(data.homePath).toBe("/");
+    expect(data.homePath).toBe("/operator/jobs");
   });
 
   it("未登录：回 /，不抛（每个页面都会跑 root loader）", async () => {

@@ -2,13 +2,15 @@
 // 「Payouts & reconciliation」只对 finance Operator 显示并链接到
 // /operator/payouts；权限标签按 isFinance 显示 Finance / General。
 // 写法照 app/routes/requester.jobs.render.test.tsx（createRoutesStub +
-// hydrationData），布局挂进 stub、子路由留空壳。
+// hydrationData），布局挂进 stub、子路由留空壳。#1526 起顶栏有退出登录按钮
+//（文字由布局从字典取，两档权限都有）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
+import { t, type Lang } from "../i18n";
+import { buttonTagsByName, formTags } from "../test/markup";
 import OperatorLayout from "./operator";
-import type { Lang } from "../i18n";
 
 type LayoutData = { lang: Lang; userId: string; isFinance: boolean };
 
@@ -424,4 +426,43 @@ describe("/operator 外壳渲染（zh-CN）", () => {
     expect(html).toContain('href="/operator/jobs"');
     expect(html).toContain("财务");
   });
+});
+
+describe("/operator 外壳渲染：顶栏退出登录按钮（#1480 拆 3/4，#1526）", () => {
+  // 外壳不 import 字典：布局从字典取 common.ui.signOut 传给外壳；退出入口
+  // 不分权限档位，两档各测一种语言。
+  it.each([
+    ["en", "Sign out", false],
+    ["zh-CN", "退出登录", true],
+  ] as const)(
+    "%s：页头有唯一的「%s」按钮（isFinance=%s），所在表单原生 POST /logout",
+    (lang, label, isFinance) => {
+      const html = renderLayout(
+        { lang, userId: isFinance ? "operator-1" : "operator-2", isFinance },
+        "/operator/jobs",
+      );
+
+      const buttons = buttonTagsByName(html, label);
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]).toContain('type="submit"');
+      // /logout 是没有组件的 resource route：按钮在原生 <form> 里整页提交，
+      // 不是 React Router 的 <Form>（走 fetch，不会整页跳转）。
+      const forms = formTags(html);
+      expect(forms).toHaveLength(1);
+      expect(forms[0]).toContain('method="post"');
+      expect(forms[0]).toContain('action="/logout"');
+      // 位置：在页头里、权限标签之后。
+      const permission = t(
+        lang,
+        isFinance
+          ? "common.operator.permission.finance"
+          : "common.operator.permission.general",
+      );
+      const permissionAt = html.indexOf(`>${permission}</span>`);
+      expect(permissionAt).toBeGreaterThan(-1);
+      const formAt = html.indexOf('action="/logout"');
+      expect(formAt).toBeGreaterThan(permissionAt);
+      expect(html.indexOf("</header>")).toBeGreaterThan(formAt);
+    },
+  );
 });

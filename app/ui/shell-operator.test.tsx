@@ -1,7 +1,9 @@
-// OperatorShell 渲染测试：240px 侧栏可折叠到 64px 只显示图标（MASTER.md 第 6 节）。
+// OperatorShell 渲染测试：240px 侧栏可折叠到 64px 只显示图标（MASTER.md 第 6 节），
+// 以及顶栏的退出登录按钮（#1526：传 signOutLabel 才有）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import { buttonTagsByName, formTags } from "../test/markup";
 import {
   Banknote,
   Briefcase,
@@ -36,12 +38,28 @@ const SHELL_PROPS = {
   navLabel: "Operator main navigation",
 } as const;
 
-function renderShell(collapsed?: boolean) {
+function renderShell(
+  collapsed?: boolean,
+  extraProps: Partial<
+    Pick<React.ComponentProps<typeof OperatorShell>, "signOutLabel">
+  > = {},
+) {
   return renderToStaticMarkup(
-    <OperatorShell {...SHELL_PROPS} collapsed={collapsed}>
+    <OperatorShell {...SHELL_PROPS} collapsed={collapsed} {...extraProps}>
       <p>Sample content</p>
     </OperatorShell>,
   );
+}
+/** beforeAt（某元素内容开始处的下标）之前最近的一个 <tag ...> 开标签的
+ *  class 列表；beforeAt 之前没有这个标签时让 toBeGreaterThan 失败。 */
+function classesOfNearestOpenTag(
+  html: string,
+  tag: string,
+  beforeAt: number,
+): string[] {
+  const open = html.lastIndexOf(`<${tag} `, beforeAt);
+  expect(open).toBeGreaterThan(-1);
+  return html.slice(open, beforeAt).match(/\bclass="([^"]*)"/)?.[1].split(/\s+/) ?? [];
 }
 
 describe("OperatorShell", () => {
@@ -150,5 +168,72 @@ describe("OperatorShell", () => {
     const column = html.match(/<div class="flex min-w-0 flex-1 flex-col"[^>]*>/);
     expect(column).not.toBeNull();
     expect(column![0]).not.toContain("inert");
+  });
+});
+
+describe("OperatorShell 退出登录按钮（#1480 拆 3/4，#1526）", () => {
+  // 外壳不 import 字典：en / zh-CN 的文案由路由布局传入，外壳只负责渲染。
+  it.each([
+    ["en", "Sign out"],
+    ["zh-CN", "退出登录"],
+  ])(
+    "传 signOutLabel（%s）时权限标签之后有唯一的退出按钮，原生表单 POST /logout",
+    (_lang, label) => {
+      const html = renderShell(undefined, { signOutLabel: label });
+
+      const buttons = buttonTagsByName(html, label);
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]).toContain('type="submit"');
+      // md 尺寸的 Button：高 44px（可点元素 ≥44px 的底线）。
+      expect(buttons[0]).toMatch(/class="[^"]*\bh-11\b[^"]*"/);
+
+      // /logout 是没有组件的 resource route：按钮必须在原生 <form> 里整页提交。
+      const forms = formTags(html);
+      expect(forms).toHaveLength(1);
+      expect(forms[0]).toContain('method="post"');
+      expect(forms[0]).toContain('action="/logout"');
+
+      // 位置：顶栏右侧的最后——权限标签之后、仍在顶栏里。
+      const permissionAt = html.indexOf(">Finance</span>");
+      expect(permissionAt).toBeGreaterThan(-1);
+      const formAt = html.indexOf('action="/logout"');
+      expect(formAt).toBeGreaterThan(permissionAt);
+      expect(html.indexOf("</header>")).toBeGreaterThan(formAt);
+    },
+  );
+
+  it("不传 signOutLabel 时不渲染退出表单，也没有写死的 Sign out / 退出登录", () => {
+    const html = renderShell();
+    // 先确认外壳渲染出来了（权限标签在），否定断言才不会空过。
+    expect(html).toContain(">Finance</span>");
+
+    expect(formTags(html)).toEqual([]);
+    expect(html).not.toContain('action="/logout"');
+    expect(buttonTagsByName(html, "Sign out")).toEqual([]);
+    expect(buttonTagsByName(html, "退出登录")).toEqual([]);
+  });
+
+  it("带退出按钮时名字可截断、按钮不收缩：长名字不会把退出按钮挤出屏幕", () => {
+    const html = renderShell(undefined, { signOutLabel: "Sign out" });
+
+    const nameAt = html.indexOf(">Ana O.</span>");
+    expect(nameAt).toBeGreaterThan(-1);
+    // 名字 span：类名里同时有 truncate 与 min-w-0，宽度不够时省略号截断。
+    expect(
+      classesOfNearestOpenTag(html, "span", nameAt),
+    ).toEqual(expect.arrayContaining(["truncate", "min-w-0"]));
+    // 名字所在的右侧一组自己也要能收缩（min-w-0）：否则这一组作为顶栏的
+    // flex 项，最小宽度是内容宽度，名字上的 truncate 不生效。
+    const nameOpen = html.lastIndexOf("<span ", nameAt);
+    expect(
+      classesOfNearestOpenTag(html, "div", nameOpen),
+    ).toEqual(expect.arrayContaining(["min-w-0"]));
+    // 退出表单：flex-none，不随名字一起被压缩。
+    const forms = formTags(html);
+    expect(forms).toHaveLength(1);
+    expect(forms[0]).toContain('action="/logout"');
+    expect(forms[0].match(/\bclass="([^"]*)"/)?.[1].split(/\s+/)).toEqual(
+      expect.arrayContaining(["flex-none"]),
+    );
   });
 });

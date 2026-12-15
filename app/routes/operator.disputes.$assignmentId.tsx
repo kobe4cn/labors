@@ -2,7 +2,8 @@
 // 状态区块；#1293 加资金类裁决表单；#1294 加要求 Rework；#1295 加财务
 // 确认）：运营后台的 Dispute 证据页，展示这单 Assignment 的裁决状态——
 // 未裁决 / 待财务确认 / 已结案 / 已要求 Rework，有裁决的三种状态带提交
-// 人与确认人——以及历史：完工证据、每次打回（含打回时的完工照片快照）、
+// 人与确认人——以及历史：完工证据、Check-in 与完工定位（#1523）、每次
+// 打回（含打回时的完工照片快照）、
 // 全部 Variation、Dispute 说明与照片、聊天记录（时间顺序，空时显示空
 // 态）。历史区块只有本页：Dispute 说明与聊天按阅读者语言显示译文
 //（#810），原文始终可展开查看。数据拼装在
@@ -34,6 +35,7 @@ import type { Route } from "./+types/operator.disputes.$assignmentId";
 
 import { requireOperator } from "../auth/session.server";
 import type { DisputeVerdictKind } from "../core/dispute";
+import { mapPointUrl } from "../core/map-link";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
 import { commandsFor } from "../auth/commands";
 import {
@@ -46,7 +48,10 @@ import { t, userNameKey, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
-import { loadDisputeEvidence } from "../operator/dispute-evidence";
+import {
+  loadDisputeEvidence,
+  type MapPoint,
+} from "../operator/dispute-evidence";
 import {
   canOrderRework,
   canSubmitVerdict,
@@ -87,6 +92,10 @@ type VariationRow = {
   note: string;
   proposedAt: string;
 };
+
+/** loader 下发给组件的一个定位点：坐标原样（页面按 4 位小数显示），地图
+ *  链接已在服务端拼好；拼不出链接（坐标越界，脏数据兜底）时为 null。 */
+type LocationPoint = MapPoint & { mapUrl: string | null };
 
 /** loader 下发给组件的一条聊天消息（时刻与发送人已在服务端拼好）。 */
 type ChatRow = {
@@ -131,8 +140,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   // 逐区块下发；日期与金额在服务端按语言拼好，loader 返回值里没有 Date。
-  // 照片只下发 /photos/<ref> 的 src，不下发定位（水印需要的位置是隐私
-  // 数据，本页没有按照片拆分的定位可下发）。
+  // 照片只下发 /photos/<ref> 的 src，不带单张照片的定位（水印用的定位是
+  // 隐私数据，本页没有按照片拆分的定位可下发）。Check-in 与完工的坐标
+  // 按 #40 决定 2 下发（本单 Requester、Worker 与 Operator 可见，见下面
+  // 的 location），只在这个 loader 里给，不加到 Dispute 列表等别的 loader。
   const photosOf = (refs: string[]): PhotoView[] =>
     refs.map((ref) => ({ src: `/photos/${ref}` }));
   // 裁决区块里没有的人 / 时间下发 null（页面显示「—」或不渲染）。
@@ -140,6 +151,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     id === undefined ? null : t(lang, userNameKey(id));
   const formattedAt = (at: Date | undefined): string | null =>
     at === undefined ? null : formatDateTime(at, lang);
+  // 地图链接在服务端拼好、页面只渲染：首发只做跳转，坐标在 Operator
+  // 点击时才发给 Google，服务端不调 Google。
+  const pointView = (point: MapPoint | null): LocationPoint | null =>
+    point === null
+      ? null
+      : { ...point, mapUrl: mapPointUrl(point.lat, point.lng) };
   // 表单只在「disputed 且未裁决」时出现；拆分基数读不到（脏数据）时
   // 也不出（不拿 undefined 算账），页面其余区块照常。Rework 选项只在
   // 没下过 Rework 时出现（#1294：escalate 回 disputed 后 status 也是
@@ -185,6 +202,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     //（大小写、空白）或没设时都是 false，命令层同样按非财务拒绝（403）。
     isFinance: viewer.operatorPermission === "finance",
     splitBase: evidence.splitBase ?? null,
+    location: {
+      checkIn: pointView(evidence.checkInLocation),
+      completion: pointView(evidence.evidenceLocation),
+    },
     evidence:
       evidence.evidence === undefined
         ? null
@@ -713,6 +734,53 @@ function PhotoList({ photos, alt }: { photos: PhotoView[]; alt: string }) {
   );
 }
 
+/**
+ * 定位区块的一行 <dt>/<dd>（#1523）：有定位显示坐标（4 位小数，与照片
+ * 水印同格式）和「在地图中打开」链接；没有定位显示「未提供定位」。
+ * 链接是普通 <a>、新标签页、noopener noreferrer：目的地是站外的
+ * Google Maps，不能用 <Link>（会被当成站内导航）。拼不出链接时只显示
+ * 坐标。点击区按 MASTER.md 做 44px 高，下边的负外边距抵掉多出来的
+ * 高度（写法同 Worker 详情页的地图链接）。
+ */
+function LocationRow({
+  label,
+  point,
+  none,
+  lang,
+}: {
+  label: string;
+  point: LocationPoint | null;
+  none: string;
+  lang: Lang;
+}) {
+  return (
+    <div className="flex flex-col">
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd>
+        {point === null ? (
+          <p>{none}</p>
+        ) : (
+          <>
+            <p className="tabular-nums">
+              {point.lat.toFixed(4)}, {point.lng.toFixed(4)}
+            </p>
+            {point.mapUrl !== null && (
+              <a
+                href={point.mapUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-1 -mb-3 flex w-fit min-h-11 items-center font-medium text-primary hover:underline"
+              >
+                {t(lang, "operator.disputeEvidence.location.openInMaps")}
+              </a>
+            )}
+          </>
+        )}
+      </dd>
+    </div>
+  );
+}
+
 /** 裁决区块的一行 <dt>/<dd>：值已由调用方补好空位，时间列对齐用 tabular-nums。 */
 function RulingDetail({
   label,
@@ -745,6 +813,7 @@ export default function OperatorDisputeEvidencePage() {
     splitBase,
     isFinance,
     evidence,
+    location,
     rejections,
     variations,
     dispute,
@@ -878,6 +947,30 @@ export default function OperatorDisputeEvidencePage() {
             </p>
           </div>
         )}
+      </Card>
+
+      {/* 定位区块（#1523，#40 决定 2）：Check-in 与完工时的设备定位。
+          有定位显示坐标与「在地图中打开」链接；没有定位（含已过保留期
+          被清空，#462）显示「未提供定位」。两行同在 <dl> 里，链接的
+          可访问名相同，读屏软件靠同一组的标签区分。 */}
+      <Card>
+        <CardTitle>
+          {t(lang, "operator.disputeEvidence.section.location")}
+        </CardTitle>
+        <dl className="mt-2 flex flex-col gap-4 text-sm">
+          <LocationRow
+            lang={lang}
+            label={t(lang, "operator.disputeEvidence.location.checkIn")}
+            point={location.checkIn}
+            none={t(lang, "operator.disputeEvidence.location.none")}
+          />
+          <LocationRow
+            lang={lang}
+            label={t(lang, "operator.disputeEvidence.location.completion")}
+            point={location.completion}
+            none={t(lang, "operator.disputeEvidence.location.none")}
+          />
+        </dl>
       </Card>
 
       <Card>
