@@ -49,6 +49,8 @@ type LoaderData = {
   };
   /** 权限列严格等于 finance 才为 true（#1295 财务确认入口的出现条件之一）。 */
   isFinance: boolean;
+  /** 待财务确认的裁决是本人提交的（#1609 四眼原则）：确认入口禁用并写明原因。 */
+  selfSubmitted: boolean;
   evidence: {
     photos: Array<{ src: string }>;
     note: string;
@@ -118,6 +120,7 @@ const FULL: LoaderData = {
     },
   },
   isFinance: false,
+  selfSubmitted: false,
   evidence: {
     photos: [{ src: "/photos/redone-1" }, { src: "/photos/redone-2" }],
     note: "Redone as requested.",
@@ -183,6 +186,7 @@ function emptyData(lang: Lang): LoaderData {
     splitBase: null,
     location: { checkIn: null, completion: null },
     isFinance: false,
+    selfSubmitted: false,
     evidence: null,
     rejections: [],
     variations: [],
@@ -200,6 +204,7 @@ function submittableData(lang: Lang): LoaderData {
     canOrderRework: true,
     splitBase: 22_000,
     isFinance: false,
+    selfSubmitted: false,
   };
 }
 
@@ -221,10 +226,12 @@ function pendingFinanceData(
   lang: Lang,
   isFinance: boolean,
   ruling: Partial<LoaderData["ruling"]> = {},
+  selfSubmitted = false,
 ): LoaderData {
   return {
     ...submittableData(lang),
     isFinance,
+    selfSubmitted,
     canSubmitVerdict: false,
     canOrderRework: false,
     ruling: {
@@ -243,6 +250,15 @@ function pendingFinanceData(
 function countButtons(html: string, label: string): number {
   return (html.match(new RegExp(`<button[^>]*>${label}</button>`, "g")) ?? [])
     .length;
+}
+
+/** 按文字精确数禁用态的 <button>（SSR 把 disabled 渲染成 disabled=""，
+    位置在开标签里；#1609 四眼原则）。 */
+function countDisabledButtons(html: string, label: string): number {
+  return (
+    html.match(new RegExp(`<button[^>]*\\sdisabled=""[^>]*>${label}</button>`, "g")) ??
+    []
+  ).length;
 }
 
 /** 切出确认弹窗（<dialog>…</dialog>），断言限定在弹窗内。 */
@@ -842,6 +858,8 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
   // 财务确认入口（#1295）：待财务确认时只对 finance 显示。真正的门禁在
   // action 与命令层（非财务 POST intent=confirm 得 403，见同目录
   // .test.ts），这里只锁「看不到入口」与确认弹窗写明的对象与金额。
+  // 另一位财务（selfSubmitted=false，#1609）：入口可用、不显示四眼原则的
+  // 原因——先断言入口唯一、区块存在，后面的否定断言才不会空过（#1101）。
   it("待财务确认 + finance：确认入口恰好一个，带两行资金去向与不可撤销提示", () => {
     const html = renderPage(pendingFinanceData("en", true));
     const section = sectionOf(html, "Ruling status");
@@ -849,6 +867,8 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(section).not.toContain('type="radio"');
     expect(countButtons(section, "Confirm ruling")).toBe(1);
+    expect(countDisabledButtons(section, "Confirm ruling")).toBe(0);
+    expect(section).not.toContain("A ruling you submitted must be confirmed");
     // 全付 Worker：工人得到基数、发单方 0，与确认时落账本的分录同一算式。
     expect(section).toContain(">Worker receives</dt>");
     expect(section).toContain(">NZ$220.00</dd>");
@@ -906,6 +926,38 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(html).not.toContain("<dialog");
     expect(html).not.toContain("Confirm and resolve");
     expect(html).not.toContain("Confirming writes this ruling");
+  });
+
+  // 四眼原则 2/2（#1609）：提交人本人（finance）看自己提交的待确认裁决。
+  // 入口仍恰好一个，但禁用、旁边写明原因；禁用的入口打不开弹窗，标记里
+  // 就不该有确认弹窗。真正的门禁在 action（直接 POST 得 403，见同目录
+  // .test.ts），这里只锁提交人看到的页面。
+  it("待财务确认 + 提交人本人（finance）：确认入口恰好一个且禁用，按钮旁写明要由另一位财务确认，没有确认弹窗", () => {
+    const html = renderPage(pendingFinanceData("en", true, {}, true));
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toContain(">Pending finance confirmation</p>");
+    expect(countButtons(section, "Confirm ruling")).toBe(1);
+    expect(countDisabledButtons(section, "Confirm ruling")).toBe(1);
+    // 原因是一个 <p>、恰好一个，紧跟在按钮后面、和按钮同一个容器。
+    expect(
+      section.split(
+        ">A ruling you submitted must be confirmed by another finance operator.</p>",
+      ).length - 1,
+    ).toBe(1);
+    expect(section).toMatch(
+      /<div[^>]*><button[^>]*\sdisabled=""[^>]*>Confirm ruling<\/button><p[^>]*>A ruling you submitted must be confirmed by another finance operator\.<\/p><\/div>/,
+    );
+    // 金额与不可撤销提示照常显示：提交人也要看得到自己裁的是什么。
+    expect(section).toContain(">Worker receives</dt>");
+    expect(section).toContain(">NZ$220.00</dd>");
+    expect(section).toContain(">Refunded to requester</dt>");
+    expect(section).toContain(">NZ$0.00</dd>");
+    expect(section).toContain(
+      "Confirming writes this ruling to the ledger and resolves the dispute.",
+    );
+    expect(html).not.toContain("<dialog");
+    expect(html).not.toContain("Confirm and resolve");
   });
 
   it("已结案：即使 finance 也没有确认入口（先断言裁决区块存在、状态是已结案）", () => {
@@ -1008,6 +1060,21 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
       '>裁决内容：<span class="font-semibold text-foreground">全付工人</span></p>',
     );
     expect(countButtons(dialog, "确认结案")).toBe(1);
+  });
+
+  it("提交人本人看到的确认入口禁用，原因用 zh-CN 文案，没有确认弹窗（#1609）", () => {
+    const html = renderPage(pendingFinanceData("zh-CN", true, {}, true));
+    const section = sectionOf(html, "裁决状态");
+
+    expect(section).toContain(">待财务确认</p>");
+    expect(countButtons(section, "确认裁决")).toBe(1);
+    expect(countDisabledButtons(section, "确认裁决")).toBe(1);
+    expect(
+      section.split(">你提交的裁决需要另一位财务确认。</p>").length - 1,
+    ).toBe(1);
+    expect(section).not.toContain("A ruling you submitted must be confirmed");
+    expect(html).not.toContain("<dialog");
+    expect(html).not.toContain("确认结案");
   });
 
   it("定位（#1523）：区块「定位」，两行「到场签到」「完工」带「在地图中打开」链接；没有定位显示「未提供定位」", () => {
