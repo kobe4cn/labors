@@ -98,9 +98,14 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     ).toEqual([530, 10_000]);
     for (const refund of payments.refunds) {
       expect(refund.paymentIntentId).toBe(intentId);
-      expect(
-        refundEntries.some((entry) => entry.id === refund.idempotencyKey),
-      ).toBe(true);
+      // 幂等键是分录 id；网关侧 metadata 带的 ledgerEntryId 也是这条分录
+      // 的 id（#1474，对账用）。按分录 id 找到对应分录再比，不是只比
+      // 退款记录自己的两个字段
+      const entry = refundEntries.find(
+        (item) => item.id === refund.idempotencyKey,
+      );
+      expect(entry).toBeDefined();
+      expect(refund.ledgerEntryId).toBe(entry?.id);
     }
     expect(await repo.listGatewayRefundEntryIds()).toEqual(
       new Set(refundEntries.map((entry) => entry.id)),

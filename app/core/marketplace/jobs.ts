@@ -678,6 +678,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         paymentIntentId,
         amount: payment.price + payment.fee,
         idempotencyKey: `pf-refund:${jobId}`,
+        // 这笔钱从没入账、没有分录：显式传 null，网关侧不写 metadata，
+        // 对账靠幂等键（#1474）
+        ledgerEntryId: null,
       });
       opsAlert("payment-failed-refunded", { ...fields, reference });
     } catch (error) {
