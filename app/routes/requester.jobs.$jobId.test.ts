@@ -46,6 +46,7 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
+import { countingProxy } from "../test/counting-proxy";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -7199,28 +7200,3 @@ describe("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）
   });
 });
 
-/** 把对象的每个方法调用计数（造数之后 reset，再跑被测的 loader）。 */
-function countingProxy<T extends object>(target: T) {
-  const calls: Record<string, number> = {};
-  const proxy = new Proxy(target, {
-    get(object, property, receiver) {
-      const value = Reflect.get(object, property, receiver) as unknown;
-      if (typeof value !== "function") {
-        return value;
-      }
-      return (...args: unknown[]) => {
-        calls[String(property)] = (calls[String(property)] ?? 0) + 1;
-        return (value as (...a: unknown[]) => unknown).apply(object, args);
-      };
-    },
-  });
-  return {
-    proxy,
-    calls,
-    reset: () => {
-      for (const key of Object.keys(calls)) {
-        delete calls[key];
-      }
-    },
-  };
-}

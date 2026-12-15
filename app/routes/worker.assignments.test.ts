@@ -8,6 +8,8 @@
 //（recoveryOutstanding，只这一个数字，不下发账本条目或余额表）。
 // #808：标题按阅读者语言带译文（translatedTitle；同语言 / 没配 Key /
 // 翻译失败都不带、显示原标题），中间字段 titleLang 不下发。
+// #1570：有 open 状态 Warranty Claim 的行加 hasOpenWarrantyClaim: true
+//（其余行不写这个键），Claim 只按 Worker 一次查回、次数不随单数增长。
 // mock 夹具见 app/test/worker-routes.ts，
 // 状态推进走 marketplace 命令（grab → checkIn → evidence → accept）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -42,8 +44,17 @@ async function loadAssignments() {
   vi.resetModules();
   const { loader } = await import("./worker.assignments");
   const { commitLogin } = await import("../auth/session.server");
-  const { getServerMarketplace } = await import("../core/marketplace.server");
-  return { loader, commitLogin, marketplace: getServerMarketplace() };
+  const { getServerMarketplace, getServerWarrantyClaims } = await import(
+    "../core/marketplace.server"
+  );
+  return {
+    loader,
+    commitLogin,
+    marketplace: getServerMarketplace(),
+    // #1570：造 Claim 用——resetModules 后与路由模块同一份 WarrantyClaims
+    // 单例（与详情页测试同构）。
+    warrantyClaims: getServerWarrantyClaims(),
+  };
 }
 
 function loaderArgs(
