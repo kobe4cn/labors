@@ -49,7 +49,7 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   revokeOrganizationMemberPaymentLimit: "#1478",
   listOrganizationJobs: "#1478",
   removeOrganizationPaymentMethod: "#1320",
-  // 运营给 Worker 打标记的列表：入口由 #1479 接上。
+  // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
   // 打款登记（#1440）：入口由 #1441 / #1442 接上。
   recordPayoutLineResult: "#1441 / #1442",
