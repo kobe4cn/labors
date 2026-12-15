@@ -1,0 +1,224 @@
+// 进程内外部服务桩（#1358，#1302 的 E2）：e2e/run.ts 与 scripts/smoke-prod.ts
+// 在测试 runner 进程里起它，把外部服务的地址变量（如 ADDRESSFINDER_API_BASE）
+// 指过来。CI 与 Sandcastle 沙箱不连外网：e2e / smoke 要按「凭据已配」起
+// 生产构建（补全、翻译这些功能才会开启），带假凭据的请求不能真的发到
+// AddressFinder、Google 这些上游，所以一律打到这个桩。
+//
+// 默认对任何请求回 503（上游不可用）：适配器按 ADR 0011 的失败处理退回
+// 「不可用」，e2e 的业务结果和凭据没配时一样。需要成功响应的用例
+// （#1158 的补全候选）用 route(pathname, handler) 另注册。
+//
+// 这是测试 runner 进程而不是 Web 进程，进程内状态不受「Web 服务多实例」
+// 的约束。测试见 scripts/external-api-stub.test.ts。
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+
+/** 控制路由的路径前缀：这些请求是测试进程来读记录的，不算上游请求。 */
+const CONTROL_PREFIX = "/__stub/";
+const REQUESTS_PATH = "/__stub/requests";
+
+export interface ExternalApiRequest {
+  method: string;
+  /** 请求地址（主机是桩自己的 baseUrl）：pathname、searchParams 直接取。 */
+  url: URL;
+  /** 请求体的原始字节；GET 等不带请求体的方法时长度为 0。 */
+  body: Buffer;
+}
+
+export interface ExternalApiResponse {
+  /** 不写是 200。 */
+  status?: number;
+  /** 不写就不带 Content-Type。 */
+  contentType?: string;
+  body: string | Buffer;
+}
+
+export type ExternalApiRouteHandler = (
+  request: ExternalApiRequest,
+) => ExternalApiResponse | Promise<ExternalApiResponse>;
+
+export interface ExternalApiStub {
+  /** `http://127.0.0.1:<端口>`，直接当地址变量的值用。 */
+  baseUrl: string;
+  /**
+   * 收到的上游请求的 pathname（不含查询串、请求头），按到达顺序；控制
+   * 路径下的请求不计入。跨进程读它用控制路由 GET /__stub/requests。
+   */
+  readonly requests: readonly string[];
+  /** 给一个 pathname 注册处理函数（整段相等才算命中），之后的请求交给它。 */
+  route(pathname: string, handler: ExternalApiRouteHandler): void;
+  close(): Promise<void>;
+}
+
+/**
+ * 假的 AddressFinder 凭据和指向桩的上游地址：两个凭据不能是空串——生产
+ * 组装把空串当成「没配」，补全就关了。值是固定的假字符串，不校验。
+ */
+export function addressFinderEnv(stub: ExternalApiStub): {
+  ADDRESSFINDER_KEY: string;
+  ADDRESSFINDER_SECRET: string;
+  ADDRESSFINDER_API_BASE: string;
+} {
+  return {
+    ADDRESSFINDER_KEY: "addressfinder-stub-key",
+    ADDRESSFINDER_SECRET: "addressfinder-stub-secret",
+    ADDRESSFINDER_API_BASE: stub.baseUrl,
+  };
+}
+
+/**
+ * 起桩：监听 127.0.0.1 的随机端口（不对外网暴露）。close() 由调用方在
+ * 清理路径上负责调——包括失败和被信号中断的路径，否则 runner 退不干净。
+ */
+export function startExternalApiStub(): Promise<ExternalApiStub> {
+  const requests: string[] = [];
+  const routes = new Map<string, ExternalApiRouteHandler>();
+  const server = createServer((req, res) => {
+    void handle(req, res, baseUrl, requests, routes);
+  });
+  let closing: Promise<void> | undefined;
+  let baseUrl = "";
+
+  return new Promise((resolve, reject) => {
+    // 只在 listen 阶段接错误（端口被占等）；起来之后摘掉，真出错就当未捕获
+    // 异常暴露出来，不被已经 resolve 的 Promise 吞掉。
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        reject(new Error("外部服务桩没有拿到监听端口"));
+        return;
+      }
+      baseUrl = `http://127.0.0.1:${address.port}`;
+      resolve({
+        baseUrl,
+        requests,
+        route: (pathname, handler) => {
+          routes.set(pathname, handler);
+        },
+        // 可以重复调：第二次直接返回第一次的 Promise，不会再碰已经关掉的 server。
+        close: () => (closing ??= closeServer(server)),
+      });
+    });
+  });
+}
+
+async function handle(
+  req: IncomingMessage,
+  res: ServerResponse,
+  baseUrl: string,
+  requests: string[],
+  routes: ReadonlyMap<string, ExternalApiRouteHandler>,
+): Promise<void> {
+  const url = parseUrl(req.url, baseUrl);
+  // 控制路由：给另一个进程（Playwright）读请求记录用，不计入记录。
+  if (url !== undefined && url.pathname.startsWith(CONTROL_PREFIX)) {
+    if (req.method === "GET" && url.pathname === REQUESTS_PATH) {
+      const body = JSON.stringify(requests);
+      res
+        .writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body),
+        })
+        .end(body);
+      return;
+    }
+    res.writeHead(404).end();
+    return;
+  }
+
+  let body: Buffer;
+  try {
+    // 先把请求体读完再回：客户端还在发请求体时就回响应，有的客户端会当成
+    // 连接被重置。GET 没有请求体，这一步立即结束。
+    body = await readBody(req);
+  } catch {
+    // 请求体没传完连接就断了：这条连接已经不可用，响应发不出去，直接销毁。
+    req.destroy();
+    return;
+  }
+  if (url === undefined) {
+    // 请求行解析不出地址（极少见）：没有 pathname 可记，也谈不上路由。
+    res.writeHead(400).end();
+    return;
+  }
+  // 只记 pathname：查询串里有 key，请求头里有 secret 和用户输入的地址，
+  // 记录会经控制路由读进测试输出，这些都不能进去。
+  requests.push(url.pathname);
+
+  const handler = routes.get(url.pathname);
+  if (handler === undefined) {
+    res
+      .writeHead(503, { "Content-Type": "text/plain; charset=utf-8" })
+      .end("外部服务桩：这个路径没有注册路由，按上游不可用回 503");
+    return;
+  }
+  let result: ExternalApiResponse;
+  try {
+    result = await handler({ method: req.method ?? "", url, body });
+  } catch {
+    // 处理函数是测试代码，抛错不能带着 runner 进程一起崩；错误信息里可能
+    // 有请求内容，不带出来。
+    res
+      .writeHead(500, { "Content-Type": "text/plain; charset=utf-8" })
+      .end("外部服务桩：路由处理函数抛错");
+    return;
+  }
+  const headers: Record<string, string | number> = {
+    "Content-Length": Buffer.byteLength(result.body),
+  };
+  if (result.contentType !== undefined) {
+    headers["Content-Type"] = result.contentType;
+  }
+  res.writeHead(result.status ?? 200, headers).end(result.body);
+}
+
+/** 请求行里的地址配上桩自己的 origin 来解析；解析不了返回 undefined。 */
+function parseUrl(rawUrl: string | undefined, baseUrl: string): URL | undefined {
+  if (rawUrl === undefined) return undefined;
+  try {
+    return new URL(rawUrl, baseUrl);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 把请求体读成一个 Buffer；请求体没传完连接就断开时 reject。 */
+function readBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    req.on("error", reject);
+    req.on("close", () => {
+      // 正常结束时 end 先于 close；没等到 end 连接就关了，不会再有人 resolve / reject。
+      if (!req.complete) {
+        reject(new Error("外部服务桩：请求体没传完连接就断了"));
+      }
+    });
+    req.on("end", () => {
+      resolve(Buffer.concat(chunks));
+    });
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+    // 服务进程的 fetch 连接池留着 keep-alive 空闲连接时不主动断，不强制
+    // 关掉，close 的回调可能一直等不到。
+    server.closeAllConnections();
+  });
+}

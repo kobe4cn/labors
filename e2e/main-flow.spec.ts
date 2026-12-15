@@ -30,6 +30,7 @@ import {
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, repo } from "./support/db";
+import { stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import {
@@ -687,11 +688,15 @@ test.describe.serial("主链路", () => {
 
   // #829：Requester 地址查询资源路由（无可见页面，发布页的补全交互在 #441
   // 拆 3/3 接上）。用浏览器 context 带登录 cookie 直接 POST，断言状态码、
-  // 响应头和响应体。e2e 环境没配 ADDRESSFINDER_*，两个 intent 都回落
-  // unavailable（200，不报 500）；每个响应都带 Cache-Control: private, no-store。
-  test("地址查询资源路由：requester-1 直接 POST suggest / resolve 得 200 unavailable 且不缓存（#829）", async () => {
+  // 响应头和响应体。#1358（#1302 的 E2）起 e2e 环境的补全是开启的：上游
+  // 指向进程内外部服务桩，一律 503，两个 intent 的上游调用都失败、回落
+  // unavailable（200，不报 500，和补全关闭时一样）；每个响应都带
+  // Cache-Control: private, no-store。两个请求都真的打到了桩上：桩的请求
+  // 记录里新增的恰好是两个上游路径（记录只有 pathname，不含查询串里的 key）。
+  test("地址查询资源路由：上游 503 时 requester-1 直接 POST suggest / resolve 仍得 200 unavailable 且不缓存（#829）", async () => {
     const page = requesterPage!;
     const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const requestsBefore = await stubRequests();
 
     const suggest = await page.request.post("/requester/address-lookup", {
       form: { intent: "suggest", q: "Queen St" },
@@ -708,6 +713,12 @@ test.describe.serial("主链路", () => {
     expect(resolve.status()).toBe(200);
     expect(await resolve.json()).toEqual({ status: "unavailable" });
     expect(resolve.headers()["cache-control"]).toBe("private, no-store");
+
+    expect(await stubRequests()).toEqual([
+      ...requestsBefore,
+      "/api/nz/address/autocomplete",
+      "/api/nz/address/metadata",
+    ]);
   });
 
   test("发布页：生产构建没有支付网关，显示 Online payments are not available yet", async () => {
@@ -912,8 +923,9 @@ test.describe.serial("主链路", () => {
 
   // #598：送货字段组只在 Category 选 Delivery 时渲染（条件渲染而非 CSS
   // 隐藏——改选别的 Category 后请求体里不能带这组字段）。生产构建没有
-  // 支付网关，UI 发布 / 确认步骤走不到（下面的 test.fixme），这里看渲染
-  // 与双语；400 回填与确认步骤的断言由路由测试与浏览器验收覆盖。
+  // 支付网关，UI 发布走不到（下面的 test.fixme），这里看渲染与双语；400
+  // 回填的断言由路由测试覆盖，确认步骤不带 intent 就走得到（见下面的
+  // #1358 用例）。
   test("发布页：选 Delivery 出现送货字段与地址小标题，改选 Plumbing 消失（#598）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
@@ -948,11 +960,21 @@ test.describe.serial("主链路", () => {
     }
     await expect(page.getByLabel("Street address")).toBeVisible();
 
-    // #830：e2e 把 ADDRESSFINDER_* 置空（e2e/run.ts），补全关闭——没有
-    // 候选下拉，也没有 AddressFinder 隐私说明，取货地址四字段照常手动
-    // 输入（候选下拉的交互路径要配真实 Key 才走得到，见 #441 后续项）。
-    await expect(page.getByLabel("Address suggestions")).toHaveCount(0);
-    await expect(page.getByText(/AddressFinder/)).toHaveCount(0);
+    // #830 / #1358：e2e 的服务进程配了假的 ADDRESSFINDER_* 凭据、上游指向
+    // 外部服务桩（e2e/run.ts），补全开启——街道输入框是 combobox，隐私
+    // 说明点名 AddressFinder，候选列表的容器常驻 DOM（没候选时带 hidden
+    // 类，所以带 includeHidden 数）。输入后候选为 0、手填照常往下走，见
+    // 下面的 #1358 用例。
+    await expect(
+      page.getByRole("combobox", { name: "Street address", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("listbox", {
+        name: "Address suggestions",
+        includeHidden: true,
+      }),
+    ).toHaveCount(1);
+    await expect(page.getByText(/AddressFinder/)).toBeVisible();
 
     // zh-CN：小标题与送货字段是中文（下拉 label 也换了，改按 name 选）。
     await switchLang(page, "zh-CN", "/requester/jobs/new");
@@ -969,6 +991,101 @@ test.describe.serial("主链路", () => {
     await expect(
       page.locator('select[name="categoryId"] option[value="plumbing"]'),
     ).toHaveText("Plumbing");
+  });
+
+  // #1358（#1302 的 E2）：e2e 的服务进程配了假的 ADDRESSFINDER_* 凭据、上游
+  // 指向 e2e/run.ts 起的进程内外部服务桩（一律 503），所以补全是开启的：
+  // 发布页出现补全界面，输入后候选为 0，手填地址照常进入发布前的 review
+  // 确认步骤。生产构建没有支付网关，真正发布（intent=publish）是 503，见
+  // 下面的 test.fixme。最后读桩的请求记录：autocomplete 请求确实打到了桩
+  // 上，没有出外网去请求 AddressFinder。
+  test("发布页：地址补全开启但上游 503——候选为 0，手填地址照常进入 review 确认步骤（#1358）", async () => {
+    const page = requesterPage!;
+    const requestsBefore = await stubRequests();
+    // networkidle 等 JS 加载完、hydration 结束（同上面账号页用例的写法）：
+    // 输入要被已水合的受控组件接住，才会触发 suggest。
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+
+    // 补全开启：街道输入框是 combobox（下拉没展开），隐私说明点名
+    // AddressFinder。候选列表的容器常驻 DOM、没候选时带 hidden 类，所以
+    // 带 includeHidden 数：先断言恰好 1 个，再数里面的 option。
+    const street = page.getByRole("combobox", {
+      name: "Street address",
+      exact: true,
+    });
+    const listbox = page.getByRole("listbox", {
+      name: "Address suggestions",
+      includeHidden: true,
+    });
+    await expect(street).toBeVisible();
+    await expect(street).toHaveAttribute("aria-expanded", "false");
+    await expect(page.getByText(/AddressFinder/)).toBeVisible();
+    await expect(listbox).toHaveCount(1);
+    await expect(listbox).toBeHidden();
+
+    // 输入 3 个以上字符、防抖约 300ms 后发 suggest：fetcher 的数据请求带
+    // .data 后缀，按 pathname 前缀等这一次响应。
+    const suggest = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/address-lookup"),
+    );
+    await street.fill("1 Queen");
+    const suggestResponse = await suggest;
+    expect(suggestResponse.status()).toBe(200);
+    expect(suggestResponse.headers()["cache-control"]).toBe(
+      "private, no-store",
+    );
+    // 上游 503：响应是 unavailable，没有任何候选可渲染。等网络空闲
+    //（响应之后至少 500ms 没有新请求）再查 DOM，不在 fetcher 处理响应
+    // 之前就数 option。
+    await page.waitForLoadState("networkidle");
+    await expect(listbox).toHaveCount(1);
+    await expect(listbox.getByRole("option")).toHaveCount(0);
+    await expect(street).toHaveAttribute("aria-expanded", "false");
+
+    // 手填地址四字段（suburb 用内置中心点表里有的 LINZ 规范名，确认步骤
+    // 不出「可能看不到」提示）和其余必填字段，时间窗用 loader 的默认值。
+    await street.fill("1 Main St");
+    await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
+    await page.getByLabel("City", { exact: true }).fill("Auckland");
+    await page.getByLabel("Postcode", { exact: true }).fill("1062");
+    await page.getByLabel("Job title").fill("Address autocomplete e2e");
+    await page
+      .getByLabel("Description")
+      .fill("Autocomplete is on, the upstream stub answers 503.");
+    await page.getByLabel("Category").selectOption("plumbing");
+    await page.getByLabel("Job price").fill("150");
+
+    // 生产构建没有支付网关：页面不渲染提交按钮（#396 起确认步骤的付款
+    // 按钮按 paymentsAvailable 隐藏）。不带 submitter 的 requestSubmit()
+    // 没有 intent，走 action 的 review 分支：只校验、不扣款、不写库。
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(200);
+    await page.waitForLoadState("networkidle");
+
+    // 进入 review 确认视图：标题出现（先断言恰好 1 个），可编辑的表单
+    // 字段不再渲染，手填的街道地址原样带进了确认视图的 hidden 字段。
+    const reviewTitle = page.getByText("Review your job", { exact: true });
+    await expect(reviewTitle).toHaveCount(1);
+    await expect(reviewTitle).toBeVisible();
+    await expect(page.getByLabel("Job title")).toHaveCount(0);
+    await expect(
+      page.locator('form input[name="addressStreet"]'),
+    ).toHaveValue("1 Main St");
+
+    // 桩收到了 autocomplete 请求（证明没出外网）。记录跨用例累积，只看这
+    // 个用例的增量；记录里只有 pathname，不带查询串。
+    const requests = (await stubRequests()).slice(requestsBefore.length);
+    expect(requests).toContain("/api/nz/address/autocomplete");
+    expect(requests.filter((pathname) => pathname.includes("?"))).toEqual([]);
   });
 
   // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有

@@ -52,7 +52,12 @@
 // 它，生产构建走真实的 S3PhotoStore——CI 和沙箱不需要 docker / MinIO，
 // 沙箱也连不到宿主机上的对象存储。桩在文件底部的顶层 try 里先于一切
 // 服务起，finally 里停完服务后关（含失败路径）。
-// 结束时无论成败都关掉服务和 S3 桩；失败时打印每条断言和服务端日志。
+//
+// 地址补全（#1358，#1302 的 E2）：同一个位置另起一个进程内外部服务桩
+// （scripts/external-api-stub.ts），起的服务进程 ADDRESSFINDER_* 显式给
+// 假凭据、ADDRESSFINDER_API_BASE 指向它——补全是开启的，带假凭据的请求
+// 全部打到桩（一律 503），不连外网，也不会读到本地 .env 里的真 Key。
+// 结束时无论成败都关掉服务和两个桩；失败时打印每条断言和服务端日志。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
@@ -80,6 +85,11 @@ import { runMigrations } from "../app/db/migrate";
 import { createS3Client, S3PhotoStore } from "../app/photos/s3-photo-store";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "../app/worker/bank-account-crypto.server";
+import {
+  addressFinderEnv,
+  startExternalApiStub,
+  type ExternalApiStub,
+} from "./external-api-stub";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -113,6 +123,19 @@ function stub(): S3Stub {
     throw new Error("S3 桩还没起：startS3Stub() 必须先于起任何服务、预置任何照片");
   }
   return s3Stub;
+}
+
+/**
+ * 本进程的外部服务桩（#1358），起停顺序同 S3 桩：经 apiStub() 取，那时
+ * 还没起是编排顺序写错了，直接抛错，不回落到官方上游地址。
+ */
+let externalApiStub: ExternalApiStub | undefined;
+
+function apiStub(): ExternalApiStub {
+  if (externalApiStub === undefined) {
+    throw new Error("外部服务桩还没起：startExternalApiStub() 必须先于起任何服务");
+  }
+  return externalApiStub;
 }
 
 /**
@@ -264,11 +287,12 @@ class ProdServer {
           AWS_SMS_ACCESS_KEY_ID: "smoke-fake",
           AWS_SMS_SECRET_ACCESS_KEY: "smoke-fake-secret",
           AWS_SMS_ORIGINATION_IDENTITY: "smoke-fake-pool",
-          // ADDRESSFINDER_* 显式置空（#949 验收）：readAddressEnv 在变量缺键时会读
-          // 本地 .env，配了真 Key 时测试会真打 AddressFinder（违反 #441「测试和
-          // CI 用 fake、不依赖外部网络」）。空串按「没配」处理，补全返回 unavailable。
-          ADDRESSFINDER_KEY: "",
-          ADDRESSFINDER_SECRET: "",
+          // 地址补全开启（#1358，#1302 的 E2），上游指向本进程起的外部服务桩：
+          // 三个变量都显式给值——readAddressEnv 在变量缺键时会读本地 .env，
+          // 配了真 Key 时测试会真打 AddressFinder（违反 #441「测试和 CI 用
+          // fake、不依赖外部网络」）。凭据是假的，请求全部打到桩（一律 503）。
+          // 冒烟没有用例打地址查询，不对桩收到的请求数断言。
+          ...addressFinderEnv(apiStub()),
           // Stripe 密钥配假值（#1010、#1179 验收）：不能留 undefined——
           // marketplace.server 的 readStripeEnv 在缺键时会读本地 .env；
           // 配了假值（sk_test_/pk_test_ 测试密钥）生产发布要能走收款分支，
@@ -1507,6 +1531,7 @@ async function main(): Promise<void> {
 try {
   // 先于一切服务起：起不来就进 catch 记成失败，这时还没有服务要停。
   s3Stub = await startS3Stub();
+  externalApiStub = await startExternalApiStub();
   await main();
 } catch (error) {
   failures.push(`冒烟没有跑完：${String(error)}`);
@@ -1520,6 +1545,9 @@ try {
   photoClient?.destroy();
   await s3Stub?.close().catch((error: unknown) => {
     console.error(`关闭 S3 桩失败：${String(error)}`);
+  });
+  await externalApiStub?.close().catch((error: unknown) => {
+    console.error(`关闭外部服务桩失败：${String(error)}`);
   });
 }
 

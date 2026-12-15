@@ -367,3 +367,156 @@ describe("createAddressFinderLookup · 查询编码与日志（#938 验收补测
     }
   });
 });
+
+// #1358（#1302 的 E2）：可选的上游地址 apiBase——e2e / smoke 把上游指到
+// 本地桩用。配了就把 autocomplete / metadata 请求发到「apiBase + 原来的
+// 路径」，路径、查询参数、请求头都不变；不传（含显式 undefined）仍是
+// 官方地址。值本身合不合规由接线处的 parseApiBaseUrl 把关
+// （app/address/address-lookup.server.test.ts）。
+describe("createAddressFinderLookup · 可选的上游地址 apiBase（#1358）", () => {
+  const API_BASE = new URL("http://127.0.0.1:4010");
+  /** 一份响应体同时带候选和地址详情：suggest / details 都能解析成功。 */
+  const BODY = {
+    completions: [{ a: "1 Bayswater Lane, Bayswater, Auckland 0620", pxid: "pxid-1" }],
+    a: "1 Bayswater Lane, Bayswater, Auckland 0620",
+    suburb: "Bayswater",
+    city: "Auckland",
+    postcode: "0620",
+  };
+
+  /** 两种上游：配了本机地址，和没配（显式传 undefined）。 */
+  const bases = [
+    { label: "配了 apiBase", apiBase: API_BASE, origin: "http://127.0.0.1:4010" },
+    {
+      label: "不传（undefined）",
+      apiBase: undefined,
+      origin: "https://api.addressfinder.nz",
+    },
+  ];
+
+  function lookupWith(
+    fetchMock: (input: string, init: RequestInit) => Promise<Response>,
+    apiBase: URL | undefined,
+  ) {
+    return createAddressFinderLookup({
+      key: KEY,
+      secret: SECRET,
+      fetch: fetchMock,
+      apiBase,
+    });
+  }
+
+  /** 注入的 fetch 只用来记 URL 和请求头：响应体固定是 BODY。 */
+  function recordingFetch() {
+    return vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(JSON.stringify(BODY), { status: 200 }),
+    );
+  }
+
+  it.each(bases)(
+    "$label：suggest 打到 $origin/api/nz/address/autocomplete，查询参数和请求头不变",
+    async ({ apiBase, origin }) => {
+      const fetchMock = recordingFetch();
+      const lookup = lookupWith(fetchMock, apiBase);
+
+      const result = await lookup.suggest("1 bays");
+
+      expect(result).toEqual({
+        ok: true,
+        suggestions: [
+          { id: "pxid-1", label: "1 Bayswater Lane, Bayswater, Auckland 0620" },
+        ],
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0];
+      const parsed = new URL(url);
+      expect(parsed.origin + parsed.pathname).toBe(
+        `${origin}/api/nz/address/autocomplete`,
+      );
+      expect(parsed.searchParams.get("q")).toBe("1 bays");
+      expect(parsed.searchParams.get("format")).toBe("json");
+      expect(parsed.searchParams.get("key")).toBe(KEY);
+      expect(parsed.searchParams.has("secret")).toBe(false);
+      expect(url).not.toContain(SECRET);
+      expect(new Headers(init.headers).get("Authorization")).toBe(SECRET);
+    },
+  );
+
+  it.each(bases)(
+    "$label：details 打到 $origin/api/nz/address/metadata，查询参数和请求头不变",
+    async ({ apiBase, origin }) => {
+      const fetchMock = recordingFetch();
+      const lookup = lookupWith(fetchMock, apiBase);
+
+      const result = await lookup.details("pxid-1");
+
+      expect(result).toEqual({
+        ok: true,
+        address: {
+          street: "1 Bayswater Lane",
+          suburb: "Bayswater",
+          city: "Auckland",
+          postcode: "0620",
+        },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0];
+      const parsed = new URL(url);
+      expect(parsed.origin + parsed.pathname).toBe(
+        `${origin}/api/nz/address/metadata`,
+      );
+      expect(parsed.searchParams.get("pxid")).toBe("pxid-1");
+      expect(parsed.searchParams.get("format")).toBe("json");
+      expect(parsed.searchParams.get("key")).toBe(KEY);
+      expect(parsed.searchParams.has("secret")).toBe(false);
+      expect(url).not.toContain(SECRET);
+      expect(new Headers(init.headers).get("Authorization")).toBe(SECRET);
+    },
+  );
+
+  it("apiBase 自带路径时也只用它的协议、主机、端口：路径仍是原来的，不拼在它后面", async () => {
+    const fetchMock = recordingFetch();
+    const lookup = lookupWith(
+      fetchMock,
+      // 接线处的 parseApiBaseUrl 不会放行带路径的值；这里是适配器自己的契约。
+      new URL("http://127.0.0.1:4010/some/prefix"),
+    );
+
+    await lookup.suggest("1 bays");
+    await lookup.details("pxid-1");
+
+    const urls = fetchMock.mock.calls.map(([url]) => {
+      const parsed = new URL(url);
+      return parsed.origin + parsed.pathname;
+    });
+    expect(urls).toEqual([
+      "http://127.0.0.1:4010/api/nz/address/autocomplete",
+      "http://127.0.0.1:4010/api/nz/address/metadata",
+    ]);
+  });
+
+  it("上游 503（本地桩的默认响应）：立即返回 { ok: false }、不抛错，响应体只取消不读", async () => {
+    // 每个响应的 body.cancel 各记一次调用：只断言「被调过」的话，第二次
+    // 调用漏掉也不会红。
+    const cancels: Array<ReturnType<typeof vi.spyOn>> = [];
+    const fetchMock = vi.fn(async () => {
+      const response = new Response("stub: upstream unavailable", { status: 503 });
+      if (response.body === null) {
+        throw new Error("期望 503 响应带 body");
+      }
+      cancels.push(vi.spyOn(response.body, "cancel"));
+      return response;
+    });
+    const lookup = lookupWith(fetchMock, API_BASE);
+
+    await expect(lookup.suggest("1 Queen")).resolves.toEqual({ ok: false });
+    await expect(lookup.details("pxid-1")).resolves.toEqual({ ok: false });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(cancels).toHaveLength(2);
+    for (const cancel of cancels) {
+      expect(cancel).toHaveBeenCalledTimes(1);
+    }
+  });
+});

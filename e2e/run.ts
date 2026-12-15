@@ -22,6 +22,13 @@
 // 预置的照片传到同一个桩、同一个 bucket，服务端的 /photos/:ref 才读得到。
 // PHOTO_DIR 不再给值（照片不落盘）：宿主机有 .env 时照片模块会为它读一次
 // .env，但 loadEnvFile 不覆盖已有的变量，S3_* 仍是桩的值。
+//
+// 地址补全（#1358，#1302 的 E2）：本进程另起一个进程内外部服务桩
+// （scripts/external-api-stub.ts），服务进程的 ADDRESSFINDER_* 显式给假
+// 凭据、ADDRESSFINDER_API_BASE 指向它——补全在 e2e 里是开启的，带假凭据
+// 的请求全部打到桩（一律 503），不连外网、也不会读到本地 .env 里的真
+// Key。桩地址经 EXTERNAL_API_STUB_URL 传给测试进程，spec 通过桩的控制
+// 路由读请求记录。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer, request as httpRequest } from "node:http";
@@ -37,6 +44,11 @@ import { PostgresRepository } from "../app/db/postgres-repository";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
 import { createSignalHandler, once } from "../scripts/e2e-cleanup";
 import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
+import {
+  addressFinderEnv,
+  startExternalApiStub,
+  type ExternalApiStub,
+} from "../scripts/external-api-stub";
 import { s3Env, startS3Stub, type S3Stub } from "../scripts/s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -308,11 +320,12 @@ async function main(): Promise<number> {
     await admin.end();
   }
 
-  // 这几步也可能失败（连不上库、S3 桩起不来、端口探测出错），失败时同样
-  // 要清理：DROP 刚建的临时库、关掉已经起好的 S3 桩。所以都放进
+  // 这几步也可能失败（连不上库、S3 桩 / 外部服务桩起不来、端口探测出错），
+  // 失败时同样要清理：DROP 刚建的临时库、关掉已经起好的两个桩。所以都放进
   // try/finally，用 let + undefined 让 cleanup 判空。
   let pool: Pool | undefined;
   let s3Stub: S3Stub | undefined;
+  let apiStub: ExternalApiStub | undefined;
   let port: number | undefined;
   let server: ProdServer | undefined;
   let exitCode = 1;
@@ -369,12 +382,18 @@ async function main(): Promise<number> {
         console.error(`关闭 S3 桩失败：${String(error)}`);
       });
     }
+    if (apiStub) {
+      await apiStub.close().catch((error: unknown) => {
+        console.error(`关闭外部服务桩失败：${String(error)}`);
+      });
+    }
   });
   runCleanup = cleanup;
 
   try {
     pool = new Pool({ connectionString: databaseUrl });
     s3Stub = await startS3Stub();
+    apiStub = await startExternalApiStub();
     port = await freePort();
     // baseURL 必须是 localhost（Chromium 只对 localhost 放宽 Secure cookie），
     // APP_ORIGIN 构建时写进 allowedActionOrigins，所以先定端口再构建。
@@ -440,11 +459,12 @@ async function main(): Promise<number> {
       AWS_SMS_ACCESS_KEY_ID: "e2e-fake",
       AWS_SMS_SECRET_ACCESS_KEY: "e2e-fake-secret",
       AWS_SMS_ORIGINATION_IDENTITY: "e2e-fake-pool",
-      // ADDRESSFINDER_* 显式置空（#949 验收）：readAddressEnv 在变量缺键时会读
-      // 本地 .env，配了真 Key 时测试会真打 AddressFinder（违反 #441「测试和
-      // CI 用 fake、不依赖外部网络」）。空串按「没配」处理，补全返回 unavailable。
-      ADDRESSFINDER_KEY: "",
-      ADDRESSFINDER_SECRET: "",
+      // 地址补全开启（#1358，#1302 的 E2），上游指向本进程起的外部服务桩：
+      // 三个变量都显式给值——readAddressEnv 在变量缺键时会读本地 .env，配了
+      // 真 Key 时测试会真打 AddressFinder（违反 #441「测试和 CI 用 fake、不
+      // 依赖外部网络」）。凭据是假的，请求全部打到桩（一律 503），补全返回
+      // unavailable：候选为 0，手填地址照常往下走。
+      ...addressFinderEnv(apiStub),
       // STRIPE_* 同理显式置空（#1319 验收）：readStripeEnv 缺键时也读本地
       // .env，配了真密钥时管理员 intent=start 会真去 Stripe 建 Customer /
       // SetupIntent。空串按「没配」处理，收款开关关闭，start 得 503。
@@ -467,7 +487,8 @@ async function main(): Promise<number> {
     // 测试进程要拿同一套 SESSION_SECRET / DATABASE_URL / S3_*：
     // SESSION_SECRET 在 import app/auth/* 之前就必须就位，验证码哈希才与
     // 服务端一致；S3_* 让 support/db.ts 的照片存储和服务端指向同一个桩、
-    // 同一个 bucket。
+    // 同一个 bucket。EXTERNAL_API_STUB_URL 让 spec 能读外部服务桩的请求
+    // 记录（GET /__stub/requests），断言上游请求确实打到了桩上。
     exitCode = await runInherit(
       "npx",
       ["playwright", "test", ...process.argv.slice(2)],
@@ -477,6 +498,7 @@ async function main(): Promise<number> {
         SESSION_SECRET: sessionSecret,
         DATABASE_URL: databaseUrl,
         ...s3Env(s3Stub),
+        EXTERNAL_API_STUB_URL: apiStub.baseUrl,
       },
     );
     if (exitCode !== 0 && server) {

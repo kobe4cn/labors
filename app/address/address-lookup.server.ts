@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 
+import { parseApiBaseUrl } from "../config/api-base-url";
 import type { AddressLookup } from "../core/ports";
 import { createAddressFinderLookup } from "./addressfinder.server";
 
@@ -10,6 +11,12 @@ import { createAddressFinderLookup } from "./addressfinder.server";
  * 手动输入）。「不可用」是唯一允许的生产缺配置状态：开发和生产都
  * 不抛错（ADR 0011 对 PROJECT.md「生产环境缺配置就失败」的例外）；
  * 只配一部分是配置错误，开发和生产都抛错，早暴露。
+ *
+ * 可选的 ADDRESSFINDER_API_BASE（#1358，#1302 的 E2）是上游地址：两个
+ * 凭据都配了才读它，不参与「全配 / 全不配」的判定。不配用官方地址；
+ * 配了必须过 parseApiBaseUrl（app/config/api-base-url.ts），开发和生产
+ * 都一样，不合规就在这里抛错——带密钥的请求不能发到没校验过的地址
+ * （先例：app/core/marketplace.server.ts 的 STRIPE_API_BASE）。
  *
  * 顶层不读环境变量、不建实例：路由模块在 `npm run build` 时会被静态
  * 执行（collect exports），此时读 env 会把构建环境当运行环境
@@ -59,6 +66,15 @@ function trimAddressEnv(
   return value === undefined ? undefined : value.trim();
 }
 
+// 上游地址 ADDRESSFINDER_API_BASE 不在 ADDRESS_LOOKUP_ENV_VARS 里（那个
+// 列表决定「全配 / 全不配」），只在两个凭据都配了时读。和凭据一样先去
+// 首尾空白、只有空白按没配：parseApiBaseUrl 只把 undefined 和空串当没配，
+// 原样传一个带空白的合法地址会抛错。
+function trimAddressApiBaseEnv(): string | undefined {
+  const value = process.env.ADDRESSFINDER_API_BASE?.trim();
+  return value === undefined || value === "" ? undefined : value;
+}
+
 export function getServerAddressLookup(): AddressLookup {
   if (singleton !== undefined) {
     return singleton;
@@ -69,7 +85,15 @@ export function getServerAddressLookup(): AddressLookup {
   // 报错只列变量名，不带任何变量的值（凭据不进日志）。
   const missing = ADDRESS_LOOKUP_ENV_VARS.filter((name) => !trimAddressEnv(name));
   if (key && secret) {
-    singleton = createAddressFinderLookup({ key, secret });
+    singleton = createAddressFinderLookup({
+      key,
+      secret,
+      // 报错只写变量名和规则，不拼接值（parseApiBaseUrl 的约定）。
+      apiBase: parseApiBaseUrl(
+        "ADDRESSFINDER_API_BASE",
+        trimAddressApiBaseEnv(),
+      ),
+    });
   } else if (missing.length === ADDRESS_LOOKUP_ENV_VARS.length) {
     // 全不配：功能关闭，开发和生产都照常发布（ADR 0011 的例外）。
     singleton = unavailableAddressLookup;

@@ -5,6 +5,11 @@
 // 全绿（浏览器上传照片、/photos/:ref 取回的生产构建由 e2e 验证）。接线只在
 // 这一个脚本的源码里，脚本一 import 就 build、起服务，没法经公开接口观察，
 // 所以照 app/conventions.test.ts 的做法读源码断言。
+//
+// 地址补全接线（#1358，#1302 的 E2）同理：冒烟没有用例打地址查询，把
+// spawnServer 里的 ADDRESSFINDER_* 换回显式置空（补全关闭）或漏起外部服务
+// 桩，冒烟照样全绿——而服务进程会带着没校验过的上游地址、或回落去读本地
+// .env 里的真 Key。
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
@@ -37,5 +42,36 @@ describe("smoke:prod 的照片存储接线", () => {
   it("不再用磁盘照片存储：两处预置照片都走指向同一个桩的 photoStore()", () => {
     expect(source).not.toContain("DiskPhotoStore");
     expect(source.match(/photos: photoStore\(\)/g)).toHaveLength(2);
+  });
+});
+
+describe("smoke:prod 的地址补全接线", () => {
+  it("起的服务进程的 env 带指向进程内外部服务桩的 ADDRESSFINDER_*", () => {
+    expect(spawnServerBody()).toContain("...addressFinderEnv(apiStub())");
+  });
+
+  it("ADDRESSFINDER_* 排在 ...envOverrides 之前：个别服务仍能显式改写变量", () => {
+    const body = spawnServerBody();
+    const addressFinder = body.indexOf("...addressFinderEnv(apiStub())");
+    const overrides = body.indexOf("...envOverrides");
+    expect(addressFinder).toBeGreaterThan(-1);
+    expect(overrides).toBeGreaterThan(addressFinder);
+  });
+
+  it("不再显式置空 ADDRESSFINDER_KEY / ADDRESSFINDER_SECRET：置空会把补全关掉", () => {
+    expect(source).not.toMatch(/ADDRESSFINDER_(KEY|SECRET)\s*:/);
+    expect(source.match(/\.\.\.addressFinderEnv\(apiStub\(\)\)/g)).toHaveLength(1);
+  });
+
+  it("外部服务桩先于 main() 起、finally 里在停完服务之后关", () => {
+    const start = source.indexOf("externalApiStub = await startExternalApiStub();");
+    const main = source.indexOf("await main();");
+    // 定位不到就让断言失败：否则 indexOf 返回 -1，下面的比较会空过。
+    expect(start).toBeGreaterThan(-1);
+    expect(main).toBeGreaterThan(start);
+    const final = source.indexOf("} finally {", main);
+    const close = source.lastIndexOf("await externalApiStub?.close()");
+    expect(final).toBeGreaterThan(main);
+    expect(close).toBeGreaterThan(final);
   });
 });
