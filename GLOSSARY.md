@@ -134,6 +134,10 @@ _Avoid_: 投诉、Complaint、Claim
 Operator 在裁决 Dispute 时对 Requester 打的恶意标记，须写明理由，普通运营与财务都可以打，也都可以附理由撤销，打和撤都留审计记录。被标记的 Requester 发布的 Job，Worker 在 Grab 前会看到一条中性的风险提示，不含标记理由等细节。
 _Avoid_: 黑名单、Block、Ban、恶意买家
 
+**Ban**:
+Operator 暂停某个 Worker 接新单的处罚，须写明理由（Worker 可见），可设到期日，不设则持续到解除，到期自动失效；普通运营与财务都可以下 Ban，也都可以附理由提前解除，下和解都留审计记录并给 Worker 发站内通知。Ban 期间 Worker 不能 Grab、Auto-Grab Rule 不触发、不能进入 Priority Window，也不能被另派 Warranty Claim 的返修；已有的 Assignment 照常完成、验收和结算，登录、Payout 和自己 Assignment 的质保返修不受影响。Requester 看不到 Worker 被 Ban。
+_Avoid_: 封号、Suspension、Block（Block 指 Requester 拉黑 Worker）
+
 **Cancellation**:
 Requester 在 Assignment 期间撤销 Job；Worker 已 Check-in 时需支付 Call-out Fee。
 _Avoid_: 撤单、Refund request
