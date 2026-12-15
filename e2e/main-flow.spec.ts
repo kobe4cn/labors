@@ -2420,12 +2420,23 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // Assignment 聊天页（#105，票面 Browser check）：直开 /assignments/:id/chat
-  //（入口链接不在本票范围），Grabbed 时双方可发。先 worker-1 发一条，
-  // 下一个用例 requester 在同一页看到并回复。
-  test("worker-1 直开 Assignment 聊天页：空状态，发送后消息出现（#105）", async () => {
+  // Assignment 聊天页（#105，票面 Browser check）：Grabbed 时双方可发。先
+  // worker-1 发一条，下一个用例 requester 在同一页看到并回复。
+  // 入口与返回（#1528 聊天入口 1/3，票面 Browser check）：不再直开
+  // /assignments/:id/chat，从 Assignment 详情页的「聊天」链接点进去（按角色
+  // 找链接：名字重复 Playwright 直接报错），发完再点「Back to details」
+  // 回到详情页。
+  test("worker-1 从 Assignment 详情页点「聊天」进入聊天页：空状态，发送后消息出现，再返回详情（#105、#1528）", async () => {
     const page = workerPage!;
-    await page.goto(`/assignments/${assignmentId}/chat`);
+    await page.goto(`/worker/assignments/${assignmentId}`);
+
+    const chatLink = page.getByRole("link", { name: "Chat", exact: true });
+    await expect(chatLink).toHaveAttribute(
+      "href",
+      `/assignments/${assignmentId}/chat`,
+    );
+    await chatLink.click();
+    await expect(page).toHaveURL(`/assignments/${assignmentId}/chat`);
 
     // 外壳与空状态：没有消息时显示空状态卡，发送表单在。
     await expect(
@@ -2459,9 +2470,25 @@ test.describe.serial("主链路", () => {
     // 切回英文，不把语言偏好漏给后面的用例。
     await switchLang(page, "en", `/assignments/${assignmentId}/chat`);
     await expect(page.getByPlaceholder("Type a message")).toBeVisible();
+
+    // 返回详情（#1528）：Worker 的返回链接指向这张 Assignment 的详情页，
+    // 点击后回到详情（等 URL 变完再断言标题，避免在旧页面上空过）。
+    const backToDetail = page.getByRole("link", {
+      name: "Back to details",
+      exact: true,
+    });
+    await expect(backToDetail).toHaveAttribute(
+      "href",
+      `/worker/assignments/${assignmentId}`,
+    );
+    await backToDetail.click();
+    await expect(page).toHaveURL(`/worker/assignments/${assignmentId}`);
+    await expect(
+      page.getByRole("link", { name: "Chat", exact: true }),
+    ).toBeVisible();
   });
 
-  test("requester-1 打开同一聊天页：看到 worker 的消息并回复（#105）", async () => {
+  test("requester-1 打开同一聊天页：看到 worker 的消息并回复，再返回 Job 详情（#105、#1528）", async () => {
     const page = requesterPage!;
     await page.goto(`/assignments/${assignmentId}/chat`);
 
@@ -2484,6 +2511,17 @@ test.describe.serial("主链路", () => {
     await expect(reply.locator("p.text-xs")).toContainText("Requester");
     await expect(page.getByText("Hello from worker")).toBeVisible();
     await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
+
+    // 返回详情（#1528）：Requester 的返回链接指向这张 Job 的详情页，点击后
+    // 回到详情。Requester 详情页上的聊天入口是下一张子票（#1529），这里
+    // 只走返回方向。
+    const backToDetail = page.getByRole("link", {
+      name: "Back to details",
+      exact: true,
+    });
+    await expect(backToDetail).toHaveAttribute("href", `/requester/jobs/${jobId}`);
+    await backToDetail.click();
+    await expect(page).toHaveURL(`/requester/jobs/${jobId}`);
   });
 
   // 站内通知 5a（#836，票面 Browser check）：上一用例 requester 回复后
