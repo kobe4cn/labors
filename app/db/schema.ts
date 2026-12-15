@@ -1081,10 +1081,13 @@ export const workerProfiles = pgTable(
  * Worker 收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
  * 按 user_id 覆盖保存（upsert）。独立于 worker_profiles 和 users
  * （saveWorkerProfile 整行覆盖且 home_suburb 必填，没填资料的 Worker
- * 也需要能先绑定银行账户）。按 #1305 的决定 C，完整账号先明文存进
- * 单独的这张表（规范化后的 `BB-bbbb-AAAAAAA-SSS`），只有财务路由和
- * 导出能读完整账号，不进日志、不进错误信息，页面只显示掩码；应用层
- * 加密另见 #1329。
+ * 也需要能先绑定银行账户）。完整账号是规范化后的 `BB-bbbb-AAAAAAA-SSS`，
+ * 只有财务路由和导出能读完整账号（唯一的解密读取入口是
+ * listWorkerBankAccountsForPayout），不进日志、不进错误信息，页面只显示
+ * 掩码。应用层加密（#1329）的 expand 阶段（#1461）已加上密文列
+ * account_number_ciphertext（以 userId 作 AAD）和掩码列
+ * account_number_masked；明文列 account_number 在回填、轮换之前照写，
+ * 删列在 #1379。
  */
 export const workerBankAccounts = pgTable("worker_bank_accounts", {
   userId: text("user_id")
@@ -1092,6 +1095,10 @@ export const workerBankAccounts = pgTable("worker_bank_accounts", {
     .references(() => users.id),
   accountName: text("account_name").notNull(),
   accountNumber: text("account_number").notNull(),
+  /** 完整账号的密文（`v<版本>:<iv>:<tag>:<密文>`）；回填前的旧行为空。 */
+  accountNumberCiphertext: text("account_number_ciphertext"),
+  /** 页面展示用的掩码（maskNzBankAccount 的结果）；回填前的旧行为空。 */
+  accountNumberMasked: text("account_number_masked"),
   updatedAt: at("updated_at"),
 });
 

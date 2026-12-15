@@ -102,7 +102,13 @@ import { describePg, pgTestUrl, truncateAll } from "./test-db";
 import { createPgListener } from "./pg-listener";
 import type { ListenerTimers } from "./pg-listener";
 import { allMaliciousStrings } from "../test/malicious-inputs";
+import {
+  PRODUCTION_BANK_ACCOUNT_KEYS,
+  testBankAccountKey,
+} from "../test/bank-account-keys";
 import { saveWorkerBankAccountFixture } from "../test/worker-routes";
+import { maskNzBankAccount } from "../worker/bank-account";
+import { decryptBankAccountNumber } from "../worker/bank-account-crypto.server";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
 const OTP_NOW = new Date("2026-01-05T08:00:00.000Z");
@@ -7609,6 +7615,12 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
     await truncateAll(pool);
   });
 
+  // 下面换了加密密钥的用例靠它恢复：密钥配置漏到别的用例里，别的用例会
+  // 用错误的密钥加解密。
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   afterAll(async () => {
     await pool.end();
   });
@@ -7753,6 +7765,208 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
     expect(
       (await pool.query("SELECT user_id FROM worker_bank_accounts")).rows,
     ).toEqual([{ user_id: "bank-worker-1" }]);
+  });
+
+  /**
+   * 账号里每个数字串的全部 ≥ 4 位子窗口（`12-3456-7654367-000` 的 `3456`
+   * 有 1 个、`7654367` 有 10 个）：密文里出现任何一个都是泄露了账号。
+   */
+  function digitFragmentsOf(accountNumber: string): string[] {
+    const fragments: string[] = [];
+    for (const run of accountNumber.match(/[0-9]{4,}/g) ?? []) {
+      for (let length = 4; length <= run.length; length++) {
+        for (let start = 0; start + length <= run.length; start++) {
+          fragments.push(run.slice(start, start + length));
+        }
+      }
+    }
+    return fragments;
+  }
+
+  it("saveWorkerBankAccount 写入密文列与掩码列（明文列照写）；覆盖写时两列跟着换（#1461）", async () => {
+    // 显式配一把版本 1 的密钥：`v1:` 断言不受宿主机 .env 里密钥配置的影响。
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
+    const worker = await repo.createUser({
+      phone: "+64219991330",
+      role: "worker",
+    });
+    const readRow = async () => {
+      const result = await pool.query<{
+        account_number: string;
+        account_number_ciphertext: string | null;
+        account_number_masked: string | null;
+      }>(
+        `SELECT account_number, account_number_ciphertext, account_number_masked
+         FROM worker_bank_accounts WHERE user_id = $1`,
+        [worker.id],
+      );
+      expect(result.rows).toHaveLength(1);
+      const row = result.rows[0];
+      if (!row) throw new Error("expected one worker_bank_accounts row");
+      return row;
+    };
+    /** 密文列的断言：`v1:` 开头、是这个 Worker 的这个账号加密来的、不含账号的数字片段。 */
+    const expectCiphertextOf = (
+      ciphertext: string | null,
+      accountNumber: string,
+    ) => {
+      expect(ciphertext).toMatch(/^v1:/);
+      // 解得开、解出来就是这一行明文列的账号：密文以 userId 作 AAD。
+      expect(decryptBankAccountNumber(worker.id, ciphertext ?? "")).toBe(
+        accountNumber,
+      );
+      const fragments = digitFragmentsOf(accountNumber);
+      expect(fragments.length).toBeGreaterThan(0);
+      for (const fragment of fragments) {
+        // 密文是 base64，理论上可能碰巧出现某个片段（每份约 2e-5）；真撞上
+        // 了重跑就过，不是泄露。本文件不能为了固定 iv 去 mock node:crypto。
+        expect(ciphertext).not.toContain(fragment);
+      }
+    };
+
+    // 新增（insert）。
+    const first = "12-3456-7654367-000";
+    await repo.saveWorkerBankAccount(
+      { userId: worker.id, accountName: "A Ngata", accountNumber: first },
+      new Date("2026-12-14T08:00:00.000Z"),
+    );
+    const inserted = await readRow();
+    expect(inserted.account_number).toBe(first);
+    expectCiphertextOf(inserted.account_number_ciphertext, first);
+    expect(inserted.account_number_masked).toBe(maskNzBankAccount(first));
+
+    // 覆盖写（on conflict update）：两列都换成新账号的，旧密文不留在行里。
+    const second = "03-0502-0123456-031";
+    await repo.saveWorkerBankAccount(
+      { userId: worker.id, accountName: "Mere Smith", accountNumber: second },
+      new Date("2026-12-15T09:30:00.000Z"),
+    );
+    const updated = await readRow();
+    expect(updated.account_number).toBe(second);
+    expect(updated.account_number_ciphertext).not.toBe(
+      inserted.account_number_ciphertext,
+    );
+    expectCiphertextOf(updated.account_number_ciphertext, second);
+    expect(updated.account_number_masked).toBe(maskNzBankAccount(second));
+  });
+
+  it("只有明文的旧行（密文列为空）：listWorkerBankAccountsForPayout 回退到明文列，和加密过的行一起返回", async () => {
+    // 回填（#1378）之前的旧行只有明文列：密文列、掩码列都是空的。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('legacy-bank-worker-1', '+64219991340', 'worker', now())`,
+    );
+    await pool.query(
+      `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at)
+       VALUES ('legacy-bank-worker-1', 'A Ngata', '12-3456-7654367-000', '2026-12-14T08:00:00.000Z')`,
+    );
+    const worker = await repo.createUser({
+      phone: "+64219991341",
+      role: "worker",
+    });
+    const saved = await repo.saveWorkerBankAccount(
+      {
+        userId: worker.id,
+        accountName: "Mere Smith",
+        accountNumber: "03-0502-0123456-031",
+      },
+      new Date("2026-12-15T09:30:00.000Z"),
+    );
+
+    const listed = await repo.listWorkerBankAccountsForPayout();
+    expect(listed).toHaveLength(2);
+    const byUser = new Map(listed.map((a) => [a.userId, a]));
+    expect(byUser.get("legacy-bank-worker-1")).toEqual({
+      userId: "legacy-bank-worker-1",
+      accountName: "A Ngata",
+      accountNumber: "12-3456-7654367-000",
+      updatedAt: new Date("2026-12-14T08:00:00.000Z"),
+    });
+    expect(byUser.get(worker.id)).toEqual(saved);
+  });
+
+  it("listWorkerBankAccountsForPayout 查库次数是常数（1 次），不随账户数增长，旧行也不多查", async () => {
+    const at = new Date("2026-12-14T08:00:00.000Z");
+    for (let i = 1; i <= 2; i++) {
+      const worker = await repo.createUser({
+        phone: `+6421999134${i}`,
+        role: "worker",
+      });
+      await repo.saveWorkerBankAccount(
+        {
+          userId: worker.id,
+          accountName: `Worker ${i}`,
+          accountNumber: `12-3456-765436${i}-000`,
+        },
+        at,
+      );
+    }
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('legacy-bank-worker-2', '+64219991350', 'worker', now())`,
+    );
+    await pool.query(
+      `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at)
+       VALUES ('legacy-bank-worker-2', 'A Ngata', '12-3456-7654367-000', now())`,
+    );
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listWorkerBankAccountsForPayout()).toHaveLength(3);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("换一把密钥读取：listWorkerBankAccountsForPayout 抛解密失败的固定文案，不带账号、户名、密文，也不挂 cause", async () => {
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
+    const worker = await repo.createUser({
+      phone: "+64219991351",
+      role: "worker",
+    });
+    const secretAccount = "12-3456-7654367-000";
+    const secretName = "Secret Holder";
+    await repo.saveWorkerBankAccount(
+      { userId: worker.id, accountName: secretName, accountNumber: secretAccount },
+      new Date("2026-12-14T08:00:00.000Z"),
+    );
+    const stored = await pool.query<{
+      account_number_ciphertext: string | null;
+    }>(
+      "SELECT account_number_ciphertext FROM worker_bank_accounts WHERE user_id = $1",
+      [worker.id],
+    );
+    const ciphertext = stored.rows[0]?.account_number_ciphertext ?? "";
+
+    // 同一个版本号、换一把密钥：密文解不开。
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", testBankAccountKey(1, 0x22));
+    const caught = await repo.listWorkerBankAccountsForPayout().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(caught).toBeInstanceOf(Error);
+    const error = caught as Error;
+    expect(error.message).toBe(
+      "银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker",
+    );
+    expect(error.cause).toBeUndefined();
+    for (const text of [String(error), error.message, error.stack ?? ""]) {
+      expect(text).not.toContain(secretAccount);
+      expect(text).not.toContain("Secret");
+      expect(text).not.toContain("Holder");
+      expect(text).not.toContain(ciphertext);
+    }
+
+    // 换回原来的密钥就能读：只是解密失败，行没有被改动。
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
+    expect(await repo.listWorkerBankAccountsForPayout()).toEqual([
+      {
+        userId: worker.id,
+        accountName: secretName,
+        accountNumber: secretAccount,
+        updatedAt: new Date("2026-12-14T08:00:00.000Z"),
+      },
+    ]);
   });
 });
 

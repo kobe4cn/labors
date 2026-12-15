@@ -56,6 +56,8 @@ import type {
   UserRole,
   Variation,
   WorkerBankAccount,
+  WorkerBankAccountForPayout,
+  WorkerBankAccountInput,
   WorkerCredential,
   WorkerProfile,
   WorkerTierStats,
@@ -78,6 +80,11 @@ import type {
   RequesterMark,
   RequesterMarkKind,
 } from "../core/ports/open-phase";
+import {
+  decryptBankAccountNumber,
+  encryptBankAccountNumber,
+} from "../worker/bank-account-crypto.server";
+import { maskNzBankAccount } from "../worker/bank-account";
 import { JOB_OPENED_CHANNEL } from "./job-events";
 import * as schema from "./schema";
 
@@ -645,6 +652,27 @@ function workerBankAccountFromRow(
     userId: row.userId,
     accountName: row.accountName,
     accountNumber: row.accountNumber,
+    updatedAt: new Date(row.updatedAt),
+  };
+}
+
+/**
+ * worker_bank_accounts 行到 WorkerBankAccountForPayout（#1461）：密文列非空
+ * 时解出完整账号（以 userId 作 AAD）；回填前的旧行密文列为空，回退到明文
+ * 列。解密失败的错误原样抛出——加密模块的固定文案不带账号，包装时也别
+ * 把 userId 或账号拼进去。
+ */
+function workerBankAccountForPayoutFromRow(
+  row: WorkerBankAccountRow,
+): WorkerBankAccountForPayout {
+  const ciphertext = row.accountNumberCiphertext;
+  return {
+    userId: row.userId,
+    accountName: row.accountName,
+    accountNumber:
+      ciphertext === null
+        ? row.accountNumber
+        : decryptBankAccountNumber(row.userId, ciphertext),
     updatedAt: new Date(row.updatedAt),
   };
 }
@@ -2572,7 +2600,7 @@ export class PostgresRepository implements Repository {
   }
 
   async saveWorkerBankAccount(
-    account: Omit<WorkerBankAccount, "updatedAt">,
+    account: WorkerBankAccountInput,
     at: Date,
   ): Promise<WorkerBankAccount> {
     // 形状非法的 userId 不查库（同 getWorkerProfile），也不把非法原串拼进错误信息。
@@ -2580,14 +2608,26 @@ export class PostgresRepository implements Repository {
       throw new Error("saveWorkerBankAccount: user not found");
     }
     const updatedAt = new Date(at);
+    // 加密和掩码放在用户检查之后、写库之前（#1461）：形状非法的 userId 仍
+    // 报上面那句文案；账号不是规范化账号时抛的是加密模块的固定文案（不带
+    // 账号），这时还没碰库。形状合法但不存在的用户由下面的外键分支报错。
+    // 先加密再算掩码：加密模块把非字符串的账号挡掉，掩码函数只收得到规范值。
+    const accountNumberCiphertext = encryptBankAccountNumber(
+      account.userId,
+      account.accountNumber,
+    );
+    const accountNumberMasked = maskNzBankAccount(account.accountNumber);
     try {
       // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveWorkerProfile）。
+      // 明文列照写（删列在 #1379），密文列和掩码列两处一起写，不留半截。
       const rows = await this.db
         .insert(schema.workerBankAccounts)
         .values({
           userId: account.userId,
           accountName: account.accountName,
           accountNumber: account.accountNumber,
+          accountNumberCiphertext,
+          accountNumberMasked,
           updatedAt,
         })
         .onConflictDoUpdate({
@@ -2595,6 +2635,8 @@ export class PostgresRepository implements Repository {
           set: {
             accountName: account.accountName,
             accountNumber: account.accountNumber,
+            accountNumberCiphertext,
+            accountNumberMasked,
             updatedAt,
           },
         })
@@ -2623,6 +2665,15 @@ export class PostgresRepository implements Repository {
       .from(schema.workerBankAccounts)
       .orderBy(schema.workerBankAccounts.userId);
     return rows.map(workerBankAccountFromRow);
+  }
+
+  async listWorkerBankAccountsForPayout(): Promise<WorkerBankAccountForPayout[]> {
+    // 一条 select 读完、逐行解密（顺序契约上不做保证，同 listWorkerBankAccounts）。
+    const rows = await this.db
+      .select()
+      .from(schema.workerBankAccounts)
+      .orderBy(schema.workerBankAccounts.userId);
+    return rows.map(workerBankAccountForPayoutFromRow);
   }
 
   async claimJobPush(input: {

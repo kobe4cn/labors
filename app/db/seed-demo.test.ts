@@ -181,10 +181,11 @@ describe("seedDemo", () => {
 
   it("worker-1 已有银行账户时沿用，不覆盖成演示账号；批次行的快照是它（#1308）", async () => {
     const repo = await seededRepo();
+    // 规范化的新西兰银行账号（后缀 3 位）：保存时要加密，只收规范值（#1461）。
     const mine = {
       userId: "worker-1",
       accountName: "Sam Hill",
-      accountNumber: "03-1587-0098765-00",
+      accountNumber: "03-1587-0098765-000",
     };
     await repo.saveWorkerBankAccount(mine, new Date(NOW.getTime() - 86_400_000));
 
@@ -200,7 +201,7 @@ describe("seedDemo", () => {
       workerId: "worker-1",
       status: "pending",
       accountName: "Sam Hill",
-      accountNumber: "03-1587-0098765-00",
+      accountNumber: "03-1587-0098765-000",
     });
   });
 });

@@ -16,6 +16,7 @@ import {
   SMS_ENV_VARS,
   SMS_REQUIRED_ENV_VARS,
 } from "../sms/sms-sender.server";
+import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../test/bank-account-keys";
 import type { InMemoryDisputeStore } from "./dispute";
 import { FakeNotifier, InMemoryRepository } from "./fakes";
 import { preconditionOf } from "./marketplace/shared";
@@ -616,6 +617,9 @@ describe("getServerMarketplace", () => {
     state.production = true;
     useStripeGateway();
     stubTestStripeKeys();
+    // 生产环境保存银行账户要加密，密钥必配（#1380、#1461）：给一把合法的
+    // 测试密钥，不留 undefined 去读宿主机 .env。
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({

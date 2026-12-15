@@ -84,6 +84,25 @@ export interface WorkerBankAccount {
   updatedAt: Date;
 }
 
+/** saveWorkerBankAccount 的入参（#1461）：账号必须是规范化后的值，仓库写入时加密。 */
+export interface WorkerBankAccountInput {
+  userId: string;
+  accountName: string;
+  accountNumber: string;
+}
+
+/**
+ * 给打款用的 Worker 银行账户（#1461，ADR 0015）：accountNumber 是解密后的
+ * 完整账号，只有 listWorkerBankAccountsForPayout 返回这个类型。它是隐私
+ * 数据：不进日志、不进错误信息，只交给财务路由和付款文件生成。
+ */
+export interface WorkerBankAccountForPayout {
+  userId: string;
+  accountName: string;
+  accountNumber: string;
+  updatedAt: Date;
+}
+
 /** Worker 资料的持久化（#466 从 Repository 拆出）。 */
 export interface WorkerProfileRepository {
   /**
@@ -106,15 +125,25 @@ export interface WorkerProfileRepository {
   /**
    * 覆盖保存 Worker 收款银行账户，记录传入的 updatedAt（at）。账号与户名
    * 已由调用方校验（parseNzBankAccount / parseBankAccountName），仓库不查。
-   * 用户不存在时抛错，错误信息只带 userId，不带账号、户名，也不挂底层
-   * cause（数据库报错带查询参数）。
+   * 写入时加密（以 userId 作 AAD）并写掩码（#1461）：账号不是规范化后的
+   * 值时抛错、不写入。用户不存在时抛错，错误信息只带 userId，不带账号、
+   * 户名，也不挂底层 cause（数据库报错带查询参数）。
    */
   saveWorkerBankAccount(
-    account: Omit<WorkerBankAccount, "updatedAt">,
+    account: WorkerBankAccountInput,
     at: Date,
   ): Promise<WorkerBankAccount>;
   /** 一次查出全部已保存的 Worker 银行账户；顺序不做保证，调用方别依赖。 */
   listWorkerBankAccounts(): Promise<WorkerBankAccount[]>;
+  /**
+   * 唯一的解密读取入口（#1461，ADR 0015）：一次查出全部 Worker 银行账户，
+   * accountNumber 是解密后的完整账号。只给财务路由和付款文件生成用；页面
+   * 用 get / list 的返回值配 maskNzBankAccount，别的调用方不要用这一个。
+   * 一次查询读完，查库次数不随行数增长；回填前的旧行（密文列为空）回退到
+   * 明文列。密钥不对、密文被改动时抛错：固定文案，不带账号，也不挂 cause。
+   * 顺序不做保证，调用方别依赖。
+   */
+  listWorkerBankAccountsForPayout(): Promise<WorkerBankAccountForPayout[]>;
   /**
    * 新 Job 推送的去重记录（#648）：同一 (jobId, workerId) 只推一次，
    * 用 insert … on conflict do nothing 抢占，抢到返回 true。带

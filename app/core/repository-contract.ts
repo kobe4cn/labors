@@ -6659,6 +6659,98 @@ export function repositoryContract(
         }
         expect(await repo.listWorkerBankAccounts()).toEqual([]);
       });
+
+      it("账号不是规范化账号时保存被拒（写入前加密，加密只收规范值）：抛固定文案、不带账号和户名，也没有写入", async () => {
+        const workerId = await newWorker("+64211234567");
+        const unnormalized = "03-1587-0098765-00";
+        const caught = await repo
+          .saveWorkerBankAccount(
+            { userId: workerId, accountName: ACCOUNT_NAME, accountNumber: unnormalized },
+            FIRST_AT,
+          )
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(caught).toBeInstanceOf(Error);
+        const error = caught as Error;
+        expect(error.message).toBe("银行账号加密失败：明文不是规范化的新西兰银行账号");
+        expect(error.cause).toBeUndefined();
+        for (const text of [String(error), error.message, error.stack ?? ""]) {
+          expect(text).not.toContain(unnormalized);
+          expect(text).not.toContain(ACCOUNT_NAME);
+        }
+        // 被拒时不留半截数据：明文列也没有写。
+        expect(await repo.getWorkerBankAccount(workerId)).toBeUndefined();
+        expect(await repo.listWorkerBankAccounts()).toEqual([]);
+      });
+
+      it("listWorkerBankAccountsForPayout 拿回完整账号（解密后的，不是掩码或密文）；没存过时返回空数组", async () => {
+        // 一个都没存时是空数组。
+        expect(await repo.listWorkerBankAccountsForPayout()).toEqual([]);
+
+        const worker1 = await newWorker("+64211234567");
+        const worker2 = await newWorker("+64211234568");
+        await newWorker("+64211234569");
+        // 期望值按字段写出来，不拿 save 的返回值比（万一仓库把同一个对象
+        // 交了两手，比了也白比）。
+        const expectedFirst = {
+          userId: worker1,
+          accountName: "A Ngata",
+          accountNumber: "12-3456-7654367-000",
+          updatedAt: FIRST_AT,
+        };
+        const expectedSecond = {
+          userId: worker2,
+          accountName: "Mere Smith",
+          accountNumber: "03-0502-0123456-031",
+          updatedAt: SECOND_AT,
+        };
+        const firstSave = await repo.saveWorkerBankAccount(
+          { userId: worker1, accountName: "A Ngata", accountNumber: "12-3456-7654367-000" },
+          FIRST_AT,
+        );
+        const secondSave = await repo.saveWorkerBankAccount(
+          { userId: worker2, accountName: "Mere Smith", accountNumber: "03-0502-0123456-031" },
+          SECOND_AT,
+        );
+        expect(firstSave).toEqual(expectedFirst);
+        expect(secondSave).toEqual(expectedSecond);
+
+        // 拿回的是完整账号：四个字段逐一相等（toEqual 不许多带密文、掩码），
+        // 没存过账户的 Worker 不在其中。
+        const listed = await repo.listWorkerBankAccountsForPayout();
+        expect(listed).toHaveLength(2);
+        const byUser = new Map(listed.map((a) => [a.userId, a]));
+        expect(byUser.get(worker1)).toEqual(expectedFirst);
+        expect(byUser.get(worker2)).toEqual(expectedSecond);
+
+        // 覆盖写后跟着变：读到的是最新一次保存的账号。
+        await repo.saveWorkerBankAccount(
+          { userId: worker1, accountName: "Mere Smith", accountNumber: "03-0502-0123456-031" },
+          SECOND_AT,
+        );
+        const expectedUpdated = {
+          userId: worker1,
+          accountName: "Mere Smith",
+          accountNumber: "03-0502-0123456-031",
+          updatedAt: SECOND_AT,
+        };
+
+        // 读回的是副本：改调用方手里的返回值不动已存数据（同 get / list）。
+        const read = (await repo.listWorkerBankAccountsForPayout()).find(
+          (a) => a.userId === worker1,
+        );
+        if (read === undefined) throw new Error("expected bank account");
+        read.accountNumber = "00-0000-0000000-000";
+        read.updatedAt.setUTCFullYear(2000);
+
+        const afterByUser = new Map(
+          (await repo.listWorkerBankAccountsForPayout()).map((a) => [a.userId, a]),
+        );
+        expect(afterByUser.get(worker1)).toEqual(expectedUpdated);
+        expect(afterByUser.get(worker2)).toEqual(expectedSecond);
+      });
     });
 
     describe("新 Job 推送记录（listWorkerProfiles / claimJobPush）", () => {
