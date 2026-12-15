@@ -6,8 +6,9 @@ import type { LocalizedText, Translator } from "./ports";
 /**
  * 内容翻译的底层（#805，#28 拆）：用户内容保存原文，展示时按目标语言
  * 取译文。同一段内容（原文语言加正文哈希定位）对同一目标语言只调用
- * 一次 Translator；翻译不可用或失败时返回「无译文」（undefined），
- * 页面照常显示原文，不往外抛。
+ * 一次 Translator；翻译失败时返回「无译文」（undefined），页面照常显示
+ * 原文，不往外抛。缺 Key 不算「失败」：组装时就抛错（#1361，ADR 0016），
+ * 到不了这里。
  */
 
 /** 译文缓存端口：命中直接返回；没命中调 produce、成功后写入再返回。 */
@@ -41,28 +42,19 @@ export function sourceHashOf(content: LocalizedText): string {
 }
 
 /**
- * 组装 translateContent（#805）。translator 为 null（没配 Key）或抛错
- * （超时、非 2xx）时 console.warn 一行并返回 undefined；失败的结果
- * 不写缓存（getOrCreate 的 produce 抛错不落库），下次还会再试。
- * 警告不带 Key 和正文：Translator 的报错可能回显两者。
+ * 组装 translateContent（#805）。translator 抛错（超时、非 2xx）或译文
+ * 缓存抛错（数据库）时 console.error 一行并返回 undefined，页面照常显示
+ * 原文；每次失败恰好记一次。失败的结果不写缓存（getOrCreate 的 produce
+ * 抛错不落库），下次还会再试。错误日志不带 Key 和正文：Translator 的报错
+ * 可能回显两者，所以只记失败的类别（错误名、状态码），不拼原错误的
+ * message。
  */
 export function createContentTranslator(
-  translator: Translator | null,
+  translator: Translator,
   cache: TranslationCache,
 ): TranslateContent {
-  // 没配 Key 的 warn 只在第一次打（闭包标记，不是模块级变量：测试之间
-  // 不串状态）。这只是日志去重，不算跨请求的业务状态（多实例约束只管
-  // 业务数据）。翻译失败的 warn（下方 catch）保留每次都打。
-  let warnedMissing = false;
   return async (content, to) => {
     if (normalizeSourceLang(content.lang) === to) {
-      return undefined;
-    }
-    if (translator === null) {
-      if (!warnedMissing) {
-        warnedMissing = true;
-        console.warn("内容翻译不可用：未配置翻译服务，显示原文");
-      }
       return undefined;
     }
     try {
@@ -70,14 +62,18 @@ export function createContentTranslator(
         translator.translate(content.text, to),
       );
     } catch (err) {
-      // 只记错误类型和状态（适配器的 TranslateError 带 HTTP 状态码或
-      // "timeout"，区分 Key 无效 403 / 超额 429 / 超时），不带原错误
-      // message（可能回显 Key 或正文）。
+      // 只记失败的类别：错误名和状态（适配器的 TranslateError 带 HTTP
+      // 状态码或 "timeout"，区分 Key 无效 403 / 超额 429 / 超时；缓存抛的
+      // 是数据库的错误名），不带原错误 message（可能回显 Key 或正文）。
+      // status 只认数字和 "timeout"，别的形态（带正文的脏值）不进日志。
       const errorName = err instanceof Error ? err.name : "unknown";
-      const status = (err as { status?: unknown } | null)?.status;
+      const status =
+        typeof err === "object" && err !== null && "status" in err
+          ? err.status
+          : undefined;
       const statusPart =
         typeof status === "number" || status === "timeout" ? ` ${status}` : "";
-      console.warn(`内容翻译失败，显示原文（${errorName}${statusPart}）`);
+      console.error(`内容翻译失败，显示原文（${errorName}${statusPart}）`);
       return undefined;
     }
   };

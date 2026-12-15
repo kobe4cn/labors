@@ -82,6 +82,20 @@ const ADDRESSFINDER_API_BASE_MESSAGE =
   "（http://127.0.0.1 或 http://localhost），不带路径、查询、片段和用户名";
 /** 地址补全上游地址变量的标记值：出现在判定结果里就算泄漏。 */
 const ADDRESS_API_BASE_MARKER = "address-api-base-marker-1360.example";
+// #1361：翻译 Key 的文案（与 external-services.ts 逐字对应，判定在那里；
+// 这里写死，不从实现 import）。「缺：<变量名>。」这一段 smoke:prod 按它匹配。
+function translateMissingMessage(variable: string): string {
+  return `翻译配置缺：${variable}。开发和生产都必须配 GOOGLE_TRANSLATE_API_KEY（GOOGLE_TRANSLATE_API_BASE 可选）`;
+}
+// #1361（#1359 留给本票的）：翻译上游地址的文案（与
+// app/config/api-base-url.ts 的校验函数逐字对应，判定在那里；这里写死，
+// 不从实现 import）。
+const GOOGLE_TRANSLATE_API_BASE_MESSAGE =
+  "GOOGLE_TRANSLATE_API_BASE 必须是 https:// 地址或本机 http 地址" +
+  "（http://127.0.0.1 或 http://localhost），不带路径、查询、片段和用户名";
+/** 翻译上游地址变量的标记值：出现在判定结果里就算泄漏。 */
+const GOOGLE_TRANSLATE_API_BASE_MARKER =
+  "google-translate-api-base-marker-1361.example";
 // #1357：照片存储必填项的文案（与 external-services.ts 逐字对应，判定在那里；
 // 这里写死，不从实现 import）。「缺：<变量名>。」这一段 smoke:prod 按它匹配。
 const S3_REQUIRED_VARIABLES = [
@@ -143,6 +157,10 @@ const STRIPE_FAKE_ENV: Record<string, string> = {
 const ADDRESS_FAKE_ENV: Record<string, string> = {
   ADDRESSFINDER_KEY: "addressfinder-marker-key",
   ADDRESSFINDER_SECRET: "addressfinder-marker-secret",
+};
+// #1361：翻译的 Key 开发和生产都要配，两种环境的 env 默认给假值。
+const TRANSLATE_FAKE_ENV: Record<string, string> = {
+  GOOGLE_TRANSLATE_API_KEY: "google-translate-marker-key",
 };
 
 /** 3 个短信必填项都「没配」（键在、值是 undefined）：叠在 base env 上把它们抹掉。 */
@@ -309,8 +327,9 @@ function evaluate(
 
 /**
  * 非生产环境的 env：短信的 3 个必填项（#1454）、Stripe 的 3 个必填项
- *（#1452）、地址补全的 2 个凭据（#1360）和照片存储的 4 个必填项（#1357）
- * 默认给假值；其余变量由各用例覆盖（传 undefined 即「没配」）。
+ *（#1452）、地址补全的 2 个凭据（#1360）、照片存储的 4 个必填项（#1357）
+ * 和翻译的 Key（#1361）默认给假值；其余变量由各用例覆盖（传 undefined
+ * 即「没配」）。
  */
 function developmentEnv(
   env: Record<string, string | undefined> = {},
@@ -320,15 +339,16 @@ function developmentEnv(
     ...STRIPE_FAKE_ENV,
     ...ADDRESS_FAKE_ENV,
     ...S3_FAKE_ENV,
+    ...TRANSLATE_FAKE_ENV,
     ...env,
   };
 }
 
 /**
  * 生产环境的 env：短信的 3 个必填项（#1454）、地址补全的 2 个凭据
- *（#1360）、照片存储的 4 个必填项（#1357）和银行账号加密密钥（#1380，
- * 生产必填）默认给合法的假值；其余
- * 变量由各用例覆盖（传 undefined 即「没配」）。
+ *（#1360）、照片存储的 4 个必填项（#1357）、翻译的 Key（#1361）和银行
+ * 账号加密密钥（#1380，生产必填）默认给合法的假值；其余变量由各用例
+ * 覆盖（传 undefined 即「没配」）。
  */
 function productionEnv(
   env: Record<string, string | undefined> = {},
@@ -748,6 +768,63 @@ describe("S3 照片存储：开发和生产都要求 4 个必填项，S3_REGION 
   );
 });
 
+// #1361（#1302 的 D3，ADR 0016）：翻译的 Key 开发和生产是同一条规则，缺了
+// 就拒绝启动——没有「没配 Key 就显示原文」的退路。不设 skipWhen：
+// PAYMENT_GATEWAY=fake 只和支付有关。
+describe("翻译：开发和生产都要求 GOOGLE_TRANSLATE_API_KEY（#1361）", () => {
+  const VARIABLE = "GOOGLE_TRANSLATE_API_KEY";
+
+  it("开发和生产都缺 GOOGLE_TRANSLATE_API_KEY：都拒绝，只报缺它，逐字比较", () => {
+    const rejected = { ok: false, errors: [translateMissingMessage(VARIABLE)] };
+    const verdict = evaluateInBoth({ [VARIABLE]: undefined });
+
+    expect(verdict).toEqual([rejected, rejected]);
+    // 报错点名变量、不回显值（Key 是凭据）。
+    expect(JSON.stringify(verdict)).not.toContain("google-translate-marker");
+  });
+
+  it.each(BLANK_VALUES.map((c) => [c.label, c.value] as const))(
+    "开发和生产 + GOOGLE_TRANSLATE_API_KEY 是「%s」：按没配处理，只报缺它",
+    (_label, value) => {
+      const rejected = { ok: false, errors: [translateMissingMessage(VARIABLE)] };
+
+      expect(evaluateInBoth({ [VARIABLE]: value })).toEqual([rejected, rejected]);
+    },
+  );
+
+  it("非生产 + PAYMENT_GATEWAY=fake、Key 没配：照样报（支付替身和翻译无关，不跳过）", () => {
+    const rejected = { ok: false, errors: [translateMissingMessage(VARIABLE)] };
+
+    expect(
+      evaluate(
+        false,
+        developmentEnv({ [VARIABLE]: undefined, PAYMENT_GATEWAY: "fake" }),
+      ),
+    ).toEqual(rejected);
+  });
+
+  // GOOGLE_TRANSLATE_API_BASE 可选，不参与必填判定：它的规则单独一组（见下）。
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+    ["配了", "https://translate.example"],
+  ])(
+    "Key 在、GOOGLE_TRANSLATE_API_BASE %s：两种环境都放行",
+    (_label, apiBase) => {
+      expect(evaluateInBoth({ GOOGLE_TRANSLATE_API_BASE: apiBase })).toEqual([OK, OK]);
+    },
+  );
+
+  // Key 的格式只有上游知道（无效 Key 是上游 403、运行时记错误日志），这里
+  // 只查「配没配」：前后带空白、任意字符串都算配了，判定放行。
+  it.each([
+    ["前后带空白", "  fake-key\t"],
+    ["不像 Key 的串", "not-a-key"],
+  ])("Key %s：算配了，两种环境都放行", (_label, value) => {
+    expect(evaluateInBoth({ [VARIABLE]: value })).toEqual([OK, OK]);
+  });
+});
+
 // #1380：银行账号加密密钥在生产必填。解析规则复用 crypto 模块（#1376），
 // 这里断言的是「统一判定确实做了这一项」和完整文案——把 external-services.ts
 // 里那一段删掉，除放行用例外全变红。
@@ -934,6 +1011,18 @@ describe("ADDRESSFINDER_API_BASE：开发和生产都要求合法的地址（#13
   });
 });
 
+// #1361（#1359 留给本票的）：翻译的上游地址和 STRIPE_API_BASE 同一条规则
+// ——带 Key 的请求不能发到没校验过的地址，启动判定不放行的值运行时也过
+// 不了 parseApiBaseUrl。
+describe("GOOGLE_TRANSLATE_API_BASE：开发和生产都要求合法的地址（#1361）", () => {
+  describeApiBaseUrlRule({
+    variable: "GOOGLE_TRANSLATE_API_BASE",
+    message: GOOGLE_TRANSLATE_API_BASE_MESSAGE,
+    marker: GOOGLE_TRANSLATE_API_BASE_MARKER,
+    host: "translation.googleapis.com",
+  });
+});
+
 describe("报错不回显变量值（共用恶意输入用例集，#119）", () => {
   // 报错数组必须与规则表里的固定文案完全相等：值被回显（控制字符、
   // 反斜杠、外站地址、近形字符……）都会让等值比较变红。
@@ -1046,6 +1135,27 @@ describe("报错不回显变量值（共用恶意输入用例集，#119）", () 
           ? {
               ok: false,
               errors: [s3MissingMessage("S3_SECRET_ACCESS_KEY")],
+            }
+          : OK;
+      expect(verdict).toEqual(expected);
+    },
+  );
+
+  // #1361：翻译的 Key 同理——空串和只有空白按没配报缺；其余值不查格式，
+  // 配了就算、判定放行。两种结果都拿固定文案等值比较：Key 被回显就变红。
+  it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
+    "生产 + GOOGLE_TRANSLATE_API_KEY=$label",
+    (_label, value) => {
+      const verdict = evaluate(
+        true,
+        productionEnv({ GOOGLE_TRANSLATE_API_KEY: value }),
+      );
+
+      const expected =
+        value.trim() === ""
+          ? {
+              ok: false,
+              errors: [translateMissingMessage("GOOGLE_TRANSLATE_API_KEY")],
             }
           : OK;
       expect(verdict).toEqual(expected);
@@ -1313,9 +1423,10 @@ describe("assertExternalServices", () => {
     expect(caught.message).not.toContain("addressfinder-marker-key");
   });
 
-  // #1357：照片存储的规则在规则表的最后（短信、地址补全之后）。整条报错逐字
-  // 比较，十条都在、顺序固定——删掉任何一条规则、或换了个位置都变红。
-  it("非生产同时配了 Stripe 正式 key、不合规的地址、又全不配短信和照片存储：十条报错都列出，照片存储的 4 条排在最后", () => {
+  // #1357：照片存储的规则排在短信后面（翻译的规则在它后面，见下一条）。
+  // 整条报错逐字比较，十条都在、顺序固定——删掉任何一条规则、或换了个
+  // 位置都变红。
+  it("非生产同时配了 Stripe 正式 key、不合规的地址、又全不配短信和照片存储：十条报错都列出，照片存储的 4 条在短信后面", () => {
     let caught: unknown;
     try {
       assertExternalServices({
@@ -1353,6 +1464,38 @@ describe("assertExternalServices", () => {
     expect(caught.message).not.toContain("publishable-marker-value");
     expect(caught.message).not.toContain(API_BASE_MARKER);
     expect(caught.message).not.toContain("s3-marker");
+  });
+
+  // #1361：翻译的规则在规则表的最后（短信、地址补全、照片存储之后），
+  // Key 在前、上游地址在后。整条报错逐字比较——两条都在短信后面；
+  // 删掉任何一条规则、或换了个位置都变红。
+  it("生产同时缺短信密钥、不配翻译 Key、又配了不合规的 GOOGLE_TRANSLATE_API_BASE：三条报错都列出，翻译的两条排在最后", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: true,
+        env: productionEnv({
+          AWS_SMS_SECRET_ACCESS_KEY: undefined,
+          GOOGLE_TRANSLATE_API_KEY: undefined,
+          GOOGLE_TRANSLATE_API_BASE: `http://${GOOGLE_TRANSLATE_API_BASE_MARKER}`,
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        `- ${smsMissingMessage("AWS_SMS_SECRET_ACCESS_KEY")}\n` +
+        `- ${translateMissingMessage("GOOGLE_TRANSLATE_API_KEY")}\n` +
+        `- ${GOOGLE_TRANSLATE_API_BASE_MESSAGE}`,
+    );
+    expect(caught.message).not.toContain("sms-secret-marker-value");
+    expect(caught.message).not.toContain(GOOGLE_TRANSLATE_API_BASE_MARKER);
   });
 });
 

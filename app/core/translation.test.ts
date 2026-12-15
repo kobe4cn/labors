@@ -1,7 +1,10 @@
-// translateContent 的行为契约（#805）：同语言跳过、命中缓存只翻一次、
-// Translator 不可用或失败时返回 undefined 且只记一行不含正文和 Key 的
-// 警告、失败不写缓存下次重试。缓存用 InMemoryTranslationCache，
-// Translator 用 RecordingTranslator（core 层不连真实服务）。
+// translateContent 的行为契约（#805；#1361，ADR 0016）：同语言跳过、
+// 命中缓存只翻一次、Translator 失败时返回 undefined（页面显示原文）且
+// 每次失败只记一行 console.error——文案固定，只含失败的类别（错误名、
+// 状态码），不含正文、Key 和原错误 message；失败不写缓存下次重试。
+// 没配 Key 不在这里处理（#1361 起组装时抛错，没有「不可用」的 translator）。
+// 缓存用 InMemoryTranslationCache，Translator 用 RecordingTranslator
+//（core 层不连真实服务）。
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -10,6 +13,11 @@ import {
 } from "./fakes/translation";
 import type { Translator } from "./ports";
 import { createContentTranslator, sourceHashOf } from "./translation";
+
+/** 翻译失败时那一行错误日志：与 translation.ts 逐字对应，这里写死，不从实现 import。 */
+function failureLog(category: string): string {
+  return `内容翻译失败，显示原文（${category}）`;
+}
 
 /** 前几次调用抛错、之后返回固定文案的 Translator（测失败重试）。 */
 class FlakyTranslator implements Translator {
@@ -33,7 +41,7 @@ describe("createContentTranslator", () => {
     const translator = new RecordingTranslator();
     const cache = new InMemoryTranslationCache();
     const getOrCreate = vi.spyOn(cache, "getOrCreate");
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const translateContent = createContentTranslator(translator, cache);
 
     await expect(
@@ -41,15 +49,16 @@ describe("createContentTranslator", () => {
     ).resolves.toBeUndefined();
     expect(translator.calls).toHaveLength(0);
     expect(getOrCreate).not.toHaveBeenCalled();
-    expect(warn).not.toHaveBeenCalled();
-    warn.mockRestore();
+    // 没调翻译就没有失败，不记错误日志。
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
   });
 
   it('"zh" 与 "zh-CN" 视为同语言：不调用 Translator，返回 undefined', async () => {
     const translator = new RecordingTranslator();
     const cache = new InMemoryTranslationCache();
     const getOrCreate = vi.spyOn(cache, "getOrCreate");
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const translateContent = createContentTranslator(translator, cache);
 
     await expect(
@@ -57,8 +66,9 @@ describe("createContentTranslator", () => {
     ).resolves.toBeUndefined();
     expect(translator.calls).toHaveLength(0);
     expect(getOrCreate).not.toHaveBeenCalled();
-    expect(warn).not.toHaveBeenCalled();
-    warn.mockRestore();
+    // 没调翻译就没有失败，不记错误日志。
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
   });
 
   it("第一次翻译并写缓存，第二次同样内容直接命中：Translator 只调 1 次", async () => {
@@ -95,40 +105,14 @@ describe("createContentTranslator", () => {
     expect(translator.calls).toHaveLength(1);
   });
 
-  it("Translator 为 null 时返回 undefined，console.warn 一行且不含正文", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const translateContent = createContentTranslator(null, {
-      getOrCreate: async () => {
-        throw new Error("Translator 为 null 不应碰缓存");
+  it("Translator 抛错时返回 undefined（显示原文），console.error 恰好 1 次、文案是完整固定文案，不含正文、Key 和报错原文", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 原错误 message 回显了正文和 Key（真实上游的报错会带这些），不能跟着进日志。
+    const translator: Translator = {
+      translate: async () => {
+        throw new Error("boom key=AIza-secret-echo 修剪树篱");
       },
-    });
-
-    await expect(
-      translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
-    ).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls.flat().join(" ")).not.toContain("修剪树篱");
-    warn.mockRestore();
-  });
-
-  it("Translator 为 null 时多次调用只 warn 1 次（#806：没配 Key 的日志去重）", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const translateContent = createContentTranslator(null, {
-      getOrCreate: async () => {
-        throw new Error("Translator 为 null 不应碰缓存");
-      },
-    });
-
-    await translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en");
-    await translateContent({ text: "搬冰箱", lang: "zh-CN" }, "en");
-
-    expect(warn).toHaveBeenCalledTimes(1);
-    warn.mockRestore();
-  });
-
-  it("Translator 抛错时返回 undefined，console.warn 一行且不含正文和报错原文", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const translator = new FlakyTranslator(1);
+    };
     const translateContent = createContentTranslator(
       translator,
       new InMemoryTranslationCache(),
@@ -137,17 +121,43 @@ describe("createContentTranslator", () => {
     await expect(
       translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
     ).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledTimes(1);
-    // 原错误 message 回显了正文（boom 修剪树篱 en），不能跟着进日志。
-    expect(warn.mock.calls.flat().join(" ")).not.toContain("修剪树篱");
-    expect(warn.mock.calls.flat().join(" ")).not.toContain("boom");
-    warn.mockRestore();
+    // 调用次数和参数都比：恰好一行、整行等于固定文案。
+    expect(error.mock.calls).toEqual([[failureLog("Error")]]);
+    expect(error).toHaveBeenCalledTimes(1);
+    error.mockRestore();
   });
 
-  it("报错带 status（适配器的 TranslateError）时日志记上状态码，区分 403 / 429 / 超时", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("报错带 status（适配器的 TranslateError）时日志记上状态码，整行等于固定文案，区分 403 / 429 / 超时", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     for (const status of [403, 429, "timeout"] as const) {
-      warn.mockClear();
+      error.mockClear();
+      const translateContent = createContentTranslator(
+        {
+          translate: async () => {
+            throw Object.assign(
+              new Error("secret-echo key=AIza-secret-echo 修剪树篱"),
+              { name: "TranslateError", status },
+            );
+          },
+        },
+        new InMemoryTranslationCache(),
+      );
+
+      await expect(
+        translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
+      ).resolves.toBeUndefined();
+
+      expect(error.mock.calls).toEqual([[failureLog(`TranslateError ${status}`)]]);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls.flat().join(" ")).not.toContain("secret-echo");
+    }
+    error.mockRestore();
+  });
+
+  it("status 不是数字也不是 \"timeout\"（字符串、对象）：不进日志，整行只有错误名——带正文的脏 status 回显不了", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const status of ["503", { echo: "修剪树篱" }, null, undefined]) {
+      error.mockClear();
       const translateContent = createContentTranslator(
         {
           translate: async () => {
@@ -162,16 +172,86 @@ describe("createContentTranslator", () => {
 
       await translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en");
 
-      expect(warn).toHaveBeenCalledTimes(1);
-      const line = warn.mock.calls.flat().join(" ");
-      expect(line).toContain(`TranslateError ${status}`);
-      expect(line).not.toContain("secret-echo");
+      expect(error.mock.calls).toEqual([[failureLog("TranslateError")]]);
     }
-    warn.mockRestore();
+    error.mockRestore();
+  });
+
+  it("抛出的不是 Error（字符串、带正文的脏值）：类别记 unknown，抛出的值本身不进日志", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const thrown of ["boom 修剪树篱", { message: "修剪树篱" }, undefined]) {
+      error.mockClear();
+      const translateContent = createContentTranslator(
+        {
+          // TranslateError 之外的脏值：上游 SDK、缓存都可能抛，catch 一律接住。
+          translate: () => Promise.reject(thrown),
+        },
+        new InMemoryTranslationCache(),
+      );
+
+      await expect(
+        translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
+      ).resolves.toBeUndefined();
+
+      expect(error.mock.calls).toEqual([[failureLog("unknown")]]);
+    }
+    error.mockRestore();
+  });
+
+  it("每次失败恰好记一次：连着失败两次记两行，文案相同；之后成功不再记", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const translator = new FlakyTranslator(2);
+    const translateContent = createContentTranslator(
+      translator,
+      new InMemoryTranslationCache(),
+    );
+
+    await expect(
+      translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
+    ).resolves.toBeUndefined();
+    await expect(
+      translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
+    ).resolves.toBeUndefined();
+    expect(error.mock.calls).toEqual([
+      [failureLog("Error")],
+      [failureLog("Error")],
+    ]);
+
+    error.mockClear();
+    await expect(
+      translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
+    ).resolves.toBe("[en] 修剪树篱");
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  it("译文缓存抛错（数据库连不上）同样显示原文、记一行：类别是缓存的错误名，不带它的 message（可能带正文）", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const translator = new RecordingTranslator();
+    const translateContent = createContentTranslator(translator, {
+      getOrCreate: async () => {
+        throw new Error("boom-cache 修剪树篱");
+      },
+    });
+
+    await expect(
+      translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
+    ).resolves.toBeUndefined();
+    expect(error.mock.calls).toEqual([[failureLog("Error")]]);
+
+    // 缓存没坏时同一段内容能翻出来（错误不是 translator 造成的）。
+    error.mockRestore();
+    const healthy = createContentTranslator(
+      translator,
+      new InMemoryTranslationCache(),
+    );
+    await expect(
+      healthy({ text: "修剪树篱", lang: "zh-CN" }, "en"),
+    ).resolves.toBe("[en] 修剪树篱");
   });
 
   it("失败的结果不写缓存：下次同样内容会再调一次 Translator", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const translator = new FlakyTranslator(1);
     const translateContent = createContentTranslator(
       translator,
@@ -188,7 +268,7 @@ describe("createContentTranslator", () => {
 
     expect(retried).toBe("[en] 修剪树篱");
     expect(translator.calls).toBe(2);
-    warn.mockRestore();
+    error.mockRestore();
   });
 });
 

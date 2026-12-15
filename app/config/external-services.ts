@@ -48,6 +48,13 @@
 //   配，缺任何一个都拒绝启动。照片只走 S3 兼容存储，没有存本地磁盘的
 //   退路（Web 服务多实例，照片不能落在某一台的本机盘）。S3_REGION 可选，
 //   不在这里查。报错格式同短信。
+// - 翻译的 Key（#1361，#1302 的 D3、E3，ADR 0016）：
+//   GOOGLE_TRANSLATE_API_KEY 开发和生产都必须配，缺了就拒绝启动——没有
+//   「没配 Key 就显示原文」的退路（它取代了 #28 对「生产环境缺配置就
+//   失败」的例外）。配了 Key 但上游调用失败时才由运行时显示原文、记错误
+//   日志（app/core/translation.ts）。PAYMENT_GATEWAY=fake 时照样查。
+// - 翻译的上游地址 GOOGLE_TRANSLATE_API_BASE（#1359、#1361，#1302 的 E2）：
+//   可选，规则和 STRIPE_API_BASE 完全一样（同一个工厂出）。
 //
 // 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥
 //（照片的 bucket、endpoint 也算——Worker 的证件照片存在那里）。
@@ -57,9 +64,10 @@
 // 兼容性警告（#1352）。不要改成从 bank-account-crypto.server 引用——它一路
 // import 仓库里不带扩展名的模块（env、ids……），警告会回来。同理不能 import
 // app/sms/*、app/photos/*：那会把 AWS SDK 拉进 vite 配置。同理不能 import
-// app/address/*。短信、照片存储、地址补全的变量名单定义在这里，由
-// app/sms/sms-sender.server.ts、app/photos/photo-store.server.ts、
-// app/address/address-lookup.server.ts import（方向只能是这样）。
+// app/address/*、app/translate/*。短信、照片存储、地址补全、翻译的变量名
+// 和文案定义在这里，由 app/sms/sms-sender.server.ts、
+// app/photos/photo-store.server.ts、app/address/address-lookup.server.ts、
+// app/translate/translator.server.ts import（方向只能是这样）。
 import { apiBaseUrlRequirement, parseApiBaseUrl } from "./api-base-url.ts";
 import { bankAccountKeysProblem } from "../worker/bank-account-encryption-keys.ts";
 
@@ -163,6 +171,28 @@ function s3RequiredRule(variable: string, scope: Scope): Rule {
 }
 
 /**
+ * 翻译（Google）的 Key（#1361）。开发和生产同一条规则，运行时组装
+ *（app/translate/translator.server.ts 的 getServerTranslator）从这里 import
+ * 变量名和文案：启动判定和组装报的是同一句。
+ */
+export const TRANSLATE_REQUIRED_ENV_VAR = "GOOGLE_TRANSLATE_API_KEY";
+
+/** 翻译 Key 的报错文案：启动规则和运行时组装共用同一句，只写变量名。 */
+export function translateRequiredMessage(variable: string): string {
+  return `翻译配置缺：${variable}。开发和生产都必须配 GOOGLE_TRANSLATE_API_KEY（GOOGLE_TRANSLATE_API_BASE 可选）`;
+}
+
+/** 翻译 Key 的规则：没配就拒绝（入参已过 configured()，空串、只有空白都是 undefined）。 */
+function translateRequiredRule(variable: string, scope: Scope): Rule {
+  return {
+    scope,
+    variable,
+    violated: (value) => value === undefined,
+    message: translateRequiredMessage(variable),
+  };
+}
+
+/**
  * Stripe 的 3 个必填变量（#1452，#1302 的 D3、E4）。dev 和生产走同一个
  * Stripe 适配器，缺任何一个都拒绝启动。
  */
@@ -203,8 +233,9 @@ function hasPrefix(prefix: string) {
     value !== undefined && value.startsWith(prefix);
 }
 
-// #1451、#1360：外部服务的上游地址变量（STRIPE_API_BASE、
-// ADDRESSFINDER_API_BASE）。开发和生产都查，所以规则表里两种环境各一条
+// #1451、#1360、#1361：外部服务的上游地址变量（STRIPE_API_BASE、
+// ADDRESSFINDER_API_BASE、GOOGLE_TRANSLATE_API_BASE）。开发和生产都查，
+// 所以规则表里两种环境各一条
 //（Rule.scope 只认一种环境），共用这一份判定和文案。入参已经过
 // configured()：空串、只有空白是 undefined（放行），所以 parseApiBaseUrl
 // 只会在「配了但不合规」时抛错。
@@ -277,6 +308,10 @@ const RULES: readonly Rule[] = [
     s3RequiredRule(variable, "production"),
     s3RequiredRule(variable, "development"),
   ]),
+  translateRequiredRule(TRANSLATE_REQUIRED_ENV_VAR, "production"),
+  translateRequiredRule(TRANSLATE_REQUIRED_ENV_VAR, "development"),
+  { scope: "production", ...apiBaseUrlRule("GOOGLE_TRANSLATE_API_BASE") },
+  { scope: "development", ...apiBaseUrlRule("GOOGLE_TRANSLATE_API_BASE") },
 ];
 
 /**

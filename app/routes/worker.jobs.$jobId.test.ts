@@ -59,7 +59,7 @@ vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 // 对象上，组装出的 translateContent memo 在这里（与生产同构）。
 const mockTranslation = vi.hoisted(
   (): {
-    translator: Translator | null | undefined;
+    translator: Translator | undefined;
     cache: InMemoryTranslationCache | undefined;
     content: TranslateContent | undefined;
   } => ({ translator: undefined, cache: undefined, content: undefined }),
@@ -70,7 +70,7 @@ vi.mock("../translate/translator.server", async () => {
   return {
     getServerContentTranslator: () => {
       mockTranslation.content ??= createContentTranslator(
-        mockTranslation.translator ?? null,
+        mockTranslation.translator ?? new RecordingTranslator(),
         mockTranslation.cache ?? new InMemoryTranslationCache(),
       );
       return mockTranslation.content;

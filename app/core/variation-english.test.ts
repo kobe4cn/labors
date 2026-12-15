@@ -46,15 +46,6 @@ describe("resolveVariationNoteEn", () => {
     expect(result).toEqual({ ok: true, noteEn: "[en] 需要搬到三楼，加价" });
   });
 
-  it("没配 Key（Translator 为 null）：{ ok: false }", async () => {
-    const result = await resolveVariationNoteEn(
-      zhNote,
-      createContentTranslator(null, new InMemoryTranslationCache()),
-    );
-
-    expect(result).toEqual({ ok: false });
-  });
-
   it("Translator 抛错（经 createContentTranslator，Key 无效 / 超额等）：{ ok: false }", async () => {
     const throwing: Translator = {
       translate: () => Promise.reject(new Error("invalid key")),
