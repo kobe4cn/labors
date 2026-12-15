@@ -40,6 +40,7 @@ import {
 import { resolveLang } from "../i18n";
 import { isInQuietHours } from "../core/quiet-hours";
 import { parseExpiryDate } from "../operator/credential-review-form";
+import { supportedLang } from "../operator/warranty-claims";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import {
   parseBankAccountName,
@@ -1053,5 +1054,25 @@ describe("csvField × 恶意输入用例集", () => {
 
   it.each(nonStrings)("$label：输出空串，不抛 TypeError", ({ value }) => {
     expect(csvField(value)).toBe("");
+  });
+});
+
+describe("supportedLang × 恶意输入用例集", () => {
+  // Warranty Claim 说明的原文语言（#1544）是用户提交的任意串：只认 en /
+  // zh-CN，其余返回 undefined——详情页既不标语言、也不回显原串（与
+  // resolveLang 不同，不回落 en）。
+  it.each(allMaliciousStrings)("$label：一律返回 undefined，不回落 en", ({
+    value,
+  }) => {
+    expect(supportedLang(value)).toBeUndefined();
+  });
+
+  it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
+    expect(supportedLang(value)).toBeUndefined();
+  });
+
+  it("只有 en / zh-CN 放行", () => {
+    expect(supportedLang("en")).toBe("en");
+    expect(supportedLang("zh-CN")).toBe("zh-CN");
   });
 });

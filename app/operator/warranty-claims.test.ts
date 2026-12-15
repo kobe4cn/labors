@@ -4,10 +4,17 @@
 // app/operator/disputes.test.ts 的「查库次数固定」）。
 import { describe, expect, it } from "vitest";
 
-import type { WarrantyClaim, WarrantyRepair } from "../core/warranty-claim";
+import type {
+  OperatorQueueClaimStatus,
+  WarrantyClaim,
+  WarrantyRepair,
+} from "../core/warranty-claim";
 import {
+  claimStatusLabelKey,
   listWarrantyClaimRows,
   loadWarrantyClaimDetail,
+  repairStatusLabelKey,
+  supportedLang,
 } from "./warranty-claims";
 
 const T0 = new Date("2026-12-08T08:00:00.000Z");
@@ -231,5 +238,80 @@ describe("loadWarrantyClaimDetail", () => {
 
     expect(detail).toBeUndefined();
     expect(calls).toEqual({ listOperatorQueue: 0, getForOperator: 1, getJobTitles: 0 });
+  });
+});
+
+describe("claimStatusLabelKey / repairStatusLabelKey（状态文案键）", () => {
+  it("队列的三种状态各有文案键", () => {
+    expect(claimStatusLabelKey("refused")).toBe(
+      "operator.warranty.claimStatus.refused",
+    );
+    expect(claimStatusLabelKey("timedOut")).toBe(
+      "operator.warranty.claimStatus.timedOut",
+    );
+    expect(claimStatusLabelKey("reassigned")).toBe(
+      "operator.warranty.claimStatus.reassigned",
+    );
+  });
+
+  // 详情页用 store.get 取，可能拿到队列外的 Claim：那几种状态没有文案，
+  // 返回 undefined，页面不出状态行（不自己造词，留给 #1546 / #1337）。
+  // satisfies 逼着这张表列全：以后 Claim 加了新状态而没归进队列，这里
+  // 类型报错。
+  const OUTSIDE_QUEUE = {
+    open: true,
+    accepted: true,
+    repairSubmitted: true,
+    closed: true,
+    guaranteed: true,
+    recoveryEscalated: true,
+  } as const satisfies Record<
+    Exclude<WarrantyClaim["status"], OperatorQueueClaimStatus>,
+    true
+  >;
+
+  it("队列外的六种状态没有文案键", () => {
+    for (const status of Object.keys(OUTSIDE_QUEUE) as WarrantyClaim["status"][]) {
+      expect(claimStatusLabelKey(status)).toBeUndefined();
+    }
+  });
+
+  it("返修单的五种状态各有文案键", () => {
+    expect(repairStatusLabelKey("assigned")).toBe(
+      "operator.warranty.repair.status.assigned",
+    );
+    expect(repairStatusLabelKey("submitted")).toBe(
+      "operator.warranty.repair.status.submitted",
+    );
+    expect(repairStatusLabelKey("completed")).toBe(
+      "operator.warranty.repair.status.completed",
+    );
+    expect(repairStatusLabelKey("timedOut")).toBe(
+      "operator.warranty.repair.status.timedOut",
+    );
+    expect(repairStatusLabelKey("cancelled")).toBe(
+      "operator.warranty.repair.status.cancelled",
+    );
+  });
+});
+
+describe("supportedLang（用户内容的原文语言）", () => {
+  it("只认 en / zh-CN：返回该语言", () => {
+    expect(supportedLang("en")).toBe("en");
+    expect(supportedLang("zh-CN")).toBe("zh-CN");
+  });
+
+  // 与 resolveLang 不同：未知语言不回落 en，免得把未知语言的说明标成
+  // 英文；大小写、空白、区域变体都不做归一。
+  it.each([
+    ["fr（不支持的语言）", "fr"],
+    ["EN（大小写不对）", "EN"],
+    ["zh-cn（大小写不对）", "zh-cn"],
+    ["\" en \"（带空白）", " en "],
+    ["en-US（区域变体）", "en-US"],
+    ["空串", ""],
+    ["zh-TW（已下线的界面语言）", "zh-TW"],
+  ])("%s：返回 undefined，不回落 en", (_label, value) => {
+    expect(supportedLang(value)).toBeUndefined();
   });
 });
