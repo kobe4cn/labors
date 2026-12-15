@@ -53,6 +53,7 @@ import { isRatingRejectedError, isRatable } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { capturedAtByRef } from "../core/photo-captured-at";
 import { abandonmentSeverity } from "../core/reliability";
+import { mapSearchUrl } from "../core/map-link";
 import type { Assignment, GeoFix, LocalizedText } from "../core/ports";
 import {
   getServerDisputes,
@@ -68,7 +69,7 @@ import { rejectCrossSitePost } from "../http.server";
 import { warrantyEndsAt } from "../core/warranty";
 import { MAX_CLAIM_DESCRIPTION_LENGTH } from "../core/warranty-claim";
 import { resolveVariationNoteEn } from "../core/variation-english";
-import { t } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
@@ -133,6 +134,32 @@ function toGeoFix(
   return { ...serialized, capturedAt: new Date(serialized.capturedAt) };
 }
 
+/** 地址行：四字段滤掉 null / 空串后用 ", " 拼成一行，全空时是空串。
+ *  loader 拼地图链接和组件显示地址用同一个函数，两边不会漂移。 */
+function addressLineOf(parts: Array<string | null>): string {
+  return parts
+    .filter((part) => part !== null && part !== "")
+    .join(", ");
+}
+
+/** 在地图中打开（#1522）：地址行下方的 Google Maps 跳转链接。新标签页
+ *  打开、noopener noreferrer；地址只在用户点击时发给 Google，服务端不
+ *  调 Google。放在地址所在的那个 <p> 里：两个链接文字相同，读屏软件靠
+ *  同一行的地址标签（地址 / 送达地址）区分。点击区按 MASTER.md 做 44px
+ *  高，下边的负外边距抵掉多出来的高度，卡片下内边距和别的卡一致。 */
+function OpenInMapsLink({ href, lang }: { href: string; lang: Lang }) {
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="mt-1 -mb-3 flex w-fit min-h-11 items-center font-medium text-primary hover:underline"
+    >
+      {t(lang, "worker.assignment.openInMaps")}
+    </a>
+  );
+}
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
@@ -187,6 +214,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     city: job.dropoffCity ?? null,
     postcode: job.dropoffPostcode ?? null,
   };
+  // 在地图中打开（#1522）：链接只跟着详细地址出现，不跟着地址行——
+  // Acceptance 之后取货地址行仍是 suburb + city，那时 contact 是
+  // undefined、送达四字段都是 null，两个链接都下发 null（页面不渲染）。
+  // query 用页面显示的同一串完整地址（addressLineOf），不另拼。
+  const pickupMapUrl =
+    contact === undefined
+      ? null
+      : mapSearchUrl(
+          addressLineOf([address.street, address.suburb, address.city, address.postcode]),
+        );
+  const dropoffMapUrl =
+    dropoff.street === null
+      ? null
+      : mapSearchUrl(
+          addressLineOf([dropoff.street, dropoff.suburb, dropoff.city, dropoff.postcode]),
+        );
   const cargoSize = job.cargoSize ?? null;
   const cargoWeightKg = job.cargoWeightKg ?? null;
   const pickedUpAt =
@@ -416,6 +459,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     isDelivery,
     pickupReference,
     dropoff,
+    pickupMapUrl,
+    dropoffMapUrl,
     cargoSize,
     cargoWeightKg,
     pickedUpAt,
@@ -1037,7 +1082,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1047,25 +1092,21 @@ export default function WorkerAssignmentPage() {
   const busy = navigation.state !== "idle";
   // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
   // 四个字段都没有，地址卡片整块不渲染。
-  const addressLine = [
+  const addressLine = addressLineOf([
     address.street,
     address.suburb,
     address.city,
     address.postcode,
-  ]
-    .filter((part) => part !== null && part !== "")
-    .join(", ");
+  ]);
   // 送达地址行（#690）：对送货类单，地址卡片是取货地址，送达地址单独
   // 一块；restricted 字段 Acceptance 之后由 loader 置 null，空串时该行
   // 不渲染（与取货地址卡片的写法一致）。
-  const dropoffLine = [
+  const dropoffLine = addressLineOf([
     dropoff.street,
     dropoff.suburb,
     dropoff.city,
     dropoff.postcode,
-  ]
-    .filter((part) => part !== null && part !== "")
-    .join(", ");
+  ]);
   // action 的 fieldErrors 是 evidence / variation 两套表单错误的联合（键
   // 不重叠：photo/note/location vs variationAmount/variationNote）：逐键用
   // in 判存在再取值（键存在性检查，联合类型收窄），运行时语义同直接访问。
@@ -1241,6 +1282,11 @@ export default function WorkerAssignmentPage() {
           <p className="text-sm text-muted-foreground">
             {t(lang, "worker.assignment.address")}
             <span className="ml-2 text-foreground">{addressLine}</span>
+            {/* 在地图中打开（#1522）：loader 只在有详细地址时下发链接，
+                Acceptance 之后地址行还在但链接是 null，不渲染。 */}
+            {pickupMapUrl !== null && (
+              <OpenInMapsLink href={pickupMapUrl} lang={lang} />
+            )}
           </p>
         </Card>
       )}
@@ -1259,6 +1305,10 @@ export default function WorkerAssignmentPage() {
             <p className="mt-1 text-sm text-muted-foreground">
               {t(lang, "worker.assignment.dropoffAddress")}
               <span className="ml-2 text-foreground">{dropoffLine}</span>
+              {/* 在地图中打开（#1522）：与取货地址的链接同写法。 */}
+              {dropoffMapUrl !== null && (
+                <OpenInMapsLink href={dropoffMapUrl} lang={lang} />
+              )}
             </p>
           )}
         </Card>

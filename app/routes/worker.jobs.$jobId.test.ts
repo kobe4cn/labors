@@ -10,7 +10,10 @@
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // app/routes/requester.jobs.new.test.ts / requester.jobs.$jobId.test.ts）。
 import type { ShouldRevalidateFunctionArgs } from "react-router";
+import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 import type { Route } from "./+types/worker.jobs.$jobId";
 import type { Route as JobsRoute } from "./+types/worker.jobs";
@@ -682,6 +685,34 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     )) as { requiredCredentials: unknown[] };
 
     expect(result.requiredCredentials).toEqual([]);
+  });
+});
+
+// #1522：「在地图中打开」只在 Assignment 详情（Grab 之后）有；Grab 前的
+// Job 详情页地址只到 suburb / city，页面不加 Google Maps 链接。
+describe("/worker/jobs/:jobId 页面：没有地图链接（#1522）", () => {
+  it("Grab 前的 Job 详情页显示 suburb 和 city，但没有 Google Maps 链接", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    );
+    const Stub = createRoutesStub([
+      { id: "page", path: "/worker/jobs/:jobId", Component: detail.default },
+    ]);
+    const html = renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: [`/worker/jobs/${job.id}`],
+        hydrationData: { loaderData: { page: data } },
+      }),
+    );
+
+    // 对照：地点确实渲染在页面上（否则下面的否定断言空过）。
+    expect(html).toContain("Mt Wellington, Auckland");
+    expect(html).not.toContain("google.com/maps");
+    expect(html).not.toContain("Open in Maps");
   });
 });
 
