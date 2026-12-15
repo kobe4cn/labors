@@ -2119,7 +2119,7 @@ export default function RequesterJobDetailPage() {
       {/* 质保区块（#1542，#1484 拆 1/2）：已验收且有质保的 Job 才有
           （warranty 为 null 时不渲染）。显示到期日；有未结束的 Warranty
           Claim 时只显示这一张（状态、发起时间、说明——用户内容，译文按
-          // 阅读者语言，原文可展开），没有未结束的 Claim 时，仍在质保期
+          阅读者语言，原文可展开），没有未结束的 Claim 时，仍在质保期
           内给发起表单，期外只显示到期日和「已结束」。说明框是单行
           Input：Core 拒绝 TAB / 换行，不用 textarea。assignmentId 不从
           表单取（服务端按 jobId 找本单在用的 Assignment）。409 的冲突
