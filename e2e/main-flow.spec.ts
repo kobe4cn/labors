@@ -8862,17 +8862,35 @@ test.describe.serial("主链路", () => {
       "requester-1",
       "E2E warranty list badge job",
     );
-    const assignment = await grabAndCheckIn("worker-1", job.id);
-    await submitEvidence("worker-1", assignment.id);
-    await acceptAssignment("requester-1", assignment.id);
-    // 对照：同样已验收、但没有 Claim 的单，列表里不该出徽章。
-    const controlJob = await publishE2eJob(
-      "requester-1",
-      "E2E warranty list control job",
+    // 整套跑到这里 worker-1 名下进行中的单已超过 newcomer 并发上限
+    //（run.ts 放宽后的 10），worker-2 又已被 #898 暂停抢单：只在造这两张
+    // 单期间把 newcomer 上限临时调高，造完立即按快照恢复（finally），
+    // 不影响别的用例。
+    const tierRulesBefore = await repo.listTierRules();
+    await repo.saveTierRules(
+      tierRulesBefore.map((rule) =>
+        rule.tier === "newcomer"
+          ? { ...rule, maxConcurrentAssignments: 100 }
+          : rule,
+      ),
     );
-    const controlAssignment = await grabAndCheckIn("worker-1", controlJob.id);
-    await submitEvidence("worker-1", controlAssignment.id);
-    await acceptAssignment("requester-1", controlAssignment.id);
+    let assignment: Awaited<ReturnType<typeof grabAndCheckIn>>;
+    let controlAssignment: Awaited<ReturnType<typeof grabAndCheckIn>>;
+    try {
+      assignment = await grabAndCheckIn("worker-1", job.id);
+      await submitEvidence("worker-1", assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      // 对照：同样已验收、但没有 Claim 的单，列表里不该出徽章。
+      const controlJob = await publishE2eJob(
+        "requester-1",
+        "E2E warranty list control job",
+      );
+      controlAssignment = await grabAndCheckIn("worker-1", controlJob.id);
+      await submitEvidence("worker-1", controlAssignment.id);
+      await acceptAssignment("requester-1", controlAssignment.id);
+    } finally {
+      await repo.saveTierRules(tierRulesBefore);
+    }
 
     // Requester 在 Job 详情的质保区块发起 Claim（写法同 #1569 的用例）。
     const requester = requesterPage!;
@@ -8922,12 +8940,12 @@ test.describe.serial("主链路", () => {
       controlCard.getByTestId("warranty-pending-badge"),
     ).toHaveCount(0);
 
-    // zh-CN：同一行的徽章是「质保待处理」，英文文案不出现（看完切回
+    // zh-CN：同一行的徽章是「返修申请待处理」，英文文案不出现（看完切回
     // en，不把语言偏好漏给后面的用例）。
     const listUrl = "/worker/assignments";
     await switchLang(page, "zh-CN", listUrl);
     await expect(card).toHaveCount(1);
-    await expect(badge).toHaveText("质保待处理");
+    await expect(badge).toHaveText("返修申请待处理");
     await expect(page.getByText("Warranty Claim pending")).toHaveCount(0);
     await switchLang(page, "en", listUrl);
     await expect(card).toHaveCount(1);

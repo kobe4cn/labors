@@ -247,17 +247,17 @@ describe("/worker/assignments 质保待处理徽章（#1570）", () => {
     expect(badges.map((match) => match[1])).toEqual(["Warranty Claim pending"]);
     expect(cards[0]!.markup.match(BADGE_RE)).toHaveLength(1);
     expect(cards[1]!.markup).not.toContain('data-testid="warranty-pending-badge"');
-    expect(html).not.toContain(">质保待处理<");
+    expect(html).not.toContain(">返修申请待处理<");
   });
 
-  it("zh-CN：有 open Claim 的那一行出「质保待处理」徽章，没有的行不出", () => {
+  it("zh-CN：有 open Claim 的那一行出「返修申请待处理」徽章，没有的行不出", () => {
     const html = renderAssignments([], WITH_OPEN_CLAIM, "zh-CN");
 
     const cards = cardsOf(html);
     expect(cards.map((card) => card.id)).toEqual(["a-claim", "a-none"]);
 
     const badges = [...html.matchAll(BADGE_RE)];
-    expect(badges.map((match) => match[1])).toEqual(["质保待处理"]);
+    expect(badges.map((match) => match[1])).toEqual(["返修申请待处理"]);
     expect(cards[0]!.markup.match(BADGE_RE)).toHaveLength(1);
     expect(cards[1]!.markup).not.toContain('data-testid="warranty-pending-badge"');
     expect(html).not.toContain(">Warranty Claim pending<");
