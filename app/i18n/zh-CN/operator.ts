@@ -167,7 +167,8 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.column.time": "时间",
   "operator.payouts.column.runBy": "执行人",
   "operator.payouts.column.workers": "工人数",
-  "operator.payouts.column.total": "总金额",
+  // 历史表格原来的「总金额」一列（#1443）拆成已转账、待转账、转账失败
+  // 三列，表头直接复用下面 operator.payouts.lineStatus.* 的文案。
   "operator.payouts.column.batch": "批次",
   "operator.payouts.empty": "还没有打款记录",
   "operator.payouts.emptyDescription": "这里会列出每次打款的时间和金额。",
@@ -191,13 +192,16 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.error.nothingToPay":
     "当前没有待打款余额，可能已有人完成了本次打款，请刷新查看最新批次。",
   "operator.payouts.error.payoutFailed": "打款失败，请查看日志后重试。",
-  // 批次抽屉（#376）：按 Worker 的实付金额；合计只算实付（本票 decided
-  // 评论），与历史行的「总金额」一致。关闭按钮复用 common.ui.close。
+  // 批次抽屉（#376）：按 Worker 的实付金额，底部是三项合计（#1443，人决定
+  // 方案 B）：「实付合计」只算登记为已转账的行，待转账与转账失败的行各
+  // 有自己的合计，与历史表格的三列一致。关闭按钮复用 common.ui.close。
   "operator.payouts.drawer.title": "打款明细",
   "operator.payouts.drawer.column.worker": "工人",
   "operator.payouts.drawer.column.paid": "实付",
   "operator.payouts.drawer.column.recovered": "扣回",
   "operator.payouts.drawer.total": "实付合计",
+  "operator.payouts.drawer.totalPending": "待转账合计",
+  "operator.payouts.drawer.totalFailed": "转账失败合计",
   // 批次行的转账状态（#1307）：财务登记结果（#1311）前是「待转账」；
   // #1307 之前的批次没有状态，显示「—」。
   "operator.payouts.lineStatus.header": "状态",
