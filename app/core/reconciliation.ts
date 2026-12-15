@@ -14,7 +14,9 @@
 //   老批次按已转账计（#1313 代拍板）。
 // - GUARANTEE：净额恒为 0（赔付、另派返修都配一条等额的 Recovery 记回）。
 // - Recovery：Guarantee 产生的 Recovery 总额 = 已扣回（扣回减去失败反记）
-//   + Write-off + External receipt + 未结（ADR 0012）。
+//   + Write-off + External receipt + 未结（ADR 0012）。未结是各 Worker 的
+//   合计，守恒式之外还要逐个 Worker 看：`RECOVERY:<w>` 余额为正（未结
+//   < 0）说明从这个 Worker 多扣了，列在 overRecovered（#1497）。
 import { balances, type LedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import type { Payout, PayoutBatchLine } from "./ports/payout";
@@ -46,10 +48,11 @@ export interface Reconciliation {
   payoutPending: {
     total: ReconRow;
     /**
-     * 按 workerId 排序，输出稳定。取两边 workerId 的并集：有待转账行的
-     * Worker，和 `PAYOUT_PENDING:<w>` 余额不为 0 的 Worker——只在一边出现
-     * 的也列出来（余额 0 对对照值 > 0，或反过来），差异一眼能看出在谁
-     * 身上。登记结果后余额清零、又没有待转账行的 Worker 没有可比的，不列。
+     * 按 workerId 排序（码点顺序，与 locale 无关），输出稳定。取两边
+     * workerId 的并集：有待转账行的 Worker，和 `PAYOUT_PENDING:<w>` 余额
+     * 不为 0 的 Worker——只在一边出现的也列出来（余额 0 对对照值 > 0，
+     * 或反过来），差异一眼能看出在谁身上。登记结果后余额清零、又没有
+     * 待转账行的 Worker 没有可比的，不列。
      */
     byWorker: ReconWorkerRow[];
   };
@@ -66,11 +69,33 @@ export interface Reconciliation {
     externalReceipt: Cents;
     /** 未结：各 Worker 还欠着的合计。 */
     outstanding: Cents;
+    /**
+     * 未结 < 0 的 Worker：`RECOVERY:<w>` 余额为正，说明从这个 Worker 多扣
+     * 了。未结是各 Worker 的合计，一个人的多扣会抵掉另一个人的欠款，
+     * 守恒式照样对得上，所以要逐个 Worker 看。amount 是这个正余额，按
+     * workerId 的码点顺序排（和 byWorker 同一种）；没有时是空数组。
+     */
+    overRecovered: { workerId: string; amount: Cents }[];
   };
 }
 
 function reconRow(ledger: Cents, expected: Cents): ReconRow {
   return { ledger, expected, diff: ledger - expected };
+}
+
+/**
+ * 按 workerId 的码点顺序排（按 UTF-16 码元比，BMP 以内就是码点顺序）。
+ * 不用 localeCompare：它随运行环境的 locale 和排序数据变，同一份数据在
+ * 不同机器上顺序可能不一样。
+ */
+function byCodePoint(a: string, b: string): number {
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+  return 0;
 }
 
 /** PAYOUT_PENDING：按 Worker 逐个比，再给总计。 */
@@ -100,7 +125,7 @@ function reconcilePayoutPending(
     }
   }
   const workerIds = [...new Set([...ledgerByWorker.keys(), ...expectedByWorker.keys()])];
-  workerIds.sort((a, b) => a.localeCompare(b));
+  workerIds.sort(byCodePoint);
   const byWorker = workerIds.map((workerId) => ({
     workerId,
     ...reconRow(ledgerByWorker.get(workerId) ?? 0, expectedByWorker.get(workerId) ?? 0),
@@ -151,7 +176,10 @@ function reconcilePaidOut(
  *   应等于下面四项之和，任何一个 `RECOVERY:<w>` 账户只能从扣回、核销、
  *   平台外收款转入，只能转向 GUARANTEE 或失败反记转出（ADR 0012）：
  *   已扣回 + Write-off + External receipt + 未结。记错科目的账会让它对不上。
- *   未结 = −Σ（`RECOVERY:<w>` 余额）：余额为负表示欠着（ledger.ts）。
+ *   未结 = −Σ（`RECOVERY:<w>` 余额）：余额为负表示欠着（ledger.ts）；余额
+ *   为正就是这位 Worker 未结 < 0，说明多扣了。合计里一个人的多扣会抵掉
+ *   另一个人的欠款，守恒式对得上也发现不了，所以逐个 Worker 把余额为
+ *   正的列进 overRecovered（#1497）。
  */
 function reconcileGuaranteeAndRecovery(
   snapshot: Map<string, Cents>,
@@ -182,11 +210,20 @@ function reconcileGuaranteeAndRecovery(
     }
   }
   let recoveryBalance: Cents = 0;
+  const overRecovered: Reconciliation["recovery"]["overRecovered"] = [];
   for (const [account, balance] of snapshot) {
     if (account.startsWith(RECOVERY_PREFIX)) {
       recoveryBalance += balance;
+      // 余额为正就是未结 < 0；扣回后又反记回去的账户余额是 0，不算
+      if (balance > 0) {
+        overRecovered.push({
+          workerId: account.slice(RECOVERY_PREFIX.length),
+          amount: balance,
+        });
+      }
     }
   }
+  overRecovered.sort((a, b) => byCodePoint(a.workerId, b.workerId));
   // 写成 0 − x 而不是 −x：余额合计为 0 时 −x 得到的是 −0，这里保证对得上时是 +0。
   const outstanding = 0 - recoveryBalance;
   return {
@@ -197,6 +234,7 @@ function reconcileGuaranteeAndRecovery(
       writeOff,
       externalReceipt,
       outstanding,
+      overRecovered,
     },
   };
 }
