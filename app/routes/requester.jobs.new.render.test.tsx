@@ -25,9 +25,6 @@ const LOADER_DATA = {
   // #1181：只在测试模式（dev，或生产 + 放行开关 + 测试密钥）显示「测试
   // 支付」提示；生产 live 密钥为 false。
   testPaymentMode: true,
-  // #830：默认关闭（开发 / CI 不配 ADDRESSFINDER_*），开启的用例走
-  // loaderOverrides。
-  addressAutocomplete: false,
   // #637：重新发布预填（?from=本人的单时 loader 下发），没有就 undefined。
   prefill: undefined,
   defaults: { date: "2027-01-15", start: "09:00", end: "11:00" },
@@ -683,61 +680,58 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(html).toContain("请输入 4 位数字的邮编");
   });
 
-  // #830：地址自动补全开启时地址区有隐私说明（地址会发给 AddressFinder，
-  // ADR 0011）与候选下拉容器；关闭时两者都不渲染，表单与原来完全一样。
-  it("地址自动补全开启（#830）：地址区显示隐私说明与候选下拉容器", () => {
-    const html = renderNewJob(true, "en", undefined, {
-      addressAutocomplete: true,
-    });
+  // #830：地址自动补全的地址区有隐私说明（地址会发给 AddressFinder，
+  // ADR 0011）与候选下拉容器。#1360 起补全恒开启：loader 不再下发开关，
+  // 这里的 LOADER_DATA 也没有 addressAutocomplete 字段。
+  it("地址自动补全恒开启（#1360）：地址区显示隐私说明与候选下拉容器", () => {
+    const html = renderNewJob(true);
 
     expect(html).toContain("sent to AddressFinder");
     expect(html).toContain('aria-label="Address suggestions"');
   });
 
-  it("地址自动补全关闭（#830）：没有隐私说明也没有下拉容器，四个地址框照常", () => {
-    const html = renderNewJob(true);
+  // 滚动发布时浏览器里可能还是旧 loader 的数据（带 addressAutocomplete:
+  // false）：新页面不再读这个字段，补全照常开启。
+  it("loader 数据里残留旧的 addressAutocomplete: false：补全照常开启，不再按它切换", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      addressAutocomplete: false,
+    });
 
-    expect(html).not.toContain("sent to AddressFinder");
-    expect(html).not.toContain('aria-label="Address suggestions"');
-    expect(html).toContain('name="addressStreet"');
-    expect(html).toContain('name="addressSuburb"');
-    expect(html).toContain('name="addressCity"');
-    expect(html).toContain('name="addressPostcode"');
+    expect(html).toContain("sent to AddressFinder");
+    expect(inputTag(html, "addressStreet")).toContain('role="combobox"');
   });
 
-  // #1069 部分 1：补全开启时街道框关掉浏览器原生自动填充（两层候选叠在
-  // 一起会互相挡，属性名按 SSR 输出的大小写断言）；关闭时不渲染该属性
-  // （undefined 的属性不输出）。
-  it("补全开启：街道框带 autoComplete=\"off\"；关闭：不带", () => {
-    const enabled = renderNewJob(true, "en", undefined, {
-      addressAutocomplete: true,
-    });
-    expect(inputTag(enabled, "addressStreet")).toContain('autoComplete="off"');
+  it("四个地址输入框都在（手填照常）", () => {
+    const html = renderNewJob(true);
 
-    const disabled = renderNewJob(true);
-    expect(inputTag(disabled, "addressStreet")).not.toContain(
-      'autoComplete="off"',
-    );
+    expect(inputTag(html, "addressStreet")).not.toBe("");
+    expect(inputTag(html, "addressSuburb")).not.toBe("");
+    expect(inputTag(html, "addressCity")).not.toBe("");
+    expect(inputTag(html, "addressPostcode")).not.toBe("");
+  });
+
+  // #1069 部分 1：街道框关掉浏览器原生自动填充（两层候选叠在一起会互相
+  // 挡，属性名按 SSR 输出的大小写断言）。
+  it("街道框带 autoComplete=\"off\"", () => {
+    const html = renderNewJob(true);
+
+    expect(inputTag(html, "addressStreet")).toContain('autoComplete="off"');
   });
 
   it("zh-CN：隐私说明与下拉 aria-label 是中文（#830）", () => {
-    const html = renderNewJob(true, "zh-CN", undefined, {
-      addressAutocomplete: true,
-    });
+    const html = renderNewJob(true, "zh-CN");
 
     expect(html).toContain("发送给 AddressFinder");
     expect(html).toContain('aria-label="候选地址"');
   });
 
-  // #1071 部分 3（原 #1073，#969 拆 5/5）：补全开启时街道框是 combobox
-  // 语义（role / aria-expanded / aria-controls 指向候选列表），列表是
-  // listbox；unmatched 提示用常驻的 role="status" 容器（条件挂载的 live
-  // region 读屏常常不播报）。SSR 是 idle 态：无候选、无高亮，
-  // aria-expanded="false"、无 aria-activedescendant。
-  it("补全开启：街道框是 combobox，aria-controls 指向 role=listbox 的候选列表", () => {
-    const html = renderNewJob(true, "en", undefined, {
-      addressAutocomplete: true,
-    });
+  // #1071 部分 3（原 #1073，#969 拆 5/5）：街道框是 combobox 语义
+  //（role / aria-expanded / aria-controls 指向候选列表），列表是 listbox；
+  // unmatched 提示用常驻的 role="status" 容器（条件挂载的 live region 读屏
+  // 常常不播报）。SSR 是 idle 态：无候选、无高亮、aria-expanded="false"、
+  // 无 aria-activedescendant。
+  it("街道框是 combobox，aria-controls 指向 role=listbox 的候选列表", () => {
+    const html = renderNewJob(true);
 
     const street = inputTag(html, "addressStreet");
     expect(street).toContain('role="combobox"');
@@ -755,10 +749,8 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(controls).toBe(listId);
   });
 
-  it("补全开启：补全提示（unmatched / 缺字段）是常驻的 role=status 容器（idle 态为空）", () => {
-    const html = renderNewJob(true, "en", undefined, {
-      addressAutocomplete: true,
-    });
+  it("补全提示（unmatched / 缺字段）是常驻的 role=status 容器（idle 态为空）", () => {
+    const html = renderNewJob(true);
 
     expect(html).toContain('role="status"');
     // idle 态没有 resolve 结果：容器在、内容为空（两条提示文案都不出现）。
@@ -767,15 +759,6 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(html).not.toContain(
       "complete the address automatically. Please fill in the missing fields.",
     );
-  });
-
-  it("补全关闭：街道框没有 combobox 语义，也没有 role=status 容器", () => {
-    const html = renderNewJob(true);
-
-    expect(inputTag(html, "addressStreet")).not.toContain('role="combobox"');
-    expect(html).not.toContain('role="combobox"');
-    expect(html).not.toContain('role="status"');
-    expect(html).not.toContain('role="listbox"');
   });
 });
 

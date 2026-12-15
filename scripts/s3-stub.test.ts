@@ -263,10 +263,14 @@ describe("S3 桩命令行（沙箱浏览器验收用，#1357）", () => {
     const port = await freePort();
     const cli = runCli([String(port)]);
     try {
-      await vi.waitFor(() => expect(cli.out()).toContain("S3 桩已就绪"), {
-        timeout: 20_000,
-        interval: 100,
-      });
+      // 就绪行和 4 行 S3_* 是分几次写出的，管道可能分块送达：等最后一行也到了再读。
+      await vi.waitFor(
+        () => {
+          expect(cli.out()).toContain("S3 桩已就绪");
+          expect(cli.out()).toContain("S3_SECRET_ACCESS_KEY=");
+        },
+        { timeout: 20_000, interval: 100 },
+      );
       const env = Object.fromEntries(
         cli
           .out()

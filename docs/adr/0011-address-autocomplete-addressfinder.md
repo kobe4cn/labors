@@ -1,11 +1,13 @@
 # 地址自动补全：上游选 AddressFinder NZ
 
+> **部分被取代**：「配置」一条里「全不配时功能关闭、开发和生产都照常发布」的例外已被 [ADR 0016](0016-dev-uses-test-keys.md) 取代（#1360）：两个凭据开发和生产都必须配，缺任何一个都拒绝启动。上游选型、隐私、与 Service Area 的关系和失败处理不变。
+
 Requester 发布 Job 时输入地址，服务端按输入联想候选、选中后取详情（端口 `app/core/ports/address-lookup.ts` 的 `AddressLookup`，适配器 `app/address/addressfinder.server.ts`，#828 接线）。上游选 AddressFinder NZ 的 Address API（autocomplete / metadata 两个端点），人的决定见 #441（2026-12-12）。要点：
 
 - **隐私**：Requester 输入的地址（query）会发给 AddressFinder——补全必须把正在输入的内容发给上游才能联想，人选型时接受了这一点。平台不存查询内容、不打日志（地址是隐私数据，PROJECT.md 红线），也不在进程内缓存候选（多实例部署）。
 - **与 Service Area 的关系：ADR 0009 不变。** 距离判定仍用内置的 LINZ suburb 中心点表，不用 AddressFinder 的坐标（AddressFinder 的坐标后来用于 Grab 之后的导航和定位核对，Service Area 仍不用，见 [ADR 0017](0017-job-coordinates-and-location-check.md)）。AddressFinder 返回的 suburb / city 经 `resolveSuburb`（`app/core/nz-suburbs.ts`）映射成 LINZ 表里的规范名；映射不上时退回手动输入（#441 的 sandcastle:decided 评论，选项 A），查不到只提示、不拦发布（#382）。接线在 #829（资源路由）与 #830（发布页）。
 - **失败处理**：适配器不抛错——超时（默认 3000 ms）、非 2xx、返回 JSON 结构不对一律 `{ ok: false }`，发布页停用补全、退回手动输入。认证用上游文档的 API key + secret 方式：Key 放查询参数，Secret 放 `Authorization` 请求头（不进 URL，代理和网关的访问日志记不到）。URL 里仍有 Key，因此任何报错不带 URL，凭据不进日志、返回值和 JSON 序列化结果。
-- **配置**：`ADDRESSFINDER_KEY` / `ADDRESSFINDER_SECRET` 要么全配、要么全不配。全不配时功能关闭，开发和生产都照常发布——这是 PROJECT.md「安全与部署约定」里「生产环境缺配置就失败」的例外（补全是可选的输入辅助，缺了不能挡发布，同 `GOOGLE_TRANSLATE_API_KEY` 的处理）；只配一个是配置错误，生产抛错（开发和测试同样抛，早暴露），报错只列变量名。可选的上游地址 `ADDRESSFINDER_API_BASE`（#1358，#1302 的 E2）不参与这个判定，只在两个凭据都配了时才读：不配或留空用官方地址 `https://api.addressfinder.nz`；配了必须过 `parseApiBaseUrl`（`app/config/api-base-url.ts`，规则同 `STRIPE_API_BASE`——只认 `https://` 或本机 `http://127.0.0.1` / `http://localhost`，不带路径、查询、片段和用户名），开发和生产都在组装地址补全时校验，不合规抛错、报错只写变量名——带凭据的请求不能发到没校验过的地址。用途是让 e2e / smoke 按开启补全的生产构建跑、上游指向本地桩，不连外网。
+- **配置**：`ADDRESSFINDER_KEY` / `ADDRESSFINDER_SECRET` 要么全配、要么全不配。全不配时功能关闭，开发和生产都照常发布——这是 PROJECT.md「安全与部署约定」里「生产环境缺配置就失败」的例外（补全是可选的输入辅助，缺了不能挡发布，同 `GOOGLE_TRANSLATE_API_KEY` 的处理）；只配一个是配置错误，生产抛错（开发和测试同样抛，早暴露），报错只列变量名。可选的上游地址 `ADDRESSFINDER_API_BASE`（#1358，#1302 的 E2）不参与这个判定，只在两个凭据都配了时才读：不配或留空用官方地址 `https://api.addressfinder.nz`；配了必须过 `parseApiBaseUrl`（`app/config/api-base-url.ts`，规则同 `STRIPE_API_BASE`——只认 `https://` 或本机 `http://127.0.0.1` / `http://localhost`，不带路径、查询、片段和用户名），开发和生产都在组装地址补全时校验，不合规抛错、报错只写变量名——带凭据的请求不能发到没校验过的地址。用途是让 e2e / smoke 按开启补全的生产构建跑、上游指向本地桩，不连外网。**此例外已被 [ADR 0016](0016-dev-uses-test-keys.md) 取代**（#1360）：两个凭据开发和生产都必须配，缺任何一个都拒绝启动；`ADDRESSFINDER_API_BASE` 也从 #1360 起进了启动判定（同一个 `parseApiBaseUrl`）。
 
 ## 为什么
 

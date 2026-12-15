@@ -1,8 +1,9 @@
-// 凭据配置对 action 的行为（#829，#938 验收后续项）：不 mock
-// address-lookup.server，用真模块 + vi.stubEnv 验证——全不配时两个 intent
-// 都 unavailable（200，发布页退回手动输入）；只配一个时请求要走到
-// getServerAddressLookup() 并让它抛错（不能先用 isAddressLookupConfigured()
-// 预判，那会在生产环境静默关掉补全）。写法照
+// 凭据配置对 action 的行为（#829，#938 验收后续项；#1360 改）：不 mock
+// address-lookup.server，用真模块 + vi.stubEnv 验证——凭据缺任何一个
+//（全不配、只配 KEY、只配 SECRET）时两个 intent 都抛错并点名缺的变量，
+// 不吞成 unavailable：「全不配就关掉补全、退回手填」的退路已去掉，补全
+// 恒开启（#1360，ADR 0016）。缺 key 的进程在启动挂点就起不来，这里测的
+// 是不经启动挂点的调用方（测试、脚本）拿到的兜底。写法照
 // app/address/address-lookup.server.test.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -67,9 +68,6 @@ async function loginRequester() {
   return { route, cookie };
 }
 
-/** action 里 data() 的返回（DataWithResponseInit）。 */
-type ActionResult = { data: unknown; init: ResponseInit };
-
 /** 抛出的错误捕下来，返回抛出的值。 */
 async function catchThrown(fn: () => Promise<unknown>) {
   let caught: unknown;
@@ -96,51 +94,55 @@ afterEach(async () => {
 });
 
 describe("/requester/address-lookup：凭据配置（真 address-lookup.server）", () => {
-  it("全不配：suggest 与 resolve 都返回 {status:\"unavailable\"}（200）", async () => {
-    stubAddressEnv("", "");
-    const { route, cookie } = await loginRequester();
+  // missing：报错里点名的变量（名单里的顺序）；values：stub 进去的值，
+  // 断言它们不出现在报错里（凭据不进日志）。
+  const cases = [
+    {
+      label: "全不配",
+      key: "",
+      secret: "",
+      missing: "ADDRESSFINDER_KEY, ADDRESSFINDER_SECRET",
+      values: [] as string[],
+    },
+    {
+      label: "只配 KEY",
+      key: "fake-key",
+      secret: "",
+      missing: "ADDRESSFINDER_SECRET",
+      values: ["fake-key"],
+    },
+    {
+      label: "只配 SECRET",
+      key: "",
+      secret: "fake-secret",
+      missing: "ADDRESSFINDER_KEY",
+      values: ["fake-secret"],
+    },
+  ];
 
-    const suggest = (await route.action(
-      actionArgs(lookupForm({ intent: "suggest", q: "Queen St" }), cookie),
-    )) as unknown as ActionResult;
-    const resolve = (await route.action(
-      actionArgs(lookupForm({ intent: "resolve", id: "pxid-1" }), cookie),
-    )) as unknown as ActionResult;
+  it.each(cases)(
+    "$label：suggest 与 resolve 都抛错，完整文案只点名缺的变量",
+    async ({ key, secret, missing, values }) => {
+      stubAddressEnv(key, secret);
+      const { route, cookie } = await loginRequester();
 
-    expect(suggest.init.status).toBe(200);
-    expect(suggest.data).toEqual({ status: "unavailable" });
-    expect(resolve.init.status).toBe(200);
-    expect(resolve.data).toEqual({ status: "unavailable" });
-  });
+      const forms: Record<string, string>[] = [
+        { intent: "suggest", q: "Queen St" },
+        { intent: "resolve", id: "pxid-1" },
+      ];
+      for (const fields of forms) {
+        const caught = await catchThrown(() =>
+          route.action(actionArgs(lookupForm(fields), cookie)),
+        );
 
-  it("只配 KEY：action 抛错，不吞成 unavailable", async () => {
-    stubAddressEnv("fake-key", "");
-    const { route, cookie } = await loginRequester();
-
-    const caught = await catchThrown(() =>
-      route.action(
-        actionArgs(lookupForm({ intent: "suggest", q: "Queen St" }), cookie),
-      ),
-    );
-
-    expect(caught).toBeInstanceOf(Error);
-    // 只报缺的变量名，不带值（凭据不进日志）。
-    expect((caught as Error).message).toContain("ADDRESSFINDER_SECRET");
-    expect((caught as Error).message).not.toContain("fake-key");
-  });
-
-  it("只配 SECRET：同样抛错", async () => {
-    stubAddressEnv("", "fake-secret");
-    const { route, cookie } = await loginRequester();
-
-    const caught = await catchThrown(() =>
-      route.action(
-        actionArgs(lookupForm({ intent: "resolve", id: "pxid-1" }), cookie),
-      ),
-    );
-
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toContain("ADDRESSFINDER_KEY");
-    expect((caught as Error).message).not.toContain("fake-secret");
-  });
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toBe(
+          `地址补全配置缺：${missing}。开发和生产都必须配 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET`,
+        );
+        for (const value of values) {
+          expect((caught as Error).message).not.toContain(value);
+        }
+      }
+    },
+  );
 });

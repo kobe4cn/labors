@@ -1,4 +1,4 @@
-// vite dev server 的启动挂点（#1352、#1454、#1357）：npm run dev 起服务前先做外部
+// vite dev server 的启动挂点（#1352、#1454、#1360、#1357）：npm run dev 起服务前先做外部
 // 服务配置的统一判定（规则在 app/config/external-services.ts），不通过 dev
 // 就起不来。这里直接调插件的 configureServer，.env 写在临时目录里，不真的
 // 起 dev server；另外锁住三件只写在 vite.config.ts 里的事：插件确实登记进
@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ADDRESS_LOOKUP_ENV_VARS } from "./app/address/address-lookup.server";
 import { S3_REQUIRED_ENV_VARS } from "./app/config/external-services";
 import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./app/sms/sms-sender.server";
 import viteConfig, { externalServicesStartupCheck } from "./vite.config";
@@ -37,6 +38,11 @@ function smsMissingRule(variable: string): string {
   return `- AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
 }
 
+/** 地址补全凭据必填规则的报错行（#1360）：文案固定，只随变量名变。 */
+function addressMissingRule(variable: string): string {
+  return `- 地址补全配置缺：${variable}。开发和生产都必须配 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET`;
+}
+
 /** 照片存储必填规则的报错行（#1357）：文案固定，只随变量名变。 */
 function s3MissingRule(variable: string): string {
   return `- S3 照片存储配置缺：${variable}。开发和生产都必须配 4 个必填项（S3_REGION 可选）`;
@@ -48,6 +54,9 @@ const LIVE_PUBLISHABLE_VALUE = "pk_live_vite-config-test-marker";
 const SMS_FAKE_MARKER = "vite-config-test-marker";
 const SMS_FAKE_KEY_ID = `${SMS_FAKE_MARKER}-key-id`;
 const SMS_FAKE_SECRET = `${SMS_FAKE_MARKER}-secret`;
+const ADDRESS_FAKE_MARKER = "vite-config-test-address-marker";
+const ADDRESS_FAKE_KEY = `${ADDRESS_FAKE_MARKER}-key`;
+const ADDRESS_FAKE_SECRET = `${ADDRESS_FAKE_MARKER}-secret`;
 // 照片存储 4 个必填项的假值（endpoint、bucket、密钥都带标记：报错一个都
 // 不能回显——Worker 的证件照片存在那里）。只做配置判定，不会去连它。
 const S3_FAKE_MARKER = "vite-config-test-s3-marker";
@@ -78,6 +87,10 @@ beforeEach(() => {
   vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", SMS_FAKE_KEY_ID);
   vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", SMS_FAKE_SECRET);
   vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+  // 地址补全的 2 个凭据开发和生产都要求（#1360）：默认给假值，地址补全的
+  // 用例再改。
+  vi.stubEnv("ADDRESSFINDER_KEY", ADDRESS_FAKE_KEY);
+  vi.stubEnv("ADDRESSFINDER_SECRET", ADDRESS_FAKE_SECRET);
   // 照片存储的 4 个必填项开发和生产同样都要求（#1357，没有存本地磁盘的
   // 退路）：默认给假值，可选的 S3_REGION 按没配给；照片存储的用例自己再改。
   for (const name of S3_REQUIRED_ENV_VARS) {
@@ -140,6 +153,16 @@ function stubNoS3InProcessEnv(): void {
 function stubNoStripeKeysInProcessEnv(): void {
   vi.stubEnv("STRIPE_SECRET_KEY", undefined);
   vi.stubEnv("STRIPE_PUBLISHABLE_KEY", undefined);
+}
+
+/**
+ * 清掉 beforeEach 在 process.env 里给的地址补全假凭据（改由 .env 提供，
+ * 或者哪里都不配）：process.env 优先于 .env。
+ */
+function stubNoAddressInProcessEnv(): void {
+  for (const name of ADDRESS_LOOKUP_ENV_VARS) {
+    vi.stubEnv(name, undefined);
+  }
 }
 
 describe("vite dev 启动即做外部服务配置判定（#1352）", () => {
@@ -299,6 +322,41 @@ describe("vite dev 启动即校验 AWS 短信必填项（#1454）", () => {
 
   it("短信必填项只在 shell 里导出（.env 里不配）：同样放行", () => {
     // beforeEach 已在 process.env 给了 3 个假值（相当于 shell 里导出）。
+    writeDotEnv("DATABASE_URL=postgres://localhost/labors\n");
+
+    expect(() => startDevServer()).not.toThrow();
+  });
+});
+
+// #1360（#1302 的 D3，ADR 0016）：地址补全的凭据开发和生产同一条规则，
+// dev 挂点也按它判——本地 npm run dev 缺配置同样起不来，没有「全不配就
+// 关闭补全」的退路。
+describe("vite dev 启动即校验地址补全凭据（#1360）", () => {
+  it.each(ADDRESS_LOOKUP_ENV_VARS)(
+    ".env 里缺 %s：dev 起不来，报错只点名它、不含已配变量的值",
+    (missing) => {
+      stubNoAddressInProcessEnv();
+      // 另一个凭据在 .env 里配好，只不配 missing。
+      const configuredNames = ADDRESS_LOOKUP_ENV_VARS.filter((name) => name !== missing);
+      writeDotEnv(`${configuredNames.map((name) => `${name}=${ADDRESS_FAKE_KEY}`).join("\n")}\n`);
+
+      const message = rejectionMessage();
+
+      expect(message).toBe(`${REJECT_PREFIX}${addressMissingRule(missing)}`);
+      expect(message).not.toContain(ADDRESS_FAKE_MARKER);
+    },
+  );
+
+  it("哪里都没配地址补全变量（没有 .env，shell 里也没导出）：dev 起不来，按顺序一次列出 2 条", () => {
+    stubNoAddressInProcessEnv();
+
+    expect(rejectionMessage()).toBe(
+      `${REJECT_PREFIX}${ADDRESS_LOOKUP_ENV_VARS.map(addressMissingRule).join("\n")}`,
+    );
+  });
+
+  it("两个凭据只在 shell 里导出（.env 里不配）：放行", () => {
+    // beforeEach 已在 process.env 给了两个假值（相当于 shell 里导出）。
     writeDotEnv("DATABASE_URL=postgres://localhost/labors\n");
 
     expect(() => startDevServer()).not.toThrow();

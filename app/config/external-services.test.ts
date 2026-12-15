@@ -10,7 +10,14 @@ import {
   PRODUCTION_BANK_ACCOUNT_KEYS,
   testBankAccountKey,
 } from "../test/bank-account-keys";
-import { allMaliciousStrings } from "../test/malicious-inputs";
+import {
+  allMaliciousStrings,
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "../worker/bank-account-crypto.server";
 import {
   assertExternalServices,
@@ -59,6 +66,22 @@ const RESTRICTED_LIVE_SECRET_MESSAGE =
 function smsMissingMessage(variable: string): string {
   return `AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
 }
+// #1360：地址补全凭据的文案（与 external-services.ts 逐字对应，判定在那里；
+// 这里写死，不从实现 import）。「缺：<变量名>。」这一段 smoke:prod 按它匹配。
+const ADDRESS_REQUIRED_VARIABLES = [
+  "ADDRESSFINDER_KEY",
+  "ADDRESSFINDER_SECRET",
+] as const;
+function addressMissingMessage(variable: string): string {
+  return `地址补全配置缺：${variable}。开发和生产都必须配 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET`;
+}
+// #1360：地址补全上游地址的文案（与 app/config/api-base-url.ts 的校验函数
+// 逐字对应，判定在那里；这里写死，不从实现 import）。
+const ADDRESSFINDER_API_BASE_MESSAGE =
+  "ADDRESSFINDER_API_BASE 必须是 https:// 地址或本机 http 地址" +
+  "（http://127.0.0.1 或 http://localhost），不带路径、查询、片段和用户名";
+/** 地址补全上游地址变量的标记值：出现在判定结果里就算泄漏。 */
+const ADDRESS_API_BASE_MARKER = "address-api-base-marker-1360.example";
 // #1357：照片存储必填项的文案（与 external-services.ts 逐字对应，判定在那里；
 // 这里写死，不从实现 import）。「缺：<变量名>。」这一段 smoke:prod 按它匹配。
 const S3_REQUIRED_VARIABLES = [
@@ -94,8 +117,9 @@ const SMS_FAKE_ENV: Record<string, string> = {
   AWS_SMS_ACCESS_KEY_ID: "AKIA-sms-marker-key",
   AWS_SMS_SECRET_ACCESS_KEY: "sms-secret-marker-value",
 };
-// 只有空白按没配处理：共用用例集里 trim 后为空的那些（空串、空格加 TAB、
-// 单独的 LF / CR / VT / FF 控制字符），加上用例集里没有的全角空格。
+// 只有空白按没配处理（短信必填项、地址补全凭据、照片存储必填项共用）：共用
+// 用例集里 trim 后为空的那些（空串、空格加 TAB、单独的 LF / CR / VT / FF
+// 控制字符），加上用例集里没有的全角空格。
 const BLANK_VALUES: readonly { label: string; value: string }[] = [
   ...allMaliciousStrings.filter((c) => c.value.trim() === ""),
   { label: "只有全角空格", value: "\u3000" },
@@ -109,18 +133,164 @@ const S3_FAKE_ENV: Record<string, string> = {
   S3_SECRET_ACCESS_KEY: "s3-marker-secret-access-key",
 };
 
-/** 3 个必填项都「没配」（键在、值是 undefined）：叠在 base env 上把它们抹掉。 */
 // #1452：Stripe 三个必填项开发和生产都要配，两种环境的 env 默认给测试假值。
 const STRIPE_FAKE_ENV: Record<string, string> = {
   STRIPE_SECRET_KEY: "sk_test_stripe-marker-secret",
   STRIPE_PUBLISHABLE_KEY: "pk_test_stripe-marker-publishable",
   STRIPE_WEBHOOK_SECRET: "whsec_stripe-marker-webhook",
 };
+// #1360：地址补全的 2 个凭据开发和生产都要配，两种环境的 env 默认给假值。
+const ADDRESS_FAKE_ENV: Record<string, string> = {
+  ADDRESSFINDER_KEY: "addressfinder-marker-key",
+  ADDRESSFINDER_SECRET: "addressfinder-marker-secret",
+};
 
+/** 3 个短信必填项都「没配」（键在、值是 undefined）：叠在 base env 上把它们抹掉。 */
 function withoutSms(): Record<string, string | undefined> {
   return Object.fromEntries(
     SMS_REQUIRED_VARIABLES.map((name) => [name, undefined]),
   );
+}
+
+/** 2 个地址补全凭据都「没配」（键在、值是 undefined）：叠在 base env 上把它们抹掉。 */
+function withoutAddress(): Record<string, string | undefined> {
+  return Object.fromEntries(
+    ADDRESS_REQUIRED_VARIABLES.map((name) => [name, undefined]),
+  );
+}
+
+/**
+ * allMaliciousStrings 的五个类别（#1360）：地址变量按类别各跑一条，哪一类
+ * 的校验失效了一眼看得出（非字符串那一类不适用：env 的值类型只有
+ * string | undefined）。
+ */
+const MALICIOUS_STRING_CATEGORIES = [
+  ["控制字符", controlChars],
+  ["斜杠与反斜杠", slashBackslash],
+  ["协议与 @", protocolAndAt],
+  ["非 ASCII 近形字符", nonAsciiLookalikes],
+  ["空串与超长串", emptyAndLong],
+] as const;
+
+/**
+ * 地址变量的规则（Rule）整组用例：STRIPE_API_BASE（#1451）和
+ * ADDRESSFINDER_API_BASE（#1360）共用同一份——两条规则是同一个工厂出的，
+ * 校验都来自 parseApiBaseUrl，对同一批输入的结论必须一样。
+ */
+function describeApiBaseUrlRule(input: {
+  variable: string;
+  message: string;
+  /** 不合规的值里嵌的标记：出现在判定结果里就算泄漏。 */
+  marker: string;
+  /** 合法值用的正式主机名。 */
+  host: string;
+}): void {
+  const { variable, message, marker, host } = input;
+  const REJECTED = { ok: false, errors: [message] };
+  const BOTH_REJECTED = [REJECTED, REJECTED];
+  const BOTH_OK = [OK, OK];
+
+  /** 同一个值在 [非生产, 生产] 各判一次。 */
+  function evaluateInBoth(value: string | undefined) {
+    return [
+      evaluate(false, developmentEnv({ [variable]: value })),
+      evaluate(true, productionEnv({ [variable]: value })),
+    ];
+  }
+
+  it.each([
+    ["非本机的 http 地址", `http://${marker}`],
+    [
+      "本机地址但主机多了一段（不是回环地址）",
+      `http://127.0.0.1.${marker}`,
+    ],
+    ["带路径", `https://${marker}/v1`],
+    ["带查询", `https://${marker}?x=1`],
+    ["带片段", `https://${marker}#frag`],
+    ["带 userinfo", `https://user@${marker}`],
+    ["空的 userinfo", `https://@${marker}`],
+    ["其他协议", "ftp://api.example.com"],
+    ["协议相对", `//${marker}`],
+    ["只有一个斜杠", `https:/${marker}`],
+    ["大写协议", `HTTPS://${marker}`],
+    // 下面三类是 URL 解析器自己会「修好」的形态：不先整串拒绝，
+    // 解析出来就是一个合法地址。
+    ["夹着控制字符（TAB）", "https://api\t.example.com"],
+    ["夹着控制字符（NUL）", "https://api.example.com\u0000"],
+    ["非 ASCII 近形字符（全角斜杠）", "https://api.example.com／"],
+    ["非 ASCII 近形字符（除号斜杠）", "https://api.example.com∕"],
+    ["反斜杠", "https:\\\\api.example.com"],
+    ["超长串", "a".repeat(10_000)],
+  ])(
+    "不合规的值（%s）：非生产、生产都拒绝，报错只点名变量、不回显值",
+    (_label, value) => {
+      const verdicts = evaluateInBoth(value);
+
+      expect(verdicts).toEqual(BOTH_REJECTED);
+      expect(JSON.stringify(verdicts)).not.toContain(marker);
+    },
+  );
+
+  // 没配、空串放行；只有空白也放行，是因为 configured() 先把它当成没配
+  // （运行时读地址变量同样先去首尾空白）。parseApiBaseUrl 自身对
+  // 只有空白的串是抛错的，那条路径在 app/config/api-base-url.test.ts 里
+  // 单独断言。
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+    ["只有空格", "   "],
+    ["只有 TAB / 换行", "\t\n"],
+    ["只有全角空格", "\u3000"],
+  ])("%s：按没配算，非生产、生产都放行", (_label, value) => {
+    expect(evaluateInBoth(value)).toEqual(BOTH_OK);
+  });
+
+  it.each([
+    ["https", `https://${host}`],
+    ["https 带端口", `https://${host}:8443`],
+    ["本机 127.0.0.1", "http://127.0.0.1:4010"],
+    ["本机 localhost", "http://localhost:4010"],
+    ["首尾带空格 / 换行（先去掉再用）", ` https://${host} \n`],
+    ["首尾带 TAB（先去掉再用）", `\thttps://${host}\t`],
+  ])("合法值（%s）：非生产、生产都放行", (_label, value) => {
+    expect(evaluateInBoth(value)).toEqual(BOTH_OK);
+  });
+
+  // 共用恶意输入用例集，每个类别一条：除空串和只有空白（按没配算）外
+  // 一律拒绝，报错数组与固定文案完全相等——值一旦被回显就变红。
+  it.each(
+    MALICIOUS_STRING_CATEGORIES.flatMap(([category, cases]) =>
+      cases.map((c) => [category, c.label, c.value] as const),
+    ),
+  )(
+    `${variable}=%s（%s）：非生产、生产都拒绝，报错只有固定文案`,
+    (category, _label, value) => {
+      const expected = value.trim() === "" ? BOTH_OK : BOTH_REJECTED;
+
+      expect(evaluateInBoth(value), `类别：${category}`).toEqual(expected);
+    },
+  );
+
+  it("同一条报错在 assertExternalServices 抛出的错误里逐字不变、不带值", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: true,
+        env: productionEnv({ [variable]: `http://${marker}` }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      `外部服务配置校验不通过，拒绝启动：\n- ${message}`,
+    );
+    expect(caught.message).not.toContain(marker);
+  });
 }
 
 /** 照片存储的 4 个必填项都「没配」（键在、值是 undefined）。 */
@@ -139,18 +309,25 @@ function evaluate(
 
 /**
  * 非生产环境的 env：短信的 3 个必填项（#1454）、Stripe 的 3 个必填项
- *（#1452）和照片存储的 4 个必填项（#1357）默认给假值；其余变量由
- * 各用例覆盖（传 undefined 即「没配」）。
+ *（#1452）、地址补全的 2 个凭据（#1360）和照片存储的 4 个必填项（#1357）
+ * 默认给假值；其余变量由各用例覆盖（传 undefined 即「没配」）。
  */
 function developmentEnv(
   env: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> {
-  return { ...SMS_FAKE_ENV, ...STRIPE_FAKE_ENV, ...S3_FAKE_ENV, ...env };
+  return {
+    ...SMS_FAKE_ENV,
+    ...STRIPE_FAKE_ENV,
+    ...ADDRESS_FAKE_ENV,
+    ...S3_FAKE_ENV,
+    ...env,
+  };
 }
 
 /**
- * 生产环境的 env：短信的 3 个必填项（#1454）、照片存储的 4 个必填项
- *（#1357）和银行账号加密密钥（#1380，生产必填）默认给合法的假值；其余
+ * 生产环境的 env：短信的 3 个必填项（#1454）、地址补全的 2 个凭据
+ *（#1360）、照片存储的 4 个必填项（#1357）和银行账号加密密钥（#1380，
+ * 生产必填）默认给合法的假值；其余
  * 变量由各用例覆盖（传 undefined 即「没配」）。
  */
 function productionEnv(
@@ -451,6 +628,76 @@ describe("AWS 短信：开发和生产都要求 3 个必填项，origination 可
   );
 });
 
+// #1360（#1302 的 D3，ADR 0016）：地址补全的 2 个凭据开发和生产是同一条
+// 规则，缺任何一个都拒绝启动——没有「全不配就关闭补全」的退路，发布页
+// 的补全恒开启。不设 skipWhen：PAYMENT_GATEWAY=fake 只和支付有关。
+describe("地址补全：开发和生产都要求 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET（#1360）", () => {
+  /** 同一组 env 在 [非生产, 生产] 各判一次。 */
+  function evaluateInBoth(env: Record<string, string | undefined>) {
+    return [
+      evaluate(false, developmentEnv(env)),
+      evaluate(true, productionEnv(env)),
+    ];
+  }
+
+  it.each(ADDRESS_REQUIRED_VARIABLES)(
+    "开发和生产各缺 %s：都拒绝，只报缺它，逐字比较",
+    (missing) => {
+      const rejected = { ok: false, errors: [addressMissingMessage(missing)] };
+      const verdict = evaluateInBoth({ [missing]: undefined });
+
+      expect(verdict).toEqual([rejected, rejected]);
+      // 已配的另一个变量只点名、不回显值。
+      expect(JSON.stringify(verdict)).not.toContain("addressfinder-marker-key");
+      expect(JSON.stringify(verdict)).not.toContain(
+        "addressfinder-marker-secret",
+      );
+    },
+  );
+
+  it("全不配：两种环境都报 2 条，顺序固定（key、secret）", () => {
+    const rejected = {
+      ok: false,
+      errors: ADDRESS_REQUIRED_VARIABLES.map(addressMissingMessage),
+    };
+
+    expect(evaluateInBoth(withoutAddress())).toEqual([rejected, rejected]);
+  });
+
+  it.each(
+    ADDRESS_REQUIRED_VARIABLES.flatMap((name) =>
+      BLANK_VALUES.map((c) => [name, c.label, c.value] as const),
+    ),
+  )("开发和生产 + %s 是「%s」：按没配处理，只报缺它", (name, _label, value) => {
+    const rejected = { ok: false, errors: [addressMissingMessage(name)] };
+
+    expect(evaluateInBoth({ [name]: value })).toEqual([rejected, rejected]);
+  });
+
+  it("非生产 + PAYMENT_GATEWAY=fake、两个凭据都没配：照样报 2 条（支付替身和地址补全无关，不跳过）", () => {
+    const rejected = {
+      ok: false,
+      errors: ADDRESS_REQUIRED_VARIABLES.map(addressMissingMessage),
+    };
+
+    expect(
+      evaluate(false, developmentEnv({ ...withoutAddress(), PAYMENT_GATEWAY: "fake" })),
+    ).toEqual(rejected);
+  });
+
+  // ADDRESSFINDER_API_BASE 可选，不参与必填判定：它的规则单独一组（见下）。
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+    ["配了", "https://api.addressfinder.io"],
+  ])(
+    "2 个凭据都在、ADDRESSFINDER_API_BASE %s：两种环境都放行",
+    (_label, apiBase) => {
+      expect(evaluateInBoth({ ADDRESSFINDER_API_BASE: apiBase })).toEqual([OK, OK]);
+    },
+  );
+});
+
 // #1357（#1302 的 D3、E1）：照片存储只走 S3 兼容存储，4 个必填项开发和
 // 生产是同一条规则，缺任何一个都拒绝启动——本地磁盘的退路删掉了（Web
 // 服务多实例，照片不能落在某一台的本机盘）。S3_REGION 可选，不在必填之列。
@@ -667,106 +914,23 @@ describe("生产环境校验银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEY
 // 判定结果一起做等值比较——删掉任何一条规则，[非生产, 生产] 里对应的位置
 // 就变绿、比较变红。
 describe("STRIPE_API_BASE：开发和生产都要求合法的地址（#1451）", () => {
-  const REJECTED = { ok: false, errors: [STRIPE_API_BASE_MESSAGE] };
-  const BOTH_REJECTED = [REJECTED, REJECTED];
-  const BOTH_OK = [OK, OK];
-
-  /** 同一个值在 [非生产, 生产] 各判一次。 */
-  function evaluateInBoth(value: string | undefined) {
-    return [
-      evaluate(false, developmentEnv({ STRIPE_API_BASE: value })),
-      evaluate(true, productionEnv({ STRIPE_API_BASE: value })),
-    ];
-  }
-
-  it.each([
-    ["非本机的 http 地址", `http://${API_BASE_MARKER}`],
-    [
-      "本机地址但主机多了一段（不是回环地址）",
-      `http://127.0.0.1.${API_BASE_MARKER}`,
-    ],
-    ["带路径", `https://${API_BASE_MARKER}/v1`],
-    ["带查询", `https://${API_BASE_MARKER}?x=1`],
-    ["带片段", `https://${API_BASE_MARKER}#frag`],
-    ["带 userinfo", `https://user@${API_BASE_MARKER}`],
-    ["空的 userinfo", `https://@${API_BASE_MARKER}`],
-    ["其他协议", "ftp://api.stripe.com"],
-    ["协议相对", `//${API_BASE_MARKER}`],
-    ["只有一个斜杠", `https:/${API_BASE_MARKER}`],
-    ["大写协议", `HTTPS://${API_BASE_MARKER}`],
-    // 下面三类是 URL 解析器自己会「修好」的形态：不先整串拒绝，
-    // 解析出来就是一个合法地址。
-    ["夹着控制字符（TAB）", "https://api\t.stripe.com"],
-    ["夹着控制字符（NUL）", "https://api.stripe.com\u0000"],
-    ["非 ASCII 近形字符（全角斜杠）", "https://api.stripe.com／"],
-    ["非 ASCII 近形字符（除号斜杠）", "https://api.stripe.com∕"],
-    ["反斜杠", "https:\\\\api.stripe.com"],
-    ["超长串", "a".repeat(10_000)],
-  ])(
-    "不合规的值（%s）：非生产、生产都拒绝，报错只点名变量、不回显值",
-    (_label, value) => {
-      const verdicts = evaluateInBoth(value);
-
-      expect(verdicts).toEqual(BOTH_REJECTED);
-      expect(JSON.stringify(verdicts)).not.toContain(API_BASE_MARKER);
-    },
-  );
-
-  // 没配、空串放行；只有空白也放行，是因为 configured() 先把它当成没配
-  // （运行时读 STRIPE_API_BASE 同样先去首尾空白）。parseApiBaseUrl 自身对
-  // 只有空白的串是抛错的，那条路径在 app/config/api-base-url.test.ts 里
-  // 单独断言。
-  it.each([
-    ["没配", undefined],
-    ["空串", ""],
-    ["只有空格", "   "],
-    ["只有 TAB / 换行", "\t\n"],
-    ["只有全角空格", "　"],
-  ])("%s：按没配算，非生产、生产都放行", (_label, value) => {
-    expect(evaluateInBoth(value)).toEqual(BOTH_OK);
+  describeApiBaseUrlRule({
+    variable: "STRIPE_API_BASE",
+    message: STRIPE_API_BASE_MESSAGE,
+    marker: API_BASE_MARKER,
+    host: "api.stripe.com",
   });
+});
 
-  it.each([
-    ["https", "https://api.stripe.com"],
-    ["https 带端口", "https://api.stripe.com:8443"],
-    ["本机 127.0.0.1", "http://127.0.0.1:4010"],
-    ["本机 localhost", "http://localhost:4010"],
-    ["首尾带空格 / 换行（先去掉再用）", " https://api.stripe.com \n"],
-    ["首尾带 TAB（先去掉再用）", "\thttps://api.stripe.com\t"],
-  ])("合法值（%s）：非生产、生产都放行", (_label, value) => {
-    expect(evaluateInBoth(value)).toEqual(BOTH_OK);
-  });
-
-  // 共用恶意输入用例集：除空串和只有空白（按没配算）外一律拒绝，报错数
-  // 组与固定文案完全相等——值一旦被回显就变红。
-  it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
-    "非生产、生产 + STRIPE_API_BASE=%s",
-    (_label, value) => {
-      const expected = value.trim() === "" ? BOTH_OK : BOTH_REJECTED;
-
-      expect(evaluateInBoth(value)).toEqual(expected);
-    },
-  );
-
-  it("同一条报错在 assertExternalServices 抛出的错误里逐字不变、不带值", () => {
-    let caught: unknown;
-    try {
-      assertExternalServices({
-        production: true,
-        env: productionEnv({ STRIPE_API_BASE: `http://${API_BASE_MARKER}` }),
-      });
-    } catch (error) {
-      caught = error;
-    }
-
-    if (!(caught instanceof Error)) {
-      throw new Error("期望 assertExternalServices 抛出 Error");
-    }
-
-    expect(caught.message).toBe(
-      `外部服务配置校验不通过，拒绝启动：\n- ${STRIPE_API_BASE_MESSAGE}`,
-    );
-    expect(caught.message).not.toContain(API_BASE_MARKER);
+// #1360（#1358 留给本票的）：地址补全的上游地址和 STRIPE_API_BASE 同一条
+// 规则——两个地址变量都带密钥发请求，启动判定不放行的值运行时也过不了
+// parseApiBaseUrl。
+describe("ADDRESSFINDER_API_BASE：开发和生产都要求合法的地址（#1360）", () => {
+  describeApiBaseUrlRule({
+    variable: "ADDRESSFINDER_API_BASE",
+    message: ADDRESSFINDER_API_BASE_MESSAGE,
+    marker: ADDRESS_API_BASE_MARKER,
+    host: "api.addressfinder.io",
   });
 });
 
@@ -840,6 +1004,26 @@ describe("报错不回显变量值（共用恶意输入用例集，#119）", () 
           ? {
               ok: false,
               errors: [smsMissingMessage("AWS_SMS_SECRET_ACCESS_KEY")],
+            }
+          : OK;
+      expect(verdict).toEqual(expected);
+    },
+  );
+
+  // #1360：地址补全凭据同理——空串和只有空白按没配报缺，其余值配了就算。
+  it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
+    "生产 + ADDRESSFINDER_SECRET=$label",
+    (_label, value) => {
+      const verdict = evaluate(
+        true,
+        productionEnv({ ADDRESSFINDER_SECRET: value }),
+      );
+
+      const expected =
+        value.trim() === ""
+          ? {
+              ok: false,
+              errors: [addressMissingMessage("ADDRESSFINDER_SECRET")],
             }
           : OK;
       expect(verdict).toEqual(expected);
@@ -1027,7 +1211,7 @@ describe("assertExternalServices", () => {
     expect(caught.message).not.toContain("sms-marker-key");
   });
 
-  it("非生产同时配了 Stripe 正式 key、不合规的地址、又全不配短信：六条报错都列出，短信的 3 条排在最后", () => {
+  it("非生产同时配了 Stripe 正式 key、不合规的地址、又全不配短信：六条报错都列出，短信的 3 条排在 Stripe 必填项后面", () => {
     let caught: unknown;
     try {
       assertExternalServices({
@@ -1061,7 +1245,75 @@ describe("assertExternalServices", () => {
     expect(caught.message).not.toContain(API_BASE_MARKER);
   });
 
-  // #1357：照片存储的规则加在短信规则后面（规则表的最后）。整条报错逐字
+  // #1360：地址补全的规则排在短信后面、银行密钥前面。
+  it("非生产同时配了不合规的 ADDRESSFINDER_API_BASE、又全不配地址凭据：三条报错都列出，地址的在 2 个凭据前面", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: false,
+        env: developmentEnv({
+          ADDRESSFINDER_API_BASE: `http://${ADDRESS_API_BASE_MARKER}`,
+          ...withoutAddress(),
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        `- ${ADDRESSFINDER_API_BASE_MESSAGE}\n` +
+        ADDRESS_REQUIRED_VARIABLES.map(
+          (name) => `- ${addressMissingMessage(name)}`,
+        ).join("\n"),
+    );
+    expect(caught.message).not.toContain(ADDRESS_API_BASE_MARKER);
+    expect(caught.message).not.toContain("addressfinder-marker-key");
+  });
+
+  it("生产同时缺短信密钥、缺地址补全凭据、配了不合规的 ADDRESSFINDER_API_BASE、又没配银行密钥：四条报错都列出，地址补全的在短信后面、银行密钥前面", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: true,
+        env: {
+          ...productionEnv({
+            ...withoutSms(),
+            ...withoutAddress(),
+            ADDRESSFINDER_KEY: "addressfinder-marker-key",
+            ADDRESSFINDER_API_BASE: `https://${ADDRESS_API_BASE_MARKER}/v1`,
+          }),
+          BANK_ACCOUNT_ENCRYPTION_KEYS: undefined,
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        SMS_REQUIRED_VARIABLES.map(
+          (name) => `- ${smsMissingMessage(name)}`,
+        ).join("\n") +
+        "\n" +
+        `- ${ADDRESSFINDER_API_BASE_MESSAGE}\n` +
+        `- ${addressMissingMessage("ADDRESSFINDER_SECRET")}\n` +
+        `- ${KEYS_MISSING_MESSAGE}`,
+    );
+    expect(caught.message).not.toContain("sms-secret-marker-value");
+    expect(caught.message).not.toContain(ADDRESS_API_BASE_MARKER);
+    expect(caught.message).not.toContain("addressfinder-marker-key");
+  });
+
+  // #1357：照片存储的规则在规则表的最后（短信、地址补全之后）。整条报错逐字
   // 比较，十条都在、顺序固定——删掉任何一条规则、或换了个位置都变红。
   it("非生产同时配了 Stripe 正式 key、不合规的地址、又全不配短信和照片存储：十条报错都列出，照片存储的 4 条排在最后", () => {
     let caught: unknown;

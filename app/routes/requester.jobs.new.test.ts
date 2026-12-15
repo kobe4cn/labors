@@ -181,12 +181,6 @@ beforeEach(() => {
   state.collectionAvailable = true;
   state.publishCheckAvailable = undefined;
   state.rejectPublish = undefined;
-  // loader 会调 getServerAddressLookup()（#830）：两个变量留 undefined 时
-  // 真模块会从宿主机 .env 读值，开发机只配一个凭据就会让本文件的 loader
-  // 用例全部抛错。默认 stub 成 ""（补全关闭），需要别的取值的用例自己再
-  // stub（#968 验收补）。
-  vi.stubEnv("ADDRESSFINDER_KEY", "");
-  vi.stubEnv("ADDRESSFINDER_SECRET", "");
 });
 
 afterEach(() => {
@@ -2278,12 +2272,12 @@ describe("/requester/jobs/new loader", () => {
   });
 });
 
-// #830：loader 下发 addressAutocomplete，判断方式不许是
-// isAddressLookupConfigured()——只配一个凭据时它返回 false，补全会被
-// 悄悄关掉（#938 验收后续项，见 #830 评论）。不 mock
+// #1360（#1302 的 D3，ADR 0016）：地址补全恒开启，发布页不再按「是否配置」
+// 切换补全界面——凭据缺失的进程在启动挂点就起不来，本页 loader 不读地址
+// 补全的配置、也不下发 addressAutocomplete 字段。不 mock
 // address-lookup.server，用真模块 + vi.stubEnv 验证（写法照
 // app/routes/requester.address-lookup.config.test.ts）。
-describe("/requester/jobs/new loader：addressAutocomplete（#830）", () => {
+describe("/requester/jobs/new loader：不读地址补全的配置（#1360）", () => {
   function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
     return {
       request: new Request("http://x/requester/jobs/new", { headers }),
@@ -2298,16 +2292,6 @@ describe("/requester/jobs/new loader：addressAutocomplete（#830）", () => {
     vi.stubEnv("ADDRESSFINDER_SECRET", secret);
   }
 
-  afterEach(async () => {
-    vi.unstubAllEnvs();
-    // 动态 import 拿的是当前模块表里的实例（与 loader 动态 import 的是
-    // 同一个），清单例避免用例间串。
-    const { closeServerAddressLookup } = await import(
-      "../address/address-lookup.server"
-    );
-    closeServerAddressLookup();
-  });
-
   async function loginRequester() {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
@@ -2319,36 +2303,47 @@ describe("/requester/jobs/new loader：addressAutocomplete（#830）", () => {
     return { route, cookie };
   }
 
-  it("两个凭据都不配：addressAutocomplete 为 false（页面退回手动输入）", async () => {
+  /** loader 在这组凭据下照常返回，且下发的数据里没有 addressAutocomplete 字段。 */
+  async function expectLoaderIgnoresAddressEnv() {
+    const { route, cookie } = await loginRequester();
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    // 先断言 loader 确实返回了数据（否则 not.toHaveProperty 空过）。
+    expect(data.lang).toBeDefined();
+    expect(data).not.toHaveProperty("addressAutocomplete");
+    return data;
+  }
+
+  it.each([
+    ["两个凭据都不配", "", ""],
+    ["两个凭据都配", "fake-key", "fake-secret"],
+    // 以前（#830）loader 会在这里抛错；现在缺 key 是启动挂点的事。
+    ["只配 KEY", "fake-key", ""],
+  ])("%s：loader 照常返回，不下发 addressAutocomplete", async (_label, key, secret) => {
+    stubAddressEnv(key, secret);
+
+    await expectLoaderIgnoresAddressEnv();
+  });
+
+  it("全不配时 loader 返回的数据里其余字段照常（补全开关不再随配置变）", async () => {
     stubAddressEnv("", "");
-    const { route, cookie } = await loginRequester();
 
-    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    const data = await expectLoaderIgnoresAddressEnv();
 
-    expect(data.addressAutocomplete).toBe(false);
-  });
-
-  it("两个凭据都配：addressAutocomplete 为 true", async () => {
-    stubAddressEnv("fake-key", "fake-secret");
-    const { route, cookie } = await loginRequester();
-
-    const data = await route.loader(loaderArgs({ Cookie: cookie }));
-
-    expect(data.addressAutocomplete).toBe(true);
-  });
-
-  it("只配 KEY：loader 抛错，不吞成 false（半配置不能静默关掉补全）", async () => {
-    stubAddressEnv("fake-key", "");
-    const { route, cookie } = await loginRequester();
-
-    const caught = await catchThrown(() =>
-      route.loader(loaderArgs({ Cookie: cookie })),
+    expect(Object.keys(data).sort()).toEqual(
+      [
+        "categories",
+        "credentialTypes",
+        "defaults",
+        "lang",
+        "now",
+        "openPhaseConfig",
+        "paymentsAvailable",
+        "prefill",
+        "testPaymentMode",
+      ].sort(),
     );
-
-    expect(caught).toBeInstanceOf(Error);
-    // 只报缺的变量名，不带值（凭据不进日志）。
-    expect((caught as Error).message).toContain("ADDRESSFINDER_SECRET");
-    expect((caught as Error).message).not.toContain("fake-key");
   });
 });
 
