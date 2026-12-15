@@ -406,7 +406,9 @@ export interface Commands {
     description: LocalizedText,
     opts?: OnBehalfOfOpts,
   ): Promise<WarrantyClaim>;
-  /** Requester 确认返修完成：repairSubmitted → closed（#356）。 */
+  /** Requester 确认返修完成：repairSubmitted → closed（#356）；Claim 已另派
+   *  （reassigned）且新 Worker 已提交返修单的也走这里，返修单 completed、
+   *  返修费由 Core 记账（#459，#1595）。 */
   confirmWarrantyRepair(
     claimId: string,
     opts?: OnBehalfOfOpts,
