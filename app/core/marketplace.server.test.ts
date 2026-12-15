@@ -3,7 +3,8 @@
 // test.env 默认设了）用 Fake，置空后 dev 和生产都走 Stripe 适配器，缺
 // STRIPE_SECRET_KEY 建网关即抛错、只点名变量。#356：Warranty Claim 的服务端组装（store
 // 单例、超时规则注入 dueRules、getServerWarrantyClaims）也在这层测；
-// #393：jobExpiryRule 注入 dueRules 的接线同样在这层测（假 Date 推时间）。
+// #393：jobExpiryRule 注入 dueRules 的接线同样在这层测（假 Date 推时间）；
+// #863：refundDispatchRule 注入 dueRules 的接线也在这层测。
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,7 @@ import type {
   CreatePaymentIntentInput,
   PaymentGateway,
   PaymentIntentInfo,
+  RefundInput,
 } from "./ports";
 import type { SmsNotifierDeps } from "./sms-notifier";
 import type { WarrantyClaimStore } from "./warranty-claim";
@@ -1503,31 +1505,58 @@ describe("通知的服务端组装（#538）", () => {
   });
 });
 
+/**
+ * 发布一张 open Job（价格 15000，general-repair 的 Service Fee 是 780），
+ * Time Window 在 2026-12-10 09:00 开始：#393 与 #863 的 dueRules 接线用例
+ * 共用。要在 start 之前调用（publishJob 拒绝 start 在过去的 Job）。
+ */
+async function publishOpenJob(marketplace: Marketplace) {
+  await state.repo!.createUser({
+    id: "requester-1",
+    phone: "+64210000001",
+    role: "requester",
+  });
+  return marketplace.publishJob({
+    requesterId: "requester-1",
+    title: "Garden tidy-up",
+    description: { text: "Mow the lawn", lang: "en" },
+    price: 15_000,
+    categoryId: "general-repair",
+    timeWindow: {
+      start: new Date("2026-12-10T09:00:00.000Z"),
+      end: new Date("2026-12-10T12:00:00.000Z"),
+    },
+  });
+}
+
+/**
+ * 取组装用的支付网关（PAYMENT_GATEWAY=fake 下是 Fake），并把这张 Job 的
+ * 收款意图标成 succeeded：withInstantPayment 只落账转 open，不会把 Fake
+ * 意图改成 succeeded，不先 succeed 的话网关的 refund 会抛错。
+ */
+async function succeedPayment(jobId: string) {
+  // resetModules 后 ./fakes 会重新求值：FakePaymentGateway 要从同一份
+  // 模块图里取，instanceof 才成立（同时把类型收窄到 Fake 才能读 refunds）。
+  const { FakePaymentGateway } = await import("./fakes");
+  const { getServerPaymentGateway } = await import("./marketplace.server");
+  const gateway = getServerPaymentGateway();
+  if (!(gateway instanceof FakePaymentGateway)) {
+    throw new Error("PAYMENT_GATEWAY=fake 应注入 FakePaymentGateway");
+  }
+  const intent = gateway.paymentIntents.find((item) => item.jobId === jobId);
+  if (intent === undefined) {
+    throw new Error(`payment intent for job ${jobId} not found`);
+  }
+  await gateway.succeed(intent.id);
+  return { gateway, intentId: intent.id };
+}
+
 describe("Job 过期规则的服务端组装（#393）", () => {
   // serverClock 读系统时间（new Date()），外部不能注入：用假 Date 推时间。
   // 只 fake Date：await 的微任务与 pg / vitest 的 setTimeout 不受影响。
   afterEach(() => {
     vi.useRealTimers();
   });
-
-  async function publishOpenJob(marketplace: Marketplace) {
-    await state.repo!.createUser({
-      id: "requester-1",
-      phone: "+64210000001",
-      role: "requester",
-    });
-    return marketplace.publishJob({
-      requesterId: "requester-1",
-      title: "Garden tidy-up",
-      description: { text: "Mow the lawn", lang: "en" },
-      price: 15_000,
-      categoryId: "general-repair",
-      timeWindow: {
-        start: new Date("2026-12-10T09:00:00.000Z"),
-        end: new Date("2026-12-10T12:00:00.000Z"),
-      },
-    });
-  }
 
   it("生产的 dueRules 注入了 jobExpiryRule：advanceToNow 把 Time Window 已开始的 open Job 标成 expired 并整单退款", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -1537,6 +1566,9 @@ describe("Job 过期规则的服务端组装（#393）", () => {
     // 真实时间下发布（publishJob 拒绝 start 在过去的 Job），再推过 start。
     const job = await publishOpenJob(marketplace);
     expect(job.status).toBe("open");
+    // #863 起退款派发规则也在 dueRules 里：先把网关上的意图标成
+    // succeeded，否则 Fake 网关的 refund 抛错、按条兜底打日志
+    await succeedPayment(job.id);
 
     vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
     await marketplace.advanceToNow();
@@ -1569,6 +1601,7 @@ describe("Job 过期规则的服务端组装（#393）", () => {
     expect(getServerMarketplace()).toBe(first);
 
     const job = await publishOpenJob(first);
+    await succeedPayment(job.id);
     vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
     await first.advanceToNow();
     const refunds = () =>
@@ -1588,6 +1621,107 @@ describe("Job 过期规则的服务端组装（#393）", () => {
   });
 });
 
+describe("退款派发规则的服务端组装（#863）", () => {
+  // serverClock 读系统时间，同 #393：只 fake Date 推时间。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("生产的 dueRules 注入了 refundDispatchRule：取消已付款的 Job 后推进时钟，两条退款分录当轮退到 marketplace 用的同一个 Fake 网关（金额、ledgerEntryId）；再推进不重复退款", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const job = await publishOpenJob(marketplace);
+    const { gateway, intentId } = await succeedPayment(job.id);
+
+    await marketplace.cancelJob("requester-1", job.id);
+    const refundEntries = (await marketplace.getLedger()).filter(
+      (entry) => entry.to === "REQUESTER:requester-1",
+    );
+    // 取消写了两笔退款分录：Secured Amount 15000 与 Service Fee 780
+    expect(
+      refundEntries.map((entry) => [entry.from, entry.amount]),
+    ).toEqual([
+      [`SECURED:${job.id}`, 15_000],
+      ["FEE", 780],
+    ]);
+    const [securedEntry, feeEntry] = refundEntries;
+    if (securedEntry === undefined || feeEntry === undefined) {
+      throw new Error("refund entries for requester-1 not found");
+    }
+    // 数调用次数：Fake 网关对同一幂等键的重放会静默去重，只数网关上的
+    // refunds 证明不了规则没有重发
+    const refundCalls = vi.spyOn(gateway, "refund");
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    // 网关就是组装时交给 marketplace 的那一个（规则另建一个实例的话这里
+    // 一笔都查不到）。每笔分录对这张 Job 的 PaymentIntent 发了一笔退款：
+    // 金额等于分录金额，幂等键和 metadata 的 ledgerEntryId 都是这条分录
+    // 的 id
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(
+      gateway.refunds.map((refund) => [
+        refund.paymentIntentId,
+        refund.amount,
+        refund.idempotencyKey,
+        refund.ledgerEntryId,
+      ]),
+    ).toEqual([
+      [intentId, 15_000, securedEntry.id, securedEntry.id],
+      [intentId, 780, feeEntry.id, feeEntry.id],
+    ]);
+    // 落库的退款记录与网关上的退款一一对应（分录 id、金额、reference）
+    expect(await state.repo!.listGatewayRefunds()).toEqual([
+      {
+        ledgerEntryId: securedEntry.id,
+        jobId: job.id,
+        paymentIntentId: intentId,
+        amount: 15_000,
+        reference: gateway.refunds[0]?.reference,
+      },
+      {
+        ledgerEntryId: feeEntry.id,
+        jobId: job.id,
+        paymentIntentId: intentId,
+        amount: 780,
+        reference: gateway.refunds[1]?.reference,
+      },
+    ]);
+
+    // 再推进一轮：两条分录都已派发，不再对网关发起退款
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.001Z"));
+    await marketplace.advanceToNow();
+    expect(gateway.refunds).toHaveLength(2);
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(await state.repo!.listGatewayRefunds()).toHaveLength(2);
+  });
+
+  it("排在 jobExpiryRule 之后：Time Window 已开始的已付款 open Job，同一轮 advanceToNow 先 expired 并整单退款，两笔退款分录当轮就派发到网关", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const job = await publishOpenJob(marketplace);
+    const { gateway, intentId } = await succeedPayment(job.id);
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 排在过期规则之前的话，这一轮轮到它时分录还没写出来，网关上一笔
+    // 退款都没有，要等下一轮
+    expect(
+      gateway.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([
+      [intentId, 15_000],
+      [intentId, 780],
+    ]);
+  });
+});
+
 describe("待付款超时对账规则的服务端组装（#1033）", () => {
   // serverClock 读系统时间，同 #393：只 fake Date 推时间。
   afterEach(() => {
@@ -1603,7 +1737,9 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     // 网关替身（写法同 #1010 的收款用例）：createPaymentIntent 记下
     // 意图，getPaymentIntent 返回这块可变状态——对账规则查到的就是它。
-    // refund 没接进生产 dueRules（refundDispatchRule 未接线），不会调。
+    // refund 记下调用并返回 reference：#863 起退款派发规则在 dueRules
+    // 里，过期规则写了退款分录之后同一轮会调它。
+    const refundCalls: RefundInput[] = [];
     const intent: PaymentIntentInfo = {
       id: "pi_test_fake_1033",
       jobId: "",
@@ -1616,7 +1752,10 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
     state.stripeStub = {
       charge: notUsed,
       payout: notUsed,
-      refund: notUsed,
+      refund: async (input: RefundInput) => {
+        refundCalls.push(input);
+        return { reference: `re_fake_${refundCalls.length}` };
+      },
       createPaymentIntent: async (input: CreatePaymentIntentInput) => {
         intent.jobId = input.jobId;
         intent.amount = input.amount;
@@ -1680,6 +1819,14 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
       ],
       ["FEE", "REQUESTER:requester-1", 780, "Refund Service Fee"],
     ]);
+    // #863：过期规则写的两条退款分录同一轮派发到网关，退到对账确认的
+    // 那个 PaymentIntent
+    expect(
+      refundCalls.map((input) => [input.paymentIntentId, input.amount]),
+    ).toEqual([
+      [intent.id, 15_000],
+      [intent.id, 780],
+    ]);
   });
 });
 
@@ -1701,6 +1848,9 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
       paymentMethodId: "pm_1127_server",
     };
     const createCalls: CreatePaymentIntentInput[] = [];
+    // #863 起退款派发规则在 dueRules 里：过期规则写了退款分录之后同一轮
+    // 会调 refund，记下调用并返回 reference
+    const refundCalls: RefundInput[] = [];
     const intent: PaymentIntentInfo = {
       id: "pi_test_fake_1127",
       jobId: "",
@@ -1713,7 +1863,10 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
     state.stripeStub = {
       charge: notUsed,
       payout: notUsed,
-      refund: notUsed,
+      refund: async (input: RefundInput) => {
+        refundCalls.push(input);
+        return { reference: `re_fake_${refundCalls.length}` };
+      },
       createPaymentIntent: async (input: CreatePaymentIntentInput) => {
         createCalls.push(input);
         intent.jobId = input.jobId;
@@ -1789,6 +1942,14 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
         "Refund Secured Amount",
       ],
       ["FEE", "REQUESTER:requester-1", 780, "Refund Service Fee"],
+    ]);
+    // #863：两条退款分录同一轮派发到网关，退到重放补存的那个
+    // PaymentIntent
+    expect(
+      refundCalls.map((input) => [input.paymentIntentId, input.amount]),
+    ).toEqual([
+      [intent.id, 15_000],
+      [intent.id, 780],
     ]);
   });
 

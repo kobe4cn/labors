@@ -18,6 +18,10 @@ import type { JobPayment, PaymentGateway, Repository } from "./ports";
  * 一次：网关退款的 metadata 带同一个分录 id（#1474），对账时靠它查出
  * 重复退款。
  *
+ * 告警（#863）：「refund succeeded but record failed」「refund dispatch
+ * failed」都带 PaymentIntent id，对账时不用再从 job 反查；查付款记录
+ * 就抛错时还拿不到，告警里不写这个字段。
+ *
  * 封顶（#863 决定 1B，#1037）：可退余额 = PaymentIntent 实收
  * （job_payments 的 price + fee）− 同一 PaymentIntent 已经发出的网关
  * 退款，多条分录按分录顺序累计。加价 / Variation 走 charge，钱不在
@@ -108,6 +112,9 @@ export function refundDispatchRule(deps: {
       );
     };
     for (const entry of due) {
+      // 这条分录对应的 PaymentIntent id：查到付款记录之后才知道，下面
+      // 的告警都带上它
+      let paymentIntentId: string | undefined;
       // 每条分录单独兜住：一个失败（查付款记录、网关退款抛错）不拖垮
       // 同一轮其他分录，打「refund dispatch failed」，失败的下次推进重试；
       // 退款已发出的几种失败在下面各自单独告警
@@ -125,7 +132,7 @@ export function refundDispatchRule(deps: {
         ) {
           continue;
         }
-        const { paymentIntentId } = payment;
+        paymentIntentId = payment.paymentIntentId;
         // 可退余额 = PaymentIntent 实收 − 已经退出去的（已落库的记录加
         // 本轮前面分录退的），下限 0
         const refundable = Math.max(
@@ -175,11 +182,12 @@ export function refundDispatchRule(deps: {
           });
         } catch (error) {
           // 不往外抛：下一轮同一个幂等键重放补落记录。只写分录 id、
-          // job id、reference 与错误类型：message、金额可能含隐私
+          // job id、PaymentIntent id、reference 与错误类型：message、金额
+          // 可能含隐私
           const errorName =
             error instanceof Error ? error.name : typeof error;
           console.error(
-            `refund succeeded but record failed for entry ${entry.id} (job ${entry.jobId}, reference ${reference}): ${errorName}`,
+            `refund succeeded but record failed for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}, reference ${reference}): ${errorName}`,
           );
           // 差额记录也不写：下一轮重放补落退款记录之后一起补
           uncertain.add(paymentIntentId);
@@ -189,10 +197,16 @@ export function refundDispatchRule(deps: {
           await recordShortfall(entry, paymentIntentId, toRefund);
         }
       } catch (error) {
-        // 只写分录 id、job id 与错误类型：message、金额可能含隐私
+        // 只写分录 id、job id、PaymentIntent id 与错误类型：message、金额
+        // 可能含隐私。PaymentIntent id 只有一种情况拿不到——查付款记录
+        // 这一步就抛错，这时不写这个字段
         const errorName = error instanceof Error ? error.name : typeof error;
+        const paymentIntentPart =
+          paymentIntentId === undefined
+            ? ""
+            : `, paymentIntent ${paymentIntentId}`;
         console.error(
-          `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}): ${errorName}`,
+          `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorName}`,
         );
       }
     }
