@@ -100,14 +100,16 @@ function renderAssignments(
   );
 }
 
-/** 否定断言之前先确认页面确实渲染了：页标题与两个固定分组的小节标题各
- *  恰好一个（h1 / h2 按元素断言，不在整段 HTML 里搜字，#1101）。 */
+/** 否定断言之前先确认页面确实渲染了：页标题至少一个、两个固定分组的小节
+ *  标题各恰好一个（h1 / h2 按元素断言，不在整段 HTML 里搜字，#1101）。
+ *  页标题不断言「恰好一个」：zh-CN 下外壳顶栏的 h1 也叫「我的工单」
+ *  （en 的顶栏是 Assignments，和页标题 My assignments 不同名）。 */
 function expectFixedHeadings(html: string, lang: Lang = "en"): void {
   const [pageTitle, inProgress, completed] =
     lang === "en"
       ? (["My assignments", "In progress", "Completed"] as const)
       : (["我的工单", "进行中", "已完成"] as const);
-  expect(headingTagsByName(html, 1, pageTitle)).toHaveLength(1);
+  expect(headingTagsByName(html, 1, pageTitle).length).toBeGreaterThan(0);
   expect(headingTagsByName(html, 2, inProgress)).toHaveLength(1);
   expect(headingTagsByName(html, 2, completed)).toHaveLength(1);
 }
@@ -371,5 +373,148 @@ describe("/worker/assignments 放弃成功提示（#631 6/9）", () => {
     const html = renderAssignments(IN_PROGRESS, COMPLETED, "zh-CN", 0, true);
 
     expect(html).toContain("已放弃这单。");
+  });
+});
+
+describe("/worker/assignments 返修分组（#1594）", () => {
+  const SUBMITTED_REPAIR: RepairRow = {
+    claimId: "c-2",
+    title: "Repaint the fence",
+    fee: 12_345,
+    status: "submitted",
+  };
+
+  /** 返修卡：整张卡是一个 <a>，链到 /worker/warranty-repairs/:claimId。返回每张
+   *  卡的 claimId 和卡内标记（开标签之后到 </a>），顺序即渲染顺序。侧栏导航
+   *  没有指向返修单页的链接，不会误切。 */
+  function repairCardsOf(html: string): { claimId: string; markup: string }[] {
+    const cards: { claimId: string; markup: string }[] = [];
+    for (const match of html.matchAll(
+      /<a\b[^>]*href="\/worker\/warranty-repairs\/([^"]+)"[^>]*>([\s\S]*?)<\/a>/g,
+    )) {
+      cards.push({ claimId: match[1]!, markup: match[2]! });
+    }
+    return cards;
+  }
+
+  /** 卡上TextLabel（中性底色的文字标签）的文案，顺序即出现顺序。状态用它
+   *  而不是 StatusBadge：返修单状态不在 StatusBadge 的 BadgeStatus 里，它渲染
+   *  出来的是带图标的另一种 span，这里匹配不到。 */
+  function textLabelsOf(markup: string): string[] {
+    return [
+      ...markup.matchAll(
+        /<span class="shrink-0 rounded-control bg-muted px-2 py-0.5 text-xs">([^<]*)<\/span>/g,
+      ),
+    ].map((match) => match[1]!);
+  }
+
+  it("en：assigned 的返修单出「Repairs」分组——小节标题恰好一个、一张卡整卡链到返修单页，卡上有 Job 标题、返修费、状态 Assigned 和「Open repair」", () => {
+    const html = renderAssignments(
+      IN_PROGRESS,
+      COMPLETED,
+      "en",
+      0,
+      false,
+      [ASSIGNED_REPAIR],
+    );
+
+    // 固定标题各恰好一个：页面确实渲染了（否定断言不空过，#1101）。
+    expectFixedHeadings(html);
+    expect(headingTagsByName(html, 2, "Repairs")).toHaveLength(1);
+
+    const cards = repairCardsOf(html);
+    expect(cards.map((card) => card.claimId)).toEqual(["c-1"]);
+    const card = cards[0]!.markup;
+    expect(card).toContain("Fix kitchen tap");
+    // 返修费带「Repair fee」字样：它不是 Job 价格，不和价格合并展示。
+    expect(card).toContain(">Repair fee<");
+    expect(card).toContain(">NZ$50.00<");
+    expect(textLabelsOf(card)).toEqual(["Assigned"]);
+    // 状态只标文字，没有徽章的图标。
+    expect(card).not.toContain("<svg");
+    expect(card).toContain(">Open repair<");
+  });
+
+  it("en：submitted 的返修单状态是 Submitted，返修费按 cents 格式化", () => {
+    const html = renderAssignments([], [], "en", 0, false, [SUBMITTED_REPAIR]);
+
+    expectFixedHeadings(html);
+    expect(headingTagsByName(html, 2, "Repairs")).toHaveLength(1);
+
+    const cards = repairCardsOf(html);
+    expect(cards.map((card) => card.claimId)).toEqual(["c-2"]);
+    const card = cards[0]!.markup;
+    expect(card).toContain("Repaint the fence");
+    expect(card).toContain(">NZ$123.45<");
+    expect(textLabelsOf(card)).toEqual(["Submitted"]);
+  });
+
+  it("zh-CN：小节标题是「返修」，卡上是「返修费」、状态「已指派 / 已提交」和「打开返修单」，不出英文文案", () => {
+    const html = renderAssignments([], [], "zh-CN", 0, false, [
+      ASSIGNED_REPAIR,
+      SUBMITTED_REPAIR,
+    ]);
+
+    expectFixedHeadings(html, "zh-CN");
+    expect(headingTagsByName(html, 2, "返修")).toHaveLength(1);
+
+    const cards = repairCardsOf(html);
+    expect(cards.map((card) => card.claimId)).toEqual(["c-1", "c-2"]);
+    expect(cards[0]!.markup).toContain(">返修费<");
+    expect(cards[0]!.markup).toContain(">NZ$50.00<");
+    expect(textLabelsOf(cards[0]!.markup)).toEqual(["已指派"]);
+    expect(cards[0]!.markup).toContain(">打开返修单<");
+    expect(textLabelsOf(cards[1]!.markup)).toEqual(["已提交"]);
+
+    expect(html).not.toContain(">Open repair<");
+    expect(html).not.toContain(">Repair fee<");
+  });
+
+  it("没有进行中的返修单时整块不渲染：固定标题各恰好一个，没有 Repairs / 返修 小节标题，也没有指向返修单页的链接", () => {
+    const en = renderAssignments(IN_PROGRESS, COMPLETED, "en");
+    expectFixedHeadings(en);
+    expect(headingTagsByName(en, 2, "Repairs")).toHaveLength(0);
+    expect(repairCardsOf(en)).toEqual([]);
+    expect(en).not.toContain("/worker/warranty-repairs/");
+
+    const zhCN = renderAssignments(IN_PROGRESS, COMPLETED, "zh-CN");
+    expectFixedHeadings(zhCN, "zh-CN");
+    expect(headingTagsByName(zhCN, 2, "返修")).toHaveLength(0);
+    expect(repairCardsOf(zhCN)).toEqual([]);
+    expect(zhCN).not.toContain("/worker/warranty-repairs/");
+  });
+
+  it("分组排在「进行中」之前", () => {
+    const html = renderAssignments(
+      IN_PROGRESS,
+      COMPLETED,
+      "en",
+      0,
+      false,
+      [ASSIGNED_REPAIR],
+    );
+
+    const [repairsHeading] = headingTagsByName(html, 2, "Repairs");
+    const [inProgressHeading] = headingTagsByName(html, 2, "In progress");
+    const repairsAt = html.indexOf(repairsHeading!);
+    const inProgressAt = html.indexOf(inProgressHeading!);
+    expect(repairsAt).toBeGreaterThan(-1);
+    expect(inProgressAt).toBeGreaterThan(repairsAt);
+  });
+
+  it("两张返修卡各链各的：按渲染顺序，每张卡上只有自己那张 Job 的标题", () => {
+    const html = renderAssignments([], [], "en", 0, false, [
+      ASSIGNED_REPAIR,
+      SUBMITTED_REPAIR,
+    ]);
+
+    expect(headingTagsByName(html, 2, "Repairs")).toHaveLength(1);
+
+    const cards = repairCardsOf(html);
+    expect(cards.map((card) => card.claimId)).toEqual(["c-1", "c-2"]);
+    expect(cards[0]!.markup).toContain("Fix kitchen tap");
+    expect(cards[0]!.markup).not.toContain("Repaint the fence");
+    expect(cards[1]!.markup).toContain("Repaint the fence");
+    expect(cards[1]!.markup).not.toContain("Fix kitchen tap");
   });
 });
