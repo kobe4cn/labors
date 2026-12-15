@@ -30,6 +30,7 @@ import type { TranslateContent } from "../core/translation";
 import type { Disputes } from "../core/dispute";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
+import { jobExpiryRule } from "../core/job-expiry";
 import {
   InMemoryWarrantyClaimStore,
   type WarrantyClaim,
@@ -3046,6 +3047,89 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     // 取消退的是净额 580（= 11000 的费率重算），不是 50 + 580 的和。
     expect(data.refund).toEqual({ jobPriceCents: 11000, serviceFeeCents: 580 });
+  });
+
+  /** 把一张 open 的单按真实的过期规则（jobExpiryRule，#391）推到 expired：
+   *  过期时按账本净额写 Job 价格、Service Fee 两笔退款分录。测试的
+   *  Marketplace 不注入 dueRules，所以直接调规则（规则自己不拿 advance
+   *  锁，锁在 advanceToNow 里）。 */
+  async function expireByRule(job: Job) {
+    const current = await workerRouteState.repo!.getJob(job.id);
+    expect(current?.status).toBe("open");
+    await jobExpiryRule({ repo: workerRouteState.repo! })(job.timeWindow.start);
+  }
+
+  it("过期（没人抢、到点过期）：refund 下发账本里的 Job 价格与整笔退掉的 Service Fee（#1574）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await expireByRule(job);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      abandonedAfterStart: boolean;
+      refund: { jobPriceCents: number; serviceFeeCents: number } | null;
+    };
+
+    expect(data.status).toBe("expired");
+    expect(data.abandonedAfterStart).toBe(false);
+    // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 630。
+    const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
+    );
+    expect(entries.map((entry) => [entry.memo, entry.amount])).toEqual([
+      ["Refund Secured Amount", 12000],
+      ["Refund Service Fee", 630],
+    ]);
+    expect(data.refund).toEqual({ jobPriceCents: 12000, serviceFeeCents: 630 });
+  });
+
+  it("降价后过期：refund 两项都取最后一条退款分录（过期那笔），不是改价的那笔、也不加总（#1574）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    // 降价到 11000：先退价差 1000、Service Fee 差额 50（memo 与过期退款
+    // 相同）；到点过期再退剩下的 11000 与 580。
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await expireByRule(job);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      refund: { jobPriceCents: number; serviceFeeCents: number } | null;
+    };
+
+    expect(data.status).toBe("expired");
+    expect(data.refund).toEqual({ jobPriceCents: 11000, serviceFeeCents: 580 });
+  });
+
+  it("开工后放弃而过期：refund 为 null（Service Fee 不退，只显示重新发布提示，#1574）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // 时钟拨到开工之后再放弃：Job 直接 expired，退回 Job 价格的分录
+    // memo 是 "Refund Secured Amount (Abandonment)"，Service Fee 不退。
+    const clock = workerRouteState.clock!;
+    clock.advance(job.timeWindow.start.getTime() - clock.now().getTime() + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      abandonedAfterStart: boolean;
+      refund: unknown;
+    };
+
+    expect(data.status).toBe("expired");
+    expect(data.abandonedAfterStart).toBe(true);
+    // ADR 0004：开工后放弃只退 Job 价格，不显示「Job 价格 + Service Fee
+    // 两行」的退款卡——那会让人以为 Service Fee 也退了。
+    expect(data.refund).toBeNull();
   });
 
   it("Grab 后取消：loader 状态显示 cancelled、refund 为 null、postGrabCancel 按账本下发（#782、#893）", async () => {

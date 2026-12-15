@@ -86,7 +86,10 @@ import { t } from "../i18n";
 import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
-import { postGrabCancelAmounts } from "../requester/cancel-settlement";
+import {
+  expiredRefundAmounts,
+  postGrabCancelAmounts,
+} from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { parseRejectForm } from "../requester/reject-form";
 import { loadRequesterJobAccess } from "../requester/job-access";
@@ -292,7 +295,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // #782：只有 Grab 前取消（没有未放弃的 Assignment）才下发退款区；
   // Grab 后取消（ADR 0004：Service Fee 不退）按上面的算法会显示成整笔
   // 退回，金额是错的，不下发——改由下面的 postGrabCancel 按账本显示。
-  const refund =
+  //
+  // #1574：没人抢、到点过期的单也显示同一张退款卡（整单退，含
+  // Service Fee），金额取自账本（expiredRefundAmounts）。开工后放弃而
+  // 过期的单不显示（ADR 0004：Service Fee 不退，照旧只给重新发布的
+  // 退款提示）——它写的分录 memo 带 "(Abandonment)" 后缀，按 memo 精确
+  // 匹配本来就不会算进来，abandonedAfterStart 再挡一道。
+  const preGrabCancelRefund =
     row.status === "cancelled" && assignment === undefined
       ? {
           jobPriceCents: job.price,
@@ -305,6 +314,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
               .at(-1)?.amount ?? 0,
         }
       : null;
+  const refund =
+    preGrabCancelRefund ??
+    (job.status === "expired" && !abandonedAfterStart
+      ? expiredRefundAmounts(job.id, ledger)
+      : null);
   // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
   //（#963 起免责退出的单 Job 同样是 cancelled，自动进来；Abandonment
   // 回 open 的不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
@@ -1748,8 +1762,9 @@ export default function RequesterJobDetailPage() {
           )}
         </Card>
       )}
-      {/* 取消成功（302 回本页、loader 重读）后显示退款金额：Job 价格与
-          Service Fee 分两行（ADR 0004），净额来自账本。 */}
+      {/* Grab 前取消成功（302 回本页、loader 重读）后，以及没人抢、到点
+          过期的单（#1574）显示退款金额：Job 价格与 Service Fee 分两行
+          （ADR 0004），净额来自账本。 */}
       {refund !== null && (
         <Card>
           <h2 className="text-base font-semibold">

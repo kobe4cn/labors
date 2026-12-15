@@ -29,7 +29,8 @@ const DETAIL_BASE = {
   timeWindowText: "9 Jan 2027, 9:00 am – 11:00 am",
   jobPriceCents: 12000,
   serviceFeeCents: 900,
-  // #394 loader 新增：open 时才有改价 / 取消入口；退款区只在 cancelled。
+  // #394 loader 新增：open 时才有改价 / 取消入口；退款区在 Grab 前取消
+  // 与没人抢、到点过期的单（#1574）。
   canEdit: true,
   // #784 loader 新增：取消入口在 open 与 Assignment 处于 grabbed /
   // checkedIn 时显示；预估金额（Call-out Fee / 退回）只在 grabbed /
@@ -2292,6 +2293,26 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
     expect(textsOf(html, "a")).not.toContain("Re-publish this job");
   });
 
+  // #1574：退款卡（Refunded）只给没人抢、到点过期的单；开工后放弃
+  // 过期的单 Service Fee 不退（ADR 0004），loader 不下发 refund。
+  it("开工后 Abandonment 过期：只有提示和链接，没有「Refunded」卡片（#1574）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "expired" as BadgeStatus,
+      canEdit: false,
+      canCancel: false,
+      canRepublish: true,
+      abandonedAfterStart: true,
+    });
+
+    // 先断言这确实是开工后放弃过期的页面（提示恰好一处、链接在），
+    // 再否定退款卡：标题按 <h2> 元素断言，两行退款金额也不出现。
+    expect(textsOf(html, "p").filter((text) => text === HINT_EN)).toHaveLength(1);
+    expect(textsOf(html, "a")).toContain("Re-publish this job");
+    expect(textsOf(html, "h2")).not.toContain("Refunded");
+    expect(html).not.toContain("NZ$6.30");
+  });
+
   it("进行中的单（canRepublish / abandonedAfterStart 都 false）：提示和链接都不出现", () => {
     const html = renderDetail(DETAIL);
 
@@ -2323,6 +2344,69 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     expect(textsOf(html, "a")).toContain("重新发布");
     // 英文文案不出现（字典按语言取，不串）。
     expect(html).not.toContain("Re-publish this job");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () => {
+  // 没人抢、到点过期的单：loader 下发 refund（金额取自账本的退款分录，
+  // #1574）。过期单不像 cancelled 那样收掉价格明细，所以价格卡（Job 价格
+  // 12000、Service Fee 900、合计）照常在。
+  const EXPIRED_REFUNDED = {
+    ...DETAIL,
+    status: "expired" as BadgeStatus,
+    canEdit: false,
+    canCancel: false,
+    canRepublish: true,
+    abandonedAfterStart: false,
+    refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+  };
+
+  /** 退款卡（标题 h2 是 title 的那张 Card）；先断言恰好一张再返回。 */
+  function refundCard(html: string, title: string): string {
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes(title),
+    );
+    expect(cards).toHaveLength(1);
+    return cards[0]!;
+  }
+
+  it("en：徽章 Expired，「Refunded」卡片里 Job 价格与 Service Fee 分两行（ADR 0004）", () => {
+    const html = renderDetail(EXPIRED_REFUNDED);
+
+    // 徽章文字（common.status.expired）按元素断言。
+    const badges = html.match(
+      /<span class="[^"]*whitespace-nowrap[^"]*">[\s\S]*?<\/span>/g,
+    );
+    expect(badges).toHaveLength(1);
+    expect(badges![0]).toContain("Expired");
+    // 标题按 <h2> 元素断言，全页恰好一处；卡片里恰好两行：标签 + 金额。
+    expect(textsOf(html, "h2").filter((h) => h === "Refunded")).toHaveLength(1);
+    expect(priceRows(refundCard(html, "Refunded"))).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    // 金额只在价格卡与退款卡里：过期单照常渲染价格明细，所以 NZ$120.00
+    // 全页两次（价格卡、退款卡）；NZ$6.30 是退款卡独有的（价格卡里是
+    // 旧净额 NZ$9.00）。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+    // 没人抢的单没有「开工后放弃」的提示（Service Fee 退了），重新发布
+    // 链接照常在。
+    expect(textsOf(html, "a")).toContain("Re-publish this job");
+    expect(textsOf(html, "p")).not.toContain("Service Fee is not refunded");
+  });
+
+  it("zh-CN：卡片标题是「已退款」，两行用中文标签，金额同上", () => {
+    const html = renderDetail(EXPIRED_REFUNDED, "zh-CN");
+
+    expect(textsOf(html, "h2").filter((h) => h === "已退款")).toHaveLength(1);
+    expect(priceRows(refundCard(html, "已退款"))).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$6.30"],
+    ]);
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(textsOf(html, "h2")).not.toContain("Refunded");
+    expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
   });
 });
 
