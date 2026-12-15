@@ -7035,8 +7035,20 @@ test.describe.serial("主链路", () => {
     const historySection = page.locator("section", {
       has: page.getByRole("heading", { name: "Payout history" }),
     });
+    // 表头七列按顺序（#1443 方案 B）：原来的「总金额」一列拆成「已转账 /
+    // 待转账 / 转账失败」三列，表头沿用行状态的文案。
     const historyRow = historySection.locator("tbody tr").first();
     await expect(historyRow).toBeVisible();
+    await expect(historySection.getByRole("columnheader")).toHaveText([
+      "Time",
+      "Run by",
+      "Workers",
+      "Transferred",
+      "Pending transfer",
+      "Failed",
+      "Batch",
+    ]);
+    await expect(historyRow.getByRole("cell")).toHaveCount(7);
     await expect(historyRow.getByRole("cell").nth(2)).toHaveText("1");
     await expect(historyRow.getByRole("cell").nth(3)).toHaveText("NZ$0.00");
     await expect(historyRow.getByRole("cell").nth(4)).toHaveText("NZ$107.66");
@@ -7057,6 +7069,24 @@ test.describe.serial("主链路", () => {
       "NZ$107.66",
       "NZ$12.34",
       "Pending transfer",
+    ]);
+    // 抽屉底部的三项合计（#1443 方案 B）：按元素断言三行的标签与金额，
+    // 顺序是已转账、待转账、转账失败，与历史行三列是同一个数——整笔还在
+    //「待转账」，「实付合计」是 NZ$0.00。两处各断言各的格：数值抄错一处
+    // 就对不上另一处。标签与金额是每行 <p> 的头尾两个直接子 span：金额
+    // 那个里面 <Money> 还有一层 span，`span:first-child` 会连它一起匹配
+    //（6 个元素），所以按 XPath 取直接子元素。
+    const drawerTotals = drawer.locator("p").filter({ hasText: /^Total/ });
+    await expect(drawerTotals).toHaveCount(3);
+    await expect(drawerTotals.locator("xpath=span[1]")).toHaveText([
+      "Total paid",
+      "Total pending transfer",
+      "Total failed",
+    ]);
+    await expect(drawerTotals.locator("xpath=span[last()]")).toHaveText([
+      "NZ$0.00",
+      "NZ$107.66",
+      "NZ$0.00",
     ]);
     // 批次行带完整银行账号快照，打款页不下发（只有 #1310 的批次明细页与
     // CSV 才用）：整页不含账号的数字段。这条只适用于打款页，本用例后面
@@ -9154,6 +9184,51 @@ test.describe.serial("主链路", () => {
     ]);
     await switchLang(page, "en", failedBatchPath);
     await expect(failedRow.getByRole("cell").nth(7)).toHaveText("Failed");
+
+    // #1443（票面 Browser check 的沉淀）：回到 /operator/payouts，历史行的三项
+    // 合计按批次行的转账状态各算各的——「已转账」列只算登记为已转账的行，
+    // 转账失败的金额不进「已转账」。两批各按批次链接定位到唯一一行：
+    // 第一批（worker-1，登记「已转账」）整笔在「已转账」列；第二批（登记
+    //「转账失败」）整笔在「转账失败」列。每批点开抽屉，底部三行合计与
+    // 三列逐项相同（列表与抽屉读同一个 totals）。
+    await page.goto("/operator/payouts");
+    const payoutHistory = page.locator("section", {
+      has: page.getByRole("heading", { name: "Payout history" }),
+    });
+    const totalLabels = [
+      "Total paid",
+      "Total pending transfer",
+      "Total failed",
+    ];
+    const historyRowOf = (path: string) =>
+      payoutHistory
+        .locator("tbody tr")
+        .filter({ has: page.locator(`a[href="${path}"]`) });
+    const expectedTotals: [string, string[]][] = [
+      [batchPath, ["NZ$107.66", "NZ$0.00", "NZ$0.00"]],
+      [failedBatchPath, ["NZ$0.00", "NZ$0.00", "NZ$120.00"]],
+    ];
+    for (const [path, amounts] of expectedTotals) {
+      const historyRow = historyRowOf(path);
+      await expect(historyRow).toHaveCount(1);
+      await expect(historyRow.getByRole("cell")).toHaveCount(7);
+      for (const [index, amount] of amounts.entries()) {
+        await expect(historyRow.getByRole("cell").nth(index + 3)).toHaveText(
+          amount,
+        );
+      }
+      await historyRow.click();
+      const drawer = page.getByRole("dialog");
+      await expect(drawer).toBeVisible();
+      const drawerTotals = drawer.locator("p").filter({ hasText: /^Total/ });
+      await expect(drawerTotals).toHaveCount(3);
+      await expect(drawerTotals.locator("xpath=span[1]")).toHaveText(
+        totalLabels,
+      );
+      await expect(drawerTotals.locator("xpath=span[last()]")).toHaveText(amounts);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toBeHidden();
+    }
 
     // Worker 收入页的「已打款累计」按 PAIDOUT 余额算（#1308）：登记成
     // 已转账后增加这一行的金额（NZ$0.00 → NZ$107.66）；转账失败的那一批
