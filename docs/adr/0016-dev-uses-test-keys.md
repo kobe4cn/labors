@@ -26,10 +26,10 @@
 | 支付（Stripe） | 测试 key（`sk_test_`） | `STRIPE_SECRET_KEY`、`STRIPE_PUBLISHABLE_KEY`、`STRIPE_WEBHOOK_SECRET`（E4） | #1353、#1451、#1452 |
 | 短信（AWS） | 沙箱；`AWS_SMS_ORIGINATION_IDENTITY` 可选（新西兰的沙箱阶段没有短代码可填） | `AWS_SMS_REGION`、`AWS_SMS_ACCESS_KEY_ID`、`AWS_SMS_SECRET_ACCESS_KEY` | #1454、#1455 |
 | 地址补全（AddressFinder） | 单独的 dev key（D5） | `ADDRESSFINDER_KEY`、`ADDRESSFINDER_SECRET` | #1358、#1360 |
-| 翻译（Google） | 单独的、有用量上限的 key | `GOOGLE_TRANSLATE_API_KEY` | 未落地：上游地址在 #1359，缺 key 报错和 E3 在 #1361 |
+| 翻译（Google） | 单独的、有用量上限的 key | `GOOGLE_TRANSLATE_API_KEY` | #1359、#1361 |
 | 照片存储（S3） | 本地的 S3 兼容存储或单独的 bucket | `S3_ENDPOINT`、`S3_BUCKET`、`S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY` | 未落地：进程内桩已由 #1356 接好，去掉本地盘分支在 #1357 |
 
-翻译和照片存储写这篇 ADR 时还留着原来的退路（没配 key 显示原文、不配 `S3_*` 存本地磁盘），等上面两张票合并；它们合并之前，这两项按原行为运行。
+翻译写这篇 ADR 时还留着原来的退路（没配 key 显示原文），已由 #1361 去掉；照片存储的本地盘退路由 #1357 去掉。
 
 **seed-demo 不在本 ADR 的范围内**。E5 原定「`db:seed-demo` 用 Stripe 测试 API 真实创建并确认 PaymentIntent」，已被推翻：#1354 在 2026-12-15 按 not planned 关闭，原因是流水线沙箱跑在 internal 网络下，出口白名单里没有 `api.stripe.com`，也收不到 webhook。`db:seed-demo` 继续直接用 Fake 网关灌演示数据（`app/db/seed-demo.ts` 在 `app/no-fakes-in-production.test.ts` 的允许名单里）。UAT 时演示数据照旧由它灌入，真实付款在页面上用测试卡新发一单，开着 `stripe listen` 验证。
 

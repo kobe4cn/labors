@@ -316,7 +316,7 @@ describe("addressFinderEnv", () => {
 });
 
 describe("googleTranslateEnv", () => {
-  it("两个值都不是空串（生产组装把空串 Key 当成「没配」），上游地址就是桩", () => {
+  it("两个值都不是空串（空串 Key 按没配置、服务拒绝启动），上游地址就是桩", () => {
     const env = googleTranslateEnv(stub);
     expect(env.GOOGLE_TRANSLATE_API_KEY.length).toBeGreaterThan(0);
     expect(env.GOOGLE_TRANSLATE_API_BASE).toBe(stub.baseUrl);
@@ -334,10 +334,9 @@ describe("googleTranslateEnv", () => {
     for (const [name, value] of Object.entries(env)) {
       vi.stubEnv(name, value);
     }
+    // getServerTranslator 只返回 Translator：缺 Key 在这里就抛错（#1361），
+    // 没有「返回 null、翻译关闭」的形态。
     const translator = getServerTranslator();
-    if (translator === null) {
-      throw new Error("配上假 Key 后翻译不应是 null（关闭）");
-    }
     // 桩对没注册路由的请求一律 503：适配器抛只带状态码的 TranslateError，
     // 页面据此只显示原文（createContentTranslator 兜住）。
     await expect(translator.translate("Hello", "zh-CN")).rejects.toMatchObject({

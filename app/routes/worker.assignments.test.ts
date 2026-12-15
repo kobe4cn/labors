@@ -470,7 +470,7 @@ describe("/worker/assignments loader：标题译文（#808）", () => {
   });
 
   it("Translator 抛错：loader 照常返回（页面 200），行只带原标题", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     workerRouteState.translation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -494,7 +494,13 @@ describe("/worker/assignments loader：标题译文（#808）", () => {
     expect(result.inProgress[0].translatedTitle).toBeUndefined();
     expect(result.completed[0].title).toBe("House cleaning");
     expect(result.completed[0].translatedTitle).toBeUndefined();
-    warn.mockRestore();
+    // 进行中、已完成各一行标题翻译失败一次：每次恰好记一行
+    // console.error，文案固定、不带正文（#1361）。
+    expect(error.mock.calls).toEqual([
+      ["内容翻译失败，显示原文（Error）"],
+      ["内容翻译失败，显示原文（Error）"],
+    ]);
+    error.mockRestore();
   });
 });
 

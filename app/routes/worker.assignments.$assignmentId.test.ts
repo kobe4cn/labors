@@ -76,7 +76,7 @@ vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 // 对象上，组装出的 translateContent memo 在这里（与生产同构）。
 const mockTranslation = vi.hoisted(
   (): {
-    translator: Translator | null | undefined;
+    translator: Translator | undefined;
     cache: InMemoryTranslationCache | undefined;
     content: TranslateContent | undefined;
   } => ({ translator: undefined, cache: undefined, content: undefined }),
@@ -87,7 +87,7 @@ vi.mock("../translate/translator.server", async () => {
   return {
     getServerContentTranslator: () => {
       mockTranslation.content ??= createContentTranslator(
-        mockTranslation.translator ?? null,
+        mockTranslation.translator ?? new RecordingTranslator(),
         mockTranslation.cache ?? new InMemoryTranslationCache(),
       );
       return mockTranslation.content;
@@ -2075,7 +2075,7 @@ describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", ()
   });
 
   it("Translator 抛错：loader 照常返回（页面 200），译文字段都是 undefined", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     mockTranslation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -2098,7 +2098,13 @@ describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", ()
     expect(result.evidence!.note).toBe("全部完成");
     expect(result.translatedTitle).toBeUndefined();
     expect(result.evidence!.translatedNote).toBeUndefined();
-    warn.mockRestore();
+    // 标题、完工说明各翻译失败一次：每次恰好记一行 console.error，文案
+    // 固定、不带正文（#1361）。
+    expect(error.mock.calls).toEqual([
+      ["内容翻译失败，显示原文（Error）"],
+      ["内容翻译失败，显示原文（Error）"],
+    ]);
+    error.mockRestore();
   });
 });
 
@@ -3513,51 +3519,45 @@ describe("/worker/assignments/:assignmentId action：提出 Variation（#399）"
     ]);
   });
 
-  it.each([
-    ["Translator 为 null（没配 Key）", "null"],
-    ["Translator 抛错", "throw"],
-  ] as const)(
-    "zh-CN 界面但拿不到英文译文（%s）：400 variationNote=englishUnavailable、不写入（#932）",
-    async (_label, mode) => {
-      // createContentTranslator 对没配 Key / 翻译失败会 console.warn 一行
-      // 「显示原文」：这里语义不对但无害（#932 Watch out），静音即可。
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      if (mode === "null") {
-        mockTranslation.translator = null;
-      } else {
-        mockTranslation.translator = {
-          translate: async () => {
-            throw new Error("boom");
-          },
-        };
-      }
-      const { action, commitLogin, marketplace } = await loadAssignment();
-      await seedWorkerRouteUsers(workerRouteState.repo!);
-      await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
-      const checkedIn = await seedCheckedInAssignment(marketplace);
-      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+  it("zh-CN 界面但拿不到英文译文（Translator 抛错）：400 variationNote=englishUnavailable、不写入（#932）", async () => {
+    // 翻译失败时 createContentTranslator 记一行 console.error「显示
+    // 原文」（#1361；缺 Key 不再是这里的一种情况，组装时就抛错）：
+    // 这里语义不对但无害（#932 Watch out），静音并断言只有这一行。
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-      const result = (await action(
-        assignmentActionArgs(checkedIn.id, variationForm("50", "需要更换水龙头"), {
-          Cookie: cookie,
-        }),
-      )) as {
-        data: { fieldErrors: { variationNote: string } };
-        init: ResponseInit;
-      };
+    const result = (await action(
+      assignmentActionArgs(checkedIn.id, variationForm("50", "需要更换水龙头"), {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { fieldErrors: { variationNote: string } };
+      init: ResponseInit;
+    };
 
-      // 拿不到译文拒绝提交（#809 决定 A）：400 说明字段错误，不是 409
-      // 或 500。
-      expect(result.init.status).toBe(400);
-      expect(result.data.fieldErrors.variationNote).toBe("englishUnavailable");
-      // 失败路径无副作用：状态停在 checkedIn、不写入 Variation。
-      expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
-      expect(await variationsOf(checkedIn.id)).toEqual([]);
-      // 错误响应只带固定错误码，不回显说明内容（用户内容不进响应）。
-      expect(JSON.stringify(result)).not.toContain("需要更换水龙头");
-      warn.mockRestore();
-    },
-  );
+    // 拿不到译文拒绝提交（#809 决定 A）：400 说明字段错误，不是 409
+    // 或 500。
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.variationNote).toBe("englishUnavailable");
+    // 失败路径无副作用：状态停在 checkedIn、不写入 Variation。
+    expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+    expect(await variationsOf(checkedIn.id)).toEqual([]);
+    // 错误响应只带固定错误码，不回显说明内容（用户内容不进响应）。
+    expect(JSON.stringify(result)).not.toContain("需要更换水龙头");
+    // 只为说明试了一次翻译、失败一次：错误日志恰好一行，文案固定，
+    // 不带说明内容（#1361）。
+    expect(error.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    error.mockRestore();
+  });
 
   it("zh-CN 提出、Core 兜底抛 englishVersionUnavailable：400 说明字段错误 englishUnavailable，不冒 500（#932）", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
@@ -6788,10 +6788,12 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
   // 翻译失败的回落（#1331，#1315 决定 B）：Translator 抛错时说明照常
   // 下发原文、不留译文键，页面照常 200。阅读者必须是 zh-CN：同语言
   //（en 读 en）直接返回、不调 Translator，断言会恒真。
-  it("Translator 抛错（zh-CN 阅读者）：页面照常 200，说明只下发原文、没有译文键；标题、完工说明、打回原因、说明各 warn 一次", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("Translator 抛错（zh-CN 阅读者）：页面照常 200，说明只下发原文、没有译文键；标题、完工说明、打回原因、说明各记一行 console.error", async () => {
+    // 每次翻译失败记一行 console.error（#1361；缺 Key 不再走这里，组装时
+    // 就抛错）。
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     // 其余日志通道也不能带说明正文（#1395 验收）：只 spy 不吞，真报错照样可见。
-    const otherLogs = (["error", "info", "log"] as const).map((method) =>
+    const otherLogs = (["warn", "info", "log"] as const).map((method) =>
       vi.spyOn(console, method),
     );
     mockTranslation.translator = {
@@ -6827,21 +6829,20 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
       expect(result.translatedTitle).toBeUndefined();
       expect(result.evidence!.translatedNote).toBeUndefined();
       expect(result.lastRejection!.translatedReason).toBeUndefined();
-      // warn 每次失败都打、只打一行：四段内容各一次，文案只有错误类型
+      // 每次失败都记、只记一行：四段内容各一次，文案只有错误类型
       //（不带正文和错误 message）。
-      expect(warn).toHaveBeenCalledTimes(4);
-      for (const nth of [1, 2, 3, 4]) {
-        expect(warn).toHaveBeenNthCalledWith(
-          nth,
-          "内容翻译失败，显示原文（Error）",
-        );
-      }
-      for (const spy of [warn, ...otherLogs]) {
+      expect(error.mock.calls).toEqual([
+        ["内容翻译失败，显示原文（Error）"],
+        ["内容翻译失败，显示原文（Error）"],
+        ["内容翻译失败，显示原文（Error）"],
+        ["内容翻译失败，显示原文（Error）"],
+      ]);
+      for (const spy of [error, ...otherLogs]) {
         expect(JSON.stringify(spy.mock.calls)).not.toContain(OWN_STATEMENT);
       }
     } finally {
       // 没有全局 restoreMocks：spy 自己还原，不漏到后面的用例。
-      warn.mockRestore();
+      error.mockRestore();
       for (const spy of otherLogs) spy.mockRestore();
     }
   });

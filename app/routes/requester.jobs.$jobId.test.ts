@@ -74,7 +74,7 @@ vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 // 单例）；beforeEach 重置。
 const mockTranslation = vi.hoisted(
   (): {
-    translator: Translator | null | undefined;
+    translator: Translator | undefined;
     cache: InMemoryTranslationCache | undefined;
     content: TranslateContent | undefined;
   } => ({ translator: undefined, cache: undefined, content: undefined }),
@@ -85,7 +85,7 @@ vi.mock("../translate/translator.server", async () => {
   return {
     getServerContentTranslator: () => {
       mockTranslation.content ??= createContentTranslator(
-        mockTranslation.translator ?? null,
+        mockTranslation.translator ?? new RecordingTranslator(),
         mockTranslation.cache ?? new InMemoryTranslationCache(),
       );
       return mockTranslation.content;
@@ -1694,7 +1694,7 @@ describe("/requester/jobs/:jobId loader：内容翻译（#807）", () => {
   });
 
   it("Translator 抛错：loader 照常返回（页面 200），译文字段都是 undefined", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     mockTranslation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -1724,7 +1724,14 @@ describe("/requester/jobs/:jobId loader：内容翻译（#807）", () => {
     expect(result.translatedTitle).toBeUndefined();
     expect(result.translatedDescription).toBeUndefined();
     expect(result.acceptance!.translatedNoteText).toBeUndefined();
-    warn.mockRestore();
+    // 标题、描述、验收说明各翻译失败一次：每次恰好记一行 console.error，
+    // 文案固定、不带正文（#1361）。
+    expect(error.mock.calls).toEqual([
+      ["内容翻译失败，显示原文（Error）"],
+      ["内容翻译失败，显示原文（Error）"],
+      ["内容翻译失败，显示原文（Error）"],
+    ]);
+    error.mockRestore();
   });
 });
 

@@ -100,7 +100,7 @@ export const workerRouteState = {
   // 用例只关心「没有译文」）；要断言调用 / 替换抛错实现的用例在
   // loader 第一次调用之前自己换 translator。
   translation: {
-    translator: undefined as Translator | null | undefined,
+    translator: undefined as Translator | undefined,
     cache: undefined as InMemoryTranslationCache | undefined,
     content: undefined as TranslateContent | undefined,
   },
@@ -147,7 +147,7 @@ export async function workerRouteTranslationModule() {
     getServerContentTranslator: (): TranslateContent => {
       const { translation } = workerRouteState;
       translation.content ??= createContentTranslator(
-        translation.translator ?? null,
+        translation.translator ?? new RecordingTranslator(),
         translation.cache ?? new InMemoryTranslationCache(),
       );
       return translation.content;

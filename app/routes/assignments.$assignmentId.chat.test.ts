@@ -477,7 +477,9 @@ describe("/assignments/:assignmentId/chat：消息译文（#806）", () => {
   });
 
   it("Translator 抛错：loader 照常返回（页面 200），消息只显示原文", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // 翻译失败时 createContentTranslator 记 console.error（#1361）：静音，
+    // 结尾断言次数和文案。
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     workerRouteState.translation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -500,7 +502,10 @@ describe("/assignments/:assignmentId/chat：消息译文（#806）", () => {
 
     expect(view.messages[0].text).toBe("hello");
     expect(view.messages[0].translated).toBeUndefined();
-    warn.mockRestore();
+    // 一次翻译失败恰好记一行 console.error，文案固定、不带消息正文
+    //（#1361）。
+    expect(error.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    error.mockRestore();
   });
 
   it("同一条消息同一阅读语言打开两次：Translator 只调 1 次（缓存命中）", async () => {
