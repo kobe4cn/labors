@@ -781,4 +781,57 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
       "refund dispatch failed",
     );
   });
+
+  it("部分退款时网关抛错：本轮不写差额记录也不写退款记录，只打「refund dispatch failed」；下一轮用同一幂等键、同一金额重试，成功后才写差额记录并告警", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    // 已收 10530，分录要退 12000：要封顶，同时网关第一次调用抛错
+    const over = await appendRefundEntry(repo, job.id, "r1", 12_000);
+    const refundCalls = vi
+      .spyOn(payments, "refund")
+      .mockRejectedValueOnce(new Error("gateway timeout"));
+    const shortfallRecord = vi.spyOn(repo, "recordGatewayRefundShortfall");
+
+    clock.advance(3_600_000);
+    await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+
+    // 差额记录必须在网关成功之后才写：先写的话这条分录进了并集，以后
+    // 再也不派发，能退的 10530 一分都退不出去
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(shortfallRecord).not.toHaveBeenCalled();
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls.flat().join(" ")).toContain(
+      "refund dispatch failed",
+    );
+
+    clock.advance(3_600_000);
+    await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+
+    // 下一轮重试：同一幂等键、同一金额；退出去之后才写差额记录并告警
+    expect(
+      refundCalls.mock.calls.map(([input]) => [
+        input.idempotencyKey,
+        input.amount,
+      ]),
+    ).toEqual([
+      [over.id, 10_530],
+      [over.id, 10_530],
+    ]);
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([10_530]);
+    expect(shortfallRecord).toHaveBeenCalledTimes(1);
+    expect(shortfallRecord).toHaveBeenCalledWith({
+      ledgerEntryId: over.id,
+      jobId: job.id,
+      paymentIntentId: intentId,
+      entryAmount: 12_000,
+      refundedAmount: 10_530,
+      shortfall: 1_470,
+    });
+    expect(error).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenLastCalledWith(
+      `refund capped for entry ${over.id} (job ${job.id}, paymentIntent ${intentId}): shortfall recorded for manual handling`,
+    );
+  });
 });
