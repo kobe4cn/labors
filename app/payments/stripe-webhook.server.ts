@@ -24,11 +24,15 @@
 // 的 Job 本来就是 no-op（PG 适配器另过 isPlausibleId），同一种校验全仓
 // 只有一份。
 //
-// 金额与币种（#1126）：succeeded / failed 事件另带 object.amount（最小
-// 货币单位的非负整数）与 object.currency，缺失或类型不对时省略该字段。
-// 它们只用于付款记录没有 intent 时的兜底关联（#523 决定 1 (c)）：离线
-// 扣款时 intent id 存库失败、Job 留在 pendingPayment，webhook 只能按
-// metadata.jobId 找到本单，再核对金额、币种；对不上不推进（#1125）。
+// 金额与币种（#1126）：succeeded / failed 事件另带金额（最小货币单位的
+// 非负整数）与 object.currency，缺失或类型不对时省略该字段。它们只用于
+// 付款记录没有 intent 时的兜底关联（#523 决定 1 (c)）：离线扣款时
+// intent id 存库失败、Job 留在 pendingPayment，webhook 只能按
+// metadata.jobId 找到本单，再核对金额、币种和 Stripe Customer（#1400）；
+// 对不上不推进（#1125）。金额 succeeded 读 object.amount_received、
+// failed（payment_failed / canceled）读 object.amount：自动扣款时两者
+// 相等，以后改手动 capture 时 amount 是授权额、amount_received 才是
+// 实收；失败事件的 amount_received 通常是 0。
 
 import Stripe from "stripe";
 
@@ -39,10 +43,18 @@ export type StripeWebhookEvent =
       kind: "succeeded" | "failed";
       jobId: string;
       paymentIntentId: string;
-      /** 事件体里的扣款金额（最小货币单位）；缺失或不是非负整数时省略。 */
+      /**
+       * 事件体里的金额（最小货币单位）：succeeded 是实收 amount_received，
+       * failed 是 amount；缺失或不是非负整数时省略，不回落到另一个。
+       */
       amount?: number;
       /** 事件体里的币种码，原样带出；缺失或不是非空字符串时省略。 */
       currency?: string;
+      /**
+       * 事件体里 PaymentIntent 的 Stripe Customer id，原样带出；缺失或
+       * 不是非空字符串时省略。只在兜底关联时供 Core 核对（#1400）。
+       */
+      customer?: string;
     };
 
 const KIND_BY_EVENT_TYPE: ReadonlyMap<string, "succeeded" | "failed"> = new Map(
@@ -110,9 +122,17 @@ export function parseStripeEvent(
   // 供 Core 按 metadata.jobId 兜底关联，不是推进的依据。缺失或类型不
   // 对时只省略该字段、不判 ignored——判成 ignored 会让带 intent 的正常
   // 付款事件被丢掉（Stripe 收到 200 后不再重投）。币种原样带出、不归
-  // 一化：Core 只认小写 nzd，其余一律判不符。
-  const amount: unknown = object.amount;
+  // 一化：Core 只认小写 nzd，其余一律判不符。金额读哪个字段见头注释
+  // （#1400）：amount_received 缺失或类型不对时不回落到 amount——那会
+  // 把授权额当实收拿去核对。
+  const amount: unknown =
+    kind === "succeeded" ? object.amount_received : object.amount;
   const currency: unknown = object.currency;
+  // Stripe Customer（#1400，#1340 验收后续）：兜底关联时 Core 要拿它与
+  // 付款记录上的 Customer id 核对。判型同上面区分在线 / 离线的那一处：
+  // 只有非空字符串才算有，其余省略、不判 ignored（带 intent 的正常付款
+  // 事件不靠它）。
+  const customer: unknown = object.customer;
   return {
     kind,
     jobId,
@@ -123,6 +143,7 @@ export function parseStripeEvent(
       ? { amount }
       : {}),
     ...(isNonEmptyString(currency) ? { currency } : {}),
+    ...(isNonEmptyString(customer) ? { customer } : {}),
   };
 }
 

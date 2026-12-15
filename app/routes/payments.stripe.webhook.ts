@@ -7,9 +7,9 @@
 //
 // 幂等不在这层做：confirmJobPayment / failJobPayment 靠 Job 状态的
 // 条件转移挡住重放（#859），不另建事件表。
-// 事件带回的金额与币种（#1126）原样交给 Core：付款记录没有 intent 时
-// Core 按 metadata.jobId 找到本单、核对状态金额币种后兜底关联，路由
-// 这一层不做判断。未知事件、找不到 Job 的
+// 事件带回的金额、币种与 Stripe Customer（#1126、#1400）原样交给 Core：
+// 付款记录没有 intent 时 Core 按 metadata.jobId 找到本单、核对状态、
+// 金额、币种和 Customer 后兜底关联，路由这一层不做判断。未知事件、找不到 Job 的
 // 事件一律 200 忽略——返回错误只会让 Stripe 无意义地重投。
 import { existsSync } from "node:fs";
 
@@ -55,12 +55,16 @@ export async function action({
     const event = parseStripeEvent(rawBody, signature, secret);
     switch (event.kind) {
       case "succeeded":
-        // 金额币种（#1126）：只在付款记录没有 intent 时用来兜底关联，
-        // 对不上时 Core 只告警、不推进。
+        // 金额币种与 Stripe Customer（#1126、#1400）：只在付款记录没有
+        // intent 时用来兜底关联，对不上时 Core 只告警、不推进。
         await getServerMarketplace().confirmJobPayment(
           event.jobId,
           event.paymentIntentId,
-          { amount: event.amount, currency: event.currency },
+          {
+            amount: event.amount,
+            currency: event.currency,
+            customer: event.customer,
+          },
         );
         break;
       case "failed":
@@ -69,7 +73,11 @@ export async function action({
           event.jobId,
           event.paymentIntentId,
           undefined,
-          { amount: event.amount, currency: event.currency },
+          {
+            amount: event.amount,
+            currency: event.currency,
+            customer: event.customer,
+          },
         );
         break;
       case "ignored":

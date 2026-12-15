@@ -79,14 +79,32 @@ export type PaymentFailureReason = (typeof PAYMENT_FAILURE_REASONS)[number];
 /**
  * 网关 webhook 事件带回的扣款金额与币种（#1126，#523 决定 1 (c)）：
  * 只用来在付款记录没有 intent 时把事件关联到本单，不用来记账（记账
- * 只取付款记录的 price / fee）。两项都可缺省——事件里没有、或类型不
- * 对时省略，缺了就按不符处理。
+ * 只取付款记录的 price / fee）。三项都可缺省——事件里没有、或类型不
+ * 对时省略；金额、币种缺了就按不符处理，customer 见下。
  */
 export interface ChargedAmount {
   /** 事件里的金额，最小货币单位（新西兰分），与付款记录的 price + fee 同单位。 */
   amount?: number;
   /** 事件里的币种码；本平台只收新西兰元，只认小写 nzd。 */
   currency?: string;
+  /** 事件里 PaymentIntent 的 Stripe Customer id（#1400）；与付款记录上的严格相等才算一致。 */
+  customer?: string;
+}
+
+/**
+ * 兜底关联时的 Stripe Customer 核对（#1400，#1340 验收后续）：事件里的
+ * Customer 与付款记录发布那一刻存的（ADR 0010）严格相等才算本单的
+ * 扣款，原样比较、不归一化；两边都缺失也算一致（在线付款的记录与
+ * intent 都不带 Customer）。只在付款记录没有 intent 的兜底路径上用：
+ * 那时没有 intent 可对，多核一项就不至于只凭 metadata.jobId 认下别的
+ * 单的扣款（纵深防御：metadata.jobId 只在服务端写入、事件已验签，实际
+ * 风险低）。调用方不要把两边的值写进日志和告警。
+ */
+function fallbackCustomerMatches(
+  payment: JobPayment,
+  charged: ChargedAmount | undefined,
+): boolean {
+  return charged?.customer === payment.customer?.customerId;
 }
 
 /**
@@ -451,16 +469,19 @@ export interface JobCommands {
    * 只在「传了 intent、付款记录存在、记录还没有 intent」时用——上面
    * 的核对只在这一种情况上放宽（离线扣款时 intent id 存库失败，Job
    * 留在 pendingPayment，#1125）。Job 在 pendingPayment、金额等于付款
-   * 记录的 price + fee、币种是 nzd 时先补写 intent id，再按上面的流程
-   * 推进；任一不符（含没带金额或币种）时不推进，只记一行
-   * payment-fallback-mismatch（写 jobId、intentId、callback）。补写时记录已被别的 intent
+   * 记录的 price + fee、币种是 nzd、事件里的 Stripe Customer 与付款
+   * 记录上的一致（#1400：严格相等，两边都不带也算一致）时先补写
+   * intent id，再按上面的流程推进；任一不符（含没带金额或币种）时不
+   * 推进，只记一行 payment-fallback-mismatch（写 jobId、intentId、
+   * callback）。补写时记录已被别的 intent
    * 占用，按「已有别的 intent」处理（payment-intent-mismatch）。
    *
    * 失败后到账（#1126，#523 决定 1 (c) 与决定 5）：离线扣款时网关抛错
    * （如超时），Job 记成 paymentFailed、原因 gateway_error，付款记录
    * 没有 intent；钱实际扣成了、succeeded 事件后到。这时不恢复 Job，
    * 自动全额退款：金额等于付款记录的 price + fee、币种是 nzd、记录的
-   * intent 为空或与事件一致时，先补写 intent id，再调网关 refund（幂等
+   * intent 为空（这时事件的 Stripe Customer 还要与付款记录上的一致，
+   * #1400）或与事件一致时，先补写 intent id，再调网关 refund（幂等
    * 键 pf-refund:<jobId>），记一行 payment-failed-refunded，不记账、不
    * 通知。退款抛错时记 payment-failed-refund-error 后原样抛出（路由回
    * 5xx，Stripe 重投）；网关答「已全额退款」视为已退。其他原因的
@@ -497,9 +518,10 @@ export interface JobCommands {
    * 没有管理员，仍只发本人一条 jobPaymentFailed。其他 reason 的收件人
    * 与 kind 都不变。
    *
-   * charged（#1126）：webhook 事件带回的金额与币种，用法与口径同
-   * confirmJobPayment——付款记录还没有 intent 时，Job 在 pendingPayment、
-   * 金额等于付款记录的 price + fee、币种是 nzd 才补写 intent 并推进，
+   * charged（#1126）：webhook 事件带回的金额、币种与 Stripe Customer
+   * （#1400），用法与口径同 confirmJobPayment——付款记录还没有 intent
+   * 时，Job 在 pendingPayment、金额等于付款记录的 price + fee、币种是
+   * nzd、事件的 Stripe Customer 与付款记录上的一致才补写 intent 并推进，
    * 任一不符只记一行 payment-fallback-mismatch（写 jobId、intentId、callback）、不推进。
    * 没有传 intent 时不用。webhook 调用时 reason 传 undefined（事件的
    * 失败原因不入库，原因码留给调度重放写）。
@@ -546,9 +568,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
    * 与事件的一致才推进。记录还没有 intent 时按事件带回的金额币种
    * 兜底关联（#1126，#523 决定 1 (c)）：离线扣款时 intent id 存库
    * 失败、Job 留在 pendingPayment，webhook 只能靠 metadata.jobId 找到
-   * 本单，所以再核对 Job 状态、金额（付款记录的 price + fee）和币
-   * 种，都对上才补写 intent——核对放宽的只有「记录没有 intent」这
-   * 一种情况，金额不符时不能只凭 metadata.jobId 就确认收款。
+   * 本单，所以再核对 Job 状态、金额（付款记录的 price + fee）、币
+   * 种和 Stripe Customer（#1400），都对上才补写 intent——核对放宽的
+   * 只有「记录没有 intent」这一种情况，金额不符时不能只凭
+   * metadata.jobId 就确认收款。
    *
    * 返回核对通过的付款记录（就是传入的那条）；返回 undefined 表示已记
    * 过一行日志，调用方直接返回、什么都不动。兜底不符的那行写 jobId、
@@ -583,7 +606,8 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     if (
       job?.status !== "pendingPayment" ||
       charged?.amount !== payment.price + payment.fee ||
-      charged?.currency !== "nzd"
+      charged?.currency !== "nzd" ||
+      !fallbackCustomerMatches(payment, charged)
     ) {
       // 带上 intentId 与 callback（#1340 验收）：succeeded 表示钱已扣，
       // 运营要凭这两项找到那笔 PaymentIntent 人工退款；failed 不用退。
@@ -1263,6 +1287,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         stored?.failureReason === "gateway_error" &&
         (stored.paymentIntentId === undefined ||
           stored.paymentIntentId === paymentIntentId) &&
+        // Stripe Customer 只在记录没有 intent 时核对（#1400）：记录已有
+        // 同一个 intent 是退款抛错后的重投，在这里拦下来会落到下面的
+        // 乱序恢复，把已扣款的 Job 转回 open 并记账。
+        (stored.paymentIntentId !== undefined ||
+          fallbackCustomerMatches(stored, charged)) &&
         charged?.amount === stored.price + stored.fee &&
         charged.currency === "nzd"
       ) {
