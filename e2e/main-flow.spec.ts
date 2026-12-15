@@ -38,6 +38,7 @@ import {
   approveVariationE2e,
   cancelE2eJob,
   changeE2eJobPrice,
+  acceptAssignment,
   checkIn,
   grab,
   grabAndCheckIn,
@@ -5229,6 +5230,122 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(page.getByText("1 Smoke Test Lane")).toHaveCount(0);
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
+  });
+
+  // 质保区块（#1542，#1484 拆 1/2，票面 Browser check）：Requester 打开
+  // 已验收、在质保期内的 Job 详情，质保区块恰好一个，显示到期日和发起
+  // 表单；填说明提交后区块换成这张 Claim，状态「Waiting for Worker
+  // response」，表单消失；zh-CN 有译文。整场跑时用主链路那张单：发起
+  // Claim 只写 warranty_claims 一行，不动 Job / Assignment / 账本，
+  // Worker、Operator 的页面都不读 Claim，后面的用例不受影响（另造一张
+  // 已验收的单会让新 Worker 出现在 Payout 页的「缺银行账户」清单里，
+  // 改坏 #374 的断言）。
+  test("requester-1 在已验收的工单详情发起 Warranty Claim：质保区块换成这张 Claim（#1542）", async () => {
+    const page = requesterPage!;
+    // 单跑（-g 过滤）时前面用例被跳过：没有主链路的单，自己造一张并用
+    // worker-1 推进到已验收（单跑时没有别的用例的金额断言要顾）；落在
+    // /login 才补登录。
+    let claimJobId = jobId;
+    if (claimJobId === "") {
+      claimJobId = (
+        await publishE2eJob("requester-1", "E2E warranty claim job")
+      ).id;
+      const assignment = await grabAndCheckIn("worker-1", claimJobId);
+      await submitEvidence("worker-1", assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+    }
+    const detailUrl = `/requester/jobs/${claimJobId}`;
+    await page.goto(detailUrl);
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, detailUrl);
+    }
+
+    // 未验收的单没有质保区块、没有发起表单：用 requester-1 还开着的
+    // no-warranty 单（#689 造的；单跑时没有这张，跳过这一步）。
+    if (noWarrantyJobId !== "") {
+      await page.goto(`/requester/jobs/${noWarrantyJobId}`);
+      await expect(
+        page.getByRole("heading", { name: "E2E no-warranty job" }),
+      ).toBeVisible();
+      await expect(page.getByLabel("What needs fixing")).toHaveCount(0);
+    }
+
+    // 已验收、在质保期内（general-repair 快照 30 天）、没有未结束的
+    // Claim：二级标题「Warranty」恰好一个，区块里有到期日和发起表单
+    //（说明输入框 + 提交按钮）。Card 的直接子元素是标题，上一级就是
+    // 整张卡（写法同 Ruling status 卡）。
+    await page.goto(detailUrl);
+    const warrantyHeading = page.getByRole("heading", {
+      level: 2,
+      name: "Warranty",
+      exact: true,
+    });
+    await expect(warrantyHeading).toHaveCount(1);
+    const warrantyCard = warrantyHeading.locator("..");
+    // 到期日是 NZ 本地日期（#329）；具体数值由 app/core/warranty.test.ts
+    // 与路由用例覆盖，这里断言格式（en：「14 Jan 2027」）。
+    await expect(
+      warrantyCard.getByText(/^\d{1,2} [A-Z][a-z]{2} \d{4}$/),
+    ).toBeVisible();
+    await expect(warrantyCard.getByText("Warranty ends on")).toBeVisible();
+    const description = warrantyCard.getByLabel("What needs fixing");
+    await expect(description).toBeVisible();
+    const submit = warrantyCard.getByRole("button", {
+      name: "Request a Warranty Claim",
+    });
+    await expect(submit).toBeVisible();
+    await expect(
+      warrantyCard.getByText("Waiting for Worker response"),
+    ).toHaveCount(0);
+
+    // 填写说明并提交：重定向回本页，区块里出现这张 Claim（状态、发起
+    // 时间、说明），发起表单消失。
+    await description.fill("The kitchen tap is still dripping");
+    await submit.click();
+    await expect(page).toHaveURL(detailUrl);
+    await expect(
+      warrantyCard.getByText("Waiting for Worker response", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      warrantyCard.getByText("The kitchen tap is still dripping"),
+    ).toBeVisible();
+    await expect(warrantyCard.getByText(/^Requested on /)).toBeVisible();
+    await expect(page.getByLabel("What needs fixing")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Request a Warranty Claim" }),
+    ).toHaveCount(0);
+    // 刷新后还是这张 Claim（已落库，表单不再出现）。
+    await page.reload();
+    await expect(warrantyHeading).toHaveCount(1);
+    await expect(
+      warrantyCard.getByText("Waiting for Worker response", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("What needs fixing")).toHaveCount(0);
+
+    // zh-CN：标题「质保」恰好一个，状态「等待工人回应」，到期日、发起
+    // 时间的标签都是中文，英文文案不出现（看完切回 en，不把语言偏好漏
+    // 给后面的用例）。
+    await switchLang(page, "zh-CN", detailUrl);
+    const zhHeading = page.getByRole("heading", {
+      level: 2,
+      name: "质保",
+      exact: true,
+    });
+    await expect(zhHeading).toHaveCount(1);
+    const zhCard = zhHeading.locator("..");
+    await expect(
+      zhCard.getByText("等待工人回应", { exact: true }),
+    ).toBeVisible();
+    await expect(zhCard.getByText(/^质保到期日：/)).toBeVisible();
+    await expect(zhCard.getByText(/^发起时间：/)).toBeVisible();
+    await expect(zhCard.getByText("你发起的返修申请")).toBeVisible();
+    // 说明是 Requester 自己写的内容，不翻译。
+    await expect(
+      zhCard.getByText("The kitchen tap is still dripping"),
+    ).toBeVisible();
+    await expect(page.getByText("Waiting for Worker response")).toHaveCount(0);
+    await switchLang(page, "en", detailUrl);
+    await expect(warrantyHeading).toHaveCount(1);
   });
 
   // 给 Requester 的评分（#589，票面 Browser check）：验收后的 Assignment

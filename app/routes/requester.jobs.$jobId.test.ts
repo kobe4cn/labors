@@ -10,7 +10,7 @@
 // changePrice / cancel——加价被网关开关挡成字段错误，非法新价返回字段
 // 错误且不扣款不记账，非 open 的伪造 POST 409。repository.server /
 // marketplace.server 都换成内存 fake，夹具复用 app/test/worker-routes.ts。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Marketplace } from "../core/marketplace";
 import type { InMemoryRepository } from "../core/fakes";
@@ -6576,7 +6576,8 @@ async function seedAcceptedJobOfCategory(
     "worker-1",
     grabbed.id,
     {
-      photos: [withCapture(new Uint8Array([2]))],
+      // 预置 Category 最少 2 张完工照片。
+      photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
       note: { text: "All done.", lang: "en" },
       location: EVIDENCE_LOCATION,
     },
@@ -6587,13 +6588,22 @@ async function seedAcceptedJobOfCategory(
   };
 }
 
-describe.skip("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () => {
+describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () => {
   const DESCRIPTION = "Tap in the kitchen is still dripping";
   const CLAIM_FIELDS = { intent: "raiseWarrantyClaim", description: DESCRIPTION };
 
-  /** 已验收（30 天质保）+ requester-1 的会话。 */
+  // loader 的「现在」是生产时钟 new Date()：系统时间跟着 fake clock 走，
+  // 登录也在同一条时间线上（写法同 #601 的超时用例），否则把系统时间
+  // 拨到质保期外时会话先过期，loader 302 去登录页。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 已验收（30 天质保）+ requester-1 的会话；调用起系统时间 = fake clock。 */
   async function seedAcceptedWithCookie() {
     const routes = await loadRoutes();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
     const { job } = await seedAcceptedJob(routes.marketplace);
     const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
     return { ...routes, job, cookie };
@@ -6769,7 +6779,9 @@ describe.skip("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）"
           expect(["required", "invalidCharacters", "tooLong"]).toContain(
             body.fieldErrors.description,
           );
-          expect(JSON.stringify(outcome.body)).not.toContain(value.trim());
+          if (value.trim() !== "") {
+            expect(JSON.stringify(outcome.body)).not.toContain(value.trim());
+          }
           expect(claims).toHaveLength(0);
           return;
         }
@@ -6884,9 +6896,16 @@ describe.skip("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）"
   });
 
   it("质保期外（时钟推过到期日）：409 periodEnded，不落库；loader 仍显示区块但不给表单", async () => {
-    const { requesterJobDetail, job, cookie } = await seedAcceptedWithCookie();
+    const routes = await loadRoutes();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const { job } = await seedAcceptedJob(routes.marketplace);
     // general-repair 快照 30 天质保：推 31 天，到期次日的 NZ 00:00 已过。
+    // 会话有时效：过了期再登录，免得先被登出（302 去登录页）。
     workerRouteState.clock!.advance(31 * 24 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
+    const { requesterJobDetail } = routes;
 
     expect(await post(requesterJobDetail, job.id, DESCRIPTION, cookie)).toEqual({
       status: 409,
@@ -6894,16 +6913,11 @@ describe.skip("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）"
     });
     expect(await allClaims()).toHaveLength(0);
 
-    // loader 的「现在」是生产时钟 new Date()：把系统时间拨到到期之后。
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(workerRouteState.clock!.now());
-      const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
-      expect(warranty).toMatchObject({ canRaise: false, claim: null });
-      expect(warranty!.endsOnText).not.toBe("");
-    } finally {
-      vi.useRealTimers();
-    }
+    // loader 的「现在」是生产时钟 new Date()（上面已同步拨动）：仍显示
+    // 区块和到期日，但不给表单。
+    const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(warranty).toMatchObject({ canRaise: false, claim: null });
+    expect(warranty!.endsOnText).not.toBe("");
   });
 
   it("已有未结束的 Claim：409 alreadyOpen，不新增记录", async () => {
@@ -6985,7 +6999,7 @@ describe.skip("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）"
   }
 });
 
-describe.skip("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
+describe("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
   it("未验收的 Job（evidenceSubmitted）：warranty 为 null（不显示区块）", async () => {
     const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
     const { job } = await seedEvidenceSubmitted(marketplace);
@@ -7034,7 +7048,7 @@ describe.skip("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
   });
 });
 
-describe.skip("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）", () => {
+describe("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）", () => {
   it("该 Requester 名下 1 张和多张 Claim 时，loader 对仓库与 Claim store 的调用次数相同（findOpenByAssignment 只 1 次）", async () => {
     const repoCounted = countingProxy(workerRouteState.repo!);
     workerRouteState.repo = repoCounted.proxy;
@@ -7044,6 +7058,8 @@ describe.skip("/requester/jobs/:jobId loader：质保区块的查库次数（#15
     workerRouteState.warrantyClaimStore = storeCounted.proxy;
     const { requesterJobDetail, commitLogin, marketplace, warrantyClaims } =
       await loadRoutes();
+    // 账号经计数代理建：建账号的调用在造数后 reset，不计入 loader。
+    await seedWorkerRouteUsers(repoCounted.proxy);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     const viewed = await seedAcceptedJob(marketplace);
     await warrantyClaims.raise("requester-1", viewed.assignment.id, {

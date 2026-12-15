@@ -31,6 +31,10 @@
 // #990：已经打回过一次的单再提交会直接进 Dispute（nextAfterRejection），
 // 第二轮表单换成 Dispute 文案；表单带回页面加载时的打回条数，与当前
 // 值不一致 409（页面过期防护）。
+// #1542（#1484 拆 1/2）加质保区块（intent=raiseWarrantyClaim）：已验收的
+// Job 显示质保到期日与当前未结束的 Warranty Claim；仍在质保期内且没有
+// 未结束的 Claim 时给发起表单。说明在表单层先挡成 400 字段错误，未验收 /
+// 质保期已过 / 已有未结束的 Claim 是 409（conflict + intent + reason）。
 import { useState } from "react";
 import {
   data,
@@ -54,11 +58,17 @@ import {
   rejectionOpensDispute,
 } from "../core/acceptance";
 import {
+  MAX_CLAIM_DESCRIPTION_LENGTH,
+} from "../core/warranty-claim";
+import {
   getServerDisputes,
   getServerMarketplace,
   getServerOrganizations,
+  getServerWarrantyClaimStore,
+  getServerWarrantyClaims,
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
+import { isWithinWarranty, warrantyEndsAt } from "../core/warranty";
 import { workerPayableOnAcceptance } from "../core/payable";
 import { isRatable, isRatingRejectedError } from "../core/rating";
 import { isVariationRejectedError } from "../core/variation-rejected";
@@ -73,13 +83,15 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
-import { formatTimeWindow } from "../i18n/datetime";
+import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
 import { postGrabCancelAmounts } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { parseRejectForm } from "../requester/reject-form";
 import { loadRequesterJobAccess } from "../requester/job-access";
+import { parseClaimDescription } from "../requester/warranty-claim-form";
+import { warrantyClaimStatusText } from "../requester/warranty-claim-status";
 import { requesterStatusKey } from "../requester/status-label";
 import {
   parsePrice,
@@ -451,6 +463,67 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const dispute = disputeView !== null && disputeView.kind !== "none"
     ? disputeView
     : null;
+  // 质保区块（#1542，#1484 拆 1/2）：只对已验收（status === "accepted"）
+  // 且有质保的 Job 下发——以资金类裁决结案的单状态是 disputed，不进质保
+  // 期；到期日取自 Job 发布时的 Category 快照（口径同 Worker 详情页，
+  // #329），无质保为 null（页面不渲染区块）。只显示当前未结束的那张
+  // Claim：findOpenByAssignment 每次请求只查 1 次，不随 Claim 数量增长
+  //（完整历史由后续子票补）。只下发格式化好的串、状态和 canRaise：不带
+  // Date、workerId、requesterId、assignmentId 或整条 Claim（loader 数据
+  // 要过 JSON 序列化）。「现在」用生产时钟 new Date()（同上面 Variation
+  // 的过期判断）；提交时是否仍在期内由 action 调 Core 再判一次。
+  const acceptedAssignment =
+    assignment !== undefined &&
+    assignment.status === "accepted" &&
+    assignment.acceptedAt !== undefined
+      ? assignment
+      : undefined;
+  // TS 不能从上面三元的条件里收窄属性：acceptedAt 单独取出来再判空。
+  const acceptedAt = acceptedAssignment?.acceptedAt;
+  const warrantyDayKey =
+    acceptedAt === undefined
+      ? null
+      : warrantyEndsAt(acceptedAt, job.category?.warrantyDays);
+  // 质保期过了也可能有未结束的 Claim（期内提出、Worker 还在返修），所以
+  // 只要进了质保期就查，不按是否在期内短路。
+  const openClaim =
+    acceptedAssignment === undefined || warrantyDayKey === null
+      ? undefined
+      : await getServerWarrantyClaimStore().findOpenByAssignment(
+          acceptedAssignment.id,
+        );
+  // 说明是用户内容：原文下发，译文按阅读者语言算（#807），串行 await
+  //（#806 的决定）；只有存在未结束的 Claim 时才翻。
+  const translatedClaimDescription =
+    openClaim === undefined
+      ? undefined
+      : await translateContent(openClaim.description, lang);
+  const warranty =
+    acceptedAssignment === undefined || warrantyDayKey === null
+      ? null
+      : {
+          endsOnText: formatDayKey(warrantyDayKey, lang),
+          canRaise:
+            acceptedAt !== undefined &&
+            openClaim === undefined &&
+            isWithinWarranty(
+              acceptedAt,
+              job.category?.warrantyDays,
+              new Date(),
+            ),
+          claim:
+            openClaim === undefined
+              ? null
+              : {
+                  descriptionText: openClaim.description.text,
+                  // 没有译文时不放键（序列化后与 undefined 同形）。
+                  ...(translatedClaimDescription === undefined
+                    ? {}
+                    : { translatedDescriptionText: translatedClaimDescription }),
+                  raisedAtText: formatDateTime(openClaim.raisedAt, lang),
+                  status: openClaim.status,
+                },
+        };
   return {
     lang,
     title: row.title,
@@ -478,6 +551,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     workerMark,
     markWorkerSeq,
     dispute,
+    // 质保区块（#1542）：未验收或没有质保时为 null，页面不渲染区块。
+    warranty,
     canEdit: row.status === "open",
     // 取消入口（#784）：open（Grab 前）与 Assignment 处于 grabbed /
     // checkedIn（Grab 后）都可取消；预估金额只在前者之外的两种状态下发。
@@ -512,8 +587,9 @@ export function meta({ loaderData }: Route.MetaArgs) {
 
 /** action 认识的 intent（#394，#590 加 rate，#601 加 approveVariation /
  * rejectVariation，#431 拆 1/2 加 escalate，#739 加 markWorker /
- * unmarkWorker，#768 加 reject）：必填——缺失（null）或未知都 400。验收
- * 的 POST 由 useSubmit({ intent: "accept" }) 显式发出。 */
+ * unmarkWorker，#768 加 reject，#1542 加 raiseWarrantyClaim）：必填——
+ * 缺失（null）或未知都 400。验收的 POST 由 useSubmit({ intent: "accept" })
+ * 显式发出。 */
 const KNOWN_INTENTS = new Set([
   "accept",
   "changePrice",
@@ -525,6 +601,7 @@ const KNOWN_INTENTS = new Set([
   "markWorker",
   "unmarkWorker",
   "reject",
+  "raiseWarrantyClaim",
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的四个（等于原价、
@@ -576,6 +653,46 @@ function rejectConflictData() {
   return data({ conflict: true, intent: "reject" as const }, { status: 409 });
 }
 
+/** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
+ * 结束的 Claim。 */
+type WarrantyClaimConflictReason =
+  | "notAccepted"
+  | "periodEnded"
+  | "alreadyOpen";
+
+/** 发起 Warranty Claim 撞上状态变化的 409（#1542；形状同 escalate：
+ * conflict + intent，另带 reason 区分三种文案——三种都要 Requester 看到
+ * 不同的说明，光靠 intent 分不出来；不回显 Core 的英文 message）。 */
+function warrantyClaimConflictData(reason: WarrantyClaimConflictReason) {
+  return data(
+    { conflict: true, intent: "raiseWarrantyClaim" as const, reason },
+    { status: 409 },
+  );
+}
+
+const WARRANTY_CLAIM_CONFLICT_REASONS: readonly WarrantyClaimConflictReason[] =
+  ["notAccepted", "periodEnded", "alreadyOpen"];
+
+/** actionData 里发起 Warranty Claim 的冲突原因（组件取 409 文案用）。
+ *  accept 的 409 不带 intent，TS 的 in 收窄排不掉它，按 reason 键读出来
+ *  只剩 unknown——这里改按白名单在运行时读；不是这三种时返回 undefined
+ *（组件落到通用的冲突文案）。 */
+function claimConflictReason(
+  actionData: unknown,
+): WarrantyClaimConflictReason | undefined {
+  if (
+    typeof actionData !== "object" ||
+    actionData === null ||
+    !("reason" in actionData)
+  ) {
+    return undefined;
+  }
+  const reason: unknown = actionData.reason;
+  return WARRANTY_CLAIM_CONFLICT_REASONS.find(
+    (candidate) => candidate === reason,
+  );
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 跨站 POST 不能动状态、不能记账：先挡来源再读会话。403 要 throw 交给
   // root ErrorBoundary：return 裸 Response 会变成 actionData（#226）。
@@ -611,11 +728,12 @@ export async function action({ request, params }: Route.ActionArgs) {
   // #431 拆 1/2 起 escalate 走 Disputes 门面（escalateDispute）：
   // 不传时 commandsFor 对它一律 403；#767 拆 2+3 起 organizations 传
   // getServerOrganizations（onBehalfOf 的成员关系由命令层实时查库）。
+  // #1542 起 raiseWarrantyClaim 走 WarrantyClaims 门面（同样不传就 403）。
   const commands = commandsFor(
     user,
     getServerMarketplace(),
     getServerOrganizations(),
-    undefined,
+    getServerWarrantyClaims(),
     getServerDisputes(),
   );
   if (intent === "changePrice") {
@@ -929,6 +1047,61 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
   }
+  if (intent === "raiseWarrantyClaim") {
+    // 发起 Warranty Claim（#1542，#1484 拆 1/2）。说明是不可信输入：先过
+    // parseClaimDescription——Core 的 validateClaimDescription 抛普通
+    // Error，不先挡会冒成 500。400 只带固定错误码：不回显说明（用户
+    // 内容，可能含隐私），也不把表单内容写进日志。
+    const parsed = parseClaimDescription(form.get("description"));
+    if ("error" in parsed) {
+      return data(
+        { fieldErrors: { description: parsed.error } },
+        { status: 400 },
+      );
+    }
+    // assignmentId 同 accept 不从表单里取：服务端按 jobId 取本单在用的
+    // 那条 Assignment（跳过 Abandonment 的旧记录，#775）。没有 Assignment
+    // 的单不可能已验收，按冲突处理而不是 404（写法同 escalate）。
+    const assignment = assignments.find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    );
+    if (assignment === undefined) {
+      return warrantyClaimConflictData("notAccepted");
+    }
+    try {
+      // 归属由 Core 比对 requesterId（ADR 0007：onBehalfOf 时是 orgId，
+      // 组织单以 Organization 名义发起）；是否已验收、是否仍在质保期
+      //（按提交时刻）、有没有未结束的 Claim 都由 Core 按当前数据判定。
+      // 说明记原文与原文语言（LocalizedText，#5）：lang 取当前界面语言。
+      // 不动钱、不记账（ADR 0004：质保只是期限，不扣 Retention）。
+      const lang = await getLang(request);
+      await commands.raiseWarrantyClaim(
+        assignment.id,
+        { text: parsed.text, lang },
+        { onBehalfOf },
+      );
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // 映射按 error.name 判断、不用 instanceof（写法同 escalate 分支）。
+      // 不存在与非本人（WarrantyClaimAccessError）→ 404：归属门之外的
+      // 第二道防线；未验收 / 质保期已过 / 已有未结束的 Claim（含并发
+      // 落败）→ 409（conflict + intent + reason）；其他错误原样抛出。
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "WarrantyClaimAccessError") {
+        throw data(null, { status: 404 });
+      }
+      if (errorName === "AssignmentNotAcceptedError") {
+        return warrantyClaimConflictData("notAccepted");
+      }
+      if (errorName === "WarrantyPeriodEndedError") {
+        return warrantyClaimConflictData("periodEnded");
+      }
+      if (errorName === "WarrantyClaimAlreadyOpenError") {
+        return warrantyClaimConflictData("alreadyOpen");
+      }
+      throw error;
+    }
+  }
   // 收藏 / 拉黑接单的 Worker（#739）：目标 Worker 取自服务端读到的本单
   // 在用的 Assignment（写法同 rate 分支），表单不提交 workerId——夹带的
   // 字段被忽略。kind 用 getAll 取（挡重复字段与 File，写法同 rate 的
@@ -1029,6 +1202,7 @@ export default function RequesterJobDetailPage() {
     workerMark,
     markWorkerSeq,
     dispute,
+    warranty,
     canEdit,
     canCancel,
     cancelCheckedIn,
@@ -1152,15 +1326,31 @@ export default function RequesterJobDetailPage() {
       ? t(lang, `worker.assignment.error.photo.${actionData.fieldErrors.photo}`)
       : undefined;
 
+  // 发起 Warranty Claim 的说明字段错误（#1542）：同上按 description 键
+  // 收窄；错误码只有 parseStrictText 的三种，文案键由模板字符串的类型
+  // 兜住（字典缺键是编译错误）。
+  const claimDescriptionError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    "description" in actionData.fieldErrors &&
+    actionData.fieldErrors.description !== undefined
+      ? t(
+          lang,
+          `requester.jobDetail.warranty.error.${actionData.fieldErrors.description}`,
+        )
+      : undefined;
+
   // 409 的冲突文案按 intent 区分（#591、#602、#824、#768）：rate 是评分
   // 专用的（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation、
-  // escalate、reject 的各自一条，accept（无 intent）与改价 / 取消沿用各自
-  // 文案。不用嵌套三元，这里先算好再渲染。
+  // escalate、reject、raiseWarrantyClaim（再按 reason 分三种，#1542）的
+  // 各自一条，accept（无 intent）与改价 / 取消沿用各自文案。不用嵌套
+  // 三元，这里先算好再渲染。
   //
   // 批准超出累计上限（#727）排在最前：它不是状态冲突（Assignment 没变，
   // 409 重读 loader 后 Variation 卡片与「拒绝」按钮仍在），action 返回的
   // 是 variationRejected 而不是 conflict，文案各用各的键，只共用下面同一个
   // alert 段落。
+  const claimConflict = claimConflictReason(actionData);
   let conflictText: string | undefined = undefined;
   if (actionData !== undefined && "variationRejected" in actionData) {
     conflictText = t(lang, "requester.jobDetail.variation.capExceeded");
@@ -1175,6 +1365,12 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.dispute.escalateConflict");
     } else if (actionData.intent === "reject") {
       conflictText = t(lang, "requester.jobDetail.reject.conflict");
+    } else if (claimConflict !== undefined) {
+      // 发起 Warranty Claim 的三种冲突（#1542）按 reason 各一条文案。
+      conflictText = t(
+        lang,
+        `requester.jobDetail.warranty.conflict.${claimConflict}`,
+      );
     } else if (
       actionData.intent === "approveVariation" ||
       actionData.intent === "rejectVariation"
@@ -1918,6 +2114,85 @@ export default function RequesterJobDetailPage() {
             {t(lang, "worker.assignment.rating.rated")}
             <span className="ml-2 text-foreground tabular-nums">{myRating}</span>
           </p>
+        </Card>
+      )}
+      {/* 质保区块（#1542，#1484 拆 1/2）：已验收且有质保的 Job 才有
+          （warranty 为 null 时不渲染）。显示到期日；有未结束的 Warranty
+          Claim 时只显示这一张（状态、发起时间、说明——用户内容，译文按
+          // 阅读者语言，原文可展开），没有未结束的 Claim 时，仍在质保期
+          内给发起表单，期外只显示到期日和「已结束」。说明框是单行
+          Input：Core 拒绝 TAB / 换行，不用 textarea。assignmentId 不从
+          表单取（服务端按 jobId 找本单在用的 Assignment）。409 的冲突
+          文案在上方冲突区——409 会强制重读 loader，表单可能已换成
+          Claim 或「已结束」。以后 #1335 在这里加「发起 Dispute」表单。 */}
+      {warranty !== null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.warranty.title")}
+          </h2>
+          <p className="mt-3 text-sm text-foreground">
+            {t(lang, "requester.jobDetail.warranty.endsOnPrefix")}
+            <span className="font-semibold tabular-nums">
+              {warranty.endsOnText}
+            </span>
+          </p>
+          {warranty.claim !== null && (
+            <div className="mt-3 flex flex-col gap-3">
+              <div className="flex flex-col gap-0.5 text-sm">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.warranty.statusLabel")}
+                </span>
+                <span className="font-medium text-foreground">
+                  {warrantyClaimStatusText(lang, warranty.claim.status)}
+                </span>
+              </div>
+              <p className="text-sm text-foreground">
+                {t(lang, "requester.jobDetail.warranty.raisedAtPrefix")}
+                {warranty.claim.raisedAtText}
+              </p>
+              <div>
+                <h3 className="text-sm font-medium">
+                  {t(lang, "requester.jobDetail.warranty.claimDescriptionTitle")}
+                </h3>
+                <div className="mt-1 text-sm text-foreground">
+                  <TranslatedText
+                    lang={lang}
+                    original={warranty.claim.descriptionText}
+                    translated={warranty.claim.translatedDescriptionText}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+          {warranty.claim === null && warranty.canRaise && (
+            <Form method="post" className="mt-3 flex flex-col gap-4">
+              <input type="hidden" name="intent" value="raiseWarrantyClaim" />
+              <p className="text-sm text-muted-foreground">
+                {t(lang, "requester.jobDetail.warranty.hint")}
+              </p>
+              <Field
+                label={t(lang, "requester.jobDetail.warranty.descriptionLabel")}
+                error={claimDescriptionError}
+              >
+                {(control) => (
+                  <Input
+                    name="description"
+                    required
+                    maxLength={MAX_CLAIM_DESCRIPTION_LENGTH}
+                    {...control}
+                  />
+                )}
+              </Field>
+              <Button type="submit" disabled={busy}>
+                {t(lang, "requester.jobDetail.warranty.submit")}
+              </Button>
+            </Form>
+          )}
+          {warranty.claim === null && !warranty.canRaise && (
+            <p className="mt-3 text-sm text-muted-foreground">
+              {t(lang, "requester.jobDetail.warranty.ended")}
+            </p>
+          )}
         </Card>
       )}
       {/* 对接单 Worker 的 Favorite / Block 标记（#739）：有未放弃

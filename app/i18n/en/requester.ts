@@ -297,6 +297,53 @@ export default {
   // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
   "requester.jobDetail.dispute.escalateConflict":
     "This job can no longer be escalated here. Refresh to see the latest status.",
+  // 质保区块（#1542，#1484 拆 1/2）：已验收的 Job 显示质保到期日；仍在
+  // 质保期内且没有未结束的 Warranty Claim 时给发起表单，否则显示当前
+  // 那张 Claim。一律写完整的「Warranty Claim」，不单独写 Claim
+  //（GLOSSARY「Dispute」把它列为要避免的词）。九种状态名各一条：键的
+  // 齐全由 app/requester/warranty-claim-status.ts 的 Record 保证。
+  "requester.jobDetail.warranty.title": "Warranty",
+  "requester.jobDetail.warranty.endsOnPrefix": "Warranty ends on ",
+  // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
+  "requester.jobDetail.warranty.ended": "The warranty period has ended.",
+  "requester.jobDetail.warranty.hint":
+    "If something is wrong with the finished work, describe it here and the worker will fix it for free under warranty.",
+  "requester.jobDetail.warranty.descriptionLabel": "What needs fixing",
+  "requester.jobDetail.warranty.submit": "Request a Warranty Claim",
+  "requester.jobDetail.warranty.claimDescriptionTitle":
+    "Your Warranty Claim",
+  "requester.jobDetail.warranty.statusLabel": "Status",
+  "requester.jobDetail.warranty.raisedAtPrefix": "Requested on ",
+  "requester.jobDetail.warranty.status.open": "Waiting for Worker response",
+  "requester.jobDetail.warranty.status.accepted":
+    "Worker accepted the repair",
+  "requester.jobDetail.warranty.status.repairSubmitted":
+    "Repair submitted, waiting for your review",
+  "requester.jobDetail.warranty.status.closed": "Warranty Claim closed",
+  "requester.jobDetail.warranty.status.refused":
+    "Worker declined the repair",
+  "requester.jobDetail.warranty.status.timedOut":
+    "Warranty Claim timed out",
+  "requester.jobDetail.warranty.status.guaranteed":
+    "Refunded under the Guarantee",
+  "requester.jobDetail.warranty.status.recoveryEscalated":
+    "Recovery of the refund escalated",
+  "requester.jobDetail.warranty.status.reassigned":
+    "Repair reassigned to another worker",
+  // 说明的字段错误码（parseStrictText 的三种）：不回显提交的说明。
+  "requester.jobDetail.warranty.error.required":
+    "Describe what needs fixing.",
+  "requester.jobDetail.warranty.error.invalidCharacters":
+    "The description can't contain control characters such as tabs or line breaks.",
+  "requester.jobDetail.warranty.error.tooLong":
+    "The description must be 500 characters or fewer.",
+  // 发起撞上状态变化的 409：未验收 / 质保期已过 / 已有未结束的 Claim。
+  "requester.jobDetail.warranty.conflict.notAccepted":
+    "This job can't have a Warranty Claim yet because it hasn't been accepted. Refresh to see the latest status.",
+  "requester.jobDetail.warranty.conflict.periodEnded":
+    "The warranty period for this job has ended, so a Warranty Claim can't be requested.",
+  "requester.jobDetail.warranty.conflict.alreadyOpen":
+    "This job already has a Warranty Claim. Refresh to see its status.",
   // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
   //「Block」）：未标记时两个按钮；已标记时显示当前状态和「取消」
   //（互斥，后写覆盖，UI 只有一个状态）。不带 Worker 名字。
