@@ -51,8 +51,12 @@ export const workerRouteState = {
   // 从这取。默认 undefined（没配），要下发 client secret 的用例自己设。
   stripePublishableKey: undefined as string | undefined,
   // 支付网关可用性（#394）：requester 详情页的加价入口按它显隐
-  //（真实实现是 !isProduction()），测试里由用例驱动；默认可用。
+  //（真实实现是「网关是 Fake」，#1452：只有 Vitest 经 PAYMENT_GATEWAY=fake
+  // 才是），测试里由用例驱动；默认可用。
   paymentAvailable: true,
+  // 收款开关（#1452）：付款页 loader 的 isPaymentCollectionAvailable 从这取。
+  // 默认可用（Vitest 的 Fake 网关恒可用），测试收款关闭的用例自己设 false。
+  paymentCollectionAvailable: true,
   // Disputes 单例（#426）：getServerDisputes 懒建在这，与 repo 同轮重置。
   disputes: undefined as Disputes | undefined,
   // Organizations 单例（#767 拆 2+3）：getServerOrganizations 懒建在这，
@@ -99,6 +103,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.gateway = new FakePaymentGateway();
   workerRouteState.stripePublishableKey = undefined;
   workerRouteState.paymentAvailable = true;
+  workerRouteState.paymentCollectionAvailable = true;
   workerRouteState.disputes = undefined;
   workerRouteState.organizations = undefined;
   workerRouteState.disputeStore = undefined;
@@ -151,8 +156,8 @@ export async function workerRouteMarketplaceModule() {
   return {
     getServerMarketplace: () => {
       const repo = (workerRouteState.repo ??= new InMemoryRepository());
-      // #693：与生产（非生产分支）同构，包上 withInstantPayment 模拟
-      // 支付 webhook。
+      // #693：与服务端组装的 Fake 分支（Vitest 经 PAYMENT_GATEWAY=fake）同构，
+      // 包上 withInstantPayment 模拟支付 webhook。
       return withInstantPayment(createMarketplace({
         clock: (workerRouteState.clock ??= new FakeClock(new Date())),
         repo,
@@ -173,6 +178,8 @@ export async function workerRouteMarketplaceModule() {
     },
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
+    // #1452 付款页 loader 先判收款开关，关着就不查公钥、不调网关。
+    isPaymentCollectionAvailable: () => workerRouteState.paymentCollectionAvailable,
     // #1012 付款页 loader 的两个入口：公钥由用例设（默认没配，loader
     // 不该再调网关）；网关共享同一份 Fake（charges / paymentIntents 可断言）。
     readStripePublishableKey: () => workerRouteState.stripePublishableKey,

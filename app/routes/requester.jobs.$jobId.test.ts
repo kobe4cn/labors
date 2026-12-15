@@ -340,6 +340,23 @@ async function assignmentStatus(assignmentId: string): Promise<string> {
   return found!.status;
 }
 
+
+/**
+ * #1452：dev 不设 PAYMENT_GATEWAY、配三个 sk_test_ 假值时，真实的
+ * isPaymentGatewayAvailable 给出什么（marketplace.server 在本文件被 mock，
+ * 这里取真实模块只问这一个开关）。用例结束前要 vi.unstubAllEnvs()。
+ */
+async function realPaymentAvailableWithStripeGateway(): Promise<boolean> {
+  vi.stubEnv("PAYMENT_GATEWAY", "");
+  vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+  vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+  const actual = await vi.importActual<typeof import("../core/marketplace.server")>(
+    "../core/marketplace.server",
+  );
+  return actual.isPaymentGatewayAvailable();
+}
+
 describe("/requester/jobs/:jobId loader：角色门禁", () => {
   it("未登录：302 到 /login，Location 带回跳地址", async () => {
     const { requesterJobDetail } = await loadRoutes();
@@ -3543,6 +3560,33 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
+  it("#1452：dev 走 Stripe 网关（PAYMENT_GATEWAY 置空、sk_test_ 假值）时加价：400 priceIncreaseUnavailable，不调 charge、价格不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    try {
+      workerRouteState.paymentAvailable = await realPaymentAvailableWithStripeGateway();
+      expect(workerRouteState.paymentAvailable).toBe(false);
+      const charge = vi.spyOn(workerRouteState.gateway!, "charge");
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
+          Cookie: cookie,
+        }),
+      )) as {
+        data: { fieldErrors: { price: string } };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.price).toBe("priceIncreaseUnavailable");
+      expect(charge).not.toHaveBeenCalled();
+      expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("新价等于原价：400 priceUnchanged，不动数据", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
@@ -4516,6 +4560,31 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
     expect(workerRouteState.gateway!.charges).toEqual([]);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("#1452：dev 走 Stripe 网关（PAYMENT_GATEWAY 置空、sk_test_ 假值）时批准：503，不调 charge", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    try {
+      workerRouteState.paymentAvailable = await realPaymentAvailableWithStripeGateway();
+      expect(workerRouteState.paymentAvailable).toBe(false);
+      const charge = vi.spyOn(workerRouteState.gateway!, "charge");
+
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, { intent: "approveVariation" }, {
+            Cookie: cookie,
+          }),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(503);
+      expect(charge).not.toHaveBeenCalled();
+      expect(await latestVariationStatus(assignment.id)).toBe("pending");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("网关不可用时拒绝：仍成功（拒绝不扣款、不查网关）", async () => {

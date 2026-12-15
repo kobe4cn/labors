@@ -167,8 +167,13 @@ npm run scheduler:health
 发布 Job 收款（创建 PaymentIntent）走 Stripe（ADR 0010）。生产环境
 三个变量都必须配、且必须用 live 密钥；任何一项不满足时收款开关关闭，
 Requester 发布 Job 得到 503（页面上是「在线支付尚未开放」），Job 不会
-创建。开发环境不配走 Fake 网关（发布即确认、不扣款），不受这些检查
-影响，`.env.example` 里的变量全空也能跑。
+创建。#1452 起开发和生产走同一个 Stripe 适配器：三个变量开发和生产都
+必须配，缺任何一个 Web 服务（和 `npm run dev`）拒绝启动，报错点名缺的
+变量。开发用 Stripe 测试密钥（`sk_test_` / `pk_test_`，视同已放行，不用
+设 `STRIPE_ALLOW_TEST_KEYS`；`sk_live_`、`rk_live_`、`pk_live_` 拒绝
+启动），发布后要靠 `stripe listen` 转发回调才会确认付款。只有 Vitest
+经 `PAYMENT_GATEWAY=fake` 用 Fake 网关。Job 详情页加价、批准 Variation
+在开发和生产都暂不可用（Stripe 适配器不支持补扣）。
 
 - **必配变量**（`.env.example` 有注释模板，值去首尾空白后判空）：
   - `STRIPE_SECRET_KEY`：必须 `sk_live_` 前缀。
@@ -185,7 +190,9 @@ Requester 发布 Job 得到 503（页面上是「在线支付尚未开放」）�
 - **可选的请求地址 `STRIPE_API_BASE`**（#1451）：把服务端 Stripe SDK 的
   请求发到指定地址。必须是 `https://主机[:端口]`，或本机的
   `http://127.0.0.1[:端口]` / `http://localhost[:端口]`（给测试替身用），
-  不带路径、查询、片段和用户名。不配或留空用 Stripe 官方地址，生产正常
+  不带路径、查询、片段和用户名。本机替身优先写 `http://127.0.0.1:端口`：
+  Node 17 起 `localhost` 可能先解析成 IPv6 的 `::1`，替身只监听
+  127.0.0.1 时会连不上。不配或留空用 Stripe 官方地址，生产正常
   运行不要配；开发和生产配了不合规的值都拒绝启动，报错只写变量名
   `STRIPE_API_BASE`、不带值。判定在 `app/config/api-base-url.ts`
   （`parseApiBaseUrl`），不经过收款开关、不发告警。

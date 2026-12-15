@@ -19,6 +19,7 @@ import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import {
   getServerPaymentGateway,
+  isPaymentCollectionAvailable,
   readStripePublishableKey,
 } from "../core/marketplace.server";
 import { readAppOrigin } from "../http.server";
@@ -59,9 +60,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (payment.status !== "pending" || payment.paymentIntentId === undefined) {
     throw redirect(`/requester/jobs/${job.id}`);
   }
-  // 先查公钥再调网关：生产没配 STRIPE_SECRET_KEY 时网关是不可用桩，
-  // getPaymentIntent 一调就抛，页面会 500（#1012 Watch out）。
-  const publishableKey = readStripePublishableKey();
+  // 先判收款开关、再查公钥，最后才调网关（#1452）：收款不可用（如 e2e
+  // 配了假的测试 key 但没放行）时直接按不可付款返回——拿假 key 调
+  // getPaymentIntent 会去请求 api.stripe.com（CI 不连外网，#441）。
+  const publishableKey = isPaymentCollectionAvailable()
+    ? readStripePublishableKey()
+    : undefined;
   if (publishableKey === undefined) {
     return {
       lang,
