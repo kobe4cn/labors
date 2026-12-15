@@ -20,7 +20,10 @@ import type {
  * - 未带 customer 的收款意图初始状态 requires_payment_method，
  *   clientSecret 以 intent id 开头（Stripe 是 `<id>_secret_...`）；
  * - refund 按给定金额部分退款，同一 idempotencyKey 重放返回同一
- *   reference、不产生第二笔退款。
+ *   reference、不产生第二笔退款；
+ * - refund 带 ledgerEntryId 时，网关上这笔退款的 metadata 读回等于它；
+ *   传 null 时读回没有这个键（#1474：幂等键有时效，过期后的重放靠它
+ *   对账、查出重复退款）。
  *
  * Organization 绑定付款方式的约定（#1122，ADR 0010）：
  * - createCustomer 建 Customer，createSetupIntent 拿 clientSecret，
@@ -62,6 +65,12 @@ export interface PaymentGatewayHandle {
    * 总是要求验证的测试卡。
    */
   savedPaymentMethodRequiringAuthentication(): Promise<SavedPaymentMethod>;
+  /**
+   * 按退款 reference 读回网关侧这笔退款的 metadata.ledgerEntryId（#1474）；
+   * 网关上没有这个键时返回 undefined。Fake 从退款记录里取，Stripe 用
+   * SDK retrieve。
+   */
+  refundLedgerEntryId(reference: string): Promise<string | undefined>;
 }
 
 export function paymentGatewayContract(
@@ -72,6 +81,7 @@ export function paymentGatewayContract(
     let gateway: PaymentGateway;
     let succeed: (id: string) => Promise<void>;
     let completeSetupIntent: (id: string) => Promise<void>;
+    let refundLedgerEntryId: (reference: string) => Promise<string | undefined>;
     let handle: PaymentGatewayHandle;
 
     beforeEach(async () => {
@@ -79,6 +89,7 @@ export function paymentGatewayContract(
       gateway = handle.gateway;
       succeed = handle.succeed;
       completeSetupIntent = handle.completeSetupIntent;
+      refundLedgerEntryId = handle.refundLedgerEntryId;
     });
 
     it("createPaymentIntent 返回入参的 jobId 与金额，初始 requires_payment_method，clientSecret 以 id 开头；getPaymentIntent 读回同一条", async () => {
@@ -168,16 +179,19 @@ export function paymentGatewayContract(
       await succeed(intent.id);
 
       const key = `refund-${crypto.randomUUID()}`;
+      const ledgerEntryId = `entry-${crypto.randomUUID()}`;
       const first = await gateway.refund({
         paymentIntentId: intent.id,
         amount: 2_000,
         idempotencyKey: key,
+        ledgerEntryId,
       });
       // 重放：幂等键去重，返回同一 reference 而不是再退一笔
       const replay = await gateway.refund({
         paymentIntentId: intent.id,
         amount: 2_000,
         idempotencyKey: key,
+        ledgerEntryId,
       });
       expect(replay.reference).toBe(first.reference);
 
@@ -187,8 +201,49 @@ export function paymentGatewayContract(
         paymentIntentId: intent.id,
         amount: 1_500,
         idempotencyKey: `refund-${crypto.randomUUID()}`,
+        ledgerEntryId: `entry-${crypto.randomUUID()}`,
       });
       expect(other.reference).not.toBe(first.reference);
+    });
+
+    // #1474：网关退款的 metadata 带账本分录 id，用来和 Stripe 对账——
+    // 幂等键只存 24 小时，过期后的重放会真的再退一次，到时候靠它查出
+    // 重复退款。没有分录的退款路径传 null，网关侧不写这个键。
+    it("refund 带 ledgerEntryId：网关上这笔退款的 metadata 读回等于它", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      await succeed(intent.id);
+      const ledgerEntryId = `entry-${crypto.randomUUID()}`;
+
+      const { reference } = await gateway.refund({
+        paymentIntentId: intent.id,
+        amount: 2_000,
+        idempotencyKey: `refund-${crypto.randomUUID()}`,
+        ledgerEntryId,
+      });
+
+      expect(await refundLedgerEntryId(reference)).toBe(ledgerEntryId);
+    });
+
+    it("refund 的 ledgerEntryId 为 null：网关上这笔退款没有这个 metadata 键", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      await succeed(intent.id);
+
+      const { reference } = await gateway.refund({
+        paymentIntentId: intent.id,
+        amount: 2_000,
+        idempotencyKey: `refund-${crypto.randomUUID()}`,
+        ledgerEntryId: null,
+      });
+
+      expect(await refundLedgerEntryId(reference)).toBeUndefined();
     });
 
     // #1122：Organization 绑定付款方式（ADR 0010）。建 Customer → 建

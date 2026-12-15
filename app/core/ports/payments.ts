@@ -1,7 +1,7 @@
 // 支付网关端口（#466 从 ports.ts 拆出；#515 扩展收款三方法；#1033 加
 // 按 Job 找已扣款意图的兜底查询；#1122 加 Organization 绑定付款方式的
 // SetupIntent 操作与离线扣款结果，ADR 0010；#1317 加 SetupIntent 不存在
-// 的错误类型；#1341 加「已全额退款」的错误类型）。
+// 的错误类型；#1341 加「已全额退款」的错误类型；#1474 退款带账本分录 id）。
 
 import type { Cents } from "../money";
 
@@ -25,6 +25,14 @@ export interface RefundInput {
   paymentIntentId: string;
   amount: Cents;
   idempotencyKey: string;
+  /**
+   * 这笔退款对应的账本分录 id，网关侧记在退款的 metadata 里，用来对账
+   * （#1474）：幂等键有时效（Stripe 24 小时），过期后的重放网关不再认
+   * 键、会真的再退一次，到时候靠它查出重复退款。没有分录的退款路径
+   * （失败后到账的全额退款，钱从没入账）传 null，网关侧不写 metadata，
+   * 对账靠幂等键。必填而不是可选：漏传要由 typecheck 报错。
+   */
+  ledgerEntryId: string | null;
 }
 
 /**
@@ -122,6 +130,11 @@ export interface PaymentGateway {
    * 「这笔已全额退款」拒绝时抛 RefundAlreadyCompletedError（#1341：
    * 幂等键有时效，Stripe 24 小时，过期后的重放网关不再认键）；网络、
    * 鉴权这些网关自己的故障照旧原样抛，不归成「已退款」。
+   *
+   * ledgerEntryId 非 null 时网关侧把分录 id 写进退款的 metadata，对账用
+   * （#1474：幂等键过期后靠它查出重复退款）；传 null 时不写 metadata。
+   * 它也是退款参数的一部分：同一幂等键换了它，按「参数不同」抛错，不能
+   * 当成重放返回旧的 reference。
    */
   refund(input: RefundInput): Promise<{ reference: string }>;
 

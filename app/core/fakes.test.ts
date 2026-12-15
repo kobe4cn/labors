@@ -56,6 +56,10 @@ paymentGatewayContract("FakePaymentGateway", async () => {
       gateway.requireActionNextOffSessionPayment();
       return saved;
     },
+    // #1474：Fake 的退款记录就是网关侧的 metadata
+    refundLedgerEntryId: async (reference) =>
+      gateway.refunds.find((refund) => refund.reference === reference)
+        ?.ledgerEntryId ?? undefined,
   };
 });
 
@@ -157,6 +161,7 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
         paymentIntentId: intent.id,
         amount: 500,
         idempotencyKey: "refund-1",
+        ledgerEntryId: "entry-1",
       }),
     ).rejects.toThrow(/succeeded/);
     expect(gateway.refunds).toEqual([]);
@@ -173,12 +178,14 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
       paymentIntentId: intent.id,
       amount: 600,
       idempotencyKey: "refund-1",
+      ledgerEntryId: "entry-1",
     });
     await expect(
       gateway.refund({
         paymentIntentId: intent.id,
         amount: 600,
         idempotencyKey: "refund-2",
+        ledgerEntryId: "entry-2",
       }),
     ).rejects.toThrow(/exceeds paid amount/);
 
@@ -187,13 +194,70 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
       paymentIntentId: intent.id,
       amount: 600,
       idempotencyKey: "refund-1",
+      ledgerEntryId: "entry-1",
     });
     expect(gateway.refunds).toEqual([
       {
         paymentIntentId: intent.id,
         amount: 600,
         idempotencyKey: "refund-1",
+        ledgerEntryId: "entry-1",
         reference: expect.any(String),
+      },
+    ]);
+  });
+
+  // #1474：ledgerEntryId 是退款参数的一部分。同一个幂等键换了它也按
+  // 「参数不同」抛错，不能静默返回旧退款的 reference——否则调用方会把
+  // 「另一条分录的退款」当成已经发出去。
+  it("refund 同一幂等键、ledgerEntryId 不同：按参数不同抛错，不新增记录", async () => {
+    const gateway = new FakePaymentGateway();
+    const intent = await gateway.createPaymentIntent({
+      jobId: "job-1",
+      amount: 1_000,
+    });
+    await gateway.succeed(intent.id);
+    const first = await gateway.refund({
+      paymentIntentId: intent.id,
+      amount: 600,
+      idempotencyKey: "refund-1",
+      ledgerEntryId: "entry-1",
+    });
+
+    // 对照：键、金额、分录都相同的重放照旧返回同一 reference（同参重放
+    // 的行为不变）。下面抛错的调用与它只差 ledgerEntryId 一处
+    await expect(
+      gateway.refund({
+        paymentIntentId: intent.id,
+        amount: 600,
+        idempotencyKey: "refund-1",
+        ledgerEntryId: "entry-1",
+      }),
+    ).resolves.toEqual({ reference: first.reference });
+    await expect(
+      gateway.refund({
+        paymentIntentId: intent.id,
+        amount: 600,
+        idempotencyKey: "refund-1",
+        ledgerEntryId: "entry-2",
+      }),
+    ).rejects.toThrow(/already used for a different refund/);
+    // null 与有值也算不同：没有分录的路径不能借用有分录的键
+    await expect(
+      gateway.refund({
+        paymentIntentId: intent.id,
+        amount: 600,
+        idempotencyKey: "refund-1",
+        ledgerEntryId: null,
+      }),
+    ).rejects.toThrow(/already used for a different refund/);
+    expect(gateway.refunds).toEqual([
+      {
+        paymentIntentId: intent.id,
+        amount: 600,
+        idempotencyKey: "refund-1",
+        ledgerEntryId: "entry-1",
+        reference: first.reference,
       },
     ]);
   });

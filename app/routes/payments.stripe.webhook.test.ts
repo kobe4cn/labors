@@ -993,6 +993,8 @@ describe("POST /payments/stripe/webhook：失败后到账（gateway_error）自�
         paymentIntentId: FAILED_THEN_PAID_INTENT,
         amount: 10_500,
         idempotencyKey: `pf-refund:${jobId}`,
+        // 没有分录的退款路径：ledgerEntryId 为 null（#1474）
+        ledgerEntryId: null,
         reference: "refund-1",
       },
     ]);
@@ -1101,6 +1103,8 @@ describe("POST /payments/stripe/webhook：失败后到账（gateway_error）自�
         paymentIntentId: FAILED_THEN_PAID_INTENT,
         amount: 10_500,
         idempotencyKey: `pf-refund:${jobId}`,
+        // 没有分录的退款路径：ledgerEntryId 为 null（#1474）
+        ledgerEntryId: null,
         reference: "refund-1",
       },
     ]);

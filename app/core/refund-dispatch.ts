@@ -11,7 +11,9 @@ import type { JobPayment, PaymentGateway, Repository } from "./ports";
  *
  * 幂等：新表 gateway_refunds 记录已发出的退款，幂等键是分录 id——同一
  * 条分录最多发一次。落记录在网关退款成功之后：落记录失败时下一轮用同
- * 一个幂等键重放，网关不会重复退款。
+ * 一个幂等键重放，网关不会重复退款。幂等键有时效（Stripe 24 小时），
+ * 过期后的重放会真的再退一次：网关退款的 metadata 带同一个分录 id
+ * （#1474），对账时靠它查出重复退款。
  *
  * 注入 createMarketplace 的 dueRules，在 advanceToNow 的
  * exclusive("advance") 锁里执行（结构同 jobExpiryRule）：规则内部不能
@@ -60,6 +62,9 @@ export function refundDispatchRule(deps: {
           paymentIntentId,
           amount: entry.amount,
           idempotencyKey: entry.id,
+          // 分录 id 写进网关退款的 metadata，对账用（#1474）：幂等键只存
+          // 24 小时，过期后的重放会真的再退一次，靠它查出重复退款
+          ledgerEntryId: entry.id,
         });
         // 退款成功后才落记录（顺序见类注释的幂等说明）
         await deps.repo.recordGatewayRefund({
