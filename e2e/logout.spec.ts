@@ -172,10 +172,11 @@ test("Operator 在页头点「Sign out」：整页回到首页、会话作废；
   // 窄屏 + 很长的名字（页头显示的名字目前都取自字典、都很短，这里直接把文字
   // 换成长串来模拟）：被省略的是名字，权限标签和退出按钮仍完整在屏幕内。
   await page.setViewportSize({ width: 390, height: 844 });
-  const name = page
-    .locator("header")
-    .getByText("Unknown user", { exact: true });
+  // 名字是页头里唯一带截断样式的文字。按文字定位的话，换完文字定位就失效了，
+  // 所以先确认它是名字，之后按结构定位。
+  const name = page.locator("header span.truncate");
   await expect(name).toHaveCount(1);
+  await expect(name).toHaveText("Unknown user");
   await name.evaluate((element) => {
     element.textContent =
       "A very very very very very very very long operator name";
