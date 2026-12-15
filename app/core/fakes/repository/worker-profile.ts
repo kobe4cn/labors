@@ -9,6 +9,7 @@ import type {
   WorkerCredential,
   WorkerProfile,
   WorkerProfileRepository,
+  WorkerTierInput,
 } from "../../ports/worker-profile";
 import {
   decryptBankAccountNumber,
@@ -96,6 +97,22 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
   async listWorkerProfiles(): Promise<WorkerProfile[]> {
     // 插入顺序返回（顺序契约上不做保证，调用方别依赖）。
     return [...this.workerProfiles.values()].map(copyWorkerProfile);
+  }
+
+  async listWorkerTierInputs(): Promise<WorkerTierInput[]> {
+    // 有资料的人各一条（插入顺序，顺序不做保证）；统计来自上层
+    // InMemoryAssignmentStore 的 tierStatsFor，口径同 workerTierStats。
+    // Credential 直接从本类的状态里筛副本、不经 listWorkerCredentials
+    // （理由同 tierStatsFor 的头注释）。
+    return this.tierStatsFor([...this.workerProfiles.keys()]).map(
+      ({ userId, stats }) => ({
+        userId,
+        stats,
+        credentials: this.workerCredentials
+          .filter((c) => c.workerId === userId)
+          .map(copyWorkerCredential),
+      }),
+    );
   }
 
   /** Worker 收款银行账户（#1305）：键是 userId，每个 Worker 至多一条。 */

@@ -1025,6 +1025,121 @@ describePg("getJobPayments SQL 次数（PG 专属）", () => {
   });
 });
 
+// listWorkerTierInputs 的 SQL 次数（#1611）：契约只看结果，这里 spy 连接池
+// 证明「一次调用固定四条 SQL、不随 Worker 数增长」——发布与加价重开时判
+// 「有没有 Priority 候选」按它保证查库次数固定、不是 N+1。
+describePg("listWorkerTierInputs SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /**
+   * 一个有资料、带一条 Credential 的 Worker。withHistory 时另有一张
+   * accepted 的单和一条 Requester 给的 5 分（写法照上面 clearAssignmentLocations
+   * 的用例），让按 workerId / rateeId 分组的两条 SQL 都查得到行。返回 userId。
+   */
+  async function workerWithProfile(
+    phone: string,
+    n: number,
+    withHistory: boolean,
+  ): Promise<string> {
+    const user = await repo.createUser({ phone, role: "worker" });
+    await repo.saveWorkerProfile({
+      userId: user.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["moving"],
+      equipment: [],
+    });
+    await repo.createWorkerCredential({
+      id: `wc-1611-sql-${n}`,
+      workerId: user.id,
+      typeId: "electrician",
+      licenceNumber: `EW-1611-sql-${n}`,
+      photoRef: `photo/wc-1611-sql-${n}`,
+      status: "pending",
+      submittedAt: new Date("2026-03-01T09:00:00.000Z"),
+    });
+    if (withHistory) {
+      const job = await repo.saveJob(openJob(`Tier 输入次数 ${n}`));
+      const claimed = await repo.claimJob(job.id, user.id, GRAB_AT);
+      if (claimed === undefined) {
+        throw new Error("前置 claimJob 意外返回 undefined");
+      }
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(accepted, {
+          status: "grabbed",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+          disputed: false,
+        }),
+      ).toEqual(accepted);
+      await repo.saveRating({
+        assignmentId: accepted.id,
+        raterSide: "requester",
+        raterId: "requester-1",
+        rateeId: user.id,
+        score: 5,
+        createdAt: new Date("2026-01-05T12:20:00.000Z"),
+      });
+    }
+    return user.id;
+  }
+
+  it("一个 Worker 与三个 Worker 一次调用都是四条 SQL；数据照常读到", async () => {
+    const alone = await workerWithProfile("+64211234581", 1, false);
+    const query = vi.spyOn(pool, "query");
+    try {
+      const one = await repo.listWorkerTierInputs();
+      expect(one.map((input) => input.userId)).toEqual([alone]);
+      expect(query).toHaveBeenCalledTimes(4);
+
+      // 再加两个人：分组查询有行了，SQL 条数不变（造数据的查询不计）。
+      const rated = await workerWithProfile("+64211234582", 2, true);
+      const third = await workerWithProfile("+64211234583", 3, false);
+      query.mockClear();
+      const three = await repo.listWorkerTierInputs();
+      expect(query).toHaveBeenCalledTimes(4);
+
+      // 顺序按 userId（UUID）不做保证，按集合比。
+      expect(three.map((input) => input.userId).sort()).toEqual(
+        [alone, rated, third].sort(),
+      );
+      const byUser = new Map(three.map((input) => [input.userId, input]));
+      expect(byUser.get(rated)).toMatchObject({
+        stats: { completedJobs: 1, averageRating: 5, ratingCount: 1 },
+        credentials: [{ id: "wc-1611-sql-2" }],
+      });
+      expect(byUser.get(third)).toMatchObject({
+        stats: { completedJobs: 0, averageRating: null, ratingCount: 0 },
+        credentials: [{ id: "wc-1611-sql-3" }],
+      });
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // listOrganizationsForUser 的 SQL 形状（#1162）：契约只看结果，这里 spy
 // 连接池证明「userId 形状不对在查库前就返回空数组、合法调用只发一条
 // SQL」——「我的工单」loader 按它保证不是 N+1，含 NUL 的串也不会冒成

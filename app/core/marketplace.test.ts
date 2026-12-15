@@ -1118,6 +1118,32 @@ async function grantCertifiedCredential(
   });
 }
 
+/**
+ * #1611：判「有没有 Priority 候选」不逐人查 Tier 输入。spy 装在 run
+ * 之前（发布、加价重开都在 run 里发生），断言逐人的两个读取 0 次、
+ * 批量读取恰好 1 次。判定查到一个候选就停，所以用例要让不算候选的
+ * 人排在候选前面，否则逐人查也会只查一次就返回。
+ */
+async function expectTierInputsReadInBatch(
+  repo: InMemoryRepository,
+  run: () => Promise<void>,
+): Promise<void> {
+  const perWorker = [
+    vi.spyOn(repo, "workerTierStats"),
+    vi.spyOn(repo, "listWorkerCredentials"),
+  ];
+  const batch = vi.spyOn(repo, "listWorkerTierInputs");
+  try {
+    await run();
+    for (const read of perWorker) {
+      expect(read).not.toHaveBeenCalled();
+    }
+    expect(batch).toHaveBeenCalledTimes(1);
+  } finally {
+    for (const read of [...perWorker, batch]) read.mockRestore();
+  }
+}
+
 // 期望值统一按 computeOpenPhases（#736）算：发布时刻 NOW、Time Window
 // 开始 12-09 08:00——24 小时 lead，40 分钟的阶段不触发压缩。
 function expectedPhase(
@@ -1406,6 +1432,31 @@ describe("publishJob 开放阶段（#741）", () => {
       expect(await repo.getJobOpenPhase(job.id)).toEqual(
         expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
       );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1611：查库次数不能随 Worker 数线性增长。四个可见、未标 block 的
+  // Worker 里前三个没有 Credential（判到 skilled，不算候选），判定要
+  // 扫到最后一个（certified）才命中。
+  it("多个 Worker 时判 Priority 候选不逐人查 Tier（#1611）：workerTierStats 与 listWorkerCredentials 都是 0 次，listWorkerTierInputs 1 次", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      for (const userId of ["w-skilled-1", "w-skilled-2", "w-skilled-3"]) {
+        await repo.saveWorkerProfile(candidateProfile({ userId }));
+      }
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-cert" }));
+      await grantCertifiedCredential(repo, "w-cert", "wc-1611-a");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      await expectTierInputsReadInBatch(repo, async () => {
+        const job = await marketplace.publishJob(candidateJobInput());
+        // 结果不变：certified 算候选，开 Priority Window。
+        expect(await repo.getJobOpenPhase(job.id)).toEqual(
+          expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+        );
+      });
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
@@ -5224,6 +5275,33 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       // 改价本身照旧成功（Job 仍 open、价格已更新）。
       expect((await marketplace.getJob(job.id))?.status).toBe("open");
       expect((await marketplace.getJob(job.id))?.price).toBe(20_000);
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1611：重开与发布共用同一处候选判定，查库次数同样不能随 Worker 数
+  // 增长。发布之后再装 spy，只数加价重开这一段。
+  it("加价重开时判 Priority 候选同样不逐人查 Tier（#1611）：多个 Worker 时 workerTierStats 与 listWorkerCredentials 都是 0 次，listWorkerTierInputs 1 次", async () => {
+    const { repo, marketplace, clock } = await setup();
+    try {
+      for (const userId of ["w-skilled-1", "w-skilled-2", "w-skilled-3"]) {
+        await repo.saveWorkerProfile(candidateProfile({ userId }));
+      }
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-cert" }));
+      await grantCertifiedCredential(repo, "w-cert", "wc-1611-b");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+      clock.advance(60_000);
+      await expectTierInputsReadInBatch(repo, async () => {
+        await marketplace.changeJobPrice("r1", job.id, 20_000);
+        // 结果不变：certified 算候选，以改价时刻（NOW + 1 分钟）重开 Priority Window。
+        expect(await repo.getJobOpenPhase(job.id)).toEqual({
+          favoriteUntil: new Date(NOW.getTime() + 60_000),
+          priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
+        });
+      });
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }

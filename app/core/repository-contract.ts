@@ -41,6 +41,7 @@ import type {
   Job,
   JobStatus,
   NewJob,
+  NewRating,
   OtpChallenge,
   RatingSide,
   Rejection,
@@ -4207,6 +4208,206 @@ export function repositoryContract(
         });
       },
     );
+
+    // #1611：发布 / 加价重开时判「有没有 Priority 候选」要拿到全部 Worker
+    // 的 Tier 输入。逐人调 workerTierStats + listWorkerCredentials 的查库
+    // 次数随 Worker 数增长，这里一次取全；口径必须与逐人调用完全一致。
+    describe("listWorkerTierInputs", () => {
+      const ZERO_STATS = {
+        completedJobs: 0,
+        averageRating: null,
+        ratingCount: 0,
+      };
+      const SUBMITTED_AT = new Date("2026-03-01T09:00:00.000Z");
+
+      /** 一个有资料的 Worker；返回仓库分配的用户 id。 */
+      async function workerWithProfile(phone: string): Promise<string> {
+        const worker = await repo.createUser({ phone, role: "worker" });
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: [],
+        });
+        return worker.id;
+      }
+
+      /**
+       * workerId 抢下第 n 张 Job 并推进到 accepted（acceptedAssignment
+       * 写死了 worker-1）；requesterId 省略时用 newJob 自带的。
+       */
+      async function acceptJob(
+        workerId: string,
+        n: number,
+        requesterId?: string,
+      ): Promise<Assignment> {
+        const job = await repo.saveJob(
+          requesterId === undefined ? newJob(n) : { ...newJob(n), requesterId },
+        );
+        const claimed = await claimOrFail(repo, job.id, workerId);
+        const accepted: Assignment = {
+          ...claimed,
+          status: "accepted",
+          acceptedAt: new Date("2026-01-05T12:00:00.000Z"),
+        };
+        expect(
+          await repo.transitionAssignment(
+            accepted,
+            preWithoutVariations("grabbed", 0),
+          ),
+        ).toEqual(accepted);
+        return accepted;
+      }
+
+      it("没有任何 Worker 资料时返回空数组", async () => {
+        await expect(repo.listWorkerTierInputs()).resolves.toEqual([]);
+      });
+
+      it("有 accepted Assignment 和评分的人、只有资料没有统计的人、有 Credential 的人：每个人都是 { userId, stats, credentials }，与逐人 workerTierStats / listWorkerCredentials 相同；没有资料的人不在返回里", async () => {
+        const rated = await workerWithProfile("+64211234571");
+        const onlyProfile = await workerWithProfile("+64211234572");
+        const withCredentials = await workerWithProfile("+64211234573");
+        const noProfile = (
+          await repo.createUser({ phone: "+64211234574", role: "worker" })
+        ).id;
+
+        // rated：两张 accepted 的 Assignment、Requester 给的 4 分和 5 分
+        //（完成 2 单、平均 4.5、2 条评分）。另有一张仍 grabbed 的单
+        //（不算完成单数）；rated 同时作为 Requester 发单、被 Worker 评的
+        // 1 分（raterSide = worker）不进 Tier 统计（#977）。
+        const first = await acceptJob(rated, 71);
+        const second = await acceptJob(rated, 72);
+        const stillGrabbed = await repo.saveJob(newJob(73));
+        await claimOrFail(repo, stillGrabbed.id, rated);
+        const ratedAsRequester = await acceptJob(noProfile, 74, rated);
+
+        // noProfile：有 2 张 accepted、1 条评分、1 条 Credential，但没有
+        // Worker 资料，不在返回里。
+        const unprofiledFirst = await acceptJob(noProfile, 75);
+        await acceptJob(noProfile, 76);
+        const ratings: Array<Omit<NewRating, "createdAt">> = [
+          {
+            assignmentId: first.id,
+            raterSide: "requester",
+            raterId: "requester-71",
+            rateeId: rated,
+            score: 4,
+          },
+          {
+            assignmentId: second.id,
+            raterSide: "requester",
+            raterId: "requester-72",
+            rateeId: rated,
+            score: 5,
+          },
+          {
+            assignmentId: ratedAsRequester.id,
+            raterSide: "worker",
+            raterId: noProfile,
+            rateeId: rated,
+            score: 1,
+          },
+          {
+            assignmentId: unprofiledFirst.id,
+            raterSide: "requester",
+            raterId: "requester-75",
+            rateeId: noProfile,
+            score: 5,
+          },
+        ];
+        for (const rating of ratings) {
+          await repo.saveRating({ ...rating, createdAt: PUBLISHED_AT });
+        }
+
+        const electrician = await repo.createWorkerCredential({
+          id: "wc-1611-1",
+          workerId: withCredentials,
+          typeId: "electrician",
+          licenceNumber: "EW-1611-1",
+          photoRef: "photo/wc-1611-1",
+          status: "pending",
+          submittedAt: SUBMITTED_AT,
+        });
+        const plumber = await repo.createWorkerCredential({
+          id: "wc-1611-2",
+          workerId: withCredentials,
+          typeId: "plumber",
+          licenceNumber: "PB-1611-2",
+          photoRef: "photo/wc-1611-2",
+          status: "pending",
+          submittedAt: new Date(SUBMITTED_AT.getTime() + 60_000),
+        });
+        // 审核第一条：PG 里这次 UPDATE 把新行版本写到后面，批量读取不按
+        // seq 排的话这个人的 Credential 会颠倒成 [plumber, electrician]。
+        expect(
+          await repo.reviewCredential(electrician.id, {
+            status: "verified",
+            expiresAt: new Date("2027-03-01T09:00:00.000Z"),
+            reviewedBy: "operator-1",
+            reviewedAt: SUBMITTED_AT,
+          }),
+        ).toMatchObject({ ok: true });
+        await repo.createWorkerCredential({
+          id: "wc-1611-3",
+          workerId: noProfile,
+          typeId: "electrician",
+          licenceNumber: "EW-1611-3",
+          photoRef: "photo/wc-1611-3",
+          status: "pending",
+          submittedAt: SUBMITTED_AT,
+        });
+
+        const inputs = await repo.listWorkerTierInputs();
+        // 返回的恰好是有资料的三个人（顺序不做保证）；noProfile 的
+        // Assignment、评分、Credential 都不带。
+        expect(inputs.map((input) => input.userId).sort()).toEqual(
+          [onlyProfile, rated, withCredentials].sort(),
+        );
+        expect(
+          inputs.flatMap((input) => input.credentials.map((c) => c.id)),
+        ).toEqual(["wc-1611-1", "wc-1611-2"]);
+
+        const byUser = new Map(inputs.map((input) => [input.userId, input]));
+        // 每个人都与逐人调用逐字段相同（含 Credential 的顺序）。
+        for (const userId of [rated, onlyProfile, withCredentials]) {
+          expect(byUser.get(userId)).toEqual({
+            userId,
+            stats: await repo.workerTierStats(userId),
+            credentials: await repo.listWorkerCredentials(userId),
+          });
+        }
+        // 数值锚定——逐人与批量一起错时上面的相等断言不会红。
+        expect(byUser.get(rated)?.stats).toEqual({
+          completedJobs: 2,
+          averageRating: 4.5,
+          ratingCount: 2,
+        });
+        expect(byUser.get(onlyProfile)).toEqual({
+          userId: onlyProfile,
+          stats: ZERO_STATS,
+          credentials: [],
+        });
+        expect(byUser.get(withCredentials)?.stats).toEqual(ZERO_STATS);
+        // 顺序同 listWorkerCredentials（按插入顺序），审核过的排在原位。
+        expect(
+          byUser
+            .get(withCredentials)
+            ?.credentials.map((c) => [c.id, c.status]),
+        ).toEqual([
+          ["wc-1611-1", "verified"],
+          ["wc-1611-2", "pending"],
+        ]);
+
+        // 读回的是副本：改它不影响已存数据（同 listWorkerCredentials）。
+        for (const input of inputs) input.credentials.length = 0;
+        const again = await repo.listWorkerTierInputs();
+        expect(
+          again.flatMap((input) => input.credentials.map((c) => c.id)),
+        ).toEqual(["wc-1611-1", "wc-1611-2"]);
+      });
+    });
 
     it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {
       const withJob = await repo.appendLedgerEntry({
