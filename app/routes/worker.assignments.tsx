@@ -10,13 +10,22 @@
 // recoveryOutstanding 一个数字，见 loader 注释）。
 // #1570：有 open 状态 Warranty Claim 的单在卡片上带「质保待处理」徽章
 //（点进详情页是 #1569 的返修区块）；Claim 只按 Worker 一次查回。
+// #1594：另有「返修」分组——指派给本人、还在进行中（assigned /
+// submitted）的返修单，链到返修单页 /worker/warranty-repairs/:claimId。
+// 被另派的 Worker 在 assignments 表里没有这张 Job 的行，所以这一组单独
+// 组装；没有进行中的返修单时整块不渲染。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.assignments";
 
 import { requireRole } from "../auth/session.server";
 import { getServerWarrantyClaimStore } from "../core/marketplace.server";
+import type { Cents } from "../core/money";
 import type { AssignmentStatus } from "../core/ports";
 import { outstandingRecovery } from "../core/recovery";
+import {
+  ACTIVE_WARRANTY_REPAIR_STATUSES,
+  type WarrantyRepairStatus,
+} from "../core/warranty-claim";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
@@ -28,6 +37,7 @@ import { AlertTriangle } from "../ui/icons";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
+import { TextLabel } from "../ui/text-label";
 import {
   workerAssignmentRows,
   type WorkerAssignmentRow,
@@ -57,18 +67,33 @@ type AssignmentListRow = {
   hasOpenWarrantyClaim?: boolean;
 };
 
+/**
+ * 返修分组（#1594）的行：只下发链到返修单页和卡片显示要用的四个字段。
+ * 返修单页按查看者自己裁剪后才给的地址、Claim 说明这里都不下发。status
+ * 只会是 assigned / submitted（loader 已筛掉其余状态）。
+ */
+type RepairListRow = {
+  claimId: string;
+  title: string;
+  fee: Cents;
+  status: WarrantyRepairStatus;
+};
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
   const lang = await getLang(request, { user });
   const repo = getServerRepository();
-  const [jobs, assignments, ledgerEntries, claims] = await Promise.all([
+  const claimStore = getServerWarrantyClaimStore();
+  const [jobs, assignments, ledgerEntries, claims, repairs] = await Promise.all([
     repo.listJobs(),
     repo.listAssignments(),
     repo.listLedgerEntries(),
     // #1570：本人的 Claim 一次查回再在内存里挑 open 的，不逐行查
     //（查库次数不随单数增长）。
-    getServerWarrantyClaimStore().listByWorker(user.id),
+    claimStore.listByWorker(user.id),
+    // #1594：指派给本人的返修单（每条带 Claim）同样一次查回。
+    claimStore.listRepairsByWorker(user.id),
   ]);
   const rows = workerAssignmentRows(user.id, jobs, assignments);
   // 待处理只认 status === "open"，不用 OPEN_WARRANTY_CLAIM_STATUSES
@@ -113,6 +138,27 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
   const inProgress = await translateRows(rows.inProgress);
   const completed = await translateRows(rows.completed);
+  // 返修分组（#1594）：只留进行中（assigned / submitted）的返修单，store
+  // 已按 seq 倒序（最新派的在前）。标题从上面同一次取回的 jobs 按 jobId
+  // 拿（不在循环里再查 Job）；Job 已不存在的跳过。标题不翻译：返修单页
+  // 显示的也是原标题，两处一致。
+  const jobById = new Map(jobs.map((job) => [job.id, job]));
+  const repairRows: RepairListRow[] = [];
+  for (const { repair } of repairs) {
+    const job = jobById.get(repair.jobId);
+    if (
+      job === undefined ||
+      !ACTIVE_WARRANTY_REPAIR_STATUSES.includes(repair.status)
+    ) {
+      continue;
+    }
+    repairRows.push({
+      claimId: repair.claimId,
+      title: job.title,
+      fee: repair.fee,
+      status: repair.status,
+    });
+  }
   // 放弃成功的提示（#631 6/9）：只认 ?abandoned=1 这一个查询参数值，
   // 别的值（含恶意串）一律视同没有——参数只当开关用，不回显、不落日志。
   const abandoned =
@@ -125,6 +171,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     completed,
     abandoned,
     recoveryOutstanding: outstandingRecovery(ledgerEntries, user.id),
+    repairs: repairRows,
   };
 }
 
@@ -202,8 +249,68 @@ function Section({
   );
 }
 
+/**
+ * 「返修」分组（#1594）：指派给本人、还在进行中的返修单，整张卡链到
+ * 返修单页。不复用 Section——它的链接写死 Assignment 详情，而且空列表时
+ * 显示空状态；这里没有进行中的返修单时整块（含标题）都不渲染（多数
+ * Worker 没有返修单，不该长期占着一组空标题）。
+ */
+function RepairsGroup({ lang, rows }: { lang: Lang; rows: RepairListRow[] }) {
+  if (rows.length === 0) {
+    return null;
+  }
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-lg font-semibold">
+        {t(lang, "worker.warrantyRepair.list.title")}
+      </h2>
+      <ul className="flex flex-col gap-3">
+        {rows.map((row) => (
+          <li key={row.claimId}>
+            {/* 整张卡是一个链接，进返修单页；同一时间一张 Claim 至多一张
+                进行中的返修单，按 claimId 进去读到的就是这一张。 */}
+            <Link
+              to={`/worker/warranty-repairs/${row.claimId}`}
+              className="block"
+            >
+              <Card className="transition-colors hover:border-primary">
+                <div className="flex items-start justify-between gap-3">
+                  <span className="line-clamp-2 min-w-0 font-semibold">
+                    {row.title}
+                  </span>
+                  {/* 返修单状态不在 StatusBadge 的 BadgeStatus 里，照返修单页
+                      用 TextLabel（只标文字）。 */}
+                  <TextLabel
+                    label={t(
+                      lang,
+                      `worker.warrantyRepair.status.${row.status}`,
+                    )}
+                  />
+                </div>
+                {/* 返修费带「Repair fee」字样：它是平台出资、发单方确认后
+                    才付的钱，不是 Job 价格，不与价格合并展示（ADR 0004）。 */}
+                <dl className="mt-2 flex flex-wrap items-baseline gap-x-2 text-sm">
+                  <dt className="text-muted-foreground">
+                    {t(lang, "worker.warrantyRepair.fee")}
+                  </dt>
+                  <dd className="font-semibold">
+                    <Money cents={row.fee} lang={lang} />
+                  </dd>
+                </dl>
+                <span className="mt-2 block text-sm font-medium text-primary">
+                  {t(lang, "worker.warrantyRepair.list.open")}
+                </span>
+              </Card>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export default function WorkerAssignmentsPage() {
-  const { lang, inProgress, completed, abandoned, recoveryOutstanding } =
+  const { lang, inProgress, completed, abandoned, recoveryOutstanding, repairs } =
     useLoaderData<typeof loader>();
 
   return (
@@ -223,6 +330,9 @@ export default function WorkerAssignmentsPage() {
           </p>
         </Alert>
       ) : null}
+      {/* 返修分组放最前（#1594）：这是本页唯一的入口，也是要马上去做的
+          事；没有进行中的返修单时整块不渲染。 */}
+      <RepairsGroup lang={lang} rows={repairs} />
       <Section
         lang={lang}
         title={t(lang, "worker.assignments.inProgress")}

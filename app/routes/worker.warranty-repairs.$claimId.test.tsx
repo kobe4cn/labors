@@ -32,8 +32,10 @@ import { t, type MessageKey } from "../i18n";
 import enWorkerWarrantyRepair from "../i18n/en/worker-warranty-repair";
 import { formatNzd } from "../i18n/money";
 import {
+  REASSIGNED_REPAIR_DESCRIPTION,
   resetWorkerRouteState,
-  seedOpenJob,
+  seedOtherWorker,
+  seedReassignedRepair,
   seedWorkerRouteUsers,
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
@@ -48,7 +50,9 @@ vi.mock("../translate/translator.server", () =>
   workerRouteTranslationModule(),
 );
 
-const DESCRIPTION = "Tap is leaking again after the repair.";
+// 造数夹具 seedReassignedRepair / seedOtherWorker 在 app/test/worker-routes.ts
+//（#1594 的列表页测试共用）；这里只留测试文件自己的断言辅助。
+const DESCRIPTION = REASSIGNED_REPAIR_DESCRIPTION;
 
 beforeEach(() => {
   resetWorkerRouteState();
@@ -63,56 +67,6 @@ function claimStore(): InMemoryWarrantyClaimStore {
   return workerRouteState.warrantyClaimStore!;
 }
 
-/** Claim 发单方打回后，财务 operator-1 另派给 worker-2 的返修单（NZ$50）。
- * Job 的地址是夹具固定的 street / suburb / postcode 三段齐全。 */
-async function seedReassignedRepair(
-  description: { text: string; lang: "en" | "zh-CN" } = {
-    text: DESCRIPTION,
-    lang: "en",
-  },
-) {
-  const repo = workerRouteState.repo!;
-  await seedWorkerRouteUsers(repo);
-  const job = await seedOpenJob(repo, undefined, {
-    content: {
-      title: "Fix kitchen tap",
-      text: "The kitchen tap drips.",
-      lang: "en",
-    },
-  });
-  const claim = await claimStore().insert({
-    assignmentId: "a-1",
-    jobId: job.id,
-    requesterId: "requester-1",
-    workerId: "worker-1",
-    description,
-    status: "refused",
-    raisedAt: new Date("2027-01-09T01:00:00.000Z"),
-    respondedAt: new Date("2027-01-09T02:00:00.000Z"),
-  });
-  await claimStore().assignRepair(
-    claim.id,
-    ["refused"],
-    { status: "reassigned" },
-    {
-      claimId: claim.id,
-      jobId: job.id,
-      workerId: "worker-2",
-      fee: 5000,
-      status: "assigned",
-      assignedBy: "operator-1",
-      assignedAt: new Date("2027-01-09T06:00:00.000Z"),
-    },
-    // 额度上限给足：同一个 Job 上会连派几张返修单（上限算法在 core 测）。
-    { jobId: job.id, limit: 1_000_000 },
-  );
-  return {
-    job,
-    claimId: claim.id,
-    repairId: (await claimStore().getRepairByClaim(claim.id))!.id,
-  };
-}
-
 async function currentRepair(claimId: string) {
   const repair = await claimStore().getRepairByClaim(claimId);
   expect(repair).toBeDefined();
@@ -124,15 +78,6 @@ async function expectStillAssigned(claimId: string) {
   const repair = await currentRepair(claimId);
   expect(repair.status).toBe("assigned");
   expect(repair.submittedAt).toBeUndefined();
-}
-
-/** 与这张返修单无关的第三个 Worker。 */
-async function seedOtherWorker() {
-  await workerRouteState.repo!.createUser({
-    id: "worker-3",
-    phone: "+64210000009",
-    role: "worker",
-  });
 }
 
 async function loadRoute() {
@@ -978,7 +923,7 @@ describe("文案与说明翻译（验收标准 3）", () => {
   it("en 的 Worker 看中文说明：显示译文、机器翻译标记与原文", async () => {
     const { Page, open } = await loadAsAssignee();
     const description = { text: "厨房水龙头一直在滴水。", lang: "zh-CN" as const };
-    const { claimId } = await seedReassignedRepair(description);
+    const { claimId } = await seedReassignedRepair({ description });
 
     const { body } = await open(claimId);
 

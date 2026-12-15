@@ -33,6 +33,25 @@ export function buttonTagsByName(html: string, name: string): string[] {
 
 /** 全部 <form> 的开标签：调用方断言「恰好一个」和它的 method / action
  *  （没有 form 时是空数组）。 */
+/** 代替 Playwright 的 getByRole("heading", { level, name })：返回文字等于
+ *  name 的 <h{level}> 整段标记（开标签到 </h{level}>）。level 限定标题级别
+ *  （页标题 h1、分组小节 h2 不会混）；可访问名的算法与限制同
+ *  linkHrefsByName。 */
+export function headingTagsByName(
+  html: string,
+  level: number,
+  name: string,
+): string[] {
+  const tags: string[] = [];
+  const pattern = new RegExp(`<h${level}\\b[^>]*>([\\s\\S]*?)</h${level}>`, "g");
+  for (const match of html.matchAll(pattern)) {
+    if (match[1]!.replace(/<[^>]+>/g, "").trim() === name) {
+      tags.push(match[0]);
+    }
+  }
+  return tags;
+}
+
 export function formTags(html: string): string[] {
   return html.match(/<form\b[^>]*>/g) ?? [];
 }
