@@ -8849,12 +8849,14 @@ test.describe.serial("主链路", () => {
 
   // #1570（#1486 拆 3/3，照 #1486 的 Scenario 从列表走到接受，票面
   // Browser check 的沉淀）：Requester 发起 Claim 后，worker-1 从导航进
-  //「我的工单」，这一行带「质保待处理」徽章（别的行没有）；点进详情是
+  //「我的工单」，这一行带「质保待处理」徽章（对照行没有）；点进详情是
   // #1569 的返修区块，点「Accept repair」后变「Repair in progress」、
-  // 按钮消失；回到列表徽章消失。另造一张已验收的单，不复用主链路那张
-  //（2b 用例跑完它留着一张 accepted 的 Claim，同一 Assignment 至多一张
-  // 未结束的 Claim，发不了新的）；排在 describe 最后，多出的一条 Payout
-  // 不影响前面收入 / Payout 页的断言。
+  // 按钮消失；回到列表徽章消失。徽章只按卡片断言，不断言「整页只有这
+  // 一个」：整套跑时前面用例（#1542、#1569）会在 worker-1 别的单上留
+  // Claim，全页的徽章数取决于跑到这儿时它们的状态。另造两张已验收的
+  // 单，不复用主链路那张（2b 用例跑完它留着一张 accepted 的 Claim，同一
+  // Assignment 至多一张未结束的 Claim，发不了新的）；排在 describe 最后，
+  // 多出的 Payout 不影响前面收入 / Payout 页的断言。
   test("worker-1 从导航进「我的工单」看到质保待处理徽章，点进详情接受返修，回到列表徽章消失（#1570）", async () => {
     const job = await publishE2eJob(
       "requester-1",
@@ -8863,6 +8865,14 @@ test.describe.serial("主链路", () => {
     const assignment = await grabAndCheckIn("worker-1", job.id);
     await submitEvidence("worker-1", assignment.id);
     await acceptAssignment("requester-1", assignment.id);
+    // 对照：同样已验收、但没有 Claim 的单，列表里不该出徽章。
+    const controlJob = await publishE2eJob(
+      "requester-1",
+      "E2E warranty list control job",
+    );
+    const controlAssignment = await grabAndCheckIn("worker-1", controlJob.id);
+    await submitEvidence("worker-1", controlAssignment.id);
+    await acceptAssignment("requester-1", controlAssignment.id);
 
     // Requester 在 Job 详情的质保区块发起 Claim（写法同 #1569 的用例）。
     const requester = requesterPage!;
@@ -8896,15 +8906,21 @@ test.describe.serial("主链路", () => {
     await myAssignments.click();
     await expect(page).toHaveURL(/\/worker\/assignments$/);
 
-    // 1. 这一行的卡片恰好一张，带「质保待处理」徽章；整页只有这一个
-    //    徽章（worker-1 别的行都没有）。
+    // 1. 这一行的卡片恰好一张，带「质保待处理」徽章（卡内也恰好一个）；
+    //    对照行的卡片恰好一张、没有徽章。
     const card = page.locator(
       `a[href="/worker/assignments/${assignment.id}"]`,
     );
     await expect(card).toHaveCount(1);
     const badge = card.getByTestId("warranty-pending-badge");
     await expect(badge).toHaveText("Warranty Claim pending");
-    await expect(page.getByTestId("warranty-pending-badge")).toHaveCount(1);
+    const controlCard = page.locator(
+      `a[href="/worker/assignments/${controlAssignment.id}"]`,
+    );
+    await expect(controlCard).toHaveCount(1);
+    await expect(
+      controlCard.getByTestId("warranty-pending-badge"),
+    ).toHaveCount(0);
 
     // zh-CN：同一行的徽章是「质保待处理」，英文文案不出现（看完切回
     // en，不把语言偏好漏给后面的用例）。
@@ -8962,6 +8978,5 @@ test.describe.serial("主链路", () => {
     await expect(card).toHaveCount(1);
     await expect(card.getByText("Accepted", { exact: true })).toBeVisible();
     await expect(card.getByTestId("warranty-pending-badge")).toHaveCount(0);
-    await expect(page.getByTestId("warranty-pending-badge")).toHaveCount(0);
   });
 });
