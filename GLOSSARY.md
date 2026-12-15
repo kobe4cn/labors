@@ -110,6 +110,10 @@ _Avoid_: 签到、打卡、Arrival
 Worker 提交完工时附带的现场拍摄照片和说明，带时间和定位水印；施工类为 Before Photo 与 After Photo 的对比，送货类为取货照片与送达照片。照片张数不少于 Category 的最少张数；拍摄时间须在 Grab 到提交之间（前后各容差 10 分钟）。
 _Avoid_: 凭据、Proof、Attachment
 
+**Location Mismatch**:
+Check-in、取货或完工时，Worker 的定位离 Job 地址（送货类的取货照片对比取货地址、完工照片对比送达地址）超过 500 米。只提示、不拦截：Worker 提交前会看到提示，Requester 验收页和 Operator 证据页显示距离和标记。只在 Job 存了精确坐标时判定；没有坐标时只显示按 suburb 估算的距离。没有定位不算 Location Mismatch，单独标「未提供定位」。见 ADR 0017。
+_Avoid_: 定位异常、Geofence、Out of range
+
 **Variation**:
 Worker 在现场发现实际工作超出 Job 描述时，向 Requester 提出的追加金额和内容，需要 Requester 同意并补付；补付的金额按发布时的同一费率另收 Service Fee 的比例部分（不再收固定部分）。同一个 Assignment 已批准和待批准的 Variation 金额累计不能超过 Job 价格；超出的 Variation 不能提出，改动这么大应由 Requester 另发一张 Job。
 _Avoid_: 加价、Change order、Extra

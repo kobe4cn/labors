@@ -340,6 +340,23 @@ async function assignmentStatus(assignmentId: string): Promise<string> {
   return found!.status;
 }
 
+
+/**
+ * #1452：dev 不设 PAYMENT_GATEWAY、配三个 sk_test_ 假值时，真实的
+ * isPaymentGatewayAvailable 给出什么（marketplace.server 在本文件被 mock，
+ * 这里取真实模块只问这一个开关）。用例结束前要 vi.unstubAllEnvs()。
+ */
+async function realPaymentAvailableWithStripeGateway(): Promise<boolean> {
+  vi.stubEnv("PAYMENT_GATEWAY", "");
+  vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+  vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+  const actual = await vi.importActual<typeof import("../core/marketplace.server")>(
+    "../core/marketplace.server",
+  );
+  return actual.isPaymentGatewayAvailable();
+}
+
 describe("/requester/jobs/:jobId loader：角色门禁", () => {
   it("未登录：302 到 /login，Location 带回跳地址", async () => {
     const { requesterJobDetail } = await loadRoutes();
@@ -539,11 +556,11 @@ describe("/requester/jobs/:jobId loader：待付款 / 支付失败的单金额�
   }
 
   it.each([
-    { failed: false, status: "pendingPayment" },
-    { failed: true, status: "paymentFailed" },
+    { failed: false, status: "pendingPayment", canPay: true },
+    { failed: true, status: "paymentFailed", canPay: false },
   ])(
     "$status：下发的状态与两格金额是付款记录的，不给改价 / 取消入口",
-    async ({ failed, status }) => {
+    async ({ failed, status, canPay }) => {
       const { requesterJobDetail, commitLogin } = await loadRoutes();
       const job = await seedUnpaidJob(failed);
       const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -557,6 +574,7 @@ describe("/requester/jobs/:jobId loader：待付款 / 支付失败的单金额�
         publishServiceFeeCents: number;
         canEdit: boolean;
         canCancel: boolean;
+        canPay: boolean;
       };
 
       expect(data).toMatchObject({
@@ -567,8 +585,80 @@ describe("/requester/jobs/:jobId loader：待付款 / 支付失败的单金额�
         canEdit: false,
         canCancel: false,
       });
+      // #1482：去付款入口只给本人待付款的单（支付失败的单付款页不放行）。
+      expect(data.canPay).toBe(canPay);
     },
   );
+});
+
+// #1482：详情页「去付款」入口的判定。canPay 只看两点——Job 是
+// pendingPayment、且是本人的单（onBehalfOf 为空）：付款页对 Organization
+// 名义的单一律 404（ADR 0007），Member 代看时不给按钮；paymentFailed 的单
+// 付款页不放行（302 回详情），同样不给（上一组 it.each 已断言）。
+describe("/requester/jobs/:jobId loader：去付款（#1482）", () => {
+  it("open 的单：canPay false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canPay: boolean };
+
+    expect(data.status).toBe("open");
+    expect(data.canPay).toBe(false);
+  });
+
+  it("Organization Member 代看待付款单：canPay false（按钮不显示）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    // Organization 名义的待付款单：requesterId 是 orgId、publishedBy 是
+    // 发布它的 Member（ADR 0007）。
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: org.id,
+        publishedBy: "requester-1",
+        title: "Garden tidy-up",
+        description: { text: "Mow the lawn", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: new Date("2027-01-11T20:00:00Z"),
+          end: new Date("2027-01-11T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-10T08:00:00Z"),
+      },
+      { price: 12_000, fee: 630 },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      canPay: boolean;
+      organizationName: string | null;
+    };
+
+    // 单本身是 pendingPayment，但付款页对 Organization 名义的单一律 404，
+    // 按钮不下发。
+    expect(data.status).toBe("pendingPayment");
+    expect(data.organizationName).not.toBeNull();
+    expect(data.canPay).toBe(false);
+  });
 });
 
 /**
@@ -3470,6 +3560,33 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
+  it("#1452：dev 走 Stripe 网关（PAYMENT_GATEWAY 置空、sk_test_ 假值）时加价：400 priceIncreaseUnavailable，不调 charge、价格不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    try {
+      workerRouteState.paymentAvailable = await realPaymentAvailableWithStripeGateway();
+      expect(workerRouteState.paymentAvailable).toBe(false);
+      const charge = vi.spyOn(workerRouteState.gateway!, "charge");
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
+          Cookie: cookie,
+        }),
+      )) as {
+        data: { fieldErrors: { price: string } };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.price).toBe("priceIncreaseUnavailable");
+      expect(charge).not.toHaveBeenCalled();
+      expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("新价等于原价：400 priceUnchanged，不动数据", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
@@ -4443,6 +4560,31 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
     expect(workerRouteState.gateway!.charges).toEqual([]);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("#1452：dev 走 Stripe 网关（PAYMENT_GATEWAY 置空、sk_test_ 假值）时批准：503，不调 charge", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    try {
+      workerRouteState.paymentAvailable = await realPaymentAvailableWithStripeGateway();
+      expect(workerRouteState.paymentAvailable).toBe(false);
+      const charge = vi.spyOn(workerRouteState.gateway!, "charge");
+
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, { intent: "approveVariation" }, {
+            Cookie: cookie,
+          }),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(503);
+      expect(charge).not.toHaveBeenCalled();
+      expect(await latestVariationStatus(assignment.id)).toBe("pending");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("网关不可用时拒绝：仍成功（拒绝不扣款、不查网关）", async () => {

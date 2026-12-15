@@ -84,6 +84,65 @@ function statusBadges(html: string): string[] {
   return html.match(/<span class="[^"]*whitespace-nowrap[^"]*">[\s\S]*?<\/span>/g) ?? [];
 }
 
+/** 支付失败的单（#695 Q1=A）：还没记账，loader 下发的两格是付款记录里
+ *  的金额（12000 / 630），不是账本净额 0。 */
+const FAILED_ROW: (typeof ROWS)[number] = {
+  id: "job-failed",
+  title: "Fence painting",
+  status: "paymentFailed",
+  isDelivery: false,
+  timeWindow: "9 Jan 2027, 9:00 am – 11:00 am",
+  jobPriceCents: 12000,
+  serviceFeeCents: 630,
+  organizationName: null,
+};
+
+/** 待付款的单（#1411 补）同样还没记账：两格是付款记录的金额（30000 /
+ *  1500）。 */
+const PENDING_ROW: (typeof ROWS)[number] = {
+  ...FAILED_ROW,
+  id: "job-pending",
+  status: "pendingPayment",
+  jobPriceCents: 30000,
+  serviceFeeCents: 1500,
+};
+
+/** PC 表格里标题链接指向某张 Job 的那一行（<tr>…</tr>），恰好一行。 */
+function tableRowOf(html: string, jobId: string): string {
+  const matches = (html.match(/<tr\b[\s\S]*?<\/tr>/g) ?? []).filter(
+    (row) => row.includes(`href="/requester/jobs/${jobId}"`),
+  );
+  expect(matches).toHaveLength(1);
+  return matches[0]!;
+}
+
+/** 一行里的各个单元格（<td>…</td>）。 */
+function cellsOf(row: string): string[] {
+  return row.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
+}
+
+/** 手机卡片里标题链接指向某张 Job 的那一张（<li>…</li>），恰好一张。 */
+function phoneCardOf(html: string, jobId: string): string {
+  const matches = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter(
+    (card) => card.includes(`href="/requester/jobs/${jobId}"`),
+  );
+  expect(matches).toHaveLength(1);
+  return matches[0]!;
+}
+
+/** 片段里指向某张 Job 付款页的 <a>（开标签到闭标签）：按元素断言「去付款」
+ *  链接的文案与个数，不在整页里搜字（#1101）。 */
+function payLinksOf(html: string, jobId: string): string[] {
+  return (
+    html.match(
+      new RegExp(
+        `<a\\b[^>]*href="/requester/jobs/${jobId}/pay"[^>]*>[\\s\\S]*?<\\/a>`,
+        "g",
+      ),
+    ) ?? []
+  );
+}
+
 describe("/requester/jobs 渲染（en）", () => {
   it("PC 表格：Job 价格与 Service Fee 各一列，不合成总价", () => {
     const html = renderJobs(ROWS);
@@ -175,51 +234,6 @@ describe("/requester/jobs 渲染（en）", () => {
 });
 
 describe("/requester/jobs 渲染：待付款 / 支付失败的单金额取付款记录（#695 Q1=A）", () => {
-  // 支付失败的单还没记账：loader 下发的两格是付款记录里的金额（12000 /
-  // 630），不是账本净额 0。
-  const FAILED_ROW: (typeof ROWS)[number] = {
-    id: "job-failed",
-    title: "Fence painting",
-    status: "paymentFailed",
-    isDelivery: false,
-    timeWindow: "9 Jan 2027, 9:00 am – 11:00 am",
-    jobPriceCents: 12000,
-    serviceFeeCents: 630,
-    organizationName: null,
-  };
-  // 待付款的单（#1411 补）同样还没记账：两格是付款记录的金额（30000 /
-  // 1500）。
-  const PENDING_ROW: (typeof ROWS)[number] = {
-    ...FAILED_ROW,
-    id: "job-pending",
-    status: "pendingPayment",
-    jobPriceCents: 30000,
-    serviceFeeCents: 1500,
-  };
-
-  /** PC 表格里标题链接指向某张 Job 的那一行（<tr>…</tr>），恰好一行。 */
-  function tableRowOf(html: string, jobId: string): string {
-    const matches = (html.match(/<tr\b[\s\S]*?<\/tr>/g) ?? []).filter(
-      (row) => row.includes(`href="/requester/jobs/${jobId}"`),
-    );
-    expect(matches).toHaveLength(1);
-    return matches[0]!;
-  }
-
-  /** 一行里的各个单元格（<td>…</td>）。 */
-  function cellsOf(row: string): string[] {
-    return row.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
-  }
-
-  /** 手机卡片里标题链接指向某张 Job 的那一张（<li>…</li>），恰好一张。 */
-  function phoneCardOf(html: string, jobId: string): string {
-    const matches = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter(
-      (card) => card.includes(`href="/requester/jobs/${jobId}"`),
-    );
-    expect(matches).toHaveLength(1);
-    return matches[0]!;
-  }
-
   it("PC 表格：徽章「Payment failed」，Job 价格与 Service Fee 两格是付款记录的金额，不是 NZ$0.00", () => {
     const html = renderJobs([FAILED_ROW]);
 
@@ -318,6 +332,78 @@ describe("/requester/jobs 渲染：待付款 / 支付失败的单金额取付款
       /平台服务费<\/span><span class="tabular-nums">NZ\$15\.00<\/span>/,
     );
     expect(card).not.toContain("NZ$0.00");
+  });
+});
+
+// #1482：本人待付款的行有回付款页的入口「Pay now」——PC 表格在状态格的
+// 徽章下面、手机卡片在金额行下面，各一处。支付失败的行、其余状态的行、
+// Organization 名下的行（即使待付款：付款页对它一律 404，ADR 0007）都没有。
+describe("/requester/jobs 渲染：待付款的行回付款页（#1482）", () => {
+  // Organization 名下的待付款单。
+  const ORG_PENDING_ROW: (typeof ROWS)[number] = {
+    ...PENDING_ROW,
+    id: "job-org-pending",
+    title: "Office repaint",
+    organizationName: "Kiwi Builders Ltd",
+  };
+  // 四种行放在一起渲染：待付款的个人行、支付失败的个人行、open 的个人
+  // 行、Organization 名下的待付款行。
+  const ROWS_WITH_PAY = [PENDING_ROW, FAILED_ROW, ROWS[0]!, ORG_PENDING_ROW];
+
+  it("PC 表格：待付款的个人行在状态格的徽章下有「Pay now」链接，指向这行的付款页；列数不变", () => {
+    const html = renderJobs(ROWS_WITH_PAY);
+
+    // 先断言这一行存在且唯一、列数齐全（没有为入口另加一列）。
+    const row = tableRowOf(html, "job-pending");
+    const cells = cellsOf(row);
+    expect(cells).toHaveLength(6);
+    // 徽章照旧在状态格里，链接也在状态格里。
+    expect(statusBadges(cells[1]!)).toHaveLength(1);
+    expect(statusBadges(cells[1]!)[0]).toContain("Awaiting payment");
+    const links = payLinksOf(cells[1]!, "job-pending");
+    expect(links).toHaveLength(1);
+    expect(links[0]).toMatch(/^<a\b[^>]*>Pay now<\/a>$/);
+    // 整行只有这一个（标题格等处不重复）。
+    expect(payLinksOf(row, "job-pending")).toHaveLength(1);
+  });
+
+  it("手机卡片：同一行的两笔金额之下有一处「Pay now」链接", () => {
+    const html = renderJobs(ROWS_WITH_PAY);
+
+    const card = phoneCardOf(html, "job-pending");
+    const links = payLinksOf(card, "job-pending");
+    expect(links).toHaveLength(1);
+    expect(links[0]).toMatch(/^<a\b[^>]*>Pay now<\/a>$/);
+    // 金额行在链接之前（入口在卡片底部，不在标题旁）。
+    expect(card.indexOf("NZ$15.00")).toBeLessThan(card.indexOf("Pay now"));
+  });
+
+  // 否定断言之前先断言该行的表格行、手机卡片存在且唯一（#1101）。
+  it.each([
+    { jobId: "job-failed", kind: "支付失败的行" },
+    { jobId: "job-1", kind: "open 的行" },
+    { jobId: "job-org-pending", kind: "Organization 名下的待付款行" },
+  ])("$kind：表格行与手机卡片里都没有去付款链接", ({ jobId }) => {
+    const html = renderJobs(ROWS_WITH_PAY);
+
+    const row = tableRowOf(html, jobId);
+    const card = phoneCardOf(html, jobId);
+    expect(payLinksOf(row, jobId)).toHaveLength(0);
+    expect(payLinksOf(card, jobId)).toHaveLength(0);
+    expect(row).not.toContain("Pay now");
+    expect(card).not.toContain("Pay now");
+  });
+
+  it("zh-CN：待付款的个人行的链接是「去付款」，表格与手机卡片各一处；英文文案不出现", () => {
+    const html = renderJobs(ROWS_WITH_PAY, "zh-CN");
+
+    const links = payLinksOf(html, "job-pending");
+    expect(links).toHaveLength(2);
+    for (const link of links) {
+      expect(link).toMatch(/^<a\b[^>]*>去付款<\/a>$/);
+    }
+    expect(tableRowOf(html, "job-pending")).not.toContain("Pay now");
+    expect(phoneCardOf(html, "job-pending")).not.toContain("Pay now");
   });
 });
 

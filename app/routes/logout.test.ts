@@ -1,7 +1,8 @@
 // /logout 的 loader / action 契约（#219）：GET 重定向到首页 `/`，不登出
 // ——响应不带 Set-Cookie，带会话 cookie 时会话仍然有效（POST 之外的请求
-// 不能作废会话）；POST 行为不变：同站作废会话并跳 /login，跨站 Origin
-// 403、不碰 cookie。走公开接口直接调导出的 loader / action；loader 不碰
+// 不能作废会话）；POST：同站作废会话并 302 跳首页 `/`（#1525 起不再跳
+// /login），跨站 Origin 403、不碰 cookie。走公开接口直接调导出的
+// loader / action；loader 不碰
 // 库，POST 用例要签会话、要验证会话是否仍有效，repository.server 换
 // 内存 fake（写法同 app/routes/lang.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -102,7 +103,7 @@ describe("/logout loader：GET 重定向到首页", () => {
 });
 
 describe("/logout action：POST 登出", () => {
-  it("同站 POST：302 到 /login，Set-Cookie 清会话", async () => {
+  it("同站 POST：302 到 /，Set-Cookie 清会话", async () => {
     const { logout, commitLogin, getCurrentUser } = await loadRoute();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -116,7 +117,7 @@ describe("/logout action：POST 登出", () => {
     )) as Response;
 
     expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toBe("/login");
+    expect(response.headers.get("Location")).toBe("/");
     const setCookie = response.headers.get("Set-Cookie")!;
     expect(setCookie).toContain("labors_session=");
     // 旧 cookie 作废：版本号已递增，取不到用户。

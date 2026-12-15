@@ -12514,6 +12514,9 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
                 paymentIntentId: INTENT,
                 amount: 10_500,
                 idempotencyKey: `pf-refund:${jobId}`,
+                // 这笔钱从没入账、没有分录：ledgerEntryId 显式传 null
+                // （#1474），网关侧不写 metadata，对账靠幂等键
+                ledgerEntryId: null,
               },
             ],
           ]);
@@ -12610,6 +12613,7 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
                 paymentIntentId: INTENT,
                 amount: 10_500,
                 idempotencyKey: `pf-refund:${jobId}`,
+                ledgerEntryId: null,
                 reference: "refund-1",
               },
             ]);
@@ -12672,7 +12676,14 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
           await marketplace.confirmJobPayment(jobId, INTENT, GATEWAY_ERROR_MATCHING_CUSTOMER);
 
           expect(refund.mock.calls).toEqual([
-            [{ paymentIntentId: INTENT, amount: 10_500, idempotencyKey: `pf-refund:${jobId}` }],
+            [
+              {
+                paymentIntentId: INTENT,
+                amount: 10_500,
+                idempotencyKey: `pf-refund:${jobId}`,
+                ledgerEntryId: null,
+              },
+            ],
           ]);
           expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBe(INTENT);
           expect((await marketplace.getJob(jobId))?.status).toBe("paymentFailed");
@@ -12749,6 +12760,7 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
               paymentIntentId: INTENT,
               amount: 10_500,
               idempotencyKey: `pf-refund:${jobId}`,
+              ledgerEntryId: null,
               reference: "refund-1",
             },
           ]);

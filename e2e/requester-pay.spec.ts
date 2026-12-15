@@ -1,11 +1,12 @@
 // 个人 Requester 付款页（#1011，#520 拆）的浏览器验收：三行金额
 // （Job 价格 / Service Fee / 合计）、本人门禁（Worker 得 404）、非
-// pendingPayment 跳回 Job 详情。pendingPayment 的 Job 在测试进程里
+// pendingPayment 跳回 Job 详情；#1482 起待付款的单从列表和详情页的
+// 「Pay now」入口回到本页。pendingPayment 的 Job 在测试进程里
 // 直写库：e2e 用生产构建起服务、不配 Stripe，从 UI 发布会 503，夹具
 // 的 publishE2eJob 也包着 withInstantPayment、发布即 open——都停在
 // 不了 pendingPayment。造数只写 jobs / job_payments，不碰
 // e2e/support/flow.ts（主链路夹具）。
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { repo } from "./support/db";
@@ -49,6 +50,70 @@ async function seedAwaitingPaymentJob() {
   await repo.setJobPaymentIntent(job.id, `pi_e2e_pay_${job.id}`);
   return job;
 }
+
+/** 没配 Stripe 时付款页的样子（#1012）：标题、三行金额分开、暂时无法
+ *  付款的提示，没有付款按钮。从列表 / 详情页的入口进来后用它核对落地
+ *  页（#1482）。断言都等元素可见，不靠固定延时。 */
+async function expectPayPageWithoutStripe(page: Page) {
+  await expect(
+    page.getByRole("heading", { name: "Pay for this job" }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Job price", { exact: true }).locator(".."),
+  ).toContainText("NZ$120.00");
+  await expect(
+    page.getByText("Service Fee", { exact: true }).locator(".."),
+  ).toContainText("NZ$6.30");
+  await expect(page.getByText("Total due").locator("..")).toContainText(
+    "NZ$126.30",
+  );
+  await expect(
+    page.getByText("Online payment is temporarily unavailable"),
+  ).toBeVisible();
+  // 否定断言前先确认按钮定位在页面上唯一缺失：表单没渲染，Pay now
+  // 按钮一个都不该有。
+  await expect(page.getByRole("button", { name: "Pay now" })).toHaveCount(0);
+}
+
+// #1482：离开付款页后，待付款的单从列表和详情页都能回到付款页。
+test("列表里待付款的行有「Pay now」入口：点进付款页，看到标题与三行金额（#1482）", async ({ page }) => {
+  const job = await seedAwaitingPaymentJob();
+  await login(page, REQUESTER_PHONE, "/requester/jobs");
+
+  // 该行 = 标题链接指向这张 Job 的表格行（先断言恰好一行）。e2e 只跑
+  // Desktop Chrome，手机卡片的 md:hidden 链接不可见，getByRole 不命中，
+  // 所以行内叫「Pay now」的链接恰好一个。
+  const row = page
+    .getByRole("row")
+    .filter({ has: page.locator(`a[href="/requester/jobs/${job.id}"]`) });
+  await expect(row).toHaveCount(1);
+  const payLink = row.getByRole("link", { name: "Pay now" });
+  await expect(payLink).toHaveCount(1);
+  await expect(payLink).toHaveAttribute(
+    "href",
+    `/requester/jobs/${job.id}/pay`,
+  );
+  await payLink.click();
+
+  await expect(page).toHaveURL(`/requester/jobs/${job.id}/pay`);
+  await expectPayPageWithoutStripe(page);
+});
+
+test("详情页价格卡下有「Pay now」按钮：点进付款页（#1482）", async ({ page }) => {
+  const job = await seedAwaitingPaymentJob();
+  await login(page, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+
+  const payButton = page.getByRole("link", { name: "Pay now" });
+  await expect(payButton).toHaveCount(1);
+  await expect(payButton).toHaveAttribute(
+    "href",
+    `/requester/jobs/${job.id}/pay`,
+  );
+  await payButton.click();
+
+  await expect(page).toHaveURL(`/requester/jobs/${job.id}/pay`);
+  await expectPayPageWithoutStripe(page);
+});
 
 test("本人打开：Job 价格、Service Fee、合计三行分开，没配 Stripe 显示暂时无法付款（#1012）", async ({ page }) => {
   const job = await seedAwaitingPaymentJob();

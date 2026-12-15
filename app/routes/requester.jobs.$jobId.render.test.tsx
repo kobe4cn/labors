@@ -51,6 +51,10 @@ const DETAIL_BASE = {
   jobId: "job-1",
   canRepublish: false,
   abandonedAfterStart: false,
+  // #1482 loader 新增：本人待付款的单的「去付款」入口（canPay =
+  // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
+  // false），按钮在价格卡里。
+  canPay: false,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
   // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
@@ -457,6 +461,76 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
   /** 已记账、照旧渲染价格卡的状态（合计标签不变）。已取消的单不渲染
    *  PriceBreakdown（#783），不在这里。 */
   const POSTED_STATUSES = ["open", "grabbed", "expired", "accepted"] as const;
+
+  // #1482：去付款按钮只给本人待付款的单（loader 的 canPay），放在价格卡
+  // 里三行金额之下，不改三行的内容（ADR 0004）。
+  /** 全页里指向本单付款页的 <a>（开标签到闭标签），用来按元素断言文案
+   *  与个数，不在整页里搜字（#1101）。 */
+  function payLinks(html: string): string[] {
+    return (
+      html.match(
+        /<a\b[^>]*href="\/requester\/jobs\/job-1\/pay"[^>]*>[\s\S]*?<\/a>/g,
+      ) ?? []
+    );
+  }
+
+  it("en 待付款（本人的单，canPay）：价格卡里三行金额之下是「Pay now」按钮，指向本单的付款页", () => {
+    const html = renderDetail({ ...PENDING, canPay: true });
+    const card = priceCard(html, "Job price");
+
+    // 按钮不改动三行金额（ADR 0004：Job 价格与 Service Fee 仍分两行）。
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$300.00"],
+      ["Service Fee", "NZ$15.00"],
+      ["Total due (awaiting payment)", "NZ$315.00"],
+    ]);
+    // 全页只有这一个指向付款页的 <a>，在价格卡里，文字是「Pay now」。
+    const links = payLinks(html);
+    expect(links).toHaveLength(1);
+    expect(card).toContain(links[0]!);
+    expect(links[0]).toMatch(/^<a\b[^>]*>Pay now<\/a>$/);
+  });
+
+  it("en 支付失败（canPay false）：价格卡存在且唯一，没有去付款按钮", () => {
+    const html = renderDetail(FAILED);
+
+    // 否定断言之前先确认价格卡存在且唯一、三行齐全（#1101）。
+    expect(priceRows(priceCard(html, "Job price"))).toHaveLength(3);
+    expect(payLinks(html)).toHaveLength(0);
+    expect(textsOf(html, "a")).not.toContain("Pay now");
+  });
+
+  it("en Organization Member 代看的待付款单（状态是 pendingPayment 但 canPay false）：价格卡在，按钮不显示", () => {
+    // PENDING 夹具不带 canPay：按钮只能跟 canPay 走，不能自己看状态下发。
+    const html = renderDetail(PENDING);
+
+    expect(priceRows(priceCard(html, "Job price"))).toHaveLength(3);
+    expect(payLinks(html)).toHaveLength(0);
+    expect(textsOf(html, "a")).not.toContain("Pay now");
+  });
+
+  it.each(POSTED_STATUSES)(
+    "en %s（canPay false）：价格卡存在且唯一，没有去付款按钮",
+    (status) => {
+      const html = renderDetail({ ...DETAIL, ...noEntry, status });
+
+      expect(priceRows(priceCard(html, "Job price"))).toHaveLength(3);
+      expect(payLinks(html)).toHaveLength(0);
+      expect(textsOf(html, "a")).not.toContain("Pay now");
+    },
+  );
+
+  it("zh-CN 待付款（本人的单，canPay）：价格卡里的按钮是「去付款」", () => {
+    const html = renderDetail({ ...PENDING, canPay: true }, "zh-CN");
+    const card = priceCard(html, "工单价格");
+
+    const links = payLinks(html);
+    expect(links).toHaveLength(1);
+    expect(card).toContain(links[0]!);
+    expect(links[0]).toMatch(/^<a\b[^>]*>去付款<\/a>$/);
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(textsOf(html, "a")).not.toContain("Pay now");
+  });
 
   it("en 待付款：三行依次是付款记录的 Job 价格、Service Fee 和合计，合计标签是「Total due (awaiting payment)」；页面不出现 NZ$0.00", () => {
     const html = renderDetail(PENDING);

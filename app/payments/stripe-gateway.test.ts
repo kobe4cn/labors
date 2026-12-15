@@ -618,10 +618,13 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
   // 归成「已退款」的话没退成的钱会被当成退了。
   describe("退款（离线打桩）", () => {
     const sdk = new Stripe("sk_test_构造不调用 API");
+    // ledgerEntryId 为 null（#1416 失败后到账的全额退款没有分录）：
+    // 下面第一条用例锁住「null 时请求里没有 metadata」
     const input = {
       paymentIntentId: "pi_1341",
       amount: 10_500,
       idempotencyKey: "pf-refund:job-1341",
+      ledgerEntryId: null,
     };
 
     afterEach(() => {
@@ -649,6 +652,35 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
         idempotencyKey: "pf-refund:job-1341",
       });
       expect(result).toEqual({ reference: "re_1341" });
+    });
+
+    // #1474：有分录的退款把分录 id 写进网关退款的 metadata，用来和
+    // Stripe 对账——幂等键只存 24 小时，过期后的重放会真的再退一次，
+    // 到时候靠它查出重复退款。只放分录 id，不放个人信息或金额。
+    it("refund 带 ledgerEntryId：请求带 metadata.ledgerEntryId 等于它，幂等键照旧", async () => {
+      const create = vi
+        .spyOn(protoOf(sdk.refunds), "create")
+        .mockResolvedValue({ id: "re_1474" } as unknown as Awaited<
+          ReturnType<Stripe.RefundResource["create"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const result = await gateway.refund({
+        ...input,
+        ledgerEntryId: "entry-1474",
+      });
+
+      expect(create).toHaveBeenCalledTimes(1);
+      // 去掉 metadata 这个键这条断言就红
+      expect(create.mock.calls[0][0]).toEqual({
+        payment_intent: "pi_1341",
+        amount: 10_500,
+        metadata: { ledgerEntryId: "entry-1474" },
+      });
+      expect(create.mock.calls[0][1]).toEqual({
+        idempotencyKey: "pf-refund:job-1341",
+      });
+      expect(result).toEqual({ reference: "re_1474" });
     });
 
     it("refund 遇 charge_already_refunded：抛 RefundAlreadyCompletedError，message 不带 intent id（#1341）", async () => {
@@ -991,6 +1023,10 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
       );
       return { customerId, paymentMethodId: paymentMethod.id };
     },
+    // #1474：用 SDK 把网关上这笔退款读回来，取 metadata.ledgerEntryId；
+    // 没写这个键时 Stripe 回空对象，读出 undefined
+    refundLedgerEntryId: async (reference) =>
+      (await stripe().refunds.retrieve(reference)).metadata?.ledgerEntryId,
   }));
 
   // Stripe 特有的结构断言（#23 验收 7）：端口看不到这些字段，
@@ -1030,20 +1066,25 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
     });
 
     const key = `refund-${crypto.randomUUID()}`;
+    const ledgerEntryId = `entry-${crypto.randomUUID()}`;
     const first = await gateway.refund({
       paymentIntentId: intent.id,
       amount: 2_000,
       idempotencyKey: key,
+      ledgerEntryId,
     });
     await gateway.refund({
       paymentIntentId: intent.id,
       amount: 2_000,
       idempotencyKey: key,
+      ledgerEntryId,
     });
 
     const refund = await stripe().refunds.retrieve(first.reference);
     expect(refund.amount).toBe(2_000);
     expect(refund.payment_intent).toBe(intent.id);
+    // 重放用的是同一个键、同一条分录：网关上那笔退款的 metadata 仍是它
+    expect(refund.metadata?.ledgerEntryId).toBe(ledgerEntryId);
 
     const refunds = await stripe().refunds.list({ payment_intent: intent.id });
     expect(refunds.data).toHaveLength(1);

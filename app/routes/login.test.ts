@@ -107,7 +107,7 @@ afterEach(() => {
 });
 
 describe("/login action：老号码登录", () => {
-  it("请求验证码后提交正确验证码：302 跳 /，写入 labors_session cookie", async () => {
+  it("请求验证码后提交正确验证码：302 跳角色首页 /worker/jobs，写入 labors_session cookie", async () => {
     const { login, getCurrentUser } = await loadRoutes();
     await state.repo!.createUser({
       id: "worker-1",
@@ -138,7 +138,7 @@ describe("/login action：老号码登录", () => {
     )) as Response;
 
     expect(verified.status).toBe(302);
-    expect(verified.headers.get("Location")).toBe("/");
+    expect(verified.headers.get("Location")).toBe("/worker/jobs");
     const setCookie = verified.headers.get("Set-Cookie")!;
     expect(setCookie).toContain("labors_session=");
     // 写出的 cookie 能被 getCurrentUser 读回同一个用户。
@@ -382,7 +382,7 @@ describe("/login action：登录后回原页面（redirectTo）", () => {
     expect(user?.id).toBe("worker-1");
   });
 
-  it("redirectTo 是外站 URL 时 302 落在 /", async () => {
+  it("redirectTo 是外站 URL 时 302 落在角色首页 /worker/jobs（不跳外站）", async () => {
     const { login } = await loadRoutes();
     await state.repo!.createUser({
       id: "worker-1",
@@ -413,10 +413,10 @@ describe("/login action：登录后回原页面（redirectTo）", () => {
     )) as Response;
 
     expect(verified.status).toBe(302);
-    expect(verified.headers.get("Location")).toBe("/");
+    expect(verified.headers.get("Location")).toBe("/worker/jobs");
   });
 
-  it("redirectTo 斜杠间夹 TAB 时 302 落在 /，会话 cookie 照常写入", async () => {
+  it("redirectTo 斜杠间夹 TAB 时 302 落在角色首页 /worker/jobs（不跳外站），会话 cookie 照常写入", async () => {
     const { login, getCurrentUser } = await loadRoutes();
     await state.repo!.createUser({
       id: "worker-1",
@@ -445,7 +445,7 @@ describe("/login action：登录后回原页面（redirectTo）", () => {
     )) as Response;
 
     expect(verified.status).toBe(302);
-    expect(verified.headers.get("Location")).toBe("/");
+    expect(verified.headers.get("Location")).toBe("/worker/jobs");
     const setCookie = verified.headers.get("Set-Cookie")!;
     expect(setCookie).toContain("labors_session=");
     const user = await getCurrentUser(
@@ -456,7 +456,7 @@ describe("/login action：登录后回原页面（redirectTo）", () => {
 });
 
 describe("/login loader", () => {
-  it("已登录访问 /login 跳 /", async () => {
+  it("已登录访问 /login（不带 redirectTo）302 到角色首页 /worker/jobs", async () => {
     const { login } = await loadRoutes();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -481,7 +481,7 @@ describe("/login loader", () => {
     expect(caught).toBeInstanceOf(Response);
     const response = caught as Response;
     expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toBe("/");
+    expect(response.headers.get("Location")).toBe("/worker/jobs");
   });
 
   it("已登录访问 /login?redirectTo= 跳回站内目标页", async () => {
@@ -513,7 +513,7 @@ describe("/login loader", () => {
     expect(response.headers.get("Location")).toBe("/dev/ui");
   });
 
-  it("已登录访问 /login?redirectTo=<外站> 回落到 /", async () => {
+  it("已登录访问 /login?redirectTo=<外站> 回落到角色首页 /worker/jobs", async () => {
     const { login } = await loadRoutes();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -538,10 +538,10 @@ describe("/login loader", () => {
     }
 
     expect(caught).toBeInstanceOf(Response);
-    expect((caught as Response).headers.get("Location")).toBe("/");
+    expect((caught as Response).headers.get("Location")).toBe("/worker/jobs");
   });
 
-  it("已登录访问 /login?redirectTo=<斜杠间夹 TAB> 302 落在 /，不是 500", async () => {
+  it("已登录访问 /login?redirectTo=<斜杠间夹 TAB> 302 落在角色首页 /worker/jobs，不是 500", async () => {
     const { login } = await loadRoutes();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -568,10 +568,10 @@ describe("/login loader", () => {
     expect(caught).toBeInstanceOf(Response);
     const response = caught as Response;
     expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toBe("/");
+    expect(response.headers.get("Location")).toBe("/worker/jobs");
   });
 
-  it("已登录访问 /login?redirectTo=<点段规范化后成 //host> 302 落在 /", async () => {
+  it("已登录访问 /login?redirectTo=<点段规范化后成 //host> 302 落在角色首页 /worker/jobs", async () => {
     const { login } = await loadRoutes();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -598,7 +598,7 @@ describe("/login loader", () => {
     expect(caught).toBeInstanceOf(Response);
     const response = caught as Response;
     expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toBe("/");
+    expect(response.headers.get("Location")).toBe("/worker/jobs");
   });
 
   it("未登录访问返回 200，redirectTo 缺省回落 /", async () => {
@@ -641,6 +641,145 @@ describe("/login loader", () => {
 
     expect(data).toEqual({ lang: "en", redirectTo: "/dev/ui" });
   });
+});
+
+describe("/login：登录后落角色首页（#1524）", () => {
+  const ROLE_ACCOUNTS = [
+    { role: "requester", phone: "+64210000001", home: "/requester/jobs" },
+    { role: "worker", phone: "+64210000002", home: "/worker/jobs" },
+    { role: "operator", phone: "+64210000004", home: "/operator/jobs" },
+  ] as const;
+
+  // 建账号 → 发码 → 提交验证码，两步表单都带上 form（redirectTo 写不写由
+  // 调用方决定），返回 verify 那一步 action 的响应。
+  async function submitCode(
+    account: (typeof ROLE_ACCOUNTS)[number],
+    form: Record<string, string>,
+  ): Promise<Response> {
+    const { login } = await loadRoutes();
+    await state.repo!.createUser({
+      id: `user-${account.role}`,
+      phone: account.phone,
+      role: account.role,
+    });
+    await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "request",
+          phone: account.phone,
+          ...form,
+        }),
+      ),
+    );
+    return (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "verify",
+          phone: account.phone,
+          code: lastCode(state.sms!),
+          ...form,
+        }),
+      ),
+    )) as Response;
+  }
+
+  // 已登录（commitLogin 签发 cookie）访问 path，接住 loader 抛出的重定向。
+  async function loadWhileLoggedIn(
+    account: (typeof ROLE_ACCOUNTS)[number],
+    path: string,
+  ): Promise<Response> {
+    const { login } = await loadRoutes();
+    const saved = await state.repo!.createUser({
+      id: `user-${account.role}`,
+      phone: account.phone,
+      role: account.role,
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const setCookie = await commitLogin(new Request("http://x/login"), saved.id);
+    try {
+      await login.loader({
+        request: new Request(`http://x${path}`, { headers: { Cookie: setCookie } }),
+        params: {},
+        context: {},
+      } as LoginRoute.LoaderArgs);
+    } catch (error) {
+      return error as Response;
+    }
+    throw new Error("预期 loader 抛出重定向，实际正常返回");
+  }
+
+  it.each(ROLE_ACCOUNTS)(
+    "$role 登录、不带 redirectTo：302 到 $home，写入会话 cookie",
+    async (account) => {
+      const { getCurrentUser } = await loadRoutes();
+
+      const verified = await submitCode(account, {});
+
+      expect(verified.status).toBe(302);
+      expect(verified.headers.get("Location")).toBe(account.home);
+      const setCookie = verified.headers.get("Set-Cookie")!;
+      expect(setCookie).toContain("labors_session=");
+      const user = await getCurrentUser(
+        new Request("http://x/", { headers: { Cookie: setCookie } }),
+      );
+      expect(user?.id).toBe(`user-${account.role}`);
+    },
+  );
+
+  it.each(ROLE_ACCOUNTS)(
+    "$role 登录、redirectTo 显式写 /：和没带一样，302 到 $home",
+    async (account) => {
+      const verified = await submitCode(account, { redirectTo: "/" });
+
+      expect(verified.status).toBe(302);
+      expect(verified.headers.get("Location")).toBe(account.home);
+    },
+  );
+
+  it.each(ROLE_ACCOUNTS)(
+    "$role 登录、带站内 redirectTo：仍去 redirectTo，不被角色首页顶掉",
+    async (account) => {
+      const verified = await submitCode(account, { redirectTo: "/dev/ui?x=1" });
+
+      expect(verified.status).toBe(302);
+      expect(verified.headers.get("Location")).toBe("/dev/ui?x=1");
+    },
+  );
+
+  it.each(ROLE_ACCOUNTS)(
+    "已登录的 $role 打开 /login（不带 redirectTo）：302 到 $home，不再显示登录页",
+    async (account) => {
+      const response = await loadWhileLoggedIn(account, "/login");
+
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe(account.home);
+    },
+  );
+
+  it.each(ROLE_ACCOUNTS)(
+    "已登录的 $role 打开 /login?redirectTo=/：302 到 $home",
+    async (account) => {
+      const response = await loadWhileLoggedIn(account, "/login?redirectTo=%2F");
+
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe(account.home);
+    },
+  );
+
+  it.each(ROLE_ACCOUNTS)(
+    "已登录的 $role 打开 /login?redirectTo=<站内页面>：302 到该页面，不被角色首页顶掉",
+    async (account) => {
+      const response = await loadWhileLoggedIn(
+        account,
+        "/login?redirectTo=%2Fdev%2Fui%3Fx%3D1",
+      );
+
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe("/dev/ui?x=1");
+    },
+  );
 });
 
 describe("跨站防护（Origin / Referer 校验）", () => {
@@ -890,7 +1029,7 @@ describe("反向代理后的 HTTPS 来源（APP_ORIGIN）", () => {
 });
 
 describe("/logout action", () => {
-  it("清掉会话并 302 跳 /login", async () => {
+  it("清掉会话并 302 跳首页 /", async () => {
     const { login, logout, getCurrentUser } = await loadRoutes();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -911,7 +1050,7 @@ describe("/logout action", () => {
     )) as Response;
 
     expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toBe("/login");
+    expect(response.headers.get("Location")).toBe("/");
     const cleared = response.headers.get("Set-Cookie")!;
     expect(cleared).toContain("labors_session=");
     await expect(

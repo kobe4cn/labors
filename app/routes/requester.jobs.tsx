@@ -6,7 +6,7 @@
 // Repository 的列表数据汇总，Service Fee 取账本里实际收的金额（不按
 // 当前费率重算）。标题列链接到详情页（下一张子票，暂时 404 可接受）。
 // 范围收窄（#48 的 decided 评论）：顶部分段、待验收徽标与 Worker 列
-// 本票不做。
+// 本票不做。本人待付款的行给回付款页的入口（#1482）。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/requester.jobs";
 
@@ -134,6 +134,36 @@ function StatusBadgeFor({ row, lang }: { row: JobRow; lang: Lang }) {
   );
 }
 
+/** 待付款的个人行回付款页的入口（#1482），表格状态格与手机卡片共用。
+ * 只看 loader 已下发的 status 与 organizationName，不逐行查付款记录。
+ * Organization 名下的单即使是待付款也不给：付款页对它一律 404
+ * （ADR 0007），点了就是死链；支付失败的单付款页不放行（302 回详情），
+ * 同样不给。外层 div 让链接另起一行；min-h-11 是 MASTER.md 第 9 节的
+ * 44px 点击区。 */
+function PayLink({
+  row,
+  lang,
+  className,
+}: {
+  row: JobRow;
+  lang: Lang;
+  className: string;
+}) {
+  if (row.status !== "pendingPayment" || row.organizationName !== null) {
+    return null;
+  }
+  return (
+    <div className={className}>
+      <Link
+        to={`/requester/jobs/${row.id}/pay`}
+        className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+      >
+        {t(lang, "requester.jobs.payNow")}
+      </Link>
+    </div>
+  );
+}
+
 export default function RequesterJobsPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
 
@@ -161,7 +191,13 @@ export default function RequesterJobsPage() {
     {
       key: "status",
       header: t(lang, "requester.jobs.column.status"),
-      render: (row) => <StatusBadgeFor row={row} lang={lang} />,
+      // 待付款的个人行在徽章下面多一个「去付款」入口（#1482），不另加一列。
+      render: (row) => (
+        <>
+          <StatusBadgeFor row={row} lang={lang} />
+          <PayLink row={row} lang={lang} className="mt-1" />
+        </>
+      ),
     },
     {
       key: "timeWindow",
@@ -241,6 +277,8 @@ export default function RequesterJobsPage() {
                       </div>
                     ))}
                   </div>
+                  {/* 待付款的个人行：金额之下给回付款页的入口（#1482）。 */}
+                  <PayLink row={row} lang={lang} className="mt-2" />
                 </Card>
               </li>
             ))}

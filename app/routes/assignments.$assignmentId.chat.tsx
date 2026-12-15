@@ -8,7 +8,10 @@
 // 正文按阅读者语言带译文（#806 的 TranslatedText；同语言、没配翻译服务、
 // 翻译失败都只显示原文）、只经 React 默认转义渲染（JSX 文本节点）；
 // 不做轮询定时器（多实例约束），刷新页面才看到新消息。
-// 入口链接（Worker 单详情、Requester Job 详情）不在本票范围。
+// 入口：Worker 的 Assignment 详情页（#1528）；Requester Job 详情页的入口
+// 见 #1529。页面顶部的返回详情链接由 loader 按角色下发地址（backHref）：
+// Worker 回 Assignment 详情，Requester（含组织单的 Member）回 Job 详情，
+// Operator 为 null、不渲染（Operator 外壳自带侧栏）。
 import {
   Form,
   data,
@@ -70,6 +73,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // requesterId（Organization 名下的 Job 那是 orgId，Member 会看不到发送框）。
   const readOnly = assignment?.status === "accepted";
   const isParty = assignment !== undefined && user.role !== "operator";
+  // 返回详情的链接（#1528）：地址只由服务端读到的 Assignment 按角色拼，
+  // 不接受请求里的地址。能走到这里的一定过了 listChatMessages 的可见性
+  // 判定：worker 角色就是本单 Worker（回 Worker 的 Assignment 详情）；
+  // requester 角色是本单 Requester 或该 Organization 的 Member（都回
+  // Requester 的 Job 详情）。Operator 不显示返回链接——外壳自带侧栏。
+  let backHref: string | null = null;
+  if (assignment !== undefined) {
+    if (user.role === "worker") {
+      backHref = `/worker/assignments/${assignment.id}`;
+    } else if (user.role === "requester") {
+      backHref = `/requester/jobs/${assignment.jobId}`;
+    }
+  }
   // 按阅读者语言逐条取译文：逐条串行（for…of + await，不用 Promise.all）——
   // getOrCreate 在事务里占着连接调 Google，并发会把连接池占满（#806 的
   // decided 评论）。同语言、没配 Key（只 warn 一次）、翻译失败都返回
@@ -90,6 +106,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     isFinance: user.operatorPermission === "finance",
     canSend: isParty && !readOnly,
     readOnly,
+    backHref,
     messages: messages.map((message, index) => ({
       id: message.id,
       text: message.body.text,
@@ -167,8 +184,16 @@ export function shouldRevalidate({
 }
 
 export default function AssignmentChatPage() {
-  const { lang, role, userId, isFinance, canSend, readOnly, messages } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    role,
+    userId,
+    isFinance,
+    canSend,
+    readOnly,
+    messages,
+    backHref,
+  } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const bodyError =
     actionData !== undefined && "bodyError" in actionData
@@ -181,6 +206,15 @@ export default function AssignmentChatPage() {
       <PageHeader
         title={t(lang, "chat.title")}
         description={t(lang, "chat.description")}
+        // backHref 为 null（Operator）时不传 actions：PageHeader 不渲染
+        // 操作区，页面不出空的返回链接。
+        actions={
+          backHref === null ? undefined : (
+            <Button as="link" variant="secondary" to={backHref}>
+              {t(lang, "chat.backToDetail")}
+            </Button>
+          )
+        }
       />
       {/* 消息列表：正文是 JSX 文本节点（React 默认转义），whitespace-pre-line
           （在 TranslatedText 里）保留发送时的换行；自己的消息靠右、对方

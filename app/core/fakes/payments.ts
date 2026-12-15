@@ -1,6 +1,7 @@
 // 记录调用的假支付网关（#466 从 fakes.ts 拆出；#515 扩展收款三方法；
 // #1122 加绑定付款方式的 SetupIntent 操作与离线扣款结果旋钮；#1341 加
-// refund 失败旋钮）。
+// refund 失败旋钮；#1474 退款记录带账本分录 id，同键换了它按参数不同
+// 抛错）。
 
 import { randomUUID } from "node:crypto";
 
@@ -30,6 +31,8 @@ export interface RefundCall {
   paymentIntentId: string;
   amount: Cents;
   idempotencyKey: string;
+  /** 对应的账本分录 id；没有分录的退款路径为 null（网关侧不写 metadata）。 */
+  ledgerEntryId: string | null;
   reference: string;
 }
 
@@ -301,7 +304,8 @@ export class FakePaymentGateway implements PaymentGateway {
     if (replay) {
       if (
         replay.paymentIntentId !== input.paymentIntentId ||
-        replay.amount !== input.amount
+        replay.amount !== input.amount ||
+        replay.ledgerEntryId !== input.ledgerEntryId
       ) {
         throw new Error(
           `idempotency key ${input.idempotencyKey} already used for a different refund`,
@@ -327,6 +331,7 @@ export class FakePaymentGateway implements PaymentGateway {
       paymentIntentId: input.paymentIntentId,
       amount: input.amount,
       idempotencyKey: input.idempotencyKey,
+      ledgerEntryId: input.ledgerEntryId,
       reference,
     });
     return { reference };

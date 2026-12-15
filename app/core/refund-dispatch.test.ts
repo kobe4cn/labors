@@ -72,6 +72,14 @@ async function publishPaid(
   return { job, intentId: intent.id };
 }
 
+/**
+ * 日志行去掉按设计要写的分录 id、job id 之后的文案。id 是随机 UUID，
+ * 可能碰巧带和金额相同的数字串，断言「日志不含金额」之前先去掉。
+ */
+function withoutIds(logged: string, ...ids: string[]): string {
+  return ids.reduce((text, id) => text.replaceAll(id, ""), logged);
+}
+
 describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
   it("取消产生的退款分录（含 Service Fee）在 advance 后原路退回 PaymentIntent，金额等于分录金额；连推两次不重复退款", async () => {
     const { clock, repo, payments, marketplace } = await setup();
@@ -98,9 +106,14 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     ).toEqual([530, 10_000]);
     for (const refund of payments.refunds) {
       expect(refund.paymentIntentId).toBe(intentId);
-      expect(
-        refundEntries.some((entry) => entry.id === refund.idempotencyKey),
-      ).toBe(true);
+      // 幂等键是分录 id；网关侧 metadata 带的 ledgerEntryId 也是这条分录
+      // 的 id（#1474，对账用）。按分录 id 找到对应分录再比，不是只比
+      // 退款记录自己的两个字段
+      const entry = refundEntries.find(
+        (item) => item.id === refund.idempotencyKey,
+      );
+      expect(entry).toBeDefined();
+      expect(refund.ledgerEntryId).toBe(entry?.id);
     }
     expect(await repo.listGatewayRefundEntryIds()).toEqual(
       new Set(refundEntries.map((entry) => entry.id)),
@@ -130,7 +143,7 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     ).toBe(10_530);
   });
 
-  it("某一条网关退款失败时其余照常派发，失败的那条下次 advance 补发，总数不重复", async () => {
+  it("某一条网关退款失败时只打一次「refund dispatch failed」、其余照常派发，失败的那条下次 advance 补发，总数不重复", async () => {
     const { clock, marketplace, payments } = await setup();
     const first = await publishPaid(marketplace, payments, "r1");
     const second = await publishPaid(marketplace, payments, "r2");
@@ -156,13 +169,17 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     // 第一条失败（mockRejectedValueOnce 只拦一次），其余三条照常发出
     expect(payments.refunds).toHaveLength(3);
 
-    // 日志只写分录 id、job id 与错误类型，不打 message
+    // 日志只写分录 id、job id 与错误类型，不打金额和 message。也不打
+    // 「refund succeeded but record failed」：那是退款已发出的告警
     expect(error).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(
       `refund dispatch failed for entry ${failedEntry.id} (job ${first.job.id}): Error`,
     );
-    expect(error.mock.calls.flat().join(" ")).not.toContain(
-      "gateway unavailable",
+    const logged = error.mock.calls.flat().join(" ");
+    expect(logged).not.toContain("refund succeeded but record failed");
+    expect(logged).not.toContain("gateway unavailable");
+    expect(withoutIds(logged, failedEntry.id, first.job.id)).not.toContain(
+      String(failedEntry.amount),
     );
 
     clock.advance(3_600_000);
@@ -172,6 +189,91 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     expect(payments.refunds).toHaveLength(4);
     const keys = payments.refunds.map((refund) => refund.idempotencyKey);
     expect(new Set(keys).size).toBe(4);
+  });
+
+  it("网关退款成功但落记录失败：只打一次「refund succeeded but record failed」、不打「refund dispatch failed」，其余分录照常派发；下一轮同幂等键重放补落记录，不重复退款", async () => {
+    const { clock, repo, marketplace, payments } = await setup();
+    const first = await publishPaid(marketplace, payments, "r1");
+    const second = await publishPaid(marketplace, payments, "r2");
+    await marketplace.cancelJob("r1", first.job.id);
+    await marketplace.cancelJob("r2", second.job.id);
+    const refundEntries = (await marketplace.getLedger()).filter(
+      (entry) => entry.to.startsWith("REQUESTER:"),
+    );
+    expect(refundEntries).toHaveLength(4);
+
+    // 账本按插入顺序处理：第一张 Job 的 Secured Amount 退款分录最先落记录，
+    // mockRejectedValueOnce 只拦这一次
+    const failedEntry = refundEntries.find(
+      (entry) => entry.from === `SECURED:${first.job.id}`,
+    );
+    if (failedEntry === undefined) {
+      throw new Error("refund entry for r1 not found");
+    }
+
+    // message 里带金额：日志一旦写了 message，金额跟着泄露
+    const message = `insert into gateway_refunds failed: amount ${failedEntry.amount} violates constraint`;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const record = vi
+      .spyOn(repo, "recordGatewayRefund")
+      .mockRejectedValueOnce(new Error(message));
+    const refundCalls = vi.spyOn(payments, "refund");
+    clock.advance(3_600_000);
+    // 规则不向外抛错：抛了 advanceToNow 会 reject，同轮其余分录也不会派发
+    await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+
+    // 四笔网关退款都成功了（包括落记录失败的那条）；其余三条的记录照常落下
+    expect(payments.refunds).toHaveLength(4);
+    expect(record).toHaveBeenCalledTimes(4);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(
+      new Set(
+        refundEntries
+          .filter((entry) => entry.id !== failedEntry.id)
+          .map((entry) => entry.id),
+      ),
+    );
+    const refunded = payments.refunds.find(
+      (refund) => refund.idempotencyKey === failedEntry.id,
+    );
+    if (refunded === undefined) {
+      throw new Error(`refund for entry ${failedEntry.id} not found`);
+    }
+
+    // 只告警一次，是新文案：和「退款没发出」的 refund dispatch failed 分开
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `refund succeeded but record failed for entry ${failedEntry.id} (job ${first.job.id}, reference ${refunded.reference}): Error`,
+    );
+    // 不写金额和 message
+    const logged = error.mock.calls.flat().join(" ");
+    expect(logged).not.toContain("refund dispatch failed");
+    expect(logged).not.toContain(message);
+    expect(withoutIds(logged, failedEntry.id, first.job.id)).not.toContain(
+      String(failedEntry.amount),
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 网关又收到同一个幂等键的退款请求（重放），但没有新增退款
+    expect(refundCalls).toHaveBeenCalledTimes(5);
+    expect(refundCalls).toHaveBeenLastCalledWith(
+      expect.objectContaining({ idempotencyKey: failedEntry.id }),
+    );
+    expect(payments.refunds).toHaveLength(4);
+    // 记录补落，落的是网关原来那笔退款的 reference
+    expect((await repo.listGatewayRefundEntryIds()).has(failedEntry.id)).toBe(
+      true,
+    );
+    expect(record).toHaveBeenLastCalledWith({
+      ledgerEntryId: failedEntry.id,
+      jobId: first.job.id,
+      paymentIntentId: first.intentId,
+      amount: failedEntry.amount,
+      reference: refunded.reference,
+    });
+    // 补落以后不再告警
+    expect(error).toHaveBeenCalledTimes(1);
   });
 
   it("没有付款记录、付款记录还没有 PaymentIntent id 的 Job，以及 Guarantee 赔付分录：跳过，不退款也不落记录", async () => {

@@ -7,8 +7,9 @@
 // 付款记录会先于 Job 推进，succeeded / failed 的单不能把 client secret
 // 再发一遍），顺序反了会让外人从跳转结果探出 Job 状态。金额取付款记录
 // 的 price / fee 快照（发布时按 Category 费率算好，#23 验收 3），不在本页
-// 重算。没配 Stripe 公钥时不下发 client secret、也不调网关（生产没配
-// SECRET_KEY 时网关是不可用桩，调了会 500），页面显示「暂时无法付款」。
+// 重算。收款开关关着（#1452）或没配 Stripe 公钥时不下发 client secret、
+// 也不调网关（e2e 配的假 key 不能去请求 api.stripe.com），页面显示「暂时
+// 无法付款」。
 // repository.server / marketplace.server 换内存 fake，夹具复用
 // app/test/worker-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -211,7 +212,7 @@ describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
     }
   });
 
-  it("没配公钥：不调网关（生产没配 SECRET_KEY 时网关是不可用桩，调了会 500）", async () => {
+  it("没配公钥：不调网关", async () => {
     const { pay, commitLogin } = await loadPayRoute();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { job } = await seedAwaitingPaymentWithIntent(workerRouteState.repo!);
@@ -224,6 +225,29 @@ describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
 
     expect(spy).not.toHaveBeenCalled();
     expect(loaded.clientSecret).toBeUndefined();
+  });
+
+  it("收款开关关着（如 e2e 配了测试 key 但没放行）：配了公钥也不调网关，按不可付款显示（#1452）", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_1452";
+    workerRouteState.paymentCollectionAvailable = false;
+    const { job } = await seedAwaitingPaymentWithIntent(workerRouteState.repo!);
+    const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    expect(spy).toHaveBeenCalledTimes(0);
+    // 和「没配公钥」同样的不可付款数据：金额照常，付款要素都不下发。
+    expect(loaded).toMatchObject({
+      jobPriceCents: 12_000,
+      publishableKey: undefined,
+      clientSecret: undefined,
+      returnUrl: undefined,
+    });
   });
 
   it("网关查不到 intent（网关故障 / dev 重启后 Fake 不认识历史单）：不 500，按不可付款显示", async () => {

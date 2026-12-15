@@ -1,8 +1,9 @@
 // vite dev server 的启动挂点（#1352、#1454）：npm run dev 起服务前先做外部
 // 服务配置的统一判定（规则在 app/config/external-services.ts），不通过 dev
 // 就起不来。这里直接调插件的 configureServer，.env 写在临时目录里，不真的
-// 起 dev server；另外锁住两件只写在 vite.config.ts 里的事：插件确实登记进
-// 了 plugins，Vitest 的 test.env 确实把 PAYMENT_GATEWAY 设成 fake。
+// 起 dev server；另外锁住三件只写在 vite.config.ts 里的事：插件确实登记进
+// 了 plugins，Vitest 的 test.env 确实把 PAYMENT_GATEWAY 设成 fake，
+// test.exclude 确实排掉了 .sandcastle/（#1550）。
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,9 +16,20 @@ const REJECT_PREFIX = "外部服务配置校验不通过，拒绝启动：\n";
 const LIVE_SECRET_RULE =
   "- 非生产环境不允许 STRIPE_SECRET_KEY 以 sk_live_ 开头：" +
   "开发环境只能用 Stripe 测试 key（sk_test_ 前缀），正式 key 只能用在生产环境。";
+const RESTRICTED_LIVE_SECRET_RULE =
+  "- 非生产环境不允许 STRIPE_SECRET_KEY 以 rk_live_ 开头：" +
+  "开发环境只能用 Stripe 测试 key（sk_test_ 前缀），正式 key 只能用在生产环境。";
 const LIVE_PUBLISHABLE_RULE =
   "- 非生产环境不允许 STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：" +
   "开发环境只能用 Stripe 测试 key（pk_test_ 前缀），正式 key 只能用在生产环境。";
+
+/** Stripe 必填规则的报错行（#1452）：文案固定，只随变量名变。 */
+function stripeMissingRule(variable: string): string {
+  return (
+    `- Stripe 配置缺：${variable}。开发和生产都必须配 STRIPE_SECRET_KEY、STRIPE_PUBLISHABLE_KEY、` +
+    "STRIPE_WEBHOOK_SECRET（只有自动化测试用 PAYMENT_GATEWAY 选支付替身时不查）"
+  );
+}
 
 /** 短信必填规则的报错行（#1454）：文案固定，只随变量名变。 */
 function smsMissingRule(variable: string): string {
@@ -35,10 +47,14 @@ let envDir: string;
 
 beforeEach(() => {
   envDir = mkdtempSync(join(tmpdir(), "labors-vite-env-"));
-  // 宿主进程的环境不能影响判定（loadEnv 会合并 process.env）：Stripe 两个
-  // 变量先清掉，各用例自己给值。
-  vi.stubEnv("STRIPE_SECRET_KEY", undefined);
-  vi.stubEnv("STRIPE_PUBLISHABLE_KEY", undefined);
+  // 宿主进程的环境不能影响判定（loadEnv 会合并 process.env）。Stripe 的 3
+  // 个必填项开发也要求（#1452）：默认给测试假值，Stripe 的用例改由 .env 提供
+  // 时先 stubNoStripeKeysInProcessEnv()。PAYMENT_GATEWAY 必须清掉：Vitest 的
+  // test.env 设了 fake，留着的话缺 key 的检查会被跳过、用例空过。
+  vi.stubEnv("PAYMENT_GATEWAY", undefined);
+  vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_vite-config-test");
+  vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_vite-config-test");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_vite-config-test");
   // 短信的 3 个必填项开发和生产都要求（#1454）：默认给假值，可选的
   // origination 按没配给（留 undefined 的话宿主机环境里配过就会影响判定）；
   // 短信的用例自己再改。
@@ -88,9 +104,35 @@ function stubNoSmsInProcessEnv(): void {
   }
 }
 
+/**
+ * 清掉 beforeEach 在 process.env 里给的两个 Stripe key（改由 .env 提供，或者
+ * 哪里都不配）：process.env 优先于 .env。STRIPE_WEBHOOK_SECRET 留着。
+ */
+function stubNoStripeKeysInProcessEnv(): void {
+  vi.stubEnv("STRIPE_SECRET_KEY", undefined);
+  vi.stubEnv("STRIPE_PUBLISHABLE_KEY", undefined);
+}
+
 describe("vite dev 启动即做外部服务配置判定（#1352）", () => {
+  beforeEach(() => {
+    stubNoStripeKeysInProcessEnv();
+  });
+
+  it(".env 里 STRIPE_SECRET_KEY 以 rk_live_（受限正式 key）开头：dev 起不来，报错点名变量（#1452）", () => {
+    writeDotEnv(
+      "STRIPE_SECRET_KEY=rk_live_vite-config-test-marker\nSTRIPE_PUBLISHABLE_KEY=pk_test_vite-config-test\n",
+    );
+
+    const message = rejectionMessage();
+
+    expect(message).toBe(`${REJECT_PREFIX}${RESTRICTED_LIVE_SECRET_RULE}`);
+    expect(message).not.toContain("rk_live_vite-config-test-marker");
+  });
+
   it(".env 里 STRIPE_SECRET_KEY 以 sk_live_ 开头：dev 起不来，报错点名变量、不含 key", () => {
-    writeDotEnv(`STRIPE_SECRET_KEY=${LIVE_SECRET_VALUE}\n`);
+    writeDotEnv(
+      `STRIPE_SECRET_KEY=${LIVE_SECRET_VALUE}\nSTRIPE_PUBLISHABLE_KEY=pk_test_vite-config-test\n`,
+    );
 
     const message = rejectionMessage();
 
@@ -99,7 +141,9 @@ describe("vite dev 启动即做外部服务配置判定（#1352）", () => {
   });
 
   it(".env 里 STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：dev 起不来，报错点名变量、不含 key", () => {
-    writeDotEnv(`STRIPE_PUBLISHABLE_KEY=${LIVE_PUBLISHABLE_VALUE}\n`);
+    writeDotEnv(
+      `STRIPE_SECRET_KEY=sk_test_vite-config-test\nSTRIPE_PUBLISHABLE_KEY=${LIVE_PUBLISHABLE_VALUE}\n`,
+    );
 
     const message = rejectionMessage();
 
@@ -123,26 +167,33 @@ describe("vite dev 启动即做外部服务配置判定（#1352）", () => {
     expect(() => startDevServer()).not.toThrow();
   });
 
-  it(".env 里不配 Stripe：放行", () => {
+  it("哪里都不配 Stripe：dev 起不来，按顺序列出缺的 3 个（#1452）", () => {
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", undefined);
     writeDotEnv("DATABASE_URL=postgres://localhost/labors\n");
 
-    expect(() => startDevServer()).not.toThrow();
+    expect(rejectionMessage()).toBe(
+      `${REJECT_PREFIX}${["STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET"].map(stripeMissingRule).join("\n")}`,
+    );
   });
 
-  it("两个变量都是空串或只有空白（按没配算）：放行", () => {
+  it("两个 key 都是空串或只有空白（按没配算）：dev 起不来，报缺这两个", () => {
     writeDotEnv("STRIPE_SECRET_KEY=\nSTRIPE_PUBLISHABLE_KEY=\"   \"\n");
 
-    expect(() => startDevServer()).not.toThrow();
+    expect(rejectionMessage()).toBe(
+      `${REJECT_PREFIX}${stripeMissingRule("STRIPE_SECRET_KEY")}\n${stripeMissingRule("STRIPE_PUBLISHABLE_KEY")}`,
+    );
   });
 
-  it(".env 里 PAYMENT_GATEWAY=fake：dev 放行（挂点以非生产身份判定，开关只挡生产）", () => {
+  it(".env 里 PAYMENT_GATEWAY=fake：dev 放行（挂点以非生产身份判定，开关只挡生产；有开关时不查 Stripe 必填项）", () => {
     writeDotEnv("PAYMENT_GATEWAY=fake\n");
 
     expect(() => startDevServer()).not.toThrow();
   });
 
   it("正式 key 只在 shell 里导出（不在 .env 里）：同样拒绝", () => {
-    writeDotEnv("STRIPE_SECRET_KEY=sk_test_vite-config-test\n");
+    writeDotEnv(
+      "STRIPE_SECRET_KEY=sk_test_vite-config-test\nSTRIPE_PUBLISHABLE_KEY=pk_test_vite-config-test\n",
+    );
     vi.stubEnv("STRIPE_SECRET_KEY", LIVE_SECRET_VALUE);
 
     expect(rejectionMessage()).toBe(`${REJECT_PREFIX}${LIVE_SECRET_RULE}`);
@@ -232,6 +283,11 @@ describe("vite.config.ts 的登记（#1352）", () => {
   });
 
   it("Vitest 的 test.env 把 PAYMENT_GATEWAY 设成 fake（只给自动化测试的支付替身开关）", () => {
+    vi.unstubAllEnvs(); // 去掉 beforeEach 的 stub，看 test.env 原本给的值
     expect(process.env.PAYMENT_GATEWAY).toBe("fake");
+  });
+
+  it("Vitest 不收 .sandcastle/ 下的文件（#1550：其他 agent 的 worktree 会带来假失败和 PG 死锁）", () => {
+    expect(viteConfig.test?.exclude).toContain(".sandcastle/**");
   });
 });

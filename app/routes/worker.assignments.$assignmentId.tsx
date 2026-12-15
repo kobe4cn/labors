@@ -464,6 +464,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     cargoSize,
     cargoWeightKg,
     pickedUpAt,
+    // 聊天入口（#1528）：链接 href 要 assignment.id，从 loader 下发
+    //（组件不用 useParams，渲染数据统一走 loader，写法同 requester 详情的
+    // jobId）。入口无条件显示：上面已保证只有本单 Worker 能走到这里。
+    assignmentId: assignment.id,
   };
 }
 
@@ -1082,7 +1086,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1241,9 +1245,20 @@ export default function WorkerAssignmentPage() {
           </span>
         }
         actions={
-          <Button as="link" variant="secondary" to="/worker/assignments">
-            {t(lang, "worker.assignment.backToAssignments")}
-          </Button>
+          <>
+            {/* 聊天入口（#1528）：与返回按钮同为 secondary——本页的主操作
+                （签到、提交凭证）在底部固定栏，这里不放 primary。 */}
+            <Button
+              as="link"
+              variant="secondary"
+              to={`/assignments/${assignmentId}/chat`}
+            >
+              {t(lang, "chat.open")}
+            </Button>
+            <Button as="link" variant="secondary" to="/worker/assignments">
+              {t(lang, "worker.assignment.backToAssignments")}
+            </Button>
+          </>
         }
       />
       {/* 标题的原文（#807）：本页不显示 Job 描述，没有描述区的

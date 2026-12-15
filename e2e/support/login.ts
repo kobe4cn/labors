@@ -10,15 +10,25 @@ import { createOtpService } from "../../app/auth/otp-service";
 import { FakeSmsSender } from "../../app/core/fakes";
 import { repo } from "./db";
 
+/** 已登录的默认落点：三个角色的首页之一（#1524）。 */
+const ROLE_HOME_URL = /\/(requester|worker|operator)\/jobs$/;
+
 /**
- * 让 page 以 phone 登录并落到 redirectTo。发码有 60 秒限频
- * （RESEND_INTERVAL_MS），每个账号整场 e2e 只登录一次，后续步骤复用
- * 同一个 page 或 storageState。
+ * 让 page 以 phone 登录并落到 redirectTo；redirectTo 是 / 时登录后落的是
+ * 角色首页（#1524），这里只断言落在三个角色首页之一（辅助函数不知道账号
+ * 的角色），各角色落到哪个首页由 role-home.spec.ts 按角色断言。发码有
+ * 60 秒限频（RESEND_INTERVAL_MS），每个账号整场 e2e 只登录一次，后续步骤
+ * 复用同一个 page 或 storageState。
+ *
+ * landing 覆盖落点断言（字符串按 baseURL 解析）：默认就是 redirectTo（是 /
+ * 时为角色首页）。角色值是白名单外脏值的账号登录后落回 / 而不是角色首页，
+ * 这种账号要显式传 landing。
  */
 export async function login(
   page: Page,
   phone: string,
   redirectTo: string,
+  landing?: string | RegExp,
 ): Promise<void> {
   const sms = new FakeSmsSender();
   // 真实墙钟：挑战有效期从现在起算（写法同 drive-otp.ts）。
@@ -59,5 +69,7 @@ export async function login(
     },
     { phone, code, redirectTo },
   );
-  await expect(page).toHaveURL(`${origin}${redirectTo}`);
+  await expect(page).toHaveURL(
+    landing ?? (redirectTo === "/" ? ROLE_HOME_URL : `${origin}${redirectTo}`),
+  );
 }

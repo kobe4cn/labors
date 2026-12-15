@@ -5,7 +5,8 @@
 // 但 POST 403；accepted 后 canSend=false、只读提示、POST 409；跨站 POST
 // 403 且不写库；正文空 / 只有空白 / 超长 / 非字符串（File、缺字段）400
 // 且不写库；正文含 <script> 时渲染结果是转义后的文本（React 默认转义，
-// 不用 dangerouslySetInnerHTML）。
+// 不用 dangerouslySetInnerHTML）；返回详情的链接（#1528）按角色下发，
+// Operator 为 null、页面不渲染。
 // mock 夹具见 app/test/worker-routes.ts；chat.server 在本文件里单独 mock
 // （内存 ChatStore + FakeNotifier 组 createChat，与生产同构）——store 放
 // vi.hoisted 的共享对象里，同一用例内 loader / action 共用一个单例，每轮
@@ -31,6 +32,8 @@ import {
   workerRouteState,
   workerRouteTranslationModule,
 } from "../test/worker-routes";
+// 页面测试里按可访问名找链接（vitest 没有 DOM，代替 getByRole）。
+import { linkHrefsByName } from "../test/markup";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -689,6 +692,147 @@ describe("/assignments/:assignmentId/chat：Organization 的 Member（#106）", 
   });
 });
 
+// 返回详情的链接（#1528 聊天入口 1/3）：loader 按角色下发 backHref——当事
+// Worker 回 Worker 的 Assignment 详情，Requester（含组织单的 Member / admin）
+// 回 Requester 的 Job 详情，Operator 为 null。
+describe("/assignments/:assignmentId/chat loader：返回详情的链接（#1528）", () => {
+  it("当事 Worker：backHref 指向 Worker 的 Assignment 详情页", async () => {
+    const { loader, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { backHref: unknown };
+
+    expect(result.backHref).toBe(`/worker/assignments/${assignment.id}`);
+  });
+
+  it("当事 Requester：backHref 指向这张 Job 的 Requester 详情页", async () => {
+    const { loader, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { backHref: unknown };
+
+    expect(result.backHref).toBe(`/requester/jobs/${job.id}`);
+  });
+
+  it("组织单的 Member 与 admin：backHref 同样指向该 Job 的 Requester 详情页", async () => {
+    const { loader, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, org } = await seedOrgGrabbedAssignment();
+    // 这张单确实是 Organization 名下的：Requester 是 Organization 本身
+    // （ADR 0007），打开聊天的是 Member 本人而不是 requesterId。
+    expect(assignment.requesterId).toBe(org.id);
+
+    for (const userId of ["org-m1", "org-admin"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const result = (await loader(
+        chatLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { backHref: unknown };
+
+      expect(result.backHref).toBe(`/requester/jobs/${assignment.jobId}`);
+    }
+  });
+
+  // 两档权限各测一次：Operator 外壳自带侧栏，不显示返回链接。
+  it.each(["operator-1", "operator-2"])(
+    "Operator（%s）：backHref 是 null",
+    async (userId) => {
+      const { loader, commitLogin } = await loadChat();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedGeneralOperator();
+      const { assignment } = await seedGrabbedAssignment();
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      const result = (await loader(
+        chatLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { backHref: unknown };
+
+      expect(result.backHref).toBeNull();
+    },
+  );
+
+  // 返回地址只由服务端读到的 Assignment 拼，不接受查询参数里的地址：
+  // 改成优先读 ?back= 这条就会变红。
+  it("查询参数里的地址不生效：backHref 仍按服务端读到的 Assignment 拼", async () => {
+    const { loader, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      chatLoaderArgs(
+        assignment.id,
+        { Cookie: cookie },
+        "?back=%2Frequester%2Fjobs%2Fother",
+      ),
+    )) as { backHref: unknown };
+
+    expect(result.backHref).toBe(`/worker/assignments/${assignment.id}`);
+  });
+});
+
+describe("/assignments/:assignmentId/chat 页面：返回详情的链接（#1528）", () => {
+  // 按链接的可访问名找（vitest 没有 DOM，用 linkHrefsByName 代替
+  // getByRole("link", { name })）：必须恰好一个，href 就是 loader 下发的
+  // backHref（用例里的地址故意不是固定值，组件自己拼地址就会变红）。
+  it.each([
+    ["en", "worker", "/worker/assignments/a-37", "Back to details"],
+    ["zh-CN", "worker", "/worker/assignments/a-37", "返回详情"],
+    ["en", "requester", "/requester/jobs/j-9", "Back to details"],
+    ["zh-CN", "requester", "/requester/jobs/j-9", "返回详情"],
+  ] as const)(
+    "%s（%s）：顶部渲染返回链接，指向 loader 下发的 backHref",
+    async (lang, role, backHref, label) => {
+      const { Page } = await loadChat();
+
+      const markup = renderChatPage(Page, {
+        lang,
+        role,
+        canSend: true,
+        readOnly: false,
+        messages: [],
+        backHref,
+      });
+
+      expect(linkHrefsByName(markup, label)).toEqual([backHref]);
+    },
+  );
+
+  // backHref 为 null（Operator）：不渲染返回链接，也不渲染指向别处的空
+  // 链接。先确认页面主内容渲染出来了，否定断言才不是空过。
+  it.each([
+    ["en", "Chat", "Back to details"],
+    ["zh-CN", "聊天", "返回详情"],
+  ] as const)(
+    "%s：backHref 为 null（Operator）时不渲染返回链接",
+    async (lang, title, label) => {
+      const { Page } = await loadChat();
+
+      const markup = renderChatPage(Page, {
+        lang,
+        role: "operator",
+        canSend: false,
+        readOnly: false,
+        messages: [{ id: "m-1", text: "hello", mine: false }],
+        backHref: null,
+      });
+
+      // 先确认页面主内容渲染出来了（标题元素、消息正文），返回链接的
+      // 否定断言才不是空过。
+      expect(markup).toMatch(new RegExp(`<h1[^>]*>${title}</h1>`));
+      expect(markup).toContain("hello");
+      expect(linkHrefsByName(markup, label)).toEqual([]);
+    },
+  );
+});
+
 describe("/assignments/:assignmentId/chat action：门禁与输入校验", () => {
   it("Operator POST：403，不写库", async () => {
     const { action, commitLogin } = await loadChat();
@@ -871,6 +1015,9 @@ function renderChatPage(
       mine: boolean;
       translated?: string;
     }>;
+    /** #1528 返回详情的链接地址：loader 按角色下发，Operator 为 null；
+     * 缺省 null（不渲染返回链接，与改动前的形状一致）。 */
+    backHref?: string | null;
   },
 ): string {
   const Stub = createRoutesStub([
@@ -892,6 +1039,7 @@ function renderChatPage(
             isFinance: false,
             canSend: hydration.canSend,
             readOnly: hydration.readOnly,
+            backHref: hydration.backHref ?? null,
             messages: hydration.messages.map((m) => ({
               id: m.id,
               text: m.text,

@@ -1,12 +1,16 @@
 // Stripe 适配器（ADR 0010：separate charges and transfers，平台是收款方，
 // 不用 on_behalf_of，也不用 transfer_data；#515 收款三方法；#1122 加
 // Organization 绑定付款方式的 SetupIntent 操作与离线扣款结果；#1317 加
-// Customer 幂等键与 SetupIntent 不存在的错误分类）。
-// #1010 起由 app/core/marketplace.server.ts 接线：生产配了
-// STRIPE_SECRET_KEY 时用本适配器，收款开关另要求 STRIPE_PUBLISHABLE_KEY
-// 也配了；开发仍用 Fake。#1451 起接线处把可选的 STRIPE_API_BASE 经
-// parseApiBaseUrl 校验后作为 apiBase 传入：配了就把 SDK 的请求发到这个
-// 地址（本机 http 地址给测试替身用），不配用 SDK 的官方地址。
+// Customer 幂等键与 SetupIntent 不存在的错误分类；#1474 退款的 metadata
+// 带账本分录 id）。
+// #1010 起由 app/core/marketplace.server.ts 接线；#1452 起 dev 和生产都用
+// 本适配器（只有 Vitest 经 PAYMENT_GATEWAY=fake 用 Fake）。#1451 起接线处
+// 把可选的 STRIPE_API_BASE 经 parseApiBaseUrl 校验后作为 apiBase 传入：
+// 配了就把 SDK 的请求发到这个地址（本机 http 地址给测试替身用），不配用
+// SDK 的官方地址。注意 host 只影响 api.stripe.com 上的接口：文件上传
+//（files.stripe.com）、Connect OAuth（connect.stripe.com）等走 Stripe 的
+// 专用主机，不受它影响；本适配器目前用不到这些接口，以后接入时要另想
+// 怎么指向替身。
 //
 // charge（改价、加价的补扣）与 payout（真实 Payout，#24）不在 #23 范围内，
 // 调用直接抛错，不做任何替代实现。
@@ -335,15 +339,22 @@ export function createStripeGateway(
     },
 
     async refund(input: RefundInput): Promise<{ reference: string }> {
+      const params: Stripe.RefundCreateParams = {
+        payment_intent: input.paymentIntentId,
+        amount: input.amount,
+      };
+      if (input.ledgerEntryId !== null) {
+        // 分录 id 写进网关退款的 metadata，用来对账（#1474）：幂等键只存
+        // 24 小时，过期后的重放会真的再退一次，到时候按它查出重复退款。
+        // 只放分录 id，不放个人信息或金额；没有分录的路径传 null，整个
+        // 不带 metadata
+        params.metadata = { ledgerEntryId: input.ledgerEntryId };
+      }
       let refund: Stripe.Refund;
       try {
-        refund = await stripe.refunds.create(
-          {
-            payment_intent: input.paymentIntentId,
-            amount: input.amount,
-          },
-          { idempotencyKey: input.idempotencyKey },
-        );
+        refund = await stripe.refunds.create(params, {
+          idempotencyKey: input.idempotencyKey,
+        });
       } catch (error) {
         // charge_already_refunded 是 Stripe 明确回答「这笔已经全额退过
         // 了」（#1341）：幂等键只存 24 小时，过期后的重放网关不再认键，

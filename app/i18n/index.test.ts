@@ -338,6 +338,16 @@ describe("i18n 字典", () => {
     ).toBe("说明里有无法保存的特殊字符，请删掉后再提交。");
   });
 
+  // #1528 聊天入口 1/3：Worker Assignment 详情页的「聊天」入口与聊天页的
+  // 返回详情链接。两个 key 放在 chat.*（入口在 Worker 和 Requester 两边的
+  // 详情页上，不属于某个角色的字典）；zh-CN 按 GLOSSARY 的统一译名。
+  it("chat.open / chat.backToDetail 在 en 和 zh-CN 下都有文案（#1528）", () => {
+    expect(t("en", "chat.open")).toBe("Chat");
+    expect(t("zh-CN", "chat.open")).toBe("聊天");
+    expect(t("en", "chat.backToDetail")).toBe("Back to details");
+    expect(t("zh-CN", "chat.backToDetail")).toBe("返回详情");
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });
