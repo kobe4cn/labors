@@ -9019,17 +9019,22 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
-  // #1441（票面 Browser check 的沉淀）：财务在批次明细页逐行登记转账结果。
+  // #1441、#1442（两张票面 Browser check 的沉淀）：财务在批次明细页登记转账
+  // 结果——逐行（#1441）与全批（#1442）。
   // 紧接在 #1295 之后、#1523 之前：必须在 #686 收入页用例之后——它断言
   // #376 那一批「待转账不算已打款」（已打款累计 NZ$0.00）；operatorPage 在
   // #1295 用例末已登录 operator-1（finance）。不能排到 describe 最后：
   // 后面的 #1595（另派返修全程）会给 worker-2 记一笔返修费，本用例第二批
-  // Run payout 断言只有 1 个 Worker、NZ$120.00，排在它后面会多出一行。先看
-  // 被拒的提交（转账失败不填原因：400、行与账本都不动），再登记已转账；
-  // 第二批由 #1295 用例全额付款的 Worker 经页面 Run payout 建出，走
-  //「转账失败」。登记与账本分录同事务（ADR 0015）：已转账记
-  // PAYOUT_PENDING → PAIDOUT，Worker 收入页的已打款累计随之增加。
-  test("批次明细页：转账失败不填原因被拒且行不变；登记已转账 / 转账失败后行显示操作人、时间与流水号或原因；Worker 收入页已打款累计增加（#1441）", async () => {
+  // Run payout 断言只有 1 个 Worker、NZ$120.00，排在它后面会多出一行。
+  // 第一批（worker-1 一行）先看被拒的提交（全批与逐行的「转账失败」不填
+  // 原因：400、行与账本都不动），再逐行登记已转账，然后「全批已转账」——
+  // 这一行已经登记过，登记 0 行、跳过 1 行，流水号不变。第二批由 #1295
+  // 用例全额付款的 Worker 经页面 Run payout 建出，走逐行「转账失败」；
+  // 失败把应付退回，第三次 Run payout 给同一个 Worker 再建一批，走
+  //「全批已转账」（登记 1 行、跳过 0 行）。登记与账本分录同事务
+  // （ADR 0015）：已转账记 PAYOUT_PENDING → PAIDOUT，Worker 收入页的
+  // 已打款累计随之增加。
+  test("批次明细页：全批 / 逐行的转账失败不填原因被拒且行不变；逐行登记已转账 / 转账失败、全批登记已转账后行显示操作人、时间与流水号或原因；全部登记过后再全批是登记 0 行、跳过 N 行；Worker 收入页已打款累计增加（#1441、#1442）", async () => {
     const page = operatorPage!;
     const batchPath = `/operator/payouts/${payoutBatchId}`;
     // 登记表单（<Form method="post">）POST 到本路由的 .data。
@@ -9064,6 +9069,34 @@ test.describe.serial("主链路", () => {
     });
     await expect(transferForm).toHaveCount(1);
     await expect(failForm).toHaveCount(1);
+    // 全批登记的两个表单（#1442）在表格上方，不带 lineId：按 hidden intent
+    // 区分——按钮文案随语言变，第三批切到 zh-CN 后还要用同一个定位。
+    const batchTransferForm = page.locator(
+      'form:has(input[name="intent"][value="batch-paid"])',
+    );
+    const batchFailForm = page.locator(
+      'form:has(input[name="intent"][value="batch-failed"])',
+    );
+    await expect(batchTransferForm).toHaveCount(1);
+    await expect(batchFailForm).toHaveCount(1);
+    await expect(batchTransferForm.getByRole("button")).toHaveText(
+      "Mark all as transferred",
+    );
+    await expect(batchFailForm.getByRole("button")).toHaveText(
+      "Mark all as transfer failed",
+    );
+
+    // 「全批转账失败」不填原因：400，原因必填的固定文案；这一行仍是待
+    // 转账，一行都没登记。
+    const batchRejectedPost = recordPost(batchPath);
+    await batchFailForm.getByRole("button").click();
+    expect((await batchRejectedPost).status()).toBe(400);
+    await expect(page.getByRole("alert")).toHaveText(
+      "Enter a failure reason before marking the whole batch as transfer failed.",
+    );
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Pending transfer");
+    expect(await resultsOn(payoutLineId)).toEqual([]);
+    expect(await lineOf(payoutLineId)).toMatchObject({ status: "pending" });
 
     // 「转账失败」不填原因：400，表格上方是原因必填的固定文案（不回显
     // 原文）；行仍是待转账，登记记录与账本都没动。
@@ -9106,6 +9139,20 @@ test.describe.serial("主链路", () => {
         operatorId: "operator-1",
       },
     ]);
+    expect(await paidOutAmountsOf("worker-1")).toEqual([10_766]);
+
+    // 这一行已经登记过，再点「全批已转账」：不报错，提示登记 0 行、跳过
+    // 1 行；这一行的流水号还是逐行登记的 TX123，账本没有新分录。
+    const batchSkippedPost = recordPost(batchPath);
+    await batchTransferForm.getByRole("button").click();
+    expect((await batchSkippedPost).status()).toBe(200);
+    await expect(page.getByRole("status")).toHaveText(
+      "Lines recorded: 0, lines skipped: 1",
+    );
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Transferred");
+    await expect(record.locator("dd")).toContainText(["Operator 1", /\d{4}/, "TX123"]);
+    expect(await lineOf(payoutLineId)).toMatchObject({ status: "paid" });
+    expect(await resultsOn(payoutLineId)).toHaveLength(1);
     expect(await paidOutAmountsOf("worker-1")).toEqual([10_766]);
 
     // 第二批：给 #1295 用例全额付款的 Worker 存银行账户（账号合法、虚构），
@@ -9244,9 +9291,95 @@ test.describe.serial("主链路", () => {
       await expect(drawer).toBeHidden();
     }
 
+    // 第三批：转账失败把应付退回（PAYOUT_PENDING → PAYABLE），再 Run payout
+    // 给同一个 Worker 建一批，用「全批已转账」带流水号登记。
+    await page.goto("/operator/payouts");
+    await expect(runButton).toBeEnabled();
+    const payoutsBeforeThird = await repo.listPayouts();
+    await runButton.click();
+    await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
+    await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
+    const thirdPost = recordPost("/operator/payouts");
+    await dialog
+      .getByRole("button", { name: "Confirm payout NZ$120.00" })
+      .click();
+    await thirdPost;
+    await expect(dialog).toBeHidden();
+    const thirdCreated = (await repo.listPayouts()).filter(
+      (payout) => !payoutsBeforeThird.some((before) => before.id === payout.id),
+    );
+    expect(thirdCreated).toHaveLength(1);
+    const thirdBatchPath = `/operator/payouts/${thirdCreated[0]!.id}`;
+    const thirdLines = (await repo.listPayoutLines()).filter(
+      (batchLine) => batchLine.payoutId === thirdCreated[0]!.id,
+    );
+    expect(thirdLines).toMatchObject([
+      { workerId: financeConfirmedWorkerId, status: "pending", amount: 12_000 },
+    ]);
+    const thirdLineId = thirdLines[0]!.id;
+
+    await page.goto(thirdBatchPath);
+    const thirdRow = page.getByRole("table").locator("tbody tr");
+    await expect(thirdRow).toHaveCount(1);
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    await batchTransferForm
+      .getByLabel("Bank reference (optional, written to every line)")
+      .fill("TX-BATCH");
+    const thirdPaidPost = recordPost(thirdBatchPath);
+    await batchTransferForm.getByRole("button").click();
+    expect((await thirdPaidPost).status()).toBe(200);
+    await expect(page.getByRole("status")).toHaveText(
+      "Lines recorded: 1, lines skipped: 0",
+    );
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("Transferred");
+    const thirdRecord = thirdRow.getByRole("cell").nth(8);
+    await expect(thirdRecord.locator("dt")).toHaveText([
+      "Operator",
+      "Recorded at",
+      "Bank reference",
+    ]);
+    await expect(thirdRecord.locator("dd")).toContainText([
+      "Operator 1",
+      /\d{4}/,
+      "TX-BATCH",
+    ]);
+    expect(await lineOf(thirdLineId)).toMatchObject({ status: "paid" });
+    expect(await resultsOn(thirdLineId)).toMatchObject([
+      { outcome: "paid", bankReference: "TX-BATCH", operatorId: "operator-1" },
+    ]);
+    expect(await paidOutAmountsOf(financeConfirmedWorkerId)).toEqual([12_000]);
+
+    // zh-CN：全批登记的按钮、输入框标签与结果提示是中文；再点一次「全批
+    // 已转账」是登记 0 行、跳过 1 行，流水号不变。看完切回 en，不把语言
+    // 偏好漏给后面的 spec。
+    await switchLang(page, "zh-CN", thirdBatchPath);
+    await expect(batchTransferForm.getByRole("button")).toHaveText(
+      "全批已转账",
+    );
+    await expect(
+      batchTransferForm.getByLabel("银行流水号（选填，每一行都记这一个）"),
+    ).toHaveValue("");
+    const thirdSkippedPost = recordPost(thirdBatchPath);
+    await batchTransferForm.getByRole("button").click();
+    expect((await thirdSkippedPost).status()).toBe(200);
+    await expect(page.getByRole("status")).toHaveText(
+      "已登记 0 行，跳过 1 行",
+    );
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("已转账");
+    await expect(thirdRecord.locator("dd")).toContainText([
+      "运营 1",
+      /\d{4}/,
+      "TX-BATCH",
+    ]);
+    expect(await resultsOn(thirdLineId)).toHaveLength(1);
+    await switchLang(page, "en", thirdBatchPath);
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("Transferred");
+
     // Worker 收入页的「已打款累计」按 PAIDOUT 余额算（#1308）：登记成
     // 已转账后增加这一行的金额（NZ$0.00 → NZ$107.66）；转账失败的那一批
-    // 不算。
+    // 不算，第三批是另一个 Worker 的，不进 worker-1 的累计。
     const worker = workerPage!;
     await switchLang(worker, "en", "/worker/earnings");
     const cards = worker.locator("div.grid > div");
