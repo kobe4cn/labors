@@ -6,7 +6,14 @@
 //
 // 默认对任何请求回 503（上游不可用）：适配器按 ADR 0011 的失败处理退回
 // 「不可用」，e2e 的业务结果和凭据没配时一样。需要成功响应的用例
-// （#1158 的补全候选）用 route(pathname, handler) 另注册。
+// （#1158 的补全候选）用 route(pathname, handler) 另注册；Stripe 退款
+// 接口用 routeStripeRefunds(stub)（#1573）。
+//
+// 记录（跨进程经控制路由读，见 startExternalApiStub）：每条上游请求的
+// 方法、pathname 和原始请求体。仍然不记查询串和请求头——查询串里有
+// API key、用户输入的地址，请求头里有 secret。请求体会原样进记录，测试
+// 里只按字段取用（例如退款的 payment_intent、amount、metadata），不要
+// 把整条记录打进断言输出：别的接口的请求体可能带用户内容。
 //
 // 这是测试 runner 进程而不是 Web 进程，进程内状态不受「Web 服务多实例」
 // 的约束。测试见 scripts/external-api-stub.test.ts。
@@ -20,6 +27,15 @@ import {
 /** 控制路由的路径前缀：这些请求是测试进程来读记录的，不算上游请求。 */
 const CONTROL_PREFIX = "/__stub/";
 const REQUESTS_PATH = "/__stub/requests";
+const REQUEST_BODIES_PATH = "/__stub/request-bodies";
+
+/** 一条上游请求的记录：方法、pathname（不含查询串）和原始请求体。 */
+export interface ExternalApiRequestRecord {
+  method: string;
+  pathname: string;
+  /** 原始请求体按 utf8 解码；GET 等不带请求体时是空串。 */
+  body: string;
+}
 
 export interface ExternalApiRequest {
   method: string;
@@ -46,7 +62,8 @@ export interface ExternalApiStub {
   baseUrl: string;
   /**
    * 收到的上游请求的 pathname（不含查询串、请求头），按到达顺序；控制
-   * 路径下的请求不计入。跨进程读它用控制路由 GET /__stub/requests。
+   * 路径下的请求不计入。跨进程读它用控制路由 GET /__stub/requests；要
+   * 方法、pathname 和请求体用 GET /__stub/request-bodies。
    */
   readonly requests: readonly string[];
   /** 给一个 pathname 注册处理函数（整段相等才算命中），之后的请求交给它。 */
@@ -74,11 +91,37 @@ export function addressFinderEnv(stub: ExternalApiStub): {
  * 起桩：监听 127.0.0.1 的随机端口（不对外网暴露）。close() 由调用方在
  * 清理路径上负责调——包括失败和被信号中断的路径，否则 runner 退不干净。
  */
+/**
+ * 让桩应答 Stripe 的退款接口（#1573）：之后 POST /v1/refunds 回一笔 Stripe
+ * 形状的成功退款——amount、payment_intent 取自请求体，id 是每个桩自增的
+ * re_e2e_<n>。只给测试进程里的 Stripe 网关用（createStripeGateway 的
+ * apiBase 指向桩）：服务进程的收款开关关着，不会打到这里。
+ */
+export function routeStripeRefunds(stub: ExternalApiStub): void {
+  let nextId = 0;
+  stub.route("/v1/refunds", ({ body }) => {
+    const form = new URLSearchParams(body.toString("utf8"));
+    nextId += 1;
+    return {
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: `re_e2e_${nextId}`,
+        object: "refund",
+        status: "succeeded",
+        amount: Number(form.get("amount")),
+        payment_intent: form.get("payment_intent"),
+      }),
+    };
+  });
+}
+
 export function startExternalApiStub(): Promise<ExternalApiStub> {
-  const requests: string[] = [];
+  // 记录只有这一份：requests 和控制路由 GET /__stub/requests 是它的
+  // pathname 投影，GET /__stub/request-bodies 给出整条。
+  const records: ExternalApiRequestRecord[] = [];
   const routes = new Map<string, ExternalApiRouteHandler>();
   const server = createServer((req, res) => {
-    void handle(req, res, baseUrl, requests, routes);
+    void handle(req, res, baseUrl, records, routes);
   });
   let closing: Promise<void> | undefined;
   let baseUrl = "";
@@ -97,7 +140,9 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
       baseUrl = `http://127.0.0.1:${address.port}`;
       resolve({
         baseUrl,
-        requests,
+        get requests(): readonly string[] {
+          return records.map((record) => record.pathname);
+        },
         route: (pathname, handler) => {
           routes.set(pathname, handler);
         },
@@ -112,20 +157,22 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
   baseUrl: string,
-  requests: string[],
+  records: ExternalApiRequestRecord[],
   routes: ReadonlyMap<string, ExternalApiRouteHandler>,
 ): Promise<void> {
   const url = parseUrl(req.url, baseUrl);
-  // 控制路由：给另一个进程（Playwright）读请求记录用，不计入记录。
+  // 控制路由：给另一个进程（Playwright）读请求记录用，不计入记录。只认
+  // 两个控制路由的 GET，控制路径下的其余请求 404（不是上游不可用的 503）。
   if (url !== undefined && url.pathname.startsWith(CONTROL_PREFIX)) {
     if (req.method === "GET" && url.pathname === REQUESTS_PATH) {
-      const body = JSON.stringify(requests);
-      res
-        .writeHead(200, {
-          "Content-Type": "application/json; charset=utf-8",
-          "Content-Length": Buffer.byteLength(body),
-        })
-        .end(body);
+      respondJson(
+        res,
+        records.map((record) => record.pathname),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname === REQUEST_BODIES_PATH) {
+      respondJson(res, records);
       return;
     }
     res.writeHead(404).end();
@@ -147,9 +194,13 @@ async function handle(
     res.writeHead(400).end();
     return;
   }
-  // 只记 pathname：查询串里有 key，请求头里有 secret 和用户输入的地址，
-  // 记录会经控制路由读进测试输出，这些都不能进去。
-  requests.push(url.pathname);
+  // 只记方法、pathname 和请求体：查询串里有 key，请求头里有 secret 和
+  // 用户输入的地址，记录会经控制路由读进测试输出，这些都不能进去。
+  records.push({
+    method: req.method ?? "",
+    pathname: url.pathname,
+    body: body.toString("utf8"),
+  });
 
   const handler = routes.get(url.pathname);
   if (handler === undefined) {
@@ -176,6 +227,17 @@ async function handle(
     headers["Content-Type"] = result.contentType;
   }
   res.writeHead(result.status ?? 200, headers).end(result.body);
+}
+
+/** 控制路由的应答：200 加 JSON（UTF-8），Content-Length 按字节算。 */
+function respondJson(res: ServerResponse, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res
+    .writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": Buffer.byteLength(body),
+    })
+    .end(body);
 }
 
 /** 请求行里的地址配上桩自己的 origin 来解析；解析不了返回 undefined。 */
