@@ -1,4 +1,4 @@
-// 调度进程的启动挂点（#1352、#1380）：npm run scheduler 启动时先做外部服务
+// 调度进程的启动挂点（#1352、#1380、#1360）：npm run scheduler 启动时先做外部服务
 // 配置的统一判定，不通过就以退出码 1 失败、stderr 点名变量，还没连库、没起定时器。
 // scheduler-cli.ts 有顶层副作用（import 时 main 就跑，成功后常驻），不能在
 // 测试进程里 import；照 app/env.server.test.ts 的做法用 tsx 子进程真实运行
@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-import { SMS_REQUIRED_ENV_VARS } from "./config/external-services";
+import { ADDRESS_LOOKUP_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./config/external-services";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./worker/bank-account-crypto.server";
 
@@ -39,13 +39,16 @@ function smsMissingRule(variable: string): string {
 
 // 短信的假值带标记（scheduler-test-fake）：断言 stderr 不回显已配变量的值。
 const CHILD_SMS_FAKE_VALUE = "scheduler-test-fake";
+// 地址补全凭据的假值同理。
+const CHILD_ADDRESS_FAKE_VALUE = "scheduler-test-address-fake";
 
 // 子进程里不读宿主机的 .env、也不连库：相关变量全部显式给值（空串也算
 // 给了值——留 undefined 的话各模块会去读 .env，见 repository.server.ts 的
 // getServerPool）。PATH / HOME 之外的环境变量一概不继承。短信的 3 个必填项
 // 开发和生产都要求（#1454，没有日志退路），所以默认给假值；可选的
 // AWS_SMS_ORIGINATION_IDENTITY 按没配给，要测缺配置的用例自己置空。Stripe 的
-// 3 个必填项同理（#1452，开发和生产都要求），给测试前缀的假值。
+// 3 个必填项同理（#1452，开发和生产都要求），给测试前缀的假值。地址补全
+// 的 2 个凭据同理（#1360，开发和生产都要求）。
 const CHILD_BASE_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "",
   HOME: process.env.HOME ?? "",
@@ -57,6 +60,8 @@ const CHILD_BASE_ENV: Record<string, string> = {
   STRIPE_SECRET_KEY: "sk_test_scheduler-test-fake",
   STRIPE_PUBLISHABLE_KEY: "pk_test_scheduler-test-fake",
   STRIPE_WEBHOOK_SECRET: "whsec_scheduler-test-fake",
+  ADDRESSFINDER_KEY: `${CHILD_ADDRESS_FAKE_VALUE}-key`,
+  ADDRESSFINDER_SECRET: `${CHILD_ADDRESS_FAKE_VALUE}-secret`,
 };
 
 /** 跑一次调度进程，返回退出码和 stderr（子进程起不来或被杀掉都会让用例失败）。 */
@@ -235,5 +240,49 @@ describe("调度进程启动即校验 Stripe 必填项（#1452）", () => {
         "（只有自动化测试用 PAYMENT_GATEWAY 选支付替身时不查）\n",
     });
     expect(stderr).not.toContain("scheduler-test-fake");
+  });
+});
+
+// #1360（#1302 的 D3，ADR 0016）：调度进程不查地址，但走的是同一个判定，
+// 开发和生产缺 ADDRESSFINDER_KEY / ADDRESSFINDER_SECRET 同样起不来——没有
+// 「全不配就关闭补全」的退路。
+describe("调度进程启动即校验地址补全凭据（#1360）", () => {
+  it.each(ADDRESS_LOOKUP_ENV_VARS)(
+    "生产缺 %s：退出码 1，stderr 只点名它、不含已配凭据的值",
+    (missing) => {
+      // 另一个凭据用 CHILD_BASE_ENV 的假值，只把 missing 显式置空。
+      const { status, stderr } = runScheduler({
+        NODE_ENV: "production",
+        PAYMENT_GATEWAY: "",
+        BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+        [missing]: "",
+      });
+
+      expect({ status, stderr }).toEqual({
+        status: 1,
+        stderr:
+          `${REJECT_PREFIX}- 地址补全配置缺：${missing}。开发和生产都必须配 ` +
+          "ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET\n",
+      });
+      expect(stderr).not.toContain(CHILD_ADDRESS_FAKE_VALUE);
+    },
+  );
+
+  it("非生产两个凭据全不配：退出码 1，stderr 按顺序列出 2 条", () => {
+    const { status, stderr } = runScheduler({
+      NODE_ENV: "development",
+      PAYMENT_GATEWAY: "",
+      ADDRESSFINDER_KEY: "",
+      ADDRESSFINDER_SECRET: "",
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr:
+        `${REJECT_PREFIX}- 地址补全配置缺：ADDRESSFINDER_KEY。开发和生产都必须配 ` +
+        "ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET\n" +
+        "- 地址补全配置缺：ADDRESSFINDER_SECRET。开发和生产都必须配 " +
+        "ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET\n",
+    });
   });
 });

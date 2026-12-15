@@ -6,10 +6,11 @@
 // 这一个脚本的源码里，脚本一 import 就 build、起服务，没法经公开接口观察，
 // 所以照 app/conventions.test.ts 的做法读源码断言。
 //
-// 地址补全接线（#1358，#1302 的 E2）同理：冒烟没有用例打地址查询，把
-// spawnServer 里的 ADDRESSFINDER_* 换回显式置空（补全关闭）或漏起外部服务
-// 桩，冒烟照样全绿——而服务进程会带着没校验过的上游地址、或回落去读本地
-// .env 里的真 Key。
+// 地址补全接线（#1358、#1360，#1302 的 E2）同理：冒烟没有用例打地址查询，
+// 把 spawnServer 里的 ...addressFinderEnv(apiStub()) 换成不带上游地址的假
+// 凭据、或漏起外部服务桩，冒烟照样全绿——而服务进程会带着假 Key 去请求
+// 官方地址。（显式置空 ADDRESSFINDER_KEY / ADDRESSFINDER_SECRET 不会全绿：
+// #1360 起缺凭据拒绝启动。）
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
@@ -58,7 +59,7 @@ describe("smoke:prod 的地址补全接线", () => {
     expect(overrides).toBeGreaterThan(addressFinder);
   });
 
-  it("不再显式置空 ADDRESSFINDER_KEY / ADDRESSFINDER_SECRET：置空会把补全关掉", () => {
+  it("凭据和上游地址只经 addressFinderEnv(apiStub()) 给一次（显式置空凭据服务起不来，#1360）", () => {
     expect(source).not.toMatch(/ADDRESSFINDER_(KEY|SECRET)\s*:/);
     expect(source.match(/\.\.\.addressFinderEnv\(apiStub\(\)\)/g)).toHaveLength(1);
   });

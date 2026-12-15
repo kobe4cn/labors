@@ -4,9 +4,8 @@
 // suburb / city 映射成 LINZ 中心点表的规范名（ADR 0009），映射不到返回
 // unmatched + 上游给的街道和邮编（#969 部分 2，原 #955；suburb / city
 // 仍不回上游原名——查不到的 suburb 填进表单会发布出 Service Area
-// 外的 Job，留给手动填）。服务不可用或没配 Key 返回
-// unavailable（200）：补全是增强，不能把发布页拖成 500。地址是隐私数据：
-// 不写日志、响应不进共享缓存。
+// 外的 Job，留给手动填）。上游不可用返回 unavailable（200）：补全是增强，
+// 不能把发布页拖成 500。地址是隐私数据：不写日志、响应不进共享缓存。
 import { data } from "react-router";
 import type { Route } from "./+types/requester.address-lookup";
 
@@ -62,9 +61,10 @@ export function parseLookupId(v: unknown): string | undefined {
 export async function action({ request }: Route.ActionArgs) {
   // 跨站 POST 不能拿用户会话去查地址：先挡来源（资源路由没有 default，
   // return 裸 403 即可，写法同 app/routes/logout.tsx）。再挡角色，之后才
-  // 组装 AddressLookup——只配一个凭据时 getServerAddressLookup 抛错走
-  // 500，不吞成 unavailable，也不先用 isAddressLookupConfigured() 预判
-  //（#938 验收后续项：那会在生产环境静默关掉补全）。
+  // 组装 AddressLookup——凭据缺任何一个时 getServerAddressLookup 抛错走 500，
+  // 不吞成 unavailable：缺 key 是配置错误，不该静默关掉补全（#938 验收
+  // 后续项）。缺 key 的进程在启动挂点就已经起不来（#1360），走到这里的
+  // 只有不经启动挂点的调用方。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
     return forbidden;

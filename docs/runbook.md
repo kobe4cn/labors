@@ -491,28 +491,36 @@ Webhook 原路全额退回，幂等键 `pf-refund:<jobId>`，没有分录、不�
   幂等键还在 24 小时有效期内时重放拿回的还是原来那一笔，所以要等首次
   退款满 24 小时之后再删。
 
-## 地址补全配置（#441、#1358）
+## 地址补全配置（#441、#1358、#1360）
 
 发布 Job 时输入地址的自动补全走 AddressFinder NZ（ADR 0011）。两个凭据
-`ADDRESSFINDER_KEY` / `ADDRESSFINDER_SECRET` 可选，要么全配、要么全不配：
-全不配时补全关闭，发布页退回手动输入，开发和生产都照常发布；只配一个是
-配置错误，开发和生产都抛错，报错只列变量名。`.env.example` 有注释模板。
+`ADDRESSFINDER_KEY` / `ADDRESSFINDER_SECRET` **开发和生产都必须配**（#1360，
+ADR 0016）：缺任何一个都拒绝启动，报错只列变量名、不带值；没有「全不配就
+关闭补全」的退路，发布页的补全恒开启。dev 用单独申请的 dev key，不用生产
+的 key。判定在 `app/config/external-services.ts`，三个启动挂点（生产 Web、
+vite dev、调度进程）都查。`.env.example` 有注释模板。
 
+- **缺凭据起不来**：启动日志里有
+  `地址补全配置缺：ADDRESSFINDER_KEY。开发和生产都必须配 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET`
+  这样的行（缺哪个点哪个）。排查：在配置源里补上缺的变量，再重启进程。
+  调度进程（`npm run scheduler`）自己不查地址，但走同一个判定，同样要配。
+- **上游请求失败**（超时、非 2xx，包括 key 无效或额度用完时上游的 4xx）：
+  适配器不抛错，发布页停用补全、退回手动输入，Job 照常发布（ADR 0011
+  「失败处理」）。这和「缺 key」是两回事：缺 key 启动就报错，走不到这里。
+  排查：Requester 在发布页输入地址后候选一直是 0，就看
+  `/requester/address-lookup` 的响应是不是 `{ status: "unavailable" }`，再核对
+  key 是否有效、额度是否用完。
 - **可选的上游地址 `ADDRESSFINDER_API_BASE`**（#1358）：把补全的 autocomplete /
   metadata 请求发到指定地址，只给本机的测试替身用（e2e 和 `npm run smoke:prod`
   就是这样指向进程内的桩，`scripts/external-api-stub.ts`）。必须是
   `https://主机[:端口]`，或本机的 `http://127.0.0.1[:端口]` /
   `http://localhost[:端口]`，不带路径、查询、片段和用户名。不配或留空用官方
-  地址 `https://api.addressfinder.nz`，生产正常运行不要配。只在两个凭据都
-  配了时才读：凭据全不配时它不生效，也不报错。
-- **配了不合规的值**：开发和生产都在第一次组装地址补全时抛错，报错只写变量名
-  `ADDRESSFINDER_API_BASE` 和规则、不带值。服务照常启动（启动判定目前不查
-  这个变量，#1360 起加），之后 Requester 打开发布页 `/requester/jobs/new`
-  得到 500（错误页「Something went wrong」），发布页的地址查询
-  `/requester/address-lookup` 也是 500，其余页面不受影响。排查：在日志里搜
-  `ADDRESSFINDER_API_BASE`，在配置源里改成合规的地址或删掉，再重新部署或
-  重启 Web 实例。
+  地址 `https://api.addressfinder.nz`，生产正常运行不要配。
+- **`ADDRESSFINDER_API_BASE` 配了不合规的值**：开发和生产都拒绝启动，报错只写
+  变量名 `ADDRESSFINDER_API_BASE` 和规则、不带值（启动时校验，和
+  `STRIPE_API_BASE` 同一条规则；组装地址补全时用同一个函数再校验一次，给不
+  经启动挂点的调用方兜底）。排查：在启动日志里搜 `ADDRESSFINDER_API_BASE`，
+  在配置源里改成合规的地址或删掉，再重新部署或重启 Web 实例。
 - **判定位置**：`app/config/api-base-url.ts`（`parseApiBaseUrl`），和上面
   `STRIPE_API_BASE` 是同一个函数、同一套规则；接线在
-  `app/address/address-lookup.server.ts`。补全请求本身失败（上游超时、非 2xx）
-  不走这里：适配器不抛错，发布页退回手动输入（ADR 0011）。
+  `app/address/address-lookup.server.ts`。

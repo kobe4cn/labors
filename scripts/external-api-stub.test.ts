@@ -1,15 +1,14 @@
 // 进程内外部服务桩（#1358，#1302 的 E2）的测试：真连接 127.0.0.1 的桩，
 // 走 fetch 断言它的 HTTP 契约；另有一组让真实的接线（getServerAddressLookup）
 // 和真实的 AddressFinder 适配器打到桩上，证明 e2e / smoke:prod 配上
-// addressFinderEnv(stub) 之后「补全开启、上游一律失败」——这正是 e2e 里
-// 「候选为 0、手填地址照常往下走」的前提。
+// addressFinderEnv(stub) 之后「补全照常组装、上游一律失败」——这正是 e2e
+// 里「候选为 0、手填地址照常往下走」的前提。补全不再按是否配置开关
+//（#1360：缺 key 启动就报错），这组变量是让进程起得来的前提。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   closeServerAddressLookup,
   getServerAddressLookup,
-  isAddressLookupConfigured,
-  unavailableAddressLookup,
 } from "../app/address/address-lookup.server";
 import { parseApiBaseUrl } from "../app/config/api-base-url";
 import {
@@ -290,14 +289,14 @@ describe("addressFinderEnv", () => {
     ).toBe(stub.baseUrl);
   });
 
-  it("配上这组变量后补全开启：真实适配器打到桩，两个端点都得到 { ok: false }", async () => {
+  it("配上这组变量后补全组装成功：真实适配器打到桩，两个端点都得到 { ok: false }", async () => {
     const env = addressFinderEnv(stub);
     for (const [name, value] of Object.entries(env)) {
       vi.stubEnv(name, value);
     }
-    expect(isAddressLookupConfigured()).toBe(true);
     const lookup = getServerAddressLookup();
-    expect(lookup).not.toBe(unavailableAddressLookup);
+    // 组装成功、走的是真适配器：下面的 stub.requests 断言证明两个请求
+    // 真的打到了桩上。
     expect(await lookup.suggest("1 Queen")).toEqual({ ok: false });
     expect(await lookup.details("pxid-1")).toEqual({ ok: false });
     // 桩收到了两个上游请求，记录里没有查询串里的 key 和地址。

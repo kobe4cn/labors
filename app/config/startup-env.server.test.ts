@@ -59,11 +59,41 @@ describe("startupEnv（#1397 验收：.env 里的开关不能绕过启动判定�
             STRIPE_SECRET_KEY: "sk_test_startup-env",
             STRIPE_PUBLISHABLE_KEY: "pk_test_startup-env",
             STRIPE_WEBHOOK_SECRET: "whsec_startup-env",
+            // 地址补全的 2 个凭据（#1360）同理。
+            ADDRESSFINDER_KEY: "test-address-key",
+            ADDRESSFINDER_SECRET: "test-address-secret",
           },
           path,
         ),
       }),
     ).not.toThrow();
+  });
+
+  it("生产缺 ADDRESSFINDER_SECRET：显式置空的不被 .env 顶掉，只报缺它；没传的 ADDRESSFINDER_KEY 从 .env 补上（#1360）", () => {
+    const path = dotenv("ADDRESSFINDER_KEY=from-file\nADDRESSFINDER_SECRET=from-file\n");
+    expect(() =>
+      assertExternalServices({
+        production: true,
+        env: startupEnv(
+          {
+            PAYMENT_GATEWAY: "",
+            BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+            AWS_SMS_REGION: "ap-southeast-2",
+            AWS_SMS_ACCESS_KEY_ID: "test-key",
+            AWS_SMS_SECRET_ACCESS_KEY: "test-secret",
+            STRIPE_SECRET_KEY: "sk_test_startup-env",
+            STRIPE_PUBLISHABLE_KEY: "pk_test_startup-env",
+            STRIPE_WEBHOOK_SECRET: "whsec_startup-env",
+            ADDRESSFINDER_SECRET: "",
+          },
+          path,
+        ),
+      }),
+    ).toThrow(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        "- 地址补全配置缺：ADDRESSFINDER_SECRET。开发和生产都必须配 " +
+        "ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET"
+    );
   });
 
   it("生产 + BANK_ACCOUNT_ENCRYPTION_KEYS 只写在 .env 里：启动判定照样检查它的值（#1380）", () => {

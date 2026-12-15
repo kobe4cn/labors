@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DrizzleQueryError } from "drizzle-orm";
 
+import { ADDRESS_LOOKUP_ENV_VARS } from "./address/address-lookup.server";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
 import { handleError } from "./entry.server";
 import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./sms/sms-sender.server";
@@ -87,7 +88,8 @@ describe("handleError", () => {
 
 // 生产环境加载 entry.server（服务启动）时的启动校验，用 resetModules + 动态
 // import 重放「进程启动加载 entry.server」这一步：外部服务配置的统一判定
-//（#1352、#1380；短信的 3 个必填项 #901 也并在里面，#1454）。
+//（#1352、#1380；短信的 3 个必填项 #901 也并在里面，#1454；地址补全的
+// 2 个凭据 #1360）。
 
 // 已配变量的标记值：断言错误信息不回显任何变量的值（凭据不进日志）。
 const CONFIGURED_MARKER = "entry-test-configured";
@@ -118,6 +120,21 @@ function stubStripeEnv(missing: Record<string, string> = {}): void {
     STRIPE_SECRET_KEY: "sk_test_entry-test",
     STRIPE_PUBLISHABLE_KEY: "pk_test_entry-test",
     STRIPE_WEBHOOK_SECRET: "whsec_entry-test",
+  };
+  for (const [name, value] of Object.entries(values)) {
+    vi.stubEnv(name, missing[name] ?? value);
+  }
+}
+
+/**
+ * 地址补全的 2 个凭据（#1360）：开发和生产都查，PAYMENT_GATEWAY=fake 时
+ * 照查（支付替身和地址补全无关）。显式给值、不留 undefined——缺的键会被
+ * startupEnv 从宿主机 .env 补上。
+ */
+function stubAddressEnv(missing: Record<string, string> = {}): void {
+  const values: Record<string, string> = {
+    ADDRESSFINDER_KEY: "entry-test-address-key",
+    ADDRESSFINDER_SECRET: "entry-test-address-secret",
   };
   for (const [name, value] of Object.entries(values)) {
     vi.stubEnv(name, missing[name] ?? value);
@@ -159,6 +176,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
     stubStripeEnv();
+    stubAddressEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", SWITCH_VALUE);
 
@@ -177,6 +195,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
     stubStripeEnv();
+    stubAddressEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
 
@@ -191,6 +210,7 @@ describe("生产环境启动即校验 Stripe 必填项（#1452）", () => {
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
     stubStripeEnv({ STRIPE_WEBHOOK_SECRET: "" });
+    stubAddressEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
 
@@ -237,6 +257,7 @@ describe("生产环境启动即校验银行账号加密密钥（#1380）", () =>
       vi.stubEnv("NODE_ENV", "production");
       stubSmsEnv({});
       stubStripeEnv();
+      stubAddressEnv();
       vi.stubEnv("PAYMENT_GATEWAY", "");
       // 显式给坏值（空串也显式给）：已有的键不会被 startupEnv 从 .env 补成合法值。
       vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", value);
@@ -270,6 +291,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
       vi.stubEnv("NODE_ENV", "production");
       stubSmsEnv({ [missing]: "" });
       stubStripeEnv();
+      stubAddressEnv();
       // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：这里测的是短信
       // 校验，先把支付替身开关置空（按没配算），不然会先被统一判定拦下。
       vi.stubEnv("PAYMENT_GATEWAY", "");
@@ -290,6 +312,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv(Object.fromEntries(SMS_REQUIRED_ENV_VARS.map((name) => [name, ""])));
     stubStripeEnv();
+    stubAddressEnv();
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
 
@@ -305,9 +328,76 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({ AWS_SMS_ORIGINATION_IDENTITY: "" });
     stubStripeEnv();
+    stubAddressEnv();
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
 
     expect(await importEntryServer()).toBeUndefined();
+  });
+});
+
+// #1360（#1302 的 D3，ADR 0016）：地址补全的 2 个凭据开发和生产同一条
+// 规则——生产加载 entry.server 时缺任何一个就抛错，没有「全不配就关闭
+// 补全」的退路；PAYMENT_GATEWAY 选了支付替身时照样查。
+describe("生产环境启动即校验地址补全凭据（#1360）", () => {
+  const REJECT_PREFIX = "外部服务配置校验不通过，拒绝启动：\n";
+  /** 地址补全凭据必填项的报错行（与 app/config/external-services.ts 逐字对应，这里写死）。 */
+  function addressMissingRule(variable: string): string {
+    return `- 地址补全配置缺：${variable}。开发和生产都必须配 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET`;
+  }
+
+  it.each(ADDRESS_LOOKUP_ENV_VARS)(
+    "缺 %s：import 即 reject，错误只点名它、不含已配变量的值",
+    async (missing) => {
+      vi.resetModules();
+      vi.stubEnv("NODE_ENV", "production");
+      stubSmsEnv({});
+      stubStripeEnv();
+      stubAddressEnv({ [missing]: "" });
+      stubBankAccountKeys();
+      vi.stubEnv("PAYMENT_GATEWAY", "");
+
+      const message = messageOf(await importEntryServer());
+
+      // 整条逐字比较：文案末尾两个变量名都会出现，只查变量名查不出 missing 判断错。
+      expect(message).toBe(`${REJECT_PREFIX}${addressMissingRule(missing)}`);
+      expect(message).not.toContain("entry-test-address");
+    },
+  );
+
+  it("全不配：import 即 reject，错误按固定顺序列出 2 个凭据", async () => {
+    vi.resetModules();
+    vi.stubEnv("NODE_ENV", "production");
+    stubSmsEnv({});
+    stubStripeEnv();
+    stubAddressEnv(Object.fromEntries(ADDRESS_LOOKUP_ENV_VARS.map((name) => [name, ""])));
+    stubBankAccountKeys();
+    vi.stubEnv("PAYMENT_GATEWAY", "");
+
+    const message = messageOf(await importEntryServer());
+
+    expect(message).toBe(
+      REJECT_PREFIX + ADDRESS_LOOKUP_ENV_VARS.map(addressMissingRule).join("\n"),
+    );
+  });
+
+  it("选了支付替身（PAYMENT_GATEWAY 由 test.env 设成 fake）也照样查：import 即 reject", async () => {
+    vi.resetModules();
+    vi.stubEnv("NODE_ENV", "production");
+    stubSmsEnv({});
+    stubStripeEnv();
+    stubAddressEnv({ ADDRESSFINDER_SECRET: "" });
+    stubBankAccountKeys();
+    // 不置空 PAYMENT_GATEWAY：Vitest 的 test.env 给的是 fake。
+
+    const message = messageOf(await importEntryServer());
+
+    // 报错先列支付替身开关（生产不许设），再列缺的地址凭据。
+    expect(message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        "- 生产环境不允许设置 PAYMENT_GATEWAY：它是只给自动化测试（Vitest）用的支付替身开关，" +
+        "设了任何非空值都拒绝启动。\n" +
+        addressMissingRule("ADDRESSFINDER_SECRET"),
+    );
   });
 });
