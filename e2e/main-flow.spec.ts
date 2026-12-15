@@ -35,6 +35,7 @@ import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
+import { submitNativeForm } from "./support/native-form";
 import { fullPageScreenshot } from "./support/screenshot";
 import {
   abandon,
@@ -73,6 +74,10 @@ const WORKER2_PHONE = "+64210000003";
 // seed 只建 requester-1（app/db/seed.ts）：现建第二个 Requester，用来断言
 // 「别人的单」对 requester-1 是 404。号码取 E.164 且不在 seed 里。
 const OTHER_REQUESTER_PHONE = "+64210000099";
+// #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
+// 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
+// 库、不计尝试次数，用几次都不影响别的账号。
+const NO_CHALLENGE_PHONE = "021 999 0001";
 
 // #1213 在 Worker 详情页发起 Dispute 时写的说明，分两段（#1328 / #1374：
 // 说明可以分行写，两段之间是 LF）。#810（Operator 证据页）和 #1330
@@ -488,6 +493,52 @@ test.describe.serial("主链路", () => {
     } finally {
       await anonymous.close();
     }
+  });
+
+  // 登录页的 dev 取码提示（#1610）：#1507 起 dev 不再把验证码打到服务器日志，
+  // 提示改成用 scripts/dev-login-code-cli.ts 取码。e2e 跑的是生产构建
+  // （e2e/run.ts），这里锁的是「生产构建看不到这句」这一半；dev 下提示存在、
+  // 文案含 dev-login-code-cli 由渲染测试锁住（app/routes/login.render.test.tsx）。
+  // 排在 Requester 登录之前——此刻 requesterPage 还没有会话 cookie。
+  test("登录页验证码步骤：生产构建不显示 dev 取码提示（#1610）", async () => {
+    const page = requesterPage!;
+    // 生产构建下发码必然失败（见下一个用例的 sms_failed），从 UI 进不了验证码
+    // 步骤；改成提交一个错误的验证码：NO_CHALLENGE_PHONE 没有挑战，action 回
+    // no_challenge 并留在验证码步骤。
+    async function openCodeStep(noChallengeError: string) {
+      await page.goto("/login");
+      await submitNativeForm(page, "/login", {
+        intent: "verify",
+        phone: NO_CHALLENGE_PHONE,
+        code: "000000",
+        redirectTo: "/",
+      });
+      // 先确认确实停在验证码步骤：下面的否定断言才不会空过。
+      await expect(page.locator('input[name="code"]')).toBeVisible();
+      await expect(page.getByRole("alert")).toHaveText(noChallengeError);
+    }
+
+    await openCodeStep("No code was found for this number. Request a new one.");
+    await expect(page.getByTestId("login-dev-hint")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(
+      /dev-login-code-cli|Dev environment/,
+    );
+    await fullPageScreenshot(page, "test-results/login-1610-code-step-prod-en.png");
+
+    // 未登录时界面语言读 lang cookie，switchLang 走真实的 /lang action 写它。
+    await switchLang(page, "zh-CN", "/");
+    await openCodeStep("没有找到验证码，请重新获取。");
+    await expect(page.getByTestId("login-dev-hint")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(
+      /dev-login-code-cli|开发环境/,
+    );
+    await fullPageScreenshot(
+      page,
+      "test-results/login-1610-code-step-prod-zh-CN.png",
+    );
+
+    // 切回 en，不把语言偏好漏给后面的步骤（写法同 #572 用例）。
+    await switchLang(page, "en", "/");
   });
 
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {

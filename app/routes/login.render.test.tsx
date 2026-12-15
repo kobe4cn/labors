@@ -1,10 +1,11 @@
 // /login 渲染测试：选角色状态有小标题（字典 auth.role.title），#74 review 意见。
 // #900 补：短信发送失败提示（action 返回 sms_failed）和发码按钮的加载状态。
+// #1610 补：验证码步骤的 dev 取码提示只在 DEV 下显示。
 // createRoutesStub 的初始渲染只有 idle 的 navigation，加载状态靠 mock
 // useNavigation 切出 submitting（其余导出原样保留，只覆盖这一个 hook）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Lang } from "../i18n";
 import Login from "./login";
@@ -153,5 +154,72 @@ describe("/login 渲染：发码按钮加载状态（#900）", () => {
 
     expect(html).not.toMatch(/<button[^>]* disabled/);
     expect(html).toContain("Send code");
+  });
+});
+
+// dev 取码提示（#1610）：#1507 起 dev 不再把验证码打到服务器日志，提示改成
+// 用 scripts/dev-login-code-cli.ts 取码，且只在 DEV 下显示（生产构建没有这
+// 句）。按元素断言：data-testid 抓出提示元素的完整文案（写法同
+// worker.assignments.render.test.tsx 的徽章），不在整段 HTML 里搜字。
+describe("/login 渲染：dev 取码提示（#1610）", () => {
+  const CODE_STEP = { step: "code", phone: "+64210000001", redirectTo: "/" };
+  const CASES: { lang: Lang; hint: string }[] = [
+    {
+      lang: "en",
+      hint: 'Dev environment: get the code with npx tsx scripts/dev-login-code-cli.ts "<phone>".',
+    },
+    {
+      lang: "zh-CN",
+      hint: '开发环境：用 npx tsx scripts/dev-login-code-cli.ts "<手机号>" 取码。',
+    },
+  ];
+
+  /** 页面上 dev 取码提示元素的完整文案，一条提示一个元素。 */
+  function devHints(html: string): string[] {
+    // renderToStaticMarkup 会转义文本里的 & < > " '，比对完整文案前还原。
+    const entities: Record<string, string> = {
+      "&amp;": "&",
+      "&lt;": "<",
+      "&gt;": ">",
+      "&quot;": '"',
+      "&#x27;": "'",
+    };
+    return Array.from(
+      html.matchAll(/<p [^>]*data-testid="login-dev-hint"[^>]*>([^<]*)<\/p>/g),
+      (match) => match[1]!.replace(/&(?:amp|lt|gt|quot|#x27);/g, (entity) => entities[entity]!),
+    );
+  }
+
+  function expectCodeStep(html: string) {
+    // 先确认渲染的是验证码步骤：提示紧跟在验证码输入框下面，停在填手机号
+    // 那一步时「没有提示」是否定断言的空过。
+    expect(html.match(/<input[^>]*name="code"/g)).toHaveLength(1);
+  }
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(CASES)("DEV=true（$lang）：验证码步骤有且只有一条 dev 取码提示", ({ lang, hint }) => {
+    vi.stubEnv("DEV", true);
+
+    const html = renderWithActionData(CODE_STEP, lang);
+
+    expectCodeStep(html);
+    expect(devHints(html)).toEqual([hint]);
+    expect(html).not.toContain("server log");
+    expect(html).not.toContain("服务器日志");
+  });
+
+  it.each(CASES)("DEV=false（$lang）：验证码步骤不显示 dev 取码提示", ({ lang }) => {
+    vi.stubEnv("DEV", false);
+
+    const html = renderWithActionData(CODE_STEP, lang);
+
+    expectCodeStep(html);
+    expect(html).not.toContain('data-testid="login-dev-hint"');
+    expect(html).not.toContain("dev-login-code-cli");
+    expect(html).not.toContain("server log");
+    expect(html).not.toContain("服务器日志");
   });
 });

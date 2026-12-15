@@ -90,7 +90,7 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
 npx tsx scripts/dev-login-code-cli.ts "021 000 0001"   # 输出 6 位验证码，不发短信；同一号码 60 秒内只能取一次
 ```
 
-然后回到登录页，在 "Enter verification code" 里填这 6 位数字。登录页上 "printed in the server log" 的提示已经过时，以本节为准。
+然后回到登录页，在 "Enter verification code" 里填这 6 位数字。登录页验证码输入框下方的提示写的也是这条命令（#1610 起已改，不再提服务器日志）。
 
 **多角色同时测**：登录状态按主机名保存。同一个浏览器里用不同主机名分别登录，例如 `localhost:5173`（Requester）、`w1.localhost:5173`、`w2.localhost:5173`、`nw.localhost:5173`（新 Worker）、`op.localhost:5173`、`op2.localhost:5173`。
 

@@ -249,7 +249,10 @@ function CodeStep({
           )}
         </Field>
         {import.meta.env.DEV ? (
-          <p className="text-[13px] text-muted-foreground">
+          <p
+            data-testid="login-dev-hint"
+            className="text-[13px] text-muted-foreground"
+          >
             {t(lang, "auth.code.devHint")}
           </p>
         ) : null}
