@@ -16,3 +16,23 @@ export function linkHrefsByName(html: string, name: string): string[] {
   }
   return hrefs;
 }
+
+/** 同上，代替 Playwright 的 getByRole("button", { name })：返回文字等于 name 的
+ *  <button> 整段标记（开标签到 </button>），调用方再从开标签里断言 type、class。
+ *  可访问名的算法与限制同 linkHrefsByName。 */
+export function buttonTagsByName(html: string, name: string): string[] {
+  const tags: string[] = [];
+  for (const match of html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)) {
+    const text = match[2].replace(/<[^>]+>/g, "").trim();
+    if (text === name) {
+      tags.push(match[0]);
+    }
+  }
+  return tags;
+}
+
+/** 全部 <form> 的开标签：调用方断言「恰好一个」和它的 method / action
+ *  （没有 form 时是空数组）。 */
+export function formTags(html: string): string[] {
+  return html.match(/<form\b[^>]*>/g) ?? [];
+}

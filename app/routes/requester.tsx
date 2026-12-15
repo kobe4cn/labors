@@ -4,7 +4,8 @@
 // 已实现的页面（我的工单、发布）给 to，没有页面的（收藏、账单）不进导航。
 // #837 起顶栏右侧（发布按钮与用户菜单之间）挂通知铃铛（未读数角标），
 // loader 每次导航都查一次未读数（一条 count 查询，不在进程里缓存——
-// 多实例约束）。
+// 多实例约束）。#1526 起顶栏用户菜单旁有「退出登录」：外壳不 import 字典，
+// 文案由这里取 common.ui.signOut 传入。
 import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/requester";
 
@@ -64,6 +65,7 @@ export default function RequesterLayout() {
       userMenuLabel={t(lang, "common.ui.userMenu")}
       navLabel={t(lang, "requester.shell.navLabel")}
       mobileNavLabel={t(lang, "requester.shell.mobileNavLabel")}
+      signOutLabel={t(lang, "common.ui.signOut")}
       headerActions={
         <NotificationBell
           to="/requester/notifications"
