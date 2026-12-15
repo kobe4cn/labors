@@ -12,7 +12,7 @@ export default {
   "auth.code.title": "Enter verification code",
   "auth.code.sentTo": "Enter the 6-digit code sent to",
   "auth.code.devHint":
-    "Dev environment: the code is printed in the server log (grep \"[sms]\").",
+    'Dev environment: get the code with npx tsx scripts/dev-login-code-cli.ts "<phone>".',
   "auth.code.submit": "Log in",
   "auth.code.changePhone": "Use a different number",
   "auth.role.title": "Choose your role",
