@@ -13,8 +13,9 @@
 // - Q1：PAYMENT_GATEWAY 是只给自动化测试（Vitest，由 vite.config.ts 的
 //   test.env 统一设）用的支付替身开关，生产环境设了任何非空值都拒绝启动。
 // - D2：开发和生产的差别只在 key——非生产环境遇到 Stripe 正式 key
-//   （STRIPE_SECRET_KEY 以 sk_live_ 开头、STRIPE_PUBLISHABLE_KEY 以
-//   pk_live_ 开头）拒绝启动，和 #1118「生产拒绝测试密钥」对称。
+//   （STRIPE_SECRET_KEY 以 sk_live_ 或受限正式 key 的 rk_live_ 开头、
+//   STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头）拒绝启动，和 #1118「生产拒绝
+//   测试密钥」对称。
 //   （Q1、D2 是 #1302 的决定。）
 // - 银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEYS（#1380）：生产未配置、
 //   格式不对、等于开发回退密钥都拒绝启动；非生产未配置时放行（运行时
@@ -25,6 +26,10 @@
 //   查询、片段、userinfo）拒绝启动；没配、空串放行（用 SDK 的官方地址）。
 //   判定和文案都来自 api-base-url.ts 的 parseApiBaseUrl——运行时建 Stripe
 //   网关读这个变量用的是同一个函数，启动放行的值运行时不会抛错。
+// - Stripe 的 3 个必填项（#1452，#1302 的 D3、E4）：STRIPE_SECRET_KEY、
+//   STRIPE_PUBLISHABLE_KEY、STRIPE_WEBHOOK_SECRET 开发和生产都必须配——
+//   除了 Vitest 用 PAYMENT_GATEWAY=fake 选 Fake，dev 和生产走同一个 Stripe
+//   适配器。PAYMENT_GATEWAY=fake 时不查这三项（生产设这个开关已由 Q1 拒绝）。
 // - AWS 短信的 3 个必填项（#1454，#1302 的 D3）：AWS_SMS_REGION、
 //   AWS_SMS_ACCESS_KEY_ID、AWS_SMS_SECRET_ACCESS_KEY 开发和生产都必须配，
 //   缺任何一个都拒绝启动，没有只给开发的退路（dev 不再把验证码打印到
@@ -50,8 +55,7 @@ export type ExternalServicesInput = {
 };
 
 export type ExternalServicesVerdict =
-  | { ok: true }
-  | { ok: false; errors: string[] };
+  { ok: true } | { ok: false; errors: string[] };
 
 type Scope = "production" | "development";
 
@@ -62,6 +66,8 @@ interface Rule {
   variable: string;
   /** 拒绝启动的条件；入参已归一（见 configured）。 */
   violated: (value: string | undefined) => boolean;
+  /** 整份 env 满足这个条件时跳过本规则（入参是原始 env，自行用 configured 归一）。 */
+  skipWhen?: (env: Record<string, string | undefined>) => boolean;
   /** 固定文案：只写变量名和规则，不拼接变量的值。 */
   message: string;
 }
@@ -88,6 +94,41 @@ function smsRequiredRule(variable: string, scope: Scope): Rule {
     variable,
     violated: (value) => value === undefined,
     message: `AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`,
+  };
+}
+
+/**
+ * Stripe 的 3 个必填变量（#1452，#1302 的 D3、E4）。dev 和生产走同一个
+ * Stripe 适配器，缺任何一个都拒绝启动。
+ */
+const STRIPE_REQUIRED_ENV_VARS = [
+  "STRIPE_SECRET_KEY",
+  "STRIPE_PUBLISHABLE_KEY",
+  "STRIPE_WEBHOOK_SECRET",
+] as const;
+
+/**
+ * 是否选了支付替身（#1452）：只认 PAYMENT_GATEWAY 去掉首尾空白后等于
+ * "fake"。启动判定和 marketplace.server.ts 的网关选择共用这一个判定，
+ * 保证启动放行的配置运行时不会因缺 Stripe key 抛错。
+ */
+export function selectsFakePaymentGateway(value: string | undefined): boolean {
+  return value?.trim() === "fake";
+}
+
+/**
+ * Stripe 必填项的规则：没配就拒绝；选了支付替身（PAYMENT_GATEWAY=fake）时
+ * 跳过——只有 Vitest 会这样设，生产设了由 Q1 那条拒绝，不再重复报缺 key。
+ */
+function stripeRequiredRule(variable: string, scope: Scope): Rule {
+  return {
+    scope,
+    variable,
+    violated: (value) => value === undefined,
+    skipWhen: (env) => selectsFakePaymentGateway(env.PAYMENT_GATEWAY),
+    message:
+      `Stripe 配置缺：${variable}。开发和生产都必须配 STRIPE_SECRET_KEY、STRIPE_PUBLISHABLE_KEY、` +
+      "STRIPE_WEBHOOK_SECRET（只有自动化测试用 PAYMENT_GATEWAY 选支付替身时不查）",
   };
 }
 
@@ -134,6 +175,14 @@ const RULES: readonly Rule[] = [
   },
   {
     scope: "development",
+    variable: "STRIPE_SECRET_KEY",
+    violated: hasPrefix("rk_live_"),
+    message:
+      "非生产环境不允许 STRIPE_SECRET_KEY 以 rk_live_ 开头：" +
+      "开发环境只能用 Stripe 测试 key（sk_test_ 前缀），正式 key 只能用在生产环境。",
+  },
+  {
+    scope: "development",
     variable: "STRIPE_PUBLISHABLE_KEY",
     violated: hasPrefix("pk_live_"),
     message:
@@ -142,6 +191,10 @@ const RULES: readonly Rule[] = [
   },
   { scope: "production", ...STRIPE_API_BASE_RULE },
   { scope: "development", ...STRIPE_API_BASE_RULE },
+  ...STRIPE_REQUIRED_ENV_VARS.flatMap((variable) => [
+    stripeRequiredRule(variable, "production"),
+    stripeRequiredRule(variable, "development"),
+  ]),
   ...SMS_REQUIRED_ENV_VARS.flatMap((variable) => [
     smsRequiredRule(variable, "production"),
     smsRequiredRule(variable, "development"),
@@ -162,6 +215,7 @@ export function evaluateExternalServices(
   const errors: string[] = [];
   for (const rule of RULES) {
     if (rule.scope !== scope) continue;
+    if (rule.skipWhen?.(env)) continue;
     if (rule.violated(configured(env[rule.variable]))) {
       errors.push(rule.message);
     }
@@ -174,7 +228,10 @@ export function evaluateExternalServices(
   // 能过、第一次加解密才报错；「␠␠␠」启动时报「未设置」、运行时却报
   // 「格式不对」。
   if (production) {
-    const problem = bankAccountKeysProblem(env.BANK_ACCOUNT_ENCRYPTION_KEYS, true);
+    const problem = bankAccountKeysProblem(
+      env.BANK_ACCOUNT_ENCRYPTION_KEYS,
+      true,
+    );
     if (problem !== undefined) errors.push(problem);
   }
   return errors.length === 0 ? { ok: true } : { ok: false, errors };

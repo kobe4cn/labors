@@ -75,3 +75,9 @@ describe("smoke:prod 的地址补全接线", () => {
     expect(close).toBeGreaterThan(final);
   });
 });
+
+describe("smoke:prod 不让服务进程读到宿主机 .env 里的翻译 Key（#1551）", () => {
+  it("GOOGLE_TRANSLATE_API_KEY 显式置空：translator.server 只在 undefined 时读 .env", () => {
+    expect(spawnServerBody()).toContain('GOOGLE_TRANSLATE_API_KEY: ""');
+  });
+});

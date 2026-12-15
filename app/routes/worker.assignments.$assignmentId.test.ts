@@ -178,10 +178,18 @@ const withCapture = (data: Uint8Array | string) => ({
 /**
  * 走真实命令推进到 accepted（#329 质保到期日取自 Acceptance 时刻）：
  * Job 带 moving 快照（7 天质保），每一步都发生在 FakeClock 的
- * 2027-01-10T08:00:00Z（NZ 本地 10 Jan 21:00，NZDT +13）。
+ * 2027-01-10T08:00:00Z（NZ 本地 10 Jan 21:00，NZDT +13）。delivery 时
+ * 改带 delivery 快照与送货字段（#1522：送达地址在 Acceptance 后的裁剪）。
  */
-async function seedAcceptedAssignment(marketplace: Marketplace) {
-  const job = await seedOpenJob(workerRouteState.repo!, snapshotOfPreset("moving"));
+async function seedAcceptedAssignment(
+  marketplace: Marketplace,
+  options: { delivery?: boolean } = {},
+) {
+  const job = await seedOpenJob(
+    workerRouteState.repo!,
+    snapshotOfPreset(options.delivery ? "delivery" : "moving"),
+    options.delivery ? { delivery: DELIVERY_JOB_SEED } : {},
+  );
   const grabbed = await marketplace.grab("worker-1", job.id);
   await marketplace.checkIn("worker-1", grabbed.id, {
     beforePhotos: [withCapture(new Uint8Array([1]))],
@@ -1161,6 +1169,277 @@ describe("/worker/assignments/:assignmentId 页面：地址卡片（#577）", ()
     expect(html).toContain("Address");
     expect(html).toContain("Mt Wellington, Auckland");
     expect(html).not.toContain("12 Main Street");
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：在地图中打开（#1522）", () => {
+  /** 期望值是手写的编码字面量（页面显示的地址串里空格 → %20、逗号 →
+   *  %2C），不在测试里调 mapSearchUrl 自证。 */
+  const MAPS = "https://www.google.com/maps/search/?api=1&query=";
+  const PICKUP_MAP_URL = `${MAPS}12%20Main%20Street%2C%20Mt%20Wellington%2C%20Auckland%2C%201060`;
+  const DROPOFF_MAP_URL = `${MAPS}128%20Ponsonby%20Road%2C%20Ponsonby%2C%20Auckland%2C%201011`;
+
+  type MapLinks = {
+    pickupMapUrl: string | null;
+    dropoffMapUrl: string | null;
+  };
+  type AssignmentLoader = Awaited<ReturnType<typeof loadAssignment>>["loader"];
+
+  /** 带给定会话读一次 loader，只取两个地图链接（每个用例只
+   *  loadAssignment 一次：resetModules 后路由模块另起一份实例）。 */
+  async function mapLinksOf(
+    loader: AssignmentLoader,
+    cookie: string,
+    assignmentId: string,
+  ): Promise<MapLinks> {
+    const result = (await loader(
+      assignmentLoaderArgs(assignmentId, { Cookie: cookie }),
+    )) as MapLinks;
+    return {
+      pickupMapUrl: result.pickupMapUrl,
+      dropoffMapUrl: result.dropoffMapUrl,
+    };
+  }
+
+  it("grabbed（非送货类）：取货地址的链接是完整地址的编码；没有送达地址，也就没有送达链接", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    expect(await mapLinksOf(loader, cookie, assignment.id)).toEqual({
+      pickupMapUrl: PICKUP_MAP_URL,
+      dropoffMapUrl: null,
+    });
+  });
+
+  it("grabbed 送货类：取货、送达各一个链接，各自按完整地址编码", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment({ delivery: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    expect(await mapLinksOf(loader, cookie, assignment.id)).toEqual({
+      pickupMapUrl: PICKUP_MAP_URL,
+      dropoffMapUrl: DROPOFF_MAP_URL,
+    });
+  });
+
+  it("accepted：两个链接都是 null，响应里没有任何地图链接（只剩 suburb / city）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace, {
+      delivery: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as MapLinks & Record<string, unknown>;
+
+    expect(result.pickupMapUrl).toBe(null);
+    expect(result.dropoffMapUrl).toBe(null);
+    expect(JSON.stringify(result)).not.toContain("google.com/maps");
+  });
+
+  it("withdrawn（#616）：退出前有取货链接，退出后为 null", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 对照：退出前链接在，证明下面的 null 来自退出，而不是造数缺字段。
+    expect(await mapLinksOf(loader, cookie, grabbed.id)).toEqual({
+      pickupMapUrl: PICKUP_MAP_URL,
+      dropoffMapUrl: null,
+    });
+
+    await marketplace.withdrawAfterRejectedVariation("worker-1", grabbed.id);
+
+    expect(await mapLinksOf(loader, cookie, grabbed.id)).toEqual({
+      pickupMapUrl: null,
+      dropoffMapUrl: null,
+    });
+  });
+
+  it("送货单 Dispute 进行中：两个链接都在；结案后都是 null", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace, {
+      delivery: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    expect(await mapLinksOf(loader, cookie, disputed.id)).toEqual({
+      pickupMapUrl: PICKUP_MAP_URL,
+      dropoffMapUrl: DROPOFF_MAP_URL,
+    });
+
+    // 结案用 core 门面直接造（写法同「地址与电话」的结案用例）。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", disputed.id);
+
+    expect(await mapLinksOf(loader, cookie, disputed.id)).toEqual({
+      pickupMapUrl: null,
+      dropoffMapUrl: null,
+    });
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：在地图中打开（#1522）", () => {
+  const PICKUP_ADDRESS = "12 Main Street, Mt Wellington, Auckland, 1060";
+  const DROPOFF_ADDRESS = "128 Ponsonby Road, Ponsonby, Auckland, 1011";
+  const MAPS = "https://www.google.com/maps/search/?api=1&query=";
+  const PICKUP_MAP_URL = `${MAPS}12%20Main%20Street%2C%20Mt%20Wellington%2C%20Auckland%2C%201060`;
+  const DROPOFF_MAP_URL = `${MAPS}128%20Ponsonby%20Road%2C%20Ponsonby%2C%20Auckland%2C%201011`;
+
+  /** 已 Grab 的送货单：取货、送达都是完整地址，各有链接。 */
+  const GRABBED_DELIVERY = {
+    status: "grabbed",
+    lang: "en" as const,
+    isDelivery: true,
+    address: {
+      street: "12 Main Street",
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: "1060",
+    },
+    dropoff: {
+      street: "128 Ponsonby Road",
+      suburb: "Ponsonby",
+      city: "Auckland",
+      postcode: "1011",
+    },
+    pickupMapUrl: PICKUP_MAP_URL,
+    dropoffMapUrl: DROPOFF_MAP_URL,
+  };
+
+  /** 渲染结果里的 Google Maps 链接，按 <a> 元素逐个取 href / target /
+   *  rel / 文字（不在整段 HTML 里搜字）；别的 <a> 不算。
+   *  renderToStaticMarkup 把属性里的 & 转义成 &amp;，先还原。 */
+  function mapLinksOf(html: string) {
+    return [
+      ...html.replaceAll("&amp;", "&").matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g),
+    ]
+      .map((match) => {
+        const attrs = match[1] ?? "";
+        const attribute = (name: string) =>
+          new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1] ?? "";
+        return {
+          href: attribute("href"),
+          target: attribute("target"),
+          rel: attribute("rel"),
+          text: (match[2] ?? "").replace(/<[^>]*>/g, ""),
+        };
+      })
+      .filter((link) => link.href.startsWith("https://www.google.com/maps/"));
+  }
+
+  /** 含某段文字的 <p> 元素（地址标签和地址在同一行）：断言链接紧跟在
+   *  哪条地址旁，以及「没有链接」时地址行确实渲染了。 */
+  function paragraphsContaining(html: string, text: string): string[] {
+    return [...html.matchAll(/<p\b[^>]*>[\s\S]*?<\/p>/g)]
+      .map((match) => match[0])
+      .filter((paragraph) => paragraph.includes(text));
+  }
+
+  it("送货单（已 Grab）：取货、送达地址旁各一个 Open in Maps，新标签页打开、带 noopener noreferrer", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, GRABBED_DELIVERY);
+
+    expect(mapLinksOf(html)).toEqual([
+      {
+        href: PICKUP_MAP_URL,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: "Open in Maps",
+      },
+      {
+        href: DROPOFF_MAP_URL,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: "Open in Maps",
+      },
+    ]);
+
+    // 链接紧跟在各自的地址旁：取货地址、送达地址各只出现一次，链接
+    // 分别在它们所在的那一行里。
+    const pickupLines = paragraphsContaining(html, PICKUP_ADDRESS);
+    const dropoffLines = paragraphsContaining(html, DROPOFF_ADDRESS);
+    expect(pickupLines).toHaveLength(1);
+    expect(dropoffLines).toHaveLength(1);
+    expect(mapLinksOf(pickupLines[0]!).map((link) => link.href)).toEqual([
+      PICKUP_MAP_URL,
+    ]);
+    expect(mapLinksOf(dropoffLines[0]!).map((link) => link.href)).toEqual([
+      DROPOFF_MAP_URL,
+    ]);
+  });
+
+  it("非送货单（已 Grab）：只有取货地址旁的一个链接", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      address: GRABBED_DELIVERY.address,
+      pickupMapUrl: PICKUP_MAP_URL,
+    });
+
+    expect(mapLinksOf(html)).toEqual([
+      {
+        href: PICKUP_MAP_URL,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: "Open in Maps",
+      },
+    ]);
+  });
+
+  it("Acceptance 之后（只剩 suburb / city）：地址行还在，但没有链接", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      isDelivery: true,
+      address: {
+        street: null,
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: null,
+      },
+      pickupMapUrl: null,
+      dropoffMapUrl: null,
+    });
+
+    // 先断言地址行存在且唯一，否则下面的「没有链接」会空过。链接按
+    // 「指向 Google Maps 或文字是 Open in Maps」认：去掉 null 判断时 href
+    // 会丢、文字还在，同样算渲染了链接。
+    expect(paragraphsContaining(html, "Mt Wellington, Auckland")).toHaveLength(1);
+    expect(mapLinksOf(html)).toEqual([]);
+    expect(html).not.toContain("Open in Maps");
+  });
+
+  it("zh-CN：两个链接的文字都是「在地图中打开」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, { ...GRABBED_DELIVERY, lang: "zh-CN" });
+
+    expect(mapLinksOf(html).map((link) => link.text)).toEqual([
+      "在地图中打开",
+      "在地图中打开",
+    ]);
   });
 });
 
@@ -4643,6 +4922,10 @@ function renderPage(
     cargoSize?: string | null;
     cargoWeightKg?: number | null;
     pickedUpAt?: string | null;
+    /** #1522 在地图中打开：有详细地址时 loader 下发 Google Maps 链接；
+     *  缺省 null（不渲染链接）。 */
+    pickupMapUrl?: string | null;
+    dropoffMapUrl?: string | null;
     beforePhotos?: Array<{ src: string; location?: unknown; capturedAt?: string }>;
     /** #1528 聊天入口的 href 用 loader 下发的 assignmentId 拼：用例传
      * 一个和路由参数（a-1）不同的值，组件改去读 useParams 就会变红。 */
@@ -4690,6 +4973,9 @@ function renderPage(
             cargoSize: hydration.cargoSize ?? null,
             cargoWeightKg: hydration.cargoWeightKg ?? null,
             pickedUpAt: hydration.pickedUpAt ?? null,
+            // #1522 地图链接（缺省 null，旧用例不渲染链接）。
+            pickupMapUrl: hydration.pickupMapUrl ?? null,
+            dropoffMapUrl: hydration.dropoffMapUrl ?? null,
             // #1213 发起 Dispute 的表单开关（rejected 且无 disputedAt 时
             // loader 下发 true；缺省 false，旧用例不渲染新表单）。
             canRaiseDispute: hydration.canRaiseDispute ?? false,

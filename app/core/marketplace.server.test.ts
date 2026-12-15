@@ -1,10 +1,13 @@
 // 服务端 Marketplace 组装（#168）：懒建单例、依赖齐全（旧指引漏过 sms），
-// 以及红线行为——生产环境的支付网关是惰性的（#235，#49 人的决定 A1）：
-// 组装成功（grab 等不动钱的命令在生产可用），但 charge / payout 一旦被
-// 调用就抛「支付网关尚未接入」（真实支付未接，静默回退到 fake 会把
-// 动钱的路径跑在假网关上）。#356：Warranty Claim 的服务端组装（store
+// 以及支付网关的选择（#1452）：只有 PAYMENT_GATEWAY=fake（Vitest 的
+// test.env 默认设了）用 Fake，置空后 dev 和生产都走 Stripe 适配器，缺
+// STRIPE_SECRET_KEY 建网关即抛错、只点名变量。#356：Warranty Claim 的服务端组装（store
 // 单例、超时规则注入 dueRules、getServerWarrantyClaims）也在这层测；
 // #393：jobExpiryRule 注入 dueRules 的接线同样在这层测（假 Date 推时间）。
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { StripeGatewayOptions } from "../payments/stripe-gateway.server";
@@ -42,7 +45,20 @@ const state = vi.hoisted(() => ({
   stripeKeys: [] as string[],
   stripeOptions: [] as (StripeGatewayOptions | undefined)[],
   stripeStub: undefined as PaymentGateway | undefined,
+  // #1452 的 .env 用例：startupEnv 读这个路径的 .env，代替 process.chdir
+  // （Stryker 在 worker 线程里跑 vitest，worker 里不支持 chdir）。
+  dotenvPath: undefined as string | undefined,
 }));
+
+vi.mock("../config/startup-env.server", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../config/startup-env.server")>();
+  return {
+    ...actual,
+    startupEnv: (env?: Record<string, string | undefined>) =>
+      actual.startupEnv(env, state.dotenvPath),
+  };
+});
 
 vi.mock("../db/repository.server", async () => {
   const { InMemoryRepository } = await import("./fakes");
@@ -227,6 +243,7 @@ beforeEach(() => {
   state.stripeKeys = [];
   state.stripeOptions = [];
   state.stripeStub = undefined;
+  state.dotenvPath = undefined;
   stubFakeSmsEnv();
   stubStripeEnv();
   vi.resetModules();
@@ -256,6 +273,22 @@ function stubMissingSmsEnv(): void {
   }
 }
 
+/**
+ * #1452：走 Stripe 分支——把 vite.config.ts 的 test.env 给的
+ * PAYMENT_GATEWAY=fake 置成空串（显式空串不会被宿主机 .env 补上）。不调
+ * 它的用例都用 Fake 网关。
+ */
+function useStripeGateway(): void {
+  vi.stubEnv("PAYMENT_GATEWAY", "");
+}
+
+/** dev 和生产都要配的 3 个 Stripe 变量（#1452），给测试密钥假值。 */
+function stubTestStripeKeys(): void {
+  vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+  vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+}
+
 // #1010：网关与收款开关读 STRIPE_*。五个变量都 stub 成空串（写法同
 // stubMissingSmsEnv）——留 undefined 的话真模块会 loadEnvFile 读宿主机
 // .env，开发者本地配过 key（或 #1451 的 STRIPE_API_BASE）就会让「生产
@@ -269,7 +302,7 @@ function stubStripeEnv(): void {
 }
 
 describe("getServerMarketplace", () => {
-  it("非生产环境：能组装并跑通 publishJob（含 Service Fee 记账）", async () => {
+  it("PAYMENT_GATEWAY=fake（Vitest）：能组装并跑通 publishJob（含 Service Fee 记账）", async () => {
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({
@@ -300,58 +333,121 @@ describe("getServerMarketplace", () => {
     expect(getServerMarketplace()).toBe(getServerMarketplace());
   });
 
-  it("#693：非生产包 withInstantPayment（Fake 网关下模拟 webhook），生产不包（配了 Stripe 密钥也不包，#1010）", async () => {
-    const dev = await import("./marketplace.server");
-    const devMarketplace = dev.getServerMarketplace();
+  it("#693：Fake 网关（PAYMENT_GATEWAY=fake）包 withInstantPayment；Stripe 网关在 dev 和生产都不包（#1010、#1452）", async () => {
+    const fake = await import("./marketplace.server");
+    const fakeMarketplace = fake.getServerMarketplace();
     expect(state.instantWraps).toHaveLength(1);
     expect(state.instantWraps[0]).toBeDefined();
 
-    // 生产分支：重置模块清掉单例再组装，不能包——真实网关下由 webhook
-    // 推进（没配密钥时路由已按 isPaymentCollectionAvailable 返回 503）。
-    vi.resetModules();
-    state.instantWraps = [];
-    state.production = true;
-    const prod = await import("./marketplace.server");
-    const prodMarketplace = prod.getServerMarketplace();
-    expect(state.instantWraps).toHaveLength(0);
-    expect(prodMarketplace).not.toBe(devMarketplace);
-
-    // #1010：生产配了 Stripe 密钥（网关不再是 Fake）同样不包——包上会把
-    // Job 直接确认成 open，绕过真实网关的 webhook 推进。
-    vi.resetModules();
-    state.instantWraps = [];
-    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
-    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
-    const prodWithKey = await import("./marketplace.server");
-    prodWithKey.getServerMarketplace();
-    expect(state.instantWraps).toHaveLength(0);
+    // Stripe 分支：重置模块清掉单例再组装，不能包——包上会把 Job 直接
+    // 确认成 open，绕过真实网关的 webhook 推进。
+    useStripeGateway();
+    stubTestStripeKeys();
+    for (const production of [false, true]) {
+      vi.resetModules();
+      state.instantWraps = [];
+      state.production = production;
+      const stripe = await import("./marketplace.server");
+      expect(stripe.getServerMarketplace()).not.toBe(fakeMarketplace);
+      expect(state.instantWraps).toHaveLength(0);
+    }
+    expect(state.stripeKeys).toEqual(["sk_test_fake", "sk_test_fake"]);
   });
 
-  it("#1010：生产配了 STRIPE_SECRET_KEY 时网关是 Stripe 适配器（懒加载单例）；空串当没配、用不可用桩", async () => {
-    state.production = true;
-    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
-    const withKey = await import("./marketplace.server");
-    expect(withKey.getServerPaymentGateway()).toBe(
-      withKey.getServerPaymentGateway(),
-    );
-    // charge / payout 在 Stripe 适配器里直接抛「不支持」（构造不联网，
-    // 抛错也不联网）：用错误文案区分接线到了 Stripe，而不是不可用桩。
-    await expect(
-      withKey.getServerPaymentGateway().charge("requester-1", 1000),
-    ).rejects.toThrow(/Stripe 适配器不支持 charge/);
+  it.each([
+    ["dev", false],
+    ["生产", true],
+  ] as const)(
+    "#1452：%s 不设 PAYMENT_GATEWAY 时网关是 Stripe 适配器（懒加载单例）；STRIPE_SECRET_KEY 空串当没配，建网关抛错只点名变量",
+    async (_label, production) => {
+      state.production = production;
+      useStripeGateway();
+      vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+      const withKey = await import("./marketplace.server");
+      expect(withKey.getServerPaymentGateway()).toBe(
+        withKey.getServerPaymentGateway(),
+      );
+      // charge / payout 在 Stripe 适配器里直接抛「不支持」（构造不联网，
+      // 抛错也不联网）：用错误文案区分接线到了 Stripe。
+      await expect(
+        withKey.getServerPaymentGateway().charge("requester-1", 1000),
+      ).rejects.toThrow(/Stripe 适配器不支持 charge/);
 
-    // 空串当没配：改回空串再重置模块（beforeEach 不会在用例中途重跑），
-    // 仍是「尚未接入」的桩。
-    vi.stubEnv("STRIPE_SECRET_KEY", "");
-    vi.resetModules();
-    const withoutKey = await import("./marketplace.server");
-    await expect(
-      withoutKey.getServerPaymentGateway().charge("requester-1", 1000),
-    ).rejects.toThrow(/支付网关尚未接入/);
+      // 空串当没配：改回空串再重置模块（beforeEach 不会在用例中途重跑）。
+      vi.stubEnv("STRIPE_SECRET_KEY", "");
+      vi.resetModules();
+      const withoutKey = await import("./marketplace.server");
+      expect(() => withoutKey.getServerPaymentGateway()).toThrow(
+        new Error("支付网关无法组装：没有配置 STRIPE_SECRET_KEY"),
+      );
+      // 组装 Marketplace 同样抛（不再有惰性的不可用桩）。
+      expect(() => withoutKey.getServerMarketplace()).toThrow(
+        new Error("支付网关无法组装：没有配置 STRIPE_SECRET_KEY"),
+      );
+      expect(state.stripeKeys).toEqual(["sk_test_fake"]);
+    },
+  );
+
+  it.each([
+    ["dev", false],
+    ["生产", true],
+  ] as const)(
+    "#1452：%s 不设开关、配三个测试假值——网关不是 Fake，动钱开关关；收款开关 dev 开、生产不放行测试 key 时关",
+    async (_label, production) => {
+      state.production = production;
+      useStripeGateway();
+      stubTestStripeKeys();
+      const { FakePaymentGateway } = await import("./fakes");
+      const mod = await import("./marketplace.server");
+
+      expect(mod.getServerPaymentGateway()).not.toBeInstanceOf(FakePaymentGateway);
+      expect(mod.isPaymentGatewayAvailable()).toBe(false);
+      expect(mod.isPaymentCollectionAvailable()).toBe(!production);
+      expect(mod.paymentCollectionStatus()).toEqual(
+        production
+          ? { available: false, testMode: false }
+          : { available: true, testMode: true },
+      );
+    },
+  );
+
+  it(".env 里写 PAYMENT_GATEWAY=fake、process.env 里是空串：以 process.env 为准，用 Stripe 网关（#1452，读法同启动判定）", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "marketplace-env-"));
+    try {
+      writeFileSync(join(dir, ".env"), "PAYMENT_GATEWAY=fake\n");
+      state.dotenvPath = join(dir, ".env");
+      useStripeGateway();
+      stubTestStripeKeys();
+      const { FakePaymentGateway } = await import("./fakes");
+      const mod = await import("./marketplace.server");
+
+      expect(mod.isPaymentGatewayAvailable()).toBe(false);
+      expect(mod.getServerPaymentGateway()).not.toBeInstanceOf(FakePaymentGateway);
+      expect(state.stripeKeys).toEqual(["sk_test_fake"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it(".env 里写 PAYMENT_GATEWAY=fake、process.env 里没有：.env 补缺，用 Fake 网关（#1452）", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "marketplace-env-"));
+    try {
+      writeFileSync(join(dir, ".env"), "PAYMENT_GATEWAY=fake\n");
+      state.dotenvPath = join(dir, ".env");
+      vi.stubEnv("PAYMENT_GATEWAY", undefined);
+      const { FakePaymentGateway } = await import("./fakes");
+      const mod = await import("./marketplace.server");
+
+      expect(mod.isPaymentGatewayAvailable()).toBe(true);
+      expect(mod.getServerPaymentGateway()).toBeInstanceOf(FakePaymentGateway);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("#1010：生产配齐两个 Stripe 密钥时 Marketplace 用 Stripe 网关收款——publishJob 调一次 createPaymentIntent（价格 + Service Fee），Job 停在 pendingPayment、付款记录存替身返回的 intent id", async () => {
     state.production = true;
+    useStripeGateway();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     const intents: CreatePaymentIntentInput[] = [];
@@ -415,7 +511,7 @@ describe("getServerMarketplace", () => {
     });
   });
 
-  it("#1010：非生产配了两个 Stripe 密钥仍用 Fake 网关并包 withInstantPayment——发布后 Job 直接 open，不建 Stripe 网关", async () => {
+  it("PAYMENT_GATEWAY=fake 时配了两个 Stripe 密钥仍用 Fake 网关并包 withInstantPayment——发布后 Job 直接 open，不建 Stripe 网关（#1010、#1452）", async () => {
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     // resetModules 后 ./fakes 会重新求值：FakePaymentGateway 要从同一份
@@ -448,19 +544,17 @@ describe("getServerMarketplace", () => {
     expect(state.stripeKeys).toEqual([]);
   });
 
-  it("#1010：生产的 STRIPE_SECRET_KEY 全是空白当没配——收款开关关（发布 503）、网关是不可用桩、不建 Stripe 网关", async () => {
+  it("#1010：生产的 STRIPE_SECRET_KEY 全是空白当没配——收款开关关（发布 503）、建网关抛错点名变量、不建 Stripe 网关", async () => {
     state.production = true;
+    useStripeGateway();
     vi.stubEnv("STRIPE_SECRET_KEY", "  \n\t ");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     const mod = await import("./marketplace.server");
 
     expect(mod.isPaymentCollectionAvailable()).toBe(false);
-    await expect(
-      mod.getServerPaymentGateway().createPaymentIntent({
-        jobId: "job-1",
-        amount: 15780,
-      }),
-    ).rejects.toThrow(/支付网关尚未接入/);
+    expect(() => mod.getServerPaymentGateway()).toThrow(
+      new Error("支付网关无法组装：没有配置 STRIPE_SECRET_KEY"),
+    );
     expect(state.stripeKeys).toEqual([]);
 
     // publishable key 全空白同样当没配。
@@ -472,6 +566,7 @@ describe("getServerMarketplace", () => {
 
   it("#1010：生产的 Stripe 密钥带末尾换行——传给 createStripeGateway 与下发的公钥都是去掉空白后的值", async () => {
     state.production = true;
+    useStripeGateway();
     // #1179 起生产收款开关还按前缀判模式，用 live 前缀（回调密钥配上，
     // 否则开关仍关）。
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake\n");
@@ -486,8 +581,10 @@ describe("getServerMarketplace", () => {
     expect(mod.isPaymentCollectionAvailable()).toBe(true);
   });
 
-  it("生产环境：组装成功，grab 等不动钱的命令照常可用（#49 人的决定 A1）", async () => {
+  it("生产环境 Stripe 网关：组装成功，grab 等不动钱的命令照常可用（#49 人的决定 A1）", async () => {
     state.production = true;
+    useStripeGateway();
+    stubTestStripeKeys();
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({
@@ -513,43 +610,20 @@ describe("getServerMarketplace", () => {
     expect(assignment.status).toBe("grabbed");
   });
 
-  it("生产环境：charge 抛「支付网关尚未接入」且不发布；runPayout 不调网关，照常建待转账批次", async () => {
+  it("生产环境 Stripe 网关：runPayout 不调网关，照常建待转账批次（ADR 0015；适配器的 payout 调用即抛）", async () => {
     state.production = true;
+    useStripeGateway();
+    stubTestStripeKeys();
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
-    await state.repo!.createUser({
-      id: "requester-1",
-      phone: "+64210000001",
-      role: "requester",
-    });
     await state.repo!.createUser({
       id: "worker-1",
       phone: "+64210000002",
       role: "worker",
     });
 
-    // charge：publishJob 在扣款一步调网关。
-    await expect(
-      marketplace.publishJob({
-        requesterId: "requester-1",
-        title: "Garden tidy-up",
-        description: { text: "Mow the lawn", lang: "en" },
-        price: 15000,
-        categoryId: "general-repair",
-        timeWindow: {
-          start: new Date(Date.now() + 24 * 3600 * 1000),
-          end: new Date(Date.now() + 26 * 3600 * 1000),
-        },
-      }),
-    ).rejects.toThrow(/支付网关尚未接入/);
-    // #694：先落库后创建意图——网关失败的单已落库，但转 paymentFailed
-    // 不发布（failJobPayment），Worker 看不到。
-    expect(await state.repo!.listJobs()).toEqual([
-      expect.objectContaining({ status: "paymentFailed" }),
-    ]);
-
     // payout：#1308 起 runPayout 不调网关（ADR 0015），只建「待转账」
-    // 批次——生产环境网关没接入也能建批：先在账本造一笔 PAYABLE 余额，
+    // 批次——Stripe 适配器的 payout 调用即抛，照样能建批：先在账本造一笔 PAYABLE 余额，
     // 给 worker-1 存银行账户（缺账户不入批）。
     await state.repo!.appendLedgerEntry({
       at: new Date(),
@@ -792,6 +866,10 @@ describe("getServerMarketplace", () => {
 // 启动判定用的是同一个函数、同样先去首尾空白，所以启动放行的值这里不会
 // 抛错；不合规时建网关就抛错——带密钥的请求不能发到没校验过的地址。
 describe("Stripe API 地址 STRIPE_API_BASE 的接线（#1451）", () => {
+  beforeEach(() => {
+    useStripeGateway();
+  });
+
   /** 报错的完整固定文案：在这里写死，不从实现 import——否则等值比较是空过。 */
   const REQUIREMENT =
     "STRIPE_API_BASE 必须是 https:// 地址或本机 http 地址" +
@@ -880,22 +958,32 @@ describe("Stripe API 地址 STRIPE_API_BASE 的接线（#1451）", () => {
 });
 
 describe("isPaymentGatewayAvailable（打回 3：动钱入口的开关）", () => {
-  it("非生产环境 true；生产环境 false（配了 Stripe 密钥也是 false——加价 / Variation / Payout 仍不走 Stripe，#1010）", async () => {
+  it("只在 Fake 网关（PAYMENT_GATEWAY=fake）时 true；置空后 dev 和生产都 false（Stripe 适配器的 charge 调用即抛，#1452）", async () => {
     const mod = await import("./marketplace.server");
     expect(mod.isPaymentGatewayAvailable()).toBe(true);
+    useStripeGateway();
+    stubTestStripeKeys();
+    expect(mod.isPaymentGatewayAvailable()).toBe(false);
     state.production = true;
-    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
-    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    expect(mod.isPaymentGatewayAvailable()).toBe(false);
+  });
+
+  it("PAYMENT_GATEWAY 两侧带空白的 fake 也算 Fake；别的值不算", async () => {
+    const mod = await import("./marketplace.server");
+    vi.stubEnv("PAYMENT_GATEWAY", " fake\n");
+    expect(mod.isPaymentGatewayAvailable()).toBe(true);
+    vi.stubEnv("PAYMENT_GATEWAY", "FAKE");
     expect(mod.isPaymentGatewayAvailable()).toBe(false);
   });
 });
 
 describe("isPaymentCollectionAvailable（#1010：收款开关，与动钱开关分开）", () => {
-  it("dev true；生产没配 false；只配一个或空串 false；生产配齐（live 前缀 + 回调密钥，#1179）true", async () => {
+  it("Fake 网关 true（Stripe 变量全空也是）；Stripe 网关：生产没配 false；只配一个或空串 false；生产配齐（live 前缀 + 回调密钥，#1179）true", async () => {
     const mod = await import("./marketplace.server");
-    // dev（beforeEach 已把四个变量 stub 成空串）。
+    // Fake（beforeEach 已把四个变量 stub 成空串）。
     expect(mod.isPaymentCollectionAvailable()).toBe(true);
 
+    useStripeGateway();
     state.production = true;
     // 生产没配（空串当没配）。
     expect(mod.isPaymentCollectionAvailable()).toBe(false);
@@ -919,6 +1007,7 @@ describe("isPaymentCollectionAvailable（#1010：收款开关，与动钱开关�
 
   it("#1179：生产测试密钥默认拒绝（sk_test / pk_test、模式不一致都不开），STRIPE_ALLOW_TEST_KEYS 严格等于 \"true\" 才放行", async () => {
     const mod = await import("./marketplace.server");
+    useStripeGateway();
     state.production = true;
     vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
@@ -946,6 +1035,7 @@ describe("isPaymentCollectionAvailable（#1010：收款开关，与动钱开关�
 
   it("#1179：生产回调密钥空串、只有空白都算没配——开关关", async () => {
     const mod = await import("./marketplace.server");
+    useStripeGateway();
     state.production = true;
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_live_fake");
@@ -955,6 +1045,23 @@ describe("isPaymentCollectionAvailable（#1010：收款开关，与动钱开关�
     expect(mod.isPaymentCollectionAvailable()).toBe(false);
     vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
     expect(mod.isPaymentCollectionAvailable()).toBe(true);
+  });
+
+  it("#1452：dev 的 Stripe 网关视同放行测试密钥，但照样要求两个密钥、回调密钥和模式一致", async () => {
+    const mod = await import("./marketplace.server");
+    useStripeGateway();
+    // 没配。
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    // 测试密钥、没设 STRIPE_ALLOW_TEST_KEYS、缺回调密钥：false。
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    // 配上回调密钥：true（不用 STRIPE_ALLOW_TEST_KEYS）。
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+    expect(mod.isPaymentCollectionAvailable()).toBe(true);
+    // 模式不一致：false。
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_live_fake");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
   });
 });
 
@@ -967,6 +1074,7 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
 
   it("生产 + 测试密钥：false 且恰好发一次告警，文案是变量名 + 原因，不含密钥值", async () => {
     const mod = await import("./marketplace.server");
+    useStripeGateway();
     state.production = true;
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
@@ -981,6 +1089,7 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
 
   it("生产 + 模式不一致（两个方向）：false，恰好一次告警 reason=mode-mismatch，不含密钥值", async () => {
     const mod = await import("./marketplace.server");
+    useStripeGateway();
     state.production = true;
     vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
     const alert = spyOpsAlert();
@@ -1005,6 +1114,7 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
 
   it("生产 + 未知前缀：false，恰好一次告警 reason=unknown-key-format，不含密钥值", async () => {
     const mod = await import("./marketplace.server");
+    useStripeGateway();
     state.production = true;
     vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_staging_fake");
@@ -1020,6 +1130,7 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
 
   it("缺密钥、缺回调密钥：false 但不发告警（只是没配全，#1179）", async () => {
     const mod = await import("./marketplace.server");
+    useStripeGateway();
     state.production = true;
     const alert = spyOpsAlert();
 
@@ -1034,8 +1145,9 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
     expect(alert).not.toHaveBeenCalled();
   });
 
-  it("dev 不告警；生产配齐（放行的测试密钥 + 回调密钥）：true 且不发告警", async () => {
+  it("Stripe 网关：dev 不告警；生产配齐（放行的测试密钥 + 回调密钥）：true 且不发告警", async () => {
     const mod = await import("./marketplace.server");
+    useStripeGateway();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "true");
@@ -1050,7 +1162,7 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
     expect(mod.checkPaymentCollectionForPublish()).toBe(true);
     expect(alert).not.toHaveBeenCalled();
   });
-  it("dev 且 Stripe 变量全空：true 且不发告警（开发环境走 Fake 网关，不要求配 Stripe）", async () => {
+  it("Fake 网关且 Stripe 变量全空：true 且不发告警（Vitest 走 Fake 网关，不要求配 Stripe）", async () => {
     const mod = await import("./marketplace.server");
     // beforeEach 已把 4 个 STRIPE_* stub 成空串；state.production 默认 false。
     const alert = spyOpsAlert();
@@ -1058,9 +1170,9 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
     expect(alert).not.toHaveBeenCalled();
   });
 
-  // #1180：新防护只管生产——dev 配错（测试密钥没放行、模式不一致、缺
-  // 回调密钥、未知前缀）也不影响收款开关与告警。开发语义由 isProduction
-  // 分支决定，任何组合都恒可用；去掉任一分支本组用例变红。
+  // #1180、#1452：Fake 网关（只有 Vitest）恒可用——Stripe 变量配错（测试
+  // 密钥没放行、模式不一致、缺回调密钥、未知前缀）也不影响收款开关与告警。
+  // dev 和生产一样，判的是网关而不是环境。
   it.each([
     {
       label: "测试密钥、没放行",
@@ -1092,23 +1204,26 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
       label: "未知前缀",
       env: { STRIPE_SECRET_KEY: "sk_hello_world", STRIPE_PUBLISHABLE_KEY: "pk_live_fake" },
     },
-  ])("dev + $label：收款可用、发布检查 true、不发告警", async ({ env }) => {
+  ])("Fake 网关 + $label：dev 和生产都收款可用、发布检查 true、不发告警", async ({ env }) => {
     const mod = await import("./marketplace.server");
     for (const [name, value] of Object.entries(env)) {
       vi.stubEnv(name, value);
     }
     const alert = spyOpsAlert();
 
-    expect(mod.isPaymentCollectionAvailable()).toBe(true);
-    expect(mod.checkPaymentCollectionForPublish()).toBe(true);
-    expect(mod.paymentCollectionStatus()).toEqual({
-      available: true,
-      testMode: true,
-    });
+    for (const production of [false, true]) {
+      state.production = production;
+      expect(mod.isPaymentCollectionAvailable()).toBe(true);
+      expect(mod.checkPaymentCollectionForPublish()).toBe(true);
+      expect(mod.paymentCollectionStatus()).toEqual({
+        available: true,
+        testMode: true,
+      });
+    }
     expect(alert).not.toHaveBeenCalled();
   });
 
-  it("dev + 配错（测试密钥没放行、缺回调密钥）：仍用 Fake 网关并即时确认付款——发布后 Job 直接 open，不建 Stripe 网关", async () => {
+  it("PAYMENT_GATEWAY=fake + 配错（测试密钥没放行、缺回调密钥）：仍用 Fake 网关并即时确认付款——发布后 Job 直接 open，不建 Stripe 网关", async () => {
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1145,16 +1260,17 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
 });
 
 describe("paymentCollectionStatus（#1179：开关的完整状态，给 #1118 提示票）", () => {
-  it("dev {available:true, testMode:true}；生产配齐 live 为 {true, false}；放行测试密钥为 {true, true}；不可用为 {false, false}，全程不告警", async () => {
+  it("Fake {available:true, testMode:true}；Stripe 网关生产配齐 live 为 {true, false}；放行测试密钥为 {true, true}；不可用为 {false, false}，全程不告警", async () => {
     const mod = await import("./marketplace.server");
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    // dev（beforeEach 已把变量 stub 成空串）。
+    // Fake（beforeEach 已把变量 stub 成空串）。
     expect(mod.paymentCollectionStatus()).toEqual({
       available: true,
       testMode: true,
     });
 
+    useStripeGateway();
     state.production = true;
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_live_fake");
@@ -1482,6 +1598,7 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
     state.production = true;
+    useStripeGateway();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
     // 网关替身（写法同 #1010 的收款用例）：createPaymentIntent 记下
@@ -1575,6 +1692,7 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
     state.production = true;
+    useStripeGateway();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
 
@@ -1678,6 +1796,7 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
     state.production = true;
+    useStripeGateway();
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
     vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
 
@@ -1853,7 +1972,7 @@ describe("新 Job 推送规则的服务端组装（#826）", () => {
 });
 
 describe("getServerOrganizations", () => {
-  it("非生产：与 getServerMarketplace 共用同一个支付网关（#1242）——发起绑定落在同一份 Fake 上；单例复用；未绑定时 summary 是 null", async () => {
+  it("Fake 网关：与 getServerMarketplace 共用同一个支付网关（#1242）——发起绑定落在同一份 Fake 上；单例复用；未绑定时 summary 是 null", async () => {
     const {
       getServerMarketplace,
       getServerOrganizations,
@@ -1883,7 +2002,7 @@ describe("getServerOrganizations", () => {
     const { FakePaymentGateway } = await import("./fakes");
     const gateway = getServerPaymentGateway();
     if (!(gateway instanceof FakePaymentGateway)) {
-      throw new Error("非生产应注入 FakePaymentGateway");
+      throw new Error("PAYMENT_GATEWAY=fake 应注入 FakePaymentGateway");
     }
     expect(gateway.customers.size).toBe(1);
     expect([...gateway.customers.values()][0]).toBe(org.id);
@@ -1895,24 +2014,13 @@ describe("getServerOrganizations", () => {
     ).resolves.toBeNull();
   });
 
-  it("生产没配 Stripe：组装不抛（网关是惰性桩），发起绑定才抛「支付网关尚未接入」；summary 未绑定仍返回 null（#1242）", async () => {
+  it("生产没配 STRIPE_SECRET_KEY：组装即抛错、只点名变量（#1452 起没有惰性的不可用桩）", async () => {
     state.production = true;
+    useStripeGateway();
     const { getServerOrganizations } = await import("./marketplace.server");
-    const orgs = getServerOrganizations();
-    const owner = await state.repo!.createUser({
-      id: "requester-1",
-      phone: "+64210000001",
-      role: "requester",
-    });
-    const org = await orgs.register(owner, {
-      name: "Acme Ltd",
-      nzbn: "1234567890123",
-    });
-    await expect(
-      orgs.startPaymentMethodSetup(owner, org.id),
-    ).rejects.toThrow(/支付网关尚未接入/);
-    await expect(
-      orgs.getPaymentMethodSummary(owner, org.id),
-    ).resolves.toBeNull();
+    expect(() => getServerOrganizations()).toThrow(
+      new Error("支付网关无法组装：没有配置 STRIPE_SECRET_KEY"),
+    );
   });
+
 });

@@ -84,7 +84,8 @@ export async function payoutRouteMarketplaceModule() {
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       })),
-    // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
+    // 真实实现是「网关是 Fake」（#1452：只有 Vitest 经 PAYMENT_GATEWAY=fake
+    // 才是）；测试里由 state 驱动。
     isPaymentGatewayAvailable: () => !payoutRouteState.production,
   };
 }

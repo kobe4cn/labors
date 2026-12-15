@@ -146,7 +146,8 @@ describe("hashCode", () => {
 
   it("生产环境缺 SESSION_SECRET 时抛错", () => {
     vi.stubEnv("PROD", true);
-    vi.stubEnv("SESSION_SECRET", undefined);
+    // 空串按没配算；不 stub 成 undefined：那样会读宿主机 .env 补回真值（#1551）。
+    vi.stubEnv("SESSION_SECRET", "");
     expect(() => hashCode("+64211234567", "123456")).toThrow("SESSION_SECRET");
   });
 });

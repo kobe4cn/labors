@@ -3,11 +3,14 @@
 // Organization 绑定付款方式的 SetupIntent 操作与离线扣款结果；#1317 加
 // Customer 幂等键与 SetupIntent 不存在的错误分类；#1474 退款的 metadata
 // 带账本分录 id）。
-// #1010 起由 app/core/marketplace.server.ts 接线：生产配了
-// STRIPE_SECRET_KEY 时用本适配器，收款开关另要求 STRIPE_PUBLISHABLE_KEY
-// 也配了；开发仍用 Fake。#1451 起接线处把可选的 STRIPE_API_BASE 经
-// parseApiBaseUrl 校验后作为 apiBase 传入：配了就把 SDK 的请求发到这个
-// 地址（本机 http 地址给测试替身用），不配用 SDK 的官方地址。
+// #1010 起由 app/core/marketplace.server.ts 接线；#1452 起 dev 和生产都用
+// 本适配器（只有 Vitest 经 PAYMENT_GATEWAY=fake 用 Fake）。#1451 起接线处
+// 把可选的 STRIPE_API_BASE 经 parseApiBaseUrl 校验后作为 apiBase 传入：
+// 配了就把 SDK 的请求发到这个地址（本机 http 地址给测试替身用），不配用
+// SDK 的官方地址。注意 host 只影响 api.stripe.com 上的接口：文件上传
+//（files.stripe.com）、Connect OAuth（connect.stripe.com）等走 Stripe 的
+// 专用主机，不受它影响；本适配器目前用不到这些接口，以后接入时要另想
+// 怎么指向替身。
 //
 // charge（改价、加价的补扣）与 payout（真实 Payout，#24）不在 #23 范围内，
 // 调用直接抛错，不做任何替代实现。
