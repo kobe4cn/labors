@@ -1148,6 +1148,108 @@ test.describe.serial("主链路", () => {
     ).toContainText("Payment failed");
   });
 
+  // #695 决定 Q1=A（#1411）：详情页的价格卡对支付失败、待付款的单取付款
+  // 记录的金额，合计行写明还没扣款；不显示账本净额 NZ$0.00。两张单在
+  // 测试进程里直写库（同上一条列表用例）：待付款的不结算，支付失败的
+  // 结算成 failed。两张的金额不同，串页一看就对不上。
+  test("详情页：支付失败 / 待付款的单价格卡取付款记录的金额，合计行标「未扣款」「待付款」（#695 Q1=A）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const saveAwaiting = (title: string, price: number, fee: number) => {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      return repo.saveJobAwaitingPayment(
+        {
+          requesterId: "requester-1",
+          title,
+          description: { text: "Awaiting payment.", lang: "en" },
+          price,
+          timeWindow: {
+            start,
+            end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt: new Date(),
+          category: snapshotOf(preset),
+        },
+        { price, fee },
+      );
+    };
+    const failedTitle = "E2E failed payment detail job";
+    const failedJob = await saveAwaiting(failedTitle, 80_000, 4_200);
+    expect(await repo.settleJobPayment(failedJob.id, "failed", [])).toBe(
+      true,
+    );
+    const pendingTitle = "E2E awaiting payment detail job";
+    const pendingJob = await saveAwaiting(pendingTitle, 60_000, 3_150);
+
+    // 价格卡 = Card 根节点（app/ui/card.tsx 的 bg-card）里有 Job 价格标签的
+    // 那张。这两种状态没有改价 / 取消入口（确认块里会再出现一次 Job 价格
+    // 的标签，见下面「详情页：Job price、Service Fee、Total due 三行分开」），
+    // 所以标签只在价格卡里：先断言卡恰好一张，再在卡里按行断言。
+    const priceCard = (jobPriceLabel: string) =>
+      page
+        .locator("main .bg-card")
+        .filter({ has: page.getByText(jobPriceLabel, { exact: true }) });
+    // 价格卡的一行：标签和金额同在一个 flex 行里（app/ui/price-breakdown.tsx）。
+    const rowAmount = (card: Locator, label: string) =>
+      card.getByText(label, { exact: true }).locator("..");
+    /** 三行依次是 Job 价格、Service Fee、合计，另断言整页没有 NZ$0.00。 */
+    const expectPriceRows = async (
+      labels: readonly [string, string, string],
+      amounts: readonly [string, string, string],
+    ) => {
+      const card = priceCard(labels[0]);
+      await expect(card).toHaveCount(1);
+      await expect(card).toBeVisible();
+      for (const [index, label] of labels.entries()) {
+        await expect(rowAmount(card, label)).toContainText(amounts[index]!);
+      }
+      await expect(page.getByText("NZ$0.00")).toHaveCount(0);
+    };
+
+    // 支付失败（en）：合计标签写明「未扣款」。
+    await page.goto(`/requester/jobs/${failedJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: failedTitle }),
+    ).toBeVisible();
+    await expectPriceRows(
+      ["Job price", "Service Fee", "Total (not charged)"],
+      ["NZ$800.00", "NZ$42.00", "NZ$842.00"],
+    );
+
+    // 支付失败（zh-CN）：金额相同，合计标签「合计（未扣款）」。
+    await switchLang(page, "zh-CN", `/requester/jobs/${failedJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: failedTitle }),
+    ).toBeVisible();
+    await expectPriceRows(
+      ["工单价格", "平台服务费", "合计（未扣款）"],
+      ["NZ$800.00", "NZ$42.00", "NZ$842.00"],
+    );
+
+    // 待付款（zh-CN）：合计标签「合计（待付款）」。详情页对待付款的单不
+    // 重定向，照常渲染。
+    await page.goto(`/requester/jobs/${pendingJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: pendingTitle }),
+    ).toBeVisible();
+    await expectPriceRows(
+      ["工单价格", "平台服务费", "合计（待付款）"],
+      ["NZ$600.00", "NZ$31.50", "NZ$631.50"],
+    );
+
+    // 待付款（en）：合计标签「Total due (awaiting payment)」。看完停在英文，
+    // 不把语言偏好漏给后面的步骤。
+    await switchLang(page, "en", `/requester/jobs/${pendingJob.id}`);
+    await expectPriceRows(
+      ["Job price", "Service Fee", "Total due (awaiting payment)"],
+      ["NZ$600.00", "NZ$31.50", "NZ$631.50"],
+    );
+  });
+
   // #506：zh-CN 的金额与时间窗口按新西兰格式显示——年月日、24 小时制
   // 补零、紧凑范围符，金额 NZ$ 前缀两位小数。夹具的时间窗口是相对时间，
   // 断言格式而非具体值。断言完切回英文，不把语言偏好漏给后面的步骤
