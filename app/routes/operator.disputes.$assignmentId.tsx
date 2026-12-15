@@ -72,6 +72,7 @@ import { EmptyState } from "../ui/empty-state";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
+import { TextLabel } from "../ui/text-label";
 import { TranslatedText } from "../ui/translated-text";
 
 type PhotoView = { src: string };
@@ -734,19 +735,6 @@ function PhotoList({ photos, alt }: { photos: PhotoView[]; alt: string }) {
 }
 
 /**
- * Variation 状态标签：pending / approved 不在 StatusBadge 的
- * BadgeStatus（那是 Job / Assignment 状态的并集）里，这里只用中性底色
- * 的文字标签，不冒充状态徽章。
- */
-function VariationStatusLabel({ label }: { label: string }) {
-  return (
-    <span className="shrink-0 rounded-control bg-muted px-2 py-0.5 text-xs">
-      {label}
-    </span>
-  );
-}
-
-/**
  * 定位区块的一行 <dt>/<dd>（#1523）：有定位显示坐标（4 位小数，与照片
  * 水印同格式）和「在地图中打开」链接；没有定位显示「未提供定位」。
  * 链接是普通 <a>、新标签页、noopener noreferrer：目的地是站外的
@@ -1045,7 +1033,7 @@ export default function OperatorDisputeEvidencePage() {
                   <span className="whitespace-nowrap tabular-nums text-sm font-medium">
                     {variation.amount}
                   </span>
-                  <VariationStatusLabel
+                  <TextLabel
                     label={t(
                       lang,
                       `operator.disputeEvidence.variationStatus.${variation.status}`,

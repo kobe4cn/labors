@@ -1714,6 +1714,131 @@ describe("财务取消另派返修单（#758）", () => {
   });
 });
 
+describe("运营后台的队列与详情（listOperatorQueue / getForOperator，#1544）", () => {
+  /**
+   * 同一个 store 里造齐各种状态的 Claim：第一张 Job 上的 Claim 拒绝后
+   * 另派（reassigned，带 assigned 的返修单）；之后各张 Job 上的 Claim
+   * 依次是超时（timedOut）、open、accepted / repairSubmitted、closed、
+   * 拒绝（refused）。顺序有讲究：先推进时钟让超时那张超时（此时第一
+   * 张只是 refused、还没有返修单，不会被返修超时规则改写），拨回时钟
+   * 造完其余 Claim，最后才给第一张另派。
+   */
+  async function seedQueue() {
+    const ctx = await refusedClaim();
+    const timedOutAssignment = await acceptOne(ctx.marketplace);
+    const timedOutClaim = await ctx.claims.raise(
+      "r1",
+      timedOutAssignment,
+      DESCRIPTION,
+    );
+    ctx.clock.set(TIMEOUT_DUE);
+    await ctx.marketplace.advanceToNow();
+    // 后面的 Job 用固定时间窗（publishInput），时钟拨回 NOW 再发。
+    ctx.clock.set(NOW);
+
+    // 队列外的状态。
+    const openClaim = await ctx.claims.raise(
+      "r1",
+      await acceptOne(ctx.marketplace),
+      DESCRIPTION,
+    );
+    const acceptedClaim = await ctx.claims.raise(
+      "r1",
+      await acceptOne(ctx.marketplace),
+      DESCRIPTION,
+    );
+    await ctx.claims.accept("w1", acceptedClaim.id);
+    const submittedClaim = await ctx.claims.raise(
+      "r1",
+      await acceptOne(ctx.marketplace),
+      DESCRIPTION,
+    );
+    await ctx.claims.accept("w1", submittedClaim.id);
+    await ctx.claims.submitRepair("w1", submittedClaim.id);
+    const closedClaim = await ctx.claims.raise(
+      "r1",
+      await acceptOne(ctx.marketplace),
+      DESCRIPTION,
+    );
+    await ctx.claims.accept("w1", closedClaim.id);
+    await ctx.claims.submitRepair("w1", closedClaim.id);
+    await ctx.claims.confirm("r1", closedClaim.id);
+
+    const refusedAgain = await ctx.claims.raise(
+      "r1",
+      await acceptOne(ctx.marketplace),
+      DESCRIPTION,
+    );
+    const refusedClaim2 = await ctx.claims.refuse("w1", refusedAgain.id);
+    await seedAssignee(ctx);
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w2",
+      "80.00",
+    );
+
+    return { ...ctx, reassigned, timedOutClaim, refusedClaim2, openClaim, acceptedClaim, submittedClaim, closedClaim };
+  }
+
+  it("listOperatorQueue：只出 refused、timedOut、reassigned；open / accepted / repairSubmitted / closed 不出现", async () => {
+    const { claims, store, reassigned, timedOutClaim, refusedClaim2, openClaim, acceptedClaim, submittedClaim, closedClaim } =
+      await seedQueue();
+
+    const queue = await claims.listOperatorQueue();
+
+    const byStatus = new Map(queue.map((claim) => [claim.status, claim]));
+    expect([...byStatus.keys()].sort()).toEqual(["reassigned", "refused", "timedOut"]);
+    expect(byStatus.get("refused")?.id).toBe(refusedClaim2.id);
+    expect(byStatus.get("timedOut")?.id).toBe(timedOutClaim.id);
+    expect(byStatus.get("reassigned")?.id).toBe(reassigned.id);
+    // 先证明七张 Claim 都在 store 里，上面的「不出现」才有意义。
+    expect(
+      await store.listByStatuses([
+        "open",
+        "accepted",
+        "repairSubmitted",
+        "closed",
+        "refused",
+        "timedOut",
+        "guaranteed",
+        "recoveryEscalated",
+        "reassigned",
+      ]),
+    ).toHaveLength(7);
+    for (const claim of [openClaim, acceptedClaim, submittedClaim, closedClaim]) {
+      expect(queue.map((row) => row.id)).not.toContain(claim.id);
+    }
+  });
+
+  it("getForOperator：有返修单时带上最新一张", async () => {
+    const { claims, store, reassigned } = await seedQueue();
+
+    const detail = await claims.getForOperator(reassigned.id);
+
+    expect(detail?.claim).toEqual(await store.get(reassigned.id));
+    expect(detail?.claim.status).toBe("reassigned");
+    expect(detail?.repair).toEqual(await store.getRepairByClaim(reassigned.id));
+    expect(detail?.repair?.status).toBe("assigned");
+  });
+
+  it("getForOperator：没有返修单时不带 repair", async () => {
+    const { claims, store, refusedClaim2 } = await seedQueue();
+
+    const detail = await claims.getForOperator(refusedClaim2.id);
+
+    expect(detail).toEqual({ claim: await store.get(refusedClaim2.id) });
+    expect("repair" in (detail ?? {})).toBe(false);
+  });
+
+  it("getForOperator：Claim 不存在返回 undefined", async () => {
+    const { claims } = await seedQueue();
+
+    expect(await claims.getForOperator("no-such-claim")).toBeUndefined();
+    expect(await claims.getForOperator("")).toBeUndefined();
+  });
+});
+
 describe("addWorkingDays（NZ 工作日截止时刻）", () => {
   // 各用例的 NZ 墙钟时刻与偏移都用 node Intl 核对过（见文件头注释）。
   it("周二 21:00 NZDT 提出：跨一个周末，截止下周二 21:00 NZDT", () => {

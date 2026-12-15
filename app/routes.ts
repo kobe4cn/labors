@@ -83,6 +83,14 @@ export default [
       "operator/disputes/:assignmentId",
       "routes/operator.disputes.$assignmentId.tsx",
     ),
+    // Warranty Claim 队列（#1544，质保 4a/6）：只读，列出 refused /
+    // timedOut / reassigned 的 Claim，链接到详情页；处理表单在 #1546、
+    // 侧栏入口在 #1545。
+    route("operator/warranty-claims", "routes/operator.warranty-claims.tsx"),
+    route(
+      "operator/warranty-claims/:claimId",
+      "routes/operator.warranty-claims.$claimId.tsx",
+    ),
     // Credential 类型维护页（#493）：单页列表 + 新增 + 启用 / 停用，
     // 导航入口由 #14 的最后一张子票接上。
     route(
