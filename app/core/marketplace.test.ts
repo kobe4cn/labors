@@ -11226,7 +11226,7 @@ describe("advanceToNow / runPayout", () => {
       lines: [{ workerId: "w1", payable: 10_000, recovered: 0, amount: 10_000 }],
       missingBankAccount: ["w2"],
     });
-    // 预览页 Operator general 也能看：完整账号只给财务，预览不解密（ADR 0015）
+    // 预览只看有没有账户、不读账号，按最小权限不解密（ADR 0015）
     expect(forPayout).toHaveBeenCalledTimes(0);
     expect(plain).toHaveBeenCalledTimes(1);
   });

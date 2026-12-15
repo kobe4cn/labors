@@ -226,8 +226,8 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
     async previewPayout() {
       // 与 executePayout 共用 planPayout 和 splitPayoutPlan：预览里能入批
       // 的 Worker、金额就是随后建批的（锁内重算，见接口注释）。
-      // 银行账户读普通列表、不走解密入口：预览页 Operator general 也能看，
-      // 完整账号只给财务（ADR 0015）。
+      // 银行账户读普通列表、不走解密入口：预览只需知道有没有账户，不读
+      // 账号、不依赖密钥，按最小权限不解密（ADR 0015）。
       const [ledgerEntries, accounts] = await Promise.all([
         repo.listLedgerEntries(),
         repo.listWorkerBankAccounts(),
