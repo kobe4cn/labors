@@ -24,6 +24,8 @@
 //（不经过 saveWorkerProfile）；完整账号是隐私数据，loader 只下发户名和
 // 掩码，action 的任何返回值都不带账号——loaderData / actionData 都会
 // 序列化进 HTML 和 .data 响应。
+// #1525（#1480 拆 2/4）起页尾另有「退出登录」按钮：独立的原生表单 POST
+// /logout 作废会话、回到首页，不经过本 action。
 import { useEffect, useState } from "react";
 import {
   Form,
@@ -778,6 +780,14 @@ export default function WorkerMePage() {
           </div>
         </Card>
       </Form>
+      {/* 退出登录（#1480 拆 2/4）：/logout 是没有组件的 resource route，必须用
+          原生 <form> 整页提交（React Router 的 <Form> 走 fetch），也不能嵌进
+          上面任何一张 intent 表单（HTML 不允许嵌套 form）。不经过本 action。 */}
+      <form method="post" action="/logout">
+        <Button type="submit" variant="secondary">
+          {t(lang, "common.ui.signOut")}
+        </Button>
+      </form>
     </div>
   );
 }

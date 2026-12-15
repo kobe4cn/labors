@@ -1745,3 +1745,85 @@ describe("/worker/me 渲染：「我的 Credential」链接与提醒标记（#76
     expect(html).not.toContain("Needs attention");
   });
 });
+
+describe("/worker/me 渲染：退出登录按钮（#1480 拆 2/4，#1525）", () => {
+  /** 拿真实 loader 数据渲染整页（lang 可覆盖成 zh-CN）。 */
+  async function renderSignedIn(
+    overrides: { lang?: string } = {},
+  ): Promise<string> {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(meLoaderArgs({ Cookie: cookie }));
+    return renderMe(Page, { ...data, ...overrides });
+  }
+
+  /** 退出表单（SSR 标记）：开始标签、表单内部、它的结束标签之后的页面。
+   *  先确认指向 /logout 的表单恰好一个，按它截出的片段才不是空过。 */
+  function logoutForm(html: string) {
+    const matches = (html.match(/<form\b[^>]*>/g) ?? []).filter((tag) =>
+      tag.includes('action="/logout"'),
+    );
+    expect(matches, "指向 /logout 的表单应恰好一个").toHaveLength(1);
+    const form = matches[0];
+    const innerStart = html.indexOf(form) + form.length;
+    const innerEnd = html.indexOf("</form>", innerStart);
+    return {
+      form,
+      inner: html.slice(innerStart, innerEnd),
+      after: html.slice(innerEnd + "</form>".length),
+    };
+  }
+
+  /** 表单里的 <button>（SSR 标记）。 */
+  function buttonsOf(html: string): string[] {
+    return html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
+  }
+
+  it("页尾有原生表单 POST /logout，里面是文案为 Sign out 的提交按钮", async () => {
+    const html = await renderSignedIn();
+    const { form, inner, after } = logoutForm(html);
+
+    // /logout 是没有组件的 resource route：必须是原生 <form> 整页提交，
+    // 表单只有 method 与 action，不带页面自己的 action 用的 intent。
+    expect(form).toMatch(/^<form\b[^>]*\bmethod="post"/);
+    expect(inner).not.toContain('name="intent"');
+    // 按钮按元素断言：表单里恰好一个提交按钮，可见文字就是字典文案。
+    const buttons = buttonsOf(inner);
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toMatch(/^<button\b[^>]*\btype="submit"/);
+    expect(visibleText(inner)).toBe("Sign out");
+    // 在页尾：它是页面上最后一张表单，后面直到页面结束没有别的可见内容。
+    const tags = html.match(/<\/?form\b[^>]*>/g) ?? [];
+    expect(tags.filter((tag) => !tag.startsWith("</")).at(-1)).toBe(form);
+    expect(visibleText(after)).toBe("");
+  });
+
+  it("退出表单不嵌在页面的 intent 表单里（HTML 不允许嵌套 form）", async () => {
+    const html = await renderSignedIn();
+    logoutForm(html);
+
+    // 嵌套时浏览器会丢掉里层的开始标签，按钮就提交到外层的 intent 表单。
+    // 所有 form 的开始 / 结束标签必须交替：开始标签出现时深度为 0。
+    let depth = 0;
+    for (const tag of html.match(/<\/?form\b[^>]*>/g) ?? []) {
+      if (tag.startsWith("</")) {
+        depth -= 1;
+      } else {
+        expect(depth, "form 不能嵌在另一张表单里").toBe(0);
+        depth += 1;
+      }
+    }
+    expect(depth).toBe(0);
+  });
+
+  it("中文界面：按钮文案用字典（退出登录）", async () => {
+    const html = await renderSignedIn({ lang: "zh-CN" });
+    const { inner } = logoutForm(html);
+
+    // 先确认按钮渲染了，「不含英文文案」才不是空过。
+    expect(buttonsOf(inner)).toHaveLength(1);
+    expect(visibleText(inner)).toBe("退出登录");
+    expect(html).not.toContain("Sign out");
+  });
+});

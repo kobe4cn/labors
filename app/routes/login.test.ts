@@ -890,7 +890,7 @@ describe("反向代理后的 HTTPS 来源（APP_ORIGIN）", () => {
 });
 
 describe("/logout action", () => {
-  it("清掉会话并 302 跳 /login", async () => {
+  it("清掉会话并 302 跳首页 /", async () => {
     const { login, logout, getCurrentUser } = await loadRoutes();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -911,7 +911,7 @@ describe("/logout action", () => {
     )) as Response;
 
     expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toBe("/login");
+    expect(response.headers.get("Location")).toBe("/");
     const cleared = response.headers.get("Set-Cookie")!;
     expect(cleared).toContain("labors_session=");
     await expect(

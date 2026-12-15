@@ -1,7 +1,8 @@
 // /logout：作废会话的 resource route。会话有状态、只能由表单 POST 作废：
 // GET 不登出，重定向到首页（issue 219：之前返回空响应体的 405，浏览器只会
 // 显示自带的错误页）。跨站 POST 不能点掉用户的会话，先校验来源再清
-// cookie（app/http.server）。
+// cookie（app/http.server）。退出后同样回首页 `/`（#1525：未登录的首页带
+// 去登录的链接；固定目标，不收跳转参数）。
 import { redirect } from "react-router";
 import type { Route } from "./+types/logout";
 
@@ -21,7 +22,7 @@ export async function action({ request }: Route.ActionArgs) {
     // 改 throw 没有收益。
     return forbidden;
   }
-  return redirect("/login", {
+  return redirect("/", {
     headers: { "Set-Cookie": await destroySession(request) },
   });
 }
