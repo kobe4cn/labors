@@ -33,7 +33,6 @@ export type RouteEntry = { path: string; file: string };
 export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // 质保：入口由 #1483 接上。
   confirmWarrantyRepair: "#1483",
-  submitWarrantyRepair: "#1483",
   submitAssignedWarrantyRepair: "#1483",
   guaranteeWarrantyClaim: "#1483",
   assignWarrantyRepair: "#1483",

@@ -177,6 +177,13 @@ type WarrantyClaimView = {
   translated?: string;
 };
 
+/** 返修区块的三个 intent：回应两个（#1569）、提交返修（#1582）。409 的
+ *  专用文案按它选。 */
+type WarrantyClaimIntent =
+  | "acceptWarrantyClaim"
+  | "refuseWarrantyClaim"
+  | "submitWarrantyRepair";
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
@@ -959,12 +966,17 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
-  // 回应 Warranty Claim（#1569，#1486 拆 2/3）：接受返修 / 拒绝。两个
-  // intent 只差最后调的命令，claimId 的校验与错误映射共用。
+  // 回应 Warranty Claim（#1569，#1486 拆 2/3）：接受返修 / 拒绝；原 Worker
+  // 提交返修（#1582，#1487 拆 1/2，不动钱）。三个 intent 只差最后调的
+  // 命令，claimId 的校验与错误映射共用。
   if (
     intent === "acceptWarrantyClaim" ||
-    intent === "refuseWarrantyClaim"
+    intent === "refuseWarrantyClaim" ||
+    intent === "submitWarrantyRepair"
   ) {
+    // 进了这个分支 intent 就是三个之一。try / catch 里 TS 不保留 === 的
+    // 收窄，先落到带类型的常量上，409 的返回体和分发都用它。
+    const claimIntent: WarrantyClaimIntent = intent;
     // claimId 是不可信输入，先整体校验再做有副作用的事：getAll 挡重复
     // 字段（只取第一个会让「同一个合法值两遍」落库），typeof 挡缺字段与
     // File；isPlausibleId 挡控制字符、斜杠、非 ASCII 近形字符、超长串。
@@ -987,25 +999,28 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw data(null, { status: 404 });
     }
     try {
-      if (intent === "acceptWarrantyClaim") {
+      if (claimIntent === "acceptWarrantyClaim") {
         await commands.acceptWarrantyClaim(claimId);
-      } else {
+      } else if (claimIntent === "refuseWarrantyClaim") {
         await commands.refuseWarrantyClaim(claimId);
+      } else {
+        await commands.submitWarrantyRepair(claimId);
       }
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
       // 映射按 error.name 判断、不用 instanceof（测试的 resetModules 后
       // class 不是同一个，写法同 requester.jobs.$jobId.tsx）。Claim 不存在
       // 或不是本人的（WarrantyClaimAccessError）→ 404：归属门之外的
-      // 第二道防线；已经不是 open（重复提交、页面过期）→ 409。409 不用
-      // conflict 键：组件见到它会另显示整单级的通用冲突文案。
+      // 第二道防线；状态不对（回应时已经不是 open、提交返修时已经不是
+      // accepted：重复提交、页面过期）→ 409。409 不用 conflict 键：组件
+      // 见到它会另显示整单级的通用冲突文案；带上的 intent 用来选文案。
       const errorName = error instanceof Error ? error.name : undefined;
       if (errorName === "WarrantyClaimAccessError") {
         throw data(null, { status: 404 });
       }
       if (errorName === "WarrantyClaimStateError") {
         return data(
-          { warrantyClaimConflict: true, intent },
+          { warrantyClaimConflict: true, intent: claimIntent },
           { status: 409 },
         );
       }
@@ -1014,8 +1029,8 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
 
   // 既不是 checkIn、evidence、proposeVariation、withdraw、abandon、
-  // raiseDispute、rate、回应 Warranty Claim 的 intent：只可能是手工构造的
-  // 请求体。
+  // raiseDispute、rate、回应 Warranty Claim、提交返修的 intent：只可能是
+  // 手工构造的请求体。
   return data({ intentError: true }, { status: 400 });
 }
 
@@ -1186,17 +1201,20 @@ function GeoLocatingForm({
 
 /** 返修区块（#1569，#1486 拆 2/3）：这个 Assignment 的全部 Warranty
  *  Claim（含已结束的），每条显示状态、发起时间和说明（用户内容，按阅读者
- *  语言带译文）；open 的那张给「接受返修」「拒绝」两个按钮。回应撞上状态
- *  变化（409）的专用文案显示在区块里，不走整单级的通用冲突提示。 */
+ *  语言带译文）；open 的那张给「接受返修」「拒绝」两个按钮，accepted（返修
+ *  中）的那张给「提交返修」（#1582，#1487 拆 1/2：原 Worker 返修不动钱，
+ *  ADR 0004）。撞上状态变化（409）的专用文案按 intent 选，显示在区块里，
+ *  不走整单级的通用冲突提示。 */
 function WarrantyClaimsCard({
   lang,
   claims,
-  conflict,
+  conflictIntent,
   busy,
 }: {
   lang: Lang;
   claims: WarrantyClaimView[];
-  conflict: boolean;
+  /** 撞上 409 的那个 intent；没有冲突时 undefined。 */
+  conflictIntent: WarrantyClaimIntent | undefined;
   busy: boolean;
 }) {
   return (
@@ -1235,7 +1253,9 @@ function WarrantyClaimsCard({
               </div>
             </div>
             {/* 只有 open 的 Claim 能回应：接受 / 拒绝之后（以及已结束的
-                Claim）按钮消失。两个表单只差 intent，各带隐藏的 claimId。 */}
+                Claim）按钮消失。两个表单只差 intent，各带隐藏的 claimId。
+                提交返修（#1582）同理：只有 accepted（返修中）的那张有，
+                提交之后和已结束的 Claim 都没有。 */}
             {claim.status === "open" && (
               <div className="flex flex-wrap gap-2">
                 <Form method="post">
@@ -1262,12 +1282,30 @@ function WarrantyClaimsCard({
                 </Form>
               </div>
             )}
+            {claim.status === "accepted" && (
+              <Form method="post">
+                <input
+                  type="hidden"
+                  name="intent"
+                  value="submitWarrantyRepair"
+                />
+                <input type="hidden" name="claimId" value={claim.id} />
+                <Button type="submit" disabled={busy}>
+                  {t(lang, "worker.assignment.warranty.submitRepair")}
+                </Button>
+              </Form>
+            )}
           </li>
         ))}
       </ul>
-      {conflict && (
+      {conflictIntent !== undefined && (
         <p className="mt-3 text-sm text-destructive">
-          {t(lang, "worker.assignment.warranty.conflict")}
+          {t(
+            lang,
+            conflictIntent === "submitWarrantyRepair"
+              ? "worker.assignment.warranty.submitConflict"
+              : "worker.assignment.warranty.conflict",
+          )}
         </p>
       )}
     </Card>
@@ -1283,10 +1321,13 @@ export default function WorkerAssignmentPage() {
   const [abandonOpen, setAbandonOpen] = useState(false);
   // 提交期间禁用按钮（防双击重复 POST），写法同 requester 详情的取消。
   const busy = navigation.state !== "idle";
-  // 回应 Warranty Claim 撞上状态变化（409，#1569）：专用文案显示在返修
-  // 区块里，不走下面 "conflict" 的整单级提示（否则两段重复出现）。
-  const warrantyClaimConflict =
-    actionData !== undefined && "warrantyClaimConflict" in actionData;
+  // 回应 / 提交返修撞上状态变化（409，#1569、#1582）：专用文案显示在
+  // 返修区块里（按 intent 选），不走下面 "conflict" 的整单级提示（否则两段
+  // 重复出现）。
+  const warrantyClaimConflictIntent =
+    actionData !== undefined && "warrantyClaimConflict" in actionData
+      ? actionData.intent
+      : undefined;
   // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
   // 四个字段都没有，地址卡片整块不渲染。
   const addressLine = addressLineOf([
@@ -1555,11 +1596,12 @@ export default function WorkerAssignmentPage() {
       )}
       {/* 返修区块（#1569）：已验收且这个单有 Warranty Claim 时显示。409 的
           专用文案要显示在区块里，所以有冲突提示时也渲染。 */}
-      {(warrantyClaims.length > 0 || warrantyClaimConflict) && (
+      {(warrantyClaims.length > 0 ||
+        warrantyClaimConflictIntent !== undefined) && (
         <WarrantyClaimsCard
           lang={lang}
           claims={warrantyClaims}
-          conflict={warrantyClaimConflict}
+          conflictIntent={warrantyClaimConflictIntent}
           busy={busy}
         />
       )}

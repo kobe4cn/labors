@@ -7550,10 +7550,18 @@ describe("/worker/assignments/:assignmentId 页面：照片水印拍摄时间（
 // 逐条串行翻译说明；action 两个 intent 的门禁顺序与 Dispute 分支一致
 //（跨站 403 → 角色 403 → 不是本人的单 404 → claimId 形状 400 → 不属于
 // 本单 404 → Core 的状态 409），每一道门被挡下时 Claim 都不变。
+// #1582（#1487 拆 1/2）：原 Worker 对 accepted（返修中）的 Claim 提交返修。
+// intent=submitWarrantyRepair 并进同一套门禁（顺序同上），只推进 Claim
+// 状态、不动钱（ADR 0004）。
 // ---------------------------------------------------------------------------
 
-type ClaimIntent = "acceptWarrantyClaim" | "refuseWarrantyClaim";
+type ClaimIntent =
+  | "acceptWarrantyClaim"
+  | "refuseWarrantyClaim"
+  | "submitWarrantyRepair";
 
+/** 回应 Claim 的两个 intent（#1569）。提交返修（#1582）不进这个清单：
+ *  它要 accepted 的 Claim，单独一个 describe。 */
 const CLAIM_INTENTS: readonly ClaimIntent[] = [
   "acceptWarrantyClaim",
   "refuseWarrantyClaim",
@@ -8135,6 +8143,340 @@ describe("返修区块 action：接受 / 拒绝 Warranty Claim（#1569）", () =
   });
 });
 
+/** 已验收的单上由 requester-1 发起、再由原 Worker（worker-1）接受的
+ *  一张 Claim（status accepted，返修中）。 */
+async function seedAcceptedClaim(marketplace: Marketplace) {
+  const { assignment, claim } = await seedOpenClaim(marketplace);
+  await workerRouteState.warrantyClaims!.accept(
+    assignment.workerId,
+    claim.id,
+  );
+  return { assignment, claim };
+}
+
+/** 这张 Claim 还没提交返修：还在这个单下，status 是 accepted、
+ *  repairSubmittedAt 为空，接受时刻（respondedAt）没被改写。 */
+async function expectClaimNotSubmitted(
+  assignmentId: string,
+  claimId: string,
+): Promise<void> {
+  const claims = await claimsOf(assignmentId);
+  expect(claims.filter((claim) => claim.id === claimId)).toHaveLength(1);
+  const claim = claims.find((c) => c.id === claimId)!;
+  expect(claim.status).toBe("accepted");
+  expect(claim.repairSubmittedAt).toBeUndefined();
+}
+
+describe("返修区块 action：提交返修（#1582）", () => {
+  it("原 Worker 对 accepted 的 Claim 提交返修：302 回详情页，状态变 repairSubmitted，repairSubmittedAt 落库，接受时刻不变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const acceptedAt = (await claimsOf(assignment.id))[0]!.respondedAt;
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 接受之后过一分钟才提交：提交时刻是新时刻，不是接受时刻。
+    workerRouteState.clock!.advance(60_000);
+
+    const result = await action(
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm("submitWarrantyRepair", claim.id),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      `/worker/assignments/${assignment.id}`,
+    );
+    const claims = await claimsOf(assignment.id);
+    expect(claims).toHaveLength(1);
+    expect(claims[0]!.status).toBe("repairSubmitted");
+    expect(claims[0]!.repairSubmittedAt).toEqual(
+      workerRouteState.clock!.now(),
+    );
+    // 接受时刻不被提交改写。
+    expect(claims[0]!.respondedAt).toEqual(acceptedAt);
+  });
+
+  it("跨站 POST（外站 Origin）：403（页面与 .data），Claim 不变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const suffix of ["", ".data"]) {
+      const outcome = await runAssignmentAction(
+        action,
+        assignmentActionArgs(
+          assignment.id,
+          claimResponseForm("submitWarrantyRepair", claim.id),
+          { Cookie: cookie, Origin: "https://evil.example" },
+          suffix,
+        ),
+      );
+
+      expect(outcome).toEqual({ status: 403, body: null });
+    }
+    await expectClaimNotSubmitted(assignment.id, claim.id);
+  });
+
+  it.each(
+    // Operator 两档（finance / general）各一次；general 账号这里现建。
+    [
+      ["requester-1"],
+      ["operator-1"],
+      ["operator-2"],
+    ] as const,
+  )("%s 提交：403（页面与 .data），Claim 不变", async (userId) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "operator-2",
+      phone: "+64210000005",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), userId);
+
+    for (const suffix of ["", ".data"]) {
+      const outcome = await runAssignmentAction(
+        action,
+        assignmentActionArgs(
+          assignment.id,
+          claimResponseForm("submitWarrantyRepair", claim.id),
+          { Cookie: cookie },
+          suffix,
+        ),
+      );
+
+      expect(outcome).toEqual({ status: 403, body: null });
+    }
+    await expectClaimNotSubmitted(assignment.id, claim.id);
+  });
+
+  it("别的 Worker 提交：404（不泄露该单是否存在），Claim 不变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    for (const suffix of ["", ".data"]) {
+      const outcome = await runAssignmentAction(
+        action,
+        assignmentActionArgs(
+          assignment.id,
+          claimResponseForm("submitWarrantyRepair", claim.id),
+          { Cookie: cookie },
+          suffix,
+        ),
+      );
+
+      expect(outcome).toEqual({ status: 404, body: null });
+    }
+    await expectClaimNotSubmitted(assignment.id, claim.id);
+  });
+
+  it("claimId 属于同一 Worker 的另一张单：404，两张 Claim 都不变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const { assignment: other, claim: foreign } =
+      await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const outcome = await runAssignmentAction(
+      action,
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm("submitWarrantyRepair", foreign.id),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(outcome).toEqual({ status: 404, body: null });
+    await expectClaimNotSubmitted(assignment.id, claim.id);
+    // 被冒用的那张也不动：它属于别的单，不是这次提交的目标。
+    await expectClaimNotSubmitted(other.id, foreign.id);
+  });
+
+  it.each(
+    allMaliciousStrings.map(
+      (malicious) => [malicious.label, malicious.value] as const,
+    ),
+  )("恶意 claimId（%s）：400 或 404、不 500、不查库、不落库、响应不回显", async (_label, value) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const spy = spyOnListByAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const outcome = await runAssignmentAction(
+      action,
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm("submitWarrantyRepair", value),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect([400, 404]).toContain(outcome.status);
+    // claimId 形状不对时不查库（isPlausibleId 在 listByAssignment 之前）。
+    expect(spy).not.toHaveBeenCalled();
+    await expectClaimNotSubmitted(assignment.id, claim.id);
+    // 400 响应只带固定错误码，不回显提交的 claimId。
+    if (value.trim() !== "") {
+      expect(JSON.stringify(outcome.body)).not.toContain(
+        JSON.stringify(value).slice(1, -1),
+      );
+    }
+  });
+
+  // nonStrings 在 FormData 里的三种形态（表单值只可能是字符串或 File）：
+  // 缺字段（null / undefined）、File 值、重复字段（「只有一个合法值的
+  // 数组 [uuid]」——getAll 取到两个相同的合法值，只取第一个就会落库）。
+  it.each(
+    [
+      ["缺字段", (fd: FormData) => fd],
+      [
+        "File 值",
+        (fd: FormData) =>
+          fd.set(
+            "claimId",
+            new File(["x"], "claim.txt", { type: "text/plain" }),
+          ),
+      ],
+      [
+        "重复字段（同一个合法值两遍）",
+        (fd: FormData, claimId: string) => {
+          fd.append("claimId", claimId);
+          fd.append("claimId", claimId);
+        },
+      ],
+    ] as const,
+  )("claimId 是非字符串（%s）：400、不查库、不落库", async (_shape, build) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const spy = spyOnListByAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = claimResponseForm("submitWarrantyRepair");
+    fd.delete("claimId");
+    build(fd, claim.id);
+
+    const outcome = await runAssignmentAction(
+      action,
+      assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+    );
+
+    expect(outcome).toEqual({ status: 400, body: { intentError: true } });
+    // 形状没过就不查库。
+    expect(spy).not.toHaveBeenCalled();
+    await expectClaimNotSubmitted(assignment.id, claim.id);
+  });
+
+  it("重复的 claimId（两个都是合法值）：400、不落库——改成 fd.get 只取第一个就会落库", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = claimResponseForm("submitWarrantyRepair", claim.id);
+    fd.append("claimId", claim.id);
+
+    const outcome = await runAssignmentAction(
+      action,
+      assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+    );
+
+    expect(outcome).toEqual({ status: 400, body: { intentError: true } });
+    await expectClaimNotSubmitted(assignment.id, claim.id);
+  });
+
+  it("Claim 还是 open（没接受）时提交：409 { warrantyClaimConflict, intent }，Claim 仍是 open", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedOpenClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm("submitWarrantyRepair", claim.id),
+        { Cookie: cookie },
+      ),
+    )) as { data: unknown; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    // 专用键，不用 conflict：组件见到 conflict 会另显示整单级的通用文案。
+    expect(result.data).toEqual({
+      warrantyClaimConflict: true,
+      intent: "submitWarrantyRepair",
+    });
+    await expectClaimUntouched(assignment.id, claim.id);
+  });
+
+  it.each([
+    // 拒绝从 open 起步，提交从 accepted 起步：先把 Claim 推进到不再是
+    // accepted 的状态。
+    ["被拒绝过", seedOpenClaim, "refuseWarrantyClaim"],
+    ["提交过一次", seedAcceptedClaim, "submitWarrantyRepair"],
+  ] as const)("Claim 已不是 accepted（%s）：409 { warrantyClaimConflict, intent }，不改写已落库的状态与时间", async (_first, seed, first) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seed(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm(first, claim.id),
+        { Cookie: cookie },
+      ),
+    );
+    const afterFirst = (await claimsOf(assignment.id))[0]!;
+
+    // 重复提交（页面过期）：把时钟拨过第一次的时刻，确认时间没被改写。
+    workerRouteState.clock!.advance(60_000);
+    const result = (await action(
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm("submitWarrantyRepair", claim.id),
+        { Cookie: cookie },
+      ),
+    )) as { data: unknown; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({
+      warrantyClaimConflict: true,
+      intent: "submitWarrantyRepair",
+    });
+    const afterSecond = (await claimsOf(assignment.id))[0]!;
+    expect(afterSecond.status).toBe(afterFirst.status);
+    expect(afterSecond.respondedAt).toEqual(afterFirst.respondedAt);
+    expect(afterSecond.repairSubmittedAt).toEqual(afterFirst.repairSubmittedAt);
+  });
+
+  it("查库次数：一次 action 只调一次 listByAssignment（核对归属之后才交给 Core）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const spy = spyOnListByAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    await action(
+      assignmentActionArgs(
+        assignment.id,
+        claimResponseForm("submitWarrantyRepair", claim.id),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(assignment.id);
+  });
+});
+
 /** 页面测试用的一条 Claim（loader 下发的形状；状态用宽串）。 */
 const OPEN_CLAIM_VIEW: WarrantyClaimView = {
   id: "claim-1",
@@ -8177,16 +8519,35 @@ function elementCount(html: string, tag: string, text: string): number {
   ].length;
 }
 
-/** 回应入口不在：先确认区块在（标题唯一），再断言两个按钮和表单都是 0。 */
+/** 接受 / 拒绝入口不在：先确认区块在（标题唯一），再断言两个按钮和两个
+ *  表单都是 0。accepted 的 Claim 另带提交返修的表单（#1582），所以这里
+ *  不断言「区块里没有表单」；该没有表单的状态由 expectNoSubmitControl 管。 */
 function expectNoResponseControls(html: string, title: string): void {
   const block = warrantyBlock(html, title);
-  expect(formTags(block).length).toBe(0);
   expect(buttonTagsByName(block, "Accept repair")).toHaveLength(0);
   expect(buttonTagsByName(block, "Refuse")).toHaveLength(0);
   expect(buttonTagsByName(block, "接受返修")).toHaveLength(0);
   expect(buttonTagsByName(block, "拒绝")).toHaveLength(0);
   expect(claimForms(block, "acceptWarrantyClaim")).toHaveLength(0);
   expect(claimForms(block, "refuseWarrantyClaim")).toHaveLength(0);
+}
+
+/** 提交返修入口不在（#1582）：先确认区块在（标题唯一），再断言没有
+ *  「Submit repair」「提交返修」按钮和带 submitWarrantyRepair 的表单。
+ *  withForms（默认 true）时还断言区块里没有任何表单；open 的 Claim 自带
+ *  回应的两个表单，要传 false。 */
+function expectNoSubmitControl(
+  html: string,
+  title: string,
+  withForms = true,
+): void {
+  const block = warrantyBlock(html, title);
+  if (withForms) {
+    expect(formTags(block)).toHaveLength(0);
+  }
+  expect(claimForms(block, "submitWarrantyRepair")).toHaveLength(0);
+  expect(buttonTagsByName(block, "Submit repair")).toHaveLength(0);
+  expect(buttonTagsByName(block, "提交返修")).toHaveLength(0);
 }
 
 describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", () => {
@@ -8228,6 +8589,8 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     expect(buttonTagsByName(refuseForms[0]!, "Refuse")).toHaveLength(1);
     expect(buttonTagsByName(acceptForms[0]!, "Refuse")).toHaveLength(0);
     expect(buttonTagsByName(refuseForms[0]!, "Accept repair")).toHaveLength(0);
+    // open 的 Claim 还不能提交返修（#1582）。
+    expectNoSubmitControl(html, "Warranty Claim", false);
   });
 
   it("说明语言与界面语言不同（带译文）：显示译文、机器翻译标记和「Show original」展开的原文", async () => {
@@ -8252,7 +8615,7 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     expect(buttonTagsByName(block, "Accept repair")).toHaveLength(1);
   });
 
-  it("accepted（返修中）：状态「Repair in progress」，两个按钮消失", async () => {
+  it("accepted（返修中）：状态「Repair in progress」，两个回应按钮消失，换成恰好一个「Submit repair」", async () => {
     const { Page } = await loadAssignment();
 
     const html = renderPage(Page, {
@@ -8265,6 +8628,20 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     expect(elementCount(block, "span", "Repair in progress")).toBe(1);
     expectNoResponseControls(html, "Warranty Claim");
     expect(block).toContain("The shelf is loose.");
+    // 提交返修（#1582）：区块里只有这一个 POST 表单，带隐藏的 intent 与
+    // 这张 Claim 的 id，按钮在表单里。
+    const forms = claimForms(block, "submitWarrantyRepair");
+    expect(forms).toHaveLength(1);
+    expect(formTags(block)).toHaveLength(1);
+    expect(formTags(forms[0]!)[0]).toContain('method="post"');
+    expect(forms[0]).toContain('type="hidden"');
+    expect(forms[0]).toContain('name="claimId"');
+    expect(forms[0]).toContain('value="claim-1"');
+    expect(buttonTagsByName(forms[0]!, "Submit repair")).toHaveLength(1);
+    expect(buttonTagsByName(block, "Submit repair")).toHaveLength(1);
+    // 没撞 409 时不显示两种冲突提示。
+    expect(block).not.toContain("be submitted right now");
+    expect(block).not.toContain("has already been answered");
   });
 
   it("refused（已拒绝返修）：状态「Warranty Claim refused」，两个按钮消失", async () => {
@@ -8280,6 +8657,7 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
       elementCount(warrantyBlock(html, "Warranty Claim"), "span", "Warranty Claim refused"),
     ).toBe(1);
     expectNoResponseControls(html, "Warranty Claim");
+    expectNoSubmitControl(html, "Warranty Claim");
   });
 
   it("zh-CN 的 open Claim：标题「返修」、状态「等待你回应」、按钮「接受返修」「拒绝」", async () => {
@@ -8301,12 +8679,14 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     expect(buttonTagsByName(block, "拒绝")).toHaveLength(1);
     expect(claimForms(block, "acceptWarrantyClaim")).toHaveLength(1);
     expect(claimForms(block, "refuseWarrantyClaim")).toHaveLength(1);
+    // open 的 Claim 还不能提交返修（#1582）。
+    expectNoSubmitControl(html, "返修", false);
     // zh-CN 的文案里没有英文残留。
     expect(block).not.toContain("Warranty Claim");
     expect(block).not.toContain("Accept repair");
   });
 
-  it("zh-CN 的 accepted：状态「返修中」，没有按钮", async () => {
+  it("zh-CN 的 accepted：状态「返修中」，没有回应按钮，恰好一个「提交返修」", async () => {
     const { Page } = await loadAssignment();
 
     const html = renderPage(Page, {
@@ -8318,6 +8698,12 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
 
     expect(elementCount(block, "span", "返修中")).toBe(1);
     expectNoResponseControls(html, "返修");
+    const forms = claimForms(block, "submitWarrantyRepair");
+    expect(forms).toHaveLength(1);
+    expect(forms[0]).toContain('value="claim-1"');
+    expect(buttonTagsByName(forms[0]!, "提交返修")).toHaveLength(1);
+    expect(buttonTagsByName(block, "提交返修")).toHaveLength(1);
+    expect(buttonTagsByName(block, "Submit repair")).toHaveLength(0);
   });
 
   it("zh-CN 的 refused：状态「已拒绝返修」，没有按钮", async () => {
@@ -8399,7 +8785,8 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
         "This Warranty Claim has already been answered. Refresh the page to see its latest status.",
       ),
     ).toBe(1);
-    // 专用文案在，再断言通用冲突文案不出现（两段重复提示）。
+    // 专用文案在，再断言通用冲突文案不出现（两段重复提示）；回应的 409
+    // 也不用提交返修的文案（#1582）。
     expect(
       elementCount(
         html,
@@ -8407,7 +8794,16 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
         "This assignment can no longer accept this. Please refresh the page.",
       ),
     ).toBe(0);
+    expect(
+      elementCount(
+        html,
+        "p",
+        "This Warranty Claim can&#x27;t be submitted right now. Refresh the page to see its latest status.",
+      ),
+    ).toBe(0);
     expectNoResponseControls(html, "Warranty Claim");
+    // 重读后这张 Claim 是 accepted：提交返修的入口照常在。
+    expect(claimForms(block, "submitWarrantyRepair")).toHaveLength(1);
   });
 
   it("zh-CN 的 409：专用冲突文案是中文", async () => {
@@ -8427,5 +8823,124 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
         "这张返修申请已经回应过了，刷新页面查看最新状态。",
       ),
     ).toBe(1);
+    // 回应的 409 不用提交返修的文案。
+    expect(elementCount(html, "p", "这张返修申请现在不能提交，刷新页面查看最新状态。")).toBe(0);
+  });
+
+  // 提交返修（#1582，#1487 拆 1/2）：只有 accepted 的 Claim 带入口；
+  // 409 的文案按 intent 选。
+  it.each([
+    // 撇号在渲染结果里是 &#x27;（renderToStaticMarkup 转义）。
+    ["repairSubmitted", "Repair submitted, waiting for the requester&#x27;s review"],
+    ["refused", "Warranty Claim refused"],
+    ["closed", "Warranty Claim closed"],
+  ] as const)(
+    "%s 的 Claim：状态照常显示，没有「Submit repair」的按钮和表单",
+    async (status, statusText) => {
+      const { Page } = await loadAssignment();
+
+      const html = renderPage(Page, {
+        status: "accepted",
+        lang: "en",
+        warrantyClaims: [{ ...OPEN_CLAIM_VIEW, status }],
+      });
+
+      expect(
+        elementCount(warrantyBlock(html, "Warranty Claim"), "span", statusText),
+      ).toBe(1);
+      expectNoSubmitControl(html, "Warranty Claim");
+    },
+  );
+
+  it("zh-CN 的 repairSubmitted：状态「已提交返修，等待对方确认」，没有按钮", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [{ ...ZH_OPEN_CLAIM_VIEW, status: "repairSubmitted" }],
+    });
+
+    expect(
+      elementCount(
+        warrantyBlock(html, "返修"),
+        "span",
+        "已提交返修，等待对方确认",
+      ),
+    ).toBe(1);
+    expectNoSubmitControl(html, "返修");
+    expectNoResponseControls(html, "返修");
+  });
+
+  it("zh-CN 的 closed：状态名是「返修申请已关闭」，不再是「返修申请已结束」", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [{ ...ZH_OPEN_CLAIM_VIEW, status: "closed" }],
+    });
+    const block = warrantyBlock(html, "返修");
+
+    expect(elementCount(block, "span", "返修申请已关闭")).toBe(1);
+    expect(elementCount(block, "span", "返修申请已结束")).toBe(0);
+  });
+
+  it("提交返修撞上状态变化（409）：显示提交专用的冲突文案，不显示「已经回应过」和整单级的通用冲突文案", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      // 409 会强制重读 loader：重读后这张 Claim 已不是 accepted。
+      warrantyClaims: [{ ...OPEN_CLAIM_VIEW, status: "repairSubmitted" }],
+      actionData: { warrantyClaimConflict: true, intent: "submitWarrantyRepair" },
+    });
+    const block = warrantyBlock(html, "Warranty Claim");
+
+    expect(
+      elementCount(
+        block,
+        "p",
+        "This Warranty Claim can&#x27;t be submitted right now. Refresh the page to see its latest status.",
+      ),
+    ).toBe(1);
+    expect(
+      elementCount(
+        block,
+        "p",
+        "This Warranty Claim has already been answered. Refresh the page to see its latest status.",
+      ),
+    ).toBe(0);
+    expect(
+      elementCount(
+        html,
+        "p",
+        "This assignment can no longer accept this. Please refresh the page.",
+      ),
+    ).toBe(0);
+    // 区块只有一个：专用文案不会被渲染两遍。
+    expect(warrantyBlock(html, "Warranty Claim")).toBe(block);
+    expectNoSubmitControl(html, "Warranty Claim");
+  });
+
+  it("zh-CN 的提交 409：专用冲突文案是中文，不用「已经回应过」", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [{ ...ZH_OPEN_CLAIM_VIEW, status: "repairSubmitted" }],
+      actionData: { warrantyClaimConflict: true, intent: "submitWarrantyRepair" },
+    });
+
+    expect(
+      elementCount(
+        warrantyBlock(html, "返修"),
+        "p",
+        "这张返修申请现在不能提交，刷新页面查看最新状态。",
+      ),
+    ).toBe(1);
+    expect(elementCount(html, "p", "这张返修申请已经回应过了，刷新页面查看最新状态。")).toBe(0);
   });
 });

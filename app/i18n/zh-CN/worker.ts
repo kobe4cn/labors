@@ -114,7 +114,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.warranty.status.open": "等待你回应",
   "worker.assignment.warranty.status.accepted": "返修中",
   "worker.assignment.warranty.status.repairSubmitted": "已提交返修，等待对方确认",
-  "worker.assignment.warranty.status.closed": "返修申请已结束",
+  "worker.assignment.warranty.status.closed": "返修申请已关闭",
   "worker.assignment.warranty.status.refused": "已拒绝返修",
   "worker.assignment.warranty.status.timedOut": "返修申请超时",
   "worker.assignment.warranty.status.guaranteed": "已由平台兜底赔付",
@@ -122,10 +122,15 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.warranty.status.reassigned": "已改派其他工人返修",
   "worker.assignment.warranty.accept": "接受返修",
   "worker.assignment.warranty.refuse": "拒绝",
-  // 回应撞上状态变化的 409：这张 Claim 已经不是 open（重复提交、页面
-  // 过期）。专用文案显示在返修区块里，不用 worker.assignment.error.conflict。
+  // 提交返修（#1582）：原 Worker 返修中，做完后提交、等对方确认。
+  "worker.assignment.warranty.submitRepair": "提交返修",
+  // 回应 / 提交返修撞上状态变化的 409：这张返修申请的状态已经变了
+  // （重复提交、页面过期）。专用文案显示在返修区块里，不用
+  // worker.assignment.error.conflict。
   "worker.assignment.warranty.conflict":
     "这张返修申请已经回应过了，刷新页面查看最新状态。",
+  "worker.assignment.warranty.submitConflict":
+    "这张返修申请现在不能提交，刷新页面查看最新状态。",
   // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
   "worker.assignment.address": "地址",
   // 送货类 Assignment（#690）：Check-in 就是取货；提货单号按 GLOSSARY

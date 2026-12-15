@@ -131,10 +131,15 @@ export default {
     "Repair reassigned to another worker",
   "worker.assignment.warranty.accept": "Accept repair",
   "worker.assignment.warranty.refuse": "Refuse",
-  // 回应撞上状态变化的 409：这张 Claim 已经不是 open（重复提交、页面
-  // 过期）。专用文案显示在返修区块里，不用 worker.assignment.error.conflict。
+  // 提交返修（#1582）：原 Worker 返修中，做完后提交、等 Requester 确认。
+  "worker.assignment.warranty.submitRepair": "Submit repair",
+  // 回应 / 提交返修撞上状态变化的 409：这张 Claim 的状态已经变了（重复
+  // 提交、页面过期）。专用文案显示在返修区块里，不用
+  // worker.assignment.error.conflict。
   "worker.assignment.warranty.conflict":
     "This Warranty Claim has already been answered. Refresh the page to see its latest status.",
+  "worker.assignment.warranty.submitConflict":
+    "This Warranty Claim can't be submitted right now. Refresh the page to see its latest status.",
   // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
   "worker.assignment.address": "Address",
   // 送货类 Assignment（#690）：Check-in 就是取货（GLOSSARY「Check-in」），
