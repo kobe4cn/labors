@@ -46,6 +46,7 @@ import {
   parseBankAccountName,
   parseNzBankAccount,
 } from "../worker/bank-account";
+import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import { parseFreeText, parseStrictText } from "../form-text";
 import {
   DisputeVerdictError,
@@ -311,6 +312,41 @@ describe("parseNzBankAccount × 恶意输入用例集", () => {
   // Symbol 强转会抛 TypeError。
   it.each(nonStrings)("$label：一律校验失败，不抛错", ({ value }) => {
     expect(parseNzBankAccount(value)).toEqual({ ok: false });
+  });
+});
+
+describe("isRegisteredNzBankBranch × 恶意输入用例集", () => {
+  // 银行 / 支行号范围校验（#1604）只认 parseNzBankAccount 之后的规范形
+  // BB-bbbb-AAAAAAA-SSS：正则整串匹配，其余一律 false、不抛错（先过
+  // typeof 关卡再跑正则：数组、String 包装对象会被强转成字符串放行）。
+  it.each(controlChars)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  it.each(slashBackslash)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  it.each(protocolAndAt)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  it.each(emptyAndLong)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  // 全角数字是数字近形字符：正则只认 ASCII 数字，必须挡下。
+  it.each(fullWidthDigits)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  // 签名只收 string：这里强转是为了验运行时的 typeof 关卡。
+  it.each(nonStrings)("$label：一律 false，不抛错", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value as never)).toBe(false);
   });
 });
 
