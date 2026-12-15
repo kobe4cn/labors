@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  PRODUCTION_BANK_ACCOUNT_KEYS,
+  testBankAccountKey,
+} from "../test/bank-account-keys";
 import { AdditionalBonusDuplicateError } from "./additional-bonus";
 import type { NewLedgerEntry } from "./ledger";
 import type { NotificationEvent } from "./ports";
@@ -870,5 +874,55 @@ describe("InMemoryRepository transitionAssignmentAndJobWithEntries 写账失败�
     );
     expect((await repo.getJob(job.id))?.status).toBe("grabbed");
     expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+});
+
+// 内存版的 ForPayout 从密文解出完整账号，不直接用存着的明文（#1461）：与 PG
+// 一致，换密钥时同样报错——付款路由的错误路径才能在 fake 上测。
+describe("InMemoryRepository listWorkerBankAccountsForPayout 走真解密（#1461）", () => {
+  afterEach(() => {
+    // 密钥配置不能漏到别的用例里。
+    vi.unstubAllEnvs();
+  });
+
+  it("换一把密钥读取：抛解密失败的固定文案，不带账号和户名，也不挂 cause", async () => {
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64219991360",
+      role: "worker",
+    });
+    const secretAccount = "12-3456-7654367-000";
+    const saved = await repo.saveWorkerBankAccount(
+      {
+        userId: worker.id,
+        accountName: "Secret Holder",
+        accountNumber: secretAccount,
+      },
+      new Date("2026-12-14T08:00:00.000Z"),
+    );
+    expect(await repo.listWorkerBankAccountsForPayout()).toEqual([saved]);
+
+    // 同一个版本号、换一把密钥：密文解不开。
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", testBankAccountKey(1, 0x22));
+    const caught = await repo.listWorkerBankAccountsForPayout().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(caught).toBeInstanceOf(Error);
+    const error = caught as Error;
+    expect(error.message).toBe(
+      "银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker",
+    );
+    expect(error.cause).toBeUndefined();
+    for (const text of [String(error), error.message, error.stack ?? ""]) {
+      expect(text).not.toContain(secretAccount);
+      expect(text).not.toContain("Secret");
+      expect(text).not.toContain("Holder");
+    }
+
+    // 只影响 ForPayout：get / list 读的是明文列，不依赖密钥。
+    expect(await repo.getWorkerBankAccount(worker.id)).toEqual(saved);
+    expect(await repo.listWorkerBankAccounts()).toEqual([saved]);
   });
 });

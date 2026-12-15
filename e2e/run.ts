@@ -508,6 +508,8 @@ async function main(): Promise<number> {
     // 服务端一致；S3_* 让 support/db.ts 的照片存储和服务端指向同一个桩、
     // 同一个 bucket。EXTERNAL_API_STUB_URL 让 spec 能读外部服务桩的请求
     // 记录（GET /__stub/requests），断言上游请求确实打到了桩上。
+    // BANK_ACCOUNT_ENCRYPTION_KEYS（#1461）：spec 直接调 repo.saveWorkerBankAccount
+    // 写库，加密要用和服务进程同一把密钥，否则服务端解密会失败。
     exitCode = await runInherit(
       "npx",
       ["playwright", "test", ...process.argv.slice(2)],
@@ -518,6 +520,7 @@ async function main(): Promise<number> {
         DATABASE_URL: databaseUrl,
         ...s3Env(s3Stub),
         EXTERNAL_API_STUB_URL: apiStub.baseUrl,
+        BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
       },
     );
     if (exitCode !== 0 && server) {
