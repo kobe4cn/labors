@@ -57,9 +57,13 @@ S3_BUCKET=labors-uat-photos
 AWS_SMS_REGION=ap-southeast-2
 AWS_SMS_ACCESS_KEY_ID=UAT_DUMMY_NO_REAL_SMS
 AWS_SMS_SECRET_ACCESS_KEY=UAT_DUMMY_NO_REAL_SMS
+
+# 地址补全：开发环境不配就启动不了（#1360），用开发 .env 里的测试 key。
+ADDRESSFINDER_KEY=<同开发>
+ADDRESSFINDER_SECRET=<同开发>
 ```
 
-`chmod 600 .env`。Stripe 必须配（#1452 起开发环境不配就启动不了，也不再有模拟支付）：在 `.env` 里填 `STRIPE_SECRET_KEY`（`sk_test_` 开头）、`STRIPE_PUBLISHABLE_KEY`（`pk_test_` 开头），用 Stripe 测试卡（如 `4242 4242 4242 4242`）付款；另开一个终端跑 `stripe listen --events payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled --forward-to localhost:5173/payments/stripe/webhook`，把它打印的 `whsec_...` 填进 `STRIPE_WEBHOOK_SECRET`，否则付完款工单会一直停在「等待付款」。不配 AddressFinder（地址手动输入）、Google 翻译（显示原文）。
+`chmod 600 .env`。Stripe 必须配（#1452 起开发环境不配就启动不了，也不再有模拟支付）：在 `.env` 里填 `STRIPE_SECRET_KEY`（`sk_test_` 开头）、`STRIPE_PUBLISHABLE_KEY`（`pk_test_` 开头），用 Stripe 测试卡（如 `4242 4242 4242 4242`）付款；另开一个终端跑 `stripe listen --events payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled --forward-to localhost:5173/payments/stripe/webhook`，把它打印的 `whsec_...` 填进 `STRIPE_WEBHOOK_SECRET`，否则付完款工单会一直停在「等待付款」。不配 Google 翻译（显示原文）。
 
 ## 5. 建表、建账号、灌演示数据，启动
 

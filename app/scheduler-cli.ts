@@ -5,7 +5,7 @@
 // 启动调度器保持常驻、注册优雅退出（#789）；纯函数与接线在
 // scheduler.server.ts（测试只测那份）。
 //
-// 需要的环境变量：DATABASE_URL 与照片存储（S3_* 或 PHOTO_DIR）；不需要
+// 需要的环境变量：DATABASE_URL 与照片存储（4 个 S3_* 必填，#1357）；不需要
 // SESSION_SECRET、APP_ORIGIN。生产还必须配 BANK_ACCOUNT_ENCRYPTION_KEYS
 //（#1380）：调度进程本身不读写银行账号，但和 Web 服务共用同一个启动判定，
 // 没配、格式不对、等于开发回退密钥都起不来。启动第一步是外部服务配置的

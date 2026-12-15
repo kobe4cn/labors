@@ -62,6 +62,11 @@ describe("startupEnv（#1397 验收：.env 里的开关不能绕过启动判定�
             // 地址补全的 2 个凭据（#1360）同理。
             ADDRESSFINDER_KEY: "test-address-key",
             ADDRESSFINDER_SECRET: "test-address-secret",
+            // 照片存储的 4 个必填项（#1357）同理。
+            S3_ENDPOINT: "https://s3.startup-env.example",
+            S3_BUCKET: "startup-env-photos",
+            S3_ACCESS_KEY_ID: "startup-env-s3-key-id",
+            S3_SECRET_ACCESS_KEY: "startup-env-s3-secret",
           },
           path,
         ),

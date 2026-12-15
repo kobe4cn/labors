@@ -9,7 +9,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 手机号验证码登录（`app/auth/otp*.ts`，路由 `login`、`logout`）。开发和生产都走 AWS 短信，`AWS_SMS_REGION`、`AWS_SMS_ACCESS_KEY_ID`、`AWS_SMS_SECRET_ACCESS_KEY` 缺一个就拒绝启动（#1454），dev 不再把验证码打印到日志；开发和验收取码一律用 `scripts/dev-login-code-cli.ts`（见「浏览器验收」）。
 - cookie 会话（`app/auth/session.server.ts`）：cookie 名 `labors_session`，用 `SESSION_SECRET` 签名，跳转地址走 `safeRedirectTo`；改状态 POST 的同源校验在 `app/http.server.ts`。
 - 账号与角色：`requireUser` / `requireRole`，各角色命令走 `app/auth/commands.ts` 的 `commandsFor`；测试账号由 `app/db/seed.ts` 建。
-- 照片存储（`app/photos/photo-store.server.ts`）：4 个 `S3_*` 全配时用 S3 兼容存储，全不配时存本地磁盘 `PHOTO_DIR`（默认 `.data/photos`），对外路由 `photos/:ref`。
+- 照片存储（`app/photos/photo-store.server.ts`）：开发和生产都只走 S3 兼容存储，`S3_ENDPOINT`、`S3_BUCKET`、`S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY` 缺一个就拒绝启动（#1357，`S3_REGION` 可选），没有本地磁盘退路；对外路由 `photos/:ref`。
 - 界面语言偏好（`app/i18n/`）：目前有 en 和 zh-CN，已登录写 `users.lang`，未登录写 cookie。
 - 领域核心在 `app/core/`（marketplace、ledger、payable、money、chat、acceptance，以及 ports 和 fakes——fakes 只给测试用），业务代码只依赖 ports。
 - 数据库 PostgreSQL + Drizzle（迁移 `drizzle/0000`–`0005`，`npm run db:migrate`）：适配器 `app/db/postgres-repository.ts`，表有 jobs、assignments、ledger_entries、payouts、system_state、users、chat_messages、otp_challenges。
@@ -65,7 +65,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 界面多语言：首期支持英文、简体中文两种，**默认英文**。界面文案不要写死在组件里，集中放在按语言分开的字典里；领域术语按 `app/i18n/terms.ts` 的译名表翻译（如 Grab →「抢单」，由 `app/i18n/terms.test.ts` 检查），GLOSSARY 的英文术语只用于代码和文档。用户内容（Job 描述、聊天、完工说明、Variation 说明）保存原文和原文语言，界面上始终可以查看原文。#5 起先搭字典结构并提供英文和简体中文。
 - 数据库：PostgreSQL，ORM 用 Drizzle（见 ADR 0005）。业务代码只依赖 Repository 接口，Drizzle 只出现在 PostgreSQL 适配器和迁移里。
 - 本地开发用到的中间件（PostgreSQL、以后的缓存、对象存储等）都用 Apple container（`container` CLI）运行，不用 Docker，也不写 docker-compose。本机已有共用的中间件容器（`postgres-server`、`seaweedfs` 等）：开发、验收和临时实验一律复用它们，只在里面新建库或 bucket，不要另起新容器。连接信息从环境变量读（如 `DATABASE_URL`），不要写死地址和账号。
-- 本地开发把 `S3_*` 指向宿主机 Apple container 里的 S3 兼容服务（`S3_ENDPOINT=http://localhost:<端口>`，客户端固定 path-style，bucket 要先在服务里建好）；不配 `S3_*` 时走磁盘适配器（`PHOTO_DIR`，默认 `.data/photos`），沙箱和门槛里都不配。
+- 本地开发把 `S3_*` 指向宿主机 Apple container 里的 S3 兼容服务（`S3_ENDPOINT=http://localhost:<端口>`，客户端固定 path-style，bucket 要先在服务里建好）。沙箱连不到宿主机的对象存储：门槛（e2e、smoke:prod）自己起进程内 S3 桩，浏览器验收用 `scripts/s3-stub-cli.ts` 起桩（见「浏览器验收」）。
 - 沙箱网络是 internal，连不到宿主机上的 Apple container。门槛里需要 PostgreSQL 的测试连 sandpipe `isolation.services` 提供的库（Podman 里的共享容器，每张票独立的库，连接串在 `DATABASE_URL`）；其他外部服务（对象存储、短信、支付）在门槛里用 fake 或本地磁盘，不能依赖宿主机上的中间件。业务规则测试照旧用内存 fake。
 
 ### 安全与部署约定（属于编码规范）
@@ -136,8 +136,8 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 ## 浏览器验收
 
-1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`），再跑 `npm run db:seed` 建测试账号（可重复运行），需要现成工单时接着跑 `npm run db:seed-demo`（在 `requester-1` 名下灌一批各状态的演示 Job：等待接单、已接单、已签到、已提交凭证、打回、已验收、Dispute 中等）。测试账号：`requester-1`（+64210000001）、`worker-1`（+64210000002）、`worker-2`（+64210000003）、`operator-1`（+64210000004，财务权限 finance）、`operator-2`（+64210000005，普通运营 general）。
-2. 起服务：内联传 4 个假的 `AWS_SMS_*` 和 3 个假的 `STRIPE_*`（都是占位值，不接真实短信、不连真实 Stripe；dev 启动时这 3 个 `STRIPE_*` 必须配，#1452，缺了拒绝启动）：`AWS_SMS_REGION=ap-southeast-2 AWS_SMS_ACCESS_KEY_ID=dev-fake AWS_SMS_SECRET_ACCESS_KEY=dev-fake AWS_SMS_ORIGINATION_IDENTITY=dev-fake STRIPE_SECRET_KEY=sk_test_dev-fake STRIPE_PUBLISHABLE_KEY=pk_test_dev-fake STRIPE_WEBHOOK_SECRET=whsec_dev-fake npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
+1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`），再跑 `npm run db:seed` 建测试账号（可重复运行），需要现成工单时接着跑 `db:seed-demo`（要带第 2 步的 S3 桩变量，先起桩再灌：`S3_ENDPOINT=http://127.0.0.1:9000 S3_BUCKET=labors-test-photos S3_ACCESS_KEY_ID=s3-stub S3_SECRET_ACCESS_KEY=s3-stub-secret npm run db:seed-demo`，在 `requester-1` 名下灌一批各状态的演示 Job：等待接单、已接单、已签到、已提交凭证、打回、已验收、Dispute 中等）。测试账号：`requester-1`（+64210000001）、`worker-1`（+64210000002）、`worker-2`（+64210000003）、`operator-1`（+64210000004，财务权限 finance）、`operator-2`（+64210000005，普通运营 general）。
+2. 起服务：先起 S3 桩 `npx tsx scripts/s3-stub-cli.ts 9000 > /tmp/s3-stub.log 2>&1 &`，等 `/tmp/s3-stub.log` 出现「S3 桩已就绪」（照片只存在桩的内存里，桩退出就没了；dev 启动时 4 个 `S3_*` 必须配，#1357）。再内联传 4 个桩的 `S3_*`、4 个假的 `AWS_SMS_*` 、3 个假的 `STRIPE_*` 和 2 个假的 `ADDRESSFINDER_*`（都是占位值，不接真实短信、不连真实 Stripe、不连真实地址补全；dev 启动时这 3 个 `STRIPE_*` 必须配，#1452，2 个 `ADDRESSFINDER_*` 也必须配，#1360，缺了拒绝启动。沙箱连不到外网，发布页的地址补全请求会失败、候选为 0，地址照常手填）：`S3_ENDPOINT=http://127.0.0.1:9000 S3_BUCKET=labors-test-photos S3_ACCESS_KEY_ID=s3-stub S3_SECRET_ACCESS_KEY=s3-stub-secret AWS_SMS_REGION=ap-southeast-2 AWS_SMS_ACCESS_KEY_ID=dev-fake AWS_SMS_SECRET_ACCESS_KEY=dev-fake AWS_SMS_ORIGINATION_IDENTITY=dev-fake STRIPE_SECRET_KEY=sk_test_dev-fake STRIPE_PUBLISHABLE_KEY=pk_test_dev-fake STRIPE_WEBHOOK_SECRET=whsec_dev-fake ADDRESSFINDER_KEY=dev-fake ADDRESSFINDER_SECRET=dev-fake npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
    - Stripe 是假 key，**沙箱里发布不了新 Job、也付不了款**（发布和付款要真去 Stripe 建 PaymentIntent，会失败）。要看各状态的工单，用第 1 步 `db:seed-demo` 灌的演示 Job；演示数据里没有、又必须现发新单才能走到的状态，不在浏览器里硬造：由 loader / 渲染测试覆盖，在 RESULT.md 里标 ⚠️ 并写明「沙箱用假 Stripe key，发布不了新单」和覆盖它的测试名。
 3. 登录：取码走脚本，全程不点页面上的「Send code」（假凭据会被 AWS 拒绝：页面提示「短信发送失败」、返回 503，而且挑战已经落库，这个号码 60 秒内脚本也发不了码）。
    - 取码：在仓库根目录跑 `npx tsx scripts/dev-login-code-cli.ts "<手机号>"`（如 `"021 000 0002"`，带空格要加引号），stdout 只输出 6 位验证码，退出码 0。脚本不发短信，走和 dev 服务同一个库、同一套校验与限频（两边读同一份 `.env`，所以要在同一个目录下跑）；验证码 5 分钟内有效、最多比对 5 次，同一号码 60 秒内只能发一次（失败时退出码 1，stderr 是固定文案）。

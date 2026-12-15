@@ -4,6 +4,7 @@ import { DrizzleQueryError } from "drizzle-orm";
 import { ADDRESS_LOOKUP_ENV_VARS } from "./address/address-lookup.server";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
 import { handleError } from "./entry.server";
+import { S3_REQUIRED_ENV_VARS } from "./config/external-services";
 import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./sms/sms-sender.server";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./worker/bank-account-crypto.server";
 
@@ -141,6 +142,22 @@ function stubAddressEnv(missing: Record<string, string> = {}): void {
   }
 }
 
+/**
+ * 照片存储的 4 个必填项（#1357）：开发和生产都要求，没有存本地磁盘的
+ * 退路。显式给值、不留 undefined——缺的键会被 startupEnv 从宿主机 .env 补上。
+ */
+function stubPhotoEnv(missing: Record<string, string> = {}): void {
+  const values: Record<string, string> = {
+    S3_ENDPOINT: "https://s3.entry-test.example",
+    S3_BUCKET: "entry-test-photos",
+    S3_ACCESS_KEY_ID: "entry-test-key-id",
+    S3_SECRET_ACCESS_KEY: "entry-test-secret",
+  };
+  for (const [name, value] of Object.entries(values)) {
+    vi.stubEnv(name, missing[name] ?? value);
+  }
+}
+
 /** 动态 import entry.server，返回抛出的错误（没抛则返回 undefined）。 */
 async function importEntryServer(): Promise<unknown> {
   try {
@@ -177,6 +194,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
+    stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", SWITCH_VALUE);
 
@@ -196,6 +214,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
+    stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
 
@@ -211,6 +230,7 @@ describe("生产环境启动即校验 Stripe 必填项（#1452）", () => {
     stubSmsEnv({});
     stubStripeEnv({ STRIPE_WEBHOOK_SECRET: "" });
     stubAddressEnv();
+    stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
 
@@ -258,6 +278,7 @@ describe("生产环境启动即校验银行账号加密密钥（#1380）", () =>
       stubSmsEnv({});
       stubStripeEnv();
       stubAddressEnv();
+      stubPhotoEnv();
       vi.stubEnv("PAYMENT_GATEWAY", "");
       // 显式给坏值（空串也显式给）：已有的键不会被 startupEnv 从 .env 补成合法值。
       vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", value);
@@ -292,6 +313,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
       stubSmsEnv({ [missing]: "" });
       stubStripeEnv();
       stubAddressEnv();
+      stubPhotoEnv();
       // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：这里测的是短信
       // 校验，先把支付替身开关置空（按没配算），不然会先被统一判定拦下。
       vi.stubEnv("PAYMENT_GATEWAY", "");
@@ -313,6 +335,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     stubSmsEnv(Object.fromEntries(SMS_REQUIRED_ENV_VARS.map((name) => [name, ""])));
     stubStripeEnv();
     stubAddressEnv();
+    stubPhotoEnv();
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
 
@@ -329,6 +352,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     stubSmsEnv({ AWS_SMS_ORIGINATION_IDENTITY: "" });
     stubStripeEnv();
     stubAddressEnv();
+    stubPhotoEnv();
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
 
@@ -354,6 +378,7 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
       stubSmsEnv({});
       stubStripeEnv();
       stubAddressEnv({ [missing]: "" });
+      stubPhotoEnv();
       stubBankAccountKeys();
       vi.stubEnv("PAYMENT_GATEWAY", "");
 
@@ -370,6 +395,7 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
     vi.stubEnv("NODE_ENV", "production");
     stubSmsEnv({});
     stubStripeEnv();
+    stubPhotoEnv();
     stubAddressEnv(Object.fromEntries(ADDRESS_LOOKUP_ENV_VARS.map((name) => [name, ""])));
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
@@ -387,6 +413,7 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv({ ADDRESSFINDER_SECRET: "" });
+    stubPhotoEnv();
     stubBankAccountKeys();
     // 不置空 PAYMENT_GATEWAY：Vitest 的 test.env 给的是 fake。
 
@@ -399,5 +426,83 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
         "设了任何非空值都拒绝启动。\n" +
         addressMissingRule("ADDRESSFINDER_SECRET"),
     );
+  });
+});
+
+// 4 个必填的 S3_* 同理（#1357，#1302 的 D3）：照片存储没有存本地磁盘的退路，
+// 开发和生产缺任何一个都在同一个启动判定里被拦下，报错整条逐字比较。
+describe("生产环境启动即校验照片存储配置（#1357）", () => {
+  const REJECT_PREFIX = "外部服务配置校验不通过，拒绝启动：\n";
+  /** 照片必填项的报错行（与 app/config/external-services.ts 逐字对应，这里写死）。 */
+  function s3MissingRule(variable: string): string {
+    return `- S3 照片存储配置缺：${variable}。开发和生产都必须配 4 个必填项（S3_REGION 可选）`;
+  }
+  // 已配变量的值：断言报错一个都不回显（endpoint、bucket、密钥）。
+  const CONFIGURED_PHOTO_VALUES = [
+    "https://s3.entry-test.example",
+    "entry-test-photos",
+    "entry-test-key-id",
+    "entry-test-secret",
+  ];
+
+  /** 本 describe 的用例只测照片存储：短信、Stripe、地址补全都配齐，支付替身开关置空，银行密钥给合法的。 */
+  function stubOtherStartupConfig(): void {
+    vi.stubEnv("NODE_ENV", "production");
+    stubSmsEnv({});
+    stubStripeEnv();
+    stubAddressEnv();
+    // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：置空（按没配算），
+    // 不然会先被统一判定拦下。银行密钥是生产必填（#1380）。
+    vi.stubEnv("PAYMENT_GATEWAY", "");
+    stubBankAccountKeys();
+  }
+
+  it.each(S3_REQUIRED_ENV_VARS)(
+    "缺 %s：import 即 reject，错误只点名它、不含已配变量的值",
+    async (missing) => {
+      vi.resetModules();
+      stubOtherStartupConfig();
+      stubPhotoEnv({ [missing]: "" });
+
+      const message = messageOf(await importEntryServer());
+
+      // 整条逐字比较：「缺：」后面只有这一个变量（文案末尾会提到可选的
+      // S3_REGION，单查变量名查不出 missing 判断错）。
+      expect(message).toBe(`${REJECT_PREFIX}${s3MissingRule(missing)}`);
+      for (const configuredValue of CONFIGURED_PHOTO_VALUES) {
+        expect(message).not.toContain(configuredValue);
+      }
+    },
+  );
+
+  it("全不配：import 即 reject，错误按固定顺序列出 4 个必填变量", async () => {
+    vi.resetModules();
+    stubOtherStartupConfig();
+    stubPhotoEnv(Object.fromEntries(S3_REQUIRED_ENV_VARS.map((name) => [name, ""])));
+
+    const message = messageOf(await importEntryServer());
+
+    expect(message).toBe(
+      REJECT_PREFIX + S3_REQUIRED_ENV_VARS.map(s3MissingRule).join("\n"),
+    );
+  });
+
+  it("4 个必填项里只有 S3_SECRET_ACCESS_KEY 是空白（按没配算）：import 即 reject，只点名它", async () => {
+    vi.resetModules();
+    stubOtherStartupConfig();
+    stubPhotoEnv({ S3_SECRET_ACCESS_KEY: " \t " });
+
+    const message = messageOf(await importEntryServer());
+
+    expect(message).toBe(`${REJECT_PREFIX}${s3MissingRule("S3_SECRET_ACCESS_KEY")}`);
+  });
+
+  it("4 个必填项都在、不配 S3_REGION（可选）：照片存储这一项不拦启动，import 成功", async () => {
+    vi.resetModules();
+    stubOtherStartupConfig();
+    stubPhotoEnv();
+    vi.stubEnv("S3_REGION", "");
+
+    expect(await importEntryServer()).toBeUndefined();
   });
 });

@@ -9,7 +9,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-import { ADDRESS_LOOKUP_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./config/external-services";
+import {
+  ADDRESS_LOOKUP_ENV_VARS,
+  S3_REQUIRED_ENV_VARS,
+  SMS_REQUIRED_ENV_VARS,
+} from "./config/external-services";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./worker/bank-account-crypto.server";
 
@@ -37,10 +41,17 @@ function smsMissingRule(variable: string): string {
   return `- AWS 短信配置缺：${variable}。开发和生产都必须配 3 个必填项（AWS_SMS_ORIGINATION_IDENTITY 可选）`;
 }
 
+/** 照片存储必填规则的报错行（#1357）：文案固定，只随变量名变。 */
+function s3MissingRule(variable: string): string {
+  return `- S3 照片存储配置缺：${variable}。开发和生产都必须配 4 个必填项（S3_REGION 可选）`;
+}
+
 // 短信的假值带标记（scheduler-test-fake）：断言 stderr 不回显已配变量的值。
 const CHILD_SMS_FAKE_VALUE = "scheduler-test-fake";
 // 地址补全凭据的假值同理。
 const CHILD_ADDRESS_FAKE_VALUE = "scheduler-test-address-fake";
+// 照片存储的假值同理（scheduler-test-s3-fake）。
+const CHILD_S3_FAKE_MARKER = "scheduler-test-s3-fake";
 
 // 子进程里不读宿主机的 .env、也不连库：相关变量全部显式给值（空串也算
 // 给了值——留 undefined 的话各模块会去读 .env，见 repository.server.ts 的
@@ -62,6 +73,12 @@ const CHILD_BASE_ENV: Record<string, string> = {
   STRIPE_WEBHOOK_SECRET: "whsec_scheduler-test-fake",
   ADDRESSFINDER_KEY: `${CHILD_ADDRESS_FAKE_VALUE}-key`,
   ADDRESSFINDER_SECRET: `${CHILD_ADDRESS_FAKE_VALUE}-secret`,
+  // 照片存储的 4 个必填项同理（#1357，开发和生产都要求，没有存本地磁盘的
+  // 退路），假值带标记。
+  S3_ENDPOINT: `https://${CHILD_S3_FAKE_MARKER}.example`,
+  S3_BUCKET: `${CHILD_S3_FAKE_MARKER}-photos`,
+  S3_ACCESS_KEY_ID: `${CHILD_S3_FAKE_MARKER}-key-id`,
+  S3_SECRET_ACCESS_KEY: `${CHILD_S3_FAKE_MARKER}-secret`,
 };
 
 /** 跑一次调度进程，返回退出码和 stderr（子进程起不来或被杀掉都会让用例失败）。 */
@@ -170,6 +187,53 @@ describe.each([
     });
     expect(stderr).not.toContain(CHILD_SMS_FAKE_VALUE);
     expect(stderr).not.toContain("ap-southeast-2");
+  });
+});
+
+// #1357（#1302 的 D3）：照片存储的 4 个必填项同一条规则。调度进程和 Web
+// 共用同一个判定，而它经 getServerMarketplace() 用到照片存储，所以开发和
+// 生产缺任何一个都起不来——在启动判定里就报，不是等组装 Marketplace 时。
+describe.each([
+  ["生产", "production"],
+  ["非生产", "development"],
+])("调度进程启动即校验照片存储必填项（%s）", (_label, nodeEnv) => {
+  // 生产还必须配银行账号加密密钥（#1380，规则排在照片存储前面）：给了合法的
+  // 密钥，stderr 里才只剩照片存储的报错。
+  const VALID_BANK_KEYS = {
+    BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+  };
+
+  it("4 个必填项全不配：退出码 1，stderr 按顺序列出 4 条", () => {
+    const { status, stderr } = runScheduler({
+      NODE_ENV: nodeEnv,
+      PAYMENT_GATEWAY: "",
+      ...VALID_BANK_KEYS,
+      S3_ENDPOINT: "",
+      S3_BUCKET: "",
+      S3_ACCESS_KEY_ID: "",
+      S3_SECRET_ACCESS_KEY: "",
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr: `${REJECT_PREFIX}${S3_REQUIRED_ENV_VARS.map(s3MissingRule).join("\n")}\n`,
+    });
+  });
+
+  it("只缺 S3_BUCKET：退出码 1，stderr 只点名它、不含已配变量的值", () => {
+    // 其余三个必填项用 CHILD_BASE_ENV 的假值，只把 bucket 显式置空。
+    const { status, stderr } = runScheduler({
+      NODE_ENV: nodeEnv,
+      PAYMENT_GATEWAY: "",
+      ...VALID_BANK_KEYS,
+      S3_BUCKET: "",
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr: `${REJECT_PREFIX}${s3MissingRule("S3_BUCKET")}\n`,
+    });
+    expect(stderr).not.toContain(CHILD_S3_FAKE_MARKER);
   });
 });
 

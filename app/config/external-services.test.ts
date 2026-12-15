@@ -82,6 +82,17 @@ const ADDRESSFINDER_API_BASE_MESSAGE =
   "（http://127.0.0.1 或 http://localhost），不带路径、查询、片段和用户名";
 /** 地址补全上游地址变量的标记值：出现在判定结果里就算泄漏。 */
 const ADDRESS_API_BASE_MARKER = "address-api-base-marker-1360.example";
+// #1357：照片存储必填项的文案（与 external-services.ts 逐字对应，判定在那里；
+// 这里写死，不从实现 import）。「缺：<变量名>。」这一段 smoke:prod 按它匹配。
+const S3_REQUIRED_VARIABLES = [
+  "S3_ENDPOINT",
+  "S3_BUCKET",
+  "S3_ACCESS_KEY_ID",
+  "S3_SECRET_ACCESS_KEY",
+] as const;
+function s3MissingMessage(variable: string): string {
+  return `S3 照片存储配置缺：${variable}。开发和生产都必须配 4 个必填项（S3_REGION 可选）`;
+}
 // #1380：银行账号加密密钥的三条文案（与 crypto 模块逐字对应，判定在那里）。
 const KEYS_SPEC =
   "应为逗号分隔的 <版本>:<32 字节 base64>，第一项是当前加密用的密钥，其余项只用于解密";
@@ -106,13 +117,21 @@ const SMS_FAKE_ENV: Record<string, string> = {
   AWS_SMS_ACCESS_KEY_ID: "AKIA-sms-marker-key",
   AWS_SMS_SECRET_ACCESS_KEY: "sms-secret-marker-value",
 };
-// 只有空白按没配处理（短信必填项、地址补全凭据共用）：共用用例集里 trim
-// 后为空的那些（空串、空格加 TAB、单独的 LF / CR / VT / FF 控制字符），
-// 加上用例集里没有的全角空格。
-const BLANK_ENV_VALUES: readonly { label: string; value: string }[] = [
+// 只有空白按没配处理（短信必填项、地址补全凭据、照片存储必填项共用）：共用
+// 用例集里 trim 后为空的那些（空串、空格加 TAB、单独的 LF / CR / VT / FF
+// 控制字符），加上用例集里没有的全角空格。
+const BLANK_VALUES: readonly { label: string; value: string }[] = [
   ...allMaliciousStrings.filter((c) => c.value.trim() === ""),
   { label: "只有全角空格", value: "\u3000" },
 ];
+// #1357：照片存储的 4 个必填项开发和生产都要配（本地磁盘的退路已删），
+// 两种环境的 env 同样默认给假值，值里都带 marker——断言报错不回显。
+const S3_FAKE_ENV: Record<string, string> = {
+  S3_ENDPOINT: "https://s3-marker-endpoint.example",
+  S3_BUCKET: "s3-marker-bucket",
+  S3_ACCESS_KEY_ID: "s3-marker-access-key-id",
+  S3_SECRET_ACCESS_KEY: "s3-marker-secret-access-key",
+};
 
 // #1452：Stripe 三个必填项开发和生产都要配，两种环境的 env 默认给测试假值。
 const STRIPE_FAKE_ENV: Record<string, string> = {
@@ -274,6 +293,13 @@ function describeApiBaseUrlRule(input: {
   });
 }
 
+/** 照片存储的 4 个必填项都「没配」（键在、值是 undefined）。 */
+function withoutS3(): Record<string, string | undefined> {
+  return Object.fromEntries(
+    S3_REQUIRED_VARIABLES.map((name) => [name, undefined]),
+  );
+}
+
 function evaluate(
   production: boolean,
   env: Record<string, string | undefined>,
@@ -283,18 +309,25 @@ function evaluate(
 
 /**
  * 非生产环境的 env：短信的 3 个必填项（#1454）、Stripe 的 3 个必填项
- *（#1452）和地址补全的 2 个凭据（#1360）默认给假值；其余变量由各用例
- * 覆盖（传 undefined 即「没配」）。
+ *（#1452）、地址补全的 2 个凭据（#1360）和照片存储的 4 个必填项（#1357）
+ * 默认给假值；其余变量由各用例覆盖（传 undefined 即「没配」）。
  */
 function developmentEnv(
   env: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> {
-  return { ...SMS_FAKE_ENV, ...STRIPE_FAKE_ENV, ...ADDRESS_FAKE_ENV, ...env };
+  return {
+    ...SMS_FAKE_ENV,
+    ...STRIPE_FAKE_ENV,
+    ...ADDRESS_FAKE_ENV,
+    ...S3_FAKE_ENV,
+    ...env,
+  };
 }
 
 /**
  * 生产环境的 env：短信的 3 个必填项（#1454）、地址补全的 2 个凭据
- *（#1360）和银行账号加密密钥（#1380，生产必填）默认给合法的假值；其余
+ *（#1360）、照片存储的 4 个必填项（#1357）和银行账号加密密钥（#1380，
+ * 生产必填）默认给合法的假值；其余
  * 变量由各用例覆盖（传 undefined 即「没配」）。
  */
 function productionEnv(
@@ -307,6 +340,13 @@ function productionEnv(
   };
 }
 
+/** 同一组 env 在 [非生产, 生产] 各判一次：两种环境同一条规则的用例共用。 */
+function evaluateInBoth(env: Record<string, string | undefined>) {
+  return [
+    evaluate(false, developmentEnv(env)),
+    evaluate(true, productionEnv(env)),
+  ];
+}
 describe("Q1：生产环境拒绝支付替身开关 PAYMENT_GATEWAY", () => {
   it.each(["fake", "anything", "开关值前后带空白 fake "])(
     "生产 + PAYMENT_GATEWAY=%j：拒绝，报错只点名变量、不回显开关的值",
@@ -541,14 +581,6 @@ describe("Stripe：开发和生产都要求 3 个必填项（#1452）", () => {
 // 必填之列。两种环境的判定结果一起做等值比较——规则只加给一种环境时，
 // [非生产, 生产] 里对应的位置变绿、比较变红。
 describe("AWS 短信：开发和生产都要求 3 个必填项，origination 可选（#1454）", () => {
-  /** 同一组 env 在 [非生产, 生产] 各判一次。 */
-  function evaluateInBoth(env: Record<string, string | undefined>) {
-    return [
-      evaluate(false, developmentEnv(env)),
-      evaluate(true, productionEnv(env)),
-    ];
-  }
-
   it.each(SMS_REQUIRED_VARIABLES)(
     "开发和生产各缺 %s：都拒绝，只报缺它，逐字比较",
     (missing) => {
@@ -573,7 +605,7 @@ describe("AWS 短信：开发和生产都要求 3 个必填项，origination 可
 
   it.each(
     SMS_REQUIRED_VARIABLES.flatMap((name) =>
-      BLANK_ENV_VALUES.map((c) => [name, c.label, c.value] as const),
+      BLANK_VALUES.map((c) => [name, c.label, c.value] as const),
     ),
   )("开发和生产 + %s 是「%s」：按没配处理，只报缺它", (name, _label, value) => {
     const rejected = { ok: false, errors: [smsMissingMessage(name)] };
@@ -634,7 +666,7 @@ describe("地址补全：开发和生产都要求 ADDRESSFINDER_KEY、ADDRESSFIN
 
   it.each(
     ADDRESS_REQUIRED_VARIABLES.flatMap((name) =>
-      BLANK_ENV_VALUES.map((c) => [name, c.label, c.value] as const),
+      BLANK_VALUES.map((c) => [name, c.label, c.value] as const),
     ),
   )("开发和生产 + %s 是「%s」：按没配处理，只报缺它", (name, _label, value) => {
     const rejected = { ok: false, errors: [addressMissingMessage(name)] };
@@ -662,6 +694,56 @@ describe("地址补全：开发和生产都要求 ADDRESSFINDER_KEY、ADDRESSFIN
     "2 个凭据都在、ADDRESSFINDER_API_BASE %s：两种环境都放行",
     (_label, apiBase) => {
       expect(evaluateInBoth({ ADDRESSFINDER_API_BASE: apiBase })).toEqual([OK, OK]);
+    },
+  );
+});
+
+// #1357（#1302 的 D3、E1）：照片存储只走 S3 兼容存储，4 个必填项开发和
+// 生产是同一条规则，缺任何一个都拒绝启动——本地磁盘的退路删掉了（Web
+// 服务多实例，照片不能落在某一台的本机盘）。S3_REGION 可选，不在必填之列。
+// 两种环境的判定结果一起做等值比较——规则只加给一种环境时，[非生产, 生产]
+// 里对应的位置变绿、比较变红。
+describe("S3 照片存储：开发和生产都要求 4 个必填项，S3_REGION 可选（#1357）", () => {
+  it.each(S3_REQUIRED_VARIABLES)(
+    "开发和生产各缺 %s：都拒绝，只报缺它，逐字比较",
+    (missing) => {
+      const rejected = { ok: false, errors: [s3MissingMessage(missing)] };
+      const verdict = evaluateInBoth({ [missing]: undefined });
+
+      expect(verdict).toEqual([rejected, rejected]);
+      // 已配的另外 3 个变量只点名、不回显值（endpoint、bucket、密钥都不算）。
+      expect(JSON.stringify(verdict)).not.toContain("s3-marker");
+    },
+  );
+
+  it("全不配：两种环境都报 4 条，顺序固定（endpoint、bucket、access key id、secret access key）", () => {
+    const rejected = {
+      ok: false,
+      errors: S3_REQUIRED_VARIABLES.map(s3MissingMessage),
+    };
+
+    expect(evaluateInBoth(withoutS3())).toEqual([rejected, rejected]);
+  });
+
+  it.each(
+    S3_REQUIRED_VARIABLES.flatMap((name) =>
+      BLANK_VALUES.map((c) => [name, c.label, c.value] as const),
+    ),
+  )("开发和生产 + %s 是「%s」：按没配处理，只报缺它", (name, _label, value) => {
+    const rejected = { ok: false, errors: [s3MissingMessage(name)] };
+
+    expect(evaluateInBoth({ [name]: value })).toEqual([rejected, rejected]);
+  });
+
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+    ["只有空白", " \t "],
+    ["配了", "ap-southeast-2"],
+  ])(
+    "4 个必填项都在、S3_REGION %s：两种环境都放行",
+    (_label, region) => {
+      expect(evaluateInBoth({ S3_REGION: region })).toEqual([OK, OK]);
     },
   );
 });
@@ -947,6 +1029,28 @@ describe("报错不回显变量值（共用恶意输入用例集，#119）", () 
       expect(verdict).toEqual(expected);
     },
   );
+
+  // #1357：照片存储必填项的报错是固定文案。空串和只有空白按没配报缺；
+  // 其余值不查格式，配了就算、判定放行。两种结果都拿固定文案等值比较：
+  // 值被回显就变红。
+  it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
+    "生产 + S3_SECRET_ACCESS_KEY=$label",
+    (_label, value) => {
+      const verdict = evaluate(
+        true,
+        productionEnv({ S3_SECRET_ACCESS_KEY: value }),
+      );
+
+      const expected =
+        value.trim() === ""
+          ? {
+              ok: false,
+              errors: [s3MissingMessage("S3_SECRET_ACCESS_KEY")],
+            }
+          : OK;
+      expect(verdict).toEqual(expected);
+    },
+  );
 });
 
 describe("assertExternalServices", () => {
@@ -1207,6 +1311,48 @@ describe("assertExternalServices", () => {
     expect(caught.message).not.toContain("sms-secret-marker-value");
     expect(caught.message).not.toContain(ADDRESS_API_BASE_MARKER);
     expect(caught.message).not.toContain("addressfinder-marker-key");
+  });
+
+  // #1357：照片存储的规则在规则表的最后（短信、地址补全之后）。整条报错逐字
+  // 比较，十条都在、顺序固定——删掉任何一条规则、或换了个位置都变红。
+  it("非生产同时配了 Stripe 正式 key、不合规的地址、又全不配短信和照片存储：十条报错都列出，照片存储的 4 条排在最后", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: false,
+        env: developmentEnv({
+          STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
+          STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
+          STRIPE_API_BASE: `http://${API_BASE_MARKER}`,
+          ...withoutSms(),
+          ...withoutS3(),
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        `- ${LIVE_SECRET_MESSAGE}\n` +
+        `- ${LIVE_PUBLISHABLE_MESSAGE}\n` +
+        `- ${STRIPE_API_BASE_MESSAGE}\n` +
+        SMS_REQUIRED_VARIABLES.map(
+          (name) => `- ${smsMissingMessage(name)}`,
+        ).join("\n") +
+        "\n" +
+        S3_REQUIRED_VARIABLES.map(
+          (name) => `- ${s3MissingMessage(name)}`,
+        ).join("\n"),
+    );
+    expect(caught.message).not.toContain("secret-marker-value");
+    expect(caught.message).not.toContain("publishable-marker-value");
+    expect(caught.message).not.toContain(API_BASE_MARKER);
+    expect(caught.message).not.toContain("s3-marker");
   });
 });
 
