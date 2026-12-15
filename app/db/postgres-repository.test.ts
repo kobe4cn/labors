@@ -84,7 +84,9 @@ import {
   getServerRepository,
 } from "./repository.server";
 import { ACCOUNTS, seed } from "./seed";
-import { commitLogin } from "../auth/session.server";
+import { commitLogin, getCurrentUser } from "../auth/session.server";
+import type { Route as HomeRoute } from "../routes/+types/home";
+import { loader as homeLoader } from "../routes/home";
 import type { Route as CategoriesRoute } from "../routes/+types/operator.categories";
 import type { Route as CategoryRoute } from "../routes/+types/operator.categories.$categoryId";
 import type { Route as CategoryNewRoute } from "../routes/+types/operator.categories.new";
@@ -7228,6 +7230,86 @@ describePg("Payout 路由门禁：权限列空值 / 脏值按最小权限 403", 
            CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
         );
       }
+    },
+  );
+});
+
+// #1524：首页 loader 遇到脏角色值（users.role 是没有 CHECK 的 text 列）
+// 时返回 null、留在介绍页，不重定向（否则角色首页再把人赶回 / 会成环）。
+// 路由测试用内存 fake 造不出脏行，只能在真库上造；按 #129 守卫放在本文件
+//（原先写在 app/routes/home.test.tsx，和本文件并行时会被互相 TRUNCATE）。
+describePg("home loader：角色值是脏值时不重定向（#1524）", () => {
+  let pool: Pool;
+
+  // 列上没有 CHECK、但不在 UserRole 里的取值；每个用例一个新号码（phone 唯一）。
+  const dirtyUsers = [
+    { id: "home-dirty-admin", phone: "+64219915241", role: "admin", label: "白名单外的值" },
+    { id: "home-dirty-case", phone: "+64219915242", role: "Worker", label: "大小写不同" },
+    { id: "home-dirty-empty", phone: "+64219915243", role: "", label: "空串" },
+  ] as const;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await closeServerRepository();
+    await pool.end();
+  });
+
+  /** 绕过 Repository 的入参类型，把 role 原样写进没有 CHECK 的列。 */
+  async function insertUser(id: string, phone: string, role: string) {
+    await pool.query(
+      "INSERT INTO users (id, phone, role, created_at) VALUES ($1, $2, $3, now())",
+      [id, phone, role],
+    );
+  }
+
+  /** 跑首页 loader 并接住抛出的 Response（重定向）；没抛时返回 loader 的返回值。 */
+  async function runHomeLoader(cookie: string): Promise<unknown> {
+    try {
+      return await homeLoader({
+        request: new Request("http://x/", { headers: { Cookie: cookie } }),
+        params: {},
+        context: {},
+      } as HomeRoute.LoaderArgs);
+    } catch (error) {
+      return error;
+    }
+  }
+
+  // 与下面脏角色同一套插入方式 + 会话 cookie：合法角色照常 302，说明
+  // 脏角色的 null 不是因为 cookie 没认出用户而空过。
+  it("对照：同样方式插入的合法角色 worker 照常 302 到 /worker/jobs", async () => {
+    await insertUser("home-pg-worker", "+64219915240", "worker");
+    const cookie = await commitLogin(new Request("http://x/"), "home-pg-worker");
+
+    const caught = await runHomeLoader(cookie);
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/worker/jobs");
+  });
+
+  it.each(dirtyUsers)(
+    "users.role 是$label（$role）：会话认得这个用户，但不重定向，返回 null",
+    async ({ id, phone, role }) => {
+      await insertUser(id, phone, role);
+      const cookie = await commitLogin(new Request("http://x/"), id);
+      // 先确认这条 cookie 确实是已登录、且角色就是脏值本身（没被读回时改写）。
+      const user = await getCurrentUser(
+        new Request("http://x/", { headers: { Cookie: cookie } }),
+      );
+      expect(user?.id).toBe(id);
+      expect(user?.role).toBe(role);
+
+      await expect(runHomeLoader(cookie)).resolves.toBeNull();
     },
   );
 });

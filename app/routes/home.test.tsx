@@ -2,17 +2,14 @@
 // 根路由的语言走字典。只覆盖 en / zh-CN 两种支持语言（#584 已去掉繁体中文）。
 // loader（#1524）：已登录访问 / 按角色 302 到角色首页，未登录和角色值是
 // 脏值时返回 null、留在介绍页。repository.server 换成内存 fake（写法同
-// app/root.test.ts）；脏角色要写进库里才有，用真实 PostgreSQL 在事务里
-// 临时插一行（users.role 没有 CHECK）。
+// app/root.test.ts）；脏角色要写进库里才有，那组用例按 #129 守卫放在
+// app/db/postgres-repository.test.ts。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub, Outlet } from "react-router";
-import { Pool } from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/home";
 
-import { commitLogin, getCurrentUser } from "../auth/session.server";
-import { PostgresRepository } from "../db/postgres-repository";
-import { describePg, pgTestUrl } from "../db/test-db";
+import { commitLogin } from "../auth/session.server";
 import { InMemoryRepository } from "../core/fakes";
 import type { Repository } from "../core/ports";
 import Home, { loader, meta } from "./home";
@@ -138,13 +135,6 @@ const ROLE_ACCOUNTS = [
   { role: "operator", phone: "+64210000004", home: "/operator/jobs" },
 ] as const;
 
-// 列上没有 CHECK、但不在 UserRole 里的取值；每个用例一个新号码（phone 唯一）。
-const DIRTY_USERS = [
-  { id: "home-dirty-admin", phone: "+64219915241", role: "admin", label: "白名单外的值" },
-  { id: "home-dirty-case", phone: "+64219915242", role: "Worker", label: "大小写不同" },
-  { id: "home-dirty-empty", phone: "+64219915243", role: "", label: "空串" },
-] as const;
-
 beforeEach(() => {
   state.repo = new InMemoryRepository();
 });
@@ -171,59 +161,4 @@ describe("home loader：已登录访问 / 按角色进角色首页（#1524）", 
 
     await expect(runLoader()).resolves.toBeNull();
   });
-});
-
-describePg("home loader：角色值是脏值（users.role 是没有 CHECK 的 text 列）", () => {
-  // 脏行只在事务里存在：结束 ROLLBACK，进程被杀时连接断开、服务端自动回滚。
-  // 连接池 max 1 保证后续查询都落在同一个事务里。
-  let txPool: Pool;
-  beforeAll(async () => {
-    txPool = new Pool({ connectionString: pgTestUrl(), max: 1 });
-    await txPool.query("BEGIN");
-  });
-  afterAll(async () => {
-    await txPool.query("ROLLBACK");
-    await txPool.end();
-  });
-  beforeEach(() => {
-    state.repo = new PostgresRepository(txPool);
-  });
-
-  /** 绕过 Repository 的入参类型，把 role 原样写进没有 CHECK 的列。 */
-  async function insertUser(id: string, phone: string, role: string) {
-    await txPool.query(
-      "INSERT INTO users (id, phone, role, created_at) VALUES ($1, $2, $3, now())",
-      [id, phone, role],
-    );
-  }
-
-  // 与下面脏角色同一套插入方式 + 会话 cookie：合法角色照常 302，说明
-  // 脏角色的 null 不是因为 cookie 没认出用户而空过。
-  it("对照：同样方式插入的合法角色 worker 照常 302 到 /worker/jobs", async () => {
-    await insertUser("home-pg-worker", "+64219915240", "worker");
-    const cookie = await commitLogin(new Request("http://x/"), "home-pg-worker");
-
-    const caught = await runLoader({ Cookie: cookie });
-
-    expect(caught).toBeInstanceOf(Response);
-    const response = caught as Response;
-    expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toBe("/worker/jobs");
-  });
-
-  it.each(DIRTY_USERS)(
-    "users.role 是$label（$role）：会话认得这个用户，但不重定向，返回 null",
-    async ({ id, phone, role }) => {
-      await insertUser(id, phone, role);
-      const cookie = await commitLogin(new Request("http://x/"), id);
-      // 先确认这条 cookie 确实是已登录、且角色就是脏值本身（没被读回时改写）。
-      const user = await getCurrentUser(
-        new Request("http://x/", { headers: { Cookie: cookie } }),
-      );
-      expect(user?.id).toBe(id);
-      expect(user?.role).toBe(role);
-
-      await expect(runLoader({ Cookie: cookie })).resolves.toBeNull();
-    },
-  );
 });
