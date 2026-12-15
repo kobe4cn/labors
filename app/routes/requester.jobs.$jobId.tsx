@@ -187,7 +187,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Requester。其余状态为 null，页面不渲染验收区、不显示确认按钮。
   // assignmentId 不下发：accept 由 action 在服务端按 jobId 找。#629 之后
   // 一张 Job 可能有多条 Assignment：只看未放弃的那条（和 cancelJob 的
-  // 找法一致）。
+  // 找法一致）。聊天入口（#1529）只下发拼好的链接（chatHref），同样
+  // 不另外下发裸的 assignmentId。
   const assignment = assignments.find(
     (a) => a.jobId === job.id && a.abandonedAt === undefined,
   );
@@ -499,6 +500,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     abandonedAfterStart,
     // 去付款按钮（#1482）：href 用同一个 jobId 拼。
     canPay,
+    // 聊天入口（#1529）：有未放弃的 Assignment 才给链接，本人的单和
+    // Organization 的 Member 代看都一样。不看 Job 状态（已取消、已验收
+    // 的单只要 Assignment 还在就照样能进聊天页）；能否查看由聊天页自己
+    // 的门禁判定，规则与本页归属门一致，这里不再查成员关系。
+    chatHref: assignment === undefined ? null : `/assignments/${assignment.id}/chat`,
   };
 }
 
@@ -1042,6 +1048,7 @@ export default function RequesterJobDetailPage() {
     canRepublish,
     abandonedAfterStart,
     canPay,
+    chatHref,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1227,9 +1234,19 @@ export default function RequesterJobDetailPage() {
           </span>
         }
         actions={
-          <Button as="link" variant="secondary" to="/requester/jobs">
-            {t(lang, "requester.jobDetail.backToList")}
-          </Button>
+          <>
+            {/* 聊天入口（#1529）：有未放弃的 Assignment 才渲染（loader 给
+                chatHref）。与返回按钮同为 secondary——本页的主操作（确认
+                验收、去付款等）在下面的卡片里，这里不放 primary。 */}
+            {chatHref !== null && (
+              <Button as="link" variant="secondary" to={chatHref}>
+                {t(lang, "chat.open")}
+              </Button>
+            )}
+            <Button as="link" variant="secondary" to="/requester/jobs">
+              {t(lang, "requester.jobDetail.backToList")}
+            </Button>
+          </>
         }
       />
       {/* 时间窗口单独成块（#159）：不再挂在「工单描述」标题下面，
