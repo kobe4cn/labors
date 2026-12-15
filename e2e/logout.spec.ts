@@ -12,7 +12,9 @@ import { login } from "./support/login";
 
 const LOGOUT_WORKER_PHONE = "+64210000152";
 
-/** Worker 外壳里单独滚动的内容区（app/ui/shell-worker.tsx 的 data-scroll-reset）。 */
+/** Worker 外壳里单独滚动的内容区带 data-scroll-reset（app/ui/shell-worker.tsx），
+ * 底栏 TabBar 是它的下一个兄弟。根布局的包裹层（app/root.tsx）也带这个属性，
+ * 不能只按属性选内容区。 */
 const SCROLL_AREA = "[data-scroll-reset]";
 
 test("Worker 在「我的」页点「Sign out」：整页回到首页、会话作废；390 宽下按钮没被底栏遮挡", async ({
@@ -39,7 +41,9 @@ test("Worker 在「我的」页点「Sign out」：整页回到首页、会话�
   const tabBar = page.locator(`${SCROLL_AREA} ~ nav`);
   await expect(tabBar).toHaveCount(1);
   await expect(tabBar).toBeVisible();
-  await page.locator(SCROLL_AREA).evaluate((element) => {
+  const scrollArea = tabBar.locator("xpath=preceding-sibling::*[1]");
+  await expect(scrollArea).toHaveAttribute("data-scroll-reset", "true");
+  await scrollArea.evaluate((element) => {
     element.scrollTo(0, element.scrollHeight);
   });
   await expect(signOut).toBeInViewport();
