@@ -86,6 +86,7 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
+import { isPlausibleId } from "../core/ids";
 import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
@@ -97,7 +98,10 @@ import { requesterDisputeView } from "../requester/dispute-status";
 import { parseRejectForm } from "../requester/reject-form";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
-import { warrantyClaimStatusText } from "../requester/warranty-claim-status";
+import {
+  warrantyClaimStatusText,
+  type WarrantyClaimDisplayStatus,
+} from "../requester/warranty-claim-status";
 import { requesterStatusKey } from "../requester/status-label";
 import {
   parsePrice,
@@ -526,6 +530,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       a.id.localeCompare(b.id),
   )) {
     const translated = await translateContent(claim.description, lang);
+    // 另派返修（reassigned，#1595）要看最新返修单是否已提交：只对
+    // reassigned 的 Claim 逐条取，次数以这一单的 Claim 数为上限，不随全表
+    // 增长（没有按 assignment 批量取返修单的方法；listRepairsByWorker /
+    // listRepairsByStatuses 会随全表增长，不能用）。
+    const repair =
+      claim.status === "reassigned"
+        ? await getServerWarrantyClaimStore().getRepairByClaim(claim.id)
+        : undefined;
+    const repairSubmitted =
+      claim.status === "reassigned" && repair?.status === "submitted";
     claimViews.push({
       id: claim.id,
       descriptionText: claim.description.text,
@@ -535,6 +549,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         : { translatedDescriptionText: translated }),
       raisedAtText: formatDateTime(claim.raisedAt, lang),
       status: claim.status,
+      displayStatus: repairSubmitted ? "reassignedRepairSubmitted" : claim.status,
+      canConfirm: claim.status === "repairSubmitted" || repairSubmitted,
     });
   }
   const warranty =
@@ -695,6 +711,12 @@ type WarrantyClaimView = {
   translatedDescriptionText?: string;
   raisedAtText: string;
   status: WarrantyClaimStatus;
+  /** 显示用的状态（#1595）：另派返修已提交时是 reassignedRepairSubmitted，
+   *  其余等于 status。status 仍是 Core 的状态——hasOpenClaim 按它判断。 */
+  displayStatus: WarrantyClaimDisplayStatus;
+  /** 是否带「确认返修完成」按钮（#1595）：原 Worker 返修已提交，或另派
+   *  返修的返修单已提交。 */
+  canConfirm: boolean;
 };
 
 /** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
@@ -717,10 +739,11 @@ function warrantyClaimConflictData(reason: WarrantyClaimConflictReason) {
 const WARRANTY_CLAIM_CONFLICT_REASONS: readonly WarrantyClaimConflictReason[] =
   ["notAccepted", "periodEnded", "alreadyOpen"];
 
-/** 确认返修完成撞上状态变化的 409（#1583，#1487 拆 2/2；形状同 escalate：
- * conflict + intent，不带 reason——页面加载后 Claim 已不是「已提交返修」
- *（被别处确认、没有未结束的 Claim、已另派返修）时都用这一条，不回显
- * Core 的英文 message）。 */
+/** 确认返修完成撞上状态变化的 409（#1583，#1487 拆 2/2；#1595 起另派返修
+ * 已提交的也能确认；形状同 escalate：conflict + intent，不带 reason——页面
+ * 加载后 Claim 已不是可确认的状态（被别处确认、claimId 不在本单的 Claim
+ * 里、另派返修的返修单还没提交）时都用这一条，不回显 Core 的英文
+ * message）。 */
 function confirmRepairConflictData() {
   return data(
     { conflict: true, intent: "confirmWarrantyRepair" as const },
@@ -1159,34 +1182,45 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
   if (intent === "confirmWarrantyRepair") {
-    // 确认返修完成（#1583，#1487 拆 2/2）。表单只有 intent、不带 claimId：
-    // assignmentId 同发起，服务端按 jobId 取本单在用的那条 Assignment，
-    // 再按它找未结束的 Claim。没有 Assignment（不可能已验收）、没有未
-    // 结束的 Claim、或者 Claim 还不是 repairSubmitted（open / accepted）
-    // 都按冲突处理；reassigned 不算未结束，这里仍显式比状态——Core 的
-    // confirm 遇到 reassigned 走的是另派确认（#459，会记账），而 #1546
-    // 起另派入口已上线，必须在路由里先挡住。不动钱、不记账（ADR 0004：
-    // 原 Worker 返修只是期限）。
+    // 确认返修完成（#1583，#1487 拆 2/2；#1595，#1488 拆 3/3 放宽到另派
+    // 返修已提交）。表单带 claimId：同一单可能同时有一张 repairSubmitted
+    // 和一张 reassigned 的 Claim，不能只按 jobId 猜。claimId 是不可信输入，
+    // 先整体校验再读库：getAll 挡重复字段与 File，isPlausibleId 挡控制
+    // 字符、斜杠、非 ASCII 近形字符、超长串；不合格按冲突处理（409，不
+    // 回显提交值）。assignmentId 同发起，服务端按 jobId 取本单在用的那条
+    // Assignment，再用 listByAssignment 在本单的 Claim 里找（别单的
+    // claimId 也算找不到；不用 findOpenByAssignment——它只返回 open /
+    // accepted / repairSubmitted）。可确认的只有两种：原 Worker 返修已
+    // 提交（repairSubmitted，不动钱，ADR 0004：原 Worker 返修只是期限），
+    // 或已另派且最新返修单已提交（reassigned + 返修单 submitted，Core 的
+    // confirm 走另派确认 #459，记返修费两条账——路由不自己记账）。返修单
+    // 还没提交（assigned / cancelled / timedOut）时路由先挡：记账由 Core
+    // 按最新数据在同一事务里完成。
+    const claimIds = form.getAll("claimId");
+    const claimId = claimIds.length === 1 ? claimIds[0] : undefined;
+    const store = getServerWarrantyClaimStore();
     const assignment = assignments.find(
       (a) => a.jobId === job.id && a.abandonedAt === undefined,
     );
-    const submittedClaim =
-      assignment === undefined
-        ? undefined
-        : await getServerWarrantyClaimStore().findOpenByAssignment(
-            assignment.id,
-          );
-    if (
-      submittedClaim === undefined ||
-      submittedClaim.status !== "repairSubmitted"
-    ) {
+    const claim =
+      isPlausibleId(claimId) && assignment !== undefined
+        ? (await store.listByAssignment(assignment.id)).find(
+            (candidate) => candidate.id === claimId,
+          )
+        : undefined;
+    const confirmable =
+      claim !== undefined &&
+      (claim.status === "repairSubmitted" ||
+        (claim.status === "reassigned" &&
+          (await store.getRepairByClaim(claim.id))?.status === "submitted"));
+    if (!confirmable) {
       return confirmRepairConflictData();
     }
     try {
       // 归属由 Core 比对 requesterId（ADR 0007：onBehalfOf 时是 orgId，
-      // 组织单以 Organization 名义确认）；是否仍是 repairSubmitted 由
-      // Core 按最新数据条件更新。
-      await commands.confirmWarrantyRepair(submittedClaim.id, { onBehalfOf });
+      // 组织单以 Organization 名义确认）；是否仍可确认由 Core 按最新数据
+      // 条件更新。
+      await commands.confirmWarrantyRepair(claim.id, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 映射按 error.name 判断、不用 instanceof（写法同发起分支）。
@@ -2276,7 +2310,7 @@ export default function RequesterJobDetailPage() {
                       {t(lang, "requester.jobDetail.warranty.statusLabel")}
                     </span>
                     <span className="font-medium text-foreground">
-                      {warrantyClaimStatusText(lang, claim.status)}
+                      {warrantyClaimStatusText(lang, claim.displayStatus)}
                     </span>
                   </div>
                   <p className="text-sm text-foreground">
@@ -2295,19 +2329,20 @@ export default function RequesterJobDetailPage() {
                       />
                     </div>
                   </div>
-                  {/* 确认返修完成（#1583，#1487 拆 2/2）：只在原 Worker 提交
-                      返修（repairSubmitted）的那条上出现，这样的 Claim 至多
-                      一张。表单只有 intent，不带 claimId（服务端按 jobId 找
-                      未结束的 Claim 并先认状态）。状态被别处推进时 409，
-                      文案在上方冲突区——409 会强制重读 loader，按钮可能
-                      已换成关闭的 Claim 或发起表单。 */}
-                  {claim.status === "repairSubmitted" && (
+                  {/* 确认返修完成（#1583，#1487 拆 2/2；#1595 起另派返修已提交
+                      的那条也带）：按 loader 算好的 canConfirm 出现——原
+                      Worker 返修已提交的至多一张，另派已提交的也可能同
+                      时有一张，所以表单带 claimId 指明是哪一条。状态被
+                      别处推进时 409，文案在上方冲突区——409 会强制重读
+                      loader，按钮可能已换成关闭的 Claim 或发起表单。 */}
+                  {claim.canConfirm && (
                     <Form method="post">
                       <input
                         type="hidden"
                         name="intent"
                         value="confirmWarrantyRepair"
                       />
+                      <input type="hidden" name="claimId" value={claim.id} />
                       <Button type="submit" disabled={busy}>
                         {t(lang, "requester.jobDetail.warranty.confirmRepair")}
                       </Button>

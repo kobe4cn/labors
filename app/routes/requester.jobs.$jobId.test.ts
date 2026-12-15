@@ -6752,6 +6752,8 @@ type LoaderClaim = {
   translatedDescriptionText?: string;
   raisedAtText: string;
   status: WarrantyClaimStatus;
+  displayStatus: WarrantyClaimStatus | "reassignedRepairSubmitted";
+  canConfirm: boolean;
 };
 
 /** loader 下发的质保区块：claims 是这个 Assignment 的全部 Claim，按发起
@@ -6952,7 +6954,9 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
       "endsOnText",
     ]);
     expect(Object.keys(warranty!.claims[0]!).sort()).toEqual([
+      "canConfirm",
       "descriptionText",
+      "displayStatus",
       "id",
       "raisedAtText",
       "status",
@@ -7278,9 +7282,15 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
 
 describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => {
   const DESCRIPTION = "Tap in the kitchen is still dripping";
-  // 表单只有 intent，不带 claimId（服务端按 jobId 找本单在用的 Assignment
-  // 和它未结束的 Claim，写法同发起）。
-  const CONFIRM_FIELDS = { intent: "confirmWarrantyRepair" };
+  // 表单带 intent 和 claimId（#1595 起确认入口放宽到另派返修已提交的
+  // Claim：同一单可能同时有一张 repairSubmitted 和一张 reassigned 的，
+  // 服务端不能只按 jobId 猜，按 claimId 在本单的 Claim 里找）。
+  const confirmFields = (claimId: string) => ({
+    intent: "confirmWarrantyRepair",
+    claimId,
+  });
+  // 不带 claimId 的旧表单（#1583 的页面形状）：#1595 起不再可确认。
+  const LEGACY_CONFIRM_FIELDS = { intent: "confirmWarrantyRepair" };
   const CONFLICT = {
     status: 409,
     body: { conflict: true, intent: "confirmWarrantyRepair" },
@@ -7321,16 +7331,63 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
     return { ...routes, job, assignment, claim, cookie };
   }
 
+  /** 把一张停在 until 的 Claim 推进到「另派返修已提交」（#1595 的前提）：
+   *  原 Worker 拒绝返修 → 财务 Operator 另派 worker-2、返修费 NZ$50 →
+   *  worker-2 提交。Claim 变 reassigned，返修单变 submitted（指派和提交
+   *  都不记账，Requester 确认后才入账）。 */
+  async function reassignToWorker2(warrantyClaims: WarrantyClaims, claim: WarrantyClaim) {
+    await warrantyClaims.refuse("worker-1", claim.id);
+    await warrantyClaims.assignRepair("operator-1", claim.id, "worker-2", "50");
+    await warrantyClaims.submitAssignedRepair("worker-2", claim.id);
+  }
+
+  /** 两种可确认的 Claim（#1595 起确认入口放宽）：原 Worker 返修已提交
+   *  （repairSubmitted，不动钱）、另派返修已提交（reassigned + 最新返修单
+   *  submitted，确认时记返修费两条账）。 */
+  const CONFIRMABLE = [
+    "repairSubmitted",
+    "reassignedRepairSubmitted",
+  ] as const;
+  type Confirmable = (typeof CONFIRMABLE)[number];
+
+  /** requester-1 已验收的单 + 一张 kind 的可确认 Claim + requester-1 的
+   *  会话（系统时间 = fake clock）。 */
+  async function seedConfirmableWithCookie(kind: Confirmable) {
+    const seeded = await seedClaimWithCookie(
+      kind === "repairSubmitted" ? "submit" : "raise",
+    );
+    if (kind === "reassignedRepairSubmitted") {
+      await reassignToWorker2(seeded.warrantyClaims, seeded.claim!);
+    }
+    return { ...seeded, claim: seeded.claim! };
+  }
+
   const confirm = (
     requesterJobDetail: JobDetailModule,
     jobId: string,
+    claimId: string,
     cookie: string,
     url?: string,
   ) =>
     runAction(
       requesterJobDetail,
-      formActionArgs(jobId, CONFIRM_FIELDS, { Cookie: cookie }, url),
+      formActionArgs(jobId, confirmFields(claimId), { Cookie: cookie }, url),
     );
+
+  /** 这张 Job 账本分录的账户与金额（断言返修费两条账用）。 */
+  async function jobLedgerAccounts(jobId: string) {
+    return workerRouteState
+      .repo!.listLedgerEntries()
+      .then((entries) =>
+        entries
+          .filter((entry) => entry.jobId === jobId)
+          .map((entry) => ({
+            from: entry.from,
+            to: entry.to,
+            amount: entry.amount,
+          })),
+      );
+  }
 
   /** 确认被拒之后的库（拒绝的用例共用）：Claim 仍是 status、closedAt 为
    *  空，这张 Job 的账本逐条不变。没有 Claim（claimId 为空）时一条都没
@@ -7351,19 +7408,56 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
     expect(await jobLedger(jobId)).toEqual(ledgerBefore);
   }
 
+  /** 另派返修被拒之后的库：Claim 仍是 reassigned、closedAt 为空，最新返
+   *  修单仍是 submitted，这张 Job 的账本逐条不变（#1595 的权限与冲突用例
+   *  共用）。 */
+  async function expectReassignedNotConfirmed(
+    jobId: string,
+    claimId: string,
+    ledgerBefore: Awaited<ReturnType<typeof jobLedger>>,
+  ) {
+    const store = workerRouteState.warrantyClaimStore!;
+    const claim = await store.get(claimId);
+    expect(claim?.status).toBe("reassigned");
+    expect(claim?.closedAt).toBeUndefined();
+    expect((await store.getRepairByClaim(claimId))?.status).toBe("submitted");
+    expect(await jobLedger(jobId)).toEqual(ledgerBefore);
+  }
+
+  /** kind 的可确认 Claim 被拒之后的库（两种共用）。 */
+  async function expectConfirmableNotConfirmed(
+    kind: Confirmable,
+    jobId: string,
+    claimId: string,
+    ledgerBefore: Awaited<ReturnType<typeof jobLedger>>,
+  ) {
+    if (kind === "repairSubmitted") {
+      await expectNotConfirmed(jobId, claimId, "repairSubmitted", ledgerBefore);
+    } else {
+      await expectReassignedNotConfirmed(jobId, claimId, ledgerBefore);
+    }
+  }
+
   it("确认：302 回本页，Claim 变 closed、closedAt 已写入；loader 仍下发这张 Claim（status 为 closed）、期内重新给发起表单；账本与 Job / Assignment 都不变", async () => {
     const { requesterJobDetail, job, assignment, claim, cookie } =
       await seedClaimWithCookie("submit");
     const ledgerBefore = await jobLedger(job.id);
     expect(ledgerBefore.length).toBeGreaterThan(0);
-    // 确认前：区块里是 repairSubmitted 的这张，不给发起表单。
+    // 确认前：区块里是 repairSubmitted 的这张（可确认），不给发起表单。
     expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
       canRaise: false,
-      claims: [{ descriptionText: DESCRIPTION, status: "repairSubmitted" }],
+      claims: [
+        {
+          descriptionText: DESCRIPTION,
+          status: "repairSubmitted",
+          displayStatus: "repairSubmitted",
+          canConfirm: true,
+        },
+      ],
     });
 
     const result = await requesterJobDetail.action(
-      formActionArgs(job.id, CONFIRM_FIELDS, { Cookie: cookie }),
+      formActionArgs(job.id, confirmFields(claim!.id), { Cookie: cookie }),
     );
     expect(result).toBeInstanceOf(Response);
     expect((result as Response).status).toBe(302);
@@ -7394,9 +7488,16 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       claims: [{ id: claim!.id, descriptionText: DESCRIPTION, status: "closed" }],
     });
     // 下发的键集合同确认前：id 只给列表项当 React key（#1543），不带
-    // closedAt、整条 Claim 或各方 id。
+    // closedAt、整条 Claim 或各方 id。#1595 起多 displayStatus（显示用的
+    // 状态）和 canConfirm（是否带确认按钮）两个派生字段。
+    expect(warranty!.claims[0]).toMatchObject({
+      displayStatus: "closed",
+      canConfirm: false,
+    });
     expect(Object.keys(warranty!.claims[0]!).sort()).toEqual([
+      "canConfirm",
       "descriptionText",
+      "displayStatus",
       "id",
       "raisedAtText",
       "status",
@@ -7405,112 +7506,428 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
     expect(JSON.stringify(warranty)).not.toContain("worker-1");
   });
 
-  it("跨站 POST（外站 Origin）：抛出 403，Claim 不变、账本不变", async () => {
-    const { requesterJobDetail, job, claim, cookie } =
-      await seedClaimWithCookie("submit");
-    const ledgerBefore = await jobLedger(job.id);
-
-    const outcome = await runAction(
-      requesterJobDetail,
-      formActionArgs(job.id, CONFIRM_FIELDS, {
-        Cookie: cookie,
-        Origin: "https://evil.example",
-      }),
-    );
-    expect(outcome.status).toBe(403);
-    await expectNotConfirmed(job.id, claim!.id, "repairSubmitted", ledgerBefore);
-  });
-
-  it.each(["worker-1", "operator-1"] as const)(
-    "%s 提交（页面请求与 .data 请求）：403，Claim 不变、账本不变",
-    async (userId) => {
-      const { requesterJobDetail, job, claim } = await seedClaimWithCookie("submit");
+  // 门禁（#1595 起两种可确认的 Claim 都要挡）：原 Worker 返修已提交、
+  // 另派返修已提交各跑一遍，被挡时 Claim、返修单、账本都不动。
+  it.each(CONFIRMABLE)(
+    "跨站 POST（外站 Origin，%s）：抛出 403，Claim 不变、账本不变",
+    async (kind) => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedConfirmableWithCookie(kind);
       const ledgerBefore = await jobLedger(job.id);
-      const cookie = await commitLoginFor(userId);
-      const dataUrl = `http://x/requester/jobs/${job.id}.data`;
 
-      expect((await confirm(requesterJobDetail, job.id, cookie)).status).toBe(403);
-      expect((await confirm(requesterJobDetail, job.id, cookie, dataUrl)).status).toBe(403);
-      await expectNotConfirmed(job.id, claim!.id, "repairSubmitted", ledgerBefore);
+      const outcome = await runAction(
+        requesterJobDetail,
+        formActionArgs(job.id, confirmFields(claim.id), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      );
+      expect(outcome.status).toBe(403);
+      await expectConfirmableNotConfirmed(kind, job.id, claim.id, ledgerBefore);
     },
   );
 
-  it("别的 Requester 提交：抛出 404（与 loader 同一个门），响应不带说明、Claim 不变、账本不变", async () => {
-    const { requesterJobDetail, job, claim } = await seedClaimWithCookie("submit");
-    const ledgerBefore = await jobLedger(job.id);
-    const cookie = await commitLoginFor("requester-2", {
-      phone: "+64210000009",
-      role: "requester",
-    });
+  // 不该进的角色（路由是 requireRole("requester")）：Worker、两档 Operator
+  //（operator-1 是 finance；operator-2 是 general，现建）各一次，乘以两种
+  // 可确认的 Claim。
+  const DENIED = CONFIRMABLE.flatMap((kind) =>
+    ["worker-1", "operator-1", "operator-2"].map(
+      (userId) => [kind, userId] as const,
+    ),
+  );
 
-    const outcome = await confirm(requesterJobDetail, job.id, cookie);
-    expect(outcome.status).toBe(404);
-    expect(JSON.stringify(outcome.body ?? {})).not.toContain("Tap");
-    await expectNotConfirmed(job.id, claim!.id, "repairSubmitted", ledgerBefore);
-  });
+  it.each(DENIED)(
+    "%s：%s 提交（页面请求与 .data 请求）：403，Claim 不变、账本不变",
+    async (kind, userId) => {
+      const { requesterJobDetail, job, claim } =
+        await seedConfirmableWithCookie(kind);
+      const ledgerBefore = await jobLedger(job.id);
+      const cookie = await commitLoginFor(
+        userId,
+        userId === "operator-2"
+          ? { phone: "+64210000005", role: "operator" }
+          : undefined,
+      );
+      const dataUrl = `http://x/requester/jobs/${job.id}.data`;
+
+      expect((await confirm(requesterJobDetail, job.id, claim.id, cookie)).status).toBe(403);
+      expect((await confirm(requesterJobDetail, job.id, claim.id, cookie, dataUrl)).status).toBe(403);
+      await expectConfirmableNotConfirmed(kind, job.id, claim.id, ledgerBefore);
+    },
+  );
+
+  it.each(CONFIRMABLE)(
+    "别的 Requester 提交（%s）：抛出 404（与 loader 同一个门），响应不带说明、Claim 不变、账本不变",
+    async (kind) => {
+      const { requesterJobDetail, job, claim } =
+        await seedConfirmableWithCookie(kind);
+      const ledgerBefore = await jobLedger(job.id);
+      const cookie = await commitLoginFor("requester-2", {
+        phone: "+64210000009",
+        role: "requester",
+      });
+
+      const outcome = await confirm(requesterJobDetail, job.id, claim.id, cookie);
+      expect(outcome.status).toBe(404);
+      expect(JSON.stringify(outcome.body ?? {})).not.toContain("Tap");
+      await expectConfirmableNotConfirmed(kind, job.id, claim.id, ledgerBefore);
+    },
+  );
 
   it("不存在的 Job：抛出 404，不落库", async () => {
-    const { requesterJobDetail, cookie } = await seedClaimWithCookie("submit");
+    const { requesterJobDetail, claim, cookie } = await seedClaimWithCookie("submit");
 
-    expect((await confirm(requesterJobDetail, "nonexistent", cookie)).status).toBe(404);
+    expect((await confirm(requesterJobDetail, "nonexistent", claim!.id, cookie)).status).toBe(404);
     expect(await allClaims()).toHaveLength(1);
   });
 
-  // 表单不提交 claimId（服务端按 jobId 找本单在用的 Assignment 和它未
-  // 结束的 Claim）：夹带伪造字段不改变作用对象——换成同一 Requester 另
-  // 一张单的 Claim（能过 Core 的归属比对）也不行。
-  it("表单夹带别的 Claim 的 claimId：被忽略，确认的仍是本单的 Claim，另一张不变", async () => {
-    const { requesterJobDetail, warrantyClaims, marketplace, job, claim, cookie } =
-      await seedClaimWithCookie("submit");
-    // requester-1 的另一张单，同样停在 repairSubmitted。
-    const other = await seedAcceptedJob(marketplace);
-    const otherRaised = await warrantyClaims.raise(
-      "requester-1",
-      other.assignment.id,
-      { text: DESCRIPTION, lang: "en" },
-    );
-    await warrantyClaims.accept("worker-1", otherRaised.id);
-    await warrantyClaims.submitRepair("worker-1", otherRaised.id);
-    const otherLedgerBefore = await jobLedger(other.job.id);
+  // claimId 只在本单的 Claim 里找（#1595）：换成同一 Requester 另一张单的
+  // Claim（能过 Core 的归属比对）不算找到——409，两张 Claim 都不变，两张
+  // 单的账本都不动（另派已提交的那张若落到 Core 会记返修费两条账）。
+  it.each(CONFIRMABLE)(
+    "表单带别单的 claimId（%s）：409，两张 Claim 都不变、两张单的账本不变",
+    async (kind) => {
+      const { requesterJobDetail, warrantyClaims, marketplace, job, claim, cookie } =
+        await seedConfirmableWithCookie(kind);
+      // requester-1 的另一张单，同样停在 kind。
+      const other = await seedAcceptedJob(marketplace);
+      const otherRaised = await warrantyClaims.raise(
+        "requester-1",
+        other.assignment.id,
+        { text: DESCRIPTION, lang: "en" },
+      );
+      if (kind === "repairSubmitted") {
+        await warrantyClaims.accept("worker-1", otherRaised.id);
+        await warrantyClaims.submitRepair("worker-1", otherRaised.id);
+      } else {
+        await reassignToWorker2(warrantyClaims, otherRaised);
+      }
+      const ledgerBefore = await jobLedger(job.id);
+      const otherLedgerBefore = await jobLedger(other.job.id);
 
-    const result = await requesterJobDetail.action(
-      formActionArgs(
-        job.id,
-        { ...CONFIRM_FIELDS, claimId: otherRaised.id },
-        { Cookie: cookie },
-      ),
+      expect(
+        await confirm(requesterJobDetail, job.id, otherRaised.id, cookie),
+      ).toEqual(CONFLICT);
+      await expectConfirmableNotConfirmed(kind, job.id, claim.id, ledgerBefore);
+      await expectConfirmableNotConfirmed(
+        kind,
+        other.job.id,
+        otherRaised.id,
+        otherLedgerBefore,
+      );
+    },
+  );
+
+  // 确认入口放宽到「reassigned 且返修单 submitted」（#1595，#1488 拆 3/3）。
+  // 下面锁的是路由自己的防线：返修单不是 submitted 时路由先认状态、不调
+  // 命令（Core 的 confirm 遇到 reassigned 走另派确认 #459，会记账）。
+  describe("确认另派返修（#1595）", () => {
+    const FEE = 5000;
+
+    /** 已验收的单 + 一张 Claim 停在「原 Worker 已拒绝、已另派 worker-2
+     *  （返修费 NZ$50）」，系统时间 = fake clock，带 requester-1 的会话。 */
+    async function seedReassignedWithCookie() {
+      const seeded = await seedClaimWithCookie("raise");
+      const { warrantyClaims, claim } = seeded;
+      await warrantyClaims.refuse("worker-1", claim!.id);
+      await warrantyClaims.assignRepair("operator-1", claim!.id, "worker-2", "50");
+      return { ...seeded, claim: claim! };
+    }
+
+    it("reassigned 且返修单 submitted：302 回本页，Claim 变 closed、返修单变 completed，返修费两条账入账（GUARANTEE → PAYABLE:worker-2、RECOVERY:worker-1 → GUARANTEE，各 5000 恰好一条）", async () => {
+      const { requesterJobDetail, job, assignment, claim, cookie } =
+        await seedConfirmableWithCookie("reassignedRepairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      // 指派、提交都不记账：确认前这张 Job 的账本与验收后相同。
+      const ledgerBefore = await jobLedgerAccounts(job.id);
+      expect(ledgerBefore.length).toBeGreaterThan(0);
+      expect(ledgerBefore.filter((entry) => entry.amount === FEE && entry.to.startsWith("PAYABLE:worker-2"))).toHaveLength(0);
+
+      const result = await requesterJobDetail.action(
+        formActionArgs(job.id, confirmFields(claim.id), { Cookie: cookie }),
+      );
+      expect(result).toBeInstanceOf(Response);
+      expect((result as Response).status).toBe(302);
+      expect((result as Response).headers.get("Location")).toBe(
+        `/requester/jobs/${job.id}`,
+      );
+
+      const closed = await store.get(claim.id);
+      expect(closed?.status).toBe("closed");
+      expect(closed?.closedAt).toEqual(workerRouteState.clock!.now());
+      expect(closed?.requesterId).toBe("requester-1");
+      expect(closed?.workerId).toBe("worker-1");
+      const repair = await store.getRepairByClaim(claim.id);
+      expect(repair?.status).toBe("completed");
+      expect(repair?.workerId).toBe("worker-2");
+      // 返修费由平台 Guarantee 出钱付给新 Worker、向原 Worker 记等额
+      // Recovery（ADR 0004 边界 3：不从原 Worker 的 Job 价格里扣留）：原来
+      // 的分录逐条不变，新增的恰好这两条。
+      const ledgerAfter = await jobLedgerAccounts(job.id);
+      expect(ledgerAfter.slice(0, ledgerBefore.length)).toEqual(ledgerBefore);
+      expect(ledgerAfter.slice(ledgerBefore.length)).toEqual([
+        { from: "GUARANTEE", to: "PAYABLE:worker-2", amount: FEE },
+        { from: "RECOVERY:worker-1", to: "GUARANTEE", amount: FEE },
+      ]);
+      // Job / Assignment 都不动。
+      expect((await workerRouteState.repo!.getJob(job.id))?.status).toBe("grabbed");
+      expect(
+        await workerRouteState.repo!.getAssignment(assignment.id),
+      ).toMatchObject({ status: "accepted", acceptedAt: assignment.acceptedAt });
+
+      const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+      expect(warranty).toMatchObject({
+        canRaise: true,
+        claims: [{ id: claim.id, descriptionText: DESCRIPTION, status: "closed" }],
+      });
+      expect(warranty!.claims[0]).toMatchObject({
+        displayStatus: "closed",
+        canConfirm: false,
+      });
+      // 不下发票据号、Worker id 之类的字段。
+      expect(JSON.stringify(warranty)).not.toContain("worker-2");
+      expect(JSON.stringify(warranty)).not.toContain("PAYABLE");
+    });
+
+    it("reassigned 且返修单 submitted：区块里显示状态 reassignedRepairSubmitted、带确认按钮（canConfirm 为 true）", async () => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedConfirmableWithCookie("reassignedRepairSubmitted");
+
+      const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+      expect(warranty?.claims).toHaveLength(1);
+      expect(warranty!.claims[0]).toMatchObject({
+        id: claim.id,
+        status: "reassigned",
+        displayStatus: "reassignedRepairSubmitted",
+        canConfirm: true,
+      });
+    });
+
+    // 返修单 cancelled / timedOut 而 Claim 仍是 reassigned：正常命令造不出来
+    //（releaseRepair 会把 Claim 退回 refused / timedOut），直接改 store 读
+    // 出来的数据（换掉 getRepairByClaim 的返回值）。
+    it.each(["assigned", "cancelled", "timedOut"] as const)(
+      "reassigned 但返修单是 %s：409，路由不调命令、不记账，Claim 仍是 reassigned、返修单不变",
+      async (repairStatus) => {
+        const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
+          await seedReassignedWithCookie();
+        const store = workerRouteState.warrantyClaimStore!;
+        if (repairStatus !== "assigned") {
+          const repair = (await store.getRepairByClaim(claim.id))!;
+          vi.spyOn(store, "getRepairByClaim").mockResolvedValue({
+            ...repair,
+            status: repairStatus,
+          });
+        }
+        // 路由必须自己认状态：去掉路由里的判断，命令会被调到（Core 再
+        // 拒绝时同样返回 409，所以这里直接断言命令没被调用）。
+        const confirmSpy = vi.spyOn(warrantyClaims, "confirm");
+        const ledgerBefore = await jobLedger(job.id);
+
+        expect(await confirm(requesterJobDetail, job.id, claim.id, cookie)).toEqual(
+          CONFLICT,
+        );
+        expect(confirmSpy).not.toHaveBeenCalled();
+        const claimAfter = await store.get(claim.id);
+        expect(claimAfter?.status).toBe("reassigned");
+        expect(claimAfter?.closedAt).toBeUndefined();
+        expect((await store.getRepairByClaim(claim.id))?.status).toBe(repairStatus);
+        expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+      },
     );
 
-    expect((result as Response).status).toBe(302);
-    const store = workerRouteState.warrantyClaimStore!;
-    expect((await store.get(claim!.id))?.status).toBe("closed");
-    const otherClaim = await store.get(otherRaised.id);
-    expect(otherClaim?.status).toBe("repairSubmitted");
-    expect(otherClaim?.closedAt).toBeUndefined();
-    expect(await jobLedger(other.job.id)).toEqual(otherLedgerBefore);
+    it.each(["assigned", "cancelled", "timedOut"] as const)(
+      "reassigned 但返修单是 %s：区块里状态仍是 reassigned、不带确认按钮",
+      async (repairStatus) => {
+        const { requesterJobDetail, job, claim, cookie } =
+          await seedReassignedWithCookie();
+        const store = workerRouteState.warrantyClaimStore!;
+        if (repairStatus !== "assigned") {
+          const repair = (await store.getRepairByClaim(claim.id))!;
+          vi.spyOn(store, "getRepairByClaim").mockResolvedValue({
+            ...repair,
+            status: repairStatus,
+          });
+        }
+
+        const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+        expect(warranty?.claims).toHaveLength(1);
+        expect(warranty!.claims[0]).toMatchObject({
+          id: claim.id,
+          status: "reassigned",
+          displayStatus: "reassigned",
+          canConfirm: false,
+        });
+      },
+    );
+
+    it.each(CONFIRMABLE)(
+      "表单不带 claimId（%s，#1583 的旧页面）：409，Claim 不变、账本不变",
+      async (kind) => {
+        const { requesterJobDetail, job, claim, cookie } =
+          await seedConfirmableWithCookie(kind);
+        const ledgerBefore = await jobLedger(job.id);
+
+        const outcome = await runAction(
+          requesterJobDetail,
+          formActionArgs(job.id, LEGACY_CONFIRM_FIELDS, { Cookie: cookie }),
+        );
+        expect(outcome).toEqual(CONFLICT);
+        await expectConfirmableNotConfirmed(kind, job.id, claim.id, ledgerBefore);
+      },
+    );
+
+    it.each([
+      ...controlChars,
+      ...slashBackslash,
+      ...protocolAndAt,
+      ...nonAsciiLookalikes,
+      ...emptyAndLong,
+    ])("非法 claimId（$label）：409，不查库、不记账", async ({ value }) => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedConfirmableWithCookie("reassignedRepairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      const listSpy = vi.spyOn(store, "listByAssignment");
+      const repairSpy = vi.spyOn(store, "getRepairByClaim");
+      const ledgerBefore = await jobLedger(job.id);
+
+      const outcome = await runAction(
+        requesterJobDetail,
+        formActionArgs(
+          job.id,
+          { intent: "confirmWarrantyRepair", claimId: value },
+          { Cookie: cookie },
+        ),
+      );
+      expect(outcome).toEqual(CONFLICT);
+      expect(listSpy).not.toHaveBeenCalled();
+      expect(repairSpy).not.toHaveBeenCalled();
+      await expectReassignedNotConfirmed(job.id, claim.id, ledgerBefore);
+    });
+
+    it("表单带两个 claimId 字段（同一个值重复）：409，不查库、不记账", async () => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedConfirmableWithCookie("reassignedRepairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      const listSpy = vi.spyOn(store, "listByAssignment");
+      const ledgerBefore = await jobLedger(job.id);
+
+      const outcome = await runAction(requesterJobDetail, {
+        request: new Request(`http://x/requester/jobs/${job.id}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie },
+          body: new URLSearchParams([
+            ["intent", "confirmWarrantyRepair"],
+            ["claimId", claim.id],
+            ["claimId", claim.id],
+          ]),
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs);
+      expect(outcome).toEqual(CONFLICT);
+      expect(listSpy).not.toHaveBeenCalled();
+      await expectReassignedNotConfirmed(job.id, claim.id, ledgerBefore);
+    });
+
+    it("loader 只对 reassigned 的 Claim 取返修单：原 Worker 返修已提交（repairSubmitted）的不取", async () => {
+      const own = await seedConfirmableWithCookie("repairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      const repairSpy = vi.spyOn(store, "getRepairByClaim");
+      await loadWarranty(own.requesterJobDetail, own.job.id, own.cookie);
+      expect(repairSpy).not.toHaveBeenCalled();
+    });
+
+    it("loader 对另派已提交的 Claim 恰好取一次返修单", async () => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedConfirmableWithCookie("reassignedRepairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      const repairSpy = vi.spyOn(store, "getRepairByClaim");
+      await loadWarranty(requesterJobDetail, job.id, cookie);
+      expect(repairSpy).toHaveBeenCalledTimes(1);
+      expect(repairSpy).toHaveBeenCalledWith(claim.id);
+    });
+
+    it("并发落败（路由预检时还是另派已提交，调 Core 前已被别处确认）：409，不重复记账", async () => {
+      const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
+        await seedConfirmableWithCookie("reassignedRepairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      const staleClaim = (await store.get(claim.id))!;
+      const staleRepair = (await store.getRepairByClaim(claim.id))!;
+      // 路由预检读到的仍是另派已提交的快照；库里已被别处确认（记过一次
+      // 返修费两条账），Core 重读后抛 WarrantyClaimStateError。
+      vi.spyOn(store, "listByAssignment").mockResolvedValue([staleClaim]);
+      vi.spyOn(store, "getRepairByClaim").mockResolvedValue(staleRepair);
+      await warrantyClaims.confirm("requester-1", claim.id);
+      const closedAt = (await store.get(claim.id))?.closedAt;
+      const ledgerBefore = await jobLedger(job.id);
+
+      expect(await confirm(requesterJobDetail, job.id, claim.id, cookie)).toEqual(
+        CONFLICT,
+      );
+      const claimAfter = await store.get(claim.id);
+      expect(claimAfter?.status).toBe("closed");
+      expect(claimAfter?.closedAt).toEqual(closedAt);
+      expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+      expect(
+        (await jobLedgerAccounts(job.id)).filter((entry) => entry.amount === FEE),
+      ).toHaveLength(2);
+    });
+
+    it("同一张单同时有 repairSubmitted 和另派已提交两张：各带一个确认按钮，按 claimId 只关对应的那张", async () => {
+      const { requesterJobDetail, warrantyClaims, job, assignment, claim, cookie } =
+        await seedReassignedWithCookie();
+      await warrantyClaims.submitAssignedRepair("worker-2", claim.id);
+      // reassigned 不算未结束的 Claim：期内可以再发起一张，原 Worker 接受
+      // 并提交。
+      const second = await warrantyClaims.raise(
+        "requester-1",
+        assignment.id,
+        { text: "The cabinet door is loose", lang: "en" },
+      );
+      await warrantyClaims.accept("worker-1", second.id);
+      await warrantyClaims.submitRepair("worker-1", second.id);
+      const ledgerBefore = await jobLedger(job.id);
+
+      // 两张都可确认，显示状态各自不同（fake clock 下两张 raisedAt 相同，
+      // 顺序落到按 id 比对，不在这里断言顺序）。
+      const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+      expect(warranty!.claims).toHaveLength(2);
+      expect(
+        Object.fromEntries(
+          warranty!.claims.map((view) => [
+            view.id,
+            [view.status, view.displayStatus, view.canConfirm],
+          ]),
+        ),
+      ).toEqual({
+        [second.id]: ["repairSubmitted", "repairSubmitted", true],
+        [claim.id]: ["reassigned", "reassignedRepairSubmitted", true],
+      });
+
+      // 先确认原 Worker 的那张：只关它，另派的仍是 reassigned，不记账。
+      expect(
+        (await confirm(requesterJobDetail, job.id, second.id, cookie)).status,
+      ).toBe(302);
+      const store = workerRouteState.warrantyClaimStore!;
+      expect((await store.get(second.id))?.status).toBe("closed");
+      expect((await store.get(claim.id))?.status).toBe("reassigned");
+      expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+
+      // 再确认另派的那张：关它，返修费两条账这时才入账。
+      expect(
+        (await confirm(requesterJobDetail, job.id, claim.id, cookie)).status,
+      ).toBe(302);
+      expect((await store.get(claim.id))?.status).toBe("closed");
+      const accounts = await jobLedgerAccounts(job.id);
+      expect(accounts.slice(-2)).toEqual([
+        { from: "GUARANTEE", to: "PAYABLE:worker-2", amount: FEE },
+        { from: "RECOVERY:worker-1", to: "GUARANTEE", amount: FEE },
+      ]);
+    });
   });
 
-  // 下面两条锁的是路由自己的两道防线。走正常数据时它们被更早的检查挡在
-  // 前面（归属门、findOpenByAssignment 只返回未结束的 Claim），只能用契约
-  // 之外的快照和命令层的拒绝来触发。
-  it("预检读到的 Claim 已另派返修（reassigned）：路由自己认状态、不调命令——不走另派确认、不记账", async () => {
-    const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
-      await seedClaimWithCookie("raise");
-    await warrantyClaims.refuse("worker-1", claim!.id);
-    await warrantyClaims.assignRepair("operator-1", claim!.id, "worker-2", "80.00");
-    await warrantyClaims.submitAssignedRepair("worker-2", claim!.id);
-    const store = workerRouteState.warrantyClaimStore!;
-    const reassigned = await store.get(claim!.id);
-    expect(reassigned?.status).toBe("reassigned");
-    // findOpenByAssignment 按契约不返回 reassigned，这里让它返回：路由不靠
-    // store 的过滤。去掉路由里的状态判断，Core 的 confirm 会走另派确认
-    //（#459，会记账）。
-    vi.spyOn(store, "findOpenByAssignment").mockResolvedValue(reassigned);
-    const ledgerBefore = await jobLedger(job.id);
-
-    expect(await confirm(requesterJobDetail, job.id, cookie)).toEqual(CONFLICT);
-    await expectNotConfirmed(job.id, claim!.id, "reassigned", ledgerBefore);
-  });
+  // 下面锁的是路由自己的另一道防线（命令层的拒绝）。
 
   it("命令层判定非本人（归属门之后才变，WarrantyClaimAccessError）：404，不报 500，Claim 不变", async () => {
     const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
@@ -7520,7 +7937,7 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       new WarrantyClaimAccessError("claim", claim!.id),
     );
 
-    expect(await confirm(requesterJobDetail, job.id, cookie)).toEqual({
+    expect(await confirm(requesterJobDetail, job.id, claim!.id, cookie)).toEqual({
       status: 404,
       body: null,
     });
@@ -7530,8 +7947,8 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
   describe("Organization 的单（ADR 0007）", () => {
     /** 造 Organization（requester-1 当 admin）与 requester-2（member 为
      *  false 时不加），在 Organization 名下验收一张单，并以 Organization
-     *  名义发起、原 Worker 推进到 repairSubmitted。 */
-    async function seedOrgRepairSubmitted(member: boolean) {
+     *  名义发起、推进到 kind（原 Worker 返修已提交 / 另派返修已提交）。 */
+    async function seedOrgConfirmable(member: boolean, kind: Confirmable) {
       const routes = await loadRoutes();
       const repo = workerRouteState.repo!;
       await seedWorkerRouteUsers(repo);
@@ -7554,36 +7971,57 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
         text: DESCRIPTION,
         lang: "en",
       });
-      await routes.warrantyClaims.accept("worker-1", claim.id);
-      await routes.warrantyClaims.submitRepair("worker-1", claim.id);
+      if (kind === "repairSubmitted") {
+        await routes.warrantyClaims.accept("worker-1", claim.id);
+        await routes.warrantyClaims.submitRepair("worker-1", claim.id);
+      } else {
+        await reassignToWorker2(routes.warrantyClaims, claim);
+      }
       const cookie = await routes.commitLogin(new Request("http://x/"), "requester-2");
       return { ...routes, org, job, claim, cookie };
     }
 
-    it("Member 确认：302，Claim 变 closed（以 Organization 名义，归属比对的是 orgId）；区块里仍是这张，账本不变", async () => {
-      const { requesterJobDetail, org, job, claim, cookie } =
-        await seedOrgRepairSubmitted(true);
-      const ledgerBefore = await jobLedger(job.id);
+    it.each(CONFIRMABLE)(
+      "Member 确认（%s）：302，Claim 变 closed（以 Organization 名义，归属比对的是 orgId）；区块里仍是这张",
+      async (kind) => {
+        const { requesterJobDetail, org, job, claim, cookie } =
+          await seedOrgConfirmable(true, kind);
+        const ledgerBefore = await jobLedgerAccounts(job.id);
 
-      expect((await confirm(requesterJobDetail, job.id, cookie)).status).toBe(302);
-      const closed = await workerRouteState.warrantyClaimStore!.get(claim.id);
-      expect(closed?.status).toBe("closed");
-      expect(closed?.requesterId).toBe(org.id);
-      expect(closed?.closedAt).toEqual(workerRouteState.clock!.now());
-      expect(await jobLedger(job.id)).toEqual(ledgerBefore);
-      expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
-        claims: [{ descriptionText: DESCRIPTION, status: "closed" }],
-      });
-    });
+        expect((await confirm(requesterJobDetail, job.id, claim.id, cookie)).status).toBe(302);
+        const closed = await workerRouteState.warrantyClaimStore!.get(claim.id);
+        expect(closed?.status).toBe("closed");
+        expect(closed?.requesterId).toBe(org.id);
+        expect(closed?.closedAt).toEqual(workerRouteState.clock!.now());
+        expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
+          claims: [{ descriptionText: DESCRIPTION, status: "closed" }],
+        });
+        if (kind === "repairSubmitted") {
+          // 原 Worker 返修不动钱：账本不变。
+          expect(await jobLedgerAccounts(job.id)).toEqual(ledgerBefore);
+        } else {
+          // 另派返修：返修费两条账入账，原有分录不变。
+          const ledgerAfter = await jobLedgerAccounts(job.id);
+          expect(ledgerAfter.slice(0, ledgerBefore.length)).toEqual(ledgerBefore);
+          expect(ledgerAfter.slice(ledgerBefore.length)).toEqual([
+            { from: "GUARANTEE", to: "PAYABLE:worker-2", amount: 5000 },
+            { from: "RECOVERY:worker-1", to: "GUARANTEE", amount: 5000 },
+          ]);
+        }
+      },
+    );
 
-    it("非成员提交：404，Claim 不变、账本不变", async () => {
-      const { requesterJobDetail, job, claim, cookie } =
-        await seedOrgRepairSubmitted(false);
-      const ledgerBefore = await jobLedger(job.id);
+    it.each(CONFIRMABLE)(
+      "非成员提交（%s）：404，Claim 不变、账本不变",
+      async (kind) => {
+        const { requesterJobDetail, job, claim, cookie } =
+          await seedOrgConfirmable(false, kind);
+        const ledgerBefore = await jobLedger(job.id);
 
-      expect((await confirm(requesterJobDetail, job.id, cookie)).status).toBe(404);
-      await expectNotConfirmed(job.id, claim.id, "repairSubmitted", ledgerBefore);
-    });
+        expect((await confirm(requesterJobDetail, job.id, claim.id, cookie)).status).toBe(404);
+        await expectConfirmableNotConfirmed(kind, job.id, claim.id, ledgerBefore);
+      },
+    );
   });
 
   it.each([
@@ -7594,7 +8032,7 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       await seedClaimWithCookie(until);
     const ledgerBefore = await jobLedger(job.id);
 
-    expect(await confirm(requesterJobDetail, job.id, cookie)).toEqual(CONFLICT);
+    expect(await confirm(requesterJobDetail, job.id, claim!.id, cookie)).toEqual(CONFLICT);
     await expectNotConfirmed(job.id, claim!.id, status, ledgerBefore);
   });
 
@@ -7602,14 +8040,16 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
     const { requesterJobDetail, job, cookie } = await seedClaimWithCookie("none");
     const ledgerBefore = await jobLedger(job.id);
 
-    expect(await confirm(requesterJobDetail, job.id, cookie)).toEqual(CONFLICT);
+    expect(
+      await confirm(requesterJobDetail, job.id, "no-such-claim", cookie),
+    ).toEqual(CONFLICT);
     await expectNotConfirmed(job.id, undefined, "open", ledgerBefore);
   });
 
   it("已经 closed 后重复确认：409，closedAt 不被改写、账本不变", async () => {
     const { requesterJobDetail, job, claim, cookie } =
       await seedClaimWithCookie("submit");
-    expect((await confirm(requesterJobDetail, job.id, cookie)).status).toBe(302);
+    expect((await confirm(requesterJobDetail, job.id, claim!.id, cookie)).status).toBe(302);
     const closedAt = (await workerRouteState.warrantyClaimStore!.get(claim!.id))
       ?.closedAt;
     // 拨动时钟：重复确认若落到 Core，closedAt 会被改写成别的时刻。
@@ -7617,7 +8057,7 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
     vi.setSystemTime(workerRouteState.clock!.now());
     const ledgerBefore = await jobLedger(job.id);
 
-    expect(await confirm(requesterJobDetail, job.id, cookie)).toEqual(CONFLICT);
+    expect(await confirm(requesterJobDetail, job.id, claim!.id, cookie)).toEqual(CONFLICT);
     const claimAfter = await workerRouteState.warrantyClaimStore!.get(claim!.id);
     expect(claimAfter?.status).toBe("closed");
     expect(claimAfter?.closedAt).toEqual(closedAt);
@@ -7632,30 +8072,8 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
     });
     const cookie = await commitLoginFor("requester-1");
 
-    expect(await confirm(requesterJobDetail, open.id, cookie)).toEqual(CONFLICT);
+    expect(await confirm(requesterJobDetail, open.id, "no-such-claim", cookie)).toEqual(CONFLICT);
     expect(await allClaims()).toHaveLength(0);
-  });
-
-  it("Claim 已另派返修（reassigned，新 Worker 已提交）：409，不走另派确认、不记账", async () => {
-    const { requesterJobDetail, job, assignment, warrantyClaims } =
-      await seedClaimWithCookie("none");
-    // 路由必须先认状态再调命令：Core 的 confirm 遇到 reassigned 走的是
-    // 另派确认（#459，会记账），而 #1546 起另派入口已上线。
-    const claim = await warrantyClaims.raise("requester-1", assignment.id, {
-      text: DESCRIPTION,
-      lang: "en",
-    });
-    await warrantyClaims.refuse("worker-1", claim.id);
-    await warrantyClaims.assignRepair("operator-1", claim.id, "worker-2", "80.00");
-    await warrantyClaims.submitAssignedRepair("worker-2", claim.id);
-    const cookie = await commitLoginFor("requester-1");
-    const ledgerBefore = await jobLedger(job.id);
-
-    expect(await confirm(requesterJobDetail, job.id, cookie)).toEqual(CONFLICT);
-    const claimAfter = await workerRouteState.warrantyClaimStore!.get(claim.id);
-    expect(claimAfter?.status).toBe("reassigned");
-    expect(claimAfter?.closedAt).toBeUndefined();
-    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
   it("并发落败（路由预检时还是 repairSubmitted，调 Core 前已被别处确认）：409，不报 500", async () => {
@@ -7666,12 +8084,12 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
     // 路由预检读到的仍是提交中的快照；库里已被别处确认，Core 重读后在
     // 状态前置判断处抛 WarrantyClaimStateError（没走到 move() 的条件更新
     // 落败那一支；两支抛同一个错误名，路由映射相同）。
-    vi.spyOn(store, "findOpenByAssignment").mockResolvedValue(submitted);
+    vi.spyOn(store, "listByAssignment").mockResolvedValue([submitted!]);
     await warrantyClaims.confirm("requester-1", claim!.id);
     const closedAt = (await store.get(claim!.id))?.closedAt;
     const ledgerBefore = await jobLedger(job.id);
 
-    expect(await confirm(requesterJobDetail, job.id, cookie)).toEqual(CONFLICT);
+    expect(await confirm(requesterJobDetail, job.id, claim!.id, cookie)).toEqual(CONFLICT);
     const claimAfter = await store.get(claim!.id);
     expect(claimAfter?.status).toBe("closed");
     expect(claimAfter?.closedAt).toEqual(closedAt);
