@@ -255,9 +255,11 @@ Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。四条 `refund �
   主键，出现在任何一张里的分录规则都跳过、不再打日志。两张表都没有页面
   入口，要看记录只能查库。
 - **日志不带金额**：只有分录 id、Job id、PaymentIntent id（下文记作
-  entry、job、paymentIntent），错误只写错误名。Stripe 抛出的是 SDK 的
-  错误类名（如 `StripeInvalidRequestError`）；网关适配器自己抛的是
-  `RefundAlreadyCompletedError`；其余是数据库这一侧的错误。
+  entry、job、paymentIntent），错误只写错误名（`error.name`）。Stripe SDK
+  的错误类不设 `name`，Stripe 拒绝或调用出错时日志末尾只是 `Error`，看不出
+  具体原因，要到 Stripe 后台按 PaymentIntent 查请求日志；网关适配器自己抛
+  的 `RefundAlreadyCompletedError` 有专门的名字；数据库这一侧的错误按驱动
+  的错误名显示，也可能同样是 `Error`。
 - 没有付款记录、或还没拿到 PaymentIntent id 的退款分录每轮静默跳过，
   不告警、不落记录。Guarantee 赔付分录（`GUARANTEE` → `REQUESTER:`）
   由平台自有资金出资，不在这个 PaymentIntent 上，不在派发范围内。
@@ -439,8 +441,9 @@ Webhook 原路全额退回，幂等键 `pf-refund:<jobId>`，没有分录、不�
 - **识别**：
   - 调度进程日志里同一条 entry 每轮一行 `refund dispatch failed`，
     Stripe 后台上这个 PaymentIntent 已经有退款。错误名：已经被全额退过时
-    是 `RefundAlreadyCompletedError`，只退了一部分时通常是
-    `StripeInvalidRequestError`。
+    是 `RefundAlreadyCompletedError`；只退了一部分时 Stripe 按超额拒绝，
+    日志末尾只是 `Error`（Stripe SDK 的错误类不设 `name`），在 Stripe 后台
+    的请求日志里能看到被拒的退款请求。
   - 在 Stripe 后台逐笔看这个 PaymentIntent 的退款，和 `gateway_refunds`
     （SQL 见 `refund succeeded but record failed`）对照：Stripe 上有、
     表里没有的就是表外退款。
