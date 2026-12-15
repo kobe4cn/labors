@@ -1,9 +1,14 @@
 // 读进程内外部服务桩（scripts/external-api-stub.ts，#1358，#1302 的 E2）
 // 的请求记录。桩由 e2e/run.ts 起在 runner 进程里，测试进程是另一个进程：
-// 桩地址经 EXTERNAL_API_STUB_URL 传进来，这里读它的控制路由
-// GET /__stub/requests。记录只有上游请求的 pathname，按到达顺序——没有
-// 查询串（里面有 API key）和请求头，可以进测试输出。
-// 整场 e2e 串行、共用一个桩，记录跨用例累积：只断言某个用例前后的增量。
+// 桩地址经 EXTERNAL_API_STUB_URL 传进来，这里读它的控制路由——
+// GET /__stub/requests（只有 pathname）和 GET /__stub/request-bodies（方法、
+// pathname、原始请求体，#1573 的退款断言用）。记录按到达顺序，没有查询串
+// （里面有 API key）和请求头；pathname 可以进测试输出，请求体只按字段
+// 取用，不整条打进断言。
+// 整场 e2e 串行、共用一个桩，记录跨用例累积：只断言某个用例前后的增量，
+// 或者像 stubRefundRequests 那样先按本单的 PaymentIntent 过滤。
+
+import type { ExternalApiRequestRecord } from "../../scripts/external-api-stub";
 
 const stubUrl = process.env.EXTERNAL_API_STUB_URL;
 if (!stubUrl) {
@@ -12,13 +17,18 @@ if (!stubUrl) {
   );
 }
 
-/** 桩到目前为止收到的上游请求的 pathname。 */
-export async function stubRequests(): Promise<string[]> {
-  const response = await fetch(`${stubUrl}/__stub/requests`);
+/** 读桩的控制路由（GET），解析 JSON；不是 200 直接抛错。 */
+async function readControlRoute(path: string): Promise<unknown> {
+  const response = await fetch(`${stubUrl}${path}`);
   if (response.status !== 200) {
     throw new Error(`外部服务桩的请求记录读取失败：HTTP ${response.status}`);
   }
-  const payload: unknown = await response.json();
+  return response.json();
+}
+
+/** 桩到目前为止收到的上游请求的 pathname。 */
+export async function stubRequests(): Promise<string[]> {
+  const payload = await readControlRoute("/__stub/requests");
   if (
     !Array.isArray(payload) ||
     !payload.every((item): item is string => typeof item === "string")
@@ -26,4 +36,57 @@ export async function stubRequests(): Promise<string[]> {
     throw new Error("外部服务桩的请求记录不是字符串数组");
   }
   return payload;
+}
+
+function isRequestRecord(item: unknown): item is ExternalApiRequestRecord {
+  if (typeof item !== "object" || item === null) {
+    return false;
+  }
+  return (
+    "method" in item &&
+    "pathname" in item &&
+    "body" in item &&
+    typeof item.method === "string" &&
+    typeof item.pathname === "string" &&
+    typeof item.body === "string"
+  );
+}
+
+/** 桩收到的 Stripe 退款请求（POST /v1/refunds）里测试要断言的字段。 */
+export interface StubRefundRequest {
+  /** 退到哪个 PaymentIntent 上（请求体的 payment_intent）。 */
+  paymentIntent: string;
+  /** 退款金额，单位分。 */
+  amount: number;
+  /**
+   * 退款分录 id（请求体的 metadata[ledgerEntryId]，#1474）；请求没带
+   * metadata 时是 null。
+   */
+  ledgerEntryId: string | null;
+}
+
+/**
+ * 桩到目前为止收到的 Stripe 退款请求（POST /v1/refunds），按到达顺序。
+ * 推进规则扫的是整个 e2e 库，别的用例取消、过期过的单的退款也在里面：
+ * 调用方先按本单的 PaymentIntent 过滤，再断言数量和字段。
+ */
+export async function stubRefundRequests(): Promise<StubRefundRequest[]> {
+  const payload = await readControlRoute("/__stub/request-bodies");
+  if (!Array.isArray(payload) || !payload.every(isRequestRecord)) {
+    throw new Error(
+      "外部服务桩的请求记录不是 { method, pathname, body } 数组",
+    );
+  }
+  return payload
+    .filter((item) => item.method === "POST" && item.pathname === "/v1/refunds")
+    .map((item) => {
+      // Stripe SDK 把请求编码成 form：metadata 是带方括号的键名
+      // （metadata[ledgerEntryId]=…），URLSearchParams 原样取得到。
+      const form = new URLSearchParams(item.body);
+      return {
+        paymentIntent: form.get("payment_intent") ?? "",
+        amount: Number(form.get("amount")),
+        ledgerEntryId: form.get("metadata[ledgerEntryId]"),
+      };
+    });
 }

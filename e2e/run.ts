@@ -46,6 +46,7 @@ import { createSignalHandler, once } from "../scripts/e2e-cleanup";
 import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
 import {
   addressFinderEnv,
+  routeStripeRefunds,
   startExternalApiStub,
   type ExternalApiStub,
 } from "../scripts/external-api-stub";
@@ -394,6 +395,9 @@ async function main(): Promise<number> {
     pool = new Pool({ connectionString: databaseUrl });
     s3Stub = await startS3Stub();
     apiStub = await startExternalApiStub();
+    // 退款的 e2e（#1573）靠测试进程的 advanceRefunds() 把退款发到桩上；
+    // 不注册时桩对 /v1/refunds 回 503，派发规则只记日志、用例读不到请求。
+    routeStripeRefunds(apiStub);
     port = await freePort();
     // baseURL 必须是 localhost（Chromium 只对 localhost 放宽 Secure cookie），
     // APP_ORIGIN 构建时写进 allowedActionOrigins，所以先定端口再构建。

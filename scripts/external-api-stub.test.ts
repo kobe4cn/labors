@@ -17,6 +17,7 @@ import {
   type ExternalApiRouteHandler,
   startExternalApiStub,
   type ExternalApiStub,
+  routeStripeRefunds,
 } from "./external-api-stub";
 
 let stub: ExternalApiStub;
@@ -30,6 +31,13 @@ afterEach(async () => {
   closeServerAddressLookup();
   await stub.close();
 });
+
+/** 控制路由 GET /__stub/request-bodies 的 JSON（没校验形状，断言里逐项比）。 */
+function readRequestBodies(): Promise<unknown> {
+  return request("GET", "/__stub/request-bodies").then((response) =>
+    response.json(),
+  );
+}
 
 /** POST / PUT / PATCH 以外不带请求体（fetch 不允许 GET 带体）。 */
 function request(
@@ -94,16 +102,42 @@ describe("外部服务桩：记录收到的请求", () => {
   it("控制路径下的请求不记录：读多少次记录都不变", async () => {
     await request("GET", "/api/nz/address/autocomplete?q=1");
     await request("GET", "/__stub/requests");
+    await request("GET", "/__stub/request-bodies");
     await request("GET", "/__stub/requests");
+    await request("GET", "/__stub/request-bodies");
     expect(stub.requests).toEqual(["/api/nz/address/autocomplete"]);
+    expect(await readRequestBodies()).toEqual([
+      { method: "GET", pathname: "/api/nz/address/autocomplete", body: "" },
+    ]);
   });
 
-  it("控制路径下只认 GET /__stub/requests：别的回 404，同样不记录、不回 503", async () => {
-    const postResponse = await request("POST", "/__stub/requests", "{}");
-    expect(postResponse.status).toBe(404);
+  it("控制路由 GET /__stub/request-bodies：每条请求的方法、pathname 和原始请求体（utf8；GET 是空串）", async () => {
+    const refundForm =
+      "payment_intent=pi_fake_1&amount=12000&metadata[ledgerEntryId]=le-1";
+    await request("POST", "/v1/refunds", refundForm);
+    await request("POST", "/language/translate/v2", "q=héllo+Saint+Lô");
+    await request("GET", "/api/nz/address/metadata?pxid=1");
+    const response = await request("GET", "/__stub/request-bodies");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe(
+      "application/json; charset=utf-8",
+    );
+    expect(await response.json()).toEqual([
+      { method: "POST", pathname: "/v1/refunds", body: refundForm },
+      { method: "POST", pathname: "/language/translate/v2", body: "q=héllo+Saint+Lô" },
+      { method: "GET", pathname: "/api/nz/address/metadata", body: "" },
+    ]);
+  });
+
+  it("控制路径下只认两个控制路由的 GET：其余回 404，同样不记录、不回 503", async () => {
+    const postRequests = await request("POST", "/__stub/requests", "{}");
+    expect(postRequests.status).toBe(404);
+    const postBodies = await request("POST", "/__stub/request-bodies", "{}");
+    expect(postBodies.status).toBe(404);
     const unknownResponse = await request("GET", "/__stub/reset");
     expect(unknownResponse.status).toBe(404);
     expect(stub.requests).toEqual([]);
+    expect(await readRequestBodies()).toEqual([]);
   });
 });
 
@@ -171,6 +205,57 @@ describe("外部服务桩：route 注册的路由", () => {
     expect(await response.text()).toBe("外部服务桩：路由处理函数抛错");
     expect(stub.requests).toEqual(["/boom"]);
     expect((await request("GET", "/other")).status).toBe(503);
+  });
+});
+
+describe("外部服务桩：routeStripeRefunds 注册的退款路由", () => {
+  /** Stripe SDK 发退款时的请求体形状（form 编码，metadata 是带方括号的键）。 */
+  const refundForm =
+    "payment_intent=pi_fake_1&amount=12000&metadata[ledgerEntryId]=le-1";
+
+  it("注册后 POST /v1/refunds 回 Stripe 形状的成功退款：amount、payment_intent 取自请求体，id 自增", async () => {
+    routeStripeRefunds(stub);
+    const first = await request("POST", "/v1/refunds", refundForm);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("content-type")).toBe("application/json");
+    expect(await first.json()).toEqual({
+      id: "re_e2e_1",
+      object: "refund",
+      status: "succeeded",
+      amount: 12_000,
+      payment_intent: "pi_fake_1",
+    });
+    const second = await request(
+      "POST",
+      "/v1/refunds",
+      "payment_intent=pi_fake_1&amount=630&metadata[ledgerEntryId]=le-2",
+    );
+    expect(await second.json()).toEqual({
+      id: "re_e2e_2",
+      object: "refund",
+      status: "succeeded",
+      amount: 630,
+      payment_intent: "pi_fake_1",
+    });
+  });
+
+  it("请求体能读出：控制路由按到达顺序给出 method、pathname、原始请求体", async () => {
+    routeStripeRefunds(stub);
+    await request("POST", "/v1/refunds", refundForm);
+    // 读记录的两个控制路由自己不计入：读了几次，读到的还是那一条退款请求。
+    expect(await readRequestBodies()).toEqual([
+      { method: "POST", pathname: "/v1/refunds", body: refundForm },
+    ]);
+    await request("GET", "/__stub/requests");
+    expect(await readRequestBodies()).toEqual([
+      { method: "POST", pathname: "/v1/refunds", body: refundForm },
+    ]);
+    expect(stub.requests).toEqual(["/v1/refunds"]);
+  });
+
+  it("没有 routeStripeRefunds 时 /v1/refunds 照旧 503（上游不可用）", async () => {
+    const response = await request("POST", "/v1/refunds", refundForm);
+    expect(response.status).toBe(503);
   });
 });
 
