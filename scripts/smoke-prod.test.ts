@@ -1,10 +1,13 @@
 // smoke:prod 的照片存储接线（#1356，#1302 的 E1）的守护测试。
 //
-// smoke:prod 自己不经过服务进程读写照片：把 spawnServer 里的 S3_* 接线删掉、
-// 或把预置照片改回磁盘存储，服务进程会静默回落到 DiskPhotoStore，冒烟照样
-// 全绿（浏览器上传照片、/photos/:ref 取回的生产构建由 e2e 验证）。接线只在
-// 这一个脚本的源码里，脚本一 import 就 build、起服务，没法经公开接口观察，
-// 所以照 app/conventions.test.ts 的做法读源码断言。
+// smoke:prod 自己不经过服务进程读写照片：把 spawnServer 里的 S3_* 接线挪到
+// ...envOverrides 之后、或让两处预置照片不走同一个桩，冒烟照样全绿，而
+// 服务端的 /photos/:ref 读不到预置的照片（浏览器上传照片、/photos/:ref
+// 取回的生产构建由 e2e 验证）。接线只在这一个脚本的源码里，脚本一 import
+// 就 build、起服务，没法经公开接口观察，所以照 app/conventions.test.ts 的
+// 做法读源码断言。#1357 起 DiskPhotoStore 已删、S3_* 是必填项：把 S3_*
+// 接线整个删掉时服务进程直接拒绝启动（app/config/external-services.test.ts
+// 守这条），「源码里没有磁盘存储」的断言留着当回归守卫。
 //
 // 地址补全接线（#1358，#1302 的 E2）同理：冒烟没有用例打地址查询，把
 // spawnServer 里的 ADDRESSFINDER_* 换回显式置空（补全关闭）或漏起外部服务
@@ -39,7 +42,7 @@ describe("smoke:prod 的照片存储接线", () => {
     expect(overrides).toBeGreaterThan(s3);
   });
 
-  it("不再用磁盘照片存储：两处预置照片都走指向同一个桩的 photoStore()", () => {
+  it("两处预置照片都走指向同一个桩的 photoStore()；源码里没有磁盘照片存储", () => {
     expect(source).not.toContain("DiskPhotoStore");
     expect(source.match(/photos: photoStore\(\)/g)).toHaveLength(2);
   });

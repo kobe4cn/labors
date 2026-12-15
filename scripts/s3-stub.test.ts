@@ -2,7 +2,11 @@
 // 生产构建当对象存储用的，所以往返用例走真实的 S3PhotoStore（真 S3Client、
 // 真 HTTP），不用假客户端：path-style 寻址、请求头、Content-Type 的解析都以
 // SDK 实际发出 / 收到的为准。桩自己的 HTTP 契约另用 fetch 直接断言。
+// PhotoStore 契约（app/core/photo-store-contract.ts）也在这里跑一遍
+// S3PhotoStore：照片存储只剩 S3 一条路（#1357 删掉了 DiskPhotoStore），
+// 真实适配器与 InMemoryPhotoStore（app/core/fakes.test.ts）行为一致由这里守。
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { connect } from "node:net";
 import {
   type NetworkInterfaceInfo,
@@ -14,6 +18,7 @@ import {
   closeServerPhotoStore,
   getServerPhotoStore,
 } from "../app/photos/photo-store.server";
+import { photoStoreContract } from "../app/core/photo-store-contract";
 import { createS3Client, S3PhotoStore } from "../app/photos/s3-photo-store";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
 
@@ -39,6 +44,16 @@ afterEach(async () => {
   await client.destroy();
   await stub.close();
 });
+
+// 每个用例本来就拿到一个全新的桩和客户端（上面的 beforeEach）：没有上一条
+// 用例留下的数据可清，reset 是空的（同 app/core/fakes.test.ts 的写法）。
+// unsetContentType：PUT 不带 ContentType 时 SDK（Smithy 序列化器）自己填
+// application/octet-stream，桩原样存、原样回，S3PhotoStore 也就读到它。
+photoStoreContract("S3PhotoStore（进程内桩）", async () => ({
+  store,
+  reset: async () => {},
+  unsetContentType: "application/octet-stream",
+}));
 
 function objectUrl(bucket: string, key: string): string {
   return `${stub.endpoint}/${bucket}/${key}`;
@@ -194,7 +209,6 @@ describe("S3 桩：监听地址、配置与关闭", () => {
     for (const [name, value] of Object.entries(s3Env(stub))) {
       vi.stubEnv(name, value);
     }
-    vi.stubEnv("PHOTO_DIR", "");
 
     const serverStore = getServerPhotoStore();
     expect(serverStore).toBeInstanceOf(S3PhotoStore);
@@ -214,4 +228,80 @@ describe("S3 桩：监听地址、配置与关闭", () => {
 
     await expect(fetch(url)).rejects.toThrow();
   });
+});
+
+describe("S3 桩命令行（沙箱浏览器验收用，#1357）", () => {
+  /** 先让系统挑一个空闲端口再关掉，给命令行用。 */
+  async function freePort(): Promise<number> {
+    const probe = await startS3Stub();
+    const port = Number(new URL(probe.endpoint).port);
+    await probe.close();
+    return port;
+  }
+
+  function runCli(args: string[]) {
+    // 直接用 node 加载 tsx，不经 npx / tsx 的包装进程：包装进程收到 SIGTERM
+    // 时未必转发给子进程，退出码会变成 null（CI 上出现过）。
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "scripts/s3-stub-cli.ts", ...args],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += String(chunk)));
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    const exited = new Promise<number | null>((resolve) =>
+      child.once("exit", (code) => resolve(code)),
+    );
+    return { child, exited, out: () => stdout, err: () => stderr };
+  }
+
+  it("监听指定端口、打出 4 个 S3_*，真实的 S3PhotoStore 能往返；SIGTERM 后退出码 0", async () => {
+    const port = await freePort();
+    const cli = runCli([String(port)]);
+    try {
+      await vi.waitFor(() => expect(cli.out()).toContain("S3 桩已就绪"), {
+        timeout: 20_000,
+        interval: 100,
+      });
+      const env = Object.fromEntries(
+        cli
+          .out()
+          .split("\n")
+          .filter((line) => line.startsWith("S3_"))
+          .map((line) => line.split("=", 2) as [string, string]),
+      );
+      expect(Object.keys(env)).toEqual([
+        "S3_ENDPOINT",
+        "S3_BUCKET",
+        "S3_ACCESS_KEY_ID",
+        "S3_SECRET_ACCESS_KEY",
+      ]);
+      expect(env.S3_ENDPOINT).toBe(`http://127.0.0.1:${port}`);
+
+      const cliStore = new S3PhotoStore({
+        client: createS3Client({
+          endpoint: env.S3_ENDPOINT,
+          accessKeyId: env.S3_ACCESS_KEY_ID,
+          secretAccessKey: env.S3_SECRET_ACCESS_KEY,
+        }),
+        bucket: env.S3_BUCKET,
+      });
+      const ref = await cliStore.put(BYTES, "image/jpeg");
+      expect((await cliStore.get(ref))?.data).toEqual(BYTES);
+    } finally {
+      cli.child.kill("SIGTERM");
+    }
+    expect(await cli.exited).toBe(0);
+  }, 30_000);
+
+  it("端口不合法时退出码 1，stderr 是固定文案", async () => {
+    const cli = runCli(["abc"]);
+    expect(await cli.exited).toBe(1);
+    expect(cli.err()).toContain("端口要是 1–65535 的整数");
+    expect(cli.out()).toBe("");
+  }, 30_000);
 });
