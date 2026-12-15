@@ -23,6 +23,7 @@ import {
 import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
+import type { GeoFix } from "../app/core/ports";
 import {
   formatDateTime,
   formatDayKey,
@@ -8103,5 +8104,137 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByRole("button", { name: "Confirm ruling" }),
     ).toHaveCount(0);
+  });
+
+  // #1523（票面验收 2）：证据页的 Check-in 与完工定位。另建 Worker、另造
+  // 一张单并排在 describe 最后（理由同上面的 #1295）：新单会留在 Dispute
+  // 列表里，放到前面会改坏 #1210 写死 1 行的断言。号码 91–99 已被别的
+  // 用例占用（93 是 role-home 的 Worker）。两处定位取不同的坐标，每一行
+  // 断言自己的链接——Check-in 与完工调换了也会变红。入口照票面：Operator
+  // 导航 → Dispute → 列表里按 Job 标题进证据页，不 goto。复用 #1295 结束
+  // 时 operatorPage 的登录会话（operator-1，finance）：发码 60 秒限频，
+  // 紧接着再登录会撞上。
+  test("Operator Dispute 证据页：从导航进入，Check-in 与完工各显示坐标和「Open in Maps」链接（#1523）", async () => {
+    const page = operatorPage!;
+    const disputeWorker = await repo.createUser({
+      phone: "+64210000090",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E dispute location job",
+    );
+    const checkInLocation: GeoFix = {
+      lat: -36.8485,
+      lng: 174.7633,
+      accuracyM: 10,
+      capturedAt: new Date(),
+    };
+    const completionLocation: GeoFix = {
+      lat: -36.8523,
+      lng: 174.7691,
+      accuracyM: 12,
+      capturedAt: new Date(),
+    };
+    const assignment = await grab(disputeWorker.id, job.id);
+    await checkIn(disputeWorker.id, assignment.id, checkInLocation);
+    await submitEvidence(
+      disputeWorker.id,
+      assignment.id,
+      undefined,
+      completionLocation,
+    );
+    await rejectOnce("requester-1", assignment.id);
+    // 重交时也要带定位：证据页显示的是重交后的完工定位。
+    await submitEvidence(
+      disputeWorker.id,
+      assignment.id,
+      undefined,
+      completionLocation,
+    );
+    await rejectOnce("requester-1", assignment.id);
+
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await expect(
+      nav.getByRole("link", { name: "Dispute", exact: true }),
+    ).toHaveCount(1);
+    await nav.getByRole("link", { name: "Dispute", exact: true }).click();
+    await expect(page).toHaveURL(/\/operator\/disputes$/);
+
+    const evidenceLink = page.getByRole("link", {
+      name: "E2E dispute location job",
+      exact: true,
+    });
+    await expect(evidenceLink).toHaveCount(1);
+    await expect(evidenceLink).toHaveAttribute(
+      "href",
+      `/operator/disputes/${assignment.id}`,
+    );
+    await evidenceLink.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/disputes/${assignment.id}$`),
+    );
+    await expect(
+      page.getByRole("heading", { level: 1, name: "E2E dispute location job" }),
+    ).toBeVisible();
+
+    // 定位区块先断言唯一，后面的「未提供定位」不出现才有意义（#1101）。
+    const locationCard = page
+      .getByRole("heading", { name: "Location", exact: true })
+      .locator("..");
+    await expect(locationCard).toHaveCount(1);
+    const checkInRow = locationCard
+      .locator("dt", { hasText: /^Check-in$/ })
+      .locator("..");
+    const completionRow = locationCard
+      .locator("dt", { hasText: /^Completion$/ })
+      .locator("..");
+    await expect(checkInRow).toHaveCount(1);
+    await expect(completionRow).toHaveCount(1);
+
+    // 坐标按 4 位小数显示；链接的期望值手写（6 位小数），不在 spec 里调
+    // mapPointUrl 算——改了链接格式，这里才会变红。
+    await expect(checkInRow.locator("dd p")).toHaveText("-36.8485, 174.7633");
+    await expect(completionRow.locator("dd p")).toHaveText(
+      "-36.8523, 174.7691",
+    );
+    const checkInLink = checkInRow.getByRole("link", { name: "Open in Maps" });
+    const completionLink = completionRow.getByRole("link", {
+      name: "Open in Maps",
+    });
+    await expect(checkInLink).toHaveCount(1);
+    await expect(completionLink).toHaveCount(1);
+    await expect(checkInLink).toHaveAttribute(
+      "href",
+      "https://www.google.com/maps/search/?api=1&query=-36.848500,174.763300",
+    );
+    await expect(completionLink).toHaveAttribute(
+      "href",
+      "https://www.google.com/maps/search/?api=1&query=-36.852300,174.769100",
+    );
+    for (const link of [checkInLink, completionLink]) {
+      await expect(link).toHaveAttribute("target", "_blank");
+      await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    }
+    await expect(
+      locationCard.getByText("Location not provided"),
+    ).toHaveCount(0);
+
+    // 票面验收 2：375 宽截图一张（写法同 #1056 的 390 宽截图：记下原视口
+    // → 改宽 → 截图 → finally 恢复）。先滚到定位区块，截图里才看得到它。
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 375, height: 812 });
+    try {
+      await locationCard.scrollIntoViewIfNeeded();
+      await page.screenshot({
+        path: "test-results/operator-1523-dispute-location-375.png",
+      });
+    } finally {
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
   });
 });

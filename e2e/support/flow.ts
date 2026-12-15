@@ -275,12 +275,14 @@ export async function grabAndCheckIn(
 /**
  * Worker 提交（或 Rework 后重交）Completion Evidence：
  * checkedIn / rejected → evidenceSubmitted。note 可换（#807：中文完工
- * 说明的单走这里，lang 标 zh-CN），不传用默认英文。
+ * 说明的单走这里，lang 标 zh-CN），不传用默认英文。location 给设备定位
+ * （#1523 的证据页定位用例），不传同「未提供定位」——别的用例靠这个默认。
  */
 export function submitEvidence(
   workerId: string,
   assignmentId: string,
   note: LocalizedText = en("All done, photos attached."),
+  location?: GeoFix,
 ): Promise<Assignment> {
   return marketplace().submitCompletionEvidence(workerId, assignmentId, {
     photos: [
@@ -288,6 +290,7 @@ export function submitEvidence(
       { data: PLACEHOLDER_PNG, capturedAt: new Date() },
     ],
     note,
+    ...(location !== undefined ? { location } : {}),
   });
 }
 
