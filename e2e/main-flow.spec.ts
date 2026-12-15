@@ -3966,6 +3966,146 @@ test.describe.serial("主链路", () => {
     await expectJobStatus(requester, deliveryJob.id, "Picked up");
   });
 
+  // 在地图中打开 1b/2（#1549，#1522 的验收标准 3 拆出）：Worker 从底栏
+  // Assignments 进「我的工单」，点进一张已 Grab、未 Acceptance 的送货类
+  // Assignment——取货地址、送达地址旁各有一个「Open in Maps」，href 是
+  // Google Maps 的通用搜索地址（query 是 URL 编码的完整地址），新标签页
+  // 打开、noopener noreferrer；切 zh-CN 后文字是「在地图中打开」。href
+  // 的期望值照夹具地址（support/flow.ts）手写编码，不在 spec 里调
+  // mapSearchUrl 自证。
+  // 不新建 Job / Assignment：worker-1 多 Grab 一张单会计入收入页的
+  //「锁定中」，改坏 #686 用例写死的金额，还要占后面用例要用的并发名额。
+  // 复用上面 #690 那张「E2E delivery pickup job」：它已取货（checkedIn）、
+  // 未 Acceptance，链接只跟详细地址走，两个都显示；#690 结束时本页停在
+  // /worker/assignments、语言是 en。
+  test("Worker 从底栏进送货类 Assignment：取货、送达地址旁各有一个 Google Maps 链接（#1549）", async () => {
+    const page = workerPage!;
+    const pickupAddress = "1 Smoke Test Lane, Mount Wellington, Auckland, 1060";
+    const dropoffAddress = "128 Ponsonby Road, Ponsonby, Auckland, 1011";
+    const pickupMapUrl =
+      "https://www.google.com/maps/search/?api=1&query=1%20Smoke%20Test%20Lane%2C%20Mount%20Wellington%2C%20Auckland%2C%201060";
+    const dropoffMapUrl =
+      "https://www.google.com/maps/search/?api=1&query=128%20Ponsonby%20Road%2C%20Ponsonby%2C%20Auckland%2C%201011";
+
+    // 入口：底栏 Assignments → 「我的工单」的列表卡（整卡是一个链接）→
+    // 详情。Assignment id 从落地的地址取：后面切语言要回到同一页。
+    await page.goto("/worker/jobs");
+    await page
+      .getByRole("navigation", { name: "Worker main navigation" })
+      .getByRole("link", { name: "Assignments", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/worker\/assignments$/);
+    const deliveryCard = page.getByRole("link", {
+      name: /E2E delivery pickup job/,
+    });
+    await expect(deliveryCard).toHaveCount(1);
+    await deliveryCard.click();
+    await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+    const assignmentPath = new URL(page.url()).pathname;
+    await expect(
+      page.getByRole("heading", { level: 1, name: /E2E delivery pickup job/ }),
+    ).toBeVisible();
+
+    // 两种语言各断言一遍：每行地址先按段首的标签定位到 <p> 并确认唯一，
+    // 再断言行内的链接唯一、href、target、rel；整页的地图链接恰好两个，
+    // 除这两个没有别的 Google Maps 链接。
+    const expectMapLinks = async (labels: {
+      pickup: RegExp;
+      dropoff: RegExp;
+      linkName: string;
+    }) => {
+      const pickupRow = page.locator("p", { hasText: labels.pickup });
+      const dropoffRow = page.locator("p", { hasText: labels.dropoff });
+      await expect(pickupRow).toHaveCount(1);
+      await expect(dropoffRow).toHaveCount(1);
+      await expect(pickupRow).toContainText(pickupAddress);
+      await expect(dropoffRow).toContainText(dropoffAddress);
+      const byName = { name: labels.linkName, exact: true } as const;
+      const pickupLink = pickupRow.getByRole("link", byName);
+      const dropoffLink = dropoffRow.getByRole("link", byName);
+      await expect(pickupLink).toHaveCount(1);
+      await expect(dropoffLink).toHaveCount(1);
+      await expect(pickupLink).toHaveAttribute("href", pickupMapUrl);
+      await expect(dropoffLink).toHaveAttribute("href", dropoffMapUrl);
+      for (const link of [pickupLink, dropoffLink]) {
+        await expect(link).toHaveAttribute("target", "_blank");
+        await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+      }
+      await expect(page.getByRole("link", byName)).toHaveCount(2);
+    };
+
+    await expectMapLinks({
+      pickup: /^Address/,
+      dropoff: /^Drop-off address/,
+      linkName: "Open in Maps",
+    });
+    await expect(
+      page.locator('a[href^="https://www.google.com/maps/"]'),
+    ).toHaveCount(2);
+
+    // 切 zh-CN：两个链接的文字都是「在地图中打开」，还在各自的地址行
+    // 里，href 不变，页面上不再有英文的链接。finally 切回英文——断言
+    // 失败也不把语言偏好漏给后面的用例。
+    const openInMaps = { name: "Open in Maps", exact: true } as const;
+    const mapLinks = page.getByRole("link", openInMaps);
+    try {
+      await switchLang(page, "zh-CN", assignmentPath);
+      await expectMapLinks({
+        pickup: /^地址/,
+        dropoff: /^送达地址/,
+        linkName: "在地图中打开",
+      });
+      await expect(mapLinks).toHaveCount(0);
+    } finally {
+      await switchLang(page, "en", assignmentPath);
+    }
+    await expect(mapLinks).toHaveCount(2);
+
+    // 375 宽（票面要求的截图）：两个链接可见、内容区不横向滚动。
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 375, height: 812 });
+    try {
+      await expect(mapLinks.nth(0)).toBeVisible();
+      await expect(mapLinks.nth(1)).toBeVisible();
+      // 溢出在外壳内容区内部滚，document 上查不出来：内容区是链接最近的
+      // overflow 滚动容器，从链接 closest 往上找带 data-scroll-reset 的
+      // 元素——页面有两个（root 的内容包裹层也带），不能用
+      // document.querySelector 取第一个。先确认量到的元素有宽度——宽度
+      // 为 0 时 scrollWidth − clientWidth 恒为 0，溢出断言会空过。
+      const contentWidths = () =>
+        mapLinks.first().evaluate((element) => {
+          const content = element.closest("[data-scroll-reset]");
+          if (content === null) {
+            throw new Error("链接不在任何 [data-scroll-reset] 里");
+          }
+          return {
+            client: content.clientWidth,
+            overflow: content.scrollWidth - content.clientWidth,
+          };
+        });
+      await expect
+        .poll(async () => (await contentWidths()).client)
+        .toBeGreaterThan(0);
+      await expect
+        .poll(async () => (await contentWidths()).overflow)
+        .toBeLessThanOrEqual(0);
+      // 已取货的单底部有固定操作栏，toBeVisible 不管遮挡：把送达地址
+      // 那个链接滚到内容区中间再截图，两个链接都在操作栏上方。
+      await mapLinks.nth(1).evaluate((element) =>
+        element.scrollIntoView({ block: "center" }),
+      );
+      await expect(mapLinks.nth(0)).toBeInViewport();
+      await expect(mapLinks.nth(1)).toBeInViewport();
+      await page.screenshot({
+        path: "test-results/worker-1522-assignment-maps-375.png",
+      });
+    } finally {
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
+  });
+
   // 400 后重交不带旧定位（#320 验收 2，review 意见 1）：同一个完工表单
   // 第一次采集成功、因说明只有空白被打回 400；第二次采集失败时，隐藏的
   // location.* 必须是空串，不能沿用上一次的坐标。新开一个同 context 的
