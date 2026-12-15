@@ -16,7 +16,10 @@ import {
 import { withInstantPayment } from "../../app/core/fakes/instant-payment";
 import { createMarketplace } from "../../app/core/marketplace";
 import { createDisputes } from "../../app/core/dispute";
-import type { PhotoStore } from "../../app/core/ports";
+import { jobExpiryRule } from "../../app/core/job-expiry";
+import { refundDispatchRule } from "../../app/core/refund-dispatch";
+import type { PaymentGateway, PhotoStore } from "../../app/core/ports";
+import { createStripeGateway } from "../../app/payments/stripe-gateway.server";
 import { createS3Client, S3PhotoStore } from "../../app/photos/s3-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
 import { PostgresDisputeStore } from "../../app/db/postgres-dispute-store";
@@ -80,6 +83,50 @@ export function marketplace() {
       sms: new FakeSmsSender(),
     }),
   );
+}
+
+// 指向外部服务桩的 Stripe 网关（#1573）：advanceRefunds() 每次调用都取
+// 同一个——各建一个的话每个都会留一条到桩的 keep-alive 连接到进程结束
+//（同上面的 photoClient）。
+let stubStripeGateway: PaymentGateway | undefined;
+
+function refundGateway(): PaymentGateway {
+  const stubUrl = process.env.EXTERNAL_API_STUB_URL;
+  if (!stubUrl) {
+    throw new Error(
+      "e2e 缺少 EXTERNAL_API_STUB_URL：应由 npm run e2e（e2e/run.ts）注入，退款网关要指向进程内 Stripe 桩",
+    );
+  }
+  stubStripeGateway ??= createStripeGateway("sk_test_e2e", {
+    apiBase: new URL(stubUrl),
+  });
+  return stubStripeGateway;
+}
+
+/**
+ * 推进一步并派发退款（#1573，#1501 拆 1/3）：Web 服务进程收款开关关着
+ *（e2e/run.ts），也不会自己推进（推进在调度进程里），所以取消、过期后的
+ * 退款分录要靠测试进程调这里才会发到 Stripe——网关是真实的
+ * createStripeGateway，地址指向 run.ts 起的外部服务桩（退款路由见
+ * scripts/external-api-stub.ts 的 routeStripeRefunds）。注入的到期规则照
+ * 生产组装（app/core/marketplace.server.ts）里的过期与退款派发两条。
+ *
+ * 扫的是整个 e2e 库：前面用例留下的退款分录也会在这一轮派发。时钟只用
+ * 真实墙钟（system_state 是共享的：注入未来时间会让之后的推进抛 clock
+ * moved backwards），同一毫秒内的第二次调用直接返回、不执行规则——要测
+ * 「再推进一次」先等时钟前进。
+ */
+export async function advanceRefunds(): Promise<void> {
+  const payments = refundGateway();
+  await createMarketplace({
+    clock: { now: () => new Date() },
+    repo,
+    payments,
+    notifier: new FakeNotifier(),
+    photos: e2ePhotoStore(),
+    sms: new FakeSmsSender(),
+    dueRules: [jobExpiryRule({ repo }), refundDispatchRule({ repo, payments })],
+  }).advanceToNow();
 }
 
 /**

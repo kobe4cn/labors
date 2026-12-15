@@ -8846,4 +8846,155 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Page not found" }),
     ).toBeVisible();
   });
+
+  // #1570（#1486 拆 3/3，照 #1486 的 Scenario 从列表走到接受，票面
+  // Browser check 的沉淀）：Requester 发起 Claim 后，worker-1 从导航进
+  //「我的工单」，这一行带「质保待处理」徽章（对照行没有）；点进详情是
+  // #1569 的返修区块，点「Accept repair」后变「Repair in progress」、
+  // 按钮消失；回到列表徽章消失。徽章只按卡片断言，不断言「整页只有这
+  // 一个」：整套跑时前面用例（#1542、#1569）会在 worker-1 别的单上留
+  // Claim，全页的徽章数取决于跑到这儿时它们的状态。另造两张已验收的
+  // 单，不复用主链路那张（2b 用例跑完它留着一张 accepted 的 Claim，同一
+  // Assignment 至多一张未结束的 Claim，发不了新的）；排在 describe 最后，
+  // 多出的 Payout 不影响前面收入 / Payout 页的断言。
+  test("worker-1 从导航进「我的工单」看到质保待处理徽章，点进详情接受返修，回到列表徽章消失（#1570）", async () => {
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E warranty list badge job",
+    );
+    // 整套跑到这里 worker-1 名下进行中的单已超过 newcomer 并发上限
+    //（run.ts 放宽后的 10），worker-2 又已被 #898 暂停抢单：只在造这两张
+    // 单期间把 newcomer 上限临时调高，造完立即按快照恢复（finally），
+    // 不影响别的用例。
+    const tierRulesBefore = await repo.listTierRules();
+    await repo.saveTierRules(
+      tierRulesBefore.map((rule) =>
+        rule.tier === "newcomer"
+          ? { ...rule, maxConcurrentAssignments: 100 }
+          : rule,
+      ),
+    );
+    let assignment: Awaited<ReturnType<typeof grabAndCheckIn>>;
+    let controlAssignment: Awaited<ReturnType<typeof grabAndCheckIn>>;
+    try {
+      assignment = await grabAndCheckIn("worker-1", job.id);
+      await submitEvidence("worker-1", assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      // 对照：同样已验收、但没有 Claim 的单，列表里不该出徽章。
+      const controlJob = await publishE2eJob(
+        "requester-1",
+        "E2E warranty list control job",
+      );
+      controlAssignment = await grabAndCheckIn("worker-1", controlJob.id);
+      await submitEvidence("worker-1", controlAssignment.id);
+      await acceptAssignment("requester-1", controlAssignment.id);
+    } finally {
+      await repo.saveTierRules(tierRulesBefore);
+    }
+
+    // Requester 在 Job 详情的质保区块发起 Claim（写法同 #1569 的用例）。
+    const requester = requesterPage!;
+    const requesterUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(requesterUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, requesterUrl);
+    }
+    const description = requester.getByLabel("What needs fixing");
+    await expect(description).toBeVisible();
+    await description.fill("The cabinet door will not close");
+    await requester
+      .getByRole("button", { name: "Request a Warranty Claim" })
+      .click();
+    await expect(
+      requester.getByText("Waiting for Worker response", { exact: true }),
+    ).toBeVisible();
+
+    // Worker 从导航点「Assignments」进列表（不直接敲地址）。复用前面
+    // 用例登好的 worker-1 会话（发码 60 秒限频）；单跑（-g 过滤）时前面
+    // 用例被跳过，落在 /login 才补登录。
+    const page = workerPage!;
+    await page.goto("/worker/me");
+    if (page.url().includes("/login")) {
+      await login(page, WORKER_PHONE, "/worker/me");
+      await page.goto("/worker/me");
+    }
+    const myAssignments = page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Assignments", exact: true });
+    await myAssignments.click();
+    await expect(page).toHaveURL(/\/worker\/assignments$/);
+
+    // 1. 这一行的卡片恰好一张，带「质保待处理」徽章（卡内也恰好一个）；
+    //    对照行的卡片恰好一张、没有徽章。
+    const card = page.locator(
+      `a[href="/worker/assignments/${assignment.id}"]`,
+    );
+    await expect(card).toHaveCount(1);
+    const badge = card.getByTestId("warranty-pending-badge");
+    await expect(badge).toHaveText("Warranty Claim pending");
+    const controlCard = page.locator(
+      `a[href="/worker/assignments/${controlAssignment.id}"]`,
+    );
+    await expect(controlCard).toHaveCount(1);
+    await expect(
+      controlCard.getByTestId("warranty-pending-badge"),
+    ).toHaveCount(0);
+
+    // zh-CN：同一行的徽章是「返修申请待处理」，英文文案不出现（看完切回
+    // en，不把语言偏好漏给后面的用例）。
+    const listUrl = "/worker/assignments";
+    await switchLang(page, "zh-CN", listUrl);
+    await expect(card).toHaveCount(1);
+    await expect(badge).toHaveText("返修申请待处理");
+    await expect(page.getByText("Warranty Claim pending")).toHaveCount(0);
+    await switchLang(page, "en", listUrl);
+    await expect(card).toHaveCount(1);
+    await expect(badge).toHaveText("Warranty Claim pending");
+
+    // 2. 点进这一行：详情页的返修区块（三级标题「Warranty Claim」恰好
+    //    一个）显示说明、状态「Waiting for your response」和「Accept
+    //    repair」「Refuse」两个按钮，各恰好一个。
+    await card.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/worker/assignments/${assignment.id}$`),
+    );
+    const blockTitle = page.getByRole("heading", {
+      level: 3,
+      name: "Warranty Claim",
+      exact: true,
+    });
+    await expect(blockTitle).toHaveCount(1);
+    const warrantyCard = blockTitle.locator("..");
+    const claim = warrantyCard.getByRole("listitem");
+    await expect(claim).toHaveCount(1);
+    await expect(
+      claim.getByText("The cabinet door will not close"),
+    ).toBeVisible();
+    await expect(
+      claim.getByText("Waiting for your response", { exact: true }),
+    ).toBeVisible();
+    const accept = page.getByRole("button", { name: "Accept repair" });
+    const refuse = page.getByRole("button", { name: "Refuse", exact: true });
+    await expect(accept).toHaveCount(1);
+    await expect(refuse).toHaveCount(1);
+
+    // 3. 点「Accept repair」：状态变「Repair in progress」，两个按钮都消失。
+    await accept.click();
+    await expect(
+      claim.getByText("Repair in progress", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      claim.getByText("Waiting for your response", { exact: true }),
+    ).toHaveCount(0);
+    await expect(accept).toHaveCount(0);
+    await expect(refuse).toHaveCount(0);
+
+    // 4. 从导航回到列表：这一行仍在（恰好一张，状态还是 Accepted），
+    //    徽章不在了。
+    await myAssignments.click();
+    await expect(page).toHaveURL(/\/worker\/assignments$/);
+    await expect(card).toHaveCount(1);
+    await expect(card.getByText("Accepted", { exact: true })).toBeVisible();
+    await expect(card.getByTestId("warranty-pending-badge")).toHaveCount(0);
+  });
 });
