@@ -2724,6 +2724,42 @@ describe("/requester/jobs/:jobId loader：打回记录（#1614）", () => {
     ]);
     expect(translator.maxInFlight).toBe(1);
   });
+
+  it("两条打回原因都要翻译：翻译仍逐条串行（同一时刻最多一条在跑，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // seedSecondRound 的第一次打回是 en，这里补第二次（disputed）也是 en：
+    // 两条原因都要调翻译，并发改坏（Promise.all）只有这个场景才测得出
+    // ——现有「阅读者语言与原文不同」用例的第二条与阅读者同语言、不调
+    // 翻译，maxInFlight 恒为 1。
+    const { job, assignment } = await seedSecondRound(marketplace);
+    await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Still dirty.", lang: "en" },
+      photos: [new Uint8Array([8, 8])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { rejections: RejectionView[] };
+
+    expect(result.rejections).toHaveLength(2);
+    expect(result.rejections.map((entry) => entry.translatedReason)).toEqual([
+      "[zh-CN] Not clean.",
+      "[zh-CN] Still dirty.",
+    ]);
+    // 串行：标题 → 描述 → 两条打回原因（按先后）。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "Mow the lawn", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+      { text: "Still dirty.", toLang: "zh-CN" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
+  });
 });
 
 describe("/requester/jobs/:jobId action：打回第二轮与页面过期（#990）", () => {
