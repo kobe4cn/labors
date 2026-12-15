@@ -1,15 +1,34 @@
 // 公共首页（#572）：React Router 模板的 Welcome（app/welcome/，已删）换成
-// 简单首页——标题、一句介绍、去登录的链接。没有自己的 loader，语言取根
-// 路由的（用户偏好 / lang cookie，#76），文案全部走字典（MASTER.md 第 5 节）。
-import { useRouteLoaderData } from "react-router";
+// 简单首页——标题、一句介绍、去登录的链接。语言取根路由的（用户偏好 /
+// lang cookie，#76），文案全部走字典（MASTER.md 第 5 节）。
+// 已登录访问 / 按角色进角色首页（#1480 拆 1、#1524）；loader 只做这一件
+// 事，不带页面数据。
+import { redirect, useRouteLoaderData } from "react-router";
 import type { Route } from "./+types/home";
 import type { loader as rootLoader } from "~/root";
 
+import { roleHomePath } from "../auth/role-home";
+import { getCurrentUser } from "../auth/session.server";
 import { resolveLang, t } from "../i18n";
 import { Button } from "../ui/button";
 
-// home 没有 loader，meta 的语言从 matches 里找根路由；根路由出错时没有
-// 数据（loaderData 为 undefined），resolveLang 回落英文。
+// 已登录访问 /：302 到角色首页（Requester → /requester/jobs，Worker →
+// /worker/jobs，Operator → /operator/jobs），结束「已登录点登录又回 /」的
+// 循环。未登录留在介绍页；角色值是未知脏值（users.role 没有 CHECK）时
+// roleHomePath 回 /，同样留在介绍页，不和 /login 成重定向死循环。
+export async function loader({ request }: Route.LoaderArgs) {
+  const user = await getCurrentUser(request);
+  if (user) {
+    const home = roleHomePath(user.role);
+    if (home !== "/") {
+      throw redirect(home);
+    }
+  }
+  return null;
+}
+
+// loader 不返回语言，meta 仍从 matches 里找根路由；根路由出错时没有数据
+// （loaderData 为 undefined），resolveLang 回落英文。
 export function meta({ matches }: Route.MetaArgs) {
   const root = matches.find((match) => match?.id === "root");
   const lang = resolveLang(root?.loaderData?.lang);
