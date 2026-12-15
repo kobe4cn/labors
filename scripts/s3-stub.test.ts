@@ -6,6 +6,7 @@
 // S3PhotoStore：照片存储只剩 S3 一条路（#1357 删掉了 DiskPhotoStore），
 // 真实适配器与 InMemoryPhotoStore（app/core/fakes.test.ts）行为一致由这里守。
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { connect } from "node:net";
 import {
   type NetworkInterfaceInfo,
@@ -227,4 +228,74 @@ describe("S3 桩：监听地址、配置与关闭", () => {
 
     await expect(fetch(url)).rejects.toThrow();
   });
+});
+
+describe("S3 桩命令行（沙箱浏览器验收用，#1357）", () => {
+  /** 先让系统挑一个空闲端口再关掉，给命令行用。 */
+  async function freePort(): Promise<number> {
+    const probe = await startS3Stub();
+    const port = Number(new URL(probe.endpoint).port);
+    await probe.close();
+    return port;
+  }
+
+  function runCli(args: string[]) {
+    const child = spawn("npx", ["tsx", "scripts/s3-stub-cli.ts", ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += String(chunk)));
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    const exited = new Promise<number | null>((resolve) =>
+      child.once("exit", (code) => resolve(code)),
+    );
+    return { child, exited, out: () => stdout, err: () => stderr };
+  }
+
+  it("监听指定端口、打出 4 个 S3_*，真实的 S3PhotoStore 能往返；SIGTERM 后退出码 0", async () => {
+    const port = await freePort();
+    const cli = runCli([String(port)]);
+    try {
+      await vi.waitFor(() => expect(cli.out()).toContain("S3 桩已就绪"), {
+        timeout: 20_000,
+        interval: 100,
+      });
+      const env = Object.fromEntries(
+        cli
+          .out()
+          .split("\n")
+          .filter((line) => line.startsWith("S3_"))
+          .map((line) => line.split("=", 2) as [string, string]),
+      );
+      expect(Object.keys(env)).toEqual([
+        "S3_ENDPOINT",
+        "S3_BUCKET",
+        "S3_ACCESS_KEY_ID",
+        "S3_SECRET_ACCESS_KEY",
+      ]);
+      expect(env.S3_ENDPOINT).toBe(`http://127.0.0.1:${port}`);
+
+      const cliStore = new S3PhotoStore({
+        client: createS3Client({
+          endpoint: env.S3_ENDPOINT,
+          accessKeyId: env.S3_ACCESS_KEY_ID,
+          secretAccessKey: env.S3_SECRET_ACCESS_KEY,
+        }),
+        bucket: env.S3_BUCKET,
+      });
+      const ref = await cliStore.put(BYTES, "image/jpeg");
+      expect((await cliStore.get(ref))?.data).toEqual(BYTES);
+    } finally {
+      cli.child.kill("SIGTERM");
+    }
+    expect(await cli.exited).toBe(0);
+  }, 30_000);
+
+  it("端口不合法时退出码 1，stderr 是固定文案", async () => {
+    const cli = runCli(["abc"]);
+    expect(await cli.exited).toBe(1);
+    expect(cli.err()).toContain("端口要是 1–65535 的整数");
+    expect(cli.out()).toBe("");
+  }, 30_000);
 });
