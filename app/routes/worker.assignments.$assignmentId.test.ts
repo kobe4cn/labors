@@ -8719,6 +8719,8 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
       elementCount(warrantyBlock(html, "返修"), "span", "已拒绝返修"),
     ).toBe(1);
     expectNoResponseControls(html, "返修");
+    // 已结束的 Claim 也没有提交返修的入口（#1582）：区块里没有任何表单。
+    expectNoSubmitControl(html, "返修");
   });
 
   it("没有 Claim（未进质保期或还没人发起）：不渲染返修区块", async () => {
