@@ -64,7 +64,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 界面规范以 `design-system/labors/MASTER.md` 为准，做某个角色的页面还要读 `design-system/labors/pages/<worker|requester|operator>.md`（冲突时以 pages 为准）。视觉效果以 `design-system/labors/preview.html` 为准（用户已确认的静态稿，浏览器打开，`#worker` / `#requester` / `#operator` 切换角色，加 `-en` 看英文），做页面时对照它的布局、间距和组件样子。页面放进对应角色的应用外壳，只用 `app/ui/` 的基础组件和 `app/app.css` 的语义 token，不写裸 hex、不用 Tailwind 原色类（`bg-blue-600` 等），不在页面里另起一套按钮、卡片样式。改了页面的票按 MASTER.md 第 10 节的交付检查截图（中英文各一张，Worker / Requester 另加手机 390）。
 - 界面多语言：首期支持英文、简体中文两种，**默认英文**。界面文案不要写死在组件里，集中放在按语言分开的字典里；领域术语按 `app/i18n/terms.ts` 的译名表翻译（如 Grab →「抢单」，由 `app/i18n/terms.test.ts` 检查），GLOSSARY 的英文术语只用于代码和文档。用户内容（Job 描述、聊天、完工说明、Variation 说明）保存原文和原文语言，界面上始终可以查看原文。#5 起先搭字典结构并提供英文和简体中文。
 - 数据库：PostgreSQL，ORM 用 Drizzle（见 ADR 0005）。业务代码只依赖 Repository 接口，Drizzle 只出现在 PostgreSQL 适配器和迁移里。
-- 本地开发用到的中间件（PostgreSQL、以后的缓存、对象存储等）都用 Apple container（`container` CLI）运行，不用 Docker，也不写 docker-compose。连接信息从环境变量读（如 `DATABASE_URL`），不要写死地址和账号。
+- 本地开发用到的中间件（PostgreSQL、以后的缓存、对象存储等）都用 Apple container（`container` CLI）运行，不用 Docker，也不写 docker-compose。本机已有共用的中间件容器（`postgres-server`、`seaweedfs` 等）：开发、验收和临时实验一律复用它们，只在里面新建库或 bucket，不要另起新容器。连接信息从环境变量读（如 `DATABASE_URL`），不要写死地址和账号。
 - 本地开发把 `S3_*` 指向宿主机 Apple container 里的 S3 兼容服务（`S3_ENDPOINT=http://localhost:<端口>`，客户端固定 path-style，bucket 要先在服务里建好）；不配 `S3_*` 时走磁盘适配器（`PHOTO_DIR`，默认 `.data/photos`），沙箱和门槛里都不配。
 - 沙箱网络是 internal，连不到宿主机上的 Apple container。门槛里需要 PostgreSQL 的测试连 sandpipe `isolation.services` 提供的库（Podman 里的共享容器，每张票独立的库，连接串在 `DATABASE_URL`）；其他外部服务（对象存储、短信、支付）在门槛里用 fake 或本地磁盘，不能依赖宿主机上的中间件。业务规则测试照旧用内存 fake。
 
