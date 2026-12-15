@@ -720,6 +720,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     expect(shortfallRecord).toHaveBeenCalledTimes(2);
     expect(error).toHaveBeenCalledTimes(2);
   });
+
   it("同一 PaymentIntent 前一条退款记录写失败：本轮跳过后面的分录；下一轮重放的金额和幂等键不变，后面的分录按剩余余额封顶", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
