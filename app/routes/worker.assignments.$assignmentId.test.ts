@@ -7734,6 +7734,44 @@ describe("返修区块 loader：下发本单的 Warranty Claim（#1569）", () =
     ]);
   });
 
+  // 串行 await 的锁定（#806）：上面的 toContainEqual 分不出「先把几条说明
+  // 的翻译都发出去、再一起 await」。两张说明都要翻译时，替身记下的同时在跑
+  // 的请求数最大值恒为 1（写法同 Dispute 说明的串行用例）。
+  it("两张 Claim 的说明都要翻译：按写入顺序逐条翻，同时在跑的翻译请求最多 1 个（串行 await，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace, warrantyClaims } =
+      await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim: first } = await seedOpenClaim(marketplace, {
+      text: "层板松了。",
+      lang: "zh-CN",
+    });
+    await warrantyClaims.refuse("worker-1", first.id);
+    await warrantyClaims.raise("requester-1", assignment.id, {
+      text: "层板又松了。",
+      lang: "zh-CN",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { warrantyClaims: Array<{ translated?: string }> };
+
+    // 先确认两条说明都真的去翻了（计数才有意义），再断言没有并发。
+    expect(result.warrantyClaims.map((c) => c.translated)).toEqual([
+      "[en] 层板松了。",
+      "[en] 层板又松了。",
+    ]);
+    expect(
+      translator.calls.filter((call) => call.text.startsWith("层板")),
+    ).toEqual([
+      { text: "层板松了。", toLang: "en" },
+      { text: "层板又松了。", toLang: "en" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
+  });
+
   it("已验收但没有 Claim：空列表", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
