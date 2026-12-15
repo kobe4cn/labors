@@ -23,6 +23,21 @@ const zhCN: Record<keyof typeof enOperatorPayoutBatch, string> = {
   "operator.payoutBatch.empty.title": "这个批次没有明细。",
   "operator.payoutBatch.empty.description":
     "开始记录明细之前建的批次没有可下载的付款文件。",
+  "operator.payoutBatch.column.record": "转账登记",
+  "operator.payoutBatch.record.operator": "操作人",
+  "operator.payoutBatch.record.at": "登记时间",
+  "operator.payoutBatch.record.reference": "银行流水号",
+  "operator.payoutBatch.record.referenceInput": "银行流水号（选填）",
+  "operator.payoutBatch.record.reason": "失败原因",
+  "operator.payoutBatch.record.paid": "已转账",
+  "operator.payoutBatch.record.failed": "转账失败",
+  "operator.payoutBatch.record.saving": "登记中",
+  "operator.payoutBatch.error.reasonRequired":
+    "登记「转账失败」必须填写原因。",
+  "operator.payoutBatch.error.invalidInput":
+    "填写的内容不合法，请检查银行流水号和失败原因后重试。",
+  "operator.payoutBatch.error.alreadyRecorded":
+    "这一行已经登记过转账结果，请看该行的最新状态后再操作。",
 };
 
 export default zhCN;

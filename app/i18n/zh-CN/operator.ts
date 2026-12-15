@@ -203,7 +203,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.lineStatus.header": "状态",
   "operator.payouts.lineStatus.pending": "待转账",
   "operator.payouts.lineStatus.paid": "已转账",
-  "operator.payouts.lineStatus.failed": "失败",
+  "operator.payouts.lineStatus.failed": "转账失败",
   // 发放 Additional Bonus 表单（#1020 拆 3/3，#1223）：财务 Operator 用
   // 平台自有资金单笔手动发放（ADR 0006），不属于任何工单价格（ADR 0004
   // 边界 2）。Worker id 用文本框输入（#161 decided，没有工人列表接口）；
