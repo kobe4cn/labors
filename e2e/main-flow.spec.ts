@@ -9093,4 +9093,179 @@ test.describe.serial("主链路", () => {
     await expect(card.getByText("Accepted", { exact: true })).toBeVisible();
     await expect(card.getByTestId("warranty-pending-badge")).toHaveCount(0);
   });
+
+  // #1586（#1546 拆出的场景 e2e，票面 Browser check 的沉淀）：财务 Operator
+  // 从侧栏「Warranty claims」进队列，打开一张 refused 的 Claim，在详情页
+  // 另派 worker-2、返修费 NZ$50，再经弹窗确认取消。造数据照 #1544 用例
+  //（另建 Worker 与新单、Claim 直插表，closed_at 留空），手机号、Job 标题、
+  // Claim id 都换一套，不和它撞；取消后 Claim 回 Refused 由核心按 closedAt
+  // 推导，用例不直接改库。被另派的只能是 worker-2：详情页按 common.user.*
+  // 显示名字，只有它有展示名「Worker 2」且不是原 Worker（另派不看抢单暂停
+  // 状态，#898 暂停过它也不碍事）。另派和取消都不写账本（返修费要等
+  // Requester 确认返修才付，本用例走不到），排在 describe 最后不影响前面
+  // Payout、收入页的金额断言。
+  test("财务另派返修并取消另派：从侧栏进队列，另派 worker-2、NZ$50，再取消回到 Refused（#1546）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000162",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty reassign job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    const claimId = "e2e-wc-refused-2";
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ($1, $2, $3, 'requester-1', $4,
+          '{"text":"Drawer jams halfway","lang":"en"}'::jsonb, 'refused', now())`,
+      [claimId, assignment.id, job.id, claimWorker.id],
+    );
+
+    // 复用 #1295 用例登好的 operatorPage（operator-1，finance；再登录会撞
+    // 发码 60 秒限频）；单跑（-g 过滤）时前面用例被跳过，落在 /login 才补
+    // 登录。另派和取消只归财务（ADR 0006）：已登录但页头不是 Finance 档位
+    //（被同批单跑的别的用例登成 operator-2）时同样补登 operator-1。
+    const page = operatorPage!;
+    await page.goto("/operator/categories");
+    const financeTag = page.getByText("Finance", { exact: true });
+    if (page.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(page, "+64210000004", "/operator/categories");
+      await page.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+
+    // 1. 从侧栏点「Warranty claims」进队列（不直接敲地址）：按 Job 标题
+    //    找到唯一一行，状态 Refused；点标题进详情，地址以本 Claim 结尾，
+    //    页面标题「Warranty claim」恰好一个。
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    const warrantyLink = nav.getByRole("link", {
+      name: "Warranty claims",
+      exact: true,
+    });
+    await expect(warrantyLink).toHaveCount(1);
+    await warrantyLink.click();
+    await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+
+    const row = page.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    const cells = row.locator("td");
+    await expect(cells).toHaveCount(5);
+    await expect(cells.nth(3)).toHaveText(/^Refused$/);
+    const titleLink = cells.nth(0).getByRole("link", {
+      name: jobTitle,
+      exact: true,
+    });
+    await expect(titleLink).toHaveAttribute(
+      "href",
+      `/operator/warranty-claims/${claimId}`,
+    );
+    await titleLink.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/warranty-claims/${claimId}$`),
+    );
+    const pageTitle = page.getByRole("heading", {
+      name: "Warranty claim",
+      exact: true,
+    });
+    await expect(pageTitle).toHaveCount(1);
+
+    // 详情页的卡片取 h2 的父元素（写法同 #1570 用例的返修区块）；卡内明细
+    // 取直接挂在卡片下的 <dl>：取消弹窗（关着的 <dialog> 不进可访问性树，
+    // 但 DOM 在返修单卡里）里还有一个 <dl>，带同名的「Worker」「Repair
+    // fee」行，整卡找 dt 会匹配到两个。状态文案用整串比对（「Assigned」是
+    //「Reassigned」的子串，子串比对分不出另派前后）。
+    const cardOf = (title: string) =>
+      page.getByRole("heading", { name: title, exact: true }).locator("..");
+    const rowsOf = (card: Locator) => card.locator("xpath=./dl");
+    const cell = (rows: Locator, label: string) =>
+      rows
+        .locator("dt", { hasText: new RegExp(`^${label}$`) })
+        .locator("..")
+        .locator("dd");
+    const claimRows = rowsOf(cardOf("Claim"));
+    const repairCard = cardOf("Reassigned repair");
+    const repairRows = rowsOf(repairCard);
+    const assignFormTitle = cardOf("Reassign repair");
+
+    // 2. 另派前：Claim 卡状态 Refused，还没有返修单卡（同一个定位器在另派后
+    //    断言恰好一个），财务专属的另派表单在。
+    await expect(claimRows).toHaveCount(1);
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(repairCard).toHaveCount(0);
+    await expect(assignFormTitle).toHaveCount(1);
+
+    // 3. 另派：Worker id 填 worker-2、Repair fee 填 50，点「Reassign」。提交后
+    //    回到同一地址；Claim 卡状态 Reassigned，返修单卡出现，状态 Assigned、
+    //    Worker「Worker 2」、返修费「NZ$50.00」；另派表单消失。
+    const reassign = page.getByRole("button", {
+      name: "Reassign",
+      exact: true,
+    });
+    await expect(reassign).toHaveCount(1);
+    await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
+    await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
+    await reassign.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/warranty-claims/${claimId}$`),
+    );
+    await expect(repairCard).toHaveCount(1);
+    await expect(repairRows).toHaveCount(1);
+    await expect(cell(claimRows, "Status")).toHaveText(/^Reassigned$/);
+    await expect(cell(repairRows, "Status")).toHaveText(/^Assigned$/);
+    await expect(cell(repairRows, "Worker")).toHaveText(/^Worker 2$/);
+    await expect(cell(repairRows, "Repair fee")).toHaveText(/^NZ\$50\.00$/);
+    await expect(assignFormTitle).toHaveCount(0);
+
+    // 4. 取消：入口按钮「Cancel reassignment」恰好一个（弹窗关着时不在
+    //    可访问性树里，同名的确认按钮不算）→ 点它，弹窗可见，写明工单、
+    //    Worker 与返修费；弹窗里确认、取消（Cancel）按钮各恰好一个，确认
+    //    按钮限定在弹窗里找。
+    const cancelEntry = page.getByRole("button", {
+      name: "Cancel reassignment",
+      exact: true,
+    });
+    await expect(cancelEntry).toHaveCount(1);
+    await cancelEntry.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toHaveCount(1);
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByRole("heading", {
+        name: "Cancel reassignment",
+        exact: true,
+      }),
+    ).toHaveCount(1);
+    const dialogRows = dialog.locator("dl");
+    await expect(dialogRows).toHaveCount(1);
+    await expect(cell(dialogRows, "Job")).toHaveText(jobTitle);
+    await expect(cell(dialogRows, "Worker")).toHaveText(/^Worker 2$/);
+    await expect(cell(dialogRows, "Repair fee")).toHaveText(/^NZ\$50\.00$/);
+    const confirmCancel = dialog.getByRole("button", {
+      name: "Cancel reassignment",
+      exact: true,
+    });
+    await expect(confirmCancel).toHaveCount(1);
+    await expect(
+      dialog.getByRole("button", { name: "Cancel", exact: true }),
+    ).toHaveCount(1);
+
+    // 5. 在弹窗里确认：Claim 卡状态回到 Refused，返修单卡状态 Cancelled
+    //    （Worker 与返修费不变）；先断言详情页标题唯一，再断言取消入口为 0。
+    await confirmCancel.click();
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(cell(repairRows, "Status")).toHaveText(/^Cancelled$/);
+    await expect(cell(repairRows, "Worker")).toHaveText(/^Worker 2$/);
+    await expect(cell(repairRows, "Repair fee")).toHaveText(/^NZ\$50\.00$/);
+    await expect(pageTitle).toHaveCount(1);
+    await expect(
+      page.getByRole("button", {
+        name: "Cancel reassignment",
+        exact: true,
+      }),
+    ).toHaveCount(0);
+  });
 });
