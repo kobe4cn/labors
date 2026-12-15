@@ -46,8 +46,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   removeOrganizationPaymentMethod: "#1320",
   // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
-  // 打款登记（#1440）：逐行登记已由 #1441 接上；整批登记入口由 #1442 接上。
-  recordPayoutBatchResult: "#1442",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:
