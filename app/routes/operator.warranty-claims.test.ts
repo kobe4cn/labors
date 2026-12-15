@@ -618,6 +618,10 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       description: DESCRIPTION,
       descriptionLangLabel: "English",
       repair: null,
+      // #1546：普通运营没有表单入口；Claim 是 refused，财务能另派。
+      isFinance: false,
+      canAssign: true,
+      canCancel: false,
     });
   });
 
@@ -647,12 +651,17 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       raisedAt: "8 Dec 2026, 9:00 pm",
       description: DESCRIPTION,
       descriptionLangLabel: "English",
+      // #1546：返修单带 id（取消表单带回），财务能取消这张 assigned 的返修单。
       repair: {
+        id: (await claimStore().getRepairByClaim(claim.id))!.id,
         workerName: "Worker 2",
         fee: "NZ$80.00",
         statusLabel: "Assigned",
         assignedAt: "9 Dec 2026, 9:00 pm",
       },
+      isFinance: true,
+      canAssign: false,
+      canCancel: true,
     });
   });
 
@@ -724,11 +733,15 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       description: "修完以后水龙头又漏了。",
       descriptionLangLabel: "简体中文",
       repair: {
+        id: (await claimStore().getRepairByClaim(claim.id))!.id,
         workerName: "工人 2",
         fee: "NZ$80.00",
         statusLabel: "已指派",
         assignedAt: "2026年12月9日 21:00",
       },
+      isFinance: true,
+      canAssign: false,
+      canCancel: true,
     });
   });
 

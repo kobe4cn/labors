@@ -1,5 +1,5 @@
-// 简体中文字典，运营后台 Warranty Claim 队列与详情页的键
-//（operator.warranty.*）加侧栏标签键 common.nav.operator.warranty，与
+// 简体中文字典，运营后台 Warranty Claim 队列、详情页与详情页另派 / 取消
+// 表单的键（operator.warranty.*）加侧栏标签键 common.nav.operator.warranty，与
 // en/operator-warranty.ts 的键集合一致（Record<keyof typeof
 // enOperatorWarranty, string> 强制齐全）。GLOSSARY：「返修」专指 Warranty
 // Claim，另一名 Worker 返修的记录称「返修单」；Warranty Claim 与发单方
@@ -38,6 +38,31 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.repair.status.completed": "已完成",
   "operator.warranty.repair.status.timedOut": "超时",
   "operator.warranty.repair.status.cancelled": "已取消",
+  // 详情页的两个表单（#1546）：另派与取消只归财务（ADR 0006）。
+  "operator.warranty.assign.title": "另派返修",
+  "operator.warranty.assign.description": "指派另一名工人返修。",
+  "operator.warranty.assign.workerId": "工人 id",
+  "operator.warranty.assign.workerIdHelp":
+    "另一名工人的账号 id，例如 worker-2，不能是原工人。",
+  "operator.warranty.assign.fee": "返修费（NZD）",
+  "operator.warranty.assign.feeHelp":
+    "由平台出资，发单方确认返修后支付。须大于 NZ$0，且不超过本单剩余可用的额度。",
+  "operator.warranty.assign.submit": "另派",
+  "operator.warranty.assign.submitting": "另派中…",
+  "operator.warranty.cancel.submit": "取消另派",
+  "operator.warranty.cancel.submitting": "取消中…",
+  "operator.warranty.cancel.title": "取消另派",
+  "operator.warranty.cancel.body":
+    "被另派的工人不再需要返修，这张返修申请回到待处理队列；不产生任何付款。",
+  "operator.warranty.cancel.button": "取消另派",
+  "operator.warranty.form.error.workerId":
+    "这名工人不能被指派。请填写另一名工人的账号 id，不能是原工人。",
+  "operator.warranty.form.error.fee":
+    "请输入大于 NZ$0、且不超过本单剩余可用额度的返修费。",
+  "operator.warranty.form.error.conflict":
+    "这张返修申请的状态已经变化，请刷新页面查看最新状态。",
+  "operator.warranty.form.error.invalid_intent":
+    "表单提交不正确，请刷新页面后重试。",
 };
 
 export default zhCN;

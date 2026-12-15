@@ -1,32 +1,78 @@
-// /operator/warranty-claims/:claimId（#1544，质保 4a/6）：运营后台的只读
-// Warranty Claim 详情页：Claim 的说明原文（标原文语言）和返修单（Worker、
-// 返修费、状态、指派时间；没有返修单时整块不渲染）。查数走
-// loadWarrantyClaimDetail（app/operator/warranty-claims.ts），Claim 不存在
-// 抛 404。普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局
-// loader 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须自己
-// 挡。只读页面：不导出 action（处理表单在 #1546）。
-import { data, Link, useLoaderData } from "react-router";
+// /operator/warranty-claims/:claimId（#1544，质保 4a/6；#1546，质保 4c/6
+// 加处理表单）：运营后台的 Warranty Claim 详情页：Claim 的说明原文（标原文
+// 语言）和返修单（Worker、返修费、状态、指派时间；没有返修单时整块不渲染）。
+// 查数走 loadWarrantyClaimDetail（app/operator/warranty-claims.ts），Claim
+// 不存在抛 404。普通运营和财务都能看（ADR 0006：非资金功能不区分档位）；
+// 布局 loader 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须
+// 自己挡。
+// 处理表单只归财务（ADR 0006）：
+// - 另派返修（Claim 是 refused / timedOut 时）：填 Worker id、返修费 →
+//   assignWarrantyRepair，Claim 变 reassigned、落一张 assigned 的返修单。
+//   只占用额度、不记账（返修费在 Requester 确认后入账）。返修费原样交给
+//   core 的 parseGuaranteeAmount 校验，路由不自己算上限。
+// - 取消另派（Claim 是 reassigned 且返修单还是 assigned 时）：
+//   cancelWarrantyRepair，返修单变 cancelled、Claim 退回 refused / timedOut
+//  （退回哪个由 core 按 closedAt 推导）。表单带回页面看到的那张返修单 id，
+//   与当前最新一张不一致就 409：不取消操作者没见过的返修单（防页面过期）。
+// 普通运营看不到表单，直接 POST 也是 403（requireOperator(request,
+// "finance") 在读表单之前判断）。
+import { useState } from "react";
+import {
+  data,
+  Form,
+  Link,
+  redirect,
+  useActionData,
+  useLoaderData,
+  useNavigation,
+  useSubmit,
+} from "react-router";
 import type { Route } from "./+types/operator.warranty-claims.$claimId";
 
+import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
-import { getServerWarrantyClaims } from "../core/marketplace.server";
+import {
+  getServerMarketplace,
+  getServerWarrantyClaims,
+} from "../core/marketplace.server";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
+import { rejectCrossSitePost } from "../http.server";
 import { t, userNameKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
+import { singleString } from "../operator/category-form";
 import {
   claimStatusLabelKey,
   loadWarrantyClaimDetail,
   repairStatusLabelKey,
   supportedLang,
 } from "../operator/warranty-claims";
+import { Alert } from "../ui/alert";
+import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
+import { ConfirmDialog } from "../ui/dialog";
+import { Field, Input } from "../ui/field";
+import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { TextLabel } from "../ui/text-label";
 
+const FORM_INTENTS = ["assign", "cancel"] as const;
+type FormIntent = (typeof FORM_INTENTS)[number];
+
+/**
+ * action 失败时下发给页面的错误键：workerId / fee 是另派表单的字段错误；
+ * conflict 是页面过期（Claim 已不在可处理的状态）；invalid_intent 是拼不出
+ * 合法表单的请求。成功是 302。
+ */
+type FormError = "workerId" | "fee" | "conflict" | "invalid_intent";
+type FormResult = { error: FormError };
+
 /** loader 下发给组件的返修单：人名、金额、状态、时间已在服务端按语言拼好。 */
 type RepairView = {
+  /** 取消表单带回的值：取消的是页面上看到的这一张。 */
+  id: string;
   workerName: string;
   fee: string;
   statusLabel: string;
@@ -36,7 +82,7 @@ type RepairView = {
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能看（ADR 0006）。
-  await requireOperator(request);
+  const viewer = await requireOperator(request);
   const lang = await getLang(request);
   const detail = await loadWarrantyClaimDetail(
     getServerRepository(),
@@ -74,12 +120,140 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       repair === undefined
         ? null
         : {
+            id: repair.id,
             workerName: t(lang, userNameKey(repair.workerId)),
             fee: formatNzd(repair.fee, lang),
             statusLabel: t(lang, repairStatusLabelKey(repair.status)),
             assignedAt: formatDateTime(repair.assignedAt, lang),
           },
+    // 两个表单只对财务下发（ADR 0006）。严格相等：权限列是脏值（大小写、
+    // 空白）或没设时都是 false，命令层同样按非财务拒绝（403）。
+    isFinance: viewer.operatorPermission === "finance",
+    // Claim 当前状态决定出哪个表单：refused / timedOut 能另派；reassigned
+    // 且返修单还没提交时能取消（submitted 的返修单已干完活等 Requester
+    // 确认，取消会牵扯给新 Worker 付钱）。真正的门禁在命令层与 core 的
+    // 状态检查，不靠隐藏表单。
+    canAssign: claim.status === "refused" || claim.status === "timedOut",
+    canCancel: claim.status === "reassigned" && repair?.status === "assigned",
   };
+}
+
+function isFormIntent(value: string): value is FormIntent {
+  return (FORM_INTENTS as readonly string[]).includes(value);
+}
+
+/** intent 严格相等且恰好一个：空串、大小写变体、File、重复键都是 undefined。 */
+function formIntentOf(form: FormData): FormIntent | undefined {
+  const intents = form.getAll("intent");
+  if (intents.length !== 1) {
+    return undefined;
+  }
+  const raw = intents[0];
+  return typeof raw === "string" && isFormIntent(raw) ? raw : undefined;
+}
+
+/** useActionData 的值收窄成错误键：没带或不是已知键时是 undefined。 */
+function formErrorOf(raw: unknown): FormError | undefined {
+  if (typeof raw !== "object" || raw === null || !("error" in raw)) {
+    return undefined;
+  }
+  return (["workerId", "fee", "conflict", "invalid_intent"] as const).find(
+    (key) => key === raw.error,
+  );
+}
+
+/** 字段错误 400、页面过期 409。 */
+function failure(error: FormError) {
+  return data({ error } satisfies FormResult, {
+    status: error === "conflict" ? 409 : 400,
+  });
+}
+
+/**
+ * 命令层抛的错 → 错误键。核心错误按 error.name 映射（不用 instanceof：
+ * 路由测试 resetModules 后会是另一个类）：金额、被指派者两类是字段错误，
+ * 状态已变是冲突。Claim 不存在与 loader 同一个 404；其余（含命令层的
+ * 403）原样抛出。
+ */
+function commandErrorOf(error: unknown): FormError {
+  const name = error instanceof Error ? error.name : undefined;
+  switch (name) {
+    case "GuaranteeAmountError":
+      return "fee";
+    case "WarrantyRepairWorkerError":
+      return "workerId";
+    case "WarrantyClaimStateError":
+      return "conflict";
+    case "WarrantyClaimAccessError":
+      throw data(null, { status: 404 });
+    default:
+      throw error;
+  }
+}
+
+export async function action({ request, params }: Route.ActionArgs) {
+  // 检查顺序固定：跨站 → 权限 → 表单 → 命令层，任何拒绝都发生在写库之前
+  //（写法同 operator.disputes.$assignmentId）。403 / 404 要 throw 交给 root
+  // ErrorBoundary：return 裸 Response 会变成 actionData，组件里取属性就
+  // 500（#226）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  // 另派和取消都只归财务（ADR 0006）。权限放在读表单、校验字段之前：
+  // 非财务拿不到字段级的 400，一律 403。
+  const user = await requireOperator(request, "finance");
+  const form = await readFormData(request);
+  const intent = formIntentOf(form);
+  if (intent === undefined) {
+    return failure("invalid_intent");
+  }
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    undefined,
+    getServerWarrantyClaims(),
+  );
+  if (intent === "assign") {
+    const workerId = singleString(form, "workerId");
+    if (workerId === null) {
+      return failure("workerId");
+    }
+    // 返修费拿不到（缺字段、重复键、File）时传 null：和不是数字一样由
+    // core 的 parseGuaranteeAmount 拒成金额错误，路由不再抄一份金额校验。
+    try {
+      await commands.assignWarrantyRepair(
+        params.claimId,
+        workerId,
+        singleString(form, "fee"),
+      );
+    } catch (error) {
+      return failure(commandErrorOf(error));
+    }
+  } else {
+    // 页面过期保护：表单带回打开页面时看到的那张返修单 id，与当前最新的
+    // 一张不一致（取消后又另派了新的一张、字段缺失或不是字符串）就是按
+    // 过期页面提交的，不能取消操作者没见过的返修单。
+    const shownRepairId = singleString(form, "repairId");
+    const current = await getServerWarrantyClaims().getForOperator(
+      params.claimId,
+    );
+    if (current === undefined) {
+      throw data(null, { status: 404 });
+    }
+    if (shownRepairId === null || current.repair?.id !== shownRepairId) {
+      return failure("conflict");
+    }
+    try {
+      await commands.cancelWarrantyRepair(params.claimId);
+    } catch (error) {
+      return failure(commandErrorOf(error));
+    }
+  }
+  // PRG：重定向回本页，loader 重跑后显示最新的 Claim 与返修单。
+  return redirect(
+    `/operator/warranty-claims/${encodeURIComponent(params.claimId)}`,
+  );
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -105,6 +279,129 @@ function DetailRow({
   );
 }
 
+/** 另派返修表单（财务专属）：Worker 用账号 id 文本框选，不弹确认框（照 Payouts 页的 Bonus 表单）。 */
+function AssignRepairForm({
+  lang,
+  submitting,
+  error,
+}: {
+  lang: "en" | "zh-CN";
+  submitting: boolean;
+  error: FormError | undefined;
+}) {
+  return (
+    <Card>
+      <CardTitle>{t(lang, "operator.warranty.assign.title")}</CardTitle>
+      <p className="mt-1 text-sm text-muted-foreground">
+        {t(lang, "operator.warranty.assign.description")}
+      </p>
+      <Form method="post" className="mt-4 flex max-w-md flex-col gap-3">
+        <input type="hidden" name="intent" value="assign" />
+        <Field
+          label={t(lang, "operator.warranty.assign.workerId")}
+          help={t(lang, "operator.warranty.assign.workerIdHelp")}
+          error={
+            error === "workerId"
+              ? t(lang, "operator.warranty.form.error.workerId")
+              : undefined
+          }
+          disabled={submitting}
+        >
+          {(control) => (
+            <Input {...control} name="workerId" autoComplete="off" required />
+          )}
+        </Field>
+        <Field
+          label={t(lang, "operator.warranty.assign.fee")}
+          help={t(lang, "operator.warranty.assign.feeHelp")}
+          error={
+            error === "fee"
+              ? t(lang, "operator.warranty.form.error.fee")
+              : undefined
+          }
+          disabled={submitting}
+        >
+          {(control) => (
+            <MoneyInput {...control} name="fee" autoComplete="off" required />
+          )}
+        </Field>
+        <div>
+          <Button
+            type="submit"
+            loading={submitting}
+            loadingLabel={t(lang, "operator.warranty.assign.submitting")}
+          >
+            {t(lang, "operator.warranty.assign.submit")}
+          </Button>
+        </div>
+      </Form>
+    </Card>
+  );
+}
+
+/** 返修单卡片底部的取消入口（财务专属）：改状态前过弹窗，写明工单、Worker 与返修费。 */
+function CancelRepairSection({
+  lang,
+  title,
+  repair,
+  submitting,
+}: {
+  lang: "en" | "zh-CN";
+  title: string;
+  repair: RepairView;
+  submitting: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const submit = useSubmit();
+  return (
+    <div className="mt-3 flex flex-col gap-3 border-t border-border pt-3">
+      <div>
+        <Button
+          type="button"
+          variant="secondary"
+          onClick={() => setOpen(true)}
+          loading={submitting}
+          loadingLabel={t(lang, "operator.warranty.cancel.submitting")}
+        >
+          {t(lang, "operator.warranty.cancel.submit")}
+        </Button>
+      </div>
+      <ConfirmDialog
+        open={open}
+        onOpenChange={setOpen}
+        title={t(lang, "operator.warranty.cancel.title")}
+        confirmLabel={t(lang, "operator.warranty.cancel.button")}
+        cancelLabel={t(lang, "common.ui.cancel")}
+        onConfirm={() =>
+          // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
+          //（不指定 action 时解析不出目标，POST 发不出去）。
+          submit(
+            { intent: "cancel", repairId: repair.id },
+            { method: "post", action: "." },
+          )
+        }
+      >
+        <p>{t(lang, "operator.warranty.cancel.body")}</p>
+        <dl className="mt-2 flex flex-col gap-1">
+          <DetailRow label={t(lang, "operator.warranty.column.job")}>
+            <span className="font-semibold text-foreground">{title}</span>
+          </DetailRow>
+          <DetailRow label={t(lang, "operator.warranty.repair.worker")}>
+            <span className="font-semibold text-foreground">
+              {repair.workerName}
+            </span>
+          </DetailRow>
+          <DetailRow label={t(lang, "operator.warranty.repair.fee")}>
+            <span className="font-semibold text-foreground tabular-nums">
+              {repair.fee}
+            </span>
+          </DetailRow>
+        </dl>
+      </ConfirmDialog>
+    </div>
+  );
+}
+
 export default function OperatorWarrantyClaimDetailPage() {
   const {
     lang,
@@ -118,7 +415,12 @@ export default function OperatorWarrantyClaimDetailPage() {
     description,
     descriptionLangLabel,
     repair,
+    isFinance,
+    canAssign,
+    canCancel,
   } = useLoaderData<typeof loader>();
+  const error = formErrorOf(useActionData<typeof action>());
+  const submitting = useNavigation().state !== "idle";
 
   return (
     <div className="flex flex-col gap-6">
@@ -135,6 +437,13 @@ export default function OperatorWarrantyClaimDetailPage() {
           </Link>
         }
       />
+      {/* 冲突提示放页面层：409 后 loader 重读，表单可能已经消失（Claim 已
+          不在可处理的状态），提示要还在。 */}
+      {error === "conflict" || error === "invalid_intent" ? (
+        <Alert tone="destructive">
+          {t(lang, `operator.warranty.form.error.${error}`)}
+        </Alert>
+      ) : null}
       <Card>
         <CardTitle>{t(lang, "operator.warranty.detail.claim")}</CardTitle>
         {/* 说明是用户内容：显示原文（不翻译），保留换行。 */}
@@ -157,7 +466,7 @@ export default function OperatorWarrantyClaimDetailPage() {
           <DetailRow label={t(lang, "operator.warranty.column.worker")}>
             {workerName}
           </DetailRow>
-          {/* 队列外的状态没有文案，不出这一行（文案留给 #1546 / #1337）。 */}
+          {/* 队列外的状态没有文案，不出这一行（文案留给 #1337）。 */}
           {statusLabel !== null && (
             <DetailRow label={t(lang, "operator.warranty.column.status")}>
               <TextLabel label={statusLabel} />
@@ -193,7 +502,22 @@ export default function OperatorWarrantyClaimDetailPage() {
               </span>
             </DetailRow>
           </dl>
+          {isFinance && canCancel && (
+            <CancelRepairSection
+              lang={lang}
+              title={title}
+              repair={repair}
+              submitting={submitting}
+            />
+          )}
         </Card>
+      )}
+      {isFinance && canAssign && (
+        <AssignRepairForm
+          lang={lang}
+          submitting={submitting}
+          error={error}
+        />
       )}
     </div>
   );
