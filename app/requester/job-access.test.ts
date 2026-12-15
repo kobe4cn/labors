@@ -2,7 +2,7 @@
 // 名下的单实时查成员关系，admin / member 都放行并带 onBehalfOf；非成员、
 // 被移出的 Member、别人的个人单（requesterId 不是合法 orgId）、不存在的
 // id 一律 undefined（调用方据此抛与「不存在」同一个 404，ADR 0007）。
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryRepository } from "../core/fakes";
 import { loadRequesterJobAccess } from "./job-access";
 
@@ -152,5 +152,136 @@ describe("loadRequesterJobAccess", () => {
     expect(
       await loadRequesterJobAccess(repo, { id: "requester-1" }, "nonexistent"),
     ).toBeUndefined();
+  });
+
+  // #695 决定 Q1=A（#1411）：待付款、支付失败的单还没记账，行上的两格取
+  // 付款记录的 price 和 fee（多查一次 getJobPayment，只查这一张），不显示
+  // 账本净额；已记账的状态（open 等）不多查，照旧取 Job 价格与账本。
+  describe("待付款 / 支付失败的单金额取付款记录（#695 Q1=A）", () => {
+    const PRICE = 50_000;
+    const FEE = 2_500;
+
+    /** 走待付款流程落一张单（status = pendingPayment）。Job 自己的 price
+     *  故意与付款记录不同：行上的金额取自哪一边，断言一目了然。 */
+    async function saveUnpaidJob(requesterId: string) {
+      return repo.saveJobAwaitingPayment(
+        {
+          requesterId,
+          title: "Fence painting",
+          description: { text: "Pay first", lang: "en" },
+          price: 1_000,
+          timeWindow: TIME_WINDOW,
+          status: "open",
+          publishedAt: new Date("2027-01-04T00:00:00Z"),
+        },
+        { price: PRICE, fee: FEE },
+      );
+    }
+
+    /** 支付失败单的付款记录与 Job 状态（付款成功时记的分录一条都没有）。 */
+    async function saveFailedJob(requesterId: string) {
+      const job = await saveUnpaidJob(requesterId);
+      await repo.settleJobPayment(job.id, "failed", []);
+      return job;
+    }
+
+    it("open 的单：getJobPayment 一次都不调，两格照旧取 Job 价格与账本净额", async () => {
+      const { mine } = await seedJobs();
+      const paymentSpy = vi.spyOn(repo, "getJobPayment");
+
+      const access = await loadRequesterJobAccess(repo, { id: "requester-1" }, mine.id);
+
+      expect(access).toBeDefined();
+      expect(access!.row).toMatchObject({
+        status: "open",
+        jobPriceCents: 12_000,
+        serviceFeeCents: 0,
+      });
+      expect(paymentSpy).toHaveBeenCalledTimes(0);
+    });
+
+    it("待付款的单：getJobPayment 恰好一次、只查这一张；两格是付款记录的金额", async () => {
+      const job = await saveUnpaidJob("requester-1");
+      const paymentSpy = vi.spyOn(repo, "getJobPayment");
+
+      const access = await loadRequesterJobAccess(repo, { id: "requester-1" }, job.id);
+
+      expect(access).toBeDefined();
+      expect(access!.row).toMatchObject({
+        id: job.id,
+        status: "pendingPayment",
+        jobPriceCents: PRICE,
+        serviceFeeCents: FEE,
+      });
+      expect(paymentSpy.mock.calls).toEqual([[job.id]]);
+    });
+
+    it("支付失败的单：getJobPayment 恰好一次、只查这一张；两格是付款记录的金额", async () => {
+      const job = await saveFailedJob("requester-1");
+      const paymentSpy = vi.spyOn(repo, "getJobPayment");
+
+      const access = await loadRequesterJobAccess(repo, { id: "requester-1" }, job.id);
+
+      expect(access).toBeDefined();
+      expect(access!.row).toMatchObject({
+        id: job.id,
+        status: "paymentFailed",
+        jobPriceCents: PRICE,
+        serviceFeeCents: FEE,
+      });
+      expect(paymentSpy.mock.calls).toEqual([[job.id]]);
+    });
+
+    it("Organization 名下的支付失败单：Member 看同样查一次，行按 Organization 取付款记录金额", async () => {
+      const orgJob = await saveFailedJob(orgId);
+      const paymentSpy = vi.spyOn(repo, "getJobPayment");
+
+      const access = await loadRequesterJobAccess(repo, { id: "requester-1" }, orgJob.id);
+
+      expect(access).toBeDefined();
+      expect(access!.onBehalfOf).toBe(orgId);
+      expect(access!.row).toMatchObject({
+        jobPriceCents: PRICE,
+        serviceFeeCents: FEE,
+      });
+      expect(paymentSpy.mock.calls).toEqual([[orgJob.id]]);
+    });
+
+    it("这两种状态但查不到付款记录的旧单：照旧取 Job 价格与账本净额，不抛错", async () => {
+      const legacy = await repo.saveJob({
+        requesterId: "requester-1",
+        title: "Legacy unpaid job",
+        description: { text: "No payment record", lang: "en" },
+        price: 8_000,
+        timeWindow: TIME_WINDOW,
+        status: "paymentFailed",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      });
+      const paymentSpy = vi.spyOn(repo, "getJobPayment");
+
+      const access = await loadRequesterJobAccess(repo, { id: "requester-1" }, legacy.id);
+
+      expect(access).toBeDefined();
+      expect(access!.row).toMatchObject({
+        status: "paymentFailed",
+        jobPriceCents: 8_000,
+        serviceFeeCents: 0,
+      });
+      expect(paymentSpy.mock.calls).toEqual([[legacy.id]]);
+    });
+
+    it("没有权限的人不触发这次查询：别人的个人单、非成员看 Organization 的支付失败单", async () => {
+      const theirs = await saveFailedJob("requester-2");
+      const orgJob = await saveFailedJob(orgId);
+      const paymentSpy = vi.spyOn(repo, "getJobPayment");
+
+      expect(
+        await loadRequesterJobAccess(repo, { id: "requester-1" }, theirs.id),
+      ).toBeUndefined();
+      expect(
+        await loadRequesterJobAccess(repo, { id: "requester-2" }, orgJob.id),
+      ).toBeUndefined();
+      expect(paymentSpy).toHaveBeenCalledTimes(0);
+    });
   });
 });

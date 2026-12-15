@@ -8,7 +8,13 @@
 // 被移出立即失效）。
 import { isValidOrgId } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
-import type { Assignment, Job, Repository, User } from "../core/ports";
+import type {
+  Assignment,
+  Job,
+  JobPayment,
+  Repository,
+  User,
+} from "../core/ports";
 import { requesterJobRows, type RequesterJobRow } from "./job-rows";
 
 /** 归属门放行的结果：row / assignments / ledger 供页面与 action 直接用
@@ -26,6 +32,8 @@ export interface RequesterJobAccess {
  * 查 jobId 对 user 的访问权：放行返回行数据；查不到返回 undefined
  *（调用方抛 404）。id 形状与归属校验都在读出 Job 之后：repo.getJob
  * 自己挡非法形状（按不存在返回 undefined，#325），这里不重复。
+ * row 的两格金额：已记账的单取 Job 价格与账本净额；待付款、支付失败
+ * 的单还没记账，取付款记录（#695 决定 Q1=A）。
  */
 export async function loadRequesterJobAccess(
   repo: Repository,
@@ -54,6 +62,18 @@ export async function loadRequesterJobAccess(
     }
     onBehalfOf = job.requesterId;
   }
+  // 待付款、支付失败的单还没记账（#695 决定 Q1=A，#1411）：行上的两格
+  // 取付款记录的 price 和 fee，不显示账本净额 NZ$0.00。只对这两种状态
+  // 多查一次 getJobPayment、只查这一张（open 等已记账的单不多查）；放
+  // 在归属检查之后，没有权限的人不触发这次查询。查不到付款记录（这两
+  // 种状态下没走待付款流程的旧单）不传，requesterJobRows 照旧取账本。
+  let payments: ReadonlyMap<string, JobPayment> | undefined = undefined;
+  if (job.status === "pendingPayment" || job.status === "paymentFailed") {
+    const payment = await repo.getJobPayment(job.id);
+    if (payment !== undefined) {
+      payments = new Map([[job.id, payment]]);
+    }
+  }
   // 行按实际的 requesterId（本人 user.id 或 orgId）生成：Organization
   // 的单只有按 orgId 才查得到行。
   const row = requesterJobRows(
@@ -61,6 +81,7 @@ export async function loadRequesterJobAccess(
     [job],
     assignments,
     ledger,
+    payments,
   )[0];
   if (row === undefined) {
     return undefined;
