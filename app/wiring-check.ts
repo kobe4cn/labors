@@ -61,8 +61,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
 
 // 页面豁免名单：键是路由表里的路径（含 :param），值是补入口的票号或永久豁免的原因。
 export const PAGE_EXEMPTIONS: Readonly<Record<string, string>> = {
-  // 被另派的 Worker 的返修单页（#1593）：列表入口由 #1594 接上。
-  "/worker/warranty-repairs/:claimId": "#1594",
   "/dev/ui": "永久豁免：开发用的组件展示页，只在开发环境可见（生产构建下 404），直接输入地址打开",
 };
 
