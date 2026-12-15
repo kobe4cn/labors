@@ -5524,6 +5524,30 @@ test.describe.serial("主链路", () => {
     await expect(warrantyHeading).toHaveCount(1);
   });
 
+  // Requester 在 Job 详情的质保区块发起一张 Claim（#1542 的发起表单）：
+  // 没有未结束的 Claim 时发起表单才出现，提交后重定向回本页、表单换成
+  // 这张 open 的 Claim。#1569 与 #1582 的用例共用。
+  async function raiseWarrantyClaimOnJob(claimJobId: string): Promise<void> {
+    const requester = requesterPage!;
+    const requesterUrl = `/requester/jobs/${claimJobId}`;
+    await requester.goto(requesterUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, requesterUrl);
+    }
+    const description = requester.getByLabel("What needs fixing");
+    await expect(description).toBeVisible();
+    await description.fill("The kitchen tap is still dripping");
+    await requester
+      .getByRole("button", { name: "Request a Warranty Claim" })
+      .click();
+    await expect(
+      requester.getByText("Waiting for Worker response", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(requester.getByLabel("What needs fixing")).toHaveCount(0);
+  }
+
   // 返修区块（#1569，#1486 拆 2/3，票面 Browser check）：原 Worker 打开
   // 已验收、有 open Claim 的 Assignment 详情，返修区块恰好一个，显示
   // 说明、状态「Waiting for your response」和「Accept repair」「Refuse」
@@ -5550,30 +5574,8 @@ test.describe.serial("主链路", () => {
       claimAssignmentId = assignment.id;
     }
 
-    // Requester 在 Job 详情的质保区块发起一张 Claim：没有未结束的 Claim
-    // 时发起表单才出现，提交后重定向回本页、表单换成这张 Claim。
-    const raiseClaim = async () => {
-      const requester = requesterPage!;
-      const requesterUrl = `/requester/jobs/${claimJobId}`;
-      await requester.goto(requesterUrl);
-      if (requester.url().includes("/login")) {
-        await login(requester, REQUESTER_PHONE, requesterUrl);
-      }
-      const description = requester.getByLabel("What needs fixing");
-      await expect(description).toBeVisible();
-      await description.fill("The kitchen tap is still dripping");
-      await requester
-        .getByRole("button", { name: "Request a Warranty Claim" })
-        .click();
-      await expect(
-        requester.getByText("Waiting for Worker response", {
-          exact: true,
-        }),
-      ).toBeVisible();
-      await expect(requester.getByLabel("What needs fixing")).toHaveCount(0);
-    };
     if (jobId === "") {
-      await raiseClaim();
+      await raiseWarrantyClaimOnJob(claimJobId);
     }
 
     const detailUrl = `/worker/assignments/${claimAssignmentId}`;
@@ -5625,7 +5627,7 @@ test.describe.serial("主链路", () => {
 
     // Requester 再发起一张：区块里两条都有（按写入顺序，已拒绝的在前），
     // 按钮只跟在 open 的那条后面，已拒绝的那条没有。
-    await raiseClaim();
+    await raiseWarrantyClaimOnJob(claimJobId);
     await page.reload();
     await expect(blockTitle).toHaveCount(1);
     await expect(claims).toHaveCount(2);
@@ -5689,6 +5691,100 @@ test.describe.serial("主链路", () => {
     await expect(
       openClaim.getByText("Repair in progress", { exact: true }),
     ).toBeVisible();
+  });
+
+  // 提交返修（#1582，#1487 拆 1/2，票面 Browser check）：原 Worker 在返修中
+  // 的 Claim（上一条用例结束时留下的 accepted 那张）点「Submit repair」，
+  // 这条变「Repair submitted, waiting for the requester's review」、按钮
+  // 消失，刷新后不变；zh-CN 状态「已提交返修，等待对方确认」。原 Worker
+  // 返修不动钱（ADR 0004）：Job / Assignment / 账本都不变。结束时这张单
+  // 留下一张 repairSubmitted 的 Claim，后面的用例不受影响。
+  test("worker-1 在返修中的 Warranty Claim 点「Submit repair」：已提交返修，等待对方确认（#1582）", async () => {
+    const page = workerPage!;
+    let submitAssignmentId = assignmentId;
+    if (jobId === "") {
+      // 单跑（-g 过滤）时前面用例被跳过：自己造一张已验收的单，Requester
+      // 发起 Claim、worker-1 接受，推进到返修中。
+      const repairJobId = (
+        await publishE2eJob("requester-1", "E2E warranty repair job")
+      ).id;
+      const assignment = await grabAndCheckIn("worker-1", repairJobId);
+      await submitEvidence("worker-1", assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      submitAssignmentId = assignment.id;
+      await raiseWarrantyClaimOnJob(repairJobId);
+      const singleUrl = `/worker/assignments/${submitAssignmentId}`;
+      await page.goto(singleUrl);
+      if (page.url().includes("/login")) {
+        await login(page, WORKER_PHONE, singleUrl);
+      }
+      await page.getByRole("button", { name: "Accept repair" }).click();
+      await expect(
+        page.getByText("Repair in progress", { exact: true }),
+      ).toBeVisible();
+    }
+
+    const detailUrl = `/worker/assignments/${submitAssignmentId}`;
+    await page.goto(detailUrl);
+    if (page.url().includes("/login")) {
+      await login(page, WORKER_PHONE, detailUrl);
+    }
+
+    // 返修区块恰好一个。这个单可能还有已结束的 Claim（整场跑时 #1569
+    // 拒绝过一张），只看返修中的那条：状态「Repair in progress」，
+    // 「Submit repair」按钮恰好一个，接受 / 拒绝不在。
+    const blockTitle = page.getByRole("heading", {
+      level: 3,
+      name: "Warranty Claim",
+      exact: true,
+    });
+    await expect(blockTitle).toHaveCount(1);
+    const warrantyCard = blockTitle.locator("..");
+    const claims = warrantyCard.getByRole("listitem");
+    const inProgress = claims.filter({ hasText: "Repair in progress" });
+    await expect(inProgress).toHaveCount(1);
+    const submit = page.getByRole("button", { name: "Submit repair" });
+    await expect(submit).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "Accept repair" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Refuse", exact: true })).toHaveCount(0);
+
+    // 点「Submit repair」：重定向回本页，这条 Claim 变「Repair
+    // submitted, waiting for the requester's review」，按钮消失；刷新后
+    // 不变（已落库）。
+    await submit.click();
+    const submitted = claims.filter({
+      hasText: "Repair submitted, waiting for the requester's review",
+    });
+    await expect(submitted).toHaveCount(1);
+    await expect(inProgress).toHaveCount(0);
+    await expect(submit).toHaveCount(0);
+    await expect(warrantyCard.getByRole("button")).toHaveCount(0);
+    await page.reload();
+    await expect(blockTitle).toHaveCount(1);
+    await expect(submitted).toHaveCount(1);
+    await expect(submit).toHaveCount(0);
+
+    // zh-CN：状态「已提交返修，等待对方确认」，没有「提交返修」按钮（看完
+    // 切回 en，不把语言偏好漏给后面的用例）。
+    await switchLang(page, "zh-CN", detailUrl);
+    const zhTitle = page.getByRole("heading", {
+      level: 3,
+      name: "返修",
+      exact: true,
+    });
+    await expect(zhTitle).toHaveCount(1);
+    await expect(
+      zhTitle
+        .locator("..")
+        .getByText("已提交返修，等待对方确认", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      page.getByText("Repair submitted, waiting for the requester's review"),
+    ).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "提交返修" })).toHaveCount(0);
+    await switchLang(page, "en", detailUrl);
+    await expect(blockTitle).toHaveCount(1);
+    await expect(submitted).toHaveCount(1);
   });
 
   // 给 Requester 的评分（#589，票面 Browser check）：验收后的 Assignment
