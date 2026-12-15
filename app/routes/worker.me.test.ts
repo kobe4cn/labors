@@ -26,7 +26,15 @@ import {
   workerRouteRepositoryModule,
   workerRouteState,
 } from "../test/worker-routes";
+import {
+  emptyAndLong,
+  nonStrings,
+} from "../test/malicious-inputs";
 import { formatDayKey, localDayKey } from "../i18n/datetime";
+import {
+  bankEchoValue,
+  MAX_BANK_INPUT_ECHO_LENGTH,
+} from "../worker/bank-account";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 // #635：loader 读 Reliability 走 marketplace（getReliability）。
@@ -1212,13 +1220,22 @@ describe("/worker/me：收款银行账户（#1306）", () => {
     });
   });
 
-  it("账号格式不合法或户名为空：400 带字段错误，旧值不变，返回值不回填账号（验收标准 2）", async () => {
+  it("账号格式不合法或户名不合法：400 带字段错误，回填刚提交的户名和账号，旧值不变（验收标准 1、2）", async () => {
     const { action, commitLogin } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    // 先存好一个账户，再提交非法值：库里保持旧值。
-    await action(meActionArgs(bankForm(), { Cookie: cookie }));
+    // 先存好一个账户，再提交非法值：库里保持旧值，旧值也不出现在 400 的
+    // 返回值里（返回值里只能有 Worker 这次自己提交的东西）。STORED_HIDDEN
+    // 是已存账号被掩码盖住的两段（支行号、账号前 5 位），下面每条非法
+    // 输入都不含。
+    const STORED_NAME = "Saved Name";
+    const STORED_HIDDEN = ["0152", "00345"];
+    await action(
+      meActionArgs(bankForm(STORED_NAME, "03-0152-0034568-01"), {
+        Cookie: cookie,
+      }),
+    );
 
     const NAME = "Test Worker";
     const ACCOUNT = "12-3456-7654367-00";
@@ -1237,104 +1254,132 @@ describe("/worker/me：收款银行账户（#1306）", () => {
     const badInputs: Array<{
       label: string;
       form: FormData;
-      /** 回填的户名：原串（字符串时）或空串（非字符串 / 缺键）。 */
+      /** 回填的户名与账号：提交的原串（字符串时，超长截断）或空串（非字符串 / 缺键）。 */
       echoedName: string;
+      echoedNumber: string;
       errors: Record<string, string>;
     }> = [
       {
         label: "账号位数不对（6 位）",
         form: bankForm(NAME, "12-3456-765436-000"),
         echoedName: NAME,
+        echoedNumber: "12-3456-765436-000",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
         label: "账号连续写法少一位",
         form: bankForm(NAME, "12345676543670"),
         echoedName: NAME,
+        echoedNumber: "12345676543670",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
         label: "全角数字",
         form: bankForm(NAME, "１２-３４５６-７６５４３６７-００"),
         echoedName: NAME,
+        echoedNumber: "１２-３４５６-７６５４３６７-００",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
         label: "全角连字符",
         form: bankForm(NAME, "12－3456－7654367－000"),
         echoedName: NAME,
+        echoedNumber: "12－3456－7654367－000",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
         label: "账号空串",
         form: bankForm(NAME, ""),
         echoedName: NAME,
+        echoedNumber: "",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
         label: "账号只有空格",
         form: bankForm(NAME, "   "),
         echoedName: NAME,
+        echoedNumber: "   ",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
         label: "账号带 TAB",
         form: bankForm(NAME, "12-3456-7654367-00\t"),
         echoedName: NAME,
+        echoedNumber: "12-3456-7654367-00\t",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
+        // multipart 编码把换行规范成 CRLF：action 收到的原串就是带 CR 的，
+        // 回填的也是它。
         label: "账号带换行",
         form: bankForm(NAME, "12-3456-7654367-\n000"),
         echoedName: NAME,
+        echoedNumber: "12-3456-7654367-\r\n000",
+        errors: { accountNumber: "invalidBankAccount" },
+      },
+      {
+        // 回显不能让响应无限大：10k 字符只回到上限个码元。
+        label: "账号超长（10k 字符）",
+        form: bankForm(NAME, "9".repeat(10_000)),
+        echoedName: NAME,
+        echoedNumber: "9".repeat(MAX_BANK_INPUT_ECHO_LENGTH),
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
         label: "账号不是字符串（File）",
         form: withFile("accountNumber"),
         echoedName: NAME,
+        echoedNumber: "",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
         label: "缺账号键",
         form: without("accountNumber"),
         echoedName: NAME,
+        echoedNumber: "",
         errors: { accountNumber: "invalidBankAccount" },
       },
       {
+        // 账号合法、只有户名不合法：账号也照样回填（Worker 刚敲的，没写库）。
         label: "户名空串",
         form: bankForm("", ACCOUNT),
         echoedName: "",
+        echoedNumber: ACCOUNT,
         errors: { accountName: "invalidAccountName" },
       },
       {
         label: "户名只有空格",
         form: bankForm("   ", ACCOUNT),
         echoedName: "   ",
+        echoedNumber: ACCOUNT,
         errors: { accountName: "invalidAccountName" },
       },
       {
         label: "户名带 TAB",
         form: bankForm("Test\tWorker", ACCOUNT),
         echoedName: "Test\tWorker",
+        echoedNumber: ACCOUNT,
         errors: { accountName: "invalidAccountName" },
       },
       {
         label: "户名超过 50 字符",
         form: bankForm("N".repeat(51), ACCOUNT),
-        echoedName: "N".repeat(51),
+        echoedName: "N".repeat(MAX_BANK_INPUT_ECHO_LENGTH),
+        echoedNumber: ACCOUNT,
         errors: { accountName: "invalidAccountName" },
       },
       {
         label: "户名不是字符串（File）",
         form: withFile("accountName"),
         echoedName: "",
+        echoedNumber: ACCOUNT,
         errors: { accountName: "invalidAccountName" },
       },
       {
         label: "缺户名键",
         form: without("accountName"),
         echoedName: "",
+        echoedNumber: ACCOUNT,
         errors: { accountName: "invalidAccountName" },
       },
       {
@@ -1342,29 +1387,113 @@ describe("/worker/me：收款银行账户（#1306）", () => {
         label: "户名和账号都空",
         form: bankForm("", ""),
         echoedName: "",
+        echoedNumber: "",
         errors: { accountName: "invalidAccountName", accountNumber: "invalidBankAccount" },
       },
     ];
-    for (const { label, form, echoedName, errors } of badInputs) {
-      const submitted = String(form.get("accountNumber") ?? "");
+    for (const { label, form, echoedName, echoedNumber, errors } of badInputs) {
       const result = (await action(
         meActionArgs(form, { Cookie: cookie }),
       )) as ActionData;
 
       expect(result.init?.status, label).toBe(400);
       expect(result.data?.intent, label).toBe("bank");
-      // 整个对象全等：errors 只有出错的字段，values 只有户名。
+      // errors 只有出错的字段。
       expect(result.data?.errors, label).toEqual(errors);
-      expect(result.data?.values, label).toEqual({ accountName: echoedName });
-      // 返回值会序列化进 HTML：提交的账号原串不出现在任何层级。
-      if (submitted !== "" && typeof form.get("accountNumber") === "string") {
-        expect(JSON.stringify(result.data), label).not.toContain(submitted);
-        expect(JSON.stringify(result.data), label).not.toContain(SECRET_DIGITS);
+      // 回填的是这次提交的原串（超长截断、非字符串给空串）；整个 values
+      // 全等：除了这两个值没有别的。
+      expect(result.data?.values, label).toEqual({
+        accountName: echoedName,
+        accountNumber: echoedNumber,
+      });
+      // 回填值是字符串、不超过截断长度（返回值会序列化进 HTML）。
+      for (const field of ["accountName", "accountNumber"] as const) {
+        const echoed = result.data?.values?.[field];
+        expect(typeof echoed, `${label}：${field}`).toBe("string");
+        expect((echoed as string).length, `${label}：${field}`)
+          .toBeLessThanOrEqual(MAX_BANK_INPUT_ECHO_LENGTH);
+      }
+      // 库里已存的那个账户不出现在返回值的任何层级：回填的只是 Worker
+      // 这次自己提交的东西。
+      const serialized = JSON.stringify(result.data);
+      for (const hidden of STORED_HIDDEN) {
+        expect(serialized, `${label}：不含已存账号的 ${hidden}`).not.toContain(
+          hidden,
+        );
       }
     }
     // 库里始终是旧值。
     expect(await workerRouteState.repo!.getWorkerBankAccount("worker-1"))
-      .toMatchObject({ accountName: NAME, accountNumber: "12-3456-7654367-000" });
+      .toMatchObject({ accountName: STORED_NAME, accountNumber: "03-0152-0034568-001" });
+  });
+
+  it("恶意输入（#1613）：非字符串与空 / 超长串不让 action 抛错，400，回显值是字符串且不超过截断长度，不写库", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 表单编码里的非字符串只有 File 一种形态（FormData 的值只有 string 与
+    // File）：nonStrings 的每个用例都以 File 提交；缺键时 form.get 给 null。
+    const nonStringShapes: Array<{ label: string; apply: (fd: FormData) => void }> = [
+      ...nonStrings.map(({ label }) => ({
+        label: `${label}（以 File 提交）`,
+        apply: (fd: FormData) => {
+          for (const field of ["accountName", "accountNumber"] as const) {
+            fd.set(field, new File(["evil"], "evil.txt"));
+          }
+        },
+      })),
+      {
+        label: "缺键（null）",
+        apply: (fd: FormData) => {
+          fd.delete("accountName");
+          fd.delete("accountNumber");
+        },
+      },
+    ];
+    for (const { label, apply } of nonStringShapes) {
+      const fd = bankForm();
+      apply(fd);
+      const result = (await action(
+        meActionArgs(fd, { Cookie: cookie }),
+      )) as ActionData;
+      expect(result.init?.status, label).toBe(400);
+      expect(result.data?.errors, label).toEqual({
+        accountName: "invalidAccountName",
+        accountNumber: "invalidBankAccount",
+      });
+      expect(result.data?.values, label).toEqual({
+        accountName: "",
+        accountNumber: "",
+      });
+    }
+
+    for (const field of ["accountName", "accountNumber"] as const) {
+      for (const { label, value } of emptyAndLong) {
+        const fd = bankForm();
+        fd.set(field, value);
+        const result = (await action(
+          meActionArgs(fd, { Cookie: cookie }),
+        )) as ActionData;
+        const at = `${field} ${label}`;
+        expect(result.init?.status, at).toBe(400);
+        expect(typeof result.data?.values?.accountName, at).toBe("string");
+        expect(typeof result.data?.values?.accountNumber, at).toBe("string");
+        const echoed = result.data?.values?.[field] as string;
+        expect(echoed.length, at).toBeLessThanOrEqual(MAX_BANK_INPUT_ECHO_LENGTH);
+        // 空串、只有空白原样回填；超长串截断成原串的前缀。
+        expect(echoed, at).toBe(bankEchoValue(value));
+        if (value.length > MAX_BANK_INPUT_ECHO_LENGTH) {
+          expect(echoed, at).toHaveLength(MAX_BANK_INPUT_ECHO_LENGTH);
+          expect(value.startsWith(echoed), at).toBe(true);
+        }
+      }
+    }
+
+    // 一条都没写库。
+    expect(
+      await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
+    ).toBeUndefined();
   });
 
   it("intent 严格白名单：bank-account 重复、与别的 intent 混提交或写成近形值：400 且 data 为 null，不进任何分支", async () => {
@@ -1541,7 +1670,14 @@ describe("/worker/me：收款银行账户（#1306）", () => {
     expect(zhHtml).not.toContain(SECRET_DIGITS);
   });
 
-  it("渲染 400 回显：户名回填、账号输入框为空、掩码仍是已保存的（验收标准 2、3）", async () => {
+  /** 页面上恰好一个该名字的输入框（SSR 标签）：先断言唯一，后面的断言才不会空过。 */
+  function singleInput(html: string, name: "accountName" | "accountNumber"): string {
+    const inputs = html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g"));
+    expect(inputs).toHaveLength(1);
+    return inputs![0];
+  }
+
+  it("渲染 400 回显：户名和账号框都是刚提交的原串，格式错误提示落在账号字段处，掩码仍是已保存的（验收标准 1、2）", async () => {
     const { loader, action, commitLogin, Page } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
@@ -1554,23 +1690,95 @@ describe("/worker/me：收款银行账户（#1306）", () => {
     const loaded = await loader(meLoaderArgs({ Cookie: cookie }));
 
     const html = renderMe(Page, loaded, bad.data);
-    const text = visibleText(html);
-    // 错误提示按元素断言（Field 的 aria-live 错误段）。
-    expect(
-      html.match(
-        /<p[^>]*aria-live="polite"[^>]*>[^<]*BB-bbbb-AAAAAAA-SSS[^<]*<\/p>/g,
-      ),
-    ).toHaveLength(1);
-    const nameInput = html.match(/<input[^>]*name="accountName"[^>]*>/g);
-    expect(nameInput).toHaveLength(1);
-    expect(nameInput![0]).toContain('value="New Name"');
-    const numberInput = html.match(/<input[^>]*name="accountNumber"[^>]*>/g);
-    expect(numberInput).toHaveLength(1);
-    expect(numberInput![0]).toContain('value=""');
+
+    // 户名框：回填刚提交的户名，没有出错。
+    const nameInput = singleInput(html, "accountName");
+    expect(nameInput).toContain('value="New Name"');
+    expect(nameInput).not.toContain("aria-invalid");
+    expect(nameInput).not.toContain("aria-describedby");
+
+    // 账号框：回填刚提交的原串（不 trim、不规范化），标成出错，错误提示
+    // 经 aria-describedby 挂在账号框上。
+    const numberInput = singleInput(html, "accountNumber");
+    expect(numberInput).toContain('value="12-3456-765"');
+    expect(numberInput).toContain('aria-invalid="true"');
+    const describedBy = numberInput.match(/aria-describedby="([^"]*)"/)?.[1];
+    expect(describedBy).toBeDefined();
+    // 错误提示按元素断言：整页只有这一段字段错误，就是账号格式那一条。
+    const errorBlocks = html.match(/<p [^>]*aria-live="polite"[^>]*>[^<]*<\/p>/g);
+    expect(errorBlocks).toHaveLength(1);
+    expect(errorBlocks![0]).toContain(`id="${describedBy}"`);
+    expect(errorBlocks![0].replace(/<[^>]*>/g, "")).toBe(
+      "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+    );
+    // 户名是合法的：户名的错误文案不出现在任何段落里。
+    expect(html.match(/<p[^>]*>[^<]*Enter the account name[^<]*<\/p>/g)).toBeNull();
+
     // 已保存的账户原样显示掩码，页面任何位置都没有完整账号。
     expect(html.match(/<dd[^>]*>12-••••-•••••67-00<\/dd>/g)).toHaveLength(1);
     expect(html).not.toContain(SECRET_DIGITS);
-    expect(html).not.toContain("12-3456-765");
+
+    // 中文界面：两个框照样回填，错误提示用字典文案、仍挂在账号框上。
+    const zhHtml = renderMe(Page, { ...loaded, lang: "zh-CN" }, bad.data);
+    expect(singleInput(zhHtml, "accountName")).toContain('value="New Name"');
+    const zhNumber = singleInput(zhHtml, "accountNumber");
+    expect(zhNumber).toContain('value="12-3456-765"');
+    expect(zhNumber).toContain('aria-invalid="true"');
+    const zhDescribedBy = zhNumber.match(/aria-describedby="([^"]*)"/)?.[1];
+    const zhErrors = zhHtml.match(/<p [^>]*aria-live="polite"[^>]*>[^<]*<\/p>/g);
+    expect(zhErrors).toHaveLength(1);
+    expect(zhErrors![0]).toContain(`id="${zhDescribedBy}"`);
+    expect(zhErrors![0].replace(/<[^>]*>/g, "")).toBe(
+      "请按 BB-bbbb-AAAAAAA-SSS 的格式填写银行账号，例如 00-0000-0000000-000（只用数字）。",
+    );
+    expect(zhHtml).not.toContain(SECRET_DIGITS);
+  });
+
+  /** 从 SSR 的输入框标签里取出 value 属性并还原实体：浏览器看到的输入框的值。 */
+  function inputValue(inputTag: string): string {
+    const raw = inputTag.match(/\svalue="([^"]*)"/)?.[1];
+    expect(raw, "输入框带 value 属性").toBeDefined();
+    const entities: Record<string, string> = {
+      "&quot;": '"',
+      "&lt;": "<",
+      "&gt;": ">",
+      "&amp;": "&",
+      "&#x27;": "'",
+    };
+    return raw!.replace(/&(?:quot|lt|gt|amp|#x27);/g, (entity) => entities[entity]!);
+  }
+
+  it("渲染 400 回显：原串里的引号、尖括号、控制字符原样回到输入框（属性值已转义），不进错误文案", async () => {
+    const { loader, action, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const NAME = `A"B<C>&D'\tE`;
+    const NUMBER = `12-3456"<>'&\t`;
+    const bad = (await action(
+      meActionArgs(bankForm(NAME, NUMBER), { Cookie: cookie }),
+    )) as ActionData;
+    expect(bad.init?.status).toBe(400);
+    const html = renderMe(
+      Page,
+      await loader(meLoaderArgs({ Cookie: cookie })),
+      bad.data,
+    );
+
+    // 两个框的值就是提交的原串（属性值里的实体还原之后逐字相等）。
+    expect(inputValue(singleInput(html, "accountName"))).toBe(NAME);
+    expect(inputValue(singleInput(html, "accountNumber"))).toBe(NUMBER);
+    // 原串里的引号、尖括号在属性里是转义过的，不能原样出现（否则能跳出
+    // value 属性、注入标签）。
+    expect(html).not.toContain(`value="${NUMBER}"`);
+    expect(html).not.toContain("<C>");
+    // 错误文案是固定文字：两段各自逐字等于字典文案，不带提交的原串。
+    const errorTexts = (html.match(/<p [^>]*aria-live="polite"[^>]*>[^<]*<\/p>/g) ?? [])
+      .map((block) => block.replace(/<[^>]*>/g, ""));
+    expect(errorTexts).toEqual([
+      "Enter the account name (1–50 characters).",
+      "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+    ]);
   });
 
   it("渲染 saved 回显：出现保存成功提示，账号输入框为空", async () => {

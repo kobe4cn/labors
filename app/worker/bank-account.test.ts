@@ -1,11 +1,14 @@
 // Worker 收款银行账户的校验与掩码（#1305，ADR 0015）：账号规范化、
-// 掩码、户名的规则各一组用例。恶意输入类别（控制字符、反斜杠、非 ASCII
-// 近形字符、空串 / 超长、非字符串）在 app/test/malicious-inputs.test.ts。
+// 掩码、户名的规则、校验失败后回填输入框的值（#1613）各一组用例。恶意
+// 输入类别（控制字符、反斜杠、非 ASCII 近形字符、空串 / 超长、非字符串）
+// 在 app/test/malicious-inputs.test.ts。
 import { describe, expect, it } from "vitest";
 
 import {
+  bankEchoValue,
   maskNzBankAccount,
   MAX_BANK_ACCOUNT_NAME_LENGTH,
+  MAX_BANK_INPUT_ECHO_LENGTH,
   parseBankAccountName,
   parseNzBankAccount,
 } from "./bank-account";
@@ -320,5 +323,51 @@ describe("parseBankAccountName", () => {
     expect(parseBankAccountName(42)).toEqual({ ok: false });
     expect(parseBankAccountName(["张三"])).toEqual({ ok: false });
     expect(parseBankAccountName(Symbol("张三"))).toEqual({ ok: false });
+  });
+});
+
+describe("bankEchoValue（#1613：校验失败后回填进输入框的值）", () => {
+  it("字符串原样返回：不 trim、不规范化——回填的是 Worker 自己刚敲的原串", () => {
+    expect(bankEchoValue("12-3456-765")).toBe("12-3456-765");
+    expect(bankEchoValue(" 12 3456 7654367 00 ")).toBe(" 12 3456 7654367 00 ");
+    expect(bankEchoValue("   ")).toBe("   ");
+    expect(bankEchoValue("Test Worker")).toBe("Test Worker");
+    // 空串回填成空串（不是 undefined）。
+    expect(bankEchoValue("")).toBe("");
+  });
+
+  it("非字符串（null、缺键、File、数组、Symbol）一律给空串，不抛错", () => {
+    expect(bankEchoValue(null)).toBe("");
+    expect(bankEchoValue(undefined)).toBe("");
+    expect(bankEchoValue(42)).toBe("");
+    expect(bankEchoValue({})).toBe("");
+    expect(bankEchoValue(["12-3456-7654367-00"])).toBe("");
+    expect(bankEchoValue(Symbol("12-3456"))).toBe("");
+    expect(bankEchoValue(new File(["x"], "account.txt"))).toBe("");
+  });
+
+  it(`超过 ${MAX_BANK_INPUT_ECHO_LENGTH} 个码元截断到这个长度：返回值始终是原串的前缀`, () => {
+    expect(MAX_BANK_INPUT_ECHO_LENGTH).toBeGreaterThan(0);
+    const atLimit = "7".repeat(MAX_BANK_INPUT_ECHO_LENGTH);
+    expect(bankEchoValue(atLimit)).toBe(atLimit);
+    const tooLong = `${atLimit}89`;
+    expect(bankEchoValue(tooLong)).toBe(atLimit);
+    // 10k 字符也只回到上限（返回值会序列化进 HTML）。
+    const huge = "9".repeat(10_000);
+    const echoed = bankEchoValue(huge);
+    expect(echoed).toHaveLength(MAX_BANK_INPUT_ECHO_LENGTH);
+    expect(huge.startsWith(echoed)).toBe(true);
+  });
+
+  it("截断不把一个代理字符对切成两半：边界上是高代理字符就去掉它", () => {
+    const head = "a".repeat(MAX_BANK_INPUT_ECHO_LENGTH - 1);
+    // 上限处正好切开 😀：回填值少一个码元，不留单独的高代理字符。
+    expect(bankEchoValue(`${head}😀b`)).toBe(head);
+    // 整个代理字符对正好放得下时原样保留。
+    const pairFits = "a".repeat(MAX_BANK_INPUT_ECHO_LENGTH - 2);
+    expect(bankEchoValue(`${pairFits}😀b`)).toBe(`${pairFits}😀`);
+    // 上限之前的不受影响：只有边界上那一个会被去掉。
+    const inner = "a".repeat(MAX_BANK_INPUT_ECHO_LENGTH - 2);
+    expect(bankEchoValue(`${inner}😀bcdef`)).toBe(`${inner}😀`);
   });
 });
