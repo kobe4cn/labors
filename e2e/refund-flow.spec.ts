@@ -207,6 +207,9 @@ async function expectRefundCardRows(
   await expect(
     refundCard.getByText("Service Fee", { exact: true }).locator(".."),
   ).toContainText(nzd(feeRefund.amount));
+  // 退款后不再显示带「Total due」的价格卡（#783；过期单同理），免得
+  // 账本净额为 0 的 Service Fee 和合计与退款金额对不上。
+  await expect(page.getByText("Total due", { exact: true })).toHaveCount(0);
 }
 
 /**

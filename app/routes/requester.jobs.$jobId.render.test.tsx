@@ -2349,8 +2349,8 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
 
 describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () => {
   // 没人抢、到点过期的单：loader 下发 refund（金额取自账本的退款分录，
-  // #1574）。过期单不像 cancelled 那样收掉价格明细，所以价格卡（Job 价格
-  // 12000、Service Fee 900、合计）照常在。
+  // #1574）。和 Grab 前取消一样（#783）不渲染带「合计应付」的价格卡：
+  // 退款后 Service Fee 的账本净额是 0，「合计应付」对不上退款金额。
   const EXPIRED_REFUNDED = {
     ...DETAIL,
     status: "expired" as BadgeStatus,
@@ -2385,11 +2385,12 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
       ["Job price", "NZ$120.00"],
       ["Service Fee", "NZ$6.30"],
     ]);
-    // 金额只在价格卡与退款卡里：过期单照常渲染价格明细，所以 NZ$120.00
-    // 全页两次（价格卡、退款卡）；NZ$6.30 是退款卡独有的（价格卡里是
-    // 旧净额 NZ$9.00）。
-    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    // 价格卡不渲染：金额只在退款卡里各出现一次，没有「Total due」，
+    // 也没有价格卡里的旧净额 NZ$9.00。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+    expect(html).not.toContain("Total due");
+    expect(html).not.toContain("NZ$9.00");
     // 没人抢的单没有「开工后放弃」的提示（Service Fee 退了），重新发布
     // 链接照常在。
     expect(textsOf(html, "a")).toContain("Re-publish this job");
@@ -2407,6 +2408,7 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     // 英文文案不出现（字典按语言取，不串）。
     expect(textsOf(html, "h2")).not.toContain("Refunded");
     expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+    expect(html).not.toContain("合计应付");
   });
 });
 

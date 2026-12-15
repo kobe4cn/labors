@@ -1498,10 +1498,12 @@ export default function RequesterJobDetailPage() {
           决定）：Grab 后取消（#893）金额由取消金额卡按账本分行列出，
           Grab 前取消只看下面的退款区（取消后服务费取账本净额会是 0，
           「合计应付」对不上退款金额）；已批准 Variation 一节仍照常显示。
-          两者都没有时整张卡不渲染。 */}
-      {(status !== "cancelled" || approvedVariationCents > 0) && (
+          两者都没有时整张卡不渲染。没人抢、到点过期并已退款的单（#1574）
+          同理，只看下面的退款区。 */}
+      {((status !== "cancelled" && refund === null) ||
+        approvedVariationCents > 0) && (
         <Card>
-          {status !== "cancelled" && (
+          {status !== "cancelled" && refund === null && (
             <PriceBreakdown
               audience="requester"
               jobPriceCents={jobPriceCents}

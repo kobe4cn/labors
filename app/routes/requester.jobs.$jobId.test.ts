@@ -3106,6 +3106,29 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({ jobPriceCents: 11000, serviceFeeCents: 580 });
   });
 
+  it("开工前放弃、回到 open、没人再抢而过期：refund 照样下发整单退款（Service Fee 也退，#1574）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    // 开工前放弃：Job 回 open（不退款），之后到点过期按整单退。本单有
+    // 一条 withdrawn 的 Assignment，但不是开工后放弃，照样显示退款卡。
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.abandon("worker-1", grabbed.id);
+    await expireByRule(job);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      abandonedAfterStart: boolean;
+      refund: { jobPriceCents: number; serviceFeeCents: number } | null;
+    };
+
+    expect(data.status).toBe("expired");
+    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.refund).toEqual({ jobPriceCents: 12000, serviceFeeCents: 630 });
+  });
+
   it("开工后放弃而过期：refund 为 null（Service Fee 不退，只显示重新发布提示，#1574）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
