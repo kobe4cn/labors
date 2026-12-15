@@ -94,10 +94,10 @@ export function requesterNavItems(lang: Lang): {
 /**
  * Operator 侧栏：顺序照 app/routes/dev.ui.tsx 的 operatorNav（jobs、
  * credentials、disputes、payouts 在 config 之前）；Jobs（#840）、资质审核
- * （credentials）与 Dispute（#1292）两档 Operator 都显示，财务专属入口
- * （Payouts 与 Recovery，#375、#1027）只对 finance 显示，权限判断
- * （user.operatorPermission === "finance"，未设按 general，ADR 0006）
- * 由调用方做完再把 isFinance 传进来。
+ * （credentials）、Dispute（#1292）与质保（#1545，紧接 Dispute 之后）两档
+ * Operator 都显示，财务专属入口（Payouts 与 Recovery，#375、#1027）只对
+ * finance 显示、排在质保之后，权限判断（user.operatorPermission ===
+ * "finance"，未设按 general，ADR 0006）由调用方做完再把 isFinance 传进来。
  */
 export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
   const nav: NavItem[] = [];
@@ -118,6 +118,12 @@ export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
     label: t(lang, "common.nav.operator.disputes"),
     icon: Scale,
     to: "/operator/disputes",
+  });
+  nav.push({
+    key: "warranty",
+    label: t(lang, "common.nav.operator.warranty"),
+    icon: ClipboardList,
+    to: "/operator/warranty-claims",
   });
   if (isFinance) {
     nav.push({

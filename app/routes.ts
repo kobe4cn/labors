@@ -84,8 +84,8 @@ export default [
       "routes/operator.disputes.$assignmentId.tsx",
     ),
     // Warranty Claim 队列（#1544，质保 4a/6）：只读，列出 refused /
-    // timedOut / reassigned 的 Claim，链接到详情页；处理表单在 #1546、
-    // 侧栏入口在 #1545。
+    // timedOut / reassigned 的 Claim，链接到详情页；侧栏入口在 #1545
+    // （质保 4b/6，两档 Operator 都显示），处理表单在 #1546。
     route("operator/warranty-claims", "routes/operator.warranty-claims.tsx"),
     route(
       "operator/warranty-claims/:claimId",

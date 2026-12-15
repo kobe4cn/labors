@@ -31,7 +31,8 @@ export default function OperatorLayout() {
 
   // 顺序照 app/routes/dev.ui.tsx 的 operatorNav：jobs、credentials、disputes、
   // payouts 在 config 之前（共用 helper 见 app/ui/role-navs.ts）。/operator/credential
-  // 前缀（不带 s）同时覆盖 /operator/credentials 和 /operator/credential-types。
+  // 前缀（不带 s）同时覆盖 /operator/credentials 和 /operator/credential-types；
+  // /operator/warranty-claims 前缀同时覆盖质保队列和 Claim 详情页（#1545）。
   const nav = operatorNavItems(lang, isFinance);
   let activeKey = "config";
   if (pathname.startsWith("/operator/payouts")) {
@@ -42,6 +43,8 @@ export default function OperatorLayout() {
     activeKey = "credentials";
   } else if (pathname.startsWith("/operator/disputes")) {
     activeKey = "disputes";
+  } else if (pathname.startsWith("/operator/warranty-claims")) {
+    activeKey = "warranty";
   } else if (pathname.startsWith("/operator/jobs")) {
     activeKey = "jobs";
   }
