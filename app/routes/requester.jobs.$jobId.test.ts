@@ -7663,8 +7663,9 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       await seedClaimWithCookie("submit");
     const store = workerRouteState.warrantyClaimStore!;
     const submitted = await store.get(claim!.id);
-    // 路由预检读到的仍是提交中的快照；库里已被别处确认，Core 的条件更新
-    // 落败（WarrantyClaimStateError）。
+    // 路由预检读到的仍是提交中的快照；库里已被别处确认，Core 重读后在
+    // 状态前置判断处抛 WarrantyClaimStateError（没走到 move() 的条件更新
+    // 落败那一支；两支抛同一个错误名，路由映射相同）。
     vi.spyOn(store, "findOpenByAssignment").mockResolvedValue(submitted);
     await warrantyClaims.confirm("requester-1", claim!.id);
     const closedAt = (await store.get(claim!.id))?.closedAt;
