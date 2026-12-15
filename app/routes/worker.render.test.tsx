@@ -251,6 +251,13 @@ describe("workerShellState：pathname → 当前项与标题键（#797）", () =
     });
   });
 
+  it("/worker/warranty-repairs/:claimId 归「我的工单」，不落到「抢单」（#1593）", () => {
+    expect(workerShellState("/worker/warranty-repairs/c1")).toEqual({
+      activeKey: "assignments",
+      titleKey: "common.nav.worker.assignments",
+    });
+  });
+
   it("/worker/earnings 归「收入」，标题与底栏共用导航键（#910）", () => {
     expect(workerShellState("/worker/earnings")).toEqual({
       activeKey: "earnings",
