@@ -32,8 +32,9 @@
 // 第二轮表单换成 Dispute 文案；表单带回页面加载时的打回条数，与当前
 // 值不一致 409（页面过期防护）。
 // #1542（#1484 拆 1/2）加质保区块（intent=raiseWarrantyClaim）：已验收的
-// Job 显示质保到期日与当前未结束的 Warranty Claim；仍在质保期内且没有
-// 未结束的 Claim 时给发起表单。说明在表单层先挡成 400 字段错误，未验收 /
+// Job 显示质保到期日与这张 Assignment 的全部 Warranty Claim（#1543，拆
+// 2/2 起含已结束的，新的在上）；仍在质保期内且没有未结束的 Claim 时给
+// 发起表单。说明在表单层先挡成 400 字段错误，未验收 /
 // 质保期已过 / 已有未结束的 Claim 是 409（conflict + intent + reason）。
 import { useState } from "react";
 import {

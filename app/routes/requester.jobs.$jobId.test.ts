@@ -30,6 +30,7 @@ import type { TranslateContent } from "../core/translation";
 import type { Disputes } from "../core/dispute";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
+import { formatDateTime } from "../i18n/datetime";
 import { jobExpiryRule } from "../core/job-expiry";
 import {
   InMemoryWarrantyClaimStore,
@@ -7338,7 +7339,7 @@ describe("/requester/jobs/:jobId loader：质保区块列出全部 Claim（#1543
     // 隔开一天再发起第二张：两张的发起时间不同，顺序断言才分得清
     // 「按发起时间倒序」和「按写入顺序」。
     workerRouteState.clock!.advance(DAY_MS);
-    await warrantyClaims.raise("requester-1", assignment.id, {
+    const second = await warrantyClaims.raise("requester-1", assignment.id, {
       text: "Second claim, still open",
       lang: "en",
     });
@@ -7371,10 +7372,12 @@ describe("/requester/jobs/:jobId loader：质保区块列出全部 Claim（#1543
       ["Second claim, still open", "open"],
       ["First claim, fixed", "closed"],
     ]);
-    // 发起时间按展示串下发，新的不早于旧的。
-    const [newest, oldest] = result.warranty!.claims;
-    expect(newest!.raisedAtText).not.toBe("");
-    expect(oldest!.raisedAtText).not.toBe("");
+    // 发起时间按展示串下发：每条带自己的发起时间（隔开了一天，两张的
+    // 文案不同，不会都显示同一张的时间）。
+    expect(result.warranty!.claims.map((claim) => claim.raisedAtText)).toEqual([
+      formatDateTime(second.raisedAt, "en"),
+      formatDateTime(first.raisedAt, "en"),
+    ]);
     // 别的 Assignment 的 Claim 不出现；也不下发 workerId、requesterId、
     // assignmentId 或 Date（键集合由 #1542 的用例钉住）。
     const serialized = JSON.stringify(result.warranty);
