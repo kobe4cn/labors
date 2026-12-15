@@ -1,5 +1,6 @@
 // 运营后台 Dispute 证据页的数据拼装（#1211，Dispute 7b/10；#1212 加裁决
-// 状态区块；#1293 加裁决内容与拆分基数）：把一条 Assignment 的历史——裁决状态、完工证据、每次打回
+// 状态区块；#1293 加裁决内容与拆分基数；#1523 加 Check-in 与完工定位）：
+// 把一条 Assignment 的历史——裁决状态、完工证据、每次打回
 // （含打回时的完工照片快照）、全部 Variation、Dispute 说明与照片、聊天
 // 记录——拼成只读视图，供 /operator/disputes/:assignmentId。不做成
 // .server.ts：路由测试要注入内存替身。日期与金额保持原始值（Date /
@@ -16,6 +17,7 @@ import type { Cents } from "../core/money";
 import type {
   Assignment,
   AssignmentStatus,
+  GeoFix,
   LocalizedText,
   Repository,
   User,
@@ -175,6 +177,15 @@ function rulingView(
   };
 }
 
+/**
+ * 证据页下发的定位点：只有经纬度（#1523，#40 决定 2）。精度与采集时间
+ * 本页不用，不下发。坐标是隐私数据：不进日志与报错文案。
+ */
+export interface MapPoint {
+  lat: number;
+  lng: number;
+}
+
 /** 证据页的全部区块。Job 标题取不到时回落 jobId（脏数据不 500）。 */
 export interface DisputeEvidence {
   assignmentId: string;
@@ -189,12 +200,31 @@ export interface DisputeEvidence {
   /** ChatStore 按插入顺序返回，即时间顺序；空数组显示空态。 */
   chat: ChatMessageView[];
   /**
+   * Check-in 与完工时的设备定位（#1523）。没有定位、或定位已过保留期被
+   * 清空（#462）时为 null——页面显示「未提供定位」，不区分这两种。
+   */
+  checkInLocation: MapPoint | null;
+  evidenceLocation: MapPoint | null;
+  /**
    * 拆分基数（#1293）：workerPayableOnAcceptance（Job 价格 + 已批准
    * Variation），页面拆分预览与确认时落账本用同一个基数。Job 读不到
    * （脏数据，外键下不该发生）时 undefined——表单不下发（fail-closed，
    * 不拿 undefined 算账）。
    */
   splitBase?: Cents;
+}
+
+/**
+ * 取定位点的经纬度。落库前 normalizeGeoFix 已校验并四舍五入到 4 位，
+ * 这里只兜住脏数据：纬度或经度不是有限数就当没有定位，一条坏记录不把
+ * 整页变成 500（越界的坐标照常下发，由 loader 决定不拼地图链接）。
+ */
+function mapPointOf(location: GeoFix | undefined): MapPoint | null {
+  if (location === undefined) {
+    return null;
+  }
+  const { lat, lng } = location;
+  return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
 }
 
 /**
@@ -265,5 +295,8 @@ export async function loadDisputeEvidence(
       body: message.body,
       sentAt: message.sentAt,
     })),
+    // Check-in 定位独立于完工证据；完工定位是当前这一版完工证据带的。
+    checkInLocation: mapPointOf(assignment.checkInLocation),
+    evidenceLocation: mapPointOf(assignment.evidence?.location),
   };
 }
