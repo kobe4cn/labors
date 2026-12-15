@@ -1,8 +1,9 @@
 // notificationHref / notificationTextKey 的契约（#654，站内通知 4b）：
 // 跳转表每一格（票面正文）——Requester 的 jobGrabbed /
-// evidenceSubmitted / chatMessage 跳 /requester/jobs/:jobId（chatMessage
-// 只带 assignmentId，jobId 由调用方查库传入，查不到回 null 落回本页）；
-// Worker 的 jobAccepted / chatMessage 跳 /worker/assignments/:assignmentId；
+// evidenceSubmitted 跳 /requester/jobs/:jobId；chatMessage 两个角色都
+// 直达聊天页 /assignments/:assignmentId/chat（#1530 聊天入口 3/3：只凭
+// 事件里的 assignmentId 拼地址，不再查 jobId）；Worker 的 jobAccepted /
+// evidenceRejected 跳 /worker/assignments/:assignmentId；
 // 表里是「—」的格子和 newJobAvailable 一律 null（跳回通知页）。
 // notificationTextKey 对 5 种 kind 各返回一个文案键，穷尽 switch（default
 // 分支赋 never）保证以后加 kind 时 typecheck 报错。
@@ -61,17 +62,9 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-2");
   });
 
-  it("chatMessage：查到 jobId 时 → /requester/jobs/:jobId", () => {
+  it("chatMessage → /assignments/:assignmentId/chat（直达聊天页，不查 jobId，#1530）", () => {
     const event: NotificationEvent = { kind: "chatMessage", assignmentId: "a-3" };
-    expect(
-      notificationHref("requester", event, "j-3"),
-    ).toBe("/requester/jobs/j-3");
-  });
-
-  it("chatMessage：没有 jobId（查不到 Assignment）→ null（跳回通知页）", () => {
-    const event: NotificationEvent = { kind: "chatMessage", assignmentId: "a-3" };
-    expect(notificationHref("requester", event)).toBeNull();
-    expect(notificationHref("requester", event, undefined)).toBeNull();
+    expect(notificationHref("requester", event)).toBe("/assignments/a-3/chat");
   });
 
   it("evidenceRejected：Requester → null（打回通知只发给 Worker，#1175）", () => {
@@ -111,9 +104,9 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBe("/worker/assignments/a-1");
   });
 
-  it("chatMessage → /worker/assignments/:assignmentId", () => {
+  it("chatMessage → /assignments/:assignmentId/chat（直达聊天页，#1530）", () => {
     const event: NotificationEvent = { kind: "chatMessage", assignmentId: "a-2" };
-    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-2");
+    expect(notificationHref("worker", event)).toBe("/assignments/a-2/chat");
   });
 
   it("jobGrabbed：Worker 没有目的地（「—」格）→ null", () => {

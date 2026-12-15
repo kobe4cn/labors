@@ -7,8 +7,8 @@
 // 别人的通知 / 不存在的 id / 恶意 id（allMaliciousStrings + 同名 id 重复
 // + File）一律 404 且不改任何数据（对方的未读数不变）；自己的通知标记
 // 已读并按跳转表 redirect（jobGrabbed / evidenceSubmitted → Job 详情，
-// chatMessage 查到 jobId → Job 详情、查不到 → 回本页，「—」格与
-// newJobAvailable → 回本页）。#655（通知页翻页）：满 20 条且还有更早的
+// chatMessage → 直达聊天页 /assignments/:id/chat、不查库（#1530），
+// 「—」格与 newJobAvailable → 回本页）。#655（通知页翻页）：满 20 条且还有更早的
 // 时给 olderHref（?before=<第 20 条 id>）；非法游标一律回落第一页。
 // #994：翻页中点没有目标页的通知，302 回本页且保留 before；恶意 /
 // 重复 before 回落不带参数的通知页。mock 夹具复用 app/test/worker-routes.ts。
@@ -922,7 +922,7 @@ describe("/requester/notifications action：标记已读并跳转", () => {
     expect(await notifier.unreadCount("requester-1")).toBe(0);
   });
 
-  it("chatMessage：查到 Assignment 的 jobId，302 到 /requester/jobs/:jobId", async () => {
+  it("chatMessage：302 直达聊天页 /assignments/:assignmentId/chat（#1530）", async () => {
     const { action, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
@@ -940,10 +940,12 @@ describe("/requester/notifications action：标记已读并跳转", () => {
 
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
 
-    expect(result.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(result.headers.get("Location")).toBe(
+      `/assignments/${assignment!.id}/chat`,
+    );
   });
 
-  it("chatMessage：查不到 Assignment（已删除等），302 回本通知页", async () => {
+  it("chatMessage：Assignment 已不存在（已删除等）也直接 302 到聊天页，不查库（#1530）", async () => {
     const { action, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const mine = await publish(notifier, "requester-1", {
@@ -954,7 +956,7 @@ describe("/requester/notifications action：标记已读并跳转", () => {
 
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
 
-    expect(result.headers.get("Location")).toBe("/requester/notifications");
+    expect(result.headers.get("Location")).toBe("/assignments/gone-away/chat");
     expect(await notifier.unreadCount("requester-1")).toBe(0);
   });
 
@@ -1086,12 +1088,16 @@ describe("paymentVerificationRequired（#1449）：文案插 Job 标题，点击
 });
 
 describe("/requester/notifications action：翻页中点通知回本页保留 before（#994）", () => {
-  it("chatMessage 查不到 Assignment：表单带 before 时 302 严格回 ?before=<值>", async () => {
+  // chatMessage 改为直达聊天页后（#1530）有了目的地，这一格换成
+  // Requester 没有目的地的 evidenceRejected（打回通知只发给 Worker）。
+  it("evidenceRejected（Requester 没有目的地）：表单带 before 时 302 严格回 ?before=<值>", async () => {
     const { action, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const mine = await publish(notifier, "requester-1", {
-      kind: "chatMessage",
-      assignmentId: "gone-away",
+      kind: "evidenceRejected",
+      jobId: "job-r",
+      assignmentId: "asg-r",
+      disputed: false,
     });
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 

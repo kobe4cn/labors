@@ -3,8 +3,9 @@
 // 请求都测）；列表只按登录用户的 id 查。action：跨站 POST 403 且不动
 // 数据；别人的通知 / 不存在的 id / 恶意 id（allMaliciousStrings + 同名
 // id 重复 + File）一律 404 且不改任何数据；自己的通知标记已读并按
-// 跳转表 redirect（jobAccepted / chatMessage / evidenceRejected →
-// Assignment 详情，jobGrabbed / evidenceSubmitted / newJobAvailable → 回
+// 跳转表 redirect（jobAccepted / evidenceRejected →
+// Assignment 详情，chatMessage → 直达聊天页 /assignments/:id/chat（#1530），
+// jobGrabbed / evidenceSubmitted / newJobAvailable → 回
 // 本页）。#655（通知
 // 页翻页）：满 20 条且还有更早的时给 olderHref（?before=<第 20 条 id>）；
 // 非法游标一律回落第一页。#994：翻页中点没有目标页的通知，302 回本页
@@ -728,7 +729,7 @@ describe("/worker/notifications action：标记已读并跳转", () => {
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 
-  it("chatMessage：302 到 /worker/assignments/:assignmentId", async () => {
+  it("chatMessage：302 直达聊天页 /assignments/:assignmentId/chat（#1530）", async () => {
     const { action, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const mine = await publish(notifier, "worker-1", {
@@ -739,7 +740,7 @@ describe("/worker/notifications action：标记已读并跳转", () => {
 
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
 
-    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-b");
+    expect(result.headers.get("Location")).toBe("/assignments/asg-b/chat");
   });
 
   it("jobGrabbed / evidenceSubmitted / newJobAvailable（Worker 没有目的地）：302 回本通知页，仍标记已读", async () => {
@@ -821,7 +822,7 @@ describe("/worker/notifications action：翻页中点通知回本页保留 befor
     expect(plainResult.headers.get("Location")).toBe("/worker/notifications");
   });
 
-  it("有目标页的通知（chatMessage）：带 before 也不拼，302 仍到 Assignment 详情", async () => {
+  it("有目标页的通知（chatMessage）：带 before 也不拼，302 仍直达聊天页", async () => {
     const { action, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const mine = await publish(notifier, "worker-1", {
@@ -834,7 +835,7 @@ describe("/worker/notifications action：翻页中点通知回本页保留 befor
       actionArgs(idBeforeForm(mine, "6"), { Cookie: cookie }),
     );
 
-    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-b");
+    expect(result.headers.get("Location")).toBe("/assignments/asg-b/chat");
   });
 
   /**
