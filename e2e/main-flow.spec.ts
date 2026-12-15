@@ -30,7 +30,7 @@ import {
   localDayKey,
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
-import { pool, repo } from "./support/db";
+import { pool, repo, warrantyClaims } from "./support/db";
 import { stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -9813,5 +9813,273 @@ test.describe.serial("主链路", () => {
     } finally {
       await claimWorkerContext.close();
     }
+  });
+
+  // #1595（质保 5c/6，#1488 拆 3/3）：另派返修全程。造数走真实命令：新建
+  // 一个原 Worker，发布一张单、Grab + Check-in、提交完工证据、Requester
+  // 验收（质保区块只在已验收时显示，#1593 / #1546 那两张只 Check-in 的单
+  // 不行），Requester 发起 Claim、原 Worker 拒绝。然后财务从侧栏进队列把
+  // 它另派给 worker-2（NZ$50）→ worker-2 从「我的工单」的 Repairs 分组进
+  // 返修单页提交 → requester-1 在 Job 详情看到「另派返修已提交」，点「确认
+  // 返修完成」后 Claim closed，返修费两条账入账（GUARANTEE →
+  // PAYABLE:worker-2、RECOVERY:<原 Worker> → GUARANTEE，各 5000）；确认
+  // 之前这张单的账本条数不变。验收会给新 Worker 多出一笔 Payout、确认会
+  // 记账，所以排在主链路最后，不影响前面 Payout / Recovery 的金额断言。
+  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变（#1595）", async () => {
+    const claimWorkerPhone = "+64210000164";
+    const claimWorker = await repo.createUser({
+      phone: claimWorkerPhone,
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty reassign confirm job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const description = "The cabinet door has come loose again";
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      description,
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    const claimId = claim.id;
+    const repairUrl = `/worker/warranty-repairs/${claimId}`;
+
+    // 账本基线：这张单此时的条数（发布、验收的分录都在内）。另派、提交
+    // 返修都不动钱，确认才记两条。
+    const ledgerBefore = await ledgerEntryCountOf(job.id);
+    expect(ledgerBefore).toBeGreaterThan(0);
+    const refused = await warrantyClaims().getForOperator(claimId);
+    expect(refused?.claim.status).toBe("refused");
+    expect(refused?.repair).toBeUndefined();
+
+    // 1. 财务（operator-1）从侧栏进质保队列：按 Job 标题找到唯一一行，状态
+    //    Refused；点标题进详情。复用登好的 operatorPage（再登录会撞发码 60
+    //    秒限频）；单跑（-g 过滤）时落在 /login 才补登，已登录但页头不是
+    //    Finance 档位时同样补登（写法同 #1546 / #1593）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/categories");
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", "/operator/categories");
+      await operator.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+    const nav = operator.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await nav.getByRole("link", { name: "Warranty claims", exact: true }).click();
+    await expect(operator).toHaveURL(/\/operator\/warranty-claims$/);
+    const row = operator.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    const cells = row.locator("td");
+    await expect(cells).toHaveCount(5);
+    await expect(cells.nth(3)).toHaveText(/^Refused$/);
+    await cells
+      .nth(0)
+      .getByRole("link", { name: jobTitle, exact: true })
+      .click();
+    await expect(operator).toHaveURL(
+      new RegExp(`/operator/warranty-claims/${claimId}$`),
+    );
+
+    // 2. 另派给 worker-2、返修费 50：点「Reassign」后回到同一地址，返修单卡
+    //    出现。另派只占 Guarantee 额度、不记账：账本条数不变，Claim 是
+    //    reassigned、返修单 assigned。
+    await operator.getByLabel("Worker id", { exact: true }).fill("worker-2");
+    await operator.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
+    await operator.getByRole("button", { name: "Reassign", exact: true }).click();
+    const repairCardHeading = operator.getByRole("heading", {
+      name: "Reassigned repair",
+      exact: true,
+    });
+    await expect(repairCardHeading).toHaveCount(1);
+    expect(await ledgerEntryCountOf(job.id)).toBe(ledgerBefore);
+    const assigned = await warrantyClaims().getForOperator(claimId);
+    expect(assigned?.claim.status).toBe("reassigned");
+    expect(assigned?.repair?.status).toBe("assigned");
+    expect(assigned?.repair?.workerId).toBe("worker-2");
+
+    // 3. worker-2 从侧栏点「Assignments」进列表（复用登好的 worker2Page，单跑
+    //    时落在 /login 才补登录）：「Repairs」小节标题恰好一个，指向这张返修
+    //    单的卡片恰好一个，卡上有 Job 标题、NZ$50.00 和状态 Assigned。整场
+    //    跑时列表里还有 #1593 留下的另一张返修单，所以只按地址认这一张。
+    const worker2 = worker2Page!;
+    await worker2.goto("/worker/me");
+    if (worker2.url().includes("/login")) {
+      await login(worker2, WORKER2_PHONE, "/worker/me");
+    }
+    await worker2
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Assignments", exact: true })
+      .click();
+    await expect(worker2).toHaveURL(/\/worker\/assignments$/);
+    await expect(
+      worker2.getByRole("heading", { name: "Repairs", exact: true }),
+    ).toHaveCount(1);
+    const repairCard = worker2.locator(`a[href="${repairUrl}"]`);
+    await expect(repairCard).toHaveCount(1);
+    await expect(repairCard.getByText(jobTitle, { exact: true })).toHaveCount(1);
+    await expect(repairCard.getByText("NZ$50.00", { exact: true })).toHaveCount(1);
+    await expect(repairCard.getByText("Assigned", { exact: true })).toHaveCount(1);
+
+    // 4. 点卡进返修单页：状态 Assigned、返修费 NZ$50.00；点「Submit repair」
+    //    后回到同一地址，状态 Submitted、出现等发单方确认的提示，提交按钮
+    //    为 0。提交不写账本（返修费等 Requester 确认才付）：账本条数仍不变。
+    await repairCard.click();
+    await expect(worker2).toHaveURL(new RegExp(`${repairUrl}$`));
+    const detailRows = worker2.locator("dl");
+    await expect(detailRows).toHaveCount(1);
+    const detail = (label: string) =>
+      detailRows
+        .locator("dt", { hasText: new RegExp(`^${label}$`) })
+        .locator("..")
+        .locator("dd");
+    await expect(detail("Repair fee")).toHaveText(/^NZ\$50\.00$/);
+    await expect(detail("Status")).toHaveText(/^Assigned$/);
+    const submit = worker2.getByRole("button", {
+      name: "Submit repair",
+      exact: true,
+    });
+    await expect(submit).toHaveCount(1);
+    await submit.click();
+    await expect(detail("Status")).toHaveText(/^Submitted$/);
+    await expect(
+      worker2.getByText(
+        "Submitted. Waiting for the requester to confirm the repair.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(submit).toHaveCount(0);
+    expect(await ledgerEntryCountOf(job.id)).toBe(ledgerBefore);
+    const submitted = await warrantyClaims().getForOperator(claimId);
+    expect(submitted?.claim.status).toBe("reassigned");
+    expect(submitted?.repair?.status).toBe("submitted");
+
+    // 5. requester-1 打开 Job 详情（复用登好的 requesterPage）：质保区块恰好
+    //    一个，只有这一条 Claim，状态「Reassigned repair submitted, waiting
+    //    for your review」、说明是发起时写的；「Confirm repair is done」在
+    //    这条里恰好一个。reassigned 不算未结束的 Claim，期内的发起表单和它
+    //    同时出现（区块里的按钮依次是确认、发起）。
+    const requester = requesterPage!;
+    const detailUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(detailUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, detailUrl);
+    }
+    const warrantyHeading = requester.getByRole("heading", {
+      level: 2,
+      name: "Warranty",
+      exact: true,
+    });
+    await expect(warrantyHeading).toHaveCount(1);
+    const warrantyCard = warrantyHeading.locator("..");
+    const claims = warrantyCard.getByRole("listitem");
+    await expect(claims).toHaveCount(1);
+    const claimItem = claims.nth(0);
+    const submittedStatus = claimItem.getByText(
+      "Reassigned repair submitted, waiting for your review",
+      { exact: true },
+    );
+    await expect(submittedStatus).toBeVisible();
+    await expect(claimItem.getByText(description, { exact: true })).toHaveCount(1);
+    const confirmButton = claimItem.getByRole("button", {
+      name: "Confirm repair is done",
+      exact: true,
+    });
+    await expect(confirmButton).toHaveCount(1);
+    await expect(warrantyCard.getByRole("button")).toHaveText([
+      "Confirm repair is done",
+      "Request a Warranty Claim",
+    ]);
+
+    // zh-CN（确认前看）：状态「另派返修已提交，等你确认」，按钮「确认返修
+    // 完成」恰好一个，英文按钮不出现（看完切回 en）。
+    await switchLang(requester, "zh-CN", detailUrl);
+    const zhHeading = requester.getByRole("heading", {
+      level: 2,
+      name: "质保",
+      exact: true,
+    });
+    await expect(zhHeading).toHaveCount(1);
+    const zhClaims = zhHeading.locator("..").getByRole("listitem");
+    await expect(zhClaims).toHaveCount(1);
+    await expect(
+      zhClaims.nth(0).getByText("另派返修已提交，等你确认", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      zhClaims.nth(0).getByRole("button", { name: "确认返修完成", exact: true }),
+    ).toHaveCount(1);
+    await expect(confirmButton).toHaveCount(0);
+    await switchLang(requester, "en", detailUrl);
+    await expect(confirmButton).toHaveCount(1);
+
+    // 6. 点之前再记一次账本条数和 Job / Assignment 的状态（确认前不变）。
+    expect(await ledgerEntryCountOf(job.id)).toBe(ledgerBefore);
+    const jobStatusBefore = (await repo.getJob(job.id))?.status;
+    expect(jobStatusBefore).toBe("grabbed");
+
+    // 7. 点「Confirm repair is done」：重定向回本页，这条 Claim 的状态变
+    //    「Warranty Claim closed」，这条里的按钮数为 0；区块里只剩发起表单的
+    //    提交按钮（仍在质保期内）。刷新后不变（已落库）。
+    await confirmButton.click();
+    const closedStatus = claimItem.getByText("Warranty Claim closed", {
+      exact: true,
+    });
+    await expect(requester).toHaveURL(detailUrl);
+    await expect(closedStatus).toBeVisible();
+    await expect(claims).toHaveCount(1);
+    await expect(claimItem.getByRole("button")).toHaveCount(0);
+    await expect(warrantyCard.getByText("Reassigned repair submitted, waiting for your review")).toHaveCount(0);
+    await expect(confirmButton).toHaveCount(0);
+    await expect(warrantyCard.getByRole("button")).toHaveText([
+      "Request a Warranty Claim",
+    ]);
+    await requester.reload();
+    await expect(warrantyHeading).toHaveCount(1);
+    await expect(claims).toHaveCount(1);
+    await expect(closedStatus).toBeVisible();
+    await expect(claimItem.getByRole("button")).toHaveCount(0);
+
+    // 8. 账本：这张单恰好多了两条——返修费 GUARANTEE → PAYABLE:worker-2
+    //    5000 恰好一条，RECOVERY:<原 Worker> → GUARANTEE 5000 恰好一条；
+    //    没有别的分录。Claim 是 closed、返修单 completed；Job 仍是
+    //    grabbed、Assignment 仍是 accepted。
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    const repairFee = entries.filter(
+      (entry) => entry.to === "PAYABLE:worker-2" && entry.amount === 5000,
+    );
+    expect(repairFee).toHaveLength(1);
+    expect(repairFee[0]?.from).toBe("GUARANTEE");
+    const recovery = entries.filter(
+      (entry) =>
+        entry.from === `RECOVERY:${claimWorker.id}` && entry.to === "GUARANTEE",
+    );
+    expect(recovery).toHaveLength(1);
+    expect(recovery[0]?.amount).toBe(5000);
+    const closed = await warrantyClaims().getForOperator(claimId);
+    expect(closed?.claim.status).toBe("closed");
+    expect(closed?.repair?.status).toBe("completed");
+    expect((await repo.getJob(job.id))?.status).toBe(jobStatusBefore);
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("accepted");
+
+    // zh-CN：状态「返修申请已关闭」，没有确认按钮，英文状态不出现（看完
+    // 切回 en，不把语言偏好漏给别的 spec）。
+    await switchLang(requester, "zh-CN", detailUrl);
+    await expect(zhHeading).toHaveCount(1);
+    await expect(zhClaims).toHaveCount(1);
+    await expect(
+      zhClaims.nth(0).getByText("返修申请已关闭", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      requester.getByRole("button", { name: "确认返修完成", exact: true }),
+    ).toHaveCount(0);
+    await expect(requester.getByText("Warranty Claim closed")).toHaveCount(0);
+    await switchLang(requester, "en", detailUrl);
+    await expect(closedStatus).toBeVisible();
   });
 });
