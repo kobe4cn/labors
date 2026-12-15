@@ -9069,15 +9069,22 @@ test.describe.serial("主链路", () => {
     });
     await expect(transferForm).toHaveCount(1);
     await expect(failForm).toHaveCount(1);
-    // 全批登记的两个表单（#1442）在表格上方，不带 lineId：按按钮区分。
-    const batchTransferForm = page.locator("form").filter({
-      has: page.getByRole("button", { name: "Mark all as transferred", exact: true }),
-    });
-    const batchFailForm = page.locator("form").filter({
-      has: page.getByRole("button", { name: "Mark all as transfer failed", exact: true }),
-    });
+    // 全批登记的两个表单（#1442）在表格上方，不带 lineId：按 hidden intent
+    // 区分——按钮文案随语言变，第三批切到 zh-CN 后还要用同一个定位。
+    const batchTransferForm = page.locator(
+      'form:has(input[name="intent"][value="batch-paid"])',
+    );
+    const batchFailForm = page.locator(
+      'form:has(input[name="intent"][value="batch-failed"])',
+    );
     await expect(batchTransferForm).toHaveCount(1);
     await expect(batchFailForm).toHaveCount(1);
+    await expect(batchTransferForm.getByRole("button")).toHaveText(
+      "Mark all as transferred",
+    );
+    await expect(batchFailForm.getByRole("button")).toHaveText(
+      "Mark all as transfer failed",
+    );
 
     // 「全批转账失败」不填原因：400，原因必填的固定文案；这一行仍是待
     // 转账，一行都没登记。
