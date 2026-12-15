@@ -8846,4 +8846,122 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Page not found" }),
     ).toBeVisible();
   });
+
+  // #1570（#1486 拆 3/3，照 #1486 的 Scenario 从列表走到接受，票面
+  // Browser check 的沉淀）：Requester 发起 Claim 后，worker-1 从导航进
+  //「我的工单」，这一行带「质保待处理」徽章（别的行没有）；点进详情是
+  // #1569 的返修区块，点「Accept repair」后变「Repair in progress」、
+  // 按钮消失；回到列表徽章消失。另造一张已验收的单，不复用主链路那张
+  //（2b 用例跑完它留着一张 accepted 的 Claim，同一 Assignment 至多一张
+  // 未结束的 Claim，发不了新的）；排在 describe 最后，多出的一条 Payout
+  // 不影响前面收入 / Payout 页的断言。
+  test("worker-1 从导航进「我的工单」看到质保待处理徽章，点进详情接受返修，回到列表徽章消失（#1570）", async () => {
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E warranty list badge job",
+    );
+    const assignment = await grabAndCheckIn("worker-1", job.id);
+    await submitEvidence("worker-1", assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+
+    // Requester 在 Job 详情的质保区块发起 Claim（写法同 #1569 的用例）。
+    const requester = requesterPage!;
+    const requesterUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(requesterUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, requesterUrl);
+    }
+    const description = requester.getByLabel("What needs fixing");
+    await expect(description).toBeVisible();
+    await description.fill("The cabinet door will not close");
+    await requester
+      .getByRole("button", { name: "Request a Warranty Claim" })
+      .click();
+    await expect(
+      requester.getByText("Waiting for Worker response", { exact: true }),
+    ).toBeVisible();
+
+    // Worker 从导航点「Assignments」进列表（不直接敲地址）。复用前面
+    // 用例登好的 worker-1 会话（发码 60 秒限频）；单跑（-g 过滤）时前面
+    // 用例被跳过，落在 /login 才补登录。
+    const page = workerPage!;
+    await page.goto("/worker/me");
+    if (page.url().includes("/login")) {
+      await login(page, WORKER_PHONE, "/worker/me");
+      await page.goto("/worker/me");
+    }
+    const myAssignments = page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Assignments", exact: true });
+    await myAssignments.click();
+    await expect(page).toHaveURL(/\/worker\/assignments$/);
+
+    // 1. 这一行的卡片恰好一张，带「质保待处理」徽章；整页只有这一个
+    //    徽章（worker-1 别的行都没有）。
+    const card = page.locator(
+      `a[href="/worker/assignments/${assignment.id}"]`,
+    );
+    await expect(card).toHaveCount(1);
+    const badge = card.getByTestId("warranty-pending-badge");
+    await expect(badge).toHaveText("Warranty Claim pending");
+    await expect(page.getByTestId("warranty-pending-badge")).toHaveCount(1);
+
+    // zh-CN：同一行的徽章是「质保待处理」，英文文案不出现（看完切回
+    // en，不把语言偏好漏给后面的用例）。
+    const listUrl = "/worker/assignments";
+    await switchLang(page, "zh-CN", listUrl);
+    await expect(card).toHaveCount(1);
+    await expect(badge).toHaveText("质保待处理");
+    await expect(page.getByText("Warranty Claim pending")).toHaveCount(0);
+    await switchLang(page, "en", listUrl);
+    await expect(card).toHaveCount(1);
+    await expect(badge).toHaveText("Warranty Claim pending");
+
+    // 2. 点进这一行：详情页的返修区块（三级标题「Warranty Claim」恰好
+    //    一个）显示说明、状态「Waiting for your response」和「Accept
+    //    repair」「Refuse」两个按钮，各恰好一个。
+    await card.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/worker/assignments/${assignment.id}$`),
+    );
+    const blockTitle = page.getByRole("heading", {
+      level: 3,
+      name: "Warranty Claim",
+      exact: true,
+    });
+    await expect(blockTitle).toHaveCount(1);
+    const warrantyCard = blockTitle.locator("..");
+    const claim = warrantyCard.getByRole("listitem");
+    await expect(claim).toHaveCount(1);
+    await expect(
+      claim.getByText("The cabinet door will not close"),
+    ).toBeVisible();
+    await expect(
+      claim.getByText("Waiting for your response", { exact: true }),
+    ).toBeVisible();
+    const accept = page.getByRole("button", { name: "Accept repair" });
+    const refuse = page.getByRole("button", { name: "Refuse", exact: true });
+    await expect(accept).toHaveCount(1);
+    await expect(refuse).toHaveCount(1);
+
+    // 3. 点「Accept repair」：状态变「Repair in progress」，两个按钮都消失。
+    await accept.click();
+    await expect(
+      claim.getByText("Repair in progress", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      claim.getByText("Waiting for your response", { exact: true }),
+    ).toHaveCount(0);
+    await expect(accept).toHaveCount(0);
+    await expect(refuse).toHaveCount(0);
+
+    // 4. 从导航回到列表：这一行仍在（恰好一张，状态还是 Accepted），
+    //    徽章不在了。
+    await myAssignments.click();
+    await expect(page).toHaveURL(/\/worker\/assignments$/);
+    await expect(card).toHaveCount(1);
+    await expect(card.getByText("Accepted", { exact: true })).toBeVisible();
+    await expect(card.getByTestId("warranty-pending-badge")).toHaveCount(0);
+    await expect(page.getByTestId("warranty-pending-badge")).toHaveCount(0);
+  });
 });

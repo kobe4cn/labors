@@ -16,6 +16,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.assignments";
 import { RecordingTranslator } from "../core/fakes/translation";
+import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
+import { countingProxy } from "../test/counting-proxy";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -486,5 +488,145 @@ describe("/worker/assignments loader：标题译文（#808）", () => {
     expect(result.completed[0].title).toBe("House cleaning");
     expect(result.completed[0].translatedTitle).toBeUndefined();
     warn.mockRestore();
+  });
+});
+
+/** loader 下发的已完成组的一行（值用宽类型，便于断言「有没有某个键」）。 */
+type CompletedRow = Record<string, unknown>;
+
+type LoadResult = Awaited<ReturnType<typeof loadAssignments>>;
+
+describe("/worker/assignments loader：质保待处理标记（#1570）", () => {
+  // 已验收的单上由 requester-1 发起一张 open 的 Claim。
+  const raiseClaim = (
+    warrantyClaims: LoadResult["warrantyClaims"],
+    assignmentId: string,
+  ) =>
+    warrantyClaims.raise("requester-1", assignmentId, {
+      text: "The shelf is loose.",
+      lang: "en",
+    });
+
+  it("open 的 Claim：那一行带 hasOpenWarrantyClaim: true；没有 Claim、accepted、repairSubmitted、refused 的行都没有这个键", async () => {
+    const { loader, commitLogin, marketplace, warrantyClaims } =
+      await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // slot 0–4 错开时间窗（#479：同一 Worker 抢重叠单会被拦截）。
+    const openId = await seedAcceptedAssignment(marketplace, "Open claim", 0);
+    const acceptedId = await seedAcceptedAssignment(
+      marketplace,
+      "Accepted claim",
+      1,
+    );
+    const repairSubmittedId = await seedAcceptedAssignment(
+      marketplace,
+      "Repair submitted claim",
+      2,
+    );
+    const refusedId = await seedAcceptedAssignment(
+      marketplace,
+      "Refused claim",
+      3,
+    );
+    const noClaimId = await seedAcceptedAssignment(
+      marketplace,
+      "No claim",
+      4,
+    );
+    await raiseClaim(warrantyClaims, openId);
+    await warrantyClaims.accept(
+      "worker-1",
+      (await raiseClaim(warrantyClaims, acceptedId)).id,
+    );
+    // submitRepair 要求 Claim 已是 accepted（直接从 open 调会抛
+    // WarrantyClaimStateError），先 accept 再提交返修。
+    const repairSubmittedClaim = await raiseClaim(
+      warrantyClaims,
+      repairSubmittedId,
+    );
+    await warrantyClaims.accept("worker-1", repairSubmittedClaim.id);
+    await warrantyClaims.submitRepair("worker-1", repairSubmittedClaim.id);
+    await warrantyClaims.refuse(
+      "worker-1",
+      (await raiseClaim(warrantyClaims, refusedId)).id,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+      completed: CompletedRow[];
+    };
+
+    // 五张单都已验收，都在已完成组；先确认目标行存在且唯一（五种行各
+    // 恰好一条），再做「没有这个键」的否定断言（#1101）。
+    expect(result.completed).toHaveLength(5);
+    const rowOf = new Map(result.completed.map((row) => [row.id, row]));
+    const respondedOrNoClaim = [
+      acceptedId,
+      repairSubmittedId,
+      refusedId,
+      noClaimId,
+    ];
+    for (const id of [openId, ...respondedOrNoClaim]) {
+      expect(rowOf.has(id)).toBe(true);
+    }
+    // 待处理只认 status === "open"（不是 OPEN_WARRANTY_CLAIM_STATUSES：
+    // accepted / repairSubmitted 已回应过）：整行比对，只多这一个键，
+    // Claim 的说明等不下发。
+    expect(rowOf.get(openId)).toEqual({
+      id: openId,
+      title: "Open claim",
+      status: "accepted",
+      isDelivery: false,
+      hasOpenWarrantyClaim: true,
+    });
+    for (const id of respondedOrNoClaim) {
+      expect(Object.hasOwn(rowOf.get(id)!, "hasOpenWarrantyClaim")).toBe(false);
+    }
+  });
+
+  it("Claim 查询次数不随 Assignment 数量增长：1 张和 6 张已验收单（各带一张 Claim）时 store 调用相同，都是 { listByWorker: 1 }", async () => {
+    const storeCounted = countingProxy(
+      new InMemoryWarrantyClaimStore(workerRouteState.repo!),
+    );
+    workerRouteState.warrantyClaimStore = storeCounted.proxy;
+    const { loader, commitLogin, marketplace, warrantyClaims } =
+      await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 一张已验收的单 + 一张 open 的 Claim（slot 错开时间窗，#479）。
+    const seedClaimed = async (slot: number) => {
+      const id = await seedAcceptedAssignment(
+        marketplace,
+        `Claimed job ${slot}`,
+        slot,
+      );
+      await raiseClaim(warrantyClaims, id);
+    };
+    await seedClaimed(0);
+
+    // 造数的调用不计入：每次跑 loader 之前清零，跑完断言整份调用表。
+    const countLoader = async () => {
+      storeCounted.reset();
+      const result = (await loader(
+        loaderArgs({ Cookie: cookie }),
+      )) as unknown as { completed: CompletedRow[] };
+      return {
+        calls: { ...storeCounted.calls },
+        flagged: result.completed.filter(
+          (row) => row.hasOpenWarrantyClaim === true,
+        ).length,
+      };
+    };
+    const withOne = await countLoader();
+    expect(withOne.flagged).toBe(1);
+
+    for (let slot = 1; slot < 6; slot++) {
+      await seedClaimed(slot);
+    }
+    const withSix = await countLoader();
+
+    expect(withSix.flagged).toBe(6);
+    expect(withOne.calls).toEqual({ listByWorker: 1 });
+    expect(withSix.calls).toEqual({ listByWorker: 1 });
   });
 });

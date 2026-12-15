@@ -8,10 +8,13 @@
 // 门面按查看者裁剪地址，这里只需要标题，且要含全部状态（不只 open）。
 // #334：PageHeader 下另有本人的未结 Recovery 余额提示（loader 只下发
 // recoveryOutstanding 一个数字，见 loader 注释）。
+// #1570：有 open 状态 Warranty Claim 的单在卡片上带「质保待处理」徽章
+//（点进详情页是 #1569 的返修区块）；Claim 只按 Worker 一次查回。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.assignments";
 
 import { requireRole } from "../auth/session.server";
+import { getServerWarrantyClaimStore } from "../core/marketplace.server";
 import type { AssignmentStatus } from "../core/ports";
 import { outstandingRecovery } from "../core/recovery";
 import { getServerRepository } from "../db/repository.server";
@@ -21,6 +24,7 @@ import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Card } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
+import { AlertTriangle } from "../ui/icons";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
@@ -45,6 +49,12 @@ type AssignmentListRow = {
    * 返回 undefined，此时不写这个键，卡片照常显示原标题。
    */
   translatedTitle?: string;
+  /**
+   * 这一单有等本人回应的 Warranty Claim（#1570）：只认 open 状态，
+   * accepted / repairSubmitted 已经回应过、不算待处理。只在为 true 时写
+   * 这个键（同 translatedTitle），Claim 的说明等内容不下发。
+   */
+  hasOpenWarrantyClaim?: boolean;
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -52,12 +62,22 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request, { user });
   const repo = getServerRepository();
-  const [jobs, assignments, ledgerEntries] = await Promise.all([
+  const [jobs, assignments, ledgerEntries, claims] = await Promise.all([
     repo.listJobs(),
     repo.listAssignments(),
     repo.listLedgerEntries(),
+    // #1570：本人的 Claim 一次查回再在内存里挑 open 的，不逐行查
+    //（查库次数不随单数增长）。
+    getServerWarrantyClaimStore().listByWorker(user.id),
   ]);
   const rows = workerAssignmentRows(user.id, jobs, assignments);
+  // 待处理只认 status === "open"，不用 OPEN_WARRANTY_CLAIM_STATUSES
+  //（它含 accepted / repairSubmitted，那时 Worker 已经回应过了）。
+  const pendingWarrantyAssignmentIds = new Set(
+    claims
+      .filter((claim) => claim.status === "open")
+      .map((claim) => claim.assignmentId),
+  );
   // 标题按阅读者语言带译文（#808）：行带原文语言 titleLang（取自
   // job.description.lang，与 #807 详情页一致）。逐条串行（for…of +
   // await，不用 Promise.all）——缓存的 getOrCreate 在事务里占着连接调
@@ -83,6 +103,9 @@ export async function loader({ request }: Route.LoaderArgs) {
       );
       if (translated !== undefined) {
         listRow.translatedTitle = translated;
+      }
+      if (pendingWarrantyAssignmentIds.has(row.id)) {
+        listRow.hasOpenWarrantyClaim = true;
       }
       listRows.push(listRow);
     }
@@ -154,6 +177,21 @@ function Section({
                       />
                     </span>
                   </div>
+                  {/* 质保待处理（#1570）：Claim 状态不是 AssignmentStatus，
+                      StatusBadge 收不进，照它 warning 色调的样子写。放在
+                      标题行下面单独一行：en 文案比状态徽章宽得多，放到
+                      右侧在 390 下会把标题挤成两行碎字。 */}
+                  {row.hasOpenWarrantyClaim ? (
+                    <div className="mt-2">
+                      <span
+                        data-testid="warranty-pending-badge"
+                        className="bg-warning-soft text-warning inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-semibold"
+                      >
+                        <AlertTriangle size={14} />
+                        {t(lang, "worker.assignments.warrantyPending")}
+                      </span>
+                    </div>
+                  ) : null}
                 </Card>
               </Link>
             </li>
