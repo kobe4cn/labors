@@ -52,7 +52,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:
     "永久豁免：路由经 app/operator/payout-batch.server.ts 的 loadFinancePayoutBatch 间接调用，路由模块里不直接出现",
-  getLedger: "永久豁免：只读查询（财务 Operator 查账本），不产生业务效果，目前没有页面和脚本在调",
   getJobContact: "永久豁免：只读查询，不产生业务效果；只有 scripts/smoke-prod.ts 的泄露检查（#802）在调",
   listOpenJobs: "永久豁免：只读查询，不产生业务效果；只有 scripts/smoke-prod.ts 的泄露检查（#802）在调",
 };

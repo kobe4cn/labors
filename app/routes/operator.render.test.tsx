@@ -474,6 +474,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
       ["/operator/warranty-claims", true],
       ["/operator/payouts", false],
       ["/operator/recoveries", false],
+      ["/operator/reconciliation", false],
       ["/operator/categories", false],
     ]);
   });

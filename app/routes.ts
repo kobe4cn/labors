@@ -67,6 +67,10 @@ export default [
     // Recovery 处理页（#1026，Recovery 处理 4/5）：财务 Operator 按
     // Worker 的未结欠款核销 / 收回 / 标催收中，财务门禁（ADR 0006）。
     route("operator/recoveries", "routes/operator.recoveries.tsx"),
+    // 财务对账页（#1446）：四组对账数据，只读，财务门禁（ADR 0006）。
+    // 布局 loader 只挡非 Operator 且与页面 loader 并行，页面 loader 自己
+    // requireOperator(request, "finance")。
+    route("operator/reconciliation", "routes/operator.reconciliation.tsx"),
     // Tier 规则配置页（#604）：四档晋升门槛与并发上限，整体保存。
     route("operator/tiers", "routes/operator.tiers.tsx"),
     // 开放阶段时长配置页（#737）：Favorite 专属期与 Priority Window 的分钟数。

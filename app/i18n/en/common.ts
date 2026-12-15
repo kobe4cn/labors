@@ -156,6 +156,7 @@ export default {
   "common.nav.operator.credentials": "Credential review",
   "common.nav.operator.payouts": "Payouts & reconciliation",
   "common.nav.operator.recoveries": "Recovery",
+  "common.nav.operator.reconciliation": "Reconciliation",
   "common.nav.operator.config": "Settings",
   "common.nav.operator.users": "Users",
   "common.operator.permission.general": "General",
