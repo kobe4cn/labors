@@ -27,6 +27,11 @@ const zhCN: Record<keyof typeof enOperatorReconciliation, string> = {
   "operator.reconciliation.overRecovered.title": "未结 < 0",
   "operator.reconciliation.overRecovered.description":
     "这些工人被扣回的比欠的多：Recovery 余额为正。",
+  // 缺银行账户的待付（#1448）：只是清单，没有对照值，不参与标红。
+  "operator.reconciliation.group.missingBankAccount": "缺银行账户的待付",
+  "operator.reconciliation.missingBankAccount.description":
+    "这些工人有待打款余额，但没有填写银行账户，不计入任何打款批次；补填后随下一次打款一起转出。",
+  "operator.reconciliation.missingBankAccount.empty": "没有缺银行账户的待付。",
 };
 
 export default zhCN;

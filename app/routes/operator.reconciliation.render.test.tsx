@@ -1,6 +1,8 @@
 // 对账页渲染测试（#1498，#1446 拆 2/2）：四组的标题与三列表头、金额带
 // NZ$ 前缀、Worker 显示名字不显示 id、PAIDOUT 说明、有差异的组标红并显示
-// 「有差异」、Recovery 组列出「未结 < 0」的 Worker。写法照
+// 「有差异」、Recovery 组列出「未结 < 0」的 Worker；Recovery 之后的一组
+//「缺银行账户的待付」（#1448）：Worker / 金额两列、末行合计、空状态、
+// 只是清单不标红。写法照
 // app/routes/operator.payouts.render.test.tsx（createRoutesStub +
 // hydrationData）；loader 数据直接手造，组件渲染不碰库。
 // 仓库没有 testing-library：按元素取表格、表头、标题后逐个比对，不在整段
@@ -29,7 +31,7 @@ const MISSING_EMPTY: Reconciliation["missingBankAccount"] = {
   total: 0,
 };
 
-/** 正常数据：四组都对得上。 */
+/** 正常数据：四组都对得上，也没有缺银行账户的待付。 */
 const CLEAN: Reconciliation = {
   payoutPending: {
     total: { ledger: 10_000, expected: 10_000, diff: 0 },
@@ -48,6 +50,18 @@ const CLEAN: Reconciliation = {
     overRecovered: [],
   },
   missingBankAccount: MISSING_EMPTY,
+};
+
+/** 两位 Worker 缺银行账户：应付进不了批次，列在最后一组。 */
+const MISSING_ACCOUNT: Reconciliation = {
+  ...CLEAN,
+  missingBankAccount: {
+    byWorker: [
+      { workerId: "worker-1", amount: 12_000 },
+      { workerId: "worker-2", amount: 5_500 },
+    ],
+    total: 17_500,
+  },
 };
 
 /** 批次行是 pending、账本里没有 PAYOUT_PENDING 条目：只有 PAYOUT_PENDING 组有差异。 */
@@ -108,6 +122,7 @@ function text(fragment: string): string {
     .replaceAll("&lt;", "<")
     .replaceAll("&gt;", ">")
     .replaceAll("&amp;", "&")
+    .replaceAll("&#x27;", "'")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -126,6 +141,37 @@ function tables(html: string) {
         ),
       ),
   }));
+}
+
+/** 每张卡片的原始 HTML（按文档顺序）：从卡片的开标签起，到下一张卡片
+ *  之前（最后一张到页面末尾）。卡片之间不嵌套，所以按开标签切得开。 */
+function cards(html: string): string[] {
+  return html
+    .split(/(?=<div class="bg-card border border-border rounded-card p-4)/)
+    .slice(1);
+}
+
+/** 每张表格的原始 HTML（按文档顺序），用来看单元格里的加粗等样式。 */
+function tableHtmls(html: string): string[] {
+  return html.match(/<table\b[^>]*>[\s\S]*?<\/table>/g) ?? [];
+}
+
+/** 整页所有表格里第一格是合计标签（英文 Total / 中文 总计）的数据行
+ *  （按元素取，顺序照文档）。 */
+function totalRows(html: string, label = "Total") {
+  return tables(html)
+    .flatMap((table) => table.rows)
+    .filter((row) => row[0] === label);
+}
+
+/** 一段 HTML 里弱化说明（<p class="text-sm text-muted-foreground">）的文字，
+ *  按元素取、顺序照文档。 */
+function notes(fragment: string): string[] {
+  return [
+    ...fragment.matchAll(
+      /<p class="text-sm text-muted-foreground">([^<]*)<\/p>/g,
+    ),
+  ].map((m) => text(m[1]));
 }
 
 /** 每张卡片的标题（<h2>）和它是否标红。 */
@@ -161,7 +207,7 @@ function redCards(html: string): number {
 }
 
 describe("对账页：四组三列", () => {
-  it("四组标题各出现一次，顺序是 PAYOUT_PENDING、PAIDOUT、Guarantee、Recovery（按 <h2> 元素）", () => {
+  it("五组标题各出现一次，顺序是 PAYOUT_PENDING、PAIDOUT、Guarantee、Recovery、缺银行账户的待付（按 <h2> 元素）", () => {
     const html = render(CLEAN);
 
     expect(groupTitles(html).map((group) => group.title)).toEqual([
@@ -169,10 +215,11 @@ describe("对账页：四组三列", () => {
       "Paid out",
       "Guarantee",
       "Recovery",
+      "Payables waiting on a bank account",
     ]);
   });
 
-  it("表头：PAYOUT_PENDING 四列（Worker 在前），其余三组都是账本 / 对照 / 差异三列（按 <th> 元素）", () => {
+  it("表头：PAYOUT_PENDING 四列（Worker 在前），中间三组是账本 / 对照 / 差异三列，缺银行账户的待付是 Worker / 金额两列（按 <th> 元素）", () => {
     const html = render(CLEAN);
 
     expect(tables(html).map((table) => table.head)).toEqual([
@@ -180,16 +227,20 @@ describe("对账页：四组三列", () => {
       ["Ledger", "Expected", "Difference"],
       ["Ledger", "Expected", "Difference"],
       ["Ledger", "Expected", "Difference"],
+      ["Worker", "Amount"],
     ]);
-    // 金额列右对齐：每张表的金额列 th 都带 text-right。
-    for (const table of html.match(/<table\b[^>]*>[\s\S]*?<\/table>/g) ?? []) {
-      expect(table.match(/<th [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
-        3,
-      );
+    // 金额列右对齐：前四张表各三个金额列 th 带 text-right，最后一张一个。
+    const rightAligned = tableHtmls(html).map((table) =>
+      table.match(/<th [^>]*class="[^"]*text-right[^"]*"/g),
+    );
+    expect(rightAligned).toHaveLength(5);
+    for (const ths of rightAligned.slice(0, 4)) {
+      expect(ths).toHaveLength(3);
     }
+    expect(rightAligned[4]).toHaveLength(1);
   });
 
-  it("正常数据：每格金额都是 NZ$ 格式，四组的差异都是 NZ$0.00", () => {
+  it("正常数据：每格金额都是 NZ$ 格式，四组的差异都是 NZ$0.00；缺银行账户的待付是空状态", () => {
     const html = render(CLEAN);
 
     expect(tables(html).map((table) => table.rows)).toEqual([
@@ -200,14 +251,15 @@ describe("对账页：四组三列", () => {
       [["NZ$60.00", "NZ$60.00", "NZ$0.00"]],
       [["NZ$0.00", "NZ$0.00", "NZ$0.00"]],
       [["NZ$5.00", "NZ$5.00", "NZ$0.00"]],
+      [["No pay is waiting on a bank account."]],
     ]);
   });
 
-  it("正常数据：没有「有差异」，四个标题都不标红、没有卡片标红", () => {
+  it("正常数据：没有「有差异」，五个标题都不标红、没有卡片标红", () => {
     const html = render(CLEAN);
 
-    // 先确认四组标题都在且唯一，否定断言才不会空过。
-    expect(groupTitles(html)).toHaveLength(4);
+    // 先确认五组标题都在且唯一，否定断言才不会空过。
+    expect(groupTitles(html)).toHaveLength(5);
     expect(groupTitles(html).every((group) => group.red)).toBe(false);
     expect(groupTitles(html).filter((group) => group.red)).toHaveLength(0);
     expect(diffFlags(html)).toEqual([]);
@@ -238,14 +290,15 @@ describe("对账页：四组三列", () => {
   it("PAIDOUT 组有一段说明：老 runPayout 中途失败留下的历史数据（出现且只出现一次）", () => {
     const html = render(CLEAN);
 
-    const notes = [
-      ...html.matchAll(/<p class="text-sm text-muted-foreground">([^<]*)<\/p>/g),
-    ].map((m) => m[1]);
-    expect(notes).toHaveLength(1);
-    expect(notes[0]).toContain("Run payout that failed halfway");
-    expect(notes[0]).toContain("no batch record");
-    expect(notes[0]).toContain("positive difference");
-    expect(notes[0]).toContain("historical data, not a new problem");
+    // 按卡片取：页面还有另一段同样式的说明（缺银行账户的待付那一组）。
+    const paidOutCard = cards(html)[1];
+    expect(groupTitles(html)[1].title).toBe("Paid out");
+    const paidOutNotes = notes(paidOutCard);
+    expect(paidOutNotes).toHaveLength(1);
+    expect(paidOutNotes[0]).toContain("Run payout that failed halfway");
+    expect(paidOutNotes[0]).toContain("no batch record");
+    expect(paidOutNotes[0]).toContain("positive difference");
+    expect(paidOutNotes[0]).toContain("historical data, not a new problem");
   });
 
   it("页面标题与说明（meta 和 PageHeader）", () => {
@@ -260,7 +313,7 @@ describe("对账页：四组三列", () => {
 });
 
 describe("对账页：有差异的组标红", () => {
-  it("PAYOUT_PENDING 组有差异：显示且只显示一个「有差异」，这一组标红，其余三组不标红", () => {
+  it("PAYOUT_PENDING 组有差异：显示且只显示一个「有差异」，这一组标红，其余四组不标红", () => {
     const html = render(PENDING_BROKEN);
 
     expect(diffFlags(html)).toEqual(["Difference found"]);
@@ -270,6 +323,7 @@ describe("对账页：有差异的组标红", () => {
       { title: "Paid out", red: false },
       { title: "Guarantee", red: false },
       { title: "Recovery", red: false },
+      { title: "Payables waiting on a bank account", red: false },
     ]);
     expect(redCards(html)).toBe(1);
   });
@@ -321,11 +375,12 @@ describe("对账页：有差异的组标红", () => {
       { title: "Paid out", red: false },
       { title: "Guarantee", red: false },
       { title: "Recovery", red: true },
+      { title: "Payables waiting on a bank account", red: false },
     ]);
     expect(redCards(html)).toBe(1);
     // 多扣的 Worker：Recovery 组里多出一张「Worker / 金额」表，一行是名字和金额。
     const all = tables(html);
-    expect(all).toHaveLength(5);
+    expect(all).toHaveLength(6);
     expect(all[4]).toEqual({
       head: ["Worker", "Amount"],
       rows: [["Worker 2", "NZ$8.00"]],
@@ -345,7 +400,8 @@ describe("对账页：有差异的组标红", () => {
   it("没有多扣的 Worker：Recovery 组里没有「未结 < 0」这一块", () => {
     const html = render(CLEAN);
 
-    expect(tables(html)).toHaveLength(4);
+    // 五张表：四组各一张，加缺银行账户的待付那张。
+    expect(tables(html)).toHaveLength(5);
     expect(html).not.toContain("Outstanding &lt; 0");
     expect(html).not.toContain("<h3");
   });
@@ -385,6 +441,143 @@ describe("对账页：有差异的组标红", () => {
   });
 });
 
+describe("对账页：缺银行账户的待付（#1448）", () => {
+  it("Recovery 之后多一组：每位缺账户的 Worker 一行（显示名、金额），末行是合计；合计行加粗，Worker 行不加粗", () => {
+    const html = render(MISSING_ACCOUNT);
+
+    expect(groupTitles(html).map((group) => group.title)).toEqual([
+      "Payouts pending transfer",
+      "Paid out",
+      "Guarantee",
+      "Recovery",
+      "Payables waiting on a bank account",
+    ]);
+    // 四组各一张，加这一组一张（这份数据里没有多扣的 Worker）。
+    const all = tables(html);
+    expect(all).toHaveLength(5);
+    expect(all[4]).toEqual({
+      head: ["Worker", "Amount"],
+      rows: [
+        ["Worker 1", "NZ$120.00"],
+        ["Worker 2", "NZ$55.00"],
+        ["Total", "NZ$175.00"],
+      ],
+    });
+    // 合计取 reconcile 算好的 total；整页的合计行只有 PAYOUT_PENDING 的总计
+    // 和这一行。
+    expect(totalRows(html)).toEqual([
+      ["Total", "NZ$100.00", "NZ$100.00", "NZ$0.00"],
+      ["Total", "NZ$175.00"],
+    ]);
+    // 前四组照旧（多出来的这一组不改它们的数据）。
+    expect(all[0].rows).toEqual([
+      ["Worker 1", "NZ$100.00", "NZ$100.00", "NZ$0.00"],
+      ["Total", "NZ$100.00", "NZ$100.00", "NZ$0.00"],
+    ]);
+    expect(all[3].rows).toEqual([["NZ$5.00", "NZ$5.00", "NZ$0.00"]]);
+    // 加粗：表格四行（表头 + 两位 Worker + 合计），只有合计那一行的两格
+    // 带 font-semibold。
+    const rowHtmls = [
+      ...tableHtmls(html)[4].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g),
+    ].map((m) => m[1]);
+    expect(rowHtmls).toHaveLength(4);
+    expect(rowHtmls[3].match(/<span class="font-semibold">/g)).toHaveLength(2);
+    for (const row of rowHtmls.slice(1, 3)) {
+      expect(row).not.toContain("font-semibold");
+    }
+  });
+
+  it("只显示名字，不显示 id；说明文字在卡片里出现且只出现一次", () => {
+    const html = render(MISSING_ACCOUNT);
+
+    // 先确认两位 Worker 的行都在（上面一张表的第 5、6 行），id 不出现。
+    expect(tables(html)[4].rows.slice(0, 2)).toEqual([
+      ["Worker 1", "NZ$120.00"],
+      ["Worker 2", "NZ$55.00"],
+    ]);
+    expect(html).not.toContain("worker-1");
+    expect(html).not.toContain("worker-2");
+    // 说明在这一张卡片里出现且只出现一次，整句一致。
+    const groupNotes = notes(cards(html)[4]);
+    expect(groupNotes).toHaveLength(1);
+    expect(groupNotes[0]).toBe(
+      "These Workers have money payable but no bank account, so they aren't included in any payout batch. Their pay stays payable and joins the next payout once they add an account.",
+    );
+  });
+
+  it("没有缺账户的 Worker：空状态文案，没有合计行；这一组的卡片、标题照旧存在", () => {
+    const html = render(CLEAN);
+
+    expect(tables(html)).toHaveLength(5);
+    expect(tables(html)[4]).toEqual({
+      head: ["Worker", "Amount"],
+      rows: [["No pay is waiting on a bank account."]],
+    });
+    // 合计只在有行的时候出现：整页第一格是「Total」的行只有 PAYOUT_PENDING
+    // 的总计那一行。
+    expect(totalRows(html)).toEqual([
+      ["Total", "NZ$100.00", "NZ$100.00", "NZ$0.00"],
+    ]);
+  });
+
+  it("只是清单、不参与对账：有缺账户的待付时这一组不标红、没有「有差异」；别的组有差异时也不会多出一个", () => {
+    // 四组都对得上：整页没有「有差异」。
+    const clean = render(MISSING_ACCOUNT);
+    expect(groupTitles(clean)[4]).toEqual({
+      title: "Payables waiting on a bank account",
+      red: false,
+    });
+    expect(redCards(clean)).toBe(0);
+    expect(diffFlags(clean)).toEqual([]);
+    expect(clean).not.toContain("Difference found");
+
+    // PAYOUT_PENDING 组有差异：整页只有它的那一个「有差异」。
+    const broken: Reconciliation = {
+      ...PENDING_BROKEN,
+      missingBankAccount: MISSING_ACCOUNT.missingBankAccount,
+    };
+    const html = render(broken);
+    expect(diffFlags(html)).toEqual(["Difference found"]);
+    expect(html.match(/Difference found/g)).toHaveLength(1);
+    expect(groupTitles(html)).toEqual([
+      { title: "Payouts pending transfer", red: true },
+      { title: "Paid out", red: false },
+      { title: "Guarantee", red: false },
+      { title: "Recovery", red: false },
+      { title: "Payables waiting on a bank account", red: false },
+    ]);
+    expect(redCards(html)).toBe(1);
+  });
+
+  it("zh-CN：标题、表头、合计都是中文，说明和空状态是中文", () => {
+    const html = render(MISSING_ACCOUNT, "zh-CN");
+
+    expect(groupTitles(html)[4].title).toBe("缺银行账户的待付");
+    expect(tables(html)[4]).toEqual({
+      head: ["工人", "金额"],
+      rows: [
+        ["工人 1", "NZ$120.00"],
+        ["工人 2", "NZ$55.00"],
+        ["总计", "NZ$175.00"],
+      ],
+    });
+    const zhNotes = notes(cards(html)[4]);
+    expect(zhNotes).toHaveLength(1);
+    expect(zhNotes[0]).toBe(
+      "这些工人有待打款余额，但没有填写银行账户，不计入任何打款批次；补填后随下一次打款一起转出。",
+    );
+    expect(totalRows(html, "总计")).toEqual([
+      ["总计", "NZ$100.00", "NZ$100.00", "NZ$0.00"],
+      ["总计", "NZ$175.00"],
+    ]);
+    const empty = render(CLEAN, "zh-CN");
+    expect(tables(empty)[4]).toEqual({
+      head: ["工人", "金额"],
+      rows: [["没有缺银行账户的待付。"]],
+    });
+  });
+});
+
 describe("对账页：zh-CN", () => {
   it("标题、表头、总计都是中文；Recovery、Guarantee 保留英文", () => {
     const html = render(CLEAN, "zh-CN");
@@ -395,6 +588,7 @@ describe("对账页：zh-CN", () => {
       "已打款",
       "Guarantee",
       "Recovery",
+      "缺银行账户的待付",
     ]);
     expect(tables(html)[0]).toEqual({
       head: ["工人", "账本", "对照", "差异"],
