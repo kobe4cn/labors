@@ -7805,6 +7805,49 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       await expectReassignedNotConfirmed(job.id, claim.id, ledgerBefore);
     });
 
+    it("表单带两个 claimId 字段（同一个值重复）：409，不查库、不记账", async () => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedConfirmableWithCookie("reassignedRepairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      const listSpy = vi.spyOn(store, "listByAssignment");
+      const ledgerBefore = await jobLedger(job.id);
+
+      const outcome = await runAction(requesterJobDetail, {
+        request: new Request(`http://x/requester/jobs/${job.id}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie },
+          body: new URLSearchParams([
+            ["intent", "confirmWarrantyRepair"],
+            ["claimId", claim.id],
+            ["claimId", claim.id],
+          ]),
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs);
+      expect(outcome).toEqual(CONFLICT);
+      expect(listSpy).not.toHaveBeenCalled();
+      await expectReassignedNotConfirmed(job.id, claim.id, ledgerBefore);
+    });
+
+    it("loader 只对 reassigned 的 Claim 取返修单：原 Worker 返修已提交（repairSubmitted）的不取", async () => {
+      const own = await seedConfirmableWithCookie("repairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      const repairSpy = vi.spyOn(store, "getRepairByClaim");
+      await loadWarranty(own.requesterJobDetail, own.job.id, own.cookie);
+      expect(repairSpy).not.toHaveBeenCalled();
+    });
+
+    it("loader 对另派已提交的 Claim 恰好取一次返修单", async () => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedConfirmableWithCookie("reassignedRepairSubmitted");
+      const store = workerRouteState.warrantyClaimStore!;
+      const repairSpy = vi.spyOn(store, "getRepairByClaim");
+      await loadWarranty(requesterJobDetail, job.id, cookie);
+      expect(repairSpy).toHaveBeenCalledTimes(1);
+      expect(repairSpy).toHaveBeenCalledWith(claim.id);
+    });
+
     it("并发落败（路由预检时还是另派已提交，调 Core 前已被别处确认）：409，不重复记账", async () => {
       const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
         await seedConfirmableWithCookie("reassignedRepairSubmitted");
