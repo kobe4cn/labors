@@ -6,10 +6,15 @@ import type { Translator } from "../core/ports";
  * （超时 / 网络错误用 "timeout"）——app/entry.server.tsx 的 handleError
  * 会原样打印非 Drizzle 错误的 message，Google 的错误体可能回显 Key
  * 和正文（写法同 app/sms/aws-sms-sender.ts 的 SmsSendError）。
+ * - 上游地址默认是官方的 translation.googleapis.com；调用方可以传 apiBase
+ *   换掉协议、主机、端口（#1359，#1302 的 E2，e2e / smoke 指到本地桩），
+ *   路径不变。带密钥的请求不能发到没校验过的地址：apiBase 必须是接线处
+ *   经 parseApiBaseUrl（app/config/api-base-url.ts）校验过的 URL。
  */
 
-const TRANSLATE_URL =
-  "https://translation.googleapis.com/language/translate/v2";
+/** 没传 apiBase 时的上游：Google 翻译官方地址。 */
+const DEFAULT_API_BASE = "https://translation.googleapis.com";
+const TRANSLATE_PATH = "/language/translate/v2";
 
 const DEFAULT_TIMEOUT_MS = 5000;
 
@@ -27,6 +32,11 @@ export class TranslateError extends Error {
 
 export interface GoogleTranslatorOptions {
   apiKey: string;
+  /**
+   * 可选的上游地址（#1359）：只用它的协议、主机、端口，路径写死在下面。
+   * 不传用官方地址。必须是接线处经 parseApiBaseUrl 校验过的 URL。
+   */
+  apiBase?: URL;
   /** 请求超时，默认 5000：译文缓存在 advisory lock 里等这次请求，要短。 */
   timeoutMs?: number;
 }
@@ -36,16 +46,21 @@ export class GoogleTranslator implements Translator {
   // diff 都打印不出 Key（PR #915 审查）。
   readonly #apiKey: string;
   private readonly timeoutMs: number;
+  /** 请求地址：构造时算好，「apiBase + 原来的路径」。不含 Key。 */
+  private readonly url: string;
 
   constructor(options: GoogleTranslatorOptions) {
     this.#apiKey = options.apiKey;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    // 以 / 开头的路径会整个替换 base 的路径：apiBase 即使带路径也只用它的
+    // 协议、主机、端口。
+    this.url = new URL(TRANSLATE_PATH, options.apiBase ?? DEFAULT_API_BASE).href;
   }
 
   async translate(text: string, toLang: string): Promise<string> {
     let response: Response;
     try {
-      response = await fetch(TRANSLATE_URL, {
+      response = await fetch(this.url, {
         method: "POST",
         headers: {
           "X-goog-api-key": this.#apiKey,

@@ -55,6 +55,34 @@ describe("GoogleTranslator", () => {
     expect(init.signal?.aborted).toBe(false);
   });
 
+  // #1359（#1302 的 E2）：上游地址可配，e2e / smoke 把它指向本机的桩。
+  // 不传 apiBase 时发到官方地址由上面第一例断言。
+  it("传 apiBase 时请求发到「apiBase + 原来的路径」，Key 仍只在请求头里", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit): Promise<Response> =>
+        okResponse("搬一台冰箱下楼"),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({
+      apiKey: API_KEY,
+      apiBase: new URL("http://127.0.0.1:9999"),
+    });
+
+    const translated = await translator.translate(
+      "Move a fridge downstairs",
+      "zh-CN",
+    );
+
+    expect(translated).toBe("搬一台冰箱下楼");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:9999/language/translate/v2");
+    expect(url).not.toContain(API_KEY);
+    const headers = init.headers as Record<string, string>;
+    expect(headers["X-goog-api-key"]).toBe(API_KEY);
+    expect(headers["content-type"]).toBe("application/json");
+  });
+
   it("timeoutMs 传 1 时信号很快触发中止", async () => {
     const fetchMock = vi.fn(
       (_url: string, init: RequestInit) =>

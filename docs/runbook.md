@@ -523,4 +523,32 @@ vite dev、调度进程）都查。`.env.example` 有注释模板。
   在配置源里改成合规的地址或删掉，再重新部署或重启 Web 实例。
 - **判定位置**：`app/config/api-base-url.ts`（`parseApiBaseUrl`），和上面
   `STRIPE_API_BASE` 是同一个函数、同一套规则；接线在
-  `app/address/address-lookup.server.ts`。
+  `app/address/address-lookup.server.ts`。补全请求本身失败（上游超时、非 2xx）
+  不走这里：适配器不抛错，发布页退回手动输入（ADR 0011）。
+
+## 内容翻译配置（#805、#1359）
+
+用户内容（Job 标题、描述、聊天消息等）展示时按阅读者的界面语言取译文，
+上游是 Google Cloud Translation API。`GOOGLE_TRANSLATE_API_KEY` 可选：不配
+（含只有空白）时只显示原文，开发和生产都不报错。配了 Key 以后每次渲染
+都可能请求上游；上游失败（超时、非 2xx）时打一条 `内容翻译失败，显示原文`
+的 warn 并显示原文，失败的结果不写缓存，下次还会再试。
+
+- **可选的上游地址 `GOOGLE_TRANSLATE_API_BASE`**（#1359）：把翻译请求发到
+  「这个地址 + `/language/translate/v2`」，只给本机的测试替身用（e2e 和
+  `npm run smoke:prod` 就是这样指向进程内的桩，`scripts/external-api-stub.ts`）。
+  规则和上面的 `ADDRESSFINDER_API_BASE` 完全一样：必须是 `https://主机[:端口]`，
+  或本机的 `http://127.0.0.1[:端口]` / `http://localhost[:端口]`，不带路径、
+  查询、片段和用户名；不配或留空用官方地址
+  `https://translation.googleapis.com`，生产正常运行不要配。只在配了 Key 时
+  才读：Key 没配时它不生效，也不报错。
+- **配了不合规的值**：开发和生产都在第一次组装翻译时抛错，报错只写变量名
+  `GOOGLE_TRANSLATE_API_BASE` 和规则、不带值。服务照常启动（启动判定目前
+  不查这个变量，#1361 起加），之后带用户内容的页面得到 500（错误页
+  「Something went wrong」），例如 Job 列表与详情、聊天页、Worker 的
+  Assignment 列表与详情、返修单页、运营的争议证据页。排查：在日志里搜
+  `GOOGLE_TRANSLATE_API_BASE`，在配置源里改成合规的地址或删掉，再重新部署
+  或重启 Web 实例。
+- **判定位置**：`app/config/api-base-url.ts`（`parseApiBaseUrl`），和
+  `STRIPE_API_BASE`、`ADDRESSFINDER_API_BASE` 是同一个函数、同一套规则；
+  接线在 `app/translate/translator.server.ts`。
