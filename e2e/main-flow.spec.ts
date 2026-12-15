@@ -3575,9 +3575,12 @@ test.describe.serial("主链路", () => {
         .getByRole("navigation", { name: "Filter by status" })
         .getByRole("link")
         .first();
+      const signOut = page
+        .locator("header")
+        .getByRole("button", { name: "Sign out", exact: true });
       await desktopToggle.focus();
       await page.keyboard.press("Tab");
-      await expect(page.getByRole("button", { name: "Sign out" })).toBeFocused();
+      await expect(signOut).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(firstFilterLink).toBeFocused();
 
@@ -3595,7 +3598,7 @@ test.describe.serial("主链路", () => {
       // 仍进主区域。
       await desktopToggle.focus();
       await page.keyboard.press("Tab");
-      await expect(page.getByRole("button", { name: "Sign out" })).toBeFocused();
+      await expect(signOut).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(firstFilterLink).toBeFocused();
 
