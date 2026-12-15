@@ -99,15 +99,28 @@ function awaitingPaymentJob(requesterId: string): NewJob {
 /**
  * 造一张停在 pendingPayment、付款记录没有 intent 的 Job（#1126：离线
  * 扣款时 intent id 存库失败留下的形状），返回 jobId。price 10_000、
- * fee 500，应付 10_500。
+ * fee 500，应付 10_500。customer：付款记录发布那一刻存的 Organization
+ * 付款方式（ADR 0010，离线扣款才有；#1400 兜底关联时与事件核对），缺省
+ * 不带。
  */
-async function seedJobWithoutIntent(): Promise<string> {
+async function seedJobWithoutIntent(
+  customer?: SavedPaymentMethod,
+): Promise<string> {
   const job = await state.repo!.saveJobAwaitingPayment(
     awaitingPaymentJob("r1"),
-    { price: 10_000, fee: 500 },
+    { price: 10_000, fee: 500, ...(customer === undefined ? {} : { customer }) },
   );
   return job.id;
 }
+
+/**
+ * 兜底用例里事件带的 Stripe Customer（cus_x）在付款记录上的样子：离线
+ * 扣款的意图都带 Customer，记录与事件两边一致时才走得上兜底（#1400）。
+ */
+const SAVED_CUSTOMER: SavedPaymentMethod = {
+  customerId: "cus_x",
+  paymentMethodId: "pm_x",
+};
 
 /** 造一张停在 pendingPayment、付款记录带 intent 的 Job，返回 jobId。 */
 async function seedAwaitingPaymentJob(
@@ -130,7 +143,7 @@ const FAILED_THEN_PAID_INTENT = "pi_1341";
  */
 async function seedJobFailedAfterGatewayError(): Promise<string> {
   state.payments ??= new FakePaymentGateway();
-  const jobId = await seedJobWithoutIntent();
+  const jobId = await seedJobWithoutIntent(SAVED_CUSTOMER);
   await state.repo!.settleJobPayment(jobId, "failed", [], "gateway_error");
   state.payments!.paymentIntents.push({
     id: FAILED_THEN_PAID_INTENT,
@@ -148,7 +161,12 @@ function intentEvent(
   jobId: string,
   paymentIntentId = "pi_860",
   customer?: string,
-  charged?: { amount?: unknown; currency?: unknown },
+  charged?: {
+    amount?: unknown;
+    /** 显式传（含 undefined）时事件体里的 amount_received 就用它，不再跟着 amount 走。 */
+    amountReceived?: unknown;
+    currency?: unknown;
+  },
 ): Record<string, unknown> {
   const object: Record<string, unknown> = {
     id: paymentIntentId,
@@ -160,6 +178,15 @@ function intentEvent(
   // #1126：amount / currency 缺省不带（旧事件、旧夹具的形状）
   if (charged?.amount !== undefined) {
     object.amount = charged.amount;
+    // #1400：succeeded 的实收金额读 amount_received。给了 amount 时缺省
+    // 同时设成同一个值（自动扣款时两者相等）；要用别的值、或让事件不
+    // 带 amount_received，显式传 amountReceived（undefined = 不带）。
+    if (!("amountReceived" in charged)) {
+      object.amount_received = charged.amount;
+    }
+  }
+  if (charged?.amountReceived !== undefined) {
+    object.amount_received = charged.amountReceived;
   }
   if (charged?.currency !== undefined) {
     object.currency = charged.currency;
@@ -599,7 +626,7 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
     "兜底 %s 带 customer（离线 off_session 扣款）：200、付款记录补上 intent、Job 转 paymentFailed、不记账、发一条 jobPaymentFailed 通知，不发告警",
     async (type) => {
       const route = await loadRoute();
-      const jobId = await seedJobWithoutIntent();
+      const jobId = await seedJobWithoutIntent(SAVED_CUSTOMER);
       const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
       const { body, signature } = signedEvent(
@@ -641,7 +668,9 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
     "$type 但$label：200、不推进（状态和账本不变）、不补写 intent、不退款，只打一行 payment-fallback-mismatch",
     async ({ type, charged, jobStatus }) => {
       const route = await loadRoute();
-      const jobId = await seedJobWithoutIntent();
+      // 事件带 cus_x：付款记录也存同一个 Stripe Customer，不符的原因只剩
+      // label 写的那一项（#1400 的核对另有一组用例）
+      const jobId = await seedJobWithoutIntent(SAVED_CUSTOMER);
       if (jobStatus !== "pendingPayment") {
         // 绕过命令层直接改状态：造出「记录没有 intent、Job 已不在
         // pendingPayment」的数据形状
@@ -704,6 +733,156 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
     },
   );
 
+  // #1400（#1340 验收后续）：succeeded 的兜底金额核对用 amount_received
+  //（实收），不用 amount（授权额）。自动扣款时两者相等；以后改手动
+  // capture 时会不同，所以用两者不同的事件端到端锁住。
+  it("兜底 succeeded 的 amount 是 99_999、amount_received 是 10_500（与付款记录一致）：200、补写 intent、Job 转 open、账本按付款记录记 10_000 + 500，不发告警", async () => {
+    const route = await loadRoute();
+    const jobId = await seedJobWithoutIntent();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.succeeded", jobId, "pi_1400", undefined, {
+        amount: 99_999,
+        amountReceived: 10_500,
+        currency: "nzd",
+      }),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBe("pi_1400");
+    expect((await state.repo!.getJob(jobId))?.status).toBe("open");
+    expect(
+      (await state.repo!.listLedgerEntries()).map((e) => [e.to, e.amount]),
+    ).toEqual([
+      [`SECURED:${jobId}`, 10_000],
+      ["FEE", 500],
+    ]);
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "amount_received 是 99_999", amountReceived: 99_999 },
+    // 只带 amount、不带 amount_received：按缺金额处理，不回落到 amount
+    { label: "amount_received 缺失", amountReceived: undefined },
+  ])(
+    "兜底 succeeded 的 amount 是 10_500、但$label：200、不推进、不补写 intent、账本空、不发通知，只打一行 payment-fallback-mismatch",
+    async ({ amountReceived }) => {
+      const route = await loadRoute();
+      const jobId = await seedJobWithoutIntent();
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.succeeded", jobId, "pi_1400", undefined, {
+          amount: 10_500,
+          amountReceived,
+          currency: "nzd",
+        }),
+      );
+      const response = await callAction(route, body, signature);
+
+      expect(response.status).toBe(200);
+      expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+      expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      expect(state.notifier?.items ?? []).toEqual([]);
+      expect(alert.mock.calls).toEqual([
+        [
+          `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1400 callback=succeeded`,
+        ],
+      ]);
+    },
+  );
+
+  // #1400（#1340 验收后续）：兜底关联（含 #1341 的失败后到账退款分支）
+  // 时事件里的 Stripe Customer 要与付款记录上的一致，金额币种都对也不
+  // 放行。路由把解析出的 customer 原样交给 Core，这一层不做判断。
+  it.each([
+    {
+      label: "succeeded 兜底",
+      type: "payment_intent.succeeded",
+      refundBranch: false,
+      jobStatus: "pendingPayment",
+      callback: "succeeded",
+    },
+    {
+      label: "failed 兜底",
+      type: "payment_intent.payment_failed",
+      refundBranch: false,
+      jobStatus: "pendingPayment",
+      callback: "failed",
+    },
+    {
+      label: "gateway_error 的 paymentFailed 收到 succeeded（失败后到账退款分支）",
+      type: "payment_intent.succeeded",
+      refundBranch: true,
+      jobStatus: "paymentFailed",
+      callback: "succeeded",
+    },
+  ])(
+    "$label：事件的 Stripe Customer 与付款记录上的不同 → 200、Job 状态不变、不补写 intent、不退款、不记账、不发通知，只打一行 payment-fallback-mismatch（callback=$callback）",
+    async ({ type, refundBranch, jobStatus, callback }) => {
+      // 两种形状都要先造数据再 loadRoute：退款分支的 seed 要先把网关放进
+      // state，action 里拿到的才是同一个网关
+      const jobId = refundBranch
+        ? await seedJobFailedAfterGatewayError()
+        : await seedJobWithoutIntent(SAVED_CUSTOMER);
+      const route = await loadRoute();
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const { body, signature } = signedEvent(
+        intentEvent(
+          type,
+          jobId,
+          refundBranch ? FAILED_THEN_PAID_INTENT : "pi_1400",
+          "cus_other",
+          CHARGED,
+        ),
+      );
+      const response = await callAction(route, body, signature);
+
+      expect(response.status).toBe(200);
+      expect((await state.repo!.getJob(jobId))?.status).toBe(jobStatus);
+      expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      expect(notifiedNotifier().items).toEqual([]);
+      expect(state.payments?.refunds).toEqual([]);
+      // 整行精确相等：只有 jobId、intentId 与 callback，两边的 Customer 值不出现
+      expect(alert.mock.calls).toEqual([
+        [
+          `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=${
+            refundBranch ? FAILED_THEN_PAID_INTENT : "pi_1400"
+          } callback=${callback}`,
+        ],
+      ]);
+    },
+  );
+
+  it.each(allMaliciousStrings)(
+    "兜底路径上的恶意 customer（$label）：200、Job 不动、账本空，一行 payment-fallback-mismatch 里不出现这段输入",
+    async ({ value }) => {
+      const jobId = await seedJobWithoutIntent(SAVED_CUSTOMER);
+      const route = await loadRoute();
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.succeeded", jobId, "pi_1400", value, CHARGED),
+      );
+      const response = await callAction(route, body, signature);
+
+      expect(response.status).toBe(200);
+      expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
+      expect(alert.mock.calls).toEqual([
+        [
+          `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1400 callback=succeeded`,
+        ],
+      ]);
+    },
+  );
+
   it.each([
     ["payment_intent.succeeded"],
     ["payment_intent.payment_failed"],
@@ -754,7 +933,7 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
 
   it("同一个兜底 failed 事件重放两次：两次都 200，Job 仍 paymentFailed、账本空，jobPaymentFailed 通知只发一次，不发告警", async () => {
     const route = await loadRoute();
-    const jobId = await seedJobWithoutIntent();
+    const jobId = await seedJobWithoutIntent(SAVED_CUSTOMER);
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const { body, signature } = signedEvent(
