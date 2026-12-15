@@ -9596,9 +9596,15 @@ test.describe.serial("主链路", () => {
   //（operator-1）：再登录会撞发码 60 秒限频。入口照票面：Operator 导航 →
   // Dispute → 列表里按 Job 标题进证据页，不 goto。「另一位财务确认成功」
   // 演示数据里走不了（只有 operator-1 一位 finance），由路由单测覆盖
-  //（operator.disputes.$assignmentId.test.ts）。
+  //（operator.disputes.$assignmentId.test.ts）。单跑（-g 过滤）时 #1295 被
+  // 跳过、operatorPage 没登录：先落到一个运营页面，被弹到 /login 才补登录
+  //（operator-1，finance）；整场跑时已登好，再登录会撞发码 60 秒限频。
   test("证据页四眼原则：提交人本人（finance）从导航进证据页，「Confirm ruling」不可用并写明原因，Dispute 仍待确认（#1609）", async () => {
     const page = operatorPage!;
+    await page.goto("/operator/jobs");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000004", "/operator/jobs");
+    }
     const disputeWorker = await repo.createUser({
       phone: "+64210000165",
       role: "worker",
@@ -9616,6 +9622,11 @@ test.describe.serial("主链路", () => {
     await submitMoneyVerdict("operator-1", assignment.id, {
       kind: "payWorker",
     });
+    // 看页面前记下这张单的账本分录与 Assignment 状态：提交裁决不动账本，
+    // 只有确认才写账、结案，看完页面后逐项比对。
+    const ledgerBefore = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
 
     const nav = page.getByRole("navigation", {
       name: "Operator main navigation",
@@ -9673,16 +9684,20 @@ test.describe.serial("主链路", () => {
         "A ruling you submitted must be confirmed by another finance operator.",
       ),
     ).toBeVisible();
-    // 禁用的入口打不开确认弹窗：页面上没有 dialog、没有「确认结案」。
-    await expect(page.getByRole("dialog")).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: "Confirm and resolve" }),
-    ).toHaveCount(0);
-    await expect(
-      rulingCard.locator("dt", { hasText: /^Confirmed by$/ }),
-    ).toHaveCount(0);
+    // 禁用的入口打不开确认弹窗，本页唯一的弹窗就是确认弹窗（ConfirmDialog）：
+    // 按 DOM 数 <dialog>——关闭的 <dialog> 不在无障碍树里，用 role 找的话
+    // 渲染了关闭的弹窗也查不出来。
+    await expect(page.locator("dialog")).toHaveCount(0);
+    // 「确认人」这一行常驻（没确认时显示占位「—」，#1295 确认后才换成名字）：
+    // 先断言这一行唯一，再断言它的值是占位、不是任何 Operator。
+    const confirmedByRow = rulingCard
+      .locator("dt", { hasText: /^Confirmed by$/ })
+      .locator("..");
+    await expect(confirmedByRow).toHaveCount(1);
+    await expect(confirmedByRow.locator("dd")).toHaveText("—");
 
-    // Dispute 仍待确认：查库，提交人是 operator-1，确认留痕与结案时间都是空。
+    // Dispute 仍待确认：查库，提交人是 operator-1，确认留痕与结案时间都是
+    // 空，Assignment 仍在 disputed；账本与看页面前逐条一致（没写账）。
     const disputes = await pool.query(
       `select submitted_by, verdict_kind, confirmed_by, confirmed_at, resolved_at
          from disputes
@@ -9698,6 +9713,13 @@ test.describe.serial("主链路", () => {
         resolved_at: null,
       },
     ]);
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("disputed");
+    const ledgerAfter = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    expect(ledgerAfter).toEqual(ledgerBefore);
+    // 上面的比对要有内容才作数：发布工单时托管资金的分录已经在了。
+    expect(ledgerBefore.length).toBeGreaterThan(0);
   });
 
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只
