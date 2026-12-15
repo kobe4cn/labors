@@ -36,7 +36,9 @@ async function fakeRefundLedgerEntryId(
   gateway: FakePaymentGateway,
   reference: string,
 ): Promise<string | undefined> {
-  const refund = gateway.refunds.find((refund) => refund.reference === reference);
+  const refund = gateway.refunds.find(
+    (refund) => refund.reference === reference,
+  );
   if (refund === undefined) {
     throw new Error(`Fake 网关上没有 reference 为 ${reference} 的退款记录`);
   }
@@ -73,7 +75,8 @@ paymentGatewayContract("FakePaymentGateway", async () => {
       gateway.requireActionNextOffSessionPayment();
       return saved;
     },
-    refundLedgerEntryId: (reference) => fakeRefundLedgerEntryId(gateway, reference),
+    refundLedgerEntryId: (reference) =>
+      fakeRefundLedgerEntryId(gateway, reference),
   };
 });
 
