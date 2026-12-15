@@ -8,7 +8,7 @@
 import enOperatorWarranty from "../en/operator-warranty";
 
 const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
-  "common.nav.operator.warranty": "返修申请",
+  "common.nav.operator.warranty": "质保",
   "operator.warranty.metaTitle": "返修申请 · Labors",
   "operator.warranty.title": "返修申请",
   "operator.warranty.description":
