@@ -18,7 +18,7 @@ import type {
   LocalizedText,
   PhotoStore,
   Repository,
-  WorkerBankAccount,
+  WorkerBankAccountInput,
 } from "../core/ports";
 import { isProduction } from "../env.server";
 
@@ -30,7 +30,7 @@ const WORKER_2 = "worker-2";
  * 演示用的 worker-1 收款账户（#1308）：虚构的户名与新西兰格式的账号，
  * 只为让演示的 Payout 能建出批次；不是真人的银行信息。
  */
-const DEMO_BANK_ACCOUNT: Omit<WorkerBankAccount, "updatedAt"> = {
+const DEMO_BANK_ACCOUNT: WorkerBankAccountInput = {
   userId: WORKER_1,
   accountName: "Demo Worker",
   accountNumber: "12-3456-0000000-001",

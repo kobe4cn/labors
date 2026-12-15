@@ -87,6 +87,7 @@ import {
   type MaliciousCase,
 } from "../test/malicious-inputs";
 import { saveWorkerBankAccountFixture } from "../test/worker-routes";
+import { maskNzBankAccount } from "../worker/bank-account";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -11207,6 +11208,86 @@ describe("advanceToNow / runPayout", () => {
     await bankedWorker(repo, "w1");
 
     expect(await marketplace.previewPayout()).toEqual({ lines: [], missingBankAccount: [] });
+  });
+
+  it("previewPayout 不走解密入口：listWorkerBankAccountsForPayout 调用 0 次，只读普通的 listWorkerBankAccounts", async () => {
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+    await repo.createUser({ id: "w2", phone: "+64219990002", role: "worker" });
+    await acceptedJob(marketplace, "r1", "w1");
+    await acceptedJob(marketplace, "r2", "w2");
+    const forPayout = vi.spyOn(repo, "listWorkerBankAccountsForPayout");
+    const plain = vi.spyOn(repo, "listWorkerBankAccounts");
+
+    const preview = await marketplace.previewPayout();
+
+    // 预览确实读到了账户并分好了行（防空过）：有账户的 w1 入批，没有的 w2 进 missingBankAccount
+    expect(preview).toEqual({
+      lines: [{ workerId: "w1", payable: 10_000, recovered: 0, amount: 10_000 }],
+      missingBankAccount: ["w2"],
+    });
+    // 预览页 Operator general 也能看：完整账号只给财务，预览不解密（ADR 0015）
+    expect(forPayout).toHaveBeenCalledTimes(0);
+    expect(plain).toHaveBeenCalledTimes(1);
+  });
+
+  it("runPayout 建批的完整账号只从 listWorkerBankAccountsForPayout 取：调用 1 次，不调普通的 listWorkerBankAccounts", async () => {
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+    await acceptedJob(marketplace, "r1", "w1");
+    const forPayout = vi.spyOn(repo, "listWorkerBankAccountsForPayout");
+    const plain = vi.spyOn(repo, "listWorkerBankAccounts");
+
+    const payout = await marketplace.runPayout("op-1");
+
+    // 批次确实建出了行（防空过）
+    expect((await marketplace.getPayoutBatch(payout.id))!.lines).toHaveLength(1);
+    expect(forPayout).toHaveBeenCalledTimes(1);
+    expect(plain).toHaveBeenCalledTimes(0);
+  });
+
+  it("runPayout 批次行的 accountNumber 是保存时的完整账号：普通读取只回掩码时也照常（#1462）", async () => {
+    const { marketplace, repo } = await setup();
+    const full = "12-3456-7890123-045";
+    await repo.createUser({ id: "w1", phone: "+64219990001", role: "worker" });
+    await repo.saveWorkerBankAccount(
+      { userId: "w1", accountName: "Worker w1", accountNumber: full },
+      NOW,
+    );
+    await acceptedJob(marketplace, "r1", "w1");
+    // 下一张子票起普通的 listWorkerBankAccounts 只回掩码（ADR 0015）：先把它
+    // 换成掩码，确认建批的完整账号取自解密入口、不取自普通读取。
+    const masked = maskNzBankAccount(full);
+    expect(masked).not.toBe(full);
+    vi.spyOn(repo, "listWorkerBankAccounts").mockResolvedValue([
+      { userId: "w1", accountName: "Worker w1", accountNumber: masked, updatedAt: NOW },
+    ]);
+
+    const payout = await marketplace.runPayout("op-1");
+
+    const lines = (await marketplace.getPayoutBatch(payout.id))!.lines;
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.accountNumber).toBe(full);
+  });
+
+  it("runPayout 读完整账号失败（解密不了）时把解密入口的错误原样抛出：不写批次、不记账", async () => {
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+    await acceptedJob(marketplace, "r1", "w1");
+    const ledgerBefore = await marketplace.getLedger();
+    // 解密入口抛的是固定文案（不带账号、不挂 cause）；这里只模拟它抛出。
+    const decryptError = new Error(
+      "银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker",
+    );
+    vi.spyOn(repo, "listWorkerBankAccountsForPayout").mockRejectedValue(decryptError);
+
+    // 同一个错误对象：不包一层（包了可能带上账号）。
+    await expect(marketplace.runPayout("op-1")).rejects.toBe(decryptError);
+
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(await marketplace.listPayouts()).toEqual([]);
+    expect(await marketplace.listPayoutLines()).toEqual([]);
+    expect(balances(ledgerBefore).get("PAYABLE:w1")).toBe(10_000);
   });
 
   it("同一 PAYABLE 条目不会进两批：第二批的行只覆盖新入账的条目，金额仍按余额", async () => {

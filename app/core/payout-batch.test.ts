@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import { balances, type LedgerEntry } from "./ledger";
-import type { PayoutBatchLine, WorkerBankAccount } from "./ports";
+import type { PayoutBatchLine, WorkerBankAccountForPayout } from "./ports";
 import { planPayout } from "./payout-summary";
 import { coveredPayableEntryIds, draftPayoutBatch, splitPayoutPlan } from "./payout-batch";
 
@@ -20,10 +20,11 @@ function entry(
   return { id, at: NOW, from, to, amount, memo: "test" };
 }
 
+/** 完整账号的账户（listWorkerBankAccountsForPayout 的返回形状，#1462）。 */
 function account(
   userId: string,
   suffix: string,
-): WorkerBankAccount {
+): WorkerBankAccountForPayout {
   return {
     userId,
     accountName: `Name ${suffix}`,
