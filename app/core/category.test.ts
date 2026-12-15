@@ -141,6 +141,19 @@ describe("PRESET_CATEGORIES", () => {
     }
   });
 
+  it("默认 Service Fee 回归（#1561）：预置 plumbing 的费率就是 5% + $0.30，15010 分算出 751 + 30 = 781 分", () => {
+    const plumbing = PRESET_CATEGORIES.find((c) => c.id === "plumbing");
+    if (plumbing === undefined) {
+      throw new Error("预置里应有 plumbing");
+    }
+    // 费率取自 Category、不写字面量：上一条只比「等于默认费率」，默认费率
+    // 本身被改掉时仍然是绿的，所以这里再锁住默认值是 5% + 30 分
+    expect(plumbing.serviceFeeRate).toEqual(DEFAULT_SERVICE_FEE_RATE);
+    expect(DEFAULT_SERVICE_FEE_RATE).toEqual({ bps: 500, fixed: 30 });
+    // 15010 × 5% = 750.5 分，四舍五入成 751，再加 30 分固定额
+    expect(serviceFeeFor(15_010, plumbing.serviceFeeRate)).toBe(781);
+  });
+
   it("没有 Retention 比例（ADR 0004）：字段只有 Category 的十个键", () => {
     const allowedKeys = new Set([
       "id",

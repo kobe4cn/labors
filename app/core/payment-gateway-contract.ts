@@ -67,8 +67,10 @@ export interface PaymentGatewayHandle {
   savedPaymentMethodRequiringAuthentication(): Promise<SavedPaymentMethod>;
   /**
    * 按退款 reference 读回网关侧这笔退款的 metadata.ledgerEntryId（#1474）；
-   * 网关上没有这个键时返回 undefined。Fake 从退款记录里取，Stripe 用
-   * SDK retrieve。
+   * 网关上这笔退款没有这个键时返回 undefined，网关上找不到这个 reference
+   * 对应的退款时抛错——找不到也回 undefined 的话，「传 null」那条用例在
+   * reference 传错时空过（#1561）。Fake 从退款记录里取，Stripe 用 SDK
+   * retrieve（不存在的 id 由 SDK 抛错）。
    */
   refundLedgerEntryId(reference: string): Promise<string | undefined>;
 }
