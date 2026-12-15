@@ -59,6 +59,8 @@ import {
   workerRouteMarketplaceModule,
   workerRouteState,
 } from "../test/worker-routes";
+// 页面测试里按可访问名找链接（vitest 没有 DOM，代替 getByRole）。
+import { linkHrefsByName } from "../test/markup";
 // zh-CN 阅读者的 lang cookie（值是签名的，不能手拼 lang=zh-CN）。
 import { serializeLangCookie } from "../i18n/lang.server";
 
@@ -424,6 +426,22 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     expect(result.status).toBe("grabbed");
     // 新西兰本地时间（Pacific/Auckland，NZDT +13）：12 Jan 2027 9:00–11:00。
     expect(result.timeWindowText).toBe("12 Jan 2027, 9:00 am – 11:00 am");
+  });
+
+  // #1528：详情页「聊天」入口的 href 要 Assignment id，从 loader 下发
+  //（组件不用 useParams，渲染数据统一走 loader，写法同 requester 详情的
+  // jobId）；必须是库里这张单的 id。
+  it("loader 下发 assignmentId（聊天入口的 href 用它拼）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { assignmentId: unknown };
+
+    expect(result.assignmentId).toBe(assignment.id);
   });
 
   it("grabbed：Timeline 已抢单 done 带时间、已签到 current，其余 upcoming", async () => {
@@ -4626,6 +4644,9 @@ function renderPage(
     cargoWeightKg?: number | null;
     pickedUpAt?: string | null;
     beforePhotos?: Array<{ src: string; location?: unknown; capturedAt?: string }>;
+    /** #1528 聊天入口的 href 用 loader 下发的 assignmentId 拼：用例传
+     * 一个和路由参数（a-1）不同的值，组件改去读 useParams 就会变红。 */
+    assignmentId?: string;
     actionData?: unknown;
   },
 ): string {
@@ -4677,6 +4698,8 @@ function renderPage(
             disputeView: hydration.disputeView ?? null,
             // #1330 裁决卡里的 Dispute 说明（本人写过才下发；缺省 null）。
             disputeStatement: hydration.disputeStatement ?? null,
+            // #1528 聊天入口的 href 用的 Assignment id（缺省同路由参数）。
+            assignmentId: hydration.assignmentId ?? "a-1",
           },
         },
         actionData: { page: hydration.actionData },
@@ -5641,6 +5664,40 @@ describe("/worker/assignments/:assignmentId 页面：返回我的工单（#798�
     expect(html).toContain(label);
     expect(html).not.toContain('href="/worker/jobs"');
     expect(html).not.toContain(oldLabel);
+  });
+});
+
+// #1528 聊天入口 1/3：详情页顶部（PageHeader 的操作区）的「聊天」链接。
+// 无条件显示——loader 已保证只有本单 Worker 能进这一页（别人的单 404）。
+describe("/worker/assignments/:assignmentId 页面：聊天入口（#1528）", () => {
+  // 按链接的可访问名找（vitest 没有 DOM，用 linkHrefsByName 代替
+  // getByRole("link", { name })）：必须恰好一个，href 是 loader 下发的
+  // assignmentId 拼的聊天页地址——用例里的 id 故意和路由参数（a-1）
+  // 不同，组件改去读 useParams 就会变红。
+  it.each([
+    ["en", "Chat"],
+    ["zh-CN", "聊天"],
+  ] as const)("%s：详情页渲染「聊天」链接，指向 /assignments/<id>/chat", async (
+    lang,
+    label,
+  ) => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang,
+      assignmentId: "asgn-7f3a",
+    });
+
+    expect(linkHrefsByName(html, label)).toEqual([
+      "/assignments/asgn-7f3a/chat",
+    ]);
+    // 原有的返回按钮不受影响：还是指向我的工单列表。
+    expect(
+      linkHrefsByName(
+        html,
+        lang === "en" ? "Back to my assignments" : "返回我的工单",
+      ),
+    ).toEqual(["/worker/assignments"]);
   });
 });
 
