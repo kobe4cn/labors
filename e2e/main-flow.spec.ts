@@ -87,7 +87,7 @@ const RAISE_DISPUTE_STATEMENT = RAISE_DISPUTE_STATEMENT_LINES.join("\n");
  * 断言卡片里的 Dispute 说明按分行显示（#1374）：两段各出现一次，落在
  * 同一个带 whitespace-pre-line 的段落里，段落之间是真实的换行。按文字
  * 匹配（getByText）会归一空白，区分不出换行和空格，所以换行另取段落的
- * innerText 比对（E2E 没配翻译 Key，卡片里只有原文这一个段落）。
+ * innerText 比对（E2E 的翻译上游是回 503 的桩，卡片里只有原文这一个段落）。
  */
 async function expectStatementWithLineBreaks(card: Locator): Promise<void> {
   for (const line of RAISE_DISPUTE_STATEMENT_LINES) {
@@ -2445,7 +2445,7 @@ test.describe.serial("主链路", () => {
 
     // 内容翻译（#806，票面 Browser check 1-2）：Worker 切到简体中文再发一条
     // 中文消息（原文语言取发送者界面语言 zh-CN），下一个用例由英文界面的
-    // Requester 打开，验证没配 Key 时只显示中文原文。
+    // Requester 打开，验证翻译上游 503（#1359）时只显示中文原文。
     await switchLang(page, "zh-CN", `/assignments/${assignmentId}/chat`);
     await page.getByPlaceholder("输入消息").fill("你好，明天见");
     await page.getByRole("button", { name: "发送" }).click();
@@ -2487,17 +2487,27 @@ test.describe.serial("主链路", () => {
       "href",
       `/assignments/${assignmentId}/chat`,
     );
+    // 进聊天页之前先取桩的请求记录做基线（#1359，#1302 的 E2）：下面只看
+    // 进聊天页前后的增量。记录跨用例累积，只有 pathname。
+    const requestsBefore = await stubRequests();
     await chatLink.click();
     await expect(page).toHaveURL(`/assignments/${assignmentId}/chat`);
 
     // Requester 外壳下同一份列表：worker 刚发的消息在，靠角色标签区分。
     await expect(page.getByText("Hello from worker")).toBeVisible();
     // 内容翻译（#806）：worker 用中文（zh-CN）发的消息，英文界面的
-    // Requester 打开时语言不同、会走翻译；E2E 没配 GOOGLE_TRANSLATE_API_KEY，
-    // 正文只显示中文原文——不出现「机器翻译」标记和「查看原文」入口。
+    // Requester 打开时语言不同、会走翻译；E2E 给服务进程配了假的
+    // GOOGLE_TRANSLATE_API_KEY，GOOGLE_TRANSLATE_API_BASE 指向进程内外部
+    // 服务桩、一律 503，拿不到译文——正文只显示中文原文，不出现「机器
+    // 翻译」标记和「查看原文」入口。
     await expect(page.getByText("你好，明天见")).toBeVisible();
     await expect(page.getByText("Machine translated")).toHaveCount(0);
     await expect(page.getByText("Show original")).toHaveCount(0);
+    // 翻译请求确实打到了桩上（证明没出外网，CI 不连外网）。上游 503 时
+    // 失败不写缓存，每次渲染都会再请求，所以只断言增量里有翻译路径，不
+    // 对条数做精确断言。
+    const requests = (await stubRequests()).slice(requestsBefore.length);
+    expect(requests).toContain("/language/translate/v2");
 
     const body = page.getByPlaceholder("Type a message");
     await body.fill("Hi from requester");
@@ -2727,10 +2737,10 @@ test.describe.serial("主链路", () => {
   });
 
   // 内容翻译（#808，票面 Browser check 1-2）：Worker 切到简体中文打开两个
-  // 列表——Job 标题原文是 en，阅读者语言不同会走翻译；E2E 没配
-  // GOOGLE_TRANSLATE_API_KEY，标题只显示英文原文，列表照常渲染。切回
-  // 英文，不把语言偏好漏给后面的用例（写法同 #806 的聊天用例）。
-  test("worker-1 切中文后：两个列表的标题没配 Key 时照常显示英文原文（#808）", async () => {
+  // 列表——Job 标题原文是 en，阅读者语言不同会走翻译；E2E 的翻译上游
+  // 是回 503 的桩（#1359），拿不到译文，标题只显示英文原文，列表照常
+  // 渲染。切回英文，不把语言偏好漏给后面的用例（写法同 #806 的聊天用例）。
+  test("worker-1 切中文后：两个列表的标题上游 503 时照常显示英文原文（#808）", async () => {
     const page = workerPage!;
     await switchLang(page, "zh-CN", "/worker/jobs");
     // 可抢列表：标题照常显示原文（卡片数不变，同名单唯一）。
@@ -4337,8 +4347,9 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$2.50")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
 
-    // 7. 原文是 zh-CN、带英文版本的 Variation（#809 拆 3/3）：e2e 没配
-    //    翻译服务，UI 上用中文提出会被 #932 拒（拿不到英文版本），由
+    // 7. 原文是 zh-CN、带英文版本的 Variation（#809 拆 3/3）：e2e 的翻译
+    //    上游是回 503 的桩（#1359），UI 上用中文提出会被 #932 拒（拿不到
+    //    英文版本），由
     //    测试进程直调真实 proposeVariation 显式带 noteEn。两页都以英文
     //    为准：主文字是英文版本、带「The English version is binding.」
     //    标注，中文原文收进「Original」展开区（en 阅读者不翻原文，没有
@@ -6692,9 +6703,10 @@ test.describe.serial("主链路", () => {
   // 打回原因卡片（#1173）：被打回的单，Worker 在 Assignment 详情页看到
   // 最近一次打回的原因与照片。复用上一条打回 UI 用例（#768）留下的
   // rejected 单（不另造单：rejected 的 SECURED 金额仍计入收入页 Locked
-  // in，多一张单会改坏 #686 收入页用例的金额断言）。e2e 没配翻译服务
-  //（#28 的回落），原因只显示原文；译文展示由路由测试的 mock translator
-  // 覆盖。照片上传走 UI 表单，具体显示验证照旧用 naturalWidth 断言。
+  // in，多一张单会改坏 #686 收入页用例的金额断言）。e2e 的翻译上游是回
+  // 503 的桩（#1359；#28 的回落），原因只显示原文；译文展示由路由测试的
+  // mock translator 覆盖。照片上传走 UI 表单，具体显示验证照旧用 naturalWidth
+  // 断言。
   test("打回原因卡片：Worker 详情页显示最近一次打回的原因与照片（#1173）", async () => {
     const page = workerPage!;
     await page.goto(`/worker/assignments/${rejectUiAssignmentId}`);
@@ -8018,11 +8030,11 @@ test.describe.serial("主链路", () => {
   });
 
   // 内容翻译（#807，票面 Browser check）：中文标题 / 描述 / 完工说明的
-  // 单，英文界面的 Worker 与 Requester 打开三个详情页。E2E 没配
-  // GOOGLE_TRANSLATE_API_KEY，译文一律缺失：标题、描述、完工说明都只
+  // 单，英文界面的 Worker 与 Requester 打开三个详情页。E2E 的翻译上游
+  // 是回 503 的桩（#1359），译文一律缺失：标题、描述、完工说明都只
   // 显示中文原文，不出现「机器翻译」标记和「查看原文」入口（#806 聊天
   // 消息同口径）。有译文时的显示由路由测试（mock translator）与 render
-  // 测试覆盖，e2e 只锁没配 Key 的回落。放最后：新发的单不进前面用例的
+  // 测试覆盖，e2e 只锁上游失败的回落。放最后：新发的单不进前面用例的
   // 列表与统计断言；用 worker-2 抢单，不占 worker-1 的并发名额。
   test("中文内容的 Job：三个详情页显示中文原文，无翻译标记（#807）", async () => {
     const zhJob = await publishE2eJob(
@@ -8382,13 +8394,14 @@ test.describe.serial("主链路", () => {
   });
 
   // #810（票面 Browser check）：Operator 证据页的 Dispute 说明与聊天按
-  // 阅读者语言显示译文。E2E 没配 GOOGLE_TRANSLATE_API_KEY，翻译服务为
-  // null——zh-CN 阅读者看到的也是英文原文，不出现「机器翻译」标记和
-  // 「查看原文」入口（配 Key 的分支无法离线验证，路由 / 渲染测试已覆盖）。
+  // 阅读者语言显示译文。E2E 给服务进程配了假的 Key、上游指向回 503 的
+  // 桩（#1359）——拿不到译文，zh-CN 阅读者看到的也是英文原文，不出现
+  // 「机器翻译」标记和「查看原文」入口（有译文的分支无法离线验证，路由 /
+  // 渲染测试已覆盖）。
   // 排在 #1213 之后：复用它发起的 Dispute（说明英文、无照片）；此刻这条
   // 单未裁决，只读页面不加状态。operator-2 复用登录会话。说明是两段的
   // 英文原文（#1374：可以分行写），按分行显示。
-  test("Operator 证据页 Dispute 说明与聊天：zh-CN 无 Key 时显示原文、无机器翻译标记（#810）", async () => {
+  test("Operator 证据页 Dispute 说明与聊天：zh-CN 上游 503 时显示原文、无机器翻译标记（#810）", async () => {
     // worker-2 先在聊天里发一条英文消息：证据页的聊天区块才有内容可断言。
     const worker = worker2Page!;
     await worker.goto(`/assignments/${raiseDisputeAssignmentId}/chat`);
@@ -8444,10 +8457,11 @@ test.describe.serial("主链路", () => {
   // #1330（票面 Browser check）：Worker 详情页的裁决状态卡里显示 Worker
   // 自己写的 Dispute 说明。排在 #1213 / #810 之后：复用同一条 Dispute
   //（worker-2 发起、说明是英文原文）；此刻单子未裁决，裁决卡是「等待运营
-  // 裁决」。只读页面不加状态。E2E 没配翻译 Key：zh-CN 阅读者看到的也是
-  // 英文原文，不出现「机器翻译」标记（配 Key 的分支由路由 / 渲染测试覆
-  // 盖）。断言完切回 en，不把语言偏好漏给后面的用例（#898 按英文断言）。
-  test("Worker 详情页裁决卡显示自己写的 Dispute 说明：en 与 zh-CN 都有小标题和分行显示的原文，无 Key 时没有机器翻译标记（#1330）", async () => {
+  // 裁决」。只读页面不加状态。E2E 的翻译上游是回 503 的桩（#1359）：
+  // zh-CN 阅读者看到的也是英文原文，不出现「机器翻译」标记（有译文的分支
+  // 由路由 / 渲染测试覆盖）。断言完切回 en，不把语言偏好漏给后面的用例
+  //（#898 按英文断言）。
+  test("Worker 详情页裁决卡显示自己写的 Dispute 说明：en 与 zh-CN 都有小标题和分行显示的原文，上游 503 时没有机器翻译标记（#1330）", async () => {
     const page = worker2Page!;
 
     // en：小标题与说明原文都在裁决卡里（卡 = 标题的父元素），各一次；
@@ -8723,8 +8737,8 @@ test.describe.serial("主链路", () => {
     try {
       await fullScreenshot("test-results/worker-1177-rejection-390-en.png");
 
-      // zh-CN：打回理由、打回照片与「被打回」节点（e2e 没配翻译服务，
-      // 理由原文照显，写法同 #1173 注释）；断言完截一张。
+      // zh-CN：打回理由、打回照片与「被打回」节点（e2e 的翻译上游是回
+      // 503 的桩，理由原文照显，写法同 #1173 注释）；断言完截一张。
       await switchLang(worker, "zh-CN", `/worker/assignments/${assignment.id}`);
       await expect(
         worker.getByRole("heading", { name: "打回理由" }),
@@ -9634,7 +9648,8 @@ test.describe.serial("主链路", () => {
     // 2. 点这张卡进返修单页：地址是 /worker/warranty-repairs/:claimId，页标题
     //    「Warranty repair」恰好一个；明细行 Job = 标题、Suburb = Mount
     //    Wellington、Repair fee = NZ$50.00、Status = Assigned；说明卡里只有
-    //    原文一段（e2e 没配翻译服务，没有「Machine translated」标记）；
+    //    原文一段（e2e 的翻译上游是回 503 的桩，没有「Machine translated」
+    //    标记）；
     //    「Submit repair」按钮恰好一个。
     await repairCard.click();
     await expect(worker2).toHaveURL(new RegExp(`${repairUrl}$`));
