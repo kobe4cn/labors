@@ -3,8 +3,7 @@
 // 未设权限或权限列是脏值的 Operator 403，页面与 .data 请求都挡）与四组
 // 对账数据（reconcile 的结果原样下发，金额仍是整数分，由组件的 Money 加
 // NZ$ 前缀），以及缺银行账户的待付（#1448：第四个查询 previewPayout() 取
-// 缺账户的 Worker id，金额取对账同一份账本快照）。
-// NZ$ 前缀）。mock、账号与登录夹具和打款页测试共用（app/test/payout-routes.ts）。
+// 缺账户的 Worker id，金额取对账同一份账本快照）。mock、账号与登录夹具和打款页测试共用（app/test/payout-routes.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.reconciliation";
@@ -602,8 +601,6 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
       expect(withThree.calls.listLedgerEntries).toBe(2);
       expect(withThree.calls.listPayoutLines).toBe(1);
       expect(withThree.calls.listPayouts).toBe(1);
-      // 调用总数固定：没有跟着 Worker 数走的查询（包括没列在上面、
-      // 按名字断言的方法）。
       // 没有别的查询：整份调用表只有会话取用户（getUser）和上面四个方法，
       // 不会跟着 Worker 数多出别的方法。
       expect(Object.keys(withThree.calls).sort()).toEqual(REPO_METHODS);
