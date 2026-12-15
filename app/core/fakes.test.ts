@@ -26,6 +26,23 @@ photoStoreContract("InMemoryPhotoStore", async () => ({
   reset: async () => {},
 }));
 
+/**
+ * Fake 契约 handle 的 refundLedgerEntryId（#1474）：Fake 的退款记录就是
+ * 网关侧的 metadata。找不到记录就抛错，只有记录上的 ledgerEntryId 为 null
+ * 才返回 undefined（#1561）——两种都回 undefined 的话，「传 null」那条契约
+ * 用例在 reference 传错时空过。
+ */
+async function fakeRefundLedgerEntryId(
+  gateway: FakePaymentGateway,
+  reference: string,
+): Promise<string | undefined> {
+  const refund = gateway.refunds.find((refund) => refund.reference === reference);
+  if (refund === undefined) {
+    throw new Error(`Fake 网关上没有 reference 为 ${reference} 的退款记录`);
+  }
+  return refund.ledgerEntryId ?? undefined;
+}
+
 // PaymentGateway 同理（app/core/payment-gateway-contract.ts）：fake 与
 // Stripe 适配器行为一致；Stripe 的契约在 app/payments/stripe-gateway.test.ts，
 // 配 STRIPE_SECRET_KEY 本地手动跑（#515）。
@@ -56,11 +73,18 @@ paymentGatewayContract("FakePaymentGateway", async () => {
       gateway.requireActionNextOffSessionPayment();
       return saved;
     },
-    // #1474：Fake 的退款记录就是网关侧的 metadata
-    refundLedgerEntryId: async (reference) =>
-      gateway.refunds.find((refund) => refund.reference === reference)
-        ?.ledgerEntryId ?? undefined,
+    refundLedgerEntryId: (reference) => fakeRefundLedgerEntryId(gateway, reference),
   };
+});
+
+// handle 的区分力本身也要有测试守着（#1561）：删掉「找不到就抛错」，
+// 「传 null」那条契约用例就退回到 reference 传错也能过。
+describe("FakePaymentGateway 的契约 handle", () => {
+  it("refundLedgerEntryId：网关上没有这个 reference 的退款时抛错，不回 undefined", async () => {
+    await expect(
+      fakeRefundLedgerEntryId(new FakePaymentGateway(), "refund-no-such"),
+    ).rejects.toThrow("Fake 网关上没有 reference 为 refund-no-such 的退款记录");
+  });
 });
 
 // Notifier 同理（app/core/notifier-contract.ts，#536）：FakeNotifier 与
