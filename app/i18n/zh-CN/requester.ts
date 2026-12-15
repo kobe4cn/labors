@@ -261,11 +261,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
   "requester.jobDetail.dispute.escalateConflict":
     "这一单已无法在这里交运营终裁，刷新后查看最新状态。",
-  // 质保区块（#1542，#1484 拆 1/2）：已验收的 Job 显示质保到期日；仍在
-  // 质保期内且没有未结束的 Warranty Claim 时给发起表单，否则显示当前
-  // 那张 Claim。Warranty Claim 在 GLOSSARY 没有中文译名，界面按 #1542
-  // 的代拍板写「返修申请」（Rework 词条：返修指 Warranty Claim），不写
-  //「售后」「投诉」；Worker / Job 用术语表的译名。
+  // 质保区块（#1542，#1484 拆 1/2）：已验收的 Job 显示质保到期日；列出
+  // 这张 Assignment 的全部 Warranty Claim（#1543），没有未结束的 Claim
+  // 且仍在质保期内时给发起表单。Warranty
+  // Claim 在 GLOSSARY 没有中文译名，界面按 #1542 的代拍板写「返修申请」
+  //（Rework 词条：返修指 Warranty Claim），不写「售后」「投诉」；Worker /
+  // Job 用术语表的译名。
   "requester.jobDetail.warranty.title": "质保",
   "requester.jobDetail.warranty.endsOnPrefix": "质保到期日：",
   // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
@@ -280,7 +281,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.status.open": "等待工人回应",
   "requester.jobDetail.warranty.status.accepted": "工人已接受返修",
   "requester.jobDetail.warranty.status.repairSubmitted": "已提交返修，等待你确认",
-  "requester.jobDetail.warranty.status.closed": "返修申请已结束",
+  "requester.jobDetail.warranty.status.closed": "返修申请已关闭",
   "requester.jobDetail.warranty.status.refused": "工人拒绝返修",
   "requester.jobDetail.warranty.status.timedOut": "返修申请超时",
   "requester.jobDetail.warranty.status.guaranteed": "已由平台兜底赔付",
@@ -298,6 +299,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "这一单的质保期已结束，不能再发起返修申请。",
   "requester.jobDetail.warranty.conflict.alreadyOpen":
     "这一单已经有一张进行中的返修申请，刷新后查看它的状态。",
+  // 确认返修完成（#1583，#1487 拆 2/2）：原 Worker 提交返修后，按钮出现
+  // 在已提交返修的那条里；撞上状态变化的 409。
+  "requester.jobDetail.warranty.confirmRepair": "确认返修完成",
+  "requester.jobDetail.warranty.confirmConflict":
+    "这张返修申请现在不能确认，刷新后查看最新状态。",
   // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
   //「Block」，不用「黑名单」「熟人」）：未标记时两个按钮；已标记时显示
   // 当前状态和「取消」（互斥，后写覆盖，UI 只有一个状态）。不带 Worker
