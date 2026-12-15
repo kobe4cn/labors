@@ -405,27 +405,56 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
   }
 
   async workerTierStats(workerId: string): Promise<WorkerTierStats> {
-    const completedJobs = this.assignments.filter(
-      (assignment) =>
-        assignment.workerId === workerId && assignment.status === "accepted",
-    ).length;
-    // #977：Tier 统计只算 Requester 给 Worker 的分（raterSide =
-    // "requester"），不复用 ratingSummaryFor（那边不分 side）。无评分时
-    // average 为 null、计数为 0，口径同 ratingSummaryFor。
-    const scores = this.ratings
-      .filter(
-        (rating) =>
-          rating.rateeId === workerId && rating.raterSide === "requester",
-      )
-      .map((rating) => rating.score);
-    if (scores.length === 0) {
-      return { completedJobs, averageRating: null, ratingCount: 0 };
-    }
-    const sum = scores.reduce((total, score) => total + score, 0);
-    return {
-      completedJobs,
-      averageRating: sum / scores.length,
-      ratingCount: scores.length,
-    };
+    return tierStatsOf(this.assignments, this.ratings, workerId);
   }
+
+  /**
+   * 一批 Worker 的 Tier 统计（listWorkerTierInputs 用，#1611）：
+   * Assignment 与评分是本类的 private 状态，子类 InMemoryWorkerProfileStore
+   * 经这里取，口径与 workerTierStats 同一处定义（tierStatsOf）。不调
+   * workerTierStats 本身：调用方靠 vi.spyOn(repo, "workerTierStats") 断言
+   * 批量读取没有退化成逐人查。
+   */
+  protected tierStatsFor(
+    userIds: readonly string[],
+  ): Array<{ userId: string; stats: WorkerTierStats }> {
+    return userIds.map((userId) => ({
+      userId,
+      stats: tierStatsOf(this.assignments, this.ratings, userId),
+    }));
+  }
+}
+
+/**
+ * 一个 Worker 的 Tier 统计（workerTierStats 与批量版共用）：只数 status
+ * 为 accepted 的 Assignment；平均分与条数只算 raterSide = "requester" 的
+ * 评分。
+ */
+function tierStatsOf(
+  assignments: readonly Assignment[],
+  ratings: readonly Rating[],
+  workerId: string,
+): WorkerTierStats {
+  const completedJobs = assignments.filter(
+    (assignment) =>
+      assignment.workerId === workerId && assignment.status === "accepted",
+  ).length;
+  // #977：Tier 统计只算 Requester 给 Worker 的分（raterSide =
+  // "requester"），不复用 ratingSummaryFor（那边不分 side）。无评分时
+  // average 为 null、计数为 0，口径同 ratingSummaryFor。
+  const scores = ratings
+    .filter(
+      (rating) =>
+        rating.rateeId === workerId && rating.raterSide === "requester",
+    )
+    .map((rating) => rating.score);
+  if (scores.length === 0) {
+    return { completedJobs, averageRating: null, ratingCount: 0 };
+  }
+  const sum = scores.reduce((total, score) => total + score, 0);
+  return {
+    completedJobs,
+    averageRating: sum / scores.length,
+    ratingCount: scores.length,
+  };
 }
