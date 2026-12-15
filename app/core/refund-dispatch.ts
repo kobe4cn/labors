@@ -10,10 +10,12 @@ import type { JobPayment, PaymentGateway, Repository } from "./ports";
  * PaymentIntent，不纳入。
  *
  * 幂等：新表 gateway_refunds 记录已发出的退款，幂等键是分录 id——同一
- * 条分录最多发一次。落记录在网关退款成功之后：落记录失败时下一轮用同
- * 一个幂等键重放，网关不会重复退款。幂等键有时效（Stripe 24 小时），
- * 过期后的重放会真的再退一次：网关退款的 metadata 带同一个分录 id
- * （#1474），对账时靠它查出重复退款。
+ * 条分录最多发一次。落记录在网关退款成功之后：落记录失败时单独告警
+ * （「refund succeeded but record failed」，和退款没发出的「refund
+ * dispatch failed」分开），下一轮用同一个幂等键重放补落记录，网关不会
+ * 重复退款。幂等键有时效（Stripe 24 小时），过期后的重放会真的再退
+ * 一次：网关退款的 metadata 带同一个分录 id（#1474），对账时靠它查出
+ * 重复退款。
  *
  * 注入 createMarketplace 的 dueRules，在 advanceToNow 的
  * exclusive("advance") 锁里执行（结构同 jobExpiryRule）：规则内部不能
@@ -45,8 +47,9 @@ export function refundDispatchRule(deps: {
     // 无状态（多实例约束，不能放模块级）
     const paymentByJob = new Map<string, JobPayment | undefined>();
     for (const entry of due) {
-      // 每条分录单独兜住：一个失败（网关、仓库抛错）不拖垮同一轮其他
-      // 分录，失败的下次推进重试
+      // 每条分录单独兜住：一个失败（查付款记录、网关退款抛错）不拖垮
+      // 同一轮其他分录，打「refund dispatch failed」，失败的下次推进重试；
+      // 退款已发出、落记录失败的在下面单独告警
       try {
         if (!paymentByJob.has(entry.jobId)) {
           paymentByJob.set(
@@ -66,14 +69,26 @@ export function refundDispatchRule(deps: {
           // 24 小时，过期后的重放会真的再退一次，靠它查出重复退款
           ledgerEntryId: entry.id,
         });
-        // 退款成功后才落记录（顺序见类注释的幂等说明）
-        await deps.repo.recordGatewayRefund({
-          ledgerEntryId: entry.id,
-          jobId: entry.jobId,
-          paymentIntentId,
-          amount: entry.amount,
-          reference,
-        });
+        // 退款成功后才落记录（顺序见类注释的幂等说明）。落记录单独兜住：
+        // 钱已经退了、只是没记上，和「退款没发出」的 refund dispatch failed
+        // 分开告警（#1035），处理的人才知道要不要人工对账。
+        try {
+          await deps.repo.recordGatewayRefund({
+            ledgerEntryId: entry.id,
+            jobId: entry.jobId,
+            paymentIntentId,
+            amount: entry.amount,
+            reference,
+          });
+        } catch (error) {
+          // 不往外抛：下一轮同一个幂等键重放补落记录。只写分录 id、
+          // job id、reference 与错误类型：message、金额可能含隐私
+          const errorName =
+            error instanceof Error ? error.name : typeof error;
+          console.error(
+            `refund succeeded but record failed for entry ${entry.id} (job ${entry.jobId}, reference ${reference}): ${errorName}`,
+          );
+        }
       } catch (error) {
         // 只写分录 id、job id 与错误类型：message、金额可能含隐私
         const errorName = error instanceof Error ? error.name : typeof error;
