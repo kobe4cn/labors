@@ -497,6 +497,13 @@ describe("SmsNotifier（#647）", () => {
       assignmentId: "a-1",
       approved: true,
     });
+    // #1780：拒绝（approved: false）同样只写站内通知，不发短信
+    await h.notifier.publish("worker-1", {
+      kind: "variationResponded",
+      jobId: "job-1",
+      assignmentId: "a-1",
+      approved: false,
+    });
     await h.notifier.publish("requester-1", {
       kind: "disputeOpened",
       jobId: "job-1",
@@ -519,7 +526,7 @@ describe("SmsNotifier（#647）", () => {
     });
 
     expect(h.sms.sent).toEqual([]);
-    expect(h.inner.items).toHaveLength(10);
+    expect(h.inner.items).toHaveLength(11);
   });
 
   describe("短信侧失败不拖垮站内通知", () => {

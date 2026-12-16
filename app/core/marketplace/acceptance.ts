@@ -442,6 +442,23 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
           `assignment ${assignmentId} is no longer checkedIn with a pending variation`,
         );
       }
+      // 批准通知只发给落库成功的那次并发请求（收件人与事件取 next），
+      // 事件不带追加金额（#27 的红线：参数只放 id 和布尔值）。通知写入
+      // 失败不影响批准结果（同 evidenceRejected，#468）：只记一条日志，
+      // kind 与 id，不打错误文本。
+      try {
+        await notifier.publish(next.workerId, {
+          kind: "variationResponded",
+          jobId: next.jobId,
+          assignmentId: next.id,
+          approved: true,
+        });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `notification variationResponded ${next.id}: ${errorName}`,
+        );
+      }
       return next;
     },
 
@@ -459,6 +476,21 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       if (next === undefined) {
         throw new Error(
           `assignment ${assignmentId} is no longer checkedIn with a pending variation`,
+        );
+      }
+      // 拒绝通知与批准同口径（见 approveVariation 的注释）：发给落库
+      // 成功的那次并发请求，写入失败只记日志不拖垮拒绝。
+      try {
+        await notifier.publish(next.workerId, {
+          kind: "variationResponded",
+          jobId: next.jobId,
+          assignmentId: next.id,
+          approved: false,
+        });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `notification variationResponded ${next.id}: ${errorName}`,
         );
       }
       return next;
