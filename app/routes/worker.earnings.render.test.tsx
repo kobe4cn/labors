@@ -2,9 +2,10 @@
 // 金额（#1705 起含「转账中」，总是显示）；未结 Recovery 为 0 时不渲染
 // 这一项与扣回提示（#686 口径），> 0 时出现并显示下一次扣回额；按单
 // 列表（#1706）每行显示 Job 标题、金额（Job 价格）与资金状态徽章；
-// Payout 记录列出日期与实付，「本次扣回」列只在至少一行带扣回时出现，
-// 状态列常驻（#1705：待转账 / 已转账，失败行 loader 不会下发）；没有
-// 记录时显示空状态。en / zh-CN 都测。
+// 标题下有标价说明，行金额不按 Recovery 扣减（#1707：Recovery 只在
+// 汇总卡里单独显示）；Payout 记录列出日期与实付，「本次扣回」列只在
+// 至少一行带扣回时出现，状态列常驻（#1705：待转账 / 已转账，失败行
+// loader 不会下发）；没有记录时显示空状态。en / zh-CN 都测。
 // 写法照 app/routes/worker.assignments.render.test.tsx（createRoutesStub
 // + 两层 hydrationData + renderToStaticMarkup 查串），布局与页面两层
 // 一起挂进 stub。#1706 起页面有两个表，行 / 表头断言各按小节标题锚定，
@@ -277,6 +278,48 @@ describe("/worker/earnings 渲染（en）", () => {
     expect(list).not.toContain("Paid out");
   });
 
+  it("行金额是 Job 标价不按 Recovery 扣减，Recovery 在汇总里单独一张卡（#1707）", () => {
+    const html = renderEarnings({
+      recoveryOutstanding: 4_000,
+      recoveryNextDeduction: 4_000,
+      assignmentFunds: [
+        { jobId: "job-1", title: "Garden tidy-up", amount: 12_000, status: "paid" },
+      ],
+    });
+    const list = sectionOf(html, "Funds by assignment");
+
+    // 行存在且唯一，金额单元格等于 Job 价格 NZ$120.00——不按 Recovery
+    // 扣减成 NZ$80.00（#1101：先断言行数恰好是 1，再逐格比对）。
+    const rows = historyRows(list);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual(["Garden tidy-up", "NZ$120.00", "Paid out"]);
+
+    // Recovery 只在汇总卡里单独显示：recoveryOutstanding > 0 时共 5 张卡，
+    // Recovery 是第 4 张（cards[3]，locked / payable / inTransfer 之后）。
+    const cards = statCards(html);
+    expect(cards).toHaveLength(5);
+    expect(cards[3]).toContain("Outstanding Recovery");
+    expect(cards[3]).toContain("NZ$40.00");
+  });
+
+  it("按单列表标题下有标价说明：调整只计入上方汇总（#1707）", () => {
+    const html = renderEarnings({
+      assignmentFunds: [
+        { jobId: "job-1", title: "Garden tidy-up", amount: 12_000, status: "paid" },
+      ],
+    });
+    const list = sectionOf(html, "Funds by assignment");
+
+    // 说明是按单列表区块里的一段小字，比对完整文案（不在整页 HTML 里搜）。
+    const note = list.match(
+      /<p class="text-sm text-muted-foreground">([\s\S]*?)<\/p>/,
+    );
+    expect(note).not.toBeNull();
+    expect(stripTags(note![1]!)).toBe(
+      "Amounts are the Job price. Variations, Recovery deductions, Additional Bonuses and repair fees are counted only in the totals above.",
+    );
+  });
+
   it("没有 Payout 记录：显示空状态、不出「本次扣回」列", () => {
     const html = renderEarnings({ payouts: [] });
 
@@ -330,6 +373,24 @@ describe("/worker/earnings 渲染（zh-CN）", () => {
     ]);
     const empty = renderEarnings({ lang: "zh-CN", assignmentFunds: [] });
     expect(empty).toContain("还没有接的单");
+  });
+
+  it("按单列表标题下有标价说明（zh-CN，#1707）", () => {
+    const html = renderEarnings({
+      lang: "zh-CN",
+      assignmentFunds: [
+        { jobId: "job-1", title: "整理花园", amount: 12_000, status: "paid" },
+      ],
+    });
+    const list = sectionOf(html, "按单资金状态");
+
+    const note = list.match(
+      /<p class="text-sm text-muted-foreground">([\s\S]*?)<\/p>/,
+    );
+    expect(note).not.toBeNull();
+    expect(stripTags(note![1]!)).toBe(
+      "金额为工单标价；Variation、扣回、Additional Bonus、返修费等调整只计入上方汇总。",
+    );
   });
 
   it("Payout 记录的中文表头、状态与空状态（#1705）", () => {

@@ -214,6 +214,11 @@ export default function WorkerEarningsPage() {
         <h2 className="text-base font-semibold">
           {t(lang, "worker.earnings.list.title")}
         </h2>
+        {/* 行金额是 Job 标价、不是账本实额（#1707）：Variation、Recovery
+            扣回、Bonus、返修费这类调整只计入上方汇总，两边相加不相等。 */}
+        <p className="text-sm text-muted-foreground">
+          {t(lang, "worker.earnings.list.note")}
+        </p>
         <DataTable
           columns={[
             {

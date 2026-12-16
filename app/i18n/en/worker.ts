@@ -401,6 +401,9 @@ export default {
   "worker.earnings.list.empty": "No assignments yet.",
   "worker.earnings.list.emptyDescription":
     "Each assignment will appear here with its funds status.",
+  // 行金额是 Job 标价、不是账本实额（#1707）：调整类条目只在上方汇总里。
+  "worker.earnings.list.note":
+    "Amounts are the Job price. Variations, Recovery deductions, Additional Bonuses and repair fees are counted only in the totals above.",
   "worker.earnings.fundStatus.locked": "Locked",
   "worker.earnings.fundStatus.payable": "Ready for payout",
   "worker.earnings.fundStatus.inTransfer": "In transfer",

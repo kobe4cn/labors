@@ -365,6 +365,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.earnings.list.empty": "还没有接的单",
   "worker.earnings.list.emptyDescription":
     "每个接过的工单会和它的资金状态一起列在这里。",
+  // 行金额是工单标价、不是账本实额（#1707）：调整类条目只在上方汇总里。
+  "worker.earnings.list.note":
+    "金额为工单标价；Variation、扣回、Additional Bonus、返修费等调整只计入上方汇总。",
   "worker.earnings.fundStatus.locked": "已锁定",
   "worker.earnings.fundStatus.payable": "待打款",
   "worker.earnings.fundStatus.inTransfer": "转账中",
