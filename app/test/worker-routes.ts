@@ -42,9 +42,11 @@ import type {
   Organization,
   PhotoStore,
   Repository,
+  TimeWindow,
   Translator,
   WorkerBankAccount,
 } from "../core/ports";
+import { checkInOpensAt } from "../core/check-in-rejected";
 
 /** repository.server / marketplace.server / translator.server 三个 mock 共享的状态。 */
 export const workerRouteState = {
@@ -342,6 +344,44 @@ export async function seedOrganization(
     },
     "requester-1",
   );
+}
+
+/**
+ * 在「该 Job 开放签到之后」的时钟下执行 fn，结束后把钟拨回（#1617：为
+ * #1618 的「最早在 Time Window 开始前 1 小时签到」打前站，写法同 #1615
+ * 在 warranty-claim.test.ts 里的「拨过去、签完拨回」）。时钟已在开放时刻
+ * 之后的用例不动——既有流程把时钟推得更晚（自动验收、Rework 窗口），
+ * 不能拨回去；只在 now 早于开放时刻时往前拨。
+ */
+export async function atCheckInOpen<T>(
+  clock: FakeClock,
+  job: { timeWindow: TimeWindow },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const before = clock.now();
+  const opensAt = checkInOpensAt(job.timeWindow);
+  if (before.getTime() < opensAt.getTime()) {
+    clock.set(opensAt);
+  }
+  try {
+    return await fn();
+  } finally {
+    clock.set(before);
+  }
+}
+
+/**
+ * 把 Worker 路由夹具的时钟拨到该 Job 开放签到的时间（#1617）。只向前拨、
+ * 不拨回：给 POST intent=checkIn 的用例用——表单里的照片拍摄时间取
+ * clock.now()，拨钟要放在生成表单之前（写法同 app/auth/commands.test.ts
+ * 的本地同名函数）。
+ */
+export function openCheckInClock(job: { timeWindow: TimeWindow }): void {
+  const opensAt = checkInOpensAt(job.timeWindow);
+  const clock = workerRouteState.clock!;
+  if (clock.now().getTime() < opensAt.getTime()) {
+    clock.set(opensAt);
+  }
 }
 
 /**
