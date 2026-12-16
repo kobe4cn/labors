@@ -86,10 +86,11 @@ export function findHardcodedSecrets(text: string): string[] {
   return findings;
 }
 
-// 入站规则块：aws_vpc_security_group_ingress_rule 资源的属性区
-//（不含嵌套块，所以 [^}] 足够；本仓库的安全组规则就是纯属性）。
+// 入站规则块：aws_vpc_security_group_ingress_rule 资源的整个块体。
+// 块尾按 terraform fmt 后顶格的右括号认（懒匹配到第一个「换行 + }」），
+// 块里嵌套的 tags = { ... } 等缩进过的 } 不会把块截断。
 const INGRESS_RULE_BLOCK =
-  /resource\s+"aws_vpc_security_group_ingress_rule"\s+"[^"]+"\s*\{([^}]*)\}/g;
+  /resource\s+"aws_vpc_security_group_ingress_rule"\s+"[^"]+"\s*\{([\s\S]*?)\n\}/g;
 // security_group_id 前加词边界：referenced_security_group_id 里也含这个
 // 子串，不能混。owner 正则不给 /g，exec 用完即弃，避开 lastIndex 问题。
 const RULE_OWNER = /\bsecurity_group_id\s*=\s*aws_security_group\.(\w+)\.id/;
@@ -207,6 +208,22 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
       '  ip_protocol       = "tcp"',
       "  from_port         = 5432",
       "  to_port           = 5432",
+      "}",
+    ].join("\n");
+    expect(ingressSources(bad, "rds").cidrs).toContain("0.0.0.0/0");
+  });
+
+  it("抓到 RDS 规则在 CIDR 之前带 tags 嵌套块的坏样例", () => {
+    const bad = [
+      'resource "aws_vpc_security_group_ingress_rule" "rds_open" {',
+      "  security_group_id = aws_security_group.rds.id",
+      "  tags = {",
+      '    Name = "x"',
+      "  }",
+      '  cidr_ipv4   = "0.0.0.0/0"',
+      '  ip_protocol = "tcp"',
+      "  from_port   = 5432",
+      "  to_port     = 5432",
       "}",
     ].join("\n");
     expect(ingressSources(bad, "rds").cidrs).toContain("0.0.0.0/0");
