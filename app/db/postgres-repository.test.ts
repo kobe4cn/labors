@@ -682,13 +682,13 @@ describePg("迁移", () => {
     await truncateAll(pool);
   });
 
-  it("迁移 0062：还有未加密的行时守卫中止（报错文案完整、明文仍在）；补上密文和掩码后跑成功，明文列删除（#1669）", async () => {
+  it("迁移 0063：还有未加密的行时守卫中止（报错文案完整、明文仍在）；补上密文和掩码后跑成功，明文列删除（#1669）", async () => {
     // beforeAll 的 runMigrations 已经删掉明文列；这里在事务里把它加回来、
-    // 两列放开 NOT NULL，还原 expand 阶段（0061）之后、0062 之前的形状，
-    // 再对造出来的存量行重放 0062。PG 的 DDL 可以回滚，finally 里
+    // 两列放开 NOT NULL，还原 expand 阶段（0061）之后、0063 之前的形状，
+    // 再对造出来的存量行重放 0063。PG 的 DDL 可以回滚，finally 里
     // ROLLBACK 恢复原状，不影响后面的用例。
     const statements = readFileSync(
-      "drizzle/0062_drop_bank_account_plaintext.sql",
+      "drizzle/0063_drop_bank_account_plaintext.sql",
       "utf8",
     )
       .split("--> statement-breakpoint")
@@ -8453,7 +8453,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
   }
 
   /**
-   * 直接写一行 worker_bank_accounts。明文列已在 0062 删除（#1669），密文
+   * 直接写一行 worker_bank_accounts。明文列已在 0063 删除（#1669），密文
    * 和掩码都必填；密文不是当前版本的行就是轮换候选，掩码传任意非空值。
    */
   async function insertBankRow(

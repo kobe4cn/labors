@@ -225,16 +225,16 @@ describe("迁移白名单只放行 0037 的四句预置 UPDATE（#183 / #717 持
   });
 });
 
-describe("迁移白名单只放行 0062 的那一句 DROP COLUMN（#1379 拆 1/2，删银行账号明文列）", () => {
+describe("迁移白名单只放行 0063 的那一句 DROP COLUMN（#1379 拆 1/2，删银行账号明文列）", () => {
   const whitelistedSql =
     'ALTER TABLE "worker_bank_accounts" DROP COLUMN "account_number";';
 
-  it("白名单句子在 0062_ 文件里放行", () => {
-    expect(forbiddenIn("0062_anything.sql", whitelistedSql)).toEqual([]);
+  it("白名单句子在 0063_ 文件里放行", () => {
+    expect(forbiddenIn("0063_anything.sql", whitelistedSql)).toEqual([]);
   });
 
   it("同一句换一个文件名就失败（含 0030_，各条白名单不串用）", () => {
-    for (const file of ["0063_next_one.sql", "0030_anything.sql"]) {
+    for (const file of ["0064_next_one.sql", "0030_anything.sql"]) {
       const violations = forbiddenIn(file, whitelistedSql);
       expect(violations.length).toBeGreaterThan(0);
       expect(violations.join("；")).toContain("DROP");
@@ -249,18 +249,18 @@ describe("迁移白名单只放行 0062 的那一句 DROP COLUMN（#1379 拆 1/2
       whitelistedSql.replace(";", " CASCADE;"),
       whitelistedSql.replace("DROP COLUMN", "drop column"),
     ]) {
-      expect(forbiddenIn("0062_anything.sql", sql).length).toBeGreaterThan(0);
+      expect(forbiddenIn("0063_anything.sql", sql).length).toBeGreaterThan(0);
     }
   });
 
   it("白名单文件里另有一句 DROP 也失败", () => {
     const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "worker_bank_accounts";`;
-    expect(forbiddenIn("0062_anything.sql", sql).length).toBeGreaterThan(0);
+    expect(forbiddenIn("0063_anything.sql", sql).length).toBeGreaterThan(0);
   });
 
-  it("真实的 0062 迁移确实依赖白名单：换个文件名扫就报违规", () => {
-    const files = migrationFiles().filter((name) => name.startsWith("0062_"));
-    expect(files, "drizzle/ 下应有且只有一个 0062_ 迁移").toHaveLength(1);
+  it("真实的 0063 迁移确实依赖白名单：换个文件名扫就报违规", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0063_"));
+    expect(files, "drizzle/ 下应有且只有一个 0063_ 迁移").toHaveLength(1);
     const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
     expect(forbiddenIn(files[0], sql)).toEqual([]);
     // 同一内容换成别的文件名就必须报违规——去掉白名单逻辑时这条变红
@@ -269,8 +269,8 @@ describe("迁移白名单只放行 0062 的那一句 DROP COLUMN（#1379 拆 1/2
     ).toBeGreaterThan(0);
   });
 
-  it("真实的 0062 迁移按守卫 → SET NOT NULL ×2 → DROP 的顺序排列", () => {
-    const files = migrationFiles().filter((name) => name.startsWith("0062_"));
+  it("真实的 0063 迁移按守卫 → SET NOT NULL ×2 → DROP 的顺序排列", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0063_"));
     expect(files).toHaveLength(1);
     const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
     const guardAt = sql.indexOf("RAISE EXCEPTION");

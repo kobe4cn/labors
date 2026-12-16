@@ -1100,7 +1100,7 @@ export const workerProfiles = pgTable(
  * listWorkerBankAccountsForPayout），不进日志、不进错误信息，页面只显示
  * 掩码。应用层加密（#1329）的 expand 阶段（#1461）已加上密文列
  * account_number_ciphertext（以 userId 作 AAD）和掩码列
- * account_number_masked；contract 阶段（#1669，迁移 0062）已删除明文列
+ * account_number_masked；contract 阶段（#1669，迁移 0063）已删除明文列
  * account_number，库里只留密文和掩码。
  */
 export const workerBankAccounts = pgTable("worker_bank_accounts", {

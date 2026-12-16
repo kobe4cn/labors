@@ -653,7 +653,7 @@ function workerProfileValues(profile: WorkerProfile) {
 
 /**
  * 普通读取（get / list / save 的 returning）只取这几列（#1463）：掩码列，
- * 不带密文列（明文列已在 0062 删除）；get / list 仍各是一次查询。
+ * 不带密文列（明文列已在 0063 删除）；get / list 仍各是一次查询。
  */
 const workerBankAccountMaskedColumns = {
   userId: schema.workerBankAccounts.userId,
@@ -2732,7 +2732,7 @@ export class PostgresRepository implements Repository {
     const accountNumberMasked = maskNzBankAccount(account.accountNumber);
     try {
       // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveWorkerProfile）。
-      // 只写密文列和掩码列（明文列已在 0062 删除），两处一起写，不留半截。
+      // 只写密文列和掩码列（明文列已在 0063 删除），两处一起写，不留半截。
       const rows = await this.db
         .insert(schema.workerBankAccounts)
         .values({

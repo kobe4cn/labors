@@ -442,6 +442,13 @@
       "when": 1797386741862,
       "tag": "0062_jobs_submission_token",
       "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1797392728012,
+      "tag": "0063_drop_bank_account_plaintext",
+      "breakpoints": true
     }
   ]
 }
