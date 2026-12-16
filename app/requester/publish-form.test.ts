@@ -1399,8 +1399,8 @@ describe("parsePublishForm：送货字段 × 恶意输入用例集（#597）", (
     }
   });
 
-  // dropoff postcode 的 POSTCODE 白名单只在表单层守着（#525 审查发现，
-  // #1436 补测试）：Core 的 normalizeDeliveryFields 用同一份常量兜底，但
+  // dropoff postcode 表单层的 POSTCODE 检查之前没有测试守着（#525 审查
+  // 发现，#1436 补测试）：Core 的 normalizeDeliveryFields 用同一份常量兜底，但
   // 这些值要能过 parseStrictText、只在 POSTCODE 正则上失败——废掉
   // publish-form.ts 里的正则检查时这里必须变红。取值照 pickup postcode
   // 的用例（含字母 / 位数不对 / 空格 / 连字符）。

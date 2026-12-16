@@ -2100,6 +2100,13 @@ describe("publishJob 拒绝 0 元价格（#1436）", () => {
       withoutCategoryId({ ...publishInput("r1"), price: 0 }),
     ));
 
+  it("price 0 + 非法 title：先报 price，价格检查在 title 校验之前", () =>
+    expectZeroPriceRejected({
+      ...publishInput("r1"),
+      price: 0,
+      title: "bad\u0007title",
+    }));
+
   it("price 1（边界正数）：照常发布成功", async () => {
     const { repo, payments, marketplace } = await setup();
     const job = await marketplace.publishJob({

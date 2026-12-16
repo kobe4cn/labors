@@ -73,9 +73,9 @@ export type PublishJobRejectedField =
 /**
  * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category、#1131
  * title / description 的字符、#1436 价格 0）：抛给调用方带字段与错误码，
- * HTTP 层据此返回 400 并回填表单。调用方用 instanceof 判断，不要匹配
- * 错误文案。规则与检查顺序不变（都在落库之前，不建单、不创建
- * PaymentIntent）。
+ * HTTP 层据此返回 400 并回填表单。调用方用 isPublishJobRejectedError
+ * 判断（测试里 vi.resetModules() 会让 instanceof 失效），不要匹配错误
+ * 文案。所有拒绝都在落库之前，不建单、不创建 PaymentIntent。
  */
 export class PublishJobRejectedError extends Error {
   readonly field: PublishJobRejectedField;
