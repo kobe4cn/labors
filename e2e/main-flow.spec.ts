@@ -10910,7 +10910,7 @@ test.describe.serial("主链路", () => {
   // Payout、收入页的金额断言。#1685：造数多验收一步（只动这张新单和现建
   // Worker 的账），另派期间 requester-1 直接 POST 发起被挡（409），取消
   // 另派后同一 POST 成功（302），这张单多一张 open 的 Claim。
-  test("财务另派返修并取消另派：从侧栏进队列，另派 worker-2、NZ$50，再取消回到 Refused（#1546）", async () => {
+  test("财务另派返修并取消另派：从侧栏进队列，另派 worker-2、NZ$50，再取消回到 Refused；同单另一张 Claim 挡着时不给另派表单、直接 POST 被挡（#1546、#1698）", async () => {
     const claimWorker = await repo.createUser({
       phone: "+64210000162",
       role: "worker",
@@ -11115,6 +11115,62 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(
       requesterClaims.nth(0).getByText("Drawer still jams", { exact: true }),
+    ).toBeVisible();
+
+    // 7. #1698（票面 Browser check）：此时这张 refused 的 Claim 同单上有一张
+    //    open 的新 Claim 挡着。财务重开详情页：另派表单卡为 0，Claim 卡仍
+    //    唯一（否定断言前先断言所在页面渲染完）；说明文案恰好一段，
+    //    「Open that claim」链接指向那张 open 的 Claim。
+    const openClaimId = claimsAfterCancel[1]?.[0];
+    expect(openClaimId).toBeDefined();
+    const blockedMessage =
+      "Another warranty claim on this job is still in progress. Finish it before reassigning the repair.";
+    await page.reload();
+    await expect(pageTitle).toHaveCount(1);
+    await expect(claimRows).toHaveCount(1);
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(assignFormTitle).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Reassign", exact: true }),
+    ).toHaveCount(0);
+    const blockedNote = page.getByText(blockedMessage, { exact: true });
+    await expect(blockedNote).toHaveCount(1);
+    await expect(blockedNote).toBeVisible();
+    const blockingLink = page.getByRole("link", {
+      name: "Open that claim",
+      exact: true,
+    });
+    await expect(blockingLink).toHaveCount(1);
+    await expect(blockingLink).toHaveAttribute(
+      "href",
+      `/operator/warranty-claims/${openClaimId}`,
+    );
+
+    // 8. 被挡时直接 POST 另派：409，页面带同一段说明（不是「刷新后再看」的
+    //    conflict 文案）；库里两张 Claim 状态不变。
+    const operatorDetailUrl = `/operator/warranty-claims/${claimId}`;
+    const blockedAssign = await page.request.post(operatorDetailUrl, {
+      form: { intent: "assign", workerId: "worker-2", fee: "50" },
+      headers: { Origin: new URL(page.url()).origin },
+      maxRedirects: 0,
+    });
+    expect(blockedAssign.status()).toBe(409);
+    const blockedBody = await blockedAssign.text();
+    expect(blockedBody).toContain(blockedMessage);
+    expect(blockedBody).not.toContain(
+      "This claim has changed since you opened the page.",
+    );
+    expect(await claimStatusesOf(assignment.id)).toEqual(claimsAfterCancel);
+
+    // 9. 点链接进入那张 open 的 Claim 详情页：地址以它的 id 结尾，页面标题
+    //    唯一，说明原文是 requester-1 刚发起的那条。
+    await blockingLink.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/warranty-claims/${openClaimId}$`),
+    );
+    await expect(pageTitle).toHaveCount(1);
+    await expect(
+      cardOf(page, "Claim").getByText("Drawer still jams", { exact: true }),
     ).toBeVisible();
   });
 
