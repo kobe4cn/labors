@@ -27,7 +27,14 @@ import {
   CredentialApplyRejectedError,
   isCredentialApplyRejectedError,
 } from "./credential";
-import { FakeClock, InMemoryPhotoStore, InMemoryRepository } from "./fakes";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakeSmsSender,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "./fakes";
+import { SmsNotifier } from "./sms-notifier";
 import type { WorkerCredential } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -396,6 +403,13 @@ describe("applyForCredential 命令（FakeClock + InMemoryRepository）", () => 
   });
 });
 
+/** publish 直接 reject 的 Notifier：审核已成功、通知发不出去的用例。 */
+class PublishFailsNotifier extends FakeNotifier {
+  publish(): Promise<void> {
+    return Promise.reject(new Error("notification channel down"));
+  }
+}
+
 describe("reviewWorkerCredential 命令", () => {
   async function setupWithPending() {
     const repo = new InMemoryRepository();
@@ -499,6 +513,127 @@ describe("reviewWorkerCredential 命令", () => {
     const [stored] = await deps.repo.listWorkerCredentials(deps.worker.id);
     expect(stored.status).toBe("rejected");
     expect(stored.expiresAt).toBeUndefined();
+  });
+
+  it("通过：给 Worker 发一条 verified: true 的 credentialReviewed；驳回：verified: false", async () => {
+    const deps = await setupWithPending();
+    const notifier = new FakeNotifier();
+    await reviewWorkerCredential(
+      { repo: deps.repo, clock: deps.clock, notifier },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "verified", expiresAt: new Date(NOW.getTime() + DAY_MS) },
+    );
+    expect(notifier.items).toHaveLength(1);
+    expect(notifier.items[0]!.userId).toBe(deps.worker.id);
+    expect(notifier.items[0]!.event).toEqual({
+      kind: "credentialReviewed",
+      credentialId: deps.pending.id,
+      verified: true,
+    });
+
+    const rejected = await setupWithPending();
+    const rejectNotifier = new FakeNotifier();
+    await reviewWorkerCredential(
+      { repo: rejected.repo, clock: rejected.clock, notifier: rejectNotifier },
+      rejected.operator.id,
+      rejected.pending.id,
+      { status: "rejected" },
+    );
+    expect(rejectNotifier.items).toHaveLength(1);
+    expect(rejectNotifier.items[0]!.userId).toBe(rejected.worker.id);
+    expect(rejectNotifier.items[0]!.event).toEqual({
+      kind: "credentialReviewed",
+      credentialId: rejected.pending.id,
+      verified: false,
+    });
+  });
+
+  it("通知包在短信层里也只写站内：短信发送次数为 0", async () => {
+    const deps = await setupWithPending();
+    const inner = new FakeNotifier();
+    const sms = new FakeSmsSender();
+    // 生产组装是 SmsNotifier 包站内渠道：事件穿过这一层仍不发短信。
+    const notifier = new SmsNotifier({
+      inner,
+      sms,
+      users: deps.repo,
+      clock: deps.clock,
+    });
+    await reviewWorkerCredential(
+      { repo: deps.repo, clock: deps.clock, notifier },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "verified", expiresAt: new Date(NOW.getTime() + DAY_MS) },
+    );
+    expect(inner.items).toHaveLength(1);
+    expect(sms.sent).toEqual([]);
+  });
+
+  it("publish 失败：审核照样成功、库里状态已改，只记一条固定文案日志", async () => {
+    const deps = await setupWithPending();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await reviewWorkerCredential(
+      {
+        repo: deps.repo,
+        clock: deps.clock,
+        notifier: new PublishFailsNotifier(),
+      },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "verified", expiresAt: new Date(NOW.getTime() + DAY_MS) },
+    );
+    expect(result.ok).toBe(true);
+    const [stored] = await deps.repo.listWorkerCredentials(deps.worker.id);
+    expect(stored.status).toBe("verified");
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `notification credentialReviewed ${deps.pending.id}: Error`,
+    );
+    expect(JSON.stringify(error.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+  });
+
+  it("not-found、校验失败、not-pending 都不发通知", async () => {
+    const deps = await setupWithPending();
+    const notifier = new FakeNotifier();
+
+    expect(
+      await reviewWorkerCredential(
+        { repo: deps.repo, clock: deps.clock, notifier },
+        deps.operator.id,
+        "missing",
+        { status: "rejected" },
+      ),
+    ).toEqual({ ok: false, reason: "not-found" });
+    await expect(
+      reviewWorkerCredential(
+        { repo: deps.repo, clock: deps.clock, notifier },
+        deps.operator.id,
+        deps.pending.id,
+        { status: "verified", expiresAt: new Date("not a date") },
+      ),
+    ).rejects.toThrow(/expiresAt|expire/);
+    expect(notifier.items).toEqual([]);
+
+    // 先成功审核一条，证明 notifier 确实接上了（items 会变长），再对
+    // 已审核的记录重复提交：not-pending 也不多发。
+    await reviewWorkerCredential(
+      { repo: deps.repo, clock: deps.clock, notifier },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "rejected" },
+    );
+    expect(notifier.items).toHaveLength(1);
+    const second = await reviewWorkerCredential(
+      { repo: deps.repo, clock: deps.clock, notifier },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "rejected" },
+    );
+    expect(second).toEqual({ ok: false, reason: "not-pending" });
+    expect(notifier.items).toHaveLength(1);
   });
 });
 
