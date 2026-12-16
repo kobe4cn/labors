@@ -958,13 +958,16 @@ test.describe.serial("主链路", () => {
   // 表的 names，不走 i18n 字典，ADR 0008）。与 #383 同理：生产构建没有
   // 支付网关，UI 发不了单（发布结果的断言在路由测试），这里看渲染与
   // 双语显示名；勾选 → 确认的 hidden 字段由浏览器验收在开发服务上覆盖。
+  // 计数按 value 过滤掉 test- 前缀的行（#493 在复用库留下的类型，
+  // credential_types 不在清库范围）：发布页会把这个列表整个渲染出来，
+  // 只数预置的五个。
   test("发布页：五个 Credential 复选框按语言显示名称（#500）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
 
     await expect(page.getByText("Required credentials")).toBeVisible();
     await expect(
-      page.locator('input[name="requiredCredentials"]'),
+      page.locator('input[name="requiredCredentials"]:not([value^="test-"])'),
     ).toHaveCount(5);
     for (const name of [
       "Licensed Electrician",
@@ -4942,8 +4945,9 @@ test.describe.serial("主链路", () => {
   // 数据隔离：e2e 清库不清 credential_types（PRESERVED_TABLES，#492 预置
   // 只在迁移里），id 带 Date.now 后缀，并以 test- 开头：复用库也是 Vitest
   // 的测试库，postgres-repository.test.ts 的预置断言按 test- 前缀过滤残留
-  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，没有别的步骤
-  // 消费这个列表，不需要恢复。排序断言只比五个预置类型的相对顺序，
+  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，不需要恢复——
+  // 发布页（#500）会把这个列表整个渲染出来，它的计数按 value 过滤
+  // test- 前缀。排序断言只比五个预置类型的相对顺序，
   // 不锁绝对行号（复用库里可能有历史残留行）。
   test("Operator 维护 Credential 类型：预置列表、新增、停用 / 启用、重复 id 报错（#493）", async () => {
     const suffix = Date.now().toString(36);
@@ -7054,7 +7058,7 @@ test.describe.serial("主链路", () => {
     // #1448：worker-1 有应付（第一张 Job 的 NZ$120.00）但还没有银行账户，
     // 不入批、统计卡也不计（#1309），财务在对账页的最后一组看得到：一行
     // 是这位 Worker 和金额，末行是合计。这一组只是清单，没有对照值，
-    // 不标红——整页的「Difference found」还是只有 Guarantee 那一个。
+    // 不标红——整页仍然没有「Difference found」（上面的四组注释）。
     const waiting = group("Payables waiting on a bank account");
     await expect(waiting).toHaveCount(1);
     const waitingRows = waiting.getByRole("table").locator("tbody tr");
@@ -7068,7 +7072,7 @@ test.describe.serial("主链路", () => {
       "NZ$120.00",
     ]);
     await expect(waiting.getByText("Difference found")).toHaveCount(0);
-    await expect(page.getByText("Difference found")).toHaveCount(1);
+    await expect(page.getByText("Difference found")).toHaveCount(0);
 
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
     await financeNav
