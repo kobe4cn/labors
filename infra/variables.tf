@@ -129,6 +129,31 @@ variable "photo_bucket_name" {
   type        = string
 }
 
+# 允许读应用 secret 的人工运维身份 ARN（#1429）：写进
+# aws_secretsmanager_secret_policy 的例外名单，本机跑轮换 CLI 时靠它过
+# GetSecretValue。值放 terraform.tfvars（不提交，样例见
+# terraform.tfvars.example）；名单里要有执行 apply 和在控制台填值的身份，
+# 不填会被 Deny 锁在外面读不了值。填 IAM role / user 的 ARN，不要填
+# sts 的 assumed-role 会话 ARN（aws:PrincipalArn 取的是 role ARN，填会话
+# ARN 等于没填）；IAM Identity Center 的角色带 aws-reserved/sso.amazonaws.com/
+# 路径（可能还有一段 <region>/），以 IAM 控制台显示的完整 ARN 为准；重新
+# 分配 permission set 后角色名的随机后缀会变，可以用 AWSReservedSSO_<名>_*
+# 这样的通配。
+variable "secret_admin_principal_arns" {
+  description = "允许读应用 secret（GetSecretValue）的人工运维身份 ARN。"
+  type        = list(string)
+
+  validation {
+    condition     = length(var.secret_admin_principal_arns) > 0
+    error_message = "至少要有一个运维身份：resource policy 把名单外的 GetSecretValue 全部 Deny，空名单会把人锁在外面。"
+  }
+
+  validation {
+    condition     = alltrue([for arn in var.secret_admin_principal_arns : can(regex("^arn:aws[a-z-]*:iam::[0-9]{12}:(role|user)/.+$", arn))])
+    error_message = "每一项都要是 IAM role 或 user 的完整 ARN（12 位账号 id）：不能留示例里的账号占位，也不能填 sts 的 assumed-role 会话 ARN。"
+  }
+}
+
 # ── 3c：数据层（RDS / S3）────────────────────────────────────────────
 
 variable "db_engine_version" {
