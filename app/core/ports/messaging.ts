@@ -25,14 +25,52 @@ export type NotificationEvent =
     }
   // 离线扣卡需要验证（requires_action，#1339 / #1449）：发给 Organization
   // 管理员，回付款方式页重新绑卡。orgId 是 Organization 的 id。
-  | { kind: "paymentVerificationRequired"; jobId: string; orgId: string };
+  | { kind: "paymentVerificationRequired"; jobId: string; orgId: string }
+  // 以下六类是站内通知基建票（#1778，#1534 拆 1/9）加的：本票只做类型、
+  // 存取、文案与跳转，触发点由后面的子票接。参数同样只放 id 和布尔值
+  // （#27 的红线）：Credential 只带 credentialId，不带类型名、执照号和
+  // 照片；Variation / Dispute / Abandonment 只带 jobId 与 assignmentId。
+  | { kind: "variationProposed"; jobId: string; assignmentId: string }
+  | {
+      kind: "variationResponded";
+      jobId: string;
+      assignmentId: string;
+      approved: boolean;
+    }
+  | { kind: "disputeOpened"; jobId: string; assignmentId: string }
+  | { kind: "disputeResolved"; jobId: string; assignmentId: string }
+  | { kind: "credentialReviewed"; credentialId: string; verified: boolean }
+  | { kind: "assignmentAbandoned"; jobId: string; assignmentId: string };
+
+/**
+ * pickNotificationEvent 的字段校验（#1778）：缺字段或字段类型错时抛
+ * TypeError，事件被拒（publish 不落库）。新 kind 的写入侧校验与读回侧
+ * （PostgresNotifier 的 eventFromRow 按坏行跳过）对称：写坏的事件当场
+ * 拒掉，而不是落一行读不回来的数据。存量 kind 没有这层（读回侧照旧
+ * 兜底），只给新 kind 加。
+ */
+function requireString(kind: string, field: string, value: unknown): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`${kind} 需要 string 类型的 ${field}`);
+  }
+  return value;
+}
+
+function requireBoolean(kind: string, field: string, value: unknown): boolean {
+  if (typeof value !== "boolean") {
+    throw new TypeError(`${kind} 需要 boolean 类型的 ${field}`);
+  }
+  return value;
+}
 
 /**
  * 按 kind 白名单只留该 kind 声明的字段（#1053）：publish 的入参类型
  * 虽是 NotificationEvent，但调用方可能塞进多余字段（电话、地址一类，
  * #27 的红线）。写入侧（Fake 与 PostgreSQL 的 publish）先过本函数，
  * 和读回时的校验（PostgresNotifier 的 eventFromRow）对称：多余字段
- * 不落库。NotificationEvent 新增 kind 时这里的穷举 switch 会编译报错。
+ * 不落库。#1778 起新 kind 还在本函数里校验字段类型：缺字段或类型错
+ * 抛 TypeError（事件被拒、不落库），见 requireString / requireBoolean。
+ * NotificationEvent 新增 kind 时这里的穷举 switch 会编译报错。
  */
 export function pickNotificationEvent(
   event: NotificationEvent,
@@ -73,6 +111,67 @@ export function pickNotificationEvent(
         kind: event.kind,
         jobId: event.jobId,
         orgId: event.orgId,
+      };
+    case "variationProposed":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+      };
+    case "variationResponded":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        approved: requireBoolean(event.kind, "approved", event.approved),
+      };
+    case "disputeOpened":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+      };
+    case "disputeResolved":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+      };
+    case "credentialReviewed":
+      return {
+        kind: event.kind,
+        credentialId: requireString(
+          event.kind,
+          "credentialId",
+          event.credentialId,
+        ),
+        verified: requireBoolean(event.kind, "verified", event.verified),
+      };
+    case "assignmentAbandoned":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
       };
     default: {
       // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。

@@ -5,7 +5,8 @@
 // id 重复 + File）一律 404 且不改任何数据；自己的通知标记已读并按
 // 跳转表 redirect（jobAccepted / evidenceRejected →
 // Assignment 详情，chatMessage → 直达聊天页 /assignments/:id/chat（#1530），
-// jobGrabbed / evidenceSubmitted / newJobAvailable → 回
+// newJobAvailable → 直达 /worker/jobs/:jobId（#1534 的决定），
+// #1778 的六类新事件按票面跳转表，jobGrabbed / evidenceSubmitted → 回
 // 本页）。#655（通知
 // 页翻页）：满 20 条且还有更早的时给 olderHref（?before=<第 20 条 id>）；
 // 非法游标一律回落第一页。#994：翻页中点没有目标页的通知，302 回本页
@@ -377,6 +378,122 @@ describe("evidenceRejected 通知（#1175 打回 4-3）", () => {
   });
 });
 
+describe("新通知 kind（#1778）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面的 evidenceRejected textsOf）：造一个
+   * 真实 Job（标题 "Garden tidy-up"），发 Worker 收的四类事件、布尔值
+   * 两种取值各一条，另发一条 jobId 不存在的 disputeOpened 验证回落
+   * 编号。返回文案（新的在前 → reverse 后按 publish 顺序）。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "variationResponded",
+      jobId: job.id,
+      assignmentId: "asg-var-ok",
+      approved: true,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "variationResponded",
+      jobId: job.id,
+      assignmentId: "asg-var-no",
+      approved: false,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "disputeOpened",
+      jobId: job.id,
+      assignmentId: "asg-do",
+    });
+    await publish(notifier, "worker-1", {
+      kind: "disputeResolved",
+      jobId: job.id,
+      assignmentId: "asg-dr",
+    });
+    await publish(notifier, "worker-1", {
+      kind: "credentialReviewed",
+      credentialId: "cred-ok",
+      verified: true,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "credentialReviewed",
+      credentialId: "cred-no",
+      verified: false,
+    });
+    // jobId 在库里不存在：文案回落编号（#1052），页面不 500。
+    await publish(notifier, "worker-1", {
+      kind: "disputeOpened",
+      jobId: "job-gone",
+      assignmentId: "asg-gone",
+    });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return { texts: data.rows.map((row) => row.text).reverse(), jobId: job.id };
+  }
+
+  it("en：逐条完整文案，带 Job 标题、取不到回落编号", async () => {
+    const { texts, jobId } = await textsOf("en");
+    expect(texts).toEqual([
+      'The Variation for job "Garden tidy-up" was approved.',
+      'The Variation for job "Garden tidy-up" was rejected.',
+      'A Dispute has been opened for job "Garden tidy-up"; an Operator will decide.',
+      'The Dispute for job "Garden tidy-up" has been resolved.',
+      "Your Credential has been verified.",
+      "Your Credential was rejected. Please update it and submit it again.",
+      // 取不到标题：回落编号
+      'A Dispute has been opened for job "job-gone"; an Operator will decide.',
+    ]);
+    // 文案里是标题，jobId 不出现。
+    for (const text of texts) {
+      expect(text).not.toContain(jobId);
+    }
+  });
+
+  it("zh-CN：逐条完整文案（Variation / Dispute / Credential 保留英文），带 Job 标题、取不到回落编号", async () => {
+    const { texts, jobId } = await textsOf("zh-CN");
+    expect(texts).toEqual([
+      "工单「Garden tidy-up」的 Variation 已批准。",
+      "工单「Garden tidy-up」的 Variation 已拒绝。",
+      "工单「Garden tidy-up」已开 Dispute，由运营裁决。",
+      "工单「Garden tidy-up」的 Dispute 已裁决完毕。",
+      "你的 Credential 已通过核验。",
+      "你的 Credential 已被驳回，请更新后重新提交。",
+      "工单「job-gone」已开 Dispute，由运营裁决。",
+    ]);
+    for (const text of texts) {
+      expect(text).not.toContain(jobId);
+      // 全部文案不带电话、地址、金额（#27 红线）。
+      expect(text).not.toContain("+64");
+      expect(text).not.toContain("Main Street");
+      expect(text).not.toContain("$");
+    }
+  });
+
+  it("credentialReviewed 的完整文案即全部内容：不带类型名、执照号和照片（#1778）", async () => {
+    const { texts } = await textsOf("en");
+    const credentialTexts = texts.filter((text) => text.includes("Credential"));
+    expect(credentialTexts).toEqual([
+      "Your Credential has been verified.",
+      "Your Credential was rejected. Please update it and submit it again.",
+    ]);
+  });
+});
+
 describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
   /** 给 worker-1 造 count 条通知，返回按发布顺序的 id 数组。 */
   async function seedNotifications(notifier: FakeNotifier, count: number) {
@@ -743,23 +860,109 @@ describe("/worker/notifications action：标记已读并跳转", () => {
     expect(result.headers.get("Location")).toBe("/assignments/asg-b/chat");
   });
 
-  it("jobGrabbed / evidenceSubmitted / newJobAvailable（Worker 没有目的地）：302 回本通知页，仍标记已读", async () => {
+  it("jobGrabbed / evidenceSubmitted（Worker 没有目的地）：302 回本通知页，仍标记已读", async () => {
     const { action, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const grabbed = await publish(notifier, "worker-1", {
       kind: "jobGrabbed",
       jobId: "job-c",
     });
+    const submitted = await publish(notifier, "worker-1", {
+      kind: "evidenceSubmitted",
+      jobId: "job-e",
+      assignmentId: "asg-e",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const id of [grabbed, submitted]) {
+      const result = await action(actionArgs(idForm(id), { Cookie: cookie }));
+      expect(result.headers.get("Location")).toBe("/worker/notifications");
+    }
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("newJobAvailable：302 直达 /worker/jobs/:jobId，仍标记已读（#1534 决定，父票 AC6）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
     const pushed = await publish(notifier, "worker-1", {
       kind: "newJobAvailable",
       jobId: "job-d",
     });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    for (const id of [grabbed, pushed]) {
-      const result = await action(actionArgs(idForm(id), { Cookie: cookie }));
-      expect(result.headers.get("Location")).toBe("/worker/notifications");
-    }
+    const result = await action(actionArgs(idForm(pushed), { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/jobs/job-d");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  // #1778 的六类新事件里 Worker 收的四类：按票面跳转表 302。
+  it("variationResponded：302 到 /worker/assignments/:assignmentId，仍标记已读（#1778）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "variationResponded",
+      jobId: "job-v",
+      assignmentId: "asg-var",
+      approved: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-var");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("disputeOpened：302 到 /worker/assignments/:assignmentId（#1778）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "disputeOpened",
+      jobId: "job-do",
+      assignmentId: "asg-do",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-do");
+  });
+
+  it("disputeResolved：302 到 /worker/assignments/:assignmentId（#1778）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "disputeResolved",
+      jobId: "job-dr",
+      assignmentId: "asg-dr",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-dr");
+  });
+
+  it("credentialReviewed：302 到 /worker/credentials，仍标记已读（#1778）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "credentialReviewed",
+      credentialId: "cred-1",
+      verified: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/credentials");
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 
@@ -812,9 +1015,12 @@ describe("/worker/notifications action：翻页中点通知回本页保留 befor
     );
     expect(await notifier.unreadCount("worker-1")).toBe(0);
 
+    // 没有目标页的另一条（newJobAvailable 现在直达 Job 详情，#1534）：
+    // 不带 before 时 302 回不带参数的通知页。
     const plain = await publish(notifier, "worker-1", {
-      kind: "newJobAvailable",
+      kind: "evidenceSubmitted",
       jobId: "job-d",
+      assignmentId: "asg-d",
     });
     const plainResult = await action(
       actionArgs(idForm(plain), { Cookie: cookie }),

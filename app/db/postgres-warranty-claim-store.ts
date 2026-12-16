@@ -165,23 +165,40 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
   }
 
   async insert(claim: NewWarrantyClaim): Promise<WarrantyClaim> {
+    // 先锁 Assignment 行再插（与 assignRepair / transitionWithEntries 同一
+    // 加锁顺序）：不锁时，插入先在 partial unique index 里占位，再在外键
+    // 检查里对 Assignment 行取 KEY SHARE；而 assignRepair 已持 Assignment
+    // 行的 FOR UPDATE、正要把 refused 推进 reassigned，它的唯一性检查等
+    // 这次插入、这次插入的外键检查等它——死锁，PG 掐掉一边，发起返修申请
+    // 冒成 500（CI 上 #1685 的并发用例偶发失败）。先排队拿同一把锁，
+    // 指派提交后再插，就稳定撞唯一索引、转成 WarrantyClaimAlreadyOpenError。
+    // 有意用 FOR UPDATE 而不是刚好够用的 KEY SHARE：与本文件其他路径同一
+    // 把锁、不易被后续改动破坏；raise 低频，多排一会儿队可以接受。不变量：
+    // 凡是会把 Claim 写进 partial index 状态集合的路径，都必须先锁 Assignment。
     try {
-      const rows = await this.db
-        .insert(schema.warrantyClaims)
-        .values({
-          id: crypto.randomUUID(),
-          assignmentId: claim.assignmentId,
-          jobId: claim.jobId,
-          requesterId: claim.requesterId,
-          workerId: claim.workerId,
-          description: claim.description,
-          status: claim.status,
-          raisedAt: claim.raisedAt,
-          respondedAt: claim.respondedAt,
-          repairSubmittedAt: claim.repairSubmittedAt,
-          closedAt: claim.closedAt,
-        })
-        .returning();
+      const rows = await this.db.transaction(async (tx) => {
+        await tx
+          .select({ id: schema.assignments.id })
+          .from(schema.assignments)
+          .where(eq(schema.assignments.id, claim.assignmentId))
+          .for("update");
+        return tx
+          .insert(schema.warrantyClaims)
+          .values({
+            id: crypto.randomUUID(),
+            assignmentId: claim.assignmentId,
+            jobId: claim.jobId,
+            requesterId: claim.requesterId,
+            workerId: claim.workerId,
+            description: claim.description,
+            status: claim.status,
+            raisedAt: claim.raisedAt,
+            respondedAt: claim.respondedAt,
+            repairSubmittedAt: claim.repairSubmittedAt,
+            closedAt: claim.closedAt,
+          })
+          .returning();
+      });
       return claimFromRow(rows[0]);
     } catch (error) {
       // 并发下两张未结 Claim 同时插入：partial unique index 只放一张过

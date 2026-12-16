@@ -105,6 +105,61 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId, orgId } }
         : { ok: false, reason: "badParams" };
     }
+    // 以下六类是站内通知基建票（#1778）加的：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString / requireBoolean）对称，
+    // params 不合法按坏行跳过，不编造半截事件。
+    case "variationProposed": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "variationResponded": {
+      const { jobId, assignmentId, approved } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof approved === "boolean";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId, approved } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "disputeOpened": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "disputeResolved": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "credentialReviewed": {
+      // credentialId 决定收件人回资质页后能看到哪条的状态，缺了就没有
+      // 可信的详情；类型名、执照号、照片本来就不进事件（#27 的红线）。
+      const { credentialId, verified } = row.params;
+      const valid =
+        typeof credentialId === "string" && typeof verified === "boolean";
+      return valid
+        ? { ok: true, event: { kind: row.kind, credentialId, verified } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "assignmentAbandoned": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
     default:
       // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新
       // kind）：认不出就是坏行，跳过并记日志，不静默返回 undefined 事件。
