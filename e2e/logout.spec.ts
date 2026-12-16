@@ -195,9 +195,10 @@ test("Operator 在页头点「Sign out」：整页回到首页、会话作废；
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
-  await name.evaluate((element) => {
-    element.textContent = operator.id;
-  });
+  // 回调在浏览器里执行，拿不到测试进程的变量：id 作为参数传进去。
+  await name.evaluate((element, id) => {
+    element.textContent = id;
+  }, operator.id);
 
   await clickSignOutAndAssertSignedOut(page, signOut, "/operator/jobs");
 });
