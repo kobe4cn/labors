@@ -12,6 +12,8 @@
 // #1307 之前调网关建的历史批次。
 // mock 夹具见 app/test/worker-routes.ts，状态推进走 marketplace 命令
 //（grab → checkIn → evidence → accept、runPayout、recordPayoutLineResult）。
+// #1706 起还下发按单列表 assignmentFunds（workerAssignmentFunds 算出的
+// jobId + Job 标题 / 价格 + 资金状态，只这四个字段），同样只看本人。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.earnings";
@@ -237,6 +239,12 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
         recovered?: number;
         status: string;
       }>;
+      assignmentFunds: Array<{
+        jobId: string;
+        title: string;
+        amount: number;
+        status: string;
+      }>;
     };
 
     expect(result.payable).toBe(0);
@@ -248,6 +256,17 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result.recoveryNextDeduction).toBe(0);
     // 打款记录出现这一行（新批次的批次行），状态待转账
     expect(result.payouts).toHaveLength(1);
+    // 按单列表（#1706）：条目在 pending 批次行里，按单显示转账中；金额
+    // 是 Job 价格（12_000），不是扣回后的实付。
+    const assignment = (await workerRouteState.repo!.listAssignments())[0]!;
+    expect(result.assignmentFunds).toEqual([
+      {
+        jobId: assignment.jobId,
+        title: "Garden tidy-up",
+        amount: 12_000,
+        status: "inTransfer",
+      },
+    ]);
     expect(result.payouts[0]).toEqual({
       id: batch.lines[0]!.id,
       at: expect.any(String),
@@ -379,8 +398,8 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     await marketplace.grab("worker-2", other);
     await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
     await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-2");
-    await seedAcceptedAssignment(marketplace, 2);
-    await seedAcceptedAssignment(marketplace, 3, "worker-2");
+    const accepted1 = await seedAcceptedAssignment(marketplace, 2);
+    const accepted2 = await seedAcceptedAssignment(marketplace, 3, "worker-2");
     const payout = await marketplace.runPayout("operator-1");
     // 一批两行（worker-1 的实付 6_000：扣减额 min(8_000, floor(12_000/2))；
     // worker-2 没有欠款，实付 12_000），都待转账
@@ -403,9 +422,26 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result1.payouts).toEqual([
       { id: line1.id, at: expect.any(String), amount: 6_000, recovered: 6_000, status: "pending" },
     ]);
+    // 按单列表（#1706）：先断言本人两行都在（张数也对上），再断言
+    // worker-2 的两张单都不在里面。grabbed 的锁定中，已验收的在待转账
+    // 批次行里。
+    const assignmentById = new Map(
+      (await workerRouteState.repo!.listAssignments()).map((a) => [a.id, a]),
+    );
+    const accepted1JobId = assignmentById.get(accepted1)!.jobId;
+    const accepted2JobId = assignmentById.get(accepted2)!.jobId;
+    expect(result1.assignmentFunds).toHaveLength(2);
+    expect(result1.assignmentFunds).toEqual(
+      expect.arrayContaining([
+        { jobId: open, title: "Garden tidy-up", amount: 12_000, status: "locked" },
+        { jobId: accepted1JobId, title: "Garden tidy-up", amount: 12_000, status: "inTransfer" },
+      ]),
+    );
     const serialized1 = JSON.stringify(result1);
     expect(serialized1).not.toContain(line2.id);
     expect(serialized1).not.toContain(payout.id);
+    expect(serialized1).not.toContain(other);
+    expect(serialized1).not.toContain(accepted2JobId);
 
     // worker-2：只有自己的批次行（12_000、无扣回），没有 worker-1 的行
     const cookie2 = await commitLogin(new Request("http://x/"), "worker-2");
@@ -421,9 +457,20 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result2.payouts).toEqual([
       { id: line2.id, at: expect.any(String), amount: 12_000, status: "pending" },
     ]);
+    // 按单列表（#1706）：worker-2 只有自己的两张单（grabbed 锁定中、
+    // 已验收的转账中），worker-1 的单不在。
+    expect(result2.assignmentFunds).toHaveLength(2);
+    expect(result2.assignmentFunds).toEqual(
+      expect.arrayContaining([
+        { jobId: other, title: "Garden tidy-up", amount: 12_000, status: "locked" },
+        { jobId: accepted2JobId, title: "Garden tidy-up", amount: 12_000, status: "inTransfer" },
+      ]),
+    );
     const serialized2 = JSON.stringify(result2);
     expect(serialized2).not.toContain(line1.id);
     expect(serialized2).not.toContain(payout.id);
+    expect(serialized2).not.toContain(open);
+    expect(serialized2).not.toContain(accepted1JobId);
     // #909 验收补：原先断言不含 "worker-1"，但 loader 返回里本来就没有
     // Worker id，恒真——比照批次行 id 与批次 id。
     expect(serialized2).not.toContain(line1.amount.toString());
@@ -447,6 +494,7 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     >;
 
     expect(Object.keys(result).sort()).toEqual([
+      "assignmentFunds",
       "inTransfer",
       "lang",
       "locked",
