@@ -1064,6 +1064,51 @@ describePg("getJobTitles SQL 次数（PG 专属）", () => {
   });
 });
 
+// getUsersByIds 的 SQL 形状（#1396）：打款页把批次行、缺账户名单、执行人
+// 的 id 合并去重后一次取回，这里 spy 连接池证明「一次调用最多一条 SQL、
+// 空数组与全是非法 id 时一条都不发」。
+describePg("getUsersByIds SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("空数组不发 SQL；两个用户一次调用只发一条 SQL", async () => {
+    const first = await repo.createUser({ phone: "+64211234571", role: "worker" });
+    const second = await repo.createUser({ phone: "+64211234572", role: "worker" });
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect((await repo.getUsersByIds([])).size).toBe(0);
+      expect(query).not.toHaveBeenCalled();
+      const users = await repo.getUsersByIds([
+        first.id,
+        second.id,
+        "missing-user",
+        "\u0000bad id",
+        first.id,
+      ]);
+      expect(users.get(first.id)).toEqual(first);
+      expect(users.get(second.id)).toEqual(second);
+      expect(users.size).toBe(2);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // getJobPayments 的 SQL 形状（#1409）：契约只看结果，这里 spy 连接池证明
 // 「一次调用最多一条 SQL、空数组与全是非法 id 时一条都不发」——Requester
 // 列表按它保证一页只查一次、不是 N+1，含 NUL 的串也不会冒成 PG 的

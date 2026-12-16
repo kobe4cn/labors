@@ -5604,6 +5604,45 @@ export function repositoryContract(
       expect(await repo.getUser(saved.id)).toEqual(saved);
     });
 
+    // 批量取用户（#1396）：打款页把批次行、缺账户名单、执行人的 id 合并
+    // 去重后一次取回，免得逐个 getUser 的 N+1。口径同 getJobTitles——
+    // 不存在的、形状非法的、重复的 id 按不存在处理，调用方拿不到就回落
+    // 显示 id，不能让页面 500。
+    it("getUsersByIds：结果只含存在的用户的 id→User（带 displayName）；不存在的、形状非法的、重复的 id 不在结果里也不抛错", async () => {
+      const named = await repo.createUser({ phone: "+64211234561", role: "worker" });
+      const plain = await repo.createUser({ phone: "+64211234562", role: "worker" });
+      await repo.updateUserDisplayName(named.id, "张三");
+      const users = await repo.getUsersByIds([
+        named.id,
+        plain.id,
+        "missing-user",
+        "\u0000bad id",
+        named.id,
+      ]);
+      expect(users).toEqual(
+        new Map([
+          [named.id, { ...named, displayName: "张三" }],
+          // 没设过姓名的不带 displayName 键（与 getUser 同一形状）。
+          [plain.id, plain],
+        ]),
+      );
+    });
+
+    it("getUsersByIds：空数组返回空 Map", async () => {
+      const users = await repo.getUsersByIds([]);
+      expect(users.size).toBe(0);
+    });
+
+    // 同 getUser 的口径：批次行与执行人 id 来自库里的 jsonb 与批次行，
+    // 坏行可以带任意串进来，形状非法的按「不存在」处理，不能让打款页 500。
+    it.each(controlChars)(
+      "非法形状的 id（$label）：getUsersByIds 返回空 Map，不抛错",
+      async ({ value }) => {
+        const users = await repo.getUsersByIds([value]);
+        expect(users.size).toBe(0);
+      },
+    );
+
     it("bumpSessionVersion 带期望版本的条件自增：匹配才加 1，不匹配或用户不存在时静默不变", async () => {
       const saved = await repo.createUser({
         phone: "+64211234567",

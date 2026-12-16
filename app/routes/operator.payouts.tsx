@@ -10,6 +10,10 @@
 // 历史行与抽屉的合计是「已转账 / 待转账 / 转账失败」三项（#1443，人决定
 // 方案 B）：「实付合计」只算登记为已转账的行，转账失败的金额不算实付；
 // #1307 之前没有批次行的旧批次三项都显示「—」。只改展示，不碰账本。
+// Worker 名与执行人的取法（#1396）：displayName → 种子账号的预置名 →
+// 用户 id 本身，非种子账号又没有姓名时显示 id（不显示「Unknown user」，
+// 手机号一概不显示）；用到的 id 合并去重后一次批量取回，不随行数与用户
+// 数逐个查。
 import { useState } from "react";
 import { data, Link, useFetcher, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.payouts";
@@ -24,12 +28,13 @@ import {
 import type { Cents } from "../core/money";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { isNothingToPayError } from "../core/marketplace";
-import type { PayoutBatchLine, PayoutLineStatus } from "../core/ports";
+import type { PayoutBatchLine, PayoutLineStatus, User } from "../core/ports";
 import {
   sumPayoutLinesByStatus,
   type PayoutLineTotals,
 } from "../core/payout-totals";
 import { formatErrorForLog } from "../db/db-error-log";
+import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { parseFreeText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
@@ -62,11 +67,12 @@ type PayoutRowLine = {
 };
 
 /** loader 下发给组件的历史行：时间与执行人的展示串在服务端拼好，金额仍
- *  下发 cents，由组件的 Money 统一加 NZ$ 前缀（分语言格式化）。lines 供
- *  行点开的抽屉按 Worker 显示（#376）。reference（网关流水号）与批次行
- *  的户名、账号快照都不下发：完整账号只在财务的导出与登记页出现
- *（ADR 0015，#1310、#1313）。seq 供行尾的批次链接写 P<批次序号>
- *（明细页在 /operator/payouts/:payoutId）。 */
+ *  下发 cents，由组件的 Money 统一加 NZ$ 前缀（分语言格式化）。Worker 名
+ *  与执行人的取法见文件头注释（#1396）。lines 供行点开的抽屉按 Worker
+ *  显示（#376）。reference（网关流水号）与批次行的户名、账号快照都不
+ *  下发：完整账号只在财务的导出与登记页出现（ADR 0015，#1310、#1313）。
+ *  seq 供行尾的批次链接写 P<批次序号>（明细页在
+ *  /operator/payouts/:payoutId）。 */
 type PayoutRow = {
   id: string;
   seq: number;
@@ -115,12 +121,40 @@ export async function loader({ request }: Route.LoaderArgs) {
       group.push(line);
     }
   }
+  // 名字要用到的 id 合并去重（批次行、旧批次 jsonb lines、缺账户名单、
+  // 执行人），一次批量取回（#1396）：查库次数不随批次行数与用户数增长。
+  // 仓库按「不存在」口径漏掉的 id，displayNameFor 回落到 id 本身。
+  const userIds = new Set<string>();
+  for (const line of batchLines) {
+    userIds.add(line.workerId);
+  }
+  for (const payout of payouts) {
+    userIds.add(payout.operatorId);
+    for (const line of payout.lines) {
+      userIds.add(line.workerId);
+    }
+  }
+  for (const workerId of preview.missingBankAccount) {
+    userIds.add(workerId);
+  }
+  const users = await getServerRepository().getUsersByIds([...userIds]);
+  // 名字的取法见文件头注释（#1396）：displayName → 种子预置名 → id。
+  // users 里没查到的 id（不存在或形状非法）取不到 displayName，回落按
+  // userNameKey 的 unknown 键判断后显示 id 本身。
+  const displayNameFor = (id: string): string => {
+    const name = users.get(id)?.displayName;
+    if (name !== undefined && name.length > 0) {
+      return name;
+    }
+    const key = userNameKey(id);
+    return key === "common.user.unknown" ? id : t(lang, key);
+  };
   const toRowLine = (
     line: { workerId: string; amount: Cents; recovered?: Cents },
     status?: PayoutLineStatus,
   ): PayoutRowLine => ({
     workerId: line.workerId,
-    workerName: t(lang, userNameKey(line.workerId)),
+    workerName: displayNameFor(line.workerId),
     amount: line.amount,
     // 无扣回归一到 null：core 无扣回时存 0、老批次 jsonb 缺该字段，
     // 组件都显示「—」（#376 decided 评论的显示口径）。
@@ -137,10 +171,11 @@ export async function loader({ request }: Route.LoaderArgs) {
     payoutTotal,
     workerCount: preview.lines.length,
     // 有应付但没有银行账户的 Worker：不进批次、应付留在 PAYABLE，下一次
-    // 批次再纳入（ADR 0015）。只下发 id 与预置名。
+    // 批次再纳入（ADR 0015）。只下发 id 与拼好的名字（#1396），不下发
+    // 手机号。
     missingBankAccount: preview.missingBankAccount.map((workerId) => ({
       workerId,
-      workerName: t(lang, userNameKey(workerId)),
+      workerName: displayNameFor(workerId),
     })),
     lastPayoutAt: sorted[0]
       ? formatDateTime(sorted[0].at, lang)
@@ -153,7 +188,7 @@ export async function loader({ request }: Route.LoaderArgs) {
         id: payout.id,
         seq: payout.seq,
         at: formatDateTime(payout.at, lang),
-        operatorName: t(lang, userNameKey(payout.operatorId)),
+        operatorName: displayNameFor(payout.operatorId),
         workerCount: source.length,
         // 三项合计只按批次行的转账状态算：转账失败的金额不进「实付」。
         // 旧批次没有批次行，也就没有状态数据，合计为 null。
@@ -580,6 +615,61 @@ const PAYOUT_TOTAL_LABELS = {
   failed: "operator.payouts.drawer.totalFailed",
 } as const satisfies Record<(typeof PAYOUT_TOTAL_STATUSES)[number], MessageKey>;
 
+/** 抽屉里的按 Worker 明细表（#376 decided 评论）：实付是 line.amount（已
+ *  扣 Recovery），扣回没有时显示「—」；底部是三项合计，与历史行的三列
+ *  同一个 totals。状态来自批次行（#1307）：旧批次没有批次行，显示「—」。
+ *  导出只为渲染测试：项目没装 jsdom，抽屉要选中行才渲染（PayoutTotals
+ *  同款理由）。 */
+export function PayoutDrawerLines({
+  lines,
+  totals,
+  lang,
+}: {
+  lines: PayoutRowLine[];
+  totals: PayoutLineTotals | null;
+  lang: Lang;
+}) {
+  const columns: DataTableColumn<PayoutRowLine>[] = [
+    {
+      key: "workerName",
+      header: t(lang, "operator.payouts.drawer.column.worker"),
+      render: (line) => line.workerName,
+    },
+    {
+      key: "amount",
+      header: t(lang, "operator.payouts.drawer.column.paid"),
+      align: "right",
+      render: (line) => <Money cents={line.amount} lang={lang} />,
+    },
+    {
+      key: "recovered",
+      header: t(lang, "operator.payouts.drawer.column.recovered"),
+      align: "right",
+      render: (line) =>
+        line.recovered === null ? "—" : <Money cents={line.recovered} lang={lang} />,
+    },
+    {
+      key: "status",
+      header: t(lang, "operator.payouts.lineStatus.header"),
+      render: (line) =>
+        line.status === undefined
+          ? "—"
+          : t(lang, `operator.payouts.lineStatus.${line.status}`),
+    },
+  ];
+  return (
+    <div className="flex flex-col gap-3">
+      <DataTable
+        columns={columns}
+        rows={lines}
+        getRowKey={(line) => line.workerId}
+        empty={null}
+      />
+      <PayoutTotals totals={totals} lang={lang} />
+    </div>
+  );
+}
+
 export default function OperatorPayoutsPage() {
   const {
     lang,
@@ -633,39 +723,6 @@ export default function OperatorPayoutsPage() {
       key: "batch",
       header: t(lang, "operator.payouts.column.batch"),
       render: (row) => <BatchLink row={row} />,
-    },
-  ];
-
-  // 抽屉里的按 Worker 明细（#376 decided 评论）：实付是 line.amount（已扣
-  // Recovery），扣回没有时显示「—」；底部是三项合计，与历史行的三列同
-  // 一个 totals。
-  // 状态来自批次行（#1307）：旧批次没有批次行，显示「—」。
-  const drawerColumns: DataTableColumn<PayoutRow["lines"][number]>[] = [
-    {
-      key: "workerName",
-      header: t(lang, "operator.payouts.drawer.column.worker"),
-      render: (line) => line.workerName,
-    },
-    {
-      key: "amount",
-      header: t(lang, "operator.payouts.drawer.column.paid"),
-      align: "right",
-      render: (line) => <Money cents={line.amount} lang={lang} />,
-    },
-    {
-      key: "recovered",
-      header: t(lang, "operator.payouts.drawer.column.recovered"),
-      align: "right",
-      render: (line) =>
-        line.recovered === null ? "—" : <Money cents={line.recovered} lang={lang} />,
-    },
-    {
-      key: "status",
-      header: t(lang, "operator.payouts.lineStatus.header"),
-      render: (line) =>
-        line.status === undefined
-          ? "—"
-          : t(lang, `operator.payouts.lineStatus.${line.status}`),
     },
   ];
 
@@ -802,15 +859,11 @@ export default function OperatorPayoutsPage() {
         closeLabel={t(lang, "common.ui.close")}
       >
         {selected ? (
-          <div className="flex flex-col gap-3">
-            <DataTable
-              columns={drawerColumns}
-              rows={selected.lines}
-              getRowKey={(line) => line.workerId}
-              empty={null}
-            />
-            <PayoutTotals totals={selected.totals} lang={lang} />
-          </div>
+          <PayoutDrawerLines
+            lines={selected.lines}
+            totals={selected.totals}
+            lang={lang}
+          />
         ) : null}
       </Drawer>
     </div>

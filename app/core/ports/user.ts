@@ -115,6 +115,13 @@ export interface UserRepository {
   }): Promise<User>;
   getUser(id: string): Promise<User | undefined>;
   getUserByPhone(phone: string): Promise<User | undefined>;
+  /**
+   * 批量按 id 取用户（打款页 #1396）：一次调用最多一条 SQL，调用方把
+   * 一页要用到的 id 合并去重后传入，避免逐个 getUser 的 N+1。结果只含
+   * 存在的用户；不存在、形状非法（isPlausibleUserId 过不过关）与重复的
+   * id 不进结果，也不抛错。空数组返回空 Map。
+   */
+  getUsersByIds(ids: readonly string[]): Promise<Map<string, User>>;
   /** 更新界面语言；用户不存在时抛错。 */
   updateUserLang(id: string, lang: Lang): Promise<void>;
   /**
