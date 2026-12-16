@@ -1398,6 +1398,21 @@ describe("parsePublishForm：送货字段 × 恶意输入用例集（#597）", (
       expect(result.input.delivery?.cargoSize).toBe(value);
     }
   });
+
+  // dropoff postcode 表单层的 POSTCODE 检查之前没有测试守着（#525 审查
+  // 发现，#1436 补测试）：Core 的 normalizeDeliveryFields 用同一份常量兜底，但
+  // 这些值要能过 parseStrictText、只在 POSTCODE 正则上失败——废掉
+  // publish-form.ts 里的正则检查时这里必须变红。取值照 pickup postcode
+  // 的用例（含字母 / 位数不对 / 空格 / 连字符）。
+  it.each([
+    { label: "含字母 12a4", value: "12a4" },
+    { label: "只有 3 位 106", value: "106" },
+    { label: "5 位 10624", value: "10624" },
+    { label: "中间空格 10 62", value: "10 62" },
+    { label: "带连字符 1-62", value: "1-62" },
+  ])("dropoffPostcode 是 $label → deliveryFieldInvalid", ({ value }) => {
+    expectDeliveryError("dropoffPostcode", value, "deliveryFieldInvalid");
+  });
 });
 
 // #383：requiredEquipment 多选。值走 form.getAll 另一条通道（不进
