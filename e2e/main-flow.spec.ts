@@ -10336,6 +10336,21 @@ test.describe.serial("主链路", () => {
     await expect(cards.nth(2)).toContainText("NZ$0.00");
     await expect(cards.nth(3)).toContainText("Total paid out");
     await expect(cards.nth(3)).toContainText("NZ$107.66");
+    // 打款记录（#1705）：同一行从「Pending transfer」变「Transferred」，实付
+    // 等于「已打款累计」；页面不出现完整账号，也没有 Retention 字样。
+    const workerHistoryRows = worker
+      .locator("section", {
+        has: worker.getByRole("heading", { name: "Payout history" }),
+      })
+      .locator("tbody tr");
+    await expect(workerHistoryRows).toHaveCount(1);
+    const workerHistoryCells = workerHistoryRows.getByRole("cell");
+    await expect(workerHistoryCells.nth(1)).toHaveText("NZ$107.66");
+    await expect(workerHistoryCells.nth(2)).toHaveText("NZ$12.34");
+    await expect(workerHistoryCells.nth(3)).toHaveText("Transferred");
+    await expect(worker.getByText("Pending transfer")).toHaveCount(0);
+    await expect(worker.getByText(/Retention/i)).toHaveCount(0);
+    expect(await worker.content()).not.toContain("12-3456-0000001-000");
   });
 
   // #1523（票面验收 2）：证据页的 Check-in 与完工定位。另建 Worker、另造
