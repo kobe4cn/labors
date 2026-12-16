@@ -1325,4 +1325,14 @@ describe("/requester/jobs/new 渲染：提交令牌（#1433）", () => {
     expect(tags[0]).toContain(`value="${review.submissionToken}"`);
     expect(tags[0]).not.toContain(`value="${LOADER_DATA.submissionToken}"`);
   });
+
+  it("确认步骤：review 请求没带令牌（值为空串）时不输出令牌 hidden，publish 按缺失不去重、不会 400（#1433 验收补充）", () => {
+    const html = renderNewJob(true, "en", {
+      review: { ...review, submissionToken: "" },
+    });
+
+    expect(tokenTags(html)).toHaveLength(0);
+    // 其余字段照常输出（只跳过空令牌这一个）。
+    expect(html).toMatch(/<input type="hidden" name="title"/);
+  });
 });

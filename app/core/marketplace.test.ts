@@ -433,6 +433,30 @@ describe("publishJob", () => {
     expect(payments.paymentIntents[0]?.jobId).toBe(first.id);
   });
 
+  it("同一提交令牌并发发布两次（连点）：两次都成功、返回同一张 Job，只落一张、只建一个 PaymentIntent（#1433 验收补测）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    const [a, b] = await Promise.all([
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+        submissionToken,
+      }),
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+        submissionToken,
+      }),
+    ]);
+
+    expect(b.id).toBe(a.id);
+    expect(await repo.listJobs()).toHaveLength(1);
+    expect(payments.paymentIntents).toHaveLength(1);
+    expect(payments.paymentIntents[0]?.jobId).toBe(a.id);
+  });
+
   it("别人的提交令牌：抛 JobSubmissionDuplicateError，不落库、不建 PaymentIntent（#1433）", async () => {
     const { repo, payments, marketplace } = await setup({
       instantPayment: false,

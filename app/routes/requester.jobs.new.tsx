@@ -1485,7 +1485,13 @@ function ReviewStep({
   return (
     // 与表单左栏同宽（640px）的单列：汇总卡 → 偏低警告 → 付款区 → 按钮。
     <Form method="post" className="flex max-w-[40rem] flex-col gap-6">
-      {PUBLISH_FIELDS.map((field) => (
+      {/* 提交令牌为空（review 请求本来就没带，如部署前打开的旧页面）时
+          不输出这个 hidden：带空串去 publish 会被当成非法令牌 400，而
+          hidden 字段没有错误位、页面没有任何提示；不带则按「缺失 = 不
+          去重」照常发布（#1433 验收补充）。 */}
+      {PUBLISH_FIELDS.filter(
+        (field) => field !== "submissionToken" || review[field] !== "",
+      ).map((field) => (
         <input
           key={field}
           type="hidden"
