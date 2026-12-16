@@ -16,11 +16,13 @@ import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { isRecoveryActionError } from "../core/recovery-actions";
 import { getServerMarketplace } from "../core/marketplace.server";
 import type { Cents } from "../core/money";
+import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { parseStrictText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
 import { singleString } from "../operator/category-form";
-import { t, userNameKey } from "../i18n";
+import { loadUserNames } from "../operator/user-names";
+import { t } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
@@ -35,9 +37,10 @@ import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 
 /** loader 下发给组件的一行：最新处理的时间展示串在服务端拼好，金额仍
- *  下发 cents，由组件的 Money 统一加 NZ$ 前缀。不查库取 Worker 资料
- *（Repository 没有批量查用户的方法），显示名走 userNameKey 的静态
- * 映射，查库次数不随 Worker 数增长；不显示手机号等隐私字段。 */
+ *  下发 cents，由组件的 Money 统一加 NZ$ 前缀。Worker 名的取法（#1689）
+ *  与打款页共用 helper（displayName → 种子预置名 → id 本身），行上的
+ *  Worker id 去重后一次批量取回，查库次数不随 Worker 数增长；不显示
+ *  手机号等隐私字段。 */
 type RecoveryRow = {
   workerId: string;
   workerName: string;
@@ -55,11 +58,18 @@ export async function loader({ request }: Route.LoaderArgs) {
   const lang = await getLang(request);
   const commands = commandsFor(user, getServerMarketplace());
   const recoveries = await commands.listRecoveries();
+  // Worker 名的取法（#1689）：displayName → 种子预置名 → id 本身，与
+  // 打款页共用 helper；欠款 Worker 的 id 去重后一次批量取回。
+  const workerName = await loadUserNames(
+    getServerRepository(),
+    recoveries.map((recovery) => recovery.workerId),
+    lang,
+  );
   return {
     lang,
     rows: recoveries.map((recovery) => ({
       workerId: recovery.workerId,
-      workerName: t(lang, userNameKey(recovery.workerId)),
+      workerName: workerName(recovery.workerId),
       outstanding: recovery.outstanding,
       latest: recovery.latest
         ? {

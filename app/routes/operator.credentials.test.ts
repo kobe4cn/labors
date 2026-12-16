@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/operator.credentials";
 import { InMemoryRepository } from "../core/fakes";
 import type { WorkerCredential } from "../core/ports/worker-profile";
+import { countingProxy } from "../test/counting-proxy";
 import { serializeLangCookie } from "../i18n/lang.server";
 
 const state = vi.hoisted(() => ({
@@ -295,6 +296,82 @@ describe("/operator/credentials loader：队列内容", () => {
     expect(rows[0]!.workerName).toBe("工人 1");
     expect(rows[0]!.typeName).toBe("持牌电工");
     expect(rows[0]!.submittedAt).toBe("2026年12月1日 18:00");
+  });
+
+  // 名字口径（#1689）：displayName → 种子预置名 → id 本身，与打款页
+  // 共用 helper（app/operator/user-names.ts）。
+  it("有 displayName 的 Worker：行显示 displayName，不再是种子预置名", async () => {
+    await seedPending(state.repo!);
+    await state.repo!.createUser({
+      id: "worker-3",
+      phone: "+64210000006",
+      role: "worker",
+    });
+    await state.repo!.updateUserDisplayName("worker-3", "Alice");
+    await state.repo!.createWorkerCredential(
+      credential({
+        id: "cred-3",
+        workerId: "worker-3",
+        typeId: "plumber",
+        licenceNumber: "PL-777",
+        photoRef: "photo-ref-3",
+      }),
+    );
+
+    const rows = await loadAsOperator("general");
+
+    const row = rows.find((candidate) => candidate.id === "cred-3");
+    expect(row).toBeDefined();
+    expect(row!.workerName).toBe("Alice");
+  });
+
+  it("非种子账号没有 displayName：行显示 id 本身，不显示「Unknown user」", async () => {
+    await seedPending(state.repo!);
+    await state.repo!.createUser({
+      id: "worker-3",
+      phone: "+64210000006",
+      role: "worker",
+    });
+    await state.repo!.createWorkerCredential(
+      credential({
+        id: "cred-3",
+        workerId: "worker-3",
+        typeId: "plumber",
+        licenceNumber: "PL-777",
+        photoRef: "photo-ref-3",
+      }),
+    );
+
+    const rows = await loadAsOperator("general");
+
+    const row = rows.find((candidate) => candidate.id === "cred-3");
+    expect(row).toBeDefined();
+    expect(row!.workerName).toBe("worker-3");
+    expect(JSON.stringify(rows)).not.toContain("Unknown user");
+  });
+
+  it("查库次数固定：待审行的 Worker 一次批量取回，getUsersByIds 只调 1 次，不随行数增长（#1689）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    await seedPending(state.repo!);
+    await state.repo!.createWorkerCredential(
+      credential({
+        id: "cred-2",
+        workerId: "worker-2",
+        typeId: "plumber",
+        licenceNumber: "PL-654321",
+        photoRef: "photo-ref-2",
+        submittedAt: new Date("2026-12-02T05:00:00Z"),
+      }),
+    );
+
+    // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(counted.calls.getUsersByIds).toBe(1);
   });
 });
 
