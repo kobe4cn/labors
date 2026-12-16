@@ -4841,7 +4841,17 @@ test.describe.serial("主链路", () => {
     // 金额断言只认页面上可见的那一份。
     const shown = (amount: string) =>
       requester.getByText(amount).filter({ visible: true });
-    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    // 提出后 Requester 收到站内通知 variationProposed（#1534 拆 2/9）：
+    // 从通知页点进来，落在 Job 详情的 #variation 锚点上。
+    await requester.goto("/requester/notifications");
+    const variationNotice = requester.getByRole("button", {
+      name: 'A Variation has been proposed for job "E2E variation job". Please review it.',
+    });
+    await expect(variationNotice).toHaveCount(1);
+    await variationNotice.click();
+    await expect(requester).toHaveURL(
+      `/requester/jobs/${variationJob.id}#variation`,
+    );
     await expect(
       requester.getByRole("heading", { name: "Variation from the worker" }),
     ).toBeVisible();
