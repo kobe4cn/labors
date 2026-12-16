@@ -5,7 +5,10 @@
 // 还可以提出 Variation（#399：追加金额 + 说明，待 Requester 批准；待批准
 // 期间完工凭证表单不显示，#18）。前两个表单都在提交前用浏览器
 // getCurrentPosition 采集定位：成功回调里才写 location.* 隐藏字段，拿不到
-// 就不带定位照常提交（#40 人工确认）；Variation 表单不涉及照片 / 到场，
+// 就不带定位照常提交（#40 人工确认）；请求带 10 秒 timeout，另有一个同长
+// 的兜底定时器——权限框一直没人理时浏览器的 timeout 不开始计时，10 秒内
+// 拿不到定位一律按未提供处理、照常提交，页面不会卡在「采集中」（#1403）；
+// Variation 表单不涉及照片 / 到场，
 // 不采集定位。action 另接了 intent=withdraw（#403 拆 1/2，本票补页面）：
 // 最后一条 Variation 被拒（含超时视为拒绝）时页面显示被拒提示与「免责
 // 退出」按钮（旁注 Call-out Fee 预算，为 0 时注明不支付；loader 用
@@ -103,6 +106,7 @@ import { PhotoWatermark } from "../ui/photo-watermark";
 import { StatusBadge } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
 import { assignmentTimeline } from "../worker/assignment-timeline";
+import { requestLocation } from "../worker/request-location";
 import { warrantyClaimStatusText } from "../worker/warranty-claim-status";
 import {
   workerDisputeView,
@@ -1149,9 +1153,10 @@ function writeCapturedAtFields(form: HTMLFormElement) {
 /**
  * 提交前在浏览器采集定位（#320 验收 2）：只有 getCurrentPosition 成功
  * 回调里才把 location.* 写进隐藏字段再提交；拿不到（拒绝、失败、浏览器
- * 不支持）时不写、照常提交（#40 人工确认：视为「未提供定位」）。隐藏
- * 字段不预填默认值，每次采集前先清空（防 400 重交带上次的旧坐标）。
- * 采集期间禁用提交按钮，防双击。
+ * 不支持、10 秒内拿不到——#1403 请求带 timeout 另有兜底定时器，权限框
+ * 被忽略时按未提供定位提交）时不写、照常提交（#40 人工确认：视为
+ * 「未提供定位」）。隐藏字段不预填默认值，每次采集前先清空（防 400
+ * 重交带上次的旧坐标）。采集期间禁用提交按钮，防双击。
  *
  * 采集完用 requestSubmit 重发：它同样会走本组件的 onSubmit——没有标记的
  * 话会再次 preventDefault、再次采集，死循环卡在「采集中」。resubmitRef
@@ -1192,15 +1197,13 @@ function GeoLocatingForm({
     clearLocationFields(form);
     // 拍摄时间同样每次提交按当前文件重建（文件选择在两次提交间可能变）。
     writeCapturedAtFields(form);
-    const geolocation = navigator.geolocation;
-    if (geolocation === undefined) {
-      resubmitRef.current = true;
-      form.requestSubmit();
-      return;
-    }
     setLocating(true);
-    geolocation.getCurrentPosition(
-      (position) => {
+    // 写 location.* 的逻辑必须放在 done 里（不能留在原生回调）：10 秒
+    // 兜底到点后才到的 success 也会走 done，写到那里去就不会绕过 settled
+    // 把晚到的坐标写进已经提交过的表单。done 由 requestLocation 保证只
+    // 调一次，resubmitRef 只置一次 true、只 requestSubmit 一次。
+    requestLocation(navigator.geolocation, (position) => {
+      if (position !== undefined) {
         const { latitude, longitude, accuracy } = position.coords;
         if (
           typeof latitude === "number" &&
@@ -1221,16 +1224,11 @@ function GeoLocatingForm({
             }
           }
         }
-        setLocating(false);
-        resubmitRef.current = true;
-        form.requestSubmit();
-      },
-      () => {
-        setLocating(false);
-        resubmitRef.current = true;
-        form.requestSubmit();
-      },
-    );
+      }
+      setLocating(false);
+      resubmitRef.current = true;
+      form.requestSubmit();
+    });
   };
 
   return (
