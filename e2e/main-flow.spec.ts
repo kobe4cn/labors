@@ -2555,6 +2555,50 @@ test.describe.serial("主链路", () => {
       page.getByText(englishText, { exact: true }),
     ).toHaveCount(1);
 
+    // 手机 390（#1470）：通知卡片纵向排列，时间（tabular-nums）在文案
+    // 下方、不与文案同行，文案用满卡片宽度（≥ 按钮宽 80%），卡片不横向
+    // 溢出视口。查完恢复原视口，后面的点击与断言回到桌面布局。
+    const mobileViewport = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      const time = unread.locator("span.tabular-nums");
+      await expect(time).toHaveCount(1);
+      const text = unread.getByText(englishText, { exact: true });
+      const buttonBox = await unread.boundingBox();
+      const textBox = await text.boundingBox();
+      const timeBox = await time.boundingBox();
+      expect(buttonBox).not.toBeNull();
+      expect(textBox).not.toBeNull();
+      expect(timeBox).not.toBeNull();
+      // 时间框顶边 ≥ 文案框底边：时间在文案下方。
+      expect(timeBox!.y).toBeGreaterThanOrEqual(
+        textBox!.y + textBox!.height,
+      );
+      expect(textBox!.width).toBeGreaterThanOrEqual(
+        buttonBox!.width * 0.8,
+      );
+      expect(buttonBox!.x + buttonBox!.width).toBeLessThanOrEqual(390);
+    } finally {
+      if (mobileViewport) {
+        await page.setViewportSize(mobileViewport);
+      }
+    }
+
+    // 桌面宽度恢复左右两栏：时间在文案右侧、同一行顶部对齐，不折行。
+    const desktopText = await unread
+      .getByText(englishText, { exact: true })
+      .boundingBox();
+    const desktopTime = await unread
+      .locator("span.tabular-nums")
+      .boundingBox();
+    expect(desktopText).not.toBeNull();
+    expect(desktopTime).not.toBeNull();
+    expect(desktopTime!.x).toBeGreaterThanOrEqual(
+      desktopText!.x + desktopText!.width,
+    );
+    expect(Math.abs(desktopTime!.y - desktopText!.y)).toBeLessThan(4);
+    expect(desktopTime!.height).toBeLessThanOrEqual(24);
+
     // 点它：action 先标记已读，再 302 到付款方式页（不是 Job 详情）。
     // 收款开关关闭，页面是 503 错误页。
     await unread.click();

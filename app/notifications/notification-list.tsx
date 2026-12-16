@@ -70,11 +70,13 @@ export function NotificationList({
                     <input type="hidden" name="before" value={before} />
                   ) : null}
                   {/* 整条通知是提交按钮（min-h-11 ≥ 44px）；未读的用
-                      primary 左边框 + 加粗 + 圆点区分，不只靠颜色。 */}
+                      primary 左边框 + 加粗 + 圆点区分，不只靠颜色。
+                      手机上纵向排列，时间放到文案下方，长文案才能用满
+                      卡片宽度（#1470）；sm: 起恢复左右两栏。 */}
                   <button
                     type="submit"
                     data-unread={row.read ? undefined : true}
-                    className={`flex min-h-11 w-full cursor-pointer items-start justify-between gap-3 rounded-card border bg-card p-4 text-left transition-colors hover:border-primary ${
+                    className={`flex min-h-11 w-full cursor-pointer flex-col items-start gap-3 rounded-card border bg-card p-4 text-left transition-colors hover:border-primary sm:flex-row sm:justify-between ${
                       row.read
                         ? "border-border text-muted-foreground"
                         : "border-border border-l-4 border-l-primary font-medium text-foreground"
@@ -89,7 +91,13 @@ export function NotificationList({
                       ) : null}
                       <span className="min-w-0">{row.text}</span>
                     </span>
-                    <span className="shrink-0 text-sm tabular-nums text-muted-foreground">
+                    {/* 手机上时间与文案左对齐（未读前有圆点，缩进
+                        pl-4；已读没有圆点，不缩进），sm: 起回到右列。 */}
+                    <span
+                      className={`text-sm tabular-nums text-muted-foreground sm:shrink-0${
+                        row.read ? "" : " pl-4 sm:pl-0"
+                      }`}
+                    >
                       {row.createdAt}
                     </span>
                   </button>
