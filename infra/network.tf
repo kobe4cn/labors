@@ -27,22 +27,24 @@ resource "aws_internet_gateway" "main" {
 resource "aws_subnet" "public" {
   count = var.az_count
 
-  vpc_id                  = aws_vpc.main.id
-  availability_zone       = data.aws_availability_zones.available.names[count.index]
-  cidr_block              = cidrsubnet(var.vpc_cidr, 8, count.index)
-  map_public_ip_on_launch = true
+  vpc_id            = aws_vpc.main.id
+  availability_zone = data.aws_availability_zones.available.names[count.index]
+  cidr_block        = cidrsubnet(var.vpc_cidr, 8, count.index)
 
   tags = {
     Name = "${var.project}-public-${count.index}"
   }
 }
 
+# 私有子网从第 10 个 /24 起编号，不跟着 az_count 走：以后加 AZ 时公有
+# 子网向后扩，不会撞上已有的私有子网，私有子网的 CIDR 也不会整体后移
+#（那会替换挂着 RDS / ECS 网卡的子网）。
 resource "aws_subnet" "private" {
   count = var.az_count
 
   vpc_id            = aws_vpc.main.id
   availability_zone = data.aws_availability_zones.available.names[count.index]
-  cidr_block        = cidrsubnet(var.vpc_cidr, 8, count.index + var.az_count)
+  cidr_block        = cidrsubnet(var.vpc_cidr, 8, count.index + 10)
 
   tags = {
     Name = "${var.project}-private-${count.index}"

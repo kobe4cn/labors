@@ -36,8 +36,8 @@ variable "az_count" {
   default     = 2
 
   validation {
-    condition     = var.az_count >= 2
-    error_message = "至少要跨 2 个可用区，单 AZ 故障时服务不断。"
+    condition     = var.az_count >= 2 && var.az_count <= 10
+    error_message = "可用区数量要在 2 到 10 之间：至少 2 个，单 AZ 故障时服务不断；公有子网占前 10 个 /24，最多 10 个。"
   }
 }
 

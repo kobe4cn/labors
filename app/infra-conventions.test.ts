@@ -3,7 +3,7 @@
 // job 跑（沙箱里没有 terraform，这里也不解析 HCL，只用正则按块切）：
 // 1) 不许硬编码密钥、账号 id、真实域名——这些值一律走 variable 由人传入；
 // 2) 安全组最小放行：RDS 入站只收 ECS、ECS 入站只收 ALB，都不开 CIDR 段。
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { relative } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -11,15 +11,12 @@ import { describe, expect, it } from "vitest";
 const infraUrl = new URL("../infra/", import.meta.url);
 const infraPath = fileURLToPath(infraUrl);
 
-// 参加约定扫描的文件：Terraform 源文件、tfvars 样例和说明文档。
-// .terraform/ 是 init 后的插件缓存目录，跳过。
+// 参加约定扫描的文件：infra/ 下全部文件（3b / 3c 的任务定义模板、JSON、
+// 脚本也要扫），只跳过 .terraform/（init 后的插件缓存目录）。
 function listInfraFiles(): string[] {
   return readdirSync(infraUrl, { encoding: "utf8", recursive: true })
-    .filter(
-      (entry) =>
-        /\.(tf|example|md)$/.test(entry) &&
-        !entry.split(/[\\/]/).includes(".terraform"),
-    )
+    .filter((entry) => !entry.split(/[\\/]/).includes(".terraform"))
+    .filter((entry) => statSync(new URL(entry, infraUrl)).isFile())
     .map((entry) => fileURLToPath(new URL(entry, infraUrl)));
 }
 
@@ -53,8 +50,30 @@ const RAW_PATTERNS = [
 const DOMAIN_LIKE =
   /\b[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}\b/g;
 
-// 只放行 RFC 2606 保留作示例的域名。
-const ALLOWED_DOMAIN_SUFFIXES = [".example.com", ".example.org"];
+// 放行 RFC 2606 保留作示例的域名（本身和子域），以及 AWS 服务和
+// Terraform 注册表的固定域名（IAM 服务主体 ecs-tasks.amazonaws.com、
+// ECR 公共仓库、lock 文件里的 registry.terraform.io）——这些不是本项目
+// 的域名，写死是正常用法。
+const ALLOWED_DOMAINS = [
+  "example.com",
+  "example.org",
+  "amazonaws.com",
+  "ecr.aws",
+  "registry.terraform.io",
+];
+// 文件名（README.md、task.json 等）也长得像域名：按常见扩展名排除。
+const FILE_NAME_LIKE =
+  /\.(?:md|tf|tftpl|tfvars|json|ya?ml|sh|ts|js|mjs|hcl|txt)$/;
+
+function isAllowedDomain(domain: string): boolean {
+  const lower = domain.toLowerCase();
+  return (
+    FILE_NAME_LIKE.test(lower) ||
+    ALLOWED_DOMAINS.some(
+      (allowed) => lower === allowed || lower.endsWith(`.${allowed}`),
+    )
+  );
+}
 
 const STRING_LITERAL = /"(?:[^"\\]|\\.)*"/g;
 const INTERPOLATION = /\$\{[^}]*\}/g;
@@ -78,7 +97,7 @@ export function findHardcodedSecrets(text: string): string[] {
     const literal = literalMatch[0].replace(INTERPOLATION, " ");
     for (const match of literal.matchAll(DOMAIN_LIKE)) {
       const domain = match[0];
-      if (!ALLOWED_DOMAIN_SUFFIXES.some((suffix) => domain.endsWith(suffix))) {
+      if (!isAllowedDomain(domain)) {
         findings.push(`真实域名：${domain}`);
       }
     }
@@ -90,7 +109,7 @@ export function findHardcodedSecrets(text: string): string[] {
 // 块尾按 terraform fmt 后顶格的右括号认（懒匹配到第一个「换行 + }」），
 // 块里嵌套的 tags = { ... } 等缩进过的 } 不会把块截断。
 const INGRESS_RULE_BLOCK =
-  /resource\s+"aws_vpc_security_group_ingress_rule"\s+"([^"]+)"\s*\{([\s\S]*?)\n\}/g;
+  /resource\s+"?aws_vpc_security_group_ingress_rule"?\s+"?([\w-]+)"?\s*\{([\s\S]*?)\n\}/g;
 // owner 按整行认：行首（只许缩进）到行尾就是 aws_security_group.<name>.id，
 // 既和 referenced_security_group_id 分开，也不把条件表达式里夹着的引用
 // 当成归属。不给 /g，exec 用完即弃，避开 lastIndex 问题。
@@ -173,7 +192,7 @@ const FORBIDDEN_INGRESS_FORMS = [
   },
   {
     label: "aws_security_group_rule 资源",
-    pattern: /^[ \t]*resource\s+"aws_security_group_rule"\s+"[^"]*"/gm,
+    pattern: /^[ \t]*resource\s+"?aws_security_group_rule"?\s/gm,
   },
 ];
 
@@ -193,7 +212,7 @@ export function findForbiddenIngressForms(tf: string): string[] {
 
 // aws_security_group 资源块（块尾同样按顶格右括号认）。
 const SECURITY_GROUP_BLOCK =
-  /resource\s+"aws_security_group"\s+"([^"]+)"\s*\{([\s\S]*?)\n\}/g;
+  /resource\s+"?aws_security_group"?\s+"?([\w-]+)"?\s*\{([\s\S]*?)\n\}/g;
 const SG_DESCRIPTION = /^[ \t]*description\s*=\s*"([^"]*)"/m;
 // AWS 对 VPC 安全组描述只允许这些 ASCII 字符；terraform validate 查不出，
 // apply 时 CreateSecurityGroup 才失败，而且改描述会替换整个安全组。
@@ -309,6 +328,31 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
       hits.some((hit) => hit.includes(needle)),
       hits.join("；"),
     ).toBe(true);
+  });
+
+  it("标签不加引号的规则同样解析（HCL 允许裸标签）", () => {
+    const bad = [
+      "resource aws_vpc_security_group_ingress_rule rds_open {",
+      "  security_group_id = aws_security_group.rds.id",
+      '  cidr_ipv4         = "0.0.0.0/0"',
+      "}",
+      "resource aws_security_group_rule legacy {",
+      "}",
+    ].join("\n");
+    expect(ingressSources(bad, "rds").cidrs).toEqual(["0.0.0.0/0"]);
+    expect(findForbiddenIngressForms(bad)).toHaveLength(1);
+  });
+
+  it("AWS 服务域名、示例域名本身、文件名不误报", () => {
+    const clean = [
+      'principal = "ecs-tasks.amazonaws.com"',
+      'logs = "logs.ap-southeast-6.amazonaws.com"',
+      'image = "public.ecr.aws/x/y"',
+      'source = "registry.terraform.io/hashicorp/aws"',
+      'domain_name = "example.com"',
+      'doc = "infra/README.md"',
+    ].join("\n");
+    expect(findHardcodedSecrets(clean)).toEqual([]);
   });
 
   it("抓到 RDS 安全组直接放行 CIDR 的坏样例", () => {
