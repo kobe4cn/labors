@@ -16,17 +16,29 @@ import { computeOpenPhases } from "../open-phase";
 import type { JobOpenPhase } from "../ports/open-phase";
 import type { Job, Repository } from "../ports";
 import { tierOf } from "../tier";
-import { isJobVisibleToWorker } from "../worker-visibility";
+import {
+  isJobVisibleToWorker,
+  type VisibilityJob,
+} from "../worker-visibility";
+
+/**
+ * 候选判定实际用到的 Job 字段子集（#1612）：发布前的确认步骤用表单值
+ * 拼——只有 categoryId，没有 CategorySnapshot 快照，地址只有 suburb /
+ * city 两字段被用到。完整 Job 结构兼容（Job 满足本接口），发布路径
+ * （openPhaseForNewJob / openPhaseForReprice）照传完整 Job。
+ */
+export type CandidateJob = VisibilityJob & { requesterId: string };
 
 /**
  * 有没有 Favorite 候选（#15 的口径）：owner（job.requesterId）标为
  * favorite、且这张 Job 对其可见的 Worker。同一 (owner, worker) 只留
  * 一条标记（#735 的存储约束）：标了 favorite 的人不会被同一 owner 再
  * 标 block，这里不用排除 block。查到一个就停，Profile 按标记逐个读。
+ * job 收窄成 CandidateJob（#1612）：发布前的确认步骤只有表单值。
  */
 export async function hasFavoriteCandidates(
   repo: Pick<Repository, "listRequesterMarks" | "getWorkerProfile">,
-  job: Job,
+  job: CandidateJob,
 ): Promise<boolean> {
   const marks = await repo.listRequesterMarks(job.requesterId);
   const favoriteMarked = marks.filter((mark) => mark.kind === "favorite");
@@ -44,7 +56,8 @@ export async function hasFavoriteCandidates(
  * 与 block 是纯内存筛。Tier 输入（统计与 Credential）用
  * listWorkerTierInputs 一次取全部（#1611）：查库次数固定、不随 Worker
  * 数增长，不逐人读 workerTierStats / listWorkerCredentials。Credential
- * 有效性跟 now 有关，在这里判（isCredentialValid），不下推成 SQL。
+ * 有效性跟 now 有关，在这里判（isCredentialValid），不下推成 SQL。job
+ * 收窄成 CandidateJob（#1612）：发布前的确认步骤只有表单值。
  */
 export async function hasPriorityCandidates(
   repo: Pick<
@@ -54,7 +67,7 @@ export async function hasPriorityCandidates(
     | "listRequesterMarks"
     | "listTierRules"
   >,
-  job: Job,
+  job: CandidateJob,
   now: Date,
 ): Promise<boolean> {
   const [profiles, tierInputs, marks, rules] = await Promise.all([
