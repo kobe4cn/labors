@@ -11,7 +11,7 @@ PC，最小 1024px。信息密度高于另两端：表格行高 44px，卡片内
 
 > 界面文案按语言显示：中文界面按 `app/i18n/terms.ts` 的译名表（打款、履约、资质审核；Dispute、Recovery、Credential 等专有名词保留英文）；英文界面用英文（Payouts、Assignments、Disputes、Credential review）。下面的 Payout 等英文术语只用于文档和代码。
 
-- 顶部三张统计卡：待打款总额（所有 PAYABLE 之和）、待打款 Worker 数、上次 Payout 时间。
+- 顶部三张统计卡：待打款总额（只统计这次能入批、有银行账户的 Worker，#1309；缺银行账户的待付见对账页）、待打款 Worker 数、上次 Payout 时间。
 - 「执行打款」（英文 Run payout）是 primary 按钮，**必须二次确认**：弹窗列出将打款的 Worker 数和总金额，确认按钮文字写明金额（「确认打款 NZ$1,234.00」）。执行中禁用、防重复点击。
 - 下方 Payout 历史表格：时间、执行人、Worker 数、总金额、状态；点行打开抽屉，看每位 Worker 的金额与网关引用号。
 - 金额列右对齐、`tabular-nums`；表格空态写「还没有打款记录」+ 说明。

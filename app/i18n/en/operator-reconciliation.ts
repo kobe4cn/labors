@@ -27,4 +27,10 @@ export default {
   "operator.reconciliation.overRecovered.title": "Outstanding < 0",
   "operator.reconciliation.overRecovered.description":
     "More was deducted from these Workers than they owed: their Recovery balance is positive.",
+  // 缺银行账户的待付（#1448）：只是清单，没有对照值，不参与标红。文案和
+  // 打款页的 operator.payouts.missingBankAccount.description 同一个说法。
+  "operator.reconciliation.group.missingBankAccount": "Payables waiting on a bank account",
+  "operator.reconciliation.missingBankAccount.description":
+    "These Workers have money payable but no bank account, so they aren't included in any payout batch. Their pay stays payable and joins the next payout once they add an account.",
+  "operator.reconciliation.missingBankAccount.empty": "No pay is waiting on a bank account.",
 };

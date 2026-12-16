@@ -6884,12 +6884,14 @@ test.describe.serial("主链路", () => {
     await expect(
       financeNav.getByRole("link", { name: "Payouts & reconciliation" }),
     ).not.toHaveAttribute("aria-current", "page");
-    // 四组标题都在，按页面顺序。
+    // 四组标题都在，按页面顺序；#1448 之后 Recovery 的后面还有一组
+    //「缺银行账户的待付」。
     const groupTitles = [
       "Payouts pending transfer",
       "Paid out",
       "Guarantee",
       "Recovery",
+      "Payables waiting on a bank account",
     ];
     for (const title of groupTitles) {
       await expect(
@@ -6916,6 +6918,25 @@ test.describe.serial("主链路", () => {
     await expect(
       group("Guarantee").getByText("Difference found"),
     ).toBeVisible();
+
+    // #1448：worker-1 有应付（第一张 Job 的 NZ$120.00）但还没有银行账户，
+    // 不入批、统计卡也不计（#1309），财务在对账页的最后一组看得到：一行
+    // 是这位 Worker 和金额，末行是合计。这一组只是清单，没有对照值，
+    // 不标红——整页的「Difference found」还是只有 Guarantee 那一个。
+    const waiting = group("Payables waiting on a bank account");
+    await expect(waiting).toHaveCount(1);
+    const waitingRows = waiting.getByRole("table").locator("tbody tr");
+    await expect(waitingRows).toHaveCount(2);
+    await expect(waitingRows.nth(0).locator("td")).toHaveText([
+      "Worker 1",
+      "NZ$120.00",
+    ]);
+    await expect(waitingRows.nth(1).locator("td")).toHaveText([
+      "Total",
+      "NZ$120.00",
+    ]);
+    await expect(waiting.getByText("Difference found")).toHaveCount(0);
+    await expect(page.getByText("Difference found")).toHaveCount(1);
 
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
     await financeNav
