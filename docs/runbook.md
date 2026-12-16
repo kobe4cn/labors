@@ -631,10 +631,16 @@ npm run db:reencrypt-bank-accounts
 ```
 
 - **在哪个环境、怎么执行**：同「定位保存期限清理」一节——在带开发依赖的
-  仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库；生产密钥
-  靠环境变量 `BANK_ACCOUNT_ENCRYPTION_KEYS`，脚本可以带
-  `NODE_ENV=production` 运行。没设 `DATABASE_URL` 时脚本会读仓库检出里的
-  `.env`，执行前先确认指向的是哪个库。Web 进程和调度进程都不跑它。
+  仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库。对生产库
+  执行**必须**带 `NODE_ENV=production`，并在命令行显式导出生产的
+  `BANK_ACCOUNT_ENCRYPTION_KEYS`：不是生产模式时，密钥没配会静默退回仓库
+  里公开的开发回退密钥，脚本照样「回填成功」、退出码 0，生产 Web 之后读
+  这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读仓库检出里的 `.env`，不要
+  依赖它，执行前先确认指向的是哪个库、用的是哪组密钥。Web 进程和调度进程
+  都不跑它。
+- **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
+  固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
 - **输出**：只有计数（`已回填 n 行，已轮换 m 行，失败 k 行`）和失败行的
   userId 加固定文案，不打账号、密文、密钥。有失败行时退出码 1。
 - **可以重复执行**：已经是当前版本的行会跳过，重复执行三个计数都是 0。
@@ -647,8 +653,9 @@ npm run db:reencrypt-bank-accounts
    当前加密用的密钥）。
 2. 部署包含迁移 `0061`（给 `worker_bank_accounts` 加密文列和掩码列）的
    版本。
-3. 跑 `npm run db:reencrypt-bank-accounts`，把密文为空的旧行用明文列加密，
-   同时写入掩码。
+3. 带 `NODE_ENV=production` 和生产的 `BANK_ACCOUNT_ENCRYPTION_KEYS`（同上面
+   「在哪个环境、怎么执行」）跑 `npm run db:reencrypt-bank-accounts`，
+   把密文为空的旧行用明文列加密，同时写入掩码。
 4. 核对剩余行数为 0：
 
    ```sql
@@ -666,7 +673,8 @@ npm run db:reencrypt-bank-accounts
 1. 生成新密钥，放 `BANK_ACCOUNT_ENCRYPTION_KEYS` 的**第一项**，旧密钥
    留在后面（第一项是当前加密用的密钥，其余项只用于解密）。
 2. 部署新配置（Web 与调度进程都用这份密钥列表）。
-3. 跑 `npm run db:reencrypt-bank-accounts`：密文版本不是当前版本的行先
+3. 带 `NODE_ENV=production` 和新的密钥列表跑
+   `npm run db:reencrypt-bank-accounts`：密文版本不是当前版本的行先
    解密密文、再用当前密钥重新加密（以密文为准，不用明文列）。
 4. 确认剩余旧版本行数为 0：
 

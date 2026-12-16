@@ -8482,6 +8482,30 @@ describePg("reencryptBankAccounts（银行账号加密回填 / 轮换）", () =>
     expect(row.account_number).toBe(ACCOUNT_B);
   });
 
+  it("前缀按版本号整段匹配：当前版本 1 时 v10 的密文照样轮换（v1 不会误匹配 v10）", async () => {
+    const KEY_V10 = testBankAccountKey(10, 0x44);
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", `${KEY_V10},${KEYS_V1}`);
+    const v10Ciphertext = encryptBankAccountNumber(
+      "reencrypt-v10-1",
+      ACCOUNT_A,
+    );
+    expect(v10Ciphertext.startsWith("v10:")).toBe(true);
+    await insertBankRow("reencrypt-v10-1", ACCOUNT_A, v10Ciphertext);
+
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", `${KEYS_V1},${KEY_V10}`);
+    const result = await reencryptBankAccounts(pool);
+    expect(result).toEqual({ backfilled: 0, rotated: 1, failed: [] });
+
+    const row = await readBankRow("reencrypt-v10-1");
+    expect(row.account_number_ciphertext?.startsWith("v1:")).toBe(true);
+    expect(
+      decryptBankAccountNumber(
+        "reencrypt-v10-1",
+        row.account_number_ciphertext as string,
+      ),
+    ).toBe(ACCOUNT_A);
+  });
+
   it("重复执行幂等：第二次三个计数都是 0，行不再被改写", async () => {
     await insertBankRow("reencrypt-idem-1", ACCOUNT_A);
 
