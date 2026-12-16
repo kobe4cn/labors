@@ -11128,4 +11128,195 @@ test.describe.serial("主链路", () => {
     await switchLang(requester, "en", detailUrl);
     await expect(closedStatus).toBeVisible();
   });
+
+  // #1614（票面 Browser check 的沉淀）：Requester 一侧的打回记录。Requester
+  // 从「我的工单」列表点标题进详情页（不手输地址），在验收区走 UI 表单
+  // 打回（写法照 #768 用例；不用 rejectOnce——它的理由是固定的，分不出
+  // 两次打回）：提交后 302 回本页，「打回记录」列出这一次的原因和照片；
+  // 重交后再走一次 UI 表单（按钮换成「Open a Dispute」，#990）直接进
+  // Dispute，「打回记录」按先后列出两次、各自的原因和照片都在。桌面
+  // en / zh-CN 与 390 宽各截一张浏览器验收图。
+  // 放在最后：本票新增一张没结的单（disputed 仍占收入页锁定中），排在
+  // #686 收入页用例（写死锁定金额）之后才不改坏它（同 #1177）。Category
+  // 用 delivery：#384 用例已把 worker-1 的可见 Category 改成只剩 delivery。
+  test("打回的 Requester 侧：从「我的工单」点进详情，「打回记录」按序列出两次打回的原因与照片，桌面 en / zh-CN 与 390 宽截图（#1614）", async () => {
+    // 标题里不要带「rejection history」：按可访问名找「打回记录」标题时，
+    // h1 里的 Job 标题会被子串命中。
+    const title = "E2E requester rejections job";
+    const job = await publishE2eJob("requester-1", title, "delivery");
+    // 整套跑到这里 worker-1 名下进行中的单已到 newcomer 并发上限：只在
+    // 抢单期间临时调高，造完按快照恢复（写法同 #1570 用例）。
+    const tierRulesBefore = await repo.listTierRules();
+    await repo.saveTierRules(
+      tierRulesBefore.map((rule) =>
+        rule.tier === "newcomer"
+          ? { ...rule, maxConcurrentAssignments: 100 }
+          : rule,
+      ),
+    );
+    let assignment: Awaited<ReturnType<typeof grabAndCheckIn>>;
+    try {
+      assignment = await grabAndCheckIn("worker-1", job.id);
+      await submitEvidence("worker-1", assignment.id);
+    } finally {
+      await repo.saveTierRules(tierRulesBefore);
+    }
+    const detailUrl = `/requester/jobs/${job.id}`;
+    // 两次打回的理由（票面 Browser check）：用户内容保存原文；e2e 的翻译
+    // 上游是回 503 的桩（#1359），两种界面语言下都只显示原文。
+    const reasons = ["门没装好", "还是没装好"] as const;
+
+    const requester = requesterPage!;
+    // 单跑（--grep 过滤）时落在 /login 才补登录（写法同 #1595 用例）。
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+    // 入口：「我的工单」PC 表格里这张单的标题链接恰好一个（手机卡片列表
+    // 在桌面视口收起来，所以限定在 table 里），点它进详情页。
+    const detailLink = requester
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: title })
+      .locator(`a[href="${detailUrl}"]`);
+    await expect(detailLink).toHaveCount(1);
+    await detailLink.click();
+    await expect(requester).toHaveURL(new RegExp(`${detailUrl}$`));
+
+    const h1 = requester.getByRole("heading", { level: 1 });
+    await expect(
+      h1.getByText("Evidence submitted", { exact: true }),
+    ).toBeVisible();
+    // 没打回过：整块「打回记录」不渲染（先断言页面主体 h1 的徽章可见，
+    // 这里的否定断言才不会空过，#1101）。exact + level 2：只认记录卡的
+    // 标题，不被 h1 里的 Job 标题子串命中。
+    await expect(
+      requester.getByRole("heading", {
+        level: 2,
+        name: "Rejection history",
+        exact: true,
+      }),
+    ).toHaveCount(0);
+
+    /**
+     * 断言「打回记录」卡片：标题恰好一个，卡片是标题的父节点；按先后
+     * 列出 expected 每一条——时间标签、原因原文、一张打回照片（src 是
+     * /photos/<ref>，并且真的解码出来）。卡片里的 img 恰好与打回次数
+     * 相同：只有打回照片，不带打回时完工照片的快照（evidencePhotoRefs）。
+     */
+    const expectHistory = async (
+      labels: { title: string; alt: string; time: RegExp },
+      expected: readonly string[],
+    ) => {
+      const heading = requester.getByRole("heading", {
+        level: 2,
+        name: labels.title,
+        exact: true,
+      });
+      await expect(heading).toHaveCount(1);
+      const card = heading.locator("..");
+      const items = card.getByRole("listitem");
+      await expect(items).toHaveCount(expected.length);
+      const srcs: string[] = [];
+      for (const [index, reason] of expected.entries()) {
+        const item = items.nth(index);
+        await expect(
+          item.getByRole("heading", { level: 3 }),
+        ).toHaveText(labels.time);
+        await expect(item.getByText(reason, { exact: true })).toHaveCount(1);
+        const photo = item.locator(`img[alt='${labels.alt}']`);
+        await expect(photo).toHaveCount(1);
+        srcs.push((await photo.getAttribute("src")) ?? "");
+        await expect
+          .poll(() =>
+            photo.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+          )
+          .toBeGreaterThan(0);
+      }
+      await expect(card.locator("img")).toHaveCount(expected.length);
+      for (const src of srcs) {
+        expect(src).toMatch(/^\/photos\/[^/]+$/);
+      }
+      // 每次打回各附一张照片：地址互不相同。
+      expect(new Set(srcs).size).toBe(expected.length);
+    };
+    const en = {
+      title: "Rejection history",
+      alt: "Rejection photo",
+      time: /^Rejected on \d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    };
+    const zhCN = {
+      title: "打回记录",
+      alt: "打回照片",
+      time: /^打回时间：\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}$/,
+    };
+
+    // 第一次打回（UI 表单）：填理由、附一张照片、点打回按钮；提交后 302
+    // 回本页重读 loader，先等表单消失再断徽章和「打回记录」（徽章是
+    // 「Sent back」，#1259）。
+    const reasonInput = requester.getByLabel("Reason for the rejection");
+    const photoInput = requester.locator('input[name="photos"]');
+    const rejectButton = requester.getByRole("button", {
+      name: "Reject and request rework",
+    });
+    await expect(rejectButton).toBeVisible();
+    await reasonInput.fill(reasons[0]);
+    await photoInput.setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+    await rejectButton.click();
+    await expect(rejectButton).toHaveCount(0);
+    await expect(h1.getByText("Sent back", { exact: true })).toBeVisible();
+    // 打回一次：一条记录，原因和照片是这一次的。
+    await expectHistory(en, reasons.slice(0, 1));
+
+    // 重交（夹具）后刷新详情页：验收区回来，打回按钮换成「Open a
+    // Dispute」（#990）；再走一次 UI 表单，提交后直接进 Dispute。
+    await submitEvidence("worker-1", assignment.id);
+    await requester.reload();
+    const disputeButton = requester.getByRole("button", {
+      name: "Open a Dispute",
+    });
+    await expect(disputeButton).toBeVisible();
+    await reasonInput.fill(reasons[1]);
+    await photoInput.setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+    await disputeButton.click();
+    await expect(disputeButton).toHaveCount(0);
+    await expect(h1.getByText("In dispute", { exact: true })).toBeVisible();
+    // 打回两次（disputed）：按先后列出两条，各自的原因和照片都在。
+    await expectHistory(en, reasons);
+    await fullPageScreenshot(
+      requester,
+      "test-results/requester-1614-rejections-desktop-en.png",
+    );
+
+    // zh-CN：标题「打回记录」、时间标签、原因原文（上游 503 只显示原文）
+    // 与「打回照片」；断言完截一张。
+    await switchLang(requester, "zh-CN", detailUrl);
+    await expectHistory(zhCN, reasons);
+    await fullPageScreenshot(
+      requester,
+      "test-results/requester-1614-rejections-desktop-zh-CN.png",
+    );
+
+    // 390 宽截图（MASTER.md 第 10 节：Requester 另加手机 390）：先拍
+    // zh-CN，切回 en 再拍一张；截完恢复视口和语言，不漏给别的 spec。
+    const originalViewport = requester.viewportSize();
+    if (!originalViewport) {
+      throw new Error("requesterPage 需要固定视口：viewportSize() 为空");
+    }
+    await requester.setViewportSize({ width: 390, height: 844 });
+    try {
+      await fullPageScreenshot(
+        requester,
+        "test-results/requester-1614-rejections-390-zh-CN.png",
+      );
+      await switchLang(requester, "en", detailUrl);
+      await expectHistory(en, reasons);
+      await fullPageScreenshot(
+        requester,
+        "test-results/requester-1614-rejections-390-en.png",
+      );
+    } finally {
+      await requester.setViewportSize(originalViewport);
+    }
+  });
 });
