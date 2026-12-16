@@ -11123,8 +11123,23 @@ test.describe.serial("主链路", () => {
     // h1 里的 Job 标题会被子串命中。
     const title = "E2E requester rejections job";
     const job = await publishE2eJob("requester-1", title, "delivery");
-    const assignment = await grabAndCheckIn("worker-1", job.id);
-    await submitEvidence("worker-1", assignment.id);
+    // 整套跑到这里 worker-1 名下进行中的单已到 newcomer 并发上限：只在
+    // 抢单期间临时调高，造完按快照恢复（写法同 #1570 用例）。
+    const tierRulesBefore = await repo.listTierRules();
+    await repo.saveTierRules(
+      tierRulesBefore.map((rule) =>
+        rule.tier === "newcomer"
+          ? { ...rule, maxConcurrentAssignments: 100 }
+          : rule,
+      ),
+    );
+    let assignment: Awaited<ReturnType<typeof grabAndCheckIn>>;
+    try {
+      assignment = await grabAndCheckIn("worker-1", job.id);
+      await submitEvidence("worker-1", assignment.id);
+    } finally {
+      await repo.saveTierRules(tierRulesBefore);
+    }
     const detailUrl = `/requester/jobs/${job.id}`;
     // 两次打回的理由（票面 Browser check）：用户内容保存原文；e2e 的翻译
     // 上游是回 503 的桩（#1359），两种界面语言下都只显示原文。
