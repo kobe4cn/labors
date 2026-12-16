@@ -379,7 +379,7 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
     expect(data.worker?.name).toBe("Hemi Jones");
   });
 
-  // #1031：没有姓名时回落 userNameKey 的文案；种子账号断言完整字符串。
+  // #1031：种子账号没有姓名时回落 userNameKey 的预置名；断言完整字符串。
   it("种子账号没有姓名：回落 Requester 1 / Worker 1（#1031）", async () => {
     const { route } = await loadRoute();
     const job = await seedJob();
@@ -401,7 +401,7 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
     expect(data.worker?.name).toBe("Worker 1");
   });
 
-  it("非种子账号没有姓名：回落 Unknown user（#1031）", async () => {
+  it("非种子账号没有姓名：回落用户 id 本身，不是 Unknown user（#1031，#1536 3/3）", async () => {
     const { route } = await loadRoute();
     const repo = state.repo!;
     await repo.createUser({
@@ -425,6 +425,6 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
 
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
-    expect(data.placedByName).toBe("Unknown user");
+    expect(data.placedByName).toBe("requester-zzz");
   });
 });

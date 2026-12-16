@@ -18,8 +18,9 @@ import { parseDisplayName, type ParsedDisplayName } from "../core/display-name";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t, userNameKey } from "../i18n";
+import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { userDisplayName } from "../operator/user-names";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
@@ -180,7 +181,7 @@ export default function AccountPage() {
     <OperatorShell
       nav={operatorNavItems(lang, isFinance)}
       activeKey="account"
-      operatorName={t(lang, userNameKey(userId))}
+      operatorName={userDisplayName(lang, userId, displayName)}
       permissionLabel={t(
         lang,
         isFinance

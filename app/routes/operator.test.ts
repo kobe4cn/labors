@@ -124,9 +124,10 @@ describe("/operator 布局 loader：权限门禁", () => {
 
     const data = (await operatorLayout.loader(
       getLoaderArgs({ Cookie: cookie }),
-    )) as { userId: string; isFinance: boolean };
+    )) as { operatorName: string; isFinance: boolean };
 
-    expect(data.userId).toBe("operator-general");
+    // operator-general 不是种子账号也没有 displayName：外壳名回落到 id。
+    expect(data.operatorName).toBe("operator-general");
     expect(data.isFinance).toBe(false);
   });
 
@@ -163,9 +164,29 @@ describe("/operator 布局 loader：权限门禁", () => {
 
     const data = (await operatorLayout.loader(
       getLoaderArgs({ Cookie: cookie }),
-    )) as { userId: string; isFinance: boolean };
+    )) as { operatorName: string; isFinance: boolean };
 
-    expect(data.userId).toBe("operator-finance");
+    // operator-finance 同样是非种子账号：外壳名回落到 id 本身。
+    expect(data.operatorName).toBe("operator-finance");
     expect(data.isFinance).toBe(true);
+  });
+});
+
+describe("/operator 布局 loader：外壳名字口径（#1536 3/3）", () => {
+  it("Operator 有 displayName：operatorName 下发显示名", async () => {
+    const { operatorLayout, commitLogin } = await loadLayout();
+    await state.repo!.createUser({
+      id: "operator-named",
+      phone: "+64210000008",
+      role: "operator",
+    });
+    await state.repo!.updateUserDisplayName("operator-named", "Ops Alice");
+    const cookie = await commitLogin(new Request("http://x/"), "operator-named");
+
+    const data = (await operatorLayout.loader(
+      getLoaderArgs({ Cookie: cookie }),
+    )) as { operatorName: string };
+
+    expect(data.operatorName).toBe("Ops Alice");
   });
 });

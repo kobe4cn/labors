@@ -10,8 +10,9 @@ import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/operator";
 
 import { requireOperator } from "../auth/session.server";
-import { t, userNameKey } from "../i18n";
+import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { userDisplayName } from "../operator/user-names";
 import { operatorNavItems } from "../ui/role-navs";
 import { OperatorShell } from "../ui/shell-operator";
 
@@ -20,13 +21,15 @@ export async function loader({ request }: Route.LoaderArgs) {
   const lang = await getLang(request);
   return {
     lang,
-    userId: user.id,
+    // 外壳顶栏只显示本人名字（ADR 0013）：displayName → 种子预置名 → id
+    //（#1536 的统一口径，同 #1396 打款页）。
+    operatorName: userDisplayName(lang, user.id, user.displayName),
     isFinance: user.operatorPermission === "finance",
   };
 }
 
 export default function OperatorLayout() {
-  const { lang, userId, isFinance } = useLoaderData<typeof loader>();
+  const { lang, operatorName, isFinance } = useLoaderData<typeof loader>();
   const pathname = useLocation().pathname;
 
   // 顺序照 app/routes/dev.ui.tsx 的 operatorNav：jobs、credentials、disputes、
@@ -55,7 +58,7 @@ export default function OperatorLayout() {
     <OperatorShell
       nav={nav}
       activeKey={activeKey}
-      operatorName={t(lang, userNameKey(userId))}
+      operatorName={operatorName}
       permissionLabel={t(
         lang,
         isFinance
