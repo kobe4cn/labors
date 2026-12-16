@@ -486,7 +486,7 @@ describe("Organization 的 Member 参与 Assignment 聊天（#106）", () => {
 });
 
 describe("新消息通过 Notifier 提醒对方", () => {
-  it("Worker 发送后只提醒 Requester：事件只带 Assignment 编号，不含正文、手机号和 job id", async () => {
+  it("Worker 发送后只提醒 Requester：事件带 Assignment 和 Job 编号，不含正文和手机号（#1809）", async () => {
     const { chat, notifier, job, assignment } = await grabbedAssignment();
     // Grab 已经提醒过 r1 一次；从这里之后的通知才算新消息的
     const before = notifier.items.length;
@@ -494,25 +494,34 @@ describe("新消息通过 Notifier 提醒对方", () => {
 
     await chat.send(worker, assignment.id, bodyText);
 
-    expect(notifier.items.slice(before)).toEqual([
+    expect(notifier.items.slice(before)).toStrictEqual([
       {
         id: expect.any(String),
         userId: requester.id,
-        event: { kind: "chatMessage", assignmentId: assignment.id },
+        event: {
+          kind: "chatMessage",
+          assignmentId: assignment.id,
+          jobId: job.id,
+        },
         createdAt: expect.any(Date),
         readAt: null,
       },
     ]);
-    // 事件里除 kind 和 Assignment 编号外什么都没有（#27）
+    // 事件只有 kind、Assignment 编号和 Job 编号三个键：正文可能含
+    // 电话和地址，不进通知（#27）
+    expect(Object.keys(notifier.items[before].event).sort()).toEqual([
+      "assignmentId",
+      "jobId",
+      "kind",
+    ]);
     const event = JSON.stringify(notifier.items[before].event);
     expect(event).not.toContain(bodyText);
     expect(event).not.toContain(worker.phone);
     expect(event).not.toContain(requester.phone);
-    expect(event).not.toContain(job.id);
   });
 
   it("Requester 发送后只提醒 Worker", async () => {
-    const { chat, notifier, assignment } = await grabbedAssignment();
+    const { chat, notifier, job, assignment } = await grabbedAssignment();
     const before = notifier.items.length;
 
     await chat.send(requester, assignment.id, "9 点麻烦到楼下");
@@ -520,7 +529,11 @@ describe("新消息通过 Notifier 提醒对方", () => {
     expect(notifier.items.slice(before)).toEqual([
       expect.objectContaining({
         userId: worker.id,
-        event: { kind: "chatMessage", assignmentId: assignment.id },
+        event: {
+          kind: "chatMessage",
+          assignmentId: assignment.id,
+          jobId: job.id,
+        },
       }),
     ]);
   });
