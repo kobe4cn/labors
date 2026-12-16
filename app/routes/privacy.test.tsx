@@ -101,6 +101,25 @@ describe("法务页渲染（en / zh-CN）", () => {
   });
 });
 
+describe("法务页页脚（#1734）", () => {
+  it.each([...PAGES.flatMap((page) => [
+    { page, lang: "en" as Lang },
+    { page, lang: "zh-CN" as Lang },
+  ])])("$page.path $lang：页脚在 <main> 之外且恰有一个，链接指向 /privacy、/terms", async ({ page, lang }) => {
+    const html = await renderPage(lang, page.path);
+
+    // 先确认页脚存在且唯一，位置断言（在 </main> 之后）才有意义（#1101）。
+    expect(html.match(/<footer\b/g)?.length).toBe(1);
+    expect(html.indexOf("</main>")).toBeLessThan(html.indexOf("<footer"));
+    expect(html).toMatch(
+      new RegExp(`<a[^>]*href="/privacy"[^>]*>${t(lang, "legal.link.privacy")}</a>`),
+    );
+    expect(html).toMatch(
+      new RegExp(`<a[^>]*href="/terms"[^>]*>${t(lang, "legal.link.terms")}</a>`),
+    );
+  });
+});
+
 describe("LegalPage 组件：status 为 final 时没有 draft 标记", () => {
   // 去掉检查就变红的哨兵：把渲染条件删掉（恒显示标记）或改反（final 显示），
   // 这条会变红——律师定稿后页面不能再挂着「待律师定稿」。
