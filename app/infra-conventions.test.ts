@@ -96,33 +96,59 @@ const INGRESS_RULE_BLOCK =
 // 当成归属。不给 /g，exec 用完即弃，避开 lastIndex 问题。
 const RULE_OWNER =
   /^[ \t]*security_group_id\s*=\s*aws_security_group\.(\w+)\.id[ \t]*$/m;
-const RULE_REFERENCED =
-  /\breferenced_security_group_id\s*=\s*aws_security_group\.(\w+)\.id/g;
-const RULE_CIDR = /\bcidr_ipv[46]\s*=\s*"([^"]+)"/g;
+// 来源属性一律收等号右边的整段表达式（到行尾，去掉行尾注释），不只收
+// 符合期望形状的那部分：变量、data 源、条件表达式也要原样记下，让上面的
+// toEqual 断言变红（fail-closed）。\b 保证不会把 security_group_id 当成
+// referenced_security_group_id 的一部分，反之亦然。
+const RULE_REFERENCED = /\breferenced_security_group_id\s*=\s*([^\n]*)/g;
+const RULE_CIDR = /\bcidr_ipv[46]\s*=\s*([^\n]*)/g;
+const RULE_PREFIX_LIST = /\bprefix_list_id\s*=\s*([^\n]*)/g;
+// 纯字符串字面量（不含插值），后面可跟行尾注释。
+const QUOTED_LITERAL = /^\s*"([^"$%]*)"\s*(?:(?:#|\/\/).*)?$/;
+const TRAILING_COMMENT = /\s*(?:#|\/\/).*$/;
+const SG_REFERENCE = /^aws_security_group\.(\w+)\.id$/;
+
+/**
+ * 来源表达式：纯字符串字面量记去引号后的值；其余去掉行尾注释后原样记
+ * （去完为空就记原文，绝不返回空串）。
+ */
+function sourceExpression(raw: string): string {
+  const literal = QUOTED_LITERAL.exec(raw);
+  if (literal) return literal[1];
+  return raw.replace(TRAILING_COMMENT, "").trim() || raw.trim() || "<空>";
+}
 
 /**
  * 在一段 Terraform 文本里找出某个安全组的全部入站来源：
- * referenced 是它引用的安全组名（referenced_security_group_id），
- * cidrs 是它直接放行的 CIDR 段（cidr_ipv4 / cidr_ipv6）。
- * 没有规则时两个列表都为空。
+ * referenced 是它引用的安全组（referenced_security_group_id）：写成
+ * aws_security_group.<name>.id 时记 <name>，否则记原样表达式；
+ * cidrs 是它直接放行的 CIDR（cidr_ipv4 / cidr_ipv6）：纯字符串字面量记
+ * 去引号后的值，其余表达式原样记；
+ * prefixLists 是前缀列表来源（prefix_list_id），原样记。
+ * 没有规则时三个列表都为空。
  */
 export function ingressSources(
   tf: string,
   sgName: string,
-): { referenced: string[]; cidrs: string[] } {
+): { referenced: string[]; cidrs: string[]; prefixLists: string[] } {
   const referenced: string[] = [];
   const cidrs: string[] = [];
+  const prefixLists: string[] = [];
   for (const block of tf.matchAll(INGRESS_RULE_BLOCK)) {
     const body = block[2];
     if (RULE_OWNER.exec(body)?.[1] !== sgName) continue;
     for (const match of body.matchAll(RULE_REFERENCED)) {
-      referenced.push(match[1]);
+      const expr = sourceExpression(match[1]);
+      referenced.push(SG_REFERENCE.exec(expr)?.[1] ?? expr);
     }
     for (const match of body.matchAll(RULE_CIDR)) {
-      cidrs.push(match[1]);
+      cidrs.push(sourceExpression(match[1]));
+    }
+    for (const match of body.matchAll(RULE_PREFIX_LIST)) {
+      prefixLists.push(sourceExpression(match[1]));
     }
   }
-  return { referenced, cidrs };
+  return { referenced, cidrs, prefixLists };
 }
 
 /**
@@ -188,12 +214,14 @@ describe("infra/ 约定：安全组最小放行", () => {
     const sources = ingressSources(readTfSources(), "rds");
     expect(sources.referenced).toEqual(["ecs"]);
     expect(sources.cidrs).toEqual([]);
+    expect(sources.prefixLists).toEqual([]);
   });
 
   it("ECS 入站只引用 ALB 安全组，不开 CIDR", () => {
     const sources = ingressSources(readTfSources(), "ecs");
     expect(sources.referenced).toEqual(["alb"]);
     expect(sources.cidrs).toEqual([]);
+    expect(sources.prefixLists).toEqual([]);
   });
 
   // fail-closed：归不了组的规则 ingressSources 看不见，上面两条会空过。
@@ -281,6 +309,54 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
     ].join("\n");
     expect(ingressSources(bad, "rds").cidrs).toContain("0.0.0.0/0");
   });
+
+  // fail-closed：来源那一侧不是期望形状（变量、data 源、前缀列表）也要原样收进结果，
+  // 不能因为正则对不上就静默跳过，否则 RDS / ECS 的断言照样通过。
+  it.each([
+    [
+      "CIDR 用变量（没加引号）",
+      "  cidr_ipv4                    = var.open",
+      "cidrs",
+      "var.open",
+    ],
+    [
+      "referenced_security_group_id 用变量",
+      "  referenced_security_group_id = var.any_sg",
+      "referenced",
+      "var.any_sg",
+    ],
+    [
+      "referenced_security_group_id 用 data 源",
+      "  referenced_security_group_id = data.aws_security_group.x.id",
+      "referenced",
+      "data.aws_security_group.x.id",
+    ],
+    [
+      "前缀列表来源",
+      "  prefix_list_id               = var.pl",
+      "prefixLists",
+      "var.pl",
+    ],
+  ] as const)(
+    "抓到 RDS 规则%s的坏样例",
+    (_name, sourceLine, field, expected) => {
+      const bad = [
+        'resource "aws_vpc_security_group_ingress_rule" "rds_from_ecs" {',
+        "  security_group_id            = aws_security_group.rds.id",
+        "  referenced_security_group_id = aws_security_group.ecs.id",
+        '  ip_protocol                  = "tcp"',
+        "}",
+        "",
+        'resource "aws_vpc_security_group_ingress_rule" "rds_bad" {',
+        "  security_group_id            = aws_security_group.rds.id",
+        sourceLine,
+        '  ip_protocol                  = "tcp"',
+        "}",
+      ].join("\n");
+      const sources = ingressSources(bad, "rds");
+      expect(sources[field], JSON.stringify(sources)).toContain(expected);
+    },
+  );
 
   it("抓到 security_group_id 不是 aws_security_group.<name>.id 的规则", () => {
     const bad = [
