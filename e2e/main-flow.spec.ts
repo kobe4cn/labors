@@ -7457,8 +7457,15 @@ test.describe.serial("主链路", () => {
     await expect(batchLink).toHaveCount(1);
     await expect(batchLink).toHaveText(`P${payout.seq}`);
     await expect(batchLink).toHaveAttribute("href", batchPath);
-    await batchLink.evaluate((link) => link.focus());
-    await expect(batchLink).toBeFocused();
+    // Esc 关 dialog 时浏览器按规范先同步把焦点还给历史行，Drawer 的
+    // onClose 在异步派发的 close 事件里再还焦一次；第二次可能晚于下面的
+    // focus()，把焦点抢回历史行后没人再动它，toBeFocused 就一直不成立
+    // （偶发，#1578）。单次断言挡不住这个后到事件，改成「聚焦 + 短超时
+    // 断言」整体重试：被抢走就再聚焦一次。
+    await expect(async () => {
+      await batchLink.evaluate((link) => link.focus());
+      await expect(batchLink).toBeFocused({ timeout: 500 });
+    }).toPass();
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL(batchUrl, { timeout: 1500 }).catch(async () => {
       await page.keyboard.press("Enter");
