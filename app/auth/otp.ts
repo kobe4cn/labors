@@ -18,7 +18,8 @@ export const MAX_ATTEMPTS = 5;
 export const RESEND_INTERVAL_MS = 60_000;
 
 // 本地格式 0 开头 + 7~12 位号码；E.164 为 + 开头、国家码不以 0 开头、
-// 总共 8~15 位（上限是 E.164 的 15 位）。
+// 总共 8~15 位（上限是 E.164 的 15 位）。E.164 正则放行 +640…（国家码
+// 64 后跟 0 也合式），由下面按规范化结果统一拒绝。
 const LOCAL_PHONE = /^0\d{7,12}$/;
 const E164_PHONE = /^\+[1-9]\d{7,14}$/;
 // 手机号来自表单等不可信输入：原串超过这个长度直接拒（合法号码
@@ -27,7 +28,13 @@ const MAX_PHONE_INPUT_LENGTH = 64;
 
 /**
  * 归一化手机号：只去掉 U+0020 普通空格；`0` 开头的本地号码换成默认
- * 国家码 `+64`；其余必须是完整的 E.164 格式。不合法返回 undefined。
+ * 国家码 `+64`；其余必须是完整的 E.164 格式。规范化结果以 `+640` 开头
+ * 的返回 undefined（#1730）：新西兰号码的国际格式里 `+64` 后不会出现
+ * 0，`+640…` 是本地写法的前导 0 混进了国际格式（`00` 国际前缀换算后
+ * 也会落到这里）。拒绝而不是去掉那个 0：查重按字符串精确比较，放行
+ * 会和 `0…` 写法的结果（`+64…` 无 0）分道，同一号码注册出两个账号；
+ * 去掉 0 则是在猜用户意图，让用户改用明确的写法。其余不合法的输入
+ * 同样返回 undefined。
  * 输入按不可信处理：非字符串、超长，或夹着控制字符、反斜杠、全角
  * 数字等非 ASCII 近形字符（其他空白同此）的一律拒绝，不抛错。
  */
@@ -36,10 +43,19 @@ export function normalizePhone(input: unknown): string | undefined {
     return undefined;
   }
   const trimmed = input.replace(/ /g, "");
+  let normalized: string | undefined;
   if (LOCAL_PHONE.test(trimmed)) {
-    return `+64${trimmed.slice(1)}`;
+    normalized = `+64${trimmed.slice(1)}`;
+  } else if (E164_PHONE.test(trimmed)) {
+    normalized = trimmed;
+  } else {
+    return undefined;
   }
-  return E164_PHONE.test(trimmed) ? trimmed : undefined;
+  // 检查规范化后的结果而不是原始输入：00… 前缀走本地分支也会得到 +640…。
+  if (normalized.startsWith("+640")) {
+    return undefined;
+  }
+  return normalized;
 }
 
 /** 日志用的遮罩手机号：只露后 3 位。 */
