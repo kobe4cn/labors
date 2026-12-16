@@ -49,7 +49,10 @@ import {
 import { planPayout } from "./payout-summary";
 import { recordPayoutResult } from "./payout-result";
 import { outstandingRecovery } from "./recovery";
-import { checkInOpensAt } from "./check-in-rejected";
+import {
+  checkInOpensAt,
+  isCheckInTooEarlyError,
+} from "./check-in-rejected";
 import type { TimeWindow } from "./ports";
 import { isEvidenceRejectedError } from "./evidence-rejected";
 import { VariationRejectedError } from "./variation-rejected";
@@ -6540,6 +6543,70 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect((await marketplace.getAssignment(assignment.id))?.beforePhotoCapturedAt).toBeUndefined();
   });
 
+  it("签到早于开放时刻 1ms 被拒：抛 CheckInTooEarlyError（opensAt = start − 1h）、不上传、不推进、不记账、不通知（#1618）", async () => {
+    const { marketplace, photos, assignment, clock, job, notifier } =
+      await grabbedAssignment();
+
+    // grabbedAssignment 已把时钟拨到开放时刻（start 前 1 小时）：往回
+    // 1ms 即过早。照片用 withCapture（拍摄时间取当前时钟）：核对顺序
+    // 上时间窗检查在照片校验之前，早到的签到抛的是 CheckInTooEarlyError
+    // 而不是照片错误。
+    clock.set(new Date(CHECK_IN_OPEN_AT.getTime() - 1));
+    const notificationsBefore = notifier.items.length;
+    const rejected = await marketplace
+      .checkIn("w1", assignment.id, {
+        beforePhotos: [withCapture("before-photo-bytes")],
+      })
+      .catch((error: unknown) => error);
+    expect(isCheckInTooEarlyError(rejected)).toBe(true);
+    expect(
+      isCheckInTooEarlyError(rejected) ? rejected.opensAt.getTime() : undefined,
+    ).toBe(job.timeWindow.start.getTime() - 3_600_000);
+
+    // 不上传照片、状态不变、不记账、不通知
+    expect(photos.puts).toEqual([]);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("恰好在开放时刻（Time Window 开始前 1 小时）签到放行（#1618）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+
+    // grabbedAssignment 的时钟已在开放时刻：不拨，直接签到
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn.checkedInAt?.getTime()).toBe(CHECK_IN_OPEN_AT.getTime());
+  });
+
+  it("窗口内签到放行（#1618）", async () => {
+    const { marketplace, assignment, clock } = await grabbedAssignment();
+    const inWindow = new Date("2026-12-09T09:00:00.000Z");
+    clock.set(inWindow);
+
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn.checkedInAt?.getTime()).toBe(inWindow.getTime());
+  });
+
+  it("窗口结束后签到放行：迟到不拦，维持现状（#1618）", async () => {
+    const { marketplace, assignment, clock } = await grabbedAssignment();
+    const afterEnd = new Date(validTimeWindow().end.getTime() + 1);
+    clock.set(afterEnd);
+
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn.checkedInAt?.getTime()).toBe(afterEnd.getTime());
+  });
+
   it("照片拍摄时间在两端边界放行（#409）", async () => {
     const { marketplace, photos, assignment, clock } = await grabbedAssignment();
 
@@ -8319,9 +8386,10 @@ describe("Variation 提出（#18）", () => {
       /**
        * 发布 → Grab → 在 Time Window（12-09 08:00–12:00Z）内带定位
        * Check-in → 提一笔 Variation，等审批。NOW（12-08 08:00Z）早于
-       * 窗口开始，默认的 checkedInAssignment 签到拿不到 Call-out Fee
-       * （checkIn 不检查 Time Window，判定在 callOutFeeFor），所以要
-       * 专门把时钟拨进窗口再签到。
+       * 窗口开始，默认签到时刻（开始前 1 小时，#1618）仍在窗口外，拿
+       * 不到 Call-out Fee——checkIn 只拦早于开始前 1 小时的签到，
+       * [start − 1h, start) 内也能签成，是否落在窗口内仍由
+       * callOutFeeFor 判定，所以要专门把时钟拨进窗口再签到。
        */
       async function inWindowCheckedInWithVariation(
         overrides?: Partial<PublishJobInput>,

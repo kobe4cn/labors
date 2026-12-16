@@ -11,7 +11,10 @@ import {
 } from "vitest";
 
 import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
-import { checkInOpensAt } from "../core/check-in-rejected";
+import {
+  checkInOpensAt,
+  isCheckInTooEarlyError,
+} from "../core/check-in-rejected";
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import type { PublishJobInput } from "../core/marketplace/jobs";
@@ -7410,6 +7413,87 @@ describePg("withdrawAfterRejectedVariation 并发（两个连接，#815）", () 
       }),
     ]);
     expect(added).toHaveLength(2);
+  });
+});
+
+// #1618：签到过早由 Core 拒绝。PG 仓库没有单独的签到 SQL（只做条件
+// 写入），规则只在 Core 的 checkIn；这里走 market-over-PG 验证拒绝后
+// 库里不留任何痕迹：Assignment 仍是 grabbed、checked_in_at 为空、照片
+// 未上传（桩 store 无 put）、账本不新增。
+describePg("checkIn 早于开放时刻被 Core 拒绝，库里不留痕迹（#1618）", () => {
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+  let pool: Pool;
+  let clock: FakeClock;
+  let photos: InMemoryPhotoStore;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    clock = new FakeClock(NOW);
+    photos = new InMemoryPhotoStore();
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("opensAt − 1ms 签到：抛 CheckInTooEarlyError，Assignment 仍 grabbed、checked_in_at 为空", async () => {
+    const repo = new PostgresRepository(pool);
+    const market = withInstantPayment(createMarketplace({
+      clock,
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      photos,
+      sms: new FakeSmsSender(),
+      dueRules: [],
+    }));
+    const job = await market.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      // 预置 id：PG 夹具不清空 categories（迁移写入预置）。
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+    });
+    const assignment = await market.grab("w1", job.id);
+    const opensAt = checkInOpensAt(job.timeWindow);
+    clock.set(new Date(opensAt.getTime() - 1));
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const rejected = await market
+      .checkIn("w1", assignment.id, {
+        beforePhotos: [{
+          data: new TextEncoder().encode("before-photo-bytes"),
+          capturedAt: clock.now(),
+        }],
+      })
+      .catch((error: unknown) => error);
+    expect(isCheckInTooEarlyError(rejected)).toBe(true);
+
+    // 库里仍是 grabbed、checked_in_at 为空（照 #629 的裸 SQL 查法）
+    const rows = await pool.query<{
+      status: string;
+      checked_in_at: Date | null;
+    }>("SELECT status, checked_in_at FROM assignments WHERE id = $1", [
+      assignment.id,
+    ]);
+    expect(rows.rows).toHaveLength(1);
+    expect(rows.rows[0]?.status).toBe("grabbed");
+    expect(rows.rows[0]?.checked_in_at).toBeNull();
+
+    // 不上传照片、不记账（发布后的 Secured + Service Fee 之外不新增）
+    expect(photos.puts).toEqual([]);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 });
 
