@@ -75,7 +75,10 @@ export async function remindExpiryDue(
         );
         // 被 Grab / 取消 / 改价抢先（返回 undefined）：不给已不 open 的
         // Job 计数，也不打放弃日志
-        if (updated !== undefined && attempts === EXPIRY_REMINDER_MAX_ATTEMPTS) {
+        if (
+          updated !== undefined &&
+          attempts === EXPIRY_REMINDER_MAX_ATTEMPTS
+        ) {
           // 只写 job id 与次数：不带手机号（隐私红线）
           console.error(
             `expiry reminder given up for job ${job.id} after ${EXPIRY_REMINDER_MAX_ATTEMPTS} attempts`,
