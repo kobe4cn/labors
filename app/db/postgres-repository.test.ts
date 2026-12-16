@@ -54,6 +54,7 @@ import type {
   Clock,
   NewJob,
   NewPayoutBatchLine,
+  NotificationEvent,
   RatingSide,
   Repository,
   User,
@@ -6611,6 +6612,79 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     }
   });
 
+  it("发起插入撞上持 Assignment 锁、正推进 reassigned 的指派：排队等锁后转 WarrantyClaimAlreadyOpenError，不死锁", async () => {
+    // 确定性复现 #1685 并发用例在 CI 上偶发的死锁：屏障事务照 assignRepair
+    // 的顺序先锁 Assignment 行，等插入确实卡在锁上，再把 refused 推进
+    // reassigned 并提交。插入若不先锁 Assignment 行，就会先在 partial
+    // unique index 里占位、再卡在外键检查上，屏障的 UPDATE 反过来等它
+    // ——PG 报 deadlock detected，两边之一失败。屏障用裸 SQL 只模拟加锁
+    // 顺序与状态推进，不走 assignRepair 全流程（不写返修单）。
+    const clock = new FakeClock(CLAIM_NOW);
+    const { job, assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+
+    const barrier = await pool.connect();
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    let open = false;
+    try {
+      await barrier.query("BEGIN");
+      open = true;
+      await barrier.query(
+        "SELECT id FROM assignments WHERE id = $1 FOR UPDATE",
+        [assignment.id],
+      );
+      const barrierPid = (
+        await barrier.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      const inserted = new PostgresWarrantyClaimStore(poolB)
+        .insert({
+          assignmentId: assignment.id,
+          jobId: job.id,
+          requesterId: "r1",
+          workerId: "w1",
+          description: { text: "Leaking again", lang: "en" },
+          status: "open" as const,
+          raisedAt: CLAIM_NOW,
+        })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      await vi.waitFor(
+        async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> $1
+               AND wait_event_type = 'Lock'`,
+            [barrierPid],
+          );
+          expect(rows[0].n).toBe(1);
+        },
+        { timeout: 5_000 },
+      );
+      await barrier.query(
+        "UPDATE warranty_claims SET status = 'reassigned' WHERE id = $1",
+        [raised.id],
+      );
+      await barrier.query("COMMIT");
+      open = false;
+      expect(await inserted).toBeInstanceOf(WarrantyClaimAlreadyOpenError);
+      expect((await store.get(raised.id))?.status).toBe("reassigned");
+      expect(await store.listByAssignment(assignment.id)).toHaveLength(1);
+    } finally {
+      if (open) await barrier.query("ROLLBACK").catch(() => {});
+      barrier.release();
+      await poolB.end();
+    }
+  });
+
   it("端到端 + 并发（#331）：refused 的 Claim 两个连接同时 guarantee，恰好一个成功，账本只多两条", async () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);
@@ -7457,6 +7531,88 @@ describePg("PostgresNotifier（#538）", () => {
     } finally {
       error.mockRestore();
     }
+  });
+
+  // #1778 的六个新 kind：写进 PG 时 params 不合法（缺字段、类型错）的
+  // 行按坏行跳过并记 badParams 日志，不会让整页报错；与写入侧
+  // pickNotificationEvent 的校验对称。
+  it("新 kind 的坏参数（缺字段、布尔值是字符串、字段是数字）：跳过坏行并记 badParams 日志（#1778）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-vp-num', 'u1', 'variationProposed', '{"jobId":"job-1","assignmentId":42}'::jsonb, now()),
+        ('n-vr-str', 'u1', 'variationResponded', '{"jobId":"job-1","assignmentId":"a-1","approved":"true"}'::jsonb, now()),
+        ('n-do-miss', 'u1', 'disputeOpened', '{"jobId":"job-1"}'::jsonb, now()),
+        ('n-dr-null', 'u1', 'disputeResolved', '{"jobId":null,"assignmentId":"a-1"}'::jsonb, now()),
+        ('n-cr-miss', 'u1', 'credentialReviewed', '{"credentialId":"cred-1"}'::jsonb, now()),
+        ('n-cr-num', 'u1', 'credentialReviewed', '{"credentialId":42,"verified":true}'::jsonb, now()),
+        ('n-ab-num', 'u1', 'assignmentAbandoned', '{"jobId":"job-1","assignmentId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
+      // 日志只有行 id 和原因类别，不含 params 内容。各行同一 now() 插入，
+      // 读回顺序不定，排序后比对。
+      expect(error).toHaveBeenCalledTimes(7);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-vp-num: badParams",
+          "notification row n-vr-str: badParams",
+          "notification row n-do-miss: badParams",
+          "notification row n-dr-null: badParams",
+          "notification row n-cr-miss: badParams",
+          "notification row n-cr-num: badParams",
+          "notification row n-ab-num: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    const events: NotificationEvent[] = [
+      { kind: "variationProposed", jobId: "job-1", assignmentId: "a-1" },
+      {
+        kind: "variationResponded",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        approved: true,
+      },
+      { kind: "disputeOpened", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
+      { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
+    ];
+    for (const event of events) {
+      await notifier.publish("u1", event);
+    }
+
+    const written = (await notifier.listFor("u1", { limit: 50 })).map(
+      (n) => n.event,
+    );
+    expect(written).toEqual([
+      { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
+      { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "disputeOpened", jobId: "job-1", assignmentId: "a-1" },
+      {
+        kind: "variationResponded",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        approved: true,
+      },
+      { kind: "variationProposed", jobId: "job-1", assignmentId: "a-1" },
+    ]);
+
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
   });
 
   it("库里有认不出的 kind：跳过坏行并记一条日志，其余行照常返回（#653）", async () => {
@@ -8532,6 +8688,32 @@ describePg("checkDatabase 启动连库检查（#788，PG 专属）", () => {
       }
     } finally {
       await pool.end();
+    }
+  });
+
+  it("连上了但查询卡住：在超时内返回 false，日志一行固定文案", async () => {
+    const client = new Client({ connectionString: pgTestUrl() });
+    await client.connect();
+    // SELECT 1 不碰表，锁表卡不住它；改用同一连接上排队的慢查询占住：
+    // pg 的 Client 一条连接同时只跑一条查询，SELECT 1 在队列里等，
+    // 而 query_timeout 的定时器从 query() 调用就开始计时
+    // （pg/lib/client.js），到点以 Query read timeout 失败，不必等
+    // sleep 结束。
+    const sleep = client.query("SELECT pg_sleep(2)");
+    const log = vi.fn();
+    try {
+      const started = Date.now();
+      await expect(checkDatabase(client, log, 200)).resolves.toBe(false);
+      // 200 毫秒超时，远小于 sleep 的 2 秒：超时兜底生效的判据。
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(String(log.mock.calls[0]?.[0])).toBe(
+        "[scheduler] 连库检查失败：Error: Query read timeout",
+      );
+    } finally {
+      // sleep 还在跑：等它结束再关连接，不留慢查询拖垮同库的其他用例。
+      await sleep.catch(() => undefined);
+      await client.end();
     }
   });
 });

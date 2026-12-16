@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -17,7 +19,8 @@ import {
 // 调度进程健康检查（#790，父票 #567/#560）纯函数部分的单元测试：阈值变量
 // 解析规则 + checkAdvanceHealth 的判定（滞后、时钟超前两个方向和从未推进）
 // + formatHealthLine 只含数字和固定文字。CLI 入口（scheduler-health-cli.ts）
-// 有顶层副作用不进测试，由「手工验证」覆盖；Web 的 /healthz 路由
+// 有顶层副作用不能在测试进程里 import，行为由「手工验证」覆盖；它的
+// 语句超时常量（#1742）按值和用法读源码断言。Web 的 /healthz 路由
 // （app/routes/healthz.ts，#791）复用本模块。
 
 /** 断言解析抛错，且错误信息含变量名、不回显原值。 */
@@ -237,5 +240,25 @@ describe("formatHealthLine", () => {
     // 只允许中文、数字、空格、斜杠——出现其他字符（字母、标点）即失败。
     expect(line).toMatch(/^[一-龥\d /]+$/);
     expect(line).toBe("距上次推进 9 秒 / 阈值 30 秒");
+  });
+});
+
+describe("scheduler-health-cli 的语句超时常量（#1742）", () => {
+  // CLI 入口顶层有副作用（读库、设退出码），不能在测试进程里 import：
+  // 读源码断言常量的值和用法（照 infra-conventions.test.ts 读源码的写法）。
+  const cli = readFileSync(new URL("scheduler-health-cli.ts", import.meta.url), "utf8");
+
+  it("读 system_state 传 statementTimeoutMs，值小于 ECS healthCheck 的 10 秒", () => {
+    const defined = /SCHEDULER_HEALTH_STATEMENT_TIMEOUT_MS = (\d+)/.exec(cli);
+    expect(defined).not.toBeNull();
+    const timeoutMs = Number(defined?.[1]);
+    expect(timeoutMs).toBeGreaterThan(0);
+    // infra/ecs.tf 的 healthCheck timeout = 10 秒：CLI 整个进程（建连
+    // connectionTimeoutMillis 5 秒 + 这条查询超时）必须在内返回。
+    expect(timeoutMs).toBeLessThan(10000);
+    // 常量确实用在读 system_state 的那次查询上，删掉传参会让这里变红。
+    expect(cli).toContain(
+      "getSystemState({\n    statementTimeoutMs: SCHEDULER_HEALTH_STATEMENT_TIMEOUT_MS,\n  })",
+    );
   });
 });

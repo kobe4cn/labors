@@ -27,6 +27,18 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
     "工单「{title}」付款需要验证，未能发布。请到「付款方式」重新绑定，完成后重新发布工单。",
   "notifications.event.jobAccepted": "工单「{title}」已验收。",
   "notifications.event.chatMessage": "工单 {id} 有新的聊天消息。",
+  // 站内通知基建（#1778，#1534 拆 1/9）：六类新事件。术语照译名表：
+  // Variation / Dispute / Credential 保留英文（不用「争议」），Operator
+  // 译「运营」。Credential 文案不带类型名、执照号和照片；已通过 / 被驳回
+  // 沿用 worker.credentials 的说法。
+  "notifications.event.variationProposed": "工单「{title}」有一项新的 Variation，请查看。",
+  "notifications.event.variationRespondedApproved": "工单「{title}」的 Variation 已批准。",
+  "notifications.event.variationRespondedRejected": "工单「{title}」的 Variation 已拒绝。",
+  "notifications.event.disputeOpened": "工单「{title}」已开 Dispute，由运营裁决。",
+  "notifications.event.disputeResolved": "工单「{title}」的 Dispute 已裁决完毕。",
+  "notifications.event.credentialReviewedVerified": "你的 Credential 已通过核验。",
+  "notifications.event.credentialReviewedRejected": "你的 Credential 已被驳回，请更新后重新提交。",
+  "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",
