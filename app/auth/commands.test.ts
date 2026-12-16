@@ -8226,7 +8226,8 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
     const ledgerBefore = await repo.listLedgerEntries();
     expect(await paidTotalOf(repo, "worker-3")).toBe(0);
 
-    const batchReads = vi.spyOn(repo, "getPayoutBatch");
+    const fullBatchReads = vi.spyOn(repo, "getPayoutBatch");
+    const batchReads = vi.spyOn(repo, "getPayoutBatchMasked");
     const lineListReads = vi.spyOn(repo, "listPayoutLines");
     // 运行时夹带 operatorId / payoutId（类型上不可传）：批次与操作者
     // 只能来自参数（路由参数与会话用户）。
@@ -8241,8 +8242,10 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
       financeOperator.recordPayoutBatchResult(payout.id, smuggled),
     ).resolves.toEqual({ recorded: 1, skipped: 2 });
 
-    // 批次只读一次（getPayoutBatch），不逐行全表读批次行。
+    // 批次只读一次（掩码读法 getPayoutBatchMasked，不读完整账号，ADR 0015），
+    // 不逐行全表读批次行。
     expect(batchReads).toHaveBeenCalledTimes(1);
+    expect(fullBatchReads).not.toHaveBeenCalled();
     expect(lineListReads).not.toHaveBeenCalled();
     // 已登记的两行原样不动，第三行是这一次登记的。
     const results = await repo.listPayoutLineResults();
