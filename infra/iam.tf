@@ -21,7 +21,9 @@ resource "aws_iam_role_policy_attachment" "execution_managed" {
 }
 
 # 读应用 secret 只授权到这一个 ARN，不给通配：任务定义的 secrets 全指向
-# 它，范围够了；别的 secret 读取不了。
+# 它，范围够了；别的 secret 读取不了。secret 自己还有一层 resource policy
+# （infra/secrets.tf）：名单外的身份一律 Deny GetSecretValue，名单见
+# var.secret_admin_principal_arns。
 resource "aws_iam_role_policy" "execution_app_secret" {
   name = "read-app-secret"
   role = aws_iam_role.execution.id
@@ -38,6 +40,10 @@ resource "aws_iam_role_policy" "execution_app_secret" {
   })
 }
 
+# 任务角色不授任何 secrets 权限：任务定义的 secrets 由执行角色在任务
+# 启动时读进环境变量，应用进程没有再读 secret 的需要（#1429）。进程经
+# 容器凭据端点拿得到的只有任务角色的凭据，而任务角色没有 secrets 授权，
+# secret 的 resource policy 也不把它放进例外名单，两层一起挡住。
 resource "aws_iam_role" "task" {
   name = "${var.project}-${var.environment}-ecs-task"
 

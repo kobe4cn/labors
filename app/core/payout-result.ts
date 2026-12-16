@@ -289,7 +289,7 @@ export interface PayoutBatchResultCounts {
 export interface PayoutResultDeps {
   repo: Pick<
     PayoutRepository,
-    "listPayoutLines" | "getPayoutBatch" | "recordPayoutLineResult"
+    "listPayoutLines" | "getPayoutBatchMasked" | "recordPayoutLineResult"
   > &
     Pick<ExclusiveRepository, "exclusive">;
   /** 登记时刻：调用时再读，不缓存。 */
@@ -447,7 +447,8 @@ export async function recordPayoutResult(
  * 全批登记（#1440，ADR 0015）：对一个批次里仍是「待转账」的行统一登记
  * 「已转账」（流水号选填）或「失败」（一个原因），返回登记数和跳过数。
  * 进锁前校验完全部外部输入（校验失败不进锁、不读不写、一行都不写），
- * 再在一把 exclusive("payout") 里读一次批次（getPayoutBatch；批次不存在
+ * 再在一把 exclusive("payout") 里读一次批次（getPayoutBatchMasked；只带
+ * 掩码，不读完整账号，ADR 0015；批次不存在
  * 抛 PayoutLineNotFoundError，不用 listPayoutLines 逐行全表读）——已登记
  * 过的行（状态不是 pending）跳过、不报错，其余行按行号顺序逐行交给
  * recordPayoutLineResult，每行是它自己的事务：读批次之后、写之前这一行
@@ -479,7 +480,7 @@ export async function recordPayoutBatchResult(
 
   return repo.exclusive("payout", async () => {
     const at = deps.now();
-    const batch = await repo.getPayoutBatch(payoutId);
+    const batch = await repo.getPayoutBatchMasked(payoutId);
     if (batch === undefined) {
       // 批次不存在与「行不存在」同一个错误类型（验收标准）：路由都映射 404。
       throw new PayoutLineNotFoundError(payoutId);

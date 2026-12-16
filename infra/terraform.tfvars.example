@@ -27,3 +27,16 @@ sms_origination_identity = ""
 db_multi_az              = false
 db_backup_retention_days = 14
 photo_bucket_versioning  = false
+
+# 允许读应用 secret 的人工运维身份（#1429，secret_admin_principal_arns）。
+# apply 前必须填：resource policy 把名单外的 GetSecretValue 全部 Deny，
+# 空名单会把人锁在外面。填执行 terraform apply、在控制台填 secret 值、
+# 本机跑轮换 CLI 的身份；ARN 里不带真实账号 id。填 IAM role / user 的
+# ARN，不要填 sts 的 assumed-role 会话 ARN；IAM Identity Center 的角色
+# 要带完整路径（role/aws-reserved/sso.amazonaws.com/ 开头，可能还有一段
+# <region>/），以 IAM 控制台显示的为准，角色名后缀可以用 * 通配。
+secret_admin_principal_arns = ["arn:aws:iam::<ACCOUNT_ID>:role/ops"]
+
+# 运维告警（#1739，[ops-alert]）的订阅邮箱。apply 后要点 AWS 发来的
+# 确认邮件订阅才生效（见 docs/runbook.md「运维告警（ops-alert）」）。
+alert_email = "ops@example.com"
