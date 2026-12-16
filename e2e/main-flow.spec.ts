@@ -481,6 +481,50 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // #1717：公开法务页 /privacy、/terms 未登录可访问，正文来自 app/legal，
+  // draft 时顶部有「待律师定稿」标记。排在 Requester 登录之前（此刻没有会话）；
+  // 用页顶的语言切换（下拉 + Switch）切中文，断言完切回英文。
+  test("法务页：未登录打开 /privacy 与 /terms，200、待定稿标记，语言切换生效（#1717）", async () => {
+    const page = requesterPage!;
+    const privacy = await page.goto("/privacy");
+    expect(privacy?.status()).toBe(200);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "Privacy Policy",
+    );
+    await expect(page.getByRole("alert")).toHaveCount(1);
+    await expect(page.getByRole("alert")).toContainText(
+      "Awaiting final legal review",
+    );
+    const sections = page.getByRole("heading", { level: 2 });
+    for (const heading of ["Mobile number", "Location", "Photos", "Bank account"]) {
+      await expect(sections.filter({ hasText: heading })).toHaveCount(1);
+    }
+
+    await page.getByLabel("Language").selectOption("zh-CN");
+    await page.getByRole("button", { name: "Switch" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "隐私政策",
+    );
+    await expect(page).toHaveURL(/\/privacy$/);
+    await expect(page.getByRole("alert")).toContainText("待律师定稿");
+    for (const heading of ["手机号", "定位", "照片", "银行账号"]) {
+      await expect(sections.filter({ hasText: heading })).toHaveCount(1);
+    }
+
+    await switchLang(page, "en", "/terms");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "Terms of Service",
+    );
+    const terms = await page.goto("/terms");
+    expect(terms?.status()).toBe(200);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "Terms of Service",
+    );
+    await expect(page.getByRole("alert")).toContainText(
+      "Awaiting final legal review",
+    );
+  });
+
   // 账号页（#1030）：未登录没有入口、直接访问跳登录页。排在 Requester
   // 登录之前——此刻 requesterPage 还没有会话 cookie。
   test("账号页：未登录没有 Account 入口，直接访问跳登录页（#1030）", async () => {

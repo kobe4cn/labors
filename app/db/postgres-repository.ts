@@ -2369,6 +2369,7 @@ export class PostgresRepository implements Repository {
     role: UserRole;
     lang?: Lang;
     operatorPermission?: OperatorPermission;
+    displayName?: string;
   }): Promise<User> {
     // 写库前先校验：非 operator 带权限直接抛业务错误，不留半行（ADR 0006）。
     assertOperatorPermissionAllowed(input.role, input.operatorPermission);
@@ -2381,6 +2382,9 @@ export class PostgresRepository implements Repository {
           role: input.role,
           lang: input.lang ?? null,
           operatorPermission: input.operatorPermission ?? null,
+          // 建 Operator 的内部命令（#1709）靠这一条 INSERT 把 display_name
+          // 和 role / operatorPermission 一起写完；不传保持 NULL。
+          displayName: input.displayName ?? null,
           createdAt: new Date(),
         })
         .returning();

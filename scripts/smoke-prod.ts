@@ -37,10 +37,10 @@
 // （收款可用），requester 会话 POST 发布页带不存在的 categoryId 得到
 // 400（不是 503 / 500）、错误落在 categoryId 字段、库里不新增 Job。
 //
-// 不需要数据库也能跑：没有 DATABASE_URL 时 /login 的 POST 得到 500（来自
-// 「未设置 DATABASE_URL」，短信配置用假 AWS_SMS_* 配齐、启动时的校验已
-// 通过），跳过地址泄露、%00 id 两个带库的检查，仍断言 500 错误页与畸形
-// 请求体 400。
+// 不需要数据库也能跑：宿主机没有 DATABASE_URL 时，起的服务进程拿到占位
+// 连接串（见 PLACEHOLDER_DATABASE_URL，#1711 起 Web 核心配置缺了启动即拒，
+// 不能给空串），/login 的 POST 得到 500（占位串连不上库），跳过地址泄露、
+// %00 id 两个带库的检查，仍断言 500 错误页与畸形请求体 400。
 // AWS_SMS_* 缺配置的服务（第 5 步）不依赖数据库：启动时就校验短信配置，
 // 缺配置直接拒绝启动。
 //
@@ -106,6 +106,19 @@ const EVIL_ORIGIN = "https://evil.example";
 const HOST_HEADER = "app.example";
 /** 写死的测试密钥：不能等于 secret.server.ts 的开发回退值（生产会拒绝）。 */
 const SMOKE_SESSION_SECRET = "smoke-prod-test-session-secret";
+/**
+ * 占位连接串（#1711，写法同 scripts/check-drift.ts 的 PLACEHOLDER_DATABASE_URL）：
+ * 宿主机没配 DATABASE_URL 时给子进程这个格式合法但连不上的值——Web 核心配置
+ * 的启动判定（#1711）放行、/login 的 POST 才连库失败。不能给空串：空串会让
+ * 所有 startExpectingExit 用例的报错清单多出「未设置 DATABASE_URL」一条。
+ */
+const PLACEHOLDER_DATABASE_URL =
+  "postgres://placeholder@localhost:5432/placeholder";
+/**
+ * 实际传给子进程的连接串：宿主机配了（含 CI 的真实库）就用它，没配或是空串
+ * 就用占位串。口径同 [3/10] 的 hasDatabase（Boolean），日志泄露检查也查它。
+ */
+const SMOKE_DATABASE_URL = process.env.DATABASE_URL || PLACEHOLDER_DATABASE_URL;
 /** [6/10] 给生产服务设的支付替身开关的值：带标记，断言日志不回显它。 */
 const SMOKE_FAKE_GATEWAY_MARKER = "smoke-payment-gateway-marker";
 /** [6/10] 给生产服务设的、格式不对的银行账号加密密钥：带标记，断言日志不回显它。 */
@@ -300,7 +313,9 @@ class ProdServer {
           PORT: String(port),
           APP_ORIGIN: appOrigin,
           SESSION_SECRET: SMOKE_SESSION_SECRET,
-          DATABASE_URL: process.env.DATABASE_URL ?? "",
+          // 宿主机没配 DATABASE_URL 时给占位连接串（#1711）：Web 核心配置的
+          // 启动判定要查它，空串会让服务启动即退出。
+          DATABASE_URL: SMOKE_DATABASE_URL,
           AWS_SMS_REGION: "ap-southeast-2",
           AWS_SMS_ACCESS_KEY_ID: "smoke-fake",
           AWS_SMS_SECRET_ACCESS_KEY: "smoke-fake-secret",
@@ -741,6 +756,9 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/account",
       // Stripe webhook（#860）：只有 action 的资源路由，GET 返回 4xx、无 body。
       "/payments/stripe/webhook",
+      // 公开法务页（#1717）：未登录可访问，正文是占位文案，不含业务数据。
+      "/privacy",
+      "/terms",
       "/no-such-page",
     ];
     const routeConfig = await readFile(join(ROOT, "app", "routes.ts"), "utf8");
@@ -1034,7 +1052,8 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
     // 断言放在所有请求之后：hasLogged 查的是启动以来的全部输出。%00 被
     // isPlausibleId 挡下、查库都发生不了，这些回显都不该出现；#327 后 PG
     // 错误日志也只输出 SQLSTATE 等结构化字段。不断言「没有任何错误日志」：
-    // [3/10] 里 /login 在没有 DATABASE_URL 的环境打出 500，也在日志里。
+    // [3/10] 里 /login 在没有 DATABASE_URL 的环境（占位连接串连不上库）打出
+    // 500，也在日志里。
     check(
       "服务端日志不回显 %00 的参数值",
       !server.hasLogged("\x00") &&
@@ -1290,7 +1309,7 @@ async function main(): Promise<void> {
     );
   } else {
     check(
-      "同站 POST /login → 500（未设置 DATABASE_URL；假 AWS_SMS_* 已配齐，启动时的短信配置校验已通过）",
+      "同站 POST /login → 500（占位连接串连不上库；假 AWS_SMS_* 已配齐，启动时的短信配置校验已通过）",
       login.status === 500,
       `期望 500，实际 ${login.status}，响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
     );
@@ -1301,7 +1320,9 @@ async function main(): Promise<void> {
         !login.body.includes("    at "),
       `响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
     );
-    console.log("  （本环境没有 DATABASE_URL：本次 /login 的 500 来自「未设置 DATABASE_URL」）");
+    console.log(
+      "  （本环境没有 DATABASE_URL：Web 进程拿到占位连接串，/login 的 500 来自连不上库）",
+    );
   }
 
   // 兜底路由（#222）：静态资源不被 splat 吞掉、未匹配地址 404 跟随语言、
@@ -1433,19 +1454,57 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log('[4/10] APP_ORIGIN 为空串的服务');
-  const emptyPort = await freePort();
-  const empty = await ProdServer.start('server(APP_ORIGIN="")', emptyPort, "");
-  const logoutNoAppOrigin = await postForm(emptyPort, "/logout", { Origin: APP_ORIGIN });
+  // Web 核心配置缺了启动即退出（#1711）：APP_ORIGIN、SESSION_SECRET 缺了
+  // 不再是「先启动、第一个请求才 500」，而是 react-router-serve 加载 build
+  // 时统一判定就抛错、进程以退出码 1 退出。
+  console.log(
+    "[4/10] APP_ORIGIN 为空串的服务（#1711：Web 核心配置缺了启动即退出）",
+  );
+  const emptyOrigin = await ProdServer.startExpectingExit(
+    'server(APP_ORIGIN="")',
+    await freePort(),
+    "",
+  );
   check(
-    'APP_ORIGIN="" 时同站 POST /logout → 5xx',
-    logoutNoAppOrigin.status >= 500,
-    `期望 500（readAppOrigin 在请求时抛「未设置 APP_ORIGIN」），实际 ${logoutNoAppOrigin.status}`,
+    'APP_ORIGIN="" 时 Web 服务启动即退出（退出码非 0，#1711）',
+    emptyOrigin.exitCode !== null && emptyOrigin.exitCode !== 0,
+    `期望非 0 退出码，实际 ${emptyOrigin.exitCode}`,
   );
   check(
     "该服务的日志里出现「未设置 APP_ORIGIN」",
-    empty.hasLogged("未设置 APP_ORIGIN"),
-    empty.log(),
+    emptyOrigin.hasLogged("未设置 APP_ORIGIN"),
+    emptyOrigin.log(),
+  );
+  check(
+    "日志不含任何已配变量的值（SESSION_SECRET、DATABASE_URL）",
+    !emptyOrigin.hasLogged(SMOKE_SESSION_SECRET) &&
+      !emptyOrigin.hasLogged(SMOKE_DATABASE_URL),
+    emptyOrigin.log(),
+  );
+
+  console.log("[4/10] SESSION_SECRET 为空串的服务（#1711）");
+  const emptySecret = await ProdServer.startExpectingExit(
+    'server(SESSION_SECRET="")',
+    await freePort(),
+    APP_ORIGIN,
+    // 其余配置用 spawnServer 里的值，只把密钥显式改回空串（不能删掉：变量为
+    // undefined 时各模块会去读宿主机 .env）。
+    { SESSION_SECRET: "" },
+  );
+  check(
+    'SESSION_SECRET="" 时 Web 服务启动即退出（退出码非 0，#1711）',
+    emptySecret.exitCode !== null && emptySecret.exitCode !== 0,
+    `期望非 0 退出码，实际 ${emptySecret.exitCode}`,
+  );
+  check(
+    "该服务的日志里出现「未设置 SESSION_SECRET」",
+    emptySecret.hasLogged("未设置 SESSION_SECRET"),
+    emptySecret.log(),
+  );
+  check(
+    "日志不含已配的 APP_ORIGIN",
+    !emptySecret.hasLogged(APP_ORIGIN),
+    emptySecret.log(),
   );
 
   console.log('[5/10] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');

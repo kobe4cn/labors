@@ -7,11 +7,13 @@
 import { existsSync } from "node:fs";
 import { createHmac } from "node:crypto";
 
+import { DEV_SESSION_SECRET } from "./dev-session-secret";
 import { isProduction } from "../env.server";
 
-// 开发 / 测试没有 SESSION_SECRET 时的回退密钥。只影响本地会话的有效性，
-// 不碰存储；生产缺密钥会直接抛错（readSessionSecret）。
-export const DEV_SESSION_SECRET = "labors-dev-session-secret";
+// 开发 / 测试没有 SESSION_SECRET 时的回退密钥挪在 dev-session-secret.ts
+//（#1711）：启动判定（external-services.ts）也要比对它，而那边不能 import
+// 带 node 专有依赖的本模块。这里 re-export，原有 import 不动。
+export { DEV_SESSION_SECRET };
 
 export function readSessionSecret(): string {
   // Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读

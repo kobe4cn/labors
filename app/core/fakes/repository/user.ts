@@ -28,6 +28,7 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
     role: User["role"];
     lang?: Lang;
     operatorPermission?: User["operatorPermission"];
+    displayName?: string;
   }): Promise<User> {
     // 与 PostgreSQL 适配器同一份校验（ports.ts）：非 operator 带权限
     // 直接抛业务错误，不写入任何行（ADR 0006）。
@@ -50,6 +51,9 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
       ...(input.operatorPermission === undefined
         ? {}
         : { operatorPermission: input.operatorPermission }),
+      ...(input.displayName === undefined
+        ? {}
+        : { displayName: input.displayName }),
       sessionVersion: 0,
       createdAt: new Date(),
     };
