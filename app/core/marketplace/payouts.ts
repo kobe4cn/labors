@@ -173,8 +173,10 @@ export async function executePayout(
   }
 
   // 有没有银行账户只看这一次查出的列表，不对每个 Worker 单独查。
+  // 建批要完整账号，走唯一解密入口（ADR 0015）；解密失败抛的是不带
+  // 账号的固定文案，原样往上抛，这时还没有写任何东西。
   const [accounts, existingLines] = await Promise.all([
-    repo.listWorkerBankAccounts(),
+    repo.listWorkerBankAccountsForPayout(),
     repo.listPayoutLines(),
   ]);
   const { lines: planLines } = splitPayoutPlan(plan, accounts);
@@ -224,6 +226,8 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
     async previewPayout() {
       // 与 executePayout 共用 planPayout 和 splitPayoutPlan：预览里能入批
       // 的 Worker、金额就是随后建批的（锁内重算，见接口注释）。
+      // 银行账户读普通列表、不走解密入口：预览只需知道有没有账户，不读
+      // 账号、不依赖密钥，按最小权限不解密（ADR 0015）。
       const [ledgerEntries, accounts] = await Promise.all([
         repo.listLedgerEntries(),
         repo.listWorkerBankAccounts(),

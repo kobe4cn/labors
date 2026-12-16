@@ -12,7 +12,7 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type {
   NewPayoutBatchLine,
   PayoutBatchLine,
-  WorkerBankAccount,
+  WorkerBankAccountForPayout,
 } from "./ports";
 import type { PayoutPlan, PayoutPlanLine } from "./payout-summary";
 
@@ -29,10 +29,11 @@ export interface PayoutPlanSplit {
 /**
  * 打款计划按银行账户拆开（ADR 0015）。previewPayout 与 executePayout
  * 共用这一个函数，预览里能入批的 Worker 就是随后建批的 Worker。
+ * 只看有没有账户（userId），不读账号：预览传普通读取的结果，不解密。
  */
 export function splitPayoutPlan(
   plan: PayoutPlan,
-  accounts: readonly WorkerBankAccount[],
+  accounts: readonly { userId: string }[],
 ): PayoutPlanSplit {
   const withAccount = new Set(accounts.map((account) => account.userId));
   const lines: PayoutPlanLine[] = [];
@@ -74,13 +75,16 @@ export function coveredPayableEntryIds(
  * （计划行），不从条目求和：payableEntryIds 只是「这一行覆盖了哪些
  * PAYABLE 入账条目」——该 Worker 所有 `to === "PAYABLE:<w>"` 的条目，
  * 去掉已在 pending / paid 行里的（账本顺序）。户名与账号取自银行
- * 账户，是建批那一刻的快照，不随后续改绑变化（#24）。
+ * 账户，是建批那一刻的快照，不随后续改绑变化（#24）。账号是解密后的
+ * 完整账号：accounts 只能来自 listWorkerBankAccountsForPayout（ADR 0015，
+ * 唯一解密入口）；普通读取（get / list）的结果是给页面用的，不要传进来。
  */
 export function draftPayoutBatch(input: {
   at: Date;
   /** splitPayoutPlan(...).lines。 */
   planLines: readonly PayoutPlanLine[];
-  accounts: readonly WorkerBankAccount[];
+  /** listWorkerBankAccountsForPayout() 的结果（完整账号）。 */
+  accounts: readonly WorkerBankAccountForPayout[];
   ledgerEntries: readonly LedgerEntry[];
   /** 已有的全部批次行（Repository.listPayoutLines()）。 */
   existingLines: readonly PayoutBatchLine[];

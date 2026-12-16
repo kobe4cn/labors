@@ -2,6 +2,7 @@
 // （#466 从 ports.ts 拆出）。
 
 import type { EquipmentId } from "../equipment";
+import type { WorkerTierStats } from "./assignment";
 
 /**
  * Worker Credential 的状态（#494，GLOSSARY「Credential」）：申请提交后
@@ -84,6 +85,18 @@ export interface WorkerBankAccount {
   updatedAt: Date;
 }
 
+/**
+ * 一个 Worker 的 Tier 输入（#1611）：判档位要的统计与 Credential，
+ * 分别同 workerTierStats 与 listWorkerCredentials 的返回。只给
+ * 「全体 Worker 里有没有高 Tier 的人」这类批量判定用（Tier 判定本身
+ * 是纯函数 tierOf，与时间相关的 Credential 有效性由调用方算）。
+ */
+export interface WorkerTierInput {
+  userId: string;
+  stats: WorkerTierStats;
+  credentials: WorkerCredential[];
+}
+
 /** saveWorkerBankAccount 的入参（#1461）：账号必须是规范化后的值，仓库写入时加密。 */
 export interface WorkerBankAccountInput {
   userId: string;
@@ -116,6 +129,17 @@ export interface WorkerProfileRepository {
    * Worker 数，不另做服务端过滤）。顺序不做保证，调用方别依赖。
    */
   listWorkerProfiles(): Promise<WorkerProfile[]>;
+  /**
+   * 全部有 Worker 资料的人的 Tier 输入，一次查完（#1611）：每个有资料的
+   * 人一条，stats 口径同逐人调 workerTierStats（没有 accepted Assignment
+   * 与评分的是零统计），credentials 同 listWorkerCredentials（按插入
+   * 顺序，没有的是空数组）。没有 Worker 资料的人不在返回里，他们的
+   * Assignment、评分、Credential 也不带。顺序不做保证，调用方别依赖。
+   * 查库次数固定、不随 Worker 数增长：发布与加价重开时判「有没有
+   * Priority 候选」用它，不逐人查。返回完整记录（含 photoRef、
+   * licenceNumber），隐私数据不进日志。
+   */
+  listWorkerTierInputs(): Promise<WorkerTierInput[]>;
   /**
    * Worker 收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
    * 没存过时返回 undefined。完整账号只给财务路由和导出读，页面上用

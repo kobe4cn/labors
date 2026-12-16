@@ -34,6 +34,7 @@ import { formatDayKey, localDayKey } from "../i18n/datetime";
 import {
   bankEchoValue,
   MAX_BANK_INPUT_ECHO_LENGTH,
+  parseNzBankAccount,
 } from "../worker/bank-account";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
@@ -1427,6 +1428,179 @@ describe("/worker/me：收款银行账户（#1306）", () => {
       .toMatchObject({ accountName: STORED_NAME, accountNumber: "03-0152-0034568-001" });
   });
 
+  // #1606（#1511 拆 3/3）：位数校验通过之后再查银行 / 支行范围
+  //（isRegisteredNzBankBranch，#1604）。范围表本身（各银行的区间内 / 外、
+  // 不存在的银行代码）由 nz-bank-branches.test.ts 守着，这里测的是保存
+  // 入口接上了它：查的是规范化之后的银行 / 支行号，换一种写法绕不过。
+  it("位数正确但支行号不在该银行的区间内：400 accountNumber = unknownBankBranch，回填刚提交的原串，不落库（验收标准 1、2）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 银行 12 的支行区间是 3000-3299、3400-3499、3600-3699。每条的位数
+    // 都对（parseNzBankAccount 通过），只是支行号落在区间外：区间两端外
+    // 各一位，加上连字符、空格、连续三种写法。
+    const outOfRange = [
+      "12-9999-0000001-00",
+      "12-2999-0000001-00",
+      "12-3300-0000001-00",
+      "12-3399-0000001-00",
+      "12-3500-0000001-00",
+      "12-3599-0000001-00",
+      "12-3700-0000001-00",
+      "12 9999 0000001 00",
+      "129999000000100",
+      "1299990000001000",
+    ];
+    for (const accountNumber of outOfRange) {
+      // 前提：位数校验是通过的——挡住它的是范围校验，不是格式校验。
+      expect(parseNzBankAccount(accountNumber), accountNumber).toMatchObject({
+        ok: true,
+      });
+      const result = (await action(
+        meActionArgs(bankForm("Test Worker", accountNumber), { Cookie: cookie }),
+      )) as ActionData;
+
+      expect(result.init?.status, accountNumber).toBe(400);
+      // 整个 data 全等：只有 intent、出错的字段和回填的两个原串（#1613
+      // 的口径）——不带规范化之后的账号，也不多出别的输入。
+      expect(result.data, accountNumber).toEqual({
+        intent: "bank",
+        errors: { accountNumber: "unknownBankBranch" },
+        values: { accountName: "Test Worker", accountNumber },
+      });
+      expect(
+        await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
+        accountNumber,
+      ).toBeUndefined();
+    }
+
+    // 位数不对的账号仍报格式错误（先位数、后范围），不会被当成范围错误。
+    for (const accountNumber of [
+      "12-3456-7654367-0x",
+      "12-9999-000000",
+      "１２-３４５６-７６５４３６７-００",
+    ]) {
+      const badFormat = (await action(
+        meActionArgs(bankForm("Test Worker", accountNumber), { Cookie: cookie }),
+      )) as ActionData;
+      expect(badFormat.init?.status, accountNumber).toBe(400);
+      expect(badFormat.data?.errors, accountNumber).toEqual({
+        accountNumber: "invalidBankAccount",
+      });
+      expect(
+        await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
+        accountNumber,
+      ).toBeUndefined();
+    }
+
+    // 区间内的支行号照常保存，范围校验没有挡过头：每个区间两端各一个。
+    // 顺带证明上面的「没存过」查的是真仓库：存进来就查得到。
+    for (const [accountNumber, stored] of [
+      ["12-3000-0000001-00", "12-3000-0000001-000"],
+      ["12-3299-0000001-00", "12-3299-0000001-000"],
+      ["12-3400-0000001-00", "12-3400-0000001-000"],
+      ["12-3499-0000001-00", "12-3499-0000001-000"],
+      ["12-3600-0000001-00", "12-3600-0000001-000"],
+      ["12-3699-0000001-00", "12-3699-0000001-000"],
+    ] as const) {
+      const saved = (await action(
+        meActionArgs(bankForm("Test Worker", accountNumber), { Cookie: cookie }),
+      )) as ActionData;
+      expect(saved.data, accountNumber).toEqual({ intent: "bank", saved: true });
+      expect(
+        (await workerRouteState.repo!.getWorkerBankAccount("worker-1"))
+          ?.accountNumber,
+        accountNumber,
+      ).toBe(stored);
+    }
+  });
+
+  it("银行代码不在范围表里：400 accountNumber = unknownBankBranch，已有账户仍是旧值，返回值里没有旧账号（验收标准 1、2）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 先存好一个账户。STORED_HIDDEN 是它被掩码盖住的两段（支行号、账号
+    // 前 5 位），下面的输入都不含。
+    const STORED_NAME = "Saved Name";
+    const STORED_HIDDEN = ["0152", "00345"];
+    await action(
+      meActionArgs(bankForm(STORED_NAME, "03-0152-0034568-01"), {
+        Cookie: cookie,
+      }),
+    );
+
+    // 表里没有的银行代码（00、07、32、99）：支行号落在本表别的银行的
+    // 区间里也不行（范围按银行代码分开查）。
+    const unknownBanks = [
+      "99-0001-0000001-00",
+      "99-3456-0000001-00",
+      "00-0000-0000000-000",
+      "07-0001-0000001-00",
+      "32-0001-0000001-00",
+    ];
+    for (const accountNumber of unknownBanks) {
+      expect(parseNzBankAccount(accountNumber), accountNumber).toMatchObject({
+        ok: true,
+      });
+      const result = (await action(
+        meActionArgs(bankForm("Test Worker", accountNumber), { Cookie: cookie }),
+      )) as ActionData;
+
+      expect(result.init?.status, accountNumber).toBe(400);
+      expect(result.data, accountNumber).toEqual({
+        intent: "bank",
+        errors: { accountNumber: "unknownBankBranch" },
+        values: { accountName: "Test Worker", accountNumber },
+      });
+      // 库里始终是旧值。
+      expect(
+        await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
+        accountNumber,
+      ).toMatchObject({
+        accountName: STORED_NAME,
+        accountNumber: "03-0152-0034568-001",
+      });
+      // 旧账号不出现在返回值的任何层级：回填的只是 Worker 这次自己
+      // 提交的东西。
+      const serialized = JSON.stringify(result.data);
+      for (const hidden of STORED_HIDDEN) {
+        expect(
+          serialized,
+          `${accountNumber}：不含已存账号的 ${hidden}`,
+        ).not.toContain(hidden);
+      }
+    }
+  });
+
+  it("户名不合法、账号的支行又不在范围：两个错误同时在，账号字段报的是 unknownBankBranch，不落库", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const accountName of ["", "Bad\tName"]) {
+      const result = (await action(
+        meActionArgs(bankForm(accountName, "12-9999-0000001-00"), {
+          Cookie: cookie,
+        }),
+      )) as ActionData;
+
+      expect(result.init?.status, JSON.stringify(accountName)).toBe(400);
+      expect(result.data, JSON.stringify(accountName)).toEqual({
+        intent: "bank",
+        errors: {
+          accountName: "invalidAccountName",
+          accountNumber: "unknownBankBranch",
+        },
+        values: { accountName, accountNumber: "12-9999-0000001-00" },
+      });
+    }
+    expect(
+      await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
+    ).toBeUndefined();
+  });
+
   it("恶意输入（#1613）：非字符串与空 / 超长串不让 action 抛错，400，回显值是字符串且不超过截断长度，不写库", async () => {
     const { action, commitLogin } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -1779,6 +1953,149 @@ describe("/worker/me：收款银行账户（#1306）", () => {
       "Enter the account name (1–50 characters).",
       "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
     ]);
+  });
+
+  it("渲染支行不在范围的 400 回显：账号字段下显示「这个银行 / 支行号不存在」（en、zh-CN 各按元素断言），文案不带账号，页面没有该账号的掩码，完整账号不进 console（验收标准 1、2）", async () => {
+    const { loader, action, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const ACCOUNT = "12-9999-0000001-00";
+    const EN_ERROR = "This bank / branch number doesn't exist. Please check it.";
+    const ZH_ERROR = "这个银行 / 支行号不存在，请核对。";
+    /** 「已保存的账户」里的账号掩码（带打点的只读值）；没有已存账户时为空。 */
+    const maskValues = (html: string): string[] =>
+      (html.match(/<dd[^>]*>[^<]*•[^<]*<\/dd>/g) ?? []).map((block) =>
+        block.replace(/<[^>]*>/g, ""),
+      );
+    /** 输入框经 aria-describedby 挂着的错误提示的文字；没挂错误时为 null。 */
+    const describedError = (
+      html: string,
+      name: "accountName" | "accountNumber",
+    ): string | null => {
+      const id = singleInput(html, name).match(
+        /aria-describedby="([^"]*)"/,
+      )?.[1];
+      if (id === undefined) {
+        return null;
+      }
+      const own = (
+        html.match(/<p [^>]*aria-live="polite"[^>]*>[^<]*<\/p>/g) ?? []
+      ).filter((block) => block.includes(`id="${id}"`));
+      expect(own, `${name} 的错误提示节点`).toHaveLength(1);
+      // SSR 把文案里的撇号转义成 &#x27;，比对前还原。
+      return own[0]!.replace(/<[^>]*>/g, "").replaceAll("&#x27;", "'");
+    };
+
+    // 完整账号不进日志：console 各方法换成空实现，最后查每一次调用的每个
+    // 参数（写法同 addressfinder.server.test.ts）。
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map(
+      (method) => ({
+        method,
+        spy: vi.spyOn(console, method).mockImplementation(() => {}),
+      }),
+    );
+    /** console 参数的文本形式：能 JSON 化就 JSON 化；不行（循环引用、BigInt、函数）退回 String。 */
+    const asText = (value: unknown): string => {
+      try {
+        return JSON.stringify(value) ?? String(value);
+      } catch {
+        return String(value);
+      }
+    };
+    try {
+      // 自检：spy 是活的——经同一个 console 对象打的日志确实被记下，下面
+      // 的「没有调用带账号」才不是空过。自检的调用清掉，不混进后面的断言。
+      const PROBE = "#1606 console spy 自检";
+      for (const { method, spy } of spies) {
+        console[method](PROBE);
+        expect(spy.mock.calls, method).toEqual([[PROBE]]);
+        spy.mockClear();
+      }
+
+      // 还没有账户时提交：400，库里仍然没有。
+      const bad = (await action(
+        meActionArgs(bankForm("Test Worker", ACCOUNT), { Cookie: cookie }),
+      )) as ActionData;
+      expect(bad.init?.status).toBe(400);
+      expect(bad.data?.errors).toEqual({ accountNumber: "unknownBankBranch" });
+      expect(
+        await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
+      ).toBeUndefined();
+      const empty = await loader(meLoaderArgs({ Cookie: cookie }));
+      const enHtml = renderMe(Page, empty, bad.data);
+      const zhHtml = renderMe(Page, { ...empty, lang: "zh-CN" }, bad.data);
+
+      // en：错误只挂在账号字段上；账号框回填刚提交的原串（#1613），文案
+      // 逐字等于字典那一条，不带账号的任何一段数字。
+      const enNumber = singleInput(enHtml, "accountNumber");
+      expect(enNumber).toContain('aria-invalid="true"');
+      expect(enNumber).toContain(`value="${ACCOUNT}"`);
+      const enError = describedError(enHtml, "accountNumber");
+      expect(enError).toBe(EN_ERROR);
+      expect(enError).not.toMatch(/\d{4,}/);
+      expect(singleInput(enHtml, "accountName")).not.toContain("aria-invalid");
+      expect(describedError(enHtml, "accountName")).toBeNull();
+      // 没保存：卡片仍是「未填写」，页面上没有任何账号掩码。
+      expect(
+        enHtml.match(/<p[^>]*>No bank account yet\.<\/p>/g),
+      ).toHaveLength(1);
+      expect(maskValues(enHtml)).toEqual([]);
+
+      // zh-CN：同一条错误，文案是字典里的中文。
+      const zhNumber = singleInput(zhHtml, "accountNumber");
+      expect(zhNumber).toContain('aria-invalid="true"');
+      expect(zhNumber).toContain(`value="${ACCOUNT}"`);
+      const zhError = describedError(zhHtml, "accountNumber");
+      expect(zhError).toBe(ZH_ERROR);
+      expect(zhError).not.toMatch(/\d{4,}/);
+      expect(singleInput(zhHtml, "accountName")).not.toContain("aria-invalid");
+      expect(
+        zhHtml.match(/<p[^>]*>尚未填写银行账户。<\/p>/g),
+      ).toHaveLength(1);
+      expect(maskValues(zhHtml)).toEqual([]);
+
+      // 已有账户时再提交：不覆盖，上方仍是已存账户的掩码，新账号的掩码
+      // 不出现；错误照样挂在账号字段上。掩码节点在这里确实渲染得出来，
+      // 上面两处「没有掩码」不是空过。
+      await action(
+        meActionArgs(bankForm("Saved Name", "12-3456-7654367-00"), {
+          Cookie: cookie,
+        }),
+      );
+      const badAgain = (await action(
+        meActionArgs(bankForm("New Name", ACCOUNT), { Cookie: cookie }),
+      )) as ActionData;
+      expect(badAgain.init?.status).toBe(400);
+      const stored = await loader(meLoaderArgs({ Cookie: cookie }));
+      expect(stored).toMatchObject({
+        bankAccount: {
+          accountName: "Saved Name",
+          masked: "12-••••-•••••67-00",
+        },
+      });
+      const storedHtml = renderMe(Page, stored, badAgain.data);
+      expect(singleInput(storedHtml, "accountNumber")).toContain(
+        `value="${ACCOUNT}"`,
+      );
+      expect(describedError(storedHtml, "accountNumber")).toBe(EN_ERROR);
+      expect(maskValues(storedHtml)).toEqual(["12-••••-•••••67-00"]);
+      expect(storedHtml).not.toContain("12-••••-•••••01-00");
+
+      // action、loader、渲染全程，console 各方法的调用参数里都没有账号：
+      // 原串和它的支行号、账号段（连续写法、规范形里也是这两段）。
+      const logged = spies.flatMap(({ spy }) =>
+        spy.mock.calls.map((call) => call.map(asText).join(" ")),
+      );
+      for (const text of logged) {
+        expect(text).not.toContain("9999");
+        expect(text).not.toContain("0000001");
+      }
+    } finally {
+      for (const { spy } of spies) {
+        spy.mockRestore();
+      }
+    }
   });
 
   it("渲染 saved 回显：出现保存成功提示，账号输入框为空", async () => {

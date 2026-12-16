@@ -2,7 +2,8 @@
 // .server 依赖，「我的」页表单的 action 与测试直接调。新西兰银行账号
 // 形如 BB-bbbb-AAAAAAA-SSS（银行代码 2 位、支行 4 位、账号 7 位、后缀
 // 3 位；旧写法后缀 2 位）。只校验位数，不做 modulus-11 校验位算法
-//（#24 的 decided 决定 2）。
+//（#24 的 decided 决定 2）；银行 / 支行范围校验在 nz-bank-branches.ts，
+// 只在「我的」页保存入口调用，不进 parse / mask / encrypt（#1511）。
 //
 // 完整账号是隐私数据（PROJECT.md 红线）：失败结果只带 ok: false，不带
 // 原始输入，调用方不要把 parseNzBankAccount 之前的原串写进日志或错误

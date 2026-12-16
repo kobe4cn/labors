@@ -41,41 +41,50 @@ export async function hasFavoriteCandidates(
  * 有没有 Priority 候选（#15 的口径）：这张 Job 对其可见、未被该
  * owner 标 block、Tier 为 senior / certified 的 Worker。Job 的
  * Requester 自己不算（照 pushNewJob 的口径，哪怕资料匹配）。可见性
- * 与 block 是纯内存筛，先过筛再算 Tier——Tier 每人要读统计与
- * Credential 两次库（规则整个判定只读一次）。
+ * 与 block 是纯内存筛。Tier 输入（统计与 Credential）用
+ * listWorkerTierInputs 一次取全部（#1611）：查库次数固定、不随 Worker
+ * 数增长，不逐人读 workerTierStats / listWorkerCredentials。Credential
+ * 有效性跟 now 有关，在这里判（isCredentialValid），不下推成 SQL。
  */
 export async function hasPriorityCandidates(
   repo: Pick<
     Repository,
     | "listWorkerProfiles"
+    | "listWorkerTierInputs"
     | "listRequesterMarks"
     | "listTierRules"
-    | "workerTierStats"
-    | "listWorkerCredentials"
   >,
   job: Job,
   now: Date,
 ): Promise<boolean> {
-  const [profiles, marks, rules] = await Promise.all([
+  const [profiles, tierInputs, marks, rules] = await Promise.all([
     repo.listWorkerProfiles(),
+    repo.listWorkerTierInputs(),
     repo.listRequesterMarks(job.requesterId),
     repo.listTierRules(),
   ]);
   const blocked = new Set(
     marks.filter((mark) => mark.kind === "block").map((mark) => mark.workerId),
   );
+  const tierInputByUser = new Map(
+    tierInputs.map((input) => [input.userId, input]),
+  );
   for (const profile of profiles) {
     if (profile.userId === job.requesterId) continue;
     if (!isJobVisibleToWorker(profile, job)) continue;
     if (blocked.has(profile.userId)) continue;
-    const [stats, credentials] = await Promise.all([
-      repo.workerTierStats(profile.userId),
-      repo.listWorkerCredentials(profile.userId),
-    ]);
-    const hasCredential = credentials.some((credential) =>
+    // 资料与 Tier 输入是两条查询、不是同一份数据快照：两次读取之间才
+    // 存下资料的人只在 profiles 里，按零统计、没有 Credential 判（逐人
+    // 读对他的返回）。
+    const input = tierInputByUser.get(profile.userId) ?? {
+      userId: profile.userId,
+      stats: { completedJobs: 0, averageRating: null, ratingCount: 0 },
+      credentials: [],
+    };
+    const hasCredential = input.credentials.some((credential) =>
       isCredentialValid(credential, now),
     );
-    const { tier } = tierOf(stats, rules, hasCredential);
+    const { tier } = tierOf(input.stats, rules, hasCredential);
     if (tier === "senior" || tier === "certified") return true;
   }
   return false;
@@ -95,9 +104,8 @@ export async function openPhaseForNewJob(
     | "listRequesterMarks"
     | "getWorkerProfile"
     | "listWorkerProfiles"
+    | "listWorkerTierInputs"
     | "listTierRules"
-    | "workerTierStats"
-    | "listWorkerCredentials"
   >,
   job: Job,
   now: Date,
@@ -131,10 +139,9 @@ export async function openPhaseForReprice(
     Repository,
     | "getOpenPhaseConfig"
     | "listWorkerProfiles"
+    | "listWorkerTierInputs"
     | "listRequesterMarks"
     | "listTierRules"
-    | "workerTierStats"
-    | "listWorkerCredentials"
   >,
   job: Job,
   now: Date,
