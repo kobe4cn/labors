@@ -262,6 +262,8 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
     expect(stored[0]).toMatchObject({
       accountNumberMasked: "12-••••-•••••23-00",
     });
+    const batch = await state.repo!.getPayoutBatch(stored[0]!.payoutId);
+    expect(batch?.lines[0]?.accountNumber).toBe("12-3456-7890123-000");
 
     const data = await operatorReconciliation.loader(
       loaderArgs({ Cookie: cookie }),

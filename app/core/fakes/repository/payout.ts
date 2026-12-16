@@ -17,10 +17,11 @@ import { encryptBankAccountNumber } from "../../../worker/bank-account-crypto.se
 import { InMemoryAssignmentStore } from "./assignment";
 
 /**
- * 存储里的批次行（#1719）：批次行的字段旁带上加密列——完整账号的密文
- *（以该行 worker_id 作 AAD）和掩码，对应 payout_lines 的同名列。读取
- *（copyLine、Worker 读法）按批次行的字段显式构造，密文只留在存储里；
- * 读取路径改成解密在后续票。
+ * 存储里的批次行（#1719、#1722）：完整账号（明文快照）与它的密文
+ *（以该行 worker_id 作 AAD），对应 payout_lines 的同名列；掩码是
+ * PayoutBatchLine 自己的字段。读取按字段显式构造：copyLine 与 Worker
+ * 读法只带掩码，copyExportLine（getPayoutBatch）再加完整账号，密文只留
+ * 在存储里；读取路径改成解密在后续票。
  */
 type StoredPayoutLine = PayoutBatchLineForExport & {
   accountNumberCiphertext: string;

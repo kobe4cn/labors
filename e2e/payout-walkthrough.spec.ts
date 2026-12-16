@@ -236,7 +236,7 @@ function recordPost(page: Page, path: string) {
   );
 }
 
-/** 库里这一批的批次行（listPayoutLines 按批次序号、行号返回）。 */
+/** 库里这一批的批次行（getPayoutBatch 按行号返回，带完整账号）。 */
 // 完整账号只从 getPayoutBatch 读（#1722，ADR 0015）：listPayoutLines
 // 只剩掩码，这里要核对 CSV 与明细的账号，走 export 读法。
 async function batchLinesOf(
