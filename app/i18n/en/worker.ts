@@ -370,12 +370,14 @@ export default {
   //（未续期的）过期时出现。
   "worker.me.credentialsLink": "My credentials",
   "worker.me.credentialsAttention": "Needs attention",
-  // 收入页（#686 拆 1/3）：汇总四个数与本人的 Payout 记录。Recovery
-  // 措辞参照 worker.assignments.recovery.*。
+  // 收入页（#686 拆 1/3）：汇总五个数与本人的 Payout 记录。Recovery
+  // 措辞参照 worker.assignments.recovery.*；转账中与行状态的说法照运营
+  // 侧 operator.payouts.lineStatus.*（#1705），卡片名不与已有卡重名。
   "worker.earnings.metaTitle": "Earnings · Labors",
   "worker.earnings.title": "Earnings",
   "worker.earnings.locked": "Locked in assignments",
   "worker.earnings.payable": "Ready for payout",
+  "worker.earnings.inTransfer": "In transfer",
   "worker.earnings.recoveryOutstanding": "Outstanding Recovery",
   "worker.earnings.paidTotal": "Total paid out",
   "worker.earnings.recovery.title": "Outstanding Recovery balance",
@@ -384,6 +386,9 @@ export default {
   "worker.earnings.payouts.column.date": "Date",
   "worker.earnings.payouts.column.amount": "Amount paid",
   "worker.earnings.payouts.column.recovered": "Recovered",
+  "worker.earnings.payouts.column.status": "Status",
+  "worker.earnings.payouts.status.pending": "Pending transfer",
+  "worker.earnings.payouts.status.paid": "Transferred",
   "worker.earnings.payouts.empty": "No payouts yet.",
   "worker.earnings.payouts.emptyDescription":
     "Each payout will appear here with its date and amount paid.",

@@ -147,6 +147,11 @@ export default [
   // 门禁在页面自己的 loader（requireUser），所以登记在角色布局之外、
   // 兜底路由之前（先例是上面的 chat 路由）。
   route("account", "routes/account.tsx"),
+  // 公开法务页（#1717）：/privacy、/terms 未登录可访问（不写门禁即为公
+  // 开），正文在 app/legal/；登记在兜底路由之前。页脚与登录页入口由
+  // #1718 接上（在那之前在 wiring-check 的 PAGE_EXEMPTIONS 里豁免）。
+  route("privacy", "routes/privacy.tsx"),
+  route("terms", "routes/terms.tsx"),
   // 未匹配 URL 的兜底（#154）：splat 优先级最低，已登记路由不受影响；让未
   // 匹配 URL 也走 root loader（界面语言生效），loader 抛 404 冒泡到 root
   // ErrorBoundary 出正式错误页（app/routes/not-found.tsx）。

@@ -744,6 +744,7 @@ async function paidTotalOf(workerId: string): Promise<number> {
     await repo.listAssignments(),
     await repo.listLedgerEntries(),
     await repo.listPayouts(),
+    [],
   );
   return earnings.paidTotal;
 }
