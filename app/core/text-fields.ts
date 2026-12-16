@@ -9,6 +9,7 @@ import {
   BIDI_CONTROL,
   BIDI_MARKS,
   INVISIBLE_FORMATTING,
+  INVISIBLE_TAG_CHARS,
   ZERO_WIDTH,
   ZERO_WIDTH_JOINERS,
 } from "./invisible-chars";
@@ -31,7 +32,9 @@ const CONTROL_CHARS_KEEP_TAB_NEWLINE =
  * 的共享常量拼出，与 Organization 名称对齐）：C1 控制字符、双向覆盖 /
  * isolate、零宽字符（不含 U+200C / U+200D，见下）、不可见格式字符
  *（软连字符、不可见算符、谚文填充、U+2028 / U+2029，#310 第 1 项 A）
- * 与 U+FFFD（非法 UTF-8 字节经表单解码后的落点）。判定在 trim 后的值
+ * 与 U+FFFD（非法 UTF-8 字节经表单解码后的落点），#1676 起再加 tag
+ * 字符（INVISIBLE_TAG_CHARS 是代理对片段，用 | 拼在字符类外面）。
+ * 判定在 trim 后的值
  * 上：开头的 U+FEFF 被 JS trim 当空白去掉，不在这里拦；U+2028 /
  * U+2029 同理（#310 决定 3a：只在 trim 之后查）。LRM / RLM / ALM 与
  * 夹在文本中间的 U+200C / U+200D 放行（#227 / #310 第 2 项 C 的例外，
@@ -39,7 +42,7 @@ const CONTROL_CHARS_KEEP_TAB_NEWLINE =
  * 成 U+FFFD，直调时靠它兜住）。
  */
 const INVISIBLE_OR_INVALID = new RegExp(
-  `[\\u0080-\\u009f${BIDI_CONTROL}${ZERO_WIDTH}${INVISIBLE_FORMATTING}\\ufffd]`,
+  `[\\u0080-\\u009f${BIDI_CONTROL}${ZERO_WIDTH}${INVISIBLE_FORMATTING}\\ufffd]|${INVISIBLE_TAG_CHARS}`,
 );
 
 /**
