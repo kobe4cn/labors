@@ -209,9 +209,10 @@ function translateRequiredRule(variable: string, scope: Scope): Rule {
 
 /**
  * Stripe 的 3 个必填变量（#1452，#1302 的 D3、E4）。dev 和生产走同一个
- * Stripe 适配器，缺任何一个都拒绝启动。
+ * Stripe 适配器，缺任何一个都拒绝启动。导出给生产配置清单的覆盖测试
+ *（app/env-production-example.test.ts，#1422）：模板名单从这里取。
  */
-const STRIPE_REQUIRED_ENV_VARS = [
+export const STRIPE_REQUIRED_ENV_VARS = [
   "STRIPE_SECRET_KEY",
   "STRIPE_PUBLISHABLE_KEY",
   "STRIPE_WEBHOOK_SECRET",
