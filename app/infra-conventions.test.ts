@@ -191,6 +191,32 @@ export function findForbiddenIngressForms(tf: string): string[] {
   return findings;
 }
 
+// aws_security_group 资源块（块尾同样按顶格右括号认）。
+const SECURITY_GROUP_BLOCK =
+  /resource\s+"aws_security_group"\s+"([^"]+)"\s*\{([\s\S]*?)\n\}/g;
+const SG_DESCRIPTION = /^[ \t]*description\s*=\s*"([^"]*)"/m;
+// AWS 对 VPC 安全组描述只允许这些 ASCII 字符；terraform validate 查不出，
+// apply 时 CreateSecurityGroup 才失败，而且改描述会替换整个安全组。
+const SG_DESCRIPTION_ALLOWED = /^[a-zA-Z0-9 ._\-:/()#,@[\]+=&;{}!$*]*$/;
+
+/**
+ * 找出 description 含 AWS 不允许字符（中文、全角标点等）的安全组，
+ * 返回「安全组名：描述」列表。
+ */
+export function invalidSecurityGroupDescriptions(tf: string): string[] {
+  const findings: string[] = [];
+  for (const block of tf.matchAll(SECURITY_GROUP_BLOCK)) {
+    const description = SG_DESCRIPTION.exec(block[2])?.[1];
+    if (
+      description !== undefined &&
+      !SG_DESCRIPTION_ALLOWED.test(description)
+    ) {
+      findings.push(`${block[1]}：${description}`);
+    }
+  }
+  return findings;
+}
+
 describe("infra/ 约定：不硬编码密钥、账号 id、真实域名", () => {
   it("infra/ 至少有 5 个 .tf 文件（防空跑）", () => {
     expect(listTfFiles().length).toBeGreaterThanOrEqual(5);
@@ -232,6 +258,10 @@ describe("infra/ 约定：安全组最小放行", () => {
   // 内联 ingress 块和旧式 aws_security_group_rule 都绕开了 ingressSources。
   it("不用内联 ingress 块，也不用 aws_security_group_rule 资源", () => {
     expect(findForbiddenIngressForms(readTfSources())).toEqual([]);
+  });
+
+  it("aws_security_group 的 description 只用 AWS 允许的 ASCII 字符", () => {
+    expect(invalidSecurityGroupDescriptions(readTfSources())).toEqual([]);
   });
 
   // 防空跑：ALB 的入站本来就是公网 CIDR，解析不到这两条说明
@@ -429,6 +459,21 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
       hits.some((hit) => hit.includes(needle)),
       hits.join("；"),
     ).toBe(true);
+  });
+
+  it("抓到 description 含中文与全角标点的安全组", () => {
+    const bad = [
+      'resource "aws_security_group" "rds" {',
+      '  description = "RDS：只收 ECS 任务。"',
+      "}",
+      "",
+      'resource "aws_security_group" "ecs" {',
+      '  description = "ECS tasks: app port from ALB only"',
+      "}",
+    ].join("\n");
+    expect(invalidSecurityGroupDescriptions(bad)).toEqual([
+      "rds：RDS：只收 ECS 任务。",
+    ]);
   });
 
   it("独立入站规则与注释里提到的 ingress 不误报", () => {

@@ -2,10 +2,14 @@
 # RDS 只收 ECS。规则逐条用独立的 aws_vpc_security_group_ingress_rule /
 # _egress_rule 资源，不用内联块，约定测试（app/infra-conventions.test.ts）
 # 才能逐条检查。
+#
+# 安全组 description 只能用 AWS 允许的 ASCII 字符（中文说明写在注释里），
+# 而且改 description 会替换整个安全组，所以首次 apply 前就定下来。
 
+# ALB：对外收 80 / 443。
 resource "aws_security_group" "alb" {
   name        = "${var.project}-${var.environment}-alb"
-  description = "ALB：对外收 80 / 443。"
+  description = "ALB: public 80/443"
   vpc_id      = aws_vpc.main.id
 
   tags = {
@@ -13,9 +17,10 @@ resource "aws_security_group" "alb" {
   }
 }
 
+# ECS 任务：只收 ALB 转发来的应用端口。
 resource "aws_security_group" "ecs" {
   name        = "${var.project}-${var.environment}-ecs"
-  description = "ECS 任务：只收 ALB 转发来的应用端口。"
+  description = "ECS tasks: app port from ALB only"
   vpc_id      = aws_vpc.main.id
 
   tags = {
@@ -23,9 +28,10 @@ resource "aws_security_group" "ecs" {
   }
 }
 
+# RDS：只收 ECS 任务的 PostgreSQL。
 resource "aws_security_group" "rds" {
   name        = "${var.project}-${var.environment}-rds"
-  description = "RDS：只收 ECS 任务的 PostgreSQL。"
+  description = "RDS: PostgreSQL from ECS tasks only"
   vpc_id      = aws_vpc.main.id
 
   tags = {
