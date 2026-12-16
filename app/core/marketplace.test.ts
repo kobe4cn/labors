@@ -6597,6 +6597,38 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
+  it(`Check-in 的 Before Photo 超过 ${MAX_PHOTOS} 张被拒：不上传照片、不推进状态（#1404）`, async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    const tooMany = Array.from({ length: MAX_PHOTOS + 1 }, (_, index) =>
+      withCapture(`before-photo-${index}`),
+    );
+    await expect(
+      marketplace.checkIn("w1", assignment.id, { beforePhotos: tooMany }),
+    ).rejects.toThrow(/before photos/);
+
+    // 超限的张数一张都不上传、状态仍是 grabbed、账本不变
+    expect(photos.puts).toEqual([]);
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("grabbed");
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it(`Check-in 恰好 ${MAX_PHOTOS} 张 Before Photo 能签到成功（#1404）`, async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    const next = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: Array.from({ length: MAX_PHOTOS }, (_, index) =>
+        withCapture(new Uint8Array([index + 1])),
+      ),
+    });
+    expect(next.status).toBe("checkedIn");
+    expect(next.beforePhotoRefs).toHaveLength(MAX_PHOTOS);
+    expect(next.beforePhotoRefs).toEqual(photos.puts.map((put) => put.ref));
+    expect(photos.puts).toHaveLength(MAX_PHOTOS);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
   it("照片拍摄时间越界被拒：抛 capturedOutOfWindow、不上传、不推进状态、不记账（#409）", async () => {
     const { marketplace, photos, assignment, clock } = await grabbedAssignment();
 
@@ -7085,8 +7117,10 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   });
 
   it("Rework 重交同样按最少张数检查：1 张被拒后 evidence 保持旧值（#405）", async () => {
-    const { marketplace, assignment, rejected } = await rejectedAssignment();
+    const { marketplace, photos, assignment, rejected } =
+      await rejectedAssignment();
     expect(rejected.status).toBe("rejected");
+    const putsBefore = photos.puts.length;
 
     const error = await marketplace
       .submitCompletionEvidence("w1", assignment.id, {
@@ -7098,6 +7132,8 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(
       isEvidenceRejectedError(error) ? error.code : undefined,
     ).toBe("tooFewPhotos");
+    // 被拒时不新增任何上传
+    expect(photos.puts).toHaveLength(putsBefore);
 
     // 状态仍是 rejected，evidence 是上一次提交的旧值（2 张）
     const after = await marketplace.getAssignment(assignment.id);

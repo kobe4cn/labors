@@ -22,7 +22,7 @@ import type {
   RatingSide,
 } from "../ports";
 import { checkCapturedAt } from "../photo-capture-time";
-import { validateCompletionPhotos } from "../photo-limits";
+import { validateBeforePhotos, validateCompletionPhotos } from "../photo-limits";
 import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "../rating";
 import {
   abandonmentSeverity,
@@ -587,6 +587,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (clock.now().getTime() < opensAt.getTime()) {
         throw new CheckInTooEarlyError(opensAt);
       }
+      // 张数上限与元素形状（#1404，与完工 #138 同一规则）在下限之前
+      // 核对：先查上限再查下限，与完工先 validateCompletionPhotos 再查
+      // 最少张数的顺序一致。被拒时不留任何写入。
+      validateBeforePhotos(input.beforePhotos);
       // 张数下限（#408：至少 1 张）在定位校验、上传之前：被拒时不能留
       // 任何写入。新数据只写 beforePhotoRefs，不再设旧列 beforePhotoRef
       // （#20 人工决定 3-B：旧列保留不动）。
