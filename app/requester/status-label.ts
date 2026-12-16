@@ -7,12 +7,13 @@
 // 送货类的 Check-in 就是取货（GLOSSARY「Check-in」）：checkedIn 换成
 // common.status.pickedUp（#958 拆 3），与 Worker 详情页（#1060）一致。
 import type { MessageKey } from "../i18n";
-import type { BadgeStatus } from "../ui/status-badge";
+import type { CommonBadgeStatus } from "../ui/status-badge";
 
 // 只列 Requester 视角要换文案的状态；其余回落到 common.status.<status>。
-// 回落的模板字符串由 MessageKey 类型兜住：新增 BadgeStatus 而字典里没有
-// 对应的 common.status.* 时是编译错误。
-const REQUESTER_VIEW_KEYS: Partial<Record<BadgeStatus, MessageKey>> = {
+// 回落的模板字符串由 MessageKey 类型兜住：新增回落集合里的状态而字典里
+// 没有对应的 common.status.* 时是编译错误（资金状态徽章不回落，见
+// CommonBadgeStatus）。
+const REQUESTER_VIEW_KEYS: Partial<Record<CommonBadgeStatus, MessageKey>> = {
   open: "requester.status.open",
   grabbed: "requester.status.grabbed",
   withdrawn: "requester.status.withdrawn",
@@ -22,7 +23,7 @@ const REQUESTER_VIEW_KEYS: Partial<Record<BadgeStatus, MessageKey>> = {
  *  Worker / Operator 路由继续直接取 common.status.*。isDelivery 是
  *  送货类 Job（按 Category 快照判断）：送货类的 checkedIn 用取货文案。 */
 export function requesterStatusKey(
-  status: BadgeStatus,
+  status: CommonBadgeStatus,
   isDelivery: boolean,
 ): MessageKey {
   if (isDelivery && status === "checkedIn") {

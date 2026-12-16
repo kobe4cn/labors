@@ -7,11 +7,12 @@
 import { describe, expect, it } from "vitest";
 
 import { dictionaries, t } from "../i18n";
-import type { BadgeStatus } from "../ui/status-badge";
+import type { CommonBadgeStatus } from "../ui/status-badge";
 import { requesterStatusKey } from "./status-label";
 
-// 与 app/ui/status-badge.tsx 的 BadgeStatus 并集一致（13 个）。
-const ALL_STATUSES: BadgeStatus[] = [
+// 与 app/ui/status-badge.tsx 的 CommonBadgeStatus 并集一致（13 个；
+// 资金徽章 funds* 不在 Requester 页面出现，见 status-badge.tsx）。
+const ALL_STATUSES: CommonBadgeStatus[] = [
   "open",
   "grabbed",
   "checkedIn",

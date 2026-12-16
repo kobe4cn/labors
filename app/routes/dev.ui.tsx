@@ -25,14 +25,16 @@ import { RequesterShell } from "../ui/shell-requester";
 import { WorkerShell } from "../ui/shell-worker";
 import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
-import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
+import { StatusBadge, type CommonBadgeStatus } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
 
 // 11 个状态全摆出来，顺序按流转（MASTER.md 第 8 节）：accepted 之后是
 // 打款结果（paidOut / pendingPayment / paymentFailed），再是取消 / 过期 /
 // 被打回。后三种 Job 侧状态（expired、pendingPayment、paymentFailed）
 // 是 #1415 补的。
-const BADGE_STATUSES: BadgeStatus[] = [
+// 资金状态徽章（funds*，#1706）不在这里展示：文案在 worker.earnings.*
+// 里、只有收入页用，回落键的类型由 CommonBadgeStatus 收窄。
+const BADGE_STATUSES: CommonBadgeStatus[] = [
   "open",
   "grabbed",
   "checkedIn",

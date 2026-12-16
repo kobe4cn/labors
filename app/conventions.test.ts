@@ -43,6 +43,10 @@ const JOB_READ_EXEMPT = new Map<string, string>([
     "Worker 自己的 Assignment 列表（#300）：门面没有「全部状态 Job」的查询，只取标题且逐字段下发",
   ],
   [
+    "routes/worker.earnings.tsx",
+    "Worker 自己的收入页（#1706）：按单列表要有全部本人 Assignment 的标题与价格（门面没有「全部状态 Job」的查询），只逐字段下发 jobId / title / price / 资金状态，地址不下发",
+  ],
+  [
     "routes/operator.jobs.tsx",
     "Operator 只读核对页（#612）：jobViewFor 对 Operator 本来就返回整个 Job（app/core/job-view.ts:70），loader 逐字段下发",
   ],
