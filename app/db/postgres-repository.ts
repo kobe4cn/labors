@@ -132,6 +132,11 @@ type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
 type WorkerBankAccountRow = typeof schema.workerBankAccounts.$inferSelect;
+/** 普通读取的行类型（#1463）：掩码展示需要的列加回退用的明文列，不含密文。 */
+type WorkerBankAccountMaskedRow = Pick<
+  typeof schema.workerBankAccounts.$inferSelect,
+  "userId" | "accountName" | "accountNumberMasked" | "accountNumber" | "updatedAt"
+>;
 type WorkerCredentialRow = typeof schema.workerCredentials.$inferSelect;
 type RatingRow = typeof schema.ratings.$inferSelect;
 type TierRuleRow = typeof schema.tierRules.$inferSelect;
@@ -645,14 +650,30 @@ function workerProfileValues(profile: WorkerProfile) {
   };
 }
 
-/** worker_bank_accounts 行到 WorkerBankAccount（#1305）：Date 复制返回。 */
+/**
+ * 普通读取（get / list / save 的 returning）只取这几列（#1463）：掩码列
+ * 加回退用的明文列，不带密文列；get / list 仍各是一次查询。
+ */
+const workerBankAccountMaskedColumns = {
+  userId: schema.workerBankAccounts.userId,
+  accountName: schema.workerBankAccounts.accountName,
+  accountNumberMasked: schema.workerBankAccounts.accountNumberMasked,
+  accountNumber: schema.workerBankAccounts.accountNumber,
+  updatedAt: schema.workerBankAccounts.updatedAt,
+};
+
+/**
+ * worker_bank_accounts 行到 WorkerBankAccount（#1305）：Date 复制返回。
+ * 只带掩码（#1463）：掩码列为空（回填前的旧行）回退到明文列算掩码；
+ * 密文列不进普通读取，完整账号只经 ForPayout 的行映射解出。
+ */
 function workerBankAccountFromRow(
-  row: WorkerBankAccountRow,
+  row: WorkerBankAccountMaskedRow,
 ): WorkerBankAccount {
   return {
     userId: row.userId,
     accountName: row.accountName,
-    accountNumber: row.accountNumber,
+    accountNumberMasked: row.accountNumberMasked ?? maskNzBankAccount(row.accountNumber),
     updatedAt: new Date(row.updatedAt),
   };
 }
@@ -2658,7 +2679,7 @@ export class PostgresRepository implements Repository {
     // 同 getWorkerProfile / getUser（#325）：路由 / 表单传来的 userId 先过形状检查。
     if (!isPlausibleUserId(userId)) return undefined;
     const rows = await this.db
-      .select()
+      .select(workerBankAccountMaskedColumns)
       .from(schema.workerBankAccounts)
       .where(eq(schema.workerBankAccounts.userId, userId));
     return rows.length === 0 ? undefined : workerBankAccountFromRow(rows[0]);
@@ -2705,7 +2726,8 @@ export class PostgresRepository implements Repository {
             updatedAt,
           },
         })
-        .returning();
+        // 返回值只带掩码（#1463）：无参 returning 会把密文（和明文）也取回。
+        .returning(workerBankAccountMaskedColumns);
       return workerBankAccountFromRow(rows[0]);
     } catch (error) {
       if (
@@ -2726,7 +2748,7 @@ export class PostgresRepository implements Repository {
   async listWorkerBankAccounts(): Promise<WorkerBankAccount[]> {
     // 一次查出全部（顺序契约上不做保证，按 userId 排便于复现）。
     const rows = await this.db
-      .select()
+      .select(workerBankAccountMaskedColumns)
       .from(schema.workerBankAccounts)
       .orderBy(schema.workerBankAccounts.userId);
     return rows.map(workerBankAccountFromRow);

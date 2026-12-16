@@ -844,7 +844,10 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       const result = (await route.action(
         actionArgs(reviewForm(intent), { Cookie: cookie }),
       )) as unknown as {
-        data: { review: Record<string, string> };
+        data: {
+          review: Record<string, string>;
+          publicPhaseCandidates: { favorite: boolean; priority: boolean };
+        };
         init: ResponseInit;
       };
 
@@ -862,11 +865,101 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
         addressCity: "Auckland",
         addressPostcode: "1062",
       });
+      // 按这张单实际算候选（#1612）：默认种子没有 Favorite、repo 里没有
+      // Worker，两段都没有候选——确认步骤显示「发布后立即公开」。
+      expect(result.data.publicPhaseCandidates).toEqual({
+        favorite: false,
+        priority: false,
+      });
       expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
   );
+
+  it("intent=review：owner 的 Favorite 可见时下发 favorite: true，priority 仍 false（#1612）", async () => {
+    const { route, cookie } = await loginRequester();
+    // 表单是 plumbing / Ōtāhuhu（Auckland）：给 owner 造一个 Favorite——
+    // 常驻 Mount Eden、做 plumbing 的 Worker（Category 与 Service Area 都
+    // 通过，Favorite 段有候选）。他没有任何完成记录，Priority 段仍没有
+    // 候选（senior 要 50 单）。
+    await state.repo!.saveWorkerProfile({
+      userId: "w-fav",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["plumbing"],
+      equipment: [],
+    });
+    await state.repo!.setRequesterMark("requester-1", "w-fav", "favorite");
+
+    const result = (await route.action(
+      actionArgs(reviewForm("review"), { Cookie: cookie }),
+    )) as unknown as {
+      data: { publicPhaseCandidates: { favorite: boolean; priority: boolean } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(200);
+    expect(result.data.publicPhaseCandidates).toEqual({
+      favorite: true,
+      priority: false,
+    });
+    // 确认步骤不动库：候选判断只读，不建单、不扣款。
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+  });
+
+  it("intent=review：候选查库出错不挡确认步骤，照常 200、不下发候选标志（页面退回上限估计，#1612）", async () => {
+    const { route, cookie } = await loginRequester();
+    const listMarks = vi
+      .spyOn(state.repo!, "listRequesterMarks")
+      .mockRejectedValue(new Error("db down"));
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    try {
+      const result = (await route.action(
+        actionArgs(reviewForm("review"), { Cookie: cookie }),
+      )) as unknown as {
+        data: Record<string, unknown>;
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect("review" in result.data).toBe(true);
+      expect("publicPhaseCandidates" in result.data).toBe(false);
+      expect(consoleError).toHaveBeenCalledWith(
+        "public phase candidates for review: Error",
+      );
+    } finally {
+      listMarks.mockRestore();
+      consoleError.mockRestore();
+    }
+  });
+
+  it("intent=edit（返回修改价格）：不下发候选标志（#1612，候选只在确认步骤算）", async () => {
+    const { route, cookie } = await loginRequester();
+    await state.repo!.saveWorkerProfile({
+      userId: "w-fav",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["plumbing"],
+      equipment: [],
+    });
+    await state.repo!.setRequesterMark("requester-1", "w-fav", "favorite");
+
+    const result = (await route.action(
+      actionArgs(reviewForm("edit"), { Cookie: cookie }),
+    )) as unknown as {
+      data: Record<string, unknown>;
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(200);
+    expect("publicPhaseCandidates" in result.data).toBe(false);
+  });
 
   it("intent=review：表单校验失败照常 400 errors + values，不进确认步骤", async () => {
     const { route, cookie } = await loginRequester();

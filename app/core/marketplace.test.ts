@@ -49,6 +49,8 @@ import {
 import { planPayout } from "./payout-summary";
 import { recordPayoutResult } from "./payout-result";
 import { outstandingRecovery } from "./recovery";
+import { checkInOpensAt } from "./check-in-rejected";
+import type { TimeWindow } from "./ports";
 import { isEvidenceRejectedError } from "./evidence-rejected";
 import { VariationRejectedError } from "./variation-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
@@ -143,6 +145,21 @@ const withCapture = (data: Uint8Array | string) => ({
   capturedAt: activeClock.now(),
 });
 
+/**
+ * 把当前用例的时钟拨到该 Job 的签到开放时刻（#1541，#1615 调夹具）：
+ * 签到时间规则上线后 checkIn 最早在 Time Window 开始前 1 小时。给拿不到
+ * clock 的 helper 用（acceptedJob 只收 marketplace）；本文件顺序执行，
+ * activeClock 始终是当前用例的时钟（同 withCapture）。
+ */
+function openCheckInClock(job: { timeWindow: TimeWindow }): void {
+  const opensAt = checkInOpensAt(job.timeWindow);
+  // 只把时钟向前拨：时钟已在开放时刻之后的用例（如已推进过 72h 的
+  // Payout 流程）不动，照片拍摄时间核对区间仍覆盖 grabbedAt 之后。
+  if (activeClock.now().getTime() < opensAt.getTime()) {
+    activeClock.set(opensAt);
+  }
+}
+
 async function setup(options?: SetupOptions) {
   const clock = new FakeClock(NOW);
   activeClock = clock;
@@ -212,6 +229,13 @@ function validTimeWindow() {
     end: new Date("2026-12-09T12:00:00.000Z"),
   };
 }
+
+/**
+ * validTimeWindow() 的签到开放时刻（#1541，#1615 调夹具）：Time Window
+ * 开始前 1 小时。grabbedAssignment 等夹具把时钟拨到这里再签到，签到及
+ * 其后步骤的时间戳断言用它，不用 NOW。
+ */
+const CHECK_IN_OPEN_AT = checkInOpensAt(validTimeWindow());
 
 function publishInput(requesterId: string): PublishJobInput {
   return {
@@ -2545,12 +2569,17 @@ describe("publishJob 的送货字段（#474，#12）", () => {
     const grabbed = await marketplace.grab("w1", job.id);
     const minute = 60 * 1000;
 
+    // 签到时间规则（#1541，#1615 调夹具）：最早在 Time Window 开始前 1
+    // 小时签到，拨到开放时刻再前进 1 分钟。
+    clock.set(checkInOpensAt(job.timeWindow));
     clock.advance(minute);
     const checkedIn = await marketplace.checkIn("w1", grabbed.id, {
       beforePhotos: [withCapture("pickup-photo-bytes-1"), withCapture("pickup-photo-bytes-2")],
     });
 
-    expect(checkedIn.checkedInAt?.getTime()).toBe(NOW.getTime() + minute);
+    expect(checkedIn.checkedInAt?.getTime()).toBe(
+      checkInOpensAt(job.timeWindow).getTime() + minute,
+    );
     expect(checkedIn.beforePhotoRefs).toEqual(["photo-1", "photo-2"]);
   });
 });
@@ -2720,12 +2749,14 @@ describe("listOpenJobs / grab", () => {
   });
 
   it("已 accepted 的 Assignment 不算进行中：同一 Worker 能 Grab 重叠的新 Job（#479）", async () => {
-    const { marketplace } = await setup();
+    const { marketplace, clock } = await setup();
     const first = await marketplace.publishJob({
       ...publishInput("r1"),
       timeWindow: windowAt(8, 12),
     });
     const assignment = await marketplace.grab("w1", first.id);
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    clock.set(checkInOpensAt(first.timeWindow));
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -3061,7 +3092,7 @@ describe("listOpenJobs / grab", () => {
   });
 
   it("上限按 Worker 的 Tier 取：accept 一张单升到 skilled 后并发上限随之放宽（#482）", async () => {
-    const { marketplace, repo } = await setup();
+    const { marketplace, repo, clock } = await setup();
     try {
       await repo.saveTierRules(
         withNewcomerLimit(1).map((rule) =>
@@ -3099,6 +3130,7 @@ describe("listOpenJobs / grab", () => {
 
       // 走完这张单（accepted）：完成 1 单、无评分也满足 skilled 的门槛
       //（minCompletedJobs 1、不看平均分），Tier 升到 skilled
+      clock.set(checkInOpensAt(a.timeWindow));
       await marketplace.checkIn("w1", assignment.id, {
         beforePhotos: [withCapture("before-photo-bytes")],
       });
@@ -3779,8 +3811,10 @@ describe("cancelJob：Grab 后取消（#19）", () => {
   });
 
   it("Check-in 后取消但没带定位（不在 Time Window）：Call-out Fee 为 0，照 #402 的规则全额退款", async () => {
-    const { marketplace, job, assignment } = await grabbedPlumbingAssignment();
-    // NOW（12-08 08:00Z）早于窗口开始，checkIn 本身不查窗口，签到成功
+    const { marketplace, clock, job, assignment } = await grabbedPlumbingAssignment();
+    // 签到时间规则（#1541，#1615 调夹具）：最早拨到开放时刻（开始前 1
+    // 小时）签到——仍在窗口外，Call-out Fee 依旧不计
+    clock.set(checkInOpensAt(job.timeWindow));
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -3918,7 +3952,9 @@ describe("cancelJob：Grab 后取消（#19）", () => {
   });
 
   it("取消与提交完工并发（Promise.all）：恰好一方成功", async () => {
-    const { marketplace, job, assignment } = await grabbedPlumbingAssignment();
+    const { marketplace, clock, job, assignment } = await grabbedPlumbingAssignment();
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    clock.set(checkInOpensAt(job.timeWindow));
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -4132,6 +4168,8 @@ describe("Abandonment（#631）", () => {
   it("Check-in 后、窗口开始后放弃：Job 同样转 expired；待批准 Variation 不挡（#632 同款），退款按托管净额算、待批准的追加不退", async () => {
     const { marketplace, clock, job, assignment } =
       await grabbedPlumbingAssignment();
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    clock.set(checkInOpensAt(job.timeWindow));
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -4163,6 +4201,9 @@ describe("Abandonment（#631）", () => {
   it("Check-in 后、开始前放弃：Job 同样回 open、不记账", async () => {
     const { marketplace, clock, job, assignment } =
       await grabbedPlumbingAssignment();
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到——仍在
+    // 窗口开始前，放弃照样回 open、不记账
+    clock.set(checkInOpensAt(job.timeWindow));
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -4251,6 +4292,8 @@ describe("Abandonment（#631）", () => {
   it("批准过 Variation 后、开始后放弃：按 SECURED 净额退（含已批准的追加 12_500），不是 job.price，FEE 不动", async () => {
     const { marketplace, clock, job, assignment } =
       await grabbedPlumbingAssignment();
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    clock.set(checkInOpensAt(job.timeWindow));
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -5658,6 +5701,11 @@ async function grabbedAssignment(options?: SetupOptions) {
   const ctx = await setup(options);
   const job = await ctx.marketplace.publishJob(publishInput("r1"));
   const assignment = await ctx.marketplace.grab("w1", job.id);
+  // 签到时间规则（#1541，#1615 调夹具）：最早在 Time Window 开始前 1
+  // 小时签到。grab 后拨到开放时刻——仍在窗口开始前，放弃分档、Call-out
+  // Fee「签到落在 [start, end] 才计」的口径都不变。不并入 validTimeWindow
+  //（改窗口会牵动过期等断言）。
+  ctx.clock.set(checkInOpensAt(job.timeWindow));
   return { ...ctx, job, assignment };
 }
 
@@ -5825,10 +5873,11 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(submitted.status).toBe("evidenceSubmitted");
     expect(submitted.evidence).toEqual({
       photoRefs: ["photo-2", "photo-3"],
-      // 拍摄时间随照片存进 evidence（#412）：withCapture 取当前时钟
-      photoCapturedAt: [NOW, NOW],
+      // 拍摄时间随照片存进 evidence（#412）：withCapture 取当前时钟，
+      // grab 后已拨到签到开放时刻（#1615 调夹具）
+      photoCapturedAt: [CHECK_IN_OPEN_AT, CHECK_IN_OPEN_AT],
       note: { text: "Fridge moved downstairs.", lang: "en" },
-      submittedAt: NOW,
+      submittedAt: CHECK_IN_OPEN_AT,
     });
     expect(submitted.beforePhotoRefs).toEqual(["photo-1"]);
 
@@ -5907,11 +5956,14 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const { marketplace, clock, assignment } = await grabbedAssignment();
     const minute = 60 * 1000;
 
+    // grab 后时钟已在签到开放时刻（#1615 调夹具），每步再前进 1 分钟
     clock.advance(minute);
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
-    expect(checkedIn.checkedInAt?.getTime()).toBe(NOW.getTime() + minute);
+    expect(checkedIn.checkedInAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + minute,
+    );
 
     clock.advance(minute);
     const submitted = await marketplace.submitCompletionEvidence(
@@ -5923,12 +5975,14 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       },
     );
     expect(submitted.evidence?.submittedAt.getTime()).toBe(
-      NOW.getTime() + 2 * minute,
+      CHECK_IN_OPEN_AT.getTime() + 2 * minute,
     );
 
     clock.advance(minute);
     const accepted = await marketplace.accept("r1", assignment.id);
-    expect(accepted.acceptedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
+    expect(accepted.acceptedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 3 * minute,
+    );
   });
 
   it("带定位的 Check-in 与提交：坐标 4 位小数、精度取整、采集时间保存，仓库读回字段在", async () => {
@@ -6411,12 +6465,13 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   it("照片拍摄时间越界被拒：抛 capturedOutOfWindow、不上传、不推进状态、不记账（#409）", async () => {
     const { marketplace, photos, assignment, clock } = await grabbedAssignment();
 
-    // grabbedAt 是 NOW；提交时刻拨后 1 小时，有效期间是
-    // [NOW − 10min, NOW + 1h + 10min]（#20 人工决定 Q2）
+    // grabbedAt 是 NOW；签到开放时刻（#1615 调夹具）再拨后 1 小时提交，
+    // 有效期间是 [grabbedAt − 10min, 提交时刻 + 10min]（#20 人工决定 Q2）
     clock.advance(60 * 60 * 1000);
+    const submitAt = clock.now();
     const outOfWindowCapturedAt = [
       { label: "比下界早 1ms", capturedAt: new Date(NOW.getTime() - CAPTURE_TOLERANCE_MS - 1) },
-      { label: "比上界晚 1ms", capturedAt: new Date(NOW.getTime() + 60 * 60 * 1000 + CAPTURE_TOLERANCE_MS + 1) },
+      { label: "比上界晚 1ms", capturedAt: new Date(submitAt.getTime() + CAPTURE_TOLERANCE_MS + 1) },
       { label: "Invalid Date", capturedAt: new Date(Number.NaN) },
       { label: "ISO 字符串（非 Date）", capturedAt: "2026-12-08T08:30:00.000Z" },
     ];
@@ -6873,7 +6928,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   });
 
   it("Operator 调过 minPhotos 的类目按发布时的快照检查：3 张类目交 2 张被拒、3 张放行（#405）", async () => {
-    const { repo, marketplace } = await setup();
+    const { repo, marketplace, clock } = await setup();
 
     // 新建 minPhotos = 3 的类目（createCategory 能建出来的 id 一定过白名单）
     const id = `test-${crypto.randomUUID()}`;
@@ -6896,6 +6951,8 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       categoryId: id,
     });
     const assignment = await marketplace.grab("w1", job.id);
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    clock.set(checkInOpensAt(job.timeWindow));
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -6928,7 +6985,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   });
 
   it("Check-in 与提交成功失败都不向 console 输出坐标（隐私数据，#40）", async () => {
-    const { marketplace } = await setup();
+    const { marketplace, clock } = await setup();
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -6937,6 +6994,8 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       const job = await marketplace.publishJob(publishInput("r1"));
       const assignment = await marketplace.grab("w1", job.id);
 
+      // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+      clock.set(checkInOpensAt(job.timeWindow));
       const checkedIn = await marketplace.checkIn("w1", assignment.id, {
         beforePhotos: [withCapture("before-photo-bytes")],
         location: {
@@ -7585,6 +7644,8 @@ describe("Variation 提出（#18）", () => {
         categoryId,
       });
       const grabbed = await ctx.marketplace.grab("w1", job.id);
+      // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到。
+      ctx.clock.set(checkInOpensAt(job.timeWindow));
       await ctx.marketplace.checkIn("w1", grabbed.id, {
         beforePhotos: [withCapture("before-photo-bytes")],
       });
@@ -7610,7 +7671,7 @@ describe("Variation 提出（#18）", () => {
           amount: 2_500,
           status: "approved",
           note: { text: "Stairs involved, needs a second mover", lang: "en" },
-          proposedAt: NOW,
+          proposedAt: checkInOpensAt(job.timeWindow),
           respondedAt,
         },
       ]);
@@ -7856,7 +7917,7 @@ describe("Variation 提出（#18）", () => {
     });
 
     it("拒绝：最后一条变 rejected、respondedAt = 时钟，Assignment 仍 checkedIn，不扣款、不记账", async () => {
-      const { marketplace, payments, repo, clock, assignment } =
+      const { marketplace, payments, repo, clock, job, assignment } =
         await checkedInAssignment();
       await marketplace.proposeVariation("w1", assignment.id, variationInput());
       clock.advance(90 * 1000);
@@ -7869,7 +7930,7 @@ describe("Variation 提出（#18）", () => {
           amount: 2_500,
           status: "rejected",
           note: { text: "Stairs involved, needs a second mover", lang: "en" },
-          proposedAt: NOW,
+          proposedAt: checkInOpensAt(job.timeWindow),
           respondedAt: clock.now(),
         },
       ]);
@@ -7960,7 +8021,7 @@ describe("Variation 提出（#18）", () => {
       });
 
       it("满 2 小时：最后一条变 rejected、respondedAt 等于推进时刻、Assignment 仍 checkedIn、账本条数不变", async () => {
-        const { marketplace, clock, assignment } =
+        const { marketplace, clock, job, assignment } =
           await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
         // 多推进 5 分钟：respondedAt 是推进时的 now，不是 proposedAt + 2h
         clock.advance(VARIATION_RESPONSE_WINDOW_MS + 5 * 60 * 1000);
@@ -7972,11 +8033,11 @@ describe("Variation 提出（#18）", () => {
           amount: 2_500,
           status: "rejected",
           note: { text: "Stairs involved, needs a second mover", lang: "en" },
-          proposedAt: NOW,
+          proposedAt: checkInOpensAt(job.timeWindow),
           respondedAt: clock.now(),
         });
         expect(current?.variations[0].respondedAt?.getTime()).toBe(
-          NOW.getTime() + VARIATION_RESPONSE_WINDOW_MS + 5 * 60 * 1000,
+          CHECK_IN_OPEN_AT.getTime() + VARIATION_RESPONSE_WINDOW_MS + 5 * 60 * 1000,
         );
         expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
       });
@@ -8702,7 +8763,8 @@ describe("reject：Requester 打回完工（#102）", () => {
     });
     // before/after 之外新上传的打回照片
     expect(rejected.rejections[0].photoRefs).toEqual(["photo-4"]);
-    expect(rejected.rejections[0].rejectedAt).toEqual(NOW);
+    // 打回发生在签到开放时刻（submittedAssignment 已拨钟，#1615 调夹具）
+    expect(rejected.rejections[0].rejectedAt).toEqual(CHECK_IN_OPEN_AT);
     expect(photos.puts).toHaveLength(4);
 
     const stored = await marketplace.getAssignment(assignment.id);
@@ -8893,7 +8955,9 @@ describe("reject：Requester 打回完工（#102）", () => {
     const second = await marketplace.reject("r1", assignment.id, rejectInput("第二次打回"));
 
     expect(second.status).toBe("disputed");
-    expect(second.disputedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
+    expect(second.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 3 * minute,
+    );
     expect(second.rejections).toHaveLength(2);
     expect(second.rejections.map((r) => r.reason.text)).toEqual([
       "第一次打回",
@@ -8902,7 +8966,9 @@ describe("reject：Requester 打回完工（#102）", () => {
 
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.status).toBe("disputed");
-    expect(stored?.disputedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
+    expect(stored?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 3 * minute,
+    );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
@@ -9256,7 +9322,9 @@ describe("reject：Requester 打回完工（#102）", () => {
     const a = await slowReject;
 
     expect(a.status).toBe("disputed");
-    expect(a.disputedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
+    expect(a.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 3 * minute,
+    );
     expect(a.rejections.map((r) => r.reason.text)).toEqual([
       "先落地的打回",
       "慢请求的打回",
@@ -9269,7 +9337,9 @@ describe("reject：Requester 打回完工（#102）", () => {
       "慢请求的打回",
     ]);
     expect(stored?.evidence?.note.text).toBe("Fixed after rework.");
-    expect(stored?.disputedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
+    expect(stored?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 3 * minute,
+    );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
     // #1176：A 读到的 current 还没有打回记录，但落地结果是 disputed——
     // 通知的 disputed 必须按落库结果算，B 是 false、A 是 true
@@ -9428,14 +9498,18 @@ describe("raiseDispute：Worker 发起 Dispute（#103）", () => {
     const disputed = await marketplace.raiseDispute("w1", rejected.id);
 
     expect(disputed.status).toBe("disputed");
-    expect(disputed.disputedAt?.getTime()).toBe(NOW.getTime() + minute);
+    expect(disputed.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + minute,
+    );
     // 打回记录与已提交的证据都保留
     expect(disputed.rejections).toHaveLength(1);
     expect(disputed.evidence?.note.text).toBe("Fridge moved.");
 
     const stored = await marketplace.getAssignment(rejected.id);
     expect(stored?.status).toBe("disputed");
-    expect(stored?.disputedAt?.getTime()).toBe(NOW.getTime() + minute);
+    expect(stored?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + minute,
+    );
     // Dispute 期间资金留在 SECURED（ADR 0004），不写账本
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
@@ -9682,7 +9756,7 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
     expect(current?.status).toBe("disputed");
     expect(current?.disputedAt).toEqual(clock.now());
     expect(current?.disputedAt?.getTime()).toBe(
-      NOW.getTime() + REWORK_WINDOW_MS + 5 * 60 * 1000,
+      CHECK_IN_OPEN_AT.getTime() + REWORK_WINDOW_MS + 5 * 60 * 1000,
     );
     // 打回记录与证据保留
     expect(current?.rejections).toHaveLength(1);
@@ -9705,7 +9779,9 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
     const current = await marketplace.getAssignment(rejected.id);
     expect(current?.status).toBe("disputed");
     // 不因重复推进改写 disputedAt
-    expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + REWORK_WINDOW_MS);
+    expect(current?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + REWORK_WINDOW_MS,
+    );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
@@ -9859,7 +9935,9 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
 
     const current = await marketplace.getAssignment(rejected.id);
     expect(current?.status).toBe("rejected");
-    expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + 60 * 1000);
+    expect(current?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 60 * 1000,
+    );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
@@ -9872,7 +9950,9 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
 
     const current = await marketplace.getAssignment(rejected.id);
     expect(current?.status).toBe("rejected");
-    expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + 60 * 1000);
+    expect(current?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 60 * 1000,
+    );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
@@ -9893,7 +9973,9 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
     expect(current?.rejections).toHaveLength(1);
     // 挡在打回照片上传之前：照片仓库没有新增写入
     expect(photos.puts).toHaveLength(putsBefore);
-    expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + 60 * 1000);
+    expect(current?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 60 * 1000,
+    );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
@@ -10445,6 +10527,8 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       ),
     ).toEqual([]);
 
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    openCheckInClock(job);
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -10490,6 +10574,8 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       "creator",
     ]);
 
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    openCheckInClock(job);
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -10529,6 +10615,8 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       "creator",
     ]);
 
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    openCheckInClock(job);
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -10568,6 +10656,8 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     await repo.removeOrganizationMember(org.id, "m1");
 
     const assignment = await marketplace.grab("w1", job.id);
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    openCheckInClock(job);
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -10677,6 +10767,7 @@ describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
     });
     const job1 = await ctx.marketplace.publishJob(publishInput("r1"));
     const assignment1 = await ctx.marketplace.grab("w1", job1.id);
+    openCheckInClock(job1);
     await ctx.marketplace.checkIn("w1", assignment1.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -10686,6 +10777,7 @@ describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
     });
     const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
     const assignment2 = await ctx.marketplace.grab("w2", job2.id);
+    openCheckInClock(job2);
     await ctx.marketplace.checkIn("w2", assignment2.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -10812,6 +10904,8 @@ describe("advanceToNow / runPayout", () => {
       ...overrides,
     });
     const assignment = await marketplace.grab(workerId, job.id);
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    openCheckInClock(job);
     await marketplace.checkIn(workerId, assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -10856,7 +10950,7 @@ describe("advanceToNow / runPayout", () => {
     const first = await marketplace.runPayout("op-1");
 
     expect(first.operatorId).toBe("op-1");
-    expect(first.at).toEqual(NOW);
+    expect(first.at).toEqual(CHECK_IN_OPEN_AT);
     // 新批次的明细在批次行里（payout_lines），批次的 lines 是空数组
     expect(first.lines).toEqual([]);
     const w1Entries = await entryIdsTo(marketplace, "PAYABLE:w1");
@@ -10883,7 +10977,7 @@ describe("advanceToNow / runPayout", () => {
     const second = await marketplace.runPayout("op-2");
 
     expect(second.operatorId).toBe("op-2");
-    expect(second.at.getTime()).toBe(NOW.getTime() + hour);
+    expect(second.at.getTime()).toBe(CHECK_IN_OPEN_AT.getTime() + hour);
     expect(second.lines).toEqual([]);
     const secondLines = (await marketplace.getPayoutBatch(second.id))!.lines;
     expect(secondLines).toMatchObject([
@@ -10901,7 +10995,10 @@ describe("advanceToNow / runPayout", () => {
     ]);
 
     const payouts = await marketplace.listPayouts();
-    expect(payouts.map((p) => p.at)).toEqual([NOW, new Date(NOW.getTime() + hour)]);
+    expect(payouts.map((p) => p.at)).toEqual([
+      CHECK_IN_OPEN_AT,
+      new Date(CHECK_IN_OPEN_AT.getTime() + hour),
+    ]);
     expect(payouts.map((p) => p.operatorId)).toEqual(["op-1", "op-2"]);
     // listPayoutLines 按批次序号、行号列出全部批次行
     expect(await marketplace.listPayoutLines()).toEqual([
@@ -11043,7 +11140,7 @@ describe("advanceToNow / runPayout", () => {
       (await marketplace.getPayoutBatch(first.id))!.lines.map((line) => [line.amount, line.recovered]),
     ).toEqual([[5_000, 5_000]]);
 
-    clock.advance(hour);
+    clock.advance(60 * 1000);
     await acceptedJob(marketplace, "r2", "w1");
     const second = await marketplace.runPayout("op-2");
     // 只剩 3_000：min(3_000, 5_000) = 3_000，实付 7_000
@@ -11051,7 +11148,9 @@ describe("advanceToNow / runPayout", () => {
       (await marketplace.getPayoutBatch(second.id))!.lines.map((line) => [line.amount, line.recovered]),
     ).toEqual([[7_000, 3_000]]);
 
-    clock.advance(hour);
+    // 只向前拨 1 分钟：签到时钟在窗口开始前 1 小时，再推一整小时会越过
+    // Time Window 开始，publishJob 会拒绝过去开始的窗口。
+    clock.advance(60 * 1000);
     await acceptedJob(marketplace, "r3", "w1");
     const third = await marketplace.runPayout("op-3");
     expect(
@@ -11338,7 +11437,7 @@ describe("advanceToNow / runPayout", () => {
     const masked = maskNzBankAccount(full);
     expect(masked).not.toBe(full);
     vi.spyOn(repo, "listWorkerBankAccounts").mockResolvedValue([
-      { userId: "w1", accountName: "Worker w1", accountNumber: masked, updatedAt: NOW },
+      { userId: "w1", accountName: "Worker w1", accountNumberMasked: masked, updatedAt: NOW },
     ]);
 
     const payout = await marketplace.runPayout("op-1");
@@ -11606,6 +11705,8 @@ describe("grantAdditionalBonus（#161）", () => {
       price: 10_000,
     });
     const assignment = await marketplace.grab("w1", job.id);
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    openCheckInClock(job);
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });

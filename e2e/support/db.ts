@@ -153,6 +153,37 @@ export async function moveJobStartToPast(jobId: string): Promise<void> {
 }
 
 /**
+ * 把一张 Job 的 Time Window 开始时间挪近（#1616，#1541 拆 2/6）：e2e 用
+ * 真实墙钟，publishE2eJob 把 start 设在 24 小时以后，等 #1618 上线「最早
+ * 在 Time Window 开始前 1 小时签到」后，签到会被拒。签到前调用本 helper
+ * 把 start 挪到 now + minutesFromNow（默认 30 分钟——仍在窗口外，「早签 →
+ * Call-out Fee 为 0」一类断言不受影响），end 减去同样的差值，保持原窗口
+ * 长度。时间重叠只在 grab 时检查，所以一律在 grab 之后调用。
+ *
+ * 只把太远的 start 拉近：start 已不晚于 now + minutesFromNow 的单
+ * （publishE2eJobWithOpenWindow 造的开放窗口单，要等墙钟越过 start 再签
+ * 到才有 Call-out Fee，挪了反而破坏「签到在窗口内」）不动。行数按
+ * 「Job 是否存在」解释：没改到行抛错，照 moveJobStartToPast 的写法。
+ */
+export async function moveJobStartToSoon(
+  jobId: string,
+  minutesFromNow = 30,
+): Promise<void> {
+  const result = await pool.query(
+    `update jobs set
+       time_window_start = time_window_start
+         - greatest(time_window_start - now() - make_interval(mins => $2::int), interval '0'),
+       time_window_end = time_window_end
+         - greatest(time_window_start - now() - make_interval(mins => $2::int), interval '0')
+     where id = $1`,
+    [jobId, minutesFromNow],
+  );
+  if (result.rowCount !== 1) {
+    throw new Error(`moveJobStartToSoon 没有改到 Job（rowCount=${result.rowCount}）`);
+  }
+}
+
+/**
  * 组装走真实命令的 Disputes 门面（#824 的 Rework 支线夹具用）：依赖注入
  * 与 marketplace() 同一套（repo、真实墙钟、同一个 S3 桩），store 用
  * PostgresDisputeStore——与服务端 getServerDisputes 同一个表。

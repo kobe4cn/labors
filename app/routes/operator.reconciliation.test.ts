@@ -473,9 +473,12 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
       // 对照对象：worker-1 的账户确实在库里，户名、账号是下面不许出现的值。
       const accountName = "Worker worker-1";
       const accountNumber = "12-3456-0000001-000";
-      await expect(
-        state.repo!.getWorkerBankAccount("worker-1"),
-      ).resolves.toMatchObject({ accountName, accountNumber });
+      // 普通读取只回掩码（#1463）：完整账号走解密入口核对。
+      expect(
+        (await state.repo!.listWorkerBankAccountsForPayout()).find(
+          (account) => account.userId === "worker-1",
+        ),
+      ).toMatchObject({ accountName, accountNumber });
 
       const data = await operatorReconciliation.loader(
         loaderArgs({ Cookie: cookie }),

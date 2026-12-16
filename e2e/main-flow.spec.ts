@@ -30,7 +30,7 @@ import {
   localDayKey,
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
-import { pool, repo, warrantyClaims } from "./support/db";
+import { moveJobStartToSoon, pool, repo, warrantyClaims } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
@@ -1152,6 +1152,124 @@ test.describe.serial("主链路", () => {
     const requests = (await stubRequests()).slice(requestsBefore.length);
     expect(requests).toContain("/api/nz/address/autocomplete");
     expect(requests.filter((pathname) => pathname.includes("?"))).toEqual([]);
+  });
+
+  // #1612（#1540 部分 2）：确认步骤的「Expected to go public」按这张单
+  // 实际会有的候选算。e2e 只跑 seed.ts：requester-1 没有 Favorite，
+  // worker-1/2 都是 newcomer（senior 要 50 单）——两段都没有候选，显示
+  // 「发布后立即公开」，不再按上限估计到 now + 40 分钟。生产构建没有
+  // 支付网关、页面没有提交按钮：用不带 intent 的 requestSubmit() 进
+  // review（同上面 #1358 用例）。
+  test("发布页确认步骤：两段都没有候选时显示「发布后立即公开」（#1612）", async () => {
+    const page = requesterPage!;
+
+    /** 填一张 plumbing / Ōtāhuhu 的最小表单（label 随界面语言变）。 */
+    async function fillAndSubmitToReview(lang: "en" | "zh-CN") {
+      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+      const labels =
+        lang === "en"
+          ? {
+              title: "Job title",
+              description: "Description",
+              street: "Street address",
+              suburb: "Suburb",
+              city: "City",
+              postcode: "Postcode",
+              price: "Job price",
+            }
+          : {
+              title: "工单标题",
+              description: "工单描述",
+              street: "街道地址",
+              suburb: "城区",
+              city: "城市",
+              postcode: "邮编",
+              price: "工单价格",
+            };
+      await page.getByLabel(labels.title).fill("Public at once e2e");
+      await page
+        .getByLabel(labels.description)
+        .fill("No favorites, no senior workers yet.");
+      // select 的 label 也随语言变，改按 name 定位（同上面送货字段用例）。
+      await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      await page.getByLabel(labels.street).fill("1 Main St");
+      await page.getByLabel(labels.suburb, { exact: true }).fill("Ōtāhuhu");
+      await page.getByLabel(labels.city, { exact: true }).fill("Auckland");
+      await page.getByLabel(labels.postcode).fill("1062");
+      await page.getByLabel(labels.price).fill("150");
+      const submitted = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      expect((await submitted).status()).toBe(200);
+      await page.waitForLoadState("networkidle");
+    }
+
+    // en：进入确认步骤，行值是「As soon as it's posted」，没有时刻。
+    await fillAndSubmitToReview("en");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    const publicAtLabelEn = page.getByText("Expected to go public", {
+      exact: true,
+    });
+    await expect(publicAtLabelEn).toHaveCount(1);
+    const rowEn = page.locator("div.flex.items-baseline", {
+      hasText: "Expected to go public",
+    });
+    await expect(rowEn).toContainText("As soon as it's posted");
+    // 上限估计会显示「now + 40 分钟」的具体时刻；立即公开没有时刻（行里
+    // 不出现数字）。行已断言可见，否定断言不会空过。
+    expect(await rowEn.innerText()).not.toMatch(/\d/);
+    // 票面 Browser check 截图：桌面 1280 英文。
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-1612-review-public-at-en.png",
+    );
+
+    // zh-CN：切语言回发布页重填，行值是「发布后立即公开」。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await fillAndSubmitToReview("zh-CN");
+    await expect(
+      page.getByText("确认发布", { exact: true }),
+    ).toBeVisible();
+    const publicAtLabelZh = page.getByText("预计公开时间", { exact: true });
+    await expect(publicAtLabelZh).toHaveCount(1);
+    const rowZh = page.locator("div.flex.items-baseline", {
+      hasText: "预计公开时间",
+    });
+    await expect(rowZh).toContainText("发布后立即公开");
+    expect(await rowZh.innerText()).not.toMatch(/\d/);
+    // 票面 Browser check 截图：桌面 1280 中文。
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-1612-review-public-at-zh-CN.png",
+    );
+
+    // 票面 Browser check 截图：390 宽手机一张（确认步骤仍在，改视口即
+    // 走响应式布局），截完恢复。
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await fullPageScreenshot(
+        page,
+        "test-results/new-job-1612-review-public-at-zh-CN-390.png",
+      );
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+
+    // 切回 en，不把语言偏好漏给后面的步骤（同 #362 / #1182 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toHaveCount(0);
   });
 
   // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
@@ -3774,6 +3892,9 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     const formsJob = await publishE2eJob("requester-1", "E2E worker forms job");
     const formsAssignment = await grab("worker-1", formsJob.id);
+    // 页面点击签到不经 flow.checkIn（#1616）：grab 之后先把 Time Window
+    // 挪近，#1618 上线「最早在 Time Window 开始前 1 小时签到」后才不会被拒。
+    await moveJobStartToSoon(formsJob.id);
     await page.goto(`/worker/assignments/${formsAssignment.id}`);
 
     const items = page.locator("ol li");
@@ -3933,6 +4054,8 @@ test.describe.serial("主链路", () => {
       "delivery",
     );
     const deliveryAssignment = await grab("worker-1", deliveryJob.id);
+    // 同上（#1616）：页面点「Pick up」签到前先挪近 Time Window。
+    await moveJobStartToSoon(deliveryJob.id);
     await page.goto(`/worker/assignments/${deliveryAssignment.id}`);
 
     // Acceptance 之前的送货信息（restricted 字段对本单 Worker 下发；
@@ -9378,6 +9501,8 @@ test.describe.serial("主链路", () => {
       "E2E camera input job",
     );
     const cameraAssignment = await grab("worker-1", cameraJob.id);
+    // 同上（#1616）：页面点击签到前先挪近 Time Window。
+    await moveJobStartToSoon(cameraJob.id);
     await page.goto(`/worker/assignments/${cameraAssignment.id}`);
 
     // hydrate 后的可见拍照 input：label 关联、capture 与 accept 都在。
@@ -9827,9 +9952,12 @@ test.describe.serial("主链路", () => {
     await expect(branchBadge).toHaveText(
       "Bank / branch number not in the register — verify before paying",
     );
-    // 打开页面只是读：仓库里的 Worker 账号行还在，没有被改掉。
+    // 打开页面只是读：仓库里的 Worker 账号行还在，没有被改掉（完整账号
+    // 走解密入口读，#1463 起普通读取只回掩码）。
     expect(
-      await repo.getWorkerBankAccount(financeConfirmedWorkerId),
+      (await repo.listWorkerBankAccountsForPayout()).find(
+        (account) => account.userId === financeConfirmedWorkerId,
+      ),
     ).toMatchObject({ accountNumber: "99-8888-7777777-000" });
     await batchTransferForm
       .getByLabel("Bank reference (optional, written to every line)")
