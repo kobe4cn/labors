@@ -7622,6 +7622,17 @@ test.describe.serial("主链路", () => {
     // CSV 才用）：整页不含账号的数字段。这条只适用于打款页，本用例后面
     // 进明细页后不再对整页断言。
     expect(await page.content()).not.toContain("0000001");
+    // #1722（ADR 0015）：批次行只带掩码。打款页与对账页 loader 的真实出口
+    // （.data，turbo-stream 序列化）同样不含建批用的完整账号，也没有
+    // accountNumber 键；本批这一行还在「待转账」，对账页的待转账组正读它。
+    for (const path of ["/operator/payouts", "/operator/reconciliation"]) {
+      const res = await page.request.get(`${path}.data`);
+      expect(res.status(), path).toBe(200);
+      const body = await res.text();
+      expect(body, path).not.toContain("12-3456-0000001-000");
+      expect(body, path).not.toContain("0000001");
+      expect(body, path).not.toContain('"accountNumber"');
+    }
 
     // Esc 关抽屉；再点开用关闭按钮关。
     await page.keyboard.press("Escape");
