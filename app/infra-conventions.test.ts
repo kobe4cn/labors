@@ -3198,6 +3198,225 @@ describe("infra/ 约定：ALB 告警（5b：5xx 比例与目标健康检查）",
   });
 });
 
+// ── 5e：RDS 告警与告警总表（#1743）────────────────────────────────────
+// RDS 的存储 / CPU / 连接数告警住在新文件 monitoring-rds.tf（与 5b 同一
+// 个理由：monitoring.tf 的约定测试单读那个文件、断言里面的告警只有
+// ops_alert 一组）。「告警总表」是 runbook 里全部告警的索引，按 tf 里的
+// 告警清单核对它一行不缺、一行不多。
+
+/**
+ * 每条 aws_cloudwatch_metric_alarm 都要发到 SNS 告警主题（恢复也发，
+ * ok_actions 由各告警自己的用例管）：新加告警漏写 alarm_actions、或发
+ * 去别的主题时报出块名。alb_5xx_ratio 用 metric_query 合成、没有顶层
+ * namespace，但 alarm_actions 一定有——全局检查只看这个。
+ */
+export function alarmActionViolations(tf: string): string[] {
+  const violations: string[] = [];
+  for (const alarm of resourceBlocks(tf, "aws_cloudwatch_metric_alarm")) {
+    const actions = /\balarm_actions\s*=\s*\[([^\]]*)\]/.exec(alarm.body)?.[1] ?? "";
+    if (!actions.includes("aws_sns_topic.alerts.arn")) {
+      violations.push(`${alarm.name} 的 alarm_actions 不发 SNS 告警主题`);
+    }
+  }
+  return violations;
+}
+
+/**
+ * tf 里字面量写出的告警名，去掉 `${var.project}-${var.environment}-`
+ * 前缀；for_each 的 ops_alert（名字里有 ${each.key}）不是字面量，不在
+ * 列——那些 key 走 opsAlertKeysInTf。
+ */
+export function alarmNameSuffixes(tf: string): string[] {
+  const names: string[] = [];
+  for (const alarm of resourceBlocks(tf, "aws_cloudwatch_metric_alarm")) {
+    const match =
+      /alarm_name\s*=\s*"\$\{var\.project\}-\$\{var\.environment\}-([^"$]+)"/.exec(
+        alarm.body,
+      );
+    if (match) names.push(match[1]);
+  }
+  return names;
+}
+
+/** 告警总表的表格行：| 告警名 | 含义 | 第一步处理 | 所在 tf 文件 |。 */
+function alarmTableRows(table: string): { name: string; tfFile: string }[] {
+  const rows: { name: string; tfFile: string }[] = [];
+  // 表头行不收：分隔行（每格都是 ---）之前的不算数据行。
+  let pastHeader = false;
+  for (const line of table.split("\n")) {
+    const cells = line.trim().split("|").map((cell) => cell.trim());
+    if (cells[0] !== "" || cells[cells.length - 1] !== "") continue;
+    const body = cells.slice(1, -1);
+    if (body.length !== 4) continue;
+    if (body.every((cell) => /^:?-{2,}:?$/.test(cell))) {
+      pastHeader = true;
+      continue;
+    }
+    if (pastHeader) rows.push({ name: body[0], tfFile: body[3] });
+  }
+  return rows;
+}
+
+/**
+ * 「告警总表」的覆盖检查：expectedNames（ops-alert 各 key 的
+ * `…-ops-alert-<key>` 加 tf 里字面量 alarm_name 的后缀，都带反引号）
+ * 每个都要有一行，少一行报出缺的名字、多一行报出多的；每行「所在 tf
+ * 文件」都得写 infra/ 下真实存在的文件（cell 带反引号，先去掉再比）。
+ */
+export function alarmTableViolations(
+  table: string,
+  expectedNames: string[],
+  tfBaseNames: string[],
+): string[] {
+  if (table === "") {
+    return ["runbook 里没有「告警总表」一节"];
+  }
+  const violations: string[] = [];
+  const rows = alarmTableRows(table);
+  const names = new Set(rows.map((row) => row.name));
+  for (const name of expectedNames) {
+    if (!names.has(name)) {
+      violations.push(`告警总表缺一行：${name}`);
+    }
+  }
+  const expected = new Set(expectedNames);
+  for (const row of rows) {
+    if (!expected.has(row.name)) {
+      violations.push(`告警总表多出一行 tf 里没有的告警：${row.name}`);
+    }
+    const file = row.tfFile.replace(/`/g, "");
+    const base = file.replace(/^infra\//, "");
+    if (!file.startsWith("infra/") || !tfBaseNames.includes(base)) {
+      violations.push(`告警总表「所在 tf 文件」不是 infra/ 下的文件：${file}`);
+    }
+  }
+  return violations;
+}
+
+describe("infra/ 约定：RDS 告警与告警总表（5e，#1743）", () => {
+  function readRdsTf(): string {
+    return readFileSync(new URL("monitoring-rds.tf", infraUrl), "utf8");
+  }
+
+  function readRunbook(): string {
+    return readFileSync(new URL("runbook.md", docsUrl), "utf8");
+  }
+
+  function tfBaseNames(): string[] {
+    return listTfFiles().map((file) => relative(infraPath, file));
+  }
+
+  it("每条 CloudWatch 告警都发 SNS 告警主题，告警块至少 8 个（防空跑，删掉任一条的 alarm_actions 就变红）", () => {
+    const tf = readTfSources();
+    // 现有 5 块（monitoring.tf 的 for_each ops_alert 只算 1 块、ALB 3、
+    // 调度 1）+ RDS 3。
+    expect(resourceBlocks(tf, "aws_cloudwatch_metric_alarm").length).toBeGreaterThanOrEqual(8);
+    expect(alarmActionViolations(tf)).toEqual([]);
+  });
+
+  it("monitoring-rds.tf：三条告警都在、AWS/RDS 命名空间、按 DBInstanceIdentifier 挂维度（删掉任一条就变红）", () => {
+    const alarms = resourceBlocks(readRdsTf(), "aws_cloudwatch_metric_alarm");
+    expect(alarms.map((alarm) => alarm.name)).toEqual([
+      "rds_free_storage_low",
+      "rds_cpu_high",
+      "rds_connections_high",
+    ]);
+    for (const alarm of alarms) {
+      expect(alarm.body).toMatch(/alarm_name\s*=\s*"\$\{var\.project\}-\$\{var\.environment\}-rds-/);
+      expect(alarm.body).toMatch(/namespace\s*=\s*"AWS\/RDS"/);
+      expect(alarm.body).toContain("DBInstanceIdentifier = aws_db_instance.main.identifier");
+      expect(alarm.body).toMatch(/alarm_description\s*=\s*".*runbook\.md「RDS 告警（#1743）」/);
+    }
+  });
+
+  it("存储告警：FreeStorageSpace 低于初始分配的 20%（按变量折字节），阈值不随自动扩容漂", () => {
+    const body = resourceBlocks(readRdsTf(), "aws_cloudwatch_metric_alarm").find(
+      (alarm) => alarm.name === "rds_free_storage_low",
+    )!.body;
+    expect(body).toMatch(/metric_name\s*=\s*"FreeStorageSpace"/);
+    expect(body).toMatch(/comparison_operator\s*=\s*"LessThanThreshold"/);
+    expect(body).toMatch(/threshold\s*=\s*local\.rds_free_storage_threshold_bytes/);
+
+    const locals = /locals\s*\{([\s\S]*?)\n\}/.exec(readRdsTf())![1];
+    expect(locals).toMatch(
+      /rds_free_storage_threshold_bytes\s*=\s*var\.db_allocated_storage\s*\*\s*0\.2\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024/,
+    );
+    // 读变量不读 aws_db_instance.main.allocated_storage：自动扩容会让
+    // 实际分配涨，阈值按初始分配算（注释里提它可以，赋值行不行）。
+    const codeLines = locals
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("#"));
+    expect(codeLines.join("\n")).not.toContain(
+      "aws_db_instance.main.allocated_storage",
+    );
+  });
+
+  it("CPU 告警：Average 每 5 分钟一轮、连续 3 轮（15 分钟）高于 80 才响", () => {
+    const body = resourceBlocks(readRdsTf(), "aws_cloudwatch_metric_alarm").find(
+      (alarm) => alarm.name === "rds_cpu_high",
+    )!.body;
+    expect(body).toMatch(/metric_name\s*=\s*"CPUUtilization"/);
+    expect(body).toMatch(/statistic\s*=\s*"Average"/);
+    expect(body).toMatch(/\bperiod\s*=\s*300\b/);
+    expect(body).toMatch(/evaluation_periods\s*=\s*3\b/);
+    expect(body).toMatch(/comparison_operator\s*=\s*"GreaterThanThreshold"/);
+    expect(body).toMatch(/\bthreshold\s*=\s*80\b/);
+  });
+
+  it("连接数告警：Maximum 1 分钟 × 5 轮，阈值按规格登记的 max_connections 打八折，规格没登记 plan 直接报错", () => {
+    const body = resourceBlocks(readRdsTf(), "aws_cloudwatch_metric_alarm").find(
+      (alarm) => alarm.name === "rds_connections_high",
+    )!.body;
+    expect(body).toMatch(/metric_name\s*=\s*"DatabaseConnections"/);
+    expect(body).toMatch(/statistic\s*=\s*"Maximum"/);
+    expect(body).toMatch(/\bperiod\s*=\s*60\b/);
+    expect(body).toMatch(/evaluation_periods\s*=\s*5\b/);
+    expect(body).toMatch(/threshold\s*=\s*local\.rds_connections_threshold/);
+
+    const locals = /locals\s*\{([\s\S]*?)\n\}/.exec(readRdsTf())![1];
+    // 现役规格都要登记 max_connections（不是标称内存：小规格扣掉的保留
+    // 内存多，代标称内存会高估到阈值高过真实上限）；lookup 不给默认值，
+    // 换了没登记的规格 plan 直接报错、逼着补映射。
+    expect(locals).toMatch(/"db\.t4g\.micro"\s*=\s*79\b/);
+    expect(locals).toMatch(/"db\.t4g\.small"\s*=\s*191\b/);
+    expect(locals).toMatch(/"db\.t4g\.medium"\s*=\s*402\b/);
+    expect(locals).toMatch(
+      /rds_connections_threshold\s*=\s*floor\(lookup\(local\.rds_max_connections,\s*var\.db_instance_class\)\s*\*\s*0\.8\)/,
+    );
+    expect(locals).not.toMatch(/lookup\([^)]*var\.db_instance_class\s*,/);
+  });
+
+  it("runbook「RDS 告警（#1743）」一节：三条告警都有小节，各写明第一步处理与阈值依据", () => {
+    const section = markdownSection(readRunbook(), "## RDS 告警（#1743）");
+    expect(section).not.toBe("");
+    const parts = section.split(/^### /m).slice(1);
+    expect(parts).toHaveLength(3);
+    for (const part of parts) {
+      expect(part).toContain("第一步处理");
+    }
+    for (const suffix of ["rds-free-storage-low", "rds-cpu-high", "rds-connections-high"]) {
+      expect(section).toContain(`### 告警 \`${suffix}\``);
+    }
+    // 订阅说明链到 ops-alert 一节，不另写一份；阈值依据写明自动扩容要
+    // 等剩余不足 10% 才触发、20% 的告警会先响。
+    expect(section).toContain("运维告警（ops-alert）");
+    expect(section).toContain("10%");
+  });
+
+  it("runbook「告警总表」：ops-alert 各 key 与 tf 里每条告警名都有一行，所在 tf 文件都存在（删一行就变红）", () => {
+    const tf = readTfSources();
+    const expected = [
+      ...opsAlertKeysInTf(tf).map((key) => `\`…-ops-alert-${key}\``),
+      ...alarmNameSuffixes(tf).map((suffix) => `\`${suffix}\``),
+    ];
+    // 14 个 ops-alert key + ALB 3 + 调度 1 + RDS 3，防空跑。
+    expect(expected.length).toBeGreaterThanOrEqual(21);
+    const table = markdownSection(readRunbook(), "## 告警总表");
+    expect(table).not.toBe("");
+    expect(alarmTableViolations(table, expected, tfBaseNames())).toEqual([]);
+  });
+});
+
 describe("ops-alert 约定坏样例（去掉对应检查就要变红）", () => {
   it("missingOpsAlertKeys 报出从清单里删掉的 key", () => {
     const tfKeys = [
@@ -3939,5 +4158,85 @@ describe("infra/ 约定：调度进程心跳定时检查与告警（5c，#1741�
     ],
   ])("抓到 5c 基础设施写坏：%s", (_label, tf, fn, expected) => {
     expect(fn(tf)).toContain(expected);
+  });
+});
+
+describe("RDS 告警与告警总表约定坏样例（去掉对应检查就要变红）", () => {
+  it("alarmActionViolations 报出漏写 alarm_actions 与发去别的主题的告警块", () => {
+    const withoutActions = [
+      'resource "aws_cloudwatch_metric_alarm" "rds_cpu_high" {',
+      '  alarm_name          = "labors-prod-rds-cpu-high"',
+      '  namespace           = "AWS/RDS"',
+      '  metric_name         = "CPUUtilization"',
+      "}",
+    ].join("\n");
+    expect(alarmActionViolations(withoutActions)).toEqual([
+      "rds_cpu_high 的 alarm_actions 不发 SNS 告警主题",
+    ]);
+    const otherTopic = [
+      'resource "aws_cloudwatch_metric_alarm" "rds_cpu_high" {',
+      '  alarm_name          = "labors-prod-rds-cpu-high"',
+      '  alarm_actions       = [aws_sns_topic.other.arn]',
+      "}",
+    ].join("\n");
+    expect(alarmActionViolations(otherTopic)).toEqual([
+      "rds_cpu_high 的 alarm_actions 不发 SNS 告警主题",
+    ]);
+  });
+
+  it("alarmNameSuffixes 只取字面量告警名，for_each 的 ops_alert 不混进来", () => {
+    const tf = [
+      'resource "aws_cloudwatch_metric_alarm" "alb_5xx_ratio" {',
+      '  alarm_name = "${var.project}-${var.environment}-alb-5xx-ratio"',
+      "}",
+      'resource "aws_cloudwatch_metric_alarm" "ops_alert" {',
+      '  alarm_name = "${var.project}-${var.environment}-ops-alert-${each.key}"',
+      "}",
+    ].join("\n");
+    expect(alarmNameSuffixes(tf)).toEqual(["alb-5xx-ratio"]);
+  });
+
+  it("alarmTableViolations 报出缺的告警行、多的行与不存在的 tf 文件", () => {
+    const table = [
+      "| 告警名 | 含义 | 第一步处理 | 所在 tf 文件 |",
+      "| --- | --- | --- | --- |",
+      "| `rds-cpu-high` | CPU 连续 15 分钟高于 80% | 看 Performance Insights | `infra/monitoring-rds.tf` |",
+      "| `rds-free-storage-low` | 剩余存储低于 20% | 看增长趋势 | `infra/monitoring-nope.tf` |",
+    ].join("\n");
+    // 两行都在清单里：只报「所在 tf 文件」不存在。
+    expect(
+      alarmTableViolations(
+        table,
+        ["`rds-cpu-high`", "`rds-free-storage-low`"],
+        ["monitoring-rds.tf"],
+      ),
+    ).toEqual([
+      "告警总表「所在 tf 文件」不是 infra/ 下的文件：infra/monitoring-nope.tf",
+    ]);
+    // 少一行的表：报出缺的名字。
+    expect(
+      alarmTableViolations(
+        table,
+        ["`rds-cpu-high`", "`rds-free-storage-low`", "`rds-connections-high`"],
+        ["monitoring-rds.tf"],
+      ),
+    ).toEqual([
+      "告警总表缺一行：`rds-connections-high`",
+      "告警总表「所在 tf 文件」不是 infra/ 下的文件：infra/monitoring-nope.tf",
+    ]);
+    // tf 里没有的告警写进表：报出多的行。
+    expect(
+      alarmTableViolations(
+        table.replace("infra/monitoring-nope.tf", "infra/monitoring-rds.tf"),
+        ["`rds-cpu-high`"],
+        ["monitoring-rds.tf"],
+      ),
+    ).toEqual([
+      "告警总表多出一行 tf 里没有的告警：`rds-free-storage-low`",
+    ]);
+    // 一节整个没了：直接报缺一节，不空过。
+    expect(alarmTableViolations("", ["`rds-cpu-high`"], [])).toEqual([
+      "runbook 里没有「告警总表」一节",
+    ]);
   });
 });
