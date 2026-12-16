@@ -1,0 +1,73 @@
+# ALB 与证书（#1423 拆 3b）：公网入口。80 一律 301 跳 443，HTTPS 在 ALB
+# 终止，ECS 任务只收 ALB 转发的应用端口（安全组 3a 已放行）。
+resource "aws_lb" "app" {
+  name                       = "${var.project}-${var.environment}"
+  subnets                    = aws_subnet.public[*].id
+  security_groups            = [aws_security_group.alb.id]
+  drop_invalid_header_fields = true
+}
+
+# 健康检查打 /healthz（连不上库或查库超时返回 503）：库挂了会把全部 Web
+# 任务摘掉，interval 15 / unhealthy_threshold 5 是有意放宽，别收紧。
+resource "aws_lb_target_group" "web" {
+  name        = "${var.project}-${var.environment}-web"
+  port        = var.app_port
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = aws_vpc.main.id
+
+  health_check {
+    path                = "/healthz"
+    matcher             = "200"
+    interval            = 15
+    healthy_threshold   = 3
+    unhealthy_threshold = 5
+  }
+}
+
+# 证书域名用 var.domain_name，DNS 验证。域名托管位置未定，这里不建
+# Route53 记录：apply 会停在验证这一步，人按 acm_validation_records
+# 输出去自己的 DNS 服务商加记录后，验证才通过、后续资源才建得出。
+resource "aws_acm_certificate" "app" {
+  domain_name       = var.domain_name
+  validation_method = "DNS"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_acm_certificate_validation" "app" {
+  certificate_arn = aws_acm_certificate.app.arn
+}
+
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.app.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  default_action {
+    type = "redirect"
+
+    redirect {
+      port        = "443"
+      protocol    = "HTTPS"
+      status_code = "HTTP_301"
+    }
+  }
+}
+
+# 挂 validation 资源的证书：证书验证通过前不建 443 监听器，避免给一个
+# 没有可用证书的入口放流量。
+resource "aws_lb_listener" "https" {
+  load_balancer_arn = aws_lb.app.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = aws_acm_certificate_validation.app.certificate_arn
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.web.arn
+  }
+}
