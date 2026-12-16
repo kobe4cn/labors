@@ -1,7 +1,7 @@
 // Worker 银行账号的应用层加密（#1329 拆 1/5，#1376；ADR 0015「考虑过的其他
 // 方案」）：AES-256-GCM，密文自带密钥版本号，并以 userId 作 AAD——密文被换
 // 到别人的行上、或被改动过，解密都会失败。本票只提供模块、暂不接入仓库：
-// 写入加密（#1377）、回填与轮换脚本（#1378）都调这里。
+// 写入加密（#1377）与轮换脚本（#1378）都调这里。
 //
 // 密钥来自环境变量 BANK_ACCOUNT_ENCRYPTION_KEYS，逗号分隔的
 // <版本>:<32 字节 base64>：第一项是当前加密用的密钥，其余项只用于解密
@@ -14,7 +14,7 @@
 // 先经统一判定检查这份配置（app/config/external-services.ts，#1380，调
 // bankAccountKeysProblem）：未配置、格式不对、等于开发回退密钥都拒绝启动。
 // 运行时的读取仍自己校验一遍——判定只在启动时做，脚本单独调用本模块
-// （回填、轮换）时拦住坏配置的还是这里。
+// （轮换）时拦住坏配置的还是这里。
 //
 // 银行账号是隐私数据：错误信息只写原因，绝不带明文、密文片段或密钥——
 // 加解密失败一律换成下面的固定文案，不把 Node 的原始错误（可能带 buffer
@@ -107,7 +107,7 @@ function aadFor(userId: unknown): Buffer {
  * 加密银行账号：返回 `v<版本>:<iv>:<tag>:<密文>`，用当前密钥（第一项），
  * 每次随机 iv，以 userId 作 AAD。明文只收规范化后的新西兰银行账号
  *（parseNzBankAccount 的规范值，同 bank-account.ts 一份校验）：不管哪个
- * 调用方（action、回填脚本）都没法把没校验过的输入加密落库，明文长度
+ * 调用方（action、轮换脚本）都没法把没校验过的输入加密落库，明文长度
  * 也因此有界。
  */
 export function encryptBankAccountNumber(
@@ -166,8 +166,9 @@ export function decryptBankAccountNumber(
 }
 
 /**
- * 密文用的密钥版本号；密文格式不对（含非字符串）返回 undefined。回填与
- * 轮换脚本（#1378）用它挑出还没用当前密钥重新加密的行。
+ * 密文用的密钥版本号；密文格式不对（含非字符串）返回 undefined。轮换
+ * 脚本（#1378）用它挑出还没用当前密钥重新加密的行（`payout_lines` 的
+ * 回填已随迁移 `0067` 删明文列移除，#1762）。
  */
 export function ciphertextKeyVersion(ciphertext: string): number | undefined {
   return parseCiphertext(ciphertext)?.version;
