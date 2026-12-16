@@ -26,6 +26,34 @@ WHERE operator_permission IS NOT NULL
 只返回 exit 1、**不打印原因**（23514 整批回滚，表结构不变），别到日志里
 找解释——先跑上面的预检。
 
+## 迁移 0064 前的预检（warranty_claims_one_open_per_assignment 重建）
+
+迁移文件 `drizzle/0064_warranty_claims_raise_blocking.sql` 把同一
+Assignment「至多一张挡住发起的 Claim」的部分唯一索引按新状态集合重建：
+在旧的 open / accepted / repairSubmitted 之上加上 reassigned（#1685）。
+只重建索引、不改数据；线上若有同一 Assignment 多张处于这些状态的
+Claim（旧规则下 reassigned 期间可以再发起，历史数据可能已经这样），
+`CREATE UNIQUE INDEX` 会失败。
+
+执行迁移前先在目标库跑这条预检 SQL：
+
+```sql
+SELECT assignment_id, array_agg(id||':'||status)
+FROM warranty_claims
+WHERE status IN ('open','accepted','repairSubmitted','reassigned')
+GROUP BY assignment_id HAVING count(*)>1;
+```
+
+- 查出 0 行：直接 `npm run db:migrate`。
+- 查出行：先让另派单确认完成（Claim 变 closed）或取消另派（Claim 退回
+  refused），新开的那张确认完成或取消（closed / refused 都不挡）；哪张
+  该让路以业务判断为准、由人处理，确认预检返回 0 行后再迁移。不要绕过
+  预检硬跑。
+
+迁移文件开头的 DO 守卫会在有冲突数据时抛出带说明的错误（撞索引时
+`drizzle-kit migrate` 本身只返回 exit 1、**不打印原因**，别到日志里找
+解释——先跑上面的预检）。
+
 ## 定位保存期限清理（#212）
 
 Acceptance 满或 Dispute 结案满 90 天的 Assignment，把两组定位

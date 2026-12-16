@@ -6067,6 +6067,115 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     }
   });
 
+  it("reassigned 期间两个连接同时 insert（#1685）：两张都被拒，库里仍只有另派的那一张", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { job, assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    // 被指派的另一名 Worker 要是真实存在的账号（core 用 getUser 校验角色）
+    await repo.createUser({
+      id: "worker-repair",
+      phone: "+64219942001",
+      role: "worker",
+    });
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+    await claims.assignRepair("op-finance", raised.id, "worker-repair", "50.00");
+    expect((await store.get(raised.id))?.status).toBe("reassigned");
+
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const storeB = new PostgresWarrantyClaimStore(poolB);
+      const newClaim = {
+        assignmentId: assignment.id,
+        jobId: job.id,
+        requesterId: "r1",
+        workerId: "w1",
+        description: { text: "Leaking again", lang: "en" },
+        status: "open" as const,
+        raisedAt: CLAIM_NOW,
+      };
+      const results = await Promise.allSettled([
+        store.insert(newClaim),
+        storeB.insert(newClaim),
+      ]);
+      // reassigned 也在挡住发起的状态集合里：两张全部被拒
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(rejected).toHaveLength(2);
+      for (const failure of rejected) {
+        assert(failure?.status === "rejected");
+        expect(failure.reason).toBeInstanceOf(WarrantyClaimAlreadyOpenError);
+      }
+      // 失败路径不留写入：该 Assignment 仍只有另派的那一张
+      const claimsOnAssignment = await store.listByAssignment(assignment.id);
+      expect(claimsOnAssignment.map((claim) => claim.id)).toEqual([raised.id]);
+    } finally {
+      await poolB.end();
+    }
+  });
+
+  it("取消另派后两个连接同时 insert（#1685）：partial unique index 只放一张过，库里只有一张未结 Claim", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { job, assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    await repo.createUser({
+      id: "worker-repair",
+      phone: "+64219942001",
+      role: "worker",
+    });
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+    await claims.assignRepair("op-finance", raised.id, "worker-repair", "50.00");
+    // 取消另派：Claim 退回 refused，挡住发起的状态清掉了
+    await claims.cancelRepair("op-finance", raised.id);
+    expect((await store.get(raised.id))?.status).toBe("refused");
+
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const storeB = new PostgresWarrantyClaimStore(poolB);
+      const newClaim = {
+        assignmentId: assignment.id,
+        jobId: job.id,
+        requesterId: "r1",
+        workerId: "w1",
+        description: { text: "Leaking again", lang: "en" },
+        status: "open" as const,
+        raisedAt: CLAIM_NOW,
+      };
+      const results = await Promise.allSettled([
+        store.insert(newClaim),
+        storeB.insert(newClaim),
+      ]);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      const failure = rejected[0];
+      assert(failure?.status === "rejected");
+      expect(failure.reason).toBeInstanceOf(WarrantyClaimAlreadyOpenError);
+      const saved = fulfilled[0];
+      assert(saved?.status === "fulfilled");
+      // 库里正好两张：退回 refused 的旧张 + 并发下只成一张的新张
+      const claimsOnAssignment = await store.listByAssignment(assignment.id);
+      expect(claimsOnAssignment.map((claim) => claim.id)).toEqual([
+        raised.id,
+        saved.value.id,
+      ]);
+      expect((await store.findOpenByAssignment(assignment.id))?.id).toBe(
+        saved.value.id,
+      );
+    } finally {
+      await poolB.end();
+    }
+  });
+
   it("端到端 + 并发（#331）：refused 的 Claim 两个连接同时 guarantee，恰好一个成功，账本只多两条", async () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);

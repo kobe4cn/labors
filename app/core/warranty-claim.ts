@@ -45,6 +45,22 @@ export const OPEN_WARRANTY_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
 ];
 
 /**
+ * 挡住再发起的状态（#1685，已拍板见 #1483 / #1622）：同一 Assignment 有
+ * Claim 处于其中任一状态时，不能再 raise 新 Claim、也不能对别的 Claim
+ * assignRepair（reassigned 本身在集合里，两张并存的「另派期间再发起」
+ * 一并挡掉）。比 OPEN_WARRANTY_CLAIM_STATUSES 多 reassigned：另派取消
+ * （releaseRepair，Claim 回 refused）或确认完成（closed）之后就放行。
+ * 旧清单不动——原 Worker 待处理徽章、findOpenByAssignment、confirm 的
+ * reassigned 分支都依赖 reassigned 不在旧清单里。
+ */
+export const RAISE_BLOCKING_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
+  "open",
+  "accepted",
+  "repairSubmitted",
+  "reassigned",
+];
+
+/**
  * 运营后台 Claim 队列里的状态（#1544）：等运营处理的 refused /
  * timedOut，以及已另派返修的 reassigned。页面只为这三种状态备了文案。
  */
@@ -180,9 +196,10 @@ export interface WarrantyRecoveryEvent extends NewWarrantyRecoveryEvent {
 /** Warranty Claim 存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。 */
 export interface WarrantyClaimStore {
   /**
-   * 新建 Claim。同一 Assignment 已有未结 Claim（open / accepted /
-   * repairSubmitted）时抛 WarrantyClaimAlreadyOpenError——PostgreSQL 侧
-   * 由 partial unique index 保证，是并发下的最终防线。
+   * 新建 Claim。同一 Assignment 已有挡住发起的 Claim（open / accepted /
+   * repairSubmitted / reassigned，#1685）时抛
+   * WarrantyClaimAlreadyOpenError——PostgreSQL 侧由 partial unique index
+   * 保证，是并发下的最终防线。
    */
   insert(claim: NewWarrantyClaim): Promise<WarrantyClaim>;
   get(id: string): Promise<WarrantyClaim | undefined>;
@@ -391,17 +408,26 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     this.ledger = ledger;
   }
 
-  /** 同步查未结 Claim：insert 里的前置检查不经过 await，检查与写入之间没有交错点。 */
-  private openClaimOf(assignmentId: string): WarrantyClaim | undefined {
+  /**
+   * 同步按状态集合查该 Assignment 的 Claim：insert / assignRepair 的前置
+   * 检查不经过 await，检查与写入之间没有交错点。
+   */
+  private claimOfStatuses(
+    assignmentId: string,
+    statuses: readonly WarrantyClaimStatus[],
+  ): WarrantyClaim | undefined {
     return this.claims.find(
       (claim) =>
         claim.assignmentId === assignmentId &&
-        OPEN_WARRANTY_CLAIM_STATUSES.includes(claim.status),
+        statuses.includes(claim.status),
     );
   }
 
   async insert(claim: NewWarrantyClaim): Promise<WarrantyClaim> {
-    if (this.openClaimOf(claim.assignmentId) !== undefined) {
+    if (
+      this.claimOfStatuses(claim.assignmentId, RAISE_BLOCKING_CLAIM_STATUSES) !==
+      undefined
+    ) {
       throw new WarrantyClaimAlreadyOpenError(claim.assignmentId);
     }
     const saved: WarrantyClaim = {
@@ -538,6 +564,20 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     );
     const found = this.claims.find((claim) => claim.id === claimId);
     if (found === undefined || !expected.includes(found.status)) {
+      return undefined;
+    }
+    // 指派把本张推进 reassigned（挡住发起，#1685）：同一 Assignment 已有
+    // 别的挡住发起的 Claim 时拒绝，返回 undefined——与 PG 撞 partial
+    // unique index 同型（core 转成 WarrantyClaimStateError）。放在上限
+    // 检查之前：PG 上索引冲突发生在 UPDATE 时、先于额度检查，两边一致。
+    if (
+      this.claims.some(
+        (claim) =>
+          claim.id !== claimId &&
+          claim.assignmentId === found.assignmentId &&
+          RAISE_BLOCKING_CLAIM_STATUSES.includes(claim.status),
+      )
+    ) {
       return undefined;
     }
     if (
@@ -779,7 +819,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   async findOpenByAssignment(
     assignmentId: string,
   ): Promise<WarrantyClaim | undefined> {
-    const found = this.openClaimOf(assignmentId);
+    const found = this.claimOfStatuses(assignmentId, OPEN_WARRANTY_CLAIM_STATUSES);
     return found === undefined ? undefined : copyClaim(found);
   }
 
@@ -913,7 +953,7 @@ export class WarrantyPeriodEndedError extends Error {
   }
 }
 
-/** 同一 Assignment 已有未结的 Claim（open / accepted / repairSubmitted）。 */
+/** 同一 Assignment 已有挡住发起的 Claim（RAISE_BLOCKING_CLAIM_STATUSES，#1685）。 */
 export class WarrantyClaimAlreadyOpenError extends Error {
   constructor(assignmentId: string) {
     super(`assignment ${assignmentId} already has an open warranty claim`);
@@ -1306,7 +1346,16 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       ) {
         throw new WarrantyPeriodEndedError(assignmentId);
       }
-      const existing = await store.findOpenByAssignment(assignmentId);
+      // 挡住发起的状态集合比「未结」多 reassigned（#1685）：另派期间
+      // 不能再发起新 Claim。按 Assignment 全量拉回再过滤（PG 只发一条
+      // SQL），findOpenByAssignment 的语义保持旧集合不动。
+      const existing = await store
+        .listByAssignment(assignmentId)
+        .then((claims) =>
+          claims.find((claim) =>
+            RAISE_BLOCKING_CLAIM_STATUSES.includes(claim.status),
+          ),
+        );
       if (existing !== undefined) {
         throw new WarrantyClaimAlreadyOpenError(assignmentId);
       }

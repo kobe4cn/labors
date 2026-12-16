@@ -308,53 +308,66 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     // 锁：guarantee 只在带 cap 时锁（core 总是带），指派恒锁同一行，两边
     // 在同一把锁上排队，「指派 vs guarantee」的并发额度检查才成立
     //（#458；不锁的话两个事务各读各的旧占用，双双放行就超上限）。
-    return this.db.transaction(async (tx) => {
-      const claimRows = await tx
-        .select({ assignmentId: schema.warrantyClaims.assignmentId })
-        .from(schema.warrantyClaims)
-        .where(eq(schema.warrantyClaims.id, claimId));
-      if (claimRows[0] === undefined) return undefined;
-      await tx
-        .select({ id: schema.assignments.id })
-        .from(schema.assignments)
-        .where(eq(schema.assignments.id, claimRows[0].assignmentId))
-        .for("update");
-      // 拿到锁后先做带前置状态的条件 UPDATE，再查占用（顺序与内存实现
-      // 一致）：状态不符时返回 undefined，不因占用已满误抛
-      // GuaranteeAmountError。
-      const rows = await tx
-        .update(schema.warrantyClaims)
-        .set(columnsOf(update))
-        .where(
-          and(
-            eq(schema.warrantyClaims.id, claimId),
-            inArray(schema.warrantyClaims.status, [...expected]),
-          ),
-        )
-        .returning();
-      if (rows[0] === undefined) return undefined;
-      const occupied = await guaranteeOccupiedForJob(tx, cap.jobId);
-      if (occupied + repair.fee > cap.limit) {
-        throw new GuaranteeAmountError(
-          `job ${cap.jobId} already paid ${occupied} cents; this repair would exceed the per-job cap ${cap.limit}`,
-        );
-      }
-      // 指派不写账本（#332 决定 4A）：返修费只在返修单上占用。
-      await tx.insert(schema.warrantyRepairs).values({
-        id: crypto.randomUUID(),
-        claimId: repair.claimId,
-        jobId: repair.jobId,
-        workerId: repair.workerId,
-        fee: repair.fee,
-        status: repair.status,
-        assignedBy: repair.assignedBy,
-        assignedAt: repair.assignedAt,
-        submittedAt: repair.submittedAt,
-        completedAt: repair.completedAt,
-        endedAt: repair.endedAt,
+    try {
+      return await this.db.transaction(async (tx) => {
+        const claimRows = await tx
+          .select({ assignmentId: schema.warrantyClaims.assignmentId })
+          .from(schema.warrantyClaims)
+          .where(eq(schema.warrantyClaims.id, claimId));
+        if (claimRows[0] === undefined) return undefined;
+        await tx
+          .select({ id: schema.assignments.id })
+          .from(schema.assignments)
+          .where(eq(schema.assignments.id, claimRows[0].assignmentId))
+          .for("update");
+        // 拿到锁后先做带前置状态的条件 UPDATE，再查占用（顺序与内存实现
+        // 一致）：状态不符时返回 undefined，不因占用已满误抛
+        // GuaranteeAmountError。
+        const rows = await tx
+          .update(schema.warrantyClaims)
+          .set(columnsOf(update))
+          .where(
+            and(
+              eq(schema.warrantyClaims.id, claimId),
+              inArray(schema.warrantyClaims.status, [...expected]),
+            ),
+          )
+          .returning();
+        if (rows[0] === undefined) return undefined;
+        const occupied = await guaranteeOccupiedForJob(tx, cap.jobId);
+        if (occupied + repair.fee > cap.limit) {
+          throw new GuaranteeAmountError(
+            `job ${cap.jobId} already paid ${occupied} cents; this repair would exceed the per-job cap ${cap.limit}`,
+          );
+        }
+        // 指派不写账本（#332 决定 4A）：返修费只在返修单上占用。
+        await tx.insert(schema.warrantyRepairs).values({
+          id: crypto.randomUUID(),
+          claimId: repair.claimId,
+          jobId: repair.jobId,
+          workerId: repair.workerId,
+          fee: repair.fee,
+          status: repair.status,
+          assignedBy: repair.assignedBy,
+          assignedAt: repair.assignedAt,
+          submittedAt: repair.submittedAt,
+          completedAt: repair.completedAt,
+          endedAt: repair.endedAt,
+        });
+        return claimFromRow(rows[0]);
       });
-      return claimFromRow(rows[0]);
-    });
+    } catch (error) {
+      // 指派把本张推进 reassigned（挡住发起，#1685）：同一 Assignment 已有
+      // 别的挡住发起的 Claim 时，上面的条件 UPDATE 撞 partial unique
+      // index，转成 undefined（core 抛 WarrantyClaimStateError → 路由
+      // 409），不再冒成 500。
+      if (
+        isUniqueViolationOn(error, "warranty_claims_one_open_per_assignment")
+      ) {
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   async getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined> {
