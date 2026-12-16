@@ -147,6 +147,26 @@ describe("调度进程启动即做外部服务配置判定（#1352）", () => {
   });
 });
 
+// #1711：调度进程不需要 SESSION_SECRET、APP_ORIGIN（不传 web，统一判定不查
+// 它们），但 DATABASE_URL 必须配——启动判定放行后，组装（getServerPool）时
+// 缺了以退出码 1 失败、stderr 点名变量（连接串含密码，报错不回显值）。夹具
+// CHILD_BASE_ENV 里 DATABASE_URL 就是空串，这里显式再给一遍。
+describe("调度进程缺 DATABASE_URL（#1711）", () => {
+  it("生产 + DATABASE_URL 为空串：退出码 1，stderr 点名 DATABASE_URL", () => {
+    const { status, stderr } = runScheduler({
+      NODE_ENV: "production",
+      PAYMENT_GATEWAY: "",
+      BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr:
+        "未设置 DATABASE_URL：请配置 PostgreSQL 连接串（本地写在 .env），并先跑 npm run db:migrate 建表\n",
+    });
+  });
+});
+
 // #1454（#1302 的 D3）：短信的 3 个必填项开发和生产都要求，调度进程没有
 // 日志退路——dev 下缺配置同样起不来。报错来自统一判定（短信的规则在
 // app/config/external-services.ts），不是组装时的兜底。
