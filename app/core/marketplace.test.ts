@@ -35,7 +35,10 @@ import {
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import type { Marketplace } from "./marketplace";
-import { EXPIRY_REMINDER_LEAD_MS } from "./marketplace/expiry-reminder";
+import {
+  EXPIRY_REMINDER_LEAD_MS,
+  EXPIRY_REMINDER_MAX_ATTEMPTS,
+} from "./marketplace/expiry-reminder";
 import { preconditionOf } from "./marketplace/shared";
 import {
   CATEGORY_ID,
@@ -10701,6 +10704,99 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     expect(
       (await marketplace.getJob(job.id))?.expiryReminderSentAt,
     ).toEqual(clock.now());
+  });
+
+  it("短信一直失败：同一张 Job 最多尝试 3 次，第 4 轮起不再调 sendSms，放弃日志只打一次且不带手机号", async () => {
+    let sendCalls = 0;
+    const failing: SmsSender = {
+      async sendSms() {
+        sendCalls += 1;
+        throw new Error("sms gateway down");
+      },
+    };
+    const ctx = await setup({ sms: failing });
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const phone = (await ctx.repo.getUser("r1"))?.phone;
+    expect(phone).toBeTruthy();
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
+    ).toBeUndefined();
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 每轮推进 1 小时：5 轮都落在 [start-24h, start) 窗口内，区别只
+    // 在尝试次数是否已达上限
+    const callsPerRound = [1, 1, 1, 0, 0];
+    const attemptsPerRound = [1, 2, 3, 3, 3];
+    for (let round = 0; round < 5; round += 1) {
+      const before = sendCalls;
+      ctx.clock.advance(3600_000);
+      await ctx.marketplace.advanceToNow();
+      expect(sendCalls - before).toBe(callsPerRound[round]);
+      expect(
+        (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
+      ).toBe(attemptsPerRound[round]);
+    }
+
+    // 前 3 轮各有 1 条 send failed 日志，第 3 轮记上限时多 1 条放弃
+    // 日志；第 4 轮起筛选直接跳过，日志也不再新增
+    expect(error).toHaveBeenCalledTimes(4);
+    const givenUp = `expiry reminder given up for job ${job.id} after ${EXPIRY_REMINDER_MAX_ATTEMPTS} attempts`;
+    expect(
+      error.mock.calls.filter((call) => call.join(" ") === givenUp),
+    ).toHaveLength(1);
+    // 所有 error 日志（含放弃日志）都不带手机号（隐私红线）
+    expect(error.mock.calls.flat().join(" ")).not.toContain(phone);
+    // 仍不记送达时间：放弃这个状态由次数表达，不靠 sentAt
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+    error.mockRestore();
+  });
+
+  it("失败 1 次后下一轮成功：照常记 expiryReminderSentAt，expiryReminderAttempts 仍是 1 不清零，之后不再发送（回归）", async () => {
+    const inner = new FakeSmsSender();
+    let failNext = true;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        if (failNext) {
+          failNext = false;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    const ctx = await setup({ sms: flaky });
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 第 1 轮失败：计一次尝试，不记送达时间
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toEqual([]);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
+    ).toBe(1);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+
+    // 第 2 轮成功：照常记送达时间，次数保留不清零
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    const sentAt = ctx.clock.now();
+    const current = await ctx.marketplace.getJob(job.id);
+    expect(current?.expiryReminderSentAt).toEqual(sentAt);
+    expect(current?.expiryReminderAttempts).toBe(1);
+    error.mockRestore();
+
+    // 已记时间：再推进不再发送，次数也不变
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
+    ).toBe(1);
   });
 });
 
