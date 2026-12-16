@@ -77,3 +77,30 @@ output "oneoff_task_definition_family" {
   description = "一次性任务定义的 family：跑迁移与运营账号命令时 run-task --overrides 用它。"
   value       = aws_ecs_task_definition.oneoff.family
 }
+
+# ── 3c：数据层（RDS / S3）────────────────────────────────────────────
+
+output "db_endpoint" {
+  description = "RDS 实例地址：拼 DATABASE_URL 用。"
+  value       = aws_db_instance.main.endpoint
+}
+
+output "db_master_user_secret_arn" {
+  description = "RDS 托管主密码的 secret ARN（manage_master_user_password 由 RDS 建进 Secrets Manager），拼 DATABASE_URL 时从中取用户名密码。"
+  value       = aws_db_instance.main.master_user_secret[0].secret_arn
+}
+
+output "photo_bucket_name" {
+  description = "照片桶名，与任务的 S3_BUCKET 一致。"
+  value       = aws_s3_bucket.photos.bucket
+}
+
+output "photo_iam_user_name" {
+  description = "照片 IAM 用户名：首次部署在控制台给这个用户生成 access key 填进 secret。"
+  value       = aws_iam_user.photos.name
+}
+
+output "sms_iam_user_name" {
+  description = "短信 IAM 用户名：首次部署在控制台给这个用户生成 access key 填进 secret。"
+  value       = aws_iam_user.sms.name
+}

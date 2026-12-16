@@ -65,13 +65,20 @@ const ALLOWED_DOMAINS = [
   "registry.terraform.io",
 ];
 // 文件名（README.md、task.json 等）也长得像域名：按常见扩展名排除。
+// terraform.tfstate 是 Terraform state 的标准文件名（backend 的 key），
+// 同样按文件名放行。
 const FILE_NAME_LIKE =
-  /\.(?:md|tf|tftpl|tfvars|json|ya?ml|sh|ts|js|mjs|hcl|txt)$/;
+  /\.(?:md|tf|tftpl|tfvars|tfstate|json|ya?ml|sh|ts|js|mjs|hcl|txt)$/;
+
+// AWS 资源本身的固定名字（RDS 实例类 db.t4g.micro）也长得像域名：写死
+// 是正常用法（同上面允许的 AWS 服务域名），不算本项目的域名。
+const ALLOWED_DOMAIN_LIKE_NAMES = [/^db\.[a-z0-9]+\.[a-z]{3,6}$/];
 
 function isAllowedDomain(domain: string): boolean {
   const lower = domain.toLowerCase();
   return (
     FILE_NAME_LIKE.test(lower) ||
+    ALLOWED_DOMAIN_LIKE_NAMES.some((pattern) => pattern.test(lower)) ||
     ALLOWED_DOMAINS.some(
       (allowed) => lower === allowed || lower.endsWith(`.${allowed}`),
     )
@@ -346,7 +353,7 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
     expect(findForbiddenIngressForms(bad)).toHaveLength(1);
   });
 
-  it("AWS 服务域名、示例域名本身、文件名不误报", () => {
+  it("AWS 服务域名、示例域名本身、文件名与 AWS 资源固定名不误报", () => {
     const clean = [
       'principal = "ecs-tasks.amazonaws.com"',
       'logs = "logs.ap-southeast-6.amazonaws.com"',
@@ -354,8 +361,12 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
       'source = "registry.terraform.io/hashicorp/aws"',
       'domain_name = "example.com"',
       'doc = "infra/README.md"',
+      'state = "labors/production/terraform.tfstate"',
+      'instance_class = "db.t4g.micro"',
     ].join("\n");
     expect(findHardcodedSecrets(clean)).toEqual([]);
+    // 真实域名的坏样例仍然要红：豁免只放行上面两类固定名字。
+    expect(findHardcodedSecrets('origin = "app.labors.example.co.nz"')).not.toEqual([]);
   });
 
   it("抓到 RDS 安全组直接放行 CIDR 的坏样例", () => {
@@ -1359,5 +1370,671 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
     expect(taskDefinitionsWithoutSharedLocals(clean)).toEqual([]);
     expect(forbiddenResources(clean)).toEqual([]);
     expect(servicesRunningOneoff(clean)).toEqual([]);
+  });
+});
+
+// ── 3c：数据层（RDS / S3 照片桶 / README，#1715）─────────────────────
+// 同一套路：检查函数吃 terraform 文本返回违规列表，README 按 ^## 标题
+// 行比对。RDS 的安全属性（加密、删除保护、私有子网、托管主密码）和
+// 照片桶的最小权限逐项断言，写坏任何一项都要在本节坏样例里变红。
+
+function rdsInstanceBody(tf: string) {
+  return resourceBlocks(tf, "aws_db_instance").find(
+    (block) => block.name === "main",
+  );
+}
+
+/**
+ * RDS 实例块的安全属性：存储加密、删除保护、不公开、Multi-AZ 与备份
+ * 保留来自变量、主密码由 RDS 托管（不写 password）、安全组恰好只挂
+ * RDS 一组；不建自定义参数组（PG 15 起默认参数组 rds.force_ssl = 1，
+ * 自定义组绕开它连接就不强制 TLS 了）。
+ */
+export function rdsInstanceViolations(tf: string): string[] {
+  const violations: string[] = [];
+  const block = rdsInstanceBody(tf);
+  if (block === undefined) return ["没有名为 main 的 aws_db_instance"];
+  const body = block.body;
+  if (!/\bstorage_encrypted\s*=\s*true\b/.test(body)) {
+    violations.push("storage_encrypted 没有置 true");
+  }
+  if (!/\bdeletion_protection\s*=\s*true\b/.test(body)) {
+    violations.push("deletion_protection 没有置 true");
+  }
+  if (!/\bpublicly_accessible\s*=\s*false\b/.test(body)) {
+    violations.push("publicly_accessible 没有置 false");
+  }
+  if (!/\bmulti_az\s*=\s*var\.db_multi_az\b/.test(body)) {
+    violations.push("multi_az 没有来自 var.db_multi_az");
+  }
+  if (
+    !/\bbackup_retention_period\s*=\s*var\.db_backup_retention_days\b/.test(
+      body,
+    )
+  ) {
+    violations.push(
+      "backup_retention_period 没有来自 var.db_backup_retention_days",
+    );
+  }
+  if (!/\bmanage_master_user_password\s*=\s*true\b/.test(body)) {
+    violations.push(
+      "manage_master_user_password 没有置 true：主密码要由 RDS 托管进 Secrets Manager",
+    );
+  }
+  if (/\bpassword\s*=/.test(body)) {
+    violations.push("写了 password（会进 state），必须用托管主密码");
+  }
+  const securityGroups = body.match(/\bvpc_security_group_ids\s*=\s*\[([^\]]*)\]/);
+  if (securityGroups === null) {
+    violations.push("没有 vpc_security_group_ids");
+  } else if (securityGroups[1].trim() !== "aws_security_group.rds.id") {
+    violations.push(
+      "vpc_security_group_ids 没有恰好只挂 aws_security_group.rds.id",
+    );
+  }
+  if (!/engine\s*=\s*"postgres"/.test(body)) {
+    violations.push('engine 不是 "postgres"');
+  }
+  if (resourceBlocks(tf, "aws_db_parameter_group").length > 0) {
+    violations.push("建了自定义参数组，会绕开默认参数组的 rds.force_ssl");
+  }
+  return violations;
+}
+
+/**
+ * db 子网组必须只用私有子网（aws_subnet.private 是 count 型，用展平
+ * 表达式引用）。
+ */
+export function dbSubnetGroupViolations(tf: string): string[] {
+  const block = resourceBlocks(tf, "aws_db_subnet_group").find(
+    (b) => b.name === "main",
+  );
+  if (block === undefined) return ["没有名为 main 的 aws_db_subnet_group"];
+  if (!/subnet_ids\s*=\s*aws_subnet\.private\[\*\]\.id/.test(block.body)) {
+    return ["db 子网组没有只用 aws_subnet.private（RDS 必须放私有子网）"];
+  }
+  return [];
+}
+
+/**
+ * db_backup_retention_days 的 validation 必须要求 >= 1：0 天等于没有
+ * 备份。
+ */
+export function dbBackupRetentionValidationViolations(tf: string): string[] {
+  const block = [...tf.matchAll(VARIABLE_BLOCK)].find(
+    (match) => match[1] === "db_backup_retention_days",
+  );
+  if (block === undefined) return ["没有 db_backup_retention_days 变量"];
+  const validation = VALIDATION_BLOCK.exec(block[2])?.[1];
+  if (validation === undefined) {
+    return ["db_backup_retention_days 没有 validation 块"];
+  }
+  if (!/>=\s*1\b/.test(validation)) {
+    return ["db_backup_retention_days 的 validation 没有要求 >= 1"];
+  }
+  return [];
+}
+
+/**
+ * 照片桶本体与配套资源：桶名来自变量、公网访问四项全堵、
+ * BucketOwnerEnforced、默认 AES256 加密、版本化状态由变量开关。
+ */
+export function photoBucketViolations(tf: string): string[] {
+  const violations: string[] = [];
+  const bucket = resourceBlocks(tf, "aws_s3_bucket").find(
+    (b) => b.name === "photos",
+  );
+  if (bucket === undefined) return ["没有名为 photos 的 aws_s3_bucket"];
+  if (!/\bbucket\s*=\s*var\.photo_bucket_name\b/.test(bucket.body)) {
+    violations.push("照片桶名没有来自 var.photo_bucket_name");
+  }
+
+  const publicAccessBlock = resourceBlocks(
+    tf,
+    "aws_s3_bucket_public_access_block",
+  ).find((b) => b.name === "photos");
+  if (publicAccessBlock === undefined) {
+    violations.push("没有 aws_s3_bucket_public_access_block.photos");
+  } else {
+    for (const flag of [
+      "block_public_acls",
+      "block_public_policy",
+      "ignore_public_acls",
+      "restrict_public_buckets",
+    ]) {
+      if (!new RegExp(`\\b${flag}\\s*=\\s*true\\b`).test(publicAccessBlock.body)) {
+        violations.push(`公网访问阻断 ${flag} 没有置 true`);
+      }
+    }
+  }
+
+  const ownership = resourceBlocks(tf, "aws_s3_bucket_ownership_controls").find(
+    (b) => b.name === "photos",
+  );
+  if (ownership === undefined) {
+    violations.push("没有 aws_s3_bucket_ownership_controls.photos");
+  } else if (
+    !/object_ownership\s*=\s*"BucketOwnerEnforced"/.test(ownership.body)
+  ) {
+    violations.push("object_ownership 不是 BucketOwnerEnforced");
+  }
+
+  const sse = resourceBlocks(
+    tf,
+    "aws_s3_bucket_server_side_encryption_configuration",
+  ).find((b) => b.name === "photos");
+  if (sse === undefined) {
+    violations.push("没有照片桶的默认服务端加密配置");
+  } else if (!/sse_algorithm\s*=\s*"AES256"/.test(sse.body)) {
+    violations.push('默认服务端加密不是 "AES256"');
+  }
+
+  const versioning = resourceBlocks(tf, "aws_s3_bucket_versioning").find(
+    (b) => b.name === "photos",
+  );
+  if (versioning === undefined) {
+    violations.push("没有 aws_s3_bucket_versioning.photos");
+  } else if (
+    !/status\s*=\s*var\.photo_bucket_versioning\s*\?\s*"Enabled"\s*:\s*"Suspended"/.test(
+      versioning.body,
+    )
+  ) {
+    violations.push("版本化状态没有由 var.photo_bucket_versioning 开关");
+  }
+  return violations;
+}
+
+/**
+ * 桶策略必须按 aws:SecureTransport = "false" 一律 Deny s3:*，覆盖桶
+ * 本身与全部对象。
+ */
+export function photoBucketPolicyViolations(tf: string): string[] {
+  const block = resourceBlocks(tf, "aws_s3_bucket_policy").find(
+    (b) => b.name === "photos",
+  );
+  if (block === undefined) return ["没有 aws_s3_bucket_policy.photos"];
+  const body = block.body;
+  const violations: string[] = [];
+  if (!/Effect\s*=\s*"Deny"/.test(body)) {
+    violations.push('桶策略没有 Effect = "Deny" 的语句');
+  }
+  if (!/"aws:SecureTransport"\s*=\s*"false"/.test(body)) {
+    violations.push('桶策略没有按 aws:SecureTransport = "false" 拒绝明文访问');
+  }
+  if (!/Action\s*=\s*"s3:\*"/.test(body)) {
+    violations.push('桶策略 Deny 的 Action 不是 "s3:*"');
+  }
+  if (!/\$\{aws_s3_bucket\.photos\.arn\}\/\*/.test(body)) {
+    violations.push("桶策略 Resource 没有覆盖桶对象的 /*");
+  }
+  if (!/Resource\s*=\s*\[[^\]]*aws_s3_bucket\.photos\.arn/.test(body)) {
+    violations.push("桶策略 Resource 没有覆盖桶本身");
+  }
+  return violations;
+}
+
+/**
+ * 照片 IAM 用户的策略最小授权：Action 恰好 GetObject + PutObject 两项，
+ * Resource 只有本桶对象；不给桶级操作、不给删除。
+ */
+export function photoIamUserPolicyViolations(tf: string): string[] {
+  const violations: string[] = [];
+  if (resourceBlocks(tf, "aws_iam_user").find((b) => b.name === "photos") === undefined) {
+    violations.push("没有 aws_iam_user.photos");
+  }
+  const policy = resourceBlocks(tf, "aws_iam_user_policy").find(
+    (b) => b.name === "photos_rw",
+  );
+  if (policy === undefined) {
+    violations.push("没有 aws_iam_user_policy.photos_rw");
+    return violations;
+  }
+  const actionList = policy.body.match(/Action\s*=\s*\[([^\]]*)\]/);
+  if (actionList === null) {
+    violations.push("照片用户策略的 Action 不是列表");
+  } else {
+    const items = actionList[1]
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (
+      items.length !== 2 ||
+      !items.includes('"s3:GetObject"') ||
+      !items.includes('"s3:PutObject"')
+    ) {
+      violations.push(
+        `照片用户策略的 Action 不是恰好 "s3:GetObject"、"s3:PutObject" 两项（${items.join("、")}）`,
+      );
+    }
+  }
+  const resource = policy.body.match(/Resource\s*=\s*"([^"]*)"/);
+  if (resource === null || resource[1] !== "${aws_s3_bucket.photos.arn}/*") {
+    violations.push("照片用户策略的 Resource 不是只有本桶对象的 /*");
+  }
+  return violations;
+}
+
+/**
+ * versions.tf 的 required_version 必须 >= 1.10：S3 原生锁
+ * （backend 的 use_lockfile）1.10 起才有，两处要一致。
+ */
+export function requiredVersionViolations(tf: string): string[] {
+  const match = tf.match(/required_version\s*=\s*"([^"]+)"/);
+  if (match === null) return ["没有 required_version"];
+  if (!/>=\s*1\.10/.test(match[1])) {
+    return [
+      `required_version 是 ${match[1]}，state 的 S3 原生锁（use_lockfile）需要 >= 1.10`,
+    ];
+  }
+  return [];
+}
+
+// README 必须有的节（验收 3），按 ^## 标题行整行比对。
+const REQUIRED_README_SECTIONS = [
+  "需要人准备",
+  "远端 state 初始化",
+  "首次 apply 顺序",
+  "预估月成本",
+  "区域",
+  "本地检查（不需要 AWS 凭证）",
+];
+
+export function readmeSectionViolations(readme: string): string[] {
+  const headings = [...readme.matchAll(/^## (.+)$/gm)].map(
+    (match) => match[1].trim(),
+  );
+  return REQUIRED_README_SECTIONS.filter(
+    (section) => !headings.includes(section),
+  ).map((section) => `README 缺少「${section}」一节`);
+}
+
+// 首次部署的关键步骤必须在 README 里写出来：S3 原生锁、ACM 两步 apply、
+// 提交版本锁、两个服务各一次强制重新部署、DATABASE_URL 的 TLS 现状
+//（接法等 #1716）。
+export function readmeContentViolations(readme: string): string[] {
+  const violations: string[] = [];
+  const requiredStrings = [
+    "use_lockfile=true",
+    "-target=aws_acm_certificate.app",
+    ".terraform.lock.hcl",
+    "--service <web_service_name>",
+    "--service <scheduler_service_name>",
+    "--force-new-deployment",
+    "#1716",
+  ];
+  for (const needle of requiredStrings) {
+    if (!readme.includes(needle)) {
+      violations.push(`README 缺少关键内容「${needle}」`);
+    }
+  }
+  return violations;
+}
+
+function readInfraReadme(): string {
+  return readFileSync(
+    fileURLToPath(new URL("../infra/README.md", import.meta.url)),
+    "utf8",
+  );
+}
+
+describe("infra/ 约定：数据层（3c：RDS / S3 / README）", () => {
+  // 先防空跑：块数与名字对上，下面的否定断言才不是空过。
+  it("解析出的 RDS 与照片桶资源各恰好 1 个（防空跑）", () => {
+    const tf = readTfSources();
+    expect(
+      resourceBlocks(tf, "aws_db_instance").map((block) => block.name),
+    ).toEqual(["main"]);
+    expect(
+      resourceBlocks(tf, "aws_db_subnet_group").map((block) => block.name),
+    ).toEqual(["main"]);
+    expect(
+      resourceBlocks(tf, "aws_s3_bucket").map((block) => block.name),
+    ).toEqual(["photos"]);
+  });
+
+  it("RDS：加密、删除保护、私有、备份与 Multi-AZ 来自变量、托管主密码、只挂 RDS 安全组", () => {
+    const tf = readTfSources();
+    expect(rdsInstanceViolations(tf)).toEqual([]);
+    expect(dbSubnetGroupViolations(tf)).toEqual([]);
+    expect(dbBackupRetentionValidationViolations(tf)).toEqual([]);
+  });
+
+  it("照片桶：公网访问四项全堵、BucketOwnerEnforced、默认加密、版本化由变量开关、策略拒绝非 TLS", () => {
+    const tf = readTfSources();
+    expect(photoBucketViolations(tf)).toEqual([]);
+    expect(photoBucketPolicyViolations(tf)).toEqual([]);
+    expect(photoIamUserPolicyViolations(tf)).toEqual([]);
+  });
+
+  it("不建 access key 资源（照片与短信用户的 key 都由人在控制台生成）", () => {
+    expect(forbiddenResources(readTfSources())).toEqual([]);
+  });
+
+  it("required_version >= 1.10（state 的 S3 原生锁）", () => {
+    expect(requiredVersionViolations(readTfSources())).toEqual([]);
+  });
+
+  it("README 的节与关键部署步骤都在", () => {
+    const readme = readInfraReadme();
+    expect(readmeSectionViolations(readme)).toEqual([]);
+    expect(readmeContentViolations(readme)).toEqual([]);
+  });
+});
+
+describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
+  const RDS_SAFE = [
+    'resource "aws_db_instance" "main" {',
+    '  identifier     = "labors-production-db"',
+    '  engine         = "postgres"',
+    "  storage_encrypted       = true",
+    "  deletion_protection     = true",
+    "  publicly_accessible     = false",
+    "  multi_az                = var.db_multi_az",
+    "  backup_retention_period = var.db_backup_retention_days",
+    "  manage_master_user_password = true",
+    "  vpc_security_group_ids      = [aws_security_group.rds.id]",
+    "}",
+  ].join("\n");
+
+  it.each([
+    [
+      "关掉删除保护",
+      RDS_SAFE.replace("deletion_protection     = true", "deletion_protection     = false"),
+      rdsInstanceViolations,
+      "deletion_protection",
+    ],
+    [
+      "开放公网访问",
+      RDS_SAFE.replace("publicly_accessible     = false", "publicly_accessible     = true"),
+      rdsInstanceViolations,
+      "publicly_accessible",
+    ],
+    [
+      "安全组挂成 ECS 的",
+      RDS_SAFE.replace(
+        "aws_security_group.rds.id",
+        "aws_security_group.ecs.id",
+      ),
+      rdsInstanceViolations,
+      "vpc_security_group_ids",
+    ],
+    [
+      "主密码写进代码（会进 state）",
+      RDS_SAFE.replace(
+        "manage_master_user_password = true",
+        'password = "replace-me"',
+      ),
+      rdsInstanceViolations,
+      "password",
+    ],
+    [
+      "备份保留的 validation 放宽到 0",
+      [
+        'variable "db_backup_retention_days" {',
+        "  type    = number",
+        "  default = 7",
+        "",
+        "  validation {",
+        "    condition     = var.db_backup_retention_days >= 0",
+        '    error_message = "放宽了"',
+        "  }",
+        "}",
+      ].join("\n"),
+      dbBackupRetentionValidationViolations,
+      ">= 1",
+    ],
+    [
+      "db 子网组用了公有子网",
+      [
+        'resource "aws_db_subnet_group" "main" {',
+        "  subnet_ids = aws_subnet.public[*].id",
+        "}",
+      ].join("\n"),
+      dbSubnetGroupViolations,
+      "aws_subnet.private",
+    ],
+    [
+      "公网访问阻断缺 block_public_acls",
+      [
+        'resource "aws_s3_bucket" "photos" {',
+        "  bucket = var.photo_bucket_name",
+        "}",
+        "",
+        'resource "aws_s3_bucket_public_access_block" "photos" {',
+        "  bucket                  = aws_s3_bucket.photos.id",
+        "  block_public_policy     = true",
+        "  ignore_public_acls      = true",
+        "  restrict_public_buckets = true",
+        "}",
+      ].join("\n"),
+      photoBucketViolations,
+      "block_public_acls",
+    ],
+    [
+      "版本化写死 Enabled（不受变量开关）",
+      [
+        'resource "aws_s3_bucket" "photos" {',
+        "  bucket = var.photo_bucket_name",
+        "}",
+        "",
+        'resource "aws_s3_bucket_versioning" "photos" {',
+        "  bucket = aws_s3_bucket.photos.id",
+        "",
+        "  versioning_configuration {",
+        '    status = "Enabled"',
+        "  }",
+        "}",
+      ].join("\n"),
+      photoBucketViolations,
+      "photo_bucket_versioning",
+    ],
+    [
+      "照片用户策略多了 s3:DeleteObject",
+      [
+        'resource "aws_iam_user_policy" "photos_rw" {',
+        '  name = "photos-read-write"',
+        "  user = aws_iam_user.photos.name",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]',
+        '        Resource = "${aws_s3_bucket.photos.arn}/*"',
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      photoIamUserPolicyViolations,
+      "Action",
+    ],
+    [
+      "照片用户策略的 Resource 放宽到全部资源",
+      [
+        'resource "aws_iam_user_policy" "photos_rw" {',
+        '  name = "photos-read-write"',
+        "  user = aws_iam_user.photos.name",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["s3:GetObject", "s3:PutObject"]',
+        '        Resource = "*"',
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      photoIamUserPolicyViolations,
+      "Resource",
+    ],
+    [
+      "桶策略少了拒绝明文访问的语句",
+      [
+        'resource "aws_s3_bucket_policy" "photos" {',
+        "  bucket = aws_s3_bucket.photos.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Sid       = "AllowAppOnly"',
+        '        Effect    = "Allow"',
+        '        Principal = { AWS = "arn:aws:iam::123456789012:user/photos" }',
+        '        Action    = "s3:*"',
+        "        Resource  = [aws_s3_bucket.photos.arn, \"${aws_s3_bucket.photos.arn}/*\"]",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      photoBucketPolicyViolations,
+      "SecureTransport",
+    ],
+    [
+      "required_version 退回 1.6（S3 原生锁要 1.10）",
+      'terraform {\n  required_version = ">= 1.6"\n}',
+      requiredVersionViolations,
+      "1.10",
+    ],
+    [
+      "建了 access key 资源",
+      'resource "aws_iam_access_key" "photos" {\n  user = aws_iam_user.photos.name\n}',
+      forbiddenResources,
+      "aws_iam_access_key",
+    ],
+  ])("抓到 %s", (_name, sample, check, needle) => {
+    const violations = check(sample);
+    expect(
+      violations.some((violation) => violation.includes(needle)),
+      violations.join("；"),
+    ).toBe(true);
+  });
+
+  it("README 缺节或缺关键步骤要变红", () => {
+    const full = [
+      "前言",
+      "## 需要人准备",
+      "## 远端 state 初始化",
+      "## 首次 apply 顺序",
+      "### DATABASE_URL 与 TLS（见 #1716）",
+      "## 预估月成本",
+      "## 区域",
+      "## 本地检查（不需要 AWS 凭证）",
+      "use_lockfile=true 与 -target=aws_acm_certificate.app、提交 .terraform.lock.hcl",
+      "--service <web_service_name> --force-new-deployment",
+      "--service <scheduler_service_name> --force-new-deployment",
+    ].join("\n");
+    expect(readmeSectionViolations(full)).toEqual([]);
+    expect(readmeContentViolations(full)).toEqual([]);
+    expect(readmeSectionViolations(full.replace("## 区域", "## 保留区域"))).not.toEqual([]);
+    expect(
+      readmeContentViolations(
+        full
+          .replace("web_service_name> --force-new-deployment", "web_service_name> 重新部署")
+          .replace("scheduler_service_name> --force-new-deployment", "scheduler_service_name> 重新部署"),
+      ),
+    ).not.toEqual([]);
+  });
+
+  it("干净文本不误报：完整的 3c 资源与注释里提到的资源名", () => {
+    const clean = [
+      RDS_SAFE,
+      "",
+      'resource "aws_db_subnet_group" "main" {',
+      "  subnet_ids = aws_subnet.private[*].id",
+      "}",
+      "",
+      "# 主密码由 RDS 托管，不建 aws_secretsmanager_secret 与 aws_iam_access_key；",
+      "# 不建自定义参数组，默认参数组开着 rds.force_ssl。",
+      "",
+      'resource "aws_s3_bucket" "photos" {',
+      "  bucket = var.photo_bucket_name",
+      "}",
+      "",
+      'resource "aws_s3_bucket_public_access_block" "photos" {',
+      "  bucket                  = aws_s3_bucket.photos.id",
+      "  block_public_acls       = true",
+      "  block_public_policy     = true",
+      "  ignore_public_acls      = true",
+      "  restrict_public_buckets = true",
+      "}",
+      "",
+      'resource "aws_s3_bucket_versioning" "photos" {',
+      "  bucket = aws_s3_bucket.photos.id",
+      "",
+      "  versioning_configuration {",
+      '    status = var.photo_bucket_versioning ? "Enabled" : "Suspended"',
+      "  }",
+      "}",
+      "",
+      'resource "aws_s3_bucket_ownership_controls" "photos" {',
+      "  bucket = aws_s3_bucket.photos.id",
+      "",
+      "  rule {",
+      '    object_ownership = "BucketOwnerEnforced"',
+      "  }",
+      "}",
+      "",
+      'resource "aws_s3_bucket_server_side_encryption_configuration" "photos" {',
+      "  bucket = aws_s3_bucket.photos.id",
+      "",
+      "  rule {",
+      "    apply_server_side_encryption_by_default {",
+      '      sse_algorithm = "AES256"',
+      "    }",
+      "  }",
+      "}",
+      "",
+      'resource "aws_s3_bucket_policy" "photos" {',
+      "  bucket = aws_s3_bucket.photos.id",
+      "",
+      "  policy = jsonencode({",
+      '    Version = "2012-10-17"',
+      "    Statement = [",
+      "      {",
+      '        Sid       = "DenyInsecureTransport"',
+      '        Effect    = "Deny"',
+      '        Principal = "*"',
+      '        Action    = "s3:*"',
+      '        Resource  = [aws_s3_bucket.photos.arn, "${aws_s3_bucket.photos.arn}/*"]',
+      "        Condition = {",
+      '          Bool = { "aws:SecureTransport" = "false" }',
+      "        }",
+      "      }",
+      "    ]",
+      "  })",
+      "}",
+      "",
+      'resource "aws_iam_user" "photos" {',
+      '  name = "labors-production-photos"',
+      "}",
+      "",
+      'resource "aws_iam_user_policy" "photos_rw" {',
+      '  name = "photos-read-write"',
+      "  user = aws_iam_user.photos.name",
+      "",
+      "  policy = jsonencode({",
+      '    Version = "2012-10-17"',
+      "    Statement = [",
+      "      {",
+      '        Effect   = "Allow"',
+      '        Action   = ["s3:GetObject", "s3:PutObject"]',
+      '        Resource = "${aws_s3_bucket.photos.arn}/*"',
+      "      }",
+      "    ]",
+      "  })",
+      "}",
+    ].join("\n");
+    expect(rdsInstanceViolations(clean)).toEqual([]);
+    expect(dbSubnetGroupViolations(clean)).toEqual([]);
+    expect(photoBucketViolations(clean)).toEqual([]);
+    expect(photoBucketPolicyViolations(clean)).toEqual([]);
+    expect(photoIamUserPolicyViolations(clean)).toEqual([]);
+    expect(forbiddenResources(clean)).toEqual([]);
   });
 });

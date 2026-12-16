@@ -129,6 +129,61 @@ variable "photo_bucket_name" {
   type        = string
 }
 
+# ── 3c：数据层（RDS / S3）────────────────────────────────────────────
+
+variable "db_engine_version" {
+  description = "RDS PostgreSQL 引擎大版本，与 CI 的 PostgreSQL 17 一致。"
+  type        = string
+  default     = "17"
+}
+
+variable "db_instance_class" {
+  description = "RDS 实例类。"
+  type        = string
+  default     = "db.t4g.micro"
+}
+
+variable "db_allocated_storage" {
+  description = "RDS 初始分配的存储 GiB。"
+  type        = number
+  default     = 20
+}
+
+variable "db_max_allocated_storage" {
+  description = "RDS 存储自动扩容的上限 GiB。"
+  type        = number
+  default     = 100
+}
+
+variable "db_username" {
+  description = "RDS 主用户名。密码由 RDS 托管进 Secrets Manager（manage_master_user_password），不进代码与 state。"
+  type        = string
+  default     = "labors_admin"
+}
+
+variable "db_multi_az" {
+  description = "RDS 是否开 Multi-AZ（可用性更高，实例与存储费用约翻倍）。"
+  type        = bool
+  default     = false
+}
+
+variable "db_backup_retention_days" {
+  description = "RDS 自动备份保留天数。"
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.db_backup_retention_days >= 1
+    error_message = "备份保留至少 1 天：0 天等于没有备份，误删数据找不回来。"
+  }
+}
+
+variable "photo_bucket_versioning" {
+  description = "照片桶是否开版本化（误删可恢复，存储费用随版本数增加）。"
+  type        = bool
+  default     = false
+}
+
 variable "sms_region" {
   description = "AWS 短信区域，与开发环境 AWS_SMS_REGION 的默认值一致（见环境变量样例文件）。"
   type        = string
