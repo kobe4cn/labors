@@ -68,7 +68,7 @@ resource "aws_cloudwatch_log_metric_filter" "ops_alert" {
   # 约定测试守住）：方括号不放进引号，空格分隔的模式会把 [ ] 当成字段
   # 语法；末尾不加空格——无字段的 key（如 stripe-webhook-signature-
   # invalid）整行到 key 就结束。
-  pattern        = "\"[ops-alert] ${each.value.key}\""
+  pattern = "\"[ops-alert] ${each.value.key}\""
 
   # 两个日志组发布到同一个指标（namespace 与 metric 名都是 key），
   # 不设 default_value——没有日志就不出数据点，告警靠
