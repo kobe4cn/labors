@@ -23,7 +23,10 @@ jobs:
     # 有 DATABASE_URL 就不会跳过。
     services:
       postgres:
-        image: pgvector/pgvector:pg17-trixie
+        # 从 mirror.gcr.io（Google 的 Docker Hub 官方缓存）拉，内容与
+        # docker.io 同一摘要；直连 Docker Hub 匿名拉取会被 429 限流，
+        # check 作业在跑测试前就失败（2026-12-17 连续多次）。
+        image: mirror.gcr.io/pgvector/pgvector:pg17-trixie
         env:
           POSTGRES_USER: labors
           POSTGRES_PASSWORD: labors
