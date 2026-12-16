@@ -5098,6 +5098,172 @@ export function repositoryContract(
       });
     });
 
+    it("listPayoutLinesForWorker 只返回该 Worker 的批次行，账号只有掩码、拿不到完整账号与户名（#1704）", async () => {
+      // payout_lines 的 worker_id 带 FK：契约用真实用户（与上面的批次用例同法）。
+      const workerA = await repo.createUser({
+        phone: "+64211234521",
+        role: "worker",
+      });
+      const workerB = await repo.createUser({
+        phone: "+64211234522",
+        role: "worker",
+      });
+      // payout_line_results 的 operator_id 也带 FK：登记结果用真实 operator。
+      const operator = await repo.createUser({
+        phone: "+64211234524",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      const accountA = "01-0123-4567890-12";
+      const accountB = "03-9876-5432109-00";
+      const secondAt = new Date(PUBLISHED_AT.getTime() + 60_000);
+
+      const first = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: operator.id },
+        [
+          {
+            workerId: workerA.id,
+            amount: 100,
+            recovered: 0,
+            accountName: "A Ngata",
+            accountNumber: accountA,
+            payableEntryIds: ["e1"],
+          },
+          {
+            workerId: workerB.id,
+            amount: 200,
+            recovered: 0,
+            accountName: "B Rotorua",
+            accountNumber: accountB,
+            payableEntryIds: [],
+          },
+          {
+            workerId: workerA.id,
+            amount: 150,
+            recovered: 25,
+            accountName: "A Ngata",
+            accountNumber: accountA,
+            payableEntryIds: ["e2"],
+          },
+        ],
+        [],
+      );
+      const second = await repo.savePayoutWithLines(
+        { at: secondAt, operatorId: "operator-1" },
+        [
+          {
+            workerId: workerA.id,
+            amount: 300,
+            recovered: 0,
+            accountName: "A Ngata",
+            accountNumber: accountA,
+            payableEntryIds: ["e3"],
+          },
+        ],
+        [],
+      );
+      // A 在第一批的第一行登记已转账：状态要跟着读出来。
+      await repo.recordPayoutLineResult(
+        {
+          payoutLineId: first.lines[0]!.id,
+          outcome: "paid",
+          operatorId: operator.id,
+          at: secondAt,
+        },
+        [],
+      );
+      // savePayout 的老批次不产生批次行（与 listPayoutLines 同一约定）。
+      await repo.savePayout({
+        at: new Date(PUBLISHED_AT.getTime() + 120_000),
+        operatorId: operator.id,
+        lines: [{ workerId: workerA.id, amount: 1, reference: "legacy" }],
+      });
+
+      // 先断言行数与归属（都是 A 的、恰好本人的行数），再断言内容。
+      const mine = await repo.listPayoutLinesForWorker(workerA.id);
+      expect(mine).toHaveLength(3);
+      for (const line of mine) {
+        expect(line.workerId).toBe(workerA.id);
+      }
+      // 按批次 seq、行号排序；批次时刻与序号连带返回，行状态跟登记走。
+      expect(mine).toEqual([
+        {
+          id: first.lines[0]!.id,
+          payoutId: first.payout.id,
+          lineNo: 1,
+          workerId: workerA.id,
+          amount: 100,
+          recovered: 0,
+          status: "paid",
+          accountNumberMasked: maskNzBankAccount(accountA),
+          payableEntryIds: ["e1"],
+          payoutAt: PUBLISHED_AT,
+          payoutSeq: first.payout.seq,
+        },
+        {
+          id: first.lines[2]!.id,
+          payoutId: first.payout.id,
+          lineNo: 3,
+          workerId: workerA.id,
+          amount: 150,
+          recovered: 25,
+          status: "pending",
+          accountNumberMasked: maskNzBankAccount(accountA),
+          payableEntryIds: ["e2"],
+          payoutAt: PUBLISHED_AT,
+          payoutSeq: first.payout.seq,
+        },
+        {
+          id: second.lines[0]!.id,
+          payoutId: second.payout.id,
+          lineNo: 1,
+          workerId: workerA.id,
+          amount: 300,
+          recovered: 0,
+          status: "pending",
+          accountNumberMasked: maskNzBankAccount(accountA),
+          payableEntryIds: ["e3"],
+          payoutAt: secondAt,
+          payoutSeq: second.payout.seq,
+        },
+      ]);
+      // 类型上没有完整账号与户名（键不存在），序列化结果里也不出现
+      // 两个 Worker 的完整账号和户名字符串。
+      for (const line of mine) {
+        expect(Object.keys(line)).not.toContain("accountNumber");
+        expect(Object.keys(line)).not.toContain("accountName");
+      }
+      const serialized = JSON.stringify(mine);
+      expect(serialized).not.toContain(accountA);
+      expect(serialized).not.toContain(accountB);
+      expect(serialized).not.toContain("A Ngata");
+      expect(serialized).not.toContain("B Rotorua");
+
+      // 别的 Worker 读到的是自己的行（含另一批），掩码按自己的账号算。
+      const theirs = await repo.listPayoutLinesForWorker(workerB.id);
+      expect(theirs).toHaveLength(1);
+      expect(theirs[0]).toEqual({
+        id: first.lines[1]!.id,
+        payoutId: first.payout.id,
+        lineNo: 2,
+        workerId: workerB.id,
+        amount: 200,
+        recovered: 0,
+        status: "pending",
+        accountNumberMasked: maskNzBankAccount(accountB),
+        payableEntryIds: [],
+        payoutAt: PUBLISHED_AT,
+        payoutSeq: first.payout.seq,
+      });
+
+      // 没有批次行的 Worker 返回空数组。
+      const workerC = await repo.createUser({
+        phone: "+64211234523",
+        role: "worker",
+      });
+      expect(await repo.listPayoutLinesForWorker(workerC.id)).toEqual([]);
+    });
+
     it("savePayoutWithLines 行为空数组时建出没有行的批次（#1307）", async () => {
       const { payout, lines } = await repo.savePayoutWithLines(
         { at: PUBLISHED_AT, operatorId: "operator-1" },

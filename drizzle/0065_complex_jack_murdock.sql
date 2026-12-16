@@ -1,0 +1,1 @@
+CREATE INDEX "payout_lines_worker_id_idx" ON "payout_lines" USING btree ("worker_id");
