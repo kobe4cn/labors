@@ -1088,77 +1088,171 @@ npx tsx scripts/check-legal-final.ts
 false`）。备份保留期的取值与成本见 `infra/README.md`；照片桶的误删
 恢复见下面「照片误删恢复」。
 
-### 从备份恢复到新库
+### 恢复前先知道的几件事
 
-RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧库。推荐用
-回原 identifier（`<project>-<environment>-db`，Terraform state 记录的
-就是它）：先把旧库改名让出 identifier，恢复出来的新库顶上原名，
-Terraform state 与配置就还对得上（完整步骤见本节末尾「收尾」）。先记
-住三件事：
+RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧库。下面分两条
+流程：**演练**（恢复到临时库、只核对、不切换）与**事故切换**（用恢复
+出的库替换生产库）。演练绝不能走事故切换的步骤——那会把生产切到恢复
+点上，演练期间的真实写入（账本、打款）全部丢失。
 
-- **恢复时间点之后写进旧库的数据会丢**：演练取开始演练前的时刻当恢复
-  点，演练期间新写的数据在恢复出的库里本来就没有；事故里取旧库最后一次
-  可用状态。不要为了「保住恢复点之后的写入」把 Web 停站——那些写入换
-  不回来，只会白停；要压停的只有调度服务（切换步骤第 1 步）。
+- **恢复时间点之后写进旧库的数据会丢**：事故切换时要先选准时间点，切
+  过去以后旧库上更晚的写入不会自动带过来。
 - **恢复出的库不继承实例的部分设置**：子网组、安全组、公开访问、删除
   保护、快照打标这几项要在恢复命令里显式带上；Multi-AZ 按原实例的
   `db_multi_az` 变量值决定带不带 `--multi-az`。
-- **identifier 相同，完整主机名也会变**：RDS endpoint 中间的随机段是
-  建实例时生成的，恢复出的库要取新的 endpoint 地址换进连接串（见
-  「切连接串」）。
+- **主密码不是托管的**：PostgreSQL 恢复时不能带
+  `--manage-master-user-password`（AWS CLI 文档：该参数 "Applies to RDS
+  for Oracle only"）。恢复出的库主用户与密码就是恢复时间点源库上的那
+  一个（数据在库里），所以应用现有 `DATABASE_URL` 里的密码先照常可用；
+  重新托管交给 Terraform（见事故切换第 6 步），**不要**手动执行
+  `modify-db-instance --manage-master-user-password`——那样新生成的
+  secret 默认每 7 天自动轮换，Terraform 里关轮换的资源还指着旧库的
+  secret，几天后应用就连不上库。
+- **endpoint 由 identifier 决定**：RDS 的主机名是
+  `<identifier>.<账号与区域固定段>.<区域>.rds.amazonaws.com`。旧库改名
+  后旧主机名立即失效（AWS：改名时 "the old DNS name … is immediately
+  deleted"，实例会重启）；用原 identifier 恢复出的新库沿用原主机名，
+  `DATABASE_URL` 的主机部分不用改。也正因为这样，新库一变成 available，
+  还在跑的服务就会直接写进去——事故切换必须**先停写**再改名和恢复。
+- **连接**：库在私有子网里，连接方式与 TLS 参数一律照
+  `infra/README.md` 的「DATABASE_URL 与 TLS」一节（现状与后续见
+  #1716），这里不另写一套。
 
-按时间点恢复（PITR）。下面的命令以推荐路径为准——新库顶上原 identifier；
-旧库还占着这个 identifier（没删也没改名）时，先按本节末尾「收尾」
-第 1 步把它改名，再回来跑恢复：
+### 演练：恢复到临时库并核对（不碰生产）
 
-```sh
-aws rds restore-db-instance-to-point-in-time \
-  --source-db-instance-identifier <project>-<environment>-db \
-  --use-latest-restorable-time \
-  --target-db-instance-identifier <project>-<environment>-db \
-  --db-subnet-group-name <project>-<environment>-db \
-  --vpc-security-group-ids <rds_security_group_id 输出> \
-  --no-publicly-accessible \
-  --deletion-protection \
-  --copy-tags-to-snapshot \
-  --multi-az
-```
+演练用一个新的 identifier `<project>-<environment>-db-drill`，生产库、
+应用 secret、Terraform state 一概不动；Web 与调度照常运行。
 
-`--multi-az` 只在原实例 `db_multi_az = true` 时带，否则去掉这一行。
-要恢复到指定时刻就把 `--use-latest-restorable-time` 换成
-`--restore-time 2026-12-16T10:00:00Z`（UTC）。只有自动备份不可用、但
-留有较早的快照时才从快照恢复：
-`aws rds restore-db-instance-from-db-snapshot --db-instance-identifier <project>-<environment>-db --db-snapshot-identifier <快照 id> …`，
-其余参数同上。
-
-- `--db-subnet-group-name` 固定为 `<project>-<environment>-db`；
-  `--vpc-security-group-ids` 取 Terraform 输出 `rds_security_group_id`。
-  不带这几项，恢复出的库会落进默认 VPC、丢了删除保护。
-- **主密码**：生产实例用 RDS 托管主密码（`manage_master_user_password`）。
-  恢复出来的实例主密码怎么带出以 AWS 文档为准；如果恢复出的实例没有
-  托管，用 `aws rds modify-db-instance --db-instance-identifier <project>-<environment>-db --manage-master-user-password --apply-immediately`
-  重新托管，再从 secret 里取密码拼连接串。托管主密码的自动轮换保持
-  关闭，做法与原因见 `infra/README.md`「主密码不自动轮换」。
-- **连接串的 TLS**：恢复出的库同样开着 `rds.force_ssl`，连接串怎么拼、
-  TLS 参数怎么处理，一律照 `infra/README.md` 的「DATABASE_URL 与 TLS」
-  一节（现状与后续见 #1716），这里不另写一套。
-
-恢复到状态 available 通常要 10 – 40 分钟。恢复完先按下一节核对，核对
-通过再切连接串：
-
-1. **调度服务停掉**：防止切换期间调度进程还在旧库上推进到期规则、写
-   账：
+1. 恢复（`--restore-time` 取几分钟前的某个时刻，UTC；演练库不开删除
+   保护、不开 Multi-AZ，用完就删）：
 
    ```sh
-   aws ecs update-service \
-     --cluster <ecs_cluster_name> \
-     --service <scheduler_service_name> \
-     --desired-count 0
+   aws rds restore-db-instance-to-point-in-time \
+     --source-db-instance-identifier <project>-<environment>-db \
+     --restore-time 2026-12-16T10:00:00Z \
+     --target-db-instance-identifier <project>-<environment>-db-drill \
+     --db-subnet-group-name <project>-<environment>-db \
+     --vpc-security-group-ids <rds_security_group_id 输出> \
+     --no-publicly-accessible
+
+   aws rds wait db-instance-available \
+     --db-instance-identifier <project>-<environment>-db-drill
    ```
 
-2. **改应用 secret**：取当前值、把 `DATABASE_URL` 的主机部分换成恢复
-   出来的 endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db --query 'DBInstances[0].Endpoint.Address' --output text`），
-   再整体写回（secret 是 JSON 键值，一次写回必须带全部 12 个键）：
+   记下开始与 available 的时间，算出恢复耗时。
+2. 按下面「恢复后核对清单」核对，「新库」是演练库，「旧库」是生产库。
+   连演练库用生产 `DATABASE_URL` 的用户名与密码，主机换成演练库的
+   endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`）。
+3. 删掉演练库（不留最终快照、不留它自己的自动备份，免得继续计费）：
+
+   ```sh
+   aws rds delete-db-instance \
+     --db-instance-identifier <project>-<environment>-db-drill \
+     --skip-final-snapshot \
+     --delete-automated-backups
+   ```
+
+4. 回帖记录：恢复点、恢复耗时、核对结果（#1755）。
+
+### 事故切换：用恢复出的库替换生产库
+
+只在确实要把生产回到某个时间点（数据被误改误删、库损坏）时做。全程
+站点不可用，先发停机通知。
+
+1. **定恢复时间点**（UTC），写下来。
+2. **停写**：调度停到 0；Web 先暂停自动伸缩再停到 0（不暂停的话伸缩会
+   按 `web_min_tasks` 把任务拉回来）。先记下 Web 当前的 desiredCount：
+
+   ```sh
+   aws ecs update-service --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> --desired-count 0
+
+   aws application-autoscaling register-scalable-target \
+     --service-namespace ecs \
+     --scalable-dimension ecs:service:DesiredCount \
+     --resource-id service/<ecs_cluster_name>/<web_service_name> \
+     --suspended-state DynamicScalingInSuspended=true,DynamicScalingOutSuspended=true,ScheduledScalingSuspended=true
+
+   aws ecs update-service --cluster <ecs_cluster_name> \
+     --service <web_service_name> --desired-count 0
+
+   aws ecs wait services-stable --cluster <ecs_cluster_name> \
+     --services <web_service_name> <scheduler_service_name>
+   ```
+
+3. **旧库改名，让出 identifier**，并等改名生效（约 10 分钟；旧库保留
+   不删，核对和留观都要用）。旧库已经被删的跳过这步，看第 4 步的另一
+   种写法：
+
+   ```sh
+   aws rds modify-db-instance \
+     --db-instance-identifier <project>-<environment>-db \
+     --new-db-instance-identifier <project>-<environment>-db-retired \
+     --apply-immediately
+
+   aws rds wait db-instance-available \
+     --db-instance-identifier <project>-<environment>-db-retired
+   ```
+
+4. **恢复成原 identifier**。源写改名后的 `-retired`：
+
+   ```sh
+   aws rds restore-db-instance-to-point-in-time \
+     --source-db-instance-identifier <project>-<environment>-db-retired \
+     --restore-time <第 1 步的时间点> \
+     --target-db-instance-identifier <project>-<environment>-db \
+     --db-subnet-group-name <project>-<environment>-db \
+     --vpc-security-group-ids <rds_security_group_id 输出> \
+     --no-publicly-accessible \
+     --deletion-protection \
+     --copy-tags-to-snapshot \
+     --multi-az
+
+   aws rds wait db-instance-available \
+     --db-instance-identifier <project>-<environment>-db
+   ```
+
+   - `--multi-az` 只在原实例 `db_multi_az = true` 时带。要恢复到最新
+     可恢复时刻，把 `--restore-time …` 换成 `--use-latest-restorable-time`。
+   - **旧库已被删**：自动备份因 `delete_automated_backups = false` 还在。
+     先查出它的资源 id，再把上面的 `--source-db-instance-identifier …`
+     换成 `--source-dbi-resource-id <DbiResourceId>`：
+
+     ```sh
+     aws rds describe-db-instance-automated-backups \
+       --db-instance-identifier <project>-<environment>-db \
+       --query 'DBInstanceAutomatedBackups[].[DbiResourceId,Status,RestoreWindow]'
+     ```
+
+   - 只有自动备份不可用、但留有快照时才从快照恢复：
+     `aws rds restore-db-instance-from-db-snapshot --db-instance-identifier <project>-<environment>-db --db-snapshot-identifier <快照 id> …`，
+     其余参数同上。
+5. **核对**：按下面「恢复后核对清单」，「新库」是恢复出的
+   `<project>-<environment>-db`，「旧库」是 `-retired`（旧库已删时
+   跳过与旧库的比对，只做新库自身的平衡核对）。核对不通过就删掉新库、
+   换时间点回到第 4 步——服务还停着，不会有写入丢在中间。
+6. **Terraform 接管新库**。aws provider v6 的 `aws_db_instance` 在 state
+   里记的是 DBI 资源 id，不是 identifier；不处理的话 state 仍指向改了
+   名的旧库，`plan` 会要求把 `-retired` 改回原名。先把旧的两条记录移出
+   state，再按 identifier 导入新库：
+
+   ```sh
+   terraform -chdir=infra state rm aws_secretsmanager_secret_rotation.db_master
+   terraform -chdir=infra state rm aws_db_instance.main
+   terraform -chdir=infra import aws_db_instance.main <project>-<environment>-db
+   terraform -chdir=infra plan
+   ```
+
+   `plan` 里 `aws_db_instance.main` 只能是原地更新（`~`），**出现替换
+   （`-/+`）就停下来**，找人看。正常的变化是：开启
+   `manage_master_user_password`（RDS 生成新主密码和新的托管 secret）、
+   新建关闭自动轮换的 `aws_secretsmanager_secret_rotation.db_master`、
+   个别不由 API 回读的参数（如 `delete_automated_backups`）。确认后
+   `terraform -chdir=infra apply`。
+7. **换应用连接串里的密码**：apply 之后旧密码失效。从
+   `db_master_user_secret_arn` 输出指向的新 secret 取新密码（URL 编码，
+   见 README），把应用 secret 里 `DATABASE_URL` 的**密码部分**换掉（主机
+   不变），整体写回（secret 是 JSON 键值，一次写回必须带全部 12 个键）：
 
    ```sh
    aws secretsmanager get-secret-value \
@@ -1167,72 +1261,42 @@ aws rds restore-db-instance-to-point-in-time \
 
    aws secretsmanager put-secret-value \
      --secret-id <app_secret_arn> \
-     --secret-string '<上面取到的 JSON，DATABASE_URL 主机换成新的 endpoint>'
+     --secret-string '<上面取到的 JSON，DATABASE_URL 的密码换成新的>'
    ```
 
-3. **强制重新部署两个服务**（secret 在任务启动时才读）：
+8. **恢复服务**：Web 回到第 2 步记下的任务数并恢复自动伸缩，调度回到
+   1（任务启动时读 secret，停着的服务直接拉起即可）：
 
    ```sh
-   aws ecs update-service \
-     --cluster <ecs_cluster_name> \
-     --service <web_service_name> \
-     --force-new-deployment
+   aws ecs update-service --cluster <ecs_cluster_name> \
+     --service <web_service_name> --desired-count <第 2 步记下的数>
 
-   aws ecs update-service \
-     --cluster <ecs_cluster_name> \
-     --service <scheduler_service_name> \
-     --force-new-deployment
+   aws application-autoscaling register-scalable-target \
+     --service-namespace ecs \
+     --scalable-dimension ecs:service:DesiredCount \
+     --resource-id service/<ecs_cluster_name>/<web_service_name> \
+     --suspended-state DynamicScalingInSuspended=false,DynamicScalingOutSuspended=false,ScheduledScalingSuspended=false
+
+   aws ecs update-service --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> --desired-count 1
    ```
 
-4. **调度服务恢复到 1**：
+   再按核对清单第 4 步登录确认应用能读。
+9. **旧库留观后删除**：`-retired` 留观一两周，确认新库稳定后再删。删前
+   先关删除保护，删时拍一份最终快照。它的自动备份同样不随实例删除、会
+   继续计费到过期；确定不再需要时用
+   `aws rds delete-db-instance-automated-backup --dbi-resource-id <旧库的 DbiResourceId>`
+   清掉。旧库托管的主密码 secret 会随旧库一起删除（应用已经不用它）。
 
    ```sh
-   aws ecs update-service \
-     --cluster <ecs_cluster_name> \
-     --service <scheduler_service_name> \
-     --desired-count 1
+   aws rds modify-db-instance \
+     --db-instance-identifier <project>-<environment>-db-retired \
+     --no-deletion-protection --apply-immediately
+
+   aws rds delete-db-instance \
+     --db-instance-identifier <project>-<environment>-db-retired \
+     --final-db-snapshot-identifier <project>-<environment>-db-retired-final
    ```
-
-**收尾：新库不在 Terraform state 里**，二选一。
-
-- **推荐：旧库改名、新库用回原 identifier**（上面恢复命令里的
-  `--target-db-instance-identifier` 就是原 identifier）。步骤：
-
-  1. 旧库还在、要把 identifier 让出来时，先改名（改名会立刻换掉旧库
-     的 endpoint，应用对旧库的连接全部断开——事故里通常已经发生；演练
-     时先停写再改名；旧库已删除时跳过这步，identifier 本来就空着）：
-
-     ```sh
-     aws rds modify-db-instance \
-       --db-instance-identifier <project>-<environment>-db \
-       --new-db-instance-identifier <project>-<environment>-db-retired \
-       --apply-immediately
-     ```
-
-  2. 按上面的恢复命令把新库恢复成原 identifier。
-  3. 核对（下一节）、切连接串（上面第 1 – 4 步）。
-  4. `terraform plan` 核对 state 与新库的配置差异；恢复时显式带上的
-     设置与 Terraform 管理的一致，正常应为无变化或只有标签类小差异。
-  5. 旧库 `<project>-<environment>-db-retired` 留观一两周，确认新库
-     稳定后再删。删之前先关删除保护，删时拍一份最终快照：
-
-     ```sh
-     aws rds modify-db-instance \
-       --db-instance-identifier <project>-<environment>-db-retired \
-       --no-deletion-protection --apply-immediately
-
-     aws rds delete-db-instance \
-       --db-instance-identifier <project>-<environment>-db-retired \
-       --final-db-snapshot-identifier <project>-<environment>-db-retired-final
-     ```
-
-- **terraform import 接管新库**：恢复到一个全新 identifier（如
-  `<project>-<environment>-db-restored`），切换后
-  `terraform state rm aws_db_instance.main` 再
-  `terraform import aws_db_instance.main <project>-<environment>-db-restored`。
-  缺点：identifier 与 `${var.project}-${var.environment}-db` 不一致，
-  此后每次 plan 都有 identifier 漂移，要再改变量或接受长期 diff。
-  不推荐。
 
 ### 恢复后核对清单
 
@@ -1241,8 +1305,7 @@ aws rds restore-db-instance-to-point-in-time \
 （`drizzle/0001_ledger_append_only.sql`），其他表的误改会盖掉本来还能
 从旧库找回的数据。
 
-1. **行数核对**：新旧库各跑一遍（旧库已不可用时，用恢复时间点之前
-   最近的快照恢复一个临时实例来比；比完删掉）：
+1. **行数核对**：新旧库各跑一遍：
 
    ```sql
    SELECT 'users' AS t, count(*) FROM users
@@ -1256,16 +1319,28 @@ aws rds restore-db-instance-to-point-in-time \
    ORDER BY t;
    ```
 
-   两边逐行比对。有差异时先想清楚：停写窗口之后不该再有写入，多出来
-   的行说明时间点选晚了或选早了，重新选时间点恢复。
-2. **账本尾部核对**：`ledger_entries` 除行数外，再比 `max(seq)`（最后
-   一条分录的位置，比行数更能看出丢没丢尾部）与 `sum(amount)`（全部
-   分录金额的合计，单位分；每条分录金额都是正数，所以它不是 0，平衡
-   看下一步），两边要一致：
+   新库停在恢复时间点，旧库在那之后可能还有写入（演练时生产照常在
+   写），所以每张表都应是**新库 ≤ 旧库**；新库反而多，说明连错了库或
+   选错了源，停下来查。差多少由恢复点之后的写入量决定，精确比对看下
+   一步。
+2. **账本前缀核对**：`ledger_entries` 只追加，新库的分录应正好是旧库按
+   `seq` 排序的前缀。先在新库取尾部：
 
    ```sql
-   SELECT max(seq), sum(amount) FROM ledger_entries;
+   SELECT max(seq), count(*), sum(amount) FROM ledger_entries;
    ```
+
+   再在旧库只数到新库的 `max(seq)` 为止，条数与金额合计（单位分；合计
+   不是 0 是正常的，平衡看下一步）都要和新库一致：
+
+   ```sql
+   SELECT count(*), sum(amount) FROM ledger_entries
+   WHERE seq <= <新库的 max(seq)>;
+   ```
+
+   旧库多出一两条且 `seq` 都贴着上限时，可能是恢复点上正在提交的事务
+   （`seq` 先分配、后提交），查这几条的 `at` 是否晚于恢复点再下结论；
+   其他差异一律当作恢复不完整。旧库已被删时这一步跳过。
 
 3. **账本平衡核对**：每条分录 `from_account` 记 `-amount`、`to_account`
    记 `+amount`（不变式见 `app/core/ledger.ts` 的 `balances()`），两边
@@ -1285,16 +1360,20 @@ aws rds restore-db-instance-to-point-in-time \
      0 就是恢复不完整或丢了分录。
    - `SECURED:` 开头的账户（平台托管给单个 Job 的 Secured Amount）
      余额都应 ≥ 0。
-   - 新旧库各跑一遍，按账户逐一比对余额，特别是 `PAYABLE:`、
-     `PAYOUT_PENDING:`、`PAIDOUT:` 三类打款账户与 `REQUESTER:`。
+   - 与旧库按账户逐一比对余额：旧库在恢复点之后还有写入，所以旧库那边
+     在 `movements` 的两个 SELECT 里都加上
+     `WHERE seq <= <新库的 max(seq)>` 再算，两边应完全一致，特别留意
+     `PAYABLE:`、`PAYOUT_PENDING:`、`PAIDOUT:` 三类打款账户与
+     `REQUESTER:`。旧库已被删时跳过。
 
-4. **应用能读**：用 seed 建的测试账号登录一次（账号见 `app/db/seed.ts`；
-   建运营账号见 runbook「创建第一个运营账号（#1710）」），打开
+4. **应用能读**（只在事故切换第 8 步之后做；演练库不接应用，跳过）：
+   用运营账号登录一次（建运营账号见 runbook「创建第一个运营账号
+   （#1710）」），打开
    Operator 页面（`/operator` 会跳到分类列表）确认能读数据；再开一个
    带照片的页面确认照片能取出来——照片走 S3，不在数据库恢复范围内，
    但同一天出事时也要确认桶还在。
 
-全部通过后回到「从备份恢复到新库」做完收尾。
+全部通过后回到演练第 3 步，或事故切换第 6 步。
 
 ### 照片误删恢复
 
