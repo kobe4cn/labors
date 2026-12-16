@@ -27,6 +27,7 @@ import {
 } from "../core/fakes/translation";
 import type { Assignment, GeoFix, LocalizedText, Translator } from "../core/ports";
 import type { TranslateContent } from "../core/translation";
+import { countingProxy } from "../test/counting-proxy";
 import {
   controlChars,
   emptyAndLong,
@@ -455,8 +456,9 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
     expect(data.chat[0].sentAt).toMatch(/2026年12月14日/);
   });
 
-  // 裁决状态区块（#1212）：人名经 userNameKey 翻译、时间按 zh-CN 格式化，
-  // 没有的确认值下发 null（页面显示「—」），返回值里没有 Date。
+  // 裁决状态区块（#1212）：人名按 #1690 的口径取（displayName → 种子预置
+  // 名 → id 本身）、时间按 zh-CN 格式化，没有的确认值下发 null（页面显示
+  // 「—」），返回值里没有 Date。
   it("zh-CN Operator：Rework 留痕进 ruling，人名按文案键翻译、时间按 zh-CN 格式化", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
@@ -537,6 +539,118 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
     );
 
     expect(data.title).toBe("Steam-clean lounge carpet");
+  });
+});
+
+// 名字口径（#1690，#1689 同款）：裁决的提交 / 确认人与聊天发送人按
+// displayName → 种子预置名 → id 本身取，helper 是
+// app/operator/user-names.ts 的 loadUserNames。
+describe("/operator/disputes/:assignmentId loader：名字口径（#1690）", () => {
+  /** 提交一笔资金类裁决并由另一位财务确认（四眼原则），留痕两类操作人。 */
+  async function submitAndConfirm(assignmentId: string): Promise<void> {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().submitMoneyVerdict("operator-a", assignmentId, {
+      kind: "payWorker",
+    });
+    await getServerDisputes().confirmVerdict("operator-b", assignmentId);
+  }
+
+  /** 显式建 store 并追加一条 worker-chat 的聊天消息（写法同上面的 zh-CN 用例）。 */
+  async function appendChat(assignmentId: string, senderId: string): Promise<void> {
+    const { InMemoryChatStore } = await import("../core/chat");
+    const chatStore = new InMemoryChatStore();
+    state.chatStore = chatStore;
+    await chatStore.append({
+      assignmentId,
+      senderId,
+      body: en("I will come back tomorrow."),
+      sentAt: new Date("2026-12-13T23:30:00Z"),
+    });
+  }
+
+  it("有 displayName：裁决提交人与聊天发送人显示 displayName（确认人无 displayName 显示 id）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await state.repo!.createUser({
+      id: "operator-a",
+      phone: "+64219941095",
+      role: "operator",
+    });
+    await state.repo!.updateUserDisplayName("operator-a", "Sam");
+    await state.repo!.updateUserDisplayName("worker-1", "Alice");
+    await submitAndConfirm(assignmentId);
+    await appendChat(assignmentId, "worker-1");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.ruling.status).toBe("resolved");
+    expect(data.ruling.submittedBy).toBe("Sam");
+    expect(data.ruling.confirmedBy).toBe("operator-b");
+    expect(data.chat[0].sender).toBe("Alice");
+  });
+
+  it("非种子账号没有 displayName：提交人与聊天发送人显示 id 本身，不显示「Unknown user」", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    // 聊天发送人是建了账号、没设 displayName 的非种子 Worker。
+    await state.repo!.createUser({
+      id: "worker-chat",
+      phone: "+64219941097",
+      role: "worker",
+    });
+    await submitAndConfirm(assignmentId);
+    await appendChat(assignmentId, "worker-chat");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.ruling.submittedBy).toBe("operator-a");
+    expect(data.ruling.confirmedBy).toBe("operator-b");
+    expect(data.chat[0].sender).toBe("worker-chat");
+    expect(JSON.stringify(data)).not.toContain("Unknown user");
+  });
+
+  it("查库次数固定：提交 / 确认人与聊天发送人 id 去重后一次批量取回，getUsersByIds 只调 1 次（#1690）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await submitAndConfirm(assignmentId);
+    await appendChat(assignmentId, "worker-1");
+    // 同一发送人再发一条：id 重复出现，去重后仍是一批。
+    await state.chatStore!.append({
+      assignmentId,
+      senderId: "worker-1",
+      body: en("Done."),
+      sentAt: new Date("2026-12-13T23:40:00Z"),
+    });
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.chat).toHaveLength(2);
+    expect(counted.calls.getUsersByIds).toBe(1);
   });
 });
 

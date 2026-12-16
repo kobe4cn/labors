@@ -46,8 +46,9 @@ const MOBILE: Viewport = { width: 390, height: 844 };
 /**
  * 本文件独有的账号（号码段 …171–174）：发码有 60 秒 / 号码的限频，种子账号在
  * 同一轮里刚被别的文件登录过时会限着。id 起成可读的：财务另派时要在文本框
- * 里手填 Worker id。质保的运营页按预置账号的名字表取显示名（userNameKey），
- * 这几个账号不在表里，运营页上显示「Unknown user」。
+ * 里手填 Worker id。质保的运营页名字按 displayName → 种子预置名 → id
+ * 本身取（#1536，#1690）：这几个账号没有 displayName、也不在预置账号的
+ * 名字表里，运营页上显示 id 本身。
  */
 const ACCOUNTS = {
   requester: { id: "requester-1490", phone: "+64210000171", role: "requester" },

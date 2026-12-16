@@ -38,11 +38,12 @@ import {
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t, userNameKey } from "../i18n";
+import { t } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { singleString } from "../operator/category-form";
+import { loadUserNames } from "../operator/user-names";
 import {
   claimStatusLabelKey,
   loadWarrantyClaimDetail,
@@ -93,6 +94,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   const { claim, repair } = detail;
+  // 三处名字（#1536 2/3，#1689 同口径）：Claim 的 Requester、原 Worker 与
+  // 返修单 Worker 按 displayName → 种子预置名 → id 本身取；id 去重后一次
+  // 批量取回（取消另派确认弹窗的 Worker 行用的是同一个 workerName）。
+  const nameOf = await loadUserNames(
+    getServerRepository(),
+    repair === undefined
+      ? [claim.requesterId, claim.workerId]
+      : [claim.requesterId, claim.workerId, repair.workerId],
+    lang,
+  );
   // 逐字段下发：Claim 与返修单都只列页面用到的字段；人名、状态、时间、
   // 金额在服务端按语言拼好，组件不再拿原始数据拼文案。
   // 队列外的状态（open、closed 等）没有文案：下发 null，组件不出状态行。
@@ -106,8 +117,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // Job 标题链到运营 Job 详情页（/operator/jobs/:jobId）。
     jobId: claim.jobId,
     title: detail.title,
-    requesterName: t(lang, userNameKey(claim.requesterId)),
-    workerName: t(lang, userNameKey(claim.workerId)),
+    requesterName: nameOf(claim.requesterId),
+    workerName: nameOf(claim.workerId),
     statusLabel: statusKey === undefined ? null : t(lang, statusKey),
     raisedAt: formatDateTime(claim.raisedAt, lang),
     description: claim.description.text,
@@ -121,7 +132,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         ? null
         : {
             id: repair.id,
-            workerName: t(lang, userNameKey(repair.workerId)),
+            workerName: nameOf(repair.workerId),
             fee: formatNzd(repair.fee, lang),
             statusLabel: t(lang, repairStatusLabelKey(repair.status)),
             assignedAt: formatDateTime(repair.assignedAt, lang),

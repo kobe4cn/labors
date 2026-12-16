@@ -34,7 +34,8 @@ const ROWS = [
   {
     claimId: "c-3",
     title: "Paint the fence",
-    requesterName: "Unknown user",
+    // 非种子账号没有 displayName 时 loader 下发 id 本身（#1690）。
+    requesterName: "requester-x",
     workerName: "Worker 1",
     statusLabel: "Reassigned",
     raisedAt: "9 Dec 2026, 9:00 pm",
@@ -67,6 +68,15 @@ function definitionRows(html: string): Array<[string, string]> {
   );
 }
 
+/** 切出确认弹窗（<dialog>…</dialog>），断言限定在弹窗内。 */
+function dialogMarkup(html: string): string {
+  const start = html.indexOf("<dialog");
+  expect(start).toBeGreaterThan(-1);
+  const end = html.indexOf("</dialog>", start);
+  expect(end).toBeGreaterThan(start);
+  return html.slice(start, end);
+}
+
 function renderList(rows: typeof ROWS, lang: Lang = "en"): string {
   const Stub = createRoutesStub([
     {
@@ -95,7 +105,8 @@ function renderList(rows: typeof ROWS, lang: Lang = "en"): string {
   );
 }
 
-// 与 operator.warranty-claims.$claimId.tsx loader 下发的结构一致。
+// 与 operator.warranty-claims.$claimId.tsx loader 下发的结构一致（#1546：
+// 返修单带 id；表单入口的三个开关也是 loader 下发的）。
 const DETAIL = {
   lang: "en" as Lang,
   claimId: "c-3",
@@ -108,16 +119,22 @@ const DETAIL = {
   description: "Tap is leaking again after the repair.",
   descriptionLangLabel: "English" as string | null,
   repair: {
+    id: "repair-1",
     workerName: "Worker 2",
     fee: "NZ$80.00",
     statusLabel: "Assigned",
     assignedAt: "9 Dec 2026, 9:00 pm",
   } as null | {
+    id: string;
     workerName: string;
     fee: string;
     statusLabel: string;
     assignedAt: string;
   },
+  // 财务才有的表单入口：默认关着，名字口径的用例单独打开。
+  isFinance: false,
+  canAssign: false,
+  canCancel: false,
 };
 
 function renderDetail(overrides: Partial<typeof DETAIL> = {}): string {
@@ -169,7 +186,7 @@ describe("/operator/warranty-claims 渲染（en）", () => {
         "Timed out",
         "10 Dec 2026, 9:00 pm",
       ],
-      ["Paint the fence", "Unknown user", "Worker 1", "Reassigned", "9 Dec 2026, 9:00 pm"],
+      ["Paint the fence", "requester-x", "Worker 1", "Reassigned", "9 Dec 2026, 9:00 pm"],
     ]);
   });
 
@@ -244,7 +261,8 @@ describe("/operator/warranty-claims 渲染（zh-CN）", () => {
       },
       {
         ...ROWS[2],
-        requesterName: "未知用户",
+        // id 本身不随界面语言变（#1690）。
+        requesterName: "requester-x",
         workerName: "工人 1",
         statusLabel: "已另派",
         raisedAt: "2026年12月9日 21:00",
@@ -255,7 +273,7 @@ describe("/operator/warranty-claims 渲染（zh-CN）", () => {
     expect(dataRows(html).map((row) => row.map(text))).toEqual([
       ["Fix kitchen tap", "发单方 1", "工人 1", "已拒绝", "2026年12月8日 21:00"],
       ["Water-blast exterior walls", "发单方 1", "工人 2", "超时", "2026年12月10日 21:00"],
-      ["Paint the fence", "未知用户", "工人 1", "已另派", "2026年12月9日 21:00"],
+      ["Paint the fence", "requester-x", "工人 1", "已另派", "2026年12月9日 21:00"],
     ]);
   });
 
@@ -364,6 +382,7 @@ describe("/operator/warranty-claims/:claimId 渲染（zh-CN）", () => {
       raisedAt: "2026年12月8日 21:00",
       descriptionLangLabel: "简体中文",
       repair: {
+        id: "repair-1",
         workerName: "工人 2",
         fee: "NZ$80.00",
         statusLabel: "已指派",
@@ -387,5 +406,103 @@ describe("/operator/warranty-claims/:claimId 渲染（zh-CN）", () => {
     ]);
     expect(html).toContain(">说明</h3>");
     expect(html).toContain(">返修单</h2>");
+  });
+});
+
+// 名字口径（#1690）：队列与详情下发的名字（displayName → 种子预置名 →
+// id 本身）按元素原样渲染，表格 / 详情卡里不出现「Unknown user」（布局
+// 外壳顶栏的操作员名不归本票，断言切在数据区内）。取名顺序的选择逻辑
+// 在 loader 测试（operator.warranty-claims.test.ts）与 helper 测试覆盖。
+describe("/operator/warranty-claims 渲染：名字口径（#1690）", () => {
+  /** 每行的 [Requester, 原 Worker]，按列取（第 2、3 列），不搜整段 HTML。 */
+  function partyColumns(html: string): string[][] {
+    return dataRows(html).map((row) => [text(row[1]!), text(row[2]!)]);
+  }
+
+  /** 数据表格那段 HTML：否定断言切在这里，避开布局外壳的顶栏。 */
+  function tableOf(html: string): string {
+    const start = html.indexOf("<table");
+    const end = html.indexOf("</table>", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    return html.slice(start, end);
+  }
+
+  it("有 displayName 的 Worker：行的 Worker 列显示 displayName", () => {
+    const rows = ROWS.map((row) => ({ ...row, workerName: "王大锤" }));
+    const html = renderList(rows);
+
+    expect(dataRows(html)).toHaveLength(3);
+    expect(partyColumns(html)).toEqual([
+      ["Requester 1", "王大锤"],
+      ["Requester 1", "王大锤"],
+      ["requester-x", "王大锤"],
+    ]);
+  });
+
+  it("非种子账号没有 displayName：Requester 列显示 id 本身，表格里不出现「Unknown user」", () => {
+    const html = renderList(ROWS);
+
+    expect(dataRows(html)).toHaveLength(3);
+    expect(partyColumns(html)).toEqual([
+      ["Requester 1", "Worker 1"],
+      ["Requester 1", "Worker 2"],
+      ["requester-x", "Worker 1"],
+    ]);
+    expect(tableOf(html)).not.toContain("Unknown user");
+  });
+});
+
+describe("/operator/warranty-claims/:claimId 渲染：名字口径（#1690）", () => {
+  /** 详情卡与返修单卡的名字行：[标签, 值] 里挑人名的几行（弹窗先切掉）。 */
+  function namePairs(html: string): Array<[string, string]> {
+    const start = html.indexOf("<dialog");
+    const withoutDialog =
+      start === -1 ? html : html.replace(html.slice(start, html.indexOf("</dialog>", start) + "</dialog>".length), "");
+    return definitionRows(withoutDialog).filter(([label]) =>
+      ["Requester", "Original Worker", "Worker"].includes(label),
+    );
+  }
+
+  it("有 displayName：原 Worker 与返修单 Worker（含取消另派确认弹窗）都显示 displayName", () => {
+    const html = renderDetail({
+      workerName: "王大锤",
+      repair: { ...DETAIL.repair!, workerName: "王大锤" } as NonNullable<
+        typeof DETAIL.repair
+      >,
+      // 取消另派的入口只有财务有（ADR 0006）；确认弹窗常驻静态标记
+      //（SSR 不带 open），Worker 行的串跟返修单卡同源。
+      isFinance: true,
+      canCancel: true,
+    });
+
+    expect(namePairs(html)).toEqual([
+      ["Requester", "Requester 1"],
+      ["Original Worker", "王大锤"],
+      ["Worker", "王大锤"],
+    ]);
+    expect(definitionRows(dialogMarkup(html))).toEqual([
+      ["Job", "Paint the fence"],
+      ["Worker", "王大锤"],
+      ["Repair fee", "NZ$80.00"],
+    ]);
+  });
+
+  it("非种子账号没有 displayName：Requester、原 Worker、返修单 Worker 显示 id 本身，不出现「Unknown user」", () => {
+    const html = renderDetail({
+      requesterName: "requester-x",
+      workerName: "worker-x",
+      repair: { ...DETAIL.repair!, workerName: "worker-x" } as NonNullable<
+        typeof DETAIL.repair
+      >,
+    });
+
+    expect(namePairs(html)).toEqual([
+      ["Requester", "requester-x"],
+      ["Original Worker", "worker-x"],
+      ["Worker", "worker-x"],
+    ]);
+    // 详情页的 stub 不挂布局外壳，整页都不该有「Unknown user」。
+    expect(html).not.toContain("Unknown user");
   });
 });

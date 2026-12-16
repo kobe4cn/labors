@@ -16,6 +16,7 @@ import {
   type WarrantyClaim,
 } from "../core/warranty-claim";
 import { InMemoryRepository } from "../core/fakes";
+import { countingProxy } from "../test/counting-proxy";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -550,7 +551,7 @@ describe("/operator/warranty-claims loader：行接线", () => {
     ]);
   });
 
-  it("未登记的 Requester / Worker id：显示「Unknown user」，不查库报错", async () => {
+  it("非种子账号没有 displayName：Requester / Worker 显示 id 本身，不显示「Unknown user」（#1690）", async () => {
     await seedJob();
     await seedClaim({ requesterId: "requester-x", workerId: "worker-x" });
     const routes = await loadRoutes();
@@ -563,8 +564,9 @@ describe("/operator/warranty-claims loader：行接线", () => {
     const data = await routes.list.loader(listArgs({ Cookie: cookie }));
 
     expect(data.rows).toHaveLength(1);
-    expect(data.rows[0].requesterName).toBe("Unknown user");
-    expect(data.rows[0].workerName).toBe("Unknown user");
+    expect(data.rows[0].requesterName).toBe("requester-x");
+    expect(data.rows[0].workerName).toBe("worker-x");
+    expect(JSON.stringify(data.rows)).not.toContain("Unknown user");
   });
 
   it("Job 已删（查不到标题）：标题回落 jobId，整页不 500", async () => {
@@ -588,6 +590,143 @@ describe("/operator/warranty-claims loader：行接线", () => {
         raisedAt: "8 Dec 2026, 9:00 pm",
       },
     ]);
+  });
+});
+
+// 名字口径（#1690，#1689 同款）：队列两列的 Requester / Worker 名按
+// displayName → 种子预置名 → id 本身取，helper 是
+// app/operator/user-names.ts 的 loadUserNames。
+describe("/operator/warranty-claims loader：名字口径（#1690）", () => {
+  it("有 displayName 的 Worker：行显示 displayName，不再是种子预置名", async () => {
+    await seedJob();
+    await state.repo!.createUser({
+      id: "worker-d",
+      phone: "+64210000006",
+      role: "worker",
+    });
+    await state.repo!.updateUserDisplayName("worker-d", "Alice");
+    await seedClaim({ workerId: "worker-d" });
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await routes.list.loader(listArgs({ Cookie: cookie }));
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0].workerName).toBe("Alice");
+  });
+
+  it("查库次数固定：两列的 id 去重后一次批量取回，getUsersByIds 只调 1 次，不随行数增长（#1690）", async () => {
+    await seedJob();
+    // 三行共 6 个 id：requester-1 / worker-1 反复出现（去重后 2 个）。
+    await seedClaim();
+    await seedClaim({ status: "timedOut" });
+    await seedClaim();
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    const data = await routes.list.loader(listArgs({ Cookie: cookie }));
+
+    expect(data.rows).toHaveLength(3);
+    expect(counted.calls.getUsersByIds).toBe(1);
+  });
+});
+
+// 详情页的名字口径（#1690）：Claim 的 Requester、原 Worker 与返修单
+// Worker（取消另派确认弹窗的 Worker 行同源）按同一顺序取。
+describe("/operator/warranty-claims/:claimId loader：名字口径（#1690）", () => {
+  it("有 displayName：详情的 Worker 与返修单 Worker 显示 displayName，Requester（种子账号）仍显示预置名", async () => {
+    await seedJob();
+    await state.repo!.createUser({
+      id: "worker-d",
+      phone: "+64210000006",
+      role: "worker",
+    });
+    await state.repo!.updateUserDisplayName("worker-d", "Alice");
+    const claim = await seedClaim({ workerId: "worker-d" });
+    await seedRepair(claim.id, { workerId: "worker-d" });
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await routes.detail.loader(
+      detailArgs(claim.id, "", { Cookie: cookie }),
+    );
+
+    expect(data.requesterName).toBe("Requester 1");
+    expect(data.workerName).toBe("Alice");
+    expect(data.repair?.workerName).toBe("Alice");
+  });
+
+  it("非种子账号没有 displayName：Requester / Worker / 返修单 Worker 显示 id 本身，不显示「Unknown user」", async () => {
+    await seedJob();
+    await state.repo!.createUser({
+      id: "requester-x",
+      phone: "+64210000007",
+      role: "requester",
+    });
+    await state.repo!.createUser({
+      id: "worker-x",
+      phone: "+64210000008",
+      role: "worker",
+    });
+    const claim = await seedClaim({
+      requesterId: "requester-x",
+      workerId: "worker-x",
+    });
+    await seedRepair(claim.id, { workerId: "worker-x" });
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await routes.detail.loader(
+      detailArgs(claim.id, "", { Cookie: cookie }),
+    );
+
+    expect(data.requesterName).toBe("requester-x");
+    expect(data.workerName).toBe("worker-x");
+    expect(data.repair?.workerName).toBe("worker-x");
+    expect(JSON.stringify(data)).not.toContain("Unknown user");
+  });
+
+  it("查库次数固定：三处 id 去重后一次批量取回，getUsersByIds 只调 1 次（#1690）", async () => {
+    await seedJob();
+    const claim = await seedClaim();
+    await seedRepair(claim.id);
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    const data = await routes.detail.loader(
+      detailArgs(claim.id, "", { Cookie: cookie }),
+    );
+
+    expect(data.workerName).toBe("Worker 1");
+    expect(counted.calls.getUsersByIds).toBe(1);
   });
 });
 

@@ -81,7 +81,8 @@ const WORKERS = {
 
 /** 财务 Operator（…178）：Run payout 与转账登记只有财务能提交
  *  （ADR 0006）。不在 app/i18n 的预置用户名表里，登记列的「操作人」
- *  显示 Unknown user。 */
+ *  按 displayName → 种子预置名 → id 本身取（#1536，#1690），这里没有
+ *  displayName，显示 id。 */
 const OPERATOR = {
   id: "operator-1634-finance",
   phone: "+64210000178",
@@ -697,9 +698,9 @@ test.describe.serial("打款走通检查", () => {
 
       // 6. 财务：同一条路重进明细页核对登记结果（已落库）：A、C
       //    「Transferred」、B「Failed」；登记列显示操作人（本票财务不在
-      //    预置用户名表里，显示 Unknown user）、登记时间与流水号 / 失败
-      //    原因；登记表单收起。B 的退款落库核对：PAYOUT_PENDING 清零、
-      //    PAYABLE 回到 12000、PAIDOUT 仍是 0。
+      //    预置用户名表里，按 #1690 的口径显示 id 本身）、登记时间与流水
+      //    号 / 失败原因；登记表单收起。B 的退款落库核对：PAYOUT_PENDING
+      //    清零、PAYABLE 回到 12000、PAIDOUT 仍是 0。
       await step({
         shot: "round1-06-operator-batch-recorded",
         page: operator,
@@ -728,8 +729,10 @@ test.describe.serial("打款走通检查", () => {
                 ? ["Operator", "Recorded at", "Failure reason"]
                 : ["Operator", "Recorded at", "Bank reference"],
             );
+            // 操作人按 #1690 的口径显示：这个财务账号没有 displayName、
+            // 也不在种子预置名表里，显示 id 本身。
             await expect(record.locator("dd")).toContainText([
-              "Unknown user",
+              OPERATOR.id,
               /\d{4}/,
               recordNote[bank.accountName]!,
             ]);

@@ -565,6 +565,54 @@ describe("批次明细页：逐行登记（#1441）", () => {
     ]);
   });
 
+  // 名字口径（#1690）：登记记录的「操作人」按 loader 下发的串（displayName
+  // → 种子预置名 → id 本身）按元素渲染。取名顺序的选择逻辑在 loader 测试
+  //（operator.payouts.$payoutId.test.ts）与 helper 测试覆盖。
+  it("操作人有 displayName：登记记录的操作人显示 displayName（按「操作人」一行的值断言）", () => {
+    const html = renderBatch({
+      ...WITH_LINES,
+      lines: [
+        {
+          ...WITH_LINES.lines[1]!,
+          record: { ...WITH_LINES.lines[1]!.record!, operatorName: "王操作" },
+        },
+      ],
+    });
+
+    const rows = rowHtmls(html);
+    expect(rows).toHaveLength(1);
+    expect(recordPairs(recordCell(rows[0]!))).toEqual([
+      ["Operator", "王操作"],
+      ["Recorded at", "8 Dec 2026, 8:00 pm"],
+      ["Bank reference", "TX123"],
+    ]);
+    expect(html).not.toContain("Unknown user");
+  });
+
+  it("操作人没有 displayName（非种子账号）：登记记录的操作人显示 id 本身", () => {
+    const html = renderBatch({
+      ...WITH_LINES,
+      lines: [
+        {
+          ...WITH_LINES.lines[1]!,
+          record: {
+            ...WITH_LINES.lines[1]!.record!,
+            operatorName: "operator-plain",
+          },
+        },
+      ],
+    });
+
+    const rows = rowHtmls(html);
+    expect(rows).toHaveLength(1);
+    expect(recordPairs(recordCell(rows[0]!))).toEqual([
+      ["Operator", "operator-plain"],
+      ["Recorded at", "8 Dec 2026, 8:00 pm"],
+      ["Bank reference", "TX123"],
+    ]);
+    expect(html).not.toContain("Unknown user");
+  });
+
   it("没有提交被拒：页面没有任何打断性提示", () => {
     const html = renderBatch(WITH_LINES);
 

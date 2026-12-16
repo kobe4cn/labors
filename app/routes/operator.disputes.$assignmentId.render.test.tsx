@@ -1114,3 +1114,55 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     expect(emptySection).not.toContain("Location not provided");
   });
 });
+
+// 名字口径（#1690）：裁决的提交 / 确认人与聊天发送人按 loader 下发的串
+// （displayName → 种子预置名 → id 本身）按元素渲染；裁决区块与聊天区块
+// 里不出现「Unknown user」（布局外壳顶栏的操作员名不归本票）。取名顺序
+// 的选择逻辑在 loader 测试（operator.disputes.$assignmentId.test.ts）与
+// helper 测试覆盖。
+describe("/operator/disputes/:assignmentId 渲染：名字口径（#1690）", () => {
+  /** 裁决区块里「提交人 / 确认人」的 <dd> 值，按出现顺序。 */
+  function rulingNames(html: string): string[] {
+    const section = sectionOf(html, "Ruling status");
+    return [
+      ...section.matchAll(
+        /<dt[^>]*>(?:Submitted by|Confirmed by)<\/dt><dd[^>]*>([^<]*)<\/dd>/g,
+      ),
+    ].map((match) => match[1]!);
+  }
+
+  /** 聊天每条的发送人（<li> 里第一个 <p> 的开头文字），按消息顺序。 */
+  function chatSenders(html: string): string[] {
+    const section = sectionOf(html, "Chat history");
+    return [...section.matchAll(/<li[^>]*>\s*<p[^>]*>([^<]*)<span/g)].map(
+      (match) => match[1]!,
+    );
+  }
+
+  it("提交 / 确认人有 displayName：裁决区块的对应行显示 displayName，无 displayName 的确认人显示 id 本身", () => {
+    const html = renderPage({
+      ...FULL,
+      ruling: {
+        ...FULL.ruling,
+        submittedBy: "王裁决",
+        confirmedBy: "operator-b",
+      },
+    });
+
+    expect(rulingNames(html)).toEqual(["王裁决", "operator-b"]);
+    expect(sectionOf(html, "Ruling status")).not.toContain("Unknown user");
+  });
+
+  it("聊天发送人按元素渲染：有 displayName 显示 displayName，非种子无 displayName 显示 id 本身", () => {
+    const html = renderPage({
+      ...FULL,
+      chat: [
+        { ...FULL.chat[0]!, id: "msg-1", sender: "王大锤" },
+        { ...FULL.chat[0]!, id: "msg-2", sender: "worker-chat" },
+      ],
+    });
+
+    expect(chatSenders(html)).toEqual(["王大锤", "worker-chat"]);
+    expect(sectionOf(html, "Chat history")).not.toContain("Unknown user");
+  });
+});
