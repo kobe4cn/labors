@@ -1084,8 +1084,9 @@ npx tsx scripts/check-legal-final.ts
 生产库是 RDS PostgreSQL（`infra/rds.tf`），自动备份保留
 `db_backup_retention_days` 天（默认 14）；保留期 > 0 即开着 PITR
 （point-in-time recovery），能恢复到保留窗口内的任意时间点（通常精确
-到秒）。实例被删时自动备份不连带删除（`delete_automated_backups =
-false`）。备份保留期的取值与成本见 `infra/README.md`；照片桶的误删
+到秒）。经 Terraform 删实例时自动备份保留（`delete_automated_backups =
+false`）；人在控制台或用 `aws rds delete-db-instance` 删时，CLI 默认会
+立刻删掉自动备份，要保留必须显式带 `--no-delete-automated-backups`。备份保留期的取值与成本见 `infra/README.md`；照片桶的误删
 恢复见下面「照片误删恢复」。
 
 ### 恢复前先知道的几件事
@@ -1103,11 +1104,12 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 - **主密码不是托管的**：PostgreSQL 恢复时不能带
   `--manage-master-user-password`（AWS CLI 文档：该参数 "Applies to RDS
   for Oracle only"）。恢复出的库主用户与密码就是恢复时间点源库上的那
-  一个（数据在库里），所以应用现有 `DATABASE_URL` 里的密码先照常可用；
-  重新托管交给 Terraform（见事故切换第 6 步），**不要**手动执行
-  `modify-db-instance --manage-master-user-password`——那样新生成的
-  secret 默认每 7 天自动轮换，Terraform 里关轮换的资源还指着旧库的
-  secret，几天后应用就连不上库。
+  一个（数据在库里），所以只要恢复点之后没有手动轮换过主密码，应用
+  现有 `DATABASE_URL` 里的密码在新库上照常可用；连不上时用
+  `aws rds modify-db-instance --master-user-password` 先设一个临时密码。
+  事故切换要在第 6 步重新托管主密码：手动开托管后 RDS 新建的 secret
+  默认每 7 天自动轮换，**必须紧接着**按第 6 步跑 Terraform 把轮换关掉，
+  否则几天后应用就连不上库。
 - **endpoint 由 identifier 决定**：RDS 的主机名是
   `<identifier>.<账号与区域固定段>.<区域>.rds.amazonaws.com`。旧库改名
   后旧主机名立即失效（AWS：改名时 "the old DNS name … is immediately
@@ -1123,13 +1125,18 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 演练用一个新的 identifier `<project>-<environment>-db-drill`，生产库、
 应用 secret、Terraform state 一概不动；Web 与调度照常运行。
 
-1. 恢复（`--restore-time` 取几分钟前的某个时刻，UTC；演练库不开删除
-   保护、不开 Multi-AZ，用完就删）：
+1. 恢复（演练库不开删除保护、不开 Multi-AZ，用完就删）。事务日志约每
+   5 分钟上传一次，指定的时间点不能晚于 `LatestRestorableTime`；没有特
+   定时间点要验证时直接用最新可恢复时刻：
 
    ```sh
+   aws rds describe-db-instances \
+     --db-instance-identifier <project>-<environment>-db \
+     --query 'DBInstances[0].LatestRestorableTime' --output text
+
    aws rds restore-db-instance-to-point-in-time \
      --source-db-instance-identifier <project>-<environment>-db \
-     --restore-time 2026-12-16T10:00:00Z \
+     --use-latest-restorable-time \
      --target-db-instance-identifier <project>-<environment>-db-drill \
      --db-subnet-group-name <project>-<environment>-db \
      --vpc-security-group-ids <rds_security_group_id 输出> \
@@ -1194,6 +1201,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      --db-instance-identifier <project>-<environment>-db-retired
    ```
 
+   改名刚发出时新名字可能暂时查不到，`wait` 报 `DBInstanceNotFound` 就
+   隔一分钟重跑。
+
 4. **恢复成原 identifier**。源写改名后的 `-retired`：
 
    ```sh
@@ -1229,27 +1239,65 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      其余参数同上。
 5. **核对**：按下面「恢复后核对清单」，「新库」是恢复出的
    `<project>-<environment>-db`，「旧库」是 `-retired`（旧库已删时
-   跳过与旧库的比对，只做新库自身的平衡核对）。核对不通过就删掉新库、
-   换时间点回到第 4 步——服务还停着，不会有写入丢在中间。
-6. **Terraform 接管新库**。aws provider v6 的 `aws_db_instance` 在 state
-   里记的是 DBI 资源 id，不是 identifier；不处理的话 state 仍指向改了
-   名的旧库，`plan` 会要求把 `-retired` 改回原名。先把旧的两条记录移出
-   state，再按 identifier 导入新库：
+   跳过与旧库的比对，只做新库自身的核对）。核对不通过就删掉新库、换
+   时间点回到第 4 步——服务还停着，不会有写入丢在中间。新库开着删除
+   保护，删之前先关：
 
    ```sh
+   aws rds modify-db-instance \
+     --db-instance-identifier <project>-<environment>-db \
+     --no-deletion-protection --apply-immediately
+
+   aws rds delete-db-instance \
+     --db-instance-identifier <project>-<environment>-db \
+     --skip-final-snapshot --delete-automated-backups
+   ```
+
+   核对通过后再做一次**外部对账**：恢复点之后在 Stripe 上发生的收款与
+   退款、已经导出或标记的打款批次，在新库里都没有了。对照 Stripe
+   Dashboard 与运营的打款记录，列出这段时间的外部动作，逐笔决定补录
+   还是人工处理，**在第 8 步拉起调度之前**定下来——调度一起来就会按新
+   库的状态重新推进到期规则、派发退款（Stripe 的幂等键只保留 24
+   小时，不能指望它挡住重复退款）。
+6. **重新托管主密码并让 Terraform 接管新库**。顺序不能换：
+   `infra/rds.tf` 与 `infra/outputs.tf` 都引用
+   `master_user_secret[0]`，新库没有托管 secret 时 `plan` 会直接报
+   Invalid index，所以先手动开托管、等 secret 生效，再导入。aws
+   provider v6 的 `aws_db_instance` 在 state 里记的是 DBI 资源 id，不是
+   identifier；不处理的话 state 仍指向改了名的旧库，`plan` 会要求把
+   `-retired` 改回原名，所以要先把旧记录移出 state：
+
+   ```sh
+   aws rds modify-db-instance \
+     --db-instance-identifier <project>-<environment>-db \
+     --manage-master-user-password --apply-immediately
+
+   # 等到输出 active（RDS 生成新主密码，旧密码随即失效）
+   aws rds describe-db-instances \
+     --db-instance-identifier <project>-<environment>-db \
+     --query 'DBInstances[0].MasterUserSecret.SecretStatus' --output text
+
    terraform -chdir=infra state rm aws_secretsmanager_secret_rotation.db_master
    terraform -chdir=infra state rm aws_db_instance.main
    terraform -chdir=infra import aws_db_instance.main <project>-<environment>-db
-   terraform -chdir=infra plan
+   terraform -chdir=infra plan \
+     -target=aws_db_instance.main \
+     -target=aws_secretsmanager_secret_rotation.db_master
    ```
 
-   `plan` 里 `aws_db_instance.main` 只能是原地更新（`~`），**出现替换
-   （`-/+`）就停下来**，找人看。正常的变化是：开启
-   `manage_master_user_password`（RDS 生成新主密码和新的托管 secret）、
-   新建关闭自动轮换的 `aws_secretsmanager_secret_rotation.db_master`、
-   个别不由 API 回读的参数（如 `delete_automated_backups`）。确认后
-   `terraform -chdir=infra apply`。
-7. **换应用连接串里的密码**：apply 之后旧密码失效。从
+   只 apply 这两个资源（`-target`）：调度服务在 Terraform 里写死
+   `desired_count = 1`，整体 apply 会在换密码之前就把它拉起来。`plan`
+   里 `aws_db_instance.main` 只能是原地更新（`~`），**出现替换（`-/+`）
+   就停下来**，找人看。正常的变化是：`skip_final_snapshot`、
+   `delete_automated_backups` 等不由 API 回读的参数改回配置值，可能还有
+   `tags`、`max_allocated_storage` 之类的原地更新，以及新建
+   `aws_secretsmanager_secret_rotation.db_master`（`rotation_enabled =
+   false`，关掉新 secret 的 7 天自动轮换）。确认后用同样的 `-target`
+   跑 `apply`，再用
+   `aws secretsmanager describe-secret --secret-id <db_master_user_secret_arn 输出> --query RotationEnabled`
+   确认是 `false`。服务全部恢复后（第 8 步之后）再跑一次不带 `-target`
+   的 `plan`，应无变化。
+7. **换应用连接串里的密码**：开托管之后旧密码已失效。从
    `db_master_user_secret_arn` 输出指向的新 secret 取新密码（URL 编码，
    见 README），把应用 secret 里 `DATABASE_URL` 的**密码部分**换掉（主机
    不变），整体写回（secret 是 JSON 键值，一次写回必须带全部 12 个键）：
@@ -1265,7 +1313,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    ```
 
 8. **恢复服务**：Web 回到第 2 步记下的任务数并恢复自动伸缩，调度回到
-   1（任务启动时读 secret，停着的服务直接拉起即可）：
+   1。两个服务此前都是 0 个任务，拉起的新任务启动时读到的就是新密码；
+   拉起前先确认调度确实还是 0（`aws ecs describe-services` 看
+   `runningCount`），不是 0 就对它补一次 `--force-new-deployment`：
 
    ```sh
    aws ecs update-service --cluster <ecs_cluster_name> \
@@ -1283,10 +1333,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 
    再按核对清单第 4 步登录确认应用能读。
 9. **旧库留观后删除**：`-retired` 留观一两周，确认新库稳定后再删。删前
-   先关删除保护，删时拍一份最终快照。它的自动备份同样不随实例删除、会
-   继续计费到过期；确定不再需要时用
-   `aws rds delete-db-instance-automated-backup --dbi-resource-id <旧库的 DbiResourceId>`
-   清掉。旧库托管的主密码 secret 会随旧库一起删除（应用已经不用它）。
+   先关删除保护，删时拍一份最终快照（下面的 CLI 写法默认连自动备份
+   一起删，最终快照留作长期保存）。旧库托管的主密码 secret 会随旧库一
+   起删除（应用已经不用它）。
 
    ```sh
    aws rds modify-db-instance \
@@ -1319,10 +1368,12 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    ORDER BY t;
    ```
 
-   新库停在恢复时间点，旧库在那之后可能还有写入（演练时生产照常在
-   写），所以每张表都应是**新库 ≤ 旧库**；新库反而多，说明连错了库或
-   选错了源，停下来查。差多少由恢复点之后的写入量决定，精确比对看下
-   一步。
+   - **演练**：新库停在恢复时间点，生产在那之后照常在写，每张表都应是
+     **新库 ≤ 旧库**；新库反而多，说明连错了库或选错了源，停下来查。
+   - **事故切换**：旧库上的误删、误改正是要找回的，被误删的表新库**多
+     于**旧库是预期的；逐表确认差异都能用「事故前后的操作」解释。
+     `ledger_entries` 有只追加触发器，不会被误删，两种场景都按下一步
+     精确比对。
 2. **账本前缀核对**：`ledger_entries` 只追加，新库的分录应正好是旧库按
    `seq` 排序的前缀。先在新库取尾部：
 
@@ -1338,13 +1389,15 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    WHERE seq <= <新库的 max(seq)>;
    ```
 
-   旧库多出一两条且 `seq` 都贴着上限时，可能是恢复点上正在提交的事务
-   （`seq` 先分配、后提交），查这几条的 `at` 是否晚于恢复点再下结论；
-   其他差异一律当作恢复不完整。旧库已被删时这一步跳过。
+   不一致时两边导出 `seq <= <新库的 max(seq)>` 的 `id` 求差集：`seq`
+   在插入时分配、提交顺序可以不同，恢复点上还没提交的事务会让旧库多出
+   少量分录（`at` 是应用写入的业务时间，在提交前就赋了值，只能当参考，
+   通常在恢复点前几秒内）。差集只允许是这类分录，新库有而旧库没有的
+   一律当作恢复不完整。旧库已被删时这一步跳过。
 
 3. **账本平衡核对**：每条分录 `from_account` 记 `-amount`、`to_account`
    记 `+amount`（不变式见 `app/core/ledger.ts` 的 `balances()`），两边
-   UNION ALL 后按账户求余额，**全部账户余额之和必须为 0**：
+   UNION ALL 后按账户求余额：
 
    ```sql
    WITH movements AS (
@@ -1356,8 +1409,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    FROM movements GROUP BY account ORDER BY account;
    ```
 
-   - 再对上面结果整体求和（`SELECT sum(balance) FROM (…) t;`）：不是
-     0 就是恢复不完整或丢了分录。
+   - 全部账户余额之和恒为 0（每条分录同时记一正一负），丢了分录也还是
+     0，只能用来确认 SQL 没写错，查不出缺失；缺失靠上一步的前缀比对和
+     下面的逐账户比对。
    - `SECURED:` 开头的账户（平台托管给单个 Job 的 Secured Amount）
      余额都应 ≥ 0。
    - 与旧库按账户逐一比对余额：旧库在恢复点之后还有写入，所以旧库那边
