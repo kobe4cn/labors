@@ -778,6 +778,29 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           `assignment ${assignmentId} is no longer checkedIn without a pending variation`,
         );
       }
+      // 提出落地后通知 Requester（#1534 拆 2/9）：Organization 名下 Job
+      // 发给 Member 而不是 orgId（ADR 0007）。通知写入失败不影响提出
+      // 结果：每个收件人单独兜住，只记一条日志，一个失败不挡后面的
+      // 收件人（#536，决定见 #468 的评论）。上面的拒绝路径都在条件
+      // 更新之前，走到这里才发：被拒时不发通知。
+      for (const userId of await recipientsFor(
+        ctx,
+        current.requesterId,
+        current.jobId,
+      )) {
+        try {
+          await notifier.publish(userId, {
+            kind: "variationProposed",
+            jobId: current.jobId,
+            assignmentId,
+          });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `notification variationProposed ${assignmentId}: ${errorName}`,
+          );
+        }
+      }
       return next;
     },
 
