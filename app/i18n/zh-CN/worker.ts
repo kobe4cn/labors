@@ -355,6 +355,20 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.earnings.payouts.empty": "还没有打款记录",
   "worker.earnings.payouts.emptyDescription":
     "每次打款的日期和实付金额会列在这里。",
+  // 按单列表（#1706）：每个 Assignment 一行的资金状态。徽章按译名表：
+  // 已锁定 / 待打款 / 转账中 / 已打款（转账中的说法与 #1705 一致）；
+  // ADR 0004：没有 Retention 状态。
+  "worker.earnings.list.title": "按单资金状态",
+  "worker.earnings.list.column.job": "工单",
+  "worker.earnings.list.column.amount": "金额",
+  "worker.earnings.list.column.status": "状态",
+  "worker.earnings.list.empty": "还没有接的单",
+  "worker.earnings.list.emptyDescription":
+    "每个接过的工单会和它的资金状态一起列在这里。",
+  "worker.earnings.fundStatus.locked": "已锁定",
+  "worker.earnings.fundStatus.payable": "待打款",
+  "worker.earnings.fundStatus.inTransfer": "转账中",
+  "worker.earnings.fundStatus.paid": "已打款",
 };
 
 export default zhCN;

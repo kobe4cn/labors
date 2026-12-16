@@ -1,0 +1,204 @@
+# infra/ 部署说明（#1423）
+
+一次全量 `terraform apply` 建起全套生产资源：网络与安全组（3a）、
+ECR / ALB / ACM / ECS 服务 / Secrets Manager（3b）、RDS PostgreSQL 与
+S3 照片桶及照片 IAM 用户（3c）。单个资源的设计取舍看各 `.tf` 文件的
+头注释；运行层配置（环境变量、12 个 secret 键）见
+`.env.production.example`，上线后的日常操作见 `docs/runbook.md`。
+
+## 需要人准备
+
+- **先启用区域**：默认区域 `ap-southeast-6` 需要手动启用（opt-in），
+  建 state 桶和 init 之前先在账号里启用，步骤见「区域」一节。
+- **AWS 账号**：能建 IAM 用户、能在账号里启用 opt-in 区域（见「区域」
+  一节）。手头要不要填别的账号信息？不需要——所有涉及账号 id 的地方
+  都由 AWS 返回或用 `<ACCOUNT_ID>` 占位，仓库里不写。
+- **域名**：DNS 托管在任意服务商，能加 CNAME 记录。ACM 验证要加一条，
+  域名指向 ALB 还要一条（见「首次 apply 顺序」第 2、9 步）。
+- **Terraform >= 1.10**（CI 用 1.13.1）：state 锁用 S3 原生锁
+  `use_lockfile`（Terraform 1.10 起支持，1.11 起 DynamoDB 锁表已弃用），
+  **不需要**建 DynamoDB 锁表。
+- **state 桶**：版本化 + 加密 + 阻止公网访问，账号与桶名用你自己的：
+
+  ```sh
+  aws s3api create-bucket \
+    --bucket <STATE_BUCKET> \
+    --region <REGION> \
+    --create-bucket-configuration LocationConstraint=<REGION>
+
+  aws s3api put-bucket-versioning \
+    --bucket <STATE_BUCKET> \
+    --versioning-configuration Status=Enabled
+
+  aws s3api put-bucket-encryption \
+    --bucket <STATE_BUCKET> \
+    --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
+  aws s3api put-public-access-block \
+    --bucket <STATE_BUCKET> \
+    --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+  ```
+
+- **变量值**：把 `terraform.tfvars.example` 复制为 `terraform.tfvars`，
+  填 `domain_name`、`photo_bucket_name`（全局唯一的桶名）、
+  `stripe_publishable_key` 等；敏感值不进仓库。
+
+## 远端 state 初始化
+
+`infra/versions.tf` 的 `backend "s3"` 是空块（部分配置），bucket、key
+在首次 init 时用 `-backend-config` 传，锁走 S3 原生锁：
+
+```sh
+cd infra
+terraform init \
+  -backend-config="bucket=<STATE_BUCKET>" \
+  -backend-config="key=labors/<environment>/terraform.tfstate" \
+  -backend-config="region=<REGION>" \
+  -backend-config="use_lockfile=true"
+```
+
+init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
+忽略它）：确认里面 hashicorp/aws 的版本已锁定，并且这个 provider 版本
+认识 `ap-southeast-6`（下一步的 plan 不报未知区域错误），然后**把它提交
+进仓库**——CI 的 terraform job 用同一份版本锁跑 fmt / validate。
+
+## 首次 apply 顺序
+
+首次部署不能一条 `terraform apply` 跑到底：证书要等 DNS 记录生效，任务
+要等镜像和 secret 就绪。按下面顺序：
+
+1. **init**：上一节的 `terraform init`。
+2. **两步 apply 建证书**：先
+   `terraform apply -target=aws_acm_certificate.app`，从输出
+   `acm_validation_records`（或
+   `aws acm describe-certificate --certificate-arn <证书 ARN>`）拿 DNS
+   验证记录，到域名服务商加上 CNAME；验证生效后（证书状态 ISSUED）再跑
+   下一步。`infra/alb.tf` 的注释解释了为什么要拆这一步。
+3. **全量 apply**：`terraform apply` 建齐网络、ALB、ECS、RDS、照片桶
+   与 IAM 用户。注意记下这些输出：`db_endpoint`、
+   `db_master_user_secret_arn`、`photo_iam_user_name`、
+   `sms_iam_user_name`、`app_secret_arn`、`alb_dns_name`、
+   `ecs_cluster_name`、`web_service_name`、`scheduler_service_name`、
+   `oneoff_task_definition_family`。
+4. **构建并推镜像**：把 Web / 调度镜像推到 `ecr_repository_url` 指向的
+   仓库（构建命令见 #1424，注意必须带
+   `--build-arg APP_ORIGIN=https://<你的域名>`）。
+5. **生成 IAM access key**：在控制台给 `sms_iam_user_name`（短信）和
+   `photo_iam_user_name`（照片）两个用户各生成一个 access key。Terraform
+   不建 `aws_iam_access_key`——key 会进 state，所以由人生成后只填进
+   secret。
+6. **写 secret**：把 12 个键的 JSON 写进 `app_secret_arn` 指向的 secret
+   （键名与 `infra/secrets.tf` 的 `locals.secret_keys` 一致，逐键说明见
+   `.env.production.example`）：
+
+   ```sh
+   aws secretsmanager put-secret-value \
+     --secret-id <app_secret_arn> \
+     --secret-string '{"DATABASE_URL":"<见下一节>","SESSION_SECRET":"<随机长串>","S3_ACCESS_KEY_ID":"<照片用户 key id>","S3_SECRET_ACCESS_KEY":"<照片用户 key>","AWS_SMS_ACCESS_KEY_ID":"<短信用户 key id>","AWS_SMS_SECRET_ACCESS_KEY":"<短信用户 key>","BANK_ACCOUNT_ENCRYPTION_KEYS":"<按 runbook 密钥轮换一节>","STRIPE_SECRET_KEY":"<…>","STRIPE_WEBHOOK_SECRET":"<…>","GOOGLE_TRANSLATE_API_KEY":"<…>","ADDRESSFINDER_KEY":"<…>","ADDRESSFINDER_SECRET":"<…>"}'
+   ```
+
+7. **强制重新部署两个服务**：首次 apply 时 secret 与镜像都还没就绪，
+   ECS 任务会停在起不来的状态；第 4、6 步做完后对 Web 和调度两个服务
+   **各**执行一次：
+
+   ```sh
+   aws ecs update-service \
+     --cluster <ecs_cluster_name> \
+     --service <web_service_name> \
+     --force-new-deployment
+
+   aws ecs update-service \
+     --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> \
+     --force-new-deployment
+   ```
+
+8. **跑迁移与建运营账号**：用一次性任务定义（`oneoff_task_definition_family`）
+   在私有子网里 run-task（网络配置用私有子网 + ECS 安全组，`--overrides`
+   的 container `command` 分别跑迁移与建运营账号命令，见 #1424 与
+   #1710；runbook 的「上线配置（#1422）」一节有运行层配置的对照表）。
+9. **域名指向**：把域名 CNAME 到 `alb_dns_name` 输出。
+
+### DATABASE_URL 与 TLS
+
+RDS 默认参数组从 PostgreSQL 15 起 `rds.force_ssl = 1`，连接强制 TLS；
+本仓库的 `pg` 连接池（`app/db/repository.server.ts` 的
+`createServerPool`）**还没有**配 RDS 的 CA 证书。现状与可选的接法
+（注入 RDS CA、改 `sslmode` 取值等）在 #1716 讨论，这里只给拼法：
+
+```text
+postgresql://<DB_USERNAME>:<DB_PASSWORD>@<db_endpoint 输出>:5432/labors
+```
+
+`<DB_USERNAME>` 是 `db_username` 变量的值（默认 `labors_admin`），
+`<DB_PASSWORD>` 从 `db_master_user_secret_arn` 指向的 secret 里取（RDS
+托管，控制台或 `aws secretsmanager get-secret-value`；RDS 生成的密码可能
+含 `#`、`%`、`:` 等字符，拼进连接串前要先做 URL 编码）。`db_endpoint`
+输出是不含端口的主机名，端口写一次 `:5432`。连接串示例不写 `sslmode`
+的取值——TLS 校验方式等人决定（#1716）。**在 #1716 落地之前，按上面的
+连接串连 RDS 会因为强制 TLS 被拒绝**，迁移和上线都要等它。
+
+**主密码不自动轮换**：RDS 托管的主密码默认每 7 天轮换一次，轮换后应用
+secret 里的副本就失效了，所以 `infra/rds.tf` 用
+`aws_secretsmanager_secret_rotation`（`rotation_enabled = false`）把
+自动轮换关掉。要换密码时手动做：执行
+`aws rds modify-db-instance --db-instance-identifier <实例名> --rotate-master-user-password --apply-immediately`
+让 RDS 生成新密码，从 secret 取出新密码，更新应用 secret 里的 `DATABASE_URL`，再对 Web
+和调度两个服务各执行一次 `--force-new-deployment`。
+
+## 预估月成本
+
+按 2026-12 的 AWS 公开价（澳新区档）估算，汇率、促销、账单折扣都不计，
+实际以 AWS 账单为准：
+
+| 项目 | 假设 | 月成本（USD） |
+| --- | --- | --- |
+| NAT 网关 | `single_nat_gateway = true`，1 个 | $32 + $0.045/GB 数据处理 |
+| ALB | 1 个，低流量 LCU | $16 – 25 |
+| Fargate | Web 2 任务（0.5 vCPU / 1 GiB）+ 调度 1 任务（0.25 vCPU / 0.5 GiB），730 小时满跑 | $60 – 70 |
+| RDS 单 AZ | `db.t4g.micro` + 20 GiB 存储 | $32 – 40 |
+| RDS Multi-AZ | 同上 + `db_multi_az = true` | 约 ×2（$65 – 80） |
+| S3 照片桶 | 10 GiB + 请求，不开版本化 | < $1 |
+| Secrets Manager | 应用 secret 1 个 + RDS 托管主密码 1 个 | < $1 |
+| CloudWatch Logs | 30 天保留，每月几 GiB | $1 – 5 |
+| ECR | `ecr_keep_images = 20`，镜像约 300 MB | ~$1 |
+
+合计区间：**单 AZ 约 $145 – 180/月，Multi-AZ 约 $180 – 220/月**；不含
+出网流量高峰、短信发送费、Stripe 手续费与伸缩到 `web_max_tasks` 的部分。
+
+## 区域
+
+默认 `region = ap-southeast-6`（奥克兰，#1419 定的，数据留在新西兰）。
+它是**需要手动启用（opt-in）的区域**：
+
+1. 先在账号里启用：AWS 控制台右上角账号菜单 → Regions → Enable
+   ap-southeast-6。
+2. 逐项确认要用到的服务都可用：Fargate、RDS 实例类 `db.t4g.micro`、
+   ACM。首次 init / plan 报区域未知或服务不可用时先核这一步。
+3. 有不可用的就整体把 `region` 改成 `ap-southeast-2`（悉尼），或个别
+   服务单独换。短信本来就在 `ap-southeast-2`（`sms_region` 变量，与
+   `region` 无关），换区域不用动它。
+4. 照片桶跟着 `region` 建；若把照片桶单独挪去别的区域，注意
+   `infra/ecs.tf` 任务定义里的 `S3_ENDPOINT` / `S3_REGION` 都取
+   `var.region`，要一起改。
+
+## 本地检查（不需要 AWS 凭证）
+
+与 CI 的 terraform job 一致，改完先本地跑：
+
+```sh
+terraform fmt -check -recursive
+terraform init -backend=false -input=false
+terraform validate
+```
+
+约定测试 `app/infra-conventions.test.ts` 随 `npm test` 跑，逐项检查
+infra/ 的资源写法（安全组最小放行、加密、密钥不进 state 等）。
+
+## 相关文档
+
+- `docs/runbook.md`「上线配置（#1422）」：环境变量与 12 个 secret 键的
+  对照表。
+- `docs/runbook.md`「定时推进调度进程（#560）」：调度进程的配置与退出
+  行为。
+- `docs/runbook.md`「调度进程健康检查（#790）」：容器健康检查命令。
