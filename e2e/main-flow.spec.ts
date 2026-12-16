@@ -958,13 +958,16 @@ test.describe.serial("主链路", () => {
   // 表的 names，不走 i18n 字典，ADR 0008）。与 #383 同理：生产构建没有
   // 支付网关，UI 发不了单（发布结果的断言在路由测试），这里看渲染与
   // 双语显示名；勾选 → 确认的 hidden 字段由浏览器验收在开发服务上覆盖。
+  // 计数按 value 过滤掉 test- 前缀的行（#493 在复用库留下的类型，
+  // credential_types 不在清库范围）：发布页会把这个列表整个渲染出来，
+  // 只数预置的五个。
   test("发布页：五个 Credential 复选框按语言显示名称（#500）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
 
     await expect(page.getByText("Required credentials")).toBeVisible();
     await expect(
-      page.locator('input[name="requiredCredentials"]'),
+      page.locator('input[name="requiredCredentials"]:not([value^="test-"])'),
     ).toHaveCount(5);
     for (const name of [
       "Licensed Electrician",
@@ -4942,8 +4945,9 @@ test.describe.serial("主链路", () => {
   // 数据隔离：e2e 清库不清 credential_types（PRESERVED_TABLES，#492 预置
   // 只在迁移里），id 带 Date.now 后缀，并以 test- 开头：复用库也是 Vitest
   // 的测试库，postgres-repository.test.ts 的预置断言按 test- 前缀过滤残留
-  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，没有别的步骤
-  // 消费这个列表，不需要恢复。排序断言只比五个预置类型的相对顺序，
+  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，不需要恢复——
+  // 发布页（#500）会把这个列表整个渲染出来，它的计数按 value 过滤
+  // test- 前缀。排序断言只比五个预置类型的相对顺序，
   // 不锁绝对行号（复用库里可能有历史残留行）。
   test("Operator 维护 Credential 类型：预置列表、新增、停用 / 启用、重复 id 报错（#493）", async () => {
     const suffix = Date.now().toString(36);
@@ -5526,10 +5530,19 @@ test.describe.serial("主链路", () => {
   });
 
   // 未结 Recovery 余额（#334，票面 Browser check）：种子数据与主链路都
-  // 不产生 Recovery，直接记一条 Guarantee 赔付会写的 RECOVERY 账。有欠款
-  // 的 worker-1 在「我的工单」看到「待扣回金额」与金额（zh / en 都看），
-  // 无欠款的 worker-2 不出现这段提示。
+  // 不产生 Recovery，照 Guarantee 赔付的真实记账记一对账：GUARANTEE →
+  // REQUESTER（赔付）与 RECOVERY:<原w> → GUARANTEE（记回）各一条，净额
+  // 恒为 0（app/core/reconciliation.ts 的口径）。只记 RECOVERY 半边的
+  // 话 GUARANTEE 余额永久差着这一条，排在后面的 payout-walkthrough
+  // 对账页四组差异全 0 的断言（#1634）会被它带红。
   test("worker-1 我的工单：显示未结 Recovery 余额，无欠款的 Worker 不显示（#334）", async () => {
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 1234,
+      memo: "Guarantee payout for warranty claim (e2e fixture)",
+    });
     await repo.appendLedgerEntry({
       at: new Date(),
       from: "RECOVERY:worker-1",
@@ -7028,24 +7041,24 @@ test.describe.serial("主链路", () => {
       page.locator("main div.rounded-card").filter({
         has: page.getByRole("heading", { level: 2, name: title, exact: true }),
       });
-    // 主链路此刻还没有打款，PAYOUT_PENDING、PAIDOUT、Recovery 三组都对得上。
-    // Guarantee 组例外：#334 的夹具只记了 Guarantee 赔付的半边
-    //（RECOVERY:worker-1 → GUARANTEE 1234，没有配对的 GUARANTEE → REQUESTER），
-    // GUARANTEE 余额 +NZ$12.34，对账页如实把这一组标红；整页只有这一个
-    // 「Difference found」。
-    for (const title of ["Payouts pending transfer", "Paid out", "Recovery"]) {
+    // 主链路此刻还没有打款，四组都对得上：#334 的夹具照 Guarantee 赔付
+    // 的真实记账记了一对账（GUARANTEE → REQUESTER 与 RECOVERY → GUARANTEE
+    // 各一条），GUARANTEE 净额为 0，整页没有「Difference found」。
+    for (const title of [
+      "Payouts pending transfer",
+      "Paid out",
+      "Guarantee",
+      "Recovery",
+    ]) {
       await expect(group(title)).toHaveCount(1);
       await expect(group(title).getByText("Difference found")).toHaveCount(0);
     }
-    await expect(page.getByText("Difference found")).toHaveCount(1);
-    await expect(
-      group("Guarantee").getByText("Difference found"),
-    ).toBeVisible();
+    await expect(page.getByText("Difference found")).toHaveCount(0);
 
     // #1448：worker-1 有应付（第一张 Job 的 NZ$120.00）但还没有银行账户，
     // 不入批、统计卡也不计（#1309），财务在对账页的最后一组看得到：一行
     // 是这位 Worker 和金额，末行是合计。这一组只是清单，没有对照值，
-    // 不标红——整页的「Difference found」还是只有 Guarantee 那一个。
+    // 不标红——整页仍然没有「Difference found」（上面的四组注释）。
     const waiting = group("Payables waiting on a bank account");
     await expect(waiting).toHaveCount(1);
     const waitingRows = waiting.getByRole("table").locator("tbody tr");
@@ -7059,7 +7072,7 @@ test.describe.serial("主链路", () => {
       "NZ$120.00",
     ]);
     await expect(waiting.getByText("Difference found")).toHaveCount(0);
-    await expect(page.getByText("Difference found")).toHaveCount(1);
+    await expect(page.getByText("Difference found")).toHaveCount(0);
 
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
     await financeNav
@@ -7109,7 +7122,16 @@ test.describe.serial("主链路", () => {
   // 清掉，不影响 #376 的 Payout 断言。
   test("Recovery 页：finance 核销 / 催收中 / 收回，全额后行消失（#1026）", async () => {
     const page = operatorPage!;
-    // operator-1（finance，#374 用例末已登录）。
+    // operator-1（finance，#374 用例末已登录）。欠款照 Guarantee 赔付的
+    // 真实记账记一对账（#334 用例同款，GUARANTEE 净额恒为 0），只记
+    // RECOVERY 半边会留在对账页的 Guarantee 组里带红后面的 spec。
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 5000,
+      memo: "Guarantee payout for operator recoveries page (e2e fixture)",
+    });
     await repo.appendLedgerEntry({
       at: new Date(),
       from: "RECOVERY:worker-2",
