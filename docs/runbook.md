@@ -1152,9 +1152,10 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    ```
 
    记下开始与 available 的时间，算出恢复耗时。再把演练库与生产库的
-   `DBName`、`StorageType`、`MaxAllocatedStorage`、`DBInstanceClass`
-   逐项对一遍（`describe-db-instances`）：PITR 的 `--storage-type`
-   默认 gp3，不一定和源库相同，不一致的项在事故切换第 4 步要显式带上，
+   `StorageType`、`Iops`、`StorageThroughput`、`MaxAllocatedStorage`、
+   `DBInstanceClass` 逐项对一遍（`describe-db-instances`）：PITR 的
+   `--storage-type` 默认 gp3，不一定和源库相同，不一致的项在事故切换第
+   4 步要显式带上，
    发现了就在 #1755 回帖里写明。
 2. 按下面「恢复后核对清单」核对，「新库」是演练库，「旧库」是生产库。
    连演练库用生产 `DATABASE_URL` 的用户名与密码，主机换成演练库的
@@ -1186,6 +1187,10 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      --services <web_service_name> --query 'services[0].desiredCount'
 
    aws ecs list-tasks --cluster <ecs_cluster_name> --desired-status RUNNING
+
+   # group 以 service: 开头的是 Web / 调度的服务任务，其余是一次性任务
+   aws ecs describe-tasks --cluster <ecs_cluster_name> --tasks <上面的 ARN…> \
+     --query 'tasks[].[group,taskDefinitionArn]'
 
    aws ecs update-service --cluster <ecs_cluster_name> \
      --service <scheduler_service_name> --desired-count 0
@@ -1249,7 +1254,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      `2026-12-17T03:00:00Z`（UTC）；要恢复到最新可恢复时刻，把
      `--restore-time …` 换成 `--use-latest-restorable-time`。
    - 演练时发现存储类型等与生产不一致的（见演练第 1 步），这里显式带上
-     `--storage-type <源库的值>`、`--max-allocated-storage <源库的值>`。
+     `--storage-type <源库的值>`、`--max-allocated-storage <源库的值>`；
+     gp3 / io1 还要一并带源库的 `--iops`（gp3 再带 `--storage-throughput`）。
    - **旧库已被删**：自动备份因 `delete_automated_backups = false` 还在。
      先查出它的资源 id，再把上面的 `--source-db-instance-identifier …`
      换成 `--source-dbi-resource-id <DbiResourceId>`：
@@ -1346,19 +1352,21 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    终端，也不要把 JSON 写在命令行上（会进 shell history），用完删掉：
 
    ```sh
-   umask 077
-   aws secretsmanager get-secret-value \
-     --secret-id <app_secret_arn> \
-     --query SecretString --output text > /tmp/app-secret.json
-
-   # 用编辑器只改 DATABASE_URL 的密码部分
-
-   aws secretsmanager put-secret-value \
-     --secret-id <app_secret_arn> \
-     --secret-string file:///tmp/app-secret.json
-
-   rm /tmp/app-secret.json
+   (
+     umask 077
+     f=$(mktemp)
+     aws secretsmanager get-secret-value \
+       --secret-id <app_secret_arn> \
+       --query SecretString --output text > "$f"
+     ${EDITOR:-vi} "$f"   # 只改 DATABASE_URL 的密码部分
+     aws secretsmanager put-secret-value \
+       --secret-id <app_secret_arn> \
+       --secret-string "file://$f"
+     rm -f "$f"
+   )
    ```
+
+   编辑器若留下交换文件或备份（`.swp`、`~` 结尾），一并删掉。
 
 8. **恢复服务**：Web 回到第 2 步记下的任务数并恢复自动伸缩，调度回到
    1。两个服务此前都是 0 个任务，拉起的新任务启动时读到的就是新密码；
@@ -1400,8 +1408,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 按顺序做：行数核对 → 账本平衡核对 → 应用能读。**全部 SQL 只读**，只
 跑 SELECT；不要跑 UPDATE / DELETE——误改会盖掉本来还能从旧库找回的
 数据（`ledger_entries` 的只追加触发器 `drizzle/0001_ledger_append_only.sql`
-只挡逐行 UPDATE / DELETE，挡不住 TRUNCATE、DROP）。唯一的写入是下面
-「恢复后的外部资金对账」里补录退款记录那一条，按那里的条件做。
+只挡逐行 UPDATE / DELETE，挡不住 TRUNCATE、DROP）。例外是下面
+「恢复后的外部资金对账」里的补录，按那里的条件与闸门做。
 
 1. **行数核对**：新旧库各跑一遍：
 
@@ -1488,13 +1496,38 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 ### 恢复后的外部资金对账（事故切换）
 
 演练不做这一节（演练库不接应用，不会派发任何东西）。新库停在恢复点，
-恢复点之后发生在库外的资金动作新库不知道。逐类处理完、记下结论，再进
-事故切换第 6 步：
+恢复点之后发生在库外的资金动作新库都不知道；反过来，新库里「还没做」
+的动作，外部可能已经做了。两个方向都要核对：
 
-1. **退款（调度会重发）**：退款派发规则（`app/core/refund-dispatch.ts`）
-   把「`REQUESTER:` 收、`SECURED:` 或 `FEE` 付、带 `job_id`」的分录里
-   没有 `gateway_refunds` 也没有 `gateway_refund_shortfalls` 记录的，
-   逐条调 Stripe 退款。在新库列出这些待派发分录：
+- **从外部看新库**：恢复点之后 Stripe 上的每笔付款、退款，网银上的每笔
+  转账，新库里有没有对应的记录；
+- **从新库看外部**：新库里待派发、待转账的东西，外部是不是已经做过。
+
+**闸门**：这一节的未决项没有清零之前，调度保持 0，财务冻结打款（不建
+新批次、不按任何批次文件转账、不登记结果）。Web 可以先起来，以便补
+付款事件（下面第 2 类），但不进第 8 步的「调度回到 1」。下面的补录要
+往新库写，人工写入通路和成套的查询、补录命令在 #1759 做；它落地前，
+补录只能由有数据库管理权限的人照下面的模板做，两人复核，用完收回。
+
+1. **退款**。用 Stripe 列出恢复点之后创建的全部 Refund（Dashboard 按
+   时间筛选，或 `stripe refunds list -d "created[gte]=<恢复点 Unix 秒>" --limit 100`，多页时按 `starting_after` 翻），
+   逐笔看 metadata 里的 `ledgerEntryId`：
+   - **新库里有这条分录、但没有 `gateway_refunds` 记录**：补录，见下面
+     模板。旧库里这条分录还有 `gateway_refund_shortfalls` 行（被封顶的）
+     的，一并补上。
+   - **新库里没有这条分录**（取消、降价、Dispute 等发生在恢复点之后）：
+     未决项。新库里这单的钱还记在 `SECURED:`，照常推进会把已经退给
+     Requester 的钱再付给 Worker，用户重做一次操作还会产生新 id 的分录、
+     再退一次。逐单处理：按旧库（旧库已删就按 Stripe）的结果由运营在
+     应用里重做同样的操作，让新库补上分录，再按上一条补录退款记录。
+   - **没有 `ledgerEntryId`**：幂等键是 `pf-refund:<jobId>` 的是「付款
+     失败后到账」的自动退款，不走账本，不进 `gateway_refunds`，记下即
+     可；其他来源的退款找人确认。
+
+   再反过来，在新库列出待派发的退款分录，逐条确认 Stripe 上**没有**带
+   这个 `ledgerEntryId` 的退款（打开该单 `job_payments.payment_intent_id`
+   对应的 PaymentIntent，看它下面的退款列表）。查出来的分录里没有付款
+   记录或还没有 PaymentIntent 的，调度本来就会跳过，属正常：
 
    ```sql
    SELECT e.id, e.job_id, e.amount, e.at
@@ -1507,27 +1540,42 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    ORDER BY e.seq;
    ```
 
-   每一条到 Stripe Dashboard 按退款 metadata 的 `ledgerEntryId`（等于
-   分录 id，#1474）搜：
-   - **Stripe 上已经退过**：从旧库把这条分录的 `gateway_refunds` 行
-     原样补进新库（列：`ledger_entry_id`、`job_id`、`payment_intent_id`、
-     `amount`、`reference`、`created_at`；`reference` 是 Stripe 的
-     `re_…`）。旧库已删时按 Stripe 退款对象填。这是核对清单里唯一允许
-     的写入，补之前两人复核。
-   - **Stripe 上没有**：不用管，调度起来后照常派发。
-   - Stripe 的幂等键只保留 24 小时，过期后重放会真的再退一次，**不能
-     指望幂等键挡住**；有拿不准的条目时调度保持 0，不进第 8 步。
-2. **打款（财务手动，会重复转账）**：新库里 `PAYABLE:` 余额包含恢复点
-   之后已经入批、已经转出去的钱。服务恢复前通知财务：对账完成前**不建
-   新批次、不按恢复点之前导出的批次文件转账**；旧库上恢复点之后建的
-   批次，对照网银记录在新库里重新建批并登记结果，再解冻。
-3. **收款（Requester 可能重复付）**：恢复点之后在 Stripe 上成功的付款，
-   新库里对应的 Job 还显示未付。Web 恢复后，到 Stripe Dashboard 的
-   Webhooks 页把恢复点之后的 `payment_intent.*` 事件逐个 Resend，让新库
-   补上付款状态（webhook 的处理靠 Job 状态的条件转移防重放，重发是安全
-   的，见 `app/routes/payments.stripe.webhook.ts`）。停机期间投递失败的
-   事件 Stripe 会自动重试最多 3 天，也会自己补进来。
+   补录模板（`amount` 填 Stripe 上**实际退出的金额**，单位分，被封顶时
+   小于分录金额；`reference` 是 `re_…`）：
 
+   ```sql
+   INSERT INTO gateway_refunds
+     (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
+   VALUES ('<分录 id>', '<job id>', '<pi_…>', <实际退款金额>, '<re_…>', '<Stripe 退款时间>');
+   ```
+
+   Stripe 的幂等键只保留 24 小时，过期后重放会真的再退一次，**不能指望
+   幂等键挡住**。
+2. **收款**。列出恢复点之后 succeeded 的 PaymentIntent，逐个看
+   metadata 里的 `jobId`：
+   - **新库里有这单、还停在待付款**：重发它的 webhook 事件补上付款状态。
+     处理靠 Job 状态的条件转移防重放，重发是安全的（见
+     `app/routes/payments.stripe.webhook.ts`）。Dashboard（Workbench 的
+     Webhooks）只能重发 15 天内的事件；更早的用
+     `stripe events resend <evt_…> --webhook-endpoint=<we_…>`（30 天内）。
+     Web 一起来就做，免得 Requester 以为没付、又付一次。停机期间投递
+     失败的事件 Stripe 会自动重试最多 3 天。
+   - **新库里没有这单**（恢复点之后才发布）：未决项。重发什么都补不上
+     （找不到 Job 的事件一律忽略），钱扣了平台上却没有这张单；Requester
+     重新发布会产生新的 jobId 和新的 PaymentIntent，等于重复扣款。逐个
+     联系 Requester，全额退款或请他重新发布后退掉原来那笔，在第 8 步
+     之前处理完。
+3. **打款**。以网银的实际转账记录为准，和旧库（旧库已删就只看网银）
+   恢复点之后的批次登记对照：
+   - **新库里有这个批次行、还是「待转账」，网银已经转了**：财务在批次
+     明细页把这一行补登记成「已转账」，填网银流水号。
+   - **新库里没有这个批次**（恢复点之后建的）：未决项。**不要**在新库
+     重新跑一次建批去凑：建批会把新库当前所有 `PAYABLE:` 余额一次入批，
+     金额和网银实际转出的对不上，恢复点之后才产生的应付在新库里也还
+     没有。按 Worker 逐个人工核算已转金额与新库应付，需要时升级处理，
+     处理完之前这些 Worker 不进新批次。
+
+三类都处理完、未决项清零，记下结论，再进事故切换第 6 步。
 ### 照片误删恢复
 
 照片桶（`infra/s3.tf`，桶名来自 `photo_bucket_name`）现状
