@@ -321,7 +321,7 @@ function trackedDeps(clock: FakeClock, repo: InMemoryRepository) {
   const writesInLock: boolean[] = [];
   let inLock = false;
   const listLines = repo.listPayoutLines.bind(repo);
-  const getBatch = repo.getPayoutBatch.bind(repo);
+  const getBatch = repo.getPayoutBatchMasked.bind(repo);
   const record = repo.recordPayoutLineResult.bind(repo);
   const tracked: PayoutResultDeps["repo"] = {
     exclusive: async (key, fn) => {
@@ -337,7 +337,7 @@ function trackedDeps(clock: FakeClock, repo: InMemoryRepository) {
       readsInLock.push(inLock);
       return listLines();
     },
-    getPayoutBatch: (id) => {
+    getPayoutBatchMasked: (id) => {
       batchReadsInLock.push(inLock);
       return getBatch(id);
     },
@@ -1095,8 +1095,12 @@ describe("recordPayoutBatchResult：全批登记（验收 2，#1440）", () => {
     expect(tracked.writesInLock).toEqual([]);
   });
 
-  it("整批在一把 exclusive(\"payout\") 锁里完成：批次只读一次（getPayoutBatch），不逐行全表读 listPayoutLines，读和写都在锁里", async () => {
+  it("整批在一把 exclusive(\"payout\") 锁里完成：批次只读一次（getPayoutBatchMasked，不碰带完整账号的 getPayoutBatch），不逐行全表读 listPayoutLines，读和写都在锁里", async () => {
     const { clock, repo, payoutId } = await threeLineBatch();
+    // spy 要装在 trackedDeps 之前：trackedDeps 用 bind 固定方法引用，
+    // 之后装 spy 就绕过去了。
+    const getBatchMasked = vi.spyOn(repo, "getPayoutBatchMasked");
+    const getBatchExport = vi.spyOn(repo, "getPayoutBatch");
     const tracked = trackedDeps(clock, repo);
 
     await recordPayoutBatchResult(tracked.deps, {
@@ -1105,10 +1109,13 @@ describe("recordPayoutBatchResult：全批登记（验收 2，#1440）", () => {
       operatorId: OPERATOR,
     });
 
-    // 只拿一次锁（不嵌套）；listPayoutLines 一次都没调，getPayoutBatch 只调一次
+    // 只拿一次锁（不嵌套）；listPayoutLines 一次都没调，getPayoutBatchMasked 只调一次
     expect(tracked.lockKeys).toEqual(["payout"]);
     expect(tracked.readsInLock).toEqual([]);
     expect(tracked.batchReadsInLock).toEqual([true]);
+    expect(getBatchMasked).toHaveBeenCalledTimes(1);
+    // 登记只要行 id 和状态，不读完整账号（#1723，ADR 0015）。
+    expect(getBatchExport).toHaveBeenCalledTimes(0);
     expect(tracked.writesInLock).toEqual([true, true, true]);
   });
 
@@ -1119,7 +1126,7 @@ describe("recordPayoutBatchResult：全批登记（验收 2，#1440）", () => {
     const racing: PayoutResultDeps["repo"] = {
       exclusive: (key, fn) => repo.exclusive(key, fn),
       listPayoutLines: () => repo.listPayoutLines(),
-      getPayoutBatch: (id) => repo.getPayoutBatch(id),
+      getPayoutBatchMasked: (id) => repo.getPayoutBatchMasked(id),
       recordPayoutLineResult: (result, entries) => {
         if (result.payoutLineId === second.id) {
           return Promise.reject(new PayoutLineAlreadySettledError());
