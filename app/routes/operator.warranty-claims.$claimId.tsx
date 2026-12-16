@@ -10,6 +10,10 @@
 //   assignWarrantyRepair，Claim 变 reassigned、落一张 assigned 的返修单。
 //   只占用额度、不记账（返修费在 Requester 确认后入账）。返修费原样交给
 //   core 的 parseGuaranteeAmount 校验，路由不自己算上限。
+//   同一 Assignment 上已有另一张进行中的 Claim（挡住再发起的状态集合，
+//   #1685）时不给表单，出说明与那张 Claim 的链接（#1698）；那时直接 POST
+//   仍 409，但错误键是 blocked（与页面过期的 conflict 区分开，core 对两种
+//   情况抛同一个错，路由在失败路径再查一次 store 区分原因）。
 // - 取消另派（Claim 是 reassigned 且返修单还是 assigned 时）：
 //   cancelWarrantyRepair，返修单变 cancelled、Claim 退回 refused / timedOut
 //  （退回哪个由 core 按 closedAt 推导）。表单带回页面看到的那张返修单 id，
@@ -33,8 +37,11 @@ import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
 import {
   getServerMarketplace,
+  getServerWarrantyClaimStore,
   getServerWarrantyClaims,
 } from "../core/marketplace.server";
+import { RAISE_BLOCKING_CLAIM_STATUSES } from "../core/warranty-claim";
+import type { WarrantyClaim } from "../core/warranty-claim";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -63,10 +70,12 @@ type FormIntent = (typeof FORM_INTENTS)[number];
 
 /**
  * action 失败时下发给页面的错误键：workerId / fee 是另派表单的字段错误；
- * conflict 是页面过期（Claim 已不在可处理的状态）；invalid_intent 是拼不出
- * 合法表单的请求。成功是 302。
+ * conflict 是页面过期（Claim 已不在可处理的状态）；blocked 是同一
+ * Assignment 上另一张进行中的 Claim 挡住了另派（#1698，与 conflict 一样是
+ * 409，但提示是「处理完才能另派」）；invalid_intent 是拼不出合法表单的
+ * 请求。成功是 302。
  */
-type FormError = "workerId" | "fee" | "conflict" | "invalid_intent";
+type FormError = "workerId" | "fee" | "conflict" | "blocked" | "invalid_intent";
 type FormResult = { error: FormError };
 
 /** loader 下发给组件的返修单：人名、金额、状态、时间已在服务端按语言拼好。 */
@@ -100,6 +109,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 原文语言只认 en / zh-CN；其余不标语言（description.lang 是用户提交的
   // 任意串，不回显）。
   const descriptionLang = supportedLang(claim.description.lang);
+  // 另派是否被同单另一张进行中的 Claim 挡住（#1698）：一次 listByAssignment
+  // 查回整单的 Claim 再挑（#1101：不按 Claim 逐个查）。
+  const blockingClaim = blockingClaimOf(
+    claim,
+    await getServerWarrantyClaimStore().listByAssignment(claim.assignmentId),
+  );
   return {
     lang,
     claimId: claim.id,
@@ -135,6 +150,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 状态检查，不靠隐藏表单。
     canAssign: claim.status === "refused" || claim.status === "timedOut",
     canCancel: claim.status === "reassigned" && repair?.status === "assigned",
+    // 挡住另派的那张 Claim（#1698）：没有时 null，组件照常出表单。
+    blockingClaimId: blockingClaim?.id ?? null,
   };
 }
 
@@ -157,23 +174,64 @@ function formErrorOf(raw: unknown): FormError | undefined {
   if (typeof raw !== "object" || raw === null || !("error" in raw)) {
     return undefined;
   }
-  return (["workerId", "fee", "conflict", "invalid_intent"] as const).find(
-    (key) => key === raw.error,
+  return (
+    ["workerId", "fee", "conflict", "blocked", "invalid_intent"] as const
+  ).find((key) => key === raw.error);
+}
+
+/** 字段错误 400、页面过期 / 被挡 409。 */
+function failure(error: FormError) {
+  return data({ error } satisfies FormResult, {
+    status: error === "conflict" || error === "blocked" ? 409 : 400,
+  });
+}
+
+/**
+ * 同一 Assignment 上挡住另派的其他 Claim（#1698）：状态在
+ * RAISE_BLOCKING_CLAIM_STATUSES 里、且不是当前这张。loader 与 action 的
+ * 失败路径共用；挡住集合本身由 core 在写入时强制（#1685），这里只读。
+ */
+function blockingClaimOf(
+  claim: WarrantyClaim,
+  others: readonly WarrantyClaim[],
+): WarrantyClaim | undefined {
+  return others.find(
+    (other) =>
+      other.id !== claim.id &&
+      RAISE_BLOCKING_CLAIM_STATUSES.includes(other.status),
   );
 }
 
-/** 字段错误 400、页面过期 409。 */
-function failure(error: FormError) {
-  return data({ error } satisfies FormResult, {
-    status: error === "conflict" ? 409 : 400,
-  });
+/**
+ * 另派撞上 WarrantyClaimStateError 后区分原因（#1698）：core 对「被同单
+ * 另一张进行中的 Claim 挡住」与「Claim 已不在 refused / timedOut（页面
+ * 过期）」抛同一个错。Claim 本身已不在可处理状态（或已不存在）仍是
+ * conflict；还是 refused / timedOut 时同一 Assignment 上有别的挡住状态的
+ * Claim 才是 blocked。只读，不产生副作用。
+ */
+async function assignConflictOf(claimId: string): Promise<FormError> {
+  const store = getServerWarrantyClaimStore();
+  const claim = await store.get(claimId);
+  if (
+    claim === undefined ||
+    (claim.status !== "refused" && claim.status !== "timedOut")
+  ) {
+    return "conflict";
+  }
+  return blockingClaimOf(
+    claim,
+    await store.listByAssignment(claim.assignmentId),
+  ) === undefined
+    ? "conflict"
+    : "blocked";
 }
 
 /**
  * 命令层抛的错 → 错误键。核心错误按 error.name 映射（不用 instanceof：
  * 路由测试 resetModules 后会是另一个类）：金额、被指派者两类是字段错误，
- * 状态已变是冲突。Claim 不存在与 loader 同一个 404；其余（含命令层的
- * 403）原样抛出。
+ * 状态已变是冲突（blocked 与否由 assignConflictOf 再查一次 store 区分，
+ * #1698）。Claim 不存在与 loader 同一个 404；其余（含命令层的 403）原样
+ * 抛出。
  */
 function commandErrorOf(error: unknown): FormError {
   const name = error instanceof Error ? error.name : undefined;
@@ -228,7 +286,12 @@ export async function action({ request, params }: Route.ActionArgs) {
         singleString(form, "fee"),
       );
     } catch (error) {
-      return failure(commandErrorOf(error));
+      const mapped = commandErrorOf(error);
+      // 撞上状态错误时再区分一次原因（#1698）：被另一张 Claim 挡住给
+      // blocked（与页面隐藏表单的说明一致），其余仍是页面过期的 conflict。
+      return failure(
+        mapped === "conflict" ? await assignConflictOf(params.claimId) : mapped,
+      );
     }
   } else {
     // 页面过期保护：表单带回打开页面时看到的那张返修单 id，与当前最新的
@@ -418,6 +481,7 @@ export default function OperatorWarrantyClaimDetailPage() {
     isFinance,
     canAssign,
     canCancel,
+    blockingClaimId,
   } = useLoaderData<typeof loader>();
   const error = formErrorOf(useActionData<typeof action>());
   const submitting = useNavigation().state !== "idle";
@@ -438,8 +502,9 @@ export default function OperatorWarrantyClaimDetailPage() {
         }
       />
       {/* 冲突提示放页面层：409 后 loader 重读，表单可能已经消失（Claim 已
-          不在可处理的状态），提示要还在。 */}
-      {error === "conflict" || error === "invalid_intent" ? (
+          不在可处理的状态），提示要还在。blocked（被另一张 Claim 挡住，
+          #1698）也是 409，但说明用的是被挡的原因。 */}
+      {error === "conflict" || error === "blocked" || error === "invalid_intent" ? (
         <Alert tone="destructive">
           {t(lang, `operator.warranty.form.error.${error}`)}
         </Alert>
@@ -512,12 +577,27 @@ export default function OperatorWarrantyClaimDetailPage() {
           )}
         </Card>
       )}
-      {isFinance && canAssign && (
+      {isFinance && canAssign && blockingClaimId === null && (
         <AssignRepairForm
           lang={lang}
           submitting={submitting}
           error={error}
         />
+      )}
+      {/* 另派被同单另一张进行中的 Claim 挡住（#1698）：表单换成说明与那张
+          Claim 的链接（只对财务，和表单同一条件；普通运营页面不变）。 */}
+      {isFinance && canAssign && blockingClaimId !== null && (
+        <Card>
+          <p className="text-sm">
+            {t(lang, "operator.warranty.form.error.blocked")}
+          </p>
+          <Link
+            to={`/operator/warranty-claims/${blockingClaimId}`}
+            className="mt-2 inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          >
+            {t(lang, "operator.warranty.detail.blockingClaimLink")}
+          </Link>
+        </Card>
       )}
     </div>
   );

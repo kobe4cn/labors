@@ -47,6 +47,9 @@ vi.mock("../core/marketplace.server", async () => {
         repo: state.repo!,
         store: claimStore(),
       }),
+    // 详情页 loader 另查 listByAssignment 判断另派是否被挡（#1698），
+    // 与上面共用同一份内存 store。
+    getServerWarrantyClaimStore: () => claimStore(),
   };
 });
 
@@ -619,9 +622,11 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       descriptionLangLabel: "English",
       repair: null,
       // #1546：普通运营没有表单入口；Claim 是 refused，财务能另派。
+      // #1698：没有别的 Claim 挡住另派。
       isFinance: false,
       canAssign: true,
       canCancel: false,
+      blockingClaimId: null,
     });
   });
 
@@ -662,6 +667,8 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       isFinance: true,
       canAssign: false,
       canCancel: true,
+      // 挡住另派的是这张 Claim 自己（reassigned），不算别的 Claim（#1698）。
+      blockingClaimId: null,
     });
   });
 
@@ -742,6 +749,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       isFinance: true,
       canAssign: false,
       canCancel: true,
+      blockingClaimId: null,
     });
   });
 

@@ -28,6 +28,8 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.detail.claim": "申请",
   "operator.warranty.detail.description": "说明",
   "operator.warranty.detail.descriptionLang": "原文语言",
+  // 指向挡住另派的那张 Claim 的链接（#1698）。
+  "operator.warranty.detail.blockingClaimLink": "查看那张申请",
   "operator.warranty.repair.title": "返修单",
   "operator.warranty.repair.worker": "工人",
   "operator.warranty.repair.fee": "返修费",
@@ -61,6 +63,10 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
     "请输入大于 NZ$0、且不超过本单剩余可用额度的返修费。",
   "operator.warranty.form.error.conflict":
     "这张返修申请的状态已经变化，请刷新页面查看最新状态。",
+  // 同一单上另一张进行中的 Claim 挡住另派（#1698）：替代另派表单显示，
+  // 被挡的 POST 返回 409 时也在 Alert 里显示同一段文案。
+  "operator.warranty.form.error.blocked":
+    "这张单上已有另一张进行中的返修申请，处理完才能另派。",
   "operator.warranty.form.error.invalid_intent":
     "表单提交不正确，请刷新页面后重试。",
 };
