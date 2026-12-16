@@ -71,8 +71,11 @@ const FILE_NAME_LIKE =
   /\.(?:md|tf|tftpl|tfvars|tfstate|json|ya?ml|sh|ts|js|mjs|hcl|txt)$/;
 
 // AWS 资源本身的固定名字（RDS 实例类 db.t4g.micro）也长得像域名：写死
-// 是正常用法（同上面允许的 AWS 服务域名），不算本项目的域名。
-const ALLOWED_DOMAIN_LIKE_NAMES = [/^db\.[a-z0-9]+\.[a-z]{3,6}$/];
+// 是正常用法（同上面允许的 AWS 服务域名），不算本项目的域名。末段只认
+// 实例规格名，db.labors.com 一类真实域名照样拦。
+const ALLOWED_DOMAIN_LIKE_NAMES = [
+  /^db\.[a-z0-9-]+\.(?:nano|micro|small|medium|large|\d*xlarge)$/,
+];
 
 function isAllowedDomain(domain: string): boolean {
   const lower = domain.toLowerCase();
@@ -367,6 +370,7 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
     expect(findHardcodedSecrets(clean)).toEqual([]);
     // 真实域名的坏样例仍然要红：豁免只放行上面两类固定名字。
     expect(findHardcodedSecrets('origin = "app.labors.example.co.nz"')).not.toEqual([]);
+    expect(findHardcodedSecrets('host = "db.labors.com"')).not.toEqual([]);
   });
 
   it("抓到 RDS 安全组直接放行 CIDR 的坏样例", () => {

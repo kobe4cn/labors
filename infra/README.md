@@ -130,7 +130,8 @@ postgresql://<DB_USERNAME>:<DB_PASSWORD>@<db_endpoint 输出>:5432/labors
 
 `<DB_USERNAME>` 是 `db_username` 变量的值（默认 `labors_admin`），
 `<DB_PASSWORD>` 从 `db_master_user_secret_arn` 指向的 secret 里取（RDS
-托管，控制台或 `aws secretsmanager get-secret-value`）。连接串示例不写
+托管，控制台或 `aws secretsmanager get-secret-value`；RDS 生成的密码可能
+含 `#`、`%`、`:` 等字符，拼进连接串前要先做 URL 编码）。连接串示例不写
 `sslmode` 的取值——TLS 校验方式等人决定（#1716）。
 
 ## 预估月成本

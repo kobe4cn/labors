@@ -32,8 +32,8 @@ resource "aws_db_instance" "main" {
   backup_retention_period = var.db_backup_retention_days
 
   manage_master_user_password = true
-  db_subnet_group_name       = aws_db_subnet_group.main.name
-  vpc_security_group_ids    = [aws_security_group.rds.id]
+  db_subnet_group_name        = aws_db_subnet_group.main.name
+  vpc_security_group_ids      = [aws_security_group.rds.id]
 
   skip_final_snapshot        = false
   final_snapshot_identifier  = "${var.project}-${var.environment}-db-final"
