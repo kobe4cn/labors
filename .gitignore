@@ -18,6 +18,8 @@
 .browser-check/
 .playwright-cli/
 .pr-notes/
+# Sandcastle：续接会话的交接文件（编排器写入，不提交）
+.sandcastle-handoff.md
 
 # 本地磁盘照片存储（PHOTO_DIR 默认目录），不提交
 /.data/
