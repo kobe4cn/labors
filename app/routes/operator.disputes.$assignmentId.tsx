@@ -47,7 +47,7 @@ import {
 } from "../core/marketplace.server";
 import { getServerChat } from "../core/chat.server";
 import { getServerRepository } from "../db/repository.server";
-import { t, userNameKey, type Lang } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
@@ -55,6 +55,7 @@ import {
   loadDisputeEvidence,
   type MapPoint,
 } from "../operator/dispute-evidence";
+import { loadUserNames } from "../operator/user-names";
 import {
   canOrderRework,
   canSubmitVerdict,
@@ -142,6 +143,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (evidence === undefined) {
     throw data(null, { status: 404 });
   }
+  // 名字口径（#1536 2/3，#1689 同口径）：裁决的提交 / 确认人与聊天发送人
+  // 按 displayName → 种子预置名 → id 本身取。提交 / 确认人可能缺省
+  //（未裁决、Rework），undefined 不进集合；聊天发送人可能是 Worker、
+  // Requester 或组织 Member，三类 id 都进同一次批量集合。
+  const nameOf = await loadUserNames(
+    getServerRepository(),
+    [
+      ...(evidence.ruling.submittedBy === undefined
+        ? []
+        : [evidence.ruling.submittedBy]),
+      ...(evidence.ruling.confirmedBy === undefined
+        ? []
+        : [evidence.ruling.confirmedBy]),
+      ...evidence.chat.map((message) => message.senderId),
+    ],
+    lang,
+  );
   // 逐区块下发；日期与金额在服务端按语言拼好，loader 返回值里没有 Date。
   // 照片只下发 /photos/<ref> 的 src，不带单张照片的定位（水印用的定位是
   // 隐私数据，本页没有按照片拆分的定位可下发）。Check-in 与完工的坐标
@@ -151,7 +169,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     refs.map((ref) => ({ src: `/photos/${ref}` }));
   // 裁决区块里没有的人 / 时间下发 null（页面显示「—」或不渲染）。
   const personName = (id: string | undefined): string | null =>
-    id === undefined ? null : t(lang, userNameKey(id));
+    id === undefined ? null : nameOf(id);
   const formattedAt = (at: Date | undefined): string | null =>
     at === undefined ? null : formatDateTime(at, lang);
   // 地图链接在服务端拼好、页面只渲染：首发只做跳转，坐标在 Operator
@@ -251,7 +269,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       const translated = chatTranslated[index];
       return {
         id: message.id,
-        sender: t(lang, userNameKey(message.senderId)),
+        sender: nameOf(message.senderId),
         body: message.body.text,
         ...(translated === undefined ? {} : { translated }),
         sentAt: formatDateTime(message.sentAt, lang),

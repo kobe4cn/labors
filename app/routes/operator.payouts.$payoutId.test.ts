@@ -38,6 +38,7 @@ import {
 import type { Payout } from "../core/ports";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
+import { countingProxy } from "../test/counting-proxy";
 import { workerEarnings } from "../worker/earnings";
 
 vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
@@ -914,6 +915,94 @@ describe("/operator/payouts/:payoutId 逐行登记：财务登记成功", () => 
 
     expect(actionDataOf(result)).toBeNull();
     expect(await paidTotalOf("worker-1")).toBe(batch.lines[0]!.amount);
+  });
+});
+
+// 名字口径（#1690）：登记记录的「操作人」按 displayName → 种子预置名 →
+// id 本身取，helper 是 app/operator/user-names.ts 的 loadUserNames（同
+// credentials 页 #1689、打款列表页 #1396）。
+describe("/operator/payouts/:payoutId 明细页：登记记录的操作人名字口径（#1690）", () => {
+  /** 建一个财务 Operator（可选设 displayName）并登录，返回 Cookie。 */
+  async function financeOperator(
+    id: string,
+    displayName?: string,
+  ): Promise<string> {
+    const cookie = await createOperator(id, "+64210000017", "finance");
+    if (displayName !== undefined) {
+      await state.repo!.updateUserDisplayName(id, displayName);
+    }
+    return cookie;
+  }
+
+  /** 登记一行「已转账」后读明细页，返回第一行的登记记录。 */
+  async function recordOneLineAs(cookie: string) {
+    const { batchPage, payout, batch } = await seedTwoLineBatch();
+    const result = await batchPage.action(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        {
+          body: recordForm([
+            "intent",
+            "line-paid",
+          ], ["lineId", batch.lines[0]!.id]),
+        },
+      ),
+    );
+    expect(actionDataOf(result)).toBeNull();
+
+    const data = await batchPage.loader(pageArgs(payout.id, cookie));
+    return data.lines[0]!.record;
+  }
+
+  it("有 displayName 的财务：操作人显示 displayName，不再是种子预置名", async () => {
+    const cookie = await financeOperator("operator-fd", "Fiona");
+
+    expect(await recordOneLineAs(cookie)).toMatchObject({
+      operatorName: "Fiona",
+    });
+  });
+
+  it("非种子账号没有 displayName：操作人显示 id 本身，不显示「Unknown user」", async () => {
+    const cookie = await financeOperator("operator-plain");
+
+    const record = await recordOneLineAs(cookie);
+
+    expect(record).toMatchObject({ operatorName: "operator-plain" });
+    expect(JSON.stringify(record)).not.toContain("Unknown user");
+  });
+
+  it("查库次数固定：操作人 id 去重后一次批量取回，getUsersByIds 只调 1 次（#1690）", async () => {
+    const cookie = await financeOperator("operator-plain");
+    const { batchPage, payout, batch } = await seedTwoLineBatch();
+    // 两行各登记一次（不同财务也行，这里同一人）：明细页要显示两个操作人。
+    for (const line of batch.lines) {
+      const result = await batchPage.action(
+        recordArgs(
+          payout.id,
+          { Cookie: cookie },
+          {
+            body: recordForm(
+              ["intent", "line-paid"],
+              ["lineId", line.id],
+            ),
+          },
+        ),
+      );
+      expect(actionDataOf(result)).toBeNull();
+    }
+
+    // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    const data = await batchPage.loader(pageArgs(payout.id, cookie));
+
+    expect(data.lines.map((line) => line.record?.operatorName)).toEqual([
+      "operator-plain",
+      "operator-plain",
+    ]);
+    expect(counted.calls.getUsersByIds).toBe(1);
   });
 });
 

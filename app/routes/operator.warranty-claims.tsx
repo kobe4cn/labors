@@ -12,9 +12,10 @@ import type { Route } from "./+types/operator.warranty-claims";
 import { requireOperator } from "../auth/session.server";
 import { getServerWarrantyClaims } from "../core/marketplace.server";
 import { getServerRepository } from "../db/repository.server";
-import { t, userNameKey } from "../i18n";
+import { t } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { loadUserNames } from "../operator/user-names";
 import {
   claimStatusLabelKey,
   listWarrantyClaimRows,
@@ -38,19 +39,23 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 不传 permission：普通运营和财务都能看（ADR 0006）。
   await requireOperator(request);
   const lang = await getLang(request);
-  const rows = await listWarrantyClaimRows(
-    getServerRepository(),
-    getServerWarrantyClaims(),
+  const repo = getServerRepository();
+  const rows = await listWarrantyClaimRows(repo, getServerWarrantyClaims());
+  // 双方名字的取法（#1536 2/3，#1689 同口径）：displayName → 种子预置名
+  // → id 本身；两列的 id 去重后一次批量取回，查库次数不随行数增长。
+  const nameOf = await loadUserNames(
+    repo,
+    rows.flatMap((row) => [row.requesterId, row.workerId]),
+    lang,
   );
-  // 逐字段下发：双方只下发人名文案（userNameKey 的静态文案，不查库），
-  // jobId、双方 id 不下发（页面用不到）。
+  // 逐字段下发：双方只下发人名，jobId、双方 id 不下发（页面用不到）。
   return {
     lang,
     rows: rows.map((row) => ({
       claimId: row.claimId,
       title: row.title,
-      requesterName: t(lang, userNameKey(row.requesterId)),
-      workerName: t(lang, userNameKey(row.workerId)),
+      requesterName: nameOf(row.requesterId),
+      workerName: nameOf(row.workerId),
       statusLabel: t(lang, claimStatusLabelKey(row.status)),
       raisedAt: formatDateTime(row.raisedAt, lang),
     })),

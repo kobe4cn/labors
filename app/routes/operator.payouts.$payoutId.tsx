@@ -33,6 +33,7 @@ import { requireOperator } from "../auth/session.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { isPlausibleId } from "../core/ids";
 import { getServerMarketplace } from "../core/marketplace.server";
+import { getServerRepository } from "../db/repository.server";
 import type { PayoutLineOutcome, PayoutLineStatus } from "../core/ports";
 import {
   isPayoutLineAlreadySettledError,
@@ -42,12 +43,13 @@ import {
   type PayoutBatchResultCounts,
 } from "../core/payout-result";
 import { readFormData } from "../form.server";
-import { t, userNameKey, type Lang } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { singleString } from "../operator/category-form";
 import { loadFinancePayoutBatch } from "../operator/payout-batch.server";
+import { loadUserNames } from "../operator/user-names";
 import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import {
   PAYOUT_CODE,
@@ -68,7 +70,8 @@ import { PageHeader } from "../ui/page-header";
  *  payout_line_id 唯一），操作人与时间的展示串在服务端拼好。 */
 type PayoutLineRecordView = {
   outcome: PayoutLineOutcome;
-  /** 操作人显示名：userNameKey 的静态映射，不查库（同 operator.payouts.tsx）。 */
+  /** 操作人显示名：displayName → 种子预置名 → id 本身（#1536，helper 同
+   *  operator.payouts.tsx / operator.credentials.tsx）。 */
   operatorName: string;
   /** 登记时间（已格式化）。 */
   at: string;
@@ -112,6 +115,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const recordByLineId = new Map(
     records.map((record) => [record.payoutLineId, record]),
   );
+  // 操作人名字的取法（#1536 2/3，#1689 同口径）：displayName → 种子预置名
+  // → id 本身；登记记录的操作人 id 去重后一次批量取回。
+  const operatorNameOf = await loadUserNames(
+    getServerRepository(),
+    records.map((record) => record.operatorId),
+    lang,
+  );
   return {
     lang,
     id: payout.id,
@@ -138,7 +148,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             : {
                 record: {
                   outcome: record.outcome,
-                  operatorName: t(lang, userNameKey(record.operatorId)),
+                  operatorName: operatorNameOf(record.operatorId),
                   at: formatDateTime(record.at, lang),
                   ...(record.bankReference === undefined
                     ? {}
