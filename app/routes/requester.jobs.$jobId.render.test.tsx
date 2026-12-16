@@ -3135,6 +3135,30 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     );
   });
 
+  // 真实 loader 在 reassigned 时下发 canRaise = false（#1699）。「已结束」
+  // 提示只在 !canRaise 时才可能出现，这条用例锁住组件在这个组合下也靠
+  // hasBlockingClaim 挡住提示：去掉提示分支的 !hasBlockingClaim 会变红。
+  it("reassigned 且 loader 下发 canRaise false（真实组合，#1699）：没有发起表单，也没有「已结束」提示", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        canRaise: false,
+        claims: [reassignedClaim(false)],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(claimItems(cards[0]!)).toHaveLength(1);
+    expect(hasClaimForm(html)).toBe(false);
+    expect(paragraphsStartingWith(cards[0]!, "Requested on ")).toHaveLength(1);
+    expect(textsOf(cards[0]!, "p")).not.toContain(
+      "The warranty period has ended.",
+    );
+  });
+
   it("reassigned 但返修单还没提交（canConfirm false，#1595）：状态是 reassigned 的状态名，Claim 那条没有按钮，发起表单和「已结束」提示都不出现（#1699）", () => {
     const html = renderDetail({
       ...DETAIL,
