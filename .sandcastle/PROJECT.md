@@ -162,7 +162,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
    - 表单必须在 `/login` 页面里提交，不能用 curl 直接 POST：`/login` 的 action 做同源校验（`rejectCrossSitePost`），没有 Origin、Referer 的请求返回 403。要换账号先在页面里提交表单 POST `/logout` 退出，再取码登录。
 4. 查错：`grep -n -i error /tmp/dev.log`。
-- e2e 在 `e2e/`（主链路场景 `e2e/main-flow.spec.ts`，编排在 `e2e/run.ts`）：本地单跑 `npm run e2e`；沙箱角色没有 CREATEDB 时加 `E2E_REUSE_DB=1 npm run e2e`（复用当前库，会清空目标库全部数据，categories 除外；库名须匹配 `/(test|e2e|sandbox)/i`，或 `E2E_REUSE_DB` 的值等于库名，详见 `e2e/README.md`）。CI 里 e2e 是必过步骤，失败时从 Actions artifact 下载 `test-results/`（trace、截图）和 `playwright-report/`。
+- e2e 在 `e2e/`（主链路场景 `e2e/main-flow.spec.ts`，编排在 `e2e/run.ts`）：本地单跑 `npm run e2e`；沙箱里直接 `npm run e2e`：沙箱角色没有 CREATEDB，`e2e/run.ts` 会自动复用这张票的测试库（`sp_…`，会清空全部数据，预置参考数据除外），不用设 `E2E_REUSE_DB`；本地没有 CREATEDB 时才手设，详见 `e2e/README.md`。CI 里 e2e 是必过步骤，失败时从 Actions artifact 下载 `test-results/`（trace、截图）和 `playwright-report/`。
 - prep 写实现指引时，**改页面的票必须加 `- **Browser check**` 一项**：以什么角色打开哪个页面、做什么、应该看到什么，每一步写成可断言的结果（出现什么内容、变成什么状态），不写「看起来正常」。「改页面」按流水线的判定：会改到 `app/routes/`、`app/ui/` 下任何文件（含 `.ts` 和测试文件）或 `app/root.tsx` 的票都算，包括只改 action / loader、只改响应头、状态码或错误页、只改路由测试的。没有可见页面的路由（如 `/photos/:ref` 只回图片字节）也要写：用浏览器请求它，断言状态码、响应头或下载行为。缺这一项的票改了页面就不能自动合并。
 - 改页面的票把验收步骤沉淀进主链路：把 `e2e/main-flow.spec.ts` 里对应的 `test.fixme` 改成真实步骤，或在主链路上补新的步骤，不另起孤立的单页测试。
 - 生产环境必须设置 `SESSION_SECRET`（登录会话的签名密钥，见 `.env.example`），否则启动登录流程时会直接报错；开发环境没有它时回退到开发密钥。

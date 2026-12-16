@@ -47,7 +47,11 @@ import type { TierRule } from "../app/core/ports";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
 import { createSignalHandler, once } from "../scripts/e2e-cleanup";
-import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
+import {
+  reuseDbAllowed,
+  reuseDbDeniedReason,
+  sandboxReuseValue,
+} from "../scripts/e2e-guard";
 import {
   addressFinderEnv,
   googleTranslateEnv,
@@ -299,6 +303,10 @@ async function truncateAllTables(pool: Pool): Promise<void> {
   }
   const tables = rows.map((row) => `"${row.tablename}"`).join(", ");
   await pool.query(`TRUNCATE TABLE ${tables} RESTART IDENTITY CASCADE`);
+  // 复用库同时是 Vitest 的测试库：PG 契约测试建的 test- 前缀类目不进
+  // truncateAll，留下来会让发布页类目下拉多出几项、e2e 断言变红（#1762）。
+  // 预置类目的 id 没有 test- 前缀；引用它们的 jobs 上一句已清空。
+  await pool.query("DELETE FROM categories WHERE id LIKE 'test-%'");
 }
 
 async function main(): Promise<number> {
@@ -329,11 +337,14 @@ async function main(): Promise<number> {
     createdDb = dbName;
     console.log(`已建临时库：${dbName}`);
   } catch (error) {
-    const reuseValue = process.env.E2E_REUSE_DB;
+    const currentDb = databaseNameFromUrl(adminUrl);
+    // 空串按没设：沙箱里这个变量常被透传成空串。流水线沙箱的每票测试库
+    // 自动点名复用，不用 agent 手设。
+    const reuseValue =
+      process.env.E2E_REUSE_DB || sandboxReuseValue(currentDb, process.env);
     if (!isPgErrorCode(error, "42501") || !reuseValue) {
       throw error;
     }
-    const currentDb = databaseNameFromUrl(adminUrl);
     if (!reuseDbAllowed(currentDb, reuseValue)) {
       console.error(reuseDbDeniedReason(currentDb));
       return 1;

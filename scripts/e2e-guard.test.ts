@@ -5,7 +5,11 @@
 // 测试随之变红。
 import { describe, expect, it } from "vitest";
 
-import { reuseDbAllowed, reuseDbDeniedReason } from "./e2e-guard";
+import {
+  reuseDbAllowed,
+  reuseDbDeniedReason,
+  sandboxReuseValue,
+} from "./e2e-guard";
 
 describe("reuseDbAllowed：库名匹配 test/e2e/sandbox → 放行", () => {
   it.each([
@@ -36,12 +40,9 @@ describe("reuseDbAllowed：E2E_REUSE_DB 的值等于库名 → 放行（明确�
 });
 
 describe("reuseDbAllowed：库名为空串 → 拒绝（连接串没写库）", () => {
-  it.each([["1"], ["labors"], [""]])(
-    "E2E_REUSE_DB=%j 也拒绝",
-    (reuseValue) => {
-      expect(reuseDbAllowed("", reuseValue)).toBe(false);
-    },
-  );
+  it.each([["1"], ["labors"], [""]])("E2E_REUSE_DB=%j 也拒绝", (reuseValue) => {
+    expect(reuseDbAllowed("", reuseValue)).toBe(false);
+  });
 });
 
 describe("reuseDbAllowed：E2E_REUSE_DB 未设置 → 一律拒绝（fail-closed）", () => {
@@ -57,5 +58,36 @@ describe("reuseDbDeniedReason", () => {
     expect(reason).toContain("test|e2e|sandbox");
     expect(reason).toContain("清空");
     expect(reason).toContain("E2E_REUSE_DB=labors");
+  });
+});
+
+describe("sandboxReuseValue：流水线沙箱的每票测试库自动点名", () => {
+  const db = "sp_1ffa4d_1708_20261216165818_fcd1";
+
+  it.each([[{ SANDCASTLE_PROFILE: "glm" }], [{ SANDCASTLE_RUN_ID: "1708-1" }]])(
+    "沙箱（%j）+ sp_ 库名 → 返回库名，且过得了护栏",
+    (env) => {
+      const value = sandboxReuseValue(db, env);
+      expect(value).toBe(db);
+      expect(reuseDbAllowed(db, value)).toBe(true);
+    },
+  );
+
+  it("不在沙箱里 → 不点名（本地仍须手设 E2E_REUSE_DB）", () => {
+    expect(sandboxReuseValue(db, {})).toBeUndefined();
+    expect(sandboxReuseValue(db, { SANDCASTLE_PROFILE: "" })).toBeUndefined();
+  });
+
+  it.each([
+    "labors",
+    "labors_prod",
+    "postgres",
+    "sp_",
+    "xsp_1ffa4d_1",
+    "sp_zz_1",
+  ])("沙箱里库名 %s 不是 sandpipe 形状 → 不点名", (dbName) => {
+    expect(
+      sandboxReuseValue(dbName, { SANDCASTLE_PROFILE: "glm" }),
+    ).toBeUndefined();
   });
 });

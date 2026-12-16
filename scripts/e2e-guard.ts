@@ -12,6 +12,26 @@
 const REUSABLE_DB_NAME = /(test|e2e|sandbox)/i;
 
 /**
+ * sandpipe 给每张票建的测试库：库名形如 sp_<项目哈希>_<票号>_<时间>_<随机>，
+ * 角色没有 CREATEDB。只在流水线沙箱里（有 SANDCASTLE_PROFILE 或
+ * SANDCASTLE_RUN_ID）才认这个形状。
+ */
+const SANDPIPE_DB_NAME = /^sp_[0-9a-f]+_/;
+
+/**
+ * 流水线沙箱里自动点名复用当前库：库名是 sandpipe 的每票测试库时返回库名
+ * （相当于 E2E_REUSE_DB=<库名>），否则 undefined。agent 不用再自己摸索
+ * 「建库 42501 → 设 E2E_REUSE_DB → 库名过不了护栏 → 改成库名」这一圈。
+ */
+export function sandboxReuseValue(
+  dbName: string,
+  env: { SANDCASTLE_PROFILE?: string; SANDCASTLE_RUN_ID?: string },
+): string | undefined {
+  const inSandbox = Boolean(env.SANDCASTLE_PROFILE || env.SANDCASTLE_RUN_ID);
+  return inSandbox && SANDPIPE_DB_NAME.test(dbName) ? dbName : undefined;
+}
+
+/**
  * 复用模式是否允许清空这个库。fail-closed：库名为空串（连接串没写库）、
  * E2E_REUSE_DB 未设置时都拒绝——宁可让运行方多设一次变量，也不冒险
  * TRUNCATE 一个没被明确点名的库。
