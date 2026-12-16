@@ -8,7 +8,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import OperatorPayoutsPage, { PayoutTotals, type loader } from "./operator.payouts";
+import OperatorPayoutsPage, {
+  PayoutDrawerLines,
+  PayoutTotals,
+  type loader,
+} from "./operator.payouts";
 import type { Lang } from "../i18n";
 
 // 夹具直接用 loader 的返回类型（金额仍为 cents）：loader 改了下发的形状，
@@ -144,6 +148,13 @@ function headerTexts(html: string): string[] {
 
 function paragraphTexts(html: string): string[] {
   return [...html.matchAll(/<p\b[^>]*>(.*?)<\/p>/gs)].map((match) =>
+    stripTags(match[1]!),
+  );
+}
+
+/** 名单的 listitem 文字（按出现顺序）：缺银行账户提醒的 <li>。 */
+function listItemTexts(html: string): string[] {
+  return [...html.matchAll(/<li>(.*?)<\/li>/g)].map((match) =>
     stripTags(match[1]!),
   );
 }
@@ -338,6 +349,106 @@ describe("打款页：历史表格", () => {
   });
 });
 
+// 名字口径（#1396）：三处位置（抽屉行、缺账户名单、执行人列）都可能出现
+// 三种情况——displayName 的姓名、种子账号的预置名、非种子又没有姓名的
+// id 回落。loader 把字符串拼好下发，这里按元素断言渲染；三种取法的选择
+// 逻辑在 loader 测试（operator.payouts.test.ts）覆盖。
+describe("打款页：名字口径（#1396）", () => {
+  // 同一份名字集合在三处出现：worker-1 走种子预置名、worker-3 有姓名、
+  // w9 非种子又没有姓名（loader 回落下发 id 本身）。
+  const DRAWER_LINES: LoaderData["rows"][number]["lines"] = [
+    {
+      workerId: "worker-1",
+      workerName: "Worker 1",
+      amount: 10_000,
+      recovered: null,
+      status: "paid",
+    },
+    {
+      workerId: "worker-3",
+      workerName: "王大锤",
+      amount: 6_000,
+      recovered: 100,
+      status: "pending",
+    },
+    { workerId: "w9", workerName: "w9", amount: 500, recovered: null },
+  ];
+
+  const renderDrawerLines = (
+    lines: LoaderData["rows"][number]["lines"],
+    lang: Lang = "en",
+  ) => renderToStaticMarkup(<PayoutDrawerLines lines={lines} totals={null} lang={lang} />);
+
+  /** 抽屉明细每行的第一格（Worker 名列）：先按行分组再去首格。 */
+  function drawerWorkerCells(html: string): string[] {
+    return [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/gs)]
+      .map((row) =>
+        [...row[1]!.matchAll(/<td\b[^>]*>(.*?)<\/td>/gs)].map((cell) =>
+          stripTags(cell[1]!),
+        ),
+      )
+      .filter((cells) => cells.length > 0)
+      .map((cells) => cells[0]!);
+  }
+
+  it("抽屉行的 Worker 名（<td>）：displayName、种子预置名、非种子无姓名显示 id 各一行，不出现「Unknown user」", () => {
+    const html = renderDrawerLines(DRAWER_LINES);
+
+    // 先断言三行都在、名字逐一按元素对上，下面的否定断言才不是空过。
+    expect(drawerWorkerCells(html)).toEqual(["Worker 1", "王大锤", "w9"]);
+    expect(html).not.toContain("Unknown user");
+  });
+
+  it("执行人列（<td>）：displayName、种子预置名、非种子无姓名显示 id 各一行，不出现「Unknown user」", () => {
+    const WITH_RUN_BY: LoaderData = {
+      ...WITH_HISTORY,
+      rows: WITH_HISTORY.rows.map((row, index) => ({
+        ...row,
+        operatorName: ["王大锤", "Operator 1", "op-9"][index]!,
+      })),
+    };
+    const html = renderPayouts(WITH_RUN_BY);
+
+    const rows = historyRows(html);
+    expect(rows).toHaveLength(3);
+    expect(rows.map((cells) => cells[1])).toEqual([
+      "王大锤",
+      "Operator 1",
+      "op-9",
+    ]);
+    expect(html).not.toContain("Unknown user");
+  });
+
+  it("缺账户名单（listitem）：displayName、种子预置名、非种子无姓名显示 id 各一条，不出现「Unknown user」", () => {
+    const WITH_NAMES_MISSING: LoaderData = {
+      ...EMPTY_DATA,
+      missingBankAccount: [
+        { workerId: "worker-1", workerName: "Worker 1" },
+        { workerId: "worker-3", workerName: "王大锤" },
+        { workerId: "w9", workerName: "w9" },
+      ],
+    };
+    const html = renderPayouts(WITH_NAMES_MISSING);
+
+    // 名单恰好三条（下面的否定断言靠它不是空过）。
+    expect(listItemTexts(html)).toEqual(["Worker 1", "王大锤", "w9"]);
+    expect(html).not.toContain("Unknown user");
+  });
+
+  it("zh-CN：名字是 loader 拼好的字符串、原样渲染（种子预置名已是中文时不再翻译）", () => {
+    const html = renderDrawerLines(
+      DRAWER_LINES.map((line) =>
+        line.workerId === "worker-1"
+          ? { ...line, workerName: "工人 1" }
+          : line,
+      ),
+      "zh-CN",
+    );
+
+    expect(drawerWorkerCells(html)).toEqual(["工人 1", "王大锤", "w9"]);
+  });
+});
+
 // #1443（人决定方案 B）：抽屉底部的合计拆成「实付合计（已转账）/ 待转账
 // 合计 / 转账失败合计」三行，和历史行的三列是同一个 totals。项目没装
 // jsdom，抽屉要选中行才渲染，所以直接渲染导出的 PayoutTotals 组件。
@@ -504,7 +615,9 @@ describe("打款页：「缺银行账户」提醒（#1309，ADR 0015）", () => 
     payoutTotal: 8_000,
     workerCount: 1,
     missingBankAccount: [
-      { workerId: "worker-3", workerName: "Unknown user" },
+      // 非种子又没有姓名：loader 回落下发 id 本身（#1396），不再有
+      //「Unknown user」。
+      { workerId: "worker-3", workerName: "worker-3" },
       { workerId: "worker-2", workerName: "Worker 2" },
     ],
   };
@@ -517,7 +630,7 @@ describe("打款页：「缺银行账户」提醒（#1309，ADR 0015）", () => 
       /<div role="alert"[^>]*>.*?<p class="font-semibold">Missing bank account<\/p>/s,
     );
     expect(html).toMatch(
-      /<ul[^>]*>\s*<li>Unknown user<\/li>\s*<li>Worker 2<\/li>\s*<\/ul>/,
+      /<ul[^>]*>\s*<li>worker-3<\/li>\s*<li>Worker 2<\/li>\s*<\/ul>/,
     );
     expect(html).toContain(
       "<p>These Workers have money payable but no bank account, so they aren&#x27;t included in this payout.",

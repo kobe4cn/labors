@@ -31,6 +31,8 @@ import {
 } from "../test/payout-routes";
 import { balances } from "../core/ledger";
 import { pendingPayables } from "../core/payout-summary";
+import { countingProxy } from "../test/counting-proxy";
+import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 import { formatDateTime } from "../i18n/datetime";
 import { serializeLangCookie } from "../i18n/lang.server";
 
@@ -361,8 +363,9 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       failed: 0,
     });
     expect(after.rows[0]!.lines).toEqual([
-      { workerId: "w1", workerName: "Unknown user", amount: 5_000, recovered: 5_000, status: "pending" },
-      { workerId: "w2", workerName: "Unknown user", amount: 5_500, recovered: null, status: "pending" },
+      // 非种子账号、没设姓名：显示 id 本身，不显示「Unknown user」（#1396）。
+      { workerId: "w1", workerName: "w1", amount: 5_000, recovered: 5_000, status: "pending" },
+      { workerId: "w2", workerName: "w2", amount: 5_500, recovered: null, status: "pending" },
     ]);
     // 打款后没有待打款：预览归零，缺银行账户列表也空。
     expect(after.workerCount).toBe(0);
@@ -460,7 +463,8 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       // 刚建批：整笔 10_000 都在「待转账」。
       totals: { paid: 0, pending: 10_000, failed: 0 },
       lines: [
-        { workerId: "w1", workerName: "Unknown user", amount: 10_000, recovered: null, status: "pending" },
+        // 非种子账号、没设姓名：显示 id 本身（#1396）。
+        { workerId: "w1", workerName: "w1", amount: 10_000, recovered: null, status: "pending" },
       ],
     });
     expect(
@@ -484,8 +488,9 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       // 「—」），不把整笔猜成已转账或待转账（#1443 decided 评论）。
       totals: null,
       lines: [
-        { workerId: "w1", workerName: "Unknown user", amount: 6_000, recovered: null },
-        { workerId: "w2", workerName: "Unknown user", amount: 5_150, recovered: null },
+        // 旧批次的 jsonb lines 同一套取法：非种子账号、没设姓名显示 id（#1396）。
+        { workerId: "w1", workerName: "w1", amount: 6_000, recovered: null },
+        { workerId: "w2", workerName: "w2", amount: 5_150, recovered: null },
       ],
     });
     for (const line of data.rows[1]!.lines) {
@@ -501,9 +506,11 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       "finance",
     );
     // 只有 worker-1 有银行账户；worker-2、worker-3 有应付但没有账户。
+    // worker-3 设了姓名（ADR 0013）：名单显示姓名，不显示预置名或 id。
     await bankedWorker("worker-1", "+64210000012");
     await state.repo!.createUser({ id: "worker-2", phone: "+64210000013", role: "worker" });
     await state.repo!.createUser({ id: "worker-3", phone: "+64210000014", role: "worker" });
+    await state.repo!.updateUserDisplayName("worker-3", "Alice");
     await acceptedJob(getServerMarketplace(), "worker-1", 10_000);
     await acceptedJob(getServerMarketplace(), "worker-2", 5_500);
     await acceptedJob(getServerMarketplace(), "worker-3", 7_000);
@@ -520,17 +527,71 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       payoutsLoaderArgs({ Cookie: cookie }),
     );
 
-    // 只有 id 与预置名（非预置 id 回落「Unknown user」，与历史行的 Worker 名
-    // 同一套取法）：批次行的户名、账号快照不在这里下发。
+    // 名字按 displayName → 种子预置名 → id 的顺序取（#1396）：worker-2
+    // 是种子账号走预置名，worker-3 有姓名走姓名，批次行的户名、账号
+    // 快照不在这里下发，手机号一概不下发。
     expect(data.missingBankAccount).toEqual([
       { workerId: "worker-2", workerName: "Worker 2" },
-      { workerId: "worker-3", workerName: "Unknown user" },
+      { workerId: "worker-3", workerName: "Alice" },
     ]);
+    expect(JSON.stringify(data.missingBankAccount)).not.toContain("+64210000014");
     // 四个数都只按能入批的行累加：缺银行账户的 5_500 + 7_000 不算在内。
     expect(data.total).toBe(10_000);
     expect(data.recoveredTotal).toBe(2_000);
     expect(data.payoutTotal).toBe(8_000);
     expect(data.workerCount).toBe(1);
+  });
+
+  it("查库次数固定：批次行、缺账户名单、执行人的用户一次批量取回，getUsersByIds 只调 1 次，不随批次行数与人数增长（#1396）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await bankedWorker("worker-1", "+64210000012");
+    await state.repo!.createUser({ id: "worker-2", phone: "+64210000013", role: "worker" });
+    await state.repo!.createUser({ id: "worker-3", phone: "+64210000014", role: "worker" });
+    await acceptedJob(getServerMarketplace(), "worker-1", 10_000);
+    await acceptedJob(getServerMarketplace(), "worker-2", 5_500);
+    await acceptedJob(getServerMarketplace(), "worker-3", 7_000);
+
+    // 造数的调用不计入：每次跑 loader 之前清零，跑完断言调用表。
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+    const countLoader = async () => {
+      counted.reset();
+      const data = await operatorPayouts.loader(
+        payoutsLoaderArgs({ Cookie: cookie }),
+      );
+      return {
+        calls: { ...counted.calls },
+        batchLines: data.rows.reduce((sum, row) => sum + row.lines.length, 0),
+        missing: data.missingBankAccount.length,
+      };
+    };
+
+    // 没有批次：缺账户名单 2 人（worker-2、worker-3）。
+    const before = await countLoader();
+    expect(before.batchLines).toBe(0);
+    expect(before.missing).toBe(2);
+    expect(before.calls.getUsersByIds).toBe(1);
+    // getUser 是门禁取当前用户 + getLang 取语言偏好各一次（固定开销）；
+    // 逐个 getUser 的写法会让它随行数与人数涨到 N 次。
+    expect(before.calls.getUser).toBe(2);
+
+    // 批次 2 行（worker-1、worker-2）、缺账户名单 1 人（worker-3）：
+    // 给 worker-2 补银行账户后建批，两行都进批次。
+    await saveWorkerBankAccountFixture(state.repo!, "worker-2");
+    await operatorPayouts.action(actionArgs({ Cookie: cookie }));
+    const after = await countLoader();
+    expect(after.batchLines).toBe(2);
+    expect(after.missing).toBe(1);
+    expect(after.calls.getUsersByIds).toBe(1);
+    expect(after.calls.getUser).toBe(2);
+    // 两次的数据量不同（上面的 batchLines / missing 已断言），调用表却
+    // 相同：除了 getUsersByIds，没有引入随数据量增长的其他查询。
+    expect(before.calls).toEqual(after.calls);
   });
 
   it("Run payout 后：缺银行账户的 Worker 仍列在 missingBankAccount、应付留在 PAYABLE；能入批的进历史，行状态「待转账」", async () => {
@@ -542,6 +603,9 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     );
     await bankedWorker("worker-1", "+64210000012");
     await state.repo!.createUser({ id: "worker-2", phone: "+64210000013", role: "worker" });
+    // worker-1 设了姓名（ADR 0013）：历史行的 Worker 名显示姓名，不显示
+    // 种子预置名「Worker 1」（#1396）。
+    await state.repo!.updateUserDisplayName("worker-1", "Bob");
     await acceptedJob(getServerMarketplace(), "worker-1", 10_000);
     await acceptedJob(getServerMarketplace(), "worker-2", 5_500);
     const payableBefore = balances(await state.repo!.listLedgerEntries());
@@ -582,7 +646,8 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       workerCount: 1,
       totals: { paid: 0, pending: 10_000, failed: 0 },
       lines: [
-        { workerId: "worker-1", workerName: "Worker 1", amount: 10_000, status: "pending" },
+        // 历史行（抽屉的数据源）显示姓名，不显示预置名（#1396）。
+        { workerId: "worker-1", workerName: "Bob", amount: 10_000, status: "pending" },
       ],
     });
   });

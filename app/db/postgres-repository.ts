@@ -2368,6 +2368,21 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : userFromRow(rows[0]);
   }
 
+  async getUsersByIds(ids: readonly string[]): Promise<Map<string, User>> {
+    // isPlausibleId 是 job / assignment 的通用口径，用户 id 含种子账号
+    //（worker-1）以外的形状完全相同，但这条查库路径不能借用它的名字：
+    // 就地用 isPlausibleUserId 过滤。单条 SELECT，一次调用最多一条 SQL。
+    const plausible = [...new Set(ids.filter(isPlausibleUserId))];
+    if (plausible.length === 0) {
+      return new Map();
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.users)
+      .where(inArray(schema.users.id, plausible));
+    return new Map(rows.map((row) => [row.id, userFromRow(row)]));
+  }
+
   async createOrganization(
     org: Omit<Organization, "id">,
   ): Promise<Organization> {

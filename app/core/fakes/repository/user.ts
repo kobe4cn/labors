@@ -66,6 +66,19 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
     return user === undefined ? undefined : copyUser(user);
   }
 
+  async getUsersByIds(ids: readonly string[]): Promise<Map<string, User>> {
+    // 契约（#1396）：查不到的 id（含形状非法的）不在结果里、不抛错；
+    // 重复的 id 自然去重（Map.set 同键覆盖）。返回副本，不外借内部对象。
+    const users = new Map<string, User>();
+    for (const id of ids) {
+      const user = this.users.get(id);
+      if (user !== undefined) {
+        users.set(id, copyUser(user));
+      }
+    }
+    return users;
+  }
+
   async updateUserLang(id: string, lang: Lang): Promise<void> {
     const user = this.users.get(id);
     if (user === undefined) {
