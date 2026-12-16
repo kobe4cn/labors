@@ -12,6 +12,12 @@ export default {
   mutate: [
     "app/auth/**/*.ts",
     "!app/auth/**/*.test.ts",
+    // 只有一个常量（开发回退会话密钥，#1711），变异它没有意义；而且
+    // app/config/external-services.ts 引用了它，一旦进 mutate，vitest 的
+    // related 模式会把所有依赖外部服务判定的测试（地址补全、调度进程等）都
+    // 拉进 Stryker 的 threads 池跑——threads 下 process.env 不在 NUL 处截断，
+    // 那些按 forks 行为写的用例会在 dry run 里失败。
+    "!app/auth/dev-session-secret.ts",
     "app/payments/stripe-config.ts",
   ],
   coverageAnalysis: "perTest",

@@ -17,7 +17,12 @@ import {
   type RecordPayoutBatchResultInput,
   type RecordPayoutResultInput,
 } from "../payout-result";
-import type { Payout, PayoutBatchLine, PayoutLineResult } from "../ports";
+import type {
+  Payout,
+  PayoutBatchLine,
+  PayoutBatchLineForExport,
+  PayoutLineResult,
+} from "../ports";
 import type { MarketplaceContext } from "./context";
 
 /**
@@ -92,10 +97,16 @@ export interface PayoutCommands {
   }>;
   /** 已发生的 Payout 记录（时间、Operator）。新批次的 lines 为空。 */
   listPayouts(): Promise<Payout[]>;
-  /** 一个批次和它的批次行（行按行号排序）；批次不存在时 undefined。 */
+  /**
+   * 一个批次和它的批次行（行按行号排序）；批次不存在时 undefined。这是
+   * 完整账号的唯一读取入口（#1720，ADR 0015）：只给财务批次明细页和
+   * 付款文件 CSV 用，返回的行带完整账号（PayoutBatchLineForExport）。
+   */
   getPayoutBatch(
     id: string,
-  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined>;
+  ): Promise<
+    { payout: Payout; lines: PayoutBatchLineForExport[] } | undefined
+  >;
   /** 全部批次行，按批次序号、行号排序。 */
   listPayoutLines(): Promise<PayoutBatchLine[]>;
   /**
