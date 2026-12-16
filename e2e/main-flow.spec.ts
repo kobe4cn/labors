@@ -9305,17 +9305,45 @@ test.describe.serial("主链路", () => {
       has: page.getByRole("heading", { name: "Funds by assignment" }),
     });
     await expect(fundsSection.locator("tbody tr")).toHaveCount(11);
+    // #1707：标题下注明行金额是 Job 标价，调整类条目只计入上方汇总。
+    await expect(
+      fundsSection.getByText(
+        "Amounts are the Job price. Variations, Recovery deductions, Additional Bonuses and repair fees are counted only in the totals above.",
+        { exact: true },
+      ),
+    ).toBeVisible();
     const mainFlowRow = fundsSection
       .getByRole("row")
       .filter({ hasText: "E2E main flow job" });
     await expect(mainFlowRow).toHaveCount(1);
-    await expect(mainFlowRow).toContainText("NZ$120.00");
+    // #1707：已验收那一行的金额是 Job 标价 NZ$120.00，不按 #376 的扣回
+    // （NZ$12.34）减成实付 NZ$107.66。
+    await expect(mainFlowRow.getByRole("cell").nth(1)).toHaveText(
+      "NZ$120.00",
+    );
+    await expect(mainFlowRow).not.toContainText("NZ$107.66");
     await expect(
       mainFlowRow.getByText("In transfer", { exact: true }),
     ).toBeVisible();
     await expect(
       fundsSection.getByText("Locked", { exact: true }),
     ).toHaveCount(10);
+
+    // #1707：zh-CN 下说明文案同样出现在按单列表区块里；看完切回 en。
+    await switchLang(page, "zh-CN", "/worker/earnings");
+    const zhFundsSection = page.locator("section", {
+      has: page.getByRole("heading", { name: "按单资金状态" }),
+    });
+    await expect(
+      zhFundsSection.getByText(
+        "金额为工单标价；Variation、扣回、Additional Bonus、返修费等调整只计入上方汇总。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await switchLang(page, "en", "/worker/earnings");
+    await expect(
+      page.getByRole("heading", { name: "Funds by assignment" }),
+    ).toBeVisible();
 
     // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
     const worker2 = worker2Page!;
