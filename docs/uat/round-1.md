@@ -1,6 +1,6 @@
 # Labors 第一轮部分验收（UAT）指引
 
-> ⚠️ 本文的环境部分（第 2、4 节：新起 Postgres 容器、从日志取验证码）已经不能用，请按 `round-2.md` 准备环境。
+> 本文的环境准备（第 2–5 节）已按 ADR 0016「开发环境外部服务一律用测试 key」更新：dev 配各外部服务的**测试 key**（Stripe 测试 key、AWS 短信沙箱、Google 翻译和 AddressFinder 单独申请的 dev key），开发和生产走同一套真实适配器，缺必填变量启动直接报错；验证码不再打印到日志，真收短信或用 `scripts/dev-login-code-cli.ts` 取（第 4 节）。
 
 > 基线：`main` 的 399506a（2026-12-14）。剧本在 cd96df6 上实测；其后合入的 #1298（Organization 绑卡命令，无页面）、#1299（Operator 侧栏 Dispute 入口）已按代码更新到第 J 段。
 >
@@ -14,14 +14,14 @@
 
 | 能验 | 不在本轮（原因） |
 |---|---|
-| 手机号加验证码登录，新号码选角色；中英文切换；`/account` 显示名 | **真实收款页** `/requester/jobs/:id/pay`：开发环境用模拟网关，发布即视为已付款，永远不会进入付款页（手动打开这个地址也会跳回详情页）。要配生产 Stripe 才能验 |
+| 手机号加验证码登录（真收短信或取码脚本），新号码选角色；中英文切换；`/account` 显示名；真实收款页 `/requester/jobs/:id/pay`：dev 配 Stripe 测试 key，发布后用测试卡付款，webhook 把单子推进到已付款（第 C 段第 8–10 步） | **Stripe 沙箱后台**：核对这笔 PaymentIntent 要登录 Stripe Dashboard 看 Test mode，本文只验平台侧 |
 | Requester 发单（含送货类）、费用预览、改价、取消（退款明细）、重新发布 | **Operator 对 Dispute 作出裁决**：证据页目前只读，显示 "Ruling status: Not ruled"，没有裁决按钮 |
 | Worker 浏览、Grab、签到或取货、拍照、提交完工证据、Variation、放弃 | |
 | Requester 验收、打回（必须附照片）、第二次打回转为 Dispute、评分、Favorite / Block | **新建 Recovery**：没有页面能产生 Recovery，本轮用第 K 段的一条命令造一笔，再到页面上处理 |
 | Worker 收到打回通知、看打回原因、发起 Dispute | Requester 发起 Warranty Claim：没有页面 |
 | Operator 查看 Dispute 列表和证据页（只读） | Organization（企业账号）：只有数据层和管理员命令，没有页面 |
 | Operator 处理 Recovery：Write off、Mark as collecting、Record collection | 自动抢单（#1111）、SSE 实时推单（#1107/#1108） |
-| Operator 发放 Additional Bonus，执行 Payout | 翻译：没配 Google Key 时只显示原文 |
+| Operator 发放 Additional Bonus，执行 Payout；用户内容翻译（Google Key 必配，缺了启动报错；只有上游调用失败才显示原文并记错误日志） | |
 | Worker 收入页：锁定中、待打款、已打款、打款记录 | 小程序、App |
 | Operator 后台：Job 列表和详情、Category、Tier、开放阶段、Credential 审核；普通 Operator 被挡在财务页外 | 真实时间窗口（如 7 天质保到期）无法快进 |
 | 开放阶段：Favorite 优先期、Priority Window（「10 分钟后开放」） | |
@@ -41,7 +41,7 @@ cd ~/labors-uat
 npm ci
 ```
 
-## 2. 起一个专用的数据库（和开发库、测试库都分开）
+## 2. 起一个专用的数据库，写好配测试 key 的 `.env`（和开发库、测试库都分开）
 
 用 Apple `container` 起一个新的 Postgres。端口用 5544，避免和已有实例冲突：
 
@@ -51,23 +51,62 @@ container run -d --name labors-uat-pg \
   -p 127.0.0.1:5544:5432 postgres:16-alpine
 ```
 
-在 `~/labors-uat` 下新建 `.env`，只写这一行：
+在 `~/labors-uat` 下新建 `.env`。开发环境也要配**测试 key**（ADR 0016：开发和生产走同一套真实适配器，差别只在 key），缺任何一个必填变量 `npm run dev` 都拒绝启动、点名缺的变量：
 
 ```
 DATABASE_URL=postgres://postgres:uatpass@127.0.0.1:5544/labors_uat
+
+# Stripe 测试 key（Stripe Dashboard 右上角切到 Test mode 再取）：三项都必填
+STRIPE_SECRET_KEY=sk_test_...
+STRIPE_PUBLISHABLE_KEY=pk_test_...
+# webhook 签名密钥：第 4 节起好 stripe listen 后，把它打印的 whsec_... 填进来
+STRIPE_WEBHOOK_SECRET=whsec_...
+
+# AWS 短信沙箱（SNS）：前 3 项必填；沙箱只能发到已在沙箱里验证过的号码
+AWS_SMS_REGION=ap-southeast-2
+AWS_SMS_ACCESS_KEY_ID=<SNS 沙箱的 access key>
+AWS_SMS_SECRET_ACCESS_KEY=<SNS 沙箱的 secret key>
+# 可选（新西兰的沙箱阶段没有短代码可填）
+# AWS_SMS_ORIGINATION_IDENTITY=
+
+# Google Cloud Translation API：单独申请一把 dev key、设好用量上限，必填
+GOOGLE_TRANSLATE_API_KEY=...
+
+# AddressFinder：单独申请一把 dev key、设好用量上限，两个都必填
+ADDRESSFINDER_KEY=...
+ADDRESSFINDER_SECRET=...
+
+# 照片存储：4 项都必填。二选一：
+# a) 本地起的 S3 兼容桩（对象只存内存，进程停了照片就没了，够本轮用）：
+#    npx tsx scripts/s3-stub-cli.ts 9000，4 个值照桩打印的填
+#    （S3_ENDPOINT=http://127.0.0.1:9000，bucket 固定是 labors-test-photos）
+# b) 本机共用的 S3 兼容存储（如 seaweedfs）里单独建一个 UAT bucket
+S3_ENDPOINT=http://127.0.0.1:9000
+S3_BUCKET=labors-test-photos
+S3_ACCESS_KEY_ID=<桩或存储给的 key>
+S3_SECRET_ACCESS_KEY=<桩或存储给的 secret>
+
+# 种子账号的手机号覆盖：默认的 0210000001-5 是虚构号码，AWS 沙箱发不到。
+# 要真实收验证码和新 Job 推送短信，在跑第 3 节 db:seed 之前，把要测的账号
+# 换成本机已在 AWS 沙箱验证过的号码（变量名 = SEED_PHONE_ + 账号 id 大写、
+# - 换 _；只对还没创建的账号生效）。真实号码只写在这里，不进仓库、不贴进
+# 反馈，票据里只写 sk_test_...、whsec_... 这类占位
+SEED_PHONE_REQUESTER_1=+64xxxxxxxxxx
+SEED_PHONE_WORKER_2=+64xxxxxxxxxx
 ```
 
-> ⚠️ 不要把开发用的 `.env` 整个拷过来。**不能配 `AWS_SMS_*`**，否则验证码会真的发短信到虚构号码。
-> 也不需要配 Stripe、AddressFinder、Google 翻译：开发环境里支付走模拟，地址手动输入，用户内容显示原文。
-> 开发环境的 SESSION_SECRET 有内置默认值，不用配。照片默认存到 `.data/photos`。
+> ⚠️ 不要把开发用的 `.env` 整个拷过来：`PAYMENT_GATEWAY` 和 `*_API_BASE`（`STRIPE_API_BASE`、`ADDRESSFINDER_API_BASE`、`GOOGLE_TRANSLATE_API_BASE`）只给自动化测试的本机桩用（e2e / smoke:prod），UAT 不配；`PAYMENT_GATEWAY` 一旦漏进来，生产模式的调度进程会拒绝启动。
+> 开发环境的 `SESSION_SECRET` 有内置回退值，不用配。
 
 ## 3. 建表、建测试账号、灌演示数据
 
 ```bash
 npm run db:migrate       # 建全部表
-npm run db:seed          # 建 5 个测试账号
+npm run db:seed          # 建 5 个测试账号（.env 里的 SEED_PHONE_* 在这一步生效，见第 2 节）
 npm run db:seed-demo     # 给 requester-1 造 9 张处在不同状态的演示 Job（第 6 节的金额以跑过这一步为准）
 ```
+
+`db:seed-demo` 用 Fake 支付网关直接灌演示数据，不连 Stripe、也不发短信（#1354：「seed-demo 走 Stripe 测试 API」已按 not planned 关闭）。要验真实付款，在第 C 段用测试卡现发一单（第 8–10 步）。
 
 ### 测试账号（登录时输入手机号即可）
 
@@ -81,7 +120,19 @@ npm run db:seed-demo     # 给 requester-1 造 9 张处在不同状态的演示 
 
 输入一个新手机号会进入选角色页面，可以用来验证新用户注册。
 
-## 4. 启动平台
+> 手机号列是默认的虚构号码，AWS 沙箱发不到。第 2 节用 `SEED_PHONE_*` 换过的账号，用你配的真实号码登录；没换的账号按第 4 节用取码脚本。
+
+## 4. 启动平台（先起 stripe listen，再起 dev）
+
+**1. 另开一个终端，起 Stripe CLI 的回调转发（保持开着；第 C 段的付款靠它把回调转进来，不开的话付完款单子会一直停在 Awaiting payment）**：
+
+```bash
+stripe listen --forward-to localhost:5173/payments/stripe/webhook
+```
+
+把它打印的 `whsec_...` 填进 `.env` 的 `STRIPE_WEBHOOK_SECRET`（第 2 节留了占位）。
+
+**2. 再起 dev server**：
 
 ```bash
 npm run dev 2>&1 | tee /tmp/labors-uat.log
@@ -89,13 +140,17 @@ npm run dev 2>&1 | tee /tmp/labors-uat.log
 
 打开 http://localhost:5173 。
 
-**登录**：在 "Mobile number" 填手机号（如 `0210000001`），点 **Send code**［获取验证码］。页面会提示 "Dev environment: the code is printed in the server log"。在另一个终端查看验证码：
+**登录（取验证码）**：dev 不再把验证码打印到日志（#1454）。两种取法：
 
-```bash
-grep "\[sms\]" /tmp/labors-uat.log | tail -1
-```
+1. **真收短信（推荐，顺带验了 AWS 沙箱能发码）**：第 2 节已把要测的账号用 `SEED_PHONE_*` 换成已在 AWS 沙箱验证过的号码。在 "Mobile number" 填该号码，点 **Send code**［获取验证码］，手机收到短信后把 6 位数字填进 "Enter verification code"，点 **Log in**［登录］。
+   - AWS 沙箱只能发到已验证的号码：给没验证过的号码（含默认的 0210000001 这类虚构号码）点 **Send code** 会提示发送失败，页面停在第 1 步。
+2. **取码脚本（不发短信）**：在 `~/labors-uat` 下另开一个终端：
 
-把 6 位数字填进 "Enter verification code"，点 **Log in**［登录］。
+   ```bash
+   npx tsx scripts/dev-login-code-cli.ts "021 000 0001"
+   ```
+
+   stdout 只输出 6 位验证码（同一号码 60 秒内只能取一次，5 分钟内有效）。脚本只把验证码写进数据库、不调短信接口，所以页面上点 **Send code** 还是会失败、到不了填码那一步——码取到后，在 `/login` 页面的浏览器控制台里现建表单提交 `intent=verify` + `phone` + `code` + `redirectTo`（写法照 `.sandcastle/PROJECT.md`「浏览器验收」第 3 步）。这个方法主要给自动化验收用，人工验收建议走方法 1。
 
 > **建议直接打开角色页面。** 登录后会回到首页 `/`。首页没有进入各角色的入口，还会继续显示一个 "Log in" 按钮（已知问题，见第 7 节）。
 > 所以请直接在地址栏打开要去的页面，例如 `/requester/jobs`、`/worker/jobs`、`/operator/jobs`。没登录时会先跳到登录页，登录后自动回到这个页面。
@@ -138,7 +193,7 @@ grep "\[sms\]" /tmp/labors-uat.log | tail -1
 
 Job 过期、新 Job 短信推送、"no worker has grabbed your job yet" 提醒这类事，要靠调度进程推进。只有要验这些时才开。
 
-> ⚠️ 旧文档写的 `npm run build && npm run scheduler` 在本地**跑不起来**。构建后的调度程序按生产环境处理，会报「生产环境缺 AWS 短信配置」后退出。本地请改用下面这条（已实测）：
+> ⚠️ 旧文档写的 `npm run build && npm run scheduler` 在本地**跑不起来**。构建后的调度程序按生产环境判定，要求生产级配置（如 `BANK_ACCOUNT_ENCRYPTION_KEYS` 必配，#1380），第 2 节这套开发用的测试 key `.env` 过不了启动校验。本地请改用下面这条（已实测）：
 
 ```bash
 ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-uat-scheduler.log
@@ -149,7 +204,7 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
 - `[scheduler] 定时推进已启动：每 10000 毫秒执行一次 advanceToNow`
 - `[scheduler] 已 LISTEN job_opened，新 Job 通知即时触发推进（定时扫描兜底）`
 
-之后新发的 Job 会立刻在日志里出现 `[sms] … A new job is available to grab.`。
+之后新发的 Job 会立刻给匹配的 Worker 发推送短信（AWS 沙箱只能发到已验证的号码；要看真实推送，按第 2 节把该 Worker 的种子号码换成已验证号码，短信到手机，调度进程的日志不打印短信内容）。
 
 ---
 
@@ -204,8 +259,11 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
 9. 点 **Confirm and pay**［确认并付款］。
    - 预期：进入 "Review your job" 预览页，可以选 **Post at this price**［仍按此价发布］或 **Change price**。
 10. 点 **Post at this price**。
-    - 预期：进入 Job 详情页，状态 **Waiting for a worker**［等待接单］，金额 200.00 / 10.30 / 210.30。
-    - 页面上有 "Change price or cancel" 区。
+    - 预期：发布后单子停在 **Awaiting payment**［等待付款］，整页跳到收款页 `/requester/jobs/:id/pay`，三行金额 Job price **NZ$200.00**、Service Fee **NZ$10.30**、合计 **NZ$210.30**（第 4 节的 `stripe listen` 要开着）。
+    - 在卡元素里填测试卡 **`4242 4242 4242 4242`**（有效期填一个将来的日期如 `12 / 34`，CVC 三位、姓名邮编随意；测试卡不会真扣款），点 **Pay now**。
+    - 预期：付款通过后 Stripe 整页跳回 Job 详情页；`stripe listen` 把回调转进来、webhook 确认后，刷新详情，状态变为 **Waiting for a worker**［等待接单］，金额 200.00 / 10.30 / 210.30，页面有 "Change price or cancel" 区。Stripe Dashboard 的 Test mode 里能看到这笔 succeeded 的 PaymentIntent。
+    - 不开 `stripe listen`（或 `STRIPE_WEBHOOK_SECRET` 和它打印的对不上）时，单子会一直停在 Awaiting payment。
+    - 想验付款失败：换测试卡 `4000 0000 0000 0002`（generic decline）再发一单，页面报错、单子停在 Awaiting payment。
 11. **worker-2**：打开 `http://w2.localhost:5173/worker/jobs`。
     - 预期：卡片 "UAT garden tidy-up"，显示 NZ$200.00、Mount Eden 和时间窗口。
     - 点开后显示 "You receive NZ$200.00" 和 Warranty 7 days，有按钮 **Grab this job**［抢单］。
@@ -459,7 +517,7 @@ import { PostgresRepository } from "./app/db/postgres-repository";
 | `/operator/payouts` | 打款完成后，之前的 "Additional Bonus granted." 提示还留在页面上 |
 | `/requester/jobs/new` 预览 | 没有任何优先候选人时，"Expected to go public" 仍按最坏情况显示约 40 分钟，实际发布后可以立即抢 |
 | `/worker/assignments/:id` | Variation 被批准后，Worker 页面上看不到批准状态 |
-| `npm run scheduler` | 构建后的产物按生产环境处理，本地缺 AWS 短信配置时直接退出；本地请用第 5 节的 tsx 命令 |
+| `npm run scheduler` | 构建后的产物按生产环境判定，缺生产级配置（如 `BANK_ACCOUNT_ENCRYPTION_KEYS`）直接退出；本地请用第 5 节的 tsx 命令 |
 
 ## 8. 问题怎么反馈给我
 
