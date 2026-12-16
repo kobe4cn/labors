@@ -1,5 +1,5 @@
-// 开发环境浏览器验收的取码（#1453，#1355 拆）。短信那张票（#1454）删掉
-// ConsoleSmsSender 之后，dev 服务不再把验证码打印到日志，PROJECT.md
+// 开发环境浏览器验收的取码（#1453，#1355 拆）。短信那张票（#1454）已删掉
+// ConsoleSmsSender，dev 服务不再把验证码打印到日志，PROJECT.md
 // 「浏览器验收」改为用这里取码——做法同 e2e/support/login.ts（#1302 的更正
 // 评论）：在调用方的进程里直接调 createOtpService 发码，走同一个 Repository、
 // 同一套校验和限频、同一个 SESSION_SECRET 派生的 HMAC 密钥（脚本和 dev 服务

@@ -1,6 +1,8 @@
 // expectedPublicAt 的纯函数单测（#396 → #736）：发布页的预计公开时间是
 // 开放阶段（Favorite 专属期 + Priority Window）结束时刻的上限估计——发布
 // 页不知道 Requester 有没有 Favorite / Priority 候选，按两段都有候选算。
+// #1612 起确认步骤传实际候选（candidates 第四参）：没有候选的那一段
+// 不计入，两段都没有时等于发布时刻。
 import { describe, expect, it } from "vitest";
 
 import { expectedPublicAt } from "./expected-public-at";
@@ -16,6 +18,40 @@ describe("expectedPublicAt", () => {
     expect(
       expectedPublicAt(PUBLISHED, start, DEFAULT_OPEN_PHASE_CONFIG).getTime(),
     ).toBe(PUBLISHED.getTime() + 40 * MINUTE);
+  });
+
+  // #1612：确认步骤按实际候选显示。三种候选组合各一条。
+  it("两段都没有候选：等于发布时刻（发布后立即公开）", () => {
+    const start = new Date("2027-01-10T12:00:00.000Z");
+
+    expect(
+      expectedPublicAt(PUBLISHED, start, DEFAULT_OPEN_PHASE_CONFIG, {
+        favorite: false,
+        priority: false,
+      }).getTime(),
+    ).toBe(PUBLISHED.getTime());
+  });
+
+  it("只有 Favorite 候选：只加 Favorite 段（30 分钟），Priority 段跳过", () => {
+    const start = new Date("2027-01-10T12:00:00.000Z");
+
+    expect(
+      expectedPublicAt(PUBLISHED, start, DEFAULT_OPEN_PHASE_CONFIG, {
+        favorite: true,
+        priority: false,
+      }).getTime(),
+    ).toBe(PUBLISHED.getTime() + 30 * MINUTE);
+  });
+
+  it("只有 Priority 候选：只加 Priority 段（10 分钟），Favorite 段跳过", () => {
+    const start = new Date("2027-01-10T12:00:00.000Z");
+
+    expect(
+      expectedPublicAt(PUBLISHED, start, DEFAULT_OPEN_PHASE_CONFIG, {
+        favorite: false,
+        priority: true,
+      }).getTime(),
+    ).toBe(PUBLISHED.getTime() + 10 * MINUTE);
   });
 
   it("距 Time Window 开始不足 1 小时：等于发布时刻（发布后立即公开）", () => {

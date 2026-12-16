@@ -292,6 +292,33 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           rejectionCount: assignment.rejections.length,
         }
       : null;
+  // 打回记录（#1614）：本单全部打回按先后下发——Worker 端只看最新一条，
+  // Requester 自己的单要能回看每一次的原因和照片。原因按阅读者语言取
+  // 译文，逐条串行 await（#806）。照片只下发打回照片 rejections[].
+  // photoRefs 的 /photos/<ref>：evidencePhotoRefs 是打回时完工照片的快照
+  //（#321），不是打回照片，不下发。没有未放弃的 Assignment 时为空数组。
+  const rejections: Array<{
+    reason: string;
+    reasonLang: string;
+    translatedReason?: string;
+    rejectedAtText: string;
+    photos: Array<{ src: string }>;
+  }> = [];
+  for (const rejection of assignment?.rejections ?? []) {
+    const translatedReason = await translateContent(rejection.reason, lang);
+    rejections.push({
+      reason: rejection.reason.text,
+      reasonLang: rejection.reason.lang,
+      // 没有译文时不放键（序列化后与 undefined 同形）。
+      ...(translatedReason === undefined
+        ? {}
+        : { translatedReason }),
+      // loader 数据要过 JSON 序列化：打回时间在服务端按阅读者语言格式化
+      // 成展示串再下发（写法同质保 Claim 的 raisedAtText）。
+      rejectedAtText: formatDateTime(rejection.rejectedAt, lang),
+      photos: rejection.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
+    });
+  }
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
   // #394：open（有 Assignment 时 row.status 已取 Assignment 的）才给
   // 改价 / 取消入口；加价依赖网关，入口显隐由 paymentAvailable 下发。
@@ -589,6 +616,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     approvedVariationCents,
     variationServiceFeeCents,
     acceptance,
+    // 打回记录（#1614）：空数组时页面不渲染「打回记录」块。
+    rejections,
     myRating,
     canRate,
     canMarkWorker,
@@ -1331,6 +1360,7 @@ export default function RequesterJobDetailPage() {
     approvedVariationCents,
     variationServiceFeeCents,
     acceptance,
+    rejections,
     myRating,
     canRate,
     canMarkWorker,
@@ -2201,6 +2231,50 @@ export default function RequesterJobDetailPage() {
               </span>
             </p>
           </ConfirmDialog>
+        </Card>
+      )}
+      {/* 打回记录（#1614）：Requester 自己打回过的每一次都在这里，内容和
+          Worker 看到的一致（原因原文 / 译文 + 打回照片），按打回先后排列。
+          放在验收区外：验收区只在待验收时渲染，打回后、重交后待验收、
+          disputed、已验收之后记录都还在；没有记录时整块不渲染。照片照
+          Worker 端的打回卡片：打回照片没有定位也没有拍摄时间（Rejection
+          不带 location / capturedAt），showNoLocation=false 且不传
+          showCapturedAtWithoutLocation，不渲染文字层（#1279）。 */}
+      {rejections.length > 0 && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.rejections.title")}
+          </h2>
+          <ol className="mt-3 list-decimal space-y-5 pl-5">
+            {rejections.map((rejection) => (
+              <li key={rejection.rejectedAtText + rejection.reason}>
+                <h3 className="text-sm font-medium">
+                  {t(lang, "requester.jobDetail.rejections.rejectedAtPrefix")}
+                  {rejection.rejectedAtText}
+                </h3>
+                <div className="mt-1 text-sm">
+                  <TranslatedText
+                    lang={lang}
+                    original={rejection.reason}
+                    translated={rejection.translatedReason}
+                  />
+                </div>
+                {/* 照片尺寸对齐验收区（sm 以上两栏），不撑满整张卡片。 */}
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  {rejection.photos.map((photo) => (
+                    <PhotoWatermark
+                      key={photo.src}
+                      src={photo.src}
+                      alt={t(lang, "requester.jobDetail.rejections.photoAlt")}
+                      location={undefined}
+                      lang={lang}
+                      showNoLocation={false}
+                    />
+                  ))}
+                </div>
+              </li>
+            ))}
+          </ol>
         </Card>
       )}
       {/* 给 Worker 的评分（#591、#850）：Acceptance 通过或 Dispute 结案

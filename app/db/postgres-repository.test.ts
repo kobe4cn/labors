@@ -11,6 +11,7 @@ import {
 } from "vitest";
 
 import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
+import { checkInOpensAt } from "../core/check-in-rejected";
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import type { PublishJobInput } from "../core/marketplace/jobs";
@@ -2647,13 +2648,21 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
   ) {
     const job = await market.publishJob(publishInput(requesterId));
     const assignment = await market.grab(workerId, job.id);
-    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内
+    // #1615：签到最早在 Time Window 开始前 1 小时，签到前拨到开放时刻
+    //（时钟已在开放时刻之后则不动），签完恢复进 helper 时的时刻——
+    // 后续流程与断言都锚定原来的时钟。
+    const opensAt = checkInOpensAt(job.timeWindow);
+    const clockBefore = clock.now();
+    if (clockBefore.getTime() < opensAt.getTime()) {
+      clock.set(opensAt);
+    }
     await market.checkIn(workerId, assignment.id, {
       beforePhotos: [{
         data: new TextEncoder().encode("before-photo-bytes"),
         capturedAt: clock.now(),
       }],
     });
+    clock.set(clockBefore);
     await market.submitCompletionEvidence(workerId, assignment.id, {
       photos: [
         {
@@ -5797,13 +5806,21 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       },
     });
     const assignment = await market.grab("w1", job.id);
-    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内
+    // #1615：签到最早在 Time Window 开始前 1 小时，签到前拨到开放时刻
+    //（时钟已在开放时刻之后则不动），签完恢复进 helper 时的时刻——
+    // 后续流程与断言都锚定原来的时钟。
+    const opensAt = checkInOpensAt(job.timeWindow);
+    const clockBefore = clock.now();
+    if (clockBefore.getTime() < opensAt.getTime()) {
+      clock.set(opensAt);
+    }
     await market.checkIn("w1", assignment.id, {
       beforePhotos: [{
         data: new TextEncoder().encode("before-photo-bytes"),
         capturedAt: clock.now(),
       }],
     });
+    clock.set(clockBefore);
     await market.submitCompletionEvidence("w1", assignment.id, {
       photos: [
         {
@@ -7904,6 +7921,33 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
     expect(await repo.getWorkerBankAccount(worker.id)).toBeUndefined();
   });
 
+  it("getWorkerBankAccount 查库次数是常数（1 次），不随账户数增长", async () => {
+    const at = new Date("2026-12-14T08:00:00.000Z");
+    let targetId = "";
+    for (let i = 1; i <= 3; i++) {
+      const worker = await repo.createUser({
+        phone: `+6421999136${i}`,
+        role: "worker",
+      });
+      targetId = worker.id;
+      await repo.saveWorkerBankAccount(
+        {
+          userId: worker.id,
+          accountName: `Worker ${i}`,
+          accountNumber: `12-3456-765436${i}-000`,
+        },
+        at,
+      );
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.getWorkerBankAccount(targetId)).toBeDefined();
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
   it("listWorkerBankAccounts 查库次数是常数（1 次），不随账户数增长", async () => {
     const at = new Date("2026-12-14T08:00:00.000Z");
     for (let i = 1; i <= 3; i++) {
@@ -8069,7 +8113,7 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
       phone: "+64219991341",
       role: "worker",
     });
-    const saved = await repo.saveWorkerBankAccount(
+    await repo.saveWorkerBankAccount(
       {
         userId: worker.id,
         accountName: "Mere Smith",
@@ -8087,7 +8131,38 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
       accountNumber: "12-3456-7654367-000",
       updatedAt: new Date("2026-12-14T08:00:00.000Z"),
     });
-    expect(byUser.get(worker.id)).toEqual(saved);
+    // 加密过的行解出完整账号（#1463 起完整账号只有这一个读取入口）。
+    expect(byUser.get(worker.id)).toEqual({
+      userId: worker.id,
+      accountName: "Mere Smith",
+      accountNumber: "03-0502-0123456-031",
+      updatedAt: new Date("2026-12-15T09:30:00.000Z"),
+    });
+  });
+
+  it("只有明文的旧行（掩码列为空）：get 与 list 回退到明文列算掩码，不返回完整账号（#1463）", async () => {
+    // 回填（#1378）之前的旧行只有明文列：密文列、掩码列都是空的。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('legacy-bank-worker-3', '+64219991352', 'worker', now())`,
+    );
+    await pool.query(
+      `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at)
+       VALUES ('legacy-bank-worker-3', 'A Ngata', '12-3456-7654367-000', '2026-12-14T08:00:00.000Z')`,
+    );
+    const expected = {
+      userId: "legacy-bank-worker-3",
+      accountName: "A Ngata",
+      accountNumberMasked: maskNzBankAccount("12-3456-7654367-000"),
+      updatedAt: new Date("2026-12-14T08:00:00.000Z"),
+    };
+    const got = await repo.getWorkerBankAccount("legacy-bank-worker-3");
+    expect(got).toBeDefined();
+    // 旧行也不带完整账号：键里没有 accountNumber（#1463）。
+    expect(Object.keys(got ?? {})).not.toContain("accountNumber");
+    expect(got).toEqual(expected);
+    // list 同样按明文列回退掩码。
+    expect(await repo.listWorkerBankAccounts()).toEqual([expected]);
   });
 
   it("listWorkerBankAccountsForPayout 查库次数是常数（1 次），不随账户数增长，旧行也不多查", async () => {

@@ -15,6 +15,7 @@ import type { NewPayoutBatchLine } from "./ports";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import type { NewLedgerEntry } from "./ledger";
+import { maskNzBankAccount } from "../worker/bank-account";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import { preconditionOf } from "./marketplace/shared";
 import {
@@ -6663,7 +6664,7 @@ export function repositoryContract(
         return worker.id;
       }
 
-      it("没存过时返回 undefined；保存后原样读回，updatedAt 是传入的时刻", async () => {
+      it("没存过时返回 undefined；保存后读回掩码、不含完整账号，updatedAt 是传入的时刻", async () => {
         const workerId = await newWorker("+64211234567");
         expect(await repo.getWorkerBankAccount(workerId)).toBeUndefined();
 
@@ -6675,22 +6676,29 @@ export function repositoryContract(
         const expected = {
           userId: workerId,
           accountName: ACCOUNT_NAME,
-          accountNumber: ACCOUNT_NUMBER,
+          accountNumberMasked: maskNzBankAccount(ACCOUNT_NUMBER),
           updatedAt: FIRST_AT,
         };
+        expect(saved).toBeDefined();
+        // 普通读取不给完整账号（#1463）：save 返回值不许带 accountNumber 键。
+        expect(Object.keys(saved)).not.toContain("accountNumber");
         expect(saved).toEqual(expected);
-        expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
+        const got = await repo.getWorkerBankAccount(workerId);
+        expect(got).toBeDefined();
+        // get 返回值同样不带 accountNumber 键。
+        expect(Object.keys(got ?? {})).not.toContain("accountNumber");
+        expect(got).toEqual(expected);
 
         // 读回的是副本（同 Worker Credential 的副本语义）：改调用方手里的
         // Date 或返回值的字段，不动已存数据。
         at.setUTCFullYear(2000);
-        saved.accountNumber = "00-0000-0000000-000";
+        saved.accountNumberMasked = "00-0000-0000000-000";
         saved.updatedAt.setUTCFullYear(2000);
         expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
         // 读回的那份也是副本（验收补）：改 get 返回值同样不动已存数据。
         const read = await repo.getWorkerBankAccount(workerId);
         if (read === undefined) throw new Error("expected bank account");
-        read.accountNumber = "00-0000-0000000-000";
+        read.accountNumberMasked = "00-0000-0000000-000";
         read.updatedAt.setUTCFullYear(2000);
         expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
 
@@ -6717,7 +6725,7 @@ export function repositoryContract(
         expect(saved).toEqual({
           userId: workerId,
           accountName: "Mere Smith",
-          accountNumber: "03-0502-0123456-031",
+          accountNumberMasked: maskNzBankAccount("03-0502-0123456-031"),
           updatedAt: SECOND_AT,
         });
         // 读回只有新值：旧户名、旧账号、旧时刻都不留。
@@ -6746,6 +6754,11 @@ export function repositoryContract(
         const listed = await repo.listWorkerBankAccounts();
         // 一次返回全部（2 个账户都在），没存过账户的 Worker 不在其中。
         expect(listed).toHaveLength(2);
+        // 普通读取不给完整账号（#1463）：list 的每个元素都不带 accountNumber 键。
+        expect(listed[0]).toBeDefined();
+        expect(Object.keys(listed[0]!)).not.toContain("accountNumber");
+        expect(listed[1]).toBeDefined();
+        expect(Object.keys(listed[1]!)).not.toContain("accountNumber");
         // 顺序契约上不做保证，按 userId 比对。
         const byUser = new Map(listed.map((a) => [a.userId, a]));
         expect(byUser.get(worker1)).toEqual(first);
@@ -6754,7 +6767,7 @@ export function repositoryContract(
         // 读回的是副本：改它（含 Date）不影响已存数据（同 listWorkerProfiles）。
         const read = byUser.get(worker1)!;
         read.accountName = "Changed";
-        read.accountNumber = "00-0000-0000000-000";
+        read.accountNumberMasked = "00-0000-0000000-000";
         read.updatedAt.setUTCFullYear(2000);
         expect(await repo.listWorkerBankAccounts()).toEqual(expect.arrayContaining([first, second]));
       });
@@ -6915,8 +6928,18 @@ export function repositoryContract(
           { userId: worker2, accountName: "Mere Smith", accountNumber: "03-0502-0123456-031" },
           SECOND_AT,
         );
-        expect(firstSave).toEqual(expectedFirst);
-        expect(secondSave).toEqual(expectedSecond);
+        expect(firstSave).toEqual({
+          userId: worker1,
+          accountName: "A Ngata",
+          accountNumberMasked: maskNzBankAccount("12-3456-7654367-000"),
+          updatedAt: FIRST_AT,
+        });
+        expect(secondSave).toEqual({
+          userId: worker2,
+          accountName: "Mere Smith",
+          accountNumberMasked: maskNzBankAccount("03-0502-0123456-031"),
+          updatedAt: SECOND_AT,
+        });
 
         // 拿回的是完整账号：四个字段逐一相等（toEqual 不许多带密文、掩码），
         // 没存过账户的 Worker 不在其中。

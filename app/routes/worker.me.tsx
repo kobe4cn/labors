@@ -71,7 +71,6 @@ import { PageHeader } from "../ui/page-header";
 import {
   bankEchoValue,
   MAX_BANK_ACCOUNT_NAME_LENGTH,
-  maskNzBankAccount,
   parseBankAccountName,
   parseNzBankAccount,
 } from "../worker/bank-account";
@@ -237,7 +236,7 @@ export async function loader({ request }: Route.LoaderArgs) {
         ? null
         : {
             accountName: bankAccount.accountName,
-            masked: maskNzBankAccount(bankAccount.accountNumber),
+            masked: bankAccount.accountNumberMasked,
           },
     // 只把启用的 Category 给表单：停用的不渲染复选框，已存 id 自然不勾
     // （票面）。显示名在服务端拼好（同 operator.categories）。

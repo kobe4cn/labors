@@ -199,6 +199,12 @@ export default {
     "The reason can't contain control characters such as tabs or line breaks.",
   "requester.jobDetail.reject.error.reason.tooLong":
     "The reason must be 500 characters or fewer.",
+  // 打回记录（#1614）：Requester 自己的 Job 详情页按先后列出每一次打回的
+  // 原因和照片（与 Worker 端的打回原因卡片 #1173 同一组词）。t 不支持
+  // 插值：时间在代码里拼在时间标签后面。
+  "requester.jobDetail.rejections.title": "Rejection history",
+  "requester.jobDetail.rejections.rejectedAtPrefix": "Rejected on ",
+  "requester.jobDetail.rejections.photoAlt": "Rejection photo",
   // Grab 前的改价与取消（#394）：入口只对 open 的单显示。
   "requester.jobDetail.manage.title": "Change price or cancel",
   "requester.jobDetail.changePrice.label": "New job price",

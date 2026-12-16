@@ -35,6 +35,7 @@ import {
 } from "./dispute";
 import type { DisputeStore } from "./dispute";
 import { MAX_CLAIM_DESCRIPTION_LENGTH } from "./warranty-claim";
+import { checkInOpensAt } from "./check-in-rejected";
 import type { Assignment, Job } from "./ports";
 import { disputeStoreContract } from "./dispute-contract";
 
@@ -636,6 +637,8 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       },
     });
     const grabbed = await ctx.marketplace.grab("w1", job.id);
+    // #1615：签到最早在 Time Window 开始前 1 小时，把时钟拨到开放时刻。
+    ctx.clock.set(checkInOpensAt(job.timeWindow));
     await ctx.marketplace.checkIn("w1", grabbed.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });

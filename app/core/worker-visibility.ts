@@ -20,11 +20,26 @@
  */
 import { haversineKm } from "./geo";
 import { lookupSuburb } from "./nz-suburbs";
-import type { Job, WorkerProfile } from "./ports";
+import type { EquipmentId } from "./equipment";
+import type { WorkerProfile } from "./ports";
+
+/**
+ * 可见性判定实际用到的 Job 字段子集（#1612）：调用方可能还没有完整
+ * Job——发单页确认步骤的候选判定在发布前用表单值拼，只有 categoryId、
+ * 没有完整 CategorySnapshot。完整 Job 结构兼容（Job 满足本接口）。
+ */
+export interface VisibilityJob {
+  /** 判定只看 categoryId，不需要完整 CategorySnapshot。 */
+  category?: { categoryId: string };
+  /** 旧 Job / 表单阶段没有该键时视为不要求（判定同 Job 上的注释）。 */
+  requiredEquipment?: EquipmentId[];
+  addressSuburb?: string;
+  addressCity?: string;
+}
 
 export function isJobVisibleToWorker(
   profile: WorkerProfile | undefined,
-  job: Job,
+  job: VisibilityJob,
 ): boolean {
   // Worker 没填资料：所有 Job 都不可见。
   if (profile === undefined) return false;

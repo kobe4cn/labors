@@ -2588,6 +2588,180 @@ describe("/requester/jobs/:jobId loader：打回表单数据（#768 / #990）", 
   });
 });
 
+/** loader 下发的一条打回记录（#1614）：时间已在服务端按阅读者语言格式化。 */
+type RejectionView = {
+  reason: string;
+  reasonLang: string;
+  translatedReason?: string;
+  rejectedAtText: string;
+  photos: Array<{ src: string }>;
+};
+
+describe("/requester/jobs/:jobId loader：打回记录（#1614）", () => {
+  /** 读直写进仓库的打回记录（不经过被测路由），用来逐条比对。 */
+  async function storedRejections(assignmentId: string) {
+    const found = await workerRouteState.repo!.getAssignment(assignmentId);
+    expect(found).toBeDefined();
+    return found!.rejections;
+  }
+
+  it("没打回过：rejections 为空数组", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { rejections: RejectionView[] };
+
+    expect(result.rejections).toEqual([]);
+  });
+
+  it("打回一次：一条记录，含原因原文与原文语言、打回时间、打回照片的 /photos/<ref>；不带打回时完工照片的快照", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    const rejected = await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { rejections: RejectionView[] };
+
+    const stored = rejected.rejections[0]!;
+    expect(result.rejections).toHaveLength(1);
+    expect(result.rejections[0]).toEqual({
+      reason: "Not clean.",
+      reasonLang: "en",
+      // 阅读者语言（默认 en）与原文相同：没有译文键。
+      rejectedAtText: formatDateTime(stored.rejectedAt, "en"),
+      // 只下发打回照片（1 张）：打回时完工照片的快照 evidencePhotoRefs
+      //（2 张）不下发。
+      photos: stored.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
+    });
+    expect(result.rejections[0]!.photos).toHaveLength(1);
+    expect(stored.evidencePhotoRefs).toHaveLength(2);
+  });
+
+  it("打回两次（第二次打回进入 disputed）：两条按打回先后排列，各自的原因和照片对应", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // 第一次打回：理由 "Not clean."、照片 1 张。
+    const { job, assignment } = await seedSecondRound(marketplace);
+    const disputed = await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Still dirty.", lang: "en" },
+      photos: [new Uint8Array([8, 8]), new Uint8Array([9, 9])],
+    });
+    expect(disputed.status).toBe("disputed");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { rejections: RejectionView[] };
+
+    const stored = await storedRejections(disputed.id);
+    expect(stored).toHaveLength(2);
+    expect(result.rejections).toHaveLength(2);
+    // 顺序：第一次打回在前，第二次在后（不倒序）。
+    expect(result.rejections.map((entry) => entry.reason)).toEqual([
+      "Not clean.",
+      "Still dirty.",
+    ]);
+    // 每条的照片恰好是这次打回自己的 photoRefs（第二次 2 张，与第一次
+    // 的 1 张不同，换错条目会变红）。
+    expect(result.rejections.map((entry) => entry.photos)).toEqual(
+      stored.map((rejection) =>
+        rejection.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
+      ),
+    );
+    expect(result.rejections[0]!.photos).toHaveLength(1);
+    expect(result.rejections[1]!.photos).toHaveLength(2);
+    expect(result.rejections[1]).toEqual({
+      reason: "Still dirty.",
+      reasonLang: "en",
+      rejectedAtText: formatDateTime(stored[1]!.rejectedAt, "en"),
+      photos: stored[1]!.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
+    });
+  });
+
+  it("阅读者语言与原文不同：每条原因带译文，排在标题、描述的译文之后，按打回先后逐条串行 await（#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedSecondRound(marketplace);
+    // 第二次打回的理由是中文：阅读者（zh-CN）与它同语言，不带译文。
+    await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "还是不干净", lang: "zh-CN" },
+      photos: [new Uint8Array([8, 8])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { rejections: RejectionView[] };
+
+    expect(result.rejections).toHaveLength(2);
+    expect(result.rejections[0]!.reasonLang).toBe("en");
+    expect(result.rejections[0]!.translatedReason).toBe("[zh-CN] Not clean.");
+    expect(result.rejections[1]!.reason).toBe("还是不干净");
+    expect(result.rejections[1]!.reasonLang).toBe("zh-CN");
+    // 第二条与阅读者同语言：没有译文键。
+    expect(result.rejections[1]).not.toHaveProperty("translatedReason");
+    // 打回时间是留在页上的历史记录：按阅读者语言格式化。
+    const stored = await storedRejections(assignment.id);
+    expect(result.rejections[0]!.rejectedAtText).toBe(
+      formatDateTime(stored[0]!.rejectedAt, "zh-CN"),
+    );
+    // 串行：标题 → 描述 → 两条打回原因（按先后；第二条同语言不调翻译），
+    // 同一时刻最多一个在跑。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "Mow the lawn", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
+  });
+
+  it("两条打回原因都要翻译：翻译仍逐条串行（同一时刻最多一条在跑，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // seedSecondRound 的第一次打回是 en，这里补第二次（disputed）也是 en：
+    // 两条原因都要调翻译，并发改坏（Promise.all）只有这个场景才测得出
+    // ——现有「阅读者语言与原文不同」用例的第二条与阅读者同语言、不调
+    // 翻译，maxInFlight 恒为 1。
+    const { job, assignment } = await seedSecondRound(marketplace);
+    await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Still dirty.", lang: "en" },
+      photos: [new Uint8Array([8, 8])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { rejections: RejectionView[] };
+
+    expect(result.rejections).toHaveLength(2);
+    expect(result.rejections.map((entry) => entry.translatedReason)).toEqual([
+      "[zh-CN] Not clean.",
+      "[zh-CN] Still dirty.",
+    ]);
+    // 串行：标题 → 描述 → 两条打回原因（按先后）。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "Mow the lawn", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+      { text: "Still dirty.", toLang: "zh-CN" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
+  });
+});
+
 describe("/requester/jobs/:jobId action：打回第二轮与页面过期（#990）", () => {
   it("第二轮打回（页面带回 rejectionCount=1）：302，Assignment 进入 disputed、disputedAt 已设，rejections 2 条", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
