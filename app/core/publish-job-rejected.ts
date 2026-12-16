@@ -4,11 +4,14 @@
 import type { TextErrorCode } from "./text-fields";
 
 /**
- * publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段、#499 Credential），HTTP 层映射到字段旁展示。
+ * publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段、#499 Credential、#1436 价格 0），HTTP 层映射到字段旁展示。
  * #1131 的 title / description 沿用表单层的 TextErrorCode（required /
  * invalidCharacters / tooLong，同名同义），路由按同一组文案展示。
+ * priceNotPositive 同理沿用表单 parsePrice 的同名错误码（#1436：Core
+ * 也拒 0 元价格，不只靠表单层拦）。
  */
 export type PublishJobRejectedCode =
+  | "priceNotPositive"
   | "startInPast"
   | "startTooFar"
   | "endNotAfterStart"
@@ -25,9 +28,11 @@ export type PublishJobRejectedCode =
  * #265 的 categoryUnavailable 与 #381 的 equipmentInvalid 不带用户输入原文）。
  * #474 的两个送货 code 不区分到具体字段（field 单独带），文案同样
  * 不带用户输入原文。#1131 的三个文本 code 同理：field 单独带，文案不含
- * 用户输入原文。
+ * 用户输入原文。#1436 的 priceNotPositive 照 changeJobPrice 的原文
+ *（"job price must be a positive integer (cents)"），两边同一口径。
  */
 const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
+  priceNotPositive: "job price must be a positive integer (cents)",
   startInPast: "time window start must not be in the past",
   startTooFar: "time window start must not be later than 60 days after publish",
   endNotAfterStart: "time window start must be before end",
@@ -48,8 +53,10 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
 /**
  * PublishJobRejectedError 的 field 取值（#474 抽成别名，属性与构造参数共用一份）。
  * #1131 加 title / description：与表单字段名一致，路由的 coreFieldToFormField 原样映射。
+ * #1436 加 price（同名同位，同样原样映射）。
  */
 export type PublishJobRejectedField =
+  | "price"
   | "start"
   | "end"
   | "categoryId"
@@ -65,9 +72,10 @@ export type PublishJobRejectedField =
 
 /**
  * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category、#1131
- * title / description 的字符）：抛给调用方带字段与错误码，HTTP 层据此
- * 返回 400 并回填表单。调用方用 instanceof 判断，不要匹配错误文案。规则
- * 与检查顺序不变（都在落库之前，不建单、不创建 PaymentIntent）。
+ * title / description 的字符、#1436 价格 0）：抛给调用方带字段与错误码，
+ * HTTP 层据此返回 400 并回填表单。调用方用 instanceof 判断，不要匹配
+ * 错误文案。规则与检查顺序不变（都在落库之前，不建单、不创建
+ * PaymentIntent）。
  */
 export class PublishJobRejectedError extends Error {
   readonly field: PublishJobRejectedField;

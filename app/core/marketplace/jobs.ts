@@ -722,6 +722,17 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
         );
       }
+      // 价格必须为正（#1436）：表单层 parsePrice 的 priceNotPositive 一直
+      // 有，这里兜住绕过表单直接调命令的调用方（将来的 API、调度进程、
+      // Operator 代发）——assertCents 只拒负数，不拦的话 0 元 Job 能走完
+      // 发布。照 #1131 的文本拒绝沿用 PublishJobRejectedError，在查
+      // Category 与创建 PaymentIntent 之前，被拒的输入不读库、无副作用。
+      // 注意不并进上面这条：assertCents 允许 0 是有意保留的（payable、
+      // 0 费率 Service Fee 等都依赖它，见 app/core/money.ts），只收窄到
+      // publishJob 的价格。
+      if (price === 0) {
+        throw new PublishJobRejectedError("price", "priceNotPositive");
+      }
       // title / description.text 的字符判定（#1131）：与表单层同一份规则
       //（parseStrictText / parseFreeText）。路由路径下表单层已经挡过一
       // 道，这里兜住绕过表单直接调命令的调用方（将来的 API、调度进程、
@@ -1164,8 +1175,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           `job ${jobId} in status ${job.status} cannot be changed by requester ${requesterId}`,
         );
       }
-      // 价格校验在扣款前（照 publishJob），另加拒绝 0：改价必须是正整数，
-      // publishJob 自身不拒 0。assertCents 挡负数、小数与非数值输入。
+      // 价格校验在扣款前（照 publishJob），另加拒绝 0：改价必须是正整数
+      //（publishJob 从 #1436 起自己也拒 0，错误形式是
+      // PublishJobRejectedError；这里维持普通 Error，#1436 不改改价行为）。
+      // assertCents 挡负数、小数与非数值输入。
       const price = assertCents(newPrice);
       if (price > MAX_JOB_PRICE_CENTS) {
         throw new Error(

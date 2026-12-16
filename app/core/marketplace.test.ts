@@ -2062,6 +2062,56 @@ describe("publishJob 的 title / description.text × 恶意输入用例集（#11
   }
 });
 
+describe("publishJob 拒绝 0 元价格（#1436）", () => {
+  // 价格必须为正：表单层 parsePrice 的 priceNotPositive 一直有，Core 的
+  // assertCents 只拒负数——绕过路由直接调命令的调用方（将来的 API、
+  // 调度进程、Operator 代发）能发布 0 元 Job。现在 Core 也拒：错误沿用
+  // PublishJobRejectedError（与 #1131 的文本拒绝同一形式），检查排在查
+  // Category 与创建 PaymentIntent 之前，被拒的输入不读库、无副作用。
+  async function expectZeroPriceRejected(input: PublishJobInput) {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    const getCategory = vi.spyOn(repo, "getCategory");
+    const rejected = marketplace.publishJob(input);
+
+    const error = await rejected.then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    if (!isPublishJobRejectedError(error)) {
+      throw new Error(`expected PublishJobRejectedError, got ${String(error)}`);
+    }
+    expect(error.field).toBe("price");
+    expect(error.code).toBe("priceNotPositive");
+    expect(error.message).toBe("job price must be a positive integer (cents)");
+
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+    expect(getCategory).not.toHaveBeenCalled();
+  }
+
+  it("price 0：抛 price 字段的 priceNotPositive，不建单、不创建 PaymentIntent", () =>
+    expectZeroPriceRejected({ ...publishInput("r1"), price: 0 }));
+
+  it("price 0 + 没传 categoryId：先报 price，价格检查在 Category 之前", () =>
+    expectZeroPriceRejected(
+      withoutCategoryId({ ...publishInput("r1"), price: 0 }),
+    ));
+
+  it("price 1（边界正数）：照常发布成功", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 1,
+    });
+    expect(job.status).toBe("open");
+    expect(payments.paymentIntents).toHaveLength(1);
+    expect(await repo.listJobs()).toHaveLength(1);
+  });
+});
+
 describe("publishJob 的 address.postcode × 恶意输入用例集（#525）", () => {
   // 地址其余三个字段合法，只把 postcode 换成恶意值：normalizeJobAddress
   //（app/core/job-address.ts）在落库前、创建 PaymentIntent 前拒绝，抛普通

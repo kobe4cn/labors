@@ -369,7 +369,9 @@ export function parsePrice(
     return { error: "invalidPrice" };
   }
   if (cents === 0) {
-    // 价格 0 只在表单层拦（Core 的 assertCents 允许 0，见 #170 决定）。
+    // 表单层先拦，Core 的 publishJob 也拒 0（#1436）：绕过路由直接调
+    // 命令的调用方同样进不来。assertCents 允许 0 是给 payable 等 0 金额
+    // 场景留的（见 #170 决定），只收窄到发布的价格。
     return { error: "priceNotPositive" };
   }
   if (cents > MAX_JOB_PRICE_CENTS) {
