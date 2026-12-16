@@ -10,6 +10,7 @@ import {
   CircleDot,
   Hand,
   MapPinCheck,
+  ShieldCheck,
   XCircle,
   type IconComponent,
 } from "./icons";
@@ -17,8 +18,25 @@ import {
 // JobStatus 与 AssignmentStatus 的并集去重后正好 13 个：AssignmentStatus 的
 // grabbed、checkedIn、evidenceSubmitted、rejected、accepted、disputed、
 // withdrawn，JobStatus 的 open、expired、pendingPayment、paymentFailed，
-// 加 UI 层独有的 paidOut、cancelled。
-export type BadgeStatus = JobStatus | AssignmentStatus | "paidOut" | "cancelled";
+// 加 UI 层独有的 paidOut、cancelled；#1706 起加 Worker 收入页按单列表的
+// 资金状态徽章 fundsLocked / fundsPayable / fundsInTransfer（已打款复用
+// paidOut），共 16 个。
+export type BadgeStatus =
+  | JobStatus
+  | AssignmentStatus
+  | "paidOut"
+  | "cancelled"
+  | "fundsLocked"
+  | "fundsPayable"
+  | "fundsInTransfer";
+
+/** 回落到 `common.status.<status>` 取文案的徽章状态。资金状态徽章
+ *  （funds*，#1706）的文案在各页自己的字典里（worker.earnings.fundStatus.*），
+ *  不进 common.status.*，所以不在这个回落集合里。 */
+export type CommonBadgeStatus = Exclude<
+  BadgeStatus,
+  "fundsLocked" | "fundsPayable" | "fundsInTransfer"
+>;
 
 type Tone = "info" | "warning" | "success" | "destructive" | "neutral";
 
@@ -45,6 +63,13 @@ const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
   withdrawn: { tone: "neutral", Icon: XCircle },
   pendingPayment: { tone: "warning", Icon: Banknote },
   paymentFailed: { tone: "destructive", Icon: XCircle },
+  // 资金状态徽章（#1706，Worker 收入页按单列表；ADR 0004 没有 Retention
+  // 状态）：已锁定是 neutral（钱托管在单里，ShieldCheck；icons 里没有
+  // Lock），待打款 info / 转账中 warning 同用 Banknote，已打款复用上面的
+  // paidOut（success / Banknote）。
+  fundsLocked: { tone: "neutral", Icon: ShieldCheck },
+  fundsPayable: { tone: "info", Icon: Banknote },
+  fundsInTransfer: { tone: "warning", Icon: Banknote },
 };
 
 // Tailwind 按字面量生成类，色调不能拼接，只能整串写在映射里。

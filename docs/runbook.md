@@ -324,6 +324,45 @@ npm run scheduler:health
     日志里（`[healthz] 读取 system_state 失败：…`）。
   - `ADVANCE_STALE_AFTER_MS` 非法（含空串）：500，是配置错误。
 
+## 创建第一个运营账号（#1710）
+
+Operator 没有自助注册：运营权限只能由种子或内部脚本设置（ADR 0006），
+生产上的第一个 Operator 用这条一次性命令创建（先跑完 `npm run db:migrate`）：
+
+```sh
+npm run operator:create -- +6421xxxxxxx "姓名" finance
+```
+
+- **怎么跑**：`node build/scheduler/operator-create-cli.js <手机号>
+  <显示名> <finance|general>`（即 `npm run operator:create`），部署后在
+  带完整 `build/` 的镜像或仓库检出里手动执行。`npm run build` 打 Web
+  产物的同时也用 `vite.scheduler.config.ts` 打出了这个入口，不需要单独
+  构建；产物在 node 上直跑、不依赖 devDependencies（`npm run smoke:prod`
+  有对应的产物 import 与直跑检查）。手机号可写 `0` 开头的本地号（如
+  `0210000088`），入库前规范成 E.164；运营权限精确匹配 `finance` /
+  `general`，不转大小写，`Finance`、`" finance"`、`admin` 一律拒绝。
+  显示名带空格时要加引号。
+- **环境变量**：只要 `DATABASE_URL`（必需）。不读 `SESSION_SECRET`、
+  `APP_ORIGIN`，也不需要照片存储、短信、Stripe 的配置；未设
+  `DATABASE_URL` 或连不上库都落到下面「常见报错」的最后一条。
+- **成功**：stdout 一行 `已创建 Operator：id=<id> 权限=<perm>`，退出码
+  0。输出不含手机号与显示名（ADR 0013）。每个号码建一次，建不同号码
+  的账号可以重复执行。
+- **常见报错**（stderr 一行固定文案、退出码 1，都不回显输入——参数按
+  不受信输入处理，报错里不会出现你传的号码或姓名）：
+  - 参数个数不是 3：`用法：operator-create <手机号> <显示名> <finance|general>（恰好三个参数）`——多半是显示名没加引号被 shell 拆开了。
+  - `手机号不合法：只接受 0 开头的本地号码或 + 开头的 E.164 号码`
+  - `运营权限不合法：只接受 finance 或 general`
+  - `显示名必填：不能为空或只有空白`
+  - `显示名不合法：含不可见字符，或超过 80 个字符`
+  - `该手机号已注册：一个手机号只对应一个账号（任意角色）`：号码已被
+    Worker / Requester 占用时同样报这条，不会把已有账号升成 Operator；
+    这种情况不写库。
+  - `创建 Operator 失败：数据库操作出错（请检查 DATABASE_URL 与数据库连接后重试）`：连不上库、约束报错等未知异常的兜底文案。真实原因（连接被拒、认证失败、表不存在等）不打印——数据库报错的信息可能带查询参数（含手机号），按 `DATABASE_URL` 与网络排查：连接串是否配对、库是否可达、迁移是否跑过。
+- **建好之后**：用该号码走 `/login`（验证码登录）进 Operator 后台
+  `/operator/jobs`；`finance` 权限另能开打款页 `/operator/payouts`，
+  `general` 打开是 403。
+
 ## Stripe 收款配置（#1180）
 
 发布 Job 收款（创建 PaymentIntent）走 Stripe（ADR 0010）。生产环境
@@ -808,15 +847,18 @@ npm run db:reencrypt-bank-accounts
   都不跑它。
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
-- **输出**：只有计数（`已轮换 n 行，失败 k 行`）和失败行的 userId 加固定
-  文案，不打账号、密文、密钥。有失败行时退出码 1。
-- **可以重复执行**：已经是当前版本的行会跳过，重复执行两个计数都是 0。
+- **输出**：只有计数，两张表各一行（`worker_bank_accounts：已轮换 n 行，
+  失败 k 行`、`payout_lines：已轮换 n 行，回填 m 行，失败 k 行`），以及
+  失败行的主键（worker_bank_accounts 是 userId，payout_lines 是行 id）加
+  固定文案，不打账号、密文、密钥。任一张表有失败行时退出码 1。
+- **可以重复执行**：已经是当前版本的行会跳过，重复执行五个计数都是 0。
 
 ### 部署 0063 之前（一次性）
 
 迁移 `0063_drop_bank_account_plaintext` 删除明文列 `account_number`。删列
-之前，所有行都必须已经有密文和掩码。当前版本的 CLI 已经去掉了回填，只做
-轮换，所以这一步要用**仍带回填的上一个版本**（`e2b568f3` 及更早、包含迁移
+之前，所有行都必须已经有密文和掩码。当前版本的 CLI 对
+`worker_bank_accounts` 已经去掉了回填，只做轮换（`payout_lines` 的回填是
+#1721 另加的，与这一步无关），所以这一步要用**仍带回填的上一个版本**（`e2b568f3` 及更早、包含迁移
 `0061` 的版本）执行。按顺序：
 
 1. 确认生产已经部署过包含迁移 `0061`（加密文列和掩码列）的版本，并配好
@@ -966,16 +1008,23 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
 3. 带 `NODE_ENV=production` 和新的密钥列表跑
    `npm run db:reencrypt-bank-accounts`：密文版本不是当前版本的行先
    解密密文、再用当前密钥重新加密，同时重写掩码。
-4. 确认剩余旧版本行数为 0：
+4. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
+   账号密文，只查 `worker_bank_accounts` 就删旧密钥，打款批次里没轮换到
+   的行会再也解不开）：
 
    ```sql
    SELECT count(*) FROM worker_bank_accounts
    WHERE account_number_ciphertext NOT LIKE 'v2:%';
+
+   SELECT count(*) FROM payout_lines
+   WHERE account_number_ciphertext IS NULL
+      OR account_number_ciphertext NOT LIKE 'v2:%';
    ```
 
-   （`v2` 换成新密钥版本。）
-5. 从 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步为 0 之后再
-   删，否则旧密文解不开）。
+   （`v2` 换成新密钥版本。`payout_lines` 的 `IS NULL` 是还没回填的旧行，
+   只写 `NOT LIKE` 会漏掉它们。）
+5. 从 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步两条都为 0
+   之后再删，否则旧密文解不开）。
 
 ### 失败的行
 

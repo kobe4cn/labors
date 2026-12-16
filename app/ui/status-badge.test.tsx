@@ -20,6 +20,9 @@ const TONE_BY_STATUS: Record<BadgeStatus, string> = {
   withdrawn: "neutral",
   pendingPayment: "warning",
   paymentFailed: "destructive",
+  fundsLocked: "neutral",
+  fundsPayable: "info",
+  fundsInTransfer: "warning",
 };
 
 // 每种色调的底色与文字类；neutral 用 muted 灰（withdrawn）。
@@ -34,8 +37,8 @@ const TONE_CLASSES: Record<string, [string, string]> = {
 const ALL_STATUSES = Object.keys(TONE_BY_STATUS) as BadgeStatus[];
 
 describe("StatusBadge", () => {
-  it("覆盖全部 13 个状态", () => {
-    expect(ALL_STATUSES).toHaveLength(13);
+  it("覆盖全部 16 个状态", () => {
+    expect(ALL_STATUSES).toHaveLength(16);
   });
 
   for (const status of ALL_STATUSES) {
