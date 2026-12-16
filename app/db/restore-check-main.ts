@@ -49,7 +49,11 @@ interface RestoreCheckArgs {
 const HOSTNAME_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
 
-/** 正整数（maxSeq 要和 bigint 的 seq 比较，限 18 位内避免超出 bigint）。 */
+/**
+ * 正整数（maxSeq 要和 bigint 的 seq 比较，限 18 位内避免超出 bigint）。
+ * 解析成 JS number 后还要求是安全整数：超过 2^53 的值会静默丢精度，
+ * 按错的 seq 统计比报错更危险。
+ */
 const POSITIVE_INTEGER_PATTERN = /^[1-9][0-9]{0,17}$/;
 
 function isValidHost(value: string): boolean {
@@ -57,7 +61,9 @@ function isValidHost(value: string): boolean {
 }
 
 function parsePositiveInteger(value: string): number | undefined {
-  return POSITIVE_INTEGER_PATTERN.test(value) ? Number(value) : undefined;
+  if (!POSITIVE_INTEGER_PATTERN.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 /**
@@ -131,6 +137,13 @@ export async function mainRestoreCheck(
   }
   // 只换主机名：用户名、密码、端口、sslmode=no-verify 等查询参数原样保留。
   url.hostname = args.host;
+  // 非层级形式的连接串（如 postgres:foo）上 hostname 赋值会静默不生效，
+  // 命令会照原主机名连库——值班以为连的是演练库，实际连的是生产库。
+  // 赋值没落地就按连接串不合法处理（主机名比较不分大小写，setter 会转小写）。
+  if (url.hostname !== args.host.toLowerCase()) {
+    deps.err(`${RESTORE_CHECK_BAD_DATABASE_URL}\n`);
+    return 1;
+  }
 
   let exitCode = 1;
   let pool: RestoreCheckPool | undefined;

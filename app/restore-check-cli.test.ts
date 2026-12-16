@@ -3,8 +3,8 @@
 // 断言退出码和 stdout / stderr 的完整文案（固定文案在这里逐字锁住：改
 // 文案的 PR 必须有意改测试）。
 //
-// 子进程不连可用库：DATABASE_URL 指向端口 1（没有服务，连接立刻被拒），
-// 走「连不上库」的兜底文案；参数校验在碰连接池之前，所以缺参用例同样
+// 子进程不连可用库：--host 换成 localhost、端口取连接串里的 1（没有服务，
+// 连接立刻被拒，不依赖外部 DNS），走「连不上库」的兜底文案；参数校验在碰连接池之前，所以缺参用例同样
 // 不连库。核对成功要连真库，由 db/postgres-repository.test.ts 的
 // runRestoreCheck 用例在 PG 测试库上覆盖 runRestoreCheck 的输出正确性
 //（本命令就是给生产用的，不判 isProduction 拒绝运行）。
@@ -27,7 +27,8 @@ const UNEXPECTED_FAILURE =
 const CHILD_BASE_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "",
   HOME: process.env.HOME ?? "",
-  DATABASE_URL: "postgres://rc_user:rc-pw-1803-secret@127.0.0.1:1/labors",
+  DATABASE_URL:
+    "postgres://rc_user:rc-pw-1803-secret@orig-db.internal:1/labors",
 };
 
 /** 跑一次 CLI，返回退出码、stdout 和 stderr（子进程起不来或被杀掉都会让用例失败）。 */
@@ -68,12 +69,11 @@ describe("restore-check-cli：连不上数据库", () => {
   it(
     "合法参数 + 端口 1：退出码 1，stdout 空，stderr 只有一条固定兜底文案，不回显主机、密码与 pg 错误",
     () => {
-      const run = runCli(["--host", "drill-db.example.com"]);
+      const run = runCli(["--host", "localhost"]);
 
       expect(run).toEqual({ status: 1, stdout: "", stderr: `${UNEXPECTED_FAILURE}\n` });
       expect((run.stdout + run.stderr).includes("rc-pw-1803-secret")).toBe(false);
-      expect((run.stdout + run.stderr).includes("127.0.0.1")).toBe(false);
-      expect((run.stdout + run.stderr).includes("drill-db.example.com")).toBe(false);
+      expect((run.stdout + run.stderr).includes("orig-db.internal")).toBe(false);
     },
     // 连接串带 5 秒连接超时，端口 1 通常立刻被拒；放宽以防环境抖动。
     30_000,

@@ -164,6 +164,7 @@ describe("mainRestoreCheck：参数校验（先校验后副作用，坏参数不
     ["--max-seq 非数字", ["--host", NEW_HOST, "--max-seq", "abc"]],
     ["--max-seq 缺值", ["--host", NEW_HOST, "--max-seq"]],
     ["--max-seq 超过 18 位", ["--host", NEW_HOST, "--max-seq", "10000000000000000000"]],
+    ["--max-seq 超过 2^53（会丢精度）", ["--host", NEW_HOST, "--max-seq", "123456789012345678"]],
     ["--key-version 为 0", ["--host", NEW_HOST, "--key-version", "0"]],
     ["--key-version 缺值", ["--host", NEW_HOST, "--key-version"]],
   ] as const)("%s：退出码 1，stderr 恰好一条完整用法文案，stdout 空，不建池", async (_name, argv) => {
@@ -268,6 +269,23 @@ describe("mainRestoreCheck：DATABASE_URL", () => {
     expect(out).toEqual([]);
     expect(poolUrls).toEqual([]);
     expect(out.join("") + err.join("")).not.toContain("not-a-url");
+  });
+});
+
+describe("mainRestoreCheck：--host 换不进连接串", () => {
+  it("非层级形式的连接串（hostname 赋值不生效）：退出码 1，固定文案，不建池、不连原主机", async () => {
+    const { deps, out, err, poolUrls, createPoolCalls } = recordingDeps(
+      new RecordingPool(new CannedClient(cannedResults())),
+      { DATABASE_URL: "postgres:prod-db.internal/labors" },
+    );
+
+    const exitCode = await mainRestoreCheck(HOST_ONLY_ARGV, deps);
+
+    expect(exitCode).toBe(1);
+    expect(err).toEqual([`${RESTORE_CHECK_BAD_DATABASE_URL}\n`]);
+    expect(out).toEqual([]);
+    expect(poolUrls).toEqual([]);
+    expect(createPoolCalls()).toBe(0);
   });
 });
 
