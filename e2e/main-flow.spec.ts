@@ -2726,6 +2726,86 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(1);
   });
 
+  // 站内通知基建（#1778，#1534 拆 1/9；浏览器验收沉淀）：Requester 收的
+  // 四类新通知（variationProposed / disputeOpened / disputeResolved /
+  // assignmentAbandoned）显示 en 与 zh-CN 文案（插 Job 标题，取不到回落
+  // 编号），点开 302 到跳转表的地址。触发点由后续子票接，这里直插已读行
+  //（不改未读数），用例结束删掉，不影响后面步骤的通知条数。
+  test("requester-1 四类新通知：en / zh-CN 文案带标题、取不到回落编号，点开跳到对应地址（#1778）", async () => {
+    const page = requesterPage!;
+    const missingJobId = `job-missing-1778-${crypto.randomUUID()}`;
+    const rows: { kind: string; params: Record<string, string> }[] = [
+      { kind: "variationProposed", params: { jobId, assignmentId } },
+      { kind: "disputeOpened", params: { jobId, assignmentId } },
+      { kind: "disputeResolved", params: { jobId, assignmentId } },
+      { kind: "assignmentAbandoned", params: { jobId, assignmentId } },
+      {
+        kind: "assignmentAbandoned",
+        params: { jobId: missingJobId, assignmentId: "asg-missing-1778" },
+      },
+    ];
+    const ids = rows.map(() => crypto.randomUUID());
+    try {
+      for (const [i, row] of rows.entries()) {
+        await pool.query(
+          `insert into notifications (id, user_id, kind, params, created_at, read_at)
+           values ($1, 'requester-1', $2, $3::jsonb, now(), now())`,
+          [ids[i], row.kind, JSON.stringify(row.params)],
+        );
+      }
+      const cases = [
+        {
+          en: `A Variation has been proposed for job "${jobTitle}". Please review it.`,
+          zh: `工单「${jobTitle}」有一项新的 Variation，请查看。`,
+          href: `/requester/jobs/${jobId}#variation`,
+        },
+        {
+          en: `A Dispute has been opened for job "${jobTitle}"; an Operator will decide.`,
+          zh: `工单「${jobTitle}」已开 Dispute，由运营裁决。`,
+          href: `/requester/jobs/${jobId}`,
+        },
+        {
+          en: `The Dispute for job "${jobTitle}" has been resolved.`,
+          zh: `工单「${jobTitle}」的 Dispute 已裁决完毕。`,
+          href: `/requester/jobs/${jobId}`,
+        },
+        {
+          en: `The assignment for job "${jobTitle}" was abandoned and the job is open to grab again.`,
+          zh: `工人已放弃承接的工单「${jobTitle}」，工单重新开放抢单。`,
+          href: `/requester/jobs/${jobId}`,
+        },
+        {
+          en: `The assignment for job "${missingJobId}" was abandoned and the job is open to grab again.`,
+          zh: `工人已放弃承接的工单「${missingJobId}」，工单重新开放抢单。`,
+          href: `/requester/jobs/${missingJobId}`,
+        },
+      ];
+
+      await page.goto("/requester/notifications");
+      for (const c of cases) {
+        await expect(page.getByText(c.en, { exact: true })).toHaveCount(1);
+      }
+      await switchLang(page, "zh-CN", "/requester/notifications");
+      for (const c of cases) {
+        await expect(page.getByText(c.zh, { exact: true })).toHaveCount(1);
+      }
+      await switchLang(page, "en", "/requester/notifications");
+
+      // 逐条点开：action 302 到跳转表的地址（#variation 带锚点）。
+      for (const c of cases) {
+        await page.goto("/requester/notifications");
+        await page
+          .locator("main li")
+          .filter({ hasText: c.en })
+          .getByRole("button")
+          .click();
+        await expect(page).toHaveURL(c.href);
+      }
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [ids]);
+    }
+  });
+
   // #578：本单 Worker 重开自己抢到的 Job 详情，底部是去 Assignment 详情
   // 的入口，不是「已被抢走」；别的 Worker 仍是禁用的「已被抢走」（下面
   // worker-2 的用例继续验证）。
@@ -3008,6 +3088,93 @@ test.describe.serial("主链路", () => {
     const quiet = page.getByRole("link", { name: "Notifications", exact: true });
     await expect(quiet).toBeVisible();
     await expect(quiet.locator("span")).toHaveCount(0);
+  });
+
+  // 站内通知基建（#1778，#1534 拆 1/9；浏览器验收沉淀）：Worker 收的新
+  // 通知（variationResponded 批准 / 拒绝、disputeOpened / disputeResolved、
+  // credentialReviewed 通过 / 驳回）显示 en 与 zh-CN 文案，点开 302 到跳转
+  // 表的地址；上一用例留下的 newJobAvailable 点开直达 Job 详情（#1534 的
+  // 决定，作废 #539 的「先回本页」）。直插已读行，用例结束删掉。
+  test("worker-1 新通知：en / zh-CN 文案，点开跳到对应地址；newJobAvailable 直达 Job 详情（#1778）", async () => {
+    const page = workerPage!;
+    const rows: { kind: string; params: Record<string, string | boolean> }[] = [
+      { kind: "variationResponded", params: { jobId, assignmentId, approved: true } },
+      { kind: "variationResponded", params: { jobId, assignmentId, approved: false } },
+      { kind: "disputeOpened", params: { jobId, assignmentId } },
+      { kind: "disputeResolved", params: { jobId, assignmentId } },
+      { kind: "credentialReviewed", params: { credentialId: "cred-e2e-1778-a", verified: true } },
+      { kind: "credentialReviewed", params: { credentialId: "cred-e2e-1778-b", verified: false } },
+    ];
+    const ids = rows.map(() => crypto.randomUUID());
+    try {
+      for (const [i, row] of rows.entries()) {
+        await pool.query(
+          `insert into notifications (id, user_id, kind, params, created_at, read_at)
+           values ($1, 'worker-1', $2, $3::jsonb, now(), now())`,
+          [ids[i], row.kind, JSON.stringify(row.params)],
+        );
+      }
+      const assignmentPath = `/worker/assignments/${assignmentId}`;
+      const cases = [
+        {
+          en: `The Variation for job "${jobTitle}" was approved.`,
+          zh: `工单「${jobTitle}」的 Variation 已批准。`,
+          href: assignmentPath,
+        },
+        {
+          en: `The Variation for job "${jobTitle}" was rejected.`,
+          zh: `工单「${jobTitle}」的 Variation 已拒绝。`,
+          href: assignmentPath,
+        },
+        {
+          en: `A Dispute has been opened for job "${jobTitle}"; an Operator will decide.`,
+          zh: `工单「${jobTitle}」已开 Dispute，由运营裁决。`,
+          href: assignmentPath,
+        },
+        {
+          en: `The Dispute for job "${jobTitle}" has been resolved.`,
+          zh: `工单「${jobTitle}」的 Dispute 已裁决完毕。`,
+          href: assignmentPath,
+        },
+        {
+          en: "Your Credential has been verified.",
+          zh: "你的 Credential 已通过核验。",
+          href: "/worker/credentials",
+        },
+        {
+          en: "Your Credential was rejected. Please update it and submit it again.",
+          zh: "你的 Credential 已被驳回，请更新后重新提交。",
+          href: "/worker/credentials",
+        },
+        {
+          en: `New job "${jobTitle}" is available to grab.`,
+          zh: `新工单「${jobTitle}」可以抢单。`,
+          href: `/worker/jobs/${jobId}`,
+        },
+      ];
+
+      await page.goto("/worker/notifications");
+      for (const c of cases) {
+        await expect(page.getByText(c.en, { exact: true })).toHaveCount(1);
+      }
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      for (const c of cases) {
+        await expect(page.getByText(c.zh, { exact: true })).toHaveCount(1);
+      }
+      await switchLang(page, "en", "/worker/notifications");
+
+      for (const c of cases) {
+        await page.goto("/worker/notifications");
+        await page
+          .locator("ul li")
+          .filter({ hasText: c.en })
+          .getByRole("button")
+          .click();
+        await expect(page).toHaveURL(c.href);
+      }
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [ids]);
+    }
   });
 
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {

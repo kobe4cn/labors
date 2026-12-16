@@ -295,6 +295,13 @@ export const assignments = pgTable(
       mode: "date",
     }),
     /**
+     * 验收提醒已尝试、但一条都没送达的轮数（#1533）：≥3 视为已放弃。
+     * 旧 Assignment 视为 0（notNull + default），0 读回不放键。
+     */
+    acceptanceReminderAttempts: integer("acceptance_reminder_attempts")
+      .notNull()
+      .default(0),
+    /**
      * Check-in 定位（#165，#40 决定 2-A）：隐私数据，未提供时四列全 NULL。
      * 经纬度 4 位小数用 float8（numeric 读回是字符串，不用），精度是米
      * （入口 normalizeGeoFix 已限 0–100000，integer 不会溢出）。

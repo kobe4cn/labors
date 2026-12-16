@@ -24,6 +24,25 @@ const en = {
   "notifications.event.jobAccepted": 'Job "{title}" has been accepted.',
   "notifications.event.chatMessage":
     "New chat message on assignment {id}.",
+  // 站内通知基建（#1778，#1534 拆 1/9）：六类新事件。Variation /
+  // Dispute / Credential 按译名表保留英文；Credential 文案不带类型名、
+  // 执照号和照片，所有文案不带电话、地址、聊天正文和金额（#27 红线）。
+  "notifications.event.variationProposed":
+    'A Variation has been proposed for job "{title}". Please review it.',
+  "notifications.event.variationRespondedApproved":
+    'The Variation for job "{title}" was approved.',
+  "notifications.event.variationRespondedRejected":
+    'The Variation for job "{title}" was rejected.',
+  "notifications.event.disputeOpened":
+    'A Dispute has been opened for job "{title}"; an Operator will decide.',
+  "notifications.event.disputeResolved":
+    'The Dispute for job "{title}" has been resolved.',
+  "notifications.event.credentialReviewedVerified":
+    "Your Credential has been verified.",
+  "notifications.event.credentialReviewedRejected":
+    "Your Credential was rejected. Please update it and submit it again.",
+  "notifications.event.assignmentAbandoned":
+    'The assignment for job "{title}" was abandoned and the job is open to grab again.',
   "notifications.unread": "Unread: {count}",
   "notifications.bell.labelWithCount": "Notifications ({count} unread)",
   "notifications.empty.title": "No notifications",

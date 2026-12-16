@@ -484,9 +484,42 @@ describe("SmsNotifier（#647）", () => {
       kind: "chatMessage",
       assignmentId: "a-1",
     });
+    // #1778 的六个新 kind：只写站内通知，不发短信（触发点由后续子票接，
+    // 短信白名单仍只有 newJobAvailable 与 evidenceRejected）。
+    await h.notifier.publish("requester-1", {
+      kind: "variationProposed",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
+    await h.notifier.publish("worker-1", {
+      kind: "variationResponded",
+      jobId: "job-1",
+      assignmentId: "a-1",
+      approved: true,
+    });
+    await h.notifier.publish("requester-1", {
+      kind: "disputeOpened",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
+    await h.notifier.publish("requester-1", {
+      kind: "disputeResolved",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
+    await h.notifier.publish("worker-1", {
+      kind: "credentialReviewed",
+      credentialId: "cred-1",
+      verified: false,
+    });
+    await h.notifier.publish("requester-1", {
+      kind: "assignmentAbandoned",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
 
     expect(h.sms.sent).toEqual([]);
-    expect(h.inner.items).toHaveLength(4);
+    expect(h.inner.items).toHaveLength(10);
   });
 
   describe("短信侧失败不拖垮站内通知", () => {

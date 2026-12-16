@@ -3,9 +3,11 @@
 // evidenceSubmitted 跳 /requester/jobs/:jobId；chatMessage 两个角色都
 // 直达聊天页 /assignments/:assignmentId/chat（#1530 聊天入口 3/3：只凭
 // 事件里的 assignmentId 拼地址，不再查 jobId）；Worker 的 jobAccepted /
-// evidenceRejected 跳 /worker/assignments/:assignmentId；
-// 表里是「—」的格子和 newJobAvailable 一律 null（跳回通知页）。
-// notificationTextKey 对 5 种 kind 各返回一个文案键，穷尽 switch（default
+// evidenceRejected 跳 /worker/assignments/:assignmentId；newJobAvailable
+// 的 Worker 直达 /worker/jobs/:jobId（#1534 的决定，作废 #539 的「先回
+// 本页」）；#1778 的六类新事件按票面跳转表。表里是「—」的格子一律
+// null（跳回通知页）。
+// notificationTextKey 对每种 kind 返回文案键，穷尽 switch（default
 // 分支赋 never）保证以后加 kind 时 typecheck 报错。
 import { describe, expect, it } from "vitest";
 
@@ -91,6 +93,63 @@ describe("notificationHref：Requester 的跳转表", () => {
     const event: NotificationEvent = { kind: "newJobAvailable", jobId: "j-5" };
     expect(notificationHref("requester", event)).toBeNull();
   });
+
+  it("variationProposed → /requester/jobs/:jobId#variation（#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "variationProposed",
+      jobId: "j-30",
+      assignmentId: "a-30",
+    };
+    expect(notificationHref("requester", event)).toBe(
+      "/requester/jobs/j-30#variation",
+    );
+  });
+
+  it("disputeOpened → /requester/jobs/:jobId（#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "disputeOpened",
+      jobId: "j-31",
+      assignmentId: "a-31",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-31");
+  });
+
+  it("disputeResolved → /requester/jobs/:jobId（#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "disputeResolved",
+      jobId: "j-32",
+      assignmentId: "a-32",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-32");
+  });
+
+  it("assignmentAbandoned → /requester/jobs/:jobId（#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "assignmentAbandoned",
+      jobId: "j-33",
+      assignmentId: "a-33",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-33");
+  });
+
+  it("variationResponded：Requester → null（回复结果只发给 Worker，#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "variationResponded",
+      jobId: "j-34",
+      assignmentId: "a-34",
+      approved: false,
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
+  it("credentialReviewed：Requester → null（核验结果只发给 Worker，#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "credentialReviewed",
+      credentialId: "cred-35",
+      verified: false,
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
 });
 
 describe("notificationHref：Worker 的跳转表", () => {
@@ -155,8 +214,63 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBeNull();
   });
 
-  it("newJobAvailable：按 decided 决定跳回本页 → null", () => {
+  it("newJobAvailable：Worker 302 到 /worker/jobs/:jobId（#1534 决定直达 Job 详情，父票 AC6）", () => {
     const event: NotificationEvent = { kind: "newJobAvailable", jobId: "j-5" };
+    expect(notificationHref("worker", event)).toBe("/worker/jobs/j-5");
+  });
+
+  it("variationResponded → /worker/assignments/:assignmentId（#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "variationResponded",
+      jobId: "j-20",
+      assignmentId: "a-20",
+      approved: true,
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-20");
+  });
+
+  it("disputeOpened → /worker/assignments/:assignmentId（#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "disputeOpened",
+      jobId: "j-21",
+      assignmentId: "a-21",
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-21");
+  });
+
+  it("disputeResolved → /worker/assignments/:assignmentId（#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "disputeResolved",
+      jobId: "j-22",
+      assignmentId: "a-22",
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-22");
+  });
+
+  it("credentialReviewed → /worker/credentials，credentialId 不进地址（#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "credentialReviewed",
+      credentialId: "cred-23",
+      verified: true,
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/credentials");
+  });
+
+  it("variationProposed：Worker → null（提议只发给 Requester，#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "variationProposed",
+      jobId: "j-24",
+      assignmentId: "a-24",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
+  it("assignmentAbandoned：Worker → null（放弃只发给 Requester，#1778）", () => {
+    const event: NotificationEvent = {
+      kind: "assignmentAbandoned",
+      jobId: "j-25",
+      assignmentId: "a-25",
+    };
     expect(notificationHref("worker", event)).toBeNull();
   });
 });
@@ -243,5 +357,87 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "chatMessage", assignmentId: "a" }),
     ).toBe("notifications.event.chatMessage");
+  });
+
+  it("variationProposed（#1778）", () => {
+    expect(
+      notificationTextKey({
+        kind: "variationProposed",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.variationProposed");
+  });
+
+  it("variationResponded：approved true → 已批准键（#1778）", () => {
+    expect(
+      notificationTextKey({
+        kind: "variationResponded",
+        jobId: "j",
+        assignmentId: "a",
+        approved: true,
+      }),
+    ).toBe("notifications.event.variationRespondedApproved");
+  });
+
+  it("variationResponded：approved false → 已拒绝键（#1778）", () => {
+    expect(
+      notificationTextKey({
+        kind: "variationResponded",
+        jobId: "j",
+        assignmentId: "a",
+        approved: false,
+      }),
+    ).toBe("notifications.event.variationRespondedRejected");
+  });
+
+  it("disputeOpened（#1778）", () => {
+    expect(
+      notificationTextKey({
+        kind: "disputeOpened",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.disputeOpened");
+  });
+
+  it("disputeResolved（#1778）", () => {
+    expect(
+      notificationTextKey({
+        kind: "disputeResolved",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.disputeResolved");
+  });
+
+  it("credentialReviewed：verified true → 已通过键（#1778）", () => {
+    expect(
+      notificationTextKey({
+        kind: "credentialReviewed",
+        credentialId: "cred",
+        verified: true,
+      }),
+    ).toBe("notifications.event.credentialReviewedVerified");
+  });
+
+  it("credentialReviewed：verified false → 被驳回键（#1778）", () => {
+    expect(
+      notificationTextKey({
+        kind: "credentialReviewed",
+        credentialId: "cred",
+        verified: false,
+      }),
+    ).toBe("notifications.event.credentialReviewedRejected");
+  });
+
+  it("assignmentAbandoned（#1778）", () => {
+    expect(
+      notificationTextKey({
+        kind: "assignmentAbandoned",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.assignmentAbandoned");
   });
 });

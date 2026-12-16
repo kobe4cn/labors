@@ -484,6 +484,13 @@
       "when": 1797453395592,
       "tag": "0068_job_expiry_reminder_attempts",
       "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1797458438007,
+      "tag": "0069_assignment_acceptance_reminder_attempts",
+      "breakpoints": true
     }
   ]
 }
