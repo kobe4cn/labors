@@ -77,8 +77,9 @@ const WORKER2_PHONE = "+64210000003";
 // 暂停抢单，两个共享会话都抢不了新单；照 role-home.spec 的写法用 repo
 // 现建成 Worker（login 辅助的表单不带 role 字段，全新号码会停在登录页
 // 的选角色一步）。号段按 logout.spec 的约定从 +64210000099 往下排，
-// …000098 已被 #632 的现建 grabber 占用。
-const WORKER3_PHONE = "+64210000097";
+// …000090–…000099 已被本文件与 role-home.spec 的现建账号占满（如
+// …000097 是越权访问用例现建的 outsider Requester），从 …000089 接着排。
+const WORKER3_PHONE = "+64210000089";
 // seed 只建 requester-1（app/db/seed.ts）：现建第二个 Requester，用来断言
 // 「别人的单」对 requester-1 是 404。号码取 E.164 且不在 seed 里。
 const OTHER_REQUESTER_PHONE = "+64210000099";
