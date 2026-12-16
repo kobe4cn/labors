@@ -21,6 +21,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
+import { checkInOpensAt } from "../core/check-in-rejected";
 import { preconditionOf } from "../core/marketplace/shared";
 import { MAX_DISPUTE_PHOTOS } from "../core/dispute";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
@@ -53,7 +54,9 @@ import {
   slashBackslash,
 } from "../test/malicious-inputs";
 import {
+  atCheckInOpen,
   catchThrown,
+  openCheckInClock,
   resetWorkerRouteState,
   seedOpenJob,
   seedWorkerRouteUsers,
@@ -207,9 +210,11 @@ async function seedAcceptedAssignment(
     options.delivery ? { delivery: DELIVERY_JOB_SEED } : {},
   );
   const grabbed = await marketplace.grab("worker-1", job.id);
-  await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-  });
+  await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    }),
+  );
   await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
     photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
     note: { text: "All done.", lang: "en" },
@@ -235,9 +240,11 @@ async function seedDisputedAssignment(
     options.delivery ? { delivery: DELIVERY_JOB_SEED } : {},
   );
   const grabbed = await marketplace.grab("worker-1", open.id);
-  await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-  });
+  await atCheckInOpen(workerRouteState.clock!, open, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    }),
+  );
   await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
     photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
     note: { text: "All done.", lang: "en" },
@@ -258,9 +265,11 @@ async function seedDisputedAssignment(
 async function seedDisputedBySecondRejection(marketplace: Marketplace) {
   const open = await seedOpenJob(workerRouteState.repo!);
   const grabbed = await marketplace.grab("worker-1", open.id);
-  await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-  });
+  await atCheckInOpen(workerRouteState.clock!, open, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    }),
+  );
   await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
     photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
     note: { text: "All done.", lang: "en" },
@@ -526,9 +535,11 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+      }),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await loader(
@@ -542,10 +553,10 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
       "upcoming",
       "upcoming",
     ]);
-    // FakeClock 固定在 2027-01-10T08:00Z：grab / checkIn 同一时刻，
-    // 奥克兰本地（NZDT +13）是同一天 21:00。
+    // FakeClock 固定在 2027-01-10T08:00Z（NZ 本地 21:00）；签到拨到开放
+    // 时刻 2027-01-11T19:00Z（NZ 本地 12 Jan 8:00 am，NZDT +13）。
     expect(result.timeline[0].time).toBe("10 Jan 2027, 9:00 pm");
-    expect(result.timeline[1].time).toBe("10 Jan 2027, 9:00 pm");
+    expect(result.timeline[1].time).toBe("12 Jan 2027, 8:00 am");
     expect(result.timeline[2].time).toBeUndefined();
   });
 
@@ -554,9 +565,11 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     // checkIn 命令现在只写新列（#408）：只有旧列是历史单（#406 之前
     // 签到的），这里直接写旧列、清掉新列来模拟。
     await workerRouteState.repo!.transitionAssignment(
@@ -586,15 +599,17 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
     // checkIn 命令现在直接写新列（#408）：一次交 2 张。
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
-      location: {
-        lat: -36.848,
-        lng: 174.7633,
-        accuracyM: 20,
-        capturedAt: new Date("2027-01-10T07:00:00Z"),
-      },
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+        location: {
+          lat: -36.848,
+          lng: 174.7633,
+          accuracyM: 20,
+          capturedAt: new Date("2027-01-10T07:00:00Z"),
+        },
+      }),
+    );
     expect(checkedIn.beforePhotoRefs).toHaveLength(2);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
@@ -633,13 +648,14 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
       new Date("2027-01-10T08:05:00.000Z"),
       new Date("2027-01-10T08:08:00.000Z"),
     ];
-    workerRouteState.clock!.set(new Date("2027-01-10T08:10:00.000Z"));
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [
-        { data: new Uint8Array([1]), capturedAt: checkInTimes[0] },
-        { data: new Uint8Array([2]), capturedAt: checkInTimes[1] },
-      ],
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [
+          { data: new Uint8Array([1]), capturedAt: checkInTimes[0] },
+          { data: new Uint8Array([2]), capturedAt: checkInTimes[1] },
+        ],
+      }),
+    );
     const evidenceTimes = [
       new Date("2027-01-10T08:20:00.000Z"),
       new Date("2027-01-10T08:25:00.000Z"),
@@ -700,9 +716,11 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     const submitted = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,
@@ -775,9 +793,11 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     const submitted = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,
@@ -1015,9 +1035,11 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", job.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     await marketplace.proposeVariation("worker-1", grabbed.id, {
       amount: 5000,
       note: { text: "Tap replacement", lang: "en" },
@@ -1265,9 +1287,11 @@ describe("/worker/assignments/:assignmentId loader：在地图中打开（#1522�
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", job.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     await marketplace.proposeVariation("worker-1", grabbed.id, {
       amount: 5000,
       note: { text: "Tap replacement", lang: "en" },
@@ -1629,9 +1653,11 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
       { delivery: DELIVERY_JOB_SEED },
     );
     const grabbed = await marketplace.grab("worker-1", job.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
       photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
       note: { text: "Delivered.", lang: "en" },
@@ -1704,9 +1730,11 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
       { delivery: DELIVERY_JOB_SEED },
     );
     const grabbed = await marketplace.grab("worker-1", job.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     await marketplace.proposeVariation("worker-1", grabbed.id, {
       amount: 5000,
       note: { text: "Larger truck needed", lang: "en" },
@@ -1987,23 +2015,28 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
       { delivery: DELIVERY_JOB_SEED },
     );
     const deliveryGrabbed = await marketplace.grab("worker-1", deliveryJob.id);
-    await marketplace.checkIn("worker-1", deliveryGrabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, deliveryJob, () =>
+      marketplace.checkIn("worker-1", deliveryGrabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     const delivery = (await loader(
       assignmentLoaderArgs(deliveryGrabbed.id, { Cookie: cookie }),
     )) as { pickedUpAt: string | null };
+    // 取货时间取 checkedInAt：签到拨到了开放时刻（Time Window 开始前 1 小时）。
     expect(delivery.pickedUpAt).toBe(
-      formatDateTime(new Date("2027-01-10T08:00:00Z"), "en"),
+      formatDateTime(checkInOpensAt(deliveryJob.timeWindow), "en"),
     );
 
     const plainJob = await seedOpenJob(workerRouteState.repo!, undefined, {
       slot: 1,
     });
     const plainGrabbed = await marketplace.grab("worker-1", plainJob.id);
-    await marketplace.checkIn("worker-1", plainGrabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, plainJob, () =>
+      marketplace.checkIn("worker-1", plainGrabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     const plain = (await loader(
       assignmentLoaderArgs(plainGrabbed.id, { Cookie: cookie }),
     )) as { pickedUpAt: string | null };
@@ -2034,9 +2067,11 @@ describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", ()
       category: snapshotOfPreset("general-repair"),
     });
     const grabbed = await marketplace.grab("worker-1", job.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     const assignment = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,
@@ -2116,9 +2151,11 @@ describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", ()
 async function seedRejectedAssignment(marketplace: Marketplace) {
   const open = await seedOpenJob(workerRouteState.repo!);
   const grabbed = await marketplace.grab("worker-1", open.id);
-  await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-  });
+  await atCheckInOpen(workerRouteState.clock!, open, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    }),
+  );
   await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
     photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
     note: { text: "All done.", lang: "en" },
@@ -2218,9 +2255,11 @@ describe("/worker/assignments/:assignmentId loader：最近一次打回（#1173�
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", job.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     const assignment = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,
@@ -2455,13 +2494,18 @@ function appendCapturedAtEachPhoto(fd: FormData, count: number): void {
 /** worker-1 的 checkedIn 单（#399 提出 Variation 的前提）：grab 后走真实
  * checkIn，与「说明为空」用例的种子同构。 */
 async function seedCheckedInAssignment(marketplace: Marketplace) {
-  const { assignment } = await seedGrabbedAssignment();
+  const { job, assignment } = await seedGrabbedAssignment();
   // seedGrabbedAssignment 的 grabbedAt 是 09:00Z、时钟停在 08:00Z（核对
-  // 窗口为空）：签到前拨过 grab，照片拍摄时间才在窗口内（#666）。
+  // 窗口为空）：签到拨到开放时刻（#1617），签完拨回再拨过 grab——后续
+  // 的完工凭证 / Variation / 放弃档位继续在 09:05Z 上推进（改动前的
+  // 种子后状态），照片核对窗口从 grabbedAt − 10min 起才有交集。
+  const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", assignment.id, {
+      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+    }),
+  );
   workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
-  return marketplace.checkIn("worker-1", assignment.id, {
-    beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-  });
+  return checkedIn;
 }
 
 /** intent=proposeVariation 的表单（金额 + 说明，#399）。 */
@@ -2521,9 +2565,11 @@ async function seedSecuredCheckedInAssignment(
       },
     });
   }
-  return marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-  });
+  return atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    }),
+  );
 }
 
 /** 该单当前落库的 variations（断言「失败不写入」用）。 */
@@ -2582,10 +2628,10 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("grabbed 上传照片：302 回详情，Assignment 推进到 checkedIn", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
     // 照片拍摄时间核对（#666）：grabbedAt 09:00Z、时钟 08:00Z 窗口为空，
-    // 先拨过 grab（下同）。
-    workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+    // 签到拨到开放时刻，checkInForm 的拍摄时间（取当前时钟）才在窗口内。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = await action(
@@ -2604,10 +2650,10 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("grabbed 一次交 2 张：302 回详情，beforePhotoRefs 长度 2、旧列不设（#408）", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
     // 照片拍摄时间核对（#666）：grabbedAt 09:00Z、时钟 08:00Z 窗口为空，
-    // 先拨过 grab（下同）。
-    workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+    // 签到拨到开放时刻，checkInForm 的拍摄时间（取当前时钟）才在窗口内。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const fd = checkInForm();
@@ -2632,10 +2678,10 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("带合法定位签到：定位随签到落库（getCurrentPosition 成功的路径）", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
     // 照片拍摄时间核对（#666）：grabbedAt 09:00Z、时钟 08:00Z 窗口为空，
-    // 先拨过 grab（下同）。
-    workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+    // 签到拨到开放时刻，checkInForm 的拍摄时间（取当前时钟）才在窗口内。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const fd = checkInForm();
@@ -2654,7 +2700,9 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("定位非法（lat 越界）：400，响应不含提交的 lat 值，也不进日志", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
+    // 不到 Core（表单层就 400），也把钟拨稳（#1617）。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     const spies = [
       vi.spyOn(console, "log"),
@@ -2689,7 +2737,9 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("Core 拒绝照片证据（tooFewPhotos）：400 照片字段错误，不回显 message、不进日志、不推进（#404）", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
+    // mock 拦在 Core 之前，也把钟拨稳（#1617）。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     const restore = await rejectMarketplaceCommand("checkIn", "tooFewPhotos");
     const spies = [
@@ -2726,10 +2776,10 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("签到表单不带 photoCapturedAt：真实 Core 判 capturedAtMissing，400 照片字段错误、不进日志、不推进（#666）", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
-    // grabbedAt 09:00Z、时钟 08:00Z 窗口为空：先拨过 grab，让被拒原因
-    // 是缺拍摄时间而不是越界（#666）。
-    workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+    const { job, assignment } = await seedGrabbedAssignment();
+    // grabbedAt 09:00Z、时钟 08:00Z 窗口为空：签到拨到开放时刻，让被拒
+    // 原因是缺拍摄时间而不是越界（#666）。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     // FormData.delete 删掉该名字的全部字段（一张照片一个隐藏字段，#555）：
     // 关掉页面 JS 的原生提交就是这种情况，整组不带 capturedAt。
@@ -2765,7 +2815,9 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("Core 拒绝签到（capturedOutOfWindow）：400 照片字段错误、不回显 message、不进日志、不推进（#409）", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
+    // mock 拦在 Core 之前，也把钟拨稳（#1617）。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     // #555 后表单已把 photoCapturedAt 传给 Core，越界在真实 Core 就能走
     // 到；mock 形式保留下来锁定「错误码 → 照片字段错误」的直传映射，不
@@ -2806,10 +2858,10 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("已签到后重复签到：409（conflict），不匹配、不冒 500", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
     // 照片拍摄时间核对（#666）：grabbedAt 09:00Z、时钟 08:00Z 窗口为空，
-    // 第一次签到要先成功，拨过 grab。
-    workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+    // 第一次签到要先成功，拨到开放时刻。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     await action(
       assignmentActionArgs(assignment.id, checkInForm(), { Cookie: cookie }),
@@ -2829,7 +2881,9 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("跨站 POST（外站 Origin）：抛出 403，状态不推进（#226）", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
+    // 不到 Core（同源检查就 403），也把钟拨稳（#1617）。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
@@ -2854,9 +2908,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+      }),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = await action(
@@ -2873,9 +2929,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+      }),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     // 不 mock：走真实 Core 的张数检查（seedOpenJob 不传类目 = 旧 Job，默认 2 张）
@@ -2897,9 +2955,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+      }),
+    );
     await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
       photos: [withCapture(new Uint8Array([9, 9])), withCapture(new Uint8Array([9, 9, 9]))],
       note: { text: "First attempt", lang: "en" },
@@ -3186,9 +3246,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+      }),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await action(
@@ -3210,9 +3272,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+      }),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await action(
@@ -3237,9 +3301,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+      }),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = await action(
@@ -3260,9 +3326,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+      }),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     // #555 的解析约定：隐藏字段与文件个数不一致时整组都不带 capturedAt，
     // Core 按 capturedAtMissing 拒（#666）。
@@ -3300,9 +3368,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
       await seedWorkerRouteUsers(workerRouteState.repo!);
       const open = await seedOpenJob(workerRouteState.repo!);
       const grabbed = await marketplace.grab("worker-1", open.id);
-      await marketplace.checkIn("worker-1", grabbed.id, {
-        beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
-      });
+      await atCheckInOpen(workerRouteState.clock!, open, () =>
+        marketplace.checkIn("worker-1", grabbed.id, {
+          beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+        }),
+      );
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
       const restore = await rejectMarketplaceCommand(
         "submitCompletionEvidence",
@@ -3346,7 +3416,9 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
   it("别的 Worker 的 Assignment：与不存在的 id 同样 404", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
+    const { job, assignment } = await seedGrabbedAssignment();
+    // 不到 Core（本人检查就 404），也把钟拨稳（#1617）。
+    openCheckInClock(job);
     const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
     const caught = await catchThrown(() =>
@@ -6347,9 +6419,11 @@ describe("/worker/assignments/:assignmentId action：发起 Dispute（#1213）",
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await action(
@@ -6453,9 +6527,11 @@ describe("/worker/assignments/:assignmentId loader：canRaiseDispute（#1213）"
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
+    await atCheckInOpen(workerRouteState.clock!, open, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+      }),
+    );
     const submitted = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,

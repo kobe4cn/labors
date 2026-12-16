@@ -632,3 +632,114 @@ Worker 收款银行账号的银行 / 支行号范围表内置在
   ```sh
   grep -rl "isRegisteredNzBankBranch" app --include="*.test.*"
   ```
+
+## Worker 银行账号加密：回填与密钥轮换（#1329）
+
+Worker 收款银行账号的完整账号存在 `worker_bank_accounts` 的密文列
+`account_number_ciphertext`（AES-256-GCM，密文自带密钥版本号，见 ADR 0015）。
+旧明文行要加密回填、密钥轮换后要用当前密钥重新加密，都跑手动 CLI：
+
+```sh
+npm run db:reencrypt-bank-accounts
+```
+
+- **在哪个环境、怎么执行**：同「定位保存期限清理」一节——在带开发依赖的
+  仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库。对生产库
+  执行**必须**带 `NODE_ENV=production`，并在命令行显式导出生产的
+  `BANK_ACCOUNT_ENCRYPTION_KEYS`：不是生产模式时，密钥没配会静默退回仓库
+  里公开的开发回退密钥，脚本照样「回填成功」、退出码 0，生产 Web 之后读
+  这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读仓库检出里的 `.env`，不要
+  依赖它，执行前先确认指向的是哪个库、用的是哪组密钥。Web 进程和调度进程
+  都不跑它。
+- **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
+  固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
+- **输出**：只有计数（`已回填 n 行，已轮换 m 行，失败 k 行`）和失败行的
+  userId 加固定文案，不打账号、密文、密钥。有失败行时退出码 1。
+- **可以重复执行**：已经是当前版本的行会跳过，重复执行三个计数都是 0。
+
+### 首次上线（明文行回填）
+
+按顺序：
+
+1. 配好 `BANK_ACCOUNT_ENCRYPTION_KEYS`（格式见 `.env.example`；第一项是
+   当前加密用的密钥）。
+2. 部署包含迁移 `0061`（给 `worker_bank_accounts` 加密文列和掩码列）的
+   版本。
+3. 带 `NODE_ENV=production` 和生产的 `BANK_ACCOUNT_ENCRYPTION_KEYS`（同上面
+   「在哪个环境、怎么执行」）跑 `npm run db:reencrypt-bank-accounts`，
+   把密文为空的旧行用明文列加密，同时写入掩码。
+4. 核对剩余行数为 0：
+
+   ```sql
+   SELECT count(*) FROM worker_bank_accounts
+   WHERE account_number_ciphertext IS NULL
+      OR account_number_ciphertext NOT LIKE 'v1:%';
+   ```
+
+   （`v1` 换成当前密钥版本。）
+
+### 密钥轮换
+
+按顺序：
+
+1. 生成新密钥，放 `BANK_ACCOUNT_ENCRYPTION_KEYS` 的**第一项**，旧密钥
+   留在后面（第一项是当前加密用的密钥，其余项只用于解密）。
+2. 部署新配置（Web 与调度进程都用这份密钥列表）。
+3. 带 `NODE_ENV=production` 和新的密钥列表跑
+   `npm run db:reencrypt-bank-accounts`：密文版本不是当前版本的行先
+   解密密文、再用当前密钥重新加密（以密文为准，不用明文列）。
+4. 确认剩余旧版本行数为 0：
+
+   ```sql
+   SELECT count(*) FROM worker_bank_accounts
+   WHERE account_number_ciphertext IS NULL
+      OR account_number_ciphertext NOT LIKE 'v2:%';
+   ```
+
+   （`v2` 换成新密钥版本。）
+5. 从 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步为 0 之后再
+   删，否则旧密文解不开）。
+
+### 失败的行
+
+以下情况的行计入失败、不中断整批，只打 userId 和固定文案：
+
+- 明文不是规范化账号（`parseNzBankAccount` 不通过，例如用 SQL 直接写进的
+  非规范值；2 位后缀的旧写法也要先规范化成 `BB-bbbb-AAAAAAA-SSS`）。
+- 密文格式不对、密文用的密钥版本没有配置、解密失败。
+
+失败的行要先**人工修正**（把 `account_number` 改成规范化账号；密文坏掉
+的行如果明文列还是对的，可以把密文列清空让下次回填），再重跑 CLI。这些
+行没修正之前**不能删明文列**（#1379 的删列迁移），否则账号就丢了。
+
+回填、轮换之后顺带核对掩码列：掩码列由脚本用 `maskNzBankAccount` 写入
+（格式以该函数的实现为准，当前是 `12-••••-•••••67-00`，共 18 个字符），
+PG 读取会原样信任非空的掩码列，写错的值会直接显示在 Worker 的
+「我的设置」页上。格式异常的行用这条查：
+
+```sql
+SELECT user_id, account_number_masked FROM worker_bank_accounts
+WHERE account_number_masked IS NULL
+   OR account_number_masked !~ '^[0-9]{2}-•{4}-•{5}[0-9]{2}-[0-9]{2}$';
+```
+
+### 开发库注意
+
+开发 / 测试没有配 `BANK_ACCOUNT_ENCRYPTION_KEYS` 时用的是公开的 DEV 回退
+密钥（版本 1）。在 `.env` 里换成自己的密钥后，之前用回退密钥加密过的行
+解不开，`listWorkerBankAccountsForPayout` 会**整批**抛
+「银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker」。处理
+办法和轮换一样：把回退密钥留在密钥列表后面，再跑一次
+`npm run db:reencrypt-bank-accounts`，跑完确认旧版本行数为 0 后删掉它。
+
+回退密钥占用版本 1，同一个版本号在列表里只能出现一次（重复会报「版本 1
+重复」），所以自己的密钥要用版本 2 或更大。回退密钥那一项可以这样打印出来
+（值见 `app/worker/bank-account-encryption-keys.ts` 的
+`DEV_BANK_ACCOUNT_ENCRYPTION_KEYS`）：
+
+```sh
+node -e "console.log('1:'+require('crypto').createHash('sha256').update('labors-dev-bank-account-encryption-key').digest('base64'))"
+```
+
+`.env` 里写成 `BANK_ACCOUNT_ENCRYPTION_KEYS=2:<自己的密钥>,1:<上面打印的值>`。
