@@ -525,6 +525,54 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // #1734：首页介绍页、/privacy、/terms 底部的公开页脚（contentinfo，在
+  // main 之外）各有隐私政策与服务条款两个链接，文字随语言变化。排在 Requester
+  // 登录之前（首页要未登录才是介绍页）；断言完切回英文。
+  test("公开页脚：首页与法务页底部有隐私政策、服务条款链接，随语言切换（#1734）", async () => {
+    const page = requesterPage!;
+    await page.goto("/");
+    const footer = page.getByRole("contentinfo");
+    await expect(footer).toHaveCount(1);
+    await expect(
+      footer.getByRole("link", { name: "Privacy Policy" }),
+    ).toHaveAttribute("href", "/privacy");
+    await expect(
+      footer.getByRole("link", { name: "Terms of Service" }),
+    ).toHaveAttribute("href", "/terms");
+
+    await footer.getByRole("link", { name: "Privacy Policy" }).click();
+    await expect(page).toHaveURL(/\/privacy$/);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "Privacy Policy",
+    );
+    await expect(footer).toHaveCount(1);
+    await expect(
+      footer.getByRole("link", { name: "Privacy Policy" }),
+    ).toHaveAttribute("href", "/privacy");
+    await expect(
+      footer.getByRole("link", { name: "Terms of Service" }),
+    ).toHaveAttribute("href", "/terms");
+
+    await page.getByLabel("Language").selectOption("zh-CN");
+    await page.getByRole("button", { name: "Switch" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "隐私政策",
+    );
+    await expect(footer.getByRole("link")).toHaveText(["隐私政策", "服务条款"]);
+
+    await footer.getByRole("link", { name: "服务条款" }).click();
+    await expect(page).toHaveURL(/\/terms$/);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "服务条款",
+    );
+    await expect(footer.getByRole("link")).toHaveText(["隐私政策", "服务条款"]);
+
+    await switchLang(page, "en", "/");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "Welcome to Labors",
+    );
+  });
+
   // 账号页（#1030）：未登录没有入口、直接访问跳登录页。排在 Requester
   // 登录之前——此刻 requesterPage 还没有会话 cookie。
   test("账号页：未登录没有 Account 入口，直接访问跳登录页（#1030）", async () => {
