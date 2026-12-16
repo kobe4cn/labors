@@ -1,0 +1,2 @@
+ALTER TABLE "jobs" ADD COLUMN "submission_token" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "jobs_submission_token_unique" ON "jobs" USING btree ("submission_token") WHERE submission_token IS NOT NULL;
