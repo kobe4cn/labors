@@ -288,7 +288,7 @@ npm run scheduler:health
 - **判定**：`system_state.last_advanced_at` 距今不超过阈值就健康，正好
   等于阈值算健康；落后、超前两个方向都比。
   - 落后超过阈值：调度进程没在推进（停了，或每轮都失败，见下面
-    「告警建议」）。
+    「告警配置」）。
   - 时钟超前超过阈值也算不健康（#895）：`last_advanced_at` 比当前时间
     还晚，通常是调度机器的时钟走快后被校回。之后每轮推进都抛
     `clock moved backwards`（调度进程日志里是
@@ -308,11 +308,20 @@ npm run scheduler:health
   **留空串算非法**（只有不设才用默认值）：写成 `ADVANCE_STALE_AFTER_MS=`
   （compose 的 `environment:` 里留空值就会出现）时健康检查一直报不健康，
   CLI 每次退出码 1、`/healthz` 每次 500；要用默认值就把这一项整行删掉。
-- **告警建议**：
-  - 单次退出码 1 先不动作：一轮推进慢、数据库抖动都会造成瞬时超阈，
-    连续 2–3 次退出码 1 再告警或重启，避免抖动告警风暴。
-  - 新库（或清库后）从未推进时退出码恒为 1：调度进程第一轮跑完前这是
-    正常的，接入告警时把「部署后前几分钟」考虑进去。
+- **告警配置**（#1741，实配置在 `infra/monitoring.tf` 与
+  `infra/monitoring-scheduler.tf`，邮件订阅见「运维告警（ops-alert）」）：
+  - EventBridge 每 5 分钟用一次性任务定义跑一次本命令；不健康打
+    `[ops-alert] scheduler-unhealthy`，命令自己出错打
+    `[ops-alert] scheduler-health-error`，含义与第一步处理见
+    「运维告警（ops-alert）」下的对应小节。
+  - 阈值取默认推进间隔 60 秒的 10 倍（600 秒）：一轮推进慢、数据库抖动
+    都会造成瞬时超阈，10 倍留足了余量，连续 2 次检查都不健康才告警——
+    所以调度停掉最迟约 20 分钟报警（10 分钟阈值 + 2×5 分钟窗口）。
+  - 另有一条「无输出」告警：15 分钟窗口里健康检查一行都没打出来（定时
+    规则被禁用、RunTask 起不来）就报，`treat_missing_data = breaching`。
+  - 新库（或清库后）从未推进时退出码恒为 1、告警照打：调度进程第一轮
+    跑完前这是正常的，上线后会先报一次 scheduler-unhealthy；部署期间
+    scheduler 停掉也可能报一次。
   - 调度进程每轮全失败时 `last_advanced_at` 不更新（只在整轮成功后写），
     这条检查能发现「进程活着但每轮都报错」的状态，别只盯进程存活。
   - 退出码 1 且显示「距上次推进 0 秒」是时钟超前超过阈值：到调度进程
@@ -376,7 +385,9 @@ npm run operator:create -- +6421xxxxxxx "姓名" finance
 `infra/monitoring.tf` 给每个 key 在 web 与 scheduler 两个日志组各挂一条
 metric filter（oneoff 任务也写 scheduler 组），聚合计数；5 分钟一轮，
 一轮里出现次数到阈值就经 SNS 发邮件，恢复（OK）时也发一封。阈值默认
-1，公网请求就能触发的 `stripe-webhook-signature-invalid` 是 10。key
+1，公网请求就能触发的 `stripe-webhook-signature-invalid` 是 10；例外是
+`scheduler-unhealthy`，阈值也是 1 但要连续 2 轮才告警（见下面的小节与
+「调度进程健康检查（#790）」）。key
 清单在 `monitoring.tf` 的 `locals.ops_alert_keys`，约定测试
 （`app/infra-conventions.test.ts`）守住它与代码里的 `opsAlert("<key>")`、
 本节的小节一一对应，新加告警 key 时三处要同步。
@@ -477,6 +488,32 @@ jobId。第一步处理：到 Stripe 后台核对这笔意图实际收的金额�
 待付款超时对账推进时抛错——查网关或落库（scheduler 组），本轮这张单
 跳过，下一轮重试。第一步处理：按 `error=` 看原因，Stripe 侧到后台查
 请求日志、数据库侧查连接与迁移；每轮都出现说明卡死了，要人工介入。
+
+### 告警 `[ops-alert] scheduler-unhealthy`
+
+定时健康检查（EventBridge 每 5 分钟用一次性任务跑一次
+`scheduler-health-cli`，#1741）判定调度进程没在推进：
+`system_state.last_advanced_at` 距今超过 600 秒（默认阈值，默认推进
+间隔 60 秒的 10 倍），或时钟超前超过阈值。连续 2 次（两个 5 分钟窗口）
+不健康才告警，所以调度停掉最迟约 20 分钟报警；`lagSeconds=` 是落后的
+秒数，`never` 表示从未推进。第一步处理：先看 scheduler 服务是否在跑
+（ECS 控制台该服务的任务数与最近事件），再到库里看
+`system_state.last_advanced_at`——停在旧时间点是调度停了或每轮都失败
+（调度进程日志找 `[advance] 定时推进失败`），停在未来时间点是时钟超前
+（找 `clock moved backwards`，等真实时间追上才恢复）。注意两点：新库
+第一轮推进之前恒为不健康，上线后会先报一次；部署期间 scheduler 停掉
+也可能报一次，重启后下一轮恢复。
+
+### 告警 `[ops-alert] scheduler-health-error`
+
+健康检查命令自己抛错、连结果都打不出来——多半是连不上库：oneoff 任务
+跑起来了，查 `system_state` 失败。`reason=` 只是错误类名（不含细节），
+细节在同一日志流的前一行 `调度健康检查失败：…`（oneoff 任务的日志流，
+scheduler 组）。第一步处理：先看数据库连通性——RDS 实例状态、安全组、
+`DATABASE_URL` secret 是否被改；连得上还报，确认迁移是否跑到最新
+（`system_state` 表不存在也会这样报）。若与「无输出」告警（15 分钟里
+健康检查一行都没有）一起出现，优先按那边的第一步处理查 EventBridge
+规则与 RunTask。
 
 ## Stripe 收款配置（#1180）
 
