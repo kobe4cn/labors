@@ -407,9 +407,10 @@ describe("/operator/payouts/:payoutId 明细页：财务", () => {
     if (payout === undefined) {
       throw new Error("runPayout 没有建出批次");
     }
-    // 仓库里的 Worker 账号与批次行快照（顺序不做保证，排序后比）。
+    // 仓库里的 Worker 账号（完整账号走解密入口，#1463）与批次行快照
+    // （顺序不做保证，排序后比）。
     const storedAccounts = async () =>
-      (await state.repo!.listWorkerBankAccounts())
+      (await state.repo!.listWorkerBankAccountsForPayout())
         .map((account) => [account.userId, account.accountNumber] as const)
         .sort();
     const batchAccounts = async () => {

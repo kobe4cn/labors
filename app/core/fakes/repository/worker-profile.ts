@@ -15,6 +15,7 @@ import {
   decryptBankAccountNumber,
   encryptBankAccountNumber,
 } from "../../../worker/bank-account-crypto.server";
+import { maskNzBankAccount } from "../../../worker/bank-account";
 import { InMemoryOrganizationStore } from "./organization";
 
 /** Worker 资料的两个数组存取都复制（#378），调用方改副本不动存储。 */
@@ -27,23 +28,30 @@ function copyWorkerProfile(profile: WorkerProfile): WorkerProfile {
 }
 
 /**
- * 存储里的银行账户行（#1461）：比 WorkerBankAccount 多一份密文，对应
- * worker_bank_accounts 的 account_number_ciphertext 列。只留在 Map 里，
- * get / list 按字段构造返回值，不把它带给调用方。
+ * 存储里的银行账户行（#1461）：存完整账号（明文 + 密文）和掩码，对应
+ * worker_bank_accounts 的同名列。只留在 Map 里，get / list 按字段构造
+ * 掩码返回值，不把它带给调用方。
  */
-interface StoredWorkerBankAccount extends WorkerBankAccount {
+interface StoredWorkerBankAccount {
+  userId: string;
+  accountName: string;
+  /** 规范化后的完整账号（明文列，删列在 #1379）；完整账号不离开本文件。 */
+  accountNumber: string;
   accountNumberCiphertext: string;
+  accountNumberMasked: string;
+  updatedAt: Date;
 }
 
 /**
  * Worker 银行账户存取都复制（#1305），调用方改 Date 或字段不动存储。
- * 按字段显式构造、不用展开：传入的值可能多带密文，不能带出去。
+ * 按字段显式构造、不用展开：返回值只有掩码类型（#1463）的四个字段，
+ * 完整账号与密文留在存储里。
  */
 function copyWorkerBankAccount(account: WorkerBankAccount): WorkerBankAccount {
   return {
     userId: account.userId,
     accountName: account.accountName,
-    accountNumber: account.accountNumber,
+    accountNumberMasked: account.accountNumberMasked,
     updatedAt: new Date(account.updatedAt),
   };
 }
@@ -143,12 +151,16 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
       account.userId,
       account.accountNumber,
     );
+    // 先加密再算掩码（与 PG 一致）：加密模块把非规范账号挡掉，掩码函数只
+    // 收得到规范值。
+    const accountNumberMasked = maskNzBankAccount(account.accountNumber);
     // 按 userId 覆盖（与 PG 的 upsert 同语义）；检查与写入之间没有 await。
     const saved: StoredWorkerBankAccount = {
       userId: account.userId,
       accountName: account.accountName,
       accountNumber: account.accountNumber,
       accountNumberCiphertext,
+      accountNumberMasked,
       updatedAt: new Date(at),
     };
     this.workerBankAccounts.set(account.userId, saved);
@@ -163,17 +175,16 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
   async listWorkerBankAccountsForPayout(): Promise<WorkerBankAccountForPayout[]> {
     // 与 PG 一致：完整账号从密文解出来，不直接用存着的明文——解密失败的
     // 错误原样抛出（固定文案，不带账号），换密钥报错的路径在内存版上也能测。
-    return [...this.workerBankAccounts.values()].map((stored) =>
-      copyWorkerBankAccount({
-        userId: stored.userId,
-        accountName: stored.accountName,
-        accountNumber: decryptBankAccountNumber(
-          stored.userId,
-          stored.accountNumberCiphertext,
-        ),
-        updatedAt: stored.updatedAt,
-      }),
-    );
+    // 单独按字段构造（#1463）：copyWorkerBankAccount 只出掩码类型。
+    return [...this.workerBankAccounts.values()].map((stored) => ({
+      userId: stored.userId,
+      accountName: stored.accountName,
+      accountNumber: decryptBankAccountNumber(
+        stored.userId,
+        stored.accountNumberCiphertext,
+      ),
+      updatedAt: new Date(stored.updatedAt),
+    }));
   }
 
   async claimJobPush(input: {

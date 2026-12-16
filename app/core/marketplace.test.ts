@@ -11338,7 +11338,7 @@ describe("advanceToNow / runPayout", () => {
     const masked = maskNzBankAccount(full);
     expect(masked).not.toBe(full);
     vi.spyOn(repo, "listWorkerBankAccounts").mockResolvedValue([
-      { userId: "w1", accountName: "Worker w1", accountNumber: masked, updatedAt: NOW },
+      { userId: "w1", accountName: "Worker w1", accountNumberMasked: masked, updatedAt: NOW },
     ]);
 
     const payout = await marketplace.runPayout("op-1");

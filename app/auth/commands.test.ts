@@ -2306,7 +2306,12 @@ describe("命令门面的角色收口", () => {
       phone: "+64210000002",
       role: "worker",
     });
-    const bankAccount = await saveWorkerBankAccountFixture(repo, "worker-1", NOW);
+    await saveWorkerBankAccountFixture(repo, "worker-1", NOW);
+    // 普通读取只回掩码（#1463）：批次行快照里的完整账号自己持有。
+    const bankAccount = {
+      accountName: "Worker worker-1",
+      accountNumber: "12-3456-0000001-000",
+    };
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
     // Payout 只有财务 Operator 能调（ADR 0006）。

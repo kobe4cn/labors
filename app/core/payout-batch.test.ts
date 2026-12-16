@@ -5,7 +5,11 @@
 import { describe, expect, it } from "vitest";
 
 import { balances, type LedgerEntry } from "./ledger";
-import type { PayoutBatchLine, WorkerBankAccountForPayout } from "./ports";
+import type {
+  PayoutBatchLine,
+  WorkerBankAccount,
+  WorkerBankAccountForPayout,
+} from "./ports";
 import { planPayout } from "./payout-summary";
 import { coveredPayableEntryIds, draftPayoutBatch, splitPayoutPlan } from "./payout-batch";
 
@@ -266,5 +270,31 @@ describe("draftPayoutBatch：批次行与账本条目", () => {
         memo: "Payout",
       },
     ]);
+  });
+});
+
+// #1463：类型隔离。普通读取（get / list / save）的返回值只带掩码，把它
+// 传给打款要在编译期就报错——打款的完整账号只能来自解密入口
+// listWorkerBankAccountsForPayout（ADR 0015）。
+describe("draftPayoutBatch 的 accounts 类型隔离（#1463）", () => {
+  it("普通读取的 WorkerBankAccount[]（只带掩码）不能进 draftPayoutBatch", () => {
+    const maskedAccounts: WorkerBankAccount[] = [
+      {
+        userId: "w1",
+        accountName: "Name 01",
+        accountNumberMasked: "12-••••-•••••01-00",
+        updatedAt: NOW,
+      },
+    ];
+    // 普通读取结果缺完整账号（accountNumber）：删掉下一行 @ts-expect-error
+    // 后 accounts 那行必须报类型错误，证明类型隔离还在。
+    draftPayoutBatch({
+      at: NOW,
+      planLines: splitPayoutPlan(planPayout(LEDGER), maskedAccounts).lines,
+      // @ts-expect-error -- WorkerBankAccount 不是 WorkerBankAccountForPayout
+      accounts: maskedAccounts,
+      ledgerEntries: LEDGER,
+      existingLines: [],
+    });
   });
 });
