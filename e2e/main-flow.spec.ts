@@ -7605,6 +7605,105 @@ test.describe.serial("主链路", () => {
     await expect(runButton).toBeDisabled();
   });
 
+  // #1396（票面 Browser check 的沉淀）：打款页三处名字（缺银行账户名单、
+  // 历史行执行人、抽屉 Worker 列）按 displayName → 种子账号预置名 → 用户
+  // id 本身的顺序取，不显示「Unknown user」，也不显示手机号（脱敏的也
+  // 不显示）。接 #376 的用例：此刻应付已清零、历史里有 operator-1 建的
+  // 一批（worker-1 一行）。缺账户名单用两个现建的非种子 Worker：一个设了
+  // 姓名、一个没有姓名，各记一笔 Additional Bonus 的应付（BONUS →
+  // PAYABLE，additional-bonus.ts 的同款记账），都没有银行账户。收尾时
+  // 记反向分录把应付冲回 0、清掉写入的姓名：两个 Worker 不再出现在缺账户
+  // 名单里，后面用例看到的打款页、对账页不变。
+  test("Payout 页名字：缺银行账户名单、执行人、抽屉按 displayName → 种子预置名 → 用户 id 显示，没有 Unknown user 和手机号（#1396）", async () => {
+    const page = operatorPage!;
+    // operator-1（finance，#374 用例末已登录）。
+    const namedPhone = "+64210000991";
+    const unnamedPhone = "+64210000992";
+    const named = await repo.createUser({ phone: namedPhone, role: "worker" });
+    const unnamed = await repo.createUser({ phone: unnamedPhone, role: "worker" });
+    await repo.updateUserDisplayName(named.id, "Aroha Ngata");
+    const bonusIds = [named.id, unnamed.id];
+    for (const workerId of bonusIds) {
+      await repo.appendLedgerEntry({
+        at: new Date(),
+        from: "BONUS",
+        to: `PAYABLE:${workerId}`,
+        amount: 500,
+        memo: "Additional Bonus for payout names (e2e fixture #1396)",
+      });
+    }
+    try {
+      await page.goto("/operator/payouts");
+      // 缺账户名单按 workerId 排序（splitPayoutPlan 沿用 planPayout 的
+      // localeCompare 顺序）：有姓名的显示姓名，没有姓名的非种子账号显示
+      // 它的 id。
+      const missing = page
+        .getByRole("alert")
+        .filter({ hasText: "Missing bank account" });
+      await expect(missing).toHaveCount(1);
+      const expectedMissing = [...bonusIds]
+        .sort((a, b) => a.localeCompare(b))
+        .map((id) => (id === named.id ? "Aroha Ngata" : unnamed.id));
+      await expect(missing.getByRole("listitem")).toHaveText(expectedMissing);
+
+      // 历史行执行人：operator-1 没有姓名，走种子预置名。
+      const historySection = page.locator("section", {
+        has: page.getByRole("heading", { name: "Payout history" }),
+      });
+      const historyRow = historySection.locator("tbody tr").first();
+      await expect(historyRow.getByRole("cell").nth(1)).toHaveText("Operator 1");
+
+      // 整页（含抽屉）没有「Unknown user」，也没有两个新号码的任何片段
+      //（国际写法前缀、本地写法、号码尾段）。先确认名单已渲染再做否定断言。
+      const main = page.getByRole("main");
+      await expect(main.getByText("Unknown user")).toHaveCount(0);
+      const mainText = await main.innerText();
+      for (const fragment of ["+6421", "021 000", "0000991", "0000992"]) {
+        expect(mainText).not.toContain(fragment);
+      }
+
+      // 给 worker-1 与 operator-1 写姓名后刷新：执行人与抽屉的 Worker 列
+      // 改显示姓名，不再是预置名。
+      await repo.updateUserDisplayName("worker-1", "Hemi Jones");
+      await repo.updateUserDisplayName("operator-1", "Mere Finance");
+      await page.reload();
+      await expect(historyRow.getByRole("cell").nth(1)).toHaveText("Mere Finance");
+      await historyRow.click();
+      const drawer = page.getByRole("dialog");
+      await expect(drawer).toBeVisible();
+      const drawerRows = drawer.locator("tbody tr");
+      await expect(drawerRows).toHaveCount(1);
+      await expect(drawerRows.first().getByRole("cell").first()).toHaveText(
+        "Hemi Jones",
+      );
+      await expect(drawer.getByText("Worker 1")).toHaveCount(0);
+      await expect(page.getByText("Unknown user")).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toBeHidden();
+    } finally {
+      await repo.updateUserDisplayName("worker-1", null);
+      await repo.updateUserDisplayName("operator-1", null);
+      for (const workerId of bonusIds) {
+        await repo.appendLedgerEntry({
+          at: new Date(),
+          from: `PAYABLE:${workerId}`,
+          to: "BONUS",
+          amount: 500,
+          memo: "Reverse Additional Bonus fixture (e2e #1396)",
+        });
+      }
+    }
+
+    // 冲回之后两个 Worker 不再有应付，缺账户名单消失（后面的用例照旧）。
+    await page.goto("/operator/payouts");
+    await expect(
+      page.getByRole("alert").filter({ hasText: "Missing bank account" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Run payout" }),
+    ).toBeDisabled();
+  });
+
   // 免责退出（#1065，#403 拆 2/2 的支线、#963 起 Job 同事务转
   // cancelled）：Worker 在最后一个 Variation 被拒后退出。两侧详情页都
   // 按「已取消」显示，Requester 侧的取消金额卡三项与账本一致——
