@@ -69,12 +69,19 @@ npm run scheduler
   `npm run build` 在打 Web 产物的同时也用 `vite.scheduler.config.ts`
   打出了这个入口，不需要单独构建。
 - **环境变量**：由编排平台注入（镜像里没有 `.env`），和 Web 容器相同。
-  调度进程实际要读的是 `DATABASE_URL`（必需）和照片存储——4 个 `S3_*`
-  全配走 S3 兼容存储，全不配时走 `PHOTO_DIR`，只配一部分会启动失败。
-  短信同 Web：生产环境必须配齐 4 个 `AWS_SMS_*`（#796，见 `.env.example`），
-  缺任何一项时 Web 服务启动即以非 0 退出码退出、日志只列缺的变量名，
-  调度进程启动组装 marketplace 时同样以退出码 1 退出。`SESSION_SECRET`、`APP_ORIGIN`
-  调度进程不读，带上没关系。另加可选的
+  调度进程走和 Web 同一套外部服务启动判定（规则在
+  `app/config/external-services.ts`，挂点 `app/scheduler-cli.ts`；ADR 0016）：
+  `DATABASE_URL` 必需；照片存储 4 个 `S3_*` 必填（没有本地磁盘分支）；
+  短信 `AWS_SMS_REGION`、`AWS_SMS_ACCESS_KEY_ID`、
+  `AWS_SMS_SECRET_ACCESS_KEY` 必填（`AWS_SMS_ORIGINATION_IDENTITY` 可选）；
+  翻译 `GOOGLE_TRANSLATE_API_KEY`、地址补全 `ADDRESSFINDER_KEY` /
+  `ADDRESSFINDER_SECRET`、Stripe 三项 `STRIPE_SECRET_KEY` /
+  `STRIPE_PUBLISHABLE_KEY` / `STRIPE_WEBHOOK_SECRET` 同样必填（只有
+  Vitest 经 `PAYMENT_GATEWAY=fake` 跳过 Stripe 必填检查；生产设了这个
+  开关直接拒绝启动）。开发和生产缺任何必填项都以退出码 1 退出、日志
+  只列缺的变量名，此时还没连库、没起定时器。`SESSION_SECRET`、`APP_ORIGIN`
+  调度进程不读，带上没关系；生产还要配 `BANK_ACCOUNT_ENCRYPTION_KEYS`
+  （和 Web 共用同一个判定，#1380，见 `.env.example`）。另加可选的
   `ADVANCE_INTERVAL_MS`（毫秒，默认 60000，只接受正整数、不超过
   2147483647，含义见 `.env.example` 的说明）：空串或非法值时启动失败、
   退出码 1，报错是「ADVANCE_INTERVAL_MS 非法：……」，不回显原值
@@ -93,16 +100,18 @@ npm run scheduler
     job_opened…`；LISTEN 断开、重连也各有一行日志（`app/db/pg-listener.ts`）。
     正常的轮次不打日志。
   - 单轮出错时一行 `[advance] 定时推进失败：<脱敏后的错误>`，进程不
-    退出，下一轮照常跑。#796 起生产短信用 AWS（`AWS_SMS_*` 配齐），带
+    退出，下一轮照常跑。#796 起生产短信用 AWS（3 个必填的 `AWS_SMS_*`
+    配齐，见「环境变量」），带
     短信的到期规则在短信发送失败（如凭据失效）时会报这一行，进程同样
     不退出。
   - 退款派发规则的告警单独成行、不以 `[advance]` 开头，行首是
     `refund dispatch failed`、`refund succeeded but record failed`、
     `refund capped` 或 `refund shortfall record failed`。单条分录失败
     各自兜住，不打上面那一行；含义和处理方式见「退款派发告警（#863）」。
-  - 启动时配置有错（缺 `DATABASE_URL`、`S3_*` 不全、`AWS_SMS_*` 不全、
-    间隔非法）只打错误信息（短信配置只列缺的变量名，不带值），退出码 1；
-    LISTEN 首次连接失败同样以非 0 退出（`#1167`）。
+  - 启动时配置有错（缺 `DATABASE_URL`、必填的 `S3_*` / `AWS_SMS_*` /
+    翻译 / 地址补全 / Stripe 变量缺一、`PAYMENT_GATEWAY` 在生产被设值、
+    间隔非法）只打错误信息（缺必填项时只列缺的变量名，不带值），
+    退出码 1；LISTEN 首次连接失败同样以非 0 退出（`#1167`）。
 - **停止**：收到 SIGTERM 先停 LISTEN 连接，再等本轮（含 trigger 的补跑）
   结束后关连接池退出（`app/scheduler-cli.ts` 的 `createShutdown`，#789）。
   编排平台的停止宽限期要比一轮的耗时长。
@@ -526,29 +535,33 @@ vite dev、调度进程）都查。`.env.example` 有注释模板。
   `app/address/address-lookup.server.ts`。补全请求本身失败（上游超时、非 2xx）
   不走这里：适配器不抛错，发布页退回手动输入（ADR 0011）。
 
-## 内容翻译配置（#805、#1359）
+## 内容翻译配置（#805、#1359、#1361）
 
 用户内容（Job 标题、描述、聊天消息等）展示时按阅读者的界面语言取译文，
-上游是 Google Cloud Translation API。`GOOGLE_TRANSLATE_API_KEY` 可选：不配
-（含只有空白）时只显示原文，开发和生产都不报错。配了 Key 以后每次渲染
-都可能请求上游；上游失败（超时、非 2xx）时打一条 `内容翻译失败，显示原文`
-的 warn 并显示原文，失败的结果不写缓存，下次还会再试。
+上游是 Google Cloud Translation API。`GOOGLE_TRANSLATE_API_KEY` 开发和生产
+都必须配（#1361，ADR 0016）：缺了（含只有空白）`npm run dev`、生产 Web
+服务和调度进程都在启动时拒绝、点名变量，没有「不配就只显示原文」的退路。
+Key 配了但调用失败（超时、非 2xx）是运行时容错，不是缺配置：页面显示
+原文，打一条 console.error，格式是
+`内容翻译失败，显示原文（<错误名> <状态码>）`（例如
+`内容翻译失败，显示原文（TranslateError 403）`；状态码区分 Key 无效 403 /
+超额 429 / 超时 timeout），失败的结果不写缓存，下次还会再试。
 
+- **缺 Key 起不来**：启动日志里有
+  `翻译配置缺：GOOGLE_TRANSLATE_API_KEY。开发和生产都必须配 GOOGLE_TRANSLATE_API_KEY（GOOGLE_TRANSLATE_API_BASE 可选）`
+  这样的行。排查：在配置源里补上变量再重启进程。dev 用单独申请、设了
+  用量上限的 dev key，不用生产的 key（ADR 0016）。
 - **可选的上游地址 `GOOGLE_TRANSLATE_API_BASE`**（#1359）：把翻译请求发到
   「这个地址 + `/language/translate/v2`」，只给本机的测试替身用（e2e 和
   `npm run smoke:prod` 就是这样指向进程内的桩，`scripts/external-api-stub.ts`）。
   规则和上面的 `ADDRESSFINDER_API_BASE` 完全一样：必须是 `https://主机[:端口]`，
   或本机的 `http://127.0.0.1[:端口]` / `http://localhost[:端口]`，不带路径、
   查询、片段和用户名；不配或留空用官方地址
-  `https://translation.googleapis.com`，生产正常运行不要配。只在配了 Key 时
-  才读：Key 没配时它不生效，也不报错。
-- **配了不合规的值**：开发和生产都在第一次组装翻译时抛错，报错只写变量名
-  `GOOGLE_TRANSLATE_API_BASE` 和规则、不带值。服务照常启动（启动判定目前
-  不查这个变量，#1361 起加），之后带用户内容的页面得到 500（错误页
-  「Something went wrong」），例如 Job 列表与详情、聊天页、Worker 的
-  Assignment 列表与详情、返修单页、运营的争议证据页。排查：在日志里搜
-  `GOOGLE_TRANSLATE_API_BASE`，在配置源里改成合规的地址或删掉，再重新部署
-  或重启 Web 实例。
+  `https://translation.googleapis.com`，生产正常运行不要配。
+- **配了不合规的值**：开发和生产都在启动时拒绝（启动判定查这个变量，
+  #1361 起加），报错只写变量名 `GOOGLE_TRANSLATE_API_BASE` 和规则、不带值。
+  排查：在启动日志里搜 `GOOGLE_TRANSLATE_API_BASE`，在配置源里改成合规的
+  地址或删掉，再重新部署或重启 Web 实例。
 - **判定位置**：`app/config/api-base-url.ts`（`parseApiBaseUrl`），和
   `STRIPE_API_BASE`、`ADDRESSFINDER_API_BASE` 是同一个函数、同一套规则；
   接线在 `app/translate/translator.server.ts`。

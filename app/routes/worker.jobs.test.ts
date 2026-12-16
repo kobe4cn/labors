@@ -5,7 +5,8 @@
 // 前只有区 / 城市，#164，不下发 street / postcode），按开始时间升序；
 // 每行带 requesterRating 聚合 { average, count }（#490，不带评分人 id，
 // 同一 Requester 只查一次）。#808：卡片标题按阅读者语言带译文
-//（translatedTitle，同语言 / 没配 Key / 翻译失败都不带、显示原标题）。
+//（translatedTitle，同语言 / 翻译失败（记 `console.error`）都不带、
+// 显示原标题）。
 // mock 夹具见 app/test/worker-routes.ts（写法源自 app/routes/requester.jobs.test.ts /
 // requester.jobs.$jobId.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";

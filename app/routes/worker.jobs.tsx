@@ -49,8 +49,8 @@ type OpenJobRow = {
    */
   opensAt: string | null;
   /**
-   * 标题按阅读者语言的译文（#808）：同语言、没配翻译服务、翻译失败都
-   * 返回 undefined，此时不写这个键，卡片照常显示原标题。
+   * 标题按阅读者语言的译文（#808）：同语言、翻译失败（记 `console.error`）
+   * 都返回 undefined，此时不写这个键，卡片照常显示原标题。
    */
   translatedTitle?: string;
 };
@@ -110,10 +110,10 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 标题按阅读者语言带译文（#808）：原文语言沿用描述的语言（与 #807
   // 详情页一致，代拍板）。逐条串行（for…of + await，不用 Promise.all）——
   // 缓存的 getOrCreate 在事务里占着连接调 Google，并发会把连接池占满
-  //（#806 的 decided 评论）。translateContent 不抛错：同语言、没配 Key、
-  // 翻译失败都返回 undefined，行不写 translatedTitle 键、卡片照常显示
-  // 原标题。列表卡片不放「查看原文」（详情页 #807 可看），也不用
-  // TranslatedText 组件（带机器翻译标记，列表不需要）。
+  //（#806 的 decided 评论）。translateContent 不抛错：同语言、翻译失败
+  //（记 `console.error`）都返回 undefined，行不写 translatedTitle 键、
+  // 卡片照常显示原标题。列表卡片不放「查看原文」（详情页 #807 可看），
+  // 也不用 TranslatedText 组件（带机器翻译标记，列表不需要）。
   const translateContent = getServerContentTranslator();
   for (const [index, entry] of sorted.entries()) {
     const translated = await translateContent(

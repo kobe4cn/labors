@@ -8033,7 +8033,7 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
   }
 
   it("saveWorkerBankAccount 写入密文列与掩码列（明文列照写）；覆盖写时两列跟着换（#1461）", async () => {
-    // 显式配一把版本 1 的密钥：`v1:` 断言不受宿主机 .env 里密钥配置的影响。
+    // 显式配一把版本 1 的密钥：密文列的 `v1:` 前缀断言要已知密钥。
     vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
     const worker = await repo.createUser({
       phone: "+64219991330",
@@ -8247,6 +8247,45 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
         updatedAt: new Date("2026-12-14T08:00:00.000Z"),
       },
     ]);
+  });
+
+  it("明文列和密文不一致时以密文为准：直接 UPDATE 改明文列，listWorkerBankAccountsForPayout 仍返回原账号（解密值）", async () => {
+    const at = new Date("2026-12-14T08:00:00.000Z");
+    const worker = await repo.createUser({
+      phone: "+64219991353",
+      role: "worker",
+    });
+    const saved = await repo.saveWorkerBankAccount(
+      { userId: worker.id, accountName: "A Ngata", accountNumber: "12-3456-7654367-000" },
+      at,
+    );
+
+    // 绕过仓库直接改明文列（模拟回填没跟上、明文被手工改过的行）：
+    // 密文列不动。UPDATE 要真的改到行（rowCount 1），再 SELECT 确认明文
+    // 列确实变了，避免「UPDATE 没生效所以两种读取一致」的假通过。
+    const tampered = "03-0502-0123456-031";
+    const updated = await pool.query(
+      "UPDATE worker_bank_accounts SET account_number = $1 WHERE user_id = $2",
+      [tampered, worker.id],
+    );
+    expect(updated.rowCount).toBe(1);
+    const afterUpdate = await pool.query<{ account_number: string }>(
+      "SELECT account_number FROM worker_bank_accounts WHERE user_id = $1",
+      [worker.id],
+    );
+    expect(afterUpdate.rows[0]?.account_number).toBe(tampered);
+
+    // 解密读取入口只认密文：返回的还是保存时的原账号，不是改过的明文。
+    // 掩码列不动，普通读取（get）不受这条 UPDATE 影响。
+    expect(await repo.listWorkerBankAccountsForPayout()).toEqual([
+      {
+        userId: worker.id,
+        accountName: "A Ngata",
+        accountNumber: "12-3456-7654367-000",
+        updatedAt: at,
+      },
+    ]);
+    expect(await repo.getWorkerBankAccount(worker.id)).toEqual(saved);
   });
 });
 

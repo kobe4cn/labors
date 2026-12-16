@@ -15,6 +15,8 @@ import {
   TRANSLATE_REQUIRED_ENV_VAR,
 } from "./app/config/external-services";
 import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./app/sms/sms-sender.server";
+import { testBankAccountKey } from "./app/test/bank-account-keys";
+import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./app/worker/bank-account-crypto.server";
 import viteConfig, { externalServicesStartupCheck } from "./vite.config";
 
 const REJECT_PREFIX = "外部服务配置校验不通过，拒绝启动：\n";
@@ -509,6 +511,17 @@ describe("vite.config.ts 的登记（#1352）", () => {
   it("Vitest 的 test.env 把 PAYMENT_GATEWAY 设成 fake（只给自动化测试的支付替身开关）", () => {
     vi.unstubAllEnvs(); // 去掉 beforeEach 的 stub，看 test.env 原本给的值
     expect(process.env.PAYMENT_GATEWAY).toBe("fake");
+  });
+
+  it("Vitest 的 test.env 固定 BANK_ACCOUNT_ENCRYPTION_KEYS 为测试专用密钥（不读宿主机 .env，也不是 DEV 密钥）", () => {
+    vi.unstubAllEnvs(); // 去掉 beforeEach 的 stub，看 test.env 原本给的值
+    expect(process.env.BANK_ACCOUNT_ENCRYPTION_KEYS).toBe(
+      testBankAccountKey(1, 0x33),
+    );
+    // 不是 DEV 回退密钥：生产配了开发回退密钥会拒绝启动，测试密钥得能区分。
+    expect(process.env.BANK_ACCOUNT_ENCRYPTION_KEYS).not.toBe(
+      DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+    );
   });
 
   it("Vitest 不收 .sandcastle/ 下的文件（#1550：其他 agent 的 worktree 会带来假失败和 PG 死锁）", () => {

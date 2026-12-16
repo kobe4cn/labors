@@ -144,9 +144,11 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
     if (!this.users.has(account.userId)) {
       throw new Error(`saveWorkerBankAccount: user ${account.userId} not found`);
     }
-    // 两个用户检查在前、加密在后（#1461，顺序同 PG）：上面两种失败报的
-    // 还是各自的文案，不会变成加密模块的。账号不是规范化账号时加密
-    // 模块抛固定文案（不带账号），这时还没有写入。
+    // 用户存在性检查在前、加密在后（#1461）：和 PG 相反（PG 先加密，用户
+    // 不存在时靠外键挡；userId 形状检查两边都在加密之前），所以「用户不
+    // 存在且账号也不规范」时这里报的还是 user not found，PG 报的是加密
+    // 错误。两者都抛错、不写入（#1646）。
+    // 账号不是规范化账号时加密模块抛固定文案（不带账号），这时还没有写入。
     const accountNumberCiphertext = encryptBankAccountNumber(
       account.userId,
       account.accountNumber,
