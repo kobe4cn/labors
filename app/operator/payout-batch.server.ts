@@ -14,12 +14,12 @@ import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
 import { isPlausibleId } from "../core/ids";
 import { getServerMarketplace } from "../core/marketplace.server";
-import type { Payout, PayoutBatchLine } from "../core/ports";
+import type { Payout, PayoutBatchLineForExport } from "../core/ports";
 
 export async function loadFinancePayoutBatch(
   request: Request,
   payoutId: string,
-): Promise<{ payout: Payout; lines: PayoutBatchLine[] }> {
+): Promise<{ payout: Payout; lines: PayoutBatchLineForExport[] }> {
   const user = await requireOperator(request, "finance");
   if (!isPlausibleId(payoutId)) {
     throw data(null, { status: 404 });
