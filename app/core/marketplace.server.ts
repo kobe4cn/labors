@@ -2,8 +2,9 @@
 // 依赖全部来自注入的 ports（ADR 0005）：时钟读系统时间、Repository 与照片
 // 存储用各自的服务端单例、通知走 PostgreSQL 持久化（#538）、#647 起
 // marketplace 的通知渠道包一层短信组合（站内照常 + newJobAvailable 发
-// 短信）、短信统一走 getServerSmsSender（#668：生产 AWS、开发打印到
-// 日志、缺配置组装即报错），Service Fee 按 Job 的 Category
+// 短信）、短信统一走 getServerSmsSender（#668：开发和生产都走 AWS 短信，
+// 缺 3 个必填的 AWS_SMS_* 启动即拒绝，没有日志退路；dev 取码用
+// scripts/dev-login-code-cli.ts），Service Fee 按 Job 的 Category
 // 快照费率算。#1010 起支付网关也在这里接线（ADR 0010）；#1452 起 dev
 // 和生产走同一个 Stripe 适配器，只有 Vitest 经 PAYMENT_GATEWAY=fake 选
 // Fake（加 withInstantPayment）。三个 STRIPE 变量由启动判定保证已配，建
@@ -181,11 +182,11 @@ export function getServerMarketplace(): Marketplace {
   // #647：marketplace 的通知渠道在 PostgresNotifier 外包一层短信组合
   // （站内照常写入，newJobAvailable 与 evidenceRejected 再发短信；后者按
   // 免打扰时段筛选，#1178，所以注入 serverClock）。sms 统一来自
-  // getServerSmsSender（#796：生产 AWS、开发打印到日志、缺配置第一次
-  // 组装就报错），SmsNotifier 与下面的 sms 注入同一个实例（同一条短信
-  // 出口）；getServerNotifier 本身不包——chat.server 与通知页直接拿的是
-  // 不带短信的站内渠道。sms 在建池之前先取：生产缺 AWS 短信配置的错误
-  // 不能落到连接池建好之后才报。
+  // getServerSmsSender（#796：开发和生产都走 AWS 短信，缺 3 个必填的
+  // AWS_SMS_* 启动即拒绝，没有日志退路），SmsNotifier 与下面的 sms 注入
+  // 同一个实例（同一条短信出口）；getServerNotifier 本身不包——
+  // chat.server 与通知页直接拿的是不带短信的站内渠道。sms 在建池之前
+  // 先取：缺 AWS 短信配置的错误不能落到连接池建好之后才报。
   const sms = getServerSmsSender();
   // #826：SmsNotifier 提成局部变量，createMarketplace 的 notifier: 与
   // 下面的 newJobPushRule 共用同一个实例（推送与站内通知一条短信出口）。
