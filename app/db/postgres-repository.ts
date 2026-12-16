@@ -203,6 +203,11 @@ function jobFromRow(row: JobRow): Job {
   if (row.expiryReminderSentAt !== null) {
     job.expiryReminderSentAt = row.expiryReminderSentAt;
   }
+  // 过期提醒已尝试的轮数（#1533）：notNull 列，0 不放键，保持「旧 Job
+  // 没有该键」的形状（契约用 toEqual 比较）。
+  if (row.expiryReminderAttempts > 0) {
+    job.expiryReminderAttempts = row.expiryReminderAttempts;
+  }
   // 新 Job 短信推送已执行的时间（#825）；没推过不放键。
   if (row.newJobPushedAt !== null) {
     job.newJobPushedAt = row.newJobPushedAt;
@@ -537,6 +542,8 @@ function jobColumns(job: NewJob | Job) {
     requiredEquipment: job.requiredEquipment ?? null,
     requiredCredentials: job.requiredCredentials ?? null,
     expiryReminderSentAt: job.expiryReminderSentAt ?? null,
+    // ?? 0 而不是 undefined：notNull 列，不带键的旧 Job 写 0（#1533）。
+    expiryReminderAttempts: job.expiryReminderAttempts ?? 0,
     newJobPushedAt: job.newJobPushedAt ?? null,
   };
 }

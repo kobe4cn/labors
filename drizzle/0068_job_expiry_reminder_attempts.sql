@@ -1,0 +1,1 @@
+ALTER TABLE "jobs" ADD COLUMN "expiry_reminder_attempts" integer DEFAULT 0 NOT NULL;
