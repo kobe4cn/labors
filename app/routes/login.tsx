@@ -298,9 +298,13 @@ function RoleStep({
             前缀末尾的空格不能 trim。 */}
         <p className="text-sm text-muted-foreground">
           {t(lang, "legal.login.agreePrefix")}
-          <Link to="/terms">{t(lang, "legal.link.terms")}</Link>
+          <Link to="/terms" className="text-primary underline">
+            {t(lang, "legal.link.terms")}
+          </Link>
           {t(lang, "legal.login.agreeMiddle")}
-          <Link to="/privacy">{t(lang, "legal.link.privacy")}</Link>
+          <Link to="/privacy" className="text-primary underline">
+            {t(lang, "legal.link.privacy")}
+          </Link>
           {t(lang, "legal.login.agreeSuffix")}
         </p>
         {SELF_SIGNUP_ROLES.map((role) => (

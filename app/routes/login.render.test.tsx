@@ -183,6 +183,14 @@ describe("/login 渲染：同意条款说明与公开页脚（#1735）", () => {
   function expectAgreeLinks(element: string): void {
     expect(element.match(/href="\/terms"/g)).toHaveLength(1);
     expect(element.match(/href="\/privacy"/g)).toHaveLength(1);
+    // 链接要看得出能点（#1735 review）：两个 <a> 都用 primary 色加下划线，
+    // 不沿用 preflight 后继承正文 muted 色、无下划线的默认样式。
+    const anchors = element.match(/<a\b[^>]*>/g) ?? [];
+    expect(anchors).toHaveLength(2);
+    for (const anchor of anchors) {
+      expect(anchor).toMatch(/class="[^"]*\btext-primary\b[^"]*"/);
+      expect(anchor).toMatch(/class="[^"]*\bunderline\b[^"]*"/);
+    }
   }
 
   it("en：选角色步骤显示同意说明，条款与隐私链接各恰好一个，且在角色按钮之前", () => {
