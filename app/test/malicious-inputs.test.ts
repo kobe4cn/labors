@@ -71,7 +71,6 @@ import {
   fullWidthDigits,
   invisibleAndBidi,
   invisibleFormatting,
-  invisibleTagChars,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -222,11 +221,6 @@ describe("isValidOrganizationName × 恶意输入用例集", () => {
     expect(isValidOrganizationName(value)).toBe(false);
   });
 
-  // #1676：tag 字符（U+E0001、U+E0020–U+E007F）一并拒绝。
-  it.each(invisibleTagChars)("$label：一律返回 false", ({ value }) => {
-    expect(isValidOrganizationName(value)).toBe(false);
-  });
-
   // 防正则写错误伤：字母 u 与成对代理字符（🥝）的正常名称照常放行。
   it("含字母 u 和成对代理字符（🥝）的正常名称放行", () => {
     expect(isValidOrganizationName("Juicy \u{1F95D} fruit Ltd")).toBe(true);
@@ -253,6 +247,14 @@ describe("parseDisplayName × 恶意输入用例集", () => {
   // 段分隔符、位置非法的零宽连接符一律拒绝（夹在中间也不放行）。
   it.each(invisibleFormatting)("$label：一律 error: invalidCharacters", ({ value }) => {
     expect(parseDisplayName(value)).toEqual({ error: "invalidCharacters" });
+  });
+
+  // 防正则写错误伤（tag 片段用代理对拼，写错会误伤正常文字）：含字母
+  // u 与成对代理字符（🥝）的正常姓名照常放行。
+  it("含字母 u 和成对代理字符（🥝）的正常姓名放行", () => {
+    expect(parseDisplayName("Juicy \u{1F95D} fruit")).toEqual({
+      value: "Juicy \u{1F95D} fruit",
+    });
   });
 
   it.each(nonStrings)("$label：一律 error: invalid，不抛错", ({ value }) => {
@@ -382,6 +384,15 @@ describe("parseBankAccountName × 恶意输入用例集", () => {
     expect(parseBankAccountName(value)).toEqual({ ok: false });
   });
 
+  // 防正则写错误伤（tag 片段用代理对拼，写错会误伤正常文字）：含字母
+  // u 与成对代理字符（🥝）的正常户名照常放行。
+  it("含字母 u 和成对代理字符（🥝）的正常户名放行", () => {
+    expect(parseBankAccountName("Juicy \u{1F95D} fruit")).toEqual({
+      ok: true,
+      value: "Juicy \u{1F95D} fruit",
+    });
+  });
+
   // 户名是纯文本展示（财务照着转账），不当链接、路径或跳转地址用：
   // 斜杠、反斜杠、协议与 @、全角近形字符作为文本放行。
   it.each(slashBackslash)("$label：作为纯文本放行", ({ value }) => {
@@ -461,11 +472,6 @@ describe("parseStrictText × 恶意输入用例集", () => {
     expect(parseStrictText(value, 80)).toEqual({ error: "invalidCharacters" });
   });
 
-  // #1676：tag 字符（U+E0001、U+E0020–U+E007F）一并报 invalidCharacters。
-  it.each(invisibleTagChars)("$label：一律 error: invalidCharacters", ({ value }) => {
-    expect(parseStrictText(value, 80)).toEqual({ error: "invalidCharacters" });
-  });
-
   // emoji 变体选择符 U+FE0F 不在拒绝集里（#1676 特意不用 U+FE00–U+FE0F
   // 区间，避免误伤 U+FE0F）：带它的 emoji 照常放行、原样返回。
   it("带 U+FE0F 的 emoji（I + 变体选择符 + NZ）放行且原样保留", () => {
@@ -500,11 +506,6 @@ describe("parseFreeText × 恶意输入用例集", () => {
   // TAB / LF / CR 的去留（#320），invisibleFormatting 里的字符不属于
   // 那三个，两边结果一致。
   it.each(invisibleFormatting)("$label：一律 error: invalidCharacters", ({ value }) => {
-    expect(parseFreeText(value, 1000)).toEqual({ error: "invalidCharacters" });
-  });
-
-  // #1676：tag 字符与单行文本同一份判定。
-  it.each(invisibleTagChars)("$label：一律 error: invalidCharacters", ({ value }) => {
     expect(parseFreeText(value, 1000)).toEqual({ error: "invalidCharacters" });
   });
 });
@@ -979,14 +980,6 @@ describe("parseBankReference × 恶意输入用例集", () => {
 
   it.each(invisibleFormatting)(
     "不可见格式字符 $label：抛 PayoutResultInputError",
-    ({ value }) => {
-      expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
-    },
-  );
-
-  // #1676：tag 字符（U+E0001、U+E0020–U+E007F）一并拒。
-  it.each(invisibleTagChars)(
-    "tag 字符 $label：抛 PayoutResultInputError",
     ({ value }) => {
       expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
     },

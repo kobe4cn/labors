@@ -11,7 +11,7 @@
 //（#1613）：「我的」页校验失败后把 Worker 自己这次刚提交、没通过校验的
 // 原串回填进输入框，不经 loader、不进日志和错误文案。
 import { NAME_INVISIBLE } from "../core/display-name";
-import { INVISIBLE_FORMATTING } from "../core/invisible-chars";
+import { INVISIBLE_FORMATTING, INVISIBLE_TAG_CHARS } from "../core/invisible-chars";
 
 /** parseNzBankAccount / parseBankAccountName 的结果：失败时不回带输入。 */
 export type ParsedBankField = { ok: true; value: string } | { ok: false };
@@ -77,8 +77,14 @@ export function maskNzBankAccount(normalized: string): string {
 /** 收款户名的长度上限（按 trim 后的 UTF-16 码元数算，与入库值一致）。 */
 export const MAX_BANK_ACCOUNT_NAME_LENGTH = 50;
 
-/** 与 parseDisplayName、Organization 名称同一份不可见格式字符判定。 */
-const INVISIBLE_FORMATTING_RE = new RegExp(`[${INVISIBLE_FORMATTING}]`);
+/**
+ * 与 parseDisplayName、Organization 名称同一份不可见格式字符判定
+ *（#1677 起含 tag 字符：INVISIBLE_TAG_CHARS 是代理对片段，只能用 |
+ * 拼在字符类外面，#1676）。
+ */
+const INVISIBLE_FORMATTING_RE = new RegExp(
+  `[${INVISIBLE_FORMATTING}]|${INVISIBLE_TAG_CHARS}`,
+);
 
 /**
  * 收款户名校验：去掉首尾空白后 1–50 字符。含控制字符时校验失败——

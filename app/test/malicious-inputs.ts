@@ -119,9 +119,12 @@ export const invisibleAndBidi: readonly MaliciousCase<string>[] = [
  * 符中间放行（emoji ZWJ 序列、波斯文 / 天城文的 ZWNJ，#227），但位于
  * 开头 / 结尾、紧挨空白或别的不可见字符时同样拒绝（决定 2a）。U+2028 /
  * U+2029 是 JS trim 认识的空白，首尾的会被 trim 掉，所以只在夹在中间
- * 的形态上断言。不并入 allMaliciousStrings：约 15 个模块和路由测试按
- * label 过滤 invisibleAndBidi（「（单独）」结尾、「BOM」字样），加进
- * 去会变红；要用的测试自己 import，同 fullWidthDigits。
+ * 的形态上断言。tag 字符（#1676，#1677 并入）：U+E0001 与
+ * U+E0020–U+E007F 中的代表用例，五类校验（表单文字、Organization 名称、
+ * 银行流水号、显示名、收款账户名）都拒。不并入 allMaliciousStrings：
+ * 约 15 个模块和路由测试按 label 过滤 invisibleAndBidi（「（单独）」
+ * 结尾、「BOM」字样），加进去会变红；要用的测试自己 import，同
+ * fullWidthDigits。tag 用例值用 \u{...} 转义写出 astral 码点。
  */
 export const invisibleFormatting: readonly MaliciousCase<string>[] = [
   { label: "软连字符 U+00AD（单独）", value: "\u00AD" },
@@ -141,17 +144,6 @@ export const invisibleFormatting: readonly MaliciousCase<string>[] = [
   { label: "挨着空白的 ZWJ a \\u200D b", value: "a \u200Db" },
   { label: "结尾的 ZWJ abc\\u200D", value: "abc\u200D" },
   { label: "开头的 ZWNJ \\u200Cabc", value: "\u200Cabc" },
-];
-
-/**
- * tag 字符（#1676）：U+E0001 与 U+E0020–U+E007F 中的一个（U+E0041）。
- * 本票接入的是表单文字（parseStrictText / parseFreeText）、
- * Organization 名称与银行流水号三类校验；显示名与收款账户名到 #1677
- * 才接入，所以不并入 invisibleFormatting（那两处的测试按它断言
- * 拒绝）、也不并入 allMaliciousStrings。用例值用 \u{...} 转义
- * 写出 astral 码点。
- */
-export const invisibleTagChars: readonly MaliciousCase<string>[] = [
   { label: "语言标记 U+E0001（单独）", value: "\u{E0001}" },
   { label: "标记字符 U+E0041 夹在中间 a\\u{E0041}b", value: "a\u{E0041}b" },
   { label: "标记区间下端 U+E0020 结尾", value: "abc\u{E0020}" },
