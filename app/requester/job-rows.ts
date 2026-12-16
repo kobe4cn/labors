@@ -6,17 +6,21 @@ import type { Cents } from "../core/money";
 import { netForJob } from "../core/job-refund";
 import type {
   Assignment,
+  AssignmentStatus,
   Job,
   JobPayment,
+  JobStatus,
   Repository,
   TimeWindow,
 } from "../core/ports";
-import type { BadgeStatus } from "../ui/status-badge";
 
 export interface RequesterJobRow {
   id: string;
   title: string;
-  status: BadgeStatus;
+  /** 展示状态：Job 的 cancelled 优先，否则未放弃 Assignment / Job 的
+   *  状态。只是 BadgeStatus 的一部分（资金徽章是 Worker 收入页独有的，
+   *  #1706），requesterStatusKey 按这个窄类型回落 common.status.*。 */
+  status: JobStatus | AssignmentStatus;
   /** 送货类 Job（按 Category 快照判断）：送货类的 Check-in 是取货，
    *  checkedIn 的徽章换取货文案（#958 拆 3）。 */
   isDelivery: boolean;

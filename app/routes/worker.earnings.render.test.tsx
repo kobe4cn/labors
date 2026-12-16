@@ -1,12 +1,14 @@
 // Worker「收入」页的渲染测试（#686 拆 1/3）：五个汇总数各有标签与 NZ$
 // 金额（#1705 起含「转账中」，总是显示）；未结 Recovery 为 0 时不渲染
-// 这一项与扣回提示（#686 口径），> 0 时出现并显示下一次扣回额；Payout
-// 记录列出日期与实付，「本次扣回」列只在至少一行带扣回时出现，状态列
-// 常驻（#1705：待转账 / 已转账，失败行 loader 不会下发）；没有记录时
-// 显示空状态。en / zh-CN 都测。
+// 这一项与扣回提示（#686 口径），> 0 时出现并显示下一次扣回额；按单
+// 列表（#1706）每行显示 Job 标题、金额（Job 价格）与资金状态徽章；
+// Payout 记录列出日期与实付，「本次扣回」列只在至少一行带扣回时出现，
+// 状态列常驻（#1705：待转账 / 已转账，失败行 loader 不会下发）；没有
+// 记录时显示空状态。en / zh-CN 都测。
 // 写法照 app/routes/worker.assignments.render.test.tsx（createRoutesStub
 // + 两层 hydrationData + renderToStaticMarkup 查串），布局与页面两层
-// 一起挂进 stub。
+// 一起挂进 stub。#1706 起页面有两个表，行 / 表头断言各按小节标题锚定，
+// 不在整页里数 <tr>（#1101）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
@@ -24,6 +26,13 @@ type PayoutRow = {
   status: "pending" | "paid";
 };
 
+type AssignmentFundRow = {
+  jobId: string;
+  title: string;
+  amount: number;
+  status: "locked" | "payable" | "inTransfer" | "paid";
+};
+
 type EarningsData = {
   lang?: Lang;
   locked?: number;
@@ -33,6 +42,7 @@ type EarningsData = {
   recoveryNextDeduction?: number;
   paidTotal?: number;
   payouts?: PayoutRow[];
+  assignmentFunds?: AssignmentFundRow[];
 };
 
 function renderEarnings(data: EarningsData = {}): string {
@@ -66,6 +76,7 @@ function renderEarnings(data: EarningsData = {}): string {
             recoveryNextDeduction: data.recoveryNextDeduction ?? 0,
             paidTotal: data.paidTotal ?? 0,
             payouts: data.payouts ?? [],
+            assignmentFunds: data.assignmentFunds ?? [],
           },
         },
       }}
@@ -85,6 +96,17 @@ function statCards(html: string): string[] {
       /<div class="bg-card border border-border rounded-card p-4 [^"]*">([\s\S]*?)<\/div>/g,
     ),
   ].map((card) => stripTags(card[1]!));
+}
+
+/** 按小节标题截取该 <section> 的片段：页面有两个表（按单列表 / 打款
+ *  记录），行与表头断言各取各的，不在整页里数 <tr> / 搜 <th>（#1101）。 */
+function sectionOf(html: string, heading: string): string {
+  const sections = html.match(/<section\b[\s\S]*?<\/section>/g) ?? [];
+  const found = sections.find((s) => s.includes(heading));
+  if (!found) {
+    throw new Error(`section not found: ${heading}`);
+  }
+  return found;
 }
 
 /** 打款记录表的每行单元格文本（<td> 逐个取）。 */
@@ -162,20 +184,21 @@ describe("/worker/earnings 渲染（en）", () => {
         { id: "po-1", at: "3 Jan 2027, 9:00 am", amount: 5_000, status: "paid" },
       ],
     });
+    const history = sectionOf(html, "Payout history");
 
     expect(html).toContain("Payout history");
-    expect(headerTexts(html)).toContain("Date");
-    expect(headerTexts(html)).toContain("Amount paid");
-    expect(headerTexts(html)).toContain("Recovered");
-    expect(headerTexts(html)).toContain("Status");
-    expect(historyRows(html)).toHaveLength(2);
-    expect(historyRows(html)[0]).toEqual([
+    expect(headerTexts(history)).toContain("Date");
+    expect(headerTexts(history)).toContain("Amount paid");
+    expect(headerTexts(history)).toContain("Recovered");
+    expect(headerTexts(history)).toContain("Status");
+    expect(historyRows(history)).toHaveLength(2);
+    expect(historyRows(history)[0]).toEqual([
       "10 Jan 2027, 9:00 am",
       "NZ$60.00",
       "NZ$60.00",
       "Pending transfer",
     ]);
-    expect(historyRows(html)[1]).toEqual([
+    expect(historyRows(history)[1]).toEqual([
       "3 Jan 2027, 9:00 am",
       "NZ$50.00",
       "—",
@@ -190,14 +213,68 @@ describe("/worker/earnings 渲染（en）", () => {
         { id: "po-1", at: "3 Jan 2027, 9:00 am", amount: 5_000, status: "paid" },
       ],
     });
+    const history = sectionOf(html, "Payout history");
 
-    expect(historyRows(html)).toHaveLength(2);
+    expect(historyRows(history)).toHaveLength(2);
     // 状态列在行尾，两行各有一个状态值，没有失败状态
-    expect(historyRows(html).map((cells) => cells.at(-1))).toEqual([
+    expect(historyRows(history).map((cells) => cells.at(-1))).toEqual([
       "Pending transfer",
       "Transferred",
     ]);
     expect(html).not.toContain("Failed");
+  });
+
+  it("按单列表：每行 Job 标题、金额（Job 价格）与四种资金状态徽章（#1706）", () => {
+    const html = renderEarnings({
+      assignmentFunds: [
+        { jobId: "job-1", title: "Garden tidy-up", amount: 12_000, status: "locked" },
+        { jobId: "job-2", title: "Fix leaking tap", amount: 8_000, status: "payable" },
+        { jobId: "job-3", title: "Move a sofa", amount: 9_000, status: "inTransfer" },
+        { jobId: "job-4", title: "Move packed boxes", amount: 7_000, status: "paid" },
+      ],
+    });
+    const list = sectionOf(html, "Funds by assignment");
+
+    // 表头与每行的标题 / 金额 / 徽章文字按单元格断言（徽章的 svg 已剥掉，
+    // 文字在 td 里），不在整页 HTML 里搜字（#1101）。
+    expect(headerTexts(list)).toEqual(["Job", "Amount", "Status"]);
+    expect(historyRows(list)).toEqual([
+      ["Garden tidy-up", "NZ$120.00", "Locked"],
+      ["Fix leaking tap", "NZ$80.00", "Ready for payout"],
+      ["Move a sofa", "NZ$90.00", "In transfer"],
+      ["Move packed boxes", "NZ$70.00", "Paid out"],
+    ]);
+
+    // 徽章色调也断言（MASTER.md 第 7 节：状态 = 颜色 + 图标 + 文字）：
+    // FUND_BADGE_STATUS 把资金状态映射错时文字不变、只有色调变，光看
+    // 单元格文字抓不住。locked 中性 / payable 信息 / inTransfer 警告 /
+    // paid 成功（status-badge.tsx 的 STATUS_META）。
+    const badgeClass = (label: string): string => {
+      const badges = [
+        ...list.matchAll(/<span class="([^"]*)"[^>]*>([\s\S]*?)<\/span>/g),
+      ].filter((badge) => stripTags(badge[2]!).includes(label));
+      if (badges.length !== 1) {
+        throw new Error(`badge not unique: ${label}`);
+      }
+      return badges[0]![1]!;
+    };
+    expect(badgeClass("Locked")).toContain("bg-muted");
+    expect(badgeClass("Ready for payout")).toContain("bg-info-soft");
+    expect(badgeClass("In transfer")).toContain("bg-warning-soft");
+    expect(badgeClass("Paid out")).toContain("bg-success-soft");
+  });
+
+  it("按单列表：空列表显示空态、不出数据行（#1706）", () => {
+    const html = renderEarnings({ assignmentFunds: [] });
+    const list = sectionOf(html, "Funds by assignment");
+
+    expect(list).toContain("No assignments yet.");
+    expect(list).toContain("Each assignment will appear here");
+    // 没有数据行：四种徽章文字都不出现
+    expect(list).not.toContain("Locked");
+    expect(list).not.toContain("Ready for payout");
+    expect(list).not.toContain("In transfer");
+    expect(list).not.toContain("Paid out");
   });
 
   it("没有 Payout 记录：显示空状态、不出「本次扣回」列", () => {
@@ -232,6 +309,29 @@ describe("/worker/earnings 渲染（zh-CN）", () => {
     expect(html).toContain("下一次打款将扣回");
   });
 
+  it("按单列表的中文表头与四种徽章（#1706）", () => {
+    const html = renderEarnings({
+      lang: "zh-CN",
+      assignmentFunds: [
+        { jobId: "job-1", title: "整理花园", amount: 12_000, status: "locked" },
+        { jobId: "job-2", title: "修水龙头", amount: 8_000, status: "payable" },
+        { jobId: "job-3", title: "搬沙发", amount: 9_000, status: "inTransfer" },
+        { jobId: "job-4", title: "搬纸箱", amount: 7_000, status: "paid" },
+      ],
+    });
+    const list = sectionOf(html, "按单资金状态");
+
+    expect(headerTexts(list)).toEqual(["工单", "金额", "状态"]);
+    expect(historyRows(list)).toEqual([
+      ["整理花园", "NZ$120.00", "已锁定"],
+      ["修水龙头", "NZ$80.00", "待打款"],
+      ["搬沙发", "NZ$90.00", "转账中"],
+      ["搬纸箱", "NZ$70.00", "已打款"],
+    ]);
+    const empty = renderEarnings({ lang: "zh-CN", assignmentFunds: [] });
+    expect(empty).toContain("还没有接的单");
+  });
+
   it("Payout 记录的中文表头、状态与空状态（#1705）", () => {
     const html = renderEarnings({
       lang: "zh-CN",
@@ -242,9 +342,10 @@ describe("/worker/earnings 渲染（zh-CN）", () => {
     });
 
     expect(html).toContain("打款记录");
-    expect(headerTexts(html)).toContain("状态");
-    expect(historyRows(html)).toHaveLength(2);
-    expect(historyRows(html).map((cells) => cells.at(-1))).toEqual([
+    const history = sectionOf(html, "打款记录");
+    expect(headerTexts(history)).toContain("状态");
+    expect(historyRows(history)).toHaveLength(2);
+    expect(historyRows(history).map((cells) => cells.at(-1))).toEqual([
       "待转账",
       "已转账",
     ]);
@@ -260,7 +361,7 @@ describe("/worker/earnings 渲染（zh-CN）", () => {
 describe.each(["en", "zh-CN"] as const)(
   "/worker/earnings 全页不出现禁用说法（%s，#910）",
   (lang) => {
-    it("有数据（未结 Recovery > 0、一行带扣回）：不出现 Deposit / Retention / 定金 / 尾款 / 质保金", () => {
+    it("有数据（未结 Recovery > 0、一行带扣回、按单列表有数据）：不出现 Deposit / Retention / 定金 / 尾款 / 质保金", () => {
       const html = renderEarnings({
         lang,
         recoveryOutstanding: 8_000,
@@ -268,6 +369,11 @@ describe.each(["en", "zh-CN"] as const)(
         payouts: [
           { id: "line-1", at: "10 Jan 2027, 9:00 am", amount: 6_000, recovered: 6_000, status: "pending" },
           { id: "po-1", at: "3 Jan 2027, 9:00 am", amount: 5_000, status: "paid" },
+        ],
+        // 按单列表（#1706）也在页面上：四种徽章一起过禁用说法检查。
+        assignmentFunds: [
+          { jobId: "job-1", title: "Garden tidy-up", amount: 12_000, status: "locked" },
+          { jobId: "job-2", title: "Fix leaking tap", amount: 8_000, status: "paid" },
         ],
       });
 

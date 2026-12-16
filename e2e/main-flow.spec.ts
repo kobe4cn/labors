@@ -9219,6 +9219,29 @@ test.describe.serial("主链路", () => {
     await expect(historySection.getByText("NZ$107.66")).toHaveCount(1);
     await expect(historySection.getByText("NZ$12.34")).toHaveCount(1);
 
+    // 按单列表（#1706）：worker-1 十一行——已验收的 E2E main flow job
+    // 的条目在 #376 那批的 pending 批次行里（转账中，金额是 Job 价格
+    // NZ$120.00）；其余十张（五张进行中、两张 disputed、一张 checkedIn、
+    // 一张 rejected、#1182 一张 evidenceSubmitted）已锁定。
+    await expect(
+      page.getByRole("heading", { name: "Funds by assignment" }),
+    ).toBeVisible();
+    const fundsSection = page.locator("section", {
+      has: page.getByRole("heading", { name: "Funds by assignment" }),
+    });
+    await expect(fundsSection.locator("tbody tr")).toHaveCount(11);
+    const mainFlowRow = fundsSection.locator("tbody tr", {
+      hasText: "E2E main flow job",
+    });
+    await expect(mainFlowRow).toHaveCount(1);
+    await expect(mainFlowRow).toContainText("NZ$120.00");
+    await expect(
+      mainFlowRow.getByText("In transfer", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      fundsSection.getByText("Locked", { exact: true }),
+    ).toHaveCount(10);
+
     // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
     const worker2 = worker2Page!;
     await worker2.goto("/worker/earnings");
@@ -9236,6 +9259,15 @@ test.describe.serial("主链路", () => {
     await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
     await expect(worker2.getByText("No payouts yet.")).toBeVisible();
+    // 按单列表（#1706）：三张锁定中的单，没有 worker-1 的那一行。
+    const worker2Funds = worker2.locator("section", {
+      has: worker2.getByRole("heading", { name: "Funds by assignment" }),
+    });
+    await expect(worker2Funds.locator("tbody tr")).toHaveCount(3);
+    await expect(
+      worker2Funds.getByText("Locked", { exact: true }),
+    ).toHaveCount(3);
+    await expect(worker2Funds.getByText("E2E main flow job")).toHaveCount(0);
 
     // requester 打开 Worker 收入页：403（门禁另有路由用例，主链路再看一眼
     // 真实响应）。

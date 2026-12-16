@@ -1,11 +1,13 @@
 // Worker 的「收入」页（#686 拆 1/3，只读）：汇总五个数（锁定中、待打款、
-// 转账中、未结 Recovery、已打款累计）与本人的 Payout 记录（倒序，含新
-// 批次的批次行）。汇总口径在 app/worker/earnings.ts 的纯函数里，loader
-// 只取数（listAssignments / listLedgerEntries / listPayouts，批次行走
-// listPayoutLinesForWorker 的掩码读法，ADR 0015）并只下发它的返回对象
-// 加 lang——账本条目、余额表、批次的 reference / operatorId、完整账号
-// 都不下发（金额是敏感数据，也不写日志）。多实例约定：不缓存，每次请
-// 求现算。
+// 转账中、未结 Recovery、已打款累计）、按单列表（#1706：本人每个
+// Assignment 一行的资金状态徽章）与本人的 Payout 记录（倒序，含新批次
+// 的批次行）。汇总与按单状态都在纯函数里（app/worker/earnings.ts、
+// app/worker/assignment-funds.ts），loader 只取数（listAssignments /
+// listLedgerEntries / listPayouts / listJobs 全表一条，批次行走
+// listPayoutLinesForWorker 的掩码读法，ADR 0015）并只下发它们的返回
+// 对象加 lang——账本条目、余额表、批次的 reference / operatorId、批次
+// 行的 payableEntryIds、完整账号都不下发（金额是敏感数据，也不写日志）。
+// 多实例约定：不缓存，每次请求现算。
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.earnings";
 
@@ -17,10 +19,16 @@ import { t } from "../i18n";
 import { Alert } from "../ui/alert";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { EmptyState } from "../ui/empty-state";
-import { Banknote } from "../ui/icons";
+import { Banknote, ClipboardList } from "../ui/icons";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { StatCard } from "../ui/stat-card";
+import {
+  StatusBadge,
+  type BadgeStatus,
+} from "../ui/status-badge";
+import type { AssignmentFundStatus } from "../worker/assignment-funds";
+import { workerAssignmentFunds } from "../worker/assignment-funds";
 import { workerEarnings } from "../worker/earnings";
 
 /** loader 下发给组件的 Payout 行：时间在服务端按界面语言格式化；金额仍
@@ -35,17 +43,38 @@ type PayoutRow = {
   status: "pending" | "paid";
 };
 
+/** loader 下发给组件的按单行（#1706）：Job 标题、价格（Worker 到手，
+ *  不含 Variation 加价）与资金状态，只这四个字段。 */
+type AssignmentFundView = {
+  jobId: string;
+  title: string;
+  amount: number;
+  status: AssignmentFundStatus;
+};
+
+// 资金状态 → 徽章状态：已打款复用 paidOut，其余在 UI 层各有一个
+// funds* 徽章（app/ui/status-badge.tsx）。
+const FUND_BADGE_STATUS: Record<AssignmentFundStatus, BadgeStatus> = {
+  locked: "fundsLocked",
+  payable: "fundsPayable",
+  inTransfer: "fundsInTransfer",
+  paid: "paidOut",
+};
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
   const lang = await getLang(request, { user });
   const repo = getServerRepository();
-  const [assignments, ledgerEntries, payouts, batchLines] = await Promise.all([
-    repo.listAssignments(),
-    repo.listLedgerEntries(),
-    repo.listPayouts(),
-    repo.listPayoutLinesForWorker(user.id),
-  ]);
+  const [assignments, ledgerEntries, payouts, batchLines, jobs] =
+    await Promise.all([
+      repo.listAssignments(),
+      repo.listLedgerEntries(),
+      repo.listPayouts(),
+      repo.listPayoutLinesForWorker(user.id),
+      // 全表一条查询（查库次数是常数），配标题与价格用。
+      repo.listJobs(),
+    ]);
   const earnings = workerEarnings(
     user.id,
     assignments,
@@ -53,6 +82,22 @@ export async function loader({ request }: Route.LoaderArgs) {
     payouts,
     batchLines,
   );
+  const jobById = new Map(jobs.map((job) => [job.id, job]));
+  const assignmentFunds: AssignmentFundView[] =
+    workerAssignmentFunds(
+      user.id,
+      assignments,
+      ledgerEntries,
+      batchLines,
+      payouts,
+    ).flatMap((row) => {
+      const job = jobById.get(row.jobId);
+      // Assignment 一定指向存在的 Job；兜一层：查不到就没法展示标题与
+      // 价格，这行不出。
+      return job
+        ? [{ jobId: row.jobId, title: job.title, amount: job.price, status: row.status }]
+        : [];
+    });
   return {
     lang,
     locked: earnings.locked,
@@ -68,6 +113,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       ...(payout.recovered !== undefined ? { recovered: payout.recovered } : {}),
       status: payout.status,
     })),
+    assignmentFunds,
   };
 }
 
@@ -87,6 +133,7 @@ export default function WorkerEarningsPage() {
     recoveryNextDeduction,
     paidTotal,
     payouts,
+    assignmentFunds,
   } = useLoaderData<typeof loader>();
 
   // 「本次扣回」只有至少一行带扣回时才出现这一列（全是没有的行时只留
@@ -161,6 +208,46 @@ export default function WorkerEarningsPage() {
           </p>
         </Alert>
       ) : null}
+      {/* 按单列表（#1706）：本人每个 Assignment 一行的资金状态徽章。 */}
+      <section className="flex flex-col gap-3">
+        <h2 className="text-base font-semibold">
+          {t(lang, "worker.earnings.list.title")}
+        </h2>
+        <DataTable
+          columns={[
+            {
+              key: "job",
+              header: t(lang, "worker.earnings.list.column.job"),
+              render: (row) => row.title,
+            },
+            {
+              key: "amount",
+              header: t(lang, "worker.earnings.list.column.amount"),
+              align: "right",
+              render: (row) => <Money cents={row.amount} lang={lang} />,
+            },
+            {
+              key: "status",
+              header: t(lang, "worker.earnings.list.column.status"),
+              render: (row) => (
+                <StatusBadge
+                  status={FUND_BADGE_STATUS[row.status]}
+                  label={t(lang, `worker.earnings.fundStatus.${row.status}`)}
+                />
+              ),
+            },
+          ]}
+          rows={assignmentFunds}
+          getRowKey={(row) => row.jobId}
+          empty={
+            <EmptyState
+              icon={<ClipboardList size={24} />}
+              title={t(lang, "worker.earnings.list.empty")}
+              description={t(lang, "worker.earnings.list.emptyDescription")}
+            />
+          }
+        />
+      </section>
       <section className="flex flex-col gap-3">
         <h2 className="text-base font-semibold">
           {t(lang, "worker.earnings.payouts.title")}
