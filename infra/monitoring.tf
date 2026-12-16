@@ -17,8 +17,8 @@ resource "aws_sns_topic_subscription" "alerts_email" {
 }
 
 locals {
-  # 与代码里每个 opsAlert("<key>") 一一对应，一行一个；后续 #1425 子票
-  # 往里加 scheduler-unhealthy 等。
+  # 与代码里每个 opsAlert("<key>") 一一对应，一行一个。scheduler-unhealthy
+  # / scheduler-health-error 是 #1741 的健康检查打出来的（health CLI）。
   ops_alert_keys = [
     "payment-failed-refund-error",
     "payment-failed-refunded",
@@ -30,6 +30,8 @@ locals {
     "payment-reconcile-amount-mismatch",
     "payment-reconcile-error",
     "payment-reconcile-no-intent",
+    "scheduler-health-error",
+    "scheduler-unhealthy",
     "stripe-collection-disabled",
     "stripe-webhook-signature-invalid",
   ]
@@ -38,6 +40,14 @@ locals {
   # key 默认 1（lookup 的兜底值）。
   ops_alert_thresholds = {
     "stripe-webhook-signature-invalid" = 10
+  }
+
+  # 「连续 2 次不健康才告警」（#1741）只能按 key 覆盖评估次数：rate 调度
+  # 有抖动，一个 5 分钟窗口里可能落 0 次或 2 次检查，不能改成 period 600、
+  # 阈值 2。其余 key 默认 1（lookup 的兜底值）；datapoints_to_alarm 同源
+  # 取值，覆盖的 key 两个窗口都要违规才告警。
+  ops_alert_evaluation_periods = {
+    "scheduler-unhealthy" = 2
   }
 
   # oneoff 任务也写 scheduler 组（infra/ecs.tf），不用单独挂。
@@ -89,7 +99,8 @@ resource "aws_cloudwatch_metric_alarm" "ops_alert" {
   metric_name         = each.key
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = 1
+  evaluation_periods  = lookup(local.ops_alert_evaluation_periods, each.key, 1)
+  datapoints_to_alarm = lookup(local.ops_alert_evaluation_periods, each.key, 1)
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = lookup(local.ops_alert_thresholds, each.key, 1)
   treat_missing_data  = "notBreaching"
