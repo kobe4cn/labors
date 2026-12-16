@@ -9230,9 +9230,9 @@ test.describe.serial("主链路", () => {
       has: page.getByRole("heading", { name: "Funds by assignment" }),
     });
     await expect(fundsSection.locator("tbody tr")).toHaveCount(11);
-    const mainFlowRow = fundsSection.locator("tbody tr", {
-      hasText: "E2E main flow job",
-    });
+    const mainFlowRow = fundsSection
+      .getByRole("row")
+      .filter({ hasText: "E2E main flow job" });
     await expect(mainFlowRow).toHaveCount(1);
     await expect(mainFlowRow).toContainText("NZ$120.00");
     await expect(
@@ -9267,7 +9267,9 @@ test.describe.serial("主链路", () => {
     await expect(
       worker2Funds.getByText("Locked", { exact: true }),
     ).toHaveCount(3);
-    await expect(worker2Funds.getByText("E2E main flow job")).toHaveCount(0);
+    await expect(
+      worker2Funds.getByRole("row").filter({ hasText: "E2E main flow job" }),
+    ).toHaveCount(0);
 
     // requester 打开 Worker 收入页：403（门禁另有路由用例，主链路再看一眼
     // 真实响应）。
