@@ -1660,6 +1660,28 @@ export function photoIamUserPolicyViolations(tf: string): string[] {
   if (resource === null || resource[1] !== "${aws_s3_bucket.photos.arn}/*") {
     violations.push("照片用户策略的 Resource 不是只有本桶对象的 /*");
   }
+  // 只认一条 Allow 语句：上面只解析第一个 Action / Resource，多一条语句
+  // （例如 Action = "s3:*"、Resource = "*"）就绕过了。
+  for (const key of ["Effect", "Action", "Resource"]) {
+    const count = [...policy.body.matchAll(new RegExp(`\\b${key}\\s*=`, "g"))]
+      .length;
+    if (count !== 1) {
+      violations.push(`照片用户策略的 ${key} 出现 ${count} 次，只许一条语句`);
+    }
+  }
+  if (!/\bEffect\s*=\s*"Allow"/.test(policy.body)) {
+    violations.push('照片用户策略的 Effect 不是 "Allow"');
+  }
+  // 照片用户身上不许再挂别的策略（另一个内联策略或托管策略挂载）。
+  const otherInline = resourceBlocks(tf, "aws_iam_user_policy").filter(
+    (b) => b.name !== "photos_rw" && /aws_iam_user\.photos\b/.test(b.body),
+  );
+  const attachments = resourceBlocks(tf, "aws_iam_user_policy_attachment")
+    .concat(resourceBlocks(tf, "aws_iam_policy_attachment"))
+    .filter((b) => /aws_iam_user\.photos\b/.test(b.body));
+  if (otherInline.length + attachments.length > 0) {
+    violations.push("照片用户身上挂了 photos_rw 之外的策略");
+  }
   return violations;
 }
 
@@ -1949,6 +1971,60 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
       ].join("\n"),
       photoIamUserPolicyViolations,
       "Action",
+    ],
+    [
+      "照片用户策略多一条 s3:* 语句",
+      [
+        'resource "aws_iam_user_policy" "photos_rw" {',
+        '  name = "photos-read-write"',
+        "  user = aws_iam_user.photos.name",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["s3:GetObject", "s3:PutObject"]',
+        '        Resource = "${aws_s3_bucket.photos.arn}/*"',
+        "      },",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "s3:*"',
+        '        Resource = "*"',
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      photoIamUserPolicyViolations,
+      "只许一条语句",
+    ],
+    [
+      "照片用户另挂托管策略",
+      [
+        'resource "aws_iam_user_policy" "photos_rw" {',
+        '  name = "photos-read-write"',
+        "  user = aws_iam_user.photos.name",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["s3:GetObject", "s3:PutObject"]',
+        '        Resource = "${aws_s3_bucket.photos.arn}/*"',
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+        "",
+        'resource "aws_iam_user_policy_attachment" "photos_admin" {',
+        "  user       = aws_iam_user.photos.name",
+        '  policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess"',
+        "}",
+      ].join("\n"),
+      photoIamUserPolicyViolations,
+      "photos_rw 之外的策略",
     ],
     [
       "照片用户策略的 Resource 放宽到全部资源",
