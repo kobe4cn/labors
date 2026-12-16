@@ -330,7 +330,8 @@ export const assignments = pgTable(
  * GLOSSARY：Warranty Claim；状态机见 app/core/warranty-claim.ts）。
  * 正文存原文和原文语言（LocalizedText）；NUL 等非法字符在 core 层
  * （validateClaimDescription）挡掉，不依赖数据库报错。「同一 Assignment
- * 至多一张未结 Claim」由 partial unique index 兜底——应用层先查一遍，
+ * 至多一张挡住发起的 Claim」（open / accepted / repairSubmitted /
+ * reassigned，#1685）由 partial unique index 兜底——应用层先查一遍，
  * 并发下同时插入时靠它保证只有一张（插入撞 23505 转业务错误）。
  */
 export const warrantyClaims = pgTable(
@@ -368,9 +369,11 @@ export const warrantyClaims = pgTable(
   },
   (table) => [
     index("warranty_claims_assignment_id_idx").on(table.assignmentId),
+    // 「同一 Assignment 至多一张挡住发起的 Claim」（open / accepted /
+    // repairSubmitted / reassigned，#1685）：迁移 0064 按新状态集合重建。
     uniqueIndex("warranty_claims_one_open_per_assignment")
       .on(table.assignmentId)
-      .where(sql`status in ('open', 'accepted', 'repairSubmitted')`),
+      .where(sql`status in ('open', 'accepted', 'repairSubmitted', 'reassigned')`),
   ],
 );
 

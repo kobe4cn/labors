@@ -486,7 +486,8 @@ export const REASSIGNED_REPAIR_DESCRIPTION =
 /**
  * 财务 operator-1 另派给某个 Worker 的返修单（#1593 的返修单页、#1594 的
  * 列表返修分组共用）：插一张 refused 的 Claim（原 Worker 是 worker-1，
- * assignmentId 只是夹具占位，不对应真实的 Assignment），再经 store 的
+ * assignmentId 只是夹具占位，不对应真实的 Assignment；按 Job 区分，因为
+ * 同一 Assignment 有 reassigned 的 Claim 时不许再插新 Claim，#1685），再经 store 的
  * assignRepair 派给被另派的 Worker，返修单状态 assigned。走 store 而不是
  * WarrantyClaims.assignRepair 命令：命令要真实的 Assignment 与额度，这里
  * 只需要一张 assigned 的返修单。要先挂好 workerRouteState.warrantyClaimStore
@@ -522,7 +523,7 @@ export async function seedReassignedRepair(
     },
   });
   const claim = await store.insert({
-    assignmentId: "a-1",
+    assignmentId: `a-${job.id}`,
     jobId: job.id,
     requesterId: "requester-1",
     workerId: "worker-1",

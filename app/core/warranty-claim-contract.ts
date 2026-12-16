@@ -117,6 +117,115 @@ export function warrantyClaimStoreContract(
       expect(again.id).not.toBe(first.id);
     });
 
+    it("reassigned 挡住再发起（#1685）：insert 抛 WarrantyClaimAlreadyOpenError；取消另派（releaseRepair）或确认完成（completeRepair）后可以再建", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const first = await store.insert(newClaim("assignment-1"));
+      await store.transition(first.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        first.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(first.id, cap.jobId, 5_000),
+        cap,
+      );
+      // reassigned 也在挡住发起的集合里：再建抛 WarrantyClaimAlreadyOpenError
+      await expect(store.insert(newClaim("assignment-1"))).rejects.toThrow(
+        WarrantyClaimAlreadyOpenError,
+      );
+
+      // 取消另派：Claim 退回 refused，同一 Assignment 可以再建
+      const repair = await store.getRepairByClaim(first.id);
+      expect(
+        await store.releaseRepair(repair!.id, "cancelled", RELEASED_AT, "operator-1"),
+      ).toBeDefined();
+      const second = await store.insert(newClaim("assignment-1"));
+      expect(second.id).not.toBe(first.id);
+
+      // 确认完成路径：另派 → 新 Worker 提交 → Requester 确认（closed）后再建
+      await store.transition(second.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        second.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(second.id, cap.jobId, 5_000),
+        cap,
+      );
+      await expect(store.insert(newClaim("assignment-1"))).rejects.toThrow(
+        WarrantyClaimAlreadyOpenError,
+      );
+      const repair2 = await store.getRepairByClaim(second.id);
+      await store.submitRepair(repair2!.id, SUBMITTED_AT);
+      expect(
+        await store.completeRepair(
+          second.id,
+          { status: "closed", closedAt: COMPLETED_AT },
+          [
+            {
+              at: COMPLETED_AT,
+              from: "GUARANTEE",
+              to: "PAYABLE:worker-2",
+              amount: 5_000,
+              jobId: cap.jobId,
+              memo: `Warranty repair ${second.id}`,
+            },
+          ],
+        ),
+      ).toBeDefined();
+      const third = await store.insert(newClaim("assignment-1"));
+      expect(third.id).not.toBe(second.id);
+    });
+
+    it("assignRepair 遇到同 Assignment 别的挡住发起的 Claim 返回 undefined，状态、返修单与账本都不动（#1685）；别的 Assignment 不受影响", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      // 第一张先到 refused（不挡发起），同一 Assignment 才能再开一张 open
+      const target = await store.insert(newClaim("assignment-1"));
+      await store.transition(target.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const blocking = await store.insert(newClaim("assignment-1"));
+      expect(blocking.status).toBe("open");
+
+      const before = await handle.ledger();
+      await expect(
+        store.assignRepair(
+          target.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(target.id, cap.jobId, 5_000),
+          cap,
+        ),
+      ).resolves.toBeUndefined();
+      expect((await store.get(target.id))?.status).toBe("refused");
+      expect(await store.getRepairByClaim(target.id)).toBeUndefined();
+      expect((await store.get(blocking.id))?.status).toBe("open");
+      expect(await handle.ledger()).toEqual(before);
+
+      // 对照：没有别的挡住发起的 Claim 时同样的指派成功
+      const other = await store.insert(newClaim("assignment-2"));
+      await store.transition(other.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      expect(
+        (
+          await store.assignRepair(
+            other.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(other.id, "job-assignment-2", 5_000),
+            { jobId: "job-assignment-2", limit: 10_000 },
+          )
+        )?.status,
+      ).toBe("reassigned");
+    });
+
     it("transition：前置状态满足时更新状态与时间戳，其余字段不变", async () => {
       const saved = await store.insert(newClaim("assignment-1"));
       const respondedAt = new Date(RAISED_AT.getTime() + 3_600_000);
@@ -472,7 +581,12 @@ export function warrantyClaimStoreContract(
           )
         )?.status,
       ).toBe("reassigned");
-      const fourth = await store.insert(newClaim("assignment-1"));
+      // third 还在 reassigned（挡住发起，#1685）：fourth 换到别的
+      // Assignment 上开，额度按 jobId（cap.jobId）跨 Assignment 累计
+      const fourth = await store.insert({
+        ...newClaim("assignment-2"),
+        jobId: cap.jobId,
+      });
       await store.transition(fourth.id, ["open"], {
         status: "refused",
         respondedAt: RAISED_AT,
@@ -599,9 +713,13 @@ export function warrantyClaimStoreContract(
         )?.status,
       ).toBe("reassigned");
 
-      // 第二张 Claim（reassigned 不算未结，同一 Assignment 能再开）退款：
+      // 第二张 Claim（first 还在 reassigned 挡住发起，#1685：换到别的
+      // Assignment 上开，额度按 jobId 跨 Assignment 累计）退款：
       // 60 占用 + 50 赔付 > 100 上限，抛错且状态、账本都不动
-      const second = await store.insert(newClaim("assignment-1"));
+      const second = await store.insert({
+        ...newClaim("assignment-2"),
+        jobId: cap.jobId,
+      });
       await store.transition(second.id, ["open"], {
         status: "refused",
         respondedAt: RAISED_AT,

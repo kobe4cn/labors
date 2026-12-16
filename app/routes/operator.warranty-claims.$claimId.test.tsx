@@ -607,6 +607,31 @@ describe("action：另派返修", () => {
     expect((await repairOf(claimId))?.workerId).toBe(ASSIGNEE_ID);
     expect((await repairOf(claimId))?.fee).toBe(8000);
   });
+
+  it("同一 Assignment 已有别的挡住发起的 Claim（open）：另派 → 409，Claim 不变、没有返修单（#1685）", async () => {
+    const claimId = await seedRefused();
+    // 同一 Assignment 上再落一张 open 的（挡住发起）：store 端口直接造数
+    //（目标 Claim 已 refused，不挡新 open；reassigned 期间才挡）。
+    const target = (await claimStore().get(claimId))!;
+    await claimStore().insert({
+      assignmentId: target.assignmentId,
+      jobId: target.jobId,
+      requesterId: "requester-1",
+      workerId: ORIGINAL_WORKER_ID,
+      description: { text: DESCRIPTION, lang: "en" },
+      status: "open",
+      raisedAt: RAISED_AT,
+    });
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(actionArgs(claimId, validAssignForm(), sameOrigin(cookie))),
+      ),
+    ).toEqual({ status: 409, data: { error: "conflict" } });
+    await expectRefusedUntouched(claimId);
+  });
 });
 
 describe("action：另派的字段错误（400，Claim 不变、没有返修单）", () => {

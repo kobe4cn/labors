@@ -449,6 +449,13 @@
       "when": 1797392728012,
       "tag": "0063_drop_bank_account_plaintext",
       "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1797406386103,
+      "tag": "0064_warranty_claims_raise_blocking",
+      "breakpoints": true
     }
   ]
 }
