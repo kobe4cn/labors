@@ -70,9 +70,15 @@ function eventFromRow(row: NotificationRow): RowParse {
     }
     case "chatMessage": {
       const assignmentId = row.params.assignmentId;
-      return typeof assignmentId === "string"
-        ? { ok: true, event: { kind: row.kind, assignmentId } }
-        : { ok: false, reason: "badParams" };
+      if (typeof assignmentId !== "string") {
+        return { ok: false, reason: "badParams" };
+      }
+      // jobId 是 #1785 起的可选字段（存量 kind）：旧行没有它，类型错也
+      // 只当没有，不当 badParams 丢掉。
+      const { jobId } = row.params;
+      return typeof jobId === "string"
+        ? { ok: true, event: { kind: row.kind, assignmentId, jobId } }
+        : { ok: true, event: { kind: row.kind, assignmentId } };
     }
     case "jobPaymentFailed": {
       const jobId = row.params.jobId;

@@ -270,6 +270,51 @@ export function notifierContract(
       },
     );
 
+    // chatMessage 的 jobId 是 #1809 加的可选字段（存量 kind，不走
+    // requireString）：带 jobId 存取后保留；不带或类型错都只当没有，
+    // 读回没有 jobId 键；多余字段照旧按白名单剥掉。用 toStrictEqual，
+    // 存进 jobId: undefined 键也算失败。
+    const chatMessageCases = [
+      {
+        label: "带 jobId：存取后保留",
+        event: { kind: "chatMessage", assignmentId: "a-1", jobId: "job-1" },
+        expected: { kind: "chatMessage", assignmentId: "a-1", jobId: "job-1" },
+      },
+      {
+        label: "不带 jobId：读回没有 jobId 键",
+        event: { kind: "chatMessage", assignmentId: "a-2" },
+        expected: { kind: "chatMessage", assignmentId: "a-2" },
+      },
+      {
+        label: "jobId 不是字符串：写入时当没有，publish 不拒",
+        event: { kind: "chatMessage", assignmentId: "a-3", jobId: 42 },
+        expected: { kind: "chatMessage", assignmentId: "a-3" },
+      },
+      {
+        label: "带多余字段：只留 assignmentId 和 jobId",
+        event: {
+          kind: "chatMessage",
+          assignmentId: "a-4",
+          jobId: "job-4",
+          phone: "0210000002",
+          street: "12 Kelvin Grove",
+        },
+        expected: { kind: "chatMessage", assignmentId: "a-4", jobId: "job-4" },
+      },
+    ] as const;
+
+    it.each(chatMessageCases)(
+      "chatMessage $label（#1809）",
+      async ({ event, expected }) => {
+        await notifier.publish("u1", event as NotificationEvent);
+
+        const events = (await notifier.listFor("u1", { limit: 50 })).map(
+          (n) => n.event,
+        );
+        expect(events).toStrictEqual([expected]);
+      },
+    );
+
     it("Notification 带 id、userId、event、createdAt，未读时 readAt 为 null", async () => {
       await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
 

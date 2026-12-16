@@ -14,7 +14,9 @@ export type NotificationEvent =
       assignmentId: string;
       auto: boolean;
     }
-  | { kind: "chatMessage"; assignmentId: string }
+  // chatMessage 是存量 kind（#1785 拆 1/2）：jobId 是后加的可选字段，
+  // 旧行没有它，读写侧都只在它是字符串时才带上，不能整条拒掉。
+  | { kind: "chatMessage"; assignmentId: string; jobId?: string }
   | { kind: "jobPaymentFailed"; jobId: string }
   | { kind: "jobPaymentSucceeded"; jobId: string }
   | {
@@ -94,7 +96,14 @@ export function pickNotificationEvent(
         auto: event.auto,
       };
     case "chatMessage":
-      return { kind: event.kind, assignmentId: event.assignmentId };
+      // jobId 可选（存量 kind，#1785 拆 1/2）：只在是字符串时展开，
+      // 不能写死 jobId: event.jobId——否则没有 jobId 时会存进一个
+      // jobId: undefined 键（没开 exactOptionalPropertyTypes）。
+      return {
+        kind: event.kind,
+        assignmentId: event.assignmentId,
+        ...(typeof event.jobId === "string" ? { jobId: event.jobId } : {}),
+      };
     case "jobPaymentFailed":
       return { kind: event.kind, jobId: event.jobId };
     case "jobPaymentSucceeded":
