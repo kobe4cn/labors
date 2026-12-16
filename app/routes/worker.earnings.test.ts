@@ -15,6 +15,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.earnings";
 import {
+  atCheckInOpen,
   catchThrown,
   resetWorkerRouteState,
   saveWorkerBankAccountFixture,
@@ -92,10 +93,13 @@ async function seedAcceptedAssignment(
   slot = 0,
 ): Promise<string> {
   const jobId = await seedFundedJob(slot);
+  const job = (await workerRouteState.repo!.getJob(jobId))!;
   const grabbed = await marketplace.grab("worker-1", jobId);
-  const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(PHOTO)],
-  });
+  const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(PHOTO)],
+    }),
+  );
   const submitted = await marketplace.submitCompletionEvidence(
     "worker-1",
     checkedIn.id,

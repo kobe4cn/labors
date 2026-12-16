@@ -48,7 +48,17 @@ export default defineConfig({
     // CI 是生产构建，不经过这里。生产 Web 和调度进程设了它就拒绝启动
     // （app/config/external-services.ts 的 Q1）。读它的代码在
     // app/core/marketplace.server.ts 的 usesFakePaymentGateway。
-    env: { PAYMENT_GATEWAY: "fake" },
+    // BANK_ACCOUNT_ENCRYPTION_KEYS 同理固定一把测试专用密钥（#1646，等于
+    // testBankAccountKey(1, 0x33)，和 DEV 密钥、0x11/0x22 的换密钥用例都不
+    // 相同）：值固定了，readBankAccountKeys 在测试里就不会因为变量是
+    // undefined 而去 process.loadEnvFile 读宿主机的 .env，本机测试不被
+    // 宿主机环境污染。写字面量而不是 import app/test/*：配置文件不依赖
+    // 测试辅助模块，等值由 vite.config.test.ts 的断言保证。
+    env: {
+      PAYMENT_GATEWAY: "fake",
+      BANK_ACCOUNT_ENCRYPTION_KEYS:
+        "1:MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM=",
+    },
     // 整组跳过的测试文件（test-db.ts 的 describePg）不回放被拦截的 console
     // 输出，关掉拦截才能把「跳过 PostgreSQL 测试」的提示送到终端。
     disableConsoleIntercept: true,

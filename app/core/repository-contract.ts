@@ -7023,6 +7023,44 @@ export function repositoryContract(
         expect(await repo.listWorkerBankAccounts()).toEqual([]);
       });
 
+      it("Worker 不存在且账号也不规范时抛错：两个实现报错不同（PG 报加密错误、InMemory 报 user not found），只断言共有行为——抛错、不带账号和户名、没有写入", async () => {
+        // userId 用能通过 isPlausibleUserId 的不存在值，账号用不规范值：
+        // PG 先加密（报加密错误），InMemory 先查 users（报 user not
+        // found），两种失败都会走到。契约写不出两种结果，只断言两者共有的
+        // 部分；报错差异写在端口注释（#1646）。
+        const existing = await newWorker("+64211234567");
+        const missing = "no-such-worker";
+        const unnormalized = "03-1587-0098765-00";
+        const secrets = [unnormalized, ACCOUNT_NAME];
+
+        const caught = await repo
+          .saveWorkerBankAccount(
+            { userId: missing, accountName: ACCOUNT_NAME, accountNumber: unnormalized },
+            FIRST_AT,
+          )
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(caught).toBeInstanceOf(Error);
+        // 不比对 message、不断言 cause：两个实现的文案本来就不同。
+        const error = caught as Error;
+        for (const text of [String(error), error.message, error.stack ?? ""]) {
+          for (const secret of secrets) {
+            expect(text).not.toContain(secret);
+          }
+        }
+
+        // 抛错时不产生副作用：没有写入任何账户，已有账户不变。
+        expect(await repo.listWorkerBankAccounts()).toEqual([]);
+        const kept = await repo.saveWorkerBankAccount(
+          { userId: existing, accountName: ACCOUNT_NAME, accountNumber: ACCOUNT_NUMBER },
+          FIRST_AT,
+        );
+        expect(await repo.getWorkerBankAccount(existing)).toEqual(kept);
+        expect(await repo.listWorkerBankAccounts()).toEqual([kept]);
+      });
+
       it("listWorkerBankAccountsForPayout 拿回完整账号（解密后的，不是掩码或密文）；没存过时返回空数组", async () => {
         // 一个都没存时是空数组。
         expect(await repo.listWorkerBankAccountsForPayout()).toEqual([]);

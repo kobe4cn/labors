@@ -1,6 +1,6 @@
 // 签到过早被拒的共用规则定义（#1615，规则定于 #1541 / #1618）：最早在
 // Time Window 开始前 CHECK_IN_OPENS_BEFORE_START_MS 签到。后续 Core 规则
-// （marketplace checkIn，#1618）与页面 loader 的提示（#1617）都从这里取
+// （marketplace checkIn，#1618）与页面 loader 的提示（#1619）都从这里取
 // 常量与计算，不各写一个 1 小时。错误带 opensAt——它是由 Time Window 推
 // 出的可签到时间，不是提交值；定位、拍摄时间等提交值不得进错误信息与
 // 日志（#49 / #40 的定位隐私约定）。
