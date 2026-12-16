@@ -285,3 +285,61 @@ describe("迁移白名单只放行 0063 的那一句 DROP COLUMN（#1379 拆 1/2
     expect(sql.match(/statement-breakpoint/g)).toHaveLength(3);
   });
 });
+
+describe("迁移白名单只放行 0064 的那一句 DROP INDEX（#1685 按新状态集合重建部分唯一索引）", () => {
+  const whitelistedSql = [
+    'DROP INDEX "warranty_claims_one_open_per_assignment";--> statement-breakpoint',
+    "CREATE UNIQUE INDEX \"warranty_claims_one_open_per_assignment\" ON \"warranty_claims\" USING btree (\"assignment_id\") WHERE status in ('open', 'accepted', 'repairSubmitted', 'reassigned');",
+  ].join("\n");
+
+  it("白名单句子在 0064_ 文件里放行", () => {
+    expect(forbiddenIn("0064_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（含 0031_，两条 DROP INDEX 白名单不串用）", () => {
+    for (const file of ["0065_next_one.sql", "0031_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("换一个索引名、改大小写、加 IF EXISTS 或 CASCADE 都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace(
+        'DROP INDEX "warranty_claims_one_open_per_assignment"',
+        'DROP INDEX "warranty_claims_pkey"',
+      ),
+      whitelistedSql.replace("DROP INDEX", "DROP INDEX IF EXISTS"),
+      whitelistedSql.replace("DROP INDEX", "drop index"),
+      whitelistedSql.replace(
+        '"warranty_claims_one_open_per_assignment";--> statement-breakpoint',
+        '"warranty_claims_one_open_per_assignment" CASCADE;--> statement-breakpoint',
+      ),
+    ]) {
+      expect(forbiddenIn("0064_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一条 DROP TABLE 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "warranty_claims";`;
+    expect(forbiddenIn("0064_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0064 迁移依赖白名单，且按守卫 → DROP INDEX → 同名 CREATE UNIQUE INDEX 的顺序排列", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0064_"));
+    expect(files, "drizzle/ 下应有且只有一个 0064_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(0);
+    const guard = sql.indexOf("RAISE EXCEPTION");
+    const drop = sql.indexOf("DROP INDEX");
+    const create = sql.indexOf(
+      'CREATE UNIQUE INDEX "warranty_claims_one_open_per_assignment"',
+    );
+    expect(guard).toBeGreaterThanOrEqual(0);
+    expect(guard).toBeLessThan(drop);
+    expect(drop).toBeLessThan(create);
+    expect(sql.slice(create)).toContain("'reassigned'");
+    expect(sql.match(/statement-breakpoint/g)).toHaveLength(2);
+  });
+});
