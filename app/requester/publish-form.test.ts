@@ -1683,3 +1683,59 @@ describe("parsePublishForm：requiredCredentials 多选（#500）", () => {
     }
   }
 });
+
+describe("parsePublishForm：submissionToken（#1433）", () => {
+  const TOKEN = "01234567-89ab-cdef-0123-456789abcdef";
+
+  it("合法小写 UUID → ok，出现在 input.submissionToken", () => {
+    const form = validForm();
+    form.set("submissionToken", TOKEN);
+    const result = parsePublishForm(form);
+    if (result.ok) {
+      expect(result.input.submissionToken).toBe(TOKEN);
+    } else {
+      expect.unreachable(`合法令牌应通过：${JSON.stringify(result.errors)}`);
+    }
+  });
+
+  it("缺失 → ok，input 里没有 submissionToken 键（不去重）", () => {
+    const result = parsePublishForm(validForm());
+    if (result.ok) {
+      expect("submissionToken" in result.input).toBe(false);
+    } else {
+      expect.unreachable(`缺失令牌应通过：${JSON.stringify(result.errors)}`);
+    }
+  });
+
+  function expectInvalid(form: FormData) {
+    const result = parsePublishForm(form);
+    if (!result.ok) {
+      expect(result.errors.submissionToken).toBe("invalidSubmissionToken");
+    } else {
+      expect.unreachable("非法令牌应返回 ok: false");
+    }
+  }
+
+  it.each([
+    { label: "空串", value: "" },
+    { label: "只有空白", value: "   " },
+    { label: "大写 UUID", value: TOKEN.toUpperCase() },
+  ])("$label → invalidSubmissionToken", ({ value }) => {
+    const form = validForm();
+    form.set("submissionToken", value);
+    expectInvalid(form);
+  });
+
+  it("两个值 → invalidSubmissionToken", () => {
+    const form = validForm();
+    form.append("submissionToken", TOKEN);
+    form.append("submissionToken", TOKEN);
+    expectInvalid(form);
+  });
+
+  it("Blob → invalidSubmissionToken", () => {
+    const form = validForm();
+    form.set("submissionToken", new Blob([TOKEN]));
+    expectInvalid(form);
+  });
+});
