@@ -172,6 +172,9 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     // 这次插入、这次插入的外键检查等它——死锁，PG 掐掉一边，发起返修申请
     // 冒成 500（CI 上 #1685 的并发用例偶发失败）。先排队拿同一把锁，
     // 指派提交后再插，就稳定撞唯一索引、转成 WarrantyClaimAlreadyOpenError。
+    // 有意用 FOR UPDATE 而不是刚好够用的 KEY SHARE：与本文件其他路径同一
+    // 把锁、不易被后续改动破坏；raise 低频，多排一会儿队可以接受。不变量：
+    // 凡是会把 Claim 写进 partial index 状态集合的路径，都必须先锁 Assignment。
     try {
       const rows = await this.db.transaction(async (tx) => {
         await tx

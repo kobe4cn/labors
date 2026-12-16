@@ -6616,7 +6616,8 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     // 的顺序先锁 Assignment 行，等插入确实卡在锁上，再把 refused 推进
     // reassigned 并提交。插入若不先锁 Assignment 行，就会先在 partial
     // unique index 里占位、再卡在外键检查上，屏障的 UPDATE 反过来等它
-    // ——PG 报 deadlock detected，两边之一失败。
+    // ——PG 报 deadlock detected，两边之一失败。屏障用裸 SQL 只模拟加锁
+    // 顺序与状态推进，不走 assignRepair 全流程（不写返修单）。
     const clock = new FakeClock(CLAIM_NOW);
     const { job, assignment } = await acceptedAssignment(clock);
     const repo = new PostgresRepository(pool);
