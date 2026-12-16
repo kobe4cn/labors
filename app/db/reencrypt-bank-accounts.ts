@@ -165,8 +165,9 @@ async function processRow(
       }
     } catch (cryptoError) {
       result.failed.push(userId);
-      // 只打 userId 和固定文案，不打底层 error.message 之外的东西——
-      // 加解密模块的错误文案本身就不带账号（见模块头注释）。
+      // 这里接住的只有加解密模块抛的错误，它们的 message 都是模块里的固定
+      // 文案（不带账号、密文、密钥，见 bank-account-crypto.server.ts 头注释）；
+      // pg 的报错不在这个 try 里，不会走到这一行。
       error(
         `${userId}：${cryptoError instanceof Error ? cryptoError.message : String(cryptoError)}`,
       );

@@ -711,3 +711,14 @@ WHERE account_number_masked IS NULL
 「银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker」。处理
 办法和轮换一样：把回退密钥留在密钥列表后面，再跑一次
 `npm run db:reencrypt-bank-accounts`，跑完确认旧版本行数为 0 后删掉它。
+
+回退密钥占用版本 1，同一个版本号在列表里只能出现一次（重复会报「版本 1
+重复」），所以自己的密钥要用版本 2 或更大。回退密钥那一项可以这样打印出来
+（值见 `app/worker/bank-account-encryption-keys.ts` 的
+`DEV_BANK_ACCOUNT_ENCRYPTION_KEYS`）：
+
+```sh
+node -e "console.log('1:'+require('crypto').createHash('sha256').update('labors-dev-bank-account-encryption-key').digest('base64'))"
+```
+
+`.env` 里写成 `BANK_ACCOUNT_ENCRYPTION_KEYS=2:<自己的密钥>,1:<上面打印的值>`。
