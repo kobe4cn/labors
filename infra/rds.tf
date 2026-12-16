@@ -3,6 +3,11 @@
 # 由 RDS 托管进 Secrets Manager（manage_master_user_password），不进代码
 # 与 state，也不在这里写 password。
 #
+# 托管主密码的自动轮换显式关掉（aws_secretsmanager_secret_rotation，
+# rotation_enabled = false）：RDS 默认每 7 天轮换一次，而应用的
+# DATABASE_URL 是人拼好写进应用 secret 的副本，轮换后旧密码失效、
+# 应用连不上库。要换密码时按 infra/README.md 的说明手动轮换。
+#
 # 不建自定义参数组：PG 15 起默认参数组 rds.force_ssl = 1，连接强制 TLS
 #（应用侧的 TLS 配置现状与后续见 #1716，README 的 DATABASE_URL 一节）。
 
@@ -43,4 +48,12 @@ resource "aws_db_instance" "main" {
   tags = {
     Name = "${var.project}-${var.environment}-db"
   }
+}
+
+# 关掉托管主密码的自动轮换（理由见文件头）。secret_id 引用实例属性而
+# 不写死 ARN，保证在实例可用之后才生效（provider 文档「Disabling Master
+# Password Rotation」）。
+resource "aws_secretsmanager_secret_rotation" "db_master" {
+  secret_id        = aws_db_instance.main.master_user_secret[0].secret_arn
+  rotation_enabled = false
 }

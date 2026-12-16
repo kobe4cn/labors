@@ -8,6 +8,8 @@ S3 照片桶及照片 IAM 用户（3c）。单个资源的设计取舍看各 `.t
 
 ## 需要人准备
 
+- **先启用区域**：默认区域 `ap-southeast-6` 需要手动启用（opt-in），
+  建 state 桶和 init 之前先在账号里启用，步骤见「区域」一节。
 - **AWS 账号**：能建 IAM 用户、能在账号里启用 opt-in 区域（见「区域」
   一节）。手头要不要填别的账号信息？不需要——所有涉及账号 id 的地方
   都由 AWS 返回或用 `<ACCOUNT_ID>` 占位，仓库里不写。
@@ -131,8 +133,18 @@ postgresql://<DB_USERNAME>:<DB_PASSWORD>@<db_endpoint 输出>:5432/labors
 `<DB_USERNAME>` 是 `db_username` 变量的值（默认 `labors_admin`），
 `<DB_PASSWORD>` 从 `db_master_user_secret_arn` 指向的 secret 里取（RDS
 托管，控制台或 `aws secretsmanager get-secret-value`；RDS 生成的密码可能
-含 `#`、`%`、`:` 等字符，拼进连接串前要先做 URL 编码）。连接串示例不写
-`sslmode` 的取值——TLS 校验方式等人决定（#1716）。
+含 `#`、`%`、`:` 等字符，拼进连接串前要先做 URL 编码）。`db_endpoint`
+输出是不含端口的主机名，端口写一次 `:5432`。连接串示例不写 `sslmode`
+的取值——TLS 校验方式等人决定（#1716）。**在 #1716 落地之前，按上面的
+连接串连 RDS 会因为强制 TLS 被拒绝**，迁移和上线都要等它。
+
+**主密码不自动轮换**：RDS 托管的主密码默认每 7 天轮换一次，轮换后应用
+secret 里的副本就失效了，所以 `infra/rds.tf` 用
+`aws_secretsmanager_secret_rotation`（`rotation_enabled = false`）把
+自动轮换关掉。要换密码时手动做：执行
+`aws rds modify-db-instance --db-instance-identifier <实例名> --rotate-master-user-password --apply-immediately`
+让 RDS 生成新密码，从 secret 取出新密码，更新应用 secret 里的 `DATABASE_URL`，再对 Web
+和调度两个服务各执行一次 `--force-new-deployment`。
 
 ## 预估月成本
 

@@ -1428,6 +1428,13 @@ export function rdsInstanceViolations(tf: string): string[] {
   if (/\bpassword\s*=/.test(body)) {
     violations.push("写了 password（会进 state），必须用托管主密码");
   }
+  if (
+    !/\bdb_subnet_group_name\s*=\s*aws_db_subnet_group\.main\.name\b/.test(body)
+  ) {
+    violations.push(
+      "db_subnet_group_name 没有引用 aws_db_subnet_group.main：不引用会落进默认 VPC",
+    );
+  }
   const securityGroups = body.match(/\bvpc_security_group_ids\s*=\s*\[([^\]]*)\]/);
   if (securityGroups === null) {
     violations.push("没有 vpc_security_group_ids");
@@ -1443,6 +1450,44 @@ export function rdsInstanceViolations(tf: string): string[] {
     violations.push("建了自定义参数组，会绕开默认参数组的 rds.force_ssl");
   }
   return violations;
+}
+
+/**
+ * 托管主密码的自动轮换必须关掉：RDS 默认每 7 天轮换，应用 secret 里
+ * 的 DATABASE_URL 是人拼的副本，轮换后就连不上库。要有一个
+ * aws_secretsmanager_secret_rotation 指向本实例的托管 secret，且
+ * rotation_enabled = false。
+ */
+export function dbMasterRotationViolations(tf: string): string[] {
+  const disabled = resourceBlocks(
+    tf,
+    "aws_secretsmanager_secret_rotation",
+  ).some(
+    (block) =>
+      /\bsecret_id\s*=\s*aws_db_instance\.main\.master_user_secret\[0\]\.secret_arn\s*$/m.test(
+        block.body,
+      ) && /^\s*rotation_enabled\s*=\s*false\s*$/m.test(block.body),
+  );
+  return disabled
+    ? []
+    : [
+        "没有关掉托管主密码的自动轮换（aws_secretsmanager_secret_rotation 指向 aws_db_instance.main.master_user_secret[0].secret_arn 且 rotation_enabled = false）",
+      ];
+}
+
+/**
+ * db_endpoint 输出必须是不含端口的主机名（aws_db_instance 的 address）：
+ * endpoint 属性是 address:port，README 拼连接串时再加 :5432 会重复。
+ */
+export function dbEndpointOutputViolations(tf: string): string[] {
+  const block = tf.match(/^output "db_endpoint" \{\n([\s\S]*?)^\}/m);
+  if (block === null) return ["没有 db_endpoint 输出"];
+  if (!/^\s*value\s*=\s*aws_db_instance\.main\.address\s*$/m.test(block[1])) {
+    return [
+      "db_endpoint 输出不是 aws_db_instance.main.address（endpoint 带端口）",
+    ];
+  }
+  return [];
 }
 
 /**
@@ -1701,6 +1746,8 @@ describe("infra/ 约定：数据层（3c：RDS / S3 / README）", () => {
     expect(rdsInstanceViolations(tf)).toEqual([]);
     expect(dbSubnetGroupViolations(tf)).toEqual([]);
     expect(dbBackupRetentionValidationViolations(tf)).toEqual([]);
+    expect(dbMasterRotationViolations(tf)).toEqual([]);
+    expect(dbEndpointOutputViolations(tf)).toEqual([]);
   });
 
   it("照片桶：公网访问四项全堵、BucketOwnerEnforced、默认加密、版本化由变量开关、策略拒绝非 TLS", () => {
@@ -1736,11 +1783,60 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
     "  multi_az                = var.db_multi_az",
     "  backup_retention_period = var.db_backup_retention_days",
     "  manage_master_user_password = true",
+    "  db_subnet_group_name        = aws_db_subnet_group.main.name",
     "  vpc_security_group_ids      = [aws_security_group.rds.id]",
     "}",
   ].join("\n");
 
+  const ROTATION_OFF = [
+    'resource "aws_secretsmanager_secret_rotation" "db_master" {',
+    "  secret_id        = aws_db_instance.main.master_user_secret[0].secret_arn",
+    "  rotation_enabled = false",
+    "}",
+  ].join("\n");
+
+  const ENDPOINT_OUTPUT = [
+    'output "db_endpoint" {',
+    '  description = "主机名"',
+    "  value       = aws_db_instance.main.address",
+    "}",
+  ].join("\n");
+
   it.each([
+    [
+      "实例没引用子网组（会落进默认 VPC）",
+      RDS_SAFE.replace(
+        "  db_subnet_group_name        = aws_db_subnet_group.main.name\n",
+        "",
+      ),
+      rdsInstanceViolations,
+      "db_subnet_group_name",
+    ],
+    [
+      "托管主密码的自动轮换没关（rotation_enabled = true）",
+      ROTATION_OFF.replace(
+        "rotation_enabled = false",
+        "rotation_enabled = true",
+      ),
+      dbMasterRotationViolations,
+      "自动轮换",
+    ],
+    ["没有关轮换的资源", RDS_SAFE, dbMasterRotationViolations, "自动轮换"],
+    [
+      "轮换资源指向别的 secret",
+      ROTATION_OFF.replace(
+        "aws_db_instance.main.master_user_secret[0].secret_arn",
+        "aws_secretsmanager_secret.app.arn",
+      ),
+      dbMasterRotationViolations,
+      "自动轮换",
+    ],
+    [
+      "db_endpoint 输出用了带端口的 endpoint",
+      ENDPOINT_OUTPUT.replace(".address", ".endpoint"),
+      dbEndpointOutputViolations,
+      "address",
+    ],
     [
       "关掉删除保护",
       RDS_SAFE.replace("deletion_protection     = true", "deletion_protection     = false"),
@@ -1946,6 +2042,8 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
   });
 
   it("干净文本不误报：完整的 3c 资源与注释里提到的资源名", () => {
+    expect(dbMasterRotationViolations(ROTATION_OFF)).toEqual([]);
+    expect(dbEndpointOutputViolations(ENDPOINT_OUTPUT)).toEqual([]);
     const clean = [
       RDS_SAFE,
       "",

@@ -81,8 +81,8 @@ output "oneoff_task_definition_family" {
 # ── 3c：数据层（RDS / S3）────────────────────────────────────────────
 
 output "db_endpoint" {
-  description = "RDS 实例地址：拼 DATABASE_URL 用。"
-  value       = aws_db_instance.main.endpoint
+  description = "RDS 实例主机名（不含端口，端口固定 5432）：拼 DATABASE_URL 用。"
+  value       = aws_db_instance.main.address
 }
 
 output "db_master_user_secret_arn" {
