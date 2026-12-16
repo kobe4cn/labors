@@ -12,6 +12,8 @@ const zhCN: Record<keyof typeof enWorkerWarrantyRepair, string> = {
   "worker.warrantyRepair.title": "返修单",
   "worker.warrantyRepair.job": "工单",
   "worker.warrantyRepair.suburb": "所在城区",
+  "worker.warrantyRepair.address": "地址",
+  "worker.warrantyRepair.addressPurged": "地址已按保留期清除，请联系运营。",
   "worker.warrantyRepair.fee": "返修费",
   "worker.warrantyRepair.feeHelp": "由平台出资，发单方确认返修后支付。",
   "worker.warrantyRepair.status": "状态",

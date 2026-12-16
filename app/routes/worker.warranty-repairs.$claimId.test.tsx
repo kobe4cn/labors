@@ -225,9 +225,9 @@ async function loadAsAssignee() {
   });
   return {
     ...route,
-    /** 本人打开本页（页面请求）的 loader 结果。 */
-    open: async (claimId: string) =>
-      runLoaderOk(route.loader, loaderArgsOf(claimId, await cookie())),
+    /** 本人打开本页（页面请求）的 loader 结果；suffix 传 ".data" 是数据请求。 */
+    open: async (claimId: string, suffix = "") =>
+      runLoaderOk(route.loader, loaderArgsOf(claimId, await cookie(), suffix)),
     /** 本人提交返修，默认是页面上那个按钮发出的表单。 */
     submit: async (
       claimId: string,
@@ -318,6 +318,10 @@ describe("/worker/warranty-repairs/:claimId 门禁（验收标准 1）", () => {
         expect(outcome.status, suffix || "页面请求").toBe(404);
         expect(outcome.thrown, suffix || "页面请求").toBe(true);
         expect(outcome.body, suffix || "页面请求").toBeNull();
+        // 响应体是 null：再确认一次里面连地址字符串都没有（#1596）。
+        expect(JSON.stringify(outcome.body), suffix || "页面请求").not.toContain(
+          "Main Street",
+        );
       }
       await expectStillAssigned(claimId);
     });
@@ -513,20 +517,22 @@ describe("脏 claimId（验收标准 1）：404，不是 500，也没碰库", ()
 
 const ENDED_AT = new Date("2027-01-10T07:00:00.000Z");
 
-/** 已经不在 assigned 的返修单，以及页面上对应的状态文案。 */
+/** 已经不在 assigned 的返修单，以及页面上对应的状态文案。#1596 把
+ *  submitted 从这里挪走：它还在进行中，地址要单独断言仍然可见；
+ *  completed 用 completeRepair（先提交、Requester 确认）造出来。 */
 const ENDED_REPAIRS: ReadonlyArray<
   readonly [
     string,
     string,
     string,
-    (repairId: string) => Promise<unknown>,
+    (claimId: string, repairId: string) => Promise<unknown>,
   ]
 > = [
   [
     "cancelled",
     "Cancelled",
     "已取消",
-    (repairId) =>
+    (_claimId, repairId) =>
       claimStore().releaseRepair(
         repairId,
         "cancelled",
@@ -538,14 +544,22 @@ const ENDED_REPAIRS: ReadonlyArray<
     "timedOut",
     "Timed out",
     "超时",
-    (repairId) =>
+    (_claimId, repairId) =>
       claimStore().releaseRepair(repairId, "timedOut", ENDED_AT),
   ],
   [
-    "submitted",
-    "Submitted",
-    "已提交",
-    (repairId) => claimStore().submitRepair(repairId, ENDED_AT),
+    "completed",
+    "Completed",
+    "已完成",
+    async (claimId, repairId) => {
+      await claimStore().submitRepair(repairId, ENDED_AT);
+      await claimStore().completeRepair(
+        claimId,
+        { status: "closed", closedAt: ENDED_AT },
+        // 账本条目给空：这里只关心状态流转和地址收回（记账在 core 测）。
+        [],
+      );
+    },
   ],
 ];
 
@@ -704,7 +718,7 @@ describe.each(ENDED_REPAIRS)("返修单已是 %s", (status, enLabel, zhLabel, en
   it("页面：状态文案恰好一处，没有「Submit repair」按钮（验收标准 2）", async () => {
     const { Page, open } = await loadAsAssignee();
     const { claimId, repairId } = await seedReassignedRepair();
-    await end(repairId);
+    await end(claimId, repairId);
 
     const html = await renderPage(Page, (await open(claimId)).body);
 
@@ -716,7 +730,7 @@ describe.each(ENDED_REPAIRS)("返修单已是 %s", (status, enLabel, zhLabel, en
   it("zh-CN 页面：状态文案恰好一处，没有「提交返修」按钮（验收标准 3）", async () => {
     const { Page, open } = await loadAsAssignee();
     const { claimId, repairId } = await seedReassignedRepair();
-    await end(repairId);
+    await end(claimId, repairId);
     await workerRouteState.repo!.updateUserLang("worker-2", "zh-CN");
 
     const html = await renderPage(Page, (await open(claimId)).body);
@@ -726,10 +740,30 @@ describe.each(ENDED_REPAIRS)("返修单已是 %s", (status, enLabel, zhLabel, en
     expect(html).not.toContain('type="submit"');
   });
 
+  it("地址收回（#1596，验收标准 1）：页面请求与 .data 都没有 address / mapUrl 键，页面只剩城区、没有地图链接", async () => {
+    const { Page, open } = await loadAsAssignee();
+    const { claimId, repairId } = await seedReassignedRepair();
+    await end(claimId, repairId);
+
+    for (const suffix of ["", ".data"]) {
+      const body = (await open(claimId, suffix)).body as object;
+      expect(body, suffix || "页面请求").not.toHaveProperty("address");
+      expect(body, suffix || "页面请求").not.toHaveProperty("mapUrl");
+      expect(body, suffix || "页面请求").not.toHaveProperty("addressPurged");
+    }
+
+    const html = await renderPage(Page, (await open(claimId)).body);
+    // 先断言城区行存在且唯一，再断言街道不出现（#1101）；「Open in Maps」
+    // 链接一次都不出现（split 长度 1）。
+    expect(html.split(">Suburb</dt>")).toHaveLength(2);
+    expect(html).not.toContain("Main Street");
+    expect(html.split(">Open in Maps</a>")).toHaveLength(1);
+  });
+
   it("直接 POST 提交：409 conflict，返修单原样", async () => {
     const { submit } = await loadAsAssignee();
     const { claimId, repairId } = await seedReassignedRepair();
-    await end(repairId);
+    await end(claimId, repairId);
     const before = await currentRepair(claimId);
     expect(before.status).toBe(status);
     const ledgerBefore = await currentLedgerCount();
@@ -741,6 +775,83 @@ describe.each(ENDED_REPAIRS)("返修单已是 %s", (status, enLabel, zhLabel, en
     expect(outcome.body).toEqual({ error: "conflict" });
     expect(await currentRepair(claimId)).toEqual(before);
     expect(await currentLedgerCount()).toBe(ledgerBefore);
+  });
+});
+
+describe("返修单的门牌地址（#1596，验收标准 1）", () => {
+  // 造数 seedReassignedRepair → seedOpenJob 的地址（app/test/worker-routes.ts）。
+  const FULL_ADDRESS = "12 Main Street, Mt Wellington, Auckland, 1060";
+  // 页面标记里 & 转义成 &amp;；.data 里的 mapUrl 是原值（& 不转义）。
+  const MAP_URL_ATTR =
+    "https://www.google.com/maps/search/?api=1&amp;query=12%20Main%20Street%2C%20Mt%20Wellington%2C%20Auckland%2C%201060";
+  const MAP_URL_DATA = MAP_URL_ATTR.replace("&amp;", "&");
+
+  /** 「Address」明细行的 <dd> 内容：先断言 <dt> 恰好一个（#1101），再取
+   *  它后面那段来断地址与链接，不整页搜字。 */
+  function addressRow(html: string): string {
+    const parts = html.split(">Address</dt>");
+    expect(parts, "恰好一个「Address」明细行").toHaveLength(2);
+    const after = parts[1] ?? "";
+    return after.slice(0, after.indexOf("</dd>"));
+  }
+
+  it("assigned：页面请求与 .data 都下发 address / mapUrl，页面有「Address」行、完整地址和 Open in Maps 链接", async () => {
+    const { Page, open } = await loadAsAssignee();
+    const { claimId } = await seedReassignedRepair();
+
+    for (const suffix of ["", ".data"]) {
+      const body = (await open(claimId, suffix)).body as object;
+      expect(body, suffix || "页面请求").toMatchObject({
+        address: FULL_ADDRESS,
+        mapUrl: MAP_URL_DATA,
+      });
+    }
+
+    const html = await renderPage(Page, (await open(claimId)).body);
+    const row = addressRow(html);
+    expect(row).toContain(FULL_ADDRESS);
+    expect(row).toContain(`href="${MAP_URL_ATTR}"`);
+    expect(row).toContain(">Open in Maps</a>");
+  });
+
+  it("submitted：返修还没结束，地址和地图链接仍然可见", async () => {
+    const { Page, open } = await loadAsAssignee();
+    const { claimId, repairId } = await seedReassignedRepair();
+    await claimStore().submitRepair(repairId, ENDED_AT);
+
+    const body = (await open(claimId)).body as object;
+    expect(body).toMatchObject({
+      status: "submitted",
+      address: FULL_ADDRESS,
+    });
+    const html = await renderPage(Page, body);
+    const row = addressRow(html);
+    expect(row).toContain(FULL_ADDRESS);
+    expect(row).toContain(`href="${MAP_URL_ATTR}"`);
+  });
+
+  it("地址已按保留期清除：只提示联系运营，不下发地址与地图链接", async () => {
+    const { Page, open } = await loadAsAssignee();
+    const { job, claimId } = await seedReassignedRepair();
+    // ADR 0017「保存期限」：Job 地址的 90 天清空尚未实现，清空后 PG 读出
+    // 来没有 addressStreet 键——造数直接删键，模拟清空后的读取结果。
+    delete job.addressStreet;
+    await workerRouteState.repo!.updateJob(job);
+
+    for (const suffix of ["", ".data"]) {
+      const body = (await open(claimId, suffix)).body as object;
+      expect(body, suffix || "页面请求").not.toHaveProperty("address");
+      expect(body, suffix || "页面请求").not.toHaveProperty("mapUrl");
+      expect(body, suffix || "页面请求").toHaveProperty("addressPurged", true);
+    }
+
+    const html = await renderPage(Page, (await open(claimId)).body);
+    const row = addressRow(html);
+    expect(row).toContain(
+      "Address cleared under the retention period. Please contact Operations.",
+    );
+    expect(row).not.toContain("Main Street");
+    expect(html.split(">Open in Maps</a>")).toHaveLength(1);
   });
 });
 
@@ -790,6 +901,8 @@ const PINNED_TEXTS: ReadonlyArray<readonly [string, string, string]> = [
   ["worker.warrantyRepair.title", "Warranty repair", "返修单"],
   ["worker.warrantyRepair.job", "Job", "工单"],
   ["worker.warrantyRepair.suburb", "Suburb", "所在城区"],
+  ["worker.warrantyRepair.address", "Address", "地址"],
+  ["worker.warrantyRepair.addressPurged", "Address cleared under the retention period. Please contact Operations.", "地址已按保留期清除，请联系运营。"],
   ["worker.warrantyRepair.fee", "Repair fee", "返修费"],
   ["worker.warrantyRepair.feeHelp", "Paid by the platform when the requester confirms the repair.", "由平台出资，发单方确认返修后支付。"],
   ["worker.warrantyRepair.status", "Status", "状态"],
@@ -826,17 +939,20 @@ describe("文案与说明翻译（验收标准 3）", () => {
 
     const { body } = await open(claimId);
 
-    // 下发的字段只有这些——没有 street / postcode / city（值为 undefined 的
-    // translated 在序列化时会被丢掉，这里同样不计）。
+    // 下发的字段只有这些——assigned 的门牌地址按 #1596 经 address /
+    // mapUrl 下发（值为 undefined 的 translated 在序列化时会被丢掉，
+    // 这里同样不计）。
     const sent = Object.fromEntries(
       Object.entries(body as object).filter(([, value]) => value !== undefined),
     );
     expect(Object.keys(sent).sort()).toEqual([
+      "address",
       "canSubmit",
       "claimId",
       "description",
       "fee",
       "lang",
+      "mapUrl",
       "repairId",
       "status",
       "statusLabel",
@@ -847,6 +963,9 @@ describe("文案与说明翻译（验收标准 3）", () => {
       lang: "en",
       title: "Fix kitchen tap",
       suburb: "Mt Wellington",
+      address: "12 Main Street, Mt Wellington, Auckland, 1060",
+      mapUrl:
+        "https://www.google.com/maps/search/?api=1&query=12%20Main%20Street%2C%20Mt%20Wellington%2C%20Auckland%2C%201060",
       fee: "NZ$50.00",
       status: "assigned",
       statusLabel: "Assigned",
@@ -864,6 +983,8 @@ describe("文案与说明翻译（验收标准 3）", () => {
       "Fix kitchen tap",
       "Suburb",
       "Mt Wellington",
+      "Address",
+      "12 Main Street, Mt Wellington, Auckland, 1060",
       "Repair fee",
       "NZ$50.00",
       "Status",
@@ -876,8 +997,9 @@ describe("文案与说明翻译（验收标准 3）", () => {
     expect(buttonTagsByName(html, "Submit repair")).toHaveLength(1);
     expect(html).not.toContain(t("en", "common.translation.machineTranslated"));
     expect(html).not.toContain(t("en", "common.translation.showOriginal"));
-    // 地址只到城区：街道门牌不下发、不出现在页面上。
-    expect(html).not.toContain("Main Street");
+    // 门牌地址（#1596）：「Address」行和「Open in Maps」链接各恰好一处。
+    expect(html.split(">Address</dt>")).toHaveLength(2);
+    expect(html.split(">Open in Maps</a>")).toHaveLength(2);
   });
 
   it("zh-CN：界面是中文，英文说明显示机器翻译（带机器翻译标记、可看原文）", async () => {
@@ -903,6 +1025,9 @@ describe("文案与说明翻译（验收标准 3）", () => {
       "Fix kitchen tap",
       "所在城区",
       "Mt Wellington",
+      "地址",
+      "12 Main Street, Mt Wellington, Auckland, 1060",
+      "在地图中打开",
       "返修费",
       formatNzd(5000, "zh-CN"),
       "状态",
@@ -917,7 +1042,9 @@ describe("文案与说明翻译（验收标准 3）", () => {
     }
     expect(buttonTagsByName(html, "提交返修")).toHaveLength(1);
     expect(buttonTagsByName(html, "Submit repair")).toHaveLength(0);
-    expect(html).not.toContain("Main Street");
+    // 门牌地址（#1596）：中文页同样下发，「地址」行和地图链接各恰好一处。
+    expect(html.split(">地址</dt>")).toHaveLength(2);
+    expect(html.split(">在地图中打开</a>")).toHaveLength(2);
   });
 
   it("en 的 Worker 看中文说明：显示译文、机器翻译标记与原文", async () => {

@@ -10921,11 +10921,11 @@ test.describe.serial("主链路", () => {
   //（#1546；Claim id、手机号、Job 标题都换一套）：财务另派 worker-2、NZ$50
   // 后，worker-2 从「我的工单」列表的 Repairs 分组点进返修单页（列表入口是
   // #1594 接上的：分组标题恰好一个、卡片恰好一张，带 Job 标题、NZ$50.00 和
-  // 状态），看到 Job 标题、城区、返修费和说明，提交后状态 Submitted，回列表
-  // 卡片状态也是 Submitted；原 Worker 打开同一地址 404、列表里没有 Repairs
-  // 分组。提交不写账本（返修费等 Requester 确认才付），排在最后不影响前面
-  // 的金额断言。
-  test("被另派的 Worker 从「我的工单」列表的 Repairs 分组进返修单页并提交：列表卡片有 Job 标题、返修费和状态，详情有标题、城区、返修费和说明，没有门牌街道，提交后状态 Submitted，原 Worker 列表没有该分组、详情 404（#1593）", async ({
+  // 状态），看到 Job 标题、城区、门牌地址（#1596：进行中下发，带 Open in
+  // Maps 链接）和说明，提交后地址仍在、状态 Submitted，回列表卡片状态也是
+  // Submitted；原 Worker 打开同一地址 404、列表里没有 Repairs 分组。提交不
+  // 写账本（返修费等 Requester 确认才付），排在最后不影响前面的金额断言。
+  test("被另派的 Worker 从「我的工单」列表的 Repairs 分组进返修单页并提交：列表卡片有 Job 标题、返修费和状态，详情有标题、城区、门牌地址（带 Open in Maps 链接）和说明，提交后地址仍在、状态 Submitted，原 Worker 列表没有该分组、详情 404（#1593）", async ({
     browser,
   }) => {
     const claimWorkerPhone = "+64210000163";
@@ -11054,10 +11054,19 @@ test.describe.serial("主链路", () => {
     });
     await expect(submit).toHaveCount(1);
 
-    // 门牌街道和邮编不下发（ADR 0009 / #40：Acceptance 之前只给城区）：上面
-    // 已断言城区行唯一，这里断言街道门牌、邮编在页面上为 0。
-    await expect(worker2.getByText("1 Smoke Test Lane")).toHaveCount(0);
-    await expect(worker2.getByText("1060", { exact: true })).toHaveCount(0);
+    // 门牌地址（#1596，ADR 0017「返修单被指派人」）：assigned 时下发给被
+    // 指派的 Worker——「Address」一行含街道门牌和邮编（同一格里还有下面
+    // 断言的链接文字，按 toContainText 断），旁边恰好一个
+    // 「Open in Maps」链接，指向 Google Maps 的地址搜索。
+    await expect(cell(detailRows, "Address")).toContainText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    const openInMaps = worker2.getByRole("link", { name: "Open in Maps" });
+    await expect(openInMaps).toHaveCount(1);
+    await expect(openInMaps).toHaveAttribute(
+      "href",
+      /^https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=/,
+    );
 
     // 3. 切到 zh-CN：页标题「返修单」恰好一个，状态「已指派」，按钮「提交返
     //    修」恰好一个，英文按钮和状态不出现。
@@ -11093,6 +11102,11 @@ test.describe.serial("主链路", () => {
     await expect(pageTitle).toHaveCount(1);
     await expect(cell(detailRows, "Status")).toHaveText(/^Submitted$/);
     await expect(submit).toHaveCount(0);
+    // 提交后地址仍在（submitted 还在进行中，#1596），原 Worker 之外的人
+    // 仍看不到（下一步单独验 404）。
+    await expect(cell(detailRows, "Address")).toContainText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
     await worker2
       .locator("nav[aria-label]")
       .getByRole("link", { name: "Assignments", exact: true })
@@ -11160,7 +11174,7 @@ test.describe.serial("主链路", () => {
   // PAYABLE:worker-2、RECOVERY:<原 Worker> → GUARANTEE，各 5000）；确认
   // 之前这张单的账本条数不变。验收会给新 Worker 多出一笔 Payout、确认会
   // 记账，所以排在主链路最后，不影响前面 Payout / Recovery 的金额断言。
-  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变（#1595）", async () => {
+  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变，确认后 worker-2 的返修单页不再有门牌地址（#1595、#1596）", async () => {
     const claimWorkerPhone = "+64210000164";
     const claimWorker = await repo.createUser({
       phone: claimWorkerPhone,
@@ -11411,6 +11425,27 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Warranty Claim closed")).toHaveCount(0);
     await switchLang(requester, "en", detailUrl);
     await expect(closedStatus).toBeVisible();
+
+    // 9. 门牌地址收回（#1596，ADR 0017「返修单被指派人」）：确认后返修单
+    //    completed，worker-2 重新打开返修单页——状态 Completed，城区那一行
+    //    恰好一个，「Address」行、街道门牌和「Open in Maps」链接都为 0；
+    //    .data 响应（就是 loader 返回值）里也没有 address / mapUrl 键和
+    //    街道门牌。
+    await worker2.goto(repairUrl);
+    await expect(cell(detailRows, "Status")).toHaveText(/^Completed$/);
+    await expect(cell(detailRows, "Suburb")).toHaveText(/^Mount Wellington$/);
+    await expect(cell(detailRows, "Address")).toHaveCount(0);
+    await expect(worker2.getByText("1 Smoke Test Lane")).toHaveCount(0);
+    await expect(
+      worker2.getByRole("link", { name: "Open in Maps" }),
+    ).toHaveCount(0);
+    const endedData = await worker2.request.get(`${repairUrl}.data`);
+    expect(endedData.status()).toBe(200);
+    const endedBody = await endedData.text();
+    expect(endedBody).toContain("Mount Wellington");
+    expect(endedBody).not.toContain("Smoke Test Lane");
+    expect(endedBody).not.toContain('"mapUrl"');
+    expect(endedBody).not.toContain('"address"');
   });
 
   // #1614（票面 Browser check 的沉淀）：Requester 一侧的打回记录。Requester

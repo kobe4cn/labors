@@ -5,9 +5,11 @@
 // 返修单变 submitted，等 Requester 确认；返修费在确认后才入账，提交不记账）。
 // 门禁：只有返修单上的 Worker 能看、能提交——别的 Worker（含原 Worker）和
 // Claim 不存在都是 404（不泄漏 Claim 是否存在）；Requester / Operator 403。
-// 隐私（ADR 0009 / #40）：Worker 在 Acceptance 之前只该看到城区——loader 只
-// 下发 Job 标题和 addressSuburb，不下发 street / postcode；Job 查询放在归属
-// 校验之后，走仓库（commands.getJob 对本人无关的 Job 返回 undefined）。
+// 隐私（ADR 0009 / #40，#1596 扩展见 ADR 0017「返修单被指派人」）：门牌
+// 地址只在返修单进行中（assigned / submitted）下发给被指派的 Worker（返修
+// 要上门，「成交后给接单 Worker」扩展到返修单的被指派人），结束后收回、
+// 只剩城区；地址已按保留期清除时只提示联系运营。Job 查询放在归属校验
+// 之后，走仓库（commands.getJob 对本人无关的 Job 返回 undefined）。
 // 提交表单带回页面看到的那张返修单 id，与当前最新一张不一致就 409：Worker
 // 是按页面上的返修费提交的，不能替他提交没见过的返修单（取消后另派给同一
 // 个人时会换一张，#1546 / #1586）。先例：抢单表单的 expectedPrice、财务取消
@@ -27,15 +29,17 @@ import type { Route } from "./+types/worker.warranty-repairs.$claimId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { isPlausibleId } from "../core/ids";
+import { mapSearchUrl } from "../core/map-link";
 import {
   getServerMarketplace,
   getServerWarrantyClaimStore,
   getServerWarrantyClaims,
 } from "../core/marketplace.server";
+import { repairAddressFor } from "../core/warranty-repair-address";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { singleString } from "../operator/category-form";
@@ -59,6 +63,32 @@ type FormResult = { error: FormError };
 
 function notFound(): never {
   throw data(null, { status: 404 });
+}
+
+/** 地址行：四字段滤掉 undefined / 空串后用 ", " 拼成一行。loader 拼地图
+ *  链接和页面显示地址用同一个函数（写法照抄 worker.assignments.$assignmentId
+ *  的私有同名函数，不抽公共组件：两边各自维护、少改一个文件）。 */
+function addressLineOf(parts: Array<string | null | undefined>): string {
+  return parts
+    .filter((part) => part !== null && part !== undefined && part !== "")
+    .join(", ");
+}
+
+/** 在地图中打开：地址行下方的 Google Maps 跳转链接（写法照抄
+ *  worker.assignments.$assignmentId 的私有同名组件）。新标签页打开、
+ *  noopener noreferrer；地址只在用户点击时发给 Google，服务端不调
+ *  Google，也不把地址或链接写进日志。 */
+function OpenInMapsLink({ href, lang }: { href: string; lang: Lang }) {
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="mt-1 -mb-3 flex w-fit min-h-11 items-center font-medium text-primary hover:underline"
+    >
+      {t(lang, "worker.assignment.openInMaps")}
+    </a>
+  );
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -88,13 +118,42 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     claim.description,
     lang,
   );
+  // 门牌地址（#1596，ADR 0017「返修单被指派人」）：判定在
+  // repairAddressFor——进行中（assigned / submitted）下发主地址，结束
+  // （completed / timedOut / cancelled）收回、返回值里没有 address /
+  // mapUrl 键（.data 就是 loader 返回值，不带键才是不下发），已按保留期
+  // 清除时只带 addressPurged。地址行与地图链接的 query 用同一串
+  // （addressLineOf）；mapSearchUrl 拼不出（旧数据带控制字符等）时是
+  // null，页面只少一个链接、地址照常显示。
+  const repairAddress = repairAddressFor(repair, user.id, job);
+  const addressLine =
+    repairAddress === null || repairAddress === "purged"
+      ? null
+      : addressLineOf([
+          repairAddress.street,
+          repairAddress.suburb,
+          repairAddress.city,
+          repairAddress.postcode,
+        ]);
+  let addressKeys: {
+    address?: string;
+    mapUrl?: string | null;
+    addressPurged?: true;
+  } = {};
+  if (repairAddress === "purged") {
+    addressKeys = { addressPurged: true };
+  } else if (addressLine !== null) {
+    addressKeys = { address: addressLine, mapUrl: mapSearchUrl(addressLine) };
+  }
   return {
     lang,
     claimId,
     repairId: repair.id,
-    // 只给标题和城区：street / postcode 是受限字段，不下发。
+    // 标题和城区谁都给；street / postcode 只在上面地址规则放行时经
+    // addressKeys 下发，不单独下发。
     title: job.title,
     suburb: job.addressSuburb,
+    ...addressKeys,
     fee: formatNzd(repair.fee, lang),
     status: repair.status,
     statusLabel: t(lang, `worker.warrantyRepair.status.${repair.status}`),
@@ -201,6 +260,9 @@ export default function WorkerWarrantyRepairPage() {
     repairId,
     title,
     suburb,
+    address,
+    mapUrl,
+    addressPurged,
     fee,
     status,
     statusLabel,
@@ -236,6 +298,24 @@ export default function WorkerWarrantyRepairPage() {
           <DetailRow label={t(lang, "worker.warrantyRepair.suburb")}>
             {suburb}
           </DetailRow>
+          {/* 门牌地址（#1596）：只在返修单进行中下发（地址行 + 在地图中
+              打开）；已按保留期清除时只提示联系运营。结束态两个键都没有，
+              这两行都不出现，页面只剩城区。 */}
+          {address !== undefined ? (
+            <DetailRow label={t(lang, "worker.warrantyRepair.address")}>
+              <p>
+                {address}
+                {mapUrl !== null && mapUrl !== undefined ? (
+                  <OpenInMapsLink href={mapUrl} lang={lang} />
+                ) : null}
+              </p>
+            </DetailRow>
+          ) : null}
+          {addressPurged === true ? (
+            <DetailRow label={t(lang, "worker.warrantyRepair.address")}>
+              {t(lang, "worker.warrantyRepair.addressPurged")}
+            </DetailRow>
+          ) : null}
           <DetailRow label={t(lang, "worker.warrantyRepair.fee")}>
             <span className="font-semibold tabular-nums">{fee}</span>
           </DetailRow>
