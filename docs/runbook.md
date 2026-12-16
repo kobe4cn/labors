@@ -639,19 +639,22 @@ CPU 平均使用率连续 3 轮（各 5 分钟，共 15 分钟）高于 80%。�
 第一步处理：看 RDS 的 Performance Insights（或开慢查询日志）定位吃
 CPU 的查询——缺索引、全表扫描、长事务堆积；负载确实来自业务增长就升
 实例规格（换 `db_instance_class` 记得同步 `monitoring-rds.tf` 里连接数
-告警的内存映射）。
+告警的 max_connections 登记表）。
 
 ### 告警 `rds-connections-high`
 
-连接数（DatabaseConnections）高于估算 max_connections 的 80%。没建
-参数组，max_connections 是 PG 默认公式
-`LEAST(DBInstanceClassMemory/9531392, 5000)`，阈值按实例规格的标称内存
-代入公式再打八折（DBInstanceClassMemory 略小于标称内存，算是偏高估，
-阈值就略宽松）。
+连接数（DatabaseConnections）高于 max_connections 的 80%。没建参数组，
+max_connections 是 PG 默认公式 `LEAST(DBInstanceClassMemory/9531392, 5000)`，
+但 DBInstanceClassMemory 是扣掉操作系统与 RDS 管理进程后的内存，小规格
+扣得多，不能拿标称内存代入（`db.t4g.micro` 代标称 1 GiB 算出 112，实际
+约 79）。所以 `monitoring-rds.tf` 直接按规格登记 max_connections 再打
+八折：micro 79（推算，阈值 63）、small 191、medium 402（同内存档 t3 的
+第三方实测）。
+上线后第一件事：连上实例跑 `SHOW max_connections;`，与登记值不同就把
+实测值回填进 `rds_max_connections` 再 apply。
 第一步处理：数一下连接从哪来——Web 每个任务的 pg Pool 默认 10 个连接
-×任务数，加上调度进程与 oneoff 任务的连接，与 max_connections（
-`db.t4g.micro` 约 112，阈值 90）核对；连接确实快耗尽就调小 Pool、缩
-任务数或升实例规格，升规格要同步内存映射。
+×任务数，加上调度进程与 oneoff 任务的连接，与 max_connections 核对；
+连接确实快耗尽就调小 Pool、缩任务数或升实例规格，升规格要同步登记表。
 
 ## Stripe 收款配置（#1180）
 

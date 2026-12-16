@@ -3363,7 +3363,7 @@ describe("infra/ 约定：RDS 告警与告警总表（5e，#1743）", () => {
     expect(body).toMatch(/\bthreshold\s*=\s*80\b/);
   });
 
-  it("连接数告警：Maximum 1 分钟 × 5 轮，阈值按规格内存估 max_connections 打八折，规格没登记 plan 直接报错", () => {
+  it("连接数告警：Maximum 1 分钟 × 5 轮，阈值按规格登记的 max_connections 打八折，规格没登记 plan 直接报错", () => {
     const body = resourceBlocks(readRdsTf(), "aws_cloudwatch_metric_alarm").find(
       (alarm) => alarm.name === "rds_connections_high",
     )!.body;
@@ -3374,13 +3374,14 @@ describe("infra/ 约定：RDS 告警与告警总表（5e，#1743）", () => {
     expect(body).toMatch(/threshold\s*=\s*local\.rds_connections_threshold/);
 
     const locals = /locals\s*\{([\s\S]*?)\n\}/.exec(readRdsTf())![1];
-    // 现役规格都要登记标称内存；lookup 不给默认值，换了没登记的规格
-    // plan 直接报错、逼着补映射。
-    expect(locals).toMatch(/"db\.t4g\.micro"\s*=\s*1073741824/);
-    expect(locals).toMatch(/"db\.t4g\.small"\s*=\s*2147483648/);
-    expect(locals).toMatch(/"db\.t4g\.medium"\s*=\s*4294967296/);
+    // 现役规格都要登记 max_connections（不是标称内存：小规格扣掉的保留
+    // 内存多，代标称内存会高估到阈值高过真实上限）；lookup 不给默认值，
+    // 换了没登记的规格 plan 直接报错、逼着补映射。
+    expect(locals).toMatch(/"db\.t4g\.micro"\s*=\s*79\b/);
+    expect(locals).toMatch(/"db\.t4g\.small"\s*=\s*191\b/);
+    expect(locals).toMatch(/"db\.t4g\.medium"\s*=\s*402\b/);
     expect(locals).toMatch(
-      /rds_connections_threshold\s*=\s*floor\(lookup\(local\.rds_instance_memory_bytes,\s*var\.db_instance_class\)\s*\/\s*9531392\s*\*\s*0\.8\)/,
+      /rds_connections_threshold\s*=\s*floor\(lookup\(local\.rds_max_connections,\s*var\.db_instance_class\)\s*\*\s*0\.8\)/,
     );
     expect(locals).not.toMatch(/lookup\([^)]*var\.db_instance_class\s*,/);
   });

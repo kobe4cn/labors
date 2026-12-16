@@ -16,17 +16,21 @@ locals {
   rds_free_storage_threshold_bytes = var.db_allocated_storage * 0.2 * 1024 * 1024 * 1024
 
   # 连接数阈值：没建参数组，max_connections 是 PG 默认公式
-  # LEAST(DBInstanceClassMemory/9531392, 5000)。DBInstanceClassMemory 略
-  # 小于标称内存，用标称内存代入算是偏高估，阈值就略宽松一点。规格 →
-  # 标称内存字节，lookup 不给默认值——换了没登记的规格 plan 直接报错，
-  # 逼着把新规格的内存补进来。
-  rds_instance_memory_bytes = {
-    "db.t4g.micro"  = 1073741824
-    "db.t4g.small"  = 2147483648
-    "db.t4g.medium" = 4294967296
+  # LEAST(DBInstanceClassMemory/9531392, 5000)，但 DBInstanceClassMemory
+  # 是扣掉操作系统与 RDS 管理进程后的内存，小规格扣得多（2 GiB 规格实测
+  # 191，按标称内存算是 225）。代标称内存会高估到阈值高过真实上限、告警
+  # 永远不响，所以直接登记各规格的 max_connections：small / medium 取同
+  # 内存档 t3 的第三方实测（PG 17、默认参数组），micro 没有实测，按 AWS
+  # 文档里 MySQL 例子的扣减量推算约 79。上线后在实例上跑
+  # SHOW max_connections; 用实测值回填（见 runbook）。lookup 不给默认
+  # 值——换了没登记的规格 plan 直接报错，逼着把新规格补进来。
+  rds_max_connections = {
+    "db.t4g.micro"  = 79
+    "db.t4g.small"  = 191
+    "db.t4g.medium" = 402
   }
 
-  rds_connections_threshold = floor(lookup(local.rds_instance_memory_bytes, var.db_instance_class) / 9531392 * 0.8)
+  rds_connections_threshold = floor(lookup(local.rds_max_connections, var.db_instance_class) * 0.8)
 }
 
 # 剩余存储低于初始分配的 20%：快满了。自动扩容要等剩余不足 10% 才触发，
