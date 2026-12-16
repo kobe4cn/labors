@@ -1,6 +1,7 @@
 // /login 渲染测试：选角色状态有小标题（字典 auth.role.title），#74 review 意见。
 // #900 补：短信发送失败提示（action 返回 sms_failed）和发码按钮的加载状态。
 // #1610 补：验证码步骤的 dev 取码提示只在 DEV 下显示。
+// #1735 补：选角色步骤的同意条款说明（在角色按钮之前）和登录页底部的公开页脚。
 // createRoutesStub 的初始渲染只有 idle 的 navigation，加载状态靠 mock
 // useNavigation 切出 submitting（其余导出原样保留，只覆盖这一个 hook）。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -154,6 +155,69 @@ describe("/login 渲染：发码按钮加载状态（#900）", () => {
 
     expect(html).not.toMatch(/<button[^>]* disabled/);
     expect(html).toContain("Send code");
+  });
+});
+
+// 同意条款说明与公开页脚（#1735）：说明只出现在选角色步骤，页脚整页一个
+// （contentinfo，在 main 之外）。页脚与说明各有一组 /terms、/privacy 链接，
+// 整页按名字数会命中 2 个，先按元素切出再断言。
+describe("/login 渲染：同意条款说明与公开页脚（#1735）", () => {
+  const ROLE_STEP = { step: "role", phone: "+64210000179", code: "123456" };
+  const AGREE_EN =
+    "By continuing, you agree to our Terms of Service and Privacy Policy.";
+  const AGREE_ZH = "继续即表示同意《服务条款》和《隐私政策》。";
+
+  /** 含 marker 文字的 <p> 元素（完整 HTML）：同意说明一个页面只有一段。 */
+  function paragraphsContaining(html: string, marker: string): string[] {
+    return (html.match(/<p\b[^>]*>(?:(?!<\/p>)[\s\S])*?<\/p>/g) ?? []).filter(
+      (element) => element.includes(marker),
+    );
+  }
+
+  /** 元素 HTML 去掉标签后的纯文字（两种语言的同意文案都没有需转义的字符）。 */
+  function textOf(element: string): string {
+    return element.replace(/<[^>]+>/g, "");
+  }
+
+  /** 说明段里的条款与隐私链接各恰好一个（限元素内数，不吃页脚那组）。 */
+  function expectAgreeLinks(element: string): void {
+    expect(element.match(/href="\/terms"/g)).toHaveLength(1);
+    expect(element.match(/href="\/privacy"/g)).toHaveLength(1);
+  }
+
+  it("en：选角色步骤显示同意说明，条款与隐私链接各恰好一个，且在角色按钮之前", () => {
+    const html = renderWithActionData(ROLE_STEP);
+
+    const agree = paragraphsContaining(html, "By continuing, you agree to our");
+    expect(agree).toHaveLength(1);
+    // 完整文案（en 前缀末尾的空格不能丢）：链接文字与前后缀按顺序拼出。
+    expect(textOf(agree[0]!)).toBe(AGREE_EN);
+    expectAgreeLinks(agree[0]!);
+    // 文档顺序：说明在第一个角色按钮（文字带全角破折号，唯一）之前。
+    expect(html.indexOf("By continuing, you agree to our")).toBeLessThan(
+      html.indexOf("Requester — post jobs with a fixed price"),
+    );
+  });
+
+  it("zh-CN：选角色步骤显示中文同意说明，条款与隐私链接各恰好一个，且在角色按钮之前", () => {
+    const html = renderWithActionData(ROLE_STEP, "zh-CN");
+
+    const agree = paragraphsContaining(html, "继续即表示同意");
+    expect(agree).toHaveLength(1);
+    expect(textOf(agree[0]!)).toBe(AGREE_ZH);
+    expectAgreeLinks(agree[0]!);
+    expect(html.indexOf("继续即表示同意")).toBeLessThan(
+      html.indexOf("发单方——发布一口价工单"),
+    );
+  });
+
+  it("填手机号第一步：页面底部有公开页脚，指向 /privacy 与 /terms 的链接各一个", () => {
+    const html = renderWithActionData(undefined);
+
+    const footers = html.match(/<footer\b[\s\S]*?<\/footer>/g) ?? [];
+    expect(footers).toHaveLength(1);
+    expect(footers[0]!.match(/href="\/privacy"/g)).toHaveLength(1);
+    expect(footers[0]!.match(/href="\/terms"/g)).toHaveLength(1);
   });
 });
 

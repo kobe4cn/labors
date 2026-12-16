@@ -26,6 +26,7 @@ import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { Field, Input } from "../ui/field";
+import { PublicFooter } from "../ui/public-footer";
 
 // 发码 / 验码的失败原因（从 OtpService 的返回类型里抽，接口变化时这里跟着变）。
 type RequestCodeResult = Awaited<ReturnType<OtpService["requestCode"]>>;
@@ -292,6 +293,16 @@ function RoleStep({
         <input type="hidden" name="phone" value={phone} />
         <input type="hidden" name="code" value={code} />
         <input type="hidden" name="redirectTo" value={redirectTo} />
+        {/* 新号码在这一步选角色建号（即注册）：提交前给出条款同意说明
+            （#1735，只加说明不加勾选校验）。文字与《》标点全在字典里，en
+            前缀末尾的空格不能 trim。 */}
+        <p className="text-sm text-muted-foreground">
+          {t(lang, "legal.login.agreePrefix")}
+          <Link to="/terms">{t(lang, "legal.link.terms")}</Link>
+          {t(lang, "legal.login.agreeMiddle")}
+          <Link to="/privacy">{t(lang, "legal.link.privacy")}</Link>
+          {t(lang, "legal.login.agreeSuffix")}
+        </p>
         {SELF_SIGNUP_ROLES.map((role) => (
           <Button key={role} type="submit" name="role" value={role} variant="secondary">
             {t(lang, `auth.role.${role}`)}
@@ -353,17 +364,22 @@ export default function Login() {
   const step: Step = actionData?.step ?? "phone";
   const redirectTo = actionData?.redirectTo ?? loaderRedirectTo;
 
+  // 页脚与 <main> 平级（mt-auto 贴底）：footer 在 main 之外才有 contentinfo
+  // 角色（写法同 home.tsx）；语言用本路由 loader 的，页脚不进角色外壳。
   return (
-    <main className="container mx-auto px-4 py-16">
-      <Card className="mx-auto w-full max-w-sm">
-        <div className="flex flex-col gap-2 pb-6 text-center">
-          <h1 className="text-2xl font-semibold">{t(lang, "auth.login.title")}</h1>
-          <p className="text-sm text-muted-foreground">
-            {t(lang, "auth.login.description")}
-          </p>
-        </div>
-        {renderStep(step, actionData, lang, redirectTo)}
-      </Card>
-    </main>
+    <>
+      <main className="container mx-auto px-4 py-16">
+        <Card className="mx-auto w-full max-w-sm">
+          <div className="flex flex-col gap-2 pb-6 text-center">
+            <h1 className="text-2xl font-semibold">{t(lang, "auth.login.title")}</h1>
+            <p className="text-sm text-muted-foreground">
+              {t(lang, "auth.login.description")}
+            </p>
+          </div>
+          {renderStep(step, actionData, lang, redirectTo)}
+        </Card>
+      </main>
+      <PublicFooter lang={lang} />
+    </>
   );
 }
