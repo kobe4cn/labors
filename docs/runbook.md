@@ -67,7 +67,10 @@ npm run db:purge-locations
 - **在哪个环境、怎么执行**：在带开发依赖的仓库检出里执行（`npm ci`
   之后）——生产镜像只有 `build/` 和生产依赖，没有 `tsx` 和 `app/`
   源码，容器里跑不了。`DATABASE_URL` 指向目标库，跑法同
-  `npm run db:migrate`；清理本身可以带 `NODE_ENV=production` 运行。
+  `npm run db:migrate`；对生产库连接串要带 `?sslmode=no-verify`（RDS
+  强制 TLS 而代码不校验证书，不能写成 `sslmode=require`，拼法见
+  `infra/README.md`「DATABASE_URL 与 TLS」）。清理本身可以带
+  `NODE_ENV=production` 运行。
   没设 `DATABASE_URL` 时脚本会读仓库检出里的 `.env`，执行前先确认
   指向的是哪个库。
 - **建议的触发方式**：主机 cron 或部署平台的定时任务，建议每天一次。
@@ -107,7 +110,7 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 
 | 变量 | 用途 | 格式 | 由谁提供 | 读它的进程 | 缺失 / 不合规时的表现 |
 | --- | --- | --- | --- | --- | --- |
-| `DATABASE_URL` | PostgreSQL 连接串：Web 全部读写、迁移、调度推进 | postgres:// 开头的连接串 | 部署平台的数据库服务 | 两者 | Web 启动即失败（#1711）；调度进程组装报错、退出码 1 |
+| `DATABASE_URL` | PostgreSQL 连接串：Web 全部读写、迁移、调度推进 | postgres:// 开头的连接串，生产连 RDS 带 `?sslmode=no-verify` | 部署平台的数据库服务 | 两者 | Web 启动即失败（#1711）；调度进程组装报错、退出码 1 |
 | `SESSION_SECRET` | 登录会话 cookie（labors_session）的签名密钥 | 随机串（自生成） | 自生成（命令见下） | 仅 Web | 没配或等于开发回退密钥：启动即失败（#1711） |
 | `APP_ORIGIN` | 站点公网来源：同源校验与安全跳转的规范来源 | 纯 origin，形如 https://host（不带路径、查询、userinfo，结尾带 / 也不行） | 自己（域名定下后） | 仅 Web；构建镜像时还要用 `--build-arg` 传同一个值 | 没配或不是纯 origin：启动即失败（#1711）；构建时 `npm run build` 读 `react-router.config.ts` 也会拒绝非纯 origin，构建直接失败 |
 | `HOST` | react-router-serve 的监听地址 | 主机名 | 自己 / 编排平台 | 仅 Web | 可选，不配监听全部网卡 |
@@ -173,7 +176,9 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
   申请 dev key，不用生产的。
 - **内容翻译**：Google Cloud 控制台启用 Translation API 后签发 API
   key；dev 另申请、设用量上限的 key。
-- **数据库**：编排平台的 PostgreSQL 服务给连接串（`db:migrate` 也用它）。
+- **数据库**：编排平台的 PostgreSQL 服务给连接串（`db:migrate` 也用它）；
+  生产连接串带 `?sslmode=no-verify`（拼法见 `infra/README.md`
+  「DATABASE_URL 与 TLS」）。
 - **`APP_ORIGIN`**：域名定下后自己定，注入生产环境；同一个值还要在
   构建镜像时 `docker build --build-arg APP_ORIGIN=https://host .` 传入
   （写进 `allowedActionOrigins`，与运行时同源校验一致）。**build-arg
@@ -1132,8 +1137,9 @@ npm run db:reencrypt-bank-accounts
 ```
 
 - **在哪个环境、怎么执行**：同「定位保存期限清理」一节——在带开发依赖的
-  仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库。对生产库
-  执行**必须**带 `NODE_ENV=production`，并把生产的
+  仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库；对生产库
+  连接串要带 `?sslmode=no-verify`（拼法见 `infra/README.md`
+  「DATABASE_URL 与 TLS」）。执行**必须**带 `NODE_ENV=production`，并把生产的
   `BANK_ACCOUNT_ENCRYPTION_KEYS` 放进环境变量：不是生产模式时，密钥没配
   会静默退回仓库里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，
   生产 Web 之后读这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
@@ -1164,7 +1170,9 @@ npm run db:reencrypt-bank-accounts
   ```
 
   （包在子 shell 里，`SECRET_JSON` 跑完就随子 shell 消失，不留在当前
-  shell。bash / zsh 语法；fish 用户先进 `bash` 再执行。）
+  shell。bash / zsh 语法；fish 用户先进 `bash` 再执行。secret 里的
+  `DATABASE_URL` 值本身应已带 `?sslmode=no-verify`——上线配置时按
+  `infra/README.md`「DATABASE_URL 与 TLS」拼进去的，取出来原样用。）
 
   （`<app_secret_arn>` 是 `terraform output app_secret_arn`，secret 名字
   是 `${project}/${environment}/app`；名单外的身份会被
@@ -1206,8 +1214,10 @@ npm run db:reencrypt-bank-accounts
    ```
 
    （连接串和密钥用 `read -s` 读入再 `export`，输入不回显、不进 shell
-   历史；或者照上面「在哪个环境、怎么执行」的 Secrets Manager 片段从密钥
-   管理导出成环境变量，不要写在命令行上。）
+   历史；生产连接串输入时要带 `?sslmode=no-verify`（拼法见
+   `infra/README.md`「DATABASE_URL 与 TLS」）；或者照上面「在哪个环境、
+   怎么执行」的 Secrets Manager 片段从密钥管理导出成环境变量，不要写在
+   命令行上。）
 
    旧版本的输出是 `已回填 x 行，已轮换 y 行，失败 z 行`。失败数不为 0 时
    先按旧版本的 runbook 修正失败行再重跑。
@@ -1257,7 +1267,9 @@ npm run db:reencrypt-bank-accounts
 所有读请求都会排在它后面。迁移用 `npm run db:migrate` 执行（就是
 `drizzle-kit migrate`；drizzle-kit 是 devDependency，生产镜像里没有，所以
 迁移和这条 CLI 一样要在带开发依赖的仓库检出里执行，见「在哪个环境、怎么
-执行」；连接串同样不要写在命令行上），可以通过
+执行」；连接串同样不要写在命令行上；对生产库连接串要带
+`?sslmode=no-verify`——drizzle-kit 读的是同一个 `DATABASE_URL`，拼法见
+`infra/README.md`「DATABASE_URL 与 TLS」），可以通过
 `PGOPTIONS` 给这次连接设 `lock_timeout`，等不到锁就失败退出，而不是把读
 请求堵住：
 
@@ -1699,9 +1711,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 - **连接（现在还走不通）**：RDS 安全组只放行 ECS 任务，infra 里没有
   堡垒机、SSM 或 ECS Exec，镜像里也没有 psql，所以下面核对清单和退款
   对账里的 SQL **目前没有人能执行的地方**。人工只读执行这些查询的通路
-  在 #1759 做（它又依赖 #1716 的 TLS 校验方式）；两张票落地前演练
-  （#1755）做不了。落地前真出了事故，找有 AWS 管理权限的人临时开一条
-  只读通路（例如临时一次性任务），**不要**为了核对把 RDS 开到公网或
+  在 #1759 做（连接用的 TLS 已定为 `sslmode=no-verify`，#1716）；两张票
+  落地前演练（#1755）做不了。落地前真出了事故，找有 AWS 管理权限的人
+  临时开一条只读通路（例如临时一次性任务），**不要**为了核对把 RDS 开到公网或
   放宽安全组。连接串拼法与 TLS 参数照 `infra/README.md` 的
   「DATABASE_URL 与 TLS」一节。
 
@@ -1739,7 +1751,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    发现了就在 #1755 回帖里写明。
 2. 按下面「恢复后核对清单」核对，「新库」是演练库，「旧库」是生产库。
    连演练库用生产 `DATABASE_URL` 的用户名与密码，主机换成演练库的
-   endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`）。
+   endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`），
+   连接串里的 `?sslmode=no-verify` 原样保留（拼法见 `infra/README.md`
+   「DATABASE_URL 与 TLS」）。
 3. 删掉演练库（不留最终快照、不留它自己的自动备份，免得继续计费）：
 
    ```sh
@@ -1960,7 +1974,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 7. **换应用连接串里的密码**：开托管之后旧密码已失效。从
    `db_master_user_secret_arn` 输出指向的新 secret 取新密码（URL 编码，
    见 README），把应用 secret 里 `DATABASE_URL` 的**密码部分**换掉（主机
-   不变），整体写回（secret 是 JSON 键值，一次写回必须带全部 12 个键）。
+   不变，`sslmode` 参数原样保留），整体写回（secret 是 JSON 键值，一次
+   写回必须带全部 12 个键）。
    全部密钥都在这个 JSON 里：写到只有自己能读的临时文件里改，不要打到
    终端，也不要把 JSON 写在命令行上（会进 shell history），用完删掉：
 
