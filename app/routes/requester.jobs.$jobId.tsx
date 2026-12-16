@@ -2259,7 +2259,8 @@ export default function RequesterJobDetailPage() {
                     translated={rejection.translatedReason}
                   />
                 </div>
-                <div className="mt-2 flex flex-col gap-2">
+                {/* 照片尺寸对齐验收区（sm 以上两栏），不撑满整张卡片。 */}
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
                   {rejection.photos.map((photo) => (
                     <PhotoWatermark
                       key={photo.src}
