@@ -504,7 +504,9 @@ export default function OperatorWarrantyClaimDetailPage() {
       {/* 冲突提示放页面层：409 后 loader 重读，表单可能已经消失（Claim 已
           不在可处理的状态），提示要还在。blocked（被另一张 Claim 挡住，
           #1698）也是 409，但说明用的是被挡的原因。 */}
-      {error === "conflict" || error === "blocked" || error === "invalid_intent" ? (
+      {error === "conflict" ||
+      error === "blocked" ||
+      error === "invalid_intent" ? (
         <Alert tone="destructive">
           {t(lang, `operator.warranty.form.error.${error}`)}
         </Alert>
@@ -577,7 +579,7 @@ export default function OperatorWarrantyClaimDetailPage() {
           )}
         </Card>
       )}
-      {isFinance && canAssign && blockingClaimId === null && (
+      {isFinance && canAssign && !blockingClaimId && (
         <AssignRepairForm
           lang={lang}
           submitting={submitting}
@@ -586,7 +588,7 @@ export default function OperatorWarrantyClaimDetailPage() {
       )}
       {/* 另派被同单另一张进行中的 Claim 挡住（#1698）：表单换成说明与那张
           Claim 的链接（只对财务，和表单同一条件；普通运营页面不变）。 */}
-      {isFinance && canAssign && blockingClaimId !== null && (
+      {isFinance && canAssign && blockingClaimId && (
         <Card>
           <p className="text-sm">
             {t(lang, "operator.warranty.form.error.blocked")}

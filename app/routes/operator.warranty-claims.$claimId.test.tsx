@@ -635,7 +635,13 @@ describe("action：另派返修", () => {
   it.each([
     ["open", []],
     ["accepted", [["open", "accepted"]]],
-    ["repairSubmitted", [["open", "accepted"], ["accepted", "repairSubmitted"]]],
+    [
+      "repairSubmitted",
+      [
+        ["open", "accepted"],
+        ["accepted", "repairSubmitted"],
+      ],
+    ],
     ["reassigned", [["open", "reassigned"]]],
   ] as const)(
     "同一 Assignment 已有别的挡住另派的 Claim（%s）：409 blocked，Claim 不变、没有返修单（#1698）",
@@ -646,7 +652,8 @@ describe("action：另派返修", () => {
       const other = await seedOtherClaim(claimId);
       for (const [from, to] of moves) {
         expect(
-          (await claimStore().transition(other, [from], { status: to }))?.status,
+          (await claimStore().transition(other, [from], { status: to }))
+            ?.status,
         ).toBe(to);
       }
       const route = await loadRoute();
@@ -662,6 +669,34 @@ describe("action：另派返修", () => {
       await expectRefusedUntouched(claimId);
     },
   );
+
+  // 当前这张已不在 refused / timedOut（并发里被别处推进）时，即使同单还有
+  // 一张挡住的，也是页面过期的 conflict，不是 blocked（#1698）：锁住
+  // assignConflictOf 先看当前 Claim 状态的那一支。
+  it("当前 Claim 已不在 refused（closed）且同单另有 open 的：409 conflict，不是 blocked（#1698）", async () => {
+    const claimId = await seedRefused();
+    const other = await seedOtherClaim(claimId);
+    expect(
+      (
+        await claimStore().transition(claimId, ["refused"], {
+          status: "closed",
+        })
+      )?.status,
+    ).toBe("closed");
+    expect((await claimStatus(other))?.status).toBe("open");
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(
+          actionArgs(claimId, validAssignForm(), sameOrigin(cookie)),
+        ),
+      ),
+    ).toEqual({ status: 409, data: { error: "conflict" } });
+    expect((await claimStatus(claimId))?.status).toBe("closed");
+    expect(await repairOf(claimId)).toBeUndefined();
+  });
 });
 
 describe("action：另派的字段错误（400，Claim 不变、没有返修单）", () => {
@@ -1173,7 +1208,11 @@ describe("详情页（loader → 页面）：同一 Assignment 上另一张进�
     const cookie = await financeCookie();
 
     const page = await route.loader(loaderArgs(claimId, cookie));
-    expect(page).toMatchObject({ isFinance: true, canAssign: true, blockingClaimId: otherId });
+    expect(page).toMatchObject({
+      isFinance: true,
+      canAssign: true,
+      blockingClaimId: otherId,
+    });
     const html = renderPage(page);
 
     // 先断言标题存在且唯一，否定断言才有定位。
@@ -1181,7 +1220,9 @@ describe("详情页（loader → 页面）：同一 Assignment 上另一张进�
     expect(html).not.toContain("<form");
     expect(inputNames(html)).toEqual([]);
     // 说明文案恰好一次（此时没有 409 的 Alert）；链接按元素断言 href 与文字。
-    expect(html.match(/Another warranty claim on this job is still in progress/g)).toHaveLength(1);
+    expect(
+      html.match(/Another warranty claim on this job is still in progress/g),
+    ).toHaveLength(1);
     expect(links(html)).toContainEqual({
       href: `/operator/warranty-claims/${otherId}`,
       label: "Open that claim",
@@ -1190,7 +1231,10 @@ describe("详情页（loader → 页面）：同一 Assignment 上另一张进�
 
   it("finance：timedOut 的 Claim 被另一张 open 的挡住：同样没有另派表单，出说明与链接", async () => {
     await seedUsers();
-    const claimId = await seedClaim({ status: "timedOut", closedAt: TIMED_OUT_AT });
+    const claimId = await seedClaim({
+      status: "timedOut",
+      closedAt: TIMED_OUT_AT,
+    });
     const otherId = await seedOtherClaim(claimId);
     const route = await loadRoute();
     const cookie = await financeCookie();
@@ -1202,7 +1246,9 @@ describe("详情页（loader → 页面）：同一 Assignment 上另一张进�
     expect(h1s(html)).toEqual(["Warranty claim"]);
     expect(html).not.toContain("<form");
     expect(inputNames(html)).toEqual([]);
-    expect(html.match(/Another warranty claim on this job is still in progress/g)).toHaveLength(1);
+    expect(
+      html.match(/Another warranty claim on this job is still in progress/g),
+    ).toHaveLength(1);
     expect(links(html)).toContainEqual({
       href: `/operator/warranty-claims/${otherId}`,
       label: "Open that claim",
@@ -1216,12 +1262,18 @@ describe("详情页（loader → 页面）：同一 Assignment 上另一张进�
     const cookie = await financeCookie();
 
     const page = await route.loader(loaderArgs(claimId, cookie));
-    expect(page).toMatchObject({ isFinance: true, canAssign: true, blockingClaimId: null });
+    expect(page).toMatchObject({
+      isFinance: true,
+      canAssign: true,
+      blockingClaimId: null,
+    });
     const html = renderPage(page);
 
     expect(h1s(html)).toEqual(["Warranty claim"]);
     expect(inputNames(html)).toEqual(["intent", "workerId", "fee"]);
-    expect(html).not.toContain("Another warranty claim on this job is still in progress");
+    expect(html).not.toContain(
+      "Another warranty claim on this job is still in progress",
+    );
   });
 });
 
@@ -1279,7 +1331,9 @@ describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务�
     expect(html).not.toContain("<form");
     expect(inputNames(html)).toEqual([]);
     // 说明文案在页面区块里恰好一次；链接按元素断言 href 与文字。
-    expect(html.match(/Another warranty claim on this job is still in progress/g)).toHaveLength(1);
+    expect(
+      html.match(/Another warranty claim on this job is still in progress/g),
+    ).toHaveLength(1);
     expect(links(html)).toContainEqual({
       href: "/operator/warranty-claims/c-2",
       label: "Open that claim",
@@ -1296,8 +1350,12 @@ describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务�
     expect(h1s(html)).toEqual(["Warranty claim"]);
     expect(h2s(html)).toEqual(["Claim"]);
     expect(html).not.toContain("<form");
-    expect(html).not.toContain("Another warranty claim on this job is still in progress");
-    expect(links(html).some((link) => link.href === "/operator/warranty-claims/c-2")).toBe(false);
+    expect(html).not.toContain(
+      "Another warranty claim on this job is still in progress",
+    );
+    expect(
+      links(html).some((link) => link.href === "/operator/warranty-claims/c-2"),
+    ).toBe(false);
   });
 
   it("财务看 reassigned 的 Claim：返修单卡片底部有取消入口，没有另派表单", () => {
@@ -1386,8 +1444,12 @@ describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务�
 
     expect(h1s(html)).toEqual(["Warranty claim"]);
     expect(html).not.toContain("<form");
-    expect(html).toContain("Another warranty claim on this job is still in progress.");
-    expect(html).not.toContain("This claim has changed since you opened the page.");
+    expect(html).toContain(
+      "Another warranty claim on this job is still in progress.",
+    );
+    expect(html).not.toContain(
+      "This claim has changed since you opened the page.",
+    );
   });
 
   it("zh-CN：被挡的说明与链接文字都走字典（#1698）", () => {
@@ -1398,7 +1460,9 @@ describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务�
       blockingClaimId: "c-2",
     });
 
-    expect(html).toContain("这张单上已有另一张进行中的返修申请，处理完才能另派");
+    expect(html).toContain(
+      "这张单上已有另一张进行中的返修申请，处理完才能另派",
+    );
     expect(links(html)).toContainEqual({
       href: "/operator/warranty-claims/c-2",
       label: "查看那张申请",
