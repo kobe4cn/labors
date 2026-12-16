@@ -1,7 +1,6 @@
 // 公共首页（#572）：React Router 模板的 Welcome（app/welcome/，已删）换成
 // 简单首页——标题、一句介绍、去登录的链接，底部公开页脚（#1734）。语言取根
-// 路由的（用户偏好 /
-// lang cookie，#76），文案全部走字典（MASTER.md 第 5 节）。
+// 路由的（用户偏好 / lang cookie，#76），文案全部走字典（MASTER.md 第 5 节）。
 // 已登录访问 / 按角色进角色首页（#1480 拆 1、#1524）；loader 只做这一件
 // 事，不带页面数据。
 import { redirect, useRouteLoaderData } from "react-router";
