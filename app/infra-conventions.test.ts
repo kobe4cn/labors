@@ -3292,16 +3292,17 @@ export function schedulerHealthEventViolations(tf: string): string[] {
     }
     // Fargate + awsvpc 必须带网络配置，漏了 RunTask 直接失败；照 scheduler
     // 服务走私有子网、不分公网 IP。
+    const network = /network_configuration\s*\{([^}]*)\}/.exec(target.body)?.[1] ?? "";
     if (
-      !/network_configuration\s*\{[^}]*subnets\s*=\s*aws_subnet\.private\[\*\]\.id[^}]*assign_public_ip\s*=\s*false/.test(
-        target.body,
-      )
+      !/\bsubnets\s*=\s*aws_subnet\.private\[\*\]\.id/.test(network) ||
+      !/\bsecurity_groups\s*=\s*\[aws_security_group\.ecs\.id\]/.test(network) ||
+      !/\bassign_public_ip\s*=\s*false\b/.test(network)
     ) {
       violations.push("target 没走私有子网的网络配置");
     }
     // containerOverrides 的 name 要等于任务定义里的容器名（oneoff），
     // 写错 RunTask 会失败。
-    if (!/name\s*=\s*"oneoff"/.test(target.body)) {
+    if (!/containerOverrides[\s\S]*?\bname\s*=\s*"oneoff"/.test(target.body)) {
       violations.push("containerOverrides 的容器名不是 oneoff");
     }
   }
@@ -3730,6 +3731,11 @@ describe("infra/ 约定：调度进程心跳定时检查与告警（5c，#1741�
         '        Effect   = "Allow"',
         '        Action   = "iam:PassRole"',
         "        Resource = [aws_iam_role.execution.arn, aws_iam_role.task.arn]",
+        "        Condition = {",
+        "          StringEquals = {",
+        '            "iam:PassedToService" = "ecs-tasks.amazonaws.com"',
+        "          }",
+        "        }",
         "      },",
         "    ]",
         "  })",
