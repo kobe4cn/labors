@@ -13,7 +13,7 @@ import {
 } from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import type { Marketplace } from "../core/marketplace";
-import { saveWorkerBankAccountFixture } from "./worker-routes";
+import { atCheckInOpen, saveWorkerBankAccountFixture } from "./worker-routes";
 
 /** repository.server / marketplace.server 两个 mock 共享的状态。 */
 export const payoutRouteState = {
@@ -177,9 +177,13 @@ export async function acceptedJob(
     },
   });
   const assignment = await marketplace.grab(workerId, job.id);
-  await marketplace.checkIn(workerId, assignment.id, {
-    beforePhotos: [withCapture("before-photo-bytes")],
-  });
+  // #1617：签到拨到开放时刻（Time Window 开始前 1 小时），签完拨回，
+  // 后面的凭证 / accept 仍走 PAYOUT_ROUTE_NOW。
+  await atCheckInOpen(payoutRouteState.clock!, job, () =>
+    marketplace.checkIn(workerId, assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    }),
+  );
   await marketplace.submitCompletionEvidence(workerId, assignment.id, {
     photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
     note: { text: "Fridge moved.", lang: "en" },

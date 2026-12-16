@@ -22,6 +22,7 @@ import { RecordingTranslator } from "../core/fakes/translation";
 import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 import { countingProxy } from "../test/counting-proxy";
 import {
+  atCheckInOpen,
   catchThrown,
   resetWorkerRouteState,
   saveWorkerBankAccountFixture,
@@ -101,9 +102,11 @@ async function seedAcceptedAssignment(
   const job = await seedOpenJob(workerRouteState.repo!, undefined, { slot });
   await workerRouteState.repo!.updateJob({ ...job, title });
   const grabbed = await marketplace.grab("worker-1", job.id);
-  const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(PHOTO)],
-  });
+  const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(PHOTO)],
+    }),
+  );
   const submitted = await marketplace.submitCompletionEvidence(
     "worker-1",
     checkedIn.id,
