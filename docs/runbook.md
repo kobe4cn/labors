@@ -1088,3 +1088,607 @@ npx tsx scripts/check-legal-final.ts
 
 只改文案文件即可，页面代码不需要动；两语言（en、zh-CN）的小节结构由
 `app/legal/legal.test.ts` 守住，改完跑一遍 `npm test`。
+
+## 数据库备份与恢复（#1426）
+
+生产库是 RDS PostgreSQL（`infra/rds.tf`），自动备份保留
+`db_backup_retention_days` 天（默认 14）；保留期 > 0 即开着 PITR
+（point-in-time recovery），能恢复到保留窗口内的任意时间点（通常精确
+到秒）。经 Terraform 删实例时自动备份保留（`delete_automated_backups =
+false`）；人在控制台或用 `aws rds delete-db-instance` 删时，CLI 默认会
+立刻删掉自动备份，要保留必须显式带 `--no-delete-automated-backups`。备份保留期的取值与成本见 `infra/README.md`；照片桶的误删
+恢复见下面「照片误删恢复」。
+
+### 恢复前先知道的几件事
+
+RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧库。下面分两条
+流程：**演练**（恢复到临时库、只核对、不切换）与**事故切换**（用恢复
+出的库替换生产库）。演练绝不能走事故切换的步骤——那会把生产切到恢复
+点上，演练期间的真实写入（账本、打款）全部丢失。
+
+- **恢复时间点之后写进旧库的数据会丢**：事故切换时要先选准时间点，切
+  过去以后旧库上更晚的写入不会自动带过来。
+- **恢复出的库不继承实例的部分设置**：子网组、安全组、公开访问、删除
+  保护、快照打标这几项要在恢复命令里显式带上；Multi-AZ 按原实例的
+  `db_multi_az` 变量值决定带不带 `--multi-az`。
+- **主密码不是托管的**：PostgreSQL 恢复时不能带
+  `--manage-master-user-password`（AWS CLI 文档：该参数 "Applies to RDS
+  for Oracle only"）。恢复出的库主用户与密码就是恢复时间点源库上的那
+  一个（数据在库里），所以只要恢复点之后没有手动轮换过主密码，应用
+  现有 `DATABASE_URL` 里的密码在新库上照常可用；连不上时用
+  `aws rds modify-db-instance --master-user-password` 先设一个临时密码。
+  事故切换要在第 6 步重新托管主密码：手动开托管后 RDS 新建的 secret
+  默认每 7 天自动轮换，**必须紧接着**按第 6 步跑 Terraform 把轮换关掉，
+  否则几天后应用就连不上库。
+- **endpoint 由 identifier 决定**：RDS 的主机名是
+  `<identifier>.<账号与区域固定段>.<区域>.rds.amazonaws.com`。旧库改名
+  后旧主机名立即失效（AWS：改名时 "the old DNS name … is immediately
+  deleted"，实例会重启）；用原 identifier 恢复出的新库沿用原主机名，
+  `DATABASE_URL` 的主机部分不用改。也正因为这样，新库一变成 available，
+  还在跑的服务就会直接写进去——事故切换必须**先停写**再改名和恢复。
+- **连接（现在还走不通）**：RDS 安全组只放行 ECS 任务，infra 里没有
+  堡垒机、SSM 或 ECS Exec，镜像里也没有 psql，所以下面核对清单和退款
+  对账里的 SQL **目前没有人能执行的地方**。人工只读执行这些查询的通路
+  在 #1759 做（它又依赖 #1716 的 TLS 校验方式）；两张票落地前演练
+  （#1755）做不了。落地前真出了事故，找有 AWS 管理权限的人临时开一条
+  只读通路（例如临时一次性任务），**不要**为了核对把 RDS 开到公网或
+  放宽安全组。连接串拼法与 TLS 参数照 `infra/README.md` 的
+  「DATABASE_URL 与 TLS」一节。
+
+### 演练：恢复到临时库并核对（不碰生产）
+
+演练用一个新的 identifier `<project>-<environment>-db-drill`，生产库、
+应用 secret、Terraform state 一概不动；Web 与调度照常运行。
+
+1. 恢复（演练库不开删除保护、不开 Multi-AZ，用完就删）。事务日志约每
+   5 分钟上传一次，指定的时间点不能晚于 `LatestRestorableTime`；没有特
+   定时间点要验证时直接用最新可恢复时刻：
+
+   ```sh
+   aws rds describe-db-instances \
+     --db-instance-identifier <project>-<environment>-db \
+     --query 'DBInstances[0].LatestRestorableTime' --output text
+
+   aws rds restore-db-instance-to-point-in-time \
+     --source-db-instance-identifier <project>-<environment>-db \
+     --use-latest-restorable-time \
+     --target-db-instance-identifier <project>-<environment>-db-drill \
+     --db-subnet-group-name <project>-<environment>-db \
+     --vpc-security-group-ids <rds_security_group_id 输出> \
+     --no-publicly-accessible
+
+   aws rds wait db-instance-available \
+     --db-instance-identifier <project>-<environment>-db-drill
+   ```
+
+   记下开始与 available 的时间，算出恢复耗时。再把演练库与生产库的
+   `StorageType`、`Iops`、`StorageThroughput`、`MaxAllocatedStorage`、
+   `DBInstanceClass` 逐项对一遍（`describe-db-instances`）：PITR 的
+   `--storage-type` 默认 gp3，不一定和源库相同，不一致的项在事故切换第
+   4 步要显式带上，
+   发现了就在 #1755 回帖里写明。
+2. 按下面「恢复后核对清单」核对，「新库」是演练库，「旧库」是生产库。
+   连演练库用生产 `DATABASE_URL` 的用户名与密码，主机换成演练库的
+   endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`）。
+3. 删掉演练库（不留最终快照、不留它自己的自动备份，免得继续计费）：
+
+   ```sh
+   aws rds delete-db-instance \
+     --db-instance-identifier <project>-<environment>-db-drill \
+     --skip-final-snapshot \
+     --delete-automated-backups
+   ```
+
+4. 回帖记录：恢复点、恢复耗时、核对结果（#1755）。
+
+### 先选路：修数据，还是切换整库
+
+把生产切回某个时间点，代价是恢复点之后的**全部**写入都没了，而这段时间
+里库外的资金动作（Stripe 收退款、网银转账）不会跟着回退，要逐笔对账，
+窗口越长越难对。所以按情况选：
+
+- **误删、误改了一部分数据，生产库本身还能用**：**不切换**。照上面
+  「演练」的步骤恢复一个旁路库（identifier 用 `-forensic`；恢复命令用
+  `--restore-time <误操作之前>`，不用演练里的最新可恢复时刻；核对时被
+  误删的表旁路库比生产多是预期的），从旁路库查出被删改的行，由人写修复 SQL 改回生产（两人复核，
+  写入通路见 #1759），修完删掉旁路库。生产只需在修复时短暂停写（第 2
+  步），没有外部对账问题。修复 SQL 照本节不提供模板：每次误操作不同，
+  按情况写。
+- **库损坏、实例不可用**：走下面的事故切换，恢复点用**最新可恢复时刻**
+  （`--use-latest-restorable-time`），窗口通常只有几分钟，外部对账量
+  很小。
+- **误操作范围大到无法逐条修复**，只能切回误操作之前：也走事故切换，
+  但窗口可能很长，外部对账会有大量未决项。动手前要由负责人拍板接受这
+  一点，未决项的处理方式也由负责人逐项决定，不能照本手册自行处理。
+
+### 事故切换：用恢复出的库替换生产库
+
+全程站点不可用，先发停机通知。
+
+1. **定恢复时间点**（UTC），写下来（选法见上一节）。用最新可恢复时刻
+   时，在第 4 步之前先读出它并记下，对账要用这个时间（实例出问题时它
+   可能明显早于当前时间）：
+
+   ```sh
+   aws rds describe-db-instances \
+     --db-instance-identifier <project>-<environment>-db-retired \
+     --query 'DBInstances[0].LatestRestorableTime' --output text
+   ```
+
+   同时通知财务：从现在起冻结打款，不建批、不转账、不登记，直到对账
+   一节的闸门解除；停机期间已经按批次文件转出的，记下来交给对账。
+2. **停写**：调度停到 0；Web 先暂停自动伸缩再停到 0（不暂停的话伸缩会
+   按 `web_min_tasks` 把任务拉回来）。先记下 Web 当前的 desiredCount，
+   并确认没有正在跑的一次性任务（迁移、重加密命令也会写库，等它们跑完
+   或停掉）：
+
+   ```sh
+   aws ecs describe-services --cluster <ecs_cluster_name> \
+     --services <web_service_name> --query 'services[0].desiredCount'
+
+   aws ecs list-tasks --cluster <ecs_cluster_name> --desired-status RUNNING
+
+   # group 以 service: 开头的是 Web / 调度的服务任务，其余是一次性任务
+   aws ecs describe-tasks --cluster <ecs_cluster_name> --tasks <上面的 ARN…> \
+     --query 'tasks[].[group,taskDefinitionArn]'
+
+   aws ecs update-service --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> --desired-count 0
+
+   aws application-autoscaling register-scalable-target \
+     --service-namespace ecs \
+     --scalable-dimension ecs:service:DesiredCount \
+     --resource-id service/<ecs_cluster_name>/<web_service_name> \
+     --suspended-state DynamicScalingInSuspended=true,DynamicScalingOutSuspended=true,ScheduledScalingSuspended=true
+
+   aws ecs update-service --cluster <ecs_cluster_name> \
+     --service <web_service_name> --desired-count 0
+
+   aws ecs wait services-stable --cluster <ecs_cluster_name> \
+     --services <web_service_name> <scheduler_service_name>
+   ```
+
+3. **旧库改名，让出 identifier**，并等改名生效（约 10 分钟；旧库保留
+   不删，核对和留观都要用）。旧库已经被删的跳过这步，看第 4 步的另一
+   种写法。`--apply-immediately` 会把旧库上**所有挂起的修改**一起立即
+   应用，先看一眼 `PendingModifiedValues` 是不是空的：
+
+   ```sh
+   aws rds describe-db-instances \
+     --db-instance-identifier <project>-<environment>-db \
+     --query 'DBInstances[0].PendingModifiedValues'
+
+   aws rds modify-db-instance \
+     --db-instance-identifier <project>-<environment>-db \
+     --new-db-instance-identifier <project>-<environment>-db-retired \
+     --apply-immediately
+
+   aws rds wait db-instance-available \
+     --db-instance-identifier <project>-<environment>-db-retired
+   ```
+
+   改名刚发出时新名字可能暂时查不到，`wait` 报 `DBInstanceNotFound` 就
+   隔一分钟重跑。进第 4 步前确认原名已经让出：
+   `aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db`
+   要报 `DBInstanceNotFound`，否则恢复会报 `DBInstanceAlreadyExists`。
+   实例处于 `failed`、`storage-full` 等不可修改的状态时改名会失败：这时
+   先找 AWS 支持或负责人决定，不要删掉旧实例腾名字（删了就只能靠保留的
+   自动备份，见第 4 步「旧库已被删」）。
+
+4. **恢复成原 identifier**。源写改名后的 `-retired`：
+
+   ```sh
+   aws rds restore-db-instance-to-point-in-time \
+     --source-db-instance-identifier <project>-<environment>-db-retired \
+     --restore-time <第 1 步的时间点> \
+     --target-db-instance-identifier <project>-<environment>-db \
+     --db-subnet-group-name <project>-<environment>-db \
+     --vpc-security-group-ids <rds_security_group_id 输出> \
+     --no-publicly-accessible \
+     --deletion-protection \
+     --copy-tags-to-snapshot \
+     --multi-az
+
+   aws rds wait db-instance-available \
+     --db-instance-identifier <project>-<environment>-db
+   ```
+
+   - `--multi-az` 只在原实例 `db_multi_az = true` 时带。时间点格式如
+     `2026-12-17T03:00:00Z`（UTC）；要恢复到最新可恢复时刻，把
+     `--restore-time …` 换成 `--use-latest-restorable-time`。
+   - 演练时发现存储类型等与生产不一致的（见演练第 1 步），这里显式带上
+     `--storage-type <源库的值>`、`--max-allocated-storage <源库的值>`；
+     gp3 / io1 还要一并带源库的 `--iops`（gp3 再带 `--storage-throughput`）。
+   - **旧库已被删**：自动备份因 `delete_automated_backups = false` 还在。
+     先查出它的资源 id，再把上面的 `--source-db-instance-identifier …`
+     换成 `--source-dbi-resource-id <DbiResourceId>`：
+
+     ```sh
+     aws rds describe-db-instance-automated-backups \
+       --db-instance-identifier <project>-<environment>-db \
+       --query 'DBInstanceAutomatedBackups[].[DbiResourceId,Status,RestoreWindow]'
+     ```
+
+     同一个 identifier 下可能有多条保留的自动备份（以前删过、重建过），
+     选 `RestoreWindow` 覆盖第 1 步时间点的那条。
+
+   - 只有自动备份不可用、但留有快照时才从快照恢复：
+     `aws rds restore-db-instance-from-db-snapshot --db-instance-identifier <project>-<environment>-db --db-snapshot-identifier <快照 id> …`，
+     其余参数同上。
+5. **核对**：按下面「恢复后核对清单」，「新库」是恢复出的
+   `<project>-<environment>-db`，「旧库」是 `-retired`（旧库已删时
+   跳过与旧库的比对，只做新库自身的核对）。核对不通过就删掉新库、换
+   时间点回到第 4 步——服务还停着，不会有写入丢在中间。这组命令针对的
+   identifier 和生产库同名，删之前**先确认它是刚恢复出的那台**（创建
+   时间是几十分钟前，`DbiResourceId` 与 `-retired` 的不同）；新库开着
+   删除保护，删之前先关，删完等它真的消失再重新恢复：
+
+   ```sh
+   aws rds describe-db-instances \
+     --db-instance-identifier <project>-<environment>-db \
+     --query 'DBInstances[0].[DbiResourceId,InstanceCreateTime]'
+
+   aws rds modify-db-instance \
+     --db-instance-identifier <project>-<environment>-db \
+     --no-deletion-protection --apply-immediately
+
+   aws rds delete-db-instance \
+     --db-instance-identifier <project>-<environment>-db \
+     --skip-final-snapshot --delete-automated-backups
+
+   aws rds wait db-instance-deleted \
+     --db-instance-identifier <project>-<environment>-db
+   ```
+
+   恢复点之后在 Stripe 上发生的收款与退款、已经导出或登记的打款批次，
+   在新库里都没有了，调度一起来就可能重复退款，财务照常操作就可能重复
+   打款。外部资金对账要用到应用，放在第 8a 步 Web 起来之后、第 8b 步
+   调度起来之前做。
+6. **重新托管主密码并让 Terraform 接管新库**。顺序不能换：
+   `infra/rds.tf` 与 `infra/outputs.tf` 都引用
+   `master_user_secret[0]`，新库没有托管 secret 时 `plan` 会直接报
+   Invalid index，所以先手动开托管、等 secret 生效，再导入。aws
+   provider v6 的 `aws_db_instance` 在 state 里记的是 DBI 资源 id，不是
+   identifier；不处理的话 state 仍指向改了名的旧库，`plan` 会要求把
+   `-retired` 改回原名，所以要先把旧记录移出 state：
+
+   ```sh
+   aws rds modify-db-instance \
+     --db-instance-identifier <project>-<environment>-db \
+     --manage-master-user-password --apply-immediately
+
+   aws rds wait db-instance-available \
+     --db-instance-identifier <project>-<environment>-db
+
+   # 等到输出 active（RDS 生成新主密码，旧密码随即失效）
+   aws rds describe-db-instances \
+     --db-instance-identifier <project>-<environment>-db \
+     --query 'DBInstances[0].MasterUserSecret.SecretStatus' --output text
+
+   terraform -chdir=infra state rm aws_secretsmanager_secret_rotation.db_master
+   terraform -chdir=infra state rm aws_db_instance.main
+   terraform -chdir=infra import aws_db_instance.main <project>-<environment>-db
+   terraform -chdir=infra plan \
+     -target=aws_db_instance.main \
+     -target=aws_secretsmanager_secret_rotation.db_master
+   ```
+
+   只 apply 这两个资源（`-target`）：调度服务在 Terraform 里写死
+   `desired_count = 1`，整体 apply 会在换密码之前就把它拉起来。`plan`
+   里 `aws_db_instance.main` 只能是原地更新（`~`），**出现替换（`-/+`）
+   就停下来**，找人看。正常的变化是：`skip_final_snapshot`、
+   `delete_automated_backups` 等不由 API 回读的参数改回配置值，可能还有
+   `tags`、`max_allocated_storage` 之类的原地更新，以及新建
+   `aws_secretsmanager_secret_rotation.db_master`（`rotation_enabled =
+   false`，关掉新 secret 的 7 天自动轮换）。确认后用同样的 `-target`
+   跑 `apply`，再用
+   `aws secretsmanager describe-secret --secret-id <db_master_user_secret_arn 输出> --query RotationEnabled`
+   确认是 `false`。`infra/rds.tf` 没设 `apply_immediately`，部分原地
+   修改可能挂到维护窗口才生效，apply 后看一眼 `PendingModifiedValues`。
+   服务全部恢复后（第 8b 步之后）再跑一次不带 `-target` 的 `plan`，应无
+   变化。
+7. **换应用连接串里的密码**：开托管之后旧密码已失效。从
+   `db_master_user_secret_arn` 输出指向的新 secret 取新密码（URL 编码，
+   见 README），把应用 secret 里 `DATABASE_URL` 的**密码部分**换掉（主机
+   不变），整体写回（secret 是 JSON 键值，一次写回必须带全部 12 个键）。
+   全部密钥都在这个 JSON 里：写到只有自己能读的临时文件里改，不要打到
+   终端，也不要把 JSON 写在命令行上（会进 shell history），用完删掉：
+
+   ```sh
+   (
+     umask 077
+     f=$(mktemp)
+     aws secretsmanager get-secret-value \
+       --secret-id <app_secret_arn> \
+       --query SecretString --output text > "$f"
+     ${EDITOR:-vi} "$f"   # 只改 DATABASE_URL 的密码部分
+     aws secretsmanager put-secret-value \
+       --secret-id <app_secret_arn> \
+       --secret-string "file://$f"
+     rm -f "$f"
+   )
+   ```
+
+   编辑器若留下交换文件或备份（`.swp`、`~` 结尾），一并删掉。
+
+8. **恢复服务**，分两步。两个服务此前都是 0 个任务，拉起的新任务启动时
+   读到的就是新密码。Web 不触发到期规则，只有调度会派发退款、推进到期，
+   所以 Web 先起、调度后起：
+
+   8a. **只起 Web**：确认财务已冻结打款（第 1 步已通知），再确认调度
+   确实还是 0（`aws ecs describe-services` 看 `runningCount`，不是 0 就
+   停掉），然后：
+
+   ```sh
+   aws ecs update-service --cluster <ecs_cluster_name> \
+     --service <web_service_name> --desired-count <第 2 步记下的数>
+   ```
+
+   按核对清单第 4 步登录确认应用能读，再做下面「恢复后的外部资金对账」。
+
+   8b. **对账的未决项清零后**，恢复 Web 的自动伸缩、调度回到 1：
+
+   ```sh
+   aws application-autoscaling register-scalable-target \
+     --service-namespace ecs \
+     --scalable-dimension ecs:service:DesiredCount \
+     --resource-id service/<ecs_cluster_name>/<web_service_name> \
+     --suspended-state DynamicScalingInSuspended=false,DynamicScalingOutSuspended=false,ScheduledScalingSuspended=false
+
+   aws ecs update-service --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> --desired-count 1
+   ```
+9. **旧库留观后删除**：`-retired` 留观一两周，确认新库稳定后再删。删前
+   先关删除保护，删时拍一份最终快照（下面的 CLI 写法默认连自动备份
+   一起删，最终快照留作长期保存）。旧库托管的主密码 secret 会随旧库一
+   起删除（应用已经不用它）。
+
+   ```sh
+   aws rds modify-db-instance \
+     --db-instance-identifier <project>-<environment>-db-retired \
+     --no-deletion-protection --apply-immediately
+
+   aws rds delete-db-instance \
+     --db-instance-identifier <project>-<environment>-db-retired \
+     --final-db-snapshot-identifier <project>-<environment>-db-retired-final
+   ```
+
+### 恢复后核对清单
+
+按顺序做：行数核对 → 账本平衡核对 → 应用能读。**全部 SQL 只读**，只
+跑 SELECT；不要跑 UPDATE / DELETE——误改会盖掉本来还能从旧库找回的
+数据（`ledger_entries` 的只追加触发器 `drizzle/0001_ledger_append_only.sql`
+只挡逐行 UPDATE / DELETE，挡不住 TRUNCATE、DROP）。例外是下面
+「恢复后的外部资金对账」里的补录，按那里的条件与闸门做。
+
+1. **行数核对**：新旧库各跑一遍：
+
+   ```sql
+   SELECT 'users' AS t, count(*) FROM users
+   UNION ALL SELECT 'jobs', count(*) FROM jobs
+   UNION ALL SELECT 'assignments', count(*) FROM assignments
+   UNION ALL SELECT 'ledger_entries', count(*) FROM ledger_entries
+   UNION ALL SELECT 'payouts', count(*) FROM payouts
+   UNION ALL SELECT 'payout_lines', count(*) FROM payout_lines
+   UNION ALL SELECT 'payout_line_results', count(*) FROM payout_line_results
+   UNION ALL SELECT 'job_payments', count(*) FROM job_payments
+   UNION ALL SELECT 'gateway_refunds', count(*) FROM gateway_refunds
+   UNION ALL SELECT 'gateway_refund_shortfalls', count(*) FROM gateway_refund_shortfalls
+   UNION ALL SELECT 'recovery_actions', count(*) FROM recovery_actions
+   UNION ALL SELECT 'additional_bonuses', count(*) FROM additional_bonuses
+   UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts
+   ORDER BY t;
+   ```
+
+   - **演练**：新库停在恢复时间点，生产在那之后照常在写，每张表都应是
+     **新库 ≤ 旧库**；新库反而多，说明连错了库或选错了源，停下来查。
+   - **事故切换**：旧库上的误删、误改正是要找回的，被误删的表新库**多
+     于**旧库是预期的；逐表确认差异都能用「事故前后的操作」解释。
+     `ledger_entries` 的触发器挡住了逐行改删，正常不会少；若事故本身
+     是 TRUNCATE / DROP，旧库这边会少，下一步的前缀比对改为只看新库
+     自身与平衡。
+2. **账本前缀核对**：`ledger_entries` 只追加，新库的分录应正好是旧库按
+   `seq` 排序的前缀。先在新库取尾部：
+
+   ```sql
+   SELECT max(seq), count(*), sum(amount) FROM ledger_entries;
+   ```
+
+   再在旧库只数到新库的 `max(seq)` 为止，条数与金额合计（单位分；合计
+   不是 0 是正常的，平衡看下一步）都要和新库一致：
+
+   ```sql
+   SELECT count(*), sum(amount) FROM ledger_entries
+   WHERE seq <= <新库的 max(seq)>;
+   ```
+
+   不一致时两边导出 `seq <= <新库的 max(seq)>` 的 `id` 求差集：`seq`
+   在插入时分配、提交顺序可以不同，恢复点上还没提交的事务会让旧库多出
+   少量分录（`at` 是应用写入的业务时间，在提交前就赋了值，只能当参考，
+   通常在恢复点前几秒内）。差集只允许是这类分录，新库有而旧库没有的
+   一律当作恢复不完整。旧库已被删时这一步跳过。
+
+3. **账本平衡核对**：每条分录 `from_account` 记 `-amount`、`to_account`
+   记 `+amount`（不变式见 `app/core/ledger.ts` 的 `balances()`），两边
+   UNION ALL 后按账户求余额：
+
+   ```sql
+   WITH movements AS (
+     SELECT from_account AS account, -amount AS delta FROM ledger_entries
+     UNION ALL
+     SELECT to_account AS account, amount AS delta FROM ledger_entries
+   )
+   SELECT account, sum(delta) AS balance
+   FROM movements GROUP BY account ORDER BY account;
+   ```
+
+   - 全部账户余额之和恒为 0（每条分录同时记一正一负），丢了分录也还是
+     0，只能用来确认 SQL 没写错，查不出缺失；缺失靠上一步的前缀比对和
+     下面的逐账户比对。
+   - `SECURED:` 开头的账户（平台托管给单个 Job 的 Secured Amount）
+     余额都应 ≥ 0。
+   - 与旧库按账户逐一比对余额：旧库在恢复点之后还有写入，所以旧库那边
+     在 `movements` 的两个 SELECT 里都加上
+     `WHERE seq <= <新库的 max(seq)>` 再算（上一步差集里那几条恢复点上
+     没提交的分录，也用 `AND id NOT IN (…)` 排除），两边应完全一致，特别留意
+     `PAYABLE:`、`PAYOUT_PENDING:`、`PAIDOUT:` 三类打款账户与
+     `REQUESTER:`。旧库已被删时跳过。
+
+4. **应用能读**（只在事故切换第 8a 步做；演练库不接应用，跳过）：
+   用运营账号登录一次（建运营账号见 runbook「创建第一个运营账号
+   （#1710）」），打开
+   Operator 页面（`/operator` 会跳到分类列表）确认能读数据；再开一个
+   带照片的页面确认照片能取出来——照片走 S3，不在数据库恢复范围内，
+   但同一天出事时也要确认桶还在。
+
+全部通过后回到演练第 3 步，或事故切换第 6 步（第 4 项在第 8a 步做）。
+
+### 恢复后的外部资金对账（事故切换）
+
+演练不做这一节（演练库不接应用，不会派发任何东西）。在事故切换第 8a
+步 Web 起来之后、第 8b 步调度起来之前做。新库停在恢复点，恢复点之后
+发生在库外的资金动作新库都不知道；反过来，新库里「还没做」的动作，
+外部可能已经做了。两个方向都要核对。
+
+对账里用到的「恢复点」一律取第 1 步记下的时间**再往前放几分钟**，多
+查出来的没有坏处，漏查才有。
+
+**闸门**：未决项没有清零之前，调度保持 0；财务冻结打款，不建新批次、
+不按任何批次文件转账，除了本节第 3 类明确列出的补登记，也不登记结果。
+
+**本节只给出能安全照做的处理**，其余一律记成**未决项**，交负责人逐项
+决定：应用没有「把恢复点之后的业务补回新库」的能力，运营页大多只读，
+取消、降价只有 Requester 能做，过期退款由调度在同一轮里生成并派发，
+没有可插手的时间窗。下面的补录要往新库写，写入通路在 #1759 做；它落地
+前只能由有数据库管理权限的人照模板做，两人复核，用完收回。
+
+1. **退款**。用 Stripe 列出恢复点之后创建的 Refund（Dashboard 按时间
+   筛选，或 `stripe refunds list -d "created[gte]=<恢复点 Unix 秒>" --limit 100`，
+   多页时按 `starting_after` 翻），只看状态为 `succeeded` 和 `pending`
+   的：`pending` 的现在就当已退处理，事后变成 `failed` / `canceled` 再
+   交负责人；`failed`、`canceled` 的没退成，不补录。
+   逐笔看 metadata 里的 `ledgerEntryId`：
+   - **新库里有这条分录、但没有 `gateway_refunds` 记录**：按下面模板补录
+     （`ledger_entry_id` 就是这个 `ledgerEntryId`，`amount` 填 Stripe 上
+     实际退出的金额）。旧库里这条分录还有 `gateway_refund_shortfalls` 行
+     的（被封顶），一并按第二个模板补。
+   - **新库里没有这条分录**（取消、降价、过期、Dispute 等发生在恢复点
+     之后）：**未决项**。这单的钱在新库里还记在 `SECURED:`，调度一起来
+     可能照常推进、再退一次或把钱付给 Worker。在未决项清单里写明 Job、
+     金额与旧库（或 Stripe）上的结果，交负责人决定。
+   - **没有 `ledgerEntryId`**：可能是「付款失败后到账」的自动退款（全额、
+     不走账本、不进 `gateway_refunds`）。Refund 对象上看不到幂等键，按
+     所属 PaymentIntent 的 `metadata.jobId` 认：只有新库里这单也是付款
+     失败（`jobs.status = 'paymentFailed'`，且 `job_payments.failure_reason = 'gateway_error'`）
+     时才记下即可；新库里这单是别的状态（例如还在待付款），或来源不明
+     的退款，都列为**未决项**，并且这单**不能**按第 2 类重发事件。
+
+   反过来，在新库列出待派发的退款分录，逐条确认 Stripe 上**没有**带这个
+   `ledgerEntryId` 的退款（打开该单 `job_payments.payment_intent_id`
+   对应的 PaymentIntent，看它下面的退款列表）；有的话按上面第一种补录。
+   查出来的分录里没有付款记录或还没有 PaymentIntent 的，调度本来就会
+   跳过，属正常：
+
+   ```sql
+   SELECT e.id, e.job_id, e.amount, e.at
+   FROM ledger_entries e
+   WHERE e.job_id IS NOT NULL
+     AND e.to_account LIKE 'REQUESTER:%'
+     AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE')
+     AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id)
+     AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id)
+   ORDER BY e.seq;
+   ```
+
+   补录模板（金额单位分；`reference` 是 `re_…`；shortfall 行的值从旧库
+   原样抄）：
+
+   ```sql
+   INSERT INTO gateway_refunds
+     (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
+   VALUES ('<分录 id>', '<job id>', '<pi_…>', <实际退款金额>, '<re_…>', '<Stripe 退款时间>');
+
+   INSERT INTO gateway_refund_shortfalls
+     (ledger_entry_id, job_id, payment_intent_id, entry_amount, refunded_amount, shortfall, created_at)
+   VALUES ('<分录 id>', '<job id>', '<pi_…>', <分录金额>, <实际退款金额>, <差额>, '<旧库的 created_at>');
+   ```
+
+   Stripe 的幂等键只保留 24 小时，过期后重放会真的再退一次，**不能指望
+   幂等键挡住**。
+2. **收款**。按事件找，不按 PaymentIntent 的创建时间找（恢复点之前创建、
+   之后才成功的会漏）：`stripe events list --type payment_intent.succeeded -d "created[gte]=<恢复点 Unix 秒>" --limit 100`，
+   逐个看 PaymentIntent metadata 里的 `jobId`：
+   - **重发前先查退款**：打开这个 PaymentIntent，看它下面有没有任何
+     退款。**有退款的一律不重发**，列为未决项——新库里待付款的单重发
+     后会直接转成可接单、记上 Secured，而钱已经退回给 Requester。
+   - **新库里有这单、还停在待付款或付款失败，且 PaymentIntent 没有退款**：
+     重发这个事件补上状态。
+     处理靠 Job 状态的条件转移防重放，重发是安全的（见
+     `app/routes/payments.stripe.webhook.ts`）；付款失败的单重发会走
+     「失败后到账」的自动退款，网关对已退过的会报已退，不会重复退。
+     Dashboard（Workbench 的 Webhooks）只能重发 15 天内的事件；更早的用
+     `stripe events resend <evt_…> --webhook-endpoint=<we_…>`（30 天内）。
+     Web 一起来就做，免得 Requester 以为没付、又付一次。
+   - **新库里没有这单**（恢复点之后才发布）：**未决项**。重发什么都补
+     不上（找不到 Job 的事件一律忽略），钱扣了平台上却没有这张单。先查
+     旧库（旧库已删就查网银打款记录）这单走到了哪一步，写进未决项清单：
+     没派出、没打款的，负责人通常会决定全额退款；已经完工或已经付给
+     Worker 的，不能简单退款，由负责人决定。
+3. **打款**。以网银的实际转账记录为准，和旧库（旧库已删就只看网银）
+   恢复点之后的批次登记对照：
+   - **新库里有这个批次行、还是「待转账」，旧库登记了「已转账」且网银
+     确有这笔**：财务在批次明细页把这一行**逐行**补登记成「已转账」，
+     填网银流水号；**不要用全批登记**，同批里别的行未必转过。这是闸门里
+     唯一允许的登记。
+   - **网银有、旧库没有登记的转账**（停机期间按批次文件转出的，第 1 步
+     记下的那些）：**未决项**。
+   - **新库里有这个批次行、还是「待转账」，旧库登记了「转账失败」**：
+     **未决项**。失败的金额在旧库里已经回到应付，可能已经进了恢复点之后
+     的新批次并转了账，新库里这一行却还是待转账，照它转就是第二次。
+   - **新库里没有这个批次**（恢复点之后建的）：**未决项**。不要在新库
+     重新建批去凑：建批会把新库当前所有 `PAYABLE:` 余额一次入批，金额和
+     网银实际转出的对不上。
+   - **收款账户**：比对旧库 `worker_bank_accounts` 在恢复点之后的变更
+     （旧库已删就通知所有在恢复点之后可能改过账户的 Worker 核对）。改过
+     账户的 Worker 列为未决项，新库里还是旧账户，照它打款可能打给错误的
+     账户。
+   - 凡是列为未决项的 Worker，新库里他的**全部**「待转账」行一起冻结，
+     处理完之前也不进新批次。
+
+**清零**：未决项清单里每一项都有负责人签字的处理结论、并已执行，才
+进事故切换第 8b 步。清单和结论贴到事故记录里。
+### 照片误删恢复
+
+照片桶（`infra/s3.tf`，桶名来自 `photo_bucket_name`）现状
+`photo_bucket_versioning = false`：**没有版本化，对象一旦删除就永久
+丢失，无法恢复**。生产只有这一个桶，照片（Job 照片、完工照片、证件类
+照片）删错只能靠人重新上传。
+
+应用的 IAM 用户（`infra/s3.tf` 的 `aws_iam_user_policy`）只有
+`s3:GetObject` / `s3:PutObject`，**没有 DeleteObject**：应用层删不掉
+照片，误删只可能来自人在控制台或用别的凭据执行 CLI。所以：
+
+- 人工删除前务必核对前缀与对象名；批量删除（`aws s3 rm`、清空桶）前
+  先 `aws s3 ls` 核对桶与对象数，确认不是照片桶。
+- 是否给桶开版本化（开了误删可恢复，但证件照片的旧版本也会继续保存，
+  属于个人隐私数据存储方式的变化）由 #1756 由人决定，本仓库不擅自改。
+
+如果之后开了版本化，恢复方法记录在这里备查（照片对象的 Key 就是
+ref，一个 UUID，见 `app/photos/s3-photo-store.ts`）：
+
+```sh
+# 列出对象的历史版本与删除标记（删除不是真删，是插一条删除标记）
+aws s3api list-object-versions \
+  --bucket <photo_bucket_name> \
+  --prefix <照片 ref>
+
+# 把 IsLatest 为 true 的那条 DeleteMarker 的版本删掉，对象就恢复可见
+aws s3api delete-object \
+  --bucket <photo_bucket_name> \
+  --key <照片 ref> \
+  --version-id <删除标记的 VersionId>
+```
+
+被覆盖（同 Key 重新上传）的旧版本同样在 `list-object-versions` 的
+`Versions` 里，用 `aws s3api get-object --version-id <旧版本 VersionId>`
+取回。

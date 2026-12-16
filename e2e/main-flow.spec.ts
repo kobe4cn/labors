@@ -40,6 +40,7 @@ import { stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
+import { clickNav } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 import {
   abandon,
@@ -9252,8 +9253,8 @@ test.describe.serial("主链路", () => {
     await expect(goingRow).toBeVisible();
   });
 
-  // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页（#910 起可从
-  // 底栏「Earnings」进入，仍按 URL 直开验证页面本身）。跑到这里主链路
+  // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页（#1708 起照
+  // #1314 Scenario 从首页经 Worker 导航点「Earnings」进入）。跑到这里主链路
   // 的钱况：worker-1 第一张 Job 已验收
   // 且 #376 已执行 Payout（实付 10766、扣回 1234 全部还清欠款）；名下还
   // 挂着九张没结的单——race / forms / delivery / stale / timeline 五张
@@ -9265,7 +9266,8 @@ test.describe.serial("主链路", () => {
   // operator list going job（checkedIn）一共三张，锁定中 = 36000。
   test("Worker 收入页：统计卡与 Payout 记录（待转账不算已打款），别人的金额不出现（#686 拆 1/3、#1308）", async () => {
     const page = workerPage!;
-    await page.goto("/worker/earnings");
+    await page.goto("/");
+    await clickNav(page, /^Worker main navigation$/, /^Earnings$/);
 
     // #910 起外壳顶栏的 h1 也是本页标题：顶栏与页面 PageHeader 各一个。
     await expect(
@@ -9299,11 +9301,12 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(historySection.locator("tbody tr")).toHaveCount(1);
     await expect(historySection.getByText("No payouts yet.")).toHaveCount(0);
-    await expect(
-      historySection.getByRole("cell").filter({ hasText: "Pending transfer" }),
-    ).toHaveCount(1);
-    await expect(historySection.getByText("NZ$107.66")).toHaveCount(1);
-    await expect(historySection.getByText("NZ$12.34")).toHaveCount(1);
+    // 实付、本次扣回、状态按列断言，NZ$107.66 在统计卡里还有一份，
+    // 不在 section 里整段搜字。
+    const historyCells = historySection.locator("tbody tr").getByRole("cell");
+    await expect(historyCells.nth(1)).toHaveText("NZ$107.66");
+    await expect(historyCells.nth(2)).toHaveText("NZ$12.34");
+    await expect(historyCells.nth(3)).toHaveText("Pending transfer");
 
     // 按单列表（#1706）：worker-1 十一行——已验收的 E2E main flow job
     // 的条目在 #376 那批的 pending 批次行里（转账中，金额是 Job 价格
@@ -9339,6 +9342,8 @@ test.describe.serial("主链路", () => {
     await expect(
       fundsSection.getByText("Locked", { exact: true }),
     ).toHaveCount(10);
+    // 全程没有 Retention 字样（#1314 Scenario）。
+    await expect(page.getByText(/Retention/i)).toHaveCount(0);
 
     // #1707：zh-CN 下说明文案同样出现在按单列表区块里；看完切回 en。
     await switchLang(page, "zh-CN", "/worker/earnings");
@@ -10544,6 +10549,44 @@ test.describe.serial("主链路", () => {
     await expect(worker.getByText("Pending transfer")).toHaveCount(0);
     await expect(worker.getByText(/Retention/i)).toHaveCount(0);
     expect(await worker.content()).not.toContain("12-3456-0000001-000");
+    // 按单列表（#1706）：登记已转账后该单按最慢条目变「Paid out」徽章。
+    const workerFundsSection = worker.locator("section", {
+      has: worker.getByRole("heading", { name: "Funds by assignment" }),
+    });
+    const workerMainFlowRow = workerFundsSection
+      .getByRole("row")
+      .filter({ hasText: "E2E main flow job" });
+    await expect(workerMainFlowRow).toHaveCount(1);
+    await expect(
+      workerMainFlowRow.getByText("Paid out", { exact: true }),
+    ).toBeVisible();
+
+    // worker-2（#1314 Scenario）：别人的批次行与按单行都不出现；先确认
+    // 两个区块在，再做否定断言，定位不到时不能空过。
+    const worker2 = worker2Page!;
+    await worker2.goto("/worker/earnings");
+    await expect(
+      worker2.getByRole("heading", { name: "Payout history" }),
+    ).toBeVisible();
+    const worker2HistorySection = worker2.locator("section", {
+      has: worker2.getByRole("heading", { name: "Payout history" }),
+    });
+    await expect(
+      worker2HistorySection.getByText("No payouts yet."),
+    ).toBeVisible();
+    await expect(
+      worker2.getByRole("heading", { name: "Funds by assignment" }),
+    ).toBeVisible();
+    const worker2FundsSection = worker2.locator("section", {
+      has: worker2.getByRole("heading", { name: "Funds by assignment" }),
+    });
+    await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
+    await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
+    await expect(
+      worker2FundsSection
+        .getByRole("row")
+        .filter({ hasText: "E2E main flow job" }),
+    ).toHaveCount(0);
   });
 
   // #1523（票面验收 2）：证据页的 Check-in 与完工定位。另建 Worker、另造
