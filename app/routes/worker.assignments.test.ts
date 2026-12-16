@@ -6,8 +6,8 @@
 // 徽章换取货文案），不带 evidence 里的照片 ref、备注与定位），
 // 两组各自按 grabbedAt 倒序。#334：另下发本人的未结 Recovery 余额
 //（recoveryOutstanding，只这一个数字，不下发账本条目或余额表）。
-// #808：标题按阅读者语言带译文（translatedTitle；同语言 / 没配 Key /
-// 翻译失败都不带、显示原标题），中间字段 titleLang 不下发。
+// #808：标题按阅读者语言带译文（translatedTitle；同语言 / 翻译失败
+//（记 `console.error`）都不带、显示原标题），中间字段 titleLang 不下发。
 // #1570：有 open 状态 Warranty Claim 的行加 hasOpenWarrantyClaim: true
 //（其余行不写这个键），Claim 只按 Worker 一次查回、次数不随单数增长。
 // #1594：另下发 repairs——指派给本人、还在进行中（assigned / submitted）
