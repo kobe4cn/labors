@@ -9,13 +9,16 @@
 // 仍计入锁定中。另测：withdrawn 不计入、SECURED 为 0 的 disputed 不计入、
 // 扣回后 PAYABLE 为负按 0、payouts 倒序、别人的 Assignment / Payout 行不
 // 出现、recovered 缺（老数据）或为 0 时不写这个键；已打款累计只看
-// PAIDOUT 余额，待转账的钱不算已打款。
+// PAIDOUT 余额，待转账的钱不算已打款。#1705 起新批次的批次行（经
+// listPayoutLinesForWorker 读入）也进打款记录：待转账 / 已转账的行带
+// 状态显示，转账失败的行不出现，老批次行按已转账显示，与老批次按时间
+// 倒序合并；已打款累计等于老批次行与已转账行实付之和。
 import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "../core/ledger";
 import { planPayout } from "../core/payout-summary";
 import type { Assignment, AssignmentStatus } from "../core/ports";
-import type { Payout, PayoutLine } from "../core/ports";
+import type { Payout, PayoutLine, WorkerPayoutLine } from "../core/ports";
 
 import { workerEarnings } from "./earnings";
 
@@ -66,9 +69,33 @@ function payout(
   return { id, seq, at, operatorId: "operator-1", lines };
 }
 
+/** 新批次的一行（listPayoutLinesForWorker 的读法）：账号只有掩码。 */
+function batchLine(
+  id: string,
+  workerId: string,
+  amount: number,
+  payoutAt: Date,
+  status: WorkerPayoutLine["status"] = "pending",
+  recovered = 0,
+): WorkerPayoutLine {
+  return {
+    id,
+    payoutId: `po-batch-${id}`,
+    lineNo: 1,
+    workerId,
+    amount,
+    recovered,
+    status,
+    accountNumberMasked: "12-••••-•••••01-00",
+    payableEntryIds: [`entry-${id}`],
+    payoutAt,
+    payoutSeq: 1,
+  };
+}
+
 describe("workerEarnings：验收 1 的六种情况", () => {
   it("没有任何数据：全 0、没有 Payout 行", () => {
-    expect(workerEarnings("w1", [], [], [])).toEqual({
+    expect(workerEarnings("w1", [], [], [], [])).toEqual({
       locked: 0,
       payable: 0,
       recoveryOutstanding: 0,
@@ -83,7 +110,7 @@ describe("workerEarnings：验收 1 的六种情况", () => {
     const entries = [entry("REQUESTER:r1", "SECURED:job-1", 12_000)];
     const assignments = [assignment("w1", "job-1", "grabbed")];
 
-    expect(workerEarnings("w1", assignments, entries, [])).toMatchObject({
+    expect(workerEarnings("w1", assignments, entries, [], [])).toMatchObject({
       locked: 12_000,
       payable: 0,
       paidTotal: 0,
@@ -97,14 +124,14 @@ describe("workerEarnings：验收 1 的六种情况", () => {
     ];
     const assignments = [assignment("w1", "job-1", "accepted")];
 
-    expect(workerEarnings("w1", assignments, entries, [])).toMatchObject({
+    expect(workerEarnings("w1", assignments, entries, [], [])).toMatchObject({
       locked: 0,
       payable: 12_000,
       paidTotal: 0,
     });
   });
 
-  it("runPayout 建批之后进入「转账中」、待打款清零；还没登记转账时不算已打款（#1308）", () => {
+  it("runPayout 建批之后进入「转账中」、待打款清零；还没登记转账时不算已打款，批次行以待转账出现在打款记录（#1308、#1705）", () => {
     // runPayout 只记 PAYABLE → PAYOUT_PENDING（ADR 0015），不调网关、不记
     // PAIDOUT；新批次的明细在批次行里，jsonb lines 是空数组。
     const entries = [
@@ -115,12 +142,20 @@ describe("workerEarnings：验收 1 的六种情况", () => {
     const payouts = [payout("po-1", NOW, [])];
 
     expect(
-      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, payouts),
+      workerEarnings(
+        "w1",
+        [assignment("w1", "job-1", "accepted")],
+        entries,
+        payouts,
+        [batchLine("line-1", "w1", 12_000, NOW, "pending")],
+      ),
     ).toMatchObject({
       payable: 0,
       inTransfer: 12_000,
       paidTotal: 0,
-      payouts: [],
+      payouts: [
+        { id: "line-1", at: NOW, amount: 12_000, status: "pending" },
+      ],
     });
   });
 
@@ -133,7 +168,7 @@ describe("workerEarnings：验收 1 的六种情况", () => {
     ];
 
     expect(
-      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, []),
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, [], []),
     ).toMatchObject({
       payable: 0,
       inTransfer: 0,
@@ -146,12 +181,12 @@ describe("workerEarnings：验收 1 的六种情况", () => {
       entry("PAYABLE:w2", "PAYOUT_PENDING:w2", 9_000),
       entry("PAYOUT_PENDING:w2", "PAIDOUT:w2", 9_000),
     ];
-    expect(workerEarnings("w1", [], entries, [])).toMatchObject({
+    expect(workerEarnings("w1", [], entries, [], [])).toMatchObject({
       inTransfer: 0,
       paidTotal: 0,
     });
     // 同一批账：w2 已登记转账，余额记在 PAIDOUT，不在 PAYOUT_PENDING
-    expect(workerEarnings("w2", [], entries, [])).toMatchObject({
+    expect(workerEarnings("w2", [], entries, [], [])).toMatchObject({
       inTransfer: 0,
       paidTotal: 9_000,
     });
@@ -167,7 +202,7 @@ describe("workerEarnings：验收 1 的六种情况", () => {
 
     expect(planLine).toBeDefined();
     expect(
-      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, []),
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, [], []),
     ).toMatchObject({
       recoveryOutstanding: 8_000,
       recoveryNextDeduction: planLine!.recovered,
@@ -176,7 +211,7 @@ describe("workerEarnings：验收 1 的六种情况", () => {
     // 没有欠款：两项都是 0（页面不渲染未结 Recovery 这一栏）
     const noDebt = [entry("SECURED:job-1", "PAYABLE:w1", 10_000)];
     expect(
-      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], noDebt, []),
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], noDebt, [], []),
     ).toMatchObject({ recoveryOutstanding: 0, recoveryNextDeduction: 0 });
   });
 
@@ -190,7 +225,7 @@ describe("workerEarnings：验收 1 的六种情况", () => {
       assignment("w1", "job-2", "disputed"),
     ];
 
-    expect(workerEarnings("w1", assignments, entries, []).locked).toBe(15_000);
+    expect(workerEarnings("w1", assignments, entries, [], []).locked).toBe(15_000);
   });
 });
 
@@ -204,8 +239,8 @@ describe("workerEarnings：锁定中的排除项", () => {
       assignment("w2", "job-1", "grabbed"),
     ];
 
-    expect(workerEarnings("w1", assignments, entries, []).locked).toBe(0);
-    expect(workerEarnings("w2", assignments, entries, []).locked).toBe(12_000);
+    expect(workerEarnings("w1", assignments, entries, [], []).locked).toBe(0);
+    expect(workerEarnings("w2", assignments, entries, [], []).locked).toBe(12_000);
   });
 
   it("资金类裁决后 SECURED 为 0 的 disputed 不计入（只看状态会多算）", () => {
@@ -216,7 +251,7 @@ describe("workerEarnings：锁定中的排除项", () => {
     ];
     const assignments = [assignment("w1", "job-1", "disputed")];
 
-    expect(workerEarnings("w1", assignments, entries, []).locked).toBe(0);
+    expect(workerEarnings("w1", assignments, entries, [], []).locked).toBe(0);
   });
 
   it("别人的进行中的单不进本人的 locked（按 workerId 过滤）", () => {
@@ -229,8 +264,8 @@ describe("workerEarnings：锁定中的排除项", () => {
       assignment("w2", "job-2", "checkedIn"),
     ];
 
-    expect(workerEarnings("w1", assignments, entries, []).locked).toBe(12_000);
-    expect(workerEarnings("w2", assignments, entries, []).locked).toBe(5_000);
+    expect(workerEarnings("w1", assignments, entries, [], []).locked).toBe(12_000);
+    expect(workerEarnings("w2", assignments, entries, [], []).locked).toBe(5_000);
   });
 });
 
@@ -243,7 +278,7 @@ describe("workerEarnings：待打款与 Recovery 的边界", () => {
     ];
 
     expect(
-      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, [])
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, [], [])
         .payable,
     ).toBe(0);
   });
@@ -260,7 +295,7 @@ describe("workerEarnings：待打款与 Recovery 的边界", () => {
     ];
 
     expect(
-      workerEarnings("w1", assignments, entries, []),
+      workerEarnings("w1", assignments, entries, [], []),
     ).toMatchObject({ locked: 12_000, payable: 8_000 });
   });
 });
@@ -272,7 +307,7 @@ describe("workerEarnings：Payout 记录", () => {
       payout("po-2", new Date("2027-01-10T08:00:00Z"), [line("w1", 6_000)]),
     ];
 
-    const result = workerEarnings("w1", [], [], payouts);
+    const result = workerEarnings("w1", [], [], payouts, []);
 
     expect(result.payouts.map((row) => row.id)).toEqual(["po-2", "po-1"]);
     // 已打款累计不再从 Payout 记录累加，只看 PAIDOUT 余额（#1308）：这里
@@ -292,7 +327,7 @@ describe("workerEarnings：Payout 记录", () => {
       payout("po-2", new Date("2027-01-10T08:00:00Z"), []),
     ];
 
-    const result = workerEarnings("w1", [], entries, payouts);
+    const result = workerEarnings("w1", [], entries, payouts, []);
 
     expect(result.paidTotal).toBe(5_000);
     expect(result.inTransfer).toBe(6_000);
@@ -307,10 +342,10 @@ describe("workerEarnings：Payout 记录", () => {
       ]),
     ];
 
-    const result = workerEarnings("w1", [], [], payouts);
+    const result = workerEarnings("w1", [], [], payouts, []);
 
     expect(result.payouts).toEqual([
-      { id: "po-2", at: new Date("2027-01-09T08:00:00Z"), amount: 6_000, recovered: 2_000 },
+      { id: "po-2", at: new Date("2027-01-09T08:00:00Z"), amount: 6_000, recovered: 2_000, status: "paid" },
     ]);
   });
 
@@ -320,11 +355,106 @@ describe("workerEarnings：Payout 记录", () => {
       payout("po-2", new Date("2027-01-10T08:00:00Z"), [line("w1", 6_000, 0)]),
     ];
 
-    const result = workerEarnings("w1", [], [], payouts);
+    const result = workerEarnings("w1", [], [], payouts, []);
 
     expect(result.payouts).toHaveLength(2);
     for (const row of result.payouts) {
       expect("recovered" in row).toBe(false);
     }
+  });
+
+  it("新批次行的扣回带进打款记录，为 0 时不写这个键（#1705）", () => {
+    const at = new Date("2027-01-10T08:00:00Z");
+    const result = workerEarnings("w1", [], [], [], [
+      batchLine("line-1", "w1", 8_000, at, "pending", 2_000),
+      batchLine("line-2", "w1", 4_000, at, "paid"),
+    ]);
+
+    expect(result.payouts).toEqual([
+      { id: "line-1", at, amount: 8_000, recovered: 2_000, status: "pending" },
+      { id: "line-2", at, amount: 4_000, status: "paid" },
+    ]);
+    for (const row of result.payouts) {
+      expect("recovered" in row).toBe(row.id === "line-1");
+    }
+  });
+
+  it("财务登记「已转账」的批次行按已转账显示；「转账失败」的行不出现（#1705）", () => {
+    const at = new Date("2027-01-10T08:00:00Z");
+    // 两行一批：一行登记已转账（PAYOUT_PENDING → PAIDOUT），一行登记失败
+    //（PAYOUT_PENDING 退回 PAYABLE，#1311 的记账）。
+    const entries = [
+      entry("PAYABLE:w1", "PAYOUT_PENDING:w1", 12_000),
+      entry("PAYOUT_PENDING:w1", "PAIDOUT:w1", 8_000),
+      entry("PAYOUT_PENDING:w1", "PAYABLE:w1", 4_000),
+    ];
+
+    const result = workerEarnings("w1", [], entries, [], [
+      batchLine("line-1", "w1", 8_000, at, "paid"),
+      batchLine("line-2", "w1", 4_000, at, "failed"),
+    ]);
+
+    expect(result.payouts).toEqual([
+      { id: "line-1", at, amount: 8_000, status: "paid" },
+    ]);
+  });
+
+  it("已打款累计等于打款记录里老批次行与已转账行实付之和（待转账行与失败行不算，#1705）", () => {
+    const entries = [
+      // 老批次（#1307 之前调网关建）：PAYABLE 直接记 PAIDOUT
+      entry("PAYABLE:w1", "PAIDOUT:w1", 5_000),
+      // 新批次两行：建批记 PAYABLE → PAYOUT_PENDING 12_000，登记已转账
+      // 那行记 PAYOUT_PENDING → PAIDOUT 8_000，待转账行的 4_000 原地不动
+      entry("PAYABLE:w1", "PAYOUT_PENDING:w1", 12_000),
+      entry("PAYOUT_PENDING:w1", "PAIDOUT:w1", 8_000),
+    ];
+    const payouts = [
+      payout("po-legacy", new Date("2027-01-03T08:00:00Z"), [line("w1", 5_000)]),
+    ];
+    const at = new Date("2027-01-10T08:00:00Z");
+
+    const result = workerEarnings("w1", [], entries, payouts, [
+      batchLine("line-1", "w1", 8_000, at, "paid"),
+      batchLine("line-2", "w1", 4_000, at, "pending"),
+    ]);
+
+    const paidRowsSum = result.payouts
+      .filter((row) => row.status === "paid")
+      .reduce((sum, row) => sum + row.amount, 0);
+    // 时间倒序后同刻的行保写入序（batchLines 数组序）：先登记已转账的
+    // line-1，再待转账的 line-2，最后是更早的老批次行。
+    expect(result.payouts.map((row) => row.status)).toEqual([
+      "paid",
+      "pending",
+      "paid",
+    ]);
+    expect(result.paidTotal).toBe(13_000);
+    expect(result.paidTotal).toBe(paidRowsSum);
+    expect(result.inTransfer).toBe(4_000);
+  });
+
+  it("老批次与新批次行按时间倒序合并（#1705）", () => {
+    const newer = new Date("2027-01-10T08:00:00Z");
+    const older = new Date("2027-01-03T08:00:00Z");
+    const payouts = [payout("po-legacy", older, [line("w1", 5_000)])];
+
+    const result = workerEarnings("w1", [], [], payouts, [
+      batchLine("line-1", "w1", 8_000, newer, "paid"),
+    ]);
+
+    expect(result.payouts.map((row) => row.id)).toEqual(["line-1", "po-legacy"]);
+    expect(result.payouts.map((row) => row.status)).toEqual(["paid", "paid"]);
+  });
+
+  it("别人的批次行不出现（batchLines 按 workerId 过滤，#1705）", () => {
+    const at = new Date("2027-01-10T08:00:00Z");
+    const result = workerEarnings("w1", [], [], [], [
+      batchLine("line-w2", "w2", 9_000, at, "pending"),
+      batchLine("line-w1", "w1", 6_000, at, "pending"),
+    ]);
+
+    expect(result.payouts).toEqual([
+      { id: "line-w1", at, amount: 6_000, status: "pending" },
+    ]);
   });
 });

@@ -6,11 +6,12 @@
 // reference / operatorId（金额是敏感数据）。汇总口径的纯函数测试在
 // app/worker/earnings.test.ts，这里测路由怎么取数、怎么挡人。
 // #1308 起 runPayout 只建「待转账」批次（记 PAYOUT_PENDING、不记
-// PAIDOUT，批次没有 jsonb lines）：已打款累计只看 PAIDOUT 余额，新批次
-// 不产生 Payout 行；带 jsonb lines 的只有 #1307 之前调网关建的历史批次。
-// loader 不下发 inTransfer（页面还没有「转账中」一栏）：#1314 做。
+// PAIDOUT，批次没有 jsonb lines）：已打款累计只看 PAIDOUT 余额；#1705 起
+// 新批次的批次行（待转账 / 已转账）经 listPayoutLinesForWorker 进打款
+// 记录并下发 inTransfer，转账失败的行不下发；带 jsonb lines 的只有
+// #1307 之前调网关建的历史批次。
 // mock 夹具见 app/test/worker-routes.ts，状态推进走 marketplace 命令
-//（grab → checkIn → evidence → accept、runPayout）。
+//（grab → checkIn → evidence → accept、runPayout、recordPayoutLineResult）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.earnings";
@@ -91,17 +92,18 @@ async function seedFundedJob(slot = 0): Promise<string> {
 async function seedAcceptedAssignment(
   marketplace: Awaited<ReturnType<typeof loadEarnings>>["marketplace"],
   slot = 0,
+  workerId = "worker-1",
 ): Promise<string> {
   const jobId = await seedFundedJob(slot);
   const job = (await workerRouteState.repo!.getJob(jobId))!;
-  const grabbed = await marketplace.grab("worker-1", jobId);
+  const grabbed = await marketplace.grab(workerId, jobId);
   const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
-    marketplace.checkIn("worker-1", grabbed.id, {
+    marketplace.checkIn(workerId, grabbed.id, {
       beforePhotos: [withCapture(PHOTO)],
     }),
   );
   const submitted = await marketplace.submitCompletionEvidence(
-    "worker-1",
+    workerId,
     checkedIn.id,
     { photos: [withCapture(PHOTO), withCapture(PHOTO)], note: { text: "All done", lang: "en" } },
   );
@@ -200,21 +202,23 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result.payouts).toEqual([]);
   });
 
-  it("runPayout 建批之后：待打款清零，钱记在转账中——不算已打款、没有 Payout 行（#1308）", async () => {
+  it("runPayout 建批之后：待打款清零，钱记在转账中——不算已打款，打款记录出现待转账的批次行（#1308、#1705）", async () => {
     const { loader, commitLogin, marketplace } = await loadEarnings();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    await oweRecovery("worker-1", 8_000);
+    await oweRecovery("worker-1", 3_000);
     await seedAcceptedAssignment(marketplace);
     await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
-    // 扣减额 = min(8_000, floor(12_000 / 2)) = 6_000（#333）；实付 6_000
+    // 扣减额 = min(3_000, floor(12_000 / 2)) = 3_000（#333）；实付 9_000。
+    // 实付与扣回取不同的值：loader 把两个字段写反时这条会变红。
     const payout = await marketplace.runPayout("operator-1");
     // 明细在批次行里（待转账），批次的 jsonb lines 是空的
     expect(payout.lines).toEqual([]);
-    expect((await marketplace.getPayoutBatch(payout.id))!.lines).toEqual([
+    const batch = (await marketplace.getPayoutBatch(payout.id))!;
+    expect(batch.lines).toEqual([
       expect.objectContaining({
         workerId: "worker-1",
-        amount: 6_000,
-        recovered: 6_000,
+        amount: 9_000,
+        recovered: 3_000,
         status: "pending",
       }),
     ]);
@@ -222,48 +226,101 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
 
     const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
       payable: number;
+      inTransfer: number;
       paidTotal: number;
       recoveryOutstanding: number;
       recoveryNextDeduction: number;
-      payouts: Array<{ id: string; amount: number; recovered?: number }>;
+      payouts: Array<{
+        id: string;
+        at: string;
+        amount: number;
+        recovered?: number;
+        status: string;
+      }>;
     };
 
     expect(result.payable).toBe(0);
-    // 财务还没登记转账：不算已打款
+    // 财务还没登记转账：钱在转账中，不算已打款
+    expect(result.inTransfer).toBe(9_000);
     expect(result.paidTotal).toBe(0);
-    expect(result.recoveryOutstanding).toBe(2_000);
+    expect(result.recoveryOutstanding).toBe(0);
     // 打款后没有待打款：planPayout 里没有本人那行，下次扣回 0
     expect(result.recoveryNextDeduction).toBe(0);
-    expect(result.payouts).toEqual([]);
+    // 打款记录出现这一行（新批次的批次行），状态待转账
+    expect(result.payouts).toHaveLength(1);
+    expect(result.payouts[0]).toEqual({
+      id: batch.lines[0]!.id,
+      at: expect.any(String),
+      amount: 9_000,
+      recovered: 3_000,
+      status: "pending",
+    });
   });
 
-  it("财务登记转账（PAYOUT_PENDING → PAIDOUT）之后：已打款累计按 PAIDOUT 余额算（#1308）", async () => {
+  it("财务登记「已转账」之后：该行按已转账进打款记录，已打款累计等于该行实付，转账中清零（#1308、#1705）", async () => {
     const { loader, commitLogin, marketplace } = await loadEarnings();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedAcceptedAssignment(marketplace);
     await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
-    await marketplace.runPayout("operator-1");
-    // #1311 的登记记账，这里直接记一条（登记命令不在本票）
-    await workerRouteState.repo!.appendLedgerEntry({
-      at: new Date("2027-01-11T08:00:00Z"),
-      from: "PAYOUT_PENDING:worker-1",
-      to: "PAIDOUT:worker-1",
-      amount: 12_000,
-      memo: "Payout paid (test fixture)",
+    const payout = await marketplace.runPayout("operator-1");
+    const line = (await marketplace.getPayoutBatch(payout.id))!.lines[0]!;
+    // #1311 的登记命令：财务把这一行登记为已转账（同一事务记
+    // PAYOUT_PENDING → PAIDOUT）
+    await marketplace.recordPayoutLineResult("operator-1", payout.id, {
+      lineId: line.id,
+      outcome: "paid",
+      bankReference: "BNZ-123",
     });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
       payable: number;
+      inTransfer: number;
+      paidTotal: number;
+      payouts: Array<{ id: string; amount: number; status: string }>;
+    };
+
+    expect(result.payable).toBe(0);
+    expect(result.inTransfer).toBe(0);
+    expect(result.paidTotal).toBe(12_000);
+    // 打款记录里该行按已转账显示，实付与已打款累计相等
+    expect(result.payouts).toEqual([
+      { id: line.id, at: expect.any(String), amount: 12_000, status: "paid" },
+    ]);
+    expect(result.paidTotal).toBe(
+      result.payouts
+        .filter((row) => row.status === "paid")
+        .reduce((sum, row) => sum + row.amount, 0),
+    );
+  });
+
+  it("财务登记「转账失败」的批次行不下发：钱退回待打款、没有打款记录行（#1705）", async () => {
+    const { loader, commitLogin, marketplace } = await loadEarnings();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedAcceptedAssignment(marketplace);
+    await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
+    const payout = await marketplace.runPayout("operator-1");
+    const line = (await marketplace.getPayoutBatch(payout.id))!.lines[0]!;
+    await marketplace.recordPayoutLineResult("operator-1", payout.id, {
+      lineId: line.id,
+      outcome: "failed",
+      reason: "Bank account closed",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      payable: number;
+      inTransfer: number;
       paidTotal: number;
       payouts: unknown[];
     };
 
-    expect(result.payable).toBe(0);
-    expect(result.paidTotal).toBe(12_000);
-    // 新批次没有 jsonb lines：登记之后也不出现在 Payout 记录里（按行显示
-    // 由 #1314 做）
+    // 失败的行不出现在打款记录里
     expect(result.payouts).toEqual([]);
+    expect(result.inTransfer).toBe(0);
+    // 钱退回 PAYABLE，回到待打款；没有进已打款
+    expect(result.payable).toBe(12_000);
+    expect(result.paidTotal).toBe(0);
   });
 
   it("历史批次（调网关时建的，带 jsonb lines）：已打款累计与 Payout 行带实付与扣回（验收 1）", async () => {
@@ -310,47 +367,78 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result.payouts[0].recovered).toBe(6_000);
   });
 
-  it("只看本人：worker-2 的金额与 Payout 行不下发（页面与数据都只算本人）", async () => {
+  it("只看本人：worker-2 的金额与 Payout 行、批次行都不下发（页面与数据都只算本人，#1705）", async () => {
     const { loader, commitLogin, marketplace } = await loadEarnings();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    // worker-1：进行中的单 + 欠款；worker-2：自己抢一张进行中的单
+    // worker-1：进行中的单 + 欠款 + 一张已验收的单；worker-2：一张进行中
+    // 的单 + 一张已验收的单
     const open = await seedFundedJob();
     await marketplace.grab("worker-1", open);
     await oweRecovery("worker-1", 8_000);
     const other = await seedFundedJob(1);
     await marketplace.grab("worker-2", other);
     await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
+    await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-2");
     await seedAcceptedAssignment(marketplace, 2);
+    await seedAcceptedAssignment(marketplace, 3, "worker-2");
     const payout = await marketplace.runPayout("operator-1");
-    // 批次里只有 worker-1（worker-2 没有待打款），待转账
+    // 一批两行（worker-1 的实付 6_000：扣减额 min(8_000, floor(12_000/2))；
+    // worker-2 没有欠款，实付 12_000），都待转账
     expect(payout.lines).toEqual([]);
-    expect(
-      (await marketplace.getPayoutBatch(payout.id))!.lines.map((l) => [l.workerId, l.status]),
-    ).toEqual([["worker-1", "pending"]]);
-    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+    const batch = (await marketplace.getPayoutBatch(payout.id))!;
+    expect(batch.lines.map((l) => [l.workerId, l.status, l.amount])).toEqual([
+      ["worker-1", "pending", 6_000],
+      ["worker-2", "pending", 12_000],
+    ]);
+    const line1 = batch.lines.find((l) => l.workerId === "worker-1")!;
+    const line2 = batch.lines.find((l) => l.workerId === "worker-2")!;
 
-    const result = (await loader(loaderArgs({ Cookie: cookie }))) as Record<
+    // worker-1：只有自己的批次行（扣回后的 6_000），没有 worker-2 的行
+    const cookie1 = await commitLogin(new Request("http://x/"), "worker-1");
+    const result1 = (await loader(loaderArgs({ Cookie: cookie1 }))) as Record<
       string,
       unknown
-    >;
+    > & { payouts: Array<{ id: string; amount: number; status: string }> };
 
-    expect(result.locked).toBe(12_000);
-    expect(result.payable).toBe(0);
-    expect(result.paidTotal).toBe(0);
-    expect(result.recoveryOutstanding).toBe(0);
-    expect(result.payouts).toEqual([]);
-    // 下发的整体序列化里没有 worker-1 那张批次的 id（#909 验收补：原先
-    // 断言不含 "worker-1"，但 loader 返回里本来就没有 Worker id，恒真）。
-    expect(JSON.stringify(result)).not.toContain(payout.id);
+    expect(result1.payouts).toEqual([
+      { id: line1.id, at: expect.any(String), amount: 6_000, recovered: 6_000, status: "pending" },
+    ]);
+    const serialized1 = JSON.stringify(result1);
+    expect(serialized1).not.toContain(line2.id);
+    expect(serialized1).not.toContain(payout.id);
+
+    // worker-2：只有自己的批次行（12_000、无扣回），没有 worker-1 的行
+    const cookie2 = await commitLogin(new Request("http://x/"), "worker-2");
+    const result2 = (await loader(loaderArgs({ Cookie: cookie2 }))) as Record<
+      string,
+      unknown
+    > & { payouts: Array<{ id: string; amount: number; status: string }> };
+
+    expect(result2.locked).toBe(12_000);
+    expect(result2.payable).toBe(0);
+    expect(result2.paidTotal).toBe(0);
+    expect(result2.recoveryOutstanding).toBe(0);
+    expect(result2.payouts).toEqual([
+      { id: line2.id, at: expect.any(String), amount: 12_000, status: "pending" },
+    ]);
+    const serialized2 = JSON.stringify(result2);
+    expect(serialized2).not.toContain(line1.id);
+    expect(serialized2).not.toContain(payout.id);
+    // #909 验收补：原先断言不含 "worker-1"，但 loader 返回里本来就没有
+    // Worker id，恒真——比照批次行 id 与批次 id。
+    expect(serialized2).not.toContain(line1.amount.toString());
   });
 
-  it("loader 只返回 workerEarnings 的返回对象加 lang，不下发账本条目或余额表", async () => {
+  it("loader 只返回 workerEarnings 的返回对象加 lang，不下发账本条目、余额表或完整账号", async () => {
     const { loader, commitLogin, marketplace } = await loadEarnings();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     await marketplace.grab("worker-1", open.id);
     await oweRecovery("worker-1", 8_000);
     await seedAcceptedAssignment(marketplace, 1);
+    await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
+    // 建一批待转账，让批次行（含账号掩码、payableEntryIds）也在读数路径上
+    await marketplace.runPayout("operator-1");
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await loader(loaderArgs({ Cookie: cookie }))) as Record<
@@ -359,6 +447,7 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     >;
 
     expect(Object.keys(result).sort()).toEqual([
+      "inTransfer",
       "lang",
       "locked",
       "paidTotal",
@@ -373,5 +462,13 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(serialized).not.toContain("memo");
     expect(serialized).not.toContain("operatorId");
     expect(serialized).not.toContain("reference");
+    // ADR 0015：Worker 页面不出现完整银行账号，批次行只带掩码
+    expect(serialized).not.toContain("12-3456-0000001-000");
+    expect(serialized).not.toContain("12-••••-•••••01-00");
+    expect(serialized).not.toContain("payableEntryIds");
+    expect(serialized).not.toContain("accountNumberMasked");
+    // 打款记录里有一行待转账（批次行进了 loaderData），状态是行级白名单
+    // 字段之一
+    expect(result.inTransfer).toBe(6_000);
   });
 });
