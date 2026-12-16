@@ -126,6 +126,11 @@ export interface Assignment {
   disputedAt?: Date;
   /** 平台向 Requester 发出验收提醒（Acceptance Reminder）的时刻。 */
   reminderSentAt?: Date;
+  /**
+   * 验收提醒已尝试、但一条都没送达的轮数（#1533）：≥3 视为已放弃；
+   * 重新提交证据时清零。省略等于 0，0 读回不放键。
+   */
+  acceptanceReminderAttempts?: number;
   acceptedAt?: Date;
   /**
    * Abandonment（#19、#629）的时刻：仅 Abandonment 写入；有值即这条
