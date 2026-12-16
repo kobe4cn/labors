@@ -1,11 +1,13 @@
 import { defineConfig } from "vite";
 
 // 调度进程（#662，父票 #560）的独立打包配置：把 app/scheduler-cli.ts（常驻
-// 调度进程）和 app/scheduler-health-cli.ts（健康检查命令，#790）连同它们
+// 调度进程）、app/scheduler-health-cli.ts（健康检查命令，#790）和
+// app/operator-create-cli.ts（建 Operator 的一次性命令，#1710）连同它们
 // import 的服务端代码打成 node 直接运行的 ESM 产物（package.json
 // "type": "module"），输出文件名即入口键名 [name].js：build/scheduler/
-// scheduler-cli.js（npm run scheduler）和 scheduler-health-cli.js
-// （npm run scheduler:health）。不挂 react-router / tailwind 插件——那是
+// scheduler-cli.js（npm run scheduler）、scheduler-health-cli.js
+// （npm run scheduler:health）和 operator-create-cli.js
+// （npm run operator:create）。不挂 react-router / tailwind 插件——那是
 // Web 构建（react-router build）的事；`vite build -c` 只读本文件，不合并
 // vite.config.ts。pg、drizzle-orm、@aws-sdk/* 等依赖默认按 external 处理，
 // 生产镜像里都在 dependencies。
@@ -22,6 +24,7 @@ export default defineConfig({
       input: {
         "scheduler-cli": "app/scheduler-cli.ts",
         "scheduler-health-cli": "app/scheduler-health-cli.ts",
+        "operator-create-cli": "app/operator-create-cli.ts",
       },
     },
     outDir: "build/scheduler",
