@@ -808,15 +808,18 @@ npm run db:reencrypt-bank-accounts
   都不跑它。
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
-- **输出**：只有计数（`已轮换 n 行，失败 k 行`）和失败行的 userId 加固定
-  文案，不打账号、密文、密钥。有失败行时退出码 1。
-- **可以重复执行**：已经是当前版本的行会跳过，重复执行两个计数都是 0。
+- **输出**：只有计数，两张表各一行（`worker_bank_accounts：已轮换 n 行，
+  失败 k 行`、`payout_lines：已轮换 n 行，回填 m 行，失败 k 行`），以及
+  失败行的主键（worker_bank_accounts 是 userId，payout_lines 是行 id）加
+  固定文案，不打账号、密文、密钥。任一张表有失败行时退出码 1。
+- **可以重复执行**：已经是当前版本的行会跳过，重复执行五个计数都是 0。
 
 ### 部署 0063 之前（一次性）
 
 迁移 `0063_drop_bank_account_plaintext` 删除明文列 `account_number`。删列
-之前，所有行都必须已经有密文和掩码。当前版本的 CLI 已经去掉了回填，只做
-轮换，所以这一步要用**仍带回填的上一个版本**（`e2b568f3` 及更早、包含迁移
+之前，所有行都必须已经有密文和掩码。当前版本的 CLI 对
+`worker_bank_accounts` 已经去掉了回填，只做轮换（`payout_lines` 的回填是
+#1721 另加的，与这一步无关），所以这一步要用**仍带回填的上一个版本**（`e2b568f3` 及更早、包含迁移
 `0061` 的版本）执行。按顺序：
 
 1. 确认生产已经部署过包含迁移 `0061`（加密文列和掩码列）的版本，并配好
@@ -966,16 +969,23 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
 3. 带 `NODE_ENV=production` 和新的密钥列表跑
    `npm run db:reencrypt-bank-accounts`：密文版本不是当前版本的行先
    解密密文、再用当前密钥重新加密，同时重写掩码。
-4. 确认剩余旧版本行数为 0：
+4. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
+   账号密文，只查 `worker_bank_accounts` 就删旧密钥，打款批次里没轮换到
+   的行会再也解不开）：
 
    ```sql
    SELECT count(*) FROM worker_bank_accounts
    WHERE account_number_ciphertext NOT LIKE 'v2:%';
+
+   SELECT count(*) FROM payout_lines
+   WHERE account_number_ciphertext IS NULL
+      OR account_number_ciphertext NOT LIKE 'v2:%';
    ```
 
-   （`v2` 换成新密钥版本。）
-5. 从 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步为 0 之后再
-   删，否则旧密文解不开）。
+   （`v2` 换成新密钥版本。`payout_lines` 的 `IS NULL` 是还没回填的旧行，
+   只写 `NOT LIKE` 会漏掉它们。）
+5. 从 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步两条都为 0
+   之后再删，否则旧密文解不开）。
 
 ### 失败的行
 

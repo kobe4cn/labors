@@ -9586,6 +9586,61 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     expect(row.account_number_masked).toBe("00-0000-0000000-000");
   });
 
+  it("锁行后重新判断：并发已写入当前版本密文，脚本等锁后跳过这一行、不覆盖（#1721 验收补充）", async () => {
+    // 候选行：密文为 NULL（本来要回填）。另一个连接先锁住这一行、写入
+    // 当前版本密文和掩码，暂不提交；脚本取到候选后卡在行锁上，提交后
+    // 锁行重判应当跳过。去掉重判时会拿过期的结论继续处理，这里变红。
+    await insertLine("pl-race-1", "pl-worker-race", ACCOUNT_A);
+    const otherCiphertext = encryptBankAccountNumber(
+      "pl-worker-race",
+      ACCOUNT_A,
+    );
+    const other = await pool.connect();
+    try {
+      await other.query("BEGIN");
+      await other.query(
+        "SELECT 1 FROM payout_lines WHERE id = $1 FOR UPDATE",
+        ["pl-race-1"],
+      );
+      await other.query(
+        `UPDATE payout_lines
+         SET account_number_ciphertext = $2, account_number_masked = $3
+         WHERE id = $1`,
+        ["pl-race-1", otherCiphertext, maskNzBankAccount(ACCOUNT_A)],
+      );
+      const otherPid = (
+        await other.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      const running = reencryptBankAccounts(pool);
+      // 确认脚本真的卡在这一行的锁上再提交（不靠固定等待）。
+      await vi.waitFor(
+        async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> $1
+               AND wait_event_type = 'Lock'`,
+            [otherPid],
+          );
+          expect(rows[0].n).toBe(1);
+        },
+        { timeout: 5_000 },
+      );
+      await other.query("COMMIT");
+
+      const result = await running;
+      expect(result).toEqual({
+        bankAccounts: { rotated: 0, failed: [] },
+        payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      });
+    } finally {
+      other.release();
+    }
+    const row = await readLine("pl-race-1");
+    expect(row.account_number_ciphertext).toBe(otherCiphertext);
+    expect(row.account_number_masked).toBe(maskNzBankAccount(ACCOUNT_A));
+  });
+
   it("回填失败（明文不是规范账号）计入 failed 且写行 id、日志不含账号；同批其他行照常回填", async () => {
     await insertLine("pl-bad-0001", "pl-worker-bad", ACCOUNT_BAD_SUFFIX);
     await insertLine("pl-good-0002", "pl-worker-good", ACCOUNT_A);
@@ -9630,6 +9685,76 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
       ),
     ).toBe(ACCOUNT_A);
     expect(good.account_number_masked).toBe(maskNzBankAccount(ACCOUNT_A));
+  });
+
+  it("轮换失败（密文解不开、明文列却是规范账号）计入 failed 写行 id、整行不动；失败行在批中间时游标照常推进（#1721 验收补充）", async () => {
+    // 轮换必须以密文为准：拿明文列直接重新加密会把解不开的行悄悄「修好」，
+    // 这里的失败行明文列是规范账号，那样写会少一个 failed 而变红。失败行
+    // 放在批大小 2 的第 2 行：游标若停在批首或用 >=，失败行会被处理两次。
+    await insertLine("pl-f-a", "pl-wf-a", ACCOUNT_A);
+    // AAD 用了别人的 worker_id：v1 前缀合法，但在本行 worker_id 下解不开。
+    const wrongAadCiphertext = encryptBankAccountNumber(
+      "pl-wf-other",
+      ACCOUNT_B,
+    );
+    await insertLine("pl-f-b", "pl-wf-b", ACCOUNT_B, {
+      ciphertext: wrongAadCiphertext,
+      masked: maskNzBankAccount(ACCOUNT_B),
+    });
+    const legacyCiphertext = encryptBankAccountNumber("pl-wf-c", ACCOUNT_A);
+    await insertLine("pl-f-c", "pl-wf-c", ACCOUNT_A, {
+      ciphertext: legacyCiphertext,
+      masked: maskNzBankAccount(ACCOUNT_A),
+    });
+    await insertLine("pl-f-d", "pl-wf-d", ACCOUNT_B);
+    const failedBefore = await readLine("pl-f-b");
+
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", KEYS_V2_FIRST);
+    const errors: string[] = [];
+    const result = await reencryptBankAccounts(
+      pool,
+      () => {},
+      (line) => errors.push(line),
+      2,
+    );
+    expect(result).toEqual({
+      bankAccounts: { rotated: 0, failed: [] },
+      payoutLines: { rotated: 1, backfilled: 2, failed: ["pl-f-b"] },
+    });
+    expect(await readLine("pl-f-b")).toEqual(failedBefore);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].startsWith("pl-f-b：")).toBe(true);
+    expect(errors[0]).not.toContain("pl-wf-b");
+    expect(errors[0]).not.toContain(ACCOUNT_B.replaceAll("-", ""));
+    expect(errors[0]).not.toContain(ACCOUNT_B);
+    // 轮换成功的行明文列不动。
+    expect((await readLine("pl-f-c")).account_number).toBe(ACCOUNT_A);
+  });
+
+  it("前缀按版本号整段匹配：当前版本 1 时 v10 的密文照样轮换（#1721 验收补充）", async () => {
+    const KEY_V10 = testBankAccountKey(10, 0x44);
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", `${KEY_V10},${KEYS_V1}`);
+    const v10Ciphertext = encryptBankAccountNumber("pl-worker-v10", ACCOUNT_A);
+    expect(v10Ciphertext.startsWith("v10:")).toBe(true);
+    await insertLine("pl-v10-1", "pl-worker-v10", ACCOUNT_A, {
+      ciphertext: v10Ciphertext,
+      masked: maskNzBankAccount(ACCOUNT_A),
+    });
+
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", `${KEYS_V1},${KEY_V10}`);
+    const result = await reencryptBankAccounts(pool);
+    expect(result).toEqual({
+      bankAccounts: { rotated: 0, failed: [] },
+      payoutLines: { rotated: 1, backfilled: 0, failed: [] },
+    });
+    const row = await readLine("pl-v10-1");
+    expect(row.account_number_ciphertext).toMatch(/^v1:/);
+    expect(
+      decryptBankAccountNumber(
+        "pl-worker-v10",
+        row.account_number_ciphertext as string,
+      ),
+    ).toBe(ACCOUNT_A);
   });
 
   it("批大小小于行数：游标推进正确，回填与轮换混在一起也不死循环", async () => {
