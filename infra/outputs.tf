@@ -104,3 +104,10 @@ output "sms_iam_user_name" {
   description = "短信 IAM 用户名：首次部署在控制台给这个用户生成 access key 填进 secret。"
   value       = aws_iam_user.sms.name
 }
+
+# ── 5a：告警（#1739）────────────────────────────────────────────────
+
+output "alerts_topic_arn" {
+  description = "运维告警 SNS 主题 ARN：到 SNS 控制台核对 alert_email 的订阅状态（要点确认邮件）用。"
+  value       = aws_sns_topic.alerts.arn
+}

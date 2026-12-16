@@ -36,3 +36,7 @@ photo_bucket_versioning  = false
 # 要带完整路径（role/aws-reserved/sso.amazonaws.com/ 开头，可能还有一段
 # <region>/），以 IAM 控制台显示的为准，角色名后缀可以用 * 通配。
 secret_admin_principal_arns = ["arn:aws:iam::<ACCOUNT_ID>:role/ops"]
+
+# 运维告警（#1739，[ops-alert]）的订阅邮箱。apply 后要点 AWS 发来的
+# 确认邮件订阅才生效（见 docs/runbook.md「运维告警（ops-alert）」）。
+alert_email = "ops@example.com"

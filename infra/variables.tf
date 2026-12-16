@@ -225,3 +225,17 @@ variable "stripe_publishable_key" {
   description = "Stripe 可公开的 publishable key，不是密钥；真正的密钥在 secret 里。"
   type        = string
 }
+
+# 运维告警的订阅邮箱（#1739，部署 5a）：SNS 主题的 email 订阅端点，告警
+# 触发与恢复都发到这个地址。apply 后必须有人点 AWS 发来的确认邮件订阅才
+# 生效（没点之前是 PendingConfirmation），见 docs/runbook.md
+# 「运维告警（ops-alert）」。
+variable "alert_email" {
+  description = "运维告警（[ops-alert]）SNS 邮件订阅地址。"
+  type        = string
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@[^@\\s]+$", var.alert_email))
+    error_message = "要是一个邮箱地址（local@domain，占位写 ops@example.com）。"
+  }
+}
