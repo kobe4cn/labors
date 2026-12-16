@@ -21,6 +21,7 @@ import type { InMemoryChatStore } from "../core/chat";
 import { RecordingTranslator } from "../core/fakes/translation";
 import type { Route } from "./+types/assignments.$assignmentId.chat";
 import { emptyAndLong } from "../test/malicious-inputs";
+import { checkInOpensAt } from "../core/check-in-rejected";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -157,9 +158,12 @@ async function advanceToAccepted(
   acceptedBy = "requester-1",
 ): Promise<void> {
   // 签到 / 完工照片带拍摄时间（#666）：seedGrabbedAssignment 的
-  // grabbedAt 是 09:00Z 而时钟停在 08:00Z（窗口为空），签到 / 提交前拨
-  // 到 09:05Z 才在核对窗口内；accept 前拨回 08:00Z，聊天时间戳断言不受影响。
-  workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+  // grabbedAt 是 09:00Z 而时钟停在 08:00Z，签到 / 提交前拨到该 Job 的
+  // 开放签到时刻（#1617：为 #1618 的「最早提前 1 小时签到」打前站）才
+  // 在核对窗口内；accept 前拨回 08:00Z，聊天时间戳断言不受影响。
+  const assignment = await workerRouteState.repo!.getAssignment(assignmentId);
+  const job = await workerRouteState.repo!.getJob(assignment!.jobId);
+  workerRouteState.clock!.set(checkInOpensAt(job!.timeWindow));
   await marketplace.checkIn("worker-1", assignmentId, {
     beforePhotos: [{
       data: new Uint8Array([1]),
