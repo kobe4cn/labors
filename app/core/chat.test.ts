@@ -13,6 +13,7 @@ import { createMarketplace } from "./marketplace";
 import { createChat, InMemoryChatStore, validateChatBody } from "./chat";
 import { ChatAccessError, ChatReadOnlyError } from "./chat";
 import type { ChatStore } from "./chat";
+import { checkInOpensAt } from "./check-in-rejected";
 import type { User } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -193,6 +194,9 @@ async function acceptedAssignment() {
   const ctx = await grabbedAssignment();
   await ctx.chat.send(worker, ctx.assignment.id, "明天几点到？");
   await ctx.chat.send(requester, ctx.assignment.id, "9 点");
+  // #1615：签到最早在 Time Window 开始前 1 小时，把时钟拨到开放时刻。
+  //（两条消息在拨钟前已发出，sentAt 仍是 NOW。）
+  ctx.clock.set(checkInOpensAt(ctx.job.timeWindow));
   await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
     beforePhotos: [withCapture("before-photo-bytes")],
   });
