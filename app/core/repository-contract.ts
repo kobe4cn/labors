@@ -5643,6 +5643,38 @@ export function repositoryContract(
       expect(await repo.getUserByPhone("+64211234567")).toEqual(saved);
     });
 
+    // 建 Operator 的内部命令（#1709）依赖：displayName 与 role /
+    // operatorPermission 在同一次 createUser 写入，调用方先经
+    // parseDisplayName 校验，仓库只负责写；不传时列保持 NULL。
+    it("createUser 带 displayName：getUser / getUserByPhone 原样读回；不带时读回没有该键", async () => {
+      const named = await repo.createUser({
+        phone: "+64211234567",
+        role: "operator",
+        operatorPermission: "general",
+        displayName: "王操作",
+      });
+      expect(named).toEqual({
+        id: named.id,
+        phone: "+64211234567",
+        role: "operator",
+        operatorPermission: "general",
+        displayName: "王操作",
+        sessionVersion: 0,
+        createdAt: named.createdAt,
+      });
+      expect(await repo.getUser(named.id)).toEqual(named);
+      expect(await repo.getUserByPhone("+64211234567")).toEqual(named);
+
+      const unnamed = await repo.createUser({
+        phone: "+64211234568",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      expect("displayName" in unnamed).toBe(false);
+      expect(await repo.getUser(unnamed.id)).toEqual(unnamed);
+      expect(await repo.getUserByPhone("+64211234568")).toEqual(unnamed);
+    });
+
     it("createUser 不传 operatorPermission：读回没有该键（Operator 按普通运营对待）", async () => {
       const saved = await repo.createUser({
         phone: "+64211234567",
