@@ -71,6 +71,7 @@ import { Pool } from "pg";
 
 import { commandsFor } from "../app/auth/commands";
 import { createOtpService } from "../app/auth/otp-service";
+import { OPERATOR_CREATE_USAGE } from "../app/operator/create-operator";
 import {
   FakeNotifier,
   FakePaymentGateway,
@@ -116,15 +117,15 @@ const PLACEHOLDER_DATABASE_URL =
   "postgres://placeholder@localhost:5432/placeholder";
 /**
  * 实际传给子进程的连接串：宿主机配了（含 CI 的真实库）就用它，没配或是空串
- * 就用占位串。口径同 [3/10] 的 hasDatabase（Boolean），日志泄露检查也查它。
+ * 就用占位串。口径同 [4/11] 的 hasDatabase（Boolean），日志泄露检查也查它。
  */
 const SMOKE_DATABASE_URL = process.env.DATABASE_URL || PLACEHOLDER_DATABASE_URL;
-/** [6/10] 给生产服务设的支付替身开关的值：带标记，断言日志不回显它。 */
+/** [7/11] 给生产服务设的支付替身开关的值：带标记，断言日志不回显它。 */
 const SMOKE_FAKE_GATEWAY_MARKER = "smoke-payment-gateway-marker";
-/** [6/10] 给生产服务设的、格式不对的银行账号加密密钥：带标记，断言日志不回显它。 */
+/** [7/11] 给生产服务设的、格式不对的银行账号加密密钥：带标记，断言日志不回显它。 */
 const SMOKE_BAD_BANK_KEYS_MARKER = "smoke-bank-keys-marker";
 /**
- * [5/10] 照片存储的 4 个必填 S3 变量（#1357），按启动判定列出的顺序；
+ * [6/11] 照片存储的 4 个必填 S3 变量（#1357），按启动判定列出的顺序；
  * 「只缺密钥」那台服务上已配的是另外三个。不 import 名单：冒烟是对构建
  * 产物的黑盒检查。
  */
@@ -213,7 +214,7 @@ function run(
   command: string,
   args: string[],
   env: NodeJS.ProcessEnv,
-): Promise<{ ok: boolean; output: string }> {
+): Promise<{ ok: boolean; exitCode: number | null; output: string }> {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd: ROOT,
@@ -231,8 +232,10 @@ function run(
         output += chunk;
       });
     }
-    child.on("error", (error) => resolve({ ok: false, output: `${output}${String(error)}` }));
-    child.on("exit", (code) => resolve({ ok: code === 0, output }));
+    child.on("error", (error) =>
+      resolve({ ok: false, exitCode: null, output: `${output}${String(error)}` }),
+    );
+    child.on("exit", (code) => resolve({ ok: code === 0, exitCode: code, output }));
   });
 }
 
@@ -251,6 +254,86 @@ function ping(port: number): Promise<boolean> {
     req.on("error", () => resolve(false));
     req.end();
   });
+}
+
+/**
+ * 调度产物里非相对 import / 动态 import / export from 的说明符（机器生成
+ * 的 ESM，按语法匹配；多行未压缩的产物与压成一行的都兼容）。说明符来源
+ * 只有这三处语法：`import … from "…"` / `import "…"`（裸副作用导入）、
+ * `import("…")`、`export … from "…"`——代码里出现的 import / export /
+ * from 字样若不是这三种形状（如字符串里的文本），`\bfrom\s*["']` 要求
+ * 引号紧跟 from，不会误报。
+ */
+const EXTERNAL_IMPORT_PATTERN =
+  /\bimport\s*\(\s*["']([^"']+)["']|\bimport\s*["']([^"']+)["']|\b(?:import|export)\b[^;]*?\bfrom\s*["']([^"']+)["']/g;
+
+/** 说明符是否是生产镜像能解析的模块：node: 内置，或 dependencies 里的包。 */
+function isAllowedExternalSpecifier(
+  specifier: string,
+  dependencies: Set<string>,
+): boolean {
+  if (specifier.startsWith("node:")) return true;
+  const pkg = specifier.startsWith("@")
+    ? specifier.split("/").slice(0, 2).join("/")
+    : specifier.split("/")[0];
+  return dependencies.has(pkg);
+}
+
+/**
+ * [3/11] 调度产物直跑检查（#1710）：build/scheduler/ 下全部 .js（多入口会
+ * 拆共享 chunk 到 assets/）里非相对的 import 说明符只能是 node: 内置模块
+ * 或 package.json dependencies 里的包——产物在 node 上直跑（operator:create
+ * 是部署后手动执行的一次性命令），生产镜像没有 devDependencies，打到 tsx、
+ * vite 之类的包就直接跑不起来。operator-create-cli.js 不存在也算失败。
+ */
+async function checkSchedulerBuildImports(): Promise<void> {
+  const dir = join(ROOT, "build", "scheduler");
+  const dependencies = new Set(
+    Object.keys(
+      (JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")) as {
+        dependencies?: Record<string, string>;
+      }).dependencies ?? {},
+    ),
+  );
+
+  let files: string[] = [];
+  try {
+    files = (await readdir(dir, { recursive: true })).filter((name) =>
+      name.endsWith(".js"),
+    );
+  } catch {
+    check(
+      "build/scheduler/ 产物目录存在",
+      false,
+      `${dir} 不存在：npm run build 没有产出调度产物`,
+    );
+    return;
+  }
+  check(
+    "build/scheduler/operator-create-cli.js 存在",
+    files.includes("operator-create-cli.js"),
+    `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
+  );
+
+  const offenders: string[] = [];
+  const specifiers = new Set<string>();
+  for (const file of files) {
+    const source = await readFile(join(dir, file), "utf8");
+    for (const match of source.matchAll(EXTERNAL_IMPORT_PATTERN)) {
+      const specifier = match[1] ?? match[2] ?? match[3];
+      if (specifier === undefined || specifier.startsWith(".")) continue;
+      specifiers.add(specifier);
+      if (!isAllowedExternalSpecifier(specifier, dependencies)) {
+        offenders.push(`${file}: ${specifier}`);
+      }
+    }
+  }
+  check(
+    "调度产物的外部 import 只有 node: 内置模块与 dependencies 里的包",
+    offenders.length === 0,
+    `以下说明符不在 dependencies，生产镜像（没有 devDependencies）解析不了：`
+      + `${offenders.join("；")}；扫到的外部说明符：${[...specifiers].sort().join("、")}`,
+  );
 }
 
 /** 一个 react-router-serve 生产服务：捕获日志、等就绪、保证能关掉。 */
@@ -335,8 +418,8 @@ class ProdServer {
           // marketplace.server 的 readStripeEnv 在缺键时会读本地 .env；
           // 配了假值（sk_test_/pk_test_ 测试密钥）生产发布要能走收款分支，
           // 必须同时给 STRIPE_ALLOW_TEST_KEYS=true 显式放行测试密钥并配
-          // STRIPE_WEBHOOK_SECRET，否则 #1179 起发布会 503，[9/10] / [10/10]
-          // 期望 400 的用例全挂。假密钥只会被 [9/10] / [10/10] 的 400 用例
+          // STRIPE_WEBHOOK_SECRET，否则 #1179 起发布会 503，[10/11] / [11/11]
+          // 期望 400 的用例全挂。假密钥只会被 [10/11] / [11/11] 的 400 用例
           // 碰到，两条分别在 Core 的 Category 校验和表单层的字符校验就被
           // 拒，不会真连 Stripe。
           STRIPE_SECRET_KEY: "sk_test_smoke_fake",
@@ -345,7 +428,7 @@ class ProdServer {
           STRIPE_WEBHOOK_SECRET: "whsec_smoke_fake",
           // PAYMENT_GATEWAY 显式置空（#1352，#1302 的 D1）：它是只给 Vitest 的
           // 支付替身开关，生产设了任何非空值都拒绝启动。置空后冒烟结果不受
-          // 开发者 shell 里有没有导出它的影响；[6/10] 用 envOverrides 显式设。
+          // 开发者 shell 里有没有导出它的影响；[7/11] 用 envOverrides 显式设。
           PAYMENT_GATEWAY: "",
           // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
           // 密钥都拒绝启动。显式给一把合法的测试密钥，宿主机 shell 里导出的
@@ -1052,7 +1135,7 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
     // 断言放在所有请求之后：hasLogged 查的是启动以来的全部输出。%00 被
     // isPlausibleId 挡下、查库都发生不了，这些回显都不该出现；#327 后 PG
     // 错误日志也只输出 SQLSTATE 等结构化字段。不断言「没有任何错误日志」：
-    // [3/10] 里 /login 在没有 DATABASE_URL 的环境（占位连接串连不上库）打出
+    // [4/11] 里 /login 在没有 DATABASE_URL 的环境（占位连接串连不上库）打出
     // 500，也在日志里。
     check(
       "服务端日志不回显 %00 的参数值",
@@ -1239,14 +1322,14 @@ async function checkPublishInvalidCharacters(port: number): Promise<void> {
 async function main(): Promise<void> {
   const hasDatabase = Boolean(process.env.DATABASE_URL);
 
-  console.log("[1/10] npm run build（APP_ORIGIN=https://app.example）");
+  console.log("[1/11] npm run build（APP_ORIGIN=https://app.example）");
   const build = await run("npm", ["run", "build"], { ...process.env, APP_ORIGIN });
   if (!build.ok) {
     failures.push(`构建失败（退出码非 0）：\n${build.output}`);
     return;
   }
 
-  console.log("[2/10] 检查构建产物的 allowedActionOrigins");
+  console.log("[2/11] 检查构建产物的 allowedActionOrigins");
   const bundle = await readFile(join(ROOT, "build", "server", "index.js"), "utf8");
   check(
     "构建产物导出的 allowedActionOrigins 包含 app.example",
@@ -1255,7 +1338,26 @@ async function main(): Promise<void> {
       + "这种产物配上运行时设置的 APP_ORIGIN 会让同站 POST /login 被框架 CSRF 检查以 400 拒绝",
   );
 
-  console.log(`[3/10] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
+  // operator:create（#1710）由调度配置打成 node 直跑的产物，部署后手动
+  // 执行：这里同时验「产物不依赖 devDependencies」和「入口能跑、缺参时
+  // 干净地报用法」。不带参数在碰仓库之前就被用法校验拦下，占位连接串
+  // 不会被真的连上；stdout 为空，output 就是 stderr。
+  console.log("[3/11] 调度产物直跑检查（#1710：operator:create 不依赖 devDependencies）");
+  await checkSchedulerBuildImports();
+  const operatorCreateNoArgs = await run(
+    "node",
+    ["build/scheduler/operator-create-cli.js"],
+    { ...process.env, DATABASE_URL: SMOKE_DATABASE_URL },
+  );
+  check(
+    "不带参数跑 node build/scheduler/operator-create-cli.js：退出码 1，stderr 只有用法文案",
+    operatorCreateNoArgs.exitCode === 1
+      && operatorCreateNoArgs.output === `${OPERATOR_CREATE_USAGE}\n`,
+    `期望退出码 1、输出只有用法（${OPERATOR_CREATE_USAGE}），实际退出码 `
+      + `${operatorCreateNoArgs.exitCode}，输出 ${JSON.stringify(operatorCreateNoArgs.output.slice(0, 300))}`,
+  );
+
+  console.log(`[4/11] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
   const port = await freePort();
   const normal = await ProdServer.start("server(APP_ORIGIN=https://app.example)", port, APP_ORIGIN);
 
@@ -1458,7 +1560,7 @@ async function main(): Promise<void> {
   // 不再是「先启动、第一个请求才 500」，而是 react-router-serve 加载 build
   // 时统一判定就抛错、进程以退出码 1 退出。
   console.log(
-    "[4/10] APP_ORIGIN 为空串的服务（#1711：Web 核心配置缺了启动即退出）",
+    "[5/11] APP_ORIGIN 为空串的服务（#1711：Web 核心配置缺了启动即退出）",
   );
   const emptyOrigin = await ProdServer.startExpectingExit(
     'server(APP_ORIGIN="")',
@@ -1482,7 +1584,7 @@ async function main(): Promise<void> {
     emptyOrigin.log(),
   );
 
-  console.log("[4/10] SESSION_SECRET 为空串的服务（#1711）");
+  console.log("[5/11] SESSION_SECRET 为空串的服务（#1711）");
   const emptySecret = await ProdServer.startExpectingExit(
     'server(SESSION_SECRET="")',
     await freePort(),
@@ -1507,7 +1609,7 @@ async function main(): Promise<void> {
     emptySecret.log(),
   );
 
-  console.log('[5/10] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
+  console.log('[6/11] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
   const missingSmsPort = await freePort();
   const missingSms = await ProdServer.startExpectingExit(
     'server(AWS_SMS_SECRET_ACCESS_KEY="")',
@@ -1541,7 +1643,7 @@ async function main(): Promise<void> {
   // 退路，生产缺配置和短信同一个形状——启动判定里就拦下，不是等第一次
   // 读 /photos/:ref 才 500。变量名在这里写死不 import：冒烟是对构建产物的
   // 黑盒检查。
-  console.log("[5/10] 照片存储缺配置的服务（#1357：缺配置启动即退出）");
+  console.log("[6/11] 照片存储缺配置的服务（#1357：缺配置启动即退出）");
   const missingS3 = await ProdServer.startExpectingExit(
     'server(S3_SECRET_ACCESS_KEY="")',
     await freePort(),
@@ -1588,7 +1690,7 @@ async function main(): Promise<void> {
     missingAllS3.log(),
   );
 
-  console.log("[6/10] 生产设了支付替身开关的服务（#1352：设了 PAYMENT_GATEWAY 启动即退出）");
+  console.log("[7/11] 生产设了支付替身开关的服务（#1352：设了 PAYMENT_GATEWAY 启动即退出）");
   const fakeGatewayPort = await freePort();
   const fakeGateway = await ProdServer.startExpectingExit(
     `server(PAYMENT_GATEWAY="${SMOKE_FAKE_GATEWAY_MARKER}")`,
@@ -1614,7 +1716,7 @@ async function main(): Promise<void> {
   );
 
   console.log(
-    "[6/10] 生产银行账号加密密钥配错的服务（#1380：没配、格式不对、等于开发回退密钥都启动即退出）",
+    "[7/11] 生产银行账号加密密钥配错的服务（#1380：没配、格式不对、等于开发回退密钥都启动即退出）",
   );
   // 三种坏配置各起一个服务，其余配置都是能正常启动的值。secret 是这个值
   // 里不能进日志的那一段：没配时值是空串，没有可泄漏的内容，不查。
@@ -1659,16 +1761,16 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log("[7/10] 地址泄露检查（#203，Grab 前后各一遍）");
+  console.log("[8/11] 地址泄露检查（#203，Grab 前后各一遍）");
   await checkAddressLeak(port);
 
-  console.log("[8/10] %00 id 检查（#281 的验收 4）");
+  console.log("[9/11] %00 id 检查（#281 的验收 4）");
   await checkMalformedIds(port, normal);
 
-  console.log("[9/10] 发布页 400 检查（#1010：生产配了假 Stripe 密钥）");
+  console.log("[10/11] 发布页 400 检查（#1010：生产配了假 Stripe 密钥）");
   await checkPublishUnknownCategory(port);
 
-  console.log("[10/10] 发布页字符校验检查（#525：%FF / RLO / ZWSP）");
+  console.log("[11/11] 发布页字符校验检查（#525：%FF / RLO / ZWSP）");
   await checkPublishInvalidCharacters(port);
 }
 

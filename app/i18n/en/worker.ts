@@ -392,4 +392,17 @@ export default {
   "worker.earnings.payouts.empty": "No payouts yet.",
   "worker.earnings.payouts.emptyDescription":
     "Each payout will appear here with its date and amount paid.",
+  // 按单列表（#1706）：每个 Assignment 一行的资金状态。徽章 label 从
+  // fundStatus.* 取（ADR 0004：没有 Retention 状态）。
+  "worker.earnings.list.title": "Funds by assignment",
+  "worker.earnings.list.column.job": "Job",
+  "worker.earnings.list.column.amount": "Amount",
+  "worker.earnings.list.column.status": "Status",
+  "worker.earnings.list.empty": "No assignments yet.",
+  "worker.earnings.list.emptyDescription":
+    "Each assignment will appear here with its funds status.",
+  "worker.earnings.fundStatus.locked": "Locked",
+  "worker.earnings.fundStatus.payable": "Ready for payout",
+  "worker.earnings.fundStatus.inTransfer": "In transfer",
+  "worker.earnings.fundStatus.paid": "Paid out",
 } as const;

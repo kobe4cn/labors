@@ -21,7 +21,8 @@ import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { EmptyState } from "../ui/empty-state";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
-import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
+import type { AssignmentStatus, JobStatus } from "../core/ports";
+import { StatusBadge } from "../ui/status-badge";
 import { ClipboardList } from "../ui/icons";
 import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import { requesterStatusKey } from "../requester/status-label";
@@ -30,7 +31,9 @@ import { requesterStatusKey } from "../requester/status-label";
 type JobRow = {
   id: string;
   title: string;
-  status: BadgeStatus;
+  // 展示状态（requesterJobRows 的窄类型）：资金徽章是 Worker 收入页独有的，
+  // Requester 列表只出现 Job / Assignment 状态。
+  status: JobStatus | AssignmentStatus;
   /** 送货类 Job：checkedIn 的徽章换取货文案（#958 拆 3）。 */
   isDelivery: boolean;
   timeWindow: string;
