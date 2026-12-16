@@ -676,6 +676,22 @@ test.describe.serial("打款走通检查", () => {
               await batchLinesOf(payoutBatch1!.id),
             ),
           );
+          // 上面的期望是用库里的批次行拼的；再用字面量直接钉住票面要的
+          // A/B/C 三行（户名、账号、NZ$120.00 写成 120.00、本批流水号）。
+          const csvRows = csv.split("\r\n");
+          for (const [name, account] of [
+            ["Payout Worker A", "12-3456-0000002-000"],
+            ["Payout Worker B", "12-3456-0000003-000"],
+            ["Payout Worker C", "12-3456-0000004-000"],
+          ] as const) {
+            expect(csvRows).toContainEqual(
+              expect.stringMatching(
+                new RegExp(
+                  `^${name},${account},120\\.00,Labors,Payout,P${payoutBatch1!.seq}-\\d+$`,
+                ),
+              ),
+            );
+          }
         },
       });
 
