@@ -633,11 +633,12 @@ Worker 收款银行账号的银行 / 支行号范围表内置在
   grep -rl "isRegisteredNzBankBranch" app --include="*.test.*"
   ```
 
-## Worker 银行账号加密：回填与密钥轮换（#1329）
+## Worker 银行账号加密：密钥轮换、部署顺序与回滚（#1329、#1669）
 
 Worker 收款银行账号的完整账号存在 `worker_bank_accounts` 的密文列
-`account_number_ciphertext`（AES-256-GCM，密文自带密钥版本号，见 ADR 0015）。
-旧明文行要加密回填、密钥轮换后要用当前密钥重新加密，都跑手动 CLI：
+`account_number_ciphertext`（AES-256-GCM，密文自带密钥版本号，见 ADR 0015），
+另有掩码列 `account_number_masked` 给页面显示。迁移 `0063` 之后库里只有
+密文和掩码，没有明文列。密钥轮换后要用当前密钥重新加密，跑手动 CLI：
 
 ```sh
 npm run db:reencrypt-bank-accounts
@@ -647,37 +648,149 @@ npm run db:reencrypt-bank-accounts
   仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库。对生产库
   执行**必须**带 `NODE_ENV=production`，并在命令行显式导出生产的
   `BANK_ACCOUNT_ENCRYPTION_KEYS`：不是生产模式时，密钥没配会静默退回仓库
-  里公开的开发回退密钥，脚本照样「回填成功」、退出码 0，生产 Web 之后读
+  里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，生产 Web 之后读
   这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
   `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读仓库检出里的 `.env`，不要
   依赖它，执行前先确认指向的是哪个库、用的是哪组密钥。Web 进程和调度进程
   都不跑它。
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
-- **输出**：只有计数（`已回填 n 行，已轮换 m 行，失败 k 行`）和失败行的
-  userId 加固定文案，不打账号、密文、密钥。有失败行时退出码 1。
-- **可以重复执行**：已经是当前版本的行会跳过，重复执行三个计数都是 0。
+- **输出**：只有计数（`已轮换 n 行，失败 k 行`）和失败行的 userId 加固定
+  文案，不打账号、密文、密钥。有失败行时退出码 1。
+- **可以重复执行**：已经是当前版本的行会跳过，重复执行两个计数都是 0。
 
-### 首次上线（明文行回填）
+### 部署 0063 之前（一次性）
 
-按顺序：
+迁移 `0063_drop_bank_account_plaintext` 删除明文列 `account_number`。删列
+之前，所有行都必须已经有密文和掩码。当前版本的 CLI 已经去掉了回填，只做
+轮换，所以这一步要用**仍带回填的上一个版本**（`e2b568f3` 及更早、包含迁移
+`0061` 的版本）执行。按顺序：
 
-1. 配好 `BANK_ACCOUNT_ENCRYPTION_KEYS`（格式见 `.env.example`；第一项是
-   当前加密用的密钥）。
-2. 部署包含迁移 `0061`（给 `worker_bank_accounts` 加密文列和掩码列）的
-   版本。
-3. 带 `NODE_ENV=production` 和生产的 `BANK_ACCOUNT_ENCRYPTION_KEYS`（同上面
-   「在哪个环境、怎么执行」）跑 `npm run db:reencrypt-bank-accounts`，
-   把密文为空的旧行用明文列加密，同时写入掩码。
-4. 核对剩余行数为 0：
+1. 确认生产已经部署过包含迁移 `0061`（加密文列和掩码列）的版本，并配好
+   `BANK_ACCOUNT_ENCRYPTION_KEYS`（格式见 `.env.example`；第一项是当前
+   加密用的密钥）。
+2. 取上一个版本的检出，带 `NODE_ENV=production` 和生产的
+   `BANK_ACCOUNT_ENCRYPTION_KEYS`（同上面「在哪个环境、怎么执行」）跑
+   回填：
 
-   ```sql
-   SELECT count(*) FROM worker_bank_accounts
-   WHERE account_number_ciphertext IS NULL
-      OR account_number_ciphertext NOT LIKE 'v1:%';
+   ```sh
+   git worktree add ../labors-e2b568f3 e2b568f3
+   cd ../labors-e2b568f3
+   npm ci
+   NODE_ENV=production DATABASE_URL=<生产库> \
+     BANK_ACCOUNT_ENCRYPTION_KEYS=<生产密钥列表> \
+     npm run db:reencrypt-bank-accounts
    ```
 
-   （`v1` 换成当前密钥版本。）
+   旧版本的输出是 `已回填 x 行，已轮换 y 行，失败 z 行`。失败数不为 0 时
+   先按旧版本的 runbook 修正失败行再重跑。
+3. 跑预检 SQL，结果必须是 **0 行**：
+
+   ```sql
+   SELECT user_id FROM worker_bank_accounts
+   WHERE account_number_ciphertext IS NULL
+      OR account_number_masked IS NULL
+      OR account_number_ciphertext = ''
+      OR account_number_masked = '';
+   ```
+
+   （前两个条件是必查项；后两个和 `0063` 自带的守卫一致，空串也会挡住
+   迁移。）
+4. 确认为 0 行之后，才能部署带 `0063` 的版本（迁移和代码一起上线，见下一
+   节）。漏了这一步也不会丢数据：`0063` 开头有守卫，还有没加密的行时整个
+   迁移报错「worker_bank_accounts 有未加密的行，先运行 npm run
+   db:reencrypt-bank-accounts」并回滚，明文列保留。注意 `drizzle-kit
+   migrate` 失败时只返回 exit 1、不一定打印原因，迁移失败先跑第 3 步的
+   SQL 排查。
+
+**旧 CLI 不处理的行**：旧版本的 CLI 只看密文——密文已经是当前密钥版本的行
+直接跳过，**即使掩码为空**。第 3 步查出的这种行（密文非空、掩码为空）重跑
+旧 CLI 也不会变，要人工处理（先查清掩码为什么是空的，确认账号无误后补上
+掩码）或另开票，处理完再回到第 3 步；不要绕过守卫直接部署。
+
+`0063` 上线之后 CLI 只做密钥轮换，不再有回填。
+
+### 删列迁移 0063 的上线方式
+
+`0063` 是 contract 迁移（删列），和不再读写明文列的新代码必须**一起上线**，
+不能错开：
+
+- **先跑迁移、后发代码**：旧代码还在读写 `account_number`，保存银行账号、
+  打开 Worker「我的设置」、生成打款文件都会报「列不存在」（PG
+  `42703`）。
+- **先发代码、后跑迁移**：明文列在库里仍是 `NOT NULL`，新代码 insert 时
+  不写这一列，保存银行账号会报 `23502`（not_null_violation）。
+
+首次部署时生产库没有数据，迁移和代码一起上线即可。
+
+执行迁移前先设锁等待上限：`0063` 有两次 `SET NOT NULL`，会持有
+`worker_bank_accounts` 的 ACCESS EXCLUSIVE 锁，碰上长事务时，这张表的
+所有读请求都会排在它后面。迁移用 `npm run db:migrate` 执行，可以通过
+`PGOPTIONS` 给这次连接设 `lock_timeout`，等不到锁就失败退出，而不是把读
+请求堵住：
+
+```sh
+PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
+```
+
+超时失败时迁移整体回滚，等长事务结束后重跑即可。
+
+**以后再有类似的 contract 迁移**（删列、给已有列加 `NOT NULL` 等，库里已有
+数据时），二选一，并在对应票里写明选了哪个：
+
+1. **分两次发布**：上一个版本先发一条迁移，把要删的列 `DROP NOT NULL`（代码
+   同时停止读写它）；新代码稳定之后，下一个版本再删列。任何时刻新旧代码
+   都能和库共存，可以滚动上线。
+2. **维护窗口**：停掉 Web 和调度进程，跑迁移，再起新版本。
+
+### 回滚
+
+**0063 之前回滚**（库里还有明文列）：
+
+- 回滚到包含 `0061` 但不含 `0063` 的版本（例如 `e2b568f3`）：不用动库，
+  这些版本本来就同时读写明文、密文和掩码。
+- 回滚到 `0061` 之前的版本：直接删掉两个新列，再起旧镜像。
+
+  ```sql
+  ALTER TABLE worker_bank_accounts
+    DROP COLUMN account_number_ciphertext,
+    DROP COLUMN account_number_masked;
+  ```
+
+  明文列是完整的，删密文不丢数据。不删的话，旧镜像只改明文列、密文留着
+  旧值，之后再往前部署时读取会以过期的密文为准。
+
+**0063 之后回滚**（明文列已经删了）：旧镜像的代码读写 `account_number`，
+直接起来会报「列不存在」。两条路：
+
+1. **往前修**（首选）：在当前版本上修问题再发布，库不动。
+2. **手动加回可空的明文列再起旧镜像**（只能回到 `e2b568f3` 这类包含
+   `0061`、不含 `0063` 的版本；更早的版本不认识密文列，不能用这条路）：
+
+   1. 加回列，必须是**可空**的（已有行没有值）。同样先设 `lock_timeout`：
+
+      ```sql
+      SET lock_timeout = '5s';
+      ALTER TABLE worker_bank_accounts ADD COLUMN account_number text;
+      ```
+
+   2. 起旧镜像。旧镜像能读能写：读打款账号时密文非空就从密文解，不看明文
+      列；掩码非空就直接用，不重算；保存时三列一起写。所以已有行照常可用，
+      明文列一直是空的，只有回滚期间新保存的账号会带明文。
+   3. 不要指望用旧镜像的 CLI 把明文「回填」回来：旧 CLI 的回填只处理密文
+      为空的行，已有密文的行它只做轮换，不会写明文列。CLI 没有解密模式，
+      要把完整账号回写到明文列，需要**另开票**做反向脚本（这属于隐私数据
+      存储方式的改动，要人决定）。
+   4. 回滚期间**不能删旧密钥**：已有行全靠密文读取，删掉对应版本的密钥就
+      解不开。
+   5. 修好后再往前部署：`0063` 已经记在迁移表里，不会再跑一次。部署新版本
+      之前要手动把回滚期间加回的列删掉（新代码 insert 不写它，留着无害，
+      但会把回滚期间新保存的明文留在库里）：
+
+      ```sql
+      SET lock_timeout = '5s';
+      ALTER TABLE worker_bank_accounts DROP COLUMN account_number;
+      ```
 
 ### 密钥轮换
 
@@ -688,13 +801,12 @@ npm run db:reencrypt-bank-accounts
 2. 部署新配置（Web 与调度进程都用这份密钥列表）。
 3. 带 `NODE_ENV=production` 和新的密钥列表跑
    `npm run db:reencrypt-bank-accounts`：密文版本不是当前版本的行先
-   解密密文、再用当前密钥重新加密（以密文为准，不用明文列）。
+   解密密文、再用当前密钥重新加密，同时重写掩码。
 4. 确认剩余旧版本行数为 0：
 
    ```sql
    SELECT count(*) FROM worker_bank_accounts
-   WHERE account_number_ciphertext IS NULL
-      OR account_number_ciphertext NOT LIKE 'v2:%';
+   WHERE account_number_ciphertext NOT LIKE 'v2:%';
    ```
 
    （`v2` 换成新密钥版本。）
@@ -703,25 +815,27 @@ npm run db:reencrypt-bank-accounts
 
 ### 失败的行
 
-以下情况的行计入失败、不中断整批，只打 userId 和固定文案：
+密文格式不对、密文用的密钥版本没有配置、解密失败（密钥不对或密文被改动）
+的行计入失败、不中断整批，只打 userId 和固定文案。
 
-- 明文不是规范化账号（`parseNzBankAccount` 不通过，例如用 SQL 直接写进的
-  非规范值；2 位后缀的旧写法也要先规范化成 `BB-bbbb-AAAAAAA-SSS`）。
-- 密文格式不对、密文用的密钥版本没有配置、解密失败。
+库里没有明文，密文坏了没法从库里恢复，只能二选一：
 
-失败的行要先**人工修正**（把 `account_number` 改成规范化账号；密文坏掉
-的行如果明文列还是对的，可以把密文列清空让下次回填），再重跑 CLI。这些
-行没修正之前**不能删明文列**（#1379 的删列迁移），否则账号就丢了。
+- **用旧密钥恢复**：密文是被某个已删掉的旧密钥加密的，把那项密钥加回
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 的后面，再重跑 CLI，确认失败数为 0 后
+  再删。
+- **由 Worker 重新填写**：密文确实损坏、找不回对应密钥时，请 Worker 在
+  「我的设置」重新保存银行账号，新的保存会覆盖密文和掩码。
 
-回填、轮换之后顺带核对掩码列：掩码列由脚本用 `maskNzBankAccount` 写入
+处理完再重跑 CLI，直到失败数为 0。
+
+轮换之后顺带核对掩码列：掩码列由脚本用 `maskNzBankAccount` 写入
 （格式以该函数的实现为准，当前是 `12-••••-•••••67-00`，共 18 个字符），
-PG 读取会原样信任非空的掩码列，写错的值会直接显示在 Worker 的
+PG 读取会原样信任掩码列，写错的值会直接显示在 Worker 的
 「我的设置」页上。格式异常的行用这条查：
 
 ```sql
 SELECT user_id, account_number_masked FROM worker_bank_accounts
-WHERE account_number_masked IS NULL
-   OR account_number_masked !~ '^[0-9]{2}-•{4}-•{5}[0-9]{2}-[0-9]{2}$';
+WHERE account_number_masked !~ '^[0-9]{2}-•{4}-•{5}[0-9]{2}-[0-9]{2}$';
 ```
 
 ### 开发库注意

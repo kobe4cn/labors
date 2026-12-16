@@ -2,7 +2,7 @@
 // 回填）：密钥轮换后手动用当前密钥重新加密银行账号密文。只手动执行，Web
 // 进程和调度进程都不跑它。要在带开发依赖的仓库检出里执行（生产镜像没有
 // tsx 和 app/ 源码），跑法见 docs/runbook.md
-// 「Worker 银行账号加密：回填与密钥轮换」一节。
+// 「Worker 银行账号加密：密钥轮换、部署顺序与回滚（#1329、#1669）」一节。
 import { reencryptBankAccounts } from "./reencrypt-bank-accounts";
 
 import { closeServerRepository, getServerPool } from "./repository.server";
