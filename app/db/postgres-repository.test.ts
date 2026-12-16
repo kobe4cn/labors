@@ -54,6 +54,7 @@ import type {
   Clock,
   NewJob,
   NewPayoutBatchLine,
+  NotificationEvent,
   RatingSide,
   Repository,
   User,
@@ -7457,6 +7458,88 @@ describePg("PostgresNotifier（#538）", () => {
     } finally {
       error.mockRestore();
     }
+  });
+
+  // #1778 的六个新 kind：写进 PG 时 params 不合法（缺字段、类型错）的
+  // 行按坏行跳过并记 badParams 日志，不会让整页报错；与写入侧
+  // pickNotificationEvent 的校验对称。
+  it("新 kind 的坏参数（缺字段、布尔值是字符串、字段是数字）：跳过坏行并记 badParams 日志（#1778）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-vp-num', 'u1', 'variationProposed', '{"jobId":"job-1","assignmentId":42}'::jsonb, now()),
+        ('n-vr-str', 'u1', 'variationResponded', '{"jobId":"job-1","assignmentId":"a-1","approved":"true"}'::jsonb, now()),
+        ('n-do-miss', 'u1', 'disputeOpened', '{"jobId":"job-1"}'::jsonb, now()),
+        ('n-dr-null', 'u1', 'disputeResolved', '{"jobId":null,"assignmentId":"a-1"}'::jsonb, now()),
+        ('n-cr-miss', 'u1', 'credentialReviewed', '{"credentialId":"cred-1"}'::jsonb, now()),
+        ('n-cr-num', 'u1', 'credentialReviewed', '{"credentialId":42,"verified":true}'::jsonb, now()),
+        ('n-ab-num', 'u1', 'assignmentAbandoned', '{"jobId":"job-1","assignmentId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
+      // 日志只有行 id 和原因类别，不含 params 内容。各行同一 now() 插入，
+      // 读回顺序不定，排序后比对。
+      expect(error).toHaveBeenCalledTimes(7);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-vp-num: badParams",
+          "notification row n-vr-str: badParams",
+          "notification row n-do-miss: badParams",
+          "notification row n-dr-null: badParams",
+          "notification row n-cr-miss: badParams",
+          "notification row n-cr-num: badParams",
+          "notification row n-ab-num: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    const events: NotificationEvent[] = [
+      { kind: "variationProposed", jobId: "job-1", assignmentId: "a-1" },
+      {
+        kind: "variationResponded",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        approved: true,
+      },
+      { kind: "disputeOpened", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
+      { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
+    ];
+    for (const event of events) {
+      await notifier.publish("u1", event);
+    }
+
+    const written = (await notifier.listFor("u1", { limit: 50 })).map(
+      (n) => n.event,
+    );
+    expect(written).toEqual([
+      { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
+      { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "disputeOpened", jobId: "job-1", assignmentId: "a-1" },
+      {
+        kind: "variationResponded",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        approved: true,
+      },
+      { kind: "variationProposed", jobId: "job-1", assignmentId: "a-1" },
+    ]);
+
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
   });
 
   it("库里有认不出的 kind：跳过坏行并记一条日志，其余行照常返回（#653）", async () => {

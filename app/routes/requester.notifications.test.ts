@@ -8,7 +8,7 @@
 // + File）一律 404 且不改任何数据（对方的未读数不变）；自己的通知标记
 // 已读并按跳转表 redirect（jobGrabbed / evidenceSubmitted → Job 详情，
 // chatMessage → 直达聊天页 /assignments/:id/chat、不查库（#1530），
-// 「—」格与 newJobAvailable → 回本页）。#655（通知页翻页）：满 20 条且还有更早的
+// #1778 的六类新事件按票面跳转表，「—」格与 newJobAvailable → 回本页）。#655（通知页翻页）：满 20 条且还有更早的
 // 时给 olderHref（?before=<第 20 条 id>）；非法游标一律回落第一页。
 // #994：翻页中点没有目标页的通知，302 回本页且保留 before；恶意 /
 // 重复 before 回落不带参数的通知页。mock 夹具复用 app/test/worker-routes.ts。
@@ -703,6 +703,96 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
   });
 });
 
+describe("新通知 kind（#1778）：Requester 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照 worker.notifications 的同类 textsOf）：造一个
+   * 真实 Job（标题 "Garden tidy-up"），发 Requester 收的四类事件，另发
+   * 一条 jobId 不存在的 assignmentAbandoned 验证回落编号。返回文案
+   * （新的在前 → reverse 后按 publish 顺序）。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "requester-1", {
+      kind: "variationProposed",
+      jobId: job.id,
+      assignmentId: "asg-vp",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "disputeOpened",
+      jobId: job.id,
+      assignmentId: "asg-do",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "disputeResolved",
+      jobId: job.id,
+      assignmentId: "asg-dr",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "assignmentAbandoned",
+      jobId: job.id,
+      assignmentId: "asg-ab",
+    });
+    // jobId 在库里不存在：文案回落编号（#1052），页面不 500。
+    await publish(notifier, "requester-1", {
+      kind: "assignmentAbandoned",
+      jobId: "job-gone",
+      assignmentId: "asg-gone",
+    });
+    const user: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/requester/notifications"),
+    );
+    return { texts: data.rows.map((row) => row.text).reverse(), jobId: job.id };
+  }
+
+  it("en：逐条完整文案，带 Job 标题、取不到回落编号", async () => {
+    const { texts, jobId } = await textsOf("en");
+    expect(texts).toEqual([
+      'A Variation has been proposed for job "Garden tidy-up". Please review it.',
+      'A Dispute has been opened for job "Garden tidy-up"; an Operator will decide.',
+      'The Dispute for job "Garden tidy-up" has been resolved.',
+      'The assignment for job "Garden tidy-up" was abandoned and the job is open to grab again.',
+      // 取不到标题：回落编号
+      'The assignment for job "job-gone" was abandoned and the job is open to grab again.',
+    ]);
+    for (const text of texts) {
+      expect(text).not.toContain(jobId);
+    }
+  });
+
+  it("zh-CN：逐条完整文案（Variation / Dispute 保留英文，不用「争议」），带 Job 标题、取不到回落编号", async () => {
+    const { texts, jobId } = await textsOf("zh-CN");
+    expect(texts).toEqual([
+      "工单「Garden tidy-up」有一项新的 Variation，请查看。",
+      "工单「Garden tidy-up」已开 Dispute，由运营裁决。",
+      "工单「Garden tidy-up」的 Dispute 已裁决完毕。",
+      "工人已放弃承接的工单「Garden tidy-up」，工单重新开放抢单。",
+      "工人已放弃承接的工单「job-gone」，工单重新开放抢单。",
+    ]);
+    for (const text of texts) {
+      expect(text).not.toContain(jobId);
+      // 全部文案不带电话、地址、金额（#27 红线）。
+      expect(text).not.toContain("+64");
+      expect(text).not.toContain("Main Street");
+      expect(text).not.toContain("$");
+    }
+  });
+});
+
 describe("/requester/notifications action：门禁", () => {
   it("未登录：302 到 /login", async () => {
     const { action } = await loadNotifications();
@@ -957,6 +1047,75 @@ describe("/requester/notifications action：标记已读并跳转", () => {
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
 
     expect(result.headers.get("Location")).toBe("/assignments/gone-away/chat");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("variationProposed：302 到 /requester/jobs/:jobId#variation，仍标记已读（#1778）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "variationProposed",
+      jobId: "job-vp",
+      assignmentId: "asg-vp",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe(
+      "/requester/jobs/job-vp#variation",
+    );
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("disputeOpened：302 到 /requester/jobs/:jobId（#1778）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "disputeOpened",
+      jobId: "job-do",
+      assignmentId: "asg-do",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-do");
+  });
+
+  it("disputeResolved：302 到 /requester/jobs/:jobId（#1778）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "disputeResolved",
+      jobId: "job-dr",
+      assignmentId: "asg-dr",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-dr");
+  });
+
+  it("assignmentAbandoned：302 到 /requester/jobs/:jobId，仍标记已读（#1778）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "assignmentAbandoned",
+      jobId: "job-ab",
+      assignmentId: "asg-ab",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-ab");
     expect(await notifier.unreadCount("requester-1")).toBe(0);
   });
 
