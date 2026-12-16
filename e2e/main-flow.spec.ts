@@ -23,6 +23,7 @@ import {
 import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
+import { EQUIPMENT_IDS } from "../app/core/equipment";
 import type { GeoFix } from "../app/core/ports";
 import {
   formatDateTime,
@@ -71,6 +72,13 @@ const WORKER_PHONE = "+64210000002";
 // worker-2（#235）：看「已被抢走」的第二个 Worker，自己占一个 context，
 // 整场只登录一次（发码 60 秒限频）。
 const WORKER2_PHONE = "+64210000003";
+// #1620 的第三个 Worker：跑到整场最后，worker-1 名下未结的单已到 Tier
+// 并发上限（#1177 用例占掉最后一个名额）、worker-2 又被 #898 的三次放弃
+// 暂停抢单，两个共享会话都抢不了新单；照 role-home.spec 的写法用 repo
+// 现建成 Worker（login 辅助的表单不带 role 字段，全新号码会停在登录页
+// 的选角色一步）。号段按 logout.spec 的约定从 +64210000099 往下排，
+// …000098 已被 #632 的现建 grabber 占用。
+const WORKER3_PHONE = "+64210000097";
 // seed 只建 requester-1（app/db/seed.ts）：现建第二个 Requester，用来断言
 // 「别人的单」对 requester-1 是 404。号码取 E.164 且不在 seed 里。
 const OTHER_REQUESTER_PHONE = "+64210000099";
@@ -11485,6 +11493,139 @@ test.describe.serial("主链路", () => {
       );
     } finally {
       await requester.setViewportSize(originalViewport);
+    }
+  });
+
+  // 场景验收（#1620，#1541 拆 6/6）：Worker 从「我的工单」列表点进刚抢
+  // 的 Assignment 详情（#1619 的置灰用例是直接 goto），开始时间在约 2 小
+  // 时后时签到按钮置灰并提示可签到时刻（交中英文与 390 手机截图）；挪到
+  // 30 分钟后按钮可用、提示消失；上传 Before Photo 签到后徽章显示
+  // Checked in。放整场最后并现建第三个 Worker：这张单签到成功后停在
+  // checkedIn，永久占一个按 Tier 的并发名额（app/core/grab-limits.ts 的
+  // IN_PROGRESS_STATUSES），还把本人收入页「Locked in assignments」加
+  // NZ$120.00（app/worker/earnings.ts 只数进行中 / disputed）；而跑到这
+  // 里 worker-1 并发已满（#1177 用例占掉最后一个名额）、worker-2 又被
+  // #898 的三次放弃暂停抢单，#686 还写死了两个共享账号的金额断言——
+  // 现建 Worker 没有历史事件，谁都不影响。
+  test("Worker 从我的工单进详情：开始前 1 小时外签到置灰，挪近后签到成功（#1620）", async ({ browser }) => {
+    const page = await (
+      await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
+    ).newPage();
+    try {
+      const windowJob = await publishE2eJob(
+        "requester-1",
+        "E2E check-in window job",
+      );
+      // 抢单走真实 UI：repo 先现建账号（见 WORKER3_PHONE 注释），资料与
+      // seed 的 Worker 附带资料同形（seed.ts：全部 Category / Equipment、
+      // 常驻 Ōtāhuhu 半径 50km）——详情页与 grab 的可见性预检都按
+      // Service Area + Category 过滤（#386/#387），不带资料这张
+      // general-repair / Mount Wellington 的单对本号是 404。登录直接落
+      // 到这张单的详情，点「Grab this job」后 302 到 Assignment 详情
+      // （新 Worker 无历史事件，Reliability 不拦、并发从 0 起算——e2e
+      // 编排把 newcomer 上限放宽到 10，见 #482）。时间重叠只在 grab 时
+      // 检查，抢完再把开始时间挪到 now + 2 小时（可签到时刻在
+      // now + 1 小时，仍未开放；别挪到恰好 60 分钟——页面 new Date() 与
+      // Core 注入时钟有毫秒级差）。
+      const worker3 = await repo.createUser({
+        phone: WORKER3_PHONE,
+        role: "worker",
+      });
+      await repo.saveWorkerProfile({
+        userId: worker3.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+      await login(page, WORKER3_PHONE, `/worker/jobs/${windowJob.id}`);
+      await page.getByRole("button", { name: "Grab this job" }).click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[0-9a-f-]+$/);
+      const detailPath = new URL(page.url()).pathname;
+      await moveJobStartToSoon(windowJob.id, 120);
+
+      // 场景入口：回到「我的工单」列表，按卡片 href 点进详情（同名单按
+      // 卡片链接的 href 区分，#300 的写法；现建 Worker 只有这一张单）。
+      await page.goto("/worker/assignments");
+      const card = page.locator(`a[href="${detailPath}"]`);
+      await expect(card).toHaveCount(1);
+      await card.click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[0-9a-f-]+$/);
+
+      // en：按钮置灰 + 可签到时刻提示（新账号默认英文）。奥克兰 23–24 点
+      // 跑时该时刻落到第二天，提示带日期前缀，regex 允许可选的日期段、
+      // 不写死时刻。
+      const checkInButton = page.getByRole("button", {
+        name: "Check in",
+        exact: true,
+      });
+      await expect(checkInButton).toHaveCount(1);
+      await expect(checkInButton).toBeDisabled();
+      await expect(
+        page.getByText(
+          /^Check-in opens at (\d{1,2} [A-Za-z]{3} 20\d\d, )?\d{1,2}:\d{2} [ap]m$/,
+        ),
+      ).toBeVisible();
+      // 票面 Browser check 截图 1：桌面 1280 英文，置灰状态。
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-1620-check-in-locked-en.png",
+      );
+
+      // zh-CN：切语言（redirectTo 详情页）断言置灰与中文提示，交桌面与
+      // 390 手机截图；finally 恢复视口并切回 en。
+      const originalViewport = page.viewportSize();
+      try {
+        await switchLang(page, "zh-CN", detailPath);
+        const checkInButtonZh = page.getByRole("button", {
+          name: "提交签到",
+          exact: true,
+        });
+        await expect(checkInButtonZh).toHaveCount(1);
+        await expect(checkInButtonZh).toBeDisabled();
+        await expect(
+          page.getByText(/^可在 (20\d\d年\d{1,2}月\d{1,2}日 )?\d{2}:\d{2} 后签到$/),
+        ).toBeVisible();
+        // 截图 2：桌面 1280 中文。
+        await fullPageScreenshot(
+          page,
+          "test-results/worker-1620-check-in-locked-zh-CN.png",
+        );
+
+        // 截图 3：390 宽手机（改视口走响应式布局）。
+        await page.setViewportSize({ width: 390, height: 844 });
+        await fullPageScreenshot(
+          page,
+          "test-results/worker-1620-check-in-locked-zh-CN-390.png",
+        );
+      } finally {
+        if (originalViewport) {
+          await page.setViewportSize(originalViewport);
+        }
+        await switchLang(page, "en", detailPath);
+      }
+
+      // 挪到 30 分钟后（可签到时刻已过）刷新：按钮可用、提示消失（按钮
+      // 已断言唯一，否定断言不会空过）。
+      await moveJobStartToSoon(windowJob.id, 30);
+      await page.reload();
+      await expect(checkInButton).toHaveCount(1);
+      await expect(checkInButton).toBeEnabled();
+      await expect(page.getByText(/^Check-in opens at /)).toHaveCount(0);
+
+      // 上传 Before Photo 签到（写法同 #320 的签到步）：徽章显示 Checked
+      // in。「Checked in」在 Timeline 里也出现，限定 PageHeader 的 h1 内
+      // 的状态徽章，不用全页 getByText。
+      await page
+        .locator('input[name="photo"]')
+        .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+      await checkInButton.click();
+      await expect(
+        page.locator("h1").getByText("Checked in", { exact: true }),
+      ).toBeVisible();
+    } finally {
+      await page.context().close();
     }
   });
 });
