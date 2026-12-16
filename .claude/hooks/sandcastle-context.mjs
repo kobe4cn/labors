@@ -7,8 +7,12 @@
 //   每个子代理只许读一张图，自己的上下文也不过 150k。子代理里触发的 hook 输入带 agent_id / agent_type，主线程没有。
 // PostToolUse(*)：从会话记录取最近一条 assistant 消息的上下文（输入 + 缓存写 + 缓存读），加上刚返回的工具结果估算，
 //   到 SOFT 时要求收尾：implement 验收标准都做完的照常输出 COMPLETE（不然会多开一次只用来确认的会话，2026-11-25 #1274），
-//   没做完的交接给下一个全新会话（3 次会话做不完退回 prep 拆票）；到 HARD 时要求立刻结束。
+//   没做完的按四节格式在 issue 上发交接评论（#770），交给下一个全新会话（3 次会话做不完退回 prep 拆票）；verify（ADR 0019）
+//   把手上这一项截完、已验的写进 .browser-check/RESULT.md、没验的标「未验」（按不通过打回 revise）；到 HARD 时要求立刻结束。
 //   同一会话每多 STEP 才再提醒一次，避免每次工具调用都刷屏。
+// PostToolUse(Bash)：单次输出（stdout + stderr）按 4 字符 1 token 估超过 8k 时提醒一次「输出写进文件、再 tail / grep 局部看」（#792，#771 决定 1A/2），
+//   每个会话只提醒一次、不改写命令、不加配置项；和预算提醒同一次调用触发时两段合成一条输出。/4 与预算的 /3 是两个口径，别合并。
+// 健壮性（#803）：stdin 不是合法 JSON（或解析出来不是对象）时安静退出 0、不输出任何东西；状态文件每个键带最近更新时间，写盘时裁掉超过 7 天没更新的键，旧格式键当过期处理。
 // .claude/hooks/sandcastle-context.mjs: context budget guard inside the Sandcastle sandbox (installed into projects by sandpipe onboard).
 // Only active when SANDCASTLE_PROFILE is set (the pipeline sets it for claude in the container); host sessions are unaffected.
 // PreToolUse(Read): when the profile sets SANDCASTLE_NO_IMAGES=1 (the main model can't see images, e.g. glm-5.3), the main thread may not read images:
@@ -17,14 +21,40 @@
 //   each subagent may read only one image, keeping its own context under 150k. Hook input from subagents carries agent_id / agent_type; the main thread's doesn't.
 // PostToolUse(*): estimate context from the latest assistant message in the transcript (input + cache write + cache read) plus the tool result just returned;
 //   at SOFT, ask to wrap up: implement sessions that finished every acceptance criterion still output COMPLETE (otherwise an extra session opens just to confirm, 2026-11-25 #1274),
-//   unfinished work is handed to a fresh session (after 3 sessions it goes back to prep to be split); at HARD, ask to stop immediately.
+//   unfinished work is handed to a fresh session via a four-section handoff comment on the issue (#770) (after 3 sessions it goes back to prep to be split); verify (ADR 0019) finishes the item
+//   at hand, writes what it verified into .browser-check/RESULT.md and marks the rest "unverified" (which counts as failed and sends the ticket back to revise); at HARD, ask to stop immediately.
 //   Within one session, remind again only every STEP more, so not every tool call is flooded.
+// PostToolUse(Bash): when a single output (stdout + stderr) exceeds about 8k tokens at 4 characters per token, remind once to write output into a file and view it with tail / grep (#792, #771 decisions 1A/2),
+//   only once per session, without rewriting commands or adding a config option; when it fires on the same call as the budget reminder, both are merged into one message. The /4 estimate is separate from the budget's /3; do not merge them.
+// Robustness (#803): stdin that is not valid JSON (or does not parse to an object) exits quietly with code 0 and no output; each state key carries its last-update time and keys idle for over 7 days are pruned on write, with old-format keys counted as expired.
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 
-export const SOFT = 100_000;
-export const HARD = 130_000;
+// 预算兜底值：SANDCASTLE_BUDGET_* 环境变量缺失或非法时才用（正常路径的阈值由 budgetFrom 从环境变量解析，#824、#825）。必须与 src/models.ts 的 BUDGET_DEFAULTS 相等，测试钉住两边不漂移。
+// Budget fallbacks, used only when the SANDCASTLE_BUDGET_* env vars are missing or invalid (on the normal path budgetFrom parses the thresholds from the env vars, #824, #825). Must equal BUDGET_DEFAULTS in src/models.ts — a test pins the two together.
+export const SOFT = 120_000;
+export const HARD = 140_000;
+export const TOTAL = 150_000;
 const STEP = 10_000;
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+
+/**
+ * 从环境变量解析软线、硬线和总预算：某一项缺失或不是正整数时那一项用兜底常量；合并后 soft ≥ hard 说明环境变量配坏了，三项整体回退常量。
+ * 必须先用 /^\d+$/ 匹配再 Number()：Number('') 是 0、Number('1e5') 是整数、parseInt('12abc') 是 12，都会把坏值当好值；
+ * 超长数字串 Number() 会是 Infinity，还要 Number.isSafeInteger 挡住（Infinity 过了 > 0，硬线就永不触发，2026-12-16 PR #830）。
+ * Parse soft, hard and total from the env vars: a missing or non-positive-integer item falls back to its constant; if soft >= hard after merging, the env vars are misconfigured and all three fall back.
+ * Match with /^\d+$/ before Number(): Number('') is 0, Number('1e5') is an integer, parseInt('12abc') is 12 — each would take a broken value as good;
+ * a very long digit string turns into Infinity, so Number.isSafeInteger must also hold (Infinity passes > 0 and the hard line would never fire, 2026-12-16 PR #830).
+ */
+export function budgetFrom(env) {
+  const pick = (raw, fallback) => {
+    const n = /^\d+$/.test(raw ?? '') ? Number(raw) : 0;
+    return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+  };
+  const soft = pick(env.SANDCASTLE_BUDGET_SOFT, SOFT);
+  const hard = pick(env.SANDCASTLE_BUDGET_HARD, HARD);
+  const total = pick(env.SANDCASTLE_BUDGET_TOTAL, TOTAL);
+  return soft < hard ? { soft, hard, total } : { soft: SOFT, hard: HARD, total: TOTAL };
+}
 
 /**
  * 会话记录尾部最近一条带 usage 的 assistant 消息的上下文大小；读不到返回 0。只读文件末尾，记录可能有几 MB。
@@ -99,43 +129,140 @@ export function checkRead(input, env, state = new Map()) {
  */
 export function checkBudget(input, env, state) {
   if (!env.SANDCASTLE_PROFILE || input.agent_id) return undefined; // 子代理的上下文另算，它的结论回到主线程时由 Agent 工具的 PostToolUse 计入 / a subagent's context is counted separately; its result counts toward the main thread via the Agent tool's PostToolUse
+  const { soft, hard, total } = budgetFrom(env);
   const ctx = lastContext(input.transcript_path) + resultTokens(input.tool_response, input.tool_name);
-  if (ctx < SOFT) return undefined;
+  if (ctx < soft) return undefined;
   const last = state.get(input.session_id) ?? 0;
-  if (last && ctx < last + STEP && !(ctx >= HARD && last < HARD)) return undefined;
+  if (last && ctx < last + STEP && !(ctx >= hard && last < hard)) return undefined;
   state.set(input.session_id, ctx);
   const phase = env.SANDCASTLE_PHASE ?? '';
   const impl =
     '收尾：验收标准如果都已做完、相关测试通过，提交后照常输出 <promise>COMPLETE</promise>，不要再开始新的检查或改动。' +
-    '还有没做完的：把已经能通过测试的改动提交（提交信息写明完成了哪些验收标准）；在 issue 上留进度评论，写清已完成、未完成、下一步从哪个 file:line 接着做；然后结束会话，**这时不要输出 <promise>COMPLETE</promise>**。下一个全新会话会按这条评论接着做；3 次会话仍做不完，prep 会把剩下的拆成更小的票。';
+    '还有没做完的：先把已经能通过测试的改动提交（提交信息写明完成了哪些验收标准），再 `git rev-parse HEAD` 取完整 sha，在 issue 上发交接评论——第一行照提示词写模型档案行，标记 `<!-- sandcastle:handoff head=<sha> -->` 放在档案行之后，然后按顺序写四节：`### 已改`（改了哪些文件 / 函数）、`### 验收标准`（逐条 ✅/🟡/⬜ 加一句原因）、`### 下一步`（有序的 file:line 和要做什么）、`### 坑`（没有写「无」）；发完结束会话，**这时不要输出 <promise>COMPLETE</promise>**。下一个全新会话会按这条交接评论接着做；3 次会话仍做不完，prep 会把剩下的拆成更小的票。';
+  // verify（ADR 0019）的收尾：验收项做一半也要让 RESULT.md 完整——没验的标「未验」，门槛按不通过打回 revise 重验
+  // verify's (ADR 0019) wrap-up: even a half-done verification leaves RESULT.md complete — unverified items are marked so, and the gate sends them back to revise as failures
+  const verify =
+    '收尾：不再开始新的验收项，把手上这一项截完，已验完的结论写进 .browser-check/RESULT.md；还没验到的项在 RESULT.md 里逐条标「未验」（按验收不通过处理，会打回 revise 重验），把能通过的改动（自己沉淀的 e2e 用例）提交，然后结束会话。';
   const other = '收尾：不再开始新的探索或改动，把手上这一项做完、提交，按提示词的要求输出结论；没来得及看的部分在输出里写明，交给下一轮。';
-  // 没有阶段名（编排脚本还是旧进程，没传 SANDCASTLE_PHASE）时两种都给，由 agent 按自己的任务对号入座
-  // Without a phase name (the pipeline is an old process that doesn't pass SANDCASTLE_PHASE), give both, and the agent picks the one matching its task
-  const handoff = phase === 'implement' ? impl : phase ? other : `若你在实现一张票（implement）——${impl}若是其他阶段（prep / review / revise / fix / rebase / re-review）——${other}`;
-  const level = ctx >= HARD ? `已到 ${k(ctx)}，接近 150k 预算上限，立刻` : `已到约 ${k(ctx)}（预算 150k），现在`;
+  // 没有阶段名（编排脚本还是旧进程，没传 SANDCASTLE_PHASE）时几种都给，由 agent 按自己的任务对号入座
+  // Without a phase name (the pipeline is an old process that doesn't pass SANDCASTLE_PHASE), give each kind, and the agent picks the one matching its task
+  let handoff;
+  if (phase === 'implement') handoff = impl;
+  else if (phase === 'verify') handoff = verify;
+  else if (phase) handoff = other;
+  else handoff = `若你在实现一张票（implement）——${impl}若是验证一张票（verify）——${verify}若是其他阶段（prep / review / revise / fix / rebase / re-review）——${other}`;
+  const level = ctx >= hard ? `已到 ${k(ctx)}，接近 ${k(total)} 预算上限，立刻` : `已到约 ${k(ctx)}（预算 ${k(total)}），现在`;
   return `上下文预算：本会话上下文${level}${handoff}之后只读必要的几行（grep -n / sed -n 小范围），不要再整读文件或跑输出很长的命令。`;
 }
 
-const STATE_FILE = '/tmp/sandcastle-context-hook.json';
+// 单次大输出的阈值：固定 8k token（#771 决定 1A），不加配置项。
+// Threshold for one oversized output: a fixed 8k tokens (#771 decision 1A), no config option.
+const BIG_OUTPUT_TOKENS = 8_000;
 
-function loadState() {
-  try {
-    return new Map(Object.entries(JSON.parse(readFileSync(STATE_FILE, 'utf8'))));
-  } catch {
-    return new Map();
+/**
+ * Bash 单次输出（stdout + stderr）按 4 个字符 1 个 token 估的 token 数。和 resultTokens 的 / 3 是两个口径（预算估算在用），别合并。
+ * Token estimate of a single Bash output (stdout + stderr) at 4 characters per token. Separate from resultTokens' / 3 (used by the budget), do not merge them.
+ */
+// tool_response 通常是 { stdout, stderr }；取不到这两个字段时整个当字符串估。
+// The tool_response is usually { stdout, stderr }; without those fields, estimate the whole thing as a string.
+const bigOutputTokens = (response) => {
+  const r = response ?? '';
+  let text;
+  if (r && typeof r === 'object' && (typeof r.stdout === 'string' || typeof r.stderr === 'string')) {
+    text = String(r.stdout ?? '') + String(r.stderr ?? '');
+  } else {
+    text = typeof r === 'string' ? r : JSON.stringify(r);
   }
+  return Math.ceil(text.length / 4);
+};
+
+/**
+ * 返回大输出提醒（输出写进文件、再用 tail / grep 局部看）；非 Bash、没超限、本会话已提醒过返回 undefined。state 记每个会话提醒过没有（键 big:<session_id>）。
+ * Big-output reminder (write output into a file, then view it with tail / grep); undefined for non-Bash, under the limit, or already reminded this session. state records whether each session was reminded (key big:<session_id>).
+ */
+export function checkBigOutput(input, env, state) {
+  if (!env.SANDCASTLE_PROFILE || input.agent_id) return undefined; // 与预算提醒同条件：子代理的上下文另算 / same conditions as the budget reminder: a subagent's context is counted separately
+  if (input.tool_name !== 'Bash') return undefined;
+  const tokens = bigOutputTokens(input.tool_response);
+  if (tokens <= BIG_OUTPUT_TOKENS) return undefined;
+  const key = `big:${input.session_id}`;
+  if (state.has(key)) return undefined;
+  state.set(key, true);
+  return (
+    `大输出：这条 Bash 的单次输出约 ${k(tokens)}（阈值 ${k(BIG_OUTPUT_TOKENS)}），整段都进了上下文。` +
+    '之后的命令把输出写进文件、再局部看：`<命令> > /tmp/xxx.log 2>&1`，然后 `tail -n 50 /tmp/xxx.log` 或 `grep -n 关键词 /tmp/xxx.log` 取需要的几行（长任务放后台、输出落文件、分段查看）。' +
+    '这次拿到的结果直接用着继续，不要原样重跑；本会话只提醒这一次。'
+  );
 }
 
-function saveState(state) {
+const STATE_FILE = '/tmp/sandcastle-context-hook.json';
+// 状态路径可被环境变量覆盖（仅供测试隔离），默认值不变。
+// The state path can be overridden via an environment variable (for test isolation only); the default is unchanged.
+const stateFile = process.env.SANDCASTLE_CONTEXT_STATE || STATE_FILE;
+// 键超过 7 天没更新就在写盘时裁掉（写死，与 #771 决定 1A 同理不加配置项）。
+// Keys not updated for over 7 days are pruned when writing (hard-coded; as with #771 decision 1A, no config option).
+const STATE_TTL_MS = 7 * 24 * 3600 * 1000;
+// load 时的快照（key → { v, t }）挂在 state 这个 Map 的私有 Symbol 上，saveState 靠它区分「沿用原 t」和「刷新为 now」；三个 check 纯函数只看键值，不知道这个属性。
+// The snapshot at load time (key → { v, t }) hangs off the state Map under a private Symbol; saveState uses it to tell "keep the original t" from "refresh to now". The three check functions only see key/value pairs and never touch it.
+const LOADED = Symbol('stateTimes');
+
+/**
+ * 把状态文件读进 Map（键 → 值），load 时的 { v, t } 快照挂在 LOADED 上；坏 JSON、null、数组都返回空 Map，不抛错。旧格式裸值（不是 { v, t } 形状）t 记 0，下次写盘按过期裁掉。
+ * Reads the state file into a Map (key → value), with the { v, t } snapshot at load time on LOADED; broken JSON, null and arrays all yield an empty Map without throwing. Old-format bare values (not shaped { v, t }) get t = 0 and are pruned as expired on the next write.
+ */
+function loadState() {
+  const state = new Map();
+  const meta = new Map();
   try {
-    writeFileSync(STATE_FILE, JSON.stringify(Object.fromEntries(state)));
+    const raw = JSON.parse(readFileSync(stateFile, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [key, entry] of Object.entries(raw)) {
+        if (entry && typeof entry === 'object' && 'v' in entry) {
+          state.set(key, entry.v);
+          meta.set(key, { v: entry.v, t: typeof entry.t === 'number' ? entry.t : 0 });
+        } else {
+          state.set(key, entry);
+          meta.set(key, { v: entry, t: 0 });
+        }
+      }
+    }
+  } catch {
+    // 读不到或读坏状态文件只丢提醒记忆（多提醒几次、子代理可能多看一张图），不影响退出码。
+    // An unreadable or broken state file only loses reminder memory (a few extra reminders, maybe one more image for a subagent), not the exit code.
+  }
+  state[LOADED] = meta;
+  return state;
+}
+
+/**
+ * 把 state 写回状态文件，格式 { key: { v, t } }：值与 load 时相同的键沿用原 t，新键或值变了的键 t = now；超过 7 天没更新的键删掉再写盘，本次调用刚写的键一定保留。
+ * Writes state back to the state file as { key: { v, t } }: keys whose value matches load time keep the original t, new keys or changed values get t = now; keys not updated for over 7 days are dropped before writing, and keys written by this call are always kept.
+ */
+function saveState(state, now = Date.now()) {
+  const meta = state[LOADED] ?? new Map();
+  const out = {};
+  for (const [key, v] of state) {
+    const old = meta.get(key);
+    const t = old && old.v === v ? old.t : now;
+    if (now - t <= STATE_TTL_MS) out[key] = { v, t };
+  }
+  try {
+    writeFileSync(stateFile, JSON.stringify(out));
   } catch {
     // 记不下只会多提醒几次、子代理可能多看一张图 / Failing to save only means a few extra reminders and maybe one more image for the subagent
   }
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const input = JSON.parse(readFileSync(0, 'utf8'));
+  // stdin 不是合法 JSON（含空串）、或解析出来不是对象（null / 数字 / 数组）时安静退出 0、什么都不输出：hook 的输出只该在真有提醒时出现。
+  // Quietly exit 0 with no output at all when stdin is not valid JSON (an empty string included) or does not parse to an object (null / number / array): the hook should only output when it actually has a reminder.
+  let input;
+  try {
+    input = JSON.parse(readFileSync(0, 'utf8'));
+  } catch {
+    process.exit(0);
+  }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) process.exit(0);
   if (input.hook_event_name === 'PreToolUse') {
     const state = loadState();
     const reason = checkRead(input, process.env, state);
@@ -146,10 +273,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
   } else if (input.hook_event_name === 'PostToolUse') {
     const state = loadState();
-    const reason = checkBudget(input, process.env, state);
-    if (reason) {
+    // 预算提醒和大输出提醒都跑，两段 reason 用空行拼成一条；任一触发才落 state（大输出每会话只提醒一次靠 state）。
+    // Run both the budget and the big-output reminder and join the two reasons with a blank line; save state only when either fires (the once-per-session big-output memory lives in state).
+    const reasons = [checkBudget(input, process.env, state), checkBigOutput(input, process.env, state)].filter((r) => r);
+    if (reasons.length > 0) {
       saveState(state);
-      console.log(JSON.stringify({ decision: 'block', reason }));
+      console.log(JSON.stringify({ decision: 'block', reason: reasons.join('\n\n') }));
     }
   }
 }

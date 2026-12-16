@@ -21,6 +21,7 @@ import type { InMemoryChatStore } from "../core/chat";
 import { RecordingTranslator } from "../core/fakes/translation";
 import type { Route } from "./+types/assignments.$assignmentId.chat";
 import { emptyAndLong } from "../test/malicious-inputs";
+import { checkInOpensAt } from "../core/check-in-rejected";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -157,9 +158,12 @@ async function advanceToAccepted(
   acceptedBy = "requester-1",
 ): Promise<void> {
   // 签到 / 完工照片带拍摄时间（#666）：seedGrabbedAssignment 的
-  // grabbedAt 是 09:00Z 而时钟停在 08:00Z（窗口为空），签到 / 提交前拨
-  // 到 09:05Z 才在核对窗口内；accept 前拨回 08:00Z，聊天时间戳断言不受影响。
-  workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+  // grabbedAt 是 09:00Z 而时钟停在 08:00Z，签到 / 提交前拨到该 Job 的
+  // 开放签到时刻（#1617：为 #1618 的「最早提前 1 小时签到」打前站）才
+  // 在核对窗口内；accept 前拨回 08:00Z，聊天时间戳断言不受影响。
+  const assignment = await workerRouteState.repo!.getAssignment(assignmentId);
+  const job = await workerRouteState.repo!.getJob(assignment!.jobId);
+  workerRouteState.clock!.set(checkInOpensAt(job!.timeWindow));
   await marketplace.checkIn("worker-1", assignmentId, {
     beforePhotos: [{
       data: new Uint8Array([1]),
@@ -477,7 +481,9 @@ describe("/assignments/:assignmentId/chat：消息译文（#806）", () => {
   });
 
   it("Translator 抛错：loader 照常返回（页面 200），消息只显示原文", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // 翻译失败时 createContentTranslator 记 console.error（#1361）：静音，
+    // 结尾断言次数和文案。
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     workerRouteState.translation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -500,7 +506,10 @@ describe("/assignments/:assignmentId/chat：消息译文（#806）", () => {
 
     expect(view.messages[0].text).toBe("hello");
     expect(view.messages[0].translated).toBeUndefined();
-    warn.mockRestore();
+    // 一次翻译失败恰好记一行 console.error，文案固定、不带消息正文
+    //（#1361）。
+    expect(error.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    error.mockRestore();
   });
 
   it("同一条消息同一阅读语言打开两次：Translator 只调 1 次（缓存命中）", async () => {

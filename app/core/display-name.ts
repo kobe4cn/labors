@@ -2,7 +2,7 @@
 // 搬进 core）：Category 与 Credential 类型的名称共用同一条规则——
 // 「同一种校验全仓只有一份」。规则本身见 NAME_INVISIBLE 的注释。
 
-import { INVISIBLE_FORMATTING } from "./invisible-chars";
+import { INVISIBLE_FORMATTING, INVISIBLE_TAG_CHARS } from "./invisible-chars";
 
 /** 名称长度上限（按 trim 后的长度算）。 */
 export const MAX_NAME_LENGTH = 80;
@@ -18,10 +18,14 @@ export const NAME_INVISIBLE =
 
 /**
  * 不可见格式字符（软连字符、不可见算符、谚文 / 初声填充、行 / 段
- * 分隔符）：与 Organization 名称、发布表单同一份共享常量拼出
- * （app/core/invisible-chars.ts）。
+ * 分隔符，#1677 补 tag 字符）：与 Organization 名称、发布表单同一份
+ * 共享常量拼出（app/core/invisible-chars.ts）；tag 字符的
+ * INVISIBLE_TAG_CHARS 是代理对片段，只能用 | 拼在字符类外面
+ *（#1676），命中时与不可见格式字符同报 invalidCharacters，不加新文案。
  */
-const INVISIBLE_FORMATTING_RE = new RegExp(`[${INVISIBLE_FORMATTING}]`);
+const INVISIBLE_FORMATTING_RE = new RegExp(
+  `[${INVISIBLE_FORMATTING}]|${INVISIBLE_TAG_CHARS}`,
+);
 
 /**
  * parseDisplayName 的结果：合法时 value 是 trim 后的姓名，null 表示

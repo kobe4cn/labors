@@ -75,7 +75,10 @@ import {
   type ResolvedAddressFields,
 } from "../requester/address-autofill";
 import { AddressSuggestionList } from "../requester/address-suggestion-list";
-import { expectedPublicAt } from "../requester/expected-public-at";
+import {
+  expectedPublicAt,
+  type PublicPhaseCandidates,
+} from "../requester/expected-public-at";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
   parseRepublishFrom,
@@ -197,6 +200,11 @@ export async function loader({ request }: Route.LoaderArgs) {
     defaults: { date: nzTomorrow(now), start: "09:00", end: "11:00" },
     openPhaseConfig,
     now: now.toISOString(),
+    // 发布提交令牌（#1433）：每次进页（含每次 action 后的重跑——
+    // shouldRevalidate 不排除本页动作）都换新的。主表单只用这个新令牌，
+    // 400 回填的是用户提交的不可信原值、不回填（一个非法令牌被回填后，
+    // 之后每次提交都会 400；而 400 与 edit 都没有落库，换新令牌没有代价）。
+    submissionToken: crypto.randomUUID(),
     categories,
     credentialTypes,
   };
@@ -262,11 +270,50 @@ export async function action({ request }: Route.ActionArgs) {
     // 服务端这里用，动态 import 引入：nz-suburbs 的数据约 234KB 且模块
     // 加载即建索引，不进客户端 bundle、也不在组件里 import。
     const { lookupSuburb } = await import("../core/nz-suburbs");
+    // 确认步骤的预计公开时间按这张单实际会有的候选算（#1612）：没有
+    // 候选的那一段不计入，两段都没有时显示「发布后立即公开」。候选模块
+    // 经 worker-visibility 静态依赖 nz-suburbs（见其头注释），本路由会进
+    // 客户端 bundle，同样只在这里动态 import。标志只给页面显示：发布时
+    // 仍由 openPhaseForNewJob 按发布当时的候选自己算，不用这里的结果。
+    const { hasFavoriteCandidates, hasPriorityCandidates } = await import(
+      "../core/marketplace/open-phase-candidates"
+    );
+    // 表单只有 categoryId（还没有 CategorySnapshot 快照）与地址四字段，
+    // 拼候选判定实际用到的子集（CandidateJob）。owner 是 user.id
+    // （ADR 0007，本路由不传 onBehalfOf）；候选判断用 action 时刻，预计
+    // 公开时间仍用 loader 下发的 now——这是估计值，两者不必对齐。
+    const candidateJob = {
+      requesterId: user.id,
+      category: { categoryId: parsed.input.categoryId },
+      requiredEquipment: parsed.input.requiredEquipment,
+      addressSuburb: parsed.input.address.suburb,
+      addressCity: parsed.input.address.city,
+    };
+    const repo = getServerRepository();
+    // 查库出错不挡确认步骤（口径同发布路径的开放阶段降级）：不下发
+    // 候选标志，页面退回上限估计；日志只写错误名，不写个人数据。
+    let publicPhaseCandidates: PublicPhaseCandidates | undefined;
+    try {
+      const [favorite, priority] = await Promise.all([
+        hasFavoriteCandidates(repo, candidateJob),
+        hasPriorityCandidates(repo, candidateJob, new Date()),
+      ]);
+      publicPhaseCandidates = { favorite, priority };
+    } catch (candidateError) {
+      const errorName =
+        candidateError instanceof Error
+          ? candidateError.name
+          : typeof candidateError;
+      console.error(`public phase candidates for review: ${errorName}`);
+    }
     return data(
       {
         review: values,
         outOfArea:
           lookupSuburb(values.addressSuburb, values.addressCity) === undefined,
+        ...(publicPhaseCandidates === undefined
+          ? {}
+          : { publicPhaseCandidates }),
         // 勾选值（#383 / #500）走单独通道：确认步骤渲染 hidden 字段，否则
         // 「仍按此价发布」提交时勾选会丢。
         requiredEquipment: parsed.requiredEquipment,
@@ -302,6 +349,11 @@ export async function action({ request }: Route.ActionArgs) {
       // 送货字段（#598）：表单层已校验过（#597 与 Core 同一组常量，且更
       // 严），只有 delivery 类才有这个键，Core 扣款前再 normalize 一遍。
       delivery: parsed.input.delivery,
+      // 提交令牌（#1433）：表单层已按小写 UUID 校验；缺失时没有这个键，
+      // 命令层与 Core 按「不去重」处理。
+      ...(parsed.input.submissionToken === undefined
+        ? {}
+        : { submissionToken: parsed.input.submissionToken }),
     });
     // 个人发布（publishedBy 为空）停在了 pendingPayment（生产配齐 Stripe
     // 密钥、等 webhook 确认）：直接进付款页（#1012）。dev 下 instant 付款
@@ -392,6 +444,7 @@ export default function RequesterNewJobPage() {
     now,
     paymentsAvailable,
     testPaymentMode,
+    submissionToken,
     categories,
     credentialTypes,
   } = useLoaderData<typeof loader>();
@@ -427,6 +480,22 @@ export default function RequesterNewJobPage() {
     formResult !== undefined && "review" in formResult
       ? formResult.outOfArea === true
       : false;
+  // 确认步骤的预计公开时间按实际候选显示（#1612）：静态渲染的旧
+  // actionData 可能缺这个键或值不是 boolean，按没有处理——ExpectedPublicAtRow
+  // 不传 candidates 时按两段都有候选算上限（表单右栏同款）。
+  const publicPhaseCandidates =
+    formResult !== undefined && "review" in formResult
+      ? formResult.publicPhaseCandidates
+      : undefined;
+  const candidates: PublicPhaseCandidates | undefined =
+    publicPhaseCandidates !== undefined &&
+    typeof publicPhaseCandidates.favorite === "boolean" &&
+    typeof publicPhaseCandidates.priority === "boolean"
+      ? {
+          favorite: publicPhaseCandidates.favorite,
+          priority: publicPhaseCandidates.priority,
+        }
+      : undefined;
   // requiredEquipment 多选（#383）的勾选值走单独通道（不进 values）：
   // 400 回填、edit 返回修改、review 确认步骤都带；静态渲染的旧
   // actionData 可能缺这个键或不是数组，按没有勾选处理。
@@ -747,6 +816,7 @@ export default function RequesterNewJobPage() {
           testPaymentMode={testPaymentMode}
           openPhaseConfig={openPhaseConfig}
           now={now}
+          candidates={candidates}
           review={review}
           requiredEquipment={checkedEquipment}
           requiredCredentials={checkedCredentials}
@@ -771,6 +841,10 @@ export default function RequesterNewJobPage() {
         method="post"
         className="grid items-start gap-6 lg:grid-cols-[minmax(0,640px)_20rem] lg:gap-8"
       >
+        {/* 提交令牌（#1433）：只用 loader 本次的新令牌，不用 400 回填的
+            fieldValue（那是用户提交的不可信原值，回填后会一直 400）；
+            400 与 edit 都没落库，换新令牌没有代价。 */}
+        <input type="hidden" name="submissionToken" value={submissionToken} />
         <div className="flex flex-col gap-6">
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.content")}</CardTitle>
@@ -1282,9 +1356,10 @@ export default function RequesterNewJobPage() {
  * 预计公开时间一行（#396，#736 起按开放阶段算）：表单右栏与确认步骤
  * 共用。两个视图都还没发布，发布时刻取 loader 下发的 now（ISO 字符串），
  * 渲染时不再 new Date()——SSR 与 hydration 输出一致；Time Window 取
- * 表单当前值。预计值按两段都有候选算上限（见 expectedPublicAt）；解析
- * 不出开始时刻（输入还没填完 / 不存在）或结果等于发布时刻（距开始不足
- * 1 小时）时走「立即」分支。
+ * 表单当前值。预计值：确认步骤传 candidates（action 查库下发的实际候选，
+ * #1612），表单右栏不传、按两段都有候选算上限（见 expectedPublicAt）；
+ * 解析不出开始时刻（输入还没填完 / 不存在）或结果等于发布时刻（距开始
+ * 不足 1 小时，或两段都没有候选）时走「立即」分支。
  */
 function ExpectedPublicAtRow({
   lang,
@@ -1292,19 +1367,22 @@ function ExpectedPublicAtRow({
   start,
   config,
   now,
+  candidates,
 }: {
   lang: Lang;
   date: string;
   start: string;
   config: OpenPhaseConfig;
   now: string;
+  /** 确认步骤才传（#1612）：这张单实际会有的两段候选；不传按上限估计。 */
+  candidates?: PublicPhaseCandidates;
 }) {
   const publishedAt = new Date(now);
   const startAt = nzLocalToUtc(date, start);
   const publicAt =
     startAt === null
       ? publishedAt
-      : expectedPublicAt(publishedAt, startAt, config);
+      : expectedPublicAt(publishedAt, startAt, config, candidates);
   return (
     <div className="flex items-baseline justify-between gap-4 text-sm">
       <span className="text-muted-foreground">
@@ -1345,6 +1423,7 @@ function ReviewStep({
   testPaymentMode,
   openPhaseConfig,
   now,
+  candidates,
   review,
   requiredEquipment,
   requiredCredentials,
@@ -1360,6 +1439,12 @@ function ReviewStep({
   /** 预计公开时间用（#736）：与表单右栏同一份配置与发布时刻。 */
   openPhaseConfig: OpenPhaseConfig;
   now: string;
+  /**
+   * 这张单实际会有的两段候选（#1612，action 的 review 分支查库下发）：
+   * ExpectedPublicAtRow 用它按实际候选显示；缺键（静态渲染的旧
+   * actionData）时 undefined，按两段都有候选算上限（表单右栏同款）。
+   */
+  candidates?: PublicPhaseCandidates;
   /** review 的值来自 readPublishFormValues：送货字段（#598）只在 delivery 类时有。 */
   review: Record<PublishField, string> &
     Partial<Record<DeliveryField, string>>;
@@ -1400,7 +1485,13 @@ function ReviewStep({
   return (
     // 与表单左栏同宽（640px）的单列：汇总卡 → 偏低警告 → 付款区 → 按钮。
     <Form method="post" className="flex max-w-[40rem] flex-col gap-6">
-      {PUBLISH_FIELDS.map((field) => (
+      {/* 提交令牌为空（review 请求本来就没带，如部署前打开的旧页面）时
+          不输出这个 hidden：带空串去 publish 会被当成非法令牌 400，而
+          hidden 字段没有错误位、页面没有任何提示；不带则按「缺失 = 不
+          去重」照常发布（#1433 验收补充）。 */}
+      {PUBLISH_FIELDS.filter(
+        (field) => field !== "submissionToken" || review[field] !== "",
+      ).map((field) => (
         <input
           key={field}
           type="hidden"
@@ -1482,6 +1573,7 @@ function ReviewStep({
           start={review.start}
           config={openPhaseConfig}
           now={now}
+          candidates={candidates}
         />
         <p className="text-[13px] text-muted-foreground">
           {t(lang, "requester.postJob.review.autoAcceptPrefix")}

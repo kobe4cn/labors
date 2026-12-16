@@ -52,6 +52,8 @@ const CHILD_SMS_FAKE_VALUE = "scheduler-test-fake";
 const CHILD_ADDRESS_FAKE_VALUE = "scheduler-test-address-fake";
 // 照片存储的假值同理（scheduler-test-s3-fake）。
 const CHILD_S3_FAKE_MARKER = "scheduler-test-s3-fake";
+// 翻译 Key 的假值同理（scheduler-test-translate-fake）。
+const CHILD_TRANSLATE_FAKE_MARKER = "scheduler-test-translate-fake";
 
 // 子进程里不读宿主机的 .env、也不连库：相关变量全部显式给值（空串也算
 // 给了值——留 undefined 的话各模块会去读 .env，见 repository.server.ts 的
@@ -59,7 +61,7 @@ const CHILD_S3_FAKE_MARKER = "scheduler-test-s3-fake";
 // 开发和生产都要求（#1454，没有日志退路），所以默认给假值；可选的
 // AWS_SMS_ORIGINATION_IDENTITY 按没配给，要测缺配置的用例自己置空。Stripe 的
 // 3 个必填项同理（#1452，开发和生产都要求），给测试前缀的假值。地址补全
-// 的 2 个凭据同理（#1360，开发和生产都要求）。
+// 的 2 个凭据同理（#1360，开发和生产都要求）。翻译的 Key 同理（#1361）。
 const CHILD_BASE_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "",
   HOME: process.env.HOME ?? "",
@@ -79,6 +81,9 @@ const CHILD_BASE_ENV: Record<string, string> = {
   S3_BUCKET: `${CHILD_S3_FAKE_MARKER}-photos`,
   S3_ACCESS_KEY_ID: `${CHILD_S3_FAKE_MARKER}-key-id`,
   S3_SECRET_ACCESS_KEY: `${CHILD_S3_FAKE_MARKER}-secret`,
+  // 翻译的 Key 同理（#1361，开发和生产都要求，没有「没配就显示原文」的
+  // 退路），假值带标记。
+  GOOGLE_TRANSLATE_API_KEY: `${CHILD_TRANSLATE_FAKE_MARKER}-key`,
 };
 
 /** 跑一次调度进程，返回退出码和 stderr（子进程起不来或被杀掉都会让用例失败）。 */
@@ -347,6 +352,65 @@ describe("调度进程启动即校验地址补全凭据（#1360）", () => {
         "ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET\n" +
         "- 地址补全配置缺：ADDRESSFINDER_SECRET。开发和生产都必须配 " +
         "ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET\n",
+    });
+  });
+});
+
+// #1361（#1302 的 D3，ADR 0016）：调度进程不翻译内容，但走的是同一个判定，
+// 开发和生产缺 GOOGLE_TRANSLATE_API_KEY 同样起不来——没有「没配 Key 就显示
+// 原文」的退路。报错来自统一判定，不是运行时组装时的兜底。
+describe("调度进程启动即校验翻译 Key（#1361）", () => {
+  const TRANSLATE_MISSING_RULE =
+    "- 翻译配置缺：GOOGLE_TRANSLATE_API_KEY。开发和生产都必须配 GOOGLE_TRANSLATE_API_KEY" +
+    "（GOOGLE_TRANSLATE_API_BASE 可选）";
+
+  it.each([
+    ["生产", "production"],
+    ["非生产", "development"],
+  ])(
+    "%s + 没配 GOOGLE_TRANSLATE_API_KEY：退出码 1，stderr 点名变量、不含任何已配变量的值",
+    (_label, nodeEnv) => {
+      const { status, stderr } = runScheduler({
+        NODE_ENV: nodeEnv,
+        PAYMENT_GATEWAY: "",
+        // 生产还必须配银行账号加密密钥（#1380，规则排在翻译前面）。
+        BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+        GOOGLE_TRANSLATE_API_KEY: "",
+      });
+
+      expect({ status, stderr }).toEqual({
+        status: 1,
+        stderr: `${REJECT_PREFIX}${TRANSLATE_MISSING_RULE}\n`,
+      });
+      // CHILD_BASE_ENV 里已配变量的假值都带 scheduler-test 前缀。
+      expect(stderr).not.toContain("scheduler-test");
+    },
+  );
+
+  it("非生产 + Key 只有空白（按没配算）：退出码 1，stderr 同样只点名变量", () => {
+    const { status, stderr } = runScheduler({
+      NODE_ENV: "development",
+      PAYMENT_GATEWAY: "",
+      GOOGLE_TRANSLATE_API_KEY: " \t ",
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr: `${REJECT_PREFIX}${TRANSLATE_MISSING_RULE}\n`,
+    });
+  });
+
+  it("生产 + 选了支付替身（PAYMENT_GATEWAY=fake）：翻译 Key 照样查，stderr 先列开关再列它", () => {
+    const { status, stderr } = runScheduler({
+      NODE_ENV: "production",
+      PAYMENT_GATEWAY: "fake",
+      BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+      GOOGLE_TRANSLATE_API_KEY: "",
+    });
+
+    expect({ status, stderr }).toEqual({
+      status: 1,
+      stderr: `${REJECT_PREFIX}${SWITCH_RULE}\n${TRANSLATE_MISSING_RULE}\n`,
     });
   });
 });

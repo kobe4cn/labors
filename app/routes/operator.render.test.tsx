@@ -42,6 +42,11 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           Component: () => null,
         },
         {
+          id: "routes/operator.reconciliation",
+          path: "reconciliation",
+          Component: () => null,
+        },
+        {
           id: "routes/operator.credentials",
           path: "credentials",
           Component: () => null,
@@ -211,7 +216,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(html).not.toMatch(currentLink("/operator/payouts"));
   });
 
-  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → disputes → warranty-claims → categories，finance 在 warranty-claims 后多 payouts、recoveries（#946 验收补测、#1027、#1545）", () => {
+  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → disputes → warranty-claims → categories，finance 在 warranty-claims 后多 payouts、recoveries、reconciliation（#946 验收补测、#1027、#1545、#1498）", () => {
     const order = (html: string, hrefs: string[]) =>
       hrefs
         .filter((h) => html.includes(`href="${h}"`))
@@ -225,6 +230,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       "/operator/warranty-claims",
       "/operator/payouts",
       "/operator/recoveries",
+      "/operator/reconciliation",
       "/operator/categories",
     ];
 
@@ -244,7 +250,16 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       { lang: "en", userId: "operator-1", isFinance: true },
       "/operator/jobs",
     );
-    expect(order(finance, all)).toEqual(all);
+    expect(order(finance, all)).toEqual([
+      "/operator/jobs",
+      "/operator/credentials",
+      "/operator/disputes",
+      "/operator/warranty-claims",
+      "/operator/payouts",
+      "/operator/recoveries",
+      "/operator/reconciliation",
+      "/operator/categories",
+    ]);
   });
 
   it("/operator/credentials：credentials 项是当前项，config 项不高亮（#760）", () => {
@@ -330,6 +345,84 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
     expect(navLink(general, "/operator/credentials")?.name).toBe("资质审核");
     expect(
       navLinks(general).some((link) => link.href === "/operator/recoveries"),
+    ).toBe(false);
+  });
+});
+
+describe("/operator 外壳渲染：对账入口（#1498）", () => {
+  it("finance：导航有唯一 Reconciliation 链接，指向 /operator/reconciliation（en）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    const reconciliation = navLink(html, "/operator/reconciliation");
+    expect(reconciliation).toBeDefined();
+    expect(reconciliation!.name).toBe("Reconciliation");
+    expect(
+      navLinks(html).filter((link) => link.name === "Reconciliation"),
+    ).toHaveLength(1);
+    // 不在对账页时不高亮。
+    expect(reconciliation!.current).toBe(false);
+  });
+
+  it("general：先确认 Credential review 在且唯一，再断言没有对账链接", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+
+    const credential = navLink(html, "/operator/credentials");
+    expect(credential).toBeDefined();
+    expect(credential!.name).toBe("Credential review");
+    expect(
+      navLinks(html).some(
+        (link) =>
+          link.href === "/operator/reconciliation" ||
+          link.name === "Reconciliation",
+      ),
+    ).toBe(false);
+  });
+
+  it("/operator/reconciliation：对账项是当前项，payouts 与 config 不高亮", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/reconciliation",
+    );
+
+    const reconciliation = navLink(html, "/operator/reconciliation");
+    expect(reconciliation).toBeDefined();
+    expect(reconciliation!.current).toBe(true);
+    expect(navLink(html, "/operator/payouts")!.current).toBe(false);
+    expect(navLink(html, "/operator/categories")!.current).toBe(false);
+  });
+
+  it("zh-CN：finance 的入口文案按可访问名精确等于「对账」，general 没有这个入口", () => {
+    const finance = renderLayout(
+      { lang: "zh-CN", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    const reconciliation = navLink(finance, "/operator/reconciliation");
+    expect(reconciliation).toBeDefined();
+    expect(reconciliation!.name).toBe("对账");
+    // 精确匹配：「打款与对账」也含「对账」，不能被算进来。
+    const exact = navLinks(finance).filter((link) => link.name === "对账");
+    expect(exact).toHaveLength(1);
+    expect(exact[0].href).toBe("/operator/reconciliation");
+    expect(navLink(finance, "/operator/payouts")?.name).toBe("打款与对账");
+
+    const general = renderLayout(
+      { lang: "zh-CN", userId: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+    // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
+    expect(navLink(general, "/operator/credentials")?.name).toBe("资质审核");
+    expect(
+      navLinks(general).some(
+        (link) =>
+          link.href === "/operator/reconciliation" || link.name === "对账",
+      ),
     ).toBe(false);
   });
 });
@@ -474,6 +567,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
       ["/operator/warranty-claims", true],
       ["/operator/payouts", false],
       ["/operator/recoveries", false],
+      ["/operator/reconciliation", false],
       ["/operator/categories", false],
     ]);
   });

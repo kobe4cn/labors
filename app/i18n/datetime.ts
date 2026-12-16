@@ -85,6 +85,22 @@ export function formatDateTime(date: Date, lang: Lang): string {
 }
 
 /**
+ * 可签到时刻的展示（#1619，GLOSSARY「Check-in」）：与当前时刻同一天时
+ * 只写时间（#1619 decided B：可签到时刻常不在今天，一律只写时分会让人
+ * 误以为今天就能签），跨天带日期（formatDateTime）。
+ */
+export function formatCheckInOpensAt(
+  opensAt: Date,
+  now: Date,
+  lang: Lang,
+): string {
+  const sameDay = localDayKey(opensAt) === localDayKey(now);
+  return sameDay
+    ? timeFormatOf(lang).format(opensAt)
+    : formatDateTime(opensAt, lang);
+}
+
+/**
  * dayKey（localDayKey 的产物，YYYY-MM-DD）的展示串。dayKey 本身没有
  * 时刻：按 UTC 构造、按 UTC 格式化，不走 Pacific/Auckland 换算（按
  * 本地时区格式化会把日期推前一天，测试恰好正确只是巧合）。

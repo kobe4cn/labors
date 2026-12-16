@@ -20,6 +20,7 @@ import {
 } from "../core/chat";
 import {
   createDisputes,
+  DisputeSelfConfirmationError,
   DisputeVerdictError,
   type Disputes,
   InMemoryDisputeStore,
@@ -36,6 +37,8 @@ import {
   PayoutLineNotFoundError,
   PayoutResultInputError,
 } from "../core/payout-result";
+import { checkInOpensAt } from "../core/check-in-rejected";
+import type { TimeWindow } from "../core/ports";
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import {
@@ -82,6 +85,18 @@ const withCapture = (data: Uint8Array | string) => ({
   data: typeof data === "string" ? new TextEncoder().encode(data) : data,
   capturedAt: activeClock.now(),
 });
+
+/**
+ * 把时钟拨到该 Job 开放签到的时间（#1615：签到最早在 Time Window 开始
+ * 前 1 小时）。只向前拨：时钟已在开放时刻之后的用例不动——既有流程把
+ * 时钟推得更晚（自动验收、Rework 窗口），不能拨回去。
+ */
+function openCheckInClock(job: { timeWindow: TimeWindow }): void {
+  const opensAt = checkInOpensAt(job.timeWindow);
+  if (activeClock.now().getTime() < opensAt.getTime()) {
+    activeClock.set(opensAt);
+  }
+}
 
 function setup(opts?: { sharePhotos?: boolean }) {
   const repo = new InMemoryRepository();
@@ -218,6 +233,8 @@ function validTimeWindow() {
   };
 }
 
+const CHECK_IN_OPEN_AT = checkInOpensAt(validTimeWindow());
+
 function publishInput(): PublishJobCommand {
   return {
     title: "Move a fridge",
@@ -298,6 +315,7 @@ async function openJob(marketplace: Marketplace, withAddress = false) {
 async function acceptedAssignment(marketplace: Marketplace) {
   const job = await openJob(marketplace);
   const assignment = await marketplace.grab("worker-1", job.id);
+  openCheckInClock(job);
   await marketplace.checkIn("worker-1", assignment.id, {
     beforePhotos: [withCapture("before-photo-bytes")],
   });
@@ -353,6 +371,7 @@ async function rejectedForDisputeRaise(
     address: ADDRESS,
   });
   const assignment = await worker.grab(job.id);
+  openCheckInClock(job);
   await worker.checkIn(assignment.id, {
     beforePhotos: [withCapture("before-photo-bytes")],
   });
@@ -781,6 +800,7 @@ describe("命令门面的角色收口", () => {
     const ownJob = await requester.publishJob(publishInput());
     expect(ownJob.status).toBe("open");
     const assignment = await marketplace.grab("worker-1", ownJob.id);
+    openCheckInClock(ownJob);
     await marketplace.checkIn("worker-1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -812,6 +832,7 @@ describe("命令门面的角色收口", () => {
     const requester = commandsFor(USERS.requester, marketplace);
     const ownJob = await requester.publishJob(publishInput());
     const assignment = await marketplace.grab("worker-1", ownJob.id);
+    openCheckInClock(ownJob);
     await marketplace.checkIn("worker-1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -838,6 +859,7 @@ describe("命令门面的角色收口", () => {
     const other = commandsFor(otherRequester, marketplace);
     const job = await requester.publishJob(publishInput());
     const assignment = await marketplace.grab("worker-1", job.id);
+    openCheckInClock(job);
     await marketplace.checkIn("worker-1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -867,6 +889,7 @@ describe("命令门面的角色收口", () => {
     const assignment = await worker.grab(job.id);
     expect(assignment.status).toBe("grabbed");
     expect(assignment.workerId).toBe("worker-1");
+    openCheckInClock(job);
     const checkedIn = await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -911,6 +934,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -927,7 +951,7 @@ describe("命令门面的角色收口", () => {
 
     expect(disputed.status).toBe("disputed");
     expect(disputed.workerId).toBe("worker-1");
-    expect(disputed.disputedAt).toEqual(NOW);
+    expect(disputed.disputedAt).toEqual(CHECK_IN_OPEN_AT);
   });
 
   it("raiseDispute：别的 Worker 调用走 Core 抛错（Assignment 级权限），不是 403", async () => {
@@ -940,6 +964,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -1140,6 +1165,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -1168,6 +1194,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -1196,6 +1223,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -1227,6 +1255,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -1266,6 +1295,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -2079,6 +2109,7 @@ describe("命令门面的角色收口", () => {
       accuracyM: 0,
       capturedAt: new Date(NOW.getTime() + 90_000),
     };
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
       location: checkInFix,
@@ -2120,7 +2151,7 @@ describe("命令门面的角色收口", () => {
         workerId: "worker-1",
         requesterId: "requester-1",
         status: "evidenceSubmitted",
-        checkedInAt: NOW,
+        checkedInAt: CHECK_IN_OPEN_AT,
       });
     }
   });
@@ -2181,6 +2212,7 @@ describe("命令门面的角色收口", () => {
       accuracyM: 12.6,
       capturedAt: new Date(NOW.getTime() + 30_000),
     };
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
       location: checkInFix,
@@ -2305,7 +2337,12 @@ describe("命令门面的角色收口", () => {
       phone: "+64210000002",
       role: "worker",
     });
-    const bankAccount = await saveWorkerBankAccountFixture(repo, "worker-1", NOW);
+    await saveWorkerBankAccountFixture(repo, "worker-1", NOW);
+    // 普通读取只回掩码（#1463）：批次行快照里的完整账号自己持有。
+    const bankAccount = {
+      accountName: "Worker worker-1",
+      accountNumber: "12-3456-0000001-000",
+    };
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
     // Payout 只有财务 Operator 能调（ADR 0006）。
@@ -2319,6 +2356,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -2378,6 +2416,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -2541,6 +2580,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -2579,6 +2619,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -2639,6 +2680,7 @@ describe("命令门面的角色收口", () => {
     expect(await worker.getJob(job.id)).toMatchObject({
       addressStreet: ADDRESS.street,
     });
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -2883,6 +2925,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -2917,6 +2960,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    openCheckInClock(job);
     await worker.checkIn(assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -3037,6 +3081,7 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const accepted = await worker.grab(acceptedJob.id);
+    openCheckInClock(acceptedJob);
     await worker.checkIn(accepted.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -4718,6 +4763,7 @@ describe("Warranty Claim 命令（#356）", () => {
       ...publishInput(),
     });
     const assignment = await marketplace.grab("worker-1", job.id);
+    openCheckInClock(job);
     await marketplace.checkIn("worker-1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -4753,7 +4799,7 @@ describe("Warranty Claim 命令（#356）", () => {
     expect(raised.requesterId).toBe("requester-1");
     // workerId 从 Assignment 复制：返修只找原 Worker。
     expect(raised.workerId).toBe("worker-1");
-    expect(raised.raisedAt).toEqual(NOW);
+    expect(raised.raisedAt).toEqual(CHECK_IN_OPEN_AT);
 
     const accepted = await worker.acceptWarrantyClaim(raised.id);
     expect(accepted.status).toBe("accepted");
@@ -4761,7 +4807,7 @@ describe("Warranty Claim 命令（#356）", () => {
     expect(submitted.status).toBe("repairSubmitted");
     const closed = await requester.confirmWarrantyRepair(raised.id);
     expect(closed.status).toBe("closed");
-    expect(closed.closedAt).toEqual(NOW);
+    expect(closed.closedAt).toEqual(CHECK_IN_OPEN_AT);
   });
 
   it("Worker 拒绝 Claim：open → refused，回应时间落在 refused 上", async () => {
@@ -4787,7 +4833,7 @@ describe("Warranty Claim 命令（#356）", () => {
     const refused = await worker.refuseWarrantyClaim(raised.id);
 
     expect(refused.status).toBe("refused");
-    expect(refused.respondedAt).toEqual(NOW);
+    expect(refused.respondedAt).toEqual(CHECK_IN_OPEN_AT);
   });
 
   it("财务 Operator 对 refused 的 Claim 执行 Guarantee 退款（#331）：状态 guaranteed，操作者取自会话用户", async () => {
@@ -4881,7 +4927,7 @@ describe("Warranty Claim 命令（#356）", () => {
       status: "assigned",
       // 指派人是会话用户（财务 Operator），不是表单传进来的
       assignedBy: "operator-1",
-      assignedAt: NOW,
+      assignedAt: CHECK_IN_OPEN_AT,
     });
     // 指派只占用 Guarantee 累计额度、不记账（#332 决定 4A）
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
@@ -4926,7 +4972,7 @@ describe("Warranty Claim 命令（#356）", () => {
     expect(cancelled).toMatchObject({
       claimId: raised.id,
       status: "cancelled",
-      endedAt: NOW,
+      endedAt: CHECK_IN_OPEN_AT,
       // 取消人 = 会话里的财务 Operator（#884）
       cancelledBy: "operator-1",
     });
@@ -4990,7 +5036,7 @@ describe("Warranty Claim 命令（#356）", () => {
       claimId: raised.id,
       workerId: "worker-2",
       status: "submitted",
-      submittedAt: NOW,
+      submittedAt: CHECK_IN_OPEN_AT,
     });
     // 提交不记账：费用在 Requester 确认后才入账（#332 决定 3A）
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
@@ -4999,10 +5045,10 @@ describe("Warranty Claim 命令（#356）", () => {
     const closed = await requester.confirmWarrantyRepair(raised.id);
 
     expect(closed.status).toBe("closed");
-    expect(closed.closedAt).toEqual(NOW);
+    expect(closed.closedAt).toEqual(CHECK_IN_OPEN_AT);
     expect(await warrantyStore.getRepairByClaim(raised.id)).toMatchObject({
       status: "completed",
-      completedAt: NOW,
+      completedAt: CHECK_IN_OPEN_AT,
     });
     // 确认时同一事务两条账：平台出资付新 Worker、原 Worker 等额 Recovery
     const entries = await repo.listLedgerEntries();
@@ -5101,6 +5147,7 @@ describe("Dispute 裁决命令（#424）", () => {
       timeWindow,
     });
     const grabbed = await marketplace.grab("worker-1", job.id);
+    openCheckInClock(job);
     await marketplace.checkIn("worker-1", grabbed.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -5136,7 +5183,7 @@ describe("Dispute 裁决命令（#424）", () => {
       assignmentId,
       verdictKind: "payWorker",
       submittedBy: "operator-1",
-      submittedAt: NOW,
+      submittedAt: CHECK_IN_OPEN_AT,
     });
     expect(submitted.confirmedBy).toBeUndefined();
     expect(submitted.resolvedAt).toBeUndefined();
@@ -5148,6 +5195,14 @@ describe("Dispute 裁决命令（#424）", () => {
     const { repo, marketplace, disputes } = setup();
     // 第二单时间窗错开一天，避开 worker-1 的进行中重叠检查
     //（rejected 仍算进行中）
+    const financeTimeWindow = {
+      start: new Date("2026-12-10T08:00:00.000Z"),
+      end: new Date("2026-12-10T12:00:00.000Z"),
+    };
+    // 造数表在构造时就把两个 helper 都跑完：finance 行的窗口更晚，其
+    // 开放时刻把时钟推得更晚（openCheckInClock 只向前拨），两行 Rework
+    // 都落在 12-10T07:00。
+    const reworkOrderedAt = checkInOpensAt(financeTimeWindow);
     const operators = [
       [
         "general",
@@ -5157,10 +5212,7 @@ describe("Dispute 裁决命令（#424）", () => {
       [
         "finance",
         { ...USERS.operator, operatorPermission: "finance" as const },
-        await disputedAssignmentId(marketplace, {
-          start: new Date("2026-12-10T08:00:00.000Z"),
-          end: new Date("2026-12-10T12:00:00.000Z"),
-        }),
+        await disputedAssignmentId(marketplace, financeTimeWindow),
       ],
     ] as const;
     const ledgerBefore = (await repo.listLedgerEntries()).length;
@@ -5181,7 +5233,7 @@ describe("Dispute 裁决命令（#424）", () => {
       expect(ordered, `${label} Operator 下 Rework`).toMatchObject({
         assignmentId,
         reworkOrderedBy: "operator-1",
-        reworkOrderedAt: NOW,
+        reworkOrderedAt,
       });
       expect(ordered.verdictKind).toBeUndefined();
       expect(ordered.resolvedAt).toBeUndefined();
@@ -5213,7 +5265,7 @@ describe("Dispute 裁决命令（#424）", () => {
     expect(ordered).toMatchObject({
       assignmentId,
       reworkOrderedBy: "operator-1",
-      reworkOrderedAt: NOW,
+      reworkOrderedAt: CHECK_IN_OPEN_AT,
     });
     expect(ordered.verdictKind).toBeUndefined();
     expect((await repo.getAssignment(assignmentId))?.status).toBe("rejected");
@@ -5356,9 +5408,16 @@ describe("Dispute 裁决命令（#424）", () => {
     expect(record?.verdictKind).toBeUndefined();
   });
 
-  it("同一个 finance 先提交、再确认：submittedBy 与 confirmedBy 都是他，确认时才写账本（AC3）", async () => {
+  it("另一个 Operator 提交、财务确认：submittedBy 与 confirmedBy 各是各的，确认时才写账本（AC3，#1608）", async () => {
     const { repo, marketplace, disputes } = setup();
     const assignmentId = await disputedAssignmentId(marketplace);
+    const submitter = commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
       marketplace,
@@ -5368,16 +5427,17 @@ describe("Dispute 裁决命令（#424）", () => {
     );
     const ledgerBefore = (await repo.listLedgerEntries()).length;
 
-    const submitted = await financeOperator.submitDisputeVerdict(assignmentId, {
+    const submitted = await submitter.submitDisputeVerdict(assignmentId, {
       kind: "payWorker",
     });
     const confirmed = await financeOperator.confirmDisputeVerdict(assignmentId);
 
-    // 同一人两步都可以做，两步都留痕（#22 决定 2A）
-    expect(confirmed.submittedBy).toBe("operator-1");
+    // 两步都留痕，各是各的人（#1608：四眼原则取代 #22 决定 2A）
+    expect(submitted.submittedBy).toBe("operator-2");
+    expect(confirmed.submittedBy).toBe("operator-2");
     expect(confirmed.confirmedBy).toBe("operator-1");
-    expect(confirmed.confirmedAt).toEqual(NOW);
-    expect(confirmed.resolvedAt).toEqual(NOW);
+    expect(confirmed.confirmedAt).toEqual(CHECK_IN_OPEN_AT);
+    expect(confirmed.resolvedAt).toEqual(CHECK_IN_OPEN_AT);
     // 确认即写账本：全付 Worker 一条分录，金额 = Job 价格（基数）
     const entries = await repo.listLedgerEntries();
     expect(entries).toHaveLength(ledgerBefore + 1);
@@ -5387,6 +5447,41 @@ describe("Dispute 裁决命令（#424）", () => {
       amount: 10_000,
       jobId: submitted.jobId,
     });
+  });
+
+  it("同一个 finance 先提交、再确认自己提交的裁决：抛 DisputeSelfConfirmationError，账本与记录都不变，换另一位财务才确认得了（#1608 验收标准 1）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const submitted = await financeOperator.submitDisputeVerdict(assignmentId, {
+      kind: "payWorker",
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    await expect(
+      financeOperator.confirmDisputeVerdict(assignmentId),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+
+    // 被拒后什么都不写：账本不多分录，裁决仍待确认、确认人未设
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputes.get(assignmentId)).toEqual(submitted);
+    // 提交人之外的另一位财务照常确认
+    const confirmed = await commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    ).confirmDisputeVerdict(assignmentId);
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-2");
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore.length + 1);
   });
 
   it("kind 非法时提交抛 DisputeVerdictError 且不留任何写入：未知值与非对象输入都挡下", async () => {
@@ -5425,6 +5520,7 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
       address: ADDRESS,
     });
     const grabbed = await marketplace.grab("worker-1", job.id);
+    openCheckInClock(job);
     await marketplace.checkIn("worker-1", grabbed.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -5443,6 +5539,21 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
   function workerCommands(marketplace: Marketplace, disputes?: Disputes) {
     return commandsFor(
       USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+  }
+
+  /**
+   * 提交裁决的另一位 Operator（普通运营，不是 USERS.operator 本人）：
+   * 四眼原则下提交人与确认人不能是同一个人（#1512，#1608），这组用例
+   * 要的是「财务已确认结案」的数据，提交换成别人、确认仍由财务做。
+   */
+  function submitterCommands(marketplace: Marketplace, disputes?: Disputes) {
+    return commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "general" },
       marketplace,
       undefined,
       undefined,
@@ -5481,13 +5592,13 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         undefined,
         disputes,
       );
-      await financeOperator.submitDisputeVerdict(assignmentId, {
+      await submitterCommands(marketplace, disputes).submitDisputeVerdict(assignmentId, {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
       const confirmed =
         await financeOperator.confirmDisputeVerdict(assignmentId);
-      expect(confirmed.resolvedAt).toEqual(NOW);
+      expect(confirmed.resolvedAt).toEqual(CHECK_IN_OPEN_AT);
 
       expectSuburbOnly(
         kind,
@@ -5574,7 +5685,7 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
       undefined,
       disputes,
     );
-    await financeOperator.submitDisputeVerdict(assignmentId, {
+    await submitterCommands(marketplace, disputes).submitDisputeVerdict(assignmentId, {
       kind: "payWorker",
     });
     await financeOperator.confirmDisputeVerdict(assignmentId);
@@ -5664,7 +5775,7 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         postcode: "1062",
       });
 
-      await financeOperator.submitDisputeVerdict(assignmentId, {
+      await submitterCommands(marketplace, disputes).submitDisputeVerdict(assignmentId, {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
@@ -5707,7 +5818,7 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         postcode: "1062",
       });
 
-      await financeOperator.submitDisputeVerdict(assignmentId, {
+      await submitterCommands(marketplace, disputes).submitDisputeVerdict(assignmentId, {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
@@ -5830,6 +5941,7 @@ describe("聊天命令（#105）", () => {
       chat,
     );
     await requester.sendChatMessage(grabbed.id, "before acceptance");
+    openCheckInClock(job);
     await marketplace.checkIn("worker-1", grabbed.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -5895,6 +6007,8 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
   /** Worker 从 Grab 走到交证，返回 evidenceSubmitted 的 Assignment。 */
   async function submitEvidence(marketplace: Marketplace, jobId: string) {
     const assignment = await marketplace.grab("worker-1", jobId);
+    // 造数 helper 里的 Job 用默认 Time Window 发布：直接拨到它的开放时刻。
+    openCheckInClock({ timeWindow: validTimeWindow() });
     await marketplace.checkIn("worker-1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -6110,6 +6224,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     async function pendingVariation() {
       const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
       const assignment = await marketplace.grab("worker-1", job.id);
+      openCheckInClock(job);
       await marketplace.checkIn("worker-1", assignment.id, {
         beforePhotos: [withCapture("before-photo-bytes")],
       });
@@ -6318,6 +6433,63 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(payments.paymentIntents).toHaveLength(1);
   });
 
+  it("同一提交令牌以 Organization 名义发布两次：只落一张 Job、建一个 PaymentIntent，两次都返回同一张（#1433）", async () => {
+    const { repo, payments, b, org } = await orgWithMemberB();
+    const token = "01234567-89ab-cdef-0123-456789abcdef";
+
+    const first = await b.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      submissionToken: token,
+    });
+    // 连点（同一令牌重提，路由目前不传 onBehalfOf，选择器在 #1128，只能在
+    // 这一层测组织场景）：core 撞唯一索引后按归属返回已有那张，不再调网关。
+    const second = await b.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      submissionToken: token,
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(second.requesterId).toBe(org.id);
+    expect(await repo.listJobs()).toHaveLength(1);
+    expect(payments.paymentIntents).toHaveLength(1);
+  });
+
+  it("别人的提交令牌：以 Organization 名义发布 409、响应体不带对方的 Job id、不落库、网关没有新 PaymentIntent（#1433）", async () => {
+    const { repo, payments, a, b, org } = await orgWithMemberB();
+    const token = "01234567-89ab-cdef-0123-456789abcdef";
+
+    // A 先以 org 名义发布（publishedBy = A）；B 拿同一个令牌重提，两人的
+    // publishedBy 不同——归属不一致按拒绝处理。
+    const first = await a.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      submissionToken: token,
+    });
+    let caught: unknown;
+    try {
+      await b.publishJob({
+        ...publishInput(),
+        onBehalfOf: org.id,
+        submissionToken: token,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).not.toBeUndefined();
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(409);
+    // 响应体是 null：不带对方的 jobId 或令牌，不泄露那张单是否存在
+    expect((caught as { data?: unknown }).data).toBeNull();
+    expect(JSON.stringify(caught)).not.toContain(first.id);
+
+    // 不落库、不建新 PaymentIntent：存储侧唯一索引回滚了第二次的写入，
+    // core 按归属比对不过、在网关之前原样抛出，命令层映射 409。
+    expect(await repo.listJobs()).toHaveLength(1);
+    expect(payments.paymentIntents).toHaveLength(1);
+    expect(payments.paymentIntents[0]?.jobId).toBe(first.id);
+  });
+
   it("已授权的 Member 以 Organization 名义加价：新总额（新价 + 按新价重算的 Service Fee）超本人上限 400、恰好等于上限放行；上限用操作人的（B 400、发布人 A 同价放行）、每次实时读取、夹带的 paymentLimitCents 被覆盖；个人名义不受影响（#867 AC1、AC3）", async () => {
     const { marketplace, payments, a, b, userB, org } = await orgWithMemberB();
     // 管理员 A 发布（不受限），B 的上限偏小：general-repair 预置
@@ -6378,6 +6550,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     const { marketplace, payments, a, b, userB, org } = await orgWithMemberB();
     const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
     const assignment = await marketplace.grab("worker-1", job.id);
+    openCheckInClock(job);
     await marketplace.checkIn("worker-1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -6428,6 +6601,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await a.revokeOrganizationMemberPaymentLimit(org.id, userB.id);
     const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
     const assignment = await marketplace.grab("worker-1", job.id);
+    openCheckInClock(job);
     await marketplace.checkIn("worker-1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });

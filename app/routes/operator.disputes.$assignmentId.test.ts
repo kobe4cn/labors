@@ -49,7 +49,7 @@ const state = vi.hoisted(() => ({
 // vi.hoisted 对象上，组装出的 translateContent memo 在这里（与生产同构）。
 const mockTranslation = vi.hoisted(
   (): {
-    translator: Translator | null | undefined;
+    translator: Translator | undefined;
     cache: InMemoryTranslationCache | undefined;
     content: TranslateContent | undefined;
   } => ({ translator: undefined, cache: undefined, content: undefined }),
@@ -60,7 +60,7 @@ vi.mock("../translate/translator.server", async () => {
   return {
     getServerContentTranslator: () => {
       mockTranslation.content ??= createContentTranslator(
-        mockTranslation.translator ?? null,
+        mockTranslation.translator ?? new RecordingTranslator(),
         mockTranslation.cache ?? new InMemoryTranslationCache(),
       );
       return mockTranslation.content;
@@ -756,7 +756,7 @@ describe("/operator/disputes/:assignmentId 说明与聊天译文（#810）", () 
   });
 
   it("Translator 抛错：loader 照常返回，说明与聊天只带原文（translated 全部缺省）", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     mockTranslation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -779,14 +779,14 @@ describe("/operator/disputes/:assignmentId 说明与聊天译文（#810）", () 
       "Please bring the fan.",
     ]);
     expect(data.chat.map((m) => m.translated)).toEqual([undefined, undefined]);
-    // 失败的 warn 每次都打（createContentTranslator 只对「没配 Key」去重）：
-    // 说明 + 两条聊天共 3 次，文案完整固定、不带正文与 Key。
-    expect(warn.mock.calls).toEqual([
+    // 每次失败记一行 console.error（#1361；缺 Key 不再走这里，组装时就
+    // 抛错）：说明 + 两条聊天共 3 次，文案完整固定、不带正文与 Key。
+    expect(error.mock.calls).toEqual([
       ["内容翻译失败，显示原文（Error）"],
       ["内容翻译失败，显示原文（Error）"],
       ["内容翻译失败，显示原文（Error）"],
     ]);
-    warn.mockRestore();
+    error.mockRestore();
   });
 });
 
@@ -1525,11 +1525,14 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
 
   // —— 财务确认裁决（#1295）：只有 finance 能确认（ADR 0006），确认后写账本、
   // 结案；general 与脏权限 / 空权限得 403 且账本不变；已结案再提交或再确认
-  // 得 409 且账本不变。
+  // 得 409 且账本不变。四眼原则 2/2（#1609）：提交人本人（finance）确认
+  // 自己提交的裁决得 403 且账本不变；loader 下发 selfSubmitted。
+  /** 提交人的会话 Cookie；不传由 general operator-2 提交（#1609 传 finance）。 */
   async function seedPendingFinance(
     route: Awaited<ReturnType<typeof loadRoute>>["route"],
     intent: "payWorker" | "refundRequester" | "split" = "payWorker",
     workerPercent?: string,
+    submitter?: string,
   ): Promise<{ assignmentId: string; general: string }> {
     const assignmentId = await seedDisputedAssignment();
     const general = await generalCookie();
@@ -1542,10 +1545,15 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
             ? { omitPercent: true }
             : { workerPercent }),
         }),
-        { Cookie: general },
+        { Cookie: submitter ?? general },
       ),
     );
     return { assignmentId, general };
+  }
+
+  /** 另一位财务（operator-3）：种子里的 operator-1 是提交人时由它确认。 */
+  async function otherFinanceCookie(): Promise<string> {
+    return createOperator("operator-3", "+64210000006", "finance");
   }
 
   it("loader 下发 isFinance：finance 为 true，general 为 false", async () => {
@@ -1715,6 +1723,207 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(data.ruling.status).toBe("resolved");
     expect(data.ruling.confirmedBy).not.toBeNull();
     expect(data.ruling.confirmedAt).not.toBeNull();
+  });
+
+  // —— 四眼原则 2/2（#1609）：提交人本人（finance）绕过页面直接 POST
+  // intent=confirm 得 403，不写账、不结案。门禁在 core（#1608 抛
+  // DisputeSelfConfirmationError），这里锁路由层把它映射成 403 而不是 500。
+  it.each([PAGE_URL, DATA_URL])(
+    "提交人本人（finance）POST %s（intent=confirm）：抛出 403，账本不变，Dispute 仍待确认、confirmedBy 为空",
+    async (url) => {
+      const { route } = await loadRoute();
+      const submitter = await financeCookie();
+      const { assignmentId } = await seedPendingFinance(
+        route,
+        "payWorker",
+        undefined,
+        submitter,
+      );
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+      const recordBefore = await disputeRecord(assignmentId);
+      expect(recordBefore?.submittedBy).toBe("operator-1");
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            assignmentId,
+            verdictForm({ intent: "confirm", omitPercent: true }),
+            { Cookie: submitter },
+            {
+              url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
+            },
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      await expectLedgerUnchanged(ledgerBefore);
+      const record = await disputeRecord(assignmentId);
+      expect(record).toEqual(recordBefore);
+      expect(record?.verdictKind).toBe("payWorker");
+      expect(record?.confirmedBy).toBeUndefined();
+      expect(record?.confirmedAt).toBeUndefined();
+      expect(record?.resolvedAt).toBeUndefined();
+      expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+        "disputed",
+      );
+    },
+  );
+
+  it("loader 下发 selfSubmitted：提交人本人为 true，另一位 finance 和 general 为 false", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const submitter = await financeCookie();
+    const otherFinance = await otherFinanceCookie();
+    const general = await generalCookie();
+    await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "payWorker", omitPercent: true }),
+        { Cookie: submitter },
+      ),
+    );
+
+    const submitterData = await route.loader(
+      loaderArgs(assignmentId, { Cookie: submitter }),
+    );
+    const otherFinanceData = await route.loader(
+      loaderArgs(assignmentId, { Cookie: otherFinance }),
+    );
+    const generalData = await route.loader(
+      loaderArgs(assignmentId, { Cookie: general }),
+    );
+
+    expect(submitterData.selfSubmitted).toBe(true);
+    expect(otherFinanceData.selfSubmitted).toBe(false);
+    expect(generalData.selfSubmitted).toBe(false);
+  });
+
+  // selfSubmitted 带「待财务确认」条件：未裁决时没有提交人可比；已结案后
+  // 页面按已结案显示、本来就没有确认入口，不能再按提交人禁用。
+  it("loader 下发 selfSubmitted 只在待财务确认时为 true：未裁决时、被另一位 finance 确认结案后都是 false", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const submitter = await financeCookie();
+    const otherFinance = await otherFinanceCookie();
+
+    const beforeSubmit = await route.loader(
+      loaderArgs(assignmentId, { Cookie: submitter }),
+    );
+    expect(beforeSubmit.ruling.status).toBe("none");
+    expect(beforeSubmit.selfSubmitted).toBe(false);
+
+    await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "payWorker", omitPercent: true }),
+        { Cookie: submitter },
+      ),
+    );
+    const pending = await route.loader(
+      loaderArgs(assignmentId, { Cookie: submitter }),
+    );
+    expect(pending.ruling.status).toBe("pendingFinance");
+    expect(pending.selfSubmitted).toBe(true);
+
+    await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "confirm", omitPercent: true }),
+        { Cookie: otherFinance },
+      ),
+    );
+    const resolved = await route.loader(
+      loaderArgs(assignmentId, { Cookie: submitter }),
+    );
+    expect(resolved.ruling.status).toBe("resolved");
+    expect(resolved.selfSubmitted).toBe(false);
+  });
+
+  it("另一位 finance 确认提交人本人提交的裁决：302 回本页，记确认人与结案时间，账本分录与 disputeSettlementEntries 一致", async () => {
+    const { route } = await loadRoute();
+    const { assignmentId } = await seedPendingFinance(
+      route,
+      "split",
+      "30",
+      await financeCookie(),
+    );
+    const otherFinance = await otherFinanceCookie();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "confirm", omitPercent: true }),
+        { Cookie: otherFinance },
+      ),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/${assignmentId}`,
+    );
+    const record = await disputeRecord(assignmentId);
+    expect(record?.submittedBy).toBe("operator-1");
+    expect(record?.confirmedBy).toBe("operator-3");
+    expect(record?.confirmedAt).toBeInstanceOf(Date);
+    expect(record?.resolvedAt).toEqual(record?.confirmedAt);
+    // 账本新增分录与 disputeSettlementEntries 逐条一致（去掉仓库生成的 id）。
+    const assignment = (await state.repo!.getAssignment(assignmentId))!;
+    const job = (await state.repo!.getJob(assignment.jobId))!;
+    const expected = disputeSettlementEntries({
+      kind: "split",
+      workerBps: 3_000,
+      job,
+      assignment,
+      at: record!.confirmedAt!,
+    });
+    const actual = (await state.repo!.listLedgerEntries()).map(
+      ({ id: _id, ...rest }) => rest,
+    );
+    expect(actual).toEqual(expected);
+  });
+
+  // 门面的同人检查排在「已确认」判断之前（#1632 验收的后续）：裁决已被
+  // 另一位 finance 确认结案后，提交人本人再 POST confirm 得到的仍是 403
+  //（不是 409），同样不写账、不改记录。页面上已结案就没有确认入口，这条
+  // 路径只有绕过页面才走得到。
+  it("裁决被另一位 finance 确认结案后，提交人本人再 POST（intent=confirm）：仍是 403，账本与记录不变", async () => {
+    const { route } = await loadRoute();
+    const submitter = await financeCookie();
+    const { assignmentId } = await seedPendingFinance(
+      route,
+      "payWorker",
+      undefined,
+      submitter,
+    );
+    const otherFinance = await otherFinanceCookie();
+    const confirmed = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "confirm", omitPercent: true }),
+        { Cookie: otherFinance },
+      ),
+    );
+    expect((confirmed as Response).status).toBe(302);
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const recordBefore = await disputeRecord(assignmentId);
+    expect(recordBefore?.submittedBy).toBe("operator-1");
+    expect(recordBefore?.confirmedBy).toBe("operator-3");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent: "confirm", omitPercent: true }),
+          { Cookie: submitter },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toEqual(recordBefore);
   });
 
   it.each([

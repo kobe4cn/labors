@@ -62,6 +62,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.checkIn.title": "到场签到",
   "worker.assignment.checkIn.photoLabel": "开工前照片",
   "worker.assignment.checkIn.submit": "提交签到",
+  // 签到未开放时的提示（#1619，GLOSSARY「Check-in」）：{time} 由调用方
+  // 替换（t 不支持插值，写法同 workerOpenPhase.opensInMinutes 的 {minutes}）。
+  "worker.assignment.checkIn.opensAt": "可在 {time} 后签到",
   "worker.assignment.evidence.title": "提交完工凭证",
   "worker.assignment.evidence.photoLabel": "完工照片",
   "worker.assignment.evidence.noteLabel": "完工说明",
@@ -138,6 +141,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // requester.postJob.section.dropoffAddress。
   "worker.assignment.pickUp.title": "取货",
   "worker.assignment.pickUp.submit": "取货",
+  // 取货未开放时的提示（#1619）：{time} 由调用方替换，写法同 checkIn.opensAt。
+  "worker.assignment.pickUp.opensAt": "可在 {time} 后取货",
   "worker.assignment.pickUp.photoLabel": "取货照片",
   "worker.assignment.pickupPhoto.title": "取货照片",
   "worker.assignment.pickedUpAt": "取货时间",
@@ -286,6 +291,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.error.invalidBankAccount":
     "请按 BB-bbbb-AAAAAAA-SSS 的格式填写银行账号，例如 00-0000-0000000-000（只用数字）。",
   "worker.me.error.invalidAccountName": "请填写收款户名（1–50 个字符）。",
+  // #1606（#1511 拆 3/3）：位数对了、但银行代码或支行号不在登记范围内。
+  "worker.me.error.unknownBankBranch": "这个银行 / 支行号不存在，请核对。",
   // Tier 卡片（#489）：四档名称沿用 #481 的约定（新人、熟练、资深、认证）；
   // 数字由组件拼（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
   "worker.me.tier.section": "等级",

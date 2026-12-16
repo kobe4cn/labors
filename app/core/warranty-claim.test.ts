@@ -8,6 +8,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { checkInOpensAt } from "./check-in-rejected";
 import { withInstantPayment } from "./fakes/instant-payment";
 import { balances } from "./ledger";
 import type { Marketplace, PublishJobInput } from "./marketplace";
@@ -144,9 +145,20 @@ async function acceptOne(
     ...overrides,
   });
   const assignment = await marketplace.grab(workerId, job.id);
+  // #1615：签到最早在 Time Window 开始前 1 小时——把时钟拨到开放时刻
+  // 签到，签完恢复进 helper 时的时刻：质保到期、Claim 超时的断言都
+  // 锚定 acceptance 发生在 NOW（2026-12-08T08:00Z = NZ 12-08 21:00）
+  // 那个日历日，调用方已把时钟推进过的（如多条 Claim 错开 1 小时）
+  // 保持原时刻不变。
+  const clockBefore = activeClock.now();
+  const opensAt = checkInOpensAt(job.timeWindow);
+  if (clockBefore.getTime() < opensAt.getTime()) {
+    activeClock.set(opensAt);
+  }
   await marketplace.checkIn(workerId, assignment.id, {
     beforePhotos: [withCapture("before-photo-bytes")],
   });
+  activeClock.set(clockBefore);
   await marketplace.submitCompletionEvidence(workerId, assignment.id, {
     photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
     note: { text: "Fridge moved.", lang: "en" },
@@ -289,9 +301,12 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     const ctx = await setup();
     const job = await ctx.marketplace.publishJob(publishInput("r1"));
     const assignment = await ctx.marketplace.grab("w1", job.id);
+    // #1615：拨到开放时刻签到，签完拨回 NOW（见 acceptOne 内的说明）。
+    ctx.clock.set(checkInOpensAt(job.timeWindow));
     await ctx.marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
+    ctx.clock.set(NOW);
     await ctx.marketplace.submitCompletionEvidence("w1", assignment.id, {
       photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
@@ -379,6 +394,38 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
         lang: "en",
       }),
     ).rejects.toThrow(WarrantyClaimAlreadyOpenError);
+  });
+
+  it("Claim 是 reassigned（另派返修中）：再发起拒绝且不留写入；取消另派后可以再发起（#1685）", async () => {
+    const ctx = await assignedRepairCtx();
+    await expect(
+      ctx.claims.raise("r1", ctx.assignmentId, {
+        text: "Still leaking.",
+        lang: "en",
+      }),
+    ).rejects.toThrow(WarrantyClaimAlreadyOpenError);
+    // 失败路径不留写入：该 Assignment 仍只有另派的那一张
+    expect(await ctx.store.listByAssignment(ctx.assignmentId)).toHaveLength(1);
+
+    // 取消另派（Claim 退回 refused，不再挡发起）后同一请求成功
+    await ctx.claims.cancelRepair("operator-1", ctx.reassigned.id);
+    const afterCancel = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    expect(afterCancel.status).toBe("open");
+  });
+
+  it("另派返修确认完成（closed）后同一 Assignment 可以再发起（#1685）", async () => {
+    const ctx = await assignedRepairCtx();
+    await ctx.claims.submitAssignedRepair("w2", ctx.reassigned.id);
+    await ctx.claims.confirm("r1", ctx.reassigned.id);
+
+    const again = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    expect(again.status).toBe("open");
   });
 
   it("不是 Claim 双方的用户操作：拒绝（不暴露是否存在）", async () => {
@@ -998,6 +1045,25 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
+  it("同一 Assignment 已有别的挡住发起的 Claim：assignRepair 返回 WarrantyClaimStateError，状态、返修单与账本都不变（#1685）", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    // 第一张先到 refused（不挡发起），同一 Assignment 才能再开一张 open
+    const blocking = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
+    expect((await ctx.store.get(blocking.id))?.status).toBe("open");
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
   it("返修费非法：超上限 1 分、0、负数、三位小数、非数字一律 GuaranteeAmountError，且状态与返修单不变", async () => {
     const ctx = await refusedClaim();
     await seedAssignee(ctx);
@@ -1038,14 +1104,13 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
   it("额度互相占用：先指派返修 60.00，再对同一 Job 另一张 Claim 赔 50.00 被拒（占用计入），40.00 成功", async () => {
     const ctx = await refusedClaim();
     await seedAssignee(ctx);
-    await ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", "60.00");
-
-    // reassigned 不算未结：同一 Assignment 可以再开第二张
+    // second 在 first 另派之前先开好并拒绝（reassigned 挡住再发起，#1685）
     const second = await ctx.claims.raise("r1", ctx.assignmentId, {
       text: "Still leaking.",
       lang: "en",
     });
     await ctx.claims.refuse("w1", second.id);
+    await ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", "60.00");
 
     // 进行中返修单占用 60.00，剩 40.00：赔 50.00 被拒且不留任何写入
     const ledgerAfterAssign = await ctx.repo.listLedgerEntries();

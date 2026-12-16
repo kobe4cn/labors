@@ -20,6 +20,9 @@ export default {
   "operator.payoutBatch.column.particulars": "Particulars",
   "operator.payoutBatch.column.code": "Code",
   "operator.payoutBatch.column.reference": "Reference",
+  // 历史账号的标记（#1605）：账号的银行 / 支行号不在登记范围内，打款前人工核对。
+  "operator.payoutBatch.line.branchUnregistered":
+    "Bank / branch number not in the register — verify before paying",
   "operator.payoutBatch.empty.title": "This batch has no line details.",
   "operator.payoutBatch.empty.description":
     "Batches created before line details were recorded have no payment file to download.",
@@ -33,8 +36,23 @@ export default {
   "operator.payoutBatch.record.paid": "Transferred",
   "operator.payoutBatch.record.failed": "Transfer failed",
   "operator.payoutBatch.record.saving": "Saving",
+  // 全批登记（#1442，ADR 0015）：只登记仍是「待转账」的行，已登记过的行跳过；
+  // 提示里的 {recorded} / {skipped} 占位符由页面替换。
+  "operator.payoutBatch.batch.title": "Record the whole batch",
+  "operator.payoutBatch.batch.description":
+    "Only lines still pending transfer are recorded. Lines that already have a transfer result are left as they are and skipped.",
+  "operator.payoutBatch.record.batchReferenceInput":
+    "Bank reference (optional, written to every line)",
+  "operator.payoutBatch.record.batchReason":
+    "Failure reason (one reason for every line)",
+  "operator.payoutBatch.record.batchPaid": "Mark all as transferred",
+  "operator.payoutBatch.record.batchFailed": "Mark all as transfer failed",
+  "operator.payoutBatch.record.batchResult":
+    "Lines recorded: {recorded}, lines skipped: {skipped}",
   "operator.payoutBatch.error.reasonRequired":
     "Enter a failure reason before marking this line as transfer failed.",
+  "operator.payoutBatch.error.batchReasonRequired":
+    "Enter a failure reason before marking the whole batch as transfer failed.",
   "operator.payoutBatch.error.invalidInput":
     "Some of the information you entered is not valid. Check the bank reference and failure reason, then try again.",
   "operator.payoutBatch.error.alreadyRecorded":

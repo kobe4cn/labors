@@ -43,9 +43,12 @@ import { parseExpiryDate } from "../operator/credential-review-form";
 import { supportedLang } from "../operator/warranty-claims";
 import { isValidPhotoRef } from "../photos/photo-ref";
 import {
+  bankEchoValue,
   parseBankAccountName,
   parseNzBankAccount,
+  MAX_BANK_INPUT_ECHO_LENGTH,
 } from "../worker/bank-account";
+import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import { parseFreeText, parseStrictText } from "../form-text";
 import {
   DisputeVerdictError,
@@ -218,6 +221,11 @@ describe("isValidOrganizationName × 恶意输入用例集", () => {
     expect(isValidOrganizationName(value)).toBe(false);
   });
 
+  // 防正则写错误伤：字母 u 与成对代理字符（🥝）的正常名称照常放行。
+  it("含字母 u 和成对代理字符（🥝）的正常名称放行", () => {
+    expect(isValidOrganizationName("Juicy \u{1F95D} fruit Ltd")).toBe(true);
+  });
+
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isValidOrganizationName(value)).toBe(false);
   });
@@ -239,6 +247,14 @@ describe("parseDisplayName × 恶意输入用例集", () => {
   // 段分隔符、位置非法的零宽连接符一律拒绝（夹在中间也不放行）。
   it.each(invisibleFormatting)("$label：一律 error: invalidCharacters", ({ value }) => {
     expect(parseDisplayName(value)).toEqual({ error: "invalidCharacters" });
+  });
+
+  // 防正则写错误伤（tag 片段用代理对拼，写错会误伤正常文字）：含字母
+  // u 与成对代理字符（🥝）的正常姓名照常放行。
+  it("含字母 u 和成对代理字符（🥝）的正常姓名放行", () => {
+    expect(parseDisplayName("Juicy \u{1F95D} fruit")).toEqual({
+      value: "Juicy \u{1F95D} fruit",
+    });
   });
 
   it.each(nonStrings)("$label：一律 error: invalid，不抛错", ({ value }) => {
@@ -314,6 +330,41 @@ describe("parseNzBankAccount × 恶意输入用例集", () => {
   });
 });
 
+describe("isRegisteredNzBankBranch × 恶意输入用例集", () => {
+  // 银行 / 支行号范围校验（#1604）只认 parseNzBankAccount 之后的规范形
+  // BB-bbbb-AAAAAAA-SSS：正则整串匹配，其余一律 false、不抛错（先过
+  // typeof 关卡再跑正则：数组、String 包装对象会被强转成字符串放行）。
+  it.each(controlChars)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  it.each(slashBackslash)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  it.each(protocolAndAt)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  it.each(emptyAndLong)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  // 全角数字是数字近形字符：正则只认 ASCII 数字，必须挡下。
+  it.each(fullWidthDigits)("$label：一律 false", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value)).toBe(false);
+  });
+
+  // 签名只收 string：这里强转是为了验运行时的 typeof 关卡。
+  it.each(nonStrings)("$label：一律 false，不抛错", ({ value }) => {
+    expect(isRegisteredNzBankBranch(value as never)).toBe(false);
+  });
+});
+
 describe("parseBankAccountName × 恶意输入用例集", () => {
   // 收款户名（#1305）：字符规则与账号姓名同一套（parseDisplayName），
   // 户名必填——trim 后为空串是校验失败。
@@ -331,6 +382,15 @@ describe("parseBankAccountName × 恶意输入用例集", () => {
   // #310：不可见格式字符与零宽连接符一律拒绝，夹在中间也不放行。
   it.each(invisibleFormatting)("$label：一律校验失败", ({ value }) => {
     expect(parseBankAccountName(value)).toEqual({ ok: false });
+  });
+
+  // 防正则写错误伤（tag 片段用代理对拼，写错会误伤正常文字）：含字母
+  // u 与成对代理字符（🥝）的正常户名照常放行。
+  it("含字母 u 和成对代理字符（🥝）的正常户名放行", () => {
+    expect(parseBankAccountName("Juicy \u{1F95D} fruit")).toEqual({
+      ok: true,
+      value: "Juicy \u{1F95D} fruit",
+    });
   });
 
   // 户名是纯文本展示（财务照着转账），不当链接、路径或跳转地址用：
@@ -360,6 +420,49 @@ describe("parseBankAccountName × 恶意输入用例集", () => {
   });
 });
 
+describe("bankEchoValue × 恶意输入用例集", () => {
+  // 回填进「我的」页输入框的值（#1613）：不是校验，安全的结果是「一定是
+  // 字符串、不超过回填上限」——它随 actionData 序列化进 HTML。字符串
+  // 原样回到输入框（下次提交再过一遍 parse*，所以不在这里 trim 或改写）。
+  const expectBounded = (value: unknown): string => {
+    const echoed = bankEchoValue(value);
+    expect(typeof echoed).toBe("string");
+    expect(echoed!.length).toBeLessThanOrEqual(MAX_BANK_INPUT_ECHO_LENGTH);
+    return echoed as string;
+  };
+
+  it.each(controlChars)("$label：原样回填，不抛错", ({ value }) => {
+    expect(expectBounded(value)).toBe(value);
+  });
+
+  it.each(slashBackslash)("$label：原样回填，不抛错", ({ value }) => {
+    expect(expectBounded(value)).toBe(value);
+  });
+
+  it.each(protocolAndAt)("$label：原样回填，不抛错", ({ value }) => {
+    expect(expectBounded(value)).toBe(value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：原样回填，不抛错", ({ value }) => {
+    expect(expectBounded(value)).toBe(value);
+  });
+
+  it.each(emptyAndLong)("$label：回填值是字符串、不超过回填上限", ({ value }) => {
+    const echoed = expectBounded(value);
+    if (value.length > MAX_BANK_INPUT_ECHO_LENGTH) {
+      // 超长串截断：只回到上限，且是原串的前缀。
+      expect(echoed).toHaveLength(MAX_BANK_INPUT_ECHO_LENGTH);
+      expect(value.startsWith(echoed)).toBe(true);
+    } else {
+      expect(echoed).toBe(value);
+    }
+  });
+
+  it.each(nonStrings)("$label：回填空串，不抛 TypeError", ({ value }) => {
+    expect(expectBounded(value)).toBe("");
+  });
+});
+
 describe("parseStrictText × 恶意输入用例集", () => {
   // #310 第 1 项 A：不可见格式字符（软连字符、不可见算符、谚文填充、
   // 行 / 段分隔符）一律报 invalidCharacters，不加进判空剥离集（决定 1a：
@@ -367,6 +470,34 @@ describe("parseStrictText × 恶意输入用例集", () => {
   // 挨可见字符才放行，开头 / 结尾 / 挨着空白一律拒绝。
   it.each(invisibleFormatting)("$label：一律 error: invalidCharacters", ({ value }) => {
     expect(parseStrictText(value, 80)).toEqual({ error: "invalidCharacters" });
+  });
+
+  // emoji 变体选择符 U+FE0F 不在拒绝集里（#1676 特意不用 U+FE00–U+FE0F
+  // 区间，避免误伤 U+FE0F）：带它的 emoji 照常放行、原样返回。
+  it("带 U+FE0F 的 emoji（I + 变体选择符 + NZ）放行且原样保留", () => {
+    expect(parseStrictText("I \u2764\uFE0F NZ", 80)).toEqual({
+      text: "I \u2764\uFE0F NZ",
+    });
+  });
+
+  // 防正则写错误伤：tag 字符用代理对片段拼——正则写错（如把不带 u 标志
+  // 的 \u{...} 当成能命中 tag 字符的写法，实际命中字母 u）时，含字母 u
+  // 与成对代理字符的正常文字会被误拒。
+  it("含字母 u 和成对代理字符（🥝）的正常文字放行且原样保留", () => {
+    expect(parseStrictText("Juicy \u{1F95D} fruit", 80)).toEqual({
+      text: "Juicy \u{1F95D} fruit",
+    });
+  });
+
+  // tag 片段只拦 U+E0001 与 U+E0020–U+E007F：同一前导代理下的区间外
+  // 邻居（U+E0000、U+E0080）和表意文字变体选择符（U+E0100）照常放行，
+  // 防有人把整个 \udb40 塞进字符类或把区间写宽。
+  it.each([
+    ["U+E0000", "a\u{E0000}b"],
+    ["U+E0080", "a\u{E0080}b"],
+    ["表意文字变体选择符 U+E0100", "葛\u{E0100}"],
+  ])("%s 不在 tag 区间里：放行且原样保留", (_label, value) => {
+    expect(parseStrictText(value, 80)).toEqual({ text: value });
   });
 });
 
@@ -853,6 +984,11 @@ describe("parseBankReference × 恶意输入用例集", () => {
       expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
     },
   );
+
+  // 防正则写错误伤：字母 u 与成对的代理字符（emoji）照常放行。
+  it("含字母 u 和成对代理字符（🥝）的流水号放行且原样保留", () => {
+    expect(parseBankReference("TRF-u-\u{1F95D}-1")).toBe("TRF-u-\u{1F95D}-1");
+  });
 
   // U+FEFF、U+2028 / U+2029 会被 JS trim 当空白剥掉：放在首尾时 trim 之后
   // 的值看着干净，必须在 trim 之前的原串上拦，不能落库一个肉眼分不出的

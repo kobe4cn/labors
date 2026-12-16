@@ -9,7 +9,7 @@
 //      同样启动即退出（#1352），生产银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEYS
 //      没配、格式不对、等于开发回退密钥的服务也一样（#1380，日志只点名
 //      变量和原因、不带密钥）；服务都配假 AWS_SMS_* 凭据（#796 生产要求
-//      配齐）和一把合法的测试用银行密钥，CI 不需要真实 AWS 凭据，也不会
+//      配齐 3 个必填项）和一把合法的测试用银行密钥，CI 不需要真实 AWS 凭据，也不会
 //      真发短信；
 //   3. 用 Host: app.example、X-Forwarded-Proto: https、Origin 头模拟代理
 //      转发来的浏览器请求（服务端不信任 X-Forwarded-*，这里只为还原场景）。
@@ -277,7 +277,7 @@ class ProdServer {
 
   // 显式构造子进程 env：「不设」用空串占位（变量为 undefined 时那些模块
   // 才会去读宿主机 .env），受控变量逐一赋值，其余按当前环境原样传。
-  // AWS_SMS_* 给假值（#796）：生产要求 4 个全配，假凭据让启动校验通过、
+  // AWS_SMS_* 给假值（#796）：生产要求 3 个必填项，假凭据让启动校验通过、
   // CI 不需要真实 AWS 凭据，也不会真发出短信；缺配置的服务用
   // envOverrides 把个别变量显式改回空串。
   private static spawnServer(
@@ -705,6 +705,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator/payouts/x/csv",
       // Recovery 处理页（#1026）：财务门禁，地址泄露检查一并挡非财务。
       "/operator/recoveries",
+      // 财务对账页（#1446）：只读，财务门禁，地址泄露检查一并挡非财务。
+      "/operator/reconciliation",
       "/operator/credential-types",
       "/operator/credentials",
       "/operator/tiers",
@@ -1462,8 +1464,8 @@ async function main(): Promise<void> {
     `期望非 0 退出码，实际 ${missingSms.exitCode}`,
   );
   check(
-    // 两种错误文案末尾都会列出全部 4 个变量名，只匹配变量名抓不住缺项
-    // 判断错；要匹配「缺：<变量名>。」这一段。
+    // 只有一种错误文案、末尾只列缺的那个变量（再固定点名 AWS_SMS_ORIGINATION_IDENTITY
+    // 为可选）；要匹配「缺：<变量名>。」这一段才抓得住缺项判断错。
     "该服务的日志里出现「缺：AWS_SMS_SECRET_ACCESS_KEY。」（只列缺的变量名）",
     missingSms.hasLogged("缺：AWS_SMS_SECRET_ACCESS_KEY。"),
     missingSms.log(),

@@ -2,8 +2,10 @@
 // 对上，返回四组数据，每组都有账本值（ledger）、对照值（expected）和差异
 // （diff = ledger − expected），全部是整数分。正常数据下四组差异都是 0；
 // 不为 0 说明账和批次行、或者 Recovery 各分项之间对不上，页面上标出来
-// （#1446）。这里只有纯函数：账本、批次行、批次由调用方查好传入，不碰
-// Repository。
+// （#1446）。这里只有纯函数：账本、批次行、批次、缺银行账户的 Worker 名单
+// 由调用方查好传入，不碰 Repository。
+// 四组之外另附一份清单「缺银行账户的待付」（#1448）：没有对照值、不参与
+// 对账，只是让财务看得到进不了批次的这部分应付。
 // 口径按账户方向判断，不靠 memo（账户语义见 ledger.ts 头注释）：
 // - PAYOUT_PENDING：`PAYOUT_PENDING:<w>` 余额对这位 Worker 全部 pending 行的
 //   金额之和。建批记 `PAYABLE:<w>` → `PAYOUT_PENDING:<w>`（payout-batch.ts），
@@ -43,7 +45,7 @@ export interface ReconWorkerRow extends ReconRow {
   workerId: string;
 }
 
-/** 四组对账结果；页面只读它，不再自己查库算（#1446）。 */
+/** 四组对账结果，外加一份缺银行账户的待付清单；页面只读它，不再自己查库算（#1446）。 */
 export interface Reconciliation {
   payoutPending: {
     total: ReconRow;
@@ -76,6 +78,19 @@ export interface Reconciliation {
      * workerId 的码点顺序排（和 byWorker 同一种）；没有时是空数组。
      */
     overRecovered: { workerId: string; amount: Cents }[];
+  };
+  /**
+   * 缺银行账户的待付（#1448，ADR 0015）：没有银行账户、`PAYABLE:<w>` 余额
+   * > 0 的 Worker 各一行，钱留在 PAYABLE、进不了打款批次，打款页的统计
+   * 卡也不计（#1309），财务只在这里看得到。这一组只是清单：没有对照值，
+   * 不参与标红。名单由调用方查好传入（谁缺账户），金额取这份账本快照
+   * 里的 PAYABLE 余额——和其他四组同一份快照。
+   */
+  missingBankAccount: {
+    /** 按 workerId 的码点顺序排（同 byWorker）；名单为空或都没有应付时是空数组。 */
+    byWorker: { workerId: string; amount: Cents }[];
+    /** 各行金额之和。 */
+    total: Cents;
   };
 }
 
@@ -239,16 +254,51 @@ function reconcileGuaranteeAndRecovery(
   };
 }
 
-/** 对账（纯函数）：空账本、无批次行、无批次时四组都是 0。 */
+/**
+ * 缺银行账户的待付：遍历账本快照里的 PAYABLE 账户而不是名单——名单里
+ * 重复的 id、余额 ≤ 0 的 Worker 都不会多出一行。余额 ≤ 0 不列：余额为 0
+ * 是已经入批或刚付清，为负是多扣了（`PAYABLE:<w>` → `RECOVERY:<w>`），
+ * 两种都不是待付。名单和快照来自两次查询（#1448 取舍），两次读之间
+ * 刚好有入批的 Worker 余额已经是 0，这里过滤掉，不列出 0 的行。
+ */
+function reconcileMissingBankAccount(
+  snapshot: Map<string, Cents>,
+  missingBankAccount: readonly string[],
+): Reconciliation["missingBankAccount"] {
+  const missing = new Set(missingBankAccount);
+  const byWorker: Reconciliation["missingBankAccount"]["byWorker"] = [];
+  let total: Cents = 0;
+  for (const [account, balance] of snapshot) {
+    if (!account.startsWith(PAYABLE_PREFIX) || balance <= 0) {
+      continue;
+    }
+    const workerId = account.slice(PAYABLE_PREFIX.length);
+    if (!missing.has(workerId)) {
+      continue;
+    }
+    byWorker.push({ workerId, amount: balance });
+    total += balance;
+  }
+  byWorker.sort((a, b) => byCodePoint(a.workerId, b.workerId));
+  return { byWorker, total };
+}
+
+/**
+ * 对账（纯函数）：空账本、无批次行、无批次时四组都是 0。
+ * `missingBankAccount` 是缺银行账户的 Worker id（调用方查好，通常取
+ * previewPayout().missingBankAccount）；不传时这一组是空组。
+ */
 export function reconcile(
   entries: readonly LedgerEntry[],
   lines: readonly PayoutBatchLine[],
   legacyPayouts: readonly Payout[],
+  missingBankAccount: readonly string[] = [],
 ): Reconciliation {
   const snapshot = balances(entries);
   return {
     payoutPending: reconcilePayoutPending(snapshot, lines),
     paidOut: reconcilePaidOut(snapshot, lines, legacyPayouts),
     ...reconcileGuaranteeAndRecovery(snapshot, entries),
+    missingBankAccount: reconcileMissingBankAccount(snapshot, missingBankAccount),
   };
 }

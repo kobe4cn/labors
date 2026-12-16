@@ -21,6 +21,7 @@ import {
   BIDI_CONTROL,
   BIDI_MARKS,
   INVISIBLE_FORMATTING,
+  INVISIBLE_TAG_CHARS,
   ZERO_WIDTH,
   ZERO_WIDTH_JOINERS,
 } from "./invisible-chars";
@@ -138,10 +139,16 @@ const BIDI_CONTROL_RE = new RegExp(`[${BIDI_CONTROL}${BIDI_MARKS}]`);
  */
 const ZERO_WIDTH_RE = new RegExp(`[${ZERO_WIDTH}${ZERO_WIDTH_JOINERS}]`);
 /**
- * 不可见格式字符（#310，#308 评审事项）：软连字符、不可见算符、谚文
- * 填充、行 / 段分隔符，与发布表单同一份共享常量对齐。
+ * 不可见格式字符（#310，#308 评审事项；#1676 补 U+034F 等四类 BMP
+ * 字符与 tag 字符）：软连字符、不可见算符、谚文填充、行 / 段分隔
+ * 符、组合字形连接符、蒙古文元音分隔符、高棉文不发音元音、半角谚
+ * 文填充，加 tag 字符（INVISIBLE_TAG_CHARS 是代理对片段，用 | 拼在
+ * 字符类外面），与发布表单同一份共享常量对齐；命中时仍返回既有的
+ * invisible formatting 文案，不加新文案。
  */
-const INVISIBLE_FORMATTING_RE = new RegExp(`[${INVISIBLE_FORMATTING}]`);
+const INVISIBLE_FORMATTING_RE = new RegExp(
+  `[${INVISIBLE_FORMATTING}]|${INVISIBLE_TAG_CHARS}`,
+);
 
 /**
  * Organization 名称的拒绝规则：命中第一条就返回错误信息，全部通过

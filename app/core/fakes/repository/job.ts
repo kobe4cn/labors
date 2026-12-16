@@ -2,8 +2,10 @@
 
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { Cents } from "../../money";
+import { isPlausibleId } from "../../ids";
 import {
   CategoryNotFoundError,
+  JobSubmissionDuplicateError,
   PaymentIntentConflictError,
 } from "../../ports";
 import type {
@@ -97,6 +99,8 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   protected readonly jobs = new Map<string, Job>();
   /** 付款记录（#517）：每个 Job 一行，键是 jobId。读写都复制一份。 */
   protected readonly jobPayments = new Map<string, JobPayment>();
+  /** 提交令牌 → jobId（#1432）：对应 PG 的 jobs_submission_token_unique。 */
+  private readonly submissionTokens = new Map<string, string>();
 
   async saveJob(job: NewJob): Promise<Job> {
     // 与 PG 的外键 jobs_category_id_categories_id_fk 对齐：categoryId
@@ -114,12 +118,25 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
 
   async saveJobAwaitingPayment(
     job: NewJob,
-    payment: { price: Cents; fee: Cents; customer?: SavedPaymentMethod },
+    payment: {
+      price: Cents;
+      fee: Cents;
+      customer?: SavedPaymentMethod;
+      submissionToken?: string;
+    },
   ): Promise<Job> {
     // 同 saveJob 的检查；整个方法体同步执行（校验与两笔写入之间没有
     // await），与 PG 一个事务对齐：任一步失败两者都不留。
     if (job.category !== undefined && !this.categories.has(job.category.categoryId)) {
       throw new CategoryNotFoundError(job.category.categoryId);
+    }
+    // 提交令牌（#1432）在写入前检查、写入成功后才登记：重复令牌抛错
+    // 时什么都不留（对齐 PG 撞唯一索引整个事务回滚）。
+    if (
+      payment.submissionToken !== undefined &&
+      this.submissionTokens.has(payment.submissionToken)
+    ) {
+      throw new JobSubmissionDuplicateError(payment.submissionToken);
     }
     const saved: Job = {
       ...withStoredHiddenAt(job, undefined),
@@ -138,7 +155,19 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
         : { customer: { ...payment.customer } }),
       createdAt: new Date(),
     }));
+    if (payment.submissionToken !== undefined) {
+      this.submissionTokens.set(payment.submissionToken, saved.id);
+    }
     return copyJob(saved);
+  }
+
+  async findJobBySubmissionToken(token: string): Promise<Job | undefined> {
+    // 与 PG 同口径（#325）：非法形状的令牌按「不存在」返回。
+    if (!isPlausibleId(token)) return undefined;
+    const jobId = this.submissionTokens.get(token);
+    if (jobId === undefined) return undefined;
+    const job = this.jobs.get(jobId);
+    return job === undefined ? undefined : copyJob(job);
   }
 
   async setJobPaymentIntent(jobId: string, paymentIntentId: string): Promise<void> {

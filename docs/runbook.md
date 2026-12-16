@@ -26,6 +26,34 @@ WHERE operator_permission IS NOT NULL
 只返回 exit 1、**不打印原因**（23514 整批回滚，表结构不变），别到日志里
 找解释——先跑上面的预检。
 
+## 迁移 0064 前的预检（warranty_claims_one_open_per_assignment 重建）
+
+迁移文件 `drizzle/0064_warranty_claims_raise_blocking.sql` 把同一
+Assignment「至多一张挡住发起的 Claim」的部分唯一索引按新状态集合重建：
+在旧的 open / accepted / repairSubmitted 之上加上 reassigned（#1685）。
+只重建索引、不改数据；线上若有同一 Assignment 多张处于这些状态的
+Claim（旧规则下 reassigned 期间可以再发起，历史数据可能已经这样），
+`CREATE UNIQUE INDEX` 会失败。
+
+执行迁移前先在目标库跑这条预检 SQL：
+
+```sql
+SELECT assignment_id, array_agg(id||':'||status)
+FROM warranty_claims
+WHERE status IN ('open','accepted','repairSubmitted','reassigned')
+GROUP BY assignment_id HAVING count(*)>1;
+```
+
+- 查出 0 行：直接 `npm run db:migrate`。
+- 查出行：先让另派单确认完成（Claim 变 closed）或取消另派（Claim 退回
+  refused），新开的那张确认完成或取消（closed / refused 都不挡）；哪张
+  该让路以业务判断为准、由人处理，确认预检返回 0 行后再迁移。不要绕过
+  预检硬跑。
+
+迁移文件开头的 DO 守卫会在有冲突数据时抛出带说明的错误（撞索引时
+`drizzle-kit migrate` 本身只返回 exit 1、**不打印原因**，别到日志里找
+解释——先跑上面的预检）。
+
 ## 定位保存期限清理（#212）
 
 Acceptance 满或 Dispute 结案满 90 天的 Assignment，把两组定位
@@ -69,12 +97,19 @@ npm run scheduler
   `npm run build` 在打 Web 产物的同时也用 `vite.scheduler.config.ts`
   打出了这个入口，不需要单独构建。
 - **环境变量**：由编排平台注入（镜像里没有 `.env`），和 Web 容器相同。
-  调度进程实际要读的是 `DATABASE_URL`（必需）和照片存储——4 个 `S3_*`
-  全配走 S3 兼容存储，全不配时走 `PHOTO_DIR`，只配一部分会启动失败。
-  短信同 Web：生产环境必须配齐 4 个 `AWS_SMS_*`（#796，见 `.env.example`），
-  缺任何一项时 Web 服务启动即以非 0 退出码退出、日志只列缺的变量名，
-  调度进程启动组装 marketplace 时同样以退出码 1 退出。`SESSION_SECRET`、`APP_ORIGIN`
-  调度进程不读，带上没关系。另加可选的
+  调度进程走和 Web 同一套外部服务启动判定（规则在
+  `app/config/external-services.ts`，挂点 `app/scheduler-cli.ts`；ADR 0016）：
+  `DATABASE_URL` 必需；照片存储 4 个 `S3_*` 必填（没有本地磁盘分支）；
+  短信 `AWS_SMS_REGION`、`AWS_SMS_ACCESS_KEY_ID`、
+  `AWS_SMS_SECRET_ACCESS_KEY` 必填（`AWS_SMS_ORIGINATION_IDENTITY` 可选）；
+  翻译 `GOOGLE_TRANSLATE_API_KEY`、地址补全 `ADDRESSFINDER_KEY` /
+  `ADDRESSFINDER_SECRET`、Stripe 三项 `STRIPE_SECRET_KEY` /
+  `STRIPE_PUBLISHABLE_KEY` / `STRIPE_WEBHOOK_SECRET` 同样必填（只有
+  Vitest 经 `PAYMENT_GATEWAY=fake` 跳过 Stripe 必填检查；生产设了这个
+  开关直接拒绝启动）。开发和生产缺任何必填项都以退出码 1 退出、日志
+  只列缺的变量名，此时还没连库、没起定时器。`SESSION_SECRET`、`APP_ORIGIN`
+  调度进程不读，带上没关系；生产还要配 `BANK_ACCOUNT_ENCRYPTION_KEYS`
+  （和 Web 共用同一个判定，#1380，见 `.env.example`）。另加可选的
   `ADVANCE_INTERVAL_MS`（毫秒，默认 60000，只接受正整数、不超过
   2147483647，含义见 `.env.example` 的说明）：空串或非法值时启动失败、
   退出码 1，报错是「ADVANCE_INTERVAL_MS 非法：……」，不回显原值
@@ -93,16 +128,18 @@ npm run scheduler
     job_opened…`；LISTEN 断开、重连也各有一行日志（`app/db/pg-listener.ts`）。
     正常的轮次不打日志。
   - 单轮出错时一行 `[advance] 定时推进失败：<脱敏后的错误>`，进程不
-    退出，下一轮照常跑。#796 起生产短信用 AWS（`AWS_SMS_*` 配齐），带
+    退出，下一轮照常跑。#796 起生产短信用 AWS（3 个必填的 `AWS_SMS_*`
+    配齐，见「环境变量」），带
     短信的到期规则在短信发送失败（如凭据失效）时会报这一行，进程同样
     不退出。
   - 退款派发规则的告警单独成行、不以 `[advance]` 开头，行首是
     `refund dispatch failed`、`refund succeeded but record failed`、
     `refund capped` 或 `refund shortfall record failed`。单条分录失败
     各自兜住，不打上面那一行；含义和处理方式见「退款派发告警（#863）」。
-  - 启动时配置有错（缺 `DATABASE_URL`、`S3_*` 不全、`AWS_SMS_*` 不全、
-    间隔非法）只打错误信息（短信配置只列缺的变量名，不带值），退出码 1；
-    LISTEN 首次连接失败同样以非 0 退出（`#1167`）。
+  - 启动时配置有错（缺 `DATABASE_URL`、必填的 `S3_*` / `AWS_SMS_*` /
+    翻译 / 地址补全 / Stripe 变量缺一、`PAYMENT_GATEWAY` 在生产被设值、
+    间隔非法）只打错误信息（缺必填项时只列缺的变量名，不带值），
+    退出码 1；LISTEN 首次连接失败同样以非 0 退出（`#1167`）。
 - **停止**：收到 SIGTERM 先停 LISTEN 连接，再等本轮（含 trigger 的补跑）
   结束后关连接池退出（`app/scheduler-cli.ts` 的 `createShutdown`，#789）。
   编排平台的停止宽限期要比一轮的耗时长。
@@ -526,29 +563,336 @@ vite dev、调度进程）都查。`.env.example` 有注释模板。
   `app/address/address-lookup.server.ts`。补全请求本身失败（上游超时、非 2xx）
   不走这里：适配器不抛错，发布页退回手动输入（ADR 0011）。
 
-## 内容翻译配置（#805、#1359）
+## 内容翻译配置（#805、#1359、#1361）
 
 用户内容（Job 标题、描述、聊天消息等）展示时按阅读者的界面语言取译文，
-上游是 Google Cloud Translation API。`GOOGLE_TRANSLATE_API_KEY` 可选：不配
-（含只有空白）时只显示原文，开发和生产都不报错。配了 Key 以后每次渲染
-都可能请求上游；上游失败（超时、非 2xx）时打一条 `内容翻译失败，显示原文`
-的 warn 并显示原文，失败的结果不写缓存，下次还会再试。
+上游是 Google Cloud Translation API。`GOOGLE_TRANSLATE_API_KEY` 开发和生产
+都必须配（#1361，ADR 0016）：缺了（含只有空白）`npm run dev`、生产 Web
+服务和调度进程都在启动时拒绝、点名变量，没有「不配就只显示原文」的退路。
+Key 配了但调用失败（超时、非 2xx）是运行时容错，不是缺配置：页面显示
+原文，打一条 console.error，格式是
+`内容翻译失败，显示原文（<错误名> <状态码>）`（例如
+`内容翻译失败，显示原文（TranslateError 403）`；状态码区分 Key 无效 403 /
+超额 429 / 超时 timeout），失败的结果不写缓存，下次还会再试。
 
+- **缺 Key 起不来**：启动日志里有
+  `翻译配置缺：GOOGLE_TRANSLATE_API_KEY。开发和生产都必须配 GOOGLE_TRANSLATE_API_KEY（GOOGLE_TRANSLATE_API_BASE 可选）`
+  这样的行。排查：在配置源里补上变量再重启进程。dev 用单独申请、设了
+  用量上限的 dev key，不用生产的 key（ADR 0016）。
 - **可选的上游地址 `GOOGLE_TRANSLATE_API_BASE`**（#1359）：把翻译请求发到
   「这个地址 + `/language/translate/v2`」，只给本机的测试替身用（e2e 和
   `npm run smoke:prod` 就是这样指向进程内的桩，`scripts/external-api-stub.ts`）。
   规则和上面的 `ADDRESSFINDER_API_BASE` 完全一样：必须是 `https://主机[:端口]`，
   或本机的 `http://127.0.0.1[:端口]` / `http://localhost[:端口]`，不带路径、
   查询、片段和用户名；不配或留空用官方地址
-  `https://translation.googleapis.com`，生产正常运行不要配。只在配了 Key 时
-  才读：Key 没配时它不生效，也不报错。
-- **配了不合规的值**：开发和生产都在第一次组装翻译时抛错，报错只写变量名
-  `GOOGLE_TRANSLATE_API_BASE` 和规则、不带值。服务照常启动（启动判定目前
-  不查这个变量，#1361 起加），之后带用户内容的页面得到 500（错误页
-  「Something went wrong」），例如 Job 列表与详情、聊天页、Worker 的
-  Assignment 列表与详情、返修单页、运营的争议证据页。排查：在日志里搜
-  `GOOGLE_TRANSLATE_API_BASE`，在配置源里改成合规的地址或删掉，再重新部署
-  或重启 Web 实例。
+  `https://translation.googleapis.com`，生产正常运行不要配。
+- **配了不合规的值**：开发和生产都在启动时拒绝（启动判定查这个变量，
+  #1361 起加），报错只写变量名 `GOOGLE_TRANSLATE_API_BASE` 和规则、不带值。
+  排查：在启动日志里搜 `GOOGLE_TRANSLATE_API_BASE`，在配置源里改成合规的
+  地址或删掉，再重新部署或重启 Web 实例。
 - **判定位置**：`app/config/api-base-url.ts`（`parseApiBaseUrl`），和
   `STRIPE_API_BASE`、`ADDRESSFINDER_API_BASE` 是同一个函数、同一套规则；
   接线在 `app/translate/translator.server.ts`。
+
+## 更新银行支行范围表（#1604）
+
+Worker 收款银行账号的银行 / 支行号范围表内置在
+`app/worker/nz-bank-branches.ts` 的 `NZ_BANK_BRANCH_RANGES`（ADR 0015，
+父票 #1511）：键是两位银行代码，值是该银行支行号的闭区间 `[起, 止]`，
+支行号按去掉前导 0 的整数写（`0001-0999` 写成 `[1, 999]`）。
+`isRegisteredNzBankBranch` 用它判断规范形账号 `BB-bbbb-AAAAAAA-SSS` 的
+银行 / 支行号是否在登记范围内，判定结果用在两处：「我的」页保存时挡住
+不在范围内的账号（#1606），付款批次明细页标出库里已有的、不在范围内
+的账号（#1605）。范围外的账号不会被改掉或删掉。
+
+表是代码的一部分：不读配置、没有定时任务，更新就是改这个文件再发版，
+没有线上操作步骤，登记表出了新版也不会自动跟着变。有 Worker 反馈真实
+账号被挡、或财务在批次明细页看到标记，对过登记表确认是新启用的银行
+或支行号段时，按下面换表。
+
+**现在内置的是 IRD 区间并上登记表。** 底子是 IRD 公布的银行账号校验
+规范里的支行区间（号段的粗分）；#1628 验收时下载了登记表 2026-11-27
+版（csv，3295 行，全部在用），逐行核对，把不在 IRD 区间内的在册支行
+（01-6150、02-2025..2055、03-5050、03-7355）和 IRD 区间里没有的银行
+（04、05、10、88）补进表。所以登记表里每个在册支行都能通过；反过来
+落在区间内不等于这个支行在册。当前用的是哪一份数据，以文件头注释为准。
+下次更新时可以只做同样的核对：按下面的方法聚合登记表，把落在表外的
+支行补进去，比整表替换改动小。
+
+- **下载来源**：Payments NZ 的 Bank Branch Register，每月更新一次：
+  https://www.paymentsnz.co.nz/resources/industry-registers/bank-branch-register/
+  页面上标着的日期就是版本日期（2026-12-16 下载时是 27 November 2026）。同一
+  页提供 xlsx / txt / csv 三种下载，取 txt 或 csv。
+- **替换步骤**：
+  - 聚合成区间：登记表每行是一个在册支行。按银行代码（账号前两位）
+    分组，支行号去掉前导 0 当整数、从小到大排，连着的号码并成一个闭
+    区间 `[起, 止]`，断开处另起一个。例：某家银行的支行号是 0001、
+    0002、0003、0005、0100，写成 `[[1, 3], [5, 5], [100, 100]]`。
+  - 写进表：把聚合结果写进 `NZ_BANK_BRANCH_RANGES`。键是带引号的两位
+    银行代码；同一家银行的区间升序、互不重叠也不相邻（首尾相连的两个
+    要并成一个，`[1, 3]` 和 `[4, 9]` 写成 `[1, 9]`）；一家银行一个在册
+    支行都没有就删掉这个键。
+  - 改测试：`app/worker/nz-bank-branches.test.ts` 把这一份数据写死了，
+    连同表一起改。`REFERENCE_RANGES` 照新表再抄一份 `NN: NNNN-NNNN, …`
+    （它是表的第二次独立转写，防手抄错位：测试把表渲染回这个写法逐字
+    比对），用例名和注释里的出处一并改掉；
+    `describe("isRegisteredNzBankBranch")` 里写死的区间内 / 区间外用例
+    （如 `01-2000` 外、`38-0001` 外、「只查本银行的区间」那组）按新表
+    逐个核对，判定变了的换成别的账号。
+- **改版本日期**：改 `nz-bank-branches.ts` 文件头注释的「当前数据的实际
+  来源」和「版本日期」：来源改成登记表，版本日期写登记表页面上的日期；
+  「和登记表的差别」那一条随之删掉。
+- **换完先核对判定**：测试、seed、契约测试和 e2e 固定用了一批账号，绝
+  大多数是 `12-3456`，另有 `01-0001`、`03-0502`、`03-1234`、`06-0901`、
+  `06-0902`；银行代码 99 不在表里，`99-8888`、`99-9999` 当范围外的样本。
+  换成登记表数据后它们的判定可能变：变了就改测试账号，不要改表去迁就
+  测试。
+- **要跑的测试**：范围表自己的测试、恶意输入用例集和类型检查：
+
+  ```sh
+  npx vitest run app/worker/nz-bank-branches.test.ts app/test/malicious-inputs.test.ts
+  npm run typecheck
+  ```
+
+  再跑调用方的测试（#1605、#1606 接入后才有，用下面这条找全，或者直接
+  跑 `npm test`）：
+
+  ```sh
+  grep -rl "isRegisteredNzBankBranch" app --include="*.test.*"
+  ```
+
+## Worker 银行账号加密：密钥轮换、部署顺序与回滚（#1329、#1669）
+
+Worker 收款银行账号的完整账号存在 `worker_bank_accounts` 的密文列
+`account_number_ciphertext`（AES-256-GCM，密文自带密钥版本号，见 ADR 0015），
+另有掩码列 `account_number_masked` 给页面显示。迁移 `0063` 之后库里只有
+密文和掩码，没有明文列。密钥轮换后要用当前密钥重新加密，跑手动 CLI：
+
+```sh
+npm run db:reencrypt-bank-accounts
+```
+
+- **在哪个环境、怎么执行**：同「定位保存期限清理」一节——在带开发依赖的
+  仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库。对生产库
+  执行**必须**带 `NODE_ENV=production`，并在命令行显式导出生产的
+  `BANK_ACCOUNT_ENCRYPTION_KEYS`：不是生产模式时，密钥没配会静默退回仓库
+  里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，生产 Web 之后读
+  这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读仓库检出里的 `.env`，不要
+  依赖它，执行前先确认指向的是哪个库、用的是哪组密钥。Web 进程和调度进程
+  都不跑它。
+- **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
+  固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
+- **输出**：只有计数（`已轮换 n 行，失败 k 行`）和失败行的 userId 加固定
+  文案，不打账号、密文、密钥。有失败行时退出码 1。
+- **可以重复执行**：已经是当前版本的行会跳过，重复执行两个计数都是 0。
+
+### 部署 0063 之前（一次性）
+
+迁移 `0063_drop_bank_account_plaintext` 删除明文列 `account_number`。删列
+之前，所有行都必须已经有密文和掩码。当前版本的 CLI 已经去掉了回填，只做
+轮换，所以这一步要用**仍带回填的上一个版本**（`e2b568f3` 及更早、包含迁移
+`0061` 的版本）执行。按顺序：
+
+1. 确认生产已经部署过包含迁移 `0061`（加密文列和掩码列）的版本，并配好
+   `BANK_ACCOUNT_ENCRYPTION_KEYS`（格式见 `.env.example`；第一项是当前
+   加密用的密钥）。
+2. 取上一个版本的检出，带 `NODE_ENV=production` 和生产的
+   `BANK_ACCOUNT_ENCRYPTION_KEYS`（同上面「在哪个环境、怎么执行」）跑
+   回填：
+
+   ```sh
+   git worktree add ../labors-e2b568f3 e2b568f3
+   cd ../labors-e2b568f3
+   npm ci
+   NODE_ENV=production DATABASE_URL=<生产库> \
+     BANK_ACCOUNT_ENCRYPTION_KEYS=<生产密钥列表> \
+     npm run db:reencrypt-bank-accounts
+   ```
+
+   旧版本的输出是 `已回填 x 行，已轮换 y 行，失败 z 行`。失败数不为 0 时
+   先按旧版本的 runbook 修正失败行再重跑。
+3. 跑预检 SQL，结果必须是 **0 行**：
+
+   ```sql
+   SELECT user_id FROM worker_bank_accounts
+   WHERE account_number_ciphertext IS NULL
+      OR account_number_masked IS NULL
+      OR account_number_ciphertext = ''
+      OR account_number_masked = '';
+   ```
+
+   （前两个条件是必查项；后两个和 `0063` 自带的守卫一致，空串也会挡住
+   迁移。）
+4. 确认为 0 行之后，才能部署带 `0063` 的版本（迁移和代码一起上线，见下一
+   节）。漏了这一步也不会丢数据：`0063` 开头有守卫，还有没加密的行时整个
+   迁移报错「worker_bank_accounts 有未加密的行，先运行 npm run
+   db:reencrypt-bank-accounts」并回滚，明文列保留（报错里说的 CLI 指的是
+   第 2 步 `e2b568f3` 版本的 CLI，当前版本已经没有回填）。注意 `drizzle-kit
+   migrate` 失败时只返回 exit 1、不一定打印原因，迁移失败先跑第 3 步的
+   SQL 排查。
+
+**旧 CLI 不处理的行**：旧版本的 CLI 只看密文——密文已经是当前密钥版本的行
+直接跳过，**即使掩码为空**。第 3 步查出的这种行（密文非空、掩码为空）重跑
+旧 CLI 也不会变，要人工处理（先查清掩码为什么是空的，确认账号无误后补上
+掩码）或另开票，处理完再回到第 3 步；不要绕过守卫直接部署。
+
+`0063` 上线之后 CLI 只做密钥轮换，不再有回填。
+
+### 删列迁移 0063 的上线方式
+
+`0063` 是 contract 迁移（删列），和不再读写明文列的新代码必须**一起上线**，
+不能错开：
+
+- **先跑迁移、后发代码**：旧代码还在读写 `account_number`，保存银行账号、
+  打开 Worker「我的设置」、生成打款文件都会报「列不存在」（PG
+  `42703`）。
+- **先发代码、后跑迁移**：明文列在库里仍是 `NOT NULL`，新代码 insert 时
+  不写这一列，保存银行账号会报 `23502`（not_null_violation）。
+
+首次部署时生产库没有数据，迁移和代码一起上线即可。
+
+执行迁移前先设锁等待上限：`0063` 的两次 `SET NOT NULL` 和 `DROP COLUMN`
+都要拿 `worker_bank_accounts` 的 ACCESS EXCLUSIVE 锁，整批迁移在一个事务里，
+锁一直持有到提交，碰上长事务时，这张表的
+所有读请求都会排在它后面。迁移用 `npm run db:migrate` 执行，可以通过
+`PGOPTIONS` 给这次连接设 `lock_timeout`，等不到锁就失败退出，而不是把读
+请求堵住：
+
+```sh
+PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
+```
+
+超时失败时迁移整体回滚，等长事务结束后重跑即可。
+
+**以后再有类似的 contract 迁移**（删列、给已有列加 `NOT NULL` 等，库里已有
+数据时），二选一，并在对应票里写明选了哪个：
+
+1. **分两次发布**：上一个版本先发一条迁移，把要删的列 `DROP NOT NULL`（代码
+   同时停止读写它）；新代码稳定之后，下一个版本再删列。任何时刻新旧代码
+   都能和库共存，可以滚动上线。
+2. **维护窗口**：停掉 Web 和调度进程，跑迁移，再起新版本。
+
+### 回滚
+
+**0063 之前回滚**（库里还有明文列）：
+
+- 回滚到包含 `0061` 但不含 `0063` 的版本（例如 `e2b568f3`）：不用动库，
+  这些版本本来就同时读写明文、密文和掩码。
+- 回滚到 `0061` 之前的版本：**先**起旧镜像，等 `0061` 之后的版本全部下线，
+  **再**删掉两个新列（反过来的话，删列时还在跑的新版本读写这两列会报
+  「列不存在」）：
+
+  ```sql
+  ALTER TABLE worker_bank_accounts
+    DROP COLUMN account_number_ciphertext,
+    DROP COLUMN account_number_masked;
+  ```
+
+  明文列是完整的，删密文不丢数据。不删的话，旧镜像只改明文列、密文留着
+  旧值，之后再往前部署时读取会以过期的密文为准。
+
+  **之后再往前部署**：`0061` 已经记在迁移表里，`npm run db:migrate` 不会
+  重跑它，两列不会自己回来。部署 `0061` 之后的版本之前，先手动照
+  `drizzle/0061_*.sql` 重建两列，再按上面「部署 0063 之前」第 2、3 步用
+  `e2b568f3` 的 CLI 回填并跑预检 SQL，结果为 0 行才能往前部署。
+
+**0063 之后回滚**（明文列已经删了）：旧镜像的代码读写 `account_number`，
+直接起来会报「列不存在」。两条路：
+
+1. **往前修**（首选）：在当前版本上修问题再发布，库不动。
+2. **手动加回可空的明文列再起旧镜像**（只能回到 `e2b568f3` 这类包含
+   `0061`、不含 `0063` 的版本；更早的版本不认识密文列，不能用这条路）：
+
+   1. 加回列，必须是**可空**的（已有行没有值）。同样先设 `lock_timeout`：
+
+      ```sql
+      SET lock_timeout = '5s';
+      ALTER TABLE worker_bank_accounts ADD COLUMN account_number text;
+      ```
+
+   2. 起旧镜像。旧镜像能读能写：读打款账号时密文非空就从密文解，不看明文
+      列；掩码非空就直接用，不重算；保存时三列一起写。所以已有行照常可用，
+      明文列一直是空的，只有回滚期间新保存的账号会带明文。
+   3. 不要指望用旧镜像的 CLI 把明文「回填」回来：旧 CLI 的回填只处理密文
+      为空的行，已有密文的行它只做轮换，不会写明文列。CLI 没有解密模式，
+      要把完整账号回写到明文列，需要**另开票**做反向脚本（这属于隐私数据
+      存储方式的改动，要人决定）。
+   4. 回滚期间**不能删旧密钥**：已有行全靠密文读取，删掉对应版本的密钥就
+      解不开。
+   5. 修好后再往前部署：`0063` 已经记在迁移表里，不会再跑一次。**先**部署
+      新版本（新代码不读写这一列，列是可空的，insert 不报错），**等旧镜像
+      全部下线之后**，再手动把回滚期间加回的列删掉——不能反过来，旧镜像
+      还在跑时删列，它的读写会报「列不存在」。这一列留着无害，但会把回滚
+      期间新保存的明文留在库里，所以要删：
+
+      ```sql
+      SET lock_timeout = '5s';
+      ALTER TABLE worker_bank_accounts DROP COLUMN account_number;
+      ```
+
+### 密钥轮换
+
+按顺序：
+
+1. 生成新密钥，放 `BANK_ACCOUNT_ENCRYPTION_KEYS` 的**第一项**，旧密钥
+   留在后面（第一项是当前加密用的密钥，其余项只用于解密）。
+2. 部署新配置（Web 与调度进程都用这份密钥列表）。
+3. 带 `NODE_ENV=production` 和新的密钥列表跑
+   `npm run db:reencrypt-bank-accounts`：密文版本不是当前版本的行先
+   解密密文、再用当前密钥重新加密，同时重写掩码。
+4. 确认剩余旧版本行数为 0：
+
+   ```sql
+   SELECT count(*) FROM worker_bank_accounts
+   WHERE account_number_ciphertext NOT LIKE 'v2:%';
+   ```
+
+   （`v2` 换成新密钥版本。）
+5. 从 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步为 0 之后再
+   删，否则旧密文解不开）。
+
+### 失败的行
+
+密文格式不对、密文用的密钥版本没有配置、解密失败（密钥不对或密文被改动）
+的行计入失败、不中断整批，只打 userId 和固定文案。
+
+`worker_bank_accounts` 里没有明文，密文坏了没法从库里恢复，只能二选一：
+
+- **用旧密钥恢复**：密文是被某个已删掉的旧密钥加密的，把那项密钥加回
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 的后面，再重跑 CLI，确认失败数为 0 后
+  再删。
+- **由 Worker 重新填写**：密文确实损坏、找不回对应密钥时，请 Worker 在
+  「我的设置」重新保存银行账号，新的保存会覆盖密文和掩码。
+
+处理完再重跑 CLI，直到失败数为 0。
+
+轮换之后顺带核对掩码列：掩码列由脚本用 `maskNzBankAccount` 写入
+（格式以该函数的实现为准，当前是 `12-••••-•••••67-00`，共 18 个字符），
+PG 读取会原样信任掩码列，写错的值会直接显示在 Worker 的
+「我的设置」页上。格式异常的行用这条查：
+
+```sql
+SELECT user_id, account_number_masked FROM worker_bank_accounts
+WHERE account_number_masked !~ '^[0-9]{2}-•{4}-•{5}[0-9]{2}-[0-9]{2}$';
+```
+
+### 开发库注意
+
+开发 / 测试没有配 `BANK_ACCOUNT_ENCRYPTION_KEYS` 时用的是公开的 DEV 回退
+密钥（版本 1）。在 `.env` 里换成自己的密钥后，之前用回退密钥加密过的行
+解不开，`listWorkerBankAccountsForPayout` 会**整批**抛
+「银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker」。处理
+办法和轮换一样：把回退密钥留在密钥列表后面，再跑一次
+`npm run db:reencrypt-bank-accounts`，跑完确认旧版本行数为 0 后删掉它。
+
+回退密钥占用版本 1，同一个版本号在列表里只能出现一次（重复会报「版本 1
+重复」），所以自己的密钥要用版本 2 或更大。回退密钥那一项可以这样打印出来
+（值见 `app/worker/bank-account-encryption-keys.ts` 的
+`DEV_BANK_ACCOUNT_ENCRYPTION_KEYS`）：
+
+```sh
+node -e "console.log('1:'+require('crypto').createHash('sha256').update('labors-dev-bank-account-encryption-key').digest('base64'))"
+```
+
+`.env` 里写成 `BANK_ACCOUNT_ENCRYPTION_KEYS=2:<自己的密钥>,1:<上面打印的值>`。

@@ -34,6 +34,16 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   plumber、electrical→electrician、gasfitting→gasfitter）。列是
  *   0035 新加的可空列，只在仍为 NULL 时写（不覆盖已人工设置的值），
  *   四句逐条精确放行、只在 0037_ 文件里生效。
+ * - 0063（#1379 拆 1/2；删明文列是 #1329 验收要求的 contract 步骤）：
+ *   删除 worker_bank_accounts.account_number 明文列。删列本身丢数据，
+ *   但同一迁移的前一句守卫（DO $$ … RAISE EXCEPTION）保证还有未加密
+ *   的行（密文列或掩码列为 NULL）时整批中止，跑得到 DROP 就说明每行
+ *   都已有密文和掩码；轮换 CLI 与守卫文案见 #1645、#1669。
+ * - 0064（#1685 验收：「新迁移按新状态集合重建部分唯一索引」，状态集合
+ *   已在 #1483、#1622 拍板）：删除旧的 warranty_claims_one_open_per_assignment
+ *   部分唯一索引，紧接着同名重建、WHERE 多加 reassigned。删索引不删数据；
+ *   新索引的状态集合是旧集合的超集，约束只收紧不放宽；前一句 DO 守卫在
+ *   数据冲突时整批中止，同一事务里重建失败也会回滚、不会留下无索引状态。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -69,6 +79,15 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0037_",
     statement:
       "UPDATE \"categories\" SET \"required_credential\" = 'gasfitter' WHERE \"id\" = 'gasfitting' AND \"required_credential\" IS NULL",
+  },
+  {
+    filePrefix: "0063_",
+    statement:
+      'ALTER TABLE "worker_bank_accounts" DROP COLUMN "account_number"',
+  },
+  {
+    filePrefix: "0064_",
+    statement: 'DROP INDEX "warranty_claims_one_open_per_assignment"',
   },
 ];
 

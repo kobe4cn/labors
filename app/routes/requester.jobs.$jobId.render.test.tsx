@@ -95,6 +95,18 @@ const DETAIL_BASE = {
   // #1542 loader 新增：质保区块（不是已验收的单、或 Category 没有质保期
   // 时 null，整块不显示）。
   warranty: null as WarrantyView | null,
+  // #1614 loader 新增：本单全部打回记录，按打回先后（空数组时整块不渲染）。
+  rejections: [] as RejectionView[],
+};
+
+/** #1614 loader 下发的一条打回记录：原因原文与原文语言、按阅读者语言
+ *  的译文（没有时不放键）、已格式化的打回时间、打回照片的 src。 */
+type RejectionView = {
+  reason: string;
+  reasonLang: string;
+  translatedReason?: string;
+  rejectedAtText: string;
+  photos: Array<{ src: string }>;
 };
 
 /** #1542 loader 下发的质保区块：endsOnText 是已格式化的到期日；canRaise
@@ -1191,6 +1203,217 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
     expect(html).toMatch(
       /<p role="alert"[^>]*>这一单当前无法在这里打回，刷新后查看最新状态。<\/p>/,
     );
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：打回记录（#1614）", () => {
+  /** 打回记录卡（唯一的 h2 是「Rejection history」的那张 Card）；没有时
+   *  undefined。先按标题定位到唯一一张卡，再在卡里按元素断言。 */
+  function rejectionCards(html: string, title: string): string[] {
+    return cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes(title),
+    );
+  }
+
+  /** 页面主体存在（h1 里的 Job 标题恰好一次），否定断言之前先确认，
+   *  免得目标定位不到时空过（#1101）。 */
+  function expectPageBody(html: string) {
+    expect(
+      html.match(/<h1[^>]*>[\s\S]*?Garden tidy-up[\s\S]*?<\/h1>/g) ?? [],
+    ).toHaveLength(1);
+  }
+
+  /** 两次打回后的 loader 数据（第二次打回进入 disputed）：原因、时间、
+   *  照片各不相同，换错条目或顺序反了都会变红。 */
+  const TWO_REJECTIONS: RejectionView[] = [
+    {
+      reason: "The door is not fitted properly",
+      reasonLang: "en",
+      rejectedAtText: "10 Jan 2027, 8:00 am",
+      photos: [{ src: "/photos/rejection-1a" }],
+    },
+    {
+      reason: "Still not fitted properly",
+      reasonLang: "en",
+      rejectedAtText: "10 Jan 2027, 9:30 am",
+      photos: [
+        { src: "/photos/rejection-2a" },
+        { src: "/photos/rejection-2b" },
+      ],
+    },
+  ];
+
+  /** 记录卡里每条记录各自的文字与照片 src（按出现顺序）。 */
+  function entriesOf(card: string) {
+    return [...card.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/g)].map((match) => {
+      const item = match[1]!;
+      return {
+        heading: textsOf(item, "h3"),
+        reason: textsOf(item, "p"),
+        photoSrcs: [
+          ...item.matchAll(/<img [^>]*src="([^"]+)"/g),
+        ].map((m) => m[1]),
+      };
+    });
+  }
+
+  it("没有打回记录：页面主体照常渲染，整块不渲染", () => {
+    const html = renderDetail({ ...DETAIL, status: "evidenceSubmitted" });
+
+    expectPageBody(html);
+    expect(textsOf(html, "h2")).not.toContain("Rejection history");
+    expect(html.match(/<img [^>]*alt="Rejection photo"/g) ?? []).toHaveLength(
+      0,
+    );
+  });
+
+  it("打回两次（disputed）：标题存在且唯一，两条记录按先后排列，各自的原因、时间和照片对应", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      rejections: TWO_REJECTIONS,
+    });
+
+    expectPageBody(html);
+    const cards = rejectionCards(html, "Rejection history");
+    expect(cards).toHaveLength(1);
+    const entries = entriesOf(cards[0]!);
+    expect(entries).toHaveLength(2);
+    expect(entries).toEqual([
+      {
+        heading: ["Rejected on 10 Jan 2027, 8:00 am"],
+        reason: ["The door is not fitted properly"],
+        photoSrcs: ["/photos/rejection-1a"],
+      },
+      {
+        heading: ["Rejected on 10 Jan 2027, 9:30 am"],
+        reason: ["Still not fitted properly"],
+        photoSrcs: ["/photos/rejection-2a", "/photos/rejection-2b"],
+      },
+    ]);
+    // 照片的 alt 是打回照片专用的那条（共 3 张），没有文字层（打回照片
+    // 没有定位也没有拍摄时间，#1279）：上面已断言 3 张照片存在。
+    expect(
+      cards[0]!.match(/<img [^>]*alt="Rejection photo"[^>]*>(?:<p[^>]*>)?/g) ??
+        [],
+    ).toHaveLength(3);
+    expect(cards[0]!.match(/<img [^>]*alt="Rejection photo"[^>]*><p/g) ?? [])
+      .toHaveLength(0);
+    // 打回照片不显示「未提供定位」（写法同 Worker 端的打回卡片）。
+    expect(textsOf(cards[0]!, "p")).not.toContain("Location not provided");
+  });
+
+  it.each(["rejected", "evidenceSubmitted", "accepted"] as const)(
+    "%s：只要有记录就显示（验收区此时不在 / 另行渲染，记录块不受它影响）",
+    (status) => {
+      const one: RejectionView[] = [TWO_REJECTIONS[0]!];
+      const html = renderDetail({
+        ...DETAIL,
+        status,
+        canEdit: false,
+        canCancel: false,
+        acceptance: status === "evidenceSubmitted" ? ACCEPTANCE : null,
+        rejections: one,
+      });
+
+      expectPageBody(html);
+      const cards = rejectionCards(html, "Rejection history");
+      expect(cards).toHaveLength(1);
+      expect(entriesOf(cards[0]!)).toEqual([
+        {
+          heading: ["Rejected on 10 Jan 2027, 8:00 am"],
+          reason: ["The door is not fitted properly"],
+          photoSrcs: ["/photos/rejection-1a"],
+        },
+      ]);
+    },
+  );
+
+  it("有译文：显示译文、机器翻译标记和「查看原文」里的原文（没有译文键的条目只显示原文）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      rejections: [
+        {
+          reason: "门没装好",
+          reasonLang: "zh-CN",
+          translatedReason: "The door is not fitted properly",
+          rejectedAtText: "10 Jan 2027, 8:00 am",
+          photos: [{ src: "/photos/rejection-1a" }],
+        },
+        {
+          reason: "Still not fitted properly",
+          reasonLang: "en",
+          rejectedAtText: "10 Jan 2027, 9:30 am",
+          photos: [{ src: "/photos/rejection-2a" }],
+        },
+      ],
+    });
+
+    const cards = rejectionCards(html, "Rejection history");
+    expect(cards).toHaveLength(1);
+    const entries = entriesOf(cards[0]!);
+    expect(entries.map((entry) => entry.reason)).toEqual([
+      // 译文在前，「查看原文」里是原文；「机器翻译」标记是 <span>（下面单独数）。
+      ["The door is not fitted properly", "门没装好"],
+      ["Still not fitted properly"],
+    ]);
+    // 只有第一条带译文：标记恰好一个，第二条（没有译文键）不带。
+    expect(cards[0]!.match(/>Machine translated</g) ?? []).toHaveLength(1);
+    expect(textsOf(cards[0]!, "summary")).toEqual(["Show original"]);
+    expect(entries.map((entry) => entry.photoSrcs)).toEqual([
+      ["/photos/rejection-1a"],
+      ["/photos/rejection-2a"],
+    ]);
+  });
+
+  it("zh-CN：标题、时间标签、照片 alt 都是中文，记录顺序不变", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "disputed",
+        canEdit: false,
+        canCancel: false,
+        rejections: [
+          {
+            reason: "门没装好",
+            reasonLang: "zh-CN",
+            rejectedAtText: "2027年1月10日 20:00",
+            photos: [{ src: "/photos/rejection-1a" }],
+          },
+          {
+            reason: "还是没装好",
+            reasonLang: "zh-CN",
+            rejectedAtText: "2027年1月10日 21:30",
+            photos: [{ src: "/photos/rejection-2a" }],
+          },
+        ],
+      },
+      "zh-CN",
+    );
+
+    expectPageBody(html);
+    expect(rejectionCards(html, "打回记录")).toHaveLength(1);
+    const card = rejectionCards(html, "打回记录")[0]!;
+    expect(entriesOf(card)).toEqual([
+      {
+        heading: ["打回时间：2027年1月10日 20:00"],
+        reason: ["门没装好"],
+        photoSrcs: ["/photos/rejection-1a"],
+      },
+      {
+        heading: ["打回时间：2027年1月10日 21:30"],
+        reason: ["还是没装好"],
+        photoSrcs: ["/photos/rejection-2a"],
+      },
+    ]);
+    expect(
+      card.match(/<img [^>]*alt="打回照片"[^>]*>/g) ?? [],
+    ).toHaveLength(2);
   });
 });
 

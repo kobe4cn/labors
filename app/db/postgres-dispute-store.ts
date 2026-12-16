@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -306,6 +306,12 @@ export class PostgresDisputeStore implements DisputeStore {
             eq(schema.disputes.assignmentId, assignmentId),
             isNotNull(schema.disputes.submittedAt),
             isNull(schema.disputes.confirmedAt),
+            // 四眼原则（#1512，#1608）：确认人不能是提交人。判断写进这条
+            // 条件 UPDATE、不先读再写，与写确认留痕、记账是同一个原子
+            // 操作。submitted_by 为 NULL 时 <> 的结果是 NULL，UPDATE 同样
+            // 得 0 行：提交人不明按拒绝处理（fail-closed）；正常数据不会
+            // 出现（submitVerdict 一定写提交人）。
+            ne(schema.disputes.submittedBy, confirm.confirmedBy),
           ),
         )
         .returning();

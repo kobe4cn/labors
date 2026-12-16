@@ -48,7 +48,7 @@ const JOB_READ_EXEMPT = new Map<string, string>([
   ],
   [
     "routes/worker.warranty-repairs.$claimId.tsx",
-    "被另派的 Worker 的返修单页（#1593）：他不是本单 Worker，commandsFor().getJob 会按 Service Area / 开放阶段判不可见而 404；loader 先校验返修单派给本人再读 Job，只下发标题和城区（public 字段），不下发 street / postcode",
+    "被另派的 Worker 的返修单页（#1593）：他不是本单 Worker，commandsFor().getJob 会按 Service Area / 开放阶段判不可见而 404；loader 先校验返修单派给本人再读 Job，标题和城区（public 字段）之外，只在返修单 assigned / submitted 时按 repairAddressFor（#1596，ADR 0017「返修单被指派人」）下发主地址，结束后只给城区",
   ],
 ]);
 

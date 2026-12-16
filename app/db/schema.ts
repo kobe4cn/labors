@@ -192,7 +192,21 @@ export const jobs = pgTable("jobs", {
    * 单被转回 open 后不清，读的一方先看 status。
    */
   hiddenAt: timestamp("hidden_at", { withTimezone: true, mode: "date" }),
-});
+  /**
+   * 发布防重复提交的提交令牌（#1432，#1128 追加要求，方案 A 已由人
+   * 确认）：saveJobAwaitingPayment 带令牌落库时写入。同一令牌第二次
+   * 落库撞 jobs_submission_token_unique，整个事务回滚。只在这一个
+   * insert 里写；jobColumns 不含这一列——updateJob 整体覆盖不碰它
+   * （同 hidden_at 的理由，否则会把已存的令牌清成 NULL）。
+   */
+  submissionToken: text("submission_token"),
+}, (table) => [
+  // 部分唯一索引：NULL 不参与唯一（历史行与不带令牌的发布全为 NULL）。
+  // 写法同 assignments_job_id_active_unique。
+  uniqueIndex("jobs_submission_token_unique")
+    .on(table.submissionToken)
+    .where(sql`submission_token IS NOT NULL`),
+]);
 
 /**
  * Job 的付款记录（#517，#23 的决定 Q1=A：先落库、后扣款）：每个 Job 一行，
@@ -316,7 +330,8 @@ export const assignments = pgTable(
  * GLOSSARY：Warranty Claim；状态机见 app/core/warranty-claim.ts）。
  * 正文存原文和原文语言（LocalizedText）；NUL 等非法字符在 core 层
  * （validateClaimDescription）挡掉，不依赖数据库报错。「同一 Assignment
- * 至多一张未结 Claim」由 partial unique index 兜底——应用层先查一遍，
+ * 至多一张挡住发起的 Claim」（open / accepted / repairSubmitted /
+ * reassigned，#1685）由 partial unique index 兜底——应用层先查一遍，
  * 并发下同时插入时靠它保证只有一张（插入撞 23505 转业务错误）。
  */
 export const warrantyClaims = pgTable(
@@ -354,9 +369,11 @@ export const warrantyClaims = pgTable(
   },
   (table) => [
     index("warranty_claims_assignment_id_idx").on(table.assignmentId),
+    // 「同一 Assignment 至多一张挡住发起的 Claim」（open / accepted /
+    // repairSubmitted / reassigned，#1685）：迁移 0064 按新状态集合重建。
     uniqueIndex("warranty_claims_one_open_per_assignment")
       .on(table.assignmentId)
-      .where(sql`status in ('open', 'accepted', 'repairSubmitted')`),
+      .where(sql`status in ('open', 'accepted', 'repairSubmitted', 'reassigned')`),
   ],
 );
 
@@ -1081,17 +1098,23 @@ export const workerProfiles = pgTable(
  * Worker 收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
  * 按 user_id 覆盖保存（upsert）。独立于 worker_profiles 和 users
  * （saveWorkerProfile 整行覆盖且 home_suburb 必填，没填资料的 Worker
- * 也需要能先绑定银行账户）。按 #1305 的决定 C，完整账号先明文存进
- * 单独的这张表（规范化后的 `BB-bbbb-AAAAAAA-SSS`），只有财务路由和
- * 导出能读完整账号，不进日志、不进错误信息，页面只显示掩码；应用层
- * 加密另见 #1329。
+ * 也需要能先绑定银行账户）。完整账号是规范化后的 `BB-bbbb-AAAAAAA-SSS`，
+ * 只有财务路由和导出能读完整账号（唯一的解密读取入口是
+ * listWorkerBankAccountsForPayout），不进日志、不进错误信息，页面只显示
+ * 掩码。应用层加密（#1329）的 expand 阶段（#1461）已加上密文列
+ * account_number_ciphertext（以 userId 作 AAD）和掩码列
+ * account_number_masked；contract 阶段（#1669，迁移 0063）已删除明文列
+ * account_number，库里只留密文和掩码。
  */
 export const workerBankAccounts = pgTable("worker_bank_accounts", {
   userId: text("user_id")
     .primaryKey()
     .references(() => users.id),
   accountName: text("account_name").notNull(),
-  accountNumber: text("account_number").notNull(),
+  /** 完整账号的密文（`v<版本>:<iv>:<tag>:<密文>`），以 userId 作 AAD。 */
+  accountNumberCiphertext: text("account_number_ciphertext").notNull(),
+  /** 页面展示用的掩码（maskNzBankAccount 的结果）。 */
+  accountNumberMasked: text("account_number_masked").notNull(),
   updatedAt: at("updated_at"),
 });
 

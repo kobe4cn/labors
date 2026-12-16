@@ -13,7 +13,7 @@
 //
 // 全程不读本地 .env（验收标准 2）：本脚本不走 drizzle.config.ts（它会
 // loadEnvFile），传给 build 与服务进程的 APP_ORIGIN、S3_* 等变量逐个
-// 显式给值（AWS_SMS_* 给假值，生产组装要求 4 个全配，#796）——下游模块
+// 显式给值（AWS_SMS_* 给假值，生产组装要求 3 个必填项，#796）——下游模块
 // 只在变量为 undefined 时才回落读 .env，显式给值后一条都不会触发。
 //
 // 照片存储（#1356，#1302 的 E1）：本进程起一个进程内 S3 桩
@@ -476,7 +476,7 @@ async function main(): Promise<number> {
       DATABASE_URL: databaseUrl,
       // 照片走真实的 S3PhotoStore，指向本进程起的桩（与下面的测试进程同一份）。
       ...s3Env(s3Stub),
-      // AWS_SMS_* 给假值（#796）：生产要求 4 个全配，假凭据让启动时的配置
+      // AWS_SMS_* 给假值（#796）：生产要求 3 个必填项，假凭据让启动时的配置
       // 校验通过（#901）、不需要真实 AWS。现在 Web 上唯一会发短信的路径是
       // 页面上发验证码（POST /login；pushNewJob 还没接到发布流程上）。真
       // 走到发短信也只是被 AWS 拒绝——/login 的发码返回 503 并提示（#900；
@@ -496,7 +496,7 @@ async function main(): Promise<number> {
       // 在 Key 为 undefined 时读本地 .env，配了真 Key 时测试会真调 Google
       // 翻译（同样违反 #441），Job 标题被译掉，断言英文原文的用例就挂。
       // Key 是假的，请求全部打到桩（一律 503）：每次翻译失败服务端日志多
-      // 一条「内容翻译失败，显示原文」的 warn，属预期；失败不写缓存，所以
+      // 一条「内容翻译失败，显示原文」的 console.error，属预期；失败不写缓存，所以
       // 不对桩收到的翻译请求数做精确断言。
       ...googleTranslateEnv(apiStub),
       // STRIPE_* 同理显式给值（#1319 验收、#1452）：readStripeEnv 缺键时也读
@@ -527,6 +527,8 @@ async function main(): Promise<number> {
     // 服务端一致；S3_* 让 support/db.ts 的照片存储和服务端指向同一个桩、
     // 同一个 bucket。EXTERNAL_API_STUB_URL 让 spec 能读外部服务桩的请求
     // 记录（GET /__stub/requests），断言上游请求确实打到了桩上。
+    // BANK_ACCOUNT_ENCRYPTION_KEYS（#1461）：spec 直接调 repo.saveWorkerBankAccount
+    // 写库，加密要用和服务进程同一把密钥，否则服务端解密会失败。
     exitCode = await runInherit(
       "npx",
       ["playwright", "test", ...process.argv.slice(2)],
@@ -537,6 +539,7 @@ async function main(): Promise<number> {
         DATABASE_URL: databaseUrl,
         ...s3Env(s3Stub),
         EXTERNAL_API_STUB_URL: apiStub.baseUrl,
+        BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
       },
     );
     if (exitCode !== 0 && server) {
@@ -549,7 +552,9 @@ async function main(): Promise<number> {
     // ProdServer.start 抛错时 server 还没赋值，跳过打印（start 的错误信息
     // 里已经带了服务端日志）。
     if (server) {
-      process.stderr.write(`\n服务端日志（编排出错）：\n${tailServerLog(server.log())}\n`);
+      process.stderr.write(
+        `\n服务端日志（编排出错）：\n${tailServerLog(server.log())}\n`,
+      );
     }
     throw error;
   } finally {

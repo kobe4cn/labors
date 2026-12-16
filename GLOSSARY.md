@@ -103,7 +103,7 @@ _Avoid_: Early access、VIP 时段
 _Avoid_: 派单、Order
 
 **Check-in**:
-Worker 到达 Job 地址后在平台上的到场确认，附带定位（可选）和至少 1 张 Before Photo；送货类在取货点 Check-in，Before Photo 即取货照片。
+Worker 到达 Job 地址后在平台上的到场确认，附带定位（可选）和至少 1 张 Before Photo；最早在 Time Window 开始前 1 小时。送货类在取货点 Check-in，Before Photo 即取货照片，最早可取货时间同上。
 _Avoid_: 签到、打卡、Arrival
 
 **Completion Evidence**:
@@ -131,7 +131,7 @@ _Avoid_: 返修（返修指 Warranty Claim）、Redo
 _Avoid_: Complaint、售后
 
 **Dispute**:
-Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项，每个 Assignment 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项，每个 Assignment 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）提交后由另一位财务权限的 Operator 确认才生效并写账本，提交人本人不能确认自己提交的裁决（四眼原则）。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。
 _Avoid_: 投诉、Complaint、Claim
 
 **Bad-faith Flag**:

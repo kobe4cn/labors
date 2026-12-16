@@ -16,6 +16,9 @@
 // Operator 都能提交（#22 决定 2A）。待财务确认时只有 finance 看得到
 //「确认裁决」入口，确认才写账本、结案（ADR 0006：确认是资金操作，只归
 // 财务）；确认前先过弹窗写明对象与金额（pages/operator.md「通用」）。
+// 四眼原则（#1512，#1609）：资金类裁决的确认人不能是提交人本人——提交
+// 人看到的「确认裁决」按钮禁用并写明原因，绕过页面直接 POST 由 core
+// 拒绝（DisputeSelfConfirmationError）、这里映射成 403，不写账、不结案。
 // Rework 后经 escalate 回 disputed 的单子显示「Rework 后终裁」提示，
 // 靠 reworkOrderedAt 与 Assignment 状态推断（#1294，不新增字段）。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
@@ -169,7 +172,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   );
   // Dispute 说明与聊天正文按阅读者语言取译文（#810）：逐条串行 await
   //（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，并发会把连接
-  // 池占满）。同语言、没配 Key（只 warn 一次）、翻译失败都返回 undefined，
+  // 池占满）。同语言、翻译失败（记 `console.error`）都返回 undefined，
   // 页面照常只显示原文（#28 人的决定）；没有说明（dispute 为 undefined）
   // 时不调翻译。
   const translateContent = getServerContentTranslator();
@@ -201,6 +204,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 确认裁决的入口只对财务下发（ADR 0006）。严格相等：权限列是脏值
     //（大小写、空白）或没设时都是 false，命令层同样按非财务拒绝（403）。
     isFinance: viewer.operatorPermission === "finance",
+    // 四眼原则（#1609）：待财务确认的裁决是本人提交的。比原始 id（上面
+    // 下发的 ruling.submittedBy 已翻成显示名，不能拿来比）；带状态条件——
+    // 已结案后页面按已结案显示、没有确认入口，未裁决时没有提交人可比。
+    selfSubmitted:
+      evidence.ruling.status === "pendingFinance" &&
+      evidence.ruling.submittedBy === viewer.id,
     splitBase: evidence.splitBase ?? null,
     location: {
       checkIn: pointView(evidence.checkInLocation),
@@ -342,18 +351,26 @@ export async function action({ request, params }: Route.ActionArgs) {
   );
   // 财务确认（#1295）：确认即写账本、结案。门禁在命令层——
   // confirmDisputeVerdict 先 denyIfNotFinance，非财务（含权限列没设、
-  // 脏值）抛 403，这里原样 throw 冒泡，不接成 actionData。已结案、还
-  // 没有可确认的裁决或 Assignment 已不在 disputed 时 core 抛
-  // DisputeStateError → 409（按 error.name 判断，同下），不带 echo：确认
-  // 表单没有可回填的输入。确认表单不需要带回页面加载时的校验值：被确
-  // 认的裁决写一次就不能改（submitVerdict 只在 verdict_kind 为空时写
-  // 入），页面看到的不会变成另一笔裁决；页面过期只有「已被别人确认」
-  // 与「Assignment 已不在 disputed」两种，都由 core 判 409、不写账。
+  // 脏值）抛 403，这里原样 throw 冒泡，不接成 actionData。四眼原则
+  //（#1512，#1609）：确认人是提交人本人时 core 抛
+  // DisputeSelfConfirmationError → 这里 throw 403（同样交给 root
+  // ErrorBoundary），不写账、不结案；这个检查在 core 里排在「已确认」
+  // 判断之前，所以提交人对已结案的裁决再 POST 也是 403。已结案、还没
+  // 有可确认的裁决或 Assignment 已不在 disputed 时 core 抛
+  // DisputeStateError → 409（都按 error.name 判断，不用 instanceof：理由
+  // 见下面提交裁决处的注释），不带 echo：确认表单没有可回填的输入。确认
+  // 表单不需要带回页面加载时的校验值：被确认的裁决写一次就不能改
+  //（submitVerdict 只在 verdict_kind 为空时写入），页面看到的不会变成
+  // 另一笔裁决；页面过期只有「已被别人确认」与「Assignment 已不在
+  // disputed」两种，都由 core 判 409、不写账。
   if (kind === "confirm") {
     try {
       await commands.confirmDisputeVerdict(params.assignmentId);
     } catch (error) {
       const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "DisputeSelfConfirmationError") {
+        throw data(null, { status: 403 });
+      }
       if (errorName === "DisputeStateError") {
         return data(
           { error: "conflict" } satisfies VerdictFormResult,
@@ -638,6 +655,10 @@ function SettlementRows({
  *（与落账本的 disputeSettlementEntries 同一条算法，见
  * dispute-verdict-form.ts 的 rulingSettlement），弹窗里点「确认结案」才
  * 提交 intent=confirm。门禁不在这里：非财务直接 POST 由命令层 403。
+ * 四眼原则（#1512，#1609）：selfSubmitted（裁决是本人提交的）时入口禁
+ * 用、按钮旁写明要由另一位财务确认，也不渲染确认弹窗（禁用的入口打不
+ * 开它）。提交人绕过页面直接 POST 同样被拒：core 抛
+ * DisputeSelfConfirmationError，action 映射成 403。
  */
 function ConfirmRuling({
   lang,
@@ -645,12 +666,14 @@ function ConfirmRuling({
   verdictKind,
   workerBps,
   settlement,
+  selfSubmitted,
 }: {
   lang: Lang;
   title: string;
   verdictKind: DisputeVerdictKind;
   workerBps: number | null;
   settlement: { workerCents: number; requesterCents: number };
+  selfSubmitted: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const navigation = useNavigation();
@@ -661,40 +684,48 @@ function ConfirmRuling({
       <p className="text-xs text-muted-foreground">
         {t(lang, "operator.disputeEvidence.confirm.hint")}
       </p>
-      <div>
+      <div className="flex flex-col items-start gap-2">
         <Button
           type="button"
+          disabled={selfSubmitted}
           onClick={() => setOpen(true)}
           loading={navigation.state !== "idle"}
           loadingLabel={t(lang, "operator.disputeEvidence.confirm.saving")}
         >
           {t(lang, "operator.disputeEvidence.confirm.submit")}
         </Button>
+        {selfSubmitted && (
+          <p className="text-xs text-muted-foreground">
+            {t(lang, "operator.disputeEvidence.confirm.selfSubmitted")}
+          </p>
+        )}
       </div>
-      <ConfirmDialog
-        open={open}
-        onOpenChange={setOpen}
-        title={t(lang, "operator.disputeEvidence.confirm.title")}
-        confirmLabel={t(lang, "operator.disputeEvidence.confirm.button")}
-        cancelLabel={t(lang, "common.ui.cancel")}
-        onConfirm={() =>
-          // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
-          //（不指定 action 时解析不出目标，POST 发不出去）。
-          submit({ intent: "confirm" }, { method: "post", action: "." })
-        }
-      >
-        <p>
-          {t(lang, "operator.disputeEvidence.confirm.object")}
-          <span className="font-semibold text-foreground">{title}</span>
-        </p>
-        <p>
-          {t(lang, "operator.disputeEvidence.confirm.verdict")}
-          <span className="font-semibold text-foreground">
-            {verdictLabel(lang, verdictKind, workerBps)}
-          </span>
-        </p>
-        <SettlementRows lang={lang} settlement={settlement} />
-      </ConfirmDialog>
+      {!selfSubmitted && (
+        <ConfirmDialog
+          open={open}
+          onOpenChange={setOpen}
+          title={t(lang, "operator.disputeEvidence.confirm.title")}
+          confirmLabel={t(lang, "operator.disputeEvidence.confirm.button")}
+          cancelLabel={t(lang, "common.ui.cancel")}
+          onConfirm={() =>
+            // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
+            //（不指定 action 时解析不出目标，POST 发不出去）。
+            submit({ intent: "confirm" }, { method: "post", action: "." })
+          }
+        >
+          <p>
+            {t(lang, "operator.disputeEvidence.confirm.object")}
+            <span className="font-semibold text-foreground">{title}</span>
+          </p>
+          <p>
+            {t(lang, "operator.disputeEvidence.confirm.verdict")}
+            <span className="font-semibold text-foreground">
+              {verdictLabel(lang, verdictKind, workerBps)}
+            </span>
+          </p>
+          <SettlementRows lang={lang} settlement={settlement} />
+        </ConfirmDialog>
+      )}
     </div>
   );
 }
@@ -812,6 +843,7 @@ export default function OperatorDisputeEvidencePage() {
     canOrderRework: canRework,
     splitBase,
     isFinance,
+    selfSubmitted,
     evidence,
     location,
     rejections,
@@ -924,6 +956,7 @@ export default function OperatorDisputeEvidencePage() {
               verdictKind={ruling.verdictKind}
               workerBps={ruling.workerBps}
               settlement={settlement}
+              selfSubmitted={selfSubmitted}
             />
           )}
         </div>

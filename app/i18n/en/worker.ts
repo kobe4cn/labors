@@ -62,6 +62,9 @@ export default {
   "worker.assignment.checkIn.title": "Check in",
   "worker.assignment.checkIn.photoLabel": "Photo before starting",
   "worker.assignment.checkIn.submit": "Check in",
+  // 签到未开放时的提示（#1619，GLOSSARY「Check-in」）：{time} 由调用方
+  // 替换（t 不支持插值，写法同 workerOpenPhase.opensInMinutes 的 {minutes}）。
+  "worker.assignment.checkIn.opensAt": "Check-in opens at {time}",
   "worker.assignment.evidence.title": "Completion evidence",
   "worker.assignment.evidence.photoLabel": "Completion photos",
   "worker.assignment.evidence.noteLabel": "Note",
@@ -148,6 +151,8 @@ export default {
   // worker.jobDetail.cargoSize / cargoWeight / kgUnit，不另加键。
   "worker.assignment.pickUp.title": "Pick up",
   "worker.assignment.pickUp.submit": "Pick up",
+  // 取货未开放时的提示（#1619）：{time} 由调用方替换，写法同 checkIn.opensAt。
+  "worker.assignment.pickUp.opensAt": "Pick-up opens at {time}",
   "worker.assignment.pickUp.photoLabel": "Photo at pickup",
   "worker.assignment.pickupPhoto.title": "Photo at pickup",
   "worker.assignment.pickedUpAt": "Picked up",
@@ -321,6 +326,10 @@ export default {
   "worker.me.error.invalidBankAccount":
     "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
   "worker.me.error.invalidAccountName": "Enter the account name (1–50 characters).",
+  // #1606（#1511 拆 3/3）：位数对了、但银行代码或支行号不在登记范围内。
+  // 文案是固定文字，不回显 Worker 填的账号（ADR 0015）。
+  "worker.me.error.unknownBankBranch":
+    "This bank / branch number doesn't exist. Please check it.",
   // Tier 卡片（#489）：四档名称沿用 #481 的约定；数字由组件拼
   //（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
   "worker.me.tier.section": "Tier",

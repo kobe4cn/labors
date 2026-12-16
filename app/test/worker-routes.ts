@@ -42,9 +42,11 @@ import type {
   Organization,
   PhotoStore,
   Repository,
+  TimeWindow,
   Translator,
   WorkerBankAccount,
 } from "../core/ports";
+import { checkInOpensAt } from "../core/check-in-rejected";
 
 /** repository.server / marketplace.server / translator.server 三个 mock 共享的状态。 */
 export const workerRouteState = {
@@ -100,7 +102,7 @@ export const workerRouteState = {
   // 用例只关心「没有译文」）；要断言调用 / 替换抛错实现的用例在
   // loader 第一次调用之前自己换 translator。
   translation: {
-    translator: undefined as Translator | null | undefined,
+    translator: undefined as Translator | undefined,
     cache: undefined as InMemoryTranslationCache | undefined,
     content: undefined as TranslateContent | undefined,
   },
@@ -147,7 +149,7 @@ export async function workerRouteTranslationModule() {
     getServerContentTranslator: (): TranslateContent => {
       const { translation } = workerRouteState;
       translation.content ??= createContentTranslator(
-        translation.translator ?? null,
+        translation.translator ?? new RecordingTranslator(),
         translation.cache ?? new InMemoryTranslationCache(),
       );
       return translation.content;
@@ -345,6 +347,44 @@ export async function seedOrganization(
 }
 
 /**
+ * 在「该 Job 开放签到之后」的时钟下执行 fn，结束后把钟拨回（#1617：为
+ * #1618 的「最早在 Time Window 开始前 1 小时签到」打前站，写法同 #1615
+ * 在 warranty-claim.test.ts 里的「拨过去、签完拨回」）。时钟已在开放时刻
+ * 之后的用例不动——既有流程把时钟推得更晚（自动验收、Rework 窗口），
+ * 不能拨回去；只在 now 早于开放时刻时往前拨。
+ */
+export async function atCheckInOpen<T>(
+  clock: FakeClock,
+  job: { timeWindow: TimeWindow },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const before = clock.now();
+  const opensAt = checkInOpensAt(job.timeWindow);
+  if (before.getTime() < opensAt.getTime()) {
+    clock.set(opensAt);
+  }
+  try {
+    return await fn();
+  } finally {
+    clock.set(before);
+  }
+}
+
+/**
+ * 把 Worker 路由夹具的时钟拨到该 Job 开放签到的时间（#1617）。只向前拨、
+ * 不拨回：给 POST intent=checkIn 的用例用——表单里的照片拍摄时间取
+ * clock.now()，拨钟要放在生成表单之前（写法同 app/auth/commands.test.ts
+ * 的本地同名函数）。
+ */
+export function openCheckInClock(job: { timeWindow: TimeWindow }): void {
+  const opensAt = checkInOpensAt(job.timeWindow);
+  const clock = workerRouteState.clock!;
+  if (clock.now().getTime() < opensAt.getTime()) {
+    clock.set(opensAt);
+  }
+}
+
+/**
  * 一张可抢的 Job（默认 requester-1 个人发布）：时间窗 2027-01-11T20:00–22:00Z
  * （新西兰本地 12 Jan 2027, 9:00 am – 11:00 am，NZDT +13）。地址四字段
  * 齐全——Street / Postcode 是受限字段，Worker 视角不该见到。默认带
@@ -446,7 +486,8 @@ export const REASSIGNED_REPAIR_DESCRIPTION =
 /**
  * 财务 operator-1 另派给某个 Worker 的返修单（#1593 的返修单页、#1594 的
  * 列表返修分组共用）：插一张 refused 的 Claim（原 Worker 是 worker-1，
- * assignmentId 只是夹具占位，不对应真实的 Assignment），再经 store 的
+ * assignmentId 只是夹具占位，不对应真实的 Assignment；按 Job 区分，因为
+ * 同一 Assignment 有 reassigned 的 Claim 时不许再插新 Claim，#1685），再经 store 的
  * assignRepair 派给被另派的 Worker，返修单状态 assigned。走 store 而不是
  * WarrantyClaims.assignRepair 命令：命令要真实的 Assignment 与额度，这里
  * 只需要一张 assigned 的返修单。要先挂好 workerRouteState.warrantyClaimStore
@@ -482,7 +523,7 @@ export async function seedReassignedRepair(
     },
   });
   const claim = await store.insert({
-    assignmentId: "a-1",
+    assignmentId: `a-${job.id}`,
     jobId: job.id,
     requesterId: "requester-1",
     workerId: "worker-1",

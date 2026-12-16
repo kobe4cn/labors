@@ -20,6 +20,8 @@ const zhCN: Record<keyof typeof enOperatorPayoutBatch, string> = {
   "operator.payoutBatch.column.particulars": "Particulars",
   "operator.payoutBatch.column.code": "Code",
   "operator.payoutBatch.column.reference": "Reference",
+  "operator.payoutBatch.line.branchUnregistered":
+    "银行 / 支行号不在登记范围内，打款前请人工核对",
   "operator.payoutBatch.empty.title": "这个批次没有明细。",
   "operator.payoutBatch.empty.description":
     "开始记录明细之前建的批次没有可下载的付款文件。",
@@ -32,8 +34,20 @@ const zhCN: Record<keyof typeof enOperatorPayoutBatch, string> = {
   "operator.payoutBatch.record.paid": "已转账",
   "operator.payoutBatch.record.failed": "转账失败",
   "operator.payoutBatch.record.saving": "登记中",
+  "operator.payoutBatch.batch.title": "全批登记",
+  "operator.payoutBatch.batch.description":
+    "只登记仍是「待转账」的行；已经登记过转账结果的行保持不变，计为跳过。",
+  "operator.payoutBatch.record.batchReferenceInput":
+    "银行流水号（选填，每一行都记这一个）",
+  "operator.payoutBatch.record.batchReason": "失败原因（全批用同一个原因）",
+  "operator.payoutBatch.record.batchPaid": "全批已转账",
+  "operator.payoutBatch.record.batchFailed": "全批转账失败",
+  "operator.payoutBatch.record.batchResult":
+    "已登记 {recorded} 行，跳过 {skipped} 行",
   "operator.payoutBatch.error.reasonRequired":
     "登记「转账失败」必须填写原因。",
+  "operator.payoutBatch.error.batchReasonRequired":
+    "登记「全批转账失败」必须填写原因。",
   "operator.payoutBatch.error.invalidInput":
     "填写的内容不合法，请检查银行流水号和失败原因后重试。",
   "operator.payoutBatch.error.alreadyRecorded":

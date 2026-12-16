@@ -1,5 +1,9 @@
 // Grab 与 Assignment 履约（Check-in、Completion Evidence）及查询的命令（#466 从 marketplace.ts 拆出）。
 
+import {
+  CheckInTooEarlyError,
+  checkInOpensAt,
+} from "../check-in-rejected";
 import { validCredentialTypeIdsFor } from "../credential";
 import { missingCredentials } from "../credential-requirement";
 import { validateCompletionNote } from "../completion-note";
@@ -18,7 +22,7 @@ import type {
   RatingSide,
 } from "../ports";
 import { checkCapturedAt } from "../photo-capture-time";
-import { validateCompletionPhotos } from "../photo-limits";
+import { validateBeforePhotos, validateCompletionPhotos } from "../photo-limits";
 import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "../rating";
 import {
   abandonmentSeverity,
@@ -168,7 +172,10 @@ export interface AssignmentCommands {
   ): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
-   * 张，#408）：grabbed → checkedIn。0 张抛
+   * 张，#408）：grabbed → checkedIn。签到时刻早于 Time Window 开始前 1
+   * 小时（开放时刻）抛 CheckInTooEarlyError（带 opensAt，#1618）——严格
+   * 早于才拒，恰在开放时刻放行，窗口已开始或已结束的迟到签到不拦；
+   * 0 张抛
    * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
    * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409）；缺拍摄时间（含
    * Uint8Array / string 原始形式）抛 EvidenceRejectedError("capturedAtMissing"，
@@ -565,6 +572,25 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           `assignment ${assignmentId} in status ${current.status} cannot be checked in by worker ${workerId}`,
         );
       }
+      // 签到时间（#1618）：早于 Time Window 开始前 1 小时（开放时刻）
+      // 整单拒绝。核对要在照片张数、拍摄时间、定位与上传之前，被拒时
+      // 不留任何写入；错误只带 opensAt（由 Time Window 推出，不是提交
+      // 值，#49 / #40 的定位隐私约定）。严格小于才拒：恰在开放时刻放
+      // 行，窗口已开始或已结束的迟到签到不拦（现状不变，签到是否落
+      // 在窗口内仍由 callOutFeeFor 判定）。送货类 Job 的取货走同一个
+      // 命令（取货时间就是 checkedInAt），规则自动适用。
+      const job = await repo.getJob(current.jobId);
+      if (job === undefined) {
+        throw new Error(`job ${current.jobId} not found`);
+      }
+      const opensAt = checkInOpensAt(job.timeWindow);
+      if (clock.now().getTime() < opensAt.getTime()) {
+        throw new CheckInTooEarlyError(opensAt);
+      }
+      // 张数上限与元素形状（#1404，与完工 #138 同一规则）在下限之前
+      // 核对：先查上限再查下限，与完工先 validateCompletionPhotos 再查
+      // 最少张数的顺序一致。被拒时不留任何写入。
+      validateBeforePhotos(input.beforePhotos);
       // 张数下限（#408：至少 1 张）在定位校验、上传之前：被拒时不能留
       // 任何写入。新数据只写 beforePhotoRefs，不再设旧列 beforePhotoRef
       // （#20 人工决定 3-B：旧列保留不动）。

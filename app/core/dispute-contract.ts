@@ -469,6 +469,71 @@ export function disputeStoreContract(
       expect(await handle.ledger()).toHaveLength(before.length + entries.length);
     });
 
+    it("confirmWithEntries：确认人就是提交人时返回 undefined，记录、账本与败诉事件都不动（#1608 四眼原则，验收标准 1）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      const submitted = await store.get("assignment-1");
+      const before = await handle.ledger();
+      const entries = settlementEntries(newRecord("assignment-1"));
+
+      const next = await store.confirmWithEntries(
+        "assignment-1",
+        {
+          confirmedBy: "operator-1",
+          confirmedAt: CONFIRMED_AT,
+          resolvedAt: CONFIRMED_AT,
+        },
+        entries,
+        { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
+      );
+
+      expect(next).toBeUndefined();
+      // 提交留痕原样还在、裁决仍待确认：确认留痕一个字段都没写
+      const after = await store.get("assignment-1");
+      expect(after).toEqual(submitted);
+      expect(after?.verdictKind).toBe("refundRequester");
+      expect(after?.submittedBy).toBe("operator-1");
+      expect(after?.submittedAt).toEqual(SUBMITTED_AT);
+      expect(after?.confirmedBy).toBeUndefined();
+      expect(after?.confirmedAt).toBeUndefined();
+      expect(after?.resolvedAt).toBeUndefined();
+      expect(await handle.ledger()).toEqual(before);
+      // 败诉事件与确认在同一事务里：确认被拒，事件也不留
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([]);
+    });
+
+    it("confirmWithEntries：提交人缺失的记录（对应 PG 的 submitted_by 为 NULL）同样返回 undefined——四眼无从核对，按拒绝处理（#1608）", async () => {
+      await store.create({
+        ...newRecord("assignment-1"),
+        verdictKind: "payWorker",
+        submittedAt: SUBMITTED_AT,
+      });
+      const before = await handle.ledger();
+      const entries = settlementEntries(newRecord("assignment-1"));
+
+      const next = await store.confirmWithEntries(
+        "assignment-1",
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt: CONFIRMED_AT,
+          resolvedAt: CONFIRMED_AT,
+        },
+        entries,
+      );
+
+      expect(next).toBeUndefined();
+      const record = await store.get("assignment-1");
+      expect(record?.verdictKind).toBe("payWorker");
+      expect(record?.confirmedBy).toBeUndefined();
+      expect(record?.confirmedAt).toBeUndefined();
+      expect(record?.resolvedAt).toBeUndefined();
+      expect(await handle.ledger()).toEqual(before);
+    });
+
     it("并发两次 confirmWithEntries：恰好一次成功，账本只多一组分录", async () => {
       await store.create(newRecord("assignment-1"));
       await store.submitVerdict("assignment-1", {

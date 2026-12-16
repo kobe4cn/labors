@@ -2,6 +2,7 @@
 // （#466 从 ports.ts 拆出）。
 
 import type { EquipmentId } from "../equipment";
+import type { WorkerTierStats } from "./assignment";
 
 /**
  * Worker Credential 的状态（#494，GLOSSARY「Credential」）：申请提交后
@@ -73,11 +74,43 @@ export interface WorkerProfile {
 
 /**
  * Worker 的收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
- * 按 userId 覆盖保存。accountNumber 是 parseNzBankAccount 规范化后的
- * `BB-bbbb-AAAAAAA-SSS`；完整账号与户名是隐私数据，不进日志、不进错误
- * 信息，只有财务路由与导出能读完整账号，页面只显示掩码。
+ * 按 userId 覆盖保存。完整账号与户名是隐私数据，不进日志、不进错误
+ * 信息；普通读取（get / list / save）只给掩码 accountNumberMasked
+ * （maskNzBankAccount 的结果），完整账号只经 listWorkerBankAccountsForPayout
+ * 读取，类型上就隔开（#1463）：把这个类型的值传给打款在编译期报错。
  */
 export interface WorkerBankAccount {
+  userId: string;
+  accountName: string;
+  accountNumberMasked: string;
+  updatedAt: Date;
+}
+
+/**
+ * 一个 Worker 的 Tier 输入（#1611）：判档位要的统计与 Credential，
+ * 分别同 workerTierStats 与 listWorkerCredentials 的返回。只给
+ * 「全体 Worker 里有没有高 Tier 的人」这类批量判定用（Tier 判定本身
+ * 是纯函数 tierOf，与时间相关的 Credential 有效性由调用方算）。
+ */
+export interface WorkerTierInput {
+  userId: string;
+  stats: WorkerTierStats;
+  credentials: WorkerCredential[];
+}
+
+/** saveWorkerBankAccount 的入参（#1461）：账号必须是规范化后的值，仓库写入时加密。 */
+export interface WorkerBankAccountInput {
+  userId: string;
+  accountName: string;
+  accountNumber: string;
+}
+
+/**
+ * 给打款用的 Worker 银行账户（#1461，ADR 0015）：accountNumber 是解密后的
+ * 完整账号，只有 listWorkerBankAccountsForPayout 返回这个类型。它是隐私
+ * 数据：不进日志、不进错误信息，只交给财务路由和付款文件生成。
+ */
+export interface WorkerBankAccountForPayout {
   userId: string;
   accountName: string;
   accountNumber: string;
@@ -98,23 +131,49 @@ export interface WorkerProfileRepository {
    */
   listWorkerProfiles(): Promise<WorkerProfile[]>;
   /**
+   * 全部有 Worker 资料的人的 Tier 输入，一次查完（#1611）：每个有资料的
+   * 人一条，stats 口径同逐人调 workerTierStats（没有 accepted Assignment
+   * 与评分的是零统计），credentials 同 listWorkerCredentials（按插入
+   * 顺序，没有的是空数组）。没有 Worker 资料的人不在返回里，他们的
+   * Assignment、评分、Credential 也不带。顺序不做保证，调用方别依赖。
+   * 查库次数固定、不随 Worker 数增长：发布与加价重开时判「有没有
+   * Priority 候选」用它，不逐人查。返回完整记录（含 photoRef、
+   * licenceNumber），隐私数据不进日志。
+   */
+  listWorkerTierInputs(): Promise<WorkerTierInput[]>;
+  /**
    * Worker 收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
-   * 没存过时返回 undefined。完整账号只给财务路由和导出读，页面上用
-   * maskNzBankAccount 掩码后展示。
+   * 没存过时返回 undefined。普通读取只返回掩码（#1463）：完整账号只给
+   * listWorkerBankAccountsForPayout，页面直接显示这里的 accountNumberMasked。
    */
   getWorkerBankAccount(userId: string): Promise<WorkerBankAccount | undefined>;
   /**
    * 覆盖保存 Worker 收款银行账户，记录传入的 updatedAt（at）。账号与户名
    * 已由调用方校验（parseNzBankAccount / parseBankAccountName），仓库不查。
-   * 用户不存在时抛错，错误信息只带 userId，不带账号、户名，也不挂底层
-   * cause（数据库报错带查询参数）。
+   * 写入时加密（以 userId 作 AAD）并写掩码（#1461）：账号不是规范化后的
+   * 值时抛错、不写入。返回值同样只带掩码、不带完整账号（#1463）。用户
+   * 不存在时抛错，错误信息只带 userId，不带账号、户名，也不挂底层 cause
+   * （数据库报错带查询参数）。用户不存在且账号也不规范时，两个实现的
+   * 报错不同（#1646）：PG 先加密（见 postgres-repository 的实现），报的
+   * 是加密错误；InMemory 先查 users，报的是 user not found。契约只能断言
+   * 共有的部分：两者都抛错、不写入，错误里不带账号和户名。
    */
   saveWorkerBankAccount(
-    account: Omit<WorkerBankAccount, "updatedAt">,
+    account: WorkerBankAccountInput,
     at: Date,
   ): Promise<WorkerBankAccount>;
-  /** 一次查出全部已保存的 Worker 银行账户；顺序不做保证，调用方别依赖。 */
+  /** 一次查出全部已保存的 Worker 银行账户，只带掩码（#1463）；顺序不做保证，调用方别依赖。 */
   listWorkerBankAccounts(): Promise<WorkerBankAccount[]>;
+  /**
+   * 唯一的解密读取入口（#1461，ADR 0015）：一次查出全部 Worker 银行账户，
+   * accountNumber 是解密后的完整账号。完整账号只有这一个读取入口（#1463）：
+   * 只给财务路由和付款文件生成用，页面和别的调用方用 get / list 的掩码。
+   * 一次查询读完，查库次数不随行数增长；完整账号从密文解出（#1669 起库里
+   * 只有密文和掩码，没有明文列）。密钥不对、密文被改动时抛错：固定文案，
+   * 不带账号，也不挂 cause。
+   * 顺序不做保证，调用方别依赖。
+   */
+  listWorkerBankAccountsForPayout(): Promise<WorkerBankAccountForPayout[]>;
   /**
    * 新 Job 推送的去重记录（#648）：同一 (jobId, workerId) 只推一次，
    * 用 insert … on conflict do nothing 抢占，抢到返回 true。带

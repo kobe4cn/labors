@@ -23,6 +23,7 @@ import {
 import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
+import { EQUIPMENT_IDS } from "../app/core/equipment";
 import type { GeoFix } from "../app/core/ports";
 import {
   formatDateTime,
@@ -30,11 +31,13 @@ import {
   localDayKey,
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
-import { pool, repo, warrantyClaims } from "./support/db";
+import { tierForWorker } from "../app/core/tier";
+import { moveJobStartToSoon, pool, repo, warrantyClaims } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
+import { submitNativeForm } from "./support/native-form";
 import { fullPageScreenshot } from "./support/screenshot";
 import {
   abandon,
@@ -66,13 +69,67 @@ import {
 } from "./support/flow";
 
 const REQUESTER_PHONE = "+64210000001";
+
+/**
+ * Requester 直接 POST 发起 Warranty Claim（#1685 票面：「Requester 直接
+ * POST raiseWarrantyClaim」）。走页面所在 context 的 request（带同一份
+ * 登录 cookie，页面须已打开站内地址），不跟随重定向：成功是 302 回详情页，被挡是 409 并重渲染
+ * 本页、带「已有 Claim」的提示。
+ */
+async function postRaiseWarrantyClaim(
+  page: Page,
+  detailUrl: string,
+  description: string,
+): Promise<{ status: number; location: string | undefined; body: string }> {
+  const response = await page.request.post(detailUrl, {
+    form: { intent: "raiseWarrantyClaim", description },
+    // 同浏览器的同源表单提交一样带上 Origin：构建里的 allowedActionOrigins
+    // 校验没有 / 不匹配 Origin 的 action 请求会回 403。
+    headers: { Origin: new URL(page.url()).origin },
+    maxRedirects: 0,
+  });
+  return {
+    status: response.status(),
+    location: response.headers()["location"],
+    body: await response.text(),
+  };
+}
+
+/** 某个 Assignment 下全部 Claim 的 [id, status]，按发起先后（#1685）。 */
+async function claimStatusesOf(
+  assignmentId: string,
+): Promise<Array<[string, string]>> {
+  const { rows } = await pool.query<{ id: string; status: string }>(
+    `select id, status from warranty_claims
+      where assignment_id = $1
+      order by raised_at, id`,
+    [assignmentId],
+  );
+  return rows.map((row) => [row.id, row.status]);
+}
+
+/** 发起被挡（409 alreadyOpen）时页面上的提示（en）。 */
+const ALREADY_OPEN_MESSAGE =
+  "This job already has a Warranty Claim. Refresh to see its status.";
 const WORKER_PHONE = "+64210000002";
 // worker-2（#235）：看「已被抢走」的第二个 Worker，自己占一个 context，
 // 整场只登录一次（发码 60 秒限频）。
 const WORKER2_PHONE = "+64210000003";
+// #1620 的第三个 Worker：跑到整场最后，worker-1 名下未结的单已到 Tier
+// 并发上限（#1177 用例占掉最后一个名额）、worker-2 又被 #898 的三次放弃
+// 暂停抢单，两个共享会话都抢不了新单；照 role-home.spec 的写法用 repo
+// 现建成 Worker（login 辅助的表单不带 role 字段，全新号码会停在登录页
+// 的选角色一步）。号段按 logout.spec 的约定从 +64210000099 往下排，
+// …000090–…000099 已被本文件与 role-home.spec 的现建账号占满（如
+// …000097 是越权访问用例现建的 outsider Requester），从 …000089 接着排。
+const WORKER3_PHONE = "+64210000089";
 // seed 只建 requester-1（app/db/seed.ts）：现建第二个 Requester，用来断言
 // 「别人的单」对 requester-1 是 404。号码取 E.164 且不在 seed 里。
 const OTHER_REQUESTER_PHONE = "+64210000099";
+// #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
+// 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
+// 库、不计尝试次数，用几次都不影响别的账号。
+const NO_CHALLENGE_PHONE = "021 999 0001";
 
 // #1213 在 Worker 详情页发起 Dispute 时写的说明，分两段（#1328 / #1374：
 // 说明可以分行写，两段之间是 LF）。#810（Operator 证据页）和 #1330
@@ -488,6 +545,52 @@ test.describe.serial("主链路", () => {
     } finally {
       await anonymous.close();
     }
+  });
+
+  // 登录页的 dev 取码提示（#1610）：#1507 起 dev 不再把验证码打到服务器日志，
+  // 提示改成用 scripts/dev-login-code-cli.ts 取码。e2e 跑的是生产构建
+  // （e2e/run.ts），这里锁的是「生产构建看不到这句」这一半；dev 下提示存在、
+  // 文案含 dev-login-code-cli 由渲染测试锁住（app/routes/login.render.test.tsx）。
+  // 排在 Requester 登录之前——此刻 requesterPage 还没有会话 cookie。
+  test("登录页验证码步骤：生产构建不显示 dev 取码提示（#1610）", async () => {
+    const page = requesterPage!;
+    // 生产构建下发码必然失败（见下一个用例的 sms_failed），从 UI 进不了验证码
+    // 步骤；改成提交一个错误的验证码：NO_CHALLENGE_PHONE 没有挑战，action 回
+    // no_challenge 并留在验证码步骤。
+    async function openCodeStep(noChallengeError: string) {
+      await page.goto("/login");
+      await submitNativeForm(page, "/login", {
+        intent: "verify",
+        phone: NO_CHALLENGE_PHONE,
+        code: "000000",
+        redirectTo: "/",
+      });
+      // 先确认确实停在验证码步骤：下面的否定断言才不会空过。
+      await expect(page.locator('input[name="code"]')).toBeVisible();
+      await expect(page.getByRole("alert")).toHaveText(noChallengeError);
+    }
+
+    await openCodeStep("No code was found for this number. Request a new one.");
+    await expect(page.getByTestId("login-dev-hint")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(
+      /dev-login-code-cli|Dev environment/,
+    );
+    await fullPageScreenshot(page, "test-results/login-1610-code-step-prod-en.png");
+
+    // 未登录时界面语言读 lang cookie，switchLang 走真实的 /lang action 写它。
+    await switchLang(page, "zh-CN", "/");
+    await openCodeStep("没有找到验证码，请重新获取。");
+    await expect(page.getByTestId("login-dev-hint")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(
+      /dev-login-code-cli|开发环境/,
+    );
+    await fullPageScreenshot(
+      page,
+      "test-results/login-1610-code-step-prod-zh-CN.png",
+    );
+
+    // 切回 en，不把语言偏好漏给后面的步骤（写法同 #572 用例）。
+    await switchLang(page, "en", "/");
   });
 
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
@@ -907,13 +1010,16 @@ test.describe.serial("主链路", () => {
   // 表的 names，不走 i18n 字典，ADR 0008）。与 #383 同理：生产构建没有
   // 支付网关，UI 发不了单（发布结果的断言在路由测试），这里看渲染与
   // 双语显示名；勾选 → 确认的 hidden 字段由浏览器验收在开发服务上覆盖。
+  // 计数按 value 过滤掉 test- 前缀的行（#493 在复用库留下的类型，
+  // credential_types 不在清库范围）：发布页会把这个列表整个渲染出来，
+  // 只数预置的五个。
   test("发布页：五个 Credential 复选框按语言显示名称（#500）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
 
     await expect(page.getByText("Required credentials")).toBeVisible();
     await expect(
-      page.locator('input[name="requiredCredentials"]'),
+      page.locator('input[name="requiredCredentials"]:not([value^="test-"])'),
     ).toHaveCount(5);
     for (const name of [
       "Licensed Electrician",
@@ -1101,6 +1207,124 @@ test.describe.serial("主链路", () => {
     const requests = (await stubRequests()).slice(requestsBefore.length);
     expect(requests).toContain("/api/nz/address/autocomplete");
     expect(requests.filter((pathname) => pathname.includes("?"))).toEqual([]);
+  });
+
+  // #1612（#1540 部分 2）：确认步骤的「Expected to go public」按这张单
+  // 实际会有的候选算。e2e 只跑 seed.ts：requester-1 没有 Favorite，
+  // worker-1/2 都是 newcomer（senior 要 50 单）——两段都没有候选，显示
+  // 「发布后立即公开」，不再按上限估计到 now + 40 分钟。生产构建没有
+  // 支付网关、页面没有提交按钮：用不带 intent 的 requestSubmit() 进
+  // review（同上面 #1358 用例）。
+  test("发布页确认步骤：两段都没有候选时显示「发布后立即公开」（#1612）", async () => {
+    const page = requesterPage!;
+
+    /** 填一张 plumbing / Ōtāhuhu 的最小表单（label 随界面语言变）。 */
+    async function fillAndSubmitToReview(lang: "en" | "zh-CN") {
+      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+      const labels =
+        lang === "en"
+          ? {
+              title: "Job title",
+              description: "Description",
+              street: "Street address",
+              suburb: "Suburb",
+              city: "City",
+              postcode: "Postcode",
+              price: "Job price",
+            }
+          : {
+              title: "工单标题",
+              description: "工单描述",
+              street: "街道地址",
+              suburb: "城区",
+              city: "城市",
+              postcode: "邮编",
+              price: "工单价格",
+            };
+      await page.getByLabel(labels.title).fill("Public at once e2e");
+      await page
+        .getByLabel(labels.description)
+        .fill("No favorites, no senior workers yet.");
+      // select 的 label 也随语言变，改按 name 定位（同上面送货字段用例）。
+      await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      await page.getByLabel(labels.street).fill("1 Main St");
+      await page.getByLabel(labels.suburb, { exact: true }).fill("Ōtāhuhu");
+      await page.getByLabel(labels.city, { exact: true }).fill("Auckland");
+      await page.getByLabel(labels.postcode).fill("1062");
+      await page.getByLabel(labels.price).fill("150");
+      const submitted = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      expect((await submitted).status()).toBe(200);
+      await page.waitForLoadState("networkidle");
+    }
+
+    // en：进入确认步骤，行值是「As soon as it's posted」，没有时刻。
+    await fillAndSubmitToReview("en");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    const publicAtLabelEn = page.getByText("Expected to go public", {
+      exact: true,
+    });
+    await expect(publicAtLabelEn).toHaveCount(1);
+    const rowEn = page.locator("div.flex.items-baseline", {
+      hasText: "Expected to go public",
+    });
+    await expect(rowEn).toContainText("As soon as it's posted");
+    // 上限估计会显示「now + 40 分钟」的具体时刻；立即公开没有时刻（行里
+    // 不出现数字）。行已断言可见，否定断言不会空过。
+    expect(await rowEn.innerText()).not.toMatch(/\d/);
+    // 票面 Browser check 截图：桌面 1280 英文。
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-1612-review-public-at-en.png",
+    );
+
+    // zh-CN：切语言回发布页重填，行值是「发布后立即公开」。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await fillAndSubmitToReview("zh-CN");
+    await expect(
+      page.getByText("确认发布", { exact: true }),
+    ).toBeVisible();
+    const publicAtLabelZh = page.getByText("预计公开时间", { exact: true });
+    await expect(publicAtLabelZh).toHaveCount(1);
+    const rowZh = page.locator("div.flex.items-baseline", {
+      hasText: "预计公开时间",
+    });
+    await expect(rowZh).toContainText("发布后立即公开");
+    expect(await rowZh.innerText()).not.toMatch(/\d/);
+    // 票面 Browser check 截图：桌面 1280 中文。
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-1612-review-public-at-zh-CN.png",
+    );
+
+    // 票面 Browser check 截图：390 宽手机一张（确认步骤仍在，改视口即
+    // 走响应式布局），截完恢复。
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await fullPageScreenshot(
+        page,
+        "test-results/new-job-1612-review-public-at-zh-CN-390.png",
+      );
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+
+    // 切回 en，不把语言偏好漏给后面的步骤（同 #362 / #1182 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toHaveCount(0);
   });
 
   // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
@@ -3723,7 +3947,28 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     const formsJob = await publishE2eJob("requester-1", "E2E worker forms job");
     const formsAssignment = await grab("worker-1", formsJob.id);
+    // #1619：还没到可签到时间（publishE2eJob 的开始时间在一天后）时，签到
+    // 按钮置灰并提示可签到时间（跨天带日期）。
     await page.goto(`/worker/assignments/${formsAssignment.id}`);
+    const checkInButton = page.getByRole("button", {
+      name: "Check in",
+      exact: true,
+    });
+    await expect(checkInButton).toHaveCount(1);
+    await expect(checkInButton).toBeDisabled();
+    await expect(
+      page.getByText(
+        /^Check-in opens at \d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+      ),
+    ).toBeVisible();
+    // 页面点击签到不经 flow.checkIn（#1616）：grab 之后先把 Time Window
+    // 挪近，#1618 上线「最早在 Time Window 开始前 1 小时签到」后才不会被拒。
+    // 挪近后刷新：按钮可用、提示消失（#1619）。
+    await moveJobStartToSoon(formsJob.id);
+    await page.goto(`/worker/assignments/${formsAssignment.id}`);
+    await expect(checkInButton).toHaveCount(1);
+    await expect(checkInButton).toBeEnabled();
+    await expect(page.getByText(/^Check-in opens at /)).toHaveCount(0);
 
     const items = page.locator("ol li");
     // 1. 到场签到：上传一张 jpg 开工前照片（表单卡片消失、Timeline 已签到
@@ -3882,6 +4127,8 @@ test.describe.serial("主链路", () => {
       "delivery",
     );
     const deliveryAssignment = await grab("worker-1", deliveryJob.id);
+    // 同上（#1616）：页面点「Pick up」签到前先挪近 Time Window。
+    await moveJobStartToSoon(deliveryJob.id);
     await page.goto(`/worker/assignments/${deliveryAssignment.id}`);
 
     // Acceptance 之前的送货信息（restricted 字段对本单 Worker 下发；
@@ -4768,8 +5015,9 @@ test.describe.serial("主链路", () => {
   // 数据隔离：e2e 清库不清 credential_types（PRESERVED_TABLES，#492 预置
   // 只在迁移里），id 带 Date.now 后缀，并以 test- 开头：复用库也是 Vitest
   // 的测试库，postgres-repository.test.ts 的预置断言按 test- 前缀过滤残留
-  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，没有别的步骤
-  // 消费这个列表，不需要恢复。排序断言只比五个预置类型的相对顺序，
+  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，不需要恢复——
+  // 发布页（#500）会把这个列表整个渲染出来，它的计数按 value 过滤
+  // test- 前缀。排序断言只比五个预置类型的相对顺序，
   // 不锁绝对行号（复用库里可能有历史残留行）。
   test("Operator 维护 Credential 类型：预置列表、新增、停用 / 启用、重复 id 报错（#493）", async () => {
     const suffix = Date.now().toString(36);
@@ -5352,10 +5600,19 @@ test.describe.serial("主链路", () => {
   });
 
   // 未结 Recovery 余额（#334，票面 Browser check）：种子数据与主链路都
-  // 不产生 Recovery，直接记一条 Guarantee 赔付会写的 RECOVERY 账。有欠款
-  // 的 worker-1 在「我的工单」看到「待扣回金额」与金额（zh / en 都看），
-  // 无欠款的 worker-2 不出现这段提示。
+  // 不产生 Recovery，照 Guarantee 赔付的真实记账记一对账：GUARANTEE →
+  // REQUESTER（赔付）与 RECOVERY:<原w> → GUARANTEE（记回）各一条，净额
+  // 恒为 0（app/core/reconciliation.ts 的口径）。只记 RECOVERY 半边的
+  // 话 GUARANTEE 余额永久差着这一条，排在后面的 payout-walkthrough
+  // 对账页四组差异全 0 的断言（#1634）会被它带红。
   test("worker-1 我的工单：显示未结 Recovery 余额，无欠款的 Worker 不显示（#334）", async () => {
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 1234,
+      memo: "Guarantee payout for warranty claim (e2e fixture)",
+    });
     await repo.appendLedgerEntry({
       at: new Date(),
       from: "RECOVERY:worker-1",
@@ -6766,6 +7023,14 @@ test.describe.serial("主链路", () => {
     await expect(
       nav.getByRole("link", { name: "Recovery", exact: true }),
     ).toHaveCount(0);
+    // #1498：general 的侧栏同样没有对账入口（finance 在 #374 的 Payout
+    // 用例里从这个入口进对账页）。
+    await expect(
+      nav.getByRole("link", { name: "Reconciliation", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      nav.locator('a[href="/operator/reconciliation"]'),
+    ).toHaveCount(0);
 
     const response = await page.goto("/operator/recoveries");
     expect(response?.status()).toBe(403);
@@ -6811,6 +7076,87 @@ test.describe.serial("主链路", () => {
     await expect(
       financeNav.getByRole("link", { name: "Dispute", exact: true }),
     ).not.toHaveAttribute("aria-current", "page");
+
+    // #1498（票面 Browser check）：从侧栏「Reconciliation」进对账页。入口
+    // 唯一，点开后它是当前项，「Payouts & reconciliation」不再高亮。
+    const reconciliationLink = financeNav.getByRole("link", {
+      name: "Reconciliation",
+      exact: true,
+    });
+    await expect(reconciliationLink).toHaveCount(1);
+    await reconciliationLink.click();
+    await expect(page).toHaveURL(/\/operator\/reconciliation$/);
+    await expect(reconciliationLink).toHaveAttribute("aria-current", "page");
+    await expect(
+      financeNav.getByRole("link", { name: "Payouts & reconciliation" }),
+    ).not.toHaveAttribute("aria-current", "page");
+    // 四组标题都在，按页面顺序；#1448 之后 Recovery 的后面还有一组
+    //「缺银行账户的待付」。
+    const groupTitles = [
+      "Payouts pending transfer",
+      "Paid out",
+      "Guarantee",
+      "Recovery",
+      "Payables waiting on a bank account",
+    ];
+    for (const title of groupTitles) {
+      await expect(
+        page.getByRole("heading", { level: 2, name: title, exact: true }),
+      ).toBeVisible();
+    }
+    await expect
+      .poll(() => page.locator("main h2").allTextContents())
+      .toEqual(groupTitles);
+    const group = (title: string) =>
+      page.locator("main div.rounded-card").filter({
+        has: page.getByRole("heading", { level: 2, name: title, exact: true }),
+      });
+    // 主链路此刻还没有打款，四组都对得上：#334 的夹具照 Guarantee 赔付
+    // 的真实记账记了一对账（GUARANTEE → REQUESTER 与 RECOVERY → GUARANTEE
+    // 各一条），GUARANTEE 净额为 0，整页没有「Difference found」。
+    for (const title of [
+      "Payouts pending transfer",
+      "Paid out",
+      "Guarantee",
+      "Recovery",
+    ]) {
+      await expect(group(title)).toHaveCount(1);
+      await expect(group(title).getByText("Difference found")).toHaveCount(0);
+    }
+    await expect(page.getByText("Difference found")).toHaveCount(0);
+
+    // #1448：worker-1 有应付（第一张 Job 的 NZ$120.00）但还没有银行账户，
+    // 不入批、统计卡也不计（#1309），财务在对账页的最后一组看得到：一行
+    // 是这位 Worker 和金额，末行是合计。这一组只是清单，没有对照值，
+    // 不标红——整页仍然没有「Difference found」（上面的四组注释）。
+    const waiting = group("Payables waiting on a bank account");
+    await expect(waiting).toHaveCount(1);
+    const waitingRows = waiting.getByRole("table").locator("tbody tr");
+    await expect(waitingRows).toHaveCount(2);
+    await expect(waitingRows.nth(0).locator("td")).toHaveText([
+      "Worker 1",
+      "NZ$120.00",
+    ]);
+    await expect(waitingRows.nth(1).locator("td")).toHaveText([
+      "Total",
+      "NZ$120.00",
+    ]);
+    await expect(waiting.getByText("Difference found")).toHaveCount(0);
+    await expect(page.getByText("Difference found")).toHaveCount(0);
+
+    // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
+    await financeNav
+      .getByRole("link", { name: "Payouts & reconciliation" })
+      .click();
+    await expect(page).toHaveURL(/\/operator\/payouts$/);
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name: "Payouts & reconciliation",
+        exact: true,
+      }),
+    ).toBeVisible();
+
     // 三张统计卡只算入批的行（有银行账户的 Worker）：worker-1 此刻不在
     // 其中，待打款 NZ$0.00、Worker 0；上次打款占位。数值按卡片里的第二个
     //<p> 取，不按文本找 0 / 1。
@@ -6846,7 +7192,16 @@ test.describe.serial("主链路", () => {
   // 清掉，不影响 #376 的 Payout 断言。
   test("Recovery 页：finance 核销 / 催收中 / 收回，全额后行消失（#1026）", async () => {
     const page = operatorPage!;
-    // operator-1（finance，#374 用例末已登录）。
+    // operator-1（finance，#374 用例末已登录）。欠款照 Guarantee 赔付的
+    // 真实记账记一对账（#334 用例同款，GUARANTEE 净额恒为 0），只记
+    // RECOVERY 半边会留在对账页的 Guarantee 组里带红后面的 spec。
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 5000,
+      memo: "Guarantee payout for operator recoveries page (e2e fixture)",
+    });
     await repo.appendLedgerEntry({
       at: new Date(),
       from: "RECOVERY:worker-2",
@@ -7154,8 +7509,15 @@ test.describe.serial("主链路", () => {
     await expect(batchLink).toHaveCount(1);
     await expect(batchLink).toHaveText(`P${payout.seq}`);
     await expect(batchLink).toHaveAttribute("href", batchPath);
-    await batchLink.evaluate((link) => link.focus());
-    await expect(batchLink).toBeFocused();
+    // Esc 关 dialog 时浏览器按规范先同步把焦点还给历史行，Drawer 的
+    // onClose 在异步派发的 close 事件里再还焦一次；第二次可能晚于下面的
+    // focus()，把焦点抢回历史行后没人再动它，toBeFocused 就一直不成立
+    // （偶发，#1578）。单次断言挡不住这个后到事件，改成「聚焦 + 短超时
+    // 断言」整体重试：被抢走就再聚焦一次。
+    await expect(async () => {
+      await batchLink.evaluate((link) => link.focus());
+      await expect(batchLink).toBeFocused({ timeout: 500 });
+    }).toPass();
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL(batchUrl, { timeout: 1500 }).catch(async () => {
       await page.keyboard.press("Enter");
@@ -7196,6 +7558,9 @@ test.describe.serial("主链路", () => {
     ].entries()) {
       await expect(batchCells.nth(index)).toHaveText(text);
     }
+    // 账号在登记范围内的行（12-3456）不标「银行 / 支行号不在登记范围内」
+    // （#1605）：上面账号格恰好是账号本身，全页也没有这个标记。
+    await expect(page.getByTestId("branch-unregistered-badge")).toHaveCount(0);
     // 待转账的行有两个登记表单（#1441），各带自己的 hidden intent 与这一行
     // 的 lineId；「已转账」只收流水号、「转账失败」只收原因（已转账带原因
     // core 判 400）。登记步骤本身在 #1295 之后的 #1441 用例。
@@ -7297,6 +7662,105 @@ test.describe.serial("主链路", () => {
     // 生产构建也渲染执行按钮（#1309，不再看网关）；应付已清零，此刻不可用。
     await expect(runButton).toBeVisible();
     await expect(runButton).toBeDisabled();
+  });
+
+  // #1396（票面 Browser check 的沉淀）：打款页三处名字（缺银行账户名单、
+  // 历史行执行人、抽屉 Worker 列）按 displayName → 种子账号预置名 → 用户
+  // id 本身的顺序取，不显示「Unknown user」，也不显示手机号（脱敏的也
+  // 不显示）。接 #376 的用例：此刻应付已清零、历史里有 operator-1 建的
+  // 一批（worker-1 一行）。缺账户名单用两个现建的非种子 Worker：一个设了
+  // 姓名、一个没有姓名，各记一笔 Additional Bonus 的应付（BONUS →
+  // PAYABLE，additional-bonus.ts 的同款记账），都没有银行账户。收尾时
+  // 记反向分录把应付冲回 0、清掉写入的姓名：两个 Worker 不再出现在缺账户
+  // 名单里，后面用例看到的打款页、对账页不变。
+  test("Payout 页名字：缺银行账户名单、执行人、抽屉按 displayName → 种子预置名 → 用户 id 显示，没有 Unknown user 和手机号（#1396）", async () => {
+    const page = operatorPage!;
+    // operator-1（finance，#374 用例末已登录）。
+    const namedPhone = "+64210000991";
+    const unnamedPhone = "+64210000992";
+    const named = await repo.createUser({ phone: namedPhone, role: "worker" });
+    const unnamed = await repo.createUser({ phone: unnamedPhone, role: "worker" });
+    await repo.updateUserDisplayName(named.id, "Aroha Ngata");
+    const bonusIds = [named.id, unnamed.id];
+    for (const workerId of bonusIds) {
+      await repo.appendLedgerEntry({
+        at: new Date(),
+        from: "BONUS",
+        to: `PAYABLE:${workerId}`,
+        amount: 500,
+        memo: "Additional Bonus for payout names (e2e fixture #1396)",
+      });
+    }
+    try {
+      await page.goto("/operator/payouts");
+      // 缺账户名单按 workerId 排序（splitPayoutPlan 沿用 planPayout 的
+      // localeCompare 顺序）：有姓名的显示姓名，没有姓名的非种子账号显示
+      // 它的 id。
+      const missing = page
+        .getByRole("alert")
+        .filter({ hasText: "Missing bank account" });
+      await expect(missing).toHaveCount(1);
+      const expectedMissing = [...bonusIds]
+        .sort((a, b) => a.localeCompare(b))
+        .map((id) => (id === named.id ? "Aroha Ngata" : unnamed.id));
+      await expect(missing.getByRole("listitem")).toHaveText(expectedMissing);
+
+      // 历史行执行人：operator-1 没有姓名，走种子预置名。
+      const historySection = page.locator("section", {
+        has: page.getByRole("heading", { name: "Payout history" }),
+      });
+      const historyRow = historySection.locator("tbody tr").first();
+      await expect(historyRow.getByRole("cell").nth(1)).toHaveText("Operator 1");
+
+      // 整页（含抽屉）没有「Unknown user」，也没有两个新号码的任何片段
+      //（国际写法前缀、本地写法、号码尾段）。先确认名单已渲染再做否定断言。
+      const main = page.getByRole("main");
+      await expect(main.getByText("Unknown user")).toHaveCount(0);
+      const mainText = await main.innerText();
+      for (const fragment of ["+6421", "021 000", "0000991", "0000992"]) {
+        expect(mainText).not.toContain(fragment);
+      }
+
+      // 给 worker-1 与 operator-1 写姓名后刷新：执行人与抽屉的 Worker 列
+      // 改显示姓名，不再是预置名。
+      await repo.updateUserDisplayName("worker-1", "Hemi Jones");
+      await repo.updateUserDisplayName("operator-1", "Mere Finance");
+      await page.reload();
+      await expect(historyRow.getByRole("cell").nth(1)).toHaveText("Mere Finance");
+      await historyRow.click();
+      const drawer = page.getByRole("dialog");
+      await expect(drawer).toBeVisible();
+      const drawerRows = drawer.locator("tbody tr");
+      await expect(drawerRows).toHaveCount(1);
+      await expect(drawerRows.first().getByRole("cell").first()).toHaveText(
+        "Hemi Jones",
+      );
+      await expect(drawer.getByText("Worker 1")).toHaveCount(0);
+      await expect(page.getByText("Unknown user")).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toBeHidden();
+    } finally {
+      await repo.updateUserDisplayName("worker-1", null);
+      await repo.updateUserDisplayName("operator-1", null);
+      for (const workerId of bonusIds) {
+        await repo.appendLedgerEntry({
+          at: new Date(),
+          from: `PAYABLE:${workerId}`,
+          to: "BONUS",
+          amount: 500,
+          memo: "Reverse Additional Bonus fixture (e2e #1396)",
+        });
+      }
+    }
+
+    // 冲回之后两个 Worker 不再有应付，缺账户名单消失（后面的用例照旧）。
+    await page.goto("/operator/payouts");
+    await expect(
+      page.getByRole("alert").filter({ hasText: "Missing bank account" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Run payout" }),
+    ).toBeDisabled();
   });
 
   // 免责退出（#1065，#403 拆 2/2 的支线、#963 起 Job 同事务转
@@ -7566,6 +8030,66 @@ test.describe.serial("主链路", () => {
     expect(reviewed.expiresAt?.toISOString()).toBe(
       nzLocalToUtc(nextDay.toISOString().slice(0, 10), "00:00")?.toISOString(),
     );
+  });
+
+  // #1689（票面 Browser check 的沉淀）：审核页 Worker 名改用共用 helper，
+  // 按 displayName → 种子预置名 → 用户 id 取，不再显示「Unknown user」，
+  // 也不下发手机号。现建两个非种子 Worker（一个设了姓名、一个没有），各造
+  // 一条 pending 申请（类型不同，按提交时间先后排）。接 #497 的用例：队列
+  // 此刻为空，本 context 登录的是 operator-2（general，两档都能开审核页）；
+  // 单跑时落在 /login 才补登录。收尾把两条申请驳回，队列恢复为空，后面的
+  // 用例不受影响。
+  test("Operator 审核 Credential：Worker 名按 displayName → 用户 id 显示，没有 Unknown user 和手机号（#1689）", async () => {
+    const page = operatorPage!;
+    const named = await repo.createUser({ phone: "+64210000981", role: "worker" });
+    const unnamed = await repo.createUser({ phone: "+64210000982", role: "worker" });
+    await repo.updateUserDisplayName(named.id, "Aroha Ngata");
+    const suffix = Date.now().toString(36);
+    const namedCredential = await submitE2eCredential(
+      named.id,
+      "electrician",
+      `E2E-NAMED-${suffix}`,
+    );
+    const unnamedCredential = await submitE2eCredential(
+      unnamed.id,
+      "plumber",
+      `E2E-UNNAMED-${suffix}`,
+    );
+    try {
+      await page.goto("/operator/credentials");
+      if (new URL(page.url()).pathname === "/login") {
+        await login(page, "+64210000005", "/operator/credentials");
+      }
+      // 每条申请一个 <dl>（Worker / Credential / Licence no. 三组 dt+dd）：
+      // 按「Credential」的 <dd> 找到这条申请，再取「Worker」那组的 <dd>
+      //（按元素定位，不在整页文本里搜字）。
+      const workerOf = (typeName: string) =>
+        page
+          .locator("dl")
+          .filter({ has: page.locator("dd", { hasText: new RegExp(`^${typeName}$`) }) })
+          .locator("div")
+          .filter({ has: page.locator("dt", { hasText: /^Worker$/ }) })
+          .locator("dd");
+      await expect(workerOf("Licensed Electrician")).toHaveText("Aroha Ngata");
+      await expect(workerOf("Licensed Plumber")).toHaveText(unnamed.id);
+
+      const main = page.getByRole("main");
+      await expect(main.getByText("Unknown user")).toHaveCount(0);
+      const mainText = await main.innerText();
+      for (const fragment of ["+6421", "021 000", "0000981", "0000982"]) {
+        expect(mainText).not.toContain(fragment);
+      }
+    } finally {
+      for (const credential of [namedCredential, unnamedCredential]) {
+        await repo.reviewCredential(credential.id, {
+          status: "rejected",
+          reviewedBy: "operator-2",
+          reviewedAt: new Date(),
+        });
+      }
+    }
+    await page.reload();
+    await expect(page.getByText("No pending applications.")).toBeVisible();
   });
 
   // #385（导航「我的」入口与顶栏标题）：/worker/jobs 顶栏标题是 Jobs、
@@ -7891,6 +8415,332 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "收款银行账户", exact: true }),
     ).toBeVisible();
     await switchLang(page, "en", "/worker/me");
+  });
+
+  // #1613（#1540 部分 3，UAT 小缺陷 4/5）：银行账户校验失败后保留刚填的
+  // 户名和账号。带 JS 时账号框是受控输入，值留在 React 的 state 里，改代码
+  // 前就是这样；无 JS 时表单是整页 POST，页面按 400 的响应重新渲染，账号框
+  // 只能拿 action 的回显——所以另开一个关掉 JS 的 context 走一遍整页提交，
+  // 那一段才是「去掉修复就变红」的 e2e。三条路径（带 JS、无 JS、zh-CN
+  // 390 宽）都断言：格式错误挂在账号字段上（户名字段没有错），两个框仍
+  // 是刚填的值。保存成功的路径都断言：只显示掩码、账号框清空、整页源码
+  //（含序列化进 <script> 的 loaderData / actionData）不含完整账号的数字
+  // 段。收尾把账户存回 #1306 用例留下的那一份，语言和视口切回原样。
+  test("Worker 设置页：收款银行账户校验失败后户名和账号框保留刚填的值（带 JS、无 JS、zh-CN 390 宽三条路径），错误挂在账号字段；改对后保存成功只显示掩码、账号框清空（#1613）", async ({
+    browser,
+  }) => {
+    const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。登录后
+    // 从导航进「我的」。
+    await login(page, WORKER_PHONE, "/worker/jobs");
+    await page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Me", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/worker\/me$/);
+
+    const heading = page.getByRole("heading", {
+      name: "Bank account for payouts",
+      exact: true,
+    });
+    const form = heading.locator("xpath=ancestor::form");
+    const accountName = form.getByLabel("Account name", { exact: true });
+    const accountNumber = form.getByLabel("Bank account number", {
+      exact: true,
+    });
+    const bankSave = form.getByRole("button", { name: "Save", exact: true });
+    const formatError = form.getByText(
+      "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+    );
+    const nameError = form.getByText(
+      "Enter the account name (1–50 characters).",
+    );
+    // 带 JS 保存的账号（2 位后缀规范成 3 位）打点后的掩码。
+    const savedMask = page.getByText("12-••••-•••••67-00", {
+      exact: true,
+    });
+
+    // 起点：单跑时没有银行账户（「未填写」），完整主链路时 #1306 用例已存
+    // 过一份（「已保存」）。等到页面渲染完、账号框是空的（已保存的账号不
+    // 预填）再填。
+    await expect(
+      page
+        .getByText("No bank account yet.")
+        .or(page.getByText("Currently saved", { exact: true })),
+    ).toBeVisible();
+    await expect(accountNumber).toHaveValue("");
+
+    // 带 JS：位数不对的账号提交后，字段下出现格式错误，两个框仍是刚填的值。
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("12-3456-7654367");
+    await bankSave.click();
+    await expect(formatError).toBeVisible();
+    // 错误只挂在账号字段上：账号框 aria-invalid，户名框没有。
+    await expect(accountNumber).toHaveAttribute("aria-invalid", "true");
+    await expect(nameError).toHaveCount(0);
+    await expect(accountName).not.toHaveAttribute("aria-invalid");
+    await expect(accountName).toHaveValue("Test Worker");
+    await expect(accountNumber).toHaveValue("12-3456-7654367");
+
+    // 改成合法账号再提交：保存成功，只显示掩码，账号框清空（保存后清掉
+    // 刚敲的原串的 effect 在带 JS 的路径上才起作用），整页源码不含完整
+    // 账号的数字段。
+    await accountNumber.fill("12-3456-7654367-00");
+    await bankSave.click();
+    await expect(page.getByText("Bank account saved.")).toBeVisible();
+    await expect(savedMask).toHaveCount(1);
+    await expect(formatError).toHaveCount(0);
+    await expect(accountNumber).toHaveValue("");
+    expect(await page.content()).not.toContain("7654367");
+
+    // 无 JS：新开一个关掉 JS 的 context，带上 worker-1 的会话 cookie（login
+    // 辅助靠 page.evaluate，无 JS 下用不了，所以复用已登录 context 的
+    // storageState）。表单是整页 POST，页面换成 400 的响应重新渲染。
+    const noJsContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      javaScriptEnabled: false,
+      storageState: await page.context().storageState(),
+    });
+    try {
+      const noJs = await noJsContext.newPage();
+      await noJs.goto("/worker/me");
+      const noJsHeading = noJs.getByRole("heading", {
+        name: "Bank account for payouts",
+        exact: true,
+      });
+      const noJsForm = noJsHeading.locator("xpath=ancestor::form");
+      const noJsName = noJsForm.getByLabel("Account name", {
+        exact: true,
+      });
+      const noJsNumber = noJsForm.getByLabel("Bank account number", {
+        exact: true,
+      });
+      const noJsSave = noJsForm.getByRole("button", {
+        name: "Save",
+        exact: true,
+      });
+      const noJsError = noJsForm.getByText(
+        "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+      );
+      // 起点是上面带 JS 保存的那一份：只有掩码，账号框不预填。
+      await expect(noJs.getByText("Currently saved", { exact: true })).toBeVisible();
+      await expect(
+        noJs.getByText("12-••••-•••••67-00", { exact: true }),
+      ).toHaveCount(1);
+      await expect(noJsNumber).toHaveValue("");
+
+      // 整页提交位数不对的账号：错误文案只在 400 的响应里才有，它出现
+      // 说明页面已经换成响应；两个框保留刚提交的原串，错误挂在账号字段。
+      await noJsName.fill("Test Worker");
+      await noJsNumber.fill("12-3456-765");
+      await noJsSave.click();
+      await expect(noJsError).toBeVisible();
+      await expect(noJsNumber).toHaveAttribute("aria-invalid", "true");
+      await expect(noJsName).not.toHaveAttribute("aria-invalid");
+      await expect(noJsName).toHaveValue("Test Worker");
+      await expect(noJsNumber).toHaveValue("12-3456-765");
+      // 失败不写库：上方仍是刚才保存的那一份的掩码。
+      await expect(
+        noJs.getByText("12-••••-•••••67-00", { exact: true }),
+      ).toHaveCount(1);
+
+      // 改对后再整页提交：保存成功，只显示掩码、账号框是空的，整页源码
+      // 里没有完整账号的数字段。顺带把账户存回 #1306 用例留下的那一份。
+      await noJsNumber.fill("06-0901-1234567-02");
+      await noJsSave.click();
+      await expect(noJs.getByText("Bank account saved.")).toBeVisible();
+      await expect(
+        noJs.getByText("06-••••-•••••67-02", { exact: true }),
+      ).toHaveCount(1);
+      await expect(noJsError).toHaveCount(0);
+      await expect(noJsNumber).toHaveValue("");
+      expect(await noJs.content()).not.toContain("1234567");
+    } finally {
+      await noJsContext.close();
+    }
+
+    // zh-CN + 390 宽（票面 Browser check 的另外两张截图）：切到 zh-CN、视口
+    // 设成手机宽度，再提交一次位数不对的账号，错误文案是中文，仍只挂在
+    // 账号字段上，两个框保留刚填的值。
+    const originalViewport = page.viewportSize();
+    await switchLang(page, "zh-CN", "/worker/me");
+    const zhHeading = page.getByRole("heading", {
+      name: "收款银行账户",
+      exact: true,
+    });
+    await expect(zhHeading).toBeVisible();
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      const zhForm = zhHeading.locator("xpath=ancestor::form");
+      const zhName = zhForm.getByLabel("收款户名", { exact: true });
+      const zhNumber = zhForm.getByLabel("银行账号", { exact: true });
+      const zhSave = zhForm.getByRole("button", { name: "保存", exact: true });
+      const zhFormatError = zhForm.getByText(
+        "请按 BB-bbbb-AAAAAAA-SSS 的格式填写银行账号，例如 00-0000-0000000-000（只用数字）。",
+      );
+
+      await zhName.fill("Test Worker");
+      await zhNumber.fill("12-3456-765");
+      await zhSave.click();
+      await expect(zhFormatError).toBeVisible();
+      await expect(zhNumber).toHaveAttribute("aria-invalid", "true");
+      await expect(zhName).not.toHaveAttribute("aria-invalid");
+      await expect(zhName).toHaveValue("Test Worker");
+      await expect(zhNumber).toHaveValue("12-3456-765");
+      // 失败不写库：上方「已保存的账户」里仍是刚保存的那一份的掩码。
+      await expect(
+        page.getByText("06-••••-•••••67-02", { exact: true }),
+      ).toHaveCount(1);
+
+      // 切回英文：后面的用例（#761 等）还在断言英文文案。
+      await switchLang(page, "en", "/worker/me");
+      await expect(heading).toBeVisible();
+    } finally {
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
+  });
+
+  // #1606（#1511 拆 3/3）：「我的」页收款银行账户表单挡住不在登记范围内
+  // 的银行 / 支行号——父票 Scenario 从入口走到报错的 e2e。Worker 从底部
+  // 导航进「我的」，填一个位数正确、但支行号不在银行 12 区间内的账号
+  //（12-9999-…：银行 12 只有 3000-3299、3400-3499、3600-3699）提交：
+  // 账号字段下出现「这个银行 / 支行号不存在」的文案（恰好一处），页面上
+  // 没有该账号的掩码，已保存的账户原样不变（没写库）。账号框按 #1613
+  // 保留刚填的原串，不算回显掩码。「掩码不出现」先有对照再断言（#1101）：
+  // 起点先记下页面上已有的掩码和「未填写 / 已保存」是哪一态，提交后逐项
+  // 比对。完整主链路里起点是 #1306 / #1613 留下的账户，单跑（-g 过滤）
+  // 时是「未填写」，两种起点走同一套断言。en、zh-CN 各截一张图，收尾切
+  // 回 en（后面的用例断言英文）。本用例不保存任何账户，不改库；改对后
+  // 保存成功的路径由上一个用例（#1613）在同一张表单上覆盖。
+  test("Worker 设置页：从底部导航进「我的」，收款银行账户填支行号不在登记范围内的账号提交，账号字段下报「这个银行 / 支行号不存在」，页面上没有该账号的掩码、已保存的账户不变（#1606）", async () => {
+    const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。先落在
+    // 抢单页，再点底部导航进「我的」——入口照父票 #1511 的 Scenario。
+    await login(page, WORKER_PHONE, "/worker/jobs");
+    await page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Me", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/worker\/me$/);
+
+    const heading = page.getByRole("heading", {
+      name: "Bank account for payouts",
+      exact: true,
+    });
+    const form = heading.locator("xpath=ancestor::form");
+    const accountName = form.getByLabel("Account name", { exact: true });
+    const accountNumber = form.getByLabel("Bank account number", {
+      exact: true,
+    });
+    const bankSave = form.getByRole("button", { name: "Save", exact: true });
+    const unknownBranchError = form.getByText(
+      "This bank / branch number doesn't exist. Please check it.",
+    );
+    const formatError = form.getByText(
+      "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+    );
+    const nameError = form.getByText(
+      "Enter the account name (1–50 characters).",
+    );
+    // 「已保存」里的掩码（maskNzBankAccount 的形状：银行两位、后缀只留
+    // 两位），以及提交 12-9999-0000001-00 之后不该出现的那一个。前面
+    // Payout 用例给 worker-1 存过的 12-3456-0000001-000 的掩码只差后缀
+    // 一位（…01-000），所以按整串精确匹配。
+    const anyMask = page.getByText(/^\d{2}-••••-•••••\d{2}-\d{2}$/);
+    const draftMask = page.getByText("12-••••-•••••01-00", {
+      exact: true,
+    });
+    const savedLabel = page.getByText("Currently saved", { exact: true });
+    const noneLabel = page.getByText("No bank account yet.");
+
+    // 起点：等到卡片渲染出「未填写」或「已保存」、账号框是空的（已保存
+    // 的账号不预填），记下掩码，再填。
+    await expect(noneLabel.or(savedLabel)).toBeVisible();
+    await expect(accountNumber).toHaveValue("");
+    const hadSavedAccount = await savedLabel.isVisible();
+    const masksBefore = await anyMask.allTextContents();
+    expect(masksBefore).toHaveLength(hadSavedAccount ? 1 : 0);
+
+    // 提交后的对照（两种语言各调一次，标签文案按语言传）：已保存的账户
+    //（或「未填写」）原样不变，新账号的掩码没有出现。有已保存账户时先
+    // 断言它的掩码恰好一处，后面的「不变」才不是空过。
+    const expectSavedStateUnchanged = async (
+      savedText: string,
+      noneText: string,
+    ) => {
+      const saved = page.getByText(savedText, { exact: true });
+      const none = page.getByText(noneText);
+      if (hadSavedAccount) {
+        await expect(saved).toBeVisible();
+        await expect(none).toHaveCount(0);
+        await expect(anyMask).toHaveCount(1);
+      } else {
+        await expect(none).toBeVisible();
+        await expect(saved).toHaveCount(0);
+        await expect(anyMask).toHaveCount(0);
+      }
+      expect(await anyMask.allTextContents()).toEqual(masksBefore);
+      await expect(draftMask).toHaveCount(0);
+    };
+
+    // en：支行号不在登记范围内的账号提交后，错误文案只挂在账号字段下
+    //（不是格式错误，户名字段没有错），两个框仍是刚填的值。
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("12-9999-0000001-00");
+    await bankSave.click();
+    await expect(unknownBranchError).toHaveCount(1);
+    await expect(unknownBranchError).toBeVisible();
+    await expect(accountNumber).toHaveAttribute("aria-invalid", "true");
+    await expect(accountName).not.toHaveAttribute("aria-invalid");
+    await expect(formatError).toHaveCount(0);
+    await expect(nameError).toHaveCount(0);
+    await expect(accountName).toHaveValue("Test Worker");
+    await expect(accountNumber).toHaveValue("12-9999-0000001-00");
+    await expectSavedStateUnchanged("Currently saved", "No bank account yet.");
+    // 整页截图（e2e/support/screenshot.ts）：票面要的报错状态。
+    await fullPageScreenshot(
+      page,
+      "test-results/worker-me-1606-unknown-bank-branch-en.png",
+    );
+
+    // zh-CN：切语言会重新加载页面（400 的回显不在了），在中文表单上再
+    // 提交一次同一个账号，文案是中文，其余断言同上。
+    await switchLang(page, "zh-CN", "/worker/me");
+    const zhHeading = page.getByRole("heading", {
+      name: "收款银行账户",
+      exact: true,
+    });
+    await expect(zhHeading).toBeVisible();
+    try {
+      const zhForm = zhHeading.locator("xpath=ancestor::form");
+      const zhName = zhForm.getByLabel("收款户名", { exact: true });
+      const zhNumber = zhForm.getByLabel("银行账号", { exact: true });
+      const zhSave = zhForm.getByRole("button", { name: "保存", exact: true });
+      const zhUnknownBranchError = zhForm.getByText(
+        "这个银行 / 支行号不存在，请核对。",
+      );
+      await expect(zhNumber).toHaveValue("");
+      await zhName.fill("Test Worker");
+      await zhNumber.fill("12-9999-0000001-00");
+      await zhSave.click();
+      await expect(zhUnknownBranchError).toHaveCount(1);
+      await expect(zhUnknownBranchError).toBeVisible();
+      await expect(zhNumber).toHaveAttribute("aria-invalid", "true");
+      await expect(zhName).not.toHaveAttribute("aria-invalid");
+      await expect(zhName).toHaveValue("Test Worker");
+      await expect(zhNumber).toHaveValue("12-9999-0000001-00");
+      await expectSavedStateUnchanged("已保存的账户", "尚未填写银行账户。");
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-me-1606-unknown-bank-branch-zh-CN.png",
+      );
+    } finally {
+      // 切回英文：后面的用例（#761 等）还在断言英文文案。
+      await switchLang(page, "en", "/worker/me");
+    }
+    await expect(heading).toBeVisible();
   });
 
   // #761（Credential 11b/11，「我的」页的「我的 Credential」链接与提醒
@@ -8909,6 +9759,8 @@ test.describe.serial("主链路", () => {
       "E2E camera input job",
     );
     const cameraAssignment = await grab("worker-1", cameraJob.id);
+    // 同上（#1616）：页面点击签到前先挪近 Time Window。
+    await moveJobStartToSoon(cameraJob.id);
     await page.goto(`/worker/assignments/${cameraAssignment.id}`);
 
     // hydrate 后的可见拍照 input：label 关联、capture 与 accept 都在。
@@ -9019,17 +9871,26 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
-  // #1441（票面 Browser check 的沉淀）：财务在批次明细页逐行登记转账结果。
+  // #1441、#1442（两张票面 Browser check 的沉淀）：财务在批次明细页登记转账
+  // 结果——逐行（#1441）与全批（#1442）。
   // 紧接在 #1295 之后、#1523 之前：必须在 #686 收入页用例之后——它断言
   // #376 那一批「待转账不算已打款」（已打款累计 NZ$0.00）；operatorPage 在
   // #1295 用例末已登录 operator-1（finance）。不能排到 describe 最后：
   // 后面的 #1595（另派返修全程）会给 worker-2 记一笔返修费，本用例第二批
-  // Run payout 断言只有 1 个 Worker、NZ$120.00，排在它后面会多出一行。先看
-  // 被拒的提交（转账失败不填原因：400、行与账本都不动），再登记已转账；
-  // 第二批由 #1295 用例全额付款的 Worker 经页面 Run payout 建出，走
-  //「转账失败」。登记与账本分录同事务（ADR 0015）：已转账记
-  // PAYOUT_PENDING → PAIDOUT，Worker 收入页的已打款累计随之增加。
-  test("批次明细页：转账失败不填原因被拒且行不变；登记已转账 / 转账失败后行显示操作人、时间与流水号或原因；Worker 收入页已打款累计增加（#1441）", async () => {
+  // Run payout 断言只有 1 个 Worker、NZ$120.00，排在它后面会多出一行。
+  // 第一批（worker-1 一行）先看被拒的提交（全批与逐行的「转账失败」不填
+  // 原因：400、行与账本都不动），再逐行登记已转账，然后「全批已转账」——
+  // 这一行已经登记过，登记 0 行、跳过 1 行，流水号不变。第二批由 #1295
+  // 用例全额付款的 Worker 经页面 Run payout 建出，走逐行「转账失败」；
+  // 失败把应付退回，第三次 Run payout 给同一个 Worker 再建一批，走
+  //「全批已转账」（登记 1 行、跳过 0 行）。登记与账本分录同事务
+  // （ADR 0015）：已转账记 PAYOUT_PENDING → PAIDOUT，Worker 收入页的
+  // 已打款累计随之增加。
+  // #1605（票面 Browser check 的沉淀）搭在第三批上：建批前把这个 Worker
+  // 的账号直接写库改成银行 / 支行号不在登记范围内的历史账号——范围表之前
+  // 存的账号不自动改、不删，建批时照样抄进批次行快照，明细页在账号下面
+  // 标出提示（中英文），提醒打款前人工核对。
+  test("批次明细页：全批 / 逐行的转账失败不填原因被拒且行不变；逐行登记已转账 / 转账失败、全批登记已转账后行显示操作人、时间与流水号或原因；全部登记过后再全批是登记 0 行、跳过 N 行；Worker 收入页已打款累计增加；银行 / 支行号不在登记范围内的历史账号在账号格标出（#1441、#1442、#1605）", async () => {
     const page = operatorPage!;
     const batchPath = `/operator/payouts/${payoutBatchId}`;
     // 登记表单（<Form method="post">）POST 到本路由的 .data。
@@ -9064,6 +9925,34 @@ test.describe.serial("主链路", () => {
     });
     await expect(transferForm).toHaveCount(1);
     await expect(failForm).toHaveCount(1);
+    // 全批登记的两个表单（#1442）在表格上方，不带 lineId：按 hidden intent
+    // 区分——按钮文案随语言变，第三批切到 zh-CN 后还要用同一个定位。
+    const batchTransferForm = page.locator(
+      'form:has(input[name="intent"][value="batch-paid"])',
+    );
+    const batchFailForm = page.locator(
+      'form:has(input[name="intent"][value="batch-failed"])',
+    );
+    await expect(batchTransferForm).toHaveCount(1);
+    await expect(batchFailForm).toHaveCount(1);
+    await expect(batchTransferForm.getByRole("button")).toHaveText(
+      "Mark all as transferred",
+    );
+    await expect(batchFailForm.getByRole("button")).toHaveText(
+      "Mark all as transfer failed",
+    );
+
+    // 「全批转账失败」不填原因：400，原因必填的固定文案；这一行仍是待
+    // 转账，一行都没登记。
+    const batchRejectedPost = recordPost(batchPath);
+    await batchFailForm.getByRole("button").click();
+    expect((await batchRejectedPost).status()).toBe(400);
+    await expect(page.getByRole("alert")).toHaveText(
+      "Enter a failure reason before marking the whole batch as transfer failed.",
+    );
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Pending transfer");
+    expect(await resultsOn(payoutLineId)).toEqual([]);
+    expect(await lineOf(payoutLineId)).toMatchObject({ status: "pending" });
 
     // 「转账失败」不填原因：400，表格上方是原因必填的固定文案（不回显
     // 原文）；行仍是待转账，登记记录与账本都没动。
@@ -9106,6 +9995,20 @@ test.describe.serial("主链路", () => {
         operatorId: "operator-1",
       },
     ]);
+    expect(await paidOutAmountsOf("worker-1")).toEqual([10_766]);
+
+    // 这一行已经登记过，再点「全批已转账」：不报错，提示登记 0 行、跳过
+    // 1 行；这一行的流水号还是逐行登记的 TX123，账本没有新分录。
+    const batchSkippedPost = recordPost(batchPath);
+    await batchTransferForm.getByRole("button").click();
+    expect((await batchSkippedPost).status()).toBe(200);
+    await expect(page.getByRole("status")).toHaveText(
+      "Lines recorded: 0, lines skipped: 1",
+    );
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Transferred");
+    await expect(record.locator("dd")).toContainText(["Operator 1", /\d{4}/, "TX123"]);
+    expect(await lineOf(payoutLineId)).toMatchObject({ status: "paid" });
+    expect(await resultsOn(payoutLineId)).toHaveLength(1);
     expect(await paidOutAmountsOf("worker-1")).toEqual([10_766]);
 
     // 第二批：给 #1295 用例全额付款的 Worker 存银行账户（账号合法、虚构），
@@ -9244,9 +10147,137 @@ test.describe.serial("主链路", () => {
       await expect(drawer).toBeHidden();
     }
 
+    // 第三批：转账失败把应付退回（PAYOUT_PENDING → PAYABLE），再 Run payout
+    // 给同一个 Worker 建一批，用「全批已转账」带流水号登记。
+    // #1605：建批前把账号直接写库改成历史账号（银行 99 不在范围表里）。
+    // 仓库不校验账号，页面表单（#1606 起）会挡掉这种账号，所以不走页面。
+    await repo.saveWorkerBankAccount(
+      {
+        userId: financeConfirmedWorkerId,
+        accountName: "E2E Finance Worker",
+        accountNumber: "99-8888-7777777-000",
+      },
+      new Date(),
+    );
+    await page.goto("/operator/payouts");
+    await expect(runButton).toBeEnabled();
+    const payoutsBeforeThird = await repo.listPayouts();
+    await runButton.click();
+    await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
+    await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
+    const thirdPost = recordPost("/operator/payouts");
+    await dialog
+      .getByRole("button", { name: "Confirm payout NZ$120.00" })
+      .click();
+    await thirdPost;
+    await expect(dialog).toBeHidden();
+    const thirdCreated = (await repo.listPayouts()).filter(
+      (payout) => !payoutsBeforeThird.some((before) => before.id === payout.id),
+    );
+    expect(thirdCreated).toHaveLength(1);
+    const thirdBatchPath = `/operator/payouts/${thirdCreated[0]!.id}`;
+    const thirdLines = (await repo.listPayoutLines()).filter(
+      (batchLine) => batchLine.payoutId === thirdCreated[0]!.id,
+    );
+    // 批次行快照原样抄了写库的历史账号。
+    expect(thirdLines).toMatchObject([
+      {
+        workerId: financeConfirmedWorkerId,
+        status: "pending",
+        amount: 12_000,
+        accountNumber: "99-8888-7777777-000",
+      },
+    ]);
+    const thirdLineId = thirdLines[0]!.id;
+
+    await page.goto(thirdBatchPath);
+    const thirdRow = page.getByRole("table").locator("tbody tr");
+    await expect(thirdRow).toHaveCount(1);
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    // #1605：账号格是「账号 + 提示」——等宽字体的账号 span 里恰好是账号本身，
+    // 标记排在它后面另起一行，全页恰好一个，在这一格里面。
+    const thirdAccountCell = thirdRow.getByRole("cell").nth(2);
+    const branchBadge = page.getByTestId("branch-unregistered-badge");
+    await expect(branchBadge).toHaveCount(1);
+    await expect(
+      thirdAccountCell.getByTestId("branch-unregistered-badge"),
+    ).toHaveCount(1);
+    await expect(thirdAccountCell.locator("span.font-mono")).toHaveText(
+      "99-8888-7777777-000",
+    );
+    await expect(branchBadge).toHaveText(
+      "Bank / branch number not in the register — verify before paying",
+    );
+    // 打开页面只是读：仓库里的 Worker 账号行还在，没有被改掉（完整账号
+    // 走解密入口读，#1463 起普通读取只回掩码）。
+    expect(
+      (await repo.listWorkerBankAccountsForPayout()).find(
+        (account) => account.userId === financeConfirmedWorkerId,
+      ),
+    ).toMatchObject({ accountNumber: "99-8888-7777777-000" });
+    await batchTransferForm
+      .getByLabel("Bank reference (optional, written to every line)")
+      .fill("TX-BATCH");
+    const thirdPaidPost = recordPost(thirdBatchPath);
+    await batchTransferForm.getByRole("button").click();
+    expect((await thirdPaidPost).status()).toBe(200);
+    await expect(page.getByRole("status")).toHaveText(
+      "Lines recorded: 1, lines skipped: 0",
+    );
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("Transferred");
+    const thirdRecord = thirdRow.getByRole("cell").nth(8);
+    await expect(thirdRecord.locator("dt")).toHaveText([
+      "Operator",
+      "Recorded at",
+      "Bank reference",
+    ]);
+    await expect(thirdRecord.locator("dd")).toContainText([
+      "Operator 1",
+      /\d{4}/,
+      "TX-BATCH",
+    ]);
+    expect(await lineOf(thirdLineId)).toMatchObject({ status: "paid" });
+    expect(await resultsOn(thirdLineId)).toMatchObject([
+      { outcome: "paid", bankReference: "TX-BATCH", operatorId: "operator-1" },
+    ]);
+    expect(await paidOutAmountsOf(financeConfirmedWorkerId)).toEqual([12_000]);
+
+    // zh-CN：全批登记的按钮、输入框标签与结果提示是中文；再点一次「全批
+    // 已转账」是登记 0 行、跳过 1 行，流水号不变。看完切回 en，不把语言
+    // 偏好漏给后面的 spec。
+    await switchLang(page, "zh-CN", thirdBatchPath);
+    await expect(batchTransferForm.getByRole("button")).toHaveText(
+      "全批已转账",
+    );
+    await expect(
+      batchTransferForm.getByLabel("银行流水号（选填，每一行都记这一个）"),
+    ).toHaveValue("");
+    const thirdSkippedPost = recordPost(thirdBatchPath);
+    await batchTransferForm.getByRole("button").click();
+    expect((await thirdSkippedPost).status()).toBe(200);
+    await expect(page.getByRole("status")).toHaveText(
+      "已登记 0 行，跳过 1 行",
+    );
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("已转账");
+    await expect(thirdRecord.locator("dd")).toContainText([
+      "运营 1",
+      /\d{4}/,
+      "TX-BATCH",
+    ]);
+    // #1605：历史账号的标记是中文；登记过转账结果后标记照样在。
+    await expect(branchBadge).toHaveCount(1);
+    await expect(branchBadge).toHaveText(
+      "银行 / 支行号不在登记范围内，打款前请人工核对",
+    );
+    expect(await resultsOn(thirdLineId)).toHaveLength(1);
+    await switchLang(page, "en", thirdBatchPath);
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("Transferred");
+
     // Worker 收入页的「已打款累计」按 PAIDOUT 余额算（#1308）：登记成
     // 已转账后增加这一行的金额（NZ$0.00 → NZ$107.66）；转账失败的那一批
-    // 不算。
+    // 不算，第三批是另一个 Worker 的，不进 worker-1 的累计。
     const worker = workerPage!;
     await switchLang(worker, "en", "/worker/earnings");
     const cards = worker.locator("div.grid > div");
@@ -9387,6 +10418,140 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #1609（票面验收 3；父票 #1512 的 Scenario）：Dispute 四眼原则——资金类
+  // 裁决的确认人不能是提交人本人。另建 Worker、另造一张单并排在 describe
+  // 最后（理由同上面的 #1523）：新单会留在 Dispute 列表里，不能排到 #1210
+  // 写死 1 行的断言前面。裁决由 operator-1（finance）自己提交（走命令
+  // 层，与页面的提交同一个门面），复用 #1295 用例登好的 operatorPage
+  //（operator-1）：再登录会撞发码 60 秒限频。入口照票面：Operator 导航 →
+  // Dispute → 列表里按 Job 标题进证据页，不 goto。「另一位财务确认成功」
+  // 演示数据里走不了（只有 operator-1 一位 finance），由路由单测覆盖
+  //（operator.disputes.$assignmentId.test.ts）。单跑（-g 过滤）时 #1295 被
+  // 跳过、operatorPage 没登录：先落到一个运营页面，被弹到 /login 才补登录
+  //（operator-1，finance）；整场跑时已登好，再登录会撞发码 60 秒限频。
+  test("证据页四眼原则：提交人本人（finance）从导航进证据页，「Confirm ruling」不可用并写明原因，Dispute 仍待确认（#1609）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/jobs");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000004", "/operator/jobs");
+    }
+    const disputeWorker = await repo.createUser({
+      phone: "+64210000165",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E self-submitted ruling job",
+    );
+    const assignment = await grabAndCheckIn(disputeWorker.id, job.id);
+    await submitEvidence(disputeWorker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await submitEvidence(disputeWorker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    // operator-1（finance）自己提交资金类裁决：待财务确认，不动账本。
+    await submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    // 看页面前记下这张单的账本分录与 Assignment 状态：提交裁决不动账本，
+    // 只有确认才写账、结案，看完页面后逐项比对。
+    const ledgerBefore = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    const disputeLink = nav.getByRole("link", { name: "Dispute", exact: true });
+    await expect(disputeLink).toHaveCount(1);
+    await disputeLink.click();
+    await expect(page).toHaveURL(/\/operator\/disputes$/);
+
+    const evidenceLink = page.getByRole("link", {
+      name: "E2E self-submitted ruling job",
+      exact: true,
+    });
+    await expect(evidenceLink).toHaveCount(1);
+    await expect(evidenceLink).toHaveAttribute(
+      "href",
+      `/operator/disputes/${assignment.id}`,
+    );
+    await evidenceLink.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/disputes/${assignment.id}$`),
+    );
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name: "E2E self-submitted ruling job",
+      }),
+    ).toBeVisible();
+    // networkidle 等 JS 加载完、hydration 结束：下面的「不可用」「没有弹窗」
+    // 要在已水合的页面上查才作数（SSR 的标记本来就带 disabled）。
+    await page.waitForLoadState("networkidle");
+
+    // 裁决区块先断言唯一；提交人是 operator-1 本人，状态仍是待财务确认。
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(rulingCard).toHaveCount(1);
+    await expect(
+      rulingCard.getByText("Pending finance confirmation"),
+    ).toBeVisible();
+    const submittedByRow = rulingCard
+      .locator("dt", { hasText: /^Submitted by$/ })
+      .locator("..");
+    await expect(submittedByRow).toHaveCount(1);
+    await expect(submittedByRow.locator("dd")).toHaveText("Operator 1");
+
+    // 票面验收 3：确认入口恰好一个、不可用，旁边写明原因；没有确认人。
+    const confirmTrigger = rulingCard.getByRole("button", {
+      name: "Confirm ruling",
+    });
+    await expect(confirmTrigger).toHaveCount(1);
+    await expect(confirmTrigger).toBeDisabled();
+    await expect(
+      rulingCard.getByText(
+        "A ruling you submitted must be confirmed by another finance operator.",
+      ),
+    ).toBeVisible();
+    // 禁用的入口打不开确认弹窗，本页唯一的弹窗就是确认弹窗（ConfirmDialog）：
+    // 按 DOM 数 <dialog>——关闭的 <dialog> 不在无障碍树里，用 role 找的话
+    // 渲染了关闭的弹窗也查不出来。
+    await expect(page.locator("dialog")).toHaveCount(0);
+    // 「确认人」这一行常驻（没确认时显示占位「—」，#1295 确认后才换成名字）：
+    // 先断言这一行唯一，再断言它的值是占位、不是任何 Operator。
+    const confirmedByRow = rulingCard
+      .locator("dt", { hasText: /^Confirmed by$/ })
+      .locator("..");
+    await expect(confirmedByRow).toHaveCount(1);
+    await expect(confirmedByRow.locator("dd")).toHaveText("—");
+
+    // Dispute 仍待确认：查库，提交人是 operator-1，确认留痕与结案时间都是
+    // 空，Assignment 仍在 disputed；账本与看页面前逐条一致（没写账）。
+    const disputes = await pool.query(
+      `select submitted_by, verdict_kind, confirmed_by, confirmed_at, resolved_at
+         from disputes
+        where assignment_id = $1`,
+      [assignment.id],
+    );
+    expect(disputes.rows).toEqual([
+      {
+        submitted_by: "operator-1",
+        verdict_kind: "payWorker",
+        confirmed_by: null,
+        confirmed_at: null,
+        resolved_at: null,
+      },
+    ]);
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("disputed");
+    const ledgerAfter = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    expect(ledgerAfter).toEqual(ledgerBefore);
+    // 上面的比对要有内容才作数：发布工单时托管资金的分录已经在了。
+    expect(ledgerBefore.length).toBeGreaterThan(0);
+  });
+
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只
   // 读）。另建 Worker 与新单并排在 describe 最后：不用 worker-1 / worker-2，
   // 免得改坏前面 Payout、收入页与 Reliability 的断言；新造的 Job 与 Claim
@@ -9461,6 +10626,7 @@ test.describe.serial("主链路", () => {
         "/operator/warranty-claims",
         "/operator/payouts",
         "/operator/recoveries",
+        "/operator/reconciliation",
         "/operator/categories",
       ];
     }
@@ -9697,7 +10863,9 @@ test.describe.serial("主链路", () => {
   // 显示名字，只有它有展示名「Worker 2」且不是原 Worker（另派不看抢单暂停
   // 状态，#898 暂停过它也不碍事）。另派和取消都不写账本（返修费要等
   // Requester 确认返修才付，本用例走不到），排在 describe 最后不影响前面
-  // Payout、收入页的金额断言。
+  // Payout、收入页的金额断言。#1685：造数多验收一步（只动这张新单和现建
+  // Worker 的账），另派期间 requester-1 直接 POST 发起被挡（409），取消
+  // 另派后同一 POST 成功（302），这张单多一张 open 的 Claim。
   test("财务另派返修并取消另派：从侧栏进队列，另派 worker-2、NZ$50，再取消回到 Refused（#1546）", async () => {
     const claimWorker = await repo.createUser({
       phone: "+64210000162",
@@ -9706,6 +10874,10 @@ test.describe.serial("主链路", () => {
     const jobTitle = "E2E warranty reassign job";
     const job = await publishE2eJob("requester-1", jobTitle);
     const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    // 验收到 accepted（#1685）：后面要以 requester-1 在质保期内直接 POST
+    // 发起，另派期间应被挡（409），取消另派后应能发起（302）。
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
     const claimId = "e2e-wc-refused-2";
     await pool.query(
       `insert into warranty_claims
@@ -9804,6 +10976,26 @@ test.describe.serial("主链路", () => {
     await expect(cell(repairRows, "Repair fee")).toHaveText(/^NZ\$50\.00$/);
     await expect(assignFormTitle).toHaveCount(0);
 
+    // 3b. #1685：Claim 是 reassigned 时 requester-1 直接 POST 发起 → 409，
+    //     页面带「已有 Claim」的提示，库里这张单仍只有另派的这一张 Claim。
+    //     复用登好的 requesterPage；单跑时落在 /login 才补登。
+    const requester = requesterPage!;
+    const requesterDetailUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(requesterDetailUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, requesterDetailUrl);
+    }
+    const blocked = await postRaiseWarrantyClaim(
+      requester,
+      requesterDetailUrl,
+      "Drawer still jams",
+    );
+    expect(blocked.status).toBe(409);
+    expect(blocked.body).toContain(ALREADY_OPEN_MESSAGE);
+    expect(await claimStatusesOf(assignment.id)).toEqual([
+      [claimId, "reassigned"],
+    ]);
+
     // 4. 取消：入口按钮「Cancel reassignment」恰好一个（弹窗关着时不在
     //    可访问性树里，同名的确认按钮不算）→ 点它，弹窗可见，写明工单、
     //    Worker 与返修费；弹窗里确认、取消（Cancel）按钮各恰好一个，确认
@@ -9851,17 +11043,46 @@ test.describe.serial("主链路", () => {
         exact: true,
       }),
     ).toHaveCount(0);
+
+    // 6. #1685：取消另派（Claim 回到 refused）后，同一 POST 发起成功：302
+    //    回详情页，库里多一张 open 的新 Claim；详情页质保区块列出两条，
+    //    新的那条在上、状态「Waiting for Worker response」。
+    const raised = await postRaiseWarrantyClaim(
+      requester,
+      requesterDetailUrl,
+      "Drawer still jams",
+    );
+    expect(raised.status).toBe(302);
+    expect(raised.location).toBe(requesterDetailUrl);
+    const claimsAfterCancel = await claimStatusesOf(assignment.id);
+    expect(claimsAfterCancel).toHaveLength(2);
+    expect(claimsAfterCancel[0]).toEqual([claimId, "refused"]);
+    expect(claimsAfterCancel[1]?.[1]).toBe("open");
+    await requester.reload();
+    const requesterClaims = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..")
+      .getByRole("listitem");
+    await expect(requesterClaims).toHaveCount(2);
+    await expect(
+      requesterClaims
+        .nth(0)
+        .getByText("Waiting for Worker response", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      requesterClaims.nth(0).getByText("Drawer still jams", { exact: true }),
+    ).toBeVisible();
   });
 
   // #1593（质保 5a/6）：被另派的 Worker 打开返修单并提交。造数同上一个用例
   //（#1546；Claim id、手机号、Job 标题都换一套）：财务另派 worker-2、NZ$50
   // 后，worker-2 从「我的工单」列表的 Repairs 分组点进返修单页（列表入口是
   // #1594 接上的：分组标题恰好一个、卡片恰好一张，带 Job 标题、NZ$50.00 和
-  // 状态），看到 Job 标题、城区、返修费和说明，提交后状态 Submitted，回列表
-  // 卡片状态也是 Submitted；原 Worker 打开同一地址 404、列表里没有 Repairs
-  // 分组。提交不写账本（返修费等 Requester 确认才付），排在最后不影响前面
-  // 的金额断言。
-  test("被另派的 Worker 从「我的工单」列表的 Repairs 分组进返修单页并提交：列表卡片有 Job 标题、返修费和状态，详情有标题、城区、返修费和说明，没有门牌街道，提交后状态 Submitted，原 Worker 列表没有该分组、详情 404（#1593）", async ({
+  // 状态），看到 Job 标题、城区、门牌地址（#1596：进行中下发，带 Open in
+  // Maps 链接）和说明，提交后地址仍在、状态 Submitted，回列表卡片状态也是
+  // Submitted；原 Worker 打开同一地址 404、列表里没有 Repairs 分组。提交不
+  // 写账本（返修费等 Requester 确认才付），排在最后不影响前面的金额断言。
+  test("被另派的 Worker 从「我的工单」列表的 Repairs 分组进返修单页并提交：列表卡片有 Job 标题、返修费和状态，详情有标题、城区、门牌地址（带 Open in Maps 链接）和说明，提交后地址仍在、状态 Submitted，原 Worker 列表没有该分组、详情 404（#1593）", async ({
     browser,
   }) => {
     const claimWorkerPhone = "+64210000163";
@@ -9990,10 +11211,19 @@ test.describe.serial("主链路", () => {
     });
     await expect(submit).toHaveCount(1);
 
-    // 门牌街道和邮编不下发（ADR 0009 / #40：Acceptance 之前只给城区）：上面
-    // 已断言城区行唯一，这里断言街道门牌、邮编在页面上为 0。
-    await expect(worker2.getByText("1 Smoke Test Lane")).toHaveCount(0);
-    await expect(worker2.getByText("1060", { exact: true })).toHaveCount(0);
+    // 门牌地址（#1596，ADR 0017「返修单被指派人」）：assigned 时下发给被
+    // 指派的 Worker——「Address」一行含街道门牌和邮编（同一格里还有下面
+    // 断言的链接文字，按 toContainText 断），旁边恰好一个
+    // 「Open in Maps」链接，指向 Google Maps 的地址搜索。
+    await expect(cell(detailRows, "Address")).toContainText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    const openInMaps = worker2.getByRole("link", { name: "Open in Maps" });
+    await expect(openInMaps).toHaveCount(1);
+    await expect(openInMaps).toHaveAttribute(
+      "href",
+      /^https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=/,
+    );
 
     // 3. 切到 zh-CN：页标题「返修单」恰好一个，状态「已指派」，按钮「提交返
     //    修」恰好一个，英文按钮和状态不出现。
@@ -10029,6 +11259,11 @@ test.describe.serial("主链路", () => {
     await expect(pageTitle).toHaveCount(1);
     await expect(cell(detailRows, "Status")).toHaveText(/^Submitted$/);
     await expect(submit).toHaveCount(0);
+    // 提交后地址仍在（submitted 还在进行中，#1596），原 Worker 之外的人
+    // 仍看不到（下一步单独验 404）。
+    await expect(cell(detailRows, "Address")).toContainText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
     await worker2
       .locator("nav[aria-label]")
       .getByRole("link", { name: "Assignments", exact: true })
@@ -10096,7 +11331,7 @@ test.describe.serial("主链路", () => {
   // PAYABLE:worker-2、RECOVERY:<原 Worker> → GUARANTEE，各 5000）；确认
   // 之前这张单的账本条数不变。验收会给新 Worker 多出一笔 Payout、确认会
   // 记账，所以排在主链路最后，不影响前面 Payout / Recovery 的金额断言。
-  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变（#1595）", async () => {
+  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变，确认后 worker-2 的返修单页不再有门牌地址（#1595、#1596）", async () => {
     const claimWorkerPhone = "+64210000164";
     const claimWorker = await repo.createUser({
       phone: claimWorkerPhone,
@@ -10260,6 +11495,30 @@ test.describe.serial("主链路", () => {
       "Request a Warranty Claim",
     ]);
 
+    // #1685：另派返修已提交（Claim 仍是 reassigned）时，发起表单虽然还在
+    //（由后续子票隐藏），提交会被挡：页面出现「已有 Claim」的提示，列表
+    // 仍只有这一条；直接 POST 同样 409。库里这张单仍只有这一张 Claim。
+    await warrantyCard
+      .getByLabel("What needs fixing", { exact: true })
+      .fill("Another door is loose");
+    await warrantyCard
+      .getByRole("button", { name: "Request a Warranty Claim", exact: true })
+      .click();
+    await expect(
+      requester.getByText(ALREADY_OPEN_MESSAGE, { exact: true }),
+    ).toBeVisible();
+    await expect(claims).toHaveCount(1);
+    const blockedPost = await postRaiseWarrantyClaim(
+      requester,
+      detailUrl,
+      "Another door is loose",
+    );
+    expect(blockedPost.status).toBe(409);
+    expect(blockedPost.body).toContain(ALREADY_OPEN_MESSAGE);
+    expect(await claimStatusesOf(assignment.id)).toEqual([
+      [claimId, "reassigned"],
+    ]);
+
     // zh-CN（确认前看）：状态「另派返修已提交，等你确认」，按钮「确认返修
     // 完成」恰好一个，英文按钮不出现（看完切回 en）。
     await switchLang(requester, "zh-CN", detailUrl);
@@ -10347,5 +11606,482 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Warranty Claim closed")).toHaveCount(0);
     await switchLang(requester, "en", detailUrl);
     await expect(closedStatus).toBeVisible();
+
+    // 9. 门牌地址收回（#1596，ADR 0017「返修单被指派人」）：确认后返修单
+    //    completed，worker-2 重新打开返修单页——状态 Completed，城区那一行
+    //    恰好一个，「Address」行、街道门牌和「Open in Maps」链接都为 0；
+    //    .data 响应（就是 loader 返回值）里也没有 address / mapUrl 键和
+    //    街道门牌。
+    await worker2.goto(repairUrl);
+    await expect(cell(detailRows, "Status")).toHaveText(/^Completed$/);
+    await expect(cell(detailRows, "Suburb")).toHaveText(/^Mount Wellington$/);
+    await expect(cell(detailRows, "Address")).toHaveCount(0);
+    await expect(worker2.getByText("1 Smoke Test Lane")).toHaveCount(0);
+    await expect(
+      worker2.getByRole("link", { name: "Open in Maps" }),
+    ).toHaveCount(0);
+    const endedData = await worker2.request.get(`${repairUrl}.data`);
+    expect(endedData.status()).toBe(200);
+    const endedBody = await endedData.text();
+    expect(endedBody).toContain("Mount Wellington");
+    expect(endedBody).not.toContain("Smoke Test Lane");
+    expect(endedBody).not.toContain('"mapUrl"');
+    expect(endedBody).not.toContain('"address"');
+
+    // #1685：返修确认完成（closed）后，同一 POST 发起成功：302 回详情页，
+    // 库里多一张 open 的新 Claim（放在最后，不改上面「只有一条」的断言）。
+    const raisedAfterClose = await postRaiseWarrantyClaim(
+      requester,
+      detailUrl,
+      "Another door is loose",
+    );
+    expect(raisedAfterClose.status).toBe(302);
+    expect(raisedAfterClose.location).toBe(detailUrl);
+    const claimsAfterClose = await claimStatusesOf(assignment.id);
+    expect(claimsAfterClose).toHaveLength(2);
+    expect(claimsAfterClose[0]).toEqual([claimId, "closed"]);
+    expect(claimsAfterClose[1]?.[1]).toBe("open");
+  });
+
+  // #1614（票面 Browser check 的沉淀）：Requester 一侧的打回记录。Requester
+  // 从「我的工单」列表点标题进详情页（不手输地址），在验收区走 UI 表单
+  // 打回（写法照 #768 用例；不用 rejectOnce——它的理由是固定的，分不出
+  // 两次打回）：提交后 302 回本页，「打回记录」列出这一次的原因和照片；
+  // 重交后再走一次 UI 表单（按钮换成「Open a Dispute」，#990）直接进
+  // Dispute，「打回记录」按先后列出两次、各自的原因和照片都在。桌面
+  // en / zh-CN 与 390 宽各截一张浏览器验收图。
+  // 放在最后：本票新增一张没结的单（disputed 仍占收入页锁定中），排在
+  // #686 收入页用例（写死锁定金额）之后才不改坏它（同 #1177）。Category
+  // 用 delivery：#384 用例已把 worker-1 的可见 Category 改成只剩 delivery。
+  test("打回的 Requester 侧：从「我的工单」点进详情，「打回记录」按序列出两次打回的原因与照片，桌面 en / zh-CN 与 390 宽截图（#1614）", async () => {
+    // 标题里不要带「rejection history」：按可访问名找「打回记录」标题时，
+    // h1 里的 Job 标题会被子串命中。
+    const title = "E2E requester rejections job";
+    const job = await publishE2eJob("requester-1", title, "delivery");
+    // 整套跑到这里 worker-1 名下进行中的单已到 newcomer 并发上限：只在
+    // 抢单期间临时调高，造完按快照恢复（写法同 #1570 用例）。
+    const tierRulesBefore = await repo.listTierRules();
+    await repo.saveTierRules(
+      tierRulesBefore.map((rule) =>
+        rule.tier === "newcomer"
+          ? { ...rule, maxConcurrentAssignments: 100 }
+          : rule,
+      ),
+    );
+    let assignment: Awaited<ReturnType<typeof grabAndCheckIn>>;
+    try {
+      assignment = await grabAndCheckIn("worker-1", job.id);
+      await submitEvidence("worker-1", assignment.id);
+    } finally {
+      await repo.saveTierRules(tierRulesBefore);
+    }
+    const detailUrl = `/requester/jobs/${job.id}`;
+    // 两次打回的理由（票面 Browser check）：用户内容保存原文；e2e 的翻译
+    // 上游是回 503 的桩（#1359），两种界面语言下都只显示原文。
+    const reasons = ["门没装好", "还是没装好"] as const;
+
+    const requester = requesterPage!;
+    // 单跑（--grep 过滤）时落在 /login 才补登录（写法同 #1595 用例）。
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+    // 入口：「我的工单」PC 表格里这张单的标题链接恰好一个（手机卡片列表
+    // 在桌面视口收起来，所以限定在 table 里），点它进详情页。
+    const detailLink = requester
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: title })
+      .locator(`a[href="${detailUrl}"]`);
+    await expect(detailLink).toHaveCount(1);
+    await detailLink.click();
+    await expect(requester).toHaveURL(new RegExp(`${detailUrl}$`));
+
+    const h1 = requester.getByRole("heading", { level: 1 });
+    await expect(
+      h1.getByText("Evidence submitted", { exact: true }),
+    ).toBeVisible();
+    // 没打回过：整块「打回记录」不渲染（先断言页面主体 h1 的徽章可见，
+    // 这里的否定断言才不会空过，#1101）。exact + level 2：只认记录卡的
+    // 标题，不被 h1 里的 Job 标题子串命中。
+    await expect(
+      requester.getByRole("heading", {
+        level: 2,
+        name: "Rejection history",
+        exact: true,
+      }),
+    ).toHaveCount(0);
+
+    /**
+     * 断言「打回记录」卡片：标题恰好一个，卡片是标题的父节点；按先后
+     * 列出 expected 每一条——时间标签、原因原文、一张打回照片（src 是
+     * /photos/<ref>，并且真的解码出来）。卡片里的 img 恰好与打回次数
+     * 相同：只有打回照片，不带打回时完工照片的快照（evidencePhotoRefs）。
+     */
+    const expectHistory = async (
+      labels: { title: string; alt: string; time: RegExp },
+      expected: readonly string[],
+    ) => {
+      const heading = requester.getByRole("heading", {
+        level: 2,
+        name: labels.title,
+        exact: true,
+      });
+      await expect(heading).toHaveCount(1);
+      const card = heading.locator("..");
+      const items = card.getByRole("listitem");
+      await expect(items).toHaveCount(expected.length);
+      const srcs: string[] = [];
+      for (const [index, reason] of expected.entries()) {
+        const item = items.nth(index);
+        await expect(
+          item.getByRole("heading", { level: 3 }),
+        ).toHaveText(labels.time);
+        await expect(item.getByText(reason, { exact: true })).toHaveCount(1);
+        const photo = item.locator(`img[alt='${labels.alt}']`);
+        await expect(photo).toHaveCount(1);
+        srcs.push((await photo.getAttribute("src")) ?? "");
+        await expect
+          .poll(() =>
+            photo.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+          )
+          .toBeGreaterThan(0);
+      }
+      await expect(card.locator("img")).toHaveCount(expected.length);
+      for (const src of srcs) {
+        expect(src).toMatch(/^\/photos\/[^/]+$/);
+      }
+      // 每次打回各附一张照片：地址互不相同。
+      expect(new Set(srcs).size).toBe(expected.length);
+    };
+    const en = {
+      title: "Rejection history",
+      alt: "Rejection photo",
+      time: /^Rejected on \d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    };
+    const zhCN = {
+      title: "打回记录",
+      alt: "打回照片",
+      time: /^打回时间：\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}$/,
+    };
+
+    // 第一次打回（UI 表单）：填理由、附一张照片、点打回按钮；提交后 302
+    // 回本页重读 loader，先等表单消失再断徽章和「打回记录」（徽章是
+    // 「Sent back」，#1259）。
+    const reasonInput = requester.getByLabel("Reason for the rejection");
+    const photoInput = requester.locator('input[name="photos"]');
+    const rejectButton = requester.getByRole("button", {
+      name: "Reject and request rework",
+    });
+    await expect(rejectButton).toBeVisible();
+    await reasonInput.fill(reasons[0]);
+    await photoInput.setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+    await rejectButton.click();
+    await expect(rejectButton).toHaveCount(0);
+    await expect(h1.getByText("Sent back", { exact: true })).toBeVisible();
+    // 打回一次：一条记录，原因和照片是这一次的。
+    await expectHistory(en, reasons.slice(0, 1));
+
+    // 重交（夹具）后刷新详情页：验收区回来，打回按钮换成「Open a
+    // Dispute」（#990）；再走一次 UI 表单，提交后直接进 Dispute。
+    await submitEvidence("worker-1", assignment.id);
+    await requester.reload();
+    const disputeButton = requester.getByRole("button", {
+      name: "Open a Dispute",
+    });
+    await expect(disputeButton).toBeVisible();
+    await reasonInput.fill(reasons[1]);
+    await photoInput.setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+    await disputeButton.click();
+    await expect(disputeButton).toHaveCount(0);
+    await expect(h1.getByText("In dispute", { exact: true })).toBeVisible();
+    // 打回两次（disputed）：按先后列出两条，各自的原因和照片都在。
+    await expectHistory(en, reasons);
+    await fullPageScreenshot(
+      requester,
+      "test-results/requester-1614-rejections-desktop-en.png",
+    );
+
+    // zh-CN：标题「打回记录」、时间标签、原因原文（上游 503 只显示原文）
+    // 与「打回照片」；断言完截一张。
+    await switchLang(requester, "zh-CN", detailUrl);
+    await expectHistory(zhCN, reasons);
+    await fullPageScreenshot(
+      requester,
+      "test-results/requester-1614-rejections-desktop-zh-CN.png",
+    );
+
+    // 390 宽截图（MASTER.md 第 10 节：Requester 另加手机 390）：先拍
+    // zh-CN，切回 en 再拍一张；截完恢复视口和语言，不漏给别的 spec。
+    const originalViewport = requester.viewportSize();
+    if (!originalViewport) {
+      throw new Error("requesterPage 需要固定视口：viewportSize() 为空");
+    }
+    await requester.setViewportSize({ width: 390, height: 844 });
+    try {
+      await fullPageScreenshot(
+        requester,
+        "test-results/requester-1614-rejections-390-zh-CN.png",
+      );
+      await switchLang(requester, "en", detailUrl);
+      await expectHistory(en, reasons);
+      await fullPageScreenshot(
+        requester,
+        "test-results/requester-1614-rejections-390-en.png",
+      );
+    } finally {
+      await requester.setViewportSize(originalViewport);
+    }
+  });
+
+  // 签到定位 10 秒超时（#1403）：getCurrentPosition 换成什么都不做的
+  // stub（success / error 都不回调，模拟权限框一直没人理——真实 API 的
+  // timeout 在权限框开着时不开始计时），页面不能永远停在「正在获取
+  // 定位」，10 秒兜底到点后按「未提供定位」提交一次、提交成功。独立
+  // 新工单（自己的单，不动主链路的 assignmentId）。用 worker-1 抢：
+  // worker-2 到这一步已因三次 Abandonment 被可靠性暂停（#898）。
+  test("签到定位权限框被忽略时 10 秒后按未提供定位提交（#1403）", async () => {
+    const page = await workerPage!.context().newPage();
+    // 链末 worker-1 的进行中单恰好顶满档位并发上限（前面步骤留下的
+    // checkedIn / evidenceSubmitted 单收尾时还在进行中状态），直接抢会
+    // 撞 concurrencyLimit（#482）。按 worker-1 当时的档位放宽 1 个名额
+    // 再抢，finally 里按读到的原值写回（run.ts 清场本来也会按起场快照
+    // 恢复 tier_rules，这里写回让测试自己不留痕迹）。
+    let restoredTier: string | undefined;
+    let restoredMax: number | undefined;
+    try {
+      await page.addInitScript(() => {
+        // Playwright 拿不到带文件的 multipart 请求体（postDataBuffer 为
+        // null），所以在页面里包一层 fetch，记下每次提交的 location.lat。
+        const seen: (string | null)[] = [];
+        (window as unknown as { __locationLats: typeof seen }).__locationLats =
+          seen;
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          // React Router 提交时传的是带 FormData 请求体的 Request。
+          if (input instanceof Request && input.method === "POST") {
+            const lat = (await input.clone().formData()).get("location.lat");
+            seen.push(typeof lat === "string" ? lat : null);
+          }
+          return originalFetch(input, init);
+        };
+        Object.defineProperty(Navigator.prototype, "geolocation", {
+          configurable: true,
+          get: () => ({
+            getCurrentPosition(
+              _success: PositionCallback,
+              _error?: PositionErrorCallback | null,
+            ) {},
+          }),
+        });
+      });
+
+      const timeoutJob = await publishE2eJob(
+        "requester-1",
+        "E2E check-in location timeout job",
+      );
+      const tier = await tierForWorker(repo, "worker-1", new Date());
+      const currentMax = tier.rule?.maxConcurrentAssignments;
+      if (currentMax === undefined) {
+        throw new Error("读不到 worker-1 档位的并发上限");
+      }
+      await pool.query(
+        "update tier_rules set max_concurrent_assignments = $1 where tier = $2",
+        [currentMax + 1, tier.tier],
+      );
+      restoredTier = tier.tier;
+      restoredMax = currentMax;
+      const timeoutAssignment = await grab("worker-1", timeoutJob.id);
+      // 不挪开始时间的话签到按钮置灰（#1619）：先把 Time Window 挪近，
+      // 刷新后按钮可用，再选照片、点签到。
+      await moveJobStartToSoon(timeoutJob.id);
+      await page.goto(`/worker/assignments/${timeoutAssignment.id}`);
+      const submittedLats = () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __locationLats: (string | null)[] })
+              .__locationLats,
+        );
+
+      // 开工前照片要够 Category 的最少张数（general-repair 是 2，#408）：
+      // 只选 1 张签到会被 Core 按 tooFewPhotos 整单拒 400。选照片要在
+      // hydrate 翻面之后：本用例的页面是 newPage 新开的，SSR 首帧渲染的
+      // 还是翻面前的原生 input，按钮可点不代表翻面完成——文件若设在翻面
+      // 前的原生 input 上，翻面重建后已选文件整个丢掉，10 秒兜底提交就
+      // 成了空照片（服务端按 photo required 拒 400）。「Take photo」文案
+      // 只有翻面后的控件才有（写法同 #411 用例）。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page
+        .getByLabel("Photo before starting")
+        .setInputFiles([
+          PLACEHOLDER_JPEG_PHOTO,
+          { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
+        ]);
+      await expect(page.getByText("Photos taken: 2 photos")).toBeVisible();
+      const checkInButton = page.getByRole("button", {
+        name: "Check in",
+        exact: true,
+      });
+      await expect(checkInButton).toHaveCount(1);
+      await expect(checkInButton).toBeEnabled();
+      await checkInButton.click();
+      // 按钮立刻进入「正在获取定位」并禁用（防双击），不会直接提交。
+      const gettingLocation = page.getByRole("button", {
+        name: "Getting location…",
+      });
+      await expect(gettingLocation).toHaveCount(1);
+      await expect(gettingLocation).toBeDisabled();
+      // stub 永不回调：10 秒兜底到点后按未提供定位提交，只有一次、不带
+      // 坐标（poll 的 timeout 要盖过 10 秒兜底）。
+      await expect.poll(submittedLats, { timeout: 15_000 }).toEqual([""]);
+      // 提交成功：签到表单被完工表单替换，「正在获取定位」消失，
+      // Timeline 推进到「提交完工凭证」。
+      await expect(gettingLocation).toHaveCount(0);
+      await expect(checkInButton).toHaveCount(0);
+      const items = page.locator("ol li");
+      await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+      expect(await submittedLats()).toEqual([""]);
+    } finally {
+      if (restoredTier !== undefined && restoredMax !== undefined) {
+        await pool.query(
+          "update tier_rules set max_concurrent_assignments = $1 where tier = $2",
+          [restoredMax, restoredTier],
+        );
+      }
+      await page.close();
+    }
+  });
+
+  // 场景验收（#1620，#1541 拆 6/6）：Worker 从「我的工单」列表点进刚抢
+  // 的 Assignment 详情（#1619 的置灰用例是直接 goto），开始时间在约 2 小
+  // 时后时签到按钮置灰并提示可签到时刻（交中英文与 390 手机截图）；挪到
+  // 30 分钟后按钮可用、提示消失；上传 Before Photo 签到后徽章显示
+  // Checked in。放整场最后并现建第三个 Worker：这张单签到成功后停在
+  // checkedIn，永久占一个按 Tier 的并发名额（app/core/grab-limits.ts 的
+  // IN_PROGRESS_STATUSES），还把本人收入页「Locked in assignments」加
+  // NZ$120.00（app/worker/earnings.ts 只数进行中 / disputed）；而跑到这
+  // 里 worker-1 并发已满（#1177 用例占掉最后一个名额）、worker-2 又被
+  // #898 的三次放弃暂停抢单，#686 还写死了两个共享账号的金额断言——
+  // 现建 Worker 没有历史事件，谁都不影响。
+  test("Worker 从我的工单进详情：开始前 1 小时外签到置灰，挪近后签到成功（#1620）", async ({ browser }) => {
+    const page = await (
+      await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
+    ).newPage();
+    try {
+      const windowJob = await publishE2eJob(
+        "requester-1",
+        "E2E check-in window job",
+      );
+      // 抢单走真实 UI：repo 先现建账号（见 WORKER3_PHONE 注释），资料与
+      // seed 的 Worker 附带资料同形（seed.ts：全部 Category / Equipment、
+      // 常驻 Ōtāhuhu 半径 50km）——详情页与 grab 的可见性预检都按
+      // Service Area + Category 过滤（#386/#387），不带资料这张
+      // general-repair / Mount Wellington 的单对本号是 404。登录直接落
+      // 到这张单的详情，点「Grab this job」后 302 到 Assignment 详情
+      // （新 Worker 无历史事件，Reliability 不拦、并发从 0 起算——e2e
+      // 编排把 newcomer 上限放宽到 10，见 #482）。时间重叠只在 grab 时
+      // 检查，抢完再把开始时间挪到 now + 2 小时（可签到时刻在
+      // now + 1 小时，仍未开放；别挪到恰好 60 分钟——页面 new Date() 与
+      // Core 注入时钟有毫秒级差）。
+      const worker3 = await repo.createUser({
+        phone: WORKER3_PHONE,
+        role: "worker",
+      });
+      await repo.saveWorkerProfile({
+        userId: worker3.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+      await login(page, WORKER3_PHONE, `/worker/jobs/${windowJob.id}`);
+      await page.getByRole("button", { name: "Grab this job" }).click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[0-9a-f-]+$/);
+      const detailPath = new URL(page.url()).pathname;
+      await moveJobStartToSoon(windowJob.id, 120);
+
+      // 场景入口：回到「我的工单」列表，按卡片 href 点进详情（同名单按
+      // 卡片链接的 href 区分，#300 的写法；现建 Worker 只有这一张单）。
+      await page.goto("/worker/assignments");
+      const card = page.locator(`a[href="${detailPath}"]`);
+      await expect(card).toHaveCount(1);
+      await card.click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[0-9a-f-]+$/);
+
+      // en：按钮置灰 + 可签到时刻提示（新账号默认英文）。奥克兰 23–24 点
+      // 跑时该时刻落到第二天，提示带日期前缀，regex 允许可选的日期段、
+      // 不写死时刻。
+      const checkInButton = page.getByRole("button", {
+        name: "Check in",
+        exact: true,
+      });
+      await expect(checkInButton).toHaveCount(1);
+      await expect(checkInButton).toBeDisabled();
+      await expect(
+        page.getByText(
+          /^Check-in opens at (\d{1,2} [A-Za-z]{3} 20\d\d, )?\d{1,2}:\d{2} [ap]m$/,
+        ),
+      ).toBeVisible();
+      // 票面 Browser check 截图 1：桌面 1280 英文，置灰状态。
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-1620-check-in-locked-en.png",
+      );
+
+      // zh-CN：切语言（redirectTo 详情页）断言置灰与中文提示，交桌面与
+      // 390 手机截图；finally 恢复视口并切回 en。
+      const originalViewport = page.viewportSize();
+      try {
+        await switchLang(page, "zh-CN", detailPath);
+        const checkInButtonZh = page.getByRole("button", {
+          name: "提交签到",
+          exact: true,
+        });
+        await expect(checkInButtonZh).toHaveCount(1);
+        await expect(checkInButtonZh).toBeDisabled();
+        await expect(
+          page.getByText(/^可在 (20\d\d年\d{1,2}月\d{1,2}日 )?\d{2}:\d{2} 后签到$/),
+        ).toBeVisible();
+        // 截图 2：桌面 1280 中文。
+        await fullPageScreenshot(
+          page,
+          "test-results/worker-1620-check-in-locked-zh-CN.png",
+        );
+
+        // 截图 3：390 宽手机（改视口走响应式布局）。
+        await page.setViewportSize({ width: 390, height: 844 });
+        await fullPageScreenshot(
+          page,
+          "test-results/worker-1620-check-in-locked-zh-CN-390.png",
+        );
+      } finally {
+        if (originalViewport) {
+          await page.setViewportSize(originalViewport);
+        }
+        await switchLang(page, "en", detailPath);
+      }
+
+      // 挪到 30 分钟后（可签到时刻已过）刷新：按钮可用、提示消失（按钮
+      // 已断言唯一，否定断言不会空过）。
+      await moveJobStartToSoon(windowJob.id, 30);
+      await page.reload();
+      await expect(checkInButton).toHaveCount(1);
+      await expect(checkInButton).toBeEnabled();
+      await expect(page.getByText(/^Check-in opens at /)).toHaveCount(0);
+
+      // 上传 Before Photo 签到（写法同 #320 的签到步）：徽章显示 Checked
+      // in。「Checked in」在 Timeline 里也出现，限定 PageHeader 的 h1 内
+      // 的状态徽章，不用全页 getByText。
+      await page
+        .locator('input[name="photo"]')
+        .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+      await checkInButton.click();
+      await expect(
+        page.locator("h1").getByText("Checked in", { exact: true }),
+      ).toBeVisible();
+    } finally {
+      await page.context().close();
+    }
   });
 });

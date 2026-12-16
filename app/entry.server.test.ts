@@ -4,7 +4,10 @@ import { DrizzleQueryError } from "drizzle-orm";
 import { ADDRESS_LOOKUP_ENV_VARS } from "./address/address-lookup.server";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
 import { handleError } from "./entry.server";
-import { S3_REQUIRED_ENV_VARS } from "./config/external-services";
+import {
+  S3_REQUIRED_ENV_VARS,
+  TRANSLATE_REQUIRED_ENV_VAR,
+} from "./config/external-services";
 import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./sms/sms-sender.server";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./worker/bank-account-crypto.server";
 
@@ -90,7 +93,7 @@ describe("handleError", () => {
 // 生产环境加载 entry.server（服务启动）时的启动校验，用 resetModules + 动态
 // import 重放「进程启动加载 entry.server」这一步：外部服务配置的统一判定
 //（#1352、#1380；短信的 3 个必填项 #901 也并在里面，#1454；地址补全的
-// 2 个凭据 #1360）。
+// 2 个凭据 #1360；翻译的 Key #1361）。
 
 // 已配变量的标记值：断言错误信息不回显任何变量的值（凭据不进日志）。
 const CONFIGURED_MARKER = "entry-test-configured";
@@ -140,6 +143,18 @@ function stubAddressEnv(missing: Record<string, string> = {}): void {
   for (const [name, value] of Object.entries(values)) {
     vi.stubEnv(name, missing[name] ?? value);
   }
+}
+
+/**
+ * 翻译的 Key（#1361）：开发和生产都查，PAYMENT_GATEWAY=fake 时照查，没有
+ * 「没配 Key 就显示原文」的退路。显式给值、不留 undefined——缺的键会被
+ * startupEnv 从宿主机 .env 补上。
+ */
+function stubTranslateEnv(missing: Record<string, string> = {}): void {
+  vi.stubEnv(
+    TRANSLATE_REQUIRED_ENV_VAR,
+    missing[TRANSLATE_REQUIRED_ENV_VAR] ?? "entry-test-translate-key",
+  );
 }
 
 /**
@@ -194,6 +209,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
+    stubTranslateEnv();
     stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", SWITCH_VALUE);
@@ -214,6 +230,7 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
+    stubTranslateEnv();
     stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
@@ -230,6 +247,7 @@ describe("生产环境启动即校验 Stripe 必填项（#1452）", () => {
     stubSmsEnv({});
     stubStripeEnv({ STRIPE_WEBHOOK_SECRET: "" });
     stubAddressEnv();
+    stubTranslateEnv();
     stubPhotoEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
@@ -278,6 +296,7 @@ describe("生产环境启动即校验银行账号加密密钥（#1380）", () =>
       stubSmsEnv({});
       stubStripeEnv();
       stubAddressEnv();
+      stubTranslateEnv();
       stubPhotoEnv();
       vi.stubEnv("PAYMENT_GATEWAY", "");
       // 显式给坏值（空串也显式给）：已有的键不会被 startupEnv 从 .env 补成合法值。
@@ -313,6 +332,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
       stubSmsEnv({ [missing]: "" });
       stubStripeEnv();
       stubAddressEnv();
+      stubTranslateEnv();
       stubPhotoEnv();
       // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：这里测的是短信
       // 校验，先把支付替身开关置空（按没配算），不然会先被统一判定拦下。
@@ -335,6 +355,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     stubSmsEnv(Object.fromEntries(SMS_REQUIRED_ENV_VARS.map((name) => [name, ""])));
     stubStripeEnv();
     stubAddressEnv();
+    stubTranslateEnv();
     stubPhotoEnv();
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
@@ -352,6 +373,7 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     stubSmsEnv({ AWS_SMS_ORIGINATION_IDENTITY: "" });
     stubStripeEnv();
     stubAddressEnv();
+    stubTranslateEnv();
     stubPhotoEnv();
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubBankAccountKeys();
@@ -378,6 +400,7 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
       stubSmsEnv({});
       stubStripeEnv();
       stubAddressEnv({ [missing]: "" });
+      stubTranslateEnv();
       stubPhotoEnv();
       stubBankAccountKeys();
       vi.stubEnv("PAYMENT_GATEWAY", "");
@@ -397,6 +420,7 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
     stubStripeEnv();
     stubPhotoEnv();
     stubAddressEnv(Object.fromEntries(ADDRESS_LOOKUP_ENV_VARS.map((name) => [name, ""])));
+    stubTranslateEnv();
     stubBankAccountKeys();
     vi.stubEnv("PAYMENT_GATEWAY", "");
 
@@ -413,6 +437,7 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv({ ADDRESSFINDER_SECRET: "" });
+    stubTranslateEnv();
     stubPhotoEnv();
     stubBankAccountKeys();
     // 不置空 PAYMENT_GATEWAY：Vitest 的 test.env 给的是 fake。
@@ -451,6 +476,7 @@ describe("生产环境启动即校验照片存储配置（#1357）", () => {
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
+    stubTranslateEnv();
     // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：置空（按没配算），
     // 不然会先被统一判定拦下。银行密钥是生产必填（#1380）。
     vi.stubEnv("PAYMENT_GATEWAY", "");
@@ -502,6 +528,79 @@ describe("生产环境启动即校验照片存储配置（#1357）", () => {
     stubOtherStartupConfig();
     stubPhotoEnv();
     vi.stubEnv("S3_REGION", "");
+
+    expect(await importEntryServer()).toBeUndefined();
+  });
+});
+
+// 翻译的 Key 同理（#1361，#1302 的 D3，ADR 0016）：没有「没配 Key 就显示
+// 原文」的退路，开发和生产缺了都在同一个启动判定里被拦下；选了支付替身
+// 时照样查。报错整条逐字比较。
+describe("生产环境启动即校验翻译 Key（#1361）", () => {
+  const REJECT_PREFIX = "外部服务配置校验不通过，拒绝启动：\n";
+  /** 翻译 Key 必填项的报错行（与 app/config/external-services.ts 逐字对应，这里写死）。 */
+  function translateMissingRule(): string {
+    return (
+      "- 翻译配置缺：GOOGLE_TRANSLATE_API_KEY。开发和生产都必须配 GOOGLE_TRANSLATE_API_KEY" +
+      "（GOOGLE_TRANSLATE_API_BASE 可选）"
+    );
+  }
+
+  /** 本 describe 的用例只测翻译 Key：短信、Stripe、地址补全、照片存储都配齐，银行密钥给合法的。 */
+  function stubOtherStartupConfig(): void {
+    vi.stubEnv("NODE_ENV", "production");
+    stubSmsEnv({});
+    stubStripeEnv();
+    stubAddressEnv();
+    stubPhotoEnv();
+    stubBankAccountKeys();
+  }
+
+  it.each([
+    { label: "没配（空串）", value: "" },
+    { label: "只有空白", value: " \t " },
+  ])(
+    "Key $label：import 即 reject，错误只点名变量、不含任何已配变量的值",
+    async ({ value }) => {
+      vi.resetModules();
+      stubOtherStartupConfig();
+      // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：置空（按没配算），
+      // 不然会先被统一判定拦下。
+      vi.stubEnv("PAYMENT_GATEWAY", "");
+      stubTranslateEnv({ [TRANSLATE_REQUIRED_ENV_VAR]: value });
+
+      const message = messageOf(await importEntryServer());
+
+      // 整条逐字比较：「缺：」后面只有这一个变量。
+      expect(message).toBe(`${REJECT_PREFIX}${translateMissingRule()}`);
+      // 已配变量的值（都带 entry-test 前缀）一个都不回显。
+      expect(message).not.toContain("entry-test");
+    },
+  );
+
+  it("选了支付替身（PAYMENT_GATEWAY 由 test.env 设成 fake）也照样查：import 即 reject", async () => {
+    vi.resetModules();
+    stubOtherStartupConfig();
+    stubTranslateEnv({ [TRANSLATE_REQUIRED_ENV_VAR]: "" });
+    // 不置空 PAYMENT_GATEWAY：Vitest 的 test.env 给的是 fake。
+
+    const message = messageOf(await importEntryServer());
+
+    // 报错先列支付替身开关（生产不许设），再列缺的翻译 Key。
+    expect(message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        "- 生产环境不允许设置 PAYMENT_GATEWAY：它是只给自动化测试（Vitest）用的支付替身开关，" +
+        "设了任何非空值都拒绝启动。\n" +
+        translateMissingRule(),
+    );
+  });
+
+  it("配上 Key、不配 GOOGLE_TRANSLATE_API_BASE（可选，走官方地址）：翻译这一项不拦启动，import 成功", async () => {
+    vi.resetModules();
+    stubOtherStartupConfig();
+    vi.stubEnv("PAYMENT_GATEWAY", "");
+    stubTranslateEnv();
+    vi.stubEnv("GOOGLE_TRANSLATE_API_BASE", "");
 
     expect(await importEntryServer()).toBeUndefined();
   });

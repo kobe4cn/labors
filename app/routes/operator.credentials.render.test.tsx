@@ -21,7 +21,10 @@ const ROWS = [
   },
 ];
 
-function renderPage(actionData?: unknown): string {
+function renderPage(
+  actionData?: unknown,
+  rows: typeof ROWS = ROWS,
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.credentials",
@@ -36,7 +39,7 @@ function renderPage(actionData?: unknown): string {
         loaderData: {
           "routes/operator.credentials": {
             lang: "en" as Lang,
-            rows: ROWS,
+            rows,
           },
         },
         actionData:
@@ -81,5 +84,58 @@ describe("/operator/credentials 渲染：actionData 防御（#226）", () => {
     const html = renderPage({ id: "credential-1", error: "notFound" });
 
     expect(html).toContain("This application no longer exists.");
+  });
+});
+
+// 名字口径（#1689）：Worker 名（每行 <dl> 的第一个 <dd>）按 loader 下发的
+// workerName 渲染——有 displayName 的姓名、非种子无显示名的 id 本身都要
+// 原样出现，不出现「Unknown user」。取名顺序的选择逻辑在 loader 测试
+//（operator.credentials.test.ts）与 helper 测试覆盖。
+describe("/operator/credentials 渲染：名字口径（#1689）", () => {
+  /** 去掉标签、还原转义、压缩空白的元素文字。 */
+  function text(fragment: string): string {
+    return fragment
+      .replace(/<[^>]*>/g, "")
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&amp;", "&")
+      .replaceAll("&#x27;", "'")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  /** 每张卡片的原始 HTML（按文档顺序）：卡片之间不嵌套，按开标签切。 */
+  function cards(html: string): string[] {
+    return html
+      .split(/(?=<div class="bg-card border border-border rounded-card p-4)/)
+      .slice(1);
+  }
+
+  /** 每张卡片 Worker 名的 <dd>（<dl> 里的第一个）：按元素取，不搜整段 HTML。 */
+  function workerNames(html: string): string[] {
+    return cards(html).map((card) => {
+      const match = card.match(/<dd\b[^>]*>([\s\S]*?)<\/dd>/);
+      return match === null ? "" : text(match[1]!);
+    });
+  }
+
+  it("有 displayName 的 Worker：行的 Worker <dd> 显示 displayName", () => {
+    const html = renderPage(
+      undefined,
+      ROWS.map((row) => ({ ...row, workerName: "王大锤" })),
+    );
+
+    // 先断言这一行的卡片在、Worker <dd> 唯一，断言才不是空过。
+    expect(workerNames(html)).toEqual(["王大锤"]);
+  });
+
+  it("非种子账号没有 displayName：Worker <dd> 显示 id 本身，页面不出现「Unknown user」", () => {
+    const html = renderPage(
+      undefined,
+      ROWS.map((row) => ({ ...row, workerName: "w-x" })),
+    );
+
+    expect(workerNames(html)).toEqual(["w-x"]);
+    expect(html).not.toContain("Unknown user");
   });
 });

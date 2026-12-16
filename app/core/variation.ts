@@ -180,8 +180,8 @@ export function latestVariationCountsAsRejected(
  * 没带定位、没签到、签到不在 [start, end] 内（两端都算在内——与
  * Time Window 半开区间的重叠判定不同，这里是单点时刻的包含），
  * 或没有 Category 快照的旧 Job（#18 人的决定：按 0）都返回 0。
- * checkIn 本身不检查 Time Window，早于 start 也能签到成功，所以
- * 判定只能在这里做。
+ * checkIn 最早在 Time Window 开始前 1 小时放行（#1618），[start − 1h,
+ * start) 内签到也能成功，所以签到是否落在窗口内的判定仍在这里做。
  */
 export function callOutFeeFor(job: Job, a: Assignment): Cents {
   if (

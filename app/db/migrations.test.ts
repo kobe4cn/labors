@@ -224,3 +224,122 @@ describe("迁移白名单只放行 0037 的四句预置 UPDATE（#183 / #717 持
     ).toBeGreaterThan(0);
   });
 });
+
+describe("迁移白名单只放行 0063 的那一句 DROP COLUMN（#1379 拆 1/2，删银行账号明文列）", () => {
+  const whitelistedSql =
+    'ALTER TABLE "worker_bank_accounts" DROP COLUMN "account_number";';
+
+  it("白名单句子在 0063_ 文件里放行", () => {
+    expect(forbiddenIn("0063_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（含 0030_，各条白名单不串用）", () => {
+    for (const file of ["0064_next_one.sql", "0030_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("改了表名 / 列名或加了 IF EXISTS、CASCADE 就失败", () => {
+    for (const sql of [
+      whitelistedSql.replace('"worker_bank_accounts"', '"users"'),
+      whitelistedSql.replace('"account_number"', '"account_name"'),
+      whitelistedSql.replace("DROP COLUMN", "DROP COLUMN IF EXISTS"),
+      whitelistedSql.replace(";", " CASCADE;"),
+      whitelistedSql.replace("DROP COLUMN", "drop column"),
+    ]) {
+      expect(forbiddenIn("0063_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一句 DROP 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "worker_bank_accounts";`;
+    expect(forbiddenIn("0063_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0063 迁移确实依赖白名单：换个文件名扫就报违规", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0063_"));
+    expect(files, "drizzle/ 下应有且只有一个 0063_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    // 同一内容换成别的文件名就必须报违规——去掉白名单逻辑时这条变红
+    expect(
+      forbiddenIn("0099_not_whitelisted.sql", sql).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("真实的 0063 迁移按守卫 → SET NOT NULL ×2 → DROP 的顺序排列", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0063_"));
+    expect(files).toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const guardAt = sql.indexOf("RAISE EXCEPTION");
+    const notNullAt = sql.indexOf("SET NOT NULL");
+    const dropAt = sql.indexOf("DROP COLUMN");
+    expect(guardAt).toBeGreaterThan(-1);
+    expect(notNullAt).toBeGreaterThan(guardAt);
+    expect(dropAt).toBeGreaterThan(notNullAt);
+    // 守卫检查的是密文列和掩码列是否还有 NULL（未加密的行）。
+    expect(sql).toContain('"account_number_ciphertext" IS NULL');
+    expect(sql).toContain('"account_number_masked" IS NULL');
+    expect(sql.match(/statement-breakpoint/g)).toHaveLength(3);
+  });
+});
+
+describe("迁移白名单只放行 0064 的那一句 DROP INDEX（#1685 按新状态集合重建部分唯一索引）", () => {
+  const whitelistedSql = [
+    'DROP INDEX "warranty_claims_one_open_per_assignment";--> statement-breakpoint',
+    "CREATE UNIQUE INDEX \"warranty_claims_one_open_per_assignment\" ON \"warranty_claims\" USING btree (\"assignment_id\") WHERE status in ('open', 'accepted', 'repairSubmitted', 'reassigned');",
+  ].join("\n");
+
+  it("白名单句子在 0064_ 文件里放行", () => {
+    expect(forbiddenIn("0064_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（含 0031_，两条 DROP INDEX 白名单不串用）", () => {
+    for (const file of ["0065_next_one.sql", "0031_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("换一个索引名、改大小写、加 IF EXISTS 或 CASCADE 都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace(
+        'DROP INDEX "warranty_claims_one_open_per_assignment"',
+        'DROP INDEX "warranty_claims_pkey"',
+      ),
+      whitelistedSql.replace("DROP INDEX", "DROP INDEX IF EXISTS"),
+      whitelistedSql.replace("DROP INDEX", "drop index"),
+      whitelistedSql.replace(
+        '"warranty_claims_one_open_per_assignment";--> statement-breakpoint',
+        '"warranty_claims_one_open_per_assignment" CASCADE;--> statement-breakpoint',
+      ),
+    ]) {
+      expect(forbiddenIn("0064_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一条 DROP TABLE 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "warranty_claims";`;
+    expect(forbiddenIn("0064_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0064 迁移依赖白名单，且按守卫 → DROP INDEX → 同名 CREATE UNIQUE INDEX 的顺序排列", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0064_"));
+    expect(files, "drizzle/ 下应有且只有一个 0064_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(0);
+    const guard = sql.indexOf("RAISE EXCEPTION");
+    const drop = sql.indexOf("DROP INDEX");
+    const create = sql.indexOf(
+      'CREATE UNIQUE INDEX "warranty_claims_one_open_per_assignment"',
+    );
+    expect(guard).toBeGreaterThanOrEqual(0);
+    expect(guard).toBeLessThan(drop);
+    expect(drop).toBeLessThan(create);
+    expect(sql.slice(create)).toContain("'reassigned'");
+    expect(sql.match(/statement-breakpoint/g)).toHaveLength(2);
+  });
+});

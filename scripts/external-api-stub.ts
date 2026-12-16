@@ -89,8 +89,9 @@ export function addressFinderEnv(stub: ExternalApiStub): {
 
 /**
  * 假的 Google 翻译 Key 和指向桩的上游地址（#1359，#1302 的 E2）：Key 不能
- * 是空串——生产组装把空串当成「没配」，翻译就关了。桩没给翻译注册路由，
- * 请求一律 503：页面照常只显示原文，和凭据没配时一样。值是固定的假
+ * 是空串——空串按没配置，开发和生产都拒绝启动（#1361），所以 e2e 和
+ * smoke:prod 必须带上这组变量。桩没给翻译注册路由，请求一律 503：配了
+ * Key 但调用失败，页面照常只显示原文、记一行错误日志。值是固定的假
  * 字符串，不校验。
  */
 export function googleTranslateEnv(stub: ExternalApiStub): {

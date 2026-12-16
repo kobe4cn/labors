@@ -35,6 +35,7 @@ import {
   submitEvidence,
 } from "./support/flow";
 import { login } from "./support/login";
+import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 
 type Viewport = { width: number; height: number };
@@ -69,30 +70,6 @@ const JOB_TITLE = {
   flow2: "E2E warranty walkthrough flow 2 job",
 } as const;
 type Flow = keyof typeof JOB_TITLE;
-
-/**
- * 登录后装上：走通检查除 /login 外不许直接输网址。login() 里的
- * goto("/login") 在装之前，不受影响。
- */
-function forbidDirectNavigation(page: Page): void {
-  page.goto = async () => {
-    throw new Error("走通检查（#1490）只走导航和页面点击，不许直接输网址");
-  };
-}
-
-/**
- * 点外壳导航项。导航是普通 <a>（app/ui/nav.tsx 不用 Link），点了是整页
- * 跳转，同址点击（Requester 首页就是「My jobs」列表）也会重新加载，所以
- * 等 load 而不是只等 URL。隐藏着的那套导航（桌面 / 手机各一套）不进可访问
- * 性树，入口在当前宽度下恰好一个。
- */
-async function clickNav(page: Page, nav: RegExp, item: RegExp): Promise<void> {
-  const link = page
-    .getByRole("navigation", { name: nav })
-    .getByRole("link", { name: item, exact: true });
-  await expect(link).toHaveCount(1);
-  await Promise.all([page.waitForEvent("load"), link.click()]);
-}
 
 /** Requester：导航「My jobs」（窄屏文字是「Jobs」）→ Job 列表页。 */
 async function openRequesterJobs(page: Page): Promise<void> {

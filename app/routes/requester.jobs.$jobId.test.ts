@@ -26,6 +26,7 @@ import type { Translator } from "../core/ports";
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
 import { VariationRejectedError } from "../core/variation-rejected";
+import { checkInOpensAt } from "../core/check-in-rejected";
 import type { TranslateContent } from "../core/translation";
 import type { Disputes } from "../core/dispute";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
@@ -52,6 +53,7 @@ import {
 } from "../test/malicious-inputs";
 import { countingProxy } from "../test/counting-proxy";
 import {
+  atCheckInOpen,
   catchThrown,
   resetWorkerRouteState,
   seedOpenJob,
@@ -74,7 +76,7 @@ vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 // 单例）；beforeEach 重置。
 const mockTranslation = vi.hoisted(
   (): {
-    translator: Translator | null | undefined;
+    translator: Translator | undefined;
     cache: InMemoryTranslationCache | undefined;
     content: TranslateContent | undefined;
   } => ({ translator: undefined, cache: undefined, content: undefined }),
@@ -85,7 +87,7 @@ vi.mock("../translate/translator.server", async () => {
   return {
     getServerContentTranslator: () => {
       mockTranslation.content ??= createContentTranslator(
-        mockTranslation.translator ?? null,
+        mockTranslation.translator ?? new RecordingTranslator(),
         mockTranslation.cache ?? new InMemoryTranslationCache(),
       );
       return mockTranslation.content;
@@ -232,10 +234,12 @@ async function seedEvidenceSubmitted(
     requesterId,
   });
   const grabbed = await marketplace.grab("worker-1", job.id);
-  await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-    location: CHECK_IN_LOCATION,
-  });
+  await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+      location: CHECK_IN_LOCATION,
+    }),
+  );
   const assignment = await marketplace.submitCompletionEvidence(
     "worker-1",
     grabbed.id,
@@ -263,10 +267,12 @@ async function seedPendingVariation(
     requesterId,
   });
   const grabbed = await marketplace.grab("worker-1", job.id);
-  const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-    location: CHECK_IN_LOCATION,
-  });
+  const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+      location: CHECK_IN_LOCATION,
+    }),
+  );
   const proposed = await marketplace.proposeVariation("worker-1", checkedIn.id, {
     amount: 2500,
     note: { text: "Stairs", lang: "en" },
@@ -297,10 +303,12 @@ async function seedRegrabbedEvidenceSubmitted(marketplace: Marketplace) {
   const { job, abandoned, assignment } = await seedAbandonedAndRegrabbed(
     marketplace,
   );
-  await marketplace.checkIn("worker-2", assignment.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-    location: CHECK_IN_LOCATION,
-  });
+  await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-2", assignment.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+      location: CHECK_IN_LOCATION,
+    }),
+  );
   const submitted = await marketplace.submitCompletionEvidence(
     "worker-2",
     assignment.id,
@@ -1186,7 +1194,11 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
     // 的当前时刻，是确定值。
     const capturedIso = workerRouteState.clock!.now().toISOString();
     expect(acceptance.photoCapturedAt).toEqual({
-      [`/photos/${assignment.beforePhotoRefs![0]}`]: capturedIso,
+      // Check-in 照片在开放签到时刻拍（#1617 夹具拨钟），完工照片在
+      // 拨回后的时钟时刻拍。
+      [`/photos/${assignment.beforePhotoRefs![0]}`]: checkInOpensAt(
+        job.timeWindow,
+      ).toISOString(),
       ...Object.fromEntries(
         assignment.evidence!.photoRefs.map((ref) => [`/photos/${ref}`, capturedIso]),
       ),
@@ -1206,10 +1218,12 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
     const grabbed = await marketplace.grab("worker-1", job.id);
     // checkIn 命令现在直接写新列（#408）：一次交 2 张（种子里
     // seedEvidenceSubmitted 只交 1 张，这里内联种 2 张）。
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
-      location: CHECK_IN_LOCATION,
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
     await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
       photos: [withCapture(new Uint8Array([3])), withCapture(new Uint8Array([4]))],
       note: { text: "All done.", lang: "en" },
@@ -1236,8 +1250,13 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
       ].sort(),
     );
     expect(acceptance.photoCapturedAt).toEqual({
+      // Check-in 照片在开放签到时刻拍（#1617 夹具拨钟），完工照片在
+      // 拨回后的时钟时刻拍。
       ...Object.fromEntries(
-        acceptance.beforePhotoSrcs.map((src) => [src, capturedIso]),
+        acceptance.beforePhotoSrcs.map((src) => [
+          src,
+          checkInOpensAt(job.timeWindow).toISOString(),
+        ]),
       ),
       ...Object.fromEntries(
         acceptance.evidencePhotoSrcs.map((src) => [src, capturedIso]),
@@ -1535,7 +1554,7 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -1556,7 +1575,7 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "refundRequester",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -1577,7 +1596,7 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "split",
       workerBps: 4000,
     });
@@ -1643,10 +1662,12 @@ describe("/requester/jobs/:jobId loader：内容翻译（#807）", () => {
       publishedAt: new Date("2027-01-10T08:00:00Z"),
     });
     const grabbed = await marketplace.grab("worker-1", job.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-      location: CHECK_IN_LOCATION,
-    });
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
     const assignment = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,
@@ -1694,7 +1715,7 @@ describe("/requester/jobs/:jobId loader：内容翻译（#807）", () => {
   });
 
   it("Translator 抛错：loader 照常返回（页面 200），译文字段都是 undefined", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     mockTranslation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -1724,7 +1745,14 @@ describe("/requester/jobs/:jobId loader：内容翻译（#807）", () => {
     expect(result.translatedTitle).toBeUndefined();
     expect(result.translatedDescription).toBeUndefined();
     expect(result.acceptance!.translatedNoteText).toBeUndefined();
-    warn.mockRestore();
+    // 标题、描述、验收说明各翻译失败一次：每次恰好记一行 console.error，
+    // 文案固定、不带正文（#1361）。
+    expect(error.mock.calls).toEqual([
+      ["内容翻译失败，显示原文（Error）"],
+      ["内容翻译失败，显示原文（Error）"],
+      ["内容翻译失败，显示原文（Error）"],
+    ]);
+    error.mockRestore();
   });
 });
 
@@ -2039,10 +2067,11 @@ describe("/requester/jobs/:jobId action：交 Operator 终裁（#431 拆 1/2）"
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    // 终裁流程：资金类裁决 + 财务确认（operator-1 是 finance 权限）。
+    // 终裁流程：资金类裁决 + 财务确认（operator-1 是 finance 权限；
+    // 四眼原则 #1608：提交换成 operator-2）。
     // 确认后 Assignment 仍停在 disputed（#22 决定 2A），结案以 Dispute
     // 记录的 resolvedAt 为准。
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     const confirmed = await disputes.confirmVerdict(
@@ -2577,6 +2606,180 @@ describe("/requester/jobs/:jobId loader：打回表单数据（#768 / #990）", 
 
     expect(result.acceptance).not.toBeNull();
     expect(result.acceptance?.canReject).toBe(false);
+  });
+});
+
+/** loader 下发的一条打回记录（#1614）：时间已在服务端按阅读者语言格式化。 */
+type RejectionView = {
+  reason: string;
+  reasonLang: string;
+  translatedReason?: string;
+  rejectedAtText: string;
+  photos: Array<{ src: string }>;
+};
+
+describe("/requester/jobs/:jobId loader：打回记录（#1614）", () => {
+  /** 读直写进仓库的打回记录（不经过被测路由），用来逐条比对。 */
+  async function storedRejections(assignmentId: string) {
+    const found = await workerRouteState.repo!.getAssignment(assignmentId);
+    expect(found).toBeDefined();
+    return found!.rejections;
+  }
+
+  it("没打回过：rejections 为空数组", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { rejections: RejectionView[] };
+
+    expect(result.rejections).toEqual([]);
+  });
+
+  it("打回一次：一条记录，含原因原文与原文语言、打回时间、打回照片的 /photos/<ref>；不带打回时完工照片的快照", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    const rejected = await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { rejections: RejectionView[] };
+
+    const stored = rejected.rejections[0]!;
+    expect(result.rejections).toHaveLength(1);
+    expect(result.rejections[0]).toEqual({
+      reason: "Not clean.",
+      reasonLang: "en",
+      // 阅读者语言（默认 en）与原文相同：没有译文键。
+      rejectedAtText: formatDateTime(stored.rejectedAt, "en"),
+      // 只下发打回照片（1 张）：打回时完工照片的快照 evidencePhotoRefs
+      //（2 张）不下发。
+      photos: stored.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
+    });
+    expect(result.rejections[0]!.photos).toHaveLength(1);
+    expect(stored.evidencePhotoRefs).toHaveLength(2);
+  });
+
+  it("打回两次（第二次打回进入 disputed）：两条按打回先后排列，各自的原因和照片对应", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // 第一次打回：理由 "Not clean."、照片 1 张。
+    const { job, assignment } = await seedSecondRound(marketplace);
+    const disputed = await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Still dirty.", lang: "en" },
+      photos: [new Uint8Array([8, 8]), new Uint8Array([9, 9])],
+    });
+    expect(disputed.status).toBe("disputed");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { rejections: RejectionView[] };
+
+    const stored = await storedRejections(disputed.id);
+    expect(stored).toHaveLength(2);
+    expect(result.rejections).toHaveLength(2);
+    // 顺序：第一次打回在前，第二次在后（不倒序）。
+    expect(result.rejections.map((entry) => entry.reason)).toEqual([
+      "Not clean.",
+      "Still dirty.",
+    ]);
+    // 每条的照片恰好是这次打回自己的 photoRefs（第二次 2 张，与第一次
+    // 的 1 张不同，换错条目会变红）。
+    expect(result.rejections.map((entry) => entry.photos)).toEqual(
+      stored.map((rejection) =>
+        rejection.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
+      ),
+    );
+    expect(result.rejections[0]!.photos).toHaveLength(1);
+    expect(result.rejections[1]!.photos).toHaveLength(2);
+    expect(result.rejections[1]).toEqual({
+      reason: "Still dirty.",
+      reasonLang: "en",
+      rejectedAtText: formatDateTime(stored[1]!.rejectedAt, "en"),
+      photos: stored[1]!.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
+    });
+  });
+
+  it("阅读者语言与原文不同：每条原因带译文，排在标题、描述的译文之后，按打回先后逐条串行 await（#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedSecondRound(marketplace);
+    // 第二次打回的理由是中文：阅读者（zh-CN）与它同语言，不带译文。
+    await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "还是不干净", lang: "zh-CN" },
+      photos: [new Uint8Array([8, 8])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { rejections: RejectionView[] };
+
+    expect(result.rejections).toHaveLength(2);
+    expect(result.rejections[0]!.reasonLang).toBe("en");
+    expect(result.rejections[0]!.translatedReason).toBe("[zh-CN] Not clean.");
+    expect(result.rejections[1]!.reason).toBe("还是不干净");
+    expect(result.rejections[1]!.reasonLang).toBe("zh-CN");
+    // 第二条与阅读者同语言：没有译文键。
+    expect(result.rejections[1]).not.toHaveProperty("translatedReason");
+    // 打回时间是留在页上的历史记录：按阅读者语言格式化。
+    const stored = await storedRejections(assignment.id);
+    expect(result.rejections[0]!.rejectedAtText).toBe(
+      formatDateTime(stored[0]!.rejectedAt, "zh-CN"),
+    );
+    // 串行：标题 → 描述 → 两条打回原因（按先后；第二条同语言不调翻译），
+    // 同一时刻最多一个在跑。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "Mow the lawn", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
+  });
+
+  it("两条打回原因都要翻译：翻译仍逐条串行（同一时刻最多一条在跑，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // seedSecondRound 的第一次打回是 en，这里补第二次（disputed）也是 en：
+    // 两条原因都要调翻译，并发改坏（Promise.all）只有这个场景才测得出
+    // ——现有「阅读者语言与原文不同」用例的第二条与阅读者同语言、不调
+    // 翻译，maxInFlight 恒为 1。
+    const { job, assignment } = await seedSecondRound(marketplace);
+    await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Still dirty.", lang: "en" },
+      photos: [new Uint8Array([8, 8])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { rejections: RejectionView[] };
+
+    expect(result.rejections).toHaveLength(2);
+    expect(result.rejections.map((entry) => entry.translatedReason)).toEqual([
+      "[zh-CN] Not clean.",
+      "[zh-CN] Still dirty.",
+    ]);
+    // 串行：标题 → 描述 → 两条打回原因（按先后）。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "Mow the lawn", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+      { text: "Still dirty.", toLang: "zh-CN" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
   });
 });
 
@@ -3442,10 +3645,12 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
   async function seedPendingVariationOnPublishedJob(marketplace: Marketplace) {
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-      location: CHECK_IN_LOCATION,
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
     const proposed = await marketplace.proposeVariation("worker-1", checkedIn.id, {
       amount: 2500,
       note: { text: "Stairs", lang: "en" },
@@ -3460,10 +3665,12 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
   async function seedPendingVariationWithNoteEn(marketplace: Marketplace) {
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
-    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-      location: CHECK_IN_LOCATION,
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
     const proposed = await marketplace.proposeVariation(
       "worker-1",
       checkedIn.id,
@@ -3622,10 +3829,12 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-      location: CHECK_IN_LOCATION,
-    });
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
     await marketplace.proposeVariation("worker-1", grabbed.id, {
       amount: 2510,
       note: { text: "Stairs", lang: "en" },
@@ -3688,9 +3897,10 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
       new Date("2027-01-10T09:00:00Z"),
     );
     expect(claimed).toBeDefined();
-    // claimJob 的 grabbedAt 是 09:00Z，先把时钟拨过 grab，照片拍摄时间
-    //（clock.now()）才落在核对窗口内（#666，见 worker-routes 夹具注释）。
-    workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+    // claimJob 的 grabbedAt 是 09:00Z，签到时钟拨到开放签到时刻（#1617
+    // 为 #1618 打前站），照片拍摄时间（clock.now()）落在核对窗口内
+    //（#666，见 worker-routes 夹具注释）。
+    workerRouteState.clock!.set(checkInOpensAt(job.timeWindow));
     await marketplace.checkIn("worker-1", claimed!.id, {
       beforePhotos: [withCapture(new Uint8Array([1]))],
       location: CHECK_IN_LOCATION,
@@ -4502,10 +4712,12 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
   it("放弃后重新 Grab 的单批准 Variation：新 Assignment 的 Variation 变 approved（#775）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedAbandonedAndRegrabbed(marketplace);
-    const checkedIn = await marketplace.checkIn("worker-2", assignment.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-      location: CHECK_IN_LOCATION,
-    });
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-2", assignment.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
     await marketplace.proposeVariation("worker-2", checkedIn.id, {
       amount: 2500,
       note: { text: "Stairs", lang: "en" },
@@ -4599,10 +4811,12 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       await seedWorkerRouteUsers(workerRouteState.repo!);
       const job = await seedOpenJob(workerRouteState.repo!);
       const grabbed = await marketplace.grab("worker-1", job.id);
-      await marketplace.checkIn("worker-1", grabbed.id, {
-        beforePhotos: [withCapture(new Uint8Array([1]))],
-        location: CHECK_IN_LOCATION,
-      });
+      await atCheckInOpen(workerRouteState.clock!, job, () =>
+        marketplace.checkIn("worker-1", grabbed.id, {
+          beforePhotos: [withCapture(new Uint8Array([1]))],
+          location: CHECK_IN_LOCATION,
+        }),
+      );
       const cookie = await commitLogin(new Request("http://x/"), "requester-1");
       const ledgerBefore = (await jobLedger(job.id)).length;
 
@@ -5351,7 +5565,7 @@ describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -5369,7 +5583,7 @@ describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -5446,10 +5660,12 @@ describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
     // 推进到 accepted 并让 requester-2 评过分：404 门在评分查询之前，
     // 别人的评分一个字段也不能漏出去。
     const grabbed = await marketplace.grab("worker-1", theirs.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-      location: CHECK_IN_LOCATION,
-    });
+    await atCheckInOpen(workerRouteState.clock!, theirs, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
     const submitted = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,
@@ -5587,9 +5803,14 @@ describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
       const grabbed = await marketplace.grab("worker-1", job.id);
       let assignmentId = grabbed.id;
       if (status !== "grabbed") {
-        const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-          beforePhotos: [withCapture(new Uint8Array([1]))],
-        });
+        const checkedIn = await atCheckInOpen(
+          workerRouteState.clock!,
+          job,
+          () =>
+            marketplace.checkIn("worker-1", grabbed.id, {
+              beforePhotos: [withCapture(new Uint8Array([1]))],
+            }),
+        );
         if (status === "evidenceSubmitted") {
           const submitted = await marketplace.submitCompletionEvidence(
             "worker-1",
@@ -5653,7 +5874,7 @@ describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
-    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "payWorker",
     });
     await disputes.confirmVerdict("operator-1", assignment.id);
@@ -6845,10 +7066,12 @@ async function seedAcceptedJobOfCategory(
   await seedWorkerRouteUsers(workerRouteState.repo!);
   const job = await seedOpenJob(workerRouteState.repo!, snapshotOf(category));
   const grabbed = await marketplace.grab("worker-1", job.id);
-  await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [withCapture(new Uint8Array([1]))],
-    location: CHECK_IN_LOCATION,
-  });
+  await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+      location: CHECK_IN_LOCATION,
+    }),
+  );
   const submitted = await marketplace.submitCompletionEvidence(
     "worker-1",
     grabbed.id,
@@ -7229,6 +7452,90 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     const claims = await allClaims();
     expect(claims).toHaveLength(1);
     expect(claims[0].description.text).toBe("First claim");
+  });
+
+  /** requester-1 已验收的单 + 一张另派返修中的 Claim（reassigned，写法同
+   *  确认侧的 seedReassignedWithCookie）+ requester-1 的会话。 */
+  async function seedReassignedWithCookie() {
+    const routes = await loadRoutes();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const { job, assignment } = await seedAcceptedJob(routes.marketplace);
+    const raised = await routes.warrantyClaims.raise(
+      "requester-1",
+      assignment.id,
+      { text: DESCRIPTION, lang: "en" },
+    );
+    await routes.warrantyClaims.refuse("worker-1", raised.id);
+    await routes.warrantyClaims.assignRepair(
+      "operator-1",
+      raised.id,
+      "worker-2",
+      "50",
+    );
+    const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
+    return { ...routes, job, claim: raised, cookie };
+  }
+
+  it("Claim 是 reassigned（另派返修中）：409 alreadyOpen，不新增记录（#1685）", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedReassignedWithCookie();
+
+    expect(await post(requesterJobDetail, job.id, DESCRIPTION, cookie)).toEqual({
+      status: 409,
+      body: { conflict: true, intent: "raiseWarrantyClaim", reason: "alreadyOpen" },
+    });
+    const claims = await allClaims();
+    expect(claims).toHaveLength(1);
+    expect(claims[0].id).toBe(claim.id);
+    expect(claims[0].status).toBe("reassigned");
+  });
+
+  it("取消另派（Claim 退回 refused）后同一 POST 发起成功：302，新 Claim 落库为 open（#1685）", async () => {
+    const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
+      await seedReassignedWithCookie();
+    await warrantyClaims.cancelRepair("operator-1", claim.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, CLAIM_FIELDS, { Cookie: cookie }),
+    );
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}`,
+    );
+
+    const claims = await allClaims();
+    expect(claims).toHaveLength(2);
+    expect(claims[0].id).toBe(claim.id);
+    expect(claims[0].status).toBe("refused");
+    expect(claims[1].id).not.toBe(claim.id);
+    expect(claims[1].status).toBe("open");
+  });
+
+  it("另派返修确认完成（Claim 变 closed）后同一 POST 发起成功：302（#1685）", async () => {
+    const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
+      await seedReassignedWithCookie();
+    await warrantyClaims.submitAssignedRepair("worker-2", claim.id);
+    const confirmed = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "confirmWarrantyRepair", claimId: claim.id },
+        { Cookie: cookie },
+      ),
+    );
+    expect((confirmed as Response).status).toBe(302);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, CLAIM_FIELDS, { Cookie: cookie }),
+    );
+    expect((result as Response).status).toBe(302);
+    const claims = await allClaims();
+    expect(claims).toHaveLength(2);
+    expect(claims[0].id).toBe(claim.id);
+    expect(claims[0].status).toBe("closed");
+    expect(claims[1].id).not.toBe(claim.id);
+    expect(claims[1].status).toBe("open");
   });
 
   describe("Organization 的单（ADR 0007）", () => {
@@ -7874,23 +8181,29 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       ).toHaveLength(2);
     });
 
-    it("同一张单同时有 repairSubmitted 和另派已提交两张：各带一个确认按钮，按 claimId 只关对应的那张", async () => {
-      const { requesterJobDetail, warrantyClaims, job, assignment, claim, cookie } =
-        await seedReassignedWithCookie();
-      await warrantyClaims.submitAssignedRepair("worker-2", claim.id);
-      // reassigned 不算未结束的 Claim：期内可以再发起一张，原 Worker 接受
-      // 并提交。
-      const second = await warrantyClaims.raise(
+    it("同一张单还有一张已拒绝的旧 Claim：按 claimId 只关另派的那张，旧 Claim 不动（#1685 起 repairSubmitted 与 reassigned 并存造不出来，第二张只能在另派前开好、停到 refused）", async () => {
+      const seeded = await seedClaimWithCookie("raise");
+      const { requesterJobDetail, warrantyClaims, job, assignment, cookie } =
+        seeded;
+      const claim = seeded.claim!;
+      // 第一张先到 refused（不挡发起），同一 Assignment 才能再开一张；
+      // 第二张也只能停到 refused——reassigned 挡住再发起（#1685）后，
+      // 「原 Worker 提交的第二张」要等另派的那张关掉才发得出来。
+      await warrantyClaims.refuse("worker-1", claim.id);
+      const older = await warrantyClaims.raise(
         "requester-1",
         assignment.id,
         { text: "The cabinet door is loose", lang: "en" },
       );
-      await warrantyClaims.accept("worker-1", second.id);
-      await warrantyClaims.submitRepair("worker-1", second.id);
-      const ledgerBefore = await jobLedger(job.id);
+      await warrantyClaims.refuse("worker-1", older.id);
+      await warrantyClaims.assignRepair("operator-1", claim.id, "worker-2", "50");
+      await warrantyClaims.submitAssignedRepair("worker-2", claim.id);
+      // 指派、提交都不记账：确认前这张 Job 的账本里没有返修费。
+      const ledgerBefore = await jobLedgerAccounts(job.id);
+      expect(ledgerBefore.filter((entry) => entry.amount === FEE)).toHaveLength(0);
 
-      // 两张都可确认，显示状态各自不同（fake clock 下两张 raisedAt 相同，
-      // 顺序落到按 id 比对，不在这里断言顺序）。
+      // 另派的那张可确认；refused 的旧张在列但确认不了（fake clock 下两张
+      // raisedAt 相同，顺序落到按 id 比对，不在这里断言顺序）。
       const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
       expect(warranty!.claims).toHaveLength(2);
       expect(
@@ -7901,25 +8214,28 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
           ]),
         ),
       ).toEqual({
-        [second.id]: ["repairSubmitted", "repairSubmitted", true],
         [claim.id]: ["reassigned", "reassignedRepairSubmitted", true],
+        [older.id]: ["refused", "refused", false],
       });
 
-      // 先确认原 Worker 的那张：只关它，另派的仍是 reassigned，不记账。
-      expect(
-        (await confirm(requesterJobDetail, job.id, second.id, cookie)).status,
-      ).toBe(302);
+      // 对 refused 的旧张发确认：409，两张状态与账本都不动。
       const store = workerRouteState.warrantyClaimStore!;
-      expect((await store.get(second.id))?.status).toBe("closed");
+      expect(
+        await confirm(requesterJobDetail, job.id, older.id, cookie),
+      ).toEqual(CONFLICT);
+      expect((await store.get(older.id))?.status).toBe("refused");
       expect((await store.get(claim.id))?.status).toBe("reassigned");
-      expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+      expect(await jobLedgerAccounts(job.id)).toEqual(ledgerBefore);
 
-      // 再确认另派的那张：关它，返修费两条账这时才入账。
+      // 按 claimId 确认另派的那张：只关它，refused 的旧张不动。
       expect(
         (await confirm(requesterJobDetail, job.id, claim.id, cookie)).status,
       ).toBe(302);
       expect((await store.get(claim.id))?.status).toBe("closed");
+      expect((await store.get(older.id))?.status).toBe("refused");
+      // 返修费两条账这时才入账，此前没有别的写入。
       const accounts = await jobLedgerAccounts(job.id);
+      expect(accounts.slice(0, ledgerBefore.length)).toEqual(ledgerBefore);
       expect(accounts.slice(-2)).toEqual([
         { from: "GUARANTEE", to: "PAYABLE:worker-2", amount: FEE },
         { from: "RECOVERY:worker-1", to: "GUARANTEE", amount: FEE },

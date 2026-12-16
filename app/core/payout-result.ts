@@ -17,6 +17,7 @@ import {
   BIDI_CONTROL,
   BIDI_MARKS,
   INVISIBLE_FORMATTING,
+  INVISIBLE_TAG_CHARS,
   ZERO_WIDTH,
   ZERO_WIDTH_JOINERS,
 } from "./invisible-chars";
@@ -115,9 +116,11 @@ export function isPayoutLineAlreadySettledError(
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 /**
- * 银行流水号里的不可见或非法字符（#1393）：C1 控制字符、双向控制符与
- * 双向标记、零宽字符（含 ZWNJ / ZWJ）、不可见格式字符与 U+FFFD，字符类
- * 从 app/core/invisible-chars.ts 的共享常量拼出。流水号是财务对账用的
+ * 银行流水号里的不可见或非法字符（#1393；#1676 补 tag 字符）：C1 控制
+ * 字符、双向控制符与双向标记、零宽字符（含 ZWNJ / ZWJ）、不可见格式
+ * 字符（含 #1676 补进共享常量的 U+034F 等四类）与 U+FFFD，字符类从
+ * app/core/invisible-chars.ts 的共享常量拼出，tag 字符用 | 拼在字符
+ * 类外面。流水号是财务对账用的
  * 审计字段，看不见的字符一律拒——比 app/core/text-fields.ts 严：那边
  * 为多语言排版放行 LRM / RLM / ALM 和夹在中间的 ZWJ，流水号里它们
  * 没有合法用途。按 trim 之前的原串查（U+FEFF、U+2028 / U+2029 会被
@@ -125,7 +128,7 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
  */
 const BANK_REFERENCE_INVISIBLE_CHARS = new RegExp(
   `[\\u0080-\\u009f${BIDI_CONTROL}${BIDI_MARKS}${ZERO_WIDTH}` +
-    `${ZERO_WIDTH_JOINERS}${INVISIBLE_FORMATTING}\\ufffd]`,
+    `${ZERO_WIDTH_JOINERS}${INVISIBLE_FORMATTING}\\ufffd]|${INVISIBLE_TAG_CHARS}`,
 );
 
 /**

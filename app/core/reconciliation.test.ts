@@ -9,10 +9,12 @@
 // 按 Worker 比较取账本和批次行两边 workerId 的并集，按 workerId 的码点
 // 顺序排、和 locale 无关（#1497）；Recovery 组逐个 Worker 标出
 // `RECOVERY:<w>` 余额为正的（overRecovered，#1497）——一个人的多扣抵掉
-// 另一个人的欠款时，守恒式对得上，只看汇总发现不了。
+// 另一个人的欠款时，守恒式对得上，只看汇总发现不了；缺银行账户的待付
+//（#1448）：只列名单里 PAYABLE 余额 > 0 的 Worker，金额是账本快照里的
+// PAYABLE 余额，不传名单是空组。
 import { describe, expect, it } from "vitest";
 
-import type { LedgerEntry } from "./ledger";
+import { balances, type LedgerEntry } from "./ledger";
 import type {
   Payout,
   PayoutBatchLine,
@@ -71,12 +73,19 @@ const RECOVERY_ZERO = {
   overRecovered: [],
 };
 
+/** 缺银行账户的待付是空组（#1448）：没有行、合计 0。 */
+const MISSING_ZERO: Reconciliation["missingBankAccount"] = {
+  byWorker: [],
+  total: 0,
+};
+
 /** 整份结果都没有差异：四组全 0，没有按 Worker 的行。 */
 const ALL_CLEAR: Reconciliation = {
   payoutPending: { total: ZERO, byWorker: [] },
   paidOut: ZERO,
   guarantee: ZERO,
   recovery: RECOVERY_ZERO,
+  missingBankAccount: MISSING_ZERO,
 };
 
 describe("reconcile（#1445：账本对 Payout 批次行）", () => {
@@ -304,6 +313,8 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
         outstanding: 3_000,
         overRecovered: [],
       },
+      // 不传名单：空组
+      missingBankAccount: MISSING_ZERO,
     });
   });
 
@@ -361,6 +372,8 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     ];
 
     expect(reconcile(entries, lines, payouts)).toEqual({
+      // 不传名单：空组
+      missingBankAccount: MISSING_ZERO,
       // 只剩 w4 一行待转账；登记过结果的 Worker 余额为 0，不列
       payoutPending: {
         total: { ledger: 4_000, expected: 4_000, diff: 0 },
@@ -526,5 +539,115 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
     expect(result.guarantee).toEqual(ZERO);
+  });
+});
+
+describe("reconcile：缺银行账户的待付（#1448）", () => {
+  // 应付入账：Acceptance 后 Job 价格从 SECURED 转进 PAYABLE。
+  const payable = (workerId: string, amount: number) =>
+    entry(`SECURED:job-${workerId}`, `PAYABLE:${workerId}`, amount);
+
+  it("名单里、PAYABLE 余额 > 0 的 Worker 各一行：金额是 PAYABLE 余额，合计是各行之和；四组对账结果不受名单影响", () => {
+    const entries = [payable("w1", 12_000), payable("w2", 7_500)];
+
+    const result = reconcile(entries, [], [], ["w2", "w1"]);
+
+    expect(result.missingBankAccount).toEqual({
+      byWorker: [
+        { workerId: "w1", amount: 12_000 },
+        { workerId: "w2", amount: 7_500 },
+      ],
+      total: 19_500,
+    });
+    expect(result).toEqual({
+      ...ALL_CLEAR,
+      missingBankAccount: result.missingBankAccount,
+    });
+  });
+
+  it("金额是留在 PAYABLE 的应付（扣回 Recovery 之前），不是打款时的实付", () => {
+    // w1 应付 12_000、欠 Recovery 2_000：能入批的话实付是 10_000。
+    const entries = [
+      payable("w1", 12_000),
+      entry("RECOVERY:w1", "GUARANTEE", 2_000),
+    ];
+
+    const result = reconcile(entries, [], [], ["w1"]);
+
+    expect(result.missingBankAccount).toEqual({
+      byWorker: [{ workerId: "w1", amount: 12_000 }],
+      total: 12_000,
+    });
+  });
+
+  it("PAYABLE 余额为 0（已经入批）和为负的 Worker 不列，即使他在名单里", () => {
+    const entries = [
+      payable("zero", 5_000),
+      entry("PAYABLE:zero", "PAYOUT_PENDING:zero", 5_000),
+      // 没有应付却被扣回：PAYABLE 余额是负的
+      entry("PAYABLE:neg", "RECOVERY:neg", 300),
+      payable("w1", 1_000),
+    ];
+
+    const result = reconcile(entries, [], [], ["zero", "neg", "w1"]);
+
+    // 先确认过滤的对象确实有 PAYABLE 账户（否则「不列」空过）。
+    expect(balances(entries).get("PAYABLE:zero")).toBe(0);
+    expect(balances(entries).get("PAYABLE:neg")).toBe(-300);
+    expect(result.missingBankAccount).toEqual({
+      byWorker: [{ workerId: "w1", amount: 1_000 }],
+      total: 1_000,
+    });
+  });
+
+  it("不在名单里的 Worker（有银行账户）不列，合计也不含他的应付", () => {
+    const entries = [payable("w1", 12_000), payable("w2", 5_500)];
+
+    const result = reconcile(entries, [], [], ["w2"]);
+
+    expect(result.missingBankAccount).toEqual({
+      byWorker: [{ workerId: "w2", amount: 5_500 }],
+      total: 5_500,
+    });
+  });
+
+  it("按 workerId 的码点顺序排（和 locale 无关）：名单的顺序、重复的 id 都不影响输出", () => {
+    // 码点顺序 ANDRÉ < Alpha < bob < zoe < Émile < élise（同 PAYOUT_PENDING
+    // 那条）；localeCompare 会排成 Alpha < ANDRÉ < bob < élise < Émile < zoe。
+    // 账户按第一次出现的顺序进快照，这里也故意打乱。
+    const entries = [
+      payable("zoe", 6_000),
+      payable("Émile", 4_000),
+      payable("Alpha", 2_000),
+      payable("élise", 5_000),
+      payable("ANDRÉ", 1_000),
+      payable("bob", 3_000),
+    ];
+
+    const result = reconcile(
+      entries,
+      [],
+      [],
+      ["bob", "zoe", "ANDRÉ", "zoe", "élise", "Alpha", "Émile"],
+    );
+
+    expect(result.missingBankAccount).toEqual({
+      byWorker: [
+        { workerId: "ANDRÉ", amount: 1_000 },
+        { workerId: "Alpha", amount: 2_000 },
+        { workerId: "bob", amount: 3_000 },
+        { workerId: "zoe", amount: 6_000 },
+        { workerId: "Émile", amount: 4_000 },
+        { workerId: "élise", amount: 5_000 },
+      ],
+      total: 21_000,
+    });
+  });
+
+  it("不传名单：空组——有应付的 Worker 也不列，没有行、合计是 0", () => {
+    expect(reconcile([], [], []).missingBankAccount).toEqual(MISSING_ZERO);
+    expect(
+      reconcile([payable("w1", 12_000)], [], []).missingBankAccount,
+    ).toEqual(MISSING_ZERO);
   });
 });

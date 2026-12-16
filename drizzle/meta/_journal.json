@@ -428,6 +428,34 @@
       "when": 1797284721426,
       "tag": "0060_jobs_hidden_at",
       "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1797370814860,
+      "tag": "0061_fearless_molly_hayes",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1797386741862,
+      "tag": "0062_jobs_submission_token",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1797392728012,
+      "tag": "0063_drop_bank_account_plaintext",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1797406386103,
+      "tag": "0064_warranty_claims_raise_blocking",
+      "breakpoints": true
     }
   ]
 }

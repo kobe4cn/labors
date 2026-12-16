@@ -22,8 +22,12 @@
 // #1306 起页尾另有「收款银行账户」表单卡片（ADR 0015）：第三张表单，
 // intent=bank-account。账号经 parseNzBankAccount 规范化后存进单独的表
 //（不经过 saveWorkerProfile）；完整账号是隐私数据，loader 只下发户名和
-// 掩码，action 的任何返回值都不带账号——loaderData / actionData 都会
-// 序列化进 HTML 和 .data 响应。
+// 掩码，保存成功的返回值不带账号——loaderData / actionData 都会序列化
+// 进 HTML 和 .data 响应。唯一的例外是校验失败（400）：回填 Worker 自己
+// 这次刚提交、没通过校验的户名和账号原串（#1613），不用整串重填。
+// #1606（#1511 拆 3/3）起保存前另查银行 / 支行号是否在登记范围内
+//（isRegisteredNzBankBranch）：位数对了但不在范围内的报
+// unknownBankBranch、同样 400 不写库；库里已有的历史账号不受影响。
 // #1525（#1480 拆 2/4）起页尾另有「退出登录」按钮：独立的原生表单 POST
 // /logout 作废会话、回到首页，不经过本 action。
 import { useEffect, useState } from "react";
@@ -65,11 +69,12 @@ import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import {
+  bankEchoValue,
   MAX_BANK_ACCOUNT_NAME_LENGTH,
-  maskNzBankAccount,
   parseBankAccountName,
   parseNzBankAccount,
 } from "../worker/bank-account";
+import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import {
   MAX_PROFILE_TEXT_LENGTH,
   parseWorkerProfileForm,
@@ -124,9 +129,13 @@ type ReliabilityView = {
 };
 
 /** 收款银行账户表单的字段与错误码（#1306）：校验都在
- *  app/worker/bank-account.ts，这里只把失败落到对应字段。 */
+ *  app/worker/bank-account.ts（位数、户名）和 nz-bank-branches.ts（银行 /
+ *  支行范围，#1606），这里只把失败落到对应字段。 */
 type BankAccountField = "accountName" | "accountNumber";
-type BankAccountErrorCode = "invalidAccountName" | "invalidBankAccount";
+type BankAccountErrorCode =
+  | "invalidAccountName"
+  | "invalidBankAccount"
+  | "unknownBankBranch";
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -227,7 +236,7 @@ export async function loader({ request }: Route.LoaderArgs) {
         ? null
         : {
             accountName: bankAccount.accountName,
-            masked: maskNzBankAccount(bankAccount.accountNumber),
+            masked: bankAccount.accountNumberMasked,
           },
     // 只把启用的 Category 给表单：停用的不渲染复选框，已存 id 自然不勾
     // （票面）。显示名在服务端拼好（同 operator.categories）。
@@ -277,7 +286,17 @@ export async function action({ request }: Route.ActionArgs) {
   if (intent === "bank-account") {
     const accountName = parseBankAccountName(form.get("accountName"));
     const accountNumber = parseNzBankAccount(form.get("accountNumber"));
-    if (!accountName.ok || !accountNumber.ok) {
+    // 先位数、后范围（#1606，#1511 拆 3/3）：格式不对报 invalidBankAccount；
+    // 格式对了再查银行 / 支行号是否在登记范围内，不在的报
+    // unknownBankBranch。范围校验只接在这个保存入口，查的是 parse 之后的
+    // 规范形——不进 parseNzBankAccount（mask、加密、历史账号的显示都调
+    // 它），库里的历史账号不受影响（#1511）。两处调用的是同一个纯函数，
+    // 结果一致。
+    if (
+      !accountName.ok ||
+      !accountNumber.ok ||
+      !isRegisteredNzBankBranch(accountNumber.value)
+    ) {
       const errors: Partial<Record<BankAccountField, BankAccountErrorCode>> =
         {};
       if (!accountName.ok) {
@@ -285,15 +304,20 @@ export async function action({ request }: Route.ActionArgs) {
       }
       if (!accountNumber.ok) {
         errors.accountNumber = "invalidBankAccount";
+      } else if (!isRegisteredNzBankBranch(accountNumber.value)) {
+        errors.accountNumber = "unknownBankBranch";
       }
-      // 返回值会进 HTML：只回填户名，不回填账号——原始输入也不是规范
-      // 账号，不该整串回到页面上。
-      const rawName = form.get("accountName");
+      // 回填 Worker 这次自己刚提交的原串（#1613：校验失败后不用整串
+      // 重填），账号也一样——没写库，值只来自本次表单、只回到提交者本人
+      // 的这一次响应里，不经 loader，也不进日志和错误文案（ADR 0015）。
       return data(
         {
           intent: "bank" as const,
           errors,
-          values: { accountName: typeof rawName === "string" ? rawName : "" },
+          values: {
+            accountName: bankEchoValue(form.get("accountName")),
+            accountNumber: bankEchoValue(form.get("accountNumber")),
+          },
         },
         { status: 400 },
       );
@@ -431,17 +455,23 @@ export default function WorkerMePage() {
   const bankSaved =
     actionData != null && actionData.intent === "bank" && "saved" in actionData;
 
-  // 银行账户表单（#1306，ADR 0015）：400 只回填户名，账号输入框不回填
-  //（完整账号不下发）。账号框是受控的，保存成功后清掉 Worker 刚敲的
-  // 原串——此后页面上只有掩码；useActionData 每次提交都给新对象，连着
-  // 保存两次也各清一次。
+  // 银行账户表单（#1306，ADR 0015；#1613）：400 时两个框都回填 Worker
+  // 自己这次刚提交、没通过校验的原串（没写库；已保存的账号仍然只显示
+  // 掩码）。账号框是受控的，保存成功后清掉 Worker 刚敲的原串——此后页面
+  // 上只有掩码；useActionData 每次提交都给新对象，连着保存两次也各清
+  // 一次。初值取 400 的回显：SSR 首屏（无 JS 的整页提交）和重新挂载时
+  // 输入框才有值；挂载之后不再跟着 actionData 改——带 JS 提交时框里就是
+  // Worker 自己敲的值，提交期间继续敲的不该被回显覆盖（同页另外两张
+  // 表单也是这样）。
   const bankErrors: Partial<Record<BankAccountField, BankAccountErrorCode>> =
     bankFailure?.errors ?? {};
   const bankErrorFor = (field: BankAccountField): string | undefined => {
     const code = bankErrors[field];
     return code === undefined ? undefined : t(lang, `worker.me.error.${code}`);
   };
-  const [draftAccountNumber, setDraftAccountNumber] = useState("");
+  const [draftAccountNumber, setDraftAccountNumber] = useState(
+    bankFailure?.values.accountNumber ?? "",
+  );
   useEffect(() => {
     if (bankSaved) {
       setDraftAccountNumber("");
@@ -703,9 +733,9 @@ export default function WorkerMePage() {
           </div>
         </Card>
       </Form>
-      {/* 收款银行账户（#1306，ADR 0015）：与另外两张表单分开提交。完整
-          账号不下发——已存的账户只显示户名和掩码，账号输入框不回填，
-          要改就整串重填。 */}
+      {/* 收款银行账户（#1306，ADR 0015）：与另外两张表单分开提交。已存
+          的账户只显示户名和掩码，账号输入框不预填；校验失败时两个框回填
+          Worker 刚提交的原串（#1613）。 */}
       <Form method="post">
         <input type="hidden" name="intent" value="bank-account" />
         <Card>

@@ -24,6 +24,7 @@ import {
   BadFaithFlagStateError,
   createDisputes,
   DisputeAccessError,
+  DisputeSelfConfirmationError,
   DisputeStateError,
   DisputeVerdictError,
   disputeSettlementEntries,
@@ -32,7 +33,9 @@ import {
   validateDisputeRaiseInput,
   validateDisputeStatement,
 } from "./dispute";
+import type { DisputeStore } from "./dispute";
 import { MAX_CLAIM_DESCRIPTION_LENGTH } from "./warranty-claim";
+import { checkInOpensAt } from "./check-in-rejected";
 import type { Assignment, Job } from "./ports";
 import { disputeStoreContract } from "./dispute-contract";
 
@@ -634,6 +637,8 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       },
     });
     const grabbed = await ctx.marketplace.grab("w1", job.id);
+    // #1615：签到最早在 Time Window 开始前 1 小时，把时钟拨到开放时刻。
+    ctx.clock.set(checkInOpensAt(job.timeWindow));
     await ctx.marketplace.checkIn("w1", grabbed.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
@@ -1297,6 +1302,147 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     assertDefined(record);
     expect(record.verdictKind).toBe("payWorker");
     expect(record.confirmedBy).toBe("operator-finance");
+  });
+
+  // ---- 四眼原则（#1512，#1608）：资金类裁决的确认人不能是提交人 ----
+  /** 三种资金类裁决与确认时各写几条分录（disputeSettlementEntries）。 */
+  const MONEY_VERDICTS = [
+    { kind: "payWorker" as const, entries: 1 },
+    { kind: "refundRequester" as const, entries: 1 },
+    { kind: "split" as const, workerBps: 7_000, entries: 2 },
+  ];
+
+  it.each(MONEY_VERDICTS)(
+    "同一人确认自己提交的 $kind 裁决：抛 DisputeSelfConfirmationError，账本、确认留痕、Assignment、败诉事件都不变（#1608 验收标准 1）",
+    async ({ kind, workerBps }) => {
+      const { disputes, repo, store, assignmentId } = await disputedCtx();
+      const submitted = await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind,
+        workerBps,
+      });
+      expect(submitted.submittedBy).toBe("operator-1");
+      const ledgerAfterSubmit = await repo.listLedgerEntries();
+      const assignmentAfterSubmit = await repo.getAssignment(assignmentId);
+
+      const error = await rejectionOf(
+        disputes.confirmVerdict("operator-1", assignmentId),
+      );
+      // 是新的错误类型，不是「状态不允许」：路由按 error.name 分开映射（#1609）
+      expect(error).toBeInstanceOf(DisputeSelfConfirmationError);
+      expect(error.name).toBe("DisputeSelfConfirmationError");
+      expect(error).not.toBeInstanceOf(DisputeStateError);
+      // 账本、Dispute 记录（含 confirmedBy / confirmedAt / resolvedAt）、
+      // Assignment、败诉事件都不变
+      expect(await repo.listLedgerEntries()).toEqual(ledgerAfterSubmit);
+      expect(await store.get(assignmentId)).toEqual(submitted);
+      expect(await repo.getAssignment(assignmentId)).toEqual(assignmentAfterSubmit);
+      expect(await store.lossEventsForWorker("w1")).toEqual([]);
+    },
+  );
+
+  it.each(MONEY_VERDICTS)(
+    "提交人 A、确认人 B 的 $kind 裁决：照常确认、写 $entries 条分录，两个人都留痕（#1608 验收标准 2）",
+    async ({ kind, workerBps, entries }) => {
+      const { disputes, repo, store, clock, assignmentId } = await disputedCtx();
+      await disputes.submitMoneyVerdict("operator-1", assignmentId, { kind, workerBps });
+      const ledgerAfterSubmit = await repo.listLedgerEntries();
+      // disputedCtx 之后时钟没再走：确认时刻就是当前时刻
+      const confirmedAt = clock.now();
+
+      const confirmed = await disputes.confirmVerdict("operator-2", assignmentId);
+      expect(confirmed.submittedBy).toBe("operator-1");
+      expect(confirmed.confirmedBy).toBe("operator-2");
+      expect(confirmed.confirmedAt).toEqual(confirmedAt);
+      expect(confirmed.resolvedAt).toEqual(confirmedAt);
+      expect(await store.get(assignmentId)).toEqual(confirmed);
+      expect(await repo.listLedgerEntries()).toHaveLength(
+        ledgerAfterSubmit.length + entries,
+      );
+      // 只有全退 Requester 给 Worker 记败诉事件（#437）
+      expect(await store.lossEventsForWorker("w1")).toHaveLength(
+        kind === "refundRequester" ? 1 : 0,
+      );
+    },
+  );
+
+  it("门面读到的记录是提交人不同的旧快照、被存储层按四眼原则拒绝：抛 DisputeSelfConfirmationError（不是 DisputeStateError），账本与确认留痕不变（#1608 验收标准 1、3）", async () => {
+    const { disputes, store, repo, clock, photos, assignmentId } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "payWorker" as const,
+    });
+    const real = await store.get(assignmentId);
+    assertDefined(real);
+    // 门面第一次读到的记录提交人是别人（快速检查放行），之后的读写都
+    // 落在真实存储上，由 confirmWithEntries 的原子操作拒绝：删掉门面
+    // 在存储层拒绝后的重读分支，这里会抛 DisputeStateError。
+    let reads = 0;
+    const staleStore: DisputeStore = Object.create(store, {
+      get: {
+        value: (id: string) => {
+          reads += 1;
+          if (reads === 1) {
+            return Promise.resolve({ ...real, submittedBy: "operator-2" });
+          }
+          return store.get(id);
+        },
+      },
+    });
+    const racing = createDisputes({ clock, repo, store: staleStore, photos });
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    const error = await rejectionOf(racing.confirmVerdict("operator-1", assignmentId));
+    expect(error).toBeInstanceOf(DisputeSelfConfirmationError);
+    expect(error).not.toBeInstanceOf(DisputeStateError);
+    // 快照只影响门面那一次读：重读拿到的是真实记录
+    expect(reads).toBe(2);
+    expect(await store.get(assignmentId)).toEqual(real);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("Rework 裁决不走确认：下 Rework 的本人去确认，照旧抛 DisputeStateError 而不是 DisputeSelfConfirmationError，账本不变（#1608）", async () => {
+    const { disputes, repo, store, clock, assignmentId } = await disputedCtx();
+    await store.submitVerdict(assignmentId, {
+      verdictKind: "rework",
+      submittedBy: "operator-1",
+      submittedAt: clock.now(),
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    const error = await rejectionOf(
+      disputes.confirmVerdict("operator-1", assignmentId),
+    );
+    expect(error).toBeInstanceOf(DisputeStateError);
+    expect(error).not.toBeInstanceOf(DisputeSelfConfirmationError);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("同一人确认在读 job / assignment 之前就被拒掉：不碰仓库，抛 DisputeSelfConfirmationError（#1608）", async () => {
+    const { disputes, repo, store, clock, photos, assignmentId } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "payWorker" as const,
+    });
+    // 删掉门面的快速检查时，确认会先读 job / assignment，之后才被存储层
+    // 挡下：数仓库的读取次数，锁住「先拒后读」的顺序
+    let reads = 0;
+    const countingRepo = Object.create(repo, {
+      getJob: {
+        value: (jobId: string) => {
+          reads += 1;
+          return repo.getJob(jobId);
+        },
+      },
+      getAssignment: {
+        value: (id: string) => {
+          reads += 1;
+          return repo.getAssignment(id);
+        },
+      },
+    });
+    const guarded = createDisputes({ clock, repo: countingRepo, store, photos });
+
+    const error = await rejectionOf(guarded.confirmVerdict("operator-1", assignmentId));
+    expect(error).toBeInstanceOf(DisputeSelfConfirmationError);
+    expect(reads).toBe(0);
   });
 
   it("没有 Dispute 记录就确认：抛 DisputeStateError，不记账", async () => {

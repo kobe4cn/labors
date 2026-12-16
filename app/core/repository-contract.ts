@@ -15,6 +15,7 @@ import type { NewPayoutBatchLine } from "./ports";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import type { NewLedgerEntry } from "./ledger";
+import { maskNzBankAccount } from "../worker/bank-account";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import { preconditionOf } from "./marketplace/shared";
 import {
@@ -24,6 +25,7 @@ import {
 import {
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
+  JobSubmissionDuplicateError,
   OperatorPermissionNotAllowedError,
   OrganizationMemberExistsError,
   PaymentIntentConflictError,
@@ -41,6 +43,7 @@ import type {
   Job,
   JobStatus,
   NewJob,
+  NewRating,
   OtpChallenge,
   RatingSide,
   Rejection,
@@ -876,6 +879,129 @@ export function repositoryContract(
         price: 10_002,
         status: "pending",
       });
+    });
+
+    // 提交令牌（#1432，#1128 追加要求，方案 A）：发布防重复提交的存储。
+    // 同一令牌第二次落库必须整体失败——Job 与付款记录都不留（离线扣款
+    // 当场扣钱，重复落库就是重复扣款）。
+    it("saveJobAwaitingPayment 同一 submissionToken 存两次：第二次抛 JobSubmissionDuplicateError，第二张 Job 与付款记录都不落库", async () => {
+      const saved = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        submissionToken: "tok-1432-a",
+      });
+      await expect(
+        repo.saveJobAwaitingPayment(newJob(2), {
+          price: 10_002,
+          fee: 531,
+          submissionToken: "tok-1432-a",
+        }),
+      ).rejects.toBeInstanceOf(JobSubmissionDuplicateError);
+      // 第二次尝试没有残行：仍然只有第一次那张 Job、那条付款记录
+      const jobs = await repo.listJobs();
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]?.id).toBe(saved.id);
+      const payments = await repo.getJobPayments(jobs.map((j) => j.id));
+      expect(payments.size).toBe(1);
+      // 第一次的记录不受影响
+      expect(await repo.getJobPayment(saved.id)).toMatchObject({
+        jobId: saved.id,
+        price: 10_001,
+        status: "pending",
+      });
+    });
+
+    it("saveJobAwaitingPayment 同一 submissionToken 并发存 5 次：恰好一次成功、其余都抛 JobSubmissionDuplicateError，只留 1 张 Job、1 条付款记录（#1432 验收补测）", async () => {
+      // 并发兜底靠部分唯一索引：「先查再插」在两个事务同时查不到时会建出
+      // 两张单（重复扣款）。先并发读几次把 PG 连接池预热（否则后几个
+      // 请求要现建连接，第一个事务提交前它们还没连上，实际没有交错），
+      // 再 5 个并发保存。
+      await Promise.all([1, 2, 3, 4, 5, 6].map(() => repo.listJobs()));
+      const results = await Promise.allSettled(
+        [1, 2, 3, 4, 5].map((n) =>
+          repo.saveJobAwaitingPayment(newJob(n), {
+            price: 10_000 + n,
+            fee: 530,
+            submissionToken: "tok-1432-race",
+          }),
+        ),
+      );
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult => r.status === "rejected",
+      );
+      expect(rejected).toHaveLength(4);
+      for (const r of rejected) {
+        expect(r.reason).toBeInstanceOf(JobSubmissionDuplicateError);
+      }
+      const jobs = await repo.listJobs();
+      expect(jobs).toHaveLength(1);
+      expect((await repo.getJobPayments(jobs.map((j) => j.id))).size).toBe(1);
+    });
+
+    it("saveJobAwaitingPayment 不同 submissionToken 各存一次、不带令牌各存一次：都成功，各有 2 张 Job、2 条付款记录", async () => {
+      await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        submissionToken: "tok-1432-b1",
+      });
+      await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_002,
+        fee: 531,
+        submissionToken: "tok-1432-b2",
+      });
+      const withTokens = await repo.listJobs();
+      expect(withTokens).toHaveLength(2);
+      expect((await repo.getJobPayments(withTokens.map((j) => j.id))).size).toBe(
+        2,
+      );
+      await repo.saveJobAwaitingPayment(newJob(3), { price: 10_003, fee: 532 });
+      await repo.saveJobAwaitingPayment(newJob(4), { price: 10_004, fee: 533 });
+      const all = await repo.listJobs();
+      expect(all).toHaveLength(4);
+      expect((await repo.getJobPayments(all.map((j) => j.id))).size).toBe(4);
+    });
+
+    it("findJobBySubmissionToken 按令牌查回落库的 Job；令牌不存在返回 undefined", async () => {
+      const saved = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        submissionToken: "tok-1432-c1",
+      });
+      await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_002,
+        fee: 531,
+        submissionToken: "tok-1432-c2",
+      });
+      expect(await repo.findJobBySubmissionToken("tok-1432-c1")).toEqual(saved);
+      expect(
+        await repo.findJobBySubmissionToken("tok-1432-missing"),
+      ).toBeUndefined();
+    });
+
+    // #1433 接线后表单带来的令牌直接进仓库：口径同 getJob（#325）——
+    // 含 NUL 等控制字符的串在 PG 那侧是 invalid byte sequence 的 500，
+    // 契约要求按「不存在」返回 undefined、不抛错。
+    it.each(controlChars)(
+      "非法形状的提交令牌（$label）：findJobBySubmissionToken 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.findJobBySubmissionToken(value),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it("updateJob 整体覆盖不清掉已存的 submissionToken（令牌只在 saveJobAwaitingPayment 的 insert 里写）", async () => {
+      const saved = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        submissionToken: "tok-1432-d1",
+      });
+      const current = await repo.getJob(saved.id);
+      await repo.updateJob({ ...current!, status: "open" });
+      expect(await repo.findJobBySubmissionToken("tok-1432-d1")).toEqual(
+        await repo.getJob(saved.id),
+      );
     });
 
     it("listCategories 同 sortOrder 时按 id 升序（第二排序键）", async () => {
@@ -4208,6 +4334,206 @@ export function repositoryContract(
       },
     );
 
+    // #1611：发布 / 加价重开时判「有没有 Priority 候选」要拿到全部 Worker
+    // 的 Tier 输入。逐人调 workerTierStats + listWorkerCredentials 的查库
+    // 次数随 Worker 数增长，这里一次取全；口径必须与逐人调用完全一致。
+    describe("listWorkerTierInputs", () => {
+      const ZERO_STATS = {
+        completedJobs: 0,
+        averageRating: null,
+        ratingCount: 0,
+      };
+      const SUBMITTED_AT = new Date("2026-03-01T09:00:00.000Z");
+
+      /** 一个有资料的 Worker；返回仓库分配的用户 id。 */
+      async function workerWithProfile(phone: string): Promise<string> {
+        const worker = await repo.createUser({ phone, role: "worker" });
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: [],
+        });
+        return worker.id;
+      }
+
+      /**
+       * workerId 抢下第 n 张 Job 并推进到 accepted（acceptedAssignment
+       * 写死了 worker-1）；requesterId 省略时用 newJob 自带的。
+       */
+      async function acceptJob(
+        workerId: string,
+        n: number,
+        requesterId?: string,
+      ): Promise<Assignment> {
+        const job = await repo.saveJob(
+          requesterId === undefined ? newJob(n) : { ...newJob(n), requesterId },
+        );
+        const claimed = await claimOrFail(repo, job.id, workerId);
+        const accepted: Assignment = {
+          ...claimed,
+          status: "accepted",
+          acceptedAt: new Date("2026-01-05T12:00:00.000Z"),
+        };
+        expect(
+          await repo.transitionAssignment(
+            accepted,
+            preWithoutVariations("grabbed", 0),
+          ),
+        ).toEqual(accepted);
+        return accepted;
+      }
+
+      it("没有任何 Worker 资料时返回空数组", async () => {
+        await expect(repo.listWorkerTierInputs()).resolves.toEqual([]);
+      });
+
+      it("有 accepted Assignment 和评分的人、只有资料没有统计的人、有 Credential 的人：每个人都是 { userId, stats, credentials }，与逐人 workerTierStats / listWorkerCredentials 相同；没有资料的人不在返回里", async () => {
+        const rated = await workerWithProfile("+64211234571");
+        const onlyProfile = await workerWithProfile("+64211234572");
+        const withCredentials = await workerWithProfile("+64211234573");
+        const noProfile = (
+          await repo.createUser({ phone: "+64211234574", role: "worker" })
+        ).id;
+
+        // rated：两张 accepted 的 Assignment、Requester 给的 4 分和 5 分
+        //（完成 2 单、平均 4.5、2 条评分）。另有一张仍 grabbed 的单
+        //（不算完成单数）；rated 同时作为 Requester 发单、被 Worker 评的
+        // 1 分（raterSide = worker）不进 Tier 统计（#977）。
+        const first = await acceptJob(rated, 71);
+        const second = await acceptJob(rated, 72);
+        const stillGrabbed = await repo.saveJob(newJob(73));
+        await claimOrFail(repo, stillGrabbed.id, rated);
+        const ratedAsRequester = await acceptJob(noProfile, 74, rated);
+
+        // noProfile：有 2 张 accepted、1 条评分、1 条 Credential，但没有
+        // Worker 资料，不在返回里。
+        const unprofiledFirst = await acceptJob(noProfile, 75);
+        await acceptJob(noProfile, 76);
+        const ratings: Array<Omit<NewRating, "createdAt">> = [
+          {
+            assignmentId: first.id,
+            raterSide: "requester",
+            raterId: "requester-71",
+            rateeId: rated,
+            score: 4,
+          },
+          {
+            assignmentId: second.id,
+            raterSide: "requester",
+            raterId: "requester-72",
+            rateeId: rated,
+            score: 5,
+          },
+          {
+            assignmentId: ratedAsRequester.id,
+            raterSide: "worker",
+            raterId: noProfile,
+            rateeId: rated,
+            score: 1,
+          },
+          {
+            assignmentId: unprofiledFirst.id,
+            raterSide: "requester",
+            raterId: "requester-75",
+            rateeId: noProfile,
+            score: 5,
+          },
+        ];
+        for (const rating of ratings) {
+          await repo.saveRating({ ...rating, createdAt: PUBLISHED_AT });
+        }
+
+        const electrician = await repo.createWorkerCredential({
+          id: "wc-1611-1",
+          workerId: withCredentials,
+          typeId: "electrician",
+          licenceNumber: "EW-1611-1",
+          photoRef: "photo/wc-1611-1",
+          status: "pending",
+          submittedAt: SUBMITTED_AT,
+        });
+        const plumber = await repo.createWorkerCredential({
+          id: "wc-1611-2",
+          workerId: withCredentials,
+          typeId: "plumber",
+          licenceNumber: "PB-1611-2",
+          photoRef: "photo/wc-1611-2",
+          status: "pending",
+          submittedAt: new Date(SUBMITTED_AT.getTime() + 60_000),
+        });
+        // 审核第一条：PG 里这次 UPDATE 把新行版本写到后面，批量读取不按
+        // seq 排的话这个人的 Credential 会颠倒成 [plumber, electrician]。
+        expect(
+          await repo.reviewCredential(electrician.id, {
+            status: "verified",
+            expiresAt: new Date("2027-03-01T09:00:00.000Z"),
+            reviewedBy: "operator-1",
+            reviewedAt: SUBMITTED_AT,
+          }),
+        ).toMatchObject({ ok: true });
+        await repo.createWorkerCredential({
+          id: "wc-1611-3",
+          workerId: noProfile,
+          typeId: "electrician",
+          licenceNumber: "EW-1611-3",
+          photoRef: "photo/wc-1611-3",
+          status: "pending",
+          submittedAt: SUBMITTED_AT,
+        });
+
+        const inputs = await repo.listWorkerTierInputs();
+        // 返回的恰好是有资料的三个人（顺序不做保证）；noProfile 的
+        // Assignment、评分、Credential 都不带。
+        expect(inputs.map((input) => input.userId).sort()).toEqual(
+          [onlyProfile, rated, withCredentials].sort(),
+        );
+        expect(
+          inputs.flatMap((input) => input.credentials.map((c) => c.id)),
+        ).toEqual(["wc-1611-1", "wc-1611-2"]);
+
+        const byUser = new Map(inputs.map((input) => [input.userId, input]));
+        // 每个人都与逐人调用逐字段相同（含 Credential 的顺序）。
+        for (const userId of [rated, onlyProfile, withCredentials]) {
+          expect(byUser.get(userId)).toEqual({
+            userId,
+            stats: await repo.workerTierStats(userId),
+            credentials: await repo.listWorkerCredentials(userId),
+          });
+        }
+        // 数值锚定——逐人与批量一起错时上面的相等断言不会红。
+        expect(byUser.get(rated)?.stats).toEqual({
+          completedJobs: 2,
+          averageRating: 4.5,
+          ratingCount: 2,
+        });
+        expect(byUser.get(onlyProfile)).toEqual({
+          userId: onlyProfile,
+          stats: ZERO_STATS,
+          credentials: [],
+        });
+        expect(byUser.get(withCredentials)?.stats).toEqual(ZERO_STATS);
+        // 顺序同 listWorkerCredentials（按插入顺序），审核过的排在原位。
+        expect(
+          byUser
+            .get(withCredentials)
+            ?.credentials.map((c) => [c.id, c.status]),
+        ).toEqual([
+          ["wc-1611-1", "verified"],
+          ["wc-1611-2", "pending"],
+        ]);
+
+        // 读回的是副本：改它不影响已存数据（同 listWorkerCredentials）。
+        for (const input of inputs) input.credentials.length = 0;
+        const again = await repo.listWorkerTierInputs();
+        expect(
+          again.flatMap((input) => input.credentials.map((c) => c.id)),
+        ).toEqual(["wc-1611-1", "wc-1611-2"]);
+      });
+    });
+
     it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {
       const withJob = await repo.appendLedgerEntry({
         at: PUBLISHED_AT,
@@ -5277,6 +5603,45 @@ export function repositoryContract(
       // not found 时不产生副作用：姓名没被写进任何已有账号。
       expect(await repo.getUser(saved.id)).toEqual(saved);
     });
+
+    // 批量取用户（#1396）：打款页把批次行、缺账户名单、执行人的 id 合并
+    // 去重后一次取回，免得逐个 getUser 的 N+1。口径同 getJobTitles——
+    // 不存在的、形状非法的、重复的 id 按不存在处理，调用方拿不到就回落
+    // 显示 id，不能让页面 500。
+    it("getUsersByIds：结果只含存在的用户的 id→User（带 displayName）；不存在的、形状非法的、重复的 id 不在结果里也不抛错", async () => {
+      const named = await repo.createUser({ phone: "+64211234561", role: "worker" });
+      const plain = await repo.createUser({ phone: "+64211234562", role: "worker" });
+      await repo.updateUserDisplayName(named.id, "张三");
+      const users = await repo.getUsersByIds([
+        named.id,
+        plain.id,
+        "missing-user",
+        "\u0000bad id",
+        named.id,
+      ]);
+      expect(users).toEqual(
+        new Map([
+          [named.id, { ...named, displayName: "张三" }],
+          // 没设过姓名的不带 displayName 键（与 getUser 同一形状）。
+          [plain.id, plain],
+        ]),
+      );
+    });
+
+    it("getUsersByIds：空数组返回空 Map", async () => {
+      const users = await repo.getUsersByIds([]);
+      expect(users.size).toBe(0);
+    });
+
+    // 同 getUser 的口径：批次行与执行人 id 来自库里的 jsonb 与批次行，
+    // 坏行可以带任意串进来，形状非法的按「不存在」处理，不能让打款页 500。
+    it.each(controlChars)(
+      "非法形状的 id（$label）：getUsersByIds 返回空 Map，不抛错",
+      async ({ value }) => {
+        const users = await repo.getUsersByIds([value]);
+        expect(users.size).toBe(0);
+      },
+    );
 
     it("bumpSessionVersion 带期望版本的条件自增：匹配才加 1，不匹配或用户不存在时静默不变", async () => {
       const saved = await repo.createUser({
@@ -6462,7 +6827,7 @@ export function repositoryContract(
         return worker.id;
       }
 
-      it("没存过时返回 undefined；保存后原样读回，updatedAt 是传入的时刻", async () => {
+      it("没存过时返回 undefined；保存后读回掩码、不含完整账号，updatedAt 是传入的时刻", async () => {
         const workerId = await newWorker("+64211234567");
         expect(await repo.getWorkerBankAccount(workerId)).toBeUndefined();
 
@@ -6474,22 +6839,29 @@ export function repositoryContract(
         const expected = {
           userId: workerId,
           accountName: ACCOUNT_NAME,
-          accountNumber: ACCOUNT_NUMBER,
+          accountNumberMasked: maskNzBankAccount(ACCOUNT_NUMBER),
           updatedAt: FIRST_AT,
         };
+        expect(saved).toBeDefined();
+        // 普通读取不给完整账号（#1463）：save 返回值不许带 accountNumber 键。
+        expect(Object.keys(saved)).not.toContain("accountNumber");
         expect(saved).toEqual(expected);
-        expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
+        const got = await repo.getWorkerBankAccount(workerId);
+        expect(got).toBeDefined();
+        // get 返回值同样不带 accountNumber 键。
+        expect(Object.keys(got ?? {})).not.toContain("accountNumber");
+        expect(got).toEqual(expected);
 
         // 读回的是副本（同 Worker Credential 的副本语义）：改调用方手里的
         // Date 或返回值的字段，不动已存数据。
         at.setUTCFullYear(2000);
-        saved.accountNumber = "00-0000-0000000-000";
+        saved.accountNumberMasked = "00-0000-0000000-000";
         saved.updatedAt.setUTCFullYear(2000);
         expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
         // 读回的那份也是副本（验收补）：改 get 返回值同样不动已存数据。
         const read = await repo.getWorkerBankAccount(workerId);
         if (read === undefined) throw new Error("expected bank account");
-        read.accountNumber = "00-0000-0000000-000";
+        read.accountNumberMasked = "00-0000-0000000-000";
         read.updatedAt.setUTCFullYear(2000);
         expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
 
@@ -6516,7 +6888,7 @@ export function repositoryContract(
         expect(saved).toEqual({
           userId: workerId,
           accountName: "Mere Smith",
-          accountNumber: "03-0502-0123456-031",
+          accountNumberMasked: maskNzBankAccount("03-0502-0123456-031"),
           updatedAt: SECOND_AT,
         });
         // 读回只有新值：旧户名、旧账号、旧时刻都不留。
@@ -6545,6 +6917,11 @@ export function repositoryContract(
         const listed = await repo.listWorkerBankAccounts();
         // 一次返回全部（2 个账户都在），没存过账户的 Worker 不在其中。
         expect(listed).toHaveLength(2);
+        // 普通读取不给完整账号（#1463）：list 的每个元素都不带 accountNumber 键。
+        expect(listed[0]).toBeDefined();
+        expect(Object.keys(listed[0]!)).not.toContain("accountNumber");
+        expect(listed[1]).toBeDefined();
+        expect(Object.keys(listed[1]!)).not.toContain("accountNumber");
         // 顺序契约上不做保证，按 userId 比对。
         const byUser = new Map(listed.map((a) => [a.userId, a]));
         expect(byUser.get(worker1)).toEqual(first);
@@ -6553,7 +6930,7 @@ export function repositoryContract(
         // 读回的是副本：改它（含 Date）不影响已存数据（同 listWorkerProfiles）。
         const read = byUser.get(worker1)!;
         read.accountName = "Changed";
-        read.accountNumber = "00-0000-0000000-000";
+        read.accountNumberMasked = "00-0000-0000000-000";
         read.updatedAt.setUTCFullYear(2000);
         expect(await repo.listWorkerBankAccounts()).toEqual(expect.arrayContaining([first, second]));
       });
@@ -6658,6 +7035,146 @@ export function repositoryContract(
           }
         }
         expect(await repo.listWorkerBankAccounts()).toEqual([]);
+      });
+
+      it("账号不是规范化账号时保存被拒（写入前加密，加密只收规范值）：抛固定文案、不带账号和户名，也没有写入", async () => {
+        const workerId = await newWorker("+64211234567");
+        const unnormalized = "03-1587-0098765-00";
+        const caught = await repo
+          .saveWorkerBankAccount(
+            { userId: workerId, accountName: ACCOUNT_NAME, accountNumber: unnormalized },
+            FIRST_AT,
+          )
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(caught).toBeInstanceOf(Error);
+        const error = caught as Error;
+        expect(error.message).toBe("银行账号加密失败：明文不是规范化的新西兰银行账号");
+        expect(error.cause).toBeUndefined();
+        for (const text of [String(error), error.message, error.stack ?? ""]) {
+          expect(text).not.toContain(unnormalized);
+          expect(text).not.toContain(ACCOUNT_NAME);
+        }
+        // 被拒时不留半截数据：明文列也没有写。
+        expect(await repo.getWorkerBankAccount(workerId)).toBeUndefined();
+        expect(await repo.listWorkerBankAccounts()).toEqual([]);
+      });
+
+      it("Worker 不存在且账号也不规范时抛错：两个实现报错不同（PG 报加密错误、InMemory 报 user not found），只断言共有行为——抛错、不带账号和户名、没有写入", async () => {
+        // userId 用能通过 isPlausibleUserId 的不存在值，账号用不规范值：
+        // PG 先加密（报加密错误），InMemory 先查 users（报 user not
+        // found），两种失败都会走到。契约写不出两种结果，只断言两者共有的
+        // 部分；报错差异写在端口注释（#1646）。
+        const existing = await newWorker("+64211234567");
+        const missing = "no-such-worker";
+        const unnormalized = "03-1587-0098765-00";
+        const secrets = [unnormalized, ACCOUNT_NAME];
+
+        const caught = await repo
+          .saveWorkerBankAccount(
+            { userId: missing, accountName: ACCOUNT_NAME, accountNumber: unnormalized },
+            FIRST_AT,
+          )
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(caught).toBeInstanceOf(Error);
+        // 不比对 message、不断言 cause：两个实现的文案本来就不同。
+        const error = caught as Error;
+        for (const text of [String(error), error.message, error.stack ?? ""]) {
+          for (const secret of secrets) {
+            expect(text).not.toContain(secret);
+          }
+        }
+
+        // 抛错时不产生副作用：没有写入任何账户，已有账户不变。
+        expect(await repo.listWorkerBankAccounts()).toEqual([]);
+        const kept = await repo.saveWorkerBankAccount(
+          { userId: existing, accountName: ACCOUNT_NAME, accountNumber: ACCOUNT_NUMBER },
+          FIRST_AT,
+        );
+        expect(await repo.getWorkerBankAccount(existing)).toEqual(kept);
+        expect(await repo.listWorkerBankAccounts()).toEqual([kept]);
+      });
+
+      it("listWorkerBankAccountsForPayout 拿回完整账号（解密后的，不是掩码或密文）；没存过时返回空数组", async () => {
+        // 一个都没存时是空数组。
+        expect(await repo.listWorkerBankAccountsForPayout()).toEqual([]);
+
+        const worker1 = await newWorker("+64211234567");
+        const worker2 = await newWorker("+64211234568");
+        await newWorker("+64211234569");
+        // 期望值按字段写出来，不拿 save 的返回值比（万一仓库把同一个对象
+        // 交了两手，比了也白比）。
+        const expectedFirst = {
+          userId: worker1,
+          accountName: "A Ngata",
+          accountNumber: "12-3456-7654367-000",
+          updatedAt: FIRST_AT,
+        };
+        const expectedSecond = {
+          userId: worker2,
+          accountName: "Mere Smith",
+          accountNumber: "03-0502-0123456-031",
+          updatedAt: SECOND_AT,
+        };
+        const firstSave = await repo.saveWorkerBankAccount(
+          { userId: worker1, accountName: "A Ngata", accountNumber: "12-3456-7654367-000" },
+          FIRST_AT,
+        );
+        const secondSave = await repo.saveWorkerBankAccount(
+          { userId: worker2, accountName: "Mere Smith", accountNumber: "03-0502-0123456-031" },
+          SECOND_AT,
+        );
+        expect(firstSave).toEqual({
+          userId: worker1,
+          accountName: "A Ngata",
+          accountNumberMasked: maskNzBankAccount("12-3456-7654367-000"),
+          updatedAt: FIRST_AT,
+        });
+        expect(secondSave).toEqual({
+          userId: worker2,
+          accountName: "Mere Smith",
+          accountNumberMasked: maskNzBankAccount("03-0502-0123456-031"),
+          updatedAt: SECOND_AT,
+        });
+
+        // 拿回的是完整账号：四个字段逐一相等（toEqual 不许多带密文、掩码），
+        // 没存过账户的 Worker 不在其中。
+        const listed = await repo.listWorkerBankAccountsForPayout();
+        expect(listed).toHaveLength(2);
+        const byUser = new Map(listed.map((a) => [a.userId, a]));
+        expect(byUser.get(worker1)).toEqual(expectedFirst);
+        expect(byUser.get(worker2)).toEqual(expectedSecond);
+
+        // 覆盖写后跟着变：读到的是最新一次保存的账号。
+        await repo.saveWorkerBankAccount(
+          { userId: worker1, accountName: "Mere Smith", accountNumber: "03-0502-0123456-031" },
+          SECOND_AT,
+        );
+        const expectedUpdated = {
+          userId: worker1,
+          accountName: "Mere Smith",
+          accountNumber: "03-0502-0123456-031",
+          updatedAt: SECOND_AT,
+        };
+
+        // 读回的是副本：改调用方手里的返回值不动已存数据（同 get / list）。
+        const read = (await repo.listWorkerBankAccountsForPayout()).find(
+          (a) => a.userId === worker1,
+        );
+        if (read === undefined) throw new Error("expected bank account");
+        read.accountNumber = "00-0000-0000000-000";
+        read.updatedAt.setUTCFullYear(2000);
+
+        const afterByUser = new Map(
+          (await repo.listWorkerBankAccountsForPayout()).map((a) => [a.userId, a]),
+        );
+        expect(afterByUser.get(worker1)).toEqual(expectedUpdated);
+        expect(afterByUser.get(worker2)).toEqual(expectedSecond);
       });
     });
 

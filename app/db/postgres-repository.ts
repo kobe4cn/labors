@@ -56,8 +56,11 @@ import type {
   UserRole,
   Variation,
   WorkerBankAccount,
+  WorkerBankAccountForPayout,
+  WorkerBankAccountInput,
   WorkerCredential,
   WorkerProfile,
+  WorkerTierInput,
   WorkerTierStats,
 } from "../core/ports";
 import {
@@ -65,6 +68,7 @@ import {
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
   isOperatorPermission,
+  JobSubmissionDuplicateError,
   OrganizationMemberExistsError,
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
@@ -78,6 +82,11 @@ import type {
   RequesterMark,
   RequesterMarkKind,
 } from "../core/ports/open-phase";
+import {
+  decryptBankAccountNumber,
+  encryptBankAccountNumber,
+} from "../worker/bank-account-crypto.server";
+import { maskNzBankAccount } from "../worker/bank-account";
 import { JOB_OPENED_CHANNEL } from "./job-events";
 import * as schema from "./schema";
 
@@ -124,6 +133,11 @@ type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
 type WorkerBankAccountRow = typeof schema.workerBankAccounts.$inferSelect;
+/** 普通读取的行类型（#1463）：只取掩码展示需要的列，不含密文和明文。 */
+type WorkerBankAccountMaskedRow = Pick<
+  typeof schema.workerBankAccounts.$inferSelect,
+  "userId" | "accountName" | "accountNumberMasked" | "updatedAt"
+>;
 type WorkerCredentialRow = typeof schema.workerCredentials.$inferSelect;
 type RatingRow = typeof schema.ratings.$inferSelect;
 type TierRuleRow = typeof schema.tierRules.$inferSelect;
@@ -637,14 +651,48 @@ function workerProfileValues(profile: WorkerProfile) {
   };
 }
 
-/** worker_bank_accounts 行到 WorkerBankAccount（#1305）：Date 复制返回。 */
+/**
+ * 普通读取（get / list / save 的 returning）只取这几列（#1463）：掩码列，
+ * 不带密文列（明文列已在 0063 删除）；get / list 仍各是一次查询。
+ */
+const workerBankAccountMaskedColumns = {
+  userId: schema.workerBankAccounts.userId,
+  accountName: schema.workerBankAccounts.accountName,
+  accountNumberMasked: schema.workerBankAccounts.accountNumberMasked,
+  updatedAt: schema.workerBankAccounts.updatedAt,
+};
+
+/**
+ * worker_bank_accounts 行到 WorkerBankAccount（#1305）：Date 复制返回。
+ * 只带掩码（#1463）；密文列不进普通读取，完整账号只经 ForPayout 的行
+ * 映射解出。
+ */
 function workerBankAccountFromRow(
-  row: WorkerBankAccountRow,
+  row: WorkerBankAccountMaskedRow,
 ): WorkerBankAccount {
   return {
     userId: row.userId,
     accountName: row.accountName,
-    accountNumber: row.accountNumber,
+    accountNumberMasked: row.accountNumberMasked,
+    updatedAt: new Date(row.updatedAt),
+  };
+}
+
+/**
+ * worker_bank_accounts 行到 WorkerBankAccountForPayout（#1461）：解出完整
+ * 账号（以 userId 作 AAD）。解密失败的错误原样抛出——加密模块的固定文案
+ * 不带账号，包装时也别把 userId 或账号拼进去。
+ */
+function workerBankAccountForPayoutFromRow(
+  row: WorkerBankAccountRow,
+): WorkerBankAccountForPayout {
+  return {
+    userId: row.userId,
+    accountName: row.accountName,
+    accountNumber: decryptBankAccountNumber(
+      row.userId,
+      row.accountNumberCiphertext,
+    ),
     updatedAt: new Date(row.updatedAt),
   };
 }
@@ -867,6 +915,18 @@ export class PostgresRepository implements Repository {
       .select()
       .from(schema.jobs)
       .where(eq(schema.jobs.id, id));
+    return rows.length === 0 ? undefined : jobFromRow(rows[0]);
+  }
+
+  async findJobBySubmissionToken(token: string): Promise<Job | undefined> {
+    // #1433 接线后表单带来的令牌直接进仓库：非法形状（含 NUL 的串会让
+    // PG 抛 invalid byte sequence 的 500，#325 的同一口径）按「不存在」
+    // 处理，不碰数据库。唯一索引保证至多一行，令牌不存在也返回 undefined。
+    if (!isPlausibleId(token)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(eq(schema.jobs.submissionToken, token));
     return rows.length === 0 ? undefined : jobFromRow(rows[0]);
   }
 
@@ -1157,7 +1217,12 @@ export class PostgresRepository implements Repository {
 
   async saveJobAwaitingPayment(
     job: NewJob,
-    payment: { price: Cents; fee: Cents; customer?: SavedPaymentMethod },
+    payment: {
+      price: Cents;
+      fee: Cents;
+      customer?: SavedPaymentMethod;
+      submissionToken?: string;
+    },
   ): Promise<Job> {
     // Job（status 固定 pendingPayment，不看传入的 NewJob.status）与
     // 付款记录同一事务：任一步失败两者都不落库。categoryId 不存在时
@@ -1171,6 +1236,9 @@ export class PostgresRepository implements Repository {
             id: crypto.randomUUID(),
             ...jobColumns(job),
             status: "pendingPayment",
+            // 提交令牌（#1432）只在这一个 insert 里写：jobColumns 不含
+            // 它，updateJob 的整体覆盖不碰、保留已存的值。
+            submissionToken: payment.submissionToken ?? null,
           })
           .returning();
         await tx.insert(schema.jobPayments).values({
@@ -1190,6 +1258,15 @@ export class PostgresRepository implements Repository {
         return jobFromRow(rows[0]);
       });
     } catch (error) {
+      // 同一提交令牌第二次落库撞部分唯一索引（#1432）：事务已整体
+      // 回滚、Job 与付款记录都不留，转成领域错误。不带令牌的保存不
+      // 可能撞这个索引（NULL 不参与唯一），保持行为不变。
+      if (
+        payment.submissionToken != null &&
+        isUniqueViolationOn(error, "jobs_submission_token_unique")
+      ) {
+        throw new JobSubmissionDuplicateError(payment.submissionToken);
+      }
       if (
         job.category !== undefined &&
         isForeignKeyViolationOn(error, "jobs_category_id_categories_id_fk")
@@ -1794,6 +1871,70 @@ export class PostgresRepository implements Repository {
     };
   }
 
+  async listWorkerTierInputs(): Promise<WorkerTierInput[]> {
+    // 固定四条查询（#1611），不随 Worker 数增长：有资料的人、完成单数、
+    // 评分、Credential 各一条，在内存里按 userId 合并。分组查不到的人
+    // （没有 accepted Assignment、没有评分、没有 Credential）按零统计、
+    // 空数组，口径同 workerTierStats / listWorkerCredentials。
+    const profileRows = await this.db
+      .select({ userId: schema.workerProfiles.userId })
+      .from(schema.workerProfiles)
+      .orderBy(schema.workerProfiles.userId);
+    const completedRows = await this.db
+      .select({
+        workerId: schema.assignments.workerId,
+        completed: sql<string>`count(*)`,
+      })
+      .from(schema.assignments)
+      .where(eq(schema.assignments.status, "accepted"))
+      .groupBy(schema.assignments.workerId);
+    // #977：只算 Requester 给 Worker 的分（raterSide = "requester"）。
+    const ratingRows = await this.db
+      .select({
+        rateeId: schema.ratings.rateeId,
+        average: sql<string | null>`avg(${schema.ratings.score})`,
+        count: sql<string>`count(*)`,
+      })
+      .from(schema.ratings)
+      .where(eq(schema.ratings.raterSide, "requester"))
+      .groupBy(schema.ratings.rateeId);
+    // ORDER BY seq：同一 Worker 的记录按插入顺序（同 listWorkerCredentials）。
+    const credentialRows = await this.db
+      .select()
+      .from(schema.workerCredentials)
+      .orderBy(schema.workerCredentials.seq);
+
+    const completedByUser = new Map(
+      completedRows.map((row) => [row.workerId, row.completed]),
+    );
+    const ratingByUser = new Map(ratingRows.map((row) => [row.rateeId, row]));
+    const credentialsByUser = new Map<string, WorkerCredential[]>();
+    for (const row of credentialRows) {
+      const list = credentialsByUser.get(row.workerId);
+      if (list === undefined) {
+        credentialsByUser.set(row.workerId, [workerCredentialFromRow(row)]);
+      } else {
+        list.push(workerCredentialFromRow(row));
+      }
+    }
+    return profileRows.map(({ userId }) => {
+      const rating = ratingByUser.get(userId);
+      return {
+        userId,
+        stats: {
+          // count / avg 返回 bigint / numeric 字符串，转 number（同 workerTierStats）。
+          completedJobs: Number(completedByUser.get(userId) ?? 0),
+          averageRating:
+            rating === undefined || rating.average === null
+              ? null
+              : Number(rating.average),
+          ratingCount: Number(rating === undefined ? 0 : rating.count),
+        },
+        credentials: credentialsByUser.get(userId) ?? [],
+      };
+    });
+  }
+
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
     const rows = await this.db
       .insert(schema.ledgerEntries)
@@ -2227,6 +2368,21 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : userFromRow(rows[0]);
   }
 
+  async getUsersByIds(ids: readonly string[]): Promise<Map<string, User>> {
+    // isPlausibleId 是 job / assignment 的通用口径，用户 id 含种子账号
+    //（worker-1）以外的形状完全相同，但这条查库路径不能借用它的名字：
+    // 就地用 isPlausibleUserId 过滤。单条 SELECT，一次调用最多一条 SQL。
+    const plausible = [...new Set(ids.filter(isPlausibleUserId))];
+    if (plausible.length === 0) {
+      return new Map();
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.users)
+      .where(inArray(schema.users.id, plausible));
+    return new Map(rows.map((row) => [row.id, userFromRow(row)]));
+  }
+
   async createOrganization(
     org: Omit<Organization, "id">,
   ): Promise<Organization> {
@@ -2565,14 +2721,14 @@ export class PostgresRepository implements Repository {
     // 同 getWorkerProfile / getUser（#325）：路由 / 表单传来的 userId 先过形状检查。
     if (!isPlausibleUserId(userId)) return undefined;
     const rows = await this.db
-      .select()
+      .select(workerBankAccountMaskedColumns)
       .from(schema.workerBankAccounts)
       .where(eq(schema.workerBankAccounts.userId, userId));
     return rows.length === 0 ? undefined : workerBankAccountFromRow(rows[0]);
   }
 
   async saveWorkerBankAccount(
-    account: Omit<WorkerBankAccount, "updatedAt">,
+    account: WorkerBankAccountInput,
     at: Date,
   ): Promise<WorkerBankAccount> {
     // 形状非法的 userId 不查库（同 getWorkerProfile），也不把非法原串拼进错误信息。
@@ -2580,25 +2736,38 @@ export class PostgresRepository implements Repository {
       throw new Error("saveWorkerBankAccount: user not found");
     }
     const updatedAt = new Date(at);
+    // 加密和掩码放在用户检查之后、写库之前（#1461）：形状非法的 userId 仍
+    // 报上面那句文案；账号不是规范化账号时抛的是加密模块的固定文案（不带
+    // 账号），这时还没碰库。形状合法但不存在的用户由下面的外键分支报错。
+    // 先加密再算掩码：加密模块把非字符串的账号挡掉，掩码函数只收得到规范值。
+    const accountNumberCiphertext = encryptBankAccountNumber(
+      account.userId,
+      account.accountNumber,
+    );
+    const accountNumberMasked = maskNzBankAccount(account.accountNumber);
     try {
       // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveWorkerProfile）。
+      // 只写密文列和掩码列（明文列已在 0063 删除），两处一起写，不留半截。
       const rows = await this.db
         .insert(schema.workerBankAccounts)
         .values({
           userId: account.userId,
           accountName: account.accountName,
-          accountNumber: account.accountNumber,
+          accountNumberCiphertext,
+          accountNumberMasked,
           updatedAt,
         })
         .onConflictDoUpdate({
           target: schema.workerBankAccounts.userId,
           set: {
             accountName: account.accountName,
-            accountNumber: account.accountNumber,
+            accountNumberCiphertext,
+            accountNumberMasked,
             updatedAt,
           },
         })
-        .returning();
+        // 返回值只带掩码（#1463）：无参 returning 会把密文（和明文）也取回。
+        .returning(workerBankAccountMaskedColumns);
       return workerBankAccountFromRow(rows[0]);
     } catch (error) {
       if (
@@ -2619,10 +2788,19 @@ export class PostgresRepository implements Repository {
   async listWorkerBankAccounts(): Promise<WorkerBankAccount[]> {
     // 一次查出全部（顺序契约上不做保证，按 userId 排便于复现）。
     const rows = await this.db
-      .select()
+      .select(workerBankAccountMaskedColumns)
       .from(schema.workerBankAccounts)
       .orderBy(schema.workerBankAccounts.userId);
     return rows.map(workerBankAccountFromRow);
+  }
+
+  async listWorkerBankAccountsForPayout(): Promise<WorkerBankAccountForPayout[]> {
+    // 一条 select 读完、逐行解密（顺序契约上不做保证，同 listWorkerBankAccounts）。
+    const rows = await this.db
+      .select()
+      .from(schema.workerBankAccounts)
+      .orderBy(schema.workerBankAccounts.userId);
+    return rows.map(workerBankAccountForPayoutFromRow);
   }
 
   async claimJobPush(input: {

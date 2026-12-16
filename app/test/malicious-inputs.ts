@@ -109,17 +109,22 @@ export const invisibleAndBidi: readonly MaliciousCase<string>[] = [
 ];
 
 /**
- * 不可见格式字符与位置非法的零宽连接符（#310，#308 评审事项）：软连字
- * 符 U+00AD、U+2061–U+2064（不可见数学算符）、U+3164 / U+115F（谚文
- * 填充）、U+2028 / U+2029（行 / 段分隔符）在单行文本与名称里没有正当
- * 用途，一律拒绝（决定 1a：不加进判空剥离集，只剩它们时报
+ * 不可见格式字符与位置非法的零宽连接符（#310，#308 评审事项；补充字符
+ * #1676）：软连字符 U+00AD、U+2061–U+2064（不可见数学算符）、U+3164 /
+ * U+115F（谚文填充）、U+2028 / U+2029（行 / 段分隔符）、U+034F（组合
+ * 字形连接符）、U+180E（蒙古文元音分隔符）、U+17B4–U+17B5（高棉文不
+ * 发音元音）、U+FFA0（半角谚文填充）在单行文本与名称里没有正当用途，
+ * 一律拒绝（决定 1a：不加进判空剥离集，只剩它们时报
  * invalidCharacters 而不是 required）；U+200C / U+200D 夹在两个可见字
  * 符中间放行（emoji ZWJ 序列、波斯文 / 天城文的 ZWNJ，#227），但位于
  * 开头 / 结尾、紧挨空白或别的不可见字符时同样拒绝（决定 2a）。U+2028 /
  * U+2029 是 JS trim 认识的空白，首尾的会被 trim 掉，所以只在夹在中间
- * 的形态上断言。不并入 allMaliciousStrings：约 15 个模块和路由测试按
- * label 过滤 invisibleAndBidi（「（单独）」结尾、「BOM」字样），加进
- * 去会变红；要用的测试自己 import，同 fullWidthDigits。
+ * 的形态上断言。tag 字符（#1676，#1677 并入）：U+E0001 与
+ * U+E0020–U+E007F 中的代表用例，五类校验（表单文字、Organization 名称、
+ * 银行流水号、显示名、收款账户名）都拒。不并入 allMaliciousStrings：
+ * 约 15 个模块和路由测试按 label 过滤 invisibleAndBidi（「（单独）」
+ * 结尾、「BOM」字样），加进去会变红；要用的测试自己 import，同
+ * fullWidthDigits。tag 用例值用 \u{...} 转义写出 astral 码点。
  */
 export const invisibleFormatting: readonly MaliciousCase<string>[] = [
   { label: "软连字符 U+00AD（单独）", value: "\u00AD" },
@@ -130,10 +135,19 @@ export const invisibleFormatting: readonly MaliciousCase<string>[] = [
   { label: "初声填充 U+115F 夹在中间 a\\u115Fb", value: "a\u115Fb" },
   { label: "行分隔符 U+2028 夹在中间 a\\u2028b", value: "a\u2028b" },
   { label: "段分隔符 U+2029 夹在中间 a\\u2029b", value: "a\u2029b" },
+  { label: "组合字形连接符 U+034F 夹在中间 a\\u034Fb", value: "a\u034Fb" },
+  { label: "蒙古文元音分隔符 U+180E 夹在中间 a\\u180Eb", value: "a\u180Eb" },
+  { label: "高棉文不发音元音 U+17B4 夹在中间 a\\u17B4b", value: "a\u17B4b" },
+  { label: "高棉文不发音元音 U+17B5 夹在中间 a\\u17B5b", value: "a\u17B5b" },
+  { label: "半角谚文填充 U+FFA0 夹在中间 a\\uFFA0b", value: "a\uFFA0b" },
   { label: "开头的 ZWJ \\u200Dabc", value: "\u200Dabc" },
   { label: "挨着空白的 ZWJ a \\u200D b", value: "a \u200Db" },
   { label: "结尾的 ZWJ abc\\u200D", value: "abc\u200D" },
   { label: "开头的 ZWNJ \\u200Cabc", value: "\u200Cabc" },
+  { label: "语言标记 U+E0001（单独）", value: "\u{E0001}" },
+  { label: "标记字符 U+E0041 夹在中间 a\\u{E0041}b", value: "a\u{E0041}b" },
+  { label: "标记区间下端 U+E0020 结尾", value: "abc\u{E0020}" },
+  { label: "标记区间上端 U+E007F 结尾", value: "abc\u{E007F}" },
 ];
 
 /** 空串、只有空白的串、超长串（10k 字符）。 */

@@ -105,6 +105,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 表单 400 与 Core 拒绝共用的 requiredCredentials 错误（#500）；不回显
   // 用户输入。
   "requester.postJob.error.credentialInvalid": "请从列表里选择资质。",
+  // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
+  // 文案只为 errorText 的取值兜底；不回显用户输入。
+  "requester.postJob.error.invalidSubmissionToken":
+    "这张工单暂时无法提交，请刷新页面后重试。",
   // 送货字段的两个错误码（#474/#597）；提货单号与送达地址是隐私数据，
   // 文案不回显输入值。
   "requester.postJob.error.deliveryFieldMissing": "请填写这一项。",
@@ -174,6 +178,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "打回理由不能包含制表符、换行等控制字符。",
   "requester.jobDetail.reject.error.reason.tooLong":
     "打回理由不能超过 500 字。",
+  // 打回记录（#1614）：Requester 自己的工单详情页按先后列出每一次打回的
+  // 原因和照片。译名同打回表单（requester.jobDetail.reject.*）与 Worker 端
+  // 的打回原因卡片（worker.assignment.lastRejection.*）：「打回」「打回照片」。
+  "requester.jobDetail.rejections.title": "打回记录",
+  "requester.jobDetail.rejections.rejectedAtPrefix": "打回时间：",
+  "requester.jobDetail.rejections.photoAlt": "打回照片",
   // Grab 前的改价与取消（#394）：入口只对 open 的单显示。
   "requester.jobDetail.manage.title": "改价或取消",
   "requester.jobDetail.changePrice.label": "新的工单价格",

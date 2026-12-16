@@ -67,6 +67,8 @@ describe("startupEnv（#1397 验收：.env 里的开关不能绕过启动判定�
             S3_BUCKET: "startup-env-photos",
             S3_ACCESS_KEY_ID: "startup-env-s3-key-id",
             S3_SECRET_ACCESS_KEY: "startup-env-s3-secret",
+            // 翻译的 Key（#1361）同理。
+            GOOGLE_TRANSLATE_API_KEY: "test-translate-key",
           },
           path,
         ),
@@ -90,6 +92,8 @@ describe("startupEnv（#1397 验收：.env 里的开关不能绕过启动判定�
             STRIPE_PUBLISHABLE_KEY: "pk_test_startup-env",
             STRIPE_WEBHOOK_SECRET: "whsec_startup-env",
             ADDRESSFINDER_SECRET: "",
+            // 翻译的 Key（#1361）同理：不配的话报错会多出缺它的一行。
+            GOOGLE_TRANSLATE_API_KEY: "test-translate-key",
           },
           path,
         ),
