@@ -29,6 +29,8 @@ export default {
   "operator.warranty.detail.claim": "Claim",
   "operator.warranty.detail.description": "Description",
   "operator.warranty.detail.descriptionLang": "Original language",
+  // Link to the other claim that blocks reassigning (#1698).
+  "operator.warranty.detail.blockingClaimLink": "Open that claim",
   "operator.warranty.repair.title": "Reassigned repair",
   "operator.warranty.repair.worker": "Worker",
   "operator.warranty.repair.fee": "Repair fee",
@@ -62,6 +64,10 @@ export default {
     "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
   "operator.warranty.form.error.conflict":
     "This claim has changed since you opened the page. Refresh it to see the current state.",
+  // Another claim on the same assignment is still in progress (#1698): shown
+  // instead of the reassign form and as the 409 alert after a blocked POST.
+  "operator.warranty.form.error.blocked":
+    "Another warranty claim on this job is still in progress. Finish it before reassigning the repair.",
   "operator.warranty.form.error.invalid_intent":
     "The form wasn't submitted correctly. Refresh the page and try again.",
 };
