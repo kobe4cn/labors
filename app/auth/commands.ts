@@ -193,6 +193,7 @@ import type {
   PaymentMethodSummary,
   Payout,
   PayoutBatchLine,
+  PayoutBatchLineForExport,
   PayoutLineResult,
   User,
   UserRole,
@@ -604,9 +605,16 @@ export interface Commands {
     lines: PayoutPlanLine[];
     missingBankAccount: string[];
   }>;
+  /**
+   * 一个批次和它的批次行（行按行号排序）；批次不存在时 undefined。这是
+   * 完整账号的唯一读取入口（#1720，ADR 0015）：只给财务批次明细页和
+   * 付款文件 CSV 用，返回的行带完整账号（PayoutBatchLineForExport）。
+   */
   getPayoutBatch(
     id: string,
-  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined>;
+  ): Promise<
+    { payout: Payout; lines: PayoutBatchLineForExport[] } | undefined
+  >;
   listPayoutLines(): Promise<PayoutBatchLine[]>;
   /**
    * 登记转账结果（#1440，ADR 0015）：只有财务 Operator 能调
