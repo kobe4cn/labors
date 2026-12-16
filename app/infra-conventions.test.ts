@@ -57,6 +57,7 @@ const DOMAIN_LIKE =
 const ALLOWED_DOMAIN_SUFFIXES = [".example.com", ".example.org"];
 
 const STRING_LITERAL = /"(?:[^"\\]|\\.)*"/g;
+const INTERPOLATION = /\$\{[^}]*\}/g;
 
 /**
  * 在一段 Terraform（或 tfvars / markdown）文本里找硬编码的密钥、
@@ -69,12 +70,12 @@ export function findHardcodedSecrets(text: string): string[] {
       findings.push(`${label}：${match[0]}`);
     }
   }
-  // 域名只在不含插值的字符串字面量里找：全文找会把 count.index、
-  // var.project 这类标识符引用误判成域名；带 ${...} 的字面量本身
-  // 已经是「用变量拼」，不算硬编码。
+  // 域名只在字符串字面量里找：全文找会把 count.index、var.project 这类
+  // 标识符引用误判成域名。字面量里的 ${...} 插值同理先换成空格再找——
+  // 不能整条跳过，"api.${var.environment}.labors.co.nz" 剩下的
+  // labors.co.nz 照样是硬编码的真实域名。
   for (const literalMatch of text.matchAll(STRING_LITERAL)) {
-    const literal = literalMatch[0];
-    if (literal.includes("${")) continue;
+    const literal = literalMatch[0].replace(INTERPOLATION, " ");
     for (const match of literal.matchAll(DOMAIN_LIKE)) {
       const domain = match[0];
       if (!ALLOWED_DOMAIN_SUFFIXES.some((suffix) => domain.endsWith(suffix))) {
@@ -184,6 +185,11 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
     [
       "真实域名（写在字符串里）",
       'endpoint = "https://labors.co.nz"',
+      "labors.co.nz",
+    ],
+    [
+      "真实域名（字符串里夹着插值）",
+      'endpoint = "https://api.${var.environment}.labors.co.nz"',
       "labors.co.nz",
     ],
   ])("抓到 %s", (_name, sample, needle) => {
