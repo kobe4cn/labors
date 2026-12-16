@@ -12,6 +12,12 @@ import { sendSmsToRequesterSide } from "./shared";
 export const EXPIRY_REMINDER_LEAD_MS = 24 * 3600_000;
 
 /**
+ * 提醒尝试上限：连续这么多个推进轮次一条都没送达就放弃，之后的推进
+ * 不再发送、不做站内通知（#1533）。不加间隔翻倍，每轮推进最多尝试一次。
+ */
+export const EXPIRY_REMINDER_MAX_ATTEMPTS = 3;
+
+/**
  * 与 remindDue（acceptance.ts）同一套骨架：先发短信，至少一条送达才记
  * expiryReminderSentAt——一条都没送达（收件人查不到手机号或全部失败）
  * 时不记，下次推进仍在窗口内就重试。记时间用条件更新
@@ -21,6 +27,14 @@ export const EXPIRY_REMINDER_LEAD_MS = 24 * 3600_000;
  * 的任何一步失败只跳过这个 Job，绝不能让整次 advanceToNow 抛错，
  * 否则会卡住其他提醒、注入的 dueRules（过期退款等动钱的规则）和
  * 推进时间的保存（安全与部署约定）。
+ *
+ * 尝试次数上限（#1775）：一条都没送达（包括「没有手机号」）也把
+ * expiryReminderAttempts 加 1，连续达到上限记为「已放弃」——之后的
+ * 推进在筛选处直接跳过，所以放弃日志自然只打一次；成功时不清零次数。
+ * 次数与 sentAt 一样经 transitionOpenJobWithEntries 整行覆盖写回，条件
+ * 只比 status 与 price：改价、取消、新单推送等路径若在提醒之前读到旧
+ * 对象，写回时可能把次数带回旧值，最坏的后果是多发一轮提醒，与
+ * expiryReminderSentAt / newJobPushedAt 是同一个模式，可接受，不在这里修。
  */
 export async function remindExpiryDue(
   ctx: MarketplaceContext,
@@ -31,6 +45,8 @@ export async function remindExpiryDue(
     (job) =>
       job.status === "open" &&
       job.expiryReminderSentAt === undefined &&
+      // 已达尝试上限的 Job 放弃，不再发送（次数见下方没送达分支）
+      (job.expiryReminderAttempts ?? 0) < EXPIRY_REMINDER_MAX_ATTEMPTS &&
       // 一次推进直接越过 start 的 Job 不提醒（那时已交给过期规则）
       now.getTime() < job.timeWindow.start.getTime() &&
       job.timeWindow.start.getTime() - EXPIRY_REMINDER_LEAD_MS <=
@@ -48,6 +64,23 @@ export async function remindExpiryDue(
         `expiry reminder send failed for job ${job.id}`,
       );
       if (!sentAny) {
+        // 一条都没送达也计一次尝试：连续达到上限记为「已放弃」。放弃
+        // 日志只在记下上限的这一轮打——之后轮次筛选直接跳过这个 Job，
+        // 不会重复打。
+        const attempts = (job.expiryReminderAttempts ?? 0) + 1;
+        const updated = await repo.transitionOpenJobWithEntries(
+          { ...job, expiryReminderAttempts: attempts },
+          { status: "open", price: job.price },
+          [],
+        );
+        // 被 Grab / 取消 / 改价抢先（返回 undefined）：不给已不 open 的
+        // Job 计数，也不打放弃日志
+        if (updated !== undefined && attempts === EXPIRY_REMINDER_MAX_ATTEMPTS) {
+          // 只写 job id 与次数：不带手机号（隐私红线）
+          console.error(
+            `expiry reminder given up for job ${job.id} after ${EXPIRY_REMINDER_MAX_ATTEMPTS} attempts`,
+          );
+        }
         continue;
       }
       // 条件更新而不是 updateJob：后者整行无条件覆盖，会冲掉并发的
