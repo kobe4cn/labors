@@ -33,15 +33,15 @@ const realText = (): string => readFileSync(REAL_FILE, "utf8");
 const SECRET_LOOKING = [
   {
     label: "Stripe 或 webhook 密钥样式的串",
-    re: /(?:sk_live_|sk_test_|whsec_)[A-Za-z0-9]/,
+    re: /(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_)[A-Za-z0-9]/,
   },
   {
     label: "AWS 访问密钥 ID 样式的串",
-    re: /AKIA[A-Z0-9]/,
+    re: /(?:AKIA|ASIA)[A-Z0-9]/,
   },
   {
     label: "带密码的 postgres 连接串",
-    re: /postgres(?:ql)?:\/\/[^\s:@/]+:[^\s@]+@/,
+    re: /postgres(?:ql)?:\/\/[^\s:@/]*:[^\s@]+@/i,
   },
 ] as const;
 
@@ -325,6 +325,10 @@ describe(".env.production.example 的写法（#1422 验收标准 3）", () => {
       "# 回调密钥 whsec_abcd1234567890",
       "# AWS 密钥 AKIAIOSFODNN7EXAMPLE",
       "# 本地库 postgres://labors:secret@localhost:5432/labors",
+      "# 受限密钥 rk_live_51Hxexample123456",
+      "# AWS 临时凭据 ASIAIOSFODNN7EXAMPLE",
+      "# 用户名为空 postgres://:secret@localhost:5432/labors",
+      "# 大写协议 POSTGRES://labors:secret@localhost:5432/labors",
     ]) {
       const { problems } = checkProductionExample(`${comment}\nS3_BUCKET=\n`);
       expect(problems.length, `"${comment}" 没被查出来`).toBe(1);

@@ -98,7 +98,10 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 密钥、`PAYMENT_GATEWAY` 设了非空值，都在 `app/entry.server.tsx` 加载时
 **启动即失败**，日志逐行列出问题、不回显值（#1711 起含 Web 核心三项）；
 调度进程挂点在 `app/scheduler-cli.ts`，走同一判定但**不读**
-`SESSION_SECRET` / `APP_ORIGIN`。空串、只有空白按「没配」算。
+`SESSION_SECRET` / `APP_ORIGIN`。启动判定里的必填项，空串、只有空白按
+「没配」算；但可选变量存成空串**不等于**没配（`ADVANCE_INTERVAL_MS`、
+`ADVANCE_STALE_AFTER_MS` 空串会失败，`PORT` 空串会监听随机端口），不配
+就别建这条 secret，也不要把 `.env.production.example` 整份当 env-file 注入。
 
 ### 对照表
 
@@ -106,9 +109,9 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 | --- | --- | --- | --- | --- | --- |
 | `DATABASE_URL` | PostgreSQL 连接串：Web 全部读写、迁移、调度推进 | postgres:// 开头的连接串 | 部署平台的数据库服务 | 两者 | Web 启动即失败（#1711）；调度进程组装报错、退出码 1 |
 | `SESSION_SECRET` | 登录会话 cookie（labors_session）的签名密钥 | 随机串（自生成） | 自生成（命令见下） | 仅 Web | 没配或等于开发回退密钥：启动即失败（#1711） |
-| `APP_ORIGIN` | 站点公网来源：同源校验与安全跳转的规范来源 | 纯 origin，形如 https://host（不带路径、查询、userinfo，结尾带 / 也不行） | 自己（域名定下后） | 仅 Web；构建镜像时还要用 `--build-arg` 传同一个值 | 没配或不是纯 origin：启动即失败（#1711）；Dockerfile 只查非空，构建时填错要到运行时才报 |
-| `HOST` | react-router-serve 的监听地址 | 主机名 | 自己 / 编排平台 | 仅 Web | 可选，不配用默认值 |
-| `PORT` | react-router-serve 的监听端口 | 端口号 | 编排平台常注入 | 仅 Web | 可选，不配用默认值 |
+| `APP_ORIGIN` | 站点公网来源：同源校验与安全跳转的规范来源 | 纯 origin，形如 https://host（不带路径、查询、userinfo，结尾带 / 也不行） | 自己（域名定下后） | 仅 Web；构建镜像时还要用 `--build-arg` 传同一个值 | 没配或不是纯 origin：启动即失败（#1711）；构建时 `npm run build` 读 `react-router.config.ts` 也会拒绝非纯 origin，构建直接失败 |
+| `HOST` | react-router-serve 的监听地址 | 主机名 | 自己 / 编排平台 | 仅 Web | 可选，不配监听全部网卡 |
+| `PORT` | react-router-serve 的监听端口 | 端口号 | 编排平台常注入 | 仅 Web | 不配从 3000 起找空闲端口（被占用会换），生产应显式配；空串会监听随机端口 |
 | `AWS_SMS_REGION` | 发短信的 AWS 区域 | 如 ap-southeast-2 | AWS 控制台 | 两者 | 短信三个必填项缺一个启动即失败（#1454） |
 | `AWS_SMS_ACCESS_KEY_ID` | 发短信的 IAM 访问密钥 ID | AWS 签发 | AWS IAM 控制台 | 两者 | 同上 |
 | `AWS_SMS_SECRET_ACCESS_KEY` | 配对的秘密访问密钥 | AWS 签发 | AWS IAM 控制台 | 两者 | 同上 |
@@ -121,7 +124,7 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 | `STRIPE_SECRET_KEY` | Stripe 服务端密钥 | Stripe 签发，生产必须正式（live）密钥 | Stripe 控制台 API keys | 两者 | 三项缺一个启动即失败；生产配测试密钥不拦启动，但收款开关关闭、发布 503（#1180） |
 | `STRIPE_PUBLISHABLE_KEY` | 浏览器端公钥，须与 secret 同为 live | 同上 | Stripe 控制台 API keys | 两者 | 同上 |
 | `STRIPE_WEBHOOK_SECRET` | 回调验签，缺了回调推不动付款 | Stripe webhook 签发 | Stripe 控制台 webhook 设置或 stripe listen | 两者 | 缺了启动即失败；收款开关也要求它（#1179） |
-| `STRIPE_ALLOW_TEST_KEYS` | 预发布在生产配置上用测试密钥联调的放行开关 | 字面 true | 自己 | 两者 | 可选：不配即关；生产 live 不应设，联调完去掉（#1179） |
+| `STRIPE_ALLOW_TEST_KEYS` | 预发布在生产配置上用测试密钥联调的放行开关 | 字面 true | 自己 | 仅 Web（发布路径的收款判定） | 可选：不配即关；生产 live 不应设，联调完去掉（#1179） |
 | `STRIPE_API_BASE` | Stripe SDK 请求地址（只给本机替身） | https 主机或本机 http 地址，不带路径、查询 | 自己（一般不配） | 两者 | 可选：不配用官方地址；配了不合规启动即失败（#1451） |
 | `ADDRESSFINDER_KEY` | 地址补全凭据之一 | AddressFinder 签发 | AddressFinder 控制台 | 两者 | 两个凭据缺一个启动即失败；补全没有关闭退路（#1360） |
 | `ADDRESSFINDER_SECRET` | 地址补全凭据之二 | 同上 | AddressFinder 控制台 | 两者 | 同上 |
@@ -129,9 +132,9 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 | `GOOGLE_TRANSLATE_API_KEY` | 内容翻译的 API Key | Google 签发 | Google Cloud 控制台 | 两者 | 缺了启动即失败；没有「只显示原文」退路（#1361） |
 | `GOOGLE_TRANSLATE_API_BASE` | 翻译上游地址（只给本机替身） | 规则同 `STRIPE_API_BASE` | 自己（一般不配） | 两者 | 可选：不配用官方地址；不合规启动即失败（#1359） |
 | `BANK_ACCOUNT_ENCRYPTION_KEYS` | Worker 银行账号的应用层加密密钥 | 逗号分隔的「版本:32 字节 base64」，第一项当前加密用 | 自生成（命令见下） | 两者 | 没配、格式不对、等于开发回退密钥：启动即失败（#1380） |
-| `PAYMENT_GATEWAY` | 支付替身开关，只给 Vitest | 字面 fake | ——（生产不提供） | 两者（同一判定） | 反向：生产设了任何非空值启动即失败 |
+| `PAYMENT_GATEWAY` | 支付替身开关，只给 Vitest | 字面 fake | ——（生产不提供） | 两者（同一判定） | 反向：生产设了任何非空白值启动即失败 |
 | `ADVANCE_INTERVAL_MS` | 调度推进间隔毫秒 | 正整数（≤2147483647） | 自己 | 仅调度进程 | 可选，默认 60000；空串或非法值启动失败、退出码 1 |
-| `ADVANCE_STALE_AFTER_MS` | 健康检查的过期阈值毫秒 | 正整数 | 自己 | 两者（Web /healthz、scheduler:health） | 可选，默认 600000 |
+| `ADVANCE_STALE_AFTER_MS` | 健康检查的过期阈值毫秒 | 正整数 | 自己 | 两者（Web /healthz、scheduler:health） | 可选，默认 600000；空串或非法值：/healthz 返回 500、scheduler:health 退出码 1 |
 | `NODE_ENV` | 生产判定（`isProduction()`） | 镜像运行阶段固定 production | Dockerfile 设置 | 两者 | 部署时不用配，也不要改 |
 
 ### 从哪里取得、怎么生成
@@ -169,8 +172,10 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
 - **`APP_ORIGIN`**：域名定下后自己定，注入生产环境；同一个值还要在
   构建镜像时 `docker build --build-arg APP_ORIGIN=https://host .` 传入
   （写进 `allowedActionOrigins`，与运行时同源校验一致）。**build-arg
-  必须按纯 origin 填**：Dockerfile 只检查非空，带了路径的值构建照样
-  过，要到运行时启动判定才报错。
+  必须按纯 origin 填**：Dockerfile 只检查非空，但随后 `npm run build`
+  读 `react-router.config.ts` 会拒绝非纯 origin，构建直接失败。Dockerfile
+  还会把构建时的值写成镜像里的默认 `APP_ORIGIN`，运行时注入的值会覆盖
+  它，两者必须一致。
 - **调度专属**：`ADVANCE_INTERVAL_MS`（可选）。
 
 ### Web 和调度进程各要哪些
