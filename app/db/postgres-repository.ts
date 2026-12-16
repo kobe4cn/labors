@@ -59,6 +59,7 @@ import type {
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
   WorkerCredential,
+  WorkerPayoutLine,
   WorkerProfile,
   WorkerTierInput,
   WorkerTierStats,
@@ -561,6 +562,27 @@ function payoutLineFromRow(row: PayoutLineRow): PayoutBatchLine {
     accountName: row.accountName,
     accountNumber: row.accountNumber,
     payableEntryIds: row.payableEntryIds,
+  };
+}
+
+// Worker 读法（#1704）：完整账号只在转换里用于算掩码，不进返回值。
+function workerPayoutLineFromRow(
+  row: PayoutLineRow,
+  payoutAt: Date,
+  payoutSeq: number,
+): WorkerPayoutLine {
+  return {
+    id: row.id,
+    payoutId: row.payoutId,
+    lineNo: row.lineNo,
+    workerId: row.workerId,
+    amount: row.amount,
+    recovered: row.recovered,
+    status: row.status,
+    accountNumberMasked: maskNzBankAccount(row.accountNumber),
+    payableEntryIds: row.payableEntryIds,
+    payoutAt,
+    payoutSeq,
   };
 }
 
@@ -2241,6 +2263,29 @@ export class PostgresRepository implements Repository {
       .innerJoin(schema.payouts, eq(schema.payoutLines.payoutId, schema.payouts.id))
       .orderBy(schema.payouts.seq, schema.payoutLines.lineNo);
     return rows.map((row) => payoutLineFromRow(row.line));
+  }
+
+  async listPayoutLinesForWorker(
+    workerId: string,
+  ): Promise<WorkerPayoutLine[]> {
+    // Worker 读法（#1704）：一条 join 查询按 worker_id 过滤（常数查库
+    // 次数），按批次 seq、行号排序；完整账号与户名不出现在返回值里。
+    const rows = await this.db
+      .select({
+        line: schema.payoutLines,
+        payoutAt: schema.payouts.at,
+        payoutSeq: schema.payouts.seq,
+      })
+      .from(schema.payoutLines)
+      .innerJoin(
+        schema.payouts,
+        eq(schema.payoutLines.payoutId, schema.payouts.id),
+      )
+      .where(eq(schema.payoutLines.workerId, workerId))
+      .orderBy(schema.payouts.seq, schema.payoutLines.lineNo);
+    return rows.map((row) =>
+      workerPayoutLineFromRow(row.line, row.payoutAt, row.payoutSeq),
+    );
   }
 
   async getPayoutBatch(
