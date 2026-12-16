@@ -10661,6 +10661,74 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1690（#1536 2/3，票面 Browser check 的沉淀）：质保队列与 Claim 详情
+  // 页的名字改用共用 helper，按 displayName → 种子预置名 → 用户 id 取，不再
+  // 显示「Unknown user」。现建一个非种子 Requester（没有显示名，id 是
+  // uuid）和一个设了显示名的非种子 Worker，造一张 refused 的 Claim（写法
+  // 照上面 #1544 的用例，Claim id 换一个不撞）。复用 operatorPage（两档
+  // Operator 都能看质保页），单跑时落在 /login 才补登录。Claim 停在
+  // refused、不另派，不写账本，不影响后面 Payout、收入页的金额断言。
+  test("运营质保队列与 Claim 详情：Requester 无显示名显示 id、Worker 显示 displayName，没有 Unknown user（#1690）", async () => {
+    const requester = await repo.createUser({
+      phone: "+64210000983",
+      role: "requester",
+    });
+    const worker = await repo.createUser({
+      phone: "+64210000984",
+      role: "worker",
+    });
+    await repo.updateUserDisplayName(worker.id, "Tama Wiremu");
+    const jobTitle = "E2E warranty display name job";
+    const job = await publishE2eJob(requester.id, jobTitle);
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    const claimId = "e2e-wc-names-1690";
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ($1, $2, $3, $4, $5,
+          '{"text":"Hinge still squeaks","lang":"en"}'::jsonb, 'refused', now())`,
+      [claimId, assignment.id, job.id, requester.id, worker.id],
+    );
+
+    const page = operatorPage!;
+    await page.goto("/operator/warranty-claims");
+    if (new URL(page.url()).pathname === "/login") {
+      await login(page, "+64210000004", "/operator/warranty-claims");
+    }
+    await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+
+    // 1. 队列：按标题找到唯一一行，Requester 列是 uuid 本身、原 Worker 列
+    //    是显示名（按单元格断言，不在整页文本里搜字）。
+    const row = page.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    const cells = row.locator("td");
+    await expect(cells).toHaveCount(5);
+    await expect(cells.nth(1)).toHaveText(requester.id);
+    await expect(cells.nth(2)).toHaveText("Tama Wiremu");
+    const main = page.getByRole("main");
+    await expect(main.getByText("Unknown user")).toHaveCount(0);
+
+    // 2. 点标题进详情：Requester 一行是 uuid，原 Worker 一行是显示名。
+    await cells
+      .nth(0)
+      .getByRole("link", { name: jobTitle, exact: true })
+      .click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/warranty-claims/${claimId}$`),
+    );
+    const detailRow = (label: string) =>
+      page.locator("dt", { hasText: new RegExp(`^${label}$`) }).locator("..");
+    await expect(detailRow("Requester").locator("dd")).toHaveText(
+      requester.id,
+    );
+    await expect(detailRow("Original Worker").locator("dd")).toHaveText(
+      "Tama Wiremu",
+    );
+    await expect(main.getByText("Unknown user")).toHaveCount(0);
+  });
+
   // #1570（#1486 拆 3/3，照 #1486 的 Scenario 从列表走到接受，票面
   // Browser check 的沉淀）：Requester 发起 Claim 后，worker-1 从导航进
   //「我的工单」，这一行带「质保待处理」徽章（对照行没有）；点进详情是
