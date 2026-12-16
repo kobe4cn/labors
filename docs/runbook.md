@@ -77,6 +77,126 @@ npm run db:purge-locations
 成功只打一行清理条数（`已清空 N 条 Assignment 的定位`），不含坐标和
 Assignment / Job 的 id；失败时退出码 1，错误信息不带连接串。
 
+## 上线配置（#1422）
+
+Web 服务与调度进程在生产上读取的环境变量，逐个对照代码核对过（不是照
+文档抄）。改动后名字以代码为准，用这条命令重扫，再加
+`app/config/external-services.ts` 里按名单动态判定的常量
+（`SMS_REQUIRED_ENV_VARS`、`ADDRESS_LOOKUP_ENV_VARS`、`S3_REQUIRED_ENV_VARS`、
+`TRANSLATE_REQUIRED_ENV_VAR`、`STRIPE_REQUIRED_ENV_VARS`）和 grep 看不到
+字面量的几处（`readStripeEnv` 按参数名读 `STRIPE_ALLOW_TEST_KEYS` /
+`STRIPE_API_BASE`，`startupEnv().PAYMENT_GATEWAY`，银行密钥的
+`process.env[ENV_VAR]`）；`HOST` / `PORT` 由 react-router-serve 读、
+`NODE_ENV` 由 Dockerfile 固定，仓库代码里没有字面量：
+
+```sh
+git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
+```
+
+启动判定统一在 `evaluateExternalServices`
+（`app/config/external-services.ts`）：生产 Web 缺必填项、用了开发回退
+密钥、`PAYMENT_GATEWAY` 设了非空值，都在 `app/entry.server.tsx` 加载时
+**启动即失败**，日志逐行列出问题、不回显值（#1711 起含 Web 核心三项）；
+调度进程挂点在 `app/scheduler-cli.ts`，走同一判定但**不读**
+`SESSION_SECRET` / `APP_ORIGIN`。启动判定里的必填项，空串、只有空白按
+「没配」算；但可选变量存成空串**不等于**没配（`ADVANCE_INTERVAL_MS`、
+`ADVANCE_STALE_AFTER_MS` 空串会失败，`PORT` 空串会监听随机端口），不配
+就别建这条 secret，也不要把 `.env.production.example` 整份当 env-file 注入。
+
+### 对照表
+
+| 变量 | 用途 | 格式 | 由谁提供 | 读它的进程 | 缺失 / 不合规时的表现 |
+| --- | --- | --- | --- | --- | --- |
+| `DATABASE_URL` | PostgreSQL 连接串：Web 全部读写、迁移、调度推进 | postgres:// 开头的连接串 | 部署平台的数据库服务 | 两者 | Web 启动即失败（#1711）；调度进程组装报错、退出码 1 |
+| `SESSION_SECRET` | 登录会话 cookie（labors_session）的签名密钥 | 随机串（自生成） | 自生成（命令见下） | 仅 Web | 没配或等于开发回退密钥：启动即失败（#1711） |
+| `APP_ORIGIN` | 站点公网来源：同源校验与安全跳转的规范来源 | 纯 origin，形如 https://host（不带路径、查询、userinfo，结尾带 / 也不行） | 自己（域名定下后） | 仅 Web；构建镜像时还要用 `--build-arg` 传同一个值 | 没配或不是纯 origin：启动即失败（#1711）；构建时 `npm run build` 读 `react-router.config.ts` 也会拒绝非纯 origin，构建直接失败 |
+| `HOST` | react-router-serve 的监听地址 | 主机名 | 自己 / 编排平台 | 仅 Web | 可选，不配监听全部网卡 |
+| `PORT` | react-router-serve 的监听端口 | 端口号 | 编排平台常注入 | 仅 Web | 不配从 3000 起找空闲端口（被占用会换），生产应显式配；空串会监听随机端口 |
+| `AWS_SMS_REGION` | 发短信的 AWS 区域 | 如 ap-southeast-2 | AWS 控制台 | 两者 | 短信三个必填项缺一个启动即失败（#1454） |
+| `AWS_SMS_ACCESS_KEY_ID` | 发短信的 IAM 访问密钥 ID | AWS 签发 | AWS IAM 控制台 | 两者 | 同上 |
+| `AWS_SMS_SECRET_ACCESS_KEY` | 配对的秘密访问密钥 | AWS 签发 | AWS IAM 控制台 | 两者 | 同上 |
+| `AWS_SMS_ORIGINATION_IDENTITY` | 发送用号码池 / 电话号码 ID | AWS End User Messaging 的 ID | AWS 控制台 | 两者 | 可选：不配走区域默认设置 |
+| `S3_ENDPOINT` | S3 兼容对象存储地址（path-style） | 服务方给的地址 | 对象存储服务方 | 两者 | S3 四个必填项缺一个启动即失败；照片没有本地磁盘退路（#1357） |
+| `S3_BUCKET` | 照片 bucket | 先在对象存储控制台建好 | 自己（服务方控制台） | 两者 | 同上 |
+| `S3_ACCESS_KEY_ID` | 对象存储访问密钥 ID | 服务方签发 | 对象存储服务方 | 两者 | 同上 |
+| `S3_SECRET_ACCESS_KEY` | 配对的秘密密钥 | 服务方签发 | 对象存储服务方 | 两者 | 同上 |
+| `S3_REGION` | 对象存储区域 | 如 us-east-1 | 对象存储服务方 | 两者 | 可选，默认 us-east-1；ap-southeast-6 部署必须显式配 |
+| `STRIPE_SECRET_KEY` | Stripe 服务端密钥 | Stripe 签发，生产必须正式（live）密钥 | Stripe 控制台 API keys | 两者 | 三项缺一个启动即失败；生产配测试密钥不拦启动，但收款开关关闭、发布 503（#1180） |
+| `STRIPE_PUBLISHABLE_KEY` | 浏览器端公钥，须与 secret 同为 live | 同上 | Stripe 控制台 API keys | 两者 | 同上 |
+| `STRIPE_WEBHOOK_SECRET` | 回调验签，缺了回调推不动付款 | Stripe webhook 签发 | Stripe 控制台 webhook 设置或 stripe listen | 两者 | 缺了启动即失败；收款开关也要求它（#1179） |
+| `STRIPE_ALLOW_TEST_KEYS` | 预发布在生产配置上用测试密钥联调的放行开关 | 字面 true | 自己 | 仅 Web（发布路径的收款判定） | 可选：不配即关；生产 live 不应设，联调完去掉（#1179） |
+| `STRIPE_API_BASE` | Stripe SDK 请求地址（只给本机替身） | https 主机或本机 http 地址，不带路径、查询 | 自己（一般不配） | 两者 | 可选：不配用官方地址；配了不合规启动即失败（#1451） |
+| `ADDRESSFINDER_KEY` | 地址补全凭据之一 | AddressFinder 签发 | AddressFinder 控制台 | 两者 | 两个凭据缺一个启动即失败；补全没有关闭退路（#1360） |
+| `ADDRESSFINDER_SECRET` | 地址补全凭据之二 | 同上 | AddressFinder 控制台 | 两者 | 同上 |
+| `ADDRESSFINDER_API_BASE` | 补全上游地址（只给本机替身） | 规则同 `STRIPE_API_BASE` | 自己（一般不配） | 两者 | 可选：不配用官方地址；不合规启动即失败（#1358） |
+| `GOOGLE_TRANSLATE_API_KEY` | 内容翻译的 API Key | Google 签发 | Google Cloud 控制台 | 两者 | 缺了启动即失败；没有「只显示原文」退路（#1361） |
+| `GOOGLE_TRANSLATE_API_BASE` | 翻译上游地址（只给本机替身） | 规则同 `STRIPE_API_BASE` | 自己（一般不配） | 两者 | 可选：不配用官方地址；不合规启动即失败（#1359） |
+| `BANK_ACCOUNT_ENCRYPTION_KEYS` | Worker 银行账号的应用层加密密钥 | 逗号分隔的「版本:32 字节 base64」，第一项当前加密用 | 自生成（命令见下） | 两者 | 没配、格式不对、等于开发回退密钥：启动即失败（#1380） |
+| `PAYMENT_GATEWAY` | 支付替身开关，只给 Vitest | 字面 fake | ——（生产不提供） | 两者（同一判定） | 反向：生产设了任何非空白值启动即失败 |
+| `ADVANCE_INTERVAL_MS` | 调度推进间隔毫秒 | 正整数（≤2147483647） | 自己 | 仅调度进程 | 可选，默认 60000；空串或非法值启动失败、退出码 1 |
+| `ADVANCE_STALE_AFTER_MS` | 健康检查的过期阈值毫秒 | 正整数 | 自己 | 两者（Web /healthz、scheduler:health） | 可选，默认 600000；空串或非法值：/healthz 返回 500、scheduler:health 退出码 1 |
+| `NODE_ENV` | 生产判定（`isProduction()`） | 镜像运行阶段固定 production | Dockerfile 设置 | 两者 | 部署时不用配，也不要改 |
+
+### 从哪里取得、怎么生成
+
+每个变量在编排平台建一条 secret（如 AWS Secrets Manager 条目），Web
+容器和调度容器按下面的名单分别注入；镜像里没有 `.env`，值只从环境变量
+来。需要自生成的两把密钥：
+
+```sh
+# SESSION_SECRET（一串足够长的随机值）
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+# BANK_ACCOUNT_ENCRYPTION_KEYS 的第一把（版本号从 1 开始）
+node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
+```
+
+- **绝不能用的两把「现成密钥」**：`SESSION_SECRET` 不能填仓库里公开的
+  开发回退密钥 `DEV_SESSION_SECRET`（启动判定会拒绝）；
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 不能填仓库里公开的开发回退密钥，也
+  不能填测试夹具 `PRODUCTION_BANK_ACCOUNT_KEYS`
+  （`app/test/bank-account-keys.ts`）——它是合法格式、能通过启动判定，
+  但值是公开的，配上等于没有加密。
+- **AWS 短信**：AWS 控制台建有发短信权限的 IAM 用户取访问密钥；区域按
+  SNS / End User Messaging 所在区域填（如 ap-southeast-2）；可选的
+  `AWS_SMS_ORIGINATION_IDENTITY` 在 End User Messaging 控制台。
+- **照片存储**：对象存储服务方（AWS S3 或 S3 兼容服务）建生产专用的
+  bucket，签发一对访问密钥；`S3_ENDPOINT` 写服务方给的地址。
+- **Stripe**：Stripe 控制台 API keys 页取正式密钥（secret、publishable
+  必须同为 live）；webhook 签名密钥在控制台 webhook 设置（或
+  `stripe listen` 打印）里取。
+- **地址补全**：AddressFinder 控制台申请生产的 key / secret；dev 另
+  申请 dev key，不用生产的。
+- **内容翻译**：Google Cloud 控制台启用 Translation API 后签发 API
+  key；dev 另申请、设用量上限的 key。
+- **数据库**：编排平台的 PostgreSQL 服务给连接串（`db:migrate` 也用它）。
+- **`APP_ORIGIN`**：域名定下后自己定，注入生产环境；同一个值还要在
+  构建镜像时 `docker build --build-arg APP_ORIGIN=https://host .` 传入
+  （写进 `allowedActionOrigins`，与运行时同源校验一致）。**build-arg
+  必须按纯 origin 填**：Dockerfile 只检查非空，但随后 `npm run build`
+  读 `react-router.config.ts` 会拒绝非纯 origin，构建直接失败。Dockerfile
+  还会把构建时的值写成镜像里的默认 `APP_ORIGIN`，运行时注入的值会覆盖
+  它，两者必须一致。
+- **调度专属**：`ADVANCE_INTERVAL_MS`（可选）。
+
+### Web 和调度进程各要哪些
+
+- **两者都要**（调度进程走同一套启动判定，ADR 0016）：`DATABASE_URL`、
+  短信三项、S3 四项、Stripe 三项、`ADDRESSFINDER_KEY` /
+  `ADDRESSFINDER_SECRET`、`GOOGLE_TRANSLATE_API_KEY`、
+  `BANK_ACCOUNT_ENCRYPTION_KEYS`。
+- **仅 Web**：`SESSION_SECRET`、`APP_ORIGIN`（调度进程不读，带上没
+  关系）、`HOST` / `PORT`。
+- **仅调度进程**：`ADVANCE_INTERVAL_MS`。
+- **可选**：`AWS_SMS_ORIGINATION_IDENTITY`、`S3_REGION`、
+  `ADVANCE_STALE_AFTER_MS`；`STRIPE_ALLOW_TEST_KEYS` 只给预发布联调；
+  三个 `*_API_BASE` 生产正常运行不要配。
+- **生产都不要配**：`PAYMENT_GATEWAY`。
+- **不用配**：`NODE_ENV`（镜像固定为 production）。
+
+根目录的 `.env.production.example` 是这份清单的空模板（只有变量名和
+中文注释，一个值都不写；写法由 `app/env-production-example.test.ts`
+守着）：上线时照它逐个填进编排平台的 secret。
+
 ## 定时推进调度进程（#560）
 
 到期推进（advanceToNow 的到期规则：72 小时自动 Acceptance、48 小时自动
@@ -113,7 +233,8 @@ npm run scheduler
   `ADVANCE_INTERVAL_MS`（毫秒，默认 60000，只接受正整数、不超过
   2147483647，含义见 `.env.example` 的说明）：空串或非法值时启动失败、
   退出码 1，报错是「ADVANCE_INTERVAL_MS 非法：……」，不回显原值
-  （`app/scheduler.server.ts`）。
+  （`app/scheduler.server.ts`）。各变量从哪里取得、Web 和调度进程
+  各需要哪些，见上面[「上线配置（#1422）」](#上线配置1422)。
 - **只跑一份**：固定 1 个副本，不随 Web 扩容；Web 服务（含多实例）不做
   推进。误起两份时由 `exclusive("advance")` 数据库锁（`app/core/marketplace/
   advance.ts`，PostgreSQL advisory 事务锁）兜底，不会并发推进——注意锁是
@@ -214,7 +335,8 @@ Requester 发布 Job 得到 503（页面上是「在线支付尚未开放」）�
 设 `STRIPE_ALLOW_TEST_KEYS`；`sk_live_`、`rk_live_`、`pk_live_` 拒绝
 启动），发布后要靠 `stripe listen` 转发回调才会确认付款。只有 Vitest
 经 `PAYMENT_GATEWAY=fake` 用 Fake 网关。Job 详情页加价、批准 Variation
-在开发和生产都暂不可用（Stripe 适配器不支持补扣）。
+在开发和生产都暂不可用（Stripe 适配器不支持补扣）。三个变量从哪里
+取得、注入哪条 secret，见[「上线配置（#1422）」](#上线配置1422)。
 
 - **必配变量**（`.env.example` 有注释模板，值去首尾空白后判空）：
   - `STRIPE_SECRET_KEY`：必须 `sk_live_` 前缀。
@@ -535,7 +657,8 @@ Webhook 原路全额退回，幂等键 `pf-refund:<jobId>`，没有分录、不�
 ADR 0016）：缺任何一个都拒绝启动，报错只列变量名、不带值；没有「全不配就
 关闭补全」的退路，发布页的补全恒开启。dev 用单独申请的 dev key，不用生产
 的 key。判定在 `app/config/external-services.ts`，三个启动挂点（生产 Web、
-vite dev、调度进程）都查。`.env.example` 有注释模板。
+vite dev、调度进程）都查。`.env.example` 有注释模板。凭据从哪里取得、
+注入哪条 secret，见[「上线配置（#1422）」](#上线配置1422)。
 
 - **缺凭据起不来**：启动日志里有
   `地址补全配置缺：ADDRESSFINDER_KEY。开发和生产都必须配 ADDRESSFINDER_KEY、ADDRESSFINDER_SECRET`
@@ -573,7 +696,8 @@ Key 配了但调用失败（超时、非 2xx）是运行时容错，不是缺配
 原文，打一条 console.error，格式是
 `内容翻译失败，显示原文（<错误名> <状态码>）`（例如
 `内容翻译失败，显示原文（TranslateError 403）`；状态码区分 Key 无效 403 /
-超额 429 / 超时 timeout），失败的结果不写缓存，下次还会再试。
+超额 429 / 超时 timeout），失败的结果不写缓存，下次还会再试。Key 从哪里
+取得见[「上线配置（#1422）」](#上线配置1422)。
 
 - **缺 Key 起不来**：启动日志里有
   `翻译配置缺：GOOGLE_TRANSLATE_API_KEY。开发和生产都必须配 GOOGLE_TRANSLATE_API_KEY（GOOGLE_TRANSLATE_API_BASE 可选）`
@@ -666,7 +790,8 @@ Worker 收款银行账号的银行 / 支行号范围表内置在
 Worker 收款银行账号的完整账号存在 `worker_bank_accounts` 的密文列
 `account_number_ciphertext`（AES-256-GCM，密文自带密钥版本号，见 ADR 0015），
 另有掩码列 `account_number_masked` 给页面显示。迁移 `0063` 之后库里只有
-密文和掩码，没有明文列。密钥轮换后要用当前密钥重新加密，跑手动 CLI：
+密文和掩码，没有明文列。密钥的格式、生成命令与存放位置见
+[「上线配置（#1422）」](#上线配置1422)。密钥轮换后要用当前密钥重新加密，跑手动 CLI：
 
 ```sh
 npm run db:reencrypt-bank-accounts
