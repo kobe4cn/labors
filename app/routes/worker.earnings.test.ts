@@ -205,10 +205,11 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
   it("runPayout 建批之后：待打款清零，钱记在转账中——不算已打款，打款记录出现待转账的批次行（#1308、#1705）", async () => {
     const { loader, commitLogin, marketplace } = await loadEarnings();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    await oweRecovery("worker-1", 8_000);
+    await oweRecovery("worker-1", 3_000);
     await seedAcceptedAssignment(marketplace);
     await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
-    // 扣减额 = min(8_000, floor(12_000 / 2)) = 6_000（#333）；实付 6_000
+    // 扣减额 = min(3_000, floor(12_000 / 2)) = 3_000（#333）；实付 9_000。
+    // 实付与扣回取不同的值：loader 把两个字段写反时这条会变红。
     const payout = await marketplace.runPayout("operator-1");
     // 明细在批次行里（待转账），批次的 jsonb lines 是空的
     expect(payout.lines).toEqual([]);
@@ -216,8 +217,8 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(batch.lines).toEqual([
       expect.objectContaining({
         workerId: "worker-1",
-        amount: 6_000,
-        recovered: 6_000,
+        amount: 9_000,
+        recovered: 3_000,
         status: "pending",
       }),
     ]);
@@ -240,9 +241,9 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
 
     expect(result.payable).toBe(0);
     // 财务还没登记转账：钱在转账中，不算已打款
-    expect(result.inTransfer).toBe(6_000);
+    expect(result.inTransfer).toBe(9_000);
     expect(result.paidTotal).toBe(0);
-    expect(result.recoveryOutstanding).toBe(2_000);
+    expect(result.recoveryOutstanding).toBe(0);
     // 打款后没有待打款：planPayout 里没有本人那行，下次扣回 0
     expect(result.recoveryNextDeduction).toBe(0);
     // 打款记录出现这一行（新批次的批次行），状态待转账
@@ -250,8 +251,8 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result.payouts[0]).toEqual({
       id: batch.lines[0]!.id,
       at: expect.any(String),
-      amount: 6_000,
-      recovered: 6_000,
+      amount: 9_000,
+      recovered: 3_000,
       status: "pending",
     });
   });
