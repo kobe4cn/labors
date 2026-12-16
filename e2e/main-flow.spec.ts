@@ -7505,11 +7505,11 @@ test.describe.serial("主链路", () => {
 
     // 批次行：worker-1 一行「待转账」，实付 NZ$107.66（12000 − 1234）+
     // 扣回 NZ$12.34 = Job 价格 NZ$120.00。账本记 PAYOUT_PENDING、不进
-    // PAIDOUT（财务登记转账后才转入，#1311）。批次行带完整账号快照——
-    // 下面「页面不含账号」的断言以它为对照。
-    const lines = (await repo.listPayoutLines()).filter(
-      (line) => line.payoutId === payout.id,
-    );
+    // PAIDOUT（财务登记转账后才转入，#1311）。完整账号只从 getPayoutBatch
+    // 读（#1722，ADR 0015；listPayoutLines 只剩掩码）——下面「页面不含
+    // 账号」的断言以 export 行为对照。
+    const lines =
+      (await repo.getPayoutBatch(payout.id))?.lines ?? [];
     expect(lines).toHaveLength(1);
     payoutLineId = lines[0]!.id;
     expect(lines[0]).toMatchObject({
@@ -10345,9 +10345,10 @@ test.describe.serial("主链路", () => {
     );
     expect(thirdCreated).toHaveLength(1);
     const thirdBatchPath = `/operator/payouts/${thirdCreated[0]!.id}`;
-    const thirdLines = (await repo.listPayoutLines()).filter(
-      (batchLine) => batchLine.payoutId === thirdCreated[0]!.id,
-    );
+    // 批次行快照原样抄了写库的历史账号：完整账号只从 getPayoutBatch 读
+    // （#1722，ADR 0015；listPayoutLines 只剩掩码）。
+    const thirdLines =
+      (await repo.getPayoutBatch(thirdCreated[0]!.id))?.lines ?? [];
     // 批次行快照原样抄了写库的历史账号。
     expect(thirdLines).toMatchObject([
       {

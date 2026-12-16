@@ -1899,7 +1899,11 @@ describe("命令门面的角色收口", () => {
     });
     const batch = await financeOperator.getPayoutBatch(payout.id);
     expect(batch?.payout.id).toBe(payout.id);
-    expect(batch?.lines).toEqual(lines);
+    // getPayoutBatch 是完整账号的唯一读法（#1722）：export 行比掩码行多
+    // 建批那一刻的完整账号，其余字段一致。
+    expect(batch?.lines).toEqual([
+      { ...lines[0], accountNumber: "12-3456-0000001-000" },
+    ]);
 
     for (const [label, user] of NON_FINANCE_USERS) {
       const commands = commandsFor(user, marketplace);

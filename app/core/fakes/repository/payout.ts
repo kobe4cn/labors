@@ -7,6 +7,7 @@ import type {
   NewPayoutLineResult,
   Payout,
   PayoutBatchLine,
+  PayoutBatchLineForExport,
   PayoutLineResult,
   PayoutRepository,
   WorkerPayoutLine,
@@ -21,9 +22,8 @@ import { InMemoryAssignmentStore } from "./assignment";
  *（copyLine、Worker 读法）按批次行的字段显式构造，密文只留在存储里；
  * 读取路径改成解密在后续票。
  */
-type StoredPayoutLine = PayoutBatchLine & {
+type StoredPayoutLine = PayoutBatchLineForExport & {
   accountNumberCiphertext: string;
-  accountNumberMasked: string;
 };
 
 function copyPayout(payout: Payout): Payout {
@@ -38,9 +38,9 @@ function copyResult(result: PayoutLineResult): PayoutLineResult {
   return { ...result, at: new Date(result.at) };
 }
 
-function copyLine(line: PayoutBatchLine): PayoutBatchLine {
-  // 按字段显式构造、不用展开：存储行带加密列（#1719），展开会把密文和
-  // 掩码也带给调用方（返回值与读回的行都不该有）。
+function copyLine(line: StoredPayoutLine): PayoutBatchLine {
+  // 按字段显式构造、不用展开：存储行带完整账号与密文（#1719），展开会
+  // 把它们也带给调用方（掩码读法不该有，#1722）。
   return {
     id: line.id,
     payoutId: line.payoutId,
@@ -50,9 +50,15 @@ function copyLine(line: PayoutBatchLine): PayoutBatchLine {
     recovered: line.recovered,
     status: line.status,
     accountName: line.accountName,
-    accountNumber: line.accountNumber,
+    accountNumberMasked: line.accountNumberMasked,
     payableEntryIds: [...line.payableEntryIds],
   };
+}
+
+function copyExportLine(line: StoredPayoutLine): PayoutBatchLineForExport {
+  // 完整账号只给 getPayoutBatch（ADR 0015）：显式构造，密文不出去。
+  // 本票直接读存储的明文列，解密留给 #1723。
+  return { ...copyLine(line), accountNumber: line.accountNumber };
 }
 
 /** Payout 层（#466）。 */
@@ -189,7 +195,7 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
           amount: line.amount,
           recovered: line.recovered,
           status: line.status,
-          accountNumberMasked: maskNzBankAccount(line.accountNumber),
+          accountNumberMasked: line.accountNumberMasked,
           payableEntryIds: [...line.payableEntryIds],
           payoutAt: new Date(payout.at),
           payoutSeq: payout.seq,
@@ -199,7 +205,9 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
 
   async getPayoutBatch(
     id: string,
-  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined> {
+  ): Promise<
+    { payout: Payout; lines: PayoutBatchLineForExport[] } | undefined
+  > {
     const payout = this.payouts.find((p) => p.id === id);
     if (payout === undefined) {
       return undefined;
@@ -209,7 +217,7 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
       lines: this.payoutLines
         .filter((line) => line.payoutId === id)
         .sort((a, b) => a.lineNo - b.lineNo)
-        .map(copyLine),
+        .map(copyExportLine),
     };
   }
 

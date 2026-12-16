@@ -124,7 +124,8 @@ describe("seedDemo", () => {
         recovered: 0,
         status: "pending",
         accountName: expect.any(String),
-        accountNumber: "12-3456-0000000-001",
+        // 批次行只回掩码（#1722）：掩码等于脚本存的账号打点。
+        accountNumberMasked: maskNzBankAccount("12-3456-0000000-001"),
         payableEntryIds: expect.any(Array<string>),
       },
     ]);
@@ -209,7 +210,8 @@ describe("seedDemo", () => {
       workerId: "worker-1",
       status: "pending",
       accountName: "Sam Hill",
-      accountNumber: "03-1587-0098765-000",
+      // 批次行只回掩码（#1722）：掩码等于建批时那份账号的打点。
+      accountNumberMasked: maskNzBankAccount("03-1587-0098765-000"),
     });
   });
 });

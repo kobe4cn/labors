@@ -11191,6 +11191,8 @@ describe("advanceToNow / runPayout", () => {
     expect(first.lines).toEqual([]);
     const w1Entries = await entryIdsTo(marketplace, "PAYABLE:w1");
     expect(w1Entries).toHaveLength(2);
+    // getPayoutBatch 是完整账号的唯一读法（#1722）：export 行带完整账号，
+    // 也带掩码；listPayoutLines（下面断言）只回掩码行。
     const firstLines = (await marketplace.getPayoutBatch(first.id))!.lines;
     expect(firstLines).toEqual([
       {
@@ -11203,6 +11205,7 @@ describe("advanceToNow / runPayout", () => {
         status: "pending",
         accountName: "Worker w1",
         accountNumber: "12-3456-0000001-000",
+        accountNumberMasked: maskNzBankAccount("12-3456-0000001-000"),
         payableEntryIds: w1Entries,
       },
     ]);
@@ -11226,6 +11229,7 @@ describe("advanceToNow / runPayout", () => {
         status: "pending",
         accountName: "Worker w2",
         accountNumber: "12-3456-0000002-000",
+        accountNumberMasked: maskNzBankAccount("12-3456-0000002-000"),
         payableEntryIds: await entryIdsTo(marketplace, "PAYABLE:w2"),
       },
     ]);
@@ -11236,10 +11240,14 @@ describe("advanceToNow / runPayout", () => {
       new Date(CHECK_IN_OPEN_AT.getTime() + hour),
     ]);
     expect(payouts.map((p) => p.operatorId)).toEqual(["op-1", "op-2"]);
-    // listPayoutLines 按批次序号、行号列出全部批次行
+    // listPayoutLines 按批次序号、行号列出全部批次行；行只有掩码（#1722）：
+    // 去掉 export 行的完整账号后逐字段相同。
+    const stripAccount = ({
+      accountNumber: _accountNumber,
+      ...masked
+    }: (typeof firstLines)[number]) => masked;
     expect(await marketplace.listPayoutLines()).toEqual([
-      ...firstLines,
-      ...secondLines,
+      ...[...firstLines, ...secondLines].map(stripAccount),
     ]);
     // 不存在的批次 undefined
     expect(await marketplace.getPayoutBatch("no-such-batch")).toBeUndefined();
