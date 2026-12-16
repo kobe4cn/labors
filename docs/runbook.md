@@ -1124,6 +1124,7 @@ aws rds restore-db-instance-to-point-in-time \
   --multi-az
 ```
 
+`--multi-az` 只在原实例 `db_multi_az = true` 时带，否则去掉这一行。
 要恢复到指定时刻就把 `--use-latest-restorable-time` 换成
 `--restore-time 2026-12-16T10:00:00Z`（UTC）。只有自动备份不可用、但
 留有较早的快照时才从快照恢复：
@@ -1258,8 +1259,9 @@ aws rds restore-db-instance-to-point-in-time \
    两边逐行比对。有差异时先想清楚：停写窗口之后不该再有写入，多出来
    的行说明时间点选晚了或选早了，重新选时间点恢复。
 2. **账本尾部核对**：`ledger_entries` 除行数外，再比 `max(seq)`（最后
-   一条分录的位置，比行数更能看出丢没丢尾部）与 `sum(amount)`（必须
-   为 0，每条分录左右两边一减一加抵消），两边要一致：
+   一条分录的位置，比行数更能看出丢没丢尾部）与 `sum(amount)`（全部
+   分录金额的合计，单位分；每条分录金额都是正数，所以它不是 0，平衡
+   看下一步），两边要一致：
 
    ```sql
    SELECT max(seq), sum(amount) FROM ledger_entries;
