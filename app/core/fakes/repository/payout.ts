@@ -222,6 +222,23 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
     };
   }
 
+  async getPayoutBatchMasked(
+    id: string,
+  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined> {
+    // 掩码读法（#1760）：行用 copyLine 显式构造，密文与完整账号不出去。
+    const payout = this.payouts.find((p) => p.id === id);
+    if (payout === undefined) {
+      return undefined;
+    }
+    return {
+      payout: copyPayout(payout),
+      lines: this.payoutLines
+        .filter((line) => line.payoutId === id)
+        .sort((a, b) => a.lineNo - b.lineNo)
+        .map(copyLine),
+    };
+  }
+
   async listPayouts(): Promise<Payout[]> {
     return this.payouts.map(copyPayout);
   }

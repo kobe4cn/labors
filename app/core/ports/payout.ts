@@ -60,10 +60,11 @@ export interface PayoutBatchLine {
 /**
  * 带完整账号的批次行（#1720，ADR 0015）：完整账号是隐私数据，唯一的
  * 读取入口是 getPayoutBatch——只给财务批次明细页和付款文件 CSV 用，
- * 其余读法（listPayoutLines / listPayoutLinesForWorker）要返回不带完整
- * 账号的类型，类型上就隔开（照 #1377 的 WorkerBankAccountForPayout）。
- * 不进日志、不进错误信息。用交叉类型写：这个类型的值仍然能赋给收
- * PayoutBatchLine 的参数（app/core/payout-result.ts）。
+ * 其余读法（getPayoutBatchMasked / listPayoutLines /
+ * listPayoutLinesForWorker）要返回不带完整账号的类型，类型上就隔开
+ * （照 #1377 的 WorkerBankAccountForPayout）。不进日志、不进错误信息。
+ * 用交叉类型写：这个类型的值仍然能赋给收 PayoutBatchLine 的参数
+ * （app/core/payout-result.ts）。
  */
 export type PayoutBatchLineForExport = PayoutBatchLine & {
   accountNumber: string;
@@ -157,11 +158,22 @@ export interface PayoutRepository {
    * 一个批次和它的行（行按行号排序）；批次不存在时 undefined。这是
    * 完整账号的唯一读取入口（#1720，ADR 0015）：只给财务批次明细页和
    * 付款文件 CSV 用，返回的行带完整账号（PayoutBatchLineForExport）。
+   * 只需要行 id 与状态、不需要完整账号的读法走 getPayoutBatchMasked，
+   * 不为它们解密、不把完整账号带出存储。
    */
   getPayoutBatch(
     id: string,
   ): Promise<
     { payout: Payout; lines: PayoutBatchLineForExport[] } | undefined
   >;
+  /**
+   * 一个批次和它的批次行，账号只有掩码（#1760，ADR 0015）：行按行号
+   * 排序，批次不存在时 undefined。给不需要完整账号的批次读法用（如
+   * listPayoutLineResults 拿行 id 与状态），完整账号只在 getPayoutBatch
+   * 读出来。固定两条查询，不随行数增长。
+   */
+  getPayoutBatchMasked(
+    id: string,
+  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined>;
   listPayouts(): Promise<Payout[]>;
 }

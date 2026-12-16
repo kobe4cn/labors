@@ -8311,7 +8311,10 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
     const financeOperator = financeOperatorOf(marketplace);
     const { payout } = await pendingBatch(repo, marketplace, 1);
     const before = await storedState(repo);
-    const batchReads = vi.spyOn(repo, "getPayoutBatch");
+    // 三个命令对恶意 id 都在查库前就拒绝：批次读法（listPayoutLineResults
+    // 走掩码读法 getPayoutBatchMasked，#1760；登记走 getPayoutBatch）不发生。
+    const batchReads = vi.spyOn(repo, "getPayoutBatchMasked");
+    const exportBatchReads = vi.spyOn(repo, "getPayoutBatch");
     const lineListReads = vi.spyOn(repo, "listPayoutLines");
     const writes = vi.spyOn(repo, "recordPayoutLineResult");
 
@@ -8353,6 +8356,7 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
       financeOperator.listPayoutLineResults(value),
     ).resolves.toEqual([]);
     expect(batchReads).not.toHaveBeenCalled();
+    expect(exportBatchReads).not.toHaveBeenCalled();
     expect(lineListReads).not.toHaveBeenCalled();
     expect(writes).not.toHaveBeenCalled();
     expect(await storedState(repo)).toEqual(before);
@@ -8372,7 +8376,7 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
       { lineId: second.lines[0].id, outcome: "paid", bankReference: "BANK-2" },
     );
 
-    const batchReads = vi.spyOn(repo, "getPayoutBatch");
+    const batchReads = vi.spyOn(repo, "getPayoutBatchMasked");
     const resultReads = vi.spyOn(repo, "listPayoutLineResults");
     const lineListReads = vi.spyOn(repo, "listPayoutLines");
     expect(await financeOperator.listPayoutLineResults(first.payout.id)).toEqual([
