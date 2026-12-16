@@ -8506,6 +8506,45 @@ describePg("reencryptBankAccounts（银行账号加密回填 / 轮换）", () =>
     ).toBe(ACCOUNT_A);
   });
 
+  it("锁行后重新判断：Web 端并发写入了当前版本密文，脚本等锁后跳过这一行、不覆盖", async () => {
+    await insertBankRow("reencrypt-race-1", ACCOUNT_A);
+    const webCiphertext = encryptBankAccountNumber(
+      "reencrypt-race-1",
+      ACCOUNT_B,
+    );
+    const web = await pool.connect();
+    try {
+      // 模拟 Web 端保存：先锁住这一行并写入当前版本密文，暂不提交。
+      await web.query("BEGIN");
+      await web.query(
+        "SELECT 1 FROM worker_bank_accounts WHERE user_id = $1 FOR UPDATE",
+        ["reencrypt-race-1"],
+      );
+      await web.query(
+        "UPDATE worker_bank_accounts SET account_number = $2, account_number_ciphertext = $3, account_number_masked = $4 WHERE user_id = $1",
+        [
+          "reencrypt-race-1",
+          ACCOUNT_B,
+          webCiphertext,
+          maskNzBankAccount(ACCOUNT_B),
+        ],
+      );
+      // 脚本此时取到的候选里还有这一行（未提交的写入对它不可见），处理时
+      // 卡在行锁上。
+      const running = reencryptBankAccounts(pool);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await web.query("COMMIT");
+
+      const result = await running;
+      expect(result).toEqual({ backfilled: 0, rotated: 0, failed: [] });
+    } finally {
+      web.release();
+    }
+    const row = await readBankRow("reencrypt-race-1");
+    expect(row.account_number_ciphertext).toBe(webCiphertext);
+    expect(row.account_number_masked).toBe(maskNzBankAccount(ACCOUNT_B));
+  });
+
   it("重复执行幂等：第二次三个计数都是 0，行不再被改写", async () => {
     await insertBankRow("reencrypt-idem-1", ACCOUNT_A);
 
