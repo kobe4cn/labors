@@ -7,7 +7,7 @@
 //
 // 每一步（一个稳定的状态）在两种宽度下各从该宽度的导航入口进一次、核对
 // 一遍状态、截一张整页 en 截图（文件名
-// test-results/payout-1634-<轮次>-<序号>-<角色>-<描述>-{desktop|390}-en.png）。
+// test-results/payout-1502-<轮次>-<序号>-<角色>-<描述>-{desktop|390}-en.png）。
 // 动作只在主宽度（桌面 1280）做：先截另一宽度再回主宽度，同一步的两种
 // 宽度才是同一个状态。动作之后的结果由下一步从导航重新进来核对（确认
 // 已经落库，不只是当前页的即时反馈）。
@@ -152,7 +152,7 @@ async function capture(page: Page, shot: string, viewport: Viewport) {
   const width = viewport === DESKTOP ? "desktop" : "390";
   await fullPageScreenshot(
     page,
-    `test-results/payout-1634-${shot}-${width}-en.png`,
+    `test-results/payout-1502-${shot}-${width}-en.png`,
   );
 }
 
@@ -242,16 +242,15 @@ async function batchLinesOf(payoutId: string): Promise<PayoutBatchLine[]> {
 /** 一个账本账户的余额：转入 (+) − 转出 (−)，与 app/core/ledger.ts 的
  *  balances 同一口径（登记与账本同事务，ADR 0015）。 */
 async function balanceOf(account: string): Promise<number> {
-  const entries = await repo.listLedgerEntries();
-  return entries.reduce(
-    (sum, entry) =>
-      entry.to === account
-        ? sum + entry.amount
-        : entry.from === account
-          ? sum - entry.amount
-          : sum,
-    0,
-  );
+  let sum = 0;
+  for (const entry of await repo.listLedgerEntries()) {
+    if (entry.to === account) {
+      sum += entry.amount;
+    } else if (entry.from === account) {
+      sum -= entry.amount;
+    }
+  }
+  return sum;
 }
 
 /** 导出文件的期望内容：表头固定；数据行与库里这一批的批次行逐一相同
@@ -693,6 +692,11 @@ test.describe.serial("打款走通检查", () => {
           await expect(operator.locator("h1")).toHaveText(
             `Payout batch P${payoutBatch1!.seq}`,
           );
+          const recordNote = {
+            [WORKERS.workerA.bank.accountName]: REFERENCE_A,
+            [WORKERS.workerB.bank.accountName]: FAIL_REASON,
+            [WORKERS.workerC.bank.accountName]: REFERENCE_BATCH,
+          };
           for (const worker of Object.values(WORKERS)) {
             const bank = worker.bank;
             const failed = bank.accountName === WORKERS.workerB.bank.accountName;
@@ -711,11 +715,7 @@ test.describe.serial("打款走通检查", () => {
             await expect(record.locator("dd")).toContainText([
               "Unknown user",
               /\d{4}/,
-              failed
-                ? FAIL_REASON
-                : (bank.accountName === WORKERS.workerA.bank.accountName
-                  ? REFERENCE_A
-                  : REFERENCE_BATCH),
+              recordNote[bank.accountName]!,
             ]);
           }
         },
