@@ -910,6 +910,34 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(state.gateway!.charges).toEqual([]);
   });
 
+  it("intent=review：候选查库出错不挡确认步骤，照常 200、不下发候选标志（页面退回上限估计，#1612）", async () => {
+    const { route, cookie } = await loginRequester();
+    const listMarks = vi
+      .spyOn(state.repo!, "listRequesterMarks")
+      .mockRejectedValue(new Error("db down"));
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    try {
+      const result = (await route.action(
+        actionArgs(reviewForm("review"), { Cookie: cookie }),
+      )) as unknown as {
+        data: Record<string, unknown>;
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect("review" in result.data).toBe(true);
+      expect("publicPhaseCandidates" in result.data).toBe(false);
+      expect(consoleError).toHaveBeenCalledWith(
+        "public phase candidates for review: Error",
+      );
+    } finally {
+      listMarks.mockRestore();
+      consoleError.mockRestore();
+    }
+  });
+
   it("intent=edit（返回修改价格）：不下发候选标志（#1612，候选只在确认步骤算）", async () => {
     const { route, cookie } = await loginRequester();
     await state.repo!.saveWorkerProfile({

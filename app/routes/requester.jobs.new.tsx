@@ -285,16 +285,30 @@ export async function action({ request }: Route.ActionArgs) {
       addressCity: parsed.input.address.city,
     };
     const repo = getServerRepository();
-    const [favorite, priority] = await Promise.all([
-      hasFavoriteCandidates(repo, candidateJob),
-      hasPriorityCandidates(repo, candidateJob, new Date()),
-    ]);
+    // 查库出错不挡确认步骤（口径同发布路径的开放阶段降级）：不下发
+    // 候选标志，页面退回上限估计；日志只写错误名，不写个人数据。
+    let publicPhaseCandidates: PublicPhaseCandidates | undefined;
+    try {
+      const [favorite, priority] = await Promise.all([
+        hasFavoriteCandidates(repo, candidateJob),
+        hasPriorityCandidates(repo, candidateJob, new Date()),
+      ]);
+      publicPhaseCandidates = { favorite, priority };
+    } catch (candidateError) {
+      const errorName =
+        candidateError instanceof Error
+          ? candidateError.name
+          : typeof candidateError;
+      console.error(`public phase candidates for review: ${errorName}`);
+    }
     return data(
       {
         review: values,
         outOfArea:
           lookupSuburb(values.addressSuburb, values.addressCity) === undefined,
-        publicPhaseCandidates: { favorite, priority },
+        ...(publicPhaseCandidates === undefined
+          ? {}
+          : { publicPhaseCandidates }),
         // 勾选值（#383 / #500）走单独通道：确认步骤渲染 hidden 字段，否则
         // 「仍按此价发布」提交时勾选会丢。
         requiredEquipment: parsed.requiredEquipment,

@@ -653,6 +653,35 @@ describe("/requester/jobs/new 渲染：预计公开时间与自动验收告知�
     );
     expect(row).not.toContain("As soon as it");
   });
+
+  // 只有一段有候选：两段时长不同（Favorite 30 分钟、Priority 10 分钟），
+  // 组件把 favorite / priority 读反时显示的时刻会对调，这两条就红。
+  it.each([
+    {
+      label: "只有 Favorite",
+      candidates: { favorite: true, priority: false },
+      at: "2027-01-13T21:30:00.000Z",
+      notAt: "2027-01-13T21:10:00.000Z",
+    },
+    {
+      label: "只有 Priority",
+      candidates: { favorite: false, priority: true },
+      at: "2027-01-13T21:10:00.000Z",
+      notAt: "2027-01-13T21:30:00.000Z",
+    },
+  ])(
+    "$label 有候选时确认步骤只计入那一段（#1612）",
+    ({ candidates, at, notAt }) => {
+      const html = renderNewJob(true, "en", {
+        review,
+        publicPhaseCandidates: candidates,
+      });
+
+      const row = publicAtValue(html, "Expected to go public");
+      expect(row).toContain(formatDateTime(new Date(at), "en"));
+      expect(row).not.toContain(formatDateTime(new Date(notAt), "en"));
+    },
+  );
 });
 
 // #382 验收标准 2：地址字段渲染成表单输入，400 的 values 回显到对应
