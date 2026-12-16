@@ -9,7 +9,9 @@ import type {
   PayoutBatchLine,
   PayoutLineResult,
   PayoutRepository,
+  WorkerPayoutLine,
 } from "../../ports";
+import { maskNzBankAccount } from "../../../worker/bank-account";
 import { InMemoryAssignmentStore } from "./assignment";
 
 function copyPayout(payout: Payout): Payout {
@@ -126,6 +128,40 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
           a.lineNo - b.lineNo,
       )
       .map(copyLine);
+  }
+
+  async listPayoutLinesForWorker(workerId: string): Promise<WorkerPayoutLine[]> {
+    // Worker 读法（#1704）：只返回本人的行，账号只有掩码——完整账号与
+    // 户名不进返回值。排序、一次查出与 listPayoutLines 相同。
+    const payoutOf = new Map(this.payouts.map((p) => [p.id, p]));
+    return [...this.payoutLines]
+      .filter((line) => line.workerId === workerId)
+      .sort(
+        (a, b) =>
+          (payoutOf.get(a.payoutId)?.seq ?? 0) -
+            (payoutOf.get(b.payoutId)?.seq ?? 0) ||
+          a.lineNo - b.lineNo,
+      )
+      .map((line) => {
+        const payout = payoutOf.get(line.payoutId);
+        if (payout === undefined) {
+          // 行必然跟着某个批次写入（savePayoutWithLines），走不到。
+          throw new Error("payout_lines 引用了不存在的批次");
+        }
+        return {
+          id: line.id,
+          payoutId: line.payoutId,
+          lineNo: line.lineNo,
+          workerId: line.workerId,
+          amount: line.amount,
+          recovered: line.recovered,
+          status: line.status,
+          accountNumberMasked: maskNzBankAccount(line.accountNumber),
+          payableEntryIds: [...line.payableEntryIds],
+          payoutAt: new Date(payout.at),
+          payoutSeq: payout.seq,
+        };
+      });
   }
 
   async getPayoutBatch(

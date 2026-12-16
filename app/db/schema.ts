@@ -789,6 +789,9 @@ export const payoutLines = pgTable(
     payableEntryIds: jsonb("payable_entry_ids").$type<string[]>().notNull(),
   },
   (table) => [
+    // 按 Worker 读本人的批次行（#1704，listPayoutLinesForWorker），
+    // 照 warranty_recovery_events_worker_id_idx。
+    index("payout_lines_worker_id_idx").on(table.workerId),
     unique("payout_lines_payout_id_line_no_unique").on(
       table.payoutId,
       table.lineNo,

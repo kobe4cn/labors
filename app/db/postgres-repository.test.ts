@@ -1019,6 +1019,28 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
       query.mockRestore();
     }
   });
+
+  it("listPayoutLinesForWorker 查库次数是常数，不随批次数增长（#1704）", async () => {
+    const worker = await repo.createUser({
+      phone: "+64211234534",
+      role: "worker",
+    });
+    for (let i = 0; i < 3; i++) {
+      await repo.savePayoutWithLines(
+        { at: new Date("2026-01-01T08:00:00.000Z"), operatorId: "operator-1" },
+        [lineFor(worker.id)],
+        [],
+      );
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      // 一条 join 查询按 worker_id 过滤，不随批次数增长
+      expect(await repo.listPayoutLinesForWorker(worker.id)).toHaveLength(3);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
 });
 
 // getJobTitles 的 SQL 形状（#1052）：契约只看结果，这里 spy 连接池证明

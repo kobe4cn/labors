@@ -64,6 +64,23 @@ export type NewPayoutBatchLine = Omit<
 >;
 
 /**
+ * Worker 侧读到的自己的批次行（#1704）：账号只有掩码，类型上就拿不到
+ * 完整账号与户名（完整账号只给财务读法，ADR 0015）。批次时间与序号
+ * 连带查出，Worker 页面按批次分组不用再查。
+ */
+export type WorkerPayoutLine = Omit<
+  PayoutBatchLine,
+  "accountNumber" | "accountName"
+> & {
+  /** 建批那一刻的收款账号掩码（maskNzBankAccount 的结果）。 */
+  accountNumberMasked: string;
+  /** 所属批次的触发时刻（payouts.at）。 */
+  payoutAt: Date;
+  /** 所属批次的批次序号（payouts.seq）。 */
+  payoutSeq: number;
+};
+
+/**
  * 一行批次的转账结果登记（payout_line_results，#1311，ADR 0015）：财务
  * 把待转账的行登记为「已转账」（流水号选填）或「失败」（原因必填）。
  * 只追加的审计记录，一行只能登记一次——重复登记（含两次并发）由
@@ -118,6 +135,12 @@ export interface PayoutRepository {
   listPayoutLineResults(): Promise<PayoutLineResult[]>;
   /** 全部批次行，按批次序号、行号排序（一次查出，常数查库次数）。 */
   listPayoutLines(): Promise<PayoutBatchLine[]>;
+  /**
+   * 一位 Worker 自己的批次行（#1704），按批次序号、行号排序，连带
+   * 所属批次的时刻与序号。账号只有掩码：返回类型没有完整账号与户名
+   * 字段，别的人的行不返回。一次查出（常数查库次数）。
+   */
+  listPayoutLinesForWorker(workerId: string): Promise<WorkerPayoutLine[]>;
   /** 一个批次和它的行（行按行号排序）；批次不存在时 undefined。 */
   getPayoutBatch(
     id: string,
