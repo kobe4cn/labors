@@ -133,10 +133,10 @@ type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
 type WorkerBankAccountRow = typeof schema.workerBankAccounts.$inferSelect;
-/** 普通读取的行类型（#1463）：掩码展示需要的列加回退用的明文列，不含密文。 */
+/** 普通读取的行类型（#1463）：只取掩码展示需要的列，不含密文和明文。 */
 type WorkerBankAccountMaskedRow = Pick<
   typeof schema.workerBankAccounts.$inferSelect,
-  "userId" | "accountName" | "accountNumberMasked" | "accountNumber" | "updatedAt"
+  "userId" | "accountName" | "accountNumberMasked" | "updatedAt"
 >;
 type WorkerCredentialRow = typeof schema.workerCredentials.$inferSelect;
 type RatingRow = typeof schema.ratings.$inferSelect;
@@ -652,21 +652,20 @@ function workerProfileValues(profile: WorkerProfile) {
 }
 
 /**
- * 普通读取（get / list / save 的 returning）只取这几列（#1463）：掩码列
- * 加回退用的明文列，不带密文列；get / list 仍各是一次查询。
+ * 普通读取（get / list / save 的 returning）只取这几列（#1463）：掩码列，
+ * 不带密文列（明文列已在 0063 删除）；get / list 仍各是一次查询。
  */
 const workerBankAccountMaskedColumns = {
   userId: schema.workerBankAccounts.userId,
   accountName: schema.workerBankAccounts.accountName,
   accountNumberMasked: schema.workerBankAccounts.accountNumberMasked,
-  accountNumber: schema.workerBankAccounts.accountNumber,
   updatedAt: schema.workerBankAccounts.updatedAt,
 };
 
 /**
  * worker_bank_accounts 行到 WorkerBankAccount（#1305）：Date 复制返回。
- * 只带掩码（#1463）：掩码列为空（回填前的旧行）回退到明文列算掩码；
- * 密文列不进普通读取，完整账号只经 ForPayout 的行映射解出。
+ * 只带掩码（#1463）；密文列不进普通读取，完整账号只经 ForPayout 的行
+ * 映射解出。
  */
 function workerBankAccountFromRow(
   row: WorkerBankAccountMaskedRow,
@@ -674,28 +673,26 @@ function workerBankAccountFromRow(
   return {
     userId: row.userId,
     accountName: row.accountName,
-    accountNumberMasked: row.accountNumberMasked ?? maskNzBankAccount(row.accountNumber),
+    accountNumberMasked: row.accountNumberMasked,
     updatedAt: new Date(row.updatedAt),
   };
 }
 
 /**
- * worker_bank_accounts 行到 WorkerBankAccountForPayout（#1461）：密文列非空
- * 时解出完整账号（以 userId 作 AAD）；回填前的旧行密文列为空，回退到明文
- * 列。解密失败的错误原样抛出——加密模块的固定文案不带账号，包装时也别
- * 把 userId 或账号拼进去。
+ * worker_bank_accounts 行到 WorkerBankAccountForPayout（#1461）：解出完整
+ * 账号（以 userId 作 AAD）。解密失败的错误原样抛出——加密模块的固定文案
+ * 不带账号，包装时也别把 userId 或账号拼进去。
  */
 function workerBankAccountForPayoutFromRow(
   row: WorkerBankAccountRow,
 ): WorkerBankAccountForPayout {
-  const ciphertext = row.accountNumberCiphertext;
   return {
     userId: row.userId,
     accountName: row.accountName,
-    accountNumber:
-      ciphertext === null
-        ? row.accountNumber
-        : decryptBankAccountNumber(row.userId, ciphertext),
+    accountNumber: decryptBankAccountNumber(
+      row.userId,
+      row.accountNumberCiphertext,
+    ),
     updatedAt: new Date(row.updatedAt),
   };
 }
@@ -2735,13 +2732,12 @@ export class PostgresRepository implements Repository {
     const accountNumberMasked = maskNzBankAccount(account.accountNumber);
     try {
       // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveWorkerProfile）。
-      // 明文列照写（删列在 #1379），密文列和掩码列两处一起写，不留半截。
+      // 只写密文列和掩码列（明文列已在 0063 删除），两处一起写，不留半截。
       const rows = await this.db
         .insert(schema.workerBankAccounts)
         .values({
           userId: account.userId,
           accountName: account.accountName,
-          accountNumber: account.accountNumber,
           accountNumberCiphertext,
           accountNumberMasked,
           updatedAt,
@@ -2750,7 +2746,6 @@ export class PostgresRepository implements Repository {
           target: schema.workerBankAccounts.userId,
           set: {
             accountName: account.accountName,
-            accountNumber: account.accountNumber,
             accountNumberCiphertext,
             accountNumberMasked,
             updatedAt,
