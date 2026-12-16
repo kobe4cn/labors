@@ -1157,6 +1157,74 @@ describePg("savePayoutWithLines 写入密文列与掩码列；payouts.lines json
     }
   });
 
+  it("掩码读法读掩码列；掩码列为 NULL 的老行回退到现算掩码，完整账号不下发（#1722 验收补充）", async () => {
+    // 迁移 0066 没回填，存量行掩码列可空：回退必须是 maskNzBankAccount
+    // 现算，不能把明文列当掩码返回。掩码列有值时必须读列（#1723 删明文列
+    // 后只剩这一列），所以 A 行写一个与现算结果不同的哨兵值。
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
+    const workerA = await repo.createUser({
+      phone: "+64219991011",
+      role: "worker",
+    });
+    const workerB = await repo.createUser({
+      phone: "+64219991012",
+      role: "worker",
+    });
+    const accountB = "03-0502-0123456-031";
+    const { payout } = await repo.savePayoutWithLines(
+      { at: new Date("2026-12-16T08:00:00.000Z"), operatorId: "operator-1" },
+      [
+        {
+          workerId: workerA.id,
+          amount: 12_345,
+          recovered: 0,
+          accountName: "A Ngata",
+          accountNumber: "12-3456-7654367-000",
+          payableEntryIds: ["entry-1"],
+        },
+        {
+          workerId: workerB.id,
+          amount: 5_000,
+          recovered: 0,
+          accountName: "B Rotorua",
+          accountNumber: accountB,
+          payableEntryIds: ["entry-2"],
+        },
+      ],
+      [],
+    );
+    const sentinel = "99-••••-•••••99-99";
+    await pool.query(
+      "UPDATE payout_lines SET account_number_masked = $2 WHERE payout_id = $1 AND worker_id = $3",
+      [payout.id, sentinel, workerA.id],
+    );
+    await pool.query(
+      "UPDATE payout_lines SET account_number_masked = NULL WHERE payout_id = $1 AND worker_id = $2",
+      [payout.id, workerB.id],
+    );
+
+    const lines = await repo.listPayoutLines();
+    const byWorker = new Map(lines.map((line) => [line.workerId, line]));
+    expect(byWorker.get(workerA.id)?.accountNumberMasked).toBe(sentinel);
+    expect(byWorker.get(workerB.id)?.accountNumberMasked).toBe(
+      maskNzBankAccount(accountB),
+    );
+    const workerLines = await repo.listPayoutLinesForWorker(workerB.id);
+    expect(workerLines).toHaveLength(1);
+    expect(workerLines[0]!.accountNumberMasked).toBe(
+      maskNzBankAccount(accountB),
+    );
+    const workerALines = await repo.listPayoutLinesForWorker(workerA.id);
+    expect(workerALines[0]!.accountNumberMasked).toBe(sentinel);
+    for (const serialized of [
+      JSON.stringify(lines),
+      JSON.stringify(workerLines),
+    ]) {
+      expect(serialized).not.toContain(accountB);
+      expect(serialized).not.toContain("0123456");
+    }
+  });
+
   it("payouts.lines jsonb 是空数组：直接查列，里面没有 accountNumber 等账号键（#1719）", async () => {
     const worker = await repo.createUser({
       phone: "+64219991003",

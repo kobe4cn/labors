@@ -242,6 +242,38 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
     expect(data.workerNames).toEqual({ "worker-1": "Worker 1" });
   });
 
+  it("批次行的完整账号不下发：序列化后的 loader 返回值不含建批账号串（#1722）", async () => {
+    const { operatorReconciliation } = await loadRoute();
+    const cookie = await loginFinance();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await state.repo!.savePayoutWithLines(
+      NEW_PAYOUT,
+      [pendingLine("worker-1", 10_000)],
+      [],
+    );
+    // 先确认库里确实有这一批的批次行、且建批账号确实是断言里的那个串：
+    // 否定断言才不是空过（listPayoutLines 只回掩码，#1722）。
+    const stored = await state.repo!.listPayoutLines();
+    expect(stored.length).toBeGreaterThan(0);
+    expect(stored[0]).toMatchObject({
+      accountNumberMasked: "12-••••-•••••23-00",
+    });
+    const batch = await state.repo!.getPayoutBatch(stored[0]!.payoutId);
+    expect(batch?.lines[0]?.accountNumber).toBe("12-3456-7890123-000");
+
+    const data = await operatorReconciliation.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+
+    const serialized = JSON.stringify(data);
+    expect(serialized).not.toContain("12-3456-7890123-000");
+    expect(serialized).not.toContain("accountNumber");
+  });
+
   it("显示名按界面语言取：zh-CN 的 cookie 下发中文名，非预置账号回落到 id 本身（#1689）", async () => {
     const { operatorReconciliation } = await loadRoute();
     const cookie = await loginFinance();
