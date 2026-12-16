@@ -64,8 +64,11 @@ function copyVariation(variation: Variation): Variation {
 }
 
 function copyAssignment(assignment: Assignment): Assignment {
+  // 验收提醒轮数（#1533）：省略等于 0，0 读回不放键（与 PG 形状一致）；
+  // ...assignment 会把显式写的 0 原样带进来，先摘出来再按值放回。
+  const { acceptanceReminderAttempts, ...rest } = assignment;
   return {
-    ...assignment,
+    ...rest,
     grabbedAt: new Date(assignment.grabbedAt),
     checkedInAt:
       assignment.checkedInAt === undefined
@@ -132,6 +135,11 @@ function copyAssignment(assignment: Assignment): Assignment {
     ...(assignment.abandonedAt === undefined
       ? {}
       : { abandonedAt: new Date(assignment.abandonedAt) }),
+    // 值 >0 才放键；0 与省略等价，都不放
+    ...(acceptanceReminderAttempts === undefined ||
+      acceptanceReminderAttempts === 0
+      ? {}
+      : { acceptanceReminderAttempts }),
   };
 }
 

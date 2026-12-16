@@ -1,0 +1,1 @@
+ALTER TABLE "assignments" ADD COLUMN "acceptance_reminder_attempts" integer DEFAULT 0 NOT NULL;
