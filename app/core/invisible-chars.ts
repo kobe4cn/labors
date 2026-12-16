@@ -61,8 +61,8 @@ export const INVISIBLE_FORMATTING =
  * U+E0100–U+E01EF（表意文字变体选择符）的前半，把它们也拒掉，超出
  * #1676 的范围。也不写成 \u{E0001}：现有正则不带 u 标志（见
  * app/core/text-fields.ts 的 ZWJ 位置判定），不带 u 时 \u{E0001}
- * 会被当成字面片段，命中字母 u，误伤正常文字。使用处用 | 拼在字符
- * 类外面。emoji 要用的变体选择符 U+FE0E / U+FE0F 不在范围内。
+ * 放进字符类会命中字母 u 等字符、误伤正常文字，放在类外则只匹配
+ * 字面串、拦不住 tag 字符。使用处用 | 拼在字符类外面。emoji 要用的变体选择符 U+FE0E / U+FE0F 不在范围内。
  */
 export const INVISIBLE_TAG_CHARS =
   "\\udb40[\\udc01\\udc20-\\udc7f]";

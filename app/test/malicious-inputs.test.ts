@@ -482,6 +482,17 @@ describe("parseStrictText × 恶意输入用例集", () => {
       text: "Juicy \u{1F95D} fruit",
     });
   });
+
+  // tag 片段只拦 U+E0001 与 U+E0020–U+E007F：同一前导代理下的区间外
+  // 邻居（U+E0000、U+E0080）和表意文字变体选择符（U+E0100）照常放行，
+  // 防有人把整个 \udb40 塞进字符类或把区间写宽。
+  it.each([
+    ["U+E0000", "a\u{E0000}b"],
+    ["U+E0080", "a\u{E0080}b"],
+    ["表意文字变体选择符 U+E0100", "葛\u{E0100}"],
+  ])("%s 不在 tag 区间里：放行且原样保留", (_label, value) => {
+    expect(parseStrictText(value, 80)).toEqual({ text: value });
+  });
 });
 
 describe("parseFreeText × 恶意输入用例集", () => {

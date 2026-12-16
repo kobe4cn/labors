@@ -154,6 +154,8 @@ export const invisibleFormatting: readonly MaliciousCase<string>[] = [
 export const invisibleTagChars: readonly MaliciousCase<string>[] = [
   { label: "语言标记 U+E0001（单独）", value: "\u{E0001}" },
   { label: "标记字符 U+E0041 夹在中间 a\\u{E0041}b", value: "a\u{E0041}b" },
+  { label: "标记区间下端 U+E0020 结尾", value: "abc\u{E0020}" },
+  { label: "标记区间上端 U+E007F 结尾", value: "abc\u{E007F}" },
 ];
 
 /** 空串、只有空白的串、超长串（10k 字符）。 */
