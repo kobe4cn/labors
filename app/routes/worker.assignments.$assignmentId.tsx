@@ -53,6 +53,12 @@ import { isRatingRejectedError, isRatable } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { capturedAtByRef } from "../core/photo-captured-at";
 import { abandonmentSeverity } from "../core/reliability";
+// 过早签到（#1619）：checkInOpensAt 判放行、isCheckInTooEarlyError 收口
+// Core 的拒绝，常量与错误类都只在 check-in-rejected 一处。
+import {
+  checkInOpensAt,
+  isCheckInTooEarlyError,
+} from "../core/check-in-rejected";
 import { mapSearchUrl } from "../core/map-link";
 import type { Assignment, GeoFix, LocalizedText } from "../core/ports";
 import {
@@ -76,7 +82,11 @@ import {
 import { isPlausibleId } from "../core/ids";
 import { resolveVariationNoteEn } from "../core/variation-english";
 import { t, type Lang } from "../i18n";
-import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
+import {
+  formatCheckInOpensAt,
+  formatDateTime,
+  formatTimeWindow,
+} from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { getServerContentTranslator } from "../translate/translator.server";
@@ -454,6 +464,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     });
   }
   const byRef = capturedAtByRef(assignment);
+  // 签到开放判定（#1619，GLOSSARY「Check-in」）：当前时刻不早于 Time
+  // Window 开始前 1 小时。常量与计算复用 Core 的 checkInOpensAt，不另写
+  // 一个 1 小时。页面用 new Date()、Core 用注入时钟，两边有毫秒级不一致：
+  // 页面刚放行时 Core 仍可能拒，action 把 CheckInTooEarlyError 收口成
+  // 400 带同样的提示（catch 里），这条不是纯展示。
+  const now = new Date();
+  const checkInOpens = checkInOpensAt(job.timeWindow);
+  const canCheckIn = now.getTime() >= checkInOpens.getTime();
   return {
     lang,
     title: job.title,
@@ -461,6 +479,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     status: assignment.status,
     timeline: assignmentTimeline(assignment, lang, isDelivery),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
+    // 签到未开放时的提示时间（#1619）：服务端按 Pacific/Auckland 格式化，
+    // 同一天只写时间、跨天带日期（写法同 timeWindowText）。
+    canCheckIn,
+    checkInOpensAtText: formatCheckInOpensAt(checkInOpens, now, lang),
     // Check-in 照片两列合并（#407）：Assignment 上没有按照片区分的
     // 定位，全部共用同一个 checkInLocation；都没有时为 []。拍摄时间
     // （#412 / #1279）按 ref 查表，避免合并列表里旧单值列排在最前导致
@@ -664,6 +686,30 @@ function evidenceRejected(error: unknown) {
 }
 
 /**
+ * Core 拒绝过早签到（#1619，CheckInTooEarlyError 由 #1618 引入）：400 带
+ * 可签到时间文本，与按钮置灰时的提示同一段文案。opensAt 是由 Time Window
+ * 推出的时间不是提交值，响应里不回显定位、拍摄时间等提交值（#49 / #40）。
+ * 必须在 conflictOrRethrow 之前判断——被拒时单子仍是 grabbed，allowsIntent
+ * 放行后会原样重抛成 500。页面用 new Date()、Core 用注入时钟，页面刚放行
+ * 时 Core 仍可能拒（毫秒级不一致），所以这条 400 不能省。
+ */
+function checkInTooEarlyRejected(error: unknown, lang: Lang) {
+  if (!isCheckInTooEarlyError(error)) {
+    return undefined;
+  }
+  return data(
+    {
+      checkInOpensAtText: formatCheckInOpensAt(
+        error.opensAt,
+        new Date(),
+        lang,
+      ),
+    },
+    { status: 400 },
+  );
+}
+
+/**
  * Variation 表单的字段错误（#644）：金额码在表单层的三个价格码之外
  * 多一个 Core 的 cumulativeCapExceeded（#642），说明码多一个拿不到
  * 英文译文的 englishUnavailable（#932）。不改 variation-form
@@ -747,9 +793,11 @@ export async function action({ request, params }: Route.ActionArgs) {
       await commands.checkIn(params.assignmentId, parsed.input);
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
-      // 照片证据被拒先收口成 400，其余照旧按状态判 409 或重抛。
+      // 照片证据被拒先收口成 400，过早签到（#1619）也是 400；其余照旧
+      // 按状态判 409 或重抛。
       return (
         evidenceRejected(error) ??
+        checkInTooEarlyRejected(error, lang) ??
         conflictOrRethrow(commands, params.assignmentId, "checkIn", error)
       );
     }
@@ -1114,11 +1162,18 @@ function GeoLocatingForm({
   submitLabel,
   locatingLabel,
   children,
+  submitDisabled = false,
+  hint,
 }: {
   intent: "checkIn" | "evidence";
   submitLabel: string;
   locatingLabel: string;
   children: React.ReactNode;
+  /** 提交按钮的常驻禁用条件（#1619 签到未开放）；采集定位的临时禁用
+   *  与它叠加。evidence 表单不用。 */
+  submitDisabled?: boolean;
+  /** 禁用原因提示（#1619 可签到时间），渲染在按钮上方；不传不渲染。 */
+  hint?: string;
 }) {
   const [locating, setLocating] = useState(false);
   const resubmitRef = useRef(false);
@@ -1192,7 +1247,11 @@ function GeoLocatingForm({
       <input type="hidden" name="location.accuracyM" />
       <input type="hidden" name="location.capturedAt" />
       {children}
-      <Button type="submit" disabled={locating}>
+      {/* 禁用原因提示（#1619）：说明为什么按钮置灰，写法同上面的定位提示。 */}
+      {hint !== undefined && (
+        <p className="text-[13px] text-muted-foreground">{hint}</p>
+      )}
+      <Button type="submit" disabled={locating || submitDisabled}>
         {locating ? locatingLabel : submitLabel}
       </Button>
     </Form>
@@ -1313,7 +1372,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1352,6 +1411,25 @@ export default function WorkerAssignmentPage() {
     actionData !== undefined && "fieldErrors" in actionData
       ? actionData.fieldErrors
       : undefined;
+  // 过早签到被拒（#1619）：action 400 带回的可签到时间文本。页面与 Core
+  // 的时钟有毫秒级不一致（页面 new Date()、Core 注入时钟），页面刚放行时
+  // Core 仍可能拒——400 也显示同样的提示，文本取 actionData 的（这一刻
+  // Core 认为 opensAt 还没到，比 loader 的更准）。
+  const checkInTooEarlyOpensAtText =
+    actionData !== undefined && "checkInOpensAtText" in actionData
+      ? actionData.checkInOpensAtText
+      : null;
+  // 签到未开放的提示（#1619）：普通单与送货单（取货）各一段文案，{time}
+  // 由这里替换（t 不支持插值，写法同 worker.jobs.$jobId 的 opensInMinutes）。
+  const checkInOpensAtHint = t(
+    lang,
+    isDelivery
+      ? "worker.assignment.pickUp.opensAt"
+      : "worker.assignment.checkIn.opensAt",
+  )
+    .split("{time}")
+    .join(checkInTooEarlyOpensAtText ?? checkInOpensAtText);
+  const showCheckInHint = !canCheckIn || checkInTooEarlyOpensAtText !== null;
 
   // 字段错误文案：错误码是固定集合，字典 key 直接拼（同发布页的写法）。
   const photoError =
@@ -1840,6 +1918,10 @@ export default function WorkerAssignmentPage() {
                   : "worker.assignment.checkIn.submit",
               )}
               locatingLabel={locatingLabel}
+              // 未到可签到时间（#1619）：按钮置灰并提示可签到时间；400
+              // 打回时提示也显示（showCheckInHint，按钮此刻可用）。
+              submitDisabled={!canCheckIn}
+              hint={showCheckInHint ? checkInOpensAtHint : undefined}
             >
               <Field
                 label={t(

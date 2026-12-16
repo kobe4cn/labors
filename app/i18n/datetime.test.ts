@@ -5,7 +5,12 @@
 // dayKey（无时刻）的展示，按 UTC 构造、UTC 格式化，不换算本地时区。
 import { describe, expect, it } from "vitest";
 
-import { formatDateTime, formatDayKey, formatTimeWindow } from "./datetime";
+import {
+  formatCheckInOpensAt,
+  formatDateTime,
+  formatDayKey,
+  formatTimeWindow,
+} from "./datetime";
 
 describe("formatTimeWindow（en）", () => {
   it("夏令时 NZDT（UTC+13）：1 月的窗口按 +13 换算", () => {
@@ -105,6 +110,60 @@ describe("formatDateTime（zh-CN）", () => {
 
     expect(midnight).toBe("2027年1月9日 00:00");
     expect(evening).toBe("2027年1月8日 21:30");
+  });
+});
+
+// formatCheckInOpensAt（#1619 decided B）：可签到时刻与当前时刻按
+// Pacific/Auckland 同一天时只写时间（跨 UTC 日界也算同一天），跨天带日期。
+describe("formatCheckInOpensAt", () => {
+  it("en：同一天只写时间", () => {
+    // opensAt 2027-01-10T19:00Z → 奥克兰 11 Jan 08:00；now 同一天 09:00。
+    const text = formatCheckInOpensAt(
+      new Date("2027-01-10T19:00:00Z"),
+      new Date("2027-01-10T20:00:00Z"),
+      "en",
+    );
+
+    expect(text).toBe("8:00 am");
+  });
+
+  it("en：跨天带日期（formatDateTime）", () => {
+    // opensAt 奥克兰 11 Jan 08:00；now 奥克兰 10 Jan 09:00。
+    const text = formatCheckInOpensAt(
+      new Date("2027-01-10T19:00:00Z"),
+      new Date("2027-01-09T20:00:00Z"),
+      "en",
+    );
+
+    expect(text).toBe("11 Jan 2027, 8:00 am");
+  });
+
+  it("en：跨 UTC 日界但奥克兰同一天，只写时间", () => {
+    // opensAt 2027-01-10T12:00Z → 奥克兰 11 Jan 01:00（UTC 已是 1 月 10 日
+    // 之后的另一天）；now 2027-01-10T20:00Z → 奥克兰同一天 09:00。
+    const text = formatCheckInOpensAt(
+      new Date("2027-01-10T12:00:00Z"),
+      new Date("2027-01-10T20:00:00Z"),
+      "en",
+    );
+
+    expect(text).toBe("1:00 am");
+  });
+
+  it("zh-CN：同一天只写时间（24 小时制补零），跨天用年月日", () => {
+    const sameDay = formatCheckInOpensAt(
+      new Date("2027-01-10T19:00:00Z"),
+      new Date("2027-01-10T20:00:00Z"),
+      "zh-CN",
+    );
+    const crossDay = formatCheckInOpensAt(
+      new Date("2027-01-10T19:00:00Z"),
+      new Date("2027-01-09T20:00:00Z"),
+      "zh-CN",
+    );
+
+    expect(sameDay).toBe("08:00");
+    expect(crossDay).toBe("2027年1月11日 08:00");
   });
 });
 

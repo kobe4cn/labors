@@ -103,7 +103,7 @@ _Avoid_: Early access、VIP 时段
 _Avoid_: 派单、Order
 
 **Check-in**:
-Worker 到达 Job 地址后在平台上的到场确认，附带定位（可选）和至少 1 张 Before Photo；送货类在取货点 Check-in，Before Photo 即取货照片。
+Worker 到达 Job 地址后在平台上的到场确认，附带定位（可选）和至少 1 张 Before Photo；最早在 Time Window 开始前 1 小时。送货类在取货点 Check-in，Before Photo 即取货照片，最早可取货时间同上。
 _Avoid_: 签到、打卡、Arrival
 
 **Completion Evidence**:
