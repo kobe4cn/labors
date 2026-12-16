@@ -1,6 +1,7 @@
 // 内存 Repository 的用户部分（#466 从 fakes.ts 拆出）。
 
 import type { Lang } from "../../../i18n";
+import { isPlausibleUserId } from "../../ids";
 import {
   assertOperatorPermissionAllowed,
   PhoneAlreadyRegisteredError,
@@ -67,10 +68,14 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
   }
 
   async getUsersByIds(ids: readonly string[]): Promise<Map<string, User>> {
-    // 契约（#1396）：查不到的 id（含形状非法的）不在结果里、不抛错；
-    // 重复的 id 自然去重（Map.set 同键覆盖）。返回副本，不外借内部对象。
+    // 契约（#1396）：查不到的 id 与形状非法的 id（与 PG 同样先过
+    // isPlausibleUserId）不在结果里、不抛错；重复的 id 自然去重（Map.set
+    // 同键覆盖）。返回副本，不外借内部对象。结果的顺序不保证。
     const users = new Map<string, User>();
     for (const id of ids) {
+      if (!isPlausibleUserId(id)) {
+        continue;
+      }
       const user = this.users.get(id);
       if (user !== undefined) {
         users.set(id, copyUser(user));

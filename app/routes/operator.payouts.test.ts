@@ -650,6 +650,15 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
         { workerId: "worker-1", workerName: "Bob", amount: 10_000, status: "pending" },
       ],
     });
+
+    // 执行人设了姓名：执行人一栏显示姓名，不显示种子预置名「Operator 1」
+    // （#1396 验收补：单测之前只覆盖预置名）。手机号不进 loaderData。
+    await state.repo!.updateUserDisplayName("operator-1", "Mere");
+    const renamed = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    expect(renamed.rows.map((row) => row.operatorName)).toEqual(["Mere"]);
+    expect(JSON.stringify(renamed)).not.toContain("+6421");
   });
 
   it("历史行的行状态来自批次行：旧批次（只有 jsonb lines）的行没有 status 键", async () => {
