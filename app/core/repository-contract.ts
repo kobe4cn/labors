@@ -25,6 +25,7 @@ import {
 import {
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
+  JobSubmissionDuplicateError,
   OperatorPermissionNotAllowedError,
   OrganizationMemberExistsError,
   PaymentIntentConflictError,
@@ -878,6 +879,129 @@ export function repositoryContract(
         price: 10_002,
         status: "pending",
       });
+    });
+
+    // 提交令牌（#1432，#1128 追加要求，方案 A）：发布防重复提交的存储。
+    // 同一令牌第二次落库必须整体失败——Job 与付款记录都不留（离线扣款
+    // 当场扣钱，重复落库就是重复扣款）。
+    it("saveJobAwaitingPayment 同一 submissionToken 存两次：第二次抛 JobSubmissionDuplicateError，第二张 Job 与付款记录都不落库", async () => {
+      const saved = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        submissionToken: "tok-1432-a",
+      });
+      await expect(
+        repo.saveJobAwaitingPayment(newJob(2), {
+          price: 10_002,
+          fee: 531,
+          submissionToken: "tok-1432-a",
+        }),
+      ).rejects.toBeInstanceOf(JobSubmissionDuplicateError);
+      // 第二次尝试没有残行：仍然只有第一次那张 Job、那条付款记录
+      const jobs = await repo.listJobs();
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]?.id).toBe(saved.id);
+      const payments = await repo.getJobPayments(jobs.map((j) => j.id));
+      expect(payments.size).toBe(1);
+      // 第一次的记录不受影响
+      expect(await repo.getJobPayment(saved.id)).toMatchObject({
+        jobId: saved.id,
+        price: 10_001,
+        status: "pending",
+      });
+    });
+
+    it("saveJobAwaitingPayment 同一 submissionToken 并发存 5 次：恰好一次成功、其余都抛 JobSubmissionDuplicateError，只留 1 张 Job、1 条付款记录（#1432 验收补测）", async () => {
+      // 并发兜底靠部分唯一索引：「先查再插」在两个事务同时查不到时会建出
+      // 两张单（重复扣款）。先并发读几次把 PG 连接池预热（否则后几个
+      // 请求要现建连接，第一个事务提交前它们还没连上，实际没有交错），
+      // 再 5 个并发保存。
+      await Promise.all([1, 2, 3, 4, 5, 6].map(() => repo.listJobs()));
+      const results = await Promise.allSettled(
+        [1, 2, 3, 4, 5].map((n) =>
+          repo.saveJobAwaitingPayment(newJob(n), {
+            price: 10_000 + n,
+            fee: 530,
+            submissionToken: "tok-1432-race",
+          }),
+        ),
+      );
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult => r.status === "rejected",
+      );
+      expect(rejected).toHaveLength(4);
+      for (const r of rejected) {
+        expect(r.reason).toBeInstanceOf(JobSubmissionDuplicateError);
+      }
+      const jobs = await repo.listJobs();
+      expect(jobs).toHaveLength(1);
+      expect((await repo.getJobPayments(jobs.map((j) => j.id))).size).toBe(1);
+    });
+
+    it("saveJobAwaitingPayment 不同 submissionToken 各存一次、不带令牌各存一次：都成功，各有 2 张 Job、2 条付款记录", async () => {
+      await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        submissionToken: "tok-1432-b1",
+      });
+      await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_002,
+        fee: 531,
+        submissionToken: "tok-1432-b2",
+      });
+      const withTokens = await repo.listJobs();
+      expect(withTokens).toHaveLength(2);
+      expect((await repo.getJobPayments(withTokens.map((j) => j.id))).size).toBe(
+        2,
+      );
+      await repo.saveJobAwaitingPayment(newJob(3), { price: 10_003, fee: 532 });
+      await repo.saveJobAwaitingPayment(newJob(4), { price: 10_004, fee: 533 });
+      const all = await repo.listJobs();
+      expect(all).toHaveLength(4);
+      expect((await repo.getJobPayments(all.map((j) => j.id))).size).toBe(4);
+    });
+
+    it("findJobBySubmissionToken 按令牌查回落库的 Job；令牌不存在返回 undefined", async () => {
+      const saved = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        submissionToken: "tok-1432-c1",
+      });
+      await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_002,
+        fee: 531,
+        submissionToken: "tok-1432-c2",
+      });
+      expect(await repo.findJobBySubmissionToken("tok-1432-c1")).toEqual(saved);
+      expect(
+        await repo.findJobBySubmissionToken("tok-1432-missing"),
+      ).toBeUndefined();
+    });
+
+    // #1433 接线后表单带来的令牌直接进仓库：口径同 getJob（#325）——
+    // 含 NUL 等控制字符的串在 PG 那侧是 invalid byte sequence 的 500，
+    // 契约要求按「不存在」返回 undefined、不抛错。
+    it.each(controlChars)(
+      "非法形状的提交令牌（$label）：findJobBySubmissionToken 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.findJobBySubmissionToken(value),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it("updateJob 整体覆盖不清掉已存的 submissionToken（令牌只在 saveJobAwaitingPayment 的 insert 里写）", async () => {
+      const saved = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        submissionToken: "tok-1432-d1",
+      });
+      const current = await repo.getJob(saved.id);
+      await repo.updateJob({ ...current!, status: "open" });
+      expect(await repo.findJobBySubmissionToken("tok-1432-d1")).toEqual(
+        await repo.getJob(saved.id),
+      );
     });
 
     it("listCategories 同 sortOrder 时按 id 升序（第二排序键）", async () => {

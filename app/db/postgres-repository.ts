@@ -68,6 +68,7 @@ import {
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
   isOperatorPermission,
+  JobSubmissionDuplicateError,
   OrganizationMemberExistsError,
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
@@ -920,6 +921,18 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : jobFromRow(rows[0]);
   }
 
+  async findJobBySubmissionToken(token: string): Promise<Job | undefined> {
+    // #1433 接线后表单带来的令牌直接进仓库：非法形状（含 NUL 的串会让
+    // PG 抛 invalid byte sequence 的 500，#325 的同一口径）按「不存在」
+    // 处理，不碰数据库。唯一索引保证至多一行，令牌不存在也返回 undefined。
+    if (!isPlausibleId(token)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(eq(schema.jobs.submissionToken, token));
+    return rows.length === 0 ? undefined : jobFromRow(rows[0]);
+  }
+
   async getJobTitles(ids: readonly string[]): Promise<Map<string, string>> {
     // 非法 id 的整理见 plausibleIds；单条 SELECT，一次调用最多一条 SQL。
     const plausible = plausibleIds(ids);
@@ -1207,7 +1220,12 @@ export class PostgresRepository implements Repository {
 
   async saveJobAwaitingPayment(
     job: NewJob,
-    payment: { price: Cents; fee: Cents; customer?: SavedPaymentMethod },
+    payment: {
+      price: Cents;
+      fee: Cents;
+      customer?: SavedPaymentMethod;
+      submissionToken?: string;
+    },
   ): Promise<Job> {
     // Job（status 固定 pendingPayment，不看传入的 NewJob.status）与
     // 付款记录同一事务：任一步失败两者都不落库。categoryId 不存在时
@@ -1221,6 +1239,9 @@ export class PostgresRepository implements Repository {
             id: crypto.randomUUID(),
             ...jobColumns(job),
             status: "pendingPayment",
+            // 提交令牌（#1432）只在这一个 insert 里写：jobColumns 不含
+            // 它，updateJob 的整体覆盖不碰、保留已存的值。
+            submissionToken: payment.submissionToken ?? null,
           })
           .returning();
         await tx.insert(schema.jobPayments).values({
@@ -1240,6 +1261,15 @@ export class PostgresRepository implements Repository {
         return jobFromRow(rows[0]);
       });
     } catch (error) {
+      // 同一提交令牌第二次落库撞部分唯一索引（#1432）：事务已整体
+      // 回滚、Job 与付款记录都不留，转成领域错误。不带令牌的保存不
+      // 可能撞这个索引（NULL 不参与唯一），保持行为不变。
+      if (
+        payment.submissionToken != null &&
+        isUniqueViolationOn(error, "jobs_submission_token_unique")
+      ) {
+        throw new JobSubmissionDuplicateError(payment.submissionToken);
+      }
       if (
         job.category !== undefined &&
         isForeignKeyViolationOn(error, "jobs_category_id_categories_id_fk")

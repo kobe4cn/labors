@@ -192,7 +192,21 @@ export const jobs = pgTable("jobs", {
    * 单被转回 open 后不清，读的一方先看 status。
    */
   hiddenAt: timestamp("hidden_at", { withTimezone: true, mode: "date" }),
-});
+  /**
+   * 发布防重复提交的提交令牌（#1432，#1128 追加要求，方案 A 已由人
+   * 确认）：saveJobAwaitingPayment 带令牌落库时写入。同一令牌第二次
+   * 落库撞 jobs_submission_token_unique，整个事务回滚。只在这一个
+   * insert 里写；jobColumns 不含这一列——updateJob 整体覆盖不碰它
+   * （同 hidden_at 的理由，否则会把已存的令牌清成 NULL）。
+   */
+  submissionToken: text("submission_token"),
+}, (table) => [
+  // 部分唯一索引：NULL 不参与唯一（历史行与不带令牌的发布全为 NULL）。
+  // 写法同 assignments_job_id_active_unique。
+  uniqueIndex("jobs_submission_token_unique")
+    .on(table.submissionToken)
+    .where(sql`submission_token IS NOT NULL`),
+]);
 
 /**
  * Job 的付款记录（#517，#23 的决定 Q1=A：先落库、后扣款）：每个 Job 一行，

@@ -166,6 +166,22 @@ export class PaymentIntentConflictError extends Error {
   }
 }
 
+/**
+ * saveJobAwaitingPayment 带同一个 submissionToken 存第二次时抛（#1432，
+ * #1128 追加要求，方案 A 已由人确认）：离线扣款当场扣钱，同一令牌的
+ * 重复提交是重复发布、重复扣款。存储侧保证第二张 Job 与它的付款记录
+ * 都不落库（PG 侧对应部分唯一索引 jobs_submission_token_unique，撞上
+ * 即整个事务回滚）。调用方用 instanceof 判断，再用 findJobBySubmissionToken
+ * 查回先落库的那张 Job 按归属处理（#1433）。令牌须满足 isPlausibleId，
+ * 否则 findJobBySubmissionToken 查不到。
+ */
+export class JobSubmissionDuplicateError extends Error {
+  constructor(readonly token: string) {
+    super(`saveJobAwaitingPayment: submission token already used: ${token}`);
+    this.name = "JobSubmissionDuplicateError";
+  }
+}
+
 /** Job 的持久化（#466 从 Repository 拆出）。 */
 export interface JobRepository {
   /** job.category 有值且其 categoryId 不存在时抛 CategoryNotFoundError。 */
@@ -200,12 +216,26 @@ export interface JobRepository {
    * 落库待付款 Job（#517）：Job（status 固定为 pendingPayment，不看
    * 传入的 NewJob.status）与它的付款记录（status=pending）写在同一
    * 事务里，任一步失败两者都不落库。categoryId 不存在时抛
-   * CategoryNotFoundError，与 saveJob 一致。
+   * CategoryNotFoundError，与 saveJob 一致。payment.submissionToken
+   * 可选（#1432，发布防重复提交）：带令牌时写入该 Job，同一令牌再
+   * 存时整个事务回滚并抛 JobSubmissionDuplicateError；不带令牌时
+   * 行为不变、可以重复保存。
    */
   saveJobAwaitingPayment(
     job: NewJob,
-    payment: { price: Cents; fee: Cents; customer?: SavedPaymentMethod },
+    payment: {
+      price: Cents;
+      fee: Cents;
+      customer?: SavedPaymentMethod;
+      submissionToken?: string;
+    },
   ): Promise<Job>;
+  /**
+   * 按提交令牌查 Job（#1432）：命令层用它把重复提交转成「返回已有的
+   * 那张单」。令牌存在时返回带该令牌落库的那张 Job（至多一张，唯一
+   * 索引保证）；不存在时返回 undefined。
+   */
+  findJobBySubmissionToken(token: string): Promise<Job | undefined>;
   /**
    * 补写付款记录的 Payment Intent id：只在记录的 intent 还是空、或与
    * 传入值相同时写入（同值幂等）。已有不同的 intent、或这个 intent 已
