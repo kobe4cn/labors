@@ -681,7 +681,7 @@ function taskDefinitionNames(tf: string): string[] {
 }
 
 // 值由人在控制台填：secret 版本会连值进 state；access key 会把 key 写进
-// state。两类资源都不许建（sms.tf 的注释写明 key 怎么发）。
+// state。两类资源都不许建（infra/iam.tf 短信用户处的注释写明 key 怎么发）。
 const FORBIDDEN_3B_RESOURCES = [
   {
     label: "aws_secretsmanager_secret_version",
