@@ -3895,10 +3895,28 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     const formsJob = await publishE2eJob("requester-1", "E2E worker forms job");
     const formsAssignment = await grab("worker-1", formsJob.id);
+    // #1619：还没到可签到时间（publishE2eJob 的开始时间在一天后）时，签到
+    // 按钮置灰并提示可签到时间（跨天带日期）。
+    await page.goto(`/worker/assignments/${formsAssignment.id}`);
+    const checkInButton = page.getByRole("button", {
+      name: "Check in",
+      exact: true,
+    });
+    await expect(checkInButton).toHaveCount(1);
+    await expect(checkInButton).toBeDisabled();
+    await expect(
+      page.getByText(
+        /^Check-in opens at \d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+      ),
+    ).toBeVisible();
     // 页面点击签到不经 flow.checkIn（#1616）：grab 之后先把 Time Window
     // 挪近，#1618 上线「最早在 Time Window 开始前 1 小时签到」后才不会被拒。
+    // 挪近后刷新：按钮可用、提示消失（#1619）。
     await moveJobStartToSoon(formsJob.id);
     await page.goto(`/worker/assignments/${formsAssignment.id}`);
+    await expect(checkInButton).toHaveCount(1);
+    await expect(checkInButton).toBeEnabled();
+    await expect(page.getByText(/^Check-in opens at /)).toHaveCount(0);
 
     const items = page.locator("ol li");
     // 1. 到场签到：上传一张 jpg 开工前照片（表单卡片消失、Timeline 已签到
