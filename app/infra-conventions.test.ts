@@ -74,7 +74,7 @@ const RAW_PATTERNS = [
   // 银行账号加密密钥的「版本:base64(32 字节)」形状（base64 恰 43 字符 +
   // 结尾 =）。#1429：infra/ 与 docs/ 都不许出现真实密钥值；测试夹具
   // app/test/bank-account-keys.ts 和开发回退密钥在 app/ 下，不在扫描范围。
-  { label: "银行密钥", pattern: /\b\d+:[A-Za-z0-9+/]{43}=/g },
+  { label: "银行密钥", pattern: /\d+:[A-Za-z0-9+/]{43}=/g },
 ];
 
 // docs/ 只扫这些「值形状」的模式：裸前缀（sk_live_、whsec_）在文档里是
@@ -810,16 +810,13 @@ export function forbiddenResources(tf: string): string[] {
   return findings;
 }
 
-// Resource 段的通配：标量 "Resource = \"*\"" 或数组里任何一项是 "*"。
-// [^]] 含换行，多行数组也罩住；只看 Resource 起始到数组收尾这一段，所以
-// Principal / Condition 里的 "*"（resource policy 的 Deny 要用）不算。
-const WILDCARD_RESOURCE =
-  /Resource\s*=\s*"\*"|Resource\s*=\s*\[[^\]]*"\*"[^\]]*\]/;
-
 /**
- * 含 secretsmanager:GetSecretValue 的策略块：Resource 必须引用
- * aws_secretsmanager_secret.app.arn，Resource 段里不许出现通配 "*"。
- * 一个这样的策略块都没有也算违规（fail-closed）。
+ * 含 secretsmanager:GetSecretValue 的 Allow 策略块：Resource 必须引用
+ * aws_secretsmanager_secret.app.arn，整块不许出现通配 "*"（只看 Resource
+ * 段会漏掉 concat(["*"])、local 引用这类写法）。只有 Deny、没有 Allow 的
+ * 块是 secret 的 resource policy（Principal 要用 "*"），由
+ * secretResourcePolicyViolations 单独检查，这里跳过。一个 Allow 块都没有
+ * 也算违规（fail-closed）。
  */
 export function getSecretValuePolicyViolations(tf: string): string[] {
   const violations: string[] = [];
@@ -827,8 +824,9 @@ export function getSecretValuePolicyViolations(tf: string): string[] {
   for (const match of tf.matchAll(POLICY_BLOCK)) {
     const body = match[1];
     if (!body.includes("secretsmanager:GetSecretValue")) continue;
+    if (!/Effect\s*=\s*"Allow"/.test(body)) continue;
     found = true;
-    if (WILDCARD_RESOURCE.test(body)) {
+    if (/"\*"/.test(body)) {
       violations.push('GetSecretValue 策略的 Resource 含通配 "*"');
     }
     if (!body.includes("aws_secretsmanager_secret.app.arn")) {
@@ -866,6 +864,25 @@ export function secretResourcePolicyViolations(tf: string): string[] {
     if (!/Effect\s*=\s*"Deny"/.test(policy)) {
       violations.push(`${block.name}：statement 不是 Deny`);
     }
+    if (/Effect\s*=\s*"Allow"/.test(policy)) {
+      violations.push(`${block.name}：policy 里夹了 Allow`);
+    }
+    // ArnLike 会反过来只 Deny 名单里的身份（执行角色读不了、任务起不来）；
+    // aws:userid、aws:SourceArn 这类键对不上 role ARN，名单等于没写。
+    if (!/ArnNotLike\s*=\s*\{\s*"aws:PrincipalArn"\s*=/.test(policy)) {
+      violations.push(
+        `${block.name}：例外名单不是 ArnNotLike + aws:PrincipalArn`,
+      );
+    }
+    // 只 Deny 读值：多 Deny 了 Put / Policy 类动作会把 apply 和填值也锁死。
+    const actions = [...policy.matchAll(/Action\s*=\s*([^\n]*)/g)].map(
+      (match) => match[1].trim(),
+    );
+    if (
+      actions.some((action) => action !== '"secretsmanager:GetSecretValue"')
+    ) {
+      violations.push(`${block.name}：Deny 的动作不只是 GetSecretValue`);
+    }
     if (!policy.includes("aws_iam_role.execution.arn")) {
       violations.push(`${block.name}：例外名单没有执行角色`);
     }
@@ -881,7 +898,7 @@ export function secretResourcePolicyViolations(tf: string): string[] {
 
 /**
  * GetSecretValue 的 Allow 只许有 execution_app_secret 这一条内联策略
- * （任务定义的 secrets 由执行角色读，应用进程拿不到 AWS 凭据）；task
+ * （任务定义的 secrets 由执行角色读，应用进程不需要再读）；task
  * role、SMS / 照片用户等其他身份一律不授，执行角色上也不再拆第二条。
  * secret resource policy 是 Deny，不经过这里，由
  * secretResourcePolicyViolations 单独检查。
@@ -890,9 +907,15 @@ export function getSecretValueAllowOutsideExecutionViolations(
   tf: string,
 ): string[] {
   const violations: string[] = [];
+  // 托管策略 SecretsManagerReadWrite 含 GetSecretValue 且 Resource 是 "*"。
+  if (tf.includes("SecretsManagerReadWrite")) {
+    violations.push("挂了托管策略 SecretsManagerReadWrite");
+  }
   const granters = [
     ...resourceBlocks(tf, "aws_iam_role_policy"),
     ...resourceBlocks(tf, "aws_iam_user_policy"),
+    ...resourceBlocks(tf, "aws_iam_group_policy"),
+    ...resourceBlocks(tf, "aws_iam_policy"),
   ];
   for (const block of granters) {
     const policy = [...block.body.matchAll(POLICY_BLOCK)]
@@ -1472,6 +1495,191 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ].join("\n"),
       getSecretValueAllowOutsideExecutionViolations,
       "执行角色之外的身份",
+    ],
+    [
+      "resource policy 的条件写成 ArnLike（反过来只 Deny 名单里的身份）",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnLike = { "aws:PrincipalArn" = concat([aws_iam_role.execution.arn], var.secret_admin_principal_arns) }',
+        "        }",
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "不是 ArnNotLike + aws:PrincipalArn",
+    ],
+    [
+      "resource policy 的条件键是 aws:userid",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:userid" = concat([aws_iam_role.execution.arn], var.secret_admin_principal_arns) }',
+        "        }",
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "不是 ArnNotLike + aws:PrincipalArn",
+    ],
+    [
+      "resource policy 的 Deny 动作夹了 secretsmanager:*",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = ["secretsmanager:GetSecretValue", "secretsmanager:*"]',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:PrincipalArn" = concat([aws_iam_role.execution.arn], var.secret_admin_principal_arns) }',
+        "        }",
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "不只是 GetSecretValue",
+    ],
+    [
+      "resource policy 的 Deny 动作数组多了 PutSecretValue",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"]',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:PrincipalArn" = concat([aws_iam_role.execution.arn], var.secret_admin_principal_arns) }',
+        "        }",
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "不只是 GetSecretValue",
+    ],
+    [
+      'resource policy 另外夹了一条 Allow Principal "*"',
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:PrincipalArn" = concat([aws_iam_role.execution.arn], var.secret_admin_principal_arns) }',
+        "        }",
+        "      },",
+        "      {",
+        '        Effect    = "Allow"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "夹了 Allow",
+    ],
+    [
+      "GetSecretValue 的 Resource 用 concat 夹了通配",
+      [
+        'resource "aws_iam_role_policy" "execution_app_secret" {',
+        '  name = "read-app-secret"',
+        "  role = aws_iam_role.execution.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version   = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "secretsmanager:GetSecretValue"',
+        '        Resource = concat([aws_secretsmanager_secret.app.arn], ["*"])',
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      getSecretValuePolicyViolations,
+      "通配",
+    ],
+    [
+      "aws_iam_policy 独立策略授了 GetSecretValue",
+      [
+        'resource "aws_iam_policy" "read_secret" {',
+        '  name = "read-secret"',
+        "",
+        "  policy = jsonencode({",
+        '    Version   = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "secretsmanager:GetSecretValue"',
+        "        Resource = [aws_secretsmanager_secret.app.arn]",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      getSecretValueAllowOutsideExecutionViolations,
+      "执行角色之外的身份",
+    ],
+    [
+      "task role 挂了托管策略 SecretsManagerReadWrite",
+      [
+        'resource "aws_iam_role_policy_attachment" "task_secrets" {',
+        "  role       = aws_iam_role.task.name",
+        '  policy_arn = "arn:aws:iam::aws:policy/SecretsManagerReadWrite"',
+        "}",
+      ].join("\n"),
+      getSecretValueAllowOutsideExecutionViolations,
+      "SecretsManagerReadWrite",
     ],
     [
       "执行角色上的 GetSecretValue 拆成第二条 policy",

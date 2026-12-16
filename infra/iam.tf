@@ -41,8 +41,9 @@ resource "aws_iam_role_policy" "execution_app_secret" {
 }
 
 # 任务角色不授任何 secrets 权限：任务定义的 secrets 由执行角色在任务
-# 启动时读进环境变量，应用进程不带 AWS 凭据，也没有再读 secret 的需要
-# （#1429）。secret 的 resource policy 同样不把任务角色放进例外名单。
+# 启动时读进环境变量，应用进程没有再读 secret 的需要（#1429）。进程经
+# 容器凭据端点拿得到的只有任务角色的凭据，而任务角色没有 secrets 授权，
+# secret 的 resource policy 也不把它放进例外名单，两层一起挡住。
 resource "aws_iam_role" "task" {
   name = "${var.project}-${var.environment}-ecs-task"
 

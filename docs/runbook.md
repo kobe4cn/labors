@@ -852,19 +852,30 @@ npm run db:reencrypt-bank-accounts
   依赖它，执行前先确认指向的是哪个库、用的是哪组密钥。Web 进程和调度进程
   都不跑它。
 
+  **生产库目前还没有执行通路**：RDS 不对公网开放、安全组只放行 ECS 任务
+  （`infra/rds.tf`、`infra/security-groups.tf`），仓库里没有堡垒机或 SSM
+  端口转发；生产镜像又不含 `tsx` 和 `app/` 源码，oneoff 任务也跑不了这条
+  CLI。在 #1759 补上执行通路之前，下面的命令以及「密钥轮换」第 4、5 步
+  对生产库照做不了——不要为此临时放开 RDS 的公网访问或安全组。
+
   生产密钥**不要在命令行明文写**（会进 shell 历史）：用
   `secret_admin_principal_arns` 名单里的运维身份登录 AWS，从 Secrets
   Manager 取一次 secret 的 JSON，两把「钥匙」都用 `jq` 拆出来进环境变量，
   值不落参数、不落终端：
 
   ```sh
-  SECRET_JSON="$(aws secretsmanager get-secret-value \
-    --secret-id <app_secret_arn> \
-    --query SecretString --output text)"
-  DATABASE_URL="$(jq -r '.DATABASE_URL' <<<"$SECRET_JSON")" \
-  BANK_ACCOUNT_ENCRYPTION_KEYS="$(jq -r '.BANK_ACCOUNT_ENCRYPTION_KEYS' <<<"$SECRET_JSON")" \
-  NODE_ENV=production npm run db:reencrypt-bank-accounts
+  (
+    SECRET_JSON="$(aws secretsmanager get-secret-value \
+      --secret-id <app_secret_arn> \
+      --query SecretString --output text)"
+    DATABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.DATABASE_URL')" \
+    BANK_ACCOUNT_ENCRYPTION_KEYS="$(printf '%s' "$SECRET_JSON" | jq -r '.BANK_ACCOUNT_ENCRYPTION_KEYS')" \
+    NODE_ENV=production npm run db:reencrypt-bank-accounts
+  )
   ```
+
+  （包在子 shell 里，`SECRET_JSON` 跑完就随子 shell 消失，不留在当前
+  shell。bash / zsh 语法；fish 用户先进 `bash` 再执行。）
 
   （`<app_secret_arn>` 是 `terraform output app_secret_arn`，secret 名字
   是 `${project}/${environment}/app`；名单外的身份会被
@@ -1031,7 +1042,8 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
    `randomBytes(32)` 那条），版本号从 1 开始，写成 `1:<32 字节 base64>`。
 2. 填进 `${project}/${environment}/app` JSON secret 的
    `BANK_ACCOUNT_ENCRYPTION_KEYS` 键（写法见 `infra/README.md`「写
-   secret」一步）。不要填仓库里公开的开发回退密钥，也不要填测试夹具
+   secret」一步：JSON 放在只有自己能读的临时文件里，用
+   `--secret-string file://…` 提交，不写在命令行上）。不要填仓库里公开的开发回退密钥，也不要填测试夹具
    `PRODUCTION_BANK_ACCOUNT_KEYS`——它们能通过生产启动判定，但值是公开
    的，配上等于没有加密。
 3. Web 与调度进程都要拿到这份 secret：两边的任务定义共用同一个
@@ -1046,15 +1058,21 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
 
 按顺序：
 
-1. 生成新密钥（命令见「首次生成」），放 `BANK_ACCOUNT_ENCRYPTION_KEYS`
-   的**第一项**，旧密钥留在后面（第一项是当前加密用的密钥，其余项只用于
-   解密）。
-2. 更新 Secrets Manager：把整份新密钥列表写进
-   `${project}/${environment}/app` JSON secret 的
-   `BANK_ACCOUNT_ENCRYPTION_KEYS` 键（控制台编辑，或
-   `aws secretsmanager put-secret-value` 整份 JSON 重新提交）。然后对
-   **web 和 scheduler 两个服务**都强制重新部署——任务只在启动时读
-   secret，不重启拿不到新列表：
+1. 生成新密钥：版本号取现有密钥里**最大的版本号 + 1**（照抄「首次生成」
+   的 `1:` 会和现有的 1 号重复，启动判定报「版本重复」，两个服务的新任务
+   都起不来）。例如现有最大是 1：
+
+   ```sh
+   node -e "console.log('2:'+require('crypto').randomBytes(32).toString('base64'))"
+   ```
+
+2. **先把新密钥放在末尾**（只用于解密，当前加密密钥不变）写进 secret，
+   对两个服务强制重新部署，等都回到 `STABLE`。写 secret 用
+   `${project}/${environment}/app` 整份 JSON 写回，写法照「事故切换：
+   用恢复出的库替换生产库」一节改 `DATABASE_URL` 时用的 `umask 077` +
+   `mktemp` + `--secret-string "file://$f"`（控制台编辑也行；两种都要先读出现值，所以操作人必须在
+   `secret_admin_principal_arns` 名单里）。强制重新部署 **web 和
+   scheduler 两个服务**——任务只在启动时读 secret，不重启拿不到新列表：
 
    ```sh
    aws ecs update-service \
@@ -1071,11 +1089,16 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    （名字是 `terraform output` 的 `ecs_cluster_name` 等，见
    `infra/README.md` 的首次 apply 顺序。）等 `aws ecs describe-services`
    里两个服务都回到 `STABLE` 再继续。
-3. 带 `NODE_ENV=production` 和新的密钥列表跑
+3. **再把新密钥挪到第一项**（第一项是当前加密用的密钥，其余项只用于
+   解密），同样写 secret、两个服务强制重新部署、等 `STABLE`。分两次部署
+   是因为滚动部署时新旧任务并存：一步到位的话，新任务按新版本加密写入的
+   行，旧任务手里没有新密钥，读不了；第 2 步先让所有任务都能解新版本，
+   这个窗口就没有了。
+4. 带 `NODE_ENV=production` 和新的密钥列表跑
    `npm run db:reencrypt-bank-accounts`（取密钥照上面「在哪个环境、怎么
-   执行」的 `jq` 命令）：密文版本不是当前版本的行先解密密文、再用当前
-   密钥重新加密，同时重写掩码。
-4. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
+   执行」的 `jq` 命令；生产目前没有执行通路，见那一节和 #1759）：密文
+   版本不是当前版本的行先解密密文、再用当前密钥重新加密，同时重写掩码。
+5. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
    账号密文，轮换 CLI 已一并覆盖（#1721）；只查 `worker_bank_accounts`
    就删旧密钥，打款批次里没轮换到的行会再也解不开）：
 
@@ -1088,12 +1111,16 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
       OR account_number_ciphertext NOT LIKE 'v2:%';
    ```
 
-   （`v2` 换成新密钥版本。`payout_lines` 的 `IS NULL` 是还没回填的旧行，
-   只写 `NOT LIKE` 会漏掉它们。）
-5. 从 secret 的 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步
+   （`v2` 换成第 1 步的新版本号。`payout_lines` 的 `IS NULL` 是还没回填
+   的旧行，只写 `NOT LIKE` 会漏掉它们。）
+6. 从 secret 的 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 5 步
    两条都为 0 之后再删，否则旧密文解不开），然后照第 2 步再对两个服务
    强制重新部署一次——正在跑的任务还带着带旧密钥的环境变量，不重启就
    一直留着。
+7. **旧密钥离线归档，不要直接销毁**：轮换前的备份（PITR、事故切换留下的
+   `retired-final` 快照，见「数据库备份与恢复」）里存的还是旧版本密文；
+   从这些备份恢复时要把旧密钥临时加回列表末尾才能解开。归档至少保留到
+   轮换前最后一份备份过期为止。
 
 ### 密钥泄露时的处置
 
@@ -1103,18 +1130,44 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
 1. **先补边界，再换密钥**：需要收紧读权限时先改
    `secret_admin_principal_arns`（`terraform.tfvars`）并 apply；已确认
    被冒用的运维身份直接从名单里去掉。
-2. **立即按「密钥轮换」走一遍**：新密钥放第一项、泄露的旧密钥留在后面，
-   先重新部署两个服务，再跑轮换 CLI，确认两张表旧版本行数为 0 后，从
-   secret 里删掉泄露的旧密钥，删完再强制重新部署一次。别跳过旧版本行数
-   为 0 的确认——泄露的密钥删早了，还没轮换到的行就再也解不开。
-3. **查 CloudTrail**：过滤事件名 `GetSecretValue` 与 `PutSecretValue`，
-   资源是 `${project}/${environment}/app`，看泄露窗口内都有谁读、写过
-   这份 secret——执行角色和运维名单之外的调用者是重点（名单见
-   `secret_admin_principal_arns`），出现即按身份泄露处理（换身份、收紧
-   名单）。
-4. **轮换保护不到的部分**：`payout_lines` 每行仍以**明文**保存建批那一刻
-   的完整账号与户名快照（ADR 0015），换密钥不影响它——快照列的加密由
-   #1694 的后续票处理。评估泄密影响要把这份明文快照算在内，必要时请相关
+2. **立即按「密钥轮换」走一遍**：新密钥先放末尾部署、再挪到第一项部署，
+   然后跑轮换 CLI，确认两张表旧版本行数为 0 后，从 secret 里删掉泄露的
+   旧密钥，删完再强制重新部署一次。别跳过旧版本行数为 0 的确认——泄露的
+   密钥删早了，还没轮换到的行就再也解不开。注意：轮换只换得了库里的
+   当前数据，轮换前的备份和快照里仍是旧密文，拿到泄露密钥的人照样能解；
+   评估影响时把备份算在内。
+3. **查 CloudTrail**：看泄露窗口内都有谁读、写过这份 secret。Event
+   history 只保留 90 天、一次只能按一个属性查，按事件名逐个查再用 `jq`
+   按 secret ARN 过滤：
+
+   ```sh
+   for ev in GetSecretValue PutSecretValue UpdateSecret \
+             PutResourcePolicy DeleteResourcePolicy; do
+     aws cloudtrail lookup-events \
+       --lookup-attributes AttributeKey=EventName,AttributeValue="$ev" \
+       --start-time <窗口开始> --end-time <窗口结束> \
+       --query 'Events[].CloudTrailEvent' --output json |
+       jq -r '.[] | fromjson
+         | select((.requestParameters.secretId // "") | contains("<app_secret_arn>"))
+         | [.eventTime, .eventName, (.errorCode // "OK"),
+            (.userIdentity.sessionContext.sessionIssuer.arn // .userIdentity.arn)]
+         | @tsv'
+   done
+   ```
+
+   （`requestParameters.secretId` 可能是 secret 名字而不是 ARN，过滤不到
+   时把 `<app_secret_arn>` 换成 `${project}/${environment}/app`。）调用者
+   要拿 `sessionContext.sessionIssuer.arn`（角色 ARN）和执行角色、
+   `secret_admin_principal_arns` 名单比，`userIdentity.arn` 是带会话名的
+   assumed-role ARN，对不上。名单外的成功调用、`AccessDenied` 的尝试，
+   以及任何 `PutResourcePolicy` / `DeleteResourcePolicy`（resource policy
+   没有 Deny 这两个动作，有这类 IAM 权限的身份、包括 root，可以先撤掉
+   Deny 再读值）都是重点，出现即按身份泄露处理（换身份、收紧名单）。
+   `BatchGetSecretValue` 也会按每个 secret 记一条 `GetSecretValue`，不用
+   另查。
+4. **轮换保护不到的部分**：#1723 落地之前，`payout_lines` 每行仍以
+   **明文**保存建批那一刻的完整账号与户名快照（ADR 0015），换密钥不影响
+   它——明文列由 #1723 的迁移删除（删除前的备份里仍有明文）。评估泄密影响要把这份明文快照算在内，必要时请相关
    Worker 换收款账号。
 5. Worker 侧密文按「失败的行」处理：泄露本身不破坏密文，失败数应该为 0；
    出现失败行说明有人在轮换窗口里删错了密钥，按那一节恢复。
