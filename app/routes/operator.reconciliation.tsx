@@ -1,7 +1,9 @@
 // Operator 对账页（#1446 第二片，#1498）：四组对账数据——PAYOUT_PENDING
 //（按 Worker 分行，另有总计）、PAIDOUT、Guarantee、Recovery，每组都有
 //「账本」「对照」「差异」三列。差异不为 0 的组标红并显示「有差异」；
-// Recovery 组另外逐个 Worker 看「未结 < 0」（多扣，#1497）。算法在
+// Recovery 组另外逐个 Worker 看「未结 < 0」（多扣，#1497）。四组之后另有
+// 一组「缺银行账户的待付」（#1448）：只是清单（Worker / 金额，末行合计），
+// 列的是留在 PAYABLE、进不了打款批次的应付；没有对照值，不标红。算法在
 // app/core/reconciliation.ts（纯函数），这里只查数据、算一次、渲染：每次
 // 请求都重新算，Web 进程不存跨请求状态。
 // 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 自己
@@ -27,23 +29,32 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireOperator(request, "finance");
   const lang = await getLang(request);
   const commands = commandsFor(user, getServerMarketplace());
-  // 固定三次查询（查库次数不随 Worker 数增长）：账本、批次行、批次在这里
-  // 查好，传给纯函数 reconcile。
-  const [entries, lines, payouts] = await Promise.all([
+  // 查询次数固定（不随 Worker 数增长）：账本、批次行、批次在这里查好，
+  // 传给纯函数 reconcile；第四个 previewPayout 固定两次查询（它自己再读
+  // 一次账本、读一次银行账户），这里只取「缺银行账户的 Worker id」给
+  // reconcile——金额仍取上面那份账本，和其他四组同一份快照（#1448）。
+  const [entries, lines, payouts, preview] = await Promise.all([
     commands.getLedger(),
     commands.listPayoutLines(),
     commands.listPayouts(),
+    commands.previewPayout(),
   ]);
   // 第三个参数直接传全部批次：PAIDOUT 的对照值要加上老批次（只有 jsonb
   // lines，#1307 之前）的金额；#1308 起新批次的 jsonb lines 是空数组，
   // 明细在批次行里，不会重复计。
-  const reconciliation = reconcile(entries, lines, payouts);
+  const reconciliation = reconcile(
+    entries,
+    lines,
+    payouts,
+    preview.missingBankAccount,
+  );
   // 显示名走 userNameKey 的静态映射，不查库（写法同 Recovery 处理页），
   // 下发的是名字不是 id。Object.fromEntries 把每个 id 定义成自有属性，
   // 叫 __proto__ 的 id 也不会落到对象原型上。
   const workerIds = new Set([
     ...reconciliation.payoutPending.byWorker.map((row) => row.workerId),
     ...reconciliation.recovery.overRecovered.map((row) => row.workerId),
+    ...reconciliation.missingBankAccount.byWorker.map((row) => row.workerId),
   ]);
   const workerNames = Object.fromEntries(
     [...workerIds].map((workerId) => [
@@ -73,11 +84,14 @@ type PendingRow = ReconRow & {
   total: boolean;
 };
 
-/** 「未结 < 0」的一行：多扣的 Worker 和多扣的金额。 */
-type OverRecoveredRow = {
-  workerId: string;
+/** 「Worker / 金额」表的一行：多扣的 Worker（「未结 < 0」）、缺银行账户的
+ *  待付共用。key 是行标识：Worker 用 id，合计行用 "total"。 */
+type WorkerAmountRow = {
+  key: string;
   name: string;
   amount: Cents;
+  /** 合计行：整行加粗。 */
+  total: boolean;
 };
 
 /** 差异金额：不为 0 时标红加粗，一眼看到差在哪。 */
@@ -89,9 +103,19 @@ function DiffAmount({ cents, lang }: { cents: Cents; lang: Lang }) {
   );
 }
 
-/** 总计行整行加粗。 */
-function pendingCell(row: PendingRow, content: ReactNode): ReactNode {
+/** 合计行整行加粗（PAYOUT_PENDING 的总计行、缺银行账户的待付的合计行）。 */
+function totalBold(row: { total: boolean }, content: ReactNode): ReactNode {
   return row.total ? <span className="font-semibold">{content}</span> : content;
+}
+
+/** 账本里的一位 Worker → 「Worker / 金额」表的一行（显示名由 loader 下发）。 */
+function workerAmountRow(workerNames: Record<string, string>) {
+  return (row: { workerId: string; amount: Cents }): WorkerAmountRow => ({
+    key: row.workerId,
+    name: workerNames[row.workerId],
+    amount: row.amount,
+    total: false,
+  });
 }
 
 function singleRowKey(): string {
@@ -125,15 +149,37 @@ function amountColumns<T extends ReconRow>(
   ];
 }
 
-/** 一组：卡片 + 标题。有差异时边框和标题标红，并给出「有差异」。 */
+/** 「Worker / 金额」两列：多扣的 Worker、缺银行账户的待付共用；wrap 给
+ *  合计行加粗。 */
+function workerAmountColumns<T extends { name: string; amount: Cents }>(
+  lang: Lang,
+  wrap: (row: T, content: ReactNode) => ReactNode = (_row, content) => content,
+): DataTableColumn<T>[] {
+  return [
+    {
+      key: "worker",
+      header: t(lang, COLUMN_KEY.worker),
+      render: (row) => wrap(row, row.name),
+    },
+    {
+      key: "amount",
+      header: t(lang, COLUMN_KEY.amount),
+      align: "right",
+      render: (row) => wrap(row, <Money cents={row.amount} lang={lang} />),
+    },
+  ];
+}
+
+/** 一组：卡片 + 标题。hasDiff 为真时边框和标题标红，并给出「有差异」；
+ *  缺银行账户的待付只是清单、没有对照值，不传。 */
 function ReconGroup({
   title,
-  hasDiff,
+  hasDiff = false,
   lang,
   children,
 }: {
   title: string;
-  hasDiff: boolean;
+  hasDiff?: boolean;
   lang: Lang;
   children: ReactNode;
 }) {
@@ -158,7 +204,8 @@ function ReconGroup({
 
 export default function OperatorReconciliationPage() {
   const { lang, reconciliation, workerNames } = useLoaderData<typeof loader>();
-  const { payoutPending, paidOut, guarantee, recovery } = reconciliation;
+  const { payoutPending, paidOut, guarantee, recovery, missingBankAccount } =
+    reconciliation;
 
   // PAYOUT_PENDING：总计和逐个 Worker 的行，任一有差异就算有差异。两位
   // Worker 的差异可能在总计里相抵（总计是 0），按 Worker 列出来就是为了
@@ -194,27 +241,29 @@ export default function OperatorReconciliationPage() {
     {
       key: "worker",
       header: t(lang, COLUMN_KEY.worker),
-      render: (row) => pendingCell(row, row.name),
+      render: (row) => totalBold(row, row.name),
     },
-    ...amountColumns(lang, pendingCell),
+    ...amountColumns<PendingRow>(lang, totalBold),
   ];
 
-  const overRecoveredColumns: DataTableColumn<OverRecoveredRow>[] = [
-    {
-      key: "worker",
-      header: t(lang, COLUMN_KEY.worker),
-      render: (row) => row.name,
-    },
-    {
-      key: "amount",
-      header: t(lang, COLUMN_KEY.amount),
-      align: "right",
-      render: (row) => <Money cents={row.amount} lang={lang} />,
-    },
-  ];
-  const overRecoveredRows: OverRecoveredRow[] = recovery.overRecovered.map(
-    (row) => ({ workerId: row.workerId, name: workerNames[row.workerId], amount: row.amount }),
+  // 多扣的 Worker：一人一行，不加粗。
+  const overRecoveredRows: WorkerAmountRow[] = recovery.overRecovered.map(
+    workerAmountRow(workerNames),
   );
+
+  // 缺银行账户的待付：每位 Worker 一行，有行时末尾加合计；没有行时表格
+  // 显示空状态，不出合计行。
+  const missingBankAccountRows: WorkerAmountRow[] = [
+    ...missingBankAccount.byWorker.map(workerAmountRow(workerNames)),
+  ];
+  if (missingBankAccount.byWorker.length > 0) {
+    missingBankAccountRows.push({
+      key: "total",
+      name: t(lang, "operator.reconciliation.total"),
+      amount: missingBankAccount.total,
+      total: true,
+    });
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -284,13 +333,29 @@ export default function OperatorReconciliationPage() {
               </p>
             </div>
             <DataTable
-              columns={overRecoveredColumns}
+              columns={workerAmountColumns(lang)}
               rows={overRecoveredRows}
-              getRowKey={(row) => row.workerId}
+              getRowKey={(row) => row.key}
               empty={null}
             />
           </div>
         ) : null}
+      </ReconGroup>
+      {/* 只是清单：金额留在 PAYABLE、没有对照值，所以不接 hasDiff。说明放在
+          表格上方——空状态下也要看得懂这一组列的是什么。 */}
+      <ReconGroup
+        title={t(lang, "operator.reconciliation.group.missingBankAccount")}
+        lang={lang}
+      >
+        <p className="text-sm text-muted-foreground">
+          {t(lang, "operator.reconciliation.missingBankAccount.description")}
+        </p>
+        <DataTable
+          columns={workerAmountColumns<WorkerAmountRow>(lang, totalBold)}
+          rows={missingBankAccountRows}
+          getRowKey={(row) => row.key}
+          empty={t(lang, "operator.reconciliation.missingBankAccount.empty")}
+        />
       </ReconGroup>
     </div>
   );
