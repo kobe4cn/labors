@@ -8218,11 +8218,19 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
         [older.id]: ["refused", "refused", false],
       });
 
+      // 对 refused 的旧张发确认：409，两张状态与账本都不动。
+      const store = workerRouteState.warrantyClaimStore!;
+      expect(
+        await confirm(requesterJobDetail, job.id, older.id, cookie),
+      ).toEqual(CONFLICT);
+      expect((await store.get(older.id))?.status).toBe("refused");
+      expect((await store.get(claim.id))?.status).toBe("reassigned");
+      expect(await jobLedgerAccounts(job.id)).toEqual(ledgerBefore);
+
       // 按 claimId 确认另派的那张：只关它，refused 的旧张不动。
       expect(
         (await confirm(requesterJobDetail, job.id, claim.id, cookie)).status,
       ).toBe(302);
-      const store = workerRouteState.warrantyClaimStore!;
       expect((await store.get(claim.id))?.status).toBe("closed");
       expect((await store.get(older.id))?.status).toBe("refused");
       // 返修费两条账这时才入账，此前没有别的写入。

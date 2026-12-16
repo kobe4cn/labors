@@ -1574,7 +1574,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (next === undefined) {
         throw new WarrantyClaimStateError(
           claim.id,
-          "no longer in refused / timedOut (concurrently reassigned)",
+          "no longer in refused / timedOut (concurrently reassigned), or another claim on the same assignment blocks reassignment",
         );
       }
       return next;

@@ -6176,6 +6176,61 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     }
   });
 
+  it("refused 的 Claim 被另派与同一 Assignment 再发起并发（#1685）：两个连接恰好一边成功，挡住发起的 Claim 只有一张", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { job, assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    await repo.createUser({
+      id: "worker-repair",
+      phone: "+64219942001",
+      role: "worker",
+    });
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const storeB = new PostgresWarrantyClaimStore(poolB);
+      const [assigned, inserted] = await Promise.allSettled([
+        claims.assignRepair("op-finance", raised.id, "worker-repair", "50.00"),
+        storeB.insert({
+          assignmentId: assignment.id,
+          jobId: job.id,
+          requesterId: "r1",
+          workerId: "w1",
+          description: { text: "Leaking again", lang: "en" },
+          status: "open" as const,
+          raisedAt: CLAIM_NOW,
+        }),
+      ]);
+      // 恰好一边成功；输的一边各按自己的错误类型拒
+      expect(
+        [assigned, inserted].filter((r) => r.status === "fulfilled"),
+      ).toHaveLength(1);
+      if (assigned.status === "rejected") {
+        expect(assigned.reason).toBeInstanceOf(WarrantyClaimStateError);
+        expect((await store.get(raised.id))?.status).toBe("refused");
+        expect(await store.getRepairByClaim(raised.id)).toBeUndefined();
+      } else {
+        assert(inserted.status === "rejected");
+        expect(inserted.reason).toBeInstanceOf(WarrantyClaimAlreadyOpenError);
+      }
+      const blocking = (await store.listByAssignment(assignment.id)).filter(
+        (claim) =>
+          ["open", "accepted", "repairSubmitted", "reassigned"].includes(
+            claim.status,
+          ),
+      );
+      expect(blocking).toHaveLength(1);
+    } finally {
+      await poolB.end();
+    }
+  });
+
   it("端到端 + 并发（#331）：refused 的 Claim 两个连接同时 guarantee，恰好一个成功，账本只多两条", async () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);
