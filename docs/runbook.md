@@ -369,6 +369,115 @@ npm run operator:create -- +6421xxxxxxx "姓名" finance
   `/operator/jobs`；`finance` 权限另能开打款页 `/operator/payouts`，
   `general` 打开是 403。
 
+## 运维告警（ops-alert）
+
+服务端异常告警走 CloudWatch：代码里每个 `opsAlert("<key>")`（
+`app/core/ops-alert.ts`）失败一次打一行 `[ops-alert] <key> [ k=v …]`，
+`infra/monitoring.tf` 给每个 key 在 web 与 scheduler 两个日志组各挂一条
+metric filter（oneoff 任务也写 scheduler 组），聚合计数；5 分钟一轮，
+一轮里出现次数到阈值就经 SNS 发邮件，恢复（OK）时也发一封。阈值默认
+1，公网请求就能触发的 `stripe-webhook-signature-invalid` 是 10。key
+清单在 `monitoring.tf` 的 `locals.ops_alert_keys`，约定测试
+（`app/infra-conventions.test.ts`）守住它与代码里的 `opsAlert("<key>")`、
+本节的小节一一对应，新加告警 key 时三处要同步。
+
+订阅邮箱在 `terraform.tfvars` 的 `alert_email` 里配（样例见
+`terraform.tfvars.example`）。**订阅必须有人点 AWS 发来的确认邮件才会
+生效**：apply 后 AWS 往这个地址发一封确认邮件，点里面的链接订阅状态才
+变成 Confirmed；没点之前一直是 PendingConfirmation，告警触发了也没有
+邮件发出来。首次 apply 后用 `terraform output alerts_topic_arn` 拿到
+主题 ARN，到 SNS 控制台核对订阅状态。
+
+各 key 的含义与第一步处理：
+
+### 告警 `[ops-alert] stripe-collection-disabled`
+
+发布 Job 收款的开关因配置错误（不是没配全）被关掉，每个被拒的发布请求
+一行，落在 web 组。`reason=` 的取值与处理见[「告警
+`[ops-alert] stripe-collection-disabled`」](#告警-ops-alert-stripe-collection-disabled)
+一节。第一步处理：按告警里的 `reason=` 换上正确的 live 密钥并重启 Web
+实例，让 Requester 重新发布一次确认恢复。
+
+### 告警 `[ops-alert] stripe-webhook-signature-invalid`
+
+webhook 请求的签名验证失败：`STRIPE_WEBHOOK_SECRET` 不对、请求不是
+Stripe 发的、或被篡改（webhook 路由对它回 400）。这个端点公网就能打，
+所以阈值是 10：零星几行多半是扫描器，不用处理。第一步处理：持续出现时
+核对回调端点用的 `STRIPE_WEBHOOK_SECRET` 与 Stripe 控制台该 webhook
+endpoint 的签名密钥是否一致，回调地址有没有被人盯着打。
+
+### 告警 `[ops-alert] payment-intent-mismatch`
+
+webhook 回传的 PaymentIntent 与本单付款记录对不上（记录不存在、记录上
+已持有别的 intent、或补存时被别的写入方抢先）。事件对不上时 webhook 回
+200，Stripe 不会重投；主要落在 web 组，调度对账推进时也可能打。第一步
+处理：拿告警里的 `intentId` 到 Stripe 后台确认那笔意图属于哪一单、钱
+有没有扣；扣了且不属于本单，人工原路退款。
+
+### 告警 `[ops-alert] payment-fallback-mismatch`
+
+付款记录还没有 intent 时想按事件补写，但事件的金额、币种或 customer
+与付款记录对不上，不补写。`callback=succeeded` 表示钱已经扣了（failed
+不用退）。第一步处理：按 `jobId` + `intentId` 到 Stripe 后台核对那笔
+意图的金额与 customer：不是本单的钱就原路退款；是本单的钱说明付款记录
+有缺口，人工对账补记并推进。
+
+### 告警 `[ops-alert] payment-failed-refunded`
+
+Job 付款失败后钱又到账（`succeeded` webhook 晚到），已按幂等键
+`pf-refund:<jobId>` 原路全额退回，落在 web 组。这是一行「已处理成功」
+的记录，含义与在表外退款对账里的用途见[「已知对账缺口」](#已知对账缺口15471556-验收后续)
+第 1 条。第一步处理：不用处理，留作对账证据；`reference=already-refunded`
+表示幂等键过期后网关答「已全额退款」，钱同样已经退了。
+
+### 告警 `[ops-alert] payment-failed-refund-error`
+
+上面的自动全额退款抛错（落 web 组），告警后 webhook 回 5xx，Stripe 会
+重投、修好前每轮重试。第一步处理：按 `error=` 看原因——Stripe 侧的
+错误到后台查这个 PaymentIntent 的请求日志，修好后靠重投自愈；同一条
+jobId 连续多轮出现才需要人工介入。
+
+### 告警 `[ops-alert] payment-intent-replay-expired`
+
+离线扣款的 PaymentIntent 在网关建好了但 intent id 没落库，调度进程在
+24 小时重放窗口（Stripe 幂等键缓存时长）内用同一幂等键重放补存；过了
+窗口还没补存成功的，再重放会变成第二笔扣款，所以停止重放（scheduler
+组），整行只有 jobId，每轮都打一行直到人工处理。第一步处理：到 Stripe
+后台按 jobId 找那笔意图，人工补记 intent 并按状态推进或把单标失败。
+
+### 告警 `[ops-alert] payment-intent-replay-conflict`
+
+重放补存 intent 时别的写入方抢先存了（PaymentIntentConflictError，
+scheduler 组），通常是 webhook 与重放赛跑。第一步处理：核对付款记录上
+已存的 intent 与本单状态一致就不用处理；对不上的按
+`payment-intent-mismatch` 的路子人工对账。
+
+### 告警 `[ops-alert] payment-intent-replay-error`
+
+重放调网关或落库时的其他错误（scheduler 组），下一条记录不受影响，
+同一条下一轮重试。第一步处理：按 `error=` 看原因——Stripe 侧到后台查
+请求日志，数据库侧查连接与迁移；持续出现再人工介入。
+
+### 告警 `[ops-alert] payment-reconcile-amount-mismatch`
+
+待付款超时对账按 jobId 找回了已扣款的意图，但金额与付款记录（Job 价格
++ Service Fee）不一致，不补记、不推进（scheduler 组），整行只有
+jobId。第一步处理：到 Stripe 后台核对这笔意图实际收的金额与归属，
+多收的部分人工退给付款方，再决定这单推进还是标失败。
+
+### 告警 `[ops-alert] payment-reconcile-no-intent`
+
+待付款超时对账时付款记录上没有 intent，网关上也没找到已扣款的意图——
+多半是确实没付过款（scheduler 组），整行只有 jobId，不改状态、下一轮
+再看。第一步处理：确认这单没有扣款后让它走正常的过期失败；Stripe 后台
+有扣款却报这条的，按 `payment-reconcile-amount-mismatch` 的路子查。
+
+### 告警 `[ops-alert] payment-reconcile-error`
+
+待付款超时对账推进时抛错——查网关或落库（scheduler 组），本轮这张单
+跳过，下一轮重试。第一步处理：按 `error=` 看原因，Stripe 侧到后台查
+请求日志、数据库侧查连接与迁移；每轮都出现说明卡死了，要人工介入。
+
 ## Stripe 收款配置（#1180）
 
 发布 Job 收款（创建 PaymentIntent）走 Stripe（ADR 0010）。生产环境

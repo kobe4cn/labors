@@ -5,7 +5,10 @@
 // 2) 安全组最小放行：RDS 入站只收 ECS、ECS 入站只收 ALB，都不开 CIDR 段；
 // 3) 应用运行层（#1714，拆 3b）：敏感变量只走 Secrets Manager（值不进
 //    state），Web 至少 2 个任务按 CPU 伸缩、健康检查打 /healthz，调度进程
-//    固定 1 个任务、更新时不同时跑两份，一次性任务定义不挂服务。
+//    固定 1 个任务、更新时不同时跑两份，一次性任务定义不挂服务；
+// 4) 运维告警（#1739，拆 5a）：扫 app/ 与 scripts/ 的生产源码，代码里
+//    每个 opsAlert("<key>") 都在 monitoring.tf 的 key 清单里、都有
+//    metric filter 与告警，runbook 有对应小节。
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { relative } from "node:path";
@@ -2898,5 +2901,225 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
     expect(photoBucketPolicyViolations(clean)).toEqual([]);
     expect(photoIamUserPolicyViolations(clean)).toEqual([]);
     expect(forbiddenResources(clean)).toEqual([]);
+  });
+});
+
+// ── 5a：运维告警（ops-alert）约定（#1739）────────────────────────────
+// 代码里每个 opsAlert("<key>") 都要有告警：key 清单在 monitoring.tf 的
+// locals.ops_alert_keys，约定测试守住「代码 ↔ terraform ↔ runbook」
+// 三方一致——新加告警 key 漏改任何一处，这里变红。
+
+const appUrl = new URL("../app/", import.meta.url);
+const appPath = fileURLToPath(appUrl);
+const scriptsUrl = new URL("../scripts/", import.meta.url);
+const scriptsPath = fileURLToPath(scriptsUrl);
+
+// 调用点只在生产源码里扫：*.test.* / *.spec.* 是测试自己造的 key，不算。
+function listOpsAlertSourceFiles(): string[] {
+  return [appUrl, scriptsUrl].flatMap((root) =>
+    readdirSync(root, { encoding: "utf8", recursive: true })
+      .filter((entry) => /\.(ts|tsx)$/.test(entry))
+      .filter((entry) => !/\.(test|spec)\.(ts|tsx)$/.test(entry))
+      .map((entry) => fileURLToPath(new URL(entry, root))),
+  );
+}
+
+let codeSourcesCache: string | undefined;
+function readCodeSources(): string {
+  if (codeSourcesCache === undefined) {
+    codeSourcesCache = listOpsAlertSourceFiles()
+      .map((file) => readFileSync(file, "utf8"))
+      .join("\n");
+  }
+  return codeSourcesCache;
+}
+
+const OPS_ALERT_CALL = /\bopsAlert\(\s*"((?:[^"\\]|\\.)*)"/g;
+
+/** 代码里 opsAlert("<key>") 用到的 key，去重排序（first arg 只认字面量）。 */
+export function opsAlertKeysInCode(sources: string): string[] {
+  const keys = new Set<string>();
+  for (const match of sources.matchAll(OPS_ALERT_CALL)) {
+    keys.add(match[1]);
+  }
+  return [...keys].sort();
+}
+
+/** locals.ops_alert_keys 清单（缩进 2 格的多行列表，同 app_environment）。 */
+export function opsAlertKeysInTf(tf: string): string[] {
+  const keys: string[] = [];
+  for (const match of tf.matchAll(LOCAL_LIST_BLOCK)) {
+    if (match[1] !== "ops_alert_keys") continue;
+    for (const literal of match[2].matchAll(QUOTED_STRING)) {
+      keys.push(literal[1]);
+    }
+  }
+  return keys;
+}
+
+/**
+ * 代码里有、terraform 清单里没有的 key：metric filter 与告警都不会建，
+ * 日志打了没人看。
+ */
+export function missingOpsAlertKeys(
+  codeKeys: string[],
+  tfKeys: string[],
+): string[] {
+  const declared = new Set(tfKeys);
+  return codeKeys.filter((key) => !declared.has(key));
+}
+
+/**
+ * 互为前缀的 key 对：metric filter 的带引号 pattern 是子串匹配，短 key
+ * 会把长 key 的日志也算进自己的指标，告警数虚高。
+ */
+export function prefixOpsAlertKeys(tfKeys: string[]): string[] {
+  const violations: string[] = [];
+  for (const key of tfKeys) {
+    for (const other of tfKeys) {
+      if (key !== other && other.startsWith(key)) {
+        violations.push(`${key} 是 ${other} 的前缀`);
+      }
+    }
+  }
+  return violations.sort();
+}
+
+/** 一级小节的内容：从 heading 行起，到下一个一级标题止（### 不算）。 */
+function markdownSection(text: string, heading: string): string {
+  const start = text.indexOf(heading);
+  if (start === -1) return "";
+  const rest = start + heading.length;
+  const next = text.slice(rest).search(/^## /m);
+  return next === -1 ? text.slice(rest) : text.slice(rest, rest + next);
+}
+
+describe("infra/ 约定：ops-alert 告警（5a：代码的每个 key 都有告警与 runbook 小节）", () => {
+  it("代码里的 opsAlert key 与 terraform 清单都扫到了（防空跑）", () => {
+    expect(
+      opsAlertKeysInCode(readCodeSources()).length,
+    ).toBeGreaterThanOrEqual(12);
+    expect(opsAlertKeysInTf(readTfSources()).length).toBeGreaterThanOrEqual(12);
+  });
+
+  it("代码里每个 opsAlert key 都在 terraform 的 ops_alert_keys 清单里（删掉清单里任一个就变红）", () => {
+    expect(
+      missingOpsAlertKeys(
+        opsAlertKeysInCode(readCodeSources()),
+        opsAlertKeysInTf(readTfSources()),
+      ),
+    ).toEqual([]);
+  });
+
+  it("ops_alert_keys 清单里没有互为前缀的 key", () => {
+    expect(prefixOpsAlertKeys(opsAlertKeysInTf(readTfSources()))).toEqual([]);
+  });
+
+  it("monitoring.tf：filter 按 key × 日志组 for_each、pattern 带引号，告警按 key for_each 发 SNS", () => {
+    const tf = readFileSync(new URL("monitoring.tf", infraUrl), "utf8");
+    const keys = opsAlertKeysInTf(readTfSources());
+    expect(keys.length).toBeGreaterThan(0);
+
+    // 两个日志组都要挂 filter（oneoff 任务也写 scheduler 组）。
+    expect(tf).toContain("aws_cloudwatch_log_group.web.name");
+    expect(tf).toContain("aws_cloudwatch_log_group.scheduler.name");
+
+    const filters = resourceBlocks(tf, "aws_cloudwatch_log_metric_filter");
+    expect(filters).toHaveLength(1);
+    const filter = filters[0];
+    // filter 按 key × 日志组的 map for_each；map 从 ops_alert_keys 构造，
+    // key 集合变化时 filter 跟着变。
+    expect(filter.body).toContain("for_each = local.ops_alert_filters");
+    expect(tf).toMatch(/ops_alert_filters\s*=[\s\S]{0,400}?ops_alert_keys/);
+    // pattern 是带引号的词组：方括号不放进引号会被当成字段语法，末尾
+    // 不加空格（无字段的 key 整行到 key 就结束）。
+    expect(filter.body).toContain('\\"[ops-alert]');
+    expect(filter.body).toMatch(/metric_transformation\s*\{/);
+    expect(filter.body).toMatch(/namespace\s*=\s*"\$\{var\.project\}\/\$\{var\.environment\}\/ops-alert"/);
+    expect(filter.body).toMatch(/value\s*=\s*"1"/);
+    expect(filter.body).not.toMatch(/default_value\s*=/);
+
+    const alarms = resourceBlocks(tf, "aws_cloudwatch_metric_alarm");
+    expect(alarms).toHaveLength(1);
+    const alarm = alarms[0];
+    expect(alarm.body).toContain("ops_alert_keys");
+    expect(alarm.body).toContain("lookup(local.ops_alert_thresholds, each.key, 1)");
+    expect(tf).toMatch(/ops_alert_thresholds\s*=\s*\{[^}]*"stripe-webhook-signature-invalid"\s*=\s*10/);
+    expect(alarm.body).toMatch(/statistic\s*=\s*"Sum"/);
+    expect(alarm.body).toMatch(/period\s*=\s*300/);
+    expect(alarm.body).toMatch(/evaluation_periods\s*=\s*1/);
+    expect(alarm.body).toMatch(/comparison_operator\s*=\s*"GreaterThanOrEqualToThreshold"/);
+    expect(alarm.body).toMatch(/treat_missing_data\s*=\s*"notBreaching"/);
+    expect(alarm.body).toMatch(/alarm_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/);
+    expect(alarm.body).toMatch(/ok_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/);
+
+    const topics = resourceBlocks(tf, "aws_sns_topic");
+    expect(topics.map((block) => block.name)).toEqual(["alerts"]);
+    const subscriptions = resourceBlocks(tf, "aws_sns_topic_subscription");
+    expect(subscriptions).toHaveLength(1);
+    expect(subscriptions[0].body).toMatch(/protocol\s*=\s*"email"/);
+    expect(subscriptions[0].body).toMatch(/endpoint\s*=\s*var\.alert_email/);
+    expect(readTfSources()).toMatch(/alert_email/);
+  });
+
+  it("runbook「运维告警（ops-alert）」一节：每个 key 都有小节，写明订阅要点确认邮件", () => {
+    const runbook = readFileSync(new URL("runbook.md", docsUrl), "utf8");
+    const section = markdownSection(runbook, "## 运维告警（ops-alert）");
+    expect(section).not.toBe("");
+    expect(section).toContain("确认邮件");
+    for (const key of opsAlertKeysInTf(readTfSources())) {
+      expect(section).toContain(`### 告警 \`[ops-alert] ${key}\``);
+    }
+  });
+});
+
+describe("ops-alert 约定坏样例（去掉对应检查就要变红）", () => {
+  it("missingOpsAlertKeys 报出从清单里删掉的 key", () => {
+    const tfKeys = [
+      "payment-failed-refunded",
+      "payment-failed-refund-error",
+      "stripe-collection-disabled",
+    ];
+    expect(missingOpsAlertKeys(tfKeys, tfKeys)).toEqual([]);
+    expect(missingOpsAlertKeys(tfKeys, tfKeys.slice(1))).toEqual([
+      "payment-failed-refunded",
+    ]);
+  });
+
+  it("prefixOpsAlertKeys 报出互为前缀的 key 对", () => {
+    const keys = ["payment-failed-refunded", "payment-failed-refund-error"];
+    expect(prefixOpsAlertKeys(keys)).toEqual([]);
+    expect(prefixOpsAlertKeys([...keys, "payment-failed"])).toEqual([
+      "payment-failed 是 payment-failed-refund-error 的前缀",
+      "payment-failed 是 payment-failed-refunded 的前缀",
+    ]);
+  });
+
+  it("opsAlertKeysInTf 只取 ops_alert_keys 列表，别的 locals 列表不混进来", () => {
+    const tf = [
+      "locals {",
+      "  ops_alert_keys = [",
+      '    "payment-intent-mismatch",',
+      "  ]",
+      "  app_environment = [",
+      '    { name = "PORT", value = "3000" },',
+      "  ]",
+      "}",
+    ].join("\n");
+    expect(opsAlertKeysInTf(tf)).toEqual(["payment-intent-mismatch"]);
+  });
+
+  it("opsAlertKeysInCode 抓多行调用与转义引号，不抓变量引用与非调用", () => {
+    const code = [
+      'opsAlert("payment-intent-mismatch", { jobId });',
+      'opsAlert(\n  "payment-reconcile-error"\n);',
+      "const prefix = opsAlertPrefix; // 变量引用不是调用",
+      "opsAlert(dynamicKey); // first arg 不是字面量，约定要求写字面量",
+      'alertOps("not-a-call");',
+    ].join("\n");
+    expect(opsAlertKeysInCode(code)).toEqual([
+      "payment-intent-mismatch",
+      "payment-reconcile-error",
+    ]);
   });
 });
