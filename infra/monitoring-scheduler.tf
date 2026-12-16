@@ -27,18 +27,19 @@ resource "aws_cloudwatch_event_target" "scheduler_health" {
       security_groups  = [aws_security_group.ecs.id]
       assign_public_ip = false
     }
-
-    # 只覆盖 command；环境变量与 secret 沿用任务定义里的
-    # app_environment / app_secrets（DATABASE_URL 等）。
-    input = jsonencode({
-      containerOverrides = [
-        {
-          name    = "oneoff"
-          command = ["node", "build/scheduler/scheduler-health-cli.js"]
-        },
-      ]
-    })
   }
+
+  # input 是 target 顶层参数（ecs_target 块里不认）。只覆盖 command；
+  # 环境变量与 secret 沿用任务定义里的 app_environment / app_secrets
+  # （DATABASE_URL 等）。
+  input = jsonencode({
+    containerOverrides = [
+      {
+        name    = "oneoff"
+        command = ["node", "build/scheduler/scheduler-health-cli.js"]
+      },
+    ]
+  })
 }
 
 # EventBridge 调 RunTask 的专用角色：只许启动 oneoff 这个任务定义、只在
