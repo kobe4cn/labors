@@ -18,6 +18,7 @@
     "db:seed-demo": "tsx app/db/seed-demo-cli.ts",
     "db:purge-locations": "tsx app/db/purge-locations-cli.ts",
     "db:reencrypt-bank-accounts": "tsx app/db/reencrypt-bank-accounts-cli.ts",
+    "db:restore-check": "node build/scheduler/restore-check-cli.js",
     "smoke:prod": "tsx scripts/smoke-prod.ts",
     "test:mutation": "stryker run",
     "e2e": "tsx e2e/run.ts"
