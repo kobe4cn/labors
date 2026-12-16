@@ -9,6 +9,7 @@ import privacyZhCn from "./privacy.zh-CN";
 import termsEn from "./terms.en";
 import termsZhCn from "./terms.zh-CN";
 import { draftDocNames, draftLegalDocs, legalDoc, type LegalDoc } from "./index";
+import { findTermHits } from "../i18n/terms";
 
 // 当前四份文案都是占位草稿（#1717）：页面要显示「待律师定稿」标记、
 // check-legal-final 要非 0 退出。律师定稿把某份改成 final 时，这里的断言
@@ -66,6 +67,29 @@ describe("隐私政策覆盖 Privacy Act 2020 要告知的个人信息", () => {
         `${lang} 隐私政策缺少含「${keyword}」的小节`,
       ).toBe(true);
     }
+  });
+});
+
+// app/legal 不在 app/i18n/terms.test.ts 的扫描范围里：把 zh-CN 文案展开成
+// 扁平字典，复用同一套译名表检查（英文常用术语、旧译「争议」等）。
+function flattenDoc(name: string, doc: LegalDoc): Record<string, string> {
+  const dict: Record<string, string> = { [`${name}.title`]: doc.title };
+  doc.sections.forEach((section, i) => {
+    dict[`${name}.sections[${i}].heading`] = section.heading;
+    section.paragraphs.forEach((paragraph, j) => {
+      dict[`${name}.sections[${i}].paragraphs[${j}]`] = paragraph;
+    });
+  });
+  return dict;
+}
+
+describe("zh-CN 法务文案遵守译名表", () => {
+  it("privacy.zh-CN、terms.zh-CN 不含待译英文术语或禁用旧译", () => {
+    const dict = {
+      ...flattenDoc("privacy.zh-CN", privacyZhCn),
+      ...flattenDoc("terms.zh-CN", termsZhCn),
+    };
+    expect(findTermHits(dict)).toEqual([]);
   });
 });
 
