@@ -15,6 +15,7 @@ import { paymentGatewayContract } from "./payment-gateway-contract";
 import { photoStoreContract } from "./photo-store-contract";
 import { repositoryContract } from "./repository-contract";
 import { recoveryActionLedgerEntry } from "./recovery-actions";
+import { maskNzBankAccount } from "../worker/bank-account";
 
 // ADR 0005：内存 fake 也跑同一套契约（app/core/repository-contract.ts），
 // 保证它与 PostgreSQL 适配器行为一致；业务规则测试继续用 fake。
@@ -893,15 +894,24 @@ describe("InMemoryRepository listWorkerBankAccountsForPayout 走真解密（#146
       role: "worker",
     });
     const secretAccount = "12-3456-7654367-000";
-    const saved = await repo.saveWorkerBankAccount(
+    const savedAt = new Date("2026-12-14T08:00:00.000Z");
+    await repo.saveWorkerBankAccount(
       {
         userId: worker.id,
         accountName: "Secret Holder",
         accountNumber: secretAccount,
       },
-      new Date("2026-12-14T08:00:00.000Z"),
+      savedAt,
     );
-    expect(await repo.listWorkerBankAccountsForPayout()).toEqual([saved]);
+    // ForPayout 返回解密后的完整账号（#1461），不是 save 返回的掩码。
+    expect(await repo.listWorkerBankAccountsForPayout()).toEqual([
+      {
+        userId: worker.id,
+        accountName: "Secret Holder",
+        accountNumber: secretAccount,
+        updatedAt: savedAt,
+      },
+    ]);
 
     // 同一个版本号、换一把密钥：密文解不开。
     vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", testBankAccountKey(1, 0x22));
@@ -921,8 +931,14 @@ describe("InMemoryRepository listWorkerBankAccountsForPayout 走真解密（#146
       expect(text).not.toContain("Holder");
     }
 
-    // 只影响 ForPayout：get / list 读的是明文列，不依赖密钥。
-    expect(await repo.getWorkerBankAccount(worker.id)).toEqual(saved);
-    expect(await repo.listWorkerBankAccounts()).toEqual([saved]);
+    // 只影响 ForPayout：get / list 读掩码（#1463），不依赖密钥，也不带完整账号。
+    const expectedMasked = {
+      userId: worker.id,
+      accountName: "Secret Holder",
+      accountNumberMasked: maskNzBankAccount(secretAccount),
+      updatedAt: savedAt,
+    };
+    expect(await repo.getWorkerBankAccount(worker.id)).toEqual(expectedMasked);
+    expect(await repo.listWorkerBankAccounts()).toEqual([expectedMasked]);
   });
 });

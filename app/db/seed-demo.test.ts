@@ -6,6 +6,7 @@ import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
 import { InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
 import { lookupSuburb } from "../core/nz-suburbs";
 import { requesterJobRows } from "../requester/job-rows";
+import { maskNzBankAccount } from "../worker/bank-account";
 import { workerEarnings } from "../worker/earnings";
 import { seed } from "./seed";
 import { DEMO_JOBS, seedDemo } from "./seed-demo";
@@ -127,7 +128,10 @@ describe("seedDemo", () => {
       },
     ]);
     const account = await repo.getWorkerBankAccount("worker-1");
-    expect(account).toMatchObject({ userId: "worker-1", accountNumber: "12-3456-0000000-001" });
+    expect(account).toMatchObject({
+      userId: "worker-1",
+      accountNumberMasked: maskNzBankAccount("12-3456-0000000-001"),
+    });
 
     // worker-2 的单没有一张走到 Acceptance：待打款、转账中、已打款都是
     // 0，Payout 记录为空（locked 本来就大于 0，不断言它为 0）；也没有
@@ -191,8 +195,11 @@ describe("seedDemo", () => {
 
     await seedDemo(repo, new InMemoryPhotoStore(), NOW);
 
+    // 普通读取只回掩码（#1463）：保存后 get 不再原样返回存的账号。
     expect(await repo.getWorkerBankAccount("worker-1")).toEqual({
-      ...mine,
+      userId: "worker-1",
+      accountName: "Sam Hill",
+      accountNumberMasked: maskNzBankAccount("03-1587-0098765-000"),
       updatedAt: new Date(NOW.getTime() - 86_400_000),
     });
     const lines = await repo.listPayoutLines();

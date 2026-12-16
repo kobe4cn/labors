@@ -74,14 +74,15 @@ export interface WorkerProfile {
 
 /**
  * Worker 的收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
- * 按 userId 覆盖保存。accountNumber 是 parseNzBankAccount 规范化后的
- * `BB-bbbb-AAAAAAA-SSS`；完整账号与户名是隐私数据，不进日志、不进错误
- * 信息，只有财务路由与导出能读完整账号，页面只显示掩码。
+ * 按 userId 覆盖保存。完整账号与户名是隐私数据，不进日志、不进错误
+ * 信息；普通读取（get / list / save）只给掩码 accountNumberMasked
+ * （maskNzBankAccount 的结果），完整账号只经 listWorkerBankAccountsForPayout
+ * 读取，类型上就隔开（#1463）：把这个类型的值传给打款在编译期报错。
  */
 export interface WorkerBankAccount {
   userId: string;
   accountName: string;
-  accountNumber: string;
+  accountNumberMasked: string;
   updatedAt: Date;
 }
 
@@ -142,27 +143,28 @@ export interface WorkerProfileRepository {
   listWorkerTierInputs(): Promise<WorkerTierInput[]>;
   /**
    * Worker 收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
-   * 没存过时返回 undefined。完整账号只给财务路由和导出读，页面上用
-   * maskNzBankAccount 掩码后展示。
+   * 没存过时返回 undefined。普通读取只返回掩码（#1463）：完整账号只给
+   * listWorkerBankAccountsForPayout，页面直接显示这里的 accountNumberMasked。
    */
   getWorkerBankAccount(userId: string): Promise<WorkerBankAccount | undefined>;
   /**
    * 覆盖保存 Worker 收款银行账户，记录传入的 updatedAt（at）。账号与户名
    * 已由调用方校验（parseNzBankAccount / parseBankAccountName），仓库不查。
    * 写入时加密（以 userId 作 AAD）并写掩码（#1461）：账号不是规范化后的
-   * 值时抛错、不写入。用户不存在时抛错，错误信息只带 userId，不带账号、
-   * 户名，也不挂底层 cause（数据库报错带查询参数）。
+   * 值时抛错、不写入。返回值同样只带掩码、不带完整账号（#1463）。用户
+   * 不存在时抛错，错误信息只带 userId，不带账号、户名，也不挂底层 cause
+   * （数据库报错带查询参数）。
    */
   saveWorkerBankAccount(
     account: WorkerBankAccountInput,
     at: Date,
   ): Promise<WorkerBankAccount>;
-  /** 一次查出全部已保存的 Worker 银行账户；顺序不做保证，调用方别依赖。 */
+  /** 一次查出全部已保存的 Worker 银行账户，只带掩码（#1463）；顺序不做保证，调用方别依赖。 */
   listWorkerBankAccounts(): Promise<WorkerBankAccount[]>;
   /**
    * 唯一的解密读取入口（#1461，ADR 0015）：一次查出全部 Worker 银行账户，
-   * accountNumber 是解密后的完整账号。只给财务路由和付款文件生成用；页面
-   * 用 get / list 的返回值配 maskNzBankAccount，别的调用方不要用这一个。
+   * accountNumber 是解密后的完整账号。完整账号只有这一个读取入口（#1463）：
+   * 只给财务路由和付款文件生成用，页面和别的调用方用 get / list 的掩码。
    * 一次查询读完，查库次数不随行数增长；回填前的旧行（密文列为空）回退到
    * 明文列。密钥不对、密文被改动时抛错：固定文案，不带账号，也不挂 cause。
    * 顺序不做保证，调用方别依赖。

@@ -33,6 +33,7 @@ import {
 import { formatDayKey, localDayKey } from "../i18n/datetime";
 import {
   bankEchoValue,
+  maskNzBankAccount,
   MAX_BANK_INPUT_ECHO_LENGTH,
   parseNzBankAccount,
 } from "../worker/bank-account";
@@ -1152,8 +1153,9 @@ describe("/worker/me：收款银行账户（#1306）", () => {
     expect(stored).toMatchObject({
       userId: "worker-1",
       accountName: "Test Worker",
-      // 原始输入是 2 位后缀，库里是规范化后的 3 位后缀。
-      accountNumber: "12-3456-7654367-000",
+      // 原始输入是 2 位后缀，库里是规范化后的 3 位后缀；普通读取只回掩码
+      //（#1463），掩码由规范化后的值算出。
+      accountNumberMasked: maskNzBankAccount("12-3456-7654367-000"),
     });
     expect(stored!.updatedAt).toBeInstanceOf(Date);
     expect(
@@ -1180,7 +1182,7 @@ describe("/worker/me：收款银行账户（#1306）", () => {
       await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
     ).toMatchObject({
       accountName: "T. Worker",
-      accountNumber: "06-0901-1234567-002",
+      accountNumberMasked: maskNzBankAccount("06-0901-1234567-002"),
     });
     const reopened2 = (await loader(
       meLoaderArgs({ Cookie: cookie }),
@@ -1217,7 +1219,7 @@ describe("/worker/me：收款银行账户（#1306）", () => {
       await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
     ).toMatchObject({
       accountName: "Test Worker",
-      accountNumber: "12-3456-7654367-000",
+      accountNumberMasked: maskNzBankAccount("12-3456-7654367-000"),
     });
   });
 
@@ -1425,7 +1427,7 @@ describe("/worker/me：收款银行账户（#1306）", () => {
     }
     // 库里始终是旧值。
     expect(await workerRouteState.repo!.getWorkerBankAccount("worker-1"))
-      .toMatchObject({ accountName: STORED_NAME, accountNumber: "03-0152-0034568-001" });
+      .toMatchObject({ accountName: STORED_NAME, accountNumberMasked: maskNzBankAccount("03-0152-0034568-001") });
   });
 
   // #1606（#1511 拆 3/3）：位数校验通过之后再查银行 / 支行范围
@@ -1508,9 +1510,11 @@ describe("/worker/me：收款银行账户（#1306）", () => {
         meActionArgs(bankForm("Test Worker", accountNumber), { Cookie: cookie }),
       )) as ActionData;
       expect(saved.data, accountNumber).toEqual({ intent: "bank", saved: true });
+      // 普通读取只回掩码（#1463）：库里规范化后的完整账号走解密入口核对。
       expect(
-        (await workerRouteState.repo!.getWorkerBankAccount("worker-1"))
-          ?.accountNumber,
+        (await workerRouteState.repo!.listWorkerBankAccountsForPayout()).find(
+          (account) => account.userId === "worker-1",
+        )?.accountNumber,
         accountNumber,
       ).toBe(stored);
     }
@@ -1560,7 +1564,7 @@ describe("/worker/me：收款银行账户（#1306）", () => {
         accountNumber,
       ).toMatchObject({
         accountName: STORED_NAME,
-        accountNumber: "03-0152-0034568-001",
+        accountNumberMasked: maskNzBankAccount("03-0152-0034568-001"),
       });
       // 旧账号不出现在返回值的任何层级：回填的只是 Worker 这次自己
       // 提交的东西。
@@ -1740,7 +1744,9 @@ describe("/worker/me：收款银行账户（#1306）", () => {
     expect(result.data).toEqual({ intent: "bank", saved: true });
     expect(
       await workerRouteState.repo!.getWorkerBankAccount("worker-3"),
-    ).toMatchObject({ accountNumber: "12-3456-7654367-000" });
+    ).toMatchObject({
+      accountNumberMasked: maskNzBankAccount("12-3456-7654367-000"),
+    });
     // 仍然没有资料：银行账户分支不碰 WorkerProfile。
     expect(await workerRouteState.repo!.getWorkerProfile("worker-3"))
       .toBeUndefined();

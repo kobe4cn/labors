@@ -9806,9 +9806,12 @@ test.describe.serial("主链路", () => {
     await expect(branchBadge).toHaveText(
       "Bank / branch number not in the register — verify before paying",
     );
-    // 打开页面只是读：仓库里的 Worker 账号行还在，没有被改掉。
+    // 打开页面只是读：仓库里的 Worker 账号行还在，没有被改掉（完整账号
+    // 走解密入口读，#1463 起普通读取只回掩码）。
     expect(
-      await repo.getWorkerBankAccount(financeConfirmedWorkerId),
+      (await repo.listWorkerBankAccountsForPayout()).find(
+        (account) => account.userId === financeConfirmedWorkerId,
+      ),
     ).toMatchObject({ accountNumber: "99-8888-7777777-000" });
     await batchTransferForm
       .getByLabel("Bank reference (optional, written to every line)")
