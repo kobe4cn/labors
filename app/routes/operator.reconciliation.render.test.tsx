@@ -87,7 +87,13 @@ const OVER_RECOVERED: Reconciliation = {
   },
 };
 
-function render(data: LoaderData["reconciliation"], lang: Lang = "en"): string {
+function render(
+  data: LoaderData["reconciliation"],
+  lang: Lang = "en",
+  workerNames: Record<string, string> = lang === "en"
+    ? { "worker-1": "Worker 1", "worker-2": "Worker 2" }
+    : { "worker-1": "工人 1", "worker-2": "工人 2" },
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.reconciliation",
@@ -103,11 +109,9 @@ function render(data: LoaderData["reconciliation"], lang: Lang = "en"): string {
           "routes/operator.reconciliation": {
             lang,
             reconciliation: data,
-            // 显示名由 loader 下发；这里手造，和字典里的预置名字一致。
-            workerNames:
-              lang === "en"
-                ? { "worker-1": "Worker 1", "worker-2": "Worker 2" }
-                : { "worker-1": "工人 1", "worker-2": "工人 2" },
+            // 显示名由 loader 下发（取名口径见名字口径一节）；这里手造，
+            // 默认和字典里的预置名字一致。
+            workerNames,
           },
         },
       }}
@@ -614,5 +618,70 @@ describe("对账页：zh-CN", () => {
       [...html.matchAll(/<h3\b[^>]*>([\s\S]*?)<\/h3>/g)].map((m) => text(m[1])),
     ).toEqual(["未结 < 0"]);
     expect(html).not.toContain("worker-2");
+  });
+});
+
+// 名字口径（#1689）：三处 Worker 名（PAYOUT_PENDING 按 Worker 分行、
+// Recovery 的「未结 < 0」、缺银行账户的待付）都按 loader 下发的
+// workerNames 逐格渲染——有 displayName 的姓名、非种子无显示名的 id
+// 本身都要原样出现，不出现「Unknown user」。取名顺序的选择逻辑在
+// loader 测试（operator.reconciliation.test.ts）与 helper 测试覆盖。
+describe("对账页：名字口径（#1689）", () => {
+  it("PAYOUT_PENDING 按 Worker 分行（数据行首格）：displayName 与 id 本身都按下发值渲染", () => {
+    const withName = render(CLEAN, "en", { "worker-1": "王大锤" });
+
+    expect(tables(withName)[0].rows.map((row) => row[0])).toEqual([
+      "王大锤",
+      "Total",
+    ]);
+    expect(withName).not.toContain("Unknown user");
+
+    const fallback = render(CLEAN, "en", { "worker-1": "w-x" });
+
+    expect(tables(fallback)[0].rows.map((row) => row[0])).toEqual([
+      "w-x",
+      "Total",
+    ]);
+    expect(fallback).not.toContain("Unknown user");
+  });
+
+  it("Recovery 的「未结 < 0」（工人金额表首格）：displayName 与 id 本身都按下发值渲染", () => {
+    const withName = render(OVER_RECOVERED, "en", { "worker-2": "王大锤" });
+
+    expect(tables(withName)[4].head).toEqual(["Worker", "Amount"]);
+    expect(tables(withName)[4].rows.map((row) => row[0])).toEqual(["王大锤"]);
+    expect(withName).not.toContain("Unknown user");
+
+    const fallback = render(OVER_RECOVERED, "en", { "worker-2": "w-x" });
+
+    expect(tables(fallback)[4].rows.map((row) => row[0])).toEqual(["w-x"]);
+    expect(fallback).not.toContain("Unknown user");
+  });
+
+  it("缺银行账户的待付（工人金额表首格）：displayName 与 id 本身都按下发值渲染", () => {
+    const withName = render(MISSING_ACCOUNT, "en", {
+      "worker-1": "王大锤",
+      "worker-2": "Worker 2",
+    });
+
+    expect(tables(withName)[4].head).toEqual(["Worker", "Amount"]);
+    expect(tables(withName)[4].rows.map((row) => row[0])).toEqual([
+      "王大锤",
+      "Worker 2",
+      "Total",
+    ]);
+    expect(withName).not.toContain("Unknown user");
+
+    const fallback = render(MISSING_ACCOUNT, "en", {
+      "worker-1": "w-x",
+      "worker-2": "w-y",
+    });
+
+    expect(tables(fallback)[4].rows.map((row) => row[0])).toEqual([
+      "w-x",
+      "w-y",
+      "Total",
+    ]);
+    expect(fallback).not.toContain("Unknown user");
   });
 });

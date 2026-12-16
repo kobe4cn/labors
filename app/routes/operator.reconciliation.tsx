@@ -17,7 +17,9 @@ import { requireOperator } from "../auth/session.server";
 import type { Cents } from "../core/money";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { reconcile, type ReconRow } from "../core/reconciliation";
-import { t, userNameKey, type Lang } from "../i18n";
+import { getServerRepository } from "../db/repository.server";
+import { loadUserNames } from "../operator/user-names";
+import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
 import { Card, CardHeader, CardTitle } from "../ui/card";
@@ -48,19 +50,18 @@ export async function loader({ request }: Route.LoaderArgs) {
     payouts,
     preview.missingBankAccount,
   );
-  // 显示名走 userNameKey 的静态映射，不查库（写法同 Recovery 处理页），
-  // 下发的是名字不是 id。Object.fromEntries 把每个 id 定义成自有属性，
-  // 叫 __proto__ 的 id 也不会落到对象原型上。
+  // Worker 名的取法（#1689）：displayName → 种子预置名 → id 本身，与
+  // 打款页共用 helper，三组的 Worker id 合并去重后一次批量取回。下发的是
+  // 名字不是 id。Object.fromEntries 把每个 id 定义成自有属性，叫
+  // __proto__ 的 id 也不会落到对象原型上。
   const workerIds = new Set([
     ...reconciliation.payoutPending.byWorker.map((row) => row.workerId),
     ...reconciliation.recovery.overRecovered.map((row) => row.workerId),
     ...reconciliation.missingBankAccount.byWorker.map((row) => row.workerId),
   ]);
+  const nameOf = await loadUserNames(getServerRepository(), workerIds, lang);
   const workerNames = Object.fromEntries(
-    [...workerIds].map((workerId) => [
-      workerId,
-      t(lang, userNameKey(workerId)),
-    ]),
+    [...workerIds].map((workerId) => [workerId, nameOf(workerId)]),
   );
   return { lang, reconciliation, workerNames };
 }

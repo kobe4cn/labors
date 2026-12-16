@@ -13,7 +13,8 @@
 // Worker 名与执行人的取法（#1396）：displayName → 种子账号的预置名 →
 // 用户 id 本身，非种子账号又没有姓名时显示 id（不显示「Unknown user」，
 // 手机号一概不显示）；用到的 id 合并去重后一次批量取回，不随行数与用户
-// 数逐个查。
+// 数逐个查。取名顺序抽在 app/operator/user-names.ts（#1689 起 Credential
+// 审核、Recovery、对账页共用同一份）。
 import { useState } from "react";
 import { data, Link, useFetcher, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.payouts";
@@ -28,7 +29,7 @@ import {
 import type { Cents } from "../core/money";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { isNothingToPayError } from "../core/marketplace";
-import type { PayoutBatchLine, PayoutLineStatus, User } from "../core/ports";
+import type { PayoutBatchLine, PayoutLineStatus } from "../core/ports";
 import {
   sumPayoutLinesByStatus,
   type PayoutLineTotals,
@@ -39,7 +40,8 @@ import { readFormData } from "../form.server";
 import { parseFreeText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
 import { singleString } from "../operator/category-form";
-import { t, userNameKey, type Lang, type MessageKey } from "../i18n";
+import { loadUserNames } from "../operator/user-names";
+import { t, type Lang, type MessageKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
@@ -137,18 +139,14 @@ export async function loader({ request }: Route.LoaderArgs) {
   for (const workerId of preview.missingBankAccount) {
     userIds.add(workerId);
   }
-  const users = await getServerRepository().getUsersByIds([...userIds]);
-  // 名字的取法见文件头注释（#1396）：displayName → 种子预置名 → id。
-  // users 里没查到的 id（不存在或形状非法）取不到 displayName，回落按
-  // userNameKey 的 unknown 键判断后显示 id 本身。
-  const displayNameFor = (id: string): string => {
-    const name = users.get(id)?.displayName;
-    if (name !== undefined && name.length > 0) {
-      return name;
-    }
-    const key = userNameKey(id);
-    return key === "common.user.unknown" ? id : t(lang, key);
-  };
+  // 名字的取法见文件头注释（#1396），helper 在 app/operator/user-names.ts
+  //（#1689 起 Credential 审核、Recovery、对账页共用）：users 里没查到的
+  // id（不存在或形状非法）取不到 displayName，回落到 id 本身。
+  const displayNameFor = await loadUserNames(
+    getServerRepository(),
+    userIds,
+    lang,
+  );
   const toRowLine = (
     line: { workerId: string; amount: Cents; recovered?: Cents },
     status?: PayoutLineStatus,

@@ -93,6 +93,7 @@ const NEW_PAYOUT = { at: NOW, operatorId: "operator-1" };
  *  银行账户。没有别的——查库次数不随 Worker 数增长。 */
 const REPO_METHODS = [
   "getUser",
+  "getUsersByIds",
   "listLedgerEntries",
   "listPayoutLines",
   "listPayouts",
@@ -241,7 +242,7 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
     expect(data.workerNames).toEqual({ "worker-1": "Worker 1" });
   });
 
-  it("显示名按界面语言取：zh-CN 的 cookie 下发中文名，非预置账号回落到「未知用户」", async () => {
+  it("显示名按界面语言取：zh-CN 的 cookie 下发中文名，非预置账号回落到 id 本身（#1689）", async () => {
     const { operatorReconciliation } = await loadRoute();
     const cookie = await loginFinance();
     const langCookie = await serializeLangCookie("zh-CN");
@@ -258,9 +259,31 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
     expect(data.lang).toBe("zh-CN");
     expect(data.workerNames).toEqual({
       "worker-1": t("zh-CN", userNameKey("worker-1")),
-      w9: t("zh-CN", userNameKey("w9")),
+      w9: "w9",
     });
-    expect(data.workerNames).toEqual({ "worker-1": "工人 1", w9: "未知用户" });
+    expect(data.workerNames).toEqual({ "worker-1": "工人 1", w9: "w9" });
+  });
+
+  it("有 displayName 的 Worker：workerNames 显示 displayName，不再是种子预置名（#1689）", async () => {
+    const { operatorReconciliation } = await loadRoute();
+    const cookie = await loginFinance();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await state.repo!.updateUserDisplayName("worker-1", "Alice");
+    await state.repo!.savePayoutWithLines(
+      NEW_PAYOUT,
+      [pendingLine("worker-1", 10_000)],
+      [],
+    );
+
+    const data = await operatorReconciliation.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+
+    expect(data.workerNames).toEqual({ "worker-1": "Alice" });
   });
 
   it("批次行是 pending、账本里却没有 PAYOUT_PENDING 条目：只有 PAYOUT_PENDING 组有差异，其余三组是 0", async () => {
@@ -365,7 +388,7 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
       total: 500,
     });
     expect(data.workerNames).toEqual({
-      w1: "Unknown user",
+      w1: "w1",
       "worker-2": "Worker 2",
     });
   });
@@ -596,10 +619,12 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
       expect(withThree.names).toEqual({
         "worker-1": "Worker 1",
         "worker-2": "Worker 2",
-        "worker-3": "Unknown user",
+        "worker-3": "worker-3",
       });
       expect(withOne.calls).toEqual(withThree.calls);
       // previewPayout 固定两次查询（账本、银行账户），加上对账自己的三次。
+      // Worker 名（#1689）合并去重后一次批量取回，不随 Worker 数增长。
+      expect(withThree.calls.getUsersByIds).toBe(1);
       expect(withThree.calls.listWorkerBankAccounts).toBe(1);
       expect(withThree.calls.listLedgerEntries).toBe(2);
       expect(withThree.calls.listPayoutLines).toBe(1);

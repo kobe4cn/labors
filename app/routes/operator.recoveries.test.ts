@@ -16,6 +16,7 @@ import {
   InMemoryRepository,
 } from "../core/fakes";
 import { PRESET_CATEGORIES } from "../core/category";
+import { countingProxy } from "../test/counting-proxy";
 import { formatDateTime } from "../i18n/datetime";
 
 const state = vi.hoisted(() => ({
@@ -376,6 +377,68 @@ describe("/operator/recoveries loader：列表数据", () => {
       reason: "协商减免",
       at: formatDateTime(NOW, "en"),
     });
+  });
+
+  // 名字口径（#1689）：displayName → 种子预置名 → id 本身，与打款页
+  // 共用 helper（app/operator/user-names.ts）。
+  it("有 displayName 的 Worker：行显示 displayName，不再是种子预置名", async () => {
+    const { operatorRecoveries } = await loadRoutes();
+    const cookie = await financeCookie();
+    await state.repo!.createUser({
+      id: "worker-2",
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await state.repo!.updateUserDisplayName("worker-2", "Alice");
+    await seedDebt("worker-2");
+
+    const data = await operatorRecoveries.loader(
+      recoveriesLoaderArgs({ Cookie: cookie }),
+    );
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.workerId).toBe("worker-2");
+    expect(data.rows[0]!.workerName).toBe("Alice");
+  });
+
+  it("非种子账号没有 displayName：行显示 id 本身，不显示「Unknown user」", async () => {
+    const { operatorRecoveries } = await loadRoutes();
+    const cookie = await financeCookie();
+    await state.repo!.createUser({
+      id: "worker-3",
+      phone: "+64210000013",
+      role: "worker",
+    });
+    await seedDebt("worker-3");
+
+    const data = await operatorRecoveries.loader(
+      recoveriesLoaderArgs({ Cookie: cookie }),
+    );
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.workerId).toBe("worker-3");
+    expect(data.rows[0]!.workerName).toBe("worker-3");
+    expect(JSON.stringify(data)).not.toContain("Unknown user");
+  });
+
+  it("查库次数固定：欠款 Worker 的用户一次批量取回，getUsersByIds 只调 1 次，不随 Worker 数增长（#1689）", async () => {
+    const { operatorRecoveries } = await loadRoutes();
+    const cookie = await financeCookie();
+    await seedDebt("worker-1");
+    await state.repo!.createUser({
+      id: "worker-3",
+      phone: "+64210000013",
+      role: "worker",
+    });
+    await seedDebt("worker-3");
+
+    // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    await operatorRecoveries.loader(recoveriesLoaderArgs({ Cookie: cookie }));
+
+    expect(counted.calls.getUsersByIds).toBe(1);
   });
 });
 

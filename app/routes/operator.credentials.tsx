@@ -26,11 +26,12 @@ import {
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t, userNameKey } from "../i18n";
+import { t } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { parseExpiryDate } from "../operator/credential-review-form";
 import { singleString } from "../operator/category-form";
+import { loadUserNames } from "../operator/user-names";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
@@ -69,11 +70,18 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 要能列出来，回落显示 typeId。
   const namesOf = (typeId: string) =>
     types.find((type) => type.id === typeId)?.names;
+  // Worker 名的取法（#1689）：displayName → 种子预置名 → id 本身，
+  // 与打款页共用 helper；待审行的 Worker id 去重后一次批量取回。
+  const workerName = await loadUserNames(
+    repo,
+    pending.map((credential) => credential.workerId),
+    lang,
+  );
   const rows: CredentialRow[] = pending.map((credential) => {
     const names = namesOf(credential.typeId);
     return {
       id: credential.id,
-      workerName: t(lang, userNameKey(credential.workerId)),
+      workerName: workerName(credential.workerId),
       typeName:
         names === undefined
           ? credential.typeId
