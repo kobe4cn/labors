@@ -397,6 +397,38 @@ npm run operator:create -- +6421xxxxxxx "姓名" finance
   `/operator/jobs`；`finance` 权限另能开打款页 `/operator/payouts`，
   `general` 打开是 403。
 
+## 告警总表
+
+全部 CloudWatch 告警的索引：告警名（`…` 是 `${var.project}-${var.environment}-`
+前缀）→ 含义 → 第一步处理 → 所在 tf 文件。告警都经同一个 SNS 主题发
+邮件，触发与恢复各发一封，订阅与确认邮件见
+[「运维告警（ops-alert）」](#运维告警ops-alert)；ops-alert 各 key 的
+完整说明见[「运维告警（ops-alert）」](#运维告警ops-alert)一节的对应小节。
+
+| 告警名 | 含义 | 第一步处理 | 所在 tf 文件 |
+| --- | --- | --- | --- |
+| `…-ops-alert-payment-failed-refund-error` | 付款失败后的自动全额退款抛错 | [小节](#告警-ops-alert-payment-failed-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-failed-refunded` | 付款失败后钱又到账，已自动全额退回 | [小节](#告警-ops-alert-payment-failed-refunded)：不用处理，留作对账证据 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-fallback-mismatch` | 无 intent 时按事件补写，金额/币种/customer 对不上 | [小节](#告警-ops-alert-payment-fallback-mismatch)：到 Stripe 后台核对，不是本单的钱原路退款 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-intent-mismatch` | webhook 回传的 intent 与本单付款记录对不上 | [小节](#告警-ops-alert-payment-intent-mismatch)：按 `intentId` 到 Stripe 后台确认归属，扣错的原路退款 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-intent-replay-conflict` | 重放补存 intent 被别的写入方抢先 | [小节](#告警-ops-alert-payment-intent-replay-conflict)：核对已存 intent 与本单状态一致就不用处理 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-intent-replay-error` | 重放调网关或落库的其他错误 | [小节](#告警-ops-alert-payment-intent-replay-error)：按 `error=` 看原因，持续出现再人工介入 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-intent-replay-expired` | 重放窗口过了还没补存成功，已停止重放 | [小节](#告警-ops-alert-payment-intent-replay-expired)：到 Stripe 后台按 jobId 找意图，人工补记推进或标失败 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-reconcile-amount-mismatch` | 超时对账找回的意图金额与付款记录不一致 | [小节](#告警-ops-alert-payment-reconcile-amount-mismatch)：核对实际金额与归属，多收的人工退回 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-reconcile-error` | 超时对账推进抛错 | [小节](#告警-ops-alert-payment-reconcile-error)：按 `error=` 看原因，每轮都出现要人工介入 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-reconcile-no-intent` | 超时对账时记录与网关都没有已扣款的意图 | [小节](#告警-ops-alert-payment-reconcile-no-intent)：确认没扣款就让它走正常的过期失败 | `infra/monitoring.tf` |
+| `…-ops-alert-scheduler-health-error` | 健康检查命令自己抛错（多半连不上库） | [小节](#告警-ops-alert-scheduler-health-error)：先查数据库连通性与迁移 | `infra/monitoring.tf` |
+| `…-ops-alert-scheduler-unhealthy` | 调度进程没在推进（连续 2 次不健康） | [小节](#告警-ops-alert-scheduler-unhealthy)：看 scheduler 任务数与 `system_state.last_advanced_at` | `infra/monitoring.tf` |
+| `…-ops-alert-stripe-collection-disabled` | 收款开关因配置错误被关掉 | [小节](#告警-ops-alert-stripe-collection-disabled)：按 `reason=` 换上正确的 live 密钥并重启 | `infra/monitoring.tf` |
+| `…-ops-alert-stripe-webhook-signature-invalid` | webhook 签名验证失败（阈值 10，零星几行多半是扫描器） | [小节](#告警-ops-alert-stripe-webhook-signature-invalid)：持续出现时核对 `STRIPE_WEBHOOK_SECRET` | `infra/monitoring.tf` |
+| `alb-5xx-ratio` | 5xx 占请求量比例连续 2 轮超阈值 | [小节](#告警-alb-5xx-ratio)：先区分 ELB 5xx（入口层）与 target 5xx（应用报错） | `infra/monitoring-alb.tf` |
+| `alb-unhealthy-hosts` | 有 target 连续 5 分钟不健康 | [小节](#告警-alb-unhealthy-hosts)：先查库与 Web 日志里的 `[healthz]` 失败行 | `infra/monitoring-alb.tf` |
+| `alb-no-healthy-hosts` | 健康 target 少于 1，整站请求会 5xx | [小节](#告警-alb-no-healthy-hosts)：查库、ECS 服务事件，必要时回滚最近部署 | `infra/monitoring-alb.tf` |
+| `scheduler-health-missing` | 健康检查 15 分钟没有输出（规则没跑或 RunTask 失败） | [「调度进程健康检查（#790）」](#调度进程健康检查790)的「无输出」条：查 EventBridge 规则与 RunTask | `infra/monitoring-scheduler.tf` |
+| `rds-free-storage-low` | 剩余存储低于初始分配的 20% | [小节](#告警-rds-free-storage-low)：看 FreeStorageSpace 增长趋势，接近扩容上限提前扩容 | `infra/monitoring-rds.tf` |
+| `rds-cpu-high` | CPU 平均连续 15 分钟高于 80% | [小节](#告警-rds-cpu-high)：看 Performance Insights 定位慢查询 | `infra/monitoring-rds.tf` |
+| `rds-connections-high` | 连接数高于估算 max_connections 的 80% | [小节](#告警-rds-connections-high)：数 Web 任务 × Pool 连接 + 调度进程，与 max_connections 核对 | `infra/monitoring-rds.tf` |
+
 ## 运维告警（ops-alert）
 
 服务端异常告警走 CloudWatch：代码里每个 `opsAlert("<key>")`（
@@ -578,6 +610,48 @@ target 组里出现了不健康 target，连续 5 分钟没恢复（容忍滚动
 第一步处理：同上先查库和 Web 日志里的 `[healthz]` 失败行；库正常的话
 看 ECS 服务事件——是不是部署卡住（新任务没通过健康检查）或任务数掉
 到 0，必要时回滚最近的部署。
+
+## RDS 告警（#1743）
+
+数据库（RDS PostgreSQL，`infra/rds.tf`）的存储、CPU、连接数告警在
+`infra/monitoring-rds.tf`，走与 ops-alert 同一个 SNS 主题发邮件，触发与
+恢复各发一封；订阅与确认邮件见[「运维告警（ops-alert）」](#运维告警ops-alert)
+一节，这里不重复。全部告警的索引见[「告警总表」](#告警总表)。
+三条告警缺数据都按 missing（不算违规）处理：实例停了、删了这三条不会
+响，那种「整站不可用」的情况由 ALB 的两条健康告警兜住。
+
+### 告警 `rds-free-storage-low`
+
+剩余存储（FreeStorageSpace）低于初始分配存储的 20%（按
+`db_allocated_storage` 折成字节）。存储开了自动扩容
+（`max_allocated_storage`），但要等剩余不足 10% 才触发扩容，这条 20%
+的告警会先响，留出人工介入的时间；阈值按初始分配算，实际分配涨了阈值
+不跟着漂。
+第一步处理：看 CloudWatch 里 FreeStorageSpace 的增长趋势——平缓下降是
+数据量在涨，接近 `db_max_allocated_storage`（默认 100 GiB）上限就提前
+人工扩容或清理；骤降、反复波动多半是日志或临时表膨胀，到库里查大表、
+长事务与膨胀的索引。
+
+### 告警 `rds-cpu-high`
+
+CPU 平均使用率连续 3 轮（各 5 分钟，共 15 分钟）高于 80%。短尖峰
+（备份、迁移、一次性批量任务）不告警，持续高负载才响。
+第一步处理：看 RDS 的 Performance Insights（或开慢查询日志）定位吃
+CPU 的查询——缺索引、全表扫描、长事务堆积；负载确实来自业务增长就升
+实例规格（换 `db_instance_class` 记得同步 `monitoring-rds.tf` 里连接数
+告警的内存映射）。
+
+### 告警 `rds-connections-high`
+
+连接数（DatabaseConnections）高于估算 max_connections 的 80%。没建
+参数组，max_connections 是 PG 默认公式
+`LEAST(DBInstanceClassMemory/9531392, 5000)`，阈值按实例规格的标称内存
+代入公式再打八折（DBInstanceClassMemory 略小于标称内存，算是偏高估，
+阈值就略宽松）。
+第一步处理：数一下连接从哪来——Web 每个任务的 pg Pool 默认 10 个连接
+×任务数，加上调度进程与 oneoff 任务的连接，与 max_connections（
+`db.t4g.micro` 约 112，阈值 90）核对；连接确实快耗尽就调小 Pool、缩
+任务数或升实例规格，升规格要同步内存映射。
 
 ## Stripe 收款配置（#1180）
 
