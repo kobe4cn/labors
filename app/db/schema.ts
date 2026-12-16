@@ -178,6 +178,13 @@ export const jobs = pgTable("jobs", {
     mode: "date",
   }),
   /**
+   * 过期提醒已尝试、但一条都没送达的轮数（#1533）：≥3 视为已放弃。
+   * 旧 Job 视为 0（notNull + default），0 读回不放键。
+   */
+  expiryReminderAttempts: integer("expiry_reminder_attempts")
+    .notNull()
+    .default(0),
+  /**
    * 新 Job 短信推送已执行的时间（#825）：NULL = 还没推过，一个 Job
    * 只推一轮。写法照上面的 expiryReminderSentAt（#392）。
    */
