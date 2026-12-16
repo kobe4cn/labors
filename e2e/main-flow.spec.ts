@@ -7990,6 +7990,66 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // #1689（票面 Browser check 的沉淀）：审核页 Worker 名改用共用 helper，
+  // 按 displayName → 种子预置名 → 用户 id 取，不再显示「Unknown user」，
+  // 也不下发手机号。现建两个非种子 Worker（一个设了姓名、一个没有），各造
+  // 一条 pending 申请（类型不同，按提交时间先后排）。接 #497 的用例：队列
+  // 此刻为空，本 context 登录的是 operator-2（general，两档都能开审核页）；
+  // 单跑时落在 /login 才补登录。收尾把两条申请驳回，队列恢复为空，后面的
+  // 用例不受影响。
+  test("Operator 审核 Credential：Worker 名按 displayName → 用户 id 显示，没有 Unknown user 和手机号（#1689）", async () => {
+    const page = operatorPage!;
+    const named = await repo.createUser({ phone: "+64210000981", role: "worker" });
+    const unnamed = await repo.createUser({ phone: "+64210000982", role: "worker" });
+    await repo.updateUserDisplayName(named.id, "Aroha Ngata");
+    const suffix = Date.now().toString(36);
+    const namedCredential = await submitE2eCredential(
+      named.id,
+      "electrician",
+      `E2E-NAMED-${suffix}`,
+    );
+    const unnamedCredential = await submitE2eCredential(
+      unnamed.id,
+      "plumber",
+      `E2E-UNNAMED-${suffix}`,
+    );
+    try {
+      await page.goto("/operator/credentials");
+      if (new URL(page.url()).pathname === "/login") {
+        await login(page, "+64210000005", "/operator/credentials");
+      }
+      // 每条申请一个 <dl>（Worker / Credential / Licence no. 三组 dt+dd）：
+      // 按「Credential」的 <dd> 找到这条申请，再取「Worker」那组的 <dd>
+      //（按元素定位，不在整页文本里搜字）。
+      const workerOf = (typeName: string) =>
+        page
+          .locator("dl")
+          .filter({ has: page.locator("dd", { hasText: new RegExp(`^${typeName}$`) }) })
+          .locator("div")
+          .filter({ has: page.locator("dt", { hasText: /^Worker$/ }) })
+          .locator("dd");
+      await expect(workerOf("Licensed Electrician")).toHaveText("Aroha Ngata");
+      await expect(workerOf("Licensed Plumber")).toHaveText(unnamed.id);
+
+      const main = page.getByRole("main");
+      await expect(main.getByText("Unknown user")).toHaveCount(0);
+      const mainText = await main.innerText();
+      for (const fragment of ["+6421", "021 000", "0000981", "0000982"]) {
+        expect(mainText).not.toContain(fragment);
+      }
+    } finally {
+      for (const credential of [namedCredential, unnamedCredential]) {
+        await repo.reviewCredential(credential.id, {
+          status: "rejected",
+          reviewedBy: "operator-2",
+          reviewedAt: new Date(),
+        });
+      }
+    }
+    await page.reload();
+    await expect(page.getByText("No pending applications.")).toBeVisible();
+  });
+
   // #385（导航「我的」入口与顶栏标题）：/worker/jobs 顶栏标题是 Jobs、
   // 底部导航「我的」是链接；点进去后 URL、顶栏标题与当前项都切到「我的」。
   test("Worker 外壳导航：「我的」链接到 /worker/me，顶栏标题随页面切换（#385）", async () => {
