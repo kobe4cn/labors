@@ -31,8 +31,36 @@ export function notificationHref(
       // 本单当事人，这里只凭事件里的 assignmentId 拼地址。
       return `/assignments/${event.assignmentId}/chat`;
     case "newJobAvailable":
-      // Worker 的跳转按 #539 的 decided 评论：先回本页。
-      return null;
+      // Worker 直达 Job 详情去 Grab（#1534 的决定，作废 #539 的「先回
+      // 本页」）；详情页自己处理单已被抢、看不到或不存在的情形。单还在
+      // 推送窗口内时可能已被抢走，所以这里只凭事件里的 jobId 拼地址、
+      // 不查库。Requester 收不到，保底回本页。
+      return role === "worker" ? `/worker/jobs/${event.jobId}` : null;
+    case "variationProposed":
+      // Variation 提议（#1778）只发给 Requester：直达 Job 详情的
+      // Variation 区块；Worker 一侧收不到，保底回本页。
+      return role === "requester"
+        ? `/requester/jobs/${event.jobId}#variation`
+        : null;
+    case "variationResponded":
+      // 回复结果只发给 Worker：直达 Assignment 详情。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
+    case "disputeOpened":
+    case "disputeResolved":
+      // Dispute 开庭与裁决（#1778）双方都收：各跳各的本单详情页。
+      return role === "requester"
+        ? `/requester/jobs/${event.jobId}`
+        : `/worker/assignments/${event.assignmentId}`;
+    case "credentialReviewed":
+      // 核验结果只发给 Worker：回资质列表看状态（页面自己逐条展示，
+      // credentialId 不进地址）。Requester 收不到，保底回本页。
+      return role === "worker" ? "/worker/credentials" : null;
+    case "assignmentAbandoned":
+      // 放弃（Abandonment，#1778）只发给 Requester：Job 重新回到可抢
+      // 状态，回 Job 详情。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "evidenceRejected":
       // 打回（#1117）只发给本单 Worker：直达 Assignment 详情看打回
       // 理由与照片；Requester 一侧收不到，保底回本页。
@@ -85,6 +113,24 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.jobPaymentSucceeded";
     case "paymentVerificationRequired":
       return "notifications.event.paymentVerificationRequired";
+    case "variationProposed":
+      return "notifications.event.variationProposed";
+    case "variationResponded":
+      // 已批准 / 已拒绝各一条文案（#1778）。
+      return event.approved
+        ? "notifications.event.variationRespondedApproved"
+        : "notifications.event.variationRespondedRejected";
+    case "disputeOpened":
+      return "notifications.event.disputeOpened";
+    case "disputeResolved":
+      return "notifications.event.disputeResolved";
+    case "credentialReviewed":
+      // 已通过 / 被驳回各一条文案；不带类型名、执照号和照片（#1778）。
+      return event.verified
+        ? "notifications.event.credentialReviewedVerified"
+        : "notifications.event.credentialReviewedRejected";
+    case "assignmentAbandoned":
+      return "notifications.event.assignmentAbandoned";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;
