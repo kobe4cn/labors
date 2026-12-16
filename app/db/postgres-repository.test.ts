@@ -718,13 +718,36 @@ describePg("迁移", () => {
 
       // ① 守卫：有未加密的行就 RAISE EXCEPTION，文案完整比对。失败后事务
       // 已中止，SAVEPOINT 把失败包住，回滚到保存点后事务还能继续。
+      const guardError = {
+        message:
+          "worker_bank_accounts 有未加密的行，先运行 npm run db:reencrypt-bank-accounts",
+        code: "P0001",
+      };
       await client.query("SAVEPOINT before_guard");
-      await expect(
-        client.query(statements[0] as string),
-      ).rejects.toThrow(
-        "worker_bank_accounts 有未加密的行，先运行 npm run db:reencrypt-bank-accounts",
+      await expect(client.query(statements[0] as string)).rejects.toMatchObject(
+        guardError,
       );
       await client.query("ROLLBACK TO SAVEPOINT before_guard");
+      // 守卫的每个分支单独实测（#1669 验收补充）：只缺密文、只缺掩码、
+      // 密文或掩码是空串（旧 CLI 把空串也当未加密）都要中止。
+      for (const [ciphertext, masked] of [
+        [null, "12-••••"],
+        ["v1:guard", null],
+        ["", "12-••••"],
+        ["v1:guard", ""],
+      ] as const) {
+        await client.query("SAVEPOINT guard_branch");
+        await client.query(
+          `UPDATE worker_bank_accounts
+           SET account_number_ciphertext = $1, account_number_masked = $2
+           WHERE user_id = 'migration-bank-plain'`,
+          [ciphertext, masked],
+        );
+        await expect(
+          client.query(statements[0] as string),
+        ).rejects.toMatchObject(guardError);
+        await client.query("ROLLBACK TO SAVEPOINT guard_branch");
+      }
 
       // 守卫中止 = 后面的 SET NOT NULL / DROP 都没跑：明文列和它的值还在。
       const before = await client.query<{ account_number: string }>(
@@ -759,7 +782,7 @@ describePg("迁移", () => {
       expect(nullable.get("account_number_ciphertext")).toBe("NO");
       expect(nullable.get("account_number_masked")).toBe("NO");
     } finally {
-      await client.query("ROLLBACK");
+      await client.query("ROLLBACK").catch(() => {});
       client.release();
     }
   });
@@ -8599,13 +8622,16 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
   });
 
   it("锁行后重新判断：Web 端并发写入了当前版本密文，脚本等锁后跳过这一行、不覆盖", async () => {
-    // 候选行：v1 密文（当前版本是 2，本来要被轮换）。
-    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", KEYS_V2_FIRST);
+    // 候选行：v1 密文（当前版本是 2，本来要被轮换）。先用 beforeEach 的
+    // KEYS_V1 加密再切到 V2 在前——反过来生成的就是 v2 密文，进不了候选
+    // 查询，脚本不等锁，用例对「锁后重判」恒绿（#1669 验收补充）。
     const staleCiphertext = encryptBankAccountNumber(
       "reencrypt-race-1",
       ACCOUNT_A,
     );
+    expect(staleCiphertext.startsWith("v1:")).toBe(true);
     await insertBankRow("reencrypt-race-1", staleCiphertext, maskNzBankAccount(ACCOUNT_A));
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", KEYS_V2_FIRST);
     const webCiphertext = encryptBankAccountNumber(
       "reencrypt-race-1",
       ACCOUNT_B,
@@ -8628,8 +8654,25 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
       );
       // 脚本此时取到的候选里还有这一行（未提交的写入对它不可见），处理时
       // 卡在行锁上。
+      const webPid = (
+        await web.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
       const running = reencryptBankAccounts(pool);
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      // 确认脚本真的卡在这一行的锁上再提交（不靠固定等待）：候选行不对
+      // 时脚本不会等锁，这里超时变红。
+      await vi.waitFor(
+        async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> $1
+               AND wait_event_type = 'Lock'`,
+            [webPid],
+          );
+          expect(rows[0].n).toBe(1);
+        },
+        { timeout: 5_000 },
+      );
       await web.query("COMMIT");
 
       const result = await running;
