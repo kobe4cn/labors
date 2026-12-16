@@ -9,3 +9,15 @@ vpc_cidr           = "10.0.0.0/16"
 az_count           = 2
 app_port           = 3000
 single_nat_gateway = true
+
+# 3b：应用运行层。无默认值的三个必须填，其余按需改。
+image_tag                = "replace-me"
+photo_bucket_name        = "labors-photos-example"
+stripe_publishable_key   = "pk_live_replace_me"
+web_min_tasks            = 2
+web_max_tasks            = 4
+web_cpu_target           = 60
+log_retention_days       = 30
+ecr_keep_images          = 20
+sms_region               = "ap-southeast-2"
+sms_origination_identity = ""

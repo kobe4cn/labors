@@ -1,9 +1,11 @@
-// Worker 的「收入」页（#686 拆 1/3，只读）：汇总四个数（锁定中、待打款、
-// 未结 Recovery、已打款累计）与本人的 Payout 记录（倒序）。汇总口径在
-// app/worker/earnings.ts 的纯函数里，loader 只取数（listAssignments /
-// listLedgerEntries / listPayouts）并只下发它的返回对象加 lang——账本
-// 条目、余额表、批次的 reference / operatorId 都不下发（金额是敏感数
-// 据，也不写日志）。多实例约定：不缓存，每次请求现算。
+// Worker 的「收入」页（#686 拆 1/3，只读）：汇总五个数（锁定中、待打款、
+// 转账中、未结 Recovery、已打款累计）与本人的 Payout 记录（倒序，含新
+// 批次的批次行）。汇总口径在 app/worker/earnings.ts 的纯函数里，loader
+// 只取数（listAssignments / listLedgerEntries / listPayouts，批次行走
+// listPayoutLinesForWorker 的掩码读法，ADR 0015）并只下发它的返回对象
+// 加 lang——账本条目、余额表、批次的 reference / operatorId、完整账号
+// 都不下发（金额是敏感数据，也不写日志）。多实例约定：不缓存，每次请
+// 求现算。
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.earnings";
 
@@ -23,12 +25,14 @@ import { workerEarnings } from "../worker/earnings";
 
 /** loader 下发给组件的 Payout 行：时间在服务端按界面语言格式化；金额仍
  *  下发 cents，由 Money 统一加 NZ$ 前缀。recovered 有才写（老批次或没有
- *  扣回时没有这个键，页面不显示这一列的值）。 */
+ *  扣回时没有这个键，页面不显示这一列的值）。字段白名单：批次行的掩码
+ *  账号与 payableEntryIds 不进这里。 */
 type PayoutRow = {
   id: string;
   at: string;
   amount: number;
   recovered?: number;
+  status: "pending" | "paid";
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -36,21 +40,24 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request, { user });
   const repo = getServerRepository();
-  const [assignments, ledgerEntries, payouts] = await Promise.all([
+  const [assignments, ledgerEntries, payouts, batchLines] = await Promise.all([
     repo.listAssignments(),
     repo.listLedgerEntries(),
     repo.listPayouts(),
+    repo.listPayoutLinesForWorker(user.id),
   ]);
   const earnings = workerEarnings(
     user.id,
     assignments,
     ledgerEntries,
     payouts,
+    batchLines,
   );
   return {
     lang,
     locked: earnings.locked,
     payable: earnings.payable,
+    inTransfer: earnings.inTransfer,
     recoveryOutstanding: earnings.recoveryOutstanding,
     recoveryNextDeduction: earnings.recoveryNextDeduction,
     paidTotal: earnings.paidTotal,
@@ -59,6 +66,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       at: formatDateTime(payout.at, lang),
       amount: payout.amount,
       ...(payout.recovered !== undefined ? { recovered: payout.recovered } : {}),
+      status: payout.status,
     })),
   };
 }
@@ -74,6 +82,7 @@ export default function WorkerEarningsPage() {
     lang,
     locked,
     payable,
+    inTransfer,
     recoveryOutstanding,
     recoveryNextDeduction,
     paidTotal,
@@ -108,6 +117,12 @@ export default function WorkerEarningsPage() {
         ),
     });
   }
+  // 状态列常驻（#1705）：新批次的行带状态，老批次按已转账显示。
+  columns.push({
+    key: "status",
+    header: t(lang, "worker.earnings.payouts.column.status"),
+    render: (row) => t(lang, `worker.earnings.payouts.status.${row.status}`),
+  });
 
   return (
     <div className="flex flex-col gap-6">
@@ -120,6 +135,11 @@ export default function WorkerEarningsPage() {
         <StatCard
           label={t(lang, "worker.earnings.payable")}
           value={<Money cents={payable} lang={lang} />}
+        />
+        {/* 转账中总是显示（#1705）：已入待转账批次、财务还没登记的钱 */}
+        <StatCard
+          label={t(lang, "worker.earnings.inTransfer")}
+          value={<Money cents={inTransfer} lang={lang} />}
         />
         {/* 没有欠款时不渲染这一项（#686 口径） */}
         {recoveryOutstanding > 0 ? (

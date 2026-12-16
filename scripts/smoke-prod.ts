@@ -756,6 +756,9 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/account",
       // Stripe webhook（#860）：只有 action 的资源路由，GET 返回 4xx、无 body。
       "/payments/stripe/webhook",
+      // 公开法务页（#1717）：未登录可访问，正文是占位文案，不含业务数据。
+      "/privacy",
+      "/terms",
       "/no-such-page",
     ];
     const routeConfig = await readFile(join(ROOT, "app", "routes.ts"), "utf8");

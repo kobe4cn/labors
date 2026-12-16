@@ -29,3 +29,51 @@ output "rds_security_group_id" {
   description = "RDS 安全组 id。"
   value       = aws_security_group.rds.id
 }
+
+# ── 3b：应用运行层（ECR / ALB / ECS / Secrets Manager）────────────────
+
+output "ecr_repository_url" {
+  description = "ECR 仓库地址，构建推送镜像用。"
+  value       = aws_ecr_repository.app.repository_url
+}
+
+output "alb_dns_name" {
+  description = "ALB 的 DNS 名：域名（不在 Route53 时）CNAME 或 Alias 指向它。"
+  value       = aws_lb.app.dns_name
+}
+
+output "acm_validation_records" {
+  description = "ACM 证书的 DNS 验证记录：域名托管位置未定，由人拿到 DNS 服务商加上，验证通过后 apply 才能走完。"
+  value = {
+    for dvo in aws_acm_certificate.app.domain_validation_options : dvo.domain_name => {
+      name  = dvo.resource_record_name
+      type  = dvo.resource_record_type
+      value = dvo.resource_record_value
+    }
+  }
+}
+
+output "app_secret_arn" {
+  description = "应用敏感变量的 secret ARN：12 个键的值由人在控制台填，不进 state。"
+  value       = aws_secretsmanager_secret.app.arn
+}
+
+output "ecs_cluster_name" {
+  description = "ECS 集群名，run-task 与查看服务用。"
+  value       = aws_ecs_cluster.app.name
+}
+
+output "web_service_name" {
+  description = "Web 服务名。"
+  value       = aws_ecs_service.web.name
+}
+
+output "scheduler_service_name" {
+  description = "调度进程服务名。"
+  value       = aws_ecs_service.scheduler.name
+}
+
+output "oneoff_task_definition_family" {
+  description = "一次性任务定义的 family：跑迁移与运营账号命令时 run-task --overrides 用它。"
+  value       = aws_ecs_task_definition.oneoff.family
+}
