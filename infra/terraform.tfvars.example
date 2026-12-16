@@ -27,3 +27,9 @@ sms_origination_identity = ""
 db_multi_az              = false
 db_backup_retention_days = 14
 photo_bucket_versioning  = false
+
+# 允许读应用 secret 的人工运维身份（#1429，secret_admin_principal_arns）。
+# apply 前必须填：resource policy 把名单外的 GetSecretValue 全部 Deny，
+# 空名单会把人锁在外面。填执行 terraform apply、在控制台填 secret 值、
+# 本机跑轮换 CLI 的身份；ARN 里不带真实账号 id。
+secret_admin_principal_arns = ["arn:aws:iam::<ACCOUNT_ID>:role/ops"]

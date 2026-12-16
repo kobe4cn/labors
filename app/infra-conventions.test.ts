@@ -13,6 +13,8 @@ import { describe, expect, it } from "vitest";
 
 const infraUrl = new URL("../infra/", import.meta.url);
 const infraPath = fileURLToPath(infraUrl);
+const docsUrl = new URL("../docs/", import.meta.url);
+const docsPath = fileURLToPath(docsUrl);
 
 // 参加约定扫描的文件：infra/ 下全部文件（3b / 3c 的任务定义模板、JSON、
 // 脚本也要扫），只跳过 .terraform/（init 后的插件缓存目录）。
@@ -25,6 +27,28 @@ function listInfraFiles(): string[] {
 
 function listTfFiles(): string[] {
   return listInfraFiles().filter((file) => file.endsWith(".tf"));
+}
+
+// docs/（runbook、ADR、research、uat）同样不许出现真实密钥值：runbook
+// 里的操作命令要是被人把真实密钥贴进去，仓库就泄了。
+function listDocFiles(): string[] {
+  return readdirSync(docsUrl, { encoding: "utf8", recursive: true })
+    .filter((entry) => statSync(new URL(entry, docsUrl)).isFile())
+    .map((entry) => fileURLToPath(new URL(entry, docsUrl)));
+}
+
+/**
+ * docs/ 扫描（#1429）：只按值形状找真实密钥（账号 id、带账号的 ARN、
+ * access key、银行密钥），裸前缀与域名不算。
+ */
+export function findSecretValues(text: string): string[] {
+  const findings: string[] = [];
+  for (const { label, pattern } of SECRET_VALUE_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      findings.push(`${label}：${match[0]}`);
+    }
+  }
+  return findings;
 }
 
 function readTfSources(): string {
@@ -47,7 +71,18 @@ const RAW_PATTERNS = [
   },
   { label: "access key", pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g },
   { label: "密钥前缀", pattern: /\b(?:sk_live_|whsec_)[A-Za-z0-9]*/g },
+  // 银行账号加密密钥的「版本:base64(32 字节)」形状（base64 恰 43 字符 +
+  // 结尾 =）。#1429：infra/ 与 docs/ 都不许出现真实密钥值；测试夹具
+  // app/test/bank-account-keys.ts 和开发回退密钥在 app/ 下，不在扫描范围。
+  { label: "银行密钥", pattern: /\b\d+:[A-Za-z0-9+/]{43}=/g },
 ];
+
+// docs/ 只扫这些「值形状」的模式：裸前缀（sk_live_、whsec_）在文档里是
+// 格式说明（占位），domain 检查又依赖 HCL 字符串字面量、对 markdown 的
+// 引号跨行是误报，两者都不进 docs 扫描；真实密钥值都是值形状。
+const SECRET_VALUE_PATTERNS = RAW_PATTERNS.filter(
+  (entry) => entry.label !== "密钥前缀",
+);
 
 // 域名形状：末段只认字母（避开 IP、版本号这类数字结尾的写法）。
 const DOMAIN_LIKE =
@@ -265,6 +300,33 @@ describe("infra/ 约定：不硬编码密钥、账号 id、真实域名", () => 
     }
     expect(violations).toEqual([]);
   });
+
+  it("docs/ 全部文件没有硬编码的密钥值（账号 id、ARN、access key、银行密钥）", () => {
+    const violations: string[] = [];
+    for (const file of listDocFiles()) {
+      const rel = relative(docsPath, file);
+      const hits = findSecretValues(readFileSync(file, "utf8"));
+      if (hits.length > 0) {
+        violations.push(`${rel} — ${hits.join("；")}`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("docs/ 扫到了 runbook 与 ADR（防空跑）", () => {
+    const files = listDocFiles().map((file) => relative(docsPath, file));
+    expect(files).toContain("runbook.md");
+    expect(files.some((file) => file.startsWith("adr/"))).toBe(true);
+  });
+
+  it("docs 扫描抓到银行密钥值，不误报格式说明里的裸前缀", () => {
+    expect(
+      findSecretValues(`BANK_ACCOUNT_ENCRYPTION_KEYS = "1:${"A".repeat(43)}="`),
+    ).toEqual([expect.stringContaining("银行密钥")]);
+    expect(
+      findSecretValues("`STRIPE_SECRET_KEY` 必须是 `sk_live_` 前缀"),
+    ).toEqual([]);
+  });
 });
 
 describe("infra/ 约定：安全组最小放行", () => {
@@ -325,6 +387,11 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
     ],
     ["Stripe sk_live_ 密钥", 'stripe_key = "sk_live_x"', "sk_live_"],
     ["webhook whsec_ 密钥", 'webhook_secret = "whsec_x"', "whsec_"],
+    [
+      "银行密钥值（版本:base44）",
+      `BANK_ACCOUNT_ENCRYPTION_KEYS = "1:${"A".repeat(43)}="`,
+      "银行密钥",
+    ],
     [
       "真实域名（写在字符串里）",
       'endpoint = "https://labors.co.nz"',
@@ -743,9 +810,15 @@ export function forbiddenResources(tf: string): string[] {
   return findings;
 }
 
+// Resource 段的通配：标量 "Resource = \"*\"" 或数组里任何一项是 "*"。
+// [^]] 含换行，多行数组也罩住；只看 Resource 起始到数组收尾这一段，所以
+// Principal / Condition 里的 "*"（resource policy 的 Deny 要用）不算。
+const WILDCARD_RESOURCE =
+  /Resource\s*=\s*"\*"|Resource\s*=\s*\[[^\]]*"\*"[^\]]*\]/;
+
 /**
  * 含 secretsmanager:GetSecretValue 的策略块：Resource 必须引用
- * aws_secretsmanager_secret.app.arn，块里不许出现通配 "*"。
+ * aws_secretsmanager_secret.app.arn，Resource 段里不许出现通配 "*"。
  * 一个这样的策略块都没有也算违规（fail-closed）。
  */
 export function getSecretValuePolicyViolations(tf: string): string[] {
@@ -755,7 +828,7 @@ export function getSecretValuePolicyViolations(tf: string): string[] {
     const body = match[1];
     if (!body.includes("secretsmanager:GetSecretValue")) continue;
     found = true;
-    if (/"\*"/.test(body)) {
+    if (WILDCARD_RESOURCE.test(body)) {
       violations.push('GetSecretValue 策略的 Resource 含通配 "*"');
     }
     if (!body.includes("aws_secretsmanager_secret.app.arn")) {
@@ -763,6 +836,105 @@ export function getSecretValuePolicyViolations(tf: string): string[] {
     }
   }
   if (!found) violations.push("没有含 secretsmanager:GetSecretValue 的策略块");
+  return violations;
+}
+
+/**
+ * app secret 的 resource policy（#1429）：不在名单里的身份一律 Deny
+ * GetSecretValue（Deny 优先于任何 Allow）。名单 = 执行角色（ECS 的
+ * secrets 注入在任务启动时用它读）+ var.secret_admin_principal_arns
+ * （人工运维身份，本机跑轮换 CLI 用）；task role 不需要读 secret，不进
+ * 名单。policy 没挂到 app secret、不是 Deny、例外名单缺项，都算违规。
+ */
+export function secretResourcePolicyViolations(tf: string): string[] {
+  const blocks = resourceBlocks(tf, "aws_secretsmanager_secret_policy");
+  if (blocks.length === 0) return ["没有 aws_secretsmanager_secret_policy"];
+  const violations: string[] = [];
+  for (const block of blocks) {
+    if (!block.body.includes("aws_secretsmanager_secret.app.arn")) {
+      violations.push(`${block.name}：没有挂在 app secret 上`);
+    }
+    const policy = [...block.body.matchAll(POLICY_BLOCK)]
+      .map((match) => match[1])
+      .join("\n");
+    if (!policy.includes("secretsmanager:GetSecretValue")) {
+      violations.push(
+        `${block.name}：policy 没有管 secretsmanager:GetSecretValue`,
+      );
+      continue;
+    }
+    if (!/Effect\s*=\s*"Deny"/.test(policy)) {
+      violations.push(`${block.name}：statement 不是 Deny`);
+    }
+    if (!policy.includes("aws_iam_role.execution.arn")) {
+      violations.push(`${block.name}：例外名单没有执行角色`);
+    }
+    if (!policy.includes("var.secret_admin_principal_arns")) {
+      violations.push(`${block.name}：例外名单没有 var.secret_admin_principal_arns`);
+    }
+    if (policy.includes("aws_iam_role.task")) {
+      violations.push(`${block.name}：例外名单把 task role 放进去了`);
+    }
+  }
+  return violations;
+}
+
+/**
+ * GetSecretValue 的 Allow 只许有 execution_app_secret 这一条内联策略
+ * （任务定义的 secrets 由执行角色读，应用进程拿不到 AWS 凭据）；task
+ * role、SMS / 照片用户等其他身份一律不授，执行角色上也不再拆第二条。
+ * secret resource policy 是 Deny，不经过这里，由
+ * secretResourcePolicyViolations 单独检查。
+ */
+export function getSecretValueAllowOutsideExecutionViolations(
+  tf: string,
+): string[] {
+  const violations: string[] = [];
+  const granters = [
+    ...resourceBlocks(tf, "aws_iam_role_policy"),
+    ...resourceBlocks(tf, "aws_iam_user_policy"),
+  ];
+  for (const block of granters) {
+    const policy = [...block.body.matchAll(POLICY_BLOCK)]
+      .map((match) => match[1])
+      .join("\n");
+    if (!policy.includes("secretsmanager:GetSecretValue")) continue;
+    if (!/Effect\s*=\s*"Allow"/.test(policy)) continue;
+    const onExecutionRole =
+      /\brole\s*=\s*aws_iam_role\.execution\.(?:id|name)\b/.test(block.body);
+    if (!onExecutionRole) {
+      violations.push(`${block.name}：执行角色之外的身份被授了 GetSecretValue`);
+      continue;
+    }
+    if (block.name !== "execution_app_secret") {
+      violations.push(
+        `${block.name}：执行角色上的 GetSecretValue 只许 execution_app_secret 一条`,
+      );
+    }
+  }
+  return violations;
+}
+
+/**
+ * variable secret_admin_principal_arns（#1429）：resource policy 例外
+ * 名单的运维身份，必须显式传入（没有默认值）且 validation 要求非空——
+ * 空列表会把名单外的所有人锁在外面，还让 apply 静默通过。
+ */
+export function secretAdminPrincipalsVariableViolations(tf: string): string[] {
+  const body = [...tf.matchAll(VARIABLE_BLOCK)].find(
+    (match) => match[1] === "secret_admin_principal_arns",
+  )?.[2];
+  if (body === undefined) return ["没有 variable secret_admin_principal_arns"];
+  const violations: string[] = [];
+  if (!/\btype\s*=\s*list\(string\)/.test(body)) {
+    violations.push("secret_admin_principal_arns 的 type 不是 list(string)");
+  }
+  if (/\bdefault\s*=/.test(body)) {
+    violations.push("secret_admin_principal_arns 不许有默认值");
+  }
+  if (!/length\(var\.secret_admin_principal_arns\)\s*>\s*0/.test(body)) {
+    violations.push("secret_admin_principal_arns 的 validation 没有要求非空");
+  }
   return violations;
 }
 
@@ -955,6 +1127,7 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
     ).toContain("web_cpu");
     expect(resourceBlocks(tf, "aws_ecr_repository")).toHaveLength(1);
     expect(resourceBlocks(tf, "aws_secretsmanager_secret")).toHaveLength(1);
+    expect(resourceBlocks(tf, "aws_secretsmanager_secret_policy")).toHaveLength(1);
   });
 
   it("敏感键恰好 12 个、不进 environment，任务定义引用共用 locals", () => {
@@ -971,6 +1144,13 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
 
   it("GetSecretValue 只授权到 app secret", () => {
     expect(getSecretValuePolicyViolations(readTfSources())).toEqual([]);
+  });
+
+  it("secret 的 resource policy 把 GetSecretValue 收到执行角色与运维名单，别的身份不授", () => {
+    const tf = readTfSources();
+    expect(secretResourcePolicyViolations(tf)).toEqual([]);
+    expect(secretAdminPrincipalsVariableViolations(tf)).toEqual([]);
+    expect(getSecretValueAllowOutsideExecutionViolations(tf)).toEqual([]);
   });
 
   it("目标组健康检查打 /healthz、成功码 200", () => {
@@ -1138,6 +1318,194 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ].join("\n"),
       getSecretValuePolicyViolations,
       "没有只指向 app secret",
+    ],
+    [
+      "没有 secret 的 resource policy",
+      [
+        'resource "aws_secretsmanager_secret" "app" {',
+        '  name        = "${var.project}/${var.environment}/app"',
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "没有 aws_secretsmanager_secret_policy",
+    ],
+    [
+      "resource policy 挂到别的 secret 上",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.other.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.other.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:PrincipalArn" = [aws_iam_role.execution.arn] }',
+        "        }",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "没有挂在 app secret 上",
+    ],
+    [
+      "resource policy 的 statement 是 Allow 不是 Deny",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Allow"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "statement 不是 Deny",
+    ],
+    [
+      "resource policy 的例外名单缺执行角色",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:PrincipalArn" = var.secret_admin_principal_arns }',
+        "        }",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "例外名单没有执行角色",
+    ],
+    [
+      "resource policy 的例外名单没有运维变量",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:PrincipalArn" = [aws_iam_role.execution.arn] }',
+        "        }",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "例外名单没有 var.secret_admin_principal_arns",
+    ],
+    [
+      "resource policy 的例外名单放进 task role",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        Action    = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:PrincipalArn" = [aws_iam_role.execution.arn, aws_iam_role.task.arn] }',
+        "        }",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "例外名单把 task role 放进去了",
+    ],
+    [
+      "task role 的 policy 被授 GetSecretValue",
+      [
+        'resource "aws_iam_role_policy" "task_read_secret" {',
+        '  name = "task-read-secret"',
+        "  role = aws_iam_role.task.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version   = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "secretsmanager:GetSecretValue"',
+        "        Resource = [aws_secretsmanager_secret.app.arn]",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      getSecretValueAllowOutsideExecutionViolations,
+      "执行角色之外的身份",
+    ],
+    [
+      "执行角色上的 GetSecretValue 拆成第二条 policy",
+      [
+        'resource "aws_iam_role_policy" "execution_app_secret_extra" {',
+        '  name = "read-app-secret-2"',
+        "  role = aws_iam_role.execution.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version   = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "secretsmanager:GetSecretValue"',
+        "        Resource = [aws_secretsmanager_secret.app.arn]",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      getSecretValueAllowOutsideExecutionViolations,
+      "只许 execution_app_secret",
+    ],
+    [
+      "secret_admin_principal_arns 有默认值且不校验非空",
+      [
+        'variable "secret_admin_principal_arns" {',
+        '  description = "允许读应用 secret 的运维身份。"',
+        "  type        = list(string)",
+        "  default     = []",
+        "}",
+      ].join("\n"),
+      secretAdminPrincipalsVariableViolations,
+      "不许有默认值",
     ],
     [
       "健康检查路径与成功码都不对",

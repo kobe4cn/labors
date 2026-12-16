@@ -139,9 +139,14 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 
 ### 从哪里取得、怎么生成
 
-每个变量在编排平台建一条 secret（如 AWS Secrets Manager 条目），Web
-容器和调度容器按下面的名单分别注入；镜像里没有 `.env`，值只从环境变量
-来。需要自生成的两把密钥：
+全部变量填进 AWS Secrets Manager 的 `${project}/${environment}/app` **一份
+JSON secret 的对应键**（`infra/secrets.tf` 建 secret，值由人在控制台填，
+Terraform 不建值、不进 tfstate；任务定义按 JSON 键逐个注入，见
+`infra/ecs.tf` 的 `app_secrets`），Web 容器和调度容器按下面的名单分别
+注入；镜像里没有 `.env`，值只从环境变量来。谁有权读这份 secret：
+只有执行角色（任务启动时注入）和 `terraform.tfvars` 里
+`secret_admin_principal_arns` 列出的运维身份，名单外的身份一律 Deny
+（`infra/secrets.tf` 的 resource policy）。需要自生成的两把密钥：
 
 ```sh
 # SESSION_SECRET（一串足够长的随机值）
@@ -195,7 +200,8 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
 
 根目录的 `.env.production.example` 是这份清单的空模板（只有变量名和
 中文注释，一个值都不写；写法由 `app/env-production-example.test.ts`
-守着）：上线时照它逐个填进编排平台的 secret。
+守着）：上线时照它逐个填进 `${project}/${environment}/app` 这份 JSON
+secret 的对应键（写法见 `infra/README.md`「写 secret」一步）。
 
 ## 定时推进调度进程（#560）
 
@@ -838,13 +844,32 @@ npm run db:reencrypt-bank-accounts
 
 - **在哪个环境、怎么执行**：同「定位保存期限清理」一节——在带开发依赖的
   仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库。对生产库
-  执行**必须**带 `NODE_ENV=production`，并在命令行显式导出生产的
-  `BANK_ACCOUNT_ENCRYPTION_KEYS`：不是生产模式时，密钥没配会静默退回仓库
-  里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，生产 Web 之后读
-  这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
+  执行**必须**带 `NODE_ENV=production`，并把生产的
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 放进环境变量：不是生产模式时，密钥没配
+  会静默退回仓库里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，
+  生产 Web 之后读这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
   `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读仓库检出里的 `.env`，不要
   依赖它，执行前先确认指向的是哪个库、用的是哪组密钥。Web 进程和调度进程
   都不跑它。
+
+  生产密钥**不要在命令行明文写**（会进 shell 历史）：用
+  `secret_admin_principal_arns` 名单里的运维身份登录 AWS，从 Secrets
+  Manager 取一次 secret 的 JSON，两把「钥匙」都用 `jq` 拆出来进环境变量，
+  值不落参数、不落终端：
+
+  ```sh
+  SECRET_JSON="$(aws secretsmanager get-secret-value \
+    --secret-id <app_secret_arn> \
+    --query SecretString --output text)"
+  DATABASE_URL="$(jq -r '.DATABASE_URL' <<<"$SECRET_JSON")" \
+  BANK_ACCOUNT_ENCRYPTION_KEYS="$(jq -r '.BANK_ACCOUNT_ENCRYPTION_KEYS' <<<"$SECRET_JSON")" \
+  NODE_ENV=production npm run db:reencrypt-bank-accounts
+  ```
+
+  （`<app_secret_arn>` 是 `terraform output app_secret_arn`，secret 名字
+  是 `${project}/${environment}/app`；名单外的身份会被
+  `infra/secrets.tf` 的 resource policy Deny。）
+
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
 - **输出**：只有计数，两张表各一行（`worker_bank_accounts：已轮换 n 行，
@@ -998,19 +1023,61 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
       ALTER TABLE worker_bank_accounts DROP COLUMN account_number;
       ```
 
+### 首次生成
+
+第一次给环境配密钥（首次部署、或给已有环境补配）时：
+
+1. 生成当前密钥：命令见[「上线配置（#1422）」](#上线配置1422)（
+   `randomBytes(32)` 那条），版本号从 1 开始，写成 `1:<32 字节 base64>`。
+2. 填进 `${project}/${environment}/app` JSON secret 的
+   `BANK_ACCOUNT_ENCRYPTION_KEYS` 键（写法见 `infra/README.md`「写
+   secret」一步）。不要填仓库里公开的开发回退密钥，也不要填测试夹具
+   `PRODUCTION_BANK_ACCOUNT_KEYS`——它们能通过生产启动判定，但值是公开
+   的，配上等于没有加密。
+3. Web 与调度进程都要拿到这份 secret：两边的任务定义共用同一个
+   `local.app_secrets`（`infra/ecs.tf`），生产没配、格式不对或等于公开
+   密钥时，两个进程启动即失败（#1380）。
+
+密钥只在任务启动时被读进环境变量：改了 secret 之后，要对 web 和
+scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
+才生效（见下一节的第 2 步）。
+
 ### 密钥轮换
 
 按顺序：
 
-1. 生成新密钥，放 `BANK_ACCOUNT_ENCRYPTION_KEYS` 的**第一项**，旧密钥
-   留在后面（第一项是当前加密用的密钥，其余项只用于解密）。
-2. 部署新配置（Web 与调度进程都用这份密钥列表）。
+1. 生成新密钥（命令见「首次生成」），放 `BANK_ACCOUNT_ENCRYPTION_KEYS`
+   的**第一项**，旧密钥留在后面（第一项是当前加密用的密钥，其余项只用于
+   解密）。
+2. 更新 Secrets Manager：把整份新密钥列表写进
+   `${project}/${environment}/app` JSON secret 的
+   `BANK_ACCOUNT_ENCRYPTION_KEYS` 键（控制台编辑，或
+   `aws secretsmanager put-secret-value` 整份 JSON 重新提交）。然后对
+   **web 和 scheduler 两个服务**都强制重新部署——任务只在启动时读
+   secret，不重启拿不到新列表：
+
+   ```sh
+   aws ecs update-service \
+     --cluster <ecs_cluster_name> \
+     --service <web_service_name> \
+     --force-new-deployment
+
+   aws ecs update-service \
+     --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> \
+     --force-new-deployment
+   ```
+
+   （名字是 `terraform output` 的 `ecs_cluster_name` 等，见
+   `infra/README.md` 的首次 apply 顺序。）等 `aws ecs describe-services`
+   里两个服务都回到 `STABLE` 再继续。
 3. 带 `NODE_ENV=production` 和新的密钥列表跑
-   `npm run db:reencrypt-bank-accounts`：密文版本不是当前版本的行先
-   解密密文、再用当前密钥重新加密，同时重写掩码。
+   `npm run db:reencrypt-bank-accounts`（取密钥照上面「在哪个环境、怎么
+   执行」的 `jq` 命令）：密文版本不是当前版本的行先解密密文、再用当前
+   密钥重新加密，同时重写掩码。
 4. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
-   账号密文，只查 `worker_bank_accounts` 就删旧密钥，打款批次里没轮换到
-   的行会再也解不开）：
+   账号密文，轮换 CLI 已一并覆盖（#1721）；只查 `worker_bank_accounts`
+   就删旧密钥，打款批次里没轮换到的行会再也解不开）：
 
    ```sql
    SELECT count(*) FROM worker_bank_accounts
@@ -1023,8 +1090,34 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
 
    （`v2` 换成新密钥版本。`payout_lines` 的 `IS NULL` 是还没回填的旧行，
    只写 `NOT LIKE` 会漏掉它们。）
-5. 从 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步两条都为 0
-   之后再删，否则旧密文解不开）。
+5. 从 secret 的 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 4 步
+   两条都为 0 之后再删，否则旧密文解不开），然后照第 2 步再对两个服务
+   强制重新部署一次——正在跑的任务还带着带旧密钥的环境变量，不重启就
+   一直留着。
+
+### 密钥泄露时的处置
+
+怀疑密钥泄露（真实密钥被贴进公开渠道、运维身份被冒用、日志或工单里出现
+密钥值）时：
+
+1. **先补边界，再换密钥**：需要收紧读权限时先改
+   `secret_admin_principal_arns`（`terraform.tfvars`）并 apply；已确认
+   被冒用的运维身份直接从名单里去掉。
+2. **立即按「密钥轮换」走一遍**：新密钥放第一项、泄露的旧密钥留在后面，
+   先重新部署两个服务，再跑轮换 CLI，确认两张表旧版本行数为 0 后，从
+   secret 里删掉泄露的旧密钥，删完再强制重新部署一次。别跳过旧版本行数
+   为 0 的确认——泄露的密钥删早了，还没轮换到的行就再也解不开。
+3. **查 CloudTrail**：过滤事件名 `GetSecretValue` 与 `PutSecretValue`，
+   资源是 `${project}/${environment}/app`，看泄露窗口内都有谁读、写过
+   这份 secret——执行角色和运维名单之外的调用者是重点（名单见
+   `secret_admin_principal_arns`），出现即按身份泄露处理（换身份、收紧
+   名单）。
+4. **轮换保护不到的部分**：`payout_lines` 每行仍以**明文**保存建批那一刻
+   的完整账号与户名快照（ADR 0015），换密钥不影响它——快照列的加密由
+   #1694 的后续票处理。评估泄密影响要把这份明文快照算在内，必要时请相关
+   Worker 换收款账号。
+5. Worker 侧密文按「失败的行」处理：泄露本身不破坏密文，失败数应该为 0；
+   出现失败行说明有人在轮换窗口里删错了密钥，按那一节恢复。
 
 ### 失败的行
 
