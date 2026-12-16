@@ -137,7 +137,7 @@ function copyAssignment(assignment: Assignment): Assignment {
       : { abandonedAt: new Date(assignment.abandonedAt) }),
     // 值 >0 才放键；0 与省略等价，都不放
     ...(acceptanceReminderAttempts === undefined ||
-      acceptanceReminderAttempts === 0
+    acceptanceReminderAttempts === 0
       ? {}
       : { acceptanceReminderAttempts }),
   };
