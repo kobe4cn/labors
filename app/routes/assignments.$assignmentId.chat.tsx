@@ -5,8 +5,8 @@
 // 存在）；Operator 只读（sendChatMessage 在命令层 denyIfNot，403）。
 // Assignment 已 accepted 后只读：loader 下发 canSend=false 不渲染发送
 // 表单，表单渲染期间状态被推进的竞态由 action 收口成 409。
-// 正文按阅读者语言带译文（#806 的 TranslatedText；同语言、没配翻译服务、
-// 翻译失败都只显示原文）、只经 React 默认转义渲染（JSX 文本节点）；
+// 正文按阅读者语言带译文（#806 的 TranslatedText；同语言、翻译失败（记
+// `console.error`）都只显示原文）、只经 React 默认转义渲染（JSX 文本节点）；
 // 不做轮询定时器（多实例约束），刷新页面才看到新消息。
 // 入口：Worker 的 Assignment 详情页（#1528）、Requester Job 详情页（#1529，
 // 有未放弃的 Assignment 才显示）。页面顶部的返回详情链接由 loader 按角色
@@ -89,7 +89,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   // 按阅读者语言逐条取译文：逐条串行（for…of + await，不用 Promise.all）——
   // getOrCreate 在事务里占着连接调 Google，并发会把连接池占满（#806 的
-  // decided 评论）。同语言、没配 Key（只 warn 一次）、翻译失败都返回
+  // decided 评论）。同语言、翻译失败（记 `console.error`）都返回
   // undefined，页面照常只显示原文。
   const translateContent = getServerContentTranslator();
   const translated: Array<string | undefined> = [];
