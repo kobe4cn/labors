@@ -90,10 +90,12 @@ export function findHardcodedSecrets(text: string): string[] {
 // 块尾按 terraform fmt 后顶格的右括号认（懒匹配到第一个「换行 + }」），
 // 块里嵌套的 tags = { ... } 等缩进过的 } 不会把块截断。
 const INGRESS_RULE_BLOCK =
-  /resource\s+"aws_vpc_security_group_ingress_rule"\s+"[^"]+"\s*\{([\s\S]*?)\n\}/g;
-// security_group_id 前加词边界：referenced_security_group_id 里也含这个
-// 子串，不能混。owner 正则不给 /g，exec 用完即弃，避开 lastIndex 问题。
-const RULE_OWNER = /\bsecurity_group_id\s*=\s*aws_security_group\.(\w+)\.id/;
+  /resource\s+"aws_vpc_security_group_ingress_rule"\s+"([^"]+)"\s*\{([\s\S]*?)\n\}/g;
+// owner 按整行认：行首（只许缩进）到行尾就是 aws_security_group.<name>.id，
+// 既和 referenced_security_group_id 分开，也不把条件表达式里夹着的引用
+// 当成归属。不给 /g，exec 用完即弃，避开 lastIndex 问题。
+const RULE_OWNER =
+  /^[ \t]*security_group_id\s*=\s*aws_security_group\.(\w+)\.id[ \t]*$/m;
 const RULE_REFERENCED =
   /\breferenced_security_group_id\s*=\s*aws_security_group\.(\w+)\.id/g;
 const RULE_CIDR = /\bcidr_ipv[46]\s*=\s*"([^"]+)"/g;
@@ -111,7 +113,7 @@ export function ingressSources(
   const referenced: string[] = [];
   const cidrs: string[] = [];
   for (const block of tf.matchAll(INGRESS_RULE_BLOCK)) {
-    const body = block[1];
+    const body = block[2];
     if (RULE_OWNER.exec(body)?.[1] !== sgName) continue;
     for (const match of body.matchAll(RULE_REFERENCED)) {
       referenced.push(match[1]);
@@ -121,6 +123,46 @@ export function ingressSources(
     }
   }
   return { referenced, cidrs };
+}
+
+/**
+ * 找出 security_group_id 解析不成 aws_security_group.<name>.id 的入站规则名。
+ * 这类规则 ingressSources 归不了组、会被静默跳过，所以必须为空（fail-closed）。
+ */
+export function unownedIngressRules(tf: string): string[] {
+  const names: string[] = [];
+  for (const block of tf.matchAll(INGRESS_RULE_BLOCK)) {
+    if (!RULE_OWNER.test(block[2])) names.push(block[1]);
+  }
+  return names;
+}
+
+// ingressSources 只看独立的 aws_vpc_security_group_ingress_rule；其余能写
+// 入站放行的写法一律禁止。都按行首认，注释里提到这些词不算。
+const FORBIDDEN_INGRESS_FORMS = [
+  { label: "内联 ingress 块", pattern: /^[ \t]*ingress\s*(?:=\s*)?[{[]/gm },
+  {
+    label: "内联 ingress 块（dynamic）",
+    pattern: /^[ \t]*dynamic\s+"ingress"/gm,
+  },
+  {
+    label: "aws_security_group_rule 资源",
+    pattern: /^[ \t]*resource\s+"aws_security_group_rule"\s+"[^"]*"/gm,
+  },
+];
+
+/**
+ * 在一段 Terraform 文本里找绕开 ingressSources 的入站写法（内联 ingress、
+ * dynamic "ingress"、旧式 aws_security_group_rule），返回「类别：片段」列表。
+ */
+export function findForbiddenIngressForms(tf: string): string[] {
+  const findings: string[] = [];
+  for (const { label, pattern } of FORBIDDEN_INGRESS_FORMS) {
+    for (const match of tf.matchAll(pattern)) {
+      findings.push(`${label}：${match[0].trim()}`);
+    }
+  }
+  return findings;
 }
 
 describe("infra/ 约定：不硬编码密钥、账号 id、真实域名", () => {
@@ -152,6 +194,16 @@ describe("infra/ 约定：安全组最小放行", () => {
     const sources = ingressSources(readTfSources(), "ecs");
     expect(sources.referenced).toEqual(["alb"]);
     expect(sources.cidrs).toEqual([]);
+  });
+
+  // fail-closed：归不了组的规则 ingressSources 看不见，上面两条会空过。
+  it("每条入站规则的 security_group_id 都写成 aws_security_group.<name>.id", () => {
+    expect(unownedIngressRules(readTfSources())).toEqual([]);
+  });
+
+  // 内联 ingress 块和旧式 aws_security_group_rule 都绕开了 ingressSources。
+  it("不用内联 ingress 块，也不用 aws_security_group_rule 资源", () => {
+    expect(findForbiddenIngressForms(readTfSources())).toEqual([]);
   });
 
   // 防空跑：ALB 的入站本来就是公网 CIDR，解析不到这两条说明
@@ -195,9 +247,10 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
     ],
   ])("抓到 %s", (_name, sample, needle) => {
     const hits = findHardcodedSecrets(sample);
-    expect(hits.some((hit) => hit.includes(needle)), hits.join("；")).toBe(
-      true,
-    );
+    expect(
+      hits.some((hit) => hit.includes(needle)),
+      hits.join("；"),
+    ).toBe(true);
   });
 
   it("抓到 RDS 安全组直接放行 CIDR 的坏样例", () => {
@@ -227,6 +280,90 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
       "}",
     ].join("\n");
     expect(ingressSources(bad, "rds").cidrs).toContain("0.0.0.0/0");
+  });
+
+  it("抓到 security_group_id 不是 aws_security_group.<name>.id 的规则", () => {
+    const bad = [
+      'resource "aws_vpc_security_group_ingress_rule" "rds_open" {',
+      "  security_group_id = local.rds_sg_id",
+      '  cidr_ipv4         = "0.0.0.0/0"',
+      '  ip_protocol       = "tcp"',
+      "}",
+      "",
+      'resource "aws_vpc_security_group_ingress_rule" "rds_cond" {',
+      "  security_group_id = var.flag ? aws_security_group.rds.id : local.x",
+      '  cidr_ipv4         = "0.0.0.0/0"',
+      '  ip_protocol       = "tcp"',
+      "}",
+      "",
+      'resource "aws_vpc_security_group_ingress_rule" "rds_from_ecs" {',
+      "  security_group_id            = aws_security_group.rds.id",
+      "  referenced_security_group_id = aws_security_group.ecs.id",
+      '  ip_protocol                  = "tcp"',
+      "}",
+    ].join("\n");
+    expect(unownedIngressRules(bad)).toEqual(["rds_open", "rds_cond"]);
+  });
+
+  it.each([
+    [
+      "内联 ingress 块",
+      [
+        'resource "aws_security_group" "rds" {',
+        "  ingress {",
+        '    cidr_blocks = ["0.0.0.0/0"]',
+        "  }",
+        "}",
+      ],
+      "内联 ingress",
+    ],
+    [
+      "ingress 写成属性列表",
+      [
+        'resource "aws_security_group" "rds" {',
+        '  ingress = [{ cidr_blocks = ["0.0.0.0/0"] }]',
+        "}",
+      ],
+      "内联 ingress",
+    ],
+    [
+      "dynamic ingress 块",
+      [
+        'resource "aws_security_group" "rds" {',
+        '  dynamic "ingress" {',
+        "    for_each = var.rules",
+        "  }",
+        "}",
+      ],
+      "内联 ingress",
+    ],
+    [
+      "旧式 aws_security_group_rule 资源",
+      [
+        'resource "aws_security_group_rule" "rds_open" {',
+        '  type        = "ingress"',
+        '  cidr_blocks = ["0.0.0.0/0"]',
+        "}",
+      ],
+      "aws_security_group_rule",
+    ],
+  ])("抓到 %s", (_name, lines, needle) => {
+    const hits = findForbiddenIngressForms(lines.join("\n"));
+    expect(
+      hits.some((hit) => hit.includes(needle)),
+      hits.join("；"),
+    ).toBe(true);
+  });
+
+  it("独立入站规则与注释里提到的 ingress 不误报", () => {
+    const clean = [
+      "# 不用内联 ingress 块，也不用 aws_security_group_rule",
+      'resource "aws_vpc_security_group_ingress_rule" "rds_from_ecs" {',
+      "  security_group_id            = aws_security_group.rds.id",
+      "  referenced_security_group_id = aws_security_group.ecs.id",
+      "}",
+    ].join("\n");
+    expect(findForbiddenIngressForms(clean)).toEqual([]);
   });
 
   it("干净文本不误报：示例域名、IP、标识符引用都放行", () => {
