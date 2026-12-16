@@ -89,12 +89,29 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    secret。
 6. **写 secret**：把 12 个键的 JSON 写进 `app_secret_arn` 指向的 secret
    （键名与 `infra/secrets.tf` 的 `locals.secret_keys` 一致，逐键说明见
-   `.env.production.example`）：
+   `.env.production.example`）。
+
+   整份 JSON 含全部密钥，不要写在命令行上（会进 shell history）：放进只有
+   自己能读的临时文件，用 `file://` 提交，用完删掉（编辑器的交换文件、
+   备份一并删掉）：
 
    ```sh
-   aws secretsmanager put-secret-value \
-     --secret-id <app_secret_arn> \
-     --secret-string '{"DATABASE_URL":"<见下一节>","SESSION_SECRET":"<随机长串>","S3_ACCESS_KEY_ID":"<照片用户 key id>","S3_SECRET_ACCESS_KEY":"<照片用户 key>","AWS_SMS_ACCESS_KEY_ID":"<短信用户 key id>","AWS_SMS_SECRET_ACCESS_KEY":"<短信用户 key>","BANK_ACCOUNT_ENCRYPTION_KEYS":"<按 runbook 密钥轮换一节>","STRIPE_SECRET_KEY":"<…>","STRIPE_WEBHOOK_SECRET":"<…>","GOOGLE_TRANSLATE_API_KEY":"<…>","ADDRESSFINDER_KEY":"<…>","ADDRESSFINDER_SECRET":"<…>"}'
+   (
+     umask 077
+     f=$(mktemp)
+     ${EDITOR:-vi} "$f"   # 照下面的键名填 JSON
+     jq -e . "$f" >/dev/null &&   # JSON 写坏或留空就不提交
+       aws secretsmanager put-secret-value \
+         --secret-id <app_secret_arn> \
+         --secret-string "file://$f"
+     rm -f "$f"
+   )
+   ```
+
+   JSON 的键（值都是占位）：
+
+   ```json
+   {"DATABASE_URL":"<见下一节>","SESSION_SECRET":"<随机长串>","S3_ACCESS_KEY_ID":"<照片用户 key id>","S3_SECRET_ACCESS_KEY":"<照片用户 key>","AWS_SMS_ACCESS_KEY_ID":"<短信用户 key id>","AWS_SMS_SECRET_ACCESS_KEY":"<短信用户 key>","BANK_ACCOUNT_ENCRYPTION_KEYS":"<按 runbook 密钥轮换一节>","STRIPE_SECRET_KEY":"<…>","STRIPE_WEBHOOK_SECRET":"<…>","GOOGLE_TRANSLATE_API_KEY":"<…>","ADDRESSFINDER_KEY":"<…>","ADDRESSFINDER_SECRET":"<…>"}
    ```
 
 7. **强制重新部署两个服务**：首次 apply 时 secret 与镜像都还没就绪，
