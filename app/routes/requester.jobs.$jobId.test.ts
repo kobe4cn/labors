@@ -7491,6 +7491,34 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     expect(claims[0].status).toBe("reassigned");
   });
 
+  it("loader：Claim 是 reassigned 时 canRaise false，取消另派后回到 true（#1699）", async () => {
+    const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
+      await seedReassignedWithCookie();
+
+    // reassigned：canRaise 为 false（不发「质保已结束」提示），Claim 列表
+    // 照常下发，区块还在。
+    const reassigned = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(reassigned).toMatchObject({ canRaise: false });
+    expect(reassigned!.claims.map((c) => c.id)).toEqual([claim.id]);
+
+    // 取消另派：Claim 退回 refused（仍在列表），表单回来。
+    await warrantyClaims.cancelRepair("operator-1", claim.id);
+    const afterCancel = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(afterCancel).toMatchObject({ canRaise: true });
+    expect(afterCancel!.claims.map((c) => c.status)).toEqual(["refused"]);
+  });
+
+  it("loader：另派返修确认完成（closed）后 canRaise true（#1699）", async () => {
+    const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
+      await seedReassignedWithCookie();
+    await warrantyClaims.submitAssignedRepair("worker-2", claim.id);
+    await warrantyClaims.confirm("requester-1", claim.id);
+
+    const confirmed = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(confirmed).toMatchObject({ canRaise: true });
+    expect(confirmed!.claims.map((c) => c.status)).toEqual(["closed"]);
+  });
+
   it("取消另派（Claim 退回 refused）后同一 POST 发起成功：302，新 Claim 落库为 open（#1685）", async () => {
     const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
       await seedReassignedWithCookie();

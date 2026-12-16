@@ -3100,9 +3100,11 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
 
   // 另派返修已提交（#1595，#1488 拆 3/3）：Claim 是 reassigned、最新返修单
   // 已提交时，loader 下发 displayStatus = reassignedRepairSubmitted、
-  // canConfirm = true。reassigned 不算未结束，期内的发起表单和确认按钮
-  // 同时出现。
-  it("另派返修已提交（reassigned + 返修单 submitted，#1595）：状态「Reassigned repair submitted, waiting for your review」，确认按钮恰好一个、表单带这条的 claimId，发起表单和它同时出现", () => {
+  // canConfirm = true。reassigned 挡住再发起（#1699，组件口径同 Core 的
+  // RAISE_BLOCKING_CLAIM_STATUSES）：即使 canRaise 是 true（WARRANTY_
+  // IN_PERIOD，loader 侧的口径已被组件挡住），也不给发起表单、也不显示
+  // 「已结束」提示。
+  it("另派返修已提交（reassigned + 返修单 submitted，#1595）：状态「Reassigned repair submitted, waiting for your review」，确认按钮恰好一个、表单带这条的 claimId，没有发起表单也没有「已结束」提示（#1699）", () => {
     const html = renderDetail({
       ...DETAIL,
       status: "accepted" as BadgeStatus,
@@ -3118,19 +3120,22 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
       "Reassigned repair submitted, waiting for your review",
     );
     expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
-    // Claim 那条里的按钮只有确认；区块里另一个按钮是发起表单的。
+    // Claim 那条里的按钮只有确认：另派进行中，发起表单的提交按钮不在。
     expect(textsOf(items[0]!, "button")).toEqual([CONFIRM_REPAIR]);
-    expect(textsOf(card, "button")).toEqual([
-      CONFIRM_REPAIR,
-      "Request a Warranty Claim",
-    ]);
+    expect(textsOf(card, "button")).toEqual([CONFIRM_REPAIR]);
     const forms = confirmFormHtmls(html);
     expect(forms).toHaveLength(1);
     expect(hiddenValues(forms[0]!, "claimId")).toEqual(["claim-1"]);
-    expect(hasClaimForm(html)).toBe(true);
+    expect(hasClaimForm(html)).toBe(false);
+    // 卡里仍有 Claim 的发起时间行，「已结束」提示不在其中（canRaise 是
+    // true，reassigned 只挡表单、不算结束）。
+    expect(paragraphsStartingWith(card, "Requested on ")).toHaveLength(1);
+    expect(textsOf(card, "p")).not.toContain(
+      "The warranty period has ended.",
+    );
   });
 
-  it("reassigned 但返修单还没提交（canConfirm false，#1595）：状态是 reassigned 的状态名，Claim 那条没有按钮，也没有确认表单", () => {
+  it("reassigned 但返修单还没提交（canConfirm false，#1595）：状态是 reassigned 的状态名，Claim 那条没有按钮，发起表单和「已结束」提示都不出现（#1699）", () => {
     const html = renderDetail({
       ...DETAIL,
       status: "accepted" as BadgeStatus,
@@ -3146,7 +3151,13 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     );
     expect(textsOf(items[0]!, "button")).toEqual([]);
     expect(confirmForms(html)).toBe(0);
-    expect(textsOf(cards[0]!, "button")).toEqual(["Request a Warranty Claim"]);
+    // 另派进行中：发起表单和「已结束」提示都不出现（#1699）。
+    expect(textsOf(cards[0]!, "button")).toEqual([]);
+    expect(hasClaimForm(html)).toBe(false);
+    expect(paragraphsStartingWith(cards[0]!, "Requested on ")).toHaveLength(1);
+    expect(textsOf(cards[0]!, "p")).not.toContain(
+      "The warranty period has ended.",
+    );
   });
 
   it("同一单一张原 Worker 返修已提交、一张另派返修已提交（#1595）：两个确认按钮各在自己的 Claim 里，claimId 分别是各自的 id", () => {
@@ -3380,8 +3391,9 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(html).not.toContain(CONFIRM_REPAIR);
   });
 
-  // 另派返修已提交（#1595）：中文状态名、确认按钮和 409 提示。
-  it("另派返修已提交（reassigned + 返修单 submitted，#1595）：状态「另派返修已提交，等你确认」，确认按钮「确认返修完成」恰好一个、表单带 claimId，发起表单和它同时出现", () => {
+  // 另派返修已提交（#1595）：中文状态名、确认按钮和 409 提示。reassigned
+  // 挡住再发起（#1699）：没有发起表单、也没有「已结束」提示。
+  it("另派返修已提交（reassigned + 返修单 submitted，#1595）：状态「另派返修已提交，等你确认」，确认按钮「确认返修完成」恰好一个、表单带 claimId，没有发起表单也没有「已结束」提示（#1699）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -3399,18 +3411,21 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(claimStatusOf(items[0]!)).toBe("另派返修已提交，等你确认");
     expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
     expect(textsOf(items[0]!, "button")).toEqual(["确认返修完成"]);
-    expect(textsOf(card, "button")).toEqual(["确认返修完成", "发起返修申请"]);
+    expect(textsOf(card, "button")).toEqual(["确认返修完成"]);
     const forms = confirmFormHtmls(html);
     expect(forms).toHaveLength(1);
     expect(hiddenValues(forms[0]!, "claimId")).toEqual(["claim-1"]);
-    expect(hasClaimForm(html)).toBe(true);
+    expect(hasClaimForm(html)).toBe(false);
+    // 卡里仍有 Claim 的发起时间行，「已结束」提示不在其中。
+    expect(paragraphsStartingWith(card, "发起时间：")).toHaveLength(1);
+    expect(textsOf(card, "p")).not.toContain("质保期已结束。");
     // 英文状态名不出现（字典按语言取）。
     expect(textsOf(card, "span")).not.toContain(
       "Reassigned repair submitted, waiting for your review",
     );
   });
 
-  it("reassigned 但返修单还没提交（canConfirm false，#1595）：状态「已改派其他工人返修」，没有确认按钮和确认表单", () => {
+  it("reassigned 但返修单还没提交（canConfirm false，#1595）：状态「已改派其他工人返修」，没有确认按钮和确认表单，发起表单和「已结束」提示也不出现（#1699）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -3427,7 +3442,11 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(claimStatusOf(items[0]!)).toBe("已改派其他工人返修");
     expect(textsOf(items[0]!, "button")).toEqual([]);
     expect(confirmForms(html)).toBe(0);
-    expect(textsOf(cards[0]!, "button")).toEqual(["发起返修申请"]);
+    // 另派进行中：发起表单和「已结束」提示都不出现（#1699）。
+    expect(textsOf(cards[0]!, "button")).toEqual([]);
+    expect(hasClaimForm(html)).toBe(false);
+    expect(paragraphsStartingWith(cards[0]!, "发起时间：")).toHaveLength(1);
+    expect(textsOf(cards[0]!, "p")).not.toContain("质保期已结束。");
   });
 
   it("另派返修的确认撞上状态变化（返修单还没提交，409，#1595）：Claim 那条没有确认按钮，页面只有中文的确认专用提示", () => {
