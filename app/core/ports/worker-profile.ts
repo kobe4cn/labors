@@ -155,8 +155,8 @@ export interface WorkerProfileRepository {
    * 不存在时抛错，错误信息只带 userId，不带账号、户名，也不挂底层 cause
    * （数据库报错带查询参数）。用户不存在且账号也不规范时，两个实现的
    * 报错不同（#1646）：PG 先加密（见 postgres-repository 的实现），报的
-   * 是加密错误；InMemory 先查 users，报的是 user not found。契约只共有的
-   * 部分能断言：两者都抛错、不写入，错误里不带账号和户名。
+   * 是加密错误；InMemory 先查 users，报的是 user not found。契约只能断言
+   * 共有的部分：两者都抛错、不写入，错误里不带账号和户名。
    */
   saveWorkerBankAccount(
     account: WorkerBankAccountInput,

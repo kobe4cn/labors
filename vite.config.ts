@@ -52,8 +52,8 @@ export default defineConfig({
     // testBankAccountKey(1, 0x33)，和 DEV 密钥、0x11/0x22 的换密钥用例都不
     // 相同）：值固定了，readBankAccountKeys 在测试里就不会因为变量是
     // undefined 而去 process.loadEnvFile 读宿主机的 .env，本机测试不被
-    // 宿主机环境污染。写字面量而不是 import app/test/*：vite.config.ts
-    // 引用仓库模块必须带 .ts 扩展名。
+    // 宿主机环境污染。写字面量而不是 import app/test/*：配置文件不依赖
+    // 测试辅助模块，等值由 vite.config.test.ts 的断言保证。
     env: {
       PAYMENT_GATEWAY: "fake",
       BANK_ACCOUNT_ENCRYPTION_KEYS:
