@@ -28,15 +28,13 @@ function copyWorkerProfile(profile: WorkerProfile): WorkerProfile {
 }
 
 /**
- * 存储里的银行账户行（#1461）：存完整账号（明文 + 密文）和掩码，对应
- * worker_bank_accounts 的同名列。只留在 Map 里，get / list 按字段构造
+ * 存储里的银行账户行（#1461）：只存完整账号的密文和掩码（#1669 删了明文列），
+ * 对应 worker_bank_accounts 的同名列。只留在 Map 里，get / list 按字段构造
  * 掩码返回值，不把它带给调用方。
  */
 interface StoredWorkerBankAccount {
   userId: string;
   accountName: string;
-  /** 规范化后的完整账号（明文列，删列在 #1379）；完整账号不离开本文件。 */
-  accountNumber: string;
   accountNumberCiphertext: string;
   accountNumberMasked: string;
   updatedAt: Date;
@@ -160,7 +158,6 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
     const saved: StoredWorkerBankAccount = {
       userId: account.userId,
       accountName: account.accountName,
-      accountNumber: account.accountNumber,
       accountNumberCiphertext,
       accountNumberMasked,
       updatedAt: new Date(at),
@@ -175,7 +172,7 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
   }
 
   async listWorkerBankAccountsForPayout(): Promise<WorkerBankAccountForPayout[]> {
-    // 与 PG 一致：完整账号从密文解出来，不直接用存着的明文——解密失败的
+    // 与 PG 一致：完整账号从密文解出来（存储里没有明文）——解密失败的
     // 错误原样抛出（固定文案，不带账号），换密钥报错的路径在内存版上也能测。
     // 单独按字段构造（#1463）：copyWorkerBankAccount 只出掩码类型。
     return [...this.workerBankAccounts.values()].map((stored) => ({
