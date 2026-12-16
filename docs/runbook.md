@@ -896,3 +896,21 @@ node -e "console.log('1:'+require('crypto').createHash('sha256').update('labors-
 ```
 
 `.env` 里写成 `BANK_ACCOUNT_ENCRYPTION_KEYS=2:<自己的密钥>,1:<上面打印的值>`。
+
+## 上线前检查：法务文案定稿（#1717）
+
+`/privacy` 与 `/terms` 的正文放在 `app/legal/`，每份文案带
+`status: "draft" | "final"`。draft 的文案会在页面上显示「待律师定稿」
+标记，**不能带着它上线**。每次部署前跑一次：
+
+```sh
+npx tsx scripts/check-legal-final.ts
+```
+
+- 退出 0：全部文案已定稿，可以上线。
+- 退出 1：打印仍是 draft 的文案清单（如 `privacy.en`）。先请律师定稿、
+  把对应文件（`app/legal/<文案>.ts`）的 `status` 改成 `"final"` 并核对
+  正文，再重新跑一遍确认退出 0。上线切换清单见 #1430。
+
+只改文案文件即可，页面代码不需要动；两语言（en、zh-CN）的小节结构由
+`app/legal/legal.test.ts` 守住，改完跑一遍 `npm test`。

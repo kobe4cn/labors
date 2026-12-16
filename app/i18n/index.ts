@@ -6,6 +6,7 @@ import enChat from "./en/chat";
 import enCategory from "./en/category";
 import enCommon from "./en/common";
 import enError from "./en/error";
+import enLegal from "./en/legal";
 import enNotifications from "./en/notifications";
 import enOpenPhases from "./en/openPhases";
 import enOperator from "./en/operator";
@@ -29,6 +30,7 @@ import zhCnChat from "./zh-CN/chat";
 import zhCnCategory from "./zh-CN/category";
 import zhCnCommon from "./zh-CN/common";
 import zhCnError from "./zh-CN/error";
+import zhCnLegal from "./zh-CN/legal";
 import zhCnNotifications from "./zh-CN/notifications";
 import zhCnOpenPhases from "./zh-CN/openPhases";
 import zhCnOperator from "./zh-CN/operator";
@@ -74,6 +76,7 @@ const en = {
   ...enWorkerCredentials,
   ...enWorkerOpenPhase,
   ...enWorkerWarrantyRepair,
+  ...enLegal,
 };
 const zhCN: Record<keyof typeof en, string> = {
   ...zhCnCommon,
@@ -99,6 +102,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnWorkerCredentials,
   ...zhCnWorkerOpenPhase,
   ...zhCnWorkerWarrantyRepair,
+  ...zhCnLegal,
 };
 
 export const dictionaries: Record<Lang, Record<string, string>> = {
