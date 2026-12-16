@@ -597,6 +597,62 @@ describe("/requester/jobs/new 渲染：预计公开时间与自动验收告知�
       formatDateTime(new Date("2027-01-13T21:40:00.000Z"), lang),
     );
   });
+
+  // #1612：确认步骤按 action 查库下发的实际候选显示。e2e 的种子没有
+  // Favorite、平台没有 senior / certified Worker——两段都 false，显示
+  // 「发布后立即公开」，不再按上限估计到 now + 40 分钟。值文案按元素
+  // 断言：截「Expected to go public」label 之后到行尾的片段，别处碰巧
+  // 出现同样字样时漏渲染不会空过（#1101）。
+  function publicAtValue(html: string, label: string): string {
+    const at = html.indexOf(label);
+    return at === -1
+      ? ""
+      : html.slice(at + label.length, html.indexOf("</div>", at));
+  }
+
+  it.each([
+    {
+      label: "en",
+      lang: "en" as Lang,
+      publicAtLabel: "Expected to go public",
+      immediate: "As soon as it",
+    },
+    {
+      label: "zh-CN",
+      lang: "zh-CN" as Lang,
+      publicAtLabel: "预计公开时间",
+      immediate: "发布后立即公开",
+    },
+  ])("$label：两段都没有候选时确认步骤显示「发布后立即公开」（按实际候选，#1612）", ({
+    lang,
+    publicAtLabel,
+    immediate,
+  }) => {
+    const html = renderNewJob(true, lang, {
+      review,
+      publicPhaseCandidates: { favorite: false, priority: false },
+    });
+
+    expect(html).toContain(publicAtLabel);
+    const row = publicAtValue(html, publicAtLabel);
+    expect(row).toContain(immediate);
+    expect(row).not.toContain(
+      formatDateTime(new Date("2027-01-13T21:40:00.000Z"), lang),
+    );
+  });
+
+  it("两段都有候选时确认步骤显示具体公开时刻（同上限估计，#1612）", () => {
+    const html = renderNewJob(true, "en", {
+      review,
+      publicPhaseCandidates: { favorite: true, priority: true },
+    });
+
+    const row = publicAtValue(html, "Expected to go public");
+    expect(row).toContain(
+      formatDateTime(new Date("2027-01-13T21:40:00.000Z"), "en"),
+    );
+    expect(row).not.toContain("As soon as it");
+  });
 });
 
 // #382 验收标准 2：地址字段渲染成表单输入，400 的 values 回显到对应
