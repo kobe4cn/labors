@@ -1176,10 +1176,15 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
       OR account_number_masked = '';
    ```
 
-   查出「有密文但掩码为 NULL」的行时，先把这些行的密文置为 NULL（按主键
-   `id` 定位：`UPDATE payout_lines SET account_number_ciphertext = NULL
-   WHERE id IN (...)`），再重跑第 2 步——旧版 CLI 只在密文为空时才从明文
-   列回填并重算掩码，密文非空的行走轮换、不改掩码。
+   查出「有密文但掩码为 NULL」的行时（掩码为空串、或密文为空串的行同样
+   处理），先把这些行的密文置为 NULL，再重跑第 2 步——旧版 CLI 只在密文
+   为 NULL 时才从明文列回填并重算掩码，密文非 NULL 的行走轮换、不改掩码
+   （空串密文轮换会失败）。按主键 `id` 定位：
+
+   ```sql
+   UPDATE payout_lines SET account_number_ciphertext = NULL
+   WHERE id IN (...);
+   ```
 4. 确认为 0 行之后，才能部署带 `0067` 的版本（迁移和去掉回填的 CLI 一起
    上线）。漏了这一步也不会丢数据：`0067` 开头有守卫，还有未加密或缺掩码
    的行时整个迁移报错并回滚，明文列保留（`drizzle-kit migrate` 失败时只
