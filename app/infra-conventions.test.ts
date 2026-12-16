@@ -2,7 +2,10 @@
 // 随 npm run test 一起跑。terraform 本身的 fmt / validate 由 CI 的 terraform
 // job 跑（沙箱里没有 terraform，这里也不解析 HCL，只用正则按块切）：
 // 1) 不许硬编码密钥、账号 id、真实域名——这些值一律走 variable 由人传入；
-// 2) 安全组最小放行：RDS 入站只收 ECS、ECS 入站只收 ALB，都不开 CIDR 段。
+// 2) 安全组最小放行：RDS 入站只收 ECS、ECS 入站只收 ALB，都不开 CIDR 段；
+// 3) 应用运行层（#1714，拆 3b）：敏感变量只走 Secrets Manager（值不进
+//    state），Web 至少 2 个任务按 CPU 伸缩、健康检查打 /healthz，调度进程
+//    固定 1 个任务、更新时不同时跑两份，一次性任务定义不挂服务。
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { relative } from "node:path";
@@ -541,5 +544,820 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
       'version     = "~> 6.0"',
     ].join("\n");
     expect(findHardcodedSecrets(clean)).toEqual([]);
+  });
+});
+
+// ── 3b：应用运行层（ECR / ALB / ECS / Secrets Manager，#1714）────────
+// 与 3a 同一套路：纯检查函数吃 terraform 文本、返回违规列表，对 infra/
+// 真实文件断言为空，坏样例逐条证明会变红。切块正则靠 terraform fmt 后
+// 顶格的 } 与按块对齐的属性（fmt -check 由 CI 把关）。
+
+// 资源块：resource "<type>" "<name>" { ... }，块体到第一个顶格 } 止
+// （嵌套块 fmt 后都是缩进过的，不会提前截断）。
+const RESOURCE_BLOCK =
+  /resource\s+"?([\w-]+)"?\s+"?([\w-]+)"?\s*\{([\s\S]*?)\n\}/g;
+
+function resourceBlocks(
+  tf: string,
+  type: string,
+): { name: string; body: string }[] {
+  const blocks: { name: string; body: string }[] = [];
+  for (const match of tf.matchAll(RESOURCE_BLOCK)) {
+    if (match[1] === type) blocks.push({ name: match[2], body: match[3] });
+  }
+  return blocks;
+}
+
+// 变量块，找 web_min_tasks 的 validation 用。
+const VARIABLE_BLOCK = /variable\s+"?([\w-]+)"?\s*\{([\s\S]*?)\n\}/g;
+
+// locals 里的列表赋值：名字缩进 2 格，列表体到缩进 2 格的 ] 止。单行的
+// 列表（app_secrets 的 for 表达式）不匹配——检查只需要 secret_keys 与
+// app_environment 两个多行列表。
+const LOCAL_LIST_BLOCK = /^[ \t]{2}(\w+)\s*=\s*\[\n([\s\S]*?)\n[ \t]{2}\]/gm;
+
+// 策略块：policy = jsonencode({ ... })，闭合按缩进 2 格的 })（嵌套层
+// fmt 后都在更深缩进）。\n 打头，别把 assume_role_policy 的尾巴当成
+// 独立的 policy。
+const POLICY_BLOCK = /\n  policy\s*=\s*jsonencode\(\{([\s\S]*?)\n  \}\)/g;
+
+// 目标组的 health_check 块，缩进 2 格开、缩进 2 格收。
+const HEALTH_CHECK_BLOCK = /health_check\s*\{([\s\S]*?)\n  \}/;
+
+// 变量里的 validation 块，同上。
+const VALIDATION_BLOCK = /validation\s*\{([\s\S]*?)\n  \}/;
+
+const QUOTED_STRING = /"([^"\\]*)"/g;
+const ENV_ENTRY_NAME = /\bname\s*=\s*"([^"]*)"/g;
+
+/**
+ * 敏感键的期望清单：与 app/config/external-services.ts 的必填项、
+ * infra/secrets.tf 三方一致；改任何一边都要同步其余两边。
+ */
+export const EXPECTED_SECRET_KEYS = [
+  "DATABASE_URL",
+  "SESSION_SECRET",
+  "BANK_ACCOUNT_ENCRYPTION_KEYS",
+  "S3_ACCESS_KEY_ID",
+  "S3_SECRET_ACCESS_KEY",
+  "AWS_SMS_ACCESS_KEY_ID",
+  "AWS_SMS_SECRET_ACCESS_KEY",
+  "STRIPE_SECRET_KEY",
+  "STRIPE_WEBHOOK_SECRET",
+  "GOOGLE_TRANSLATE_API_KEY",
+  "ADDRESSFINDER_KEY",
+  "ADDRESSFINDER_SECRET",
+];
+
+/**
+ * secret_keys 里出现在 app_environment（明文 environment）里的键。
+ * 键进了 environment，任务的描述里就带着明文，泄密面直接扩大。
+ */
+export function secretKeysMisplaced(tf: string): string[] {
+  const lists = new Map<string, string>();
+  for (const match of tf.matchAll(LOCAL_LIST_BLOCK)) {
+    lists.set(match[1], match[2]);
+  }
+  const secretBody = lists.get("secret_keys");
+  const environmentBody = lists.get("app_environment");
+  if (secretBody === undefined || environmentBody === undefined) {
+    return ["locals.secret_keys / locals.app_environment 解析不到"];
+  }
+  const secretKeys = [...secretBody.matchAll(QUOTED_STRING)].map((m) => m[1]);
+  const environmentNames = [...environmentBody.matchAll(ENV_ENTRY_NAME)].map(
+    (m) => m[1],
+  );
+  return secretKeys
+    .filter((key) => environmentNames.includes(key))
+    .map((key) => `${key} 出现在 environment`);
+}
+
+/**
+ * secret_keys 与期望的 12 个键的差集：缺哪个、多哪个。
+ * 解析不到时返回违规（fail-closed），不能静默放行。
+ */
+export function secretKeysWrongSet(tf: string): string[] {
+  const body = [...tf.matchAll(LOCAL_LIST_BLOCK)].find(
+    (match) => match[1] === "secret_keys",
+  )?.[2];
+  if (body === undefined) return ["locals.secret_keys 解析不到"];
+  const keys = [...body.matchAll(QUOTED_STRING)].map((m) => m[1]);
+  const violations: string[] = [];
+  for (const expected of EXPECTED_SECRET_KEYS) {
+    if (!keys.includes(expected)) violations.push(`secret_keys 缺 ${expected}`);
+  }
+  for (const key of keys) {
+    if (!EXPECTED_SECRET_KEYS.includes(key)) {
+      violations.push(`secret_keys 多出 ${key}`);
+    }
+  }
+  return violations;
+}
+
+/**
+ * locals.app_secrets 必须逐个取 secret_keys、valueFrom 指向 app secret 的同名
+ * JSON 键（`${arn}:${key}::`）。写成空列表、写错 ARN 或键名，敏感变量就
+ * 不会注入，测试要变红；解析不到时同样报违规（fail-closed）。
+ */
+export function appSecretsViolations(tf: string): string[] {
+  const lines = tf
+    .split("\n")
+    .filter((line) => /^\s*app_secrets\s*=/.test(line));
+  if (lines.length !== 1) {
+    return [`locals.app_secrets 应恰好定义 1 次，实际 ${lines.length} 次`];
+  }
+  const ok =
+    /^\s*app_secrets\s*=\s*\[for (\w+) in local\.secret_keys\s*:\s*\{\s*name\s*=\s*\1,\s*valueFrom\s*=\s*"\$\{aws_secretsmanager_secret\.app\.arn\}:\$\{\1\}::"\s*\}\]\s*$/;
+  return ok.test(lines[0])
+    ? []
+    : [
+        "locals.app_secrets 不是逐个取 secret_keys、valueFrom 指向 app secret 同名键",
+      ];
+}
+
+/**
+ * 没有引用共用 locals 的任务定义：environment / secrets 必须整体来自
+ * local.app_environment 与 local.app_secrets，谁在任务定义里展开明文
+ * 就抓谁。
+ */
+export function taskDefinitionsWithoutSharedLocals(tf: string): string[] {
+  const blocks = resourceBlocks(tf, "aws_ecs_task_definition");
+  if (blocks.length === 0) return ["没有 aws_ecs_task_definition"];
+  const violations: string[] = [];
+  for (const block of blocks) {
+    if (!/\benvironment\s*=\s*local\.app_environment\b/.test(block.body)) {
+      violations.push(`${block.name}：environment 没引用 local.app_environment`);
+    }
+    if (!/\bsecrets\s*=\s*local\.app_secrets\b/.test(block.body)) {
+      violations.push(`${block.name}：secrets 没引用 local.app_secrets`);
+    }
+  }
+  return violations;
+}
+
+function taskDefinitionNames(tf: string): string[] {
+  return resourceBlocks(tf, "aws_ecs_task_definition")
+    .map((block) => block.name)
+    .sort();
+}
+
+// 值由人在控制台填：secret 版本会连值进 state；access key 会把 key 写进
+// state。两类资源都不许建（infra/iam.tf 短信用户处的注释写明 key 怎么发）。
+const FORBIDDEN_3B_RESOURCES = [
+  {
+    label: "aws_secretsmanager_secret_version",
+    pattern: /\bresource\s+"?aws_secretsmanager_secret_version"?\b/g,
+  },
+  {
+    label: "aws_iam_access_key",
+    pattern: /\bresource\s+"?aws_iam_access_key"?\b/g,
+  },
+];
+
+/**
+ * 找出仓库里不许建的资源：aws_secretsmanager_secret_version、
+ * aws_iam_access_key，返回「类别：片段」列表。
+ */
+export function forbiddenResources(tf: string): string[] {
+  const findings: string[] = [];
+  for (const { label, pattern } of FORBIDDEN_3B_RESOURCES) {
+    for (const match of tf.matchAll(pattern)) {
+      findings.push(`${label}：${match[0].trim()}`);
+    }
+  }
+  return findings;
+}
+
+/**
+ * 含 secretsmanager:GetSecretValue 的策略块：Resource 必须引用
+ * aws_secretsmanager_secret.app.arn，块里不许出现通配 "*"。
+ * 一个这样的策略块都没有也算违规（fail-closed）。
+ */
+export function getSecretValuePolicyViolations(tf: string): string[] {
+  const violations: string[] = [];
+  let found = false;
+  for (const match of tf.matchAll(POLICY_BLOCK)) {
+    const body = match[1];
+    if (!body.includes("secretsmanager:GetSecretValue")) continue;
+    found = true;
+    if (/"\*"/.test(body)) {
+      violations.push('GetSecretValue 策略的 Resource 含通配 "*"');
+    }
+    if (!body.includes("aws_secretsmanager_secret.app.arn")) {
+      violations.push("GetSecretValue 策略的 Resource 没有只指向 app secret");
+    }
+  }
+  if (!found) violations.push("没有含 secretsmanager:GetSecretValue 的策略块");
+  return violations;
+}
+
+function listenerOnPort(tf: string, port: number) {
+  // \b 挡住 container_port 这类复合名；重定向块里的 port = "443" 带引号，
+  // 不会被当成独立的 443 监听器。
+  const pattern = new RegExp(`\\bport\\s*=\\s*${port}\\s*$`, "m");
+  return resourceBlocks(tf, "aws_lb_listener").find((block) =>
+    pattern.test(block.body),
+  );
+}
+
+/**
+ * 80 监听器必须 301 跳 HTTPS，否则用户拿不到 HTTPS 入口。
+ */
+export function httpListenerViolations(tf: string): string[] {
+  const listener = listenerOnPort(tf, 80);
+  if (listener === undefined) return ["没有 80 端口的监听器"];
+  const violations: string[] = [];
+  if (!listener.body.includes('status_code = "HTTP_301"')) {
+    violations.push("80 监听器不是 301 跳转");
+  }
+  if (!/protocol\s*=\s*"HTTPS"/.test(listener.body)) {
+    violations.push("80 监听器跳转目标不是 HTTPS");
+  }
+  return violations;
+}
+
+/**
+ * 443 监听器必须挂 ACM 证书（validation 资源）并转发到 web 目标组。
+ */
+export function httpsListenerViolations(tf: string): string[] {
+  const listener = listenerOnPort(tf, 443);
+  if (listener === undefined) return ["没有 443 端口的监听器"];
+  const violations: string[] = [];
+  if (!listener.body.includes("aws_acm_certificate_validation")) {
+    violations.push("443 监听器没挂 ACM 证书");
+  }
+  if (!listener.body.includes("aws_lb_target_group.web")) {
+    violations.push("443 监听器没转发到 web 目标组");
+  }
+  return violations;
+}
+
+/**
+ * 目标组健康检查：路径 /healthz（应用唯一的无登录探活端点）、成功码 200。
+ */
+export function targetGroupHealthCheckViolations(tf: string): string[] {
+  const blocks = resourceBlocks(tf, "aws_lb_target_group");
+  if (blocks.length === 0) return ["没有 aws_lb_target_group"];
+  const violations: string[] = [];
+  for (const block of blocks) {
+    const healthCheck = HEALTH_CHECK_BLOCK.exec(block.body)?.[1];
+    if (healthCheck === undefined) {
+      violations.push(`${block.name}：没有 health_check 块`);
+      continue;
+    }
+    if (!/\bpath\s*=\s*"\/healthz"/.test(healthCheck)) {
+      violations.push(`${block.name}：健康检查路径不是 /healthz`);
+    }
+    if (!/\bmatcher\s*=\s*"200"/.test(healthCheck)) {
+      violations.push(`${block.name}：健康检查成功码不是 200`);
+    }
+  }
+  return violations;
+}
+
+/**
+ * web_min_tasks 必须在 validation 里要求 >= 2：多实例约定，缩回单实例
+ * 就会在部署与故障时断服。
+ */
+export function webMinTasksValidationViolations(tf: string): string[] {
+  const block = [...tf.matchAll(VARIABLE_BLOCK)].find(
+    (match) => match[1] === "web_min_tasks",
+  );
+  if (block === undefined) return ["没有 web_min_tasks 变量"];
+  const validation = VALIDATION_BLOCK.exec(block[2])?.[1];
+  if (validation === undefined) return ["web_min_tasks 没有 validation 块"];
+  // \b 挡住 >= 20 这类误报。
+  if (!/>=\s*2\b/.test(validation)) {
+    return ["web_min_tasks 的 validation 没有要求 >= 2"];
+  }
+  return [];
+}
+
+/**
+ * Web 伸缩配置：desired_count 与伸缩下限都来自 var.web_min_tasks，
+ * 伸缩策略按 ECSServiceAverageCPUUtilization 做 target tracking。
+ */
+export function webScalingViolations(tf: string): string[] {
+  const violations: string[] = [];
+  const service = resourceBlocks(tf, "aws_ecs_service").find(
+    (block) => block.name === "web",
+  );
+  if (service === undefined) {
+    violations.push("没有名为 web 的 aws_ecs_service");
+  } else if (!/desired_count\s*=\s*var\.web_min_tasks\b/.test(service.body)) {
+    violations.push("web 服务 desired_count 没引用 var.web_min_tasks");
+  }
+  const target = resourceBlocks(tf, "aws_appautoscaling_target").find(
+    (block) => block.name === "web",
+  );
+  if (target === undefined) {
+    violations.push("没有 web 的 aws_appautoscaling_target");
+  } else if (!/min_capacity\s*=\s*var\.web_min_tasks\b/.test(target.body)) {
+    violations.push("伸缩下限 min_capacity 没引用 var.web_min_tasks");
+  }
+  const policy = resourceBlocks(tf, "aws_appautoscaling_policy").find(
+    (block) => block.name === "web_cpu",
+  );
+  if (policy === undefined) {
+    violations.push("没有 web 的 CPU 伸缩策略");
+  } else if (!policy.body.includes("ECSServiceAverageCPUUtilization")) {
+    violations.push("伸缩策略不是按 ECSServiceAverageCPUUtilization");
+  }
+  return violations;
+}
+
+/**
+ * 调度进程固定 1 个任务，滚动更新先杀旧的再起新的（healthy 0 / max 100），
+ * 不许两份同时推进到期规则。
+ */
+export function schedulerServiceViolations(tf: string): string[] {
+  const scheduler = resourceBlocks(tf, "aws_ecs_service").find(
+    (block) => block.name === "scheduler",
+  );
+  if (scheduler === undefined) return ["没有名为 scheduler 的 aws_ecs_service"];
+  const violations: string[] = [];
+  if (!/^\s*desired_count\s*=\s*1\s*$/m.test(scheduler.body)) {
+    violations.push("scheduler 的 desired_count 不是固定 1");
+  }
+  if (!/deployment_minimum_healthy_percent\s*=\s*0\b/.test(scheduler.body)) {
+    violations.push("scheduler 更新时旧任务没先停（minimum_healthy_percent 不是 0）");
+  }
+  if (!/deployment_maximum_percent\s*=\s*100\b/.test(scheduler.body)) {
+    violations.push("scheduler 更新时不许起新任务（maximum_percent 不是 100）");
+  }
+  return violations;
+}
+
+/**
+ * 挂了一次性任务定义的服务：oneoff 供 run-task --overrides 用，挂上
+ * 服务就会常驻多份，跑重复的命令。
+ */
+export function servicesRunningOneoff(tf: string): string[] {
+  const violations: string[] = [];
+  for (const service of resourceBlocks(tf, "aws_ecs_service")) {
+    if (service.body.includes("aws_ecs_task_definition.oneoff")) {
+      violations.push(`${service.name}：服务挂了一次性任务定义`);
+    }
+  }
+  return violations;
+}
+
+/**
+ * ECR 仓库：tag 不可覆盖（部署与镜像一一对应）、推送即扫描。
+ */
+export function ecrRepositoryViolations(tf: string): string[] {
+  const blocks = resourceBlocks(tf, "aws_ecr_repository");
+  if (blocks.length === 0) return ["没有 aws_ecr_repository"];
+  const violations: string[] = [];
+  for (const block of blocks) {
+    if (!block.body.includes('image_tag_mutability = "IMMUTABLE"')) {
+      violations.push(`${block.name}：tag 可覆盖，部署对不上是哪次构建`);
+    }
+    if (!/\bscan_on_push\s*=\s*true/.test(block.body)) {
+      violations.push(`${block.name}：没开推送扫描`);
+    }
+  }
+  return violations;
+}
+
+describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manager）", () => {
+  // 先防空跑：解析出的块数、名字数都 >0，下面的否定断言才不是空过。
+  it("解析出的任务定义、服务与监听器都齐（防空跑）", () => {
+    const tf = readTfSources();
+    expect(taskDefinitionNames(tf)).toEqual(["oneoff", "scheduler", "web"]);
+    expect(
+      resourceBlocks(tf, "aws_ecs_service")
+        .map((block) => block.name)
+        .sort(),
+    ).toEqual(["scheduler", "web"]);
+    expect(resourceBlocks(tf, "aws_lb_listener")).toHaveLength(2);
+    expect(resourceBlocks(tf, "aws_lb_target_group")).toHaveLength(1);
+    expect(
+      resourceBlocks(tf, "aws_appautoscaling_target").map((block) => block.name),
+    ).toContain("web");
+    expect(
+      resourceBlocks(tf, "aws_appautoscaling_policy").map((block) => block.name),
+    ).toContain("web_cpu");
+    expect(resourceBlocks(tf, "aws_ecr_repository")).toHaveLength(1);
+    expect(resourceBlocks(tf, "aws_secretsmanager_secret")).toHaveLength(1);
+  });
+
+  it("敏感键恰好 12 个、不进 environment，任务定义引用共用 locals", () => {
+    const tf = readTfSources();
+    expect(secretKeysWrongSet(tf)).toEqual([]);
+    expect(secretKeysMisplaced(tf)).toEqual([]);
+    expect(appSecretsViolations(tf)).toEqual([]);
+    expect(taskDefinitionsWithoutSharedLocals(tf)).toEqual([]);
+  });
+
+  it("不建 secret 版本与 access key 资源", () => {
+    expect(forbiddenResources(readTfSources())).toEqual([]);
+  });
+
+  it("GetSecretValue 只授权到 app secret", () => {
+    expect(getSecretValuePolicyViolations(readTfSources())).toEqual([]);
+  });
+
+  it("目标组健康检查打 /healthz、成功码 200", () => {
+    expect(targetGroupHealthCheckViolations(readTfSources())).toEqual([]);
+  });
+
+  it("80 监听器 301 跳 HTTPS，443 监听器挂 ACM 证书转发 web", () => {
+    const tf = readTfSources();
+    expect(httpListenerViolations(tf)).toEqual([]);
+    expect(httpsListenerViolations(tf)).toEqual([]);
+  });
+
+  it("web_min_tasks 的 validation 要求 >= 2", () => {
+    expect(webMinTasksValidationViolations(readTfSources())).toEqual([]);
+  });
+
+  it("web 的 desired_count 与伸缩下限都来自 var.web_min_tasks，按 CPU target tracking", () => {
+    expect(webScalingViolations(readTfSources())).toEqual([]);
+  });
+
+  it("调度进程固定 1 个任务、更新时不同时跑两份", () => {
+    expect(schedulerServiceViolations(readTfSources())).toEqual([]);
+  });
+
+  it("ECR 仓库 tag 不可覆盖、推送即扫描", () => {
+    expect(ecrRepositoryViolations(readTfSources())).toEqual([]);
+  });
+
+  it("一次性任务定义不挂任何服务", () => {
+    expect(servicesRunningOneoff(readTfSources())).toEqual([]);
+  });
+});
+
+describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
+  const LOCALS_WITH_BOTH = [
+    "locals {",
+    "  secret_keys = [",
+    '    "SESSION_SECRET",',
+    "  ]",
+    "",
+    "  app_environment = [",
+    '    { name = "PORT", value = "3000" },',
+    "  ]",
+    "}",
+  ].join("\n");
+
+  it.each([
+    [
+      "secret 键放进 environment",
+      [
+        "locals {",
+        "  secret_keys = [",
+        '    "SESSION_SECRET",',
+        "  ]",
+        "",
+        "  app_environment = [",
+        '    { name = "PORT", value = "3000" },',
+        '    { name = "SESSION_SECRET", value = var.session_secret },',
+        "  ]",
+        "}",
+      ].join("\n"),
+      secretKeysMisplaced,
+      "SESSION_SECRET",
+    ],
+    [
+      "secret_keys 缺键、混入别的键",
+      [
+        "locals {",
+        "  secret_keys = [",
+        '    "DATABASE_URL",',
+        '    "LINZ_API_KEY",',
+        "  ]",
+        "",
+        "  app_environment = [",
+        '    { name = "PORT", value = "3000" },',
+        "  ]",
+        "}",
+      ].join("\n"),
+      secretKeysWrongSet,
+      "secret_keys 多出 LINZ_API_KEY",
+    ],
+    [
+      "任务定义里内联 environment 与 secrets",
+      [
+        'resource "aws_ecs_task_definition" "web" {',
+        '  family = "web"',
+        "",
+        "  container_definitions = jsonencode([",
+        "    {",
+        '      name        = "web"',
+        "      environment = [",
+        '        { name = "SESSION_SECRET", value = "hunter2" },',
+        "      ]",
+        "      secrets = []",
+        "    }",
+        "  ])",
+        "}",
+      ].join("\n"),
+      taskDefinitionsWithoutSharedLocals,
+      "web：secrets 没引用 local.app_secrets",
+    ],
+    [
+      "建了 aws_secretsmanager_secret_version",
+      [
+        'resource "aws_secretsmanager_secret_version" "app" {',
+        "  secret_id = aws_secretsmanager_secret.app.id",
+        "  secret_string = jsonencode({",
+        '    SESSION_SECRET = "hunter2"',
+        "  })",
+        "}",
+      ].join("\n"),
+      forbiddenResources,
+      "aws_secretsmanager_secret_version",
+    ],
+    [
+      "建了 aws_iam_access_key",
+      [
+        'resource "aws_iam_access_key" "sms" {',
+        "  user = aws_iam_user.sms.name",
+        "}",
+      ].join("\n"),
+      forbiddenResources,
+      "aws_iam_access_key",
+    ],
+    [
+      "GetSecretValue 授权到通配",
+      [
+        'resource "aws_iam_role_policy" "execution_app_secret" {',
+        '  name = "read-app-secret"',
+        "  role = aws_iam_role.execution.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version   = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "secretsmanager:GetSecretValue"',
+        '        Resource = ["*"]',
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      getSecretValuePolicyViolations,
+      "通配",
+    ],
+    [
+      "GetSecretValue 授权到别的 secret",
+      [
+        'resource "aws_iam_role_policy" "execution_app_secret" {',
+        '  name = "read-app-secret"',
+        "  role = aws_iam_role.execution.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version   = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "secretsmanager:GetSecretValue"',
+        "        Resource = [aws_secretsmanager_secret.other.arn]",
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      getSecretValuePolicyViolations,
+      "没有只指向 app secret",
+    ],
+    [
+      "健康检查路径与成功码都不对",
+      [
+        'resource "aws_lb_target_group" "web" {',
+        '  name        = "tg"',
+        "  port        = 3000",
+        '  protocol    = "HTTP"',
+        '  target_type = "ip"',
+        "  vpc_id      = aws_vpc.main.id",
+        "",
+        "  health_check {",
+        '    path    = "/"',
+        '    matcher = "200-299"',
+        "  }",
+        "}",
+      ].join("\n"),
+      targetGroupHealthCheckViolations,
+      "健康检查路径不是 /healthz",
+    ],
+    [
+      "80 监听器直接转发不跳 HTTPS",
+      [
+        'resource "aws_lb_listener" "http" {',
+        "  load_balancer_arn = aws_lb.app.arn",
+        "  port              = 80",
+        '  protocol          = "HTTP"',
+        "",
+        "  default_action {",
+        '    type             = "forward"',
+        "    target_group_arn = aws_lb_target_group.web.arn",
+        "  }",
+        "}",
+      ].join("\n"),
+      httpListenerViolations,
+      "不是 301 跳转",
+    ],
+    [
+      "443 监听器没挂 ACM 证书",
+      [
+        'resource "aws_lb_listener" "https" {',
+        "  load_balancer_arn = aws_lb.app.arn",
+        "  port              = 443",
+        '  protocol          = "HTTPS"',
+        '  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"',
+        "",
+        "  default_action {",
+        '    type             = "forward"',
+        "    target_group_arn = aws_lb_target_group.web.arn",
+        "  }",
+        "}",
+      ].join("\n"),
+      httpsListenerViolations,
+      "没挂 ACM 证书",
+    ],
+    [
+      "web_min_tasks 的 validation 放宽到 1",
+      [
+        'variable "web_min_tasks" {',
+        "  type    = number",
+        "  default = 2",
+        "",
+        "  validation {",
+        "    condition     = var.web_min_tasks >= 1",
+        '    error_message = "x"',
+        "  }",
+        "}",
+      ].join("\n"),
+      webMinTasksValidationViolations,
+      "没有要求 >= 2",
+    ],
+    [
+      "web 服务的 desired_count 写死数字",
+      [
+        'resource "aws_ecs_service" "web" {',
+        '  name            = "labors-web"',
+        "  cluster         = aws_ecs_cluster.app.id",
+        "  task_definition = aws_ecs_task_definition.web.arn",
+        "  desired_count   = 2",
+        "}",
+      ].join("\n"),
+      webScalingViolations,
+      "desired_count 没引用 var.web_min_tasks",
+    ],
+    [
+      "伸缩下限写死数字",
+      [
+        'resource "aws_appautoscaling_target" "web" {',
+        "  max_capacity       = 4",
+        "  min_capacity       = 1",
+        '  resource_id        = "service/cluster/web"',
+        '  scalable_dimension = "ecs:service:DesiredCount"',
+        '  service_namespace  = "ecs"',
+        "}",
+      ].join("\n"),
+      webScalingViolations,
+      "min_capacity 没引用 var.web_min_tasks",
+    ],
+    [
+      "伸缩策略改成按内存",
+      [
+        'resource "aws_appautoscaling_policy" "web_cpu" {',
+        '  name               = "web-cpu"',
+        '  policy_type        = "TargetTrackingScaling"',
+        '  resource_id        = "service/cluster/web"',
+        '  scalable_dimension = "ecs:service:DesiredCount"',
+        '  service_namespace  = "ecs"',
+        "",
+        "  target_tracking_scaling_policy_configuration {",
+        "    target_value = 60",
+        "",
+        "    predefined_metric_specification {",
+        '      predefined_metric_type = "ECSServiceAverageMemoryUtilization"',
+        "    }",
+        "  }",
+        "}",
+      ].join("\n"),
+      webScalingViolations,
+      "不是按 ECSServiceAverageCPUUtilization",
+    ],
+    [
+      "scheduler 滚动更新同时跑两份",
+      [
+        'resource "aws_ecs_service" "scheduler" {',
+        '  name                               = "scheduler"',
+        "  cluster                            = aws_ecs_cluster.app.id",
+        "  task_definition                    = aws_ecs_task_definition.scheduler.arn",
+        "  desired_count                      = 1",
+        "  deployment_minimum_healthy_percent = 50",
+        "  deployment_maximum_percent         = 100",
+        "}",
+      ].join("\n"),
+      schedulerServiceViolations,
+      "旧任务没先停",
+    ],
+    [
+      "scheduler 的 desired_count 不是 1",
+      [
+        'resource "aws_ecs_service" "scheduler" {',
+        '  name                               = "scheduler"',
+        "  cluster                            = aws_ecs_cluster.app.id",
+        "  task_definition                    = aws_ecs_task_definition.scheduler.arn",
+        "  desired_count                      = 2",
+        "  deployment_minimum_healthy_percent = 0",
+        "  deployment_maximum_percent         = 100",
+        "}",
+      ].join("\n"),
+      schedulerServiceViolations,
+      "不是固定 1",
+    ],
+    [
+      "服务挂了一次性任务定义",
+      [
+        'resource "aws_ecs_service" "migrate" {',
+        '  name            = "migrate"',
+        "  cluster         = aws_ecs_cluster.app.id",
+        "  task_definition = aws_ecs_task_definition.oneoff.arn",
+        "  desired_count   = 1",
+        "}",
+      ].join("\n"),
+      servicesRunningOneoff,
+      "migrate：服务挂了一次性任务定义",
+    ],
+    [
+      "ECR 仓库 tag 可覆盖、不开扫描",
+      [
+        'resource "aws_ecr_repository" "app" {',
+        '  name = "labors-app"',
+        "}",
+      ].join("\n"),
+      ecrRepositoryViolations,
+      "tag 可覆盖",
+    ],
+    [
+      "删掉 secret_keys 列表（解析不到时 fail-closed）",
+      [
+        "locals {",
+        "  app_environment = [",
+        '    { name = "PORT", value = "3000" },',
+        "  ]",
+        "}",
+      ].join("\n"),
+      secretKeysWrongSet,
+      "解析不到",
+    ],
+  ])("抓到 %s", (_name, sample, check, needle) => {
+    const violations = check(sample);
+    expect(
+      violations.some((violation) => violation.includes(needle)),
+      violations.join("；"),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["写成空列表", "  app_secrets = []"],
+    [
+      "valueFrom 指向别的 secret",
+      '  app_secrets = [for key in local.secret_keys : { name = key, valueFrom = "${aws_secretsmanager_secret.other.arn}:${key}::" }]',
+    ],
+    [
+      "valueFrom 不按键取值",
+      "  app_secrets = [for key in local.secret_keys : { name = key, valueFrom = aws_secretsmanager_secret.app.arn }]",
+    ],
+    ["不定义 app_secrets", "  app_environment = []"],
+  ])("抓到 app_secrets 写坏：%s", (_label, line) => {
+    expect(appSecretsViolations(`locals {\n${line}\n}`)).not.toEqual([]);
+  });
+
+  it("干净文本不误报：引用共用 locals 的任务定义、注释里提到的资源名", () => {
+    const clean = [
+      LOCALS_WITH_BOTH,
+      "",
+      'resource "aws_ecs_task_definition" "web" {',
+      '  family                   = "labors-web"',
+      "  execution_role_arn       = aws_iam_role.execution.arn",
+      "",
+      "  container_definitions = jsonencode([",
+      "    {",
+      '      name         = "web"',
+      "      environment  = local.app_environment",
+      "      secrets      = local.app_secrets",
+      "      portMappings = [",
+      "        {",
+      "          containerPort = 3000",
+      "        }",
+      "      ]",
+      "    }",
+      "  ])",
+      "}",
+      "",
+      "# 不建 aws_secretsmanager_secret_version 与 aws_iam_access_key。",
+    ].join("\n");
+    expect(secretKeysMisplaced(clean)).toEqual([]);
+    expect(taskDefinitionsWithoutSharedLocals(clean)).toEqual([]);
+    expect(forbiddenResources(clean)).toEqual([]);
+    expect(servicesRunningOneoff(clean)).toEqual([]);
   });
 });

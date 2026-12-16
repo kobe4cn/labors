@@ -52,3 +52,96 @@ variable "single_nat_gateway" {
   type        = bool
   default     = true
 }
+
+# ── 应用运行层（#1423 拆 3b）──────────────────────────────────────────
+
+variable "image_tag" {
+  description = "要部署的镜像 tag，与推到 ECR 的 tag 一致。"
+  type        = string
+}
+
+variable "web_cpu" {
+  description = "Web 单任务的 CPU 单位（256 = 0.25 vCPU）。"
+  type        = number
+  default     = 512
+}
+
+variable "web_memory" {
+  description = "Web 单任务的内存 MiB。"
+  type        = number
+  default     = 1024
+}
+
+variable "web_min_tasks" {
+  description = "Web 服务的目标任务数下限，也是 initial desired_count（多实例约定）。"
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.web_min_tasks >= 2
+    error_message = "Web 任务数至少 2 个：单实例挂掉或部署时服务不断。"
+  }
+}
+
+variable "web_max_tasks" {
+  description = "Web 伸缩的任务数上限。"
+  type        = number
+  default     = 4
+
+  validation {
+    condition     = var.web_max_tasks >= 2
+    error_message = "Web 伸缩上限至少 2 个，否则下限 2 个的任务起不来。"
+  }
+}
+
+variable "web_cpu_target" {
+  description = "Web 按平均 CPU 伸缩的目标值（百分比）。"
+  type        = number
+  default     = 60
+}
+
+variable "scheduler_cpu" {
+  description = "调度进程单任务的 CPU 单位。"
+  type        = number
+  default     = 256
+}
+
+variable "scheduler_memory" {
+  description = "调度进程单任务的内存 MiB。"
+  type        = number
+  default     = 512
+}
+
+variable "log_retention_days" {
+  description = "CloudWatch 日志组保留天数。"
+  type        = number
+  default     = 30
+}
+
+variable "ecr_keep_images" {
+  description = "ECR 生命周期策略保留的最近镜像数。"
+  type        = number
+  default     = 20
+}
+
+variable "photo_bucket_name" {
+  description = "照片桶名（3c 用同一个变量建桶），任务定义的 S3_BUCKET 用它。"
+  type        = string
+}
+
+variable "sms_region" {
+  description = "AWS 短信区域，与开发环境 AWS_SMS_REGION 的默认值一致（见环境变量样例文件）。"
+  type        = string
+  default     = "ap-southeast-2"
+}
+
+variable "sms_origination_identity" {
+  description = "AWS 短信的 origination identity（可选，没配时应用请求里不带）。"
+  type        = string
+  default     = ""
+}
+
+variable "stripe_publishable_key" {
+  description = "Stripe 可公开的 publishable key，不是密钥；真正的密钥在 secret 里。"
+  type        = string
+}
