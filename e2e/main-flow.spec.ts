@@ -7505,11 +7505,11 @@ test.describe.serial("主链路", () => {
 
     // 批次行：worker-1 一行「待转账」，实付 NZ$107.66（12000 − 1234）+
     // 扣回 NZ$12.34 = Job 价格 NZ$120.00。账本记 PAYOUT_PENDING、不进
-    // PAIDOUT（财务登记转账后才转入，#1311）。批次行带完整账号快照——
-    // 下面「页面不含账号」的断言以它为对照。
-    const lines = (await repo.listPayoutLines()).filter(
-      (line) => line.payoutId === payout.id,
-    );
+    // PAIDOUT（财务登记转账后才转入，#1311）。完整账号只从 getPayoutBatch
+    // 读（#1722，ADR 0015；listPayoutLines 只剩掩码）——下面「页面不含
+    // 账号」的断言以 export 行为对照。
+    const lines =
+      (await repo.getPayoutBatch(payout.id))?.lines ?? [];
     expect(lines).toHaveLength(1);
     payoutLineId = lines[0]!.id;
     expect(lines[0]).toMatchObject({
@@ -7622,6 +7622,17 @@ test.describe.serial("主链路", () => {
     // CSV 才用）：整页不含账号的数字段。这条只适用于打款页，本用例后面
     // 进明细页后不再对整页断言。
     expect(await page.content()).not.toContain("0000001");
+    // #1722（ADR 0015）：批次行只带掩码。打款页与对账页 loader 的真实出口
+    // （.data，turbo-stream 序列化）同样不含建批用的完整账号，也没有
+    // accountNumber 键；本批这一行还在「待转账」，对账页的待转账组正读它。
+    for (const path of ["/operator/payouts", "/operator/reconciliation"]) {
+      const res = await page.request.get(`${path}.data`);
+      expect(res.status(), path).toBe(200);
+      const body = await res.text();
+      expect(body, path).not.toContain("12-3456-0000001-000");
+      expect(body, path).not.toContain("0000001");
+      expect(body, path).not.toContain('"accountNumber"');
+    }
 
     // Esc 关抽屉；再点开用关闭按钮关。
     await page.keyboard.press("Escape");
@@ -9305,17 +9316,45 @@ test.describe.serial("主链路", () => {
       has: page.getByRole("heading", { name: "Funds by assignment" }),
     });
     await expect(fundsSection.locator("tbody tr")).toHaveCount(11);
+    // #1707：标题下注明行金额是 Job 标价，调整类条目只计入上方汇总。
+    await expect(
+      fundsSection.getByText(
+        "Amounts are the Job price. Variations, Recovery deductions, Additional Bonuses and repair fees are counted only in the totals above.",
+        { exact: true },
+      ),
+    ).toBeVisible();
     const mainFlowRow = fundsSection
       .getByRole("row")
       .filter({ hasText: "E2E main flow job" });
     await expect(mainFlowRow).toHaveCount(1);
-    await expect(mainFlowRow).toContainText("NZ$120.00");
+    // #1707：已验收那一行的金额是 Job 标价 NZ$120.00，不按 #376 的扣回
+    // （NZ$12.34）减成实付 NZ$107.66。
+    await expect(mainFlowRow.getByRole("cell").nth(1)).toHaveText(
+      "NZ$120.00",
+    );
+    await expect(mainFlowRow).not.toContainText("NZ$107.66");
     await expect(
       mainFlowRow.getByText("In transfer", { exact: true }),
     ).toBeVisible();
     await expect(
       fundsSection.getByText("Locked", { exact: true }),
     ).toHaveCount(10);
+
+    // #1707：zh-CN 下说明文案同样出现在按单列表区块里；看完切回 en。
+    await switchLang(page, "zh-CN", "/worker/earnings");
+    const zhFundsSection = page.locator("section", {
+      has: page.getByRole("heading", { name: "按单资金状态" }),
+    });
+    await expect(
+      zhFundsSection.getByText(
+        "金额为工单标价；Variation、扣回、Additional Bonus、返修费等调整只计入上方汇总。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await switchLang(page, "en", "/worker/earnings");
+    await expect(
+      page.getByRole("heading", { name: "Funds by assignment" }),
+    ).toBeVisible();
 
     // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
     const worker2 = worker2Page!;
@@ -10379,9 +10418,10 @@ test.describe.serial("主链路", () => {
     );
     expect(thirdCreated).toHaveLength(1);
     const thirdBatchPath = `/operator/payouts/${thirdCreated[0]!.id}`;
-    const thirdLines = (await repo.listPayoutLines()).filter(
-      (batchLine) => batchLine.payoutId === thirdCreated[0]!.id,
-    );
+    // 完整账号只从 getPayoutBatch 读（#1722，ADR 0015；listPayoutLines
+    // 只剩掩码）。
+    const thirdLines =
+      (await repo.getPayoutBatch(thirdCreated[0]!.id))?.lines ?? [];
     // 批次行快照原样抄了写库的历史账号。
     expect(thirdLines).toMatchObject([
       {

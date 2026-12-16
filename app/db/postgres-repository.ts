@@ -45,6 +45,7 @@ import type {
   OperatorPermission,
   Payout,
   PayoutBatchLine,
+  PayoutBatchLineForExport,
   PayoutLineResult,
   Rating,
   RatingSide,
@@ -550,6 +551,9 @@ function payoutFromRow(row: PayoutRow): Payout {
   };
 }
 
+// 掩码行（#1722）：完整账号不出现在返回值里。迁移 0066 没有回填，
+// 掩码列可空，所以老行回退到从明文列现算；#1723 删明文列时一并删掉
+// 这个回退。
 function payoutLineFromRow(row: PayoutLineRow): PayoutBatchLine {
   return {
     id: row.id,
@@ -560,8 +564,18 @@ function payoutLineFromRow(row: PayoutLineRow): PayoutBatchLine {
     recovered: row.recovered,
     status: row.status,
     accountName: row.accountName,
-    accountNumber: row.accountNumber,
+    accountNumberMasked:
+      row.accountNumberMasked ?? maskNzBankAccount(row.accountNumber),
     payableEntryIds: row.payableEntryIds,
+  };
+}
+
+// 完整账号只给 getPayoutBatch（ADR 0015）：本票仍读明文列，#1723 改成
+// 解密。
+function payoutExportLineFromRow(row: PayoutLineRow): PayoutBatchLineForExport {
+  return {
+    ...payoutLineFromRow(row),
+    accountNumber: row.accountNumber,
   };
 }
 
@@ -579,7 +593,8 @@ function workerPayoutLineFromRow(
     amount: row.amount,
     recovered: row.recovered,
     status: row.status,
-    accountNumberMasked: maskNzBankAccount(row.accountNumber),
+    accountNumberMasked:
+      row.accountNumberMasked ?? maskNzBankAccount(row.accountNumber),
     payableEntryIds: row.payableEntryIds,
     payoutAt,
     payoutSeq,
@@ -2198,6 +2213,7 @@ export class PostgresRepository implements Repository {
             })),
           )
           .returning();
+        // 返回掩码行（#1722）：savePayoutWithLines 的返回值不带完整账号。
         return { payout: saved, lines: lineRows.map(payoutLineFromRow) };
       });
     } catch (error) {
@@ -2306,7 +2322,9 @@ export class PostgresRepository implements Repository {
 
   async getPayoutBatch(
     id: string,
-  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined> {
+  ): Promise<
+    { payout: Payout; lines: PayoutBatchLineForExport[] } | undefined
+  > {
     // 两条固定查询（常数查库次数）：先批次，行按行号排序。
     const payoutRows = await this.db
       .select()
@@ -2323,7 +2341,7 @@ export class PostgresRepository implements Repository {
       .orderBy(schema.payoutLines.lineNo);
     return {
       payout: payoutFromRow(payoutRow),
-      lines: lineRows.map(payoutLineFromRow),
+      lines: lineRows.map(payoutExportLineFromRow),
     };
   }
 

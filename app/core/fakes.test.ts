@@ -786,18 +786,23 @@ describe("InMemoryRepository savePayoutWithLines 写入密文列与掩码列（#
     ).toThrow();
     expect(stored?.accountNumberMasked).toBe(maskNzBankAccount(account));
 
-    // 加密列只留在存储里：savePayoutWithLines 返回值与 listPayoutLines /
-    // getPayoutBatch 读回的行都没有这两个键（读取路径本票不变，#1722 起
-    // 才改成读掩码 / 密文）。
-    const readBack = [
-      lines[0]!,
-      ...(await repo.listPayoutLines()),
-      ...((await repo.getPayoutBatch(lines[0]!.payoutId))?.lines ?? []),
-    ];
-    expect(readBack.length).toBeGreaterThanOrEqual(3);
-    for (const line of readBack) {
+    // 加密列只留在存储里，完整账号只出 getPayoutBatch（#1722，ADR 0015）：
+    // savePayoutWithLines 返回值与 listPayoutLines 读回的行都没有密文与
+    // 完整账号，掩码等于建批账号打点；getPayoutBatch 的行带完整账号、
+    // 没有密文。
+    const maskedReadBack = [lines[0]!, ...(await repo.listPayoutLines())];
+    expect(maskedReadBack.length).toBeGreaterThanOrEqual(2);
+    for (const line of maskedReadBack) {
       expect(Object.keys(line)).not.toContain("accountNumberCiphertext");
-      expect(Object.keys(line)).not.toContain("accountNumberMasked");
+      expect(Object.keys(line)).not.toContain("accountNumber");
+      expect(line.accountNumberMasked).toBe(maskNzBankAccount(account));
+    }
+    const exportLines =
+      (await repo.getPayoutBatch(lines[0]!.payoutId))?.lines ?? [];
+    expect(exportLines.length).toBeGreaterThanOrEqual(1);
+    for (const line of exportLines) {
+      expect(Object.keys(line)).not.toContain("accountNumberCiphertext");
+      expect(line.accountNumber).toBe(account);
     }
   });
 

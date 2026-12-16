@@ -51,7 +51,7 @@ function batchLine(
     recovered: 0,
     status,
     accountName: "Old Name",
-    accountNumber: "00-0000-0000000-000",
+    accountNumberMasked: "00-••••-•••••00-00",
     payableEntryIds,
   };
 }

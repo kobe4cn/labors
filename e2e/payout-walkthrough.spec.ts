@@ -30,7 +30,10 @@ import {
   type Page,
 } from "@playwright/test";
 
-import type { Payout, PayoutBatchLine } from "../app/core/ports";
+import type {
+  Payout,
+  PayoutBatchLineForExport,
+} from "../app/core/ports";
 import { repo } from "./support/db";
 import {
   acceptAssignment,
@@ -233,11 +236,13 @@ function recordPost(page: Page, path: string) {
   );
 }
 
-/** 库里这一批的批次行（listPayoutLines 按批次序号、行号返回）。 */
-async function batchLinesOf(payoutId: string): Promise<PayoutBatchLine[]> {
-  return (await repo.listPayoutLines()).filter(
-    (line) => line.payoutId === payoutId,
-  );
+/** 库里这一批的批次行（getPayoutBatch 按行号返回，带完整账号）。 */
+// 完整账号只从 getPayoutBatch 读（#1722，ADR 0015）：listPayoutLines
+// 只剩掩码，这里要核对 CSV 与明细的账号，走 export 读法。
+async function batchLinesOf(
+  payoutId: string,
+): Promise<PayoutBatchLineForExport[]> {
+  return (await repo.getPayoutBatch(payoutId))?.lines ?? [];
 }
 
 /** 一个账本账户的余额：转入 (+) − 转出 (−)，与 app/core/ledger.ts 的
@@ -258,7 +263,7 @@ async function balanceOf(account: string): Promise<number> {
  *  （按行号升序），金额是两位小数的元（#1310）。 */
 function expectedCsv(
   payout: Payout,
-  lines: readonly PayoutBatchLine[],
+  lines: readonly PayoutBatchLineForExport[],
 ): string {
   const rows = [...lines]
     .sort((a, b) => a.lineNo - b.lineNo)

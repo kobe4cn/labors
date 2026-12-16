@@ -35,7 +35,7 @@ export type PayoutLineOutcome = Exclude<PayoutLineStatus, "pending">;
 
 /**
  * Payout 批次里一位 Worker 的一行（#1307）：金额、建批那一刻的收款
- * 户名与账号快照、这一行覆盖的 PAYABLE 账本条目 id。快照按建批时刻
+ * 户名与账号掩码快照、这一行覆盖的 PAYABLE 账本条目 id。快照按建批时刻
  * 取：导出文件与批次一致，不随后续改绑付款方式变化（#24）。
  */
 export interface PayoutBatchLine {
@@ -51,8 +51,8 @@ export interface PayoutBatchLine {
   status: PayoutLineStatus;
   /** 建批那一刻的收款户名快照。 */
   accountName: string;
-  /** 建批那一刻的收款账号快照。 */
-  accountNumber: string;
+  /** 建批那一刻的收款账号掩码（maskNzBankAccount 的结果）。 */
+  accountNumberMasked: string;
   /** 这一行覆盖的 PAYABLE 账本条目 id。 */
   payableEntryIds: string[];
 }
@@ -61,8 +61,7 @@ export interface PayoutBatchLine {
  * 带完整账号的批次行（#1720，ADR 0015）：完整账号是隐私数据，唯一的
  * 读取入口是 getPayoutBatch——只给财务批次明细页和付款文件 CSV 用，
  * 其余读法（listPayoutLines / listPayoutLinesForWorker）要返回不带完整
- * 账号的类型，类型上就隔开（照 #1377 的 WorkerBankAccountForPayout）；
- * PayoutBatchLine 目前仍带 accountNumber，#1722 再去掉。
+ * 账号的类型，类型上就隔开（照 #1377 的 WorkerBankAccountForPayout）。
  * 不进日志、不进错误信息。用交叉类型写：这个类型的值仍然能赋给收
  * PayoutBatchLine 的参数（app/core/payout-result.ts）。
  */
@@ -72,8 +71,8 @@ export type PayoutBatchLineForExport = PayoutBatchLine & {
 
 /** savePayoutWithLines 的行入参：id、批次归属、行号与初始状态由 Repository 分配。 */
 export type NewPayoutBatchLine = Omit<
-  PayoutBatchLine,
-  "id" | "payoutId" | "lineNo" | "status"
+  PayoutBatchLineForExport,
+  "id" | "payoutId" | "lineNo" | "status" | "accountNumberMasked"
 >;
 
 /**
