@@ -69,6 +69,48 @@ import {
 } from "./support/flow";
 
 const REQUESTER_PHONE = "+64210000001";
+
+/**
+ * Requester 直接 POST 发起 Warranty Claim（#1685 票面：「Requester 直接
+ * POST raiseWarrantyClaim」）。走页面所在 context 的 request（带同一份
+ * 登录 cookie，页面须已打开站内地址），不跟随重定向：成功是 302 回详情页，被挡是 409 并重渲染
+ * 本页、带「已有 Claim」的提示。
+ */
+async function postRaiseWarrantyClaim(
+  page: Page,
+  detailUrl: string,
+  description: string,
+): Promise<{ status: number; location: string | undefined; body: string }> {
+  const response = await page.request.post(detailUrl, {
+    form: { intent: "raiseWarrantyClaim", description },
+    // 同浏览器的同源表单提交一样带上 Origin：构建里的 allowedActionOrigins
+    // 校验没有 / 不匹配 Origin 的 action 请求会回 403。
+    headers: { Origin: new URL(page.url()).origin },
+    maxRedirects: 0,
+  });
+  return {
+    status: response.status(),
+    location: response.headers()["location"],
+    body: await response.text(),
+  };
+}
+
+/** 某个 Assignment 下全部 Claim 的 [id, status]，按发起先后（#1685）。 */
+async function claimStatusesOf(
+  assignmentId: string,
+): Promise<Array<[string, string]>> {
+  const { rows } = await pool.query<{ id: string; status: string }>(
+    `select id, status from warranty_claims
+      where assignment_id = $1
+      order by raised_at, id`,
+    [assignmentId],
+  );
+  return rows.map((row) => [row.id, row.status]);
+}
+
+/** 发起被挡（409 alreadyOpen）时页面上的提示（en）。 */
+const ALREADY_OPEN_MESSAGE =
+  "This job already has a Warranty Claim. Refresh to see its status.";
 const WORKER_PHONE = "+64210000002";
 // worker-2（#235）：看「已被抢走」的第二个 Worker，自己占一个 context，
 // 整场只登录一次（发码 60 秒限频）。
@@ -10761,7 +10803,9 @@ test.describe.serial("主链路", () => {
   // 显示名字，只有它有展示名「Worker 2」且不是原 Worker（另派不看抢单暂停
   // 状态，#898 暂停过它也不碍事）。另派和取消都不写账本（返修费要等
   // Requester 确认返修才付，本用例走不到），排在 describe 最后不影响前面
-  // Payout、收入页的金额断言。
+  // Payout、收入页的金额断言。#1685：造数多验收一步（只动这张新单和现建
+  // Worker 的账），另派期间 requester-1 直接 POST 发起被挡（409），取消
+  // 另派后同一 POST 成功（302），这张单多一张 open 的 Claim。
   test("财务另派返修并取消另派：从侧栏进队列，另派 worker-2、NZ$50，再取消回到 Refused（#1546）", async () => {
     const claimWorker = await repo.createUser({
       phone: "+64210000162",
@@ -10770,6 +10814,10 @@ test.describe.serial("主链路", () => {
     const jobTitle = "E2E warranty reassign job";
     const job = await publishE2eJob("requester-1", jobTitle);
     const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    // 验收到 accepted（#1685）：后面要以 requester-1 在质保期内直接 POST
+    // 发起，另派期间应被挡（409），取消另派后应能发起（302）。
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
     const claimId = "e2e-wc-refused-2";
     await pool.query(
       `insert into warranty_claims
@@ -10868,6 +10916,26 @@ test.describe.serial("主链路", () => {
     await expect(cell(repairRows, "Repair fee")).toHaveText(/^NZ\$50\.00$/);
     await expect(assignFormTitle).toHaveCount(0);
 
+    // 3b. #1685：Claim 是 reassigned 时 requester-1 直接 POST 发起 → 409，
+    //     页面带「已有 Claim」的提示，库里这张单仍只有另派的这一张 Claim。
+    //     复用登好的 requesterPage；单跑时落在 /login 才补登。
+    const requester = requesterPage!;
+    const requesterDetailUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(requesterDetailUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, requesterDetailUrl);
+    }
+    const blocked = await postRaiseWarrantyClaim(
+      requester,
+      requesterDetailUrl,
+      "Drawer still jams",
+    );
+    expect(blocked.status).toBe(409);
+    expect(blocked.body).toContain(ALREADY_OPEN_MESSAGE);
+    expect(await claimStatusesOf(assignment.id)).toEqual([
+      [claimId, "reassigned"],
+    ]);
+
     // 4. 取消：入口按钮「Cancel reassignment」恰好一个（弹窗关着时不在
     //    可访问性树里，同名的确认按钮不算）→ 点它，弹窗可见，写明工单、
     //    Worker 与返修费；弹窗里确认、取消（Cancel）按钮各恰好一个，确认
@@ -10915,6 +10983,35 @@ test.describe.serial("主链路", () => {
         exact: true,
       }),
     ).toHaveCount(0);
+
+    // 6. #1685：取消另派（Claim 回到 refused）后，同一 POST 发起成功：302
+    //    回详情页，库里多一张 open 的新 Claim；详情页质保区块列出两条，
+    //    新的那条在上、状态「Waiting for Worker response」。
+    const raised = await postRaiseWarrantyClaim(
+      requester,
+      requesterDetailUrl,
+      "Drawer still jams",
+    );
+    expect(raised.status).toBe(302);
+    expect(raised.location).toBe(requesterDetailUrl);
+    const claimsAfterCancel = await claimStatusesOf(assignment.id);
+    expect(claimsAfterCancel).toHaveLength(2);
+    expect(claimsAfterCancel[0]).toEqual([claimId, "refused"]);
+    expect(claimsAfterCancel[1]?.[1]).toBe("open");
+    await requester.reload();
+    const requesterClaims = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..")
+      .getByRole("listitem");
+    await expect(requesterClaims).toHaveCount(2);
+    await expect(
+      requesterClaims
+        .nth(0)
+        .getByText("Waiting for Worker response", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      requesterClaims.nth(0).getByText("Drawer still jams", { exact: true }),
+    ).toBeVisible();
   });
 
   // #1593（质保 5a/6）：被另派的 Worker 打开返修单并提交。造数同上一个用例
@@ -11338,6 +11435,30 @@ test.describe.serial("主链路", () => {
       "Request a Warranty Claim",
     ]);
 
+    // #1685：另派返修已提交（Claim 仍是 reassigned）时，发起表单虽然还在
+    //（由后续子票隐藏），提交会被挡：页面出现「已有 Claim」的提示，列表
+    // 仍只有这一条；直接 POST 同样 409。库里这张单仍只有这一张 Claim。
+    await warrantyCard
+      .getByLabel("What needs fixing", { exact: true })
+      .fill("Another door is loose");
+    await warrantyCard
+      .getByRole("button", { name: "Request a Warranty Claim", exact: true })
+      .click();
+    await expect(
+      requester.getByText(ALREADY_OPEN_MESSAGE, { exact: true }),
+    ).toBeVisible();
+    await expect(claims).toHaveCount(1);
+    const blockedPost = await postRaiseWarrantyClaim(
+      requester,
+      detailUrl,
+      "Another door is loose",
+    );
+    expect(blockedPost.status).toBe(409);
+    expect(blockedPost.body).toContain(ALREADY_OPEN_MESSAGE);
+    expect(await claimStatusesOf(assignment.id)).toEqual([
+      [claimId, "reassigned"],
+    ]);
+
     // zh-CN（确认前看）：状态「另派返修已提交，等你确认」，按钮「确认返修
     // 完成」恰好一个，英文按钮不出现（看完切回 en）。
     await switchLang(requester, "zh-CN", detailUrl);
@@ -11446,6 +11567,20 @@ test.describe.serial("主链路", () => {
     expect(endedBody).not.toContain("Smoke Test Lane");
     expect(endedBody).not.toContain('"mapUrl"');
     expect(endedBody).not.toContain('"address"');
+
+    // #1685：返修确认完成（closed）后，同一 POST 发起成功：302 回详情页，
+    // 库里多一张 open 的新 Claim（放在最后，不改上面「只有一条」的断言）。
+    const raisedAfterClose = await postRaiseWarrantyClaim(
+      requester,
+      detailUrl,
+      "Another door is loose",
+    );
+    expect(raisedAfterClose.status).toBe(302);
+    expect(raisedAfterClose.location).toBe(detailUrl);
+    const claimsAfterClose = await claimStatusesOf(assignment.id);
+    expect(claimsAfterClose).toHaveLength(2);
+    expect(claimsAfterClose[0]).toEqual([claimId, "closed"]);
+    expect(claimsAfterClose[1]?.[1]).toBe("open");
   });
 
   // #1614（票面 Browser check 的沉淀）：Requester 一侧的打回记录。Requester
