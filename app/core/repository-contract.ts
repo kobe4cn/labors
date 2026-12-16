@@ -5009,12 +5009,13 @@ export function repositoryContract(
         { id: lines[0].id, payoutId: payout.id, lineNo: 1, status: "pending" },
         { id: lines[1].id, payoutId: payout.id, lineNo: 2, status: "pending" },
       ]);
+      // 返回行只带掩码（#1722）：掩码等于建批账号打点，键里没有完整账号。
       expect(lines[0]).toMatchObject({
         workerId: workerA.id,
         amount: 12_345,
         recovered: 234,
         accountName: "A Ngata",
-        accountNumber: "01-0123-4567890-012",
+        accountNumberMasked: maskNzBankAccount("01-0123-4567890-012"),
         payableEntryIds: ["entry-1", "entry-2"],
       });
       expect(lines[1]).toMatchObject({
@@ -5022,12 +5023,22 @@ export function repositoryContract(
         amount: 5_000,
         recovered: 0,
         accountName: "B Rotorua",
-        accountNumber: "03-9876-5432109-000",
+        accountNumberMasked: maskNzBankAccount("03-9876-5432109-000"),
         payableEntryIds: ["entry-3"],
       });
+      for (const line of lines) {
+        expect(line).not.toHaveProperty("accountNumber");
+      }
 
-      // getPayoutBatch：批次和它的行；id 不存在时 undefined
-      expect(await repo.getPayoutBatch(payout.id)).toEqual({ payout, lines });
+      // getPayoutBatch：批次和它的行；完整账号只在这个读法里（#1722，
+      // ADR 0015），export 行带上建批那一刻的完整账号、其余字段与掩码行
+      // 一致。id 不存在时 undefined。
+      const batch = await repo.getPayoutBatch(payout.id);
+      expect(batch?.payout).toEqual(payout);
+      expect(batch?.lines).toEqual([
+        { ...lines[0], accountNumber: "01-0123-4567890-012" },
+        { ...lines[1], accountNumber: "03-9876-5432109-000" },
+      ]);
       expect(await repo.getPayoutBatch("no-such-batch")).toBeUndefined();
     });
 
@@ -5082,16 +5093,26 @@ export function repositoryContract(
       );
       expect(second.payout.seq).toBeGreaterThan(first.payout.seq);
 
-      // 全部批次行按批次 seq、行号排序；savePayout 的老批次不产生批次行
+      // 全部批次行按批次 seq、行号排序；savePayout 的老批次不产生批次行。
+      // 每行只带掩码（#1722）：没有 accountNumber 键，掩码等于建批账号打点。
       const legacy = await repo.savePayout({
         at: new Date(PUBLISHED_AT.getTime() + 120_000),
         operatorId: "operator-1",
         lines: [{ workerId: workerA.id, amount: 1, reference: "legacy" }],
       });
-      expect(await repo.listPayoutLines()).toEqual([
-        ...first.lines,
-        ...second.lines,
+      const allLines = await repo.listPayoutLines();
+      expect(allLines).toEqual([...first.lines, ...second.lines]);
+      // 掩码按该行建批时的账号算（同一批次里两个 Worker 账号不同）。
+      const accountByWorker = new Map([
+        [workerA.id, "01-0123-4567890-012"],
+        [workerB.id, "03-9876-5432109-000"],
       ]);
+      for (const line of allLines) {
+        expect(line).not.toHaveProperty("accountNumber");
+        expect(line.accountNumberMasked).toBe(
+          maskNzBankAccount(accountByWorker.get(line.workerId) ?? ""),
+        );
+      }
       expect(await repo.getPayoutBatch(legacy.id)).toEqual({
         payout: legacy,
         lines: [],

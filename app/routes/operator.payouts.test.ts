@@ -413,13 +413,17 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     const latest = new Date("2026-12-08T17:02:00.000Z");
     await bankedWorker("w1", "+64210000012");
     state.clock!.set(latest);
-    await getServerMarketplace().runPayout("operator-1");
+    const payout = await getServerMarketplace().runPayout("operator-1");
     // 批次行带建批时刻的户名与完整账号快照（给导出与登记用，#1310、
-    // #1313）：先确认库里确实有，再断言 loader 没有下发。
-    const [storedLine] = await state.repo!.listPayoutLines();
-    expect(storedLine).toMatchObject({
-      accountName: "Worker w1",
-      accountNumber: "12-3456-0000001-000",
+    // #1313）：完整账号只从 getPayoutBatch 读（#1722，ADR 0015）——先
+    // 确认库里确实有，再断言 loader 没有下发。
+    expect(await state.repo!.getPayoutBatch(payout.id)).toMatchObject({
+      lines: [
+        {
+          accountName: "Worker w1",
+          accountNumber: "12-3456-0000001-000",
+        },
+      ],
     });
 
     const data = await operatorPayouts.loader(
@@ -1188,6 +1192,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     const [payableEntry] = (await state.repo!.listLedgerEntries()).filter(
       (entry) => entry.to === "PAYABLE:w1",
     );
+    // 批次行只有掩码（#1722）：掩码等于建批账号打点，键里没有完整账号。
     expect(await state.repo!.listPayoutLines()).toEqual([
       {
         id: expect.any(String),
@@ -1198,7 +1203,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
         recovered: 0,
         status: "pending",
         accountName: "Worker w1",
-        accountNumber: "12-3456-0000001-000",
+        accountNumberMasked: "12-••••-•••••01-00",
         payableEntryIds: [payableEntry!.id],
       },
     ]);

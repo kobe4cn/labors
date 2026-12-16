@@ -9,7 +9,7 @@
 // 本模块是纯函数：不碰会话和仓库，路由（app/routes/operator.payouts.
 // $payoutId*）自己先过财务门禁再调用。
 import type { Cents } from "../core/money";
-import type { Payout, PayoutBatchLine } from "../core/ports";
+import type { Payout, PayoutBatchLineForExport } from "../core/ports";
 
 export const PAYOUT_PARTICULARS = "Labors";
 export const PAYOUT_CODE = "Payout";
@@ -53,7 +53,7 @@ export function buildPayoutCsv(
   payout: Pick<Payout, "seq">,
   lines: ReadonlyArray<
     Pick<
-      PayoutBatchLine,
+      PayoutBatchLineForExport,
       "lineNo" | "amount" | "accountName" | "accountNumber"
     >
   >,
