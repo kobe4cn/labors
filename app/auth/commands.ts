@@ -1264,6 +1264,18 @@ export function commandsFor(
           customer,
         });
       } catch (error) {
+        // 别人的提交令牌（#1433）：core 里归属比对不过（查回的 Job 不是
+        // 本次提交者的 requesterId + publishedBy）原样抛出，这里映射 409。
+        // 响应体是 null：不带对方 Job 的任何信息（是否存在、id、令牌）。
+        // 同一身份的重复提交不会到这里（core 已按归属直接返回已有 Job）。
+        // 按 name 判断，不用 instanceof（vi.resetModules 的路由测试会让
+        // 两边各持一份 marketplace.ts 实例，同 isPaymentLimitExceededError）。
+        if (
+          error instanceof Error &&
+          error.name === "JobSubmissionDuplicateError"
+        ) {
+          throw data(null, { status: 409 });
+        }
         // 超过单张上限（#866）：金额是发布者自己填的（不是权限问题），
         // core 按「价格 + Service Fee」总额拒绝时映射 400；其余错误
         // 原样抛出（含 PublishJobRejectedError，路由按字段回填表单）。

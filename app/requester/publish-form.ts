@@ -51,6 +51,9 @@ export const PUBLISH_FIELDS = [
   "addressSuburb",
   "addressCity",
   "addressPostcode",
+  // 提交令牌（#1433）：loader 每次生成，主表单用 hidden 带上、经确认
+  // 步骤一直带到 intent=publish；放进这份里 ReviewStep 才会自动带上。
+  "submissionToken",
 ] as const;
 
 export type PublishField = (typeof PUBLISH_FIELDS)[number];
@@ -106,7 +109,11 @@ export type PublishErrorCode =
   | "invalidTime"
   | "invalidPostcode"
   | "equipmentInvalid"
-  | "credentialInvalid";
+  | "credentialInvalid"
+  // 提交令牌格式非法（#1433）：正常路径来自 loader 的 hidden 字段，用户
+  // 碰不到；直接 POST 篡改的值在这里挡成 400。字段是 hidden 的、错误不
+  // 显示在界面上，文案只为 errorText 的取值兜底。
+  | "invalidSubmissionToken";
 
 /**
  * 送货字段的错误码（#597）：缺字段 / 格式非法，直接用 Core 的两个码
@@ -163,6 +170,11 @@ export type PublishFormResult =
          * Core 的 normalizeDeliveryFields 扣款前再 normalize 一遍。
          */
         delivery?: PublishDeliveryInput;
+        /**
+         * 提交令牌（#1433）：合法的小写 UUID，原样传给命令层去重；表单
+         * 里没带（缺失）时没有这个键，按「不去重」处理（个人发布行为不变）。
+         */
+        submissionToken?: string;
         timeWindow: { start: Date; end: Date };
       };
     }
@@ -182,6 +194,19 @@ export type PublishFormResult =
     };
 
 const DATE_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * 提交令牌只认小写 UUID（#1433）：令牌是服务端生成的去重键，直接 POST
+ * 篡改出的任何别的值（控制字符、反斜杠、近形字符、超长串、大写、非
+ * UUID 的普通串）都在这里挡成 400，不落库、不调网关。core/ids.ts 的
+ * ORG_ID_PATTERN 没有导出，不为复用去改它，本文件自带一份（形状相同）。
+ */
+const SUBMISSION_TOKEN_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function isValidSubmissionToken(value: string): boolean {
+  return SUBMISSION_TOKEN_PATTERN.test(value);
+}
 
 // C0 控制字符（U+0000–U+001F）与 DEL 的正则不再在本文件另抄一份：价格
 //（parsePrice）与货物尺寸共用 core/delivery-job 导出的 CONTROL_CHARS，
@@ -236,6 +261,7 @@ export function readPublishFormValues(
     addressSuburb: "",
     addressCity: "",
     addressPostcode: "",
+    submissionToken: "",
   };
   for (const name of PUBLISH_FIELDS) {
     const raw = form.get(name);
@@ -675,6 +701,27 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     errors.requiredCredentials = "credentialInvalid";
   }
 
+  // 提交令牌（#1433）：一键都没有 = 缺失，不去重（个人发布行为不变，
+  // 旧客户端不带令牌的请求照常发布）。带了就要求恰好一个、是字符串
+  //（FormData 里同名 File 也算值）、形状是小写 UUID——空串和只有空白
+  // 也按非法拒绝，不当缺失（验收要求）。非法即报字段错误走同一 400
+  // 出口，不落库、不调网关；令牌不回显在界面上（hidden 字段无错误位），
+  // 页面重新渲染时主表单用 loader 的新令牌，重提即可。
+  const tokenEntries = form.getAll("submissionToken");
+  let submissionToken: string | null = null;
+  const [firstToken] = tokenEntries;
+  if (tokenEntries.length > 0) {
+    if (
+      tokenEntries.length === 1 &&
+      typeof firstToken === "string" &&
+      isValidSubmissionToken(firstToken)
+    ) {
+      submissionToken = firstToken;
+    } else {
+      errors.submissionToken = "invalidSubmissionToken";
+    }
+  }
+
   if (
     Object.keys(errors).length > 0 ||
     title === null ||
@@ -718,6 +765,8 @@ export function parsePublishForm(form: FormData): PublishFormResult {
       // 送货类才有这个键（#597）：delivery 解析失败时 errors 非空、走不到
       // 这里；非 delivery 不读不存（#12 的决定 7），键整个省略。
       ...(delivery !== null ? { delivery } : {}),
+      // 提交令牌（#1433）：只在带了合法值时有这个键，缺失 = 不去重。
+      ...(submissionToken !== null ? { submissionToken } : {}),
       timeWindow: { start, end },
     },
   };

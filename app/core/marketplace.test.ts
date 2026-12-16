@@ -405,6 +405,81 @@ describe("publishJob", () => {
     log.mockRestore();
   });
 
+  // 提交令牌（#1433）：形状合法的小写 UUID（表单层只认这个形状）。
+  const submissionToken = "01234567-89ab-cdef-0123-456789abcdef";
+
+  it("同一提交令牌发布两次：只落一张 Job、建一个 PaymentIntent，两次返回同一张（#1433）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      submissionToken,
+    });
+    // 连点（同一令牌重提）：撞存储侧的唯一索引后按归属查回已有那张，
+    // 不再调网关——不落新 Job、不建新 PaymentIntent。
+    const second = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      submissionToken,
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(await repo.listJobs()).toHaveLength(1);
+    expect(payments.paymentIntents).toHaveLength(1);
+    // 撞令牌的分支在网关之前：第二次不再创建意图
+    expect(payments.paymentIntents[0]?.jobId).toBe(first.id);
+  });
+
+  it("同一提交令牌并发发布两次（连点）：两次都成功、返回同一张 Job，只落一张、只建一个 PaymentIntent（#1433 验收补测）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    const [a, b] = await Promise.all([
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+        submissionToken,
+      }),
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+        submissionToken,
+      }),
+    ]);
+
+    expect(b.id).toBe(a.id);
+    expect(await repo.listJobs()).toHaveLength(1);
+    expect(payments.paymentIntents).toHaveLength(1);
+    expect(payments.paymentIntents[0]?.jobId).toBe(a.id);
+  });
+
+  it("别人的提交令牌：抛 JobSubmissionDuplicateError，不落库、不建 PaymentIntent（#1433）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      submissionToken,
+    });
+
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r2"),
+        categoryId: "plumbing",
+        submissionToken,
+      }),
+    ).rejects.toMatchObject({ name: "JobSubmissionDuplicateError" });
+
+    expect(await repo.listJobs()).toHaveLength(1);
+    expect(payments.paymentIntents).toHaveLength(1);
+  });
+
   /** 离线扣款用的付款方式（#1125）：命令层从 Organization 读出来的形状。 */
   const savedMethod = { customerId: "cus_test", paymentMethodId: "pm_test" };
 

@@ -28,6 +28,9 @@ const LOADER_DATA = {
   // #637：重新发布预填（?from=本人的单时 loader 下发），没有就 undefined。
   prefill: undefined,
   defaults: { date: "2027-01-15", start: "09:00", end: "11:00" },
+  // 提交令牌（#1433）：loader 每次加载生成。夹具值与确认步骤 review 夹具
+  // 里「提交上来的」令牌故意不同，两条路径各带各的才断言得出来。
+  submissionToken: "5f0a80f6-4d9c-4f27-9a86-8b7e3d21c904",
   openPhaseConfig: { favoriteMinutes: 30, priorityMinutes: 10 },
   now: "2027-01-13T21:00:00.000Z",
   categories: [
@@ -401,6 +404,11 @@ const review = {
   pickupReference: "PM-1",
   cargoSize: "2 boxes",
   cargoWeightKg: "20",
+  // 提交令牌（#1433）：确认视图的 hidden 带的是「提交上来的」那个（review
+  // 的值来自 readPublishFormValues），不是 loader 重跑后新下发的——action
+  // 之后 loader 必然 revalidate 换新令牌，确认视图用 loader 值就对不上
+  // 第一次提交了。值与 LOADER_DATA.submissionToken 故意不同。
+  submissionToken: "01234567-89ab-cdef-0123-456789abcdef",
 };
 
 describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
@@ -1267,5 +1275,64 @@ describe("/requester/jobs/new 渲染：重新发布预填（#637）", () => {
     // values 里 price 是另一个值：取 values、不取 prefill。
     expect(inputTag(html, "price")).toContain('value="88"');
     expect(inputTag(html, "price")).not.toContain('value="120.00"');
+  });
+});
+
+// 提交令牌（#1433）：主表单的 hidden 带的是 loader 本次下发的令牌（400
+// 回填也不换成提交上来的原值——令牌是不可信输入，回显就会被下一次提交
+// 原样带上）；确认步骤（ReviewStep 按 PUBLISH_FIELDS 输出 hidden）带的
+// 是提交上来的令牌——action 之后 loader revalidate 换了新令牌，确认视图
+// 必须用提交值才能与第一次提交对上。每个视图恰好一个令牌字段：重复的
+// hidden 会让请求体带两个同名值，在路由测试里就是 400。
+describe("/requester/jobs/new 渲染：提交令牌（#1433）", () => {
+  /** 截取页面上全部 submissionToken 的 input 标签。 */
+  function tokenTags(html: string): string[] {
+    return (
+      html.match(/<input[^>]*name="submissionToken"[^>]*>/g) ?? []
+    );
+  }
+
+  it("表单视图：主表单带恰好一个 hidden 令牌，值是 loader 下发的", () => {
+    const html = renderNewJob(true);
+
+    const tags = tokenTags(html);
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toContain('type="hidden"');
+    expect(tags[0]).toContain(`value="${LOADER_DATA.submissionToken}"`);
+  });
+
+  it("400 回填（invalidSubmissionToken）：不回显提交上来的原令牌，hidden 仍是 loader 的", () => {
+    const submitted = "tainted-not-a-uuid";
+    const html = renderNewJob(true, "en", {
+      errors: { submissionToken: "invalidSubmissionToken" },
+      values: { submissionToken: submitted },
+    });
+
+    // 原值一个字都不出现在页面里（hidden 字段没有错误位，回显只会被
+    // 下一次提交原样带上）。
+    expect(html).not.toContain(submitted);
+    const tags = tokenTags(html);
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toContain(`value="${LOADER_DATA.submissionToken}"`);
+    expect(tags[0]).not.toContain(`value="${submitted}"`);
+  });
+
+  it("确认步骤：hidden 带的是提交上来的令牌，不是 loader 重跑后的新令牌", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    const tags = tokenTags(html);
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toContain(`value="${review.submissionToken}"`);
+    expect(tags[0]).not.toContain(`value="${LOADER_DATA.submissionToken}"`);
+  });
+
+  it("确认步骤：review 请求没带令牌（值为空串）时不输出令牌 hidden，publish 按缺失不去重、不会 400（#1433 验收补充）", () => {
+    const html = renderNewJob(true, "en", {
+      review: { ...review, submissionToken: "" },
+    });
+
+    expect(tokenTags(html)).toHaveLength(0);
+    // 其余字段照常输出（只跳过空令牌这一个）。
+    expect(html).toMatch(/<input type="hidden" name="title"/);
   });
 });

@@ -198,6 +198,16 @@ export interface PublishJobInput {
    * 个人发布不带这个键。
    */
   customer?: SavedPaymentMethod;
+  /**
+   * 发布提交令牌（#1433，#1128 的方案 A，防重复提交）：发布页每次加载
+   * 生成一个 UUID，随确认步骤原样带回。带同一令牌的第二次提交在存储侧
+   * （部分唯一索引）回滚并抛 JobSubmissionDuplicateError，这里按归属查
+   * 回先落库的那张 Job：同一 Requester 的同一身份（个人发布两边
+   * publishedBy 都是 undefined）直接返回它、不再调网关；别人的令牌原样
+   * 抛出，由命令层映射 409。undefined 时存储侧不写令牌、行为不变
+   * （#1432），个人发布不去重。
+   */
+  submissionToken?: string;
 }
 
 /** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
@@ -814,60 +824,95 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // pending 付款记录（price / fee，不含 Service Fee 之外的任何
       // 金额）同一事务落库，状态 pendingPayment；这里不记账，转 open
       // 与记账只由 confirmJobPayment 在支付结果回来后做。
-      const job = await repo.saveJobAwaitingPayment(
-        {
-          requesterId: input.requesterId,
-          // publishedBy 只在有值时写（ADR 0007）：个人发布的 Job 没有这个键。
-          ...(input.publishedBy === undefined
-            ? {}
-            : { publishedBy: input.publishedBy }),
-          title: parsedTitle.text,
-          description: { ...input.description, text: parsedDescription.text },
-          price,
-          timeWindow: input.timeWindow,
-          // saveJobAwaitingPayment 固定落 pendingPayment、不看这里的
-          // status，写成目标状态只是让字段与落库结果一致。
-          status: "pendingPayment",
-          publishedAt: now,
-          ...(category === undefined ? {} : { category }),
-          ...(address === undefined
-            ? {}
-            : {
-                addressStreet: address.street,
-                addressSuburb: address.suburb,
-                addressCity: address.city,
-                addressPostcode: address.postcode,
-              }),
-          // requiredEquipment 只在非空时写（#381）：不要求的 Job 没有这个键。
-          ...(requiredEquipment === undefined
-            ? {}
-            : { requiredEquipment }),
-          // requiredCredentials 同样只在非空时写（#499）：不要求的 Job
-          // 没有这个键。
-          ...(requiredCredentials === undefined
-            ? {}
-            : { requiredCredentials }),
-          // 送货字段只在 delivery 类时写（#474）：别的 Job 没有这些键。
-          ...(delivery === undefined
-            ? {}
-            : {
-                dropoffStreet: delivery.dropoffStreet,
-                dropoffSuburb: delivery.dropoffSuburb,
-                dropoffCity: delivery.dropoffCity,
-                dropoffPostcode: delivery.dropoffPostcode,
-                pickupReference: delivery.pickupReference,
-                cargoSize: delivery.cargoSize,
-                cargoWeightKg: delivery.cargoWeightKg,
-              }),
-        },
-        {
-          price,
-          fee,
-          // 离线扣款（#1125）：发布那一刻用的付款方式存进付款记录，调度
-          // 进程重放（#1127）用存下的值，不读 Organization 当前的卡。
-          ...(input.customer === undefined ? {} : { customer: input.customer }),
-        },
-      );
+      let job: Job;
+      try {
+        job = await repo.saveJobAwaitingPayment(
+          {
+            requesterId: input.requesterId,
+            // publishedBy 只在有值时写（ADR 0007）：个人发布的 Job 没有这个键。
+            ...(input.publishedBy === undefined
+              ? {}
+              : { publishedBy: input.publishedBy }),
+            title: parsedTitle.text,
+            description: { ...input.description, text: parsedDescription.text },
+            price,
+            timeWindow: input.timeWindow,
+            // saveJobAwaitingPayment 固定落 pendingPayment、不看这里的
+            // status，写成目标状态只是让字段与落库结果一致。
+            status: "pendingPayment",
+            publishedAt: now,
+            ...(category === undefined ? {} : { category }),
+            ...(address === undefined
+              ? {}
+              : {
+                  addressStreet: address.street,
+                  addressSuburb: address.suburb,
+                  addressCity: address.city,
+                  addressPostcode: address.postcode,
+                }),
+            // requiredEquipment 只在非空时写（#381）：不要求的 Job 没有这个键。
+            ...(requiredEquipment === undefined
+              ? {}
+              : { requiredEquipment }),
+            // requiredCredentials 同样只在非空时写（#499）：不要求的 Job
+            // 没有这个键。
+            ...(requiredCredentials === undefined
+              ? {}
+              : { requiredCredentials }),
+            // 送货字段只在 delivery 类时写（#474）：别的 Job 没有这些键。
+            ...(delivery === undefined
+              ? {}
+              : {
+                  dropoffStreet: delivery.dropoffStreet,
+                  dropoffSuburb: delivery.dropoffSuburb,
+                  dropoffCity: delivery.dropoffCity,
+                  dropoffPostcode: delivery.dropoffPostcode,
+                  pickupReference: delivery.pickupReference,
+                  cargoSize: delivery.cargoSize,
+                  cargoWeightKg: delivery.cargoWeightKg,
+                }),
+          },
+          {
+            price,
+            fee,
+            // 离线扣款（#1125）：发布那一刻用的付款方式存进付款记录，调度
+            // 进程重放（#1127）用存下的值，不读 Organization 当前的卡。
+            ...(input.customer === undefined
+              ? {}
+              : { customer: input.customer }),
+            // 提交令牌（#1433）：只在有值时写（#1432），个人发布不带令牌
+            // 时行为不变。
+            ...(input.submissionToken === undefined
+              ? {}
+              : { submissionToken: input.submissionToken }),
+          },
+        );
+      } catch (error) {
+        // 防重复提交（#1433）：存储侧唯一索引回滚了第二张 Job 与它的付款
+        // 记录，这里查回先落库的那张按归属处理——同一 Requester 且同一
+        // 发布身份（个人发布两边 publishedBy 都 undefined）直接返回已有
+        // Job，不再走下面的开放阶段与网关；别人的令牌、查不到（令牌形状
+        // 非法时 findJobBySubmissionToken 按「不存在」返回，#1432 的代拍
+        // 板）原样抛出，由命令层映射 409。按 name 判断（instanceof 在
+        // vi.resetModules 的路由测试里失效，同 isPaymentLimitExceededError）。
+        if (
+          input.submissionToken !== undefined &&
+          error instanceof Error &&
+          error.name === "JobSubmissionDuplicateError"
+        ) {
+          const existing = await repo.findJobBySubmissionToken(
+            input.submissionToken,
+          );
+          if (
+            existing !== undefined &&
+            existing.requesterId === input.requesterId &&
+            existing.publishedBy === input.publishedBy
+          ) {
+            return existing;
+          }
+        }
+        throw error;
+      }
 
       // 开放阶段（#741）：发布时按当时配置与「有没有符合条件的候选」
       // （口径在 open-phase-candidates，#15 的决定 2）算出 Favorite

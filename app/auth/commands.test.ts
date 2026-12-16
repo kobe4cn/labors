@@ -6433,6 +6433,63 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(payments.paymentIntents).toHaveLength(1);
   });
 
+  it("同一提交令牌以 Organization 名义发布两次：只落一张 Job、建一个 PaymentIntent，两次都返回同一张（#1433）", async () => {
+    const { repo, payments, b, org } = await orgWithMemberB();
+    const token = "01234567-89ab-cdef-0123-456789abcdef";
+
+    const first = await b.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      submissionToken: token,
+    });
+    // 连点（同一令牌重提，路由目前不传 onBehalfOf，选择器在 #1128，只能在
+    // 这一层测组织场景）：core 撞唯一索引后按归属返回已有那张，不再调网关。
+    const second = await b.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      submissionToken: token,
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(second.requesterId).toBe(org.id);
+    expect(await repo.listJobs()).toHaveLength(1);
+    expect(payments.paymentIntents).toHaveLength(1);
+  });
+
+  it("别人的提交令牌：以 Organization 名义发布 409、响应体不带对方的 Job id、不落库、网关没有新 PaymentIntent（#1433）", async () => {
+    const { repo, payments, a, b, org } = await orgWithMemberB();
+    const token = "01234567-89ab-cdef-0123-456789abcdef";
+
+    // A 先以 org 名义发布（publishedBy = A）；B 拿同一个令牌重提，两人的
+    // publishedBy 不同——归属不一致按拒绝处理。
+    const first = await a.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      submissionToken: token,
+    });
+    let caught: unknown;
+    try {
+      await b.publishJob({
+        ...publishInput(),
+        onBehalfOf: org.id,
+        submissionToken: token,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).not.toBeUndefined();
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(409);
+    // 响应体是 null：不带对方的 jobId 或令牌，不泄露那张单是否存在
+    expect((caught as { data?: unknown }).data).toBeNull();
+    expect(JSON.stringify(caught)).not.toContain(first.id);
+
+    // 不落库、不建新 PaymentIntent：存储侧唯一索引回滚了第二次的写入，
+    // core 按归属比对不过、在网关之前原样抛出，命令层映射 409。
+    expect(await repo.listJobs()).toHaveLength(1);
+    expect(payments.paymentIntents).toHaveLength(1);
+    expect(payments.paymentIntents[0]?.jobId).toBe(first.id);
+  });
+
   it("已授权的 Member 以 Organization 名义加价：新总额（新价 + 按新价重算的 Service Fee）超本人上限 400、恰好等于上限放行；上限用操作人的（B 400、发布人 A 同价放行）、每次实时读取、夹带的 paymentLimitCents 被覆盖；个人名义不受影响（#867 AC1、AC3）", async () => {
     const { marketplace, payments, a, b, userB, org } = await orgWithMemberB();
     // 管理员 A 发布（不受限），B 的上限偏小：general-repair 预置

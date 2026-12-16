@@ -200,6 +200,11 @@ export async function loader({ request }: Route.LoaderArgs) {
     defaults: { date: nzTomorrow(now), start: "09:00", end: "11:00" },
     openPhaseConfig,
     now: now.toISOString(),
+    // 发布提交令牌（#1433）：每次进页（含每次 action 后的重跑——
+    // shouldRevalidate 不排除本页动作）都换新的。主表单只用这个新令牌，
+    // 400 回填的是用户提交的不可信原值、不回填（一个非法令牌被回填后，
+    // 之后每次提交都会 400；而 400 与 edit 都没有落库，换新令牌没有代价）。
+    submissionToken: crypto.randomUUID(),
     categories,
     credentialTypes,
   };
@@ -344,6 +349,11 @@ export async function action({ request }: Route.ActionArgs) {
       // 送货字段（#598）：表单层已校验过（#597 与 Core 同一组常量，且更
       // 严），只有 delivery 类才有这个键，Core 扣款前再 normalize 一遍。
       delivery: parsed.input.delivery,
+      // 提交令牌（#1433）：表单层已按小写 UUID 校验；缺失时没有这个键，
+      // 命令层与 Core 按「不去重」处理。
+      ...(parsed.input.submissionToken === undefined
+        ? {}
+        : { submissionToken: parsed.input.submissionToken }),
     });
     // 个人发布（publishedBy 为空）停在了 pendingPayment（生产配齐 Stripe
     // 密钥、等 webhook 确认）：直接进付款页（#1012）。dev 下 instant 付款
@@ -434,6 +444,7 @@ export default function RequesterNewJobPage() {
     now,
     paymentsAvailable,
     testPaymentMode,
+    submissionToken,
     categories,
     credentialTypes,
   } = useLoaderData<typeof loader>();
@@ -830,6 +841,10 @@ export default function RequesterNewJobPage() {
         method="post"
         className="grid items-start gap-6 lg:grid-cols-[minmax(0,640px)_20rem] lg:gap-8"
       >
+        {/* 提交令牌（#1433）：只用 loader 本次的新令牌，不用 400 回填的
+            fieldValue（那是用户提交的不可信原值，回填后会一直 400）；
+            400 与 edit 都没落库，换新令牌没有代价。 */}
+        <input type="hidden" name="submissionToken" value={submissionToken} />
         <div className="flex flex-col gap-6">
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.content")}</CardTitle>
@@ -1470,7 +1485,13 @@ function ReviewStep({
   return (
     // 与表单左栏同宽（640px）的单列：汇总卡 → 偏低警告 → 付款区 → 按钮。
     <Form method="post" className="flex max-w-[40rem] flex-col gap-6">
-      {PUBLISH_FIELDS.map((field) => (
+      {/* 提交令牌为空（review 请求本来就没带，如部署前打开的旧页面）时
+          不输出这个 hidden：带空串去 publish 会被当成非法令牌 400，而
+          hidden 字段没有错误位、页面没有任何提示；不带则按「缺失 = 不
+          去重」照常发布（#1433 验收补充）。 */}
+      {PUBLISH_FIELDS.filter(
+        (field) => field !== "submissionToken" || review[field] !== "",
+      ).map((field) => (
         <input
           key={field}
           type="hidden"
