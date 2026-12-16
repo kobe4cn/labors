@@ -18,11 +18,21 @@ import {
   parseStaleAfterMs,
 } from "./scheduler-health";
 
+// 读 system_state 的语句超时（#1742，照 healthz 的
+// HEALTHZ_STATEMENT_TIMEOUT_MS）：system_state 被 ACCESS EXCLUSIVE 锁住
+// （迁移期间会发生）时查询在 2 秒后失败、走 catch 以退出码 1 退出，不会
+// 挂到 ECS healthCheck 的 timeout = 10 秒上限（infra/ecs.tf）。只作用于
+// 这一次查询，不改池的全局配置。导出常量供测试断言小于 10 秒（本文件
+// 顶层有副作用，测试读源码断言、不 import 本文件）。
+export const SCHEDULER_HEALTH_STATEMENT_TIMEOUT_MS = 2000;
+
 try {
   const staleAfterMs = parseStaleAfterMs(process.env.ADVANCE_STALE_AFTER_MS);
   // 只要 repository（getSystemState）：getServerMarketplace 还要照片存储
   // 配置，健康检查不需要、也不该因它失败。
-  const state = await getServerRepository().getSystemState();
+  const state = await getServerRepository().getSystemState({
+    statementTimeoutMs: SCHEDULER_HEALTH_STATEMENT_TIMEOUT_MS,
+  });
   const result = checkAdvanceHealth(state?.lastAdvancedAt, new Date(), staleAfterMs);
   console.log(formatHealthLine(result, staleAfterMs));
   if (!result.ok) {

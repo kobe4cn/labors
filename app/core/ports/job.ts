@@ -98,6 +98,13 @@ export interface Job {
    */
   expiryReminderSentAt?: Date;
   /**
+   * 过期提醒已尝试、但一条都没送达的轮数（#1533）：≥3 视为已放弃，
+   * 不再提醒。省略 / 0 = 还没试过（旧 Job 没有该键，同省略）。经
+   * transitionOpenJobWithEntries 条件更新写入，持久化在库里，重启
+   * 不清零；值 0 读回不放键。
+   */
+  expiryReminderAttempts?: number;
+  /**
    * 新 Job 短信推送已执行的时间（#825，#649 拆 3a/5）：缺键 / NULL =
    * 还没推过，一个 Job 只推一轮。经 transitionOpenJobWithEntries 条件
    * 写入（entries 为空），不用 updateJob——那会冲掉并发的 Grab / 取消。

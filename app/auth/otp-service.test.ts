@@ -121,6 +121,21 @@ describe("requestCode", () => {
     expect(saveOtpChallenge).not.toHaveBeenCalled();
   });
 
+  // +640… 是本地写法的前导 0 混进国际格式（#1730）：拒绝发码，和
+  // 恶意输入同一待遇——不发短信、不写挑战。
+  it("+640 写法拒绝发码：invalid_phone、不发短信、不写挑战（#1730）", async () => {
+    const { repo, sms, otp } = setup();
+    const saveOtpChallenge = vi.spyOn(repo, "saveOtpChallenge");
+    for (const raw of ["+640210000009", "+64 0210000009", "00210000009"]) {
+      expect(await otp.requestCode(raw)).toEqual({
+        ok: false,
+        reason: "invalid_phone",
+      });
+    }
+    expect(sms.sent).toEqual([]);
+    expect(saveOtpChallenge).not.toHaveBeenCalled();
+  });
+
   it("发码成功：短信发给归一化后的手机号，消息里有 6 位验证码", async () => {
     const { repo, sms, otp } = setup();
     expect(await otp.requestCode("021 123 4567")).toEqual({ ok: true });
@@ -549,6 +564,15 @@ describe("verifyCode 的注册与登录", () => {
     expect(await otp.verifyCode("+64211234567", "123456", "requester")).toEqual(
       { ok: false, reason: "no_challenge" },
     );
+  });
+
+  // +640… 写法在验码时同样拒绝（#1730）：修复后存成 +640… 的号码登不进，
+  // 是预期行为（生产预检 SQL 见本票 PR 说明）。
+  it("+640 写法验码同样返回 invalid_phone（#1730）", async () => {
+    const { otp } = setup();
+    expect(
+      await otp.verifyCode("+640210000009", "123456", "requester"),
+    ).toEqual({ ok: false, reason: "invalid_phone" });
   });
 
   it("并发首验的兜底：查手机号时还没注册、createUser 撞上唯一约束时回落为登录", async () => {

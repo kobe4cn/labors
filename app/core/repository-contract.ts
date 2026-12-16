@@ -584,6 +584,31 @@ export function repositoryContract(
       expect(await repo.getJob(plain.id)).toEqual(bare);
     });
 
+    it("saveJob 没给 expiryReminderAttempts（旧 Job）时读回没有该键；transitionOpenJobWithEntries 写入、updateJob 保留都生效（#1533 拆 1/4）", async () => {
+      const plain = await repo.saveJob(newJob(7));
+      expect("expiryReminderAttempts" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      // 过期提醒规则经条件更新记轮数（#1533）：entries 为空，只改 Job 行
+      const withAttempts: Job = { ...plain, expiryReminderAttempts: 2 };
+      const reminded = await repo.transitionOpenJobWithEntries(
+        withAttempts,
+        { status: "open", price: plain.price },
+        [],
+      );
+      expect(reminded).toEqual(withAttempts);
+      expect(await repo.getJob(plain.id)).toEqual(reminded);
+
+      // 整行更新带上该键：值保留（持久化在库里，重启不清零）
+      expect(await repo.updateJob(withAttempts)).toEqual(withAttempts);
+      expect(await repo.getJob(plain.id)).toEqual(withAttempts);
+
+      // 不带该键再整体覆盖：列写回 0，键消失（与旧 Job 形态对齐）
+      const bare: Job = { ...plain };
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(plain.id)).toEqual(bare);
+    });
+
     it("listCategories 包含全部预置（参数一致）且按 sortOrder 升序", async () => {
       const list = await repo.listCategories();
       const presetIds = new Set(PRESET_CATEGORIES.map((c) => c.id));
