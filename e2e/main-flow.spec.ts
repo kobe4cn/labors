@@ -10356,8 +10356,8 @@ test.describe.serial("主链路", () => {
     );
     expect(thirdCreated).toHaveLength(1);
     const thirdBatchPath = `/operator/payouts/${thirdCreated[0]!.id}`;
-    // 批次行快照原样抄了写库的历史账号：完整账号只从 getPayoutBatch 读
-    // （#1722，ADR 0015；listPayoutLines 只剩掩码）。
+    // 完整账号只从 getPayoutBatch 读（#1722，ADR 0015；listPayoutLines
+    // 只剩掩码）。
     const thirdLines =
       (await repo.getPayoutBatch(thirdCreated[0]!.id))?.lines ?? [];
     // 批次行快照原样抄了写库的历史账号。
