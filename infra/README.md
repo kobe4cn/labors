@@ -139,21 +139,32 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
 ### DATABASE_URL 与 TLS
 
 RDS 默认参数组从 PostgreSQL 15 起 `rds.force_ssl = 1`，连接强制 TLS；
-本仓库的 `pg` 连接池（`app/db/repository.server.ts` 的
-`createServerPool`）**还没有**配 RDS 的 CA 证书。现状与可选的接法
-（注入 RDS CA、改 `sslmode` 取值等）在 #1716 讨论，这里只给拼法：
+生产连接串末尾要带 `?sslmode=no-verify`（加密但不校验服务器证书）。
+做法是 #1716 定下的（方案 A）：应用代码不用改——
+`createServerPool`（`app/db/repository.server.ts`）把连接串原样交给
+`pg`，`sslmode` 全靠连接串本身表达：
 
 ```text
-postgresql://<DB_USERNAME>:<DB_PASSWORD>@<db_endpoint 输出>:5432/labors
+postgresql://<DB_USERNAME>:<DB_PASSWORD>@<db_endpoint 输出>:5432/labors?sslmode=no-verify
 ```
 
 `<DB_USERNAME>` 是 `db_username` 变量的值（默认 `labors_admin`），
 `<DB_PASSWORD>` 从 `db_master_user_secret_arn` 指向的 secret 里取（RDS
 托管，控制台或 `aws secretsmanager get-secret-value`；RDS 生成的密码可能
 含 `#`、`%`、`:` 等字符，拼进连接串前要先做 URL 编码）。`db_endpoint`
-输出是不含端口的主机名，端口写一次 `:5432`。连接串示例不写 `sslmode`
-的取值——TLS 校验方式等人决定（#1716）。**在 #1716 落地之前，按上面的
-连接串连 RDS 会因为强制 TLS 被拒绝**，迁移和上线都要等它。
+输出是不含端口的主机名，端口写一次 `:5432`。
+
+**为什么是 `no-verify` 而不是 `require`**：`pg` 解析连接串用的
+`pg-connection-string` 把 `sslmode=require` 当成「校验服务器证书」处理，
+Node 自带的信任库里没有 RDS 的 CA，按 `require` 拼出来的连接串连不上
+强制 TLS 的 RDS；`no-verify` 才是「加密但不校验」（解析成
+`ssl.rejectUnauthorized = false`）。
+
+**风险缓解**：不校验证书，理论上中间人能冒充 RDS 主机名；缓解靠网络
+边界——RDS 只放在私有子网，安全组只放行 ECS 任务安全组访问 5432（见
+`infra/rds.tf`），公网与同一 VPC 里的其他资源都连不进来。#1716 里的
+方案 B（镜像内置 RDS CA、连接串用 `sslmode=verify-full`）留作上线后
+的改进。
 
 **主密码不自动轮换**：RDS 托管的主密码默认每 7 天轮换一次，轮换后应用
 secret 里的副本就失效了，所以 `infra/rds.tf` 用
