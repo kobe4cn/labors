@@ -32,6 +32,7 @@ import { createPgListener } from "./db/pg-listener";
 import { closeServerRepository, getServerPool } from "./db/repository.server";
 import { isProduction } from "./env.server";
 import {
+  applyBootResult,
   bootSchedulerWithListener,
   checkDatabase,
   parseAdvanceIntervalMs,
@@ -64,14 +65,11 @@ async function main(): Promise<void> {
     },
     exit: (code) => process.exit(code),
   });
-  if ("exitCode" in result) {
-    process.exitCode = result.exitCode;
-    return;
-  }
-  // 用 on 注册、靠 createShutdown 的幂等标志挡第二个信号；once 会让第二个
-  // 信号落回 Node 默认处理，直接杀进程（退出码 143/130）。
-  process.on("SIGTERM", result.shutdown);
-  process.on("SIGINT", result.shutdown);
+  // 失败分支设 process.exitCode 后自然退出；成功分支把 SIGTERM / SIGINT
+  // 都注册到同一个 shutdown（用 on、靠 createShutdown 的幂等标志挡第二个
+  // 信号——once 会让第二个信号落回 Node 默认处理，直接杀进程，退出码
+  // 143/130）。分支与接线抽在 applyBootResult（scheduler.server.ts，有测试）。
+  applyBootResult(result, process);
 }
 
 try {

@@ -8534,6 +8534,32 @@ describePg("checkDatabase 启动连库检查（#788，PG 专属）", () => {
       await pool.end();
     }
   });
+
+  it("连上了但查询卡住：在超时内返回 false，日志一行固定文案", async () => {
+    const client = new Client({ connectionString: pgTestUrl() });
+    await client.connect();
+    // SELECT 1 不碰表，锁表卡不住它；改用同一连接上排队的慢查询占住：
+    // pg 的 Client 一条连接同时只跑一条查询，SELECT 1 在队列里等，
+    // 而 query_timeout 的定时器从 query() 调用就开始计时
+    // （pg/lib/client.js），到点以 Query read timeout 失败，不必等
+    // sleep 结束。
+    const sleep = client.query("SELECT pg_sleep(2)");
+    const log = vi.fn();
+    try {
+      const started = Date.now();
+      await expect(checkDatabase(client, log, 200)).resolves.toBe(false);
+      // 200 毫秒超时，远小于 sleep 的 2 秒：超时兜底生效的判据。
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(String(log.mock.calls[0]?.[0])).toBe(
+        "[scheduler] 连库检查失败：Error: Query read timeout",
+      );
+    } finally {
+      // sleep 还在跑：等它结束再关连接，不留慢查询拖垮同库的其他用例。
+      await sleep.catch(() => undefined);
+      await client.end();
+    }
+  });
 });
 
 /** 取错误（或其 cause，drizzle 会把 pg 错误包进去）上的 SQLSTATE。 */
