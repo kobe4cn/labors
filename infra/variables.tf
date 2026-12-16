@@ -135,8 +135,10 @@ variable "photo_bucket_name" {
 # terraform.tfvars.example）；名单里要有执行 apply 和在控制台填值的身份，
 # 不填会被 Deny 锁在外面读不了值。填 IAM role / user 的 ARN，不要填
 # sts 的 assumed-role 会话 ARN（aws:PrincipalArn 取的是 role ARN，填会话
-# ARN 等于没填）；IAM Identity Center 的角色带
-# aws-reserved/sso.amazonaws.com/<region>/ 路径，要填完整路径。
+# ARN 等于没填）；IAM Identity Center 的角色带 aws-reserved/sso.amazonaws.com/
+# 路径（可能还有一段 <region>/），以 IAM 控制台显示的完整 ARN 为准；重新
+# 分配 permission set 后角色名的随机后缀会变，可以用 AWSReservedSSO_<名>_*
+# 这样的通配。
 variable "secret_admin_principal_arns" {
   description = "允许读应用 secret（GetSecretValue）的人工运维身份 ARN。"
   type        = list(string)

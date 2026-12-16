@@ -100,9 +100,10 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
      umask 077
      f=$(mktemp)
      ${EDITOR:-vi} "$f"   # 照下面的键名填 JSON
-     aws secretsmanager put-secret-value \
-       --secret-id <app_secret_arn> \
-       --secret-string "file://$f"
+     jq -e . "$f" >/dev/null &&   # JSON 写坏或留空就不提交
+       aws secretsmanager put-secret-value \
+         --secret-id <app_secret_arn> \
+         --secret-string "file://$f"
      rm -f "$f"
    )
    ```

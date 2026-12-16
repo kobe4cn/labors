@@ -33,5 +33,6 @@ photo_bucket_versioning  = false
 # 空名单会把人锁在外面。填执行 terraform apply、在控制台填 secret 值、
 # 本机跑轮换 CLI 的身份；ARN 里不带真实账号 id。填 IAM role / user 的
 # ARN，不要填 sts 的 assumed-role 会话 ARN；IAM Identity Center 的角色
-# 要带完整路径，形如 role/aws-reserved/sso.amazonaws.com/<region>/<角色名>。
+# 要带完整路径（role/aws-reserved/sso.amazonaws.com/ 开头，可能还有一段
+# <region>/），以 IAM 控制台显示的为准，角色名后缀可以用 * 通配。
 secret_admin_principal_arns = ["arn:aws:iam::<ACCOUNT_ID>:role/ops"]

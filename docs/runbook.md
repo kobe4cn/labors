@@ -1041,11 +1041,14 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
 1. 生成当前密钥：命令见[「上线配置（#1422）」](#上线配置1422)（
    `randomBytes(32)` 那条），版本号从 1 开始，写成 `1:<32 字节 base64>`。
 2. 填进 `${project}/${environment}/app` JSON secret 的
-   `BANK_ACCOUNT_ENCRYPTION_KEYS` 键（写法见 `infra/README.md`「写
-   secret」一步：JSON 放在只有自己能读的临时文件里，用
-   `--secret-string file://…` 提交，不写在命令行上）。不要填仓库里公开的开发回退密钥，也不要填测试夹具
-   `PRODUCTION_BANK_ACCOUNT_KEYS`——它们能通过生产启动判定，但值是公开
-   的，配上等于没有加密。
+   `BANK_ACCOUNT_ENCRYPTION_KEYS` 键。新环境照 `infra/README.md`「写
+   secret」一步从空文件写全部键；已有环境补配用「密钥轮换」第 2 步的
+   片段（先读出现值、只改这一个键、校验后写回，别从空文件重写把别的键
+   冲掉），`<N>` 用 1，`jq` 那一步换成
+   `jq '.BANK_ACCOUNT_ENCRYPTION_KEYS = env.NEW_KEY'`，校验换成
+   `jq -e . "$g"`。两种都不把 JSON 写在命令行上。不要填仓库里公开的开发
+   回退密钥，也不要填测试夹具 `PRODUCTION_BANK_ACCOUNT_KEYS`——它们能
+   通过生产启动判定，但值是公开的，配上等于没有加密。
 3. Web 与调度进程都要拿到这份 secret：两边的任务定义共用同一个
    `local.app_secrets`（`infra/ecs.tf`），生产没配、格式不对或等于公开
    密钥时，两个进程启动即失败（#1380）。
@@ -1058,21 +1061,34 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
 
 按顺序：
 
-1. 生成新密钥：版本号取现有密钥里**最大的版本号 + 1**（照抄「首次生成」
-   的 `1:` 会和现有的 1 号重复，启动判定报「版本重复」，两个服务的新任务
-   都起不来）。例如现有最大是 1：
+1. 定新版本号 N：取现有密钥里**最大的版本号 + 1**（照抄「首次生成」的
+   `1:` 会和现有的 1 号重复，启动判定报「版本重复」，两个服务的新任务都
+   起不来）。
+2. **先把新密钥加到末尾**（只用于解密，当前加密密钥不变）写进 secret。
+   下面的片段读出现值、生成新密钥经环境变量交给 `jq` 追加、校验 JSON
+   后整份写回——密钥不打到终端、不落命令行参数，临时文件只有自己能读、
+   用完删掉；操作人必须在 `secret_admin_principal_arns` 名单里（要先读
+   出现值）：
 
    ```sh
-   node -e "console.log('2:'+require('crypto').randomBytes(32).toString('base64'))"
+   (
+     umask 077
+     f=$(mktemp); g=$(mktemp)
+     aws secretsmanager get-secret-value \
+       --secret-id <app_secret_arn> \
+       --query SecretString --output text > "$f"
+     NEW_KEY="$(node -e "console.log('<N>:'+require('crypto').randomBytes(32).toString('base64'))")" \
+       jq '.BANK_ACCOUNT_ENCRYPTION_KEYS += "," + env.NEW_KEY' "$f" > "$g" &&
+       jq -e '.BANK_ACCOUNT_ENCRYPTION_KEYS | split(",") | length >= 2' "$g" >/dev/null &&
+       aws secretsmanager put-secret-value \
+         --secret-id <app_secret_arn> \
+         --secret-string "file://$g"
+     rm -f "$f" "$g"
+   )
    ```
 
-2. **先把新密钥放在末尾**（只用于解密，当前加密密钥不变）写进 secret，
-   对两个服务强制重新部署，等都回到 `STABLE`。写 secret 用
-   `${project}/${environment}/app` 整份 JSON 写回，写法照「事故切换：
-   用恢复出的库替换生产库」一节改 `DATABASE_URL` 时用的 `umask 077` +
-   `mktemp` + `--secret-string "file://$f"`（控制台编辑也行；两种都要先读出现值，所以操作人必须在
-   `secret_admin_principal_arns` 名单里）。强制重新部署 **web 和
-   scheduler 两个服务**——任务只在启动时读 secret，不重启拿不到新列表：
+   （`<N>` 换成第 1 步的版本号。）然后对 **web 和 scheduler 两个服务**
+   强制重新部署——任务只在启动时读 secret，不重启拿不到新列表：
 
    ```sh
    aws ecs update-service \
@@ -1090,10 +1106,16 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    `infra/README.md` 的首次 apply 顺序。）等 `aws ecs describe-services`
    里两个服务都回到 `STABLE` 再继续。
 3. **再把新密钥挪到第一项**（第一项是当前加密用的密钥，其余项只用于
-   解密），同样写 secret、两个服务强制重新部署、等 `STABLE`。分两次部署
-   是因为滚动部署时新旧任务并存：一步到位的话，新任务按新版本加密写入的
-   行，旧任务手里没有新密钥，读不了；第 2 步先让所有任务都能解新版本，
-   这个窗口就没有了。
+   解密）：同样的读出、改写、校验、写回，把 `jq` 那一步换成
+
+   ```sh
+   jq '.BANK_ACCOUNT_ENCRYPTION_KEYS |= (split(",") | [last] + .[:-1] | join(","))' "$f" > "$g"
+   ```
+
+   （去掉 `NEW_KEY=…` 前缀），写回后两个服务再强制重新部署、等
+   `STABLE`。分两次部署是因为滚动部署时新旧任务并存：一步到位的话，新
+   任务按新版本加密写入的行，旧任务手里没有新密钥，读不了；第 2 步先让
+   所有任务都能解新版本，这个窗口就没有了。
 4. 带 `NODE_ENV=production` 和新的密钥列表跑
    `npm run db:reencrypt-bank-accounts`（取密钥照上面「在哪个环境、怎么
    执行」的 `jq` 命令；生产目前没有执行通路，见那一节和 #1759）：密文
@@ -1119,8 +1141,9 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    一直留着。
 7. **旧密钥离线归档，不要直接销毁**：轮换前的备份（PITR、事故切换留下的
    `retired-final` 快照，见「数据库备份与恢复」）里存的还是旧版本密文；
-   从这些备份恢复时要把旧密钥临时加回列表末尾才能解开。归档至少保留到
-   轮换前最后一份备份过期为止。
+   从这些备份恢复时要把旧密钥临时加回列表末尾才能解开。只要还留着任何
+   一份轮换前的快照或备份（`retired-final` 这类手动快照不会自动过期），
+   旧密钥就不能销毁。
 
 ### 密钥泄露时的处置
 
@@ -1137,27 +1160,29 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    当前数据，轮换前的备份和快照里仍是旧密文，拿到泄露密钥的人照样能解；
    评估影响时把备份算在内。
 3. **查 CloudTrail**：看泄露窗口内都有谁读、写过这份 secret。Event
-   history 只保留 90 天、一次只能按一个属性查，按事件名逐个查再用 `jq`
-   按 secret ARN 过滤：
+   history 只保留 90 天、按区域分开、一次只能按一个属性查，在 secret 所在
+   区域按事件名逐个查，再用 `jq` 按 secret 名字过滤（调用方传名字或 ARN
+   都有可能，ARN 里也含名字，按名字子串一次都能滤出来）：
 
    ```sh
    for ev in GetSecretValue PutSecretValue UpdateSecret \
+             UpdateSecretVersionStage ReplicateSecretToRegions \
              PutResourcePolicy DeleteResourcePolicy; do
-     aws cloudtrail lookup-events \
+     aws cloudtrail lookup-events --region <secret 所在区域> \
        --lookup-attributes AttributeKey=EventName,AttributeValue="$ev" \
        --start-time <窗口开始> --end-time <窗口结束> \
        --query 'Events[].CloudTrailEvent' --output json |
        jq -r '.[] | fromjson
-         | select((.requestParameters.secretId // "") | contains("<app_secret_arn>"))
+         | select((.requestParameters.secretId // "") | contains("<project>/<environment>/app"))
          | [.eventTime, .eventName, (.errorCode // "OK"),
             (.userIdentity.sessionContext.sessionIssuer.arn // .userIdentity.arn)]
          | @tsv'
    done
    ```
 
-   （`requestParameters.secretId` 可能是 secret 名字而不是 ARN，过滤不到
-   时把 `<app_secret_arn>` 换成 `${project}/${environment}/app`。）调用者
-   要拿 `sessionContext.sessionIssuer.arn`（角色 ARN）和执行角色、
+   （`<project>/<environment>/app` 换成实际的 secret 名字。
+   `UpdateSecretVersionStage` 能把旧版本提回 `AWSCURRENT`，
+   `ReplicateSecretToRegions` 会把值复制到别的区域，也要看。）调用者要拿 `sessionContext.sessionIssuer.arn`（角色 ARN）和执行角色、
    `secret_admin_principal_arns` 名单比，`userIdentity.arn` 是带会话名的
    assumed-role ARN，对不上。名单外的成功调用、`AccessDenied` 的尝试，
    以及任何 `PutResourcePolicy` / `DeleteResourcePolicy`（resource policy

@@ -818,13 +818,18 @@ export function forbiddenResources(tf: string): string[] {
  * secretResourcePolicyViolations 单独检查，这里跳过。一个 Allow 块都没有
  * 也算违规（fail-closed）。
  */
+// jsonencode 里的键带不带引号、用 = 还是 : 都是合法 HCL，Effect 两种都认。
+const ALLOW_EFFECT = /"?\bEffect"?\s*[=:]\s*"Allow"/;
+const DENY_EFFECT = /"?\bEffect"?\s*[=:]\s*"Deny"/;
+
 export function getSecretValuePolicyViolations(tf: string): string[] {
   const violations: string[] = [];
   let found = false;
   for (const match of tf.matchAll(POLICY_BLOCK)) {
     const body = match[1];
     if (!body.includes("secretsmanager:GetSecretValue")) continue;
-    if (!/Effect\s*=\s*"Allow"/.test(body)) continue;
+    // fail-closed：只跳过写明 Deny 且没有任何 Allow 的块。
+    if (DENY_EFFECT.test(body) && !ALLOW_EFFECT.test(body)) continue;
     found = true;
     if (/"\*"/.test(body)) {
       violations.push('GetSecretValue 策略的 Resource 含通配 "*"');
@@ -861,10 +866,10 @@ export function secretResourcePolicyViolations(tf: string): string[] {
       );
       continue;
     }
-    if (!/Effect\s*=\s*"Deny"/.test(policy)) {
+    if (!DENY_EFFECT.test(policy)) {
       violations.push(`${block.name}：statement 不是 Deny`);
     }
-    if (/Effect\s*=\s*"Allow"/.test(policy)) {
+    if (ALLOW_EFFECT.test(policy)) {
       violations.push(`${block.name}：policy 里夹了 Allow`);
     }
     // ArnLike 会反过来只 Deny 名单里的身份（执行角色读不了、任务起不来）；
@@ -875,7 +880,11 @@ export function secretResourcePolicyViolations(tf: string): string[] {
       );
     }
     // 只 Deny 读值：多 Deny 了 Put / Policy 类动作会把 apply 和填值也锁死。
-    const actions = [...policy.matchAll(/Action\s*=\s*([^\n]*)/g)].map(
+    // NotAction 会把「除了读值以外」全 Deny，效果正好相反。
+    if (/NotAction/.test(policy)) {
+      violations.push(`${block.name}：用了 NotAction`);
+    }
+    const actions = [...policy.matchAll(/"?\bAction"?\s*[=:]\s*([^\n]*)/g)].map(
       (match) => match[1].trim(),
     );
     if (
@@ -922,7 +931,7 @@ export function getSecretValueAllowOutsideExecutionViolations(
       .map((match) => match[1])
       .join("\n");
     if (!policy.includes("secretsmanager:GetSecretValue")) continue;
-    if (!/Effect\s*=\s*"Allow"/.test(policy)) continue;
+    if (!ALLOW_EFFECT.test(policy)) continue;
     const onExecutionRole =
       /\brole\s*=\s*aws_iam_role\.execution\.(?:id|name)\b/.test(block.body);
     if (!onExecutionRole) {
@@ -1680,6 +1689,53 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ].join("\n"),
       getSecretValueAllowOutsideExecutionViolations,
       "SecretsManagerReadWrite",
+    ],
+    [
+      "GetSecretValue 的 Allow 块键名带引号且 Resource 夹通配",
+      [
+        'resource "aws_iam_role_policy" "execution_app_secret" {',
+        '  name = "read-app-secret"',
+        "  role = aws_iam_role.execution.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version   = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        "Effect"   = "Allow"',
+        '        "Action"   = "secretsmanager:GetSecretValue"',
+        '        "Resource" = [aws_secretsmanager_secret.app.arn, "*"]',
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      getSecretValuePolicyViolations,
+      "通配",
+    ],
+    [
+      "resource policy 用 NotAction",
+      [
+        'resource "aws_secretsmanager_secret_policy" "app" {',
+        "  secret_arn = aws_secretsmanager_secret.app.arn",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Deny"',
+        '        Principal = "*"',
+        '        NotAction = "secretsmanager:GetSecretValue"',
+        "        Resource  = aws_secretsmanager_secret.app.arn",
+        "        Condition = {",
+        '          ArnNotLike = { "aws:PrincipalArn" = concat([aws_iam_role.execution.arn], var.secret_admin_principal_arns) }',
+        "        }",
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      secretResourcePolicyViolations,
+      "用了 NotAction",
     ],
     [
       "执行角色上的 GetSecretValue 拆成第二条 policy",
