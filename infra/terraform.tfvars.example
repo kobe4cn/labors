@@ -1,0 +1,11 @@
+# 复制为 terraform.tfvars 后按环境填值。这里只用占位，不写真实域名、
+# 账号 id、密钥（app/infra-conventions.test.ts 会扫 infra/ 全部文件）。
+
+region             = "ap-southeast-6"
+project            = "labors"
+environment        = "production"
+domain_name        = "app.example.com"
+vpc_cidr           = "10.0.0.0/16"
+az_count           = 2
+app_port           = 3000
+single_nat_gateway = true

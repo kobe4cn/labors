@@ -1,0 +1,10 @@
+# Terraform 插件缓存与本地状态不进仓库（state 里有账号 id 等敏感值）。
+.terraform/
+*.tfstate*
+
+# 各环境的变量值不进仓库，样例除外。
+*.tfvars
+!terraform.tfvars.example
+
+# init / plan 崩溃日志。
+crash.log
