@@ -1078,3 +1078,254 @@ npx tsx scripts/check-legal-final.ts
 
 只改文案文件即可，页面代码不需要动；两语言（en、zh-CN）的小节结构由
 `app/legal/legal.test.ts` 守住，改完跑一遍 `npm test`。
+
+## 数据库备份与恢复（#1426）
+
+生产库是 RDS PostgreSQL（`infra/rds.tf`），自动备份保留
+`db_backup_retention_days` 天（默认 14）；保留期 > 0 即开着 PITR
+（point-in-time recovery），能恢复到保留窗口内的任意时间点（通常精确
+到秒）。实例被删时自动备份不连带删除（`delete_automated_backups =
+false`）。备份保留期的取值与成本见 `infra/README.md`；照片桶的误删
+恢复见下面「照片误删恢复」。
+
+### 从备份恢复到新库
+
+RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧库。推荐用
+回原 identifier（`<project>-<environment>-db`，Terraform state 记录的
+就是它）：先把旧库改名让出 identifier，恢复出来的新库顶上原名，
+Terraform state 与配置就还对得上（完整步骤见本节末尾「收尾」）。先记
+住三件事：
+
+- **恢复时间点之后写进旧库的数据会丢**：演练取开始演练前的时刻当恢复
+  点，演练期间新写的数据在恢复出的库里本来就没有；事故里取旧库最后一次
+  可用状态。不要为了「保住恢复点之后的写入」把 Web 停站——那些写入换
+  不回来，只会白停；要压停的只有调度服务（切换步骤第 1 步）。
+- **恢复出的库不继承实例的部分设置**：子网组、安全组、公开访问、删除
+  保护、快照打标这几项要在恢复命令里显式带上；Multi-AZ 按原实例的
+  `db_multi_az` 变量值决定带不带 `--multi-az`。
+- **identifier 相同，完整主机名也会变**：RDS endpoint 中间的随机段是
+  建实例时生成的，恢复出的库要取新的 endpoint 地址换进连接串（见
+  「切连接串」）。
+
+按时间点恢复（PITR）。下面的命令以推荐路径为准——新库顶上原 identifier；
+旧库还占着这个 identifier（没删也没改名）时，先按本节末尾「收尾」
+第 1 步把它改名，再回来跑恢复：
+
+```sh
+aws rds restore-db-instance-to-point-in-time \
+  --source-db-instance-identifier <project>-<environment>-db \
+  --use-latest-restorable-time \
+  --target-db-instance-identifier <project>-<environment>-db \
+  --db-subnet-group-name <project>-<environment>-db \
+  --vpc-security-group-ids <rds_security_group_id 输出> \
+  --no-publicly-accessible \
+  --deletion-protection \
+  --copy-tags-to-snapshot \
+  --multi-az
+```
+
+要恢复到指定时刻就把 `--use-latest-restorable-time` 换成
+`--restore-time 2026-12-16T10:00:00Z`（UTC）。只有自动备份不可用、但
+留有较早的快照时才从快照恢复：
+`aws rds restore-db-instance-from-db-snapshot --db-instance-identifier <project>-<environment>-db --db-snapshot-identifier <快照 id> …`，
+其余参数同上。
+
+- `--db-subnet-group-name` 固定为 `<project>-<environment>-db`；
+  `--vpc-security-group-ids` 取 Terraform 输出 `rds_security_group_id`。
+  不带这几项，恢复出的库会落进默认 VPC、丢了删除保护。
+- **主密码**：生产实例用 RDS 托管主密码（`manage_master_user_password`）。
+  恢复出来的实例主密码怎么带出以 AWS 文档为准；如果恢复出的实例没有
+  托管，用 `aws rds modify-db-instance --db-instance-identifier <project>-<environment>-db --manage-master-user-password --apply-immediately`
+  重新托管，再从 secret 里取密码拼连接串。托管主密码的自动轮换保持
+  关闭，做法与原因见 `infra/README.md`「主密码不自动轮换」。
+- **连接串的 TLS**：恢复出的库同样开着 `rds.force_ssl`，连接串怎么拼、
+  TLS 参数怎么处理，一律照 `infra/README.md` 的「DATABASE_URL 与 TLS」
+  一节（现状与后续见 #1716），这里不另写一套。
+
+恢复到状态 available 通常要 10 – 40 分钟。恢复完先按下一节核对，核对
+通过再切连接串：
+
+1. **调度服务停掉**：防止切换期间调度进程还在旧库上推进到期规则、写
+   账：
+
+   ```sh
+   aws ecs update-service \
+     --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> \
+     --desired-count 0
+   ```
+
+2. **改应用 secret**：取当前值、把 `DATABASE_URL` 的主机部分换成恢复
+   出来的 endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db --query 'DBInstances[0].Endpoint.Address' --output text`），
+   再整体写回（secret 是 JSON 键值，一次写回必须带全部 12 个键）：
+
+   ```sh
+   aws secretsmanager get-secret-value \
+     --secret-id <app_secret_arn> \
+     --query SecretString --output text
+
+   aws secretsmanager put-secret-value \
+     --secret-id <app_secret_arn> \
+     --secret-string '<上面取到的 JSON，DATABASE_URL 主机换成新的 endpoint>'
+   ```
+
+3. **强制重新部署两个服务**（secret 在任务启动时才读）：
+
+   ```sh
+   aws ecs update-service \
+     --cluster <ecs_cluster_name> \
+     --service <web_service_name> \
+     --force-new-deployment
+
+   aws ecs update-service \
+     --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> \
+     --force-new-deployment
+   ```
+
+4. **调度服务恢复到 1**：
+
+   ```sh
+   aws ecs update-service \
+     --cluster <ecs_cluster_name> \
+     --service <scheduler_service_name> \
+     --desired-count 1
+   ```
+
+**收尾：新库不在 Terraform state 里**，二选一。
+
+- **推荐：旧库改名、新库用回原 identifier**（上面恢复命令里的
+  `--target-db-instance-identifier` 就是原 identifier）。步骤：
+
+  1. 旧库还在、要把 identifier 让出来时，先改名（改名会立刻换掉旧库
+     的 endpoint，应用对旧库的连接全部断开——事故里通常已经发生；演练
+     时先停写再改名；旧库已删除时跳过这步，identifier 本来就空着）：
+
+     ```sh
+     aws rds modify-db-instance \
+       --db-instance-identifier <project>-<environment>-db \
+       --new-db-instance-identifier <project>-<environment>-db-retired \
+       --apply-immediately
+     ```
+
+  2. 按上面的恢复命令把新库恢复成原 identifier。
+  3. 核对（下一节）、切连接串（上面第 1 – 4 步）。
+  4. `terraform plan` 核对 state 与新库的配置差异；恢复时显式带上的
+     设置与 Terraform 管理的一致，正常应为无变化或只有标签类小差异。
+  5. 旧库 `<project>-<environment>-db-retired` 留观一两周，确认新库
+     稳定后再删。删之前先关删除保护，删时拍一份最终快照：
+
+     ```sh
+     aws rds modify-db-instance \
+       --db-instance-identifier <project>-<environment>-db-retired \
+       --no-deletion-protection --apply-immediately
+
+     aws rds delete-db-instance \
+       --db-instance-identifier <project>-<environment>-db-retired \
+       --final-db-snapshot-identifier <project>-<environment>-db-retired-final
+     ```
+
+- **terraform import 接管新库**：恢复到一个全新 identifier（如
+  `<project>-<environment>-db-restored`），切换后
+  `terraform state rm aws_db_instance.main` 再
+  `terraform import aws_db_instance.main <project>-<environment>-db-restored`。
+  缺点：identifier 与 `${var.project}-${var.environment}-db` 不一致，
+  此后每次 plan 都有 identifier 漂移，要再改变量或接受长期 diff。
+  不推荐。
+
+### 恢复后核对清单
+
+按顺序做：行数核对 → 账本平衡核对 → 应用能读。**全部 SQL 只读**，只
+跑 SELECT；不要跑 UPDATE / DELETE——`ledger_entries` 有只追加触发器
+（`drizzle/0001_ledger_append_only.sql`），其他表的误改会盖掉本来还能
+从旧库找回的数据。
+
+1. **行数核对**：新旧库各跑一遍（旧库已不可用时，用恢复时间点之前
+   最近的快照恢复一个临时实例来比；比完删掉）：
+
+   ```sql
+   SELECT 'users' AS t, count(*) FROM users
+   UNION ALL SELECT 'jobs', count(*) FROM jobs
+   UNION ALL SELECT 'assignments', count(*) FROM assignments
+   UNION ALL SELECT 'ledger_entries', count(*) FROM ledger_entries
+   UNION ALL SELECT 'payouts', count(*) FROM payouts
+   UNION ALL SELECT 'payout_lines', count(*) FROM payout_lines
+   UNION ALL SELECT 'gateway_refunds', count(*) FROM gateway_refunds
+   UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts
+   ORDER BY t;
+   ```
+
+   两边逐行比对。有差异时先想清楚：停写窗口之后不该再有写入，多出来
+   的行说明时间点选晚了或选早了，重新选时间点恢复。
+2. **账本尾部核对**：`ledger_entries` 除行数外，再比 `max(seq)`（最后
+   一条分录的位置，比行数更能看出丢没丢尾部）与 `sum(amount)`（必须
+   为 0，每条分录左右两边一减一加抵消），两边要一致：
+
+   ```sql
+   SELECT max(seq), sum(amount) FROM ledger_entries;
+   ```
+
+3. **账本平衡核对**：每条分录 `from_account` 记 `-amount`、`to_account`
+   记 `+amount`（不变式见 `app/core/ledger.ts` 的 `balances()`），两边
+   UNION ALL 后按账户求余额，**全部账户余额之和必须为 0**：
+
+   ```sql
+   WITH movements AS (
+     SELECT from_account AS account, -amount AS delta FROM ledger_entries
+     UNION ALL
+     SELECT to_account AS account, amount AS delta FROM ledger_entries
+   )
+   SELECT account, sum(delta) AS balance
+   FROM movements GROUP BY account ORDER BY account;
+   ```
+
+   - 再对上面结果整体求和（`SELECT sum(balance) FROM (…) t;`）：不是
+     0 就是恢复不完整或丢了分录。
+   - `SECURED:` 开头的账户（平台托管给单个 Job 的 Secured Amount）
+     余额都应 ≥ 0。
+   - 新旧库各跑一遍，按账户逐一比对余额，特别是 `PAYABLE:`、
+     `PAYOUT_PENDING:`、`PAIDOUT:` 三类打款账户与 `REQUESTER:`。
+
+4. **应用能读**：用 seed 建的测试账号登录一次（账号见 `app/db/seed.ts`；
+   建运营账号见 runbook「创建第一个运营账号（#1710）」），打开
+   Operator 页面（`/operator` 会跳到分类列表）确认能读数据；再开一个
+   带照片的页面确认照片能取出来——照片走 S3，不在数据库恢复范围内，
+   但同一天出事时也要确认桶还在。
+
+全部通过后回到「从备份恢复到新库」做完收尾。
+
+### 照片误删恢复
+
+照片桶（`infra/s3.tf`，桶名来自 `photo_bucket_name`）现状
+`photo_bucket_versioning = false`：**没有版本化，对象一旦删除就永久
+丢失，无法恢复**。生产只有这一个桶，照片（Job 照片、完工照片、证件类
+照片）删错只能靠人重新上传。
+
+应用的 IAM 用户（`infra/s3.tf` 的 `aws_iam_user_policy`）只有
+`s3:GetObject` / `s3:PutObject`，**没有 DeleteObject**：应用层删不掉
+照片，误删只可能来自人在控制台或用别的凭据执行 CLI。所以：
+
+- 人工删除前务必核对前缀与对象名；批量删除（`aws s3 rm`、清空桶）前
+  先 `aws s3 ls` 核对桶与对象数，确认不是照片桶。
+- 是否给桶开版本化（开了误删可恢复，但证件照片的旧版本也会继续保存，
+  属于个人隐私数据存储方式的变化）由 #1756 由人决定，本仓库不擅自改。
+
+如果之后开了版本化，恢复方法记录在这里备查（照片对象的 Key 就是
+ref，一个 UUID，见 `app/photos/s3-photo-store.ts`）：
+
+```sh
+# 列出对象的历史版本与删除标记（删除不是真删，是插一条删除标记）
+aws s3api list-object-versions \
+  --bucket <photo_bucket_name> \
+  --prefix <照片 ref>
+
+# 把 IsLatest 为 true 的那条 DeleteMarker 的版本删掉，对象就恢复可见
+aws s3api delete-object \
+  --bucket <photo_bucket_name> \
+  --key <照片 ref> \
+  --version-id <删除标记的 VersionId>
+```
+
+被覆盖（同 Key 重新上传）的旧版本同样在 `list-object-versions` 的
+`Versions` 里，用 `aws s3api get-object --version-id <旧版本 VersionId>`
+取回。

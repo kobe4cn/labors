@@ -36,6 +36,11 @@ resource "aws_db_instance" "main" {
   multi_az                = var.db_multi_az
   backup_retention_period = var.db_backup_retention_days
 
+  # 实例被删（误删或事故）时自动备份留在 AWS，恢复步骤见
+  # docs/runbook.md「数据库备份与恢复（#1426）」；保留期 > 0 即开着
+  # PITR，可恢复到保留窗口内的任意时间点。
+  delete_automated_backups = false
+
   manage_master_user_password = true
   db_subnet_group_name        = aws_db_subnet_group.main.name
   vpc_security_group_ids      = [aws_security_group.rds.id]
