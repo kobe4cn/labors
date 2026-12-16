@@ -1269,7 +1269,59 @@ function notificationTexts(html: string): string[] {
   );
 }
 
+/**
+ * 页面上每条通知卡片自身的布局 class（#1470）：<li> 里按钮的 class 和
+ * 时间 span（tabular-nums）的 class，拆成数组逐个断言，不做整段 HTML
+ * 搜字（#1101）。时间 span 按类名取出，不与文案前圆点的 shrink-0 混淆。
+ * 卡片找不到时是空数组，让比对定义失败而不是空过。
+ */
+function notificationCardClasses(
+  html: string,
+): Array<{ button: string[]; time: string[] }> {
+  return [...html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)].map((m) => {
+    const button = m[1].match(/<button[^>]* class="([^"]*)"/)?.[1] ?? "";
+    const time =
+      m[1].match(/<span class="([^"]*tabular-nums[^"]*)"/)?.[1] ?? "";
+    return { button: button.split(/\s+/), time: time.split(/\s+/) };
+  });
+}
+
 describe("/requester/notifications 页面组件", () => {
+  it("手机上通知卡片纵向排列、时间在文案下方，sm: 起恢复两栏（#1470）", async () => {
+    const { Page } = await loadNotifications();
+    const html = renderNotificationsPage(Page, {
+      lang: "en",
+      rows: [
+        { id: "2", text: "unread row.", read: false, createdAt: "12 Jan 2027, 9:00 am" },
+        { id: "1", text: "read row.", read: true, createdAt: "11 Jan 2027, 9:00 am" },
+      ],
+      unread: 1,
+      olderHref: null,
+      before: null,
+    });
+
+    const cards = notificationCardClasses(html);
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      // 卡片纵向排列（手机），sm: 起恢复左右两栏；justify-between 只在
+      // 两栏时才有意义，不带 sm: 前缀会破坏纵向布局。
+      expect(card.button).toContain("flex-col");
+      expect(card.button).toContain("sm:flex-row");
+      expect(card.button).toContain("sm:justify-between");
+      expect(card.button).not.toContain("justify-between");
+      // 时间是 14px 辅助文字；shrink-0 只在两栏时生效，手机上要能让
+      // 文案占满卡片宽度。
+      expect(card.time).toContain("text-sm");
+      expect(card.time).toContain("sm:shrink-0");
+      expect(card.time).not.toContain("shrink-0");
+    }
+    // 未读条目文案前有圆点：手机上时间加 pl-4 与文案左对齐，sm: 起取消。
+    expect(cards[0]!.time).toContain("pl-4");
+    expect(cards[0]!.time).toContain("sm:pl-0");
+    // 已读条目没有圆点，不需要缩进。
+    expect(cards[1]!.time).not.toContain("pl-4");
+  });
+
   it("每条通知是 POST 表单：未读带 data-unread，已读不带；页头有未读数", async () => {
     const { Page } = await loadNotifications();
     const html = renderNotificationsPage(Page, {
