@@ -160,7 +160,9 @@ test("Requester 在页头点「Sign out」：整页回到首页、会话作废�
 test("Operator 在页头点「Sign out」：整页回到首页、会话作废；长名字不会把按钮挤出屏幕", async ({
   page,
 }) => {
-  await repo.createUser({
+  // 非种子账号没有 displayName：外壳顶栏按 #1536 的口径显示用户 id 本身
+  //（不再是「Unknown user」）。
+  const operator = await repo.createUser({
     phone: LOGOUT_OPERATOR_PHONE,
     role: "operator",
     operatorPermission: "general",
@@ -176,7 +178,7 @@ test("Operator 在页头点「Sign out」：整页回到首页、会话作废；
   // 所以先确认它是名字，之后按结构定位。
   const name = page.locator("header span.truncate");
   await expect(name).toHaveCount(1);
-  await expect(name).toHaveText("Unknown user");
+  await expect(name).toHaveText(operator.id);
   await name.evaluate((element) => {
     element.textContent =
       "A very very very very very very very long operator name";
@@ -194,7 +196,7 @@ test("Operator 在页头点「Sign out」：整页回到首页、会话作废；
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
   await name.evaluate((element) => {
-    element.textContent = "Unknown user";
+    element.textContent = operator.id;
   });
 
   await clickSignOutAndAssertSignedOut(page, signOut, "/operator/jobs");

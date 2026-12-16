@@ -195,6 +195,48 @@ describe("/account loader：三个角色都能进，姓名只发给本人", () =
   });
 });
 
+// Operator 外壳顶栏的名字口径（#1536 3/3）：loader 用 userDisplayName 取
+//（displayName → 种子预置名 → id），外壳只负责显示。名字在外壳 header 的
+// span.min-w-0.truncate 元素里，输入框的 value 也带姓名，不能全页搜字。
+function headerNameSpan(html: string): string {
+  const matches = [
+    ...html.matchAll(
+      /<span class="min-w-0 truncate font-medium">([^<]*)<\/span>/g,
+    ),
+  ];
+  expect(matches).toHaveLength(1);
+  return matches[0][1];
+}
+
+describe("/account Operator 外壳：顶栏名字口径（#1536 3/3）", () => {
+  it("Operator 有 displayName：外壳顶栏显示显示名", async () => {
+    const { loader, Page, commitLogin } = await loadRoute();
+    await seedWithName("operator-1", "operator");
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+
+    const data = await loader(loaderArgs({ Cookie: cookie }));
+    const html = renderPage(Page, data);
+
+    expect(headerNameSpan(html)).toBe(OLD_NAME);
+  });
+
+  it("Operator 非种子账号没有显示名：外壳顶栏显示 id 本身，不是 Unknown user", async () => {
+    const { loader, Page, commitLogin } = await loadRoute();
+    await state.repo!.createUser({
+      id: "operator-zzz",
+      phone: "+64210000009",
+      role: "operator",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "operator-zzz");
+
+    const data = await loader(loaderArgs({ Cookie: cookie }));
+    const html = renderPage(Page, data);
+
+    expect(headerNameSpan(html)).toBe("operator-zzz");
+    expect(html).not.toContain("Unknown user");
+  });
+});
+
 describe("/account action：保存与清空", () => {
   it("写入新姓名：302 回 /account，写库，loader 读到新值（验收标准 1）", async () => {
     const { loader, action, commitLogin } = await loadRoute();

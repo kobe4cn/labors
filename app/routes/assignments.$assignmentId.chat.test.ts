@@ -283,6 +283,57 @@ describe("/assignments/:assignmentId/chat loader：门禁与可见性", () => {
       expect(result.isFinance).toBe(userId === "operator-1");
     }
   });
+
+  // 外壳名字只发给 Operator 本人（#1536 3/3，ADR 0013）：其余角色外壳
+  // 不是 Operator 的，operatorName 为 null，不把名字下发给别人。
+  it("Operator 有 displayName：operatorName 下发本人显示名", async () => {
+    const { loader, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    await workerRouteState.repo!.updateUserDisplayName(
+      "operator-1",
+      "Ops Alice",
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+
+    const result = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { operatorName: string | null };
+
+    expect(result.operatorName).toBe("Ops Alice");
+  });
+
+  it("Operator 非种子账号没有显示名：operatorName 下发 id 本身，不是 Unknown user", async () => {
+    const { loader, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "operator-zzz",
+      phone: "+64210000009",
+      role: "operator",
+    });
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "operator-zzz");
+
+    const result = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { operatorName: string | null };
+
+    expect(result.operatorName).toBe("operator-zzz");
+  });
+
+  it("当事人（Worker / Requester）：operatorName 为 null，名字不下发", async () => {
+    const { loader, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+
+    for (const userId of ["worker-1", "requester-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const result = (await loader(
+        chatLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { operatorName: string | null };
+      expect(result.operatorName).toBeNull();
+    }
+  });
 });
 
 describe("/assignments/:assignmentId/chat：双方收发与只读", () => {
@@ -1016,6 +1067,9 @@ function renderChatPage(
   hydration: {
     lang: "en" | "zh-CN";
     role: "worker" | "requester" | "operator";
+    /** #1536 3/3：loader 只对 Operator 下发本人名字，其余角色为 null；
+     * 缺省 null（非 Operator 外壳用不到）。 */
+    operatorName?: string | null;
     canSend: boolean;
     readOnly: boolean;
     messages: Array<{
@@ -1044,7 +1098,7 @@ function renderChatPage(
           page: {
             lang: hydration.lang,
             role: hydration.role,
-            userId: "worker-1",
+            operatorName: hydration.operatorName ?? null,
             isFinance: false,
             canSend: hydration.canSend,
             readOnly: hydration.readOnly,
@@ -1149,12 +1203,24 @@ describe("/assignments/:assignmentId/chat 页面渲染", () => {
     expect(markup).not.toContain("发单方与 Worker");
   });
 
+  // 顶栏名字在外壳 header 的 span.min-w-0.truncate 元素里（#1536 3/3）。
+  function chatHeaderNameSpan(html: string): string {
+    const matches = [
+      ...html.matchAll(
+        /<span class="min-w-0 truncate font-medium">([^<]*)<\/span>/g,
+      ),
+    ];
+    expect(matches).toHaveLength(1);
+    return matches[0][1];
+  }
+
   it("Operator 视角：渲染 Operator 外壳，无发送表单", async () => {
     const { Page } = await loadChat();
 
     const markup = renderChatPage(Page, {
       lang: "en",
       role: "operator",
+      operatorName: "Ops Alice",
       canSend: false,
       readOnly: false,
       messages: [{ id: "m-1", text: "hello", mine: false }],
@@ -1163,5 +1229,40 @@ describe("/assignments/:assignmentId/chat 页面渲染", () => {
     expect(markup).not.toContain("<form");
     // Operator 外壳的权限标签（普通运营 General）。
     expect(markup).toContain("General");
+    // 顶栏名字元素显示 loader 下发的本人名字（#1536 3/3）。
+    expect(chatHeaderNameSpan(markup)).toBe("Ops Alice");
+  });
+
+  it("Operator 有 displayName：顶栏名字元素显示显示名（#1536 3/3）", async () => {
+    const { Page } = await loadChat();
+
+    const markup = renderChatPage(Page, {
+      lang: "en",
+      role: "operator",
+      operatorName: "Ops Alice",
+      canSend: false,
+      readOnly: false,
+      messages: [],
+    });
+
+    expect(chatHeaderNameSpan(markup)).toBe("Ops Alice");
+  });
+
+  it("Operator 非种子账号没有显示名：顶栏名字元素显示 id 本身，不是 Unknown user（#1536 3/3）", async () => {
+    const { Page } = await loadChat();
+
+    const markup = renderChatPage(Page, {
+      lang: "en",
+      role: "operator",
+      operatorName: "9f8e7d6c-5b4a-4c3d-8e7f-0a1b2c3d4e5f",
+      canSend: false,
+      readOnly: false,
+      messages: [],
+    });
+
+    expect(chatHeaderNameSpan(markup)).toBe(
+      "9f8e7d6c-5b4a-4c3d-8e7f-0a1b2c3d4e5f",
+    );
+    expect(markup).not.toContain("Unknown user");
   });
 });

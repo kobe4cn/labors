@@ -12,7 +12,7 @@ import { t, type Lang } from "../i18n";
 import { buttonTagsByName, formTags } from "../test/markup";
 import OperatorLayout from "./operator";
 
-type LayoutData = { lang: Lang; userId: string; isFinance: boolean };
+type LayoutData = { lang: Lang; operatorName: string; isFinance: boolean };
 
 function renderLayout(data: LayoutData, initialEntry: string): string {
   const Stub = createRoutesStub([
@@ -124,7 +124,7 @@ describe("/operator 外壳渲染（en）", () => {
     const html = renderLayout(
       {
         lang: "en",
-        userId: "operator-2",
+        operatorName: "operator-2",
         isFinance: false,
       },
       "/operator/categories",
@@ -132,8 +132,8 @@ describe("/operator 外壳渲染（en）", () => {
 
     expect(html).not.toContain("Payouts &amp; reconciliation");
     expect(html).toContain("General");
-    // 外壳显示预置账号的显示名（operator.user.operator-2）。
-    expect(html).toContain("Operator 2");
+    // 页头名字元素显示 loader 下发的 operatorName（#1536 3/3）。
+    expect(headerNameSpan(html)).toBe("operator-2");
     // 配置入口指向 Category 列表页。
     expect(html).toContain('href="/operator/categories"');
     expect(html).toContain("Settings");
@@ -151,7 +151,7 @@ describe("/operator 外壳渲染（en）", () => {
     const html = renderLayout(
       {
         lang: "en",
-        userId: "operator-1",
+        operatorName: "operator-1",
         isFinance: true,
       },
       "/operator/categories",
@@ -167,14 +167,14 @@ describe("/operator 外壳渲染（en）", () => {
     expect(html).toContain("Jobs");
     expect(html).toContain('href="/operator/jobs"');
     expect(html).toContain("Finance");
-    expect(html).toContain("Operator 1");
+    expect(headerNameSpan(html)).toBe("operator-1");
   });
 });
 
 describe("/operator 外壳渲染：导航高亮（#375）", () => {
   it("/operator/payouts：payouts 项是当前项，config 项不高亮", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/payouts",
     );
 
@@ -184,7 +184,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
 
   it("/operator/categories：config 项是当前项，payouts 项不高亮", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
 
@@ -195,7 +195,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
 
   it("/operator/jobs：jobs 项是当前项，其余项不高亮（#840，general）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/jobs",
     );
 
@@ -206,7 +206,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
 
   it("/operator/jobs：jobs 项是当前项，其余项不高亮（#840，finance）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/jobs",
     );
 
@@ -235,7 +235,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     ];
 
     const general = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/jobs",
     );
     expect(order(general, all)).toEqual([
@@ -247,7 +247,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     ]);
 
     const finance = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/jobs",
     );
     expect(order(finance, all)).toEqual([
@@ -264,7 +264,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
 
   it("/operator/credentials：credentials 项是当前项，config 项不高亮（#760）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/credentials",
     );
 
@@ -274,7 +274,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
 
   it("/operator/credential-types：credentials 项是当前项，config 项不高亮（#760）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/credential-types",
     );
 
@@ -287,7 +287,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
 describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
   it("finance：导航有唯一 Recovery 链接，指向 /operator/recoveries（en）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
 
@@ -300,7 +300,7 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
 
   it("general：先确认 Credential review 在且唯一，再断言没有 Recovery 链接", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/categories",
     );
 
@@ -316,7 +316,7 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
 
   it("/operator/recoveries：Recovery 项是当前项，payouts 与 config 不高亮", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/recoveries",
     );
 
@@ -329,7 +329,7 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
 
   it("zh-CN：finance 的入口文案是「Recovery 处理」，general 没有这个入口", () => {
     const finance = renderLayout(
-      { lang: "zh-CN", userId: "operator-1", isFinance: true },
+      { lang: "zh-CN", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
 
@@ -338,7 +338,7 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
     expect(recovery!.name).toBe("Recovery 处理");
 
     const general = renderLayout(
-      { lang: "zh-CN", userId: "operator-2", isFinance: false },
+      { lang: "zh-CN", operatorName: "operator-2", isFinance: false },
       "/operator/categories",
     );
     // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
@@ -352,7 +352,7 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
 describe("/operator 外壳渲染：对账入口（#1498）", () => {
   it("finance：导航有唯一 Reconciliation 链接，指向 /operator/reconciliation（en）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
 
@@ -368,7 +368,7 @@ describe("/operator 外壳渲染：对账入口（#1498）", () => {
 
   it("general：先确认 Credential review 在且唯一，再断言没有对账链接", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/categories",
     );
 
@@ -386,7 +386,7 @@ describe("/operator 外壳渲染：对账入口（#1498）", () => {
 
   it("/operator/reconciliation：对账项是当前项，payouts 与 config 不高亮", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/reconciliation",
     );
 
@@ -399,7 +399,7 @@ describe("/operator 外壳渲染：对账入口（#1498）", () => {
 
   it("zh-CN：finance 的入口文案按可访问名精确等于「对账」，general 没有这个入口", () => {
     const finance = renderLayout(
-      { lang: "zh-CN", userId: "operator-1", isFinance: true },
+      { lang: "zh-CN", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
 
@@ -413,7 +413,7 @@ describe("/operator 外壳渲染：对账入口（#1498）", () => {
     expect(navLink(finance, "/operator/payouts")?.name).toBe("打款与对账");
 
     const general = renderLayout(
-      { lang: "zh-CN", userId: "operator-2", isFinance: false },
+      { lang: "zh-CN", operatorName: "operator-2", isFinance: false },
       "/operator/categories",
     );
     // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
@@ -430,7 +430,7 @@ describe("/operator 外壳渲染：对账入口（#1498）", () => {
 describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
   it("general：导航有唯一 Dispute 链接指向 /operator/disputes，非 Dispute 页不高亮（en）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/categories",
     );
 
@@ -444,7 +444,7 @@ describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
 
   it("finance：导航同样有唯一 Dispute 链接，两档权限都可见（en）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
 
@@ -456,7 +456,7 @@ describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
 
   it("/operator/disputes：Dispute 项是当前项，config 项不高亮", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/disputes",
     );
 
@@ -467,7 +467,7 @@ describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
 
   it("/operator/disputes/a1：证据页下 Dispute 项仍是当前项，config 项不高亮", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/disputes/a1",
     );
 
@@ -478,7 +478,7 @@ describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
 
   it("zh-CN：两档权限的入口文案都是「Dispute」（沿用译名，不改成「争议」）", () => {
     const general = renderLayout(
-      { lang: "zh-CN", userId: "operator-2", isFinance: false },
+      { lang: "zh-CN", operatorName: "operator-2", isFinance: false },
       "/operator/categories",
     );
     // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
@@ -486,7 +486,7 @@ describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
     expect(navLink(general, "/operator/disputes")?.name).toBe("Dispute");
 
     const finance = renderLayout(
-      { lang: "zh-CN", userId: "operator-1", isFinance: true },
+      { lang: "zh-CN", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
     expect(navLink(finance, "/operator/disputes")?.name).toBe("Dispute");
@@ -496,7 +496,7 @@ describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
 describe("/operator 外壳渲染：质保入口（#1545）", () => {
   it("general：导航有唯一质保链接指向 /operator/warranty-claims，非质保页不高亮（en）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/categories",
     );
 
@@ -510,7 +510,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
 
   it("finance：导航同样有唯一质保链接，两档权限都可见（en）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
 
@@ -522,13 +522,13 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
 
   it("zh-CN：两档权限的入口文案都是「质保」", () => {
     const general = renderLayout(
-      { lang: "zh-CN", userId: "operator-2", isFinance: false },
+      { lang: "zh-CN", operatorName: "operator-2", isFinance: false },
       "/operator/categories",
     );
     expect(navLink(general, "/operator/warranty-claims")?.name).toBe("质保");
 
     const finance = renderLayout(
-      { lang: "zh-CN", userId: "operator-1", isFinance: true },
+      { lang: "zh-CN", operatorName: "operator-1", isFinance: true },
       "/operator/categories",
     );
     expect(navLink(finance, "/operator/warranty-claims")?.name).toBe("质保");
@@ -536,7 +536,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
 
   it("/operator/warranty-claims：质保项是当前项，其余项都不高亮（general）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-2", isFinance: false },
+      { lang: "en", operatorName: "operator-2", isFinance: false },
       "/operator/warranty-claims",
     );
 
@@ -554,7 +554,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
 
   it("/operator/warranty-claims/c1：详情页下质保项仍是当前项，其余项都不高亮（finance）", () => {
     const html = renderLayout(
-      { lang: "en", userId: "operator-1", isFinance: true },
+      { lang: "en", operatorName: "operator-1", isFinance: true },
       "/operator/warranty-claims/c1",
     );
 
@@ -578,7 +578,7 @@ describe("/operator 外壳渲染（zh-CN）", () => {
     const html = renderLayout(
       {
         lang: "zh-CN",
-        userId: "operator-2",
+        operatorName: "operator-2",
         isFinance: false,
       },
       "/operator/categories",
@@ -586,7 +586,7 @@ describe("/operator 外壳渲染（zh-CN）", () => {
 
     expect(html).not.toContain("打款与对账");
     expect(html).toContain("普通");
-    expect(html).toContain("运营 2");
+    expect(headerNameSpan(html)).toBe("operator-2");
     expect(html).toContain("配置");
     // Jobs 入口两档 Operator 都显示（#840）。
     expect(html).toContain("工单");
@@ -600,7 +600,7 @@ describe("/operator 外壳渲染（zh-CN）", () => {
     const html = renderLayout(
       {
         lang: "zh-CN",
-        userId: "operator-1",
+        operatorName: "operator-1",
         isFinance: true,
       },
       "/operator/categories",
@@ -625,7 +625,7 @@ describe("/operator 外壳渲染：顶栏退出登录按钮（#1480 拆 3/4，#1
     "%s：页头有唯一的「%s」按钮（isFinance=%s），所在表单原生 POST /logout",
     (lang, label, isFinance) => {
       const html = renderLayout(
-        { lang, userId: isFinance ? "operator-1" : "operator-2", isFinance },
+        { lang, operatorName: isFinance ? "operator-1" : "operator-2", isFinance },
         "/operator/jobs",
       );
 
@@ -652,4 +652,37 @@ describe("/operator 外壳渲染：顶栏退出登录按钮（#1480 拆 3/4，#1
       expect(html.indexOf("</header>")).toBeGreaterThan(formAt);
     },
   );
+});
+
+// 顶栏名字（#1536 3/3）：布局 loader 算好 operatorName（displayName → 种子
+// 预置名 → id，loader 侧的映射在 operator.test.ts），外壳只负责把它显示在
+// 页头。按元素断言：名字是页头里唯一的 span.min-w-0.truncate
+//（app/ui/shell-operator.tsx），不在整页 HTML 里搜字。
+function headerNameSpan(html: string): string {
+  const matches = [...html.matchAll(/<span class="min-w-0 truncate font-medium">([^<]*)<\/span>/g)];
+  expect(matches).toHaveLength(1);
+  return matches[0][1];
+}
+
+describe("/operator 外壳渲染：顶栏 Operator 名字（#1536 3/3）", () => {
+  it("有 displayName：页头名字元素原样显示显示名", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "Ops Alice", isFinance: false },
+      "/operator/jobs",
+    );
+
+    expect(headerNameSpan(html)).toBe("Ops Alice");
+  });
+
+  it("非种子账号没有显示名：页头名字元素显示用户 id 本身，不是 Unknown user", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "b7e6a1c2-3d4e-4f5a-9b8c-1a2b3c4d5e6f", isFinance: true },
+      "/operator/payouts",
+    );
+
+    expect(headerNameSpan(html)).toBe(
+      "b7e6a1c2-3d4e-4f5a-9b8c-1a2b3c4d5e6f",
+    );
+    expect(html).not.toContain("Unknown user");
+  });
 });

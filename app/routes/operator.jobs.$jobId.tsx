@@ -3,9 +3,10 @@
 // 显示需求描述原文、完整地址（送货类含送达地址）、时间窗、价格、下单人
 // 电话（Organization 名下的 Job 显示下单 Member 的电话并标出 Organization
 // 名称），以及当前 Worker 的电话、Tier、Assignment 状态；电话渲染成
-// tel: 链接。名字一栏显示账号姓名，没有姓名时回落 userNameKey（#1031；
+// tel: 链接。名字一栏显示账号姓名，按全站统一口径取（displayName →
+// 种子账号预置名 → 用户 id，#1536；非种子账号不再显示「Unknown user」；
 // ADR 0013：姓名只对 Operator 和本人可见，所以真实姓名只在本 loader
-// 下发，其余页面的 userNameKey 不改）。只读页面，不加 action。
+// 下发）。只读页面，不加 action。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
 // 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须自己挡。
 // 下单 / 接单电话与姓名只在本 loader 下发（不进共享 loader 或命令），
@@ -17,11 +18,12 @@ import type { Route } from "./+types/operator.jobs.$jobId";
 import { requireOperator } from "../auth/session.server";
 import type { AssignmentStatus, Tier } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
-import { t, userNameKey } from "../i18n";
+import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadOperatorJobDetail } from "../operator/job-detail";
+import { userDisplayName } from "../operator/user-names";
 import { Card, CardTitle } from "../ui/card";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
@@ -53,9 +55,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     detail.worker === undefined
       ? null
       : {
-          name:
-            detail.worker.displayName ??
-            t(lang, userNameKey(detail.worker.userId)),
+          name: userDisplayName(
+            lang,
+            detail.worker.userId,
+            detail.worker.displayName,
+          ),
           phone: detail.worker.phone,
           tierKey: `operator.tiers.tier.${detail.worker.tier}`,
           assignmentStatus: detail.worker.assignmentStatus,
@@ -69,9 +73,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     timeWindow: formatTimeWindow(detail.timeWindow, lang),
     price: formatNzd(detail.price, lang),
     status: detail.status,
-    placedByName:
-      detail.placedBy.displayName ??
-      t(lang, userNameKey(detail.placedBy.userId)),
+    placedByName: userDisplayName(
+      lang,
+      detail.placedBy.userId,
+      detail.placedBy.displayName,
+    ),
     placedByPhone: detail.placedBy.phone,
     organizationName: detail.placedBy.organizationName ?? null,
     // 没有当前 Worker 时为 null：组件整块不渲染 Worker 区块。

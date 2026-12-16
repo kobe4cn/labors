@@ -31,9 +31,10 @@ import { getServerChat } from "../core/chat.server";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t, userNameKey } from "../i18n";
+import { t } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { userDisplayName } from "../operator/user-names";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -102,8 +103,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   return {
     lang,
     role: user.role,
-    // Operator 外壳的顶栏显示名与侧栏入口要用。
-    userId: user.id,
+    // Operator 外壳的顶栏显示名与侧栏入口要用；只给 Operator 下发本人
+    // 名字（displayName → 种子预置名 → id，同 #1396 打款页），其余角色
+    // 不用（外壳不是 Operator 的，下发也用不上，ADR 0013）。
+    operatorName:
+      user.role === "operator"
+        ? userDisplayName(lang, user.id, user.displayName)
+        : null,
     isFinance: user.operatorPermission === "finance",
     canSend: isParty && !readOnly,
     readOnly,
@@ -188,7 +194,7 @@ export default function AssignmentChatPage() {
   const {
     lang,
     role,
-    userId,
+    operatorName,
     isFinance,
     canSend,
     readOnly,
@@ -327,11 +333,13 @@ export default function AssignmentChatPage() {
       </RequesterShell>
     );
   }
+  // 走到这里只剩 Operator（上面已分走 worker / requester），loader 也只在
+  // Operator 角色下发名字；?? "" 只是给类型收口的兜底，正常不会渲染空名。
   return (
     <OperatorShell
       nav={operatorNavItems(lang, isFinance)}
       activeKey="config"
-      operatorName={t(lang, userNameKey(userId))}
+      operatorName={operatorName ?? ""}
       permissionLabel={t(
         lang,
         isFinance
