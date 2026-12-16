@@ -31,6 +31,7 @@ import {
   localDayKey,
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
+import { tierForWorker } from "../app/core/tier";
 import { moveJobStartToSoon, pool, repo, warrantyClaims } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
@@ -11501,6 +11502,124 @@ test.describe.serial("主链路", () => {
       );
     } finally {
       await requester.setViewportSize(originalViewport);
+    }
+  });
+
+  // 签到定位 10 秒超时（#1403）：getCurrentPosition 换成什么都不做的
+  // stub（success / error 都不回调，模拟权限框一直没人理——真实 API 的
+  // timeout 在权限框开着时不开始计时），页面不能永远停在「正在获取
+  // 定位」，10 秒兜底到点后按「未提供定位」提交一次、提交成功。独立
+  // 新工单（自己的单，不动主链路的 assignmentId）。用 worker-1 抢：
+  // worker-2 到这一步已因三次 Abandonment 被可靠性暂停（#898）。
+  test("签到定位权限框被忽略时 10 秒后按未提供定位提交（#1403）", async () => {
+    const page = await workerPage!.context().newPage();
+    // 链末 worker-1 的进行中单恰好顶满档位并发上限（前面步骤留下的
+    // checkedIn / evidenceSubmitted 单收尾时还在进行中状态），直接抢会
+    // 撞 concurrencyLimit（#482）。按 worker-1 当时的档位放宽 1 个名额
+    // 再抢，finally 里按读到的原值写回（run.ts 清场本来也会按起场快照
+    // 恢复 tier_rules，这里写回让测试自己不留痕迹）。
+    let restoredTier: string | undefined;
+    let restoredMax: number | undefined;
+    try {
+      await page.addInitScript(() => {
+        // Playwright 拿不到带文件的 multipart 请求体（postDataBuffer 为
+        // null），所以在页面里包一层 fetch，记下每次提交的 location.lat。
+        const seen: (string | null)[] = [];
+        (window as unknown as { __locationLats: typeof seen }).__locationLats =
+          seen;
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          // React Router 提交时传的是带 FormData 请求体的 Request。
+          if (input instanceof Request && input.method === "POST") {
+            const lat = (await input.clone().formData()).get("location.lat");
+            seen.push(typeof lat === "string" ? lat : null);
+          }
+          return originalFetch(input, init);
+        };
+        Object.defineProperty(Navigator.prototype, "geolocation", {
+          configurable: true,
+          get: () => ({
+            getCurrentPosition(
+              _success: PositionCallback,
+              _error?: PositionErrorCallback | null,
+            ) {},
+          }),
+        });
+      });
+
+      const timeoutJob = await publishE2eJob(
+        "requester-1",
+        "E2E check-in location timeout job",
+      );
+      const tier = await tierForWorker(repo, "worker-1", new Date());
+      const currentMax = tier.rule?.maxConcurrentAssignments;
+      if (currentMax === undefined) {
+        throw new Error("读不到 worker-1 档位的并发上限");
+      }
+      await pool.query(
+        "update tier_rules set max_concurrent_assignments = $1 where tier = $2",
+        [currentMax + 1, tier.tier],
+      );
+      restoredTier = tier.tier;
+      restoredMax = currentMax;
+      const timeoutAssignment = await grab("worker-1", timeoutJob.id);
+      // 不挪开始时间的话签到按钮置灰（#1619）：先把 Time Window 挪近，
+      // 刷新后按钮可用，再选照片、点签到。
+      await moveJobStartToSoon(timeoutJob.id);
+      await page.goto(`/worker/assignments/${timeoutAssignment.id}`);
+      const submittedLats = () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __locationLats: (string | null)[] })
+              .__locationLats,
+        );
+
+      // 开工前照片要够 Category 的最少张数（general-repair 是 2，#408）：
+      // 只选 1 张签到会被 Core 按 tooFewPhotos 整单拒 400。选照片要在
+      // hydrate 翻面之后：本用例的页面是 newPage 新开的，SSR 首帧渲染的
+      // 还是翻面前的原生 input，按钮可点不代表翻面完成——文件若设在翻面
+      // 前的原生 input 上，翻面重建后已选文件整个丢掉，10 秒兜底提交就
+      // 成了空照片（服务端按 photo required 拒 400）。「Take photo」文案
+      // 只有翻面后的控件才有（写法同 #411 用例）。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page
+        .getByLabel("Photo before starting")
+        .setInputFiles([
+          PLACEHOLDER_JPEG_PHOTO,
+          { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
+        ]);
+      await expect(page.getByText("Photos taken: 2 photos")).toBeVisible();
+      const checkInButton = page.getByRole("button", {
+        name: "Check in",
+        exact: true,
+      });
+      await expect(checkInButton).toHaveCount(1);
+      await expect(checkInButton).toBeEnabled();
+      await checkInButton.click();
+      // 按钮立刻进入「正在获取定位」并禁用（防双击），不会直接提交。
+      const gettingLocation = page.getByRole("button", {
+        name: "Getting location…",
+      });
+      await expect(gettingLocation).toHaveCount(1);
+      await expect(gettingLocation).toBeDisabled();
+      // stub 永不回调：10 秒兜底到点后按未提供定位提交，只有一次、不带
+      // 坐标（poll 的 timeout 要盖过 10 秒兜底）。
+      await expect.poll(submittedLats, { timeout: 15_000 }).toEqual([""]);
+      // 提交成功：签到表单被完工表单替换，「正在获取定位」消失，
+      // Timeline 推进到「提交完工凭证」。
+      await expect(gettingLocation).toHaveCount(0);
+      await expect(checkInButton).toHaveCount(0);
+      const items = page.locator("ol li");
+      await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+      expect(await submittedLats()).toEqual([""]);
+    } finally {
+      if (restoredTier !== undefined && restoredMax !== undefined) {
+        await pool.query(
+          "update tier_rules set max_concurrent_assignments = $1 where tier = $2",
+          [restoredMax, restoredTier],
+        );
+      }
+      await page.close();
     }
   });
 
