@@ -153,7 +153,10 @@ export interface WorkerProfileRepository {
    * 写入时加密（以 userId 作 AAD）并写掩码（#1461）：账号不是规范化后的
    * 值时抛错、不写入。返回值同样只带掩码、不带完整账号（#1463）。用户
    * 不存在时抛错，错误信息只带 userId，不带账号、户名，也不挂底层 cause
-   * （数据库报错带查询参数）。
+   * （数据库报错带查询参数）。用户不存在且账号也不规范时，两个实现的
+   * 报错不同（#1646）：PG 先加密（见 postgres-repository 的实现），报的
+   * 是加密错误；InMemory 先查 users，报的是 user not found。契约只共有的
+   * 部分能断言：两者都抛错、不写入，错误里不带账号和户名。
    */
   saveWorkerBankAccount(
     account: WorkerBankAccountInput,
@@ -166,7 +169,9 @@ export interface WorkerProfileRepository {
    * accountNumber 是解密后的完整账号。完整账号只有这一个读取入口（#1463）：
    * 只给财务路由和付款文件生成用，页面和别的调用方用 get / list 的掩码。
    * 一次查询读完，查库次数不随行数增长；回填前的旧行（密文列为空）回退到
-   * 明文列。密钥不对、密文被改动时抛错：固定文案，不带账号，也不挂 cause。
+   * 明文列；密文和明文两列都有值且不一致时，以密文解出来的为准（#1646，
+   * 明文列只是回填前的遗留）。密钥不对、密文被改动时抛错：固定文案，
+   * 不带账号，也不挂 cause。
    * 顺序不做保证，调用方别依赖。
    */
   listWorkerBankAccountsForPayout(): Promise<WorkerBankAccountForPayout[]>;
