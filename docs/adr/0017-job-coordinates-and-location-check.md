@@ -8,6 +8,10 @@
 - **列表距离**：Worker 接单列表显示“约 X km”，可按距离排序（#1510）。
 - **定位核对**：Check-in、取货、完工时，算出 Worker 定位到 Job 地址的距离，超过 500 米记为 Location Mismatch（见 GLOSSARY）。**只提示、不拦截**。
 
+## 返修单被指派人（2026-12-16，#1596）
+
+「成交后给接单 Worker」扩展到返修单（质保 Claim 另派，GLOSSARY「返修」）的**被指派人**：返修要上门，没有门牌地址做不了，和原 Grab 时给地址是同一个道理。返修单进行中（assigned / submitted）时，Job 主地址（街道、城区、城市、邮编）连同「在地图中打开」链接下发给被指派的 Worker；返修单结束（completed / timedOut / cancelled）后收回，只剩 suburb。地址已按 90 天保留期清除时只显示 suburb，并提示「地址已按保留期清除，请联系运营」——被另派的 Worker 和 Requester 之间没有聊天（聊天挂在 Assignment 上），只能经运营联系。送货类的送达地址（dropoff*）不在这一条里，见 #1682。[ADR 0009](0009-service-area-suburb-centroids.md)、#40 对**原 Worker** 不变：Acceptance 之后原 Worker 仍只剩 suburb。
+
 ## Job 坐标从哪来
 
 - 发布页选中联想地址后，表单把 AddressFinder 的地址 id 一起提交。**服务端发布时自己再查一次详情**：查回来的街道、suburb、postcode 和提交的一致，才把坐标存进 Job。送货类的取货、送达地址分别处理。
@@ -28,7 +32,7 @@
 
 ## 保存期限
 
-Job 坐标和门牌地址一样是隐私数据，跟 Check-in 定位走同一条规则（`app/core/location-retention.ts`）：Acceptance 或 Dispute 结案满 90 天后清空。坐标和地址一样，不进日志和错误信息。
+Job 坐标和门牌地址一样是隐私数据，跟 Check-in 定位走同一条规则（`app/core/location-retention.ts`）：Acceptance 或 Dispute 结案满 90 天后清空。坐标和地址一样，不进日志和错误信息。目前该模块只清 Assignment 定位，Job 坐标和门牌地址的 90 天清空尚未实现；实现前，地址被清空的分支按「Job 读不到 addressStreet」判定（#1596）。
 
 ## 考虑过的其他方案
 
