@@ -182,7 +182,8 @@ function stubPhotoEnv(missing: Record<string, string> = {}): void {
  */
 function stubWebCoreEnv(missing: Record<string, string> = {}): void {
   const values: Record<string, string> = {
-    DATABASE_URL: "postgres://entry-test-db:entry-test-db@localhost:5432/entry-test-db",
+    DATABASE_URL:
+      "postgres://entry-test-db:entry-test-db@localhost:5432/entry-test-db",
     SESSION_SECRET: "entry-test-session-secret",
     APP_ORIGIN: "https://entry-test.example",
   };
@@ -759,7 +760,7 @@ describe("生产环境启动即校验 Web 核心配置（#1711）", () => {
     ["只有空白", " \t "],
     ["前后带空白", " https://entry-test.example "],
   ])(
-    "APP_ORIGIN $label：import 即 reject（不是纯 origin），错误不含原值",
+    "APP_ORIGIN %s：import 即 reject（不是纯 origin），错误不含原值",
     async (_label, value) => {
       vi.resetModules();
       stubOtherStartupConfig();

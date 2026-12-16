@@ -112,7 +112,13 @@ const SMOKE_SESSION_SECRET = "smoke-prod-test-session-secret";
  * 的启动判定（#1711）放行、/login 的 POST 才连库失败。不能给空串：空串会让
  * 所有 startExpectingExit 用例的报错清单多出「未设置 DATABASE_URL」一条。
  */
-const PLACEHOLDER_DATABASE_URL = "postgres://placeholder@localhost:5432/placeholder";
+const PLACEHOLDER_DATABASE_URL =
+  "postgres://placeholder@localhost:5432/placeholder";
+/**
+ * 实际传给子进程的连接串：宿主机配了（含 CI 的真实库）就用它，没配或是空串
+ * 就用占位串。口径同 [3/10] 的 hasDatabase（Boolean），日志泄露检查也查它。
+ */
+const SMOKE_DATABASE_URL = process.env.DATABASE_URL || PLACEHOLDER_DATABASE_URL;
 /** [6/10] 给生产服务设的支付替身开关的值：带标记，断言日志不回显它。 */
 const SMOKE_FAKE_GATEWAY_MARKER = "smoke-payment-gateway-marker";
 /** [6/10] 给生产服务设的、格式不对的银行账号加密密钥：带标记，断言日志不回显它。 */
@@ -309,7 +315,7 @@ class ProdServer {
           SESSION_SECRET: SMOKE_SESSION_SECRET,
           // 宿主机没配 DATABASE_URL 时给占位连接串（#1711）：Web 核心配置的
           // 启动判定要查它，空串会让服务启动即退出。
-          DATABASE_URL: process.env.DATABASE_URL ?? PLACEHOLDER_DATABASE_URL,
+          DATABASE_URL: SMOKE_DATABASE_URL,
           AWS_SMS_REGION: "ap-southeast-2",
           AWS_SMS_ACCESS_KEY_ID: "smoke-fake",
           AWS_SMS_SECRET_ACCESS_KEY: "smoke-fake-secret",
@@ -1311,7 +1317,9 @@ async function main(): Promise<void> {
         !login.body.includes("    at "),
       `响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
     );
-    console.log("  （本环境没有 DATABASE_URL：Web 进程拿到占位连接串，/login 的 500 来自连不上库）");
+    console.log(
+      "  （本环境没有 DATABASE_URL：Web 进程拿到占位连接串，/login 的 500 来自连不上库）",
+    );
   }
 
   // 兜底路由（#222）：静态资源不被 splat 吞掉、未匹配地址 404 跟随语言、
@@ -1446,7 +1454,9 @@ async function main(): Promise<void> {
   // Web 核心配置缺了启动即退出（#1711）：APP_ORIGIN、SESSION_SECRET 缺了
   // 不再是「先启动、第一个请求才 500」，而是 react-router-serve 加载 build
   // 时统一判定就抛错、进程以退出码 1 退出。
-  console.log('[4/10] APP_ORIGIN 为空串的服务（#1711：Web 核心配置缺了启动即退出）');
+  console.log(
+    "[4/10] APP_ORIGIN 为空串的服务（#1711：Web 核心配置缺了启动即退出）",
+  );
   const emptyOrigin = await ProdServer.startExpectingExit(
     'server(APP_ORIGIN="")',
     await freePort(),
@@ -1463,13 +1473,13 @@ async function main(): Promise<void> {
     emptyOrigin.log(),
   );
   check(
-    "日志不含任何已配变量的值（SESSION_SECRET、占位连接串）",
+    "日志不含任何已配变量的值（SESSION_SECRET、DATABASE_URL）",
     !emptyOrigin.hasLogged(SMOKE_SESSION_SECRET) &&
-      !emptyOrigin.hasLogged(PLACEHOLDER_DATABASE_URL),
+      !emptyOrigin.hasLogged(SMOKE_DATABASE_URL),
     emptyOrigin.log(),
   );
 
-  console.log('[4/10] SESSION_SECRET 为空串的服务（#1711）');
+  console.log("[4/10] SESSION_SECRET 为空串的服务（#1711）");
   const emptySecret = await ProdServer.startExpectingExit(
     'server(SESSION_SECRET="")',
     await freePort(),

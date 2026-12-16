@@ -1013,9 +1013,7 @@ describe("Web 核心配置：生产 Web 要求 DATABASE_URL、SESSION_SECRET、A
   };
 
   /** 生产 Web 的 env：其余必填项和银行密钥都配好，再叠上 Web 核心三项与用例覆盖。 */
-  function evaluateProductionWeb(
-    env: Record<string, string | undefined> = {},
-  ) {
+  function evaluateProductionWeb(env: Record<string, string | undefined> = {}) {
     return evaluateExternalServices({
       production: true,
       web: true,
@@ -1099,16 +1097,19 @@ describe("Web 核心配置：生产 Web 要求 DATABASE_URL、SESSION_SECRET、A
     ["只有空白", "  "],
     ["前后带空白", " https://app.example "],
     ["非 ASCII 近形字符（全角句点）", "https://app．example"],
-  ])("生产 Web + APP_ORIGIN %s：拒绝（不是纯 origin），报错不含原值", (_label, value) => {
-    const verdict = evaluateProductionWeb({ APP_ORIGIN: value });
+  ])(
+    "生产 Web + APP_ORIGIN %s：拒绝（不是纯 origin），报错不含原值",
+    (_label, value) => {
+      const verdict = evaluateProductionWeb({ APP_ORIGIN: value });
 
-    expect(verdict).toEqual({
-      ok: false,
-      errors: [APP_ORIGIN_NOT_ORIGIN_MESSAGE],
-    });
-    // 报错不回显原值（APP_ORIGIN 的原值不该进启动日志）。
-    expect(JSON.stringify(verdict)).not.toContain(value);
-  });
+      expect(verdict).toEqual({
+        ok: false,
+        errors: [APP_ORIGIN_NOT_ORIGIN_MESSAGE],
+      });
+      // 报错不回显原值（APP_ORIGIN 的原值不该进启动日志）。
+      expect(JSON.stringify(verdict)).not.toContain(value);
+    },
+  );
 
   it("生产 Web + 三项都配好：放行（其余必填项、银行密钥也齐时）", () => {
     expect(evaluateProductionWeb()).toEqual(OK);
