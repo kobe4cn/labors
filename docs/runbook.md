@@ -393,9 +393,9 @@ metric filter（oneoff 任务也写 scheduler 组），聚合计数；5 分钟�
 ### 告警 `[ops-alert] stripe-collection-disabled`
 
 发布 Job 收款的开关因配置错误（不是没配全）被关掉，每个被拒的发布请求
-一行，落在 web 组。`reason=` 的取值与处理见[「告警
-`[ops-alert] stripe-collection-disabled`」](#告警-ops-alert-stripe-collection-disabled)
-一节。第一步处理：按告警里的 `reason=` 换上正确的 live 密钥并重启 Web
+一行，落在 web 组。`reason=` 的取值与处理见「Stripe 收款配置（#1180）」下的[「告警
+`[ops-alert] stripe-collection-disabled`」](#告警-ops-alert-stripe-collection-disabled-1)
+一节（与本小节同名，GitHub 给后出现的那个加 `-1` 后缀）。第一步处理：按告警里的 `reason=` 换上正确的 live 密钥并重启 Web
 实例，让 Requester 重新发布一次确认恢复。
 
 ### 告警 `[ops-alert] stripe-webhook-signature-invalid`
