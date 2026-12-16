@@ -551,9 +551,8 @@ function payoutFromRow(row: PayoutRow): Payout {
   };
 }
 
-// 掩码行（#1722）：完整账号不出现在返回值里。迁移 0066 没有回填，
-// 掩码列可空，所以老行回退到从明文列现算；#1723 删明文列时一并删掉
-// 这个回退。
+// 掩码行（#1722）：完整账号不出现在返回值里。掩码列在迁移 0067 起为
+// NOT NULL，直接读列。
 function payoutLineFromRow(row: PayoutLineRow): PayoutBatchLine {
   return {
     id: row.id,
@@ -564,22 +563,26 @@ function payoutLineFromRow(row: PayoutLineRow): PayoutBatchLine {
     recovered: row.recovered,
     status: row.status,
     accountName: row.accountName,
-    accountNumberMasked:
-      row.accountNumberMasked ?? maskNzBankAccount(row.accountNumber),
+    accountNumberMasked: row.accountNumberMasked,
     payableEntryIds: row.payableEntryIds,
   };
 }
 
-// 完整账号只给 getPayoutBatch（ADR 0015）：本票仍读明文列，#1723 改成
-// 解密。
+// 完整账号只给 getPayoutBatch（ADR 0015）：从密文列解出，以该行
+// worker_id 作 AAD。解密失败的错误原样抛出（同
+// workerBankAccountForPayoutFromRow）——加密模块的固定文案不带账号，
+// 包装时也别把 userId 或账号拼进去。
 function payoutExportLineFromRow(row: PayoutLineRow): PayoutBatchLineForExport {
   return {
     ...payoutLineFromRow(row),
-    accountNumber: row.accountNumber,
+    accountNumber: decryptBankAccountNumber(
+      row.workerId,
+      row.accountNumberCiphertext,
+    ),
   };
 }
 
-// Worker 读法（#1704）：完整账号只在转换里用于算掩码，不进返回值。
+// Worker 读法（#1704）：完整账号不进返回值，掩码直接读掩码列。
 function workerPayoutLineFromRow(
   row: PayoutLineRow,
   payoutAt: Date,
@@ -593,8 +596,7 @@ function workerPayoutLineFromRow(
     amount: row.amount,
     recovered: row.recovered,
     status: row.status,
-    accountNumberMasked:
-      row.accountNumberMasked ?? maskNzBankAccount(row.accountNumber),
+    accountNumberMasked: row.accountNumberMasked,
     payableEntryIds: row.payableEntryIds,
     payoutAt,
     payoutSeq,
@@ -2205,8 +2207,7 @@ export class PostgresRepository implements Repository {
               recovered: line.recovered,
               status: "pending" as const,
               accountName: line.accountName,
-              // 明文列照写（expand 阶段，#1719）：删明文列在 contract 票。
-              accountNumber: line.accountNumber,
+              // 建批只写密文和掩码（迁移 0067 起没有明文列）。
               accountNumberCiphertext: line.accountNumberCiphertext,
               accountNumberMasked: line.accountNumberMasked,
               payableEntryIds: line.payableEntryIds,

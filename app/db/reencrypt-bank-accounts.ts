@@ -1,7 +1,6 @@
-// 银行账号的应用层加密（ADR 0015）：密钥轮换后手动用当前密钥重新加密，
-// 并把 payout_lines 的明文行回填成密文加掩码（#1721）。只给手动 CLI
-// （npm run db:reencrypt-bank-accounts）调用，Web 进程和调度进程都不跑它
-//（#1329 的 decided：轮换只做手动脚本）。
+// 银行账号的应用层加密（ADR 0015）：密钥轮换后手动用当前密钥重新加密
+//（#1645、#1721）。只给手动 CLI（npm run db:reencrypt-bank-accounts）
+// 调用，Web 进程和调度进程都不跑它（#1329 的 decided：轮换只做手动脚本）。
 //
 // 两张表逐行处理，每批 500 行：worker_bank_accounts 按 user_id 游标、
 // payout_lines 按行 id 游标推进。
@@ -10,10 +9,9 @@
 //   回填的来源；密文版本不是当前版本的行先解密密文、再用当前密钥重新
 //   加密，同时按解密明文重算掩码（掩码必须用 maskNzBankAccount 算——
 //   PG 读取原样信任非空的掩码列，写错会直接显示在「我的设置」页上）。
-// - payout_lines（#1721，迁移 0066 加的可空密文列与掩码列）：密文为
-//   NULL 的旧行用明文列回填成密文加掩码（明文列不动，删明文列的迁移在
-//   回填跑完之后才能上）；密文版本不是当前版本的行轮换，掩码不变
-//  （掩码与版本无关，建批时已按当时的明文算好）。
+// - payout_lines（#1721 建，#1762 去掉回填）：同样只处理密文列——明文列
+//   account_number 已在迁移 0067 删除；密文版本不是当前版本的行轮换，
+//   掩码不变（掩码与版本无关，建批时已按当时的明文算好）。
 // 每行的读和写在同一个事务里完成，先 FOR UPDATE 锁行、加锁后重新判断
 //（Web 端可能并发重写这一行）。失败（密文格式不对、密钥版本没配置、
 // 加解密失败）计入 failed 不中断整批。
@@ -39,10 +37,9 @@ export interface ReencryptBankAccountsResult {
     /** 处理失败的行的 userId，按处理顺序排列。 */
     failed: string[];
   };
-  /** payout_lines 的回填与轮换结果（#1721）。 */
+  /** payout_lines 的轮换结果（#1721）。 */
   payoutLines: {
     rotated: number;
-    backfilled: number;
     /** 处理失败的行的 id（payout_lines.id），按处理顺序排列。 */
     failed: string[];
   };
@@ -55,9 +52,6 @@ export const REENCRYPT_BATCH_SIZE = 500;
 type RowPlan =
   | { action: "skip" }
   | { action: "rotate"; ciphertext: string };
-
-/** payout_lines 锁行后重新判断的结论：backfill 用明文列补密文（#1721）。 */
-type PayoutRowPlan = RowPlan | { action: "backfill" };
 
 /**
  * 一行怎么处理（纯判断，不碰库）：密文版本不是当前版本轮换——密文格式
@@ -73,20 +67,6 @@ export function planBankAccountRow(
     return { action: "rotate", ciphertext };
   }
   return { action: "skip" };
-}
-
-/**
- * payout_lines 一行怎么处理（纯判断，不碰库；#1721）：密文为 NULL 走回填，
- * 其余与 planBankAccountRow 相同。
- */
-export function planPayoutLineRow(
-  ciphertext: string | null,
-  currentVersion: number,
-): PayoutRowPlan {
-  if (ciphertext === null) {
-    return { action: "backfill" };
-  }
-  return planBankAccountRow(ciphertext, currentVersion);
 }
 
 export async function reencryptBankAccounts(
@@ -105,7 +85,7 @@ export async function reencryptBankAccounts(
 
   const result: ReencryptBankAccountsResult = {
     bankAccounts: { rotated: 0, failed: [] },
-    payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+    payoutLines: { rotated: 0, failed: [] },
   };
   const client = await pool.connect();
   try {
@@ -127,15 +107,13 @@ export async function reencryptBankAccounts(
       }
       cursor = candidates.rows[candidates.rows.length - 1].user_id;
     }
-    // payout_lines（#1721）：候选条件要带 IS NULL——只写 NOT LIKE 时对
-    // NULL 的判断结果是 NULL，要回填的行会被漏掉。游标按行 id（text 的
-    // uuid）字符串推进。
+    // payout_lines（#1721，#1762 起与 worker_bank_accounts 同一候选条件）。
+    // 游标按行 id（text 的 uuid）字符串推进。
     let payoutCursor = "";
     while (true) {
       const candidates = await client.query<{ id: string }>(
         `SELECT id FROM payout_lines
-         WHERE (account_number_ciphertext IS NULL
-                OR account_number_ciphertext NOT LIKE 'v' || $1 || ':%')
+         WHERE account_number_ciphertext NOT LIKE 'v' || $1 || ':%'
            AND id > $2
          ORDER BY id
          LIMIT $3`,
@@ -160,7 +138,7 @@ export async function reencryptBankAccounts(
     `worker_bank_accounts：已轮换 ${result.bankAccounts.rotated} 行，失败 ${result.bankAccounts.failed.length} 行`,
   );
   log(
-    `payout_lines：已轮换 ${result.payoutLines.rotated} 行，回填 ${result.payoutLines.backfilled} 行，失败 ${result.payoutLines.failed.length} 行`,
+    `payout_lines：已轮换 ${result.payoutLines.rotated} 行，失败 ${result.payoutLines.failed.length} 行`,
   );
   return result;
 }
@@ -239,9 +217,11 @@ async function processRow(
 
 /**
  * payout_lines 一行的完整处理（#1721，照 processRow）：事务里 FOR UPDATE
- * 锁行、重新判断、加密、写库。加密失败计入 failed 继续下一行；数据库
+ * 锁行、重新判断、加解密、写库。加解密失败计入 failed 继续下一行；数据库
  * 报错不接（错误信息会带完整账号），抛给上层中断整轮。AAD 用该行的
- * worker_id（与 savePayoutWithLines 建批双写一致）。
+ * worker_id（与 savePayoutWithLines 建批一致）。轮换只写密文列：掩码不变
+ * （掩码与版本无关，建批时已算好；与 bank_accounts 的轮换不同，那里按
+ * 解出的明文重算）。
  */
 async function processPayoutLineRow(
   client: PoolClient,
@@ -255,10 +235,9 @@ async function processPayoutLineRow(
   try {
     const locked = await client.query<{
       worker_id: string;
-      account_number: string;
-      account_number_ciphertext: string | null;
+      account_number_ciphertext: string;
     }>(
-      `SELECT worker_id, account_number, account_number_ciphertext
+      `SELECT worker_id, account_number_ciphertext
        FROM payout_lines WHERE id = $1 FOR UPDATE`,
       [lineId],
     );
@@ -269,7 +248,7 @@ async function processPayoutLineRow(
       committed = true;
       return;
     }
-    const plan = planPayoutLineRow(
+    const plan = planBankAccountRow(
       row.account_number_ciphertext,
       currentVersion,
     );
@@ -278,21 +257,13 @@ async function processPayoutLineRow(
       committed = true;
       return;
     }
-    // 加密在写库之前：抛的都是加密模块的固定文案（不带账号、密文、
-    // 密钥），按行计入 failed、不中断整批。回填从明文列加密；轮换以
-    // 密文为准：先解密、再用当前密钥重新加密。
+    // 加解密在写库之前：抛的都是加密模块的固定文案（不带账号、密文、
+    // 密钥），按行计入 failed、不中断整批。以密文为准：先解密、再用
+    // 当前密钥重新加密。
     let ciphertext: string;
-    let masked: string | undefined;
     try {
-      if (plan.action === "backfill") {
-        // 先加密再算掩码：加密把非规范明文挡掉，掩码只收得到规范值
-        //（同 savePayoutWithLines）。
-        ciphertext = encryptBankAccountNumber(row.worker_id, row.account_number);
-        masked = maskNzBankAccount(row.account_number);
-      } else {
-        const plaintext = decryptBankAccountNumber(row.worker_id, plan.ciphertext);
-        ciphertext = encryptBankAccountNumber(row.worker_id, plaintext);
-      }
+      const plaintext = decryptBankAccountNumber(row.worker_id, plan.ciphertext);
+      ciphertext = encryptBankAccountNumber(row.worker_id, plaintext);
     } catch (cryptoError) {
       result.payoutLines.failed.push(lineId);
       // 这里接住的只有加解密模块抛的错误，它们的 message 都是模块里的固定
@@ -305,24 +276,13 @@ async function processPayoutLineRow(
       committed = true;
       return;
     }
-    if (plan.action === "backfill") {
-      // 只写密文列和掩码列：明文列 account_number 不动（删明文列的迁移在
-      // 回填之后）。
-      await client.query(
-        `UPDATE payout_lines
-         SET account_number_ciphertext = $2, account_number_masked = $3
-         WHERE id = $1`,
-        [lineId, ciphertext, masked],
-      );
-      result.payoutLines.backfilled += 1;
-    } else {
-      // 轮换只写密文列：掩码不变（与 bank_accounts 的轮换不同）。
-      await client.query(
-        "UPDATE payout_lines SET account_number_ciphertext = $2 WHERE id = $1",
-        [lineId, ciphertext],
-      );
-      result.payoutLines.rotated += 1;
-    }
+    // 只写密文列：掩码不变。数据库报错直接抛：pg 的 message 会带查询
+    // 参数（完整账号），不能进本模块的输出。
+    await client.query(
+      "UPDATE payout_lines SET account_number_ciphertext = $2 WHERE id = $1",
+      [lineId, ciphertext],
+    );
+    result.payoutLines.rotated += 1;
     await client.query("COMMIT");
     committed = true;
   } finally {

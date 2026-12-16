@@ -763,11 +763,12 @@ export const payouts = pgTable("payouts", {
  * 的 lines 只留旧批次，新批次写空数组。账号存快照：导出文件按建批
  * 那一刻的账号，不随后续改绑付款方式变化（#24）。
  *
- * 应用层加密的 expand 阶段（#1719，照 worker_bank_accounts 的
- * #1377 → #1461）：新加密文列 account_number_ciphertext（以该行
- * worker_id 作 AAD，与 worker_bank_accounts 口径一致）和掩码列
- * account_number_masked，savePayoutWithLines 建批时与明文列一起写。
- * 两列可空：已有行等回填（contract 阶段删明文列在后续票）。
+ * 应用层加密（#1719 → #1723，照 worker_bank_accounts 的
+ * #1377 → #1461 → #1669）：库里只有密文列 account_number_ciphertext
+ * （以该行 worker_id 作 AAD，与 worker_bank_accounts 口径一致）和掩码列
+ * account_number_masked，savePayoutWithLines 建批时写；完整账号只在
+ * getPayoutBatch 这个读法里解出（ADR 0015）。明文列 account_number 已在
+ * 迁移 0067 删除（#1719 的回填先于它，见 #1721）。
  */
 export const payoutLines = pgTable(
   "payout_lines",
@@ -789,12 +790,10 @@ export const payoutLines = pgTable(
       .default("pending"),
     /** 建批那一刻的收款户名快照。 */
     accountName: text("account_name").notNull(),
-    /** 建批那一刻的收款账号快照。 */
-    accountNumber: text("account_number").notNull(),
     /** 完整账号的密文（`v<版本>:<iv>:<tag>:<密文>`），以该行 worker_id 作 AAD。 */
-    accountNumberCiphertext: text("account_number_ciphertext"),
+    accountNumberCiphertext: text("account_number_ciphertext").notNull(),
     /** 页面展示用的掩码（maskNzBankAccount 的结果）。 */
-    accountNumberMasked: text("account_number_masked"),
+    accountNumberMasked: text("account_number_masked").notNull(),
     /** 这一行覆盖的 PAYABLE 账本条目 id。 */
     payableEntryIds: jsonb("payable_entry_ids").$type<string[]>().notNull(),
   },

@@ -470,6 +470,13 @@
       "when": 1797425847511,
       "tag": "0066_noisy_mindworm",
       "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1797443401587,
+      "tag": "0067_drop_payout_lines_plaintext",
+      "breakpoints": true
     }
   ]
 }
