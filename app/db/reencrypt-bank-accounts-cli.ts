@@ -1,11 +1,12 @@
 // npm run db:reencrypt-bank-accounts 的 CLI 入口（#1645 建，#1669 去掉
-// worker_bank_accounts 的回填，#1721 加上 payout_lines 的回填与轮换）：
-// 密钥轮换后手动用当前密钥重新加密 worker_bank_accounts 的密文，并把
-// payout_lines 的明文行回填成密文加掩码、旧密文行轮换。只手动执行，Web
-// 进程和调度进程都不跑它。要在带开发依赖的仓库检出里执行（生产镜像没有
-// tsx 和 app/ 源码），跑法见 docs/runbook.md
-// 「Worker 银行账号加密：密钥轮换、部署顺序与回滚（#1329、#1669）」一节。
-// 旧版 CLI 不认识 payout_lines，生产回填必须用带 #1721 的版本跑。
+// worker_bank_accounts 的回填，#1721 加过 payout_lines 的回填，#1762 又随
+// 迁移 0067 删明文列去掉）：只做密钥轮换——密钥轮换后手动用当前密钥重新
+// 加密 worker_bank_accounts 和 payout_lines 两张表的密文，不再回填。只
+// 手动执行，Web 进程和调度进程都不跑它。要在带开发依赖的仓库检出里执行
+//（生产镜像没有 tsx 和 app/ 源码），跑法见 docs/runbook.md
+// 「Worker 银行账号加密：密钥轮换、部署顺序与回滚（#1329、#1669）」一节；
+// payout_lines 上线（迁移 0067）之前的回填步骤见同节
+//「payout_lines：部署 0067 之前（一次性）」小节。
 import { reencryptBankAccounts } from "./reencrypt-bank-accounts";
 
 import { closeServerRepository, getServerPool } from "./repository.server";

@@ -166,11 +166,14 @@ export interface WorkerProfileRepository {
   listWorkerBankAccounts(): Promise<WorkerBankAccount[]>;
   /**
    * 唯一的解密读取入口（#1461，ADR 0015）：一次查出全部 Worker 银行账户，
-   * accountNumber 是解密后的完整账号。完整账号只有这一个读取入口（#1463）：
-   * 只给财务路由和付款文件生成用，页面和别的调用方用 get / list 的掩码。
-   * 一次查询读完，查库次数不随行数增长；完整账号从密文解出（#1669 起库里
-   * 只有密文和掩码，没有明文列）。密钥不对、密文被改动时抛错：固定文案，
-   * 不带账号，也不挂 cause。
+   * accountNumber 是解密后的完整账号。完整账号有两个读取入口（#1463）：
+   * Worker 当前账户走这里，只给财务路由和付款文件生成用；打款批次的账号
+   * 快照走 `PayoutBatchRepository.getPayoutBatch`（payout.ts）。页面和
+   * 别的调用方用 get / list 的掩码。
+   * 一次查询读完，查库次数不随行数增长；完整账号从密文解出（#1669 / #1694
+   * 起库里只有密文和掩码，没有明文列：`worker_bank_accounts` 随迁移
+   * `0063`、`payout_lines` 随迁移 `0067` 删列）。密钥不对、密文被改动时
+   * 抛错：固定文案，不带账号，也不挂 cause。
    * 顺序不做保证，调用方别依赖。
    */
   listWorkerBankAccountsForPayout(): Promise<WorkerBankAccountForPayout[]>;

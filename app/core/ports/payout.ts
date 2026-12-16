@@ -155,11 +155,12 @@ export interface PayoutRepository {
    */
   listPayoutLinesForWorker(workerId: string): Promise<WorkerPayoutLine[]>;
   /**
-   * 一个批次和它的行（行按行号排序）；批次不存在时 undefined。这是
-   * 完整账号的唯一读取入口（#1720，ADR 0015）：只给财务批次明细页和
-   * 付款文件 CSV 用，返回的行带完整账号（PayoutBatchLineForExport）。
-   * 只需要行 id 与状态、不需要完整账号的读法走 getPayoutBatchMasked，
-   * 不为它们解密、不把完整账号带出存储。
+   * 一个批次和它的行（行按行号排序）；批次不存在时 undefined。这是批次
+   * 快照里完整账号的唯一读取入口（#1720，ADR 0015）：只给财务批次明细页
+   * 和付款文件 CSV 用，返回的行带完整账号（PayoutBatchLineForExport）；
+   * Worker 当前账户的完整账号走 listWorkerBankAccountsForPayout
+   *（worker-profile.ts）。只需要行 id 与状态、不需要完整账号的读法走
+   * getPayoutBatchMasked，不为它们解密、不把完整账号带出存储。
    */
   getPayoutBatch(
     id: string,

@@ -987,8 +987,10 @@ Worker 收款银行账号的银行 / 支行号范围表内置在
 
 Worker 收款银行账号的完整账号存在 `worker_bank_accounts` 的密文列
 `account_number_ciphertext`（AES-256-GCM，密文自带密钥版本号，见 ADR 0015），
-另有掩码列 `account_number_masked` 给页面显示。迁移 `0063` 之后库里只有
-密文和掩码，没有明文列。密钥的格式、生成命令与存放位置见
+另有掩码列 `account_number_masked` 给页面显示。迁移 `0063` 之后这张表里
+只有密文和掩码，没有明文列。付款批次行 `payout_lines` 也存建批那一刻的
+账号快照（ADR 0015）：迁移 `0067`（#1694、#1762）之后同样只有密文和掩码，
+户名 `account_name` 仍是明文列。密钥的格式、生成命令与存放位置见
 [「上线配置（#1422）」](#上线配置1422)。密钥轮换后要用当前密钥重新加密，跑手动 CLI：
 
 ```sh
@@ -1037,12 +1039,16 @@ npm run db:reencrypt-bank-accounts
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
 - **输出**：只有计数，两张表各一行（`worker_bank_accounts：已轮换 n 行，
-  失败 k 行`、`payout_lines：已轮换 n 行，回填 m 行，失败 k 行`），以及
-  失败行的主键（worker_bank_accounts 是 userId，payout_lines 是行 id）加
-  固定文案，不打账号、密文、密钥。任一张表有失败行时退出码 1。
-- **可以重复执行**：已经是当前版本的行会跳过，重复执行五个计数都是 0。
+  失败 k 行`、`payout_lines：已轮换 n 行，失败 k 行`），以及失败行的主键
+  （worker_bank_accounts 是 userId，payout_lines 是行 id）加固定文案，
+  不打账号、密文、密钥。任一张表有失败行时退出码 1。
+- **可以重复执行**：已经是当前版本的行会跳过，重复执行四个计数都是 0。
 
 ### 部署 0063 之前（一次性）
+
+生产库里还没有银行账号行时（首次部署），第 2 步的回填可以跳过，第 3 步的
+预检 SQL 照跑（结果自然是 0 行）——和下面「删列迁移 0063 的上线方式」一节
+「首次部署时生产库没有数据，迁移和代码一起上线即可」是同一个前提。
 
 迁移 `0063_drop_bank_account_plaintext` 删除明文列 `account_number`。删列
 之前，所有行都必须已经有密文和掩码。当前版本的 CLI 对
@@ -1053,18 +1059,21 @@ npm run db:reencrypt-bank-accounts
 1. 确认生产已经部署过包含迁移 `0061`（加密文列和掩码列）的版本，并配好
    `BANK_ACCOUNT_ENCRYPTION_KEYS`（格式见 `.env.example`；第一项是当前
    加密用的密钥）。
-2. 取上一个版本的检出，带 `NODE_ENV=production` 和生产的
-   `BANK_ACCOUNT_ENCRYPTION_KEYS`（同上面「在哪个环境、怎么执行」）跑
-   回填：
+2. 取上一个版本的检出，带 `NODE_ENV=production`（连接串和密钥的取法见
+   下面的命令，同上面「在哪个环境、怎么执行」）跑回填：
 
    ```sh
    git worktree add ../labors-e2b568f3 e2b568f3
    cd ../labors-e2b568f3
    npm ci
-   NODE_ENV=production DATABASE_URL=<生产库> \
-     BANK_ACCOUNT_ENCRYPTION_KEYS=<生产密钥列表> \
-     npm run db:reencrypt-bank-accounts
+   read -s DATABASE_URL && export DATABASE_URL
+   read -s BANK_ACCOUNT_ENCRYPTION_KEYS && export BANK_ACCOUNT_ENCRYPTION_KEYS
+   NODE_ENV=production npm run db:reencrypt-bank-accounts
    ```
+
+   （连接串和密钥用 `read -s` 读入再 `export`，输入不回显、不进 shell
+   历史；或者照上面「在哪个环境、怎么执行」的 Secrets Manager 片段从密钥
+   管理导出成环境变量，不要写在命令行上。）
 
    旧版本的输出是 `已回填 x 行，已轮换 y 行，失败 z 行`。失败数不为 0 时
    先按旧版本的 runbook 修正失败行再重跑。
@@ -1111,7 +1120,10 @@ npm run db:reencrypt-bank-accounts
 执行迁移前先设锁等待上限：`0063` 的两次 `SET NOT NULL` 和 `DROP COLUMN`
 都要拿 `worker_bank_accounts` 的 ACCESS EXCLUSIVE 锁，整批迁移在一个事务里，
 锁一直持有到提交，碰上长事务时，这张表的
-所有读请求都会排在它后面。迁移用 `npm run db:migrate` 执行，可以通过
+所有读请求都会排在它后面。迁移用 `npm run db:migrate` 执行（就是
+`drizzle-kit migrate`；drizzle-kit 是 devDependency，生产镜像里没有，所以
+迁移和这条 CLI 一样要在带开发依赖的仓库检出里执行，见「在哪个环境、怎么
+执行」；连接串同样不要写在命令行上），可以通过
 `PGOPTIONS` 给这次连接设 `lock_timeout`，等不到锁就失败退出，而不是把读
 请求堵住：
 
@@ -1128,6 +1140,60 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
    同时停止读写它）；新代码稳定之后，下一个版本再删列。任何时刻新旧代码
    都能和库共存，可以滚动上线。
 2. **维护窗口**：停掉 Web 和调度进程，跑迁移，再起新版本。
+
+### payout_lines：部署 0067 之前（一次性）
+
+迁移 `0067_drop_payout_lines_plaintext` 删除 `payout_lines` 的明文列
+`account_number`（#1694、#1762）。删列之前，所有行都必须已经有密文和掩码。
+上线顺序和 `0063` 不同：`0063` 要迁移和不再读写明文列的代码一起上线
+（见上一节），这里走的是上一节「以后再有类似的 contract 迁移」的
+**分两次发布**——先发只加列、带双写的版本（`0066` + #1719），这时明文列
+还在，旧实例只写明文、新实例两个都写，谁都跑得动；等回填补完历史行，最后
+才发删列的 `0067` 和只认密文的新代码。前提同「部署 0063 之前」：生产库里
+还没有 `payout_lines` 行时，第 2 步的回填可以跳过，第 3 步的预检 SQL
+照跑。按顺序：
+
+1. 先部署包含迁移 `0066`（加密文列和掩码列）和建批双写的版本
+   （#1719，`8c1cf930`）：新建的批次行同时写明文和密文、掩码。
+2. 确认双写版本已经**全量上线**（滚动部署完成，没有旧实例还在建批）之后，
+   用**带 `payout_lines` 回填、不含 `0067`** 的版本的 CLI 回填
+   `payout_lines`：用 `5043ea18`（即 `c3e6e08e^`，含 #1721 的回填；当前
+   版本已随 `0067` 去掉回填，更早的版本又不认识这张表）。执行环境同
+   「部署 0063 之前」第 2 步（取 `5043ea18` 的检出、`npm ci`、连接串和
+   密钥用 `read -s` 读入或照「在哪个环境、怎么执行」从密钥管理导出、带
+   `NODE_ENV=production`），不重复。旧版 CLI 认识明文列、按它回填，所以
+   必须在 `0067` 删列**之前**跑。滚动部署期间旧实例新建的行可能只写了
+   明文、漏了密文，重跑可以补上——回填是幂等的，已经有当前版本密文的行
+   会跳过。
+3. 跑预检 SQL，结果必须是 **0 行**（和 `0067` 自带的守卫同一口径，空串
+   也算）：
+
+   ```sql
+   SELECT count(*) FROM payout_lines
+   WHERE account_number_ciphertext IS NULL
+      OR account_number_ciphertext = ''
+      OR account_number_masked IS NULL
+      OR account_number_masked = '';
+   ```
+
+   查出「有密文但掩码为 NULL」的行时，先把这些行的密文置为 NULL（按主键
+   `id` 定位：`UPDATE payout_lines SET account_number_ciphertext = NULL
+   WHERE id IN (...)`），再重跑第 2 步——旧版 CLI 只在密文为空时才从明文
+   列回填并重算掩码，密文非空的行走轮换、不改掩码。
+4. 确认为 0 行之后，才能部署带 `0067` 的版本（迁移和去掉回填的 CLI 一起
+   上线）。漏了这一步也不会丢数据：`0067` 开头有守卫，还有未加密或缺掩码
+   的行时整个迁移报错并回滚，明文列保留（`drizzle-kit migrate` 失败时只
+   返回 exit 1、不一定打印原因，先跑第 3 步的 SQL 排查；守卫的报错文案
+   原文：
+
+   > payout_lines 有未加密或缺掩码的行，先用 0067 之前版本的 npm run
+   > db:reencrypt-bank-accounts 回填；有密文但掩码为 NULL 的行先把密文
+   > 置为 NULL 再重跑，见 docs/runbook.md
+
+   ）。
+
+`0067` 上线之后 CLI 对 `payout_lines` 只做密钥轮换，不再有回填；`0067`
+的回滚见下面「回滚」一节。
 
 ### 回滚
 
@@ -1185,6 +1251,44 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
       ```sql
       SET lock_timeout = '5s';
       ALTER TABLE worker_bank_accounts DROP COLUMN account_number;
+      ```
+
+**0067 之后回滚**（`payout_lines` 的明文列已经删了）：旧镜像的建批写
+`account_number`，直接起来会报「列不存在」。两条路：
+
+1. **往前修**（首选）：在当前版本上修问题再发布，库不动。
+2. **手动加回可空的明文列再起旧镜像**（只能回到 `c3e6e08e^`（`5043ea18`）
+   这类包含双写、不含 `0067` 的版本；更早、不带双写的版本建批只写明文，
+   回滚期间建批会漏密文，不能用这条路）：
+
+   1. 先设 `lock_timeout`，手动加回列，必须是**可空**的（已有行没有值）：
+
+      ```sql
+      SET lock_timeout = '5s';
+      ALTER TABLE payout_lines ADD COLUMN account_number text;
+      ```
+
+   2. **把密文解密回填进明文列**。这一步目前没有现成工具：CLI 只有轮换
+      模式、没有解密模式（同 `0063` 回滚第 3 点的说法），要把完整账号
+      回写到明文列，需要**另开票**做反向脚本（这属于隐私数据存储方式的
+      改动，要人决定）或逐行手工处理；不做这一步就不要走这条路——旧镜像
+      的 CSV 导出读的是明文列，空列导出的付款文件没有账号。**不支持跳过
+      解密回填直接回滚**。
+   3. 起旧镜像。旧镜像能读能写：建批同时写明文和密文（#1719 的双写），
+      批次明细和 CSV 导出读的还是明文列（这个版本改成解密是 `0067` 之后的
+      代码），所以第 2 点的解密回填必须先做，已有批次照常可用。
+   4. 回滚期间**不能删旧密钥**：已有行全靠密文读取，删掉对应版本的密钥就
+      解不开。
+   5. 修好后再往前部署：`0067` 已经记在 `__drizzle_migrations` 里，
+      `npm run db:migrate` 不会重跑它、也不会因为表结构对不上而报错，
+      不用手动删迁移记录。**先**部署新版本（新代码不读写这一列，列是
+      可空的，insert 不报错），**等旧镜像全部下线之后**，再手动把加回的
+      列删掉（不能反过来，旧镜像还在跑时删列，它的读写会报「列不存在」；
+      这一段的处理同 `0063` 之后回滚的第 5 点）：
+
+      ```sql
+      SET lock_timeout = '5s';
+      ALTER TABLE payout_lines DROP COLUMN account_number;
       ```
 
 ### 首次生成
@@ -1286,8 +1390,10 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
       OR account_number_ciphertext NOT LIKE 'v2:%';
    ```
 
-   （`v2` 换成第 1 步的新版本号。`payout_lines` 的 `IS NULL` 是还没回填
-   的旧行，只写 `NOT LIKE` 会漏掉它们。）
+   （`v2` 换成第 1 步的新版本号。`payout_lines` 的 `IS NULL` 检查保留：
+   `0067` 之后密文列已经是 `NOT NULL`，正常查不出 NULL 行，这一项是兜底
+   ——NULL 对 `NOT LIKE` 求值不成立，只写 `NOT LIKE` 会把这种行漏掉，
+   删了旧密钥就再也解不开。）
 6. 从 secret 的 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 5 步
    两条都为 0 之后再删，否则旧密文解不开），然后照第 2 步再对两个服务
    强制重新部署一次——正在跑的任务还带着带旧密钥的环境变量，不重启就
@@ -1343,10 +1449,11 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    Deny 再读值）都是重点，出现即按身份泄露处理（换身份、收紧名单）。
    `BatchGetSecretValue` 也会按每个 secret 记一条 `GetSecretValue`，不用
    另查。
-4. **轮换保护不到的部分**：#1723 落地之前，`payout_lines` 每行仍以
-   **明文**保存建批那一刻的完整账号与户名快照（ADR 0015），换密钥不影响
-   它——明文列由 #1723 的迁移删除（删除前的备份里仍有明文）。评估泄密影响要把这份明文快照算在内，必要时请相关
-   Worker 换收款账号。
+4. **轮换保护不到的部分**：`payout_lines` 的户名 `account_name` 仍以
+   **明文**保存建批那一刻的快照（ADR 0015），换密钥不影响它；完整账号
+   自迁移 `0067`（#1762）起在这张表也只有密文和掩码，但删列**之前**的
+   数据库备份里仍有完整账号的明文。评估泄密影响要把明文户名和备份里的
+   明文账号算在内，必要时请相关 Worker 换收款账号。
 5. Worker 侧密文按「失败的行」处理：泄露本身不破坏密文，失败数应该为 0；
    出现失败行说明有人在轮换窗口里删错了密钥，按那一节恢复。
 
