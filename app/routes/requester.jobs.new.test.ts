@@ -2567,35 +2567,58 @@ describe("/requester/jobs/new action：提交令牌去重（#1433）", () => {
   // 令牌是不可信输入：合法值只认小写 UUID，其余每类都 400、不落库、
   // 不调网关（用例集来自 app/test/malicious-inputs.ts；「不带键 = 缺失、
   // 不去重」的行为不变，由上面的主路径用例与本 describe 最后一条覆盖）。
+  /** 带非法令牌提交：400、错误码、不落库、不调网关、账本为空。 */
+  async function expectInvalidTokenRejected(value: string) {
+    const { route, cookie } = await loginAs("requester-1", "+64210000001");
+
+    const result = (await route.action(
+      actionArgs(formWithToken(value), { Cookie: cookie }),
+    )) as unknown as {
+      data: { errors: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.submissionToken).toBe("invalidSubmissionToken");
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  }
+
+  const INVALID_TOKEN_TITLE =
+    "→ 400、errors.submissionToken=invalidSubmissionToken、不落库、网关没有意图";
+
+  it.each(controlChars)(
+    `submissionToken 控制字符 $label ${INVALID_TOKEN_TITLE}`,
+    async ({ value }) => expectInvalidTokenRejected(value),
+  );
+
+  it.each(slashBackslash)(
+    `submissionToken 斜杠反斜杠 $label ${INVALID_TOKEN_TITLE}`,
+    async ({ value }) => expectInvalidTokenRejected(value),
+  );
+
+  it.each(protocolAndAt)(
+    `submissionToken 协议与 @ $label ${INVALID_TOKEN_TITLE}`,
+    async ({ value }) => expectInvalidTokenRejected(value),
+  );
+
+  it.each(nonAsciiLookalikes)(
+    `submissionToken 非 ASCII 近形 $label ${INVALID_TOKEN_TITLE}`,
+    async ({ value }) => expectInvalidTokenRejected(value),
+  );
+
+  it.each(emptyAndLong)(
+    `submissionToken 空串/空白/超长 $label ${INVALID_TOKEN_TITLE}`,
+    async ({ value }) => expectInvalidTokenRejected(value),
+  );
+
   it.each([
-    ...controlChars,
-    ...slashBackslash,
-    ...protocolAndAt,
-    ...nonAsciiLookalikes,
-    ...emptyAndLong,
-    { label: "非 UUID 的普通串（abc）", value: "abc" },
+    { label: "abc", value: "abc" },
     { label: "大写 UUID", value: "01234567-89AB-CDEF-0123-456789ABCDEF" },
   ])(
-    "submissionToken $label → 400、errors.submissionToken=invalidSubmissionToken、不落库、网关没有意图",
-    async ({ value }) => {
-      const { route, cookie } = await loginAs(
-        "requester-1",
-        "+64210000001",
-      );
-
-      const result = (await route.action(
-        actionArgs(formWithToken(value), { Cookie: cookie }),
-      )) as unknown as {
-        data: { errors: Record<string, string> };
-        init: ResponseInit;
-      };
-
-      expect(result.init.status).toBe(400);
-      expect(result.data.errors.submissionToken).toBe("invalidSubmissionToken");
-      expect(await state.repo!.listJobs()).toEqual([]);
-      expect(state.gateway!.paymentIntents).toEqual([]);
-      expect(await state.repo!.listLedgerEntries()).toEqual([]);
-    },
+    `submissionToken 非 UUID 普通串 $label ${INVALID_TOKEN_TITLE}`,
+    async ({ value }) => expectInvalidTokenRejected(value),
   );
 
   it("submissionToken 同名出现两次 → 400、不落库、网关没有意图", async () => {
