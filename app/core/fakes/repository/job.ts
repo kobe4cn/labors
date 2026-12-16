@@ -2,6 +2,7 @@
 
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { Cents } from "../../money";
+import { isPlausibleId } from "../../ids";
 import {
   CategoryNotFoundError,
   JobSubmissionDuplicateError,
@@ -161,6 +162,8 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   }
 
   async findJobBySubmissionToken(token: string): Promise<Job | undefined> {
+    // 与 PG 同口径（#325）：非法形状的令牌按「不存在」返回。
+    if (!isPlausibleId(token)) return undefined;
     const jobId = this.submissionTokens.get(token);
     if (jobId === undefined) return undefined;
     const job = this.jobs.get(jobId);

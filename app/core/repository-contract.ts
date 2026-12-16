@@ -911,6 +911,34 @@ export function repositoryContract(
       });
     });
 
+    it("saveJobAwaitingPayment 同一 submissionToken 并发存 5 次：恰好一次成功、其余都抛 JobSubmissionDuplicateError，只留 1 张 Job、1 条付款记录（#1432 验收补测）", async () => {
+      // 并发兜底靠部分唯一索引：「先查再插」在两个事务同时查不到时会建出
+      // 两张单（重复扣款）。先并发读几次把 PG 连接池预热（否则后几个
+      // 请求要现建连接，第一个事务提交前它们还没连上，实际没有交错），
+      // 再 5 个并发保存。
+      await Promise.all([1, 2, 3, 4, 5, 6].map(() => repo.listJobs()));
+      const results = await Promise.allSettled(
+        [1, 2, 3, 4, 5].map((n) =>
+          repo.saveJobAwaitingPayment(newJob(n), {
+            price: 10_000 + n,
+            fee: 530,
+            submissionToken: "tok-1432-race",
+          }),
+        ),
+      );
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult => r.status === "rejected",
+      );
+      expect(rejected).toHaveLength(4);
+      for (const r of rejected) {
+        expect(r.reason).toBeInstanceOf(JobSubmissionDuplicateError);
+      }
+      const jobs = await repo.listJobs();
+      expect(jobs).toHaveLength(1);
+      expect((await repo.getJobPayments(jobs.map((j) => j.id))).size).toBe(1);
+    });
+
     it("saveJobAwaitingPayment 不同 submissionToken 各存一次、不带令牌各存一次：都成功，各有 2 张 Job、2 条付款记录", async () => {
       await repo.saveJobAwaitingPayment(newJob(1), {
         price: 10_001,

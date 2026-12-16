@@ -171,7 +171,9 @@ export class PaymentIntentConflictError extends Error {
  * #1128 追加要求，方案 A 已由人确认）：离线扣款当场扣钱，同一令牌的
  * 重复提交是重复发布、重复扣款。存储侧保证第二张 Job 与它的付款记录
  * 都不落库（PG 侧对应部分唯一索引 jobs_submission_token_unique，撞上
- * 即整个事务回滚），调用方用 instanceof 判断、转成给用户的可重试提示。
+ * 即整个事务回滚）。调用方用 instanceof 判断，再用 findJobBySubmissionToken
+ * 查回先落库的那张 Job 按归属处理（#1433）。令牌须满足 isPlausibleId，
+ * 否则 findJobBySubmissionToken 查不到。
  */
 export class JobSubmissionDuplicateError extends Error {
   constructor(readonly token: string) {
