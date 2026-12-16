@@ -10,9 +10,8 @@ describe("planBankAccountRow（逐行判断的纯函数）", () => {
   // tag 16 字节，手写字母凑段长会被 decodeBase64 的末尾比特检查挡掉。
   const WELL_FORMED_V1 = `v1:${Buffer.alloc(12, 1).toString("base64")}:${Buffer.alloc(16, 1).toString("base64")}:YQ==`;
 
-  it("密文为空（NULL 或空串）回填", () => {
-    expect(planBankAccountRow(null, 1)).toEqual({ action: "backfill" });
-    expect(planBankAccountRow("", 1)).toEqual({ action: "backfill" });
+  it("密文为空串也走轮换（由 decrypt 抛「密文格式不对」计入 failed，不回填明文——明文列已删，#1669）", () => {
+    expect(planBankAccountRow("", 1)).toEqual({ action: "rotate", ciphertext: "" });
   });
 
   it("密文版本不是当前版本、格式不对、密钥版本没配置都轮换（由 decrypt 抛固定文案计入 failed）", () => {

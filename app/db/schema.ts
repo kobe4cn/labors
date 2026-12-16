@@ -1100,19 +1100,18 @@ export const workerProfiles = pgTable(
  * listWorkerBankAccountsForPayout），不进日志、不进错误信息，页面只显示
  * 掩码。应用层加密（#1329）的 expand 阶段（#1461）已加上密文列
  * account_number_ciphertext（以 userId 作 AAD）和掩码列
- * account_number_masked；明文列 account_number 在回填、轮换之前照写，
- * 删列在 #1379。
+ * account_number_masked；contract 阶段（#1669，迁移 0062）已删除明文列
+ * account_number，库里只留密文和掩码。
  */
 export const workerBankAccounts = pgTable("worker_bank_accounts", {
   userId: text("user_id")
     .primaryKey()
     .references(() => users.id),
   accountName: text("account_name").notNull(),
-  accountNumber: text("account_number").notNull(),
-  /** 完整账号的密文（`v<版本>:<iv>:<tag>:<密文>`）；回填前的旧行为空。 */
-  accountNumberCiphertext: text("account_number_ciphertext"),
-  /** 页面展示用的掩码（maskNzBankAccount 的结果）；回填前的旧行为空。 */
-  accountNumberMasked: text("account_number_masked"),
+  /** 完整账号的密文（`v<版本>:<iv>:<tag>:<密文>`），以 userId 作 AAD。 */
+  accountNumberCiphertext: text("account_number_ciphertext").notNull(),
+  /** 页面展示用的掩码（maskNzBankAccount 的结果）。 */
+  accountNumberMasked: text("account_number_masked").notNull(),
   updatedAt: at("updated_at"),
 });
 
