@@ -60,8 +60,9 @@ export interface PayoutBatchLine {
 /**
  * 带完整账号的批次行（#1720，ADR 0015）：完整账号是隐私数据，唯一的
  * 读取入口是 getPayoutBatch——只给财务批次明细页和付款文件 CSV 用，
- * 其余读法（listPayoutLines / listPayoutLinesForWorker）返回不带完整
- * 账号的类型，类型上就隔开（照 #1377 的 WorkerBankAccountForPayout）。
+ * 其余读法（listPayoutLines / listPayoutLinesForWorker）要返回不带完整
+ * 账号的类型，类型上就隔开（照 #1377 的 WorkerBankAccountForPayout）；
+ * PayoutBatchLine 目前仍带 accountNumber，#1722 再去掉。
  * 不进日志、不进错误信息。用交叉类型写：这个类型的值仍然能赋给收
  * PayoutBatchLine 的参数（app/core/payout-result.ts）。
  */
