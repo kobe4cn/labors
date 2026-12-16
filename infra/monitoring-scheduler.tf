@@ -44,7 +44,10 @@ resource "aws_cloudwatch_event_target" "scheduler_health" {
 
 # EventBridge 调 RunTask 的专用角色：只许启动 oneoff 这个任务定义、只在
 # 本集群（arn_without_revision 不含集群，条件补上），PassRole 只传任务
-# 用到的 execution / task 两个角色——多一个都是扩权。
+# 用到的 execution / task 两个角色——多一个都是扩权。RunTask 授权时 ECS
+# 先把任务定义解析成带 revision 的 ARN（…/family:N）再比 Resource，
+# 所以 Resource 必须是 family:*，不带 :* 的 arn_without_revision 匹配不上、
+# 每次 RunTask 都 AccessDenied。
 resource "aws_iam_role" "events_run_task" {
   name = "${var.project}-${var.environment}-events-run-task"
 
@@ -70,7 +73,7 @@ resource "aws_iam_role_policy" "events_run_task" {
       {
         Effect   = "Allow"
         Action   = "ecs:RunTask"
-        Resource = aws_ecs_task_definition.oneoff.arn_without_revision
+        Resource = "${aws_ecs_task_definition.oneoff.arn_without_revision}:*"
         Condition = {
           ArnEquals = {
             "ecs:cluster" = aws_ecs_cluster.app.arn
@@ -81,6 +84,11 @@ resource "aws_iam_role_policy" "events_run_task" {
         Effect   = "Allow"
         Action   = "iam:PassRole"
         Resource = [aws_iam_role.execution.arn, aws_iam_role.task.arn]
+        Condition = {
+          StringEquals = {
+            "iam:PassedToService" = "ecs-tasks.amazonaws.com"
+          }
+        }
       },
     ]
   })
@@ -108,7 +116,7 @@ resource "aws_cloudwatch_log_metric_filter" "scheduler_health_ran" {
 # 这种情况是静默的，靠「没有数据点也算违规」补上。
 resource "aws_cloudwatch_metric_alarm" "scheduler_health_missing" {
   alarm_name          = "${var.project}-${var.environment}-scheduler-health-missing"
-  alarm_description   = "调度健康检查 15 分钟没有输出：EventBridge 规则没跑起来或 RunTask 失败，第一步处理见 docs/runbook.md「调度进程健康检查（#790）」。"
+  alarm_description   = "调度健康检查 15 分钟没有输出：EventBridge 规则没跑起来或 RunTask 失败，第一步处理见 docs/runbook.md「调度进程健康检查（#790）」的「无输出」告警一条。"
   namespace           = "${var.project}/${var.environment}/scheduler-health"
   metric_name         = "scheduler-health-ran"
   statistic           = "Sum"

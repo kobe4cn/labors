@@ -316,12 +316,27 @@ npm run scheduler:health
     「运维告警（ops-alert）」下的对应小节。
   - 阈值取默认推进间隔 60 秒的 10 倍（600 秒）：一轮推进慢、数据库抖动
     都会造成瞬时超阈，10 倍留足了余量，连续 2 次检查都不健康才告警——
-    所以调度停掉最迟约 20 分钟报警（10 分钟阈值 + 2×5 分钟窗口）。
-  - 另有一条「无输出」告警：15 分钟窗口里健康检查一行都没打出来（定时
-    规则被禁用、RunTask 起不来）就报，`treat_missing_data = breaching`。
-  - 新库（或清库后）从未推进时退出码恒为 1、告警照打：调度进程第一轮
-    跑完前这是正常的，上线后会先报一次 scheduler-unhealthy；部署期间
-    scheduler 停掉也可能报一次。
+    所以调度停掉后一般约 20 分钟报警（10 分钟阈值 + 2×5 分钟窗口）；
+    检查落点与窗口边界错开、再加日志投递和告警评估的延迟，最坏约 25
+    分钟。某个窗口恰好没落到检查（调度抖动）时连续性会断，再推迟一个
+    窗口。
+  - 另有一条「无输出」告警（`scheduler-health-missing`）：15 分钟窗口里
+    健康检查一行都没打出来（定时规则被禁用、RunTask 起不来）就报，
+    `treat_missing_data = breaching`。第一步处理，按顺序查：
+    1. EventBridge 控制台里 `scheduler-health` 规则是否为 Enabled；
+    2. CloudWatch 指标 `AWS/Events` 的 `FailedInvocations`（按规则名）
+       有没有计数——有就是 RunTask 调用被拒或参数错；
+    3. ECS 控制台集群的「已停止任务」里找 oneoff 任务，看
+       `stoppedReason`（拉镜像失败、子网没有可用 IP、secret 读不到等）；
+    4. events 角色（`events-run-task`）的内联策略：RunTask 的 Resource
+       要是 `task-definition/<family>:*`、带本集群条件，PassRole 只传
+       execution / task 两个角色。
+    oneoff 任务跑起来了但没打出结果行时，同一时段会有
+    `scheduler-health-error` 告警，按那条处理。
+  - 新库（或清库后）从未推进时退出码恒为 1、告警照打，但要连续两个窗口
+    都不健康才发邮件：调度进程首轮（约 60 秒）跑完就健康了，所以上线后
+    通常不会报，首轮超过约 10 分钟还没跑完才会报；部署期间 scheduler
+    的短暂停顿也远小于 600 秒，一般不会触发。
   - 调度进程每轮全失败时 `last_advanced_at` 不更新（只在整轮成功后写），
     这条检查能发现「进程活着但每轮都报错」的状态，别只盯进程存活。
   - 退出码 1 且显示「距上次推进 0 秒」是时钟超前超过阈值：到调度进程
@@ -495,14 +510,15 @@ jobId。第一步处理：到 Stripe 后台核对这笔意图实际收的金额�
 `scheduler-health-cli`，#1741）判定调度进程没在推进：
 `system_state.last_advanced_at` 距今超过 600 秒（默认阈值，默认推进
 间隔 60 秒的 10 倍），或时钟超前超过阈值。连续 2 次（两个 5 分钟窗口）
-不健康才告警，所以调度停掉最迟约 20 分钟报警；`lagSeconds=` 是落后的
+不健康才告警，所以调度停掉后一般约 20 分钟、最坏约 25 分钟报警；`lagSeconds=` 是落后的
 秒数，`never` 表示从未推进。第一步处理：先看 scheduler 服务是否在跑
 （ECS 控制台该服务的任务数与最近事件），再到库里看
 `system_state.last_advanced_at`——停在旧时间点是调度停了或每轮都失败
 （调度进程日志找 `[advance] 定时推进失败`），停在未来时间点是时钟超前
-（找 `clock moved backwards`，等真实时间追上才恢复）。注意两点：新库
-第一轮推进之前恒为不健康，上线后会先报一次；部署期间 scheduler 停掉
-也可能报一次，重启后下一轮恢复。
+（找 `clock moved backwards`，等真实时间追上才恢复）。新库第一轮推进
+之前检查恒为不健康，但首轮约 60 秒就跑完，连续两个窗口都不健康的情况
+不会出现，上线后通常不会报；scheduler 停掉超过约 10 分钟（例如部署卡住）
+才会报，重启后下一轮恢复。
 
 ### 告警 `[ops-alert] scheduler-health-error`
 
@@ -512,8 +528,8 @@ jobId。第一步处理：到 Stripe 后台核对这笔意图实际收的金额�
 scheduler 组）。第一步处理：先看数据库连通性——RDS 实例状态、安全组、
 `DATABASE_URL` secret 是否被改；连得上还报，确认迁移是否跑到最新
 （`system_state` 表不存在也会这样报）。若与「无输出」告警（15 分钟里
-健康检查一行都没有）一起出现，优先按那边的第一步处理查 EventBridge
-规则与 RunTask。
+健康检查一行都没有）一起出现，优先按「调度进程健康检查（#790）」里
+「无输出」告警的第一步处理查 EventBridge 规则与 RunTask。
 
 ## Stripe 收款配置（#1180）
 

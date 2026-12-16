@@ -13,6 +13,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { relative } from "node:path";
 import { describe, expect, it } from "vitest";
+import { formatHealthLine } from "./scheduler-health";
 
 const infraUrl = new URL("../infra/", import.meta.url);
 const infraPath = fileURLToPath(infraUrl);
@@ -3174,6 +3175,23 @@ export function schedulerHealthEventViolations(tf: string): string[] {
     if (!target.body.includes("build/scheduler/scheduler-health-cli.js")) {
       violations.push("target 没有跑 scheduler-health-cli");
     }
+    if (!/\brole_arn\s*=\s*aws_iam_role\.events_run_task\.arn\b/.test(target.body)) {
+      violations.push("target 没用 events_run_task 角色");
+    }
+    // Fargate + awsvpc 必须带网络配置，漏了 RunTask 直接失败；照 scheduler
+    // 服务走私有子网、不分公网 IP。
+    if (
+      !/network_configuration\s*\{[^}]*subnets\s*=\s*aws_subnet\.private\[\*\]\.id[^}]*assign_public_ip\s*=\s*false/.test(
+        target.body,
+      )
+    ) {
+      violations.push("target 没走私有子网的网络配置");
+    }
+    // containerOverrides 的 name 要等于任务定义里的容器名（oneoff），
+    // 写错 RunTask 会失败。
+    if (!/name\s*=\s*"oneoff"/.test(target.body)) {
+      violations.push("containerOverrides 的容器名不是 oneoff");
+    }
   }
   return violations;
 }
@@ -3222,6 +3240,14 @@ export function eventsRunTaskRoleViolations(tf: string): string[] {
     ) {
       violations.push("RunTask 没收窄到 oneoff 任务定义");
     } else if (
+      // 授权时任务定义先解析成带 revision 的 ARN（…/family:N）再比
+      // Resource：不带 :* 的 family ARN 匹配不上，每次都 AccessDenied。
+      !/Resource\s*=\s*"\$\{aws_ecs_task_definition\.oneoff\.arn_without_revision\}:\*"/.test(
+        policy,
+      )
+    ) {
+      violations.push("RunTask 的 Resource 不是 family:*，匹配不上带 revision 的 ARN");
+    } else if (
       !/ArnEquals\s*=\s*\{[^}]*"ecs:cluster"\s*=\s*aws_ecs_cluster\.app\.arn/.test(
         policy,
       )
@@ -3231,6 +3257,10 @@ export function eventsRunTaskRoleViolations(tf: string): string[] {
     }
     if (!policy.includes("iam:PassRole")) {
       violations.push("策略没有 iam:PassRole");
+    } else if (
+      !/"iam:PassedToService"\s*=\s*"ecs-tasks\.amazonaws\.com"/.test(policy)
+    ) {
+      violations.push("PassRole 没限定只传给 ecs-tasks");
     }
     const passedRoles = [...policy.matchAll(/aws_iam_role\.(\w+)\.arn/g)].map(
       (match) => match[1],
@@ -3291,10 +3321,10 @@ export function schedulerHealthMissingAlarmViolations(tf: string): string[] {
     if (!/treat_missing_data\s*=\s*"breaching"/.test(alarm.body)) {
       violations.push("没有数据点不算违规，告警永远不响");
     }
-    if (!/period\s*=\s*900/.test(alarm.body)) {
+    if (!/\bperiod\s*=\s*900\b/.test(alarm.body)) {
       violations.push("period 不是 900（15 分钟）");
     }
-    if (!/evaluation_periods\s*=\s*1/.test(alarm.body)) {
+    if (!/evaluation_periods\s*=\s*1\b/.test(alarm.body)) {
       violations.push("evaluation_periods 不是 1");
     }
     if (!/comparison_operator\s*=\s*"LessThanThreshold"/.test(alarm.body)) {
@@ -3306,8 +3336,14 @@ export function schedulerHealthMissingAlarmViolations(tf: string): string[] {
     if (alarm.body.includes("/ops-alert")) {
       violations.push("告警混进了 ops-alert namespace");
     }
+    if (!/\bthreshold\s*=\s*1\b/.test(alarm.body)) {
+      violations.push("threshold 不是 1");
+    }
     if (!/alarm_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/.test(alarm.body)) {
       violations.push("告警不发给 SNS");
+    }
+    if (!/ok_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/.test(alarm.body)) {
+      violations.push("恢复时不发 SNS");
     }
   }
   return violations;
@@ -3345,6 +3381,17 @@ describe("infra/ 约定：调度进程心跳定时检查与告警（5c，#1741�
     // ops-alert 那一个 for_each（5a 用例按文件单独数，这里兜一层）。
     const monitoring = readFileSync(new URL("monitoring.tf", infraUrl), "utf8");
     expect(monitoring).not.toContain("scheduler_health");
+  });
+
+  it("「无输出」filter 数的「阈值」两种健康输出行都有（改文案会被这里拦下）", () => {
+    // pattern 是引号词组按子串匹配（已用 aws logs test-metric-filter 实测
+    // 中文词组可匹配）；出错行「调度健康检查失败：…」不含，不会被算作跑过。
+    expect(formatHealthLine({ ok: true, lagSeconds: 12 }, 600000)).toContain("阈值");
+    expect(formatHealthLine({ ok: false, lagSeconds: null }, 600000)).toContain("阈值");
+    const cli = readFileSync(new URL("scheduler-health-cli.ts", import.meta.url), "utf8");
+    const errorLine = /console\.error\(`([^`]*)`\)/.exec(cli);
+    expect(errorLine).not.toBeNull();
+    expect(errorLine?.[1]).not.toContain("阈值");
   });
 
   it.each([
@@ -3425,7 +3472,7 @@ describe("infra/ 约定：调度进程心跳定时检查与告警（5c，#1741�
         "      {",
         '        Effect   = "Allow"',
         '        Action   = "ecs:RunTask"',
-        "        Resource = aws_ecs_task_definition.oneoff.arn_without_revision",
+        '        Resource = "${aws_ecs_task_definition.oneoff.arn_without_revision}:*"',
         "        Condition = {",
         "          ArnEquals = {",
         '            "ecs:cluster" = aws_ecs_cluster.app.arn',
@@ -3478,7 +3525,7 @@ describe("infra/ 约定：调度进程心跳定时检查与告警（5c，#1741�
       '策略里出现通配 "*"',
     ],
     [
-      "RunTask 不带集群条件（别的集群也能启动）",
+      "RunTask 的 Resource 用不带 :* 的 family ARN（授权匹配不上）",
       [
         EVENTS_RUN_TASK_ROLE,
         "",
@@ -3493,6 +3540,79 @@ describe("infra/ 约定：调度进程心跳定时检查与告警（5c，#1741�
         '        Effect   = "Allow"',
         '        Action   = "ecs:RunTask"',
         "        Resource = aws_ecs_task_definition.oneoff.arn_without_revision",
+        "        Condition = {",
+        "          ArnEquals = {",
+        '            "ecs:cluster" = aws_ecs_cluster.app.arn',
+        "          }",
+        "        }",
+        "      },",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "iam:PassRole"',
+        "        Resource = [aws_iam_role.execution.arn, aws_iam_role.task.arn]",
+        "        Condition = {",
+        "          StringEquals = {",
+        '            "iam:PassedToService" = "ecs-tasks.amazonaws.com"',
+        "          }",
+        "        }",
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      eventsRunTaskRoleViolations,
+      "RunTask 的 Resource 不是 family:*，匹配不上带 revision 的 ARN",
+    ],
+    [
+      "PassRole 不限定 iam:PassedToService",
+      [
+        EVENTS_RUN_TASK_ROLE,
+        "",
+        'resource "aws_iam_role_policy" "events_run_task" {',
+        '  name = "run-oneoff-scheduler-health"',
+        "  role = aws_iam_role.events_run_task.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:RunTask"',
+        '        Resource = "${aws_ecs_task_definition.oneoff.arn_without_revision}:*"',
+        "        Condition = {",
+        "          ArnEquals = {",
+        '            "ecs:cluster" = aws_ecs_cluster.app.arn',
+        "          }",
+        "        }",
+        "      },",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "iam:PassRole"',
+        "        Resource = [aws_iam_role.execution.arn, aws_iam_role.task.arn]",
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      eventsRunTaskRoleViolations,
+      "PassRole 没限定只传给 ecs-tasks",
+    ],
+    [
+      "RunTask 不带集群条件（别的集群也能启动）",
+      [
+        EVENTS_RUN_TASK_ROLE,
+        "",
+        'resource "aws_iam_role_policy" "events_run_task" {',
+        '  name = "run-oneoff-scheduler-health"',
+        "  role = aws_iam_role.events_run_task.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:RunTask"',
+        '        Resource = "${aws_ecs_task_definition.oneoff.arn_without_revision}:*"',
         "      },",
         "      {",
         '        Effect   = "Allow"',
@@ -3539,6 +3659,161 @@ describe("infra/ 约定：调度进程心跳定时检查与告警（5c，#1741�
         "  threshold           = 1",
         '  treat_missing_data  = "breaching"',
         "  alarm_actions       = [aws_sns_topic.alerts.arn]",
+        "}",
+      ].join("\n"),
+      schedulerHealthMissingAlarmViolations,
+      "period 不是 900（15 分钟）",
+    ],
+    [
+      "target 用错了角色",
+      [
+        'resource "aws_cloudwatch_event_target" "scheduler_health" {',
+        '  rule     = "labors-prod-scheduler-health"',
+        "  arn      = aws_ecs_cluster.app.arn",
+        "  role_arn = aws_iam_role.github_deploy.arn",
+        "",
+        "  ecs_target {",
+        "    task_definition_arn = aws_ecs_task_definition.oneoff.arn",
+        '    launch_type         = "FARGATE"',
+        "    task_count          = 1",
+        "    network_configuration {",
+        "      subnets          = aws_subnet.private[*].id",
+        "      security_groups  = [aws_security_group.ecs.id]",
+        "      assign_public_ip = false",
+        "    }",
+        "  }",
+        "",
+        "  input = jsonencode({",
+        "    containerOverrides = [",
+        "      {",
+        '        name    = "oneoff"',
+        '        command = ["node", "build/scheduler/scheduler-health-cli.js"]',
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      schedulerHealthEventViolations,
+      "target 没用 events_run_task 角色",
+    ],
+    [
+      "target 改走公有子网",
+      [
+        'resource "aws_cloudwatch_event_target" "scheduler_health" {',
+        '  rule     = "labors-prod-scheduler-health"',
+        "  arn      = aws_ecs_cluster.app.arn",
+        "  role_arn = aws_iam_role.events_run_task.arn",
+        "",
+        "  ecs_target {",
+        "    task_definition_arn = aws_ecs_task_definition.oneoff.arn",
+        '    launch_type         = "FARGATE"',
+        "    task_count          = 1",
+        "    network_configuration {",
+        "      subnets          = aws_subnet.public[*].id",
+        "      security_groups  = [aws_security_group.ecs.id]",
+        "      assign_public_ip = false",
+        "    }",
+        "  }",
+        "",
+        "  input = jsonencode({",
+        "    containerOverrides = [",
+        "      {",
+        '        name    = "oneoff"',
+        '        command = ["node", "build/scheduler/scheduler-health-cli.js"]',
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      schedulerHealthEventViolations,
+      "target 没走私有子网的网络配置",
+    ],
+    [
+      "containerOverrides 容器名写成 scheduler",
+      [
+        'resource "aws_cloudwatch_event_target" "scheduler_health" {',
+        '  rule     = "labors-prod-scheduler-health"',
+        "  arn      = aws_ecs_cluster.app.arn",
+        "  role_arn = aws_iam_role.events_run_task.arn",
+        "",
+        "  ecs_target {",
+        "    task_definition_arn = aws_ecs_task_definition.oneoff.arn",
+        '    launch_type         = "FARGATE"',
+        "    task_count          = 1",
+        "    network_configuration {",
+        "      subnets          = aws_subnet.private[*].id",
+        "      security_groups  = [aws_security_group.ecs.id]",
+        "      assign_public_ip = false",
+        "    }",
+        "  }",
+        "",
+        "  input = jsonencode({",
+        "    containerOverrides = [",
+        "      {",
+        '        name    = "scheduler"',
+        '        command = ["node", "build/scheduler/scheduler-health-cli.js"]',
+        "      },",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      schedulerHealthEventViolations,
+      "containerOverrides 的容器名不是 oneoff",
+    ],
+    [
+      "「无输出」告警阈值写成 10",
+      [
+        'resource "aws_cloudwatch_metric_alarm" "scheduler_health_missing" {',
+        '  alarm_name          = "labors-prod-scheduler-health-missing"',
+        '  namespace           = "labors/prod/scheduler-health"',
+        '  metric_name         = "scheduler-health-ran"',
+        '  statistic           = "Sum"',
+        "  period              = 900",
+        "  evaluation_periods  = 1",
+        '  comparison_operator = "LessThanThreshold"',
+        "  threshold           = 10",
+        '  treat_missing_data  = "breaching"',
+        "  alarm_actions       = [aws_sns_topic.alerts.arn]",
+        "  ok_actions          = [aws_sns_topic.alerts.arn]",
+        "}",
+      ].join("\n"),
+      schedulerHealthMissingAlarmViolations,
+      "threshold 不是 1",
+    ],
+    [
+      "「无输出」告警恢复时不发 SNS",
+      [
+        'resource "aws_cloudwatch_metric_alarm" "scheduler_health_missing" {',
+        '  alarm_name          = "labors-prod-scheduler-health-missing"',
+        '  namespace           = "labors/prod/scheduler-health"',
+        '  metric_name         = "scheduler-health-ran"',
+        '  statistic           = "Sum"',
+        "  period              = 900",
+        "  evaluation_periods  = 1",
+        '  comparison_operator = "LessThanThreshold"',
+        "  threshold           = 1",
+        '  treat_missing_data  = "breaching"',
+        "  alarm_actions       = [aws_sns_topic.alerts.arn]",
+        "}",
+      ].join("\n"),
+      schedulerHealthMissingAlarmViolations,
+      "恢复时不发 SNS",
+    ],
+    [
+      "「无输出」告警窗口写成 9000 秒（词边界）",
+      [
+        'resource "aws_cloudwatch_metric_alarm" "scheduler_health_missing" {',
+        '  alarm_name          = "labors-prod-scheduler-health-missing"',
+        '  namespace           = "labors/prod/scheduler-health"',
+        '  metric_name         = "scheduler-health-ran"',
+        '  statistic           = "Sum"',
+        "  period              = 9000",
+        "  evaluation_periods  = 1",
+        '  comparison_operator = "LessThanThreshold"',
+        "  threshold           = 1",
+        '  treat_missing_data  = "breaching"',
+        "  alarm_actions       = [aws_sns_topic.alerts.arn]",
+        "  ok_actions          = [aws_sns_topic.alerts.arn]",
         "}",
       ].join("\n"),
       schedulerHealthMissingAlarmViolations,
