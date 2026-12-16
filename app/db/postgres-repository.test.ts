@@ -988,7 +988,7 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
     ]);
   });
 
-  it("listPayoutLines 与 getPayoutBatch 查库次数是常数，不随批次数增长", async () => {
+  it("listPayoutLines、getPayoutBatch 与 getPayoutBatchMasked 查库次数是常数，不随批次数增长", async () => {
     const worker = await repo.createUser({
       phone: "+64211234532",
       role: "worker",
@@ -1015,6 +1015,13 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
       query.mockClear();
       expect(await repo.getPayoutBatch("missing-batch")).toBeUndefined();
       // id 不存在：只查批次一条就返回
+      expect(query).toHaveBeenCalledTimes(1);
+      // 掩码读法（#1760）同样固定两条，id 不存在时一条。
+      query.mockClear();
+      expect(await repo.getPayoutBatchMasked(batchId)).toBeDefined();
+      expect(query).toHaveBeenCalledTimes(2);
+      query.mockClear();
+      expect(await repo.getPayoutBatchMasked("missing-batch")).toBeUndefined();
       expect(query).toHaveBeenCalledTimes(1);
     } finally {
       query.mockRestore();
