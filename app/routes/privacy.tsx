@@ -1,7 +1,7 @@
 // 隐私政策公开页（#1717）：未登录可访问——项目没有全局放行名单，不写
 // requireUser 类门禁即为公开。语言照 home 的写法取根路由 loader 的（用户
 // 偏好 / lang cookie），正文全部来自 app/legal 的文案文件，页面只负责渲染；
-// 底部公开页脚已接上（#1734），登录页入口仍由 #1718 接上。
+// 底部公开页脚已接上（#1734），登录页入口已由 #1735 接上。
 import { useRouteLoaderData } from "react-router";
 import type { Route } from "./+types/privacy";
 import type { loader as rootLoader } from "~/root";
