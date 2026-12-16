@@ -5,9 +5,9 @@
 //
 // 子进程不连可用库：DATABASE_URL 指向端口 1（没有服务，连接立刻被拒），
 // 走「连不上库」的兜底文案；参数校验在碰连接池之前，所以缺参用例同样
-// 不连库。核对成功要连真库，由 restore-check.test.ts 在 PG 测试库上覆盖
-// runRestoreCheck 的输出正确性（本命令就是给生产用的，不判 isProduction
-// 拒绝运行）。
+// 不连库。核对成功要连真库，由 db/postgres-repository.test.ts 的
+// runRestoreCheck 用例在 PG 测试库上覆盖 runRestoreCheck 的输出正确性
+//（本命令就是给生产用的，不判 isProduction 拒绝运行）。
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
