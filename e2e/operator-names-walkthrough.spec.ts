@@ -227,6 +227,11 @@ async function step(page: Page, { shot, enter, verify, act }: Step): Promise<voi
 let operator: Page;
 const contexts: BrowserContext[] = [];
 let credentialNamedId: string | undefined;
+// 证号带本次运行的后缀：审核队列里可能还有别的用例留下的同类型待审
+// 申请（CI 全量 e2e 共用一个库），按证号定位才唯一。
+const LICENCE_SUFFIX = Date.now().toString(36);
+const LICENCE_NAMED = `E2E-OPSNAME-NAMED-${LICENCE_SUFFIX}`;
+const LICENCE_PLAIN = `E2E-OPSNAME-PLAIN-${LICENCE_SUFFIX}`;
 let credentialPlainId: string | undefined;
 
 /** beforeAll 造好的数传给用例：打款批次、Job A 的 Assignment（Claim 归属）
@@ -303,17 +308,16 @@ test.beforeAll(async ({ browser }) => {
   );
   await refuseWarrantyClaim(ACCOUNTS.workerNamed.id, claim.id);
 
-  // Credential 申请两条（类型不同，队列里恰好各一条）。
-  const suffix = Date.now().toString(36);
+  // Credential 申请两条（证号唯一，审核页按证号定位）。
   const credentialNamed = await submitE2eCredential(
     ACCOUNTS.workerNamed.id,
     "electrician",
-    `E2E-OPSNAME-NAMED-${suffix}`,
+    LICENCE_NAMED,
   );
   const credentialPlain = await submitE2eCredential(
     ACCOUNTS.workerPlain.id,
     "plumber",
-    `E2E-OPSNAME-PLAIN-${suffix}`,
+    LICENCE_PLAIN,
   );
   credentialNamedId = credentialNamed.id;
   credentialPlainId = credentialPlain.id;
@@ -446,7 +450,7 @@ test.describe.serial("Operator 名字走通检查", () => {
       });
 
       // 1. 侧栏「Credential review」→ 审核队列：每条申请一个 <dl>，按
-      //    「Credential」的 <dd> 找到申请，再取「Worker」那组的 <dd>：
+      //    证号的 <dd> 找到申请，再取「Worker」那组的 <dd>：
       //    有显示名的显示「Wallace Booth」、没有的显示 id 本身。
       await step(operator, {
         shot: "01-credentials",
@@ -458,21 +462,21 @@ test.describe.serial("Operator 名字走通检查", () => {
           ),
         verify: async () => {
           await expectShellShowsDisplayName(operator);
-          const workerOf = (typeName: string) =>
+          const workerOf = (licence: string) =>
             operator
               .locator("dl")
               .filter({
                 has: operator.locator("dd", {
-                  hasText: new RegExp(`^${typeName}$`),
+                  hasText: new RegExp(`^${licence}$`),
                 }),
               })
               .locator("div")
               .filter({ has: operator.locator("dt", { hasText: /^Worker$/ }) })
               .locator("dd");
-          await expect(workerOf("Licensed Electrician")).toHaveText(
+          await expect(workerOf(LICENCE_NAMED)).toHaveText(
             NAMED_DISPLAY,
           );
-          await expect(workerOf("Licensed Plumber")).toHaveText(
+          await expect(workerOf(LICENCE_PLAIN)).toHaveText(
             ACCOUNTS.workerPlain.id,
           );
           await expectNoUnknownUserOrPhone(operator);
