@@ -8390,6 +8390,20 @@ describe("Variation 提出（#18）", () => {
         expect(respondedEvents(raced.notifier)).toHaveLength(0);
       });
 
+      it("超时自动拒绝（autoRejectVariationDue）不发 variationResponded：触发点由 #1784 接（#1780）", async () => {
+        const { marketplace, clock, notifier, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0]
+            .status,
+        ).toBe("rejected");
+        expect(respondedEvents(notifier)).toHaveLength(0);
+      });
+
       it("拒绝被拒不发 variationResponded：越权、并发条件更新落空都一条不发", async () => {
         const stranger = await checkedInAssignment();
         await stranger.marketplace.proposeVariation(
