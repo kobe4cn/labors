@@ -5526,10 +5526,19 @@ test.describe.serial("主链路", () => {
   });
 
   // 未结 Recovery 余额（#334，票面 Browser check）：种子数据与主链路都
-  // 不产生 Recovery，直接记一条 Guarantee 赔付会写的 RECOVERY 账。有欠款
-  // 的 worker-1 在「我的工单」看到「待扣回金额」与金额（zh / en 都看），
-  // 无欠款的 worker-2 不出现这段提示。
+  // 不产生 Recovery，照 Guarantee 赔付的真实记账记一对账：GUARANTEE →
+  // REQUESTER（赔付）与 RECOVERY:<原w> → GUARANTEE（记回）各一条，净额
+  // 恒为 0（app/core/reconciliation.ts 的口径）。只记 RECOVERY 半边的
+  // 话 GUARANTEE 余额永久差着这一条，排在后面的 payout-walkthrough
+  // 对账页四组差异全 0 的断言（#1634）会被它带红。
   test("worker-1 我的工单：显示未结 Recovery 余额，无欠款的 Worker 不显示（#334）", async () => {
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 1234,
+      memo: "Guarantee payout for warranty claim (e2e fixture)",
+    });
     await repo.appendLedgerEntry({
       at: new Date(),
       from: "RECOVERY:worker-1",
@@ -7028,19 +7037,19 @@ test.describe.serial("主链路", () => {
       page.locator("main div.rounded-card").filter({
         has: page.getByRole("heading", { level: 2, name: title, exact: true }),
       });
-    // 主链路此刻还没有打款，PAYOUT_PENDING、PAIDOUT、Recovery 三组都对得上。
-    // Guarantee 组例外：#334 的夹具只记了 Guarantee 赔付的半边
-    //（RECOVERY:worker-1 → GUARANTEE 1234，没有配对的 GUARANTEE → REQUESTER），
-    // GUARANTEE 余额 +NZ$12.34，对账页如实把这一组标红；整页只有这一个
-    // 「Difference found」。
-    for (const title of ["Payouts pending transfer", "Paid out", "Recovery"]) {
+    // 主链路此刻还没有打款，四组都对得上：#334 的夹具照 Guarantee 赔付
+    // 的真实记账记了一对账（GUARANTEE → REQUESTER 与 RECOVERY → GUARANTEE
+    // 各一条），GUARANTEE 净额为 0，整页没有「Difference found」。
+    for (const title of [
+      "Payouts pending transfer",
+      "Paid out",
+      "Guarantee",
+      "Recovery",
+    ]) {
       await expect(group(title)).toHaveCount(1);
       await expect(group(title).getByText("Difference found")).toHaveCount(0);
     }
-    await expect(page.getByText("Difference found")).toHaveCount(1);
-    await expect(
-      group("Guarantee").getByText("Difference found"),
-    ).toBeVisible();
+    await expect(page.getByText("Difference found")).toHaveCount(0);
 
     // #1448：worker-1 有应付（第一张 Job 的 NZ$120.00）但还没有银行账户，
     // 不入批、统计卡也不计（#1309），财务在对账页的最后一组看得到：一行
@@ -7109,7 +7118,16 @@ test.describe.serial("主链路", () => {
   // 清掉，不影响 #376 的 Payout 断言。
   test("Recovery 页：finance 核销 / 催收中 / 收回，全额后行消失（#1026）", async () => {
     const page = operatorPage!;
-    // operator-1（finance，#374 用例末已登录）。
+    // operator-1（finance，#374 用例末已登录）。欠款照 Guarantee 赔付的
+    // 真实记账记一对账（#334 用例同款，GUARANTEE 净额恒为 0），只记
+    // RECOVERY 半边会留在对账页的 Guarantee 组里带红后面的 spec。
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 5000,
+      memo: "Guarantee payout for operator recoveries page (e2e fixture)",
+    });
     await repo.appendLedgerEntry({
       at: new Date(),
       from: "RECOVERY:worker-2",
