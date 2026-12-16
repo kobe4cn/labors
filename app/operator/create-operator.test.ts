@@ -11,6 +11,9 @@ import type { User, UserRepository } from "../core/ports";
 import {
   controlChars,
   emptyAndLong,
+  fullWidthDigits,
+  invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -28,7 +31,8 @@ const INVALID_PHONE_MESSAGE =
   "手机号不合法：只接受 0 开头的本地号码或 + 开头的 E.164 号码";
 const INVALID_PERMISSION_MESSAGE = "运营权限不合法：只接受 finance 或 general";
 const MISSING_DISPLAY_NAME_MESSAGE = "显示名必填：不能为空或只有空白";
-const INVALID_DISPLAY_NAME_MESSAGE = "显示名不合法：含不可见字符，或超过 80 个字符";
+const INVALID_DISPLAY_NAME_MESSAGE =
+  "显示名不合法：含不可见字符，或超过 80 个字符";
 const PHONE_TAKEN_MESSAGE =
   "该手机号已注册：一个手机号只对应一个账号（任意角色）";
 
@@ -180,7 +184,10 @@ describe("runOperatorCreate：参数个数", () => {
     { name: "不带参数", argv: [] },
     { name: "只有手机号", argv: [LOCAL_PHONE] },
     { name: "缺权限", argv: [LOCAL_PHONE, DISPLAY_NAME] },
-    { name: "带多余参数", argv: [LOCAL_PHONE, DISPLAY_NAME, "finance", "多余"] },
+    {
+      name: "带多余参数",
+      argv: [LOCAL_PHONE, DISPLAY_NAME, "finance", "多余"],
+    },
   ])("$name：只输出用法、exitCode 1、不写任何用户", async ({ argv }) => {
     const repo = new CountingRepository();
 
@@ -254,6 +261,9 @@ describe("runOperatorCreate：并发撞号与未知异常", () => {
       stdout: "",
       stderr: `${PHONE_TAKEN_MESSAGE}\n`,
     });
+    expect(await repo.getUserByPhone(E164_PHONE)).toBeUndefined();
+    expectNotEchoed(result, LOCAL_PHONE, `${PHONE_TAKEN_MESSAGE}\n`);
+    expectNotEchoed(result, DISPLAY_NAME, `${PHONE_TAKEN_MESSAGE}\n`);
   });
 
   it("createUser 抛其他异常：原样抛给调用方（不转成退出码，也不打印 message）", async () => {
@@ -310,47 +320,75 @@ describe("runOperatorCreate：显示名必填", () => {
 // 每个类别一个 it.each：一律非零退出、stdout 为空、没调 createUser、库里没有
 // 用户、输出（含手机号规范化后的写法）不回显输入。
 describe("runOperatorCreate：手机号 × 恶意输入用例集", () => {
-  it.each(controlChars)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [value, DISPLAY_NAME, "finance"],
-      `${INVALID_PHONE_MESSAGE}\n`,
-    );
-  });
+  it.each(controlChars)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [value, DISPLAY_NAME, "finance"],
+        `${INVALID_PHONE_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(slashBackslash)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [value, DISPLAY_NAME, "finance"],
-      `${INVALID_PHONE_MESSAGE}\n`,
-    );
-  });
+  it.each(slashBackslash)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [value, DISPLAY_NAME, "finance"],
+        `${INVALID_PHONE_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(protocolAndAt)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [value, DISPLAY_NAME, "finance"],
-      `${INVALID_PHONE_MESSAGE}\n`,
-    );
-  });
+  it.each(protocolAndAt)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [value, DISPLAY_NAME, "finance"],
+        `${INVALID_PHONE_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(nonAsciiLookalikes)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [value, DISPLAY_NAME, "finance"],
-      `${INVALID_PHONE_MESSAGE}\n`,
-    );
-  });
+  it.each(nonAsciiLookalikes)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [value, DISPLAY_NAME, "finance"],
+        `${INVALID_PHONE_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(emptyAndLong)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [value, DISPLAY_NAME, "finance"],
-      `${INVALID_PHONE_MESSAGE}\n`,
-    );
-  });
+  it.each(emptyAndLong)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [value, DISPLAY_NAME, "finance"],
+        `${INVALID_PHONE_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(nonStrings)("$label：非零退出、不抛错，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [value, DISPLAY_NAME, "finance"],
-      `${INVALID_PHONE_MESSAGE}\n`,
-    );
-  });
+  it.each(nonStrings)(
+    "$label：非零退出、不抛错，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [value, DISPLAY_NAME, "finance"],
+        `${INVALID_PHONE_MESSAGE}\n`,
+      );
+    },
+  );
+
+  it.each(fullWidthDigits)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [value, DISPLAY_NAME, "finance"],
+        `${INVALID_PHONE_MESSAGE}\n`,
+      );
+    },
+  );
 });
 
 describe("runOperatorCreate：显示名 × 恶意输入用例集", () => {
@@ -379,72 +417,143 @@ describe("runOperatorCreate：显示名 × 恶意输入用例集", () => {
     },
   );
 
+  it.each(invisibleAndBidi)(
+    "$label：拒（含不可见字符），不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, value, "finance"],
+        `${INVALID_DISPLAY_NAME_MESSAGE}\n`,
+      );
+    },
+  );
+
+  it.each(invisibleFormatting)(
+    "$label：拒（含不可见字符），不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, value, "finance"],
+        `${INVALID_DISPLAY_NAME_MESSAGE}\n`,
+      );
+    },
+  );
+
   // 控制字符（C0 与 DEL）、非字符串一律拒；空串与只有空白报「必填」。
-  it.each(controlChars)("$label：拒（含不可见字符），不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [LOCAL_PHONE, value, "finance"],
-      `${INVALID_DISPLAY_NAME_MESSAGE}\n`,
-    );
-  });
+  it.each(controlChars)(
+    "$label：拒（含不可见字符），不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, value, "finance"],
+        `${INVALID_DISPLAY_NAME_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(nonStrings)("$label：非零退出、不抛错，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [LOCAL_PHONE, value, "finance"],
-      `${INVALID_DISPLAY_NAME_MESSAGE}\n`,
-    );
-  });
+  it.each(nonStrings)(
+    "$label：非零退出、不抛错，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, value, "finance"],
+        `${INVALID_DISPLAY_NAME_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(emptyAndLong)("$label：非零退出，不留用户，输出不回显", async ({ label, value }) => {
-    // 空串走必填文案；「只有空白」夹着 TAB，parseDisplayName 在 trim 前先查
-    // 控制字符，走不合法；超长串同样走不合法。
-    const expected =
-      label === "空串"
-        ? `${MISSING_DISPLAY_NAME_MESSAGE}\n`
-        : `${INVALID_DISPLAY_NAME_MESSAGE}\n`;
-    await expectRejectedRun([LOCAL_PHONE, value, "finance"], expected);
-  });
+  it.each(emptyAndLong)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ label, value }) => {
+      // 空串走必填文案；「只有空白」夹着 TAB，parseDisplayName 在 trim 前先查
+      // 控制字符，走不合法；超长串同样走不合法。
+      const expected =
+        label === "空串"
+          ? `${MISSING_DISPLAY_NAME_MESSAGE}\n`
+          : `${INVALID_DISPLAY_NAME_MESSAGE}\n`;
+      await expectRejectedRun([LOCAL_PHONE, value, "finance"], expected);
+    },
+  );
 });
 
 describe("runOperatorCreate：权限 × 恶意输入用例集", () => {
-  it.each(controlChars)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [LOCAL_PHONE, DISPLAY_NAME, value],
-      `${INVALID_PERMISSION_MESSAGE}\n`,
-    );
-  });
+  it.each(controlChars)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, DISPLAY_NAME, value],
+        `${INVALID_PERMISSION_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(slashBackslash)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [LOCAL_PHONE, DISPLAY_NAME, value],
-      `${INVALID_PERMISSION_MESSAGE}\n`,
-    );
-  });
+  it.each(slashBackslash)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, DISPLAY_NAME, value],
+        `${INVALID_PERMISSION_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(protocolAndAt)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [LOCAL_PHONE, DISPLAY_NAME, value],
-      `${INVALID_PERMISSION_MESSAGE}\n`,
-    );
-  });
+  it.each(protocolAndAt)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, DISPLAY_NAME, value],
+        `${INVALID_PERMISSION_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(nonAsciiLookalikes)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [LOCAL_PHONE, DISPLAY_NAME, value],
-      `${INVALID_PERMISSION_MESSAGE}\n`,
-    );
-  });
+  it.each(nonAsciiLookalikes)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, DISPLAY_NAME, value],
+        `${INVALID_PERMISSION_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(emptyAndLong)("$label：非零退出，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [LOCAL_PHONE, DISPLAY_NAME, value],
-      `${INVALID_PERMISSION_MESSAGE}\n`,
-    );
-  });
+  it.each(emptyAndLong)(
+    "$label：非零退出，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, DISPLAY_NAME, value],
+        `${INVALID_PERMISSION_MESSAGE}\n`,
+      );
+    },
+  );
 
-  it.each(nonStrings)("$label：非零退出、不抛错，不留用户，输出不回显", async ({ value }) => {
-    await expectRejectedRun(
-      [LOCAL_PHONE, DISPLAY_NAME, value],
-      `${INVALID_PERMISSION_MESSAGE}\n`,
-    );
+  it.each(nonStrings)(
+    "$label：非零退出、不抛错，不留用户，输出不回显",
+    async ({ value }) => {
+      await expectRejectedRun(
+        [LOCAL_PHONE, DISPLAY_NAME, value],
+        `${INVALID_PERMISSION_MESSAGE}\n`,
+      );
+    },
+  );
+});
+
+// 票面要求：非字符串类别包含「只有一个合法值的数组」——数组里包着合法值也
+// 不能被当成字符串放行（String(["finance"]) === "finance"）。
+describe("runOperatorCreate：只有一个合法值的数组", () => {
+  it.each([
+    {
+      label: "手机号",
+      argv: [[LOCAL_PHONE], DISPLAY_NAME, "finance"],
+      message: INVALID_PHONE_MESSAGE,
+    },
+    {
+      label: "显示名",
+      argv: [LOCAL_PHONE, [DISPLAY_NAME], "finance"],
+      message: INVALID_DISPLAY_NAME_MESSAGE,
+    },
+    {
+      label: "权限",
+      argv: [LOCAL_PHONE, DISPLAY_NAME, ["finance"]],
+      message: INVALID_PERMISSION_MESSAGE,
+    },
+  ])("$label 传成数组：非零退出，不留用户", async ({ argv, message }) => {
+    await expectRejectedRun(argv, `${message}\n`);
   });
 });

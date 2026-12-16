@@ -51,7 +51,9 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
       ...(input.operatorPermission === undefined
         ? {}
         : { operatorPermission: input.operatorPermission }),
-      ...(input.displayName === undefined ? {} : { displayName: input.displayName }),
+      ...(input.displayName === undefined
+        ? {}
+        : { displayName: input.displayName }),
       sessionVersion: 0,
       createdAt: new Date(),
     };

@@ -6,7 +6,10 @@
 // 不回显任何参数——参数可能来自不受信的终端输入。
 import { normalizePhone } from "../auth/otp";
 import { parseDisplayName } from "../core/display-name";
-import { isOperatorPermission, PhoneAlreadyRegisteredError } from "../core/ports";
+import {
+  isOperatorPermission,
+  PhoneAlreadyRegisteredError,
+} from "../core/ports";
 import type { UserRepository } from "../core/ports";
 
 /** 用法（stderr 固定文案；不回显任何输入）。 */
