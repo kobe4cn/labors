@@ -55,6 +55,15 @@
 //   日志（app/core/translation.ts）。PAYMENT_GATEWAY=fake 时照样查。
 // - 翻译的上游地址 GOOGLE_TRANSLATE_API_BASE（#1359、#1361，#1302 的 E2）：
 //   可选，规则和 STRIPE_API_BASE 完全一样（同一个工厂出）。
+// - Web 核心配置 DATABASE_URL、SESSION_SECRET、APP_ORIGIN（#1711，#1422 拆
+//   1/2）：只查生产 Web（input.web 为 true，只有 entry.server 传）；vite
+//   dev 和调度进程不传 web，行为不变。DATABASE_URL 没配（空串、只有空白按
+//   没配算）拒绝；SESSION_SECRET 没配、或等于开发回退密钥
+//   DEV_SESSION_SECRET（app/auth/dev-session-secret.ts，不 import
+//   secret.server.ts——见下面的注释）拒绝；APP_ORIGIN 没配、或不是纯
+//   origin（带路径、查询或 userinfo）拒绝。调度进程不需要后两项，缺
+//   DATABASE_URL 由它自己的组装报（repository.server.ts）。规则表外的单独
+//   一段，见 evaluateExternalServices。
 //
 // 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥
 //（照片的 bucket、endpoint 也算——Worker 的证件照片存在那里）。
@@ -69,11 +78,17 @@
 // app/photos/photo-store.server.ts、app/address/address-lookup.server.ts、
 // app/translate/translator.server.ts import（方向只能是这样）。
 import { apiBaseUrlRequirement, parseApiBaseUrl } from "./api-base-url.ts";
+import { DEV_SESSION_SECRET } from "../auth/dev-session-secret.ts";
 import { bankAccountKeysProblem } from "../worker/bank-account-encryption-keys.ts";
 
 export type ExternalServicesInput = {
   /** 是否生产环境：调用方用 isProduction() 判好传进来。 */
   production: boolean;
+  /**
+   * 是否 Web 进程（#1711）：只有生产 Web 才查 DATABASE_URL、SESSION_SECRET、
+   * APP_ORIGIN（entry.server 传 true）。vite dev 和调度进程不传，那三项不查。
+   */
+  web?: boolean;
   /** 环境变量（生产取 process.env；vite dev 取 loadEnv 的结果）。 */
   env: Record<string, string | undefined>;
 };
@@ -324,6 +339,21 @@ export function configured(value: string | undefined): string | undefined {
   return value.trim() || undefined;
 }
 
+/**
+ * APP_ORIGIN 的纯 origin 判定（#1711）：与 app/http.server.ts 的
+ * readAppOrigin 同口径（new URL 后比对 origin），但不 import 它——那会把
+ * node 专有依赖拉进 vite 配置（见文件头注释）。必须拿原始值：trim 后再判
+ * 会出现「 https://host 」启动放行、运行时每个请求都报错（readAppOrigin
+ * 不 trim）。
+ */
+function isPureOrigin(value: string): boolean {
+  try {
+    return new URL(value).origin === value;
+  } catch {
+    return false;
+  }
+}
+
 export function evaluateExternalServices(
   input: ExternalServicesInput,
 ): ExternalServicesVerdict {
@@ -350,6 +380,37 @@ export function evaluateExternalServices(
       true,
     );
     if (problem !== undefined) errors.push(problem);
+  }
+  // Web 核心配置（#1711，#1422 拆 1/2）。没进规则表：原因同银行密钥——
+  // SESSION_SECRET 要区分「没配」和「用了开发回退密钥」，APP_ORIGIN 要区分
+  // 「没配」和「不是纯 origin」，Rule 的固定文案表达不了。只在生产 Web 判
+  //（web 只有 entry.server 传）；SESSION_SECRET 走 configured()（空白按没配
+  // 算），运行时 readSessionSecret 的判定只会更宽（空白串原样当密钥用），
+  // 不会出现启动拒了、运行时却放行的错位。APP_ORIGIN 拿原始值，理由见
+  // isPureOrigin。报错只点名变量、绝不带值：DATABASE_URL 含密码，
+  // SESSION_SECRET 是密钥，APP_ORIGIN 的原值不进日志。
+  if (production && input.web) {
+    if (configured(env.DATABASE_URL) === undefined) {
+      errors.push("未设置 DATABASE_URL：生产 Web 必须配置 PostgreSQL 连接串");
+    }
+    const sessionSecret = configured(env.SESSION_SECRET);
+    if (sessionSecret === undefined) {
+      errors.push("未设置 SESSION_SECRET：生产 Web 必须配置登录会话的签名密钥");
+    } else if (sessionSecret === DEV_SESSION_SECRET) {
+      errors.push(
+        "SESSION_SECRET 不能使用开发回退密钥：生产 Web 必须配置独立的签名密钥",
+      );
+    }
+    const appOrigin = env.APP_ORIGIN;
+    if (appOrigin === undefined || appOrigin === "") {
+      errors.push(
+        "未设置 APP_ORIGIN：生产 Web 必须配置站点的公网来源，形如 https://host",
+      );
+    } else if (!isPureOrigin(appOrigin)) {
+      errors.push(
+        "APP_ORIGIN 必须是不带路径、查询或 userinfo 的 origin（形如 https://host）",
+      );
+    }
   }
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }

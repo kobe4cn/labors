@@ -17,13 +17,15 @@ import { isProduction } from "./env.server";
 // 第一次请求才报错。校验是外部服务配置的统一判定（设了支付替身开关
 // PAYMENT_GATEWAY 就拒绝；各服务的缺 key / 错 key 规则都收在那个函数里），
 // 短信的 3 个必填项也在里面（#901 的校验并入，#1454）：缺任何一项拒绝。
-// vite dev 的启动判定在 vite.config.ts（dev 下 entry.server 要到第一次
-// 请求才加载）。
+// Web 核心配置（DATABASE_URL、SESSION_SECRET、APP_ORIGIN，#1711）也在同一
+// 个判定里：web: true 才查，缺了或给了开发回退密钥、非纯 origin 同样启动
+// 即失败。vite dev 的启动判定在 vite.config.ts（dev 下 entry.server 要到
+// 第一次请求才加载）。
 // 不保存跨请求状态、不开定时器。这是有意的启动校验，是 PROJECT.md
 // 「判断生产环境只用 isProduction()（不在模块加载时读）」的例外：目的不是
 // 缓存环境判断，而是让进程在加载时就失败。
 if (isProduction()) {
-  assertExternalServices({ production: true, env: startupEnv() });
+  assertExternalServices({ production: true, web: true, env: startupEnv() });
 }
 
 export const streamTimeout = 5_000;

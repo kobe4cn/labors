@@ -18,6 +18,7 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
+import { DEV_SESSION_SECRET } from "../auth/dev-session-secret";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "../worker/bank-account-crypto.server";
 import {
   assertExternalServices,
@@ -984,6 +985,180 @@ describe("生产环境校验银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEY
       ).toEqual(OK);
     },
   );
+});
+
+// #1711（#1422 拆 1/2）：Web 核心配置 DATABASE_URL、SESSION_SECRET、
+// APP_ORIGIN。只查生产 Web（input.web 为 true，只有 entry.server 传）；
+// 调度进程和 vite dev 不传 web，三项缺了也放行（调度进程缺 DATABASE_URL 由
+// 它自己的组装报）。文案与 external-services.ts 逐字对应，这里写死、不从
+// 实现 import。
+describe("Web 核心配置：生产 Web 要求 DATABASE_URL、SESSION_SECRET、APP_ORIGIN（#1711）", () => {
+  const DATABASE_URL_MISSING_MESSAGE =
+    "未设置 DATABASE_URL：生产 Web 必须配置 PostgreSQL 连接串";
+  const SESSION_SECRET_MISSING_MESSAGE =
+    "未设置 SESSION_SECRET：生产 Web 必须配置登录会话的签名密钥";
+  const SESSION_SECRET_DEV_MESSAGE =
+    "SESSION_SECRET 不能使用开发回退密钥：生产 Web 必须配置独立的签名密钥";
+  const APP_ORIGIN_MISSING_MESSAGE =
+    "未设置 APP_ORIGIN：生产 Web 必须配置站点的公网来源，形如 https://host";
+  const APP_ORIGIN_NOT_ORIGIN_MESSAGE =
+    "APP_ORIGIN 必须是不带路径、查询或 userinfo 的 origin（形如 https://host）";
+
+  // 三项都配好的假值，值里带 marker：断言报错不回显任何值。
+  const WEB_CORE_FAKE_ENV: Record<string, string> = {
+    DATABASE_URL:
+      "postgres://web-core-marker:web-core-marker@localhost:5432/web-core-marker",
+    SESSION_SECRET: "web-core-marker-session-secret",
+    APP_ORIGIN: "https://web-core-marker.example",
+  };
+
+  /** 生产 Web 的 env：其余必填项和银行密钥都配好，再叠上 Web 核心三项与用例覆盖。 */
+  function evaluateProductionWeb(
+    env: Record<string, string | undefined> = {},
+  ) {
+    return evaluateExternalServices({
+      production: true,
+      web: true,
+      env: productionEnv({ ...WEB_CORE_FAKE_ENV, ...env }),
+    });
+  }
+
+  it("生产 Web + 三项都没配：三条报错都列出（DATABASE_URL、SESSION_SECRET、APP_ORIGIN），逐字比较", () => {
+    expect(
+      evaluateProductionWeb({
+        DATABASE_URL: undefined,
+        SESSION_SECRET: undefined,
+        APP_ORIGIN: undefined,
+      }),
+    ).toEqual({
+      ok: false,
+      errors: [
+        DATABASE_URL_MISSING_MESSAGE,
+        SESSION_SECRET_MISSING_MESSAGE,
+        APP_ORIGIN_MISSING_MESSAGE,
+      ],
+    });
+  });
+
+  it.each(BLANK_VALUES.map((c) => [c.label, c.value] as const))(
+    "生产 Web + DATABASE_URL 是「%s」：按没配处理，报错点名它、不含值",
+    (_label, value) => {
+      expect(evaluateProductionWeb({ DATABASE_URL: value })).toEqual({
+        ok: false,
+        errors: [DATABASE_URL_MISSING_MESSAGE],
+      });
+    },
+  );
+
+  it.each(BLANK_VALUES.map((c) => [c.label, c.value] as const))(
+    "生产 Web + SESSION_SECRET 是「%s」：按没配处理，报错点名它、不含值",
+    (_label, value) => {
+      expect(evaluateProductionWeb({ SESSION_SECRET: value })).toEqual({
+        ok: false,
+        errors: [SESSION_SECRET_MISSING_MESSAGE],
+      });
+    },
+  );
+
+  it("生产 Web + SESSION_SECRET 等于开发回退密钥：拒绝，点名变量、不回显值", () => {
+    expect(
+      evaluateProductionWeb({ SESSION_SECRET: DEV_SESSION_SECRET }),
+    ).toEqual({ ok: false, errors: [SESSION_SECRET_DEV_MESSAGE] });
+  });
+
+  it("生产 Web + SESSION_SECRET 是开发回退密钥去掉首尾空白：同样拒绝（trim 后比对，只会更严）", () => {
+    expect(
+      evaluateProductionWeb({ SESSION_SECRET: ` ${DEV_SESSION_SECRET}\t` }),
+    ).toEqual({ ok: false, errors: [SESSION_SECRET_DEV_MESSAGE] });
+  });
+
+  // 密钥的强度只有运行时知道，这里只查「配没配、是不是开发回退密钥」：
+  // 前后带空白、任意别的串都算配了，判定放行。
+  it("生产 Web + SESSION_SECRET 是别的值（含前后空白）：放行", () => {
+    expect(
+      evaluateProductionWeb({ SESSION_SECRET: "  not-dev-fallback \t" }),
+    ).toEqual(OK);
+  });
+
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+  ])("生产 Web + APP_ORIGIN %s：拒绝，报错点名它", (_label, value) => {
+    expect(evaluateProductionWeb({ APP_ORIGIN: value })).toEqual({
+      ok: false,
+      errors: [APP_ORIGIN_MISSING_MESSAGE],
+    });
+  });
+
+  it.each([
+    ["带路径", "https://app.example/jobs"],
+    ["带查询", "https://app.example?x=1"],
+    ["带片段", "https://app.example#f"],
+    ["带 userinfo", "https://user:pass@app.example"],
+    ["不是合法 URL", "app.example"],
+    ["只有空白", "  "],
+    ["前后带空白", " https://app.example "],
+    ["非 ASCII 近形字符（全角句点）", "https://app．example"],
+  ])("生产 Web + APP_ORIGIN %s：拒绝（不是纯 origin），报错不含原值", (_label, value) => {
+    const verdict = evaluateProductionWeb({ APP_ORIGIN: value });
+
+    expect(verdict).toEqual({
+      ok: false,
+      errors: [APP_ORIGIN_NOT_ORIGIN_MESSAGE],
+    });
+    // 报错不回显原值（APP_ORIGIN 的原值不该进启动日志）。
+    expect(JSON.stringify(verdict)).not.toContain(value);
+  });
+
+  it("生产 Web + 三项都配好：放行（其余必填项、银行密钥也齐时）", () => {
+    expect(evaluateProductionWeb()).toEqual(OK);
+  });
+
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+  ])("非生产 + web + 三项%s：放行（规则只管生产 Web）", (_label, value) => {
+    expect(
+      evaluateExternalServices({
+        production: false,
+        web: true,
+        env: developmentEnv({
+          DATABASE_URL: value,
+          SESSION_SECRET: value,
+          APP_ORIGIN: value,
+        }),
+      }),
+    ).toEqual(OK);
+  });
+
+  it("非生产 + web + SESSION_SECRET 等于开发回退密钥：放行（同一条规则只管生产）", () => {
+    expect(
+      evaluateExternalServices({
+        production: false,
+        web: true,
+        env: developmentEnv({ SESSION_SECRET: DEV_SESSION_SECRET }),
+      }),
+    ).toEqual(OK);
+  });
+
+  it("生产 + 不传 web（调度进程、vite dev 的形状）：三项都没配也放行", () => {
+    expect(
+      evaluate(
+        true,
+        productionEnv({
+          DATABASE_URL: undefined,
+          SESSION_SECRET: undefined,
+          APP_ORIGIN: undefined,
+        }),
+      ),
+    ).toEqual(OK);
+  });
+
+  it("生产 + 不传 web（调度进程、vite dev 的形状）：SESSION_SECRET 等于开发回退密钥也放行", () => {
+    expect(
+      evaluate(true, productionEnv({ SESSION_SECRET: DEV_SESSION_SECRET })),
+    ).toEqual(OK);
+  });
 });
 
 // #1451：地址变量 STRIPE_API_BASE。开发和生产都查（规则表里两种环境各一条，

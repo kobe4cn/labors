@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DrizzleQueryError } from "drizzle-orm";
 
 import { ADDRESS_LOOKUP_ENV_VARS } from "./address/address-lookup.server";
+import { DEV_SESSION_SECRET } from "./auth/dev-session-secret";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
 import { handleError } from "./entry.server";
 import {
@@ -173,6 +174,23 @@ function stubPhotoEnv(missing: Record<string, string> = {}): void {
   }
 }
 
+/**
+ * Web 核心配置的三项（#1711）：只有生产 Web 查（entry.server 传 web: true），
+ * 缺任何一项、SESSION_SECRET 用开发回退密钥、APP_ORIGIN 不是纯 origin 都在
+ * 启动判定里拒绝。显式给值、不留 undefined——缺的键会被 startupEnv 从宿主
+ * 机 .env 补上。
+ */
+function stubWebCoreEnv(missing: Record<string, string> = {}): void {
+  const values: Record<string, string> = {
+    DATABASE_URL: "postgres://entry-test-db:entry-test-db@localhost:5432/entry-test-db",
+    SESSION_SECRET: "entry-test-session-secret",
+    APP_ORIGIN: "https://entry-test.example",
+  };
+  for (const [name, value] of Object.entries(values)) {
+    vi.stubEnv(name, missing[name] ?? value);
+  }
+}
+
 /** 动态 import entry.server，返回抛出的错误（没抛则返回 undefined）。 */
 async function importEntryServer(): Promise<unknown> {
   try {
@@ -206,6 +224,8 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
   it("生产 + PAYMENT_GATEWAY=fake：import 即 reject，错误点名变量、不含开关的值", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
@@ -227,6 +247,8 @@ describe("生产环境启动即做外部服务配置判定（#1352）", () => {
   it("生产 + PAYMENT_GATEWAY 为空串：判定通过，短信配置齐全时 import 成功", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
@@ -244,6 +266,8 @@ describe("生产环境启动即校验 Stripe 必填项（#1452）", () => {
   it("生产缺 STRIPE_WEBHOOK_SECRET：import 即 reject，错误只点名它", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv({});
     stubStripeEnv({ STRIPE_WEBHOOK_SECRET: "" });
     stubAddressEnv();
@@ -293,6 +317,8 @@ describe("生产环境启动即校验银行账号加密密钥（#1380）", () =>
     async ({ value, problem }) => {
       vi.resetModules();
       vi.stubEnv("NODE_ENV", "production");
+      // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+      stubWebCoreEnv();
       stubSmsEnv({});
       stubStripeEnv();
       stubAddressEnv();
@@ -329,6 +355,8 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
     async (missing) => {
       vi.resetModules();
       vi.stubEnv("NODE_ENV", "production");
+      // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+      stubWebCoreEnv();
       stubSmsEnv({ [missing]: "" });
       stubStripeEnv();
       stubAddressEnv();
@@ -352,6 +380,8 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
   it("全不配：import 即 reject，错误按固定顺序列出 3 个必填变量", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv(Object.fromEntries(SMS_REQUIRED_ENV_VARS.map((name) => [name, ""])));
     stubStripeEnv();
     stubAddressEnv();
@@ -370,6 +400,8 @@ describe("生产环境启动即校验短信配置（#901，并入统一判定 #1
   it("3 个必填项都在、不配 origination：短信这一项不拦启动，import 成功", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv({ AWS_SMS_ORIGINATION_IDENTITY: "" });
     stubStripeEnv();
     stubAddressEnv();
@@ -397,6 +429,8 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
     async (missing) => {
       vi.resetModules();
       vi.stubEnv("NODE_ENV", "production");
+      // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+      stubWebCoreEnv();
       stubSmsEnv({});
       stubStripeEnv();
       stubAddressEnv({ [missing]: "" });
@@ -416,6 +450,8 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
   it("全不配：import 即 reject，错误按固定顺序列出 2 个凭据", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv({});
     stubStripeEnv();
     stubPhotoEnv();
@@ -434,6 +470,8 @@ describe("生产环境启动即校验地址补全凭据（#1360）", () => {
   it("选了支付替身（PAYMENT_GATEWAY 由 test.env 设成 fake）也照样查：import 即 reject", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv({ ADDRESSFINDER_SECRET: "" });
@@ -473,6 +511,8 @@ describe("生产环境启动即校验照片存储配置（#1357）", () => {
   /** 本 describe 的用例只测照片存储：短信、Stripe、地址补全都配齐，支付替身开关置空，银行密钥给合法的。 */
   function stubOtherStartupConfig(): void {
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
@@ -549,6 +589,8 @@ describe("生产环境启动即校验翻译 Key（#1361）", () => {
   /** 本 describe 的用例只测翻译 Key：短信、Stripe、地址补全、照片存储都配齐，银行密钥给合法的。 */
   function stubOtherStartupConfig(): void {
     vi.stubEnv("NODE_ENV", "production");
+    // Web 核心配置三项（#1711）配齐：这些用例测的是别的规则，别让它们混进报错。
+    stubWebCoreEnv();
     stubSmsEnv({});
     stubStripeEnv();
     stubAddressEnv();
@@ -601,6 +643,139 @@ describe("生产环境启动即校验翻译 Key（#1361）", () => {
     vi.stubEnv("PAYMENT_GATEWAY", "");
     stubTranslateEnv();
     vi.stubEnv("GOOGLE_TRANSLATE_API_BASE", "");
+
+    expect(await importEntryServer()).toBeUndefined();
+  });
+});
+
+// #1711（#1422 拆 1/2）：Web 核心配置 DATABASE_URL、SESSION_SECRET、
+// APP_ORIGIN——生产 Web 之前缺了照样能启动，要到第一个请求才 500；现在在
+// entry.server 加载时就被统一判定拦下（web: true 才查，调度进程和 vite dev
+// 不查这三项）。报错整条逐字比较、不回显值。
+describe("生产环境启动即校验 Web 核心配置（#1711）", () => {
+  const REJECT_PREFIX = "外部服务配置校验不通过，拒绝启动：\n";
+  /** Web 核心配置的报错行（与 app/config/external-services.ts 逐字对应，这里写死）。 */
+  const DATABASE_URL_MISSING_RULE =
+    "- 未设置 DATABASE_URL：生产 Web 必须配置 PostgreSQL 连接串";
+  const SESSION_SECRET_MISSING_RULE =
+    "- 未设置 SESSION_SECRET：生产 Web 必须配置登录会话的签名密钥";
+  const SESSION_SECRET_DEV_RULE =
+    "- SESSION_SECRET 不能使用开发回退密钥：生产 Web 必须配置独立的签名密钥";
+  const APP_ORIGIN_MISSING_RULE =
+    "- 未设置 APP_ORIGIN：生产 Web 必须配置站点的公网来源，形如 https://host";
+  const APP_ORIGIN_NOT_ORIGIN_RULE =
+    "- APP_ORIGIN 必须是不带路径、查询或 userinfo 的 origin（形如 https://host）";
+
+  // 已配变量的值：断言报错一个都不回显（连接串含密码、SESSION_SECRET 是密钥）。
+  const CONFIGURED_WEB_CORE_VALUES = [
+    "postgres://entry-test-db:entry-test-db@localhost:5432/entry-test-db",
+    "entry-test-session-secret",
+    "https://entry-test.example",
+  ];
+
+  /** 本 describe 的用例只测 Web 核心三项：短信、Stripe、地址补全、照片存储、翻译都配齐，支付替身开关置空，银行密钥给合法的。 */
+  function stubOtherStartupConfig(): void {
+    vi.stubEnv("NODE_ENV", "production");
+    stubWebCoreEnv();
+    stubSmsEnv({});
+    stubStripeEnv();
+    stubAddressEnv();
+    stubTranslateEnv();
+    stubPhotoEnv();
+    // test.env 给 Vitest 设了 PAYMENT_GATEWAY=fake（#1352）：置空（按没配算），
+    // 不然会先被统一判定拦下。银行密钥是生产必填（#1380）。
+    vi.stubEnv("PAYMENT_GATEWAY", "");
+    stubBankAccountKeys();
+  }
+
+  function expectNoConfiguredValues(message: string): void {
+    for (const configuredValue of CONFIGURED_WEB_CORE_VALUES) {
+      expect(message).not.toContain(configuredValue);
+    }
+  }
+
+  it.each([
+    ["没配（空串）", ""],
+    ["只有空白", " \t "],
+  ])(
+    "缺 DATABASE_URL（%s）：import 即 reject，错误只点名它",
+    async (_label, value) => {
+      vi.resetModules();
+      stubOtherStartupConfig();
+      stubWebCoreEnv({ DATABASE_URL: value });
+
+      const message = messageOf(await importEntryServer());
+
+      expect(message).toBe(`${REJECT_PREFIX}${DATABASE_URL_MISSING_RULE}`);
+      expectNoConfiguredValues(message);
+    },
+  );
+
+  it.each([
+    ["没配（空串）", ""],
+    ["只有空白", " \t "],
+  ])(
+    "缺 SESSION_SECRET（%s）：import 即 reject，错误只点名它",
+    async (_label, value) => {
+      vi.resetModules();
+      stubOtherStartupConfig();
+      stubWebCoreEnv({ SESSION_SECRET: value });
+
+      const message = messageOf(await importEntryServer());
+
+      expect(message).toBe(`${REJECT_PREFIX}${SESSION_SECRET_MISSING_RULE}`);
+      expectNoConfiguredValues(message);
+    },
+  );
+
+  it("SESSION_SECRET 等于开发回退密钥：import 即 reject，错误点名变量、不回显值", async () => {
+    vi.resetModules();
+    stubOtherStartupConfig();
+    stubWebCoreEnv({ SESSION_SECRET: DEV_SESSION_SECRET });
+
+    const message = messageOf(await importEntryServer());
+
+    expect(message).toBe(`${REJECT_PREFIX}${SESSION_SECRET_DEV_RULE}`);
+    // 值不回显：报错里不能出现密钥本身。
+    expect(message).not.toContain(DEV_SESSION_SECRET);
+  });
+
+  it("缺 APP_ORIGIN（空串）：import 即 reject，错误只点名它", async () => {
+    vi.resetModules();
+    stubOtherStartupConfig();
+    stubWebCoreEnv({ APP_ORIGIN: "" });
+
+    const message = messageOf(await importEntryServer());
+
+    expect(message).toBe(`${REJECT_PREFIX}${APP_ORIGIN_MISSING_RULE}`);
+    expectNoConfiguredValues(message);
+  });
+
+  it.each([
+    ["带路径", "https://entry-test.example/jobs"],
+    ["带查询", "https://entry-test.example?x=1"],
+    ["带 userinfo", "https://user:pass@entry-test.example"],
+    ["不是合法 URL", "entry-test.example"],
+    ["只有空白", " \t "],
+    ["前后带空白", " https://entry-test.example "],
+  ])(
+    "APP_ORIGIN $label：import 即 reject（不是纯 origin），错误不含原值",
+    async (_label, value) => {
+      vi.resetModules();
+      stubOtherStartupConfig();
+      stubWebCoreEnv({ APP_ORIGIN: value });
+
+      const message = messageOf(await importEntryServer());
+
+      expect(message).toBe(`${REJECT_PREFIX}${APP_ORIGIN_NOT_ORIGIN_RULE}`);
+      expect(message).not.toContain(value);
+      expectNoConfiguredValues(message);
+    },
+  );
+
+  it("三项都配好：Web 核心配置不拦启动，import 成功", async () => {
+    vi.resetModules();
+    stubOtherStartupConfig();
 
     expect(await importEntryServer()).toBeUndefined();
   });
