@@ -26,8 +26,11 @@ resource "aws_lb_target_group" "web" {
 }
 
 # 证书域名用 var.domain_name，DNS 验证。域名托管位置未定，这里不建
-# Route53 记录：apply 会停在验证这一步，人按 acm_validation_records
-# 输出去自己的 DNS 服务商加记录后，验证才通过、后续资源才建得出。
+# Route53 记录。验证资源会一直等到记录生效（provider 默认最多 75 分钟），
+# 而 acm_validation_records 输出要 apply 结束才看得到，所以分两步：先
+# `terraform apply -target=aws_acm_certificate.app` 建证书并取输出（或用
+# `aws acm describe-certificate` 查验证记录），到 DNS 服务商加好记录后，
+# 再跑全量 apply。
 resource "aws_acm_certificate" "app" {
   domain_name       = var.domain_name
   validation_method = "DNS"

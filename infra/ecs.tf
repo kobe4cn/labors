@@ -102,16 +102,18 @@ resource "aws_ecs_task_definition" "scheduler" {
     {
       name        = "scheduler"
       image       = "${aws_ecr_repository.app.repository_url}:${var.image_tag}"
-      command     = ["npm", "run", "scheduler"]
+      command     = ["node", "build/scheduler/scheduler-cli.js"]
       environment = local.app_environment
       secrets     = local.app_secrets
-      # SIGTERM 后调度进程最多等 25 秒收尾（app/scheduler.server.ts），
-      # stopTimeout 40 给它留够。
+      # 直接用 node 当主进程（等同 npm run scheduler），SIGTERM 不经 npm
+      # 转发。调度进程最多等 25 秒收尾（app/scheduler.server.ts），
+      # stopTimeout 40 给它留够。健康检查同样直接跑 node（等同 npm run
+      # scheduler:health），省掉 npm 冷启动，0.25 vCPU 上 timeout 给 10 秒。
       stopTimeout = 40
       healthCheck = {
-        command     = ["CMD", "npm", "run", "scheduler:health"]
+        command     = ["CMD", "node", "build/scheduler/scheduler-health-cli.js"]
         interval    = 30
-        timeout     = 5
+        timeout     = 10
         retries     = 3
         startPeriod = 120
       }

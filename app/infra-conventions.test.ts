@@ -655,6 +655,27 @@ export function secretKeysWrongSet(tf: string): string[] {
 }
 
 /**
+ * locals.app_secrets 必须逐个取 secret_keys、valueFrom 指向 app secret 的同名
+ * JSON 键（`${arn}:${key}::`）。写成空列表、写错 ARN 或键名，敏感变量就
+ * 不会注入，测试要变红；解析不到时同样报违规（fail-closed）。
+ */
+export function appSecretsViolations(tf: string): string[] {
+  const lines = tf
+    .split("\n")
+    .filter((line) => /^\s*app_secrets\s*=/.test(line));
+  if (lines.length !== 1) {
+    return [`locals.app_secrets 应恰好定义 1 次，实际 ${lines.length} 次`];
+  }
+  const ok =
+    /^\s*app_secrets\s*=\s*\[for (\w+) in local\.secret_keys\s*:\s*\{\s*name\s*=\s*\1,\s*valueFrom\s*=\s*"\$\{aws_secretsmanager_secret\.app\.arn\}:\$\{\1\}::"\s*\}\]\s*$/;
+  return ok.test(lines[0])
+    ? []
+    : [
+        "locals.app_secrets 不是逐个取 secret_keys、valueFrom 指向 app secret 同名键",
+      ];
+}
+
+/**
  * 没有引用共用 locals 的任务定义：environment / secrets 必须整体来自
  * local.app_environment 与 local.app_secrets，谁在任务定义里展开明文
  * 就抓谁。
@@ -925,6 +946,7 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
     const tf = readTfSources();
     expect(secretKeysWrongSet(tf)).toEqual([]);
     expect(secretKeysMisplaced(tf)).toEqual([]);
+    expect(appSecretsViolations(tf)).toEqual([]);
     expect(taskDefinitionsWithoutSharedLocals(tf)).toEqual([]);
   });
 
@@ -1292,6 +1314,21 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       violations.some((violation) => violation.includes(needle)),
       violations.join("；"),
     ).toBe(true);
+  });
+
+  it.each([
+    ["写成空列表", "  app_secrets = []"],
+    [
+      "valueFrom 指向别的 secret",
+      '  app_secrets = [for key in local.secret_keys : { name = key, valueFrom = "${aws_secretsmanager_secret.other.arn}:${key}::" }]',
+    ],
+    [
+      "valueFrom 不按键取值",
+      "  app_secrets = [for key in local.secret_keys : { name = key, valueFrom = aws_secretsmanager_secret.app.arn }]",
+    ],
+    ["不定义 app_secrets", "  app_environment = []"],
+  ])("抓到 app_secrets 写坏：%s", (_label, line) => {
+    expect(appSecretsViolations(`locals {\n${line}\n}`)).not.toEqual([]);
   });
 
   it("干净文本不误报：引用共用 locals 的任务定义、注释里提到的资源名", () => {
