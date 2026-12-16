@@ -45,6 +45,7 @@ import { fullPageScreenshot } from "./support/screenshot";
 import {
   abandon,
   approveVariationE2e,
+  approveVariationWithInboxE2e,
   cancelE2eJob,
   changeE2eJobPrice,
   acceptAssignment,
@@ -4947,6 +4948,105 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Machine translated")).toHaveCount(0);
     await requester.getByText("Original", { exact: true }).click();
     await expect(requester.getByText("需要把沙发搬上三楼。")).toBeVisible();
+  });
+
+  // Variation 批准 / 拒绝后通知 Worker，Assignment 详情显示「已批准」
+  //（#1780，票面 Browser check）：独立新工单（不动主链路）。批准要网关，
+  // UI 的「Approve」在 e2e 生产构建里不渲染，由测试进程直调真实
+  // approveVariation，但站内通知照生产组装写进同一个库
+  //（approveVariationWithInboxE2e），并断言短信出口 0 条；拒绝走
+  // Requester 页面的「Reject」按钮（服务端真实通知渠道）。接单的是本
+  // 用例现建的 Worker：这张单停在 checkedIn、带已批准的追加金额，用
+  // worker-1 / worker-2 会改掉后面收入页用例的锁定金额。
+  test("Variation 批准 / 拒绝后 Worker 收到站内通知，点开 Assignment 详情显示「已批准」（#1780）", async ({
+    browser,
+  }) => {
+    const requester = requesterPage!;
+    const notifyWorkerPhone = "+64211780001";
+    const notifyWorker = await repo.createUser({
+      phone: notifyWorkerPhone,
+      role: "worker",
+    });
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await workerContext.newPage();
+    try {
+      await login(page, notifyWorkerPhone, "/worker/jobs");
+      const jobTitle = "E2E variation notify job";
+      const notifyJob = await publishE2eJob("requester-1", jobTitle);
+      const notifyAssignment = await grabAndCheckIn(
+        notifyWorker.id,
+        notifyJob.id,
+      );
+      const assignmentPath = `/worker/assignments/${notifyAssignment.id}`;
+      await proposeVariation(notifyWorker.id, notifyAssignment.id, {
+        amount: 4000,
+        note: "Extra wall anchors needed.",
+      });
+
+      // 1. Requester 详情页先有待批准卡；批准后待批准卡消失，短信 0 条。
+      await requester.goto(`/requester/jobs/${notifyJob.id}`);
+      await expect(
+        requester.getByRole("heading", { name: "Variation from the worker" }),
+      ).toBeVisible();
+      const { smsSent } = await approveVariationWithInboxE2e(
+        "requester-1",
+        notifyAssignment.id,
+      );
+      expect(smsSent).toBe(0);
+      await requester.goto(`/requester/jobs/${notifyJob.id}`);
+      await expect(requester.getByText("Approved additional amount")).toBeVisible();
+      await expect(
+        requester.getByRole("heading", { name: "Variation from the worker" }),
+      ).toHaveCount(0);
+
+      // 2. Worker 通知页：一条带 Job 标题的「已批准」通知。
+      await page.goto("/worker/notifications");
+      const approvedItem = page.getByRole("button", {
+        name: `The Variation for job "${jobTitle}" was approved.`,
+      });
+      await expect(approvedItem).toHaveCount(1);
+
+      // 3. 点开：跳到 Assignment 详情，「已批准」卡片（h3）恰好一个、带金额。
+      await approvedItem.click();
+      await expect(page).toHaveURL(assignmentPath);
+      const approvedHeading = page.getByRole("heading", {
+        level: 3,
+        name: "Variation approved",
+      });
+      await expect(approvedHeading).toHaveCount(1);
+      await expect(approvedHeading).toBeVisible();
+      await expect(page.getByText("NZ$40.00")).toBeVisible();
+
+      // 4. 再提一条：待批准卡出现，「已批准」卡片消失（最后一条是 pending）。
+      await page.locator('input[name="variationAmount"]').fill("15");
+      await page.locator('textarea[name="variationNote"]').fill("Second extra part.");
+      await page.getByRole("button", { name: "Send for approval" }).click();
+      await expect(
+        page.getByRole("heading", { name: "Variation awaiting approval" }),
+      ).toBeVisible();
+      await expect(approvedHeading).toHaveCount(0);
+
+      // 5. Requester 在页面上拒绝：Worker 收到「已拒绝」通知，点开后
+      //    只有被拒卡片，没有「已批准」卡片。
+      await requester.goto(`/requester/jobs/${notifyJob.id}`);
+      await requester.getByRole("button", { name: "Reject" }).click();
+      await expect(requester.getByRole("button", { name: "Reject" })).toHaveCount(0);
+      await page.goto("/worker/notifications");
+      const rejectedItem = page.getByRole("button", {
+        name: `The Variation for job "${jobTitle}" was rejected.`,
+      });
+      await expect(rejectedItem).toHaveCount(1);
+      await rejectedItem.click();
+      await expect(page).toHaveURL(assignmentPath);
+      await expect(
+        page.getByRole("heading", { level: 3, name: "Variation rejected" }),
+      ).toHaveCount(1);
+      await expect(approvedHeading).toHaveCount(0);
+    } finally {
+      await workerContext.close();
+    }
   });
 
   // Variation 被拒绝 → 免责退出（#403 拆 2/2，票面 Browser check）：独立

@@ -23,6 +23,7 @@ import {
   disputes,
   e2ePhotoStore,
   marketplace,
+  marketplaceWithInbox,
   moveJobStartToSoon,
   repo,
   warrantyClaims,
@@ -503,6 +504,21 @@ export function approveVariationE2e(
   assignmentId: string,
 ): Promise<Assignment> {
   return marketplace().approveVariation(requesterId, assignmentId);
+}
+
+/**
+ * 批准 Variation 并把站内通知真实落库（#1780）：同 approveVariationE2e
+ * 直调真实 approveVariation（UI 的「Approve」要网关），但通知渠道照生产
+ * 组装写进 PostgreSQL，Worker 通知页能看到 variationResponded；返回短信
+ * 出口记下的条数，供断言「批准不发短信」。
+ */
+export async function approveVariationWithInboxE2e(
+  requesterId: string,
+  assignmentId: string,
+): Promise<{ assignment: Assignment; smsSent: number }> {
+  const { commands, sms } = marketplaceWithInbox();
+  const assignment = await commands.approveVariation(requesterId, assignmentId);
+  return { assignment, smsSent: sms.sent.length };
 }
 
 /**
