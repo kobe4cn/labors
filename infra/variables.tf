@@ -239,3 +239,18 @@ variable "alert_email" {
     error_message = "要是一个邮箱地址（local@domain，占位写 ops@example.com）。"
   }
 }
+
+# ALB 5xx 比例告警的阈值（#1740，部署 5b）：(ELB 5xx + target 5xx) 占
+# RequestCount 的比例超过它就告警。低流量时比例会放大（2 个请求 1 个
+# 5xx 就是 50%），这里有意不设最小请求数门槛，见 docs/runbook.md
+# 「ALB 告警（#1740）」。
+variable "alb_5xx_ratio_threshold" {
+  description = "ALB 5xx 比例告警的阈值（比例，大于 0 小于 1，占位写 0.05）。"
+  type        = number
+  default     = 0.05
+
+  validation {
+    condition     = var.alb_5xx_ratio_threshold > 0 && var.alb_5xx_ratio_threshold < 1
+    error_message = "要是一个比例（大于 0 且小于 1，占位写 0.05）。"
+  }
+}
