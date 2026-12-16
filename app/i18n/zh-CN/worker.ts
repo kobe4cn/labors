@@ -332,13 +332,15 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   //（未续期的）过期时出现。
   "worker.me.credentialsLink": "我的资质",
   "worker.me.credentialsAttention": "需要处理",
-  // 收入页（#686 拆 1/3）：汇总四个数与本人的 Payout 记录。说法按
+  // 收入页（#686 拆 1/3）：汇总五个数与本人的 Payout 记录。说法按
   // GLOSSARY「资金」一节：锁定中 / 待打款 / 未结 Recovery / 已打款累计；
+  // 转账中与行状态的说法照运营侧 operator.payouts.lineStatus.*（#1705）。
   // Recovery 措辞参照 worker.assignments.recovery.*。
   "worker.earnings.metaTitle": "收入 · Labors",
   "worker.earnings.title": "收入",
   "worker.earnings.locked": "锁定中",
   "worker.earnings.payable": "待打款",
+  "worker.earnings.inTransfer": "转账中",
   "worker.earnings.recoveryOutstanding": "未结 Recovery",
   "worker.earnings.paidTotal": "已打款累计",
   "worker.earnings.recovery.title": "待扣回金额",
@@ -347,6 +349,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.earnings.payouts.column.date": "日期",
   "worker.earnings.payouts.column.amount": "实付金额",
   "worker.earnings.payouts.column.recovered": "本次扣回",
+  "worker.earnings.payouts.column.status": "状态",
+  "worker.earnings.payouts.status.pending": "待转账",
+  "worker.earnings.payouts.status.paid": "已转账",
   "worker.earnings.payouts.empty": "还没有打款记录",
   "worker.earnings.payouts.emptyDescription":
     "每次打款的日期和实付金额会列在这里。",

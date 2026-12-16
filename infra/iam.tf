@@ -1,0 +1,77 @@
+# ECS 任务的两个角色（#1423 拆 3b）：执行角色拉镜像、写日志、读 secret；
+# 任务角色表明任务身份，业务权限 3c 再按需加。
+resource "aws_iam_role" "execution" {
+  name = "${var.project}-${var.environment}-ecs-execution"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Principal = { Service = "ecs-tasks.amazonaws.com" }
+        Action    = "sts:AssumeRole"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "execution_managed" {
+  role       = aws_iam_role.execution.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+# 读应用 secret 只授权到这一个 ARN，不给通配：任务定义的 secrets 全指向
+# 它，范围够了；别的 secret 读取不了。
+resource "aws_iam_role_policy" "execution_app_secret" {
+  name = "read-app-secret"
+  role = aws_iam_role.execution.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "secretsmanager:GetSecretValue"
+        Resource = [aws_secretsmanager_secret.app.arn]
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role" "task" {
+  name = "${var.project}-${var.environment}-ecs-task"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Principal = { Service = "ecs-tasks.amazonaws.com" }
+        Action    = "sts:AssumeRole"
+      }
+    ]
+  })
+}
+
+# 短信 IAM 用户（app/sms/aws-sms-sender.ts 用静态 access key）：key 由人在
+# 控制台生成后填进 secret（aws_iam_access_key 会把 key 写进 state，不建）。
+# S3 的静态 key 同理归 secret，不走角色。
+resource "aws_iam_user" "sms" {
+  name = "${var.project}-${var.environment}-sms"
+}
+
+resource "aws_iam_user_policy" "sms_send" {
+  name = "send-text-message"
+  user = aws_iam_user.sms.name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "sms-voice:SendTextMessage"
+        Resource = ["*"]
+      }
+    ]
+  })
+}

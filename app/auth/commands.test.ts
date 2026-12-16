@@ -8086,7 +8086,7 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
       repo.listLedgerEntries(),
       repo.listPayouts(),
     ]);
-    return workerEarnings(workerId, [], ledgerEntries, payouts).paidTotal;
+    return workerEarnings(workerId, [], ledgerEntries, payouts, []).paidTotal;
   }
 
   it("逐行登记「已转账」：finance 能调，登记记录的 operatorId 是会话用户（夹带的 operatorId / payoutId 不生效），该 Worker 的 paidTotal 增加这一行的金额（验收 1）", async () => {

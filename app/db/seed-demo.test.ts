@@ -99,6 +99,7 @@ describe("seedDemo", () => {
         await repo.listAssignments(),
         await repo.listLedgerEntries(),
         await repo.listPayouts(),
+        [],
       );
     const w1 = await read("worker-1");
     expect(w1.locked).toBeGreaterThan(0);

@@ -9238,19 +9238,21 @@ test.describe.serial("主链路", () => {
     // NZ$120.00；#1182 组织工单照片用例那张 evidenceSubmitted 的
     // NZ$120.00 也算在内）；欠款已被 #376 的 Payout 扣清：没有「未结
     // Recovery」这一项。
-    await expect(cards).toHaveCount(3);
+    await expect(cards).toHaveCount(4);
     await expect(cards.nth(0)).toContainText("Locked in assignments");
     await expect(cards.nth(0)).toContainText("NZ$1,250.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
-    // 已打款累计按 PAIDOUT 余额算（#1308）：#376 那一批还在「待转账」
-    //（PAYOUT_PENDING），不算已打款，所以是 0。
-    await expect(cards.nth(2)).toContainText("Total paid out");
-    await expect(cards.nth(2)).toContainText("NZ$0.00");
+    // 转账中（#1705）：#376 那一批还在「待转账」（PAYOUT_PENDING）。
+    await expect(cards.nth(2)).toContainText("In transfer");
+    await expect(cards.nth(2)).toContainText("NZ$107.66");
+    // 已打款累计按 PAIDOUT 余额算（#1308）：财务还没登记转账，是 0。
+    await expect(cards.nth(3)).toContainText("Total paid out");
+    await expect(cards.nth(3)).toContainText("NZ$0.00");
     await expect(page.getByText("Outstanding Recovery")).toHaveCount(0);
 
-    // Payout 记录仍读旧批次的 jsonb lines：待转账批次不在这里（按批次行
-    // 显示由 #1314 做），所以是空态（表格里只有一行空态文案）。
+    // 打款记录按批次行显示（#1705）：#376 那批待转账，一行
+    //「Pending transfer」，实付 NZ$107.66、本次扣回 NZ$12.34。
     const historySection = page.locator("section", {
       has: page.getByRole("heading", { name: "Payout history" }),
     });
@@ -9258,9 +9260,12 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Payout history" }),
     ).toBeVisible();
     await expect(historySection.locator("tbody tr")).toHaveCount(1);
-    await expect(historySection.getByText("No payouts yet.")).toBeVisible();
-    await expect(page.getByText("NZ$107.66")).toHaveCount(0);
-    await expect(page.getByText("NZ$12.34")).toHaveCount(0);
+    await expect(historySection.getByText("No payouts yet.")).toHaveCount(0);
+    await expect(
+      historySection.getByRole("cell").filter({ hasText: "Pending transfer" }),
+    ).toHaveCount(1);
+    await expect(historySection.getByText("NZ$107.66")).toHaveCount(1);
+    await expect(historySection.getByText("NZ$12.34")).toHaveCount(1);
 
     // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
     const worker2 = worker2Page!;
@@ -9270,10 +9275,11 @@ test.describe.serial("主链路", () => {
       worker2.getByRole("heading", { level: 1, name: "Earnings" }),
     ).toHaveCount(2);
     const worker2Cards = worker2.locator("div.grid > div");
-    await expect(worker2Cards).toHaveCount(3);
+    await expect(worker2Cards).toHaveCount(4);
     await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");
     await expect(worker2Cards.nth(1)).toContainText("NZ$0.00");
     await expect(worker2Cards.nth(2)).toContainText("NZ$0.00");
+    await expect(worker2Cards.nth(3)).toContainText("NZ$0.00");
     await expect(worker2.getByText("NZ$1,250.00")).toHaveCount(0);
     await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
@@ -10412,14 +10418,31 @@ test.describe.serial("主链路", () => {
     await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("Transferred");
 
     // Worker 收入页的「已打款累计」按 PAIDOUT 余额算（#1308）：登记成
-    // 已转账后增加这一行的金额（NZ$0.00 → NZ$107.66）；转账失败的那一批
-    // 不算，第三批是另一个 Worker 的，不进 worker-1 的累计。
+    // 已转账后增加这一行的金额（NZ$0.00 → NZ$107.66）；转账中清零（#1705）。
+    // 转账失败的那一批不算，第三批是另一个 Worker 的，不进 worker-1 的累计。
     const worker = workerPage!;
     await switchLang(worker, "en", "/worker/earnings");
     const cards = worker.locator("div.grid > div");
-    await expect(cards).toHaveCount(3);
-    await expect(cards.nth(2)).toContainText("Total paid out");
-    await expect(cards.nth(2)).toContainText("NZ$107.66");
+    await expect(cards).toHaveCount(4);
+    await expect(cards.nth(2)).toContainText("In transfer");
+    await expect(cards.nth(2)).toContainText("NZ$0.00");
+    await expect(cards.nth(3)).toContainText("Total paid out");
+    await expect(cards.nth(3)).toContainText("NZ$107.66");
+    // 打款记录（#1705）：同一行从「Pending transfer」变「Transferred」，实付
+    // 等于「已打款累计」；页面不出现完整账号，也没有 Retention 字样。
+    const workerHistoryRows = worker
+      .locator("section", {
+        has: worker.getByRole("heading", { name: "Payout history" }),
+      })
+      .locator("tbody tr");
+    await expect(workerHistoryRows).toHaveCount(1);
+    const workerHistoryCells = workerHistoryRows.getByRole("cell");
+    await expect(workerHistoryCells.nth(1)).toHaveText("NZ$107.66");
+    await expect(workerHistoryCells.nth(2)).toHaveText("NZ$12.34");
+    await expect(workerHistoryCells.nth(3)).toHaveText("Transferred");
+    await expect(worker.getByText("Pending transfer")).toHaveCount(0);
+    await expect(worker.getByText(/Retention/i)).toHaveCount(0);
+    expect(await worker.content()).not.toContain("12-3456-0000001-000");
   });
 
   // #1523（票面验收 2）：证据页的 Check-in 与完工定位。另建 Worker、另造

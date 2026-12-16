@@ -15,10 +15,13 @@
 //   只记 PAYABLE → PAYOUT_PENDING，财务登记转账（#1311）后才进 PAIDOUT。
 // - paidTotal：`PAIDOUT:<workerId>` 余额（#1308）。不从 Payout 记录累加：
 //   新批次的明细在批次行里、jsonb lines 是空的，待转账的钱也不算已打款。
-// - payouts：仍从 Payout 记录的 jsonb lines 里筛本人那行（#1307 之前调
-//   网关建的历史批次），amount 是实付；recovered 缺（老批次没有该字段）
-//   或为 0 时不写这个键（页面不显示这一列的值）。新批次按行显示由
-//   #1314 做，在那之前不出现在记录里。
+// - payouts：老批次（#1307 之前调网关建的，明细在 jsonb lines）从 Payout
+//   记录里筛本人那行，amount 是实付；新批次按批次行合并进来（#1705，
+//   调用方经 listPayoutLinesForWorker 读入 batchLines，账号只有掩码），
+//   待转账 / 已转账的行都显示并带状态，转账失败的行不出现。老批次直接
+//   记 PAIDOUT（app/core/reconciliation.ts 同口径），按已转账显示。
+//   recovered 缺（老批次没有该字段）或为 0 时不写这个键（页面不显示这
+//   一列的值）。
 // 金额都是敏感数据：调用方（路由 loader）只下发本函数的返回对象，
 // 不带账本条目、余额表或批次的 reference / operatorId。
 import type { Cents } from "../core/money";
@@ -26,9 +29,10 @@ import { balances, type LedgerEntry } from "../core/ledger";
 import { planPayout } from "../core/payout-summary";
 import { outstandingRecovery } from "../core/recovery";
 import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
-import type { Assignment, Payout } from "../core/ports";
+import type { Assignment, Payout, WorkerPayoutLine } from "../core/ports";
 
-/** 本人的一次 Payout 记录行：id 与批次同源（一次批次本人最多一行）。 */
+/** 本人的一次 Payout 记录行：老批次 id 与批次同源（一次批次本人最多
+ *  一行），新批次行用批次行 id。 */
 export interface WorkerEarningsPayout {
   id: string;
   at: Date;
@@ -36,6 +40,8 @@ export interface WorkerEarningsPayout {
   amount: Cents;
   /** 本次扣回的 Recovery；缺或为 0 时不写这个键，页面不显示。 */
   recovered?: Cents;
+  /** 行状态：老批次按已转账显示；转账失败的批次行不在这里。 */
+  status: "pending" | "paid";
 }
 
 export interface WorkerEarnings {
@@ -52,8 +58,9 @@ export interface WorkerEarnings {
   /** 已打款累计：PAIDOUT 余额（财务登记转账后的钱）。 */
   paidTotal: Cents;
   /**
-   * 本人的 Payout 记录（历史批次，按时间倒序，Repository 按写入序升序
-   * 返回；at 相同保写入序）。#1308 起新批次没有 jsonb lines，不在这里。
+   * 本人的 Payout 记录（按时间倒序）：老批次从 jsonb lines 筛本人那行，
+   * 新批次按批次行合并（待转账 / 已转账带状态，失败行不出现）；at 相同
+   * 保写入序。
    */
   payouts: WorkerEarningsPayout[];
 }
@@ -64,6 +71,7 @@ export function workerEarnings(
   assignments: readonly Assignment[],
   ledgerEntries: readonly LedgerEntry[],
   payouts: readonly Payout[],
+  batchLines: readonly WorkerPayoutLine[],
 ): WorkerEarnings {
   const snapshot = balances(ledgerEntries);
   // 先收本人「进行中 / disputed」的 jobId 再取余额：同一笔 SECURED 可能
@@ -107,8 +115,25 @@ export function workerEarnings(
         ...(l.recovered !== undefined && l.recovered > 0
           ? { recovered: l.recovered }
           : {}),
+        // 老批次调网关直接转出（PAYABLE → PAIDOUT），按已转账显示。
+        status: "paid",
       });
     }
+  }
+  // 新批次的批次行（#1705）：待转账 / 已转账的行并进记录带状态；转账
+  // 失败的行不显示（钱已退回 PAYABLE，回到待打款里）。batchLines 是
+  // Worker 自己的读法（掩码账号），仍按 workerId 过滤兜一层。
+  for (const l of batchLines) {
+    if (l.workerId !== workerId || l.status === "failed") {
+      continue;
+    }
+    rows.push({
+      id: l.id,
+      at: l.payoutAt,
+      amount: l.amount,
+      ...(l.recovered > 0 ? { recovered: l.recovered } : {}),
+      status: l.status,
+    });
   }
   rows.sort((a, b) => b.at.getTime() - a.at.getTime());
   return {
