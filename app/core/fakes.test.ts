@@ -16,6 +16,7 @@ import { photoStoreContract } from "./photo-store-contract";
 import { repositoryContract } from "./repository-contract";
 import { recoveryActionLedgerEntry } from "./recovery-actions";
 import { maskNzBankAccount } from "../worker/bank-account";
+import { decryptBankAccountNumber } from "../worker/bank-account-crypto.server";
 
 // ADR 0005：内存 fake 也跑同一套契约（app/core/repository-contract.ts），
 // 保证它与 PostgreSQL 适配器行为一致；业务规则测试继续用 fake。
@@ -720,7 +721,7 @@ describe("InMemoryRepository savePayoutWithLines 写账失败不留半批（#130
         amount: 4_500,
         recovered: 0,
         accountName: "A Ngata",
-        accountNumber: "01-0123-4567890-12",
+        accountNumber: "01-0123-4567890-012",
         payableEntryIds: ["entry-1"],
       },
     ];
@@ -750,6 +751,89 @@ describe("InMemoryRepository savePayoutWithLines 写账失败不留半批（#130
   });
 });
 
+// savePayoutWithLines 的加密列（#1719）：存储结构不在 port 上，契约测
+// 不了；PG 侧在 app/db/postgres-repository.test.ts 直接查列断言。
+describe("InMemoryRepository savePayoutWithLines 写入密文列与掩码列（#1719）", () => {
+  it("建批时存下密文与掩码：密文以该行 worker_id 作 AAD、解得回建批时的账号，掩码等于 maskNzBankAccount；返回值与读回的行不带加密列", async () => {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64211900131",
+      role: "worker",
+    });
+    const account = "01-0123-4567890-012";
+    const { lines } = await repo.savePayoutWithLines(
+      { at: new Date("2026-12-16T08:00:00.000Z"), operatorId: "operator-1" },
+      [
+        {
+          workerId: worker.id,
+          amount: 4_500,
+          recovered: 0,
+          accountName: "A Ngata",
+          accountNumber: account,
+          payableEntryIds: ["entry-1"],
+        },
+      ],
+      [],
+    );
+    const stored = repo.storedPayoutLineCrypto(lines[0]!.id);
+    expect(stored?.accountNumberCiphertext).toMatch(/^v[1-9][0-9]*:/);
+    // 密文以该行 worker_id 作 AAD：本人的 userId 解得回原账号，别人的解不开。
+    expect(
+      decryptBankAccountNumber(worker.id, stored?.accountNumberCiphertext ?? ""),
+    ).toBe(account);
+    expect(() =>
+      decryptBankAccountNumber("other-worker", stored?.accountNumberCiphertext ?? ""),
+    ).toThrow();
+    expect(stored?.accountNumberMasked).toBe(maskNzBankAccount(account));
+
+    // 加密列只留在存储里：savePayoutWithLines 返回值与 listPayoutLines /
+    // getPayoutBatch 读回的行都没有这两个键（读取路径本票不变，#1722 起
+    // 才改成读掩码 / 密文）。
+    const readBack = [
+      lines[0]!,
+      ...(await repo.listPayoutLines()),
+      ...((await repo.getPayoutBatch(lines[0]!.payoutId))?.lines ?? []),
+    ];
+    expect(readBack.length).toBeGreaterThanOrEqual(3);
+    for (const line of readBack) {
+      expect(Object.keys(line)).not.toContain("accountNumberCiphertext");
+      expect(Object.keys(line)).not.toContain("accountNumberMasked");
+    }
+  });
+
+  it("账号不是规范账号（2 位后缀）时建批被拒：批次、批次行、账本条目都不留", async () => {
+    const repo = new InMemoryRepository();
+    const at = new Date("2026-12-16T08:00:00.000Z");
+    await expect(
+      repo.savePayoutWithLines(
+        { at, operatorId: "operator-1" },
+        [
+          {
+            workerId: "worker-1",
+            amount: 4_500,
+            recovered: 0,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-12",
+            payableEntryIds: ["entry-1"],
+          },
+        ],
+        [
+          {
+            at,
+            from: "PAYABLE:worker-1",
+            to: "PAYOUT_PENDING:worker-1",
+            amount: 4_500,
+            memo: "Payout batch pending",
+          },
+        ],
+      ),
+    ).rejects.toThrow("银行账号加密失败：明文不是规范化的新西兰银行账号");
+    expect(await repo.listPayouts()).toEqual([]);
+    expect(await repo.listPayoutLines()).toEqual([]);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+  });
+});
+
 // recordPayoutLineResult 的原子性（#1311）：fake 没有事务，靠「全部算好再
 // 一起写」保证（写法同 savePayoutWithLines）。放行第一条、第二条抛错：
 // 行状态、登记记录、账本都不留。
@@ -765,7 +849,7 @@ describe("InMemoryRepository recordPayoutLineResult 写账失败不留半笔登�
           amount: 5_000,
           recovered: 234,
           accountName: "A Ngata",
-          accountNumber: "01-0123-4567890-12",
+          accountNumber: "01-0123-4567890-012",
           payableEntryIds: ["entry-1"],
         },
       ],

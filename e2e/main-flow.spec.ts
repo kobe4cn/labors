@@ -32,6 +32,8 @@ import {
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { tierForWorker } from "../app/core/tier";
+import { maskNzBankAccount } from "../app/worker/bank-account";
+import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
 import { moveJobStartToSoon, pool, repo, warrantyClaims } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
@@ -7517,6 +7519,31 @@ test.describe.serial("主链路", () => {
       recovered: 1_234,
       accountNumber: "12-3456-0000001-000",
     });
+    // #1719（expand 阶段）：页面建批也双写密文列与掩码列——密文以该行
+    // worker_id 作 AAD 解回建批时的账号、不含明文，掩码等于
+    // maskNzBankAccount(账号)；payouts.lines jsonb 新批次只写 []，不含账号。
+    const { rows: encryptedRows } = await pool.query<{
+      ciphertext: string | null;
+      masked: string | null;
+      payoutLines: unknown;
+    }>(
+      `SELECT pl.account_number_ciphertext AS ciphertext,
+              pl.account_number_masked AS masked,
+              p.lines AS "payoutLines"
+         FROM payout_lines pl JOIN payouts p ON p.id = pl.payout_id
+        WHERE pl.id = $1`,
+      [payoutLineId],
+    );
+    expect(encryptedRows).toHaveLength(1);
+    const encryptedRow = encryptedRows[0]!;
+    expect(encryptedRow.ciphertext).not.toBeNull();
+    expect(encryptedRow.ciphertext).not.toContain("12-3456-0000001-000");
+    expect(encryptedRow.ciphertext).not.toContain("1234560000001000");
+    expect(
+      decryptBankAccountNumber("worker-1", encryptedRow.ciphertext!),
+    ).toBe("12-3456-0000001-000");
+    expect(encryptedRow.masked).toBe(maskNzBankAccount("12-3456-0000001-000"));
+    expect(encryptedRow.payoutLines).toEqual([]);
     const workerEntries = (await repo.listLedgerEntries()).filter(
       (entry) => entry.to === "PAIDOUT:worker-1" || entry.to === "PAYOUT_PENDING:worker-1",
     );

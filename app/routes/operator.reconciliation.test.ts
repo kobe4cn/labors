@@ -81,7 +81,7 @@ function pendingLine(workerId: string, amount: number) {
     amount,
     recovered: 0,
     accountName: "Alex Sample",
-    accountNumber: "12-3456-7890123-00",
+    accountNumber: "12-3456-7890123-000",
     payableEntryIds: [],
   };
 }

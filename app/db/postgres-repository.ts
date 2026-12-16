@@ -2140,6 +2140,19 @@ export class PostgresRepository implements Repository {
     lines: NewPayoutBatchLine[],
     entries: NewLedgerEntry[],
   ): Promise<{ payout: Payout; lines: PayoutBatchLine[] }> {
+    // 密文与掩码在事务开始之前算好（#1719，照 saveWorkerBankAccount）：
+    // 加密抛错（账号不是规范账号，REJECTED_PLAINTEXT）不能发生在事务里，
+    // 否则错误会被下面的 redactedDbError 包成数据库错误，文案就错了；
+    // 这时也还没碰库，什么都不留。先加密再算掩码：加密模块把非字符串的
+    // 账号挡掉，掩码函数只收得到规范值。
+    const encryptedLines = lines.map((line) => ({
+      ...line,
+      accountNumberCiphertext: encryptBankAccountNumber(
+        line.workerId,
+        line.accountNumber,
+      ),
+      accountNumberMasked: maskNzBankAccount(line.accountNumber),
+    }));
     // 批次、批次行与账本条目在同一个事务里（#1307）：任何一行或一条
     // 写失败（如 FK 对不上的 worker）整批回滚，不留只有批次的半批，
     // 也不留没有批次的 PAYOUT_PENDING 条目（#1308）。
@@ -2164,11 +2177,11 @@ export class PostgresRepository implements Repository {
         }
         // 空批（这一轮没有可付的 Worker）与 InMemory 一致：建出没有行的
         // 批次。
-        if (lines.length === 0) return { payout: saved, lines: [] };
+        if (encryptedLines.length === 0) return { payout: saved, lines: [] };
         const lineRows = await tx
           .insert(schema.payoutLines)
           .values(
-            lines.map((line, index) => ({
+            encryptedLines.map((line, index) => ({
               id: crypto.randomUUID(),
               payoutId: saved.id,
               lineNo: index + 1,
@@ -2177,7 +2190,10 @@ export class PostgresRepository implements Repository {
               recovered: line.recovered,
               status: "pending" as const,
               accountName: line.accountName,
+              // 明文列照写（expand 阶段，#1719）：删明文列在 contract 票。
               accountNumber: line.accountNumber,
+              accountNumberCiphertext: line.accountNumberCiphertext,
+              accountNumberMasked: line.accountNumberMasked,
               payableEntryIds: line.payableEntryIds,
             })),
           )

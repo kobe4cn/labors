@@ -4977,7 +4977,7 @@ export function repositoryContract(
             amount: 12_345,
             recovered: 234,
             accountName: "A Ngata",
-            accountNumber: "01-0123-4567890-12",
+            accountNumber: "01-0123-4567890-012",
             payableEntryIds: ["entry-1", "entry-2"],
           },
           {
@@ -4985,7 +4985,7 @@ export function repositoryContract(
             amount: 5_000,
             recovered: 0,
             accountName: "B Rotorua",
-            accountNumber: "03-9876-5432109-00",
+            accountNumber: "03-9876-5432109-000",
             payableEntryIds: ["entry-3"],
           },
         ],
@@ -5014,7 +5014,7 @@ export function repositoryContract(
         amount: 12_345,
         recovered: 234,
         accountName: "A Ngata",
-        accountNumber: "01-0123-4567890-12",
+        accountNumber: "01-0123-4567890-012",
         payableEntryIds: ["entry-1", "entry-2"],
       });
       expect(lines[1]).toMatchObject({
@@ -5022,7 +5022,7 @@ export function repositoryContract(
         amount: 5_000,
         recovered: 0,
         accountName: "B Rotorua",
-        accountNumber: "03-9876-5432109-00",
+        accountNumber: "03-9876-5432109-000",
         payableEntryIds: ["entry-3"],
       });
 
@@ -5049,7 +5049,7 @@ export function repositoryContract(
             amount: 100,
             recovered: 0,
             accountName: "A Ngata",
-            accountNumber: "01-0123-4567890-12",
+            accountNumber: "01-0123-4567890-012",
             payableEntryIds: ["e1"],
           },
           {
@@ -5057,7 +5057,7 @@ export function repositoryContract(
             amount: 200,
             recovered: 0,
             accountName: "B Rotorua",
-            accountNumber: "03-9876-5432109-00",
+            accountNumber: "03-9876-5432109-000",
             payableEntryIds: [],
           },
         ],
@@ -5074,7 +5074,7 @@ export function repositoryContract(
             amount: 300,
             recovered: 25,
             accountName: "B Rotorua",
-            accountNumber: "03-9876-5432109-00",
+            accountNumber: "03-9876-5432109-000",
             payableEntryIds: ["e2", "e3"],
           },
         ],
@@ -5114,8 +5114,8 @@ export function repositoryContract(
         role: "operator",
         operatorPermission: "finance",
       });
-      const accountA = "01-0123-4567890-12";
-      const accountB = "03-9876-5432109-00";
+      const accountA = "01-0123-4567890-012";
+      const accountB = "03-9876-5432109-000";
       const secondAt = new Date(PUBLISHED_AT.getTime() + 60_000);
 
       const first = await repo.savePayoutWithLines(
@@ -5310,7 +5310,7 @@ export function repositoryContract(
             amount: 12_345,
             recovered: 234,
             accountName: "A Ngata",
-            accountNumber: "01-0123-4567890-12",
+            accountNumber: "01-0123-4567890-012",
             payableEntryIds: ["entry-1"],
           },
         ],
@@ -5333,10 +5333,33 @@ export function repositoryContract(
         amount,
         recovered,
         accountName: "A Ngata",
-        accountNumber: "01-0123-4567890-12",
+        accountNumber: "01-0123-4567890-012",
         payableEntryIds: ["entry-1"],
       };
     }
+
+    it("savePayoutWithLines 建出批次的 jsonb lines 恒为空数组：三路读回都是 []，账号只在批次行里（#1719）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234528",
+        role: "worker",
+      });
+      const { payout } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [pendingLine(worker.id, 12_345, 0)],
+        [],
+      );
+      // jsonb lines 是旧批次（savePayout）的形状，元素类型 PayoutLine 从来
+      // 没有账号字段；新批次经 savePayoutWithLines 建批恒写空数组，账号
+      // 只在批次行里（savePayoutWithLines 返回、getPayoutBatch、listPayouts
+      // 三路读回都要是 []）。
+      expect(payout.lines).toEqual([]);
+      expect((await repo.getPayoutBatch(payout.id))?.payout.lines).toEqual([]);
+      expect(
+        (await repo.listPayouts()).find(
+          (candidate) => candidate.id === payout.id,
+        )?.lines,
+      ).toEqual([]);
+    });
 
     it("recordPayoutLineResult 登记已转账：行变 paid，账本条目与登记一起落，listPayoutLineResults 按写入顺序返回（#1311）", async () => {
       const worker = await repo.createUser({
@@ -5549,6 +5572,7 @@ export function repositoryContract(
         phone: "+64211234524",
         role: "worker",
       });
+      const inputIds = ["e1", "e2"];
       const { payout, lines } = await repo.savePayoutWithLines(
         { at: PUBLISHED_AT, operatorId: "operator-1" },
         [
@@ -5557,14 +5581,18 @@ export function repositoryContract(
             amount: 100,
             recovered: 0,
             accountName: "A Ngata",
-            accountNumber: "01-0123-4567890-12",
-            payableEntryIds: ["e1", "e2"],
+            accountNumber: "01-0123-4567890-012",
+            payableEntryIds: inputIds,
           },
         ],
         [],
       );
       const stored = async () =>
         (await repo.getPayoutBatch(payout.id))?.lines[0].payableEntryIds;
+
+      // 改调用方传入的数组（#1719 起 fake 存储行不再经 copyLine，要自己复制）
+      inputIds.push("from-input");
+      expect(await stored()).toEqual(["e1", "e2"]);
 
       // 改 savePayoutWithLines 返回行的数组
       lines[0].payableEntryIds.push("from-save");
