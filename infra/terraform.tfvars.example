@@ -25,5 +25,5 @@ sms_origination_identity = ""
 # 3c：数据层（RDS / S3）。生产建议 db_multi_az = true（成本约翻倍），
 # 预算紧可先 false；桶名换成自己的全局唯一名。
 db_multi_az              = false
-db_backup_retention_days = 7
+db_backup_retention_days = 14
 photo_bucket_versioning  = false

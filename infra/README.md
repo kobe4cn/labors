@@ -158,6 +158,7 @@ secret 里的副本就失效了，所以 `infra/rds.tf` 用
 | Fargate | Web 2 任务（0.5 vCPU / 1 GiB）+ 调度 1 任务（0.25 vCPU / 0.5 GiB），730 小时满跑 | $60 – 70 |
 | RDS 单 AZ | `db.t4g.micro` + 20 GiB 存储 | $32 – 40 |
 | RDS Multi-AZ | 同上 + `db_multi_az = true` | 约 ×2（$65 – 80） |
+| RDS 自动备份存储 | 保留 14 天；免费额度 = 实例存储大小（20 GiB），超出按 GiB 计 | $0 – 2 |
 | S3 照片桶 | 10 GiB + 请求，不开版本化 | < $1 |
 | Secrets Manager | 应用 secret 1 个 + RDS 托管主密码 1 个 | < $1 |
 | CloudWatch Logs | 30 天保留，每月几 GiB | $1 – 5 |
@@ -174,7 +175,8 @@ secret 里的副本就失效了，所以 `infra/rds.tf` 用
 1. 先在账号里启用：AWS 控制台右上角账号菜单 → Regions → Enable
    ap-southeast-6。
 2. 逐项确认要用到的服务都可用：Fargate、RDS 实例类 `db.t4g.micro`、
-   ACM。首次 init / plan 报区域未知或服务不可用时先核这一步。
+   RDS 自动备份与 PITR、ACM。首次 init / plan 报区域未知或服务不可用时
+   先核这一步。
 3. 有不可用的就整体把 `region` 改成 `ap-southeast-2`（悉尼），或个别
    服务单独换。短信本来就在 `ap-southeast-2`（`sms_region` 变量，与
    `region` 无关），换区域不用动它。
@@ -202,3 +204,6 @@ infra/ 的资源写法（安全组最小放行、加密、密钥不进 state 等
 - `docs/runbook.md`「定时推进调度进程（#560）」：调度进程的配置与退出
   行为。
 - `docs/runbook.md`「调度进程健康检查（#790）」：容器健康检查命令。
+- `docs/runbook.md`「数据库备份与恢复（#1426）」：恢复演练（恢复到临时
+  库只核对）与事故切换（停写、改名、恢复、Terraform 接管、换密码）的
+  步骤、恢复后的核对清单（行数、账本前缀与平衡）与照片误删的恢复方式。

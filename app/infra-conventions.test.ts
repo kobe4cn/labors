@@ -1390,9 +1390,10 @@ function rdsInstanceBody(tf: string) {
 
 /**
  * RDS 实例块的安全属性：存储加密、删除保护、不公开、Multi-AZ 与备份
- * 保留来自变量、主密码由 RDS 托管（不写 password）、安全组恰好只挂
- * RDS 一组；不建自定义参数组（PG 15 起默认参数组 rds.force_ssl = 1，
- * 自定义组绕开它连接就不强制 TLS 了）。
+ * 保留来自变量、实例被删时保留自动备份（delete_automated_backups =
+ * false）、主密码由 RDS 托管（不写 password）、安全组恰好只挂 RDS 一组；
+ * 不建自定义参数组（PG 15 起默认参数组 rds.force_ssl = 1，自定义组绕开
+ * 它连接就不强制 TLS 了）。
  */
 export function rdsInstanceViolations(tf: string): string[] {
   const violations: string[] = [];
@@ -1418,6 +1419,11 @@ export function rdsInstanceViolations(tf: string): string[] {
   ) {
     violations.push(
       "backup_retention_period 没有来自 var.db_backup_retention_days",
+    );
+  }
+  if (!/\bdelete_automated_backups\s*=\s*false\b/.test(body)) {
+    violations.push(
+      "delete_automated_backups 没有置 false：实例被删时自动备份要保留",
     );
   }
   if (!/\bmanage_master_user_password\s*=\s*true\b/.test(body)) {
@@ -1506,8 +1512,9 @@ export function dbSubnetGroupViolations(tf: string): string[] {
 }
 
 /**
- * db_backup_retention_days 的 validation 必须要求 >= 1：0 天等于没有
- * 备份。
+ * db_backup_retention_days 的 validation 必须要求 >= 14：恢复窗口少于
+ * 14 天不够找回误删的数据（保留期 > 0 即开启 PITR）；默认值也不能
+ * 低于 14。
  */
 export function dbBackupRetentionValidationViolations(tf: string): string[] {
   const block = [...tf.matchAll(VARIABLE_BLOCK)].find(
@@ -1518,8 +1525,14 @@ export function dbBackupRetentionValidationViolations(tf: string): string[] {
   if (validation === undefined) {
     return ["db_backup_retention_days 没有 validation 块"];
   }
-  if (!/>=\s*1\b/.test(validation)) {
-    return ["db_backup_retention_days 的 validation 没有要求 >= 1"];
+  if (!/>=\s*14\b/.test(validation)) {
+    return [
+      "db_backup_retention_days 的 validation 没有要求 >= 14：保留窗口少于 14 天不够",
+    ];
+  }
+  const declaredDefault = /\bdefault\s*=\s*(\d+)/.exec(block[2]);
+  if (declaredDefault === null || Number(declaredDefault[1]) < 14) {
+    return ["db_backup_retention_days 的默认值小于 14"];
   }
   return [];
 }
@@ -1763,7 +1776,7 @@ describe("infra/ 约定：数据层（3c：RDS / S3 / README）", () => {
     ).toEqual(["photos"]);
   });
 
-  it("RDS：加密、删除保护、私有、备份与 Multi-AZ 来自变量、托管主密码、只挂 RDS 安全组", () => {
+  it("RDS：加密、删除保护、私有、备份与 Multi-AZ 来自变量、删实例保留自动备份、托管主密码、只挂 RDS 安全组", () => {
     const tf = readTfSources();
     expect(rdsInstanceViolations(tf)).toEqual([]);
     expect(dbSubnetGroupViolations(tf)).toEqual([]);
@@ -1804,6 +1817,7 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
     "  publicly_accessible     = false",
     "  multi_az                = var.db_multi_az",
     "  backup_retention_period = var.db_backup_retention_days",
+    "  delete_automated_backups = false",
     "  manage_master_user_password = true",
     "  db_subnet_group_name        = aws_db_subnet_group.main.name",
     "  vpc_security_group_ids      = [aws_security_group.rds.id]",
@@ -1894,7 +1908,7 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
       [
         'variable "db_backup_retention_days" {',
         "  type    = number",
-        "  default = 7",
+        "  default = 14",
         "",
         "  validation {",
         "    condition     = var.db_backup_retention_days >= 0",
@@ -1903,7 +1917,45 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
         "}",
       ].join("\n"),
       dbBackupRetentionValidationViolations,
-      ">= 1",
+      ">= 14",
+    ],
+    [
+      "备份保留的 validation 放宽到 7（窗口不够两周）",
+      [
+        'variable "db_backup_retention_days" {',
+        "  type    = number",
+        "  default = 14",
+        "",
+        "  validation {",
+        "    condition     = var.db_backup_retention_days >= 7",
+        '    error_message = "放宽了"',
+        "  }",
+        "}",
+      ].join("\n"),
+      dbBackupRetentionValidationViolations,
+      ">= 14",
+    ],
+    [
+      "备份保留的默认值低于 14",
+      [
+        'variable "db_backup_retention_days" {',
+        "  type    = number",
+        "  default = 7",
+        "",
+        "  validation {",
+        "    condition     = var.db_backup_retention_days >= 14",
+        '    error_message = "validation 没放宽"',
+        "  }",
+        "}",
+      ].join("\n"),
+      dbBackupRetentionValidationViolations,
+      "默认值小于 14",
+    ],
+    [
+      "实例被删时连带删除自动备份",
+      RDS_SAFE.replace("  delete_automated_backups = false\n", ""),
+      rdsInstanceViolations,
+      "delete_automated_backups",
     ],
     [
       "db 子网组用了公有子网",

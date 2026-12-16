@@ -168,13 +168,13 @@ variable "db_multi_az" {
 }
 
 variable "db_backup_retention_days" {
-  description = "RDS 自动备份保留天数。"
+  description = "RDS 自动备份保留天数（保留期 > 0 即开启 PITR，可恢复到保留窗口内的任意时间点）。"
   type        = number
-  default     = 7
+  default     = 14
 
   validation {
-    condition     = var.db_backup_retention_days >= 1
-    error_message = "备份保留至少 1 天：0 天等于没有备份，误删数据找不回来。"
+    condition     = var.db_backup_retention_days >= 14
+    error_message = "备份保留至少 14 天：恢复窗口不足两周，误删的数据可能已经找不回来。"
   }
 }
 
