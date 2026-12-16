@@ -62,6 +62,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.checkIn.title": "到场签到",
   "worker.assignment.checkIn.photoLabel": "开工前照片",
   "worker.assignment.checkIn.submit": "提交签到",
+  // 签到未开放时的提示（#1619，GLOSSARY「Check-in」）：{time} 由调用方
+  // 替换（t 不支持插值，写法同 workerOpenPhase.opensInMinutes 的 {minutes}）。
+  "worker.assignment.checkIn.opensAt": "可在 {time} 后签到",
   "worker.assignment.evidence.title": "提交完工凭证",
   "worker.assignment.evidence.photoLabel": "完工照片",
   "worker.assignment.evidence.noteLabel": "完工说明",
@@ -138,6 +141,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // requester.postJob.section.dropoffAddress。
   "worker.assignment.pickUp.title": "取货",
   "worker.assignment.pickUp.submit": "取货",
+  // 取货未开放时的提示（#1619）：{time} 由调用方替换，写法同 checkIn.opensAt。
+  "worker.assignment.pickUp.opensAt": "可在 {time} 后取货",
   "worker.assignment.pickUp.photoLabel": "取货照片",
   "worker.assignment.pickupPhoto.title": "取货照片",
   "worker.assignment.pickedUpAt": "取货时间",

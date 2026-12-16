@@ -69,6 +69,7 @@ import {
 import { buttonTagsByName, formTags, linkHrefsByName } from "../test/markup";
 // zh-CN 阅读者的 lang cookie（值是签名的，不能手拼 lang=zh-CN）。
 import { serializeLangCookie } from "../i18n/lang.server";
+import { formatCheckInOpensAt } from "../i18n/datetime";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -1628,6 +1629,119 @@ describe("/worker/assignments/:assignmentId 页面：送货信息与取货（#69
   });
 });
 
+// 签到未开放（#1619）：loader 下发 canCheckIn / checkInOpensAtText，页面
+// 把签到（送货单是取货）按钮置灰并提示可签到时间。按钮与提示都按元素
+// 断言（buttonTagsByName / paragraphTagsByText），不在整段 HTML 里搜词。
+describe("/worker/assignments/:assignmentId 页面：签到未开放的置灰与提示（#1619）", () => {
+  const OPENS_AT_TEXT = "12 Jan 2027, 8:00 am";
+  // 送货单的水合字段（#690 渲染用例的 DELIVERY_HYDRATION 在那个 describe
+  // 里，这里取它的关键字段：置灰断言只看取货按钮与提示）。
+  const DELIVERY_GRABBED = {
+    status: "grabbed" as const,
+    lang: "en" as const,
+    isDelivery: true,
+  };
+
+  it("en 普通单：早于可签到时间时签到按钮 disabled 且显示提示", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      canCheckIn: false,
+      checkInOpensAtText: OPENS_AT_TEXT,
+    });
+
+    const buttons = buttonTagsByName(html, "Check in");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toMatch(/\bdisabled/);
+    const hints = paragraphTagsByText(html, `Check-in opens at ${OPENS_AT_TEXT}`);
+    expect(hints).toHaveLength(1);
+  });
+
+  it("en 普通单：到点后按钮可用、不显示提示", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      canCheckIn: true,
+      checkInOpensAtText: OPENS_AT_TEXT,
+    });
+
+    const buttons = buttonTagsByName(html, "Check in");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).not.toMatch(/\bdisabled/);
+    expect(
+      paragraphTagsByText(html, `Check-in opens at ${OPENS_AT_TEXT}`),
+    ).toHaveLength(0);
+  });
+
+  it("en 送货单：取货按钮置灰且提示 Pick-up opens at", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      ...DELIVERY_GRABBED,
+      canCheckIn: false,
+      checkInOpensAtText: OPENS_AT_TEXT,
+    });
+
+    const buttons = buttonTagsByName(html, "Pick up");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toMatch(/\bdisabled/);
+    const hints = paragraphTagsByText(html, `Pick-up opens at ${OPENS_AT_TEXT}`);
+    expect(hints).toHaveLength(1);
+  });
+
+  it("zh-CN 普通单：签到按钮置灰且显示「可在 … 后签到」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "zh-CN",
+      canCheckIn: false,
+      checkInOpensAtText: "2027年1月12日 08:00",
+    });
+
+    const buttons = buttonTagsByName(html, "提交签到");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toMatch(/\bdisabled/);
+    const hints = paragraphTagsByText(html, "可在 2027年1月12日 08:00 后签到");
+    expect(hints).toHaveLength(1);
+  });
+
+  it("zh-CN 送货单：取货按钮置灰且显示「可在 … 后取货」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      ...DELIVERY_GRABBED,
+      lang: "zh-CN",
+      canCheckIn: false,
+      checkInOpensAtText: "2027年1月12日 08:00",
+    });
+
+    const buttons = buttonTagsByName(html, "取货");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toMatch(/\bdisabled/);
+    const hints = paragraphTagsByText(html, "可在 2027年1月12日 08:00 后取货");
+    expect(hints).toHaveLength(1);
+  });
+
+  // 页面与 Core 的时钟有毫秒级不一致：页面已放行（canCheckIn true）时
+  // Core 仍可能拒——400 带回的可签到时间也显示同样的提示，按钮此刻可用。
+  it("Core 拒过早签到（400 带 checkInOpensAtText）：canCheckIn 已为 true 时也显示同样的提示", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      canCheckIn: true,
+      checkInOpensAtText: OPENS_AT_TEXT,
+      actionData: { checkInOpensAtText: OPENS_AT_TEXT },
+    });
+
+    const buttons = buttonTagsByName(html, "Check in");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).not.toMatch(/\bdisabled/);
+    const hints = paragraphTagsByText(html, `Check-in opens at ${OPENS_AT_TEXT}`);
+    expect(hints).toHaveLength(1);
+  });
+});
+
 describe("/worker/assignments/:assignmentId loader：送货信息（#690）", () => {
   /** loader 下发的 dropoff 形状（宽串写起来短）。 */
   type DropoffData = {
@@ -2624,6 +2738,55 @@ async function rejectMarketplaceCommand(
   return () => spy.mockRestore();
 }
 
+// 签到开放判定（#1619）：loader 用 new Date() 判 canCheckIn，测试把 vi 的
+// Date 钉在夹具时钟的当前时刻，两边同进退（写法同 #811 的用例）。
+describe("/worker/assignments/:assignmentId loader：签到开放判定（#1619）", () => {
+  it("时钟早于开放时刻：canCheckIn false，checkInOpensAtText 跨天带日期", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    try {
+      const { loader, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { job, assignment } = await seedGrabbedAssignment();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { canCheckIn: boolean; checkInOpensAtText: string };
+
+      // 默认时钟 2027-01-10T08:00Z（奥克兰 10 Jan 21:00），开放时刻
+      // 2027-01-11T19:00Z（奥克兰 12 Jan 08:00）：早于，跨天带日期。
+      expect(result.canCheckIn).toBe(false);
+      expect(result.checkInOpensAtText).toBe("12 Jan 2027, 8:00 am");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("恰在开放时刻：canCheckIn true（严格小于才拒，同 Core 口径），同一天只写时间", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { loader, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { job, assignment } = await seedGrabbedAssignment();
+      const opensAt = checkInOpensAt(job.timeWindow);
+      workerRouteState.clock!.set(opensAt);
+      vi.setSystemTime(opensAt);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { canCheckIn: boolean; checkInOpensAtText: string };
+
+      expect(result.canCheckIn).toBe(true);
+      // 开放时刻与当前时刻同为奥克兰 12 Jan：只写时间（decided B）。
+      expect(result.checkInOpensAtText).toBe("8:00 am");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("grabbed 上传照片：302 回详情，Assignment 推进到 checkedIn", async () => {
     const { action, commitLogin } = await loadAssignment();
@@ -2852,6 +3015,55 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
         spy.mockRestore();
       }
       restore();
+    }
+  });
+
+  it("早于开放时间签到：真实 Core 拒 CheckInTooEarlyError，400 带可签到时间、不回显提交值、不进日志、不推进（#1619）", async () => {
+    // 路由用 new Date()、Core 用 FakeClock：两边一起钉在默认时刻
+    // 2027-01-10T08:00Z（早于开放时刻 2027-01-11T19:00Z）。不拨钟，让
+    // 真实 Core 在照片检查之前先抛 CheckInTooEarlyError（#1618）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    try {
+      const { action, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { job, assignment } = await seedGrabbedAssignment();
+      const capturedAt = workerRouteState.clock!.now().getTime();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const fd = checkInForm();
+
+      const result = (await action(
+        assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+      )) as { data: { checkInOpensAtText: string }; init: ResponseInit };
+
+      // 不是 500 也不是 409：400，响应只带可签到时间文本，与按钮置灰的
+      // 提示同一段文案（跨天带日期，写法同 loader 的格式化）。
+      expect(result.init.status).toBe(400);
+      expect(Object.keys(result.data)).toEqual(["checkInOpensAtText"]);
+      expect(result.data.checkInOpensAtText).toBe(
+        formatCheckInOpensAt(
+          checkInOpensAt(job.timeWindow),
+          workerRouteState.clock!.now(),
+          "en",
+        ),
+      );
+      // 不回显提交值：拍摄时间的毫秒串不进响应（#49 / #40）。
+      expect(JSON.stringify(result)).not.toContain(String(capturedAt));
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      // 失败路径无副作用：Assignment 仍是 grabbed。
+      expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+      vi.useRealTimers();
     }
   });
 
@@ -5023,6 +5235,10 @@ function renderPage(
     /** #1569 返修区块：这个 Assignment 的 Warranty Claim 列表（loader
      *  的形状）；缺省 []，旧用例不渲染返修区块。 */
     warrantyClaims?: WarrantyClaimView[];
+    /** #1619 签到开放判定：缺省 true（已开放，旧用例按钮可用、无提示）。 */
+    canCheckIn?: boolean;
+    /** #1619 可签到时间文本（loader 下发的展示串）；缺省 "8:00 am"。 */
+    checkInOpensAtText?: string;
     actionData?: unknown;
   },
 ): string {
@@ -5081,6 +5297,9 @@ function renderPage(
             assignmentId: hydration.assignmentId ?? "a-1",
             // #1569 返修区块（已验收才查 Claim；缺省空列表，不渲染区块）。
             warrantyClaims: hydration.warrantyClaims ?? [],
+            // #1619 签到开放判定（缺省已开放，旧用例按钮可用、无提示）。
+            canCheckIn: hydration.canCheckIn ?? true,
+            checkInOpensAtText: hydration.checkInOpensAtText ?? "8:00 am",
           },
         },
         actionData: { page: hydration.actionData },
@@ -5099,6 +5318,18 @@ const BADGE_TEXT =
 function h1BadgeTexts(html: string): string[] {
   const h1 = /<h1\b[\s\S]*?<\/h1>/.exec(html)?.[0] ?? "";
   return [...h1.matchAll(BADGE_TEXT)].map((match) => match[1]);
+}
+
+/** 文字等于 text 的 <p> 整段标记（#1619 的签到提示按元素断言，不在整段
+ *  HTML 里 toContain；可访问名的算法与限制同 headingTagsByName）。 */
+function paragraphTagsByText(html: string, text: string): string[] {
+  const tags: string[] = [];
+  for (const match of html.matchAll(/<p\b([^>]*)>([\s\S]*?)<\/p>/g)) {
+    if (match[2]!.replace(/<[^>]+>/g, "").trim() === text) {
+      tags.push(match[0]);
+    }
+  }
+  return tags;
 }
 
 describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", () => {
