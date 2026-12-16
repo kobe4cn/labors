@@ -104,6 +104,8 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
       payoutId: saved.id,
       lineNo: index + 1,
       status: "pending" as const,
+      // 存储行不经 copyLine，数组要自己复制：调用方之后改入参不影响已存数据。
+      payableEntryIds: [...line.payableEntryIds],
     }));
     const savedEntries: LedgerEntry[] = [];
     for (const entry of entries) {

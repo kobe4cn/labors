@@ -1080,6 +1080,11 @@ describePg("savePayoutWithLines 写入密文列与掩码列；payouts.lines json
     await truncateAll(pool);
   });
 
+  // 用例里 stubEnv 了密钥，跑完还原，不漏给同文件后面的块。
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   afterAll(async () => {
     await pool.end();
   });

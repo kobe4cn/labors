@@ -5572,6 +5572,7 @@ export function repositoryContract(
         phone: "+64211234524",
         role: "worker",
       });
+      const inputIds = ["e1", "e2"];
       const { payout, lines } = await repo.savePayoutWithLines(
         { at: PUBLISHED_AT, operatorId: "operator-1" },
         [
@@ -5581,13 +5582,17 @@ export function repositoryContract(
             recovered: 0,
             accountName: "A Ngata",
             accountNumber: "01-0123-4567890-012",
-            payableEntryIds: ["e1", "e2"],
+            payableEntryIds: inputIds,
           },
         ],
         [],
       );
       const stored = async () =>
         (await repo.getPayoutBatch(payout.id))?.lines[0].payableEntryIds;
+
+      // 改调用方传入的数组（#1719 起 fake 存储行不再经 copyLine，要自己复制）
+      inputIds.push("from-input");
+      expect(await stored()).toEqual(["e1", "e2"]);
 
       // 改 savePayoutWithLines 返回行的数组
       lines[0].payableEntryIds.push("from-save");
