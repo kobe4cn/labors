@@ -18,7 +18,10 @@ import { PublishJobRejectedError } from "../core/marketplace";
 import { serializeLangCookie } from "../i18n/lang.server";
 import {
   controlChars,
+  emptyAndLong,
   invisibleAndBidi,
+  nonAsciiLookalikes,
+  protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
 
@@ -388,6 +391,8 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
+        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
+        submissionToken: "",
       },
     },
     {
@@ -407,6 +412,8 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
+        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
+        submissionToken: "",
       },
     },
     {
@@ -426,6 +433,8 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
+        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
+        submissionToken: "",
       },
     },
   ])(
@@ -864,6 +873,8 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
+        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，取默认的空串。
+        submissionToken: "",
       });
       // 按这张单实际算候选（#1612）：默认种子没有 Favorite、repo 里没有
       // Worker，两段都没有候选——确认步骤显示「发布后立即公开」。
@@ -1001,6 +1012,8 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       addressSuburb: "Ōtāhuhu",
       addressCity: "Auckland",
       addressPostcode: "1062",
+      // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，取默认的空串。
+      submissionToken: "",
     });
     expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
@@ -2434,6 +2447,7 @@ describe("/requester/jobs/new loader：不读地址补全的配置（#1360）", 
         "openPhaseConfig",
         "paymentsAvailable",
         "prefill",
+        "submissionToken",
         "testPaymentMode",
       ].sort(),
     );
@@ -2464,5 +2478,178 @@ describe("/requester/jobs/new shouldRevalidate（#830）", () => {
         defaultShouldRevalidate: false,
       }),
     ).toBe(false);
+  });
+});
+
+// 提交令牌去重（#1433）：主表单 / 确认步骤带 loader 生成的令牌到
+// intent=publish，同一令牌的重复提交不重复建单扣款；令牌是不可信输入。
+describe("/requester/jobs/new action：提交令牌去重（#1433）", () => {
+  const TOKEN = "01234567-89ab-cdef-0123-456789abcdef";
+
+  /** 建用户并登录，返回 action 与 cookie（每用例现建，互不串库）。 */
+  async function loginAs(id: string, phone: string) {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({ id, phone, role: "requester" });
+    const cookie = await commitLogin(new Request("http://x/"), id);
+    return { route, cookie };
+  }
+
+  function formWithToken(token: string): FormData {
+    const form = validForm();
+    form.set("submissionToken", token);
+    return form;
+  }
+
+  it("同一令牌 intent=publish 两次（连点）：两次都跳到同一张 Job，只落一张、网关一个意图", async () => {
+    const { route, cookie } = await loginAs(
+      "requester-1",
+      "+64210000001",
+    );
+
+    const first = (await route.action(
+      actionArgs(formWithToken(TOKEN), { Cookie: cookie }),
+    )) as Response;
+    // 连点：同一个令牌原样再提交一次
+    const second = (await route.action(
+      actionArgs(formWithToken(TOKEN), { Cookie: cookie }),
+    )) as Response;
+
+    expect(first.status).toBe(302);
+    expect(second.status).toBe(302);
+    expect(second.headers.get("Location")).toBe(first.headers.get("Location"));
+    expect(await state.repo!.listJobs()).toHaveLength(1);
+    // 只有一次扣款意图（重复提交不再调网关）
+    expect(state.gateway!.paymentIntents).toHaveLength(1);
+    expect(state.gateway!.paymentIntents[0]?.jobId).toBe(
+      (await state.repo!.listJobs())[0]?.id,
+    );
+  });
+
+  it("别人的令牌：409、响应体不带对方的 jobId、不落库、网关没有新意图", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    // requester-2 先带令牌 T 发布成功；requester-1 拿同一个 T 提交
+    const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+    const cookie1 = await commitLogin(new Request("http://x/"), "requester-1");
+    const first = (await route.action(
+      actionArgs(formWithToken(TOKEN), { Cookie: cookie2 }),
+    )) as Response;
+    expect(first.status).toBe(302);
+    const otherJobId = (first.headers.get("Location") ?? "").split("/").pop()!;
+    // 先断言对方的 Job 存在且唯一，后面的否定断言才有意义
+    expect((await state.repo!.listJobs()).map((job) => job.id)).toEqual([
+      otherJobId,
+    ]);
+
+    // 命令层 throw data(null, {status:409})，路由的 catch 原样再抛：
+    // route.action 以 rejection 形式冒出来，和 403 一样要用 catchThrown 捕
+    const caught = (await catchThrown(() =>
+      route.action(actionArgs(formWithToken(TOKEN), { Cookie: cookie1 })),
+    )) as { data: unknown; init: ResponseInit };
+    expect(caught.init.status).toBe(409);
+    // 序列化的整个 action 结果里没有对方的 jobId（data 是 null，不带单号）
+    expect(JSON.stringify(caught)).not.toContain(otherJobId);
+    // 不落库、网关没有新意图（仅 requester-2 那一张）
+    expect(await state.repo!.listJobs()).toHaveLength(1);
+    expect(state.gateway!.paymentIntents).toHaveLength(1);
+    expect(state.gateway!.paymentIntents[0]?.jobId).toBe(otherJobId);
+  });
+
+  // 令牌是不可信输入：合法值只认小写 UUID，其余每类都 400、不落库、
+  // 不调网关（用例集来自 app/test/malicious-inputs.ts；「不带键 = 缺失、
+  // 不去重」的行为不变，由上面的主路径用例与本 describe 最后一条覆盖）。
+  it.each([
+    ...controlChars,
+    ...slashBackslash,
+    ...protocolAndAt,
+    ...nonAsciiLookalikes,
+    ...emptyAndLong,
+    { label: "非 UUID 的普通串（abc）", value: "abc" },
+    { label: "大写 UUID", value: "01234567-89AB-CDEF-0123-456789ABCDEF" },
+  ])(
+    "submissionToken $label → 400、errors.submissionToken=invalidSubmissionToken、不落库、网关没有意图",
+    async ({ value }) => {
+      const { route, cookie } = await loginAs(
+        "requester-1",
+        "+64210000001",
+      );
+
+      const result = (await route.action(
+        actionArgs(formWithToken(value), { Cookie: cookie }),
+      )) as unknown as {
+        data: { errors: Record<string, string> };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors.submissionToken).toBe("invalidSubmissionToken");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+
+  it("submissionToken 同名出现两次 → 400、不落库、网关没有意图", async () => {
+    const { route, cookie } = await loginAs("requester-1", "+64210000001");
+    const form = formWithToken(TOKEN);
+    form.append("submissionToken", randomUUID());
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as unknown as {
+      data: { errors: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.submissionToken).toBe("invalidSubmissionToken");
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
+  });
+
+  it("submissionToken 是 File（Blob 混入）→ 400、不落库、网关没有意图", async () => {
+    const { route, cookie } = await loginAs("requester-1", "+64210000001");
+    const form = validForm();
+    form.set("submissionToken", new Blob(["not-a-token"]));
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as unknown as {
+      data: { errors: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.submissionToken).toBe("invalidSubmissionToken");
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
+  });
+
+  it("不带 submissionToken（缺失）按不去重处理：同一表单连发两次是两张 Job（个人发布行为不变）", async () => {
+    const { route, cookie } = await loginAs("requester-1", "+64210000001");
+
+    const first = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as Response;
+    const second = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(first.status).toBe(302);
+    expect(second.status).toBe(302);
+    expect(second.headers.get("Location")).not.toBe(
+      first.headers.get("Location"),
+    );
+    expect(await state.repo!.listJobs()).toHaveLength(2);
+    expect(state.gateway!.paymentIntents).toHaveLength(2);
   });
 });

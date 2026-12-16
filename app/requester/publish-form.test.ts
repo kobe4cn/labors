@@ -330,6 +330,9 @@ describe("parsePublishForm：失败时 values 回填", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
+        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值
+        // 取默认的空串。
+        submissionToken: "",
       });
     }
   });

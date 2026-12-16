@@ -105,6 +105,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 表单 400 与 Core 拒绝共用的 requiredCredentials 错误（#500）；不回显
   // 用户输入。
   "requester.postJob.error.credentialInvalid": "请从列表里选择资质。",
+  // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
+  // 文案只为 errorText 的取值兜底；不回显用户输入。
+  "requester.postJob.error.invalidSubmissionToken":
+    "这张工单暂时无法提交，请刷新页面后重试。",
   // 送货字段的两个错误码（#474/#597）；提货单号与送达地址是隐私数据，
   // 文案不回显输入值。
   "requester.postJob.error.deliveryFieldMissing": "请填写这一项。",

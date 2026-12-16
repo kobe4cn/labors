@@ -121,6 +121,10 @@ export default {
   // 用户输入。
   "requester.postJob.error.credentialInvalid":
     "Choose credentials from the list.",
+  // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
+  // 文案只为 errorText 的取值兜底；不回显用户输入。
+  "requester.postJob.error.invalidSubmissionToken":
+    "This posting can't be submitted. Reload the page and try again.",
   // 送货字段的两个错误码（#474/#597，表单 400 与 Core 拒绝同一组）；
   // Pickup Reference 与送达地址是隐私数据，文案不回显输入值。
   "requester.postJob.error.deliveryFieldMissing": "This field is required.",
