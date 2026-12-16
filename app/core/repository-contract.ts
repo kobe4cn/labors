@@ -5042,6 +5042,56 @@ export function repositoryContract(
       expect(await repo.getPayoutBatch("no-such-batch")).toBeUndefined();
     });
 
+    it("getPayoutBatchMasked 只带掩码读批次与批次行：行按行号排序、没有完整账号，id 不存在时 undefined（#1760）", async () => {
+      // payout_lines 的 worker_id 带 FK：契约用真实用户（同上）。
+      const workerA = await repo.createUser({
+        phone: "+64211234531",
+        role: "worker",
+      });
+      const workerB = await repo.createUser({
+        phone: "+64211234532",
+        role: "worker",
+      });
+
+      const { payout, lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [
+          {
+            workerId: workerA.id,
+            amount: 12_345,
+            recovered: 234,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-012",
+            payableEntryIds: ["entry-1"],
+          },
+          {
+            workerId: workerB.id,
+            amount: 5_000,
+            recovered: 0,
+            accountName: "B Rotorua",
+            accountNumber: "03-9876-5432109-000",
+            payableEntryIds: ["entry-2"],
+          },
+        ],
+        [],
+      );
+
+      const masked = await repo.getPayoutBatchMasked(payout.id);
+      expect(masked?.payout).toEqual(payout);
+      // 行按行号排序，内容与建批返回的掩码行一致。
+      expect(masked?.lines.map((line) => line.lineNo)).toEqual([1, 2]);
+      expect(masked?.lines).toEqual([lines[0], lines[1]]);
+      expect(masked?.lines[0]).toMatchObject({
+        accountNumberMasked: maskNzBankAccount("01-0123-4567890-012"),
+      });
+      // 掩码读法不带完整账号（#1722，ADR 0015）：键里没有 accountNumber。
+      for (const line of masked?.lines ?? []) {
+        expect(line).not.toHaveProperty("accountNumber");
+      }
+
+      expect(await repo.getPayoutBatchMasked("no-such-batch")).toBeUndefined();
+    });
+
     it("listPayoutLines 按批次 seq、行号排序一次返回全部批次行（#1307）", async () => {
       const workerA = await repo.createUser({
         phone: "+64211234521",

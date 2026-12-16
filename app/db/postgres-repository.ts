@@ -2345,6 +2345,31 @@ export class PostgresRepository implements Repository {
     };
   }
 
+  async getPayoutBatchMasked(
+    id: string,
+  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined> {
+    // 两条固定查询（同 getPayoutBatch）：先批次，行按行号排序。掩码
+    // 读法（#1760）：行用 payoutLineFromRow，完整账号不进返回值
+    // （ADR 0015）。
+    const payoutRows = await this.db
+      .select()
+      .from(schema.payouts)
+      .where(eq(schema.payouts.id, id));
+    const payoutRow = payoutRows[0];
+    if (payoutRow === undefined) {
+      return undefined;
+    }
+    const lineRows = await this.db
+      .select()
+      .from(schema.payoutLines)
+      .where(eq(schema.payoutLines.payoutId, id))
+      .orderBy(schema.payoutLines.lineNo);
+    return {
+      payout: payoutFromRow(payoutRow),
+      lines: lineRows.map(payoutLineFromRow),
+    };
+  }
+
   async listPayouts(): Promise<Payout[]> {
     const rows = await this.db
       .select()

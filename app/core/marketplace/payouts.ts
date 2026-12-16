@@ -107,6 +107,14 @@ export interface PayoutCommands {
   ): Promise<
     { payout: Payout; lines: PayoutBatchLineForExport[] } | undefined
   >;
+  /**
+   * 一个批次和它的批次行，账号只有掩码（#1760，ADR 0015）：行按行号
+   * 排序，批次不存在时 undefined。给不需要完整账号的批次读法用（拿
+   * 行 id 与状态），不去调 getPayoutBatch、不碰完整账号。
+   */
+  getPayoutBatchMasked(
+    id: string,
+  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined>;
   /** 全部批次行，按批次序号、行号排序。 */
   listPayoutLines(): Promise<PayoutBatchLine[]>;
   /**
@@ -254,6 +262,10 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       return repo.getPayoutBatch(id);
     },
 
+    getPayoutBatchMasked(id) {
+      return repo.getPayoutBatchMasked(id);
+    },
+
     listPayoutLines() {
       return repo.listPayoutLines();
     },
@@ -275,13 +287,14 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
     },
 
     async listPayoutLineResults(payoutId) {
-      // PostgresRepository.getPayoutBatch 不检查 id 形状（含 NUL 的串 PG 会
-      // 直接报错变 500）：形状不合格按「没有登记记录」处理，不查库（同
-      // app/operator/payout-batch.server.ts 的处理）。
+      // PostgresRepository.getPayoutBatchMasked 不检查 id 形状（含 NUL 的
+      // 串 PG 会直接报错变 500）：形状不合格按「没有登记记录」处理，不查
+      // 库（同 app/operator/payout-batch.server.ts 的处理）。拿行 id 与
+      // 状态走掩码读法（#1760）：不为这条读法解密、不碰完整账号。
       if (!isPlausibleId(payoutId)) {
         return [];
       }
-      const batch = await repo.getPayoutBatch(payoutId);
+      const batch = await repo.getPayoutBatchMasked(payoutId);
       if (batch === undefined) {
         return [];
       }

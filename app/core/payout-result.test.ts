@@ -1329,7 +1329,7 @@ describe("listPayoutLineResults：本批各行的登记记录（#1440）", () =>
 
   it.each(allMaliciousStrings)("payoutId $label：不查库，返回空数组", async ({ value }) => {
     const { repo, payouts } = await threeLineBatch();
-    const getBatch = vi.spyOn(repo, "getPayoutBatch");
+    const getBatch = vi.spyOn(repo, "getPayoutBatchMasked");
 
     expect(await payouts.listPayoutLineResults(value)).toEqual([]);
     expect(getBatch).not.toHaveBeenCalled();
@@ -1342,13 +1342,16 @@ describe("listPayoutLineResults：本批各行的登记记录（#1440）", () =>
       outcome: "paid",
       operatorId: OPERATOR,
     });
-    const getBatch = vi.spyOn(repo, "getPayoutBatch");
+    const getBatch = vi.spyOn(repo, "getPayoutBatchMasked");
+    const exportBatch = vi.spyOn(repo, "getPayoutBatch");
     const listResults = vi.spyOn(repo, "listPayoutLineResults");
     const listLines = vi.spyOn(repo, "listPayoutLines");
 
     expect(await payouts.listPayoutLineResults(payoutId)).toHaveLength(3);
 
     expect(getBatch).toHaveBeenCalledTimes(1);
+    // 不碰带完整账号的读法（#1760，ADR 0015）。
+    expect(exportBatch).not.toHaveBeenCalled();
     expect(listResults).toHaveBeenCalledTimes(1);
     expect(listLines).not.toHaveBeenCalled();
   });
