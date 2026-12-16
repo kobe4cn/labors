@@ -2265,7 +2265,9 @@ export class PostgresRepository implements Repository {
     return rows.map((row) => payoutLineFromRow(row.line));
   }
 
-  async listPayoutLinesForWorker(workerId: string): Promise<WorkerPayoutLine[]> {
+  async listPayoutLinesForWorker(
+    workerId: string,
+  ): Promise<WorkerPayoutLine[]> {
     // Worker 读法（#1704）：一条 join 查询按 worker_id 过滤（常数查库
     // 次数），按批次 seq、行号排序；完整账号与户名不出现在返回值里。
     const rows = await this.db
@@ -2275,7 +2277,10 @@ export class PostgresRepository implements Repository {
         payoutSeq: schema.payouts.seq,
       })
       .from(schema.payoutLines)
-      .innerJoin(schema.payouts, eq(schema.payoutLines.payoutId, schema.payouts.id))
+      .innerJoin(
+        schema.payouts,
+        eq(schema.payoutLines.payoutId, schema.payouts.id),
+      )
       .where(eq(schema.payoutLines.workerId, workerId))
       .orderBy(schema.payouts.seq, schema.payoutLines.lineNo);
     return rows.map((row) =>

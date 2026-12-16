@@ -130,7 +130,9 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
       .map(copyLine);
   }
 
-  async listPayoutLinesForWorker(workerId: string): Promise<WorkerPayoutLine[]> {
+  async listPayoutLinesForWorker(
+    workerId: string,
+  ): Promise<WorkerPayoutLine[]> {
     // Worker 读法（#1704）：只返回本人的行，账号只有掩码——完整账号与
     // 户名不进返回值。排序、一次查出与 listPayoutLines 相同。
     const payoutOf = new Map(this.payouts.map((p) => [p.id, p]));
@@ -139,8 +141,7 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
       .sort(
         (a, b) =>
           (payoutOf.get(a.payoutId)?.seq ?? 0) -
-            (payoutOf.get(b.payoutId)?.seq ?? 0) ||
-          a.lineNo - b.lineNo,
+            (payoutOf.get(b.payoutId)?.seq ?? 0) || a.lineNo - b.lineNo,
       )
       .map((line) => {
         const payout = payoutOf.get(line.payoutId);
