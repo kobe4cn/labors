@@ -23,6 +23,7 @@ import {
   disputes,
   e2ePhotoStore,
   marketplace,
+  moveJobStartToSoon,
   repo,
   warrantyClaims,
 } from "./db";
@@ -258,11 +259,19 @@ export function abandon(
 /** Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。location
  *  给设备定位（#1065 的免责退出支线要靠它拿 Call-out Fee），不传同「未
  *  提供定位」——callOutFeeFor 按 0 算。 */
-export function checkIn(
+export async function checkIn(
   workerId: string,
   assignmentId: string,
   location?: GeoFix,
 ): Promise<Assignment> {
+  // 签到前把 Time Window 开始时间挪近（#1616，#1541 拆 2/6）：publishE2eJob
+  // 把 start 设在 24 小时以后，#1618 上线「最早在 Time Window 开始前 1 小时
+  // 签到」后签到会被拒；开放窗口单（publishE2eJobWithOpenWindow）已够近，
+  // helper 自己跳过。走到这里本单已 Grab，挪窗不会再撞时间重叠检查。
+  const assignment = await repo.getAssignment(assignmentId);
+  if (assignment !== undefined) {
+    await moveJobStartToSoon(assignment.jobId);
+  }
   return marketplace().checkIn(workerId, assignmentId, {
     // 照片带拍摄时间（#666）：e2e 用真实墙钟，取当前时刻在核对窗口内
     beforePhotos: [{ data: PLACEHOLDER_PNG, capturedAt: new Date() }],
