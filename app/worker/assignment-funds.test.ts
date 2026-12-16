@@ -8,6 +8,11 @@
 // 一单多条条目取进度最落后的；别的 Worker 的同 jobId Assignment 不出现；
 // withdrawn 不出现（Call-out Fee 那类单）；没有条目且 SECURED 为 0 的单
 // 不出现（Dispute 全额退给 Requester）。
+// 归属边界（#1707）：返修费（GUARANTEE → PAYABLE:<新 Worker>，带原单
+// jobId）只算给收款的新 Worker，原 Worker 的单不受影响；新 Worker 在
+// 原单上只有 withdrawn 记录时不出列表、只计入汇总；Additional Bonus
+//（BONUS → PAYABLE，不带 jobId）不进按单列表、只计入汇总的待打款；
+// 同一 Job 换人各自只看自己的条目。
 import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "../core/ledger";
@@ -15,6 +20,7 @@ import type { Assignment, AssignmentStatus } from "../core/ports";
 import type { Payout, PayoutLine, WorkerPayoutLine } from "../core/ports";
 
 import { workerAssignmentFunds } from "./assignment-funds";
+import { workerEarnings } from "./earnings";
 
 const NOW = new Date("2027-01-10T08:00:00Z");
 
@@ -366,5 +372,111 @@ describe("workerAssignmentFunds：归属与优先级", () => {
       ],
     );
     expect(rows).toEqual([{ jobId, status: "payable" }]);
+  });
+
+  it("返修费只算给收款的新 Worker：原 Worker 的单不受影响，新 Worker 的那一行取最落后拉成待打款", () => {
+    const jobId = "job-1";
+    // 返修指派确认的真实写法（app/core/warranty-claim.ts
+    // confirmAssignedRepair）：平台 Guarantee 出资付新 Worker 返修费、
+    // 原 Worker 产生等额 Recovery，两条都带原单 jobId。
+    const repairFee = 4_000;
+    const original = acceptedJob(jobId, "worker-1");
+    const repairer = acceptedJob(jobId, "worker-2");
+    const entries = [
+      ...original,
+      ...repairer,
+      entry("GUARANTEE", "PAYABLE:worker-2", repairFee, jobId),
+      entry("RECOVERY:worker-1", "GUARANTEE", repairFee, jobId),
+    ];
+    const assignments = [
+      assignment("worker-1", jobId, "accepted"),
+      assignment("worker-2", jobId, "accepted"),
+    ];
+    // 两人的主款条目都已随批次转出（paid 行），返修费还没进任何批次。
+    const batchLines = [
+      batchLine("line-1", "paid", [original[1]!.id], "worker-1"),
+      batchLine("line-2", "paid", [repairer[1]!.id], "worker-2"),
+    ];
+
+    // 原 Worker：Recovery 从 RECOVERY:<本人> 出账、进 GUARANTEE，不经过
+    // 本人的 PAYABLE，那一单仍是已打款（也不出现第二行）。
+    expect(
+      workerAssignmentFunds("worker-1", assignments, entries, batchLines, []),
+    ).toEqual([{ jobId, status: "paid" }]);
+    // 新 Worker：返修费带原单 jobId、进本人 PAYABLE，归到那一行；主款
+    // 已打款但返修费还没进批次，一单多条取最落后 → 待打款。
+    expect(
+      workerAssignmentFunds("worker-2", assignments, entries, batchLines, []),
+    ).toEqual([{ jobId, status: "payable" }]);
+  });
+
+  it("返修费收给的新 Worker 在原单上只有 withdrawn 记录：不出列表，只计入汇总的待打款", () => {
+    const jobId = "job-1";
+    const repairFee = 4_000;
+    const original = acceptedJob(jobId, "worker-1");
+    const entries = [
+      ...original,
+      entry("GUARANTEE", "PAYABLE:worker-2", repairFee, jobId),
+      entry("RECOVERY:worker-1", "GUARANTEE", repairFee, jobId),
+    ];
+    const assignments = [
+      assignment("worker-1", jobId, "accepted"),
+      // 新 Worker 在原单上只有放弃 / 免责退出的记录：没有可展示的行。
+      assignment("worker-2", jobId, "withdrawn"),
+    ];
+    const batchLines = [batchLine("line-1", "paid", [original[1]!.id], "worker-1")];
+
+    expect(
+      workerAssignmentFunds("worker-2", assignments, entries, batchLines, []),
+    ).toEqual([]);
+    // 只计入汇总：PAYABLE 余额含这笔返修费。
+    expect(
+      workerEarnings("worker-2", assignments, entries, [], []).payable,
+    ).toBe(repairFee);
+  });
+
+  it("Additional Bonus（BONUS → PAYABLE，不带 jobId）不进按单列表，只计入汇总的待打款", () => {
+    const jobId = "job-1";
+    const entries = acceptedJob(jobId);
+    const payableEntry = entries[1]!;
+    const assignments = [assignment("worker-1", jobId, "accepted")];
+    const withBonus = [...entries, entry("BONUS", "PAYABLE:worker-1", 2_000, "")];
+    const batchLines = [batchLine("line-1", "paid", [payableEntry.id])];
+
+    // 按单列表：那单仍是已打款，也不多出一行。
+    expect(
+      workerAssignmentFunds("worker-1", assignments, withBonus, batchLines, []),
+    ).toEqual([{ jobId, status: "paid" }]);
+    // 汇总：workerEarnings 的 payable 含 Bonus（主款 12_000 + Bonus 2_000）。
+    expect(
+      workerEarnings("worker-1", assignments, withBonus, [], []).payable,
+    ).toBe(14_000);
+  });
+
+  it("同一 Job 换人：前一个 withdrawn 的不出列表，后一个只按自己的条目判定", () => {
+    const jobId = "job-1";
+    // 前一个 Worker 放弃，但留有带 jobId 的 Call-out Fee 类条目（没进
+    // 任何批次）；后一个 Worker 接手并验收，主款已在 paid 批次行里。
+    const calloutFee = 2_000;
+    const successor = acceptedJob(jobId, "worker-2");
+    const entries = [
+      entry(`SECURED:${jobId}`, "PAYABLE:worker-1", calloutFee, jobId),
+      ...successor,
+    ];
+    const assignments = [
+      assignment("worker-1", jobId, "withdrawn"),
+      assignment("worker-2", jobId, "accepted"),
+    ];
+    const batchLines = [batchLine("line-2", "paid", [successor[1]!.id], "worker-2")];
+
+    // 前 Worker：withdrawn 不出列表，条目只计入汇总。
+    expect(
+      workerAssignmentFunds("worker-1", assignments, entries, batchLines, []),
+    ).toEqual([]);
+    // 后 Worker：只按自己的条目判定——前一个人没进批次的条目不会把
+    // 这一单拉回待打款。
+    expect(
+      workerAssignmentFunds("worker-2", assignments, entries, batchLines, []),
+    ).toEqual([{ jobId, status: "paid" }]);
   });
 });
