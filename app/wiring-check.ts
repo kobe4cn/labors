@@ -57,10 +57,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
 // 页面豁免名单：键是路由表里的路径（含 :param），值是补入口的票号或永久豁免的原因。
 export const PAGE_EXEMPTIONS: Readonly<Record<string, string>> = {
   "/dev/ui": "永久豁免：开发用的组件展示页，只在开发环境可见（生产构建下 404），直接输入地址打开",
-  // 公开法务页（#1717）：入口（页脚、登录页、注册步骤）由 #1718 接上，
-  // 接上后必须删掉这两项（页面有入口时豁免项会报「过期」）。
-  "/privacy": "#1718 补页脚与登录页入口",
-  "/terms": "#1718 补页脚与登录页入口",
 };
 
 const COMMANDS_INTERFACE = "export interface Commands {";

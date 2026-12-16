@@ -110,6 +110,23 @@ describe("home 渲染", () => {
     );
     expect(html).not.toContain("React Router");
   });
+
+  it.each([
+    { lang: "en" as Lang },
+    { lang: "zh-CN" as Lang },
+  ])("$lang：页脚在 <main> 之外且恰有一个，链接指向 /privacy、/terms，文字随语言", async ({ lang }) => {
+    const html = await renderHome(lang);
+
+    // 先确认页脚存在且唯一，位置断言（在 </main> 之后）才有意义（#1101）。
+    expect(html.match(/<footer\b/g)?.length).toBe(1);
+    expect(html.indexOf("</main>")).toBeLessThan(html.indexOf("<footer"));
+    expect(html).toMatch(
+      new RegExp(`<a[^>]*href="/privacy"[^>]*>${t(lang, "legal.link.privacy")}</a>`),
+    );
+    expect(html).toMatch(
+      new RegExp(`<a[^>]*href="/terms"[^>]*>${t(lang, "legal.link.terms")}</a>`),
+    );
+  });
 });
 
 function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
