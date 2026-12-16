@@ -53,6 +53,8 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   // 过期前 24 小时加价提醒已发送的时间（#392）：平台运营内部数据，
   // 与查看者无关，不对外。
   expiryReminderSentAt: "restricted",
+  // 过期提醒已尝试的轮数（#1533）：平台运营内部数据，同上不对外。
+  expiryReminderAttempts: "restricted",
   // 新 Job 短信推送已执行的时间（#825）：平台运营内部数据，同上不对外。
   newJobPushedAt: "restricted",
   // 支付失败的单被 Requester 隐藏的时间（#1409）：发布者自己的操作记录，

@@ -61,6 +61,7 @@ function jobWithAddress(): Job {
     requiredEquipment: ["ute", "trailer"],
     requiredCredentials: ["electrician", "police-vetting"],
     expiryReminderSentAt: new Date("2026-12-08T20:00:00.000Z"),
+    expiryReminderAttempts: 2,
     newJobPushedAt: new Date("2026-12-08T20:05:00.000Z"),
     hiddenAt: new Date("2026-12-08T20:10:00.000Z"),
   };
@@ -245,6 +246,12 @@ describe("jobViewFor", () => {
     expect(view).not.toHaveProperty("expiryReminderSentAt");
   });
 
+  it("expiryReminderAttempts 是 restricted：无权限查看者的裁剪视图里没有该键（#1533 拆 1/4）", () => {
+    const view = jobViewFor(OTHER_WORKER, jobWithAddress(), undefined);
+
+    expect(view).not.toHaveProperty("expiryReminderAttempts");
+  });
+
   it("newJobPushedAt 是 restricted：无权限查看者的裁剪视图里没有该键（#825）", () => {
     const view = jobViewFor(OTHER_WORKER, jobWithAddress(), undefined);
 
@@ -281,6 +288,7 @@ describe("jobViewFor", () => {
     delete job.addressPostcode;
     delete job.publishedBy; // restricted（#184 新增），本用例只看地址缺失的情况
     delete job.expiryReminderSentAt; // restricted（#392 新增），同上
+    delete job.expiryReminderAttempts; // restricted（#1533 新增），同上
     delete job.newJobPushedAt; // restricted（#825 新增），同上
     delete job.hiddenAt; // restricted（#1409 新增），同上
     delete job.dropoffStreet; // restricted（#473 新增），同上
