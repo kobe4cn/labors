@@ -951,6 +951,18 @@ export function repositoryContract(
       ).toBeUndefined();
     });
 
+    // #1433 接线后表单带来的令牌直接进仓库：口径同 getJob（#325）——
+    // 含 NUL 等控制字符的串在 PG 那侧是 invalid byte sequence 的 500，
+    // 契约要求按「不存在」返回 undefined、不抛错。
+    it.each(controlChars)(
+      "非法形状的提交令牌（$label）：findJobBySubmissionToken 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.findJobBySubmissionToken(value),
+        ).resolves.toBeUndefined();
+      },
+    );
+
     it("updateJob 整体覆盖不清掉已存的 submissionToken（令牌只在 saveJobAwaitingPayment 的 insert 里写）", async () => {
       const saved = await repo.saveJobAwaitingPayment(newJob(1), {
         price: 10_001,

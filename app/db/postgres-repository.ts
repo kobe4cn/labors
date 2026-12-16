@@ -922,8 +922,10 @@ export class PostgresRepository implements Repository {
   }
 
   async findJobBySubmissionToken(token: string): Promise<Job | undefined> {
-    // 唯一索引保证至多一行；令牌不存在（含任意不可信输入）走不到行、
-    // 返回 undefined，不抛错。
+    // #1433 接线后表单带来的令牌直接进仓库：非法形状（含 NUL 的串会让
+    // PG 抛 invalid byte sequence 的 500，#325 的同一口径）按「不存在」
+    // 处理，不碰数据库。唯一索引保证至多一行，令牌不存在也返回 undefined。
+    if (!isPlausibleId(token)) return undefined;
     const rows = await this.db
       .select()
       .from(schema.jobs)
