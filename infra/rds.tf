@@ -9,7 +9,8 @@
 # 应用连不上库。要换密码时按 infra/README.md 的说明手动轮换。
 #
 # 不建自定义参数组：PG 15 起默认参数组 rds.force_ssl = 1，连接强制 TLS
-#（应用侧的 TLS 配置现状与后续见 #1716，README 的 DATABASE_URL 一节）。
+#（应用连接串带 sslmode = no-verify：加密但不校验证书，见 README 的
+# DATABASE_URL 一节）。
 
 resource "aws_db_subnet_group" "main" {
   name       = "${var.project}-${var.environment}-db"
