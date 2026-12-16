@@ -410,8 +410,8 @@ describePg("迁移", () => {
        VALUES ('plr-payout', 9001, now(), 'plr-migration-operator', '[]'::jsonb)`,
     );
     await pool.query(
-      `INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, recovered, account_name, account_number, payable_entry_ids, status)
-       VALUES ('plr-line', 'plr-payout', 1, 'plr-migration-worker', 100, 0, 'A', '01-0123-4567890-12', '[]'::jsonb, 'paid')`,
+      `INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, recovered, account_name, account_number_ciphertext, account_number_masked, payable_entry_ids, status)
+       VALUES ('plr-line', 'plr-payout', 1, 'plr-migration-worker', 100, 0, 'A', 'v1:plr-line-fixture', '01-••••-••••90-12', '[]'::jsonb, 'paid')`,
     );
   }
 
@@ -790,6 +790,117 @@ describePg("迁移", () => {
       client.release();
     }
   });
+
+  it("迁移 0067：还有未加密或缺掩码的行时守卫中止（报错文案完整、明文仍在）；补齐后跑成功，明文列删除（#1762）", async () => {
+    // beforeAll 的 runMigrations 已经删掉明文列；这里在事务里把它加回来、
+    // 两列放开 NOT NULL，还原 expand 阶段（0066）之后、0067 之前的形状，
+    // 再对造出来的存量行重放 0067。PG 的 DDL 可以回滚，finally 里
+    // ROLLBACK 恢复原状，不影响后面的用例（写法照上面的 0063）。
+    const statements = readFileSync(
+      "drizzle/0067_drop_payout_lines_plaintext.sql",
+      "utf8",
+    )
+      .split("--> statement-breakpoint")
+      .map((statement) => statement.trim());
+    expect(statements).toHaveLength(4);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "ALTER TABLE payout_lines ADD COLUMN account_number text",
+      );
+      await client.query(
+        "ALTER TABLE payout_lines ALTER COLUMN account_number_ciphertext DROP NOT NULL",
+      );
+      await client.query(
+        "ALTER TABLE payout_lines ALTER COLUMN account_number_masked DROP NOT NULL",
+      );
+      // payout_lines 带 users / payouts 的外键：先造 Worker 和批次。
+      await client.query(
+        `INSERT INTO users (id, phone, role, created_at)
+         VALUES ('migration-line-worker', '+64219999007', 'worker', now())`,
+      );
+      await client.query(
+        `INSERT INTO payouts (id, at, operator_id, lines)
+         VALUES ('migration-line-payout', now(), 'operator-1', '[]'::jsonb)`,
+      );
+      // 未加密的行：只有明文，密文列、掩码列都是 NULL。
+      await client.query(
+        `INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, status, account_name, account_number, payable_entry_ids)
+         VALUES ('migration-line-plain', 'migration-line-payout', 1, 'migration-line-worker', 100, 'paid', 'A Ngata', '12-3456-7654367-000', '[]'::jsonb)`,
+      );
+
+      // ① 守卫：有未加密或缺掩码的行就 RAISE EXCEPTION，文案完整比对。
+      // 失败后事务已中止，SAVEPOINT 把失败包住，回滚到保存点后事务还能
+      // 继续。
+      const guardError = {
+        message:
+          "payout_lines 有未加密或缺掩码的行，先用 0067 之前版本的 npm run db:reencrypt-bank-accounts 回填；有密文但掩码为 NULL 的行先把密文置为 NULL 再重跑，见 docs/runbook.md",
+        code: "P0001",
+      };
+      await client.query("SAVEPOINT before_guard");
+      await expect(client.query(statements[0] as string)).rejects.toMatchObject(
+        guardError,
+      );
+      await client.query("ROLLBACK TO SAVEPOINT before_guard");
+      // 守卫的每个分支单独实测：密文为 NULL；有密文但掩码为 NULL（验收
+      // 要求的两种情况）；密文或掩码是空串（同 0063 一起拦，decided 评论）。
+      for (const [ciphertext, masked] of [
+        [null, "12-••••"],
+        ["v1:guard", null],
+        ["", "12-••••"],
+        ["v1:guard", ""],
+      ] as const) {
+        await client.query("SAVEPOINT guard_branch");
+        await client.query(
+          `UPDATE payout_lines
+           SET account_number_ciphertext = $1, account_number_masked = $2
+           WHERE id = 'migration-line-plain'`,
+          [ciphertext, masked],
+        );
+        await expect(
+          client.query(statements[0] as string),
+        ).rejects.toMatchObject(guardError);
+        await client.query("ROLLBACK TO SAVEPOINT guard_branch");
+      }
+
+      // 守卫中止 = 后面的 SET NOT NULL / DROP 都没跑：明文列和它的值还在。
+      const before = await client.query<{ account_number: string }>(
+        "SELECT account_number FROM payout_lines WHERE id = 'migration-line-plain'",
+      );
+      expect(before.rows[0]?.account_number).toBe("12-3456-7654367-000");
+
+      // 补上密文和掩码（守卫只查非空，用占位密文即可），再整篇重放。
+      await client.query(
+        `UPDATE payout_lines
+         SET account_number_ciphertext = 'v1:guard', account_number_masked = '12-••••'
+         WHERE id = 'migration-line-plain'`,
+      );
+      for (const statement of statements) {
+        await client.query(statement);
+      }
+
+      // ③ 明文列已不存在；②两列 NOT NULL。
+      const columns = await client.query<{
+        column_name: string;
+        is_nullable: string;
+      }>(
+        `SELECT column_name, is_nullable FROM information_schema.columns
+         WHERE table_name = 'payout_lines' ORDER BY column_name`,
+      );
+      expect(columns.rows.map((row) => row.column_name)).not.toContain(
+        "account_number",
+      );
+      const nullable = new Map(
+        columns.rows.map((row) => [row.column_name, row.is_nullable]),
+      );
+      expect(nullable.get("account_number_ciphertext")).toBe("NO");
+      expect(nullable.get("account_number_masked")).toBe("NO");
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  });
 });
 
 // 所有连测试库的用例都只能放在这一个文件里（有守卫测试
@@ -938,8 +1049,8 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
       } = {},
     ) =>
       pool.query(
-        `INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, recovered, status, account_name, account_number, payable_entry_ids)
-         VALUES ($1, 'payout-line-batch', $2, 'payout-line-worker', $3, $4, $5, 'A Ngata', '01-0123-4567890-12', $6::jsonb)`,
+        `INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, recovered, status, account_name, account_number_ciphertext, account_number_masked, payable_entry_ids)
+         VALUES ($1, 'payout-line-batch', $2, 'payout-line-worker', $3, $4, $5, 'A Ngata', 'v1:ct', '01-••••-••••90-12', $6::jsonb)`,
         [
           id,
           lineNo,
@@ -1133,19 +1244,16 @@ describePg("savePayoutWithLines 写入密文列与掩码列；payouts.lines json
 
     const stored = await pool.query<{
       worker_id: string;
-      account_number: string;
-      account_number_ciphertext: string | null;
-      account_number_masked: string | null;
+      account_number_ciphertext: string;
+      account_number_masked: string;
     }>(
-      `SELECT worker_id, account_number, account_number_ciphertext, account_number_masked
+      `SELECT worker_id, account_number_ciphertext, account_number_masked
        FROM payout_lines WHERE payout_id = $1 ORDER BY line_no`,
       [payout.id],
     );
     expect(stored.rows).toHaveLength(batchLines.length);
     for (const [index, row] of stored.rows.entries()) {
       const expected = batchLines[index]!;
-      // 明文列照写（expand 阶段，contract 票再删）。
-      expect(row.account_number).toBe(expected.accountNumber);
       expect(row.account_number_ciphertext).toMatch(/^v1:/);
       // 密文以该行的 worker_id 作 AAD：本人的 id 解得回建批时的账号。
       expect(
@@ -1164,10 +1272,10 @@ describePg("savePayoutWithLines 写入密文列与掩码列；payouts.lines json
     }
   });
 
-  it("掩码读法读掩码列；掩码列为 NULL 的老行回退到现算掩码，完整账号不下发（#1722 验收补充）", async () => {
-    // 迁移 0066 没回填，存量行掩码列可空：回退必须是 maskNzBankAccount
-    // 现算，不能把明文列当掩码返回。掩码列有值时必须读列（#1723 删明文列
-    // 后只剩这一列），所以 A 行写一个与现算结果不同的哨兵值。
+  it("掩码读法读掩码列；完整账号不下发；掩码列 NOT NULL，写 NULL 被拒（#1722 验收补充，回退已随 0067 删除）", async () => {
+    // 迁移 0067 起掩码列 NOT NULL、读法直接读列：掩码列有值时必须读列
+    // 而不是现算，所以 A 行写一个与现算结果不同的哨兵值；B 行保持建批
+    // 写入的掩码，断言读到的就是列里的值。
     vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
     const workerA = await repo.createUser({
       phone: "+64219991011",
@@ -1205,10 +1313,14 @@ describePg("savePayoutWithLines 写入密文列与掩码列；payouts.lines json
       "UPDATE payout_lines SET account_number_masked = $2 WHERE payout_id = $1 AND worker_id = $3",
       [payout.id, sentinel, workerA.id],
     );
-    await pool.query(
-      "UPDATE payout_lines SET account_number_masked = NULL WHERE payout_id = $1 AND worker_id = $2",
-      [payout.id, workerB.id],
-    );
+    // 掩码列 NOT NULL（迁移 0067）：绕过仓库层直接写 NULL 也进不来
+    //（写法同 worker_bank_accounts 的 23502 用例）。
+    await expect(
+      pool.query(
+        "UPDATE payout_lines SET account_number_masked = NULL WHERE payout_id = $1 AND worker_id = $2",
+        [payout.id, workerB.id],
+      ),
+    ).rejects.toMatchObject({ code: "23502" });
 
     const lines = await repo.listPayoutLines();
     const byWorker = new Map(lines.map((line) => [line.workerId, line]));
@@ -8954,9 +9066,10 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
   });
 });
 
-// 银行账号密钥轮换 CLI 的连库用例（#1645 建，#1669 去掉 worker_bank_accounts
-// 的回填，#1721 加 payout_lines 的连库用例）：连测试库的用例只能放在本文件（#129），
-// 纯函数 planBankAccountRow / planPayoutLineRow 的用例留在 reencrypt-bank-accounts.test.ts。
+// 银行账号密钥轮换 CLI 的连库用例（#1645 建，#1669 / #1762 先后去掉
+// worker_bank_accounts 与 payout_lines 的回填）：连测试库的用例只能放在
+// 本文件（#129），纯函数 planBankAccountRow 的用例留在
+// reencrypt-bank-accounts.test.ts。
 describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
   // 密钥值一眼能认出是哪一把（0x11 重复 32 次的 base64）。
   const KEYS_V1 = testBankAccountKey(1, 0x11);
@@ -9085,7 +9198,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
     const result = await reencryptBankAccounts(pool);
     expect(result).toEqual({
       bankAccounts: { rotated: 1, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
 
     const row = await readBankRow("reencrypt-rotate-1");
@@ -9125,7 +9238,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
     const result = await reencryptBankAccounts(pool);
     expect(result).toEqual({
       bankAccounts: { rotated: 3, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
 
     const rows = await readAllRows();
@@ -9163,7 +9276,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
     const result = await reencryptBankAccounts(pool);
     expect(result).toEqual({
       bankAccounts: { rotated: 1, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
 
     const row = await readBankRow("reencrypt-v10-1");
@@ -9233,7 +9346,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
       const result = await running;
       expect(result).toEqual({
         bankAccounts: { rotated: 0, failed: [] },
-        payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+        payoutLines: { rotated: 0, failed: [] },
       });
     } finally {
       web.release();
@@ -9255,14 +9368,14 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
     const first = await reencryptBankAccounts(pool);
     expect(first).toEqual({
       bankAccounts: { rotated: 1, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
     const afterFirst = await readBankRow("reencrypt-idem-1");
 
     const second = await reencryptBankAccounts(pool);
     expect(second).toEqual({
       bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
     expect(await readBankRow("reencrypt-idem-1")).toEqual(afterFirst);
   });
@@ -9278,7 +9391,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
     const result = await reencryptBankAccounts(pool);
     expect(result).toEqual({
       bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
 
     expect(await readBankRow("reencrypt-skip-1")).toEqual({
@@ -9316,7 +9429,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
     }
     expect(result).toEqual({
       bankAccounts: { rotated: 1, failed: ["reencrypt-bad-ct"] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
 
     // 失败行不动：密文、掩码都原样。
@@ -9334,7 +9447,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
     ]);
     expect(logCalls).toEqual([
       ["worker_bank_accounts：已轮换 1 行，失败 1 行"],
-      ["payout_lines：已轮换 0 行，回填 0 行，失败 0 行"],
+      ["payout_lines：已轮换 0 行，失败 0 行"],
     ]);
   });
 
@@ -9381,7 +9494,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
           "reencrypt-f-unknown",
         ],
       },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
 
     // 固定文案与调用次数逐条比对：日志只报轮换数和失败数（#1669）。
@@ -9392,7 +9505,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
     ]);
     expect(log.mock.calls).toEqual([
       ["worker_bank_accounts：已轮换 1 行，失败 3 行"],
-      ["payout_lines：已轮换 0 行，回填 0 行，失败 0 行"],
+      ["payout_lines：已轮换 0 行，失败 0 行"],
     ]);
 
     // 完整参数里没有账号、密文片段、密钥材料（console.log / console.error
@@ -9463,7 +9576,7 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
         rotated: 3,
         failed: ["cursor-b-bad-ct", "cursor-d-bad-ct"],
       },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 0, failed: [] },
     });
 
     const rows = await readAllRows();
@@ -9497,19 +9610,15 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
   });
 });
 
-// payout_lines 的回填与轮换连库用例（#1721）：旧批次行只有明文（密文列
-// 迁移 0066 才加、可空），建批双写只覆盖新批次，存量行靠本脚本回填。
-describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#1721）", () => {
+
+// payout_lines 的轮换连库用例（#1721）：明文列已在迁移 0067 删除（#1762），
+// 脚本只处理密文列，掩码列不动；回填用例随明文列一起删除。
+describePg("reencryptBankAccounts 的 payout_lines（密钥轮换，#1721；#1762 起无回填）", () => {
   const KEYS_V1 = testBankAccountKey(1, 0x11);
   const KEYS_V2_FIRST = `${testBankAccountKey(2, 0x22)},${KEYS_V1}`;
 
   const ACCOUNT_A = "12-3456-7654367-000";
   const ACCOUNT_B = "03-0502-0123456-031";
-  // 后缀 2 位不是规范账号：回填路径上 encryptBankAccountNumber 抛的固定
-  // 文案（不带账号）。
-  const ACCOUNT_BAD_SUFFIX = "12-3456-7654367-01";
-  const REJECTED_PLAINTEXT =
-    "银行账号加密失败：明文不是规范化的新西兰银行账号";
 
   let pool: Pool;
   let phoneSeq = 0;
@@ -9542,16 +9651,16 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
   }
 
   /**
-   * 建 Worker、批次与一行 payout_lines（裸 SQL：块里没有建批走 core 的
-   * helper，账号快照直接写明文列）。id 用有序的固定串：游标按 id 字符串
-   * 推进，批大小用例靠它断言顺序。密文 / 掩码默认 NULL（迁移 0066 前的
-   * 存量行），轮换用例自己带旧密文。
+   * 建 Worker、批次与一行 payout_lines（裸 SQL：块里没有走 core 建批的
+   * helper）。id 用有序的固定串：游标按 id 字符串推进，批大小用例靠它
+   * 断言顺序。明文列已删（迁移 0067）：密文与掩码必写，不传时按当前
+   * 密钥（beforeEach 的 KEYS_V1）现算。
    */
   async function insertLine(
     lineId: string,
     userId: string,
     accountNumber: string,
-    options: { ciphertext?: string; masked?: string | null } = {},
+    options: { ciphertext?: string; masked?: string } = {},
   ): Promise<void> {
     await insertWorker(userId);
     payoutSeq += 1;
@@ -9563,31 +9672,27 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     await pool.query(
       `INSERT INTO payout_lines
         (id, payout_id, line_no, worker_id, amount, status, account_name,
-         account_number, account_number_ciphertext, account_number_masked,
-         payable_entry_ids)
-       VALUES ($1, $2, 1, $3, 100, 'paid', 'A Ngata', $4, $5, $6, '[]'::jsonb)`,
+         account_number_ciphertext, account_number_masked, payable_entry_ids)
+       VALUES ($1, $2, 1, $3, 100, 'paid', 'A Ngata', $4, $5, '[]'::jsonb)`,
       [
         lineId,
         payoutId,
         userId,
-        accountNumber,
-        options.ciphertext ?? null,
-        options.masked ?? null,
+        options.ciphertext ?? encryptBankAccountNumber(userId, accountNumber),
+        options.masked ?? maskNzBankAccount(accountNumber),
       ],
     );
   }
 
   async function readLine(lineId: string): Promise<{
-    account_number: string;
-    account_number_ciphertext: string | null;
-    account_number_masked: string | null;
+    account_number_ciphertext: string;
+    account_number_masked: string;
   }> {
     const result = await pool.query<{
-      account_number: string;
-      account_number_ciphertext: string | null;
-      account_number_masked: string | null;
+      account_number_ciphertext: string;
+      account_number_masked: string;
     }>(
-      `SELECT account_number, account_number_ciphertext, account_number_masked
+      `SELECT account_number_ciphertext, account_number_masked
        FROM payout_lines WHERE id = $1`,
       [lineId],
     );
@@ -9596,36 +9701,61 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     return row;
   }
 
-  it("回填：密文为 NULL 的行用明文写入密文加掩码，明文列不动；重复执行第二次全 0", async () => {
-    await insertLine("pl-backfill-1", "pl-worker-1", ACCOUNT_A);
+  it("payout_lines 已没有明文列 account_number，密文与掩码列 NOT NULL；新建的批次行只有密文和掩码（#1762）", async () => {
+    // information_schema：明文列不存在、两列 NOT NULL（写法照
+    // worker_bank_accounts 的 0063 列断言）。
+    const columns = await pool.query<{
+      column_name: string;
+      is_nullable: string;
+    }>(
+      `SELECT column_name, is_nullable FROM information_schema.columns
+       WHERE table_name = 'payout_lines' ORDER BY column_name`,
+    );
+    const names = columns.rows.map((row) => row.column_name);
+    expect(names).not.toContain("account_number");
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "account_name",
+        "account_number_ciphertext",
+        "account_number_masked",
+      ]),
+    );
+    const nullable = new Map(
+      columns.rows.map((row) => [row.column_name, row.is_nullable]),
+    );
+    expect(nullable.get("account_number_ciphertext")).toBe("NO");
+    expect(nullable.get("account_number_masked")).toBe("NO");
 
-    const first = await reencryptBankAccounts(pool);
-    expect(first).toEqual({
-      bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 1, failed: [] },
+    // 新建的批次行（走仓库层建批）：密文解得回建批时的账号、密文里不含
+    // 账号的数字片段、掩码是掩码函数的值。
+    const repo = new PostgresRepository(pool);
+    const worker = await repo.createUser({
+      phone: "+642198879991",
+      role: "worker",
     });
-
-    // 直接查列：密文解密等于明文（AAD 是该行 worker_id）、掩码等于
-    // maskNzBankAccount(明文)、明文列保持不动。
-    const row = await readLine("pl-backfill-1");
-    expect(row.account_number).toBe(ACCOUNT_A);
-    expect(row.account_number_ciphertext).toMatch(/^v1:/);
+    const { lines } = await repo.savePayoutWithLines(
+      { at: new Date("2026-12-16T08:00:00.000Z"), operatorId: "operator-1" },
+      [
+        {
+          workerId: worker.id,
+          amount: 12_345,
+          recovered: 0,
+          accountName: "A Ngata",
+          accountNumber: ACCOUNT_A,
+          payableEntryIds: ["entry-1"],
+        },
+      ],
+      [],
+    );
+    expect(lines).toHaveLength(1);
+    const row = await readLine(lines[0]!.id);
     expect(
-      decryptBankAccountNumber(
-        "pl-worker-1",
-        row.account_number_ciphertext as string,
-      ),
+      decryptBankAccountNumber(worker.id, row.account_number_ciphertext),
     ).toBe(ACCOUNT_A);
     expect(row.account_number_masked).toBe(maskNzBankAccount(ACCOUNT_A));
-    const afterFirst = await readLine("pl-backfill-1");
-
-    // 幂等：第二次跑不改动任何行，三个计数都是 0。
-    const second = await reencryptBankAccounts(pool);
-    expect(second).toEqual({
-      bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
-    });
-    expect(await readLine("pl-backfill-1")).toEqual(afterFirst);
+    for (const fragment of digitFragmentsOf(ACCOUNT_A)) {
+      expect(row.account_number_ciphertext).not.toContain(fragment);
+    }
   });
 
   it("轮换：旧版本密文用当前密钥重新加密，掩码不变，解密结果一致", async () => {
@@ -9645,7 +9775,7 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     const result = await reencryptBankAccounts(pool);
     expect(result).toEqual({
       bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 1, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 1, failed: [] },
     });
 
     const row = await readLine("pl-rot-1");
@@ -9654,7 +9784,7 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     expect(
       decryptBankAccountNumber(
         "pl-worker-rot",
-        row.account_number_ciphertext as string,
+        row.account_number_ciphertext,
       ),
     ).toBe(ACCOUNT_B);
     // 掩码不变（与 worker_bank_accounts 的轮换不同，那里按明文重算）。
@@ -9662,10 +9792,16 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
   });
 
   it("锁行后重新判断：并发已写入当前版本密文，脚本等锁后跳过这一行、不覆盖（#1721 验收补充）", async () => {
-    // 候选行：密文为 NULL（本来要回填）。另一个连接先锁住这一行、写入
-    // 当前版本密文和掩码，暂不提交；脚本取到候选后卡在行锁上，提交后
-    // 锁行重判应当跳过。去掉重判时会拿过期的结论继续处理，这里变红。
-    await insertLine("pl-race-1", "pl-worker-race", ACCOUNT_A);
+    // 候选行：密文是旧版本（本来要轮换）。另一个连接先锁住这一行、写入
+    // 当前版本密文，暂不提交；脚本取到候选后卡在行锁上，提交后锁行重判
+    // 应当跳过。去掉重判时会拿过期的结论继续处理，这里变红。
+    await insertLine("pl-race-1", "pl-worker-race", ACCOUNT_A, {
+      ciphertext: encryptBankAccountNumber("pl-worker-race", ACCOUNT_A).replace(
+        /^v1:/,
+        "v0:",
+      ),
+      masked: maskNzBankAccount(ACCOUNT_A),
+    });
     const otherCiphertext = encryptBankAccountNumber(
       "pl-worker-race",
       ACCOUNT_A,
@@ -9706,7 +9842,7 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
       const result = await running;
       expect(result).toEqual({
         bankAccounts: { rotated: 0, failed: [] },
-        payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+        payoutLines: { rotated: 0, failed: [] },
       });
     } finally {
       other.release();
@@ -9716,56 +9852,10 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     expect(row.account_number_masked).toBe(maskNzBankAccount(ACCOUNT_A));
   });
 
-  it("回填失败（明文不是规范账号）计入 failed 且写行 id、日志不含账号；同批其他行照常回填", async () => {
-    await insertLine("pl-bad-0001", "pl-worker-bad", ACCOUNT_BAD_SUFFIX);
-    await insertLine("pl-good-0002", "pl-worker-good", ACCOUNT_A);
-
-    const log = vi.fn<(line: string) => void>();
-    const errorLog = vi.fn<(line: string) => void>();
-    const result = await reencryptBankAccounts(pool, log, errorLog);
-    expect(result).toEqual({
-      bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 1, failed: ["pl-bad-0001"] },
-    });
-
-    // 固定文案逐条比对：失败的行只打行 id，log / error 完整参数里没有
-    // 账号（好行与坏行的都要查）。
-    expect(errorLog.mock.calls).toEqual([
-      [`pl-bad-0001：${REJECTED_PLAINTEXT}`],
-    ]);
-    expect(log.mock.calls).toEqual([
-      ["worker_bank_accounts：已轮换 0 行，失败 0 行"],
-      ["payout_lines：已轮换 0 行，回填 1 行，失败 1 行"],
-    ]);
-    for (const call of [...log.mock.calls, ...errorLog.mock.calls]) {
-      for (const arg of call) {
-        expect(arg).not.toContain(ACCOUNT_BAD_SUFFIX);
-        expect(arg).not.toContain(ACCOUNT_A);
-      }
-    }
-
-    // 失败行不动：密文、掩码仍为 NULL，明文原样（之后人工修正再重跑）。
-    expect(await readLine("pl-bad-0001")).toEqual({
-      account_number: ACCOUNT_BAD_SUFFIX,
-      account_number_ciphertext: null,
-      account_number_masked: null,
-    });
-    // 同批的好行照常回填。
-    const good = await readLine("pl-good-0002");
-    expect(good.account_number).toBe(ACCOUNT_A);
-    expect(
-      decryptBankAccountNumber(
-        "pl-worker-good",
-        good.account_number_ciphertext as string,
-      ),
-    ).toBe(ACCOUNT_A);
-    expect(good.account_number_masked).toBe(maskNzBankAccount(ACCOUNT_A));
-  });
-
-  it("轮换失败（密文解不开、明文列却是规范账号）计入 failed 写行 id、整行不动；失败行在批中间时游标照常推进（#1721 验收补充）", async () => {
-    // 轮换必须以密文为准：拿明文列直接重新加密会把解不开的行悄悄「修好」，
-    // 这里的失败行明文列是规范账号，那样写会少一个 failed 而变红。失败行
-    // 放在批大小 2 的第 2 行：游标若停在批首或用 >=，失败行会被处理两次。
+  it("轮换失败（密文解不开）计入 failed 写行 id、整行不动，日志不含账号；失败行在批中间时游标照常推进（#1721 验收补充）", async () => {
+    // 轮换以密文为准：SELECT 不读别的列作回填来源，解不开就按行计入
+    // failed。失败行放在批大小 2 的第 2 行：游标若停在批首或用 >=，
+    // 失败行会被处理两次。
     await insertLine("pl-f-a", "pl-wf-a", ACCOUNT_A);
     // AAD 用了别人的 worker_id：v1 前缀合法，但在本行 worker_id 下解不开。
     const wrongAadCiphertext = encryptBankAccountNumber(
@@ -9785,16 +9875,17 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     const failedBefore = await readLine("pl-f-b");
 
     vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", KEYS_V2_FIRST);
+    const log = vi.fn<(line: string) => void>();
     const errors: string[] = [];
     const result = await reencryptBankAccounts(
       pool,
-      () => {},
+      log,
       (line) => errors.push(line),
       2,
     );
     expect(result).toEqual({
       bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 1, backfilled: 2, failed: ["pl-f-b"] },
+      payoutLines: { rotated: 3, failed: ["pl-f-b"] },
     });
     expect(await readLine("pl-f-b")).toEqual(failedBefore);
     expect(errors).toHaveLength(1);
@@ -9802,8 +9893,21 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     expect(errors[0]).not.toContain("pl-wf-b");
     expect(errors[0]).not.toContain(ACCOUNT_B.replaceAll("-", ""));
     expect(errors[0]).not.toContain(ACCOUNT_B);
-    // 轮换成功的行明文列不动。
-    expect((await readLine("pl-f-c")).account_number).toBe(ACCOUNT_A);
+    // 汇总日志是新文案（无「回填」），完整比对；参数里没有账号。
+    expect(log.mock.calls).toEqual([
+      ["worker_bank_accounts：已轮换 0 行，失败 0 行"],
+      ["payout_lines：已轮换 3 行，失败 1 行"],
+    ]);
+    for (const call of log.mock.calls) {
+      for (const arg of call) {
+        expect(arg).not.toContain(ACCOUNT_A);
+        expect(arg).not.toContain(ACCOUNT_B);
+      }
+    }
+    // 轮换成功的行掩码不变（保持插入时的值）。
+    expect((await readLine("pl-f-c")).account_number_masked).toBe(
+      maskNzBankAccount(ACCOUNT_A),
+    );
   });
 
   it("前缀按版本号整段匹配：当前版本 1 时 v10 的密文照样轮换（#1721 验收补充）", async () => {
@@ -9820,19 +9924,19 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     const result = await reencryptBankAccounts(pool);
     expect(result).toEqual({
       bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 1, backfilled: 0, failed: [] },
+      payoutLines: { rotated: 1, failed: [] },
     });
     const row = await readLine("pl-v10-1");
     expect(row.account_number_ciphertext).toMatch(/^v1:/);
     expect(
       decryptBankAccountNumber(
         "pl-worker-v10",
-        row.account_number_ciphertext as string,
+        row.account_number_ciphertext,
       ),
     ).toBe(ACCOUNT_A);
   });
 
-  it("批大小小于行数：游标推进正确，回填与轮换混在一起也不死循环", async () => {
+  it("批大小小于行数：游标推进正确，不死循环", async () => {
     await insertLine("pl-c-a", "pl-w-a", ACCOUNT_A);
     await insertLine("pl-c-b", "pl-w-b", ACCOUNT_B);
     const legacyCiphertext = encryptBankAccountNumber("pl-w-c", ACCOUNT_A);
@@ -9842,36 +9946,27 @@ describePg("reencryptBankAccounts 的 payout_lines（回填 + 密钥轮换，#17
     });
     await insertLine("pl-c-d", "pl-w-d", ACCOUNT_B);
 
-    // 批大小 2：4 行分 2 批，按 id 顺序 a、b、c、d 全部处理完。
+    // 批大小 2：4 行分 2 批，按 id 顺序 a、b、c、d 全部轮换完。
     vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", KEYS_V2_FIRST);
     const result = await reencryptBankAccounts(pool, console.log, console.error, 2);
     expect(result).toEqual({
       bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 1, backfilled: 3, failed: [] },
+      payoutLines: { rotated: 4, failed: [] },
     });
 
-    // 回填的三行都是当前版本密文、掩码按明文算。
+    // 四行都是当前版本密文；掩码除 c 行是插入时的原值外都按明文算。
     for (const [lineId, userId, plain] of [
       ["pl-c-a", "pl-w-a", ACCOUNT_A],
       ["pl-c-b", "pl-w-b", ACCOUNT_B],
+      ["pl-c-c", "pl-w-c", ACCOUNT_A],
       ["pl-c-d", "pl-w-d", ACCOUNT_B],
     ] as const) {
       const row = await readLine(lineId);
       expect(row.account_number_ciphertext).toMatch(/^v2:/);
       expect(
-        decryptBankAccountNumber(userId, row.account_number_ciphertext as string),
+        decryptBankAccountNumber(userId, row.account_number_ciphertext),
       ).toBe(plain);
       expect(row.account_number_masked).toBe(maskNzBankAccount(plain));
     }
-    // 轮换的那行也是当前版本，掩码不变（插入时的值原样）。
-    const rotated = await readLine("pl-c-c");
-    expect(rotated.account_number_ciphertext).toMatch(/^v2:/);
-    expect(
-      decryptBankAccountNumber(
-        "pl-w-c",
-        rotated.account_number_ciphertext as string,
-      ),
-    ).toBe(ACCOUNT_A);
-    expect(rotated.account_number_masked).toBe(maskNzBankAccount(ACCOUNT_A));
   });
 });

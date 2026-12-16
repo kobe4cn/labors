@@ -40,3 +40,6 @@ secret_admin_principal_arns = ["arn:aws:iam::<ACCOUNT_ID>:role/ops"]
 # 运维告警（#1739，[ops-alert]）的订阅邮箱。apply 后要点 AWS 发来的
 # 确认邮件订阅才生效（见 docs/runbook.md「运维告警（ops-alert）」）。
 alert_email = "ops@example.com"
+
+# ALB 5xx 比例告警的阈值（#1740，有默认值 0.05，按需改）。
+alb_5xx_ratio_threshold = 0.05

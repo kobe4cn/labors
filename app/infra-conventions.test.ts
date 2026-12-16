@@ -3086,6 +3086,118 @@ describe("infra/ 约定：ops-alert 告警（5a：代码的每个 key 都有告�
   });
 });
 
+describe("infra/ 约定：ALB 告警（5b：5xx 比例与目标健康检查）", () => {
+  function readAlbTf(): string {
+    return readFileSync(new URL("monitoring-alb.tf", infraUrl), "utf8");
+  }
+
+  it("monitoring-alb.tf：三条告警都在、名字前缀统一、触发与恢复都发 SNS（删掉任一条就变红）", () => {
+    const alarms = resourceBlocks(readAlbTf(), "aws_cloudwatch_metric_alarm");
+    expect(alarms.map((alarm) => alarm.name)).toEqual([
+      "alb_5xx_ratio",
+      "alb_unhealthy_hosts",
+      "alb_no_healthy_hosts",
+    ]);
+    for (const alarm of alarms) {
+      expect(alarm.body).toMatch(/alarm_name\s*=\s*"\$\{var\.project\}-\$\{var\.environment\}-alb-/);
+      expect(alarm.body).toMatch(/alarm_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/);
+      expect(alarm.body).toMatch(/ok_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/);
+    }
+  });
+
+  it("5xx 比例告警：metric_query 合成 (ELB+target)/RequestCount，FILL 补缺数据、IF 防除零，阈值走变量", () => {
+    const body = resourceBlocks(readAlbTf(), "aws_cloudwatch_metric_alarm").find(
+      (alarm) => alarm.name === "alb_5xx_ratio",
+    )!.body;
+
+    // 三个原始指标都是 ALB 命名空间下、按 ALB 维度的 Sum，5 分钟一轮。
+    for (const metricName of ["HTTPCode_ELB_5XX_Count", "HTTPCode_Target_5XX_Count", "RequestCount"]) {
+      expect(body).toContain(`metric_name = "${metricName}"`);
+    }
+    expect(body).toMatch(/namespace\s*=\s*"AWS\/ApplicationELB"/);
+    expect(body).toMatch(/stat\s*=\s*"Sum"/);
+    expect(body).toMatch(/period\s*=\s*300/);
+    expect(body).toMatch(/LoadBalancer\s*=\s*aws_lb\.app\.arn_suffix/);
+
+    // 没有 5xx 时 ELB/target 指标根本没有数据点，不 FILL 相加为空、告警
+    // 永不触发；没有流量时 IF 挡住除零；缺数据按 notBreaching 不误报。
+    expect(body).toContain("IF(m3 > 0, (FILL(m1, 0) + FILL(m2, 0)) / m3, 0)");
+    expect(body).toContain("FILL(m1");
+    expect(body).toContain("FILL(m2");
+    expect(body).toMatch(/comparison_operator\s*=\s*"GreaterThanThreshold"/);
+    expect(body).toMatch(/evaluation_periods\s*=\s*2/);
+    expect(body).toMatch(/treat_missing_data\s*=\s*"notBreaching"/);
+
+    // 阈值走变量；metric_query 里只能有一个 query 设 return_data = true。
+    expect(body).toMatch(/threshold\s*=\s*var\.alb_5xx_ratio_threshold/);
+    expect(body.match(/return_data\s*=\s*true/g)).toHaveLength(1);
+
+    // 变量：number、默认 0.05，validation 限定在 0 到 1 之间。
+    const variable = [...readFileSync(new URL("variables.tf", infraUrl), "utf8").matchAll(VARIABLE_BLOCK)].find(
+      (match) => match[1] === "alb_5xx_ratio_threshold",
+    );
+    expect(variable).toBeDefined();
+    const varBody = variable![2];
+    expect(varBody).toMatch(/type\s*=\s*number/);
+    expect(varBody).toMatch(/default\s*=\s*0\.05/);
+    expect(varBody).toMatch(/var\.alb_5xx_ratio_threshold\s*>\s*0\s*&&\s*var\.alb_5xx_ratio_threshold\s*<\s*1/);
+  });
+
+  it("unhealthy 告警：UnHealthyHostCount > 0 连续 5 分钟才响，容忍滚动部署的短暂不健康", () => {
+    const body = resourceBlocks(readAlbTf(), "aws_cloudwatch_metric_alarm").find(
+      (alarm) => alarm.name === "alb_unhealthy_hosts",
+    )!.body;
+
+    expect(body).toMatch(/metric_name\s*=\s*"UnHealthyHostCount"/);
+    expect(body).toMatch(/statistic\s*=\s*"Maximum"/);
+    expect(body).toMatch(/comparison_operator\s*=\s*"GreaterThanThreshold"/);
+    expect(body).toMatch(/threshold\s*=\s*0/);
+    expect(body).toMatch(/period\s*=\s*60/);
+    expect(body).toMatch(/evaluation_periods\s*=\s*5/);
+    expect(body).toMatch(/treat_missing_data\s*=\s*"notBreaching"/);
+    expect(body).toMatch(/TargetGroup\s*=\s*aws_lb_target_group\.web\.arn_suffix/);
+    expect(body).toMatch(/LoadBalancer\s*=\s*aws_lb\.app\.arn_suffix/);
+  });
+
+  it("no_healthy 告警：HealthyHostCount < 1 连续 2 分钟、缺数据按 breaching 立即响", () => {
+    const body = resourceBlocks(readAlbTf(), "aws_cloudwatch_metric_alarm").find(
+      (alarm) => alarm.name === "alb_no_healthy_hosts",
+    )!.body;
+
+    expect(body).toMatch(/metric_name\s*=\s*"HealthyHostCount"/);
+    expect(body).toMatch(/statistic\s*=\s*"Minimum"/);
+    expect(body).toMatch(/comparison_operator\s*=\s*"LessThanThreshold"/);
+    expect(body).toMatch(/threshold\s*=\s*1/);
+    expect(body).toMatch(/period\s*=\s*60/);
+    expect(body).toMatch(/evaluation_periods\s*=\s*2/);
+    expect(body).toContain('"breaching"');
+    expect(body).toMatch(/TargetGroup\s*=\s*aws_lb_target_group\.web\.arn_suffix/);
+    expect(body).toMatch(/LoadBalancer\s*=\s*aws_lb\.app\.arn_suffix/);
+  });
+
+  it("runbook「ALB 告警（#1740）」一节：三条告警都有小节，写明第一步处理与阈值依据", () => {
+    const runbook = readFileSync(new URL("runbook.md", docsUrl), "utf8");
+    const section = markdownSection(runbook, "## ALB 告警");
+    expect(section).not.toBe("");
+    const parts = section.split(/^### /m).slice(1);
+    expect(parts).toHaveLength(3);
+    for (const part of parts) {
+      expect(part).toContain("第一步处理");
+    }
+    for (const suffix of ["alb-5xx-ratio", "alb-unhealthy-hosts", "alb-no-healthy-hosts"]) {
+      expect(section).toContain(`### 告警 \`${suffix}\``);
+    }
+    // 订阅说明直接链到 ops-alert 一节，不另写一份。
+    expect(section).toContain("运维告警（ops-alert）");
+    // 阈值依据：判定不健康约 75 秒、新任务宽限期 60 秒，所以 unhealthy
+    // 连续 5 分钟、no_healthy 连续 2 分钟才响。
+    expect(section).toContain("75 秒");
+    expect(section).toContain("60 秒");
+    expect(section).toContain("5 分钟");
+    expect(section).toContain("2 分钟");
+  });
+});
+
 describe("ops-alert 约定坏样例（去掉对应检查就要变红）", () => {
   it("missingOpsAlertKeys 报出从清单里删掉的 key", () => {
     const tfKeys = [

@@ -531,6 +531,50 @@ scheduler 组）。第一步处理：先看数据库连通性——RDS 实例状
 健康检查一行都没有）一起出现，优先按「调度进程健康检查（#790）」里
 「无输出」告警的第一步处理查 EventBridge 规则与 RunTask。
 
+## ALB 告警（#1740）
+
+公网入口（ALB）的可用性告警在 `infra/monitoring-alb.tf`，走与 ops-alert
+同一个 SNS 主题发邮件，触发与恢复各发一封；订阅与确认邮件见
+[「运维告警（ops-alert）」](#运维告警ops-alert)一节，这里不重复。
+两条健康告警的阈值依据：健康检查打 `/healthz`，interval 15、
+unhealthy_threshold 5（`infra/alb.tf`），单个 target 从开始失败到判定
+不健康约 75 秒，恢复约 45 秒；新任务另有 60 秒健康检查宽限期
+（`infra/ecs.tf`），滚动部署（先起新任务再停旧任务）时会短暂出现不健
+康 target——所以「有不健康 target」连续 5 分钟才告警，「健康 target
+少于 1」只容忍 2 分钟、缺数据按 breaching 处理。
+
+### 告警 `alb-5xx-ratio`
+
+5xx 占请求量的比例连续两轮（各 5 分钟）超过阈值
+`alb_5xx_ratio_threshold`（默认 0.05）时告警。5xx 合并了两路：ELB 5xx
+是 ALB 层面的问题（没有可用 target、请求超时），target 5xx 是应用报
+错；没有 5xx 时指标没有数据点、没有流量时按 0 处理，都不误报。低流量
+下比例会放大（2 个请求 1 个 5xx 就是 50%），这是有意不设最小请求数门
+槛的取舍；全部 target 不健康时 ALB 会 fail open 放行请求，这条告警会
+和下面的健康告警一起响。
+第一步处理：看 Web 日志组里的错误，先区分 5xx 来自哪一路——ELB 5xx
+对应没有可用 target 或超时，接着查下面两条健康告警与 ECS 服务事件；
+target 5xx 对应应用报错，按日志里的异常栈定位处理。
+
+### 告警 `alb-unhealthy-hosts`
+
+target 组里出现了不健康 target，连续 5 分钟没恢复（容忍滚动部署的短
+暂不健康）。只有个别 target 不健康多半是那一个任务的问题；所有 target
+一起不健康会接着触发下一条。
+第一步处理：先查库。`/healthz`（`app/routes/healthz.ts`）只有在连不上
+库、或读 system_state 超过 2 秒（迁移锁表）时才返回 503，调度推进滞后
+不会 503——库挂了时所有 target 会一起不健康。看 Web 日志里的
+`[healthz]` 失败行、RDS 状态、是否正在迁移，再查 ECS 服务事件和单个
+任务。
+
+### 告警 `alb-no-healthy-hosts`
+
+健康 target 少于 1，连续 2 分钟、缺数据也按告警处理——所有 Web 任务
+都不可用，公网请求会拿到 5xx。
+第一步处理：同上先查库和 Web 日志里的 `[healthz]` 失败行；库正常的话
+看 ECS 服务事件——是不是部署卡住（新任务没通过健康检查）或任务数掉
+到 0，必要时回滚最近的部署。
+
 ## Stripe 收款配置（#1180）
 
 发布 Job 收款（创建 PaymentIntent）走 Stripe（ADR 0010）。生产环境
