@@ -112,6 +112,13 @@ export interface UserRepository {
      * 违反任一条抛 OperatorPermissionNotAllowedError（写库前，#216）。
      */
     operatorPermission?: OperatorPermission;
+    /**
+     * 账号姓名（ADR 0013，#1709）：选填；值先经 app/core/display-name.ts
+     * 的 parseDisplayName 校验，仓库只负责写，不再校验。与 role /
+     * operatorPermission 在同一次写入落库，不传（或传 undefined）时
+     * 列保持 NULL、读回不带这个键。日志与错误信息不输出姓名。
+     */
+    displayName?: string;
   }): Promise<User>;
   getUser(id: string): Promise<User | undefined>;
   getUserByPhone(phone: string): Promise<User | undefined>;
