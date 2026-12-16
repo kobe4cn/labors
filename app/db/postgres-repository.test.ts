@@ -11,6 +11,7 @@ import {
 } from "vitest";
 
 import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
+import { checkInOpensAt } from "../core/check-in-rejected";
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import type { PublishJobInput } from "../core/marketplace/jobs";
@@ -2647,13 +2648,21 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
   ) {
     const job = await market.publishJob(publishInput(requesterId));
     const assignment = await market.grab(workerId, job.id);
-    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内
+    // #1615：签到最早在 Time Window 开始前 1 小时，签到前拨到开放时刻
+    //（时钟已在开放时刻之后则不动），签完恢复进 helper 时的时刻——
+    // 后续流程与断言都锚定原来的时钟。
+    const opensAt = checkInOpensAt(job.timeWindow);
+    const clockBefore = clock.now();
+    if (clockBefore.getTime() < opensAt.getTime()) {
+      clock.set(opensAt);
+    }
     await market.checkIn(workerId, assignment.id, {
       beforePhotos: [{
         data: new TextEncoder().encode("before-photo-bytes"),
         capturedAt: clock.now(),
       }],
     });
+    clock.set(clockBefore);
     await market.submitCompletionEvidence(workerId, assignment.id, {
       photos: [
         {
@@ -5797,13 +5806,21 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       },
     });
     const assignment = await market.grab("w1", job.id);
-    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内
+    // #1615：签到最早在 Time Window 开始前 1 小时，签到前拨到开放时刻
+    //（时钟已在开放时刻之后则不动），签完恢复进 helper 时的时刻——
+    // 后续流程与断言都锚定原来的时钟。
+    const opensAt = checkInOpensAt(job.timeWindow);
+    const clockBefore = clock.now();
+    if (clockBefore.getTime() < opensAt.getTime()) {
+      clock.set(opensAt);
+    }
     await market.checkIn("w1", assignment.id, {
       beforePhotos: [{
         data: new TextEncoder().encode("before-photo-bytes"),
         capturedAt: clock.now(),
       }],
     });
+    clock.set(clockBefore);
     await market.submitCompletionEvidence("w1", assignment.id, {
       photos: [
         {

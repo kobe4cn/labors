@@ -15,6 +15,7 @@ import {
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import { createMarketplace } from "./marketplace";
+import { checkInOpensAt } from "./check-in-rejected";
 import type { Assignment, RatingSide } from "./ports";
 import {
   isRatable,
@@ -88,6 +89,8 @@ async function submittedCtx(): Promise<Ctx> {
     },
   });
   const grabbed = await ctx.marketplace.grab("w1", job.id);
+  // #1615：签到最早在 Time Window 开始前 1 小时，把时钟拨到开放时刻。
+  ctx.clock.set(checkInOpensAt(job.timeWindow));
   await ctx.marketplace.checkIn("w1", grabbed.id, {
     beforePhotos: [withCapture("before-photo-bytes")],
   });

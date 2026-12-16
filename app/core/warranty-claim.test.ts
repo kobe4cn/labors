@@ -8,6 +8,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { checkInOpensAt } from "./check-in-rejected";
 import { withInstantPayment } from "./fakes/instant-payment";
 import { balances } from "./ledger";
 import type { Marketplace, PublishJobInput } from "./marketplace";
@@ -144,9 +145,20 @@ async function acceptOne(
     ...overrides,
   });
   const assignment = await marketplace.grab(workerId, job.id);
+  // #1615：签到最早在 Time Window 开始前 1 小时——把时钟拨到开放时刻
+  // 签到，签完恢复进 helper 时的时刻：质保到期、Claim 超时的断言都
+  // 锚定 acceptance 发生在 NOW（2026-12-08T08:00Z = NZ 12-08 21:00）
+  // 那个日历日，调用方已把时钟推进过的（如多条 Claim 错开 1 小时）
+  // 保持原时刻不变。
+  const clockBefore = activeClock.now();
+  const opensAt = checkInOpensAt(job.timeWindow);
+  if (clockBefore.getTime() < opensAt.getTime()) {
+    activeClock.set(opensAt);
+  }
   await marketplace.checkIn(workerId, assignment.id, {
     beforePhotos: [withCapture("before-photo-bytes")],
   });
+  activeClock.set(clockBefore);
   await marketplace.submitCompletionEvidence(workerId, assignment.id, {
     photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
     note: { text: "Fridge moved.", lang: "en" },
@@ -289,9 +301,12 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     const ctx = await setup();
     const job = await ctx.marketplace.publishJob(publishInput("r1"));
     const assignment = await ctx.marketplace.grab("w1", job.id);
+    // #1615：拨到开放时刻签到，签完拨回 NOW（见 acceptOne 内的说明）。
+    ctx.clock.set(checkInOpensAt(job.timeWindow));
     await ctx.marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture("before-photo-bytes")],
     });
+    ctx.clock.set(NOW);
     await ctx.marketplace.submitCompletionEvidence("w1", assignment.id, {
       photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
