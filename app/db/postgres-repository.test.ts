@@ -6611,6 +6611,78 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     }
   });
 
+  it("发起插入撞上持 Assignment 锁、正推进 reassigned 的指派：排队等锁后转 WarrantyClaimAlreadyOpenError，不死锁", async () => {
+    // 确定性复现 #1685 并发用例在 CI 上偶发的死锁：屏障事务照 assignRepair
+    // 的顺序先锁 Assignment 行，等插入确实卡在锁上，再把 refused 推进
+    // reassigned 并提交。插入若不先锁 Assignment 行，就会先在 partial
+    // unique index 里占位、再卡在外键检查上，屏障的 UPDATE 反过来等它
+    // ——PG 报 deadlock detected，两边之一失败。
+    const clock = new FakeClock(CLAIM_NOW);
+    const { job, assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+
+    const barrier = await pool.connect();
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    let open = false;
+    try {
+      await barrier.query("BEGIN");
+      open = true;
+      await barrier.query(
+        "SELECT id FROM assignments WHERE id = $1 FOR UPDATE",
+        [assignment.id],
+      );
+      const barrierPid = (
+        await barrier.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      const inserted = new PostgresWarrantyClaimStore(poolB)
+        .insert({
+          assignmentId: assignment.id,
+          jobId: job.id,
+          requesterId: "r1",
+          workerId: "w1",
+          description: { text: "Leaking again", lang: "en" },
+          status: "open" as const,
+          raisedAt: CLAIM_NOW,
+        })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      await vi.waitFor(
+        async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> $1
+               AND wait_event_type = 'Lock'`,
+            [barrierPid],
+          );
+          expect(rows[0].n).toBe(1);
+        },
+        { timeout: 5_000 },
+      );
+      await barrier.query(
+        "UPDATE warranty_claims SET status = 'reassigned' WHERE id = $1",
+        [raised.id],
+      );
+      await barrier.query("COMMIT");
+      open = false;
+      expect(await inserted).toBeInstanceOf(WarrantyClaimAlreadyOpenError);
+      expect((await store.get(raised.id))?.status).toBe("reassigned");
+      expect(await store.listByAssignment(assignment.id)).toHaveLength(1);
+    } finally {
+      if (open) await barrier.query("ROLLBACK").catch(() => {});
+      barrier.release();
+      await poolB.end();
+    }
+  });
+
   it("端到端 + 并发（#331）：refused 的 Claim 两个连接同时 guarantee，恰好一个成功，账本只多两条", async () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);
