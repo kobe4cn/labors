@@ -330,4 +330,41 @@ describe("workerAssignmentFunds：归属与优先级", () => {
     );
     expect(rows).toEqual([{ jobId, status: "locked" }]);
   });
+  it("不带 jobId 的 PAYABLE 入账（Additional Bonus、打款失败回退）不改变任何一单的状态", () => {
+    // 真实账本里 Bonus 与「Payout failed」回退条目都不带 jobId
+    //（app/core/additional-bonus.ts、app/core/payout-result.ts）：已打款的
+    // 单不能因为又收到一笔无 jobId 的钱就退回待打款。
+    const jobId = "job-1";
+    const entries = acceptedJob(jobId);
+    const payableEntry = entries[1]!;
+    const rows = workerAssignmentFunds(
+      "worker-1",
+      [assignment("worker-1", jobId, "accepted")],
+      [
+        ...entries,
+        entry("PLATFORM", "PAYABLE:worker-1", 2_000, ""),
+        entry("PAYOUT_PENDING", "PAYABLE:worker-1", 5_000, ""),
+      ],
+      [batchLine("line-1", "paid", [payableEntry.id])],
+      [],
+    );
+    expect(rows).toEqual([{ jobId, status: "paid" }]);
+  });
+
+  it("别的 Worker 的老批次不算本人的：更晚的、只含别人的老批次不会把本人的单判成已打款", () => {
+    const jobId = "job-1";
+    const entries = acceptedJob(jobId);
+    const rows = workerAssignmentFunds(
+      "worker-1",
+      [assignment("worker-1", jobId, "accepted")],
+      entries,
+      [],
+      [
+        payout("po-legacy-other", new Date("2027-01-10T09:00:00Z"), [
+          line("worker-2", 12_000),
+        ]),
+      ],
+    );
+    expect(rows).toEqual([{ jobId, status: "payable" }]);
+  });
 });

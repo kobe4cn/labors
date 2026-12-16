@@ -43,8 +43,9 @@ type PayoutRow = {
   status: "pending" | "paid";
 };
 
-/** loader 下发给组件的按单行（#1706）：Job 标题、价格（Worker 到手，
- *  不含 Variation 加价）与资金状态，只这四个字段。 */
+/** loader 下发给组件的按单行（#1706）：Job 标题、价格（Job 标价，
+ *  不等于 Worker 实际到手：不含 Variation 加价、Dispute 拆分与 Recovery
+ *  扣回）与资金状态，只这四个字段。 */
 type AssignmentFundView = {
   jobId: string;
   title: string;
