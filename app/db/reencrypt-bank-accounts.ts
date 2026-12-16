@@ -57,10 +57,7 @@ type RowPlan =
   | { action: "rotate"; ciphertext: string };
 
 /** payout_lines 锁行后重新判断的结论：backfill 用明文列补密文（#1721）。 */
-type PayoutRowPlan =
-  | { action: "skip" }
-  | { action: "backfill" }
-  | { action: "rotate"; ciphertext: string };
+type PayoutRowPlan = RowPlan | { action: "backfill" };
 
 /**
  * 一行怎么处理（纯判断，不碰库）：密文版本不是当前版本轮换——密文格式
@@ -79,10 +76,8 @@ export function planBankAccountRow(
 }
 
 /**
- * payout_lines 一行怎么处理（纯判断，不碰库；#1721，照
- * planBankAccountRow，多一个回填分支）：密文为 NULL 走回填；密文版本
- * 不是当前版本轮换——密文格式不对（含空串）、密钥版本没配置也走轮换，
- * 由 decrypt / encrypt 抛的固定文案计入 failed；已是当前版本的行跳过。
+ * payout_lines 一行怎么处理（纯判断，不碰库；#1721）：密文为 NULL 走回填，
+ * 其余与 planBankAccountRow 相同。
  */
 export function planPayoutLineRow(
   ciphertext: string | null,
@@ -91,11 +86,7 @@ export function planPayoutLineRow(
   if (ciphertext === null) {
     return { action: "backfill" };
   }
-  const version = ciphertextKeyVersion(ciphertext);
-  if (version === undefined || version !== currentVersion) {
-    return { action: "rotate", ciphertext };
-  }
-  return { action: "skip" };
+  return planBankAccountRow(ciphertext, currentVersion);
 }
 
 export async function reencryptBankAccounts(

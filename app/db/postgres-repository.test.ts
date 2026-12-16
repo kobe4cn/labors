@@ -9157,9 +9157,9 @@ describePg("reencryptBankAccounts（银行账号密钥轮换）", () => {
 
       const result = await running;
       expect(result).toEqual({
-      bankAccounts: { rotated: 0, failed: [] },
-      payoutLines: { rotated: 0, backfilled: 0, failed: [] },
-    });
+        bankAccounts: { rotated: 0, failed: [] },
+        payoutLines: { rotated: 0, backfilled: 0, failed: [] },
+      });
     } finally {
       web.release();
     }
