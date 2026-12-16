@@ -6483,8 +6483,8 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect((caught as { data?: unknown }).data).toBeNull();
     expect(JSON.stringify(caught)).not.toContain(first.id);
 
-    // 不落库、不建新 PaymentIntent：撞令牌的判断在进 core 之前失败，
-    // 存储侧也把第二次的写入回滚了。
+    // 不落库、不建新 PaymentIntent：存储侧唯一索引回滚了第二次的写入，
+    // core 按归属比对不过、在网关之前原样抛出，命令层映射 409。
     expect(await repo.listJobs()).toHaveLength(1);
     expect(payments.paymentIntents).toHaveLength(1);
     expect(payments.paymentIntents[0]?.jobId).toBe(first.id);
