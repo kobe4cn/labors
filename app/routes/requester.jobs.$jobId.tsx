@@ -60,7 +60,7 @@ import {
 } from "../core/acceptance";
 import {
   MAX_CLAIM_DESCRIPTION_LENGTH,
-  OPEN_WARRANTY_CLAIM_STATUSES,
+  RAISE_BLOCKING_CLAIM_STATUSES,
   type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import {
@@ -519,7 +519,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 快照（口径同 Worker 详情页，#329），无质保为 null（页面不渲染区块）。
   // 列出这个 Assignment 的全部 Claim（含已结束的），按发起时间倒序：
   // listByAssignment 每次请求只查 1 次，不随 Claim 数量增长。发起表单的
-  // 规则不变，仍只看有没有未结束的 Claim（查回来在内存里判断）。只下发
+  // 规则同 #1685 的 Core（#1699）：看有没有挡住再发起的 Claim——
+  // RAISE_BLOCKING_CLAIM_STATUSES 比「未结束」多 reassigned（另派返修
+  // 进行中也不给发），查回来在内存里判断。只下发
   // 格式化好的串、状态、id（只给列表项当 React key）和 canRaise：不带
   // Date、workerId、requesterId、assignmentId 或整条 Claim（loader 数据
   // 要过 JSON 序列化）。「现在」用生产时钟 new Date()（同上面 Variation
@@ -545,7 +547,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           acceptedAssignment.id,
         );
   const openClaim = assignmentClaims.find((claim) =>
-    OPEN_WARRANTY_CLAIM_STATUSES.includes(claim.status),
+    RAISE_BLOCKING_CLAIM_STATUSES.includes(claim.status),
   );
   // 新的在前：store 按写入顺序返回，这里按发起时间倒序（同刻按 id，
   // 比较写法同 app/requester/job-rows.ts）。说明是用户内容：原文下发，
@@ -741,7 +743,8 @@ type WarrantyClaimView = {
   raisedAtText: string;
   status: WarrantyClaimStatus;
   /** 显示用的状态（#1595）：另派返修已提交时是 reassignedRepairSubmitted，
-   *  其余等于 status。status 仍是 Core 的状态——hasOpenClaim 按它判断。 */
+   *  其余等于 status。status 仍是 Core 的状态——hasBlockingClaim 按它
+   *  判断。 */
   displayStatus: WarrantyClaimDisplayStatus;
   /** 是否带「确认返修完成」按钮（#1595）：原 Worker 返修已提交，或另派
    *  返修的返修单已提交。 */
@@ -1505,12 +1508,14 @@ export default function RequesterJobDetailPage() {
           `requester.jobDetail.warranty.error.${actionData.fieldErrors.description}`,
         )
       : undefined;
-  // 发起表单和「已结束」提示只跟未结束的 Claim 互斥（#1543）：区块列出
-  // 全部 Claim 之后，已结束的不拦表单。
-  const hasOpenClaim =
+  // 发起表单和「已结束」提示只跟挡住再发起的 Claim 互斥（#1543，#1699
+  // 改用 RAISE_BLOCKING_CLAIM_STATUSES、与 Core 同口径）：区块列出全部
+  // Claim 之后，已结束（含另派取消退回 refused）的不拦表单，reassigned
+  // 时既不给表单也不显示「已结束」提示。
+  const hasBlockingClaim =
     warranty !== null &&
     warranty.claims.some((claim) =>
-      OPEN_WARRANTY_CLAIM_STATUSES.includes(claim.status),
+      RAISE_BLOCKING_CLAIM_STATUSES.includes(claim.status),
     );
 
   // 409 的冲突文案按 intent 区分（#591、#602、#824、#768）：rate 是评分
@@ -2426,7 +2431,7 @@ export default function RequesterJobDetailPage() {
               ))}
             </ul>
           )}
-          {!hasOpenClaim && warranty.canRaise && (
+          {!hasBlockingClaim && warranty.canRaise && (
             <Form method="post" className="mt-3 flex flex-col gap-4">
               <input type="hidden" name="intent" value="raiseWarrantyClaim" />
               <p className="text-sm text-muted-foreground">
@@ -2450,7 +2455,7 @@ export default function RequesterJobDetailPage() {
               </Button>
             </Form>
           )}
-          {!hasOpenClaim && !warranty.canRaise && (
+          {!hasBlockingClaim && !warranty.canRaise && (
             <p className="mt-3 text-sm text-muted-foreground">
               {t(lang, "requester.jobDetail.warranty.ended")}
             </p>

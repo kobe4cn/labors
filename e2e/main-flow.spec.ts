@@ -11573,8 +11573,8 @@ test.describe.serial("主链路", () => {
     // 5. requester-1 打开 Job 详情（复用登好的 requesterPage）：质保区块恰好
     //    一个，只有这一条 Claim，状态「Reassigned repair submitted, waiting
     //    for your review」、说明是发起时写的；「Confirm repair is done」在
-    //    这条里恰好一个。reassigned 不算未结束的 Claim，期内的发起表单和它
-    //    同时出现（区块里的按钮依次是确认、发起）。
+    //    这条里恰好一个。另派进行中挡住再发起（#1699）：区块里只有确认按钮，
+    //    发起表单和「质保已结束」提示都不出现。
     const requester = requesterPage!;
     const detailUrl = `/requester/jobs/${job.id}`;
     await requester.goto(detailUrl);
@@ -11604,22 +11604,17 @@ test.describe.serial("主链路", () => {
     await expect(confirmButton).toHaveCount(1);
     await expect(warrantyCard.getByRole("button")).toHaveText([
       "Confirm repair is done",
-      "Request a Warranty Claim",
     ]);
-
-    // #1685：另派返修已提交（Claim 仍是 reassigned）时，发起表单虽然还在
-    //（由后续子票隐藏），提交会被挡：页面出现「已有 Claim」的提示，列表
-    // 仍只有这一条；直接 POST 同样 409。库里这张单仍只有这一张 Claim。
-    await warrantyCard
-      .getByLabel("What needs fixing", { exact: true })
-      .fill("Another door is loose");
-    await warrantyCard
-      .getByRole("button", { name: "Request a Warranty Claim", exact: true })
-      .click();
     await expect(
-      requester.getByText(ALREADY_OPEN_MESSAGE, { exact: true }),
-    ).toBeVisible();
-    await expect(claims).toHaveCount(1);
+      warrantyCard.getByLabel("What needs fixing", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      warrantyCard.getByText("The warranty period has ended."),
+    ).toHaveCount(0);
+
+    // #1685：另派返修已提交（Claim 仍是 reassigned）时页面没有发起表单
+    //（#1699），但接口仍要挡：直接 POST 得 409「已有 Claim」，列表仍只有
+    // 这一条。库里这张单仍只有这一张 Claim。
     const blockedPost = await postRaiseWarrantyClaim(
       requester,
       detailUrl,
@@ -11627,6 +11622,7 @@ test.describe.serial("主链路", () => {
     );
     expect(blockedPost.status).toBe(409);
     expect(blockedPost.body).toContain(ALREADY_OPEN_MESSAGE);
+    await expect(claims).toHaveCount(1);
     expect(await claimStatusesOf(assignment.id)).toEqual([
       [claimId, "reassigned"],
     ]);

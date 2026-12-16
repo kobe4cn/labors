@@ -205,7 +205,9 @@ async function expectButtons(scope: Locator, names: readonly string[]) {
 /**
  * Requester 详情页：质保区块里只有这一条 Claim，状态、说明和按钮如下。
  * hasRaiseForm 为真时发起表单（输入框 + 发起按钮）同时还在。否定断言
- * 「没有发起表单」之前先断言区块和 Claim 各恰好一个。
+ * 「没有发起表单」之前先断言区块和 Claim 各恰好一个；本文件用到的场景都
+ * 还在质保期内，顺带断言「质保已结束」提示不在（#1699：另派进行中只挡
+ * 表单，不算结束）。
  */
 async function expectRequesterClaim(
   page: Page,
@@ -223,6 +225,7 @@ async function expectRequesterClaim(
   await expect(page.getByLabel("What needs fixing", { exact: true })).toHaveCount(
     hasRaiseForm ? 1 : 0,
   );
+  await expect(card.getByText("The warranty period has ended.")).toHaveCount(0);
 }
 
 /** Requester 详情页：还在质保期内、没有 Claim，只有发起表单。 */
@@ -768,8 +771,8 @@ test.describe.serial("质保走通检查", () => {
     });
 
     // 9. Requester：进详情，Claim 显示「Repair reassigned to another
-    //    worker」。已知现象（#1488 挪过来的待定项，本票不改行为）：reassigned
-    //    不算未结束的 Claim，发起表单这时又出现了——如实断言并截图。
+    //    worker」。另派进行中挡住再发起（#1699）：发起表单和「质保已结束」
+    //    提示都不出现。
     await step({
       shot: "09-requester-reassigned",
       page: requester,
@@ -780,7 +783,7 @@ test.describe.serial("质保走通检查", () => {
           description,
           "Repair reassigned to another worker",
           [],
-          true,
+          false,
         ),
     });
 
@@ -827,8 +830,8 @@ test.describe.serial("质保走通检查", () => {
     });
 
     // 13. Requester：进详情，状态「Reassigned repair submitted, waiting for
-    //     your review」，有「Confirm repair is done」；发起表单仍在（同第 9
-    //     步的已知现象）。点了确认。
+    //     your review」，有「Confirm repair is done」；发起表单仍不出现
+    //     （同第 9 步，#1699）。点了确认。
     await step({
       shot: "13-requester-waiting-review",
       page: requester,
@@ -839,7 +842,7 @@ test.describe.serial("质保走通检查", () => {
           description,
           "Reassigned repair submitted, waiting for your review",
           [CONFIRM],
-          true,
+          false,
         ),
       act: () => confirmFromUi(requester, description),
     });
