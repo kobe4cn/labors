@@ -11,8 +11,11 @@ import { assertExternalServices } from "./app/config/external-services.ts";
 // app/entry.server.tsx 加载时判定、调度进程在 app/scheduler-cli.ts 里判定；
 // dev 下 entry.server 要到第一次请求才加载，所以 dev 的判定挂在这里。
 //
-// - 以非生产身份判定：dev 只挡「非生产不允许」的配置（Stripe 正式 key），
-//   PAYMENT_GATEWAY 这种只挡生产的开关在 dev 可以设。
+// - 以非生产身份判定：dev 不止挡「非生产不允许」的配置（Stripe 正式 key），
+//   还跑同一套必填项与 *_API_BASE 格式规则（缺 Stripe / AWS 短信 / S3 /
+//   AddressFinder / GOOGLE_TRANSLATE_API_KEY、API_BASE 不合规都起不来）。
+//   PAYMENT_GATEWAY 这种只挡生产的开关在 dev 可以设：设成 fake 选支付
+//   替身，此时跳过 Stripe 必填项的检查。
 // - 用 loadEnv 读 .env*：vite dev 下 .env 里不带 VITE_ 前缀的变量不进
 //   process.env（各模块靠 dotenv 各自读），loadEnv 会把 process.env 也合并
 //   进来（shell 里导出的变量同样受检）。前缀传空串 = 不按前缀筛。
@@ -43,7 +46,8 @@ export default defineConfig({
     // 只给自动化测试的支付替身开关（#1352，#1302 的 D1）：Vitest 的 worker
     // 里 PAYMENT_GATEWAY 固定为 fake，覆盖外部导出的值；e2e、smoke:prod 和
     // CI 是生产构建，不经过这里。生产 Web 和调度进程设了它就拒绝启动
-    // （app/config/external-services.ts 的 Q1）。读它的代码由支付子票接上。
+    // （app/config/external-services.ts 的 Q1）。读它的代码在
+    // app/core/marketplace.server.ts 的 usesFakePaymentGateway。
     env: { PAYMENT_GATEWAY: "fake" },
     // 整组跳过的测试文件（test-db.ts 的 describePg）不回放被拦截的 console
     // 输出，关掉拦截才能把「跳过 PostgreSQL 测试」的提示送到终端。

@@ -1,8 +1,8 @@
 // 服务端的验证码出口（#74）：把 createOtpService 接到真实的 Repository、
 // 系统时钟和服务端短信出口上。短信不再各建替身：#796 起统一从
-// getServerSmsSender 拿（#668）——开发环境不配 AWS_SMS_* 时打印到服务器
-// 日志（手机号只露后 3 位），生产缺配置时第一次组装就报错，绝不把验证码
-// 写进日志。
+// getServerSmsSender 拿（#668）——开发和生产都走 AWS 短信，缺 3 个必填
+// 的 AWS_SMS_* 启动即拒绝，没有日志退路；dev 取码用
+// scripts/dev-login-code-cli.ts。
 import { getServerRepository } from "../db/repository.server";
 import { getServerSmsSender } from "../sms/sms-sender.server";
 import { createOtpService, type OtpService } from "./otp-service";
