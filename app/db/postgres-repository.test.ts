@@ -53,6 +53,7 @@ import type {
   Assignment,
   Clock,
   NewJob,
+  NewPayoutBatchLine,
   RatingSide,
   Repository,
   User,
@@ -837,7 +838,7 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
     amount: 12_345,
     recovered: 0,
     accountName: "A Ngata",
-    accountNumber: "01-0123-4567890-12",
+    accountNumber: "01-0123-4567890-012",
     payableEntryIds: ["entry-1"],
   });
 
@@ -878,7 +879,7 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
       amount: 6_789,
       recovered: 0,
       accountName: "Secret Holder",
-      accountNumber: "12-3456-7890123-45",
+      accountNumber: "12-3456-7890123-045",
       payableEntryIds: ["entry-9"],
     };
     let caught: unknown;
@@ -903,7 +904,7 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
       for (const secret of [
         secretLine.accountNumber,
         secretLine.accountName,
-        "01-0123-4567890-12",
+        "01-0123-4567890-012",
         "A Ngata",
       ]) {
         expect(text).not.toContain(secret);
@@ -1040,6 +1041,171 @@ describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
     } finally {
       query.mockRestore();
     }
+  });
+});
+
+/**
+ * 账号里每个数字串的全部 ≥ 4 位子窗口（`12-3456-7654367-000` 的 `3456`
+ * 有 1 个、`7654367` 有 10 个）：密文里出现任何一个都是泄露了账号。
+ * （原在 worker_bank_accounts 的密文用例里，#1719 的 payout_lines 密文
+ * 用例共用同一份。）
+ */
+function digitFragmentsOf(accountNumber: string): string[] {
+  const fragments: string[] = [];
+  for (const run of accountNumber.match(/[0-9]{4,}/g) ?? []) {
+    for (let length = 4; length <= run.length; length++) {
+      for (let start = 0; start + length <= run.length; start++) {
+        fragments.push(run.slice(start, start + length));
+      }
+    }
+  }
+  return fragments;
+}
+
+// savePayoutWithLines 的加密列（#1719，expand 第一步）：建批时与明文列
+// 一起写密文列与掩码列；payouts.lines jsonb 从来没有账号字段（元素类型
+// PayoutLine 只有 workerId / amount / recovered / reference），新批次恒写
+// 空数组，不加密、不清理。明文列与读取路径本票不变（contract 票再删）。
+describePg("savePayoutWithLines 写入密文列与掩码列；payouts.lines jsonb 无账号（#1719）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("建批行写入密文列与掩码列：解得回建批时的账号、掩码等于 maskNzBankAccount、密文不含明文片段", async () => {
+    // 显式配一把版本 1 的密钥：密文列的 `v1:` 前缀断言要已知密钥。
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", PRODUCTION_BANK_ACCOUNT_KEYS);
+    const workerA = await repo.createUser({
+      phone: "+64219991001",
+      role: "worker",
+    });
+    const workerB = await repo.createUser({
+      phone: "+64219991002",
+      role: "worker",
+    });
+    const batchLines: NewPayoutBatchLine[] = [
+      {
+        workerId: workerA.id,
+        amount: 12_345,
+        recovered: 0,
+        accountName: "A Ngata",
+        accountNumber: "12-3456-7654367-000",
+        payableEntryIds: ["entry-1"],
+      },
+      {
+        workerId: workerB.id,
+        amount: 5_000,
+        recovered: 234,
+        accountName: "B Rotorua",
+        accountNumber: "03-0502-0123456-031",
+        payableEntryIds: ["entry-2"],
+      },
+    ];
+    const { payout } = await repo.savePayoutWithLines(
+      { at: new Date("2026-12-16T08:00:00.000Z"), operatorId: "operator-1" },
+      batchLines,
+      [],
+    );
+
+    const stored = await pool.query<{
+      worker_id: string;
+      account_number: string;
+      account_number_ciphertext: string | null;
+      account_number_masked: string | null;
+    }>(
+      `SELECT worker_id, account_number, account_number_ciphertext, account_number_masked
+       FROM payout_lines WHERE payout_id = $1 ORDER BY line_no`,
+      [payout.id],
+    );
+    expect(stored.rows).toHaveLength(batchLines.length);
+    for (const [index, row] of stored.rows.entries()) {
+      const expected = batchLines[index]!;
+      // 明文列照写（expand 阶段，contract 票再删）。
+      expect(row.account_number).toBe(expected.accountNumber);
+      expect(row.account_number_ciphertext).toMatch(/^v1:/);
+      // 密文以该行的 worker_id 作 AAD：本人的 id 解得回建批时的账号。
+      expect(
+        decryptBankAccountNumber(
+          row.worker_id,
+          row.account_number_ciphertext ?? "",
+        ),
+      ).toBe(expected.accountNumber);
+      expect(row.account_number_masked).toBe(
+        maskNzBankAccount(expected.accountNumber),
+      );
+      // 密文里不含账号的数字片段（密文是 base64，真撞上了重跑就过）。
+      for (const fragment of digitFragmentsOf(expected.accountNumber)) {
+        expect(row.account_number_ciphertext).not.toContain(fragment);
+      }
+    }
+  });
+
+  it("payouts.lines jsonb 是空数组：直接查列，里面没有 accountNumber 等账号键（#1719）", async () => {
+    const worker = await repo.createUser({
+      phone: "+64219991003",
+      role: "worker",
+    });
+    const { payout } = await repo.savePayoutWithLines(
+      { at: new Date("2026-12-16T08:00:00.000Z"), operatorId: "operator-1" },
+      [
+        {
+          workerId: worker.id,
+          amount: 12_345,
+          recovered: 0,
+          accountName: "A Ngata",
+          accountNumber: "01-0123-4567890-012",
+          payableEntryIds: ["entry-1"],
+        },
+      ],
+      [],
+    );
+    const stored = await pool.query<{ lines: unknown }>(
+      `SELECT lines FROM payouts WHERE id = $1`,
+      [payout.id],
+    );
+    expect(stored.rows[0]?.lines).toEqual([]);
+    const serialized = JSON.stringify(stored.rows[0]?.lines);
+    for (const key of [
+      "accountNumber",
+      "accountNumberCiphertext",
+      "accountNumberMasked",
+    ]) {
+      expect(serialized).not.toContain(key);
+    }
+  });
+
+  it("账号不是规范账号（2 位后缀）时建批在事务外被拒：批次、批次行、账本条目都不留，错误是加密模块的固定文案", async () => {
+    await expect(
+      repo.savePayoutWithLines(
+        { at: new Date("2026-12-16T08:00:00.000Z"), operatorId: "operator-1" },
+        [
+          {
+            workerId: "worker-1",
+            amount: 12_345,
+            recovered: 0,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-12",
+            payableEntryIds: ["entry-1"],
+          },
+        ],
+        [],
+      ),
+    ).rejects.toThrow("银行账号加密失败：明文不是规范化的新西兰银行账号");
+    expect(await repo.listPayouts()).toEqual([]);
+    expect(await repo.listPayoutLines()).toEqual([]);
+    expect(await repo.listLedgerEntries()).toEqual([]);
   });
 });
 
@@ -3271,7 +3437,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
           amount: 9_000,
           recovered: 1_000,
           accountName: "A Ngata",
-          accountNumber: "01-0123-4567890-12",
+          accountNumber: "01-0123-4567890-012",
           payableEntryIds: ["entry-1"],
         },
       ],
@@ -3344,7 +3510,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
           amount: 9_000,
           recovered: 0,
           accountName: "A Ngata",
-          accountNumber: "01-0123-4567890-12",
+          accountNumber: "01-0123-4567890-012",
           payableEntryIds: ["entry-1"],
         },
         {
@@ -3352,7 +3518,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
           amount: 4_000,
           recovered: 0,
           accountName: "B Tane",
-          accountNumber: "02-0123-4567890-12",
+          accountNumber: "02-0123-4567890-012",
           payableEntryIds: ["entry-2"],
         },
       ],
@@ -3414,7 +3580,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
           amount: 9_000,
           recovered: 0,
           accountName: "A Ngata",
-          accountNumber: "01-0123-4567890-12",
+          accountNumber: "01-0123-4567890-012",
           payableEntryIds: ["entry-1"],
         },
       ],
@@ -4443,7 +4609,7 @@ describePg("recordPayoutLineResult 事务回滚（#1393）", () => {
           amount: 9_000,
           recovered: 0,
           accountName: "A Ngata",
-          accountNumber: "01-0123-4567890-12",
+          accountNumber: "01-0123-4567890-012",
           payableEntryIds: ["entry-1"],
         },
       ],
@@ -8458,22 +8624,6 @@ describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）",
       ]),
     );
   });
-
-  /**
-   * 账号里每个数字串的全部 ≥ 4 位子窗口（`12-3456-7654367-000` 的 `3456`
-   * 有 1 个、`7654367` 有 10 个）：密文里出现任何一个都是泄露了账号。
-   */
-  function digitFragmentsOf(accountNumber: string): string[] {
-    const fragments: string[] = [];
-    for (const run of accountNumber.match(/[0-9]{4,}/g) ?? []) {
-      for (let length = 4; length <= run.length; length++) {
-        for (let start = 0; start + length <= run.length; start++) {
-          fragments.push(run.slice(start, start + length));
-        }
-      }
-    }
-    return fragments;
-  }
 
   it("saveWorkerBankAccount 写入密文列与掩码列；覆盖写时两列跟着换（#1461）", async () => {
     // 显式配一把版本 1 的密钥：密文列的 `v1:` 前缀断言要已知密钥。

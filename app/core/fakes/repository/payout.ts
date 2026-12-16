@@ -12,7 +12,19 @@ import type {
   WorkerPayoutLine,
 } from "../../ports";
 import { maskNzBankAccount } from "../../../worker/bank-account";
+import { encryptBankAccountNumber } from "../../../worker/bank-account-crypto.server";
 import { InMemoryAssignmentStore } from "./assignment";
+
+/**
+ * 存储里的批次行（#1719）：批次行的字段旁带上加密列——完整账号的密文
+ *（以该行 worker_id 作 AAD）和掩码，对应 payout_lines 的同名列。读取
+ *（copyLine、Worker 读法）按批次行的字段显式构造，密文只留在存储里；
+ * 读取路径改成解密在后续票。
+ */
+type StoredPayoutLine = PayoutBatchLine & {
+  accountNumberCiphertext: string;
+  accountNumberMasked: string;
+};
 
 function copyPayout(payout: Payout): Payout {
   return {
@@ -27,8 +39,18 @@ function copyResult(result: PayoutLineResult): PayoutLineResult {
 }
 
 function copyLine(line: PayoutBatchLine): PayoutBatchLine {
+  // 按字段显式构造、不用展开：存储行带加密列（#1719），展开会把密文和
+  // 掩码也带给调用方（返回值与读回的行都不该有）。
   return {
-    ...line,
+    id: line.id,
+    payoutId: line.payoutId,
+    lineNo: line.lineNo,
+    workerId: line.workerId,
+    amount: line.amount,
+    recovered: line.recovered,
+    status: line.status,
+    accountName: line.accountName,
+    accountNumber: line.accountNumber,
     payableEntryIds: [...line.payableEntryIds],
   };
 }
@@ -36,7 +58,7 @@ function copyLine(line: PayoutBatchLine): PayoutBatchLine {
 /** Payout 层（#466）。 */
 export class InMemoryPayoutStore extends InMemoryAssignmentStore implements PayoutRepository {
   private readonly payouts: Payout[] = [];
-  private readonly payoutLines: PayoutBatchLine[] = [];
+  private readonly payoutLines: StoredPayoutLine[] = [];
   private readonly payoutLineResults: PayoutLineResult[] = [];
   /** 对齐 PG payouts.seq 的自增批次序号。 */
   private payoutSeq = 0;
@@ -60,21 +82,29 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
     // 过失败钩子，测试用 failNextLedgerAppend 注入），都成功后才一起
     // 提交，中途抛错时什么都不留，序号也不前进。全程同步，没有 await。
     // 与 PG 相同的落库形状：批次 jsonb lines 写空数组，明细在批次行。
+    // 加密和掩码放在最前面（与 PG 在事务外算一致）：账号不是规范账号时
+    // 加密模块先抛固定文案（不带账号），这时还没有任何写入。
+    const encrypted = lines.map((line) => ({
+      ...line,
+      accountNumberCiphertext: encryptBankAccountNumber(
+        line.workerId,
+        line.accountNumber,
+      ),
+      accountNumberMasked: maskNzBankAccount(line.accountNumber),
+    }));
     const saved = copyPayout({
       ...payout,
       lines: [],
       id: crypto.randomUUID(),
       seq: this.payoutSeq + 1,
     });
-    const savedLines = lines.map((line, index) =>
-      copyLine({
-        ...line,
-        id: crypto.randomUUID(),
-        payoutId: saved.id,
-        lineNo: index + 1,
-        status: "pending",
-      }),
-    );
+    const savedLines = encrypted.map((line, index) => ({
+      ...line,
+      id: crypto.randomUUID(),
+      payoutId: saved.id,
+      lineNo: index + 1,
+      status: "pending" as const,
+    }));
     const savedEntries: LedgerEntry[] = [];
     for (const entry of entries) {
       this.maybeFailLedgerAppend();
@@ -183,5 +213,22 @@ export class InMemoryPayoutStore extends InMemoryAssignmentStore implements Payo
 
   async listPayouts(): Promise<Payout[]> {
     return this.payouts.map(copyPayout);
+  }
+
+  /**
+   * 存储里批次行的加密列（#1719）：port 上没有读密文的口，只给测试
+   * 核对存储用（不在 port 上，同 failNextLedgerAppend 只活在 fake 上）。
+   */
+  storedPayoutLineCrypto(
+    payoutLineId: string,
+  ): { accountNumberCiphertext: string; accountNumberMasked: string } | undefined {
+    const line = this.payoutLines.find(
+      (candidate) => candidate.id === payoutLineId,
+    );
+    if (line === undefined) return undefined;
+    return {
+      accountNumberCiphertext: line.accountNumberCiphertext,
+      accountNumberMasked: line.accountNumberMasked,
+    };
   }
 }
