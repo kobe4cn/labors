@@ -3,10 +3,10 @@
 // 从登录页页脚点进服务条款；新号码走到选角色（注册）步骤，在角色按钮上方
 // 看到同意条款说明和指向 /terms、/privacy 的两个链接。
 //
-// 三条用例都用未登录的新 context（首页介绍页、登录页只在未登录时出现），
+// 四条用例都用未登录的新 context（首页介绍页、登录页只在未登录时出现），
 // 互不共享会话；不点「Send code」：生产构建下发码走真实短信、返回 503，
 // 发码由测试进程直调（写法同 support/login）。每条用例一个专用号码，发码
-// 有 60 秒限频：本 spec 只发一次，号码用没人用的 179（seed 的 …0000xx 段、
+// 有 60 秒限频：本 spec 每个号码只发一次，英文用 179、中文用 180（seed 的 …0000xx 段、
 // logout-scenario 的 …155–160 等已占用的不碰，占用情况见各 spec 头注释）。
 // 页脚与选角色步骤各有一组 /terms、/privacy 链接，按名字取要限定
 // contentinfo 或 main，整页取会命中 2 个（strict mode 报错）。
@@ -19,12 +19,17 @@ import { switchLang } from "./support/lang";
 import { submitNativeForm } from "./support/native-form";
 
 const ROLE_STEP_PHONE = "+64210000179";
+const ROLE_STEP_PHONE_ZH = "+64210000180";
 
 /** 未登录打开 /login，用测试进程发码后提交不带 role 的 verify，停在选角色步骤。 */
-async function submitVerifyAsNewNumber(page: Page): Promise<void> {
+async function submitVerifyAsNewNumber(
+  page: Page,
+  phone = ROLE_STEP_PHONE,
+  roleHeading = "Choose your role",
+): Promise<void> {
   const sms = new FakeSmsSender();
   const otp = createOtpService({ repo, clock: { now: () => new Date() }, sms });
-  const requested = await otp.requestCode(ROLE_STEP_PHONE);
+  const requested = await otp.requestCode(phone);
   if (!requested.ok) {
     throw new Error(`requestCode 失败：${JSON.stringify(requested)}`);
   }
@@ -36,14 +41,14 @@ async function submitVerifyAsNewNumber(page: Page): Promise<void> {
   await page.goto("/login");
   await submitNativeForm(page, "/login", {
     intent: "verify",
-    phone: ROLE_STEP_PHONE,
+    phone,
     code,
     redirectTo: "/",
   });
   // 不带 role 的 verify：action 返回 400 + step=role，页面停在 /login 的选角色步骤。
   await expect(page).toHaveURL(/\/login$/);
   await expect(
-    page.getByRole("heading", { name: "Choose your role" }),
+    page.getByRole("heading", { name: roleHeading }),
   ).toBeVisible();
 }
 
@@ -122,4 +127,28 @@ test("新号码走到选角色步骤：角色按钮上方有同意条款说明�
   expect(agreeBox).not.toBeNull();
   expect(requesterBox).not.toBeNull();
   expect(agreeBox!.y + agreeBox!.height).toBeLessThanOrEqual(requesterBox!.y);
+});
+
+test("切到中文后选角色步骤的同意说明走中文字典，链接仍指向 /terms 与 /privacy", async ({
+  page,
+}) => {
+  // 未登录切语言只写 cookie；每条用例是新 context，不影响其他用例。
+  await page.goto("/login");
+  await switchLang(page, "zh-CN", "/login");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("登录");
+  await submitVerifyAsNewNumber(page, ROLE_STEP_PHONE_ZH, "选择你的角色");
+
+  const agree = page
+    .getByRole("main")
+    .locator("p")
+    .filter({ hasText: "继续即表示同意" });
+  await expect(agree).toHaveText("继续即表示同意《服务条款》和《隐私政策》。");
+  await expect(agree.getByRole("link", { name: "服务条款" })).toHaveAttribute(
+    "href",
+    "/terms",
+  );
+  await expect(agree.getByRole("link", { name: "隐私政策" })).toHaveAttribute(
+    "href",
+    "/privacy",
+  );
 });
