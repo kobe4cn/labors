@@ -30,7 +30,7 @@ import {
   localDayKey,
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
-import { pool, repo, warrantyClaims } from "./support/db";
+import { moveJobStartToSoon, pool, repo, warrantyClaims } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
@@ -3892,6 +3892,9 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     const formsJob = await publishE2eJob("requester-1", "E2E worker forms job");
     const formsAssignment = await grab("worker-1", formsJob.id);
+    // 页面点击签到不经 flow.checkIn（#1616）：grab 之后先把 Time Window
+    // 挪近，#1618 上线「最早在 Time Window 开始前 1 小时签到」后才不会被拒。
+    await moveJobStartToSoon(formsJob.id);
     await page.goto(`/worker/assignments/${formsAssignment.id}`);
 
     const items = page.locator("ol li");
@@ -4051,6 +4054,8 @@ test.describe.serial("主链路", () => {
       "delivery",
     );
     const deliveryAssignment = await grab("worker-1", deliveryJob.id);
+    // 同上（#1616）：页面点「Pick up」签到前先挪近 Time Window。
+    await moveJobStartToSoon(deliveryJob.id);
     await page.goto(`/worker/assignments/${deliveryAssignment.id}`);
 
     // Acceptance 之前的送货信息（restricted 字段对本单 Worker 下发；
@@ -9496,6 +9501,8 @@ test.describe.serial("主链路", () => {
       "E2E camera input job",
     );
     const cameraAssignment = await grab("worker-1", cameraJob.id);
+    // 同上（#1616）：页面点击签到前先挪近 Time Window。
+    await moveJobStartToSoon(cameraJob.id);
     await page.goto(`/worker/assignments/${cameraAssignment.id}`);
 
     // hydrate 后的可见拍照 input：label 关联、capture 与 accept 都在。
