@@ -4988,6 +4988,16 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByRole("button", { name: "Approve" }),
     ).toHaveCount(0);
+    // 网关不支持追加扣款时（e2e 服务没有支付网关），待批准卡片按钮区上方
+    // 有一行说明（#1854）：暂不支持在线批准，可以拒绝或走聊天。
+    await expect(
+      requester
+        .locator("#variation")
+        .getByText(
+          "Approving additional payment online isn't available yet. You can reject it, or use Chat to talk it through with the worker.",
+          { exact: true },
+        ),
+    ).toBeVisible();
     await expect(shown("NZ$120.00")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
 
@@ -5466,6 +5476,27 @@ test.describe.serial("主链路", () => {
         .click();
       await expect(page).toHaveURL(`/requester/jobs/${job.id}`);
       await expect(page.getByText("Expired", { exact: true })).toBeVisible();
+
+      // #1837 浏览器验收沉淀：只剩已放弃 Assignment 的单——详情页有开始后
+      // 放弃的提示和重新发布链接，没有聊天入口（chatHref 只给在岗 Assignment）；
+      // 列表页这一行状态是 Expired。
+      const main = page.getByRole("main");
+      await expect(
+        main.getByText(
+          "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(
+        main.getByRole("link", { name: "Re-publish this job" }),
+      ).toHaveAttribute("href", `/requester/jobs/new?from=${job.id}`);
+      await expect(main.locator('a[href$="/chat"]')).toHaveCount(0);
+
+      await page.goto("/requester/jobs");
+      const row = page.getByRole("row").filter({
+        has: page.getByRole("link", { name: title, exact: true }),
+      });
+      await expect(row.getByText("Expired", { exact: true })).toBeVisible();
     } finally {
       await pool.query(
         `update notifications set read_at = now() where id = any($1) and read_at is null`,

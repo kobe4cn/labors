@@ -41,6 +41,8 @@ cd ~/labors-uat
 npm ci
 ```
 
+`npm ci` 时 esbuild install scripts 没有执行的警告可以忽略，不影响验收。
+
 ## 2. 起一个专用的数据库，写好配测试 key 的 `.env`（和开发库、测试库都分开）
 
 用 Apple `container` 起一个新的 Postgres。端口用 5544，避免和已有实例冲突：
@@ -51,7 +53,7 @@ container run -d --name labors-uat-pg \
   -p 127.0.0.1:5544:5432 postgres:16-alpine
 ```
 
-在 `~/labors-uat` 下新建 `.env`。开发环境也要配**测试 key**（ADR 0016：开发和生产走同一套真实适配器，差别只在 key），缺任何一个必填变量 `npm run dev` 都拒绝启动、点名缺的变量：
+在 `~/labors-uat` 下新建 `.env`。开发环境也要配**测试 key**（ADR 0016：开发和生产走同一套真实适配器，差别只在 key），缺任何一个必填变量 `npm run dev` 都拒绝启动、点名缺的变量。「必填」校验只看变量去掉首尾空白后是不是非空，不校验值对不对：AWS 短信那三项填占位值 dev 也能起，但点 **Send code** 会报 "Failed to send the text message. Please try again in a minute."（中文界面是「短信发送失败，请稍后再试。」）。所以下面的 `AWS_SMS_*` 要填沙箱 IAM 用户的真实 key，别从开发 `.env` 抄占位值（本文档里仍只写占位）：
 
 ```
 DATABASE_URL=postgres://postgres:uatpass@127.0.0.1:5544/labors_uat
@@ -62,7 +64,9 @@ STRIPE_PUBLISHABLE_KEY=pk_test_...
 # webhook 签名密钥：第 4 节起好 stripe listen 后，把它打印的 whsec_... 填进来
 STRIPE_WEBHOOK_SECRET=whsec_...
 
-# AWS 短信沙箱（SNS）：前 3 项必填；沙箱只能发到已在沙箱里验证过的号码
+# AWS 短信沙箱（SNS）：前 3 项必填；沙箱只能发到已在沙箱里验证过的号码。
+# ACCESS_KEY_ID / SECRET_ACCESS_KEY 填沙箱 IAM 用户的真实 key，别从开发
+# .env 抄占位值——占位值能过启动校验，但发码会失败（见上面代码块前的说明）
 AWS_SMS_REGION=ap-southeast-2
 AWS_SMS_ACCESS_KEY_ID=<SNS 沙箱的 access key>
 AWS_SMS_SECRET_ACCESS_KEY=<SNS 沙箱的 secret key>
@@ -97,6 +101,7 @@ SEED_PHONE_WORKER_2=+64xxxxxxxxxx
 
 > ⚠️ 不要把开发用的 `.env` 整个拷过来：`PAYMENT_GATEWAY` 和 `*_API_BASE`（`STRIPE_API_BASE`、`ADDRESSFINDER_API_BASE`、`GOOGLE_TRANSLATE_API_BASE`）只给自动化测试的本机桩用（e2e / smoke:prod），UAT 不配；`PAYMENT_GATEWAY` 一旦漏进来，生产模式的调度进程会拒绝启动。
 > 开发环境的 `SESSION_SECRET` 有内置回退值，不用配。
+> 同理，`.env.example` 里的 `APP_ORIGIN` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 本地 dev（含本轮 UAT）也不用配：`APP_ORIGIN` 不配时回退到请求的 origin，`BANK_ACCOUNT_ENCRYPTION_KEYS` 不配时 dev 回退到仓库里的开发密钥。生产 Web 两个都必填；`npm run scheduler` 跑的构建产物按生产判定，必须配 `BANK_ACCOUNT_ENCRYPTION_KEYS`（不需要 `APP_ORIGIN`，见第 5 节）。
 
 ## 3. 建表、建测试账号、灌演示数据
 
@@ -105,6 +110,8 @@ npm run db:migrate       # 建全部表
 npm run db:seed          # 建 5 个测试账号（.env 里的 SEED_PHONE_* 在这一步生效，见第 2 节）
 npm run db:seed-demo     # 给 requester-1 造 9 张处在不同状态的演示 Job（第 6 节的金额以跑过这一步为准）
 ```
+
+`db:seed` 除了建 5 个测试账号，还会给 requester-1 幂等建一个 "Demo Organization Ltd" 并打印它的付款方式页链接：第一次建时打印「已创建演示 Organization：Demo Organization Ltd（付款方式页：/requester/organizations/<id>/payment-method）」，已存在时打印「演示 Organization 已存在，跳过：…」。
 
 `db:seed-demo` 用 Fake 支付网关直接灌演示数据，不连 Stripe、也不发短信（#1354：「seed-demo 走 Stripe 测试 API」已按 not planned 关闭）。要验真实付款，在第 C 段用测试卡现发一单（第 8–10 步）。
 
@@ -130,7 +137,7 @@ npm run db:seed-demo     # 给 requester-1 造 9 张处在不同状态的演示 
 stripe listen --forward-to localhost:5173/payments/stripe/webhook
 ```
 
-把它打印的 `whsec_...` 填进 `.env` 的 `STRIPE_WEBHOOK_SECRET`（第 2 节留了占位）。
+把它打印的 `whsec_...` 填进 `.env` 的 `STRIPE_WEBHOOK_SECRET`（第 2 节留了占位）。改了 `.env` 里的凭据（包括这里填的 `whsec_...`），热重启不会重新读取：停掉 `npm run dev` 再起，新值才生效。
 
 **2. 再起 dev server**：
 
@@ -144,6 +151,7 @@ npm run dev 2>&1 | tee /tmp/labors-uat.log
 
 1. **真收短信（推荐，顺带验了 AWS 沙箱能发码）**：第 2 节已把要测的账号用 `SEED_PHONE_*` 换成已在 AWS 沙箱验证过的号码。在 "Mobile number" 填该号码，点 **Send code**［获取验证码］，手机收到短信后把 6 位数字填进 "Enter verification code"，点 **Log in**［登录］。
    - AWS 沙箱只能发到已验证的号码：给没验证过的号码（含默认的 0210000001 这类虚构号码）点 **Send code** 会提示发送失败，页面停在第 1 步。
+   - 同一号码 60 秒内只能发一次：等不到一分钟就再点 **Send code** 会提示 "A code was just sent. Wait a minute before requesting another."，等满一分钟再点。
 2. **取码脚本（不发短信）**：在 `~/labors-uat` 下另开一个终端：
 
    ```bash

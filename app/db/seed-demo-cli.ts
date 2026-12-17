@@ -20,6 +20,9 @@ if (isProduction()) {
         result.orgJobCreated
           ? `Organization 演示单已新建（Member 账号 ${DEMO_MEMBER.phone}）`
           : "Organization 演示单已存在，跳过",
+        result.abandonedJobCreated
+          ? "放弃单已新建"
+          : "放弃单已存在，跳过",
       ].join("；"),
     );
   } catch (error) {

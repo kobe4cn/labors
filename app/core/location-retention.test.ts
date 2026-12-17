@@ -51,8 +51,16 @@ function job(n: number): NewJob {
 /**
  * 造一个带两组定位的 Assignment：默认按 acceptedAt 有无走到 accepted 或
  * evidenceSubmitted（status 可传 "disputed" 造 Dispute 结案后停在
- * disputed 的用例），两组定位各带一份。
+ * disputed 的用例），两组定位各带一份。withJobCoordinates 为真时 Job 在
+ * 发布时带取货/送达坐标（#1831：坐标只在发布时写入一次）。
  */
+const JOB_COORDINATES = {
+  addressLat: -36.8485,
+  addressLng: 174.7633,
+  dropoffLat: -36.8981,
+  dropoffLng: 174.9135,
+};
+
 async function assignmentWithLocations(
   repo: InMemoryRepository,
   n: number,
@@ -61,8 +69,11 @@ async function assignmentWithLocations(
   status: Assignment["status"] = acceptedAt === undefined
     ? "evidenceSubmitted"
     : "accepted",
+  withJobCoordinates = false,
 ): Promise<Assignment> {
-  const saved = await repo.saveJob(job(n));
+  const saved = await repo.saveJob(
+    withJobCoordinates ? { ...job(n), ...JOB_COORDINATES } : job(n),
+  );
   const claimed = await repo.claimJob(saved.id, `worker-${n}`, GRABBED_AT);
   if (claimed === undefined) {
     throw new Error("前置 claimJob 意外返回 undefined");
@@ -131,6 +142,66 @@ describe("purgeExpiredLocations", () => {
     expect(read?.status).toBe("accepted");
     expect(read?.beforePhotoRef).toBe("photo-before-1");
     expect(read?.evidence?.photoRefs).toEqual(["photo-1", "photo-2"]);
+  });
+
+  it("Acceptance 到期且 Job 带坐标：Job 坐标一并清掉，返回 Assignment 条数 + Job 条数（#1831）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(2);
+
+    const read = await repo.getAssignment(expired.id);
+    expect(read).not.toHaveProperty("checkInLocation");
+    expect(read?.evidence).not.toHaveProperty("location");
+    const job = await repo.getJob(expired.jobId);
+    if (job === undefined) {
+      throw new Error("前置：Job 要读得到");
+    }
+    for (const key of ["addressLat", "addressLng", "dropoffLat", "dropoffLng"] as const) {
+      expect(job).not.toHaveProperty(key);
+    }
+  });
+
+  it("差 1ms 满 90 天的不清（Job 带坐标时坐标也原样）", async () => {
+    const repo = new InMemoryRepository();
+    const almost = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS + 1),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(0);
+    expect(await repo.getAssignment(almost.id)).toEqual(almost);
+    expect(await repo.getJob(almost.jobId)).toMatchObject(JOB_COORDINATES);
+  });
+
+  it("已 Acceptance 且到期、Assignment 两组定位都没有、但 Job 有坐标：Job 坐标被清，返回 1（#1831）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: false, evidence: false },
+      "accepted",
+      true,
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(1);
+
+    const job = await repo.getJob(expired.jobId);
+    for (const key of ["addressLat", "addressLng", "dropoffLat", "dropoffLng"] as const) {
+      expect(job).not.toHaveProperty(key);
+    }
   });
 
   it("差 1ms 满 90 天的不清", async () => {
@@ -216,6 +287,28 @@ describe("purgeExpiredLocations", () => {
     expect(await repo.getAssignment(expired.id)).toEqual(afterFirst);
   });
 
+  it("Job 带坐标时重复执行返回 0（Assignment 定位与 Job 坐标都已清空）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(2);
+    const afterFirst = await repo.getAssignment(expired.id);
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(0);
+    expect(await repo.getAssignment(expired.id)).toEqual(afterFirst);
+    const job = await repo.getJob(expired.jobId);
+    for (const key of ["addressLat", "addressLng", "dropoffLat", "dropoffLng"] as const) {
+      expect(job).not.toHaveProperty(key);
+    }
+  });
+
   it("清空 Dispute 已结案满 90 天（无 acceptedAt、停在 disputed）的定位，返回清理条数", async () => {
     const repo = new InMemoryRepository();
     const disputes = new InMemoryDisputeStore();
@@ -265,6 +358,54 @@ describe("purgeExpiredLocations", () => {
 
     expect(await purgeExpiredLocations({ repo, disputes }, NOW)).toBe(0);
     expect(await repo.getAssignment(almost.id)).toEqual(almost);
+  });
+
+  it("Dispute 结案满 90 天且 Job 带坐标：Job 坐标一并清掉，返回 Assignment 条数 + Job 条数（#1831）", async () => {
+    const repo = new InMemoryRepository();
+    const disputes = new InMemoryDisputeStore();
+    const disputed = await assignmentWithLocations(
+      repo,
+      1,
+      undefined,
+      { checkIn: true, evidence: true },
+      "disputed",
+      true,
+    );
+    await disputes.create({
+      assignmentId: disputed.id,
+      jobId: disputed.jobId,
+      photoRefs: [],
+      resolvedAt: new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+    });
+
+    expect(await purgeExpiredLocations({ repo, disputes }, NOW)).toBe(2);
+
+    const job = await repo.getJob(disputed.jobId);
+    for (const key of ["addressLat", "addressLng", "dropoffLat", "dropoffLng"] as const) {
+      expect(job).not.toHaveProperty(key);
+    }
+  });
+
+  it("Dispute 结案差 1ms 满 90 天且 Job 带坐标：Job 坐标原样", async () => {
+    const repo = new InMemoryRepository();
+    const disputes = new InMemoryDisputeStore();
+    const almost = await assignmentWithLocations(
+      repo,
+      1,
+      undefined,
+      { checkIn: true, evidence: true },
+      "disputed",
+      true,
+    );
+    await disputes.create({
+      assignmentId: almost.id,
+      jobId: almost.jobId,
+      photoRefs: [],
+      resolvedAt: new Date(NOW.getTime() - LOCATION_RETENTION_MS + 1),
+    });
+
+    expect(await purgeExpiredLocations({ repo, disputes }, NOW)).toBe(0);
+    expect(await repo.getJob(almost.jobId)).toMatchObject(JOB_COORDINATES);
   });
 
   it("Dispute 未结案（无 resolvedAt）的不清", async () => {
@@ -392,9 +533,10 @@ describe("runLocationPurge", () => {
     );
 
     expect(count).toBe(1);
-    // 日志只有一行，且只含条数（#40 决定 3：地址和定位不进日志）
+    // 日志只有一行，且只含条数（#40 决定 3：地址和定位不进日志）。
+    // #1831 起不只说 Assignment：措辞写明两类一起清（比对完整文案）。
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain("1");
+    expect(lines[0]).toBe("已清空 1 条定位（Assignment 定位与 Job 坐标）");
     for (const secret of [
       "-36.8485",
       "174.7633",

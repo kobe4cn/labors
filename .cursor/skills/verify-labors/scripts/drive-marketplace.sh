@@ -14,8 +14,7 @@ printf '%s\n' "$code" | tee "$OUT/requester.status"
 
 "$REPO/node_modules/.bin/tsx" \
   "$REPO/.cursor/skills/verify-labors/scripts/drive-marketplace.ts" \
-  --out "$OUT/result.json" \
-  --photo-dir "$STATE/marketplace-photos"
+  --out "$OUT/result.json"
 
 job_id="$(node --input-type=module -e 'import { readFileSync } from "node:fs"; process.stdout.write(JSON.parse(readFileSync(process.argv[1], "utf8")).jobId);' "$OUT/result.json")"
 "$PG_BIN/psql" "$DATABASE_URL" -v ON_ERROR_STOP=1 -c \

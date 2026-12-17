@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { Pool } from "pg";
 
 import { serviceFeeFor } from "../../../../app/core/category";
@@ -10,17 +10,21 @@ import {
 import { createMarketplace } from "../../../../app/core/marketplace";
 import { withInstantPayment } from "../../../../app/core/fakes/instant-payment.ts";
 import { PostgresRepository } from "../../../../app/db/postgres-repository";
-import { DiskPhotoStore } from "../../../../app/photos/disk-photo-store";
+import {
+  createS3Client,
+  S3PhotoStore,
+} from "../../../../app/photos/s3-photo-store";
+import { startS3Stub } from "../../../../scripts/s3-stub";
 import { assertConnectedDatabase, assertVerifyDatabaseUrl } from "./guard.ts";
 
 const outPath = process.argv[process.argv.indexOf("--out") + 1];
-const photoDir = process.argv[process.argv.indexOf("--photo-dir") + 1];
-if (!outPath || outPath.startsWith("--") || !photoDir || photoDir.startsWith("--")) {
-  throw new Error("usage: drive-marketplace.ts --out result.json --photo-dir DIR");
+if (!outPath || outPath.startsWith("--")) {
+  throw new Error("usage: drive-marketplace.ts --out result.json");
 }
 
 const databaseUrl = assertVerifyDatabaseUrl(process.env.DATABASE_URL);
-mkdirSync(photoDir, { recursive: true });
+const stub = await startS3Stub();
+const client = createS3Client(stub);
 const pool = new Pool({ connectionString: databaseUrl });
 const repo = new PostgresRepository(pool);
 const payments = new FakePaymentGateway();
@@ -34,7 +38,7 @@ const marketplace = withInstantPayment(
     repo,
     payments,
     notifier,
-    photos: new DiskPhotoStore(photoDir),
+    photos: new S3PhotoStore({ client, bucket: stub.bucket }),
     sms: new FakeSmsSender(),
   }),
 );
@@ -182,5 +186,9 @@ try {
   writeFileSync(outPath, JSON.stringify(evidence, null, 2));
   process.stdout.write(`${JSON.stringify({ jobId: job.id, assignmentId: assignment.id })}\n`);
 } finally {
+  // The SDK keeps keep-alive sockets; destroy the client before closing the
+  // stub or the tsx process hangs (same order as drive-photo.ts).
+  await client.destroy();
+  await stub.close();
   await pool.end();
 }

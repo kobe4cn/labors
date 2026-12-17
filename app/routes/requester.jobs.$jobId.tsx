@@ -1720,7 +1720,8 @@ export default function RequesterJobDetailPage() {
       {/* 待批准的 Variation（#602）：追加金额、说明与批准要付的追加
           Service Fee 单独一行（ADR 0004 分列），批准 / 拒绝走 #601 的
           action。没有 Category 快照（fee 为 null）或网关不可用时批准
-          走不通（action 是 503 / Core 抛错），只渲染「拒绝」。 */}
+          走不通（action 是 503 / Core 抛错），只渲染「拒绝」；网关
+          不可用时按钮区上方另有一行说明（#1854）。 */}
       {/* 锚点加在包裹层（#1534 拆 2/9）：Card 不收 id，锚点优先级最高——
           点通知落在审批卡片上。 */}
       {variationActionable && variation !== null && (
@@ -1755,6 +1756,11 @@ export default function RequesterJobDetailPage() {
                 </div>
               )}
             </div>
+            {!paymentAvailable && (
+              <p className="mt-3 text-sm text-muted-foreground">
+                {t(lang, "requester.jobDetail.variation.approveUnavailable")}
+              </p>
+            )}
             <div className="mt-3 flex flex-wrap gap-3">
               {paymentAvailable && pendingVariationFeeCents !== null && (
                 <Form method="post">

@@ -274,6 +274,10 @@ export default {
     "Approved additional amount",
   "requester.jobDetail.variation.approve": "Approve",
   "requester.jobDetail.variation.reject": "Reject",
+  // 网关不支持追加扣款（paymentAvailable false）时待批准卡片的说明
+  //（#1854，方案 C）：不承诺上线时间，指去拒绝或走聊天。
+  "requester.jobDetail.variation.approveUnavailable":
+    "Approving additional payment online isn't available yet. You can reject it, or use Chat to talk it through with the worker.",
   "requester.jobDetail.variation.approvedSection":
     "Approved variations (charged separately, not included in the total above)",
   "requester.jobDetail.variation.rejected": "Rejected",
