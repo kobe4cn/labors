@@ -25,3 +25,17 @@ export function isPaymentReturn(searchParams: URLSearchParams): boolean {
 export function shouldKeepPolling(attempt: number): boolean {
   return attempt < PAYMENT_POLL_MAX_ATTEMPTS;
 }
+
+/**
+ * 详情页要不要显示「正在确认付款」（并隐藏 Pay now）（#1874）：loader
+ * 要求等待（awaitingPaymentConfirmation）且浏览器端已完成的取数次数还没
+ * 到上限。付款记录一直 pending 时 loader 每次重取都还下发 true，只看它
+ * 的话超时后提示永远不消失；计满 PAYMENT_POLL_MAX_ATTEMPTS 次就恢复现有
+ * 显示，Pay now 可以再点。
+ */
+export function isConfirmingPayment(
+  awaitingPaymentConfirmation: boolean,
+  attempts: number,
+): boolean {
+  return awaitingPaymentConfirmation && shouldKeepPolling(attempts);
+}

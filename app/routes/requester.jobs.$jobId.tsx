@@ -108,8 +108,11 @@ import {
   parsePrice,
   type PublishErrorCode,
 } from "../requester/publish-form";
-import { isPaymentReturn } from "../requester/payment-return";
-import { PaymentReturnPoller } from "../requester/payment-return-poller";
+import {
+  isConfirmingPayment,
+  isPaymentReturn,
+} from "../requester/payment-return";
+import { usePaymentReturnPolling } from "../requester/payment-return-poller";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { TranslatedText } from "../ui/translated-text";
 import { Alert } from "../ui/alert";
@@ -1382,6 +1385,17 @@ export default function RequesterJobDetailPage() {
     awaitingPaymentConfirmation,
     chatHref,
   } = useLoaderData<typeof loader>();
+  // 付款回跳的自动等待（#1874）：取数次数留在页面里，计满上限后
+  // isConfirmingPayment 变 false，提示换回 Pay now（loader 仍下发 true
+  // 也一样）。Organization 代看 canPay 为 false，loader 不会要求等待。
+  const paymentPollAttempts = usePaymentReturnPolling(
+    awaitingPaymentConfirmation,
+    jobId,
+  );
+  const confirmingPayment = isConfirmingPayment(
+    awaitingPaymentConfirmation,
+    paymentPollAttempts,
+  );
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
   const navigation = useNavigation();
@@ -1672,8 +1686,11 @@ export default function RequesterJobDetailPage() {
              只跟 loader 的 canPay 走、不看 status：Organization Member 代看
              的待付款单付款页是 404，不能显示。付款回跳的等待期间（#1874）
              不显示按钮——付款可能已在推进，再点会建新的 PaymentIntent；
-             换成「正在确认付款」提示，超时后恢复按钮。 */}
-          {canPay && awaitingPaymentConfirmation && (
+             换成「正在确认付款」提示。usePaymentReturnPolling 在浏览器端每
+             2 秒重取一次，计满 15 次（confirmingPayment 变 false）恢复按钮；
+             付款推进后 loader 重跑把 awaitingPaymentConfirmation 变 false，
+             提示消失、轮询停。 */}
+          {canPay && confirmingPayment && (
             <div className="mt-4">
               <Alert
                 tone="info"
@@ -1683,13 +1700,7 @@ export default function RequesterJobDetailPage() {
               </Alert>
             </div>
           )}
-          {/* 付款回跳的自动等待（#1874）：webhook 通常晚约 1 秒到，回跳进来
-             的页面还停在待付款。上面的提示显示期间，PaymentReturnPoller 在
-             浏览器端每 2 秒重取一次（定时器只能在浏览器端，Web 进程不许有
-             定时器），最多 15 次后停、恢复下面的 Pay now；付款推进后 loader
-             重跑把 awaitingPaymentConfirmation 变 false，提示消失、轮询停。 */}
-          {awaitingPaymentConfirmation && <PaymentReturnPoller />}
-          {canPay && !awaitingPaymentConfirmation && (
+          {canPay && !confirmingPayment && (
             <div className="mt-4">
               <Button as="link" to={`/requester/jobs/${jobId}/pay`}>
                 {t(lang, "requester.jobDetail.payNow")}

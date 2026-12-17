@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import { allMaliciousStrings } from "../test/malicious-inputs";
 import {
+  isConfirmingPayment,
   isPaymentReturn,
   PAYMENT_POLL_INTERVAL_MS,
   PAYMENT_POLL_MAX_ATTEMPTS,
@@ -67,5 +68,26 @@ describe("shouldKeepPolling", () => {
   it("常量锁定：2 秒一次、最多 15 次（约 30 秒）", () => {
     expect(PAYMENT_POLL_INTERVAL_MS).toBe(2000);
     expect(PAYMENT_POLL_MAX_ATTEMPTS).toBe(15);
+  });
+});
+
+// 超时后恢复现有显示（#1874 验收标准 1）：loader 的
+// awaitingPaymentConfirmation 在付款记录一直 pending 时每次重取都还是
+// true，「正在确认付款」提示和 Pay now 的显隐不能只看它，还要看浏览器端
+// 已经取了几次——计满上限就恢复 Pay now。
+describe("isConfirmingPayment", () => {
+  it("等待中、还没取满上限：显示确认提示（不显示 Pay now）", () => {
+    expect(isConfirmingPayment(true, 0)).toBe(true);
+    expect(isConfirmingPayment(true, PAYMENT_POLL_MAX_ATTEMPTS - 1)).toBe(true);
+  });
+
+  it("等待中、已经取满 15 次（loader 仍下发 true）：超时，恢复 Pay now", () => {
+    expect(isConfirmingPayment(true, PAYMENT_POLL_MAX_ATTEMPTS)).toBe(false);
+    expect(isConfirmingPayment(true, PAYMENT_POLL_MAX_ATTEMPTS + 1)).toBe(false);
+  });
+
+  it("loader 不要求等待（非回跳 / 付款已推进）：不显示确认提示", () => {
+    expect(isConfirmingPayment(false, 0)).toBe(false);
+    expect(isConfirmingPayment(false, 3)).toBe(false);
   });
 });
