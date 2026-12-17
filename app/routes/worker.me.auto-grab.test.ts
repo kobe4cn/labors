@@ -597,6 +597,25 @@ describe("/worker/me/auto-grab 启停开关与资格（#1908）", () => {
     expect(stored).toMatchObject({ workerId: "worker-1", minPriceCents: 1250 });
   });
 
+  it("没存过规则的 newcomer 直接 POST enabled=on：400 notEligible，库里仍没有规则（#1908 验收补）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = validForm();
+    fd.set("enabled", "on");
+
+    const result = (await action(
+      actionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors).toEqual({ enabled: "notEligible" });
+    expect(
+      await workerRouteState.repo!.getAutoGrabRule("worker-1"),
+    ).toBeUndefined();
+  });
+
   it("Reliability 不足直接 POST enabled=on：400 notEligible，库里 enabled 仍是 false（验收标准 1）", async () => {
     const { action, commitLogin } = await loadPage();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -1157,10 +1176,9 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     const toggle = enabledInputs(html);
     expect(toggle).toHaveLength(1);
     expect(toggle[0]).not.toContain('disabled=""');
-    // 旁边仍显示不可启用的原因（资格不足）。
-    expect(html).toContain(
-      "Your Reliability is below the platform threshold, so Auto-Grab cannot be enabled yet.",
-    );
+    // 开关开着时原因只在已暂停区域里说，开关旁不再写「暂时不能启用」
+    // （与勾选状态矛盾，#1908 验收）。
+    expect(html).not.toContain("so Auto-Grab cannot be enabled yet");
   });
 
   it("已暂停掉回 newcomer（开着 + Tier 回落）：已暂停区域显示 newcomer 原因（验收标准 2）", async () => {
@@ -1178,6 +1196,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     const toggle = enabledInputs(html);
     expect(toggle).toHaveLength(1);
     expect(toggle[0]).not.toContain('disabled=""');
+    expect(html).not.toContain("Newcomers cannot enable Auto-Grab yet");
   });
 
   it("有资格且已启用：先断言开关存在且唯一、可操作，再断言没有已暂停区域（验收标准 2）", async () => {

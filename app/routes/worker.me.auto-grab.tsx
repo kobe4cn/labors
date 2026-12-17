@@ -338,7 +338,9 @@ export default function WorkerAutoGrabPage() {
             />
             {t(lang, "worker.autoGrab.enabled")}
           </label>
-          {!eligibility.ok && (
+          {/* 不可启用的原因只在开关关着时显示；开着（已暂停）时原因
+              已在上方已暂停区域里，这里再说「暂时不能启用」与勾选矛盾。 */}
+          {!eligibility.ok && !enabled && (
             <p className="mt-1.5 text-[13px] text-muted-foreground">
               {eligibility.reason === "reliabilityLow"
                 ? t(lang, "worker.autoGrab.ineligible.reliabilityLow")
