@@ -3,15 +3,18 @@ import { defineConfig } from "vite";
 // 调度进程（#662，父票 #560）的独立打包配置：把 app/scheduler-cli.ts（常驻
 // 调度进程）、app/scheduler-health-cli.ts（健康检查命令，#790）、
 // app/operator-create-cli.ts（建 Operator 的一次性命令，#1710）、
-// app/restore-check-cli.ts（恢复后核对的一次性只读命令，#1803）和
+// app/restore-check-cli.ts（恢复后核对的一次性只读命令，#1803）、
 // app/db/reencrypt-bank-accounts-cli.ts（银行账号密钥轮换的一次性命令，
-// #1805）连同它们 import 的服务端代码打成 node 直接运行的 ESM 产物
+// #1805）和 app/db/migrate-cli.ts（数据库迁移的一次性命令，#1750）连同
+// 它们 import 的服务端代码打成 node 直接运行的 ESM 产物
 //（package.json "type": "module"），输出文件名即入口键名 [name].js：
 // build/scheduler/scheduler-cli.js（npm run scheduler）、
 // scheduler-health-cli.js（npm run scheduler:health）、
 // operator-create-cli.js（npm run operator:create）、
-// restore-check-cli.js（npm run db:restore-check）和
-// reencrypt-bank-accounts-cli.js（npm run db:reencrypt-bank-accounts）。
+// restore-check-cli.js（npm run db:restore-check）、
+// reencrypt-bank-accounts-cli.js（npm run db:reencrypt-bank-accounts）和
+// migrate-cli.js（没有 npm script：生产镜像里没有 drizzle-kit，oneoff
+// 任务直接 node build/scheduler/migrate-cli.js 迁移）。
 // 不挂 react-router / tailwind 插件——那是
 // Web 构建（react-router build）的事；`vite build -c` 只读本文件，不合并
 // vite.config.ts。pg、drizzle-orm、@aws-sdk/* 等依赖默认按 external 处理，
@@ -32,6 +35,7 @@ export default defineConfig({
         "operator-create-cli": "app/operator-create-cli.ts",
         "restore-check-cli": "app/restore-check-cli.ts",
         "reencrypt-bank-accounts-cli": "app/db/reencrypt-bank-accounts-cli.ts",
+        "migrate-cli": "app/db/migrate-cli.ts",
       },
     },
     outDir: "build/scheduler",

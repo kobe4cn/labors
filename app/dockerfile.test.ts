@@ -22,4 +22,8 @@ describe("Dockerfile 生产环境约定", () => {
   it("依赖安装与构建阶段不设 NODE_ENV，npm ci 不会跳过 devDependencies", () => {
     expect(earlierStages).not.toMatch(/^ENV NODE_ENV/m);
   });
+
+  it("运行阶段把 drizzle 目录复制到 /app/drizzle（迁移入口按相对路径读，#1750）", () => {
+    expect(runtimeStage).toMatch(/^COPY .*drizzle\s+\/app\/drizzle$/m);
+  });
 });
