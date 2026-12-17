@@ -146,6 +146,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 不显示坐标（ADR 0017）。译名同 requester.postJob.section.pickupAddress
   // 与 worker.assignment.dropoffAddress。
   "requester.jobDetail.pickupAddress": "取货地址",
+  // 非送货类的地址行标签（没有取货的概念）。
+  "requester.jobDetail.address": "地址",
   "requester.jobDetail.dropoffAddress": "送达地址",
   // 价格卡的合计行（#695 决定 Q1=A，同 en）：待付款、支付失败的单还没
   // 扣款，合计行写明；其余状态用 common.price.total。

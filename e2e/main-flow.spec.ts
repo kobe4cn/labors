@@ -14177,11 +14177,11 @@ test.describe.serial("主链路", () => {
   });
 
   // Requester 详情页的取货 / 送达地址（#1911，#1890 拆 1/2）：时间窗口卡
-  // 之后的地址卡，送货单两行（取货 + 送达），非送货单只有取货行；zh-CN
-  // 标签是「取货地址」「送达地址」。坐标是隐私数据（ADR 0017）：页面 HTML
+  // 之后的地址卡，送货单两行（取货 + 送达），非送货单只有「地址」一行；zh-CN
+  // 标签是「取货地址」「送达地址」「地址」。坐标是隐私数据（ADR 0017）：页面 HTML
   // 与 .data 里都没有坐标字段名，也没有该 Job 自己的坐标数值。放在最后：
   // 新发两张 requester-1 的单，不改坏前面按条数断言的列表用例。
-  test("Requester 详情页地址卡：送货单显示取货与送达地址，非送货单只有取货行，zh-CN 标签，页面与 .data 不含坐标（#1911）", async () => {
+  test("Requester 详情页地址卡：送货单显示取货与送达地址，非送货单只有「地址」一行，zh-CN 标签，页面与 .data 不含坐标（#1911）", async () => {
     const deliveryJob = await publishE2eJob(
       "requester-1",
       "E2E requester address delivery job",
@@ -14242,11 +14242,14 @@ test.describe.serial("主链路", () => {
 
     // 非送货单：取货行在，送达行没有（取货行已断言唯一再做否定断言）。
     const plainUrl = `/requester/jobs/${plainJob.id}`;
+    // 非送货类没有「取货」，标签是「Address」。
     await requester.goto(plainUrl);
-    await expect(pickupRow).toHaveCount(1);
-    await expect(pickupRow.locator("span")).toHaveText(
+    const plainRow = addressRow("Address");
+    await expect(plainRow).toHaveCount(1);
+    await expect(plainRow.locator("span")).toHaveText(
       "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
     );
+    await expect(pickupRow).toHaveCount(0);
     await expect(dropoffRow).toHaveCount(0);
 
     // zh-CN：标签换成「取货地址」「送达地址」；finally 切回 en。
@@ -14258,7 +14261,8 @@ test.describe.serial("主链路", () => {
         "128 Ponsonby Road, Ponsonby, Auckland, 1011",
       );
       await requester.goto(plainUrl);
-      await expect(addressRow("取货地址")).toHaveCount(1);
+      await expect(addressRow("地址")).toHaveCount(1);
+      await expect(addressRow("取货地址")).toHaveCount(0);
       await expect(addressRow("送达地址")).toHaveCount(0);
     } finally {
       await switchLang(requester, "en", plainUrl);

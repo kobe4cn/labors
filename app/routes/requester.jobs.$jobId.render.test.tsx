@@ -406,7 +406,7 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
     ]);
   });
 
-  it("非送货单只有取货地址一行，没有送达这一行", () => {
+  it("非送货单只有一行地址，标签是 Address 不是 Pick-up address，没有送达这一行", () => {
     const html = renderDetail({
       ...DETAIL,
       pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
@@ -414,12 +414,13 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
 
     // 先确认地址卡存在且唯一，再做否定断言（#1101）。
     const addressCards = cardContents(html).filter((card) =>
-      card.includes("Pick-up address"),
+      card.includes("12 Main Street, Parnell"),
     );
     expect(addressCards).toHaveLength(1);
     expect(addressRows(addressCards[0]!)).toEqual([
-      ["Pick-up address", "12 Main Street, Parnell, Auckland, 1010"],
+      ["Address", "12 Main Street, Parnell, Auckland, 1010"],
     ]);
+    expect(addressCards[0]).not.toContain("Pick-up address");
     expect(addressCards[0]).not.toContain("Drop-off address");
   });
 
@@ -544,7 +545,7 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
 
   // 地址卡（#1890 拆 1/2，同 en 的用例）：标签用 zh-CN 文案；地址值
   // 是数据不是文案，两种语言同形。
-  it("送货单显示取货地址与送达地址两行，非送货单只有取货一行", () => {
+  it("送货单显示取货地址与送达地址两行，非送货单只有「地址」一行", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -572,9 +573,13 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
       "zh-CN",
     );
     const nonDeliveryCards = cardContents(nonDelivery).filter((card) =>
-      card.includes("取货地址"),
+      card.includes("12 Main Street, Parnell"),
     );
     expect(nonDeliveryCards).toHaveLength(1);
+    expect(addressRows(nonDeliveryCards[0]!)).toEqual([
+      ["地址", "12 Main Street, Parnell, Auckland, 1010"],
+    ]);
+    expect(nonDeliveryCards[0]).not.toContain("取货地址");
     expect(nonDeliveryCards[0]).not.toContain("送达地址");
   });
 

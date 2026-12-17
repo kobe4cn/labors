@@ -548,6 +548,15 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
       dropoffLat: -36.851234,
       dropoffLng: 174.763321,
     });
+    // 否定断言的前提（#1101）：库里的单确实带着这四个坐标，fake 丢坐标时
+    // 下面的 JSON 断言不会静默空过。
+    const stored = await repo.getJob(delivery.id);
+    expect([
+      stored?.addressLat,
+      stored?.addressLng,
+      stored?.dropoffLat,
+      stored?.dropoffLng,
+    ]).toEqual([-36.912345, 174.678901, -36.851234, 174.763321]);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const data = await requesterJobDetail.loader(

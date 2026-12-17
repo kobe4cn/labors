@@ -169,6 +169,8 @@ export default {
   // 详情页的取货 / 送达地址行（#1890 拆 1/2）：只显示四字段地址，
   // 不显示坐标（ADR 0017）。译名同 worker.assignment.dropoffAddress。
   "requester.jobDetail.pickupAddress": "Pick-up address",
+  // 非送货类的地址行标签（没有取货的概念），译名同 worker.assignment.address。
+  "requester.jobDetail.address": "Address",
   "requester.jobDetail.dropoffAddress": "Drop-off address",
   // 价格卡的合计行（#695 决定 Q1=A）：待付款、支付失败的单还没记账，
   // 两行金额取付款记录，合计行写明还没扣款；其余状态用 common.price.total。

@@ -1833,11 +1833,19 @@ export default function RequesterJobDetailPage() {
         <Card>
           {pickupAddress !== null && (
             <p className="text-sm text-muted-foreground">
-              {t(lang, "requester.jobDetail.pickupAddress")}
+              {/* 非送货类没有「取货」，标签用「地址」（同发单页：只有
+                  送货类才给这四字段加「取货地址」小标题）。 */}
+              {t(
+                lang,
+                isDelivery
+                  ? "requester.jobDetail.pickupAddress"
+                  : "requester.jobDetail.address",
+              )}
               <span className="ml-2 text-foreground">{pickupAddress}</span>
             </p>
           )}
-          {dropoffAddress !== null && (
+          {/* 兜底：送达行只在送货类渲染，loader 写错也不会给非送货单多一行。 */}
+          {isDelivery && dropoffAddress !== null && (
             <p className="mt-1 text-sm text-muted-foreground">
               {t(lang, "requester.jobDetail.dropoffAddress")}
               <span className="ml-2 text-foreground">{dropoffAddress}</span>
