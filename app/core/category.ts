@@ -1,6 +1,7 @@
 import type { Cents } from "./money";
 import { assertCents } from "./money";
 import type { Category, CategorySnapshot, ServiceFeeRate } from "./ports";
+import { DEFAULT_MIN_PHOTOS } from "./photo-limits";
 
 /**
  * Category 预置与费率（#173）：15 个预置类目的参数占位（#8 的决定），
@@ -69,7 +70,7 @@ function preset(
     id,
     sortOrder,
     callOutFee: params.callOutFee,
-    minPhotos: 2,
+    minPhotos: DEFAULT_MIN_PHOTOS,
     warrantyDays: params.warrantyDays,
     serviceFeeRate: { ...DEFAULT_SERVICE_FEE_RATE },
     evidenceType: params.evidenceType,
