@@ -1250,6 +1250,39 @@ export const openPhaseConfig = pgTable(
 );
 
 /**
+ * 自动抢单的平台参数（#1894，ADR 0014）：单行表（id 固定 1，写法同
+ * open_phase_config），默认值由迁移写入（drizzle/0071），不进
+ * truncateAll。范围由命令层校验（#1896），这里只兜底非负；Reliability
+ * 门槛是 0–100 的分数。
+ */
+export const autoGrabConfig = pgTable(
+  "auto_grab_config",
+  {
+    id: integer("id").primaryKey(),
+    manualGrabMinutes: integer("manual_grab_minutes").notNull(),
+    dailyCap: integer("daily_cap").notNull(),
+    minIntervalMinutes: integer("min_interval_minutes").notNull(),
+    minReliability: integer("min_reliability").notNull(),
+  },
+  (table) => [
+    check("auto_grab_config_singleton", sql`${table.id} = 1`),
+    check(
+      "auto_grab_config_manual_grab_minutes_check",
+      sql`${table.manualGrabMinutes} >= 0`,
+    ),
+    check("auto_grab_config_daily_cap_check", sql`${table.dailyCap} >= 0`),
+    check(
+      "auto_grab_config_min_interval_minutes_check",
+      sql`${table.minIntervalMinutes} >= 0`,
+    ),
+    check(
+      "auto_grab_config_min_reliability_check",
+      sql`${table.minReliability} >= 0 AND ${table.minReliability} <= 100`,
+    ),
+  ],
+);
+
+/**
  * Job 的开放阶段截止时间（#735）：发布时按配置算出、随发布写库，每张
  * Job 至多一条（job_id 主键）。放独立表而不是 jobs 加列——后续票只在
  * 发布路径读写，不带动 ports/job.ts、JOB_FIELD_ACCESS、jobFromRow 等

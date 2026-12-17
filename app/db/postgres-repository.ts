@@ -76,9 +76,13 @@ import {
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
 } from "../core/ports";
-import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
+import {
+  DEFAULT_AUTO_GRAB_CONFIG,
+  DEFAULT_OPEN_PHASE_CONFIG,
+} from "../core/ports/open-phase";
 import type { SavedPaymentMethod } from "../core/ports/payments";
 import type {
+  AutoGrabConfig,
   JobOpenPhase,
   OpenPhaseConfig,
   RequesterMark,
@@ -144,6 +148,7 @@ type WorkerCredentialRow = typeof schema.workerCredentials.$inferSelect;
 type RatingRow = typeof schema.ratings.$inferSelect;
 type TierRuleRow = typeof schema.tierRules.$inferSelect;
 type OpenPhaseConfigRow = typeof schema.openPhaseConfig.$inferSelect;
+type AutoGrabConfigRow = typeof schema.autoGrabConfig.$inferSelect;
 type JobOpenPhaseRow = typeof schema.jobOpenPhases.$inferSelect;
 type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
 type AdditionalBonusRow = typeof schema.additionalBonuses.$inferSelect;
@@ -830,6 +835,16 @@ function openPhaseConfigFromRow(row: OpenPhaseConfigRow): OpenPhaseConfig {
   return {
     favoriteMinutes: row.favoriteMinutes,
     priorityMinutes: row.priorityMinutes,
+  };
+}
+
+/** auto_grab_config 行到 AutoGrabConfig 的映射（#1894）。 */
+function autoGrabConfigFromRow(row: AutoGrabConfigRow): AutoGrabConfig {
+  return {
+    manualGrabMinutes: row.manualGrabMinutes,
+    dailyCap: row.dailyCap,
+    minIntervalMinutes: row.minIntervalMinutes,
+    minReliability: row.minReliability,
   };
 }
 
@@ -3101,6 +3116,37 @@ export class PostgresRepository implements Repository {
         set: {
           favoriteMinutes: config.favoriteMinutes,
           priorityMinutes: config.priorityMinutes,
+        },
+      });
+  }
+
+  async getAutoGrabConfig(): Promise<AutoGrabConfig> {
+    // 每次读库（多实例约束：不在进程里缓存配置）。
+    const rows = await this.db.select().from(schema.autoGrabConfig);
+    // 单行表由迁移写入默认值且不进 truncateAll；行缺失时回落代码常量，
+    // 不让读取方拿不到配置。空表说明预置行丢了（迁移没跑或被人删），
+    // 每次读到都告警（不加「只打一次」标志：多实例不留跨请求状态）。
+    if (rows.length === 0) {
+      console.error(
+        "[db] auto_grab_config 缺少预置行，正在用代码默认值（DEFAULT_AUTO_GRAB_CONFIG）",
+      );
+      return { ...DEFAULT_AUTO_GRAB_CONFIG };
+    }
+    return autoGrabConfigFromRow(rows[0]);
+  }
+
+  async saveAutoGrabConfig(config: AutoGrabConfig): Promise<void> {
+    // 单行表（id=1，CHECK 约束）：upsert 覆盖四项参数（写法同 saveOpenPhaseConfig）。
+    await this.db
+      .insert(schema.autoGrabConfig)
+      .values({ id: 1, ...config })
+      .onConflictDoUpdate({
+        target: schema.autoGrabConfig.id,
+        set: {
+          manualGrabMinutes: config.manualGrabMinutes,
+          dailyCap: config.dailyCap,
+          minIntervalMinutes: config.minIntervalMinutes,
+          minReliability: config.minReliability,
         },
       });
   }
