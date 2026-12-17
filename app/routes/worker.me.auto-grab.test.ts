@@ -249,10 +249,18 @@ describe("/worker/me/auto-grab：权限门禁", () => {
       );
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     }
-    // 都被挡下：worker-1 没存过规则，库里仍是 undefined。
-    expect(
-      await workerRouteState.repo!.getAutoGrabRule("worker-1"),
-    ).toBeUndefined();
+    // 都被挡下：谁的规则都没写进去（requireRole 失效时会写成发请求者
+    // 自己的规则，逐个查）。
+    for (const userId of [
+      "worker-1",
+      "requester-1",
+      "operator-1",
+      "operator-general",
+    ]) {
+      expect(
+        await workerRouteState.repo!.getAutoGrabRule(userId),
+      ).toBeUndefined();
+    }
   });
 
   it("跨站 POST（外站 Origin）：抛出 403，不写库（#226）", async () => {
@@ -472,13 +480,19 @@ describe("/worker/me/auto-grab action：合法保存", () => {
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    await catchThrown(() =>
-      action(actionArgs(validForm(), { Cookie: cookie })),
-    );
+    // 表单里塞别人的 workerId 与 enabled：服务端只认会话里的 user.id，
+    // enabled 保留库里原值（没存过为 false）。
+    const fd = validForm();
+    fd.set("workerId", "worker-2");
+    fd.set("enabled", "true");
+    await catchThrown(() => action(actionArgs(fd, { Cookie: cookie })));
 
     expect(
       await workerRouteState.repo!.getAutoGrabRule("worker-2"),
     ).toMatchObject({ workerId: "worker-2", minPriceCents: 5000, dailyCap: 1 });
+    expect(
+      (await workerRouteState.repo!.getAutoGrabRule("worker-1"))?.enabled,
+    ).toBe(false);
     expect(
       await workerRouteState.repo!.getAutoGrabRule("worker-1"),
     ).toMatchObject({ workerId: "worker-1", minPriceCents: 1250 });
