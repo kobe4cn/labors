@@ -78,6 +78,21 @@ export const DELIVERY_FIELDS = [
 export type DeliveryField = (typeof DELIVERY_FIELDS)[number];
 
 /**
+ * AddressFinder 候选 id（#1833）：选中联想候选时随表单提交，发布时服务端
+ * 按 id 回查地址详情、一致才存坐标（ADR 0017），本身不落库、只在确认步骤
+ * 原样带回。不并进 PUBLISH_FIELDS / DELIVERY_FIELDS：不参与校验、没有错误
+ * 位；addressLookupId 每个 Category 都读，dropoffLookupId 只在 delivery 类
+ * 读（与送货字段同一口径：别的 Category 的请求体即使带上也不读、不回填）。
+ * 格式校验在调用方用 parseLookupId（app/address/lookup-id.ts）做。
+ */
+export const LOOKUP_ID_FIELDS = [
+  "addressLookupId",
+  "dropoffLookupId",
+] as const;
+
+export type LookupIdField = (typeof LOOKUP_ID_FIELDS)[number];
+
+/**
  * 能报错的全部字段键（#383）：requiredEquipment 是多选、不进 PUBLISH_FIELDS
  * （values 是单值 Record），错误键单独并入这一份；#597 加送货 7 字段
  * （DeliveryField）。requiredCredentials 同样是多选、单独并入（#499：
@@ -184,9 +199,10 @@ export type PublishFormResult =
       /**
        * 用户原样输入，失败时回填表单（非字符串值记成空串）。送货字段
        * （#597）平铺进同一份 values（不另开 delivery 值通道），只有
-       * categoryId 是 delivery 时才带上。
+       * categoryId 是 delivery 时才带上；地址候选 id（#1833）同一份
+       * values，原样带回。
        */
-      values: Record<PublishField, string> & Partial<Record<DeliveryField, string>>;
+      values: PublishFormValues;
       /** 勾选的 Equipment 原值（#383）：只含字符串条目，未知值与勾选状态回填用。 */
       requiredEquipment: string[];
       /** 勾选的 Credential 原值（#500）：只含字符串条目，与上面同一条回填通道。 */
@@ -243,13 +259,16 @@ const ADDRESS_TEXT_PARTS = [
 /**
  * 取全部字段的回填值：字符串原样返回，File / null 记成空串（统一按
  * required 处理）。parsePublishForm 与路由的 Core 拒绝回填共用这一份
- * 取值逻辑（PR #262 评审后续项），不要再各抄一套。
+ * 取值逻辑（PR #262 评审后续项），不要再各抄一套。地址候选 id（#1833）
+ * 原样带回（addressLookupId 每个 Category 都带，dropoffLookupId 只在
+ * delivery 类带），格式校验由调用方 parseLookupId 做。
  */
-export function readPublishFormValues(
-  form: FormData,
-): Record<PublishField, string> & Partial<Record<DeliveryField, string>> {
-  const values: Record<PublishField, string> &
-    Partial<Record<DeliveryField, string>> = {
+export type PublishFormValues = Record<PublishField, string> &
+  Partial<Record<DeliveryField, string>> &
+  Partial<Record<LookupIdField, string>>;
+
+export function readPublishFormValues(form: FormData): PublishFormValues {
+  const values: PublishFormValues = {
     title: "",
     description: "",
     price: "",
@@ -264,6 +283,18 @@ export function readPublishFormValues(
     submissionToken: "",
   };
   for (const name of PUBLISH_FIELDS) {
+    const raw = form.get(name);
+    values[name] = typeof raw === "string" ? raw : "";
+  }
+  // 地址候选 id（#1833）：原样带回确认步骤。addressLookupId 对应取货
+  // 地址，每个 Category 都读；dropoffLookupId 只在 delivery 类读（File /
+  // 缺失记成空串，照上面同一份写法）——其他 Category 的请求体即使带上
+  // 也不读、不回填（#12 的决定 7）。判断用未 trim 的 categoryId，与
+  // parsePublishForm / Core 的判断同一口径。
+  for (const name of LOOKUP_ID_FIELDS) {
+    if (name === "dropoffLookupId" && values.categoryId !== "delivery") {
+      continue;
+    }
     const raw = form.get(name);
     values[name] = typeof raw === "string" ? raw : "";
   }
