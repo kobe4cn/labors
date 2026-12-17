@@ -3973,7 +3973,8 @@ export function readmeSectionViolations(readme: string): string[] {
 
 // 首次部署的关键步骤必须在 README 里写出来：S3 原生锁、ACM 两步 apply、
 // 提交版本锁、两个服务各一次强制重新部署、DATABASE_URL 的 TLS 现状
-//（接法等 #1716）。
+//（接法等 #1716）、手工补跑迁移的 run-task 完整命令（#1863），以及
+// 「写 secret」先于「触发部署工作流」的顺序。
 export function readmeContentViolations(readme: string): string[] {
   const violations: string[] = [];
   const requiredStrings = [
@@ -3983,12 +3984,28 @@ export function readmeContentViolations(readme: string): string[] {
     "--service <web_service_name>",
     "--service <scheduler_service_name>",
     "--force-new-deployment",
+    "--launch-type FARGATE",
+    "assignPublicIp=DISABLED",
+    "migrate-cli.js",
+    "private_subnet_ids",
+    "ecs_security_group_id",
     "#1716",
   ];
   for (const needle of requiredStrings) {
     if (!readme.includes(needle)) {
       violations.push(`README 缺少关键内容「${needle}」`);
     }
+  }
+  // 先写 secret 再触发部署工作流：secret 没写好就触发，那次运行必然在
+  // 迁移步骤失败（#1858 验收发现）。
+  const secretStepAt = readme.indexOf("**写 secret**");
+  const deployWorkflowStepAt = readme.indexOf("**触发部署工作流");
+  if (secretStepAt === -1 || deployWorkflowStepAt === -1) {
+    violations.push("README 缺少「写 secret」或「触发部署工作流」步骤");
+  } else if (secretStepAt > deployWorkflowStepAt) {
+    violations.push(
+      "README 的「写 secret」步骤要排在「触发部署工作流」之前：先有 secret 再触发部署",
+    );
   }
   return violations;
 }
@@ -4383,7 +4400,7 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
   });
 
   it("README 缺节或缺关键步骤要变红", () => {
-    const full = [
+    const head = [
       "前言",
       "## 需要人准备",
       "## 远端 state 初始化",
@@ -4393,9 +4410,16 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
       "## 区域",
       "## 本地检查（不需要 AWS 凭证）",
       "use_lockfile=true 与 -target=aws_acm_certificate.app、提交 .terraform.lock.hcl",
-      "--service <web_service_name> --force-new-deployment",
+    ];
+    const steps = [
+      "3. **全量 apply**：记下 ecr_repository_url、private_subnet_ids、ecs_security_group_id 输出。",
+      "5. **写 secret**：写进 app_secret_arn 指向的 secret。",
+      "6. **触发部署工作流（推镜像、迁移、滚动更新）**：手动触发。",
+      "7. **强制重新部署两个服务**：--service <web_service_name> --force-new-deployment",
       "--service <scheduler_service_name> --force-new-deployment",
-    ].join("\n");
+      "8. **手工补跑迁移**：aws ecs run-task --launch-type FARGATE，网络配置 assignPublicIp=DISABLED，command 跑 node build/scheduler/migrate-cli.js。",
+    ];
+    const full = [...head, ...steps].join("\n");
     expect(readmeSectionViolations(full)).toEqual([]);
     expect(readmeContentViolations(full)).toEqual([]);
     expect(readmeSectionViolations(full.replace("## 区域", "## 保留区域"))).not.toEqual([]);
@@ -4406,6 +4430,21 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
           .replace("scheduler_service_name> --force-new-deployment", "scheduler_service_name> 重新部署"),
       ),
     ).not.toEqual([]);
+    // 手工补跑迁移命令的每个关键片段删掉都要变红。
+    for (const needle of [
+      "--launch-type FARGATE",
+      "assignPublicIp=DISABLED",
+      "migrate-cli.js",
+      "private_subnet_ids",
+      "ecs_security_group_id",
+    ]) {
+      expect(readmeContentViolations(full.replace(needle, "已删")).join("；")).toContain(
+        needle,
+      );
+    }
+    // 把触发部署工作流挪回写 secret 之前要变红。
+    const swapped = [...head, steps[0], steps[2], steps[1], ...steps.slice(3)].join("\n");
+    expect(readmeContentViolations(swapped).join("；")).toContain("写 secret");
   });
 
   it("干净文本不误报：完整的 3c 资源与注释里提到的资源名", () => {
