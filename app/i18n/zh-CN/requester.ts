@@ -32,6 +32,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.section.content": "工单内容",
   "requester.postJob.section.schedule": "时间与地点",
   "requester.postJob.section.price": "价格",
+  // 发布名义（#1434）：发布页的「以谁的名义发布」下拉与确认步骤回显。
+  // t 不支持插值，review 的 {name} 由调用方 .replace 拼名称。
+  "requester.postJob.publishAs.label": "发布名义",
+  "requester.postJob.publishAs.personal": "以个人名义",
+  "requester.postJob.publishAs.review": "以 {name} 名义发布",
   // 送货字段（#598）：Category 选 delivery（送货 / 取货）时出现；取货
   // 地址是现有地址四字段（#12 的决定 2），送达地址另起一组。
   "requester.postJob.section.pickupAddress": "取货地址",
@@ -111,6 +116,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
   // 文案只为 errorText 的取值兜底；不回显用户输入。
   "requester.postJob.error.invalidSubmissionToken":
+    "这张工单暂时无法提交，请刷新页面后重试。",
+  // 发布名义非法（#1434）：正常下拉只会提交空串或列表里的 id，非法值
+  // 只来自直接 POST 篡改；不回显用户输入。可读的 403/400/409 提示由
+  // #1435 补，这条只为 errorText 的取值兜底。
+  "requester.postJob.error.invalidOnBehalfOf":
     "这张工单暂时无法提交，请刷新页面后重试。",
   // 送货字段的两个错误码（#474/#597）；提货单号与送达地址是隐私数据，
   // 文案不回显输入值。

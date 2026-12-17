@@ -193,6 +193,14 @@ export async function loader({ request }: Route.LoaderArgs) {
     submissionToken: crypto.randomUUID(),
     categories,
     credentialTypes,
+    // 发布名义选择器（#1128 验收 1，#1434）：本人有权以其名义发布的
+    // Organization（管理员、已授权的 Member），只带 id 和 name——付款
+    // 方式、额度等不出门面（#1431）。列表为空时组件整块不渲染（不属于
+    // 任何可发布 Organization 的用户看不到这个选择）。实时查库
+    //（ADR 0007），不缓存。
+    organizations: await getServerOrganizations().listPublishableOrganizations(
+      user.id,
+    ),
   };
 }
 
@@ -265,9 +273,11 @@ export async function action({ request }: Route.ActionArgs) {
       "../core/marketplace/open-phase-candidates"
     );
     // 表单只有 categoryId（还没有 CategorySnapshot 快照）与地址四字段，
-    // 拼候选判定实际用到的子集（CandidateJob）。owner 是 user.id
-    // （ADR 0007，本路由不传 onBehalfOf）；候选判断用 action 时刻，预计
-    // 公开时间仍用 loader 下发的 now——这是估计值，两者不必对齐。
+    // 拼候选判定实际用到的子集（CandidateJob）。owner 用会话本人 user.id
+    // （ADR 0007）：这一步还没校验成员关系，按提交的 onBehalfOf 算会探到
+    // 别的 Organization 的候选数据；发布时的名义由命令层查库把关后再定。
+    // 候选判断用 action 时刻，预计公开时间仍用 loader 下发的 now——这是
+    // 估计值，两者不必对齐。
     const candidateJob = {
       requesterId: user.id,
       category: { categoryId: parsed.input.categoryId },
@@ -329,9 +339,6 @@ export async function action({ request }: Route.ActionArgs) {
             parseLookupId(form.get("dropoffLookupId")),
             parsed.input.delivery.dropoff,
           );
-    // 本路由目前不传 onBehalfOf（下面的 publishJob 入参没有它，#1125 只
-    // 接线）：第三个参数接上 Organizations，发布页「以 Organization 名义
-    // 发布」的选择器在 #1128。
     const job = await commandsFor(
       user,
       getServerMarketplace(),
@@ -372,11 +379,18 @@ export async function action({ request }: Route.ActionArgs) {
       ...(parsed.input.submissionToken === undefined
         ? {}
         : { submissionToken: parsed.input.submissionToken }),
+      // 发布名义（#1434）：表单层已过形状校验（小写 UUID）且带了合法
+      // 提交令牌；空串 / 缺失时没有这个键 = 个人发布。成员关系与授权
+      // （管理员 / 已授权的 Member）由命令层查库把关：不是成员或未授权
+      // 403、Organization 没绑付款方式 409（#1435 补页面提示）。
+      ...(parsed.input.onBehalfOf === undefined
+        ? {}
+        : { onBehalfOf: parsed.input.onBehalfOf }),
     });
     // 个人发布（publishedBy 为空）停在了 pendingPayment（生产配齐 Stripe
     // 密钥、等 webhook 确认）：直接进付款页（#1012）。dev 下 instant 付款
-    // 已经是 open、Organization 名义的单（本路由不传 onBehalfOf，实际走
-    // 不到）都仍回详情页。
+    // 已经是 open；Organization 名义的单（#1434 起发布页能选，publishedBy
+    // 是发布者本人）也回详情页——离线扣款等 webhook 推进，没有付款页。
     if (job.status === "pendingPayment" && job.publishedBy === undefined) {
       return redirect(`/requester/jobs/${job.id}/pay`);
     }
@@ -465,6 +479,7 @@ export default function RequesterNewJobPage() {
     submissionToken,
     categories,
     credentialTypes,
+    organizations,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
@@ -573,6 +588,10 @@ export default function RequesterNewJobPage() {
   // 价格框是否失焦过（初值 / 400 回填都算未失焦，中间态不闪错）。
   const [priceTouched, setPriceTouched] = useState(false);
   const [categoryId, setCategoryId] = useState(fieldValue("categoryId"));
+  // 发布名义（#1434）：同 Category 一样存 state，400 回填后保持用户选的
+  // 那项；初值走 fieldValue（edit 返回修改带回原选择）。loader 每次进页
+  // 都下发完整列表，不记上次的选择（#1128 的代拍板）。
+  const [publishAs, setPublishAs] = useState(fieldValue("onBehalfOf"));
   // Time Window 的 date / start（#736）：受控才能让右栏的预计公开时间随
   // 输入实时变（非受控读不到当前值）；初值仍走 fieldValue，400 回填与
   // edit 返回修改的回填不变。
@@ -678,6 +697,7 @@ export default function RequesterNewJobPage() {
           requiredCredentials={checkedCredentials}
           outOfArea={outOfArea}
           categories={categories}
+          organizations={organizations}
           submitting={submitting}
           priceLabels={priceLabels}
         />
@@ -1162,6 +1182,34 @@ export default function RequesterNewJobPage() {
               )}
             </fieldset>
           </Card>
+          {/* 发布名义（#1128 验收 1，#1434）：默认「以个人名义」（空值），
+              后面列 loader 下发的、本人有权以其名义发布的 Organization；
+              不属于任何可发布的 Organization 时（列表为空）整块不渲染。
+              选项只是回显：成员关系与授权在发布时由命令层再查库把关。
+              单字段区块：Field 的 label 就是标题，不另配 CardTitle。 */}
+          {organizations.length > 0 && (
+            <Card>
+              <Field label={t(lang, "requester.postJob.publishAs.label")}>
+                {(control) => (
+                  <Select
+                    {...control}
+                    name="onBehalfOf"
+                    value={publishAs}
+                    onChange={(event) => setPublishAs(event.target.value)}
+                  >
+                    <option value="">
+                      {t(lang, "requester.postJob.publishAs.personal")}
+                    </option>
+                    {organizations.map((organization) => (
+                      <option key={organization.id} value={organization.id}>
+                        {organization.name}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
+            </Card>
+          )}
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.price")}</CardTitle>
             <div className="mt-4">
@@ -1331,6 +1379,7 @@ function ReviewStep({
   requiredCredentials,
   outOfArea,
   categories,
+  organizations,
   submitting,
   priceLabels,
 }: {
@@ -1360,6 +1409,8 @@ function ReviewStep({
     serviceFeeRate: ServiceFeeRate;
     priceGuide?: PriceGuideRange;
   }[];
+  /** 发布名义回显用（#1434）：与 loader 下发的同一份（只含 id 和 name）。 */
+  organizations: { id: string; name: string }[];
   submitting: boolean;
   priceLabels: { jobPrice: string; serviceFee: string; total: string };
 }) {
@@ -1383,6 +1434,14 @@ function ReviewStep({
     guideHint !== undefined && "belowByPercent" in guideHint
       ? guideHint
       : undefined;
+  // 发布名义回显（#1434）：选了 Organization 时按 id 从 loader 下发的
+  // 列表找名称；找不到（提交后列表已变，如被移出）不显示这一行——发布
+  // 时命令层仍会查库把关，这里只是确认步骤的回显。t 不支持插值，用
+  // .replace 拼 {name}，React 文本节点自动转义（#1128 的局部取舍）。
+  const publishAsOrg =
+    review.onBehalfOf === ""
+      ? undefined
+      : organizations.find((organization) => organization.id === review.onBehalfOf);
 
   return (
     // 与表单左栏同宽（640px）的单列：汇总卡 → 偏低警告 → 付款区 → 按钮。
@@ -1392,7 +1451,12 @@ function ReviewStep({
           hidden 字段没有错误位、页面没有任何提示；不带则按「缺失 = 不
           去重」照常发布（#1433 验收补充）。 */}
       {PUBLISH_FIELDS.filter(
-        (field) => field !== "submissionToken" || review[field] !== "",
+        (field) =>
+          // 提交令牌（#1433）与发布名义（#1434）空串时不输出：带空串去
+          // publish 会被表单层按非法 / 个人名义处理——令牌空串 400 且
+          // hidden 字段没有错误位，名义空串本来就该按个人发布（不带键）。
+          (field !== "submissionToken" && field !== "onBehalfOf") ||
+          review[field] !== "",
       ).map((field) => (
         <input
           key={field}
@@ -1448,6 +1512,18 @@ function ReviewStep({
             labels={priceLabels}
             lang={lang}
           />
+          {/* 发布名义（#1434）：以 Organization 名义发布时核对名义。 */}
+          {publishAsOrg !== undefined && (
+            <div className="mt-4 flex flex-col gap-2">
+              <ReviewRow
+                label={t(lang, "requester.postJob.publishAs.label")}
+                value={t(lang, "requester.postJob.publishAs.review").replace(
+                  "{name}",
+                  publishAsOrg.name,
+                )}
+              />
+            </div>
+          )}
           {/* 送货信息（#598）：确认付款前核对 Pickup reference、送达地址、
               尺寸与重量（Pickup Reference 和送达地址是隐私数据，只回显
               在 Requester 自己的确认步骤，不写日志）。 */}
