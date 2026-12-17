@@ -1178,11 +1178,15 @@ npm run db:reencrypt-bank-accounts
   `oneoff/oneoff/<任务 id>` 流）与任务起不来时看 `stoppedReason`，照
   「连接」一节的「看结果」与排查办法。
 
-  执行**必须**带 `NODE_ENV=production`，并把生产的
-  `BANK_ACCOUNT_ENCRYPTION_KEYS` 放进环境变量：不是生产模式时，密钥没配
-  会静默退回仓库里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，
-  生产 Web 之后读这些行会整批解密失败、卡住打款。一次性任务里这三项已由
-  任务定义和 secret 固定；开发库先 `npm run build`（或只
+  打包产物恒按生产模式校验密钥（`vite build` 把 `isProduction()` 静态替换
+  成 `true`，不看 `NODE_ENV`）：`BANK_ACCOUNT_ENCRYPTION_KEYS` 没配、或者
+  列表里任何位置带着仓库公开的开发回退密钥，都在连库前报错、退出码 1，
+  不会静默退回开发回退密钥。一次性任务里 `NODE_ENV`、`DATABASE_URL`、
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 已由任务定义和 secret 固定。只有用 tsx
+  跑源码（开发库从回退密钥迁移，见「开发库注意」；或旧检出里的回填）时
+  才看 `NODE_ENV`：生产库用 tsx 跑**必须**带 `NODE_ENV=production`，否则
+  密钥没配会静默退回开发回退密钥，脚本照样「轮换成功」、退出码 0，生产
+  Web 之后读这些行会整批解密失败、卡住打款。开发库先 `npm run build`（或只
   `npx vite build -c vite.scheduler.config.ts`）再跑
   `npm run db:reencrypt-bank-accounts`——跑的是打包产物
   `build/scheduler/reencrypt-bank-accounts-cli.js`，`DATABASE_URL` 指向
@@ -1662,10 +1666,12 @@ WHERE account_number_masked !~ '^[0-9]{2}-•{4}-•{5}[0-9]{2}-[0-9]{2}$';
 密钥（版本 1）。在 `.env` 里换成自己的密钥后，之前用回退密钥加密过的行
 解不开，`listWorkerBankAccountsForPayout` 会**整批**抛
 「银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker」。处理
-办法和轮换一样：把回退密钥留在密钥列表后面，再跑一次
-`npm run db:reencrypt-bank-accounts`（跑的是打包产物，先 `npm run build`
-或 `npx vite build -c vite.scheduler.config.ts`，见「Worker 银行账号
-加密」的「在哪个环境、怎么执行」），跑完确认旧版本行数为 0 后删掉它。
+办法和轮换一样：把回退密钥留在密钥列表后面，再用 tsx 跑一次源码
+`npx tsx app/db/reencrypt-bank-accounts-cli.ts`（不带 `NODE_ENV=production`），
+跑完确认旧版本行数为 0 后删掉它。这里**不能**用
+`npm run db:reencrypt-bank-accounts`：它跑打包产物，产物恒按生产模式校验，
+列表里带开发回退密钥会直接报错退出（见「Worker 银行账号加密」的「在哪个
+环境、怎么执行」）。
 
 回退密钥占用版本 1，同一个版本号在列表里只能出现一次（重复会报「版本 1
 重复」），所以自己的密钥要用版本 2 或更大。回退密钥那一项可以这样打印出来
