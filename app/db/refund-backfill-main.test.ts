@@ -6,7 +6,18 @@
 // COMMIT，否则 ROLLBACK（两表行数不变）。
 import { describe, expect, it } from "vitest";
 
-import { allMaliciousStrings, nonStrings } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+  invisibleAndBidi,
+  invisibleFormatting,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
+import type { MaliciousCase } from "../test/malicious-inputs";
 import {
   REFUND_BACKFILL_REJECTION_MESSAGES,
 } from "./refund-backfill";
@@ -225,19 +236,28 @@ describe("mainRefundBackfill：参数校验（先校验后副作用，坏参数�
     await expectUsage(argv);
   });
 
-  it.each(allMaliciousStrings)(
-    "--ledger-entry 恶意输入（$label）：只打用法文案，不建池",
-    async ({ value }) => {
-      await expectUsage(argvWith("--ledger-entry", value));
-    },
-  );
-
-  it.each(allMaliciousStrings)(
-    "--refund 恶意输入（$label）：只打用法文案，不建池",
-    async ({ value }) => {
-      await expectUsage(argvWith("--refund", value));
-    },
-  );
+  // 恶意输入按 malicious-inputs.ts 的类别逐个 it.each（票里的要求）：
+  // 某个类别被漏掉或改名时，这里的报告能直接看出是哪一类。
+  const maliciousCategories: readonly (readonly [string, readonly MaliciousCase<string>[]])[] = [
+    ["controlChars", controlChars],
+    ["slashBackslash", slashBackslash],
+    ["protocolAndAt", protocolAndAt],
+    ["nonAsciiLookalikes", nonAsciiLookalikes],
+    ["fullWidthDigits", fullWidthDigits],
+    ["invisibleAndBidi", invisibleAndBidi],
+    ["invisibleFormatting", invisibleFormatting],
+    ["emptyAndLong", emptyAndLong],
+  ];
+  for (const flag of ["--ledger-entry", "--refund"] as const) {
+    for (const [category, cases] of maliciousCategories) {
+      it.each(cases)(
+        `${flag} 恶意输入 ${category}（$label）：只打用法文案，不建池`,
+        async ({ value }) => {
+          await expectUsage(argvWith(flag, value));
+        },
+      );
+    }
+  }
 
   it.each(nonStrings)(
     "--ledger-entry 与 --refund 非字符串（$label）：只打用法文案",
