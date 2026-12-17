@@ -197,9 +197,10 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    的做法一致）。手工迁移成功后服务仍停在原来的任务定义上，首次部署时
    还要重新触发第 6 步的工作流让服务换上新镜像（镜像已存在会跳过构建，
    迁移重跑一次无害）。
-   建第一个运营账号也用这个任务定义手动跑：`--overrides` 的 `command`
+   建第一个运营账号也用 oneoff 任务定义手动跑（用当前线上部署那次工作流
+   注册的版本，不是某次失败部署的旧 ARN）：`--overrides` 的 `command`
    换成建运营账号命令，见 runbook「创建第一个运营账号（#1710）」。
-   同一个任务定义也用来跑恢复后的只读核对：`command` 换成
+   oneoff 任务定义也用来跑恢复后的只读核对：`command` 换成
    `db:restore-check`，run-task 示例与结果查看见 runbook
    「数据库备份与恢复（#1426）」的「连接」一节；也用来跑银行账号密钥轮换
    `db:reencrypt-bank-accounts`，见 runbook「Worker 银行账号加密」。
