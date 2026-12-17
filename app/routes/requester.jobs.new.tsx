@@ -35,6 +35,9 @@ import type { Route } from "./+types/requester.jobs.new";
 // 客户端 bundle）。
 import type { action as lookupAction } from "./requester.address-lookup";
 
+import { parseLookupId } from "../address/lookup-id";
+import { getServerAddressLookup } from "../address/address-lookup.server";
+import { verifiedCoordinates } from "../address/verified-coordinates.server";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
@@ -86,6 +89,7 @@ import {
 } from "../requester/republish-from";
 import {
   DELIVERY_FIELDS,
+  LOOKUP_ID_FIELDS,
   PUBLISH_FIELDS,
   parsePrice,
   parsePublishForm,
@@ -94,9 +98,11 @@ import {
   readRequiredEquipment,
   visiblePriceError,
   type DeliveryField,
+  type LookupIdField,
   type PublishErrorCode,
   type PublishErrorField,
   type PublishField,
+  type PublishFormValues,
 } from "../requester/publish-form";
 import { rejectCrossSitePost } from "../http.server";
 import { Alert } from "../ui/alert";
@@ -324,6 +330,25 @@ export async function action({ request }: Route.ActionArgs) {
   }
   const lang = await getLang(request);
   try {
+    // 坐标回查（#1833，ADR 0017）：只信服务端按候选 id 回查、与提交地址
+    // 一致的坐标；浏览器提交的 addressLat 一类字段从来不读。手改 / 手输
+    // （没有 id）、id 形状不对、回查失败都不存坐标、不挡发布（ADR 0011）。
+    // 取货、送达两个地址各自判断；verifiedCoordinates 不抛错，没有 id 时
+    // 不会去组装 AddressLookup（缺凭据时它会抛错）。每次发布最多两次
+    // details。
+    const addressCoordinates = await verifiedCoordinates(
+      getServerAddressLookup,
+      parseLookupId(form.get("addressLookupId")),
+      parsed.input.address,
+    );
+    const dropoffCoordinates =
+      parsed.input.delivery === undefined
+        ? undefined
+        : await verifiedCoordinates(
+            getServerAddressLookup,
+            parseLookupId(form.get("dropoffLookupId")),
+            parsed.input.delivery.dropoff,
+          );
     // 本路由目前不传 onBehalfOf（下面的 publishJob 入参没有它，#1125 只
     // 接线）：第三个参数接上 Organizations，发布页「以 Organization 名义
     // 发布」的选择器在 #1128。
@@ -340,6 +365,19 @@ export async function action({ request }: Route.ActionArgs) {
       // 地址（#382）：表单层已校验过（core 会拒绝的全部先挡下，watch-out），
       // core 在扣款前用 normalizeJobAddress 再 normalize 一遍。
       address: parsed.input.address,
+      // 坐标（#1833，ADR 0017）：只来自服务端回查，两项都有才写。
+      ...(addressCoordinates === undefined
+        ? {}
+        : {
+            addressLat: addressCoordinates.lat,
+            addressLng: addressCoordinates.lng,
+          }),
+      ...(dropoffCoordinates === undefined
+        ? {}
+        : {
+            dropoffLat: dropoffCoordinates.lat,
+            dropoffLng: dropoffCoordinates.lng,
+          }),
       // 所需 Equipment（#383）：表单层已过白名单与判重；空数组时 Core
       // 会在 Job 上省略这个键。
       requiredEquipment: parsed.input.requiredEquipment,
@@ -459,12 +497,10 @@ export default function RequesterNewJobPage() {
   // 页面变成 500（#226）。
   const formResult = formResultOf(actionData);
   // 400 的 values 与 edit 步骤的 edit 都回填表单（同一形状，两个入口）。
-  // 送货字段（#598）是 Partial：readPublishFormValues 只在 delivery 类
-  // 读取，别的 Category 回填里没有这组键。
-  let values:
-    | (Record<PublishField, string> &
-        Partial<Record<DeliveryField, string>>)
-    | undefined;
+  // 送货字段（#598）与 dropoffLookupId（#1833）是 Partial：
+  // readPublishFormValues 只在 delivery 类读取，别的 Category 回填里没有
+  // 这组键。
+  let values: PublishFormValues | undefined;
   if (formResult !== undefined && "values" in formResult) {
     values = formResult.values;
   } else if (formResult !== undefined && "edit" in formResult) {
@@ -574,6 +610,14 @@ export default function RequesterNewJobPage() {
   const [addressCity, setAddressCity] = useState(fieldValue("addressCity"));
   const [addressPostcode, setAddressPostcode] = useState(
     fieldValue("addressPostcode"),
+  );
+  // 选中的候选 id（#1833）：selectSuggestion 记下，随 hidden 字段提交，
+  // 发布时服务端按它回查详情、一致才存坐标。手改街道 / suburb / postcode
+  // 任一项就在 onChange 里清空（服务端回查还有比对兜底）；400 回填与
+  // edit 返回修改的 values 带回原 id——地址没变就照常回查。prefill
+  // （重新发布）不带回 id：旧 Job 不存候选 id，回查不到就不存坐标。
+  const [addressLookupId, setAddressLookupId] = useState(
+    values?.addressLookupId ?? "",
   );
   // 候选地址下拉（#830，ADR 0011）：suggest / resolve 各用一个 fetcher，
   // POST 到 /requester/address-lookup（#441 人的决定：地址不进 URL）。
@@ -711,9 +755,11 @@ export default function RequesterNewJobPage() {
     lastSuggestQueryRef.current = undefined;
   };
   // 选中候选（点击或 Enter）：关闭下拉（含 query 失效），同时存四个字段
-  // 的快照供 resolve 返回时比对（#1071 部分 2）。
+  // 的快照供 resolve 返回时比对（#1071 部分 2），并记下候选 id（#1833）
+  // 供发布时服务端回查。
   const selectSuggestion = (suggestion: AddressSuggestion) => {
     closeSuggestions();
+    setAddressLookupId(suggestion.id);
     resolveSnapshotRef.current = {
       addressStreet,
       addressSuburb,
@@ -845,6 +891,9 @@ export default function RequesterNewJobPage() {
             fieldValue（那是用户提交的不可信原值，回填后会一直 400）；
             400 与 edit 都没落库，换新令牌没有代价。 */}
         <input type="hidden" name="submissionToken" value={submissionToken} />
+        {/* 选中的候选 id（#1833）：只给服务端回查坐标用，不是用户数据。
+            手改地址时 onChange 已清空；服务端回查比对不一致也不存坐标。 */}
+        <input type="hidden" name="addressLookupId" value={addressLookupId} />
         <div className="flex flex-col gap-6">
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.content")}</CardTitle>
@@ -974,6 +1023,9 @@ export default function RequesterNewJobPage() {
                     value={addressStreet}
                     onChange={(event) => {
                       setAddressStreet(event.target.value);
+                      // 手改街道就不再算选中的那个候选（#1833）：候选 id
+                      // 一并清空，发布时服务端回查不到一致地址就不存坐标。
+                      setAddressLookupId("");
                       // 用户重新输入后旧的补全提示（unmatched / 缺字段）
                       // 不再挂着，高亮也作废（候选列表马上会被新的查询
                       // 替换）。
@@ -1031,7 +1083,11 @@ export default function RequesterNewJobPage() {
                       name="addressSuburb"
                       maxLength={MAX_ADDRESS_FIELD_LENGTH}
                       value={addressSuburb}
-                      onChange={(event) => setAddressSuburb(event.target.value)}
+                      onChange={(event) => {
+                        setAddressSuburb(event.target.value);
+                        // 手改 suburb 不再算选中的候选（#1833），候选 id 清空。
+                        setAddressLookupId("");
+                      }}
                     />
                   )}
                 </Field>
@@ -1059,9 +1115,11 @@ export default function RequesterNewJobPage() {
                       name="addressPostcode"
                       maxLength={4}
                       value={addressPostcode}
-                      onChange={(event) =>
-                        setAddressPostcode(event.target.value)
-                      }
+                      onChange={(event) => {
+                        setAddressPostcode(event.target.value);
+                        // 手改 postcode 不再算选中的候选（#1833），候选 id 清空。
+                        setAddressLookupId("");
+                      }}
                     />
                   )}
                 </Field>
@@ -1445,9 +1503,9 @@ function ReviewStep({
    * actionData）时 undefined，按两段都有候选算上限（表单右栏同款）。
    */
   candidates?: PublicPhaseCandidates;
-  /** review 的值来自 readPublishFormValues：送货字段（#598）只在 delivery 类时有。 */
-  review: Record<PublishField, string> &
-    Partial<Record<DeliveryField, string>>;
+  /** review 的值来自 readPublishFormValues：送货字段（#598）与
+   * dropoffLookupId（#1833）只在 delivery 类时有。 */
+  review: PublishFormValues;
   /** 勾选的 Equipment（#383）：渲染成 hidden 字段随「仍按此价发布」提交。 */
   requiredEquipment: string[];
   /** 勾选的 Credential（#500）：与 requiredEquipment 同一条 hidden 通道。 */
@@ -1512,6 +1570,21 @@ function ReviewStep({
             value={review[field] ?? ""}
           />
         ))}
+      {/* 地址候选 id（#1833）：原样带回 publish，服务端按它回查坐标。
+          addressLookupId 每个 Category 都带；dropoffLookupId 只在 delivery
+          类输出（与送货字段同一口径，非送货类的请求体不带这组字段）。
+          静态渲染的旧 actionData 缺键时按空串提交，parseLookupId 按
+          「没选中」处理。 */}
+      {LOOKUP_ID_FIELDS.filter(
+        (field) => field !== "dropoffLookupId" || review.categoryId === "delivery",
+      ).map((field) => (
+        <input
+          key={field}
+          type="hidden"
+          name={field}
+          value={review[field] ?? ""}
+        />
+      ))}
       {/* 勾选的 Equipment（#383）多值同名 hidden：漏了这里，确认发布时
           勾选会丢（review 的 values 通道装的是单值字段）。 */}
       {requiredEquipment.map((id) => (

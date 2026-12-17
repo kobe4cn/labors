@@ -3973,7 +3973,8 @@ export function readmeSectionViolations(readme: string): string[] {
 
 // 首次部署的关键步骤必须在 README 里写出来：S3 原生锁、ACM 两步 apply、
 // 提交版本锁、两个服务各一次强制重新部署、DATABASE_URL 的 TLS 现状
-//（接法等 #1716）。
+//（接法等 #1716）、手工补跑迁移的 run-task 完整命令（#1863），以及
+// 「写 secret」先于「触发部署工作流」的顺序。
 export function readmeContentViolations(readme: string): string[] {
   const violations: string[] = [];
   const requiredStrings = [
@@ -3990,7 +3991,69 @@ export function readmeContentViolations(readme: string): string[] {
       violations.push(`README 缺少关键内容「${needle}」`);
     }
   }
+  // 先写 secret 再触发部署工作流：secret 没写好就触发，那次运行必然在
+  // 迁移步骤失败（#1858 验收发现）。
+  const secretStepAt = readme.indexOf("**写 secret**");
+  const deployWorkflowStepAt = readme.indexOf("**触发部署工作流");
+  if (secretStepAt === -1 || deployWorkflowStepAt === -1) {
+    violations.push("README 缺少「写 secret」或「触发部署工作流」步骤");
+  } else if (secretStepAt > deployWorkflowStepAt) {
+    violations.push(
+      "README 的「写 secret」步骤要排在「触发部署工作流」之前：先有 secret 再触发部署",
+    );
+  }
+  // 第 7 步强制重新部署用的是服务当前指向的任务定义；两个服务对
+  // task_definition 设了 ignore_changes，工作流没更新过服务时它还停在
+  // Terraform 首次建的版本上，必须写明这一点（#1863）。README 别处
+  // （DATABASE_URL 一节）也有 --force-new-deployment，所以只看第 7 步到
+  // 第 8 步之间的文本。
+  const forceStep = readmeStepText(
+    readme,
+    "**强制重新部署两个服务**",
+    "**手工补跑迁移**",
+  );
+  if (
+    !forceStep.includes("ignore_changes") ||
+    !forceStep.includes("--force-new-deployment")
+  ) {
+    violations.push(
+      "README 第 7 步强制重新部署要写明服务对 task_definition 的 ignore_changes 与适用条件",
+    );
+  }
+  // 第 8 步手工补跑迁移：完整 run-task 命令的关键片段要写在第 8 步里（第 3
+  // 步的输出清单也有子网、安全组的名字，所以不能全文搜），任务定义要用工作
+  // 流日志里的完整 ARN，不能只写 family 名（terraform apply 会注册更新版本）。
+  const migrateStep = readmeStepText(
+    readme,
+    "**手工补跑迁移**",
+    "**域名指向**",
+  );
+  for (const needle of [
+    "--launch-type FARGATE",
+    "assignPublicIp=DISABLED",
+    "migrate-cli.js",
+    "private_subnet_ids",
+    "ecs_security_group_id",
+    "oneoff 新版本",
+  ]) {
+    if (!migrateStep.includes(needle)) {
+      violations.push(`README 第 8 步手工补跑迁移缺少「${needle}」`);
+    }
+  }
   return violations;
+}
+
+// 取 README 里从 startMarker 到 endMarker 之间的文本；找不到起点返回空串，
+// 找不到终点取到文末。
+function readmeStepText(
+  readme: string,
+  startMarker: string,
+  endMarker: string,
+): string {
+  const start = readme.indexOf(startMarker);
+  if (start === -1) return "";
+  const end = readme.indexOf(endMarker, start);
+  return readme.slice(start, end === -1 ? undefined : end);
 }
 
 function readInfraReadme(): string {
@@ -4383,7 +4446,7 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
   });
 
   it("README 缺节或缺关键步骤要变红", () => {
-    const full = [
+    const head = [
       "前言",
       "## 需要人准备",
       "## 远端 state 初始化",
@@ -4393,9 +4456,17 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
       "## 区域",
       "## 本地检查（不需要 AWS 凭证）",
       "use_lockfile=true 与 -target=aws_acm_certificate.app、提交 .terraform.lock.hcl",
-      "--service <web_service_name> --force-new-deployment",
+    ];
+    const steps = [
+      "3. **全量 apply**：记下 ecr_repository_url、private_subnet_ids、ecs_security_group_id 输出。",
+      "5. **写 secret**：写进 app_secret_arn 指向的 secret。",
+      "6. **触发部署工作流（推镜像、迁移、滚动更新）**：手动触发。",
+      "7. **强制重新部署两个服务**：两个服务对 task_definition 设了 ignore_changes。--service <web_service_name> --force-new-deployment",
       "--service <scheduler_service_name> --force-new-deployment",
-    ].join("\n");
+      "8. **手工补跑迁移**：任务定义用工作流日志里 oneoff 新版本的 ARN，aws ecs run-task --launch-type FARGATE，subnets=[<private_subnet_ids>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED，command 跑 node build/scheduler/migrate-cli.js。",
+      "9. **域名指向**：CNAME 到 alb_dns_name。",
+    ];
+    const full = [...head, ...steps].join("\n");
     expect(readmeSectionViolations(full)).toEqual([]);
     expect(readmeContentViolations(full)).toEqual([]);
     expect(readmeSectionViolations(full.replace("## 区域", "## 保留区域"))).not.toEqual([]);
@@ -4406,6 +4477,37 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
           .replace("scheduler_service_name> --force-new-deployment", "scheduler_service_name> 重新部署"),
       ),
     ).not.toEqual([]);
+    // 手工补跑迁移命令的每个关键片段从第 8 步删掉都要变红（第 3 步还留着
+    // 子网、安全组的名字，也要变红）。
+    const migrateLine = steps[5];
+    for (const needle of [
+      "--launch-type FARGATE",
+      "assignPublicIp=DISABLED",
+      "migrate-cli.js",
+      "private_subnet_ids",
+      "ecs_security_group_id",
+      "oneoff 新版本",
+    ]) {
+      const broken = full.replace(
+        migrateLine,
+        migrateLine.replace(needle, "已删"),
+      );
+      expect(broken).toContain(steps[0]);
+      expect(readmeContentViolations(broken).join("；")).toContain(
+        `第 8 步手工补跑迁移缺少「${needle}」`,
+      );
+    }
+    // 第 7 步删掉 ignore_changes 说明、恢复成无条件强制重新部署要变红。
+    expect(
+      readmeContentViolations(
+        full.replace("两个服务对 task_definition 设了 ignore_changes。", ""),
+      ).join("；"),
+    ).toContain(
+      "README 第 7 步强制重新部署要写明服务对 task_definition 的 ignore_changes",
+    );
+    // 把触发部署工作流挪回写 secret 之前要变红。
+    const swapped = [...head, steps[0], steps[2], steps[1], ...steps.slice(3)].join("\n");
+    expect(readmeContentViolations(swapped).join("；")).toContain("写 secret");
   });
 
   it("干净文本不误报：完整的 3c 资源与注释里提到的资源名", () => {

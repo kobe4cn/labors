@@ -12,7 +12,8 @@ import WorkerLayout from "./worker";
 import WorkerJobsPage from "./worker.jobs";
 import type { RoundedDistanceKm } from "../core/distance-rounding";
 import type { Lang } from "../i18n";
-import { linkHrefsByName } from "../test/markup";
+import { linkHrefsByName, linkTagsByName } from "../test/markup";
+import type { JobSort } from "../worker/open-job-sort";
 
 // 与 worker.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
 // 第一行有评分、第二行无评分（#490 的两种展示都覆盖）；两行都是个人
@@ -75,6 +76,8 @@ function renderJobs(
   lang: Lang = "en",
   /** 资料未填全（#1535）：loader 下发的 profileIncomplete，默认填全。 */
   profileIncomplete = false,
+  /** 排序（#1829）：loader 下发的当前选中项，与 URL 参数一致。 */
+  sort: JobSort = "start",
 ): string {
   const Stub = createRoutesStub([
     {
@@ -92,11 +95,13 @@ function renderJobs(
   ]);
   return renderToStaticMarkup(
     <Stub
-      initialEntries={["/worker/jobs"]}
+      initialEntries={[
+        sort === "distance" ? "/worker/jobs?sort=distance" : "/worker/jobs",
+      ]}
       hydrationData={{
         loaderData: {
           "routes/worker": { lang },
-          "routes/worker.jobs": { lang, rows, profileIncomplete },
+          "routes/worker.jobs": { lang, rows, profileIncomplete, sort },
         },
       }}
     />,
@@ -271,6 +276,63 @@ describe("/worker/jobs 渲染：大约距离（#1828）", () => {
     expect(html.match(/约 3 km 到取货点/g)).toHaveLength(1);
     expect(html.match(/取货到送达约 11 km/g)).toHaveLength(1);
     expect(html).not.toContain("to pickup");
+  });
+});
+
+// #1829：列表上方的排序切换（纯 GET 导航，写法同 operator.jobs 的筛选
+// 条）：默认项「Start time」不带 ?sort=start（避免两个等价 URL），当前
+// 项带 aria-current="page"、另一项没有；空列表不渲染切换条。
+describe("/worker/jobs 渲染：排序切换（#1829）", () => {
+  it("默认（按开始时间）：两项 href 正确，Start time 带 aria-current，Distance 没有", () => {
+    const html = renderJobs(ROWS);
+
+    // 先断言两项都在、地址正确（linkHrefsByName 恰好一个）。
+    expect(linkHrefsByName(html, "Start time")).toEqual(["/worker/jobs"]);
+    expect(linkHrefsByName(html, "Distance")).toEqual([
+      "/worker/jobs?sort=distance",
+    ]);
+    // 当前项高亮（aria-current），另一项没有这个属性。
+    expect(linkTagsByName(html, "Start time")).toHaveLength(1);
+    expect(linkTagsByName(html, "Start time")[0]).toContain(
+      'aria-current="page"',
+    );
+    expect(linkTagsByName(html, "Distance")).toHaveLength(1);
+    expect(linkTagsByName(html, "Distance")[0]).not.toContain("aria-current");
+  });
+
+  it("?sort=distance：Distance 带 aria-current，Start time 没有", () => {
+    const html = renderJobs(ROWS, "en", false, "distance");
+
+    expect(linkTagsByName(html, "Distance")).toHaveLength(1);
+    expect(linkTagsByName(html, "Distance")[0]).toContain(
+      'aria-current="page"',
+    );
+    expect(linkTagsByName(html, "Start time")).toHaveLength(1);
+    expect(linkTagsByName(html, "Start time")[0]).not.toContain(
+      "aria-current",
+    );
+    // 卡片照常渲染（排序只影响顺序）。
+    expect(html).toContain("Garden tidy-up");
+  });
+
+  it("zh-CN：切换项文案是「按开始时间」「按距离」，label 是「排序」", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    expect(linkHrefsByName(html, "按开始时间")).toEqual(["/worker/jobs"]);
+    expect(linkHrefsByName(html, "按距离")).toEqual([
+      "/worker/jobs?sort=distance",
+    ]);
+    expect(html).toContain('aria-label="排序"');
+  });
+
+  it("空列表：不渲染排序切换条", () => {
+    const html = renderJobs([], "en");
+
+    // 先断言空状态渲染了（否定断言不空过，#1101）。
+    expect(html).toContain("No open jobs right now");
+    expect(linkHrefsByName(html, "Start time")).toEqual([]);
+    expect(linkHrefsByName(html, "Distance")).toEqual([]);
+    expect(html).not.toContain('aria-label="Sort"');
   });
 });
 

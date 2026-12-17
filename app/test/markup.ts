@@ -17,6 +17,20 @@ export function linkHrefsByName(html: string, name: string): string[] {
   return hrefs;
 }
 
+/** 同 linkHrefsByName，但返回文字等于 name 的 <a> 整段标记（开标签到
+ *  </a>），调用方再从开标签里断言 aria-current、class 等属性。可访问名
+ *  的算法与限制同 linkHrefsByName。 */
+export function linkTagsByName(html: string, name: string): string[] {
+  const tags: string[] = [];
+  for (const match of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)) {
+    const text = match[2].replace(/<[^>]+>/g, "").trim();
+    if (text === name) {
+      tags.push(match[0]);
+    }
+  }
+  return tags;
+}
+
 /** 同上，代替 Playwright 的 getByRole("button", { name })：返回文字等于 name 的
  *  <button> 整段标记（开标签到 </button>），调用方再从开标签里断言 type、class。
  *  可访问名的算法与限制同 linkHrefsByName。 */
