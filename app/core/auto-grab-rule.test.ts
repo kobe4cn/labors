@@ -531,6 +531,30 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     expect(autoNotifier.items).toEqual([]);
   });
 
+  it("Job 的 Requester 本人不分配（即使他也启用了规则）；换另一位候选成交", async () => {
+    const { clock, repo, marketplace, autoNotifier } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    // self 是启用规则的 senior，Job 的 requesterId 改成他：不排除
+    // Requester 本人时他按 Tier 排在 skilled 的 other 前面、必然成交。
+    const self = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, self.id, requester.id, 50, 5);
+    await repo.saveAutoGrabRule(ruleFor(self.id));
+    const other = await workerWithProfile(repo, "+64210000003");
+    await giveCompletedJobs(repo, other.id, requester.id, 10, 4);
+    await repo.saveAutoGrabRule(ruleFor(other.id));
+    // 发布后把 requesterId 改成 self（只改归属，其余字段与阶段记录照旧），
+    // 不必让 Worker 走发布流程。
+    const published = await marketplace.publishJob(publishInput(requester.id));
+    const job = await repo.updateJob({ ...published, requesterId: self.id });
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    const assignments = await assignmentsFor(repo, job.id);
+    expect(assignments.map((a) => a.workerId)).toEqual([other.id]);
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([other.id]);
+  });
+
   it("候选按顺序依次尝试：Favorite 优先成交；Favorite 被拒（时间窗重叠）换下一位", async () => {
     const { clock, repo, marketplace, autoNotifier } = await setup();
     const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
