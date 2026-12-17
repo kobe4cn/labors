@@ -45,8 +45,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   listOrganizationJobs: "#1478",
   // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
-  // 隐藏支付失败的单：详情页的「隐藏」按钮由 #1414 接上。
-  hideJob: "#1414",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:

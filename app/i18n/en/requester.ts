@@ -287,6 +287,14 @@ export default {
   "requester.jobDetail.republish.hint":
     "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
+  // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
+  // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
+  "requester.jobDetail.paymentFailed.hint":
+    "Payment failed. This job is read-only — publish a new job to continue.",
+  "requester.jobDetail.paymentFailed.hide": "Hide from my jobs",
+  "requester.jobDetail.paymentFailed.newJob": "Publish a new job",
+  "requester.jobDetail.paymentFailed.hideConflict":
+    "This job can no longer be hidden. Refresh the page.",
   // 本人待付款的单回付款页的按钮（#1482）：在价格卡三行金额之下，不写
   // 金额（价格与 Service Fee 由上面的三行分开列，ADR 0004）。
   "requester.jobDetail.payNow": "Pay now",
