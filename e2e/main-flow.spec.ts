@@ -42,6 +42,7 @@ import {
   moveJobStartToSoon,
   pool,
   repo,
+  setJobCoords,
   warrantyClaims,
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
@@ -14761,6 +14762,16 @@ test.describe.serial("主链路", () => {
       "E2E requester address delivery job",
       "delivery",
     );
+    // publishE2eJob 不带坐标（jobs 表四个坐标列可空，#1912）：先给这张单
+    // 补上四个坐标，下面的数值断言才不是空数组空过。只补这张单，不动
+    // 共用发布夹具——带坐标的 Job 被签到时定位核对（ADR 0017）拿坐标当
+    // 目标，别的主链路用例会跟着变。
+    await setJobCoords(deliveryJob.id, {
+      addressLat: -36.912345,
+      addressLng: 174.678901,
+      dropoffLat: -36.851234,
+      dropoffLng: 174.763321,
+    });
     const plainJob = await publishE2eJob(
       "requester-1",
       "E2E requester address plain job",
@@ -14796,12 +14807,19 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(2);
 
     // 坐标不下发：HTML 与 .data 都没有坐标字段名，也没有该 Job 的坐标值。
+    // 先从库读回确认补的四个坐标都写进去了（#1912）：这是否定断言的
+    // 前提，坐标不足四个时下面的数值断言会静默空过。
+    const storedDeliveryJob = await repo.getJob(deliveryJob.id);
+    if (storedDeliveryJob === undefined) {
+      throw new Error("deliveryJob 没了");
+    }
     const coords = [
-      deliveryJob.addressLat,
-      deliveryJob.addressLng,
-      deliveryJob.dropoffLat,
-      deliveryJob.dropoffLng,
+      storedDeliveryJob.addressLat,
+      storedDeliveryJob.addressLng,
+      storedDeliveryJob.dropoffLat,
+      storedDeliveryJob.dropoffLng,
     ].filter((v): v is number => typeof v === "number");
+    expect(coords).toHaveLength(4);
     const html = await requester.content();
     const dataText = await (
       await requester.request.get(`${deliveryUrl}.data`)
@@ -14841,5 +14859,50 @@ test.describe.serial("主链路", () => {
     } finally {
       await switchLang(requester, "en", plainUrl);
     }
+  });
+
+  // 场景（#1890 的 ## Scenario，#1912）：Requester 从 My jobs 列表点进
+  // 自己的送货单详情页，看到取货与送达地址。serial describe 放最后，
+  // 新发一张单不影响前面按条数断言的列表用例；地址行定位写法同上面的
+  // #1911 用例。标题与 #1911 用例不同名（列表定位按标题，要全局唯一）。
+  test("Requester 从 My jobs 列表点进送货单详情页：看到取货与送达地址（#1912）", async () => {
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E requester address list click job",
+      "delivery",
+    );
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+    // 同一标题有表格链接和 md:hidden 卡片链接两个，getByRole 只命中可见
+    // 的那个（桌面视口是表格链接）；走列表入口点进，不手输详情 URL。
+    await requester
+      .getByRole("link", {
+        name: "E2E requester address list click job",
+        exact: true,
+      })
+      .click();
+    await expect(requester).toHaveURL(
+      new RegExp(`/requester/jobs/${job.id}$`),
+    );
+
+    // 地址行：<p>标签<span>地址</span></p>，同一张卡里。
+    const addressRow = (label: string) =>
+      requester.locator("p").filter({
+        has: requester.locator("span"),
+        hasText: new RegExp(`^${label}`),
+      });
+    const pickupRow = addressRow("Pick-up address");
+    const dropoffRow = addressRow("Drop-off address");
+    await expect(pickupRow).toHaveCount(1);
+    await expect(pickupRow.locator("span")).toHaveText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    await expect(dropoffRow).toHaveCount(1);
+    await expect(dropoffRow.locator("span")).toHaveText(
+      "128 Ponsonby Road, Ponsonby, Auckland, 1011",
+    );
   });
 });
