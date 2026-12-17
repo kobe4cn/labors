@@ -20,6 +20,16 @@ export default {
   "operator.disputeEvidence.location.completion": "Completion",
   "operator.disputeEvidence.location.openInMaps": "Open in Maps",
   "operator.disputeEvidence.location.none": "Location not provided",
+  // Location check (#1902): distance to the comparison point (Job address;
+  // a delivery job's completion compares the dropoff) and the mismatch
+  // badge. Wording matches the Requester acceptance rows (#1901): the row
+  // never names the comparison point. {m} / {km} are filled by code with
+  // split/join — t() has no interpolation.
+  "operator.disputeEvidence.location.exactMeters": "{m} m away",
+  "operator.disputeEvidence.location.exactKm": "{km} km away",
+  "operator.disputeEvidence.location.estimate":
+    "about {km} km (estimated by suburb)",
+  "operator.disputeEvidence.location.mismatch": "Location Mismatch",
   "operator.disputeEvidence.section.ruling": "Ruling status",
   "operator.disputeEvidence.section.rework": "Rework",
   "operator.disputeEvidence.section.variations": "Variations",
