@@ -58,6 +58,9 @@ const DETAIL_BASE = {
   // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
   // false），按钮在价格卡里。
   canPay: false,
+  // #1874 loader 新增：付款回跳（URL 带 ?paid=1）且付款记录仍是 pending
+  // 时 true——轮询等 webhook 期间隐藏按钮、显示「正在确认付款」提示。
+  awaitingPaymentConfirmation: false,
   // #1529 loader 新增：页头「聊天」链接的地址（有未放弃的 Assignment
   // 才有值；没有、或只有已放弃的 Assignment 是 null，不渲染链接）。
   chatHref: null as string | null,
@@ -636,6 +639,48 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     expect(links[0]).toMatch(/^<a\b[^>]*>去付款<\/a>$/);
     // 英文文案不出现（字典按语言取，不串）。
     expect(textsOf(html, "a")).not.toContain("Pay now");
+  });
+
+  // #1874：付款回跳的等待期间（awaitingPaymentConfirmation）不显示
+  // Pay now——付款可能已在推进，再点会建新的 PaymentIntent；换成
+  // 「正在确认付款」提示（info，role="status"，整页只有这一个）。
+  it("en 待付款、付款回跳等待中：「Confirming your payment」提示存在且唯一，没有 Pay now 按钮", () => {
+    const html = renderDetail({
+      ...PENDING,
+      canPay: true,
+      awaitingPaymentConfirmation: true,
+    });
+
+    // 提示存在且唯一（#1101）：先断言 role="status" 的提示恰好一个、
+    // 标题正文各出现一次，再做按钮的否定断言。
+    expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
+    expect((html.match(/Confirming your payment/g) ?? []).length).toBe(1);
+    expect(html).toContain("updates automatically");
+    expect(payLinks(html)).toHaveLength(0);
+    expect(textsOf(html, "a")).not.toContain("Pay now");
+  });
+
+  it("zh-CN 待付款、付款回跳等待中：提示是「正在确认付款」，没有「去付款」按钮", () => {
+    const html = renderDetail(
+      { ...PENDING, canPay: true, awaitingPaymentConfirmation: true },
+      "zh-CN",
+    );
+
+    expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
+    expect((html.match(/正在确认付款/g) ?? []).length).toBe(1);
+    expect(html).toContain("无需手动刷新");
+    expect(payLinks(html)).toHaveLength(0);
+    expect(textsOf(html, "a")).not.toContain("去付款");
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(textsOf(html, "a")).not.toContain("Pay now");
+  });
+
+  it("en 待付款、非回跳打开（awaitingPaymentConfirmation false）：没有确认提示，Pay now 照常", () => {
+    const html = renderDetail({ ...PENDING, canPay: true });
+
+    expect(html.match(/role="status"/g) ?? []).toHaveLength(0);
+    expect(html).not.toContain("Confirming your payment");
+    expect(payLinks(html)).toHaveLength(1);
   });
 
   it("en 待付款：三行依次是付款记录的 Job 价格、Service Fee 和合计，合计标签是「Total due (awaiting payment)」；页面不出现 NZ$0.00", () => {

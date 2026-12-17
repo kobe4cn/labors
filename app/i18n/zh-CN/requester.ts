@@ -146,6 +146,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 扣款，合计行写明；其余状态用 common.price.total。
   "requester.jobDetail.totalAwaitingPayment": "合计（待付款）",
   "requester.jobDetail.totalNotCharged": "合计（未扣款）",
+  // 付款回跳后的自动等待（#1874，同 en）：等待期间这条提示替代「去付款」
+  // 按钮，付款确认后页面自动切到新状态。
+  "requester.jobDetail.confirmingPayment.title": "正在确认付款",
+  "requester.jobDetail.confirmingPayment.body":
+    "正在等待支付结果确认，通常只需几秒，页面会自动更新，无需手动刷新。",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "对比照片并验收",
   "requester.jobDetail.acceptance.before": "开工前",
