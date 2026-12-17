@@ -21,7 +21,7 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   // 工作内容
   "worker.autoGrab.section.categories": "Category",
   "worker.autoGrab.section.categoriesHelp":
-    "只列出你已获资格的 Category；一个都不选时不会自动抢单。",
+    "只列出你已获资格的 Category，至少选一个。",
   // 最低价格
   "worker.autoGrab.field.minPrice": "最低工单价格（NZ$）",
   "worker.autoGrab.field.minPriceHelp": "低于这个价格的工单不会自动抢。",

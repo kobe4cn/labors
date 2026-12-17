@@ -19,7 +19,7 @@ export default {
   // 工作内容
   "worker.autoGrab.section.categories": "Categories",
   "worker.autoGrab.section.categoriesHelp":
-    "Only Categories you are qualified for are listed. Grab nothing automatically when none is selected.",
+    "Only Categories you are qualified for are listed. Select at least one.",
   // 最低价格
   "worker.autoGrab.field.minPrice": "Minimum Job price (NZ$)",
   "worker.autoGrab.field.minPriceHelp":
