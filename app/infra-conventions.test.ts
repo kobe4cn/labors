@@ -1141,13 +1141,25 @@ export function servicesRunningOneoff(tf: string): string[] {
 const REFUND_BACKFILL_RUN_TASK_RESOURCE =
   "task-definition/${aws_ecs_task_definition.refund_backfill.family}:*";
 
+// 补录 policy 允许出现的全部 Action：RunTask / PassRole 是执行必需，
+// DescribeTasks 与两个日志读取方便执行人看结果；多出来的一律报。
+const REFUND_BACKFILL_ALLOWED_ACTIONS = [
+  "ecs:RunTask",
+  "ecs:DescribeTasks",
+  "logs:GetLogEvents",
+  "logs:FilterLogEvents",
+  "iam:PassRole",
+];
+
 /**
  * 资金对账补录的任务定义与 RunTask 授权 policy（#1827）：
  * - 任务定义 family 是 *-refund-backfill，默认 command 跑补录命令，日志
  *   流前缀 refund-backfill；
  * - policy 只允许对 refund_backfill family 的 RunTask（限定本集群）、
  *   PassRole 只传 execution / task 两个角色且只传给 ecs-tasks；
- * - 无 Action / Resource 通配，不带 GetSecretValue；
+ * - 每条 RunTask / PassRole 语句都逐条检查，不只看第一条；
+ * - 无 Action 通配（含 ecs:* 这类服务前缀通配）、无 Resource "*"，Action
+ *   只在白名单内，不带 GetSecretValue；
  * - 四类挂载资源都不引用这条 policy（默认不挂，收回靠 detach）；
  * - outputs.tf 输出 family 与 policy ARN。
  */
@@ -1207,12 +1219,34 @@ export function refundBackfillPolicyViolations(tf: string): string[] {
   const statements = [...policy.matchAll(STATEMENT_BLOCK)].map(
     (match) => match[1],
   );
-  const runTask = statements.find((statement) =>
-    statement.includes("ecs:RunTask"),
-  );
-  if (runTask === undefined) {
+
+  // 逐条语句取 Action（字符串或列表都行）：ecs:*、iam:*、ecs:Run* 这类
+  // 服务前缀通配也算通配；所有 Action 合起来只能落在白名单里。
+  for (const statement of statements) {
+    if (/^\s*"?NotAction"?\s*=/m.test(statement)) {
+      violations.push("补录 policy 不许用 NotAction");
+    }
+    for (const action of statementValues(statement, "Action")) {
+      if (action.includes("*")) {
+        violations.push(`补录 policy 的 Action 带通配：${action}`);
+      } else if (!REFUND_BACKFILL_ALLOWED_ACTIONS.includes(action)) {
+        violations.push(`补录 policy 出现白名单外的 Action：${action}`);
+      }
+    }
+  }
+
+  const statementsWith = (action: string) =>
+    statements.filter((statement) =>
+      statementValues(statement, "Action").includes(action),
+    );
+
+  // RunTask：每一条带 ecs:RunTask 的语句都要只指 refund_backfill family:*
+  // 且限定本集群，不能只查第一条。
+  const runTasks = statementsWith("ecs:RunTask");
+  if (runTasks.length === 0) {
     violations.push("补录 policy 没有 ecs:RunTask");
-  } else {
+  }
+  for (const runTask of runTasks) {
     const resources = statementValues(runTask, "Resource").map((entry) =>
       // 前缀 ${local.ecs_arn_prefix}: 是本项目 ARN 拼法，剥掉后整体比对。
       entry.replace(/^\$\{local\.ecs_arn_prefix\}:/, ""),
@@ -1235,25 +1269,28 @@ export function refundBackfillPolicyViolations(tf: string): string[] {
     }
   }
 
-  const passRole = statements.find((statement) =>
-    statement.includes("iam:PassRole"),
-  );
-  if (passRole === undefined) {
+  // PassRole：同样逐条查，每条都只传 execution / task 且只传给 ecs-tasks。
+  const passRoles = statementsWith("iam:PassRole");
+  if (passRoles.length === 0) {
     violations.push("补录 policy 没有 iam:PassRole");
-  } else {
+  }
+  const allPassedRoles = new Set<string>();
+  for (const passRole of passRoles) {
     if (!/"iam:PassedToService"\s*=\s*"ecs-tasks\.amazonaws\.com"/.test(passRole)) {
       violations.push("PassRole 没限定只传给 ecs-tasks");
     }
-    const passedRoles = [...passRole.matchAll(/aws_iam_role\.(\w+)\.arn/g)].map(
-      (match) => match[1],
-    );
-    for (const name of passedRoles) {
-      if (!["execution", "task"].includes(name)) {
-        violations.push(`PassRole 传了别的角色：${name}`);
+    for (const resource of statementValues(passRole, "Resource")) {
+      const role = /^aws_iam_role\.(\w+)\.arn$/.exec(resource)?.[1];
+      if (role === undefined || !["execution", "task"].includes(role)) {
+        violations.push(`PassRole 传了别的角色：${role ?? resource}`);
+      } else {
+        allPassedRoles.add(role);
       }
     }
+  }
+  if (passRoles.length > 0) {
     for (const name of ["execution", "task"]) {
-      if (!passedRoles.includes(name)) {
+      if (!allPassedRoles.has(name)) {
         violations.push(`PassRole 没传 ${name}`);
       }
     }
@@ -3333,6 +3370,65 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ]),
       refundBackfillPolicyViolations,
       '补录 policy 里出现通配 "*"',
+    ],
+    [
+      "补录 policy 用服务前缀通配 ecs:*",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["ecs:*"]',
+        '        Resource = ["${local.ecs_arn_prefix}:task-definition/${aws_ecs_task_definition.oneoff.family}:*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "补录 policy 的 Action 带通配：ecs:*",
+    ],
+    [
+      "补录 policy 第二条 RunTask 语句指向 oneoff family",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:RunTask"',
+        '        Resource = ["${local.ecs_arn_prefix}:task-definition/${aws_ecs_task_definition.oneoff.family}:*"]',
+        "        Condition = {",
+        '          StringEquals = { "ecs:cluster" = aws_ecs_cluster.app.arn }',
+        "        }",
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "RunTask 的 Resource 不是 refund_backfill family:*",
+    ],
+    [
+      "补录 policy 出现白名单外的 Action（ecs:UpdateService）",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:UpdateService"',
+        '        Resource = [aws_ecs_service.web.id]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "补录 policy 出现白名单外的 Action：ecs:UpdateService",
+    ],
+    [
+      "补录 policy 第二条 PassRole 语句不限定 ecs-tasks",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "iam:PassRole"',
+        "        Resource = [aws_iam_role.task.arn]",
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "PassRole 没限定只传给 ecs-tasks",
     ],
     [
       "补录 policy 带 GetSecretValue",
