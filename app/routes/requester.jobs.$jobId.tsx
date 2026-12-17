@@ -103,6 +103,7 @@ import {
   refundCardAmounts,
 } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
+import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
 import { refundLineDisplay } from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
@@ -451,6 +452,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           serviceFeeCents: row.serviceFeeCents,
         }
       : null;
+  // 发布时金额（#695 拆 4d-4，#1412）：Grab 前取消的单显示发布那一刻的
+  // Job 价格与 Service Fee，让 Requester 看到「当初付了多少」。条件不能
+  // 只看 refundCard：没人抢、到点过期的单也有退款卡（#1574），不在本票
+  // 范围，下发 null；Grab 后取消（有未放弃的 Assignment）refundCard 本来
+  // 就是 null。金额取数见 originalAmountsFor——付款记录优先（改价不改它），
+  // 账本回落。只在 Grab 前取消的单多查这一次 getJobPayment，其他状态
+  // 不查；查不到记录也查不到分录时下发 null，页面不渲染这张卡。
+  const originalAmounts =
+    job.status === "cancelled" && refundCard !== null
+      ? originalAmountsFor(job.id, await repo.getJobPayment(job.id), ledger)
+      : null;
   // Grab 后取消的预估金额（#784）：只在 Assignment 处于 grabbed /
   // checkedIn 时下发（row.status 就是未放弃 Assignment 的状态），open
   // 时确认块照旧用 Job 价格 / Service Fee 两行，金额为 null。算法必须与
@@ -744,6 +756,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     paymentAvailable: isPaymentGatewayAvailable(),
     refund,
     postGrabCancel,
+    // 发布时金额（#695 拆 4d-4）：只有 Grab 前取消的单非 null。
+    originalAmounts,
     // 重新发布（#637）：链接 href 要 job.id，从 loader 下发（组件不用
     // useParams，渲染数据统一走 loader）。
     jobId: job.id,
@@ -1534,6 +1548,7 @@ export default function RequesterJobDetailPage() {
     paymentAvailable,
     refund,
     postGrabCancel,
+    originalAmounts,
     jobId,
     canRepublish,
     abandonedAfterStart,
@@ -1871,10 +1886,10 @@ export default function RequesterJobDetailPage() {
       </Card>
       {/* 已取消的单一律不渲染带「合计应付」的 PriceBreakdown（#783 的
           决定）：Grab 后取消（#893）金额由取消金额卡按账本分行列出，
-          Grab 前取消只看下面的退款区（取消后服务费取账本净额会是 0，
-          「合计应付」对不上退款金额）；已批准 Variation 一节仍照常显示。
-          两者都没有时整张卡不渲染。没人抢、到点过期并已退款的单（#1574）
-          同理，只看下面的退款区。 */}
+          Grab 前取消只看下面的发布时金额卡（#695）与退款区（取消后服务
+          费取账本净额会是 0，「合计应付」对不上退款金额）；已批准
+          Variation 一节仍照常显示。两者都没有时整张卡不渲染。没人抢、
+          到点过期并已退款的单（#1574）同理，只看下面的退款区。 */}
       {((status !== "cancelled" && refund === null) ||
         approvedVariationCents > 0) && (
         <Card>
@@ -2178,6 +2193,31 @@ export default function RequesterJobDetailPage() {
               )}
             </ConfirmDialog>
           )}
+        </Card>
+      )}
+      {/* 发布时金额（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的
+          Job 价格与 Service Fee 两行（ADR 0004 分开展示），退款区另列——
+          退款是退回的净额，降过价的单两处金额不同。不加合计行：已取消
+          的单不出现「合计应付」（#783）。 */}
+      {originalAmounts !== null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.originalAmounts.title")}
+          </h2>
+          <div className="mt-2 text-sm">
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {priceLabels.jobPrice}
+              </span>
+              <Money cents={originalAmounts.jobPriceCents} lang={lang} />
+            </div>
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {priceLabels.serviceFee}
+              </span>
+              <Money cents={originalAmounts.serviceFeeCents} lang={lang} />
+            </div>
+          </div>
         </Card>
       )}
       {/* Grab 前取消成功（302 回本页、loader 重读）后，以及没人抢、到点
