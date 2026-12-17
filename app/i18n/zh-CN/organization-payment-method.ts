@@ -20,6 +20,12 @@ const zhCN: Record<keyof typeof enOrganizationPaymentMethod, string> = {
   "organizationPaymentMethod.action.starting": "正在准备…",
   "organizationPaymentMethod.action.remove": "解绑",
   "organizationPaymentMethod.action.removing": "正在解绑…",
+  // #1943：解绑是破坏性操作（解绑后这个 Organization 就没有付款方式了），
+  // 先弹确认框，确认后才提交 intent=remove。
+  "organizationPaymentMethod.confirmRemove.title": "确认解绑付款方式？",
+  "organizationPaymentMethod.confirmRemove.body":
+    "解绑后这个 Organization 就没有付款方式了。",
+  "organizationPaymentMethod.confirmRemove.confirm": "解绑",
   "organizationPaymentMethod.setup.submit": "确认绑定",
   "organizationPaymentMethod.setup.submitting": "正在绑定…",
   "organizationPaymentMethod.setup.cancel": "取消",
