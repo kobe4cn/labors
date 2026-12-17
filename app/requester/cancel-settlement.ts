@@ -10,6 +10,7 @@
 // 分录。
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
+import type { Assignment, Job } from "../core/ports";
 
 /** Grab 后取消的展示金额：退回的 Job 价格与付给 Worker 的 Call-out Fee。
  * Service Fee（不退）由调用方从 row.serviceFeeCents（账本 FEE 净额）
@@ -68,21 +69,105 @@ export interface ExpiredRefundAmounts {
  * 过期的单 Service Fee 不退（ADR 0004），不该显示这张卡；放弃写的那条
  * 分录 memo 是 "Refund Secured Amount (Abandonment)"，但降过价的单账本
  * 里另有降价写的同 memo 分录，所以不能只靠 memo 精确匹配排除。
+ * （#1872 起这个前提由 refundCardAmounts 判定，本函数只管从账本取数。）
  */
 export function expiredRefundAmounts(
   jobId: string,
   ledger: readonly LedgerEntry[],
 ): ExpiredRefundAmounts | null {
-  const lastAmount = (memo: string) =>
-    ledger
-      .filter((entry) => entry.jobId === jobId && entry.memo === memo)
-      .at(-1)?.amount;
-  const jobPriceCents = lastAmount("Refund Secured Amount");
-  if (jobPriceCents === undefined) {
+  const secured = lastRefundEntry(jobId, ledger, "Refund Secured Amount");
+  if (secured === undefined) {
     return null;
   }
   return {
-    jobPriceCents,
-    serviceFeeCents: lastAmount("Refund Service Fee") ?? 0,
+    jobPriceCents: secured.amount,
+    serviceFeeCents:
+      lastRefundEntry(jobId, ledger, "Refund Service Fee")?.amount ?? 0,
   };
+}
+
+/** 本 Job 账本里 memo 精确等于 memo 的最后一条分录；没有时 undefined。 */
+function lastRefundEntry(
+  jobId: string,
+  ledger: readonly LedgerEntry[],
+  memo: string,
+): LedgerEntry | undefined {
+  return ledger
+    .filter((entry) => entry.jobId === jobId && entry.memo === memo)
+    .at(-1);
+}
+
+/** 开工后放弃（Abandonment，#631）：withdrawn 且 abandonedAt 落在时间窗
+ *  开始之后。开工前放弃的 Assignment（#631 起）也是 withdrawn +
+ *  abandonedAt，不算；在岗的（不是 withdrawn）和别的单的都不算。过期单
+ *  靠它区分「Service Fee 不退」（ADR 0004）的那种过期。 */
+export function abandonedAfterStart(
+  job: Pick<Job, "id" | "timeWindow">,
+  assignments: readonly Assignment[],
+): boolean {
+  return assignments.some(
+    (a) =>
+      a.jobId === job.id &&
+      a.status === "withdrawn" &&
+      a.abandonedAt !== undefined &&
+      a.abandonedAt >= job.timeWindow.start,
+  );
+}
+
+/** 退款卡一行的金额与对应退款分录的 id（#1872）。分录查不到时 id 是
+ *  undefined（金额仍有值），#1852 部分 4 按网关结果对账时没有分录可指。 */
+export interface RefundCardLine {
+  readonly cents: Cents;
+  readonly ledgerEntryId: string | undefined;
+}
+
+/** 详情页「Refunded」区与 My jobs 列表两格共用的口径（#1872）：已取消、
+ *  已过期的单显示当初付的 Job price 与 Service Fee。 */
+export interface RefundCardAmounts {
+  readonly jobPrice: RefundCardLine;
+  readonly serviceFee: RefundCardLine;
+}
+
+/**
+ * 退款卡两行的金额与分录 id（#1872）：Grab 前取消与「没人抢、到点
+ * 过期」（含开工前放弃回 open 再过期的）返回两行，其余——Grab 后取消
+ *（有未放弃的 Assignment，Service Fee 不退，ADR 0004）、开工后放弃而
+ * 过期（abandonedAfterStart）、还没记账的状态——返回 null，调用方维持
+ * 自己原来的算法。分录 id 是 ledger_entries.id，供 #1852 部分 4 按网关
+ * 结果对账。
+ *
+ * Grab 前取消：Job 价格显示取消时的价（Core 保证托管净额等于 price，
+ * 详情页一直显示 job.price），id 指向账本里整单退回的那条（降过价的单
+ * 是最后一条，金额恰等于当前价）；Service Fee 同 expiredRefundAmounts。
+ * 过期：两行金额与 id 都取自账本（expiredRefundAmounts 口径），没有
+ * "Refund Secured Amount"（没托管过就不退）时是 null。
+ */
+export function refundCardAmounts(
+  job: Pick<Job, "id" | "status" | "price" | "timeWindow">,
+  assignments: readonly Assignment[],
+  ledger: readonly LedgerEntry[],
+): RefundCardAmounts | null {
+  // 与详情页找未放弃 Assignment 的方法一致（job-rows、cancelJob 同）：
+  // 有未放弃的就是 Grab 后取消，Job 已 cancelled 也不显示整单退款卡。
+  const hasActiveAssignment = assignments.some(
+    (a) => a.jobId === job.id && a.abandonedAt === undefined,
+  );
+  const secured = lastRefundEntry(job.id, ledger, "Refund Secured Amount");
+  const fee = lastRefundEntry(job.id, ledger, "Refund Service Fee");
+  if (job.status === "cancelled" && !hasActiveAssignment) {
+    return {
+      jobPrice: { cents: job.price, ledgerEntryId: secured?.id },
+      serviceFee: { cents: fee?.amount ?? 0, ledgerEntryId: fee?.id },
+    };
+  }
+  if (job.status === "expired" && !abandonedAfterStart(job, assignments)) {
+    if (secured === undefined) {
+      return null;
+    }
+    return {
+      jobPrice: { cents: secured.amount, ledgerEntryId: secured.id },
+      serviceFee: { cents: fee?.amount ?? 0, ledgerEntryId: fee?.id },
+    };
+  }
+  return null;
 }

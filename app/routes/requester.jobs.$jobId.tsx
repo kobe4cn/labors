@@ -91,8 +91,9 @@ import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
 import {
-  expiredRefundAmounts,
+  abandonedAfterStart,
   postGrabCancelAmounts,
+  refundCardAmounts,
 } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { parseRejectForm } from "../requester/reject-form";
@@ -230,13 +231,6 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 送回详情页，属付款页现有的门禁。
   const canPay =
     job.status === "pendingPayment" && access.onBehalfOf === undefined;
-  const abandonedAfterStart = assignments.some(
-    (a) =>
-      a.jobId === job.id &&
-      a.status === "withdrawn" &&
-      a.abandonedAt !== undefined &&
-      a.abandonedAt >= job.timeWindow.start,
-  );
   // 内容翻译（#807）：标题 / 描述 / 完工说明按阅读者语言取译文，逐个
   // 串行 await（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，
   // 并发会占满连接池）。同语言、翻译失败（记 `console.error`）都返回
@@ -322,38 +316,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
   // #394：open（有 Assignment 时 row.status 已取 Assignment 的）才给
   // 改价 / 取消入口；加价依赖网关，入口显隐由 paymentAvailable 下发。
-  // 取消后的退款金额：Job 价格退的就是取消时的价（Core 保证托管净额
-  // 等于 price）；Service Fee 的退款不把 Refund Service Fee 加总——降价
-  // 也写这种分录——取数组里最后一条（PG 按 seq 排序，FakeClock 不走时
-  // at 相同，不能按 at 比）。
-  // #782：只有 Grab 前取消（没有未放弃的 Assignment）才下发退款区；
-  // Grab 后取消（ADR 0004：Service Fee 不退）按上面的算法会显示成整笔
-  // 退回，金额是错的，不下发——改由下面的 postGrabCancel 按账本显示。
-  //
-  // #1574：没人抢、到点过期的单也显示同一张退款卡（整单退，含
-  // Service Fee），金额取自账本（expiredRefundAmounts）。开工后放弃而
-  // 过期的单不显示（ADR 0004：Service Fee 不退，照旧只给重新发布的
-  // 退款提示），靠 abandonedAfterStart 挡：放弃写的那条分录 memo 带
-  // "(Abandonment)" 后缀，但降过价的单账本里还有降价写的同 memo 分录，
-  // 只按 memo 排除不住。
-  const preGrabCancelRefund =
-    row.status === "cancelled" && assignment === undefined
-      ? {
-          jobPriceCents: job.price,
-          serviceFeeCents:
-            ledger
-              .filter(
-                (entry) =>
-                  entry.jobId === job.id && entry.memo === "Refund Service Fee",
-              )
-              .at(-1)?.amount ?? 0,
-        }
-      : null;
+  // 取消 / 过期后的退款金额（#782、#1574、#1872）：Grab 前取消（没有
+  // 未放弃的 Assignment）与没人抢、到点过期的单（开工前放弃回 open 的
+  // 也算）显示同一张退款卡；Grab 后取消（ADR 0004：Service Fee 不退）
+  // 与开工后放弃而过期的单不下发——改由下面的 postGrabCancel 按账本
+  // 显示，或只给重新发布的退款提示。金额与分录 id 都由 refundCardAmounts
+  // 算（与 My jobs 列表两格同一口径，#1852 部分 4 要用的 id 也在里面）；
+  // 本页下发的形状保持两个字段不变（渲染测试与 e2e/refund-flow.spec.ts
+  // 按 toEqual 精确断言）。
+  const refundCard = refundCardAmounts(job, assignments, ledger);
   const refund =
-    preGrabCancelRefund ??
-    (job.status === "expired" && !abandonedAfterStart
-      ? expiredRefundAmounts(job.id, ledger)
-      : null);
+    refundCard === null
+      ? null
+      : {
+          jobPriceCents: refundCard.jobPrice.cents,
+          serviceFeeCents: refundCard.serviceFee.cents,
+        };
   // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
   //（#963 起免责退出的单 Job 同样是 cancelled，自动进来；Abandonment
   // 回 open 的不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
@@ -646,7 +624,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // useParams，渲染数据统一走 loader）。
     jobId: job.id,
     canRepublish,
-    abandonedAfterStart,
+    abandonedAfterStart: abandonedAfterStart(job, assignments),
     // 去付款按钮（#1482）：href 用同一个 jobId 拼。
     canPay,
     // 聊天入口（#1529）：有未放弃的 Assignment 才给链接，本人的单和
