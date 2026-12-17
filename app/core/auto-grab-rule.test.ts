@@ -42,6 +42,8 @@ async function setup() {
   // 记录规则查过谁 Reliability：newcomer 要在查 Reliability 之前挡掉
   //（规则的查询预算：Reliability 只对筛完剩下的候选逐个查）。
   const reliabilityCalls: string[] = [];
+  // 记录规则调了几次 grab：一人成交后必须停，不再对后面的候选调 grab。
+  const grabCalls: string[] = [];
   const raw = createMarketplace({
     clock,
     repo,
@@ -58,7 +60,10 @@ async function setup() {
         repo,
         notifier: autoNotifier,
         settle: () => ({
-          grab: (...args) => marketplace.grab(...args),
+          grab: (...args) => {
+            grabCalls.push(args[0]);
+            return marketplace.grab(...args);
+          },
           getReliability: async (workerId: string) => {
             reliabilityCalls.push(workerId);
             return marketplace.getReliability(workerId);
@@ -68,7 +73,17 @@ async function setup() {
     ],
   });
   const marketplace = withInstantPayment(raw);
-  return { clock, repo, marketplace, raw, notifier, autoNotifier, reliabilityCalls, sms };
+  return {
+    clock,
+    repo,
+    marketplace,
+    raw,
+    notifier,
+    autoNotifier,
+    reliabilityCalls,
+    grabCalls,
+    sms,
+  };
 }
 
 /** 基准 Profile（照 new-job-push-rule.test.ts）：Mount Eden / Auckland，半径 15，plumbing，ute + trailer + car。 */
@@ -513,6 +528,28 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     const assignments = await assignmentsFor(repo, job.id);
     expect(assignments.map((a) => a.workerId)).toEqual([other.id]);
     expect(autoNotifier.items.map((n) => n.userId)).toEqual([other.id]);
+  });
+
+  it("首位候选成交后即停：grab 只调一次，后面的候选不再尝试；Requester 照常收到 jobGrabbed", async () => {
+    const { clock, repo, marketplace, notifier, grabCalls } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const first = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, first.id, requester.id, 50, 5);
+    await repo.saveAutoGrabRule(ruleFor(first.id));
+    const second = await workerWithProfile(repo, "+64210000003");
+    await giveCompletedJobs(repo, second.id, requester.id, 10, 4);
+    await repo.saveAutoGrabRule(ruleFor(second.id));
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(grabCalls).toEqual([first.id]);
+    expect(
+      notifier.items.filter(
+        (n) => n.userId === requester.id && n.event.kind === "jobGrabbed",
+      ),
+    ).toHaveLength(1);
   });
 
   it("被 Requester Block 的唯一候选不分配，也不发 autoGrabbed", async () => {

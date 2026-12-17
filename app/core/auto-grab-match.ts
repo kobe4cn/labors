@@ -58,8 +58,9 @@ function localWeekday(date: Date): number | undefined {
  * 1. Category：Job 的 Category 同时在规则的 categoryIds 和 Worker 已获
  *    资格的集合里——Worker 失去资格后，规则里残留的 Category 不算；
  * 2. 地区：serviceArea 模式复用 isJobVisibleToWorker（含 Equipment 与
- *    Service Area）；maxDistance 模式只看传入的距离，等于上限也算符合，
- *    算不出距离就不符合（ADR 0009 不降级）；
+ *    Service Area）；maxDistance 模式看传入的距离（等于上限也算符合，
+ *    算不出距离就不符合，ADR 0009 不降级），并且同样要求 Worker 拥有 Job
+ *    要求的全部 Equipment；
  * 3. 最低价格：job.price >= rule.minPriceCents，等于也算符合；
  * 4. 每周时段：Time Window 的起止必须在同一个 Pacific/Auckland 本地日，
  *    这一天在 days 里（0=周日），且 startTime <= 窗口开始、窗口结束 <=
@@ -89,7 +90,12 @@ export function autoGrabRuleMatches(
     // 缺键（脏规则）时宁可少抢，不做无校验的断言。
     rule.maxDistanceKm === undefined ||
     ctx.distanceKm === undefined ||
-    ctx.distanceKm > rule.maxDistanceKm
+    ctx.distanceKm > rule.maxDistanceKm ||
+    // 最大距离只代替 Service Area，不代替 Equipment（GLOSSARY「Equipment」：
+    // 缺 Job 要求的任一项连 Job 都看不到）。没有 Profile 视为一项都没有。
+    !(job.requiredEquipment ?? []).every((equipment) =>
+      (ctx.profile?.equipment ?? []).includes(equipment),
+    )
   ) {
     return { ok: false, reason: "area" };
   }
