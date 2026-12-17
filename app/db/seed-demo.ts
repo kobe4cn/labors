@@ -134,6 +134,30 @@ export const DEMO_ORG_JOB = {
   },
 };
 
+/**
+ * 只剩已放弃 Assignment 的演示单（#1837）：worker-2 Grab 后在 Time Window
+ * 开始后经 marketplace.abandon 放弃（#1559 的决定——开始后放弃 Job 才会
+ * 停在 expired，沙箱用它验收「没有在岗 Assignment 时不显示聊天等依赖
+ * Worker 的入口」和重新发布入口）。rubbish-removal 不要求 Credential；
+ * suburb 与 DEMO_ORG_JOB 同一约定取表里查得到的 Onehunga。不放进
+ * DEMO_JOBS：整批跳过只认 DEMO_JOBS 的标题，这张单由 seedDemoAbandoned
+ * 单独判断是否已存在、单独补建，标题也不能和它们重复。
+ */
+export const DEMO_ABANDONED_JOB = {
+  title: "Clear fallen branches after the storm",
+  description: en(
+    "Several large branches came down across the backyard in last night's storm. Cut them up and take everything to the tip.",
+  ),
+  price: 12000,
+  categoryId: "rubbish-removal",
+  address: {
+    street: "71 Trafalgar Street",
+    suburb: "Onehunga",
+    city: "Auckland",
+    postcode: "1061",
+  },
+};
+
 export const DEMO_JOBS: DemoJob[] = [
   {
     title: "Pick up timber from PlaceMakers",
@@ -375,6 +399,12 @@ export interface SeedDemoResult {
    * 判断，老库（只有 requester-1 名下的演示 Job）重跑也补建。
    */
   orgJobCreated: boolean;
+  /**
+   * 只剩已放弃 Assignment 的演示单（#1837）本次有没有新建。与
+   * Organization 段一样不受整批开关控制，老库重跑也补建；中断恢复时
+   * 只补缺的那一步，不算「新建」。
+   */
+  abandonedJobCreated: boolean;
 }
 
 export async function seedDemo(
@@ -459,7 +489,15 @@ export async function seedDemo(
     clock,
     now,
   );
-  return { created, skipped, orgJobCreated };
+  // 放弃单排在所有 Grab 之后：不占 worker-2 的并发名额，也不改变其他
+  // 演示单 Grab 时的 Reliability。
+  const abandonedJobCreated = await seedDemoAbandoned(
+    repo,
+    marketplace,
+    clock,
+    now,
+  );
+  return { created, skipped, orgJobCreated, abandonedJobCreated };
 }
 
 /**
@@ -544,6 +582,78 @@ async function seedDemoOrganization(
   clock.set(new Date(publishedAt.getTime() + HOUR));
   await marketplace.grab(WORKER_1, job.id);
   return true;
+}
+
+/**
+ * 只剩已放弃 Assignment 的演示段（#1837）：以 requester-1 名义发
+ * DEMO_ABANDONED_JOB，worker-2 Grab 后在 Time Window 开始后经
+ * marketplace.abandon 放弃——Job 转 expired、SECURED 净额退回、
+ * Reliability 扣 30。返回本次是否新建了这张单。与 Organization 段一样
+ * 不受整批开关控制：老库（整批跳过）重跑时这张单也要补出来。中断恢复
+ * 按「单已存在就只补缺的那一步」走，已经放弃过就不再动，不会重复放弃、
+ * 重复扣分。
+ */
+async function seedDemoAbandoned(
+  repo: Repository,
+  marketplace: Marketplace,
+  clock: FakeClock,
+  now: Date,
+): Promise<boolean> {
+  const existing = (await repo.listJobs()).find(
+    (job) =>
+      job.requesterId === REQUESTER &&
+      job.title === DEMO_ABANDONED_JOB.title,
+  );
+  if (existing === undefined) {
+    // 时点（相对 now）：发布 −4d、窗口 −3d 起 4h、Grab −4d+1h、放弃
+    // −3d+1h。窗口要避开 worker-2 在岗的两张单——water-blast（rejected
+    // 仍占时间段，−4d 起 8h）和 wardrobes（checkedIn，−2h 起 6h），
+    // carpet 是 disputed 不算「进行中」，并发上限 3 也够
+    //（app/core/grab-limits.ts 的 IN_PROGRESS_STATUSES）。
+    clock.set(new Date(now.getTime() - 4 * DAY));
+    const publishedAt = clock.now();
+    const start = new Date(publishedAt.getTime() + DAY);
+    const job = await marketplace.publishJob({
+      requesterId: REQUESTER,
+      title: DEMO_ABANDONED_JOB.title,
+      description: DEMO_ABANDONED_JOB.description,
+      price: DEMO_ABANDONED_JOB.price,
+      categoryId: DEMO_ABANDONED_JOB.categoryId,
+      timeWindow: { start, end: new Date(start.getTime() + 4 * HOUR) },
+      address: DEMO_ABANDONED_JOB.address,
+    });
+    clock.set(new Date(publishedAt.getTime() + HOUR));
+    const assignment = await marketplace.grab(WORKER_2, job.id);
+    // 放弃时刻在窗口开始后 1 小时：abandonmentSeverity 按「≥ 窗口开始」
+    // 记 afterStart（app/core/reliability.ts），Job 转 expired。
+    clock.set(new Date(start.getTime() + HOUR));
+    await marketplace.abandon(WORKER_2, assignment.id);
+    return true;
+  }
+  // 上次中断留下的单：只补缺的那一步，其余原样跳过。
+  const assignments = (await repo.listAssignments()).filter(
+    (assignment) => assignment.jobId === existing.id,
+  );
+  const unfinished = assignments.find(
+    (assignment) =>
+      assignment.workerId === WORKER_2 &&
+      assignment.abandonedAt === undefined,
+  );
+  if (
+    unfinished !== undefined &&
+    (unfinished.status === "grabbed" || unfinished.status === "checkedIn")
+  ) {
+    // Grab 与放弃之间中断：补放弃（拨到窗口开始后，等价首次跑的时点）。
+    clock.set(new Date(existing.timeWindow.start.getTime() + HOUR));
+    await marketplace.abandon(WORKER_2, unfinished.id);
+  } else if (assignments.length === 0 && existing.status === "open") {
+    // 发布与 Grab 之间中断：先补 Grab 再补放弃。
+    clock.set(new Date(existing.publishedAt.getTime() + HOUR));
+    const assignment = await marketplace.grab(WORKER_2, existing.id);
+    clock.set(new Date(existing.timeWindow.start.getTime() + HOUR));
+    await marketplace.abandon(WORKER_2, assignment.id);
+  }
+  return false;
 }
 
 async function runDemoJob(

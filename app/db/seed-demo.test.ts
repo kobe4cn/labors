@@ -3,9 +3,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
-import { InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "../core/fakes";
 import { jobDistancesKm } from "../core/job-distance";
 import { lookupSuburb } from "../core/nz-suburbs";
+import { createMarketplace } from "../core/marketplace";
 import type { Repository } from "../core/ports";
 import { isJobVisibleToWorker } from "../core/worker-visibility";
 import { loadRequesterJobAccess } from "../requester/job-access";
@@ -13,7 +21,13 @@ import { requesterJobRows } from "../requester/job-rows";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { workerEarnings } from "../worker/earnings";
 import { seed } from "./seed";
-import { DEMO_JOBS, DEMO_MEMBER, DEMO_ORG_JOB, seedDemo } from "./seed-demo";
+import {
+  DEMO_ABANDONED_JOB,
+  DEMO_JOBS,
+  DEMO_MEMBER,
+  DEMO_ORG_JOB,
+  seedDemo,
+} from "./seed-demo";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -45,6 +59,34 @@ async function orgJobsOf(repo: Repository, orgId: string) {
   );
 }
 
+/** requester-1 名下标题为 DEMO_ABANDONED_JOB.title 的 Job（放弃单）。 */
+async function abandonedJobOf(repo: Repository) {
+  const [job] = (await repo.listJobs()).filter(
+    (candidate) =>
+      candidate.requesterId === "requester-1" &&
+      candidate.title === DEMO_ABANDONED_JOB.title,
+  );
+  expect(job).toBeDefined();
+  return job!;
+}
+
+/**
+ * 读 worker-2 截至 NOW 的 Reliability 分数：getReliability 按 clock.now()
+ * 现算，而 seedDemo 结束时时钟停在放弃那一刻（now−3d+1h），所以要另建
+ * 一个配 FakeClock(NOW) 的 marketplace 读，口径才和页面一致。
+ */
+async function worker2Score(repo: Repository): Promise<number> {
+  const marketplace = createMarketplace({
+    clock: new FakeClock(NOW),
+    repo,
+    payments: new FakePaymentGateway(),
+    notifier: new FakeNotifier(),
+    photos: new InMemoryPhotoStore(),
+    sms: new FakeSmsSender(),
+  });
+  return (await marketplace.getReliability("worker-2")).score;
+}
+
 describe("seedDemo", () => {
   it("生产模式下抛错，且不写任何 Job", async () => {
     const repo = await seededRepo();
@@ -71,6 +113,7 @@ describe("seedDemo", () => {
       created: DEMO_JOBS.length,
       skipped: false,
       orgJobCreated: true,
+      abandonedJobCreated: true,
     });
     const rows = requesterJobRows(
       "requester-1",
@@ -78,7 +121,9 @@ describe("seedDemo", () => {
       await repo.listAssignments(),
       await repo.listLedgerEntries(),
     );
-    expect(rows).toHaveLength(DEMO_JOBS.length);
+    // 放弃单（#1837）也在 requester-1 名下：没有在岗 Assignment，行状态
+    // 回落到 Job 的 expired。
+    expect(rows).toHaveLength(DEMO_JOBS.length + 1);
     expect(new Set(rows.map((row) => row.status))).toEqual(
       new Set([
         "open",
@@ -88,6 +133,7 @@ describe("seedDemo", () => {
         "rejected",
         "accepted",
         "disputed",
+        "expired",
       ]),
     );
     for (const row of rows) {
@@ -105,12 +151,12 @@ describe("seedDemo", () => {
     // 可见性过滤上线后，suburb 中心点查不到的 Job 对所有 Worker 都
     // 不可见（GLOSSARY「Service Area」）：演示 Job 的地址必须查得到，
     // 否则演示 Worker 在列表里看不到单。requester-1 名下按演示标题数
-    // 断言（Organization 演示单挂在组织名下，不算 requester-1 的），
-    // 全部 Job（含组织单）都要查得到 suburb。
+    // 加放弃单断言（Organization 演示单挂在组织名下，不算 requester-1
+    // 的），全部 Job（含组织单）都要查得到 suburb。
     const jobs = await repo.listJobs();
     expect(
       jobs.filter((job) => job.requesterId === "requester-1"),
-    ).toHaveLength(DEMO_JOBS.length);
+    ).toHaveLength(DEMO_JOBS.length + 1);
     for (const job of jobs) {
       expect(lookupSuburb(job.addressSuburb, job.addressCity)).toBeDefined();
     }
@@ -299,18 +345,67 @@ describe("seedDemo", () => {
     ).toBeUndefined();
   });
 
+  it("补一张只剩已放弃 Assignment 的单：worker-2 开始后放弃，Job 转 expired（#1837）", async () => {
+    const repo = await seededRepo();
+
+    await seedDemo(repo, new InMemoryPhotoStore(), NOW);
+
+    // 放弃单：Job 已转 expired（Time Window 开始后放弃，#1559 的决定）。
+    const job = await abandonedJobOf(repo);
+    expect(job.status).toBe("expired");
+    // 这张单只剩已放弃的 Assignment：先断言总数是 1（防空过），再断言
+    // abandonedAt 都有值、Worker 是 worker-2、放弃发生在窗口开始后。
+    const assignments = (await repo.listAssignments()).filter(
+      (assignment) => assignment.jobId === job.id,
+    );
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0]).toMatchObject({
+      workerId: "worker-2",
+      status: "withdrawn",
+    });
+    const abandonedAt = assignments[0]!.abandonedAt;
+    expect(abandonedAt).toBeDefined();
+    expect(abandonedAt!.getTime()).toBeGreaterThanOrEqual(
+      job.timeWindow.start.getTime(),
+    );
+    // 走的是 marketplace.abandon 的记账（不直接写库）：SECURED 托管的
+    // Job 价格全额退回 requester-1，Service Fee 不退（ADR 0004，Grab 后
+    // 一律不退——付款时 FEE 已单另入账，不占 SECURED）。
+    expect(
+      (await repo.listLedgerEntries()).filter(
+        (entry) =>
+          entry.jobId === job.id &&
+          entry.memo === "Refund Secured Amount (Abandonment)",
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:requester-1",
+        amount: job.price,
+      }),
+    ]);
+    // Reliability 照常按 abandonedAt 扣分：开始后放弃扣 30，disputed 的
+    // carpet 单还没裁决——分数应为 70（<100 且 ≥60，不会被 grabBlock）。
+    expect(await worker2Score(repo)).toBe(70);
+  });
+
   it("重复执行时跳过，不重复造 Job，Organization 段也只有一份", async () => {
     const repo = await seededRepo();
     await seedDemo(repo, new InMemoryPhotoStore(), NOW);
 
     const again = await seedDemo(repo, new InMemoryPhotoStore(), NOW);
 
-    expect(again).toEqual({ created: 0, skipped: true, orgJobCreated: false });
+    expect(again).toEqual({
+      created: 0,
+      skipped: true,
+      orgJobCreated: false,
+      abandonedJobCreated: false,
+    });
     expect(
       (await repo.listJobs()).filter(
         (job) => job.requesterId === "requester-1",
       ),
-    ).toHaveLength(DEMO_JOBS.length);
+    ).toHaveLength(DEMO_JOBS.length + 1);
     expect(await repo.listPayouts()).toHaveLength(1);
     // 银行账户也只有一份（整批跳过，不会走到建批那一步）
     expect(await repo.listWorkerBankAccounts()).toHaveLength(1);
@@ -330,6 +425,15 @@ describe("seedDemo", () => {
       },
     ]);
     expect(await orgJobsOf(repo, org.id)).toHaveLength(1);
+    // 放弃段：单只有一张、已放弃的 Assignment 只有一条，worker-2 的分数
+    // 不因重跑再扣。
+    const abandonedJob = await abandonedJobOf(repo);
+    const abandonedAssignments = (await repo.listAssignments()).filter(
+      (assignment) => assignment.jobId === abandonedJob.id,
+    );
+    expect(abandonedAssignments).toHaveLength(1);
+    expect(abandonedAssignments[0]!.abandonedAt).toBeDefined();
+    expect(await worker2Score(repo)).toBe(70);
   });
 
   it("老库只有 requester-1 的演示 Job 时整批跳过，Organization 段照样补建", async () => {
@@ -353,7 +457,12 @@ describe("seedDemo", () => {
 
     const result = await seedDemo(repo, new InMemoryPhotoStore(), NOW);
 
-    expect(result).toEqual({ created: 0, skipped: true, orgJobCreated: true });
+    expect(result).toEqual({
+      created: 0,
+      skipped: true,
+      orgJobCreated: true,
+      abandonedJobCreated: true,
+    });
     // Member、成员关系、Organization 单都补建了。
     expect(await repo.getUser(DEMO_MEMBER.id)).toMatchObject({
       id: DEMO_MEMBER.id,
@@ -375,6 +484,18 @@ describe("seedDemo", () => {
     );
     expect(orgAssignment).toMatchObject({ workerId: "worker-1" });
     expect(orgAssignment?.abandonedAt).toBeUndefined();
+    // 放弃段不受整批开关控制，照样补建出来（走 marketplace.abandon）。
+    const abandonedJob = await abandonedJobOf(repo);
+    expect(abandonedJob.status).toBe("expired");
+    const abandonedAssignments = (await repo.listAssignments()).filter(
+      (assignment) => assignment.jobId === abandonedJob.id,
+    );
+    expect(abandonedAssignments).toHaveLength(1);
+    expect(abandonedAssignments[0]).toMatchObject({
+      workerId: "worker-2",
+      status: "withdrawn",
+    });
+    expect(abandonedAssignments[0]!.abandonedAt).toBeDefined();
   });
 
   it("worker-1 已有银行账户时沿用，不覆盖成演示账号；批次行的快照是它（#1308）", async () => {
