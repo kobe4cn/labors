@@ -2101,6 +2101,35 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(processingRow).not.toContain("NZ$90.00");
   });
 
+  // Call-out Fee ≥ 托管净额时账本里没有 "Refund" 分录，两格都是 0：
+  // 照现状只显示一行 NZ$0.00 的已退行，不撑出处理中行（#1876）。
+  it("Grab 后取消、没有退款分录（两格都是 0）：只显示 NZ$0.00 已退行，没有处理中行（#1876）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 0,
+        callOutFeeCents: 12000,
+        serviceFeeCents: 630,
+        refundedCents: 0,
+        processingCents: 0,
+      },
+    });
+
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    const refundedRow = card!.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g)
+      ?.find((row) => row.includes("Job price refunded"));
+    // 去掉 `processingCents === 0` 的回落条件这一行就消失，断言会红。
+    expect(refundedRow).toBeDefined();
+    expect(refundedRow).toContain("NZ$0.00");
+    expect(card).not.toContain("Job price refund processing");
+  });
+
   it("已取消且没有已批准 Variation：不渲染 PriceBreakdown 卡，页面上没有空卡（#1065 拆 2，#894）", () => {
     const html = renderDetail({
       ...DETAIL,
