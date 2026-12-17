@@ -74,8 +74,18 @@ output "scheduler_service_name" {
 }
 
 output "oneoff_task_definition_family" {
-  description = "一次性任务定义的 family：跑迁移与运营账号命令时 run-task --overrides 用它。"
+  description = "一次性任务定义的 family：跑迁移与运营账号命令时 run-task --overrides 用它。RunTask 权限等同用任务注入的 DATABASE_URL 跑任意命令（--overrides 能换 command），只给有管理权限的人。"
   value       = aws_ecs_task_definition.oneoff.family
+}
+
+output "refund_backfill_task_definition_family" {
+  description = "资金对账补录任务定义的 family：run-task 跑 db:refund-backfill 用它，授权走 refund_backfill_run_task_policy_arn 临时挂载（见 runbook「恢复后的外部资金对账」）。"
+  value       = aws_ecs_task_definition.refund_backfill.family
+}
+
+output "refund_backfill_run_task_policy_arn" {
+  description = "资金对账补录的 RunTask / PassRole 授权 policy ARN：默认不挂给任何人，管理员执行前临时挂、用完立即卸下并核对为空（见 runbook「恢复后的外部资金对账」）。"
+  value       = aws_iam_policy.refund_backfill_run_task.arn
 }
 
 # ── 3c：数据层（RDS / S3）────────────────────────────────────────────
