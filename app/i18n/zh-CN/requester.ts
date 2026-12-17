@@ -164,6 +164,15 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
   "requester.jobDetail.acceptance.conflict":
     "这一单当前无法在这里验收，刷新后查看最新状态。",
+  // 定位核对（#1901，ADR 0017）：验收两栏照片下的距离行。{m} / {km} 由
+  // 代码 split/join 填；估算是没有精确坐标时按 suburb 中心点的估算，
+  // 不判定偏离。标记按译名表「定位偏离」（terms.ts，zh-CN 不写英文）。
+  "requester.jobDetail.acceptance.checkDistance.exact.meters": "距工单地址 {m} 米",
+  "requester.jobDetail.acceptance.checkDistance.exact.km":
+    "距工单地址 {km} 公里",
+  "requester.jobDetail.acceptance.checkDistance.estimate":
+    "约 {km} 公里（按城区估算）",
+  "requester.jobDetail.acceptance.checkDistance.mismatch": "定位偏离",
   // 验收卡里的打回表单（#768，GLOSSARY「Rework」：返工，不用「返修」）：
   // 理由 + 多选照片，提交后 Assignment 进入返工（Worker 重做后再交完工
   // 凭证）。照片错误文案与 Worker 完工表单共用 worker.assignment.error.photo.*。

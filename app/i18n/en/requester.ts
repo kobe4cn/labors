@@ -188,6 +188,17 @@ export default {
   // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
   "requester.jobDetail.acceptance.conflict":
     "This job can no longer be accepted here. Refresh to see the latest status.",
+  // 定位核对（#1901，ADR 0017 / GLOSSARY「Location Mismatch」）：验收两栏
+  // 照片下的距离行。t 不支持插值，{m} / {km} 由代码 split/join 填（写法同
+  // worker.jobs.distance）；估算是没有精确坐标时按 suburb 中心点的估算，
+  // 不判定 Mismatch。标记按译名表译「定位偏离」（terms.ts）。
+  "requester.jobDetail.acceptance.checkDistance.exact.meters":
+    "{m} m from the job address",
+  "requester.jobDetail.acceptance.checkDistance.exact.km":
+    "{km} km from the job address",
+  "requester.jobDetail.acceptance.checkDistance.estimate":
+    "about {km} km (estimated by suburb)",
+  "requester.jobDetail.acceptance.checkDistance.mismatch": "Location Mismatch",
   // 验收卡里的打回表单（#768，GLOSSARY「Rework」）：理由 + 多选照片，
   // 提交后 Assignment 进入 Rework（Worker 重做后再交完工凭证）。照片
   // 错误文案与 Worker 完工表单共用 worker.assignment.error.photo.*。
