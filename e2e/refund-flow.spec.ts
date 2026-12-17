@@ -20,6 +20,7 @@ import {
   type StubRefundRequest,
 } from "./support/external-api-stub";
 import { login } from "./support/login";
+import { switchLang } from "./support/lang";
 import { fullPageScreenshot } from "./support/screenshot";
 
 const REQUESTER_PHONE = "+64210000001";
@@ -214,6 +215,51 @@ async function expectRefundCardRows(
 }
 
 /**
+ * Grab 前取消的单的「发布时金额」卡（#1412）：按 h2 标题定位、先断言唯一，
+ * 再断言两行金额等于付款记录的 price / fee，卡内没有合计标签。价格 12000
+ * 时 Service Fee 630 与退款金额相同，只能按卡断言。
+ */
+async function expectPublishAmountsCard(
+  page: Page,
+  paid: { price: number; fee: number },
+  labels: { title: string; jobPrice: string; serviceFee: string; total: string },
+): Promise<void> {
+  const heading = page.getByRole("heading", {
+    name: labels.title,
+    exact: true,
+  });
+  await expect(heading).toHaveCount(1);
+  const card = heading.locator("..");
+  await expect(
+    card.getByText(labels.jobPrice, { exact: true }).locator(".."),
+  ).toContainText(nzd(paid.price));
+  await expect(
+    card.getByText(labels.serviceFee, { exact: true }).locator(".."),
+  ).toContainText(nzd(paid.fee));
+  await expect(card.getByText(labels.total)).toHaveCount(0);
+  await expect(page.getByText(labels.total, { exact: true })).toHaveCount(0);
+}
+
+/** 当前视口（PC）与 390 宽度各截一张整页图，截完恢复原视口。 */
+async function screenshotDesktopAndPhone(
+  page: Page,
+  name: string,
+  lang: string,
+): Promise<void> {
+  await fullPageScreenshot(page, `test-results/${name}-desktop-${lang}.png`);
+  const original = page.viewportSize();
+  if (!original) {
+    throw new Error("screenshotDesktopAndPhone 需要固定视口");
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  try {
+    await fullPageScreenshot(page, `test-results/${name}-390-${lang}.png`);
+  } finally {
+    await page.setViewportSize(original);
+  }
+}
+
+/**
  * 再推进一次不重复退款。同一毫秒内 advanceToNow 直接返回（测不到去
  * 重）：先等时钟越过上次推进时间；推进后核对上次推进时间变大了（规则
  * 又执行了一轮）、桩上这张单的退款请求一条没多。
@@ -313,6 +359,36 @@ test("取消后退款：详情页取消先显示 Refund processing → 推进一
     page,
     "test-results/refund-flow-1875-2-cancel-refunded-desktop-en.png",
   );
+  // 发布时金额卡（#695 拆 4d-4，#1412）：在「Refunded」卡之外另列发布
+  // 那一刻的 Job 价格与 Service Fee（付款记录的金额），卡内没有合计。
+  // 生产构建下 PC 与 390 宽度、en 与 zh-CN 各截一张（#695 的要求）。
+  await expectPublishAmountsCard(page, paid, {
+    title: "Amount at publish",
+    jobPrice: "Job price",
+    serviceFee: "Service Fee",
+    total: "Total due",
+  });
+  await screenshotDesktopAndPhone(
+    page,
+    "refund-flow-1412-amount-at-publish",
+    "en",
+  );
+  await switchLang(page, "zh-CN", `/requester/jobs/${job.id}`);
+  await expect(statusBadge(page, "已取消")).toBeVisible();
+  await expectPublishAmountsCard(page, paid, {
+    title: "发布时金额",
+    jobPrice: "工单价格",
+    serviceFee: "平台服务费",
+    total: "合计应付",
+  });
+  await screenshotDesktopAndPhone(
+    page,
+    "refund-flow-1412-amount-at-publish",
+    "zh-CN",
+  );
+  // 换回 en：users.lang 落库，后面的用例按英文文案断言。
+  await switchLang(page, "en", `/requester/jobs/${job.id}`);
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Cancel job" }),
   ).toHaveCount(0);
