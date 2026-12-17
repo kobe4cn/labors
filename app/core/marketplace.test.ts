@@ -10146,6 +10146,20 @@ describe("reject：Requester 打回完工（#102）", () => {
         disputed: true,
       },
     ]);
+
+    // 第二次打回进 Dispute（#1781）：Requester 一侧收到 disputeOpened，
+    // Worker 已经在上面收到 evidenceRejected{disputed:true}，不重复发
+    const disputeEvents = notifier.items.filter(
+      (n) => n.event.kind === "disputeOpened",
+    );
+    expect(disputeEvents.map((n) => n.userId)).toEqual(["r1"]);
+    expect(disputeEvents.map((n) => n.event)).toEqual([
+      {
+        kind: "disputeOpened",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+      },
+    ]);
   });
 
   it("打回被拒不发 evidenceRejected：照片超限、连打两次、checkedIn 跳步都一条不发（#1176）", async () => {
@@ -14439,5 +14453,317 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     } finally {
       error.mockRestore();
     }
+  });
+});
+
+describe("站内通知 disputeOpened（#1781）", () => {
+  // 只数本票的事件：造数阶段的 grab / evidenceRejected 等通知也在 items 里
+  const disputeEvents = (notifier: FakeNotifier) =>
+    notifier.items.filter((n) => n.event.kind === "disputeOpened");
+
+  it("Worker 发起 Dispute：Requester 一侧与 Worker 各一条 disputeOpened，事件带 jobId、assignmentId，不发短信", async () => {
+    const { marketplace, notifier, sms, rejected } = await rejectedAssignment();
+
+    const disputed = await marketplace.raiseDispute("w1", rejected.id);
+    expect(disputed.status).toBe("disputed");
+
+    const events = disputeEvents(notifier);
+    expect(events.map((n) => n.userId)).toEqual(["r1", "w1"]);
+    // 事件逐字段核对（多余字段由 tsc 与 notifier 按 kind 挑字段挡）
+    expect(events.map((n) => n.event)).toEqual([
+      {
+        kind: "disputeOpened",
+        jobId: rejected.jobId,
+        assignmentId: rejected.id,
+      },
+      {
+        kind: "disputeOpened",
+        jobId: rejected.jobId,
+        assignmentId: rejected.id,
+      },
+    ]);
+    // 不发短信（#1781：Dispute 通知只走站内）
+    expect(sms.sent).toEqual([]);
+  });
+
+  it("raiseDispute 被拒（不是本单 Worker、已进过 Dispute）不发 disputeOpened", async () => {
+    const { marketplace, notifier, rejected } = await rejectedAssignment();
+
+    await expect(
+      marketplace.raiseDispute("w2", rejected.id),
+    ).rejects.toThrow(/cannot be disputed/);
+    expect(disputeEvents(notifier)).toHaveLength(0);
+
+    await marketplace.raiseDispute("w1", rejected.id);
+    await expect(
+      marketplace.raiseDispute("w1", rejected.id),
+    ).rejects.toThrow(/cannot be disputed/);
+
+    // 只有成功那一次的两条，失败重试不追加
+    expect(disputeEvents(notifier)).toHaveLength(2);
+  });
+
+  it("48 小时自动 Dispute：满 48 小时给 Requester 一侧与 Worker 各一条，差 1ms 不发；推进过的 Assignment 不重发，不发短信", async () => {
+    const { marketplace, clock, notifier, sms, rejected } =
+      await rejectedAssignment();
+
+    clock.advance(REWORK_WINDOW_MS - 1);
+    await marketplace.advanceToNow();
+    expect(disputeEvents(notifier)).toHaveLength(0);
+
+    clock.advance(5 * 60 * 1000);
+    await marketplace.advanceToNow();
+    const events = disputeEvents(notifier);
+    expect(events.map((n) => n.userId)).toEqual(["r1", "w1"]);
+    expect(events.map((n) => n.event)).toEqual([
+      {
+        kind: "disputeOpened",
+        jobId: rejected.jobId,
+        assignmentId: rejected.id,
+      },
+      {
+        kind: "disputeOpened",
+        jobId: rejected.jobId,
+        assignmentId: rejected.id,
+      },
+    ]);
+
+    // 已是 disputed：重复推进不再发（isReworkExpired 对非 rejected 为 false）
+    clock.advance(60 * 60 * 1000);
+    await marketplace.advanceToNow();
+    expect(disputeEvents(notifier)).toHaveLength(2);
+    expect(sms.sent).toEqual([]);
+  });
+
+  it("48 小时自动 Dispute 的条件更新落空（并发里另一个请求抢先）不发 disputeOpened，推进照常完成", async () => {
+    const { marketplace, clock, repo, notifier, rejected } =
+      await rejectedAssignment();
+    clock.advance(REWORK_WINDOW_MS);
+    // 模拟另一个请求抢先改了状态：条件更新落空返回 undefined
+    const transition = vi
+      .spyOn(repo, "transitionAssignment")
+      .mockResolvedValueOnce(undefined);
+    await marketplace.advanceToNow();
+    // 确实走到了 48 小时自动 Dispute 的那次条件更新，只是落空
+    expect(transition).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "disputed" }),
+      expect.anything(),
+    );
+    expect(disputeEvents(notifier)).toHaveLength(0);
+    expect((await repo.getAssignment(rejected.id))?.status).toBe("rejected");
+  });
+
+  it("48 小时自动 Dispute 时查 Requester 一侧收件人失败：推进照常完成，Worker 照发，只记一条日志", async () => {
+    const { marketplace, clock, repo, notifier, rejected } =
+      await rejectedAssignment();
+    clock.advance(REWORK_WINDOW_MS);
+    vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+      new TypeError("db down"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.advanceToNow();
+      expect(disputeEvents(notifier).map((n) => n.userId)).toEqual(["w1"]);
+      expect(error.mock.calls).toEqual([
+        [`notification disputeOpened ${rejected.id}: TypeError`],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+    expect((await repo.getAssignment(rejected.id))?.status).toBe("disputed");
+  });
+
+  it("第二次打回进 Dispute：Requester 一侧收到一条 disputeOpened，Worker 只有两条 evidenceRejected、没有 disputeOpened", async () => {
+    const { marketplace, notifier, clock, assignment } =
+      await submittedAssignment();
+    const minute = 60 * 1000;
+
+    clock.advance(minute);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "第一次打回", lang: "en" },
+      photos: ["rejection-photo-bytes-1"],
+    });
+    clock.advance(minute);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture("rework-photo-bytes-1"),
+        withCapture("rework-photo-bytes-2"),
+      ],
+      note: { text: "Fixed.", lang: "en" },
+    });
+    clock.advance(minute);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "第二次打回", lang: "en" },
+      photos: ["rejection-photo-bytes-2"],
+    });
+
+    const events = disputeEvents(notifier);
+    // 只发 Requester 一侧；Worker 不重复收（已有 evidenceRejected{disputed:true}）
+    expect(events.map((n) => n.userId)).toEqual(["r1"]);
+    expect(events.map((n) => n.event)).toEqual([
+      {
+        kind: "disputeOpened",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+      },
+    ]);
+    expect(
+      notifier.items.filter((n) => n.event.kind === "evidenceRejected"),
+    ).toHaveLength(2);
+    expect(
+      disputeEvents(notifier).some((n) => n.userId === "w1"),
+    ).toBe(false);
+  });
+
+  it("第一次打回（不进 Dispute）不发 disputeOpened", async () => {
+    const { marketplace, notifier, assignment } = await submittedAssignment();
+
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "第一次打回", lang: "en" },
+      photos: ["rejection-photo-bytes-1"],
+    });
+
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.status,
+    ).toBe("rejected");
+    expect(disputeEvents(notifier)).toHaveLength(0);
+  });
+
+  it("publish 失败不拖垮 raiseDispute：照常转 disputed，两个收件人各记一条日志（kind、id 与错误名，不含错误文本）", async () => {
+    // 前面几步的通知也失败，所以 spy 装在造数之后，只数 Dispute 这两条日志
+    const { marketplace, repo, rejected } = await rejectedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const disputed = await marketplace.raiseDispute("w1", rejected.id);
+      expect(disputed.status).toBe("disputed");
+      expect((await repo.getAssignment(rejected.id))?.status).toBe("disputed");
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+      expect(error.mock.calls[1][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("一个收件人 publish 失败不挡其他收件人：Worker 照常收到，失败方只记一条日志", async () => {
+    // setup 返回的是默认 notifier，断言要用调用方自建的这个实例
+    const failing = new PublishFailsForNotifier(new Set(["r1"]));
+    const { marketplace, rejected } = await rejectedAssignment({
+      notifier: failing,
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.raiseDispute("w1", rejected.id);
+      expect(disputeEvents(failing).map((n) => n.userId)).toEqual(["w1"]);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("publish 失败不拖垮 48 小时自动 Dispute：advanceToNow 照常推进到 disputed，两个收件人各记一条日志", async () => {
+    // 造数阶段的通知也失败，spy 装在造数之后，只数自动 Dispute 这两条日志
+    const { marketplace, repo, clock, rejected } = await rejectedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      clock.advance(REWORK_WINDOW_MS);
+      await marketplace.advanceToNow();
+      expect((await repo.getAssignment(rejected.id))?.status).toBe("disputed");
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+      expect(error.mock.calls[1][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("publish 失败不拖垮第二次打回：打回照常进 disputed，evidenceRejected 与 disputeOpened 各记一条日志", async () => {
+    const { marketplace, repo, clock, assignment } = await submittedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const minute = 60 * 1000;
+    clock.advance(minute);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "第一次打回", lang: "en" },
+      photos: ["rejection-photo-bytes-1"],
+    });
+    clock.advance(minute);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture("rework-photo-bytes-1"),
+        withCapture("rework-photo-bytes-2"),
+      ],
+      note: { text: "Fixed.", lang: "en" },
+    });
+
+    // spy 装在造数之后：只数第二次打回的两条日志（Worker 的
+    // evidenceRejected + Requester 一侧的 disputeOpened）
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      clock.advance(minute);
+      const rejected = await marketplace.reject("r1", assignment.id, {
+        reason: { text: "第二次打回", lang: "en" },
+        photos: ["rejection-photo-bytes-2"],
+      });
+      expect(rejected.status).toBe("disputed");
+      expect((await repo.getAssignment(assignment.id))?.status).toBe(
+        "disputed",
+      );
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification evidenceRejected ${assignment.id}: Error`,
+      );
+      expect(error.mock.calls[1][0]).toBe(
+        `notification disputeOpened ${assignment.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("Organization 名下 Job：disputeOpened 发给发布 Member 与 Worker，不发给 orgId，不发短信", async () => {
+    const { marketplace, notifier, sms, clock, org } = await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    // 签到最早在 Time Window 开始前 1 小时（#1541）：拨到开放时刻
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [withCapture("evidence-photo-bytes-1"), withCapture("evidence-photo-bytes-2")],
+      note: { text: "Done.", lang: "en" },
+    });
+    // 打回命令认 orgId（Assignment 的 requesterId 是 Organization），
+    // 通知的收件人才按 recipientsFor 展开成发布 Member
+    await marketplace.reject(org.id, assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+
+    await marketplace.raiseDispute("w1", assignment.id);
+
+    const events = disputeEvents(notifier);
+    expect(events.map((n) => n.userId)).toEqual(["m1", "w1"]);
+    expect(events.every((n) => n.userId !== org.id)).toBe(true);
+    expect(sms.sent).toEqual([]);
   });
 });

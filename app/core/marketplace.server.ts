@@ -319,6 +319,8 @@ export function getServerDisputes(): Disputes {
       store: getServerDisputeStore(),
       // #657：说明所附照片与 marketplace 共用同一个服务端照片存储
       photos: getServerPhotoStore(),
+      // #1781：Dispute 通知走站内（PostgresNotifier 落库，不发短信）
+      notifier: getServerNotifier(),
     });
   }
   return disputesSingleton;

@@ -606,8 +606,11 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     }));
-    const disputes = createDisputes({ clock, repo, store, photos });
-    return { clock, repo, store, photos, marketplace, disputes };
+    // Dispute 门面的通知走自己的假渠道（与 marketplace 的分开）：断言
+    // escalate / confirmVerdict 发的事件不被 raiseDispute 等造数通知混入
+    const notifier = new FakeNotifier();
+    const disputes = createDisputes({ clock, repo, store, photos, notifier });
+    return { clock, repo, store, photos, marketplace, disputes, notifier };
   }
 
   interface Ctx extends Awaited<ReturnType<typeof setup>> {
@@ -1964,5 +1967,172 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
     expect(await ctx.disputes.badFaithFlagEventsFor("r2")).toEqual([]);
     expect(await ctx.disputes.badFaithFlagEventsFor("bad\u0000id")).toEqual([]);
+  });
+
+  // ---- 站内通知（#1781）：进入 Dispute 发 disputeOpened，裁决确认后发 disputeResolved ----
+  describe("站内通知 disputeOpened / disputeResolved（#1781）", () => {
+    const kindEvents = (notifier: FakeNotifier, kind: "disputeOpened" | "disputeResolved") =>
+      notifier.items.filter((n) => n.event.kind === kind);
+
+    it("escalate 成功：Requester 一侧与 Worker 各一条 disputeOpened，事件带 jobId、assignmentId", async () => {
+      const ctx = await reworkSubmittedCtx();
+      const { disputes, notifier, assignment } = ctx;
+
+      const escalated = await disputes.escalate("r1", ctx.assignmentId);
+      expect(escalated.status).toBe("disputed");
+
+      const events = kindEvents(notifier, "disputeOpened");
+      expect(events.map((n) => n.userId)).toEqual(["r1", "w1"]);
+      expect(events.map((n) => n.event)).toEqual([
+        {
+          kind: "disputeOpened",
+          jobId: assignment.jobId,
+          assignmentId: ctx.assignmentId,
+        },
+        {
+          kind: "disputeOpened",
+          jobId: assignment.jobId,
+          assignmentId: ctx.assignmentId,
+        },
+      ]);
+    });
+
+    it("escalate 被拒不发 disputeOpened：别人的单、没有 Rework 单都一条不发", async () => {
+      // 别人的单（r2 不是本单 Requester）：Access 错，不暴露状态
+      const access = await reworkSubmittedCtx();
+      await expect(
+        access.disputes.escalate("r2", access.assignmentId),
+      ).rejects.toThrow(DisputeAccessError);
+      expect(kindEvents(access.notifier, "disputeOpened")).toHaveLength(0);
+
+      // 没下过 Rework：没有可 escalate 的单
+      const noRework = await disputedCtx();
+      await expect(
+        noRework.disputes.escalate("r1", noRework.assignmentId),
+      ).rejects.toThrow(DisputeStateError);
+      expect(kindEvents(noRework.notifier, "disputeOpened")).toHaveLength(0);
+    });
+
+    it("confirmVerdict 成功：Requester 一侧与 Worker 各一条 disputeResolved；提交裁决后、确认前一条不发", async () => {
+      const ctx = await disputedCtx();
+      const { disputes, notifier, clock, assignmentId, assignment } = ctx;
+
+      await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind: "payWorker",
+      });
+      expect(kindEvents(notifier, "disputeResolved")).toHaveLength(0);
+
+      clock.advance(60_000);
+      const confirmed = await disputes.confirmVerdict(
+        "operator-finance",
+        assignmentId,
+      );
+      expect(confirmed.confirmedBy).toBe("operator-finance");
+
+      const events = kindEvents(notifier, "disputeResolved");
+      expect(events.map((n) => n.userId)).toEqual(["r1", "w1"]);
+      expect(events.map((n) => n.event)).toEqual([
+        {
+          kind: "disputeResolved",
+          jobId: assignment.jobId,
+          assignmentId,
+        },
+        {
+          kind: "disputeResolved",
+          jobId: assignment.jobId,
+          assignmentId,
+        },
+      ]);
+    });
+
+    it("confirmVerdict 后查 Requester 一侧收件人失败：确认照常成功，Worker 照发，只记一条日志", async () => {
+      const ctx = await disputedCtx();
+      const { disputes, notifier, repo, clock, assignmentId } = ctx;
+      await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind: "payWorker",
+      });
+      clock.advance(60_000);
+      vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+        new TypeError("db down"),
+      );
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const confirmed = await disputes.confirmVerdict(
+          "operator-finance",
+          assignmentId,
+        );
+        expect(confirmed.confirmedBy).toBe("operator-finance");
+        expect(
+          kindEvents(notifier, "disputeResolved").map((n) => n.userId),
+        ).toEqual(["w1"]);
+        expect(error.mock.calls).toEqual([
+          [`notification disputeResolved ${assignmentId}: TypeError`],
+        ]);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    it("确认失败不发 disputeResolved：四眼被拒、Rework 裁决不可确认、重复确认都不发", async () => {
+      // 四眼原则：同一人确认自己提交的裁决
+      const fourEyes = await disputedCtx();
+      await fourEyes.disputes.submitMoneyVerdict("operator-1", fourEyes.assignmentId, {
+        kind: "payWorker",
+      });
+      await expect(
+        fourEyes.disputes.confirmVerdict("operator-1", fourEyes.assignmentId),
+      ).rejects.toThrow(DisputeSelfConfirmationError);
+      expect(kindEvents(fourEyes.notifier, "disputeResolved")).toHaveLength(0);
+
+      // Rework 裁决不走确认
+      const rework = await disputedCtx();
+      await rework.store.submitVerdict(rework.assignmentId, {
+        verdictKind: "rework",
+        submittedBy: "operator-1",
+        submittedAt: rework.clock.now(),
+      });
+      await expect(
+        rework.disputes.confirmVerdict("operator-1", rework.assignmentId),
+      ).rejects.toThrow(DisputeStateError);
+      expect(kindEvents(rework.notifier, "disputeResolved")).toHaveLength(0);
+
+      // 重复确认：第一次成功发两条，第二次被拒不再追加
+      const twice = await disputedCtx();
+      await twice.disputes.submitMoneyVerdict("operator-1", twice.assignmentId, {
+        kind: "payWorker",
+      });
+      await twice.disputes.confirmVerdict("operator-finance", twice.assignmentId);
+      expect(kindEvents(twice.notifier, "disputeResolved")).toHaveLength(2);
+      await expect(
+        twice.disputes.confirmVerdict("operator-finance", twice.assignmentId),
+      ).rejects.toThrow(DisputeStateError);
+      expect(kindEvents(twice.notifier, "disputeResolved")).toHaveLength(2);
+    });
+
+    it("不注入 notifier 照常成功：提交并确认裁决不发通知、命令不报错", async () => {
+      const base = await setup();
+      const ctx = await rejectedCtx("r1", base);
+      base.clock.advance(60_000);
+      await base.marketplace.raiseDispute("w1", ctx.assignmentId);
+
+      // 与 setup 里那个分开：不带 notifier 的门面（可选依赖缺省）
+      const disputes = createDisputes({
+        clock: base.clock,
+        repo: base.repo,
+        store: base.store,
+        photos: base.photos,
+      });
+      await disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+        kind: "payWorker",
+      });
+      const confirmed = await disputes.confirmVerdict(
+        "operator-finance",
+        ctx.assignmentId,
+      );
+      expect(confirmed.confirmedBy).toBe("operator-finance");
+      expect((await base.repo.getAssignment(ctx.assignmentId))?.status).toBe(
+        "disputed",
+      );
+    });
   });
 });
