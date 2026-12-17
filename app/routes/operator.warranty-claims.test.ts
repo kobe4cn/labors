@@ -40,13 +40,15 @@ vi.mock("../db/repository.server", async () => {
 // 在 core，不在 fakes）。
 vi.mock("../core/marketplace.server", async () => {
   const { createWarrantyClaims } = await import("../core/warranty-claim");
-  const { FakeClock } = await import("../core/fakes");
+  const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
   return {
     getServerWarrantyClaims: () =>
       createWarrantyClaims({
         clock: new FakeClock(new Date()),
         repo: state.repo!,
         store: claimStore(),
+        // 质保期 Dispute 的照片上传（#1334）
+        photos: new InMemoryPhotoStore(),
       }),
     // 详情页 loader 另查 listByAssignment 判断另派是否被挡（#1698），
     // 与上面共用同一份内存 store。

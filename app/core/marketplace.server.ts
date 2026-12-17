@@ -286,6 +286,9 @@ export function getServerWarrantyClaims(): WarrantyClaims {
       clock: serverClock,
       repo: getServerRepository(),
       store: getServerWarrantyClaimStore(),
+      // 质保期 Dispute 说明所附照片的上传（#1334）：与 marketplace 共用
+      // 同一个照片存储（S3）。
+      photos: getServerPhotoStore(),
     });
   }
   return warrantyClaimsSingleton;

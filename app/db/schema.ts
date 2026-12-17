@@ -46,6 +46,7 @@ import type {
 } from "../core/ports";
 import type {
   WarrantyClaimStatus,
+  WarrantyDisputeVerdictKind,
   WarrantyRecoveryEvent,
   WarrantyRepairStatus,
 } from "../core/warranty-claim";
@@ -627,6 +628,52 @@ export const warrantyRecoveryEvents = pgTable(
   },
   // 按 Worker 查（Reliability 扣分按 Worker 汇总），照 dispute_loss_events。
   (table) => [index("warranty_recovery_events_worker_id_idx").on(table.workerId)],
+);
+
+/**
+ * 质保期 Dispute（#1334，GLOSSARY「Dispute」）：Requester 对质保期内
+ * refused / timedOut 的 Warranty Claim 发起的争议。按 Claim 记录——
+ * 同一个 Assignment 可以有多张 Claim，claim_id 唯一（#432 决定 2A：
+ * 每个 Claim 至多一次）就是「每个 Claim 至多一次」的并发最终防线，
+ * 插入撞 23505 转业务错误。不改 Claim、Assignment 的状态，也不动账本。
+ * 说明 / 照片 / 提交 / 确认几组列的形状照 disputes 表；裁决列（verdict
+ * 只在 refund / reject 两值里，金额为退款上限内的分数）由 #1337 使用，
+ * 本票只建出来。
+ */
+export const warrantyDisputes = pgTable(
+  "warranty_disputes",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    claimId: text("claim_id")
+      .notNull()
+      .unique()
+      .references(() => warrantyClaims.id),
+    assignmentId: text("assignment_id")
+      .notNull()
+      .references(() => assignments.id),
+    // 不设外键，同 warranty_claims.job_id（快照的 Job id，不在 jobs 表
+    // 之外维护引用）。
+    jobId: text("job_id").notNull(),
+    raisedBy: text("raised_by").notNull(),
+    raisedAt: at("raised_at"),
+    statement: jsonb("statement").$type<LocalizedText>().notNull(),
+    photoRefs: jsonb("photo_refs").$type<string[]>().notNull().default([]),
+    verdictKind: text("verdict_kind").$type<WarrantyDisputeVerdictKind>(),
+    /** 裁决退款的金额（分）；只有 verdict_kind = 'refund' 时非空。 */
+    amountCents: bigint("amount_cents", { mode: "number" }),
+    submittedBy: text("submitted_by"),
+    submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+    confirmedBy: text("confirmed_by"),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true, mode: "date" }),
+  },
+  // 存储层兜底（#216）：verdict_kind 只在两种裁决里（NULL = 还没提交）。
+  (table) => [
+    check(
+      "warranty_disputes_verdict_kind_check",
+      sql`${table.verdictKind} in ('refund', 'reject')`,
+    ),
+  ],
 );
 
 /**
