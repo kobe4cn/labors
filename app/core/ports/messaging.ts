@@ -257,7 +257,7 @@ export interface Notifier {
     userId: string,
     page: { limit: number; before?: string },
   ): Promise<NotificationPage>;
-  /** 该用户的未读数。 */
+  /** 该用户的未读数：坏行不计入，与 listFor 同一口径（#1795）。 */
   unreadCount(userId: string): Promise<number>;
   /**
    * 标一条已读：通知不存在或不属于这个用户时返回 false、不改任何
