@@ -69,6 +69,25 @@ describe("originalAmountsFor", () => {
     expect(originalAmountsFor("job-1", undefined, ledger)).toBeNull();
   });
 
+  it("账本里别的 Job 的分录排在前面：只取本单的", () => {
+    // loader 传的是全表账本，别的 Job 的同 memo 分录可能更早写入。
+    const ledger = [
+      entry({
+        memo: "Secured Amount",
+        amount: 50000,
+        jobId: "job-2",
+        to: "SECURED:job-2",
+      }),
+      entry({ memo: "Service Fee", to: "FEE", amount: 2500, jobId: "job-2" }),
+      entry({ memo: "Secured Amount", amount: 12000 }),
+      entry({ memo: "Service Fee", to: "FEE", amount: 630 }),
+    ];
+    expect(originalAmountsFor("job-1", undefined, ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+  });
+
   it("找不到匹配的分录（如只有 Service fee on publish 的旧 memo）：返回 null", () => {
     // seedMyJob 写的 FEE 分录 memo 是 "Service fee on publish"，不是
     // "Service Fee"：回落规则找不到它，不能拿别的分录凑数。
