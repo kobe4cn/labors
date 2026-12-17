@@ -78,6 +78,7 @@ import { PostgresDisputeStore } from "./postgres-dispute-store";
 import { PostgresNotifier } from "./postgres-notifier";
 import { DisputeAlreadyExistsError, type DisputeRecord } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
+import { workerBanContract } from "../core/worker-ban-contract";
 import { notifierContract } from "../core/notifier-contract";
 import {
   createWarrantyClaims,
@@ -548,6 +549,71 @@ describePg("迁移", () => {
     await truncateAll(pool);
   });
 
+  // worker_ban_events 的只追加触发器与 action CHECK（#1937，触发器在
+  // 迁移 0073 里手写，不进 snapshot，只能靠用例锁住）。worker_id 设外键
+  // users：Ban 只针对真实存在的 Worker。
+  it("worker_ban_events 只允许插入：改写与移除都被拒绝；action 与外键由数据库兜底", async () => {
+    await truncateAll(pool);
+    // 外键要真实存在的 Worker：先建人，再直插事件（绕过 core 的路径由
+    // CHECK / 触发器 / 外键兜底，这里验证的正是这层）
+    await pool.query(
+      "INSERT INTO users (id, phone, role, created_at) VALUES ('worker-ban-t', '+64219999901', 'worker', now())",
+    );
+    const insert = (sql: string) =>
+      pool.query(
+        `INSERT INTO worker_ban_events
+           (worker_id, action, operator_id, reason, expires_at, at)
+         VALUES ${sql}`,
+      );
+    // 合法组合：下 Ban（可带到期日）与解除（expires_at 为 NULL）
+    await insert("('worker-ban-t', 'ban', 'operator-1', 'Repeated no-shows', now(), now())");
+    await insert("('worker-ban-t', 'unban', 'operator-2', 'Appeal upheld', NULL, now())");
+    await expect(
+      pool.query(
+        "UPDATE worker_ban_events SET reason = 'rewritten' WHERE action = 'ban'",
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query("DELETE FROM worker_ban_events WHERE action = 'unban'"),
+    ).rejects.toThrow(/append-only/);
+    // 触发器拒的是整条语句，两行原样保留（审计可按 seq 复原）
+    const after = await pool.query(
+      "SELECT seq, worker_id, action, operator_id, reason, expires_at FROM worker_ban_events ORDER BY seq",
+    );
+    expect(after.rows).toHaveLength(2);
+    expect(after.rows[0]).toMatchObject({
+      worker_id: "worker-ban-t",
+      action: "ban",
+      operator_id: "operator-1",
+      reason: "Repeated no-shows",
+    });
+    expect(after.rows[1]).toMatchObject({
+      action: "unban",
+      expires_at: null,
+    });
+    // action 只认 ban / unban
+    await expect(
+      insert("('worker-ban-t', 'flag', 'operator-1', 'x', NULL, now())"),
+    ).rejects.toThrow(/worker_ban_events_action_check/);
+    // worker_id 必须是真实存在的用户（23503）
+    await expect(
+      insert("('ghost-worker', 'ban', 'operator-1', 'x', NULL, now())"),
+    ).rejects.toMatchObject({ code: "23503" });
+    // 对象、操作人、理由、时刻都不能为空（23502）
+    for (const badRow of [
+      "(NULL, 'ban', 'operator-1', 'x', NULL, now())",
+      "('worker-ban-t', 'ban', NULL, 'x', NULL, now())",
+      "('worker-ban-t', 'ban', 'operator-1', NULL, NULL, now())",
+      "('worker-ban-t', 'ban', 'operator-1', 'x', NULL, NULL)",
+    ]) {
+      await expect(insert(badRow)).rejects.toMatchObject({ code: "23502" });
+    }
+    expect(
+      (await pool.query("SELECT count(*)::int AS n FROM worker_ban_events")).rows[0].n,
+    ).toBe(2);
+    await truncateAll(pool);
+  });
+
   // gateway_refund_shortfalls 的表结构（#1036，迁移 0058 由 drizzle-kit 按
   // schema 生成）：这里锁住落到库里的约束——主键是指向 ledger_entries 的
   // 外键、金额列是 bigint 且 NOT NULL；重复写靠主键 + ON CONFLICT DO
@@ -930,6 +996,13 @@ describePg("PostgresRepository 契约", () => {
   });
 
   repositoryContract("PostgresRepository", async () => ({
+    repo: new PostgresRepository(pool),
+    reset: () => truncateAll(pool),
+  }));
+
+  // Worker Ban 同理（app/core/worker-ban-contract.ts，#1937）：InMemory
+  // 侧在 fakes.test.ts。
+  workerBanContract("PostgresRepository Worker Ban", async () => ({
     repo: new PostgresRepository(pool),
     reset: () => truncateAll(pool),
   }));
@@ -1500,6 +1573,65 @@ describePg("getUsersByIds SQL 次数（PG 专属）", () => {
   });
 });
 
+// listWorkersWithBan 的 SQL 形状（#1937，#1101）：运营列表按它一次读出
+// 全部 Worker 及其当前 Ban 状态，这里 spy 连接池证明「一次调用一条 SQL、
+// 不随 Worker 数增长」——每个 Worker 单独查最后一条事件的写法（N+1）会
+// 变红。事件用 max(seq) 子查询 join 出来，没有事件的 Worker 也进结果。
+describePg("listWorkersWithBan SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("三个 Worker（其中一个被 Ban）一次调用只发一条 SQL，Ban 状态正确", async () => {
+    const first = await repo.createUser({ phone: "+64219999911", role: "worker", displayName: "Worker One" });
+    const second = await repo.createUser({ phone: "+64219999912", role: "worker" });
+    const banned = await repo.createUser({ phone: "+64219999913", role: "worker" });
+    const expiresAt = new Date("2026-12-31T00:00:00.000Z");
+    expect(
+      await repo.banWorker({
+        workerId: banned.id,
+        operatorId: "operator-1",
+        reason: "Repeated no-shows",
+        expiresAt,
+        at: GRAB_AT,
+      }),
+    ).toBe(true);
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      const rows = await repo.listWorkersWithBan(GRAB_AT);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(rows.map((r) => r.id).sort()).toEqual(
+        [first.id, second.id, banned.id].sort(),
+      );
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      expect(byId.get(banned.id)?.ban).toEqual({
+        reason: "Repeated no-shows",
+        expiresAt,
+        bannedAt: GRAB_AT,
+        operatorId: "operator-1",
+      });
+      expect(byId.get(first.id)).toEqual({ id: first.id, name: "Worker One", ban: null });
+      expect(byId.get(second.id)).toEqual({ id: second.id, name: null, ban: null });
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // getJobPayments 的 SQL 形状（#1409）：契约只看结果，这里 spy 连接池证明
 // 「一次调用最多一条 SQL、空数组与全是非法 id 时一条都不发」——Requester
 // 列表按它保证一页只查一次、不是 N+1，含 NUL 的串也不会冒成 PG 的
@@ -1919,6 +2051,90 @@ describePg("listOrganizationsForUser SQL 形状与次数（PG 专属）", () => 
     expect(orgs.map((o) => o.id)).toEqual([org.id]);
   });
 });
+
+// listOrganizationMembershipsForUser 的 SQL 形状（#1431）：发布页选择器
+// 的数据源，和 listOrganizationsForUser 一样「userId 形状不对在查库前
+// 就返回空数组、合法调用只发一条 SQL」——授权筛选在 core 内存里做，
+// 不能对每个 Organization 再逐个查成员关系（N+1）。
+describePg(
+  "listOrganizationMembershipsForUser SQL 形状与次数（PG 专属）",
+  () => {
+    let pool: Pool;
+    let repo: PostgresRepository;
+
+    beforeAll(async () => {
+      pool = new Pool({ connectionString: pgTestUrl() });
+      await runMigrations(pool);
+      repo = new PostgresRepository(pool);
+    });
+
+    beforeEach(async () => {
+      await truncateAll(pool);
+    });
+
+    afterAll(async () => {
+      await pool.end();
+    });
+
+    it.each(allMaliciousStrings)(
+      "形状不对的 userId（$label）返回 []，pool.query 一次都没调",
+      async ({ value }) => {
+        const query = vi.spyOn(pool, "query");
+        try {
+          await expect(
+            repo.listOrganizationMembershipsForUser(value),
+          ).resolves.toEqual([]);
+          expect(query).not.toHaveBeenCalled();
+        } finally {
+          query.mockRestore();
+        }
+      },
+    );
+
+    it("库里还有与本人无关的 Organization 时一次调用只发一条 SQL，按加入顺序带回组织行与成员行", async () => {
+      const member = await repo.createUser({
+        phone: "+64211234595",
+        role: "requester",
+      });
+      // 与本人无关的 Organization 先造一批：次数不随 Organization 总数增长。
+      for (const name of ["无关组织甲", "无关组织乙", "无关组织丙"]) {
+        await repo.createOrganization({
+          name,
+          nzbn: "9429035681285",
+          createdAt: new Date("2026-01-09T08:00:00.000Z"),
+        });
+      }
+      const ownOrgNames = ["本人组织甲", "本人组织乙"];
+      for (const name of ownOrgNames) {
+        const org = await repo.createOrganization({
+          name,
+          nzbn: "9429035681286",
+          createdAt: new Date("2026-01-09T09:00:00.000Z"),
+        });
+        await repo.addOrganizationMember({
+          orgId: org.id,
+          userId: member.id,
+          role: "admin",
+        });
+      }
+      const query = vi.spyOn(pool, "query");
+      try {
+        const memberships = await repo.listOrganizationMembershipsForUser(
+          member.id,
+        );
+        expect(memberships.map((m) => m.organization.name)).toEqual(
+          ownOrgNames,
+        );
+        expect(
+          memberships.every((m) => m.member.userId === member.id),
+        ).toBe(true);
+        expect(query).toHaveBeenCalledTimes(1);
+      } finally {
+        query.mockRestore();
+      }
+    });
+  },
+);
 
 // clearAssignmentLocations 的 8 列必须全部置 NULL（#462）：读回路径
 // assignmentFromRow 是「四列全非 NULL 才算有定位」，只清一部分列时读回
@@ -2938,6 +3154,67 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     expect(after.filter((j) => j?.status === "open")).toHaveLength(1);
     // 已持有的 1 张 + 成功的那张
     expect(await repo.listAssignments()).toHaveLength(2);
+  });
+
+  it("banWorker 先拿同一 Worker 的 advisory lock 再读最后一条事件（#1937）：锁被别的事务占着时阻塞、不同 Worker 不受影响，锁释放后照常完成", async () => {
+    // 并发两次下 Ban 的「恰好一次成功」在契约用例里（PG 上常常不交错，
+    // 去掉锁也可能过）；这里用另一条连接确定性地占住同一把锁，断言
+    // banWorker 真的在等它——去掉 pg_advisory_xact_lock(BANW,
+    // hashtext(workerId)) 这条就变红（写法照 claimJob 的 #479 用例）。
+    const worker = await repo.createUser({
+      phone: "+64219999902",
+      role: "worker",
+    });
+    const other = await repo.createUser({
+      phone: "+64219999903",
+      role: "worker",
+    });
+    const holder = await pool.connect();
+    let released = false;
+    try {
+      await holder.query("BEGIN");
+      // 命名空间与实现的 WORKER_BAN_LOCK_NAMESPACE（"BANW"）一致
+      await holder.query("SELECT pg_advisory_xact_lock($1::int, hashtext($2))", [
+        0x4241_4e57,
+        worker.id,
+      ]);
+
+      let settled = false;
+      const pending = repo
+        .banWorker({
+          workerId: worker.id,
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: GRAB_AT,
+        })
+        .finally(() => {
+          settled = true;
+        });
+      // 不同 Worker 的锁键不同，不被这把锁挡住
+      expect(
+        await repo.banWorker({
+          workerId: other.id,
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: GRAB_AT,
+        }),
+      ).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      expect(await repo.listWorkerBanEvents(worker.id)).toEqual([]);
+
+      await holder.query("ROLLBACK");
+      released = true;
+      expect(await pending).toBe(true);
+      expect(await repo.listWorkerBanEvents(worker.id)).toHaveLength(1);
+    } finally {
+      if (!released) {
+        await holder.query("ROLLBACK");
+      }
+      holder.release();
+    }
   });
 });
 

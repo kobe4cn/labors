@@ -215,6 +215,39 @@ export async function moveJobStartToSoon(
 }
 
 /**
+ * 给一张 Job 补四个坐标（#1912）：发布夹具不带坐标（jobs 表四个坐标列
+ * 可空），「页面与 .data 不出现坐标数值」一类断言要先补上坐标才有东西
+ * 可锁。只给用例里不进抢单 / 签到流程的单补——带坐标的 Job 被签到时，
+ * 定位核对（ADR 0017 / #1901）会拿坐标当目标，共用发布夹具不能动。
+ * 行数按「Job 是否存在」解释：没改到行抛错，照 moveJobStartToSoon 的写法。
+ */
+export async function setJobCoords(
+  jobId: string,
+  coords: {
+    addressLat: number;
+    addressLng: number;
+    dropoffLat: number;
+    dropoffLng: number;
+  },
+): Promise<void> {
+  const result = await pool.query(
+    `update jobs set
+       address_lat = $2, address_lng = $3, dropoff_lat = $4, dropoff_lng = $5
+     where id = $1`,
+    [
+      jobId,
+      coords.addressLat,
+      coords.addressLng,
+      coords.dropoffLat,
+      coords.dropoffLng,
+    ],
+  );
+  if (result.rowCount !== 1) {
+    throw new Error(`setJobCoords 没有改到 Job（rowCount=${result.rowCount}）`);
+  }
+}
+
+/**
  * 组装走真实命令的 Disputes 门面（#824 的 Rework 支线夹具用）：依赖注入
  * 与 marketplace() 同一套（repo、真实墙钟、同一个 S3 桩），store 用
  * PostgresDisputeStore——与服务端 getServerDisputes 同一个表。

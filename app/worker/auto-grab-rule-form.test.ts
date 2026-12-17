@@ -730,3 +730,168 @@ describe("parseAutoGrabRuleForm × 恶意输入用例集", () => {
     });
   });
 });
+
+// ---- 启停开关（#1908）：parseAutoGrabEnabled 与 decideAutoGrabEnabled ----
+
+import {
+  decideAutoGrabEnabled,
+  parseAutoGrabEnabled,
+} from "./auto-grab-rule-form";
+import type { AutoGrabEligibility } from "../core/auto-grab-eligibility";
+
+describe("parseAutoGrabEnabled：启停开关（#1908）", () => {
+  it("字段缺省（checkbox 没勾，不随表单提交）：requested false", () => {
+    expect(parseAutoGrabEnabled(validForm())).toEqual({
+      ok: true,
+      requested: false,
+    });
+  });
+
+  it("恰好一个 \"on\"：requested true", () => {
+    const form = validForm();
+    form.set("enabled", "on");
+    expect(parseAutoGrabEnabled(form)).toEqual({ ok: true, requested: true });
+  });
+
+  it("同名提交两次（File / 非字符串模拟之一，nonStrings 塞不进 FormData）：invalid", () => {
+    const form = validForm();
+    form.set("enabled", "on");
+    form.append("enabled", "on");
+    expect(parseAutoGrabEnabled(form)).toEqual({ ok: false });
+  });
+
+  it("File 条目（非字符串模拟，写法同本文件的 malicious 输入段）：invalid", () => {
+    const form = validForm();
+    form.set("enabled", new File(["x"], "oops.txt"));
+    expect(parseAutoGrabEnabled(form)).toEqual({ ok: false });
+  });
+
+  // 除了恰好一个 "on" 之外的一切字符串都 invalid（照
+  // app/test/malicious-inputs.test.ts：每类一个 it.each，不再抄用例）。
+  describe.each([
+    ["controlChars", controlChars],
+    ["slashBackslash", slashBackslash],
+    ["nonAsciiLookalikes", nonAsciiLookalikes],
+    ["emptyAndLong", emptyAndLong],
+  ] as const)("%s", (name, cases) => {
+    it.each(cases)("$label：invalid", ({ value }) => {
+      const form = validForm();
+      form.set("enabled", value);
+      expect(parseAutoGrabEnabled(form)).toEqual({ ok: false });
+    });
+  });
+
+  it("看起来像开的其他写法（true / 1 / ON / 带空白）：invalid", () => {
+    for (const value of ["true", "1", "ON", "yes", " on", "on "]) {
+      const form = validForm();
+      form.set("enabled", value);
+      expect(parseAutoGrabEnabled(form)).toEqual({ ok: false });
+    }
+  });
+});
+
+describe("decideAutoGrabEnabled：启停决定（#1908）", () => {
+  // requested × stored × {ok, newcomer, reliabilityLow} 全部 12 种组合。
+  // 唯一拒绝：没资格 + 要启用 + 原来没启用；其余按表单的值保存
+  // （已暂停可停用；已暂停保存其他字段开关保持开）。
+  const CASES: {
+    name: string;
+    requested: boolean;
+    stored: boolean;
+    eligibility: AutoGrabEligibility;
+    expected:
+      | { ok: true; enabled: boolean }
+      | { ok: false; reason: "newcomer" | "reliabilityLow" };
+  }[] = [
+    {
+      name: "有资格 要开 原来关：开",
+      requested: true,
+      stored: false,
+      eligibility: { ok: true },
+      expected: { ok: true, enabled: true },
+    },
+    {
+      name: "有资格 不开 原来关：关",
+      requested: false,
+      stored: false,
+      eligibility: { ok: true },
+      expected: { ok: true, enabled: false },
+    },
+    {
+      name: "有资格 要开 原来开：开",
+      requested: true,
+      stored: true,
+      eligibility: { ok: true },
+      expected: { ok: true, enabled: true },
+    },
+    {
+      name: "有资格 不开 原来开：关",
+      requested: false,
+      stored: true,
+      eligibility: { ok: true },
+      expected: { ok: true, enabled: false },
+    },
+    {
+      name: "newcomer 要开 原来关：拒绝 newcomer",
+      requested: true,
+      stored: false,
+      eligibility: { ok: false, reason: "newcomer" },
+      expected: { ok: false, reason: "newcomer" },
+    },
+    {
+      name: "newcomer 不开 原来关：关（没资格也可以保持关）",
+      requested: false,
+      stored: false,
+      eligibility: { ok: false, reason: "newcomer" },
+      expected: { ok: true, enabled: false },
+    },
+    {
+      name: "newcomer 要开 原来开：保持开（已暂停保存其他字段）",
+      requested: true,
+      stored: true,
+      eligibility: { ok: false, reason: "newcomer" },
+      expected: { ok: true, enabled: true },
+    },
+    {
+      name: "newcomer 不开 原来开：关（已暂停可以停用）",
+      requested: false,
+      stored: true,
+      eligibility: { ok: false, reason: "newcomer" },
+      expected: { ok: true, enabled: false },
+    },
+    {
+      name: "reliabilityLow 要开 原来关：拒绝 reliabilityLow",
+      requested: true,
+      stored: false,
+      eligibility: { ok: false, reason: "reliabilityLow" },
+      expected: { ok: false, reason: "reliabilityLow" },
+    },
+    {
+      name: "reliabilityLow 不开 原来关：关",
+      requested: false,
+      stored: false,
+      eligibility: { ok: false, reason: "reliabilityLow" },
+      expected: { ok: true, enabled: false },
+    },
+    {
+      name: "reliabilityLow 要开 原来开：保持开",
+      requested: true,
+      stored: true,
+      eligibility: { ok: false, reason: "reliabilityLow" },
+      expected: { ok: true, enabled: true },
+    },
+    {
+      name: "reliabilityLow 不开 原来开：关",
+      requested: false,
+      stored: true,
+      eligibility: { ok: false, reason: "reliabilityLow" },
+      expected: { ok: true, enabled: false },
+    },
+  ];
+
+  it.each(CASES)("$name", ({ requested, stored, eligibility, expected }) => {
+    expect(decideAutoGrabEnabled({ requested, stored, eligibility })).toEqual(
+      expected,
+    );
+  });
+});
