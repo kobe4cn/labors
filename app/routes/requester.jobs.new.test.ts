@@ -72,7 +72,6 @@ vi.mock("../db/repository.server", async () => {
 vi.mock("../address/address-lookup.server", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../address/address-lookup.server")>();
-  const { FakeAddressLookup } = await import("../core/fakes");
   return {
     ...actual,
     getServerAddressLookup: () =>
