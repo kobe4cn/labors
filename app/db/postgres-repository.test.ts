@@ -1614,6 +1614,96 @@ describePg("clearJobCoordinates SQL 次数（PG 专属）", () => {
   });
 });
 
+// listGatewayRefundOutcomes 的 SQL 次数（#1873）：契约只看结果，这里 spy
+// 连接池证明「两张表各最多一条 SQL、空数组与全是非法 id 时一条都不发」
+// ——Requester 详情页按 Job 一次取回退款与差额记录，查询次数不随全表
+// 记录数增长（#1101）。
+describePg("listGatewayRefundOutcomes SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("空数组不发 SQL；两个 Job 一次调用两张表各一条 SQL", async () => {
+    const refundEntry = await repo.appendLedgerEntry({
+      at: new Date("2026-01-01T08:00:00.000Z"),
+      from: "SECURED:job-1",
+      to: "REQUESTER:requester-1",
+      amount: 12_345,
+      jobId: "job-1",
+      memo: "Refund Secured Amount",
+    });
+    await repo.recordGatewayRefund({
+      ledgerEntryId: refundEntry.id,
+      jobId: "job-1",
+      paymentIntentId: "pi_test_1",
+      amount: 12_345,
+      reference: "refund-1",
+    });
+    const shortfallEntry = await repo.appendLedgerEntry({
+      at: new Date("2026-01-01T08:00:00.000Z"),
+      from: "SECURED:job-2",
+      to: "REQUESTER:requester-1",
+      amount: 15_000,
+      jobId: "job-2",
+      memo: "Refund Secured Amount",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: shortfallEntry.id,
+      jobId: "job-2",
+      paymentIntentId: "pi_test_2",
+      entryAmount: 15_000,
+      refundedAmount: 10_000,
+      shortfall: 5_000,
+    });
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listGatewayRefundOutcomes([])).toEqual({
+        refunds: [],
+        shortfalls: [],
+      });
+      expect(query).not.toHaveBeenCalled();
+
+      // 全是非法形状的 id（含 NUL 的串会让 PG 抛 invalid byte sequence）
+      // 也不发 SQL，按查无处理
+      expect(
+        await repo.listGatewayRefundOutcomes([
+          "job\u00001",
+          "job/1",
+          "job／1",
+        ]),
+      ).toEqual({ refunds: [], shortfalls: [] });
+      expect(query).not.toHaveBeenCalled();
+
+      const outcomes = await repo.listGatewayRefundOutcomes([
+        "job-1",
+        "job-2",
+        "missing-job",
+      ]);
+      expect(outcomes.refunds).toHaveLength(1);
+      expect(outcomes.refunds[0].ledgerEntryId).toBe(refundEntry.id);
+      expect(outcomes.shortfalls).toHaveLength(1);
+      expect(outcomes.shortfalls[0].ledgerEntryId).toBe(shortfallEntry.id);
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // listWorkerTierInputs 的 SQL 次数（#1611）：契约只看结果，这里 spy 连接池
 // 证明「一次调用固定四条 SQL、不随 Worker 数增长」——发布与加价重开时判
 // 「有没有 Priority 候选」按它保证查库次数固定、不是 N+1。
