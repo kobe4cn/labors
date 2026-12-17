@@ -696,7 +696,7 @@ export function repositoryContract(
       expect(await repo.getJob(untouched.id)).toEqual(untouched);
     });
 
-    it("clearJobCoordinates 重复调用返回 0，数据不变；空数组返回 0、不发查询；不存在的 id 不报错（#1831）", async () => {
+    it("clearJobCoordinates 重复调用返回 0，数据不变；空数组返回 0；不存在的 id 不报错（#1831）", async () => {
       const saved = await repo.saveJob({
         ...newJob(1),
         addressLat: -36.8485,

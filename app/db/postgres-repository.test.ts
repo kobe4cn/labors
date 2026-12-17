@@ -1569,6 +1569,51 @@ describePg("getJobPayments SQL 次数（PG 专属）", () => {
   });
 });
 
+// clearJobCoordinates 的 SQL 次数（#1831）：契约只看结果，这里 spy 连接池
+// 证明「空数组一条 SQL 都不发、一次调用只发一条 SQL」——定位清理的查库
+// 次数不随 Job 数量增长。
+describePg("clearJobCoordinates SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("空数组返回 0 且不发 SQL；两张带坐标的 Job 加一个不存在的 id 只发一条 SQL、返回 2", async () => {
+    const coordinates = {
+      addressLat: -36.8485,
+      addressLng: 174.7633,
+      dropoffLat: -36.8981,
+      dropoffLng: 174.9135,
+    };
+    const first = await repo.saveJob({ ...openJob("坐标清理甲"), ...coordinates });
+    const second = await repo.saveJob({ ...openJob("坐标清理乙"), ...coordinates });
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.clearJobCoordinates([])).toBe(0);
+      expect(query).not.toHaveBeenCalled();
+
+      expect(
+        await repo.clearJobCoordinates([first.id, second.id, "missing-job"]),
+      ).toBe(2);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // listWorkerTierInputs 的 SQL 次数（#1611）：契约只看结果，这里 spy 连接池
 // 证明「一次调用固定四条 SQL、不随 Worker 数增长」——发布与加价重开时判
 // 「有没有 Priority 候选」按它保证查库次数固定、不是 N+1。
