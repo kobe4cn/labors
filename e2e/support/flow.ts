@@ -87,6 +87,10 @@ export async function publishE2eJob(
   // 内容翻译（#807）：中文标题 / 描述的单走这里（描述 lang 标 zh-CN，
   // 英文界面的阅读者打开时语言不同）；不传时用默认英文描述。
   description?: LocalizedText,
+  // 取货地址的 suburb / city（#1829）：默认仍是 Mount Wellington（离
+  // 种子 Worker 的常驻 Ōtāhuhu 约 3.5 km）；排序用例传 Ōtāhuhu 发一张
+  // 更近的单。street / postcode 固定——Grab 前不进 Worker 视图（#164）。
+  address?: { suburb: string; city: string },
 ): Promise<Job> {
   // #479：同一 Worker 抢两张 Time Window 重叠的单会被 Core 拦截，每张
   // 发布的单按序号错开 3 小时（每张 2 小时，首尾不相接），主链路里
@@ -105,6 +109,7 @@ export async function publishE2eJob(
     },
     requiredCredentials,
     description,
+    address,
   );
 }
 
@@ -157,6 +162,8 @@ function publishMainFlowJob(
   timeWindow: { start: Date; end: Date },
   requiredCredentials?: string[],
   description: LocalizedText = en("Job published by the e2e main-flow fixture."),
+  // 取货地址的 suburb / city（#1829），可选：默认仍是 Mount Wellington。
+  address?: { suburb: string; city: string },
 ): Promise<Job> {
   return marketplace().publishJob({
     requesterId,
@@ -166,14 +173,15 @@ function publishMainFlowJob(
     categoryId,
     timeWindow,
     // 地址（#387）：Worker 命令按可见性过滤，没地址 / 查不到 suburb 的
-    // Job 种子 Worker 看不到。Mount Wellington 距种子资料的常驻
+    // Job 种子 Worker 看不到。默认 Mount Wellington 距种子资料的常驻
     // Ōtāhuhu 中心点约 3.5 km（suburb 中心点估算，#1828 列表距离的单测
-    // 口径），半径 50km 内，全部可见。street 不进 Worker 的
+    // 口径），半径 50km 内，全部可见；调用方可换 suburb / city（#1829，
+    // 要在 50km 服务半径内）。street / postcode 不进 Worker 的
     // 抢单前视图（#164），取值无所谓。
     address: {
       street: "1 Smoke Test Lane",
-      suburb: "Mount Wellington",
-      city: "Auckland",
+      suburb: address?.suburb ?? "Mount Wellington",
+      city: address?.city ?? "Auckland",
       postcode: "1060",
     },
     // 送货字段（#474）：delivery 类必填（#329 的 0 天质保用例经这里

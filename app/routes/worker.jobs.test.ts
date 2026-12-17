@@ -2,7 +2,8 @@
 // /login?redirectTo=…，Requester / Operator 403（布局 loader 与页面 loader
 // 并行跑，本页必须自己挡，app/routes.ts 注释）；可抢列表只含 open 单，
 // 字段逐个下发，时间窗在服务端格式化成展示串，地址按查看者裁剪（Grab
-// 前只有区 / 城市，#164，不下发 street / postcode），按开始时间升序；
+// 前只有区 / 城市，#164，不下发 street / postcode），默认按开始时间升序、
+// ?sort=distance 按距离由近到远（#1829，非法值回落，选择只记在 URL）；
 // 每行带 requesterRating 聚合 { average, count }（#490，不带评分人 id，
 // 同一 Requester 只查一次）。#808：卡片标题按阅读者语言带译文
 //（translatedTitle，同语言 / 翻译失败（记 `console.error`）都不带、
@@ -62,9 +63,11 @@ async function loadIndex() {
 
 function jobsLoaderArgs(
   headers: Record<string, string> = {},
+  /** ?sort= 之类的查询串（含问号），默认不带。 */
+  query = "",
 ): Route.LoaderArgs {
   return {
-    request: new Request("http://x/worker/jobs", { headers }),
+    request: new Request(`http://x/worker/jobs${query}`, { headers }),
     params: {},
     context: {},
   } as Route.LoaderArgs;
@@ -394,6 +397,61 @@ describe("/worker/jobs loader：可抢列表", () => {
       "House cleaning",
       later.title,
     ]);
+  });
+
+  // #1829：?sort=distance 按距离由近到远（排序键是命令层的原始
+  // toJobKm，suburb 中心点估算），非法值回落按开始时间；返回的 sort
+  // 告诉页面当前选中项（切换条高亮用）。
+  describe("排序（#1829）", () => {
+    /** 两张单：先发的开始早、在 Mt Wellington（默认地址，约 3.5 km）；
+     *  后发的开始晚、改到 worker-1 常驻的 Ōtāhuhu（<1 km）。 */
+    async function seedFarEarlyAndNearLate(): Promise<[Job, Job]> {
+      const earlierFar = await seedOpenJob(workerRouteState.repo!);
+      const laterNear = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot: 1,
+      });
+      await workerRouteState.repo!.updateJob({
+        ...laterNear,
+        addressSuburb: "Ōtāhuhu",
+      });
+      return [earlierFar, laterNear];
+    }
+
+    it("?sort=distance：近的排前面（开始更晚也排前面），返回 sort=\"distance\"", async () => {
+      const { loader, commitLogin } = await loadJobs();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const [earlierFar, laterNear] = await seedFarEarlyAndNearLate();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }, "?sort=distance"),
+      )) as { rows: Array<{ id: string }>; sort: string };
+
+      expect(result.sort).toBe("distance");
+      expect(result.rows.map((row) => row.id)).toEqual([
+        laterNear.id,
+        earlierFar.id,
+      ]);
+    });
+
+    it("不带参数与 ?sort=bogus：按开始时间升序（非法值回落），返回 sort=\"start\"", async () => {
+      const { loader, commitLogin } = await loadJobs();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const [earlierFar, laterNear] = await seedFarEarlyAndNearLate();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      for (const query of ["", "?sort=bogus"]) {
+        const result = (await loader(
+          jobsLoaderArgs({ Cookie: cookie }, query),
+        )) as { rows: Array<{ id: string }>; sort: string };
+
+        expect(result.sort).toBe("start");
+        expect(result.rows.map((row) => row.id)).toEqual([
+          earlierFar.id,
+          laterNear.id,
+        ]);
+      }
+    });
   });
 
   it("没有可抢单：返回空列表", async () => {
