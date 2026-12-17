@@ -8,13 +8,18 @@
 // 一张 375px 宽截图。
 //
 // 自成一个文件（写法同 warranty-walkthrough）：账号与 Job 都是本文件专用，
-// 不碰 main-flow 那条共用种子账号的链（worker-1 的在途单数、#1210 写死
-// 行数的 Dispute 列表断言都不受影响）。造数（发布、Grab、打回、重交）走
+// 不碰 main-flow 那条共用种子账号的链（worker-1 的在途单数）。但 Operator
+// Dispute 列表不按人过滤，本文件按字母序排在 main-flow 前面（workers: 1），
+// 这张单进 Dispute 后若不结案会多出一行、改坏 main-flow #1210 写死 1 行
+// 的断言——所以用例末尾提交「全退 Requester」裁决并由第二位 Operator 确认
+// 结案（不走验收：验收产生的 PAYABLE 会改坏 #374 的行数），再从导航回列表
+// 断言这一行已消失。造数（发布、Grab、打回、重交）走
 // flow.ts 的夹具；三个角色的页面动作一律从导航进入，登录后装
 // forbidDirectNavigation，写成 goto 会当场红。
 //
-// 号码 191–193（e2e 里已占用的号段见各 spec 头注释）：发码有 60 秒 / 号码
-// 限频，每个账号整场只登录一次。Worker 页固定 375 宽——票面验收的入口是
+// 号码 191–194（194 是只走命令层确认裁决的第二位 Operator；e2e 里已占用
+// 的号段见各 spec 头注释）：发码有 60 秒 / 号码限频，每个账号整场只登录
+// 一次。Worker 页固定 375 宽——票面验收的入口是
 // 底部导航，确认框截图也在这个宽度；导航在 en 下完成（中文界面导航名会变），
 // 切中文只为断言完工确认框的中文文案（票面引的中文文案里「Job 地址」实际
 // 是「工单地址」，按界面实际文案断言）。
@@ -34,12 +39,14 @@ import { LOCATION_MISMATCH_THRESHOLD_M } from "../app/core/location-check";
 import type { GeoFix, Job } from "../app/core/ports";
 import { moveJobStartToSoon, repo } from "./support/db";
 import {
+  confirmMoneyVerdict,
   grab,
   publishE2eJob,
   PLACEHOLDER_JPEG_PHOTO,
   PLACEHOLDER_PHOTO,
   rejectOnce,
   submitEvidence,
+  submitMoneyVerdict,
 } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -70,6 +77,13 @@ const ACCOUNTS = {
   worker: { id: "worker-1904", phone: "+64210000192", role: "worker" },
   operator: { id: "operator-1904", phone: "+64210000193", role: "operator" },
 } as const;
+// 结案时确认裁决的第二位 Operator（四眼原则：确认人不能是提交人）。只走
+// 命令层、不登录页面，不占发码限频。
+const CONFIRMING_OPERATOR = {
+  id: "operator-1904-confirm",
+  phone: "+64210000194",
+  role: "operator",
+} as const;
 
 let requester: Page;
 let worker: Page;
@@ -90,6 +104,7 @@ test.beforeAll(async ({ browser }) => {
     forbidDirectNavigation(page);
     return page;
   };
+  await repo.createUser(CONFIRMING_OPERATOR);
   requester = await open(ACCOUNTS.requester, DESKTOP);
   operator = await open(ACCOUNTS.operator, DESKTOP);
   worker = await open(ACCOUNTS.worker, MOBILE);
@@ -417,4 +432,23 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
       operator.getByRole("heading", { level: 1, name: JOB_TITLE }),
     ).toBeVisible();
   }
+
+  // ---- 结案：这张单不能留在 Operator Dispute 列表里 ----
+  // 列表不按人过滤（listDisputeRows），本文件按字母序排在 main-flow 前面
+  //（workers: 1），留下一行会改坏 main-flow #1210 写死 1 行的断言。走
+  // flow.ts 夹具结案：operator-1904 提交「全退 Requester」裁决，另一位
+  // Operator（四眼原则）确认，写 resolvedAt，列表不再选中。不用「Rework
+  // → 重交 → 验收」：验收会给没绑银行账户的 worker-1904 记一笔 PAYABLE，
+  // 改坏 main-flow #374「Payables waiting on a bank account」写死的行数；
+  // 全退只记到 REQUESTER 账户，不产生 PAYABLE。从导航回到列表确认这一
+  // 行已经消失。
+  await submitMoneyVerdict(ACCOUNTS.operator.id, assignment.id, {
+    kind: "refundRequester",
+  });
+  await confirmMoneyVerdict(CONFIRMING_OPERATOR.id, assignment.id);
+  await clickNav(operator, /^Operator main navigation$/, /^Dispute$/);
+  await expect(operator).toHaveURL(/\/operator\/disputes$/);
+  await expect(
+    operator.getByRole("link", { name: JOB_TITLE, exact: true }),
+  ).toHaveCount(0);
 });

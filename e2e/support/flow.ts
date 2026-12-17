@@ -492,6 +492,20 @@ export function submitMoneyVerdict(
 }
 
 /**
+ * 另一位 finance Operator 确认已提交的资金类裁决（四眼原则，#1608）：
+ * 分录与 resolvedAt 同一事务落库，Assignment 保持 disputed 但已结案，
+ * Operator Dispute 列表不再选中这一行。确认人不能是提交人本人。给
+ * 排在 main-flow 前面的独立 spec 结案用（#1904）：不结案的单会留在
+ * 不按人过滤的 Dispute 列表里，改坏 #1210 写死行数的断言。
+ */
+export function confirmMoneyVerdict(
+  financeOperatorId: string,
+  assignmentId: string,
+) {
+  return disputes().confirmVerdict(financeOperatorId, assignmentId);
+}
+
+/**
  * Worker 带说明与一张照片发起 Dispute（#658 的 Dispute 照片门禁）：发起
  * Dispute 的页面还没有，走真实的命令层 commandsFor(worker).raiseDispute
  * ——与服务端同一套校验、同一个 S3 桩上传（e2ePhotoStore）、同一张
