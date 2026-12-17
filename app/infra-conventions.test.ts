@@ -1195,8 +1195,45 @@ const ROLE_GRANT_TYPES = [
   "aws_iam_role_policy",
   "aws_iam_role_policy_attachment",
   "aws_iam_policy_attachment",
-  "aws_iam_role_policies_exclusive",
-  "aws_iam_role_policy_attachments_exclusive",
+];
+
+// 去掉 HCL 注释：整行的 # / // 注释，和行尾跟在空白后的 # 注释。不去的话
+// 一行注释掉的 Action = "..." 会被当成真值读进来，后面真正的 Action 读不到。
+function stripHclComments(src: string): string {
+  return src
+    .replace(/^[ \t]*(?:#|\/\/).*$/gm, "")
+    .replace(/[ \t]+#[^"\n]*$/gm, "");
+}
+
+/**
+ * jsonencode({...}) 的体只许 Version 加一个字面 Statement 列表，列表里只许
+ * STATEMENT_BLOCK 认得的 {...} 对象。列表里混进 local.x、merge(...)，或
+ * Statement = concat(...)，那些元素都不会被逐条检查，一律报。
+ */
+function policyShapeViolations(body: string, label: string): string[] {
+  const shape = /^\s*Version\s*=\s*"[^"]*"\s*Statement\s*=\s*\[([\s\S]*)\n {4}\]\s*$/.exec(
+    body,
+  );
+  if (shape === null) {
+    return [
+      `${label}：jsonencode 里只许 Version 与字面的 Statement = [ ... ] 列表（concat / 变量等写法读不出逐条权限）`,
+    ];
+  }
+  const residue = shape[1].replace(STATEMENT_BLOCK, "").replace(/[\s,]/g, "");
+  return residue.length === 0
+    ? []
+    : [
+        `${label}：Statement 列表里只许 { ... } 对象，混进了别的元素（${residue.slice(0, 40)}）`,
+      ];
+}
+
+// aws_iam_role.deploy 全仓只许被这两处引用：它自己的内联策略、outputs 里的
+// ARN 输出。别的地方引用它（托管策略附加、module 入参、别的角色信任策略里
+// Principal = { AWS = aws_iam_role.deploy.arn }、资源策略点名它）都可能给
+// 部署角色扩权，逐类枚举堵不完，改成引用白名单。
+const DEPLOY_ROLE_ALLOWED_REFERENCES = [
+  /\brole\s*=\s*aws_iam_role\.deploy\.id\b/g,
+  /\bvalue\s*=\s*aws_iam_role\.deploy\.arn\b/g,
 ];
 
 /**
@@ -1226,7 +1263,8 @@ function statementValues(statement: string, key: string): string[] {
  * StringEquals 下精确匹配。sub 里含 environment 名，一旦写成 StringLike
  * 或通配，别的 environment 的 workflow 也能 assume 部署角色。
  */
-export function deployRoleTrustViolations(tf: string): string[] {
+export function deployRoleTrustViolations(source: string): string[] {
+  const tf = stripHclComments(source);
   const role = resourceBlocks(tf, "aws_iam_role").find(
     (block) => block.name === "deploy",
   );
@@ -1235,7 +1273,7 @@ export function deployRoleTrustViolations(tf: string): string[] {
   if (trust === undefined) {
     return ["deploy 角色解析不到 assume_role_policy"];
   }
-  const violations: string[] = [];
+  const violations: string[] = policyShapeViolations(trust, "信任策略");
   // 多一条 Statement（比如 Principal = { AWS = "*" } 不带条件）就绕开了
   // 下面对 StringEquals 的检查：信任策略只许一条，主体与动作都写死。
   const trustStatements = [...trust.matchAll(STATEMENT_BLOCK)].map(
@@ -1297,8 +1335,29 @@ export function deployRoleTrustViolations(tf: string): string[] {
  * execution / task 角色且只传给 ECS——部署工作流推镜像、注册任务定义、
  * 跑一次性迁移、更新两个服务，仅此而已。
  */
-export function deployRolePolicyViolations(tf: string): string[] {
+export function deployRolePolicyViolations(source: string): string[] {
+  const tf = stripHclComments(source);
   const grantViolations: string[] = [];
+  const allowedReferenceCount = DEPLOY_ROLE_ALLOWED_REFERENCES.map(
+    (pattern) => [...tf.matchAll(pattern)].length,
+  );
+  const referenceCount = [...tf.matchAll(/\baws_iam_role\.deploy\b/g)].length;
+  if (
+    allowedReferenceCount.some((count) => count > 1) ||
+    referenceCount !==
+      allowedReferenceCount.reduce((sum, count) => sum + count, 0)
+  ) {
+    grantViolations.push(
+      "aws_iam_role.deploy 只许被内联策略 aws_iam_role_policy.deploy 的 role 与 outputs 的 value 各引用一次（别处引用可能给部署角色扩权）",
+    );
+  }
+  // 按角色名字面量挂策略（role = "labors-prod-github-deploy" 或同名模板）
+  // 不经过上面的引用：角色名只许出现在 aws_iam_role.deploy 自己的 name 里。
+  if ([...tf.matchAll(/-github-deploy"/g)].length > 1) {
+    grantViolations.push(
+      "角色名 *-github-deploy 只许在 aws_iam_role.deploy 的 name 里出现一次（别处按名字挂策略会绕过检查）",
+    );
+  }
   for (const type of ROLE_GRANT_TYPES) {
     for (const block of resourceBlocks(tf, type)) {
       if (!/\baws_iam_role\.deploy\b/.test(block.body)) continue;
@@ -1334,6 +1393,11 @@ export function deployRolePolicyViolations(tf: string): string[] {
         .join("\n"),
     )
     .join("\n");
+  for (const block of granters) {
+    for (const match of block.body.matchAll(POLICY_BLOCK)) {
+      grantViolations.push(...policyShapeViolations(match[1], "deploy 策略"));
+    }
+  }
   const statements = [...policy.matchAll(STATEMENT_BLOCK)].map(
     (match) => match[1],
   );
@@ -1390,6 +1454,13 @@ export function deployRolePolicyViolations(tf: string): string[] {
       }
     }
     if (actions.includes("ecs:RunTask")) {
+      if (
+        !/"ecs:cluster"\s*=\s*aws_ecs_cluster\.app\.arn\b/.test(statement)
+      ) {
+        violations.push(
+          "deploy 策略（ecs:RunTask）：缺 ecs:cluster = aws_ecs_cluster.app.arn 条件（否则能在账号内任意 cluster 跑 oneoff）",
+        );
+      }
       for (const resource of resources) {
         if (
           !resource.includes("aws_ecs_task_definition.oneoff.family") ||
@@ -1642,6 +1713,24 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       "  })",
       "}",
     ].join("\n");
+
+  // 一条合规的 PassRole 语句：坏样例里垫着它，保证违规只来自另加的那部分。
+  const PASS_ROLE_STATEMENT = [
+    "      {",
+    '        Effect    = "Allow"',
+    '        Action    = "iam:PassRole"',
+    "        Resource  = [aws_iam_role.execution.arn]",
+    "        Condition = {",
+    '          StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" }',
+    "        }",
+    "      },",
+  ];
+  const GOOD_TRUST_CONDITION = [
+    "          StringEquals = {",
+    '            "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"',
+    '            "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:environment:${var.github_environment}"',
+    "          }",
+  ];
 
   it.each([
     [
@@ -2413,7 +2502,7 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
         "      },",
       ]),
       deployRolePolicyViolations,
-      "execution / task 角色",
+      "Resource 只许 execution / task 角色 ARN",
     ],
     [
       "部署角色 UpdateService 授权到通配",
@@ -2512,7 +2601,7 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
         "      },",
       ]),
       deployRolePolicyViolations,
-      "execution / task 角色",
+      "Resource 只许 execution / task 角色 ARN",
     ],
     [
       "部署角色用 NotAction 配 Resource 通配",
@@ -2598,6 +2687,139 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ),
       deployRoleTrustViolations,
       "Principal",
+    ],
+    [
+      "部署角色块里写 managed_policy_arns",
+      [
+        DEPLOY_POLICY(PASS_ROLE_STATEMENT),
+        'resource "aws_iam_role" "deploy" {',
+        '  managed_policy_arns = ["arn:aws:iam::aws:policy/AdministratorAccess"]',
+        "}",
+      ].join("\n"),
+      deployRolePolicyViolations,
+      "managed_policy_arns",
+    ],
+    [
+      "部署角色另挂一份名字不是 deploy 的内联策略",
+      [
+        DEPLOY_POLICY(PASS_ROLE_STATEMENT),
+        'resource "aws_iam_role_policy" "extra" {',
+        "  role   = aws_iam_role.deploy.id",
+        '  policy = "{}"',
+        "}",
+      ].join("\n"),
+      deployRolePolicyViolations,
+      "aws_iam_role_policy.extra 另挂了权限",
+    ],
+    [
+      "部署角色策略的 Statement 列表混进 local 引用",
+      DEPLOY_POLICY([...PASS_ROLE_STATEMENT, "      local.extra_statement,"]),
+      deployRolePolicyViolations,
+      "混进了别的元素",
+    ],
+    [
+      "部署角色策略的 Statement 用 concat 拼变量",
+      [
+        'resource "aws_iam_role_policy" "deploy" {',
+        "  role = aws_iam_role.deploy.id",
+        "",
+        "  policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = concat(var.extra_statements, [",
+        ...PASS_ROLE_STATEMENT,
+        "    ])",
+        "  })",
+        "}",
+      ].join("\n"),
+      deployRolePolicyViolations,
+      "字面的 Statement",
+    ],
+    [
+      "module 拿部署角色当入参",
+      [
+        DEPLOY_POLICY(PASS_ROLE_STATEMENT),
+        'module "extra_permissions" {',
+        "  role = aws_iam_role.deploy.name",
+        "}",
+      ].join("\n"),
+      deployRolePolicyViolations,
+      "各引用一次",
+    ],
+    [
+      "别的角色信任部署角色（能从部署角色跳过去）",
+      [
+        DEPLOY_POLICY(PASS_ROLE_STATEMENT),
+        'resource "aws_iam_role" "admin" {',
+        "  assume_role_policy = jsonencode({",
+        "    Statement = [{ Effect = \"Allow\", Principal = { AWS = aws_iam_role.deploy.arn }, Action = \"sts:AssumeRole\" }]",
+        "  })",
+        "}",
+      ].join("\n"),
+      deployRolePolicyViolations,
+      "各引用一次",
+    ],
+    [
+      "按角色名字面量给部署角色挂托管策略",
+      [
+        'resource "aws_iam_role" "deploy" {',
+        '  name = "${var.project}-${var.environment}-github-deploy"',
+        "}",
+        DEPLOY_POLICY(PASS_ROLE_STATEMENT),
+        'resource "aws_iam_role_policy_attachment" "by_name" {',
+        '  role       = "labors-prod-github-deploy"',
+        '  policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess"',
+        "}",
+      ].join("\n"),
+      deployRolePolicyViolations,
+      "-github-deploy 只许",
+    ],
+    [
+      "部署角色策略用注释掉的 Action 顶在真正的通配前面",
+      DEPLOY_POLICY([
+        ...PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        # Action = "ecr:GetAuthorizationToken"',
+        '        Action   = "*"',
+        '        Resource = "*"',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "Action 不许通配（*）",
+    ],
+    [
+      "部署角色策略的语句缺 Resource",
+      DEPLOY_POLICY([
+        ...PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect = "Allow"',
+        '        Action = "ecs:DescribeServices"',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "解析不到 Action 或 Resource",
+    ],
+    [
+      "部署角色 RunTask 不限 cluster",
+      DEPLOY_POLICY([
+        ...PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:RunTask"',
+        '        Resource = ["${local.ecs_arn_prefix}:task-definition/${aws_ecs_task_definition.oneoff.family}:*"]',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "ecs:cluster",
+    ],
+    [
+      "部署角色信任策略单条 Statement 但 Action 是 sts:AssumeRole",
+      DEPLOY_ROLE_TRUST(GOOD_TRUST_CONDITION).replace(
+        '"sts:AssumeRoleWithWebIdentity"',
+        '"sts:AssumeRole"',
+      ),
+      deployRoleTrustViolations,
+      "Action 只许",
     ],
     [
       "scheduler 服务没有 lifecycle",
