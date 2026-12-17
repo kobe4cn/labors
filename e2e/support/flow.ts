@@ -91,6 +91,15 @@ export async function publishE2eJob(
   // 种子 Worker 的常驻 Ōtāhuhu 约 3.5 km）；排序用例传 Ōtāhuhu 发一张
   // 更近的单。street / postcode 固定——Grab 前不进 Worker 视图（#164）。
   address?: { suburb: string; city: string },
+  // 取货/送达坐标（#1903）：可选，透传给 publishJob（生产里只由服务端
+  // 按 AddressFinder 地址 id 回查写入）。#1903 的 Worker 提示用例造带
+  // 精确坐标的施工单 / 送货单。
+  coordinates?: {
+    addressLat?: number;
+    addressLng?: number;
+    dropoffLat?: number;
+    dropoffLng?: number;
+  },
 ): Promise<Job> {
   // #479：同一 Worker 抢两张 Time Window 重叠的单会被 Core 拦截，每张
   // 发布的单按序号错开 3 小时（每张 2 小时，首尾不相接），主链路里
@@ -110,6 +119,7 @@ export async function publishE2eJob(
     requiredCredentials,
     description,
     address,
+    coordinates,
   );
 }
 
@@ -164,6 +174,14 @@ function publishMainFlowJob(
   description: LocalizedText = en("Job published by the e2e main-flow fixture."),
   // 取货地址的 suburb / city（#1829），可选：默认仍是 Mount Wellington。
   address?: { suburb: string; city: string },
+  // 取货/送达坐标（#1903），可选：逐字段透传（给了才写键，与
+  // publishJob 的落库一致：两项都有才成对写入由调用方保证）。
+  coordinates?: {
+    addressLat?: number;
+    addressLng?: number;
+    dropoffLat?: number;
+    dropoffLng?: number;
+  },
 ): Promise<Job> {
   return marketplace().publishJob({
     requesterId,
@@ -203,6 +221,19 @@ function publishMainFlowJob(
       : {}),
     // 所需 Credential（#501）：undefined 时整个键不带。
     ...(requiredCredentials !== undefined ? { requiredCredentials } : {}),
+    // 坐标（#1903）：undefined 时整个键不带。
+    ...(coordinates?.addressLat !== undefined
+      ? { addressLat: coordinates.addressLat }
+      : {}),
+    ...(coordinates?.addressLng !== undefined
+      ? { addressLng: coordinates.addressLng }
+      : {}),
+    ...(coordinates?.dropoffLat !== undefined
+      ? { dropoffLat: coordinates.dropoffLat }
+      : {}),
+    ...(coordinates?.dropoffLng !== undefined
+      ? { dropoffLng: coordinates.dropoffLng }
+      : {}),
   });
 }
 
@@ -458,6 +489,20 @@ export function submitMoneyVerdict(
   verdict: { kind: MoneyVerdictKind; workerBps?: number },
 ) {
   return disputes().submitMoneyVerdict(operatorId, assignmentId, verdict);
+}
+
+/**
+ * 另一位 finance Operator 确认已提交的资金类裁决（四眼原则，#1608）：
+ * 分录与 resolvedAt 同一事务落库，Assignment 保持 disputed 但已结案，
+ * Operator Dispute 列表不再选中这一行。确认人不能是提交人本人。给
+ * 排在 main-flow 前面的独立 spec 结案用（#1904）：不结案的单会留在
+ * 不按人过滤的 Dispute 列表里，改坏 #1210 写死行数的断言。
+ */
+export function confirmMoneyVerdict(
+  financeOperatorId: string,
+  assignmentId: string,
+) {
+  return disputes().confirmVerdict(financeOperatorId, assignmentId);
 }
 
 /**

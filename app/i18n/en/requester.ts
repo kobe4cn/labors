@@ -264,6 +264,8 @@ export default {
     "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
   "requester.jobDetail.cancelJob.afterCheckInBody":
     "The worker has checked in. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+  // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
+  "requester.jobDetail.originalAmounts.title": "Amount at publish",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "Refunded",
   // 退款已提交、网关还没退（或差额没退出去）的区（#1875）：标题含

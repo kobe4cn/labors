@@ -7188,6 +7188,133 @@ export function repositoryContract(
       expect(await repo.listOrganizationsForUser(u1.id)).toEqual([second]);
     });
 
+    // #1431：发布页 Organization 选择器的数据源。一次查询同时带回组织行
+    // 与成员行，授权筛选（#1125 paymentLimitFor 的同一条规则）由 core 层
+    // 做，仓库只管按加入顺序给全量成员关系。
+    it("listOrganizationMembershipsForUser 按加入顺序返回 { organization, member }；不属于的不出现，被移出后不再列出（#1431）", async () => {
+      const otherAdmin = await repo.createUser({
+        phone: "+64211234591",
+        role: "requester",
+      });
+      const u1 = await repo.createUser({
+        phone: "+64211234592",
+        role: "requester",
+      });
+      const u2 = await repo.createUser({
+        phone: "+64211234593",
+        role: "requester",
+      });
+
+      // 没有组织：任何组织都不存在时返回空数组。
+      expect(await repo.listOrganizationMembershipsForUser(u1.id)).toEqual([]);
+
+      const first = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681282",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const second = await repo.createOrganization({
+        name: "Alpha Fencing Ltd",
+        nzbn: "9429035681283",
+        createdAt: new Date("2026-01-06T08:00:00.000Z"),
+      });
+      // u1 先进 second（member）、后进 first（admin，另留一个管理员保住
+      // lastAdmin 底线）；u2 哪里都不加。加入顺序故意和组织创建顺序相反，
+      // 按 createdAt 或 org id 排序的实现会在这里变红。
+      const secondMember = await repo.addOrganizationMember({
+        orgId: second.id,
+        userId: u1.id,
+        role: "member",
+      });
+      await repo.addOrganizationMember({
+        orgId: first.id,
+        userId: u1.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: first.id,
+        userId: otherAdmin.id,
+        role: "admin",
+      });
+
+      // 属于多个：按加入顺序返回组织行加成员行，成员行带上角色（调用方
+      // 不用再逐个 getOrganizationMember）；u1 没加入别的组织，它们不出现。
+      expect(await repo.listOrganizationMembershipsForUser(u1.id)).toEqual([
+        { organization: second, member: secondMember },
+        {
+          organization: first,
+          member: { orgId: first.id, userId: u1.id, role: "admin" },
+        },
+      ]);
+      // 组织已存在但 u2 不是任何组织的 Member：仍返回空数组。
+      expect(await repo.listOrganizationMembershipsForUser(u2.id)).toEqual([]);
+
+      // 已授权 Member：成员行带上 paymentLimitCents 键（PG 的 NULL 不放键、
+      // 有值放键），发布页的授权筛选靠的就是这个键。
+      await repo.setOrganizationMemberPaymentLimit(second.id, u1.id, 500_000);
+      expect(
+        (await repo.listOrganizationMembershipsForUser(u1.id))[0]?.member,
+      ).toEqual({ ...secondMember, paymentLimitCents: 500_000 });
+
+      // 被移出（还留着另一个 admin，能删掉）：不再列出。
+      expect(
+        await repo.removeOrganizationMember(first.id, u1.id),
+      ).toBe("removed");
+      expect(
+        (
+          await repo.listOrganizationMembershipsForUser(u1.id)
+        ).map((m) => m.organization.id),
+      ).toEqual([second.id]);
+    });
+
+    it.each(emptyAndLong)(
+      "空串与超长串的 userId（$label）：listOrganizationMembershipsForUser 返回 []，不抛错（#1431）",
+      async ({ value }) => {
+        await expect(
+          repo.listOrganizationMembershipsForUser(value),
+        ).resolves.toEqual([]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "非字符串的 userId（$label）：listOrganizationMembershipsForUser 返回 []，不抛错（#1431）",
+      async ({ value }) => {
+        await expect(
+          repo.listOrganizationMembershipsForUser(value as string),
+        ).resolves.toEqual([]);
+      },
+    );
+
+    // 守卫是 isPlausibleUserId 不是 isValidOrgId：种子账号 id 形如
+    // requester-1，不是 UUID，换成只认 UUID 的守卫会让这类用户永远查出
+    // []（#1431 的 sandcastle:decided 评论选了沿用 isPlausibleUserId）。
+    it("非 UUID 形状的 userId（requester-1 一类）照样查得出所属 Organization（#1431）", async () => {
+      const user = await repo.createUser({
+        id: "requester-publishable-1431",
+        phone: "+64211234594",
+        role: "requester",
+      });
+      const org = await repo.createOrganization({
+        name: "Non UUID User Org",
+        nzbn: "9429035681284",
+        createdAt: new Date("2026-01-08T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: user.id,
+        role: "admin",
+      });
+      const memberships = await repo.listOrganizationMembershipsForUser(
+        user.id,
+      );
+      expect(memberships.map((m) => m.organization.id)).toEqual([org.id]);
+      expect(memberships[0]!.member).toEqual({
+        orgId: org.id,
+        userId: user.id,
+        role: "admin",
+      });
+    });
+
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
       const first: OtpChallenge = {
         phone: "+64211234567",

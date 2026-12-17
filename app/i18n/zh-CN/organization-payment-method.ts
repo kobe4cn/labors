@@ -18,12 +18,18 @@ const zhCN: Record<keyof typeof enOrganizationPaymentMethod, string> = {
   "organizationPaymentMethod.action.bind": "绑定付款方式",
   "organizationPaymentMethod.action.replace": "替换付款方式",
   "organizationPaymentMethod.action.starting": "正在准备…",
+  "organizationPaymentMethod.action.remove": "解绑",
+  "organizationPaymentMethod.action.removing": "正在解绑…",
   "organizationPaymentMethod.setup.submit": "确认绑定",
   "organizationPaymentMethod.setup.submitting": "正在绑定…",
   "organizationPaymentMethod.setup.cancel": "取消",
   "organizationPaymentMethod.gatewayNotConfigured": "付款网关未配置。",
   "organizationPaymentMethod.paymentsUnavailable": "收款未开启。",
   "organizationPaymentMethod.bindSuccess": "绑定成功。",
+  "organizationPaymentMethod.removeSuccess": "解绑成功。",
+  // 提示文案按票的验收标准原文（#1390 的 sandcastle:decided 评论），不带句号。
+  "organizationPaymentMethod.paymentMethodChanged":
+    "付款方式已被更改，请刷新后重试",
   "organizationPaymentMethod.bindFailed": "绑定失败，请核对信息后重试。",
 };
 

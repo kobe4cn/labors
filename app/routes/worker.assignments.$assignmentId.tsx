@@ -83,6 +83,10 @@ import {
   type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import { isPlausibleId } from "../core/ids";
+import {
+  locationCheck,
+  locationCheckTarget,
+} from "../core/location-check";
 import { resolveVariationNoteEn } from "../core/variation-english";
 import { t, type Lang } from "../i18n";
 import {
@@ -485,6 +489,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const now = new Date();
   const checkInOpens = checkInOpensAt(job.timeWindow);
   const canCheckIn = now.getTime() >= checkInOpens.getTime();
+  // 提交前定位核对的对比点（#1903，ADR 0017）：Check-in（送货类是取货）
+  // 与完工（送货类是送达）各一个，用 #1901 的 locationCheckTarget 选点。
+  // 坐标是 restricted 字段，getJob 已按 jobViewFor 裁剪——Worker 看不到
+  // 完整地址时（contact === undefined 是同一规则）这里自然是 null，路由
+  // 不另写状态判断；Job 没存精确坐标也下发 null（只有 suburb 估算不弹框）。
+  // 逐字段下发，不下发整个 Job；弹框只比较，服务端提交逻辑不变。
+  const checkInTarget = locationCheckTarget(job, "checkIn").target ?? null;
+  const evidenceTarget = locationCheckTarget(job, "evidence").target ?? null;
   return {
     lang,
     title: job.title,
@@ -549,6 +561,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     cargoSize,
     cargoWeightKg,
     pickedUpAt,
+    // 提交前定位核对的对比点（#1903）：{ lat, lng } | null，组件在
+    // 浏览器里算距离弹确认框。
+    checkInTarget,
+    evidenceTarget,
     // 聊天入口（#1528）：链接 href 要 assignment.id，从 loader 下发
     //（组件不用 useParams，渲染数据统一走 loader，写法同 requester 详情的
     // jobId）。入口无条件显示：上面已保证只有本单 Worker 能走到这里。
@@ -1184,6 +1200,8 @@ function GeoLocatingForm({
   children,
   submitDisabled = false,
   hint,
+  lang,
+  target = null,
 }: {
   intent: "checkIn" | "evidence";
   submitLabel: string;
@@ -1194,10 +1212,27 @@ function GeoLocatingForm({
   submitDisabled?: boolean;
   /** 禁用原因提示（#1619 可签到时间），渲染在按钮上方；不传不渲染。 */
   hint?: string;
+  /** 弹框文案的语言（#1903 的确认框在本组件里渲染）。 */
+  lang: Lang;
+  /** 提交前定位核对的对比点（#1903）：loader 在 Worker 看得到完整地址
+   *  且 Job 存了精确坐标时下发，null 不核对。拿到定位且精确距离超过
+   *  500 米（Location Mismatch，locationCheck 判定）时先弹确认框：
+   *  确认后照常提交，取消不提交——只提示、不拦截（ADR 0017）。 */
+  target?: { lat: number; lng: number } | null;
 }) {
   const [locating, setLocating] = useState(false);
+  // 确认框的偏离米数（取整后）：null = 不弹框。距离只在浏览器里算，
+  // 只进弹框文案，不进日志。
+  const [mismatchMeters, setMismatchMeters] = useState<number | null>(null);
   const navigation = useNavigation();
   const resubmitRef = useRef(false);
+  // 确认框的确认与取消最后都走 onOpenChange(false)（ConfirmDialog 的
+  // 确认按钮先 onConfirm 再 close）：置标记区分——确认路径不清定位
+  // 字段（提交正在用），取消才清掉这次拿到的定位。
+  const mismatchConfirmedRef = useRef(false);
+  // 确认框的回调里也要拿表单元素（event.currentTarget 只在 handleSubmit
+  // 的同步段有效），Form 的 ref 与它指向同一个元素。
+  const formRef = useRef<HTMLFormElement>(null);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     if (resubmitRef.current) {
@@ -1219,6 +1254,7 @@ function GeoLocatingForm({
     // 把晚到的坐标写进已经提交过的表单。done 由 requestLocation 保证只
     // 调一次，resubmitRef 只置一次 true、只 requestSubmit 一次。
     requestLocation(navigator.geolocation, (position) => {
+      let fix: { lat: number; lng: number } | undefined;
       if (position !== undefined) {
         const { latitude, longitude, accuracy } = position.coords;
         if (
@@ -1239,6 +1275,18 @@ function GeoLocatingForm({
               field.value = value;
             }
           }
+          fix = { lat: latitude, lng: longitude };
+        }
+      }
+      // 定位核对（#1903）：有对比点且拿到定位才算，只有 suburb 估算、
+      // 没定位都直接提交；偏离超过 500 米先弹确认框——locating 保持
+      // true（按钮禁用防重复采集），确认后走下面的提交，取消时复位并
+      // 清掉这次定位。
+      if (fix !== undefined && target !== null) {
+        const check = locationCheck(target, undefined, fix);
+        if (check.kind === "exact" && check.mismatch) {
+          setMismatchMeters(Math.round(check.meters));
+          return;
         }
       }
       setLocating(false);
@@ -1249,31 +1297,83 @@ function GeoLocatingForm({
     });
   };
 
+  /** 确认后的提交（#1903）：定位字段已在采集回调里写好，走与采集回调
+   *  相同的 resubmitRef 放行路径；校验拦下时复位逻辑同上。 */
+  const submitAfterConfirm = () => {
+    setMismatchMeters(null);
+    setLocating(false);
+    const form = formRef.current;
+    if (form === null) return;
+    resubmitRef.current = true;
+    form.requestSubmit();
+    resubmitRef.current = false;
+  };
+
+  /** 取消（按钮 / Esc / 关闭都走 onOpenChange(false)）：不提交，复位
+   *  采集中状态并清掉这次拿到的定位——下次提交重新采集。 */
+  const closeMismatchDialog = () => {
+    setMismatchMeters(null);
+    setLocating(false);
+    const form = formRef.current;
+    if (form !== null) clearLocationFields(form);
+  };
+
   return (
-    <Form
-      method="post"
-      encType="multipart/form-data"
-      onSubmit={handleSubmit}
-      className="flex flex-col gap-4"
-    >
-      <input type="hidden" name="intent" value={intent} />
-      {/* 隐藏定位字段：成功回调里才写值，默认空串视同未提供。 */}
-      <input type="hidden" name="location.lat" />
-      <input type="hidden" name="location.lng" />
-      <input type="hidden" name="location.accuracyM" />
-      <input type="hidden" name="location.capturedAt" />
-      {children}
-      {/* 禁用原因提示（#1619）：说明为什么按钮置灰，写法同上面的定位提示。 */}
-      {hint !== undefined && (
-        <p className="text-[13px] text-muted-foreground">{hint}</p>
-      )}
-      <Button
-        type="submit"
-        disabled={locating || submitDisabled || navigation.state !== "idle"}
+    <>
+      <Form
+        ref={formRef}
+        method="post"
+        encType="multipart/form-data"
+        onSubmit={handleSubmit}
+        className="flex flex-col gap-4"
       >
-        {locating ? locatingLabel : submitLabel}
-      </Button>
-    </Form>
+        <input type="hidden" name="intent" value={intent} />
+        {/* 隐藏定位字段：成功回调里才写值，默认空串视同未提供。 */}
+        <input type="hidden" name="location.lat" />
+        <input type="hidden" name="location.lng" />
+        <input type="hidden" name="location.accuracyM" />
+        <input type="hidden" name="location.capturedAt" />
+        {children}
+        {/* 禁用原因提示（#1619）：说明为什么按钮置灰，写法同上面的定位提示。 */}
+        {hint !== undefined && (
+          <p className="text-[13px] text-muted-foreground">{hint}</p>
+        )}
+        <Button
+          type="submit"
+          disabled={locating || submitDisabled || navigation.state !== "idle"}
+        >
+          {locating ? locatingLabel : submitLabel}
+        </Button>
+      </Form>
+      {/* 偏离确认框（#1903）放在 Form 外面：ConfirmDialog 的按钮不带
+          type，放进表单会被当成提交按钮触发新一次采集。 */}
+      <ConfirmDialog
+        open={mismatchMeters !== null}
+        onOpenChange={(open) => {
+          if (open) return;
+          if (mismatchConfirmedRef.current) {
+            // 确认后的关框：提交已在 onConfirm 里发起，只收掉弹框状态。
+            mismatchConfirmedRef.current = false;
+            setMismatchMeters(null);
+            return;
+          }
+          closeMismatchDialog();
+        }}
+        title={t(lang, "worker.assignment.location.mismatch.title")}
+        confirmLabel={t(lang, "worker.assignment.location.mismatch.confirm")}
+        cancelLabel={t(lang, "worker.assignment.location.mismatch.cancel")}
+        onConfirm={() => {
+          mismatchConfirmedRef.current = true;
+          submitAfterConfirm();
+        }}
+      >
+        <p>
+          {t(lang, "worker.assignment.location.mismatch.body")
+            .split("{m}")
+            .join(String(mismatchMeters ?? 0))}
+        </p>
+      </ConfirmDialog>
+    </>
   );
 }
 
@@ -1391,7 +1491,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, checkInTarget, evidenceTarget } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1937,6 +2037,10 @@ export default function WorkerAssignmentPage() {
                   : "worker.assignment.checkIn.submit",
               )}
               locatingLabel={locatingLabel}
+              lang={lang}
+              // 提交前定位核对（#1903）：施工单对比 Job 地址，送货单
+              // 取货对比取货地址。
+              target={checkInTarget}
               // 未到可签到时间（#1619）：按钮置灰并提示可签到时间；400
               // 打回时提示也显示（showCheckInHint，按钮此刻可用）。
               submitDisabled={!canCheckIn}
@@ -1979,6 +2083,10 @@ export default function WorkerAssignmentPage() {
               intent="evidence"
               submitLabel={t(lang, "worker.assignment.evidence.submit")}
               locatingLabel={locatingLabel}
+              lang={lang}
+              // 提交前定位核对（#1903）：施工单完工对比 Job 地址，送货单
+              // 完工对比送达地址。
+              target={evidenceTarget}
             >
               <Field
                 label={t(lang, "worker.assignment.evidence.photoLabel")}

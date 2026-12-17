@@ -79,6 +79,13 @@ interface RefundCardData {
   serviceFee: { refundedCents: number; processingCents: number };
 }
 
+/** 详情页发布时金额卡（#695 拆 4d-4）下发的数据：只有 Grab 前取消的
+ *  单非 null。 */
+interface OriginalAmountsData {
+  jobPriceCents: number;
+  serviceFeeCents: number;
+}
+
 // 内容翻译（#807）：写法照 assignments.$assignmentId.chat.test.ts——
 // 仓储 mock 模块不导出 getServerPool，不 mock translator 的话 loader 调
 // getServerContentTranslator 会崩。translator / cache 挂在 vi.hoisted
@@ -1382,6 +1389,165 @@ describe("/requester/jobs/:jobId loader：404", () => {
     expect(JSON.stringify(caught)).not.toContain("Not yours");
   });
 
+  // #1912：#1890 给详情页加了取货 / 送达地址，地址（ADR 0017 连坐标都是
+  // 隐私数据）只给有权的人看。别人的送货单带全套地址字段与坐标，页面请求
+  // 与 .data 请求走同一个 loader：都是与不存在的 id 逐字相同的 404
+  //（data(null, ...)），序列化后没有该单的街道与坐标数值。
+  it("别人的送货单（页面请求）：404，抛出的值里不含该单街道与坐标", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await repo.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's fridge delivery",
+      description: { text: "Not yours", lang: "en" },
+      price: 20000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((category) => category.id === "delivery")!,
+      ),
+      addressStreet: "77 Restricted Lane",
+      addressSuburb: "Grey Lynn",
+      addressCity: "Auckland",
+      addressPostcode: "1021",
+      dropoffStreet: "9 Private Way",
+      dropoffSuburb: "Remuera",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1050",
+      addressLat: -36.811111,
+      addressLng: 174.722222,
+      dropoffLat: -36.833333,
+      dropoffLng: 174.804444,
+    });
+    // 否定断言的前提（#1101）：库里确实存了取货 / 送达街道与四个坐标，
+    // fake 丢字段时下面的「不含」不会静默空过。
+    const stored = await repo.getJob(theirs.id);
+    expect(stored?.addressStreet).toBe("77 Restricted Lane");
+    expect(stored?.dropoffStreet).toBe("9 Private Way");
+    expect([
+      stored?.addressLat,
+      stored?.addressLng,
+      stored?.dropoffLat,
+      stored?.dropoffLng,
+    ]).toEqual([-36.811111, 174.722222, -36.833333, 174.804444]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(theirs.id, { Cookie: cookie }),
+      ),
+    );
+    const missing = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs("nonexistent", { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    // 与不存在的 id 是同一个响应（序列化后逐字相同），不区分两者。
+    const serialized = JSON.stringify(caught);
+    expect(serialized).toBe(JSON.stringify(missing));
+    expect(serialized).not.toContain("77 Restricted Lane");
+    expect(serialized).not.toContain("9 Private Way");
+    for (const value of [-36.811111, 174.722222, -36.833333, 174.804444]) {
+      expect(serialized).not.toContain(String(value));
+    }
+  });
+
+  it("别人的送货单（.data 请求）：同样 404，与不存在的 id 同响应，不含该单街道与坐标", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await repo.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's sofa delivery",
+      description: { text: "Not yours", lang: "en" },
+      price: 20000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((category) => category.id === "delivery")!,
+      ),
+      addressStreet: "41 Hidden Court",
+      addressSuburb: "Mount Albert",
+      addressCity: "Auckland",
+      addressPostcode: "1025",
+      dropoffStreet: "6 Secluded Rise",
+      dropoffSuburb: "Mission Bay",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1071",
+      addressLat: -36.855555,
+      addressLng: 174.716666,
+      dropoffLat: -36.822222,
+      dropoffLng: 174.827777,
+    });
+    const stored = await repo.getJob(theirs.id);
+    expect(stored?.addressStreet).toBe("41 Hidden Court");
+    expect(stored?.dropoffStreet).toBe("6 Secluded Rise");
+    expect([
+      stored?.addressLat,
+      stored?.addressLng,
+      stored?.dropoffLat,
+      stored?.dropoffLng,
+    ]).toEqual([-36.855555, 174.716666, -36.822222, 174.827777]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          theirs.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${theirs.id}.data`,
+        ),
+      ),
+    );
+    const missing = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          "nonexistent",
+          { Cookie: cookie },
+          "http://x/requester/jobs/nonexistent.data",
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    const serialized = JSON.stringify(caught);
+    expect(serialized).toBe(JSON.stringify(missing));
+    expect(serialized).not.toContain("41 Hidden Court");
+    expect(serialized).not.toContain("6 Secluded Rise");
+    for (const value of [-36.855555, 174.716666, -36.822222, 174.827777]) {
+      expect(serialized).not.toContain(String(value));
+    }
+  });
+
   it("不存在的 jobId：同样 404（jobs.id 是 text，任意字符串只是查不到）", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     await seedMyJob(workerRouteState.repo!);
@@ -1439,9 +1605,12 @@ describe("/requester/jobs/:jobId loader：404", () => {
     // 与不存在的 id 是同一个响应（序列化后逐字相同），不区分两者。
     expect(JSON.stringify(caught)).toBe(JSON.stringify(missing));
     expect(JSON.stringify(caught)).not.toContain("Garden tidy-up");
+    // #1912：seedOpenJob 的单自带取货地址，非成员拿 404 也拿不到地址。
+    expect(JSON.stringify(caught)).not.toContain("12 Main Street");
+    expect(JSON.stringify(caught)).not.toContain("Mt Wellington");
   });
 
-  it("非成员打开 Organization 的单（.data 请求）：同样 404，与不存在的 id 同响应", async () => {
+  it("非成员打开 Organization 的单（.data 请求）：同样 404，与不存在的 id 同响应，不含该单地址", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const { job } = await seedOrgJob(false);
     const cookie = await commitLogin(new Request("http://x/"), "requester-2");
@@ -1459,9 +1628,11 @@ describe("/requester/jobs/:jobId loader：404", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     expect(JSON.stringify(caught)).toBe(JSON.stringify(missing));
+    expect(JSON.stringify(caught)).not.toContain("12 Main Street");
+    expect(JSON.stringify(caught)).not.toContain("Mt Wellington");
   });
 
-  it("Member 打开 Organization 的单：正常返回该单内容与 Organization 名", async () => {
+  it("Member 打开 Organization 的单：正常返回该单内容、Organization 名与取货地址", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const { org, job } = await seedOrgJob(true);
     const cookie = await commitLogin(new Request("http://x/"), "requester-2");
@@ -1473,12 +1644,16 @@ describe("/requester/jobs/:jobId loader：404", () => {
       status: string;
       organizationName: string | null;
       jobPriceCents: number;
+      pickupAddress: string | null;
     };
 
     expect(data.title).toBe("Garden tidy-up");
     expect(data.status).toBe("open");
     expect(data.jobPriceCents).toBe(12000);
     expect(data.organizationName).toBe(org.name);
+    // #1912：Organization Member 代看（ADR 0007 走现有门）同样拿到地址行
+    //（seedOpenJob 的四字段按 ", " 拼好；非送货单没有送达地址）。
+    expect(data.pickupAddress).toBe("12 Main Street, Mt Wellington, Auckland, 1060");
   });
 
   it("admin 打开 Organization 的单：同样放行（本人不是 Job 的 requesterId）", async () => {
@@ -3753,6 +3928,151 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  it("cancelled：originalAmounts 下发付款记录里的发布价与 Service Fee（#695 拆 4d-4）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { originalAmounts: OriginalAmountsData | null };
+
+    // 有付款记录时取它的 price / fee（12000 → 630），发布时的金额。
+    expect(data.originalAmounts).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+  });
+
+  it("cancelled：没有付款记录时回落账本，Secured Amount 与 Service Fee（to FEE）各取第一条（#695）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    // seedMyJob 直接 saveJob：没有付款记录，FEE 分录的 memo 是
+    // "Service fee on publish"（回落规则不认），要自己造正确 memo 的分录。
+    const job = await seedMyJob(repo);
+    const at = new Date("2027-01-01T00:00:00Z");
+    await repo.appendLedgerEntry({
+      at,
+      from: "REQUESTER:requester-1",
+      to: `SECURED:${job.id}`,
+      amount: 12000,
+      jobId: job.id,
+      memo: "Secured Amount",
+    });
+    await repo.appendLedgerEntry({
+      at,
+      from: "REQUESTER:requester-1",
+      to: "FEE",
+      amount: 630,
+      jobId: job.id,
+      memo: "Service Fee",
+    });
+    const current = await repo.getJob(job.id);
+    await repo.updateJob({ ...current!, status: "cancelled" });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { originalAmounts: OriginalAmountsData | null };
+
+    // 回落取到的是正确 memo 的分录，不是 "Service fee on publish" 的 900。
+    expect(data.originalAmounts).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+  });
+
+  it("降价再取消：originalAmounts 仍是发布时的金额，退款区照旧（#695）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      refund: RefundCardData | null;
+      originalAmounts: OriginalAmountsData | null;
+    };
+
+    // 改价不改付款记录：显示的仍是发布时的 12000 / 630。
+    expect(data.originalAmounts).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+    // 退款区照旧：退的是取消时的净额 11000 / 580（#1875）。
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 11000 },
+      serviceFee: { refundedCents: 0, processingCents: 580 },
+    });
+  });
+
+  it("Grab 前取消的单查库次数：getJobPayment 恰好 1 次（#695 拆 4d-4）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    );
+
+    expect(repoCounted.calls.getJobPayment).toBe(1);
+  });
+
+  it("open / 到点过期 / Grab 后取消的单都不查付款记录（#695 拆 4d-4）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // 三张单的数据都在换计数代理之前造好：计数只算 loader 的查询。
+    const open = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 到点过期（没人抢，#1574 的单也有退款卡，但不查付款记录）。
+    const expired = await publishMyJob(marketplace);
+    await expireByRule(expired);
+    // Grab 后取消（postGrabCancel 按账本下发，不需要付款记录）。
+    const grabbed = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", grabbed.id);
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(grabbed.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(open.id, { Cookie: cookie }),
+    );
+    // countingProxy 只记调用过的方法：断言 0 时取 ?? 0。
+    expect(repoCounted.calls.getJobPayment ?? 0).toBe(0);
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(expired.id, { Cookie: cookie }),
+    );
+    expect(repoCounted.calls.getJobPayment ?? 0).toBe(0);
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(grabbed.id, { Cookie: cookie }),
+    );
+    expect(repoCounted.calls.getJobPayment ?? 0).toBe(0);
+  });
+
+  it("expired：originalAmounts 下发 null（#1574 的过期单不在本票范围）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await expireByRule(job);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { originalAmounts: OriginalAmountsData | null };
+
+    expect(data.originalAmounts).toBeNull();
+  });
+
   /** 把一张 open 的单按真实的过期规则（jobExpiryRule，#391）推到 expired：
    *  过期时按账本净额写 Job 价格、Service Fee 两笔退款分录。测试的
    *  Marketplace 不注入 dueRules，所以直接调规则（规则自己不拿 advance
@@ -3930,12 +4250,15 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
         callOutFeeCents: number;
         serviceFeeCents: number;
       } | null;
+      originalAmounts: OriginalAmountsData | null;
     };
 
     expect(data.status).toBe("cancelled");
     // 不能按 job.price 显示整笔退回：Grab 后 Service Fee 不退（ADR 0004），
     // 按 Grab 前算法算出来的金额是错的，退款区不下发（#782）。
     expect(data.refund).toBeNull();
+    // 发布时金额卡（#695）只给 Grab 前取消的单：Grab 后取消不渲染。
+    expect(data.originalAmounts).toBeNull();
     // 取消金额卡（#893）：金额全部取自账本——没 Check-in 就取消时
     // Call-out Fee 为 0（账本不写这笔分录），退回整笔托管净额 12000，
     // Service Fee 取账本 FEE 净额 630（发布时收的）。

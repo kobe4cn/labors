@@ -9,9 +9,12 @@
 //    「尚未绑定付款方式」/「No payment method saved yet」；已绑定卡或
 //    NZ 银行账户时只下发与显示 type / brand? / last4，HTML 和 .data
 //    响应里均不出现 pm_ / cus_ id 或 orgId。
-// 3. action（#1319，#1124 拆 4/5）：同源校验与角色门禁在前；intent=start
-//    先看收款开关（关闭时 503，不建 Customer / SetupIntent）再调命令层，
-//    返回体只有 clientSecret；intent=confirm 成功返回 { ok: true }。两个
+// 3. action（#1319，#1124 拆 4/5；解绑 #1390）：同源校验与角色门禁在前；
+//    intent=start 先看收款开关（关闭时 503，不建 Customer / SetupIntent）
+//    再调命令层，返回体只有 clientSecret；intent=confirm 成功返回
+//    { ok: true }；intent=remove 成功返回 { removeSuccess: true }——库里的
+//    PaymentMethod 清空（Customer id 保留）、网关 detach；撞上并发替换时
+//    409 { paymentMethodChanged: true }（#1389），库保持并发方的值。这些
 //    响应与 loader 都不含 pm_ / cus_ id，clientSecret 只出现在 start 的响应
 //    里；网关故障时日志只记错误名（文案里带付款方式 id），不记 message。
 import { randomUUID } from "node:crypto";
@@ -558,7 +561,7 @@ describe("/requester/organizations/:orgId/payment-method loader：Stripe 公钥�
   });
 });
 
-describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替换入口（#1319）", () => {
+describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替换 / 解绑入口（#1319、#1390）", () => {
   it.each([
     { lang: "en" as const, bound: false, button: "Add payment method" },
     { lang: "zh-CN" as const, bound: false, button: "绑定付款方式" },
@@ -581,25 +584,43 @@ describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替�
       );
 
       // 先断言入口存在且唯一，下面的「不包含」才不是空过（#1101）。
-      expect(html.match(/<button/g)).toHaveLength(1);
+      // 已绑定时多一个「解绑」提交按钮（#1390），绑定 / 替换按钮照旧恰好一个。
+      expect(html.match(/<button/g)).toHaveLength(bound ? 2 : 1);
       expect(html).toMatch(
         new RegExp(`<button[^>]*type="button"[^>]*>${button}</button>`),
       );
-      // 绑定表单只在拿到 clientSecret 之后才渲染；三个提示只在 action 返回后出现。
-      expect(html).not.toContain("<form");
+      if (bound) {
+        const removeLabel = lang === "en" ? "Remove" : "解绑";
+        expect(html).toMatch(
+          new RegExp(`<button[^>]*type="submit"[^>]*>${removeLabel}</button>`),
+        );
+      } else {
+        expect(html).not.toMatch(/解绑/);
+        expect(html).not.toMatch(/>Remove</);
+      }
+      // 绑定表单只在拿到 clientSecret 之后才渲染；已绑定时的唯一表单是解绑
+      // 表单（#1390），提交 intent=remove。提示只在 action 返回后出现。
+      expect(html.match(/<form/g) ?? []).toHaveLength(bound ? 1 : 0);
+      if (bound) {
+        expect(html).toMatch(/<input[^>]*name="intent"[^>]*value="remove"/);
+      }
       expect(html).not.toContain("seti_");
       expect(html).not.toContain("Payment method saved.");
+      expect(html).not.toContain("Payment method removed.");
+      expect(html).not.toContain("Payment method was changed.");
+      expect(html).not.toContain("付款方式已被更改");
       expect(html).not.toContain("Payment gateway is not configured.");
       expect(html).not.toContain("Payment collection is not enabled.");
     },
   );
 });
 
-// ───────────────────────── action（#1319）─────────────────────────
+// ───────────────────────── action（#1319；解绑 #1390）─────────────────────────
 // 契约：intent=start 返回 { clientSecret }（响应头 private, no-store）或
 // 503 { paymentsUnavailable: true }；intent=confirm 带 setupIntentId，
-// 成功返回 { ok: true }。两边的返回体都不带 pm_ / cus_ id，clientSecret 只
-// 出现在 start 的响应里。
+// 成功返回 { ok: true }；intent=remove 成功返回 { removeSuccess: true }，
+// 撞上并发替换是 409 { paymentMethodChanged: true }。这些返回体都不带
+// pm_ / cus_ id，clientSecret 只出现在 start 的响应里。
 /** action 里 data() 的返回（DataWithResponseInit）：读返回体与响应 init
  * （状态、头），写法同 login.test.ts。 */
 function dataOf(result: Awaited<ReturnType<typeof route.action>>): {
@@ -664,6 +685,7 @@ function actionArgs(
 }
 
 const START = new URLSearchParams({ intent: "start" });
+const REMOVE = new URLSearchParams({ intent: "remove" });
 
 function confirmForm(setupIntentId: string): URLSearchParams {
   return new URLSearchParams({ intent: "confirm", setupIntentId });
@@ -700,7 +722,7 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
     const gateway = workerRouteState.gateway!;
     const createCustomer = vi.spyOn(gateway, "createCustomer");
 
-    for (const body of [START, confirmForm("seti_fake_1319")]) {
+    for (const body of [START, REMOVE, confirmForm("seti_fake_1319")]) {
       const caught = await catchThrown(() =>
         action(actionArgs(org.id, body, { dataRequest })),
       );
@@ -721,17 +743,23 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
     { userId: "requester-member", label: "本 Organization 的普通 Member" },
     { userId: "requester-outsider", label: "非成员 Requester" },
   ])(
-    "$label：start 与 confirm 都是 403，不建 Customer / SetupIntent（页面与 .data）",
+    "$label：start、confirm 与 remove 都是 403，不建 Customer / SetupIntent、不清已绑定的付款方式（页面与 .data）",
     async ({ userId }) => {
-      const { action, commitLogin } = await loadRoute();
+      const { action, commitLogin, organizations } = await loadRoute();
+      const repo = workerRouteState.repo!;
       const org = await seedOrgActors();
+      // 先绑一张卡：remove 的 403 要证明它没被顺手清掉、网关没 detach。
+      const saved = await bindPaymentMethod(organizations, org.id);
       const gateway = workerRouteState.gateway!;
       const cookie = await commitLogin(new Request("http://x/"), userId);
+      const customersBefore = gateway.customers.size;
+      const intentsBefore = gateway.setupIntents.size;
       const createCustomer = vi.spyOn(gateway, "createCustomer");
       const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+      const detach = vi.spyOn(gateway, "detachPaymentMethod");
 
       for (const dataRequest of [false, true]) {
-        for (const body of [START, confirmForm("seti_fake_1319")]) {
+        for (const body of [START, REMOVE, confirmForm("seti_fake_1319")]) {
           const caught = await catchThrown(() =>
             action(actionArgs(org.id, body, { cookie, dataRequest })),
           );
@@ -740,8 +768,12 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
       }
       expect(createCustomer).not.toHaveBeenCalled();
       expect(getSetupIntent).not.toHaveBeenCalled();
-      expect(gateway.customers.size).toBe(0);
-      expect(gateway.setupIntents.size).toBe(0);
+      expect(detach).not.toHaveBeenCalled();
+      expect(gateway.customers.size).toBe(customersBefore);
+      expect(gateway.setupIntents.size).toBe(intentsBefore);
+      expect((await repo.getOrganization(org.id))!.paymentMethod).toEqual(
+        saved,
+      );
     },
   );
 
@@ -749,15 +781,19 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
     { label: "外站 Origin", origin: "https://evil.example" },
     { label: "Origin: null", origin: "null" },
     { label: "没有任何同源证据的头", origin: null },
-  ])("跨站 POST（$label）：403 Response，管理员身份也不碰网关", async ({ origin }) => {
-    const { action } = await loadRoute();
+  ])("跨站 POST（$label）：403 Response，管理员身份也不碰网关、不清已绑定的付款方式", async ({ origin }) => {
+    const { action, organizations } = await loadRoute();
+    const repo = workerRouteState.repo!;
     const org = await seedOrgActors();
+    // 先绑一张卡：remove 被同源校验挡下时，绑定不能跟着被清掉。
+    const saved = await bindPaymentMethod(organizations, org.id);
     const gateway = workerRouteState.gateway!;
     const { cookie } = await loginAdmin();
     const createCustomer = vi.spyOn(gateway, "createCustomer");
     const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
 
-    for (const body of [START, confirmForm("seti_fake_1319")]) {
+    for (const body of [START, REMOVE, confirmForm("seti_fake_1319")]) {
       const caught = await catchThrown(() =>
         action(actionArgs(org.id, body, { cookie, origin })),
       );
@@ -769,7 +805,9 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
     }
     expect(createCustomer).not.toHaveBeenCalled();
     expect(getSetupIntent).not.toHaveBeenCalled();
-    expect(gateway.setupIntents.size).toBe(0);
+    expect(detach).not.toHaveBeenCalled();
+    expect(gateway.setupIntents.size).toBe(1);
+    expect((await repo.getOrganization(org.id))!.paymentMethod).toEqual(saved);
   });
 });
 
@@ -902,6 +940,154 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
     await round(undefined, { type: "card", brand: "visa", last4: "4242" });
   });
 
+  it("管理员 intent=remove：库里 PaymentMethod 清空（Customer id 保留）、网关 detach，页面显示「解绑」按钮且解绑后回到未绑定；actionData 与 loader 都不含 pm_ / cus_", async () => {
+    const { action, loader, Page, organizations } = await loadRoute();
+    const repo = workerRouteState.repo!;
+    const gateway = workerRouteState.gateway!;
+    const org = await seedOrgActors();
+    const saved = await bindPaymentMethod(organizations, org.id, {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    const { cookie } = await loginAdmin();
+
+    // 解绑前：loader 下发掩码，页面恰好一个「解绑」按钮（zh 与 en 各一次，
+    // 按元素断言）。
+    const boundData = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(boundData.paymentMethod).toEqual({
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    for (const [lang, removeLabel] of [
+      ["zh-CN", "解绑"],
+      ["en", "Remove"],
+    ] as const) {
+      const html = renderPage(Page, org.id, {
+        lang,
+        paymentMethod: boundData.paymentMethod,
+      });
+      expect(html).toMatch(/<dd[^>]*>4242<\/dd>/);
+      expect(html).toMatch(
+        new RegExp(`<button[^>]*>${removeLabel}</button>`),
+      );
+      expect(html.match(new RegExp(removeLabel, "g"))).toHaveLength(1);
+      // 未绑定的空状态和这条提示都只在解绑后出现。
+      expect(html).not.toContain("尚未绑定付款方式");
+      expect(html).not.toContain("No payment method saved yet");
+    }
+
+    const removed = dataOf(
+      await action(actionArgs(org.id, REMOVE, { cookie })),
+    );
+    expect(removed.init?.status).toBeUndefined();
+    expect(removed.data).toEqual({ removeSuccess: true });
+
+    // 库里确实清了：PaymentMethod 删掉，Customer id 保留（解绑不清 Customer）。
+    expect((await repo.getOrganization(org.id))!.paymentMethod).toBeUndefined();
+    expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe(
+      saved.customerId,
+    );
+    // 网关上 detach（去掉 detach 或换成只在库里清空时这里变红）。
+    expect(
+      await gateway.getPaymentMethodCustomerId(saved.paymentMethodId),
+    ).toBeUndefined();
+
+    // loader 回到未绑定，页面渲染空状态。
+    const loaded = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(loaded.paymentMethod).toBeNull();
+    const html = renderPage(Page, org.id, {
+      lang: "zh-CN",
+      paymentMethod: loaded.paymentMethod,
+    });
+    expect(html).toContain("尚未绑定付款方式");
+    expect(html).not.toMatch(new RegExp(`<button[^>]*>解绑</button>`));
+
+    // actionData 与 loader 响应都不含 pm_ / cus_。
+    const actionData = JSON.stringify(removed.data);
+    expect(actionData).not.toContain("pm_");
+    expect(actionData).not.toContain("cus_");
+    const loaderData = JSON.stringify(loaded);
+    expect(loaderData).not.toContain(saved.paymentMethodId);
+    expect(loaderData).not.toContain(saved.customerId);
+    expect(loaderData).not.toContain("pm_");
+    expect(loaderData).not.toContain("cus_");
+  });
+
+  it("解绑撞上并发替换（#1389）：action 返回 409 { paymentMethodChanged: true }，库保持并发方的值、并发方的 pm 仍挂在 Customer 上；页面提示刷新重试（zh 与 en），响应不含 pm_ / cus_", async () => {
+    const { action, organizations } = await loadRoute();
+    const repo = workerRouteState.repo!;
+    const gateway = workerRouteState.gateway!;
+    const org = await seedOrgActors();
+    // 照 commands.test.ts「解绑撞上并发替换」的造法：先绑定第一张并留下旧
+    // 快照，并发方完成第二个 SetupIntent，解绑命令读到的仍是旧快照。
+    const first = await bindPaymentMethod(organizations, org.id, {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    const stale = await repo.getOrganization(org.id);
+    const admin = (await repo.getUser("requester-1")) as User;
+    await organizations.startPaymentMethodSetup(admin, org.id);
+    const secondIntentId = [...gateway.setupIntents.keys()].at(-1)!;
+    await gateway.completeSetupIntent(secondIntentId, {
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
+    const second = gateway.setupIntents.get(secondIntentId)!.paymentMethodId!;
+    expect(second).not.toBe(first.paymentMethodId);
+    // 并发方带着同一个旧值先写了库；action 里 core removePaymentMethod 的
+    // 第一次 getOrganization 就落在这次 spy 上，mock 一次够。
+    vi.spyOn(repo, "getOrganization").mockImplementationOnce(async () => {
+      await repo.setOrganizationPaymentMethod(
+        org.id,
+        second,
+        first.paymentMethodId,
+      );
+      return stale;
+    });
+    const { cookie } = await loginAdmin();
+
+    // 409 由 action 按标记返回（不抛出）；实现若改回原样再抛，这里直接
+    // 变红。
+    const conflict = await action(actionArgs(org.id, REMOVE, { cookie }));
+
+    // 409，返回体只有 paymentMethodChanged 标记（不是 500，也不静默成功）。
+    expect(statusOf(conflict)).toBe(409);
+    expect(dataOf(conflict).data).toEqual({ paymentMethodChanged: true });
+    const serialized = JSON.stringify(dataOf(conflict).data);
+    expect(serialized).not.toContain("pm_");
+    expect(serialized).not.toContain("cus_");
+
+    // 库是并发方的值，它仍挂在 Customer 上；第一张没被顺手 detach。
+    const customerId = await repo.getOrganizationStripeCustomerId(org.id);
+    expect((await repo.getOrganization(org.id))?.paymentMethod).toEqual({
+      customerId,
+      paymentMethodId: second,
+    });
+    expect(await gateway.getPaymentMethodCustomerId(second)).toBe(customerId);
+    expect(
+      await gateway.getPaymentMethodCustomerId(first.paymentMethodId),
+    ).toBeDefined();
+
+    // 页面提示按验收标准原文（zh 与 en 各一次，role="alert" 恰好一个）。
+    for (const [lang, changedText] of [
+      ["zh-CN", "付款方式已被更改，请刷新后重试"],
+      ["en", "Payment method was changed. Please refresh and try again."],
+    ] as const) {
+      const html = renderToStaticMarkup(
+        createElement(route.NoticeAlert, {
+          notice: "paymentMethodChanged",
+          lang,
+        }),
+      );
+      expect(html.match(/role="alert"/g)).toHaveLength(1);
+      expect(html).toContain(changedText);
+    }
+  });
+
   it("confirm 被命令层拒绝：状态原样返回（没成功 400、别的 Organization 的 400、形状不对 403），不落库", async () => {
     const { action } = await loadRoute();
     const repo = workerRouteState.repo!;
@@ -997,7 +1183,6 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
       new URLSearchParams(),
       new URLSearchParams({ intent: "" }),
       new URLSearchParams({ intent: "Start" }),
-      new URLSearchParams({ intent: "remove" }),
       new URLSearchParams({ intent: "confirm" }),
       withFile,
       { request: notForm },

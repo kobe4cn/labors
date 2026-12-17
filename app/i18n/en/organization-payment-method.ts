@@ -16,6 +16,8 @@ export default {
   "organizationPaymentMethod.action.bind": "Add payment method",
   "organizationPaymentMethod.action.replace": "Replace payment method",
   "organizationPaymentMethod.action.starting": "Preparing…",
+  "organizationPaymentMethod.action.remove": "Remove",
+  "organizationPaymentMethod.action.removing": "Removing…",
   "organizationPaymentMethod.setup.submit": "Save payment method",
   "organizationPaymentMethod.setup.submitting": "Saving payment method…",
   "organizationPaymentMethod.setup.cancel": "Cancel",
@@ -24,6 +26,9 @@ export default {
   "organizationPaymentMethod.paymentsUnavailable":
     "Payment collection is not enabled.",
   "organizationPaymentMethod.bindSuccess": "Payment method saved.",
+  "organizationPaymentMethod.removeSuccess": "Payment method removed.",
+  "organizationPaymentMethod.paymentMethodChanged":
+    "Payment method was changed. Please refresh and try again.",
   "organizationPaymentMethod.bindFailed":
     "Could not save payment method. Please check your details and try again.",
 } as const;
