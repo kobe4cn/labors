@@ -4605,6 +4605,22 @@ describe("Abandonment（#631）", () => {
     ).toHaveLength(1);
   });
 
+  it("开始前放弃时条件更新落空（并发里另一个请求抢先）不发 assignmentAbandoned（#1783）", async () => {
+    const { marketplace, repo, notifier, assignment } =
+      await grabbedAssignment();
+    // 模拟另一个请求抢先改了状态：条件更新落空返回 undefined
+    vi.spyOn(
+      repo,
+      "transitionAssignmentAndJobWithEntries",
+    ).mockResolvedValueOnce(undefined);
+    await expect(marketplace.abandon("w1", assignment.id)).rejects.toThrow(
+      /no longer abandonable/,
+    );
+    expect(
+      notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
+    ).toHaveLength(0);
+  });
+
   it("开始后放弃不发 assignmentAbandoned：Job 转 expired，由 #1784 接上（#1783）", async () => {
     const { marketplace, clock, notifier, job, assignment } =
       await grabbedPlumbingAssignment();
