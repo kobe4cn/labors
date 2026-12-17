@@ -278,14 +278,21 @@ export default {
   // e2e 靠它断言退款区出现 0 次。分行展示，不加合计（ADR 0004 第 4 条）。
   "requester.jobDetail.postGrabCancel.title": "Amounts after cancelling",
   "requester.jobDetail.postGrabCancel.refund": "Job price refunded",
+  // 网关还没退（或差额没退出去）时的同一行（#1876）：不含完整单词
+  // "Refunded"，退款还没派发时不许显示「Refunded」（#1852）。
+  "requester.jobDetail.postGrabCancel.refundProcessing":
+    "Job price refund processing",
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee (paid to worker)",
   "requester.jobDetail.postGrabCancel.serviceFeeKept":
     "Service Fee (not refunded)",
   // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
   // ?from= 预填发布页）。提示里 Job 价格与 Service Fee 分开写、不合并
-  // 成一个金额（ADR 0004）。
+  // 成一个金额（ADR 0004）。网关还没退时用 processing 变体（#1876），
+  // 不在钱没退全时说「has been refunded」（#1852）。
   "requester.jobDetail.republish.hint":
     "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.hintProcessing":
+    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
   // 本人待付款的单回付款页的按钮（#1482）：在价格卡三行金额之下，不写
   // 金额（价格与 Service Fee 由上面的三行分开列，ADR 0004）。

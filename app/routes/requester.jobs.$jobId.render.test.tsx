@@ -59,6 +59,9 @@ const DETAIL_BASE = {
     refundCents: number;
     callOutFeeCents: number;
     serviceFeeCents: number;
+    // #1876 loader 新增：按网关结果拆的已退 / 处理中两格。
+    refundedCents: number;
+    processingCents: number;
   } | null,
   // #695 拆 4d-4 loader 新增：发布时金额卡（只有 Grab 前取消的单非
   // null；到点过期、Grab 后取消都是 null）。
@@ -71,7 +74,9 @@ const DETAIL_BASE = {
   // abandonedAfterStart = 开工后 Abandonment 过期（才显示退款提示）。
   jobId: "job-1",
   canRepublish: false,
-  abandonedAfterStart: false,
+  // #1876 loader 改形状：null 是没有开工后放弃；processing = 放弃退款
+  // 还有在途（显示处理中文案），false = 已退完（恢复「已退回」文案）。
+  abandonedAfterStart: null as { processing: boolean } | null,
   // #1482 loader 新增：本人待付款的单的「去付款」入口（canPay =
   // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
   // false），按钮在价格卡里。
@@ -1917,6 +1922,9 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
         refundCents: 2000,
         callOutFeeCents: 8000,
         serviceFeeCents: 530,
+        // 网关已退整笔：显示已退行（#1876 两格）。
+        refundedCents: 2000,
+        processingCents: 0,
       },
     });
 
@@ -1952,6 +1960,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
         refundCents: 12000,
         callOutFeeCents: 0,
         serviceFeeCents: 630,
+        refundedCents: 12000,
+        processingCents: 0,
       },
     });
 
@@ -1974,6 +1984,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
         refundCents: 10510,
         callOutFeeCents: 4000,
         serviceFeeCents: 756,
+        refundedCents: 10510,
+        processingCents: 0,
       },
     });
 
@@ -1997,6 +2009,98 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(callOutRow).not.toContain("NZ$105.10");
   });
 
+  // #1876（#1852 拆 5）：退回的 Job 价格按网关结果拆两行——处理中行在
+  // 网关退款派发前显示，不说「refunded」；三种状态各有用例。
+  it("Grab 后取消、退款还在处理中：显示处理中行，不出现「Job price refunded」（#1876）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 12000,
+        callOutFeeCents: 0,
+        serviceFeeCents: 630,
+        refundedCents: 0,
+        processingCents: 12000,
+      },
+    });
+
+    // 处理中行（标签 + 应退金额同行）在金额卡里。
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    expect(card).toContain("Job price refund processing");
+    expect(card).toContain("NZ$120.00");
+    // 网关没退：处理中时不出现「refunded」字样的行（票面验收标准 1）。
+    expect(card).not.toContain("Job price refunded");
+    // 整页（含取消确认块等）也不出现整词「Refunded」的退款行标签。
+    expect(html).not.toContain("Job price refunded");
+  });
+
+  it("Grab 后取消、网关已退：按实际退款金额显示已退行（#1876）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 12000,
+        callOutFeeCents: 0,
+        serviceFeeCents: 630,
+        refundedCents: 12000,
+        processingCents: 0,
+      },
+    });
+
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    expect(card).toContain("Job price refunded");
+    expect(card).toContain("NZ$120.00");
+    // 全部退完：处理中行不出现。
+    expect(card).not.toContain("Job price refund processing");
+  });
+
+  it("Grab 后取消、部分退款（shortfall）：已退与处理中两行分开、金额各归各行（#1876）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 12000,
+        callOutFeeCents: 0,
+        serviceFeeCents: 630,
+        refundedCents: 9000,
+        processingCents: 3000,
+      },
+    });
+
+    // 两行都在；按行断言金额不串行（NZ$90 已退行、NZ$30 处理中行）。
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    const rows =
+      card!.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g) ??
+      [];
+    const refundedRow = rows.find((row) =>
+      row.includes("Job price refunded"),
+    );
+    expect(refundedRow).toBeDefined();
+    expect(refundedRow).toContain("NZ$90.00");
+    expect(refundedRow).not.toContain("NZ$30.00");
+    const processingRow = rows.find((row) =>
+      row.includes("Job price refund processing"),
+    );
+    expect(processingRow).toBeDefined();
+    expect(processingRow).toContain("NZ$30.00");
+    expect(processingRow).not.toContain("NZ$90.00");
+  });
+
   it("已取消且没有已批准 Variation：不渲染 PriceBreakdown 卡，页面上没有空卡（#1065 拆 2，#894）", () => {
     const html = renderDetail({
       ...DETAIL,
@@ -2008,6 +2112,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
         refundCents: 10510,
         callOutFeeCents: 4000,
         serviceFeeCents: 756,
+        refundedCents: 10510,
+        processingCents: 0,
       },
     });
 
@@ -2186,6 +2292,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
           refundCents: 2000,
           callOutFeeCents: 8000,
           serviceFeeCents: 530,
+          refundedCents: 2000,
+          processingCents: 0,
         },
       },
       "zh-CN",
@@ -2395,6 +2503,8 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
         refundCents: 10500,
         callOutFeeCents: 4000,
         serviceFeeCents: 1025,
+        refundedCents: 10500,
+        processingCents: 0,
       },
     });
 
@@ -3078,6 +3188,9 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
   // 票面提示文案（requester.jobDetail.republish.hint，撇号转义后断言）。
   const HINT_EN =
     "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.";
+  // 网关退款还没派发（或只退了部分）时的处理中文案（#1876）。
+  const HINT_PROCESSING_EN =
+    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.";
 
   it("开工后 Abandonment 过期：显示退款提示和「Re-publish this job」链接，href 带 ?from=", () => {
     const html = renderDetail({
@@ -3086,7 +3199,8 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: true,
-      abandonedAfterStart: true,
+      // 网关已退完（processing false）：显示现有「已退回」文案（#1876）。
+      abandonedAfterStart: { processing: false },
     });
 
     // 提示按 <p> 元素断言完整文案（#1101：不在整页里搜子串），且只有一处。
@@ -3103,13 +3217,14 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: true,
-      abandonedAfterStart: false,
+      abandonedAfterStart: null,
     });
 
     // 先断言链接存在（#1101：否定断言前目标要先存在）。
     expect(html).toContain('href="/requester/jobs/new?from=job-1"');
     expect(textsOf(html, "a")).toContain("Re-publish this job");
     expect(textsOf(html, "p")).not.toContain(HINT_EN);
+    expect(textsOf(html, "p")).not.toContain(HINT_PROCESSING_EN);
     expect(html).not.toContain("Service Fee is not refunded");
   });
 
@@ -3120,7 +3235,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: false,
-      abandonedAfterStart: true,
+      abandonedAfterStart: { processing: false },
     });
 
     // 提示还在（Member 也该知道钱退了），链接不能出现——发布页不预填，
@@ -3139,7 +3254,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: true,
-      abandonedAfterStart: true,
+      abandonedAfterStart: { processing: false },
     });
 
     // 先断言这确实是开工后放弃过期的页面（提示恰好一处、链接在），
@@ -3150,18 +3265,42 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
     expect(html).not.toContain("NZ$6.30");
   });
 
-  it("进行中的单（canRepublish / abandonedAfterStart 都 false）：提示和链接都不出现", () => {
+  it("进行中的单（canRepublish false、abandonedAfterStart null）：提示和链接都不出现", () => {
     const html = renderDetail(DETAIL);
 
     expect(textsOf(html, "a")).not.toContain("Re-publish this job");
     expect(html).not.toContain("/requester/jobs/new?from=");
     expect(html).not.toContain("Service Fee is not refunded");
   });
+
+  // #1876：网关退款还没派发（或只退了部分）时提示处理中，不说「已退回」；
+  // 拍板（评论）：processingCents > 0 就用处理中文案。
+  it("开工后 Abandonment 过期、退款还在处理中：显示处理中文案，不说「has been refunded」", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "expired" as BadgeStatus,
+      canEdit: false,
+      canCancel: false,
+      canRepublish: true,
+      abandonedAfterStart: { processing: true },
+    });
+
+    // 处理中文案按 <p> 元素断言恰好一处；「已退回」的旧文案不出现。
+    expect(
+      textsOf(html, "p").filter((text) => text === HINT_PROCESSING_EN),
+    ).toHaveLength(1);
+    expect(textsOf(html, "p")).not.toContain(HINT_EN);
+    expect(html).not.toContain("has been refunded");
+    // 链接照旧（处理中的单也可以先重新发布）。
+    expect(html.match(/href="\/requester\/jobs\/new\?from=job-1"/g)).toHaveLength(1);
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () => {
   const HINT_ZH =
     "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布";
+  const HINT_PROCESSING_ZH =
+    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布";
 
   it("开工后 Abandonment 过期：中文提示与「重新发布」链接都在", () => {
     const html = renderDetail(
@@ -3171,7 +3310,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
         canEdit: false,
         canCancel: false,
         canRepublish: true,
-        abandonedAfterStart: true,
+        abandonedAfterStart: { processing: false },
       },
       "zh-CN",
     );
@@ -3181,6 +3320,25 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     expect(textsOf(html, "a")).toContain("重新发布");
     // 英文文案不出现（字典按语言取，不串）。
     expect(html).not.toContain("Re-publish this job");
+  });
+
+  // #1876：网关退款没派发时中文提示也是处理中的说法。
+  it("退款还在处理中：中文提示说「退款处理中」，不说「已退回」", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "expired" as BadgeStatus,
+        canEdit: false,
+        canCancel: false,
+        canRepublish: true,
+        abandonedAfterStart: { processing: true },
+      },
+      "zh-CN",
+    );
+
+    expect(textsOf(html, "p")).toContain(HINT_PROCESSING_ZH);
+    expect(textsOf(html, "p")).not.toContain(HINT_ZH);
+    expect(html).not.toContain("已退回");
   });
 });
 
@@ -3194,7 +3352,7 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     canEdit: false,
     canCancel: false,
     canRepublish: true,
-    abandonedAfterStart: false,
+    abandonedAfterStart: null,
     // 网关退款已派发（gateway_refunds 两条都有）：全部显示 Refunded（#1875）。
     refund: {
       jobPrice: { refundedCents: 12000, processingCents: 0 },

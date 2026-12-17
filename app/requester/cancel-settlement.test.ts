@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   abandonedAfterStart,
+  abandonmentRefundLine,
   expiredRefundAmounts,
   postGrabCancelAmounts,
   refundCardAmounts,
@@ -77,11 +78,13 @@ describe("postGrabCancelAmounts", () => {
         memo: "Fund Secured Amount",
       }),
       entry({ amount: 530, to: "FEE", from: "REQUESTER:requester-1", memo: "Service Fee" }),
-      entry({ amount: 8000, memo: "Refund" }),
+      entry({ id: "refund-1", amount: 8000, memo: "Refund" }),
     ];
     expect(postGrabCancelAmounts("job-1", ledger)).toEqual({
       refundCents: 8000,
       callOutFeeCents: 0,
+      // 退款行带分录 id（#1876）：供 loader 按网关结果对账。
+      refundLines: [{ cents: 8000, ledgerEntryId: "refund-1" }],
     });
   });
 
@@ -100,10 +103,14 @@ describe("postGrabCancelAmounts", () => {
     const ledger = [
       ...funding,
       entry({ amount: 8000, to: "PAYABLE:worker-1", memo: "Call-out Fee" }),
-      entry({ amount: 2000, memo: "Refund" }),
+      entry({ id: "refund-2", amount: 2000, memo: "Refund" }),
     ];
     const amounts = postGrabCancelAmounts("job-1", ledger);
-    expect(amounts).toEqual({ refundCents: 2000, callOutFeeCents: 8000 });
+    expect(amounts).toEqual({
+      refundCents: 2000,
+      callOutFeeCents: 8000,
+      refundLines: [{ cents: 2000, ledgerEntryId: "refund-2" }],
+    });
     // 退回 + Call-out Fee 应等于取消前一刻的托管净额（验收标准的核对
     // 方式；结算分录写完后 SECURED 清空，所以用取消前的账本算）。
     const { securedNet } = netForJob("job-1", funding);
@@ -112,7 +119,7 @@ describe("postGrabCancelAmounts", () => {
 
   it("别的 Job 的分录不计入（同名 memo、同前缀账户）", () => {
     const ledger = [
-      entry({ amount: 8000, memo: "Refund" }),
+      entry({ id: "refund-1", amount: 8000, memo: "Refund" }),
       entry({ amount: 9999, memo: "Refund", jobId: "job-2" }),
       entry({
         amount: 9999,
@@ -124,6 +131,22 @@ describe("postGrabCancelAmounts", () => {
     expect(postGrabCancelAmounts("job-1", ledger)).toEqual({
       refundCents: 8000,
       callOutFeeCents: 0,
+      refundLines: [{ cents: 8000, ledgerEntryId: "refund-1" }],
+    });
+  });
+
+  it("多条 Refund 分录各成一行（不合并），行按账本顺序（#1876）", () => {
+    const ledger = [
+      entry({ id: "refund-1", amount: 2000, memo: "Refund" }),
+      entry({ id: "refund-2", amount: 3000, memo: "Refund" }),
+    ];
+    expect(postGrabCancelAmounts("job-1", ledger)).toEqual({
+      refundCents: 5000,
+      callOutFeeCents: 0,
+      refundLines: [
+        { cents: 2000, ledgerEntryId: "refund-1" },
+        { cents: 3000, ledgerEntryId: "refund-2" },
+      ],
     });
   });
 
@@ -146,12 +169,13 @@ describe("postGrabCancelAmounts", () => {
     expect(postGrabCancelAmounts("job-1", ledger)).toEqual({
       refundCents: 0,
       callOutFeeCents: 0,
+      refundLines: [],
     });
   });
 
   it("memo 相同但账户不对的分录不计入：to 不是 REQUESTER:/PAYABLE:、from 不是本单托管账户、近似 memo（#981 验收补测）", () => {
     const ledger = [
-      entry({ amount: 2000, memo: "Refund" }),
+      entry({ id: "refund-1", amount: 2000, memo: "Refund" }),
       entry({ amount: 8000, to: "PAYABLE:worker-1", memo: "Call-out Fee" }),
       // memo 对、to 不对
       entry({ amount: 111, to: "FEE", memo: "Refund" }),
@@ -174,14 +198,107 @@ describe("postGrabCancelAmounts", () => {
     expect(postGrabCancelAmounts("job-1", ledger)).toEqual({
       refundCents: 2000,
       callOutFeeCents: 8000,
+      refundLines: [{ cents: 2000, ledgerEntryId: "refund-1" }],
     });
   });
 
-  it("没有分录时结果为 0", () => {
+  it("没有分录时结果为 0、退款行列表为空", () => {
     expect(postGrabCancelAmounts("job-1", [])).toEqual({
       refundCents: 0,
       callOutFeeCents: 0,
+      refundLines: [],
     });
+  });
+});
+
+describe("abandonmentRefundLine（#1876）", () => {
+  it("开工后放弃的退回分录：金额与分录 id（memo 完整等于 Refund Secured Amount (Abandonment)）", () => {
+    const ledger = [
+      entry({
+        id: "fund-1",
+        amount: 12000,
+        from: "REQUESTER:requester-1",
+        to: "SECURED:job-1",
+        memo: "Secured Amount",
+      }),
+      entry({
+        id: "abandon-1",
+        amount: 12000,
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+    ];
+    expect(abandonmentRefundLine("job-1", ledger)).toEqual({
+      cents: 12000,
+      ledgerEntryId: "abandon-1",
+    });
+  });
+
+  it("降价与 Grab 后取消的退款分录不算：memo 必须完整等于，不能前缀匹配", () => {
+    // 降过价再开工后放弃：账本里有降价写的 "Refund Secured Amount"
+    // （金额 1000），Grab 后取消写的是 "Refund"——都不该被当成放弃退款。
+    const ledger = [
+      entry({ id: "drop-1", amount: 1000, memo: "Refund Secured Amount" }),
+      entry({ id: "refund-1", amount: 2000, memo: "Refund" }),
+      entry({
+        id: "abandon-1",
+        amount: 11000,
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+    ];
+    expect(abandonmentRefundLine("job-1", ledger)).toEqual({
+      cents: 11000,
+      ledgerEntryId: "abandon-1",
+    });
+    expect(
+      abandonmentRefundLine("job-1", [
+        entry({ id: "drop-1", amount: 1000, memo: "Refund Secured Amount" }),
+        entry({ id: "refund-1", amount: 2000, memo: "Refund" }),
+      ]),
+    ).toBeNull();
+  });
+
+  it("账户形状不对的不算：from 不是本单托管、to 不是 REQUESTER:、别的 Job 的分录", () => {
+    const ledger = [
+      entry({
+        id: "guarantee-1",
+        amount: 111,
+        from: "GUARANTEE",
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+      entry({
+        id: "fee-1",
+        amount: 222,
+        to: "FEE",
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+      entry({
+        id: "other-1",
+        amount: 333,
+        jobId: "job-2",
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+    ];
+    expect(abandonmentRefundLine("job-1", ledger)).toBeNull();
+  });
+
+  it("同 memo 多条取最后一条（同 lastRefundEntry 口径）；没有分录（空账本）为 null", () => {
+    const ledger = [
+      entry({
+        id: "abandon-1",
+        amount: 100,
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+      entry({
+        id: "abandon-2",
+        amount: 200,
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+    ];
+    expect(abandonmentRefundLine("job-1", ledger)).toEqual({
+      cents: 200,
+      ledgerEntryId: "abandon-2",
+    });
+    expect(abandonmentRefundLine("job-1", [])).toBeNull();
   });
 });
 

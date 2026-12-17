@@ -2283,7 +2283,10 @@ test.describe.serial("主链路", () => {
     const cancelAmountsCard = page
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
-    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    // 网关退款还没派发（refund 调度没推进）：应退金额显示处理中行，
+    // 不说「refunded」（#1876）。
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$120.00");
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
     await expect(cancelAmountsCard).toContainText("NZ$6.30");
@@ -6222,9 +6225,11 @@ test.describe.serial("主链路", () => {
       // 放弃的提示和重新发布链接，没有聊天入口（chatHref 只给在岗 Assignment）；
       // 列表页这一行状态是 Expired。
       const main = page.getByRole("main");
+      // 放弃退款刚记账、网关还没派发：提示说处理中，不说「已退回」
+      //（#1876）。
       await expect(
         main.getByText(
-          "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
           { exact: true },
         ),
       ).toBeVisible();
@@ -9245,7 +9250,9 @@ test.describe.serial("主链路", () => {
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
     await expect(cancelAmountsCard).toBeVisible();
-    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    // 网关退款还没派发：应退金额显示处理中行（#1876）。
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$80.00");
     await expect(cancelAmountsCard).toContainText(
       "Call-out Fee (paid to worker)",

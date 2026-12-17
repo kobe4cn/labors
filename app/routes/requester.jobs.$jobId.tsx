@@ -52,6 +52,10 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import type { Assignment, GeoFix, Job, VariationStatus } from "../core/ports";
+import type {
+  GatewayRefundRecord,
+  GatewayRefundShortfallRecord,
+} from "../core/ports/ledger";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { capturedAtByRef } from "../core/photo-captured-at";
 import {
@@ -99,13 +103,15 @@ import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
 import {
   abandonedAfterStart,
+  abandonmentRefundLine,
   postGrabCancelAmounts,
   refundCardAmounts,
+  type RefundCardLine,
 } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
-import { refundLineDisplay } from "../requester/refund-status";
+import { refundLineDisplay, type RefundLineDisplay } from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
 import {
@@ -243,6 +249,35 @@ async function acceptanceDistanceRow(
     default:
       return check;
   }
+}
+
+/** 网关退款与差额记录的一次查询结果（listGatewayRefundOutcomes 的返回，
+ * #1873）。 */
+interface GatewayRefundOutcomes {
+  readonly refunds: readonly GatewayRefundRecord[];
+  readonly shortfalls: readonly GatewayRefundShortfallRecord[];
+}
+
+/**
+ * 一条退款分录按网关结果拆成 Refunded / Refund processing 两格（#1875）。
+ * 分录 id 未知（没有退款分录）时不去配对，按无网关记录处理；网关原始
+ * 记录不出这个函数，只有两格金额往下走（#1875 约定）。
+ */
+function refundLineOf(
+  line: RefundCardLine,
+  outcomes: GatewayRefundOutcomes,
+): RefundLineDisplay {
+  const match = <T extends { ledgerEntryId: string }>(
+    records: readonly T[],
+  ): T | undefined =>
+    line.ledgerEntryId === undefined
+      ? undefined
+      : records.find((record) => record.ledgerEntryId === line.ledgerEntryId);
+  return refundLineDisplay(
+    line.cents,
+    match(outcomes.refunds),
+    match(outcomes.shortfalls),
+  );
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -412,46 +447,71 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 显示，或只给重新发布的退款提示。金额与分录 id 都由 refundCardAmounts
   // 算（与 My jobs 列表两格同一口径）；每行再按网关结果拆成 Refunded /
   // Refund processing 两格（#1875，#1852 拆 4/6）：账本记了退款分录、
-  // 网关还没退时显示处理中。只查一次、只在退款卡非 null 时查，不随全表
-  // 增长；只下发两格金额，不下发网关原始记录（shortfall、
-  // paymentIntentId 等内部字样不进 Requester 页面）。
+  // 网关还没退时显示处理中。
   const refundCard = refundCardAmounts(job, assignments, ledger);
-  const refund = await (async () => {
-    if (refundCard === null) return null;
-    const outcomes = await repo.listGatewayRefundOutcomes([job.id]);
-    const line = (cardLine: typeof refundCard.jobPrice) => {
-      // 分录 id 未知（没有退款分录，如 0 元 Service Fee）时不去配对，
-      // 按无网关记录处理。
-      const match = <T extends { ledgerEntryId: string }>(
-        records: readonly T[],
-      ): T | undefined =>
-        cardLine.ledgerEntryId === undefined
-          ? undefined
-          : records.find((r) => r.ledgerEntryId === cardLine.ledgerEntryId);
-      return refundLineDisplay(
-        cardLine.cents,
-        match(outcomes.refunds),
-        match(outcomes.shortfalls),
-      );
-    };
-    return {
-      jobPrice: line(refundCard.jobPrice),
-      serviceFee: line(refundCard.serviceFee),
-    };
-  })();
   // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
   //（#963 起免责退出的单 Job 同样是 cancelled，自动进来；Abandonment
   // 回 open 的不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
   // job.price，不能按价格推算；Service Fee 用 row.serviceFeeCents（账本
-  // FEE 净额，含追加部分），Grab 后一律不退（ADR 0004）。只下发金额
-  // 数字（loader 数据要过 JSON 序列化）。
-  const postGrabCancel =
+  // FEE 净额，含追加部分），Grab 后一律不退（ADR 0004）。退回的每笔
+  // 分录在 refundLines 里（#1876），下面按网关结果拆成两格金额。
+  const postGrabCancelBase =
     row.status === "cancelled" && assignment !== undefined
-      ? {
-          ...postGrabCancelAmounts(job.id, ledger),
-          serviceFeeCents: row.serviceFeeCents,
-        }
+      ? postGrabCancelAmounts(job.id, ledger)
       : null;
+  // 开工后放弃（#631）：决定重新发布区要不要退款提示；#1876 起提示按
+  // 网关结果区分已退 / 处理中。
+  const abandoned = abandonedAfterStart(job, assignments);
+  // 网关结果一次查询（#1875、#1876）：退款卡、Grab 后取消卡、开工后
+  // 放弃的提示三者互斥，每次请求最多命中一个；命中才查（两张表各一条
+  // SQL，不随全表增长），不命中不查。只按分录 id 配对算金额，网关原始
+  // 记录（shortfall、paymentIntentId 等）不进 Requester 页面。
+  const outcomes =
+    refundCard !== null || postGrabCancelBase !== null || abandoned
+      ? await repo.listGatewayRefundOutcomes([job.id])
+      : { refunds: [], shortfalls: [] };
+  const refund =
+    refundCard === null
+      ? null
+      : {
+          jobPrice: refundLineOf(refundCard.jobPrice, outcomes),
+          serviceFee: refundLineOf(refundCard.serviceFee, outcomes),
+        };
+  // Grab 后取消卡的退回行按网关结果拆两格加总（#1876）：金额口径仍是
+  // 账本分录的合计，多笔分录逐行配对后相加。只下发金额数字（loader
+  // 数据要过 JSON 序列化）。
+  const postGrabCancel = (() => {
+    if (postGrabCancelBase === null) return null;
+    let refundedCents = 0;
+    let processingCents = 0;
+    for (const line of postGrabCancelBase.refundLines) {
+      const display = refundLineOf(line, outcomes);
+      refundedCents += display.refundedCents;
+      processingCents += display.processingCents;
+    }
+    return {
+      refundCents: postGrabCancelBase.refundCents,
+      callOutFeeCents: postGrabCancelBase.callOutFeeCents,
+      serviceFeeCents: row.serviceFeeCents,
+      refundedCents,
+      processingCents,
+    };
+  })();
+  // 开工后放弃的退款提示（#1876）：有网关记录且差额退完（两格都是 0，
+  // processingCents 不大于 0）才说「已退回」；还没有网关记录、或只退了
+  // 部分（shortfall），提示处理中（#1852 拍板：不新增「部分已退」文案，
+  // processingCents > 0 即处理中）。没有退款分录（托管净额 0）同样按
+  // 已退处理——没有钱在途，不夸大成处理中。
+  const abandonedAfterStartHint = abandoned
+    ? {
+        processing: (() => {
+          const line = abandonmentRefundLine(job.id, ledger);
+          return line !== null
+            ? refundLineOf(line, outcomes).processingCents > 0
+            : false;
+        })(),
+      }
+    : null;
   // 发布时金额（#695 拆 4d-4，#1412）：Grab 前取消的单显示发布那一刻的
   // Job 价格与 Service Fee，让 Requester 看到「当初付了多少」。条件不能
   // 只看 refundCard：没人抢、到点过期的单也有退款卡（#1574），不在本票
@@ -762,7 +822,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // useParams，渲染数据统一走 loader）。
     jobId: job.id,
     canRepublish,
-    abandonedAfterStart: abandonedAfterStart(job, assignments),
+    // 开工后放弃的提示数据（#1876）：null 是没有放弃（只显示链接），
+    // processing 区分「已退回」与「处理中」两种提示文案。
+    abandonedAfterStart: abandonedAfterStartHint,
     // 去付款按钮（#1482）：href 用同一个 jobId 拼。
     canPay,
     // 付款回跳的自动等待（#1874）：true 时组件轮询等付款结果，期间隐藏
@@ -2266,19 +2328,34 @@ export default function RequesterJobDetailPage() {
       {/* Grab 后取消的金额卡（#893）：退回的 Job 价格、Check-in 后付给
           Worker 的 Call-out Fee、不退的 Service Fee 各一行，金额全部
           取自账本（loader 的 postGrabCancel），不加合计行（ADR 0004
-          第 4 条）。Call-out Fee 为 0（没 Check-in 就取消）时不出该行。 */}
+          第 4 条）。Call-out Fee 为 0（没 Check-in 就取消）时不出该行。
+          退回的 Job 价格按网关结果拆两行（#1876，#1852 拆 5）：网关退了
+          的部分显示已退金额；还没退（或只退了部分）的另显示处理中行，
+          和退款卡同一规则；两格都是 0（Call-out Fee ≥ 托管净额，没有
+          退款分录）照旧只显示 NZ$0.00 的已退行。 */}
       {postGrabCancel !== null && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.postGrabCancel.title")}
           </h2>
           <div className="mt-2 text-sm">
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <span className="text-muted-foreground">
-                {t(lang, "requester.jobDetail.postGrabCancel.refund")}
-              </span>
-              <Money cents={postGrabCancel.refundCents} lang={lang} />
-            </div>
+            {(postGrabCancel.refundedCents > 0 ||
+              postGrabCancel.processingCents === 0) && (
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.postGrabCancel.refund")}
+                </span>
+                <Money cents={postGrabCancel.refundedCents} lang={lang} />
+              </div>
+            )}
+            {postGrabCancel.processingCents > 0 && (
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.postGrabCancel.refundProcessing")}
+                </span>
+                <Money cents={postGrabCancel.processingCents} lang={lang} />
+              </div>
+            )}
             {postGrabCancel.callOutFeeCents > 0 && (
               <div className="flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">
@@ -2298,18 +2375,22 @@ export default function RequesterJobDetailPage() {
       )}
       {/* 重新发布（#637）：过期单给「重新发布」链接（发布页按 ?from=
           预填原内容，日期 / 时段重新选）；开工后 Abandonment 过期的另外
-          提示退款说明（工单价格与 Service Fee 分开写，ADR 0004）。开工前
-          放弃、之后没人抢而过期的单只显示链接。Organization Member 代看
-          的单不显示链接（loader 的 canRepublish 已挡），退款提示照常显示。 */}
-      {(canRepublish || abandonedAfterStart) && (
+          提示退款说明（工单价格与 Service Fee 分开写，ADR 0004）。网关
+          退款还没派发（或只退了部分）时提示处理中（#1876，#1852 拆 5），
+          不在钱没退全时说「已退回」。开工前放弃、之后没人抢而过期的单
+          只显示链接。Organization Member 代看的单不显示链接（loader 的
+          canRepublish 已挡），退款提示照常显示。 */}
+      {(canRepublish || abandonedAfterStart !== null) && (
         <Card>
-          {abandonedAfterStart && (
+          {abandonedAfterStart !== null && (
             <p className="text-sm text-muted-foreground">
-              {t(lang, "requester.jobDetail.republish.hint")}
+              {abandonedAfterStart.processing
+                ? t(lang, "requester.jobDetail.republish.hintProcessing")
+                : t(lang, "requester.jobDetail.republish.hint")}
             </p>
           )}
           {canRepublish && (
-            <div className={abandonedAfterStart ? "mt-3" : undefined}>
+            <div className={abandonedAfterStart !== null ? "mt-3" : undefined}>
               <Button
                 as="link"
                 variant="secondary"

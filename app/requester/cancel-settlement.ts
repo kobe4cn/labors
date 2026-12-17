@@ -12,19 +12,30 @@ import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import type { Assignment, Job } from "../core/ports";
 
+/** 退款卡一行的金额与对应退款分录的 id（#1872）。分录查不到时 id 是
+ *  undefined（金额仍有值），#1852 部分 4 按网关结果对账时没有分录可指。 */
+export interface RefundCardLine {
+  readonly cents: Cents;
+  readonly ledgerEntryId: string | undefined;
+}
+
 /** Grab 后取消的展示金额：退回的 Job 价格与付给 Worker 的 Call-out Fee。
  * Service Fee（不退）由调用方从 row.serviceFeeCents（账本 FEE 净额）
- * 取，不在这里算。 */
+ * 取，不在这里算。refundLines 是退回的每一笔（#1876）：金额口径与
+ * refundCents 相同，带分录 id 供详情页按网关结果显示处理中（#1852
+ * 拆 5）。 */
 export interface PostGrabCancelAmounts {
   readonly refundCents: Cents;
   readonly callOutFeeCents: Cents;
+  readonly refundLines: readonly RefundCardLine[];
 }
 
 /**
  * 本 Job 账本里 `SECURED:<jobId>` 的退回与 Call-out Fee 合计：memo
  * 精确等于 "Refund"（to 以 `REQUESTER:` 开头）与 "Call-out Fee"（to
  * 以 `PAYABLE:` 开头）的分录各加总。金额为 0 的那笔账本里本来就不写
- * （callOutSettlementEntries 的约定），没有分录时结果是 0。
+ * （callOutSettlementEntries 的约定），没有分录时结果是 0。退回的每条
+ * 分录各成一行（refundLines，#1876），顺序照账本数组。
  */
 export function postGrabCancelAmounts(
   jobId: string,
@@ -33,12 +44,14 @@ export function postGrabCancelAmounts(
   const securedAccount = `SECURED:${jobId}`;
   let refundCents = 0;
   let callOutFeeCents = 0;
+  const refundLines: RefundCardLine[] = [];
   for (const entry of ledger) {
     if (entry.jobId !== jobId || entry.from !== securedAccount) {
       continue;
     }
     if (entry.memo === "Refund" && entry.to.startsWith("REQUESTER:")) {
       refundCents += entry.amount;
+      refundLines.push({ cents: entry.amount, ledgerEntryId: entry.id });
     } else if (
       entry.memo === "Call-out Fee" &&
       entry.to.startsWith("PAYABLE:")
@@ -46,7 +59,7 @@ export function postGrabCancelAmounts(
       callOutFeeCents += entry.amount;
     }
   }
-  return { refundCents, callOutFeeCents };
+  return { refundCents, callOutFeeCents, refundLines };
 }
 
 /** 到点过期的展示金额：整单退回的 Job 价格与 Service Fee 各一行。 */
@@ -114,11 +127,32 @@ export function abandonedAfterStart(
   );
 }
 
-/** 退款卡一行的金额与对应退款分录的 id（#1872）。分录查不到时 id 是
- *  undefined（金额仍有值），#1852 部分 4 按网关结果对账时没有分录可指。 */
-export interface RefundCardLine {
-  readonly cents: Cents;
-  readonly ledgerEntryId: string | undefined;
+/**
+ * 开工后放弃（Abandonment）的退款分录（#1876）：from 本单托管、to 以
+ * `REQUESTER:` 开头、memo **完整等于** "Refund Secured Amount
+ * (Abandonment)" 的最后一条（同 lastRefundEntry 取最后一条的口径）。
+ * 降价写的分录 memo 是 "Refund Secured Amount"，Grab 后取消写的是
+ * "Refund"，按精确匹配都不会混进来；金额与分录 id 供详情页按网关结果
+ * 显示退款处理中（#1852 拆 5）。没有这条分录（开工前放弃、托管净额为 0）
+ * 返回 null；调用方先用 abandonedAfterStart 确认这是开工后放弃的单。
+ */
+export function abandonmentRefundLine(
+  jobId: string,
+  ledger: readonly LedgerEntry[],
+): RefundCardLine | null {
+  const securedAccount = `SECURED:${jobId}`;
+  const entry = ledger
+    .filter(
+      (candidate) =>
+        candidate.jobId === jobId &&
+        candidate.from === securedAccount &&
+        candidate.to.startsWith("REQUESTER:") &&
+        candidate.memo === "Refund Secured Amount (Abandonment)",
+    )
+    .at(-1);
+  return entry === undefined
+    ? null
+    : { cents: entry.amount, ledgerEntryId: entry.id };
 }
 
 /** 详情页「Refunded」区与 My jobs 列表两格共用的口径（#1872）：已取消、
