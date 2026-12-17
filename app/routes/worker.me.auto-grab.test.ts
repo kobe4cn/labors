@@ -622,6 +622,29 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     expect(fresh).not.toContain('role="status"');
   });
 
+  it("保存成功后（?saved=1）再提交非法值 400：只显示字段错误，不显示保存成功提示（#1907 浏览器验收）", async () => {
+    const { loader, commitLogin, Page } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 表单提交到当前 URL（仍带 ?saved=1），4xx 后 loader 数据里 saved 仍为 true。
+    const data = (await loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?saved=1`),
+    )) as LoaderData;
+    expect(data.saved).toBe(true);
+
+    const html = renderPage(Page, data, {
+      errors: { dailyCap: "aboveCap" },
+      values: { ...data.values, dailyCap: "99" },
+    });
+
+    expect(html).toContain(
+      "The daily cap cannot exceed the platform limit.",
+    );
+    expect(html).not.toContain('role="status"');
+    expect(html).not.toContain("Auto-Grab Rule saved.");
+  });
+
   it("zh-CN：Auto-Grab Rule 按 terms.ts 保留英文（标题与保存成功提示），不译成「自动抢单规则」（验收标准 3）", async () => {
     const html = await renderWithLoader({ saved: true, lang: "zh-CN" });
     expect(html).toContain("<h1");

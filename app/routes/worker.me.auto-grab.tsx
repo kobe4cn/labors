@@ -460,8 +460,11 @@ export default function WorkerAutoGrabPage() {
           >
             {t(lang, "worker.autoGrab.save")}
           </Button>
-          {/* 保存成功提示：redirect 回本页（?saved=1）后按 role=status 播报。 */}
-          {saved && (
+          {/* 保存成功提示：redirect 回本页（?saved=1）后按 role=status 播报。
+              表单提交到当前 URL（仍带 ?saved=1），400 后不重跑 loader、saved
+              还是 true；此时有 actionData（字段错误），不再显示成功提示，免得
+              和字段错误矛盾（#1907 浏览器验收，同 operator.open-phases）。 */}
+          {saved && actionData === undefined && (
             <p role="status" className="text-sm text-muted-foreground">
               {t(lang, "worker.autoGrab.saved")}
             </p>
