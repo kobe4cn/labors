@@ -5314,6 +5314,83 @@ test.describe.serial("主链路", () => {
     await expect(stat("Concurrent job limit")).toHaveText("10");
   });
 
+  // 开始后放弃通知 Requester（#1825 浏览器验收沉淀，真实触发）：夹具发一张
+  // Time Window 3 秒后就开的单，由现建 Worker 抢（理由同免责退出用例：
+  // withdrawn Assignment 会进 Worker 的列表、不共用 worker-1，也避开
+  // worker-1 其他单的时间窗重叠），等真实墙钟越过 start 后在 UI 上放弃
+  //（确认框是「工单会过期」的最重档文案）。Job 转 expired，requester-1
+  // 恰好收到一条 assignmentAbandonedExpired、没有 assignmentAbandoned；
+  // 通知页 en / zh-CN 文案带标题、写明已过期不会重新开放，点开到 Job
+  // 详情、徽章 Expired。用例结束把这条通知标已读，不影响后面步骤的未读数。
+  test("Worker 开始后放弃：Job 过期，requester-1 收到「已过期、不会重新开放」站内通知并跳到 Job 详情（#1825）", async ({
+    browser,
+  }) => {
+    const title = "E2E abandon after start job";
+    const job = await publishE2eJobWithOpenWindow("requester-1", title);
+    const grabber = await repo.createUser({
+      phone: "+64210000085",
+      role: "worker",
+    });
+    const assignment = await grab(grabber.id, job.id);
+    await expect
+      .poll(() => Date.now())
+      .toBeGreaterThan(job.timeWindow.start.getTime());
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const workerTab = await context.newPage();
+    try {
+      await login(
+        workerTab,
+        "+64210000085",
+        `/worker/assignments/${assignment.id}`,
+      );
+      await workerTab
+        .getByRole("button", { name: "Abandon this assignment" })
+        .click();
+      const dialog = workerTab.getByRole("dialog");
+      await expect(dialog).toContainText("this job will expire");
+      await dialog
+        .getByRole("button", { name: "Abandon this assignment" })
+        .click();
+      await expect(workerTab).toHaveURL(/\/worker\/assignments\?abandoned=1$/);
+    } finally {
+      await context.close();
+    }
+
+    const { rows } = await pool.query<{ id: string; kind: string }>(
+      `select id, kind from notifications
+        where user_id = 'requester-1' and params->>'jobId' = $1`,
+      [job.id],
+    );
+    expect(rows.map((r) => r.kind)).toEqual(["assignmentAbandonedExpired"]);
+
+    const en = `The Worker abandoned job "${title}" after the Time Window started. The job has expired and will not reopen for grabbing.`;
+    const zh = `工人在时间窗口开始后放弃了工单「${title}」，工单已过期，不会重新开放抢单。`;
+    const page = requesterPage!;
+    try {
+      await page.goto("/requester/notifications");
+      await expect(page.getByText(en, { exact: true })).toHaveCount(1);
+      await switchLang(page, "zh-CN", "/requester/notifications");
+      await expect(page.getByText(zh, { exact: true })).toHaveCount(1);
+      await switchLang(page, "en", "/requester/notifications");
+
+      await page
+        .locator("main li")
+        .filter({ hasText: en })
+        .getByRole("button")
+        .click();
+      await expect(page).toHaveURL(`/requester/jobs/${job.id}`);
+      await expect(page.getByText("Expired", { exact: true })).toBeVisible();
+    } finally {
+      await pool.query(
+        `update notifications set read_at = now() where id = any($1) and read_at is null`,
+        [rows.map((r) => r.id)],
+      );
+    }
+  });
+
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
   // operator-2 在 Painting 编辑页点「停用」→ 列表状态变 Inactive；requester-1
   // 的发布页下拉不再出现 Painting；回来点「启用」→ 状态回 Active、下拉恢复。
