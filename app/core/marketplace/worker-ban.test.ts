@@ -476,6 +476,52 @@ describe("unbanWorker", () => {
   });
 });
 
+describe("unbanWorker：目标必须是 Worker 账号", () => {
+  it.each([
+    ["形状不合法", "../worker-1"],
+    ["形状合法但不存在", "worker-404"],
+  ])("目标 %s：invalid_worker，不写事件", async (_label, workerId) => {
+    const { repo, workerBan } = setup();
+    await expect(
+      workerBan.unbanWorker({
+        workerId,
+        operatorId: "operator-1",
+        reason: "Appeal accepted",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_worker" });
+    expect(await repo.listWorkerBanEvents(workerId)).toHaveLength(0);
+  });
+
+  it("目标是 Requester / Operator：invalid_worker（不是 not_banned），不写事件", async () => {
+    const { repo, workerBan } = setup();
+    await seedRequester(repo, "requester-9");
+    await repo.createUser({
+      id: "operator-9",
+      phone: "+64219999002",
+      role: "operator",
+    });
+    for (const workerId of ["requester-9", "operator-9"]) {
+      await expect(
+        workerBan.unbanWorker({
+          workerId,
+          operatorId: "operator-1",
+          reason: "Appeal accepted",
+        }),
+      ).rejects.toMatchObject({ code: "invalid_worker" });
+      expect(await repo.listWorkerBanEvents(workerId)).toHaveLength(0);
+    }
+  });
+});
+
+describe("workerBanHistory：目标必须是 Worker 账号", () => {
+  it("形状合法但不存在：invalid_worker", async () => {
+    const { workerBan } = setup();
+    await expect(
+      workerBan.workerBanHistory("worker-404"),
+    ).rejects.toMatchObject({ code: "invalid_worker" });
+  });
+});
+
 describe("listWorkersWithBan", () => {
   it("全部 Worker 带当前 Ban 状态；名字没存为 null；没有 Worker 时返回空数组", async () => {
     const { clock, repo, workerBan } = setup();
