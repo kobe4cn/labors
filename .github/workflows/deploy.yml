@@ -30,6 +30,12 @@
 # 还要查 PRIMARY 部署的 rolloutState：circuit breaker 回滚后
 # services-stable 照样返回成功，只等 waiter 会把回滚当成部署成功。
 #
+# 回滚（#1862）：输入可选的 image_tag（已在 ECR 里的旧提交 sha，40 位小写
+# 十六进制）重跑本工作流：不构建、不跑迁移，直接用那个镜像滚动更新
+# scheduler 与 web。只回滚代码，不回滚迁移（迁移只新增，旧代码能在新表
+# 结构上运行）；能回滚的范围是 ECR 保留的最近 ecr_keep_images 个镜像，
+# 用法见 docs/runbook.md「回滚（#1424）」一节。
+#
 # 已知缺口（RDS 强制 TLS）：任务连库依赖 secret 里 DATABASE_URL 的
 # sslmode 参数（#1716 定的方案 A，见 infra/README.md「DATABASE_URL 与
 # TLS」）。secret 还没按它写好前，迁移任务会连库失败退出非 0，本工作流
@@ -44,6 +50,10 @@ on:
       confirm:
         description: "输入 deploy 确认部署生产环境"
         required: true
+        type: string
+      image_tag:
+        description: "可选：要回滚到的提交 sha（40 位小写十六进制，镜像须已在 ECR 里）；不填则按当前提交构建并部署"
+        required: false
         type: string
 
 # 同一时间只允许一个部署在跑，后来的排队，不取消进行中的部署。
@@ -71,10 +81,15 @@ jobs:
       WEB_SERVICE: ${{ vars.WEB_SERVICE }}
       SCHEDULER_SERVICE: ${{ vars.SCHEDULER_SERVICE }}
       ONEOFF_TASK_FAMILY: ${{ vars.ONEOFF_TASK_FAMILY }}
-      IMAGE_TAG: ${{ github.sha }}
+      # 回滚时是输入的旧 sha，正常部署时落到 github.sha。
+      IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
+      # 原始输入（空串 = 正常部署）：用来区分「回滚且 tag 不存在」与「正常
+      # 部署要构建」，也供输入校验用；经 env 传，不把输入插值进脚本。
+      IMAGE_TAG_INPUT: ${{ inputs.image_tag }}
 
     steps:
-      # ① 确认字串不对就中止：后面什么都不做、不 assume 角色。
+      # ① 确认字串不对就中止：后面什么都不做、不 assume 角色。image_tag
+      # 只收 40 位小写十六进制的提交 sha，格式不对一样就地中止。
       - name: 校验确认输入
         env:
           CONFIRM: ${{ inputs.confirm }}
@@ -82,6 +97,10 @@ jobs:
           set -euo pipefail
           if [ "$CONFIRM" != "deploy" ]; then
             echo "确认字串不是 deploy（confirm 必须填 deploy），部署中止。"
+            exit 1
+          fi
+          if [ -n "$IMAGE_TAG_INPUT" ] && ! grep -qE '^[0-9a-f]{40}$' <<<"$IMAGE_TAG_INPUT"; then
+            echo "image_tag 必须是 40 位小写十六进制的提交 sha（要回滚到的版本），部署中止。" >&2
             exit 1
           fi
 
@@ -153,8 +172,10 @@ jobs:
           check_origin "$scheduler_family" scheduler
           check_origin "$ONEOFF_TASK_FAMILY" oneoff
 
-      # ④ 镜像 tag = 提交 sha，ECR IMMUTABLE 同 tag 重推会失败：先查再推，
-      # 迁移失败后修好重跑时直接复用已推的镜像。
+      # ④ 镜像 tag = 提交 sha（回滚时是输入的旧 sha），ECR IMMUTABLE 同 tag
+      # 重推会失败：先查再推，迁移失败后修好重跑时直接复用已推的镜像。
+      # 回滚（给了 image_tag）时镜像必须已经在 ECR 里：没有就是回滚到一个
+      # 从未部署过的提交，直接失败，不替它构建。
       - name: 查镜像是否已存在
         id: image
         run: |
@@ -166,6 +187,10 @@ jobs:
             echo "镜像 $ECR_REPOSITORY_URL:$IMAGE_TAG 已存在，跳过构建"
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
+            if [ -n "$IMAGE_TAG_INPUT" ]; then
+              echo "ECR 里没有这个 tag：$IMAGE_TAG（回滚要求镜像已在 ECR 里，工作流不代建），部署中止。" >&2
+              exit 1
+            fi
             echo "镜像不存在，需要构建"
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
@@ -198,7 +223,10 @@ jobs:
       # build/scheduler/migrate-cli.js。退出码非 0（含 null，如拉镜像失败、
       # 连库失败）就中止——服务保持在上一版本，什么都不更新。
       # wait tasks-stopped 约 10 分钟超时：超时同样是失败，不 || true。
+      # 回滚（给了 image_tag）跳过这一步：只回滚代码，不回滚迁移——迁移
+      # 只新增，旧代码能在新表结构上运行（docs/runbook.md「回滚（#1424）」）。
       - name: 跑一次性迁移任务
+        if: inputs.image_tag == ''
         run: |
           set -euo pipefail
           network=$(aws ecs describe-services --cluster "$ECS_CLUSTER" \
@@ -245,6 +273,7 @@ jobs:
           fi
 
       # ⑦ scheduler 先、web 后（同一张镜像，逐个更新、逐个等稳定）。
+      # 回滚同样走这里、不跳过：换回旧镜像后仍要等稳定并核对 rolloutState。
       - name: 滚动更新 scheduler 与 web
         run: |
           set -euo pipefail
