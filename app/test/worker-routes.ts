@@ -432,6 +432,15 @@ export async function seedOpenJob(
       cargoSize: string;
       cargoWeightKg: number;
     };
+    /** 取货/送达坐标（#1903 测试种子）：形状同 publishJob 的可选坐标
+     *  字段（生产里只由服务端按地址 id 回查写入），给了才写键，供
+     *  loader 测试造带精确坐标的施工单 / 送货单。 */
+    coords?: {
+      addressLat?: number;
+      addressLng?: number;
+      dropoffLat?: number;
+      dropoffLng?: number;
+    };
   } = {},
 ): Promise<Job> {
   // #479 起同一 Worker 抢多张单会被 Time Window 重叠拦截：同一用例里
@@ -467,6 +476,20 @@ export async function seedOpenJob(
     ...(options.delivery === undefined
       ? {}
       : normalizeDeliveryFields("delivery", options.delivery)),
+    // 坐标只在给了时写键（#1903）：与 publishJob 的写入一致（成对由
+    // 调用方保证，存储层不校验）。
+    ...(options.coords?.addressLat === undefined
+      ? {}
+      : { addressLat: options.coords.addressLat }),
+    ...(options.coords?.addressLng === undefined
+      ? {}
+      : { addressLng: options.coords.addressLng }),
+    ...(options.coords?.dropoffLat === undefined
+      ? {}
+      : { dropoffLat: options.coords.dropoffLat }),
+    ...(options.coords?.dropoffLng === undefined
+      ? {}
+      : { dropoffLng: options.coords.dropoffLng }),
   });
 }
 
