@@ -230,6 +230,21 @@ export interface StripeGatewayOptions {
 }
 
 /**
+ * 网关是否明确回答「幂等键冲突」（#1366 / #1922）。stripe-node 23.3.0 的
+ * generateV1Error 只在 400 / 404 且 type 为 idempotency_error 时生成
+ * StripeIdempotencyError；同键请求还在处理中的 409 会落到 StripeAPIError
+ * （SDK 先按 409 自动重试，用完重试次数才抛）。两种都带 rawType
+ * "idempotency_error"，所以按 rawType 判断，不按子类、也不按 error.name
+ * （真实 SDK 下是 "Error"）。
+ */
+function isIdempotencyConflict(error: unknown): boolean {
+  return (
+    error instanceof Stripe.errors.StripeError &&
+    error.rawType === "idempotency_error"
+  );
+}
+
+/**
  * 用给定的 Stripe 密钥建 PaymentGateway。密钥由调用方传入（接线票从
  * 环境读）；这里不读 process.env，也不在模块顶层做任何事。
  */
@@ -394,12 +409,11 @@ export function createStripeGateway(
           },
         );
       } catch (error) {
-        // 幂等冲突（#1366）：并发绑定下 Stripe 对后到的请求回 409。真实
-        // SDK 的 StripeIdempotencyError 的 error.name 是 "Error"，只认
-        // instanceof——其余错误原样抛，不然网关出故障会被当成可重试的
-        // 冲突。新错误的 message 是固定文案：Stripe 的原始文案带 id，会
-        // 跟着路由层的日志走。
-        if (error instanceof Stripe.errors.StripeIdempotencyError) {
+        // 幂等冲突（#1366）：并发绑定下 Stripe 对后到的请求回 409（判断
+        // 见 isIdempotencyConflict）。其余错误原样抛，不然网关出故障会被
+        // 当成可重试的冲突。新错误的 message 是固定文案：Stripe 的原始
+        // 文案带 id，会跟着路由层的日志走。
+        if (isIdempotencyConflict(error)) {
           throw new GatewayIdempotencyConflictError();
         }
         throw error;
@@ -421,8 +435,9 @@ export function createStripeGateway(
         });
       } catch (error) {
         // 同 createCustomer：幂等冲突归到端口的 GatewayIdempotencyConflictError
-        // （#1366），其余错误原样抛。
-        if (error instanceof Stripe.errors.StripeIdempotencyError) {
+        // （#1366），其余错误原样抛。本调用不带幂等键，但 SDK 重试 POST 时
+        // 会自动加键，仍可能遇到 409。
+        if (isIdempotencyConflict(error)) {
           throw new GatewayIdempotencyConflictError();
         }
         throw error;

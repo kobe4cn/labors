@@ -525,61 +525,81 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
 
     // #1366 / #1922：createCustomer / createSetupIntent 的幂等冲突分类。
     // 两位 Organization 管理员并发发起绑定时，Stripe 对后到的请求回 409
-    // 幂等冲突。真实 stripe-node（23.3.0）抛的 StripeIdempotencyError 的
-    // error.name 是 "Error"，按 name 认不出来，适配器用 instanceof 判断、
-    // 归到端口的 GatewayIdempotencyConflictError；新错误的 message 是固定
-    // 文案，不带 Stripe 原始文案里的 id（路由层会把错误记进日志）。去掉
-    // 转换逻辑这两条要红。
-    it("createCustomer 遇幂等冲突：抛 GatewayIdempotencyConflictError，message 是固定文案不带 id（#1366）", async () => {
-      const create = vi
-        .spyOn(protoOf(sdk.customers), "create")
-        .mockRejectedValue(
-          new Stripe.errors.StripeIdempotencyError({
-            message:
-              "Requests with this idempotency key have already been completed with different input parameters (cus_1922)",
-            type: "idempotency_error",
-          }),
+    // 幂等冲突。错误对象用 SDK 自己的 StripeError.generate 按 HTTP 状态码
+    // 生成，和真实请求走同一条分类：409 得到的是 StripeAPIError（不是
+    // StripeIdempotencyError），400 同键不同参才是 StripeIdempotencyError；
+    // 两种都要归到端口的 GatewayIdempotencyConflictError。新错误的 message
+    // 是固定文案，不带 Stripe 原始文案里的 id（路由层会把错误记进日志）。
+    // 去掉转换逻辑，或改回只认 StripeIdempotencyError，这几条要红。
+    const idempotencyConflicts = [
+      {
+        label: "409 同键请求处理中",
+        statusCode: 409,
+        sdkClass: "StripeAPIError",
+      },
+      {
+        label: "400 同键不同参",
+        statusCode: 400,
+        sdkClass: "StripeIdempotencyError",
+      },
+    ];
+    function sdkIdempotencyError(statusCode: number, id: string): Error {
+      return Stripe.errors.StripeError.generate({
+        type: "idempotency_error",
+        statusCode,
+        message: `Keys for idempotent requests can only be used for one request at a time (${id})`,
+      });
+    }
+
+    it.each(idempotencyConflicts)(
+      "createCustomer 遇幂等冲突（$label）：抛 GatewayIdempotencyConflictError，message 是固定文案不带 id（#1366）",
+      async ({ statusCode, sdkClass }) => {
+        const sdkError = sdkIdempotencyError(statusCode, "cus_1922");
+        // 前提：SDK 对这个状态码生成的确实是这个类
+        expect(sdkError.constructor.name).toBe(sdkClass);
+        const create = vi
+          .spyOn(protoOf(sdk.customers), "create")
+          .mockRejectedValue(sdkError);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        const error: unknown = await gateway
+          .createCustomer({ organizationId: "org-1922" })
+          .catch((caught: unknown) => caught);
+
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(error).toBeInstanceOf(GatewayIdempotencyConflictError);
+        expect((error as Error).name).toBe("GatewayIdempotencyConflictError");
+        // 完整比对固定文案：Stripe 的原始 message 带 id，不能带出来。
+        expect((error as Error).message).toBe(
+          "payments gateway: idempotency conflict",
         );
-      const gateway = createStripeGateway("sk_test_构造不调用 API");
+        expect((error as Error).message).not.toContain("cus_1922");
+      },
+    );
 
-      const error: unknown = await gateway
-        .createCustomer({ organizationId: "org-1922" })
-        .catch((caught: unknown) => caught);
+    it.each(idempotencyConflicts)(
+      "createSetupIntent 遇幂等冲突（$label）：抛 GatewayIdempotencyConflictError，message 是固定文案不带 id（#1366）",
+      async ({ statusCode, sdkClass }) => {
+        const sdkError = sdkIdempotencyError(statusCode, "seti_1922");
+        expect(sdkError.constructor.name).toBe(sdkClass);
+        const create = vi
+          .spyOn(protoOf(sdk.setupIntents), "create")
+          .mockRejectedValue(sdkError);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
 
-      expect(create).toHaveBeenCalledTimes(1);
-      expect(error).toBeInstanceOf(GatewayIdempotencyConflictError);
-      expect((error as Error).name).toBe("GatewayIdempotencyConflictError");
-      // 完整比对固定文案：Stripe 的原始 message 带 id，不能带出来。
-      expect((error as Error).message).toBe(
-        "payments gateway: idempotency conflict",
-      );
-      expect((error as Error).message).not.toContain("cus_1922");
-    });
+        const error: unknown = await gateway
+          .createSetupIntent("cus_1922")
+          .catch((caught: unknown) => caught);
 
-    it("createSetupIntent 遇幂等冲突：抛 GatewayIdempotencyConflictError，message 是固定文案不带 id（#1366）", async () => {
-      const create = vi
-        .spyOn(protoOf(sdk.setupIntents), "create")
-        .mockRejectedValue(
-          new Stripe.errors.StripeIdempotencyError({
-            message:
-              "Requests with this idempotency key have already been completed with different input parameters (seti_1922)",
-            type: "idempotency_error",
-          }),
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(error).toBeInstanceOf(GatewayIdempotencyConflictError);
+        expect((error as Error).name).toBe("GatewayIdempotencyConflictError");
+        expect((error as Error).message).toBe(
+          "payments gateway: idempotency conflict",
         );
-      const gateway = createStripeGateway("sk_test_构造不调用 API");
-
-      const error: unknown = await gateway
-        .createSetupIntent("cus_1922")
-        .catch((caught: unknown) => caught);
-
-      expect(create).toHaveBeenCalledTimes(1);
-      expect(error).toBeInstanceOf(GatewayIdempotencyConflictError);
-      expect((error as Error).name).toBe("GatewayIdempotencyConflictError");
-      expect((error as Error).message).toBe(
-        "payments gateway: idempotency conflict",
-      );
-      expect((error as Error).message).not.toContain("seti_1922");
-    });
+        expect((error as Error).message).not.toContain("seti_1922");
+      },
+    );
 
     // 幂等冲突以外的网关故障照旧原样抛：把「该重试的冲突」和「网关自己
     // 出故障」分开，吞掉的话网关故障会被调用方当成可重试的冲突。
