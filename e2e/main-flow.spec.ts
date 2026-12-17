@@ -12487,6 +12487,147 @@ test.describe.serial("主链路", () => {
     expect(claimsAfterClose[1]?.[1]).toBe("open");
   });
 
+  // #1682（#1596 后续，票面 Browser check 的沉淀）：送货类 Job 的返修单页
+  // 下发送达地址。造数同 #1593（Claim id、手机号、Job 标题换一套，类目换
+  // delivery；delivery 预置 0 天质保，Claim 直接插库）：财务另派 worker-2
+  // 后，worker-2 打开返修单页——assigned 时「Address」行下面有恰好一行
+  // 「Drop-off address」，含送达街道、城区、城市、邮编，旁边一个「Open in
+  // Maps」链接，href 的 query 是同一串送达地址；.data 带 dropoffAddress /
+  // dropoffMapUrl。原 Worker 打开同一地址 404、响应体不含送达街道。返修单
+  // 结束（completed，直接改库：确认完成会记账，这里只验地址收回，不走
+  // Requester 确认）后刷新：送达地址行、两个地图链接都不在，只剩城区，
+  // .data 也没有这两个键和送达街道。
+  test("送货类 Job 的返修单页：assigned 时被指派的 worker-2 看到送达地址行和对应的 Open in Maps 链接，原 Worker 404，返修单 completed 后刷新送达地址与链接都收回、只剩城区（#1682）", async ({
+    browser,
+  }) => {
+    const claimWorkerPhone = "+64210000166";
+    const claimWorker = await repo.createUser({
+      phone: claimWorkerPhone,
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty repair delivery job";
+    const job = await publishE2eJob("requester-1", jobTitle, "delivery");
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    const claimId = "e2e-wc-repair-dropoff";
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ($1, $2, $3, 'requester-1', $4, $5::jsonb, 'refused', now())`,
+      [
+        claimId,
+        assignment.id,
+        job.id,
+        claimWorker.id,
+        JSON.stringify({ text: "Timber arrived split", lang: "en" }),
+      ],
+    );
+
+    // 财务另派 worker-2、NZ$50（写法同 #1593：复用 operatorPage，单跑或
+    // 档位不对时补登）。
+    const operator = operatorPage!;
+    const claimDetailUrl = `/operator/warranty-claims/${claimId}`;
+    await operator.goto(claimDetailUrl);
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", claimDetailUrl);
+    }
+    await expect(financeTag).toBeVisible();
+    await operator.getByLabel("Worker id", { exact: true }).fill("worker-2");
+    await operator.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
+    await operator.getByRole("button", { name: "Reassign", exact: true }).click();
+    await expect(
+      operator.getByRole("heading", {
+        name: "Reassigned repair",
+        exact: true,
+      }),
+    ).toHaveCount(1);
+
+    // 1. worker-2 打开返修单页（assigned）：Address 行恰好一个（主地址），
+    //    「Drop-off address」行恰好一个，含送达地址整串；页面上「Open in
+    //    Maps」链接两个，送达那一格里恰好一个，href 的 query 是送达地址。
+    const worker2 = worker2Page!;
+    const repairUrl = `/worker/warranty-repairs/${claimId}`;
+    await worker2.goto(repairUrl);
+    if (worker2.url().includes("/login")) {
+      await login(worker2, WORKER2_PHONE, repairUrl);
+    }
+    const detailRows = worker2.locator("dl");
+    await expect(detailRows).toHaveCount(1);
+    await expect(cell(detailRows, "Status")).toHaveText(/^Assigned$/);
+    const dropoffLine = "128 Ponsonby Road, Ponsonby, Auckland, 1011";
+    await expect(cell(detailRows, "Address")).toHaveCount(1);
+    await expect(cell(detailRows, "Address")).toContainText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    const dropoffCell = cell(detailRows, "Drop-off address");
+    await expect(dropoffCell).toHaveCount(1);
+    await expect(dropoffCell).toContainText(dropoffLine);
+    await expect(
+      worker2.getByRole("link", { name: "Open in Maps" }),
+    ).toHaveCount(2);
+    const dropoffMaps = dropoffCell.getByRole("link", { name: "Open in Maps" });
+    await expect(dropoffMaps).toHaveCount(1);
+    await expect(dropoffMaps).toHaveAttribute(
+      "href",
+      `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(dropoffLine)}`,
+    );
+    const activeData = await worker2.request.get(`${repairUrl}.data`);
+    expect(activeData.status()).toBe(200);
+    const activeBody = await activeData.text();
+    expect(activeBody).toContain('"dropoffAddress"');
+    expect(activeBody).toContain('"dropoffMapUrl"');
+    expect(activeBody).toContain("128 Ponsonby Road");
+
+    // 2. 原 Worker 打开同一地址：404，响应体不含送达街道。
+    const claimWorkerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const claimWorkerPage = await claimWorkerContext.newPage();
+    try {
+      await login(claimWorkerPage, claimWorkerPhone, "/");
+      const denied = await claimWorkerPage.goto(repairUrl);
+      expect(denied?.status()).toBe(404);
+      await expect(
+        claimWorkerPage.getByRole("heading", { name: "Page not found" }),
+      ).toBeVisible();
+      expect(await denied?.text()).not.toContain("128 Ponsonby Road");
+    } finally {
+      await claimWorkerContext.close();
+    }
+
+    // 3. 返修单 completed（Claim closed）后刷新：状态 Completed、城区那一行
+    //    恰好一个（先确认页面渲染了），送达地址行、主地址行、地图链接、
+    //    送达街道都为 0；.data 也没有 dropoffAddress / dropoffMapUrl 键。
+    await pool.query(
+      `update warranty_repairs set status = 'completed', completed_at = now()
+         where claim_id = $1 and status in ('assigned', 'submitted')`,
+      [claimId],
+    );
+    await pool.query(
+      `update warranty_claims set status = 'closed', closed_at = now()
+         where id = $1`,
+      [claimId],
+    );
+    await worker2.reload();
+    await expect(cell(detailRows, "Status")).toHaveText(/^Completed$/);
+    await expect(cell(detailRows, "Suburb")).toHaveText(/^Mount Wellington$/);
+    await expect(cell(detailRows, "Drop-off address")).toHaveCount(0);
+    await expect(cell(detailRows, "Address")).toHaveCount(0);
+    await expect(worker2.getByText("128 Ponsonby Road")).toHaveCount(0);
+    await expect(
+      worker2.getByRole("link", { name: "Open in Maps" }),
+    ).toHaveCount(0);
+    const endedData = await worker2.request.get(`${repairUrl}.data`);
+    expect(endedData.status()).toBe(200);
+    const endedBody = await endedData.text();
+    expect(endedBody).toContain("Mount Wellington");
+    expect(endedBody).not.toContain("128 Ponsonby Road");
+    expect(endedBody).not.toContain('"dropoffAddress"');
+    expect(endedBody).not.toContain('"dropoffMapUrl"');
+  });
+
   // #1614（票面 Browser check 的沉淀）：Requester 一侧的打回记录。Requester
   // 从「我的工单」列表点标题进详情页（不手输地址），在验收区走 UI 表单
   // 打回（写法照 #768 用例；不用 rejectOnce——它的理由是固定的，分不出

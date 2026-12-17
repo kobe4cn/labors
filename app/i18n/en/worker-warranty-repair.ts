@@ -14,6 +14,7 @@ const enWorkerWarrantyRepair = {
   "worker.warrantyRepair.address": "Address",
   "worker.warrantyRepair.addressPurged":
     "Address cleared under the retention period. Please contact Operations.",
+  "worker.warrantyRepair.dropoffAddress": "Drop-off address",
   "worker.warrantyRepair.fee": "Repair fee",
   "worker.warrantyRepair.feeHelp":
     "Paid by the platform when the requester confirms the repair.",

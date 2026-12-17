@@ -5,8 +5,9 @@
  * 结束（completed / timedOut / cancelled）后收回，只剩城区。
  * 纯函数：资格判定在这里，路由只照结果下发，不自己拼规则。
  *
- * 隐私（ADR 0009 / #40）：只读主地址，不碰送货类的 dropoff*（#1682）；
- * 地址和拼出的地图链接不进日志。地址已按 90 天保留期清除（Job 地址的
+ * 隐私（ADR 0009 / #40）：地址和拼出的地图链接不进日志。送货类 Job 的
+ * 送达地址（dropoff*）按同一条规则经 repairDropoffFor 另行下发（#1682）。
+ * 地址已按 90 天保留期清除（Job 地址的
  * 清空尚未实现，见 ADR 0017「保存期限」；清空后 PG 读出来没有
  * addressStreet 键）时返回 "purged"，页面提示联系运营——被另派的
  * Worker 和 Requester 之间没有聊天，联系不上 Requester。
@@ -51,5 +52,44 @@ export function repairAddressFor(
     suburb: job.addressSuburb,
     city: job.addressCity,
     postcode: job.addressPostcode,
+  };
+}
+
+/**
+ * 送货类 Job 的送达地址（#1682，ADR 0017「返修单被指派人」）：货送坏了的
+ * 返修多半要去送达地址，资格判定与 repairAddressFor 同一条规则（assigned /
+ * submitted 时下发给被指派的 Worker，结束后收回）。判别送货类只看
+ * dropoffStreet 是否存在，不用 evidenceType（moving 也是 pickup-delivery
+ * 但不存 dropoff*）。主地址已按保留期清除时一并不下发——页面已按主地址的
+ * "purged" 提示联系运营，不另加提示；非送货类（没有 dropoffStreet）同样
+ * 不下发。返回值形状与 RepairAddress 相同，路由照 repairAddressFor 的
+ * 写法下发。
+ */
+export function repairDropoffFor(
+  repair: Pick<WarrantyRepair, "status" | "workerId">,
+  viewerId: string,
+  job: Pick<
+    Job,
+    | "addressStreet"
+    | "dropoffStreet"
+    | "dropoffSuburb"
+    | "dropoffCity"
+    | "dropoffPostcode"
+  >,
+): RepairAddress | null {
+  if (
+    repair.workerId !== viewerId ||
+    !ACTIVE_WARRANTY_REPAIR_STATUSES.includes(repair.status)
+  ) {
+    return null;
+  }
+  if (job.addressStreet === undefined || job.dropoffStreet === undefined) {
+    return null;
+  }
+  return {
+    street: job.dropoffStreet,
+    suburb: job.dropoffSuburb,
+    city: job.dropoffCity,
+    postcode: job.dropoffPostcode,
   };
 }

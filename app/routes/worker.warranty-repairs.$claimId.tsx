@@ -5,11 +5,12 @@
 // 返修单变 submitted，等 Requester 确认；返修费在确认后才入账，提交不记账）。
 // 门禁：只有返修单上的 Worker 能看、能提交——别的 Worker（含原 Worker）和
 // Claim 不存在都是 404（不泄漏 Claim 是否存在）；Requester / Operator 403。
-// 隐私（ADR 0009 / #40，#1596 扩展见 ADR 0017「返修单被指派人」）：门牌
-// 地址只在返修单进行中（assigned / submitted）下发给被指派的 Worker（返修
-// 要上门，「成交后给接单 Worker」扩展到返修单的被指派人），结束后收回、
-// 只剩城区；地址已按保留期清除时只提示联系运营。Job 查询放在归属校验
-// 之后，走仓库（commands.getJob 对本人无关的 Job 返回 undefined）。
+// 隐私（ADR 0009 / #40，#1596 / #1682 扩展见 ADR 0017「返修单被指派人」）：
+// 门牌地址和送货类 Job 的送达地址只在返修单进行中（assigned / submitted）
+// 下发给被指派的 Worker（返修要上门，「成交后给接单 Worker」扩展到返修单
+// 的被指派人），结束后收回、只剩城区；地址已按保留期清除时只提示联系运营
+// （送达地址一并不下发）。Job 查询放在归属校验之后，走仓库
+// （commands.getJob 对本人无关的 Job 返回 undefined）。
 // 提交表单带回页面看到的那张返修单 id，与当前最新一张不一致就 409：Worker
 // 是按页面上的返修费提交的，不能替他提交没见过的返修单（取消后另派给同一
 // 个人时会换一张，#1546 / #1586）。先例：抢单表单的 expectedPrice、财务取消
@@ -35,7 +36,10 @@ import {
   getServerWarrantyClaimStore,
   getServerWarrantyClaims,
 } from "../core/marketplace.server";
-import { repairAddressFor } from "../core/warranty-repair-address";
+import {
+  repairAddressFor,
+  repairDropoffFor,
+} from "../core/warranty-repair-address";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -145,15 +149,40 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   } else if (addressLine !== null) {
     addressKeys = { address: addressLine, mapUrl: mapSearchUrl(addressLine) };
   }
+  // 送达地址（#1682，ADR 0017「返修单被指派人」）：送货类 Job 与主地址
+  // 同一条规则——进行中下发、结束收回（repairDropoffFor 返回 null，键
+  // 就不存在）；主地址已清除时一并不下发（addressPurged 已提示联系运营）。
+  // 地址行与地图链接的 query 用同一串，写法照上面的主地址。
+  const repairDropoff = repairDropoffFor(repair, user.id, job);
+  const dropoffLine =
+    repairDropoff === null
+      ? null
+      : addressLineOf([
+          repairDropoff.street,
+          repairDropoff.suburb,
+          repairDropoff.city,
+          repairDropoff.postcode,
+        ]);
+  let dropoffKeys: {
+    dropoffAddress?: string;
+    dropoffMapUrl?: string | null;
+  } = {};
+  if (dropoffLine !== null) {
+    dropoffKeys = {
+      dropoffAddress: dropoffLine,
+      dropoffMapUrl: mapSearchUrl(dropoffLine),
+    };
+  }
   return {
     lang,
     claimId,
     repairId: repair.id,
     // 标题和城区谁都给；street / postcode 只在上面地址规则放行时经
-    // addressKeys 下发，不单独下发。
+    // addressKeys / dropoffKeys 下发，不单独下发。
     title: job.title,
     suburb: job.addressSuburb,
     ...addressKeys,
+    ...dropoffKeys,
     fee: formatNzd(repair.fee, lang),
     status: repair.status,
     statusLabel: t(lang, `worker.warrantyRepair.status.${repair.status}`),
@@ -263,6 +292,8 @@ export default function WorkerWarrantyRepairPage() {
     address,
     mapUrl,
     addressPurged,
+    dropoffAddress,
+    dropoffMapUrl,
     fee,
     status,
     statusLabel,
@@ -314,6 +345,18 @@ export default function WorkerWarrantyRepairPage() {
           {addressPurged === true ? (
             <DetailRow label={t(lang, "worker.warrantyRepair.address")}>
               {t(lang, "worker.warrantyRepair.addressPurged")}
+            </DetailRow>
+          ) : null}
+          {/* 送达地址（#1682）：送货类 Job 在返修单进行中下发，写法同
+              主地址；结束态或非送货类两个键都没有，这一行不出现。 */}
+          {dropoffAddress !== undefined ? (
+            <DetailRow label={t(lang, "worker.warrantyRepair.dropoffAddress")}>
+              <p>
+                {dropoffAddress}
+                {dropoffMapUrl !== null && dropoffMapUrl !== undefined ? (
+                  <OpenInMapsLink href={dropoffMapUrl} lang={lang} />
+                ) : null}
+              </p>
             </DetailRow>
           ) : null}
           <DetailRow label={t(lang, "worker.warrantyRepair.fee")}>
