@@ -37,6 +37,14 @@ import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.serv
 import { moveJobStartToSoon, pool, repo, warrantyClaims } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
+import {
+  CANDIDATE_FIELDS,
+  CANDIDATE_ID,
+  CANDIDATE_LABEL,
+  CANDIDATE_LAT,
+  CANDIDATE_LNG,
+  CANDIDATE_QUERY,
+} from "./support/address-candidate";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
@@ -1303,6 +1311,87 @@ test.describe.serial("主链路", () => {
     const requests = (await stubRequests()).slice(requestsBefore.length);
     expect(requests).toContain("/api/nz/address/autocomplete");
     expect(requests.filter((pathname) => pathname.includes("?"))).toEqual([]);
+  });
+
+  // #1833（ADR 0017）：选中地址候选后，表单带隐藏字段 addressLookupId（候选
+  // id），发布时服务端按它回查、一致才存坐标；手改街道就清空 id。e2e/run.ts
+  // 在桩上给专用查询词注册了候选和详情（e2e/support/address-candidate.ts），
+  // 别的查询照旧 503。生产构建没有支付网关，走不到真正发布（服务端回查与
+  // 存坐标由 requester.jobs.new.test.ts 覆盖）：这里断言 id 进表单、手改清空、
+  // 重新选中后带进 review 确认步骤，且页面上任何地方都不出现坐标数字。
+  test("发布页：选中地址候选后带上 addressLookupId，手改街道清空，页面不显示坐标（#1833）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const street = page.getByRole("combobox", {
+      name: "Street address",
+      exact: true,
+    });
+    const lookupId = page.locator('form input[name="addressLookupId"]');
+    const option = page.getByRole("option", { name: CANDIDATE_LABEL });
+    await expect(lookupId).toHaveValue("");
+
+    /** 输入专用查询词、等候选出现后点选，等 resolve 回填四个字段。 */
+    async function pickCandidate() {
+      await street.fill(CANDIDATE_QUERY);
+      await expect(option).toBeVisible();
+      await option.click();
+      await expect(street).toHaveValue(CANDIDATE_FIELDS.street);
+      await expect(page.getByLabel("Suburb", { exact: true })).toHaveValue(
+        CANDIDATE_FIELDS.suburb,
+      );
+      await expect(page.getByLabel("City", { exact: true })).toHaveValue(
+        CANDIDATE_FIELDS.city,
+      );
+      await expect(page.getByLabel("Postcode", { exact: true })).toHaveValue(
+        CANDIDATE_FIELDS.postcode,
+      );
+      await expect(lookupId).toHaveValue(CANDIDATE_ID);
+    }
+
+    /** 整页 HTML（含隐藏字段的值）里没有坐标数字。 */
+    async function expectNoCoordinates() {
+      const html = await page.content();
+      expect(html).not.toContain(CANDIDATE_LAT);
+      expect(html).not.toContain(CANDIDATE_LNG);
+      await expect(page.locator('input[name$="Lat"], input[name$="Lng"]')).toHaveCount(0);
+    }
+
+    await pickCandidate();
+    await expectNoCoordinates();
+
+    // 选中后手改街道：id 清空（服务端回查比对还有兜底）。
+    await street.press("End");
+    await street.pressSequentially("x");
+    await expect(lookupId).toHaveValue("");
+    await street.press("Escape");
+
+    // 手改 postcode 也清空。
+    await pickCandidate();
+    await page.getByLabel("Postcode", { exact: true }).fill("1025");
+    await expect(lookupId).toHaveValue("");
+
+    // 重新选中，填其余必填字段，进 review（不带 intent 的 requestSubmit，
+    // 同上面 #1358 用例）：确认步骤的 hidden 字段原样带上候选 id。
+    await pickCandidate();
+    await page.getByLabel("Job title").fill("Lookup id e2e");
+    await page.getByLabel("Description").fill("Candidate selected, id carried.");
+    await page.getByLabel("Category").selectOption("plumbing");
+    await page.getByLabel("Job price").fill("150");
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(200);
+    await expect(page.getByText("Review your job", { exact: true })).toBeVisible();
+    await expect(lookupId).toHaveValue(CANDIDATE_ID);
+    await expect(page.locator('form input[name="addressStreet"]')).toHaveValue(
+      CANDIDATE_FIELDS.street,
+    );
+    await expectNoCoordinates();
   });
 
   // #1612（#1540 部分 2）：确认步骤的「Expected to go public」按这张单

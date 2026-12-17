@@ -60,6 +60,7 @@ import {
   type ExternalApiStub,
 } from "../scripts/external-api-stub";
 import { s3Env, startS3Stub, type S3Stub } from "../scripts/s3-stub";
+import { routeLookupIdCandidate } from "./support/address-candidate";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -432,6 +433,9 @@ async function main(): Promise<number> {
     // 退款的 e2e（#1573）靠测试进程的 advanceRefunds() 把退款发到桩上；
     // 不注册时桩对 /v1/refunds 回 503，派发规则只记日志、用例读不到请求。
     routeStripeRefunds(apiStub);
+    // 发布页选中候选的 e2e（#1833）：只对专用查询 / 专用 pxid 应答，其余
+    // 请求照旧 503，「上游 503」那几个用例不受影响。
+    routeLookupIdCandidate(apiStub);
     port = await freePort();
     // baseURL 必须是 localhost（Chromium 只对 localhost 放宽 Secure cookie），
     // APP_ORIGIN 构建时写进 allowedActionOrigins，所以先定端口再构建。

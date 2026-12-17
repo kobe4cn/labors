@@ -12,7 +12,13 @@ import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import type { CategorySnapshot } from "../core/ports/category";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
-import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
+import type { AddressDetails } from "../core/ports";
+import {
+  FakeAddressLookup,
+  FakeClock,
+  FakePaymentGateway,
+  InMemoryRepository,
+} from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import { PublishJobRejectedError } from "../core/marketplace";
 import { serializeLangCookie } from "../i18n/lang.server";
@@ -46,6 +52,10 @@ const state = vi.hoisted(() => ({
   // 真实路径造不出「表单放过、Core 拒」的送货输入，置值后 publishJob
   // 直接抛这个错误。
   rejectPublish: undefined as PublishJobRejectedError | undefined,
+  // 地址补全替身（#1833）：置值后 getServerAddressLookup 返回它（FakeAddressLookup
+  // 的 detailsIds 断言调没调详情）；不置值回退真模块——「loader 不读地址
+  // 补全配置」的用例（真模块 + vi.stubEnv）不受 mock 影响。
+  lookup: undefined as FakeAddressLookup | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -53,6 +63,21 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// #1833：地址补全换成替身（回查成功 / 失败由用例自己组装）。不置替身时
+// 回退真模块：下面的「loader 不读地址补全的配置」describe 用真模块 +
+// vi.stubEnv 验证（#1360），mock 不能把它削弱成永远拿替身。
+vi.mock("../address/address-lookup.server", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../address/address-lookup.server")>();
+  return {
+    ...actual,
+    getServerAddressLookup: () =>
+      state.lookup !== undefined
+        ? state.lookup
+        : actual.getServerAddressLookup(),
   };
 });
 
@@ -128,6 +153,16 @@ async function loadRoutes() {
   return { route, commitLogin };
 }
 
+/** details 抛错的地址补全替身（#1833）：回查异常按没坐标处理，不挡发布。 */
+class ThrowingAddressLookup extends FakeAddressLookup {
+  override async details(
+    id: string,
+  ): Promise<{ ok: true; address: AddressDetails } | { ok: false }> {
+    this.detailsIds.push(id);
+    throw new Error("details exploded");
+  }
+}
+
 function actionArgs(
   body: BodyInit,
   headers: Record<string, string> = {},
@@ -184,6 +219,7 @@ beforeEach(() => {
   state.collectionAvailable = true;
   state.publishCheckAvailable = undefined;
   state.rejectPublish = undefined;
+  state.lookup = undefined;
 });
 
 afterEach(() => {
@@ -392,7 +428,9 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressCity: "Auckland",
         addressPostcode: "1062",
         // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
+        // 地址候选 id（#1833）这份表单没带，同样是空串。
         submissionToken: "",
+        addressLookupId: "",
       },
     },
     {
@@ -413,7 +451,9 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressCity: "Auckland",
         addressPostcode: "1062",
         // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
+        // 地址候选 id（#1833）这份表单没带，同样是空串。
         submissionToken: "",
+        addressLookupId: "",
       },
     },
     {
@@ -434,7 +474,9 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressCity: "Auckland",
         addressPostcode: "1062",
         // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
+        // 地址候选 id（#1833）这份表单没带，同样是空串。
         submissionToken: "",
+        addressLookupId: "",
       },
     },
   ])(
@@ -874,7 +916,9 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
         addressCity: "Auckland",
         addressPostcode: "1062",
         // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，取默认的空串。
+        // 地址候选 id（#1833）这份表单没带，同样是空串。
         submissionToken: "",
+        addressLookupId: "",
       });
       // 按这张单实际算候选（#1612）：默认种子没有 Favorite、repo 里没有
       // Worker，两段都没有候选——确认步骤显示「发布后立即公开」。
@@ -1013,7 +1057,9 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       addressCity: "Auckland",
       addressPostcode: "1062",
       // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，取默认的空串。
+      // 地址候选 id（#1833）这份表单没带，同样是空串。
       submissionToken: "",
+      addressLookupId: "",
     });
     expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
@@ -1245,7 +1291,29 @@ describe("/requester/jobs/new action：地址四字段（#382）", () => {
       form.set("addressSuburb", "Ōtāhuhu");
       form.set("addressCity", "Sentinelton");
       form.set("addressPostcode", "1062");
-      const secrets = ["77 Sentinel Rd", "Ōtāhuhu", "Sentinelton", "1062"];
+      // 坐标回查成功（#1833）：详情与提交一致、带坐标——回查到的坐标与
+      // 地址一样不进 console（secrets 加两组 lat / lng 字符串）。
+      state.lookup = new FakeAddressLookup(
+        [],
+        {
+          "pxid-sentinel": {
+            street: "77 Sentinel Rd",
+            suburb: "Ōtāhuhu",
+            city: "Sentinelton",
+            postcode: "1062",
+            coordinates: { lat: -36.8123, lng: 174.7456 },
+          },
+        },
+      );
+      form.set("addressLookupId", "pxid-sentinel");
+      const secrets = [
+        "77 Sentinel Rd",
+        "Ōtāhuhu",
+        "Sentinelton",
+        "1062",
+        "-36.8123",
+        "174.7456",
+      ];
       const spies = spyConsole();
 
       try {
@@ -1254,6 +1322,15 @@ describe("/requester/jobs/new action：地址四字段（#382）", () => {
         )) as Response;
 
         expect(response.status).toBe(302);
+        // 先断言坐标确实存进了 Job（否则「不进 console」是空过：回查
+        // 根本没成功）。
+        const jobId = (response.headers.get("Location") ?? "")
+          .split("/")
+          .pop()!;
+        expect(await state.repo!.getJob(jobId)).toMatchObject({
+          addressLat: -36.8123,
+          addressLng: 174.7456,
+        });
         for (const spy of spies) {
           expectNoSecrets(JSON.stringify(spy.mock.calls), secrets);
         }
@@ -1296,7 +1373,298 @@ describe("/requester/jobs/new action：地址四字段（#382）", () => {
         }
       }
     });
+
+    // #1833：送货类取货、送达两组坐标（AC「两组的 lat、lng 字符串」）。
+    it("送货类回查成功：两组坐标的 lat / lng 字符串都不进 console", async () => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.set("categoryId", "delivery");
+      form.set("dropoffStreet", "128 Ponsonby Road");
+      form.set("dropoffSuburb", "Ponsonby");
+      form.set("dropoffCity", "Auckland");
+      form.set("dropoffPostcode", "1011");
+      form.set("pickupReference", "PM-48213");
+      form.set("cargoSize", "2 boxes");
+      form.set("cargoWeightKg", "20");
+      form.set("addressLookupId", "pxid-pickup");
+      form.set("dropoffLookupId", "pxid-dropoff");
+      state.lookup = new FakeAddressLookup(
+        [],
+        {
+          "pxid-pickup": {
+            street: "1 Main St",
+            suburb: "Ōtāhuhu",
+            city: "Auckland",
+            postcode: "1062",
+            coordinates: { lat: -36.8985, lng: 174.8865 },
+          },
+          "pxid-dropoff": {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "1011",
+            coordinates: { lat: -36.8511, lng: 174.7423 },
+          },
+        },
+      );
+      const secrets = [
+        "-36.8985",
+        "174.8865",
+        "-36.8511",
+        "174.7423",
+        "1 Main St",
+        "128 Ponsonby Road",
+      ];
+      const spies = spyConsole();
+
+      try {
+        const response = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as Response;
+
+        expect(response.status).toBe(302);
+        // 先断言两组坐标都存进了 Job（空过防护）。
+        const jobId = (response.headers.get("Location") ?? "")
+          .split("/")
+          .pop()!;
+        expect(await state.repo!.getJob(jobId)).toMatchObject({
+          addressLat: -36.8985,
+          addressLng: 174.8865,
+          dropoffLat: -36.8511,
+          dropoffLng: 174.7423,
+        });
+        for (const spy of spies) {
+          expectNoSecrets(JSON.stringify(spy.mock.calls), secrets);
+        }
+      } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
+      }
+    });
+
+    // 回查抛错（AC：回查抛错路径也断言）：Job 照常发布、没坐标，
+    // console 里同样没有地址与坐标数字。
+    it("回查抛错：console 调用参数不含地址与坐标数字", async () => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.set("addressLookupId", "pxid-pickup");
+      state.lookup = new ThrowingAddressLookup();
+      const secrets = ["1 Main St", "-36.8985", "174.8865"];
+      const spies = spyConsole();
+
+      try {
+        const response = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as Response;
+
+        expect(response.status).toBe(302);
+        const jobId = (response.headers.get("Location") ?? "")
+          .split("/")
+          .pop()!;
+        const job = await state.repo!.getJob(jobId);
+        expect(job?.addressLat).toBeUndefined();
+        expect(job?.addressLng).toBeUndefined();
+        for (const spy of spies) {
+          expectNoSecrets(JSON.stringify(spy.mock.calls), secrets);
+        }
+      } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
+      }
+    });
   });
+});
+
+// #1833：发布时按 AddressFinder 地址 id 回查坐标（ADR 0017）。回查成功
+// 才存坐标；取货、送达两个地址各自判断；回查失败 / 恶意 id 照常发布
+// （ADR 0011：补全是增强）；浏览器提交的坐标字段一律忽略。
+describe("/requester/jobs/new action：发布坐标回查（#1833）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  /** 与 validForm 地址一致的详情 + 送达地址详情（表单里是回填的规范名）。 */
+  function lookupWithBoth(): FakeAddressLookup {
+    return new FakeAddressLookup(
+      [],
+      {
+        "pxid-pickup": {
+          street: "1 Main St",
+          suburb: "Ōtāhuhu",
+          city: "Auckland",
+          postcode: "1062",
+          coordinates: { lat: -36.8985, lng: 174.8865 },
+        },
+        "pxid-dropoff": {
+          street: "128 Ponsonby Road",
+          suburb: "Ponsonby",
+          city: "Auckland",
+          postcode: "1011",
+          coordinates: { lat: -36.8511, lng: 174.7423 },
+        },
+      },
+    );
+  }
+
+  /** delivery 类的合法表单（值抄送货字段 describe 的 deliveryForm）。 */
+  function deliveryForm(): FormData {
+    const form = validForm();
+    form.set("categoryId", "delivery");
+    form.set("dropoffStreet", "128 Ponsonby Road");
+    form.set("dropoffSuburb", "Ponsonby");
+    form.set("dropoffCity", "Auckland");
+    form.set("dropoffPostcode", "1011");
+    form.set("pickupReference", "PM-48213");
+    form.set("cargoSize", "2 boxes");
+    form.set("cargoWeightKg", "20");
+    return form;
+  }
+
+  it("取货地址回查一致：Job 存 addressLat/addressLng，302 到详情页", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = lookupWithBoth();
+    const form = validForm();
+    form.set("addressLookupId", "pxid-pickup");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressLat).toBe(-36.8985);
+    expect(job?.addressLng).toBe(174.8865);
+    // 非送货类没有送达坐标。
+    expect(job?.dropoffLat).toBeUndefined();
+    expect(job?.dropoffLng).toBeUndefined();
+    expect(state.lookup.detailsIds).toEqual(["pxid-pickup"]);
+  });
+
+  it("送货类两个地址各自判断：取货一致、送达手改，只存取货那组", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = lookupWithBoth();
+    const form = deliveryForm();
+    form.set("addressLookupId", "pxid-pickup");
+    form.set("dropoffLookupId", "pxid-dropoff");
+    // 选中候选后手改了送达街道：送达这组不回查一致、不存坐标。
+    form.set("dropoffStreet", "9 Ponsonby Road");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressLat).toBe(-36.8985);
+    expect(job?.addressLng).toBe(174.8865);
+    expect(job?.dropoffLat).toBeUndefined();
+    expect(job?.dropoffLng).toBeUndefined();
+    // 两个 id 各自回查了一次（送达是比对不一致，不是没调）。
+    expect(state.lookup.detailsIds).toEqual(["pxid-pickup", "pxid-dropoff"]);
+  });
+
+  it("回查失败（上游不可用）：Job 不带坐标，仍然 302 发布成功", async () => {
+    const { route, cookie } = await loginRequester();
+    const lookup = new FakeAddressLookup();
+    lookup.setUnavailable();
+    state.lookup = lookup;
+    const form = validForm();
+    form.set("addressLookupId", "pxid-pickup");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressStreet).toBe("1 Main St");
+    expect(job?.addressLat).toBeUndefined();
+    expect(job?.addressLng).toBeUndefined();
+    expect(lookup.detailsIds).toEqual(["pxid-pickup"]);
+  });
+
+  it("表单提交 addressLat / dropoffLng 等坐标字段：被忽略，不存坐标（ADR 0017）", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = lookupWithBoth();
+    const form = deliveryForm();
+    form.set("addressLat", "-36.8985");
+    form.set("addressLng", "174.8865");
+    form.set("dropoffLat", "-36.8511");
+    form.set("dropoffLng", "174.7423");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressLat).toBeUndefined();
+    expect(job?.addressLng).toBeUndefined();
+    expect(job?.dropoffLat).toBeUndefined();
+    expect(job?.dropoffLng).toBeUndefined();
+    // 没有候选 id 就不碰详情接口（也证明坐标不是回查来的）。
+    expect(state.lookup.detailsIds).toEqual([]);
+  });
+
+  const MALICIOUS_LOOKUP_ID_TITLE =
+    "→ 不调详情接口、不存坐标、照常发布（302）";
+
+  /** 带非法候选 id 发布：坐标字段没有、详情没调、Job 照常建出来。 */
+  async function expectMaliciousLookupIdIgnored(value: string) {
+    const { route, cookie } = await loginRequester();
+    state.lookup = lookupWithBoth();
+    const form = validForm();
+    form.set("addressLookupId", value);
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressLat).toBeUndefined();
+    expect(job?.addressLng).toBeUndefined();
+    expect(state.lookup.detailsIds).toEqual([]);
+  }
+
+  it.each(controlChars)(
+    `addressLookupId 控制字符 $label ${MALICIOUS_LOOKUP_ID_TITLE}`,
+    async ({ value }) => expectMaliciousLookupIdIgnored(value),
+  );
+
+  it.each(slashBackslash)(
+    `addressLookupId 斜杠反斜杠 $label ${MALICIOUS_LOOKUP_ID_TITLE}`,
+    async ({ value }) => expectMaliciousLookupIdIgnored(value),
+  );
+
+  it.each(protocolAndAt)(
+    `addressLookupId 协议与 @ $label ${MALICIOUS_LOOKUP_ID_TITLE}`,
+    async ({ value }) => expectMaliciousLookupIdIgnored(value),
+  );
+
+  it.each(nonAsciiLookalikes)(
+    `addressLookupId 非 ASCII 近形 $label ${MALICIOUS_LOOKUP_ID_TITLE}`,
+    async ({ value }) => expectMaliciousLookupIdIgnored(value),
+  );
+
+  it.each(emptyAndLong)(
+    `addressLookupId 空串/空白/超长 $label ${MALICIOUS_LOOKUP_ID_TITLE}`,
+    async ({ value }) => expectMaliciousLookupIdIgnored(value),
+  );
 });
 
 // #383：requiredEquipment 多选。表单层的逐类恶意输入断言在

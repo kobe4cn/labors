@@ -9,6 +9,7 @@
 import { data } from "react-router";
 import type { Route } from "./+types/requester.address-lookup";
 
+import { parseLookupId } from "../address/lookup-id";
 import { getServerAddressLookup } from "../address/address-lookup.server";
 import { requireRole } from "../auth/session.server";
 import { readFormData } from "../form.server";
@@ -29,8 +30,11 @@ export function headers() {
 // 语长音 ā ē ī ō ū，不含 × ÷）。挡住 C0 / DEL、反斜杠、@、:、全角与
 // 近形斜杠、BOM、U+3164 填充符等；parseStrictText 挡不住其中几种，不用它。
 const QUERY_WHITELIST = /^[A-Za-z0-9 ,.'’&\/\-À-ÖØ-öø-ſ]*$/;
-// AddressFinder 的候选 id（pxid，形如 2-.F.1W.p.0Bnrq）。
-const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+// parseLookupId（#1833）：实现挪到 app/address/lookup-id.ts（发布页 action
+// 回查坐标共用同一份），这里 re-export——requester.address-lookup.test.ts
+// 用的是 route.parseLookupId，保持能用。
+export { parseLookupId };
 
 /**
  * 地址片段校验：一律查 trim 之前的原串——trim 只去首尾，夹在中间的控制
@@ -47,15 +51,6 @@ export function parseLookupQuery(v: unknown): string | undefined {
   // 原串开头是空白时，trim 后才露出开头的 /（如 " /evil.com"）：再查一次。
   if (query.startsWith("/")) return undefined;
   return query.length >= 3 && query.length <= 100 ? query : undefined;
-}
-
-/**
- * 候选 id 校验：只认 pxid 形状（字母数字、. _ -，1–64 位）。形状不对按
- * 「没选中候选」处理，返回 undefined。不 trim——空白本身就是形状错误。
- */
-export function parseLookupId(v: unknown): string | undefined {
-  if (typeof v !== "string") return undefined;
-  return ID_PATTERN.test(v) ? v : undefined;
 }
 
 export async function action({ request }: Route.ActionArgs) {
