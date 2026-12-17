@@ -3,7 +3,8 @@
 // 都测）；列表只按登录用户的 id 查（别人的通知不出现），未读数只算
 // 本人的；文案在服务端按用户语言算好（en / zh-CN 共用模块直
 // 测），带 jobId 的事件插 Job 标题（#1052：取不到回落编号），
-// chatMessage 只插 Assignment 编号。action：跨站 POST 403 且不动数据；
+// chatMessage 自 #1809 起也带 jobId、查到标题插 Job 标题（#1785），旧行
+// 与取不到标题时回落插 Assignment 编号。action：跨站 POST 403 且不动数据；
 // 别人的通知 / 不存在的 id / 恶意 id（allMaliciousStrings + 同名 id 重复
 // + File）一律 404 且不改任何数据（对方的未读数不变）；自己的通知标记
 // 已读并按跳转表 redirect（jobGrabbed / evidenceSubmitted → Job 详情，
@@ -452,7 +453,8 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
 describe("loadNotificationsPage：5 种事件的双语文案", () => {
   /** 共用 loader 直测（绕过 getLang；存量 zh-TW 经 resolveStoredLang
    * 按 zh-CN 显示，#678）。jobId 在库里不存在（#1052 取不到标题回落
-   * 编号），chatMessage 只插 Assignment 编号。 */
+   * 编号）；chatMessage 不带 jobId，对应 #1809 之前的旧行，回落插
+   * Assignment 编号（#1785）。 */
   async function textsOf(lang: "en" | "zh-CN") {
     vi.resetModules();
     const { loadNotificationsPage } = await import(
@@ -591,17 +593,29 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
     ]);
   });
 
-  it("zh-CN：带 jobId 的通知插 Job 标题，chatMessage 仍插 Assignment 编号", async () => {
+  it("zh-CN：带 jobId 的 chatMessage 插 Job 标题，与别的带 jobId 通知一样", async () => {
     const { job, textsOf } = await setup();
     expect(
       await textsOf(
         [
           { kind: "jobGrabbed", jobId: job.id },
-          { kind: "chatMessage", assignmentId: "asg-2" },
+          { kind: "chatMessage", jobId: job.id, assignmentId: "asg-2" },
         ],
         "zh-CN",
       ),
-    ).toEqual(["你的工单「Garden tidy-up」已被抢单。", "工单 asg-2 有新的聊天消息。"]);
+    ).toEqual([
+      "你的工单「Garden tidy-up」已被抢单。",
+      "工单「Garden tidy-up」有新的聊天消息。",
+    ]);
+  });
+
+  it("en：带 jobId 的 chatMessage 插 Job 标题", async () => {
+    const { job, textsOf } = await setup();
+    expect(
+      await textsOf([
+        { kind: "chatMessage", jobId: job.id, assignmentId: "asg-2" },
+      ]),
+    ).toEqual(['New chat message on job "Garden tidy-up".']);
   });
 
   it("一页多条不同 jobId 的通知只调一次 getJobTitles（不是 N+1）", async () => {
@@ -614,6 +628,9 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
         { kind: "jobGrabbed", jobId: job.id },
         { kind: "jobGrabbed", jobId: second.id },
         { kind: "jobPaymentFailed", jobId: third.id },
+        // chatMessage 也带 jobId（#1785），与 jobGrabbed 的重复：去重后
+        // 仍是 3 个 id。
+        { kind: "chatMessage", jobId: job.id, assignmentId: "asg-1" },
       ]);
       expect(spy).toHaveBeenCalledTimes(1);
       // 传给 getJobTitles 的是去重后的本页 jobId。
@@ -624,7 +641,7 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
     } finally {
       spy.mockRestore();
     }
-    expect(notifier.items).toHaveLength(3);
+    expect(notifier.items).toHaveLength(4);
   });
 
   it("取不到标题的 jobId（Job 不存在）与取到的混在一页：前者回落编号，页面不 500", async () => {
@@ -640,6 +657,19 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
     ]);
   });
 
+  it("chatMessage 的 jobId 取不到标题（Job 不存在）：回落插 Assignment 编号，不回落成 Job 编号", async () => {
+    const { job, textsOf } = await setup();
+    expect(
+      await textsOf([
+        { kind: "chatMessage", jobId: "missing-job", assignmentId: "asg-m" },
+        { kind: "chatMessage", jobId: job.id, assignmentId: "asg-k" },
+      ]),
+    ).toEqual([
+      "New chat message on assignment asg-m.",
+      "New chat message on job \"Garden tidy-up\".",
+    ]);
+  });
+
   it("getJobTitles 抛错（查库失败）：整页回落编号，loader 照常返回", async () => {
     const { job, textsOf } = await setup();
     const spy = vi
@@ -649,6 +679,22 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
       expect(await textsOf([{ kind: "jobGrabbed", jobId: job.id }])).toEqual([
         "Your job \"" + job.id + "\" has been grabbed.",
       ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("chatMessage：getJobTitles 抛错（查库失败）时也回落插 Assignment 编号，页面不 500", async () => {
+    const { job, textsOf } = await setup();
+    const spy = vi
+      .spyOn(workerRouteState.repo!, "getJobTitles")
+      .mockRejectedValue(new Error("db down"));
+    try {
+      expect(
+        await textsOf([
+          { kind: "chatMessage", jobId: job.id, assignmentId: "asg-d" },
+        ]),
+      ).toEqual(["New chat message on assignment asg-d."]);
     } finally {
       spy.mockRestore();
     }
@@ -683,11 +729,20 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
       { kind: "jobAccepted", jobId: job.id, assignmentId: "asg-1", auto: false },
       { kind: "jobPaymentFailed", jobId: job.id },
       { kind: "jobPaymentSucceeded", jobId: job.id },
+      // #1785：带 jobId 的 chatMessage 排在最后（reverse 后是第 7 行）。
+      // 聊天正文本来就不在事件里（#27 红线），这里用一条可识别的正文
+      // 钉住「文案永远不含正文」。
+      {
+        kind: "chatMessage",
+        jobId: job.id,
+        assignmentId: "asg-chat-9",
+      },
     ];
+    const chatBody = "leave the key under the mat";
     const textsPerLang = [await textsOf(events), await textsOf([], "zh-CN")];
     for (const texts of textsPerLang) {
-      // 空列表会让不含断言白白通过，先钉住就是 6 条。
-      expect(texts).toHaveLength(6);
+      // 空列表会让不含断言白白通过，先钉住就是 7 条。
+      expect(texts).toHaveLength(7);
       for (const text of texts) {
         expect(text).toContain("Garden tidy-up");
         // address 与 dropoff 的特征值都不出现（Auckland 不当特征串，
@@ -698,7 +753,13 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
         expect(text).not.toContain("1060");
         expect(text).not.toContain("Ponsonby");
         expect(text).not.toContain("PM-48213");
+        expect(text).not.toContain(chatBody);
       }
+      // chatMessage 那一行：含标题，不含 Assignment UUID 形态的编号。
+      const chatRow = texts[6];
+      expect(chatRow).toContain("Garden tidy-up");
+      expect(chatRow).not.toContain("asg-chat-9");
+      expect(chatRow).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
     }
   });
 });
