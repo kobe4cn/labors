@@ -4512,6 +4512,45 @@ test.describe.serial("主链路", () => {
       "delivery",
     );
     const deliveryAssignment = await grab("worker-1", deliveryJob.id);
+
+    // #1849：挪近 Time Window 之前先看太早取货——「Pick up」置灰并提示
+    // 可取货时间；绕过按钮直接 POST 取货（intent=checkIn，同一个签到
+    // 命令）得 400、带同一句提示，Assignment 仍是 grabbed。
+    await page.goto(`/worker/assignments/${deliveryAssignment.id}`);
+    await expect(
+      page.getByRole("button", { name: "Pick up", exact: true }),
+    ).toBeDisabled();
+    await expect(page.getByText(/^Pick-up opens at /)).toHaveText(
+      /^Pick-up opens at \d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    const tooEarly = await page.evaluate(
+      async ({ base64, mimeType }) => {
+        const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+        const fd = new FormData();
+        fd.append("intent", "checkIn");
+        fd.append("photo", new File([bytes], "pickup.jpg", { type: mimeType }));
+        fd.append("photoCapturedAt", String(Date.now()));
+        const response = await fetch(location.pathname, {
+          method: "POST",
+          body: fd,
+        });
+        return { status: response.status, body: await response.text() };
+      },
+      {
+        base64: PLACEHOLDER_JPEG_PHOTO.buffer.toString("base64"),
+        mimeType: PLACEHOLDER_JPEG_PHOTO.mimeType,
+      },
+    );
+    expect(tooEarly.status).toBe(400);
+    expect(tooEarly.body).toMatch(
+      /Pick-up opens at \d{1,2} [A-Za-z]{3} 20\d\d/,
+    );
+    expect((await repo.getAssignment(deliveryAssignment.id))?.status).toBe(
+      "grabbed",
+    );
+    await page.reload();
+    await expect(page.locator("h1 span span")).toHaveText("Grabbed");
+
     // 同上（#1616）：页面点「Pick up」签到前先挪近 Time Window。
     await moveJobStartToSoon(deliveryJob.id);
     await page.goto(`/worker/assignments/${deliveryAssignment.id}`);
