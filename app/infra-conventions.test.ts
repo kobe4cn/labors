@@ -1321,6 +1321,12 @@ export function refundBackfillPolicyViolations(tf: string): string[] {
           violations.push(`${logAction} 的 Resource 不是 scheduler 日志组：${resource}`);
         }
       }
+      if (
+        logAction === "logs:FilterLogEvents" &&
+        !resources.includes(schedulerLogGroup)
+      ) {
+        violations.push(`${logAction} 的 Resource 缺日志组 ARN`);
+      }
       if (!resources.includes(schedulerLogStreams)) {
         violations.push(`${logAction} 的 Resource 缺日志流 ARN（组 ARN 加 :*）`);
       }
@@ -3474,6 +3480,20 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ]),
       refundBackfillPolicyViolations,
       "logs:GetLogEvents 的 Resource 不是 scheduler 日志组：aws_cloudwatch_log_group.web.arn",
+    ],
+    [
+      "补录 policy 的日志读取只写日志流 ARN（FilterLogEvents 授权不生效）",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["logs:GetLogEvents", "logs:FilterLogEvents"]',
+        '        Resource = ["${aws_cloudwatch_log_group.scheduler.arn}:*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "logs:FilterLogEvents 的 Resource 缺日志组 ARN",
     ],
     [
       "补录 policy 的 DescribeTasks 授权到所有集群",

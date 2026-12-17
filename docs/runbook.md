@@ -2260,9 +2260,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 取消、降价只有 Requester 能做，过期退款由调度在同一轮里生成并派发，
 没有可插手的时间窗。下面的补录要往新库写，走**补录一次性任务**（
 `refund_backfill_task_definition_family`，#1827）：命令默认只预演，
-管理员先把
-`refund_backfill_run_task_policy_arn` 临时挂给执行人，预演输出经两人
-复核后再正式写入，跑完立即卸下（步骤见第 1 类）。oneoff 与补录任务的 RunTask 权限都是高权限，只给
+管理员先把 `refund_backfill_run_task_policy_arn` 临时挂给执行人，
+预演输出经两人复核后再正式写入，跑完立即卸下（步骤见第 1 类）。oneoff 与补录任务的 RunTask 权限都是高权限，只给
 有管理权限的人。
 
 1. **退款**。用 Stripe 列出恢复点之后创建的 Refund（Dashboard 按时间
@@ -2316,8 +2315,11 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    照「Worker 银行账号加密」一节的 image_tag 提示把 tag 更新为含本产物
    的再跑。另外 `image_tag` 要与当前 web 服务实际部署的 sha 一致（部署工作流只给
    web / scheduler / oneoff 注册新 revision，不更新补录任务定义），否则旧代码会对着
-   已迁移的新 schema 写库：管理员先用 `aws ecs describe-task-definition` 对比两个
-   任务定义的 `containerDefinitions[0].image`（补录 policy 不含这个权限）。
+   已迁移的新 schema 写库。管理员先用 `aws ecs describe-services --query
+   'services[0].taskDefinition'` 取 web 服务**正在跑的** revision（部署失败时 family
+   最新注册的版本未必在跑），再用 `aws ecs describe-task-definition` 对比它和补录
+   任务定义的 `containerDefinitions[0].image`（补录 policy 不含这些权限）。对不上时
+   把 `image_tag` 设成 web 正在跑的 sha，`terraform apply` 后再从第 1 步开始。
    挂授权要在预演之前：预演本身也要 RunTask，没挂授权时执行人跑不了。步骤：
 
    1. **管理员临时挂授权**：`refund_backfill_run_task_policy_arn` 默认
