@@ -23,6 +23,7 @@ import {
 } from "../core/delivery-job";
 import { INVISIBLE_FORMATTING_RE, NAME_INVISIBLE } from "../core/display-name";
 import { isEquipmentId, type EquipmentId } from "../core/equipment";
+import { isValidOrgId } from "../core/ids";
 import type { PublishJobRejectedCode } from "../core/marketplace/jobs";
 import {
   MAX_ADDRESS_FIELD_LENGTH,
@@ -54,6 +55,9 @@ export const PUBLISH_FIELDS = [
   // 提交令牌（#1433）：loader 每次生成，主表单用 hidden 带上、经确认
   // 步骤一直带到 intent=publish；放进这份里 ReviewStep 才会自动带上。
   "submissionToken",
+  // 发布名义（#1434）：主表单的下拉值（空串 = 以个人名义），经确认步骤
+  // 的 hidden 字段带到 intent=publish；放进这份里 ReviewStep 才会自动带上。
+  "onBehalfOf",
 ] as const;
 
 export type PublishField = (typeof PUBLISH_FIELDS)[number];
@@ -128,7 +132,11 @@ export type PublishErrorCode =
   // 提交令牌格式非法（#1433）：正常路径来自 loader 的 hidden 字段，用户
   // 碰不到；直接 POST 篡改的值在这里挡成 400。字段是 hidden 的、错误不
   // 显示在界面上，文案只为 errorText 的取值兜底。
-  | "invalidSubmissionToken";
+  | "invalidSubmissionToken"
+  // 发布名义非法（#1434）：不是小写 UUID 形状，或带了 onBehalfOf 却没有
+  // 合法的提交令牌。正常下拉只会提交空串或列表里的 id，非法值只来自
+  // 直接 POST 篡改（页面上 403/400/409 的可读提示由 #1435 补）。
+  | "invalidOnBehalfOf";
 
 /**
  * 送货字段的错误码（#597）：缺字段 / 格式非法，直接用 Core 的两个码
@@ -190,6 +198,12 @@ export type PublishFormResult =
          * 里没带（缺失）时没有这个键，按「不去重」处理（个人发布行为不变）。
          */
         submissionToken?: string;
+        /**
+         * 发布名义（#1434）：过形状校验（isValidOrgId）的 Organization id，
+         * 原样传给命令层；空串 / 缺失时没有这个键 = 个人发布。成员关系与
+         * 授权不在这里判断，交给命令层查库把关（别人的 Organization 403）。
+         */
+        onBehalfOf?: string;
         timeWindow: { start: Date; end: Date };
       };
     }
@@ -281,6 +295,7 @@ export function readPublishFormValues(form: FormData): PublishFormValues {
     addressCity: "",
     addressPostcode: "",
     submissionToken: "",
+    onBehalfOf: "",
   };
   for (const name of PUBLISH_FIELDS) {
     const raw = form.get(name);
@@ -758,6 +773,34 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     }
   }
 
+  // 发布名义（#1434）：不带键或恰好空串（下拉「以个人名义」选项提交的
+  // 值）按缺失处理、走个人发布，不报错——只有空串算，只有空白的串不算
+  //（控制字符一类照旧 400，与验收口径一致）。非空必须恰好一个值、是
+  // 字符串、过 isValidOrgId（仓库分配的小写 UUID），否则本字段 400——id
+  // 是不可信输入，形状不对不进命令层；File（Blob 混入）同样挡下。成员
+  // 关系与授权不在这里判断，交给命令层查库把关。带 onBehalfOf 的发布
+  // 必须带提交令牌：#1433 的「缺失 = 不去重」只适用于个人发布（旧客户端
+  // 兼容），Organization 名义扣的是 Organization 绑定的付款方式，去重键
+  // 必须在场；缺失同样报本字段 400（错误码与形状非法同一个，页面错误
+  // 提示由 #1435 补）。
+  const orgEntries = form.getAll("onBehalfOf");
+  let onBehalfOf: string | null = null;
+  const [firstOrg] = orgEntries;
+  if (orgEntries.length > 0) {
+    if (orgEntries.length === 1 && typeof firstOrg === "string" && firstOrg === "") {
+      // 空串 = 以个人名义，不进 input。
+    } else if (
+      orgEntries.length === 1 &&
+      typeof firstOrg === "string" &&
+      isValidOrgId(firstOrg) &&
+      tokenEntries.length > 0
+    ) {
+      onBehalfOf = firstOrg;
+    } else {
+      errors.onBehalfOf = "invalidOnBehalfOf";
+    }
+  }
+
   if (
     Object.keys(errors).length > 0 ||
     title === null ||
@@ -803,6 +846,9 @@ export function parsePublishForm(form: FormData): PublishFormResult {
       ...(delivery !== null ? { delivery } : {}),
       // 提交令牌（#1433）：只在带了合法值时有这个键，缺失 = 不去重。
       ...(submissionToken !== null ? { submissionToken } : {}),
+      // 发布名义（#1434）：只在选了 Organization 时有这个键，空串 / 缺失
+      // = 个人发布。
+      ...(onBehalfOf !== null ? { onBehalfOf } : {}),
       timeWindow: { start, end },
     },
   };

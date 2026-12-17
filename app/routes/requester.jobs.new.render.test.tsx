@@ -52,6 +52,9 @@ const LOADER_DATA = {
     { id: "police-vetting", name: "Police Vetting" },
     { id: "public-liability", name: "Public Liability Insurance" },
   ],
+  // 发布名义选择器（#1434）：默认空（不属于任何可发布的 Organization，
+  // 不渲染选择）；非空用例经 loaderOverrides 覆盖。
+  organizations: [],
 };
 
 function renderNewJob(
@@ -409,6 +412,9 @@ const review = {
   // 之后 loader 必然 revalidate 换新令牌，确认视图用 loader 值就对不上
   // 第一次提交了。值与 LOADER_DATA.submissionToken 故意不同。
   submissionToken: "01234567-89ab-cdef-0123-456789abcdef",
+  // 发布名义（#1434）进了 PUBLISH_FIELDS：个人发布的 review 值是空串。
+  // 非空的名义走下面的 #1434 用例（空串不输出 hidden，不进上面的循环）。
+  onBehalfOf: "",
 };
 
 describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
@@ -434,6 +440,11 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
     const html = renderNewJob(true, "en", { review });
 
     for (const [name, value] of Object.entries(review)) {
+      // onBehalfOf（#1434）空串时不输出 hidden（按个人发布），单独在
+      // #1434 的 describe 里断言。
+      if (name === "onBehalfOf") {
+        continue;
+      }
       expect(html).toContain(
         `<input type="hidden" name="${name}" value="${value}"`,
       );
@@ -1420,5 +1431,143 @@ describe("/requester/jobs/new 渲染：提交令牌（#1433）", () => {
     expect(tokenTags(html)).toHaveLength(0);
     // 其余字段照常输出（只跳过空令牌这一个）。
     expect(html).toMatch(/<input type="hidden" name="title"/);
+  });
+});
+
+// 发布名义选择器（#1128 验收 1，#1434）：列表非空时渲染「以谁的名义
+// 发布」下拉（首项空值 = 以个人名义、默认选中），列表为空时整块不渲染；
+// 确认步骤以 Organization 名义时回显「以 <名称> 名义发布」。
+describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
+  const ORG_ID = "5f0a80f6-4d9c-4f27-9a86-8b7e3d21c904";
+  const ORG_ID_2 = "01234567-89ab-cdef-0123-456789abcdef";
+  const ORGS = [
+    { id: ORG_ID, name: "Kiwi Plumbing Ltd" },
+    { id: ORG_ID_2, name: "Demo Organization Ltd" },
+  ];
+
+  it("列表非空：下拉按顺序渲染，首项「Personally」默认选中（en）", () => {
+    const html = renderNewJob(true, "en", undefined, { organizations: ORGS });
+
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    // 先断言存在且唯一，后面的切片断言才不会空过（#1101）。
+    expect(selects).toHaveLength(1);
+    // 切片从本 select 起找闭合标签（categoryId 的 select 在页面更前面，
+    // 全局第一个 </select> 不是本 select 的）。
+    const start = html.indexOf(selects[0]!);
+    const body = html.slice(start, html.indexOf("</select>", start));
+    // SSR 把 defaultSelected 渲染成 selected="" 属性，顺带断言了默认选中。
+    expect(body).toContain('<option value="" selected="">Personally</option>');
+    expect(body).toContain(
+      `<option value="${ORG_ID}">Kiwi Plumbing Ltd</option>`,
+    );
+    expect(body).toContain(
+      `<option value="${ORG_ID_2}">Demo Organization Ltd</option>`,
+    );
+    // 顺序：个人名义 → Organization（按 loader 下发顺序）。
+    expect(body.indexOf("<option")).toBeLessThan(body.indexOf(ORG_ID));
+    expect(body.indexOf(ORG_ID)).toBeLessThan(body.indexOf(ORG_ID_2));
+    // 默认选中：首项（空值）带 selected。
+    expect(body).toMatch(/<option value=""[^>]*selected[^>]*>Personally<\/option>/);
+  });
+
+  it("zh-CN：label「发布名义」、首项「以个人名义」", () => {
+    const html = renderNewJob(true, "zh-CN", undefined, {
+      organizations: ORGS,
+    });
+
+    expect(html).toContain(">发布名义</label>");
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    expect(selects).toHaveLength(1);
+    const zhStart = html.indexOf(selects[0]!);
+    const body = html.slice(zhStart, html.indexOf("</select>", zhStart));
+    expect(body).toContain(">以个人名义</option>");
+  });
+
+  it("列表为空：整块不渲染（不属于任何可发布的 Organization 时没有这个选择）", () => {
+    const html = renderNewJob(true);
+
+    // 正向对照：同页的 Category 下拉在（定位得到页面，断言不空过）。
+    expect(html).toMatch(/<select[^>]*name="categoryId"/);
+    expect(html).not.toContain('name="onBehalfOf"');
+    expect(html).not.toContain("Publish as");
+  });
+
+  it("确认步骤：以 Organization 名义发布时显示「Publish as Kiwi Plumbing Ltd」，hidden 带回名义 id", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: ORGS },
+    );
+
+    expect(html).toContain("Publish as");
+    // ReviewRow 的 value 是整句插值结果（t 不支持插值，.replace 拼的）。
+    expect(html).toContain("<span>Publish as Kiwi Plumbing Ltd</span>");
+    expect(html).toContain(
+      `<input type="hidden" name="onBehalfOf" value="${ORG_ID}"`,
+    );
+  });
+
+  it("确认步骤：名称含 $&、$` 时按字面显示（不按 replace 的替换模式解析）", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: [{ id: ORG_ID, name: "A$&B$`C Ltd" }] },
+    );
+
+    expect(html).toContain("<span>Publish as A$&amp;B$`C Ltd</span>");
+  });
+
+  it("400 回填：values 带 onBehalfOf 时下拉选中该 Organization（不退回个人名义）", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { onBehalfOf: ORG_ID_2 } },
+      { organizations: ORGS },
+    );
+
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    expect(selects).toHaveLength(1);
+    const start = html.indexOf(selects[0]!);
+    const body = html.slice(start, html.indexOf("</select>", start));
+    expect(body).toMatch(
+      new RegExp(
+        `<option value="${ORG_ID_2}"[^>]*selected[^>]*>Demo Organization Ltd</option>`,
+      ),
+    );
+    expect(body).not.toMatch(/<option value=""[^>]*selected/);
+  });
+
+  it("确认步骤：zh-CN 显示「以 Kiwi Plumbing Ltd 名义发布」", () => {
+    const html = renderNewJob(
+      true,
+      "zh-CN",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: ORGS },
+    );
+
+    expect(html).toContain("以 Kiwi Plumbing Ltd 名义发布");
+  });
+
+  it("确认步骤：个人名义（空串）不显示名义行、不输出 hidden", () => {
+    const html = renderNewJob(true, "en", { review }, { organizations: ORGS });
+
+    expect(html).not.toContain("Publish as");
+    expect(html).not.toContain('name="onBehalfOf"');
+  });
+
+  it("确认步骤：名义 id 不在列表里（提交后列表已变）不显示名义行，hidden 照带原值", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: [] },
+    );
+
+    expect(html).not.toContain("Publish as");
+    expect(html).toContain(
+      `<input type="hidden" name="onBehalfOf" value="${ORG_ID}"`,
+    );
   });
 });

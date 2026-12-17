@@ -331,9 +331,11 @@ describe("parsePublishForm：失败时 values 回填", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
-        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值
-        // 取默认的空串。地址候选 id（#1833）这份表单没带，同样是空串。
+        // 提交令牌（#1433）与发布名义（#1434）进了 PUBLISH_FIELDS：这份
+        // 表单没带它们，回填值取默认的空串。地址候选 id（#1833）这份表单
+        // 没带，同样是空串。
         submissionToken: "",
+        onBehalfOf: "",
         addressLookupId: "",
       });
     }
@@ -1766,5 +1768,130 @@ describe("parsePublishForm：submissionToken（#1433）", () => {
     const form = validForm();
     form.set("submissionToken", new Blob([TOKEN]));
     expectInvalid(form);
+  });
+});
+
+describe("parsePublishForm：onBehalfOf（#1434）", () => {
+  const ORG_ID = "01234567-89ab-cdef-0123-456789abcdef";
+  const TOKEN = "9f8a7b6c-5d4e-3f2a-1b0c-9d8e7f6a5b4c";
+
+  /** 带 onBehalfOf（及可选令牌）的表单。 */
+  function formWithOrg(org: string, token?: string): FormData {
+    const form = validForm();
+    form.set("onBehalfOf", org);
+    if (token !== undefined) {
+      form.set("submissionToken", token);
+    }
+    return form;
+  }
+
+  it("合法小写 UUID + 令牌 → ok，出现在 input.onBehalfOf", () => {
+    const result = parsePublishForm(formWithOrg(ORG_ID, TOKEN));
+    if (result.ok) {
+      expect(result.input.onBehalfOf).toBe(ORG_ID);
+    } else {
+      expect.unreachable(`合法名义应通过：${JSON.stringify(result.errors)}`);
+    }
+  });
+
+  it("缺失 → ok，input 里没有 onBehalfOf 键（个人发布）", () => {
+    const result = parsePublishForm(validForm());
+    if (result.ok) {
+      expect("onBehalfOf" in result.input).toBe(false);
+    } else {
+      expect.unreachable(`缺失名义应通过：${JSON.stringify(result.errors)}`);
+    }
+  });
+
+  it("空串 → ok，input 里没有 onBehalfOf 键（「以个人名义」选项的值）", () => {
+    const result = parsePublishForm(formWithOrg("", TOKEN));
+    if (result.ok) {
+      expect("onBehalfOf" in result.input).toBe(false);
+    } else {
+      expect.unreachable(`空串名义应通过：${JSON.stringify(result.errors)}`);
+    }
+  });
+
+  it("带 onBehalfOf 但缺 submissionToken → invalidOnBehalfOf（Organization 名义必须带令牌）", () => {
+    const result = parsePublishForm(formWithOrg(ORG_ID));
+    if (result.ok) {
+      expect.unreachable("缺令牌的 Organization 名义应返回 ok: false");
+    } else {
+      expect(result.errors.onBehalfOf).toBe("invalidOnBehalfOf");
+    }
+  });
+
+  it("带 onBehalfOf、令牌非法 → invalidSubmissionToken（令牌自己的错误位）", () => {
+    const result = parsePublishForm(formWithOrg(ORG_ID, "not-a-token"));
+    if (result.ok) {
+      expect.unreachable("非法令牌应返回 ok: false");
+    } else {
+      expect(result.errors.submissionToken).toBe("invalidSubmissionToken");
+    }
+  });
+
+  function expectInvalid(form: FormData) {
+    const result = parsePublishForm(form);
+    if (!result.ok) {
+      expect(result.errors.onBehalfOf).toBe("invalidOnBehalfOf");
+    } else {
+      expect.unreachable("非法名义应返回 ok: false");
+    }
+  }
+
+  it.each(controlChars)(
+    "控制字符 $label → invalidOnBehalfOf",
+    ({ value }) => expectInvalid(formWithOrg(value, TOKEN)),
+  );
+
+  it.each(slashBackslash)(
+    "斜杠 / 反斜杠 $label → invalidOnBehalfOf",
+    ({ value }) => expectInvalid(formWithOrg(value, TOKEN)),
+  );
+
+  it.each(protocolAndAt)(
+    "协议与 @ $label → invalidOnBehalfOf",
+    ({ value }) => expectInvalid(formWithOrg(value, TOKEN)),
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "非 ASCII 近形 $label → invalidOnBehalfOf",
+    ({ value }) => expectInvalid(formWithOrg(value, TOKEN)),
+  );
+
+  it.each(emptyAndLong.filter(({ label }) => !label.includes("空") && !label.includes("空白")))(
+    "空串/超长之外的超长串 $label → invalidOnBehalfOf",
+    ({ value }) => expectInvalid(formWithOrg(value, TOKEN)),
+  );
+
+  it.each([
+    { label: "大写 UUID", value: ORG_ID.toUpperCase() },
+    { label: "非 UUID 普通串", value: "org-1" },
+  ])("$label → invalidOnBehalfOf", ({ value }) => {
+    expectInvalid(formWithOrg(value, TOKEN));
+  });
+
+  it("两个值 → invalidOnBehalfOf", () => {
+    const form = validForm();
+    form.append("onBehalfOf", ORG_ID);
+    form.append("onBehalfOf", ORG_ID);
+    expectInvalid(form);
+  });
+
+  it("Blob → invalidOnBehalfOf", () => {
+    const form = validForm();
+    form.set("onBehalfOf", new Blob([ORG_ID]));
+    expectInvalid(form);
+  });
+
+  it("非法值不回显：失败时 values.onBehalfOf 保留原样输入供回填，但界面用受控 state（路由层测试覆盖）", () => {
+    const form = formWithOrg("not-an-org", TOKEN);
+    form.set("title", "");
+    const result = parsePublishForm(form);
+    if (!result.ok) {
+      expect(result.values.onBehalfOf).toBe("not-an-org");
+    } else {
+      expect.unreachable("应返回 ok: false");
+    }
   });
 });
