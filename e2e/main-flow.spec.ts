@@ -2125,6 +2125,22 @@ test.describe.serial("主链路", () => {
       .locator("..");
     await expect(refundCard).toContainText("NZ$110.00");
     await expect(refundCard).toContainText("NZ$5.80");
+    // 发布时金额卡（#695 拆 4d-4，#1412）：降过价的单照旧显示发布那一刻
+    // 的 NZ$120.00 / NZ$6.30（付款记录的金额），退款区另列降价后的金额。
+    // 按 h2 定位到这张卡、先断言唯一，再断言两行与卡内没有合计。
+    const publishHeading = page.getByRole("heading", {
+      name: "Amount at publish",
+      exact: true,
+    });
+    await expect(publishHeading).toHaveCount(1);
+    const publishCard = publishHeading.locator("..");
+    await expect(
+      publishCard.getByText("Job price", { exact: true }).locator(".."),
+    ).toContainText("NZ$120.00");
+    await expect(
+      publishCard.getByText("Service Fee", { exact: true }).locator(".."),
+    ).toContainText("NZ$6.30");
+    await expect(publishCard.getByText("Total due")).toHaveCount(0);
     // 已取消的单一律不渲染 PriceBreakdown（#894，#783 的决定）：
     // 没有「Total due」合计（取消后服务费取账本净额会是 0，对不上）。
     await expect(page.getByText("Total due")).toHaveCount(0);
@@ -2207,6 +2223,10 @@ test.describe.serial("主链路", () => {
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
     await expect(cancelAmountsCard).toContainText("NZ$6.30");
     await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
+    // 发布时金额卡只给 Grab 前取消的单（#1412）：Grab 后取消不渲染。
+    await expect(
+      page.getByRole("heading", { name: "Amount at publish", exact: true }),
+    ).toHaveCount(0);
     // 没有 PriceBreakdown：不显示「Total due」合计。
     await expect(page.getByText("Total due")).toHaveCount(0);
     // 「改价或取消」入口只在 open 的单上显示。
