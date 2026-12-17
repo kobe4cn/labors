@@ -20,6 +20,7 @@ import {
 import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
 import type { BadFaithFlagAction, DisputeVerdictKind } from "../core/dispute";
+import type { WorkerBanAction } from "../core/worker-ban-state";
 import type { NotificationEvent } from "../core/ports";
 import type { RequesterMarkKind } from "../core/ports/open-phase";
 import type {
@@ -559,6 +560,43 @@ export const badFaithFlagEvents = pgTable(
     check(
       "bad_faith_flag_events_action_check",
       sql`${table.action} in ('flag', 'revoke')`,
+    ),
+  ],
+);
+
+/**
+ * Worker Ban 事件（#1937，GLOSSARY「Ban」）：Operator 下 Ban / 解除各
+ * 一条的审计记录，只插入不回改（只插入触发器在迁移 0073 里手写，写法
+ * 同 bad_faith_flag_events 的 0057）。当前是否被 Ban 看最后一条事件，
+ * 到期按读取时传入的当前时间判断，不另存状态列（app/core/
+ * worker-ban-state.ts 的 activeBanFromEvents）。worker_id 设外键 users：
+ * Ban 只针对真实存在的 Worker（orgId 之类不进来）；operator_id 不设，
+ * 与 bad_faith_flag_events 同理。
+ */
+export const workerBanEvents = pgTable(
+  "worker_ban_events",
+  {
+    seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    workerId: text("worker_id")
+      .notNull()
+      .references(() => users.id),
+    action: text("action").$type<WorkerBanAction>().notNull(),
+    /** 操作的 Operator。 */
+    operatorId: text("operator_id").notNull(),
+    /** Operator 写明的理由（自由文本，Worker 可见，不进日志）。 */
+    reason: text("reason").notNull(),
+    /** 到期时刻；不设到期（持续到解除）为 NULL。只有 ban 有值。 */
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+    at: at("at"),
+  },
+  (table) => [
+    // 按 Worker 查最后一条事件（状态判定）与全部历史（审计），照
+    // bad_faith_flag_events 的 (requester_id, seq)。
+    index("worker_ban_events_worker_id_seq_idx").on(table.workerId, table.seq),
+    // 存储层兜底（#216）：只认 ban / unban，防绕过 core 直接写库。
+    check(
+      "worker_ban_events_action_check",
+      sql`${table.action} in ('ban', 'unban')`,
     ),
   ],
 );

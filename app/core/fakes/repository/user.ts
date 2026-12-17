@@ -7,6 +7,11 @@ import {
   PhoneAlreadyRegisteredError,
 } from "../../ports";
 import type { User, UserRepository } from "../../ports";
+import {
+  activeBanFromEvents,
+  type ActiveBan,
+  type WorkerBanEvent,
+} from "../../worker-ban-state";
 import { InMemorySystemStateStore } from "./system";
 
 function copyUser(user: User): User {
@@ -21,6 +26,10 @@ function copyUser(user: User): User {
 /** 用户层（#466）。 */
 export class InMemoryUserStore extends InMemorySystemStateStore implements UserRepository {
   protected readonly users = new Map<string, User>();
+
+  /** Ban 事件（#1937）：全平台共用一个 seq，对齐 PG 的单个序列。 */
+  protected readonly workerBanEvents: WorkerBanEvent[] = [];
+  private nextWorkerBanSeq = 1;
 
   async createUser(input: {
     id?: string;
@@ -121,5 +130,106 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
     const user = this.users.get(id);
     if (user === undefined || user.sessionVersion !== expectedVersion) return;
     this.users.set(id, copyUser({ ...user, sessionVersion: user.sessionVersion + 1 }));
+  }
+
+  /** 该 Worker 的全部 Ban 事件（seq 升序），读写共用。 */
+  private banEventsOf(workerId: string): WorkerBanEvent[] {
+    return this.workerBanEvents.filter((event) => event.workerId === workerId);
+  }
+
+  /**
+   * ban / unban 的写入前置：先取 Worker 的事件、用纯函数判断当前状态，
+   * 判定与写入之间不经过 await，没有交错点（同 InMemoryDisputeStore 的
+   * find 写法），并发调用恰好一次成功。
+   */
+  async banWorker(input: {
+    workerId: string;
+    operatorId: string;
+    reason: string;
+    expiresAt: Date | null;
+    at: Date;
+  }): Promise<boolean> {
+    if (!isPlausibleUserId(input.workerId)) return false;
+    // 用户不存在直接抛错（与 PG 的外键语义一致），写库之前发生，无副作用。
+    const user = this.users.get(input.workerId);
+    if (user === undefined) {
+      throw new Error(`banWorker: worker ${input.workerId} not found`);
+    }
+    const events = this.banEventsOf(input.workerId);
+    // 当前已被 Ban（按入参 at 判断，含未到期）时拒绝：不写事件。已到期
+    // 的 ban 算未 Ban，可以再 Ban。
+    if (activeBanFromEvents(events, input.at) !== null) {
+      return false;
+    }
+    this.workerBanEvents.push({
+      seq: this.nextWorkerBanSeq++,
+      workerId: input.workerId,
+      action: "ban",
+      operatorId: input.operatorId,
+      reason: input.reason,
+      expiresAt: input.expiresAt === null ? null : new Date(input.expiresAt),
+      at: new Date(input.at),
+    });
+    return true;
+  }
+
+  async unbanWorker(input: {
+    workerId: string;
+    operatorId: string;
+    reason: string;
+    at: Date;
+  }): Promise<boolean> {
+    if (!isPlausibleUserId(input.workerId)) return false;
+    const user = this.users.get(input.workerId);
+    if (user === undefined) {
+      throw new Error(`unbanWorker: worker ${input.workerId} not found`);
+    }
+    const events = this.banEventsOf(input.workerId);
+    // 当前没被 Ban（从未 Ban、已解除或已到期——按入参 at 判断）时拒绝。
+    if (activeBanFromEvents(events, input.at) === null) {
+      return false;
+    }
+    this.workerBanEvents.push({
+      seq: this.nextWorkerBanSeq++,
+      workerId: input.workerId,
+      action: "unban",
+      operatorId: input.operatorId,
+      reason: input.reason,
+      expiresAt: null,
+      at: new Date(input.at),
+    });
+    return true;
+  }
+
+  async activeBanFor(
+    workerId: string,
+    now: Date,
+  ): Promise<ActiveBan | null> {
+    if (!isPlausibleUserId(workerId)) return null;
+    return activeBanFromEvents(this.banEventsOf(workerId), now);
+  }
+
+  async listWorkersWithBan(
+    now: Date,
+  ): Promise<Array<{ id: string; name: string | null; ban: ActiveBan | null }>> {
+    const workers = [...this.users.values()]
+      .filter((user) => user.role === "worker")
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return workers.map((worker) => ({
+      id: worker.id,
+      name: worker.displayName ?? null,
+      ban: activeBanFromEvents(this.banEventsOf(worker.id), now),
+    }));
+  }
+
+  async listWorkerBanEvents(workerId: string): Promise<WorkerBanEvent[]> {
+    if (!isPlausibleUserId(workerId)) return [];
+    return this.banEventsOf(workerId).map((event) => ({
+      ...event,
+      ...(event.expiresAt === null
+        ? {}
+        : { expiresAt: new Date(event.expiresAt) }),
+      at: new Date(event.at),
+    }));
   }
 }
