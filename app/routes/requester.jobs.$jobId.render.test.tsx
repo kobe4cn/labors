@@ -3090,7 +3090,39 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     expect(textsOf(html, "p")).toContain(
       "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
     );
-    expect(textsOf(html, "p")).not.toContain("shortfall");
+    expect(html).not.toContain("shortfall");
+  });
+
+  it("en：0 元 Service Fee（没有退款分录）不会在派发前撑出「Refunded」区（#1875 验收补）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 12000 },
+        serviceFee: { refundedCents: 0, processingCents: 0 },
+      },
+    });
+
+    expect(textsOf(html, "h2")).not.toContain("Refunded");
+    // 处理中区只有 Job price，不出「处理中 NZ$0.00」。
+    expect(priceRows(refundCard(html, "Refund processing"))).toEqual([
+      ["Job price", "NZ$120.00"],
+    ]);
+  });
+
+  it("en：Job price 已退、0 元 Service Fee 时「Refunded」区保留 NZ$0.00 一行，没有处理中区（#1875 验收补）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      refund: {
+        jobPrice: { refundedCents: 12000, processingCents: 0 },
+        serviceFee: { refundedCents: 0, processingCents: 0 },
+      },
+    });
+
+    expect(textsOf(html, "h2")).not.toContain("Refund processing");
+    expect(priceRows(refundCard(html, "Refunded"))).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$0.00"],
+    ]);
   });
 
   it("en：部分退款时两张卡都在，各区金额各取一格（#1875）", () => {

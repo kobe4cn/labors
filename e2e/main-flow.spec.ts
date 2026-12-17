@@ -2112,11 +2112,16 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toContainText("NZ$5.80");
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     // 等提交回合完成（退款卡只在 loader 重读到 cancelled 后出现），
-    // 再断言徽章；这里过早 goto 会打断还没发出的提交 POST。
-    await expect(page.getByText("Refunded", { exact: true })).toBeVisible();
+    // 再断言徽章；这里过早 goto 会打断还没发出的提交 POST。网关退款要等
+    // 调度推进派发，刚取消时显示「Refund processing」、不显示
+    // 「Refunded」（#1875）。
+    await expect(
+      page.getByText("Refund processing", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Refunded", { exact: true })).toHaveCount(0);
     await expectJobStatus(page, job.id, "Cancelled");
     const refundCard = page
-      .getByText("Refunded", { exact: true })
+      .getByText("Refund processing", { exact: true })
       .locator("..");
     await expect(refundCard).toContainText("NZ$110.00");
     await expect(refundCard).toContainText("NZ$5.80");
@@ -2128,7 +2133,7 @@ test.describe.serial("主链路", () => {
       page.getByRole("button", { name: "Cancel job" }),
     ).toHaveCount(0);
 
-    // #1872：My jobs 列表这一行两格与详情页「Refunded」两行同口径——
+    // #1872：My jobs 列表这一行两格与详情页退款卡两行同口径——
     // 降过价的单显示取消时的价 NZ$110.00 与最后一条退款分录 NZ$5.80，
     // Service Fee 不是账本净额 NZ$0.00。
     await page.goto("/requester/jobs");
@@ -2353,7 +2358,10 @@ test.describe.serial("主链路", () => {
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel job" }).click();
-    await expect(page.getByText("Refunded", { exact: true })).toBeVisible();
+    // 网关退款要等调度推进派发，刚取消时显示「Refund processing」（#1875）。
+    await expect(
+      page.getByText("Refund processing", { exact: true }),
+    ).toBeVisible();
     await expectJobStatus(page, orgJob.id, "Cancelled");
 
     // 非成员：现建 Requester 打开同一个 URL，与不存在的 id 一样 404。

@@ -66,6 +66,23 @@ describe("refundLineDisplay（#1875）", () => {
     });
   });
 
+  it("网关退款金额大于应退：已退封顶为应退金额，处理中为 0（#1875 验收补）", () => {
+    expect(refundLineDisplay(12000, refund({ amount: 15000 }))).toEqual({
+      refundedCents: 12000,
+      processingCents: 0,
+    });
+  });
+
+  it("refund 与 shortfall 金额不一致时以 shortfall.refundedAmount 为准（#1875 验收补）", () => {
+    expect(
+      refundLineDisplay(
+        12000,
+        refund({ amount: 9000 }),
+        shortfall({ refundedAmount: 8000 }),
+      ),
+    ).toEqual({ refundedCents: 8000, processingCents: 4000 });
+  });
+
   it("0 元行（没有退款分录的 Service Fee）：两格都是 0，不显示处理中", () => {
     expect(refundLineDisplay(0)).toEqual({ refundedCents: 0, processingCents: 0 });
   });
