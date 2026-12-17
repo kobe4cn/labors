@@ -61,6 +61,10 @@ export function notificationHref(
       // 放弃（Abandonment，#1778）只发给 Requester：Job 重新回到可抢
       // 状态，回 Job 详情。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "assignmentAbandonedExpired":
+      // 开始后放弃（#1825）只发给 Requester：Job 已过期、不会重新开放，
+      // 回 Job 详情看状态；Worker 一侧收不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "evidenceRejected":
       // 打回（#1117）只发给本单 Worker：直达 Assignment 详情看打回
       // 理由与照片；Requester 一侧收不到，保底回本页。
@@ -131,6 +135,8 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
         : "notifications.event.credentialReviewedRejected";
     case "assignmentAbandoned":
       return "notifications.event.assignmentAbandoned";
+    case "assignmentAbandonedExpired":
+      return "notifications.event.assignmentAbandonedExpired";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;

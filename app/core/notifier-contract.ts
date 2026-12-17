@@ -183,6 +183,17 @@ export function notifierContract(
         },
         expected: { kind: "assignmentAbandoned", jobId: "job-ab1", assignmentId: "a-ab1" },
       },
+      {
+        kind: "assignmentAbandonedExpired",
+        event: {
+          kind: "assignmentAbandonedExpired",
+          jobId: "job-ab2",
+          assignmentId: "a-ab2",
+          reason: "Cannot make it",
+          phone: "0210000002",
+        },
+        expected: { kind: "assignmentAbandonedExpired", jobId: "job-ab2", assignmentId: "a-ab2" },
+      },
     ] as const;
 
     it.each(strippedCases)(
@@ -264,6 +275,16 @@ export function notifierContract(
         kind: "assignmentAbandoned",
         label: "assignmentId 是数字",
         event: { kind: "assignmentAbandoned", jobId: "job-ab1", assignmentId: 42 },
+      },
+      {
+        kind: "assignmentAbandonedExpired",
+        label: "缺 jobId",
+        event: { kind: "assignmentAbandonedExpired", assignmentId: "a-ab2" },
+      },
+      {
+        kind: "assignmentAbandonedExpired",
+        label: "assignmentId 是 null",
+        event: { kind: "assignmentAbandonedExpired", jobId: "job-ab2", assignmentId: null },
       },
     ] as const;
 

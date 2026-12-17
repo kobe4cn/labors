@@ -290,8 +290,9 @@ export interface AssignmentCommands {
    *（#632 同款决定）。Assignment 不存在、别的 Worker、状态不是
    * grabbed / checkedIn、已放弃过（abandonedAt 有值）抛普通 Error，
    * 不产生任何写入。扣 Reliability 在 #633、命令层接入在 #774、
-   * 开始前放弃（Job 回 open）落地后通知 Requester 一条
-   * assignmentAbandoned（#1783）；开始后不发（#1784 接）。
+   * 放弃落地后通知 Job 名下的 Requester：开始前放弃（Job 回 open）
+   * 发 assignmentAbandoned（#1783），开始后放弃（Job 转 expired、
+   * 不重新开放）发 assignmentAbandonedExpired（#1825）。
    */
   abandon(workerId: string, assignmentId: string): Promise<Assignment>;
   /**
@@ -687,31 +688,33 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (next === undefined) {
         throw new Error(`assignment ${assignmentId} is no longer abandonable`);
       }
-      // 开始前放弃（Job 回 open）落地后通知 Requester（#1534 拆 6/9）：
-      // Organization 名下 Job 发给 Member 而不是 orgId（ADR 0007）。通知
-      // 写入失败不影响放弃结果：每个收件人单独兜住，只记一条日志，一个
-      // 失败不挡后面的收件人（#536，决定见 #468 的评论）。开始后放弃
-      //（Job 转 expired）不发，由 #1784 接上。上面的拒绝路径都在条件
-      // 更新之前，走到这里才发：被拒时不发通知。
-      if (beforeStart) {
-        for (const userId of await recipientsFor(
-          ctx,
-          current.requesterId,
-          current.jobId,
-        )) {
-          try {
-            await notifier.publish(userId, {
-              kind: "assignmentAbandoned",
-              jobId: current.jobId,
-              assignmentId,
-            });
-          } catch (error) {
-            const errorName =
-              error instanceof Error ? error.name : typeof error;
-            console.error(
-              `notification assignmentAbandoned ${assignmentId}: ${errorName}`,
-            );
-          }
+      // 放弃落地后通知 Requester（#1534 拆 6/9、#1825）：Organization
+      // 名下 Job 发给 Member 而不是 orgId（ADR 0007）。开始前放弃发
+      // assignmentAbandoned（Job 回 open），开始后放弃发
+      // assignmentAbandonedExpired（Job 转 expired、不会重新开放，不能
+      // 复用开始前的文案）。通知写入失败不影响放弃结果：每个收件人单独
+      // 兜住，只记一条日志，一个失败不挡后面的收件人（#536，决定见 #468
+      // 的评论）。上面的拒绝路径都在条件更新之前，走到这里才发：被拒不
+      // 发通知。
+      const abandonedKind = beforeStart
+        ? ("assignmentAbandoned" as const)
+        : ("assignmentAbandonedExpired" as const);
+      for (const userId of await recipientsFor(
+        ctx,
+        current.requesterId,
+        current.jobId,
+      )) {
+        try {
+          await notifier.publish(userId, {
+            kind: abandonedKind,
+            jobId: current.jobId,
+            assignmentId,
+          });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `notification ${abandonedKind} ${assignmentId}: ${errorName}`,
+          );
         }
       }
       return next;

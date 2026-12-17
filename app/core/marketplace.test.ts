@@ -4483,10 +4483,11 @@ describe("Abandonment（#631）", () => {
     expect(refunds[0]?.amount).toBe(10_000);
   });
 
-  // 通知（#1534 拆 6/9）：开始前放弃落地后才发（上面的拒绝路径都在条
+  // 通知（#1534 拆 6/9、#1825）：放弃落地后才发（上面的拒绝路径都在条
   // 件更新之前），不发短信，收件人走 recipientsFor（Organization 发给
   // 发布 Member，ADR 0007），写入失败不拖垮放弃（#536 的口径）。开始
-  // 后放弃不发：Job 转 expired，由 #1784 接上。
+  // 前发 assignmentAbandoned（Job 回 open），开始后发
+  // assignmentAbandonedExpired（Job 转 expired、不重新开放）。
   it("开始前放弃成功给 Requester 发一条 assignmentAbandoned：事件带 jobId、assignmentId，不发短信（#1783）", async () => {
     const { marketplace, clock, notifier, sms, job, assignment } =
       await grabbedAssignment();
@@ -4554,6 +4555,43 @@ describe("Abandonment（#631）", () => {
     ).toEqual([]);
   });
 
+  it("Organization 名下 Job：开始后放弃只发给发布 Member 一条 assignmentAbandonedExpired，管理员与 orgId 不收（#1825，ADR 0007）", async () => {
+    const { marketplace, clock, notifier, org } = await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    const grabbed = await marketplace.grab("w1", job.id);
+    // 拨到 Time Window 开始时刻：进入「开始后放弃」
+    clock.set(job.timeWindow.start);
+
+    await marketplace.abandon("w1", grabbed.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const expiredNotices = notifier.items.filter(
+      (n) => n.event.kind === "assignmentAbandonedExpired",
+    );
+    expect(expiredNotices).toHaveLength(1);
+    expect(expiredNotices[0]).toEqual({
+      userId: "m1",
+      event: {
+        kind: "assignmentAbandonedExpired",
+        jobId: job.id,
+        assignmentId: grabbed.id,
+      },
+      id: expect.any(String),
+      createdAt: expect.any(Date),
+      readAt: null,
+    });
+    // org / 管理员一个通知都没有：这里的空数组才不是定位不到时空过
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === org.id || n.userId === "creator" || n.userId === "admin2",
+      ),
+    ).toEqual([]);
+  });
+
   it("通知写入失败不影响放弃：Job 照常回 open，错误只记一条日志且不带错误文本（#1783，#536）", async () => {
     const { marketplace, clock, job, assignment } = await grabbedAssignment({
       notifier: new PublishFailsNotifier(),
@@ -4569,6 +4607,28 @@ describe("Abandonment（#631）", () => {
     expect(error).toHaveBeenCalledTimes(1);
     expect(error.mock.calls[0][0]).toBe(
       `notification assignmentAbandoned ${assignment.id}: Error`,
+    );
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
+  });
+
+  it("通知写入失败不影响放弃（开始后）：Job 照常转 expired，错误只记一条日志且不带错误文本（#1825，#536）", async () => {
+    const { marketplace, clock, job, assignment } = await grabbedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    clock.set(job.timeWindow.start);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned.status).toBe("withdrawn");
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 只记一条日志：kind、id 与错误名，不含错误文本
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe(
+      `notification assignmentAbandonedExpired ${assignment.id}: Error`,
     );
     expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
@@ -4619,23 +4679,48 @@ describe("Abandonment（#631）", () => {
     expect(
       notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
     ).toHaveLength(0);
+    // 开始后的新 kind 同样只在条件更新成功后发
+    expect(
+      notifier.items.filter((n) => n.event.kind === "assignmentAbandonedExpired"),
+    ).toHaveLength(0);
   });
 
-  it("开始后放弃不发 assignmentAbandoned：Job 转 expired，由 #1784 接上（#1783）", async () => {
-    const { marketplace, clock, notifier, job, assignment } =
+  it("开始后放弃给 Requester 发一条 assignmentAbandonedExpired：事件带 jobId、assignmentId，没有 assignmentAbandoned，不发短信（#1825）", async () => {
+    const { marketplace, clock, notifier, sms, job, assignment } =
       await grabbedPlumbingAssignment();
     clock.advance(24 * 3600_000);
+    // 夹具走到放弃为止没有别的短信，整表为空的断言才不是空过
+    expect(sms.sent).toHaveLength(0);
 
     const abandoned = await marketplace.abandon("w1", assignment.id);
 
     expect(abandoned.status).toBe("withdrawn");
     expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // Grab 发过 jobGrabbed：按 kind 过滤出 assignmentAbandonedExpired 再逐字段核对
+    const expiredNotices = notifier.items.filter(
+      (n) => n.event.kind === "assignmentAbandonedExpired",
+    );
+    expect(expiredNotices).toHaveLength(1);
+    expect(expiredNotices[0]).toEqual({
+      userId: "r1",
+      event: {
+        kind: "assignmentAbandonedExpired",
+        jobId: job.id,
+        assignmentId: assignment.id,
+      },
+      id: expect.any(String),
+      createdAt: expect.any(Date),
+      readAt: null,
+    });
+    // 不发开始前的文案：那张单已过期、不会重新开放，不适用「重新回到可抢」
     expect(
       notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
     ).toEqual([]);
+    // 放弃之后仍一条短信都没有
+    expect(sms.sent).toHaveLength(0);
   });
 
-  it("恰好在 start 那一刻放弃（>= 口径）不发 assignmentAbandoned（#1783）", async () => {
+  it("恰好在 start 那一刻放弃（>= 口径）发 assignmentAbandonedExpired 而不是 assignmentAbandoned（#1825）", async () => {
     const { marketplace, clock, notifier, job, assignment } =
       await grabbedAssignment();
     clock.set(job.timeWindow.start);
@@ -4643,6 +4728,15 @@ describe("Abandonment（#631）", () => {
     await marketplace.abandon("w1", assignment.id);
 
     expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const expiredNotices = notifier.items.filter(
+      (n) => n.event.kind === "assignmentAbandonedExpired",
+    );
+    expect(expiredNotices).toHaveLength(1);
+    expect(expiredNotices[0]?.event).toEqual({
+      kind: "assignmentAbandonedExpired",
+      jobId: job.id,
+      assignmentId: assignment.id,
+    });
     expect(
       notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
     ).toEqual([]);

@@ -767,8 +767,9 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
 describe("新通知 kind（#1778）：Requester 一侧的双语文案", () => {
   /**
    * 共用 loader 直测（写法照 worker.notifications 的同类 textsOf）：造一个
-   * 真实 Job（标题 "Garden tidy-up"），发 Requester 收的四类事件，另发
-   * 一条 jobId 不存在的 assignmentAbandoned 验证回落编号。返回文案
+   * 真实 Job（标题 "Garden tidy-up"），发 Requester 收的五类事件，
+   * assignmentAbandoned 与 assignmentAbandonedExpired 各另发一条
+   * jobId 不存在的验证回落编号。返回文案
    * （新的在前 → reverse 后按 publish 顺序）。
    */
   async function textsOf(lang: "en" | "zh-CN") {
@@ -805,6 +806,17 @@ describe("新通知 kind（#1778）：Requester 一侧的双语文案", () => {
       jobId: "job-gone",
       assignmentId: "asg-gone",
     });
+    await publish(notifier, "requester-1", {
+      kind: "assignmentAbandonedExpired",
+      jobId: job.id,
+      assignmentId: "asg-abe",
+    });
+    // jobId 在库里不存在：文案回落编号（#1052），页面不 500。
+    await publish(notifier, "requester-1", {
+      kind: "assignmentAbandonedExpired",
+      jobId: "job-gone",
+      assignmentId: "asg-gone-abe",
+    });
     const user: User = {
       id: "requester-1",
       phone: "+64210000001",
@@ -829,6 +841,9 @@ describe("新通知 kind（#1778）：Requester 一侧的双语文案", () => {
       'The assignment for job "Garden tidy-up" was abandoned and the job is open to grab again.',
       // 取不到标题：回落编号
       'The assignment for job "job-gone" was abandoned and the job is open to grab again.',
+      'The Worker abandoned job "Garden tidy-up" after the Time Window started. The job has expired and will not reopen for grabbing.',
+      // 取不到标题：回落编号
+      'The Worker abandoned job "job-gone" after the Time Window started. The job has expired and will not reopen for grabbing.',
     ]);
     for (const text of texts) {
       expect(text).not.toContain(jobId);
@@ -843,6 +858,8 @@ describe("新通知 kind（#1778）：Requester 一侧的双语文案", () => {
       "工单「Garden tidy-up」的 Dispute 已裁决完毕。",
       "工人已放弃承接的工单「Garden tidy-up」，工单重新开放抢单。",
       "工人已放弃承接的工单「job-gone」，工单重新开放抢单。",
+      "工人在时间窗口开始后放弃了工单「Garden tidy-up」，工单已过期，不会重新开放抢单。",
+      "工人在时间窗口开始后放弃了工单「job-gone」，工单已过期，不会重新开放抢单。",
     ]);
     for (const text of texts) {
       expect(text).not.toContain(jobId);
@@ -1177,6 +1194,23 @@ describe("/requester/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-ab");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("assignmentAbandonedExpired：302 到 /requester/jobs/:jobId，仍标记已读（#1825）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "assignmentAbandonedExpired",
+      jobId: "job-abe",
+      assignmentId: "asg-abe",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-abe");
     expect(await notifier.unreadCount("requester-1")).toBe(0);
   });
 

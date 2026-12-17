@@ -49,6 +49,8 @@ const en = {
     "Your Credential was rejected. Please update it and submit it again.",
   "notifications.event.assignmentAbandoned":
     'The assignment for job "{title}" was abandoned and the job is open to grab again.',
+  "notifications.event.assignmentAbandonedExpired":
+    'The Worker abandoned job "{title}" after the Time Window started. The job has expired and will not reopen for grabbing.',
   "notifications.unread": "Unread: {count}",
   "notifications.bell.labelWithCount": "Notifications ({count} unread)",
   "notifications.empty.title": "No notifications",
