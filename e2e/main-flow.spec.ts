@@ -4949,6 +4949,16 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByRole("button", { name: "Approve" }),
     ).toHaveCount(0);
+    // 网关不支持追加扣款时（e2e 服务没有支付网关），待批准卡片按钮区上方
+    // 有一行说明（#1854）：暂不支持在线批准，可以拒绝或走聊天。
+    await expect(
+      requester
+        .locator("#variation")
+        .getByText(
+          "Approving additional payment online isn't available yet. You can reject it, or use Chat to talk it through with the worker.",
+          { exact: true },
+        ),
+    ).toBeVisible();
     await expect(shown("NZ$120.00")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
 
