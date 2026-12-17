@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Notification, NotificationEvent, Notifier } from "./ports";
 import { MAX_NOTIFICATION_PAGE_LIMIT } from "./ports";
@@ -14,10 +14,16 @@ import { MAX_NOTIFICATION_PAGE_LIMIT } from "./ports";
  * 测试文件调用。
  */
 
-/** 每个用例拿一个干净的通知渠道：make 建实例，reset 清掉上一条用例留下的通知。 */
+/**
+ * 每个用例拿一个干净的通知渠道：make 建实例，reset 清掉上一条用例留下的
+ * 通知。insertBadRows 只给能存坏行的实现（PG）用：写入侧有字段白名单，
+ * publish 造不出坏行，只能直接落库（#1795）；Fake 存不进坏行，不提供
+ * 钩子，用例跳过插坏行那步。
+ */
 export interface NotifierHandle {
   notifier: Notifier;
   reset: () => Promise<void>;
+  insertBadRows?: (userId: string) => Promise<void>;
 }
 
 export function notifierContract(
@@ -26,9 +32,10 @@ export function notifierContract(
 ): void {
   describe(name, () => {
     let notifier: Notifier;
+    let handle: NotifierHandle;
 
     beforeEach(async () => {
-      const handle = await make();
+      handle = await make();
       notifier = handle.notifier;
       await handle.reset();
     });
@@ -447,6 +454,55 @@ export function notifierContract(
       expect(await notifier.unreadCount("u1")).toBe(2);
       expect(await notifier.unreadCount("u2")).toBe(1);
       expect(await notifier.unreadCount("u3")).toBe(0);
+    });
+
+    it("有坏行时 unreadCount 与列表里能看到的未读条数一致：坏行不算进未读数（#1795）", async () => {
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-2" });
+      await handle.insertBadRows?.("u1");
+
+      // unreadCount 自己不打坏行日志（坏行过滤不走 notificationsFromRows，
+      // 那会每次请求都 console.error）；listFor 会打，压住后再比次数。
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await notifier.unreadCount("u1")).toBe(2);
+        expect(error).toHaveBeenCalledTimes(0);
+
+        const visibleUnread = (
+          await notifier.listFor("u1", { limit: 50 })
+        ).filter((n) => n.readAt === null).length;
+        expect(visibleUnread).toBe(2);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    it("有坏行时把列表里能看到的未读逐条 markRead 后，unreadCount 归零（#1795）", async () => {
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-2" });
+      await handle.insertBadRows?.("u1");
+
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const unread = (await notifier.listFor("u1", { limit: 50 })).filter(
+          (n) => n.readAt === null,
+        );
+        expect(unread).toHaveLength(2);
+        for (const item of unread) {
+          expect(await notifier.markRead("u1", item.id)).toBe(true);
+        }
+        // 坏行标不了已读，但已经不计入：数到 0 而不是卡在坏行条数上。
+        expect(await notifier.unreadCount("u1")).toBe(0);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    it("没有坏行时 unreadCount 与之前一致：发 N 条即 N（#1795）", async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        await notifier.publish("u1", { kind: "jobGrabbed", jobId: `job-${i}` });
+      }
+      expect(await notifier.unreadCount("u1")).toBe(3);
     });
 
     it("markRead 自己的未读：返回 true、readAt 落时间、未读数减一", async () => {

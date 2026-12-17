@@ -7354,6 +7354,16 @@ describePg("PostgresNotifier（#538）", () => {
     // 每个用例新建实例：通知只在库里，不依赖进程内状态。
     notifier: new PostgresNotifier(pool),
     reset: () => truncateAll(pool),
+    // 坏行只能直接落库造出来（写入侧有白名单，publish 进不去）：一行
+    // kind 认不出，一行 kind 合法但 params 缺字段（#1795）。
+    insertBadRows: async (userId: string) => {
+      await pool.query(
+        `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+          ('n-bad-kind-' || $1, $1, 'futureKind', '{}'::jsonb, now()),
+          ('n-bad-params-' || $1, $1, 'jobGrabbed', '{}'::jsonb, now())`,
+        [userId],
+      );
+    },
   }));
 
   it("重启后仍在：实例 A 写入并标已读，新实例 B 读到同样的通知、已读状态和未读数", async () => {

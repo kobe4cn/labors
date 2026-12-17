@@ -297,8 +297,14 @@ export class PostgresNotifier implements Notifier {
   }
 
   async unreadCount(userId: string): Promise<number> {
+    // 未读数和列表走同一套行校验（eventFromRow，#1795）：坏行用户看不
+    // 到也点不了，单条标记已读永远清不掉，不能让它一直顶着角标。SQL
+    // 侧没法复用 TS 校验，取出本人的未读行在 TS 里过滤后计数；未读行
+    // 很少（已读的不取），仍是一条按 user_id 限定的查询，不随全表增长。
+    // 不走 notificationsFromRows：它会对坏行 console.error，而 layout
+    // loader 每次请求都算未读数，会反复打日志。
     const rows = await this.db
-      .select({ total: sql<string>`count(*)` })
+      .select()
       .from(schema.notifications)
       .where(
         and(
@@ -306,7 +312,7 @@ export class PostgresNotifier implements Notifier {
           isNull(schema.notifications.readAt),
         ),
       );
-    return Number(rows[0].total);
+    return rows.filter((row) => eventFromRow(row).ok).length;
   }
 
   async markRead(userId: string, id: string): Promise<boolean> {
