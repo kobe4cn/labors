@@ -152,6 +152,27 @@ export const DEMO_JOBS: DemoJob[] = [
     duration: 6 * HOUR,
   },
   {
+    // #1828 验收：worker-1（常驻 Ōtāhuhu）可抢列表里要有一张 Mount
+    // Wellington 的普通单，现场看「约 N km」（不带「到取货点」）。
+    // rubbish-removal 不要 Credential、不要 Equipment。
+    title: "Clear garage rubbish to the tip",
+    description: en(
+      "Old shelving, paint tins and about six bags of household rubbish in a single garage. Tip fees included in the price.",
+    ),
+    price: 16000,
+    categoryId: "rubbish-removal",
+    stage: "open",
+    address: {
+      street: "30 Penrose Road",
+      suburb: "Mount Wellington",
+      city: "Auckland",
+      postcode: "1060",
+    },
+    publishedOffset: -1 * HOUR,
+    startAfterPublish: 2 * DAY,
+    duration: 3 * HOUR,
+  },
+  {
     title: "花园修剪与绿植垃圾清运",
     description: {
       text: "前院树篱修剪到 1.5 米高，后院草坪修剪，枝叶装袋运走。",

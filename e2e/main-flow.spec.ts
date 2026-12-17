@@ -2348,6 +2348,50 @@ test.describe.serial("主链路", () => {
     await expect(card.getByRole("button")).toHaveCount(0);
   });
 
+  // 大约距离（#1828，票面 Browser check）：worker-1 常驻 Ōtāhuhu，夹具单在
+  // Mount Wellington——suburb 中心点估算约 3.48 km，卡片「~3 km」；送货单
+  // 取货 Mount Wellington、送达 Ponsonby（约 11.31 km），卡片写明「to
+  // pickup」并另显示「Pickup to drop-off ~11 km」，送达 suburb 不下发。
+  // 数值口径以 app/core/job-distance.test.ts 为准。送货单验完即取消，
+  // 不影响后面按列表断言的用例。
+  test("worker-1 可抢列表：卡片显示大约距离，送货单写明到取货点，中英文（#1828）", async () => {
+    const deliveryJob = await publishE2eJob(
+      "requester-1",
+      "E2E distance delivery job",
+      "delivery",
+    );
+    const page = workerPage!;
+    try {
+      await page.goto("/worker/me");
+      await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+
+      const card = page.locator(`a[href="/worker/jobs/${jobId}"]`);
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText("~3 km");
+      await expect(card).not.toContainText("to pickup");
+      await expect(card).not.toContainText("Pickup to drop-off");
+
+      const deliveryCard = page.locator(
+        `a[href="/worker/jobs/${deliveryJob.id}"]`,
+      );
+      await expect(deliveryCard).toHaveCount(1);
+      await expect(deliveryCard).toContainText("Mount Wellington, Auckland");
+      await expect(deliveryCard).toContainText("~3 km to pickup");
+      await expect(deliveryCard).toContainText("Pickup to drop-off ~11 km");
+      // 送达地址字段 Grab 前裁剪：SSR HTML（含 loader 数据）里没有 Ponsonby。
+      expect(await page.content()).not.toContain("Ponsonby");
+
+      await switchLang(page, "zh-CN", "/worker/jobs");
+      await expect(card).toContainText("约 3 km");
+      await expect(deliveryCard).toContainText("约 3 km 到取货点");
+      await expect(deliveryCard).toContainText("取货到送达约 11 km");
+    } finally {
+      await switchLang(page, "en", "/worker/jobs");
+      await cancelE2eJob("requester-1", deliveryJob.id);
+    }
+  });
+
   // Organization 名义发布的 Job（#748，票面 Browser check）：可抢列表与
   // 详情显示 Organization 名称和它的整体评分，不显示发布的 Member。夹具
   // 造 Organization（requester-1 当 admin Member）并以 orgId 发布；这张单

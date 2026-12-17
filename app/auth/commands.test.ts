@@ -38,6 +38,8 @@ import {
   PayoutResultInputError,
 } from "../core/payout-result";
 import { checkInOpensAt } from "../core/check-in-rejected";
+import { haversineKm } from "../core/geo";
+import { lookupSuburb } from "../core/nz-suburbs";
 import type { TimeWindow } from "../core/ports";
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { DEFAULT_TIER_RULES } from "../core/tier";
@@ -1745,6 +1747,8 @@ describe("命令门面的角色收口", () => {
       {
         job: expect.objectContaining({ requesterId: "org-1" }),
         requesterRating: { average: 4, count: 1 },
+        // #1828：地址样例（ADDRESS）与 worker-1 常驻同 suburb，距离 0。
+        toJobKm: 0,
       },
     ]);
   });
@@ -1760,6 +1764,83 @@ describe("命令门面的角色收口", () => {
       worker.listOpenJobsWithRequesterRating(),
     ).resolves.toEqual([]);
     expect(summary).not.toHaveBeenCalled();
+  });
+
+  // #1828：可抢列表每行带大约距离（原始 km，suburb 中心点估算，取整
+  // 在展示层）。普通单只有 toJobKm；送货单按取货点算 toJobKm、另有
+  // pickupToDropoffKm；返回里不带送达地址字段（restricted，#473）。
+  it("listOpenJobsWithRequesterRating：普通单带 toJobKm，送货单另有 pickupToDropoffKm；返回里没有送达地址字段（#1828）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    // 普通单：地址 Ōtāhuhu（与 worker-1 常驻同 suburb，中心点相同）。
+    await openJob(marketplace, true);
+    // 送货单：取货 Mount Wellington、送达 Ponsonby（release 里的演示
+    // 取值），发单人与普通单相同、时间窗同为 validTimeWindow（列表不
+    // 按 Time Window 去重）。
+    await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      categoryId: "delivery",
+      address: {
+        street: "12 Main Street",
+        suburb: "Mount Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+      delivery: {
+        dropoff: {
+          street: "128 Ponsonby Road",
+          suburb: "Ponsonby",
+          city: "Auckland",
+          postcode: "1011",
+        },
+        pickupReference: "PM-48213",
+        cargoSize: "12 lengths of 4.8 m timber",
+        cargoWeightKg: 180,
+      },
+    });
+
+    const rows = await worker.listOpenJobsWithRequesterRating();
+    // 先确认两张单都在列表里且唯一，再做否定断言。
+    expect(rows).toHaveLength(2);
+    const normal = rows.find((row) => row.job.category?.categoryId !== "delivery");
+    const delivery = rows.find((row) => row.job.category?.categoryId === "delivery");
+    expect(normal?.job.addressSuburb).toBe("Ōtāhuhu");
+    expect(delivery?.job.addressSuburb).toBe("Mount Wellington");
+
+    // 普通单：只有 toJobKm（常驻 suburb 中心点到 Job suburb 中心点）。
+    expect(normal?.toJobKm).toBeCloseTo(
+      haversineKm(
+        lookupSuburb("Ōtāhuhu", "Auckland")!,
+        lookupSuburb("Ōtāhuhu", "Auckland")!,
+      ),
+      6,
+    );
+    expect("pickupToDropoffKm" in (normal ?? {})).toBe(false);
+
+    // 送货单：toJobKm 按取货点算，pickupToDropoffKm 是两个 suburb 中心点。
+    expect(delivery?.toJobKm).toBeCloseTo(
+      haversineKm(
+        lookupSuburb("Ōtāhuhu", "Auckland")!,
+        lookupSuburb("Mount Wellington", "Auckland")!,
+      ),
+      6,
+    );
+    expect(delivery?.pickupToDropoffKm).toBeCloseTo(
+      haversineKm(
+        lookupSuburb("Mount Wellington", "Auckland")!,
+        lookupSuburb("Ponsonby", "Auckland")!,
+      ),
+      6,
+    );
+    // 否定断言：返回值里没有送达地址与取货凭证（restricted 字段不下发）。
+    const deliveryText = JSON.stringify(delivery);
+    expect(deliveryText).not.toContain("Ponsonby");
+    expect(deliveryText).not.toContain("PM-48213");
+    expect(Object.keys(delivery?.job ?? {})).toEqual(
+      expect.not.arrayContaining(["dropoffSuburb", "dropoffCity", "pickupReference"]),
+    );
   });
 
   it("runPayout、advanceToNow、listPayouts、previewPayout、getPayoutBatch、listPayoutLines、recordPayoutLineResult、recordPayoutBatchResult、listPayoutLineResults、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {

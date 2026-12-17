@@ -1,0 +1,293 @@
+# 生产部署工作流（#1424 拆 4c）：只能手动触发（workflow_dispatch），输入
+# 确认字串 deploy 才开始；用 GitHub OIDC 换 infra/github-oidc.tf 的部署
+# 角色（每次运行临时凭据，仓库与 workflow 里都不存长期 AWS key）。
+#
+# 配置全部来自 GitHub environment `production` 的 variables（不是
+# secrets），与 terraform output 的对照（配法见 infra/README.md「需要人
+# 准备」一节）：
+#
+#   environment var       值（terraform output / 来源）
+#   ─────────────────────────────────────────────────────────────
+#   AWS_REGION            区域，与 infra/variables.tf 的 var.region 一致
+#   AWS_DEPLOY_ROLE_ARN   deploy_role_arn
+#   ECR_REPOSITORY_URL    ecr_repository_url
+#   ECS_CLUSTER           ecs_cluster_name
+#   WEB_SERVICE           web_service_name
+#   SCHEDULER_SERVICE     scheduler_service_name
+#   ONEOFF_TASK_FAMILY    oneoff_task_definition_family
+#   APP_ORIGIN            https://<domain_name>（无对应 output；与任务
+#                         定义注入的运行时值、Docker 构建值三处必须一致）
+#
+# environment 保护规则（必需审核人）由人在 GitHub 仓库设置里配（部署要
+# 人批准）。部署角色的信任策略按 repo:<repo>:environment:production 精确
+# 匹配（infra/github-oidc.tf），所以 job 必须写 environment: production，
+# 名字不一致时 assume 这一步就会被拒。
+#
+# 流程：确认字串 → 只许 main → 三个任务定义的运行时 APP_ORIGIN 与 vars.APP_ORIGIN
+# 一致（不一致直接失败，不推镜像）→ 构建推镜像（tag = 提交 sha；ECR 是
+# IMMUTABLE 不可重推，先查再推）→ 一次性迁移任务（退出码非 0 整个部署
+# 失败、不更新服务）→ scheduler、web 逐个滚动更新并等服务稳定。稳定之后
+# 还要查 PRIMARY 部署的 rolloutState：circuit breaker 回滚后
+# services-stable 照样返回成功，只等 waiter 会把回滚当成部署成功。
+#
+# 已知缺口（RDS 强制 TLS）：任务连库依赖 secret 里 DATABASE_URL 的
+# sslmode 参数（#1716 定的方案 A，见 infra/README.md「DATABASE_URL 与
+# TLS」）。secret 还没按它写好前，迁移任务会连库失败退出非 0，本工作流
+# 会在迁移步骤判失败、不更新任何服务——正是「迁移失败不更新服务」的
+# 路径。真实演练等 secret 就绪后做（不要求在本票完成）。
+
+name: 生产部署
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "输入 deploy 确认部署生产环境"
+        required: true
+        type: string
+
+# 同一时间只允许一个部署在跑，后来的排队，不取消进行中的部署。
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 60
+    permissions:
+      id-token: write
+      contents: read
+
+    env:
+      # 与 environment `production` 的 variables 一一对应（对照表见文件头注释）。
+      EXPECTED_APP_ORIGIN: ${{ vars.APP_ORIGIN }}
+      ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      WEB_SERVICE: ${{ vars.WEB_SERVICE }}
+      SCHEDULER_SERVICE: ${{ vars.SCHEDULER_SERVICE }}
+      ONEOFF_TASK_FAMILY: ${{ vars.ONEOFF_TASK_FAMILY }}
+      IMAGE_TAG: ${{ github.sha }}
+
+    steps:
+      # ① 确认字串不对就中止：后面什么都不做、不 assume 角色。
+      - name: 校验确认输入
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM" != "deploy" ]; then
+            echo "确认字串不是 deploy（confirm 必须填 deploy），部署中止。"
+            exit 1
+          fi
+
+      # ①b 只部署 main：workflow_dispatch 可以选任意分支，跑的也是那个分支
+      # 上的工作流文本。真正起约束作用的是 environment `production` 的
+      # Deployment branches（只许 main，见 infra/README.md），这一步是
+      # 工作流侧的提示与兜底。GITHUB_REF 是 runner 内置变量，不插值。
+      - name: 只允许从 main 部署
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "只能从 main 部署（当前 $GITHUB_REF），部署中止。"
+            exit 1
+          fi
+
+      - name: 检出代码
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # 构建上下文 COPY . 会带上 .git：不把 GITHUB_TOKEN 留在 .git/config。
+          persist-credentials: false
+
+      # ② OIDC 登录：只给角色 ARN 与 region，不配长期 key。
+      - name: 用 OIDC 登录 AWS
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # ③ 构建前一致性检查：任务定义注入的运行时 APP_ORIGIN 必须与本次构建
+      # 用的 vars.APP_ORIGIN 一致——构建值写进 bundle 的
+      # allowedActionOrigins 与 rejectCrossSitePost，运行时值是任务定义的
+      # 环境变量，两边不一致就会拒掉合法请求或放行跨站 POST。只打印
+      # family 名与结论，不打印任务定义的 environment（里面是配置值）。
+      - name: APP_ORIGIN 一致性检查
+        run: |
+          set -euo pipefail
+          # vars.APP_ORIGIN 没配时空串会和缺 APP_ORIGIN 的任务定义「一致」，
+          # 镜像已存在跳过构建时也靠不到 Dockerfile 的空值检查：先拦下。
+          if [ -z "$EXPECTED_APP_ORIGIN" ]; then
+            echo "environment var APP_ORIGIN 没有配置，中止（不构建、不部署）" >&2
+            exit 1
+          fi
+          check_origin() {
+            family=$1 container=$2
+            origin=$(aws ecs describe-task-definition --task-definition "$family" \
+              | jq -r --arg c "$container" \
+                '.taskDefinition.containerDefinitions[]
+                 | select(.name == $c)
+                 | (.environment[] | select(.name == "APP_ORIGIN") | .value) // ""')
+            if [ "$origin" = "$EXPECTED_APP_ORIGIN" ]; then
+              echo "$family（$container）：APP_ORIGIN 一致"
+            else
+              echo "$family（$container）：运行时 APP_ORIGIN 与 vars.APP_ORIGIN 不一致，中止（不构建、不部署）" >&2
+              exit 1
+            fi
+          }
+          # web / scheduler 的 family 从服务当前任务定义取（服务忽略任务定义
+          # 漂移后，线上最新版本只有工作流注册，terraform 输出里没有），oneoff
+          # 用 environment var；describe-task-definition 不带版本号时取最新。
+          web_family=$(aws ecs describe-services --cluster "$ECS_CLUSTER" \
+            --services "$WEB_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          web_family=${web_family##*/}; web_family=${web_family%:*}
+          scheduler_family=$(aws ecs describe-services --cluster "$ECS_CLUSTER" \
+            --services "$SCHEDULER_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          scheduler_family=${scheduler_family##*/}; scheduler_family=${scheduler_family%:*}
+          check_origin "$web_family" web
+          check_origin "$scheduler_family" scheduler
+          check_origin "$ONEOFF_TASK_FAMILY" oneoff
+
+      # ④ 镜像 tag = 提交 sha，ECR IMMUTABLE 同 tag 重推会失败：先查再推，
+      # 迁移失败后修好重跑时直接复用已推的镜像。
+      - name: 查镜像是否已存在
+        id: image
+        run: |
+          set -euo pipefail
+          repository=${ECR_REPOSITORY_URL##*/}
+          result=$(aws ecr batch-get-image --repository-name "$repository" \
+            --image-ids "imageTag=$IMAGE_TAG" --output json)
+          if [ "$(jq '.images | length' <<<"$result")" -gt 0 ]; then
+            echo "镜像 $ECR_REPOSITORY_URL:$IMAGE_TAG 已存在，跳过构建"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "镜像不存在，需要构建"
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 登录 Amazon ECR
+        if: steps.image.outputs.exists == 'false'
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: 准备 buildx
+        if: steps.image.outputs.exists == 'false'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # ⑤ 构建：Fargate 任务定义固定 X86_64（infra/ecs.tf），必须
+      # linux/amd64；APP_ORIGIN 与 ③ 校验的是同一个 EXPECTED_APP_ORIGIN
+      # （= vars.APP_ORIGIN，走 env 不直接插值进脚本）。镜像已存在时跳过
+      # 构建，镜像里固化的是当初构建时的值：改了 APP_ORIGIN 要换一个提交
+      # 再部署。
+      - name: 构建并推镜像
+        if: steps.image.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --build-arg "APP_ORIGIN=$EXPECTED_APP_ORIGIN" \
+            -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" \
+            --push .
+
+      # ⑥ 先迁移再动服务：用新镜像注册 oneoff 新版本，网络配置原样抄 web
+      # 服务（私有子网 + ECS 安全组，assignPublicIp 保持 DISABLED），跑
+      # build/scheduler/migrate-cli.js。退出码非 0（含 null，如拉镜像失败、
+      # 连库失败）就中止——服务保持在上一版本，什么都不更新。
+      # wait tasks-stopped 约 10 分钟超时：超时同样是失败，不 || true。
+      - name: 跑一次性迁移任务
+        run: |
+          set -euo pipefail
+          network=$(aws ecs describe-services --cluster "$ECS_CLUSTER" \
+            --services "$WEB_SERVICE" \
+            --query 'services[0].networkConfiguration' --output json)
+          # 以 family 最新已注册版本为模板，只换镜像；describe 输出里派生的
+          # 字段（taskDefinitionArn、revision、status、requiresAttributes、
+          # compatibilities、registeredAt、registeredBy）注册不收，删掉。
+          # describe-task-definition 不带 --include TAGS，不产生 tags。
+          aws ecs describe-task-definition --task-definition "$ONEOFF_TASK_FAMILY" \
+            | jq --arg image "$ECR_REPOSITORY_URL:$IMAGE_TAG" '
+                .taskDefinition
+                | del(.taskDefinitionArn, .revision, .status,
+                      .requiresAttributes, .compatibilities,
+                      .registeredAt, .registeredBy)
+                | with_entries(select(.value != null))
+                | .containerDefinitions |= map(
+                    if .name == "oneoff" then .image = $image else . end)' \
+            > "$RUNNER_TEMP/task-def.json"
+          new_arn=$(aws ecs register-task-definition \
+            --cli-input-json "file://$RUNNER_TEMP/task-def.json" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "oneoff 新版本：$new_arn"
+          task_arn=$(aws ecs run-task --cluster "$ECS_CLUSTER" --launch-type FARGATE \
+            --task-definition "$new_arn" \
+            --network-configuration "$network" \
+            --overrides '{"containerOverrides":[{"name":"oneoff","command":["node","build/scheduler/migrate-cli.js"]}]}' \
+            --query 'tasks[0].taskArn' --output text)
+          echo "迁移任务：$task_arn"
+          # run-task 在容量不足等情况下 API 仍返回成功、任务在 failures[] 里
+          # （tasks 为空，--output text 打出 None）：直接判失败，不等 waiter。
+          if [ -z "$task_arn" ] || [ "$task_arn" = "None" ]; then
+            echo "run-task 没有返回任务 ARN（见上面输出），部署失败：服务不更新。" >&2
+            exit 1
+          fi
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$task_arn"
+          result=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$task_arn" \
+            --query '{exitCode: tasks[0].containers[0].exitCode, stoppedReason: tasks[0].stoppedReason}')
+          echo "$result"
+          exit_code=$(jq -r '.exitCode // "null"' <<<"$result")
+          if [ "$exit_code" != "0" ]; then
+            echo "迁移任务退出码 $exit_code（非 0 或 null，见上面 stoppedReason），部署失败：服务不更新。" >&2
+            exit 1
+          fi
+
+      # ⑦ scheduler 先、web 后（同一张镜像，逐个更新、逐个等稳定）。
+      - name: 滚动更新 scheduler 与 web
+        run: |
+          set -euo pipefail
+          update_service() {
+            service=$1 container=$2
+            family=$(aws ecs describe-services --cluster "$ECS_CLUSTER" \
+              --services "$service" \
+              --query 'services[0].taskDefinition' --output text)
+            family=${family##*/}; family=${family%:*}
+            # 以 family 最新已注册版本为模板只换镜像（理由见迁移步骤注释），
+            # terraform 忽略 task_definition 漂移（infra/ecs.tf），不会改回。
+            aws ecs describe-task-definition --task-definition "$family" \
+              | jq --arg image "$ECR_REPOSITORY_URL:$IMAGE_TAG" --arg c "$container" '
+                  .taskDefinition
+                  | del(.taskDefinitionArn, .revision, .status,
+                        .requiresAttributes, .compatibilities,
+                        .registeredAt, .registeredBy)
+                  | with_entries(select(.value != null))
+                  | .containerDefinitions |= map(
+                      if .name == $c then .image = $image else . end)' \
+              > "$RUNNER_TEMP/task-def.json"
+            new_arn=$(aws ecs register-task-definition \
+              --cli-input-json "file://$RUNNER_TEMP/task-def.json" \
+              --query 'taskDefinition.taskDefinitionArn' --output text)
+            echo "$service 新任务定义：$new_arn"
+            aws ecs update-service --cluster "$ECS_CLUSTER" --service "$service" \
+              --task-definition "$new_arn" > /dev/null
+            aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$service"
+            # services-stable 在 circuit breaker 回滚后照样返回成功，所以
+            # 再查 PRIMARY 部署：rolloutState 必须是 COMPLETED，且必须指向
+            # 刚注册的新版本（回滚后 PRIMARY 还是旧 arn，也要判失败）。
+            # --query 是 JMESPath（不是 jq）：外层用双引号，'PRIMARY' 是 raw string。
+            primary=$(aws ecs describe-services --cluster "$ECS_CLUSTER" \
+              --services "$service" \
+              --query "services[0].deployments[?status=='PRIMARY'] | [0].[rolloutState, taskDefinition]" \
+              --output json)
+            rollout_state=$(jq -r '.[0]' <<<"$primary")
+            primary_arn=$(jq -r '.[1]' <<<"$primary")
+            if [ "$rollout_state" != "COMPLETED" ] || [ "$primary_arn" != "$new_arn" ]; then
+              echo "$service 部署失败：PRIMARY 部署 rolloutState=$rollout_state（不是 COMPLETED）或未指向新版本，可能被 circuit breaker 回滚。" >&2
+              exit 1
+            fi
+            echo "$service 部署完成：$primary_arn"
+          }
+          update_service "$SCHEDULER_SERVICE" scheduler
+          update_service "$WEB_SERVICE" web

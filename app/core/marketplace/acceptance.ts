@@ -287,25 +287,28 @@ export async function remindDue(
  * 2 小时未回应视为拒绝（#400 拆 2/2）：advanceToNow 内置规则，在
  * 剩 12 小时验收提醒（remindDue）之后、过期前 24 小时加价提醒
  * （remindExpiryDue）之前执行。超时拒绝与手动拒绝同一口径：不调
- * payments、不写账本、不发通知——拒绝（含超时拒绝）不退 Service
- * Fee（ADR 0004），0 元的「拒绝」账目也不写（#18 的决定），
- * respondedAt 记推进时刻。transitionAssignment 返回 undefined 说明
- * 并发下已被 Requester 先回应（批准 / 拒绝）或提交完工抢先落库，
- * 跳过而不是抛错中断整个推进。
+ * payments、不写账本，拒绝（含超时拒绝）不退 Service Fee（ADR 0004），
+ * 0 元的「拒绝」账目也不写（#18 的决定），respondedAt 记推进时刻；
+ * 落库成功后给 Worker 发站内通知 variationResponded（approved:
+ * false，#1784 拆），文案与跳转同手动拒绝，只发站内不发短信。
+ * transitionAssignment 返回 undefined 说明并发下已被 Requester 先
+ * 回应（批准 / 拒绝）或提交完工抢先落库，跳过（也不发通知）而不是
+ * 抛错中断整个推进。
  */
 export async function autoRejectVariationDue(
   ctx: MarketplaceContext,
   now: Date,
 ): Promise<void> {
-  const { repo } = ctx;
+  const { repo, notifier } = ctx;
   for (const current of await repo.listAssignments()) {
     if (!isVariationExpired(current, now)) {
       continue;
     }
     // 单条失败不拖垮其他规则：吞掉异常、继续下一条。到期判定只看时间，
     // 下次推进自然重试。
+    let next: Assignment | undefined;
     try {
-      await repo.transitionAssignment(
+      next = await repo.transitionAssignment(
         respondToLatestVariation(current, "rejected", now),
         preconditionOf("checkedIn", current),
       );
@@ -315,6 +318,23 @@ export async function autoRejectVariationDue(
       console.error(
         `variation auto-reject failed for assignment ${current.id}: ${errorName}`,
       );
+    }
+    if (next === undefined) {
+      continue;
+    }
+    // 通知在自动拒绝的 try 外单独包一层（口径同手动拒绝）：通知失败
+    // 只记日志，不能记成 auto-reject failed，也不能拖垮本轮推进的
+    // 后续规则与 saveSystemState。
+    try {
+      await notifier.publish(next.workerId, {
+        kind: "variationResponded",
+        jobId: next.jobId,
+        assignmentId: next.id,
+        approved: false,
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(`notification variationResponded ${next.id}: ${errorName}`);
     }
   }
 }
