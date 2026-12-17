@@ -1217,10 +1217,13 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     const ledgerBefore = await ctx.repo.listLedgerEntries();
     const assignmentBefore = await ctx.repo.getAssignment(ctx.assignmentId);
 
+    const p = ctx.claims.assignRepair("operator-1", ctx.raised.id, "w3", FEE);
+    await expect(p).rejects.toThrow(WarrantyRepairWorkerError);
+    await expect(p).rejects.toThrow(/is banned/);
     // 理由不进错误信息（不给 Operator 显示 Ban 理由）
-    await expect(
-      ctx.claims.assignRepair("operator-1", ctx.raised.id, "w3", FEE),
-    ).rejects.toThrow(/is banned/);
+    const error = await p.catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toContain("serious violation");
 
     expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
     expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
