@@ -7249,6 +7249,13 @@ export function repositoryContract(
       // 组织已存在但 u2 不是任何组织的 Member：仍返回空数组。
       expect(await repo.listOrganizationMembershipsForUser(u2.id)).toEqual([]);
 
+      // 已授权 Member：成员行带上 paymentLimitCents 键（PG 的 NULL 不放键、
+      // 有值放键），发布页的授权筛选靠的就是这个键。
+      await repo.setOrganizationMemberPaymentLimit(second.id, u1.id, 500_000);
+      expect(
+        (await repo.listOrganizationMembershipsForUser(u1.id))[0]?.member,
+      ).toEqual({ ...secondMember, paymentLimitCents: 500_000 });
+
       // 被移出（还留着另一个 admin，能删掉）：不再列出。
       expect(
         await repo.removeOrganizationMember(first.id, u1.id),

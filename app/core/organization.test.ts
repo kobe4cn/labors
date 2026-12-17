@@ -1789,6 +1789,13 @@ describe("canPublishOnBehalf（#1431）", () => {
   it("member 有 paymentLimitCents 键（额度 0 也算已授权）：可以发布", () => {
     expect(canPublishOnBehalf(member({ paymentLimitCents: 0 }))).toBe(true);
     expect(canPublishOnBehalf(member({ paymentLimitCents: 50000 }))).toBe(true);
+    // 键在、值是 undefined 也算已授权（与命令层 Object.hasOwn 一致）：
+    // 写成 !== undefined 的实现会在这里变红。
+    const undefinedLimit = {
+      ...member(),
+      paymentLimitCents: undefined,
+    } as OrganizationMember;
+    expect(canPublishOnBehalf(undefinedLimit)).toBe(true);
   });
 
   it("admin：可以发布（有没有 paymentLimitCents 键都一样）", () => {
