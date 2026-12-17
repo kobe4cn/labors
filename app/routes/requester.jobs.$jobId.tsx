@@ -51,7 +51,7 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
-import type { Assignment, GeoFix, VariationStatus } from "../core/ports";
+import type { Assignment, GeoFix, Job, VariationStatus } from "../core/ports";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { capturedAtByRef } from "../core/photo-captured-at";
 import {
@@ -73,6 +73,13 @@ import {
 } from "../core/marketplace.server";
 import { isWithinWarranty, warrantyEndsAt } from "../core/warranty";
 import { workerPayableOnAcceptance } from "../core/payable";
+import { roundDistanceKm } from "../core/distance-rounding";
+import type { LatLng } from "../core/geo";
+import {
+  locationCheck,
+  locationCheckTarget,
+  type LocationCheckPhase,
+} from "../core/location-check";
 import { isRatable, isRatingRejectedError } from "../core/rating";
 import { isVariationRejectedError } from "../core/variation-rejected";
 import {
@@ -85,7 +92,7 @@ import { netForJob } from "../core/job-refund";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { isPlausibleId } from "../core/ids";
 import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
@@ -188,6 +195,44 @@ function toCapturedAt(
   return iso === undefined ? undefined : new Date(iso);
 }
 
+/** 定位核对行（#1901，ADR 0017）下发前的形状：只有状态与取整后的数字，
+ * 原始浮点距离和坐标不出 loader（坐标是隐私数据，ADR 0017）；估算的
+ * km 沿用列表距离的取整口径（distance-rounding.ts 的「<1」/ 整公里）。 */
+type AcceptanceDistanceData =
+  | { kind: "exact"; meters: number; mismatch: boolean }
+  | { kind: "estimate"; km: ReturnType<typeof roundDistanceKm> }
+  | { kind: "noLocation" }
+  | { kind: "unknown" };
+
+/** 一栏的距离行数据（#1901）：locationCheckTarget 选对比点后判定；
+ * 没有精确坐标才查 suburb 中心点（nz-suburbs 大表只在服务端动态
+ * import，不进客户端 bundle，写法同 app/auth/commands.ts）。 */
+async function acceptanceDistanceRow(
+  job: Job,
+  phase: LocationCheckPhase,
+  fix: GeoFix | undefined,
+): Promise<AcceptanceDistanceData> {
+  const { target, suburb, city } = locationCheckTarget(job, phase);
+  let suburbCenter: LatLng | undefined;
+  if (target === undefined) {
+    const { lookupSuburb } = await import("../core/nz-suburbs");
+    suburbCenter = lookupSuburb(suburb, city);
+  }
+  const check = locationCheck(target, suburbCenter, fix);
+  switch (check.kind) {
+    case "exact":
+      return {
+        kind: "exact",
+        meters: Math.round(check.meters),
+        mismatch: check.mismatch,
+      };
+    case "estimate":
+      return { kind: "estimate", km: roundDistanceKm(check.km) };
+    default:
+      return check;
+  }
+}
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "requester");
@@ -272,6 +317,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             (ref) => `/photos/${ref}`,
           ),
           checkInLocation: geoFixData(assignment.checkInLocation),
+          // 定位核对（#1901，ADR 0017）：两栏各一条距离行——Check-in
+          // （施工类）对比 Job 地址、送货类取货对比取货地址，完工对比
+          // 施工类 Job 地址 / 送货类送达地址。只下发取整后的距离与状态。
+          checkInDistance: await acceptanceDistanceRow(
+            job,
+            "checkIn",
+            assignment.checkInLocation,
+          ),
           evidencePhotoSrcs: assignment.evidence.photoRefs.map(
             (ref) => `/photos/${ref}`,
           ),
@@ -280,6 +333,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           noteText: assignment.evidence.note.text,
           translatedNoteText,
           evidenceLocation: geoFixData(assignment.evidence.location),
+          // 完工栏的距离行（#1901）：对比点已按送货类送达 / 施工类
+          // Job 地址在 helper 里选好。
+          evidenceDistance: await acceptanceDistanceRow(
+            job,
+            "evidence",
+            assignment.evidence.location,
+          ),
           // 照片自己的拍摄时间（#412）：没有定位时水印显示在「未提供
           // 定位」前面；有定位时仍以定位里的采集时间为准。
           photoCapturedAt: photoCapturedAtData(assignment),
@@ -1340,6 +1400,52 @@ export function shouldRevalidate({
   return defaultShouldRevalidate;
 }
 
+/** 验收两栏照片下的定位核对行（#1901，ADR 0017）：有精确坐标显示精确
+ * 距离、超过 500 米（500 米整不算）加 Location Mismatch 标记；没有精确
+ * 坐标显示按 suburb 中心点的估算、不判定。没有定位时照片水印已显示
+ * 「未提供定位」、连中心点都查不到时无可展示的距离——两者都不渲染，
+ * 不重复显示。t 不支持插值，{m} / {km} 由代码 split/join 填；米数满
+ * 1 km 换算成一位小数的公里（Math.round 后的整数米不会出现多位小数）。 */
+function AcceptanceDistanceRow({
+  lang,
+  check,
+}: {
+  lang: Lang;
+  check: AcceptanceDistanceData;
+}) {
+  if (check.kind === "exact") {
+    const distance =
+      check.meters < 1000
+        ? t(
+            lang,
+            "requester.jobDetail.acceptance.checkDistance.exact.meters",
+          ).split("{m}").join(String(check.meters))
+        : t(lang, "requester.jobDetail.acceptance.checkDistance.exact.km")
+            .split("{km}")
+            .join((check.meters / 1000).toFixed(1));
+    return (
+      <p className="text-sm text-muted-foreground">
+        {distance}
+        {check.mismatch && (
+          <span className="ml-2 rounded-control bg-warning-soft px-2 py-0.5 text-xs font-medium text-warning">
+            {t(lang, "requester.jobDetail.acceptance.checkDistance.mismatch")}
+          </span>
+        )}
+      </p>
+    );
+  }
+  if (check.kind === "estimate") {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {t(lang, "requester.jobDetail.acceptance.checkDistance.estimate")
+          .split("{km}")
+          .join(String(check.km))}
+      </p>
+    );
+  }
+  return null;
+}
+
 export default function RequesterJobDetailPage() {
   const {
     lang,
@@ -2128,6 +2234,12 @@ export default function RequesterJobDetailPage() {
                       />
                     ))}
                   </div>
+                  {/* 定位核对行（#1901）：没有定位时照片水印已显示
+                      「未提供定位」，这一行自己不渲染。 */}
+                  <AcceptanceDistanceRow
+                    lang={lang}
+                    check={acceptance.checkInDistance}
+                  />
                 </section>
               )}
               <section>
@@ -2150,6 +2262,10 @@ export default function RequesterJobDetailPage() {
                     />
                   ))}
                 </div>
+                <AcceptanceDistanceRow
+                  lang={lang}
+                  check={acceptance.evidenceDistance}
+                />
               </section>
             </div>
             <section>

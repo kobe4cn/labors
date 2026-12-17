@@ -505,6 +505,13 @@
       "when": 1797493199351,
       "tag": "0071_auto_grab_config",
       "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1797503258369,
+      "tag": "0072_auto_grab_rules",
+      "breakpoints": true
     }
   ]
 }

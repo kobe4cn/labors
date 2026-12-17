@@ -26,6 +26,7 @@ export const ZH_CN_TRANSLATED_TERMS: readonly { en: string; zhCN: string }[] = [
   { en: "Service Fee", zhCN: "平台服务费" },
   { en: "Payout", zhCN: "打款" },
   { en: "Time Window", zhCN: "时间窗口" },
+  { en: "Location Mismatch", zhCN: "定位偏离" },
 ];
 
 /** 「保留英文」栏：专有名词不译，扫描时不检查（列出来仅供查阅）。 */
