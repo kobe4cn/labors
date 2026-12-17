@@ -880,6 +880,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
             submittedAt: now,
             ...(location === undefined ? {} : { location }),
           },
+          // 重交（含 Rework）开始新一轮提交：提醒尝试次数清零（#1777），
+          // 否则带着上一轮的次数可能永远不再提醒
+          acceptanceReminderAttempts: 0,
         },
         preconditionOf(current.status, current),
       );
