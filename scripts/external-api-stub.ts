@@ -7,7 +7,8 @@
 // 默认对任何请求回 503（上游不可用）：适配器按 ADR 0011 的失败处理退回
 // 「不可用」，e2e 的业务结果和凭据没配时一样。需要成功响应的用例
 // （#1158 的补全候选）用 route(pathname, handler) 另注册；Stripe 退款
-// 接口用 routeStripeRefunds(stub)（#1573）。
+// 接口用 routeStripeRefunds(stub)（#1573）；AddressFinder 的地址详情
+// 用 routeAddressFinderMetadata（scripts/address-finder-stub.ts，#1832）。
 //
 // 记录（跨进程经控制路由读，见 startExternalApiStub）：每条上游请求的
 // 方法、pathname 和原始请求体。仍然不记查询串和请求头——查询串里有

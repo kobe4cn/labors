@@ -300,6 +300,110 @@ describe("createAddressFinderLookup · details", () => {
   });
 });
 
+// #1832：metadata 的坐标解析成 AddressDetails.coordinates。上游文档
+// （addressfinder.nz/docs/address_metadata_api）定义 x = 经度、y = 纬度，
+// WGS84，字段类型 String。坐标是隐私数据：坏输入时不带 coordinates、
+// 地址照常返回——补全是增强，不能因坐标退化（ADR 0011）。
+describe("createAddressFinderLookup · details 的坐标（#1832）", () => {
+  const ADDRESS_FIELDS = {
+    a: "1 Bayswater Lane, Bayswater, Auckland 0620",
+    suburb: "Bayswater",
+    city: "Auckland",
+    postcode: "0620",
+  };
+  const ADDRESS_ONLY = {
+    street: "1 Bayswater Lane",
+    suburb: "Bayswater",
+    city: "Auckland",
+    postcode: "0620",
+  };
+
+  it("x / y 是数字字符串：解析成 { lat: y, lng: x }（上游文档的类型是 String）", async () => {
+    const fetchMock = vi.fn(async () =>
+      metadataResponse({ ...ADDRESS_FIELDS, x: "174.76", y: "-36.85" }),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(lookup.details("pxid-1")).resolves.toEqual({
+      ok: true,
+      address: { ...ADDRESS_ONLY, coordinates: { lat: -36.85, lng: 174.76 } },
+    });
+  });
+
+  it("x / y 是数字：同样解析", async () => {
+    const fetchMock = vi.fn(async () =>
+      metadataResponse({ ...ADDRESS_FIELDS, x: 174.76, y: -36.85 }),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(lookup.details("pxid-1")).resolves.toEqual({
+      ok: true,
+      address: { ...ADDRESS_ONLY, coordinates: { lat: -36.85, lng: 174.76 } },
+    });
+  });
+
+  it("Chatham Islands（经度 -176.55，跨过反子午线的西半球段）：解析成负经度", async () => {
+    const fetchMock = vi.fn(async () =>
+      metadataResponse({ ...ADDRESS_FIELDS, x: "-176.55", y: "-43.95" }),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(lookup.details("pxid-1")).resolves.toEqual({
+      ok: true,
+      address: { ...ADDRESS_ONLY, coordinates: { lat: -43.95, lng: -176.55 } },
+    });
+  });
+
+  it.each([
+    ["纬度下界 -53", "174.76", "-53"],
+    ["纬度上界 -29", "174.76", "-29"],
+    ["经度下界 165", "165", "-36.85"],
+    ["经度上界 180", "180", "-36.85"],
+    ["Chatham 经度 -180", "-180", "-36.85"],
+    ["Chatham 经度 -175", "-175", "-36.85"],
+  ])("范围边界值放行（端点含在范围内）：%s", async (_label, x, y) => {
+    const fetchMock = vi.fn(async () =>
+      metadataResponse({ ...ADDRESS_FIELDS, x, y }),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(lookup.details("pxid-1")).resolves.toEqual({
+      ok: true,
+      address: {
+        ...ADDRESS_ONLY,
+        coordinates: { lat: Number(y), lng: Number(x) },
+      },
+    });
+  });
+
+  it.each([
+    ["缺 x", { y: "-36.85" }],
+    ["缺 y", { x: "174.76" }],
+    ["x 是空串", { x: "", y: "-36.85" }],
+    ["x 不是数字字符串", { x: "east", y: "-36.85" }],
+    ["x 是 NaN", { x: Number.NaN, y: "-36.85" }],
+    ["x 是 Infinity", { x: Number.POSITIVE_INFINITY, y: "-36.85" }],
+    ["x 超出经度范围（180 以东）", { x: "184.76", y: "-36.85" }],
+    ["x 落在两段经度范围的空隙", { x: "-100", y: "-36.85" }],
+    ["y 不是数字字符串", { x: "174.76", y: "north" }],
+    ["y 是 NaN", { x: "174.76", y: Number.NaN }],
+    ["y 是 Infinity", { x: "174.76", y: Number.NEGATIVE_INFINITY }],
+    ["y 超出纬度范围（南边）", { x: "174.76", y: "-60" }],
+    ["y 超出纬度范围（北半球）", { x: "174.76", y: "36.85" }],
+    ["x / y 交换（交换后两个都出范围）", { x: "-36.85", y: "174.76" }],
+  ])("坏输入（%s）：不带 coordinates，地址照常 { ok: true }", async (_label, fields) => {
+    const fetchMock = vi.fn(async () =>
+      metadataResponse({ ...ADDRESS_FIELDS, ...fields }),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(lookup.details("pxid-1")).resolves.toEqual({
+      ok: true,
+      address: ADDRESS_ONLY,
+    });
+  });
+});
+
 describe("createAddressFinderLookup · 凭据不泄露", () => {
   it("Key / Secret 不出现在实例的 inspect / JSON 里（断言 diff、日志打印对象时不泄露）", async () => {
     const { inspect } = await import("node:util");
@@ -348,6 +452,15 @@ describe("createAddressFinderLookup · 查询编码与日志（#938 验收补测
       const query = "1 Bayswater Lane private-address-marker";
       const responses: Array<() => Promise<Response>> = [
         async () => completionsResponse({ a: "1 Bayswater Lane", pxid: "p" }),
+        async () =>
+          metadataResponse({
+            a: "1 Bayswater Lane, Bayswater, Auckland 0620",
+            suburb: "Bayswater",
+            city: "Auckland",
+            postcode: "0620",
+            x: "174.76",
+            y: "-36.85",
+          }),
         async () => new Response("upstream echo", { status: 500 }),
         async () => new Response("not json", { status: 200 }),
         async () => {

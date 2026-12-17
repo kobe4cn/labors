@@ -13,12 +13,18 @@ export interface AddressSuggestion {
  * 地址详情：街道部分 + suburb / city / postcode。这里是上游原样的
  * 名字，还没映射到 LINZ 规范名（映射用 app/core/nz-suburbs.ts 的
  * resolveSuburb，#829）。
+ *
+ * coordinates（可选，#1832）：地址的经纬度 { lat, lng }，WGS84。隐私
+ * 数据（PROJECT.md 红线）：不进日志、不下发浏览器（ADR 0017，resolve
+ * 路由逐字段拼响应，不展开 address）。上游给不出可解析、落在 NZ 范围
+ * 的坐标时缺省，地址本身照常返回（ADR 0011：补全是增强）。
  */
 export interface AddressDetails {
   street: string;
   suburb: string;
   city: string;
   postcode: string;
+  coordinates?: { lat: number; lng: number };
 }
 
 /** 地址补全外部接口。约定：实现不抛错，失败一律返回 { ok: false }。 */
