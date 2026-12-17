@@ -13970,7 +13970,7 @@ test.describe.serial("主链路", () => {
     // 同一 Claim 第二次发起被拒，不落库。
     await expect(
       raiseE2eWarrantyDisputeWithPhoto("requester-1", claim.id, "Again"),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ name: "WarrantyDisputeAlreadyExistsError" });
     const count = (
       await pool.query<{ n: number }>(
         `select count(*)::int as n from warranty_disputes where claim_id = $1`,
