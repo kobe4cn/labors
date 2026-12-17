@@ -50,6 +50,19 @@ export default {
   "worker.autoGrab.save": "Save",
   "worker.autoGrab.saving": "Saving…",
   "worker.autoGrab.saved": "Auto-Grab Rule saved.",
+  // 启停开关与资格（#1908）
+  "worker.autoGrab.section.enable": "Enable",
+  "worker.autoGrab.enabled": "Enable Auto-Grab Rule",
+  "worker.autoGrab.ineligible.newcomer":
+    "Newcomers cannot enable Auto-Grab yet: complete Jobs to reach a higher tier first.",
+  "worker.autoGrab.ineligible.reliabilityLow":
+    "Your Reliability is below the platform threshold, so Auto-Grab cannot be enabled yet.",
+  // 「已暂停」：规则启用但资格不足，实时算出、不存字段（#1113 decided）。
+  "worker.autoGrab.paused.title": "Paused",
+  "worker.autoGrab.paused.newcomer":
+    "Your rule is enabled but paused: your tier is Newcomer. It takes effect again automatically once you reach a higher tier.",
+  "worker.autoGrab.paused.reliabilityLow":
+    "Your rule is enabled but paused: your Reliability is {score}, below the threshold of {min}. It takes effect again automatically once your Reliability recovers.",
   // 逐项错误文案（错误码见 app/worker/auto-grab-rule-form.ts）
   "worker.autoGrab.error.invalid": "Enter a valid value.",
   "worker.autoGrab.error.aboveCap":
@@ -62,4 +75,6 @@ export default {
     "The end time must be later than the start time.",
   "worker.autoGrab.error.negative": "The minimum price cannot be negative.",
   "worker.autoGrab.error.outOfRange": "This value is outside the allowed range.",
+  "worker.autoGrab.error.notEligible":
+    "Auto-Grab cannot be enabled while you are not eligible.",
 };
