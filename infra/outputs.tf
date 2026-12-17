@@ -111,3 +111,10 @@ output "alerts_topic_arn" {
   description = "运维告警 SNS 主题 ARN：到 SNS 控制台核对 alert_email 的订阅状态（要点确认邮件）用。"
   value       = aws_sns_topic.alerts.arn
 }
+
+# ── 4b：部署（GitHub OIDC，#1751）───────────────────────────────────
+
+output "deploy_role_arn" {
+  description = "GitHub Actions 部署角色 ARN：部署工作流 assume 它推镜像、注册任务定义、跑一次性迁移、更新两个服务，不用长期 AWS key。"
+  value       = aws_iam_role.deploy.arn
+}

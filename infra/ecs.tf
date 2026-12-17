@@ -192,8 +192,11 @@ resource "aws_ecs_service" "web" {
     rollback = true
   }
 
+  # 镜像由部署工作流注册新任务定义版本并更新服务（#1751），terraform 只管
+  # 首次创建：忽略 task_definition 漂移，部署后的下一次 apply 不会把服务
+  # 改回旧镜像。desired_count 同理归伸缩目标管。
   lifecycle {
-    ignore_changes = [desired_count]
+    ignore_changes = [desired_count, task_definition]
   }
 
   depends_on = [aws_lb_listener.https]
@@ -219,6 +222,13 @@ resource "aws_ecs_service" "scheduler" {
   deployment_circuit_breaker {
     enable   = true
     rollback = true
+  }
+
+  # 镜像由部署工作流注册新任务定义版本并更新服务（#1751），terraform 只管
+  # 首次创建：忽略 task_definition 漂移，部署后的下一次 apply 不会把服务
+  # 改回旧镜像。
+  lifecycle {
+    ignore_changes = [task_definition]
   }
 }
 

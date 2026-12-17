@@ -254,3 +254,26 @@ variable "alb_5xx_ratio_threshold" {
     error_message = "要是一个比例（大于 0 且小于 1，占位写 0.05）。"
   }
 }
+
+# ── 4b：GitHub OIDC 部署角色（#1751）─────────────────────────────────
+
+# 部署角色只信任这个仓库的工作流（信任条件的 sub 精确匹配 repo:…）。
+# 没有默认值：仓库归属是部署环境的一部分，由人传入；infra/ 不写真实
+# 仓库名（约定测试扫描），占位见 terraform.tfvars.example。
+variable "github_repository" {
+  description = "GitHub 仓库（owner/repo）：部署角色只信任它跑在 github_environment 里的工作流。"
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", var.github_repository))
+    error_message = "要是 owner/repo 形式（占位写 example-org/example-repo）。"
+  }
+}
+
+# 信任条件的 sub 按 environment 精确匹配：别的 environment（比如 staging）
+# 的工作流拿的是不同的 sub，assume 不了部署角色。
+variable "github_environment" {
+  description = "部署工作流所在 GitHub environment 的名字（sub 精确匹配它）。"
+  type        = string
+  default     = "production"
+}
