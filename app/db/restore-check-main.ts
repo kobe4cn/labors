@@ -8,6 +8,7 @@
 // 连接串与原主机名；连不上库、查询出错时 pg 的错误 message 可能带
 // 主机名与连接参数，也一律只打固定文案——排查照 docs/runbook.md
 //「恢复后核对清单」与后续子票补进的 runbook 用法一节。
+import { parsePositiveInteger } from "./cli-args";
 import type {
   RestoreCheckOptions,
   RestoreCheckPool,
@@ -49,21 +50,8 @@ interface RestoreCheckArgs {
 const HOSTNAME_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
 
-/**
- * 正整数（maxSeq 要和 bigint 的 seq 比较，限 18 位内避免超出 bigint）。
- * 解析成 JS number 后还要求是安全整数：超过 2^53 的值会静默丢精度，
- * 按错的 seq 统计比报错更危险。
- */
-const POSITIVE_INTEGER_PATTERN = /^[1-9][0-9]{0,17}$/;
-
 function isValidHost(value: string): boolean {
   return value.length <= 253 && HOSTNAME_PATTERN.test(value);
-}
-
-function parsePositiveInteger(value: string): number | undefined {
-  if (!POSITIVE_INTEGER_PATTERN.test(value)) return undefined;
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 /**

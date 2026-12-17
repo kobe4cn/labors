@@ -9,6 +9,7 @@
 // message 可能带主机名与连接参数，也一律只打固定文案。参数校验全部
 // 在建池之前：坏参数不读环境变量、不建池、不留任何副作用。
 import { isPlausibleId } from "../core/ids";
+import { parsePositiveInteger } from "./cli-args";
 import type {
   BackfillResult,
   RefundBackfillInput,
@@ -66,18 +67,6 @@ const ISO_TIME_PATTERN =
 /** 该年该月的天数（month 1–12）。 */
 function daysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
-}
-
-/**
- * 正整数（amount 是分，要和 bigint 的金额比较，限 18 位内避免超出
- * bigint；解析成 JS number 后还要求是安全整数，超过 2^53 会丢精度）。
- */
-const POSITIVE_INTEGER_PATTERN = /^[1-9][0-9]{0,17}$/;
-
-function parsePositiveInteger(value: string): number | undefined {
-  if (!POSITIVE_INTEGER_PATTERN.test(value)) return undefined;
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 /**
