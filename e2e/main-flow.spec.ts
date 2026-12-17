@@ -10585,6 +10585,60 @@ test.describe.serial("主链路", () => {
     const line = table.locator("tbody tr");
     await expect(line).toHaveCount(1);
     await expect(line.getByRole("cell").nth(7)).toHaveText("Pending transfer");
+
+    // #1607（验收标准 1）：1280px 下登记列竖排后九列表格放得进卡片——
+    // 表格容器不横滚，两个登记按钮完整落在视口里、右边界不出表格容器
+    // （#1441 验收时截断发生在卡片右边界和视口两处）。用完恢复原视口，
+    // 免得影响后面的用例（写法同 #813 / #814 用例）。
+    const overflowOf = (locator: Locator) =>
+      locator.evaluate((el) => el.scrollWidth - el.clientWidth);
+    const tableWrap = page.locator(
+      "div.overflow-auto.rounded-control.border.border-border",
+    );
+    const transferredButton = page.getByRole("button", {
+      name: "Transferred",
+      exact: true,
+    });
+    const failedButton = page.getByRole("button", {
+      name: "Transfer failed",
+      exact: true,
+    });
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    try {
+      await expect.poll(() => overflowOf(tableWrap)).toBeLessThanOrEqual(0);
+      // 竖排后行变高，两个按钮一上一下，各自先滚进视口再断言，视口下缘
+      // 不参与截断；卡片右边界若还在截按钮，滚完竖向位置也过不了 ratio 1。
+      await transferredButton.scrollIntoViewIfNeeded();
+      await expect(transferredButton).toBeInViewport({ ratio: 1 });
+      await failedButton.scrollIntoViewIfNeeded();
+      await expect(failedButton).toBeInViewport({ ratio: 1 });
+      const wrapBox = await tableWrap.boundingBox();
+      const transferredBox = await transferredButton.boundingBox();
+      const failedBox = await failedButton.boundingBox();
+      expect(wrapBox).not.toBeNull();
+      expect(transferredBox).not.toBeNull();
+      expect(failedBox).not.toBeNull();
+      for (const buttonBox of [transferredBox!, failedBox!]) {
+        expect(buttonBox.x + buttonBox.width).toBeLessThanOrEqual(
+          wrapBox!.x + wrapBox!.width,
+        );
+      }
+
+      // #1607（验收标准 2）：1024px（Operator 最小宽度）下整页不出横向
+      // 滚动条，九列表格在 DataTable 容器内自己横滚。
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await expect
+        .poll(() => overflowOf(page.locator("main")))
+        .toBeLessThanOrEqual(0);
+      const rootWrap = page.locator("body > div.flex.min-h-0");
+      await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
+      await expect.poll(() => overflowOf(tableWrap)).toBeGreaterThan(0);
+    } finally {
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
     const transferForm = line.locator("form").filter({
       has: page.getByRole("button", { name: "Transferred", exact: true }),
     });
@@ -10653,6 +10707,9 @@ test.describe.serial("主链路", () => {
       /\d{4}/,
       "TX123",
     ]);
+    // #1607（验收标准 1）：已登记行（操作人、登记时间、流水号，允许折行）
+    // 也不把表格撑出容器——1280 下容器不横滚（原视口即 1280 宽）。
+    await expect.poll(() => overflowOf(tableWrap)).toBeLessThanOrEqual(0);
     await expect(line.locator("form")).toHaveCount(0);
     expect(await lineOf(payoutLineId)).toMatchObject({ status: "paid" });
     expect(await resultsOn(payoutLineId)).toMatchObject([
@@ -10723,6 +10780,26 @@ test.describe.serial("主链路", () => {
     await expect(failedRow.getByRole("cell").nth(7)).toHaveText(
       "Pending transfer",
     );
+
+    // #1607（验收标准 1）：zh-CN 在登记前重复 1280 的布局断言——待转账
+    // 行的「已转账」「转账失败」两个按钮完整可见，表格容器不横滚（原视口
+    // 即 1280 宽）；看完切回 en，用英文 label 登记后不把语言漏给后面的用例。
+    await switchLang(page, "zh-CN", failedBatchPath);
+    const zhTransferredButton = page.getByRole("button", {
+      name: "已转账",
+      exact: true,
+    });
+    const zhFailedButton = page.getByRole("button", {
+      name: "转账失败",
+      exact: true,
+    });
+    await expect.poll(() => overflowOf(tableWrap)).toBeLessThanOrEqual(0);
+    await zhTransferredButton.scrollIntoViewIfNeeded();
+    await expect(zhTransferredButton).toBeInViewport({ ratio: 1 });
+    await zhFailedButton.scrollIntoViewIfNeeded();
+    await expect(zhFailedButton).toBeInViewport({ ratio: 1 });
+    await switchLang(page, "en", failedBatchPath);
+
     await failedRow.getByLabel("Failure reason").fill("Account closed");
     const failedPost = recordPost(failedBatchPath);
     await failedRow
@@ -10767,6 +10844,9 @@ test.describe.serial("主链路", () => {
       /\d{4}/,
       "Account closed",
     ]);
+    // #1607（验收标准 1）：zh-CN 的已登记行（折行的失败原因）同样不把
+    // 表格撑出容器。
+    await expect.poll(() => overflowOf(tableWrap)).toBeLessThanOrEqual(0);
     await switchLang(page, "en", failedBatchPath);
     await expect(failedRow.getByRole("cell").nth(7)).toHaveText("Failed");
 
