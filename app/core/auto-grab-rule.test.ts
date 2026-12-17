@@ -493,6 +493,44 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     expect(autoNotifier.items).toEqual([]);
   });
 
+  it("被 Requester Block 的 Worker 不分配（规则再符合也不行）；没被 Block 的候选成交", async () => {
+    const { clock, repo, marketplace, autoNotifier } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    // 被 Block 的是 senior、另一位是 skilled：不排除 Block 时 senior 按
+    // Tier 排在前面、必然成交，用例才能锁住 Block 排除。
+    const blocked = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, blocked.id, requester.id, 50, 5);
+    await repo.saveAutoGrabRule(ruleFor(blocked.id));
+    const other = await workerWithProfile(repo, "+64210000003");
+    await giveCompletedJobs(repo, other.id, requester.id, 10, 4);
+    await repo.saveAutoGrabRule(ruleFor(other.id));
+    await repo.setRequesterMark(requester.id, blocked.id, "block");
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    const assignments = await assignmentsFor(repo, job.id);
+    expect(assignments.map((a) => a.workerId)).toEqual([other.id]);
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([other.id]);
+  });
+
+  it("被 Requester Block 的唯一候选不分配，也不发 autoGrabbed", async () => {
+    const { clock, repo, marketplace, autoNotifier } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const blocked = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, blocked.id, requester.id, 10, 5);
+    await repo.saveAutoGrabRule(ruleFor(blocked.id));
+    await repo.setRequesterMark(requester.id, blocked.id, "block");
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(await assignmentsFor(repo, job.id)).toEqual([]);
+    expect(autoNotifier.items).toEqual([]);
+  });
+
   it("候选按顺序依次尝试：Favorite 优先成交；Favorite 被拒（时间窗重叠）换下一位", async () => {
     const { clock, repo, marketplace, autoNotifier } = await setup();
     const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
