@@ -142,6 +142,15 @@ export const jobs = pgTable("jobs", {
   dropoffCity: text("dropoff_city"),
   dropoffPostcode: text("dropoff_postcode"),
   pickupReference: text("pickup_reference"),
+  /**
+   * 取货/送达地址的门牌级坐标（#1830，ADR 0017）：全部可空——手改 /
+   * 手输地址、回查失败和旧 Job 都是 NULL。隐私数据（与地址同级按受限
+   * 处理，见 app/core/job-view.ts），不进日志和错误信息。
+   */
+  addressLat: doublePrecision("address_lat"),
+  addressLng: doublePrecision("address_lng"),
+  dropoffLat: doublePrecision("dropoff_lat"),
+  dropoffLng: doublePrecision("dropoff_lng"),
   /** 货物大致尺寸（自由文本）与重量（整数 kg，#473）：对所有人公开。 */
   cargoSize: text("cargo_size"),
   cargoWeightKg: integer("cargo_weight_kg"),

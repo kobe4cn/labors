@@ -60,6 +60,18 @@ export interface Job {
   dropoffCity?: string;
   dropoffPostcode?: string;
   /**
+   * 取货/送达地址的门牌级坐标（#1830，ADR 0017）：可空，请求方选中
+   * AddressFinder 建议并回查成功才有（手改 / 手输 / 回查失败都没有，
+   * 只由服务端按地址 id 回查填入，不接受浏览器提交；本票只管存取，
+   * 写入由回查子票接上）。扁平字段，copyJob 靠展开就能复制。隐私
+   * 数据（ADR 0017）：不进日志和错误信息，按查看者裁剪见
+   * app/core/job-view.ts。
+   */
+  addressLat?: number;
+  addressLng?: number;
+  dropoffLat?: number;
+  dropoffLng?: number;
+  /**
    * Pickup Reference（提货单号，#473，#12 的决定 4）：送货类 Job 在
    * 取货点出示的参考号。隐私数据：Grab 前对 Worker 不下发，不进日志。
    */
