@@ -2,7 +2,7 @@
 // 不用 on_behalf_of，也不用 transfer_data；#515 收款三方法；#1122 加
 // Organization 绑定付款方式的 SetupIntent 操作与离线扣款结果；#1317 加
 // Customer 幂等键与 SetupIntent 不存在的错误分类；#1474 退款的 metadata
-// 带账本分录 id）。
+// 带账本分录 id；#1922 幂等冲突归到端口的 GatewayIdempotencyConflictError）。
 // #1010 起由 app/core/marketplace.server.ts 接线；#1452 起 dev 和生产都用
 // 本适配器（只有 Vitest 经 PAYMENT_GATEWAY=fake 用 Fake）。#1451 起接线处
 // 把可选的 STRIPE_API_BASE 经 parseApiBaseUrl 校验后作为 apiBase 传入：
@@ -19,6 +19,7 @@ import Stripe from "stripe";
 
 import { isPlausibleId } from "../core/ids";
 import {
+  GatewayIdempotencyConflictError,
   RefundAlreadyCompletedError,
   SetupIntentNotFoundError,
 } from "../core/ports";
@@ -229,6 +230,21 @@ export interface StripeGatewayOptions {
 }
 
 /**
+ * 网关是否明确回答「幂等键冲突」（#1366 / #1922）。stripe-node 23.3.0 的
+ * generateV1Error 只在 400 / 404 且 type 为 idempotency_error 时生成
+ * StripeIdempotencyError；同键请求还在处理中的 409 会落到 StripeAPIError
+ * （SDK 可能先对 409 自动重试，仍冲突才抛）。两种都带 rawType
+ * "idempotency_error"，所以按 rawType 判断，不按子类、也不按 error.name
+ * （真实 SDK 下是 "Error"）。
+ */
+function isIdempotencyConflict(error: unknown): boolean {
+  return (
+    error instanceof Stripe.errors.StripeError &&
+    error.rawType === "idempotency_error"
+  );
+}
+
+/**
  * 用给定的 Stripe 密钥建 PaymentGateway。密钥由调用方传入（接线票从
  * 环境读）；这里不读 process.env，也不在模块顶层做任何事。
  */
@@ -378,31 +394,54 @@ export function createStripeGateway(
     async createCustomer(input: {
       organizationId: string;
     }): Promise<{ customerId: string }> {
-      const customer = await stripe.customers.create(
-        {
-          metadata: { organizationId: input.organizationId },
-        },
-        {
-          // 幂等键按 Organization 固定（#1317）：两个管理员同时发起绑定，
-          // 两边都还没看到 Customer，带同一个键的第二个请求拿到的是同一
-          // 个 Customer，不再各建一个、留一个空的。Stripe 的幂等键只缓存
-          // 24 小时，长期去重仍由调用方查库负责。
-          idempotencyKey: `org-customer:${input.organizationId}`,
-        },
-      );
+      let customer: Stripe.Customer;
+      try {
+        customer = await stripe.customers.create(
+          {
+            metadata: { organizationId: input.organizationId },
+          },
+          {
+            // 幂等键按 Organization 固定（#1317）：两个管理员同时发起绑定，
+            // 两边都还没看到 Customer，带同一个键的第二个请求拿到的是同一
+            // 个 Customer，不再各建一个、留一个空的。Stripe 的幂等键只缓存
+            // 24 小时，长期去重仍由调用方查库负责。
+            idempotencyKey: `org-customer:${input.organizationId}`,
+          },
+        );
+      } catch (error) {
+        // 幂等冲突（#1366）：并发绑定下 Stripe 对后到的请求回 409（判断
+        // 见 isIdempotencyConflict）。其余错误原样抛，不然网关出故障会被
+        // 当成可重试的冲突。新错误的 message 是固定文案：Stripe 的原始
+        // 文案带 id，会跟着路由层的日志走。
+        if (isIdempotencyConflict(error)) {
+          throw new GatewayIdempotencyConflictError();
+        }
+        throw error;
+      }
       return { customerId: customer.id };
     },
 
     async createSetupIntent(customerId: string): Promise<SetupIntentInfo> {
-      const intent = await stripe.setupIntents.create({
-        customer: customerId,
-        // 绑定的目的就是取得离线扣款授权（ADR 0010）
-        usage: "off_session",
-        // 平台只绑卡与 NZ BECS Direct Debit；Stripe 里 NZ BECS 的类型
-        // 是 nz_bank_account，不是 au_becs_debit（本 SDK 的 API 版本里
-        // 限制付款方式的参数叫 allowed_payment_method_types）
-        allowed_payment_method_types: ["card", "nz_bank_account"],
-      });
+      let intent: Stripe.SetupIntent;
+      try {
+        intent = await stripe.setupIntents.create({
+          customer: customerId,
+          // 绑定的目的就是取得离线扣款授权（ADR 0010）
+          usage: "off_session",
+          // 平台只绑卡与 NZ BECS Direct Debit；Stripe 里 NZ BECS 的类型
+          // 是 nz_bank_account，不是 au_becs_debit（本 SDK 的 API 版本里
+          // 限制付款方式的参数叫 allowed_payment_method_types）
+          allowed_payment_method_types: ["card", "nz_bank_account"],
+        });
+      } catch (error) {
+        // 同 createCustomer：幂等冲突归到端口的 GatewayIdempotencyConflictError
+        // （#1366），其余错误原样抛。本调用没显式传幂等键，但 SDK 对每个
+        // POST 自动加键、重试复用同一个键，仍可能遇到 409。
+        if (isIdempotencyConflict(error)) {
+          throw new GatewayIdempotencyConflictError();
+        }
+        throw error;
+      }
       return toSetupIntentInfo(intent);
     },
 
