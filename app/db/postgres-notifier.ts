@@ -70,9 +70,15 @@ function eventFromRow(row: NotificationRow): RowParse {
     }
     case "chatMessage": {
       const assignmentId = row.params.assignmentId;
-      return typeof assignmentId === "string"
-        ? { ok: true, event: { kind: row.kind, assignmentId } }
-        : { ok: false, reason: "badParams" };
+      if (typeof assignmentId !== "string") {
+        return { ok: false, reason: "badParams" };
+      }
+      // jobId 是 #1785 起的可选字段（存量 kind）：旧行没有它，类型错也
+      // 只当没有，不当 badParams 丢掉。
+      const { jobId } = row.params;
+      return typeof jobId === "string"
+        ? { ok: true, event: { kind: row.kind, assignmentId, jobId } }
+        : { ok: true, event: { kind: row.kind, assignmentId } };
     }
     case "jobPaymentFailed": {
       const jobId = row.params.jobId;
@@ -103,6 +109,61 @@ function eventFromRow(row: NotificationRow): RowParse {
       const valid = typeof jobId === "string" && typeof orgId === "string";
       return valid
         ? { ok: true, event: { kind: row.kind, jobId, orgId } }
+        : { ok: false, reason: "badParams" };
+    }
+    // 以下六类是站内通知基建票（#1778）加的：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString / requireBoolean）对称，
+    // params 不合法按坏行跳过，不编造半截事件。
+    case "variationProposed": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "variationResponded": {
+      const { jobId, assignmentId, approved } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof approved === "boolean";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId, approved } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "disputeOpened": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "disputeResolved": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "credentialReviewed": {
+      // credentialId 决定收件人回资质页后能看到哪条的状态，缺了就没有
+      // 可信的详情；类型名、执照号、照片本来就不进事件（#27 的红线）。
+      const { credentialId, verified } = row.params;
+      const valid =
+        typeof credentialId === "string" && typeof verified === "boolean";
+      return valid
+        ? { ok: true, event: { kind: row.kind, credentialId, verified } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "assignmentAbandoned": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
         : { ok: false, reason: "badParams" };
     }
     default:

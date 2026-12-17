@@ -45,6 +45,7 @@ import { fullPageScreenshot } from "./support/screenshot";
 import {
   abandon,
   approveVariationE2e,
+  approveVariationWithInboxE2e,
   cancelE2eJob,
   changeE2eJobPrice,
   acceptAssignment,
@@ -2726,6 +2727,86 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(1);
   });
 
+  // 站内通知基建（#1778，#1534 拆 1/9；浏览器验收沉淀）：Requester 收的
+  // 四类新通知（variationProposed / disputeOpened / disputeResolved /
+  // assignmentAbandoned）显示 en 与 zh-CN 文案（插 Job 标题，取不到回落
+  // 编号），点开 302 到跳转表的地址。触发点由后续子票接，这里直插已读行
+  //（不改未读数），用例结束删掉，不影响后面步骤的通知条数。
+  test("requester-1 四类新通知：en / zh-CN 文案带标题、取不到回落编号，点开跳到对应地址（#1778）", async () => {
+    const page = requesterPage!;
+    const missingJobId = `job-missing-1778-${crypto.randomUUID()}`;
+    const rows: { kind: string; params: Record<string, string> }[] = [
+      { kind: "variationProposed", params: { jobId, assignmentId } },
+      { kind: "disputeOpened", params: { jobId, assignmentId } },
+      { kind: "disputeResolved", params: { jobId, assignmentId } },
+      { kind: "assignmentAbandoned", params: { jobId, assignmentId } },
+      {
+        kind: "assignmentAbandoned",
+        params: { jobId: missingJobId, assignmentId: "asg-missing-1778" },
+      },
+    ];
+    const ids = rows.map(() => crypto.randomUUID());
+    try {
+      for (const [i, row] of rows.entries()) {
+        await pool.query(
+          `insert into notifications (id, user_id, kind, params, created_at, read_at)
+           values ($1, 'requester-1', $2, $3::jsonb, now(), now())`,
+          [ids[i], row.kind, JSON.stringify(row.params)],
+        );
+      }
+      const cases = [
+        {
+          en: `A Variation has been proposed for job "${jobTitle}". Please review it.`,
+          zh: `工单「${jobTitle}」有一项新的 Variation，请查看。`,
+          href: `/requester/jobs/${jobId}#variation`,
+        },
+        {
+          en: `A Dispute has been opened for job "${jobTitle}"; an Operator will decide.`,
+          zh: `工单「${jobTitle}」已开 Dispute，由运营裁决。`,
+          href: `/requester/jobs/${jobId}`,
+        },
+        {
+          en: `The Dispute for job "${jobTitle}" has been resolved.`,
+          zh: `工单「${jobTitle}」的 Dispute 已裁决完毕。`,
+          href: `/requester/jobs/${jobId}`,
+        },
+        {
+          en: `The assignment for job "${jobTitle}" was abandoned and the job is open to grab again.`,
+          zh: `工人已放弃承接的工单「${jobTitle}」，工单重新开放抢单。`,
+          href: `/requester/jobs/${jobId}`,
+        },
+        {
+          en: `The assignment for job "${missingJobId}" was abandoned and the job is open to grab again.`,
+          zh: `工人已放弃承接的工单「${missingJobId}」，工单重新开放抢单。`,
+          href: `/requester/jobs/${missingJobId}`,
+        },
+      ];
+
+      await page.goto("/requester/notifications");
+      for (const c of cases) {
+        await expect(page.getByText(c.en, { exact: true })).toHaveCount(1);
+      }
+      await switchLang(page, "zh-CN", "/requester/notifications");
+      for (const c of cases) {
+        await expect(page.getByText(c.zh, { exact: true })).toHaveCount(1);
+      }
+      await switchLang(page, "en", "/requester/notifications");
+
+      // 逐条点开：action 302 到跳转表的地址（#variation 带锚点）。
+      for (const c of cases) {
+        await page.goto("/requester/notifications");
+        await page
+          .locator("main li")
+          .filter({ hasText: c.en })
+          .getByRole("button")
+          .click();
+        await expect(page).toHaveURL(c.href);
+      }
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [ids]);
+    }
+  });
+
   // #578：本单 Worker 重开自己抢到的 Job 详情，底部是去 Assignment 详情
   // 的入口，不是「已被抢走」；别的 Worker 仍是禁用的「已被抢走」（下面
   // worker-2 的用例继续验证）。
@@ -2918,7 +2999,7 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     // #1056：直插一条已读的 newJobAvailable（requester-1 那张 Job），
     // Worker 通知页因此有一条带 Job 标题的通知（现有那条 chatMessage
-    // 仍是 Assignment 编号，#1052 刻意保留）。必须已读：本用例的未读
+    // 自 #1809 起带 jobId，同样显示 Job 标题，#1785）。必须已读：本用例的未读
     // 断言（铃铛 1、[data-unread] 计数 1）都依赖未读只有 chatMessage。
     await pool.query(
       `insert into notifications (id, user_id, kind, params, created_at, read_at)
@@ -2937,8 +3018,8 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL("/worker/notifications");
 
     // #1056：newJobAvailable 那一行插 Job 标题，不出现 jobId 或 UUID
-    // 形态的回落编号。「无 UUID」只对这一行断言：chatMessage 那行仍是
-    // Assignment 编号（#1052 刻意保留）。1280 宽（默认视口）截一张。
+    // 形态的回落编号。chatMessage 那行的文案见下面 #1785 的断言。
+    // 1280 宽（默认视口）截一张。
     // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
     const newJobRow = page.locator("ul li").filter({
       hasText: `New job "${jobTitle}" is available to grab.`,
@@ -2947,6 +3028,18 @@ test.describe.serial("主链路", () => {
     const newJobRowText = (await newJobRow.textContent()) ?? "";
     expect(newJobRowText).not.toContain(jobId);
     expect(newJobRowText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+
+    // #1785（票面 Browser check）：上一用例 requester 回复产生的
+    // chatMessage 经真实 chat.ts 写入、带 jobId，通知行插 Job 标题；同一
+    // 行不出现 Assignment UUID，也不带聊天正文（#27 红线）。
+    const chatRow = page.locator("ul li").filter({
+      hasText: `New chat message on job "${jobTitle}".`,
+    });
+    await expect(chatRow).toHaveCount(1);
+    const chatRowText = (await chatRow.textContent()) ?? "";
+    expect(chatRowText).not.toContain(assignmentId);
+    expect(chatRowText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+    expect(chatRowText).not.toContain("Hi from requester");
     await page.screenshot({
       path: "test-results/worker-1056-notifications-1280.png",
     });
@@ -2981,6 +3074,12 @@ test.describe.serial("主链路", () => {
       });
       await switchLang(page, "zh-CN", "/worker/notifications");
       await expect(zhNewJobRow).toBeVisible();
+      // #1785：zh-CN 下聊天通知同样插标题，用「」括住。
+      await expect(
+        page.locator("ul li").filter({
+          hasText: `工单「${jobTitle}」有新的聊天消息。`,
+        }),
+      ).toHaveCount(1);
       await page.screenshot({
         path: "test-results/worker-1148-notifications-390-zh-CN.png",
       });
@@ -3008,6 +3107,93 @@ test.describe.serial("主链路", () => {
     const quiet = page.getByRole("link", { name: "Notifications", exact: true });
     await expect(quiet).toBeVisible();
     await expect(quiet.locator("span")).toHaveCount(0);
+  });
+
+  // 站内通知基建（#1778，#1534 拆 1/9；浏览器验收沉淀）：Worker 收的新
+  // 通知（variationResponded 批准 / 拒绝、disputeOpened / disputeResolved、
+  // credentialReviewed 通过 / 驳回）显示 en 与 zh-CN 文案，点开 302 到跳转
+  // 表的地址；上一用例留下的 newJobAvailable 点开直达 Job 详情（#1534 的
+  // 决定，作废 #539 的「先回本页」）。直插已读行，用例结束删掉。
+  test("worker-1 新通知：en / zh-CN 文案，点开跳到对应地址；newJobAvailable 直达 Job 详情（#1778）", async () => {
+    const page = workerPage!;
+    const rows: { kind: string; params: Record<string, string | boolean> }[] = [
+      { kind: "variationResponded", params: { jobId, assignmentId, approved: true } },
+      { kind: "variationResponded", params: { jobId, assignmentId, approved: false } },
+      { kind: "disputeOpened", params: { jobId, assignmentId } },
+      { kind: "disputeResolved", params: { jobId, assignmentId } },
+      { kind: "credentialReviewed", params: { credentialId: "cred-e2e-1778-a", verified: true } },
+      { kind: "credentialReviewed", params: { credentialId: "cred-e2e-1778-b", verified: false } },
+    ];
+    const ids = rows.map(() => crypto.randomUUID());
+    try {
+      for (const [i, row] of rows.entries()) {
+        await pool.query(
+          `insert into notifications (id, user_id, kind, params, created_at, read_at)
+           values ($1, 'worker-1', $2, $3::jsonb, now(), now())`,
+          [ids[i], row.kind, JSON.stringify(row.params)],
+        );
+      }
+      const assignmentPath = `/worker/assignments/${assignmentId}`;
+      const cases = [
+        {
+          en: `The Variation for job "${jobTitle}" was approved.`,
+          zh: `工单「${jobTitle}」的 Variation 已批准。`,
+          href: assignmentPath,
+        },
+        {
+          en: `The Variation for job "${jobTitle}" was rejected.`,
+          zh: `工单「${jobTitle}」的 Variation 已拒绝。`,
+          href: assignmentPath,
+        },
+        {
+          en: `A Dispute has been opened for job "${jobTitle}"; an Operator will decide.`,
+          zh: `工单「${jobTitle}」已开 Dispute，由运营裁决。`,
+          href: assignmentPath,
+        },
+        {
+          en: `The Dispute for job "${jobTitle}" has been resolved.`,
+          zh: `工单「${jobTitle}」的 Dispute 已裁决完毕。`,
+          href: assignmentPath,
+        },
+        {
+          en: "Your Credential has been verified.",
+          zh: "你的 Credential 已通过核验。",
+          href: "/worker/credentials",
+        },
+        {
+          en: "Your Credential was rejected. Please update it and submit it again.",
+          zh: "你的 Credential 已被驳回，请更新后重新提交。",
+          href: "/worker/credentials",
+        },
+        {
+          en: `New job "${jobTitle}" is available to grab.`,
+          zh: `新工单「${jobTitle}」可以抢单。`,
+          href: `/worker/jobs/${jobId}`,
+        },
+      ];
+
+      await page.goto("/worker/notifications");
+      for (const c of cases) {
+        await expect(page.getByText(c.en, { exact: true })).toHaveCount(1);
+      }
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      for (const c of cases) {
+        await expect(page.getByText(c.zh, { exact: true })).toHaveCount(1);
+      }
+      await switchLang(page, "en", "/worker/notifications");
+
+      for (const c of cases) {
+        await page.goto("/worker/notifications");
+        await page
+          .locator("ul li")
+          .filter({ hasText: c.en })
+          .getByRole("button")
+          .click();
+        await expect(page).toHaveURL(c.href);
+      }
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [ids]);
+    }
   });
 
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
@@ -4674,18 +4860,32 @@ test.describe.serial("主链路", () => {
     // 金额断言只认页面上可见的那一份。
     const shown = (amount: string) =>
       requester.getByText(amount).filter({ visible: true });
-    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    // 提出后 Requester 收到站内通知 variationProposed（#1534 拆 2/9）：
+    // 从通知页点进来，落在 Job 详情的 #variation 锚点上。
+    await requester.goto("/requester/notifications");
+    const variationNotice = requester.getByRole("button", {
+      name: 'A Variation has been proposed for job "E2E variation job". Please review it.',
+    });
+    await expect(variationNotice).toHaveCount(1);
+    await variationNotice.click();
+    await expect(requester).toHaveURL(
+      `/requester/jobs/${variationJob.id}#variation`,
+    );
     await expect(
       requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toBeVisible();
+    // #variation 锚点（#1534 拆 2/9）：待批准时恰好一个，审批按钮在锚点里
+    await expect(requester.locator("#variation")).toHaveCount(1);
+    await expect(
+      requester
+        .locator("#variation")
+        .getByRole("button", { name: "Reject" }),
     ).toBeVisible();
     await expect(shown("NZ$50.00")).toBeVisible();
     await expect(
       requester.getByText("Need to replace the tap washer."),
     ).toBeVisible();
     await expect(shown("NZ$2.50")).toBeVisible();
-    await expect(
-      requester.getByRole("button", { name: "Reject" }),
-    ).toBeVisible();
     await expect(
       requester.getByRole("button", { name: "Approve" }),
     ).toHaveCount(0);
@@ -4732,6 +4932,11 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$1.00")).toBeVisible();
     await requester.getByRole("button", { name: "Reject" }).click();
     await expect(requester.getByText("Rejected")).toBeVisible();
+    // 拒绝后锚点仍在、仍然恰好一个，「已拒绝」在锚点里（#1534 拆 2/9）
+    await expect(requester.locator("#variation")).toHaveCount(1);
+    await expect(
+      requester.locator("#variation").getByText("Rejected"),
+    ).toBeVisible();
     await expect(
       requester.getByRole("button", { name: "Reject" }),
     ).toHaveCount(0);
@@ -4771,6 +4976,12 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByRole("heading", { name: "Variation from the worker" }),
     ).toBeVisible();
+    // 已批准金额区与待批准卡片同时显示（先批准过一笔、又提一笔）：锚点
+    // 仍恰好一个、落在待批准卡片上（#1534 拆 2/9 的优先级）
+    await expect(requester.locator("#variation")).toHaveCount(1);
+    await expect(
+      requester.locator("#variation").getByRole("button", { name: "Reject" }),
+    ).toBeVisible();
     await expect(
       requester.getByText("Carry the sofa up to the third floor."),
     ).toBeVisible();
@@ -4780,6 +4991,105 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Machine translated")).toHaveCount(0);
     await requester.getByText("Original", { exact: true }).click();
     await expect(requester.getByText("需要把沙发搬上三楼。")).toBeVisible();
+  });
+
+  // Variation 批准 / 拒绝后通知 Worker，Assignment 详情显示「已批准」
+  //（#1780，票面 Browser check）：独立新工单（不动主链路）。批准要网关，
+  // UI 的「Approve」在 e2e 生产构建里不渲染，由测试进程直调真实
+  // approveVariation，但站内通知照生产组装写进同一个库
+  //（approveVariationWithInboxE2e），并断言短信出口 0 条；拒绝走
+  // Requester 页面的「Reject」按钮（服务端真实通知渠道）。接单的是本
+  // 用例现建的 Worker：这张单停在 checkedIn、带已批准的追加金额，用
+  // worker-1 / worker-2 会改掉后面收入页用例的锁定金额。
+  test("Variation 批准 / 拒绝后 Worker 收到站内通知，点开 Assignment 详情显示「已批准」（#1780）", async ({
+    browser,
+  }) => {
+    const requester = requesterPage!;
+    const notifyWorkerPhone = "+64211780001";
+    const notifyWorker = await repo.createUser({
+      phone: notifyWorkerPhone,
+      role: "worker",
+    });
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await workerContext.newPage();
+    try {
+      await login(page, notifyWorkerPhone, "/worker/jobs");
+      const jobTitle = "E2E variation notify job";
+      const notifyJob = await publishE2eJob("requester-1", jobTitle);
+      const notifyAssignment = await grabAndCheckIn(
+        notifyWorker.id,
+        notifyJob.id,
+      );
+      const assignmentPath = `/worker/assignments/${notifyAssignment.id}`;
+      await proposeVariation(notifyWorker.id, notifyAssignment.id, {
+        amount: 4000,
+        note: "Extra wall anchors needed.",
+      });
+
+      // 1. Requester 详情页先有待批准卡；批准后待批准卡消失，短信 0 条。
+      await requester.goto(`/requester/jobs/${notifyJob.id}`);
+      await expect(
+        requester.getByRole("heading", { name: "Variation from the worker" }),
+      ).toBeVisible();
+      const { smsSent } = await approveVariationWithInboxE2e(
+        "requester-1",
+        notifyAssignment.id,
+      );
+      expect(smsSent).toBe(0);
+      await requester.goto(`/requester/jobs/${notifyJob.id}`);
+      await expect(requester.getByText("Approved additional amount")).toBeVisible();
+      await expect(
+        requester.getByRole("heading", { name: "Variation from the worker" }),
+      ).toHaveCount(0);
+
+      // 2. Worker 通知页：一条带 Job 标题的「已批准」通知。
+      await page.goto("/worker/notifications");
+      const approvedItem = page.getByRole("button", {
+        name: `The Variation for job "${jobTitle}" was approved.`,
+      });
+      await expect(approvedItem).toHaveCount(1);
+
+      // 3. 点开：跳到 Assignment 详情，「已批准」卡片（h3）恰好一个、带金额。
+      await approvedItem.click();
+      await expect(page).toHaveURL(assignmentPath);
+      const approvedHeading = page.getByRole("heading", {
+        level: 3,
+        name: "Variation approved",
+      });
+      await expect(approvedHeading).toHaveCount(1);
+      await expect(approvedHeading).toBeVisible();
+      await expect(page.getByText("NZ$40.00")).toBeVisible();
+
+      // 4. 再提一条：待批准卡出现，「已批准」卡片消失（最后一条是 pending）。
+      await page.locator('input[name="variationAmount"]').fill("15");
+      await page.locator('textarea[name="variationNote"]').fill("Second extra part.");
+      await page.getByRole("button", { name: "Send for approval" }).click();
+      await expect(
+        page.getByRole("heading", { name: "Variation awaiting approval" }),
+      ).toBeVisible();
+      await expect(approvedHeading).toHaveCount(0);
+
+      // 5. Requester 在页面上拒绝：Worker 收到「已拒绝」通知，点开后
+      //    只有被拒卡片，没有「已批准」卡片。
+      await requester.goto(`/requester/jobs/${notifyJob.id}`);
+      await requester.getByRole("button", { name: "Reject" }).click();
+      await expect(requester.getByRole("button", { name: "Reject" })).toHaveCount(0);
+      await page.goto("/worker/notifications");
+      const rejectedItem = page.getByRole("button", {
+        name: `The Variation for job "${jobTitle}" was rejected.`,
+      });
+      await expect(rejectedItem).toHaveCount(1);
+      await rejectedItem.click();
+      await expect(page).toHaveURL(assignmentPath);
+      await expect(
+        page.getByRole("heading", { level: 3, name: "Variation rejected" }),
+      ).toHaveCount(1);
+      await expect(approvedHeading).toHaveCount(0);
+    } finally {
+      await workerContext.close();
+    }
   });
 
   // Variation 被拒绝 → 免责退出（#403 拆 2/2，票面 Browser check）：独立
@@ -8265,6 +8575,117 @@ test.describe.serial("主链路", () => {
     }
     await page.reload();
     await expect(page.getByText("No pending applications.")).toBeVisible();
+  });
+
+  // #1782（#1534 拆 5/9，浏览器验收沉淀）：Operator 在审核页通过 / 驳回
+  // worker-1 的 Credential 后，库里各写一条 credentialReviewed 站内通知，
+  // 只带 credentialId 与 verified；对已审核的记录再 POST（not-pending 409）
+  // 不再多写。worker-1 的通知页最上面两条是驳回、通过的文案，点开跳到
+  // /worker/credentials。夹具申请先后各造一条（先审完第一条再造第二条，
+  // 避免同一毫秒撞 id）。收尾删掉这两条申请和本用例及 #497 审核留下的
+  // credentialReviewed 通知，后面的 worker-1 用例不受影响。
+  test("Operator 通过 / 驳回 Credential 后 worker-1 收到站内通知，点开跳到 /worker/credentials（#1782）", async () => {
+    const operator = operatorPage!;
+    const worker = workerPage!;
+    const suffix = Date.now().toString(36);
+    const created: string[] = [];
+    const reviewedRows = async (credentialId: string) =>
+      (
+        await pool.query<{ user_id: string; params: Record<string, unknown> }>(
+          `select user_id, params from notifications
+           where kind = 'credentialReviewed' and params->>'credentialId' = $1`,
+          [credentialId],
+        )
+      ).rows;
+    try {
+      const approved = await submitE2eCredential(
+        "worker-1",
+        "police-vetting",
+        `E2E-PV-${suffix}`,
+      );
+      created.push(approved.id);
+      await operator.goto("/operator/credentials");
+      if (new URL(operator.url()).pathname === "/login") {
+        await login(operator, "+64210000005", "/operator/credentials");
+      }
+      await expect(
+        operator.getByRole("heading", { level: 2, name: "Police Vetting" }),
+      ).toBeVisible();
+      const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+      const nextYear =
+        m === 2 && d === 29
+          ? `${y + 1}-03-01`
+          : `${y + 1}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      await operator.getByLabel("Expiry date").fill(nextYear);
+      await operator.getByRole("button", { name: "Approve" }).click();
+      await expect(operator.getByText("No pending applications.")).toBeVisible();
+      expect(await reviewedRows(approved.id)).toEqual([
+        {
+          user_id: "worker-1",
+          params: { credentialId: approved.id, verified: true },
+        },
+      ]);
+
+      const rejected = await submitE2eCredential(
+        "worker-1",
+        "public-liability",
+        `E2E-PL-${suffix}`,
+      );
+      created.push(rejected.id);
+      await operator.reload();
+      await expect(
+        operator.getByRole("heading", { level: 2, name: "Public Liability Insurance" }),
+      ).toBeVisible();
+      await operator.getByRole("button", { name: "Reject" }).click();
+      await expect(operator.getByText("No pending applications.")).toBeVisible();
+      expect(await reviewedRows(rejected.id)).toEqual([
+        {
+          user_id: "worker-1",
+          params: { credentialId: rejected.id, verified: false },
+        },
+      ]);
+
+      // 已审核的记录再驳回一次：not-pending 409，通知不多写。
+      const status = await operator.evaluate(
+        (id) =>
+          fetch("/operator/credentials", {
+            method: "POST",
+            body: new URLSearchParams({ id, intent: "reject" }),
+          }).then((r) => r.status),
+        approved.id,
+      );
+      expect(status).toBe(409);
+      expect(await reviewedRows(approved.id)).toHaveLength(1);
+
+      // worker-1：通知页最新两条依次是驳回、通过；点开跳到 credentials 页。
+      await worker.goto("/worker/notifications");
+      if (new URL(worker.url()).pathname === "/login") {
+        await login(worker, "+64210000002", "/worker/notifications");
+      }
+      const items = worker.locator("ul li");
+      await expect(items.nth(0)).toContainText(
+        "Your Credential was rejected. Please update it and submit it again.",
+      );
+      await expect(items.nth(1)).toContainText("Your Credential has been verified.");
+      await items.nth(1).getByRole("button").click();
+      await expect(worker).toHaveURL(/\/worker\/credentials$/);
+      await expect(
+        worker.getByRole("region", { name: "Police Vetting" }).getByText("Verified"),
+      ).toBeVisible();
+      await worker.goto("/worker/notifications");
+      await worker.locator("ul li").nth(0).getByRole("button").click();
+      await expect(worker).toHaveURL(/\/worker\/credentials$/);
+      await expect(
+        worker
+          .getByRole("region", { name: "Public Liability Insurance" })
+          .getByText("Rejected"),
+      ).toBeVisible();
+    } finally {
+      await pool.query(
+        `delete from notifications where user_id = 'worker-1' and kind = 'credentialReviewed'`,
+      );
+      await pool.query(`delete from worker_credentials where id = any($1)`, [created]);
+    }
   });
 
   // #385（导航「我的」入口与顶栏标题）：/worker/jobs 顶栏标题是 Jobs、

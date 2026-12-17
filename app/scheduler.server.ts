@@ -7,11 +7,10 @@
 // import 时零副作用（不开定时器、不连库）；副作用入口在同目录的
 // scheduler-cli.ts（npm run scheduler 的构建产物），测试只 import 本模块。
 
-import type { Pool } from "pg";
+import type { QueryConfig } from "pg";
 
 import { createAdvanceScheduler } from "./advance-scheduler.server";
 import type { AdvanceScheduler } from "./advance-scheduler.server";
-import { formatErrorForLog } from "./db/db-error-log";
 import { JOB_OPENED_CHANNEL } from "./db/job-events";
 import type { PgListener } from "./db/pg-listener";
 
@@ -70,22 +69,60 @@ export function startScheduler(opts: {
 }
 
 /**
- * 启动前的连库检查（#788，#781 审查）：执行一次 SELECT 1，连不上
- * （DATABASE_URL 配错：密码错、地址连不上……）返回 false，让调度进程入口
- * 关池、以退出码 1 退出、不启动定时器——否则进程照常驻留，每轮只记一次
+ * 连库检查 SELECT 1 的查询超时（#1742）：pg 的 query_timeout 只在查询
+ * 卡住（连接被挂起的查询占用、表被锁）时兜底；加上建连的 5 秒
+ * （createServerPool 的 connectionTimeoutMillis），总预算约 7 秒，小于
+ * ECS 容器 healthCheck 的 timeout = 10（infra/ecs.tf）。
+ */
+export const SCHEDULER_DB_CHECK_TIMEOUT_MS = 2000;
+
+/**
+ * 连库检查的最小依赖（#1742）：只要求会跑一条查询。Pool 满足；真库测试
+ * 可以直接传 pg.Client，单元测试传 vi.fn() 的假池，不必绑死在 Pool 上。
+ */
+type DbCheckQueryable = {
+  query(config: QueryConfig): Promise<unknown>;
+};
+
+/**
+ * 连库检查失败日志的一行文本（#1742）：Error 取 `name: message`，非
+ * Error 值照 formatErrorForLog 的写法只报类型（整只 String() 不可控，
+ * 对象可能带自定义 toString）。与 formatErrorForLog 的差别是不带 stack：
+ * 连库失败多行堆栈会把失败原因淹没在日志里，一行才好排查和按行匹配。
+ * pg 认证失败的 message 带用户名、不带密码，连接串也不会出现在
+ * message 里；此处只输出 message，不碰 stack / 连接对象。
+ */
+function formatDbCheckError(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return `非 Error 值（${typeof error}）`;
+  }
+  return `${error.name}: ${error.message}`;
+}
+
+/**
+ * 启动前的连库检查（#788，#781 审查）：执行一次带查询超时的 SELECT 1，
+ * 连不上（DATABASE_URL 配错：密码错、地址连不上……）返回 false，让调度进程
+ * 入口关池、以退出码 1 退出、不启动定时器——否则进程照常驻留，每轮只记一次
  * 认证失败，容器不重启也不告警。成功返回 true，照常启动。
- * 日志走 formatErrorForLog：pg 认证失败的 message 带用户名、不带密码，
- * 但不直接打整个错误对象（stack / pool.options 可能藏连接串）。
+ * 失败只记一行日志（#1742，见 formatDbCheckError）：不带 stack。
  */
 export async function checkDatabase(
-  pool: Pick<Pool, "query">,
+  queryable: DbCheckQueryable,
   log: (line: string) => void = (line: string) => console.error(line),
+  timeoutMs: number = SCHEDULER_DB_CHECK_TIMEOUT_MS,
 ): Promise<boolean> {
+  // @types/pg 8.23.1 的 QueryConfig 还没声明 query_timeout（运行时支持：
+  // pg/lib/client.js 读 config.query_timeout），先声明成带超时的类型再传，
+  // 不用类型断言绕过。
+  const config: QueryConfig & { query_timeout: number } = {
+    text: "SELECT 1",
+    query_timeout: timeoutMs,
+  };
   try {
-    await pool.query("SELECT 1");
+    await queryable.query(config);
     return true;
   } catch (error) {
-    log(`[scheduler] 连库检查失败：${formatErrorForLog(error)}`);
+    log(`[scheduler] 连库检查失败：${formatDbCheckError(error)}`);
     return false;
   }
 }
@@ -181,6 +218,15 @@ export function createShutdown(opts: {
 }
 
 /**
+ * bootSchedulerWithListener 的启动结果：启动失败带退出码（CLI 设
+ * process.exitCode 后自然退出），成功带优雅退出处理器（CLI 注册到
+ * SIGTERM / SIGINT）。
+ */
+type SchedulerBootResult =
+  | { exitCode: number }
+  | { shutdown: (signal: string) => Promise<void> };
+
+/**
  * 调度进程的启动接线（#1167）：连库检查（bootScheduler）→ 按 intervalMs
  * 启动调度器（定时扫描兜底）→ LISTEN JOB_OPENED_CHANNEL，收到 NOTIFY
  * 立即 trigger 一轮推进 → 等首次 LISTEN 完成（awaitListenerReady）→
@@ -202,9 +248,7 @@ export async function bootSchedulerWithListener(deps: {
   timeoutMs?: number;
   startScheduler?: typeof startScheduler;
   log?: (line: string) => void;
-}): Promise<
-  { exitCode: number } | { shutdown: (signal: string) => Promise<void> }
-> {
+}): Promise<SchedulerBootResult> {
   const log = deps.log ?? ((line: string) => console.error(line));
   const start = deps.startScheduler ?? startScheduler;
   let scheduler: AdvanceScheduler | undefined;
@@ -247,4 +291,30 @@ export async function bootSchedulerWithListener(deps: {
     log,
   });
   return { shutdown };
+}
+
+/**
+ * 把 bootSchedulerWithListener 的启动结果接到进程上（#1742，逻辑搬自
+ * scheduler-cli.ts，抽成函数让分支有测试）：失败分支设 process.exitCode
+ * 后自然退出，不调 process.exit——避免截断在写的 stdout；成功分支把
+ * SIGTERM / SIGINT 都注册到同一个 shutdown。必须用 on 注册、靠
+ * createShutdown 的幂等标志挡第二个信号：once 会让第二个信号落回 Node
+ * 默认处理，直接杀进程（退出码 143/130）。proc 只注入用到的 process
+ * 成员，测试不用真进程。
+ */
+export function applyBootResult(
+  result: SchedulerBootResult,
+  proc: {
+    // process.exitCode 的类型带 null（置 null 表示清除退出码），最小接口
+    // 照它放宽。
+    exitCode?: number | string | null;
+    on(signal: "SIGTERM" | "SIGINT", fn: (signal: string) => unknown): unknown;
+  },
+): void {
+  if ("exitCode" in result) {
+    proc.exitCode = result.exitCode;
+    return;
+  }
+  proc.on("SIGTERM", result.shutdown);
+  proc.on("SIGINT", result.shutdown);
 }

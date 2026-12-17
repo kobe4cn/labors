@@ -54,6 +54,7 @@ import type {
   Clock,
   NewJob,
   NewPayoutBatchLine,
+  NotificationEvent,
   RatingSide,
   Repository,
   User,
@@ -118,6 +119,7 @@ import {
   encryptBankAccountNumber,
 } from "../worker/bank-account-crypto.server";
 import { reencryptBankAccounts } from "./reencrypt-bank-accounts";
+import { runRestoreCheck, withReadOnly } from "./restore-check";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
 const OTP_NOW = new Date("2026-01-05T08:00:00.000Z");
@@ -2790,9 +2792,9 @@ describePg("PostgresChatStore", () => {
       "requester-1",
       "worker-1",
     ]);
-    expect(notifier.items.map((n) => n.event)).toEqual([
-      { kind: "chatMessage", assignmentId: claimed.id },
-      { kind: "chatMessage", assignmentId: claimed.id },
+    expect(notifier.items.map((n) => n.event)).toStrictEqual([
+      { kind: "chatMessage", assignmentId: claimed.id, jobId: job.id },
+      { kind: "chatMessage", assignmentId: claimed.id, jobId: job.id },
     ]);
 
     // NUL 在 core 层挡掉，不会以 500 的形式撞上 PostgreSQL
@@ -6611,6 +6613,79 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     }
   });
 
+  it("发起插入撞上持 Assignment 锁、正推进 reassigned 的指派：排队等锁后转 WarrantyClaimAlreadyOpenError，不死锁", async () => {
+    // 确定性复现 #1685 并发用例在 CI 上偶发的死锁：屏障事务照 assignRepair
+    // 的顺序先锁 Assignment 行，等插入确实卡在锁上，再把 refused 推进
+    // reassigned 并提交。插入若不先锁 Assignment 行，就会先在 partial
+    // unique index 里占位、再卡在外键检查上，屏障的 UPDATE 反过来等它
+    // ——PG 报 deadlock detected，两边之一失败。屏障用裸 SQL 只模拟加锁
+    // 顺序与状态推进，不走 assignRepair 全流程（不写返修单）。
+    const clock = new FakeClock(CLAIM_NOW);
+    const { job, assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+
+    const barrier = await pool.connect();
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    let open = false;
+    try {
+      await barrier.query("BEGIN");
+      open = true;
+      await barrier.query(
+        "SELECT id FROM assignments WHERE id = $1 FOR UPDATE",
+        [assignment.id],
+      );
+      const barrierPid = (
+        await barrier.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      const inserted = new PostgresWarrantyClaimStore(poolB)
+        .insert({
+          assignmentId: assignment.id,
+          jobId: job.id,
+          requesterId: "r1",
+          workerId: "w1",
+          description: { text: "Leaking again", lang: "en" },
+          status: "open" as const,
+          raisedAt: CLAIM_NOW,
+        })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      await vi.waitFor(
+        async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> $1
+               AND wait_event_type = 'Lock'`,
+            [barrierPid],
+          );
+          expect(rows[0].n).toBe(1);
+        },
+        { timeout: 5_000 },
+      );
+      await barrier.query(
+        "UPDATE warranty_claims SET status = 'reassigned' WHERE id = $1",
+        [raised.id],
+      );
+      await barrier.query("COMMIT");
+      open = false;
+      expect(await inserted).toBeInstanceOf(WarrantyClaimAlreadyOpenError);
+      expect((await store.get(raised.id))?.status).toBe("reassigned");
+      expect(await store.listByAssignment(assignment.id)).toHaveLength(1);
+    } finally {
+      if (open) await barrier.query("ROLLBACK").catch(() => {});
+      barrier.release();
+      await poolB.end();
+    }
+  });
+
   it("端到端 + 并发（#331）：refused 的 Claim 两个连接同时 guarantee，恰好一个成功，账本只多两条", async () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);
@@ -7402,6 +7477,39 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // #1809：chatMessage 的 jobId 是后加的可选字段。旧行（params 没有
+  // jobId）和 jobId 不是字符串的行都还能读出，读回只有 assignmentId，
+  // 不当 badParams 丢掉；新行带 jobId 存取后保留。
+  it("chatMessage 的 jobId 可选：旧行与 jobId 非字符串的行读回只有 assignmentId，新行保留 jobId（#1809）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-cm-old', 'u1', 'chatMessage', '{"assignmentId":"a-1"}'::jsonb, now()),
+        ('n-cm-bad', 'u1', 'chatMessage', '{"assignmentId":"a-1","jobId":42}'::jsonb, now())`,
+    );
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toStrictEqual([
+      { kind: "chatMessage", assignmentId: "a-1" },
+      { kind: "chatMessage", assignmentId: "a-1" },
+    ]);
+
+    await notifier.publish("u1", {
+      kind: "chatMessage",
+      assignmentId: "a-2",
+      jobId: "job-2",
+    });
+    // 新的在前：publish 的新行带 jobId，两行旧行为不变
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toStrictEqual([
+      { kind: "chatMessage", assignmentId: "a-2", jobId: "job-2" },
+      { kind: "chatMessage", assignmentId: "a-1" },
+      { kind: "chatMessage", assignmentId: "a-1" },
+    ]);
+  });
+
   // #1449：付款需要验证的通知带 jobId（查标题）和 orgId（决定跳到哪个
   // Organization 的付款方式页），读回时两个字段都要在。
   it("paymentVerificationRequired 事件写进 PG 并按 kind 读回，findFor 也读得出（#1449，验收 1、2）", async () => {
@@ -7457,6 +7565,88 @@ describePg("PostgresNotifier（#538）", () => {
     } finally {
       error.mockRestore();
     }
+  });
+
+  // #1778 的六个新 kind：写进 PG 时 params 不合法（缺字段、类型错）的
+  // 行按坏行跳过并记 badParams 日志，不会让整页报错；与写入侧
+  // pickNotificationEvent 的校验对称。
+  it("新 kind 的坏参数（缺字段、布尔值是字符串、字段是数字）：跳过坏行并记 badParams 日志（#1778）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-vp-num', 'u1', 'variationProposed', '{"jobId":"job-1","assignmentId":42}'::jsonb, now()),
+        ('n-vr-str', 'u1', 'variationResponded', '{"jobId":"job-1","assignmentId":"a-1","approved":"true"}'::jsonb, now()),
+        ('n-do-miss', 'u1', 'disputeOpened', '{"jobId":"job-1"}'::jsonb, now()),
+        ('n-dr-null', 'u1', 'disputeResolved', '{"jobId":null,"assignmentId":"a-1"}'::jsonb, now()),
+        ('n-cr-miss', 'u1', 'credentialReviewed', '{"credentialId":"cred-1"}'::jsonb, now()),
+        ('n-cr-num', 'u1', 'credentialReviewed', '{"credentialId":42,"verified":true}'::jsonb, now()),
+        ('n-ab-num', 'u1', 'assignmentAbandoned', '{"jobId":"job-1","assignmentId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
+      // 日志只有行 id 和原因类别，不含 params 内容。各行同一 now() 插入，
+      // 读回顺序不定，排序后比对。
+      expect(error).toHaveBeenCalledTimes(7);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-vp-num: badParams",
+          "notification row n-vr-str: badParams",
+          "notification row n-do-miss: badParams",
+          "notification row n-dr-null: badParams",
+          "notification row n-cr-miss: badParams",
+          "notification row n-cr-num: badParams",
+          "notification row n-ab-num: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    const events: NotificationEvent[] = [
+      { kind: "variationProposed", jobId: "job-1", assignmentId: "a-1" },
+      {
+        kind: "variationResponded",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        approved: true,
+      },
+      { kind: "disputeOpened", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
+      { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
+    ];
+    for (const event of events) {
+      await notifier.publish("u1", event);
+    }
+
+    const written = (await notifier.listFor("u1", { limit: 50 })).map(
+      (n) => n.event,
+    );
+    expect(written).toEqual([
+      { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
+      { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "disputeOpened", jobId: "job-1", assignmentId: "a-1" },
+      {
+        kind: "variationResponded",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        approved: true,
+      },
+      { kind: "variationProposed", jobId: "job-1", assignmentId: "a-1" },
+    ]);
+
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
   });
 
   it("库里有认不出的 kind：跳过坏行并记一条日志，其余行照常返回（#653）", async () => {
@@ -8532,6 +8722,32 @@ describePg("checkDatabase 启动连库检查（#788，PG 专属）", () => {
       }
     } finally {
       await pool.end();
+    }
+  });
+
+  it("连上了但查询卡住：在超时内返回 false，日志一行固定文案", async () => {
+    const client = new Client({ connectionString: pgTestUrl() });
+    await client.connect();
+    // SELECT 1 不碰表，锁表卡不住它；改用同一连接上排队的慢查询占住：
+    // pg 的 Client 一条连接同时只跑一条查询，SELECT 1 在队列里等，
+    // 而 query_timeout 的定时器从 query() 调用就开始计时
+    // （pg/lib/client.js），到点以 Query read timeout 失败，不必等
+    // sleep 结束。
+    const sleep = client.query("SELECT pg_sleep(2)");
+    const log = vi.fn();
+    try {
+      const started = Date.now();
+      await expect(checkDatabase(client, log, 200)).resolves.toBe(false);
+      // 200 毫秒超时，远小于 sleep 的 2 秒：超时兜底生效的判据。
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(String(log.mock.calls[0]?.[0])).toBe(
+        "[scheduler] 连库检查失败：Error: Query read timeout",
+      );
+    } finally {
+      // sleep 还在跑：等它结束再关连接，不留慢查询拖垮同库的其他用例。
+      await sleep.catch(() => undefined);
+      await client.end();
     }
   });
 });
@@ -9968,5 +10184,275 @@ describePg("reencryptBankAccounts 的 payout_lines（密钥轮换，#1721；#176
       ).toBe(plain);
       expect(row.account_number_masked).toBe(maskNzBankAccount(plain));
     }
+  });
+});
+
+// restore-check.ts 的 PG 测试（#1803）：插一套测试数据后，命令每一节的
+// 输出与照 docs/runbook.md「恢复后核对清单」原文手写的 SQL 结果逐一
+// toEqual（两边都经 pg 驱动，类型一致）；只读事务里执行写语句被数据库
+// 拒绝（SQLSTATE 25006）。放在本文件是因为连测试库的用例只能在这里（#129）。
+describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
+  let pool: Pool;
+
+  beforeAll(() => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /**
+   * 一套有各节都有非空结果的测试数据：两个 Job 的托管与完工、两条待派发
+   * 退款（SECURED / FEE 来源各一）、有网关退款与差额记录的退款（不算待
+   * 派发）、打款与奖励分录，两张表的密文行 v2 / v3 各一条。账本行数 10，
+   * seq 由 RESTART IDENTITY 后的 bigserial 依次给出。
+   */
+  async function insertFixture(): Promise<void> {
+    await pool.query(`
+      INSERT INTO users (id, phone, role, created_at) VALUES
+        ('rc-w1', '+64210000901', 'worker', '2026-12-01T10:00:00Z'),
+        ('rc-w2', '+64210000902', 'worker', '2026-12-01T10:00:00Z'),
+        ('rc-r1', '+64210000903', 'requester', '2026-12-01T10:00:00Z'),
+        ('rc-op1', '+64210000904', 'operator', '2026-12-01T10:00:00Z');
+      INSERT INTO jobs (id, requester_id, title, description, price, status, time_window_start, time_window_end, published_at) VALUES
+        ('rc-j1', 'rc-r1', '搬桌子', '{"text":"搬桌子","lang":"zh-CN"}', 10000, 'open', '2026-12-02T09:00:00Z', '2026-12-02T12:00:00Z', '2026-12-01T10:05:00Z'),
+        ('rc-j2', 'rc-r1', '修门', '{"text":"修门","lang":"zh-CN"}', 8000, 'open', '2026-12-03T09:00:00Z', '2026-12-03T12:00:00Z', '2026-12-01T10:06:00Z');
+      INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at) VALUES
+        ('rc-a1', 'rc-j1', 'rc-w1', 'rc-r1', 'accepted', '2026-12-01T11:00:00Z');
+      INSERT INTO ledger_entries (id, at, from_account, to_account, amount, job_id, memo) VALUES
+        ('rc-e1', '2026-12-01T10:10:00Z', 'REQUESTER:rc-r1', 'SECURED:rc-j1', 11000, 'rc-j1', '托管 j1'),
+        ('rc-e2', '2026-12-01T12:00:00Z', 'SECURED:rc-j1', 'PAYABLE:rc-w1', 10000, 'rc-j1', '完工'),
+        ('rc-e3', '2026-12-01T12:00:00Z', 'SECURED:rc-j1', 'FEE', 1000, 'rc-j1', '服务费'),
+        ('rc-e4', '2026-12-02T10:10:00Z', 'REQUESTER:rc-r1', 'SECURED:rc-j2', 9300, 'rc-j2', '托管 j2'),
+        ('rc-e5', '2026-12-02T12:00:00Z', 'SECURED:rc-j2', 'REQUESTER:rc-r1', 8800, 'rc-j2', '过期退款（待派发）'),
+        ('rc-e6', '2026-12-02T12:01:00Z', 'FEE', 'REQUESTER:rc-r1', 300, 'rc-j1', '费用退款（已登记网关退款）'),
+        ('rc-e7', '2026-12-02T12:02:00Z', 'SECURED:rc-j2', 'REQUESTER:rc-r1', 500, 'rc-j2', '退款差额（已登记 shortfall）'),
+        ('rc-e8', '2026-12-03T09:00:00Z', 'PAYABLE:rc-w1', 'PAIDOUT:rc-w1', 4000, NULL, '打款'),
+        ('rc-e9', '2026-12-03T09:00:00Z', 'BONUS', 'PAYABLE:rc-w2', 200, NULL, '奖励'),
+        ('rc-e10', '2026-12-03T09:01:00Z', 'FEE', 'REQUESTER:rc-r1', 100, 'rc-j2', '费用退款（待派发）');
+      INSERT INTO gateway_refunds (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at) VALUES
+        ('rc-e6', 'rc-j1', 'pi_rc_1', 300, 're_rc_1', '2026-12-02T13:00:00Z');
+      INSERT INTO gateway_refund_shortfalls (ledger_entry_id, job_id, payment_intent_id, entry_amount, refunded_amount, shortfall, created_at) VALUES
+        ('rc-e7', 'rc-j2', 'pi_rc_2', 500, 300, 200, '2026-12-02T13:01:00Z');
+      INSERT INTO payouts (id, at, operator_id, lines) VALUES ('rc-p1', '2026-12-03T08:00:00Z', 'rc-op1', '[]');
+      INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, account_name, account_number_ciphertext, account_number_masked, payable_entry_ids) VALUES
+        ('rc-pl1', 'rc-p1', 1, 'rc-w1', 4000, 'W One', 'v2:iv:tag:ct', '…1234', '["rc-e2"]'),
+        ('rc-pl2', 'rc-p1', 2, 'rc-w2', 200, 'W Two', 'v3:iv:tag:ct', '…5678', '[]');
+      INSERT INTO payout_line_results (id, at, payout_line_id, outcome, operator_id) VALUES
+        ('rc-plr1', '2026-12-03T09:30:00Z', 'rc-pl1', 'paid', 'rc-op1');
+      INSERT INTO recovery_actions (id, at, worker_id, kind, reason, operator_id) VALUES
+        ('rc-ra1', '2026-12-03T09:40:00Z', 'rc-w2', 'collecting', '催收中', 'rc-op1');
+      INSERT INTO additional_bonuses (id, created_at, worker_id, amount, reason, operator_id) VALUES
+        ('rc-ab1', '2026-12-03T09:45:00Z', 'rc-w2', 200, '好评奖励', 'rc-op1');
+      INSERT INTO worker_bank_accounts (user_id, account_name, account_number_ciphertext, account_number_masked, updated_at) VALUES
+        ('rc-w1', 'W One', 'v2:iv:tag:ct', '…1234', '2026-12-01T10:01:00Z'),
+        ('rc-w2', 'W Two', 'v3:iv:tag:ct', '…5678', '2026-12-01T10:02:00Z');
+    `);
+  }
+
+  /** rc-e6 的 seq：--max-seq 取它，让它前面的分录（1–6 行）落入限定范围。 */
+  async function fixtureMaxSeq(): Promise<number> {
+    const { rows } = await pool.query(
+      "SELECT seq FROM ledger_entries WHERE id = 'rc-e6'",
+    );
+    // 裸 pg 查询的 bigserial 回来是字符串，这里转成数字再传给 runRestoreCheck。
+    const seq = Number(rows[0]?.seq);
+    if (!Number.isInteger(seq) || seq <= 0) {
+      throw new Error("夹具缺 rc-e6 分录");
+    }
+    return seq;
+  }
+
+  /** 照 runbook 原文手写的第 1 步：13 张表行数。 */
+  function handwrittenRowCounts(): Promise<{ rows: unknown[] }> {
+    return pool.query(
+      "SELECT 'users' AS t, count(*) AS count FROM users " +
+        "UNION ALL SELECT 'jobs', count(*) FROM jobs " +
+        "UNION ALL SELECT 'assignments', count(*) FROM assignments " +
+        "UNION ALL SELECT 'ledger_entries', count(*) FROM ledger_entries " +
+        "UNION ALL SELECT 'payouts', count(*) FROM payouts " +
+        "UNION ALL SELECT 'payout_lines', count(*) FROM payout_lines " +
+        "UNION ALL SELECT 'payout_line_results', count(*) FROM payout_line_results " +
+        "UNION ALL SELECT 'job_payments', count(*) FROM job_payments " +
+        "UNION ALL SELECT 'gateway_refunds', count(*) FROM gateway_refunds " +
+        "UNION ALL SELECT 'gateway_refund_shortfalls', count(*) FROM gateway_refund_shortfalls " +
+        "UNION ALL SELECT 'recovery_actions', count(*) FROM recovery_actions " +
+        "UNION ALL SELECT 'additional_bonuses', count(*) FROM additional_bonuses " +
+        "UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts " +
+        "ORDER BY t",
+    );
+  }
+
+  /** 照 runbook 原文手写的第 2、3 步（带 seq <= max 限定，max 为空查全量）。 */
+  async function handwrittenLedgerSections(
+    max: number | undefined,
+  ): Promise<{ prefix: unknown[]; balances: unknown[] }> {
+    const where = max === undefined ? "" : ` WHERE seq <= ${max}`;
+    const prefix = await pool.query(
+      `SELECT max(seq) AS max_seq, count(*) AS entry_count, sum(amount) AS amount_sum FROM ledger_entries${where}`,
+    );
+    const balances = await pool.query(
+      `WITH movements AS (SELECT from_account AS account, -amount AS delta FROM ledger_entries${where} UNION ALL SELECT to_account AS account, amount AS delta FROM ledger_entries${where}) SELECT account, sum(delta) AS balance FROM movements GROUP BY account ORDER BY account`,
+    );
+    return { prefix: prefix.rows, balances: balances.rows };
+  }
+
+  /** 照 runbook 原文手写的待派发退款查询。 */
+  function handwrittenPendingRefunds(): Promise<{ rows: unknown[] }> {
+    return pool.query(
+      "SELECT e.id, e.job_id, e.amount, e.at FROM ledger_entries e " +
+        "WHERE e.job_id IS NOT NULL AND e.to_account LIKE 'REQUESTER:%' " +
+        "AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE') " +
+        "AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id) " +
+        "AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id) " +
+        "ORDER BY e.seq",
+    );
+  }
+
+  /** 照 runbook「密钥轮换」第 5 步手写的旧版本行数（v3）。 */
+  function handwrittenOldVersionRows(): Promise<{ rows: unknown[] }> {
+    return pool.query(
+      "SELECT 'worker_bank_accounts' AS t, count(*) AS count FROM worker_bank_accounts " +
+        "WHERE account_number_ciphertext NOT LIKE 'v3:%' " +
+        "UNION ALL SELECT 'payout_lines', count(*) FROM payout_lines " +
+        "WHERE account_number_ciphertext IS NULL OR account_number_ciphertext NOT LIKE 'v3:%' " +
+        "ORDER BY t",
+    );
+  }
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    await insertFixture();
+  });
+
+  it("不带选项：四节，逐节等于手写 SQL 的结果", async () => {
+    const sections = await withReadOnly(pool, (client) =>
+      runRestoreCheck(client),
+    );
+
+    expect(sections.map((section) => section.title)).toEqual([
+      "行数核对",
+      "账本前缀",
+      "账户余额",
+      "待派发退款",
+    ]);
+
+    // 行数核对：13 行，测试数据涉及到的表行数非零（先验地断言几行，
+    // 防 toEqual 与同样空的手写 SQL 空过）。
+    expect(sections[0].rows).toEqual((await handwrittenRowCounts()).rows);
+    const counts = Object.fromEntries(
+      sections[0].rows.map((row) => [row.t, row.count]),
+    );
+    expect(counts).toMatchObject({
+      users: "4",
+      jobs: "2",
+      assignments: "1",
+      ledger_entries: "10",
+      payout_lines: "2",
+      gateway_refunds: "1",
+    });
+
+    // 账本前缀（全量）：10 条；合计是金额列的代数和（全是正数），
+    // 不是 0——runbook 写明「合计不是 0 是正常的，平衡看下一步」。
+    const { prefix, balances } = await handwrittenLedgerSections(undefined);
+    expect(sections[1].rows).toEqual(prefix);
+    expect(sections[1].rows[0]).toMatchObject({
+      max_seq: "10",
+      entry_count: "10",
+      amount_sum: "45200",
+    });
+
+    // 账户余额：托管、打款、费用等账户逐一与手写 SQL 一致。
+    expect(sections[2].rows).toEqual(balances);
+    const balanceOf = Object.fromEntries(
+      sections[2].rows.map((row) => [row.account, row.balance]),
+    );
+    expect(balanceOf).toMatchObject({
+      "SECURED:rc-j1": "0",
+      "PAYABLE:rc-w1": "6000",
+      "PAIDOUT:rc-w1": "4000",
+      "REQUESTER:rc-r1": "-10600",
+    });
+
+    // 待派发退款：只有没登记网关退款 / 差额的两条（rc-e5、rc-e10）。
+    expect(sections[3].rows).toEqual((await handwrittenPendingRefunds()).rows);
+    expect(sections[3].rows.map((row) => row.id)).toEqual(["rc-e5", "rc-e10"]);
+  });
+
+  it("带 --max-seq 与 --key-version：五节，账本两节按 seq 限定、旧版本按 v3 前缀", async () => {
+    const maxSeq = await fixtureMaxSeq();
+    const sections = await withReadOnly(pool, (client) =>
+      runRestoreCheck(client, { maxSeq, keyVersion: 3 }),
+    );
+
+    expect(sections.map((section) => section.title)).toEqual([
+      "行数核对",
+      "账本前缀",
+      "账户余额",
+      "待派发退款",
+      "旧版本行数",
+    ]);
+
+    // 行数与待派发退款不随 maxSeq 限定；账本两节只数到 rc-e6 的 seq。
+    expect(sections[0].rows).toEqual((await handwrittenRowCounts()).rows);
+    expect(sections[3].rows).toEqual((await handwrittenPendingRefunds()).rows);
+    const { prefix, balances } = await handwrittenLedgerSections(maxSeq);
+    expect(sections[1].rows).toEqual(prefix);
+    expect(sections[1].rows[0]).toMatchObject({ entry_count: "6" });
+    expect(sections[2].rows).toEqual(balances);
+    // 前缀里 rc-e7～rc-e10 不计入：REQUESTER 余额只剩前 6 条的进出。
+    const limitedBalanceOf = Object.fromEntries(
+      sections[2].rows.map((row) => [row.account, row.balance]),
+    );
+    expect(limitedBalanceOf).toMatchObject({ "REQUESTER:rc-r1": "-11200" });
+    expect(Object.keys(limitedBalanceOf)).not.toContain("PAIDOUT:rc-w1");
+
+    // 旧版本行数（v3）：两张表各 1 行 v2 密文；payout_lines 无 NULL 行。
+    expect(sections[4].rows).toEqual((await handwrittenOldVersionRows()).rows);
+    const oldVersions = Object.fromEntries(
+      sections[4].rows.map((row) => [row.t, row.count]),
+    );
+    expect(oldVersions).toEqual({
+      payout_lines: "1",
+      worker_bank_accounts: "1",
+    });
+  });
+
+  it("只读事务里执行 INSERT 被数据库拒绝（SQLSTATE 25006），且没有写入", async () => {
+    await expect(
+      withReadOnly(pool, async (client) => {
+        await client.query(
+          "INSERT INTO ledger_entries (id, from_account, to_account, amount, memo) VALUES ('rc-x', 'A', 'B', 1, '写')",
+        );
+      }),
+    ).rejects.toMatchObject({ code: "25006" });
+
+    const { rows } = await pool.query(
+      "SELECT count(*) AS count FROM ledger_entries",
+    );
+    expect(rows[0].count).toBe("10");
+  });
+
+  it("withReadOnly 返回 run 的结果；run 抛错时原样上抛、连接归还后池仍可用", async () => {
+    await expect(
+      withReadOnly(pool, async (client) => {
+        const { rows } = await client.query("SELECT 1 AS one");
+        return rows[0].one;
+      }),
+    ).resolves.toBe(1);
+
+    await expect(
+      withReadOnly(pool, async () => {
+        throw new Error("boom-1803");
+      }),
+    ).rejects.toThrow("boom-1803");
+
+    // run 抛错后事务已回滚、连接已归还：同一个池还能正常跑查询。
+    await expect(pool.query("SELECT 1 AS one")).resolves.toBeTruthy();
+    const { rows } = await pool.query(
+      "SELECT count(*) AS count FROM ledger_entries",
+    );
+    expect(rows[0].count).toBe("10");
   });
 });

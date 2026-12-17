@@ -100,6 +100,221 @@ export function notifierContract(
       ]);
     });
 
+    // #1778 的六个新 kind：写入侧只留该 kind 声明的字段（电话、地址、
+    // 类型名、执照号一类的多余字段不落库，#27 的红线）。
+    const strippedCases = [
+      {
+        kind: "variationProposed",
+        event: {
+          kind: "variationProposed",
+          jobId: "job-v1",
+          assignmentId: "a-v1",
+          note: "Please widen the scope",
+          phone: "0210000002",
+        },
+        expected: { kind: "variationProposed", jobId: "job-v1", assignmentId: "a-v1" },
+      },
+      {
+        kind: "variationResponded",
+        event: {
+          kind: "variationResponded",
+          jobId: "job-v2",
+          assignmentId: "a-v2",
+          approved: true,
+          reason: "Too expensive",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "variationResponded",
+          jobId: "job-v2",
+          assignmentId: "a-v2",
+          approved: true,
+        },
+      },
+      {
+        kind: "disputeOpened",
+        event: {
+          kind: "disputeOpened",
+          jobId: "job-d1",
+          assignmentId: "a-d1",
+          statement: "Worker never showed up",
+          phone: "0210000002",
+        },
+        expected: { kind: "disputeOpened", jobId: "job-d1", assignmentId: "a-d1" },
+      },
+      {
+        kind: "disputeResolved",
+        event: {
+          kind: "disputeResolved",
+          jobId: "job-d2",
+          assignmentId: "a-d2",
+          outcome: "partialRefund",
+          phone: "0210000002",
+        },
+        expected: { kind: "disputeResolved", jobId: "job-d2", assignmentId: "a-d2" },
+      },
+      {
+        kind: "credentialReviewed",
+        event: {
+          kind: "credentialReviewed",
+          credentialId: "cred-1",
+          verified: false,
+          typeName: "Site Safe Passport",
+          licenseNumber: "SS-12345",
+          photoUrl: "https://photos.example/cred-1.jpg",
+        },
+        expected: { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
+      },
+      {
+        kind: "assignmentAbandoned",
+        event: {
+          kind: "assignmentAbandoned",
+          jobId: "job-ab1",
+          assignmentId: "a-ab1",
+          reason: "Cannot make it",
+          phone: "0210000002",
+        },
+        expected: { kind: "assignmentAbandoned", jobId: "job-ab1", assignmentId: "a-ab1" },
+      },
+    ] as const;
+
+    it.each(strippedCases)(
+      "$kind 带多余字段：只留声明的字段，读回不含多余字段（#1778）",
+      async ({ event, expected }) => {
+        await notifier.publish("u1", event as NotificationEvent);
+
+        expect((await notifier.listFor("u1", { limit: 50 })).map((n) => n.event)).toEqual([
+          expected,
+        ]);
+      },
+    );
+
+    // 缺字段或字段类型错：事件被拒（publish 抛 TypeError），不落库。
+    // 写入侧校验（pickNotificationEvent 的 requireString / requireBoolean）
+    // 与 PG 读回侧的坏行处理对称（#1778）。
+    const rejectedCases = [
+      {
+        kind: "variationProposed",
+        label: "缺 jobId",
+        event: { kind: "variationProposed", assignmentId: "a-v1" },
+      },
+      {
+        kind: "variationProposed",
+        label: "assignmentId 是数字",
+        event: { kind: "variationProposed", jobId: "job-v1", assignmentId: 42 },
+      },
+      {
+        kind: "variationResponded",
+        label: "缺 approved",
+        event: { kind: "variationResponded", jobId: "job-v2", assignmentId: "a-v2" },
+      },
+      {
+        kind: "variationResponded",
+        label: "approved 是字符串",
+        event: {
+          kind: "variationResponded",
+          jobId: "job-v2",
+          assignmentId: "a-v2",
+          approved: "true",
+        },
+      },
+      {
+        kind: "disputeOpened",
+        label: "缺 assignmentId",
+        event: { kind: "disputeOpened", jobId: "job-d1" },
+      },
+      {
+        kind: "disputeOpened",
+        label: "jobId 是数字",
+        event: { kind: "disputeOpened", jobId: 42, assignmentId: "a-d1" },
+      },
+      {
+        kind: "disputeResolved",
+        label: "缺 jobId",
+        event: { kind: "disputeResolved", assignmentId: "a-d2" },
+      },
+      {
+        kind: "disputeResolved",
+        label: "assignmentId 是 null",
+        event: { kind: "disputeResolved", jobId: "job-d2", assignmentId: null },
+      },
+      {
+        kind: "credentialReviewed",
+        label: "缺 credentialId",
+        event: { kind: "credentialReviewed", verified: true },
+      },
+      {
+        kind: "credentialReviewed",
+        label: "verified 是字符串",
+        event: { kind: "credentialReviewed", credentialId: "cred-1", verified: "yes" },
+      },
+      {
+        kind: "assignmentAbandoned",
+        label: "缺 assignmentId",
+        event: { kind: "assignmentAbandoned", jobId: "job-ab1" },
+      },
+      {
+        kind: "assignmentAbandoned",
+        label: "assignmentId 是数字",
+        event: { kind: "assignmentAbandoned", jobId: "job-ab1", assignmentId: 42 },
+      },
+    ] as const;
+
+    it.each(rejectedCases)(
+      "$kind $label：publish 抛 TypeError，事件被拒、不落库（#1778）",
+      async ({ event }) => {
+        await expect(notifier.publish("u1", event as NotificationEvent)).rejects.toBeInstanceOf(
+          TypeError,
+        );
+        expect(await notifier.listFor("u1", { limit: 50 })).toEqual([]);
+      },
+    );
+
+    // chatMessage 的 jobId 是 #1809 加的可选字段（存量 kind，不走
+    // requireString）：带 jobId 存取后保留；不带或类型错都只当没有，
+    // 读回没有 jobId 键；多余字段照旧按白名单剥掉。用 toStrictEqual，
+    // 存进 jobId: undefined 键也算失败。
+    const chatMessageCases = [
+      {
+        label: "带 jobId：存取后保留",
+        event: { kind: "chatMessage", assignmentId: "a-1", jobId: "job-1" },
+        expected: { kind: "chatMessage", assignmentId: "a-1", jobId: "job-1" },
+      },
+      {
+        label: "不带 jobId：读回没有 jobId 键",
+        event: { kind: "chatMessage", assignmentId: "a-2" },
+        expected: { kind: "chatMessage", assignmentId: "a-2" },
+      },
+      {
+        label: "jobId 不是字符串：写入时当没有，publish 不拒",
+        event: { kind: "chatMessage", assignmentId: "a-3", jobId: 42 },
+        expected: { kind: "chatMessage", assignmentId: "a-3" },
+      },
+      {
+        label: "带多余字段：只留 assignmentId 和 jobId",
+        event: {
+          kind: "chatMessage",
+          assignmentId: "a-4",
+          jobId: "job-4",
+          phone: "0210000002",
+          street: "12 Kelvin Grove",
+        },
+        expected: { kind: "chatMessage", assignmentId: "a-4", jobId: "job-4" },
+      },
+    ] as const;
+
+    it.each(chatMessageCases)(
+      "chatMessage $label（#1809）",
+      async ({ event, expected }) => {
+        await notifier.publish("u1", event as NotificationEvent);
+
+        const events = (await notifier.listFor("u1", { limit: 50 })).map(
+          (n) => n.event,
+        );
+        expect(events).toStrictEqual([expected]);
+      },
+    );
+
     it("Notification 带 id、userId、event、createdAt，未读时 readAt 为 null", async () => {
       await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
 

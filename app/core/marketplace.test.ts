@@ -35,7 +35,11 @@ import {
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import type { Marketplace } from "./marketplace";
-import { EXPIRY_REMINDER_LEAD_MS } from "./marketplace/expiry-reminder";
+import {
+  EXPIRY_REMINDER_LEAD_MS,
+  EXPIRY_REMINDER_MAX_ATTEMPTS,
+} from "./marketplace/expiry-reminder";
+import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
 import {
   CATEGORY_ID,
@@ -4478,6 +4482,171 @@ describe("Abandonment（#631）", () => {
     expect(refunds).toHaveLength(1);
     expect(refunds[0]?.amount).toBe(10_000);
   });
+
+  // 通知（#1534 拆 6/9）：开始前放弃落地后才发（上面的拒绝路径都在条
+  // 件更新之前），不发短信，收件人走 recipientsFor（Organization 发给
+  // 发布 Member，ADR 0007），写入失败不拖垮放弃（#536 的口径）。开始
+  // 后放弃不发：Job 转 expired，由 #1784 接上。
+  it("开始前放弃成功给 Requester 发一条 assignmentAbandoned：事件带 jobId、assignmentId，不发短信（#1783）", async () => {
+    const { marketplace, clock, notifier, sms, job, assignment } =
+      await grabbedAssignment();
+    clock.advance(60_000);
+    // 夹具走到放弃为止没有别的短信，整表为空的断言才不是空过
+    expect(sms.sent).toHaveLength(0);
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned.status).toBe("withdrawn");
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    // Grab 发过 jobGrabbed：按 kind 过滤出 assignmentAbandoned 再逐字段核对
+    const abandonedNotices = notifier.items.filter(
+      (n) => n.event.kind === "assignmentAbandoned",
+    );
+    expect(abandonedNotices).toHaveLength(1);
+    expect(abandonedNotices[0]).toEqual({
+      userId: "r1",
+      event: {
+        kind: "assignmentAbandoned",
+        jobId: job.id,
+        assignmentId: assignment.id,
+      },
+      id: expect.any(String),
+      createdAt: expect.any(Date),
+      readAt: null,
+    });
+    // 放弃之后仍一条短信都没有
+    expect(sms.sent).toHaveLength(0);
+  });
+
+  it("Organization 名下 Job：开始前放弃只发给发布 Member 一条 assignmentAbandoned，管理员与 orgId 不收（#1783，ADR 0007）", async () => {
+    const { marketplace, clock, notifier, org } = await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    const grabbed = await marketplace.grab("w1", job.id);
+    // 拨到签到开放时刻：仍在 Time Window 开始前
+    clock.set(checkInOpensAt(job.timeWindow));
+
+    await marketplace.abandon("w1", grabbed.id);
+
+    const abandonedNotices = notifier.items.filter(
+      (n) => n.event.kind === "assignmentAbandoned",
+    );
+    expect(abandonedNotices).toHaveLength(1);
+    expect(abandonedNotices[0]).toEqual({
+      userId: "m1",
+      event: {
+        kind: "assignmentAbandoned",
+        jobId: job.id,
+        assignmentId: grabbed.id,
+      },
+      id: expect.any(String),
+      createdAt: expect.any(Date),
+      readAt: null,
+    });
+    // org / 管理员一个通知都没有：这里的空数组才不是定位不到时空过
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === org.id || n.userId === "creator" || n.userId === "admin2",
+      ),
+    ).toEqual([]);
+  });
+
+  it("通知写入失败不影响放弃：Job 照常回 open，错误只记一条日志且不带错误文本（#1783，#536）", async () => {
+    const { marketplace, clock, job, assignment } = await grabbedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    clock.advance(60_000);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned.status).toBe("withdrawn");
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    // 只记一条日志：kind、id 与错误名，不含错误文本
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe(
+      `notification assignmentAbandoned ${assignment.id}: Error`,
+    );
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
+  });
+
+  it("放弃被拒（别的 Worker）不发通知（#1783）", async () => {
+    const { marketplace, notifier, assignment } = await grabbedAssignment();
+    const notificationsBefore = notifier.items.length;
+
+    await expect(
+      marketplace.abandon("w2", assignment.id),
+    ).rejects.toThrow(/cannot be abandoned by worker w2/);
+
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("放弃被拒（已放弃过再放弃）不发通知（#1783）", async () => {
+    const { marketplace, clock, notifier, assignment } =
+      await grabbedAssignment();
+    clock.advance(60_000);
+    await marketplace.abandon("w1", assignment.id);
+    expect(
+      notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
+    ).toHaveLength(1);
+
+    await expect(
+      marketplace.abandon("w1", assignment.id),
+    ).rejects.toThrow(/cannot be abandoned/);
+
+    expect(
+      notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
+    ).toHaveLength(1);
+  });
+
+  it("开始前放弃时条件更新落空（并发里另一个请求抢先）不发 assignmentAbandoned（#1783）", async () => {
+    const { marketplace, repo, notifier, assignment } =
+      await grabbedAssignment();
+    // 模拟另一个请求抢先改了状态：条件更新落空返回 undefined
+    vi.spyOn(
+      repo,
+      "transitionAssignmentAndJobWithEntries",
+    ).mockResolvedValueOnce(undefined);
+    await expect(marketplace.abandon("w1", assignment.id)).rejects.toThrow(
+      /no longer abandonable/,
+    );
+    expect(
+      notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
+    ).toHaveLength(0);
+  });
+
+  it("开始后放弃不发 assignmentAbandoned：Job 转 expired，由 #1784 接上（#1783）", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.advance(24 * 3600_000);
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned.status).toBe("withdrawn");
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(
+      notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
+    ).toEqual([]);
+  });
+
+  it("恰好在 start 那一刻放弃（>= 口径）不发 assignmentAbandoned（#1783）", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await grabbedAssignment();
+    clock.set(job.timeWindow.start);
+
+    await marketplace.abandon("w1", assignment.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(
+      notifier.items.filter((n) => n.event.kind === "assignmentAbandoned"),
+    ).toEqual([]);
+  });
 });
 
 /**
@@ -7528,7 +7697,8 @@ describe("Variation 提出（#18）", () => {
 
   it("正常提出：追加一条 pending，proposedAt 来自时钟，说明 trim 后保留原文；状态不动、不记账", async () => {
     const { marketplace, clock, repo, assignment } = await checkedInAssignment();
-    // r1 要能被通知到与本用例无关（proposeVariation 不发通知），不建用户
+    // r1 不用是真用户：通知收件人按 Assignment 的 requesterId 算，Fake
+    // 渠道照记；本用例只断言写入的 Variation，通知另有专测（#1534 拆 2/9）
     clock.advance(90 * 1000);
     const proposedAt = clock.now();
 
@@ -7861,6 +8031,145 @@ describe("Variation 提出（#18）", () => {
     expect(
       (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
     ).toEqual([]);
+  });
+
+  // 通知（#1534 拆 2/9）：提出落地后才发（上面的拒绝路径都在条件更新
+  // 之前），不发短信，收件人走 recipientsFor（Organization 发给发布
+  // Member，ADR 0007），写入失败不拖垮提出（#536 的口径）。
+  it("提出成功给 Requester 发一条 variationProposed：事件带 jobId、assignmentId，不发短信（#1534 拆 2/9）", async () => {
+    const { marketplace, notifier, sms, assignment } =
+      await checkedInAssignment();
+
+    const next = await marketplace.proposeVariation(
+      "w1",
+      assignment.id,
+      variationInput(),
+    );
+    expect(next.variations).toHaveLength(1);
+
+    // Grab 发过 jobGrabbed：按 kind 过滤出 variationProposed 再逐字段核对
+    const proposed = notifier.items.filter(
+      (n) => n.event.kind === "variationProposed",
+    );
+    expect(proposed).toHaveLength(1);
+    expect(proposed[0].userId).toBe("r1");
+    expect(proposed[0].event).toEqual({
+      kind: "variationProposed",
+      jobId: assignment.jobId,
+      assignmentId: assignment.id,
+    });
+    // 不发短信：夹具走到提出为止没有别的短信，整表为空的断言才不是空过
+    expect(sms.sent).toHaveLength(0);
+  });
+
+  it("Organization 名下 Job：提出成功只发给发布 Member 一条 variationProposed，管理员与 orgId 不收（#1534 拆 2/9，ADR 0007）", async () => {
+    const { marketplace, clock, notifier, org } = await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    const grabbed = await marketplace.grab("w1", job.id);
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", grabbed.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+
+    await marketplace.proposeVariation("w1", grabbed.id, variationInput());
+
+    const proposed = notifier.items.filter(
+      (n) => n.event.kind === "variationProposed",
+    );
+    expect(proposed).toHaveLength(1);
+    expect(proposed[0]).toEqual({
+      userId: "m1",
+      event: {
+        kind: "variationProposed",
+        jobId: job.id,
+        assignmentId: grabbed.id,
+      },
+      id: expect.any(String),
+      createdAt: expect.any(Date),
+      readAt: null,
+    });
+    // m1 恰好一条 variationProposed 之后，org / 管理员一个通知都没有：
+    // 这里的空数组才不是定位不到时空过
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === org.id ||
+          n.userId === "creator" ||
+          n.userId === "admin2",
+      ),
+    ).toEqual([]);
+  });
+
+  it("通知写入失败不影响提出：Variation 照常 pending，错误只记一条日志且不带错误文本（#1534 拆 2/9，#536）", async () => {
+    const { marketplace, repo, assignment } = await checkedInAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const next = await marketplace.proposeVariation(
+      "w1",
+      assignment.id,
+      variationInput(),
+    );
+
+    expect(next.status).toBe("checkedIn");
+    expect(next.variations).toHaveLength(1);
+    expect(next.variations[0]).toMatchObject({
+      amount: 2_500,
+      status: "pending",
+    });
+    expect(await repo.getAssignment(assignment.id)).toEqual(next);
+    // 只记一条日志：kind、id 与错误名，不含错误文本
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe(
+      `notification variationProposed ${assignment.id}: Error`,
+    );
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
+  });
+
+  it("提出被拒（状态不对）不发通知（#1534 拆 2/9）", async () => {
+    // 完工提交后状态是 evidenceSubmitted，不再收 Variation
+    const { marketplace, notifier, assignment } = await submittedAssignment();
+    const notificationsBefore = notifier.items.length;
+
+    await expect(
+      marketplace.proposeVariation("w1", assignment.id, variationInput()),
+    ).rejects.toThrow(/in status evidenceSubmitted cannot receive a variation/);
+
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("提出被拒（已有待批准的 Variation）不发通知（#1534 拆 2/9）", async () => {
+    const { marketplace, notifier, assignment } = await checkedInAssignment();
+    await marketplace.proposeVariation("w1", assignment.id, variationInput());
+    const notificationsBefore = notifier.items.length;
+
+    await expect(
+      marketplace.proposeVariation("w1", assignment.id, variationInput()),
+    ).rejects.toThrow(/cannot receive a variation/);
+
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("提出被拒（输入校验失败）不发通知（#1534 拆 2/9）", async () => {
+    const { marketplace, notifier, assignment } = await checkedInAssignment();
+    const notificationsBefore = notifier.items.length;
+
+    await expect(
+      marketplace.proposeVariation(
+        "w1",
+        assignment.id,
+        withUntrustedVariationInput(-1, "Stairs involved"),
+      ),
+    ).rejects.toThrow(/variation input for assignment .* is invalid/);
+
+    expect(notifier.items).toHaveLength(notificationsBefore);
   });
 
   describe("批准与拒绝（#400 拆 1/2）", () => {
@@ -8238,6 +8547,195 @@ describe("Variation 提出（#18）", () => {
       expect(
         variationEntries.length === 0 || variationEntries.length === 2,
       ).toBe(true);
+    });
+
+    describe("站内通知 variationResponded（#1780）", () => {
+      // 只数本票的事件：造数阶段的 grab / check-in 通知也在 items 里
+      const respondedEvents = (notifier: FakeNotifier) =>
+        notifier.items.filter((n) => n.event.kind === "variationResponded");
+
+      it("批准成功给工人发一条 variationResponded approved: true：只发本单工人一次，事件带 jobId、assignmentId", async () => {
+        const { marketplace, notifier, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        await marketplace.approveVariation("r1", assignment.id);
+
+        const events = respondedEvents(notifier);
+        expect(events).toHaveLength(1);
+        // 收件人只有本单工人 w1：Requester 不收
+        expect(events.map((n) => n.userId)).toEqual(["w1"]);
+        // 事件逐字段核对（多余字段由 tsc 与 notifier 按 kind 挑字段挡）
+        expect(events[0].event).toEqual({
+          kind: "variationResponded",
+          jobId: assignment.jobId,
+          assignmentId: assignment.id,
+          approved: true,
+        });
+      });
+
+      it("拒绝成功给工人发一条 variationResponded approved: false：字段同批准，approved 为 false", async () => {
+        const { marketplace, notifier, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        await marketplace.rejectVariation("r1", assignment.id);
+
+        const events = respondedEvents(notifier);
+        expect(events).toHaveLength(1);
+        expect(events.map((n) => n.userId)).toEqual(["w1"]);
+        expect(events[0].event).toEqual({
+          kind: "variationResponded",
+          jobId: assignment.jobId,
+          assignmentId: assignment.id,
+          approved: false,
+        });
+      });
+
+      it("通知发送失败不拖垮批准：照常落库返回，只记一条日志（kind、id 与错误名，不含错误文本）", async () => {
+        // 前面几步的通知也失败，所以 spy 装在造数之后，只数批准这一条日志
+        const { marketplace, repo, assignment } = await pendingVariationOn(
+          ZERO_FEE_CATEGORY_ID,
+          { notifier: new PublishFailsNotifier() },
+        );
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const approved = await marketplace.approveVariation(
+            "r1",
+            assignment.id,
+          );
+          expect(approved.variations.at(-1)?.status).toBe("approved");
+          expect(
+            (await repo.getAssignment(assignment.id))?.variations.at(-1)
+              ?.status,
+          ).toBe("approved");
+          expect(error).toHaveBeenCalledTimes(1);
+          expect(error.mock.calls[0][0]).toBe(
+            `notification variationResponded ${assignment.id}: Error`,
+          );
+        } finally {
+          error.mockRestore();
+        }
+      });
+
+      it("通知发送失败不拖垮拒绝：照常落库返回，日志口径同批准", async () => {
+        const { marketplace, repo, assignment } = await pendingVariationOn(
+          ZERO_FEE_CATEGORY_ID,
+          { notifier: new PublishFailsNotifier() },
+        );
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const rejected = await marketplace.rejectVariation(
+            "r1",
+            assignment.id,
+          );
+          expect(rejected.variations.at(-1)?.status).toBe("rejected");
+          expect(
+            (await repo.getAssignment(assignment.id))?.variations.at(-1)
+              ?.status,
+          ).toBe("rejected");
+          expect(error).toHaveBeenCalledTimes(1);
+          expect(error.mock.calls[0][0]).toBe(
+            `notification variationResponded ${assignment.id}: Error`,
+          );
+        } finally {
+          error.mockRestore();
+        }
+      });
+
+      it("批准被拒不发 variationResponded：越权、超出累计上限、扣款失败、并发条件更新落空都一条不发", async () => {
+        // 越权（r2 不是本单 Requester）：校验在扣款之前抛错
+        const stranger = await checkedInAssignment();
+        await stranger.marketplace.proposeVariation(
+          "w1",
+          stranger.assignment.id,
+          variationInput(),
+        );
+        await expect(
+          stranger.marketplace.approveVariation("r2", stranger.assignment.id),
+        ).rejects.toThrow(
+          /cannot have its variation responded to by requester r2/,
+        );
+        expect(respondedEvents(stranger.notifier)).toHaveLength(0);
+
+        // 超出累计上限（照上面「超出累计上限」用例直接写库插一条 approved）
+        const capped = await pendingVariationOn("plumbing");
+        await capped.repo.transitionAssignment(
+          {
+            ...capped.assignment,
+            variations: [
+              {
+                amount: 7_501,
+                status: "approved",
+                note: { text: "Extra movers", lang: "en" },
+                proposedAt: NOW,
+                respondedAt: NOW,
+              },
+              ...capped.assignment.variations.slice(-1),
+            ],
+          },
+          preconditionOf("checkedIn", capped.assignment),
+        );
+        await expect(
+          capped.marketplace.approveVariation("r1", capped.assignment.id),
+        ).rejects.toBeInstanceOf(VariationRejectedError);
+        expect(respondedEvents(capped.notifier)).toHaveLength(0);
+
+        // 网关扣款失败：charge 抛错，不落库、不发通知
+        const failed = await pendingVariationOn("plumbing");
+        failed.payments.failNextCharge();
+        await expect(
+          failed.marketplace.approveVariation("r1", failed.assignment.id),
+        ).rejects.toThrow(/charge failed/);
+        expect(respondedEvents(failed.notifier)).toHaveLength(0);
+
+        // 并发下条件更新落空返回 undefined：抛错，不发通知
+        const raced = await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+        vi.spyOn(
+          raced.repo,
+          "transitionAssignmentWithEntries",
+        ).mockResolvedValueOnce(undefined);
+        await expect(
+          raced.marketplace.approveVariation("r1", raced.assignment.id),
+        ).rejects.toThrow(/no longer checkedIn/);
+        expect(respondedEvents(raced.notifier)).toHaveLength(0);
+      });
+
+      it("超时自动拒绝（autoRejectVariationDue）不发 variationResponded：触发点由 #1784 接（#1780）", async () => {
+        const { marketplace, clock, notifier, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0]
+            .status,
+        ).toBe("rejected");
+        expect(respondedEvents(notifier)).toHaveLength(0);
+      });
+
+      it("拒绝被拒不发 variationResponded：越权、并发条件更新落空都一条不发", async () => {
+        const stranger = await checkedInAssignment();
+        await stranger.marketplace.proposeVariation(
+          "w1",
+          stranger.assignment.id,
+          variationInput(),
+        );
+        await expect(
+          stranger.marketplace.rejectVariation("r2", stranger.assignment.id),
+        ).rejects.toThrow(
+          /cannot have its variation responded to by requester r2/,
+        );
+        expect(respondedEvents(stranger.notifier)).toHaveLength(0);
+
+        const raced = await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+        vi.spyOn(raced.repo, "transitionAssignment").mockResolvedValueOnce(
+          undefined,
+        );
+        await expect(
+          raced.marketplace.rejectVariation("r1", raced.assignment.id),
+        ).rejects.toThrow(/no longer checkedIn/);
+        expect(respondedEvents(raced.notifier)).toHaveLength(0);
+      });
     });
 
     describe("2 小时未回应视为拒绝（advanceToNow，#400 拆 2/2）", () => {
@@ -9648,6 +10146,20 @@ describe("reject：Requester 打回完工（#102）", () => {
         disputed: true,
       },
     ]);
+
+    // 第二次打回进 Dispute（#1781）：Requester 一侧收到 disputeOpened，
+    // Worker 已经在上面收到 evidenceRejected{disputed:true}，不重复发
+    const disputeEvents = notifier.items.filter(
+      (n) => n.event.kind === "disputeOpened",
+    );
+    expect(disputeEvents.map((n) => n.userId)).toEqual(["r1"]);
+    expect(disputeEvents.map((n) => n.event)).toEqual([
+      {
+        kind: "disputeOpened",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+      },
+    ]);
   });
 
   it("打回被拒不发 evidenceRejected：照片超限、连打两次、checkedIn 跳步都一条不发（#1176）", async () => {
@@ -10370,6 +10882,12 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     await ctx.marketplace.advanceToNow();
 
     expect(ctx.sms.sent).toEqual([]);
+    // 「没有手机号」也算一次没送达：计一次尝试（#1533 决定），只是
+    // 不记 reminderSentAt
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(1);
     expect(
       (await ctx.marketplace.getAssignment(ctx.assignment.id))?.status,
     ).toBe("evidenceSubmitted");
@@ -10424,6 +10942,209 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     ctx.clock.advance(3600_000);
     await ctx.marketplace.advanceToNow();
     expect(inner.sent).toHaveLength(1);
+  });
+
+  it("短信一直失败：同一次提交的验收提醒最多尝试 3 次，第 4 轮起不再调 sendSms，放弃日志只打一次且不带手机号（#1777）", async () => {
+    let sendCalls = 0;
+    const failing: SmsSender = {
+      async sendSms() {
+        sendCalls += 1;
+        throw new Error("sms gateway down");
+      },
+    };
+    const ctx = await submittedAssignment({ sms: failing });
+    const { marketplace, clock, repo, assignment } = ctx;
+    const phone = (await repo.getUser("r1"))?.phone;
+    expect(phone).toBeTruthy();
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBeUndefined();
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 4 轮推进都落在提交后 [60h, 72h) 的提醒窗口内（60h、62h、64h、66h），
+    // 区别只在尝试次数是否已达上限
+    const stepsMs = [
+      ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS,
+      2 * 3600_000,
+      2 * 3600_000,
+      2 * 3600_000,
+    ];
+    const callsPerRound = [1, 1, 1, 0];
+    const attemptsPerRound = [1, 2, 3, 3];
+    for (let round = 0; round < 4; round += 1) {
+      const before = sendCalls;
+      clock.advance(stepsMs[round]);
+      await marketplace.advanceToNow();
+      expect(sendCalls - before).toBe(callsPerRound[round]);
+      expect(
+        (await marketplace.getAssignment(assignment.id))
+          ?.acceptanceReminderAttempts,
+      ).toBe(attemptsPerRound[round]);
+    }
+
+    // 前 3 轮各有 1 条 send failed 日志，第 3 轮记上限时多 1 条放弃
+    // 日志；第 4 轮起跳过条件直接跳过，日志也不再新增
+    expect(error).toHaveBeenCalledTimes(4);
+    const givenUp = `acceptance reminder given up for job ${assignment.jobId} (assignment ${assignment.id}) after ${ACCEPTANCE_REMINDER_MAX_ATTEMPTS} attempts`;
+    expect(
+      error.mock.calls.filter((call) => call.join(" ") === givenUp),
+    ).toHaveLength(1);
+    // 所有 error 日志（含放弃日志）都不带手机号（隐私红线）
+    expect(error.mock.calls.flat().join(" ")).not.toContain(phone);
+    // 仍不记送达时间：放弃这个状态由次数表达，不靠 sentAt
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+    error.mockRestore();
+  });
+
+  it("第 3 次尝试发送期间 Requester 抢先验收：不再计数、不打放弃日志（#1777）", async () => {
+    let sendCalls = 0;
+    let acceptDuringSend: (() => Promise<unknown>) | undefined;
+    const failing: SmsSender = {
+      async sendSms() {
+        sendCalls += 1;
+        // 第 3 次发送时（再失败就到上限）验收抢先落地，remindDue 拿着
+        // 旧快照写回次数，前置条件不再满足
+        if (sendCalls === ACCEPTANCE_REMINDER_MAX_ATTEMPTS) {
+          await acceptDuringSend?.();
+        }
+        throw new Error("sms gateway down");
+      },
+    };
+    const { marketplace, clock, assignment } = await submittedAssignment({
+      sms: failing,
+    });
+    acceptDuringSend = () => marketplace.accept("r1", assignment.id);
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stepsMs = [
+      ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS,
+      2 * 3600_000,
+      2 * 3600_000,
+    ];
+    for (const step of stepsMs) {
+      clock.advance(step);
+      await marketplace.advanceToNow();
+    }
+
+    expect(sendCalls).toBe(ACCEPTANCE_REMINDER_MAX_ATTEMPTS);
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("accepted");
+    // 被抢先的那一轮不计数：停在 2，不是 3
+    expect(after?.acceptanceReminderAttempts).toBe(
+      ACCEPTANCE_REMINDER_MAX_ATTEMPTS - 1,
+    );
+    expect(
+      error.mock.calls.filter((call) =>
+        call.join(" ").startsWith("acceptance reminder given up"),
+      ),
+    ).toHaveLength(0);
+    error.mockRestore();
+  });
+
+  it("失败 1 次后下一轮成功：照常记 reminderSentAt，acceptanceReminderAttempts 仍是 1 不清零（回归，#1777）", async () => {
+    const inner = new FakeSmsSender();
+    let failNext = true;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        if (failNext) {
+          failNext = false;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    const { marketplace, clock, assignment } = await submittedAssignment({
+      sms: flaky,
+    });
+
+    // 第 1 轮（提交后 60h）失败：计一次尝试，不记送达时间
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    expect(inner.sent).toEqual([]);
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(1);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+
+    // 第 2 轮（62h）成功：照常记送达时间，次数保留不清零
+    clock.advance(2 * 3600_000);
+    await marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toEqual(clock.now());
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(1);
+
+    // 已记 reminderSentAt：再推进不重复发
+    clock.advance(2 * 3600_000);
+    await marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+  });
+
+  it("Rework 重交后 acceptanceReminderAttempts 清零：新一轮窗口里照常提醒、次数从 1 重新计（#1777）", async () => {
+    let sendCalls = 0;
+    const failing: SmsSender = {
+      async sendSms() {
+        sendCalls += 1;
+        throw new Error("sms gateway down");
+      },
+    };
+    const { marketplace, clock, assignment } = await submittedAssignment({
+      sms: failing,
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 第 1 轮提交的窗口内把次数打满：60h、62h、64h 三轮都失败
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    clock.advance(2 * 3600_000);
+    await marketplace.advanceToNow();
+    clock.advance(2 * 3600_000);
+    await marketplace.advanceToNow();
+    expect(sendCalls).toBe(3);
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(3);
+
+    // 65h 打回后重交：submittedAt 重新起算，次数清零（仓库层写 0 读回无键）
+    clock.advance(3600_000);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
+      note: { text: "Fixed.", lang: "en" },
+    });
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts ?? 0,
+    ).toBe(0);
+
+    // 新一轮窗口（重交后 60h）照常提醒：若没清零，第 4 轮起会被上限挡住
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    expect(sendCalls).toBe(4);
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(1);
+    // 两个周期里放弃日志只在第 1 轮打满时出现一次
+    const givenUp = `acceptance reminder given up for job ${assignment.jobId} (assignment ${assignment.id}) after ${ACCEPTANCE_REMINDER_MAX_ATTEMPTS} attempts`;
+    expect(
+      error.mock.calls.filter((call) => call.join(" ") === givenUp),
+    ).toHaveLength(1);
+    error.mockRestore();
   });
 
   it("两条 Assignment 同时到期：第一条的短信发送失败不挡第二条的提醒", async () => {
@@ -10701,6 +11422,99 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     expect(
       (await marketplace.getJob(job.id))?.expiryReminderSentAt,
     ).toEqual(clock.now());
+  });
+
+  it("短信一直失败：同一张 Job 最多尝试 3 次，第 4 轮起不再调 sendSms，放弃日志只打一次且不带手机号", async () => {
+    let sendCalls = 0;
+    const failing: SmsSender = {
+      async sendSms() {
+        sendCalls += 1;
+        throw new Error("sms gateway down");
+      },
+    };
+    const ctx = await setup({ sms: failing });
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const phone = (await ctx.repo.getUser("r1"))?.phone;
+    expect(phone).toBeTruthy();
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
+    ).toBeUndefined();
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 每轮推进 1 小时：5 轮都落在 [start-24h, start) 窗口内，区别只
+    // 在尝试次数是否已达上限
+    const callsPerRound = [1, 1, 1, 0, 0];
+    const attemptsPerRound = [1, 2, 3, 3, 3];
+    for (let round = 0; round < 5; round += 1) {
+      const before = sendCalls;
+      ctx.clock.advance(3600_000);
+      await ctx.marketplace.advanceToNow();
+      expect(sendCalls - before).toBe(callsPerRound[round]);
+      expect(
+        (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
+      ).toBe(attemptsPerRound[round]);
+    }
+
+    // 前 3 轮各有 1 条 send failed 日志，第 3 轮记上限时多 1 条放弃
+    // 日志；第 4 轮起筛选直接跳过，日志也不再新增
+    expect(error).toHaveBeenCalledTimes(4);
+    const givenUp = `expiry reminder given up for job ${job.id} after ${EXPIRY_REMINDER_MAX_ATTEMPTS} attempts`;
+    expect(
+      error.mock.calls.filter((call) => call.join(" ") === givenUp),
+    ).toHaveLength(1);
+    // 所有 error 日志（含放弃日志）都不带手机号（隐私红线）
+    expect(error.mock.calls.flat().join(" ")).not.toContain(phone);
+    // 仍不记送达时间：放弃这个状态由次数表达，不靠 sentAt
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+    error.mockRestore();
+  });
+
+  it("失败 1 次后下一轮成功：照常记 expiryReminderSentAt，expiryReminderAttempts 仍是 1 不清零，之后不再发送（回归）", async () => {
+    const inner = new FakeSmsSender();
+    let failNext = true;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        if (failNext) {
+          failNext = false;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    const ctx = await setup({ sms: flaky });
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 第 1 轮失败：计一次尝试，不记送达时间
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toEqual([]);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
+    ).toBe(1);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+
+    // 第 2 轮成功：照常记送达时间，次数保留不清零
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    const sentAt = ctx.clock.now();
+    const current = await ctx.marketplace.getJob(job.id);
+    expect(current?.expiryReminderSentAt).toEqual(sentAt);
+    expect(current?.expiryReminderAttempts).toBe(1);
+    error.mockRestore();
+
+    // 已记时间：再推进不再发送，次数也不变
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
+    ).toBe(1);
   });
 });
 
@@ -13639,5 +14453,317 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     } finally {
       error.mockRestore();
     }
+  });
+});
+
+describe("站内通知 disputeOpened（#1781）", () => {
+  // 只数本票的事件：造数阶段的 grab / evidenceRejected 等通知也在 items 里
+  const disputeEvents = (notifier: FakeNotifier) =>
+    notifier.items.filter((n) => n.event.kind === "disputeOpened");
+
+  it("Worker 发起 Dispute：Requester 一侧与 Worker 各一条 disputeOpened，事件带 jobId、assignmentId，不发短信", async () => {
+    const { marketplace, notifier, sms, rejected } = await rejectedAssignment();
+
+    const disputed = await marketplace.raiseDispute("w1", rejected.id);
+    expect(disputed.status).toBe("disputed");
+
+    const events = disputeEvents(notifier);
+    expect(events.map((n) => n.userId)).toEqual(["r1", "w1"]);
+    // 事件逐字段核对（多余字段由 tsc 与 notifier 按 kind 挑字段挡）
+    expect(events.map((n) => n.event)).toEqual([
+      {
+        kind: "disputeOpened",
+        jobId: rejected.jobId,
+        assignmentId: rejected.id,
+      },
+      {
+        kind: "disputeOpened",
+        jobId: rejected.jobId,
+        assignmentId: rejected.id,
+      },
+    ]);
+    // 不发短信（#1781：Dispute 通知只走站内）
+    expect(sms.sent).toEqual([]);
+  });
+
+  it("raiseDispute 被拒（不是本单 Worker、已进过 Dispute）不发 disputeOpened", async () => {
+    const { marketplace, notifier, rejected } = await rejectedAssignment();
+
+    await expect(
+      marketplace.raiseDispute("w2", rejected.id),
+    ).rejects.toThrow(/cannot be disputed/);
+    expect(disputeEvents(notifier)).toHaveLength(0);
+
+    await marketplace.raiseDispute("w1", rejected.id);
+    await expect(
+      marketplace.raiseDispute("w1", rejected.id),
+    ).rejects.toThrow(/cannot be disputed/);
+
+    // 只有成功那一次的两条，失败重试不追加
+    expect(disputeEvents(notifier)).toHaveLength(2);
+  });
+
+  it("48 小时自动 Dispute：满 48 小时给 Requester 一侧与 Worker 各一条，差 1ms 不发；推进过的 Assignment 不重发，不发短信", async () => {
+    const { marketplace, clock, notifier, sms, rejected } =
+      await rejectedAssignment();
+
+    clock.advance(REWORK_WINDOW_MS - 1);
+    await marketplace.advanceToNow();
+    expect(disputeEvents(notifier)).toHaveLength(0);
+
+    clock.advance(5 * 60 * 1000);
+    await marketplace.advanceToNow();
+    const events = disputeEvents(notifier);
+    expect(events.map((n) => n.userId)).toEqual(["r1", "w1"]);
+    expect(events.map((n) => n.event)).toEqual([
+      {
+        kind: "disputeOpened",
+        jobId: rejected.jobId,
+        assignmentId: rejected.id,
+      },
+      {
+        kind: "disputeOpened",
+        jobId: rejected.jobId,
+        assignmentId: rejected.id,
+      },
+    ]);
+
+    // 已是 disputed：重复推进不再发（isReworkExpired 对非 rejected 为 false）
+    clock.advance(60 * 60 * 1000);
+    await marketplace.advanceToNow();
+    expect(disputeEvents(notifier)).toHaveLength(2);
+    expect(sms.sent).toEqual([]);
+  });
+
+  it("48 小时自动 Dispute 的条件更新落空（并发里另一个请求抢先）不发 disputeOpened，推进照常完成", async () => {
+    const { marketplace, clock, repo, notifier, rejected } =
+      await rejectedAssignment();
+    clock.advance(REWORK_WINDOW_MS);
+    // 模拟另一个请求抢先改了状态：条件更新落空返回 undefined
+    const transition = vi
+      .spyOn(repo, "transitionAssignment")
+      .mockResolvedValueOnce(undefined);
+    await marketplace.advanceToNow();
+    // 确实走到了 48 小时自动 Dispute 的那次条件更新，只是落空
+    expect(transition).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "disputed" }),
+      expect.anything(),
+    );
+    expect(disputeEvents(notifier)).toHaveLength(0);
+    expect((await repo.getAssignment(rejected.id))?.status).toBe("rejected");
+  });
+
+  it("48 小时自动 Dispute 时查 Requester 一侧收件人失败：推进照常完成，Worker 照发，只记一条日志", async () => {
+    const { marketplace, clock, repo, notifier, rejected } =
+      await rejectedAssignment();
+    clock.advance(REWORK_WINDOW_MS);
+    vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+      new TypeError("db down"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.advanceToNow();
+      expect(disputeEvents(notifier).map((n) => n.userId)).toEqual(["w1"]);
+      expect(error.mock.calls).toEqual([
+        [`notification disputeOpened ${rejected.id}: TypeError`],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+    expect((await repo.getAssignment(rejected.id))?.status).toBe("disputed");
+  });
+
+  it("第二次打回进 Dispute：Requester 一侧收到一条 disputeOpened，Worker 只有两条 evidenceRejected、没有 disputeOpened", async () => {
+    const { marketplace, notifier, clock, assignment } =
+      await submittedAssignment();
+    const minute = 60 * 1000;
+
+    clock.advance(minute);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "第一次打回", lang: "en" },
+      photos: ["rejection-photo-bytes-1"],
+    });
+    clock.advance(minute);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture("rework-photo-bytes-1"),
+        withCapture("rework-photo-bytes-2"),
+      ],
+      note: { text: "Fixed.", lang: "en" },
+    });
+    clock.advance(minute);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "第二次打回", lang: "en" },
+      photos: ["rejection-photo-bytes-2"],
+    });
+
+    const events = disputeEvents(notifier);
+    // 只发 Requester 一侧；Worker 不重复收（已有 evidenceRejected{disputed:true}）
+    expect(events.map((n) => n.userId)).toEqual(["r1"]);
+    expect(events.map((n) => n.event)).toEqual([
+      {
+        kind: "disputeOpened",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+      },
+    ]);
+    expect(
+      notifier.items.filter((n) => n.event.kind === "evidenceRejected"),
+    ).toHaveLength(2);
+    expect(
+      disputeEvents(notifier).some((n) => n.userId === "w1"),
+    ).toBe(false);
+  });
+
+  it("第一次打回（不进 Dispute）不发 disputeOpened", async () => {
+    const { marketplace, notifier, assignment } = await submittedAssignment();
+
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "第一次打回", lang: "en" },
+      photos: ["rejection-photo-bytes-1"],
+    });
+
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.status,
+    ).toBe("rejected");
+    expect(disputeEvents(notifier)).toHaveLength(0);
+  });
+
+  it("publish 失败不拖垮 raiseDispute：照常转 disputed，两个收件人各记一条日志（kind、id 与错误名，不含错误文本）", async () => {
+    // 前面几步的通知也失败，所以 spy 装在造数之后，只数 Dispute 这两条日志
+    const { marketplace, repo, rejected } = await rejectedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const disputed = await marketplace.raiseDispute("w1", rejected.id);
+      expect(disputed.status).toBe("disputed");
+      expect((await repo.getAssignment(rejected.id))?.status).toBe("disputed");
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+      expect(error.mock.calls[1][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("一个收件人 publish 失败不挡其他收件人：Worker 照常收到，失败方只记一条日志", async () => {
+    // setup 返回的是默认 notifier，断言要用调用方自建的这个实例
+    const failing = new PublishFailsForNotifier(new Set(["r1"]));
+    const { marketplace, rejected } = await rejectedAssignment({
+      notifier: failing,
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.raiseDispute("w1", rejected.id);
+      expect(disputeEvents(failing).map((n) => n.userId)).toEqual(["w1"]);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("publish 失败不拖垮 48 小时自动 Dispute：advanceToNow 照常推进到 disputed，两个收件人各记一条日志", async () => {
+    // 造数阶段的通知也失败，spy 装在造数之后，只数自动 Dispute 这两条日志
+    const { marketplace, repo, clock, rejected } = await rejectedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      clock.advance(REWORK_WINDOW_MS);
+      await marketplace.advanceToNow();
+      expect((await repo.getAssignment(rejected.id))?.status).toBe("disputed");
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+      expect(error.mock.calls[1][0]).toBe(
+        `notification disputeOpened ${rejected.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("publish 失败不拖垮第二次打回：打回照常进 disputed，evidenceRejected 与 disputeOpened 各记一条日志", async () => {
+    const { marketplace, repo, clock, assignment } = await submittedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const minute = 60 * 1000;
+    clock.advance(minute);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "第一次打回", lang: "en" },
+      photos: ["rejection-photo-bytes-1"],
+    });
+    clock.advance(minute);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture("rework-photo-bytes-1"),
+        withCapture("rework-photo-bytes-2"),
+      ],
+      note: { text: "Fixed.", lang: "en" },
+    });
+
+    // spy 装在造数之后：只数第二次打回的两条日志（Worker 的
+    // evidenceRejected + Requester 一侧的 disputeOpened）
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      clock.advance(minute);
+      const rejected = await marketplace.reject("r1", assignment.id, {
+        reason: { text: "第二次打回", lang: "en" },
+        photos: ["rejection-photo-bytes-2"],
+      });
+      expect(rejected.status).toBe("disputed");
+      expect((await repo.getAssignment(assignment.id))?.status).toBe(
+        "disputed",
+      );
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification evidenceRejected ${assignment.id}: Error`,
+      );
+      expect(error.mock.calls[1][0]).toBe(
+        `notification disputeOpened ${assignment.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("Organization 名下 Job：disputeOpened 发给发布 Member 与 Worker，不发给 orgId，不发短信", async () => {
+    const { marketplace, notifier, sms, clock, org } = await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    // 签到最早在 Time Window 开始前 1 小时（#1541）：拨到开放时刻
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [withCapture("evidence-photo-bytes-1"), withCapture("evidence-photo-bytes-2")],
+      note: { text: "Done.", lang: "en" },
+    });
+    // 打回命令认 orgId（Assignment 的 requesterId 是 Organization），
+    // 通知的收件人才按 recipientsFor 展开成发布 Member
+    await marketplace.reject(org.id, assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+
+    await marketplace.raiseDispute("w1", assignment.id);
+
+    const events = disputeEvents(notifier);
+    expect(events.map((n) => n.userId)).toEqual(["m1", "w1"]);
+    expect(events.every((n) => n.userId !== org.id)).toBe(true);
+    expect(sms.sent).toEqual([]);
   });
 });

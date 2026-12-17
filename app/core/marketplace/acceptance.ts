@@ -25,6 +25,8 @@ import { type MarketplaceContext, putPhoto, type PhotoUpload } from "./context";
 import {
   completeAcceptance,
   preconditionOf,
+  publishDisputeToEach,
+  recipientsFor,
   sendSmsToRequesterSide,
 } from "./shared";
 
@@ -196,6 +198,12 @@ export async function autoAcceptDue(
 }
 
 /**
+ * 提醒尝试上限：同一次提交内累计这么多个推进轮次一条都没送达就放弃，
+ * 之后的推进不再发送（#1533）。不加间隔翻倍，每轮推进最多尝试一次。
+ */
+export const ACCEPTANCE_REMINDER_MAX_ATTEMPTS = 3;
+
+/**
  * 剩 12 小时验收提醒（#104）：advanceToNow 内置规则，在 autoDisputeDue
  * 之后、注入的 dueRules 之前执行。给 72 小时窗口只剩 12 小时仍未处理
  * 的 Assignment 的 Requester 发一条短信，每次提交各发一次；收件人按
@@ -208,6 +216,15 @@ export async function autoAcceptDue(
  * 这一条——不记 reminderSentAt，下次推进仍在窗口内就重试；绝不能让
  * 整次 advanceToNow 抛错，否则会卡住其他提醒、注入的 dueRules
  * （Time Window 过期退款等动钱的规则）和推进时间的保存。
+ *
+ * 尝试次数上限（#1777）：一条都没送达（包括「没有手机号」）也把
+ * acceptanceReminderAttempts 加 1，连续达到上限记为「已放弃」——之后的
+ * 推进在跳过条件处直接跳过，所以放弃日志自然只打一次；成功时不清零，
+ * Rework 重交证据时清零（见 submitCompletionEvidence）。次数与
+ * reminderSentAt 一样经 transitionAssignment / updateAssignmentWhere
+ * 整行覆盖写回，前置条件（status、rejections、variations、disputed）里
+ * 不含这个计数：别的路径若拿着旧快照、在前置条件不变时推进，可能把
+ * 次数写回旧值，最坏的后果是多发一轮提醒，可接受，不在这里修。
  */
 export async function remindDue(
   ctx: MarketplaceContext,
@@ -216,7 +233,13 @@ export async function remindDue(
   const { repo } = ctx;
   for (const current of await repo.listAssignments()) {
     const submittedAt = current.evidence?.submittedAt;
-    if (submittedAt === undefined || !isReminderDue(current, now)) {
+    if (
+      submittedAt === undefined ||
+      !isReminderDue(current, now) ||
+      // 已达尝试上限的 Assignment 放弃，不再发送（次数见下方没送达分支）
+      (current.acceptanceReminderAttempts ?? 0) >=
+        ACCEPTANCE_REMINDER_MAX_ATTEMPTS
+    ) {
       continue;
     }
     // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
@@ -232,6 +255,25 @@ export async function remindDue(
     // （收件人都查不到手机号或全部失败）时不记，下次推进仍在窗口内
     // 就重试。
     if (!sentAny) {
+      // 一条都没送达也计一次尝试：连续达到上限记为「已放弃」。放弃
+      // 日志只在记下上限的这一轮打——之后轮次跳过条件直接跳过这个
+      // Assignment，不会重复打。
+      const attempts = (current.acceptanceReminderAttempts ?? 0) + 1;
+      const updated = await repo.transitionAssignment(
+        { ...current, acceptanceReminderAttempts: attempts },
+        preconditionOf("evidenceSubmitted", current),
+      );
+      // 被验收 / 拒收抢先（返回 undefined）：不给已不在提交状态的
+      // Assignment 计数，也不打放弃日志
+      if (
+        updated !== undefined &&
+        attempts === ACCEPTANCE_REMINDER_MAX_ATTEMPTS
+      ) {
+        // 只写 job / assignment id 与次数：不带手机号（隐私红线）
+        console.error(
+          `acceptance reminder given up for job ${current.jobId} (assignment ${current.id}) after ${ACCEPTANCE_REMINDER_MAX_ATTEMPTS} attempts`,
+        );
+      }
       continue;
     }
     await repo.transitionAssignment(
@@ -356,6 +398,15 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         const errorName = error instanceof Error ? error.name : typeof error;
         console.error(`notification evidenceRejected ${next.id}: ${errorName}`);
       }
+      // 第二次打回进 Dispute（#1781）：给 Requester 一侧发 disputeOpened
+      // （个人发本人、Organization 按 recipientsFor 展开）。不给 Worker
+      // 发——上面已有 evidenceRejected{disputed:true}，不重复通知。用
+      // next 判断（ABA 下 current 的 rejections 可能还是 0 条）。
+      if (next.status === "disputed") {
+        await publishDisputeToEach(notifier, "disputeOpened", next, () =>
+          recipientsFor(ctx, next.requesterId, next.jobId),
+        );
+      }
       // 打回不碰账本：钱只在 Acceptance 时从 SECURED 转 PAYABLE（ADR 0004）
       return next;
     },
@@ -442,6 +493,23 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
           `assignment ${assignmentId} is no longer checkedIn with a pending variation`,
         );
       }
+      // 批准通知只发给落库成功的那次并发请求（收件人与事件取 next），
+      // 事件不带追加金额（#27 的红线：参数只放 id 和布尔值）。通知写入
+      // 失败不影响批准结果（同 evidenceRejected，#468）：只记一条日志，
+      // kind 与 id，不打错误文本。
+      try {
+        await notifier.publish(next.workerId, {
+          kind: "variationResponded",
+          jobId: next.jobId,
+          assignmentId: next.id,
+          approved: true,
+        });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `notification variationResponded ${next.id}: ${errorName}`,
+        );
+      }
       return next;
     },
 
@@ -459,6 +527,21 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       if (next === undefined) {
         throw new Error(
           `assignment ${assignmentId} is no longer checkedIn with a pending variation`,
+        );
+      }
+      // 拒绝通知与批准同口径（见 approveVariation 的注释）：发给落库
+      // 成功的那次并发请求，写入失败只记日志不拖垮拒绝。
+      try {
+        await notifier.publish(next.workerId, {
+          kind: "variationResponded",
+          jobId: next.jobId,
+          assignmentId: next.id,
+          approved: false,
+        });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `notification variationResponded ${next.id}: ${errorName}`,
         );
       }
       return next;

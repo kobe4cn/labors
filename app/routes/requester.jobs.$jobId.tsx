@@ -1687,8 +1687,17 @@ export default function RequesterJobDetailPage() {
               总计行——四项合并成一个数违反 ADR 0004 第 4 条。 */}
           {/* 小节标题与分隔线（#602 验收）：追加两行紧贴在「合计应付」下方时
               容易被读成合计已含追加；单列一节并写明另行扣款、不含在上方合计。 */}
+          {/* #variation 锚点（#1534 拆 2/9）：同一时刻只给一处加 id——
+              优先级：待批准卡片 > 已拒绝卡片 > 这里（前两张卡片都不显示
+              时才加，见本票 sandcastle:decided 评论）。 */}
           {approvedVariationCents > 0 && (
-            <div className="mt-3 border-t border-border pt-3 text-sm">
+            <div
+              className="mt-3 border-t border-border pt-3 text-sm"
+              {...(variation === null ||
+                (!variationActionable && variation.status !== "rejected")
+                ? { id: "variation" }
+                : {})}
+            >
               <p className="pb-1 font-medium">
                 {t(lang, "requester.jobDetail.variation.approvedSection")}
               </p>
@@ -1712,82 +1721,92 @@ export default function RequesterJobDetailPage() {
           Service Fee 单独一行（ADR 0004 分列），批准 / 拒绝走 #601 的
           action。没有 Category 快照（fee 为 null）或网关不可用时批准
           走不通（action 是 503 / Core 抛错），只渲染「拒绝」。 */}
+      {/* 锚点加在包裹层（#1534 拆 2/9）：Card 不收 id，锚点优先级最高——
+          点通知落在审批卡片上。 */}
       {variationActionable && variation !== null && (
-        <Card>
-          <h2 className="text-base font-semibold">
-            {t(lang, "requester.jobDetail.variation.title")}
-          </h2>
-          <div className="mt-2 text-sm">
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <span className="text-muted-foreground">
-                {t(lang, "requester.jobDetail.variation.amountLabel")}
-              </span>
-              <Money cents={variation.amount} lang={lang} />
-            </div>
-            {/* 说明（#809 拆 3/3）：有英文版本时以英文为准，见 VariationNoteText。 */}
-            <p className="mt-2 text-sm text-muted-foreground">
-              {t(lang, "requester.jobDetail.variation.noteLabel")}
-            </p>
-            <VariationNoteText
-              lang={lang}
-              original={variation.noteText}
-              noteEn={variation.noteEn}
-              translated={variation.translatedNote}
-            />
-            {pendingVariationFeeCents !== null && (
-              <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
+        <div id="variation">
+          <Card>
+            <h2 className="text-base font-semibold">
+              {t(lang, "requester.jobDetail.variation.title")}
+            </h2>
+            <div className="mt-2 text-sm">
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">
-                  {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
+                  {t(lang, "requester.jobDetail.variation.amountLabel")}
                 </span>
-                <Money cents={pendingVariationFeeCents} lang={lang} />
+                <Money cents={variation.amount} lang={lang} />
               </div>
-            )}
-          </div>
-          <div className="mt-3 flex flex-wrap gap-3">
-            {paymentAvailable && pendingVariationFeeCents !== null && (
+              {/* 说明（#809 拆 3/3）：有英文版本时以英文为准，见 VariationNoteText。 */}
+              <p className="mt-2 text-sm text-muted-foreground">
+                {t(lang, "requester.jobDetail.variation.noteLabel")}
+              </p>
+              <VariationNoteText
+                lang={lang}
+                original={variation.noteText}
+                noteEn={variation.noteEn}
+                translated={variation.translatedNote}
+              />
+              {pendingVariationFeeCents !== null && (
+                <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
+                  <span className="text-muted-foreground">
+                    {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
+                  </span>
+                  <Money cents={pendingVariationFeeCents} lang={lang} />
+                </div>
+              )}
+            </div>
+            <div className="mt-3 flex flex-wrap gap-3">
+              {paymentAvailable && pendingVariationFeeCents !== null && (
+                <Form method="post">
+                  <input
+                    type="hidden"
+                    name="intent"
+                    value="approveVariation"
+                  />
+                  <input
+                    type="hidden"
+                    name="variationIndex"
+                    value={variationIndex ?? ""}
+                  />
+                  <Button type="submit" disabled={busy}>
+                    {t(lang, "requester.jobDetail.variation.approve")}
+                  </Button>
+                </Form>
+              )}
               <Form method="post">
-                <input type="hidden" name="intent" value="approveVariation" />
+                <input type="hidden" name="intent" value="rejectVariation" />
                 <input
                   type="hidden"
                   name="variationIndex"
                   value={variationIndex ?? ""}
                 />
-                <Button type="submit" disabled={busy}>
-                  {t(lang, "requester.jobDetail.variation.approve")}
+                <Button type="submit" variant="secondary" disabled={busy}>
+                  {t(lang, "requester.jobDetail.variation.reject")}
                 </Button>
               </Form>
-            )}
-            <Form method="post">
-              <input type="hidden" name="intent" value="rejectVariation" />
-              <input
-                type="hidden"
-                name="variationIndex"
-                value={variationIndex ?? ""}
-              />
-              <Button type="submit" variant="secondary" disabled={busy}>
-                {t(lang, "requester.jobDetail.variation.reject")}
-              </Button>
-            </Form>
-          </div>
-        </Card>
+            </div>
+          </Card>
+        </div>
       )}
       {/* 最后一条已被拒绝（#602；含满 2 小时视为拒绝、免责退出）：显示
           「已拒绝」，没有按钮——再提一条由 Worker 发起。 */}
       {!variationActionable && variation?.status === "rejected" && (
-        <Card>
-          <h2 className="text-base font-semibold">
-            {t(lang, "requester.jobDetail.variation.title")}
-          </h2>
-          <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5 text-sm">
-            <span className="text-muted-foreground">
-              {t(lang, "requester.jobDetail.variation.amountLabel")}
-            </span>
-            <Money cents={variation.amount} lang={lang} />
-          </div>
-          <p className="text-sm text-muted-foreground">
-            {t(lang, "requester.jobDetail.variation.rejected")}
-          </p>
-        </Card>
+        <div id="variation">
+          <Card>
+            <h2 className="text-base font-semibold">
+              {t(lang, "requester.jobDetail.variation.title")}
+            </h2>
+            <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5 text-sm">
+              <span className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.variation.amountLabel")}
+              </span>
+              <Money cents={variation.amount} lang={lang} />
+            </div>
+            <p className="text-sm text-muted-foreground">
+              {t(lang, "requester.jobDetail.variation.rejected")}
+            </p>
+          </Card>
+        </div>
       )}
       {/* 改价 / 取消入口（#394 改价只对 open；#784 起取消在 Assignment
           处于 grabbed / checkedIn 时也显示，canCancel）：改价表单消失后

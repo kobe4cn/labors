@@ -314,6 +314,13 @@ async function checkSchedulerBuildImports(): Promise<void> {
     files.includes("operator-create-cli.js"),
     `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
   );
+  // 银行账号密钥轮换的一次性任务直接跑这个产物（#1805，docs/runbook.md），
+  // 入口被误删时生产就没有执行通路。
+  check(
+    "build/scheduler/reencrypt-bank-accounts-cli.js 存在",
+    files.includes("reencrypt-bank-accounts-cli.js"),
+    `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
+  );
 
   const offenders: string[] = [];
   const specifiers = new Set<string>();

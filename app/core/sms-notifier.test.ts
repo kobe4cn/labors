@@ -483,10 +483,52 @@ describe("SmsNotifier（#647）", () => {
     await h.notifier.publish("requester-1", {
       kind: "chatMessage",
       assignmentId: "a-1",
+      // #1809 起 chatMessage 带 jobId，仍然不发短信
+      jobId: "job-1",
+    });
+    // #1778 的六个新 kind：只写站内通知，不发短信（触发点由后续子票接，
+    // 短信白名单仍只有 newJobAvailable 与 evidenceRejected）。
+    await h.notifier.publish("requester-1", {
+      kind: "variationProposed",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
+    await h.notifier.publish("worker-1", {
+      kind: "variationResponded",
+      jobId: "job-1",
+      assignmentId: "a-1",
+      approved: true,
+    });
+    // #1780：拒绝（approved: false）同样只写站内通知，不发短信
+    await h.notifier.publish("worker-1", {
+      kind: "variationResponded",
+      jobId: "job-1",
+      assignmentId: "a-1",
+      approved: false,
+    });
+    await h.notifier.publish("requester-1", {
+      kind: "disputeOpened",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
+    await h.notifier.publish("requester-1", {
+      kind: "disputeResolved",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
+    await h.notifier.publish("worker-1", {
+      kind: "credentialReviewed",
+      credentialId: "cred-1",
+      verified: false,
+    });
+    await h.notifier.publish("requester-1", {
+      kind: "assignmentAbandoned",
+      jobId: "job-1",
+      assignmentId: "a-1",
     });
 
     expect(h.sms.sent).toEqual([]);
-    expect(h.inner.items).toHaveLength(4);
+    expect(h.inner.items).toHaveLength(11);
   });
 
   describe("短信侧失败不拖垮站内通知", () => {

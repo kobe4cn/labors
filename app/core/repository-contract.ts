@@ -2064,6 +2064,40 @@ export function repositoryContract(
       });
     });
 
+    it("验收提醒尝试次数持久化在库里：新 Grab 读回没有该键；transitionAssignment 写 2 读回 2，再写 0 读回没有该键（#1533 拆 3/4）", async () => {
+      const job = await repo.saveJob(newJob(9));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      expect("acceptanceReminderAttempts" in claimed).toBe(false);
+      expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
+
+      // 过期提醒同款（#1533）：条件更新带上该键写入，读回 2
+      const withAttempts: Assignment = {
+        ...claimed,
+        acceptanceReminderAttempts: 2,
+      };
+      const reminded = await repo.transitionAssignment(
+        withAttempts,
+        preconditionOf("grabbed", claimed),
+      );
+      expect(reminded).toEqual(withAttempts);
+      expect(await repo.getAssignment(claimed.id)).toEqual(reminded);
+
+      // 不带该键写 0：列写回 0，读回不放键（与旧 Assignment 形态对齐）
+      const zeroed: Assignment = {
+        ...reminded!,
+        acceptanceReminderAttempts: 0,
+      };
+      const cleared = await repo.transitionAssignment(
+        zeroed,
+        preconditionOf("grabbed", reminded!),
+      );
+      // toEqual 把显式 0 和缺键视为不同：写 0 后断言「无键」，不用 toEqual
+      expect("acceptanceReminderAttempts" in cleared!).toBe(false);
+      const readBack = await repo.getAssignment(claimed.id);
+      expect(readBack).toBeDefined();
+      expect("acceptanceReminderAttempts" in readBack!).toBe(false);
+    });
+
     it("transitionAssignment 还要满足 rejections 条数：状态转回原值（Rework ABA）时旧快照推不动", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");

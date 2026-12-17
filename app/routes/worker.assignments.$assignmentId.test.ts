@@ -5001,6 +5001,100 @@ describe("/worker/assignments/:assignmentId loader：被拒 Variation 与退出�
   });
 });
 
+describe("/worker/assignments/:assignmentId loader：已批准 Variation（#1780）", () => {
+  beforeEach(() => {
+    // loader 的最新一条 Variation 判定与 Core 用 FakeClock：两边钉在
+    // 同一起点（写法同上面的被拒 Variation describe）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("最后一条已批准且 checkedIn：approvedVariation 带 formatNzd 的金额", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { approvedVariation: { amount: string } | null };
+
+    // 金额在服务端格式化（组件不格式化金额），en 为 NZ$50.00。
+    expect(result.approvedVariation).toEqual({ amount: "NZ$50.00" });
+  });
+
+  it("批准后又提了一条新的（最后一条 pending）：approvedVariation 为 null", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 2000,
+      note: { text: "Also repaint the fence", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { approvedVariation: { amount: string } | null };
+
+    expect(result.approvedVariation).toBeNull();
+  });
+
+  it("最后一条被拒：approvedVariation 为 null", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { approvedVariation: { amount: string } | null };
+
+    expect(result.approvedVariation).toBeNull();
+  });
+
+  it("不是 checkedIn（批准后已提交完工）：approvedVariation 为 null", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    await marketplace.submitCompletionEvidence("worker-1", checkedIn.id, {
+      photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+      note: { text: "All done.", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { approvedVariation: { amount: string } | null };
+
+    expect(result.approvedVariation).toBeNull();
+  });
+});
+
 describe("/worker/assignments/:assignmentId loader：自己的评分（#589）", () => {
   it("accepted 未评分：myRating 为 null；经 action 提交 4 后为 4", async () => {
     const { loader, action, commitLogin, marketplace } = await loadAssignment();
@@ -5205,6 +5299,9 @@ function renderPage(
       translatedNote?: string;
     } | null;
     rejectedVariation?: boolean;
+    /** #1780 最后一条 Variation 已批准（checkedIn 才下发）：缺省 null
+     * （不渲染「已批准」卡片）。 */
+    approvedVariation?: { amount: string } | null;
     withdrawCallOutFee?: string | null;
     abandonSeverity?: "light" | "heavy" | "afterStart" | null;
     address?: {
@@ -5269,6 +5366,7 @@ function renderPage(
             lastRejection: hydration.lastRejection ?? null,
             pendingVariation: hydration.pendingVariation ?? null,
             rejectedVariation: hydration.rejectedVariation ?? false,
+            approvedVariation: hydration.approvedVariation ?? null,
             withdrawCallOutFee: hydration.withdrawCallOutFee ?? null,
             abandonSeverity: hydration.abandonSeverity ?? null,
             address:
@@ -5739,6 +5837,74 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
     expect(html).toContain("Variation rejected");
     expect(html).toContain("No Call-out Fee is paid for withdrawing.");
     expect(html).toContain("Withdraw without penalty");
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：已批准 Variation 卡片（#1780）", () => {
+  /** 加载路由模块后按 hydration 最小形状渲染（renderPage 共用）。 */
+  async function renderApprovedPage(
+    hydration: Parameters<typeof renderPage>[1],
+  ) {
+    const { Page } = await loadAssignment();
+    return renderPage(Page, hydration);
+  }
+
+  /** 文字等于 text 的 <h3> 个数（元素级断言，#1101：整段 HTML 搜字
+   *  区分不出与其他卡的标题）。 */
+  function h3Count(html: string, text: string): number {
+    return [...html.matchAll(/<h3[^>]*>([^<]*)<\/h3>/g)].filter(
+      (match) => match[1]!.trim() === text,
+    ).length;
+  }
+
+  it("checkedIn 最后一条已批准：恰有一个「Variation 已批准」标题，金额照 loader 下发显示", async () => {
+    const html = await renderApprovedPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      approvedVariation: { amount: "NZ$50.00" },
+    });
+
+    expect(h3Count(html, "Variation 已批准")).toBe(1);
+    expect(html).toContain("NZ$50.00");
+    // 已批准时既无待批准卡片也无被拒卡片。
+    expect(h3Count(html, "Variation 待批准")).toBe(0);
+    expect(h3Count(html, "Variation 已被拒绝")).toBe(0);
+  });
+
+  it("最后一条 pending（批准后又提了一条）：待批准卡片在，「已批准」标题不出现", async () => {
+    const html = await renderApprovedPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      approvedVariation: null,
+      pendingVariation: { amount: "NZ$20.00", note: "需要重刷围栏" },
+    });
+
+    expect(h3Count(html, "Variation 待批准")).toBe(1);
+    expect(h3Count(html, "Variation 已批准")).toBe(0);
+  });
+
+  it("最后一条被拒：被拒卡片在，「已批准」标题不出现", async () => {
+    const html = await renderApprovedPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      approvedVariation: null,
+      rejectedVariation: true,
+      withdrawCallOutFee: null,
+    });
+
+    expect(h3Count(html, "Variation 已被拒绝")).toBe(1);
+    expect(h3Count(html, "Variation 已批准")).toBe(0);
+  });
+
+  it("英文标题（en）：「Variation approved」恰有一个", async () => {
+    const html = await renderApprovedPage({
+      status: "checkedIn",
+      lang: "en",
+      approvedVariation: { amount: "NZ$50.00" },
+    });
+
+    expect(h3Count(html, "Variation approved")).toBe(1);
+    expect(h3Count(html, "Variation 已批准")).toBe(0);
   });
 });
 

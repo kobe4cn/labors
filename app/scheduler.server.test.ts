@@ -4,12 +4,14 @@ import type { AdvanceScheduler } from "./advance-scheduler.server";
 import { JOB_OPENED_CHANNEL } from "./db/job-events";
 import { createServerPool } from "./db/repository.server";
 import {
+  applyBootResult,
   awaitListenerReady,
   bootScheduler,
   bootSchedulerWithListener,
   checkDatabase,
   createShutdown,
   parseAdvanceIntervalMs,
+  SCHEDULER_DB_CHECK_TIMEOUT_MS,
   startScheduler,
 } from "./scheduler.server";
 import {
@@ -179,31 +181,72 @@ describe("startScheduler", () => {
 });
 
 describe("checkDatabase", () => {
-  /** 把 log 的调用拼成一段文本，供「不含连接串和密码」断言用。 */
-  function loggedText(log: ReturnType<typeof vi.fn>): string {
-    return log.mock.calls.map((call) => call.map(String).join(" ")).join("\n");
-  }
-
   // 沙箱里的 PG 可能是 trust 认证，密码错误也能连上，所以失败的用例不能
-  // 只靠它——这条不依赖 PG：端口 1 上没有服务，连接被立刻拒绝。
-  it("连不上数据库（端口拒绝）：返回 false，日志不含连接串和密码", async () => {
+  // 只靠它——这条不依赖 PG：端口 1 上没有服务，连接被立刻拒绝。用
+  // 127.0.0.1 不用 localhost：后者可能得到 message 为空的 AggregateError。
+  it("连不上数据库（端口拒绝）：返回 false，只记一行、文案固定、恰好 1 次", async () => {
     const url = "postgres://u:p@127.0.0.1:1/x";
     const pool = createServerPool(url);
     const log = vi.fn();
     try {
       await expect(checkDatabase(pool, log)).resolves.toBe(false);
-      const logged = loggedText(log);
-      expect(logged).toContain("连库检查失败");
-      // 连接串含密码：日志里不能出现整串，也不能单独漏出密码（p@…）。
-      expect(logged).not.toContain(url);
-      expect(logged).not.toContain("p@");
+      // 一行日志（#1742）：整条文案固定、恰好 1 次、不含换行。固定文案
+      // 本身只含 name 和 message——连接串和密码（p@…）都进不来。
+      expect(log).toHaveBeenCalledTimes(1);
+      const line = String(log.mock.calls[0]?.[0] ?? "");
+      expect(line).toBe("[scheduler] 连库检查失败：Error: connect ECONNREFUSED 127.0.0.1:1");
+      expect(line).not.toContain("\n");
     } finally {
       await pool.end();
     }
   });
 
-  // 连真实 PG 的两条（连接成功 / 密码错误）按 #129 的守卫放在
+  it("SELECT 1 带查询超时：默认取 SCHEDULER_DB_CHECK_TIMEOUT_MS，可用第 3 个参数覆盖", async () => {
+    const query = vi.fn().mockResolvedValue(undefined);
+    await expect(checkDatabase({ query }, vi.fn())).resolves.toBe(true);
+    expect(query).toHaveBeenNthCalledWith(1, {
+      text: "SELECT 1",
+      query_timeout: SCHEDULER_DB_CHECK_TIMEOUT_MS,
+    });
+    await expect(checkDatabase({ query }, vi.fn(), 123)).resolves.toBe(true);
+    expect(query).toHaveBeenNthCalledWith(2, { text: "SELECT 1", query_timeout: 123 });
+  });
+
+  // 连真实 PG 的三条（连接成功 / 密码错误 / 查询卡住）按 #129 的守卫放在
   // db/postgres-repository.test.ts。
+});
+
+describe("applyBootResult（#1742：CLI 的启动结果接线）", () => {
+  /** 形状照 applyBootResult 参数的最小接口：注入假 proc，不用真 process。 */
+  function makeProc(): {
+    proc: {
+      exitCode?: number | string | null;
+      on(signal: "SIGTERM" | "SIGINT", fn: (signal: string) => unknown): unknown;
+    };
+    on: ReturnType<typeof vi.fn>;
+  } {
+    const on = vi.fn();
+    return { proc: { exitCode: undefined, on }, on };
+  }
+
+  it("结果带 exitCode：设 proc.exitCode，不注册信号", () => {
+    const { proc, on } = makeProc();
+    applyBootResult({ exitCode: 1 }, proc);
+    expect(proc.exitCode).toBe(1);
+    expect(on).not.toHaveBeenCalled();
+  });
+
+  it("结果带 shutdown：SIGTERM 和 SIGINT 都注册到同一个 shutdown", () => {
+    const { proc, on } = makeProc();
+    const shutdown = async (_signal: string): Promise<void> => {};
+    applyBootResult({ shutdown }, proc);
+    expect(on).toHaveBeenCalledTimes(2);
+    expect(on).toHaveBeenNthCalledWith(1, "SIGTERM", shutdown);
+    expect(on).toHaveBeenNthCalledWith(2, "SIGINT", shutdown);
+    // 两次拿到的是同一个引用：第二个信号由 createShutdown 的幂等标志挡。
+    expect(on.mock.calls[0]?.[1]).toBe(shutdown);
+    expect(on.mock.calls[1]?.[1]).toBe(shutdown);
+  });
 });
 
 describe("bootScheduler（#788：CLI 的启动分支）", () => {

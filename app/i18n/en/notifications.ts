@@ -1,7 +1,9 @@
 // 英文字典，通知列表页（#654，站内通知 4b）：/requester/notifications 与
 // /worker/notifications 共用。带 jobId 的事件文案插 Job 标题，标题用双引号
 // 括住（#1184：引号写在模板里，取不到标题由服务端回落插编号时同样带引号），
-// chatMessage 只插 Assignment 编号；不含电话、地址、聊天正文（#27 的红线）。
+// chatMessage 带标题的文案见 chatMessageWithTitle（#1785），旧行（没有
+// jobId）与取不到标题时回落 chatMessage（插 Assignment 编号）；不含电话、
+// 地址、聊天正文（#27 的红线）。
 // notifications.bell.labelWithCount（#836）是 Worker 顶栏铃铛的 aria-label；
 // 没有未读时复用 common.ui.notifications，不另写一份。
 const en = {
@@ -24,6 +26,29 @@ const en = {
   "notifications.event.jobAccepted": 'Job "{title}" has been accepted.',
   "notifications.event.chatMessage":
     "New chat message on assignment {id}.",
+  // #1785：chatMessage 自 #1809 起带 jobId，查到标题时用这条文案；旧的
+  // chatMessage 键留给没有 jobId 的旧行与取不到标题时的回落。
+  "notifications.event.chatMessageWithTitle":
+    'New chat message on job "{title}".',
+  // 站内通知基建（#1778，#1534 拆 1/9）：六类新事件。Variation /
+  // Dispute / Credential 按译名表保留英文；Credential 文案不带类型名、
+  // 执照号和照片，所有文案不带电话、地址、聊天正文和金额（#27 红线）。
+  "notifications.event.variationProposed":
+    'A Variation has been proposed for job "{title}". Please review it.',
+  "notifications.event.variationRespondedApproved":
+    'The Variation for job "{title}" was approved.',
+  "notifications.event.variationRespondedRejected":
+    'The Variation for job "{title}" was rejected.',
+  "notifications.event.disputeOpened":
+    'A Dispute has been opened for job "{title}"; an Operator will decide.',
+  "notifications.event.disputeResolved":
+    'The Dispute for job "{title}" has been resolved.',
+  "notifications.event.credentialReviewedVerified":
+    "Your Credential has been verified.",
+  "notifications.event.credentialReviewedRejected":
+    "Your Credential was rejected. Please update it and submit it again.",
+  "notifications.event.assignmentAbandoned":
+    'The assignment for job "{title}" was abandoned and the job is open to grab again.',
   "notifications.unread": "Unread: {count}",
   "notifications.bell.labelWithCount": "Notifications ({count} unread)",
   "notifications.empty.title": "No notifications",

@@ -25,6 +25,8 @@ import { createS3Client, S3PhotoStore } from "../../app/photos/s3-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
 import { PostgresDisputeStore } from "../../app/db/postgres-dispute-store";
 import { PostgresWarrantyClaimStore } from "../../app/db/postgres-warranty-claim-store";
+import { PostgresNotifier } from "../../app/db/postgres-notifier";
+import { SmsNotifier } from "../../app/core/sms-notifier";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
@@ -85,6 +87,35 @@ export function marketplace() {
       sms: new FakeSmsSender(),
     }),
   );
+}
+
+/**
+ * 站内通知真实落库的 Marketplace（#1780）：同 marketplace()，但 notifier
+ * 照生产组装（app/core/marketplace.server.ts）用 SmsNotifier 包
+ * PostgresNotifier——通知写进同一个库，Worker 的通知页读得到；短信出口
+ * 是 FakeSmsSender，一并返回给调用方断言「没发短信」。用于批准 Variation
+ * 这类要网关、UI 走不到、又要看站内通知的步骤。
+ */
+export function marketplaceWithInbox() {
+  const clock = { now: () => new Date() };
+  const sms = new FakeSmsSender();
+  const notifier = new SmsNotifier({
+    inner: new PostgresNotifier(pool),
+    sms,
+    users: repo,
+    clock,
+  });
+  const commands = withInstantPayment(
+    createMarketplace({
+      clock,
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier,
+      photos: e2ePhotoStore(),
+      sms,
+    }),
+  );
+  return { commands, sms };
 }
 
 // 指向外部服务桩的 Stripe 网关（#1573）：advanceRefunds() 每次调用都取

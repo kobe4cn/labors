@@ -54,9 +54,11 @@ export interface NotificationsPageData {
 }
 
 /**
- * 事件里取 Job 标题用的 jobId（#1052）：带 jobId 的 7 种事件返回
- * event.jobId，chatMessage 只带 assignmentId、返回 undefined。穷尽
- * switch，新 kind 漏写时 typecheck 报错。
+ * 事件里取 Job 标题用的 jobId（#1052、#1785）：带 jobId 的事件返回
+ * event.jobId——chatMessage 自 #1809 起也带 jobId（旧行可能没有）；
+ * credentialReviewed 只带 credentialId（资质页自己展示状态，文案不插
+ * 标题，#1778），返回 undefined。穷尽 switch，新 kind 漏写时 typecheck
+ * 报错。
  */
 function jobIdForTitle(event: NotificationEvent): string | undefined {
   switch (event.kind) {
@@ -68,8 +70,15 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "jobPaymentSucceeded":
     case "evidenceRejected":
     case "paymentVerificationRequired":
+    case "variationProposed":
+    case "variationResponded":
+    case "disputeOpened":
+    case "disputeResolved":
+    case "assignmentAbandoned":
       return event.jobId;
     case "chatMessage":
+      return event.jobId;
+    case "credentialReviewed":
       return undefined;
   }
 }
@@ -77,7 +86,9 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
 /**
  * 一条通知的文案：带 jobId 的事件插 Job 标题（titles 里取不到时回落
  * 编号——Job 已删除等脏数据、取标题的查询失败都不能让整页 500）；
- * chatMessage 只带 assignmentId，插 Assignment 编号。穷尽 switch。
+ * chatMessage 带 jobId 且查到标题时也插标题（#1785），旧行（没有
+ * jobId）与取不到标题的行回落到插 Assignment 编号的旧文案。穷尽
+ * switch。
  */
 function textFor(
   event: NotificationEvent,
@@ -96,11 +107,31 @@ function textFor(
     case "jobPaymentSucceeded":
     case "evidenceRejected":
     case "paymentVerificationRequired":
+    case "variationProposed":
+    case "variationResponded":
+    case "disputeOpened":
+    case "disputeResolved":
+    case "assignmentAbandoned":
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);
-    case "chatMessage":
+    case "chatMessage": {
+      // #1785：查到标题才换带标题的文案；回落不能照搬上面
+      // titles.get(jobId) ?? jobId 的写法——那会把回落文案插成 Job
+      // 编号，旧行语义是插 Assignment 编号。
+      const title =
+        event.jobId === undefined ? undefined : titles.get(event.jobId);
+      if (title !== undefined) {
+        return t(lang, "notifications.event.chatMessageWithTitle")
+          .split("{title}")
+          .join(title);
+      }
       return template.split("{id}").join(event.assignmentId);
+    }
+    // credentialReviewed 没有占位符（不带类型名、执照号和照片，
+    // #1778）：直接出文案。
+    case "credentialReviewed":
+      return template;
   }
 }
 

@@ -3,10 +3,11 @@
 // string> 强制齐全）。术语照统一译名：Job → 工单、Grab → 抢单。
 // 带 jobId 的事件插 Job 标题，标题用「」括住、标题两侧不加空格
 //（#1184：引号写在模板里，取不到标题由服务端回落插编号时同样带引号），
-// chatMessage 只插 Assignment 编号（编号本身可区分）；验收 / 完工凭证 /
-// 聊天消息沿用 common.status / chat 的译法。notifications.bell.labelWithCount
-// （#836）是 Worker 顶栏铃铛的 aria-label（括号用全角）；没有未读时复用
-// common.ui.notifications，不另写一份。
+// chatMessage 带标题的文案见 chatMessageWithTitle（#1785），旧行（没有
+// jobId）与取不到标题时回落 chatMessage、只插 Assignment 编号（编号本身
+// 可区分）；验收 / 完工凭证 / 聊天消息沿用 common.status / chat 的译法。
+// notifications.bell.labelWithCount（#836）是 Worker 顶栏铃铛的 aria-label
+//（括号用全角）；没有未读时复用 common.ui.notifications，不另写一份。
 import enNotifications from "../en/notifications";
 
 const zhCN: Record<keyof typeof enNotifications, string> = {
@@ -27,6 +28,21 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
     "工单「{title}」付款需要验证，未能发布。请到「付款方式」重新绑定，完成后重新发布工单。",
   "notifications.event.jobAccepted": "工单「{title}」已验收。",
   "notifications.event.chatMessage": "工单 {id} 有新的聊天消息。",
+  // #1785：chatMessage 自 #1809 起带 jobId，查到标题时用这条文案；旧的
+  // chatMessage 键留给没有 jobId 的旧行与取不到标题时的回落。
+  "notifications.event.chatMessageWithTitle": "工单「{title}」有新的聊天消息。",
+  // 站内通知基建（#1778，#1534 拆 1/9）：六类新事件。术语照译名表：
+  // Variation / Dispute / Credential 保留英文（不用「争议」），Operator
+  // 译「运营」。Credential 文案不带类型名、执照号和照片；已通过 / 被驳回
+  // 沿用 worker.credentials 的说法。
+  "notifications.event.variationProposed": "工单「{title}」有一项新的 Variation，请查看。",
+  "notifications.event.variationRespondedApproved": "工单「{title}」的 Variation 已批准。",
+  "notifications.event.variationRespondedRejected": "工单「{title}」的 Variation 已拒绝。",
+  "notifications.event.disputeOpened": "工单「{title}」已开 Dispute，由运营裁决。",
+  "notifications.event.disputeResolved": "工单「{title}」的 Dispute 已裁决完毕。",
+  "notifications.event.credentialReviewedVerified": "你的 Credential 已通过核验。",
+  "notifications.event.credentialReviewedRejected": "你的 Credential 已被驳回，请更新后重新提交。",
+  "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",

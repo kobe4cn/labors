@@ -374,6 +374,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     const fee = callOutFeeFor(job, assignment);
     withdrawCallOutFee = fee === 0 ? null : formatNzd(fee, lang);
   }
+  // 最后一条 Variation 已批准（#1780）：与被拒卡片同一规则只在
+  // checkedIn 显示（本票 decided 评论）；批准是终态，没有 pending
+  // 超时那层口径。只用已加载的 assignment，不加查库。金额在服务端
+  // formatNzd（组件不格式化金额）。
+  const latestVariation = assignment.variations.at(-1);
+  const approvedVariation =
+    assignment.status === "checkedIn" && latestVariation?.status === "approved"
+      ? { amount: formatNzd(latestVariation.amount, lang) }
+      : null;
   // 放弃档位（#631 Abandonment 6/9）：确认文案按「现在离 Time Window 开始
   // 多久」分三档，服务端算好下发（不用浏览器时间）；只有 grabbed /
   // checkedIn 可放弃（其余状态 null，页面不渲染放弃入口）。有待批准的
@@ -528,6 +537,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     warrantyClaims,
     pendingVariation,
     rejectedVariation,
+    approvedVariation,
     withdrawCallOutFee,
     abandonSeverity,
     address,
@@ -1370,7 +1380,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -2045,6 +2055,21 @@ export default function WorkerAssignmentPage() {
               )}
             </p>
           </div>
+        </Card>
+      )}
+      {/* 已批准的 Variation（#1780）：与被拒卡片同一规则只在 checkedIn
+          显示（本票 decided 评论），金额由 loader formatNzd。 */}
+      {approvedVariation && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.variation.approved.title")}
+          </h3>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.variation.approved.amountLabel")}
+            <span className="ml-2 text-foreground tabular-nums">
+              {approvedVariation.amount}
+            </span>
+          </p>
         </Card>
       )}
       {/* 提出 Variation（#399）：仅 checkedIn 且没有待批准项；普通表单，

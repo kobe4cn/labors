@@ -4,7 +4,13 @@
 // 隐私数据：错误消息只用 code，不带输入原文。纯 TS，不 import 数据库
 // （ADR 0005）。
 
-import type { Clock, PhotoStore, Repository, WorkerCredential } from "./ports";
+import type {
+  Clock,
+  Notifier,
+  PhotoStore,
+  Repository,
+  WorkerCredential,
+} from "./ports";
 import { DuplicatePendingCredentialError } from "./ports";
 import { putPhoto, type PhotoUpload } from "./marketplace/context";
 
@@ -202,6 +208,8 @@ export async function applyForCredential(
 export interface CredentialReviewDeps {
   repo: Repository;
   clock: Clock;
+  /** 审核出结果后的站内通知渠道（#1782）：可选，路由层注入，不发短信。 */
+  notifier?: Notifier;
 }
 
 /** Operator 的审核决定：通过必须带到期时间，驳回不带。 */
@@ -250,7 +258,28 @@ export async function reviewWorkerCredential(
       );
     }
   }
-  return deps.repo.reviewCredential(id, review);
+  const result = await deps.repo.reviewCredential(id, review);
+  // not-found / not-pending：记录没改，也不发通知。
+  if (!result.ok) {
+    return result;
+  }
+  // 通知写入失败不影响审核结果（决定同 shared.ts 的 jobAccepted）：
+  // 只记一条日志，不打错误文本，不再抛出。
+  if (deps.notifier) {
+    try {
+      await deps.notifier.publish(result.credential.workerId, {
+        kind: "credentialReviewed",
+        credentialId: result.credential.id,
+        verified: result.credential.status === "verified",
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(
+        `notification credentialReviewed ${result.credential.id}: ${errorName}`,
+      );
+    }
+  }
+  return result;
 }
 
 /**

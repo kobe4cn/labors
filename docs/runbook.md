@@ -67,7 +67,10 @@ npm run db:purge-locations
 - **在哪个环境、怎么执行**：在带开发依赖的仓库检出里执行（`npm ci`
   之后）——生产镜像只有 `build/` 和生产依赖，没有 `tsx` 和 `app/`
   源码，容器里跑不了。`DATABASE_URL` 指向目标库，跑法同
-  `npm run db:migrate`；清理本身可以带 `NODE_ENV=production` 运行。
+  `npm run db:migrate`；对生产库连接串要带 `?sslmode=no-verify`（RDS
+  强制 TLS 而代码不校验证书，不能写成 `sslmode=require`，拼法见
+  `infra/README.md`「DATABASE_URL 与 TLS」）。清理本身可以带
+  `NODE_ENV=production` 运行。
   没设 `DATABASE_URL` 时脚本会读仓库检出里的 `.env`，执行前先确认
   指向的是哪个库。
 - **建议的触发方式**：主机 cron 或部署平台的定时任务，建议每天一次。
@@ -107,7 +110,7 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 
 | 变量 | 用途 | 格式 | 由谁提供 | 读它的进程 | 缺失 / 不合规时的表现 |
 | --- | --- | --- | --- | --- | --- |
-| `DATABASE_URL` | PostgreSQL 连接串：Web 全部读写、迁移、调度推进 | postgres:// 开头的连接串 | 部署平台的数据库服务 | 两者 | Web 启动即失败（#1711）；调度进程组装报错、退出码 1 |
+| `DATABASE_URL` | PostgreSQL 连接串：Web 全部读写、迁移、调度推进 | postgres:// 开头的连接串，生产连 RDS 带 `?sslmode=no-verify` | 部署平台的数据库服务 | 两者 | Web 启动即失败（#1711）；调度进程组装报错、退出码 1 |
 | `SESSION_SECRET` | 登录会话 cookie（labors_session）的签名密钥 | 随机串（自生成） | 自生成（命令见下） | 仅 Web | 没配或等于开发回退密钥：启动即失败（#1711） |
 | `APP_ORIGIN` | 站点公网来源：同源校验与安全跳转的规范来源 | 纯 origin，形如 https://host（不带路径、查询、userinfo，结尾带 / 也不行） | 自己（域名定下后） | 仅 Web；构建镜像时还要用 `--build-arg` 传同一个值 | 没配或不是纯 origin：启动即失败（#1711）；构建时 `npm run build` 读 `react-router.config.ts` 也会拒绝非纯 origin，构建直接失败 |
 | `HOST` | react-router-serve 的监听地址 | 主机名 | 自己 / 编排平台 | 仅 Web | 可选，不配监听全部网卡 |
@@ -173,7 +176,9 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
   申请 dev key，不用生产的。
 - **内容翻译**：Google Cloud 控制台启用 Translation API 后签发 API
   key；dev 另申请、设用量上限的 key。
-- **数据库**：编排平台的 PostgreSQL 服务给连接串（`db:migrate` 也用它）。
+- **数据库**：编排平台的 PostgreSQL 服务给连接串（`db:migrate` 也用它）；
+  生产连接串带 `?sslmode=no-verify`（拼法见 `infra/README.md`
+  「DATABASE_URL 与 TLS」）。
 - **`APP_ORIGIN`**：域名定下后自己定，注入生产环境；同一个值还要在
   构建镜像时 `docker build --build-arg APP_ORIGIN=https://host .` 传入
   （写进 `allowedActionOrigins`，与运行时同源校验一致）。**build-arg
@@ -397,6 +402,38 @@ npm run operator:create -- +6421xxxxxxx "姓名" finance
   `/operator/jobs`；`finance` 权限另能开打款页 `/operator/payouts`，
   `general` 打开是 403。
 
+## 告警总表
+
+全部 CloudWatch 告警的索引：告警名（`…` 是 `${var.project}-${var.environment}-`
+前缀）→ 含义 → 第一步处理 → 所在 tf 文件。告警都经同一个 SNS 主题发
+邮件，触发与恢复各发一封，订阅与确认邮件见
+[「运维告警（ops-alert）」](#运维告警ops-alert)；ops-alert 各 key 的
+完整说明见[「运维告警（ops-alert）」](#运维告警ops-alert)一节的对应小节。
+
+| 告警名 | 含义 | 第一步处理 | 所在 tf 文件 |
+| --- | --- | --- | --- |
+| `…-ops-alert-payment-failed-refund-error` | 付款失败后的自动全额退款抛错 | [小节](#告警-ops-alert-payment-failed-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-failed-refunded` | 付款失败后钱又到账，已自动全额退回 | [小节](#告警-ops-alert-payment-failed-refunded)：不用处理，留作对账证据 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-fallback-mismatch` | 无 intent 时按事件补写，金额/币种/customer 对不上 | [小节](#告警-ops-alert-payment-fallback-mismatch)：到 Stripe 后台核对，不是本单的钱原路退款 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-intent-mismatch` | webhook 回传的 intent 与本单付款记录对不上 | [小节](#告警-ops-alert-payment-intent-mismatch)：按 `intentId` 到 Stripe 后台确认归属，扣错的原路退款 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-intent-replay-conflict` | 重放补存 intent 被别的写入方抢先 | [小节](#告警-ops-alert-payment-intent-replay-conflict)：核对已存 intent 与本单状态一致就不用处理 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-intent-replay-error` | 重放调网关或落库的其他错误 | [小节](#告警-ops-alert-payment-intent-replay-error)：按 `error=` 看原因，持续出现再人工介入 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-intent-replay-expired` | 重放窗口过了还没补存成功，已停止重放 | [小节](#告警-ops-alert-payment-intent-replay-expired)：到 Stripe 后台按 jobId 找意图，人工补记推进或标失败 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-reconcile-amount-mismatch` | 超时对账找回的意图金额与付款记录不一致 | [小节](#告警-ops-alert-payment-reconcile-amount-mismatch)：核对实际金额与归属，多收的人工退回 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-reconcile-error` | 超时对账推进抛错 | [小节](#告警-ops-alert-payment-reconcile-error)：按 `error=` 看原因，每轮都出现要人工介入 | `infra/monitoring.tf` |
+| `…-ops-alert-payment-reconcile-no-intent` | 超时对账时记录与网关都没有已扣款的意图 | [小节](#告警-ops-alert-payment-reconcile-no-intent)：确认没扣款就让它走正常的过期失败 | `infra/monitoring.tf` |
+| `…-ops-alert-scheduler-health-error` | 健康检查命令自己抛错（多半连不上库） | [小节](#告警-ops-alert-scheduler-health-error)：先查数据库连通性与迁移 | `infra/monitoring.tf` |
+| `…-ops-alert-scheduler-unhealthy` | 调度进程没在推进（连续 2 次不健康） | [小节](#告警-ops-alert-scheduler-unhealthy)：看 scheduler 任务数与 `system_state.last_advanced_at` | `infra/monitoring.tf` |
+| `…-ops-alert-stripe-collection-disabled` | 收款开关因配置错误被关掉 | [小节](#告警-ops-alert-stripe-collection-disabled)：按 `reason=` 换上正确的 live 密钥并重启 | `infra/monitoring.tf` |
+| `…-ops-alert-stripe-webhook-signature-invalid` | webhook 签名验证失败（阈值 10，零星几行多半是扫描器） | [小节](#告警-ops-alert-stripe-webhook-signature-invalid)：持续出现时核对 `STRIPE_WEBHOOK_SECRET` | `infra/monitoring.tf` |
+| `alb-5xx-ratio` | 5xx 占请求量比例连续 2 轮超阈值 | [小节](#告警-alb-5xx-ratio)：先区分 ELB 5xx（入口层）与 target 5xx（应用报错） | `infra/monitoring-alb.tf` |
+| `alb-unhealthy-hosts` | 有 target 连续 5 分钟不健康 | [小节](#告警-alb-unhealthy-hosts)：先查库与 Web 日志里的 `[healthz]` 失败行 | `infra/monitoring-alb.tf` |
+| `alb-no-healthy-hosts` | 健康 target 少于 1，整站请求会 5xx | [小节](#告警-alb-no-healthy-hosts)：查库、ECS 服务事件，必要时回滚最近部署 | `infra/monitoring-alb.tf` |
+| `scheduler-health-missing` | 健康检查 15 分钟没有输出（规则没跑或 RunTask 失败） | [「调度进程健康检查（#790）」](#调度进程健康检查790)的「无输出」条：查 EventBridge 规则与 RunTask | `infra/monitoring-scheduler.tf` |
+| `rds-free-storage-low` | 剩余存储低于初始分配的 20% | [小节](#告警-rds-free-storage-low)：看 FreeStorageSpace 增长趋势，接近扩容上限提前扩容 | `infra/monitoring-rds.tf` |
+| `rds-cpu-high` | CPU 平均连续 15 分钟高于 80% | [小节](#告警-rds-cpu-high)：看 Performance Insights 定位慢查询 | `infra/monitoring-rds.tf` |
+| `rds-connections-high` | 连接数高于估算 max_connections 的 80% | [小节](#告警-rds-connections-high)：数 Web 任务 × Pool 连接 + 调度进程，与 max_connections 核对 | `infra/monitoring-rds.tf` |
+
 ## 运维告警（ops-alert）
 
 服务端异常告警走 CloudWatch：代码里每个 `opsAlert("<key>")`（
@@ -578,6 +615,51 @@ target 组里出现了不健康 target，连续 5 分钟没恢复（容忍滚动
 第一步处理：同上先查库和 Web 日志里的 `[healthz]` 失败行；库正常的话
 看 ECS 服务事件——是不是部署卡住（新任务没通过健康检查）或任务数掉
 到 0，必要时回滚最近的部署。
+
+## RDS 告警（#1743）
+
+数据库（RDS PostgreSQL，`infra/rds.tf`）的存储、CPU、连接数告警在
+`infra/monitoring-rds.tf`，走与 ops-alert 同一个 SNS 主题发邮件，触发与
+恢复各发一封；订阅与确认邮件见[「运维告警（ops-alert）」](#运维告警ops-alert)
+一节，这里不重复。全部告警的索引见[「告警总表」](#告警总表)。
+三条告警缺数据都按 missing（不算违规）处理：实例停了、删了这三条不会
+响，那种「整站不可用」的情况由 ALB 的两条健康告警兜住。
+
+### 告警 `rds-free-storage-low`
+
+剩余存储（FreeStorageSpace）低于初始分配存储的 20%（按
+`db_allocated_storage` 折成字节）。存储开了自动扩容
+（`max_allocated_storage`），但要等剩余不足 10% 才触发扩容，这条 20%
+的告警会先响，留出人工介入的时间；阈值按初始分配算，实际分配涨了阈值
+不跟着漂。
+第一步处理：看 CloudWatch 里 FreeStorageSpace 的增长趋势——平缓下降是
+数据量在涨，接近 `db_max_allocated_storage`（默认 100 GiB）上限就提前
+人工扩容或清理；骤降、反复波动多半是日志或临时表膨胀，到库里查大表、
+长事务与膨胀的索引。
+
+### 告警 `rds-cpu-high`
+
+CPU 平均使用率连续 3 轮（各 5 分钟，共 15 分钟）高于 80%。短尖峰
+（备份、迁移、一次性批量任务）不告警，持续高负载才响。
+第一步处理：看 RDS 的 Performance Insights（或开慢查询日志）定位吃
+CPU 的查询——缺索引、全表扫描、长事务堆积；负载确实来自业务增长就升
+实例规格（换 `db_instance_class` 记得同步 `monitoring-rds.tf` 里连接数
+告警的 max_connections 登记表）。
+
+### 告警 `rds-connections-high`
+
+连接数（DatabaseConnections）高于 max_connections 的 80%。没建参数组，
+max_connections 是 PG 默认公式 `LEAST(DBInstanceClassMemory/9531392, 5000)`，
+但 DBInstanceClassMemory 是扣掉操作系统与 RDS 管理进程后的内存，小规格
+扣得多，不能拿标称内存代入（`db.t4g.micro` 代标称 1 GiB 算出 112，实际
+约 79）。所以 `monitoring-rds.tf` 直接按规格登记 max_connections 再打
+八折：micro 79（推算，阈值 63）、small 191、medium 402（同内存档 t3 的
+第三方实测）。
+上线后第一件事：连上实例跑 `SHOW max_connections;`，与登记值不同就把
+实测值回填进 `rds_max_connections` 再 apply。
+第一步处理：数一下连接从哪来——Web 每个任务的 pg Pool 默认 10 个连接
+×任务数，加上调度进程与 oneoff 任务的连接，与 max_connections 核对；
+连接确实快耗尽就调小 Pool、缩任务数或升实例规格，升规格要同步登记表。
 
 ## Stripe 收款配置（#1180）
 
@@ -1054,44 +1136,63 @@ Worker 收款银行账号的完整账号存在 `worker_bank_accounts` 的密文�
 npm run db:reencrypt-bank-accounts
 ```
 
-- **在哪个环境、怎么执行**：同「定位保存期限清理」一节——在带开发依赖的
-  仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库。对生产库
-  执行**必须**带 `NODE_ENV=production`，并把生产的
-  `BANK_ACCOUNT_ENCRYPTION_KEYS` 放进环境变量：不是生产模式时，密钥没配
-  会静默退回仓库里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，
-  生产 Web 之后读这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
-  `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读仓库检出里的 `.env`，不要
-  依赖它，执行前先确认指向的是哪个库、用的是哪组密钥。Web 进程和调度进程
-  都不跑它。
-
-  **生产库目前还没有执行通路**：RDS 不对公网开放、安全组只放行 ECS 任务
-  （`infra/rds.tf`、`infra/security-groups.tf`），仓库里没有堡垒机或 SSM
-  端口转发；生产镜像又不含 `tsx` 和 `app/` 源码，oneoff 任务也跑不了这条
-  CLI。在 #1759 补上执行通路之前，下面的命令以及「密钥轮换」第 4、5 步
-  对生产库照做不了——不要为此临时放开 RDS 的公网访问或安全组。
-
-  生产密钥**不要在命令行明文写**（会进 shell 历史）：用
-  `secret_admin_principal_arns` 名单里的运维身份登录 AWS，从 Secrets
-  Manager 取一次 secret 的 JSON，两把「钥匙」都用 `jq` 拆出来进环境变量，
-  值不落参数、不落终端：
+- **在哪个环境、怎么执行**：生产用一次性任务（`oneoff_task_definition_family`）
+  run-task（RDS 安全组只放行 ECS 任务，不要为此临时放开 RDS 的公网访问或
+  安全组）。`--overrides` 的 container `command` 写
+  `["node", "build/scheduler/reencrypt-bank-accounts-cli.js"]`——CLI 不读
+  argv，不带参数。完整可复制的命令（占位符照 `infra/outputs.tf` 的输出
+  填，网络配置同「数据库备份与恢复（#1426）」的「连接：一次性任务跑
+  `db:restore-check`」一节）：
 
   ```sh
-  (
-    SECRET_JSON="$(aws secretsmanager get-secret-value \
-      --secret-id <app_secret_arn> \
-      --query SecretString --output text)"
-    DATABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.DATABASE_URL')" \
-    BANK_ACCOUNT_ENCRYPTION_KEYS="$(printf '%s' "$SECRET_JSON" | jq -r '.BANK_ACCOUNT_ENCRYPTION_KEYS')" \
-    NODE_ENV=production npm run db:reencrypt-bank-accounts
-  )
+  aws ecs run-task \
+    --cluster <ecs_cluster_name> \
+    --task-definition <oneoff_task_definition_family> \
+    --launch-type FARGATE \
+    --network-configuration 'awsvpcConfiguration={subnets=[<private_subnet_ids 输出，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}' \
+    --overrides '{
+      "containerOverrides": [
+        {
+          "name": "oneoff",
+          "command": ["node", "build/scheduler/reencrypt-bank-accounts-cli.js"]
+        }
+      ]
+    }'
   ```
 
-  （包在子 shell 里，`SECRET_JSON` 跑完就随子 shell 消失，不留在当前
-  shell。bash / zsh 语法；fish 用户先进 `bash` 再执行。）
+  一次性任务定义的镜像是 `var.image_tag`（`infra/ecs.tf` 的 oneoff 任务
+  定义）：这个 `image_tag` 必须是**已经包含本 CLI 打包产物（#1805）的当前
+  部署 tag**。旧镜像里没有 `build/scheduler/reencrypt-bank-accounts-cli.js`，
+  用旧 tag 跑会因为找不到文件、任务直接失败（日志里是 node 报模块找不到，
+  不是本 CLI 的固定文案）；这时先按 `infra/README.md` 的流程把
+  `image_tag` 更新为含本产物的 tag（推镜像见该文件「首次 apply 顺序」
+  第 4 步）再 `terraform apply`，然后重跑上面的 run-task。
 
-  （`<app_secret_arn>` 是 `terraform output app_secret_arn`，secret 名字
-  是 `${project}/${environment}/app`；名单外的身份会被
-  `infra/secrets.tf` 的 resource policy Deny。）
+  `DATABASE_URL` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 由任务定义从 app secret
+  注入，`NODE_ENV=production` 来自任务定义的 `app_environment`：
+  **不要**在 `--overrides` 的 `environment` 里覆盖这三项，也不要把它们的
+  值写进命令行。secret 里的 `DATABASE_URL` 值本身应已带
+  `?sslmode=no-verify`——上线配置时按 `infra/README.md`
+  「DATABASE_URL 与 TLS」拼进去的，任务原样注入、原样用。看日志
+  （CloudWatch 日志组 `/<project>/<environment>/scheduler` 的
+  `oneoff/oneoff/<任务 id>` 流）与任务起不来时看 `stoppedReason`，照
+  「连接」一节的「看结果」与排查办法。
+
+  打包产物恒按生产模式校验密钥（`vite build` 把 `isProduction()` 静态替换
+  成 `true`，不看 `NODE_ENV`）：`BANK_ACCOUNT_ENCRYPTION_KEYS` 没配、或者
+  列表里任何位置带着仓库公开的开发回退密钥，都在连库前报错、退出码 1，
+  不会静默退回开发回退密钥。一次性任务里 `NODE_ENV`、`DATABASE_URL`、
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 已由任务定义和 secret 固定。只有用 tsx
+  跑源码（开发库从回退密钥迁移，见「开发库注意」；或旧检出里的回填）时
+  才看 `NODE_ENV`：生产库用 tsx 跑**必须**带 `NODE_ENV=production`，否则
+  密钥没配会静默退回开发回退密钥，脚本照样「轮换成功」、退出码 0，生产
+  Web 之后读这些行会整批解密失败、卡住打款。开发库先 `npm run build`（或只
+  `npx vite build -c vite.scheduler.config.ts`）再跑
+  `npm run db:reencrypt-bank-accounts`——跑的是打包产物
+  `build/scheduler/reencrypt-bank-accounts-cli.js`，`DATABASE_URL` 指向
+  目标库，`DATABASE_URL` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读
+  仓库检出里的 `.env`，不要依赖它，执行前先确认指向的是哪个库、用的是
+  哪组密钥。Web 进程和调度进程都不跑它。
 
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
@@ -1129,8 +1230,8 @@ npm run db:reencrypt-bank-accounts
    ```
 
    （连接串和密钥用 `read -s` 读入再 `export`，输入不回显、不进 shell
-   历史；或者照上面「在哪个环境、怎么执行」的 Secrets Manager 片段从密钥
-   管理导出成环境变量，不要写在命令行上。）
+   历史；生产连接串输入时要带 `?sslmode=no-verify`（拼法见
+   `infra/README.md`「DATABASE_URL 与 TLS」）。）
 
    旧版本的输出是 `已回填 x 行，已轮换 y 行，失败 z 行`。失败数不为 0 时
    先按旧版本的 runbook 修正失败行再重跑。
@@ -1180,7 +1281,9 @@ npm run db:reencrypt-bank-accounts
 所有读请求都会排在它后面。迁移用 `npm run db:migrate` 执行（就是
 `drizzle-kit migrate`；drizzle-kit 是 devDependency，生产镜像里没有，所以
 迁移和这条 CLI 一样要在带开发依赖的仓库检出里执行，见「在哪个环境、怎么
-执行」；连接串同样不要写在命令行上），可以通过
+执行」；连接串同样不要写在命令行上；对生产库连接串要带
+`?sslmode=no-verify`——drizzle-kit 读的是同一个 `DATABASE_URL`，拼法见
+`infra/README.md`「DATABASE_URL 与 TLS」），可以通过
 `PGOPTIONS` 给这次连接设 `lock_timeout`，等不到锁就失败退出，而不是把读
 请求堵住：
 
@@ -1217,7 +1320,7 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
    `payout_lines`：用 `5043ea18`（即 `c3e6e08e^`，含 #1721 的回填；当前
    版本已随 `0067` 去掉回填，更早的版本又不认识这张表）。执行环境同
    「部署 0063 之前」第 2 步（取 `5043ea18` 的检出、`npm ci`、连接串和
-   密钥用 `read -s` 读入或照「在哪个环境、怎么执行」从密钥管理导出、带
+   密钥用 `read -s` 读入、带
    `NODE_ENV=production`），不重复。旧版 CLI 认识明文列、按它回填，所以
    必须在 `0067` 删列**之前**跑。滚动部署期间旧实例新建的行可能只写了
    明文、漏了密文，重跑可以补上——回填是幂等的，已经有当前版本密文的行
@@ -1435,13 +1538,26 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    `STABLE`。分两次部署是因为滚动部署时新旧任务并存：一步到位的话，新
    任务按新版本加密写入的行，旧任务手里没有新密钥，读不了；第 2 步先让
    所有任务都能解新版本，这个窗口就没有了。
-4. 带 `NODE_ENV=production` 和新的密钥列表跑
-   `npm run db:reencrypt-bank-accounts`（取密钥照上面「在哪个环境、怎么
-   执行」的 `jq` 命令；生产目前没有执行通路，见那一节和 #1759）：密文
-   版本不是当前版本的行先解密密文、再用当前密钥重新加密，同时重写掩码。
+4. 带新的密钥列表跑 `db:reencrypt-bank-accounts`（生产照上面「在哪个环境、
+   怎么执行」用一次性任务 run-task）：密文版本不是当前版本的行先解密
+   密文、再用当前密钥重新加密，同时重写掩码。
 5. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
    账号密文，轮换 CLI 已一并覆盖（#1721）；只查 `worker_bank_accounts`
-   就删旧密钥，打款批次里没轮换到的行会再也解不开）：
+   就删旧密钥，打款批次里没轮换到的行会再也解不开）：照「数据库备份与
+   恢复（#1426）」的「连接：一次性任务跑 `db:restore-check`」一节，用
+   一次性任务跑 `db:restore-check --host <数据库 endpoint> --key-version
+   <N>`（`N` 是第 1 步的新版本号），看输出最后一节 `== 旧版本行数 ==`：
+   每行一条 JSON，`payout_lines` 在前、`worker_bank_accounts` 在后，
+   `count` 是字符串，两条都是 `"0"` 才进第 6 步删旧密钥：
+
+   ```text
+   == 旧版本行数 ==
+   {"t":"payout_lines","count":"0"}
+   {"t":"worker_bank_accounts","count":"0"}
+   ```
+
+   与 SQL 的对应关系留作对照（不在任务上跑 psql——镜像里没有；要手工
+   核对时才在能连库的环境跑）：
 
    ```sql
    SELECT count(*) FROM worker_bank_accounts
@@ -1550,8 +1666,12 @@ WHERE account_number_masked !~ '^[0-9]{2}-•{4}-•{5}[0-9]{2}-[0-9]{2}$';
 密钥（版本 1）。在 `.env` 里换成自己的密钥后，之前用回退密钥加密过的行
 解不开，`listWorkerBankAccountsForPayout` 会**整批**抛
 「银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker」。处理
-办法和轮换一样：把回退密钥留在密钥列表后面，再跑一次
-`npm run db:reencrypt-bank-accounts`，跑完确认旧版本行数为 0 后删掉它。
+办法和轮换一样：把回退密钥留在密钥列表后面，再用 tsx 跑一次源码
+`npx tsx app/db/reencrypt-bank-accounts-cli.ts`（不带 `NODE_ENV=production`），
+跑完确认旧版本行数为 0 后删掉它。这里**不能**用
+`npm run db:reencrypt-bank-accounts`：它跑打包产物，产物恒按生产模式校验，
+列表里带开发回退密钥会直接报错退出（见「Worker 银行账号加密」的「在哪个
+环境、怎么执行」）。
 
 回退密钥占用版本 1，同一个版本号在列表里只能出现一次（重复会报「版本 1
 重复」），所以自己的密钥要用版本 2 或更大。回退密钥那一项可以这样打印出来
@@ -1619,14 +1739,76 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
   deleted"，实例会重启）；用原 identifier 恢复出的新库沿用原主机名，
   `DATABASE_URL` 的主机部分不用改。也正因为这样，新库一变成 available，
   还在跑的服务就会直接写进去——事故切换必须**先停写**再改名和恢复。
-- **连接（现在还走不通）**：RDS 安全组只放行 ECS 任务，infra 里没有
-  堡垒机、SSM 或 ECS Exec，镜像里也没有 psql，所以下面核对清单和退款
-  对账里的 SQL **目前没有人能执行的地方**。人工只读执行这些查询的通路
-  在 #1759 做（它又依赖 #1716 的 TLS 校验方式）；两张票落地前演练
-  （#1755）做不了。落地前真出了事故，找有 AWS 管理权限的人临时开一条
-  只读通路（例如临时一次性任务），**不要**为了核对把 RDS 开到公网或
-  放宽安全组。连接串拼法与 TLS 参数照 `infra/README.md` 的
-  「DATABASE_URL 与 TLS」一节。
+- **连接：一次性任务跑 `db:restore-check`（#1803）**：RDS 安全组只放行
+  ECS 任务，infra 里没有堡垒机、SSM 或 ECS Exec，镜像里也没有 psql，人
+  连不上库。下面核对清单和退款对账里的核对用一次性任务定义
+  （`oneoff_task_definition_family`）跑 `npm run db:restore-check`：只读
+  命令，全程只读事务，`== 标题 ==` 分节打到 stdout，顺序是行数核对 →
+  账本前缀 → 账户余额 → 待派发退款，`--max-seq` 只限定账本前缀与账户
+  余额两节（`--key-version` 供密钥轮换第 5 步用，见
+  「Worker 银行账号加密」的「密钥轮换」）。连接串由任务定义
+  的 secrets 注入、命令只替换主机名，`--host` 只传 endpoint 主机名
+  （不带端口），用户名密码与 `?sslmode=no-verify` 都不用改（拼法照
+  `infra/README.md` 的「DATABASE_URL 与 TLS」一节）。占位符照
+  `infra/outputs.tf` 的输出填：
+
+  ```sh
+  # 对新库跑一遍（演练库 / 事故切换恢复出的库），不带 --max-seq：
+  aws ecs run-task \
+    --cluster <ecs_cluster_name> \
+    --task-definition <oneoff_task_definition_family> \
+    --launch-type FARGATE \
+    --network-configuration 'awsvpcConfiguration={subnets=[<private_subnet_ids 输出，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}' \
+    --overrides '{
+      "containerOverrides": [
+        {
+          "name": "oneoff",
+          "command": ["node", "build/scheduler/restore-check-cli.js", "--host", "<演练库 / 新库 endpoint>"]
+        }
+      ]
+    }'
+
+  # 对旧库跑一遍：演练的旧库是生产库（endpoint 即 db_endpoint 输出），
+  # 事故切换的旧库是 -retired（endpoint 用 describe-db-instances 查）。
+  # --max-seq 填上一次对新库跑出的 max(seq)，旧库只数到新库的 seq 为止，
+  # 两边的条数与金额合计才可比：
+  aws ecs run-task \
+    --cluster <ecs_cluster_name> \
+    --task-definition <oneoff_task_definition_family> \
+    --launch-type FARGATE \
+    --network-configuration 'awsvpcConfiguration={subnets=[<private_subnet_ids 输出，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}' \
+    --overrides '{
+      "containerOverrides": [
+        {
+          "name": "oneoff",
+          "command": ["node", "build/scheduler/restore-check-cli.js", "--host", "<旧库 endpoint>", "--max-seq", "<新库 max(seq)>"]
+        }
+      ]
+    }'
+  ```
+
+  看结果：日志进 CloudWatch 日志组 `/<project>/<environment>/scheduler`
+  （与调度进程共用），run-task 输出的任务 ARN 末段是任务 id，日志流是
+  `oneoff/oneoff/<任务 id>`：
+
+  ```sh
+  aws logs tail /<project>/<environment>/scheduler \
+    --log-stream-name-prefix oneoff/oneoff --since 30m
+  ```
+
+  任务起不来（拉镜像失败、子网没有可用 IP、secret 读不到等）时日志流是
+  空的，照「调度进程健康检查（#790）」里 `scheduler-health-missing` 的
+  排法看已停止任务的 `stoppedReason`：
+
+  ```sh
+  aws ecs describe-tasks --cluster <ecs_cluster_name> --tasks <任务 id> \
+    --query 'tasks[0].[lastStatus,stoppedReason]'
+  ```
+
+  命令进程失败时退出码 1，stderr 只有固定文案（参数不合法打用法一行；
+  连接串缺失或不合法、连不上库或查询出错各有一条，都不回显连接串与
+  主机名），按文案里的方向排查。**不要**为了核对把 RDS 开到公网或放宽
+  安全组；往新库补录的写入通路还没做，见 #1806。
 
 ### 演练：恢复到临时库并核对（不碰生产）
 
@@ -1660,9 +1842,12 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    `--storage-type` 默认 gp3，不一定和源库相同，不一致的项在事故切换第
    4 步要显式带上，
    发现了就在 #1755 回帖里写明。
-2. 按下面「恢复后核对清单」核对，「新库」是演练库，「旧库」是生产库。
-   连演练库用生产 `DATABASE_URL` 的用户名与密码，主机换成演练库的
-   endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`）。
+2. 按上面「连接」的 run-task 示例跑 `db:restore-check` 核对，步骤与比对
+   方法见下面「恢复后核对清单」；「新库」是演练库，「旧库」是生产库。
+   新库那一次的 `--host` 填演练库的 endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`），
+   旧库那一次的 `--host` 填 `db_endpoint`、`--max-seq` 填新库的
+   max(seq)。不再手连库，用户名密码与 TLS 都由任务定义的 secrets 和
+   连接串自己带上。
 3. 删掉演练库（不留最终快照、不留它自己的自动备份，免得继续计费）：
 
    ```sh
@@ -1808,10 +1993,12 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    - 只有自动备份不可用、但留有快照时才从快照恢复：
      `aws rds restore-db-instance-from-db-snapshot --db-instance-identifier <project>-<environment>-db --db-snapshot-identifier <快照 id> …`，
      其余参数同上。
-5. **核对**：按下面「恢复后核对清单」，「新库」是恢复出的
-   `<project>-<environment>-db`，「旧库」是 `-retired`（旧库已删时
-   跳过与旧库的比对，只做新库自身的核对）。核对不通过就删掉新库、换
-   时间点回到第 4 步——服务还停着，不会有写入丢在中间。这组命令针对的
+5. **核对**：按上面「连接」的 run-task 示例跑 `db:restore-check`，步骤
+   照下面「恢复后核对清单」：「新库」是恢复出的
+   `<project>-<environment>-db`（沿用原主机名，`--host` 填 `db_endpoint`
+   的值），「旧库」是 `-retired`（endpoint 用 describe-db-instances 查；
+   旧库已删时跳过与旧库的比对，只做新库自身的核对）。核对不通过就删掉
+   新库、换时间点回到第 4 步——服务还停着，不会有写入丢在中间。这组命令针对的
    identifier 和生产库同名，删之前**先确认它是刚恢复出的那台**（创建
    时间是几十分钟前，`DbiResourceId` 与 `-retired` 的不同）；新库开着
    删除保护，删之前先关，删完等它真的消失再重新恢复：
@@ -1883,7 +2070,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 7. **换应用连接串里的密码**：开托管之后旧密码已失效。从
    `db_master_user_secret_arn` 输出指向的新 secret 取新密码（URL 编码，
    见 README），把应用 secret 里 `DATABASE_URL` 的**密码部分**换掉（主机
-   不变），整体写回（secret 是 JSON 键值，一次写回必须带全部 12 个键）。
+   不变，`sslmode` 参数原样保留），整体写回（secret 是 JSON 键值，一次
+   写回必须带全部 12 个键）。
    全部密钥都在这个 JSON 里：写到只有自己能读的临时文件里改，不要打到
    终端，也不要把 JSON 写在命令行上（会进 shell history），用完删掉：
 
@@ -1954,7 +2142,17 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 只挡逐行 UPDATE / DELETE，挡不住 TRUNCATE、DROP）。例外是下面
 「恢复后的外部资金对账」里的补录，按那里的条件与闸门做。
 
-1. **行数核对**：新旧库各跑一遍：
+第 1–3 步用上面「连接」的 run-task 示例跑 `db:restore-check`：先对新库
+跑一次（不带 `--max-seq`，从 `== 账本前缀 ==` 记下 max(seq)），再对旧库
+跑一次（带 `--max-seq <新库 max(seq)>`；旧库已删就只跑新库）。每步看
+命令输出的一节：`== 行数核对 ==` 是第 1 步、`== 账本前缀 ==` 是第 2 步、
+`== 账户余额 ==` 是第 3 步（`== 待派发退款 ==` 给「恢复后的外部资金
+对账」第 1 类用）。下面的 SQL 保留作对照；其中差集与 `AND id NOT IN
+(…)` 两处命令给不了逐条 `id`，保留为手工说明（要做需要人工连库，平时
+没有这条通路）。
+
+1. **行数核对**：新旧库各跑一遍（对应 `== 行数核对 ==` 一节，两次
+   run-task 各出一节）：
 
    ```sql
    SELECT 'users' AS t, count(*) FROM users
@@ -1981,7 +2179,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      是 TRUNCATE / DROP，旧库这边会少，下一步的前缀比对改为只看新库
      自身与平衡。
 2. **账本前缀核对**：`ledger_entries` 只追加，新库的分录应正好是旧库按
-   `seq` 排序的前缀。先在新库取尾部：
+   `seq` 排序的前缀（对应 `== 账本前缀 ==` 一节：新库那一次给
+   `max_seq` / `entry_count` / `amount_sum`，旧库带 `--max-seq` 那一次的
+   `entry_count` / `amount_sum` 与它一致即通过）。先在新库取尾部：
 
    ```sql
    SELECT max(seq), count(*), sum(amount) FROM ledger_entries;
@@ -1995,7 +2195,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    WHERE seq <= <新库的 max(seq)>;
    ```
 
-   不一致时两边导出 `seq <= <新库的 max(seq)>` 的 `id` 求差集：`seq`
+   不一致时两边导出 `seq <= <新库的 max(seq)>` 的 `id` 求差集（命令给
+   不了逐条 `id`，这一段是手工说明）：`seq`
    在插入时分配、提交顺序可以不同，恢复点上还没提交的事务会让旧库多出
    少量分录（`at` 是应用写入的业务时间，在提交前就赋了值，只能当参考，
    通常在恢复点前几秒内）。差集只允许是这类分录，新库有而旧库没有的
@@ -2003,7 +2204,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 
 3. **账本平衡核对**：每条分录 `from_account` 记 `-amount`、`to_account`
    记 `+amount`（不变式见 `app/core/ledger.ts` 的 `balances()`），两边
-   UNION ALL 后按账户求余额：
+   UNION ALL 后按账户求余额（对应 `== 账户余额 ==` 一节：`--max-seq`
+   已把两个分支都限定到新库的 seq，等价于旧库侧加 `WHERE seq <= …`）：
 
    ```sql
    WITH movements AS (
@@ -2023,7 +2225,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    - 与旧库按账户逐一比对余额：旧库在恢复点之后还有写入，所以旧库那边
      在 `movements` 的两个 SELECT 里都加上
      `WHERE seq <= <新库的 max(seq)>` 再算（上一步差集里那几条恢复点上
-     没提交的分录，也用 `AND id NOT IN (…)` 排除），两边应完全一致，特别留意
+     没提交的分录，也用 `AND id NOT IN (…)` 排除，命令排除不了，有差集
+     时回到手工比对），两边应完全一致，特别留意
      `PAYABLE:`、`PAYOUT_PENDING:`、`PAIDOUT:` 三类打款账户与
      `REQUESTER:`。旧库已被删时跳过。
 
@@ -2076,8 +2279,10 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      时才记下即可；新库里这单是别的状态（例如还在待付款），或来源不明
      的退款，都列为**未决项**，并且这单**不能**按第 2 类重发事件。
 
-   反过来，在新库列出待派发的退款分录，逐条确认 Stripe 上**没有**带这个
-   `ledgerEntryId` 的退款（打开该单 `job_payments.payment_intent_id`
+   反过来，在新库列出待派发的退款分录——这一列就是 `db:restore-check`
+   的 `== 待派发退款 ==` 一节（按上面「连接」的 run-task 示例对新库跑，
+   不带 `--max-seq`；下面的 SQL 留作对照）——逐条确认 Stripe 上**没有**
+   带这个 `ledgerEntryId` 的退款（打开该单 `job_payments.payment_intent_id`
    对应的 PaymentIntent，看它下面的退款列表）；有的话按上面第一种补录。
    查出来的分录里没有付款记录或还没有 PaymentIntent 的，调度本来就会
    跳过，属正常：
