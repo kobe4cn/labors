@@ -43,3 +43,9 @@ alert_email = "ops@example.com"
 
 # ALB 5xx 比例告警的阈值（#1740，有默认值 0.05，按需改）。
 alb_5xx_ratio_threshold = 0.05
+
+# GitHub OIDC 部署角色（#1751）信任的仓库。github_repository 没有默认值：
+# apply 前换成自己的 owner/repo；不写真实仓库名（约定测试扫描）。
+github_repository = "example-org/example-repo"
+# github_environment 有默认值 production；工作流挂在别的 environment 名下
+# 才需要改。

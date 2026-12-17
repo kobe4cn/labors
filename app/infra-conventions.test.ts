@@ -9,6 +9,10 @@
 // 4) 运维告警（#1739，拆 5a）：扫 app/ 与 scripts/ 的生产源码，代码里
 //    每个 opsAlert("<key>") 都在 monitoring.tf 的 key 清单里、都有
 //    metric filter 与告警，runbook 有对应小节。
+// 5) GitHub OIDC 部署角色（#1751，拆 4b）：信任条件 StringEquals 精确到
+//    本仓库的 environment、权限只到本项目资源；两个 ECS 服务忽略
+//    task_definition 漂移（部署工作流注册新任务定义版本，terraform 只管
+//    首次创建）。
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { relative } from "node:path";
@@ -95,13 +99,16 @@ const DOMAIN_LIKE =
 // 放行 RFC 2606 保留作示例的域名（本身和子域），以及 AWS 服务和
 // Terraform 注册表的固定域名（IAM 服务主体 ecs-tasks.amazonaws.com、
 // ECR 公共仓库、lock 文件里的 registry.terraform.io）——这些不是本项目
-// 的域名，写死是正常用法。
+// 的域名，写死是正常用法。githubusercontent.com 是 GitHub OIDC 颁发方
+// token.actions.githubusercontent.com 的固定域名（#1751 部署角色的信任
+// 条件要用），同样不是本项目的域名。
 const ALLOWED_DOMAINS = [
   "example.com",
   "example.org",
   "amazonaws.com",
   "ecr.aws",
   "registry.terraform.io",
+  "githubusercontent.com",
 ];
 // 文件名（README.md、task.json 等）也长得像域名：按常见扩展名排除。
 // terraform.tfstate 是 Terraform state 的标准文件名（backend 的 key），
@@ -1143,6 +1150,247 @@ export function ecrRepositoryViolations(tf: string): string[] {
   return violations;
 }
 
+// ── 4b：GitHub OIDC 部署角色与任务定义漂移（#1751）───────────────────
+
+// 信任策略块：assume_role_policy = jsonencode({ ... })，缩进与闭合的
+// 约定同 POLICY_BLOCK（fmt 后嵌套层都在更深缩进）。
+const ASSUME_ROLE_BLOCK =
+  /\n  assume_role_policy\s*=\s*jsonencode\(\{([\s\S]*?)\n  \}\)/;
+
+// 策略里的一条 Statement：fmt 后对象整体缩进 6 格，体里的嵌套都在更深
+// 缩进，非贪婪到第一个 6 格缩进的 } 即闭合。
+const STATEMENT_BLOCK = /\n {6}\{([\s\S]*?)\n {6}\}/g;
+
+// 支持 Resource 写 "*" 的动作（都是不支持资源级权限的 API，infra/
+// github-oidc.tf 里逐条注释了原因）；其余动作的资源必须落到本项目资源。
+const RESOURCE_WILDCARD_OK_ACTIONS = [
+  "ecr:GetAuthorizationToken",
+  "ecs:RegisterTaskDefinition",
+  "ecs:DescribeTaskDefinition",
+];
+
+/**
+ * 取 Statement 里 Action / Resource 一类键的值：单值是带引号字符串，
+ * 多值是列表；键可带引号（"Action" = ...）。列表元素可能是带引号的
+ * 字符串，也可能是裸的 HCL 引用（aws_ecr_repository.app.arn 一类）或
+ * 插值模板，两类都收。
+ */
+function statementValues(statement: string, key: string): string[] {
+  const match = new RegExp(
+    `\\b"?${key}"?\\s*=\\s*(?:"([^"]*)"|\\[([^\\]]*)\\])`,
+  ).exec(statement);
+  if (match === null) return [];
+  if (match[1] !== undefined) return [match[1]];
+  return match[2]
+    .split(/[,\n]/)
+    .map((entry) => entry.trim().replace(/^"|"$/g, ""))
+    .filter((entry) => entry.length > 0);
+}
+
+/**
+ * GitHub OIDC 部署角色的信任策略（#1751）：只信任本仓库
+ * var.github_environment environment 的工作流——aud 与 sub 都要在
+ * StringEquals 下精确匹配。sub 里含 environment 名，一旦写成 StringLike
+ * 或通配，别的 environment 的 workflow 也能 assume 部署角色。
+ */
+export function deployRoleTrustViolations(tf: string): string[] {
+  const role = resourceBlocks(tf, "aws_iam_role").find(
+    (block) => block.name === "deploy",
+  );
+  if (role === undefined) return ["没有 aws_iam_role.deploy（部署角色）"];
+  const trust = ASSUME_ROLE_BLOCK.exec(role.body)?.[1];
+  if (trust === undefined) {
+    return ["deploy 角色解析不到 assume_role_policy"];
+  }
+  const violations: string[] = [];
+  if (/StringLike/.test(trust)) {
+    violations.push(
+      "信任条件用了 StringLike（sub 含 environment 名，不许通配）",
+    );
+  }
+  // StringEquals 的值里有 ${var...} 插值，不能按 } 截断：fmt 后它的键在
+  // 12 格缩进、闭合在 10 格，按缩进取整块。
+  const stringEquals =
+    /StringEquals\s*=\s*\{([\s\S]*?)\n {10}\}/.exec(trust)?.[1] ?? "";
+  if (
+    !/"token\.actions\.githubusercontent\.com:aud"\s*=\s*"sts\.amazonaws\.com"/.test(
+      stringEquals,
+    )
+  ) {
+    violations.push("信任条件缺 aud = sts.amazonaws.com（StringEquals）");
+  }
+  if (
+    !/"token\.actions\.githubusercontent\.com:sub"\s*=\s*"repo:\$\{var\.github_repository\}:environment:\$\{var\.github_environment\}"/.test(
+      stringEquals,
+    )
+  ) {
+    violations.push("信任条件的 sub 不是精确的 repo:<仓库>:environment:<环境>");
+  }
+  return violations;
+}
+
+/**
+ * GitHub OIDC 部署角色的内联策略（#1751）：Action 不许通配；Resource 的
+ * "*" 只许不支持资源级权限的那几条；ECR 推送限本仓库、RunTask 限 oneoff
+ * family、DescribeTasks 限本集群、改服务限 web / scheduler，PassRole 只到
+ * execution / task 角色且只传给 ECS——部署工作流推镜像、注册任务定义、
+ * 跑一次性迁移、更新两个服务，仅此而已。
+ */
+export function deployRolePolicyViolations(tf: string): string[] {
+  const granters = resourceBlocks(tf, "aws_iam_role_policy").filter(
+    (block) =>
+      block.name === "deploy" &&
+      /\brole\s*=\s*aws_iam_role\.deploy\.id\b/.test(block.body),
+  );
+  if (granters.length === 0) {
+    return ["没有挂到 aws_iam_role.deploy 的内联策略"];
+  }
+  const policy = granters
+    .map((block) =>
+      [...block.body.matchAll(POLICY_BLOCK)]
+        .map((match) => match[1])
+        .join("\n"),
+    )
+    .join("\n");
+  const statements = [...policy.matchAll(STATEMENT_BLOCK)].map(
+    (match) => match[1],
+  );
+  if (statements.length === 0) {
+    return ["deploy 策略解析不到 Statement 条目"];
+  }
+  const violations: string[] = [];
+  let hasPassRole = false;
+  for (const statement of statements) {
+    const actions = statementValues(statement, "Action");
+    const resources = statementValues(statement, "Resource");
+    const scope = actions.join("/");
+    for (const action of actions) {
+      if (action === "*" || action.endsWith(":*")) {
+        violations.push(`deploy 策略（${scope}）：Action 不许通配（${action}）`);
+      }
+    }
+    if (
+      resources.includes("*") &&
+      !actions.every((action) => RESOURCE_WILDCARD_OK_ACTIONS.includes(action))
+    ) {
+      violations.push(
+        `deploy 策略（${scope}）：Resource 通配只许 ${RESOURCE_WILDCARD_OK_ACTIONS.join(" / ")}`,
+      );
+    }
+    if (
+      actions.some(
+        (action) =>
+          action.startsWith("ecr:") && action !== "ecr:GetAuthorizationToken",
+      )
+    ) {
+      for (const resource of resources) {
+        if (resource !== "aws_ecr_repository.app.arn") {
+          violations.push(
+            `deploy 策略（${scope}）：ECR 推送只许本项目的镜像仓库（aws_ecr_repository.app）`,
+          );
+        }
+      }
+    }
+    if (actions.includes("ecs:RunTask")) {
+      for (const resource of resources) {
+        if (
+          !resource.includes("aws_ecs_task_definition.oneoff.family") ||
+          !resource.endsWith(":*")
+        ) {
+          violations.push(
+            "deploy 策略（ecs:RunTask）：Resource 只许 oneoff 任务定义 family（family:*）",
+          );
+        }
+      }
+    }
+    if (actions.includes("ecs:DescribeTasks")) {
+      for (const resource of resources) {
+        if (
+          !resource.includes("aws_ecs_cluster.app.name") ||
+          !resource.endsWith("/*")
+        ) {
+          violations.push(
+            "deploy 策略（ecs:DescribeTasks）：Resource 只许本 cluster 的 task ARN",
+          );
+        }
+      }
+    }
+    if (
+      actions.some(
+        (action) =>
+          action === "ecs:UpdateService" || action === "ecs:DescribeServices",
+      )
+    ) {
+      for (const resource of resources) {
+        if (!/^aws_ecs_service\.(?:web|scheduler)\.id$/.test(resource)) {
+          violations.push(
+            `deploy 策略（${scope}）：Resource 只许 web / scheduler 两个服务（aws_ecs_service.<名字>.id）`,
+          );
+        }
+      }
+    }
+    if (actions.includes("iam:PassRole")) {
+      hasPassRole = true;
+      for (const resource of resources) {
+        if (!/^aws_iam_role\.(?:execution|task)\.arn$/.test(resource)) {
+          violations.push(
+            "deploy 策略（iam:PassRole）：Resource 只许 execution / task 角色 ARN",
+          );
+        }
+      }
+      if (
+        !/"iam:PassedToService"\s*=\s*"ecs-tasks\.amazonaws\.com"/.test(
+          statement,
+        )
+      ) {
+        violations.push(
+          "deploy 策略（iam:PassRole）：缺 iam:PassedToService = ecs-tasks.amazonaws.com 条件",
+        );
+      }
+    }
+  }
+  if (!hasPassRole) {
+    violations.push(
+      "deploy 策略缺 iam:PassRole（注册任务定义要引用 execution / task 角色）",
+    );
+  }
+  return violations;
+}
+
+/**
+ * 两个 ECS 服务都忽略 task_definition 漂移（#1751）：部署工作流注册新的
+ * 任务定义版本并更新服务，terraform 只管首次创建；不忽略的话，部署后的
+ * 下一次 apply 会把服务改回 var.image_tag 指的旧任务定义。web 的
+ * desired_count 归伸缩目标管，一并保留。
+ */
+export function servicesNotIgnoringTaskDefinition(tf: string): string[] {
+  const violations: string[] = [];
+  const services = resourceBlocks(tf, "aws_ecs_service");
+  if (
+    !["web", "scheduler"].every((name) =>
+      services.some((service) => service.name === name),
+    )
+  ) {
+    violations.push("没有 web / scheduler 两个 aws_ecs_service");
+  }
+  for (const service of services) {
+    const ignored = [
+      ...service.body.matchAll(/ignore_changes\s*=\s*\[([^\]]*)\]/g),
+    ].flatMap((match) => [...match[1].matchAll(/[\w.]+/g)].map((m) => m[0]));
+    if (!ignored.includes("task_definition")) {
+      violations.push(
+        `${service.name}：lifecycle.ignore_changes 没含 task_definition（部署工作流会注册新任务定义版本）`,
+      );
+    }
+    if (service.name === "web" && !ignored.includes("desired_count")) {
+      violations.push(
+        "web：lifecycle.ignore_changes 丢了 desired_count（任务数归伸缩目标管）",
+      );
+    }
+  }
+  return violations;
+}
+
 describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manager）", () => {
   // 先防空跑：解析出的块数、名字数都 >0，下面的否定断言才不是空过。
   it("解析出的任务定义、服务与监听器都齐（防空跑）", () => {
@@ -1218,6 +1466,24 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
   it("一次性任务定义不挂任何服务", () => {
     expect(servicesRunningOneoff(readTfSources())).toEqual([]);
   });
+
+  it("GitHub OIDC 部署角色：信任条件精确到本仓库 environment，权限只到本项目资源", () => {
+    const tf = readTfSources();
+    expect(
+      resourceBlocks(tf, "aws_iam_openid_connect_provider").map(
+        (block) => block.name,
+      ),
+    ).toEqual(["github"]);
+    expect(resourceBlocks(tf, "aws_iam_role").map((b) => b.name)).toContain(
+      "deploy",
+    );
+    expect(deployRoleTrustViolations(tf)).toEqual([]);
+    expect(deployRolePolicyViolations(tf)).toEqual([]);
+  });
+
+  it("web 与 scheduler 服务都忽略 task_definition 漂移", () => {
+    expect(servicesNotIgnoringTaskDefinition(readTfSources())).toEqual([]);
+  });
 });
 
 describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
@@ -1232,6 +1498,44 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
     "  ]",
     "}",
   ].join("\n");
+
+  // 部署角色信任策略骨架：坏样例只换 Condition 里的匹配方式与键。
+  const DEPLOY_ROLE_TRUST = (conditionLines: string[]) =>
+    [
+      'resource "aws_iam_role" "deploy" {',
+      '  name = "labors-prod-github-deploy"',
+      "",
+      "  assume_role_policy = jsonencode({",
+      '    Version = "2012-10-17"',
+      "    Statement = [",
+      "      {",
+      '        Effect    = "Allow"',
+      "        Principal = { Federated = aws_iam_openid_connect_provider.github.arn }",
+      '        Action    = "sts:AssumeRoleWithWebIdentity"',
+      "        Condition = {",
+      ...conditionLines,
+      "        }",
+      "      }",
+      "    ]",
+      "  })",
+      "}",
+    ].join("\n");
+
+  // 部署角色内联策略骨架：坏样例只换 Statement 条目。
+  const DEPLOY_POLICY = (statementLines: string[]) =>
+    [
+      'resource "aws_iam_role_policy" "deploy" {',
+      '  name = "github-deploy"',
+      "  role = aws_iam_role.deploy.id",
+      "",
+      "  policy = jsonencode({",
+      '    Version = "2012-10-17"',
+      "    Statement = [",
+      ...statementLines,
+      "    ]",
+      "  })",
+      "}",
+    ].join("\n");
 
   it.each([
     [
@@ -1958,6 +2262,161 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ].join("\n"),
       secretKeysWrongSet,
       "解析不到",
+    ],
+    [
+      "部署角色信任条件用 StringLike 通配 sub",
+      DEPLOY_ROLE_TRUST([
+        "          StringLike = {",
+        '            "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:*"',
+        "          }",
+      ]),
+      deployRoleTrustViolations,
+      "StringLike",
+    ],
+    [
+      "部署角色信任条件缺 aud",
+      DEPLOY_ROLE_TRUST([
+        "          StringEquals = {",
+        '            "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:environment:${var.github_environment}"',
+        "          }",
+      ]),
+      deployRoleTrustViolations,
+      "缺 aud",
+    ],
+    [
+      "部署角色信任条件的 sub 只限 repo 不限 environment",
+      DEPLOY_ROLE_TRUST([
+        "          StringEquals = {",
+        '            "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"',
+        '            "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:*"',
+        "          }",
+      ]),
+      deployRoleTrustViolations,
+      "sub 不是精确的",
+    ],
+    [
+      "部署角色 PassRole 授权到通配",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect    = "Allow"',
+        '        Action    = "iam:PassRole"',
+        '        Resource  = "*"',
+        "        Condition = {",
+        '          StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" }',
+        "        }",
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "execution / task 角色",
+    ],
+    [
+      "部署角色 UpdateService 授权到通配",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["ecs:UpdateService", "ecs:DescribeServices"]',
+        '        Resource = "*"',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "ecs:UpdateService",
+    ],
+    [
+      "部署角色 Action 用 ecs:*",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:*"',
+        '        Resource = "*"',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "ecs:*",
+    ],
+    [
+      "部署角色 ECR 推送授权到别的仓库",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["ecr:BatchCheckLayerAvailability", "ecr:PutImage"]',
+        "        Resource = [aws_ecr_repository.other.arn]",
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "镜像仓库",
+    ],
+    [
+      "部署角色 RunTask 授权到 web 任务定义",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:RunTask"',
+        '        Resource = ["${local.ecs_arn_prefix}:task-definition/${aws_ecs_task_definition.web.family}:*"]',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "oneoff",
+    ],
+    [
+      "部署角色 DescribeTasks 授权到全部 task",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:DescribeTasks"',
+        '        Resource = ["${local.ecs_arn_prefix}:task/*"]',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "cluster",
+    ],
+    [
+      "scheduler 服务没有 lifecycle",
+      [
+        'resource "aws_ecs_service" "scheduler" {',
+        '  name                               = "labors-prod-scheduler"',
+        "  cluster                            = aws_ecs_cluster.app.id",
+        "  task_definition                    = aws_ecs_task_definition.scheduler.arn",
+        "  desired_count                      = 1",
+        "  deployment_minimum_healthy_percent = 0",
+        "  deployment_maximum_percent         = 100",
+        "}",
+      ].join("\n"),
+      servicesNotIgnoringTaskDefinition,
+      "没含 task_definition",
+    ],
+    [
+      "web 服务只忽略 desired_count、不忽略 task_definition",
+      [
+        'resource "aws_ecs_service" "web" {',
+        '  name            = "labors-prod-web"',
+        "  cluster         = aws_ecs_cluster.app.id",
+        "  task_definition = aws_ecs_task_definition.web.arn",
+        "  desired_count   = 2",
+        "",
+        "  lifecycle {",
+        "    ignore_changes = [desired_count]",
+        "  }",
+        "}",
+      ].join("\n"),
+      servicesNotIgnoringTaskDefinition,
+      "没含 task_definition",
+    ],
+    [
+      "web 服务的 ignore_changes 丢了 desired_count",
+      [
+        'resource "aws_ecs_service" "web" {',
+        '  name            = "labors-prod-web"',
+        "  cluster         = aws_ecs_cluster.app.id",
+        "  task_definition = aws_ecs_task_definition.web.arn",
+        "  desired_count   = 2",
+        "",
+        "  lifecycle {",
+        "    ignore_changes = [task_definition]",
+        "  }",
+        "}",
+      ].join("\n"),
+      servicesNotIgnoringTaskDefinition,
+      "丢了 desired_count",
     ],
   ])("抓到 %s", (_name, sample, check, needle) => {
     const violations = check(sample);
