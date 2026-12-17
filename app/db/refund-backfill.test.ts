@@ -38,7 +38,11 @@ describePg("backfillRefund：逐项校验与写入", () => {
         ('rb-e1', '2026-12-02T10:00:00Z', 'SECURED:rb-j1', 'REQUESTER:rb-r1', 11000, 'rb-j1', '取消退款（可补录）'),
         ('rb-e2', '2026-12-02T10:01:00Z', 'SECURED:rb-j2', 'PAYABLE:rb-w1', 8000, 'rb-j2', '完工打款（不是退款分录）'),
         ('rb-e3', '2026-12-02T10:02:00Z', 'FEE', 'REQUESTER:rb-r1', 1000, 'rb-j2', '费用退款（付款记录没有 intent）'),
-        ('rb-e4', '2026-12-02T10:03:00Z', 'SECURED:rb-j3', 'REQUESTER:rb-r1', 5000, 'rb-j3', '过期退款（没有付款记录）');
+        ('rb-e4', '2026-12-02T10:03:00Z', 'SECURED:rb-j3', 'REQUESTER:rb-r1', 5000, 'rb-j3', '过期退款（没有付款记录）'),
+        ('rb-e5', '2026-12-02T10:04:00Z', 'PAYABLE:rb-w1', 'REQUESTER:rb-r1', 2000, 'rb-j1', 'from_account 不是 SECURED:/FEE（不是退款分录，该单有 intent）'),
+        ('rb-e6', '2026-12-02T10:05:00Z', 'SECURED:rb-j1', 'REQUESTER:rb-r1', 3000, NULL, 'job_id 为空（不是退款分录）'),
+        ('rb-e8', '2026-12-02T10:05:30Z', 'SECURED:rb-j1', 'REQUESTER:rb-r1', 3000, '', 'job_id 是空串（不是退款分录）'),
+        ('rb-e7', '2026-12-02T10:06:00Z', 'FEE', 'REQUESTER:rb-r1', 1000, 'rb-j1', '费用退款（可补录，该单有 intent）');
     `);
   });
 
@@ -56,6 +60,8 @@ describePg("backfillRefund：逐项校验与写入", () => {
   it.each([
     ["分录不存在", "rb-missing", 11000],
     ["分录不是退款分录（to_account 是 PAYABLE:）", "rb-e2", 8000],
+    ["分录不是退款分录（from_account 不是 SECURED:/FEE）", "rb-e5", 2000],
+    ["分录不是退款分录（job_id 为空）", "rb-e6", 3000],
     ["没有付款记录", "rb-e4", 5000],
     ["付款记录还没有 payment_intent_id", "rb-e3", 1000],
     ["金额为 0", "rb-e1", 0],
@@ -96,6 +102,58 @@ describePg("backfillRefund：逐项校验与写入", () => {
       { confirm: true },
     );
     expect(result).toEqual({ ok: false, reason });
+  });
+
+  // to_account 是 REQUESTER: 时，只靠 from_account 与 job_id 两个条件挡下：
+  // 改坏其中任一判断（例如把 from_account 判断换成 false、删掉 job_id
+  // 为空的判断）这里会变红。rb-e5 的单有 intent、金额在范围内，没有
+  // 别的校验能替它挡。
+  it.each([
+    ["from_account 既不以 SECURED: 开头也不是 FEE", "rb-e5", 2000],
+    ["job_id 为空", "rb-e6", 3000],
+    // NULL 由 typeof 挡下，空串才锁得住 jobId.length === 0 这一条。
+    ["job_id 是空串", "rb-e8", 3000],
+  ] as const)(
+    "不是退款分录（%s）：notRefundEntry，两张退款表行数不变",
+    async (_name, entryId, amount) => {
+      const before = await refundRowCounts();
+
+      const result = await backfillRefund(
+        pool,
+        { ledgerEntryId: entryId, refundId: "re_test_notrefund", amount, refundedAt: REFUND_AT },
+        { confirm: true },
+      );
+
+      expect(result).toEqual({ ok: false, reason: "notRefundEntry" });
+      expect(await refundRowCounts()).toEqual(before);
+    },
+  );
+
+  it("from_account 是 FEE 的费用退款：confirm 后写入 gateway_refunds", async () => {
+    const result = await backfillRefund(
+      pool,
+      { ledgerEntryId: "rb-e7", refundId: "re_test_fee", amount: 1000, refundedAt: REFUND_AT },
+      { confirm: true },
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      dryRun: false,
+      shortfall: undefined,
+      refund: {
+        ledgerEntryId: "rb-e7",
+        jobId: "rb-j1",
+        paymentIntentId: "pi_rb_1",
+        amount: 1000,
+        reference: "re_test_fee",
+        createdAt: REFUND_AT,
+      },
+    });
+    const refunds = (
+      await pool.query("SELECT ledger_entry_id, amount, reference FROM gateway_refunds")
+    ).rows;
+    expect(refunds).toEqual([{ ledger_entry_id: "rb-e7", amount: "1000", reference: "re_test_fee" }]);
+    expect(await refundRowCounts()).toEqual({ refunds: 1, shortfalls: 0 });
   });
 
   it("已有 gateway_refunds 记录：拒绝且不再新写", async () => {
