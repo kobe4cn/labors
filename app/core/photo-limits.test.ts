@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { MAX_PHOTOS, validateBeforePhotos, validateCompletionPhotos } from "./photo-limits";
+import {
+  DEFAULT_MIN_PHOTOS,
+  MAX_PHOTOS,
+  validateBeforePhotos,
+  validateCompletionPhotos,
+} from "./photo-limits";
 
 /** count 张对象形式照片：worker 路由的真实提交形状（#319）。 */
 function objectPhotos(count: number) {
@@ -13,6 +18,12 @@ function objectPhotos(count: number) {
 describe("MAX_PHOTOS（#138）", () => {
   it("取值为 10：分诊时人定的上限，且三份字典的 photo.tooMany 文案写死了 10，改这里要同步改文案", () => {
     expect(MAX_PHOTOS).toBe(10);
+  });
+});
+
+describe("DEFAULT_MIN_PHOTOS（#405）", () => {
+  it("取值为 2：GLOSSARY「Category」词条的默认张数，Core 兜底与预置 minPhotos 共用这一个常量", () => {
+    expect(DEFAULT_MIN_PHOTOS).toBe(2);
   });
 });
 
