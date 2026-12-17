@@ -70,6 +70,34 @@ export function formTags(html: string): string[] {
   return html.match(/<form\b[^>]*>/g) ?? [];
 }
 
+/** 提示文字去标记并还原 HTML 转义（Alert 的 title / body 都走这里）。
+ *  转义集合同本文件其他 helper 的可访问名限制：还原顺序 amp 最后。 */
+function alertTextOf(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, "")
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+/** 页面上打断性提示（role="alert"，Alert 组件 warning / destructive 色调）
+ *  各自的标题与正文：代替 Playwright 的 getByRole("alert")。调用方断言
+ *  整个列表——正例是「恰好一条、title 与 body 是什么」，找不到是空数组
+ *  （否定断言前先确认主内容渲染了，否则空过，#1101）。Alert 的四色与
+ *  role 的映射在组件里：info / success 是 role="status"，不在这里。 */
+export function alertTexts(html: string): { title: string; body: string }[] {
+  return [
+    ...html.matchAll(
+      /<div role="alert"[^>]*>.*?<div class="text-sm">(?:<p class="font-semibold">([\s\S]*?)<\/p>)?<div>([\s\S]*?)<\/div>/g,
+    ),
+  ].map((match) => ({
+    title: alertTextOf(match[1] ?? ""),
+    body: alertTextOf(match[2]!),
+  }));
+}
+
 /** 代替 Testing Library 的 getByLabelText(label) 再取 accessible description：
  *  找文字等于 label 的 <label for>，按 for 找到控件，把控件 aria-describedby
  *  指向的各元素文字（去掉子标记、trim）用空格拼起来返回。找不到 label 或控件

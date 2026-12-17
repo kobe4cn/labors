@@ -88,6 +88,27 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.paymentsUnavailable.title": "在线支付尚未开放",
   "requester.postJob.paymentsUnavailable.body":
     "在线支付功能尚未上线，上线后即可在这里发布带付款的工单。",
+  // 以 Organization 名义发布的拒绝与扣款失败（#1435）：标题照票面原文，
+  // 只用固定字典键——不拼网关的 declineCode、error message，也不出现
+  // 付款方式 id / Customer id。Organization、Job 按术语表保留英文。
+  // 扣款失败的正文不承诺「扣没扣到钱」：网关抛错时可能已扣成、由
+  // webhook 退款，页面上说不了这个准。
+  "requester.postJob.orgError.forbidden.title":
+    "你没有以这个 Organization 名义发布的权限",
+  "requester.postJob.orgError.forbidden.body":
+    "请联系这个 Organization 的管理员，或改用个人名义发布。",
+  "requester.postJob.orgError.overLimit.title":
+    "超过 Organization 给你的单张上限",
+  "requester.postJob.orgError.overLimit.body":
+    "降低价格后再试，或请联系管理员上调你的上限。",
+  "requester.postJob.orgError.noPaymentMethod.title":
+    "这个 Organization 还没有绑定付款方式，请联系管理员",
+  "requester.postJob.orgError.noPaymentMethod.body":
+    "管理员绑定付款方式后，就能以这个 Organization 的名义发布。",
+  "requester.postJob.orgError.paymentFailed.title":
+    "没能用 Organization 的付款方式完成扣款，Job 没有发布",
+  "requester.postJob.orgError.paymentFailed.body":
+    "你可以直接重试，或改用个人名义发布。",
   "requester.postJob.error.required": "请填写这一项。",
   "requester.postJob.error.invalidPrice": "请输入有效金额，如 150 或 150.50。",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。
