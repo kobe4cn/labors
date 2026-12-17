@@ -117,6 +117,40 @@ export interface WorkerBankAccountForPayout {
   updatedAt: Date;
 }
 
+/**
+ * Worker 的 Auto-Grab Rule（#1905，ADR 0014，GLOSSARY「Auto-Grab Rule」）：
+ * 描述哪些开放的 Job 可以由系统代为 Grab。每个 Worker 至多一条，按
+ * workerId 覆盖保存；没存过时读出 undefined。本票只做存储：Category
+ * 资格、与平台上限的关系等业务校验由后续票的命令层负责，仓库不查，
+ * 只靠表上的 CHECK 兜底（见 app/db/schema.ts 的 auto_grab_rules）。
+ * 「已暂停」（Reliability 掉到门槛以下时规则自动暂停）不存字段：
+ * 由页面按 enabled 加资格判断实时算出（#1113 的 decided 评论）。
+ */
+export interface AutoGrabRule {
+  /** 规则所属 Worker（users.id）。 */
+  workerId: string;
+  /** 感兴趣的 Category（categories.id）；存在性与资格由命令层校验，仓库不查。 */
+  categoryIds: string[];
+  /** 地区条件：沿用 Worker 资料的 Service Area，或按最大距离。 */
+  areaMode: "serviceArea" | "maxDistance";
+  /** areaMode 为 maxDistance 时的最大距离（km）；serviceArea 时缺键。 */
+  maxDistanceKm?: number;
+  /** 最低 Job 价格（Cents，整数分）：低于它的 Job 不自动抢。 */
+  minPriceCents: number;
+  /** 每周允许自动抢的星期（0=周日 … 6=周六，Pacific/Auckland 本地）。 */
+  days: number[];
+  /** 时段起点，"HH:MM" 定长的 Pacific/Auckland 本地墙钟（24 小时制）。 */
+  startTime: string;
+  /** 时段终点，语义同 startTime；格式校验在后续票的命令层。 */
+  endTime: string;
+  /** 每天自动抢的上限（不能超过平台上限，由命令层校验）。 */
+  dailyCap: number;
+  /** 两单自动抢的最小间隔（分钟，不能低于平台最低值，由命令层校验）。 */
+  minIntervalMinutes: number;
+  /** 启用开关：关闭时规则保留但不参与自动抢单。 */
+  enabled: boolean;
+}
+
 /** Worker 资料的持久化（#466 从 Repository 拆出）。 */
 export interface WorkerProfileRepository {
   /**
@@ -164,6 +198,19 @@ export interface WorkerProfileRepository {
   ): Promise<WorkerBankAccount>;
   /** 一次查出全部已保存的 Worker 银行账户，只带掩码（#1463）；顺序不做保证，调用方别依赖。 */
   listWorkerBankAccounts(): Promise<WorkerBankAccount[]>;
+  /**
+   * Worker 的 Auto-Grab Rule（#1905，ADR 0014）：每个 Worker 至多一条，
+   * 没存过时返回 undefined。workerId 形状非法时按不存在处理返回
+   * undefined（同 getWorkerProfile）。
+   */
+  getAutoGrabRule(workerId: string): Promise<AutoGrabRule | undefined>;
+  /**
+   * 覆盖保存 Worker 的 Auto-Grab Rule（#1905）：按 workerId upsert，
+   * 同一 Worker 再存是覆盖、不新增行。字段与关系（Category 存在与否、
+   * 与平台上限的关系）由调用方校验，仓库不查；userId 形状非法或用户
+   * 不存在时抛错（同 saveWorkerBankAccount），错误信息只带 userId。
+   */
+  saveAutoGrabRule(rule: AutoGrabRule): Promise<void>;
   /**
    * 唯一的解密读取入口（#1461，ADR 0015）：一次查出全部 Worker 银行账户，
    * accountNumber 是解密后的完整账号。完整账号有两个读取入口（#1463）：

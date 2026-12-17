@@ -191,6 +191,7 @@ describePg("迁移", () => {
         "notifications",
         "open_phase_config",
         "auto_grab_config",
+        "auto_grab_rules",
         "job_open_phases",
         "requester_worker_marks",
         "additional_bonuses",

@@ -34,6 +34,7 @@ import {
 } from "./ports";
 import type {
   Assignment,
+  AutoGrabRule,
   AssignmentPrecondition,
   AssignmentStatus,
   Category,
@@ -7878,6 +7879,150 @@ export function repositoryContract(
         );
         expect(afterByUser.get(worker1)).toEqual(expectedUpdated);
         expect(afterByUser.get(worker2)).toEqual(expectedSecond);
+      });
+    });
+
+    describe("Auto-Grab Rule（getAutoGrabRule / saveAutoGrabRule）", () => {
+      /** 建一个 Worker：auto_grab_rules 的外键要先有 users 行。 */
+      async function newWorker(phone: string): Promise<string> {
+        const worker = await repo.createUser({ phone, role: "worker" });
+        return worker.id;
+      }
+
+      /** 一条 maxDistance 规则：maxDistanceKm 键的存在与消失都有得断言。 */
+      function maxDistanceRule(workerId: string): AutoGrabRule {
+        return {
+          workerId,
+          categoryIds: ["moving", "delivery"],
+          areaMode: "maxDistance",
+          maxDistanceKm: 25,
+          minPriceCents: 5000,
+          days: [1, 2, 3, 4, 5],
+          startTime: "08:00",
+          endTime: "18:00",
+          dailyCap: 3,
+          minIntervalMinutes: 60,
+          enabled: true,
+        };
+      }
+
+      /** 一条 serviceArea 规则：没有 maxDistanceKm 键。 */
+      function serviceAreaRule(workerId: string): AutoGrabRule {
+        return {
+          workerId,
+          categoryIds: ["cleaning"],
+          areaMode: "serviceArea",
+          minPriceCents: 8000,
+          days: [0, 6],
+          startTime: "09:30",
+          endTime: "12:00",
+          dailyCap: 1,
+          minIntervalMinutes: 30,
+          enabled: false,
+        };
+      }
+
+      it("没存过时返回 undefined；首存后原样读回，存入与读出的都是副本（含数组字段）", async () => {
+        const workerId = await newWorker("+64211234567");
+        expect(await repo.getAutoGrabRule(workerId)).toBeUndefined();
+
+        // 存入的是副本：保存后改调用方手里的入参（含数组）不动已存数据。
+        const rule = maxDistanceRule(workerId);
+        await repo.saveAutoGrabRule(rule);
+        rule.categoryIds.push("hacked");
+        rule.days.length = 0;
+        rule.maxDistanceKm = 999;
+        rule.enabled = false;
+        expect(await repo.getAutoGrabRule(workerId)).toEqual(maxDistanceRule(workerId));
+
+        // 读出的也是副本：改返回值（含数组与 Date 之外的字段）同样不动已存数据。
+        const read = (await repo.getAutoGrabRule(workerId))!;
+        read.categoryIds.push("hacked");
+        read.days.length = 0;
+        read.minPriceCents = 1;
+        expect(await repo.getAutoGrabRule(workerId)).toEqual(maxDistanceRule(workerId));
+      });
+
+      it("覆盖写：同一 Worker 再存是覆盖、不新增行，serviceArea 时 maxDistanceKm 键被清掉、再存回来键也在", async () => {
+        const workerId = await newWorker("+64211234567");
+        await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+
+        // 覆盖成 serviceArea：读回只有新值，maxDistanceKm 键不留（toEqual
+        // 不忽略多余键）；按 workerId 直查也只有这一条（不新增行）。
+        const updated = serviceAreaRule(workerId);
+        await repo.saveAutoGrabRule(updated);
+        expect(await repo.getAutoGrabRule(workerId)).toEqual(updated);
+
+        // 再覆盖回 maxDistance：键跟着回来，值是最新一次保存的。
+        const backToMaxDistance = maxDistanceRule(workerId);
+        await repo.saveAutoGrabRule(backToMaxDistance);
+        expect(await repo.getAutoGrabRule(workerId)).toEqual(backToMaxDistance);
+      });
+
+      it("两个 Worker 互不影响：各自规则独立存取，没存过的第三个 Worker 读出 undefined", async () => {
+        const worker1 = await newWorker("+64211234567");
+        const worker2 = await newWorker("+64211234568");
+        const worker3 = await newWorker("+64211234569");
+        const rule1 = maxDistanceRule(worker1);
+        const rule2 = serviceAreaRule(worker2);
+        await repo.saveAutoGrabRule(rule1);
+        await repo.saveAutoGrabRule(rule2);
+        expect(await repo.getAutoGrabRule(worker1)).toEqual(rule1);
+        expect(await repo.getAutoGrabRule(worker2)).toEqual(rule2);
+        expect(await repo.getAutoGrabRule(worker3)).toBeUndefined();
+
+        // 覆盖 worker1 的规则不动 worker2 的，worker3 仍是 undefined。
+        const updated1 = serviceAreaRule(worker1);
+        await repo.saveAutoGrabRule(updated1);
+        expect(await repo.getAutoGrabRule(worker1)).toEqual(updated1);
+        expect(await repo.getAutoGrabRule(worker2)).toEqual(rule2);
+        expect(await repo.getAutoGrabRule(worker3)).toBeUndefined();
+      });
+
+      it("userId 形状非法：get 返回 undefined；save 抛错且错误信息不带原非法串，也没有写入", async () => {
+        const existing = await newWorker("+64211234567");
+        for (const badId of ["", "bad\0id", "../worker-1", "worker\nid"]) {
+          expect(await repo.getAutoGrabRule(badId)).toBeUndefined();
+          const caught = await repo
+            .saveAutoGrabRule(maxDistanceRule(badId))
+            .then(
+              () => undefined,
+              (error: unknown) => error,
+            );
+          expect(caught).toBeInstanceOf(Error);
+          const error = caught as Error;
+          expect(error.message).toBe("saveAutoGrabRule: user not found");
+          expect(error.cause).toBeUndefined();
+          for (const text of [String(error), error.message, error.stack ?? ""]) {
+            if (badId !== "") {
+              expect(text).not.toContain(badId);
+            }
+          }
+        }
+        // 被拒时没有副作用：已有 Worker 没被写出任何规则。
+        expect(await repo.getAutoGrabRule(existing)).toBeUndefined();
+      });
+
+      it("Worker 不存在时保存抛错：错误信息只带 userId、不挂 cause，也没有写入", async () => {
+        const existing = await newWorker("+64211234567");
+        const missing = "no-such-worker";
+
+        const caught = await repo
+          .saveAutoGrabRule(maxDistanceRule(missing))
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(caught).toBeInstanceOf(Error);
+        const error = caught as Error;
+        // 只带 userId，不挂原错误作 cause：PG 的 DrizzleQueryError 的
+        // message / stack 带查询参数（同 saveWorkerBankAccount 的红线）。
+        expect(error.message).toBe(`saveAutoGrabRule: user ${missing} not found`);
+        expect(error.cause).toBeUndefined();
+
+        // 抛错时没有副作用：已有 Worker 仍没有规则，missing 也没有被写出。
+        expect(await repo.getAutoGrabRule(existing)).toBeUndefined();
+        expect(await repo.getAutoGrabRule(missing)).toBeUndefined();
       });
     });
 

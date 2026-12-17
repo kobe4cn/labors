@@ -3,6 +3,7 @@
 import { isPlausibleUserId } from "../../ids";
 import { DuplicatePendingCredentialError } from "../../ports/worker-profile";
 import type {
+  AutoGrabRule,
   WorkerBankAccount,
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
@@ -66,6 +67,18 @@ function copyWorkerCredential(credential: WorkerCredential): WorkerCredential {
   if (credential.expiresAt !== undefined) copy.expiresAt = new Date(credential.expiresAt);
   if (credential.reviewedAt !== undefined) copy.reviewedAt = new Date(credential.reviewedAt);
   return copy;
+}
+
+/**
+ * Auto-Grab Rule 存取都深复制（#1905）：数组字段（categoryIds / days）
+ * 也要复制，调用方改手里的数组不动存储（写法同 copyWorkerProfile）。
+ */
+function copyAutoGrabRule(rule: AutoGrabRule): AutoGrabRule {
+  return {
+    ...rule,
+    categoryIds: [...rule.categoryIds],
+    days: [...rule.days],
+  };
 }
 
 /** Worker 资料层（#466）。 */
@@ -184,6 +197,31 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
       ),
       updatedAt: new Date(stored.updatedAt),
     }));
+  }
+
+  /** Worker 的 Auto-Grab Rule（#1905）：键是 workerId，每个 Worker 至多一条。 */
+  private readonly autoGrabRules = new Map<string, AutoGrabRule>();
+
+  async getAutoGrabRule(workerId: string): Promise<AutoGrabRule | undefined> {
+    // 形状非法的 workerId 直接按不存在处理（同 getWorkerProfile 的约定，
+    // 与 PG 一致），不查 Map。
+    if (!isPlausibleUserId(workerId)) return undefined;
+    const stored = this.autoGrabRules.get(workerId);
+    return stored === undefined ? undefined : copyAutoGrabRule(stored);
+  }
+
+  async saveAutoGrabRule(rule: AutoGrabRule): Promise<void> {
+    // 形状非法的 userId 直接拒绝，不把非法原串拼进错误信息（同
+    // saveWorkerBankAccount）；用户不存在抛错，错误信息只带 userId，
+    // PG 靠 auto_grab_rules → users 的外键挡，这里查 users。
+    if (!isPlausibleUserId(rule.workerId)) {
+      throw new Error("saveAutoGrabRule: user not found");
+    }
+    if (!this.users.has(rule.workerId)) {
+      throw new Error(`saveAutoGrabRule: user ${rule.workerId} not found`);
+    }
+    // 按 workerId 覆盖（与 PG 的 upsert 同语义）；检查与写入之间没有 await。
+    this.autoGrabRules.set(rule.workerId, copyAutoGrabRule(rule));
   }
 
   async claimJobPush(input: {
