@@ -569,7 +569,7 @@ describe("/worker/me/auto-grab action：非法输入 400 不写库", () => {
 describe("/worker/me/auto-grab 组件渲染", () => {
   /** 用真实 loader 数据渲染整页（可选覆盖 saved）。 */
   async function renderWithLoader(
-    overrides: { saved?: boolean } = {},
+    overrides: { saved?: boolean; lang?: string } = {},
   ): Promise<string> {
     const { loader, commitLogin, Page } = await loadPage();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -620,6 +620,13 @@ describe("/worker/me/auto-grab 组件渲染", () => {
 
     const fresh = await renderWithLoader();
     expect(fresh).not.toContain('role="status"');
+  });
+
+  it("zh-CN：Auto-Grab Rule 按 terms.ts 保留英文（标题与保存成功提示），不译成「自动抢单规则」（验收标准 3）", async () => {
+    const html = await renderWithLoader({ saved: true, lang: "zh-CN" });
+    expect(html).toContain("<h1");
+    expect(html).toContain("Auto-Grab Rule 已保存。");
+    expect(html).not.toContain("自动抢单规则");
   });
 
   it("400：错误文案落在对应字段下（aria-invalid 只挂出错控件），回填刚填的值", async () => {

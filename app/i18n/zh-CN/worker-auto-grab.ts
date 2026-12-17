@@ -1,13 +1,13 @@
 // 简体中文字典，Worker Auto-Grab Rule 页的键（worker.autoGrab.*）与
 // 「我的」页入口链接（worker.me.autoGrabLink），与 en/worker-auto-grab.ts
 // 的键集合一致（Record 强制齐全）。术语按 GLOSSARY 与 app/i18n/terms.ts：
-// Auto-Grab Rule 译「自动抢单」（同 Operator 开放阶段页），Category 保留英文。
+// Auto-Grab Rule 与 Category 保留英文（terms.ts ZH_CN_KEPT_ENGLISH）。
 import enWorkerAutoGrab from "../en/worker-auto-grab";
 
 const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
-  "worker.me.autoGrabLink": "自动抢单规则",
-  "worker.autoGrab.metaTitle": "自动抢单规则 · Labors",
-  "worker.autoGrab.title": "自动抢单规则",
+  "worker.me.autoGrabLink": "Auto-Grab Rule",
+  "worker.autoGrab.metaTitle": "Auto-Grab Rule · Labors",
+  "worker.autoGrab.title": "Auto-Grab Rule",
   "worker.autoGrab.description": "设置系统替你自动抢开放工单的条件。",
   // 地区条件
   "worker.autoGrab.section.area": "地区",
@@ -46,7 +46,7 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   // 保存
   "worker.autoGrab.save": "保存",
   "worker.autoGrab.saving": "保存中…",
-  "worker.autoGrab.saved": "自动抢单规则已保存。",
+  "worker.autoGrab.saved": "Auto-Grab Rule 已保存。",
   // 逐项错误文案（错误码见 app/worker/auto-grab-rule-form.ts）
   "worker.autoGrab.error.invalid": "输入不合法。",
   "worker.autoGrab.error.aboveCap": "每天上限不能超过平台上限。",
