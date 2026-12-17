@@ -134,6 +134,9 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    在私有子网里 run-task（网络配置用私有子网 + ECS 安全组，`--overrides`
    的 container `command` 分别跑迁移与建运营账号命令，见 #1424 与
    #1710；runbook 的「上线配置（#1422）」一节有运行层配置的对照表）。
+   同一个任务定义也用来跑恢复后的只读核对：`command` 换成
+   `db:restore-check`，run-task 示例与结果查看见 runbook
+   「数据库备份与恢复（#1426）」的「连接」一节。
 9. **域名指向**：把域名 CNAME 到 `alb_dns_name` 输出。
 
 ### DATABASE_URL 与 TLS
@@ -234,4 +237,5 @@ infra/ 的资源写法（安全组最小放行、加密、密钥不进 state 等
 - `docs/runbook.md`「调度进程健康检查（#790）」：容器健康检查命令。
 - `docs/runbook.md`「数据库备份与恢复（#1426）」：恢复演练（恢复到临时
   库只核对）与事故切换（停写、改名、恢复、Terraform 接管、换密码）的
-  步骤、恢复后的核对清单（行数、账本前缀与平衡）与照片误删的恢复方式。
+  步骤、恢复后的核对清单（行数、账本前缀与平衡，用一次性任务跑
+  `db:restore-check` 核对）与照片误删的恢复方式。
