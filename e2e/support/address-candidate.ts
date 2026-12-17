@@ -8,8 +8,10 @@ import type { ExternalApiStub } from "../../scripts/external-api-stub";
 
 /** 输入这个前缀才会拿到候选（autocomplete 的 q 以它开头）。 */
 export const CANDIDATE_QUERY = "10 Lookup";
-/** 候选 id（AddressFinder 的 pxid 形状，过 parseLookupId 的规则）。 */
-export const CANDIDATE_ID = "2-.F.1W.p.e2e1833";
+/** 候选 id（AddressFinder 的 pxid 形状，过 parseLookupId 的规则）。带 $
+ *  （#1899）：真实地址的 pxid 可能带 $，旧白名单会把这类候选拦成「没选
+ *  中」、不回填；main-flow 的取货 / 送达选中用例借此覆盖放宽后的放行。 */
+export const CANDIDATE_ID = "2-.F.1W.p.e2e$1833";
 /** 候选的完整地址（下拉里显示的那一行，也是 metadata 的 a）。 */
 export const CANDIDATE_LABEL = "10 Lookup Lane, Mount Eden, Auckland 1024";
 /** 选中后 resolve 回填的四个字段（街道由适配器从 a 推出）。 */
