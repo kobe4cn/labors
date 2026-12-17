@@ -50,7 +50,8 @@ import { preconditionOf, recipientsFor } from "./shared";
  * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
  * 并发上限、#624 缺少 Job 要求的 Credential、#898 的 Reliability
  * 暂停期与低分、#961 的 Job 价格已变（期望价格与当前价不一致）、
- * #1049 的 Priority Window 内 Tier 不够（由命令层判定抛出）。
+ * #1049 的 Priority Window 内 Tier 不够（由命令层判定抛出）、
+ * #747 的 Worker 被 Ban（#1960）。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
@@ -59,7 +60,8 @@ export type GrabRejectedCode =
   | "suspended"
   | "reliabilityLow"
   | "priceChanged"
-  | "openPhase";
+  | "openPhase"
+  | "banned";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
@@ -76,17 +78,18 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
     "job price changed since the worker viewed it",
   openPhase:
     "job is still in its priority window for higher-tier workers",
+  banned: "worker is banned from grabbing new jobs",
 };
 
 /**
  * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
  * Window 重叠；#482：进行中 Assignment 数达到其 Tier 的并发上限；#961
  * 的 priceChanged，#854 起与上面两项一样在 claimJob 的原子段里报出）：
- * 抛出时 Job 保持 open、没有新 Assignment。#624 的 credentialMissing、
- * #898 的 suspended / reliabilityLow 在 grab 的原子段外先查（见 grab，
- * 报在这三者之后），missing 带 Job 上缺少的 Credential 类型 id、顺序与
- * Job 一致。界面提示在 #483；调用方用 isGrabRejectedError 判断，不要
- * 匹配错误文案。
+ * 抛出时 Job 保持 open、没有新 Assignment。#747 的 banned、#624 的
+ * credentialMissing、#898 的 suspended / reliabilityLow 在 grab 的原子段
+ * 外先查（见 grab，banned 报在其余原因之前），missing 带 Job 上缺少的
+ * Credential 类型 id、顺序与 Job 一致。界面提示在 #483；调用方用
+ * isGrabRejectedError 判断，不要匹配错误文案。
  */
 export class GrabRejectedError extends Error {
   readonly code: GrabRejectedCode;
@@ -429,8 +432,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   }
 
   /**
-   * grabBlockersFor 的逐项评估（#746）：credentialMissing → suspended /
-   * reliabilityLow → concurrencyLimit → timeWindowOverlap，按
+   * grabBlockersFor 的逐项评估（#746）：banned（#1960）→
+   * credentialMissing → suspended / reliabilityLow → concurrencyLimit →
+   * timeWindowOverlap，按
    * GRAB_BLOCKER_PRIORITY 的顺序推入。一次 listAssignments 供 Reliability
    * 与「进行中」计数 / 时间窗比对共用（查库次数只随该 Worker 自己的
    * Assignment 增长，不对全表 Job 逐个查）。
@@ -448,6 +452,14 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     }
     const codes: GrabRejectedCode[] = [];
     let missing: string[] | undefined;
+    // banned（#747，#1960）：Worker 被 Ban（GLOSSARY「Ban」）时排在
+    // 其余原因之前。生效与否用 activeBanFor 按读取时刻的 clock.now()
+    // 判断，到期即失效、不需要定时任务；每次现查、不缓存（多实例
+    // 约束）。用户不存在（含 id 形状不合法）返回 null，按没有 Ban
+    // 处理。
+    if ((await repo.activeBanFor(workerId, clock.now())) !== null) {
+      codes.push("banned");
+    }
     // credentialMissing（#624）：与 grab 的原子段外判定同口径——要求非空
     // 才查、missing 顺序与 Job 的 requiredCredentials 一致。Credential
     // 恰在评估与提交之间过期的竞争可以接受（#14 决定）。
@@ -502,6 +514,18 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 「读到价格」和「占单」之间。Core 不校验 expectedPrice 本身合法
       //（400 校验在 #855）。
       const requiredJob = await repo.getJob(jobId);
+      // #747 / #1960：被 Ban 的 Worker 直接拒绝，排在其余原因之前。
+      // 生效与否用 activeBanFor 按读取时刻的 clock.now() 判断，到期即
+      // 失效；每次现查、不缓存（多实例约束）。与下面的检查一样只在
+      // Job open 时拦，不存在 / 已被抢走照旧交给 claimJob 报错。被拒
+      // 不留任何写入、不发通知。
+      if (
+        requiredJob !== undefined &&
+        requiredJob.status === "open" &&
+        (await repo.activeBanFor(workerId, clock.now())) !== null
+      ) {
+        throw new GrabRejectedError("banned");
+      }
       // #624：Job 要求的每一项 Credential 都必须是该 Worker 当前有效的
       //（verified 且未过期，clock.now()）。与 #482 的 Tier 一样在原子段
       // 外判：Credential 恰好在 Grab 瞬间过期的竞争可以接受（#14 决定），
