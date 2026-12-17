@@ -50,7 +50,12 @@ export function StripeSetupForm({
 }) {
   // useState 初始化函数只在客户端挂载时调一次（服务端 resolve null，
   // 不发请求）；promise 传给 Elements，客户端 resolve 后自动接上。
-  const [stripePromise] = useState(() => loadStripe(publishableKey));
+  // 网络中断或被浏览器插件拦截时 loadStripe 会 reject：接成 null 交给
+  // submitDecision，提交时提示「付款服务暂时不可用」，不留下未处理的
+  // rejection（#1924）。
+  const [stripePromise] = useState(() =>
+    loadStripe(publishableKey).catch(() => null),
+  );
   return (
     <Elements
       stripe={stripePromise}
@@ -107,6 +112,29 @@ export function setupErrorText(
   return message ?? t(lang, "organizationPaymentMethod.bindFailed");
 }
 
+/**
+ * 提交绑定前的分流（#1924）：绑定在途（authorizing / confirming，按钮的
+ * disabled 没拦住的重复提交）返回 skip——什么都不做，也不调 confirmSetup；
+ * Stripe.js 没加载成功（服务端渲染、加载中、网络中断或被浏览器插件拦截时
+ * stripe / elements 为 null）返回 unavailable——只在提交时提示「付款服务
+ * 暂时不可用」，渲染时不显示（渲染时 stripe 本来就是 null）；其余返回 go，
+ * 走 confirmSetup。
+ */
+export function submitDecision(s: {
+  stripe: unknown;
+  elements: unknown;
+  authorizing: boolean;
+  confirming: boolean;
+}): "skip" | "unavailable" | "go" {
+  if (s.authorizing || s.confirming) {
+    return "skip";
+  }
+  if (s.stripe === null || s.elements === null) {
+    return "unavailable";
+  }
+  return "go";
+}
+
 function SetupFormInner({
   lang,
   confirming,
@@ -127,7 +155,19 @@ function SetupFormInner({
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (stripe === null || elements === null || authorizing || confirming) {
+    const decision = submitDecision({
+      stripe,
+      elements,
+      authorizing,
+      confirming,
+    });
+    if (decision === "skip") {
+      return;
+    }
+    if (decision === "unavailable" || stripe === null || elements === null) {
+      // 后半个条件只为让 TS 收窄（go 时两者必非 null）；真出现不一致也按
+      // unavailable 提示，不再静默返回。
+      setErrorMessage(t(lang, "organizationPaymentMethod.stripeUnavailable"));
       return;
     }
     setAuthorizing(true);
