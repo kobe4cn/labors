@@ -86,20 +86,50 @@ jobs:
   # Stryker 变异测试（只对 app/auth，见 stryker.config.mjs）。app/auth 的
   # 测试都不用 PostgreSQL（PG 用例在 app/db，被 describePg 跳过也不影响
   # 分数），所以不需要 PG service，也不设 DATABASE_URL。与 check 并行。
+  #
+  # 全量跑一次约 15 分钟，是 CI 最长的一环。PR 上只在可能影响分数的改动
+  # 时才跑：mutate 范围内的文件（app/auth、stripe-config）、它们的测试、
+  # 共用恶意输入用例、Stryker / vitest 配置、依赖与本工作流。push 到 main
+  # 一律全量跑，兜住「别处测试被删、分数下降」这类 PR 上漏掉的情况。
+  # 不是 required check，跳过时作业照样显示通过。
   mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+      - name: 判断是否需要跑变异测试
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$BASE_SHA"...HEAD)
+          echo "$changed"
+          if echo "$changed" | grep -qE '^(app/auth/|app/payments/stripe-config|app/test/malicious-inputs|stryker\.config\.mjs$|vitest\.config|vite\.config\.ts$|package(-lock)?\.json$|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "本 PR 没有改到变异测试范围，跳过（合并后 main 上全量跑）"
+          fi
+
+      - if: steps.scope.outputs.run == 'true'
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 26
           cache: npm
 
-      - run: npm ci
-      - run: npm run test:mutation
+      - if: steps.scope.outputs.run == 'true'
+        run: npm ci
+      - if: steps.scope.outputs.run == 'true'
+        run: npm run test:mutation
 
   # Terraform 静态检查（#1423 拆 3a）：只跑 fmt / validate，不需要 AWS
   # 凭证、也不连 AWS（apply 由人执行）；与 check / mutation 并行。
