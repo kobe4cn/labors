@@ -6,7 +6,11 @@
 
 import { CATEGORY_ID } from "./marketplace/jobs";
 import type { CredentialType } from "./ports";
-import { MAX_NAME_LENGTH, NAME_INVISIBLE } from "./display-name";
+import {
+  INVISIBLE_FORMATTING_RE,
+  MAX_NAME_LENGTH,
+  NAME_INVISIBLE,
+} from "./display-name";
 
 /**
  * 预置的五个 Credential 类型（#492）：sortOrder 按票正文的列出顺序。
@@ -67,11 +71,12 @@ export type CredentialTypeInputResult =
     };
 
 /**
- * 单个名称的校验（两个语言键共用）：非字符串、含不可见 / 控制字符
- * 拒（查 trim 之前的原串——trim 会把首尾 U+FEFF 当空白去掉，只查
- * trim 后的串会漏），空 / 只有空白是 nameRequired（Credential 类型的
- * 两种语言都必填，区别于 Category.names 的可选键），超长按 trim 后
- * 的长度算。通过时返回 trim 后的值：两侧空白不进库。
+ * 单个名称的校验（两个语言键共用）：非字符串、含不可见 / 控制字符、
+ * 不可见格式字符与 tag 字符拒（查 trim 之前的原串——trim 会把首尾
+ * U+FEFF 当空白去掉，只查 trim 后的串会漏），空 / 只有空白是
+ * nameRequired（Credential 类型的两种语言都必填，区别于
+ * Category.names 的可选键），超长按 trim 后的长度算。通过时返回
+ * trim 后的值：两侧空白不进库。
  */
 function validateName(
   raw: unknown,
@@ -81,7 +86,7 @@ function validateName(
   if (typeof raw !== "string") {
     return { ok: false, code: "nameInvalid" };
   }
-  if (NAME_INVISIBLE.test(raw)) {
+  if (NAME_INVISIBLE.test(raw) || INVISIBLE_FORMATTING_RE.test(raw)) {
     return { ok: false, code: "nameInvalid" };
   }
   // 单独的高 / 低代理字符（PG 的 jsonb 会静默存成 U+FFFD）；成对的合法。

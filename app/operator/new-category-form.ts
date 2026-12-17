@@ -7,7 +7,11 @@
 // duplicate 不在本模块（表单里查不到已有行）：action 由 createCategory
 // 返回的 duplicate-id 决定，错误码并入 NewCategoryErrorCode 供路由用。
 import { CATEGORY_ID } from "../core/marketplace";
-import { MAX_NAME_LENGTH, NAME_INVISIBLE } from "../core/display-name";
+import {
+  INVISIBLE_FORMATTING_RE,
+  MAX_NAME_LENGTH,
+  NAME_INVISIBLE,
+} from "../core/display-name";
 import type { CategoryParams } from "../core/ports";
 import {
   categoryFormValues,
@@ -27,7 +31,8 @@ const NAME_FIELDS = {
 } as const;
 
 // 名称长度上限 MAX_NAME_LENGTH 与不可见字符正则 NAME_INVISIBLE 已搬进
-// app/core/display-name.ts（#492：Credential 类型的名称共用同一条规则）。
+// app/core/display-name.ts（#492：Credential 类型的名称共用）；那里的
+// INVISIBLE_FORMATTING_RE（不可见格式字符与 tag 字符）这里也查（#1767）。
 
 export type NewCategoryField = CategoryField | "id" | keyof typeof NAME_FIELDS;
 
@@ -128,7 +133,7 @@ export function parseNewCategoryForm(form: FormData): NewCategoryFormResult {
     if (trimmed === "") {
       continue;
     }
-    if (NAME_INVISIBLE.test(raw)) {
+    if (NAME_INVISIBLE.test(raw) || INVISIBLE_FORMATTING_RE.test(raw)) {
       errors[field] = "nameInvalid";
       continue;
     }

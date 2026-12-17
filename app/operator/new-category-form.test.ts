@@ -9,6 +9,7 @@ import {
   controlChars,
   emptyAndLong,
   invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   protocolAndAt,
   slashBackslash,
@@ -170,6 +171,20 @@ describe("parseNewCategoryForm × 名称恶意输入", () => {
       expect(result.errors["name.en"]).toBe("nameInvalid");
     }
   });
+
+  // #1767：Category 名称还要挡不可见格式字符与 tag 字符（#1513 定
+  // 名称一类展示字段要挡 tag 字符，invisibleFormatting 注释）——
+  // 名称里没有正当用途；与上面 invisibleAndBidi 用例一样不含代理。
+  it.each(invisibleFormatting)(
+    "不可见格式 / tag 字符名称（$label）：nameInvalid",
+    ({ value }) => {
+      const result = parseNewCategoryForm(formWith({ "name.en": value }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors["name.en"]).toBe("nameInvalid");
+      }
+    },
+  );
 
   it.each(
     invisibleAndBidi.filter(({ label }) => label.includes("代理")),

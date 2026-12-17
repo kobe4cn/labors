@@ -2,7 +2,8 @@
 // id 与名称各一个 describe、每个类别一个 it.each（照
 // app/test/malicious-inputs.test.ts 的结构），断言「校验失败、不抛未处理
 // 异常、不原样放行」。名称是展示型字段：非 ASCII 合法（中文名），
-// 但不可见 / 双向控制字符必须拒（invisibleAndBidi）；id 是 slug，
+// 但不可见 / 双向控制字符必须拒（invisibleAndBidi），不可见格式字符
+// 与 tag 字符也拒（invisibleFormatting，#1767）；id 是 slug，
 // 只认 [a-z0-9-]，全部字符串类恶意输入都要拒。
 import { describe, expect, it } from "vitest";
 
@@ -10,6 +11,7 @@ import {
   controlChars,
   emptyAndLong,
   invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -99,6 +101,19 @@ describe("validateCredentialTypeInput 的名称 × 恶意输入用例集", () =>
   // #249：名称必须拒 C0 / DEL 之外肉眼审查会漏的字符；U+FEFF 会被
   // trim 当空白去掉，所以校验必须查 trim 之前的原串。
   it.each(invisibleAndBidi)("$label：一律 ok: false", ({ value }) => {
+    const result = withNames(value);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors["name.en"]).toBeDefined();
+      expect(result.errors["name.zh-CN"]).toBeDefined();
+    }
+  });
+
+  // #1767：名称一类展示字段还要挡不可见格式字符与 tag 字符（#1513、
+  // invisibleFormatting 注释）——软连字符、谚文填充、行 / 段分隔符
+  // 等在名称里没有正当用途；U+2061 / U+2064、ZWJ / ZWNJ 的用例
+  // NAME_INVISIBLE 本来就挡，留在用例集里防回归。
+  it.each(invisibleFormatting)("$label：一律 ok: false", ({ value }) => {
     const result = withNames(value);
     expect(result.ok).toBe(false);
     if (!result.ok) {
