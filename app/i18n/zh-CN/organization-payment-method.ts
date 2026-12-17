@@ -34,6 +34,9 @@ const zhCN: Record<keyof typeof enOrganizationPaymentMethod, string> = {
   // 本页提示，不再跳错误页。
   "organizationPaymentMethod.retryLater": "有另一个请求正在处理，请稍后重试",
   "organizationPaymentMethod.bindFailed": "绑定失败，请核对信息后重试。",
+  // #1924：Stripe.js 没加载成功（网络中断、被浏览器插件拦截）时，提交才提示，
+  // 渲染时不显示。
+  "organizationPaymentMethod.stripeUnavailable": "付款服务暂时不可用，请稍后再试。",
 };
 
 export default zhCN;
