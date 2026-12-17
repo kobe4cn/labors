@@ -35,6 +35,11 @@ export default {
   "requester.postJob.section.content": "About the job",
   "requester.postJob.section.schedule": "Time & place",
   "requester.postJob.section.price": "Price",
+  // 发布名义（#1434）：发布页的「以谁的名义发布」下拉与确认步骤回显。
+  // t 不支持插值，review 的 {name} 由调用方 .replace 拼名称。
+  "requester.postJob.publishAs.label": "Publish as",
+  "requester.postJob.publishAs.personal": "Personally",
+  "requester.postJob.publishAs.review": "Publish as {name}",
   // 送货字段（#598）：Category 选 delivery 时出现。取货地址是现有地址
   // 四字段（#12 的决定 2），送达地址另起一组；label 带前缀区分。
   "requester.postJob.section.pickupAddress": "Pickup address",
@@ -127,6 +132,11 @@ export default {
   // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
   // 文案只为 errorText 的取值兜底；不回显用户输入。
   "requester.postJob.error.invalidSubmissionToken":
+    "This posting can't be submitted. Reload the page and try again.",
+  // 发布名义非法（#1434）：正常下拉只会提交空串或列表里的 id，非法值
+  // 只来自直接 POST 篡改；不回显用户输入。可读的 403/400/409 提示由
+  // #1435 补，这条只为 errorText 的取值兜底。
+  "requester.postJob.error.invalidOnBehalfOf":
     "This posting can't be submitted. Reload the page and try again.",
   // 送货字段的两个错误码（#474/#597，表单 400 与 Core 拒绝同一组）；
   // Pickup Reference 与送达地址是隐私数据，文案不回显输入值。

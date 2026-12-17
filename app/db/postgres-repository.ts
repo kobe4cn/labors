@@ -3399,6 +3399,17 @@ export class PostgresRepository implements Repository {
     }
   }
 
+  async listEnabledAutoGrabRules(): Promise<AutoGrabRule[]> {
+    // 一条 select 读完（#1953 调度每轮一次，不随 Worker 数增长），停用
+    // 的不返回；顺序按 userId 排便于复现（契约上不做保证，同 listWorkerBankAccounts）。
+    const rows = await this.db
+      .select()
+      .from(schema.autoGrabRules)
+      .where(eq(schema.autoGrabRules.enabled, true))
+      .orderBy(schema.autoGrabRules.userId);
+    return rows.map(autoGrabRuleFromRow);
+  }
+
   async claimJobPush(input: {
     jobId: string;
     workerId: string;

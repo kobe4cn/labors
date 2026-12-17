@@ -209,6 +209,39 @@ describe("autoGrabRuleMatches: area", () => {
       ),
     ).toEqual({ ok: true });
   });
+
+  it("maxDistance：Job 要求 Worker 没有的 Equipment：area——最大距离不代替 Equipment", () => {
+    expect(
+      autoGrabRuleMatches(
+        baseRule({ areaMode: "maxDistance", maxDistanceKm: 12 }),
+        baseJob({ requiredEquipment: ["trailer"] }),
+        baseCtx({ distanceKm: 10 }),
+      ),
+    ).toEqual({ ok: false, reason: "area" });
+  });
+
+  it("maxDistance：Worker 拥有 Job 要求的全部 Equipment：符合", () => {
+    expect(
+      autoGrabRuleMatches(
+        baseRule({ areaMode: "maxDistance", maxDistanceKm: 12 }),
+        baseJob({ requiredEquipment: ["car", "trailer"] }),
+        baseCtx({
+          profile: { ...baseProfile(), equipment: ["car", "trailer"] },
+          distanceKm: 10,
+        }),
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it("maxDistance：没有 Profile 且 Job 要求 Equipment：area", () => {
+    expect(
+      autoGrabRuleMatches(
+        baseRule({ areaMode: "maxDistance", maxDistanceKm: 12 }),
+        baseJob({ requiredEquipment: ["car"] }),
+        baseCtx({ profile: undefined, distanceKm: 10 }),
+      ),
+    ).toEqual({ ok: false, reason: "area" });
+  });
 });
 
 describe("autoGrabRuleMatches: price", () => {
