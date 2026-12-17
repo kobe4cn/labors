@@ -579,6 +579,31 @@ describe("批次明细页：逐行登记（#1441）", () => {
     expect(cell).not.toMatch(/<form\b/);
   });
 
+  // #1607：登记列在 1280px 下只有约 195px。术语与说明左右两栏时，nowrap
+  // 的术语（"Bank reference" / "Failure reason"）占掉大半列宽，说明栏被挤到
+  // 约 30px，流水号、原因被拆成每行三四个字符。改成术语在上、说明在下的
+  // 单栏竖排：说明占满列宽，按词折行；术语也不 nowrap，不撑列的最小宽度。
+  it("已登记行的登记信息竖排：术语在上、说明在下占满列宽，术语不 nowrap", () => {
+    const html = renderBatch({
+      ...WITH_LINES,
+      lines: [WITH_LINES.lines[1]!, FAILED_LINE],
+    });
+
+    for (const row of rowHtmls(html)) {
+      const cell = recordCell(row);
+      const dl = /<dl\b[^>]*class="([^"]*)"/.exec(cell);
+      expect(dl).not.toBeNull();
+      const dlClasses = dl![1]!.split(/\s+/);
+      expect(dlClasses).toContain("flex-col");
+      expect(dlClasses.some((c) => c.startsWith("grid-cols-"))).toBe(false);
+      const dts = [...cell.matchAll(/<dt\b[^>]*class="([^"]*)"/g)];
+      expect(dts.length).toBeGreaterThanOrEqual(3);
+      for (const dt of dts) {
+        expect(dt[1]!.split(/\s+/)).not.toContain("whitespace-nowrap");
+      }
+    }
+  });
+
   it("已转账但不带流水号的行：只显示操作人与登记时间，没有空着的流水号一栏", () => {
     const { bankReference: _omitted, ...withoutReference } =
       WITH_LINES.lines[1]!.record!;
