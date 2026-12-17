@@ -7531,7 +7531,8 @@ describe("Variation 提出（#18）", () => {
 
   it("正常提出：追加一条 pending，proposedAt 来自时钟，说明 trim 后保留原文；状态不动、不记账", async () => {
     const { marketplace, clock, repo, assignment } = await checkedInAssignment();
-    // r1 要能被通知到与本用例无关（proposeVariation 不发通知），不建用户
+    // r1 不用是真用户：通知收件人按 Assignment 的 requesterId 算，Fake
+    // 渠道照记；本用例只断言写入的 Variation，通知另有专测（#1534 拆 2/9）
     clock.advance(90 * 1000);
     const proposedAt = clock.now();
 
@@ -7864,6 +7865,145 @@ describe("Variation 提出（#18）", () => {
     expect(
       (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
     ).toEqual([]);
+  });
+
+  // 通知（#1534 拆 2/9）：提出落地后才发（上面的拒绝路径都在条件更新
+  // 之前），不发短信，收件人走 recipientsFor（Organization 发给发布
+  // Member，ADR 0007），写入失败不拖垮提出（#536 的口径）。
+  it("提出成功给 Requester 发一条 variationProposed：事件带 jobId、assignmentId，不发短信（#1534 拆 2/9）", async () => {
+    const { marketplace, notifier, sms, assignment } =
+      await checkedInAssignment();
+
+    const next = await marketplace.proposeVariation(
+      "w1",
+      assignment.id,
+      variationInput(),
+    );
+    expect(next.variations).toHaveLength(1);
+
+    // Grab 发过 jobGrabbed：按 kind 过滤出 variationProposed 再逐字段核对
+    const proposed = notifier.items.filter(
+      (n) => n.event.kind === "variationProposed",
+    );
+    expect(proposed).toHaveLength(1);
+    expect(proposed[0].userId).toBe("r1");
+    expect(proposed[0].event).toEqual({
+      kind: "variationProposed",
+      jobId: assignment.jobId,
+      assignmentId: assignment.id,
+    });
+    // 不发短信：夹具走到提出为止没有别的短信，整表为空的断言才不是空过
+    expect(sms.sent).toHaveLength(0);
+  });
+
+  it("Organization 名下 Job：提出成功只发给发布 Member 一条 variationProposed，管理员与 orgId 不收（#1534 拆 2/9，ADR 0007）", async () => {
+    const { marketplace, clock, notifier, org } = await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    const grabbed = await marketplace.grab("w1", job.id);
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", grabbed.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+
+    await marketplace.proposeVariation("w1", grabbed.id, variationInput());
+
+    const proposed = notifier.items.filter(
+      (n) => n.event.kind === "variationProposed",
+    );
+    expect(proposed).toHaveLength(1);
+    expect(proposed[0]).toEqual({
+      userId: "m1",
+      event: {
+        kind: "variationProposed",
+        jobId: job.id,
+        assignmentId: grabbed.id,
+      },
+      id: expect.any(String),
+      createdAt: expect.any(Date),
+      readAt: null,
+    });
+    // m1 恰好一条 variationProposed 之后，org / 管理员一个通知都没有：
+    // 这里的空数组才不是定位不到时空过
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === org.id ||
+          n.userId === "creator" ||
+          n.userId === "admin2",
+      ),
+    ).toEqual([]);
+  });
+
+  it("通知写入失败不影响提出：Variation 照常 pending，错误只记一条日志且不带错误文本（#1534 拆 2/9，#536）", async () => {
+    const { marketplace, repo, assignment } = await checkedInAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const next = await marketplace.proposeVariation(
+      "w1",
+      assignment.id,
+      variationInput(),
+    );
+
+    expect(next.status).toBe("checkedIn");
+    expect(next.variations).toHaveLength(1);
+    expect(next.variations[0]).toMatchObject({
+      amount: 2_500,
+      status: "pending",
+    });
+    expect(await repo.getAssignment(assignment.id)).toEqual(next);
+    // 只记一条日志：kind、id 与错误名，不含错误文本
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe(
+      `notification variationProposed ${assignment.id}: Error`,
+    );
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
+  });
+
+  it("提出被拒（状态不对）不发通知（#1534 拆 2/9）", async () => {
+    // 完工提交后状态是 evidenceSubmitted，不再收 Variation
+    const { marketplace, notifier, assignment } = await submittedAssignment();
+    const notificationsBefore = notifier.items.length;
+
+    await expect(
+      marketplace.proposeVariation("w1", assignment.id, variationInput()),
+    ).rejects.toThrow(/in status evidenceSubmitted cannot receive a variation/);
+
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("提出被拒（已有待批准的 Variation）不发通知（#1534 拆 2/9）", async () => {
+    const { marketplace, notifier, assignment } = await checkedInAssignment();
+    await marketplace.proposeVariation("w1", assignment.id, variationInput());
+    const notificationsBefore = notifier.items.length;
+
+    await expect(
+      marketplace.proposeVariation("w1", assignment.id, variationInput()),
+    ).rejects.toThrow(/cannot receive a variation/);
+
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("提出被拒（输入校验失败）不发通知（#1534 拆 2/9）", async () => {
+    const { marketplace, notifier, assignment } = await checkedInAssignment();
+    const notificationsBefore = notifier.items.length;
+
+    await expect(
+      marketplace.proposeVariation(
+        "w1",
+        assignment.id,
+        withUntrustedVariationInput(-1, "Stairs involved"),
+      ),
+    ).rejects.toThrow(/variation input for assignment .* is invalid/);
+
+    expect(notifier.items).toHaveLength(notificationsBefore);
   });
 
   describe("批准与拒绝（#400 拆 1/2）", () => {

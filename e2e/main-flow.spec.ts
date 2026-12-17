@@ -4842,18 +4842,32 @@ test.describe.serial("主链路", () => {
     // 金额断言只认页面上可见的那一份。
     const shown = (amount: string) =>
       requester.getByText(amount).filter({ visible: true });
-    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    // 提出后 Requester 收到站内通知 variationProposed（#1534 拆 2/9）：
+    // 从通知页点进来，落在 Job 详情的 #variation 锚点上。
+    await requester.goto("/requester/notifications");
+    const variationNotice = requester.getByRole("button", {
+      name: 'A Variation has been proposed for job "E2E variation job". Please review it.',
+    });
+    await expect(variationNotice).toHaveCount(1);
+    await variationNotice.click();
+    await expect(requester).toHaveURL(
+      `/requester/jobs/${variationJob.id}#variation`,
+    );
     await expect(
       requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toBeVisible();
+    // #variation 锚点（#1534 拆 2/9）：待批准时恰好一个，审批按钮在锚点里
+    await expect(requester.locator("#variation")).toHaveCount(1);
+    await expect(
+      requester
+        .locator("#variation")
+        .getByRole("button", { name: "Reject" }),
     ).toBeVisible();
     await expect(shown("NZ$50.00")).toBeVisible();
     await expect(
       requester.getByText("Need to replace the tap washer."),
     ).toBeVisible();
     await expect(shown("NZ$2.50")).toBeVisible();
-    await expect(
-      requester.getByRole("button", { name: "Reject" }),
-    ).toBeVisible();
     await expect(
       requester.getByRole("button", { name: "Approve" }),
     ).toHaveCount(0);
@@ -4900,6 +4914,11 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$1.00")).toBeVisible();
     await requester.getByRole("button", { name: "Reject" }).click();
     await expect(requester.getByText("Rejected")).toBeVisible();
+    // 拒绝后锚点仍在、仍然恰好一个，「已拒绝」在锚点里（#1534 拆 2/9）
+    await expect(requester.locator("#variation")).toHaveCount(1);
+    await expect(
+      requester.locator("#variation").getByText("Rejected"),
+    ).toBeVisible();
     await expect(
       requester.getByRole("button", { name: "Reject" }),
     ).toHaveCount(0);
@@ -4938,6 +4957,12 @@ test.describe.serial("主链路", () => {
     await requester.goto(`/requester/jobs/${variationJob.id}`);
     await expect(
       requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toBeVisible();
+    // 已批准金额区与待批准卡片同时显示（先批准过一笔、又提一笔）：锚点
+    // 仍恰好一个、落在待批准卡片上（#1534 拆 2/9 的优先级）
+    await expect(requester.locator("#variation")).toHaveCount(1);
+    await expect(
+      requester.locator("#variation").getByRole("button", { name: "Reject" }),
     ).toBeVisible();
     await expect(
       requester.getByText("Carry the sofa up to the third floor."),
