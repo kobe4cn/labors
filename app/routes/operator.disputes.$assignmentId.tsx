@@ -53,6 +53,7 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import {
   loadDisputeEvidence,
+  type LocationCheckView,
   type MapPoint,
 } from "../operator/dispute-evidence";
 import { loadUserNames } from "../operator/user-names";
@@ -232,6 +233,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     location: {
       checkIn: pointView(evidence.checkInLocation),
       completion: pointView(evidence.evidenceLocation),
+    },
+    // 定位核对（#1902）：距离与 Mismatch 判定已在 dispute-evidence 算好
+    //（对比点送货类完工是送达地址），不透传原始浮点与坐标；与上面的
+    // location（坐标与地图链接）分开下发，路由测试用 toEqual / Object.keys
+    // 锁了 location 两行各自的形状。
+    locationCheck: {
+      checkIn: evidence.checkInCheck,
+      completion: evidence.evidenceCheck,
     },
     evidence:
       evidence.evidence === undefined
@@ -784,22 +793,73 @@ function PhotoList({ photos, alt }: { photos: PhotoView[]; alt: string }) {
 }
 
 /**
- * 定位区块的一行 <dt>/<dd>（#1523）：有定位显示坐标（4 位小数，与照片
- * 水印同格式）和「在地图中打开」链接；没有定位显示「未提供定位」。
- * 链接是普通 <a>、新标签页、noopener noreferrer：目的地是站外的
- * Google Maps，不能用 <Link>（会被当成站内导航）。拼不出链接时只显示
- * 坐标。点击区按 MASTER.md 做 44px 高，下边的负外边距抵掉多出来的
- * 高度（写法同 Worker 详情页的地图链接）。
+ * 一行定位的核对结果（#1902，ADR 0017）：有精确坐标显示精确距离，超过
+ * 500 米（500 米整不算）加 Location Mismatch 标记（徽章样式照 Requester
+ * 验收区，#1901）；没有精确坐标显示按 suburb 中心点的估算、不判定。
+ * 没有定位时本行的「未提供定位」已由上面的空位显示、连中心点都查不到
+ *（unknown）时无可展示的距离——两者都不渲染这一行，不重复显示。t 不
+ * 支持插值，{m} / {km} 由代码 split/join 填；米数满 1 km 换算成一位
+ * 小数的公里（loader 已把米取整，不会出现多位小数）。写法同 Requester
+ * 验收页的 AcceptanceDistanceRow（#1901），距离行不提对比点是什么。
+ */
+function CheckDistanceLine({
+  lang,
+  check,
+}: {
+  lang: Lang;
+  check: LocationCheckView;
+}) {
+  if (check.kind === "exact") {
+    const distance =
+      check.meters < 1000
+        ? t(lang, "operator.disputeEvidence.location.exactMeters")
+            .split("{m}")
+            .join(String(check.meters))
+        : t(lang, "operator.disputeEvidence.location.exactKm")
+            .split("{km}")
+            .join((check.meters / 1000).toFixed(1));
+    return (
+      <p className="text-sm text-muted-foreground">
+        {distance}
+        {check.mismatch && (
+          <span className="ml-2 rounded-control bg-warning-soft px-2 py-0.5 text-xs font-medium text-warning">
+            {t(lang, "operator.disputeEvidence.location.mismatch")}
+          </span>
+        )}
+      </p>
+    );
+  }
+  if (check.kind === "estimate") {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {t(lang, "operator.disputeEvidence.location.estimate")
+          .split("{km}")
+          .join(String(check.km))}
+      </p>
+    );
+  }
+  return null;
+}
+
+/**
+ * 定位区块的一行 <dt>/<dd>（#1523；#1902 加核对结果）：有定位显示坐标
+ *（4 位小数，与照片水印同格式）、核对距离与「在地图中打开」链接；没有
+ * 定位显示「未提供定位」。链接是普通 <a>、新标签页、noopener
+ * noreferrer：目的地是站外的 Google Maps，不能用 <Link>（会被当成站内
+ * 导航）。拼不出链接时只显示坐标。点击区按 MASTER.md 做 44px 高，下边
+ * 的负外边距抵掉多出来的高度（写法同 Worker 详情页的地图链接）。
  */
 function LocationRow({
   label,
   point,
   none,
+  check,
   lang,
 }: {
   label: string;
   point: LocationPoint | null;
   none: string;
+  check: LocationCheckView;
   lang: Lang;
 }) {
   return (
@@ -813,6 +873,7 @@ function LocationRow({
             <p className="tabular-nums">
               {point.lat.toFixed(4)}, {point.lng.toFixed(4)}
             </p>
+            <CheckDistanceLine lang={lang} check={check} />
             {point.mapUrl !== null && (
               <a
                 href={point.mapUrl}
@@ -864,6 +925,7 @@ export default function OperatorDisputeEvidencePage() {
     selfSubmitted,
     evidence,
     location,
+    locationCheck,
     rejections,
     variations,
     dispute,
@@ -1000,10 +1062,11 @@ export default function OperatorDisputeEvidencePage() {
         )}
       </Card>
 
-      {/* 定位区块（#1523，#40 决定 2）：Check-in 与完工时的设备定位。
-          有定位显示坐标与「在地图中打开」链接；没有定位（含已过保留期
-          被清空，#462）显示「未提供定位」。两行同在 <dl> 里，链接的
-          可访问名相同，读屏软件靠同一组的标签区分。 */}
+      {/* 定位区块（#1523，#40 决定 2；#1902 加核对结果）：Check-in 与
+          完工时的设备定位。有定位显示坐标、核对距离与「在地图中打开」
+          链接；没有定位（含已过保留期被清空，#462）显示「未提供定位」。
+          两行同在 <dl> 里，链接的可访问名相同，读屏软件靠同一组的标签
+          区分。 */}
       <Card>
         <CardTitle>
           {t(lang, "operator.disputeEvidence.section.location")}
@@ -1014,12 +1077,14 @@ export default function OperatorDisputeEvidencePage() {
             label={t(lang, "operator.disputeEvidence.location.checkIn")}
             point={location.checkIn}
             none={t(lang, "operator.disputeEvidence.location.none")}
+            check={locationCheck.checkIn}
           />
           <LocationRow
             lang={lang}
             label={t(lang, "operator.disputeEvidence.location.completion")}
             point={location.completion}
             none={t(lang, "operator.disputeEvidence.location.none")}
+            check={locationCheck.completion}
           />
         </dl>
       </Card>
