@@ -6915,6 +6915,8 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       clock,
       repo: new PostgresRepository(pool),
       store,
+      // 质保期 Dispute 的照片上传（#1334）：门槛里用内存存储
+      photos: new InMemoryPhotoStore(),
     });
 
     const raised = await claims.raise("r1", assignment.id, {
@@ -6990,7 +6992,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7039,7 +7046,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7098,7 +7110,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7154,7 +7171,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { job, assignment } = await acceptedAssignment(clock);
     const repo = new PostgresRepository(pool);
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7221,7 +7243,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);
     const repo = new PostgresRepository(pool);
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7236,6 +7263,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         clock,
         repo: new PostgresRepository(poolB),
         store: storeB,
+        photos: new InMemoryPhotoStore(),
       });
       const results = await Promise.allSettled([
         claims.guarantee("op-finance", raised.id, "80.00"),
@@ -7277,7 +7305,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);
     const repo = new PostgresRepository(pool);
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     // 两张都到 refused（refused 不算未结，第二张能开）
     const first = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
@@ -7302,6 +7335,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         clock,
         repo: new PostgresRepository(poolB),
         store: storeB,
+        photos: new InMemoryPhotoStore(),
       });
       const results = await Promise.allSettled([
         claims.guarantee("op-finance", first.id, "60.00"),
@@ -7336,7 +7370,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7383,7 +7422,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7461,7 +7505,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7500,7 +7549,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7521,6 +7575,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         clock,
         repo: new PostgresRepository(poolB),
         store: storeB,
+        photos: new InMemoryPhotoStore(),
       });
       const results = await Promise.allSettled([
         claims.confirm("r1", raised.id),
@@ -7567,7 +7622,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     // 两张都到 refused（refused 不算未结，第二张能开）
     const first = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
@@ -7592,6 +7652,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         clock,
         repo: new PostgresRepository(poolB),
         store: storeB,
+        photos: new InMemoryPhotoStore(),
       });
       const results = await Promise.allSettled([
         claims.assignRepair("op-finance", first.id, "worker-repair", "60.00"),
@@ -7633,7 +7694,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const repo = new PostgresRepository(pool);
     // 门面带全第四个参数：403 只能来自命令层的财务检查（denyIfNotFinance），
     // 不是「未接 WarrantyClaims」的 403。
-    const warrantyClaims = createWarrantyClaims({ clock, repo, store });
+    const warrantyClaims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
 
     /** 读回用户后走门面调 guaranteeWarrantyClaim，断言 403。 */
     async function expectGuaranteeForbidden(id: string) {
@@ -7690,7 +7756,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const repo = new PostgresRepository(pool);
     // 门面带全第四个参数：403 只能来自命令层的财务检查（denyIfNotFinance），
     // 不是「未接 WarrantyClaims」的 403。
-    const warrantyClaims = createWarrantyClaims({ clock, repo, store });
+    const warrantyClaims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
 
     /** 读回用户后走门面调 assignWarrantyRepair，断言 403。 */
     async function expectAssignRepairForbidden(id: string) {

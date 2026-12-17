@@ -77,6 +77,7 @@ import {
   publishE2eJobWithOpenWindow,
   publishE2eOverlappingJob,
   raiseE2eDisputeWithPhoto,
+  raiseE2eWarrantyDisputeWithPhoto,
   raiseWarrantyClaim,
   refuseWarrantyClaim,
   rejectOnce,
@@ -13992,6 +13993,112 @@ test.describe.serial("主链路", () => {
     expect(claimsAfterClose).toHaveLength(2);
     expect(claimsAfterClose[0]).toEqual([claimId, "closed"]);
     expect(claimsAfterClose[1]?.[1]).toBe("open");
+  });
+
+  // 质保期 Dispute 1/5（#1334，#432 拆 1/5）：发起入口的页面由后续子票
+  // 接，本票只有命令层，没有可点的入口。这里沉淀浏览器回归：requester-1
+  // 对一张被原 Worker 拒绝（refused）的 Claim 走真实命令层发起质保期
+  // Dispute（说明 + 一张照片），warranty_disputes 恰好一条、裁决列为空；
+  // Claim / Assignment 状态和这张单的账本条数都不变；同一 Claim 第二次
+  // 发起被拒、不落库。页面上：财务的质保队列这一行仍是 Refused、详情页
+  // Status 仍是 Refused 且「Reassign repair」照常；Requester 的 Job 详情
+  // 质保区块仍是「Worker declined the repair」。
+  test("requester-1 对 refused 的 Warranty Claim 发起质保期 Dispute（命令层）：warranty_disputes 一条，Claim / Assignment 状态与账本不变，重复发起被拒；运营队列与详情、Requester Job 详情仍显示 Refused（#1334）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000182",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty dispute job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const description = "The shelf bracket has come off again";
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      description,
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    const ledgerBefore = await ledgerEntryCountOf(job.id);
+
+    const dispute = await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "The worker refused to fix the bracket",
+    );
+    expect(dispute.claimId).toBe(claim.id);
+    expect(dispute.photoRefs).toHaveLength(1);
+    const rows = (
+      await pool.query<{ claim_id: string; verdict_kind: string | null }>(
+        `select claim_id, verdict_kind from warranty_disputes
+          where claim_id = $1`,
+        [claim.id],
+      )
+    ).rows;
+    expect(rows).toEqual([{ claim_id: claim.id, verdict_kind: null }]);
+    // 发起不改 Claim、Assignment 状态，也不动账本（三项各断言一次）。
+    const claimStatus = (
+      await pool.query<{ status: string }>(
+        `select status from warranty_claims where id = $1`,
+        [claim.id],
+      )
+    ).rows[0]?.status;
+    expect(claimStatus).toBe("refused");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("accepted");
+    expect(await ledgerEntryCountOf(job.id)).toBe(ledgerBefore);
+    // 同一 Claim 第二次发起被拒，不落库。
+    await expect(
+      raiseE2eWarrantyDisputeWithPhoto("requester-1", claim.id, "Again"),
+    ).rejects.toMatchObject({ name: "WarrantyDisputeAlreadyExistsError" });
+    const count = (
+      await pool.query<{ n: number }>(
+        `select count(*)::int as n from warranty_disputes where claim_id = $1`,
+        [claim.id],
+      )
+    ).rows[0]?.n;
+    expect(count).toBe(1);
+
+    // 财务（operator-1）质保队列：这一行仍是 Refused；详情页 Status 仍是
+    // Refused，「Reassign repair」照常。复用登好的 operatorPage；单跑时
+    // 落在 /login 或页头不是 Finance 档位才补登（写法同 #1546）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/categories");
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", "/operator/categories");
+      await operator.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+    await operator.goto("/operator/warranty-claims");
+    const row = operator.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    await expect(row.locator("td").nth(3)).toHaveText(/^Refused$/);
+    await row.locator("td").nth(0).getByRole("link", { name: jobTitle }).click();
+    await expect(operator).toHaveURL(
+      new RegExp(`/operator/warranty-claims/${claim.id}$`),
+    );
+    const claimRows = rowsOf(cardOf(operator, "Claim"));
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(cardOf(operator, "Reassign repair")).toBeVisible();
+
+    // Requester 的 Job 详情：质保区块仍是这张 Claim，状态「Worker declined
+    // the repair」，说明原文在。
+    const requester = requesterPage!;
+    const detailUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(detailUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, detailUrl);
+    }
+    const warrantyCard = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..");
+    const claims = warrantyCard.getByRole("listitem");
+    await expect(claims).toHaveCount(1);
+    await expect(
+      claims.nth(0).getByText("Worker declined the repair", { exact: true }),
+    ).toBeVisible();
+    await expect(claims.nth(0).getByText(description)).toBeVisible();
   });
 
   // #1682（#1596 后续，票面 Browser check 的沉淀）：送货类 Job 的返修单页

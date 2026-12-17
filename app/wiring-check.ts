@@ -36,6 +36,9 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // 在财务的 Claim 详情页，被另派的 Worker 提交返修在返修单页），超时由
   // advanceToNow 推进。直接 Guarantee 入口由 #1337 删除，不再补入口。
   guaranteeWarrantyClaim: "由 #1337 删除",
+  // 质保期 Dispute：#1334（拆票 1/5）只做建表、core 与命令层，发起入口
+  // （Requester / 组织成员对 refused / timedOut 的 Claim）由后续子票接线。
+  raiseWarrantyDispute: "#1334 后续子票",
   // Organization：入口由 #1478 接上。
   registerOrganization: "#1478",
   addOrganizationMember: "#1478",
