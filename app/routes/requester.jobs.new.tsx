@@ -273,23 +273,34 @@ export async function action({ request }: Route.ActionArgs) {
       "../core/marketplace/open-phase-candidates"
     );
     // 表单只有 categoryId（还没有 CategorySnapshot 快照）与地址四字段，
-    // 拼候选判定实际用到的子集（CandidateJob）。owner 用会话本人 user.id
-    // （ADR 0007）：这一步还没校验成员关系，按提交的 onBehalfOf 算会探到
-    // 别的 Organization 的候选数据；发布时的名义由命令层查库把关后再定。
+    // 拼候选判定实际用到的子集（CandidateJob）。owner 默认是会话本人
+    // user.id；选了 Organization 名义（#1434）时，先用 loader 同一份
+    // 「本人可发布的 Organization」列表核对，在列表里才用 orgId 作 owner
+    // （ADR 0007：Organization 单的 Favorite 是 Organization 的），不在
+    // 列表里仍用 user.id——不按未经核对的 onBehalfOf 去探别的
+    // Organization 的候选数据；发布时的名义由命令层查库把关后再定。
     // 候选判断用 action 时刻，预计公开时间仍用 loader 下发的 now——这是
     // 估计值，两者不必对齐。
-    const candidateJob = {
-      requesterId: user.id,
-      category: { categoryId: parsed.input.categoryId },
-      requiredEquipment: parsed.input.requiredEquipment,
-      addressSuburb: parsed.input.address.suburb,
-      addressCity: parsed.input.address.city,
-    };
     const repo = getServerRepository();
     // 查库出错不挡确认步骤（口径同发布路径的开放阶段降级）：不下发
     // 候选标志，页面退回上限估计；日志只写错误名，不写个人数据。
     let publicPhaseCandidates: PublicPhaseCandidates | undefined;
     try {
+      const onBehalfOf = parsed.input.onBehalfOf;
+      const owner =
+        onBehalfOf !== undefined &&
+        (
+          await getServerOrganizations().listPublishableOrganizations(user.id)
+        ).some((org) => org.id === onBehalfOf)
+          ? onBehalfOf
+          : user.id;
+      const candidateJob = {
+        requesterId: owner,
+        category: { categoryId: parsed.input.categoryId },
+        requiredEquipment: parsed.input.requiredEquipment,
+        addressSuburb: parsed.input.address.suburb,
+        addressCity: parsed.input.address.city,
+      };
       const [favorite, priority] = await Promise.all([
         hasFavoriteCandidates(repo, candidateJob),
         hasPriorityCandidates(repo, candidateJob, new Date()),
@@ -1519,7 +1530,8 @@ function ReviewStep({
                 label={t(lang, "requester.postJob.publishAs.label")}
                 value={t(lang, "requester.postJob.publishAs.review").replace(
                   "{name}",
-                  publishAsOrg.name,
+                  // 函数形式：名称里的 $&、$` 等不按替换模式解析。
+                  () => publishAsOrg.name,
                 )}
               />
             </div>

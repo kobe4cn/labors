@@ -1508,6 +1508,37 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
     );
   });
 
+  it("确认步骤：名称含 $&、$` 时按字面显示（不按 replace 的替换模式解析）", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: [{ id: ORG_ID, name: "A$&B$`C Ltd" }] },
+    );
+
+    expect(html).toContain("<span>Publish as A$&amp;B$`C Ltd</span>");
+  });
+
+  it("400 回填：values 带 onBehalfOf 时下拉选中该 Organization（不退回个人名义）", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { onBehalfOf: ORG_ID_2 } },
+      { organizations: ORGS },
+    );
+
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    expect(selects).toHaveLength(1);
+    const start = html.indexOf(selects[0]!);
+    const body = html.slice(start, html.indexOf("</select>", start));
+    expect(body).toMatch(
+      new RegExp(
+        `<option value="${ORG_ID_2}"[^>]*selected[^>]*>Demo Organization Ltd</option>`,
+      ),
+    );
+    expect(body).not.toMatch(/<option value=""[^>]*selected/);
+  });
+
   it("确认步骤：zh-CN 显示「以 Kiwi Plumbing Ltd 名义发布」", () => {
     const html = renderNewJob(
       true,

@@ -973,6 +973,83 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(state.gateway!.charges).toEqual([]);
   });
 
+  it("intent=review：选了本人可发布的 Organization 时按 Organization 的 Favorite 估算；别人的 Organization 不按它算（#1434，#1128 后续）", async () => {
+    const { route, cookie } = await loginRequester();
+    // 同一个 Favorite Worker（plumbing、常驻 Mount Eden，能看到这张单）
+    // 只被 Organization 标为 Favorite，个人名下没有。
+    await state.repo!.saveWorkerProfile({
+      userId: "w-fav",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["plumbing"],
+      equipment: [],
+    });
+    const mine = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    await state.repo!.setRequesterMark(mine.id, "w-fav", "favorite");
+    // 别人的 Organization（requester-1 不是成员）同样标了这位 Favorite。
+    await state.repo!.createUser({
+      id: "requester-9",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const others = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Other Builders Ltd",
+        nzbn: "9429041234567",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-9",
+    );
+    await state.repo!.setRequesterMark(others.id, "w-fav", "favorite");
+
+    async function candidatesFor(onBehalfOf: string | undefined) {
+      const result = (await route.action(
+        actionArgs(
+          reviewForm(
+            "review",
+            onBehalfOf === undefined
+              ? {}
+              : { onBehalfOf, submissionToken: randomUUID() },
+          ),
+          { Cookie: cookie },
+        ),
+      )) as unknown as {
+        data: {
+          publicPhaseCandidates: { favorite: boolean; priority: boolean };
+        };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(200);
+      return result.data.publicPhaseCandidates;
+    }
+
+    // 个人名义：个人名下没有 Favorite。
+    expect(await candidatesFor(undefined)).toEqual({
+      favorite: false,
+      priority: false,
+    });
+    // 本人是管理员的 Organization：按它的 Favorite 估算。
+    expect(await candidatesFor(mine.id)).toEqual({
+      favorite: true,
+      priority: false,
+    });
+    // 别人的 Organization：不按它算（不探它的候选数据），退回本人。
+    expect(await candidatesFor(others.id)).toEqual({
+      favorite: false,
+      priority: false,
+    });
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+  });
+
   it("intent=review：候选查库出错不挡确认步骤，照常 200、不下发候选标志（页面退回上限估计，#1612）", async () => {
     const { route, cookie } = await loginRequester();
     const listMarks = vi
