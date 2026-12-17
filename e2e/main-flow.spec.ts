@@ -37,7 +37,13 @@ import { lookupSuburb } from "../app/core/nz-suburbs";
 import { tierForWorker } from "../app/core/tier";
 import { maskNzBankAccount } from "../app/worker/bank-account";
 import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
-import { moveJobStartToSoon, pool, repo, warrantyClaims } from "./support/db";
+import {
+  marketplace,
+  moveJobStartToSoon,
+  pool,
+  repo,
+  warrantyClaims,
+} from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
 import {
@@ -1901,6 +1907,64 @@ test.describe.serial("主链路", () => {
         .getByRole("cell")
         .nth(1),
     ).toContainText("Payment failed");
+  });
+
+  // #1413（#695 决定 Q2=A）：Requester 隐藏过的支付失败单不再出现在
+  // 「我的工单」里，未隐藏的照常列出；详情页照常能打开。隐藏走 Core 的
+  // hideJob（详情页按钮在后续子票），支付失败单在测试进程里直写库。
+  test("列表页：隐藏过的支付失败单不再列出，未隐藏的照常列出，详情页仍能打开（#1413）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const failedJob = async (title: string) => {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const job = await repo.saveJobAwaitingPayment(
+        {
+          requesterId: "requester-1",
+          title,
+          description: { text: "Payment failed.", lang: "en" },
+          price: 13_000,
+          timeWindow: {
+            start,
+            end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt: new Date(),
+          category: snapshotOf(preset),
+        },
+        { price: 13_000, fee: 680 },
+      );
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+      return job;
+    };
+    const visibleTitle = "E2E 1413 visible failed job";
+    const hiddenTitle = "E2E 1413 hidden failed job";
+    await failedJob(visibleTitle);
+    const hidden = await failedJob(hiddenTitle);
+    const rowOf = (title: string) =>
+      page.getByRole("table").getByRole("row").filter({ hasText: title });
+
+    await page.goto("/requester/jobs");
+    await expect(rowOf(hiddenTitle)).toHaveCount(1);
+
+    await marketplace().hideJob("requester-1", hidden.id);
+    await page.goto("/requester/jobs");
+    // 先断言未隐藏的那行在（页面已渲染），再断言隐藏的不在。
+    await expect(rowOf(visibleTitle)).toHaveCount(1);
+    await expect(rowOf(visibleTitle).getByRole("cell").nth(1)).toContainText(
+      "Payment failed",
+    );
+    await expect(rowOf(hiddenTitle)).toHaveCount(0);
+    await expect(
+      page
+        .locator('ul[class*="md:hidden"]')
+        .locator("li", { hasText: hiddenTitle }),
+    ).toHaveCount(0);
+
+    await page.goto(`/requester/jobs/${hidden.id}`);
+    await expect(page.getByRole("heading", { name: hiddenTitle })).toBeVisible();
   });
 
   // #695 决定 Q1=A（#1411）：详情页的价格卡对支付失败、待付款的单取付款
