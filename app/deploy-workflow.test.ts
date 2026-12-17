@@ -133,6 +133,28 @@ export function rolloutCheckViolations(text: string): string[] {
   return violations;
 }
 
+// AWS CLI 的 --query 是 JMESPath，不是 jq：没有 select()、字段不以 . 开头；
+// describe-services / describe-tasks 的输出顶层分别是 services[] / tasks[]，
+// 查询必须从这两个键开始（#1752 验收：jq 语法塞进 --query 每次都报错退出）。
+export function cliQueryViolations(text: string): string[] {
+  const violations: string[] = [];
+  const commands = text.split(/(?=aws (?:ecs|ecr) )/);
+  for (const command of commands) {
+    const sub = /^aws (?:ecs|ecr) ([a-z-]+)/.exec(command)?.[1];
+    for (const match of command.matchAll(/--query (['"])(.*?)\1/g)) {
+      const query = match[2];
+      if (/\bselect\s*\(/.test(query) || /(^|[\s|(\[,])\.[A-Za-z]/.test(query))
+        violations.push(`--query 用了 jq 语法（JMESPath 没有 select / 开头的点）：${query}`);
+      const top = sub === "describe-services" ? "services" : sub === "describe-tasks" ? "tasks" : null;
+      if (top && !query.trimStart().startsWith(top) && !query.trimStart().startsWith("{"))
+        violations.push(`aws ecs ${sub} 的 --query 必须从顶层 ${top} 开始：${query}`);
+    }
+  }
+  if (!/deployments\[\?status\s*==\s*'PRIMARY'\]/.test(text))
+    violations.push("没有用 JMESPath 过滤 PRIMARY 部署（deployments[?status=='PRIMARY']）");
+  return violations;
+}
+
 // 第三方 action 固定到 40 位 commit sha，行尾注释写版本（同 ci.yml）。
 export function actionPinningViolations(text: string): string[] {
   const violations: string[] = [];
@@ -175,6 +197,7 @@ describe("部署工作流契约（#1752）", () => {
     expect(migrationOrderViolations(workflow)).toEqual([]);
     expect(rolloutCheckViolations(workflow)).toEqual([]);
     expect(actionPinningViolations(workflow)).toEqual([]);
+    expect(cliQueryViolations(workflow)).toEqual([]);
   });
 
   it.each<[string, string, (text: string) => string[], string]>([
@@ -270,6 +293,24 @@ describe("部署工作流契约（#1752）", () => {
       workflow.replace('"COMPLETED"', '"FINISHED"'),
       rolloutCheckViolations,
       "COMPLETED",
+    ],
+    [
+      "--query 里写 jq 的 select",
+      "aws ecs describe-services --cluster c --services s \\\n  --query 'services[0].deployments[] | select(.status == \"PRIMARY\")' --output json",
+      cliQueryViolations,
+      "jq 语法",
+    ],
+    [
+      "describe-services 的 --query 不从 services 开始",
+      "aws ecs describe-services --cluster c --services s \\\n  --query \"deployments[?status=='PRIMARY'] | [0].rolloutState\" --output text",
+      cliQueryViolations,
+      "顶层 services",
+    ],
+    [
+      "不过滤 PRIMARY 部署",
+      workflow.replace("deployments[?status=='PRIMARY']", "deployments[0]"),
+      cliQueryViolations,
+      "PRIMARY",
     ],
     [
       "action 用 tag 而不是 sha",

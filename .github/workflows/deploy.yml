@@ -252,9 +252,10 @@ jobs:
             # services-stable 在 circuit breaker 回滚后照样返回成功，所以
             # 再查 PRIMARY 部署：rolloutState 必须是 COMPLETED，且必须指向
             # 刚注册的新版本（回滚后 PRIMARY 还是旧 arn，也要判失败）。
+            # --query 是 JMESPath（不是 jq）：外层用双引号，'PRIMARY' 是 raw string。
             primary=$(aws ecs describe-services --cluster "$ECS_CLUSTER" \
               --services "$service" \
-              --query 'deployments[] | select(.status == "PRIMARY") | [.rolloutState, .taskDefinition]' \
+              --query "services[0].deployments[?status=='PRIMARY'] | [0].[rolloutState, taskDefinition]" \
               --output json)
             rollout_state=$(jq -r '.[0]' <<<"$primary")
             primary_arn=$(jq -r '.[1]' <<<"$primary")
