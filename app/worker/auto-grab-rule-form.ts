@@ -15,6 +15,7 @@
 // serviceArea 时忽略提交的最大距离（缺键、空串、垃圾值都不报错，
 // decided 4：页面切单选时隐藏的输入框可能还留着值），成功结果不带
 // maxDistanceKm 键——PG 读回 NULL 也不带键，与契约测试一致。
+import type { AutoGrabEligibility, AutoGrabIneligibleReason } from "../core/auto-grab-eligibility";
 import type { AutoGrabConfig } from "../core/ports/open-phase";
 import type { AutoGrabRule } from "../core/ports/worker-profile";
 import { MAX_JOB_PRICE_CENTS } from "../core/money";
@@ -34,17 +35,20 @@ export type AutoGrabRuleField =
   | "startTime"
   | "endTime"
   | "dailyCap"
-  | "minIntervalMinutes";
+  | "minIntervalMinutes"
+  | "enabled";
 
 /**
  * 错误码：invalid 是非字符串 / 重复提交 / 缺失 / 格式（含 days 的
- * 0–6 与不重复、areaMode 枚举、HH:MM、整数形态）；aboveCap 只给
- * dailyCap 过平台上限；belowMin 只给 minIntervalMinutes 低于平台
- * 最低值；notQualified 只给 categoryIds 不在资格集合里（存在但没
- * 资格与不存在区分不出，decided 5）；startNotBeforeEnd 只给开始
- * 不早于结束（挂在 endTime 上）；negative 只给 minPrice 负数；
- * outOfRange 给过了格式但数值越界（dailyCap 0、minInterval > 1440、
- * minPrice 过 MAX_JOB_PRICE_CENTS、maxDistanceKm 出 1–200）。
+ * 0–6 与不重复、areaMode 枚举、HH:MM、整数形态、enabled 只认恰好一
+ * 个 "on"）；aboveCap 只给 dailyCap 过平台上限；belowMin 只给
+ * minIntervalMinutes 低于平台最低值；notQualified 只给 categoryIds
+ * 不在资格集合里（存在但没资格与不存在区分不出，decided 5）；
+ * startNotBeforeEnd 只给开始不早于结束（挂在 endTime 上）；negative
+ * 只给 minPrice 负数；outOfRange 给过了格式但数值越界（dailyCap 0、
+ * minInterval > 1440、minPrice 过 MAX_JOB_PRICE_CENTS、maxDistanceKm
+ * 出 1–200）；notEligible 只给 enabled——没资格的 Worker 要从关改开
+ * （#1908，资格由调用方在服务端现算后经 decideAutoGrabEnabled 判定）。
  */
 export type AutoGrabRuleError =
   | "invalid"
@@ -53,7 +57,8 @@ export type AutoGrabRuleError =
   | "notQualified"
   | "startNotBeforeEnd"
   | "negative"
-  | "outOfRange";
+  | "outOfRange"
+  | "notEligible";
 
 /** 解析结果：成功给规则（不含 workerId / enabled，由调用方补）。 */
 export type AutoGrabRuleFormResult =
@@ -329,4 +334,53 @@ export function parseAutoGrabRuleForm(
     rule.maxDistanceKm = distanceValue;
   }
   return { ok: true, rule };
+}
+
+/** parseAutoGrabEnabled 的结果：拿到表单要的开关状态，或解析失败。 */
+export type AutoGrabEnabledParseResult =
+  | { ok: true; requested: boolean }
+  | { ok: false };
+
+/**
+ * 启停开关（#1908）的解析：checkbox 不勾选时不随表单提交，所以字段
+ * 缺省是合法的 false——先用 has 区分「缺省」与「重复 / File」（后者
+ * singleString 回 null）。恰好一个 "on" 是 true；其余（"true"、空串、
+ * 控制字符、超长串、同名提交两次、File 条目）都算 invalid，调用方按
+ * `enabled: "invalid"` 返回 400。HTML 表单里 checkbox 的提交值就是
+ * "on"，不认别的写法。
+ */
+export function parseAutoGrabEnabled(
+  form: FormData,
+): AutoGrabEnabledParseResult {
+  if (!form.has("enabled")) {
+    return { ok: true, requested: false };
+  }
+  const raw = singleString(form, "enabled");
+  if (raw === null) {
+    return { ok: false };
+  }
+  return raw === "on" ? { ok: true, requested: true } : { ok: false };
+}
+
+/** decideAutoGrabEnabled 的结果：按决定后的值保存，或拒绝及原因。 */
+export type AutoGrabEnabledDecision =
+  | { ok: true; enabled: boolean }
+  | { ok: false; reason: AutoGrabIneligibleReason };
+
+/**
+ * 启停决定（#1908，ADR 0014「资格」）：唯一拒绝的情况是「没资格、
+ * 表单要启用、库里原来不是启用」——已暂停的 Worker 可以停用；已暂停
+ * 时保存其他字段、开关保持开，规则仍是启用（资格恢复后自动生效）；
+ * 有资格时按表单的值保存。eligibility 由调用方在服务端现算，不信
+ * 表单与 loader 下发的值。
+ */
+export function decideAutoGrabEnabled(input: {
+  requested: boolean;
+  stored: boolean;
+  eligibility: AutoGrabEligibility;
+}): AutoGrabEnabledDecision {
+  if (!input.eligibility.ok && input.requested && !input.stored) {
+    return { ok: false, reason: input.eligibility.reason };
+  }
+  return { ok: true, enabled: input.requested };
 }

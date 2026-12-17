@@ -9915,6 +9915,22 @@ test.describe.serial("主链路", () => {
     await expect(page.locator('input[name="categoryIds"]:checked')).toHaveCount(
       0,
     );
+    // #1908：种子 Worker 是 newcomer，启用开关禁用并显示原因；没启用过，
+    // 不出现「已暂停」区域。资格达标后的启用 / 停用与「已暂停」由
+    // app/routes/worker.me.auto-grab.test.ts 覆盖（#1113 最后一张子票走通）。
+    const enableToggle = page.getByRole("checkbox", {
+      name: "Enable Auto-Grab Rule",
+      exact: true,
+    });
+    await expect(enableToggle).toBeDisabled();
+    await expect(enableToggle).not.toBeChecked();
+    await expect(
+      page.getByText(
+        "Newcomers cannot enable Auto-Grab yet: complete Jobs to reach a higher tier first.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(page.getByTestId("auto-grab-paused")).toHaveCount(0);
 
     // 2. 勾一个 Category、最低价格 50 保存：跳回本页出现成功提示并回显。
     const save = page.getByRole("button", { name: "Save", exact: true });
