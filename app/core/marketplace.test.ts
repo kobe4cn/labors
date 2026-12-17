@@ -10,6 +10,7 @@ import {
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
+import { JobNotHideableError } from "./marketplace/jobs";
 import type { SavedPaymentMethod } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
@@ -3833,6 +3834,92 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
       e.memo.startsWith("Refund"),
     );
     expect(refunds).toHaveLength(1);
+  });
+});
+
+describe("hideJob：Requester 隐藏支付失败的单（#1413，#695 决定 Q2=A）", () => {
+  async function setupPaymentFailedJob() {
+    const { clock, repo, marketplace, notifier } = await setup();
+    const job = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a sofa",
+      description: { text: "Sofa move", lang: "en" },
+      price: 8_000,
+      timeWindow: validTimeWindow(),
+      status: "paymentFailed",
+      publishedAt: NOW,
+    });
+    return { clock, repo, marketplace, notifier, job };
+  }
+
+  it("隐藏自己的 paymentFailed 单：hiddenAt 取 marketplace 时钟，账本与通知都不动", async () => {
+    const { clock, repo, marketplace, notifier, job } =
+      await setupPaymentFailedJob();
+    const ledgerBefore = await repo.listLedgerEntries();
+    const notificationsBefore = notifier.items.length;
+
+    clock.advance(120_000);
+    await marketplace.hideJob("r1", job.id);
+
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.status).toBe("paymentFailed");
+    expect(stored?.hiddenAt).toEqual(new Date(NOW.getTime() + 120_000));
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore.length);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("重复隐藏已隐藏的单是幂等成功：hiddenAt 保留第一次的时间", async () => {
+    const { clock, repo, marketplace, job } = await setupPaymentFailedJob();
+    await marketplace.hideJob("r1", job.id);
+    const first = (await marketplace.getJob(job.id))?.hiddenAt;
+    assert(first !== undefined);
+
+    clock.advance(60_000);
+    await marketplace.hideJob("r1", job.id);
+
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.hiddenAt).toEqual(first);
+  });
+
+  it.each(["open", "pendingPayment", "grabbed", "cancelled"] as const)(
+    "%s 的 Job 不可隐藏：抛 JobNotHideableError 且不写 hiddenAt",
+    async (status) => {
+      const { repo, marketplace, job } = await setupPaymentFailedJob();
+      // 同一张单改成目标状态，避免为每个状态各造一张单。
+      await repo.updateJob({ ...job, status });
+      const ledgerBefore = await repo.listLedgerEntries();
+
+      const error = await marketplace.hideJob("r1", job.id).catch(
+        (error: unknown) => error,
+      );
+      expect(error).toBeInstanceOf(JobNotHideableError);
+      const stored = await marketplace.getJob(job.id);
+      expect(stored?.hiddenAt).toBeUndefined();
+      expect(stored?.status).toBe(status);
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore.length);
+    },
+  );
+
+  it("别人的 Job 不可隐藏：抛 JobNotHideableError 且不写 hiddenAt", async () => {
+    const { repo, marketplace, job } = await setupPaymentFailedJob();
+
+    const error = await marketplace.hideJob("r2", job.id).catch(
+      (error: unknown) => error,
+    );
+
+    expect(error).toBeInstanceOf(JobNotHideableError);
+    expect((await marketplace.getJob(job.id))?.hiddenAt).toBeUndefined();
+  });
+
+  it("Job 不存在：抛 JobNotHideableError", async () => {
+    const { marketplace } = await setupPaymentFailedJob();
+
+    const error = await marketplace
+      .hideJob("r1", "no-such-job")
+      .catch((error: unknown) => error);
+
+    expect(error).toBeInstanceOf(JobNotHideableError);
+    expect((error as JobNotHideableError).jobId).toBe("no-such-job");
   });
 });
 

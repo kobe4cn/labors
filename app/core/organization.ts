@@ -1,6 +1,7 @@
 import { normalizePhone } from "../auth/otp";
 import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import type { RequesterJobRow } from "../requester/job-rows";
+import { hiddenFromRequesterList } from "../requester/list-visibility";
 import { parsePaymentLimitCents } from "./payment-limit";
 import {
   OrganizationMemberExistsError,
@@ -680,10 +681,13 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
         repo.listAssignments(),
         repo.listLedgerEntries(),
       ]);
+      // Requester 隐藏过的支付失败单不再列出（#1413）：过滤在付款查询
+      // 与拼行之前，同个人列表（app/routes/requester.jobs.tsx）。
+      const visibleJobs = jobs.filter((job) => !hiddenFromRequesterList(job));
       // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：金额取付款记录，
       // 只取 Organization 名下的候选，一次批量取回。
-      const payments = await paymentsForJobRows(repo, jobs, [orgId]);
-      return requesterJobRows(orgId, jobs, assignments, ledger, payments);
+      const payments = await paymentsForJobRows(repo, visibleJobs, [orgId]);
+      return requesterJobRows(orgId, visibleJobs, assignments, ledger, payments);
     },
   };
 }

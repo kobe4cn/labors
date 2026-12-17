@@ -282,6 +282,12 @@ export interface Commands {
    */
   cancelJob(jobId: string, opts?: OnBehalfOfOpts): Promise<Job>;
   /**
+   * Requester 隐藏自己支付失败的单（#1413）：只从列表里消失，详情页
+   * 与付款记录保留；onBehalfOf 时以 Organization 名义（同上，须为
+   * Member）。角色限 requester（同 cancelJob）。
+   */
+  hideJob(jobId: string, opts?: OnBehalfOfOpts): Promise<void>;
+  /**
    * Requester 打回 Assignment 的完工（#102）：evidenceSubmitted → rejected，
    * 第二次打回 → disputed。理由必填、照片至少一张。
    */
@@ -1364,6 +1370,10 @@ export function commandsFor(
     async cancelJob(jobId, opts) {
       denyIfNot("requester");
       return marketplace.cancelJob(await requesterIdFor(opts), jobId);
+    },
+    async hideJob(jobId, opts) {
+      denyIfNot("requester");
+      return marketplace.hideJob(await requesterIdFor(opts), jobId);
     },
     async reject(assignmentId, input, opts) {
       denyIfNot("requester");

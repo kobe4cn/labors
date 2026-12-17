@@ -1630,4 +1630,41 @@ describe("listJobRows（#186）", () => {
     );
     expect(singleSpy).toHaveBeenCalledTimes(0);
   });
+
+  it("隐藏过的支付失败单不再列出，未隐藏的照常列出，recover 转回 open 后重新出现（#1413）", async () => {
+    const { organization } = await ownerWithOrg();
+    // 未隐藏的支付失败单：作为否定断言的对照，先证明它能列出。
+    const failed = await repo.saveJobAwaitingPayment(newJob(organization.id), {
+      price: 12_000,
+      fee: 630,
+    });
+    await repo.settleJobPayment(failed.id, "failed", []);
+    // 要隐藏的支付失败单（造法同 repository-contract：先绑 intent，再
+    // 结算成 failed，之后隐藏、最后 recover）。
+    const hidden = await repo.saveJobAwaitingPayment(newJob(organization.id), {
+      price: 80_000,
+      fee: 4_000,
+    });
+    await repo.setJobPaymentIntent(hidden.id, "pi_recover_1413");
+    await repo.settleJobPayment(hidden.id, "failed", []);
+
+    const before = await orgs.listJobRows(organization.id);
+    expect(before.map((row) => row.id).sort()).toEqual(
+      [failed.id, hidden.id].sort(),
+    );
+
+    await repo.hideFailedJob(hidden.id, new Date("2027-01-06T00:00:00Z"));
+
+    const afterHide = await orgs.listJobRows(organization.id);
+    // 未隐藏的支付失败单照常出现；隐藏过的消失。
+    expect(afterHide.map((row) => row.id)).toEqual([failed.id]);
+
+    // 晚到的成功 webhook：recover 把单转回 open（hiddenAt 不清），
+    // 状态不再是 paymentFailed，重新出现在列表里。
+    expect(
+      await repo.recoverFailedJobPayment(hidden.id, "pi_recover_1413", []),
+    ).toBe(true);
+    const afterRecover = await orgs.listJobRows(organization.id);
+    expect(afterRecover.map((row) => row.id)).toEqual([failed.id, hidden.id]);
+  });
 });

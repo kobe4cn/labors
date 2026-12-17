@@ -498,6 +498,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.cancelJob("job-1"),
   },
   {
+    command: "hideJob",
+    roles: ["worker", "operator"],
+    call: (c) => c.hideJob("job-1"),
+  },
+  {
     command: "runPayout",
     roles: ["requester", "worker"],
     call: (c) => c.runPayout(),
@@ -827,6 +832,34 @@ describe("命令门面的角色收口", () => {
     const cancelled = await requester.cancelJob(ownJob.id);
     expect(cancelled.status).toBe("cancelled");
     expect(cancelled.price).toBe(20_000);
+  });
+
+  it("hideJob：Requester 能隐藏自己支付失败的单（#1413）；finance Operator 同样被拒", async () => {
+    const { repo, marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const job = await repo.saveJob({
+      requesterId: USERS.requester.id,
+      title: "Move a sofa",
+      description: { text: "Sofa move", lang: "en" },
+      price: 8_000,
+      timeWindow: validTimeWindow(),
+      status: "paymentFailed",
+      publishedAt: NOW,
+    });
+
+    await requester.hideJob(job.id);
+
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.status).toBe("paymentFailed");
+    expect(stored?.hiddenAt).toBeInstanceOf(Date);
+
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+    await expectForbidden("finance Operator 调 hideJob 应被拒", () =>
+      financeOperator.hideJob(job.id),
+    );
   });
 
   it("reject：Requester 自己能打回（发布 → 交证 → 打回）", async () => {
@@ -6303,6 +6336,21 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     ]);
   });
 
+  it("以 Organization 名义隐藏支付失败的单（#1413）：Member B 带 onBehalfOf 能隐藏；个人身份被拒", async () => {
+    const { repo, marketplace, b, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    await repo.updateJob({ ...job, status: "paymentFailed" });
+
+    // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester（orgId），
+    // Core 拒绝（抛普通 Error）
+    await expect(b.hideJob(job.id)).rejects.toThrow();
+    expect((await marketplace.getJob(job.id))?.hiddenAt).toBeUndefined();
+
+    await b.hideJob(job.id, { onBehalfOf: org.id });
+
+    expect((await marketplace.getJob(job.id))?.hiddenAt).toBeInstanceOf(Date);
+  });
+
   it("以 Organization 名义批准 / 拒绝 Variation（#601）：Member B 能批准、能拒绝；个人身份被拒；被移除的 Member、非 Member 带 onBehalfOf → 403，不扣款、不记账", async () => {
     const { repo, marketplace, payments, a, b, userB, org } =
       await orgWithMemberB();
@@ -6847,9 +6895,16 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("非 Member 以 org 名义改价", () =>
       c.changeJobPrice(orgJob.id, 20_000, { onBehalfOf: org.id }),
     );
-    // 无副作用：不扣款、价格不变、账本不动。
+    // 非 Member 隐藏同样进不来（orgIdIfMember 403，#1413）：单转成
+    // 支付失败后再试，hiddenAt 不写。
+    await repo.updateJob({ ...orgJob, status: "paymentFailed" });
+    await expectForbidden("非 Member 以 org 名义隐藏", () =>
+      c.hideJob(orgJob.id, { onBehalfOf: org.id }),
+    );
+    // 无副作用：不扣款、价格不变、账本不动、hiddenAt 没写。
     expect(payments.charges).toEqual([]);
     expect((await marketplace.getJob(orgJob.id))?.price).toBe(10_000);
+    expect((await marketplace.getJob(orgJob.id))?.hiddenAt).toBeUndefined();
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
 
     // 现有路由都是两参调用（#9 的决定）：Organization 能力整体关闭。

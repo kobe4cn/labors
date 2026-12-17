@@ -25,6 +25,7 @@ import type { AssignmentStatus, JobStatus } from "../core/ports";
 import { StatusBadge } from "../ui/status-badge";
 import { ClipboardList } from "../ui/icons";
 import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
+import { hiddenFromRequesterList } from "../requester/list-visibility";
 import { requesterStatusKey } from "../requester/status-label";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
@@ -52,6 +53,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     repo.listAssignments(),
     repo.listLedgerEntries(),
   ]);
+  // Requester 隐藏过的支付失败单不再列出（#1413，#695 决定 Q2=A）：
+  // 过滤在最前面，后面的付款查询与拼行都不为已隐藏的单花查库和计算。
+  const visibleJobs = jobs.filter((job) => !hiddenFromRequesterList(job));
   // Organization 名下的 Job（#985，ADR 0007）：requesterId 是 orgId 的单，
   // 用户是其 Member 时也列进来。成员关系每次请求实时查库，不缓存（多实例
   // 部署，Web 进程不保存跨请求状态），且一次 listOrganizationsForUser 查出
@@ -61,14 +65,14 @@ export async function loader({ request }: Route.LoaderArgs) {
   const memberOrganizations = await repo.listOrganizationsForUser(user.id);
   // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：这两格取付款记录。
   // 候选只含本人和所属 Organization 名下的这两种单，一次批量取回。
-  const payments = await paymentsForJobRows(repo, jobs, [
+  const payments = await paymentsForJobRows(repo, visibleJobs, [
     user.id,
     ...memberOrganizations.map((org) => org.id),
   ]);
   // 个人行与各 Organization 的行合并后按 publishedAt 倒序（比较写法同
   // app/requester/job-rows.ts：同秒按 id 稳定排序）。合并前从 jobs 取出
   // publishedAt 带在每一项上，取不到的项过滤掉。
-  const jobsById = new Map(jobs.map((job) => [job.id, job] as const));
+  const jobsById = new Map(visibleJobs.map((job) => [job.id, job] as const));
   const withPublishedAt = (
     rows: ReturnType<typeof requesterJobRows>,
     organizationName: string | null,
@@ -81,12 +85,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     });
   const merged = [
     ...withPublishedAt(
-      requesterJobRows(user.id, jobs, assignments, ledger, payments),
+      requesterJobRows(user.id, visibleJobs, assignments, ledger, payments),
       null,
     ),
     ...memberOrganizations.flatMap((org) =>
       withPublishedAt(
-        requesterJobRows(org.id, jobs, assignments, ledger, payments),
+        requesterJobRows(org.id, visibleJobs, assignments, ledger, payments),
         org.name,
       ),
     ),
