@@ -573,9 +573,31 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const repo = workerRouteState.repo!;
     await seedWorkerRouteUsers(repo);
-    // seedOpenJob 建的是 general-repair 快照的单，地址四字段齐全
-    //（Mt Wellington），没有送货列。
-    const mine = await seedOpenJob(repo);
+    // 非送货单故意把四个 dropoff* 也填上：锁住「非送货类不下发送达地址」
+    // 这道门本身，而不是靠送达列为空碰巧拼出 null。
+    const mine = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Tap repair",
+      description: { text: "Fix a leaking tap", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((category) => category.id === "general-repair")!,
+      ),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      addressPostcode: "1060",
+      dropoffStreet: "8 Queen Street",
+      dropoffSuburb: "Auckland Central",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1010",
+    });
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const view = (await requesterJobDetail.loader(
