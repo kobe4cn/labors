@@ -88,14 +88,14 @@ describePg("backfillRefund：逐项校验与写入", () => {
   // 前一组锁「被拒且没写」，这一组逐项锁具体拒绝原因：改坏某一项校验
   // （例如删掉 notRefundEntry 判断）只有对应的用例会变红。
   it.each([
-    ["分录不存在 → entryNotFound", "rb-missing", "entryNotFound"],
-    ["不是退款分录 → notRefundEntry", "rb-e2", "notRefundEntry"],
-    ["没有付款记录 → paymentMissing", "rb-e4", "paymentMissing"],
-    ["没有 intent → paymentIntentMissing", "rb-e3", "paymentIntentMissing"],
-    ["金额 0 → amountOutOfRange", "rb-e1", "amountOutOfRange"],
-    ["金额超过分录 → amountOutOfRange", "rb-e1", "amountOutOfRange"],
-  ] as const)("拒绝原因逐项对应（%s）", async (_name, entryId, reason) => {
-    const amount = reason === "amountOutOfRange" ? 11001 : 1;
+    // 金额逐行写明，不按 reason 推：金额 0 与超过分录金额各自锁一条。
+    ["分录不存在 → entryNotFound", "rb-missing", 1, "entryNotFound"],
+    ["不是退款分录 → notRefundEntry", "rb-e2", 1, "notRefundEntry"],
+    ["没有付款记录 → paymentMissing", "rb-e4", 1, "paymentMissing"],
+    ["没有 intent → paymentIntentMissing", "rb-e3", 1, "paymentIntentMissing"],
+    ["金额 0 → amountOutOfRange", "rb-e1", 0, "amountOutOfRange"],
+    ["金额超过分录 → amountOutOfRange", "rb-e1", 11001, "amountOutOfRange"],
+  ] as const)("拒绝原因逐项对应（%s）", async (_name, entryId, amount, reason) => {
     const result = await backfillRefund(
       pool,
       { ledgerEntryId: entryId, refundId: "re_test_reason", amount, refundedAt: REFUND_AT },
