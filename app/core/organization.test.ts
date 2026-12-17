@@ -9,6 +9,7 @@ import {
   OrganizationAdminRequiredError,
   OrganizationMemberNotFoundError,
   OrganizationValidationError,
+  PaymentMethodChangedError,
   PaymentMethodSetupRejectedError,
   PhoneNotRegisteredError,
   RequesterRoleRequiredError,
@@ -1453,6 +1454,64 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
       orgs.confirmPaymentMethodSetup(owner, organization.id, "seti_fake_x"),
     ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
     expect(detach).not.toHaveBeenCalled();
+  });
+
+  // #1389：解绑时撞上并发替换。读到旧值之后，并发方已把库里换成另一
+  // 个 pm；解绑的清库条件不满足——不再静默成功，抛
+  // PaymentMethodChangedError（命令层映射成 409），旧 pm 不 detach
+  //（它归并发方处理），库里保持在并发方写入的值。
+  it("解绑撞上并发替换、写库条件不满足：抛 PaymentMethodChangedError，库保持并发方写入的 pm，不 detach（#1389）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const stale = await repo.getOrganization(organization.id);
+    expect(stale?.paymentMethod?.paymentMethodId).toBe(first.paymentMethodId);
+    // 并发方在读旧值之后把付款方式换成了另一个 pm。
+    const other = await completedSetup(owner, organization.id, {
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
+    expect(other.paymentMethodId).not.toBe(first.paymentMethodId);
+    concurrentWriteBeforeRead(
+      organization.id,
+      other.paymentMethodId,
+      first.paymentMethodId,
+      stale,
+    );
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
+
+    const error: unknown = await orgs
+      .removePaymentMethod(owner, organization.id)
+      .catch((caught: unknown) => caught);
+
+    // ① 报冲突（命令层映射成 409）；文案与 name 不带 pm / Customer id。
+    expect(error).toBeInstanceOf(PaymentMethodChangedError);
+    expect((error as Error).name).toBe("PaymentMethodChangedError");
+    expect((error as Error).message).not.toMatch(/pm_|cus_/);
+    expect((error as Error).name).not.toMatch(/pm_|cus_/);
+    // 写库带的是读到的旧值；并发方那一次不算，本次只写了这一回、没写进去。
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(
+      organization.id,
+      null,
+      first.paymentMethodId,
+    );
+    expect(await write.mock.results[1].value).toBe(false);
+    // ② 库里是并发方写入的值（条件写失败不改库）。
+    const saved = (await repo.getOrganization(organization.id))?.paymentMethod;
+    const customerId = await repo.getOrganizationStripeCustomerId(
+      organization.id,
+    );
+    expect(saved).toEqual({
+      customerId,
+      paymentMethodId: other.paymentMethodId,
+    });
+    // ③ 并发方的 pm 仍挂在 Customer 上，谁都没被 detach。
+    expect(detach).toHaveBeenCalledTimes(0);
+    expect(await attachedTo(first.paymentMethodId)).toBe(customerId);
+    expect(await attachedTo(other.paymentMethodId)).toBe(customerId);
   });
 });
 

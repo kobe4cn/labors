@@ -7414,6 +7414,74 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
   });
 
+  // #1389：解绑付款方式撞上并发替换，写库条件不满足。命令层把它报成
+  // 409（提示刷新后重试），不再静默成功；网关零 detach，库保持在并发
+  // 方写入的值。
+  it("解绑撞上并发替换（#1389）：409，库是并发方写入的付款方式，不 detach；响应体为空、不带 pm_ / cus_", async () => {
+    const { repo, marketplace, payments, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    const completedSetup = async (last4: string) => {
+      await a.startOrganizationPaymentMethodSetup(org.id);
+      const intentId = [...payments.setupIntents.keys()].at(-1)!;
+      await payments.completeSetupIntent(intentId, {
+        type: "card",
+        brand: "visa",
+        last4,
+      });
+      return {
+        intentId,
+        paymentMethodId: payments.setupIntents.get(intentId)!.paymentMethodId!,
+      };
+    };
+    const first = await completedSetup("4242");
+    await a.confirmOrganizationPaymentMethodSetup(org.id, first.intentId);
+    const stale = await repo.getOrganization(org.id);
+    const other = await completedSetup("0002");
+    expect(other.paymentMethodId).not.toBe(first.paymentMethodId);
+    // 并发方带着同一个旧值先写了库；解绑命令读到的仍是写之前的快照。
+    vi.spyOn(repo, "getOrganization").mockImplementationOnce(async () => {
+      await repo.setOrganizationPaymentMethod(
+        org.id,
+        other.paymentMethodId,
+        first.paymentMethodId,
+      );
+      return stale;
+    });
+    const detach = vi.spyOn(payments, "detachPaymentMethod");
+
+    const conflict: unknown = await a
+      .removeOrganizationPaymentMethod(org.id)
+      .catch((caught: unknown) => caught);
+
+    // 409（不是静默成功，也不是 500）：响应体为空，不带 pm / Customer id。
+    const status = (conflict as { init?: ResponseInit }).init?.status;
+    expect(status).toBe(409);
+    expect((conflict as { data?: unknown }).data).toBeNull();
+    const serialized = JSON.stringify(conflict);
+    expect(serialized).not.toContain("pm_");
+    expect(serialized).not.toContain("cus_");
+    // 库里是并发方写入的值，它仍挂在 Customer 上；解绑方零 detach。
+    const customerId = await repo.getOrganizationStripeCustomerId(org.id);
+    expect((await repo.getOrganization(org.id))?.paymentMethod).toEqual({
+      customerId,
+      paymentMethodId: other.paymentMethodId,
+    });
+    expect(
+      await payments.getPaymentMethodCustomerId(other.paymentMethodId),
+    ).toBe(customerId);
+    expect(detach).toHaveBeenCalledTimes(0);
+    // 用户刷新后看到的是并发方绑定的那张卡。
+    expect(await a.getOrganizationPaymentMethodSummary(org.id)).toEqual({
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
+  });
+
   it("命令层的 id 校验：NUL 和非字符串各一条走完整路径，一律 403、不落库、不扣款（AC3）", async () => {
     const { repo, marketplace, payments, organizations } = setup();
     const a = commandsFor(USERS.requester, marketplace, organizations);
