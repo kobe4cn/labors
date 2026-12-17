@@ -85,11 +85,13 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
  * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
  * Window 重叠；#482：进行中 Assignment 数达到其 Tier 的并发上限；#961
  * 的 priceChanged，#854 起与上面两项一样在 claimJob 的原子段里报出）：
- * 抛出时 Job 保持 open、没有新 Assignment。#747 的 banned、#624 的
- * credentialMissing、#898 的 suspended / reliabilityLow 在 grab 的原子段
- * 外先查（见 grab，banned 报在其余原因之前），missing 带 Job 上缺少的
- * Credential 类型 id、顺序与 Job 一致。界面提示在 #483；调用方用
- * isGrabRejectedError 判断，不要匹配错误文案。
+ * 抛出时 Job 保持 open、没有新 Assignment。#747 的 banned 先在 grab
+ * 入口快速拒绝（报在其余原因之前），同时也在 claimJob 的原子段里
+ * 兜底（#1962：与下 Ban 并发时按谁先提交来裁定，走 claimJob 的
+ * Auto-Grab 成交同样被挡住）；#624 的 credentialMissing、#898 的
+ * suspended / reliabilityLow 在 grab 的原子段外先查，missing 带
+ * Job 上缺少的 Credential 类型 id、顺序与 Job 一致。界面提示在 #483；
+ * 调用方用 isGrabRejectedError 判断，不要匹配错误文案。
  */
 export class GrabRejectedError extends Error {
   readonly code: GrabRejectedCode;
