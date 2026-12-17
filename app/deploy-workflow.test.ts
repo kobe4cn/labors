@@ -381,16 +381,40 @@ export function runbookRollbackViolations(text: string): string[] {
   return violations;
 }
 
+// GitHub 给标题生成锚点的规则：转小写，去掉标点（含全角标点），空格换成 -。
+export function githubHeadingAnchor(heading: string): string {
+  return heading
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "")
+    .replace(/ /g, "-");
+}
+
+const BANK_ENCRYPTION_ANCHOR = githubHeadingAnchor(BANK_ENCRYPTION_SECTION);
+const DROP_COLUMN_0063_SECTION = "删列迁移 0063 的上线方式";
+const DROP_COLUMN_0063_ANCHOR = githubHeadingAnchor(DROP_COLUMN_0063_SECTION);
+
 export function runbookDestructiveMigrationViolations(text: string): string[] {
   const violations: string[] = [];
   const section = runbookSectionOf(text, RUNBOOK_MIGRATION_HEADING);
   if (!section) return ["runbook 缺「破坏性迁移（#1424）」这一节"];
-  // runbook 中文段落按固定宽度硬换行，比对前把换行去掉（标题短语可能被折行）。
+  // runbook 中文段落按固定宽度硬换行，比对前把换行去掉（链接文字可能被折行）。
   const flat = section.replace(/\n/g, "");
-  if (!flat.includes(BANK_ENCRYPTION_SECTION))
-    violations.push("破坏性迁移一节没有链接到「Worker 银行账号加密」一节作为实例");
-  if (!flat.includes("删列迁移 0063 的上线方式"))
-    violations.push("破坏性迁移一节没有指向「删列迁移 0063 的上线方式」");
+  // 全文所有标题转成锚点，链接目标必须落在真实存在的标题上。
+  const anchors = new Set(
+    linesOf(text)
+      .filter((line) => /^#{1,6} /.test(line))
+      .map((line) => githubHeadingAnchor(line.replace(/^#{1,6} /, ""))),
+  );
+  for (const [title, anchor] of [
+    [BANK_ENCRYPTION_SECTION, BANK_ENCRYPTION_ANCHOR],
+    [DROP_COLUMN_0063_SECTION, DROP_COLUMN_0063_ANCHOR],
+  ] as const) {
+    if (!flat.includes(`](#${anchor})`))
+      violations.push(`破坏性迁移一节没有锚点链接 ](#${anchor})（指向「${title}」）`);
+    else if (!anchors.has(anchor))
+      violations.push(`破坏性迁移一节的锚点链接 #${anchor} 在 runbook 里没有对应标题「${title}」`);
+  }
   return violations;
 }
 
@@ -802,26 +826,35 @@ describe("部署工作流契约（#1752）", () => {
       "ecr_keep_images",
     ],
     [
-      "runbook 破坏性迁移节删掉实例链接",
+      "runbook 破坏性迁移节银行账号加密链接目标改错",
       replaceInSection(
         runbook,
         RUNBOOK_MIGRATION_HEADING,
-        "「Worker 银行账号加密：密钥轮换、部署顺序与回滚\n（#1329、#1669）」一节",
-        "别的实例",
+        `](#${BANK_ENCRYPTION_ANCHOR})`,
+        "](#不存在的节)",
       ),
       runbookDestructiveMigrationViolations,
-      "Worker 银行账号加密",
+      "锚点链接 ](#worker-银行账号加密",
     ],
     [
-      "runbook 破坏性迁移节删掉「删列迁移 0063 的上线方式」指向",
+      "runbook 破坏性迁移节删掉「删列迁移 0063 的上线方式」链接目标",
       replaceInSection(
         runbook,
         RUNBOOK_MIGRATION_HEADING,
-        "「删列迁移 0063 的上线方式」",
-        "「某个迁移的上线方式」",
+        `](#${DROP_COLUMN_0063_ANCHOR})`,
+        "]",
       ),
       runbookDestructiveMigrationViolations,
-      "删列迁移 0063 的上线方式",
+      "锚点链接 ](#删列迁移-0063-的上线方式)",
+    ],
+    [
+      "runbook 删列迁移 0063 标题改名（链接悬空）",
+      runbook.replace(
+        `### ${DROP_COLUMN_0063_SECTION}\n`,
+        "### 删列迁移的上线方式\n",
+      ),
+      runbookDestructiveMigrationViolations,
+      "没有对应标题",
     ],
   ])("抓到：%s", (_name, sample, check, needle) => {
     const violations = check(sample);
