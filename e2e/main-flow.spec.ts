@@ -77,6 +77,7 @@ import {
   publishE2eJobWithOpenWindow,
   publishE2eOverlappingJob,
   raiseE2eDisputeWithPhoto,
+  raiseE2eWarrantyDisputeWithPhoto,
   raiseWarrantyClaim,
   refuseWarrantyClaim,
   rejectOnce,
@@ -626,8 +627,9 @@ test.describe.serial("主链路", () => {
   // 到不了 action：requireRole 抛 302。文档 POST 是 HTTP 302；.data POST 是
   // 单次抓取，重定向不算错误，HTTP 状态是 202，302 和目标地址在响应体里
   //（"redirect" 描述符）。用独立的未登录 context，不依赖主链路里
-  // requesterPage 当时的登录状态。
-  test("付款方式页：未登录直接 POST 绑定流程跳登录页（#1319）", async ({
+  // requesterPage 当时的登录状态。（#1390：解绑走同一个 action，同样被门禁
+  // 挡下。）
+  test("付款方式页：未登录直接 POST 绑定流程跳登录页（#1319、#1390）", async ({
     browser,
   }) => {
     const path =
@@ -1734,6 +1736,86 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #1434（#1128 拆 3/4）：发布页「发布名义」下拉。requester-1 是 seed 的
+  // Demo Organization Ltd 管理员（此时还没有别的 Organization）：下拉第一项
+  // 是「以个人名义」且默认选中；选 Organization 后确认步骤显示「以 <名称>
+  // 名义发布」，确认表单的 hidden onBehalfOf 带该 Organization 的 id，提交
+  // publish 时请求体带上它。
+  // 生产构建没有支付网关，确认步骤没有发布按钮，按同一张确认表单补
+  // intent=publish 提交（与点「发布」的请求体一致）。
+  test("发布页：发布名义下拉默认个人，选 Organization 后确认步骤显示名义并带 onBehalfOf（#1434）", async () => {
+    const page = requesterPage!;
+    const demoOrg = await demoOrganization();
+    // 切语言的表单要在站内页面里提交，先进发布页再切。
+    await page.goto("/requester/jobs/new");
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+
+    const publishAs = page.getByRole("combobox", { name: "发布名义" });
+    await expect(publishAs).toHaveCount(1);
+    await expect(publishAs.locator("option")).toHaveText([
+      "以个人名义",
+      "Demo Organization Ltd",
+    ]);
+    await expect(publishAs).toHaveValue("");
+
+    await page.getByLabel("工单标题").fill("Publish as org e2e");
+    await page.getByLabel("工单描述").fill("Tidy up the office garden.");
+    await page.locator('select[name="categoryId"]').selectOption("plumbing");
+    await page.getByLabel("街道地址").fill("1 Main St");
+    await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
+    await page.getByLabel("城市", { exact: true }).fill("Auckland");
+    await page.getByLabel("邮编").fill("1062");
+    await page.getByLabel("工单价格").fill("150");
+    await publishAs.selectOption({ label: "Demo Organization Ltd" });
+    await expect(publishAs).toHaveValue(demoOrg.id);
+
+    const reviewed = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await reviewed).status()).toBe(200);
+    await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("以 Demo Organization Ltd 名义发布", { exact: true }),
+    ).toBeVisible();
+    const hidden = page.locator('input[type="hidden"][name="onBehalfOf"]');
+    await expect(hidden).toHaveCount(1);
+    await expect(hidden).toHaveValue(demoOrg.id);
+
+    const published = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await hidden.evaluate((input) => {
+      const form = (input as HTMLInputElement).form!;
+      const intent = document.createElement("input");
+      intent.type = "hidden";
+      intent.name = "intent";
+      intent.value = "publish";
+      form.appendChild(intent);
+      form.requestSubmit();
+    });
+    const response = await published;
+    const body = new URLSearchParams(response.request().postData() ?? "");
+    expect(body.get("intent")).toBe("publish");
+    expect(body.get("onBehalfOf")).toBe(demoOrg.id);
+    // 生产构建没有支付网关：action 在进命令层前就返回 503（沙箱 dev 有
+    // 网关时这一步是命令层的 409，见 .browser-check 截图）。
+    expect(response.status()).toBe(503);
+
+    // 回发布页：不记上次的选择（#1128 的代拍板），仍默认「以个人名义」。
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    await expect(publishAs).toHaveValue("");
+
+    await switchLang(page, "en", "/requester/jobs/new");
+  });
+
   // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
   // Saved workers / Billing，手机底栏只剩 Jobs 与 Post 两项（Favorites /
   //「我的」没有页面）；发布项自 #799 起链接到发布页，不再是禁用项。
@@ -1808,6 +1890,16 @@ test.describe.serial("主链路", () => {
   });
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
+
+  // #1435（#1128 拆 4/4）：以 Organization 名义发布被拒（403 / 400 / 409）
+  // 与扣款失败（402）回主表单显示统一的 Alert。e2e 跑生产构建、收款关闭，
+  // intent=publish 在进命令层之前就返回 503（见上面 #1434 的用例），走不到
+  // 这些提示；沙箱 dev 服务（假 Stripe key、测试收款）下的 409 截图见该票
+  // 的 .browser-check，其余由 requester.jobs.new.test.ts 与
+  // requester.jobs.new.render.test.tsx 覆盖。主链路接上收款网关后补成真实
+  // 步骤：选 Demo Organization Ltd（没绑付款方式）发布 → 仍在发布页，顶部
+  // Alert「这个 Organization 还没有绑定付款方式，请联系管理员」，标题回填。
+  test.fixme("发布页：以 Organization 名义发布被拒时回主表单显示统一提示（#1435，需要在线支付网关）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
     const page = requesterPage!;
@@ -3850,6 +3942,82 @@ test.describe.serial("主链路", () => {
       }
     } finally {
       await pool.query(`delete from notifications where id = any($1)`, [ids]);
+    }
+  });
+
+  // 自动抢单的两个站内通知事件（#1951，#1114 拆 3/9；浏览器验收沉淀）：
+  // autoGrabbed 带 Job 标题、不出现地址和价格，点开 302 到 Assignment
+  // 详情并标记已读；autoGrabPaused 不带业务数据，点开到 Auto-Grab Rule
+  // 设置页。直插未读行（发事件的是 #1114 的其他子票），用例结束删掉。
+  test("worker-1 自动抢单通知：autoGrabbed / autoGrabPaused 的 en / zh-CN 文案，点开跳 Assignment 详情与设置页并标记已读（#1951）", async () => {
+    const page = workerPage!;
+    const grabbedId = crypto.randomUUID();
+    const pausedId = crypto.randomUUID();
+    const grabbed = {
+      en: `Your Auto-Grab Rule grabbed job "${jobTitle}" for you.`,
+      zh: `你的 Auto-Grab Rule 已为你抢到工单「${jobTitle}」。`,
+    };
+    const paused = {
+      en: "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
+      zh: "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
+    };
+    try {
+      await pool.query(
+        `insert into notifications (id, user_id, kind, params, created_at)
+         values ($1, 'worker-1', 'autoGrabbed', $2::jsonb, now()),
+                ($3, 'worker-1', 'autoGrabPaused', '{}'::jsonb, now())`,
+        [grabbedId, JSON.stringify({ jobId, assignmentId }), pausedId],
+      );
+      const { rows } = await pool.query<{ address_street: string; address_suburb: string }>(
+        `select address_street, address_suburb from jobs where id = $1`,
+        [jobId],
+      );
+      const job = rows[0]!;
+
+      await page.goto("/worker/notifications");
+      const grabbedRow = page.locator("ul li").filter({ hasText: grabbed.en });
+      await expect(grabbedRow).toHaveCount(1);
+      await expect(page.locator("ul li").filter({ hasText: paused.en })).toHaveCount(1);
+
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      const grabbedZh = page.locator("ul li").filter({ hasText: grabbed.zh });
+      await expect(grabbedZh).toHaveCount(1);
+      await expect(page.locator("ul li").filter({ hasText: paused.zh })).toHaveCount(1);
+      // 不含业务数据：先断言唯一，再否定地址与价格（价格显示带 NZ$ / $）。
+      const zhText = await grabbedZh.innerText();
+      expect(zhText).not.toContain(job.address_street);
+      expect(zhText).not.toContain(job.address_suburb);
+      expect(zhText).not.toContain("$");
+      await switchLang(page, "en", "/worker/notifications");
+
+      await page.goto("/worker/notifications");
+      await page
+        .locator("ul li")
+        .filter({ hasText: grabbed.en })
+        .getByRole("button")
+        .click();
+      await expect(page).toHaveURL(`/worker/assignments/${assignmentId}`);
+      await page.goto("/worker/notifications");
+      await expect(
+        page.locator("ul li").filter({ hasText: grabbed.en }).locator("[data-unread]"),
+      ).toHaveCount(0);
+
+      await page
+        .locator("ul li")
+        .filter({ hasText: paused.en })
+        .getByRole("button")
+        .click();
+      await expect(page).toHaveURL("/worker/me/auto-grab");
+
+      const read = await pool.query<{ id: string }>(
+        `select id from notifications where id = any($1) and read_at is not null`,
+        [[grabbedId, pausedId]],
+      );
+      expect(read.rows).toHaveLength(2);
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [
+        [grabbedId, pausedId],
+      ]);
     }
   });
 
@@ -11203,6 +11371,74 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1960（票面 Browser check）：被 Ban 的 Worker 在详情页手动 Grab 被拒。
+  // Operator 下 Ban 的页面（#1939）未合并，直接调仓库 banWorker 给
+  // worker-2 下一个不设到期的 Ban。本票不改 GRAB_BLOCKER_PRIORITY，
+  // 事先评估不显示 Ban：按钮可点，点下后 action 回 409、出现 Ban 文案
+  //（en / zh-CN 各一次），Job 仍 open、没有新 Assignment。排在 #898 之前
+  //（那条会让 worker-2 进暂停期，暂停也会盖住按钮），结束时解除 Ban 并
+  // 切回 en，不影响 #898 与后面的用例。
+  test("worker-2 被 Ban：详情页点 Grab 被拒，en / zh-CN 显示 Ban 文案，Job 仍 open（#1960）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E banned grab job");
+    await repo.banWorker({
+      workerId: "worker-2",
+      operatorId: "operator-2",
+      reason: "E2E ban for grab check",
+      expiresAt: null,
+      at: new Date(),
+    });
+    const page = worker2Page!;
+    try {
+      await page.goto(`/worker/jobs/${job.id}`);
+      if (page.url().includes("/login")) {
+        await login(page, WORKER2_PHONE, `/worker/jobs/${job.id}`);
+      }
+      const grabButton = page.getByRole("button", { name: "Grab this job" });
+      await expect(grabButton).toBeEnabled();
+      await grabButton.click();
+      const enText = "Your account has been banned from grabbing new jobs.";
+      await expect(page.getByRole("alert")).toHaveText(enText);
+      await expect(page.getByText("Open", { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Already grabbed" }),
+      ).toHaveCount(0);
+      await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-en.png");
+
+      await switchLang(page, "zh-CN", `/worker/jobs/${job.id}`);
+      const zhButton = page.getByRole("button", { name: "抢单" });
+      await expect(zhButton).toBeEnabled();
+      await zhButton.click();
+      await expect(page.getByRole("alert")).toHaveText(
+        "你的账号已被平台暂停接单。",
+      );
+      await expect(page.getByText(enText)).toHaveCount(0);
+      await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-zh.png");
+
+      // 拦下不留写入：Job 仍 open，没有任何 Assignment。
+      const { rows: jobRows } = await pool.query<{ status: string }>(
+        "select status from jobs where id = $1",
+        [job.id],
+      );
+      expect(jobRows[0]?.status).toBe("open");
+      const { rows: assignmentRows } = await pool.query<{ n: number }>(
+        "select count(*)::int as n from assignments where job_id = $1",
+        [job.id],
+      );
+      expect(assignmentRows[0]?.n).toBe(0);
+    } finally {
+      await repo.unbanWorker({
+        workerId: "worker-2",
+        operatorId: "operator-2",
+        reason: "E2E unban after grab check",
+        at: new Date(),
+      });
+      await switchLang(page, "en", `/worker/jobs/${job.id}`);
+    }
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeVisible();
+  });
+
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
   // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
   // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在
@@ -13768,6 +14004,112 @@ test.describe.serial("主链路", () => {
     expect(claimsAfterClose).toHaveLength(2);
     expect(claimsAfterClose[0]).toEqual([claimId, "closed"]);
     expect(claimsAfterClose[1]?.[1]).toBe("open");
+  });
+
+  // 质保期 Dispute 1/5（#1334，#432 拆 1/5）：发起入口的页面由后续子票
+  // 接，本票只有命令层，没有可点的入口。这里沉淀浏览器回归：requester-1
+  // 对一张被原 Worker 拒绝（refused）的 Claim 走真实命令层发起质保期
+  // Dispute（说明 + 一张照片），warranty_disputes 恰好一条、裁决列为空；
+  // Claim / Assignment 状态和这张单的账本条数都不变；同一 Claim 第二次
+  // 发起被拒、不落库。页面上：财务的质保队列这一行仍是 Refused、详情页
+  // Status 仍是 Refused 且「Reassign repair」照常；Requester 的 Job 详情
+  // 质保区块仍是「Worker declined the repair」。
+  test("requester-1 对 refused 的 Warranty Claim 发起质保期 Dispute（命令层）：warranty_disputes 一条，Claim / Assignment 状态与账本不变，重复发起被拒；运营队列与详情、Requester Job 详情仍显示 Refused（#1334）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000182",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty dispute job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const description = "The shelf bracket has come off again";
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      description,
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    const ledgerBefore = await ledgerEntryCountOf(job.id);
+
+    const dispute = await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "The worker refused to fix the bracket",
+    );
+    expect(dispute.claimId).toBe(claim.id);
+    expect(dispute.photoRefs).toHaveLength(1);
+    const rows = (
+      await pool.query<{ claim_id: string; verdict_kind: string | null }>(
+        `select claim_id, verdict_kind from warranty_disputes
+          where claim_id = $1`,
+        [claim.id],
+      )
+    ).rows;
+    expect(rows).toEqual([{ claim_id: claim.id, verdict_kind: null }]);
+    // 发起不改 Claim、Assignment 状态，也不动账本（三项各断言一次）。
+    const claimStatus = (
+      await pool.query<{ status: string }>(
+        `select status from warranty_claims where id = $1`,
+        [claim.id],
+      )
+    ).rows[0]?.status;
+    expect(claimStatus).toBe("refused");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("accepted");
+    expect(await ledgerEntryCountOf(job.id)).toBe(ledgerBefore);
+    // 同一 Claim 第二次发起被拒，不落库。
+    await expect(
+      raiseE2eWarrantyDisputeWithPhoto("requester-1", claim.id, "Again"),
+    ).rejects.toMatchObject({ name: "WarrantyDisputeAlreadyExistsError" });
+    const count = (
+      await pool.query<{ n: number }>(
+        `select count(*)::int as n from warranty_disputes where claim_id = $1`,
+        [claim.id],
+      )
+    ).rows[0]?.n;
+    expect(count).toBe(1);
+
+    // 财务（operator-1）质保队列：这一行仍是 Refused；详情页 Status 仍是
+    // Refused，「Reassign repair」照常。复用登好的 operatorPage；单跑时
+    // 落在 /login 或页头不是 Finance 档位才补登（写法同 #1546）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/categories");
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", "/operator/categories");
+      await operator.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+    await operator.goto("/operator/warranty-claims");
+    const row = operator.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    await expect(row.locator("td").nth(3)).toHaveText(/^Refused$/);
+    await row.locator("td").nth(0).getByRole("link", { name: jobTitle }).click();
+    await expect(operator).toHaveURL(
+      new RegExp(`/operator/warranty-claims/${claim.id}$`),
+    );
+    const claimRows = rowsOf(cardOf(operator, "Claim"));
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(cardOf(operator, "Reassign repair")).toBeVisible();
+
+    // Requester 的 Job 详情：质保区块仍是这张 Claim，状态「Worker declined
+    // the repair」，说明原文在。
+    const requester = requesterPage!;
+    const detailUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(detailUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, detailUrl);
+    }
+    const warrantyCard = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..");
+    const claims = warrantyCard.getByRole("listitem");
+    await expect(claims).toHaveCount(1);
+    await expect(
+      claims.nth(0).getByText("Worker declined the repair", { exact: true }),
+    ).toBeVisible();
+    await expect(claims.nth(0).getByText(description)).toBeVisible();
   });
 
   // #1682（#1596 后续，票面 Browser check 的沉淀）：送货类 Job 的返修单页

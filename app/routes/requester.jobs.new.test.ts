@@ -94,20 +94,20 @@ vi.mock("../core/marketplace.server", async () => {
   } = await import("../core/fakes");
   return {
     // #1125：路由的 commandsFor 第三个参数从这里拿（与生产一致），测试
-    // 用同一个内存仓库组装，成员关系与绑定走真实实现。路由先调
-    // getServerMarketplace 再调 getServerOrganizations，repo 一定已建。
+    // 用同一个内存仓库组装，成员关系与绑定走真实实现。#1434 起 loader
+    // 也会先调 getServerOrganizations（查发布名义选择器的列表），它不
+    // 会先调 getServerMarketplace——各依赖在这里 ??= 自建，不再要求
+    // marketplace 先建好。
     getServerOrganizations: () => {
-      if (
-        state.repo === undefined ||
-        state.gateway === undefined ||
-        state.clock === undefined
-      ) {
-        throw new Error("getServerMarketplace must be built first");
+      if (state.repo === undefined) {
+        state.repo = new InMemoryRepository();
       }
       return createOrganizations({
-        clock: state.clock,
+        clock: (state.clock ??= new FakeClock(
+          new Date("2027-01-10T08:00:00.000Z"),
+        )),
         repo: state.repo,
-        payments: state.gateway,
+        payments: (state.gateway ??= new FakePaymentGateway()),
       });
     },
     getServerMarketplace: () => {
@@ -427,9 +427,11 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
-        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
-        // 地址候选 id（#1833）这份表单没带，同样是空串。
+        // 提交令牌（#1433）与发布名义（#1434）进了 PUBLISH_FIELDS：这份表单
+        // 没带它们，回填值取默认的空串。地址候选 id（#1833）这份表单没带，
+        // 同样是空串。
         submissionToken: "",
+        onBehalfOf: "",
         addressLookupId: "",
       },
     },
@@ -450,9 +452,11 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
-        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
-        // 地址候选 id（#1833）这份表单没带，同样是空串。
+        // 提交令牌（#1433）与发布名义（#1434）进了 PUBLISH_FIELDS：这份表单
+        // 没带它们，回填值取默认的空串。地址候选 id（#1833）这份表单没带，
+        // 同样是空串。
         submissionToken: "",
+        onBehalfOf: "",
         addressLookupId: "",
       },
     },
@@ -473,9 +477,11 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
-        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，回填值取默认的空串。
-        // 地址候选 id（#1833）这份表单没带，同样是空串。
+        // 提交令牌（#1433）与发布名义（#1434）进了 PUBLISH_FIELDS：这份表单
+        // 没带它们，回填值取默认的空串。地址候选 id（#1833）这份表单没带，
+        // 同样是空串。
         submissionToken: "",
+        onBehalfOf: "",
         addressLookupId: "",
       },
     },
@@ -915,9 +921,11 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
         addressSuburb: "Ōtāhuhu",
         addressCity: "Auckland",
         addressPostcode: "1062",
-        // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，取默认的空串。
-        // 地址候选 id（#1833）这份表单没带，同样是空串。
+        // 提交令牌（#1433）与发布名义（#1434）进了 PUBLISH_FIELDS：这份表单
+        // 没带它们，取默认的空串。地址候选 id（#1833）这份表单没带，同样是
+        // 空串。
         submissionToken: "",
+        onBehalfOf: "",
         addressLookupId: "",
       });
       // 按这张单实际算候选（#1612）：默认种子没有 Favorite、repo 里没有
@@ -961,6 +969,83 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       priority: false,
     });
     // 确认步骤不动库：候选判断只读，不建单、不扣款。
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+  });
+
+  it("intent=review：选了本人可发布的 Organization 时按 Organization 的 Favorite 估算；别人的 Organization 不按它算（#1434，#1128 后续）", async () => {
+    const { route, cookie } = await loginRequester();
+    // 同一个 Favorite Worker（plumbing、常驻 Mount Eden，能看到这张单）
+    // 只被 Organization 标为 Favorite，个人名下没有。
+    await state.repo!.saveWorkerProfile({
+      userId: "w-fav",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["plumbing"],
+      equipment: [],
+    });
+    const mine = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    await state.repo!.setRequesterMark(mine.id, "w-fav", "favorite");
+    // 别人的 Organization（requester-1 不是成员）同样标了这位 Favorite。
+    await state.repo!.createUser({
+      id: "requester-9",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const others = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Other Builders Ltd",
+        nzbn: "9429041234567",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-9",
+    );
+    await state.repo!.setRequesterMark(others.id, "w-fav", "favorite");
+
+    async function candidatesFor(onBehalfOf: string | undefined) {
+      const result = (await route.action(
+        actionArgs(
+          reviewForm(
+            "review",
+            onBehalfOf === undefined
+              ? {}
+              : { onBehalfOf, submissionToken: randomUUID() },
+          ),
+          { Cookie: cookie },
+        ),
+      )) as unknown as {
+        data: {
+          publicPhaseCandidates: { favorite: boolean; priority: boolean };
+        };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(200);
+      return result.data.publicPhaseCandidates;
+    }
+
+    // 个人名义：个人名下没有 Favorite。
+    expect(await candidatesFor(undefined)).toEqual({
+      favorite: false,
+      priority: false,
+    });
+    // 本人是管理员的 Organization：按它的 Favorite 估算。
+    expect(await candidatesFor(mine.id)).toEqual({
+      favorite: true,
+      priority: false,
+    });
+    // 别人的 Organization：不按它算（不探它的候选数据），退回本人。
+    expect(await candidatesFor(others.id)).toEqual({
+      favorite: false,
+      priority: false,
+    });
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(state.gateway!.charges).toEqual([]);
   });
@@ -1056,9 +1141,11 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       addressSuburb: "Ōtāhuhu",
       addressCity: "Auckland",
       addressPostcode: "1062",
-      // 提交令牌（#1433）进了 PUBLISH_FIELDS：这份表单没带它，取默认的空串。
-      // 地址候选 id（#1833）这份表单没带，同样是空串。
+      // 提交令牌（#1433）与发布名义（#1434）进了 PUBLISH_FIELDS：这份表单
+      // 没带它们，取默认的空串。地址候选 id（#1833）这份表单没带，同样是
+      // 空串。
       submissionToken: "",
+      onBehalfOf: "",
       addressLookupId: "",
     });
     expect(state.gateway!.charges).toEqual([]);
@@ -2878,6 +2965,7 @@ describe("/requester/jobs/new loader：不读地址补全的配置（#1360）", 
         "lang",
         "now",
         "openPhaseConfig",
+        "organizations",
         "paymentsAvailable",
         "prefill",
         "submissionToken",
@@ -3107,5 +3195,785 @@ describe("/requester/jobs/new action：提交令牌去重（#1433）", () => {
     );
     expect(await state.repo!.listJobs()).toHaveLength(2);
     expect(state.gateway!.paymentIntents).toHaveLength(2);
+  });
+});
+
+// 发布名义选择器（#1128 验收 1，#1434）：loader 下发本人有权以其名义
+// 发布的 Organization（只含 id 和 name，付款方式 / 额度不出门面），publish
+// 时带 onBehalfOf；名义是不可信输入——形状不对表单层 400、不是成员 /
+// 未授权命令层 403、没绑付款方式 409、缺提交令牌 400。
+describe("/requester/jobs/new 发布名义（#1434）", () => {
+  const TOKEN = "01234567-89ab-cdef-0123-456789abcdef";
+
+  function loaderArgs(
+    headers: Record<string, string> = {},
+    url = "http://x/requester/jobs/new",
+  ): Route.LoaderArgs {
+    return {
+      request: new Request(url, { headers }),
+      context: {},
+    } as Route.LoaderArgs;
+  }
+
+  /** 建 requester 并登录，返回 route 与 cookie（每用例现建，互不串库）。 */
+  async function loginAs(id: string, phone: string) {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({ id, phone, role: "requester" });
+    const cookie = await commitLogin(new Request("http://x/"), id);
+    return { route, cookie };
+  }
+
+  /** 建 Organization（adminId 任管理员）。 */
+  function createOrg(name: string, adminId: string) {
+    return state.repo!.createOrganizationWithAdmin(
+      {
+        name,
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      adminId,
+    );
+  }
+
+  /** 给 Organization 绑上 Customer 与付款方式（发布 409 的前置）。网关侧
+   * 登记同一份卡摘要：隐私断言要比「真有摘要可泄漏」的库（pm / last4 都
+   * 在网关里），摘要为空时 last4 断言会空过（#1435 修）。 */
+  async function bindPaymentMethod(orgId: string) {
+    expect(
+      await state.repo!.setOrganizationStripeCustomer(orgId, "cus_org_test"),
+    ).toBe(true);
+    expect(
+      await state.repo!.setOrganizationPaymentMethod(
+        orgId,
+        "pm_org_test",
+        null,
+      ),
+    ).toBe(true);
+    state.gateway!.paymentMethods.set("pm_org_test", {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+  }
+
+  describe("loader：organizations 下发（#1431 的数据源）", () => {
+    it("管理员看到自己的 Organization，只带 id 和 name", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+
+      const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+      expect(data.organizations).toEqual([
+        { id: org.id, name: "Kiwi Plumbing Ltd" },
+      ]);
+    });
+
+    it("已授权的 Member（paymentLimitCents 键在）看到该 Organization；未授权的 Member 看不到", async () => {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-3",
+        phone: "+64210000007",
+        role: "requester",
+      });
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await state.repo!.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-2",
+        role: "member",
+      });
+      await state.repo!.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-3",
+        role: "member",
+      });
+      // 授权只有 setOrganizationMemberPaymentLimit 一个入口（fake 与 PG
+      // 同一口径：addOrganizationMember 不带授权）。
+      expect(
+        await state.repo!.setOrganizationMemberPaymentLimit(
+          org.id,
+          "requester-2",
+          500_000,
+        ),
+      ).toBe(true);
+      const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+      const cookie3 = await commitLogin(new Request("http://x/"), "requester-3");
+
+      const authorized = await route.loader(
+        loaderArgs({ Cookie: cookie2 }),
+      );
+      expect(authorized.organizations).toEqual([
+        { id: org.id, name: "Kiwi Plumbing Ltd" },
+      ]);
+
+      const unauthorized = await route.loader(
+        loaderArgs({ Cookie: cookie3 }),
+      );
+      expect(unauthorized.organizations).toEqual([]);
+    });
+
+    it("不属于任何 Organization 的用户拿到空列表", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+
+      const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+      expect(data.organizations).toEqual([]);
+    });
+
+    it("成员关系只查一次（不随 Organization 总数增长，#1101）", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      const repo = state.repo!;
+      let membershipCalls = 0;
+      const original = repo.listOrganizationMembershipsForUser.bind(repo);
+      repo.listOrganizationMembershipsForUser = async (userId) => {
+        membershipCalls += 1;
+        return original(userId);
+      };
+
+      await route.loader(loaderArgs({ Cookie: cookie }));
+
+      expect(membershipCalls).toBe(1);
+    });
+
+    it("隐私：loader 数据（页面与 .data 请求同源）都不含 cus_ / pm_ / last4（网关已登记卡摘要时才断言）", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await bindPaymentMethod(org.id);
+
+      const page = await route.loader(loaderArgs({ Cookie: cookie }));
+      const dotData = await route.loader(
+        loaderArgs({ Cookie: cookie }, "http://x/requester/jobs/new.data"),
+      );
+
+      // 先确认确实下发了 Organization（列表为空时断言会空过，#1101）。
+      expect(page.organizations.length).toBeGreaterThan(0);
+      expect(dotData.organizations.length).toBeGreaterThan(0);
+      for (const payload of [page, dotData]) {
+        const serialized = JSON.stringify(payload);
+        expect(serialized).not.toContain("cus_");
+        expect(serialized).not.toContain("pm_");
+        expect(serialized).not.toContain("last4");
+      }
+    });
+  });
+
+  describe("action：intent=publish 带 onBehalfOf", () => {
+    it("管理员选 Organization 发布：Job 的 requesterId 是 orgId、publishedBy 是本人，网关一个意图", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await bindPaymentMethod(org.id);
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", org.id);
+
+      const response = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as Response;
+
+      expect(response.status).toBe(302);
+      const jobId = (response.headers.get("Location") ?? "").split("/").pop()!;
+      const job = await state.repo!.getJob(jobId);
+      expect(job?.requesterId).toBe(org.id);
+      expect(job?.publishedBy).toBe("requester-1");
+      // 离线扣款走 Organization 的付款方式：一个意图，且是离线路径的
+      // processing（个人发布的意图是 requires_payment_method，dev 由
+      // withInstantPayment 即时确认）。
+      expect(state.gateway!.paymentIntents).toHaveLength(1);
+      expect(state.gateway!.paymentIntents[0]?.jobId).toBe(jobId);
+      expect(state.gateway!.paymentIntents[0]?.status).toBe("processing");
+    });
+
+    it("已授权的 Member 选 Organization 发布：同样落到 orgId 与本人", async () => {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await state.repo!.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-2",
+        role: "member",
+      });
+      expect(
+        await state.repo!.setOrganizationMemberPaymentLimit(
+          org.id,
+          "requester-2",
+          500_000,
+        ),
+      ).toBe(true);
+      await bindPaymentMethod(org.id);
+      const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", org.id);
+
+      const response = (await route.action(
+        actionArgs(form, { Cookie: cookie2 }),
+      )) as Response;
+
+      expect(response.status).toBe(302);
+      const jobId = (response.headers.get("Location") ?? "").split("/").pop()!;
+      const job = await state.repo!.getJob(jobId);
+      expect(job?.requesterId).toBe(org.id);
+      expect(job?.publishedBy).toBe("requester-2");
+    });
+
+    it("空串按个人发布：requesterId 是本人、publishedBy 为空（#1434 验收）", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await bindPaymentMethod(org.id);
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", "");
+
+      const response = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as Response;
+
+      expect(response.status).toBe(302);
+      const jobId = (response.headers.get("Location") ?? "").split("/").pop()!;
+      const job = await state.repo!.getJob(jobId);
+      expect(job?.requesterId).toBe("requester-1");
+      expect(job?.publishedBy).toBeUndefined();
+      expect(job?.requesterId).not.toBe(org.id);
+    });
+
+    // #1435：命令层的 403 / 400 / 409 不再冒成 500 页，回主表单给可读
+    // 提示（orgError）；状态码照旧，不建 Job、不调网关，响应里没有
+    // 付款方式 id（pm_）与 Customer id（cus_）。
+    it("选了 Organization 但没绑付款方式：409、orgError=noPaymentMethod、不建 Job、网关没有意图", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", org.id);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as { data: { orgError: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.orgError).toBe("noPaymentMethod");
+      expect(JSON.stringify(result.data)).not.toContain("pm_");
+      expect(JSON.stringify(result.data)).not.toContain("cus_");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+    });
+
+    it("别人的 Organization：403、orgError=forbidden、不建 Job、网关没有意图", async () => {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
+      const org1 = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await createOrg("Other Ltd", "requester-2");
+      await bindPaymentMethod(org1.id);
+      const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", org1.id);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie2 }),
+      )) as unknown as { data: { orgError: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(403);
+      expect(result.data.orgError).toBe("forbidden");
+      expect(JSON.stringify(result.data)).not.toContain("pm_");
+      expect(JSON.stringify(result.data)).not.toContain("cus_");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+    });
+
+    it("随便编的 UUID：403、orgError=forbidden、不建 Job、网关没有意图", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", randomUUID());
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as { data: { orgError: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(403);
+      expect(result.data.orgError).toBe("forbidden");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+    });
+
+    it("已授权 Member 超过单张上限：400、orgError=overLimit、不建 Job、网关没有意图（#1435 验收 1）", async () => {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await state.repo!.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-2",
+        role: "member",
+      });
+      // 上限 $100：表单价 $150（15000 + Service Fee 780 = 15780 > 10000）。
+      expect(
+        await state.repo!.setOrganizationMemberPaymentLimit(
+          org.id,
+          "requester-2",
+          10_000,
+        ),
+      ).toBe(true);
+      await bindPaymentMethod(org.id);
+      const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", org.id);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie2 }),
+      )) as unknown as { data: { orgError: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.orgError).toBe("overLimit");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+    });
+
+    it("授权在确认与提交之间被撤销：review 后撤授权再 publish，403、orgError=forbidden、不建 Job", async () => {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await state.repo!.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-2",
+        role: "member",
+      });
+      expect(
+        await state.repo!.setOrganizationMemberPaymentLimit(
+          org.id,
+          "requester-2",
+          500_000,
+        ),
+      ).toBe(true);
+      await bindPaymentMethod(org.id);
+      const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+
+      // 第一步确认（review）：授权还在，返回 200。
+      const reviewForm = validForm();
+      reviewForm.set("intent", "review");
+      reviewForm.set("submissionToken", TOKEN);
+      reviewForm.set("onBehalfOf", org.id);
+      const review = (await route.action(
+        actionArgs(reviewForm, { Cookie: cookie2 }),
+      )) as unknown as { init: ResponseInit };
+      expect(review.init.status).toBe(200);
+
+      // 确认之后授权被撤（paymentLimitCents 键没了 → 严格模式 403）。
+      expect(
+        await state.repo!.setOrganizationMemberPaymentLimit(
+          org.id,
+          "requester-2",
+          null,
+        ),
+      ).toBe(true);
+
+      const publishForm = validForm();
+      publishForm.set("submissionToken", TOKEN);
+      publishForm.set("onBehalfOf", org.id);
+      const result = (await route.action(
+        actionArgs(publishForm, { Cookie: cookie2 }),
+      )) as unknown as { data: { orgError: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(403);
+      expect(result.data.orgError).toBe("forbidden");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+    });
+
+    it("别人的提交令牌以 Organization 名义提交：409 照旧往外抛，不冒充没绑付款方式（#1435 decided）", async () => {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000011",
+        role: "requester",
+      });
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await bindPaymentMethod(org.id);
+      // requester-2 先带令牌 T 以个人名义发布成功。
+      const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+      const otherForm = validForm();
+      otherForm.set("submissionToken", TOKEN);
+      const first = (await route.action(
+        actionArgs(otherForm, { Cookie: cookie2 }),
+      )) as Response;
+      expect(first.status).toBe(302);
+      expect((await state.repo!.listJobs()).map((job) => job.requesterId)).toEqual([
+        "requester-2",
+      ]);
+
+      // requester-1 拿同一个 T、以自己的 Organization 名义提交：core 的
+      // 归属比对不过 → 命令层 409；路由按令牌查得到 Job，照旧往外抛。
+      const cookie1 = await commitLogin(new Request("http://x/"), "requester-1");
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", org.id);
+      const caught = (await catchThrown(() =>
+        route.action(actionArgs(form, { Cookie: cookie1 })),
+      )) as { init: ResponseInit };
+
+      expect(caught.init.status).toBe(409);
+      // 没有为 requester-1 建新单，网关也只有 requester-2 那一个意图。
+      expect(await state.repo!.listJobs()).toHaveLength(1);
+      expect(state.gateway!.paymentIntents).toHaveLength(1);
+    });
+
+    it("带合法 onBehalfOf、缺 submissionToken：400、不建 Job、网关没有意图（#1434 验收）", async () => {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await bindPaymentMethod(org.id);
+      const form = validForm();
+      form.set("onBehalfOf", org.id);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: { errors: Record<string, string> };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors.onBehalfOf).toBe("invalidOnBehalfOf");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+    });
+
+    // onBehalfOf 是不可信输入：合法值只认本人可发布列表里的 id，形状
+    // 不对的每类都 400、不落库、不调网关（用例集来自
+    // app/test/malicious-inputs.ts；空串在上面单独断言按个人发布）。
+    async function expectInvalidOnBehalfOfRejected(value: string) {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", value);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: { errors: Record<string, string> };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors.onBehalfOf).toBe("invalidOnBehalfOf");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    }
+
+    const INVALID_TITLE =
+      "→ 400、errors.onBehalfOf=invalidOnBehalfOf、不落库、网关没有意图";
+
+    it.each(controlChars)(
+      `onBehalfOf 控制字符 $label ${INVALID_TITLE}`,
+      async ({ value }) => expectInvalidOnBehalfOfRejected(value),
+    );
+
+    it.each(slashBackslash)(
+      `onBehalfOf 斜杠反斜杠 $label ${INVALID_TITLE}`,
+      async ({ value }) => expectInvalidOnBehalfOfRejected(value),
+    );
+
+    it.each(nonAsciiLookalikes)(
+      `onBehalfOf 非 ASCII 近形 $label ${INVALID_TITLE}`,
+      async ({ value }) => expectInvalidOnBehalfOfRejected(value),
+    );
+
+    it.each(
+      emptyAndLong.filter(({ label }) => !label.includes("空串")),
+    )(
+      `onBehalfOf 空白/超长 $label ${INVALID_TITLE}`,
+      async ({ value }) => expectInvalidOnBehalfOfRejected(value),
+    );
+  });
+
+  // 拒绝与扣款失败的可读提示（#1435，#1128 验收 2 + 追加第 2 条）：三种
+  // 扣款失败（发卡行拒绝、要求验证、网关抛错）都回 402 与同一条提示的
+  // 数据（orgPaymentFailed），不跳转、不 500；响应与日志里没有网关的
+  // declineCode 原文和错误消息。个人发布的行为不变（照旧往外抛）。
+  describe("扣款失败与个人发布不变（#1435）", () => {
+    /** 建好带付款方式的 Organization 并以管理员登录。 */
+    async function loginOrgAdmin() {
+      const { route, cookie } = await loginAs("requester-1", "+64210000001");
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await bindPaymentMethod(org.id);
+      return { route, cookie, org };
+    }
+
+    function orgForm(orgId: string): FormData {
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", orgId);
+      return form;
+    }
+
+    /** 断言 402 结果的公共部分：状态、标志、回填、隐私、Job 与日志。
+     * expectedLog 由调用方按查回的 jobId 拼出完整固定文案（比对全文与
+     * 调用次数，#1096）；secrets 是这次失败里网关侧的敏感原文。 */
+    async function expectOrgPaymentFailed(
+      expectedLog: (jobId: string) => string,
+      secrets: string[],
+    ) {
+      const { route, cookie, org } = await loginOrgAdmin();
+      const errorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      try {
+        const result = (await route.action(
+          actionArgs(orgForm(org.id), { Cookie: cookie }),
+        )) as unknown as {
+          data: {
+            orgPaymentFailed: boolean;
+            values: Record<string, string>;
+          };
+          init: ResponseInit;
+        };
+
+        // 不跳转：402 带数据回主表单。
+        expect(result.init.status).toBe(402);
+        expect(result.data.orgPaymentFailed).toBe(true);
+        // 回填：用户填过的内容还在（重试不用重填）。
+        expect(result.data.values.title).toBe("Garden tidy-up");
+        // 响应体只有布尔标志与用户自己填的值：网关的 declineCode 原文、
+        // 错误消息、付款方式 id（pm_）、Customer id（cus_）都不出现。
+        const serialized = JSON.stringify(result.data);
+        for (const secret of secrets) {
+          expect(serialized).not.toContain(secret);
+        }
+        expect(serialized).not.toContain("pm_");
+        expect(serialized).not.toContain("cus_");
+        // Job 已被 core 结成 paymentFailed，没有第二条（没跳详情页的
+        // 原因：对 Worker 按不存在处理的单不该被当成发布成功）。
+        const jobs = await state.repo!.listJobs();
+        expect(jobs).toHaveLength(1);
+        expect(jobs[0]?.status).toBe("paymentFailed");
+        // 日志恰好一条，完整固定文案只带 jobId（与状态或错误名）。
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(expectedLog(jobs[0]!.id));
+      } finally {
+        errorSpy.mockRestore();
+      }
+    }
+
+    it("发卡行拒绝：402、orgPaymentFailed，日志只带 jobId 与 paymentFailed，declineCode 不出门", async () => {
+      state.gateway!.declineNextOffSessionPayment("generic_decline");
+      await expectOrgPaymentFailed(
+        (jobId) => `org publish failed ${jobId}: paymentFailed`,
+        ["generic_decline"],
+      );
+    });
+
+    it("要求验证：402、orgPaymentFailed，同一提示，authentication_required 不出门", async () => {
+      state.gateway!.requireActionNextOffSessionPayment();
+      await expectOrgPaymentFailed(
+        (jobId) => `org publish failed ${jobId}: paymentFailed`,
+        ["authentication_required"],
+      );
+    });
+
+    it("网关抛错：402、orgPaymentFailed，错误消息与 pm_/cus_ 不出门，日志只带 jobId 与错误名", async () => {
+      state.gateway!.failNextPaymentIntent();
+      await expectOrgPaymentFailed(
+        (jobId) => `org publish failed ${jobId}: Error`,
+        ["payment gateway createPaymentIntent failed"],
+      );
+    });
+
+    it("网关抛错且结单失败（Job 停在 pendingPayment）：不回 402、不换令牌，跳详情页看真实状态", async () => {
+      const { route, cookie, org } = await loginOrgAdmin();
+      state.gateway!.failNextPaymentIntent();
+      // core 的 failAfterGatewayError 吞掉结单错误：Job 留在 pendingPayment，
+      // 意图可能其实已扣成、之后由 webhook 推成 open——这时说「没有发布」
+      // 会诱导用户重试、重复扣款。
+      const settleSpy = vi
+        .spyOn(state.repo!, "settleJobPayment")
+        .mockRejectedValueOnce(new Error("db down"));
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const form = orgForm(org.id);
+
+        const response = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as Response;
+
+        const jobs = await state.repo!.listJobs();
+        expect(jobs).toHaveLength(1);
+        expect(jobs[0]?.status).toBe("pendingPayment");
+        expect(response.status).toBe(302);
+        expect(response.headers.get("Location")).toBe(
+          `/requester/jobs/${jobs[0]!.id}`,
+        );
+      } finally {
+        settleSpy.mockRestore();
+        errorSpy.mockRestore();
+      }
+    });
+
+    it("Organization 名义建单前出错（没落库、没扣款）：照常往外抛，不伪装成扣款失败", async () => {
+      const { route, cookie, org } = await loginOrgAdmin();
+      const saveSpy = vi
+        .spyOn(state.repo!, "saveJobAwaitingPayment")
+        .mockRejectedValueOnce(new Error("db down"));
+      try {
+        const form = orgForm(org.id);
+
+        const caught = (await catchThrown(() =>
+          route.action(actionArgs(form, { Cookie: cookie })),
+        )) as unknown;
+
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toBe("db down");
+        expect(await state.repo!.listJobs()).toHaveLength(0);
+      } finally {
+        saveSpy.mockRestore();
+      }
+    });
+
+    it("个人发布网关抛错：照旧往外抛（不走 402 提示，#1435 不改个人路径）", async () => {
+      const { route, cookie } = await loginOrgAdmin();
+      state.gateway!.failNextPaymentIntent();
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+
+      const caught = (await catchThrown(() =>
+        route.action(actionArgs(form, { Cookie: cookie })),
+      )) as unknown;
+
+      // 网关的错误原样冒出去（路由层不吞），和 403 的处理同一条路。
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toBe(
+        "payment gateway createPaymentIntent failed",
+      );
+      // core 的个人路径也把单结成了 paymentFailed（行为不变），路由只是
+      // 不替个人发布兜底。
+      const jobs = await state.repo!.listJobs();
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]?.status).toBe("paymentFailed");
+    });
+
+    // 提交令牌（本票验收 3）：React Router 在 action 返回 4xx / 402 后默认
+    // 不重跑 loader，主表单会沿用失败那次的令牌——shouldRevalidate 对带
+    // orgError / orgPaymentFailed 的结果强制重跑，令牌换成 loader 新值，
+    // 重试才不会被令牌去重挡下。普通 400（表单字段错误）维持默认。
+    it("shouldRevalidate：结果带 orgError 或 orgPaymentFailed 时返回 true，普通 400 维持默认", async () => {
+      const { route } = await loginOrgAdmin();
+      const base = {
+        currentUrl: new URL("http://x/requester/jobs/new"),
+        nextUrl: new URL("http://x/requester/jobs/new"),
+        currentParams: {},
+        nextParams: {},
+        formAction: "/requester/jobs/new",
+        defaultShouldRevalidate: false,
+      } as Parameters<typeof route.shouldRevalidate>[0];
+
+      expect(
+        route.shouldRevalidate({
+          ...base,
+          actionResult: { orgError: "forbidden" },
+        }),
+      ).toBe(true);
+      expect(
+        route.shouldRevalidate({
+          ...base,
+          actionResult: { orgPaymentFailed: true },
+        }),
+      ).toBe(true);
+      // 普通 400 的形状（errors + values，没有 org 键）不强制重跑。
+      expect(
+        route.shouldRevalidate({
+          ...base,
+          actionResult: { errors: { title: "tooLong" }, values: {} },
+        }),
+      ).toBe(false);
+    });
+
+    it("失败后 loader 重发新令牌：两次令牌不同，新令牌重试新建 Job、重新扣款（paymentIntents 2 条）", async () => {
+      const { route, cookie, org } = await loginOrgAdmin();
+      state.gateway!.declineNextOffSessionPayment("generic_decline");
+
+      // 第一次提交被拒：402 回主表单，令牌仍是失败那次用的 T。
+      const first = (await route.action(
+        actionArgs(orgForm(org.id), { Cookie: cookie }),
+      )) as unknown as { init: ResponseInit };
+      expect(first.init.status).toBe(402);
+
+      // 失败返回后框架重跑 loader（shouldRevalidate 已断言会放行）：
+      // 拿到的令牌与失败那次不同。
+      const reloaded = await route.loader(
+        loaderArgs({ Cookie: cookie }),
+      );
+      expect(reloaded.submissionToken).not.toBe(TOKEN);
+
+      // 拒绝旋钮只作用一次：新令牌的第二次提交成功——新建一张 Job
+      //（第一次那张 paymentFailed 仍在），网关共两个意图（重新扣款）。
+      const retryForm = orgForm(org.id);
+      retryForm.set("submissionToken", reloaded.submissionToken);
+      const retry = (await route.action(
+        actionArgs(retryForm, { Cookie: cookie }),
+      )) as Response;
+      expect(retry.status).toBe(302);
+      const jobs = await state.repo!.listJobs();
+      expect(jobs).toHaveLength(2);
+      expect(state.gateway!.paymentIntents).toHaveLength(2);
+      // 重定向去的是新单：open、requesterId 是 Organization；旧单仍是
+      // paymentFailed。
+      const retryJobId = (retry.headers.get("Location") ?? "").split("/").pop()!;
+      expect(jobs.find((job) => job.id === retryJobId)?.status).toBe("open");
+      expect(jobs.find((job) => job.id === retryJobId)?.requesterId).toBe(org.id);
+      expect(
+        jobs.find((job) => job.id !== retryJobId)?.status,
+      ).toBe("paymentFailed");
+    });
   });
 });
