@@ -14,6 +14,7 @@ import {
 } from "vitest";
 
 import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
+import { autoGrabRule } from "../core/auto-grab-rule";
 import {
   checkInOpensAt,
   isCheckInTooEarlyError,
@@ -57,6 +58,7 @@ import {
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import type {
   Assignment,
+  AutoGrabRule,
   Clock,
   NewJob,
   NewPayoutBatchLine,
@@ -11431,5 +11433,284 @@ describePg("backfillRefund：逐项校验与写入", () => {
       created_at: REFUND_AT,
     });
     expect(await refundRowCounts()).toEqual({ refunds: 1, shortfalls: 1 });
+  });
+});
+
+describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let clock: FakeClock;
+  let autoNotifier: FakeNotifier;
+
+  // 照 auto-grab-rule.test.ts：Auckland 21:00 发布，Time Window 在 48
+  // 小时后、同一 Auckland 本地日的 11:00–12:00（周五），落在规则时段
+  // 09:00–18:00 内。
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+  const START = new Date("2026-12-10T22:00:00.000Z");
+  const END = new Date("2026-12-10T23:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    clock = new FakeClock(NOW);
+    autoNotifier = new FakeNotifier();
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  const sleep = (ms: number) =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** 候选 Worker：Mount Eden 资料（到 Ōtāhuhu 约 10.51 km，半径内）。
+      general-repair 不要求 Credential，qualifiedCategoryIds 天然合格。 */
+  async function candidateWorker(phone: string): Promise<User> {
+    const user = await repo.createUser({ phone, role: "worker" });
+    await repo.saveWorkerProfile({
+      userId: user.id,
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["general-repair"],
+      equipment: ["ute", "trailer", "car"],
+    });
+    return user;
+  }
+
+  /** 启用的 serviceArea 规则：general-repair、价格 ≥ 50、全周 09:00–18:00。 */
+  function ruleFor(workerId: string): AutoGrabRule {
+    return {
+      workerId,
+      categoryIds: ["general-repair"],
+      areaMode: "serviceArea",
+      minPriceCents: 5000,
+      days: [0, 1, 2, 3, 4, 5, 6],
+      startTime: "09:00",
+      endTime: "18:00",
+      dailyCap: 3,
+      minIntervalMinutes: 60,
+      enabled: true,
+    };
+  }
+
+  /** skilled Tier 历史（照 auto-grab-rule.test.ts 的 giveCompletedJobs）：
+      10 张过去窗口、两两不重叠的 accepted 单 + 一条 Requester 4.0 评分。 */
+  async function giveSkilledHistory(workerId: string, requesterId: string): Promise<void> {
+    let lastAssignmentId: string | undefined;
+    for (let i = 0; i < 10; i += 1) {
+      const day = new Date(NOW.getTime() - (i + 1) * 24 * 3600_000);
+      const job = await repo.saveJob({
+        requesterId,
+        title: `history-${i}`,
+        description: { text: "history", lang: "en" },
+        price: 10_000,
+        timeWindow: { start: day, end: new Date(day.getTime() + 3600_000) },
+        status: "open",
+        publishedAt: day,
+      });
+      const claimed = await repo.claimJob(job.id, workerId, day);
+      if (claimed === undefined) {
+        throw new Error(`前置 claimJob 意外返回 undefined（${i}）`);
+      }
+      const next = await repo.transitionAssignment(
+        { ...claimed, status: "accepted", acceptedAt: day },
+        {
+          status: "grabbed",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+          disputed: false,
+        },
+      );
+      if (next === undefined) {
+        throw new Error(`前置 transitionAssignment 意外返回 undefined（${i}）`);
+      }
+      lastAssignmentId = next.id;
+    }
+    if (lastAssignmentId === undefined) {
+      throw new Error("前置历史单缺失");
+    }
+    await repo.saveRating({
+      assignmentId: lastAssignmentId,
+      raterSide: "requester",
+      raterId: requesterId,
+      rateeId: workerId,
+      score: 4,
+      createdAt: NOW,
+    });
+  }
+
+  function publishInput(requesterId: string): PublishJobInput {
+    return {
+      requesterId,
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      // 预置 Category（truncateAll 不清 categories），不要求 Credential。
+      categoryId: "general-repair",
+      timeWindow: { start: START, end: END },
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+      requiredEquipment: ["ute", "trailer"],
+    };
+  }
+
+  /** marketplace：withInstantPayment 让发布立即确认成 open；不注
+      dueRules——规则由用例直接驱动，才能和手动 Grab 真并发（走
+      advanceToNow 会把两者排成先后，抢不到同一原子段）。 */
+  function buildMarketplace(): Marketplace {
+    return withInstantPayment(
+      createMarketplace({
+        clock,
+        repo,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
+    );
+  }
+
+  /** 到期时刻的规则那一轮：无 Favorite / Priority 候选，阶段压缩、
+      手动时段从发布起算，发布 + 2 分钟整（manualGrabMinutes 默认 2）
+      到期。 */
+  function dueRound(marketplace: Marketplace): Promise<void> {
+    return autoGrabRule({
+      repo,
+      notifier: autoNotifier,
+      settle: () => marketplace,
+    })(new Date(NOW.getTime() + 2 * 60_000));
+  }
+
+  /** 用另一条连接锁住 Job 行（写法同 #479）：claimJob 在原子段开头
+      SELECT … FOR UPDATE，锁着时两边都停在原子段门口，回滚放行后才
+      真正竞争同一段条件 UPDATE——不是靠调度的运气交错。 */
+  async function holdJobRow(jobId: string): Promise<{
+    release: () => Promise<void>;
+  }> {
+    const holder = await pool.connect();
+    let released = false;
+    // 幂等：try 里放行一次，finally 兜底再调是空操作。
+    const release = async (): Promise<void> => {
+      if (released) {
+        return;
+      }
+      released = true;
+      await holder.query("ROLLBACK");
+      holder.release();
+    };
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", [jobId]);
+    return { release };
+  }
+
+  /** 持锁期间的停靠核对：这张 Job 仍 open、还没有它的 Assignment——
+      两边都真的停在原子段门口。claimJob 若去掉行锁（FOR UPDATE），先到
+      的一方会在这里已经占单，这条断言变红。 */
+  async function expectBothParked(jobId: string): Promise<void> {
+    expect((await repo.getJob(jobId))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).some(
+        (assignment) => assignment.jobId === jobId,
+      ),
+    ).toBe(false);
+  }
+
+  it("规则先到、手动 Grab 后到：规则成交，恰好一条 autoGrabbed，手动 Grab 得『no longer open』，账本分录不变", async () => {
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await candidateWorker("+64210000002");
+    await giveSkilledHistory(worker.id, requester.id);
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    const manualWorker = await repo.createUser({ phone: "+64210000003", role: "worker" });
+    const marketplace = buildMarketplace();
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    const entriesBefore = await repo.listLedgerEntries();
+
+    const { release } = await holdJobRow(job.id);
+    let ruleRound: Promise<void>;
+    let manualGrab: Promise<Assignment>;
+    try {
+      // 规则先出发：批量读、筛候选都在锁外完成，claimJob 停在原子段门口。
+      ruleRound = dueRound(marketplace);
+      await sleep(600);
+      // 手动 Grab 后出发，同样停进门里。
+      manualGrab = marketplace.grab(manualWorker.id, job.id);
+      await sleep(400);
+      await expectBothParked(job.id);
+      await release();
+      await Promise.allSettled([ruleRound, manualGrab]);
+    } finally {
+      await release();
+    }
+
+    // 原子占单：恰好一条 Assignment，Job 到 grabbed。
+    const assignments = (await repo.listAssignments()).filter(
+      (assignment) => assignment.jobId === job.id,
+    );
+    expect(assignments).toHaveLength(1);
+    const assignment = assignments[0]!;
+    expect(assignment.workerId).toBe(worker.id);
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    // 和手动 Grab 一样不写账本分录：成交前后逐条相等。
+    expect(await repo.listLedgerEntries()).toEqual(entriesBefore);
+    // 成交后恰好一条 autoGrabbed 给 Worker，jobId 与 assignmentId 都对。
+    expect(autoNotifier.items.map((n) => ({ userId: n.userId, event: n.event }))).toEqual([
+      {
+        userId: worker.id,
+        event: { kind: "autoGrabbed", jobId: job.id, assignmentId: assignment.id },
+      },
+    ]);
+    // 手动 Grab 拿不到占单，按既定错误被拒。
+    await expect(manualGrab).rejects.toThrow("no longer open");
+  });
+
+  it("手动 Grab 先到、规则后到：手动成交，无 autoGrabbed，规则整轮正常返回（单张 Job 失败不冒出），账本分录不变", async () => {
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await candidateWorker("+64210000002");
+    await giveSkilledHistory(worker.id, requester.id);
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    const manualWorker = await repo.createUser({ phone: "+64210000003", role: "worker" });
+    const marketplace = buildMarketplace();
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    const entriesBefore = await repo.listLedgerEntries();
+
+    const { release } = await holdJobRow(job.id);
+    let manualGrab: Promise<Assignment>;
+    let ruleRound: Promise<void>;
+    try {
+      // 手动 Grab 先出发，停在原子段门口。
+      manualGrab = marketplace.grab(manualWorker.id, job.id);
+      await sleep(400);
+      // 规则后出发，同样停进门里。
+      ruleRound = dueRound(marketplace);
+      await sleep(400);
+      await expectBothParked(job.id);
+      await release();
+      await Promise.allSettled([manualGrab, ruleRound]);
+    } finally {
+      await release();
+    }
+
+    const assignments = (await repo.listAssignments()).filter(
+      (assignment) => assignment.jobId === job.id,
+    );
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0]!.workerId).toBe(manualWorker.id);
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    expect(await repo.listLedgerEntries()).toEqual(entriesBefore);
+    // 手动赢：没有 autoGrabbed；「Job 已被抢走」兜在这一单上，规则整轮
+    // 正常返回（其他 Job 不受影响）。
+    expect(autoNotifier.items).toEqual([]);
+    expect(await ruleRound).toBeUndefined();
   });
 });
