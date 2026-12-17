@@ -159,6 +159,20 @@ describe("notificationHref：Requester 的跳转表", () => {
     };
     expect(notificationHref("requester", event)).toBeNull();
   });
+
+  it("autoGrabbed：Requester → null（自动抢到只发给 Worker，#1951）", () => {
+    const event: NotificationEvent = {
+      kind: "autoGrabbed",
+      jobId: "j-36",
+      assignmentId: "a-36",
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
+  it("autoGrabPaused：Requester → null（规则暂停只发给 Worker，#1951）", () => {
+    const event: NotificationEvent = { kind: "autoGrabPaused" };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
 });
 
 describe("notificationHref：Worker 的跳转表", () => {
@@ -290,6 +304,20 @@ describe("notificationHref：Worker 的跳转表", () => {
       assignmentId: "a-26",
     };
     expect(notificationHref("worker", event)).toBeNull();
+  });
+
+  it("autoGrabbed → /worker/assignments/:assignmentId（#1951）", () => {
+    const event: NotificationEvent = {
+      kind: "autoGrabbed",
+      jobId: "j-27",
+      assignmentId: "a-27",
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-27");
+  });
+
+  it("autoGrabPaused → /worker/me/auto-grab（#1951）", () => {
+    const event: NotificationEvent = { kind: "autoGrabPaused" };
+    expect(notificationHref("worker", event)).toBe("/worker/me/auto-grab");
   });
 });
 
@@ -467,5 +495,21 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         assignmentId: "a",
       }),
     ).toBe("notifications.event.assignmentAbandonedExpired");
+  });
+
+  it("autoGrabbed（#1951）", () => {
+    expect(
+      notificationTextKey({
+        kind: "autoGrabbed",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.autoGrabbed");
+  });
+
+  it("autoGrabPaused（#1951）", () => {
+    expect(notificationTextKey({ kind: "autoGrabPaused" })).toBe(
+      "notifications.event.autoGrabPaused",
+    );
   });
 });

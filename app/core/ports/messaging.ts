@@ -43,7 +43,14 @@ export type NotificationEvent =
   | { kind: "disputeResolved"; jobId: string; assignmentId: string }
   | { kind: "credentialReviewed"; credentialId: string; verified: boolean }
   | { kind: "assignmentAbandoned"; jobId: string; assignmentId: string }
-  | { kind: "assignmentAbandonedExpired"; jobId: string; assignmentId: string };
+  | { kind: "assignmentAbandonedExpired"; jobId: string; assignmentId: string }
+  // 自动抢单的两个站内事件（#1951，#1114 拆 3/9，ADR 0014）：autoGrabbed
+  // 是系统替 Worker 抢到 Job（直接成交，不需要确认），带 jobId 与
+  // assignmentId；autoGrabPaused 是规则因 Reliability 掉到门槛以下被自动
+  // 暂停，不带任何业务数据（不写分数，#27 的红线）。发出事件的是 #1114
+  // 的调度规则子票和暂停子票，本票只做存储、文案与跳转。
+  | { kind: "autoGrabbed"; jobId: string; assignmentId: string }
+  | { kind: "autoGrabPaused" };
 
 /**
  * pickNotificationEvent 的字段校验（#1778）：缺字段或字段类型错时抛
@@ -193,6 +200,19 @@ export function pickNotificationEvent(
           event.assignmentId,
         ),
       };
+    case "autoGrabbed":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+      };
+    case "autoGrabPaused":
+      // 没有 params（不带 Reliability 分数等业务数据，#1951）。
+      return { kind: event.kind };
     default: {
       // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。
       const exhaustive: never = event;

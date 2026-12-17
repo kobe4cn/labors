@@ -44,6 +44,13 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.credentialReviewedRejected": "你的 Credential 已被驳回，请更新后重新提交。",
   "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
   "notifications.event.assignmentAbandonedExpired": "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。",
+  // 自动抢单的两个事件（#1951，#1114 拆 3/9）。术语照译名表：Auto-Grab
+  // Rule、Reliability 保留英文，Grab → 抢单。autoGrabbed 插 Job 标题；
+  // autoGrabPaused 不带业务数据、不写具体的 Reliability 分数（最后一句
+  // 与设置页「已暂停」的说法一致：回到门槛后自动恢复生效）。
+  "notifications.event.autoGrabbed": "你的 Auto-Grab Rule 已为你抢到工单「{title}」。",
+  "notifications.event.autoGrabPaused":
+    "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",
