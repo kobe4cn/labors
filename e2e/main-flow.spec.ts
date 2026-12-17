@@ -3829,6 +3829,82 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 自动抢单的两个站内通知事件（#1951，#1114 拆 3/9；浏览器验收沉淀）：
+  // autoGrabbed 带 Job 标题、不出现地址和价格，点开 302 到 Assignment
+  // 详情并标记已读；autoGrabPaused 不带业务数据，点开到 Auto-Grab Rule
+  // 设置页。直插未读行（发事件的是 #1114 的其他子票），用例结束删掉。
+  test("worker-1 自动抢单通知：autoGrabbed / autoGrabPaused 的 en / zh-CN 文案，点开跳 Assignment 详情与设置页并标记已读（#1951）", async () => {
+    const page = workerPage!;
+    const grabbedId = crypto.randomUUID();
+    const pausedId = crypto.randomUUID();
+    const grabbed = {
+      en: `Your Auto-Grab Rule grabbed job "${jobTitle}" for you.`,
+      zh: `你的 Auto-Grab Rule 已为你抢到工单「${jobTitle}」。`,
+    };
+    const paused = {
+      en: "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
+      zh: "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
+    };
+    try {
+      await pool.query(
+        `insert into notifications (id, user_id, kind, params, created_at)
+         values ($1, 'worker-1', 'autoGrabbed', $2::jsonb, now()),
+                ($3, 'worker-1', 'autoGrabPaused', '{}'::jsonb, now())`,
+        [grabbedId, JSON.stringify({ jobId, assignmentId }), pausedId],
+      );
+      const { rows } = await pool.query<{ address_street: string; address_suburb: string }>(
+        `select address_street, address_suburb from jobs where id = $1`,
+        [jobId],
+      );
+      const job = rows[0]!;
+
+      await page.goto("/worker/notifications");
+      const grabbedRow = page.locator("ul li").filter({ hasText: grabbed.en });
+      await expect(grabbedRow).toHaveCount(1);
+      await expect(page.locator("ul li").filter({ hasText: paused.en })).toHaveCount(1);
+
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      const grabbedZh = page.locator("ul li").filter({ hasText: grabbed.zh });
+      await expect(grabbedZh).toHaveCount(1);
+      await expect(page.locator("ul li").filter({ hasText: paused.zh })).toHaveCount(1);
+      // 不含业务数据：先断言唯一，再否定地址与价格（价格显示带 NZ$ / $）。
+      const zhText = await grabbedZh.innerText();
+      expect(zhText).not.toContain(job.address_street);
+      expect(zhText).not.toContain(job.address_suburb);
+      expect(zhText).not.toContain("$");
+      await switchLang(page, "en", "/worker/notifications");
+
+      await page.goto("/worker/notifications");
+      await page
+        .locator("ul li")
+        .filter({ hasText: grabbed.en })
+        .getByRole("button")
+        .click();
+      await expect(page).toHaveURL(`/worker/assignments/${assignmentId}`);
+      await page.goto("/worker/notifications");
+      await expect(
+        page.locator("ul li").filter({ hasText: grabbed.en }).locator("[data-unread]"),
+      ).toHaveCount(0);
+
+      await page
+        .locator("ul li")
+        .filter({ hasText: paused.en })
+        .getByRole("button")
+        .click();
+      await expect(page).toHaveURL("/worker/me/auto-grab");
+
+      const read = await pool.query<{ id: string }>(
+        `select id from notifications where id = any($1) and read_at is not null`,
+        [[grabbedId, pausedId]],
+      );
+      expect(read.rows).toHaveLength(2);
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [
+        [grabbedId, pausedId],
+      ]);
+    }
+  });
+
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
