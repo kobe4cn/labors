@@ -427,6 +427,69 @@ describe("mainRefundBackfill：拒绝路径", () => {
     expect(err).toEqual([`${REFUND_BACKFILL_REJECTION_MESSAGES.entryNotFound}\n`]);
     expect(pool.endCalls).toBe(1);
   });
+
+  it("付款记录的 payment_intent_id 是空串：按没有 intent 拒绝，事务回滚、无 INSERT", async () => {
+    const client = new FakeBackfillClient(
+      [CANNED_ENTRY],
+      [{ payment_intent_id: "" }],
+    );
+    const pool = new RecordingPool(client);
+    const { deps, err } = recordingDeps(pool);
+
+    const exitCode = await mainRefundBackfill(
+      [...GOOD_ARGV, "--confirm"],
+      deps,
+    );
+
+    expect(exitCode).toBe(1);
+    expect(err).toEqual([
+      `${REFUND_BACKFILL_REJECTION_MESSAGES.paymentIntentMissing}\n`,
+    ]);
+    expect(client.inserts()).toHaveLength(0);
+    expect(client.statements()[client.statements().length - 1]).toBe(
+      "ROLLBACK",
+    );
+  });
+
+  it("读分录时加行锁（SELECT … FOR UPDATE），并发补录同一分录时串行", async () => {
+    const client = new FakeBackfillClient();
+    const pool = new RecordingPool(client);
+    const { deps } = recordingDeps(pool);
+
+    await mainRefundBackfill(GOOD_ARGV, deps);
+
+    const entryRead = client.calls.find((call) =>
+      call.sql.includes("FROM ledger_entries"),
+    );
+    expect(entryRead?.sql).toMatch(/FOR UPDATE\s*$/);
+  });
+
+  it("事务中途查询抛错：先 ROLLBACK 再走兜底文案，不把连接留在 aborted 事务里", async () => {
+    const client = new FakeBackfillClient();
+    const original = client.query.bind(client);
+    client.query = async (sql: string, values: unknown[] = []) => {
+      if (sql.includes("FROM job_payments")) {
+        client.calls.push({ sql, values });
+        throw new Error("查询失败：host prod-db.internal（密码 rb-secret-pw）");
+      }
+      return original(sql, values);
+    };
+    const pool = new RecordingPool(client);
+    const { deps, err } = recordingDeps(pool);
+
+    const exitCode = await mainRefundBackfill(
+      [...GOOD_ARGV, "--confirm"],
+      deps,
+    );
+
+    expect(exitCode).toBe(1);
+    expect(err).toEqual([`${REFUND_BACKFILL_UNEXPECTED_FAILURE}\n`]);
+    expect(client.statements()[client.statements().length - 1]).toBe(
+      "ROLLBACK",
+    );
+    expect(client.statements()).not.toContain("COMMIT");
+    expect(client.released).toBe(1);
+  });
 });
 
 describe("mainRefundBackfill：失败路径的固定兜底", () => {
