@@ -294,6 +294,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 送回详情页，属付款页现有的门禁。
   const canPay =
     job.status === "pendingPayment" && access.onBehalfOf === undefined;
+  // 隐藏支付失败的单（#1414）：只读不拦查看，只给隐藏入口。已隐藏的
+  // （hiddenAt 有值）不再显示按钮——重复 POST 虽然幂等，入口消失更符合
+  // 「已从我的单里移除」的状态。Organization Member 代看的单照样显示：
+  // hideJob 允许 Member 代 Organization 隐藏，与取消同一口径。
+  const canHide = job.status === "paymentFailed" && job.hiddenAt === undefined;
   // 付款回跳的自动等待（#1874）：URL 带 ?paid=1（付款页 return_url 拼的，
   // Stripe 会再追加自己的参数）且是本人待付款的单时，查一次付款记录，
   // 仍是 pending 就让浏览器端每 2 秒重新取数、等 webhook 推进（约 1 秒
@@ -765,6 +770,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     abandonedAfterStart: abandonedAfterStart(job, assignments),
     // 去付款按钮（#1482）：href 用同一个 jobId 拼。
     canPay,
+    // 隐藏支付失败的单（#1414）：只下发布尔值，不下发 hiddenAt
+    //（app/core/job-view.ts 把它列为 restricted）。
+    canHide,
     // 付款回跳的自动等待（#1874）：true 时组件轮询等付款结果，期间隐藏
     // Pay now、显示「正在确认付款」；付款推进后 loader 重跑自然变 false。
     awaitingPaymentConfirmation,
@@ -787,12 +795,14 @@ export function meta({ loaderData }: Route.MetaArgs) {
 /** action 认识的 intent（#394，#590 加 rate，#601 加 approveVariation /
  * rejectVariation，#431 拆 1/2 加 escalate，#739 加 markWorker /
  * unmarkWorker，#768 加 reject，#1542 加 raiseWarrantyClaim，#1583 加
- * confirmWarrantyRepair）：必填——缺失（null）或未知都 400。验收的 POST
+ * confirmWarrantyRepair，#1414 加 hide）：必填——缺失（null）或未知
+ * 都 400。验收的 POST
  * 由 useSubmit({ intent: "accept" }) 显式发出。 */
 const KNOWN_INTENTS = new Set([
   "accept",
   "changePrice",
   "cancel",
+  "hide",
   "rate",
   "approveVariation",
   "rejectVariation",
@@ -825,8 +835,8 @@ function priceErrorData(
   return data({ fieldErrors: { price }, priceValue }, { status });
 }
 
-/** 改价 / 取消撞上状态变化的 409（不回显 Core 的英文 message）。 */
-function editConflictData(intent: "changePrice" | "cancel") {
+/** 改价 / 取消 / 隐藏撞上状态变化的 409（不回显 Core 的英文 message）。 */
+function editConflictData(intent: "changePrice" | "cancel" | "hide") {
   return data({ conflict: true, intent }, { status: 409 });
 }
 
@@ -1055,6 +1065,24 @@ export async function action({ request, params }: Route.ActionArgs) {
               latestActive?.status === "checkedIn")));
       if (!stillCancellable) {
         return editConflictData("cancel");
+      }
+      throw error;
+    }
+  }
+  if (intent === "hide") {
+    // 隐藏支付失败的单（#1414）：命令层写 hiddenAt，已隐藏的幂等成功。
+    // 成功跳回列表（单子已不在里面）。没有确认块、没有金额，不需要
+    // #784 那样的过期核对——隐藏不按页面上的金额执行。
+    try {
+      await commands.hideJob(job.id, { onBehalfOf });
+      return redirect("/requester/jobs");
+    } catch (error) {
+      // 状态已不是 paymentFailed（如 webhook 并发转回 open）→ 409。
+      // 按 name 判断，不用 instanceof：路由测试 vi.resetModules 后两边
+      // 类身份不一致（写法同 JobSubmissionDuplicateError，见
+      // app/auth/commands.ts 的同款注释）。其余错误原样抛出。
+      if (error instanceof Error && error.name === "JobNotHideableError") {
+        return editConflictData("hide");
       }
       throw error;
     }
@@ -1553,6 +1581,7 @@ export default function RequesterJobDetailPage() {
     canRepublish,
     abandonedAfterStart,
     canPay,
+    canHide,
     awaitingPaymentConfirmation,
     chatHref,
   } = useLoaderData<typeof loader>();
@@ -1746,6 +1775,10 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.dispute.escalateConflict");
     } else if (actionData.intent === "reject") {
       conflictText = t(lang, "requester.jobDetail.reject.conflict");
+    } else if (actionData.intent === "hide") {
+      // 隐藏撞上状态变化（#1414）：一条自己的文案，不落到通用的
+      // editConflict（那里说的是「改价或取消」）。
+      conflictText = t(lang, "requester.jobDetail.paymentFailed.hideConflict");
     } else if (actionData.intent === "confirmWarrantyRepair") {
       // 确认返修完成的冲突（#1583）一条文案：不能落到通用的 editConflict。
       conflictText = t(lang, "requester.jobDetail.warranty.confirmConflict");
@@ -2319,6 +2352,28 @@ export default function RequesterJobDetailPage() {
               </Button>
             </div>
           )}
+        </Card>
+      )}
+      {/* 支付失败的单只读（#1414，#695 决定 Q2=A）：给提示、「从我的单里
+          隐藏」按钮（成功跳回列表）和去发布页的链接——要继续就重新发布
+          一张新单。不提供重试付款或改价入口。链接不带 ?from=：只有本人
+          的单才按 from 预填（同 canRepublish 的口径），支付失败单这里
+          只给普通的新单链接。 */}
+      {canHide && (
+        <Card>
+          <p className="text-sm text-muted-foreground">
+            {t(lang, "requester.jobDetail.paymentFailed.hint")}
+          </p>
+          <div className="mt-3 flex flex-wrap gap-3">
+            <Form method="post">
+              <Button type="submit" name="intent" value="hide">
+                {t(lang, "requester.jobDetail.paymentFailed.hide")}
+              </Button>
+            </Form>
+            <Button as="link" variant="secondary" to="/requester/jobs/new">
+              {t(lang, "requester.jobDetail.paymentFailed.newJob")}
+            </Button>
+          </div>
         </Card>
       )}
       {/* 409 的冲突文案放在操作区外：409 时会强制重读 loader，状态已被别处

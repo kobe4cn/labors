@@ -15,12 +15,20 @@ import { paymentGatewayContract } from "./payment-gateway-contract";
 import { photoStoreContract } from "./photo-store-contract";
 import { repositoryContract } from "./repository-contract";
 import { recoveryActionLedgerEntry } from "./recovery-actions";
+import { workerBanContract } from "./worker-ban-contract";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { decryptBankAccountNumber } from "../worker/bank-account-crypto.server";
 
 // ADR 0005：内存 fake 也跑同一套契约（app/core/repository-contract.ts），
 // 保证它与 PostgreSQL 适配器行为一致；业务规则测试继续用 fake。
 repositoryContract("InMemoryRepository", async () => ({
+  repo: new InMemoryRepository(),
+  reset: async () => {},
+}));
+
+// Worker Ban 同理（app/core/worker-ban-contract.ts，#1937）：fake 与
+// PostgreSQL 适配器行为一致，PG 侧在 postgres-repository.test.ts。
+workerBanContract("InMemoryRepository Worker Ban", async () => ({
   repo: new InMemoryRepository(),
   reset: async () => {},
 }));

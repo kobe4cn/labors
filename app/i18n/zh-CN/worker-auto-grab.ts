@@ -48,6 +48,20 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   "worker.autoGrab.save": "保存",
   "worker.autoGrab.saving": "保存中…",
   "worker.autoGrab.saved": "Auto-Grab Rule 已保存。",
+  // 启停开关与资格（#1908）。newcomer 沿用「新人」（zh-CN/worker.ts），
+  // Tier、Reliability、Auto-Grab Rule 保留英文，不写「档位」。
+  "worker.autoGrab.section.enable": "启用",
+  "worker.autoGrab.enabled": "启用 Auto-Grab Rule",
+  "worker.autoGrab.ineligible.newcomer":
+    "新人还不能启用自动抢单：先完成工单升到更高的 Tier。",
+  "worker.autoGrab.ineligible.reliabilityLow":
+    "你的 Reliability 低于平台门槛，暂时不能启用自动抢单。",
+  // 「已暂停」：规则启用但资格不足，实时算出、不存字段（#1113 decided）。
+  "worker.autoGrab.paused.title": "已暂停",
+  "worker.autoGrab.paused.newcomer":
+    "规则已启用，但已暂停：你的 Tier 还是新人。升到更高的 Tier 后会自动恢复生效。",
+  "worker.autoGrab.paused.reliabilityLow":
+    "规则已启用，但已暂停：你的 Reliability 是 {score}，低于门槛 {min}。Reliability 回到门槛后会自动恢复生效。",
   // 逐项错误文案（错误码见 app/worker/auto-grab-rule-form.ts）
   "worker.autoGrab.error.invalid": "输入不合法。",
   "worker.autoGrab.error.aboveCap": "每天上限不能超过平台上限。",
@@ -56,6 +70,7 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   "worker.autoGrab.error.startNotBeforeEnd": "结束时间必须晚于开始时间。",
   "worker.autoGrab.error.negative": "最低价格不能是负数。",
   "worker.autoGrab.error.outOfRange": "超出允许的范围。",
+  "worker.autoGrab.error.notEligible": "资格不足时不能启用 Auto-Grab Rule。",
 };
 
 export default zhCN;

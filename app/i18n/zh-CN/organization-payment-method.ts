@@ -30,6 +30,9 @@ const zhCN: Record<keyof typeof enOrganizationPaymentMethod, string> = {
   // 提示文案按票的验收标准原文（#1390 的 sandcastle:decided 评论），不带句号。
   "organizationPaymentMethod.paymentMethodChanged":
     "付款方式已被更改，请刷新后重试",
+  // #1923：绑定的幂等冲突（409）与命令层 / 网关拒绝（bindFailed）都留在
+  // 本页提示，不再跳错误页。
+  "organizationPaymentMethod.retryLater": "有另一个请求正在处理，请稍后重试",
   "organizationPaymentMethod.bindFailed": "绑定失败，请核对信息后重试。",
 };
 

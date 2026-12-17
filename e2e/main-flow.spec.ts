@@ -1911,10 +1911,12 @@ test.describe.serial("主链路", () => {
     ).toContainText("Payment failed");
   });
 
-  // #1413（#695 决定 Q2=A）：Requester 隐藏过的支付失败单不再出现在
-  // 「我的工单」里，未隐藏的照常列出；详情页照常能打开。隐藏走 Core 的
-  // hideJob（详情页按钮在后续子票），支付失败单在测试进程里直写库。
-  test("列表页：隐藏过的支付失败单不再列出，未隐藏的照常列出，详情页仍能打开（#1413）", async () => {
+  // #1413（#695 决定 Q2=A）接上 #1414 的详情页按钮：Requester 在详情页
+  // 点「Hide from my jobs」隐藏支付失败的单——回到列表页、单子不再列出，
+  // 详情页照常能打开但按钮已不在；付款恢复成功（webhook 晚到）后单子
+  // 重新出现在列表里（#1413 移交：此前只有单测覆盖）。支付失败单在测试
+  // 进程里直写库。
+  test("列表页：详情页点隐藏按钮后单子不再列出，详情页仍能打开；付款恢复成功后回到列表（#1414）", async () => {
     const page = requesterPage!;
     const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
     if (!preset) {
@@ -1941,18 +1943,29 @@ test.describe.serial("主链路", () => {
       expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
       return job;
     };
-    const visibleTitle = "E2E 1413 visible failed job";
-    const hiddenTitle = "E2E 1413 hidden failed job";
+    const hiddenTitle = "E2E 1414 hidden failed job";
+    const visibleTitle = "E2E 1414 visible failed job";
     await failedJob(visibleTitle);
     const hidden = await failedJob(hiddenTitle);
     const rowOf = (title: string) =>
       page.getByRole("table").getByRole("row").filter({ hasText: title });
 
-    await page.goto("/requester/jobs");
-    await expect(rowOf(hiddenTitle)).toHaveCount(1);
+    // 详情页：支付失败单的隐藏卡在——提示、按钮、发布链接。
+    await page.goto(`/requester/jobs/${hidden.id}`);
+    const hideButton = page.getByRole("button", { name: "Hide from my jobs" });
+    await expect(hideButton).toBeVisible();
+    await expect(
+      page.getByText(
+        "Payment failed. This job is read-only — publish a new job to continue.",
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Publish a new job" }),
+    ).toBeVisible();
 
-    await marketplace().hideJob("requester-1", hidden.id);
-    await page.goto("/requester/jobs");
+    // 点隐藏 → 回到列表页，单子不在列表里。
+    await hideButton.click();
+    await page.waitForURL("**/requester/jobs");
     // 先断言未隐藏的那行在（页面已渲染），再断言隐藏的不在。
     await expect(rowOf(visibleTitle)).toHaveCount(1);
     await expect(rowOf(visibleTitle).getByRole("cell").nth(1)).toContainText(
@@ -1965,8 +1978,19 @@ test.describe.serial("主链路", () => {
         .locator("li", { hasText: hiddenTitle }),
     ).toHaveCount(0);
 
+    // 再开详情页照常打开（只读不拦查看），按钮已不在。
     await page.goto(`/requester/jobs/${hidden.id}`);
     await expect(page.getByRole("heading", { name: hiddenTitle })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Hide from my jobs" }),
+    ).toHaveCount(0);
+
+    // 付款恢复成功（#1413 移交）：补写 Payment Intent 后确认成功，
+    // 单子转回 open、重新出现在列表里。
+    await repo.setJobPaymentIntent(hidden.id, "pi_e2e_1414");
+    await marketplace().confirmJobPayment(hidden.id, "pi_e2e_1414");
+    await page.goto("/requester/jobs");
+    await expect(rowOf(hiddenTitle)).toHaveCount(1);
   });
 
   // #695 决定 Q1=A（#1411）：详情页的价格卡对支付失败、待付款的单取付款
@@ -2706,6 +2730,41 @@ test.describe.serial("主链路", () => {
     // 一个字段，整个响应体里没有 clientSecret，所以整条比对。
     const payload: unknown = await startData.json();
     expect(payload).toEqual([{ _1: 2 }, "data", { _3: 4 }, "paymentsUnavailable", true]);
+
+    // #1923：confirm 被命令层拒绝不再抛给错误页，按返回体回 { bindFailed:
+    // true }、状态原样（形状不合法的 setupIntentId 在命令层是 403），页面
+    // 留在原地提示「绑定失败」。返回体只有这个标记，不带任何 id。
+    const confirmRejected = await requester.request.post(
+      `${origin}${path}.data`,
+      {
+        form: { intent: "confirm", setupIntentId: "not a setup intent" },
+        headers: { Origin: origin },
+        maxRedirects: 0,
+      },
+    );
+    expect(confirmRejected.status()).toBe(403);
+    expect(await confirmRejected.json()).toEqual([
+      { _1: 2 },
+      "data",
+      { _3: 4 },
+      "bindFailed",
+      true,
+    ]);
+
+    // 缺 setupIntentId 是请求体格式错误（#1923 决定 3），仍按 400 抛出，
+    // 不算「绑定失败」：单次抓取的返回体是错误响应，不是 bindFailed 数据。
+    const confirmMalformed = await requester.request.post(
+      `${origin}${path}.data`,
+      {
+        form: { intent: "confirm" },
+        headers: { Origin: origin },
+        maxRedirects: 0,
+      },
+    );
+    expect(confirmMalformed.status()).toBe(400);
+    const malformedText = await confirmMalformed.text();
+    expect(malformedText).toContain("ErrorResponse");
+    expect(malformedText).not.toContain("bindFailed");
   });
 
   // #829：worker-1 已登录时直接 POST 地址查询资源路由，requireRole 挡成 403。
@@ -9915,6 +9974,22 @@ test.describe.serial("主链路", () => {
     await expect(page.locator('input[name="categoryIds"]:checked')).toHaveCount(
       0,
     );
+    // #1908：种子 Worker 是 newcomer，启用开关禁用并显示原因；没启用过，
+    // 不出现「已暂停」区域。资格达标后的启用 / 停用与「已暂停」由
+    // app/routes/worker.me.auto-grab.test.ts 覆盖（#1113 最后一张子票走通）。
+    const enableToggle = page.getByRole("checkbox", {
+      name: "Enable Auto-Grab Rule",
+      exact: true,
+    });
+    await expect(enableToggle).toBeDisabled();
+    await expect(enableToggle).not.toBeChecked();
+    await expect(
+      page.getByText(
+        "Newcomers cannot enable Auto-Grab yet: complete Jobs to reach a higher tier first.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(page.getByTestId("auto-grab-paused")).toHaveCount(0);
 
     // 2. 勾一个 Category、最低价格 50 保存：跳回本页出现成功提示并回显。
     const save = page.getByRole("button", { name: "Save", exact: true });

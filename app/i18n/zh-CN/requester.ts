@@ -257,6 +257,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.republish.hint":
     "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
+  // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
+  // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
+  "requester.jobDetail.paymentFailed.hint":
+    "支付失败，这张单只读；要继续请重新发布一张新单。",
+  "requester.jobDetail.paymentFailed.hide": "从我的单里隐藏",
+  "requester.jobDetail.paymentFailed.newJob": "发布新单",
+  "requester.jobDetail.paymentFailed.hideConflict":
+    "这张单现在不能隐藏，请刷新页面。",
   "requester.jobDetail.payNow": "去付款",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
