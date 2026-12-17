@@ -260,8 +260,9 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
    - 预期：进入 "Review your job" 预览页，可以选 **Post at this price**［仍按此价发布］或 **Change price**。
 10. 点 **Post at this price**。
     - 预期：发布后单子停在 **Awaiting payment**［等待付款］，整页跳到收款页 `/requester/jobs/:id/pay`，三行金额 Job price **NZ$200.00**、Service Fee **NZ$10.30**、**Total due**［合计］ **NZ$210.30**（第 4 节的 `stripe listen` 要开着）。
-    - 在卡元素里填测试卡 **`4242 4242 4242 4242`**（有效期填一个将来的日期如 `12 / 34`，CVC 三位、姓名邮编随意；测试卡不会真扣款），点 **Pay now**。
-    - 预期：付款通过后 Stripe 整页跳回 Job 详情页；`stripe listen` 把回调转进来、webhook 确认后，刷新详情，状态变为 **Waiting for a worker**［等待接单］，金额 200.00 / 10.30 / 210.30，页面有 "Change price or cancel" 区。Stripe Dashboard 的 Test mode 里能看到这笔 succeeded 的 PaymentIntent。
+    - 在卡元素里只填测试卡 **`4242 4242 4242 4242`**、有效期（填一个将来的日期如 `12 / 34`）和 CVC 三位，Country 保持默认 New Zealand（Payment Element 里没有姓名和邮编；测试卡不会真扣款），点 **Pay now**。
+    - **不要填**卡元素下方的 Stripe Link 区（Email、Mobile number、Full name）：填了会在 Stripe 那边建 Link 账号，还会给填的号码发短信。
+    - 预期：付款通过后 Stripe 整页跳回 Job 详情页。回跳那一刻详情页可能还是 **Awaiting payment**［等待付款］、**Total due (awaiting payment)** 和 **Pay now** 按钮——这时**不要再点 Pay now**，等几秒刷新，就会变成 **Waiting for a worker**［等待接单］（状态靠 `stripe listen` 转进来的 webhook 推进，可能比回跳晚到）。刷新出 **Waiting for a worker** 后再核对金额 200.00 / 10.30 / 210.30，页面有 "Change price or cancel" 区；Stripe Dashboard 的 Test mode 里能看到这笔 succeeded 的 PaymentIntent。
     - 不登录 Dashboard 也能在 Stripe 侧核对这笔 PaymentIntent：用测试 key 调 `GET /v1/payment_intents?limit=3`：
       ```bash
       curl "https://api.stripe.com/v1/payment_intents?limit=3" -u sk_test_...:
