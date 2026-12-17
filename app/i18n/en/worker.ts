@@ -110,6 +110,15 @@ export default {
   "worker.assignment.location.hint":
     "We'll try to capture your location when you submit. If it's unavailable, the submission still goes through.",
   "worker.assignment.location.locating": "Getting location…",
+  // 提交前的 Location Mismatch 确认（#1903，ADR 0017 只提示不拦截）：
+  // 距离超过 500 米才弹，确认后照常提交。{m} 是取整后的米数，代码
+  // split/join 填；对比点可能是取货或送达地址，正文不写死「Job 地址」
+  // 之外的地点。标记按译名表译「Location Mismatch」（terms.ts）。
+  "worker.assignment.location.mismatch.title": "Location Mismatch",
+  "worker.assignment.location.mismatch.body":
+    "Your location is about {m} m from the Job address. Are you on site?",
+  "worker.assignment.location.mismatch.confirm": "Yes, I'm on site",
+  "worker.assignment.location.mismatch.cancel": "Cancel",
   // 字段错误与 409：文案不带任何提交值（定位是隐私数据）
   "worker.assignment.error.location.invalid":
     "We couldn't read the location. Please submit again.",
