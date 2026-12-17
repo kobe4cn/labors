@@ -231,6 +231,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "工人已签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
+  // 退款已提交、网关还没退（或差额没退出去）的区（#1875）。
+  "requester.jobDetail.refundProcessing.title": "退款处理中",
+  "requester.jobDetail.refundProcessing.note":
+    "退款已提交，通常几分钟到几个工作日到账。",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；分行展示，不加合计
   // （ADR 0004 第 4 条）。

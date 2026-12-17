@@ -104,6 +104,7 @@ import {
 } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { parseRejectForm } from "../requester/reject-form";
+import { refundLineDisplay } from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
 import {
@@ -398,17 +399,35 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 也算）显示同一张退款卡；Grab 后取消（ADR 0004：Service Fee 不退）
   // 与开工后放弃而过期的单不下发——改由下面的 postGrabCancel 按账本
   // 显示，或只给重新发布的退款提示。金额与分录 id 都由 refundCardAmounts
-  // 算（与 My jobs 列表两格同一口径，#1852 部分 4 要用的 id 也在里面）；
-  // 本页下发的形状保持两个字段不变（渲染测试与 e2e/refund-flow.spec.ts
-  // 按 toEqual 精确断言）。
+  // 算（与 My jobs 列表两格同一口径）；每行再按网关结果拆成 Refunded /
+  // Refund processing 两格（#1875，#1852 拆 4/6）：账本记了退款分录、
+  // 网关还没退时显示处理中。只查一次、只在退款卡非 null 时查，不随全表
+  // 增长；只下发两格金额，不下发网关原始记录（shortfall、
+  // paymentIntentId 等内部字样不进 Requester 页面）。
   const refundCard = refundCardAmounts(job, assignments, ledger);
-  const refund =
-    refundCard === null
-      ? null
-      : {
-          jobPriceCents: refundCard.jobPrice.cents,
-          serviceFeeCents: refundCard.serviceFee.cents,
-        };
+  const refund = await (async () => {
+    if (refundCard === null) return null;
+    const outcomes = await repo.listGatewayRefundOutcomes([job.id]);
+    const line = (cardLine: typeof refundCard.jobPrice) => {
+      // 分录 id 未知（没有退款分录，如 0 元 Service Fee）时不去配对，
+      // 按无网关记录处理。
+      const match = <T extends { ledgerEntryId: string }>(
+        records: readonly T[],
+      ): T | undefined =>
+        cardLine.ledgerEntryId === undefined
+          ? undefined
+          : records.find((r) => r.ledgerEntryId === cardLine.ledgerEntryId);
+      return refundLineDisplay(
+        cardLine.cents,
+        match(outcomes.refunds),
+        match(outcomes.shortfalls),
+      );
+    };
+    return {
+      jobPrice: line(refundCard.jobPrice),
+      serviceFee: line(refundCard.serviceFee),
+    };
+  })();
   // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
   //（#963 起免责退出的单 Job 同样是 cancelled，自动进来；Abandonment
   // 回 open 的不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
@@ -1577,6 +1596,28 @@ export default function RequesterJobDetailPage() {
     serviceFee: t(lang, "common.term.serviceFee"),
     total: totalLabel,
   };
+  // 退款区两区（#1875，#1852 拆 4/6）：已退的行显示 Refunded，网关
+  // 还在处理的行显示 Refund processing；同一行部分退款时两区各出一行，
+  // 金额各取一格，分开展示、不加合计行（ADR 0004）。没有已退行时
+  // Refunded 区整区不渲染（退款还没派发时不许显示「Refunded」）；
+  // 两格都是 0 的行（如没有退款分录的 0 元 Service Fee）跟着 Refunded
+  // 区按现状显示，不显示成「处理中 NZ$0」。
+  const refundCardLines =
+    refund === null
+      ? []
+      : [
+          { label: priceLabels.jobPrice, ...refund.jobPrice },
+          { label: priceLabels.serviceFee, ...refund.serviceFee },
+        ];
+  const refundedRefundLines = refundCardLines.filter(
+    (line) => line.refundedCents > 0 || line.processingCents === 0,
+  );
+  const showRefundedCard = refundCardLines.some(
+    (line) => line.refundedCents > 0,
+  );
+  const processingRefundLines = refundCardLines.filter(
+    (line) => line.processingCents > 0,
+  );
 
   // 评分表单（#591）的字段错误：分数只有 invalid 一个错误码。fieldErrors
   // 是改价 / 评分两套的联合（键不重叠），按 score 键收窄（运行时语义同
@@ -2082,26 +2123,45 @@ export default function RequesterJobDetailPage() {
       )}
       {/* Grab 前取消成功（302 回本页、loader 重读）后，以及没人抢、到点
           过期的单（#1574）显示退款金额：Job 价格与 Service Fee 分两行
-          （ADR 0004），净额来自账本。 */}
-      {refund !== null && (
+          （ADR 0004），净额来自账本；按网关结果拆成 Refunded 与
+          Refund processing 两区（#1875）。 */}
+      {showRefundedCard && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.refund.title")}
           </h2>
           <div className="mt-2 text-sm">
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <span className="text-muted-foreground">
-                {priceLabels.jobPrice}
-              </span>
-              <Money cents={refund.jobPriceCents} lang={lang} />
-            </div>
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <span className="text-muted-foreground">
-                {priceLabels.serviceFee}
-              </span>
-              <Money cents={refund.serviceFeeCents} lang={lang} />
-            </div>
+            {refundedRefundLines.map((line) => (
+              <div
+                key={line.label}
+                className="flex items-baseline justify-between gap-4 py-1.5"
+              >
+                <span className="text-muted-foreground">{line.label}</span>
+                <Money cents={line.refundedCents} lang={lang} />
+              </div>
+            ))}
           </div>
+        </Card>
+      )}
+      {processingRefundLines.length > 0 && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.refundProcessing.title")}
+          </h2>
+          <div className="mt-2 text-sm">
+            {processingRefundLines.map((line) => (
+              <div
+                key={line.label}
+                className="flex items-baseline justify-between gap-4 py-1.5"
+              >
+                <span className="text-muted-foreground">{line.label}</span>
+                <Money cents={line.processingCents} lang={lang} />
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "requester.jobDetail.refundProcessing.note")}
+          </p>
         </Card>
       )}
       {/* Grab 后取消的金额卡（#893）：退回的 Job 价格、Check-in 后付给
