@@ -77,8 +77,15 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "assignmentAbandoned":
     case "assignmentAbandonedExpired":
       return event.jobId;
+    case "autoGrabbed":
+      // 自动抢到（#1951）的文案插 Job 标题（loadNotificationsPage 已把
+      // 整页的 jobId 合并后只查一次 getJobTitles，这里返回 jobId 即有标题）。
+      return event.jobId;
     case "chatMessage":
       return event.jobId;
+    // autoGrabPaused（#1951）不带业务数据，文案没有占位符；
+    // credentialReviewed 只带 credentialId（资质页自己展示状态），同样不插。
+    case "autoGrabPaused":
     case "credentialReviewed":
       return undefined;
   }
@@ -114,6 +121,7 @@ function textFor(
     case "disputeResolved":
     case "assignmentAbandoned":
     case "assignmentAbandonedExpired":
+    case "autoGrabbed":
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);
@@ -131,7 +139,9 @@ function textFor(
       return template.split("{id}").join(event.assignmentId);
     }
     // credentialReviewed 没有占位符（不带类型名、执照号和照片，
-    // #1778）：直接出文案。
+    // #1778）：直接出文案。autoGrabPaused 同样没有占位符（不带
+    // Reliability 分数等业务数据，#1951）。
+    case "autoGrabPaused":
     case "credentialReviewed":
       return template;
   }

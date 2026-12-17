@@ -73,6 +73,9 @@ export default {
     "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
   "worker.jobDetail.grabRejected.reliabilityLow":
     "Your Reliability score is too low to grab jobs right now.",
+  // 被 Ban（#1960）：通用说明，不带理由与到期日（t 不支持插值）。
+  "worker.jobDetail.grabRejected.banned":
+    "Your account has been banned from grabbing new jobs.",
   // Grab 时 Job 价格已变（#853）：不带具体价格（t 不支持插值），
   // 引导 Worker 看清新价格再抢。
   "worker.jobDetail.grabRejected.priceChanged":

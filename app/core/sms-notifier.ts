@@ -1,9 +1,9 @@
-// 短信渠道的组合 Notifier（#647、#1178）：包住任意 Notifier 实现，站内通知
-// 照常写入；遇到需要短信的事件（newJobAvailable 与 evidenceRejected）时
-// 再按收件人语言发一条固定文案的短信。挑选哪些 Worker 收新 Job 短信不在
-// 本模块（pushNewJob 已按免打扰与每日上限筛过）；打回短信在这层按收件人
-// 的偏好筛选（#1178 方案 C）。无进程内状态：免打扰时段内直接丢弃，不排队、
-// 不起定时器补发（多实例部署，安全与部署约定）。
+// 短信渠道的组合 Notifier（#647、#1178、#1952）：包住任意 Notifier 实现，站内通知
+// 照常写入；遇到需要短信的事件（newJobAvailable、evidenceRejected 与
+// autoGrabbed）时再按收件人语言发一条固定文案的短信。挑选哪些 Worker 收
+// 新 Job 短信不在本模块（pushNewJob 已按免打扰与每日上限筛过）；打回与
+// 自动抢单短信在这层按收件人的偏好筛选（#1178 方案 C）。无进程内状态：
+// 免打扰时段内直接丢弃，不排队、不起定时器补发（多实例部署，安全与部署约定）。
 import type { Lang } from "../i18n";
 import { isInQuietHours } from "./quiet-hours";
 import type {
@@ -36,13 +36,23 @@ const EVIDENCE_REJECTED_SMS: Record<Lang, string> = {
   "zh-CN": "你提交的完工凭证已被打回，打开 Labors 查看详情。",
 };
 
+/**
+ * 自动抢单短信（#1952）：系统替 Worker 抢到 Job 时只说这一件事，价格、
+ * 地址、Job 标题一概不带（同上：短信文本会离开平台）；autoGrabPaused
+ * 只发站内通知（#1114 的 decided 评论），没有对应短信文案。
+ */
+const AUTO_GRABBED_SMS: Record<Lang, string> = {
+  en: "Your Auto-Grab Rule grabbed a job for you. Open Labors to check details.",
+  "zh-CN": "你的 Auto-Grab Rule 已为你抢到工单，打开 Labors 查看详情。",
+};
+
 export interface SmsNotifierDeps {
   /** 站内通知渠道（生产是 PostgresNotifier，#538）。 */
   inner: Notifier;
   sms: SmsSender;
   /** 只用到 getUser 与 getWorkerProfile：收件人手机号、界面语言与短信偏好从这里查。 */
   users: Pick<Repository, "getUser" | "getWorkerProfile">;
-  /** 判定免打扰时段用的当前时刻（打回短信）。 */
+  /** 判定免打扰时段用的当前时刻（打回与自动抢单短信）。 */
   clock: Clock;
 }
 
@@ -57,7 +67,11 @@ export class SmsNotifier implements Notifier {
     // 站内通知是主路径，先写；短信只是叠加渠道，任何一步失败都不能
     // 让 publish 抛错、拖垮调用方（发通知的命令本身已经成功）。
     await this.deps.inner.publish(userId, event);
-    if (event.kind !== "newJobAvailable" && event.kind !== "evidenceRejected") {
+    if (
+      event.kind !== "newJobAvailable" &&
+      event.kind !== "evidenceRejected" &&
+      event.kind !== "autoGrabbed"
+    ) {
       return;
     }
     try {
@@ -66,7 +80,7 @@ export class SmsNotifier implements Notifier {
         return;
       }
       let message = NEW_JOB_SMS[user.lang ?? "en"];
-      if (event.kind === "evidenceRejected") {
+      if (event.kind !== "newJobAvailable") {
         const profile = await this.deps.users.getWorkerProfile(userId);
         // 方案 C（#1178 人的决定）：免打扰时段内直接丢弃、不补发；每日上限
         // 为 0 时不发。缺键表示不限，所以必须比 === 0；没有 profile 时照发。
@@ -83,7 +97,11 @@ export class SmsNotifier implements Notifier {
         ) {
           return;
         }
-        message = EVIDENCE_REJECTED_SMS[user.lang ?? "en"];
+        if (event.kind === "autoGrabbed") {
+          message = AUTO_GRABBED_SMS[user.lang ?? "en"];
+        } else {
+          message = EVIDENCE_REJECTED_SMS[user.lang ?? "en"];
+        }
       }
       await this.deps.sms.sendSms(user.phone, message);
     } catch (error) {
@@ -91,9 +109,9 @@ export class SmsNotifier implements Notifier {
       // 错误文本常带收件号码（写法对齐 marketplace/shared.ts 的口径）。
       const errorName = error instanceof Error ? error.name : typeof error;
       const target =
-        event.kind === "evidenceRejected"
-          ? `assignment ${event.assignmentId}`
-          : `job ${event.jobId}`;
+        event.kind === "newJobAvailable"
+          ? `job ${event.jobId}`
+          : `assignment ${event.assignmentId}`;
       console.error(`${event.kind} sms failed for ${target}: ${errorName}`);
     }
   }

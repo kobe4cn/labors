@@ -1,6 +1,7 @@
-// 短信渠道的组合 Notifier（#647、#1178）：newJobAvailable 与 evidenceRejected
-// 事件站内照常写入、再按收件人语言发固定文案的短信（evidenceRejected 遵守
-// 免打扰时段与 dailySmsLimit === 0，不计入每日次数）；其他事件只走站内；
+// 短信渠道的组合 Notifier（#647、#1178、#1952）：newJobAvailable、
+// evidenceRejected 与 autoGrabbed 事件站内照常写入、再按收件人语言发固定
+// 文案的短信（evidenceRejected 与 autoGrabbed 遵守免打扰时段与
+// dailySmsLimit === 0，不计入每日次数）；其他事件只走站内；
 // 短信侧任何失败（用户不存在、手机号为空、读偏好/时钟/渠道抛错）不拖垮站内通知。
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -21,6 +22,10 @@ const ZH_CN = "有新的工单可以抢啦，打开 Labors 查看详情。";
 const EVIDENCE_REJECTED_EN =
   "Your completion evidence was rejected. Open Labors to check details.";
 const EVIDENCE_REJECTED_ZH_CN = "你提交的完工凭证已被打回，打开 Labors 查看详情。";
+const AUTO_GRABBED_EN =
+  "Your Auto-Grab Rule grabbed a job for you. Open Labors to check details.";
+const AUTO_GRABBED_ZH_CN =
+  "你的 Auto-Grab Rule 已为你抢到工单，打开 Labors 查看详情。";
 
 // 2026-12-08T08:00:00Z = Pacific/Auckland 21:00（夏令时 UTC+13，照 new-job-push.test.ts）。
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -466,6 +471,226 @@ describe("SmsNotifier（#647）", () => {
     });
   });
 
+  describe("autoGrabbed：站内 + 按偏好发短信（#1952）", () => {
+    it.each([
+      ["en", AUTO_GRABBED_EN],
+      ["zh-CN", AUTO_GRABBED_ZH_CN],
+    ] as const)("用户语言 %s：短信发对应文案，内层收到同一事件", async (lang, message) => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang,
+      });
+
+      await h.notifier.publish("worker-1", {
+        kind: "autoGrabbed",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      });
+
+      expect(h.sms.sent).toEqual([{ phone: PHONE, message }]);
+      expect(
+        h.inner.items.map((n) => ({ userId: n.userId, event: n.event })),
+      ).toEqual([
+        {
+          userId: "worker-1",
+          event: { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
+        },
+      ]);
+    });
+
+    it("lang 未设置：缺省英文文案", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+      });
+
+      await h.notifier.publish("worker-1", {
+        kind: "autoGrabbed",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      });
+
+      expect(h.sms.sent).toEqual([
+        { phone: PHONE, message: AUTO_GRABBED_EN },
+      ]);
+    });
+
+    it("正文是固定文案：不含 jobId / assignmentId / 价格 / 地址 / 电话 / 链接，zh-CN 遵守 #1115 译名表", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-en",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h.repo.createUser({
+        id: "worker-zh",
+        phone: "+64210000003",
+        role: "worker",
+        lang: "zh-CN",
+      });
+
+      await h.notifier.publish("worker-en", {
+        kind: "autoGrabbed",
+        jobId: "job-secret-address-price-199",
+        assignmentId: "asg-secret",
+      });
+      await h.notifier.publish("worker-zh", {
+        kind: "autoGrabbed",
+        jobId: "job-secret-address-price-199",
+        assignmentId: "asg-secret",
+      });
+
+      expect(h.sms.sent.map((sent) => sent.message)).toEqual([
+        AUTO_GRABBED_EN,
+        AUTO_GRABBED_ZH_CN,
+      ]);
+      for (const msg of h.sms.sent.map((sent) => sent.message)) {
+        expect(msg).not.toContain("job-secret-address-price-199");
+        expect(msg).not.toContain("asg-secret");
+        expect(msg).not.toContain("199");
+        expect(msg).not.toContain(PHONE);
+        expect(msg).not.toContain("+64210000003");
+        expect(msg).not.toMatch(/https?:\/\//i);
+      }
+      // terms.test.ts 只扫 i18n 字典，扫不到这里的常量：补扫 zh-CN 短信
+      expect(findTermHits({ sms: AUTO_GRABBED_ZH_CN })).toEqual([]);
+    });
+
+    it("免打扰时段内不发短信且出时段后不补发，站内通知照发；时段外照发", async () => {
+      // 同日免打扰：NOW 是 Auckland 21:00，命中 21:00–23:00 开始边界
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h.repo.saveWorkerProfile(
+        baseProfile({
+          userId: "worker-1",
+          quietStart: "21:00",
+          quietEnd: "23:00",
+        }),
+      );
+
+      await h.notifier.publish("worker-1", {
+        kind: "autoGrabbed",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      });
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items).toHaveLength(1);
+      // 推进时钟离开免打扰时段，不会自动补发
+      h.clock.advance(3 * 3_600_000);
+      expect(h.sms.sent).toEqual([]);
+
+      // 时段外（Auckland 20:00）照发
+      const h2 = make(new Date("2026-12-08T07:00:00.000Z"));
+      await h2.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h2.repo.saveWorkerProfile(
+        baseProfile({
+          userId: "worker-1",
+          quietStart: "21:00",
+          quietEnd: "23:00",
+        }),
+      );
+
+      await h2.notifier.publish("worker-1", {
+        kind: "autoGrabbed",
+        jobId: "job-2",
+        assignmentId: "a-2",
+      });
+
+      expect(h2.sms.sent).toEqual([
+        { phone: PHONE, message: AUTO_GRABBED_EN },
+      ]);
+      expect(h2.inner.items).toHaveLength(1);
+    });
+
+    it("dailySmsLimit 为 0 时不发短信，站内通知照发，且不调用 claimJobPush", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h.repo.saveWorkerProfile(
+        baseProfile({ userId: "worker-1", dailySmsLimit: 0 }),
+      );
+      const originalClaim = h.repo.claimJobPush.bind(h.repo);
+      let claimCalls = 0;
+      h.repo.claimJobPush = async (input) => {
+        claimCalls += 1;
+        return originalClaim(input);
+      };
+
+      await h.notifier.publish("worker-1", {
+        kind: "autoGrabbed",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      });
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items.map((n) => n.event)).toEqual([
+        { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
+      ]);
+      expect(claimCalls).toBe(0);
+    });
+
+    it("没有手机号：不发短信，站内通知照写", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: "",
+        role: "worker",
+        lang: "en",
+      });
+
+      await expect(
+        h.notifier.publish("worker-1", {
+          kind: "autoGrabbed",
+          jobId: "job-1",
+          assignmentId: "a-1",
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items.map((n) => n.event)).toEqual([
+        { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
+      ]);
+    });
+
+    it("autoGrabPaused 只写站内通知，sendSms 调用 0 次", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+
+      await h.notifier.publish("worker-1", { kind: "autoGrabPaused" });
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items.map((n) => ({ userId: n.userId, event: n.event }))).toEqual([
+        { userId: "worker-1", event: { kind: "autoGrabPaused" } },
+      ]);
+    });
+  });
+
   it("其他事件只写站内通知，不发短信", async () => {
     const h = make();
     await h.notifier.publish("requester-1", { kind: "jobGrabbed", jobId: "job-1" });
@@ -487,7 +712,8 @@ describe("SmsNotifier（#647）", () => {
       jobId: "job-1",
     });
     // #1778 的六个新 kind：只写站内通知，不发短信（触发点由后续子票接，
-    // 短信白名单仍只有 newJobAvailable 与 evidenceRejected）。
+    // 短信白名单只有 newJobAvailable、evidenceRejected 与 #1952 的
+    // autoGrabbed；autoGrabPaused 在上面 autoGrabbed 的 describe 里）。
     await h.notifier.publish("requester-1", {
       kind: "variationProposed",
       jobId: "job-1",
@@ -683,6 +909,45 @@ describe("SmsNotifier（#647）", () => {
       expect(error).toHaveBeenCalledTimes(1);
       expect(error.mock.calls[0]).toEqual([
         "evidenceRejected sms failed for assignment a-1: Error",
+      ]);
+      expect(JSON.stringify(error.mock.calls)).not.toContain(PHONE);
+    });
+
+    it("autoGrabbed sendSms 抛错：publish 不抛错，站内照常写入，日志写 kind、assignmentId 与错误名", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const sms: SmsSender = {
+        sendSms: async () => {
+          throw new Error(`gateway rejected ${PHONE}`);
+        },
+      };
+      const notifier = new SmsNotifier({
+        inner: h.inner,
+        sms,
+        users: h.repo,
+        clock: h.clock,
+      });
+
+      await expect(
+        notifier.publish("worker-1", {
+          kind: "autoGrabbed",
+          jobId: "job-1",
+          assignmentId: "a-1",
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(h.inner.items.map((n) => n.event)).toEqual([
+        { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
+      ]);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0]).toEqual([
+        "autoGrabbed sms failed for assignment a-1: Error",
       ]);
       expect(JSON.stringify(error.mock.calls)).not.toContain(PHONE);
     });

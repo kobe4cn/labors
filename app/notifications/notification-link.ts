@@ -65,6 +65,17 @@ export function notificationHref(
       // 开始后放弃（#1825）只发给 Requester：Job 已过期、不会重新开放，
       // 回 Job 详情看状态；Worker 一侧收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "autoGrabbed":
+      // 自动抢到（#1951）只发给本单 Worker：直达 Assignment 详情。
+      // Requester 一侧收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
+    case "autoGrabPaused":
+      // 规则被自动暂停（#1951）只发给该 Worker：回 Auto-Grab Rule 设置页
+      // （页面自己显示「已暂停」的原因，事件不带业务数据，没有更多详情）。
+      // Requester 一侧收不到，保底回本页。
+      return role === "worker" ? "/worker/me/auto-grab" : null;
     case "evidenceRejected":
       // 打回（#1117）只发给本单 Worker：直达 Assignment 详情看打回
       // 理由与照片；Requester 一侧收不到，保底回本页。
@@ -137,6 +148,10 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.assignmentAbandoned";
     case "assignmentAbandonedExpired":
       return "notifications.event.assignmentAbandonedExpired";
+    case "autoGrabbed":
+      return "notifications.event.autoGrabbed";
+    case "autoGrabPaused":
+      return "notifications.event.autoGrabPaused";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;

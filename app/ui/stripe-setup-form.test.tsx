@@ -41,7 +41,9 @@ import {
   StripeSetupForm,
   confirmStripeSetup,
   setupErrorText,
+  submitDecision,
 } from "./stripe-setup-form";
+import { t } from "../i18n";
 
 const mockLoadStripe = vi.mocked(loadStripe);
 
@@ -133,6 +135,19 @@ describe("StripeSetupForm", () => {
       );
     },
   );
+
+  it("Stripe.js 未加载（SSR / 加载中）渲染不显示不可用提示：只在提交时提示（#1924）", () => {
+    // errorMessage 初始 undefined：渲染输出既没有 role="alert"，也没有
+    // 「付款服务暂时不可用」文案（SSR 时 stripe 本来就是 null，不能渲染即报警）。
+    const enHtml = renderSetupForm({ lang: "en" });
+    // 否定断言前先立住正目标：渲染本身有内容，not.toContain 不是空过。
+    expect(enHtml).toContain("Save payment method");
+    expect(enHtml).not.toContain('role="alert"');
+    expect(enHtml).not.toContain("Payment service is temporarily unavailable");
+    const zhHtml = renderSetupForm({ lang: "zh-CN" });
+    expect(zhHtml).toContain("确认绑定");
+    expect(zhHtml).not.toContain("付款服务暂时不可用");
+  });
 });
 
 describe("confirmStripeSetup", () => {
@@ -209,6 +224,86 @@ describe("setupErrorText", () => {
     expect(setupErrorText("en", undefined)).toMatch(/\S/);
     expect(setupErrorText("en", undefined)).not.toBe(
       setupErrorText("zh-CN", undefined),
+    );
+  });
+});
+
+describe("submitDecision", () => {
+  const stripe = { _fakeStripe: true } as never;
+  const elements = { _fakeElements: true } as never;
+
+  it("authorizing 在途返回 skip：不调 confirmSetup（去掉判断此用例变红）", () => {
+    expect(
+      submitDecision({
+        stripe,
+        elements,
+        authorizing: true,
+        confirming: false,
+      }),
+    ).toBe("skip");
+  });
+
+  it("confirming 在途返回 skip：不调 confirmSetup（去掉判断此用例变红）", () => {
+    expect(
+      submitDecision({
+        stripe,
+        elements,
+        authorizing: false,
+        confirming: true,
+      }),
+    ).toBe("skip");
+  });
+
+  it("在途优先于不可用：authorizing 且 stripe 为 null 仍返回 skip", () => {
+    expect(
+      submitDecision({
+        stripe: null,
+        elements,
+        authorizing: true,
+        confirming: false,
+      }),
+    ).toBe("skip");
+  });
+
+  it("stripe 为 null（Stripe.js 加载失败）返回 unavailable", () => {
+    expect(
+      submitDecision({
+        stripe: null,
+        elements,
+        authorizing: false,
+        confirming: false,
+      }),
+    ).toBe("unavailable");
+  });
+
+  it("elements 为 null（Stripe.js 加载失败）返回 unavailable", () => {
+    expect(
+      submitDecision({
+        stripe,
+        elements: null,
+        authorizing: false,
+        confirming: false,
+      }),
+    ).toBe("unavailable");
+  });
+
+  it("stripe、elements 都非 null 且不在途返回 go", () => {
+    expect(
+      submitDecision({
+        stripe,
+        elements,
+        authorizing: false,
+        confirming: false,
+      }),
+    ).toBe("go");
+  });
+
+  it("unavailable 提示文案 en / zh-CN 都有，比对完整文案", () => {
+    expect(t("en", "organizationPaymentMethod.stripeUnavailable")).toBe(
+      "Payment service is temporarily unavailable. Please try again later.",
+    );
+    expect(t("zh-CN", "organizationPaymentMethod.stripeUnavailable")).toBe(
+      "付款服务暂时不可用，请稍后再试。",
     );
   });
 });
