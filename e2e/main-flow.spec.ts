@@ -297,13 +297,14 @@ async function expectThumbnailGrid(page: Page, alt: string) {
 }
 
 /**
- * 付款方式页绑定流程 action（#1319）的两个表单：发起绑定（intent=start）和
- * 完成绑定（intent=confirm）。门禁在读表单之前，所以 confirm 带的
- * setupIntentId 用不到，随便给一个形状合法的值。
+ * 付款方式页 action（#1319、#1390）的三个表单：发起绑定（intent=start）、
+ * 完成绑定（intent=confirm）、解绑（intent=remove）。门禁在读表单之前，
+ * 所以 confirm 带的 setupIntentId 用不到，随便给一个形状合法的值。
  */
 const PAYMENT_METHOD_ACTION_FORMS = [
   { intent: "start" },
   { intent: "confirm", setupIntentId: "seti_e2e_never_reaches_gateway" },
+  { intent: "remove" },
 ] as const;
 
 /**
@@ -2611,18 +2612,19 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  // #1319：绑定流程 action（intent=start / confirm）的门禁，文档 POST 与页面
-  // 实际发的 .data POST 都测。
+  // #1319 / #1390：付款方式 action（intent=start / confirm / remove）的门禁，
+  // 文档 POST 与页面实际发的 .data POST 都测。
   // - Worker：角色门禁在前，403。
   // - 跨站 POST（管理员会话）：带外站 Origin / Origin: null 的请求先被框架的
   //   CSRF 检查挡下（400），只断言 4xx（见 expectActionRejected）；框架放行、
   //   只能靠路由自己的同源校验（rejectCrossSitePost）挡的是「只带外站
   //   Referer」和「不带任何来源头」两种，必须是 403。这几种都用管理员发：
-  //   去掉同源校验，请求会进到 action（start 得 503、confirm 得 400），403
-  //   只能来自它。被拒的响应都不带 Set-Cookie。
+  //   去掉同源校验，请求会进到 action（start 得 503、confirm 得 400、remove
+  //   在生产 e2e 的未绑定状态下直接成功），403 只能来自它。被拒的响应都
+  //   不带 Set-Cookie。
   // - 管理员同源发 intent=start：生产构建没配 Stripe 密钥，收款开关关闭，
   //   action 返回 503（不建 Customer / SetupIntent 由路由测试锁住）。
-  test("付款方式页：绑定流程 action 的门禁——Worker 403、跨站 POST 被拒、开关关闭时 start 得 503（#1319）", async () => {
+  test("付款方式页：action（start / confirm / remove）的门禁——Worker 403、跨站 POST 被拒、开关关闭时 start 得 503（#1319、#1390）", async () => {
     const path = await demoOrganizationPaymentMethodPath();
     const origin = new URL(process.env.E2E_BASE_URL!).origin;
     const requester = requesterPage!;
