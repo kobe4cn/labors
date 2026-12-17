@@ -3,7 +3,8 @@
 // Dispute 结案后满一定期限就清空，照片和水印不动。本模块判断两条
 // 分支（#462 Acceptance、#463 Dispute 结案），把到期 Assignment 的
 // 两组定位（Check-in 的 checkInLocation 与 Completion Evidence 的
-// evidence.location，存储里共 8 列）清掉。脚本入口与日志在 #464。
+// evidence.location，存储里共 8 列）连同对应 Job 的取货/送达坐标
+// （#1831，ADR 0017）清掉。脚本入口与日志在 #464。
 
 import type { DisputeStore } from "./dispute";
 import type { Repository } from "./ports";
@@ -22,10 +23,12 @@ export function isLocationExpired(since: Date, now: Date): boolean {
 
 /**
  * 清掉保存期限已到的定位：Acceptance（acceptedAt）已到期、或 Dispute
- * 已结案（resolvedAt）满 90 天，且至少有一组定位的 Assignment，把它们的
- * 两组定位交给仓库清空，返回清掉的条数（原来没有定位的不算，所以重复
- * 执行返回 0）。两条分支命中同一个 Assignment 时也只算一条；只动定位，
- * 照片、状态、金额、acceptedAt 等一概不动。
+ * 已结案（resolvedAt）满 90 天的 Assignment，把它们的两组定位交给仓库
+ * 清空；对应 Job 的取货/送达坐标（#1831，发布时写入一次）一并清空。
+ * 返回清掉的条数——Assignment 条数与 Job 条数之和，原来没有定位 / 坐标
+ * 的不算，所以重复执行返回 0。两条分支命中同一个 Assignment 时也只算
+ * 一条；同一张 Job 的多条到期 Assignment 去重后只清一次。只动定位与
+ * 坐标，照片、状态、金额、acceptedAt 等一概不动。
  */
 export async function purgeExpiredLocations(
   deps: { repo: Repository; disputes: DisputeStore },
@@ -41,20 +44,31 @@ export async function purgeExpiredLocations(
       .map((dispute) => dispute.assignmentId),
   );
   const assignments = await deps.repo.listAssignments();
-  const expiredIds = assignments
-    .filter((assignment) => {
-      const acceptanceExpired =
-        assignment.acceptedAt !== undefined &&
-        isLocationExpired(assignment.acceptedAt, now);
-      return (
-        (acceptanceExpired ||
-          disputeResolvedExpiredIds.has(assignment.id)) &&
-        (assignment.checkInLocation !== undefined ||
-          assignment.evidence?.location !== undefined)
-      );
-    })
-    .map((assignment) => assignment.id);
-  return deps.repo.clearAssignmentLocations(expiredIds);
+  // 「到期」集合不带「有定位」条件：Job 坐标跟着 jobId 清（#1831），
+  // Assignment 自己两组定位都没有时，Job 的坐标仍可能要清。
+  const expired = assignments.filter((assignment) => {
+    const acceptanceExpired =
+      assignment.acceptedAt !== undefined &&
+      isLocationExpired(assignment.acceptedAt, now);
+    return (
+      acceptanceExpired || disputeResolvedExpiredIds.has(assignment.id)
+    );
+  });
+  // Job 坐标按 jobId 一次清完（不随全表 Job 数量增长）；同一张 Job 的
+  // 多条到期 Assignment 只清一次。
+  const jobIds = [...new Set(expired.map((assignment) => assignment.jobId))];
+  const clearedJobs = await deps.repo.clearJobCoordinates(jobIds);
+  // Assignment 的两组定位仍只清「到期且有定位」的。
+  const clearedAssignments = await deps.repo.clearAssignmentLocations(
+    expired
+      .filter(
+        (assignment) =>
+          assignment.checkInLocation !== undefined ||
+          assignment.evidence?.location !== undefined,
+      )
+      .map((assignment) => assignment.id),
+  );
+  return clearedAssignments + clearedJobs;
 }
 
 /**
@@ -69,6 +83,7 @@ export async function runLocationPurge(
   log: (line: string) => void,
 ): Promise<number> {
   const count = await purgeExpiredLocations(deps, now);
-  log(`已清空 ${count} 条 Assignment 的定位`);
+  // #1831 起一并清 Job 坐标：措辞不只说 Assignment，仍只打条数。
+  log(`已清空 ${count} 条定位（Assignment 定位与 Job 坐标）`);
   return count;
 }

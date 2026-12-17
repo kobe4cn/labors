@@ -215,7 +215,11 @@ export interface JobRepository {
    */
   getJobTitles(ids: readonly string[]): Promise<Map<string, string>>;
   listJobs(): Promise<Job[]>;
-  /** 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。 */
+  /**
+   * 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。整体覆盖但不碰
+   * 坐标：坐标只在发布时写入一次（#1831），90 天定位清理清空后，拿着旧
+   * Job 对象写回不能把已清掉的坐标又写回来。
+   */
   updateJob(job: Job): Promise<Job>;
   /**
    * 条件更新 Job 并在同一事务里追加账本条目（#389）：只有该 id 的 Job
@@ -283,6 +287,14 @@ export interface JobRepository {
    *（#695 后续子票）。
    */
   hideFailedJob(jobId: string, at: Date): Promise<boolean>;
+  /**
+   * 清空这批 Job 的取货/送达坐标（#1831，ADR 0017 保存期限）：
+   * addressLat / addressLng / dropoffLat / dropoffLng 四个字段，其他字段
+   * 一概不动。只统计原来至少有一个坐标的 Job，所以对同一批 id 重复调用
+   * 返回 0；不存在的 id 跳过，空数组返回 0（不发查询）。定位清理一次
+   * 传入所有 jobId，调用方不逐个 Job 清。
+   */
+  clearJobCoordinates(jobIds: readonly string[]): Promise<number>;
   /**
    * 列出所有待补存 Payment Intent id 的离线扣款记录（#1127）：只返回
    * status = pending、paymentIntentId 为空且 customer 有值的记录。不带

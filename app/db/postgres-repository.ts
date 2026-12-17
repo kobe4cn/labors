@@ -518,10 +518,12 @@ export function ledgerValues(entry: NewLedgerEntry) {
 }
 
 /**
- * jobs 表的列映射（不含 id）：saveJob 的 insert、updateJob 与
- * transitionOpenJobWithEntries 的条件 update 共用，三处不会漂移。
- * 不含 hidden_at：这一列只由 hideFailedJob 条件写入，整体写入碰不到它、
- * 保留已存的值（#1409）。
+ * jobs 表的完整列映射（不含 id）：saveJob / saveJobAwaitingPayment 的
+ * insert 共用。不含 hidden_at：这一列只由 hideFailedJob 条件写入，整体
+ * 写入碰不到它、保留已存的值（#1409）；submission_token 同理，只由
+ * saveJobAwaitingPayment 写（#1432）。
+ * 坐标列（#1830）只在发布时写入：更新走 jobUpdateColumns（不含坐标，
+ * #1831），所以 insert 与 update 的列映射从这里拆出，两份不会漂移。
  */
 function jobColumns(job: NewJob | Job) {
   return {
@@ -561,6 +563,18 @@ function jobColumns(job: NewJob | Job) {
     expiryReminderAttempts: job.expiryReminderAttempts ?? 0,
     newJobPushedAt: job.newJobPushedAt ?? null,
   };
+}
+
+/**
+ * updateJob 与 transitionOpenJobWithEntries 的 set 列（#1831）：整体覆盖
+ * 但不碰坐标——坐标只在发布时写入一次，90 天定位清理清空后，拿着旧
+ * Job 对象写回不能把已清掉的坐标又写回来。从 jobColumns 挑掉坐标列得到，
+ * 之后往 jobColumns 加新列会自动进这里，两份不会漂移。
+ */
+function jobUpdateColumns(job: NewJob | Job) {
+  const { addressLat, addressLng, dropoffLat, dropoffLng, ...columns } =
+    jobColumns(job);
+  return columns;
 }
 
 function payoutFromRow(row: PayoutRow): Payout {
@@ -1105,9 +1119,10 @@ export class PostgresRepository implements Repository {
   }
 
   async updateJob(job: Job): Promise<Job> {
+    // 不含坐标列（jobUpdateColumns，#1831）：坐标只在发布时写入一次。
     const rows = await this.db
       .update(schema.jobs)
-      .set(jobColumns(job))
+      .set(jobUpdateColumns(job))
       .where(eq(schema.jobs.id, job.id))
       .returning();
     if (rows.length === 0) {
@@ -1253,9 +1268,10 @@ export class PostgresRepository implements Repository {
     // 状态更新一起回滚，与 InMemoryRepository 的语义一致（#389）。
     // 条件比 status 多一项 price：防改价与取消的并发覆盖（见 ports.ts）。
     return this.db.transaction(async (tx) => {
+      // 不含坐标列（jobUpdateColumns，#1831）：坐标只在发布时写入一次。
       const rows = await tx
         .update(schema.jobs)
-        .set(jobColumns(next))
+        .set(jobUpdateColumns(next))
         .where(
           and(
             eq(schema.jobs.id, next.id),
@@ -1543,6 +1559,38 @@ export class PostgresRepository implements Repository {
       )
       .returning({ id: schema.jobs.id });
     return rows.length > 0;
+  }
+
+  async clearJobCoordinates(jobIds: readonly string[]): Promise<number> {
+    // 空 ids 不发 SQL：inArray 空数组生成不了合法的 IN 列表
+    if (jobIds.length === 0) {
+      return 0;
+    }
+    // 一条 UPDATE 把四个坐标列全置 NULL（#1831，ADR 0017 保存期限）：
+    // 条件带上「四列任一非 NULL」，只统计原来确实有坐标的行，所以重复
+    // 调用影响 0 行、返回 0。其余字段一概不动。id 来自 listJobs（#1830
+    // 起 text 列），不用 uuid 转换。
+    const rows = await this.db
+      .update(schema.jobs)
+      .set({
+        addressLat: null,
+        addressLng: null,
+        dropoffLat: null,
+        dropoffLng: null,
+      })
+      .where(
+        and(
+          inArray(schema.jobs.id, [...jobIds]),
+          or(
+            isNotNull(schema.jobs.addressLat),
+            isNotNull(schema.jobs.addressLng),
+            isNotNull(schema.jobs.dropoffLat),
+            isNotNull(schema.jobs.dropoffLng),
+          ),
+        ),
+      )
+      .returning({ id: schema.jobs.id });
+    return rows.length;
   }
 
   async getAssignment(id: string): Promise<Assignment | undefined> {

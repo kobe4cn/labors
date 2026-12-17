@@ -62,6 +62,32 @@ function withStoredHiddenAt(job: NewJob, stored: Job | undefined): NewJob {
   return next;
 }
 
+/**
+ * 同上，坐标（#1831）：四个坐标字段只在发布时写入一次，updateJob 与
+ * transitionOpenJobWithEntries 整体覆盖时沿用已存的值（已存没有就删键），
+ * 传入 Job 里的坐标不采信。只给这两个更新方法用：saveJob /
+ * saveJobAwaitingPayment 是新建（stored 为 undefined），并进去会把发布
+ * 时的坐标删掉，所以不进 withStoredHiddenAt。
+ */
+function withStoredCoordinates(job: NewJob, stored: Job | undefined): NewJob {
+  const next: NewJob = { ...job };
+  for (const key of [
+    "addressLat",
+    "addressLng",
+    "dropoffLat",
+    "dropoffLng",
+  ] as const) {
+    const value = stored?.[key];
+    // 同 withStoredHiddenAt：没有已存的值就删键，不能赋 undefined。
+    if (value === undefined) {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+  }
+  return next;
+}
+
 /** 同上：Job 里的 Category 参数快照深拷贝。 */
 function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
   const copy: CategorySnapshot = {
@@ -250,9 +276,12 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     if (previous === undefined) {
       throw new Error(`job ${job.id} not found`);
     }
-    // hiddenAt 沿用已存的值（见 withStoredHiddenAt，#1409）。
+    // hiddenAt 沿用已存的值（见 withStoredHiddenAt，#1409）；坐标同理
+    //（见 withStoredCoordinates，#1831）。坐标整理套在 hiddenAt 整理的
+    // 结果上：两个 helper 都从传入 Job 拷贝，并列展开时后一个缺键删不
+    // 掉前一个已展开的键，传入的坐标会漏过整理写回存储。
     const stored = copyJob({
-      ...withStoredHiddenAt(job, previous),
+      ...withStoredCoordinates(withStoredHiddenAt(job, previous), previous),
       id: job.id,
     });
     this.jobs.set(job.id, stored);
@@ -277,9 +306,11 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
     // 抛错（测试用 failNextLedgerAppend 注入）时状态与已落的账目一起
     // 回滚，两步要么都落、要么都不落。全程同步，没有 await。
-    // hiddenAt 沿用已存的值（同 updateJob，见 withStoredHiddenAt，#1409）。
+    // hiddenAt 沿用已存的值（同 updateJob，见 withStoredHiddenAt，#1409）；
+    // 坐标同理（见 withStoredCoordinates，#1831）。同 updateJob：坐标整理
+    // 套在 hiddenAt 整理的结果上，并列展开会让传入的坐标漏过整理。
     const stored = copyJob({
-      ...withStoredHiddenAt(next, previous),
+      ...withStoredCoordinates(withStoredHiddenAt(next, previous), previous),
       id: next.id,
     });
     this.jobs.set(next.id, stored);
@@ -412,5 +443,31 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     }
     this.jobs.set(jobId, copyJob({ ...previous, hiddenAt: at }));
     return true;
+  }
+
+  async clearJobCoordinates(jobIds: readonly string[]): Promise<number> {
+    // 同步段内完成去键（同 clearAssignmentLocations 的约定，避免与
+    // transition 交错）。用 delete 而不是赋 undefined：约定是「未提供时
+    // 无此键」，copyJob 和契约的 toEqual 都依赖这一点。
+    let cleared = 0;
+    for (const id of jobIds) {
+      const job = this.jobs.get(id);
+      if (job === undefined) {
+        continue;
+      }
+      const hadCoordinates =
+        job.addressLat !== undefined ||
+        job.addressLng !== undefined ||
+        job.dropoffLat !== undefined ||
+        job.dropoffLng !== undefined;
+      delete job.addressLat;
+      delete job.addressLng;
+      delete job.dropoffLat;
+      delete job.dropoffLng;
+      if (hadCoordinates) {
+        cleared += 1;
+      }
+    }
+    return cleared;
   }
 }
