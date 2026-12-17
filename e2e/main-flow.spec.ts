@@ -3018,8 +3018,8 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL("/worker/notifications");
 
     // #1056：newJobAvailable 那一行插 Job 标题，不出现 jobId 或 UUID
-    // 形态的回落编号。「无 UUID」只对这一行断言：chatMessage 那行显示
-    // Job 标题（#1785），这里不做文案断言。1280 宽（默认视口）截一张。
+    // 形态的回落编号。chatMessage 那行的文案见下面 #1785 的断言。
+    // 1280 宽（默认视口）截一张。
     // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
     const newJobRow = page.locator("ul li").filter({
       hasText: `New job "${jobTitle}" is available to grab.`,
@@ -3028,6 +3028,18 @@ test.describe.serial("主链路", () => {
     const newJobRowText = (await newJobRow.textContent()) ?? "";
     expect(newJobRowText).not.toContain(jobId);
     expect(newJobRowText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+
+    // #1785（票面 Browser check）：上一用例 requester 回复产生的
+    // chatMessage 经真实 chat.ts 写入、带 jobId，通知行插 Job 标题；同一
+    // 行不出现 Assignment UUID，也不带聊天正文（#27 红线）。
+    const chatRow = page.locator("ul li").filter({
+      hasText: `New chat message on job "${jobTitle}".`,
+    });
+    await expect(chatRow).toHaveCount(1);
+    const chatRowText = (await chatRow.textContent()) ?? "";
+    expect(chatRowText).not.toContain(assignmentId);
+    expect(chatRowText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+    expect(chatRowText).not.toContain("Hi from requester");
     await page.screenshot({
       path: "test-results/worker-1056-notifications-1280.png",
     });
@@ -3062,6 +3074,12 @@ test.describe.serial("主链路", () => {
       });
       await switchLang(page, "zh-CN", "/worker/notifications");
       await expect(zhNewJobRow).toBeVisible();
+      // #1785：zh-CN 下聊天通知同样插标题，用「」括住。
+      await expect(
+        page.locator("ul li").filter({
+          hasText: `工单「${jobTitle}」有新的聊天消息。`,
+        }),
+      ).toHaveCount(1);
       await page.screenshot({
         path: "test-results/worker-1148-notifications-390-zh-CN.png",
       });
