@@ -1169,6 +1169,36 @@ const RESOURCE_WILDCARD_OK_ACTIONS = [
   "ecs:DescribeTaskDefinition",
 ];
 
+// 部署角色只许这些动作（#1751 验收：推镜像、注册任务定义、跑一次性
+// 任务、更新两个服务）。白名单之外的动作一律报——只禁通配 Resource 拦不住
+// 「再加一条 ecr:DeleteRepository / s3:DeleteObject 指到某个具体资源」。
+const DEPLOY_ALLOWED_ACTIONS = [
+  "ecr:GetAuthorizationToken",
+  "ecr:BatchCheckLayerAvailability",
+  "ecr:InitiateLayerUpload",
+  "ecr:UploadLayerPart",
+  "ecr:CompleteLayerUpload",
+  "ecr:PutImage",
+  "ecr:BatchGetImage",
+  "ecs:RegisterTaskDefinition",
+  "ecs:DescribeTaskDefinition",
+  "ecs:RunTask",
+  "ecs:DescribeTasks",
+  "ecs:UpdateService",
+  "ecs:DescribeServices",
+  "iam:PassRole",
+];
+
+// 能给部署角色另挂权限的资源类型：只许 aws_iam_role_policy.deploy 这一份
+// 内联策略，别的挂法（另一份内联策略、托管策略附加）都绕开了下面的逐条检查。
+const ROLE_GRANT_TYPES = [
+  "aws_iam_role_policy",
+  "aws_iam_role_policy_attachment",
+  "aws_iam_policy_attachment",
+  "aws_iam_role_policies_exclusive",
+  "aws_iam_role_policy_attachments_exclusive",
+];
+
 /**
  * 取 Statement 里 Action / Resource 一类键的值：单值是带引号字符串，
  * 多值是列表；键可带引号（"Action" = ...）。列表元素可能是带引号的
@@ -1177,10 +1207,13 @@ const RESOURCE_WILDCARD_OK_ACTIONS = [
  */
 function statementValues(statement: string, key: string): string[] {
   const match = new RegExp(
-    `\\b"?${key}"?\\s*=\\s*(?:"([^"]*)"|\\[([^\\]]*)\\])`,
+    `\\b"?${key}"?\\s*=\\s*(?:"([^"]*)"|\\[([^\\]]*)\\]|([A-Za-z_][\\w.]*))`,
   ).exec(statement);
   if (match === null) return [];
   if (match[1] !== undefined) return [match[1]];
+  // 不带列表的裸引用（Resource = aws_iam_role.x.arn）：照样收进来走同一套
+  // 检查，不能解析成空数组让逐个资源的检查空过。
+  if (match[3] !== undefined) return [match[3]];
   return match[2]
     .split(/[,\n]/)
     .map((entry) => entry.trim().replace(/^"|"$/g, ""))
@@ -1203,6 +1236,34 @@ export function deployRoleTrustViolations(tf: string): string[] {
     return ["deploy 角色解析不到 assume_role_policy"];
   }
   const violations: string[] = [];
+  // 多一条 Statement（比如 Principal = { AWS = "*" } 不带条件）就绕开了
+  // 下面对 StringEquals 的检查：信任策略只许一条，主体与动作都写死。
+  const trustStatements = [...trust.matchAll(STATEMENT_BLOCK)].map(
+    (match) => match[1],
+  );
+  if (trustStatements.length !== 1) {
+    violations.push(
+      `信任策略只许一条 Statement（解析到 ${trustStatements.length} 条）`,
+    );
+  }
+  for (const statement of trustStatements) {
+    if (
+      !/\bPrincipal\s*=\s*\{\s*Federated\s*=\s*aws_iam_openid_connect_provider\.github\.arn\s*\}/.test(
+        statement,
+      )
+    ) {
+      violations.push(
+        "信任策略的 Principal 只许 { Federated = aws_iam_openid_connect_provider.github.arn }",
+      );
+    }
+    if (
+      !/\bAction\s*=\s*"sts:AssumeRoleWithWebIdentity"/.test(statement)
+    ) {
+      violations.push(
+        '信任策略的 Action 只许 "sts:AssumeRoleWithWebIdentity"',
+      );
+    }
+  }
   if (/StringLike/.test(trust)) {
     violations.push(
       "信任条件用了 StringLike（sub 含 environment 名，不许通配）",
@@ -1237,13 +1298,34 @@ export function deployRoleTrustViolations(tf: string): string[] {
  * 跑一次性迁移、更新两个服务，仅此而已。
  */
 export function deployRolePolicyViolations(tf: string): string[] {
+  const grantViolations: string[] = [];
+  for (const type of ROLE_GRANT_TYPES) {
+    for (const block of resourceBlocks(tf, type)) {
+      if (!/\baws_iam_role\.deploy\b/.test(block.body)) continue;
+      if (type === "aws_iam_role_policy" && block.name === "deploy") continue;
+      grantViolations.push(
+        `部署角色只许内联策略 aws_iam_role_policy.deploy 一份，${type}.${block.name} 另挂了权限（含托管策略附加）`,
+      );
+    }
+  }
+  const role = resourceBlocks(tf, "aws_iam_role").find(
+    (block) => block.name === "deploy",
+  );
+  if (
+    role !== undefined &&
+    /\bmanaged_policy_arns\b|\binline_policy\b/.test(role.body)
+  ) {
+    grantViolations.push(
+      "部署角色块里不许写 managed_policy_arns / inline_policy（托管策略或另一份内联策略）",
+    );
+  }
   const granters = resourceBlocks(tf, "aws_iam_role_policy").filter(
     (block) =>
       block.name === "deploy" &&
       /\brole\s*=\s*aws_iam_role\.deploy\.id\b/.test(block.body),
   );
   if (granters.length === 0) {
-    return ["没有挂到 aws_iam_role.deploy 的内联策略"];
+    return [...grantViolations, "没有挂到 aws_iam_role.deploy 的内联策略"];
   }
   const policy = granters
     .map((block) =>
@@ -1256,17 +1338,33 @@ export function deployRolePolicyViolations(tf: string): string[] {
     (match) => match[1],
   );
   if (statements.length === 0) {
-    return ["deploy 策略解析不到 Statement 条目"];
+    return [...grantViolations, "deploy 策略解析不到 Statement 条目"];
   }
-  const violations: string[] = [];
+  const violations: string[] = [...grantViolations];
   let hasPassRole = false;
   for (const statement of statements) {
     const actions = statementValues(statement, "Action");
     const resources = statementValues(statement, "Resource");
     const scope = actions.join("/");
+    // NotAction / NotResource 是「除了这些以外全部」：配 Resource "*" 几乎
+    // 等于管理员，而下面按 Action 取值的检查读不到它，一律拒绝。
+    if (/\b"?Not(?:Action|Resource|Principal)"?\s*=/.test(statement)) {
+      violations.push(
+        `deploy 策略（${scope || "?"}）：不许用 NotAction / NotResource / NotPrincipal`,
+      );
+    }
+    if (actions.length === 0 || resources.length === 0) {
+      violations.push(
+        `deploy 策略（${scope || "?"}）：解析不到 Action 或 Resource（写法不认识就当违规）`,
+      );
+    }
     for (const action of actions) {
-      if (action === "*" || action.endsWith(":*")) {
+      if (action.includes("*")) {
         violations.push(`deploy 策略（${scope}）：Action 不许通配（${action}）`);
+      } else if (!DEPLOY_ALLOWED_ACTIONS.includes(action)) {
+        violations.push(
+          `deploy 策略（${scope}）：${action} 不在部署角色的动作白名单里`,
+        );
       }
     }
     if (
@@ -1474,6 +1572,14 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
         (block) => block.name,
       ),
     ).toEqual(["github"]);
+    // 提供方的颁发方与受众写错，信任条件里的 aud / sub 就对不上真实 token。
+    const provider = resourceBlocks(tf, "aws_iam_openid_connect_provider")[0];
+    expect(provider.body).toMatch(
+      /^\s*url\s*=\s*"https:\/\/token\.actions\.githubusercontent\.com"$/m,
+    );
+    expect(provider.body).toMatch(
+      /^\s*client_id_list\s*=\s*\["sts\.amazonaws\.com"\]$/m,
+    );
     expect(resourceBlocks(tf, "aws_iam_role").map((b) => b.name)).toContain(
       "deploy",
     );
@@ -2368,6 +2474,130 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ]),
       deployRolePolicyViolations,
       "cluster",
+    ],
+    [
+      "部署角色 ECR 那条多加白名单外的动作（Resource 仍是本仓库）",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["ecr:PutImage", "ecr:DeleteRepository"]',
+        "        Resource = [aws_ecr_repository.app.arn]",
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "ecr:DeleteRepository 不在部署角色的动作白名单里",
+    ],
+    [
+      "部署角色 Action 用前缀通配 iam:Pass*",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "iam:Pass*"',
+        "        Resource = [aws_iam_role.admin.arn]",
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "Action 不许通配（iam:Pass*）",
+    ],
+    [
+      "部署角色 PassRole 的 Resource 写成不带列表的裸引用",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect    = "Allow"',
+        '        Action    = "iam:PassRole"',
+        "        Resource  = aws_iam_role.admin.arn",
+        "        Condition = {",
+        '          StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" }',
+        "        }",
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "execution / task 角色",
+    ],
+    [
+      "部署角色用 NotAction 配 Resource 通配",
+      DEPLOY_POLICY([
+        "      {",
+        '        Effect    = "Allow"',
+        '        Action    = "iam:PassRole"',
+        "        Resource  = [aws_iam_role.execution.arn]",
+        "        Condition = {",
+        '          StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" }',
+        "        }",
+        "      },",
+        "      {",
+        '        Effect    = "Allow"',
+        '        NotAction = ["iam:CreateUser"]',
+        '        Resource  = "*"',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "NotAction",
+    ],
+    [
+      "部署角色另挂托管策略（AdministratorAccess）",
+      [
+        DEPLOY_POLICY([
+          "      {",
+          '        Effect    = "Allow"',
+          '        Action    = "iam:PassRole"',
+          "        Resource  = [aws_iam_role.execution.arn]",
+          "        Condition = {",
+          '          StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" }',
+          "        }",
+          "      },",
+        ]),
+        'resource "aws_iam_role_policy_attachment" "deploy_admin" {',
+        "  role       = aws_iam_role.deploy.name",
+        '  policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess"',
+        "}",
+      ].join("\n"),
+      deployRolePolicyViolations,
+      "aws_iam_role_policy_attachment.deploy_admin",
+    ],
+    [
+      "部署角色信任策略多一条不带条件的 Statement",
+      [
+        'resource "aws_iam_role" "deploy" {',
+        "  assume_role_policy = jsonencode({",
+        '    Version = "2012-10-17"',
+        "    Statement = [",
+        "      {",
+        '        Effect    = "Allow"',
+        "        Principal = { Federated = aws_iam_openid_connect_provider.github.arn }",
+        '        Action    = "sts:AssumeRoleWithWebIdentity"',
+        "        Condition = {",
+        "          StringEquals = {",
+        '            "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"',
+        '            "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:environment:${var.github_environment}"',
+        "          }",
+        "        }",
+        "      },",
+        "      {",
+        '        Effect    = "Allow"',
+        '        Principal = { AWS = "*" }',
+        '        Action    = "sts:AssumeRole"',
+        "      }",
+        "    ]",
+        "  })",
+        "}",
+      ].join("\n"),
+      deployRoleTrustViolations,
+      "只许一条 Statement",
+    ],
+    [
+      "部署角色信任别的 OIDC 提供方",
+      DEPLOY_ROLE_TRUST([
+        "          StringEquals = {",
+        '            "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"',
+        '            "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:environment:${var.github_environment}"',
+        "          }",
+      ]).replace(
+        "aws_iam_openid_connect_provider.github.arn",
+        "aws_iam_openid_connect_provider.other.arn",
+      ),
+      deployRoleTrustViolations,
+      "Principal",
     ],
     [
       "scheduler 服务没有 lifecycle",
