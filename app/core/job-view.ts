@@ -38,6 +38,12 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   dropoffSuburb: "restricted",
   dropoffCity: "restricted",
   dropoffPostcode: "restricted",
+  // 取货/送达坐标（#1830，ADR 0017）：门牌级定位是隐私数据，与地址
+  // 同级按受限处理（谁能看到完整地址才看得到坐标）。
+  addressLat: "restricted",
+  addressLng: "restricted",
+  dropoffLat: "restricted",
+  dropoffLng: "restricted",
   pickupReference: "restricted",
   cargoSize: "public",
   cargoWeightKg: "public",

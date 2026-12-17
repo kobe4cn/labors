@@ -498,6 +498,64 @@ export function repositoryContract(
       expect(await repo.getJob(delivery.id)).toEqual(bare);
     });
 
+    it("saveJob 带取货/送达坐标原样读回；没给坐标（旧 Job）时读回没有这些键；只给一组时另一组读回不存在（#1830）", async () => {
+      // 没给坐标：读回没有这四个键（旧 Job 形态）。
+      const plain = await repo.saveJob(newJob(1));
+      for (const key of [
+        "addressLat",
+        "addressLng",
+        "dropoffLat",
+        "dropoffLng",
+      ] as const) {
+        expect(key in plain).toBe(false);
+      }
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      // 只给取货坐标：原样读回，送达两个键不存在。
+      const pickupOnly = await repo.saveJob({
+        ...newJob(2),
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+      });
+      expect(pickupOnly).toMatchObject({
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+      });
+      expect("dropoffLat" in pickupOnly).toBe(false);
+      expect("dropoffLng" in pickupOnly).toBe(false);
+      expect(await repo.getJob(pickupOnly.id)).toEqual(pickupOnly);
+
+      // 只给送达坐标：对称，取货两个键不存在。
+      const dropoffOnly = await repo.saveJob({
+        ...newJob(3),
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+      expect(dropoffOnly).toMatchObject({
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+      expect("addressLat" in dropoffOnly).toBe(false);
+      expect("addressLng" in dropoffOnly).toBe(false);
+      expect(await repo.getJob(dropoffOnly.id)).toEqual(dropoffOnly);
+
+      // 四个都给：原样读回（double precision 读回是 number，toEqual 比较）。
+      const both = await repo.saveJob({
+        ...newJob(4),
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+      expect(both).toMatchObject({
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+      expect(await repo.getJob(both.id)).toEqual(both);
+    });
+
     it("requiredEquipment 读回和保存返回的数组改了不影响已存数据（两侧都是副本）", async () => {
       const saved = await repo.saveJob({
         ...newJob(1),

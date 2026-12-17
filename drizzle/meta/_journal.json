@@ -491,6 +491,13 @@
       "when": 1797458438007,
       "tag": "0069_assignment_acceptance_reminder_attempts",
       "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "7",
+      "when": 1797479336417,
+      "tag": "0070_jobs_coordinates",
+      "breakpoints": true
     }
   ]
 }
