@@ -9,6 +9,14 @@ import type { PhotoUpload } from "./marketplace/context";
 export const MAX_PHOTOS = 10;
 
 /**
+ * 照片的张数默认下限（#405）：Job 没有 Category 快照的旧数据按这个值
+ * 检查完工张数，预置 Category 的 minPhotos 也用它——GLOSSARY
+ * 「Category」词条写的就是默认 2 张。上限走上面的 MAX_PHOTOS，不共用。
+ * 迁移 0007 把预置写进 categories 表时按 SQL 写死，不引用本常量。
+ */
+export const DEFAULT_MIN_PHOTOS = 2;
+
+/**
  * 张数与形状的共用检查（#138 完工、#1404 签到同一规则）：必须是数组，
  * 元素是 PhotoUpload——Uint8Array、string（旧形式），或 data 为
  * Uint8Array 的对象（worker 路由的实际形状，contentType / capturedAt 由

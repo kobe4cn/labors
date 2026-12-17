@@ -22,7 +22,11 @@ import type {
   RatingSide,
 } from "../ports";
 import { checkCapturedAt } from "../photo-capture-time";
-import { validateBeforePhotos, validateCompletionPhotos } from "../photo-limits";
+import {
+  DEFAULT_MIN_PHOTOS,
+  validateBeforePhotos,
+  validateCompletionPhotos,
+} from "../photo-limits";
 import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "../rating";
 import {
   abandonmentSeverity,
@@ -224,7 +228,7 @@ export interface AssignmentCommands {
    * Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。照片
    * 先过类型与张数上限校验（#138，validateCompletionPhotos：元素须为
    * PhotoUpload，最多 MAX_PHOTOS 张）。张数不得少于该 Job 发布时
-   * Category 快照的 minPhotos（默认 2，#405），不足抛
+   * Category 快照的 minPhotos（默认 DEFAULT_MIN_PHOTOS，#405），不足抛
    * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
    * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409）；缺拍摄时间（含
    * Uint8Array / string 原始形式）抛 EvidenceRejectedError("capturedAtMissing"，
@@ -870,9 +874,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       validateCompletionPhotos(input.photos);
       // 完工照片按发布时的 Category 快照检查最少张数（#405，
       // GLOSSARY「Completion Evidence」）：不足整单拒绝，不上传照片、
-      // 不推进状态；旧 Job 没有 category 快照时按默认 2 张。
+      // 不推进状态；旧 Job 没有 category 快照时按默认下限
+      // DEFAULT_MIN_PHOTOS（与预置 Category 的 minPhotos 同一常量）。
       const job = await repo.getJob(current.jobId);
-      if (input.photos.length < (job?.category?.minPhotos ?? 2)) {
+      if (input.photos.length < (job?.category?.minPhotos ?? DEFAULT_MIN_PHOTOS)) {
         throw new EvidenceRejectedError("tooFewPhotos");
       }
       // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入。
