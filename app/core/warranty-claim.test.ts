@@ -768,12 +768,19 @@ describe("质保期 Dispute（Requester 对 refused / timedOut 的 Claim 发起�
       photos: [],
     });
 
+    // 第二次带合法照片：重复检查必须在上传照片之前挡下（不能只靠
+    // insertDispute 兜底，那时照片已经传上去了）
+    const putsBefore = ctx.photos.puts.length;
     await expect(
       ctx.claims.raiseDispute("r1", ctx.raised.id, {
         statement: { text: "Second try.", lang: "en" },
-        photos: [],
+        photos: [
+          withCapture("second-dispute-photo-1"),
+          withCapture("second-dispute-photo-2"),
+        ],
       }),
     ).rejects.toThrow(WarrantyDisputeAlreadyExistsError);
+    expect(ctx.photos.puts).toHaveLength(putsBefore);
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(first);
   });
 
