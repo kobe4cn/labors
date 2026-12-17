@@ -31,6 +31,9 @@ import type { TranslateContent } from "../core/translation";
 import type { Disputes } from "../core/dispute";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
+import { roundDistanceKm } from "../core/distance-rounding";
+import { haversineKm } from "../core/geo";
+import { lookupSuburb } from "../core/nz-suburbs";
 import { formatDateTime } from "../i18n/datetime";
 import { jobExpiryRule } from "../core/job-expiry";
 import {
@@ -1352,6 +1355,12 @@ type AcceptanceData = {
   checkInLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
+  // 定位核对行（#1901）：只有状态与取整后的数字。
+  checkInDistance:
+    | { kind: "exact"; meters: number; mismatch: boolean }
+    | { kind: "estimate"; km: number | "<1" }
+    | { kind: "noLocation" }
+    | { kind: "unknown" };
   evidencePhotoSrcs: string[];
   /** 每张照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串；
    * 没有拍摄时间的照片（旧数据）没有键。 */
@@ -1360,6 +1369,11 @@ type AcceptanceData = {
   evidenceLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
+  evidenceDistance:
+    | { kind: "exact"; meters: number; mismatch: boolean }
+    | { kind: "estimate"; km: number | "<1" }
+    | { kind: "noLocation" }
+    | { kind: "unknown" };
   payableCents: number;
 };
 
@@ -1405,6 +1419,28 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
     expect(acceptance.evidenceLocation).toEqual({
       ...EVIDENCE_LOCATION,
       capturedAt: "2027-01-10T07:30:00.000Z",
+    });
+    // 定位核对行（#1901，ADR 0017）：种子单没有精确坐标，两行都是按
+    // Mt Wellington 的 suburb 中心点估算（施工类两相都对比 Job 地址），
+    // 不判定 Mismatch；km 已按列表距离同一口径取整，原始浮点与坐标
+    // 不下发。
+    expect(acceptance.checkInDistance).toEqual({
+      kind: "estimate",
+      km: roundDistanceKm(
+        haversineKm(
+          lookupSuburb("Mt Wellington", "Auckland")!,
+          CHECK_IN_LOCATION,
+        ),
+      ),
+    });
+    expect(acceptance.evidenceDistance).toEqual({
+      kind: "estimate",
+      km: roundDistanceKm(
+        haversineKm(
+          lookupSuburb("Mt Wellington", "Auckland")!,
+          EVIDENCE_LOCATION,
+        ),
+      ),
     });
     expect(acceptance.payableCents).toBe(12000);
   });

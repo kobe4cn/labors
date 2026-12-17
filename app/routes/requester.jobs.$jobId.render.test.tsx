@@ -149,6 +149,14 @@ type SerializedGeoFixData = {
   capturedAt: string;
 };
 
+/** 定位核对行（#1901）过了 loader 序列化后的形状：只有状态与取整后的
+ * 数字（同 loader 的 AcceptanceDistanceData，km 是「<1」或整公里）。 */
+type DistanceRowData =
+  | { kind: "exact"; meters: number; mismatch: boolean }
+  | { kind: "estimate"; km: "<1" | number }
+  | { kind: "noLocation" }
+  | { kind: "unknown" };
+
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
  * Check-in 照片 2 张 + 完工照片 2 张）。#768 的 canReject 默认 true
  * （disputedAt 未设的普通待验收单）；reworkSubmitted 一类 disputedAt
@@ -156,6 +164,9 @@ type SerializedGeoFixData = {
 const ACCEPTANCE = {
   beforePhotoSrcs: ["/photos/before-1", "/photos/before-2"],
   checkInLocation: undefined as SerializedGeoFixData | undefined,
+  // 定位核对行（#1901）：默认没有定位（照片水印显示「未提供定位」，
+  // 距离行自己不渲染）；别的状态由用例覆写。
+  checkInDistance: { kind: "noLocation" } as DistanceRowData,
   evidencePhotoSrcs: ["/photos/evidence-1", "/photos/evidence-2"],
   // 照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串（同 loader
   // 的下发）。一部分照片有、一部分是旧数据没有（不放键）。
@@ -167,6 +178,7 @@ const ACCEPTANCE = {
   noteText: "All done.",
   translatedNoteText: undefined as string | undefined,
   evidenceLocation: undefined as SerializedGeoFixData | undefined,
+  evidenceDistance: { kind: "noLocation" } as DistanceRowData,
   payableCents: 12000,
   canReject: true,
   // #990：第几轮与页面加载时的打回条数（第一轮：first / 0；已经打回过
@@ -288,6 +300,23 @@ function cardContents(html: string): string[] {
   const parts = html.split(/<div class="bg-card /);
   // 第 0 段是第一个 Card 之前的外壳，丢弃。
   return parts.slice(1);
+}
+
+/** 验收卡（#239）：含验收标题的那段 Card——定位核对行在照片两栏里，
+ * 按 Card 段断言，避免别的区块碰巧出现同样的词（#1101：否定断言之前
+ * 先确认目标存在）。 */
+function acceptanceCardOf(html: string, title: string): string {
+  const card = cardContents(html).find((card) => card.includes(title));
+  expect(card, "验收卡没渲染").toBeDefined();
+  return card!;
+}
+
+/** 验收卡里「完工后」那一栏（After 标题到该 <section> 结束）：送货单
+ * 完工对比的是送达地址（#1901 review），按栏断言距离行文案。 */
+function afterColumnOf(card: string, afterTitle: string): string {
+  const start = card.indexOf(`>${afterTitle}</h3>`);
+  expect(start, "完工栏没渲染").toBeGreaterThanOrEqual(0);
+  return card.slice(start, card.indexOf("</section>", start));
 }
 
 /** 价格卡（PriceBreakdown 所在的 Card）：按 Job 价格标签的那一行筛
@@ -863,12 +892,16 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
           accuracyM: 12,
           capturedAt: "2026-12-09T07:00:00.000Z",
         },
+        // 定位核对行（#1901）与定位同源：loader 会按 Job 坐标算出
+        // 精确距离，夹具放两条 exact 保持一致。
+        checkInDistance: { kind: "exact", meters: 320, mismatch: false },
         evidenceLocation: {
           lat: -36.8491,
           lng: 174.764,
           accuracyM: 30,
           capturedAt: "2026-12-09T08:00:00.000Z",
         },
+        evidenceDistance: { kind: "exact", meters: 1200, mismatch: true },
       },
     });
 
@@ -881,6 +914,101 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
       "/photos/evidence-1": "9 Dec 2026, 9:00 pm · -36.8491, 174.7640 ±30 m",
       "/photos/evidence-2": "9 Dec 2026, 9:00 pm · -36.8491, 174.7640 ±30 m",
     });
+  });
+
+  // 定位核对行（#1901，ADR 0017）：两栏照片下各一条，距离与状态由
+  // loader 算好下发，这里断言各状态的渲染（判定本身在
+  // app/core/location-check.test.ts）。
+  it("定位核对：两栏显示精确距离，没超 500 米不加 Location Mismatch 标记", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "exact", meters: 320, mismatch: false },
+        evidenceDistance: { kind: "exact", meters: 480, mismatch: false },
+      },
+    });
+    const card = acceptanceCardOf(html, "Review and accept");
+
+    expect(card).toContain("320 m away");
+    expect(card).toContain("480 m away");
+    expect(card.match(/>Location Mismatch<\/span>/g)).toBeNull();
+  });
+
+  it("定位核对：超 500 米的两栏加 Location Mismatch 标记，满 1 km 换算成一位小数", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "exact", meters: 499, mismatch: false },
+        evidenceDistance: { kind: "exact", meters: 1200, mismatch: true },
+      },
+    });
+    const card = acceptanceCardOf(html, "Review and accept");
+
+    expect(card).toContain("499 m away");
+    expect(card).toContain("1.2 km away");
+    // 标记是徽章（warning 色的 span），恰好一条（只在完工栏）。
+    expect(card.match(/>Location Mismatch<\/span>/g)).toHaveLength(1);
+  });
+
+  // #1901 review：送货单完工对比的是送达地址、取货对比取货地址，距离行
+  // 不提对比点（不能写成「距 Job 地址」误导 Requester）。
+  it("定位核对：送货单完工栏的精确距离不提对比点（对比的是送达地址）", () => {
+    const html = renderDetail({
+      ...PENDING,
+      isDelivery: true,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "exact", meters: 320, mismatch: false },
+        evidenceDistance: { kind: "exact", meters: 1200, mismatch: true },
+      },
+    });
+    const after = afterColumnOf(
+      acceptanceCardOf(html, "Review and accept"),
+      "After completion",
+    );
+
+    expect(after).toContain(">1.2 km away<");
+    expect(after.match(/>Location Mismatch<\/span>/g)).toHaveLength(1);
+    expect(after).not.toContain("job address");
+  });
+
+  it("定位核对：没有精确坐标显示按 suburb 的估算（约 X km），不出现 Mismatch 标记", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "estimate", km: 8 },
+        evidenceDistance: { kind: "estimate", km: "<1" },
+      },
+    });
+    const card = acceptanceCardOf(html, "Review and accept");
+
+    expect(card).toContain("about 8 km (estimated by suburb)");
+    expect(card).toContain("about &lt;1 km (estimated by suburb)");
+    expect(card).not.toMatch(/ k?m away</);
+    expect(card.match(/>Location Mismatch<\/span>/g)).toBeNull();
+  });
+
+  it("定位核对：没有定位只显示照片水印的「未提供定位」，距离行不重复渲染；连中心点都查不到（unknown）同样不渲染", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "noLocation" },
+        evidenceDistance: { kind: "unknown" },
+      },
+    });
+    const card = acceptanceCardOf(html, "Review and accept");
+
+    // 水印照常显示（先确认目标在，#1101），距离行不渲染。
+    expect(watermarkTexts(html)["/photos/before-1"]).toBe(
+      "Location not provided",
+    );
+    expect(card).not.toMatch(/ k?m away</);
+    expect(card).not.toContain("(estimated by suburb)");
+    expect(card).not.toContain("Location Mismatch");
   });
 
   it("已验收（acceptance: null）：验收区与「确认验收」按钮都不渲染", () => {
@@ -1181,6 +1309,71 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
       "/photos/evidence-1": "2026年12月9日 21:45 · 未提供定位",
       "/photos/evidence-2": "2026年12月9日 21:45 · 未提供定位",
     });
+  });
+
+  // 定位核对行（#1901）：中文文案与「定位偏离」标记（译名表 terms.ts）。
+  it("定位核对：精确距离与「定位偏离」标记都是中文，页面不出现英文 Location Mismatch", () => {
+    const html = renderDetail(
+      {
+        ...PENDING_ZH,
+        acceptance: {
+          ...ACCEPTANCE,
+          checkInDistance: { kind: "exact", meters: 320, mismatch: false },
+          evidenceDistance: { kind: "exact", meters: 1200, mismatch: true },
+        },
+      },
+      "zh-CN",
+    );
+    const card = acceptanceCardOf(html, "对比照片并验收");
+
+    expect(card).toContain("相距 320 米");
+    expect(card).toContain("相距 1.2 公里");
+    // 标记恰好一条（只在完工栏）。
+    expect(card.match(/>定位偏离<\/span>/g)).toHaveLength(1);
+    // 译名表（terms.ts）：zh-CN 文案不出现英文 Location Mismatch。
+    expect(html).not.toContain("Location Mismatch");
+  });
+
+  it("定位核对：送货单完工栏的中文精确距离不提对比点（对比的是送达地址）", () => {
+    const html = renderDetail(
+      {
+        ...PENDING_ZH,
+        isDelivery: true,
+        acceptance: {
+          ...ACCEPTANCE,
+          checkInDistance: { kind: "exact", meters: 320, mismatch: false },
+          evidenceDistance: { kind: "exact", meters: 1200, mismatch: true },
+        },
+      },
+      "zh-CN",
+    );
+    const after = afterColumnOf(
+      acceptanceCardOf(html, "对比照片并验收"),
+      "完工后",
+    );
+
+    expect(after).toContain(">相距 1.2 公里<");
+    expect(after.match(/>定位偏离<\/span>/g)).toHaveLength(1);
+    expect(after).not.toContain("工单地址");
+  });
+
+  it("定位核对：没有精确坐标显示中文估算「约 X 公里」；没有定位不渲染距离行", () => {
+    const html = renderDetail(
+      {
+        ...PENDING_ZH,
+        acceptance: {
+          ...ACCEPTANCE,
+          checkInDistance: { kind: "estimate", km: "<1" },
+          evidenceDistance: { kind: "noLocation" },
+        },
+      },
+      "zh-CN",
+    );
+    const card = acceptanceCardOf(html, "对比照片并验收");
+
+    expect(card).toContain("约 &lt;1 公里（按城区估算）");
+    expect(card).not.toContain("相距");
+    expect(card).not.toContain("定位偏离");
   });
 
   it("待验收（canReject）：打回表单的中文标签都在（#768）", () => {
