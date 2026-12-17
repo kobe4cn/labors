@@ -224,6 +224,13 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
     this.autoGrabRules.set(rule.workerId, copyAutoGrabRule(rule));
   }
 
+  async listEnabledAutoGrabRules(): Promise<AutoGrabRule[]> {
+    // 插入顺序返回（顺序契约上不做保证，调用方别依赖，同 listWorkerBankAccounts）。
+    return [...this.autoGrabRules.values()]
+      .filter((rule) => rule.enabled)
+      .map(copyAutoGrabRule);
+  }
+
   async claimJobPush(input: {
     jobId: string;
     workerId: string;
