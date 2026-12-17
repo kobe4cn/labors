@@ -10,6 +10,7 @@ import {
   emptyAndLong,
   fullWidthDigits,
   invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -1357,6 +1358,18 @@ describe("parsePublishForm：送货字段 × 恶意输入用例集（#597）", (
       code: "deliveryFieldInvalid",
     })),
   )("cargoSize 含不可见 / 双向字符（$label）→ $code", ({ value, code }) => {
+    expectDeliveryError("cargoSize", value, code);
+  });
+
+  // #1767 部分后半：不可见格式字符与 tag 字符照 Core 的口径拒（表单层
+  // 与 Core 同一份 INVISIBLE_FORMATTING_RE）。
+  it.each(
+    invisibleFormatting.map(({ label, value }) => ({
+      label,
+      value,
+      code: "deliveryFieldInvalid",
+    })),
+  )("cargoSize 含不可见格式 / tag 字符（$label）→ $code", ({ value, code }) => {
     expectDeliveryError("cargoSize", value, code);
   });
 

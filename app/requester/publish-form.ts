@@ -21,7 +21,7 @@ import {
   MIN_CARGO_WEIGHT_KG,
   PICKUP_REFERENCE,
 } from "../core/delivery-job";
-import { NAME_INVISIBLE } from "../core/display-name";
+import { INVISIBLE_FORMATTING_RE, NAME_INVISIBLE } from "../core/display-name";
 import { isEquipmentId, type EquipmentId } from "../core/equipment";
 import type { PublishJobRejectedCode } from "../core/marketplace/jobs";
 import {
@@ -532,9 +532,12 @@ export function parseDeliveryFields(
   if (sizeText !== null) {
     // U+FFFD 是非法 UTF-8 字节经表单解码后的落点（孤立代理字符走
     // HTTP 表单时已变成它，app/form-text.ts 同款口径）：在这里一并拒，
-    // Core 直调时才是原始的孤立代理（由 isWellFormed 挡）。
+    // Core 直调时才是原始的孤立代理（由 isWellFormed 挡）。不可见格式
+    // 字符与 tag 字符（#1767）与 Core 接同一份 INVISIBLE_FORMATTING_RE，
+    // 查 trim 之前的原串——U+2028 / U+2029 在首尾会被 trim 吃掉。
     if (
       NAME_INVISIBLE.test(sizeText) ||
+      INVISIBLE_FORMATTING_RE.test(sizeText) ||
       sizeText.includes("�") ||
       !sizeText.isWellFormed()
     ) {

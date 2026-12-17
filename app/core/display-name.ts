@@ -5,8 +5,8 @@
 // ——都查 NAME_INVISIBLE 加 INVISIBLE_FORMATTING_RE（不可见格式字符与
 // tag 字符；后两个是 #1767 接上的）。别的使用处：Organization 名称与
 // 收款户名各持一份同样的格式字符正则（app/core/organization.ts、
-// app/worker/bank-account.ts，暂不合并），货物尺寸 cargoSize 只借
-// NAME_INVISIBLE（app/core/delivery-job.ts、app/requester/publish-form.ts）。
+// app/worker/bank-account.ts，暂不合并），货物尺寸 cargoSize 也借这两
+// 份（#1767，app/core/delivery-job.ts、app/requester/publish-form.ts）。
 // 规则本身见 NAME_INVISIBLE 与 INVISIBLE_FORMATTING_RE 的注释。
 
 import { INVISIBLE_FORMATTING, INVISIBLE_TAG_CHARS } from "./invisible-chars";

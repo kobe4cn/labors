@@ -63,6 +63,13 @@ export const INVISIBLE_FORMATTING =
  * app/core/text-fields.ts 的 ZWJ 位置判定），不带 u 时 \u{E0001}
  * 放进字符类会命中字母 u 等字符、误伤正常文字，放在类外则只匹配
  * 字面串、拦不住 tag 字符。使用处用 | 拼在字符类外面。emoji 要用的变体选择符 U+FE0E / U+FE0F 不在范围内。
+ *
+ * 地区旗 emoji 因此会被拒（#1513 的决定，不是 bug）：如英格兰旗
+ * U+1F3F4 加 tag 序列 U+E0067 U+E0062 U+E0065 U+E006E U+E0067 加结尾
+ * U+E007F，tag 字符全落在 U+E0020–U+E007F 里，会被所有接这份清单的
+ * 文字校验（表单文字、名称、流水号、户名等）拒绝——tag 字符一律拒，
+ * 不为旗帜 emoji 开例外。区域指示符旗帜（如 🇳🇿，U+1F1F3 U+1F1FF）不
+ * 含 tag 字符，不受影响。
  */
 export const INVISIBLE_TAG_CHARS =
   "\\udb40[\\udc01\\udc20-\\udc7f]";
