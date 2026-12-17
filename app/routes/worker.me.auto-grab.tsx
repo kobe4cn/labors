@@ -1,8 +1,10 @@
 // Worker 的 Auto-Grab Rule 设置页 /worker/me/auto-grab（#1907，#1113 拆
 // 3/5，ADR 0014）：从「我的」页进入，看当前规则（没存过显示默认值）、
 // 改条件保存。规则内容（Category 资格、时段、与平台上限的关系）的校验
-// 全部走 #1906 的 parseAutoGrabRuleForm，本页不另写规则；保存时保留
-// 库里原来的 enabled（没存过为 false）——启停开关由 #1908 加。
+// 全部走 #1906 的 parseAutoGrabRuleForm，本页不另写规则；启停开关
+// （#1908）走 parseAutoGrabEnabled + decideAutoGrabEnabled：没资格的
+// Worker 不能从关改开（资格在 action 里重新算，不信表单与 loader 下发
+// 的值），「已暂停」不存字段——规则启用且资格不足时由 loader 实时算出。
 // 保存成功提示靠 URL 参数（?saved=1，多实例约束不能用进程内 flash，
 // 写法同 operator.open-phases）；400 时用 action 回填的 values 渲染，
 // 库里保持旧值。workerId 只取会话里的 user.id，绝不从表单读。
@@ -18,11 +20,17 @@ import {
 import type { Route } from "./+types/worker.me.auto-grab";
 
 import { requireRole } from "../auth/session.server";
+import {
+  autoGrabEligibility,
+  type AutoGrabEligibility,
+} from "../core/auto-grab-eligibility";
 import { validCredentialTypeIdsFor } from "../core/credential";
 import { qualifiedCategoryIds } from "../core/auto-grab-rule-categories";
+import { getServerMarketplace } from "../core/marketplace.server";
 import type { Category } from "../core/ports/category";
 import type { AutoGrabConfig } from "../core/ports/open-phase";
 import type { AutoGrabRule } from "../core/ports/worker-profile";
+import { tierForWorker } from "../core/tier";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -30,6 +38,8 @@ import { t, categoryDisplayName, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
 import {
+  decideAutoGrabEnabled,
+  parseAutoGrabEnabled,
   parseAutoGrabRuleForm,
   type AutoGrabRuleError,
   type AutoGrabRuleField,
@@ -55,10 +65,11 @@ function centsToMinPriceInput(cents: number): string {
 /**
  * 当前规则（或没存过时的默认值）转成表单值。默认值（票面）：不选
  * Category、地区方式 Service Area、最低价格 0、周一至周五 09:00–17:00、
- * 每天上限与间隔取平台参数。
+ * 每天上限与间隔取平台参数。也接受 parse 成功的规则（不带 workerId /
+ * enabled，#1908 的 400 回填用）——本函数只用规则内容字段。
  */
 function ruleToFormValues(
-  rule: AutoGrabRule | undefined,
+  rule: Omit<AutoGrabRule, "workerId" | "enabled"> | AutoGrabRule | undefined,
   config: AutoGrabConfig,
 ): FormValues {
   if (rule === undefined) {
@@ -99,17 +110,28 @@ function strArray(values: FormValues, field: AutoGrabRuleField): string[] {
   return Array.isArray(value) ? value : [];
 }
 
-/** 资格集合与平台参数：一次读库算出（loader 与 action 同一方式，不缓存）。 */
+/**
+ * 资格集合、平台参数与启用资格（#1908）：一次读库算出（loader 与
+ * action 同一方式，不缓存）。eligibility 用当前 Tier 与 Reliability
+ * 现算（ADR 0014），action 不复用 loader 下发的值。
+ */
 async function qualification(repo: ReturnType<typeof getServerRepository>, workerId: string) {
-  const [config, categories, validIds] = await Promise.all([
+  const [config, categories, validIds, tier, reliability] = await Promise.all([
     repo.getAutoGrabConfig(),
     repo.listCategories(),
     validCredentialTypeIdsFor(repo, workerId, clock.now()),
+    tierForWorker(repo, workerId, clock.now()),
+    getServerMarketplace().getReliability(workerId),
   ]);
   return {
     config,
     categories,
     qualifiedIds: qualifiedCategoryIds(categories, validIds),
+    score: reliability.score,
+    eligibility: autoGrabEligibility(
+      { tier: tier.tier, reliability: reliability.score },
+      config.minReliability,
+    ),
   };
 }
 
@@ -118,11 +140,12 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const repo = getServerRepository();
-  const [{ config, categories, qualifiedIds }, rule, profile] = await Promise.all([
-    qualification(repo, user.id),
-    repo.getAutoGrabRule(user.id),
-    repo.getWorkerProfile(user.id),
-  ]);
+  const [{ config, categories, qualifiedIds, score, eligibility }, rule, profile] =
+    await Promise.all([
+      qualification(repo, user.id),
+      repo.getAutoGrabRule(user.id),
+      repo.getWorkerProfile(user.id),
+    ]);
   const categoryById = new Map<string, Category>();
   for (const category of categories) {
     categoryById.set(category.id, category);
@@ -132,13 +155,22 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 保存成功的提示靠 URL 参数（多实例约束，写法同 operator.open-phases）。
     saved: new URL(request.url).searchParams.get("saved") === "1",
     // 可选 Category：只列已获资格的（active 且 Credential 门槛已满足），
-    // 显示名在服务端拼好。查库次数是常数（qualification 内三次 + 三次）。
+    // 显示名在服务端拼好。查库次数是常数（qualification 内五次并读 +
+    // 规则、资料两次）。
     categories: qualifiedIds.map((id) => ({
       id,
       name: categoryDisplayName(lang, categoryById.get(id) ?? { id }),
     })),
     values: ruleToFormValues(rule, config),
     config,
+    // 启停开关（#1908）：库里 enabled（没存过 false）是 checkbox 的
+    // 初值，也是「没资格且未启用才禁用」的判断；「已暂停」不存字段，
+    // 启用且资格不足时实时算出（#1113 decided）。
+    enabled: rule?.enabled ?? false,
+    eligibility,
+    paused: rule?.enabled === true && !eligibility.ok,
+    score,
+    minReliability: config.minReliability,
     // Service Area 说明（suburb 与半径是 Worker 本人资料，只下发给自己）。
     serviceArea:
       profile === undefined
@@ -157,7 +189,7 @@ export async function action({ request }: Route.ActionArgs) {
   const user = await requireRole(request, "worker");
   const form = await readFormData(request);
   const repo = getServerRepository();
-  const [{ config, qualifiedIds }, existing] = await Promise.all([
+  const [{ config, qualifiedIds, eligibility }, existing] = await Promise.all([
     qualification(repo, user.id),
     repo.getAutoGrabRule(user.id),
   ]);
@@ -165,16 +197,43 @@ export async function action({ request }: Route.ActionArgs) {
     config,
     qualifiedCategoryIds: new Set(qualifiedIds),
   });
-  if (!parsed.ok) {
+  const enabledParsed = parseAutoGrabEnabled(form);
+  if (!parsed.ok || !enabledParsed.ok) {
     // 400：出错字段带错误码、表单带回刚填的值，库里保持旧值（没写）。
-    return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
+    // 规则字段都合法而只有开关非法时，从解析结果重建回填值。
+    const errors: Partial<Record<AutoGrabRuleField, AutoGrabRuleError>> =
+      parsed.ok ? {} : { ...parsed.errors };
+    if (!enabledParsed.ok) {
+      errors.enabled = "invalid";
+    }
+    const values = parsed.ok
+      ? ruleToFormValues(parsed.rule, config)
+      : parsed.values;
+    return data({ errors, values }, { status: 400 });
   }
-  // workerId 只取会话里的 user.id；enabled 保留库里的原值（没存过为
-  // false），启停由 #1908 的开关改。
+  // 资格在服务端重新算（上面的 qualification，不信表单）；workerId 只取
+  // 会话里的 user.id。没资格时不能从关改开；已暂停的停用与「保持开」
+  // 都放行（decideAutoGrabEnabled）。
+  const decision = decideAutoGrabEnabled({
+    requested: enabledParsed.requested,
+    stored: existing?.enabled ?? false,
+    eligibility,
+  });
+  if (!decision.ok) {
+    return data(
+      {
+        errors: { enabled: "notEligible" } satisfies Partial<
+          Record<AutoGrabRuleField, AutoGrabRuleError>
+        >,
+        values: ruleToFormValues(parsed.rule, config),
+      },
+      { status: 400 },
+    );
+  }
   await repo.saveAutoGrabRule({
     ...parsed.rule,
     workerId: user.id,
-    enabled: existing?.enabled ?? false,
+    enabled: decision.enabled,
   });
   throw redirect("/worker/me/auto-grab?saved=1");
 }
@@ -188,8 +247,19 @@ export function meta({ loaderData }: Route.MetaArgs) {
 const DAY_OPTIONS = ["0", "1", "2", "3", "4", "5", "6"] as const;
 
 export default function WorkerAutoGrabPage() {
-  const { lang, saved, categories, values: loaderValues, config, serviceArea } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    saved,
+    categories,
+    values: loaderValues,
+    config,
+    serviceArea,
+    enabled,
+    eligibility,
+    paused,
+    score,
+    minReliability,
+  } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   // 400 时用 action 回填的 values 渲染（刚填的值），其余时候用 loader 的。
@@ -215,6 +285,18 @@ export default function WorkerAutoGrabPage() {
           suburb: serviceArea.suburb,
           radius: String(serviceArea.radiusKm),
         });
+  // 「已暂停」的说明（#1908）：reliabilityLow 带当前分数与门槛，
+  // newcomer 一条。paused 蕴含资格不足，eligibility.ok 时不会有说明。
+  let pausedReason: string | undefined;
+  if (!eligibility.ok) {
+    pausedReason =
+      eligibility.reason === "reliabilityLow"
+        ? fillTemplate(t(lang, "worker.autoGrab.paused.reliabilityLow"), {
+            score: String(score),
+            min: String(minReliability),
+          })
+        : t(lang, "worker.autoGrab.paused.newcomer");
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -222,7 +304,53 @@ export default function WorkerAutoGrabPage() {
         title={t(lang, "worker.autoGrab.title")}
         description={t(lang, "worker.autoGrab.description")}
       />
+      {/* 已暂停：规则启用但资格不足（实时算出、不存字段）。开关仍可
+          操作——disabled 的 checkbox 不随表单提交，会误把规则关掉。 */}
+      {paused && (
+        <section
+          data-testid="auto-grab-paused"
+          aria-labelledby="auto-grab-paused-title"
+          className="bg-destructive/5 border border-destructive/40 rounded-card p-4"
+        >
+          <h2
+            id="auto-grab-paused-title"
+            className="text-base font-semibold text-destructive"
+          >
+            {t(lang, "worker.autoGrab.paused.title")}
+          </h2>
+          <p id="auto-grab-paused-body" className="mt-1 text-[13px] text-destructive">
+            {pausedReason}
+          </p>
+        </section>
+      )}
       <Form method="post" className="flex flex-col gap-6">
+        {/* 启停开关（#1908）：没资格且库里未启用时才禁用（此时开关根本
+            提交不了启用）；已暂停时不禁用，Worker 还能停用或保持开保存。 */}
+        <Card>
+          <CardTitle>{t(lang, "worker.autoGrab.section.enable")}</CardTitle>
+          <label className="mt-4 flex min-h-11 items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              name="enabled"
+              defaultChecked={enabled}
+              disabled={!eligibility.ok && !enabled}
+              className="size-4 accent-primary"
+            />
+            {t(lang, "worker.autoGrab.enabled")}
+          </label>
+          {!eligibility.ok && (
+            <p className="mt-1.5 text-[13px] text-muted-foreground">
+              {eligibility.reason === "reliabilityLow"
+                ? t(lang, "worker.autoGrab.ineligible.reliabilityLow")
+                : t(lang, "worker.autoGrab.ineligible.newcomer")}
+            </p>
+          )}
+          {errorFor("enabled") !== undefined && (
+            <p className="mt-1.5 text-[13px] text-destructive">
+              {errorFor("enabled")}
+            </p>
+          )}
+        </Card>
         {/* 地区条件：单选组 +（maxDistance 时）距离输入框。 */}
         <Card>
           <CardTitle>{t(lang, "worker.autoGrab.section.area")}</CardTitle>

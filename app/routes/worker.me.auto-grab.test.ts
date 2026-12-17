@@ -1,12 +1,12 @@
-// /worker/me/auto-grab 的 loader / action 契约（#1907，#1113 拆 3/5）：
-// 未登录 302 到 /login、Requester / Operator（general、finance 两档）
-// 页面与 .data 请求 403、POST 403 且不写库；跨站 POST 抛 403 不写库
-//（#226）。loader 下发当前规则（没存过为默认值：不选 Category、
-// Service Area、最低价格 0、周一至五 09:00–17:00、上限与间隔取平台
-// 参数），Category 选项只列已获资格的；合法保存写库（enabled 保持
-// 原值）并 redirect 回 ?saved=1，非法输入 400 落字段、回填输入、库
-// 里保持旧值。规则内容的逐字段校验在 app/worker/auto-grab-rule-form
-// （#1906）测过，这里只测路由契约。
+// /worker/me/auto-grab 的 loader / action 契约（#1907，#1113 拆 3/5；
+// 启停开关与资格 #1908）：未登录 302 到 /login、Requester / Operator
+//（general、finance 两档）页面与 .data 请求 403、POST 403 且不写库；
+// 跨站 POST 抛 403 不写库（#226）。loader 下发当前规则（没存过为默认
+// 值：不选 Category、Service Area、最低价格 0、周一至五 09:00–17:00、
+// 上限与间隔取平台参数）、启用资格与「已暂停」标志，Category 选项只列
+// 已获资格的；合法保存写库（enabled 按开关）并 redirect 回 ?saved=1，
+// 非法输入 400 落字段、回填输入、库里保持旧值。规则内容的逐字段校验
+// 在 app/worker/auto-grab-rule-form（#1906）测过，这里只测路由契约。
 // 夹具与 mock 见 app/test/worker-routes.ts（写法同 worker.me.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
@@ -14,17 +14,22 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/worker.me.auto-grab";
+import type { AutoGrabEligibility } from "../core/auto-grab-eligibility";
+import { DEFAULT_TIER_RULES } from "../core/tier";
 import type { AutoGrabRule } from "../core/ports/worker-profile";
 import {
   catchThrown,
   resetWorkerRouteState,
   seedWorkerRouteUsers,
+  workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
 } from "../test/worker-routes";
 import { descriptionByLabel } from "../test/markup";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+// #1908：loader / action 算启用资格走 marketplace（getReliability）。
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
 beforeEach(() => {
   resetWorkerRouteState();
@@ -151,8 +156,54 @@ type LoaderData = {
   categories: { id: string; name: string }[];
   values: Record<string, string | string[]>;
   config: { dailyCap: number; minIntervalMinutes: number };
+  enabled: boolean;
+  eligibility: AutoGrabEligibility;
+  paused: boolean;
+  score: number;
+  minReliability: number;
   serviceArea: { suburb: string; radiusKm: number } | null;
 };
+
+/** 假时钟组共用的基准时刻（与 workerRouteState.clock 同一时刻）。 */
+const T0 = new Date("2027-01-10T08:00:00Z");
+
+/** 把 skilled 档降为 0 单 / 无评分门槛：worker-1（0 单）升为 skilled，
+ * 从而有启用资格（种子 Worker 全是 newcomer）。 */
+async function makeWorker1Eligible(): Promise<void> {
+  const changed = DEFAULT_TIER_RULES.map((rule) => ({ ...rule }));
+  for (const rule of changed) {
+    if (rule.tier === "skilled") {
+      rule.minCompletedJobs = 0;
+      rule.minAverageRating = null;
+    }
+  }
+  await workerRouteState.repo!.saveTierRules(changed);
+}
+
+/** 三条 Dispute 败诉桩（写法照 worker.me.test.ts）：worker-1 的
+ * Reliability 40 分，低于默认门槛 60。 */
+function stubReliability40(): void {
+  workerRouteState.disputesStub = {
+    get: async () => undefined,
+    lossEventsForWorker: async (workerId) =>
+      workerId === "worker-1"
+        ? Array.from({ length: 3 }, (_, i) => ({
+            workerId,
+            assignmentId: `disputed-${i}`,
+            at: T0,
+          }))
+        : [],
+  };
+}
+
+/** 平台门槛改为给定值（资格正好等于门槛的用例用）。 */
+async function setMinReliability(minReliability: number): Promise<void> {
+  const config = await workerRouteState.repo!.getAutoGrabConfig();
+  await workerRouteState.repo!.saveAutoGrabConfig({
+    ...config,
+    minReliability,
+  });
+}
 
 /** createRoutesStub 渲染整页（hydrationData 注入 loaderData / actionData）。 */
 function renderPage(
@@ -454,21 +505,31 @@ describe("/worker/me/auto-grab action：合法保存", () => {
     expect(Object.keys(saved!)).not.toContain("maxDistanceKm");
   });
 
-  it("enabled 保持库里原值：先存一条 enabled: true 的规则再保存，仍为 true（验收标准 1）", async () => {
+  it("开关按表单保存：库里开着、表单不带 enabled 变 false；再带 enabled=on 变 true（#1908 新语义）", async () => {
     const { action, commitLogin } = await loadPage();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedCategories();
+    await makeWorker1Eligible();
     await workerRouteState.repo!.saveAutoGrabRule(
       ruleFor("worker-1", { enabled: true }),
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
+    // 合法表单不带 enabled（checkbox 没勾的提交形态）：开 → 关。
     await catchThrown(() =>
       action(actionArgs(validForm(), { Cookie: cookie })),
     );
+    expect(
+      (await workerRouteState.repo!.getAutoGrabRule("worker-1"))?.enabled,
+    ).toBe(false);
 
-    const saved = await workerRouteState.repo!.getAutoGrabRule("worker-1");
-    expect(saved!.enabled).toBe(true);
+    // 带 enabled=on：关 → 开。
+    const fd = validForm();
+    fd.set("enabled", "on");
+    await catchThrown(() => action(actionArgs(fd, { Cookie: cookie })));
+    expect(
+      (await workerRouteState.repo!.getAutoGrabRule("worker-1"))?.enabled,
+    ).toBe(true);
   });
 
   it("Worker A 保存只写 A 的规则：worker-2 的不变（验收标准 2）", async () => {
@@ -480,11 +541,9 @@ describe("/worker/me/auto-grab action：合法保存", () => {
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    // 表单里塞别人的 workerId 与 enabled：服务端只认会话里的 user.id，
-    // enabled 保留库里原值（没存过为 false）。
+    // 表单里塞别人的 workerId：服务端只认会话里的 user.id。
     const fd = validForm();
     fd.set("workerId", "worker-2");
-    fd.set("enabled", "true");
     await catchThrown(() => action(actionArgs(fd, { Cookie: cookie })));
 
     expect(
@@ -512,6 +571,238 @@ describe("/worker/me/auto-grab action：合法保存", () => {
     const saved = await workerRouteState.repo!.getAutoGrabRule("worker-1");
     expect(saved!.areaMode).toBe("maxDistance");
     expect(saved!.maxDistanceKm).toBe(30);
+  });
+});
+
+describe("/worker/me/auto-grab 启停开关与资格（#1908）", () => {
+  it("newcomer 直接 POST enabled=on：400 notEligible，库里 enabled 仍是 false（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    // 种子 worker-1（newcomer）已存一条关闭的规则：直接提交启用。
+    await workerRouteState.repo!.saveAutoGrabRule(ruleFor("worker-1"));
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = validForm();
+    fd.set("enabled", "on");
+
+    const result = (await action(
+      actionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors).toEqual({ enabled: "notEligible" });
+    const stored = await workerRouteState.repo!.getAutoGrabRule("worker-1");
+    expect(stored!.enabled).toBe(false);
+    // 库里保持旧值：其他字段也没被这次提交改掉。
+    expect(stored).toMatchObject({ workerId: "worker-1", minPriceCents: 1250 });
+  });
+
+  it("Reliability 不足直接 POST enabled=on：400 notEligible，库里 enabled 仍是 false（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await makeWorker1Eligible();
+    stubReliability40();
+    await workerRouteState.repo!.saveAutoGrabRule(ruleFor("worker-1"));
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = validForm();
+    fd.set("enabled", "on");
+
+    const result = (await action(
+      actionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors).toEqual({ enabled: "notEligible" });
+    expect(
+      (await workerRouteState.repo!.getAutoGrabRule("worker-1"))?.enabled,
+    ).toBe(false);
+  });
+
+  it("有资格：enabled=on 启用成功（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await makeWorker1Eligible();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = validForm();
+    fd.set("enabled", "on");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(fd, { Cookie: cookie })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect(
+      (await workerRouteState.repo!.getAutoGrabRule("worker-1"))?.enabled,
+    ).toBe(true);
+  });
+
+  it("有资格：不带 enabled 停用成功（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await makeWorker1Eligible();
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", { enabled: true }),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    await catchThrown(() =>
+      action(actionArgs(validForm(), { Cookie: cookie })),
+    );
+
+    expect(
+      (await workerRouteState.repo!.getAutoGrabRule("worker-1"))?.enabled,
+    ).toBe(false);
+  });
+
+  it("Reliability 正好等于门槛（skilled + 40 分，门槛 40）：能启用（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await makeWorker1Eligible();
+    stubReliability40();
+    await setMinReliability(40);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = validForm();
+    fd.set("enabled", "on");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(fd, { Cookie: cookie })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect(
+      (await workerRouteState.repo!.getAutoGrabRule("worker-1"))?.enabled,
+    ).toBe(true);
+  });
+
+  it("已暂停（库里开着 + Reliability 不足）不带 enabled 保存：enabled 变 false、不再暂停（验收标准 2）", async () => {
+    const { action, commitLogin, loader } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await makeWorker1Eligible();
+    stubReliability40();
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", { enabled: true }),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    await catchThrown(() =>
+      action(actionArgs(validForm(), { Cookie: cookie })),
+    );
+
+    expect(
+      (await workerRouteState.repo!.getAutoGrabRule("worker-1"))?.enabled,
+    ).toBe(false);
+    // 停用后资格仍不足（tier 没变），但规则没启用 → 不再显示已暂停。
+    const after = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(after.paused).toBe(false);
+  });
+
+  it("已暂停带 enabled=on 保存其他字段：规则保持启用、其他字段已更新（验收标准 2）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await makeWorker1Eligible();
+    stubReliability40();
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", { enabled: true }),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = validForm();
+    fd.set("minPrice", "50");
+    fd.set("enabled", "on");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(fd, { Cookie: cookie })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    const stored = await workerRouteState.repo!.getAutoGrabRule("worker-1");
+    expect(stored!.enabled).toBe(true);
+    expect(stored!.minPriceCents).toBe(5000);
+  });
+
+  it("enabled 提交 \"true\"（不是 \"on\"）：400 invalid，库里不变（#1908）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await workerRouteState.repo!.saveAutoGrabRule(ruleFor("worker-1"));
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = validForm();
+    fd.set("enabled", "true");
+
+    const result = (await action(
+      actionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors).toEqual({ enabled: "invalid" });
+    const stored = await workerRouteState.repo!.getAutoGrabRule("worker-1");
+    expect(stored).toMatchObject({ workerId: "worker-1", minPriceCents: 1250 });
+  });
+
+  it("loader 下发资格与已暂停：newcomer 不可启用、paused false；有资格 ok；掉分且开着 → paused true（验收标准 1、2）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 种子 worker-1：newcomer、Reliability 100 ≥ 60，但 newcomer 不能启用。
+    const newcomer = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(newcomer.eligibility).toEqual({ ok: false, reason: "newcomer" });
+    expect(newcomer.enabled).toBe(false);
+    expect(newcomer.paused).toBe(false);
+    expect(newcomer.score).toBe(100);
+    expect(newcomer.minReliability).toBe(60);
+
+    // 升为 skilled：资格 ok。
+    await makeWorker1Eligible();
+    const eligible = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(eligible.eligibility).toEqual({ ok: true });
+
+    // 启用后 Reliability 掉到 40（< 60）：资格不足且开着 → paused。
+    stubReliability40();
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", { enabled: true }),
+    );
+    const paused = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(paused.eligibility).toEqual({ ok: false, reason: "reliabilityLow" });
+    expect(paused.enabled).toBe(true);
+    expect(paused.paused).toBe(true);
+    expect(paused.score).toBe(40);
+    expect(paused.minReliability).toBe(60);
+
+    // 有资格且开着（门槛降到 40）：paused false。
+    await setMinReliability(40);
+    const resumed = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(resumed.eligibility).toEqual({ ok: true });
+    expect(resumed.paused).toBe(false);
+  });
+
+  it("每次请求只读一次 Tier 规则（listTierRules 的 spy 计数为 1，#1160 同款）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const reads = vi.spyOn(workerRouteState.repo!, "listTierRules");
+    try {
+      await loader(loaderArgs({ Cookie: cookie }));
+      expect(reads).toHaveBeenCalledTimes(1);
+    } finally {
+      reads.mockRestore();
+    }
   });
 });
 
@@ -582,18 +873,46 @@ describe("/worker/me/auto-grab action：非法输入 400 不写库", () => {
 });
 
 describe("/worker/me/auto-grab 组件渲染", () => {
-  /** 用真实 loader 数据渲染整页（可选覆盖 saved）。 */
+  /** 用真实 loader 数据渲染整页（可选覆盖 saved / lang / 造数场景）。 */
   async function renderWithLoader(
-    overrides: { saved?: boolean; lang?: string } = {},
+    overrides: {
+      saved?: boolean;
+      lang?: string;
+      /** 升为 skilled（有启用资格）。 */
+      eligibleTier?: boolean;
+      /** 三条败诉桩：Reliability 40 分。 */
+      reliability40?: boolean;
+      /** 预存一条规则（enabled 用给定值）。 */
+      storedEnabled?: boolean;
+      minReliability?: number;
+    } = {},
   ): Promise<string> {
     const { loader, commitLogin, Page } = await loadPage();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedCategories();
+    if (overrides.eligibleTier) {
+      await makeWorker1Eligible();
+    }
+    if (overrides.reliability40) {
+      stubReliability40();
+    }
+    if (overrides.minReliability !== undefined) {
+      await setMinReliability(overrides.minReliability);
+    }
+    if (overrides.storedEnabled !== undefined) {
+      await workerRouteState.repo!.saveAutoGrabRule(
+        ruleFor("worker-1", { enabled: overrides.storedEnabled }),
+      );
+    }
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     const data = (await loader(
       loaderArgs({ Cookie: cookie }),
     )) as Record<string, unknown>;
-    return renderPage(Page, { ...data, ...overrides });
+    return renderPage(Page, {
+      ...data,
+      ...(overrides.lang === undefined ? {} : { lang: overrides.lang }),
+      saved: overrides.saved,
+    });
   }
 
   it("默认值：上限 3、间隔 60、周一至五勾选、Service Area 选中、无字段错误", async () => {
@@ -703,6 +1022,11 @@ describe("/worker/me/auto-grab 组件渲染", () => {
           minIntervalMinutes: "30",
         },
         config: { dailyCap: 5, minIntervalMinutes: 30 },
+        enabled: false,
+        eligibility: { ok: true },
+        paused: false,
+        score: 100,
+        minReliability: 60,
         serviceArea: { suburb: "Ōtāhuhu", radiusKm: 50 },
       });
 
@@ -729,6 +1053,11 @@ describe("/worker/me/auto-grab 组件渲染", () => {
         minIntervalMinutes: "60",
       },
       config: { dailyCap: 3, minIntervalMinutes: 60 },
+      enabled: false,
+      eligibility: { ok: true },
+      paused: false,
+      score: 100,
+      minReliability: 60,
       serviceArea: { suburb: "Ōtāhuhu", radiusKm: 50 },
     };
 
@@ -756,4 +1085,169 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     expect(html).toContain('name="dailyCap" value="99"');
     expect(html).toContain('name="minPrice" value="-5"');
   });
+
+  // ---- 启停开关与「已暂停」（#1908）：开关、资格原因、已暂停区域 ----
+
+  /**
+   * 整页 HTML 里 name="enabled" 的开关 input 标签。React SSR 把
+   * disabled="" 放在 name 之前、checked="" 放在 name 之后，整段提取
+   * 才能按元素断言两个状态（不依赖属性顺序）。
+   */
+  function enabledInputs(html: string): string[] {
+    return (
+      html.match(/<input type="checkbox"[^>]*name="enabled"[^>]*\/>/g) ?? []
+    );
+  }
+
+  /** 「已暂停」区域整段（data-testid 定位；没有时是空串）。 */
+  function pausedSection(html: string): string {
+    return (
+      html.match(
+        /<section data-testid="auto-grab-paused"[\s\S]*?<\/section>/,
+      )?.[0] ?? ""
+    );
+  }
+
+  it("newcomer（没资格且未启用）：开关 disabled，旁边显示 newcomer 原因（验收标准 1）", async () => {
+    const html = await renderWithLoader();
+
+    const toggle = enabledInputs(html);
+    expect(toggle).toHaveLength(1);
+    expect(toggle[0]).toContain('disabled=""');
+    expect(pausedSection(html)).toBe("");
+    // 原因文案按元素断言（完整固定文案， newcomer 一种）。
+    expect(html).toContain(
+      "Newcomers cannot enable Auto-Grab yet: complete Jobs to reach a higher tier first.",
+    );
+    expect(html).not.toContain("Your Reliability is below the platform threshold");
+  });
+
+  it("Reliability 不足（有 Tier、未启用）：开关 disabled，旁边显示 Reliability 原因（验收标准 1）", async () => {
+    const html = await renderWithLoader({ eligibleTier: true, reliability40: true });
+
+    const toggle = enabledInputs(html);
+    expect(toggle).toHaveLength(1);
+    expect(toggle[0]).toContain('disabled=""');
+    expect(html).toContain(
+      "Your Reliability is below the platform threshold, so Auto-Grab cannot be enabled yet.",
+    );
+    expect(html).not.toContain(
+      "Newcomers cannot enable Auto-Grab yet",
+    );
+  });
+
+  it("已暂停（开着 + Reliability 不足）：显示已暂停区域（标题、当前分数、门槛按元素断言），开关不 disabled（验收标准 2）", async () => {
+    const html = await renderWithLoader({
+      eligibleTier: true,
+      reliability40: true,
+      storedEnabled: true,
+    });
+
+    // 区域存在且唯一（先断言存在，再断言内容）。
+    const paused = pausedSection(html);
+    expect(html.match(/data-testid="auto-grab-paused"/g)).toHaveLength(1);
+    // 标题与说明按元素断言完整文案：分数 40、门槛 60 都在。
+    expect(paused).toContain(
+      '<h2 id="auto-grab-paused-title" class="text-base font-semibold text-destructive">Paused</h2>',
+    );
+    expect(paused).toContain(
+      "Your rule is enabled but paused: your Reliability is 40, below the threshold of 60. It takes effect again automatically once your Reliability recovers.",
+    );
+    // 开关仍可操作（disabled 会随表单丢提交，误把规则关掉）。
+    const toggle = enabledInputs(html);
+    expect(toggle).toHaveLength(1);
+    expect(toggle[0]).not.toContain('disabled=""');
+    // 旁边仍显示不可启用的原因（资格不足）。
+    expect(html).toContain(
+      "Your Reliability is below the platform threshold, so Auto-Grab cannot be enabled yet.",
+    );
+  });
+
+  it("已暂停掉回 newcomer（开着 + Tier 回落）：已暂停区域显示 newcomer 原因（验收标准 2）", async () => {
+    const html = await renderWithLoader({ storedEnabled: true });
+
+    const paused = pausedSection(html);
+    expect(html.match(/data-testid="auto-grab-paused"/g)).toHaveLength(1);
+    expect(paused).toContain("Paused");
+    expect(paused).toContain(
+      "Your rule is enabled but paused: your tier is Newcomer. It takes effect again automatically once you reach a higher tier.",
+    );
+    // 分数插值不出现在 newcomer 说明里。
+    expect(paused).not.toContain("below the threshold of");
+    // 开关不 disabled。
+    const toggle = enabledInputs(html);
+    expect(toggle).toHaveLength(1);
+    expect(toggle[0]).not.toContain('disabled=""');
+  });
+
+  it("有资格且已启用：先断言开关存在且唯一、可操作，再断言没有已暂停区域（验收标准 2）", async () => {
+    const html = await renderWithLoader({
+      eligibleTier: true,
+      storedEnabled: true,
+    });
+
+    const toggle = enabledInputs(html);
+    expect(toggle).toHaveLength(1);
+    expect(toggle[0]).not.toContain('disabled=""');
+    // React SSR 里选中的 checkbox 渲染 checked=""。
+    expect(toggle[0]).toContain('checked=""');
+    expect(pausedSection(html)).toBe("");
+    expect(html).not.toContain("Paused");
+  });
+
+  it.each([
+    {
+      lang: "en" as const,
+      title: "Paused",
+      body: "Your rule is enabled but paused: your Reliability is 40, below the threshold of 60.",
+    },
+    {
+      lang: "zh-CN" as const,
+      title: "已暂停",
+      body: "规则已启用，但已暂停：你的 Reliability 是 40，低于门槛 60。",
+    },
+  ])(
+    "$lang：已暂停区域有标题与原因说明（{score}、{min} 插值）（验收标准 2）",
+    async ({ lang, title, body }) => {
+      const html = await renderWithLoader({
+        lang,
+        eligibleTier: true,
+        reliability40: true,
+        storedEnabled: true,
+      });
+
+      const paused = pausedSection(html);
+      expect(html.match(/data-testid="auto-grab-paused"/g)).toHaveLength(1);
+      expect(
+        paused.match(new RegExp(`<h2 id="auto-grab-paused-title"[^>]*>${title}</h2>`)),
+      ).toHaveLength(1);
+      expect(paused).toContain(body);
+    },
+  );
+
+  it.each([
+    {
+      lang: "en" as const,
+      label: "Enable Auto-Grab Rule",
+      newcomerReason:
+        "Newcomers cannot enable Auto-Grab yet: complete Jobs to reach a higher tier first.",
+    },
+    {
+      lang: "zh-CN" as const,
+      label: "启用 Auto-Grab Rule",
+      newcomerReason: "新人还不能启用自动抢单：先完成工单升到更高的 Tier。",
+    },
+  ])(
+    "$lang：开关标签与不可启用原因有文案（newcomer 场景）（验收标准 1）",
+    async ({ lang, label, newcomerReason }) => {
+      const html = await renderWithLoader({ lang });
+
+      // 开关按元素存在且 disabled，标签与原因都是字典整句。
+      const toggle = enabledInputs(html);
+      expect(toggle).toHaveLength(1);
+      expect(toggle[0]).toContain('disabled=""');
+      expect(html).toContain(label);
+      expect(html).toContain(newcomerReason);
+    },
+  );
 });
