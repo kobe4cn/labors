@@ -28,6 +28,7 @@ import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, categoryDisplayName, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { fillTemplate } from "../i18n/template";
 import {
   parseAutoGrabRuleForm,
   type AutoGrabRuleError,
@@ -183,18 +184,6 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "worker.autoGrab.metaTitle") }];
 }
 
-/** 字典文案不支持下划线插值：占位符在页面里替换（split/join）。 */
-function fill(
-  template: string,
-  values: Record<string, string>,
-): string {
-  let result = template;
-  for (const [name, value] of Object.entries(values)) {
-    result = result.split(`{${name}}`).join(value);
-  }
-  return result;
-}
-
 /** 星期复选框的固定展示顺序（0=周日 … 6=周六）。 */
 const DAY_OPTIONS = ["0", "1", "2", "3", "4", "5", "6"] as const;
 
@@ -223,7 +212,7 @@ export default function WorkerAutoGrabPage() {
   const serviceAreaHelp =
     serviceArea === null
       ? t(lang, "worker.autoGrab.areaMode.serviceAreaMissing")
-      : fill(t(lang, "worker.autoGrab.areaMode.serviceAreaHelp"), {
+      : fillTemplate(t(lang, "worker.autoGrab.areaMode.serviceAreaHelp"), {
           suburb: serviceArea.suburb,
           radius: String(serviceArea.radiusKm),
         });

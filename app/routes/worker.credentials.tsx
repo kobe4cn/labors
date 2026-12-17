@@ -40,6 +40,7 @@ import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
 import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { fillTemplate } from "../i18n/template";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -187,19 +188,6 @@ const STATE_TONE: Record<WorkerCredentialState, string> = {
   expired: "bg-destructive-soft text-destructive",
   rejected: "bg-destructive-soft text-destructive",
 };
-
-/** 字典文案不支持下划线插值：占位符在页面里替换（split/join，值里的
- * `$` 等字符不会被当作替换模式）。 */
-function fillTemplate(
-  template: string,
-  values: { type: string; date: string },
-): string {
-  return template
-    .split("{type}")
-    .join(values.type)
-    .split("{date}")
-    .join(values.date);
-}
 
 export default function WorkerCredentialsPage() {
   const { lang, rows, types } = useLoaderData<typeof loader>();
