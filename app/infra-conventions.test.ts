@@ -4007,6 +4007,21 @@ export function readmeContentViolations(readme: string): string[] {
       "README 的「写 secret」步骤要排在「触发部署工作流」之前：先有 secret 再触发部署",
     );
   }
+  // 第 7 步强制重新部署用的是 Terraform 注册的任务定义（镜像 tag 是
+  // var.image_tag），必须写明只在 image_tag 等于已推送 sha 时适用（#1863）。
+  // README 别处（DATABASE_URL 一节）也有 --force-new-deployment，所以只看
+  // 第 7 步到第 8 步之间的文本。
+  const forceStepAt = readme.indexOf("**强制重新部署两个服务**");
+  const forceStepEnd = forceStepAt === -1 ? -1 : readme.indexOf("\n8. ", forceStepAt);
+  const forceStep =
+    forceStepAt === -1
+      ? ""
+      : readme.slice(forceStepAt, forceStepEnd === -1 ? undefined : forceStepEnd);
+  if (!forceStep.includes("image_tag") || !forceStep.includes("--force-new-deployment")) {
+    violations.push(
+      "README 第 7 步强制重新部署要写明只在 image_tag 等于已推送 sha 时适用",
+    );
+  }
   return violations;
 }
 
@@ -4415,7 +4430,7 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
       "3. **全量 apply**：记下 ecr_repository_url、private_subnet_ids、ecs_security_group_id 输出。",
       "5. **写 secret**：写进 app_secret_arn 指向的 secret。",
       "6. **触发部署工作流（推镜像、迁移、滚动更新）**：手动触发。",
-      "7. **强制重新部署两个服务**：--service <web_service_name> --force-new-deployment",
+      "7. **强制重新部署两个服务**：只在 var.image_tag 等于已推送的提交 sha 时适用。--service <web_service_name> --force-new-deployment",
       "--service <scheduler_service_name> --force-new-deployment",
       "8. **手工补跑迁移**：aws ecs run-task --launch-type FARGATE，网络配置 assignPublicIp=DISABLED，command 跑 node build/scheduler/migrate-cli.js。",
     ];
@@ -4442,6 +4457,12 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
         needle,
       );
     }
+    // 第 7 步删掉 image_tag 适用条件、恢复成无条件强制重新部署要变红。
+    expect(
+      readmeContentViolations(
+        full.replace("只在 var.image_tag 等于已推送的提交 sha 时适用。", ""),
+      ).join("；"),
+    ).toContain("README 第 7 步强制重新部署要写明只在 image_tag 等于已推送 sha 时适用");
     // 把触发部署工作流挪回写 secret 之前要变红。
     const swapped = [...head, steps[0], steps[2], steps[1], ...steps.slice(3)].join("\n");
     expect(readmeContentViolations(swapped).join("；")).toContain("写 secret");
