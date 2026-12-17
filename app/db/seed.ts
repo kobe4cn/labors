@@ -42,7 +42,8 @@ export const ACCOUNTS: SeedAccount[] = [
 
 // 演示 Organization（#1316）：开发与浏览器验收用，requester-1 作为管理员。
 // NZBN 仅要求 13 位数字格式（不向外部核验），名字避开 e2e 夹具里的组织名。
-const DEMO_ORGANIZATION = {
+// 导出给 seed-demo（#1836）按名字找到它，两边不各写一份名字。
+export const DEMO_ORGANIZATION = {
   name: "Demo Organization Ltd",
   nzbn: "9429000000001",
 } as const;
