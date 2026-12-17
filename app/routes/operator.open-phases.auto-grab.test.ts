@@ -407,9 +407,7 @@ describe("action：表单校验", () => {
     const { route } = await loadRoute();
     const cookie = await createOperator("operator-2", "+64210000005", "general");
 
-    const result = (await route.action(
-      actionArgs(form, { Cookie: cookie }),
-    )) as {
+    type Rejected = {
       data: {
         intent: string;
         errors: Record<string, string | undefined>;
@@ -417,13 +415,19 @@ describe("action：表单校验", () => {
       };
       init: ResponseInit;
     };
+    // action 包在 withoutOpenPhaseWrite 里：拒绝路径连时长配置也不能写。
+    let result!: Rejected;
+    await withoutOpenPhaseWrite(async () => {
+      result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as Rejected;
+    });
 
     expect(result.init.status).toBe(400);
     expect(result.data.intent).toBe("autoGrab");
     expect(await state.repo!.getAutoGrabConfig()).toEqual({
       ...DEFAULT_AUTO_GRAB_CONFIG,
     });
-    await withoutOpenPhaseWrite(async () => {});
     return result.data;
   }
 

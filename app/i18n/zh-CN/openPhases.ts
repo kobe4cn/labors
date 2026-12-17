@@ -19,7 +19,7 @@ const zhCN = {
   "operator.openPhases.error.outOfRange": "超出允许的范围。",
   "operator.openPhases.autoGrab.heading": "自动抢单",
   "operator.openPhases.autoGrab.description":
-    "Auto-Grab Rule 的平台上限：每个开放阶段先留给手动抢单多久、平台每天最多自动抢单多少笔、两单之间至少间隔多久，以及启用需要的 Reliability 门槛。",
+    "Auto-Grab Rule 的平台上限：每个开放阶段先留给手动抢单多久、Worker 每天最多能设置自动抢多少单、两单之间至少间隔多久，以及启用需要的 Reliability 门槛。",
   "operator.openPhases.autoGrab.field.manualGrabMinutes":
     "手动抢单时长（分钟）",
   "operator.openPhases.autoGrab.field.dailyCap": "每天自动抢单上限（单）",

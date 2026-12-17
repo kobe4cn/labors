@@ -24,7 +24,7 @@ const en = {
     "This value is outside the allowed range.",
   "operator.openPhases.autoGrab.heading": "Auto-grab",
   "operator.openPhases.autoGrab.description":
-    "Platform-wide limits for Auto-Grab Rule: how long each open phase stays open to manual grabs first, how many grabs the platform can auto-place per day, the minimum interval between them, and the Reliability a worker needs.",
+    "Platform-wide limits for Auto-Grab Rule: how long each open phase stays open to manual grabs first, the highest daily auto-grab cap a worker can set, the minimum interval between them, and the Reliability a worker needs.",
   "operator.openPhases.autoGrab.field.manualGrabMinutes":
     "Manual grab period (minutes)",
   "operator.openPhases.autoGrab.field.dailyCap":
