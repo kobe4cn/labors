@@ -3,16 +3,14 @@
 // stdout / stderr 的完整文案（固定文案在这里逐字锁住：改文案的 PR 必须
 // 有意改测试）。
 //
-// 失败用例的子进程不连可用库：连接串端口取 1（没有服务，连接立刻被拒，
+// 这里的子进程都不连可用库：连接串端口取 1（没有服务，连接立刻被拒，
 // 不依赖外部 DNS），走「迁移失败」的兜底文案；DATABASE_URL 校验在碰连接
-// 池之前，所以缺配置用例同样不连库。成功用例连 PG 测试库：这个入口就是
-// 给生产 oneoff 任务用的，要在真库上验证跑通且幂等（再跑一次仍是 0）。
+// 池之前，所以缺配置用例同样不连库。真库上跑通且幂等的用例按守卫（#129）
+// 放在 postgres-repository.test.ts。
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-
-import { describePg, pgTestUrl } from "./test-db";
 
 // 仓库根：迁移目录按相对路径 drizzle 读，子进程必须以仓库根为 cwd。
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -92,30 +90,5 @@ describe("migrate-cli：连不上数据库", () => {
       ).toBe(false);
     },
     30_000,
-  );
-});
-
-describePg("migrate-cli：连上测试库跑迁移", () => {
-  it(
-    "第一次退出码 0，stdout 恰好一条成功文案；再跑一次仍是 0（幂等）",
-    () => {
-      const databaseUrl = pgTestUrl() ?? "";
-
-      const first = runCli({ DATABASE_URL: databaseUrl });
-      expect(first).toEqual({
-        status: 0,
-        stdout: `${SUCCESS}\n`,
-        stderr: "",
-      });
-
-      const second = runCli({ DATABASE_URL: databaseUrl });
-      expect(second).toEqual({
-        status: 0,
-        stdout: `${SUCCESS}\n`,
-        stderr: "",
-      });
-    },
-    // 真库上跑两遍迁移（第二遍是空跑），加 advisory lock 排队的余量。
-    120_000,
   );
 });
