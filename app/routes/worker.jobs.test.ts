@@ -15,12 +15,15 @@ import type { Route } from "./+types/worker.jobs";
 import type { Route as IndexRoute } from "./+types/worker.index";
 import { RecordingTranslator } from "../core/fakes/translation";
 import type { Job } from "../core/ports";
+import { haversineKm } from "../core/geo";
+import { lookupSuburb } from "../core/nz-suburbs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import {
   catchThrown,
   resetWorkerRouteState,
   seedClaimedAssignment,
   seedOpenJob,
+  snapshotOfPreset,
   seedOrganization,
   seedOtherWorker,
   seedWorkerRouteUsers,
@@ -140,6 +143,81 @@ describe("/worker/jobs loader：可抢列表", () => {
     // Grab 前的地址裁剪（#164）：street / postcode 不在行里。
     expect("addressStreet" in row).toBe(false);
     expect("addressPostcode" in row).toBe(false);
+  });
+
+  // #1828：行带大约距离（原始 km，suburb 中心点估算，取整在渲染层）。
+  // 普通单只有 distanceKm；送货单按取货点算并带 pickupToDropoffKm、
+  // isDelivery true；行里不下发送达地址字段（restricted，#473）。
+  it("Worker 登录：普通单行带 distanceKm 与 isDelivery false；送货单行另有 pickupToDropoffKm，行里没有送达地址字段（#1828）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 两张单都取货 Mt Wellington（seedOpenJob 默认地址）：普通单 +
+    // 送货单（slot 错开时间窗），worker-1 常驻 Ōtāhuhu。
+    const normal = await seedOpenJob(workerRouteState.repo!);
+    const delivery = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      {
+        slot: 1,
+        delivery: {
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "1011",
+          },
+          pickupReference: "PM-48213",
+          cargoSize: "12 lengths of 4.8 m timber",
+          cargoWeightKg: 180,
+        },
+      },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+
+    // 先确认两行都在且唯一，再做否定断言。
+    expect(result.rows).toHaveLength(2);
+    const normalRows = result.rows.filter((r) => r.id === normal.id);
+    const deliveryRows = result.rows.filter((r) => r.id === delivery.id);
+    expect(normalRows).toHaveLength(1);
+    expect(deliveryRows).toHaveLength(1);
+    const normalRow = normalRows[0];
+    const deliveryRow = deliveryRows[0];
+
+    const otahuhu = lookupSuburb("Ōtāhuhu", "Auckland")!;
+    const mtWellington = lookupSuburb("Mt Wellington", "Auckland")!;
+    const ponsonby = lookupSuburb("Ponsonby", "Auckland")!;
+    // 普通单：isDelivery false，只有 distanceKm（原始 km）。
+    expect(normalRow.isDelivery).toBe(false);
+    expect(normalRow.distanceKm).toBeCloseTo(
+      haversineKm(otahuhu, mtWellington),
+      6,
+    );
+    expect(normalRow.pickupToDropoffKm).toBe(null);
+    // 送货单：距离按取货点（与可见性同一个点）算，另带取货到送达估算。
+    expect(deliveryRow.isDelivery).toBe(true);
+    expect(deliveryRow.distanceKm).toBeCloseTo(
+      haversineKm(otahuhu, mtWellington),
+      6,
+    );
+    expect(deliveryRow.pickupToDropoffKm).toBeCloseTo(
+      haversineKm(mtWellington, ponsonby),
+      6,
+    );
+    // 否定断言：送达地址与取货凭证不进行数据（restricted 字段不下发）。
+    const rowsText = JSON.stringify(result.rows);
+    expect(rowsText).not.toContain("Ponsonby");
+    expect(rowsText).not.toContain("PM-48213");
+    expect(Object.keys(deliveryRow)).toEqual(
+      expect.not.arrayContaining([
+        "dropoffSuburb",
+        "dropoffCity",
+        "pickupReference",
+      ]),
+    );
   });
 
   it("Worker 登录：页面请求与 .data 请求的可抢列表都不含未 Grab Job 的街道与 requester 电话特征串（#510 防泄露回归）", async () => {

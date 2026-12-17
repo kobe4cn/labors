@@ -26,6 +26,12 @@ const ROWS: Array<{
   addressCity: string | null;
   organizationName: string | null;
   requesterRating: { average: number | null; count: number };
+  /** 大约距离（#1828，原始 km）：suburb 查不到中心点是 null。 */
+  distanceKm: number | null;
+  /** 送货单的取货到送达估算（#1828）：非送货单或查不到中心点是 null。 */
+  pickupToDropoffKm: number | null;
+  /** 送货单（#1828）：距离按取货点算，卡片写明「到取货点」。 */
+  isDelivery: boolean;
   /** Priority Window 的开放时刻（#744）：可抢是 null。 */
   opensAt: string | null;
   /** 标题按阅读者语言的译文（#808）：没有译文时没有这个键。 */
@@ -41,6 +47,9 @@ const ROWS: Array<{
     addressCity: "Auckland",
     organizationName: null,
     requesterRating: { average: 4, count: 1 },
+    distanceKm: 7.6,
+    pickupToDropoffKm: null,
+    isDelivery: false,
     opensAt: null,
   },
   {
@@ -53,6 +62,9 @@ const ROWS: Array<{
     addressCity: "Auckland",
     organizationName: null,
     requesterRating: { average: null, count: 0 },
+    distanceKm: null,
+    pickupToDropoffKm: null,
+    isDelivery: false,
     opensAt: null,
   },
 ];
@@ -197,6 +209,67 @@ describe("/worker/jobs 渲染：开放阶段（#744）", () => {
 
     expect(html).toContain("Garden tidy-up");
     expect(html.match(/10 分钟后开放/g)).toHaveLength(1);
+  });
+});
+
+// #1828：卡片第二行的大约距离（suburb 中心点估算，原始 km 在 loader
+// 下发，取整与文案在渲染层做；查不到中心点的键是 null，不渲染）。文案
+// 断言先确认卡片存在且唯一，再按计数 / 切片做（#1101：否定断言不空过）。
+describe("/worker/jobs 渲染：大约距离（#1828）", () => {
+  it("普通单显示「~8 km」（7.6 km 取整），distanceKm null 的卡片不渲染距离", () => {
+    const html = renderJobs(ROWS);
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    expect(html.match(/~8 km/g)).toHaveLength(1);
+    // job-2 的 distanceKm 是 null：整卡切片里没有距离文案（先确认卡片
+    // 渲染了标题，切片非空）。
+    const secondCard = html.slice(html.indexOf('href="/worker/jobs/job-2"'));
+    expect(secondCard).toContain("House cleaning");
+    expect(secondCard).not.toContain("km");
+  });
+
+  it("不足 1 km 显示「<1 km」，不出现「~<1 km」这样的拼接文案", () => {
+    const html = renderJobs([{ ...ROWS[0], distanceKm: 0.4 }]);
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    // renderToStaticMarkup 会把「<」转义成 &lt;。
+    expect(html.match(/&lt;1 km/g)).toHaveLength(1);
+    expect(html).not.toContain("~&lt;1 km");
+    expect(html).not.toContain("~<1 km");
+  });
+
+  it("送货单：距离写明 to pickup，另显示 Pickup to drop-off 估算", () => {
+    const html = renderJobs([
+      { ...ROWS[0], isDelivery: true, distanceKm: 3.4, pickupToDropoffKm: 11.31 },
+    ]);
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    expect(html.match(/~3 km to pickup/g)).toHaveLength(1);
+    expect(html.match(/Pickup to drop-off ~11 km/g)).toHaveLength(1);
+  });
+
+  it("送货单的送达 suburb 查不到中心点：不渲染 Pickup to drop-off，距离照显示", () => {
+    const html = renderJobs([
+      { ...ROWS[0], isDelivery: true, distanceKm: 3.4, pickupToDropoffKm: null },
+    ]);
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    expect(html.match(/~3 km to pickup/g)).toHaveLength(1);
+    expect(html).not.toContain("Pickup to drop-off");
+  });
+
+  it("zh-CN：约 3 km 到取货点、取货到送达约 11 km", () => {
+    const html = renderJobs(
+      [
+        { ...ROWS[0], isDelivery: true, distanceKm: 3.4, pickupToDropoffKm: 11.31 },
+      ],
+      "zh-CN",
+    );
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    expect(html.match(/约 3 km 到取货点/g)).toHaveLength(1);
+    expect(html.match(/取货到送达约 11 km/g)).toHaveLength(1);
+    expect(html).not.toContain("to pickup");
   });
 });
 

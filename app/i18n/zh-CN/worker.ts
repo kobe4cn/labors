@@ -17,6 +17,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.empty.incompleteTitle": "先完成资料才能看到匹配的工单",
   "worker.jobs.empty.incompleteDescription":
     "去「我的」填写常驻区并至少勾选一个 Category，匹配的工单就会出现在这里。",
+  // 卡片的大约距离（#1828，键与 en/worker.ts 一一对应）。
+  "worker.jobs.distance": "约 {km} km",
+  "worker.jobs.distanceUnder1": "<1 km",
+  "worker.jobs.distanceToPickup": "到取货点",
+  "worker.jobs.pickupToDropoff": "取货到送达{distance}",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "工单详情 · Labors",
   "worker.jobDetail.youReceive": "到手金额",

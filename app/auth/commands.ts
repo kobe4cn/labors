@@ -715,7 +715,8 @@ export interface Commands {
    * #744 起只在「Priority Window 内 Tier 不够」（waiting）的行带
    * opensAt（= priorityUntil，页面显示「X 分钟后开放」）；可见性判定
    * 顺路算出的结果复用，不新增查询——open（含 Favorite / Tier 够 /
-   * 公开阶段）的行没有这个键。
+   * 公开阶段）的行没有这个键。#1828 起每行带大约距离（toJobKm /
+   * pickupToDropoffKm，可选键，语义见字段注释），同样不新增查询。
    */
   listOpenJobsWithRequesterRating(): Promise<
     Array<{
@@ -723,6 +724,18 @@ export interface Commands {
       requesterRating: { average: number | null; count: number };
       /** waiting 时的开放时刻（= priorityUntil）；其他行不写这个键。 */
       opensAt?: Date;
+      /**
+       * 大约距离（#1828，ADR 0009 / ADR 0017，原始 km，取整在展示层）：
+       * Job（送货单即取货点）suburb 中心点到 Worker 常驻 suburb 中心点。
+       * 任一 suburb 查不到中心点就不写这个键（这种 Job 本来不可见，
+       * 只是兜底）；取整与文案在 app/i18n/distance-format.ts。
+       */
+      toJobKm?: number;
+      /**
+       * 送货单的取货到送达估算（#1828）：两个 suburb 中心点。非送货单、
+       * 或任一 suburb 查不到中心点，不写这个键。
+       */
+      pickupToDropoffKm?: number;
     }>
   >;
   /**
@@ -1108,13 +1121,23 @@ export function commandsFor(
    * grab 照旧 credentialMissing，#183 决定 4）。列表、Worker 资料、
    * 有效 Credential 集合都只查一次，两个命令不重复查。动态 import 的
    * 原因同 grab（worker-visibility 带 nz-suburbs 大表；
-   * credential-requirement 顺路同写法）。没有任何 Job 带 Credential
+   * credential-requirement 顺路同写法；#1828 的 job-distance 同样带
+   * 大表）。没有任何 Job 带 Credential
    * 要求时跳过有效集合的查询（绝大多数请求，省一次库查）。#744 起把
    * 开放阶段判定（#742）的结果一起带出，waiting 行的开放时刻由
    * listOpenJobsWithRequesterRating 透出，这里不额外查阶段记录。
+   * #1828 起顺路算每个可见 Job 的大约距离（纯查表 + 算术，不加查库），
+   * 在 jobViewFor 裁剪前算（裁剪会删掉送货单的送达 suburb），两个命令
+   * 共用一次。
    */
   async function visibleOpenJobsForWorker(): Promise<
-    Array<{ job: Job; access: OpenPhaseAccess }>
+    Array<{
+      job: Job;
+      access: OpenPhaseAccess;
+      /** 大约距离（#1828，原始 km），键的语义见 Commands 接口。 */
+      toJobKm?: number;
+      pickupToDropoffKm?: number;
+    }>
   > {
     // 请求内的 Tier 缓存格（#1050）：列表里不管有几张处于 Priority
     // Window 的非 Favorite Job，Tier 整个请求最多算一次；格子是函数
@@ -1124,16 +1147,22 @@ export function commandsFor(
     const credentialRequired = jobs.some(
       (job) => (job.requiredCredentials?.length ?? 0) > 0,
     );
-    const [profile, { isJobVisibleToWorker }, valid, { missingCredentials }] =
-      await Promise.all([
-        marketplace.getWorkerProfile(user.id),
-        import("../core/worker-visibility"),
-        // 有效集合每个请求现查、不缓存：其他实例审核 / 到期要立即生效。
-        credentialRequired
-          ? marketplace.validCredentialTypeIdsFor(user.id)
-          : Promise.resolve(new Set<string>()),
-        import("../core/credential-requirement"),
-      ]);
+    const [
+      profile,
+      { isJobVisibleToWorker },
+      valid,
+      { missingCredentials },
+      { jobDistancesKm },
+    ] = await Promise.all([
+      marketplace.getWorkerProfile(user.id),
+      import("../core/worker-visibility"),
+      // 有效集合每个请求现查、不缓存：其他实例审核 / 到期要立即生效。
+      credentialRequired
+        ? marketplace.validCredentialTypeIdsFor(user.id)
+        : Promise.resolve(new Set<string>()),
+      import("../core/credential-requirement"),
+      import("../core/job-distance"),
+    ]);
     const visible = jobs
       .filter((job) => isJobVisibleToWorker(profile, job))
       .filter(
@@ -1182,6 +1211,9 @@ export function commandsFor(
     return allowed.map((row) => ({
       job: jobViewFor(user, row.job, undefined),
       access: row.access,
+      // 大约距离（#1828）：用裁剪前的原始 Job 算（送达 suburb 是
+      // restricted，裁剪后就没了），返回值里只有数字，不带地址字段。
+      ...jobDistancesKm(profile, row.job),
     }));
   }
 
@@ -1842,6 +1874,13 @@ export function commandsFor(
           job,
           requesterRating: { average: summary.average, count: summary.count },
           ...(access.kind === "waiting" ? { opensAt: access.opensAt } : {}),
+          // 大约距离（#1828）：visibleOpenJobsForWorker 在裁剪前算好，
+          // 这里只透出数字；查不到中心点的键照原样不写（取整与文案在
+          // 展示层），dropoff 等 restricted 字段不进返回值。
+          ...(row.toJobKm === undefined ? {} : { toJobKm: row.toJobKm }),
+          ...(row.pickupToDropoffKm === undefined
+            ? {}
+            : { pickupToDropoffKm: row.pickupToDropoffKm }),
         };
       });
     },
