@@ -216,8 +216,6 @@ export default function WorkerAutoGrabPage() {
           suburb: serviceArea.suburb,
           radius: String(serviceArea.radiusKm),
         });
-  // 帮助文字带上平台当前值；句点按语言取（en 用半角，zh-CN 用全角）。
-  const period = lang === "zh-CN" ? "。" : ".";
 
   return (
     <div className="flex flex-col gap-6">
@@ -411,7 +409,9 @@ export default function WorkerAutoGrabPage() {
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
               label={t(lang, "worker.autoGrab.field.dailyCap")}
-              help={`${t(lang, "worker.autoGrab.field.dailyCapHelpPrefix")} ${config.dailyCap}${period}`}
+              help={fillTemplate(t(lang, "worker.autoGrab.field.dailyCapHelp"), {
+                cap: String(config.dailyCap),
+              })}
               error={errorFor("dailyCap")}
             >
               {(control) => (
@@ -426,7 +426,9 @@ export default function WorkerAutoGrabPage() {
             </Field>
             <Field
               label={t(lang, "worker.autoGrab.field.minIntervalMinutes")}
-              help={`${t(lang, "worker.autoGrab.field.minIntervalHelpPrefix")} ${config.minIntervalMinutes}${period}`}
+              help={fillTemplate(t(lang, "worker.autoGrab.field.minIntervalHelp"), {
+                minutes: String(config.minIntervalMinutes),
+              })}
               error={errorFor("minIntervalMinutes")}
             >
               {(control) => (

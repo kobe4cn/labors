@@ -22,6 +22,7 @@ import {
   workerRouteRepositoryModule,
   workerRouteState,
 } from "../test/worker-routes";
+import { descriptionByLabel } from "../test/markup";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 
@@ -651,6 +652,50 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     expect(html).toContain("Auto-Grab Rule 已保存。");
     expect(html).not.toContain("自动抢单规则");
   });
+
+  it.each([
+    {
+      lang: "en",
+      capLabel: "Daily auto-grab cap",
+      intervalLabel: "Minimum interval between auto-grabs (minutes)",
+      capHelp: "At most this many auto-grabs per day; the platform limit is 5.",
+      intervalHelp:
+        "At least this many minutes between two auto-grabs; the platform minimum is 30.",
+    },
+    {
+      lang: "zh-CN",
+      capLabel: "每天自动抢单上限",
+      intervalLabel: "两单最低间隔（分钟）",
+      capHelp: "每天最多自动抢这么多单；平台上限是 5。",
+      intervalHelp: "两单自动抢单至少间隔这么多分钟；平台最低值是 30。",
+    },
+  ])(
+    "$lang：每天上限与最小间隔的帮助文字是字典整句，填入平台当前值（非默认 5 / 30）",
+    async ({ lang, capLabel, intervalLabel, capHelp, intervalHelp }) => {
+      const { Page } = await loadPage();
+      const html = renderPage(Page, {
+        lang,
+        saved: false,
+        categories: [{ id: "test-open", name: "Open category" }],
+        values: {
+          categoryIds: [],
+          areaMode: "serviceArea",
+          maxDistanceKm: "",
+          minPrice: "0",
+          days: ["1"],
+          startTime: "09:00",
+          endTime: "17:00",
+          dailyCap: "5",
+          minIntervalMinutes: "30",
+        },
+        config: { dailyCap: 5, minIntervalMinutes: 30 },
+        serviceArea: { suburb: "Ōtāhuhu", radiusKm: 50 },
+      });
+
+      expect(descriptionByLabel(html, capLabel)).toBe(capHelp);
+      expect(descriptionByLabel(html, intervalLabel)).toBe(intervalHelp);
+    },
+  );
 
   it("400：错误文案落在对应字段下（aria-invalid 只挂出错控件），回填刚填的值", async () => {
     const { Page } = await loadPage();

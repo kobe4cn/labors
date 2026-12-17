@@ -40,9 +40,10 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   "worker.autoGrab.field.timeHelp": "24 小时制 HH:MM，Pacific/Auckland 本地时间。",
   // 与平台上限的关系
   "worker.autoGrab.field.dailyCap": "每天自动抢单上限",
-  "worker.autoGrab.field.dailyCapHelpPrefix": "每天最多自动抢这么多单；平台上限是",
+  "worker.autoGrab.field.dailyCapHelp": "每天最多自动抢这么多单；平台上限是 {cap}。",
   "worker.autoGrab.field.minIntervalMinutes": "两单最低间隔（分钟）",
-  "worker.autoGrab.field.minIntervalHelpPrefix": "两单自动抢单至少间隔这么多分钟；平台最低值是",
+  "worker.autoGrab.field.minIntervalHelp":
+    "两单自动抢单至少间隔这么多分钟；平台最低值是 {minutes}。",
   // 保存
   "worker.autoGrab.save": "保存",
   "worker.autoGrab.saving": "保存中…",

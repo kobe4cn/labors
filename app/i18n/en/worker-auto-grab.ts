@@ -40,12 +40,12 @@ export default {
     "24-hour HH:MM, Pacific/Auckland local time.",
   // 与平台上限的关系
   "worker.autoGrab.field.dailyCap": "Daily auto-grab cap",
-  "worker.autoGrab.field.dailyCapHelpPrefix":
-    "At most this many auto-grabs per day; the platform limit is",
+  "worker.autoGrab.field.dailyCapHelp":
+    "At most this many auto-grabs per day; the platform limit is {cap}.",
   "worker.autoGrab.field.minIntervalMinutes":
     "Minimum interval between auto-grabs (minutes)",
-  "worker.autoGrab.field.minIntervalHelpPrefix":
-    "At least this many minutes between two auto-grabs; the platform minimum is",
+  "worker.autoGrab.field.minIntervalHelp":
+    "At least this many minutes between two auto-grabs; the platform minimum is {minutes}.",
   // 保存
   "worker.autoGrab.save": "Save",
   "worker.autoGrab.saving": "Saving…",
