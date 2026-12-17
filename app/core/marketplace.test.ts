@@ -13938,6 +13938,68 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       },
     );
 
+    // #1342：自动退款只认 gateway_error（#1126 拆 2/2），其他原因的
+    // paymentFailed + 记录没有 intent（在线发布建 intent 时网关抛错原因
+    // 为空、webhook failed 事件不写原因码）收不到 succeeded，现实中钱
+    // 扣不成；真收到就只告警、人工对账。customer 两边一致，让
+    // failureReason 成为与自动退款分支的唯一判别条件：删掉
+    // gateway_error 的条件这条就会变红。
+    it.each([
+      { label: "原因没有记", reason: undefined },
+      { label: "原因是 card_declined", reason: "card_declined" },
+      { label: "原因是 requires_action", reason: "requires_action" },
+    ])(
+      "Job 已是 paymentFailed、$label、记录没有 intent：succeeded 到达只告警、不退款、不补写 intent、不恢复，重投也不变",
+      async ({ reason }) => {
+        const { marketplace, repo, notifier, payments } = await setup();
+        const jobId = await jobWithoutIntent(repo, "r1", SAVED_CUSTOMER);
+        await repo.settleJobPayment(jobId, "failed", [], reason);
+        // 网关上那条意图其实已扣款成功：钱扣成了才会走到这里
+        payments.paymentIntents.push({
+          id: "pi_1342",
+          jobId,
+          amount: 10_500,
+          status: "succeeded",
+          clientSecret: null,
+        });
+        const charged = { ...CHARGED, customer: "cus_1400" };
+
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          for (let i = 0; i < 2; i++) {
+            await marketplace.confirmJobPayment(jobId, "pi_1342", charged);
+            // 不恢复成可抢；付款记录原样，intent 也不补写——补写了重投
+            // 就会落到乱序恢复把 Job 转回 open（#859）
+            expect((await marketplace.getJob(jobId))?.status).toBe(
+              "paymentFailed",
+            );
+            const payment = await repo.getJobPayment(jobId);
+            assert(payment !== undefined);
+            expect(payment.status).toBe("failed");
+            expect(payment.failureReason).toBe(reason);
+            expect(payment.paymentIntentId).toBeUndefined();
+          }
+          // 整行精确相等：重投不重复退款，但每次都各告警一行，只有
+          // jobId、intentId、callback，不写金额、币种
+          expect(error.mock.calls).toEqual([
+            [
+              `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1342 callback=succeeded`,
+            ],
+            [
+              `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1342 callback=succeeded`,
+            ],
+          ]);
+        } finally {
+          error.mockRestore();
+        }
+        // 只告警、人工对账（#1342）：网关一笔 refund 都没收到；钱没入账，
+        // 不记分录；也不给任何人发通知
+        expect(payments.refunds).toEqual([]);
+        expect(await ledgerRows(marketplace)).toEqual([]);
+        expect(notifier.items).toEqual([]);
+      },
+    );
+
     // #1400（#1340 验收后续）：兜底关联时再核对 Stripe Customer。严格
     // 相等，两边都缺失才算一致（在线付款的记录与 intent 都不带 Customer）。
     describe("兜底关联时核对 Stripe Customer（#1400）", () => {
