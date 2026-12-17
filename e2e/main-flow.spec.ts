@@ -2999,7 +2999,7 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     // #1056：直插一条已读的 newJobAvailable（requester-1 那张 Job），
     // Worker 通知页因此有一条带 Job 标题的通知（现有那条 chatMessage
-    // 仍是 Assignment 编号，#1052 刻意保留）。必须已读：本用例的未读
+    // 自 #1809 起带 jobId，同样显示 Job 标题，#1785）。必须已读：本用例的未读
     // 断言（铃铛 1、[data-unread] 计数 1）都依赖未读只有 chatMessage。
     await pool.query(
       `insert into notifications (id, user_id, kind, params, created_at, read_at)
@@ -3018,8 +3018,8 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL("/worker/notifications");
 
     // #1056：newJobAvailable 那一行插 Job 标题，不出现 jobId 或 UUID
-    // 形态的回落编号。「无 UUID」只对这一行断言：chatMessage 那行仍是
-    // Assignment 编号（#1052 刻意保留）。1280 宽（默认视口）截一张。
+    // 形态的回落编号。「无 UUID」只对这一行断言：chatMessage 那行显示
+    // Job 标题（#1785），这里不做文案断言。1280 宽（默认视口）截一张。
     // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
     const newJobRow = page.locator("ul li").filter({
       hasText: `New job "${jobTitle}" is available to grab.`,

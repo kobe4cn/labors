@@ -383,7 +383,8 @@ describe("新通知 kind（#1778）：Worker 一侧的双语文案", () => {
    * 共用 loader 直测（写法照上面的 evidenceRejected textsOf）：造一个
    * 真实 Job（标题 "Garden tidy-up"），发 Worker 收的四类事件、布尔值
    * 两种取值各一条，另发一条 jobId 不存在的 disputeOpened 验证回落
-   * 编号。返回文案（新的在前 → reverse 后按 publish 顺序）。
+   * 编号，再发一条带 jobId 的 chatMessage（#1785：标题文案与别的通知
+   * 一致）。返回文案（新的在前 → reverse 后按 publish 顺序）。
    */
   async function textsOf(lang: "en" | "zh-CN") {
     vi.resetModules();
@@ -431,6 +432,12 @@ describe("新通知 kind（#1778）：Worker 一侧的双语文案", () => {
       jobId: "job-gone",
       assignmentId: "asg-gone",
     });
+    // #1785：chatMessage 自 #1809 起带 jobId，带标题的文案与别的通知一致。
+    await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      jobId: job.id,
+      assignmentId: "asg-chat",
+    });
     const user: User = {
       id: "worker-1",
       phone: "+64210000002",
@@ -457,6 +464,7 @@ describe("新通知 kind（#1778）：Worker 一侧的双语文案", () => {
       "Your Credential was rejected. Please update it and submit it again.",
       // 取不到标题：回落编号
       'A Dispute has been opened for job "job-gone"; an Operator will decide.',
+      'New chat message on job "Garden tidy-up".',
     ]);
     // 文案里是标题，jobId 不出现。
     for (const text of texts) {
@@ -474,6 +482,7 @@ describe("新通知 kind（#1778）：Worker 一侧的双语文案", () => {
       "你的 Credential 已通过核验。",
       "你的 Credential 已被驳回，请更新后重新提交。",
       "工单「job-gone」已开 Dispute，由运营裁决。",
+      "工单「Garden tidy-up」有新的聊天消息。",
     ]);
     for (const text of texts) {
       expect(text).not.toContain(jobId);
