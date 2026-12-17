@@ -194,9 +194,8 @@ export default function WorkerAutoGrabPage() {
   const navigation = useNavigation();
   // 400 时用 action 回填的 values 渲染（刚填的值），其余时候用 loader 的。
   const filled = actionData?.values ?? loaderValues;
-  const errors = (actionData?.errors ?? {}) as Partial<
-    Record<AutoGrabRuleField, AutoGrabRuleError>
-  >;
+  const errors: Partial<Record<AutoGrabRuleField, AutoGrabRuleError>> =
+    actionData?.errors ?? {};
   const errorFor = (field: AutoGrabRuleField): string | undefined => {
     const code = errors[field];
     return code === undefined ? undefined : t(lang, `worker.autoGrab.error.${code}`);
