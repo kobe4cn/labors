@@ -321,6 +321,13 @@ async function checkSchedulerBuildImports(): Promise<void> {
     files.includes("reencrypt-bank-accounts-cli.js"),
     `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
   );
+  // 一次性迁移任务直接跑这个产物（#1750）：生产镜像没有 drizzle-kit，
+  // 入口被误删时部署流水线就没有执行迁移的通路。
+  check(
+    "build/scheduler/migrate-cli.js 存在",
+    files.includes("migrate-cli.js"),
+    `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
+  );
 
   const offenders: string[] = [];
   const specifiers = new Set<string>();

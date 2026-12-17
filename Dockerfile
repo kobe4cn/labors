@@ -30,5 +30,8 @@ ENV NODE_ENV=production
 COPY ./package.json package-lock.json /app/
 COPY --from=production-dependencies-env /app/node_modules /app/node_modules
 COPY --from=build-env /app/build /app/build
+# 迁移目录整份复制（含 meta/_journal.json）：一次性迁移任务从 WORKDIR /app
+# 跑 build/scheduler/migrate-cli.js，入口按相对路径 drizzle 读迁移（#1750）。
+COPY --from=build-env /app/drizzle /app/drizzle
 WORKDIR /app
 CMD ["npm", "run", "start"]

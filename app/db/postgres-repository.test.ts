@@ -1,4 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Client, Pool } from "pg";
 import {
   afterAll,
@@ -10455,4 +10458,50 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     );
     expect(rows[0].count).toBe("10");
   });
+});
+
+describePg("migrate-cli：连上测试库跑迁移（#1750）", () => {
+  // migrate-cli.ts 有顶层 await，不能 import；照 migrate-cli.test.ts 用 tsx
+  // 子进程跑。迁移目录按相对路径 drizzle 读，cwd 必须是仓库根；环境变量只
+  // 给 PATH / HOME 与显式连接串，不读宿主机 .env。
+  const root = fileURLToPath(new URL("../..", import.meta.url));
+  const runMigrateCli = (databaseUrl: string) => {
+    const result = spawnSync(
+      join(root, "node_modules", ".bin", "tsx"),
+      [join(root, "app", "db", "migrate-cli.ts")],
+      {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 60_000,
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: process.env.HOME ?? "",
+          DATABASE_URL: databaseUrl,
+        },
+      },
+    );
+    if (result.error) throw result.error;
+    return {
+      status: result.status ?? -1,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    };
+  };
+  const expected = {
+    status: 0,
+    stdout: "迁移完成：未跑的迁移已全部执行\n",
+    stderr: "",
+  };
+
+  it(
+    "第一次退出码 0，stdout 恰好一条成功文案；再跑一次仍是 0（幂等）",
+    () => {
+      const databaseUrl = pgTestUrl() ?? "";
+
+      expect(runMigrateCli(databaseUrl)).toEqual(expected);
+      expect(runMigrateCli(databaseUrl)).toEqual(expected);
+    },
+    // 真库上跑两遍迁移（第二遍是空跑），加 advisory lock 排队的余量。
+    120_000,
+  );
 });
