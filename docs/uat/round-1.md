@@ -14,7 +14,7 @@
 
 | 能验 | 不在本轮（原因） |
 |---|---|
-| 手机号加验证码登录（真收短信或取码脚本），新号码选角色；中英文切换；`/account` 显示名；真实收款页 `/requester/jobs/:id/pay`：dev 配 Stripe 测试 key，发布后用测试卡付款，webhook 把单子推进到已付款（第 C 段第 8–10 步） | **Stripe 沙箱后台**：核对这笔 PaymentIntent 要登录 Stripe Dashboard 看 Test mode，本文只验平台侧 |
+| 手机号加验证码登录（真收短信或取码脚本），新号码选角色；中英文切换；`/account` 显示名；真实收款页 `/requester/jobs/:id/pay`：dev 配 Stripe 测试 key，发布后用测试卡付款，webhook 把单子推进到已付款（第 C 段第 8–10 步；Stripe 侧核对见第 10 步，不必登录 Dashboard） | |
 | Requester 发单（含送货类）、费用预览、改价、取消（退款明细）、重新发布 | **Operator 对 Dispute 作出裁决**：证据页目前只读，显示 "Ruling status: Not ruled"，没有裁决按钮 |
 | Worker 浏览、Grab、签到或取货、拍照、提交完工证据、Variation、放弃 | |
 | Requester 验收、打回（必须附照片）、第二次打回转为 Dispute、评分、Favorite / Block | **新建 Recovery**：没有页面能产生 Recovery，本轮用第 K 段的一条命令造一笔，再到页面上处理 |
@@ -254,14 +254,19 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
 
    预期：
    - 下方小结显示 Job price **NZ$200.00**、Service Fee **NZ$10.30**、Total due **NZ$210.30**。
-   - 有一个 "Test payment — no real money will be charged." 提示。
+   - 有一个标题为 **Test payment** 的提示，正文 "This is a test payment — no real money will be charged."。
    - 页面写明 "The worker receives this amount. The Service Fee is charged on top."
 9. 点 **Confirm and pay**［确认并付款］。
    - 预期：进入 "Review your job" 预览页，可以选 **Post at this price**［仍按此价发布］或 **Change price**。
 10. 点 **Post at this price**。
-    - 预期：发布后单子停在 **Awaiting payment**［等待付款］，整页跳到收款页 `/requester/jobs/:id/pay`，三行金额 Job price **NZ$200.00**、Service Fee **NZ$10.30**、合计 **NZ$210.30**（第 4 节的 `stripe listen` 要开着）。
+    - 预期：发布后单子停在 **Awaiting payment**［等待付款］，整页跳到收款页 `/requester/jobs/:id/pay`，三行金额 Job price **NZ$200.00**、Service Fee **NZ$10.30**、**Total due**［合计］ **NZ$210.30**（第 4 节的 `stripe listen` 要开着）。
     - 在卡元素里填测试卡 **`4242 4242 4242 4242`**（有效期填一个将来的日期如 `12 / 34`，CVC 三位、姓名邮编随意；测试卡不会真扣款），点 **Pay now**。
     - 预期：付款通过后 Stripe 整页跳回 Job 详情页；`stripe listen` 把回调转进来、webhook 确认后，刷新详情，状态变为 **Waiting for a worker**［等待接单］，金额 200.00 / 10.30 / 210.30，页面有 "Change price or cancel" 区。Stripe Dashboard 的 Test mode 里能看到这笔 succeeded 的 PaymentIntent。
+    - 不登录 Dashboard 也能在 Stripe 侧核对这笔 PaymentIntent：用测试 key 调 `GET /v1/payment_intents?limit=3`：
+      ```bash
+      curl "https://api.stripe.com/v1/payment_intents?limit=3" -u sk_test_...:
+      ```
+      核对最新一条的 `amount`（分为单位，等于页面合计 NZ$210.30 × 100 = 21030）、`status` 为 `succeeded`、`livemode` 为 `false`、`metadata.jobId` 等于详情页地址 `/requester/jobs/<id>` 里的 id。
     - 不开 `stripe listen`（或 `STRIPE_WEBHOOK_SECRET` 和它打印的对不上）时，单子会一直停在 Awaiting payment。
     - 想验付款失败：换测试卡 `4000 0000 0000 0002`（generic decline）再发一单，页面报错、单子停在 Awaiting payment。
 11. **worker-2**：打开 `http://w2.localhost:5173/worker/jobs`。
