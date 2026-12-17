@@ -23,6 +23,12 @@ import type {
  *   协议、主机、端口（#1358，e2e / smoke 指到本地桩），路径不变。
  *   带密钥的请求不能发到没校验过的地址：apiBase 必须是接线处经
  *   parseApiBaseUrl（app/config/api-base-url.ts）校验过的 URL。
+ * - metadata 的坐标（#1832，2026-12 按上游公开文档核实：addressfinder.nz
+ *   的 Address Metadata API「Response Specification」）：x = 经度、
+ *   y = 纬度，WGS84，字段类型 String。解析成 AddressDetails.coordinates
+ *   的 { lat, lng }（见下面的 coordinatesOf），解析不出来不带坐标，
+ *   地址本身照常返回（ADR 0011：补全是增强，不因坐标退化）。坐标是
+ *   隐私数据：本模块不打日志的照旧，也不下发浏览器（ADR 0017）。
  * - 不在进程内缓存候选、不限流：Web 服务多实例部署，跨请求状态
  *   不能放在进程里。
  */
@@ -165,7 +171,64 @@ function addressDetailsOf(body: unknown): AddressDetails | undefined {
     suburb,
     city: stringFieldOrEmpty(body, "city"),
     postcode: stringFieldOrEmpty(body, "postcode"),
+    coordinates: coordinatesOf(body),
   };
+}
+
+/**
+ * 新西兰（含 Chatham Islands）的大致坐标范围（#1832 验收定下的常量）：
+ * 上游文档不给范围，取能包住新西兰全部地址的边界；Chatham Islands 的
+ * 经度跨过反子午线，落在 -180 到 -175。端点含在范围内。坐标出界的
+ * 实际来源只有上游交换 x / y 或字段坏了，按「没有坐标」处理。
+ */
+const NZ_LATITUDE_MIN = -53;
+const NZ_LATITUDE_MAX = -29;
+const NZ_LONGITUDE_EAST_MIN = 165;
+const NZ_LONGITUDE_EAST_MAX = 180;
+const NZ_LONGITUDE_CHATHAM_MIN = -180;
+const NZ_LONGITUDE_CHATHAM_MAX = -175;
+
+/** 经度落在新西兰的两段范围之一（主岛 165–180，Chatham -180 到 -175）。 */
+function longitudeInNewZealand(lng: number): boolean {
+  return (
+    (lng >= NZ_LONGITUDE_EAST_MIN && lng <= NZ_LONGITUDE_EAST_MAX) ||
+    (lng >= NZ_LONGITUDE_CHATHAM_MIN && lng <= NZ_LONGITUDE_CHATHAM_MAX)
+  );
+}
+
+/**
+ * 从 metadata 响应体取坐标：x 是经度、y 是纬度（WGS84，上游文档的字段
+ * 类型是 String，实际部署也见过 number，两种都接受——解析见 numberField）。
+ * 必须是有限数且落在新西兰范围；缺失、非数字、出界（含上游交换 x / y）
+ * 一律 undefined，地址本身照常返回，补全不因坐标退化（ADR 0011）。
+ */
+function coordinatesOf(body: object): { lat: number; lng: number } | undefined {
+  const lng = numberField(body, "x");
+  const lat = numberField(body, "y");
+  if (
+    lat === undefined ||
+    lng === undefined ||
+    lat < NZ_LATITUDE_MIN ||
+    lat > NZ_LATITUDE_MAX ||
+    !longitudeInNewZealand(lng)
+  ) {
+    return undefined;
+  }
+  return { lat, lng };
+}
+
+/** 读一个可选的坐标字段：数字或数字字符串解析成有限数，其余 undefined。 */
+function numberField(body: object, field: string): number | undefined {
+  const value = (body as Record<string, unknown>)[field];
+  let parsed: number;
+  if (typeof value === "number") {
+    parsed = value;
+  } else if (typeof value === "string") {
+    parsed = Number(value);
+  } else {
+    return undefined;
+  }
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 const RURAL_DELIVERY_SEGMENT = /^RD \d+$/i;

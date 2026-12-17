@@ -343,6 +343,58 @@ describe("/requester/address-lookup action：resolve", () => {
     expect(JSON.stringify(result.data)).not.toContain("Nowhere");
     expect(JSON.stringify(result.data)).not.toContain("Auckland");
   });
+
+  // #1832（ADR 0017）：坐标是隐私数据，不下发浏览器。resolve 的响应逐
+  // 字段拼（不展开 result.address），替身带坐标时两条路径（映射 ok /
+  // unmatched）的响应体都没有 coordinates 键，也没有 lat / lng 的值。
+  it("替身详情带坐标：ok 与 unmatched 的响应体都不含 coordinates、lat / lng 值", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = new FakeAddressLookup(
+      [
+        { id: "pxid-ok", label: "2/15 Queen St, Mount Wellington, Auckland 1062" },
+        { id: "pxid-x", label: "1 Unmapped St, Nowhere, Auckland 1062" },
+      ],
+      {
+        "pxid-ok": {
+          street: "2/15 Queen St",
+          suburb: "Mt Wellington",
+          city: "auckland",
+          postcode: "1062",
+          coordinates: { lat: -36.85, lng: 174.76 },
+        },
+        "pxid-x": {
+          street: "1 Unmapped St",
+          suburb: "Nowhere",
+          city: "Auckland",
+          postcode: "1062",
+          coordinates: { lat: -36.85, lng: 174.76 },
+        },
+      },
+    );
+
+    const ok = (await route.action(
+      actionArgs(lookupForm({ intent: "resolve", id: "pxid-ok" }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+    const unmatched = (await route.action(
+      actionArgs(lookupForm({ intent: "resolve", id: "pxid-x" }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+
+    expect(ok.data).toMatchObject({ status: "ok" });
+    expect(unmatched.data).toMatchObject({ status: "unmatched" });
+    for (const result of [ok, unmatched]) {
+      expect(result.init.status).toBe(200);
+      expect(result.data).not.toHaveProperty("coordinates");
+      expect(result.data).not.toHaveProperty("address.coordinates");
+      const serialized = JSON.stringify(result.data);
+      expect(serialized).not.toContain("coordinates");
+      expect(serialized).not.toContain("-36.85");
+      expect(serialized).not.toContain("174.76");
+    }
+  });
 });
 
 describe("/requester/address-lookup action：Cache-Control", () => {
