@@ -39,7 +39,10 @@ import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import { DEFAULT_TIER_RULES, TIERS } from "../core/tier";
-import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
+import {
+  DEFAULT_AUTO_GRAB_CONFIG,
+  DEFAULT_OPEN_PHASE_CONFIG,
+} from "../core/ports/open-phase";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
 import { outstandingRecovery } from "../core/recovery";
@@ -187,6 +190,7 @@ describePg("迁移", () => {
         "otp_challenges",
         "notifications",
         "open_phase_config",
+        "auto_grab_config",
         "job_open_phases",
         "requester_worker_marks",
         "additional_bonuses",
@@ -2283,6 +2287,83 @@ describePg("open_phase_config 预置（迁移写入）", () => {
       // 预置行必须紧跟着恢复（同一个 finally）：open_phase_config 不进
       // truncateAll，窗口拖长会让并行的别的用例读到空表。
       await repo.saveOpenPhaseConfig({ ...DEFAULT_OPEN_PHASE_CONFIG });
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+// 自动抢单默认配置由迁移写入（#1894），照 open_phase_config 预置那组：
+// 只跑迁移后行就在库里，数值与代码常量 DEFAULT_AUTO_GRAB_CONFIG 完全一致。
+// auto_grab_config 不进 truncateAll，契约用例改过配置要在 finally 还原。
+describePg("auto_grab_config 预置（迁移写入）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  // 直接查表：getAutoGrabConfig 在空表时回落代码常量，经 repo 读
+  // 分不出默认值来自迁移还是回落。
+  const configRows = async () =>
+    (
+      await pool.query(
+        "select id, manual_grab_minutes, daily_cap, min_interval_minutes, min_reliability from auto_grab_config",
+      )
+    ).rows;
+
+  const defaultRow = {
+    id: 1,
+    manual_grab_minutes: DEFAULT_AUTO_GRAB_CONFIG.manualGrabMinutes,
+    daily_cap: DEFAULT_AUTO_GRAB_CONFIG.dailyCap,
+    min_interval_minutes: DEFAULT_AUTO_GRAB_CONFIG.minIntervalMinutes,
+    min_reliability: DEFAULT_AUTO_GRAB_CONFIG.minReliability,
+  };
+
+  it("迁移写入恰好一行默认配置，与 DEFAULT_AUTO_GRAB_CONFIG 一致", async () => {
+    expect(await configRows()).toEqual([defaultRow]);
+    const repo = new PostgresRepository(pool);
+    expect(await repo.getAutoGrabConfig()).toEqual({
+      ...DEFAULT_AUTO_GRAB_CONFIG,
+    });
+  });
+
+  it("truncateAll 不清 auto_grab_config：清空全部业务表后默认配置那一行仍在", async () => {
+    await truncateAll(pool);
+    expect(await configRows()).toEqual([defaultRow]);
+  });
+
+  it("有预置行时 getAutoGrabConfig 不打告警", async () => {
+    const repo = new PostgresRepository(pool);
+    // vite.config.ts 设了 disableConsoleIntercept: true，spy 要换成空实现
+    // 并在结束时恢复，否则错误输出混进 Vitest 自己的报告。
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await repo.getAutoGrabConfig();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("空表回落代码默认值并打一条含「默认」的告警", async () => {
+    const repo = new PostgresRepository(pool);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await pool.query("delete from auto_grab_config");
+      expect(await repo.getAutoGrabConfig()).toEqual({
+        ...DEFAULT_AUTO_GRAB_CONFIG,
+      });
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain("默认");
+    } finally {
+      // 预置行必须紧跟着恢复（同一个 finally）：auto_grab_config 不进
+      // truncateAll，窗口拖长会让并行的别的用例读到空表。
+      await repo.saveAutoGrabConfig({ ...DEFAULT_AUTO_GRAB_CONFIG });
       errorSpy.mockRestore();
     }
   });
