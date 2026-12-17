@@ -1754,7 +1754,7 @@ test.describe.serial("主链路", () => {
     const publishAs = page.getByRole("combobox", { name: "发布名义" });
     await expect(publishAs).toHaveCount(1);
     // 选项按 value 定位、各断言文本：顺序变了、或多了别的 Organization
-    // 选项时测试不该误绿。
+    // 选项时测试不该误红；缺了或文案错了仍会红。
     const personalOption = publishAs.locator('option[value=""]');
     await expect(personalOption).toHaveCount(1);
     await expect(personalOption).toHaveText("以个人名义");
