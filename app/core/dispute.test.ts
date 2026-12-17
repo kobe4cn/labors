@@ -2045,6 +2045,34 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       ]);
     });
 
+    it("confirmVerdict 后查 Requester 一侧收件人失败：确认照常成功，Worker 照发，只记一条日志", async () => {
+      const ctx = await disputedCtx();
+      const { disputes, notifier, repo, clock, assignmentId } = ctx;
+      await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind: "payWorker",
+      });
+      clock.advance(60_000);
+      vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+        new TypeError("db down"),
+      );
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const confirmed = await disputes.confirmVerdict(
+          "operator-finance",
+          assignmentId,
+        );
+        expect(confirmed.confirmedBy).toBe("operator-finance");
+        expect(
+          kindEvents(notifier, "disputeResolved").map((n) => n.userId),
+        ).toEqual(["w1"]);
+        expect(error.mock.calls).toEqual([
+          [`notification disputeResolved ${assignmentId}: TypeError`],
+        ]);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
     it("确认失败不发 disputeResolved：四眼被拒、Rework 裁决不可确认、重复确认都不发", async () => {
       // 四眼原则：同一人确认自己提交的裁决
       const fourEyes = await disputedCtx();

@@ -989,8 +989,8 @@ export interface Disputes {
  * Dispute 门面的站内通知（#1781）：Requester 一侧按 ADR 0007 的
  * recipientsFor 展开（个人发本人、Organization 发发布 Member 或管理员），
  * Worker 另发 workerId。notifier 未注入时整段跳过（10 处既有测试都没传）；
- * 发送骨架见 publishDisputeToEach：publish 失败只记一条日志，不影响
- * 命令结果。
+ * 发送骨架见 publishDisputeToEach：查收件人或 publish 失败都只记日志，
+ * 不影响命令结果（confirmVerdict 此时已动账）。
  */
 async function notifyDisputeEvent(
   notifier: Notifier | undefined,

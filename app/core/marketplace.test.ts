@@ -14371,12 +14371,21 @@ describe("站内通知 disputeOpened（#1781）", () => {
   });
 
   it("48 小时自动 Dispute 的条件更新落空（并发里另一个请求抢先）不发 disputeOpened，推进照常完成", async () => {
-    const { marketplace, clock, repo, notifier } = await rejectedAssignment();
+    const { marketplace, clock, repo, notifier, rejected } =
+      await rejectedAssignment();
     clock.advance(REWORK_WINDOW_MS);
     // 模拟另一个请求抢先改了状态：条件更新落空返回 undefined
-    vi.spyOn(repo, "transitionAssignment").mockResolvedValueOnce(undefined);
+    const transition = vi
+      .spyOn(repo, "transitionAssignment")
+      .mockResolvedValueOnce(undefined);
     await marketplace.advanceToNow();
+    // 确实走到了 48 小时自动 Dispute 的那次条件更新，只是落空
+    expect(transition).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "disputed" }),
+      expect.anything(),
+    );
     expect(disputeEvents(notifier)).toHaveLength(0);
+    expect((await repo.getAssignment(rejected.id))?.status).toBe("rejected");
   });
 
   it("48 小时自动 Dispute 时查 Requester 一侧收件人失败：推进照常完成，Worker 照发，只记一条日志", async () => {

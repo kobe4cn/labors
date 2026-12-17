@@ -12,8 +12,8 @@ import {
 /**
  * 进入 Dispute 的站内通知（#1781）：Requester 一侧按 ADR 0007 的
  * recipientsFor 展开（个人发本人、Organization 发发布 Member 或管理员），
- * Worker 另发 workerId。发送骨架见 publishDisputeToEach：publish 失败
- * 不抛出——raiseDispute 已成功落库，autoDisputeDue 更是在 advanceToNow
+ * Worker 另发 workerId。发送骨架见 publishDisputeToEach：查收件人或
+ * publish 失败都只记日志、不抛出——raiseDispute 已成功落库，autoDisputeDue 更是在 advanceToNow
  * 的锁里，一个收件人失败不能拖垮命令或挡住后面的收件人。
  */
 async function notifyDisputeOpened(
