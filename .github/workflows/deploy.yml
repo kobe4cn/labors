@@ -43,6 +43,10 @@
 # 路径。真实演练等 secret 就绪后做（不要求在本票完成）。
 
 name: 生产部署
+# 运行标题带上回滚的 image_tag（#1862）：回滚运行顶部显示的提交 sha 是当时
+# main 的 HEAD，不是实际部署的镜像；只看提交会把回滚运行误认成那个提交的
+# 部署。表达式只用 format 拼标题，不进任何脚本。
+run-name: ${{ inputs.image_tag != '' && format('生产部署（回滚到 {0}）', inputs.image_tag) || '生产部署' }}
 
 on:
   workflow_dispatch:

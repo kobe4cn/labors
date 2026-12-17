@@ -311,6 +311,21 @@ export function rollbackViolations(text: string): string[] {
   }
   if (!/没有这个 tag[^\n]*\n\s*exit 1$/m.test(text))
     violations.push("查镜像步骤在 ECR 里没有这个 tag 时没有判失败（回滚不代建镜像）");
+  // 条件也要锁住：删掉或写反，回滚就会掉进构建，把 HEAD 的代码打上旧 sha
+  // 推进 IMMUTABLE 仓库，那个 tag 从此被污染。
+  if (
+    !/^ *if \[ -n "\$IMAGE_TAG_INPUT" \]; then\n *echo "ECR 里没有这个 tag/m.test(
+      text,
+    )
+  )
+    violations.push(
+      '查镜像步骤的「没有这个 tag 就中止」没有用 [ -n "$IMAGE_TAG_INPUT" ] 限定在回滚时',
+    );
+  // 回滚运行顶部的提交是 main 的 HEAD，标题里要带上实际部署的 image_tag。
+  if (!/^run-name: [^\n]*inputs\.image_tag/m.test(text))
+    violations.push(
+      "工作流没有 run-name 把 image_tag 带进运行标题（回滚运行认不出部署的是哪个镜像）",
+    );
   return violations;
 }
 
@@ -378,6 +393,10 @@ export function runbookRollbackViolations(text: string): string[] {
     violations.push("回滚一节没有写明范围是 ECR 保留的最近 ecr_keep_images 个镜像");
   if (!flat.includes("image_tag"))
     violations.push("回滚一节没有写用 image_tag 输入旧 sha 重跑工作流");
+  if (!flat.includes("describe-task-definition"))
+    violations.push(
+      "回滚一节没有写怎么查线上实际在跑的镜像 tag（回滚运行顶部的提交不是部署的镜像）",
+    );
   return violations;
 }
 
@@ -750,6 +769,21 @@ describe("部署工作流契约（#1752）", () => {
       "没有这个 tag",
     ],
     [
+      "没有这个 tag 的中止条件写反（正常部署被拦、回滚掉进构建）",
+      workflow.replace(
+        '            if [ -n "$IMAGE_TAG_INPUT" ]; then\n              echo "ECR 里没有这个 tag',
+        '            if [ -z "$IMAGE_TAG_INPUT" ]; then\n              echo "ECR 里没有这个 tag',
+      ),
+      rollbackViolations,
+      "限定在回滚时",
+    ],
+    [
+      "删掉 run-name",
+      workflow.replace(/^run-name: .*\n/m, ""),
+      rollbackViolations,
+      "run-name",
+    ],
+    [
       "不查 rolloutState",
       workflow.replaceAll("rolloutState", "rollout"),
       rolloutCheckViolations,
@@ -824,6 +858,17 @@ describe("部署工作流契约（#1752）", () => {
       ),
       runbookRollbackViolations,
       "ecr_keep_images",
+    ],
+    [
+      "runbook 回滚节不写怎么查线上镜像",
+      replaceInSection(
+        runbook,
+        RUNBOOK_ROLLBACK_HEADING,
+        "describe-task-definition",
+        "查任务定义",
+      ),
+      runbookRollbackViolations,
+      "线上实际在跑的镜像",
     ],
     [
       "runbook 破坏性迁移节银行账号加密链接目标改错",
