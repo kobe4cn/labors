@@ -940,9 +940,6 @@ export default function RequesterNewJobPage() {
                   {/* 送达候选 id（#1834）：与取货的 addressLookupId 同一口径
                       ——选中候选后随表单提交，发布时服务端按它回查详情、
                       一致才存送达坐标；手改任一送达字段 onChange 已清空。 */}
-                  {/* 送达候选 id（#1834）：与取货的 addressLookupId 同一口径
-                      ——选中候选后随表单提交，发布时服务端按它回查详情、
-                      一致才存送达坐标；手改任一送达字段 onChange 已清空。 */}
                   <input
                     type="hidden"
                     name="dropoffLookupId"
