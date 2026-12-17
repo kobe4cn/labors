@@ -174,6 +174,21 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
         : { ok: false, reason: "badParams" };
     }
+    // 自动抢单的两个 kind（#1951）：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString）对称。
+    case "autoGrabbed": {
+      // jobId 与 assignmentId 决定点击后跳到哪张 Assignment，缺了就没有
+      // 可信的详情，按坏行跳过，不编造半截事件。
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "autoGrabPaused":
+      // 没有 params（不带 Reliability 分数等业务数据，#1951），直接 ok。
+      return { ok: true, event: { kind: row.kind } };
     default:
       // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新
       // kind）：认不出就是坏行，跳过并记日志，不静默返回 undefined 事件。

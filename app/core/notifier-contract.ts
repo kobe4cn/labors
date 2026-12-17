@@ -194,6 +194,32 @@ export function notifierContract(
         },
         expected: { kind: "assignmentAbandonedExpired", jobId: "job-ab2", assignmentId: "a-ab2" },
       },
+      // 自动抢单的两个 kind（#1951）：autoGrabbed 只留 jobId 与
+      // assignmentId；autoGrabPaused 没有 params，多余的分数、地址、
+      // 电话一概不落库（#27 的红线）。
+      {
+        kind: "autoGrabbed",
+        event: {
+          kind: "autoGrabbed",
+          jobId: "job-ag1",
+          assignmentId: "a-ag1",
+          price: 120,
+          street: "12 Kelvin Grove",
+          phone: "0210000002",
+        },
+        expected: { kind: "autoGrabbed", jobId: "job-ag1", assignmentId: "a-ag1" },
+      },
+      {
+        kind: "autoGrabPaused",
+        event: {
+          kind: "autoGrabPaused",
+          score: 62,
+          threshold: 80,
+          street: "12 Kelvin Grove",
+          phone: "0210000002",
+        },
+        expected: { kind: "autoGrabPaused" },
+      },
     ] as const;
 
     it.each(strippedCases)(
@@ -285,6 +311,16 @@ export function notifierContract(
         kind: "assignmentAbandonedExpired",
         label: "assignmentId 是 null",
         event: { kind: "assignmentAbandonedExpired", jobId: "job-ab2", assignmentId: null },
+      },
+      {
+        kind: "autoGrabbed",
+        label: "缺 jobId",
+        event: { kind: "autoGrabbed", assignmentId: "a-ag1" },
+      },
+      {
+        kind: "autoGrabbed",
+        label: "assignmentId 是 null",
+        event: { kind: "autoGrabbed", jobId: "job-ag1", assignmentId: null },
       },
     ] as const;
 
