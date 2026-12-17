@@ -1551,6 +1551,12 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
     async raiseDispute(requesterId, claimId, input) {
       // 校验全部完成（归属、状态、质保期、未重复）后才碰存储：被挡下时
       // 不上传照片、不写记录（失败路径不留副作用）。
+      // claimId 是不可信输入：形状不合法（含非字符串，如 Symbol——拼进
+      // 错误消息的模板字符串会抛 TypeError）直接按 not found 拒，消息里
+      // 不插值原始值。
+      if (!isPlausibleId(claimId)) {
+        throw new WarrantyClaimAccessError("claim", "<invalid>");
+      }
       const claim = await store.get(claimId);
       // 归属判断只比 Claim 存的 requesterId（组织单存的是 orgId，ADR
       // 0007）：onBehalfOf 的成员关系解析在命令层（requesterIdFor），到

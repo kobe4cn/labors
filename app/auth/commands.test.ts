@@ -5517,18 +5517,7 @@ describe("质保期 Dispute 命令（#1334）", () => {
     },
   );
 
-  // nonStrings 是为「字符串字段」设计的用例集：Symbol 那条在 core 拼
-  // AccessError 消息时才抛 TypeError（不是校验层挡的），照 dispute.test.ts
-  // 对数字 42 的先例按 value 过滤，并锁住过滤后仍有用例。
-  const rejectedNonStringIds = nonStrings.filter(
-    ({ value }) => typeof value !== "symbol",
-  );
-  it("nonStrings 过滤掉 Symbol 后仍非空（否则下面的 it.each 空过）", () => {
-    expect(rejectedNonStringIds.length).toBeGreaterThan(0);
-    expect(rejectedNonStringIds.length).toBeLessThan(nonStrings.length);
-  });
-
-  it.each(rejectedNonStringIds)(
+  it.each(nonStrings)(
     "claimId 不是字符串（$label）：not found 且不落库（验收标准 2）",
     async ({ value }) => {
       const ctx = await refusedClaimCtx();
