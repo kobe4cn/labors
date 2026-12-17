@@ -1212,3 +1212,76 @@ describe("supportedLang × 恶意输入用例集", () => {
     expect(supportedLang("zh-CN")).toBe("zh-CN");
   });
 });
+
+describe("地区旗 emoji 被拒（#1513）", () => {
+  // 英格兰旗 = 黑旗 U+1F3F4 + tag 序列（gbeng）+ 结尾 U+E007F：夹带的
+  // 是 tag 字符（落在 INVISIBLE_TAG_CHARS 的 U+E0020–U+E007F 区间），五
+  // 类接这份清单的文字校验一律拒——这是 #1513 的决定（tag 字符一律拒，
+  // 不为旗帜 emoji 开例外，见 invisible-chars.ts 的注释），不是 bug。
+  const ENGLAND_FLAG =
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+
+  it("表单文字：parseStrictText 报 invalidCharacters", () => {
+    expect(parseStrictText(ENGLAND_FLAG, 80)).toEqual({
+      error: "invalidCharacters",
+    });
+  });
+
+  it("表单文字：parseFreeText 报 invalidCharacters", () => {
+    expect(parseFreeText(ENGLAND_FLAG, 1000)).toEqual({
+      error: "invalidCharacters",
+    });
+  });
+
+  it("Organization 名称：返回 false", () => {
+    expect(isValidOrganizationName(ENGLAND_FLAG)).toBe(false);
+  });
+
+  it("银行流水号：抛 PayoutResultInputError", () => {
+    expect(() => parseBankReference(ENGLAND_FLAG)).toThrow(
+      PayoutResultInputError,
+    );
+  });
+
+  it("显示名：报 invalidCharacters", () => {
+    expect(parseDisplayName(ENGLAND_FLAG)).toEqual({
+      error: "invalidCharacters",
+    });
+  });
+
+  it("收款账户名：校验失败", () => {
+    expect(parseBankAccountName(ENGLAND_FLAG)).toEqual({ ok: false });
+  });
+
+  // 区域指示符旗帜（🇳🇿，U+1F1F3 U+1F1FF）不含 tag 字符，不在拒绝集
+  // 里：含它的正常文字五类照常放行（防正则写宽误伤，照「🥝」放行用例
+  // 的写法）。
+  const NZ_FLAG = "\u{1F1F3}\u{1F1FF}";
+
+  it("放行：含 🇳🇿 的表单文字（strict 与 free）原样保留", () => {
+    const value = `Job in ${NZ_FLAG} Christchurch`;
+    expect(parseStrictText(value, 80)).toEqual({ text: value });
+    expect(parseFreeText(value, 1000)).toEqual({ text: value });
+  });
+
+  it("放行：含 🇳🇿 的 Organization 名称", () => {
+    expect(isValidOrganizationName(`Kiwi ${NZ_FLAG} Ltd`)).toBe(true);
+  });
+
+  it("放行：含 🇳🇿 的银行流水号原样保留", () => {
+    expect(parseBankReference(`TRF-${NZ_FLAG}-1`)).toBe(`TRF-${NZ_FLAG}-1`);
+  });
+
+  it("放行：含 🇳🇿 的显示名", () => {
+    expect(parseDisplayName(`Aotearoa ${NZ_FLAG}`)).toEqual({
+      value: `Aotearoa ${NZ_FLAG}`,
+    });
+  });
+
+  it("放行：含 🇳🇿 的收款账户名", () => {
+    expect(parseBankAccountName(`Kiwi ${NZ_FLAG} fruit`)).toEqual({
+      ok: true,
+      value: `Kiwi ${NZ_FLAG} fruit`,
+    });
+  });
+});

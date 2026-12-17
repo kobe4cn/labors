@@ -11,6 +11,7 @@ import {
   emptyAndLong,
   fullWidthDigits,
   invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   slashBackslash,
@@ -209,6 +210,12 @@ describe("normalizeDeliveryFields 的 cargoSize（#474）", () => {
   // U+FFFD）一律 deliveryFieldInvalid——含开头的 U+FEFF（trim 会当空白
   // 吃掉，校验必须查 trim 前的原串）。
   it.each(invisibleAndBidi)("$label：deliveryFieldInvalid", ({ value }) =>
+    expectRejectedWith(withField("cargoSize", value), "cargoSize", "deliveryFieldInvalid"),
+  );
+
+  // #1767 部分后半：不可见格式字符与 tag 字符（#1676）与名称字段接同一
+  // 份 INVISIBLE_FORMATTING_RE，同样 deliveryFieldInvalid。
+  it.each(invisibleFormatting)("$label：deliveryFieldInvalid", ({ value }) =>
     expectRejectedWith(withField("cargoSize", value), "cargoSize", "deliveryFieldInvalid"),
   );
 

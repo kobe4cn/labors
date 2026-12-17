@@ -4,7 +4,7 @@
 // 字段（Service Area 照旧按它判断），不在这里校验；所需 Equipment 照
 // 旧可以为空（#381）。报错文案不带输入值（隐私与注入面）。
 
-import { NAME_INVISIBLE } from "./display-name";
+import { INVISIBLE_FORMATTING_RE, NAME_INVISIBLE } from "./display-name";
 import { normalizeJobAddress, type JobAddress } from "./job-address";
 import {
   PublishJobRejectedError,
@@ -85,11 +85,16 @@ function normalizeCargoSize(raw: unknown): string {
   if (typeof raw !== "string") {
     invalid("cargoSize");
   }
-  // 零宽 / 双向字符查 trim 前的原串（#475 审查意见）：开头的 U+FEFF 会被
+  // 零宽 / 双向字符与不可见格式字符（含 tag 字符，#1767 接共用清单）查
+  // trim 前的原串（#475 审查意见）：开头的 U+FEFF、U+2028 / U+2029 会被
   // trim 当空白吃掉，只查 trim 后的串会漏。单独的代理字符（PG 的 jsonb
   // 会静默存成 U+FFFD）另用 isWellFormed 挡、成对的合法，写法与
   // app/core/credential-type.ts 的名称校验同款。
-  if (NAME_INVISIBLE.test(raw) || !raw.isWellFormed()) {
+  if (
+    NAME_INVISIBLE.test(raw) ||
+    INVISIBLE_FORMATTING_RE.test(raw) ||
+    !raw.isWellFormed()
+  ) {
     invalid("cargoSize");
   }
   const value = raw.trim();
