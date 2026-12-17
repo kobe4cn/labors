@@ -25,6 +25,7 @@ import type {
 import type {
   Assignment,
   AssignmentPrecondition,
+  AutoGrabRule,
   Category,
   CompletionEvidence,
   CreateCategoryResult,
@@ -139,6 +140,7 @@ type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
 type WorkerBankAccountRow = typeof schema.workerBankAccounts.$inferSelect;
+type AutoGrabRuleRow = typeof schema.autoGrabRules.$inferSelect;
 /** 普通读取的行类型（#1463）：只取掩码展示需要的列，不含密文和明文。 */
 type WorkerBankAccountMaskedRow = Pick<
   typeof schema.workerBankAccounts.$inferSelect,
@@ -775,6 +777,28 @@ function workerBankAccountForPayoutFromRow(
     ),
     updatedAt: new Date(row.updatedAt),
   };
+}
+
+/**
+ * auto_grab_rules 行到 AutoGrabRule（#1905）：两个 jsonb 数组复制成新
+ * 数组返回；maxDistanceKm 为 NULL 时不放键（同 workerProfileFromRow 的
+ * 可空列约定，契约用 toEqual 比对）。
+ */
+function autoGrabRuleFromRow(row: AutoGrabRuleRow): AutoGrabRule {
+  const rule: AutoGrabRule = {
+    workerId: row.userId,
+    categoryIds: [...row.categoryIds],
+    areaMode: row.areaMode,
+    minPriceCents: row.minPriceCents,
+    days: [...row.days],
+    startTime: row.startTime,
+    endTime: row.endTime,
+    dailyCap: row.dailyCap,
+    minIntervalMinutes: row.minIntervalMinutes,
+    enabled: row.enabled,
+  };
+  if (row.maxDistanceKm !== null) rule.maxDistanceKm = row.maxDistanceKm;
+  return rule;
 }
 
 /** worker_credentials 行到 WorkerCredential：可空字段 undefined 化。 */
@@ -3045,6 +3069,72 @@ export class PostgresRepository implements Repository {
       .from(schema.workerBankAccounts)
       .orderBy(schema.workerBankAccounts.userId);
     return rows.map(workerBankAccountForPayoutFromRow);
+  }
+
+  async getAutoGrabRule(workerId: string): Promise<AutoGrabRule | undefined> {
+    // 同 getWorkerProfile / getWorkerBankAccount（#325）：路由 / 表单传来
+    // 的 userId 先过形状检查，非法形状按不存在处理、不查库。
+    if (!isPlausibleUserId(workerId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.autoGrabRules)
+      .where(eq(schema.autoGrabRules.userId, workerId));
+    return rows.length === 0 ? undefined : autoGrabRuleFromRow(rows[0]);
+  }
+
+  async saveAutoGrabRule(rule: AutoGrabRule): Promise<void> {
+    // 形状非法的 userId 不查库（同 getAutoGrabRule），也不把非法原串拼进
+    // 错误信息。
+    if (!isPlausibleUserId(rule.workerId)) {
+      throw new Error("saveAutoGrabRule: user not found");
+    }
+    const updatedAt = new Date();
+    try {
+      // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveWorkerBankAccount）。
+      // maxDistanceKm 一律 ?? null：整行覆盖，serviceArea 时要能清掉旧值。
+      await this.db
+        .insert(schema.autoGrabRules)
+        .values({
+          userId: rule.workerId,
+          categoryIds: rule.categoryIds,
+          areaMode: rule.areaMode,
+          maxDistanceKm: rule.maxDistanceKm ?? null,
+          minPriceCents: rule.minPriceCents,
+          days: rule.days,
+          startTime: rule.startTime,
+          endTime: rule.endTime,
+          dailyCap: rule.dailyCap,
+          minIntervalMinutes: rule.minIntervalMinutes,
+          enabled: rule.enabled,
+          updatedAt,
+        })
+        .onConflictDoUpdate({
+          target: schema.autoGrabRules.userId,
+          set: {
+            categoryIds: rule.categoryIds,
+            areaMode: rule.areaMode,
+            maxDistanceKm: rule.maxDistanceKm ?? null,
+            minPriceCents: rule.minPriceCents,
+            days: rule.days,
+            startTime: rule.startTime,
+            endTime: rule.endTime,
+            dailyCap: rule.dailyCap,
+            minIntervalMinutes: rule.minIntervalMinutes,
+            enabled: rule.enabled,
+            updatedAt,
+          },
+        });
+    } catch (error) {
+      if (
+        isForeignKeyViolationOn(error, "auto_grab_rules_user_id_users_id_fk")
+      ) {
+        // 只带 userId，不挂原错误作 cause：DrizzleQueryError 的 message /
+        // stack 带查询参数（同 saveWorkerBankAccount 的红线）。
+        throw new Error(`saveAutoGrabRule: user ${rule.workerId} not found`);
+      }
+      // 其余写库错误同样剥离查询参数（同 saveWorkerBankAccount）。
+      throw redactedDbError("saveAutoGrabRule", error);
+    }
   }
 
   async claimJobPush(input: {

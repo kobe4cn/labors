@@ -20,6 +20,7 @@ import {
   type StubRefundRequest,
 } from "./support/external-api-stub";
 import { login } from "./support/login";
+import { fullPageScreenshot } from "./support/screenshot";
 
 const REQUESTER_PHONE = "+64210000001";
 
@@ -228,7 +229,7 @@ async function expectNoFurtherRefunds(
   expect(await refundRequestsFor(paymentIntent)).toEqual(refunds);
 }
 
-test("取消后退款：详情页取消 → 推进一次 → Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee 两笔退款，详情页显示已退款；再推进不重复退款（#1573）", async ({
+test("取消后退款：详情页取消先显示 Refund processing → 推进一次 → Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee 两笔退款，详情页显示 Refunded；再推进不重复退款（#1573、#1875）", async ({
   page,
 }) => {
   const job = await publishE2eJob(
@@ -249,9 +250,34 @@ test("取消后退款：详情页取消 → 推进一次 → Stripe 桩按这张
     dialog.getByRole("heading", { name: "Cancel this job" }),
   ).toBeVisible();
   await dialog.getByRole("button", { name: "Cancel job" }).click();
+  // 账本记了退款分录、网关还没退（调度没推进）：显示「Refund
+  // processing」和应退金额，不显示「Refunded」（#1875）。
+  const processingHeading = page.getByRole("heading", {
+    name: "Refund processing",
+    exact: true,
+  });
+  await expect(processingHeading).toHaveCount(1);
+  await expect(processingHeading).toBeVisible();
   await expect(
     page.getByRole("heading", { name: "Refunded", exact: true }),
-  ).toHaveCount(1);
+  ).toHaveCount(0);
+  // 两行应退金额与说明句。
+  const processingCard = processingHeading.locator("..");
+  await expect(
+    processingCard.getByText("Job price", { exact: true }).locator(".."),
+  ).toContainText(nzd(paid.price));
+  await expect(
+    processingCard.getByText("Service Fee", { exact: true }).locator(".."),
+  ).toContainText(nzd(paid.fee));
+  await expect(
+    processingCard.getByText(
+      "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
+    ),
+  ).toBeVisible();
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-flow-1875-1-cancel-refund-processing-desktop-en.png",
+  );
   await expect(statusBadge(page, "Cancelled")).toBeVisible();
 
   // 取消本身不碰 Stripe：服务进程收款开关关着，推进之前桩上这张单的
@@ -275,10 +301,18 @@ test("取消后退款：详情页取消 → 推进一次 → Stripe 桩按这张
   );
 
   // 重新加载详情页：徽章 Cancelled，「Refunded」卡片两行金额与退款请求
-  // 一致（Job 价格、Service Fee 分开两行，ADR 0004）。
+  // 一致（Job 价格、Service Fee 分开两行，ADR 0004）；退款已派发，
+  // 「Refund processing」区不再出现（#1875）。
   await page.reload();
   await expect(statusBadge(page, "Cancelled")).toBeVisible();
   await expectRefundCardRows(page, securedRefund, feeRefund);
+  await expect(
+    page.getByRole("heading", { name: "Refund processing", exact: true }),
+  ).toHaveCount(0);
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-flow-1875-2-cancel-refunded-desktop-en.png",
+  );
   await expect(
     page.getByRole("button", { name: "Cancel job" }),
   ).toHaveCount(0);
@@ -348,4 +382,10 @@ test("过期后退款：开工时间到点 → 推进一次 → Job 过期，Str
   await openJobDetailFromMyJobs(page, job);
   await expect(statusBadge(page, "Expired")).toBeVisible();
   await expectRefundCardRows(page, securedRefund, feeRefund);
+  // 一次推进同时完成过期与退款派发：e2e 里看不到处理中状态，只在推进
+  // 后断言没有「Refund processing」（#1875；处理中的显示由 loader /
+  // 渲染单元用例覆盖）。
+  await expect(
+    page.getByRole("heading", { name: "Refund processing", exact: true }),
+  ).toHaveCount(0);
 });

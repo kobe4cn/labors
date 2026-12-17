@@ -180,6 +180,7 @@ import {
   OrganizationAdminRequiredError,
   OrganizationMemberNotFoundError,
   OrganizationValidationError,
+  PaymentMethodChangedError,
   PaymentMethodSetupRejectedError,
   PhoneNotRegisteredError,
   RequesterRoleRequiredError,
@@ -280,6 +281,12 @@ export interface Commands {
    * onBehalfOf 时以 Organization 名义（同上）。
    */
   cancelJob(jobId: string, opts?: OnBehalfOfOpts): Promise<Job>;
+  /**
+   * Requester 隐藏自己支付失败的单（#1413）：只从列表里消失，详情页
+   * 与付款记录保留；onBehalfOf 时以 Organization 名义（同上，须为
+   * Member）。角色限 requester（同 cancelJob）。
+   */
+  hideJob(jobId: string, opts?: OnBehalfOfOpts): Promise<void>;
   /**
    * Requester 打回 Assignment 的完工（#102）：evidenceSubmitted → rejected，
    * 第二次打回 → disputed。理由必填、照片至少一张。
@@ -766,8 +773,9 @@ export interface Commands {
 /**
  * core 的 Organization 错误映射成 HTTP 状态（#185 上选 A）：校验错
  * 400；角色 / 管理员错 403；查无此手机号 / 此 Member 404；重复成员 /
- * 最后一个管理员 409。其余错误原样抛出（含外键冲突 23503 一类数据库
- * 错误，不在这一层转成业务错误）。
+ * 最后一个管理员 / 解绑撞上并发替换付款方式（#1389，提示刷新后重试）
+ * 409。其余错误原样抛出（含外键冲突 23503 一类数据库错误，不在这一层
+ * 转成业务错误）。
  */
 function organizationErrorResponse(error: unknown): unknown {
   if (error instanceof OrganizationValidationError) {
@@ -792,7 +800,9 @@ function organizationErrorResponse(error: unknown): unknown {
   }
   if (
     error instanceof OrganizationMemberExistsError ||
-    error instanceof LastOrganizationAdminError
+    error instanceof LastOrganizationAdminError ||
+    // 解绑付款方式撞上并发替换（#1389）：状态已过期，调用方刷新后重试。
+    error instanceof PaymentMethodChangedError
   ) {
     return data(null, { status: 409 });
   }
@@ -1360,6 +1370,10 @@ export function commandsFor(
     async cancelJob(jobId, opts) {
       denyIfNot("requester");
       return marketplace.cancelJob(await requesterIdFor(opts), jobId);
+    },
+    async hideJob(jobId, opts) {
+      denyIfNot("requester");
+      return marketplace.hideJob(await requesterIdFor(opts), jobId);
     },
     async reject(assignmentId, input, opts) {
       denyIfNot("requester");

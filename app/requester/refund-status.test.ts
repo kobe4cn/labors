@@ -1,0 +1,89 @@
+// refundLineDisplay（#1875）：详情页退款区一行按网关结果显示
+// Refunded / Refund processing 的金额拆分。写法同 cancel-settlement.test.ts
+// 的「refundCardAmounts（#1872）」。
+import { describe, expect, it } from "vitest";
+
+import type { GatewayRefundRecord, GatewayRefundShortfallRecord } from "../core/ports/ledger";
+
+import { refundLineDisplay } from "./refund-status";
+
+describe("refundLineDisplay（#1875）", () => {
+  const refund = (overrides?: Partial<GatewayRefundRecord>): GatewayRefundRecord => ({
+    ledgerEntryId: "refund-price",
+    jobId: "job-1",
+    paymentIntentId: "pi_1",
+    amount: 12000,
+    reference: "re_1",
+    ...overrides,
+  });
+  const shortfall = (
+    overrides?: Partial<GatewayRefundShortfallRecord>,
+  ): GatewayRefundShortfallRecord => ({
+    ledgerEntryId: "refund-price",
+    jobId: "job-1",
+    paymentIntentId: "pi_1",
+    entryAmount: 12000,
+    refundedAmount: 0,
+    shortfall: 12000,
+    ...overrides,
+  });
+
+  it("无网关记录：全部显示为处理中，不显示 Refunded", () => {
+    expect(refundLineDisplay(12000)).toEqual({
+      refundedCents: 0,
+      processingCents: 12000,
+    });
+  });
+
+  it("有网关退款、金额等于应退：全部显示 Refunded", () => {
+    expect(refundLineDisplay(12000, refund())).toEqual({
+      refundedCents: 12000,
+      processingCents: 0,
+    });
+  });
+
+  it("有网关退款、金额小于应退（写 refund 成功、写 shortfall 失败）：差额也显示为处理中", () => {
+    expect(refundLineDisplay(12000, refund({ amount: 11000 }))).toEqual({
+      refundedCents: 11000,
+      processingCents: 1000,
+    });
+  });
+
+  it("有 refund + shortfall（部分退款封顶，#1036）：已退部分 Refunded、差额处理中", () => {
+    expect(
+      refundLineDisplay(12000, refund({ amount: 9000 }), shortfall({
+        entryAmount: 12000,
+        refundedAmount: 9000,
+        shortfall: 3000,
+      })),
+    ).toEqual({ refundedCents: 9000, processingCents: 3000 });
+  });
+
+  it("只有 shortfall、refundedAmount 为 0（可退余额为 0）：全部处理中", () => {
+    expect(refundLineDisplay(12000, undefined, shortfall())).toEqual({
+      refundedCents: 0,
+      processingCents: 12000,
+    });
+  });
+
+  it("网关退款金额大于应退：已退封顶为应退金额，处理中为 0（#1875 验收补）", () => {
+    expect(refundLineDisplay(12000, refund({ amount: 15000 }))).toEqual({
+      refundedCents: 12000,
+      processingCents: 0,
+    });
+  });
+
+  it("refund 与 shortfall 金额不一致时以 shortfall.refundedAmount 为准（#1875 验收补）", () => {
+    expect(
+      refundLineDisplay(
+        12000,
+        refund({ amount: 9000 }),
+        shortfall({ refundedAmount: 8000 }),
+      ),
+    ).toEqual({ refundedCents: 8000, processingCents: 4000 });
+  });
+
+  it("0 元行（没有退款分录的 Service Fee）：两格都是 0，不显示处理中", () => {
+    expect(refundLineDisplay(0)).toEqual({ refundedCents: 0, processingCents: 0 });
+  });
+});

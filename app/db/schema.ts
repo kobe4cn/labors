@@ -24,6 +24,7 @@ import type { NotificationEvent } from "../core/ports";
 import type { RequesterMarkKind } from "../core/ports/open-phase";
 import type {
   AssignmentStatus,
+  AutoGrabRule,
   CategoryEvidenceType,
   CategorySnapshot,
   CompletionEvidence,
@@ -1152,6 +1153,49 @@ export const workerBankAccounts = pgTable("worker_bank_accounts", {
   accountNumberMasked: text("account_number_masked").notNull(),
   updatedAt: at("updated_at"),
 });
+
+/**
+ * Worker 的 Auto-Grab Rule（#1905，ADR 0014，GLOSSARY「Auto-Grab Rule」）：
+ * 每个 Worker 至多一条，按 user_id 覆盖保存（upsert）。独立于
+ * worker_profiles（没填资料的 Worker 也要能先存规则）。category_ids /
+ * days 存 jsonb 数组：Category 的存在性与资格、时段格式、与平台上限的
+ * 关系由后续票的命令层校验，这里只兜底枚举与非负；业务校验不在仓库做。
+ */
+export const autoGrabRules = pgTable(
+  "auto_grab_rules",
+  {
+    userId: text("user_id")
+      .primaryKey()
+      .references(() => users.id),
+    categoryIds: jsonb("category_ids").$type<string[]>().notNull(),
+    // 地区条件：沿用 Worker 资料的 Service Area，或按最大距离
+    // （max_distance_km 只在 maxDistance 时非 NULL）。
+    areaMode: text("area_mode").$type<AutoGrabRule["areaMode"]>().notNull(),
+    maxDistanceKm: integer("max_distance_km"),
+    minPriceCents: integer("min_price_cents").notNull(),
+    // 0=周日 … 6=周六，Pacific/Auckland 本地。
+    days: jsonb("days").$type<number[]>().notNull(),
+    // "HH:MM" 定长的 Pacific/Auckland 本地墙钟（24 小时制）。
+    startTime: text("start_time").notNull(),
+    endTime: text("end_time").notNull(),
+    dailyCap: integer("daily_cap").notNull(),
+    minIntervalMinutes: integer("min_interval_minutes").notNull(),
+    enabled: boolean("enabled").notNull().default(false),
+    updatedAt: at("updated_at"),
+  },
+  (table) => [
+    check(
+      "auto_grab_rules_area_mode_check",
+      sql`${table.areaMode} in ('serviceArea', 'maxDistance')`,
+    ),
+    check("auto_grab_rules_min_price_check", sql`${table.minPriceCents} >= 0`),
+    check("auto_grab_rules_daily_cap_check", sql`${table.dailyCap} >= 0`),
+    check(
+      "auto_grab_rules_min_interval_check",
+      sql`${table.minIntervalMinutes} >= 0`,
+    ),
+  ],
+);
 
 /**
  * 新 Job 推送记录（#648）：一个 Worker 对一个 Job 至多推一次，

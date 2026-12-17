@@ -142,6 +142,13 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Organization 名义的单在页头显示归属组织（#767 拆 2+3）：按术语表
   // Organization 当专有词（写法同 zh-CN/operator-job-detail.ts）。
   "requester.jobDetail.organizationLabel": "Organization",
+  // 详情页的取货 / 送达地址行（#1890 拆 1/2，同 en）：只显示四字段地址，
+  // 不显示坐标（ADR 0017）。译名同 requester.postJob.section.pickupAddress
+  // 与 worker.assignment.dropoffAddress。
+  "requester.jobDetail.pickupAddress": "取货地址",
+  // 非送货类的地址行标签（没有取货的概念）。
+  "requester.jobDetail.address": "地址",
+  "requester.jobDetail.dropoffAddress": "送达地址",
   // 价格卡的合计行（#695 决定 Q1=A，同 en）：待付款、支付失败的单还没
   // 扣款，合计行写明；其余状态用 common.price.total。
   "requester.jobDetail.totalAwaitingPayment": "合计（待付款）",
@@ -231,6 +238,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "工人已签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
+  // 退款已提交、网关还没退（或差额没退出去）的区（#1875）。
+  "requester.jobDetail.refundProcessing.title": "退款处理中",
+  "requester.jobDetail.refundProcessing.note":
+    "退款已提交，通常几分钟到几个工作日到账。",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；分行展示，不加合计
   // （ADR 0004 第 4 条）。

@@ -64,6 +64,21 @@ export class PaymentLimitExceededError extends Error {
 }
 
 /**
+ * hideJob 因「Job 不是本人名下的、不存在或状态不是 paymentFailed」拒绝
+ * （#1413，#695 决定 Q2=A：支付失败的单只读、可隐藏，重试走重新发布）：
+ * 写 hiddenAt 之前抛，Job 不动。重复隐藏已隐藏的单不算这条——那是幂等
+ * 成功，返回 false 时按状态确认后再决定。
+ */
+export class JobNotHideableError extends Error {
+  readonly jobId: string;
+  constructor(jobId: string) {
+    super(`job ${jobId} is not hideable`);
+    this.name = "JobNotHideableError";
+    this.jobId = jobId;
+  }
+}
+
+/**
  * 支付失败的原因码白名单（#1125，ADR 0010）：failJobPayment 只接受这
  * 三个机器码，网关的原始 error.message 与发卡行的原始 declineCode 不
  * 入库、不进日志。#524 通知管理员要用其中的 requires_action。
@@ -449,6 +464,16 @@ export interface JobCommands {
    * 成功。
    */
   cancelJob(requesterId: string, jobId: string): Promise<Job>;
+  /**
+   * 该 Job 的 Requester 隐藏支付失败的单（#1413，#695 决定 Q2=A）：
+   * 经 repo.hideFailedJob 写 hiddenAt（时间取 marketplace 时钟），不
+   * 动账本、不调网关、不发通知——隐藏只是列表过滤的标记，付款记录
+   * 原样保留，晚到的成功 webhook 仍可经 recoverFailedJobPayment 转回
+   * open。重试付款不支持：要继续就重新发布新单。重复隐藏已隐藏的单
+   * 是幂等成功；状态不是 paymentFailed、不是本人名下或不存在的 Job
+   * 抛 JobNotHideableError（写 hiddenAt 之前抛，Job 不变）。
+   */
+  hideJob(requesterId: string, jobId: string): Promise<void>;
   /**
    * 该 Job 的 Requester 在 Grab 前改价（#390）：加价先向网关补付
    * （价差 + Service Fee 差额），降价退还差额（#24 前只记账）；
@@ -987,6 +1012,14 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           });
           await repo.setJobPaymentIntent(job.id, intent.id);
         } catch (err) {
+          // 原因为空、没有 intent 的 paymentFailed（#1342）：try 同时包
+          // 住 createPaymentIntent 与 setJobPaymentIntent，create 成功或
+          // 超时后本地报错时，Stripe 端可能已有这条 intent。但在线 intent
+          // 不带 confirm，只能在付款页用 clientSecret 确认，而全仓只有
+          // 付款页下发 clientSecret：Job 已不是 pendingPayment、或记录没有
+          // intent 时付款页 302 回详情页，intent 不会被确认、收不到
+          // succeeded。真收到时走 payment-fallback-mismatch 告警、人工
+          // 对账（#1342）。
           await failAfterGatewayError(job.id, undefined);
           throw err;
         }
@@ -1186,6 +1219,34 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new Error(`job ${jobId} is no longer open`);
       }
       return cancelled;
+    },
+
+    async hideJob(requesterId, jobId) {
+      // 校验都在写 hiddenAt 之前：不存在的、别人的、状态不对的单一律
+      // JobNotHideableError，Job 与付款记录都不动（hideFailedJob 只在
+      // 「paymentFailed 且未隐藏」时写入，所以校验靠它兜底，这里把
+      // 明确的拒绝先抛出来）。
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        throw new JobNotHideableError(jobId);
+      }
+      if (job.requesterId !== requesterId) {
+        throw new JobNotHideableError(jobId);
+      }
+      const hidden = await repo.hideFailedJob(jobId, clock.now());
+      if (hidden) {
+        return;
+      }
+      // 返回 false：已隐藏（幂等成功）或状态不再是 paymentFailed（并发
+      // 转回 open / 已取消）。重读确认属于哪种，后者按不可隐藏拒绝。
+      const current = await repo.getJob(jobId);
+      if (
+        current === undefined ||
+        current.status !== "paymentFailed" ||
+        current.hiddenAt === undefined
+      ) {
+        throw new JobNotHideableError(jobId);
+      }
     },
 
     async changeJobPrice(requesterId, jobId, newPrice, paymentLimitCents) {

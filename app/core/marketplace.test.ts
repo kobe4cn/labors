@@ -10,6 +10,7 @@ import {
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
+import { JobNotHideableError } from "./marketplace/jobs";
 import type { SavedPaymentMethod } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
@@ -3836,6 +3837,92 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
   });
 });
 
+describe("hideJob：Requester 隐藏支付失败的单（#1413，#695 决定 Q2=A）", () => {
+  async function setupPaymentFailedJob() {
+    const { clock, repo, marketplace, notifier } = await setup();
+    const job = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a sofa",
+      description: { text: "Sofa move", lang: "en" },
+      price: 8_000,
+      timeWindow: validTimeWindow(),
+      status: "paymentFailed",
+      publishedAt: NOW,
+    });
+    return { clock, repo, marketplace, notifier, job };
+  }
+
+  it("隐藏自己的 paymentFailed 单：hiddenAt 取 marketplace 时钟，账本与通知都不动", async () => {
+    const { clock, repo, marketplace, notifier, job } =
+      await setupPaymentFailedJob();
+    const ledgerBefore = await repo.listLedgerEntries();
+    const notificationsBefore = notifier.items.length;
+
+    clock.advance(120_000);
+    await marketplace.hideJob("r1", job.id);
+
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.status).toBe("paymentFailed");
+    expect(stored?.hiddenAt).toEqual(new Date(NOW.getTime() + 120_000));
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore.length);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("重复隐藏已隐藏的单是幂等成功：hiddenAt 保留第一次的时间", async () => {
+    const { clock, repo, marketplace, job } = await setupPaymentFailedJob();
+    await marketplace.hideJob("r1", job.id);
+    const first = (await marketplace.getJob(job.id))?.hiddenAt;
+    assert(first !== undefined);
+
+    clock.advance(60_000);
+    await marketplace.hideJob("r1", job.id);
+
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.hiddenAt).toEqual(first);
+  });
+
+  it.each(["open", "pendingPayment", "grabbed", "cancelled"] as const)(
+    "%s 的 Job 不可隐藏：抛 JobNotHideableError 且不写 hiddenAt",
+    async (status) => {
+      const { repo, marketplace, job } = await setupPaymentFailedJob();
+      // 同一张单改成目标状态，避免为每个状态各造一张单。
+      await repo.updateJob({ ...job, status });
+      const ledgerBefore = await repo.listLedgerEntries();
+
+      const error = await marketplace.hideJob("r1", job.id).catch(
+        (error: unknown) => error,
+      );
+      expect(error).toBeInstanceOf(JobNotHideableError);
+      const stored = await marketplace.getJob(job.id);
+      expect(stored?.hiddenAt).toBeUndefined();
+      expect(stored?.status).toBe(status);
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore.length);
+    },
+  );
+
+  it("别人的 Job 不可隐藏：抛 JobNotHideableError 且不写 hiddenAt", async () => {
+    const { repo, marketplace, job } = await setupPaymentFailedJob();
+
+    const error = await marketplace.hideJob("r2", job.id).catch(
+      (error: unknown) => error,
+    );
+
+    expect(error).toBeInstanceOf(JobNotHideableError);
+    expect((await marketplace.getJob(job.id))?.hiddenAt).toBeUndefined();
+  });
+
+  it("Job 不存在：抛 JobNotHideableError", async () => {
+    const { marketplace } = await setupPaymentFailedJob();
+
+    const error = await marketplace
+      .hideJob("r1", "no-such-job")
+      .catch((error: unknown) => error);
+
+    expect(error).toBeInstanceOf(JobNotHideableError);
+    expect((error as JobNotHideableError).jobId).toBe("no-such-job");
+  });
+});
+
 describe("cancelJob：Grab 后取消（#19）", () => {
   /** 发布（plumbing：费率 5% + $0.30、Call-out Fee 8_000）→ Grab。 */
   async function grabbedPlumbingAssignment() {
@@ -6784,6 +6871,59 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(after?.status).toBe("checkedIn");
     expect(after?.evidence).toBeUndefined();
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Job 没有 Category 快照时按默认下限 2 张：1 张被拒、2 张通过（#405）", async () => {
+    const { marketplace, repo, photos, clock } = await setup();
+    const legacy = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open",
+      publishedAt: NOW,
+    });
+    // 先断言前提：直存的旧 Job 确实没有 Category 快照，走的是
+    // `?? DEFAULT_MIN_PHOTOS` 的兜底，不是预置的 minPhotos。
+    expect((await repo.getJob(legacy.id))?.category).toBeUndefined();
+
+    // Core 的 grab 不检查 category（#387），旧 Job 照常可抢、签到。
+    const assignment = await marketplace.grab("w1", legacy.id);
+    clock.set(checkInOpensAt(legacy.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+
+    const rejected = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [withCapture("only-one-completion-photo")],
+        note: { text: "Fridge moved.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(rejected)).toBe(true);
+    expect(
+      isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+    ).toBe("tooFewPhotos");
+
+    // 按默认 2 张拒绝：不上传照片、不推进状态（直存的 Job 没有账本
+    // 记录，不套用 LEDGER_AFTER_PUBLISH）。
+    expect(photos.puts).toHaveLength(1); // 只有 Check-in 的 Before Photo
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("checkedIn");
+    expect(after?.evidence).toBeUndefined();
+
+    // 补到默认下限 2 张后通过。
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture("completion-photo-1"),
+        withCapture("completion-photo-2"),
+      ],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    const accepted = await marketplace.getAssignment(assignment.id);
+    expect(accepted?.status).toBe("evidenceSubmitted");
+    expect(accepted?.evidence).toBeDefined();
   });
 
   // 完工说明的 Core 层校验（#753）：与打回理由同一道底线（非空、无控制
@@ -13932,6 +14072,67 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
         }
         expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
         // 只告警、不退款（#1126 拆 2/2）：网关一笔 refund 都没收到
+        expect(payments.refunds).toEqual([]);
+        expect(await ledgerRows(marketplace)).toEqual([]);
+        expect(notifier.items).toEqual([]);
+      },
+    );
+
+    // #1342：自动退款只认 gateway_error（#1126 拆 2/2），其他原因的
+    // paymentFailed + 记录没有 intent（在线发布建 intent 时网关抛错，
+    // 原因为空）收不到 succeeded，现实中钱扣不成；真收到就只告警、人工
+    // 对账。补上 card_declined / requires_action 两种原因与重投：customer
+    // 两边一致，删掉 gateway_error 的条件这条就会变红。
+    it.each([
+      { label: "原因没有记", reason: undefined },
+      { label: "原因是 card_declined", reason: "card_declined" },
+      { label: "原因是 requires_action", reason: "requires_action" },
+    ])(
+      "Job 已是 paymentFailed、$label、记录没有 intent：succeeded 到达只告警、不退款、不补写 intent、不恢复，重投也不变",
+      async ({ reason }) => {
+        const { marketplace, repo, notifier, payments } = await setup();
+        const jobId = await jobWithoutIntent(repo, "r1", SAVED_CUSTOMER);
+        await repo.settleJobPayment(jobId, "failed", [], reason);
+        // 网关上那条意图其实已扣款成功：钱扣成了才会走到这里
+        payments.paymentIntents.push({
+          id: "pi_1342",
+          jobId,
+          amount: 10_500,
+          status: "succeeded",
+          clientSecret: null,
+        });
+        const charged = { ...CHARGED, customer: "cus_1400" };
+
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          for (let i = 0; i < 2; i++) {
+            await marketplace.confirmJobPayment(jobId, "pi_1342", charged);
+            // 不恢复成可抢；付款记录原样，intent 也不补写——补写了重投
+            // 就会落到乱序恢复把 Job 转回 open（#859）
+            expect((await marketplace.getJob(jobId))?.status).toBe(
+              "paymentFailed",
+            );
+            const payment = await repo.getJobPayment(jobId);
+            assert(payment !== undefined);
+            expect(payment.status).toBe("failed");
+            expect(payment.failureReason).toBe(reason);
+            expect(payment.paymentIntentId).toBeUndefined();
+          }
+          // 整行精确相等：重投不重复退款，但每次都各告警一行，只有
+          // jobId、intentId、callback，不写金额、币种
+          expect(error.mock.calls).toEqual([
+            [
+              `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1342 callback=succeeded`,
+            ],
+            [
+              `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1342 callback=succeeded`,
+            ],
+          ]);
+        } finally {
+          error.mockRestore();
+        }
+        // 只告警、人工对账（#1342）：网关一笔 refund 都没收到；钱没入账，
+        // 不记分录；也不给任何人发通知
         expect(payments.refunds).toEqual([]);
         expect(await ledgerRows(marketplace)).toEqual([]);
         expect(notifier.items).toEqual([]);

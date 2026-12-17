@@ -11,8 +11,7 @@
 // 首提与返工重交 → evidenceSubmitted；状态不对 → 409 不抛（不回显 Core
 // 的英文 message）；定位非法 → 400、响应不含提交的 lat 且不进日志（定位
 // 是隐私数据）；跨站 POST → 403 且不动状态（#226）。照片证据被拒
-// （#404）：Core 抛 EvidenceRejectedError → 400 照片字段错误（命令层
-// 还不会抛，用 spyOn 注入）。
+// （#404）：Core 抛 EvidenceRejectedError → 400 照片字段错误。
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // requester.jobs.$jobId.test.ts）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -3781,7 +3780,7 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(await assignmentStatus(grabbed.id)).toBe("evidenceSubmitted");
   });
 
-  it("2 个文件只有 1 个 photoCapturedAt：真实 Core 判 capturedAtMissing，400、状态不推进（#666）", async () => {
+  it("2 个文件只有 1 个 photoCapturedAt：真实 Core 判 capturedAtMissing，400、不进日志、状态不推进（#666）", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
@@ -3810,19 +3809,35 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
       String(workerRouteState.clock!.now().getTime()),
     );
 
-    const result = (await action(
-      assignmentActionArgs(grabbed.id, fd, { Cookie: cookie }),
-    )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
+    // 被拒的证据不进日志（拍摄时间是隐私数据，#49）：三个 spy 逐个断言，
+    // 断言放 try 里、mockRestore 放 finally 里，断言失败也要还原。
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    try {
+      const result = (await action(
+        assignmentActionArgs(grabbed.id, fd, { Cookie: cookie }),
+      )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
 
-    expect(result.init.status).toBe(400);
-    expect(result.data.fieldErrors.photo).toBe("capturedAtMissing");
-    expect(JSON.stringify(result)).not.toContain("capture time");
-    // 失败路径无副作用：状态停在 checkedIn。
-    expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.photo).toBe("capturedAtMissing");
+      expect(JSON.stringify(result)).not.toContain("capture time");
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      // 失败路径无副作用：状态停在 checkedIn。
+      expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
   });
 
   it.each(["capturedOutOfWindow", "capturedAtMissing"] as const)(
-    "Core 拒绝完工证据（%s）：400 照片字段错误、不推进（#404）",
+    "Core 拒绝完工证据（%s）：400 照片字段错误、不进日志、不推进（#404）",
     async (code) => {
       const { action, commitLogin, marketplace } = await loadAssignment();
       await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -3838,7 +3853,13 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
         "submitCompletionEvidence",
         code,
       );
-      // mock 模块对象跨 resetModules 复用：断言失败也要还原。
+      // 被拒的证据不进日志（拍摄时间是隐私数据，#49），写法与签到那组
+      // 一致：mock 模块对象跨 resetModules 复用，断言失败也要还原。
+      const spies = [
+        vi.spyOn(console, "log"),
+        vi.spyOn(console, "error"),
+        vi.spyOn(console, "warn"),
+      ];
       try {
         const result = (await action(
           assignmentActionArgs(grabbed.id, evidenceForm(), { Cookie: cookie }),
@@ -3848,9 +3869,15 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
         expect(result.init.status).toBe(400);
         expect(result.data.fieldErrors.photo).toBe(code);
         expect(JSON.stringify(result)).not.toContain("capture time");
+        for (const spy of spies) {
+          expect(spy).not.toHaveBeenCalled();
+        }
         // 失败路径无副作用：状态停在 checkedIn。
         expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
       } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
         restore();
       }
     },
@@ -5770,16 +5797,15 @@ describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", ()
 });
 
 /**
- * 页面把 fieldErrors.photo 渲染成照片字段下的就近错误（#404）：命令层
- * 还不会抛 EvidenceRejectedError，运行中的服务造不出这个状态，用
- * createRoutesStub 的 hydrationData 直接注入 actionData 锁住渲染路径
- * （写法源自 app/root.render.test.tsx）。
+ * 页面把 fieldErrors.photo 渲染成照片字段下的就近错误（#404）：错误码
+ * 本身已由 action 的单测锁住（真实 Core 会抛，上面那组用 reject
+ * 注入），这里用 createRoutesStub 的 hydrationData 直接注入 actionData，
+ * 只锁渲染路径，不依赖真跑 action（写法源自 app/root.render.test.tsx）。
  */
 describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段错误文案", () => {
 
   it.each([
-    // tooFew 出现在签到表单（Check-in 张数规则后面的票加）；完工张数
-    // 已由 Core 检查（#405）。
+    // tooFew 出现在签到表单（#408）；完工张数已由 Core 检查（#405）。
     ["grabbed", "zh-CN", "tooFew", "照片张数不够，请按本类目要求补拍。"],
     // 拍摄时间两类出现在完工表单。
     [

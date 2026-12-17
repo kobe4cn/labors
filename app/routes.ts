@@ -118,6 +118,9 @@ export default [
       "routes/worker.assignments.$assignmentId.tsx",
     ),
     route("worker/me", "routes/worker.me.tsx"),
+    // Worker 的 Auto-Grab Rule 设置页（#1907，#1113 拆 3/5）：入口在
+    // 「我的」页；不做 worker/me 的子路由（worker.me.tsx 没有 <Outlet>）。
+    route("worker/me/auto-grab", "routes/worker.me.auto-grab.tsx"),
     // Worker 的 Credential 页（#620）：列表、到期提醒与提交申请；
     // 导航入口由 #502 接上。
     route("worker/credentials", "routes/worker.credentials.tsx"),

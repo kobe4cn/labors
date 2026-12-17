@@ -166,6 +166,12 @@ export default {
   // Organization 名义的单在页头显示归属组织（#767 拆 2+3）：按术语表
   // Organization 当专有词，en / zh-CN 写法一致。
   "requester.jobDetail.organizationLabel": "Organization",
+  // 详情页的取货 / 送达地址行（#1890 拆 1/2）：只显示四字段地址，
+  // 不显示坐标（ADR 0017）。译名同 worker.assignment.dropoffAddress。
+  "requester.jobDetail.pickupAddress": "Pick-up address",
+  // 非送货类的地址行标签（没有取货的概念），译名同 worker.assignment.address。
+  "requester.jobDetail.address": "Address",
+  "requester.jobDetail.dropoffAddress": "Drop-off address",
   // 价格卡的合计行（#695 决定 Q1=A）：待付款、支付失败的单还没记账，
   // 两行金额取付款记录，合计行写明还没扣款；其余状态用 common.price.total。
   "requester.jobDetail.totalAwaitingPayment": "Total due (awaiting payment)",
@@ -260,6 +266,11 @@ export default {
     "The worker has checked in. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "Refunded",
+  // 退款已提交、网关还没退（或差额没退出去）的区（#1875）：标题含
+  // "Refund" 但不与 "Refunded" 相同，e2e 按 exact: true 区分两张卡。
+  "requester.jobDetail.refundProcessing.title": "Refund processing",
+  "requester.jobDetail.refundProcessing.note":
+    "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；标题不含 "Refunded"，
   // e2e 靠它断言退款区出现 0 次。分行展示，不加合计（ADR 0004 第 4 条）。

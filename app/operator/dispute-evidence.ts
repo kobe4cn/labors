@@ -1,5 +1,6 @@
 // 运营后台 Dispute 证据页的数据拼装（#1211，Dispute 7b/10；#1212 加裁决
-// 状态区块；#1293 加裁决内容与拆分基数；#1523 加 Check-in 与完工定位）：
+// 状态区块；#1293 加裁决内容与拆分基数；#1523 加 Check-in 与完工定位；
+// #1902 加定位核对——距离与 Location Mismatch 判定）：
 // 把一条 Assignment 的历史——裁决状态、完工证据、每次打回
 // （含打回时的完工照片快照）、全部 Variation、Dispute 说明与照片、聊天
 // 记录——拼成只读视图，供 /operator/disputes/:assignmentId。不做成
@@ -12,6 +13,14 @@ import type {
   Disputes,
   DisputeVerdictKind,
 } from "../core/dispute";
+import { roundDistanceKm, type RoundedDistanceKm } from "../core/distance-rounding";
+import type { LatLng } from "../core/geo";
+import {
+  locationCheck,
+  locationCheckTarget,
+  type LocationCheckJob,
+  type LocationCheckPhase,
+} from "../core/location-check";
 import { workerPayableOnAcceptance } from "../core/payable";
 import type { Cents } from "../core/money";
 import type {
@@ -186,6 +195,56 @@ export interface MapPoint {
   lng: number;
 }
 
+/**
+ * 下发给页面的定位核对结果（#1902，ADR 0017）：判定按 phase 用
+ * locationCheckTarget 选对比点后由 locationCheck 算，距离在这里取整
+ * （精确到米、估算按 roundDistanceKm 的列表口径，不足 1 km 是「<1」）——
+ * LocationCheck 装的是原始浮点距离，取整结果放不进去，另立这个视图类型。
+ * 坐标不进结果：坐标是隐私数据，只有上面的 checkInLocation /
+ * evidenceLocation 按 #40 决定 2 下发。
+ */
+export type LocationCheckView =
+  | { kind: "exact"; meters: number; mismatch: boolean }
+  | { kind: "estimate"; km: RoundedDistanceKm }
+  | { kind: "noLocation" }
+  | { kind: "unknown" };
+
+/**
+ * 一个 phase 的定位核对（#1902）：fix 已过 mapPointOf（null 当没有定位，
+ * locationCheck 对 undefined fix 直接给 noLocation，中心点都不用查）；
+ * 对比点按 phase 选——施工类两相都用 Job 地址，送货类完工用送达地址；
+ * 没有精确坐标才查 suburb 中心点（nz-suburbs 大表只在服务端动态
+ * import，不进客户端 bundle，写法同 requester.jobs.$jobId 的
+ * acceptanceDistanceRow）。Job 读不到（脏数据）按空 Job 选点：有定位也
+ * 没有可对比的点，unknown。
+ */
+async function locationCheckView(
+  job: LocationCheckJob,
+  phase: LocationCheckPhase,
+  fix: MapPoint | null,
+): Promise<LocationCheckView> {
+  const { target, suburb, city } = locationCheckTarget(job, phase);
+  let suburbCenter: LatLng | undefined;
+  if (fix !== null && target === undefined) {
+    const { lookupSuburb } = await import("../core/nz-suburbs");
+    suburbCenter = lookupSuburb(suburb, city);
+  }
+  const check = locationCheck(target, suburbCenter, fix ?? undefined);
+  switch (check.kind) {
+    case "exact":
+      // 页面只显示取整值，原始浮点距离不下发（ADR 0017）。
+      return {
+        kind: "exact",
+        meters: Math.round(check.meters),
+        mismatch: check.mismatch,
+      };
+    case "estimate":
+      return { kind: "estimate", km: roundDistanceKm(check.km) };
+    default:
+      return check;
+  }
+}
+
 /** 证据页的全部区块。Job 标题取不到时回落 jobId（脏数据不 500）。 */
 export interface DisputeEvidence {
   assignmentId: string;
@@ -205,6 +264,13 @@ export interface DisputeEvidence {
    */
   checkInLocation: MapPoint | null;
   evidenceLocation: MapPoint | null;
+  /**
+   * Check-in 与完工的定位核对（#1902，ADR 0017）：与上面两个坐标点同源
+   * （fix 取 mapPointOf 的值），对比点送货类完工是送达地址、其余是 Job
+   * 地址；只提示、不拦截。结果里没有坐标与原始浮点距离。
+   */
+  checkInCheck: LocationCheckView;
+  evidenceCheck: LocationCheckView;
   /**
    * 拆分基数（#1293）：workerPayableOnAcceptance（Job 价格 + 已批准
    * Variation），页面拆分预览与确认时落账本用同一个基数。Job 读不到
@@ -249,9 +315,12 @@ export async function loadDisputeEvidence(
     deps.disputes.get(assignmentId),
   ]);
   const titles = await deps.repo.getJobTitles([assignment.jobId]);
-  // Job 只在拆分基数这一处用：读不到（脏数据）时 splitBase 不下发，
-  // 表单不出现，页面其余区块照常（不 500）。
+  // Job 在拆分基数与定位核对（#1902）两处用：读不到（脏数据）时
+  // splitBase 不下发、表单不出现，定位核对按空 Job 选点（见
+  // locationCheckView），页面其余区块照常（不 500）。
   const job = await deps.repo.getJob(assignment.jobId);
+  const checkInPoint = mapPointOf(assignment.checkInLocation);
+  const evidencePoint = mapPointOf(assignment.evidence?.location);
   return {
     assignmentId: assignment.id,
     jobId: assignment.jobId,
@@ -296,7 +365,14 @@ export async function loadDisputeEvidence(
       sentAt: message.sentAt,
     })),
     // Check-in 定位独立于完工证据；完工定位是当前这一版完工证据带的。
-    checkInLocation: mapPointOf(assignment.checkInLocation),
-    evidenceLocation: mapPointOf(assignment.evidence?.location),
+    checkInLocation: checkInPoint,
+    evidenceLocation: evidencePoint,
+    // 定位核对（#1902）复用上面 getJob 的结果，不新增查库。
+    checkInCheck: await locationCheckView(job ?? {}, "checkIn", checkInPoint),
+    evidenceCheck: await locationCheckView(
+      job ?? {},
+      "evidence",
+      evidencePoint,
+    ),
   };
 }

@@ -9,6 +9,7 @@ import {
   OrganizationAdminRequiredError,
   OrganizationMemberNotFoundError,
   OrganizationValidationError,
+  PaymentMethodChangedError,
   PaymentMethodSetupRejectedError,
   PhoneNotRegisteredError,
   RequesterRoleRequiredError,
@@ -1454,6 +1455,96 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
     expect(detach).not.toHaveBeenCalled();
   });
+
+  // #1389：解绑时撞上并发替换。读到旧值之后，并发方已把库里换成另一
+  // 个 pm；解绑的清库条件不满足——不再静默成功，抛
+  // PaymentMethodChangedError（命令层映射成 409），旧 pm 不 detach
+  //（它归并发方处理），库里保持在并发方写入的值。
+  it("解绑撞上并发替换、写库条件不满足：抛 PaymentMethodChangedError，库保持并发方写入的 pm，不 detach（#1389）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const stale = await repo.getOrganization(organization.id);
+    expect(stale?.paymentMethod?.paymentMethodId).toBe(first.paymentMethodId);
+    // 并发方在读旧值之后把付款方式换成了另一个 pm。
+    const other = await completedSetup(owner, organization.id, {
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
+    expect(other.paymentMethodId).not.toBe(first.paymentMethodId);
+    concurrentWriteBeforeRead(
+      organization.id,
+      other.paymentMethodId,
+      first.paymentMethodId,
+      stale,
+    );
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
+
+    const error: unknown = await orgs
+      .removePaymentMethod(owner, organization.id)
+      .catch((caught: unknown) => caught);
+
+    // ① 报冲突（命令层映射成 409）；文案与 name 不带 pm / Customer id。
+    expect(error).toBeInstanceOf(PaymentMethodChangedError);
+    expect((error as Error).name).toBe("PaymentMethodChangedError");
+    expect((error as Error).message).not.toMatch(/pm_|cus_/);
+    expect((error as Error).name).not.toMatch(/pm_|cus_/);
+    // 写库带的是读到的旧值；并发方那一次不算，本次只写了这一回、没写进去。
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(
+      organization.id,
+      null,
+      first.paymentMethodId,
+    );
+    expect(await write.mock.results[1].value).toBe(false);
+    // ② 库里是并发方写入的值（条件写失败不改库）。
+    const saved = (await repo.getOrganization(organization.id))?.paymentMethod;
+    const customerId = await repo.getOrganizationStripeCustomerId(
+      organization.id,
+    );
+    expect(saved).toEqual({
+      customerId,
+      paymentMethodId: other.paymentMethodId,
+    });
+    // ③ 并发方的 pm 仍挂在 Customer 上，谁都没被 detach。
+    expect(detach).toHaveBeenCalledTimes(0);
+    expect(await attachedTo(first.paymentMethodId)).toBe(customerId);
+    expect(await attachedTo(other.paymentMethodId)).toBe(customerId);
+  });
+
+  // #1389 审查：两个管理员同时解绑同一张卡，后到的一方条件写失败，但
+  // 库里已是未绑定、目标已达成：按幂等成功返回，不报冲突、不再 detach。
+  it("两人同时解绑：后到的一方条件写失败但库已未绑定，幂等成功、不报冲突、不 detach（#1389）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(
+      owner,
+      organization.id,
+      first.intentId,
+    );
+    const stale = await repo.getOrganization(organization.id);
+    concurrentWriteBeforeRead(
+      organization.id,
+      null,
+      first.paymentMethodId,
+      stale,
+    );
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
+
+    await expect(
+      orgs.removePaymentMethod(owner, organization.id),
+    ).resolves.toBeUndefined();
+
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(await write.mock.results[1].value).toBe(false);
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toBeUndefined();
+    expect(detach).toHaveBeenCalledTimes(0);
+  });
 });
 
 describe("listJobRows（#186）", () => {
@@ -1538,5 +1629,45 @@ describe("listJobRows（#186）", () => {
       new Set([orgPending.id, orgFailed.id]),
     );
     expect(singleSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("隐藏过的支付失败单不再列出，未隐藏的照常列出，recover 转回 open 后重新出现（#1413）", async () => {
+    const { organization } = await ownerWithOrg();
+    // 未隐藏的支付失败单：作为否定断言的对照，先证明它能列出。
+    const failed = await repo.saveJobAwaitingPayment(newJob(organization.id), {
+      price: 12_000,
+      fee: 630,
+    });
+    await repo.settleJobPayment(failed.id, "failed", []);
+    // 要隐藏的支付失败单（造法同 repository-contract：先绑 intent，再
+    // 结算成 failed，之后隐藏、最后 recover）。
+    const hidden = await repo.saveJobAwaitingPayment(newJob(organization.id), {
+      price: 80_000,
+      fee: 4_000,
+    });
+    await repo.setJobPaymentIntent(hidden.id, "pi_recover_1413");
+    await repo.settleJobPayment(hidden.id, "failed", []);
+
+    const before = await orgs.listJobRows(organization.id);
+    expect(before.map((row) => row.id).sort()).toEqual(
+      [failed.id, hidden.id].sort(),
+    );
+
+    await repo.hideFailedJob(hidden.id, new Date("2027-01-06T00:00:00Z"));
+
+    const afterHide = await orgs.listJobRows(organization.id);
+    // 未隐藏的支付失败单照常出现；隐藏过的消失。
+    expect(afterHide.map((row) => row.id)).toEqual([failed.id]);
+
+    // 晚到的成功 webhook：recover 把单转回 open（hiddenAt 不清），
+    // 状态不再是 paymentFailed，重新出现在列表里。
+    expect(
+      await repo.recoverFailedJobPayment(hidden.id, "pi_recover_1413", []),
+    ).toBe(true);
+    const afterRecover = await orgs.listJobRows(organization.id);
+    // 两张单 createdAt 相同，列表顺序随 id 而定：按集合比对，不依赖顺序。
+    expect(afterRecover.map((row) => row.id).sort()).toEqual(
+      [failed.id, hidden.id].sort(),
+    );
   });
 });

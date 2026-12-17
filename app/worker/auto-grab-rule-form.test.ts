@@ -1,0 +1,732 @@
+// Auto-Grab Rule 表单解析（#1906）的单测：每条校验一个 describe，各有
+// 只违反这一条的用例（删掉对应检查就会变红）。恶意输入复用
+// app/test/malicious-inputs.ts（不再抄用例）：本票票面指定
+// controlChars、slashBackslash、nonAsciiLookalikes、fullWidthDigits、
+// emptyAndLong、nonStrings 六类；nonStrings 塞不进 FormData，照
+// sms-preferences-form.test.ts 用 File 条目和同名字段提交两次模拟。
+// 时间字段另补全角冒号（用例集里没有）。ctx.config 一律走参数：另有一
+// 组改过的 config 证明读的不是写死的 DEFAULT_AUTO_GRAB_CONFIG。
+import { describe, expect, it } from "vitest";
+
+import { DEFAULT_AUTO_GRAB_CONFIG } from "../core/ports/open-phase";
+import { MAX_JOB_PRICE_CENTS } from "../core/money";
+import {
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+  nonAsciiLookalikes,
+  slashBackslash,
+} from "../test/malicious-inputs";
+import { parseAutoGrabRuleForm } from "./auto-grab-rule-form";
+
+/** Worker 已获资格的 Category 集合（测试用，"roofing" 存在但没资格）。 */
+const QUALIFIED = new Set(["plumbing", "cleaning", "gardening"]);
+const DEFAULT_CTX = { config: DEFAULT_AUTO_GRAB_CONFIG, qualifiedCategoryIds: QUALIFIED };
+
+/** 与页面真实提交同形：所有字段都提交（多选逐条 append）。 */
+function validForm(): FormData {
+  const form = new FormData();
+  form.append("categoryIds", "plumbing");
+  form.set("areaMode", "serviceArea");
+  form.set("minPrice", "25");
+  form.append("days", "1");
+  form.append("days", "2");
+  form.set("startTime", "08:00");
+  form.set("endTime", "18:00");
+  form.set("dailyCap", "3");
+  form.set("minIntervalMinutes", "60");
+  return form;
+}
+
+function parse(form: FormData, ctx = DEFAULT_CTX) {
+  return parseAutoGrabRuleForm(form, ctx);
+}
+
+/** 断言失败且错误挂在指定字段上，返回该错误码供逐条断言。 */
+function expectErrorOn(form: FormData, field: string, ctx = DEFAULT_CTX) {
+  const result = parse(form, ctx);
+  expect(result.ok).toBe(false);
+  if (!result.ok) {
+    expect(result.errors[field as keyof typeof result.errors]).toBeDefined();
+  }
+  return result;
+}
+
+describe("parseAutoGrabRuleForm：合法输入", () => {
+  it("serviceArea 全字段合法：rule 不带 maxDistanceKm 键（decided 4）", () => {
+    const result = parse(validForm());
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule).toStrictEqual({
+        categoryIds: ["plumbing"],
+        areaMode: "serviceArea",
+        minPriceCents: 2500,
+        days: [1, 2],
+        startTime: "08:00",
+        endTime: "18:00",
+        dailyCap: 3,
+        minIntervalMinutes: 60,
+      });
+      expect(Object.keys(result.rule)).not.toContain("maxDistanceKm");
+    }
+  });
+
+  it("maxDistance + 距离 200：rule 带 maxDistanceKm", () => {
+    const form = validForm();
+    form.set("areaMode", "maxDistance");
+    form.set("maxDistanceKm", "200");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.maxDistanceKm).toBe(200);
+      expect(result.rule.areaMode).toBe("maxDistance");
+    }
+  });
+
+  it("边界：dailyCap 等于平台上限、minInterval 等于平台最低且等于 1440、minPrice 0", () => {
+    const form = validForm();
+    form.set("dailyCap", "3"); // = DEFAULT_AUTO_GRAB_CONFIG.dailyCap
+    form.set("minIntervalMinutes", "1440");
+    form.set("minPrice", "0");
+    form.set("days", "0");
+    form.append("days", "6");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.dailyCap).toBe(3);
+      expect(result.rule.minIntervalMinutes).toBe(1440);
+      expect(result.rule.minPriceCents).toBe(0);
+      expect(result.rule.days).toEqual([0, 6]);
+    }
+  });
+
+  it("minPrice 两位小数 25.50：2550 分", () => {
+    const form = validForm();
+    form.set("minPrice", "25.50");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.minPriceCents).toBe(2550);
+    }
+  });
+
+  it("多个合格 category：按提交顺序保留", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    form.append("categoryIds", "gardening");
+    form.append("categoryIds", "cleaning");
+    form.append("categoryIds", "plumbing");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.categoryIds).toEqual(["gardening", "cleaning", "plumbing"]);
+    }
+  });
+});
+
+describe("parseAutoGrabRuleForm：改过的 config（读参数，不是写死常量）", () => {
+  const CONFIG = {
+    manualGrabMinutes: 2,
+    dailyCap: 5,
+    minIntervalMinutes: 30,
+    minReliability: 60,
+  };
+  const ctx = { config: CONFIG, qualifiedCategoryIds: QUALIFIED };
+
+  it("dailyCap 5 = 改过的上限：通过（默认 config 下是 aboveCap）", () => {
+    const form = validForm();
+    form.set("dailyCap", "5");
+    expect(parse(form, ctx).ok).toBe(true);
+    expectErrorOn(form, "dailyCap");
+  });
+
+  it("minInterval 30 = 改过的最低值：通过（默认 config 下是 belowMin）", () => {
+    const form = validForm();
+    form.set("minIntervalMinutes", "30");
+    expect(parse(form, ctx).ok).toBe(true);
+    expectErrorOn(form, "minIntervalMinutes");
+  });
+});
+
+describe("parseAutoGrabRuleForm：dailyCap 每天上限", () => {
+  it("上限 +1（4 > 平台上限 3）：aboveCap", () => {
+    const form = validForm();
+    form.set("dailyCap", "4");
+    const result = expectErrorOn(form, "dailyCap");
+    if (!result.ok) {
+      expect(result.errors.dailyCap).toBe("aboveCap");
+      expect(result.values.dailyCap).toBe("4");
+    }
+  });
+
+  it("0：outOfRange（本票 decided 1，上限为 0 的规则没意义）", () => {
+    const form = validForm();
+    form.set("dailyCap", "0");
+    const result = expectErrorOn(form, "dailyCap");
+    if (!result.ok) {
+      expect(result.errors.dailyCap).toBe("outOfRange");
+    }
+  });
+
+  it("下界 1：通过", () => {
+    const form = validForm();
+    form.set("dailyCap", "1");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.dailyCap).toBe(1);
+    }
+  });
+
+  it.each(["1.5", "1e2", " 3", "-1", "１", "99999999999999999999999999"])(
+    "非整数形态 %s：invalid（超长串不转成不精确的数）",
+    (value) => {
+      const form = validForm();
+      form.set("dailyCap", value);
+      const result = expectErrorOn(form, "dailyCap");
+      if (!result.ok) {
+        expect(result.errors.dailyCap).toBe("invalid");
+      }
+    },
+  );
+});
+
+describe("parseAutoGrabRuleForm：minIntervalMinutes 两单最小间隔", () => {
+  it("平台最低 -1（59 < 60）：belowMin", () => {
+    const form = validForm();
+    form.set("minIntervalMinutes", "59");
+    const result = expectErrorOn(form, "minIntervalMinutes");
+    if (!result.ok) {
+      expect(result.errors.minIntervalMinutes).toBe("belowMin");
+      expect(result.values.minIntervalMinutes).toBe("59");
+    }
+  });
+
+  it("1440：通过（decided 2 的上界）", () => {
+    const form = validForm();
+    form.set("minIntervalMinutes", "1440");
+    expect(parse(form).ok).toBe(true);
+  });
+
+  it("1441：outOfRange", () => {
+    const form = validForm();
+    form.set("minIntervalMinutes", "1441");
+    const result = expectErrorOn(form, "minIntervalMinutes");
+    if (!result.ok) {
+      expect(result.errors.minIntervalMinutes).toBe("outOfRange");
+    }
+  });
+
+  it.each(["1.5", "abc", "１", " ", "-5"])("非整数形态 %s：invalid", (value) => {
+    const form = validForm();
+    form.set("minIntervalMinutes", value);
+    const result = expectErrorOn(form, "minIntervalMinutes");
+    if (!result.ok) {
+      expect(result.errors.minIntervalMinutes).toBe("invalid");
+    }
+  });
+});
+
+describe("parseAutoGrabRuleForm：categoryIds 已获资格", () => {
+  it("一个合格 id：通过", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    form.append("categoryIds", "cleaning");
+    expect(parse(form).ok).toBe(true);
+  });
+
+  it("存在但没资格的 id（roofing）：notQualified", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    form.append("categoryIds", "roofing");
+    const result = expectErrorOn(form, "categoryIds");
+    if (!result.ok) {
+      expect(result.errors.categoryIds).toBe("notQualified");
+    }
+  });
+
+  it("不存在的 id：同样 notQualified（只拿到资格集合，区分不出，decided 5）", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    form.append("categoryIds", "does-not-exist");
+    const result = expectErrorOn(form, "categoryIds");
+    if (!result.ok) {
+      expect(result.errors.categoryIds).toBe("notQualified");
+    }
+  });
+
+  it("合格与没资格混合：notQualified", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    form.append("categoryIds", "plumbing");
+    form.append("categoryIds", "roofing");
+    const result = expectErrorOn(form, "categoryIds");
+    if (!result.ok) {
+      expect(result.errors.categoryIds).toBe("notQualified");
+    }
+  });
+
+  it("一个都不选：invalid（decided 3，空规则等于没开）", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    const result = expectErrorOn(form, "categoryIds");
+    if (!result.ok) {
+      expect(result.errors.categoryIds).toBe("invalid");
+    }
+  });
+
+  it("同一合格 id 提交两次：invalid", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    form.append("categoryIds", "plumbing");
+    form.append("categoryIds", "plumbing");
+    const result = expectErrorOn(form, "categoryIds");
+    if (!result.ok) {
+      expect(result.errors.categoryIds).toBe("invalid");
+    }
+  });
+
+  it("File 条目：invalid", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    form.append("categoryIds", new File(["x"], "oops.txt"));
+    const result = expectErrorOn(form, "categoryIds");
+    if (!result.ok) {
+      expect(result.errors.categoryIds).toBe("invalid");
+      expect(result.values.categoryIds).toEqual([]);
+    }
+  });
+});
+
+describe("parseAutoGrabRuleForm：startTime / endTime 时段", () => {
+  it("边界 00:00–23:59 合法", () => {
+    const form = validForm();
+    form.set("startTime", "00:00");
+    form.set("endTime", "23:59");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.startTime).toBe("00:00");
+      expect(result.rule.endTime).toBe("23:59");
+    }
+  });
+
+  it("开始等于结束：startNotBeforeEnd 挂在 endTime", () => {
+    const form = validForm();
+    form.set("startTime", "08:00");
+    form.set("endTime", "08:00");
+    const result = expectErrorOn(form, "endTime");
+    if (!result.ok) {
+      expect(result.errors.endTime).toBe("startNotBeforeEnd");
+      expect(result.errors.startTime).toBeUndefined();
+      expect(result.values.endTime).toBe("08:00");
+    }
+  });
+
+  it("跨午夜（22:00 → 07:00）：startNotBeforeEnd（时段不跨午夜）", () => {
+    const form = validForm();
+    form.set("startTime", "22:00");
+    form.set("endTime", "07:00");
+    const result = expectErrorOn(form, "endTime");
+    if (!result.ok) {
+      expect(result.errors.endTime).toBe("startNotBeforeEnd");
+    }
+  });
+
+  it.each(["8:00", "24:00", "07:5", "07:05:00", "22：00", "１０:00"])(
+    "时刻格式 %s：invalid",
+    (value) => {
+      const form = validForm();
+      form.set("startTime", value);
+      const result = expectErrorOn(form, "startTime");
+      if (!result.ok) {
+        expect(result.errors.startTime).toBe("invalid");
+        expect(result.values.startTime).toBe(value);
+      }
+    },
+  );
+});
+
+describe("parseAutoGrabRuleForm：minPrice 最低价格", () => {
+  it("-1：negative", () => {
+    const form = validForm();
+    form.set("minPrice", "-1");
+    const result = expectErrorOn(form, "minPrice");
+    if (!result.ok) {
+      expect(result.errors.minPrice).toBe("negative");
+      expect(result.values.minPrice).toBe("-1");
+    }
+  });
+
+  it("-0.01：negative", () => {
+    const form = validForm();
+    form.set("minPrice", "-0.01");
+    const result = expectErrorOn(form, "minPrice");
+    if (!result.ok) {
+      expect(result.errors.minPrice).toBe("negative");
+    }
+  });
+
+  it.each(["-abc", "-1.234"])("%s：去掉 - 也不是合法金额，落 invalid 不是 negative", (value) => {
+    const form = validForm();
+    form.set("minPrice", value);
+    const result = expectErrorOn(form, "minPrice");
+    if (!result.ok) {
+      expect(result.errors.minPrice).toBe("invalid");
+    }
+  });
+
+  it("等于 MAX_JOB_PRICE_CENTS（1000000 元）：通过", () => {
+    const form = validForm();
+    form.set("minPrice", "1000000");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.minPriceCents).toBe(MAX_JOB_PRICE_CENTS);
+    }
+  });
+
+  it("超过 MAX_JOB_PRICE_CENTS（1000000.01 元）：outOfRange", () => {
+    const form = validForm();
+    form.set("minPrice", "1000000.01");
+    const result = expectErrorOn(form, "minPrice");
+    if (!result.ok) {
+      expect(result.errors.minPrice).toBe("outOfRange");
+    }
+  });
+
+  it.each(["abc", "1.5.5", "1,000", "１０", " 25"])("金额格式 %s：invalid", (value) => {
+    const form = validForm();
+    form.set("minPrice", value);
+    const result = expectErrorOn(form, "minPrice");
+    if (!result.ok) {
+      expect(result.errors.minPrice).toBe("invalid");
+    }
+  });
+});
+
+describe("parseAutoGrabRuleForm：days 星期多选", () => {
+  it("07：invalid（只认单个数字 0–6）", () => {
+    const form = validForm();
+    form.delete("days");
+    form.append("days", "07");
+    const result = expectErrorOn(form, "days");
+    if (!result.ok) {
+      expect(result.errors.days).toBe("invalid");
+    }
+  });
+
+  it("7：invalid", () => {
+    const form = validForm();
+    form.delete("days");
+    form.append("days", "7");
+    const result = expectErrorOn(form, "days");
+    if (!result.ok) {
+      expect(result.errors.days).toBe("invalid");
+    }
+  });
+
+  it("全角数字 １：invalid", () => {
+    const form = validForm();
+    form.delete("days");
+    form.append("days", "１");
+    const result = expectErrorOn(form, "days");
+    if (!result.ok) {
+      expect(result.errors.days).toBe("invalid");
+    }
+  });
+
+  it("一天都不选：invalid（至少一天）", () => {
+    const form = validForm();
+    form.delete("days");
+    const result = expectErrorOn(form, "days");
+    if (!result.ok) {
+      expect(result.errors.days).toBe("invalid");
+    }
+  });
+
+  it("同一天提交两次：invalid（不重复）", () => {
+    const form = validForm();
+    form.delete("days");
+    form.append("days", "1");
+    form.append("days", "1");
+    const result = expectErrorOn(form, "days");
+    if (!result.ok) {
+      expect(result.errors.days).toBe("invalid");
+    }
+  });
+
+  it("File 条目：invalid", () => {
+    const form = validForm();
+    form.delete("days");
+    form.append("days", new File(["x"], "oops.txt"));
+    const result = expectErrorOn(form, "days");
+    if (!result.ok) {
+      expect(result.errors.days).toBe("invalid");
+      expect(result.values.days).toEqual([]);
+    }
+  });
+});
+
+describe("parseAutoGrabRuleForm：areaMode 地区方式", () => {
+  it.each(["distance", "", "ServiceArea", "service_area"])(
+    "%s：invalid（只能是 serviceArea / maxDistance）",
+    (value) => {
+      const form = validForm();
+      form.set("areaMode", value);
+      const result = expectErrorOn(form, "areaMode");
+      if (!result.ok) {
+        expect(result.errors.areaMode).toBe("invalid");
+      }
+    },
+  );
+
+  it.each(["150", "1.5", "abc"])(
+    "serviceArea 时提交距离 %s：忽略，通过且不带 maxDistanceKm（decided 4）",
+    (value) => {
+      const form = validForm();
+      form.set("maxDistanceKm", value);
+      const result = parse(form);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(Object.keys(result.rule)).not.toContain("maxDistanceKm");
+      }
+    },
+  );
+});
+
+describe("parseAutoGrabRuleForm：maxDistanceKm 最大距离（maxDistance 模式）", () => {
+  function maxDistanceForm(): FormData {
+    const form = validForm();
+    form.set("areaMode", "maxDistance");
+    return form;
+  }
+
+  it("下界 1 与上界 200：通过", () => {
+    for (const value of ["1", "200"]) {
+      const form = maxDistanceForm();
+      form.set("maxDistanceKm", value);
+      const result = parse(form);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.rule.maxDistanceKm).toBe(Number(value));
+      }
+    }
+  });
+
+  it.each(["0", "201"])("%s：outOfRange", (value) => {
+    const form = maxDistanceForm();
+    form.set("maxDistanceKm", value);
+    const result = expectErrorOn(form, "maxDistanceKm");
+    if (!result.ok) {
+      expect(result.errors.maxDistanceKm).toBe("outOfRange");
+      expect(result.values.maxDistanceKm).toBe(value);
+    }
+  });
+
+  it("1.5：invalid（列是 integer，小数不收）", () => {
+    const form = maxDistanceForm();
+    form.set("maxDistanceKm", "1.5");
+    const result = expectErrorOn(form, "maxDistanceKm");
+    if (!result.ok) {
+      expect(result.errors.maxDistanceKm).toBe("invalid");
+    }
+  });
+
+  it("缺键：invalid", () => {
+    const form = maxDistanceForm();
+    form.delete("maxDistanceKm");
+    const result = expectErrorOn(form, "maxDistanceKm");
+    if (!result.ok) {
+      expect(result.errors.maxDistanceKm).toBe("invalid");
+    }
+  });
+
+  it.each(["-5", "１００"])("%s：invalid", (value) => {
+    const form = maxDistanceForm();
+    form.set("maxDistanceKm", value);
+    const result = expectErrorOn(form, "maxDistanceKm");
+    if (!result.ok) {
+      expect(result.errors.maxDistanceKm).toBe("invalid");
+    }
+  });
+});
+
+describe("parseAutoGrabRuleForm：回填 values", () => {
+  it("失败时逐字段回填用户填的值（多选回填字符串条目）", () => {
+    const form = validForm();
+    form.delete("categoryIds");
+    form.append("categoryIds", "plumbing");
+    form.append("categoryIds", "roofing");
+    form.set("dailyCap", "0");
+    const result = parse(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.values).toEqual({
+        categoryIds: ["plumbing", "roofing"],
+        areaMode: "serviceArea",
+        maxDistanceKm: "",
+        minPrice: "25",
+        days: ["1", "2"],
+        startTime: "08:00",
+        endTime: "18:00",
+        dailyCap: "0",
+        minIntervalMinutes: "60",
+      });
+    }
+  });
+
+  it("字段缺失回填空串 / 空数组", () => {
+    const result = parse(new FormData());
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.values).toEqual({
+        categoryIds: [],
+        areaMode: "",
+        maxDistanceKm: "",
+        minPrice: "",
+        days: [],
+        startTime: "",
+        endTime: "",
+        dailyCap: "",
+        minIntervalMinutes: "",
+      });
+      // 除 maxDistanceKm（serviceArea 时忽略，decided 4）外每个字段都有错。
+      for (const field of [
+        "categoryIds",
+        "areaMode",
+        "minPrice",
+        "days",
+        "startTime",
+        "endTime",
+        "dailyCap",
+        "minIntervalMinutes",
+      ]) {
+        expect(result.errors[field as keyof typeof result.errors]).toBeDefined();
+      }
+    }
+  });
+});
+
+// 票面指定的六类恶意输入里的字符串类合并（protocolAndAt 是 URL 形态，
+// 本表单没有 URL 字段，票面也没点名）。
+const STRING_CASES = [
+  ...controlChars,
+  ...slashBackslash,
+  ...nonAsciiLookalikes,
+  ...fullWidthDigits,
+  ...emptyAndLong,
+];
+
+describe("parseAutoGrabRuleForm × 恶意输入用例集", () => {
+  describe.each([
+    "dailyCap",
+    "minIntervalMinutes",
+    "minPrice",
+    "startTime",
+    "endTime",
+    "maxDistanceKm",
+    "areaMode",
+  ] as const)("%s", (field) => {
+    it.each(STRING_CASES)("$label：校验失败并回填原值", ({ label, value }) => {
+      const form = validForm();
+      if (field === "maxDistanceKm") {
+        // 距离只在 maxDistance 模式下校验（serviceArea 忽略，decided 4）。
+        form.set("areaMode", "maxDistance");
+      }
+      form.set(field, value);
+      const result = expectErrorOn(form, field);
+      if (!result.ok) {
+        expect(result.values[field]).toBe(value);
+      }
+    });
+
+    it("File 条目（非字符串）：校验失败，回填空串", () => {
+      const form = validForm();
+      if (field === "maxDistanceKm") {
+        form.set("areaMode", "maxDistance");
+      }
+      form.set(field, new File(["x"], "oops.txt"));
+      const result = expectErrorOn(form, field);
+      if (!result.ok) {
+        expect(result.values[field]).toBe("");
+      }
+    });
+
+    it("同名字段提交两次：校验失败，不偏袒任何一个值", () => {
+      const SECOND_VALUES = {
+        dailyCap: "3",
+        minIntervalMinutes: "60",
+        minPrice: "25",
+        startTime: "08:00",
+        endTime: "18:00",
+        maxDistanceKm: "100",
+        areaMode: "serviceArea",
+      } as const;
+      const form = validForm();
+      if (field === "maxDistanceKm") {
+        form.set("areaMode", "maxDistance");
+      }
+      // validForm 里没有 maxDistanceKm：先 set 再 append 才是同名两次。
+      form.set(field, SECOND_VALUES[field]);
+      form.append(field, SECOND_VALUES[field]);
+      expectErrorOn(form, field);
+    });
+  });
+
+  describe.each(["startTime", "endTime"] as const)("%s 的全角冒号", (field) => {
+    it("22：00：校验失败", () => {
+      const form = validForm();
+      form.set(field, "22：00");
+      expectErrorOn(form, field);
+    });
+  });
+
+  describe("categoryIds", () => {
+    it.each(STRING_CASES)("条目 $label：校验失败", ({ value }) => {
+      const form = validForm();
+      form.delete("categoryIds");
+      form.append("categoryIds", value);
+      expectErrorOn(form, "categoryIds");
+    });
+
+    it("File 条目：校验失败", () => {
+      const form = validForm();
+      form.delete("categoryIds");
+      form.append("categoryIds", new File(["x"], "oops.txt"));
+      expectErrorOn(form, "categoryIds");
+    });
+
+    it("同一条目提交两次：校验失败", () => {
+      const form = validForm();
+      form.delete("categoryIds");
+      form.append("categoryIds", "plumbing");
+      form.append("categoryIds", "plumbing");
+      expectErrorOn(form, "categoryIds");
+    });
+  });
+
+  describe("days", () => {
+    it.each(STRING_CASES)("条目 $label：校验失败", ({ value }) => {
+      const form = validForm();
+      form.delete("days");
+      form.append("days", value);
+      expectErrorOn(form, "days");
+    });
+
+    it("File 条目：校验失败", () => {
+      const form = validForm();
+      form.delete("days");
+      form.append("days", new File(["x"], "oops.txt"));
+      expectErrorOn(form, "days");
+    });
+
+    it("同一条目提交两次：校验失败", () => {
+      const form = validForm();
+      form.delete("days");
+      form.append("days", "1");
+      form.append("days", "1");
+      expectErrorOn(form, "days");
+    });
+  });
+});

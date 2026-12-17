@@ -37,7 +37,13 @@ import { lookupSuburb } from "../app/core/nz-suburbs";
 import { tierForWorker } from "../app/core/tier";
 import { maskNzBankAccount } from "../app/worker/bank-account";
 import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
-import { moveJobStartToSoon, pool, repo, warrantyClaims } from "./support/db";
+import {
+  marketplace,
+  moveJobStartToSoon,
+  pool,
+  repo,
+  warrantyClaims,
+} from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { stubRequests } from "./support/external-api-stub";
 import {
@@ -1903,6 +1909,64 @@ test.describe.serial("主链路", () => {
     ).toContainText("Payment failed");
   });
 
+  // #1413（#695 决定 Q2=A）：Requester 隐藏过的支付失败单不再出现在
+  // 「我的工单」里，未隐藏的照常列出；详情页照常能打开。隐藏走 Core 的
+  // hideJob（详情页按钮在后续子票），支付失败单在测试进程里直写库。
+  test("列表页：隐藏过的支付失败单不再列出，未隐藏的照常列出，详情页仍能打开（#1413）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const failedJob = async (title: string) => {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const job = await repo.saveJobAwaitingPayment(
+        {
+          requesterId: "requester-1",
+          title,
+          description: { text: "Payment failed.", lang: "en" },
+          price: 13_000,
+          timeWindow: {
+            start,
+            end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt: new Date(),
+          category: snapshotOf(preset),
+        },
+        { price: 13_000, fee: 680 },
+      );
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+      return job;
+    };
+    const visibleTitle = "E2E 1413 visible failed job";
+    const hiddenTitle = "E2E 1413 hidden failed job";
+    await failedJob(visibleTitle);
+    const hidden = await failedJob(hiddenTitle);
+    const rowOf = (title: string) =>
+      page.getByRole("table").getByRole("row").filter({ hasText: title });
+
+    await page.goto("/requester/jobs");
+    await expect(rowOf(hiddenTitle)).toHaveCount(1);
+
+    await marketplace().hideJob("requester-1", hidden.id);
+    await page.goto("/requester/jobs");
+    // 先断言未隐藏的那行在（页面已渲染），再断言隐藏的不在。
+    await expect(rowOf(visibleTitle)).toHaveCount(1);
+    await expect(rowOf(visibleTitle).getByRole("cell").nth(1)).toContainText(
+      "Payment failed",
+    );
+    await expect(rowOf(hiddenTitle)).toHaveCount(0);
+    await expect(
+      page
+        .locator('ul[class*="md:hidden"]')
+        .locator("li", { hasText: hiddenTitle }),
+    ).toHaveCount(0);
+
+    await page.goto(`/requester/jobs/${hidden.id}`);
+    await expect(page.getByRole("heading", { name: hiddenTitle })).toBeVisible();
+  });
+
   // #695 决定 Q1=A（#1411）：详情页的价格卡对支付失败、待付款的单取付款
   // 记录的金额，合计行写明还没扣款；不显示账本净额 NZ$0.00。两张单在
   // 测试进程里直写库（同上一条列表用例）：待付款的不结算，支付失败的
@@ -2112,11 +2176,16 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toContainText("NZ$5.80");
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     // 等提交回合完成（退款卡只在 loader 重读到 cancelled 后出现），
-    // 再断言徽章；这里过早 goto 会打断还没发出的提交 POST。
-    await expect(page.getByText("Refunded", { exact: true })).toBeVisible();
+    // 再断言徽章；这里过早 goto 会打断还没发出的提交 POST。网关退款要等
+    // 调度推进派发，刚取消时显示「Refund processing」、不显示
+    // 「Refunded」（#1875）。
+    await expect(
+      page.getByText("Refund processing", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Refunded", { exact: true })).toHaveCount(0);
     await expectJobStatus(page, job.id, "Cancelled");
     const refundCard = page
-      .getByText("Refunded", { exact: true })
+      .getByText("Refund processing", { exact: true })
       .locator("..");
     await expect(refundCard).toContainText("NZ$110.00");
     await expect(refundCard).toContainText("NZ$5.80");
@@ -2128,7 +2197,7 @@ test.describe.serial("主链路", () => {
       page.getByRole("button", { name: "Cancel job" }),
     ).toHaveCount(0);
 
-    // #1872：My jobs 列表这一行两格与详情页「Refunded」两行同口径——
+    // #1872：My jobs 列表这一行两格与详情页退款卡两行同口径——
     // 降过价的单显示取消时的价 NZ$110.00 与最后一条退款分录 NZ$5.80，
     // Service Fee 不是账本净额 NZ$0.00。
     await page.goto("/requester/jobs");
@@ -2353,7 +2422,10 @@ test.describe.serial("主链路", () => {
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel job" }).click();
-    await expect(page.getByText("Refunded", { exact: true })).toBeVisible();
+    // 网关退款要等调度推进派发，刚取消时显示「Refund processing」（#1875）。
+    await expect(
+      page.getByText("Refund processing", { exact: true }),
+    ).toBeVisible();
     await expectJobStatus(page, orgJob.id, "Cancelled");
 
     // 非成员：现建 Requester 打开同一个 URL，与不存在的 id 一样 404。
@@ -4730,6 +4802,12 @@ test.describe.serial("主链路", () => {
       const priority = page.getByLabel("Priority Window (minutes)");
       await expect(favorite).toHaveValue("30");
       await expect(priority).toHaveValue("10");
+      // #1896 起本页有两张表单、两个「Save changes」（下方多了自动抢单
+      // 一块）：把按钮收窄到时长表单，别让 strict mode 撞两个元素。
+      const durationSave = page
+        .locator("form")
+        .filter({ has: page.getByLabel("Favorite-only period (minutes)") })
+        .getByRole("button", { name: "Save changes" });
 
       // Priority Window 改 15 保存：回本页、刷新（重新走 loader 现读）
       // 后仍是 15。等保存的 POST 返回再往下（写法同上面 Tier 用例，
@@ -4741,7 +4819,7 @@ test.describe.serial("主链路", () => {
             res.request().method() === "POST" &&
             new URL(res.url()).pathname.startsWith("/operator/open-phases"),
         ),
-        page.getByRole("button", { name: "Save changes" }).click(),
+        durationSave.click(),
       ]);
       await expect(page).toHaveURL(/\/operator\/open-phases$/);
       await expect(priority).toHaveValue("15");
@@ -4756,7 +4834,7 @@ test.describe.serial("主链路", () => {
       // /^\d{1,4}$/，落 invalid 而不是 outOfRange）、输入框回填 -1、
       // aria-invalid；刷新后仍是 15（没写库）。
       await priority.fill("-1");
-      await page.getByRole("button", { name: "Save changes" }).click();
+      await durationSave.click();
       await expect(page.getByText("Enter a valid value.")).toBeVisible();
       await expect(priority).toHaveValue("-1");
       await expect(priority).toHaveAttribute("aria-invalid", "true");
@@ -9766,6 +9844,84 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "en", "/worker/me");
   });
 
+  // #1907（Auto-Grab Rule 设置页，#1113 拆 3/5）：从「我的」页的链接进
+  // /worker/me/auto-grab；没存过规则时显示默认值（每天上限与间隔取平台
+  // 参数）；勾一个 Category、最低价格 50 保存后出现 role="status" 成功
+  // 提示并回显；每天上限超过平台上限时字段下报错、最低价格保留刚填的值、
+  // 不写库。auto_grab_rules 每次 e2e 开场都会清空，起点是「没存过」。
+  test("Worker Auto-Grab Rule 设置页：默认值、保存成功回显、超平台上限字段报错（#1907）", async () => {
+    const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。
+    await login(page, WORKER_PHONE, "/worker/me");
+    await page.goto("/worker/me");
+    const config = await repo.getAutoGrabConfig();
+
+    // 1. 「我的」页的链接进入本页，看到标题与默认值。
+    const link = page.getByRole("link", { name: "Auto-Grab Rule", exact: true });
+    await expect(link).toHaveAttribute("href", "/worker/me/auto-grab");
+    await link.click();
+    await expect(page).toHaveURL(/\/worker\/me\/auto-grab$/);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Auto-Grab Rule" }),
+    ).toBeVisible();
+    const dailyCap = page.getByLabel("Daily auto-grab cap");
+    const interval = page.getByLabel(
+      "Minimum interval between auto-grabs (minutes)",
+    );
+    const minPrice = page.getByLabel("Minimum Job price (NZ$)");
+    await expect(dailyCap).toHaveValue(String(config.dailyCap));
+    await expect(interval).toHaveValue(String(config.minIntervalMinutes));
+    await expect(minPrice).toHaveValue("0");
+    for (const day of ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]) {
+      await expect(
+        page.getByRole("checkbox", { name: day, exact: true }),
+      ).toBeChecked();
+    }
+    for (const day of ["Saturday", "Sunday"]) {
+      await expect(
+        page.getByRole("checkbox", { name: day, exact: true }),
+      ).not.toBeChecked();
+    }
+    await expect(
+      page.getByRole("radio", { name: "Service area", exact: true }),
+    ).toBeChecked();
+    const gardening = page.locator(
+      'input[name="categoryIds"][value="gardening"]',
+    );
+    await expect(gardening).toHaveCount(1);
+    await expect(page.locator('input[name="categoryIds"]:checked')).toHaveCount(
+      0,
+    );
+
+    // 2. 勾一个 Category、最低价格 50 保存：跳回本页出现成功提示并回显。
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    await gardening.check();
+    await minPrice.fill("50");
+    await save.click();
+    await expect(page).toHaveURL(/\/worker\/me\/auto-grab\?saved=1$/);
+    await expect(page.getByRole("status")).toHaveText("Auto-Grab Rule saved.");
+    await expect(minPrice).toHaveValue("50");
+    await expect(gardening).toBeChecked();
+    // 去掉 ?saved=1 重新打开：值来自库，没有成功提示。
+    await page.goto("/worker/me/auto-grab");
+    await expect(minPrice).toHaveValue("50");
+    await expect(gardening).toBeChecked();
+    await expect(page.getByRole("status")).toHaveCount(0);
+
+    // 3. 每天上限填 99：字段下出现超平台上限的错误，最低价格保留 50。
+    await dailyCap.fill("99");
+    await save.click();
+    await expect(dailyCap).toHaveAttribute("aria-invalid", "true");
+    await expect(dailyCap).toHaveAccessibleDescription(
+      /The daily cap cannot exceed the platform limit\./,
+    );
+    await expect(dailyCap).toHaveValue("99");
+    await expect(minPrice).toHaveValue("50");
+    // 不写库：重新打开仍是平台默认的每天上限。
+    await page.goto("/worker/me/auto-grab");
+    await expect(dailyCap).toHaveValue(String(config.dailyCap));
+  });
+
   // #1306（/worker/me 收款银行账户卡片，ADR 0015）：第三张独立表单。
   // 填户名和账号保存后，卡片只显示户名和掩码、账号输入框清空，整页
   //（含序列化进 <script> 的 loaderData / actionData）不含完整账号的
@@ -11938,15 +12094,19 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
-  // #1523（票面验收 2）：证据页的 Check-in 与完工定位。另建 Worker、另造
-  // 一张单并排在 describe 最后（理由同上面的 #1295）：新单会留在 Dispute
-  // 列表里，放到前面会改坏 #1210 写死 1 行的断言。号码 91–99 已被别的
-  // 用例占用（93 是 role-home 的 Worker）。两处定位取不同的坐标，每一行
-  // 断言自己的链接——Check-in 与完工调换了也会变红。入口照票面：Operator
-  // 导航 → Dispute → 列表里按 Job 标题进证据页，不 goto。复用 #1295 结束
-  // 时 operatorPage 的登录会话（operator-1，finance）：发码 60 秒限频，
-  // 紧接着再登录会撞上。
-  test("Operator Dispute 证据页：从导航进入，Check-in 与完工各显示坐标和「Open in Maps」链接（#1523）", async () => {
+  // #1523（票面验收 2）+ #1902（票面 Browser check）：证据页的 Check-in
+  // 与完工定位、定位核对距离。另建 Worker、另造一张单并排在 describe
+  // 最后（理由同上面的 #1295）：新单会留在 Dispute 列表里，放到前面会
+  // 改坏 #1210 写死 1 行的断言。号码 91–99 已被别的用例占用（93 是
+  // role-home 的 Worker）。两处定位取不同的坐标，每一行断言自己的链接
+  // ——Check-in 与完工调换了也会变红。Job 走 publishE2eJob 的默认地址
+  //（Mount Wellington，没有门牌级坐标）：两行各显示按城区中心点的估算
+  //（期望公里数按同一口径现算），没有 Location Mismatch 标记。入口照
+  // 票面：Operator 导航 → Dispute → 列表里按 Job 标题进证据页，不 goto。
+  // 复用 #1295 结束时 operatorPage 的登录会话（operator-1，finance）：
+  // 发码 60 秒限频，紧接着再登录会撞上；切 zh-CN 断言中文文案后 finally
+  // 切回 en，不把语言留给后面的用例。
+  test("Operator Dispute 证据页：从导航进入，Check-in 与完工各显示坐标、「Open in Maps」链接与按城区估算的距离，en / zh-CN 与 375 宽（#1523、#1902）", async () => {
     const page = operatorPage!;
     const disputeWorker = await repo.createUser({
       phone: "+64210000090",
@@ -11956,6 +12116,10 @@ test.describe.serial("主链路", () => {
       "requester-1",
       "E2E dispute location job",
     );
+    const pickupCenter = lookupSuburb("Mount Wellington", "Auckland");
+    if (!pickupCenter) {
+      throw new Error("nz-suburbs 表里查不到 Mount Wellington");
+    }
     const checkInLocation: GeoFix = {
       lat: -36.8485,
       lng: 174.7633,
@@ -11968,6 +12132,14 @@ test.describe.serial("主链路", () => {
       accuracyM: 12,
       capturedAt: new Date(),
     };
+    // 期望的公里数按与 loader 同一口径现算（suburb 中心点 + haversine +
+    // 整公里取整），坐标不写死成距离。
+    const checkInKm = roundDistanceKm(haversineKm(checkInLocation, pickupCenter));
+    const completionKm = roundDistanceKm(
+      haversineKm(completionLocation, pickupCenter),
+    );
+    expect(checkInKm).not.toBe("<1");
+    expect(completionKm).not.toBe("<1");
     const assignment = await grab(disputeWorker.id, job.id);
     await checkIn(disputeWorker.id, assignment.id, checkInLocation);
     await submitEvidence(
@@ -12027,9 +12199,12 @@ test.describe.serial("主链路", () => {
     await expect(completionRow).toHaveCount(1);
 
     // 坐标按 4 位小数显示；链接的期望值手写（6 位小数），不在 spec 里调
-    // mapPointUrl 算——改了链接格式，这里才会变红。
-    await expect(checkInRow.locator("dd p")).toHaveText("-36.8485, 174.7633");
-    await expect(completionRow.locator("dd p")).toHaveText(
+    // mapPointUrl 算——改了链接格式，这里才会变红。#1902 起行里还有
+    // 距离行，坐标取第一段 <p>。
+    await expect(checkInRow.locator("dd p").first()).toHaveText(
+      "-36.8485, 174.7633",
+    );
+    await expect(completionRow.locator("dd p").first()).toHaveText(
       "-36.8523, 174.7691",
     );
     const checkInLink = checkInRow.getByRole("link", { name: "Open in Maps" });
@@ -12054,19 +12229,101 @@ test.describe.serial("主链路", () => {
       locationCard.getByText("Location not provided"),
     ).toHaveCount(0);
 
-    // 票面验收 2：375 宽截图一张（写法同 #1056 的 390 宽截图：记下原视口
-    // → 改宽 → 截图 → finally 恢复）。先滚到定位区块，截图里才看得到它。
-    const originalViewport = page.viewportSize();
-    await page.setViewportSize({ width: 375, height: 812 });
+    // #1902：Job 没有门牌级坐标，两行各显示按城区中心点的估算文案，没有
+    // Location Mismatch 标记；#1523 的「Open in Maps」链接仍在（上面已
+    // 各断言一次）。行可见后再断言没有标记，否定断言才不会空过（#1101）。
+    const checkInDistance = checkInRow.getByText(
+      `about ${checkInKm} km (estimated by suburb)`,
+      { exact: true },
+    );
+    const completionDistance = completionRow.getByText(
+      `about ${completionKm} km (estimated by suburb)`,
+      { exact: true },
+    );
+    await expect(checkInDistance).toHaveCount(1);
+    await expect(completionDistance).toHaveCount(1);
+    await expect(checkInDistance).toBeVisible();
+    await expect(completionDistance).toBeVisible();
+    await expect(
+      locationCard.getByText("Location Mismatch"),
+    ).toHaveCount(0);
+    await fullPageScreenshot(
+      page,
+      "test-results/operator-1902-dispute-location-check-desktop-en.png",
+    );
+
+    // zh-CN：同一页两行显示中文估算文案，页面不出现英文 Location
+    // Mismatch；finally 里切回 en。切换语言是整页导航：行标签变成
+    //「到场签到 / 完工」，要按中文标签重新定位（上面的 checkInRow 锁的是
+    // 英文 dt 文本，切语言后查不到）。
+    const evidenceUrl = `/operator/disputes/${assignment.id}`;
     try {
-      await locationCard.scrollIntoViewIfNeeded();
-      await page.screenshot({
-        path: "test-results/operator-1523-dispute-location-375.png",
-      });
-    } finally {
-      if (originalViewport) {
+      await switchLang(page, "zh-CN", evidenceUrl);
+      await expect(
+        page.getByRole("heading", { level: 1, name: "E2E dispute location job" }),
+      ).toBeVisible();
+      const zhLocationCard = page
+        .getByRole("heading", { name: "定位", exact: true })
+        .locator("..");
+      await expect(zhLocationCard).toHaveCount(1);
+      const zhCheckInRow = zhLocationCard
+        .locator("dt", { hasText: /^到场签到$/ })
+        .locator("..");
+      const zhCompletionRow = zhLocationCard
+        .locator("dt", { hasText: /^完工$/ })
+        .locator("..");
+      await expect(zhCheckInRow).toHaveCount(1);
+      await expect(zhCompletionRow).toHaveCount(1);
+      const zhCheckInDistance = zhCheckInRow.getByText(
+        `约 ${checkInKm} 公里（按城区估算）`,
+        { exact: true },
+      );
+      const zhCompletionDistance = zhCompletionRow.getByText(
+        `约 ${completionKm} 公里（按城区估算）`,
+        { exact: true },
+      );
+      await expect(zhCheckInDistance).toHaveCount(1);
+      await expect(zhCompletionDistance).toHaveCount(1);
+      await expect(zhCheckInDistance).toBeVisible();
+      await expect(zhCompletionDistance).toBeVisible();
+      await expect(page.locator("body")).not.toContainText("Location Mismatch");
+
+      // 票面验收 2（#1523、#1902）：375 宽整页截图（fullPageScreenshot），
+      // 距离行一行排下、页面没有横向滚动（写法同 #1901 的 375 断言）。
+      const originalViewport = page.viewportSize();
+      if (!originalViewport) {
+        throw new Error("operatorPage 需要固定视口：viewportSize() 为空");
+      }
+      await page.setViewportSize({ width: 375, height: 812 });
+      try {
+        await expect(zhCheckInDistance).toBeVisible();
+        await expect(zhCompletionDistance).toBeVisible();
+        const fits = await zhCheckInDistance.evaluate((el) => {
+          const card = el.closest(".bg-card");
+          if (!card) return false;
+          const r = el.getBoundingClientRect();
+          const c = card.getBoundingClientRect();
+          return (
+            el.scrollWidth <= el.clientWidth &&
+            r.left >= c.left &&
+            r.right <= c.right
+          );
+        });
+        expect(fits).toBe(true);
+        expect(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= window.innerWidth,
+          ),
+        ).toBe(true);
+        await fullPageScreenshot(
+          page,
+          "test-results/operator-1902-dispute-location-check-375-zh-CN.png",
+        );
+      } finally {
         await page.setViewportSize(originalViewport);
       }
+    } finally {
+      await switchLang(page, "en", evidenceUrl);
     }
   });
 
@@ -14468,6 +14725,99 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
     } finally {
       await page.context().close();
+    }
+  });
+
+  // Requester 详情页的取货 / 送达地址（#1911，#1890 拆 1/2）：时间窗口卡
+  // 之后的地址卡，送货单两行（取货 + 送达），非送货单只有「地址」一行；zh-CN
+  // 标签是「取货地址」「送达地址」「地址」。坐标是隐私数据（ADR 0017）：页面 HTML
+  // 与 .data 里都没有坐标字段名，也没有该 Job 自己的坐标数值。放在最后：
+  // 新发两张 requester-1 的单，不改坏前面按条数断言的列表用例。
+  test("Requester 详情页地址卡：送货单显示取货与送达地址，非送货单只有「地址」一行，zh-CN 标签，页面与 .data 不含坐标（#1911）", async () => {
+    const deliveryJob = await publishE2eJob(
+      "requester-1",
+      "E2E requester address delivery job",
+      "delivery",
+    );
+    const plainJob = await publishE2eJob(
+      "requester-1",
+      "E2E requester address plain job",
+    );
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+
+    // 地址行：<p>标签<span>地址</span></p>，同一张卡里。
+    const addressRow = (label: string) =>
+      requester.locator("p").filter({
+        has: requester.locator("span"),
+        hasText: new RegExp(`^${label}`),
+      });
+
+    const deliveryUrl = `/requester/jobs/${deliveryJob.id}`;
+    await requester.goto(deliveryUrl);
+    const pickupRow = addressRow("Pick-up address");
+    const dropoffRow = addressRow("Drop-off address");
+    await expect(pickupRow).toHaveCount(1);
+    await expect(pickupRow.locator("span")).toHaveText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    await expect(dropoffRow).toHaveCount(1);
+    await expect(dropoffRow.locator("span")).toHaveText(
+      "128 Ponsonby Road, Ponsonby, Auckland, 1011",
+    );
+    // 两行在同一张卡里（地址卡唯一）。
+    await expect(
+      pickupRow.locator("xpath=..").locator("p"),
+    ).toHaveCount(2);
+
+    // 坐标不下发：HTML 与 .data 都没有坐标字段名，也没有该 Job 的坐标值。
+    const coords = [
+      deliveryJob.addressLat,
+      deliveryJob.addressLng,
+      deliveryJob.dropoffLat,
+      deliveryJob.dropoffLng,
+    ].filter((v): v is number => typeof v === "number");
+    const html = await requester.content();
+    const dataText = await (
+      await requester.request.get(`${deliveryUrl}.data`)
+    ).text();
+    expect(dataText).toContain("1 Smoke Test Lane, Mount Wellington");
+    for (const text of [html, dataText]) {
+      expect(text).not.toMatch(/(address|dropoff)(Lat|Lng)/);
+      for (const value of coords) {
+        expect(text).not.toContain(String(value));
+      }
+    }
+
+    // 非送货单：取货行在，送达行没有（取货行已断言唯一再做否定断言）。
+    const plainUrl = `/requester/jobs/${plainJob.id}`;
+    // 非送货类没有「取货」，标签是「Address」。
+    await requester.goto(plainUrl);
+    const plainRow = addressRow("Address");
+    await expect(plainRow).toHaveCount(1);
+    await expect(plainRow.locator("span")).toHaveText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    await expect(pickupRow).toHaveCount(0);
+    await expect(dropoffRow).toHaveCount(0);
+
+    // zh-CN：标签换成「取货地址」「送达地址」；finally 切回 en。
+    try {
+      await switchLang(requester, "zh-CN", deliveryUrl);
+      await expect(addressRow("取货地址")).toHaveCount(1);
+      await expect(addressRow("送达地址")).toHaveCount(1);
+      await expect(addressRow("送达地址").locator("span")).toHaveText(
+        "128 Ponsonby Road, Ponsonby, Auckland, 1011",
+      );
+      await requester.goto(plainUrl);
+      await expect(addressRow("地址")).toHaveCount(1);
+      await expect(addressRow("取货地址")).toHaveCount(0);
+      await expect(addressRow("送达地址")).toHaveCount(0);
+    } finally {
+      await switchLang(requester, "en", plainUrl);
     }
   });
 });

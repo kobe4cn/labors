@@ -1,6 +1,7 @@
 import { normalizePhone } from "../auth/otp";
 import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import type { RequesterJobRow } from "../requester/job-rows";
+import { hiddenFromRequesterList } from "../requester/list-visibility";
 import { parsePaymentLimitCents } from "./payment-limit";
 import {
   OrganizationMemberExistsError,
@@ -119,6 +120,18 @@ export class PaymentMethodSetupRejectedError extends Error {
   constructor(reason: string) {
     super(`confirmPaymentMethodSetup: ${reason}`);
     this.name = "PaymentMethodSetupRejectedError";
+  }
+}
+
+/**
+ * 解绑付款方式时撞上并发替换（#1389，ADR 0010）：读到旧值之后，另一
+ * 个管理员已把付款方式换掉，清库条件不满足。错误信息固定文案，不带
+ * 付款方式 id、Customer id 等敏感值，调用方按 409 提示刷新后重试。
+ */
+export class PaymentMethodChangedError extends Error {
+  constructor() {
+    super("removePaymentMethod: the payment method was changed concurrently, reload and retry");
+    this.name = "PaymentMethodChangedError";
   }
 }
 
@@ -332,7 +345,9 @@ export interface Organizations {
   /**
    * 管理员解绑付款方式（#1243，ADR 0010）：先清库再 detach 旧的，
    * detach 失败只记日志、解绑照样生效。Customer id 保留。还没绑定时
-   * 什么都不做，也不调网关。
+   * 什么都不做，也不调网关。并发方已换过付款方式时抛
+   * PaymentMethodChangedError（#1389），不调网关；并发方已解绑时按
+   * 幂等成功返回。
    */
   removePaymentMethod(actor: User, orgId: string): Promise<void>;
 }
@@ -616,7 +631,11 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
 
     // #1243（ADR 0010）：解绑同理——先清库再 detach，detach 失败只记
     // 日志、解绑照样生效；没绑定时什么都不做，网关零调用。清库同样带
-    // 读到的旧值作条件（#1318）：并发方已经换过时条件不满足，盖不掉。
+    // 读到的旧值作条件（#1318）：并发方已经换过时条件不满足，盖不掉
+    //（#1389）——此时抛 PaymentMethodChangedError，不 detach，让调用
+    // 方按 409 提示刷新后重试，而不是静默地什么都没解绑。并发方同样是
+    // 解绑（重读已是未绑定）时目标已达成，按幂等成功返回，旧 pm 由先
+    // 清库的那一方 detach。
     async removePaymentMethod(actor, orgId) {
       await requireAdmin(actor, orgId);
       const previousPaymentMethodId =
@@ -631,7 +650,10 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
           previousPaymentMethodId,
         ))
       ) {
-        return;
+        if ((await repo.getOrganization(orgId))?.paymentMethod === undefined) {
+          return;
+        }
+        throw new PaymentMethodChangedError();
       }
       await detachPaymentMethodQuietly(orgId, previousPaymentMethodId);
     },
@@ -659,10 +681,13 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
         repo.listAssignments(),
         repo.listLedgerEntries(),
       ]);
+      // Requester 隐藏过的支付失败单不再列出（#1413）：过滤在付款查询
+      // 与拼行之前，同个人列表（app/routes/requester.jobs.tsx）。
+      const visibleJobs = jobs.filter((job) => !hiddenFromRequesterList(job));
       // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：金额取付款记录，
       // 只取 Organization 名下的候选，一次批量取回。
-      const payments = await paymentsForJobRows(repo, jobs, [orgId]);
-      return requesterJobRows(orgId, jobs, assignments, ledger, payments);
+      const payments = await paymentsForJobRows(repo, visibleJobs, [orgId]);
+      return requesterJobRows(orgId, visibleJobs, assignments, ledger, payments);
     },
   };
 }

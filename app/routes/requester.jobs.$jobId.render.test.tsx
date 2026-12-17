@@ -13,6 +13,13 @@ import type { BadgeStatus } from "../ui/status-badge";
 import type { WarrantyClaimStatus } from "../core/warranty-claim";
 import { linkHrefsByName } from "../test/markup";
 
+/** 退款卡下发数据（#1875）：每行按网关结果拆 Refunded / Refund
+ *  processing 两格，只有金额、没有网关原始记录。 */
+interface RefundCardData {
+  jobPrice: { refundedCents: number; processingCents: number };
+  serviceFee: { refundedCents: number; processingCents: number };
+}
+
 // 与 requester.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化）。
 // acceptance 是 #239 的验收数据（GeoFix 已串行化；这里不带定位，
 // 「未提供定位」要显示）。
@@ -26,6 +33,11 @@ const DETAIL_BASE = {
   status: "open" as BadgeStatus,
   // 送货类 Job：checkedIn 的徽章换取货文案（#958 拆 3）。
   isDelivery: false,
+  // #1890 拆 1/2 loader 新增：拼好的取货 / 送达地址行（坐标数值不出
+  // loader，ADR 0017）；非送货类 dropoffAddress 固定 null。默认没有
+  // 地址（地址卡不渲染），要地址卡的用例自己带值。
+  pickupAddress: null as string | null,
+  dropoffAddress: null as string | null,
   timeWindowText: "9 Jan 2027, 9:00 am – 11:00 am",
   jobPriceCents: 12000,
   serviceFeeCents: 900,
@@ -40,7 +52,7 @@ const DETAIL_BASE = {
   cancelCallOutFeeCents: null as number | null,
   cancelRefundCents: null as number | null,
   paymentAvailable: true,
-  refund: null as { jobPriceCents: number; serviceFeeCents: number } | null,
+  refund: null as RefundCardData | null,
   // #893 loader 新增：Grab 后取消的金额卡（只有未放弃 Assignment 的
   // cancelled 单才有）；金额全部取自账本。
   postGrabCancel: null as {
@@ -302,6 +314,15 @@ function cardContents(html: string): string[] {
   return parts.slice(1);
 }
 
+/** 地址卡（#1890 拆 1/2）里的行：标签（<p> 开头的字典文案）与紧随
+ *  <span> 里的地址值成对返回。按行断言标签与值，不做全页子串匹配
+ * （#1101）；只对筛出来的地址卡段用，整页上会误配别的卡的行。 */
+function addressRows(card: string): string[][] {
+  return [
+    ...card.matchAll(/<p[^>]*>([^<]*)<span[^>]*>([^<]*)<\/span><\/p>/g),
+  ].map((m) => [m[1]!, m[2]!]);
+}
+
 /** 验收卡（#239）：含验收标题的那段 Card——定位核对行在照片两栏里，
  * 按 Card 段断言，避免别的区块碰巧出现同样的词（#1101：否定断言之前
  * 先确认目标存在）。 */
@@ -354,6 +375,53 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
     expect(html).toContain("Waiting for a worker");
     expect(html).toContain("9 Jan 2027, 9:00 am – 11:00 am");
     expect(html).toContain("Time Window");
+  });
+
+  // 地址卡（#1890 拆 1/2）：在时间窗口卡下面，送货单取货 + 送达两行；
+  // 坐标数值不出 loader（ADR 0017），渲染测试喂 loaderData 本就不带，
+  // 真正锁住坐标的是 loader 测试里的 JSON 断言。
+  it("送货单在时间窗口卡后面显示地址卡：取货与送达两行，一行一个标签一个值", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      isDelivery: true,
+      pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
+      dropoffAddress: "8 Queen Street, Auckland Central, Auckland, 1010",
+    });
+
+    // 地址卡存在且唯一，且排在时间窗口卡之后（#1101：否定断言之前
+    // 先确认目标存在且唯一）。
+    const cards = cardContents(html);
+    const addressCards = cards.filter((card) =>
+      card.includes("Pick-up address"),
+    );
+    expect(addressCards).toHaveLength(1);
+    expect(
+      cards.findIndex((card) => card.includes("Time Window")),
+    ).toBeLessThan(cards.findIndex((card) => card.includes("Pick-up address")));
+
+    // 按行断言：标签是字典文案，值是拼好的四字段地址行。
+    expect(addressRows(addressCards[0]!)).toEqual([
+      ["Pick-up address", "12 Main Street, Parnell, Auckland, 1010"],
+      ["Drop-off address", "8 Queen Street, Auckland Central, Auckland, 1010"],
+    ]);
+  });
+
+  it("非送货单只有一行地址，标签是 Address 不是 Pick-up address，没有送达这一行", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
+    });
+
+    // 先确认地址卡存在且唯一，再做否定断言（#1101）。
+    const addressCards = cardContents(html).filter((card) =>
+      card.includes("12 Main Street, Parnell"),
+    );
+    expect(addressCards).toHaveLength(1);
+    expect(addressRows(addressCards[0]!)).toEqual([
+      ["Address", "12 Main Street, Parnell, Auckland, 1010"],
+    ]);
+    expect(addressCards[0]).not.toContain("Pick-up address");
+    expect(addressCards[0]).not.toContain("Drop-off address");
   });
 
   it("标题旁的徽章是 Requester 视角的文字，不再是「Open」（#159）", () => {
@@ -473,6 +541,46 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+
+  // 地址卡（#1890 拆 1/2，同 en 的用例）：标签用 zh-CN 文案；地址值
+  // 是数据不是文案，两种语言同形。
+  it("送货单显示取货地址与送达地址两行，非送货单只有「地址」一行", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        isDelivery: true,
+        pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
+        dropoffAddress: "8 Queen Street, Auckland Central, Auckland, 1010",
+      },
+      "zh-CN",
+    );
+
+    const addressCards = cardContents(html).filter((card) =>
+      card.includes("取货地址"),
+    );
+    expect(addressCards).toHaveLength(1);
+    expect(addressRows(addressCards[0]!)).toEqual([
+      ["取货地址", "12 Main Street, Parnell, Auckland, 1010"],
+      ["送达地址", "8 Queen Street, Auckland Central, Auckland, 1010"],
+    ]);
+
+    const nonDelivery = renderDetail(
+      {
+        ...DETAIL,
+        pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
+      },
+      "zh-CN",
+    );
+    const nonDeliveryCards = cardContents(nonDelivery).filter((card) =>
+      card.includes("12 Main Street, Parnell"),
+    );
+    expect(nonDeliveryCards).toHaveLength(1);
+    expect(addressRows(nonDeliveryCards[0]!)).toEqual([
+      ["地址", "12 Main Street, Parnell, Auckland, 1010"],
+    ]);
+    expect(nonDeliveryCards[0]).not.toContain("取货地址");
+    expect(nonDeliveryCards[0]).not.toContain("送达地址");
   });
 
   // #1259：被打回（rejected）的徽章是「被打回」；「已拒绝」只留给 Variation 被拒。
@@ -1661,7 +1769,11 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     status: "cancelled",
     canEdit: false,
     canCancel: false,
-    refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+    // 网关退款已派发（gateway_refunds 两条都有）：全部显示 Refunded（#1875）。
+    refund: {
+      jobPrice: { refundedCents: 12000, processingCents: 0 },
+      serviceFee: { refundedCents: 630, processingCents: 0 },
+    },
   };
 
   it("open：改价表单与取消入口都在，表单带 intent=changePrice 与当前价初值", () => {
@@ -1759,6 +1871,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).not.toContain("Total due");
     expect(html).not.toContain("NZ$9.00");
     expect(html).not.toContain("NZ$129.00");
+    // 全部已退（网关退款已派发）时没有「Refund processing」区（#1875）。
+    expect(textsOf(html, "h2")).not.toContain("Refund processing");
   });
 
   it("Grab 后取消：金额卡三行分开显示，没有 Total due 也没有退款区（#893，ADR 0004）", () => {
@@ -1968,7 +2082,11 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
         status: "cancelled",
         canEdit: false,
         canCancel: false,
-        refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+        // 网关退款已派发：全部显示 Refunded（#1875）。
+        refund: {
+          jobPrice: { refundedCents: 12000, processingCents: 0 },
+          serviceFee: { refundedCents: 630, processingCents: 0 },
+        },
       },
       "zh-CN",
     );
@@ -3003,7 +3121,11 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     canCancel: false,
     canRepublish: true,
     abandonedAfterStart: false,
-    refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+    // 网关退款已派发（gateway_refunds 两条都有）：全部显示 Refunded（#1875）。
+    refund: {
+      jobPrice: { refundedCents: 12000, processingCents: 0 },
+      serviceFee: { refundedCents: 630, processingCents: 0 },
+    },
   };
 
   /** 退款卡（标题 h2 是 title 的那张 Card）；先断言恰好一张再返回。 */
@@ -3040,6 +3162,113 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     // 链接照常在。
     expect(textsOf(html, "a")).toContain("Re-publish this job");
     expect(textsOf(html, "p")).not.toContain("Service Fee is not refunded");
+    // 全部已退时反过来：没有「Refund processing」区，也没有说明句（#1875）。
+    expect(textsOf(html, "h2")).not.toContain("Refund processing");
+    expect(html).not.toContain(
+      "Your refund has been submitted and usually arrives",
+    );
+  });
+
+  it("en：网关退款还没派发时显示「Refund processing」与说明句，不显示「Refunded」（#1875）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      // gateway_refunds 还没有这两条分录的记录：两行都是处理中。
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 12000 },
+        serviceFee: { refundedCents: 0, processingCents: 630 },
+      },
+    });
+
+    // 标题按 <h2> 元素断言：处理中恰好一处；「Refunded」区不渲染。
+    expect(textsOf(html, "h2").filter((h) => h === "Refund processing")).toHaveLength(1);
+    expect(textsOf(html, "h2")).not.toContain("Refunded");
+    // 两行应退金额，标签与 Refunded 区同一套（ADR 0004）。
+    expect(priceRows(refundCard(html, "Refund processing"))).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    // 说明句按 <p> 元素断言（内部字样不进页面）。
+    expect(textsOf(html, "p")).toContain(
+      "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
+    );
+    expect(html).not.toContain("shortfall");
+  });
+
+  it("en：0 元 Service Fee（没有退款分录）不会在派发前撑出「Refunded」区（#1875 验收补）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 12000 },
+        serviceFee: { refundedCents: 0, processingCents: 0 },
+      },
+    });
+
+    expect(textsOf(html, "h2")).not.toContain("Refunded");
+    // 处理中区只有 Job price，不出「处理中 NZ$0.00」。
+    expect(priceRows(refundCard(html, "Refund processing"))).toEqual([
+      ["Job price", "NZ$120.00"],
+    ]);
+  });
+
+  it("en：Job price 已退、0 元 Service Fee 时「Refunded」区保留 NZ$0.00 一行，没有处理中区（#1875 验收补）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      refund: {
+        jobPrice: { refundedCents: 12000, processingCents: 0 },
+        serviceFee: { refundedCents: 0, processingCents: 0 },
+      },
+    });
+
+    expect(textsOf(html, "h2")).not.toContain("Refund processing");
+    expect(priceRows(refundCard(html, "Refunded"))).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$0.00"],
+    ]);
+  });
+
+  it("en：部分退款时两张卡都在，各区金额各取一格（#1875）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      // Job 价格退了 9000、差额 3000 处理中；Service Fee 还没退。
+      refund: {
+        jobPrice: { refundedCents: 9000, processingCents: 3000 },
+        serviceFee: { refundedCents: 0, processingCents: 630 },
+      },
+    });
+
+    expect(textsOf(html, "h2").filter((h) => h === "Refunded")).toHaveLength(1);
+    expect(textsOf(html, "h2").filter((h) => h === "Refund processing")).toHaveLength(1);
+    expect(priceRows(refundCard(html, "Refunded"))).toEqual([
+      ["Job price", "NZ$90.00"],
+    ]);
+    expect(priceRows(refundCard(html, "Refund processing"))).toEqual([
+      ["Job price", "NZ$30.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    expect(textsOf(html, "p")).toContain(
+      "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
+    );
+  });
+
+  it("zh-CN：网关退款还没派发时显示「退款处理中」与说明句，不显示「已退款」（#1875）", () => {
+    const html = renderDetail(
+      {
+        ...EXPIRED_REFUNDED,
+        refund: {
+          jobPrice: { refundedCents: 0, processingCents: 12000 },
+          serviceFee: { refundedCents: 0, processingCents: 630 },
+        },
+      },
+      "zh-CN",
+    );
+
+    expect(textsOf(html, "h2").filter((h) => h === "退款处理中")).toHaveLength(1);
+    expect(textsOf(html, "h2")).not.toContain("已退款");
+    expect(priceRows(refundCard(html, "退款处理中"))).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$6.30"],
+    ]);
+    expect(textsOf(html, "p")).toContain("退款已提交，通常几分钟到几个工作日到账。");
   });
 
   it("zh-CN：卡片标题是「已退款」，两行用中文标签，金额同上", () => {

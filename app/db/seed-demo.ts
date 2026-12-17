@@ -752,8 +752,15 @@ async function runDemoJob(
     new Date(Math.min(start.getTime(), now.getTime() - 50 * 60 * 1000)),
   );
   await marketplace.checkIn(worker, assignment.id, {
-    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内
-    beforePhotos: [{ data: PLACEHOLDER_PNG, capturedAt: clock.now() }],
+    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内；
+    // contentType 进白名单才随字节一起存储（#1406），读回时按 PNG 返回
+    beforePhotos: [
+      {
+        data: PLACEHOLDER_PNG,
+        contentType: "image/png",
+        capturedAt: clock.now(),
+      },
+    ],
   });
   if (!reaches(demo.stage, "evidenceSubmitted")) return;
 
@@ -769,8 +776,16 @@ async function runDemoJob(
   }
   await marketplace.submitCompletionEvidence(worker, assignment.id, {
     photos: [
-      { data: PLACEHOLDER_PNG, capturedAt: clock.now() },
-      { data: PLACEHOLDER_PNG, capturedAt: clock.now() },
+      {
+        data: PLACEHOLDER_PNG,
+        contentType: "image/png",
+        capturedAt: clock.now(),
+      },
+      {
+        data: PLACEHOLDER_PNG,
+        contentType: "image/png",
+        capturedAt: clock.now(),
+      },
     ],
     note: en("All done, photos attached."),
   });
@@ -785,21 +800,29 @@ async function runDemoJob(
   evidenceAt(25);
   await marketplace.reject(REQUESTER, assignment.id, {
     reason: en("Part of the job is not finished as described, please redo it."),
-    photos: [PLACEHOLDER_PNG],
+    photos: [{ data: PLACEHOLDER_PNG, contentType: "image/png" }],
   });
   if (!reaches(demo.stage, "disputed")) return;
 
   evidenceAt(15);
   await marketplace.submitCompletionEvidence(worker, assignment.id, {
     photos: [
-      { data: PLACEHOLDER_PNG, capturedAt: clock.now() },
-      { data: PLACEHOLDER_PNG, capturedAt: clock.now() },
+      {
+        data: PLACEHOLDER_PNG,
+        contentType: "image/png",
+        capturedAt: clock.now(),
+      },
+      {
+        data: PLACEHOLDER_PNG,
+        contentType: "image/png",
+        capturedAt: clock.now(),
+      },
     ],
     note: en("Redone as requested."),
   });
   evidenceAt(10);
   await marketplace.reject(REQUESTER, assignment.id, {
     reason: en("Still not right after the redo."),
-    photos: [PLACEHOLDER_PNG],
+    photos: [{ data: PLACEHOLDER_PNG, contentType: "image/png" }],
   });
 }

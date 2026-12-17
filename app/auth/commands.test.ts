@@ -32,6 +32,7 @@ import {
   NothingToPayError,
   type Marketplace,
 } from "../core/marketplace";
+import { JobNotHideableError } from "../core/marketplace/jobs";
 import {
   PayoutLineAlreadySettledError,
   PayoutLineNotFoundError,
@@ -498,6 +499,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.cancelJob("job-1"),
   },
   {
+    command: "hideJob",
+    roles: ["worker", "operator"],
+    call: (c) => c.hideJob("job-1"),
+  },
+  {
     command: "runPayout",
     roles: ["requester", "worker"],
     call: (c) => c.runPayout(),
@@ -827,6 +833,34 @@ describe("命令门面的角色收口", () => {
     const cancelled = await requester.cancelJob(ownJob.id);
     expect(cancelled.status).toBe("cancelled");
     expect(cancelled.price).toBe(20_000);
+  });
+
+  it("hideJob：Requester 能隐藏自己支付失败的单（#1413）；finance Operator 同样被拒", async () => {
+    const { repo, marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const job = await repo.saveJob({
+      requesterId: USERS.requester.id,
+      title: "Move a sofa",
+      description: { text: "Sofa move", lang: "en" },
+      price: 8_000,
+      timeWindow: validTimeWindow(),
+      status: "paymentFailed",
+      publishedAt: NOW,
+    });
+
+    await requester.hideJob(job.id);
+
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.status).toBe("paymentFailed");
+    expect(stored?.hiddenAt).toBeInstanceOf(Date);
+
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+    await expectForbidden("finance Operator 调 hideJob 应被拒", () =>
+      financeOperator.hideJob(job.id),
+    );
   });
 
   it("reject：Requester 自己能打回（发布 → 交证 → 打回）", async () => {
@@ -6303,6 +6337,21 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     ]);
   });
 
+  it("以 Organization 名义隐藏支付失败的单（#1413）：Member B 带 onBehalfOf 能隐藏；个人身份被拒", async () => {
+    const { repo, marketplace, b, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    await repo.updateJob({ ...job, status: "paymentFailed" });
+
+    // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester（orgId），
+    // Core 拒绝（JobNotHideableError；不能放过别的异常）
+    await expect(b.hideJob(job.id)).rejects.toBeInstanceOf(JobNotHideableError);
+    expect((await marketplace.getJob(job.id))?.hiddenAt).toBeUndefined();
+
+    await b.hideJob(job.id, { onBehalfOf: org.id });
+
+    expect((await marketplace.getJob(job.id))?.hiddenAt).toBeInstanceOf(Date);
+  });
+
   it("以 Organization 名义批准 / 拒绝 Variation（#601）：Member B 能批准、能拒绝；个人身份被拒；被移除的 Member、非 Member 带 onBehalfOf → 403，不扣款、不记账", async () => {
     const { repo, marketplace, payments, a, b, userB, org } =
       await orgWithMemberB();
@@ -6847,9 +6896,16 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("非 Member 以 org 名义改价", () =>
       c.changeJobPrice(orgJob.id, 20_000, { onBehalfOf: org.id }),
     );
-    // 无副作用：不扣款、价格不变、账本不动。
+    // 非 Member 隐藏同样进不来（orgIdIfMember 403，#1413）：单转成
+    // 支付失败后再试，hiddenAt 不写。
+    await repo.updateJob({ ...orgJob, status: "paymentFailed" });
+    await expectForbidden("非 Member 以 org 名义隐藏", () =>
+      c.hideJob(orgJob.id, { onBehalfOf: org.id }),
+    );
+    // 无副作用：不扣款、价格不变、账本不动、hiddenAt 没写。
     expect(payments.charges).toEqual([]);
     expect((await marketplace.getJob(orgJob.id))?.price).toBe(10_000);
+    expect((await marketplace.getJob(orgJob.id))?.hiddenAt).toBeUndefined();
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
 
     // 现有路由都是两参调用（#9 的决定）：Organization 能力整体关闭。
@@ -7406,6 +7462,74 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(
       await payments.getPaymentMethodCustomerId(mine.paymentMethodId),
     ).toBeUndefined();
+    // 用户刷新后看到的是并发方绑定的那张卡。
+    expect(await a.getOrganizationPaymentMethodSummary(org.id)).toEqual({
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
+  });
+
+  // #1389：解绑付款方式撞上并发替换，写库条件不满足。命令层把它报成
+  // 409（提示刷新后重试），不再静默成功；网关零 detach，库保持在并发
+  // 方写入的值。
+  it("解绑撞上并发替换（#1389）：409，库是并发方写入的付款方式，不 detach；响应体为空、不带 pm_ / cus_", async () => {
+    const { repo, marketplace, payments, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    const completedSetup = async (last4: string) => {
+      await a.startOrganizationPaymentMethodSetup(org.id);
+      const intentId = [...payments.setupIntents.keys()].at(-1)!;
+      await payments.completeSetupIntent(intentId, {
+        type: "card",
+        brand: "visa",
+        last4,
+      });
+      return {
+        intentId,
+        paymentMethodId: payments.setupIntents.get(intentId)!.paymentMethodId!,
+      };
+    };
+    const first = await completedSetup("4242");
+    await a.confirmOrganizationPaymentMethodSetup(org.id, first.intentId);
+    const stale = await repo.getOrganization(org.id);
+    const other = await completedSetup("0002");
+    expect(other.paymentMethodId).not.toBe(first.paymentMethodId);
+    // 并发方带着同一个旧值先写了库；解绑命令读到的仍是写之前的快照。
+    vi.spyOn(repo, "getOrganization").mockImplementationOnce(async () => {
+      await repo.setOrganizationPaymentMethod(
+        org.id,
+        other.paymentMethodId,
+        first.paymentMethodId,
+      );
+      return stale;
+    });
+    const detach = vi.spyOn(payments, "detachPaymentMethod");
+
+    const conflict: unknown = await a
+      .removeOrganizationPaymentMethod(org.id)
+      .catch((caught: unknown) => caught);
+
+    // 409（不是静默成功，也不是 500）：响应体为空，不带 pm / Customer id。
+    const status = (conflict as { init?: ResponseInit }).init?.status;
+    expect(status).toBe(409);
+    expect((conflict as { data?: unknown }).data).toBeNull();
+    const serialized = JSON.stringify(conflict);
+    expect(serialized).not.toContain("pm_");
+    expect(serialized).not.toContain("cus_");
+    // 库里是并发方写入的值，它仍挂在 Customer 上；解绑方零 detach。
+    const customerId = await repo.getOrganizationStripeCustomerId(org.id);
+    expect((await repo.getOrganization(org.id))?.paymentMethod).toEqual({
+      customerId,
+      paymentMethodId: other.paymentMethodId,
+    });
+    expect(
+      await payments.getPaymentMethodCustomerId(other.paymentMethodId),
+    ).toBe(customerId);
+    expect(detach).toHaveBeenCalledTimes(0);
     // 用户刷新后看到的是并发方绑定的那张卡。
     expect(await a.getOrganizationPaymentMethodSummary(org.id)).toEqual({
       type: "card",
