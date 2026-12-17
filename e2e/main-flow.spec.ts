@@ -1911,10 +1911,12 @@ test.describe.serial("主链路", () => {
     ).toContainText("Payment failed");
   });
 
-  // #1413（#695 决定 Q2=A）：Requester 隐藏过的支付失败单不再出现在
-  // 「我的工单」里，未隐藏的照常列出；详情页照常能打开。隐藏走 Core 的
-  // hideJob（详情页按钮在后续子票），支付失败单在测试进程里直写库。
-  test("列表页：隐藏过的支付失败单不再列出，未隐藏的照常列出，详情页仍能打开（#1413）", async () => {
+  // #1413（#695 决定 Q2=A）接上 #1414 的详情页按钮：Requester 在详情页
+  // 点「Hide from my jobs」隐藏支付失败的单——回到列表页、单子不再列出，
+  // 详情页照常能打开但按钮已不在；付款恢复成功（webhook 晚到）后单子
+  // 重新出现在列表里（#1413 移交：此前只有单测覆盖）。支付失败单在测试
+  // 进程里直写库。
+  test("列表页：详情页点隐藏按钮后单子不再列出，详情页仍能打开；付款恢复成功后回到列表（#1414）", async () => {
     const page = requesterPage!;
     const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
     if (!preset) {
@@ -1941,21 +1943,32 @@ test.describe.serial("主链路", () => {
       expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
       return job;
     };
-    const visibleTitle = "E2E 1413 visible failed job";
-    const hiddenTitle = "E2E 1413 hidden failed job";
-    await failedJob(visibleTitle);
+    const hiddenTitle = "E2E 1414 hidden failed job";
+    const recoveredTitle = "E2E 1414 recovered failed job";
+    await failedJob(recoveredTitle);
     const hidden = await failedJob(hiddenTitle);
     const rowOf = (title: string) =>
       page.getByRole("table").getByRole("row").filter({ hasText: title });
 
-    await page.goto("/requester/jobs");
-    await expect(rowOf(hiddenTitle)).toHaveCount(1);
+    // 详情页：支付失败单的隐藏卡在——提示、按钮、发布链接。
+    await page.goto(`/requester/jobs/${hidden.id}`);
+    const hideButton = page.getByRole("button", { name: "Hide from my jobs" });
+    await expect(hideButton).toBeVisible();
+    await expect(
+      page.getByText(
+        "Payment failed. This job is read-only — publish a new job to continue.",
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Publish a new job" }),
+    ).toBeVisible();
 
-    await marketplace().hideJob("requester-1", hidden.id);
-    await page.goto("/requester/jobs");
+    // 点隐藏 → 回到列表页，单子不在列表里。
+    await hideButton.click();
+    await page.waitForURL("**/requester/jobs");
     // 先断言未隐藏的那行在（页面已渲染），再断言隐藏的不在。
-    await expect(rowOf(visibleTitle)).toHaveCount(1);
-    await expect(rowOf(visibleTitle).getByRole("cell").nth(1)).toContainText(
+    await expect(rowOf(recoveredTitle)).toHaveCount(1);
+    await expect(rowOf(recoveredTitle).getByRole("cell").nth(1)).toContainText(
       "Payment failed",
     );
     await expect(rowOf(hiddenTitle)).toHaveCount(0);
@@ -1965,8 +1978,19 @@ test.describe.serial("主链路", () => {
         .locator("li", { hasText: hiddenTitle }),
     ).toHaveCount(0);
 
+    // 再开详情页照常打开（只读不拦查看），按钮已不在。
     await page.goto(`/requester/jobs/${hidden.id}`);
     await expect(page.getByRole("heading", { name: hiddenTitle })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Hide from my jobs" }),
+    ).toHaveCount(0);
+
+    // 付款恢复成功（#1413 移交）：补写 Payment Intent 后确认成功，
+    // 单子转回 open、重新出现在列表里。
+    await repo.setJobPaymentIntent(hidden.id, "pi_e2e_1414");
+    await marketplace().confirmJobPayment(hidden.id, "pi_e2e_1414");
+    await page.goto("/requester/jobs");
+    await expect(rowOf(hiddenTitle)).toHaveCount(1);
   });
 
   // #695 决定 Q1=A（#1411）：详情页的价格卡对支付失败、待付款的单取付款

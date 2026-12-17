@@ -9656,3 +9656,301 @@ describe("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）
   });
 });
 
+
+// 隐藏支付失败的单（#1414，#695 决定 Q2=A）：Requester 详情页的
+// intent=hide——成功 302 回列表并写 hiddenAt；状态不是 paymentFailed 的
+// 单（open / pendingPayment / cancelled）409；Worker / Operator（两种
+// 权限档）403；别人的单 404。重复 POST 已隐藏的单幂等 302。
+describe("/requester/jobs/:jobId action：隐藏支付失败的单（#1414）", () => {
+  const PRICE = 50_000;
+  const FEE = 2_500;
+
+  /** 走待付款流程落一张支付失败的单（照 loader 金额 describe 的
+   *  seedUnpaidJob）：结算成 failed、一条账本分录都不记。owner 不传是
+   *  requester-1 个人的单，传 requesterId / publishedBy 是 Organization
+   *  名义的单（Member 代隐藏用例用）。 */
+  async function seedFailedJob(
+    owner: { requesterId: string; publishedBy?: string } = {
+      requesterId: "requester-1",
+    },
+  ): Promise<Job> {
+    const repo = workerRouteState.repo!;
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        ...owner,
+        title: "Fence painting",
+        description: { text: "Pay first", lang: "en" },
+        price: PRICE,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      },
+      { price: PRICE, fee: FEE },
+    );
+    await repo.settleJobPayment(job.id, "failed", []);
+    return job;
+  }
+
+  /** hiddenAt 的快捷断言源：readJob。 */
+  function readJob(jobId: string): Promise<Job | undefined> {
+    return workerRouteState.repo!.getJob(jobId);
+  }
+
+  it("本人 POST intent=hide：302 到 /requester/jobs，hiddenAt 有值，账本与付款记录不动", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedFailedJob();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "hide" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      "/requester/jobs",
+    );
+    const stored = await readJob(job.id);
+    expect(stored?.status).toBe("paymentFailed");
+    expect(stored?.hiddenAt).toBeInstanceOf(Date);
+    // 支付失败的单没有账本分录，隐藏也不产生（照 #1413 的口径）。
+    expect(await jobLedger(job.id)).toHaveLength(0);
+    const payment = await workerRouteState.repo!.getJobPayment(job.id);
+    expect(payment?.status).toBe("failed");
+  });
+
+  it("已隐藏的单再 POST：照样 302（幂等），hiddenAt 不变", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedFailedJob();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "hide" }, { Cookie: cookie }),
+    );
+    const firstHiddenAt = (await readJob(job.id))?.hiddenAt;
+    expect(firstHiddenAt).toBeInstanceOf(Date);
+
+    const second = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "hide" }, { Cookie: cookie }),
+    );
+
+    expect(second).toBeInstanceOf(Response);
+    expect((second as Response).status).toBe(302);
+    expect((await readJob(job.id))?.hiddenAt?.getTime()).toBe(
+      firstHiddenAt?.getTime(),
+    );
+  });
+
+  it.each([
+    {
+      label: "open（Grab 前）",
+      seed: async () => publishMyJob((await loadRoutes()).marketplace),
+    },
+    {
+      label: "pendingPayment（待付款）",
+      seed: async () => {
+        const repo = workerRouteState.repo!;
+        await repo.createUser({
+          id: "requester-1",
+          phone: "+64210000001",
+          role: "requester",
+        });
+        return repo.saveJobAwaitingPayment(
+          {
+            requesterId: "requester-1",
+            title: "Fence painting",
+            description: { text: "Pay first", lang: "en" },
+            price: PRICE,
+            timeWindow: {
+              start: new Date("2027-01-08T20:00:00Z"),
+              end: new Date("2027-01-08T22:00:00Z"),
+            },
+            status: "open",
+            publishedAt: new Date("2027-01-04T00:00:00Z"),
+          },
+          { price: PRICE, fee: FEE },
+        );
+      },
+    },
+    {
+      label: "cancelled（Grab 前已取消）",
+      seed: async () => {
+        const { marketplace } = await loadRoutes();
+        const job = await publishMyJob(marketplace);
+        await marketplace.cancelJob("requester-1", job.id);
+        return job;
+      },
+    },
+  ])(
+    "状态不是 paymentFailed（$label）：409 { conflict, intent: hide }，hiddenAt 仍为空",
+    async ({ seed }) => {
+      const { requesterJobDetail, commitLogin } = await loadRoutes();
+      const job = await seed();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "hide" }, { Cookie: cookie }),
+      )) as {
+        data: { conflict: boolean; intent?: string };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data).toEqual({ conflict: true, intent: "hide" });
+      expect(JSON.stringify(result)).not.toContain("hideable");
+      expect((await readJob(job.id))?.hiddenAt).toBeUndefined();
+    },
+  );
+
+  it("Member 代 Organization 隐藏（onBehalfOf）：302 回列表，hiddenAt 有值", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(workerRouteState.repo!);
+    await workerRouteState.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const job = await seedFailedJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "hide" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      "/requester/jobs",
+    );
+    expect((await readJob(job.id))?.hiddenAt).toBeInstanceOf(Date);
+  });
+
+  it.each([
+    { id: "worker-1", label: "Worker", permission: undefined },
+    {
+      id: "operator-1",
+      label: "Operator（财务）",
+      permission: undefined,
+    },
+  ])("$label POST intent=hide：页面请求 403，单子未被隐藏", async ({ id }) => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedFailedJob();
+    const cookie = await commitLogin(new Request("http://x/"), id);
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "hide" }, { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await readJob(job.id))?.hiddenAt).toBeUndefined();
+  });
+
+  it.each([
+    { id: "worker-1", label: "Worker" },
+    { id: "operator-1", label: "Operator（财务）" },
+  ])("$label POST intent=hide：.data 请求同样 403，单子未被隐藏", async ({
+    id,
+  }) => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedFailedJob();
+    const cookie = await commitLogin(new Request("http://x/"), id);
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "hide" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}.data`,
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await readJob(job.id))?.hiddenAt).toBeUndefined();
+  });
+
+  it("Operator（普通运营档）POST intent=hide：页面请求与 .data 请求都 403，单子未被隐藏", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // operator-1 是 finance（见 seedWorkerRouteUsers），普通运营档临时建。
+    await workerRouteState.repo!.createUser({
+      id: "operator-2",
+      phone: "+64210000005",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const job = await seedFailedJob();
+    const cookie = await commitLogin(new Request("http://x/"), "operator-2");
+
+    for (const url of [
+      `http://x/requester/jobs/${job.id}`,
+      `http://x/requester/jobs/${job.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, { intent: "hide" }, { Cookie: cookie }, url),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+    expect((await readJob(job.id))?.hiddenAt).toBeUndefined();
+  });
+
+  it.each([
+    { label: "页面请求", url: undefined },
+    {
+      label: ".data 请求",
+      url: "http://x/requester/jobs/theirs.data",
+    },
+  ])(
+    "别人的单（$label）：抛出 404，不带对方单内容、对方单未被隐藏",
+    async ({ url }) => {
+      const { requesterJobDetail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await workerRouteState.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000009",
+        role: "requester",
+      });
+      // 别人的支付失败单：requester-2 名义落库，requester-1 试图隐藏。
+      const theirs = await seedFailedJob({ requesterId: "requester-2" });
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(
+            theirs.id,
+            { intent: "hide" },
+            { Cookie: cookie },
+            url === undefined
+              ? undefined
+              : `http://x/requester/jobs/${theirs.id}.data`,
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      expect(JSON.stringify(caught)).not.toContain("Fence painting");
+      expect((await readJob(theirs.id))?.hiddenAt).toBeUndefined();
+    },
+  );
+});
