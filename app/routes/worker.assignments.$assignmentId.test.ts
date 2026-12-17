@@ -3067,6 +3067,59 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
     }
   });
 
+  it("送货类 Job 早于开放时间取货：400 带可签到时间、不回显提交值、不进日志、不推进（#1849）", async () => {
+    // 同上一条：路由用 new Date()、Core 用 FakeClock，两边一起钉在默认
+    // 时刻 2027-01-10T08:00Z（早于开放时刻 2027-01-11T19:00Z）。送货类
+    // 的取货走同一个 checkIn 命令（GLOSSARY：最早可取货时间同
+    // Check-in），真实 Core 在照片检查之前先抛 CheckInTooEarlyError。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    try {
+      const { action, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { job, assignment } = await seedGrabbedAssignment({
+        delivery: true,
+      });
+      // 空过保险：这张单确实是送货类（提货单号在，取货就是签到）。
+      expect(job.pickupReference).toBe("PM-48213");
+      const capturedAt = workerRouteState.clock!.now().getTime();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const fd = checkInForm();
+
+      const result = (await action(
+        assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+      )) as { data: { checkInOpensAtText: string }; init: ResponseInit };
+
+      // 400，响应只带可签到时间文本，与按钮置灰的提示同一段文案。
+      expect(result.init.status).toBe(400);
+      expect(Object.keys(result.data)).toEqual(["checkInOpensAtText"]);
+      expect(result.data.checkInOpensAtText).toBe(
+        formatCheckInOpensAt(
+          checkInOpensAt(job.timeWindow),
+          workerRouteState.clock!.now(),
+          "en",
+        ),
+      );
+      // 不回显提交值：拍摄时间的毫秒串不进响应（#49 / #40）。
+      expect(JSON.stringify(result)).not.toContain(String(capturedAt));
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      // 失败路径无副作用：Assignment 仍是 grabbed。
+      expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+      vi.useRealTimers();
+    }
+  });
+
   it("已签到后重复签到：409（conflict），不匹配、不冒 500", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
