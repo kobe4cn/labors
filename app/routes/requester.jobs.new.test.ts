@@ -1492,19 +1492,23 @@ describe("/requester/jobs/new action：发布坐标回查（#1833）", () => {
     return { route, cookie };
   }
 
-  /** 与 validForm 地址一致的详情 + 送达地址详情（表单里是回填的规范名）。 */
-  function lookupWithBoth(): FakeAddressLookup {
+  /** 与 validForm 地址一致的详情 + 送达地址详情（表单里是回填的规范名）。
+   *  id 可换（#1899 用带 $ 的 pxid 验证放行），默认原值。 */
+  function lookupWithBoth(
+    pickupId = "pxid-pickup",
+    dropoffId = "pxid-dropoff",
+  ): FakeAddressLookup {
     return new FakeAddressLookup(
       [],
       {
-        "pxid-pickup": {
+        [pickupId]: {
           street: "1 Main St",
           suburb: "Ōtāhuhu",
           city: "Auckland",
           postcode: "1062",
           coordinates: { lat: -36.8985, lng: 174.8865 },
         },
-        "pxid-dropoff": {
+        [dropoffId]: {
           street: "128 Ponsonby Road",
           suburb: "Ponsonby",
           city: "Auckland",
@@ -1572,6 +1576,45 @@ describe("/requester/jobs/new action：发布坐标回查（#1833）", () => {
     expect(job?.dropoffLng).toBeUndefined();
     // 两个 id 各自回查了一次（送达是比对不一致，不是没调）。
     expect(state.lookup.detailsIds).toEqual(["pxid-pickup", "pxid-dropoff"]);
+  });
+
+  it("取货候选 id 带 $（#1899）：回查走到 details，Job 存 addressLat/addressLng，302 到详情页", async () => {
+    const id = "2-.1.6.m.V$H";
+    const { route, cookie } = await loginRequester();
+    state.lookup = lookupWithBoth(id);
+    const form = validForm();
+    form.set("addressLookupId", id);
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressLat).toBe(-36.8985);
+    expect(job?.addressLng).toBe(174.8865);
+    expect(state.lookup.detailsIds).toEqual([id]);
+  });
+
+  it("送达候选 id 带 $（#1899）：送货类按 dropoffLookupId 回查，Job 存 dropoffLat/dropoffLng", async () => {
+    const dropoffId = "2-.1.6.m.V$d";
+    const { route, cookie } = await loginRequester();
+    state.lookup = lookupWithBoth("pxid-pickup", dropoffId);
+    const form = deliveryForm();
+    form.set("addressLookupId", "pxid-pickup");
+    form.set("dropoffLookupId", dropoffId);
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.dropoffLat).toBe(-36.8511);
+    expect(job?.dropoffLng).toBe(174.7423);
+    expect(state.lookup.detailsIds).toEqual(["pxid-pickup", dropoffId]);
   });
 
   it("回查失败（上游不可用）：Job 不带坐标，仍然 302 发布成功", async () => {
@@ -1646,14 +1689,36 @@ describe("/requester/jobs/new action：发布坐标回查（#1833）", () => {
     async ({ value }) => expectMaliciousLookupIdIgnored(value),
   );
 
+  /** 可打印 ASCII 标点的 id（#1899 放宽后放行）：会调一次 details（替身
+   *  没配这个 id → 不存坐标），Job 照常 302 建出来。 */
+  async function expectPrintableAsciiLookupIdQueried(value: string) {
+    const { route, cookie } = await loginRequester();
+    state.lookup = lookupWithBoth();
+    const form = validForm();
+    form.set("addressLookupId", value);
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressLat).toBeUndefined();
+    expect(job?.addressLng).toBeUndefined();
+    expect(state.lookup.detailsIds).toEqual([value]);
+  }
+
+  // #1899 放宽：斜杠 / 协议 / @ 不再在入口拦下——会调一次 details，
+  // 替身查不到、不存坐标，Job 照常发布。带 $ 的正例在上面。
   it.each(slashBackslash)(
-    `addressLookupId 斜杠反斜杠 $label ${MALICIOUS_LOOKUP_ID_TITLE}`,
-    async ({ value }) => expectMaliciousLookupIdIgnored(value),
+    `addressLookupId 斜杠反斜杠 $label → 调一次 details、不存坐标、照常发布（302）`,
+    async ({ value }) => expectPrintableAsciiLookupIdQueried(value),
   );
 
   it.each(protocolAndAt)(
-    `addressLookupId 协议与 @ $label ${MALICIOUS_LOOKUP_ID_TITLE}`,
-    async ({ value }) => expectMaliciousLookupIdIgnored(value),
+    `addressLookupId 协议与 @ $label → 调一次 details、不存坐标、照常发布（302）`,
+    async ({ value }) => expectPrintableAsciiLookupIdQueried(value),
   );
 
   it.each(nonAsciiLookalikes)(
