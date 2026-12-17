@@ -18,7 +18,8 @@
 // 发布一单带特征街道 / 邮编的 Job，用另一个 Worker 的会话请求全部已注册
 // 路由的 HTML 与 .data，Grab 前后各查一次，断言响应里不含特征串与电话；
 // 该 Worker 的 getJobContact 也必须是 undefined；Grab 后换 Requester 会话
-// 再查一遍（两个会话都额外请求真实 Assignment 的页与 .data），并用本单
+// 再查一遍（两个会话都额外请求真实 Assignment 的页与 .data；Requester
+// 自己的详情页按 #1911 显示取货地址，只查电话并正向断言地址在），并用本单
 // Worker 的 getJobContact 做正向对照，证明特征识别本身有效（#802）。
 //
 // 兜底路由断言（#222）：静态资源（/assets/*.js、/favicon.ico）不被 splat
@@ -667,11 +668,22 @@ const LEAK_POSTCODE = "9876";
  * 国内写法是 0 + 后 9 位（+64210000001 ↔ 0210000001）。
  */
 function containsLeakMarker(text: string, phone: string): boolean {
-  const domestic = `0${phone.slice(-9)}`;
+  return containsAddressMarker(text) || containsPhoneMarker(text, phone);
+}
+
+/** 只查特征地址（街道串或边界内的邮编），规则同 containsLeakMarker。 */
+function containsAddressMarker(text: string): boolean {
   return (
     text.includes(LEAK_STREET)
     || new RegExp(`(?<![0-9A-Fa-f-])${LEAK_POSTCODE}(?![0-9A-Fa-f-])`).test(text)
-    || text.includes(phone)
+  );
+}
+
+/** 只查 requester 电话（E.164 子串或边界内的国内写法），规则同 containsLeakMarker。 */
+function containsPhoneMarker(text: string, phone: string): boolean {
+  const domestic = `0${phone.slice(-9)}`;
+  return (
+    text.includes(phone)
     || new RegExp(`(?<![0-9A-Fa-f-])${domestic}(?![0-9A-Fa-f-])`).test(text)
   );
 }
@@ -931,18 +943,25 @@ async function checkAddressLeak(port: number): Promise<void> {
      * .data，断言响应不含特征串。leakPaths 里的 /worker/assignments/x 是
      * 字面量：别的 Worker 会在单据归属上 404、Requester 在角色门 403，都
      * 碰不到真实单——真实 Assignment 的页与 .data 由调用方在 Grab 后用
-     * extraPaths 追加。 */
+     * extraPaths 追加。ownAddressPaths 是该会话本人有权看到地址的路径
+     * （#1911：Requester 自己的 Job 详情页显示取货地址），这些路径只查
+     * 电话、不查地址。 */
     async function checkRoutesDoNotLeak(
       label: string,
       session: string,
       extraPaths: string[] = [],
+      ownAddressPaths: string[] = [],
     ): Promise<void> {
       let leakedAt: string | undefined;
       outer: for (const path of [...leakPaths, ...extraPaths]) {
         const targets = path === "/" ? [path, "/_root.data"] : [path, `${path}.data`];
+        const addressAllowed = ownAddressPaths.includes(path);
         for (const target of targets) {
           const res = await getUrl(port, target, { Cookie: session });
-          if (containsLeakMarker(res.body, requester.phone)) {
+          const leaked = addressAllowed
+            ? containsPhoneMarker(res.body, requester.phone)
+            : containsLeakMarker(res.body, requester.phone);
+          if (leaked) {
             leakedAt = target;
             break outer;
           }
@@ -1024,10 +1043,22 @@ async function checkAddressLeak(port: number): Promise<void> {
       session,
       realAssignmentPaths,
     );
+    // Requester 是本单发布人：自己的详情页按 #1911 显示取货地址，那一条
+    // 只查电话；其余路由照旧地址、电话都不许出现。
+    const ownJobDetailPath = `/requester/jobs/${job.id}`;
     await checkRoutesDoNotLeak(
-      "Grab 后（Requester 会话）：全部路由的 HTML 与 .data 都不含特征串",
+      "Grab 后（Requester 会话）：全部路由的 HTML 与 .data 都不含特征串（本人详情页只查电话）",
       requesterSession,
       realAssignmentPaths,
+      [ownJobDetailPath],
+    );
+    // 正向对照（#1911）：本人详情页确实显示了自己的取货地址——上面放宽
+    // 的那一条不是因为页面没渲染而空过。
+    const ownDetail = await getUrl(port, ownJobDetailPath, { Cookie: requesterSession });
+    check(
+      "Grab 后（Requester 会话）：本人 Job 详情页显示自己的取货地址（#1911）",
+      ownDetail.status === 200 && containsAddressMarker(ownDetail.body),
+      `期望 200 且页面含本单取货地址，实际 ${ownDetail.status}（内容不打印）`,
     );
   } finally {
     await pool.end();

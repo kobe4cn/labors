@@ -14276,4 +14276,97 @@ test.describe.serial("主链路", () => {
       await page.context().close();
     }
   });
+
+  // Requester 详情页的取货 / 送达地址（#1911，#1890 拆 1/2）：时间窗口卡
+  // 之后的地址卡，送货单两行（取货 + 送达），非送货单只有「地址」一行；zh-CN
+  // 标签是「取货地址」「送达地址」「地址」。坐标是隐私数据（ADR 0017）：页面 HTML
+  // 与 .data 里都没有坐标字段名，也没有该 Job 自己的坐标数值。放在最后：
+  // 新发两张 requester-1 的单，不改坏前面按条数断言的列表用例。
+  test("Requester 详情页地址卡：送货单显示取货与送达地址，非送货单只有「地址」一行，zh-CN 标签，页面与 .data 不含坐标（#1911）", async () => {
+    const deliveryJob = await publishE2eJob(
+      "requester-1",
+      "E2E requester address delivery job",
+      "delivery",
+    );
+    const plainJob = await publishE2eJob(
+      "requester-1",
+      "E2E requester address plain job",
+    );
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+
+    // 地址行：<p>标签<span>地址</span></p>，同一张卡里。
+    const addressRow = (label: string) =>
+      requester.locator("p").filter({
+        has: requester.locator("span"),
+        hasText: new RegExp(`^${label}`),
+      });
+
+    const deliveryUrl = `/requester/jobs/${deliveryJob.id}`;
+    await requester.goto(deliveryUrl);
+    const pickupRow = addressRow("Pick-up address");
+    const dropoffRow = addressRow("Drop-off address");
+    await expect(pickupRow).toHaveCount(1);
+    await expect(pickupRow.locator("span")).toHaveText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    await expect(dropoffRow).toHaveCount(1);
+    await expect(dropoffRow.locator("span")).toHaveText(
+      "128 Ponsonby Road, Ponsonby, Auckland, 1011",
+    );
+    // 两行在同一张卡里（地址卡唯一）。
+    await expect(
+      pickupRow.locator("xpath=..").locator("p"),
+    ).toHaveCount(2);
+
+    // 坐标不下发：HTML 与 .data 都没有坐标字段名，也没有该 Job 的坐标值。
+    const coords = [
+      deliveryJob.addressLat,
+      deliveryJob.addressLng,
+      deliveryJob.dropoffLat,
+      deliveryJob.dropoffLng,
+    ].filter((v): v is number => typeof v === "number");
+    const html = await requester.content();
+    const dataText = await (
+      await requester.request.get(`${deliveryUrl}.data`)
+    ).text();
+    expect(dataText).toContain("1 Smoke Test Lane, Mount Wellington");
+    for (const text of [html, dataText]) {
+      expect(text).not.toMatch(/(address|dropoff)(Lat|Lng)/);
+      for (const value of coords) {
+        expect(text).not.toContain(String(value));
+      }
+    }
+
+    // 非送货单：取货行在，送达行没有（取货行已断言唯一再做否定断言）。
+    const plainUrl = `/requester/jobs/${plainJob.id}`;
+    // 非送货类没有「取货」，标签是「Address」。
+    await requester.goto(plainUrl);
+    const plainRow = addressRow("Address");
+    await expect(plainRow).toHaveCount(1);
+    await expect(plainRow.locator("span")).toHaveText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    await expect(pickupRow).toHaveCount(0);
+    await expect(dropoffRow).toHaveCount(0);
+
+    // zh-CN：标签换成「取货地址」「送达地址」；finally 切回 en。
+    try {
+      await switchLang(requester, "zh-CN", deliveryUrl);
+      await expect(addressRow("取货地址")).toHaveCount(1);
+      await expect(addressRow("送达地址")).toHaveCount(1);
+      await expect(addressRow("送达地址").locator("span")).toHaveText(
+        "128 Ponsonby Road, Ponsonby, Auckland, 1011",
+      );
+      await requester.goto(plainUrl);
+      await expect(addressRow("地址")).toHaveCount(1);
+      await expect(addressRow("取货地址")).toHaveCount(0);
+      await expect(addressRow("送达地址")).toHaveCount(0);
+    } finally {
+      await switchLang(requester, "en", plainUrl);
+    }
+  });
 });
