@@ -65,6 +65,25 @@ export DATABASE_URL
 set -m
 (
   cd "$REPO"
+  # The dev server refuses to start without the external-service variables
+  # (#1357, #1452, #1360, #1361). This proof has no real external service:
+  # inline placeholder values, the same string .sandcastle/PROJECT.md uses.
+  # No stub process is started here; drives that need one start their own
+  # in-process stub (drive-photo.sh uses scripts/s3-stub.ts).
+  S3_ENDPOINT=http://127.0.0.1:9000 \
+  S3_BUCKET=labors-test-photos \
+  S3_ACCESS_KEY_ID=s3-stub \
+  S3_SECRET_ACCESS_KEY=s3-stub-secret \
+  AWS_SMS_REGION=ap-southeast-2 \
+  AWS_SMS_ACCESS_KEY_ID=dev-fake \
+  AWS_SMS_SECRET_ACCESS_KEY=dev-fake \
+  AWS_SMS_ORIGINATION_IDENTITY=dev-fake \
+  STRIPE_SECRET_KEY=sk_test_dev-fake \
+  STRIPE_PUBLISHABLE_KEY=pk_test_dev-fake \
+  STRIPE_WEBHOOK_SECRET=whsec_dev-fake \
+  ADDRESSFINDER_KEY=dev-fake \
+  ADDRESSFINDER_SECRET=dev-fake \
+  GOOGLE_TRANSLATE_API_KEY=dev-fake \
   exec npm run dev -- --host 127.0.0.1 --port "$APP_PORT" --strictPort
 ) >"$STATE/dev.log" 2>&1 &
 DEV_PID=$!
