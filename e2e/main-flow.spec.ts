@@ -1913,6 +1913,18 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Cancel job" }),
     ).toHaveCount(0);
+
+    // #1872：My jobs 列表这一行两格与详情页「Refunded」两行同口径——
+    // 降过价的单显示取消时的价 NZ$110.00 与最后一条退款分录 NZ$5.80，
+    // Service Fee 不是账本净额 NZ$0.00。
+    await page.goto("/requester/jobs");
+    const listRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E reprice job" });
+    await expect(listRow.getByRole("cell").nth(1)).toContainText("Cancelled");
+    await expect(listRow.getByRole("cell").nth(3)).toContainText("NZ$110.00");
+    await expect(listRow.getByRole("cell").nth(4)).toContainText("NZ$5.80");
   });
 
   // Grab 后取消（#632 / #782 / #784 / #893）：#784 起取消入口在 Assignment

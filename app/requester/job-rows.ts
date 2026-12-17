@@ -4,6 +4,7 @@
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { netForJob } from "../core/job-refund";
+import { refundCardAmounts } from "./cancel-settlement";
 import type {
   Assignment,
   AssignmentStatus,
@@ -46,6 +47,11 @@ export interface RequesterJobRow {
  * 取回），不显示账本净额 NZ$0.00。只看 Job 的状态、不看付款记录的
  * status——乱序 recover 回 open 的单（#859）还留着付款记录，但已经记账，
  * 照旧取账本。这两种状态下查不到付款记录的旧单也照旧取账本。
+ *
+ * 已付款后 Grab 前取消、没人抢到点过期的单（#1872）：这两格取
+ * refundCardAmounts 的两行金额，与详情页「Refunded」区同一口径（显示
+ * 当初付的价与费，不是退款后的账本净额 NZ$0.00）；其余状态（Grab 后
+ * 取消、开工后放弃而过期等）refundCardAmounts 是 null，照旧取账本净额。
  */
 export function requesterJobRows(
   requesterId: string,
@@ -68,6 +74,7 @@ export function requesterJobRows(
     const assignment = assignments.find(
       (a) => a.jobId === job.id && a.abandonedAt === undefined,
     );
+    const refundCard = refundCardAmounts(job, assignments, ledger);
     const unpostedPayment = UNPOSTED_STATUSES.has(job.status)
       ? payments.get(job.id)
       : undefined;
@@ -82,9 +89,12 @@ export function requesterJobRows(
       // 迁移前的旧 Job 没有 category 键，按非送货处理。
       isDelivery: job.category?.categoryId === "delivery",
       timeWindow: job.timeWindow,
-      jobPriceCents: unpostedPayment?.price ?? job.price,
+      jobPriceCents:
+        refundCard?.jobPrice.cents ?? unpostedPayment?.price ?? job.price,
       serviceFeeCents:
-        unpostedPayment?.fee ?? serviceFeeCentsFor(job.id, ledger),
+        refundCard?.serviceFee.cents ??
+        unpostedPayment?.fee ??
+        serviceFeeCentsFor(job.id, ledger),
     };
   });
 }

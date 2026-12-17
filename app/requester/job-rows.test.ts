@@ -366,4 +366,196 @@ describe("requesterJobRows", () => {
 
     expect(rows.map((row) => row.id)).toEqual(["job-new", "job-old"]);
   });
+
+  describe("取消、过期单的金额与详情页退款区同口径（#1872）", () => {
+    // 发布时的入账两笔与整单退款两笔（金额与净额故意可区分：退款后
+    // FEE 净额是 0，退款分录是当初收的 630——去掉同口径改动这格会变回 0）。
+    const fundedLedger = (priceDrop: Array<[number, number]> = []): LedgerEntry[] => {
+      const ledger: LedgerEntry[] = [
+        {
+          id: "fund-1",
+          at: new Date("2027-01-01T00:00:00Z"),
+          from: "REQUESTER:requester-1",
+          to: "SECURED:job-1",
+          amount: 12000,
+          jobId: "job-1",
+          memo: "Secured Amount",
+        },
+        {
+          id: "fee-1",
+          at: new Date("2027-01-01T00:00:00Z"),
+          from: "REQUESTER:requester-1",
+          to: "FEE",
+          amount: 630,
+          jobId: "job-1",
+          memo: "Service Fee",
+        },
+      ];
+      for (const [price, fee] of priceDrop) {
+        ledger.push(
+          {
+            id: `drop-price-${ledger.length}`,
+            at: new Date("2027-01-02T00:00:00Z"),
+            from: "SECURED:job-1",
+            to: "REQUESTER:requester-1",
+            amount: price,
+            jobId: "job-1",
+            memo: "Refund Secured Amount",
+          },
+          {
+            id: `drop-fee-${ledger.length}`,
+            at: new Date("2027-01-02T00:00:00Z"),
+            from: "FEE",
+            to: "REQUESTER:requester-1",
+            amount: fee,
+            jobId: "job-1",
+            memo: "Refund Service Fee",
+          },
+        );
+      }
+      return ledger;
+    };
+    const fullRefund = (price: number, fee: number): LedgerEntry[] => [
+      {
+        id: "refund-price",
+        at: new Date("2027-01-03T00:00:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: price,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      },
+      {
+        id: "refund-fee",
+        at: new Date("2027-01-03T00:00:00Z"),
+        from: "FEE",
+        to: "REQUESTER:requester-1",
+        amount: fee,
+        jobId: "job-1",
+        memo: "Refund Service Fee",
+      },
+    ];
+
+    it("已付款后 Grab 前取消的单：两格显示当初付的 Job price 与 Service Fee，不是退款后的净额", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "cancelled", price: 12000 })],
+        [],
+        [...fundedLedger(), ...fullRefund(12000, 630)],
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe("cancelled");
+      expect(rows[0]!.jobPriceCents).toBe(12000);
+      expect(rows[0]!.serviceFeeCents).toBe(630);
+    });
+
+    it("无人 Grab 过期的单：同样显示当初付的两笔金额", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "expired", price: 12000 })],
+        [],
+        [...fundedLedger(), ...fullRefund(12000, 630)],
+      );
+
+      expect(rows[0]!.status).toBe("expired");
+      expect(rows[0]!.jobPriceCents).toBe(12000);
+      expect(rows[0]!.serviceFeeCents).toBe(630);
+    });
+
+    it("降过价的单：取最后一条退款分录（过期那笔），不把同 memo 的加总", () => {
+      // 降价到 11000：先退价差 1000 与 Service Fee 差额 50；加总会是
+      // 13000 / 680，最后一条才是 11000 / 580。
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "expired", price: 11000 })],
+        [],
+        [
+          ...fundedLedger([
+            [1000, 50],
+            [12000, 630],
+          ]),
+          ...fullRefund(11000, 580),
+        ],
+      );
+
+      expect(rows[0]!.jobPriceCents).toBe(11000);
+      expect(rows[0]!.serviceFeeCents).toBe(580);
+    });
+
+    it("Grab 后取消（Job cancelled 且有未放弃的 Assignment）：两格照旧取价格与账本净额，退款卡不适用", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "cancelled", price: 12000 })],
+        [assignment({ jobId: "job-1", status: "withdrawn" })],
+        [
+          {
+            id: "fund-1",
+            at: new Date("2027-01-01T00:00:00Z"),
+            from: "REQUESTER:requester-1",
+            to: "SECURED:job-1",
+            amount: 12000,
+            jobId: "job-1",
+            memo: "Secured Amount",
+          },
+          {
+            id: "fee-1",
+            at: new Date("2027-01-01T00:00:00Z"),
+            from: "REQUESTER:requester-1",
+            to: "FEE",
+            amount: 900,
+            jobId: "job-1",
+            memo: "Service Fee",
+          },
+          {
+            id: "refund-1",
+            at: new Date("2027-01-03T00:00:00Z"),
+            from: "SECURED:job-1",
+            to: "REQUESTER:requester-1",
+            amount: 2000,
+            jobId: "job-1",
+            memo: "Refund",
+          },
+          {
+            id: "callout-1",
+            at: new Date("2027-01-03T00:00:00Z"),
+            from: "SECURED:job-1",
+            to: "PAYABLE:worker-1",
+            amount: 10000,
+            jobId: "job-1",
+            memo: "Call-out Fee",
+          },
+        ],
+      );
+
+      expect(rows[0]!.status).toBe("cancelled");
+      expect(rows[0]!.jobPriceCents).toBe(12000);
+      // Service Fee 不退（ADR 0004）：净额 900，不是按整单退款卡算出的 0。
+      expect(rows[0]!.serviceFeeCents).toBe(900);
+    });
+
+    it("待付款的单照旧取付款记录（#695），账本里的退款分录不改变它", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "pendingPayment", price: 12000 })],
+        [],
+        [...fundedLedger(), ...fullRefund(12000, 630)],
+        new Map([
+          [
+            "job-1",
+            {
+              jobId: "job-1",
+              price: 23456,
+              fee: 789,
+              status: "pending" as const,
+              createdAt: new Date("2027-01-02T00:00:00Z"),
+            },
+          ],
+        ]),
+      );
+
+      expect(rows[0]!.jobPriceCents).toBe(23456);
+      expect(rows[0]!.serviceFeeCents).toBe(789);
+    });
+  });
 });

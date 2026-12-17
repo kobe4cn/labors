@@ -6,18 +6,21 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  abandonedAfterStart,
   expiredRefundAmounts,
   postGrabCancelAmounts,
+  refundCardAmounts,
 } from "./cancel-settlement";
 import { netForJob } from "../core/job-refund";
 import type { LedgerEntry } from "../core/ledger";
+import type { Assignment, Job } from "../core/ports";
 
 const AT = new Date("2027-01-10T08:00:00.000Z");
 
 /** 账本分录的捷径：默认从本单托管账户出、退给本单 Requester。 */
 function entry(
   overrides: Partial<
-    Pick<LedgerEntry, "from" | "to" | "amount" | "memo" | "jobId">
+    Pick<LedgerEntry, "id" | "from" | "to" | "amount" | "memo" | "jobId">
   > &
     Pick<LedgerEntry, "amount" | "memo">,
 ): LedgerEntry {
@@ -27,6 +30,39 @@ function entry(
     from: "SECURED:job-1",
     to: "REQUESTER:requester-1",
     jobId: "job-1",
+    ...overrides,
+  };
+}
+
+/** Job 的捷径（写法同 job-rows.test.ts）。 */
+function job(overrides: Partial<Job> & { id: string }): Job {
+  return {
+    requesterId: "requester-1",
+    title: `Job ${overrides.id}`,
+    description: { text: "desc", lang: "en" },
+    price: 12000,
+    timeWindow: {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: new Date("2027-01-01T00:00:00Z"),
+    ...overrides,
+  };
+}
+
+/** Assignment 的捷径（写法同 job-rows.test.ts）。 */
+function assignment(
+  overrides: Partial<Assignment> & { jobId: string },
+): Assignment {
+  return {
+    id: `assignment-${overrides.jobId}`,
+    workerId: "worker-1",
+    requesterId: "requester-1",
+    status: "grabbed",
+    grabbedAt: new Date("2027-01-02T00:00:00Z"),
+    variations: [],
+    rejections: [],
     ...overrides,
   };
 }
@@ -241,6 +277,221 @@ describe("expiredRefundAmounts（#1574）", () => {
     expect(expiredRefundAmounts("job-1", ledger)).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 630,
+    });
+  });
+});
+
+describe("abandonedAfterStart（#1872）", () => {
+  it("withdrawn 且 abandonedAt 在时间窗开始之后才算开工后放弃", () => {
+    const start = new Date("2027-01-08T20:00:00Z");
+    expect(
+      abandonedAfterStart(
+        job({ id: "job-1" }),
+        [assignment({ jobId: "job-1", status: "withdrawn", abandonedAt: new Date("2027-01-08T20:05:00Z") })],
+      ),
+    ).toBe(true);
+    // 开工前放弃（#631）：也是 withdrawn + abandonedAt，不算。
+    expect(
+      abandonedAfterStart(
+        job({ id: "job-1" }),
+        [assignment({ jobId: "job-1", status: "withdrawn", abandonedAt: new Date("2027-01-08T19:00:00Z") })],
+      ),
+    ).toBe(false);
+    // 在岗的（不是 withdrawn）不算。
+    expect(
+      abandonedAfterStart(job({ id: "job-1" }), [assignment({ jobId: "job-1" })]),
+    ).toBe(false);
+    // 别的单的 Assignment 不算。
+    expect(
+      abandonedAfterStart(
+        job({ id: "job-1" }),
+        [
+          assignment({
+            jobId: "job-2",
+            status: "withdrawn",
+            abandonedAt: new Date("2027-01-08T20:05:00Z"),
+          }),
+        ],
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("refundCardAmounts（#1872）", () => {
+  /** 发布时的入账两笔（写法同 expiredRefundAmounts 的用例）。 */
+  const funding = [
+    entry({
+      id: "fund-1",
+      amount: 12000,
+      from: "REQUESTER:requester-1",
+      to: "SECURED:job-1",
+      memo: "Secured Amount",
+    }),
+    entry({
+      id: "fee-1",
+      amount: 630,
+      from: "REQUESTER:requester-1",
+      to: "FEE",
+      memo: "Service Fee",
+    }),
+  ];
+
+  it("Grab 前取消：两行金额与分录 id 与详情页退款区同口径", () => {
+    const ledger = [
+      ...funding,
+      entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ id: "refund-fee", amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(
+      refundCardAmounts(job({ id: "job-1", status: "cancelled" }), [], ledger),
+    ).toEqual({
+      jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
+      serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+    });
+  });
+
+  it("降过价再取消：分录 id 与 Service Fee 取最后一条（整单退回那笔），不取降价那笔、不加总", () => {
+    // 降价到 11000：先退价差 1000 与 Service Fee 差额 50，取消再整单退。
+    const ledger = [
+      ...funding,
+      entry({ id: "drop-price", amount: 1000, memo: "Refund Secured Amount" }),
+      entry({ id: "drop-fee", amount: 50, from: "FEE", memo: "Refund Service Fee" }),
+      entry({ id: "cancel-price", amount: 11000, memo: "Refund Secured Amount" }),
+      entry({ id: "cancel-fee", amount: 580, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(
+      refundCardAmounts(job({ id: "job-1", status: "cancelled", price: 11000 }), [], ledger),
+    ).toEqual({
+      jobPrice: { cents: 11000, ledgerEntryId: "cancel-price" },
+      serviceFee: { cents: 580, ledgerEntryId: "cancel-fee" },
+    });
+  });
+
+  it("Grab 前取消、账本没有退款分录：金额仍显示 job.price 与 0，分录 id 为 undefined", () => {
+    expect(
+      refundCardAmounts(job({ id: "job-1", status: "cancelled" }), [], funding),
+    ).toEqual({
+      jobPrice: { cents: 12000, ledgerEntryId: undefined },
+      serviceFee: { cents: 0, ledgerEntryId: undefined },
+    });
+  });
+
+  it("Grab 后取消（有未放弃的 Assignment）：null，两格维持调用方原来的算法", () => {
+    const ledger = [
+      ...funding,
+      entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
+    ];
+    expect(
+      refundCardAmounts(
+        job({ id: "job-1", status: "cancelled" }),
+        [assignment({ jobId: "job-1", status: "withdrawn" })],
+        ledger,
+      ),
+    ).toBeNull();
+  });
+
+  it("到点过期：金额与分录 id 取最后两条退款分录（expiredRefundAmounts 口径）", () => {
+    const ledger = [
+      ...funding,
+      entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ id: "refund-fee", amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(
+      refundCardAmounts(job({ id: "job-1", status: "expired" }), [], ledger),
+    ).toEqual({
+      jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
+      serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+    });
+  });
+
+  it("开工前放弃、回到 open、没人再抢而过期：照样返回两行（开工前放弃不算 abandonedAfterStart）", () => {
+    const ledger = [
+      ...funding,
+      entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ id: "refund-fee", amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(
+      refundCardAmounts(
+        job({ id: "job-1", status: "expired" }),
+        [
+          assignment({
+            jobId: "job-1",
+            status: "withdrawn",
+            abandonedAt: new Date("2027-01-03T00:00:00Z"),
+          }),
+        ],
+        ledger,
+      ),
+    ).toEqual({
+      jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
+      serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+    });
+  });
+
+  it("开工后放弃而过期：null（Abandonment 的分录 memo 不同，Service Fee 不退，ADR 0004）", () => {
+    // 降过价的单账本里还有降价写的同 memo 分录：去掉 abandonedAfterStart
+    // 判定的话，secured 有值、这里会错显示成整单退款——所以必须降过价。
+    const ledger = [
+      ...funding,
+      entry({ id: "drop-price", amount: 1000, memo: "Refund Secured Amount" }),
+      entry({ id: "drop-fee", amount: 50, from: "FEE", memo: "Refund Service Fee" }),
+      entry({
+        id: "abandon-price",
+        amount: 12000,
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+    ];
+    expect(
+      refundCardAmounts(
+        job({ id: "job-1", status: "expired" }),
+        [
+          assignment({
+            jobId: "job-1",
+            status: "withdrawn",
+            abandonedAt: new Date("2027-01-08T20:05:00Z"),
+          }),
+        ],
+        ledger,
+      ),
+    ).toBeNull();
+  });
+
+  it.each(["open", "grabbed", "pendingPayment", "paymentFailed"] as const)(
+    "其余状态（%s）不显示退款卡：null",
+    (status) => {
+      const ledger = [
+        ...funding,
+        entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
+        entry({ id: "refund-fee", amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+      ];
+      expect(
+        refundCardAmounts(job({ id: "job-1", status }), [], ledger),
+      ).toBeNull();
+    },
+  );
+
+  it("别的 Job 的退款分录不计入：没有自己的分录时金额回落、id 为 undefined", () => {
+    const ledger = [
+      ...funding,
+      entry({
+        id: "other-price",
+        amount: 9999,
+        memo: "Refund Secured Amount",
+        jobId: "job-2",
+      }),
+      entry({
+        id: "other-fee",
+        amount: 9999,
+        from: "FEE",
+        memo: "Refund Service Fee",
+        jobId: "job-2",
+      }),
+    ];
+    expect(
+      refundCardAmounts(job({ id: "job-1", status: "cancelled" }), [], ledger),
+    ).toEqual({
+      jobPrice: { cents: 12000, ledgerEntryId: undefined },
+      serviceFee: { cents: 0, ledgerEntryId: undefined },
     });
   });
 });
