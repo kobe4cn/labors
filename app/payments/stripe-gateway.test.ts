@@ -609,6 +609,7 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
           .createCustomer({ organizationId: "org-1922" })
           .catch((e: unknown) => e);
 
+        expect(create).toHaveBeenCalledTimes(1);
         expect(caught).toBe(error);
         expect(caught).not.toBeInstanceOf(GatewayIdempotencyConflictError);
       },
@@ -625,6 +626,7 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
           .createSetupIntent("cus_1922")
           .catch((e: unknown) => e);
 
+        expect(create).toHaveBeenCalledTimes(1);
         expect(caught).toBe(error);
         expect(caught).not.toBeInstanceOf(GatewayIdempotencyConflictError);
       },
