@@ -4,9 +4,10 @@
 // Debit——Stripe Payment Element 收付款要素，走 SetupIntent，不扣款。
 // 布局 loader 与本页 loader 并行执行，且 .data 请求直达本页 loader / action，
 // 所以角色、同源、收款开关与管理员身份全部在本模块内逐层校验；loader 返回值
-// 显式白名单映射为 { type, brand?, last4 } | null，action 只返回 clientSecret
-// 或 { ok: true }——pm_ / cus_ id 与原始对象绝不下发。平台只保存 Stripe 的
-// Customer id 与 PaymentMethod id，卡号和银行账号只在 Stripe。
+// 显式白名单映射为 { type, brand?, last4 } | null，action 只返回 clientSecret、
+// { ok: true }（confirm）或 { removeSuccess: true }（remove）——pm_ / cus_ id
+// 与原始对象绝不下发。平台只保存 Stripe 的 Customer id 与 PaymentMethod id，
+// 卡号和银行账号只在 Stripe。
 // clientSecret 只经 action intent=start 下发给本人页面（private, no-store），
 // 页面只把它放在客户端 state 里：不进 loader、不进 URL、不打日志。
 import { useEffect, useState } from "react";
@@ -94,6 +95,14 @@ function isErrorResponse(error: unknown): boolean {
   );
 }
 
+/** 命令层 data() 抛出的 HTTP 状态；Response 或普通错误不是这个形状，undefined。 */
+function thrownDataStatus(error: unknown): number | undefined {
+  if (isErrorResponse(error) && !(error instanceof Response)) {
+    return (error as { init?: ResponseInit }).init?.status;
+  }
+  return undefined;
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 顺序：同源校验 → 角色门禁 → 读表单。前两步的 302 / 403 直接抛出，
   // 都不在下面的 try 里：它们不是故障，不记日志。
@@ -133,8 +142,26 @@ export async function action({ request, params }: Route.ActionArgs) {
       ).confirmOrganizationPaymentMethodSetup(params.orgId, setupIntentId);
       return data({ ok: true });
     }
+    if (intent === "remove") {
+      // 解绑只清库加 detach（#1389 起撞上并发替换是 409），不走
+      // SetupIntent，也不看收款开关——开关只拦新绑定，不影响解绑既有
+      // 绑定。只回标记：掩码由之后的 revalidate 从 loader 刷新，这里不
+      // 带任何 id。
+      await commandsFor(
+        user,
+        getServerMarketplace(),
+        getServerOrganizations(),
+      ).removeOrganizationPaymentMethod(params.orgId);
+      return data({ removeSuccess: true });
+    }
     throw data(null, { status: 400 });
   } catch (error) {
+    // 解绑撞上并发替换（#1389）：命令层抛 data(null, { status: 409 })。
+    // 这不是故障——按 409 返回标记，页面提示刷新后重试；原样再抛会掉进
+    // 错误页。返回体只有标记，不带 id 或命令层 / 网关的 message。
+    if (intent === "remove" && thrownDataStatus(error) === 409) {
+      return data({ paymentMethodChanged: true }, { status: 409 });
+    }
     if (isErrorResponse(error)) {
       throw error;
     }
@@ -162,14 +189,33 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
-type Notice = "bindSuccess" | "paymentsUnavailable" | "gatewayNotConfigured";
+type Notice =
+  | "bindSuccess"
+  | "removeSuccess"
+  | "paymentMethodChanged"
+  | "paymentsUnavailable"
+  | "gatewayNotConfigured";
 
-function NoticeAlert({ notice, lang }: { notice: Notice; lang: Lang }) {
+// 导出给渲染测试：fetcher 驱动的提示在 SSR 静态标记里不出现（先例：
+// operator.payouts.tsx 的 PayoutTotals）。
+export function NoticeAlert({ notice, lang }: { notice: Notice; lang: Lang }) {
   switch (notice) {
     case "bindSuccess":
       return (
         <Alert tone="success">
           {t(lang, "organizationPaymentMethod.bindSuccess")}
+        </Alert>
+      );
+    case "removeSuccess":
+      return (
+        <Alert tone="success">
+          {t(lang, "organizationPaymentMethod.removeSuccess")}
+        </Alert>
+      );
+    case "paymentMethodChanged":
+      return (
+        <Alert tone="warning">
+          {t(lang, "organizationPaymentMethod.paymentMethodChanged")}
         </Alert>
       );
     case "paymentsUnavailable":
@@ -190,10 +236,12 @@ function NoticeAlert({ notice, lang }: { notice: Notice; lang: Lang }) {
 export default function OrganizationPaymentMethodPage() {
   const { lang, paymentMethod, publishableKey } =
     useLoaderData<typeof loader>();
-  // 两个 fetcher 都提交到本页的 action：绑定和替换走同一流程（未绑定与
-  // 已绑定时按钮不同，提交的 intent 相同）。
+  // 三个 fetcher 都提交到本页的 action：绑定和替换走同一流程（未绑定与
+  // 已绑定时按钮不同，提交的 intent 相同）；解绑单独一个，409 的标记要
+  // 从它的返回值里读。
   const startFetcher = useFetcher<typeof action>();
   const confirmFetcher = useFetcher<typeof action>();
+  const removeFetcher = useFetcher<typeof action>();
   // clientSecret 只放在客户端 state 里：不进 loader、不进 URL。
   const [setupSecret, setSetupSecret] = useState<string | undefined>(undefined);
   const [notice, setNotice] = useState<Notice | undefined>(undefined);
@@ -228,6 +276,21 @@ export default function OrganizationPaymentMethodPage() {
       setNotice("bindSuccess");
     }
   }, [confirmFetcher.data]);
+
+  // remove 成功或撞上并发替换：提示按 removeFetcher.data 在 effect 里写进
+  // state，不被随后的 revalidate 清掉——409 后页面刷成并发方的卡，提示
+  // 仍然留在页面上。被拒（403 / 500）由错误页接住，不在这里显示文案。
+  useEffect(() => {
+    const result = removeFetcher.data;
+    if (result === undefined) {
+      return;
+    }
+    if ("paymentMethodChanged" in result) {
+      setNotice("paymentMethodChanged");
+    } else if ("removeSuccess" in result) {
+      setNotice("removeSuccess");
+    }
+  }, [removeFetcher.data]);
 
   function handleStartClick() {
     // 先查公钥再调网关：没配 STRIPE_PUBLISHABLE_KEY 时渲染不了 Payment
@@ -291,6 +354,18 @@ export default function OrganizationPaymentMethodPage() {
                   </dd>
                 </div>
               </dl>
+              <removeFetcher.Form method="post" action=".">
+                <input type="hidden" name="intent" value="remove" />
+                <Button
+                  type="submit"
+                  variant="destructive"
+                  disabled={removeFetcher.state !== "idle"}
+                >
+                  {removeFetcher.state !== "idle"
+                    ? t(lang, "organizationPaymentMethod.action.removing")
+                    : t(lang, "organizationPaymentMethod.action.remove")}
+                </Button>
+              </removeFetcher.Form>
             </div>
           )}
           {setupSecret !== undefined && publishableKey !== undefined ? (
