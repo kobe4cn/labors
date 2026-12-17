@@ -1734,6 +1734,86 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #1434（#1128 拆 3/4）：发布页「发布名义」下拉。requester-1 是 seed 的
+  // Demo Organization Ltd 管理员（此时还没有别的 Organization）：下拉第一项
+  // 是「以个人名义」且默认选中；选 Organization 后确认步骤显示「以 <名称>
+  // 名义发布」，确认表单的 hidden onBehalfOf 带该 Organization 的 id，提交
+  // publish 时请求体带上它。
+  // 生产构建没有支付网关，确认步骤没有发布按钮，按同一张确认表单补
+  // intent=publish 提交（与点「发布」的请求体一致）。
+  test("发布页：发布名义下拉默认个人，选 Organization 后确认步骤显示名义并带 onBehalfOf（#1434）", async () => {
+    const page = requesterPage!;
+    const demoOrg = await demoOrganization();
+    // 切语言的表单要在站内页面里提交，先进发布页再切。
+    await page.goto("/requester/jobs/new");
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+
+    const publishAs = page.getByRole("combobox", { name: "发布名义" });
+    await expect(publishAs).toHaveCount(1);
+    await expect(publishAs.locator("option")).toHaveText([
+      "以个人名义",
+      "Demo Organization Ltd",
+    ]);
+    await expect(publishAs).toHaveValue("");
+
+    await page.getByLabel("工单标题").fill("Publish as org e2e");
+    await page.getByLabel("工单描述").fill("Tidy up the office garden.");
+    await page.locator('select[name="categoryId"]').selectOption("plumbing");
+    await page.getByLabel("街道地址").fill("1 Main St");
+    await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
+    await page.getByLabel("城市", { exact: true }).fill("Auckland");
+    await page.getByLabel("邮编").fill("1062");
+    await page.getByLabel("工单价格").fill("150");
+    await publishAs.selectOption({ label: "Demo Organization Ltd" });
+    await expect(publishAs).toHaveValue(demoOrg.id);
+
+    const reviewed = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await reviewed).status()).toBe(200);
+    await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("以 Demo Organization Ltd 名义发布", { exact: true }),
+    ).toBeVisible();
+    const hidden = page.locator('input[type="hidden"][name="onBehalfOf"]');
+    await expect(hidden).toHaveCount(1);
+    await expect(hidden).toHaveValue(demoOrg.id);
+
+    const published = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await hidden.evaluate((input) => {
+      const form = (input as HTMLInputElement).form!;
+      const intent = document.createElement("input");
+      intent.type = "hidden";
+      intent.name = "intent";
+      intent.value = "publish";
+      form.appendChild(intent);
+      form.requestSubmit();
+    });
+    const response = await published;
+    const body = new URLSearchParams(response.request().postData() ?? "");
+    expect(body.get("intent")).toBe("publish");
+    expect(body.get("onBehalfOf")).toBe(demoOrg.id);
+    // 生产构建没有支付网关：action 在进命令层前就返回 503（沙箱 dev 有
+    // 网关时这一步是命令层的 409，见 .browser-check 截图）。
+    expect(response.status()).toBe(503);
+
+    // 回发布页：不记上次的选择（#1128 的代拍板），仍默认「以个人名义」。
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    await expect(publishAs).toHaveValue("");
+
+    await switchLang(page, "en", "/requester/jobs/new");
+  });
+
   // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
   // Saved workers / Billing，手机底栏只剩 Jobs 与 Post 两项（Favorites /
   //「我的」没有页面）；发布项自 #799 起链接到发布页，不再是禁用项。
