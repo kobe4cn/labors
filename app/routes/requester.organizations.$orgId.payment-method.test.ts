@@ -805,17 +805,22 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
       const confirmBody = confirmForm("seti_fake_1319");
       for (const dataRequest of [false, true]) {
         for (const body of [START, REMOVE, confirmBody]) {
+          // 留在本页的 confirm 拒绝必须是返回体；其余拒绝必须仍是抛出——
+          // 用 catchThrown（没抛就拿到 undefined 变红）区分两者。
+          const returnsBindFailed = body === confirmBody && confirmBindFailed;
           const result = dataOf(
-            await actionResult(() =>
-              action(actionArgs(org.id, body, { cookie, dataRequest })),
-            ),
+            returnsBindFailed
+              ? await action(actionArgs(org.id, body, { cookie, dataRequest }))
+              : await catchThrown(() =>
+                  action(actionArgs(org.id, body, { cookie, dataRequest })),
+                ),
           );
           // 都是 403。Worker / Operator 与 start / remove 的拒绝照旧抛出
           // （命令层 data(null, …)，返回体 null）；Member / 非成员 Requester
           // 的 confirm 被命令层拒，#1923 起按返回体回 { bindFailed: true }，
           // 留在本页不抛出。
           expect(result.init?.status).toBe(403);
-          if (body === confirmBody && confirmBindFailed) {
+          if (returnsBindFailed) {
             expect(result.data).toEqual({ bindFailed: true });
           } else {
             expect(result.data).toBeNull();
@@ -1362,9 +1367,9 @@ describe("/requester/organizations/:orgId/payment-method action：网关故障�
       new GatewayIdempotencyConflictError(),
     );
 
-    const result = await actionResult(() =>
-      action(actionArgs(org.id, START, { cookie })),
-    );
+    // 直接 await（不经 actionResult）：409 必须是返回体，退化成 throw 会
+    // 掉进错误页——那样这里直接抛错变红。
+    const result: unknown = await action(actionArgs(org.id, START, { cookie }));
 
     // 409 而不是 500：识别逻辑去掉（或改成按 error.name / statusCode 识别）
     // 这条就变红。
@@ -1395,8 +1400,9 @@ describe("/requester/organizations/:orgId/payment-method action：网关故障�
       new GatewayIdempotencyConflictError(),
     );
 
-    const result = await actionResult(() =>
-      action(actionArgs(org.id, confirmForm(setupIntentId), { cookie })),
+    // 直接 await：409 必须是返回体，不能是抛出（同上一条）。
+    const result: unknown = await action(
+      actionArgs(org.id, confirmForm(setupIntentId), { cookie }),
     );
 
     expect(statusOf(result)).toBe(409);
