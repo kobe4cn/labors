@@ -35,4 +35,8 @@ export default {
     "Another request is in progress. Please try again later.",
   "organizationPaymentMethod.bindFailed":
     "Could not save payment method. Please check your details and try again.",
+  // #1924：Stripe.js 没加载成功（网络中断、被浏览器插件拦截）时，提交才提示，
+  // 渲染时不显示。
+  "organizationPaymentMethod.stripeUnavailable":
+    "Payment service is temporarily unavailable. Please try again later.",
 } as const;

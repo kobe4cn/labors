@@ -60,6 +60,9 @@ const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
   credentialMissing: "worker.jobDetail.grabRejected.credentialMissing",
   suspended: "worker.jobDetail.grabRejected.suspended",
   reliabilityLow: "worker.jobDetail.grabRejected.reliabilityLow",
+  // 被 Ban（#1960）：文案只写通用的「已被平台暂停接单」，不带理由与
+  // 到期日（t 不支持插值，错误也不携带这些字段）。
+  banned: "worker.jobDetail.grabRejected.banned",
   priceChanged: "worker.jobDetail.grabRejected.priceChanged",
   // Priority Window 内 Tier 不够（#1049）：waiting 的 Worker 看得到这张
   // 单，文案放在 workerOpenPhase namespace（#743 的 Worker 侧开放阶段

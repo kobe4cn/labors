@@ -11280,6 +11280,74 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1960（票面 Browser check）：被 Ban 的 Worker 在详情页手动 Grab 被拒。
+  // Operator 下 Ban 的页面（#1939）未合并，直接调仓库 banWorker 给
+  // worker-2 下一个不设到期的 Ban。本票不改 GRAB_BLOCKER_PRIORITY，
+  // 事先评估不显示 Ban：按钮可点，点下后 action 回 409、出现 Ban 文案
+  //（en / zh-CN 各一次），Job 仍 open、没有新 Assignment。排在 #898 之前
+  //（那条会让 worker-2 进暂停期，暂停也会盖住按钮），结束时解除 Ban 并
+  // 切回 en，不影响 #898 与后面的用例。
+  test("worker-2 被 Ban：详情页点 Grab 被拒，en / zh-CN 显示 Ban 文案，Job 仍 open（#1960）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E banned grab job");
+    await repo.banWorker({
+      workerId: "worker-2",
+      operatorId: "operator-2",
+      reason: "E2E ban for grab check",
+      expiresAt: null,
+      at: new Date(),
+    });
+    const page = worker2Page!;
+    try {
+      await page.goto(`/worker/jobs/${job.id}`);
+      if (page.url().includes("/login")) {
+        await login(page, WORKER2_PHONE, `/worker/jobs/${job.id}`);
+      }
+      const grabButton = page.getByRole("button", { name: "Grab this job" });
+      await expect(grabButton).toBeEnabled();
+      await grabButton.click();
+      const enText = "Your account has been banned from grabbing new jobs.";
+      await expect(page.getByRole("alert")).toHaveText(enText);
+      await expect(page.getByText("Open", { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Already grabbed" }),
+      ).toHaveCount(0);
+      await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-en.png");
+
+      await switchLang(page, "zh-CN", `/worker/jobs/${job.id}`);
+      const zhButton = page.getByRole("button", { name: "抢单" });
+      await expect(zhButton).toBeEnabled();
+      await zhButton.click();
+      await expect(page.getByRole("alert")).toHaveText(
+        "你的账号已被平台暂停接单。",
+      );
+      await expect(page.getByText(enText)).toHaveCount(0);
+      await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-zh.png");
+
+      // 拦下不留写入：Job 仍 open，没有任何 Assignment。
+      const { rows: jobRows } = await pool.query<{ status: string }>(
+        "select status from jobs where id = $1",
+        [job.id],
+      );
+      expect(jobRows[0]?.status).toBe("open");
+      const { rows: assignmentRows } = await pool.query<{ n: number }>(
+        "select count(*)::int as n from assignments where job_id = $1",
+        [job.id],
+      );
+      expect(assignmentRows[0]?.n).toBe(0);
+    } finally {
+      await repo.unbanWorker({
+        workerId: "worker-2",
+        operatorId: "operator-2",
+        reason: "E2E unban after grab check",
+        at: new Date(),
+      });
+      await switchLang(page, "en", `/worker/jobs/${job.id}`);
+    }
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeVisible();
+  });
+
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
   // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
   // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在

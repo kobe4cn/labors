@@ -509,6 +509,47 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).not.toMatch(/<button[^>]*disabled/);
     expect(html).not.toContain("已被抢走");
   });
+
+  // #1960：被 Ban 的 Worker 点抢单，action 409 grabRejected(banned)。
+  // 文案只写通用的「已被平台暂停接单」，不带理由与到期日（t 不支持
+  // 插值）；提示按元素断言——先确认 alert 恰一条，再切出 alert 区块
+  // 比对文案（写法同下面 grabBlocker 的 credentialMissing 用例）。
+  it("banned（en）：409 提示 Ban 文案，按钮仍可点（不是 Already grabbed）", () => {
+    const html = renderDetail(DETAIL, "en", { grabRejected: "banned" });
+
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<button"),
+    );
+    expect(alert).toContain(
+      "Your account has been banned from grabbing new jobs.",
+    );
+    // 只显示一个原因：Reliability 暂停与缺 Credential 的文案都不在。
+    expect(alert).not.toContain("abandoned jobs too many times");
+    expect(alert).not.toContain("You don&#x27;t have the credentials");
+    // 409 分支保留提交入口：按钮可点、有一个 post form。
+    expect(html).toContain("Grab this job");
+    expect(html).not.toContain("Already grabbed");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
+
+  it("banned（zh-CN）：409 提示 Ban 文案，按钮仍可点", () => {
+    const html = renderDetail(DETAIL, "zh-CN", { grabRejected: "banned" });
+
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<button"),
+    );
+    expect(alert).toContain("你的账号已被平台暂停接单。");
+    // 只显示一个原因：Reliability 低分的文案不在。
+    expect(alert).not.toContain("Reliability 分数过低");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(html).not.toContain("已被抢走");
+  });
 });
 
 // #746：loader 事先评估的唯一原因（grabBlocker）→ 抢单按钮禁用 +
