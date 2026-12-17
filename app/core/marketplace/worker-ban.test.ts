@@ -1,0 +1,602 @@
+// Worker Ban 命令层测试（#1938，GLOSSARY「Ban」）：理由与到期时间的
+// 校验（恶意输入用例集）、目标必须是 Worker 账号、重复下 Ban / 未 Ban
+// 解除的可区分错误。存储层行为（并发恰好一次成功、已到期可再 Ban、
+// 事件按 seq 升序）在 #1937 的仓库契约与两侧测试里。
+
+import { describe, expect, it } from "vitest";
+
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../../test/malicious-inputs";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "../fakes";
+import { createMarketplaceContext } from "./context";
+import {
+  WorkerBanError,
+  createWorkerBanCommands,
+  parseBanExpiresAt,
+  parseBanReason,
+} from "./worker-ban";
+
+const NOW = new Date("2026-12-13T08:00:00.000Z");
+const REASON = "Repeated no-shows after check-in";
+
+function setup() {
+  const clock = new FakeClock(NOW);
+  const repo = new InMemoryRepository();
+  const workerBan = createWorkerBanCommands(
+    createMarketplaceContext({
+      clock,
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    }),
+  );
+  return { clock, repo, workerBan };
+}
+
+/** 建一个 Worker 账号（setup 的 repo 里没有用户，命令层要先查到角色）。 */
+async function seedWorker(
+  repo: InMemoryRepository,
+  id = "worker-1",
+  phone = "+64210000002",
+) {
+  await repo.createUser({ id, phone, role: "worker" });
+}
+
+async function seedRequester(repo: InMemoryRepository, id: string) {
+  await repo.createUser({ id, phone: `+6421999${id.slice(-1)}01`, role: "requester" });
+}
+
+describe("banWorker：理由校验", () => {
+  it("合法理由：写一条 ban 事件，理由原样保存，返回带 workerId 的写入结果", async () => {
+    const { clock, repo, workerBan } = setup();
+    await seedWorker(repo);
+    const expiresAt = new Date(NOW.getTime() + 7 * 24 * 60 * 60_000);
+
+    const result = await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt,
+    });
+
+    expect(result).toEqual({
+      workerId: "worker-1",
+      action: "ban",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt,
+      at: NOW,
+    });
+    const events = await repo.listWorkerBanEvents("worker-1");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      workerId: "worker-1",
+      action: "ban",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt,
+      at: NOW,
+    });
+  });
+
+  it("expiresAt 传 null：不设到期（持续到解除），事件里 expiresAt 为 null", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+
+    const result = await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: null,
+    });
+
+    expect(result.expiresAt).toBeNull();
+    expect((await repo.listWorkerBanEvents("worker-1"))[0].expiresAt).toBeNull();
+  });
+
+  it.each(controlChars)(
+    "理由 × 控制字符（$label）：invalid_reason，不写事件",
+    async ({ value }) => {
+      const { repo, workerBan } = setup();
+      await seedWorker(repo);
+      await expect(
+        workerBan.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: value,
+          expiresAt: null,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_reason" });
+      expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+    },
+  );
+
+  it.each(emptyAndLong)(
+    "理由 × 空 / 空白 / 超长（$label）：invalid_reason，不写事件",
+    async ({ value }) => {
+      const { repo, workerBan } = setup();
+      await seedWorker(repo);
+      await expect(
+        workerBan.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: value,
+          expiresAt: null,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_reason" });
+      expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+    },
+  );
+
+  it.each(nonStrings)(
+    "理由 × 非字符串（$label）：invalid_reason，不抛 TypeError",
+    async ({ value }) => {
+      const { repo, workerBan } = setup();
+      await seedWorker(repo);
+      await expect(
+        workerBan.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: value,
+          expiresAt: null,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_reason" });
+      expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+    },
+  );
+
+  it.each(slashBackslash)(
+    "理由 × 斜杠反斜杠（$label）：作为普通理由原样保存",
+    async ({ value }) => {
+      const { repo, workerBan } = setup();
+      await seedWorker(repo);
+      await workerBan.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: value,
+        expiresAt: null,
+      });
+      expect((await repo.listWorkerBanEvents("worker-1"))[0].reason).toBe(value);
+    },
+  );
+
+  it.each(protocolAndAt)(
+    "理由 × 协议与 @（$label）：作为普通理由原样保存",
+    async ({ value }) => {
+      const { repo, workerBan } = setup();
+      await seedWorker(repo);
+      await workerBan.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: value,
+        expiresAt: null,
+      });
+      expect((await repo.listWorkerBanEvents("worker-1"))[0].reason).toBe(value);
+    },
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "理由 × 非 ASCII 近形字符（$label）：作为普通理由原样保存",
+    async ({ value }) => {
+      const { repo, workerBan } = setup();
+      await seedWorker(repo);
+      await workerBan.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: value,
+        expiresAt: null,
+      });
+      expect((await repo.listWorkerBanEvents("worker-1"))[0].reason).toBe(value);
+    },
+  );
+});
+
+describe("banWorker：到期时间校验", () => {
+  it.each([
+    ["早于当前时刻", new Date(NOW.getTime() - 1)],
+    ["等于当前时刻", NOW],
+    ["getTime() 为 NaN 的 Date", new Date(NaN)],
+  ])("到期时间 %s：invalid_expires_at，不写事件", async (_label, expiresAt) => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    await expect(
+      workerBan.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: REASON,
+        expiresAt,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_expires_at" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+  });
+
+  it.each([
+    ["字符串", "2026-12-20T00:00:00.000Z"],
+    ["数字（时间戳）", NOW.getTime() + 60_000],
+    ["undefined", undefined],
+    ["null 之外的对象", { time: NOW.getTime() + 60_000 }],
+  ])("到期时间 × 非 Date（%s）：invalid_expires_at", async (_label, expiresAt) => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    await expect(
+      workerBan.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: REASON,
+        expiresAt,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_expires_at" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+  });
+
+  it("到期时间晚于当前时刻：放行，事件按传入的 Date 保存", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    const expiresAt = new Date(NOW.getTime() + 60_000);
+
+    await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt,
+    });
+
+    expect((await repo.listWorkerBanEvents("worker-1"))[0].expiresAt).toEqual(
+      expiresAt,
+    );
+  });
+
+  it("校验顺序：理由先于 workerId——理由非法时连不存在的目标也报 invalid_reason", async () => {
+    const { workerBan } = setup();
+    await expect(
+      workerBan.banWorker({
+        workerId: "no-such-worker",
+        operatorId: "operator-1",
+        reason: "",
+        expiresAt: null,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_reason" });
+  });
+});
+
+describe("banWorker：目标必须是 Worker 账号", () => {
+  it.each([
+    ["空串", ""],
+    ["带斜杠", "worker/1"],
+    ["带控制字符", "worker\u00001"],
+    ["超长串", "w".repeat(129)],
+    ["非字符串", 42],
+  ])("workerId %s：形状不合法，invalid_worker，不写事件", async (_label, workerId) => {
+    const { repo, workerBan } = setup();
+    await expect(
+      workerBan.banWorker({
+        workerId,
+        operatorId: "operator-1",
+        reason: REASON,
+        expiresAt: null,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_worker" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+  });
+
+  it("workerId 形状合法但用户不存在：invalid_worker，不写事件", async () => {
+    const { repo, workerBan } = setup();
+    await expect(
+      workerBan.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: REASON,
+        expiresAt: null,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_worker" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+  });
+
+  it("目标是 Requester：invalid_worker，不写事件", async () => {
+    const { repo, workerBan } = setup();
+    await seedRequester(repo, "requester-9");
+    await expect(
+      workerBan.banWorker({
+        workerId: "requester-9",
+        operatorId: "operator-1",
+        reason: REASON,
+        expiresAt: null,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_worker" });
+    expect(await repo.listWorkerBanEvents("requester-9")).toHaveLength(0);
+  });
+
+  it("目标是 Operator：invalid_worker，不写事件（Repository 不查角色，命令层必须查）", async () => {
+    const { repo, workerBan } = setup();
+    await repo.createUser({ id: "operator-9", phone: "+64219999002", role: "operator" });
+    await expect(
+      workerBan.banWorker({
+        workerId: "operator-9",
+        operatorId: "operator-1",
+        reason: REASON,
+        expiresAt: null,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_worker" });
+    expect(await repo.listWorkerBanEvents("operator-9")).toHaveLength(0);
+  });
+});
+
+describe("banWorker：重复下 Ban", () => {
+  it("已被 Ban（未到期）再下 Ban：already_banned，事件数不变", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: null,
+    });
+
+    await expect(
+      workerBan.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: "Second attempt",
+        expiresAt: null,
+      }),
+    ).rejects.toMatchObject({ code: "already_banned" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(1);
+  });
+
+  it("上一次 Ban 已到期（按命令层的当前时刻判断）：可以再下 Ban", async () => {
+    const { clock, repo, workerBan } = setup();
+    await seedWorker(repo);
+    await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: new Date(NOW.getTime() + 60_000),
+    });
+
+    clock.advance(2 * 60_000);
+    const result = await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Re-offended",
+      expiresAt: null,
+    });
+
+    expect(result.at).toEqual(new Date(NOW.getTime() + 2 * 60_000));
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(2);
+  });
+});
+
+describe("unbanWorker", () => {
+  it("生效中的 Ban 被解除：写一条 unban 事件，理由原样，返回带 workerId 的写入结果", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: null,
+    });
+
+    const result = await workerBan.unbanWorker({
+      workerId: "worker-1",
+      operatorId: "operator-2",
+      reason: "Appeal accepted",
+    });
+
+    expect(result).toEqual({
+      workerId: "worker-1",
+      action: "unban",
+      operatorId: "operator-2",
+      reason: "Appeal accepted",
+      expiresAt: null,
+      at: NOW,
+    });
+    const events = await repo.listWorkerBanEvents("worker-1");
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({
+      action: "unban",
+      operatorId: "operator-2",
+      reason: "Appeal accepted",
+      expiresAt: null,
+    });
+  });
+
+  it("没有 Ban（从未 Ban）：not_banned，不写事件", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    await expect(
+      workerBan.unbanWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: "Appeal accepted",
+      }),
+    ).rejects.toMatchObject({ code: "not_banned" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+  });
+
+  it("Ban 已到期后再解除：not_banned（已到期算未 Ban）", async () => {
+    const { clock, repo, workerBan } = setup();
+    await seedWorker(repo);
+    await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: new Date(NOW.getTime() + 60_000),
+    });
+    clock.advance(2 * 60_000);
+
+    await expect(
+      workerBan.unbanWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: "Appeal accepted",
+      }),
+    ).rejects.toMatchObject({ code: "not_banned" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(1);
+  });
+
+  it.each([
+    ...controlChars,
+    ...emptyAndLong,
+    ...nonStrings,
+  ])("理由 × 恶意输入（$label）：invalid_reason，不写事件", async ({ value }) => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: null,
+    });
+    const before = (await repo.listWorkerBanEvents("worker-1")).length;
+
+    await expect(
+      workerBan.unbanWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: value,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_reason" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(before);
+  });
+});
+
+describe("listWorkersWithBan", () => {
+  it("全部 Worker 带当前 Ban 状态；名字没存为 null；没有 Worker 时返回空数组", async () => {
+    const { clock, repo, workerBan } = setup();
+    expect(await workerBan.listWorkersWithBan()).toEqual([]);
+
+    await seedWorker(repo, "worker-1", "+64210000002");
+    await seedWorker(repo, "worker-2", "+64210000003");
+    await repo.updateUserDisplayName("worker-2", "Aroha Ngata");
+    await workerBan.banWorker({
+      workerId: "worker-2",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: new Date(NOW.getTime() + 60_000),
+    });
+
+    const rows = await workerBan.listWorkersWithBan();
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toEqual({ id: "worker-1", name: null, ban: null });
+    expect(rows[1]).toMatchObject({ id: "worker-2", name: "Aroha Ngata" });
+    expect(rows[1].ban).toMatchObject({ reason: REASON, operatorId: "operator-1" });
+    expect(rows[1].ban?.expiresAt).toEqual(new Date(NOW.getTime() + 60_000));
+
+    // 读取时刻决定生效中：时钟走过到期时间后同一命令返回 ban: null。
+    clock.advance(2 * 60_000);
+    expect((await workerBan.listWorkersWithBan())[1].ban).toBeNull();
+  });
+});
+
+describe("workerBanHistory", () => {
+  it("按发生顺序（seq 升序）返回该 Worker 的全部事件", async () => {
+    const { clock, repo, workerBan } = setup();
+    await seedWorker(repo);
+    await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: null,
+    });
+    clock.advance(60_000);
+    await workerBan.unbanWorker({
+      workerId: "worker-1",
+      operatorId: "operator-2",
+      reason: "Appeal accepted",
+    });
+
+    const history = await workerBan.workerBanHistory("worker-1");
+    expect(history.map((event) => event.action)).toEqual(["ban", "unban"]);
+    expect(history[0].at).toEqual(NOW);
+    expect(history[1].at).toEqual(new Date(NOW.getTime() + 60_000));
+    // 别的 Worker 的事件不混进来
+    expect(history.every((event) => event.workerId === "worker-1")).toBe(true);
+  });
+
+  it.each([
+    ["空串", ""],
+    ["带控制字符", "worker\u00001"],
+    ["非字符串", 42],
+  ])("workerId %s：invalid_worker", async (_label, workerId) => {
+    const { workerBan } = setup();
+    await expect(workerBan.workerBanHistory(workerId)).rejects.toMatchObject({
+      code: "invalid_worker",
+    });
+  });
+
+  it("目标是 Requester：invalid_worker（与写命令同一道目标检查）", async () => {
+    const { repo, workerBan } = setup();
+    await seedRequester(repo, "requester-9");
+    await expect(workerBan.workerBanHistory("requester-9")).rejects.toMatchObject(
+      { code: "invalid_worker" },
+    );
+  });
+
+  it("目标 Worker 存在但没有事件：返回空数组", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    await expect(workerBan.workerBanHistory("worker-1")).resolves.toEqual([]);
+  });
+});
+
+describe("parseBanReason（纯函数）", () => {
+  it("500 字符放行、501 字符拒绝", () => {
+    expect(parseBanReason("a".repeat(500))).toBe("a".repeat(500));
+    expect(() => parseBanReason("a".repeat(501))).toThrow(WorkerBanError);
+  });
+
+  it("只有空格（无控制字符）也拒绝：空白检查独立于控制字符检查", () => {
+    expect(() => parseBanReason("   ")).toThrow(WorkerBanError);
+  });
+
+  it("放行时不 trim、不改写：原样返回", () => {
+    const reason = "  Repeated no-shows  ";
+    expect(parseBanReason(reason)).toBe(reason);
+  });
+});
+
+describe("parseBanExpiresAt（纯函数）", () => {
+  it("null 放行为 null（不设到期）；晚于 now 的 Date 原样返回", () => {
+    expect(parseBanExpiresAt(null, NOW)).toBeNull();
+    const future = new Date(NOW.getTime() + 1);
+    expect(parseBanExpiresAt(future, NOW)).toBe(future);
+  });
+
+  it.each([
+    ["早于 now", new Date(NOW.getTime() - 1)],
+    ["等于 now", NOW],
+    ["NaN 的 Date", new Date(NaN)],
+  ])("%s：抛 invalid_expires_at", (_label, expiresAt) => {
+    expect(() => parseBanExpiresAt(expiresAt, NOW)).toThrow(WorkerBanError);
+    try {
+      parseBanExpiresAt(expiresAt, NOW);
+      expect.unreachable("should have thrown");
+    } catch (error) {
+      expect((error as WorkerBanError).code).toBe("invalid_expires_at");
+    }
+  });
+
+  it.each([
+    ["字符串", "2026-12-20"],
+    ["数字", 0],
+    ["undefined", undefined],
+  ])("非 Date（%s）：抛 invalid_expires_at", (_label, expiresAt) => {
+    expect(() => parseBanExpiresAt(expiresAt, NOW)).toThrow(WorkerBanError);
+  });
+});

@@ -40,7 +40,11 @@
 //   其余 undefined）；operator → advanceToNow / submitDisputeVerdict
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）/
 //   orderDisputeRework（#548，Rework 裁决，两种 Operator 权限都能调，
-//   立即退回返工、不动钱）；
+//   立即退回返工、不动钱）/
+//   banWorker / unbanWorker / listWorkersWithBan / workerBanHistory
+//   （#1938，Ban 处理，ADR 0006：普通运营与财务都能下 Ban、附理由
+//   提前解除、查列表与历史；core 校验理由与到期时间，抛的
+//   WorkerBanError 原样透传，#1939 的页面按 code 映射提示）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / previewPayout / getPayoutBatch / listPayoutLines（#1309，
 //   只读查询）/ recordPayoutLineResult / recordPayoutBatchResult（#1440，
@@ -170,7 +174,9 @@ import {
   type Marketplace,
   type PublishJobInput,
   type RecoverySummary,
+  type WorkerBanWriteResult,
 } from "../core/marketplace";
+import type { ActiveBan, WorkerBanEvent } from "../core/worker-ban-state";
 // #746：多个不能 Grab 的原因只显示一个——展示优先级的取舍在纯函数里，
 // 命令层（grabBlockerFor / grab）负责把原因收集全后交给它取一个。
 import { primaryGrabBlocker } from "../core/grab-eligibility";
@@ -668,6 +674,28 @@ export interface Commands {
     workerId: unknown,
     reason: unknown,
   ): Promise<RecoveryAction>;
+  /**
+   * Ban 处理（#1938，GLOSSARY「Ban」，ADR 0006）：普通运营与财务都能调。
+   * 理由为空 / 只有空白 / 超长（>500）/ 含控制字符 / 非字符串、到期
+   * 时间 ≤ 当前时刻、目标不是 Worker 账号时，core 抛带 code 的
+   * WorkerBanError（原样透传，#1939 的页面按 code 映射提示）；重复
+   * 下 Ban（already_banned）/ 未 Ban 时解除（not_banned）同样可区分。
+   * 操作者取会话用户，不从输入读。
+   */
+  banWorker(
+    workerId: unknown,
+    input: { reason: unknown; expiresAt: unknown },
+  ): Promise<WorkerBanWriteResult>;
+  unbanWorker(
+    workerId: unknown,
+    input: { reason: unknown },
+  ): Promise<WorkerBanWriteResult>;
+  /** 全部 Worker 及当前 Ban 状态（#1939 运营列表），按读取时刻判定。 */
+  listWorkersWithBan(): Promise<
+    Array<{ id: string; name: string | null; ban: ActiveBan | null }>
+  >;
+  /** 某 Worker 的 Ban 历史审计，按发生顺序（seq）升序。 */
+  workerBanHistory(workerId: unknown): Promise<WorkerBanEvent[]>;
   /**
    * 以下查询所有登录用户都可调；getJob / listOpenJobs 按查看者裁剪地址
    * （#164），getAssignment 按查看者裁剪定位、照片与备注（#167、#236，
@@ -1781,6 +1809,35 @@ export function commandsFor(
         reason,
         operatorId: user.id,
       });
+    },
+    async banWorker(workerId, input) {
+      // Ban 处理（#1938，ADR 0006）：只挡角色、不挡权限档——普通运营
+      // 与财务都能下 Ban；先挡角色再进 core（403 不 return，恶意输入
+      // 到不了 core）。理由 / 到期 / 目标的校验在 core，抛的
+      // WorkerBanError 原样透传。
+      denyIfNot("operator");
+      return marketplace.banWorker({
+        workerId,
+        operatorId: user.id,
+        reason: input.reason,
+        expiresAt: input.expiresAt,
+      });
+    },
+    async unbanWorker(workerId, input) {
+      denyIfNot("operator");
+      return marketplace.unbanWorker({
+        workerId,
+        operatorId: user.id,
+        reason: input.reason,
+      });
+    },
+    async listWorkersWithBan() {
+      denyIfNot("operator");
+      return marketplace.listWorkersWithBan();
+    },
+    async workerBanHistory(workerId) {
+      denyIfNot("operator");
+      return marketplace.workerBanHistory(workerId);
     },
     async getJob(id) {
       const visible = await visibleJobAndAssignment(id);
