@@ -14370,6 +14370,35 @@ describe("站内通知 disputeOpened（#1781）", () => {
     expect(sms.sent).toEqual([]);
   });
 
+  it("48 小时自动 Dispute 的条件更新落空（并发里另一个请求抢先）不发 disputeOpened，推进照常完成", async () => {
+    const { marketplace, clock, repo, notifier } = await rejectedAssignment();
+    clock.advance(REWORK_WINDOW_MS);
+    // 模拟另一个请求抢先改了状态：条件更新落空返回 undefined
+    vi.spyOn(repo, "transitionAssignment").mockResolvedValueOnce(undefined);
+    await marketplace.advanceToNow();
+    expect(disputeEvents(notifier)).toHaveLength(0);
+  });
+
+  it("48 小时自动 Dispute 时查 Requester 一侧收件人失败：推进照常完成，Worker 照发，只记一条日志", async () => {
+    const { marketplace, clock, repo, notifier, rejected } =
+      await rejectedAssignment();
+    clock.advance(REWORK_WINDOW_MS);
+    vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+      new TypeError("db down"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.advanceToNow();
+      expect(disputeEvents(notifier).map((n) => n.userId)).toEqual(["w1"]);
+      expect(error.mock.calls).toEqual([
+        [`notification disputeOpened ${rejected.id}: TypeError`],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+    expect((await repo.getAssignment(rejected.id))?.status).toBe("disputed");
+  });
+
   it("第二次打回进 Dispute：Requester 一侧收到一条 disputeOpened，Worker 只有两条 evidenceRejected、没有 disputeOpened", async () => {
     const { marketplace, notifier, clock, assignment } =
       await submittedAssignment();

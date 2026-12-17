@@ -20,10 +20,13 @@ async function notifyDisputeOpened(
   ctx: MarketplaceContext,
   assignment: Assignment,
 ): Promise<void> {
-  await publishDisputeToEach(ctx.notifier, "disputeOpened", assignment, [
-    ...(await recipientsFor(ctx, assignment.requesterId, assignment.jobId)),
-    assignment.workerId,
-  ]);
+  await publishDisputeToEach(
+    ctx.notifier,
+    "disputeOpened",
+    assignment,
+    () => recipientsFor(ctx, assignment.requesterId, assignment.jobId),
+    [assignment.workerId],
+  );
 }
 
 /** Dispute 相关命令（#466）。 */

@@ -1001,10 +1001,13 @@ async function notifyDisputeEvent(
   if (notifier === undefined) {
     return;
   }
-  await publishDisputeToEach(notifier, kind, assignment, [
-    ...(await recipientsFor({ repo }, assignment.requesterId, assignment.jobId)),
-    assignment.workerId,
-  ]);
+  await publishDisputeToEach(
+    notifier,
+    kind,
+    assignment,
+    () => recipientsFor({ repo }, assignment.requesterId, assignment.jobId),
+    [assignment.workerId],
+  );
 }
 
 export function createDisputes(deps: DisputesDeps): Disputes {
