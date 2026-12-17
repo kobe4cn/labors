@@ -79,6 +79,13 @@ interface RefundCardData {
   serviceFee: { refundedCents: number; processingCents: number };
 }
 
+/** 详情页发布时金额卡（#695 拆 4d-4）下发的数据：只有 Grab 前取消的
+ *  单非 null。 */
+interface OriginalAmountsData {
+  jobPriceCents: number;
+  serviceFeeCents: number;
+}
+
 // 内容翻译（#807）：写法照 assignments.$assignmentId.chat.test.ts——
 // 仓储 mock 模块不导出 getServerPool，不 mock translator 的话 loader 调
 // getServerContentTranslator 会崩。translator / cache 挂在 vi.hoisted
@@ -3921,6 +3928,151 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  it("cancelled：originalAmounts 下发付款记录里的发布价与 Service Fee（#695 拆 4d-4）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { originalAmounts: OriginalAmountsData | null };
+
+    // 有付款记录时取它的 price / fee（12000 → 630），发布时的金额。
+    expect(data.originalAmounts).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+  });
+
+  it("cancelled：没有付款记录时回落账本，Secured Amount 与 Service Fee（to FEE）各取第一条（#695）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    // seedMyJob 直接 saveJob：没有付款记录，FEE 分录的 memo 是
+    // "Service fee on publish"（回落规则不认），要自己造正确 memo 的分录。
+    const job = await seedMyJob(repo);
+    const at = new Date("2027-01-01T00:00:00Z");
+    await repo.appendLedgerEntry({
+      at,
+      from: "REQUESTER:requester-1",
+      to: `SECURED:${job.id}`,
+      amount: 12000,
+      jobId: job.id,
+      memo: "Secured Amount",
+    });
+    await repo.appendLedgerEntry({
+      at,
+      from: "REQUESTER:requester-1",
+      to: "FEE",
+      amount: 630,
+      jobId: job.id,
+      memo: "Service Fee",
+    });
+    const current = await repo.getJob(job.id);
+    await repo.updateJob({ ...current!, status: "cancelled" });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { originalAmounts: OriginalAmountsData | null };
+
+    // 回落取到的是正确 memo 的分录，不是 "Service fee on publish" 的 900。
+    expect(data.originalAmounts).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+  });
+
+  it("降价再取消：originalAmounts 仍是发布时的金额，退款区照旧（#695）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      refund: RefundCardData | null;
+      originalAmounts: OriginalAmountsData | null;
+    };
+
+    // 改价不改付款记录：显示的仍是发布时的 12000 / 630。
+    expect(data.originalAmounts).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+    // 退款区照旧：退的是取消时的净额 11000 / 580（#1875）。
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 11000 },
+      serviceFee: { refundedCents: 0, processingCents: 580 },
+    });
+  });
+
+  it("Grab 前取消的单查库次数：getJobPayment 恰好 1 次（#695 拆 4d-4）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    );
+
+    expect(repoCounted.calls.getJobPayment).toBe(1);
+  });
+
+  it("open / 到点过期 / Grab 后取消的单都不查付款记录（#695 拆 4d-4）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // 三张单的数据都在换计数代理之前造好：计数只算 loader 的查询。
+    const open = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 到点过期（没人抢，#1574 的单也有退款卡，但不查付款记录）。
+    const expired = await publishMyJob(marketplace);
+    await expireByRule(expired);
+    // Grab 后取消（postGrabCancel 按账本下发，不需要付款记录）。
+    const grabbed = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", grabbed.id);
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(grabbed.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(open.id, { Cookie: cookie }),
+    );
+    // countingProxy 只记调用过的方法：断言 0 时取 ?? 0。
+    expect(repoCounted.calls.getJobPayment ?? 0).toBe(0);
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(expired.id, { Cookie: cookie }),
+    );
+    expect(repoCounted.calls.getJobPayment ?? 0).toBe(0);
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(grabbed.id, { Cookie: cookie }),
+    );
+    expect(repoCounted.calls.getJobPayment ?? 0).toBe(0);
+  });
+
+  it("expired：originalAmounts 下发 null（#1574 的过期单不在本票范围）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await expireByRule(job);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { originalAmounts: OriginalAmountsData | null };
+
+    expect(data.originalAmounts).toBeNull();
+  });
+
   /** 把一张 open 的单按真实的过期规则（jobExpiryRule，#391）推到 expired：
    *  过期时按账本净额写 Job 价格、Service Fee 两笔退款分录。测试的
    *  Marketplace 不注入 dueRules，所以直接调规则（规则自己不拿 advance
@@ -4098,12 +4250,15 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
         callOutFeeCents: number;
         serviceFeeCents: number;
       } | null;
+      originalAmounts: OriginalAmountsData | null;
     };
 
     expect(data.status).toBe("cancelled");
     // 不能按 job.price 显示整笔退回：Grab 后 Service Fee 不退（ADR 0004），
     // 按 Grab 前算法算出来的金额是错的，退款区不下发（#782）。
     expect(data.refund).toBeNull();
+    // 发布时金额卡（#695）只给 Grab 前取消的单：Grab 后取消不渲染。
+    expect(data.originalAmounts).toBeNull();
     // 取消金额卡（#893）：金额全部取自账本——没 Check-in 就取消时
     // Call-out Fee 为 0（账本不写这笔分录），退回整笔托管净额 12000，
     // Service Fee 取账本 FEE 净额 630（发布时收的）。

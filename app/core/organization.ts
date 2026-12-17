@@ -1,6 +1,7 @@
 import { normalizePhone } from "../auth/otp";
 import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import type { RequesterJobRow } from "../requester/job-rows";
+import { hiddenFromRequesterList } from "../requester/list-visibility";
 import { parsePaymentLimitCents } from "./payment-limit";
 import {
   OrganizationMemberExistsError,
@@ -53,6 +54,17 @@ export function isValidNzbn(v: unknown): v is string {
 /** 同 isValidNzbn：GST 号可空，给了就必须是 8–9 位 ASCII 数字。 */
 export function isValidGstNumber(v: unknown): v is string {
   return typeof v === "string" && GST_NUMBER.test(v);
+}
+
+/**
+ * 本人能否以该 Organization 的名义发布 Job（#1431）：管理员可以；
+ * Member 要有 paymentLimitCents 键（与命令层 paymentLimitFor 的同一条
+ * 规则，#1125 / ADR 0010）。判「键在不在」用 Object.hasOwn，不能写成
+ * 真值或 !== undefined 判断——授权语义是键的存在，额度多大（哪怕 0）
+ * 都不影响。
+ */
+export function canPublishOnBehalf(member: OrganizationMember): boolean {
+  return member.role === "admin" || Object.hasOwn(member, "paymentLimitCents");
 }
 
 /** Organization 名称长度上限（UTF-16 码元数）：局部取舍，见 validateName。 */
@@ -280,6 +292,16 @@ export interface Organizations {
   getSavedPaymentMethod(
     orgId: string,
   ): Promise<SavedPaymentMethod | undefined>;
+  /**
+   * 本人可以以其名义发布 Job 的 Organization（#1431）：管理员，或
+   * paymentLimitCents 键存在的 Member（canPublishOnBehalf）。只返回
+   * id 和 name 给发布页选择器——付款方式、额度等字段不出门面；没绑
+   * 付款方式的也在列（那是发布时的 409，不参与这里的筛选）。实时查库
+   * （ADR 0007），调用方不得缓存结果。
+   */
+  listPublishableOrganizations(
+    userId: string,
+  ): Promise<{ id: string; name: string }[]>;
   /**
    * Organization 名下的全部 Job（#186，ADR 0007）：所有 Member 发布的
    * （requesterId = orgId），不含 Member 以个人名义发布的。成员校验不
@@ -671,6 +693,20 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       return (await repo.getOrganization(orgId))?.paymentMethod;
     },
 
+    // #1431：发布页选择器的数据源。只调一次按用户查成员关系的仓库方法，
+    // 筛选在内存里做，不对每个 Organization 再逐个查成员或组织（查库
+    // 次数不随 Organization 总数增长）。
+    async listPublishableOrganizations(userId) {
+      const memberships =
+        await repo.listOrganizationMembershipsForUser(userId);
+      return memberships
+        .filter(({ member }) => canPublishOnBehalf(member))
+        .map(({ organization }) => ({
+          id: organization.id,
+          name: organization.name,
+        }));
+    },
+
     async listJobRows(orgId) {
       // #48 的决定：不在 Repository 加按 Requester 查询的方法，三份列表
       // 取回后在内存里过滤（requesterJobRows 按 requesterId = orgId 挑出
@@ -680,10 +716,13 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
         repo.listAssignments(),
         repo.listLedgerEntries(),
       ]);
+      // Requester 隐藏过的支付失败单不再列出（#1413）：过滤在付款查询
+      // 与拼行之前，同个人列表（app/routes/requester.jobs.tsx）。
+      const visibleJobs = jobs.filter((job) => !hiddenFromRequesterList(job));
       // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：金额取付款记录，
       // 只取 Organization 名下的候选，一次批量取回。
-      const payments = await paymentsForJobRows(repo, jobs, [orgId]);
-      return requesterJobRows(orgId, jobs, assignments, ledger, payments);
+      const payments = await paymentsForJobRows(repo, visibleJobs, [orgId]);
+      return requesterJobRows(orgId, visibleJobs, assignments, ledger, payments);
     },
   };
 }

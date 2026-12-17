@@ -60,6 +60,12 @@ const DETAIL_BASE = {
     callOutFeeCents: number;
     serviceFeeCents: number;
   } | null,
+  // #695 拆 4d-4 loader 新增：发布时金额卡（只有 Grab 前取消的单非
+  // null；到点过期、Grab 后取消都是 null）。
+  originalAmounts: null as {
+    jobPriceCents: number;
+    serviceFeeCents: number;
+  } | null,
   // #637 loader 新增：过期单的「重新发布」入口（jobId 拼 ?from= 的 href；
   // canRepublish = expired 且是本人的单，Organization Member 代看是 false）；
   // abandonedAfterStart = 开工后 Abandonment 过期（才显示退款提示）。
@@ -1775,6 +1781,12 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       serviceFee: { refundedCents: 630, processingCents: 0 },
     },
   };
+  // 独立夹具（#695 拆 4d-4）：Grab 前取消 + 发布时金额卡。不改 CANCELLED
+  // 本身——下面的退款区用例按全页只出现一次计数金额，加这张卡会变 2。
+  const CANCELLED_AT_PUBLISH: DetailData = {
+    ...CANCELLED,
+    originalAmounts: { jobPriceCents: 12000, serviceFeeCents: 630 },
+  };
 
   it("open：改价表单与取消入口都在，表单带 intent=changePrice 与当前价初值", () => {
     const html = renderDetail(DETAIL);
@@ -1875,6 +1887,26 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(textsOf(html, "h2")).not.toContain("Refund processing");
   });
 
+  it("Grab 前取消：「Amount at publish」卡显示发布时的 Job 价格与 Service Fee，卡里没有合计（#695 拆 4d-4，ADR 0004）", () => {
+    const html = renderDetail(CANCELLED_AT_PUBLISH);
+
+    // 卡存在且唯一（按 h2 标题定位，#1101）。
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Amount at publish"),
+    );
+    expect(cards).toHaveLength(1);
+    // 卡里恰好两行：发布时的 Job 价格与 Service Fee（ADR 0004 分开）。
+    // 金额与退款区相同，文本全页会重复，只按这张卡断言。
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    // 不加合计行（#783：已取消的单不出现「Total due」）。
+    expect(cards[0]!).not.toContain("Total due");
+    // 退款区照旧单独显示。
+    expect(textsOf(html, "h2")).toContain("Refunded");
+  });
+
   it("Grab 后取消：金额卡三行分开显示，没有 Total due 也没有退款区（#893，ADR 0004）", () => {
     const html = renderDetail({
       ...DETAIL,
@@ -1902,6 +1934,10 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).not.toContain("NZ$120.00");
     expect(html).not.toContain("NZ$9.00");
     expect(html).not.toContain("NZ$129.00");
+    // 发布时金额卡（#695）不渲染：Grab 后取消只有取消金额卡。
+    expect(
+      textsOf(html, "h2").filter((h) => h === "Amount at publish"),
+    ).toHaveLength(0);
     // Grab 后 Service Fee 不退（ADR 0004）：没有退款区。
     expect(html).not.toContain("Refunded");
   });
@@ -2105,6 +2141,40 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).not.toContain("NZ$129.00");
   });
 
+  it("Grab 前取消：「发布时金额」卡显示发布时的两行金额，卡里没有「合计应付」（#695 拆 4d-4）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "cancelled",
+        canEdit: false,
+        canCancel: false,
+        // 网关退款已派发：退款区照旧显示（#1875）。
+        refund: {
+          jobPrice: { refundedCents: 12000, processingCents: 0 },
+          serviceFee: { refundedCents: 630, processingCents: 0 },
+        },
+        originalAmounts: { jobPriceCents: 12000, serviceFeeCents: 630 },
+      },
+      "zh-CN",
+    );
+
+    // 卡存在且唯一（按 h2 标题定位，#1101）。
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("发布时金额"),
+    );
+    expect(cards).toHaveLength(1);
+    // 卡里恰好两行，标签用 common.term 的译名；金额与退款区相同，文本
+    // 全页会重复，只按这张卡断言。
+    expect(priceRows(cards[0]!)).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$6.30"],
+    ]);
+    // 不加合计行：卡里没有「合计应付」（#783）。
+    expect(cards[0]!).not.toContain("合计应付");
+    // 退款区照旧单独显示。
+    expect(textsOf(html, "h2")).toContain("已退款");
+  });
+
   it("Grab 后取消：金额卡的中文标题与三行金额，没有「合计应付」（#893）", () => {
     const html = renderDetail(
       {
@@ -2131,6 +2201,10 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     // 没有 PriceBreakdown 的「合计应付」，也没有「已退款」区。
     expect(html).not.toContain("合计应付");
     expect(html).not.toContain("已退款");
+    // 发布时金额卡（#695）不渲染：Grab 后取消只有取消金额卡。
+    expect(
+      textsOf(html, "h2").filter((h) => h === "发布时金额"),
+    ).toHaveLength(0);
   });
 });
 

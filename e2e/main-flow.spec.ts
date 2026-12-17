@@ -38,6 +38,7 @@ import { tierForWorker } from "../app/core/tier";
 import { maskNzBankAccount } from "../app/worker/bank-account";
 import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
 import {
+  marketplace,
   moveJobStartToSoon,
   pool,
   repo,
@@ -297,13 +298,14 @@ async function expectThumbnailGrid(page: Page, alt: string) {
 }
 
 /**
- * 付款方式页绑定流程 action（#1319）的两个表单：发起绑定（intent=start）和
- * 完成绑定（intent=confirm）。门禁在读表单之前，所以 confirm 带的
- * setupIntentId 用不到，随便给一个形状合法的值。
+ * 付款方式页 action（#1319、#1390）的三个表单：发起绑定（intent=start）、
+ * 完成绑定（intent=confirm）、解绑（intent=remove）。门禁在读表单之前，
+ * 所以 confirm 带的 setupIntentId 用不到，随便给一个形状合法的值。
  */
 const PAYMENT_METHOD_ACTION_FORMS = [
   { intent: "start" },
   { intent: "confirm", setupIntentId: "seti_e2e_never_reaches_gateway" },
+  { intent: "remove" },
 ] as const;
 
 /**
@@ -1909,6 +1911,64 @@ test.describe.serial("主链路", () => {
     ).toContainText("Payment failed");
   });
 
+  // #1413（#695 决定 Q2=A）：Requester 隐藏过的支付失败单不再出现在
+  // 「我的工单」里，未隐藏的照常列出；详情页照常能打开。隐藏走 Core 的
+  // hideJob（详情页按钮在后续子票），支付失败单在测试进程里直写库。
+  test("列表页：隐藏过的支付失败单不再列出，未隐藏的照常列出，详情页仍能打开（#1413）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const failedJob = async (title: string) => {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const job = await repo.saveJobAwaitingPayment(
+        {
+          requesterId: "requester-1",
+          title,
+          description: { text: "Payment failed.", lang: "en" },
+          price: 13_000,
+          timeWindow: {
+            start,
+            end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt: new Date(),
+          category: snapshotOf(preset),
+        },
+        { price: 13_000, fee: 680 },
+      );
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+      return job;
+    };
+    const visibleTitle = "E2E 1413 visible failed job";
+    const hiddenTitle = "E2E 1413 hidden failed job";
+    await failedJob(visibleTitle);
+    const hidden = await failedJob(hiddenTitle);
+    const rowOf = (title: string) =>
+      page.getByRole("table").getByRole("row").filter({ hasText: title });
+
+    await page.goto("/requester/jobs");
+    await expect(rowOf(hiddenTitle)).toHaveCount(1);
+
+    await marketplace().hideJob("requester-1", hidden.id);
+    await page.goto("/requester/jobs");
+    // 先断言未隐藏的那行在（页面已渲染），再断言隐藏的不在。
+    await expect(rowOf(visibleTitle)).toHaveCount(1);
+    await expect(rowOf(visibleTitle).getByRole("cell").nth(1)).toContainText(
+      "Payment failed",
+    );
+    await expect(rowOf(hiddenTitle)).toHaveCount(0);
+    await expect(
+      page
+        .locator('ul[class*="md:hidden"]')
+        .locator("li", { hasText: hiddenTitle }),
+    ).toHaveCount(0);
+
+    await page.goto(`/requester/jobs/${hidden.id}`);
+    await expect(page.getByRole("heading", { name: hiddenTitle })).toBeVisible();
+  });
+
   // #695 决定 Q1=A（#1411）：详情页的价格卡对支付失败、待付款的单取付款
   // 记录的金额，合计行写明还没扣款；不显示账本净额 NZ$0.00。两张单在
   // 测试进程里直写库（同上一条列表用例）：待付款的不结算，支付失败的
@@ -2131,6 +2191,22 @@ test.describe.serial("主链路", () => {
       .locator("..");
     await expect(refundCard).toContainText("NZ$110.00");
     await expect(refundCard).toContainText("NZ$5.80");
+    // 发布时金额卡（#695 拆 4d-4，#1412）：降过价的单照旧显示发布那一刻
+    // 的 NZ$120.00 / NZ$6.30（付款记录的金额），退款区另列降价后的金额。
+    // 按 h2 定位到这张卡、先断言唯一，再断言两行与卡内没有合计。
+    const publishHeading = page.getByRole("heading", {
+      name: "Amount at publish",
+      exact: true,
+    });
+    await expect(publishHeading).toHaveCount(1);
+    const publishCard = publishHeading.locator("..");
+    await expect(
+      publishCard.getByText("Job price", { exact: true }).locator(".."),
+    ).toContainText("NZ$120.00");
+    await expect(
+      publishCard.getByText("Service Fee", { exact: true }).locator(".."),
+    ).toContainText("NZ$6.30");
+    await expect(publishCard.getByText("Total due")).toHaveCount(0);
     // 已取消的单一律不渲染 PriceBreakdown（#894，#783 的决定）：
     // 没有「Total due」合计（取消后服务费取账本净额会是 0，对不上）。
     await expect(page.getByText("Total due")).toHaveCount(0);
@@ -2213,6 +2289,10 @@ test.describe.serial("主链路", () => {
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
     await expect(cancelAmountsCard).toContainText("NZ$6.30");
     await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
+    // 发布时金额卡只给 Grab 前取消的单（#1412）：Grab 后取消不渲染。
+    await expect(
+      page.getByRole("heading", { name: "Amount at publish", exact: true }),
+    ).toHaveCount(0);
     // 没有 PriceBreakdown：不显示「Total due」合计。
     await expect(page.getByText("Total due")).toHaveCount(0);
     // 「改价或取消」入口只在 open 的单上显示。
@@ -2553,18 +2633,19 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  // #1319：绑定流程 action（intent=start / confirm）的门禁，文档 POST 与页面
-  // 实际发的 .data POST 都测。
+  // #1319 / #1390：付款方式 action（intent=start / confirm / remove）的门禁，
+  // 文档 POST 与页面实际发的 .data POST 都测。
   // - Worker：角色门禁在前，403。
   // - 跨站 POST（管理员会话）：带外站 Origin / Origin: null 的请求先被框架的
   //   CSRF 检查挡下（400），只断言 4xx（见 expectActionRejected）；框架放行、
   //   只能靠路由自己的同源校验（rejectCrossSitePost）挡的是「只带外站
   //   Referer」和「不带任何来源头」两种，必须是 403。这几种都用管理员发：
-  //   去掉同源校验，请求会进到 action（start 得 503、confirm 得 400），403
-  //   只能来自它。被拒的响应都不带 Set-Cookie。
+  //   去掉同源校验，请求会进到 action（start 得 503、confirm 得 400、remove
+  //   在生产 e2e 的未绑定状态下直接成功），403 只能来自它。被拒的响应都
+  //   不带 Set-Cookie。
   // - 管理员同源发 intent=start：生产构建没配 Stripe 密钥，收款开关关闭，
   //   action 返回 503（不建 Customer / SetupIntent 由路由测试锁住）。
-  test("付款方式页：绑定流程 action 的门禁——Worker 403、跨站 POST 被拒、开关关闭时 start 得 503（#1319）", async () => {
+  test("付款方式页：action（start / confirm / remove）的门禁——Worker 403、跨站 POST 被拒、开关关闭时 start 得 503（#1319、#1390）", async () => {
     const path = await demoOrganizationPaymentMethodPath();
     const origin = new URL(process.env.E2E_BASE_URL!).origin;
     const requester = requesterPage!;
@@ -14107,6 +14188,315 @@ test.describe.serial("主链路", () => {
     } finally {
       await requester.setViewportSize(originalViewport);
       await switchLang(requester, "en", detailUrl);
+    }
+  });
+
+  // 提交前定位核对（#1903，ADR 0017 只提示不拦截）：Worker 在签到 / 完工
+  // 提交前浏览器拿定位，与 loader 下发的对比点算距离——精确坐标且超过
+  // 500 米（Location Mismatch）先弹确认框，确认照常提交、取消不提交；
+  // 500 米以内、没有定位都不弹。对比点：施工单两相都是 Job 地址，送货单
+  // 取货用取货地址、完工用送达地址。三个用例都放 #1901 之后（同它：
+  // 别改坏前面写死数量的断言），各自独立新工单，收尾都把在途单数还原：
+  // 施工单两个直接取消；送货单完工后单子停在 evidenceSubmitted，Core
+  // 不允许 Requester 直接取消，改走正常验收（accepted 不在 grab-limits
+  // 的进行中口径里，在途数还原）——worker-1 的在途单数一变，#1403 用例
+  // 按「恰好顶满」抬高并发档位再抢就会撞 concurrencyLimit。Grab 都走
+  // grabWithExtraTierSlot（链末在途单恰好
+  // 顶满档位上限，写法同 #1403）并在挪窗之前（publishE2eJob 按序号错
+  // 开窗口，Grab 时不与在途单的「已挪近」窗口重叠；先挪窗再 Grab 会撞
+  // timeWindowOverlap），签到前再挪窗开放按钮（#1619）。伪造定位用
+  // addInitScript 换 Navigator.prototype.geolocation（真实 API 总是异
+  // 步回调，同步回调里 requestSubmit 会被忽略，写法同 #320/#1851），
+  // 不用 Playwright 的 geolocation 选项。
+  type E2eFix = { latitude: number; longitude: number; accuracy: number };
+  const stubGeolocation = (
+    page: Page,
+    coordsByCall: Record<number, E2eFix | undefined>,
+  ) =>
+    page.addInitScript(
+      ({ coordsByCall }) => {
+        let calls = 0;
+        Object.defineProperty(Navigator.prototype, "geolocation", {
+          configurable: true,
+          get: () => ({
+            getCurrentPosition(
+              success: PositionCallback,
+              error?: PositionErrorCallback | null,
+            ) {
+              calls += 1;
+              const fix = coordsByCall[calls];
+              setTimeout(() => {
+                // 用例只声明了的次数；多出来的调用按定位失败处理，
+                // 走「未提供定位」的既有路径。
+                if (fix === undefined) {
+                  error?.({
+                    code: 1,
+                    message: "denied",
+                  } as GeolocationPositionError);
+                } else {
+                  success({
+                    coords: fix,
+                    timestamp: Date.now(),
+                  } as GeolocationPosition);
+                }
+              }, 0);
+            },
+          }),
+        });
+      },
+      { coordsByCall },
+    );
+
+  // 断言 Worker Assignment 详情页 h1 里的状态徽章（写法同 expectJobStatus，
+  // 徽章没有 role / testid，限定在 h1 内并用 exact 避免和标题子串互相命中）。
+  const statusBadge = (page: Page, label: string) =>
+    expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .getByText(label, { exact: true }),
+    ).toBeVisible();
+
+  // Grab 前临时放宽 worker 档位的并发名额（写法同 #1403 用例）：链末
+  // worker-1 的在途单恰好顶满档位上限（#482），直接抢撞
+  // concurrencyLimit。按当时档位放宽 1 个名额再抢，结束（含抢失败）按
+  // 读到的原值写回（run.ts 清场本来也会按起场快照恢复 tier_rules）。
+  const grabWithExtraTierSlot = async (workerId: string, jobId: string) => {
+    const tier = await tierForWorker(repo, workerId, new Date());
+    const currentMax = tier.rule?.maxConcurrentAssignments;
+    if (currentMax === undefined) {
+      throw new Error("读不到 worker 档位的并发上限");
+    }
+    await pool.query(
+      "update tier_rules set max_concurrent_assignments = $1 where tier = $2",
+      [currentMax + 1, tier.tier],
+    );
+    try {
+      return await grab(workerId, jobId);
+    } finally {
+      await pool.query(
+        "update tier_rules set max_concurrent_assignments = $1 where tier = $2",
+        [currentMax, tier.tier],
+      );
+    }
+  };
+
+  test("施工单签到定位偏离超过 500 米：先弹确认框，确认后照常提交成功（#1903）", async () => {
+    // 取货坐标与伪造定位差约 1 km（向南 0.009° 纬度）；期望米数按同一
+    // 口径（haversine + 取整）现算，不写死距离值。
+    const jobCoords = { lat: -36.8985, lng: 174.9033 };
+    const fix: E2eFix = {
+      latitude: -36.8895,
+      longitude: 174.9033,
+      accuracy: 10,
+    };
+    const expectedMeters = Math.round(
+      haversineKm(jobCoords, { lat: fix.latitude, lng: fix.longitude }) * 1000,
+    );
+    const page = await workerPage!.context().newPage();
+    try {
+      await stubGeolocation(page, { 1: fix });
+      const job = await publishE2eJob(
+        "requester-1",
+        "E2E mismatch check-in job",
+        "general-repair",
+        undefined,
+        undefined,
+        undefined,
+        { addressLat: jobCoords.lat, addressLng: jobCoords.lng },
+      );
+      // 先 Grab（窗口还错开着，不撞在途单重叠），再把时间窗挪近开放
+      // 签到按钮（#1619；挪窗要在 Grab 之后，写法同 #1403）。
+      const assignment = await grabWithExtraTierSlot("worker-1", job.id);
+      await moveJobStartToSoon(job.id);
+      await page.goto(`/worker/assignments/${assignment.id}`);
+
+      // 动文件控件前等 hydrate 翻面（写法同 #1851 用例）。开工前照片要
+      // 够 Category 的最少张数（general-repair 是 2，#408），只选 1 张
+      // 会被 Core 按 tooFewPhotos 整单拒 400。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page.locator('input[name="photo"]').setInputFiles([
+        PLACEHOLDER_JPEG_PHOTO,
+        { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
+      ]);
+      await page.getByRole("button", { name: "Check in", exact: true }).click();
+
+      // 确认框出现（getByRole("dialog")），正文带取整米数，不出现坐标。
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await expect(
+        dialog.getByText(
+          `Your location is about ${expectedMeters} m from the Job address. Are you on site?`,
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(dialog.getByText("Location Mismatch")).toBeVisible();
+      await expect(dialog).not.toContainText(String(fix.longitude));
+
+      // 确认后照常提交：签到表单消失，徽章变 Checked in。
+      await dialog.getByRole("button", { name: "Yes, I'm on site" }).click();
+      await expect(
+        page.getByRole("button", { name: "Check in", exact: true }),
+      ).toHaveCount(0);
+      await statusBadge(page, "Checked in");
+      await cancelE2eJob("requester-1", job.id);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("施工单签到定位偏离：点取消不提交，状态不变、按钮恢复可点（#1903）", async () => {
+    const jobCoords = { lat: -36.8985, lng: 174.9033 };
+    const fix: E2eFix = {
+      latitude: -36.8895,
+      longitude: 174.9033,
+      accuracy: 10,
+    };
+    const page = await workerPage!.context().newPage();
+    try {
+      await stubGeolocation(page, { 1: fix });
+      const job = await publishE2eJob(
+        "requester-1",
+        "E2E mismatch cancel job",
+        "general-repair",
+        undefined,
+        undefined,
+        undefined,
+        { addressLat: jobCoords.lat, addressLng: jobCoords.lng },
+      );
+      // 同上：先 Grab 再挪窗（#1619 开放签到按钮）。
+      const assignment = await grabWithExtraTierSlot("worker-1", job.id);
+      await moveJobStartToSoon(job.id);
+      await page.goto(`/worker/assignments/${assignment.id}`);
+
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page.locator('input[name="photo"]').setInputFiles([
+        PLACEHOLDER_JPEG_PHOTO,
+        { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
+      ]);
+      await page.getByRole("button", { name: "Check in", exact: true }).click();
+
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+
+      // 取消后弹框关闭（关闭的 dialog 没有 dialog role）、按钮回可用、
+      // 文案回「Check in」（采集中状态已复位），状态仍是 Grabbed——
+      // 这次提交没有发出。
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      const checkIn = page.getByRole("button", { name: "Check in", exact: true });
+      await expect(checkIn).toBeEnabled();
+      await expect(checkIn).toHaveText("Check in");
+      await statusBadge(page, "Grabbed");
+      await cancelE2eJob("requester-1", job.id);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("送货单：取货定位不偏离直接提交；完工偏离先弹确认框，中文文案确认后提交成功（#1903）", async () => {
+    // 取货坐标（Mount Wellington 附近）与送达坐标（Ponsonby 附近）：
+    // 取货伪造定位离取货点约 55 米（< 500 米，不弹框），完工伪造定位
+    // 离送达点 13 公里以上（弹框）。期望米数按同一口径现算。
+    const pickupCoords = { lat: -36.8985, lng: 174.9033 };
+    const dropoffCoords = { lat: -36.8572, lng: 174.7628 };
+    const nearPickupFix: E2eFix = {
+      latitude: -36.898,
+      longitude: 174.9033,
+      accuracy: 10,
+    };
+    const farFromDropoffFix: E2eFix = {
+      latitude: pickupCoords.lat,
+      longitude: pickupCoords.lng,
+      accuracy: 10,
+    };
+    const expectedMeters = Math.round(
+      haversineKm(dropoffCoords, {
+        lat: farFromDropoffFix.latitude,
+        lng: farFromDropoffFix.longitude,
+      }) * 1000,
+    );
+    const page = await workerPage!.context().newPage();
+    try {
+      // 本用例顺带覆盖中文文案：切 zh-CN 写进 users.lang，收尾切回 en
+      //（worker-1 的语言会影响后面的用例）。switchLang 在当前文档上造
+      // 表单 POST /lang，新开的空白页没有 base URL 发不出去，先 goto
+      // 一处本站地址再切。
+      await page.goto("/worker/jobs");
+      await switchLang(page, "zh-CN", "/worker/jobs");
+      // switchLang 会在 /lang 的 302 中间文档上就返回（round 4 的 trace
+      // 实证：framenavigated / load 都在中间文档上触发，真正的 /worker/
+      // jobs 文档还在 SSR），紧跟着的 goto 会被它打断（"interrupted by
+      // another navigation"）。用中文标题等真正落地的新文档再继续——顺带
+      // 证明语言确实切过去了。
+      await expect(page).toHaveTitle(/抢单/, { timeout: 60_000 });
+      await stubGeolocation(page, { 1: nearPickupFix, 2: farFromDropoffFix });
+      const job = await publishE2eJob(
+        "requester-1",
+        "E2E delivery mismatch job",
+        "delivery",
+        undefined,
+        undefined,
+        undefined,
+        {
+          addressLat: pickupCoords.lat,
+          addressLng: pickupCoords.lng,
+          dropoffLat: dropoffCoords.lat,
+          dropoffLng: dropoffCoords.lng,
+        },
+      );
+      // 同上：先 Grab 再挪窗（#1619 开放取货按钮）。
+      const assignment = await grabWithExtraTierSlot("worker-1", job.id);
+      await moveJobStartToSoon(job.id);
+      await page.goto(`/worker/assignments/${assignment.id}`);
+
+      // 取货（送货单的 Check-in）：定位在取货点附近，不弹确认框直接
+      // 提交成功。
+      await expect(page.getByText("拍照", { exact: true })).toBeVisible();
+      await page
+        .locator('input[name="photo"]')
+        .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+      await page.getByRole("button", { name: "取货", exact: true }).click();
+      await expect(
+        page.getByRole("button", { name: "取货", exact: true }),
+      ).toHaveCount(0);
+      await statusBadge(page, "已取货");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+
+      // 完工：伪造定位离送达点超过 500 米——先弹确认框（中文文案，
+      // 标记按译名表「定位偏离」），确认后提交成功。
+      await expect(
+        page.getByRole("button", { name: "提交完工凭证", exact: true }),
+      ).toBeVisible();
+      await page
+        .locator('input[name="photos"]')
+        .setInputFiles([PLACEHOLDER_PHOTO, PLACEHOLDER_PHOTO]);
+      await page.locator('textarea[name="note"]').fill("从取货点直接送达。");
+      await page.getByRole("button", { name: "提交完工凭证", exact: true }).click();
+
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByText("定位偏离", { exact: true })).toBeVisible();
+      await expect(
+        dialog.getByText(`你的定位离工单地址约 ${expectedMeters} 米，确认在现场吗？`, {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await dialog.getByRole("button", { name: "确认在现场" }).click();
+
+      await expect(
+        page.getByRole("button", { name: "提交完工凭证", exact: true }),
+      ).toHaveCount(0);
+      await statusBadge(page, "已提交完工凭证");
+      // 收尾走正常验收（evidenceSubmitted → accepted）：在途口径
+      // （grab-limits 的 IN_PROGRESS_STATUSES）里 accepted 不算进行中，
+      // worker-1 的在途单数回到原值，#1403 用例按「恰好顶满」抬高并发
+      // 档位再抢才不撞 concurrencyLimit。打回（rejected）也不行——
+      // Rework 打回后仍算进行中，而且 cancelJob 只收 grabbed /
+      // checkedIn 的单，两条路都收不了这张单的并发名额。
+      await acceptAssignment("requester-1", assignment.id);
+    } finally {
+      await switchLang(page, "en", "/worker/jobs");
+      await page.close();
     }
   });
 
