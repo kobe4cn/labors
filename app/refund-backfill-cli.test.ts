@@ -6,7 +6,7 @@
 // 子进程不连可用库：参数校验在碰连接池之前，缺参 / 坏参数用例不连库；
 // 合法参数的用例把连接串端口设成 1（没有服务，连接立刻被拒，不依赖
 // 外部 DNS），走「连不上库」的兜底文案。补录成功要连真库，由
-// db/refund-backfill.test.ts 的 backfillRefund 用例在 PG 测试库上覆盖
+// db/postgres-repository.test.ts 的 backfillRefund 用例在 PG 测试库上覆盖
 // （本命令就是给生产用的，不判 isProduction 拒绝运行）。
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
