@@ -2,8 +2,10 @@
 // worker_bank_accounts 的回填，#1721 加过 payout_lines 的回填，#1762 又随
 // 迁移 0067 删明文列去掉）：只做密钥轮换——密钥轮换后手动用当前密钥重新
 // 加密 worker_bank_accounts 和 payout_lines 两张表的密文，不再回填。只
-// 手动执行，Web 进程和调度进程都不跑它。要在带开发依赖的仓库检出里执行
-//（生产镜像没有 tsx 和 app/ 源码），跑法见 docs/runbook.md
+// 手动执行，Web 进程和调度进程都不跑它。与 operator-create-cli /
+// restore-check-cli 同一份 vite.scheduler.config.ts 打进 build/scheduler
+//（#1805）：生产用一次性任务跑，开发先 npm run build 再跑 npm script。
+// 跑法见 docs/runbook.md
 // 「Worker 银行账号加密：密钥轮换、部署顺序与回滚（#1329、#1669）」一节；
 // payout_lines 上线（迁移 0067）之前的回填步骤见同节
 //「payout_lines：部署 0067 之前（一次性）」小节。
