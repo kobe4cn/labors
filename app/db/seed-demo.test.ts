@@ -6,12 +6,14 @@ import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
 import { InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
 import { jobDistancesKm } from "../core/job-distance";
 import { lookupSuburb } from "../core/nz-suburbs";
+import type { Repository } from "../core/ports";
 import { isJobVisibleToWorker } from "../core/worker-visibility";
+import { loadRequesterJobAccess } from "../requester/job-access";
 import { requesterJobRows } from "../requester/job-rows";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { workerEarnings } from "../worker/earnings";
 import { seed } from "./seed";
-import { DEMO_JOBS, seedDemo } from "./seed-demo";
+import { DEMO_JOBS, DEMO_MEMBER, DEMO_ORG_JOB, seedDemo } from "./seed-demo";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -23,6 +25,24 @@ async function seededRepo() {
   const repo = new InMemoryRepository();
   await seed(repo);
   return repo;
+}
+
+/** 演示组织（seed.ts 建的 "Demo Organization Ltd"），没有就报错。 */
+async function demoOrg(repo: Repository) {
+  const org = (await repo.listOrganizationsForUser("requester-1")).find(
+    (candidate) => candidate.name === "Demo Organization Ltd",
+  );
+  if (org === undefined) {
+    throw new Error("seed 没有建出演示 Organization");
+  }
+  return org;
+}
+
+/** 挂在组织名下的 Job。 */
+async function orgJobsOf(repo: Repository, orgId: string) {
+  return (await repo.listJobs()).filter(
+    (job) => job.requesterId === orgId,
+  );
 }
 
 describe("seedDemo", () => {
@@ -47,7 +67,11 @@ describe("seedDemo", () => {
 
     const result = await seedDemo(repo, new InMemoryPhotoStore(), NOW);
 
-    expect(result).toEqual({ created: DEMO_JOBS.length, skipped: false });
+    expect(result).toEqual({
+      created: DEMO_JOBS.length,
+      skipped: false,
+      orgJobCreated: true,
+    });
     const rows = requesterJobRows(
       "requester-1",
       await repo.listJobs(),
@@ -80,9 +104,13 @@ describe("seedDemo", () => {
 
     // 可见性过滤上线后，suburb 中心点查不到的 Job 对所有 Worker 都
     // 不可见（GLOSSARY「Service Area」）：演示 Job 的地址必须查得到，
-    // 否则演示 Worker 在列表里看不到单。
+    // 否则演示 Worker 在列表里看不到单。requester-1 名下按演示标题数
+    // 断言（Organization 演示单挂在组织名下，不算 requester-1 的），
+    // 全部 Job（含组织单）都要查得到 suburb。
     const jobs = await repo.listJobs();
-    expect(jobs).toHaveLength(DEMO_JOBS.length);
+    expect(
+      jobs.filter((job) => job.requesterId === "requester-1"),
+    ).toHaveLength(DEMO_JOBS.length);
     for (const job of jobs) {
       expect(lookupSuburb(job.addressSuburb, job.addressCity)).toBeDefined();
     }
@@ -198,17 +226,155 @@ describe("seedDemo", () => {
     );
   });
 
-  it("重复执行时跳过，不重复造 Job", async () => {
+  it("补建 Organization 演示段：Member 账号、成员关系与组织名义的单（worker-1 在岗）", async () => {
+    const repo = await seededRepo();
+
+    await seedDemo(repo, new InMemoryPhotoStore(), NOW);
+
+    // Member 账号：requester-2 / +64210000006，带 displayName（不走
+    // i18n 预置名）。
+    expect(await repo.getUser(DEMO_MEMBER.id)).toMatchObject({
+      id: DEMO_MEMBER.id,
+      phone: DEMO_MEMBER.phone,
+      role: "requester",
+      displayName: DEMO_MEMBER.displayName,
+    });
+    // 成员关系：member 角色（requester-1 才是 admin）。
+    const org = await demoOrg(repo);
+    expect(await repo.getOrganizationMember(org.id, DEMO_MEMBER.id)).toEqual({
+      orgId: org.id,
+      userId: DEMO_MEMBER.id,
+      role: "member",
+      paymentLimitCents: undefined,
+    });
+    // Organization 单：requesterId 是组织 id、publishedBy 是 requester-1、
+    // 已被 worker-1 接单（在岗 Assignment，没有 abandonedAt）。
+    const orgJobList = await orgJobsOf(repo, org.id);
+    expect(orgJobList).toHaveLength(1);
+    const [orgJob] = orgJobList;
+    expect(orgJob).toMatchObject({
+      title: DEMO_ORG_JOB.title,
+      publishedBy: "requester-1",
+      status: "grabbed",
+    });
+    // Time Window 在未来：与 requester-1 名下演示单的「过去的时间线」
+    // 区分开，浏览器验收时也是一张待办的单。
+    expect(orgJob!.timeWindow.start.getTime()).toBeGreaterThan(NOW.getTime());
+    const assignments = await repo.listAssignments();
+    const orgAssignment = assignments.find(
+      (assignment) => assignment.jobId === orgJob!.id,
+    );
+    expect(orgAssignment).toMatchObject({
+      workerId: "worker-1",
+      status: "grabbed",
+    });
+    expect(orgAssignment?.abandonedAt).toBeUndefined();
+  });
+
+  it("Member 能通过归属门访问 Organization 单，与 requester-1 同一行数据；非成员拿不到", async () => {
+    const repo = await seededRepo();
+    await seedDemo(repo, new InMemoryPhotoStore(), NOW);
+    const org = await demoOrg(repo);
+    const [orgJob] = await orgJobsOf(repo, org.id);
+
+    // Member（member 角色，非 admin）放行，onBehalfOf 指向组织。
+    const memberAccess = await loadRequesterJobAccess(
+      repo,
+      { id: DEMO_MEMBER.id },
+      orgJob!.id,
+    );
+    expect(memberAccess?.onBehalfOf).toBe(org.id);
+    expect(memberAccess?.row.status).toBe("grabbed");
+    // requester-1（admin）看到同一行数据。
+    const adminAccess = await loadRequesterJobAccess(
+      repo,
+      { id: "requester-1" },
+      orgJob!.id,
+    );
+    expect(adminAccess?.onBehalfOf).toBe(org.id);
+    expect(memberAccess?.row).toEqual(adminAccess?.row);
+    // 非成员（worker-1 不是这个组织的 Member）拿不到——同一口径的 404。
+    expect(
+      await loadRequesterJobAccess(repo, { id: "worker-1" }, orgJob!.id),
+    ).toBeUndefined();
+  });
+
+  it("重复执行时跳过，不重复造 Job，Organization 段也只有一份", async () => {
     const repo = await seededRepo();
     await seedDemo(repo, new InMemoryPhotoStore(), NOW);
 
     const again = await seedDemo(repo, new InMemoryPhotoStore(), NOW);
 
-    expect(again).toEqual({ created: 0, skipped: true });
-    expect(await repo.listJobs()).toHaveLength(DEMO_JOBS.length);
+    expect(again).toEqual({ created: 0, skipped: true, orgJobCreated: false });
+    expect(
+      (await repo.listJobs()).filter(
+        (job) => job.requesterId === "requester-1",
+      ),
+    ).toHaveLength(DEMO_JOBS.length);
     expect(await repo.listPayouts()).toHaveLength(1);
     // 银行账户也只有一份（整批跳过，不会走到建批那一步）
     expect(await repo.listWorkerBankAccounts()).toHaveLength(1);
+    // Organization 段：Member 账号、成员关系、组织单都只有一份。
+    const org = await demoOrg(repo);
+    expect(await repo.getUser(DEMO_MEMBER.id)).toMatchObject({
+      id: DEMO_MEMBER.id,
+      phone: DEMO_MEMBER.phone,
+    });
+    expect(await repo.listOrganizationMembers(org.id)).toEqual([
+      { orgId: org.id, userId: "requester-1", role: "admin" },
+      {
+        orgId: org.id,
+        userId: DEMO_MEMBER.id,
+        role: "member",
+        paymentLimitCents: undefined,
+      },
+    ]);
+    expect(await orgJobsOf(repo, org.id)).toHaveLength(1);
+  });
+
+  it("老库只有 requester-1 的演示 Job 时整批跳过，Organization 段照样补建", async () => {
+    const repo = await seededRepo();
+    // 老库（本票之前跑过 seed-demo）：requester-1 名下已有一张演示标题
+    // 的 Job（触发整批跳过），但 Organization 段还没跑过。
+    const HOUR = 60 * 60 * 1000;
+    const DAY = 24 * HOUR;
+    await repo.saveJob({
+      requesterId: "requester-1",
+      title: DEMO_JOBS[0].title,
+      description: DEMO_JOBS[0].description,
+      price: DEMO_JOBS[0].price,
+      timeWindow: {
+        start: new Date(NOW.getTime() + DAY),
+        end: new Date(NOW.getTime() + DAY + 4 * HOUR),
+      },
+      status: "open",
+      publishedAt: NOW,
+    });
+
+    const result = await seedDemo(repo, new InMemoryPhotoStore(), NOW);
+
+    expect(result).toEqual({ created: 0, skipped: true, orgJobCreated: true });
+    // Member、成员关系、Organization 单都补建了。
+    expect(await repo.getUser(DEMO_MEMBER.id)).toMatchObject({
+      id: DEMO_MEMBER.id,
+      role: "requester",
+    });
+    const org = await demoOrg(repo);
+    expect(await repo.getOrganizationMember(org.id, DEMO_MEMBER.id)).toMatchObject({
+      role: "member",
+    });
+    const orgJobList = await orgJobsOf(repo, org.id);
+    expect(orgJobList).toHaveLength(1);
+    expect(orgJobList[0]).toMatchObject({
+      title: DEMO_ORG_JOB.title,
+      publishedBy: "requester-1",
+      status: "grabbed",
+    });
+    const orgAssignment = (await repo.listAssignments()).find(
+      (assignment) => assignment.jobId === orgJobList[0]!.id,
+    );
+    expect(orgAssignment).toMatchObject({ workerId: "worker-1" });
+    expect(orgAssignment?.abandonedAt).toBeUndefined();
   });
 
   it("worker-1 已有银行账户时沿用，不覆盖成演示账号；批次行的快照是它（#1308）", async () => {
