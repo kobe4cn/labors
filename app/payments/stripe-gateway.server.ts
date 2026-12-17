@@ -233,7 +233,7 @@ export interface StripeGatewayOptions {
  * 网关是否明确回答「幂等键冲突」（#1366 / #1922）。stripe-node 23.3.0 的
  * generateV1Error 只在 400 / 404 且 type 为 idempotency_error 时生成
  * StripeIdempotencyError；同键请求还在处理中的 409 会落到 StripeAPIError
- * （SDK 先按 409 自动重试，用完重试次数才抛）。两种都带 rawType
+ * （SDK 可能先对 409 自动重试，仍冲突才抛）。两种都带 rawType
  * "idempotency_error"，所以按 rawType 判断，不按子类、也不按 error.name
  * （真实 SDK 下是 "Error"）。
  */
@@ -435,8 +435,8 @@ export function createStripeGateway(
         });
       } catch (error) {
         // 同 createCustomer：幂等冲突归到端口的 GatewayIdempotencyConflictError
-        // （#1366），其余错误原样抛。本调用不带幂等键，但 SDK 重试 POST 时
-        // 会自动加键，仍可能遇到 409。
+        // （#1366），其余错误原样抛。本调用没显式传幂等键，但 SDK 对每个
+        // POST 自动加键、重试复用同一个键，仍可能遇到 409。
         if (isIdempotencyConflict(error)) {
           throw new GatewayIdempotencyConflictError();
         }

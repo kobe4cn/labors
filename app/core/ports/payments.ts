@@ -217,7 +217,7 @@ export class RefundAlreadyCompletedError extends Error {
  * Organization 管理员并发发起绑定时，Stripe 对后到的请求回 409）：只有
  * 网关明确回答「幂等键冲突」才抛它；网络故障、鉴权失败这些网关自己的
  * 故障照旧原样抛。真实 stripe-node 对 409 抛的是 StripeAPIError（只有
- * 400 才是 StripeIdempotencyError），error.name 都是 "Error"，调用方没法
+ * 400 / 404 才是 StripeIdempotencyError），error.name 都是 "Error"，调用方没法
  * 分辨，由适配器按 rawType "idempotency_error" 转成它。
  * message 是固定文案、不带 cus_/seti_ 等 id：路由层会把错误记进日志。
  * 调用方用 instanceof 判断。
