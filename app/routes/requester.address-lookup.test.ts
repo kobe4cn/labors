@@ -98,13 +98,14 @@ async function loginRequester() {
   return { route, commitLogin, cookie };
 }
 
-/** 候选与详情 fixture：Mount Wellington 映射用例的数据（nz-suburbs 193 行）。 */
-function mountWellingtonFixture() {
+/** 候选与详情 fixture：Mount Wellington 映射用例的数据（nz-suburbs 193 行）。
+ *  id 可换（#1899 用带 $ 的 pxid 验证放行），默认原值。 */
+function mountWellingtonFixture(id = "pxid-1") {
   const suggestions: AddressSuggestion[] = [
-    { id: "pxid-1", label: "2/15 Queen St, Mount Wellington, Auckland 1062" },
+    { id, label: "2/15 Queen St, Mount Wellington, Auckland 1062" },
   ];
   const addresses: Record<string, AddressDetails> = {
-    "pxid-1": {
+    [id]: {
       street: "2/15 Queen St",
       suburb: "Mt Wellington",
       city: "auckland",
@@ -274,6 +275,30 @@ describe("/requester/address-lookup action：resolve", () => {
       },
     });
     expect(state.lookup!.detailsIds).toEqual(["pxid-1"]);
+  });
+
+  it("带 $ 的 pxid（#1899）：不在入口 unmatched，走到 details 并映射回 street / postcode", async () => {
+    const id = "2-.1.6.m.V$H";
+    const { route, cookie } = await loginRequester();
+    state.lookup = mountWellingtonFixture(id);
+
+    const result = (await route.action(
+      actionArgs(lookupForm({ intent: "resolve", id }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({
+      status: "ok",
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Mount Wellington",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    });
+    expect(state.lookup!.detailsIds).toEqual([id]);
   });
 
   it("suburb 为空（乡村地址）：unmatched 带上游街道和邮编，suburb / city 不回上游原名", async () => {
@@ -631,7 +656,11 @@ describe("/requester/address-lookup action：恶意输入（app/test/malicious-i
     },
   );
 
-  it.each(stringCategories.map(({ label, value }) => ({ label, value })))(
+  // #1899 拆类别：控制字符、非 ASCII、空白/超长仍在入口拦下（不调上
+  // 游）；斜杠/协议/@ 放宽后是合法形状，走下面「可打印 ASCII」一组。
+  const idStillRejected = [controlChars, nonAsciiLookalikes, emptyAndLong].flat();
+
+  it.each(idStillRejected.map(({ label, value }) => ({ label, value })))(
     "resolve：id=$label → unmatched（200），不调上游",
     async ({ value }) => {
       const { route, cookie } = await loginRequester();
@@ -645,6 +674,29 @@ describe("/requester/address-lookup action：恶意输入（app/test/malicious-i
       expect(result.init.status).toBe(200);
       expect(result.data).toEqual({ status: "unmatched" });
       expect(state.lookup!.detailsIds).toEqual([]);
+    },
+  );
+
+  // #1899 放宽：斜杠 / 协议 / @ 全是 64 位内的可打印 ASCII，会走到
+  // details；替身没配这些 id，回 unavailable（不是入口的 unmatched）。
+  it.each(
+    [slashBackslash, protocolAndAt]
+      .flat()
+      .map(({ label, value }) => ({ label, value })),
+  )(
+    "resolve：id=$label（可打印 ASCII）→ 调一次 details → unavailable（200）",
+    async ({ value }) => {
+      const { route, cookie } = await loginRequester();
+
+      const result = (await route.action(
+        actionArgs(lookupForm({ intent: "resolve", id: value }), {
+          Cookie: cookie,
+        }),
+      )) as unknown as ActionResult;
+
+      expect(result.init.status).toBe(200);
+      expect(result.data).toEqual({ status: "unavailable" });
+      expect(state.lookup!.detailsIds).toEqual([value]);
     },
   );
 
@@ -691,7 +743,7 @@ describe("parseLookupQuery × 恶意输入用例集", () => {
 
 describe("parseLookupId × 恶意输入用例集", () => {
   it.each(
-    [controlChars, slashBackslash, protocolAndAt, nonAsciiLookalikes, emptyAndLong]
+    [controlChars, nonAsciiLookalikes, emptyAndLong]
       .flat()
       .map(({ label, value }) => ({ label, value })),
   )("$label：一律返回 undefined", async ({ value }) => {
@@ -699,14 +751,26 @@ describe("parseLookupId × 恶意输入用例集", () => {
     expect(route.parseLookupId(value)).toBeUndefined();
   });
 
+  // #1899 放宽：斜杠 / 协议 / @ 是 64 位内的可打印 ASCII，原样放行
+  // （同 app/address/lookup-id.test.ts，pxid 只进上游查询串的查询参数）。
+  it.each(
+    [slashBackslash, protocolAndAt]
+      .flat()
+      .map(({ label, value }) => ({ label, value })),
+  )("$label：可打印 ASCII，原样返回", async ({ value }) => {
+    const { route } = await loadRoutes();
+    expect(route.parseLookupId(value)).toBe(value);
+  });
+
   it.each(nonStrings)("$label：一律返回 undefined，不抛错", async ({ value }) => {
     const { route } = await loadRoutes();
     expect(route.parseLookupId(value)).toBeUndefined();
   });
 
-  it("合法 pxid 放行：带 . _ - 的 1–64 位；65 位与带空白的拒（不 trim）", async () => {
+  it("合法 pxid 放行：可打印 ASCII（含 $）的 1–64 位；65 位与带空白的拒（不 trim）", async () => {
     const { route } = await loadRoutes();
     expect(route.parseLookupId("2-.F.1W.p.0Bnrq")).toBe("2-.F.1W.p.0Bnrq");
+    expect(route.parseLookupId("2-.1.6.m.V$H")).toBe("2-.1.6.m.V$H");
     expect(route.parseLookupId("a")).toBe("a");
     expect(route.parseLookupId("A".repeat(64))).toBe("A".repeat(64));
     expect(route.parseLookupId("A".repeat(65))).toBeUndefined();

@@ -79,7 +79,7 @@ resource "aws_iam_role_policy" "deploy" {
         Action   = ["ecs:RegisterTaskDefinition", "ecs:DescribeTaskDefinition"]
         Resource = "*"
       },
-      # RunTask 只给一次性任务定义 family（迁移与运营账号命令）：任务定义
+      # RunTask 只给一次性任务定义 family（迁移等一次性命令）：任务定义
       # ARN 带 revision，family:* 才覆盖得住；ecs:cluster 条件再限到本集群。
       {
         Sid      = "EcsRunOneoffTask"

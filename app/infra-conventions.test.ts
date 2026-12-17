@@ -3973,8 +3973,9 @@ export function readmeSectionViolations(readme: string): string[] {
 
 // 首次部署的关键步骤必须在 README 里写出来：S3 原生锁、ACM 两步 apply、
 // 提交版本锁、两个服务各一次强制重新部署、DATABASE_URL 的 TLS 现状
-//（接法等 #1716）、手工补跑迁移的 run-task 完整命令（#1863），以及
-// 「写 secret」先于「触发部署工作流」的顺序。
+//（接法等 #1716）、手工补跑迁移的 run-task 完整命令（#1863）、建第一个
+// 运营账号的 ECS Exec 完整命令（#1754，方案 B），以及「写 secret」先于
+// 「触发部署工作流」的顺序。
 export function readmeContentViolations(readme: string): string[] {
   const violations: string[] = [];
   const requiredStrings = [
@@ -4038,6 +4039,19 @@ export function readmeContentViolations(readme: string): string[] {
   ]) {
     if (!migrateStep.includes(needle)) {
       violations.push(`README 第 8 步手工补跑迁移缺少「${needle}」`);
+    }
+  }
+  // 第 8 步建第一个运营账号：ECS Exec 方式（#1754，方案 B）的完整命令也要
+  // 写在第 8 步里，与 runbook「在 ECS 上执行（方案 B）」一致。
+  for (const needle of [
+    "--enable-execute-command",
+    "execute-command",
+    "--interactive",
+    "stop-task",
+    "operator-create-cli.js",
+  ]) {
+    if (!migrateStep.includes(needle)) {
+      violations.push(`README 第 8 步建运营账号缺少「${needle}」`);
     }
   }
   return violations;
@@ -4463,7 +4477,7 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
       "6. **触发部署工作流（推镜像、迁移、滚动更新）**：手动触发。",
       "7. **强制重新部署两个服务**：两个服务对 task_definition 设了 ignore_changes。--service <web_service_name> --force-new-deployment",
       "--service <scheduler_service_name> --force-new-deployment",
-      "8. **手工补跑迁移**：任务定义用工作流日志里 oneoff 新版本的 ARN，aws ecs run-task --launch-type FARGATE，subnets=[<private_subnet_ids>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED，command 跑 node build/scheduler/migrate-cli.js。",
+      "8. **手工补跑迁移**：任务定义用工作流日志里 oneoff 新版本的 ARN，aws ecs run-task --launch-type FARGATE，subnets=[<private_subnet_ids>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED，command 跑 node build/scheduler/migrate-cli.js。建第一个运营账号：aws ecs run-task --enable-execute-command 起只 sleep 的任务，aws ecs execute-command --container oneoff --interactive --command \"sh\" 进容器手动输入 node build/scheduler/operator-create-cli.js，跑完 aws ecs stop-task。",
       "9. **域名指向**：CNAME 到 alb_dns_name。",
     ];
     const full = [...head, ...steps].join("\n");
@@ -4495,6 +4509,22 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
       expect(broken).toContain(steps[0]);
       expect(readmeContentViolations(broken).join("；")).toContain(
         `第 8 步手工补跑迁移缺少「${needle}」`,
+      );
+    }
+    // 建运营账号（ECS Exec，#1754）的关键片段从第 8 步删掉也要变红
+    // （replaceAll：--enable-execute-command 含 execute-command 子串，
+    // 只换首个会留下另一处而漏报）。
+    const operatorLine = steps[5];
+    for (const needle of [
+      "--enable-execute-command",
+      "execute-command",
+      "--interactive",
+      "stop-task",
+      "operator-create-cli.js",
+    ]) {
+      const broken = full.replace(operatorLine, operatorLine.replaceAll(needle, "已删"));
+      expect(readmeContentViolations(broken).join("；")).toContain(
+        `第 8 步建运营账号缺少「${needle}」`,
       );
     }
     // 第 7 步删掉 ignore_changes 说明、恢复成无条件强制重新部署要变红。
@@ -5943,5 +5973,412 @@ describe("RDS 告警与告警总表约定坏样例（去掉对应检查就要变
     expect(alarmTableViolations("", ["`rds-cpu-high`"], [])).toEqual([
       "runbook 里没有「告警总表」一节",
     ]);
+  });
+});
+
+// ── 4e：ECS Exec 建第一个运营账号（#1754，方案 B）────────────────────
+// 手机号不进 AWS API 记录：CLI 命令在容器里手动输入（--overrides 只覆盖成
+// sleep），task 角色只放行 ssmmessages 会话通道，集群与服务都不配 Exec
+// 会话日志，部署角色不拿 ecs:ExecuteCommand。约定见 runbook「创建第一个
+// 运营账号（#1710）」的「在 ECS 上执行（方案 B）」与 infra/README.md 第 8 步。
+
+// task_ecs_exec policy：只许这一条、恰四个 ssmmessages 动作（不支持资源级
+// 权限）、Resource "*"、role 写 aws_iam_role.task.id 引用。
+export function taskEcsExecPolicyViolations(tf: string): string[] {
+  const blocks = resourceBlocks(stripHclComments(tf), "aws_iam_role_policy").filter(
+    (block) => block.name === "task_ecs_exec",
+  );
+  if (blocks.length !== 1) {
+    return [`aws_iam_role_policy.task_ecs_exec 应恰好一个，现在 ${blocks.length} 个`];
+  }
+  const { body } = blocks[0];
+  const violations: string[] = [];
+  if (!/\brole\s*=\s*aws_iam_role\.task\.id\b/.test(body)) {
+    violations.push("task_ecs_exec：role 要写 aws_iam_role.task.id 引用（字符串读不出挂给了谁）");
+  }
+  const policies = [...body.matchAll(POLICY_BLOCK)].map((match) => match[1]);
+  if (policies.length !== 1) {
+    return [...violations, "task_ecs_exec：解析不到一份 policy = jsonencode({...})"];
+  }
+  const statements = [...policies[0].matchAll(STATEMENT_BLOCK)].map(
+    (match) => match[1],
+  );
+  if (statements.length !== 1) {
+    return [...violations, `task_ecs_exec：Statement 应恰好一条，现在 ${statements.length} 条`];
+  }
+  const actions = statementValues(statements[0], "Action");
+  const expected = [
+    "ssmmessages:CreateControlChannel",
+    "ssmmessages:CreateDataChannel",
+    "ssmmessages:OpenControlChannel",
+    "ssmmessages:OpenDataChannel",
+  ];
+  const missing = expected.filter((action) => !actions.includes(action));
+  const extra = actions.filter((action) => !expected.includes(action));
+  if (missing.length > 0 || extra.length > 0) {
+    violations.push(
+      `task_ecs_exec：Action 应恰为四个 ssmmessages 会话通道动作（缺：${missing.join(" / ") || "无"}；多：${extra.join(" / ") || "无"}）`,
+    );
+  }
+  const resources = statementValues(statements[0], "Resource");
+  if (resources.length !== 1 || resources[0] !== "*") {
+    violations.push(`task_ecs_exec：Resource 应为 ["*"]，现在是 ${resources.join(" / ") || "空"}`);
+  }
+  return violations;
+}
+
+// 部署角色不给 ecs:ExecuteCommand：Exec 进容器是运维人员手动执行 CLI 的
+// 能力，只给人自己的身份（deployExecuteCommandViolations 缺 deploy 块或
+// 解析不到 Action 时先报，不会空过）。
+export function deployExecuteCommandViolations(tf: string): string[] {
+  const deploy = resourceBlocks(stripHclComments(tf), "aws_iam_role_policy").filter(
+    (block) => block.name === "deploy",
+  );
+  if (deploy.length !== 1) {
+    return [`aws_iam_role_policy.deploy 应恰好一个，现在 ${deploy.length} 个`];
+  }
+  const actions = [...deploy[0].body.matchAll(POLICY_BLOCK)]
+    .flatMap((match) => [...match[1].matchAll(STATEMENT_BLOCK)].map((s) => s[1]))
+    .flatMap((statement) => statementValues(statement, "Action"));
+  if (actions.length === 0) {
+    return ["deploy 策略解析不到任何 Action"];
+  }
+  if (actions.includes("ecs:ExecuteCommand")) {
+    return ["deploy 策略被授了 ecs:ExecuteCommand（Exec 只给运维人员自己的身份）"];
+  }
+  return [];
+}
+
+// ECS Exec 会话日志显式关掉：集群不写 execute_command_configuration 时
+// logging 默认是 DEFAULT——会话记录按任务定义的 awslogs 配置投递（oneoff
+// 配了 scheduler 日志组），现在只因 task 角色没有 logs:* 权限才写不进去；
+// 以后谁给 task 角色加了 logs 权限，会话里回显的手机号就进日志（ADR
+// 0013）。所以集群必须显式 logging = "NONE"、不带 log_configuration。服务
+// 块开了 enable_execute_command 会让 web / scheduler 的常驻任务可被 Exec
+// （Exec 只给 run-task 时带 --enable-execute-command 的一次性任务）。
+export function ecsExecConfigurationViolations(tf: string): string[] {
+  const stripped = stripHclComments(tf);
+  const violations: string[] = [];
+  const clusters = resourceBlocks(stripped, "aws_ecs_cluster");
+  if (clusters.length === 0) {
+    violations.push("解析不到 aws_ecs_cluster 块");
+  }
+  for (const cluster of clusters) {
+    const body = cluster.body;
+    const loggingNone =
+      /execute_command_configuration\s*\{[^{}]*\blogging\s*=\s*"NONE"/;
+    if (!loggingNone.test(body)) {
+      violations.push(
+        `aws_ecs_cluster.${cluster.name}：execute_command_configuration 要显式 logging = "NONE"（不写时默认 DEFAULT，会话按 awslogs 落日志）`,
+      );
+    }
+    if (body.includes("log_configuration")) {
+      violations.push(
+        `aws_ecs_cluster.${cluster.name}：配了 log_configuration（Exec 会话会落 CloudWatch / S3）`,
+      );
+    }
+  }
+  const services = resourceBlocks(stripped, "aws_ecs_service");
+  const serviceNames = services.map((service) => service.name);
+  for (const expected of ["web", "scheduler"]) {
+    if (!serviceNames.includes(expected)) {
+      violations.push(`解析不到 aws_ecs_service.${expected} 块`);
+    }
+  }
+  for (const service of services) {
+    if (service.body.includes("enable_execute_command")) {
+      violations.push(
+        `aws_ecs_service.${service.name}：开了 enable_execute_command（Exec 只给一次性 run-task）`,
+      );
+    }
+    if (service.body.includes("execute_command_configuration")) {
+      violations.push(
+        `aws_ecs_service.${service.name}：配了 execute_command_configuration（Exec 会话会落日志）`,
+      );
+    }
+  }
+  return violations;
+}
+
+// runbook「创建第一个运营账号（#1710）」一节（markdownSection 切出的文本）：
+// 方案 B 的 ECS Exec 步骤、会话日志不开的说明都要在；--overrides 直接带
+// operator-create-cli.js（方案 A，手机号进 overrides 与 CloudTrail）不许出现。
+export function operatorCreateRunbookViolations(section: string): string[] {
+  if (section.trim() === "") {
+    return ["runbook 缺「创建第一个运营账号（#1710）」一节"];
+  }
+  const violations: string[] = [];
+  for (const needle of [
+    "--enable-execute-command",
+    "execute-command",
+    "--interactive",
+    "stop-task",
+    "sleep",
+    "手动输入",
+    "Session Manager plugin",
+    "CloudTrail",
+    "awslogs",
+    "ecs:ExecuteCommand",
+  ]) {
+    if (!section.includes(needle)) {
+      violations.push(`runbook 建运营账号一节缺少「${needle}」`);
+    }
+  }
+  // busybox ash 只在启动时读 HISTFILE：进会话后 unset 不起作用，输入照样
+  // 追加进 ~/.ash_history（node:24-alpine 实测），所以要在启动 sh 时置空。
+  if (!section.includes("env HISTFILE= sh")) {
+    violations.push(
+      'runbook 建运营账号一节要用 --command "env HISTFILE= sh" 启动 sh（不写 shell 历史）',
+    );
+  }
+  if (section.includes("unset HISTFILE") && !section.includes("不起作用")) {
+    violations.push(
+      "runbook 建运营账号一节把 unset HISTFILE 当成防护：ash 启动后 unset 不起作用",
+    );
+  }
+  if (!/不开[^。\n]*会话日志/.test(section)) {
+    violations.push("runbook 建运营账号一节要写明不开 ECS Exec 会话日志");
+  }
+  // --overrides 到 operator-create-cli.js 的小窗口：真命令里两者隔着
+  // execute-command 块与 wait 命令，远超窗口；方案 A 的覆盖命令几十字符
+  // 内就把 CLI 塞进 command。
+  if (/--overrides[\s\S]{0,160}operator-create-cli\.js/.test(section)) {
+    violations.push(
+      "runbook 建运营账号一节出现 --overrides 直接带 operator-create-cli.js（方案 A：手机号进 overrides 与 CloudTrail）",
+    );
+  }
+  return violations;
+}
+
+describe("infra/ 约定：ECS Exec 建第一个运营账号（4e，#1754）", () => {
+  function readRunbook(): string {
+    return readFileSync(new URL("runbook.md", docsUrl), "utf8");
+  }
+
+  it("task_ecs_exec：恰四个 ssmmessages 动作、Resource *、挂在 task 角色（删掉授权或改坏都变红）", () => {
+    const tf = readTfSources();
+    // 防空跑：task 角色解析得到，下面的空数组断言才不是空过。
+    expect(
+      resourceBlocks(stripHclComments(tf), "aws_iam_role").map(
+        (block) => block.name,
+      ),
+    ).toContain("task");
+    expect(taskEcsExecPolicyViolations(tf)).toEqual([]);
+  });
+
+  it("部署角色不授 ecs:ExecuteCommand（先断言 deploy 块存在且唯一，防空跑）", () => {
+    const tf = readTfSources();
+    expect(
+      resourceBlocks(stripHclComments(tf), "aws_iam_role_policy").filter(
+        (block) => block.name === "deploy",
+      ),
+    ).toHaveLength(1);
+    expect(deployExecuteCommandViolations(tf)).toEqual([]);
+  });
+
+  it("集群显式 logging = NONE（不落 Exec 会话日志）、服务不开 enable_execute_command（先断言块都在，防空跑）", () => {
+    const stripped = stripHclComments(readTfSources());
+    expect(
+      resourceBlocks(stripped, "aws_ecs_cluster").map((block) => block.name),
+    ).toContain("app");
+    const serviceNames = resourceBlocks(stripped, "aws_ecs_service").map(
+      (block) => block.name,
+    );
+    expect(serviceNames).toContain("web");
+    expect(serviceNames).toContain("scheduler");
+    expect(ecsExecConfigurationViolations(readTfSources())).toEqual([]);
+  });
+
+  it("runbook「创建第一个运营账号（#1710）」：方案 B 的执行步骤、手机号不进 API 记录的清单、不开会话日志都在", () => {
+    const section = markdownSection(readRunbook(), "## 创建第一个运营账号（#1710）");
+    // 防空跑：小节切得到、方案 B 小节存在，下面的断言才不是空过。
+    expect(section).toContain("### 在 ECS 上执行（方案 B");
+    expect(operatorCreateRunbookViolations(section)).toEqual([]);
+  });
+
+  it("runbook 建运营账号一节不出现方案 A：--overrides 直接带 operator-create-cli.js", () => {
+    const section = markdownSection(readRunbook(), "## 创建第一个运营账号（#1710）");
+    expect(section).not.toMatch(/--overrides[\s\S]{0,160}operator-create-cli\.js/);
+  });
+});
+
+describe("4e 约定坏样例（去掉对应检查就要变红）", () => {
+  const TASK_EXEC_GOOD = [
+    'resource "aws_iam_role_policy" "task_ecs_exec" {',
+    '  name = "task-ecs-exec"',
+    "  role = aws_iam_role.task.id",
+    "",
+    "  policy = jsonencode({",
+    '    Version = "2012-10-17"',
+    "    Statement = [",
+    "      {",
+    '        Effect   = "Allow"',
+    "        Action   = [",
+    '          "ssmmessages:CreateControlChannel",',
+    '          "ssmmessages:CreateDataChannel",',
+    '          "ssmmessages:OpenControlChannel",',
+    '          "ssmmessages:OpenDataChannel",',
+    "        ]",
+    '        Resource = ["*"]',
+    "      }",
+    "    ]",
+    "  })",
+    "}",
+  ].join("\n");
+
+  const DEPLOY_GOOD = [
+    'resource "aws_iam_role_policy" "deploy" {',
+    '  name = "github-deploy"',
+    "  role = aws_iam_role.deploy.id",
+    "",
+    "  policy = jsonencode({",
+    '    Version = "2012-10-17"',
+    "    Statement = [",
+    "      {",
+    '        Effect   = "Allow"',
+    '        Action   = "ecs:RunTask"',
+    '        Resource = ["${local.ecs_arn_prefix}:task-definition/oneoff:*"]',
+    "      }",
+    "    ]",
+    "  })",
+    "}",
+  ].join("\n");
+
+  it.each([
+    [
+      "task_ecs_exec 加进第五个动作",
+      TASK_EXEC_GOOD.replace(
+        '          "ssmmessages:OpenDataChannel",',
+        '          "ssmmessages:OpenDataChannel",\n          "secretsmanager:GetSecretValue",',
+      ),
+      taskEcsExecPolicyViolations,
+      "四个",
+    ],
+    [
+      "task_ecs_exec 缺一个 ssmmessages 动作",
+      TASK_EXEC_GOOD.replace('          "ssmmessages:OpenDataChannel",\n', ""),
+      taskEcsExecPolicyViolations,
+      "缺",
+    ],
+    [
+      "task_ecs_exec 的 role 写成字符串",
+      TASK_EXEC_GOOD.replace(
+        "  role = aws_iam_role.task.id",
+        '  role = "labors-prod-ecs-task"',
+      ),
+      taskEcsExecPolicyViolations,
+      "role",
+    ],
+    [
+      "task_ecs_exec 的 Resource 收窄到具体 ARN",
+      TASK_EXEC_GOOD.replace('        Resource = ["*"]', '        Resource = [aws_ssm_document.exec.arn]'),
+      taskEcsExecPolicyViolations,
+      "Resource",
+    ],
+    [
+      "task_ecs_exec 整条没了",
+      "resource \"aws_iam_role\" \"task\" {\n  name = \"labors-prod-ecs-task\"\n}",
+      taskEcsExecPolicyViolations,
+      "应恰好一个",
+    ],
+    [
+      "deploy 加一条 ecs:ExecuteCommand",
+      DEPLOY_GOOD.replace(
+        "      }",
+        [
+          "      },",
+          "      {",
+          '        Effect   = "Allow"',
+          '        Action   = "ecs:ExecuteCommand"',
+          '        Resource = ["*"]',
+          "      }",
+        ].join("\n"),
+      ),
+      deployExecuteCommandViolations,
+      "ecs:ExecuteCommand",
+    ],
+    [
+      "deploy 块整个没了",
+      'resource "aws_iam_role_policy" "other" {\n  name = "other"\n  role = aws_iam_role.other.id\n}',
+      deployExecuteCommandViolations,
+      "应恰好一个",
+    ],
+    [
+      "集群会话日志改成 OVERRIDE",
+      [
+        'resource "aws_ecs_cluster" "app" {',
+        '  name = "${var.project}-${var.environment}-app"',
+        "",
+        "  configuration {",
+        "    execute_command_configuration {",
+        '      logging = "OVERRIDE"',
+        "    }",
+        "  }",
+        "}",
+      ].join("\n"),
+      ecsExecConfigurationViolations,
+      'logging = "NONE"',
+    ],
+    [
+      "集群删掉 execute_command_configuration（默认 DEFAULT，按 awslogs 落会话日志）",
+      [
+        'resource "aws_ecs_cluster" "app" {',
+        '  name = "${var.project}-${var.environment}-app"',
+        "}",
+      ].join("\n"),
+      ecsExecConfigurationViolations,
+      'logging = "NONE"',
+    ],
+    [
+      "web 服务开了 enable_execute_command",
+      [
+        'resource "aws_ecs_service" "web" {',
+        '  name = "web"',
+        "  enable_execute_command = true",
+        "}",
+      ].join("\n"),
+      ecsExecConfigurationViolations,
+      "enable_execute_command",
+    ],
+    [
+      "runbook 一节整个删掉",
+      "Operator 没有自助注册。",
+      operatorCreateRunbookViolations,
+      "缺少",
+    ],
+    [
+      "runbook 写成方案 A：--overrides 的 command 直接带 CLI 命令",
+      [
+        "起任务：",
+        "aws ecs run-task --overrides '{\"containerOverrides\":[{\"name\":\"oneoff\",\"command\":[\"node\",\"build/scheduler/operator-create-cli.js\",\"<手机号>\"]}]}'",
+        "任务在私有子网，awslogs 只收 stdout。",
+      ].join("\n"),
+      operatorCreateRunbookViolations,
+      "方案 A",
+    ],
+    [
+      "runbook 改成开 ECS Exec 会话日志",
+      [
+        "aws ecs execute-command --interactive --command \"sh\"",
+        "会话日志开到 CloudWatch，awslogs 收 stdout，CloudTrail 记 RunTask，跑完 stop-task，--enable-execute-command 起任务，手动输入命令，装 Session Manager plugin，需要 ecs:ExecuteCommand。",
+      ].join("\n"),
+      operatorCreateRunbookViolations,
+      "不开",
+    ],
+    [
+      "runbook 进会话后才 unset HISTFILE（ash 启动后改不了历史文件）",
+      [
+        'aws ecs execute-command --interactive --command "sh"',
+        "进会话后先 unset HISTFILE，再手动输入 CLI。不开 ECS Exec 会话日志，awslogs 收 stdout，CloudTrail 记 RunTask，跑完 stop-task，--enable-execute-command 起任务，sleep 3600，装 Session Manager plugin，需要 ecs:ExecuteCommand。",
+      ].join("\n"),
+      operatorCreateRunbookViolations,
+      "HISTFILE",
+    ],
+  ])("抓到 %s", (_name, sample, check, needle) => {
+    const violations = check(sample);
+    expect(
+      violations.some((violation) => violation.includes(needle)),
+      violations.join("；"),
+    ).toBe(true);
   });
 });
