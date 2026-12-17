@@ -19,6 +19,7 @@
     "db:purge-locations": "tsx app/db/purge-locations-cli.ts",
     "db:reencrypt-bank-accounts": "node build/scheduler/reencrypt-bank-accounts-cli.js",
     "db:restore-check": "node build/scheduler/restore-check-cli.js",
+    "db:refund-backfill": "node build/scheduler/refund-backfill-cli.js",
     "smoke:prod": "tsx scripts/smoke-prod.ts",
     "test:mutation": "stryker run",
     "e2e": "tsx e2e/run.ts"
