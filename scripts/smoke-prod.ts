@@ -328,6 +328,13 @@ async function checkSchedulerBuildImports(): Promise<void> {
     files.includes("migrate-cli.js"),
     `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
   );
+  // 资金对账补录的一次性任务直接跑这个产物（#1806，#1826）：入口被误删
+  // 时事故切换后就没有执行退款补录的通路。
+  check(
+    "build/scheduler/refund-backfill-cli.js 存在",
+    files.includes("refund-backfill-cli.js"),
+    `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
+  );
 
   const offenders: string[] = [];
   const specifiers = new Set<string>();
