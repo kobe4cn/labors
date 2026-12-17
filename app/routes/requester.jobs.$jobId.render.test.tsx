@@ -1997,6 +1997,68 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(html).not.toContain('name="intent" value="rejectVariation"');
   });
 
+  it("网关不可用（paymentAvailable false）：已批准不显示「暂不支持在线批准」说明（#1855）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: false,
+      variation: { amount: 2500, noteText: "Stairs", status: "approved" },
+      approvedVariationCents: 2500,
+      variationServiceFeeCents: 125,
+      publishServiceFeeCents: 900,
+      paymentAvailable: false,
+    });
+
+    // 否定断言之前先确认已批准一节存在（#1101）。
+    expect(html).toContain("Approved additional amount");
+    expect(html).toContain(
+      "Approved variations (charged separately, not included in the total above)",
+    );
+    // 说明整句在所有 <p> 里出现 0 次（撇号与 & 在 HTML 里被转义，
+    // 同 alertTexts 先还原再整句比对）。
+    const paragraphs = textsOf(html, "p").map((text) =>
+      text.replaceAll("&#x27;", "'").replaceAll("&amp;", "&"),
+    );
+    expect(
+      paragraphs.filter(
+        (text) =>
+          text ===
+          "Approving additional payment online isn't available yet. You can reject it, or use Chat to talk it through with the worker.",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("网关不可用（paymentAvailable false）：已拒绝不显示「暂不支持在线批准」说明（#1855）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: false,
+      variation: { amount: 2500, noteText: "Stairs", status: "rejected" },
+      paymentAvailable: false,
+    });
+
+    // 否定断言之前先确认已拒绝卡片存在且唯一、里面是「已拒绝」（#1101）。
+    expect(html.match(/id="variation"/g)).toHaveLength(1);
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation from the worker"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(textsOf(cards[0], "p")).toContain("Rejected");
+    // 说明整句在所有 <p> 里出现 0 次（先还原转义再整句比对）。
+    const paragraphs = textsOf(html, "p").map((text) =>
+      text.replaceAll("&#x27;", "'").replaceAll("&amp;", "&"),
+    );
+    expect(
+      paragraphs.filter(
+        (text) =>
+          text ===
+          "Approving additional payment online isn't available yet. You can reject it, or use Chat to talk it through with the worker.",
+      ),
+    ).toHaveLength(0);
+  });
+
   it("批准 / 拒绝的 409（conflict + intent）：显示 variation.conflict 文案而不是改价的", () => {
     const html = renderDetail(
       PENDING,
@@ -2205,6 +2267,63 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html).not.toContain(">批准</button>");
     expect(html).not.toContain(">拒绝</button>");
+  });
+
+  it("网关不可用（paymentAvailable false）：已批准不显示「暂不支持在线批准」说明（#1855）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "approved" },
+        approvedVariationCents: 2500,
+        variationServiceFeeCents: 125,
+        publishServiceFeeCents: 900,
+        paymentAvailable: false,
+      },
+      "zh-CN",
+    );
+
+    // 否定断言之前先确认已批准一节存在（#1101）。
+    expect(html).toContain("已批准的追加金额");
+    expect(html).toContain("已批准的 Variation（另行扣款，不含在上方合计中）");
+    // 说明整句在所有 <p> 里出现 0 次。
+    expect(
+      textsOf(html, "p").filter(
+        (text) =>
+          text === "暂不支持在线批准追加付款。你可以拒绝，或者先通过聊天和工人沟通。",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("网关不可用（paymentAvailable false）：已拒绝不显示「暂不支持在线批准」说明（#1855）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "rejected" },
+        paymentAvailable: false,
+      },
+      "zh-CN",
+    );
+
+    // 否定断言之前先确认已拒绝卡片存在且唯一、里面是「已拒绝」（#1101）。
+    expect(html.match(/id="variation"/g)).toHaveLength(1);
+    const cards = cardContents(html).filter((card) =>
+      card.includes("工人提出的 Variation"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(textsOf(cards[0], "p")).toContain("已拒绝");
+    // 说明整句在所有 <p> 里出现 0 次。
+    expect(
+      textsOf(html, "p").filter(
+        (text) =>
+          text === "暂不支持在线批准追加付款。你可以拒绝，或者先通过聊天和工人沟通。",
+      ),
+    ).toHaveLength(0);
   });
 });
 
