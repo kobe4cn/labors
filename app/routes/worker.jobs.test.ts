@@ -15,6 +15,7 @@ import type { Route } from "./+types/worker.jobs";
 import type { Route as IndexRoute } from "./+types/worker.index";
 import { RecordingTranslator } from "../core/fakes/translation";
 import type { Job } from "../core/ports";
+import { roundDistanceKm } from "../core/distance-rounding";
 import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
@@ -190,22 +191,26 @@ describe("/worker/jobs loader：可抢列表", () => {
     const otahuhu = lookupSuburb("Ōtāhuhu", "Auckland")!;
     const mtWellington = lookupSuburb("Mt Wellington", "Auckland")!;
     const ponsonby = lookupSuburb("Ponsonby", "Auckland")!;
-    // 普通单：isDelivery false，只有 distanceKm（原始 km）。
+    // 普通单：isDelivery false，只有 distanceKm——服务端已取整（原始浮点
+    // 能在公开的 suburb 中心点表里反推送达 suburb，不能下发）。
     expect(normalRow.isDelivery).toBe(false);
-    expect(normalRow.distanceKm).toBeCloseTo(
-      haversineKm(otahuhu, mtWellington),
-      6,
+    expect(normalRow.distanceKm).toBe(
+      roundDistanceKm(haversineKm(otahuhu, mtWellington)),
     );
+    expect(Number.isInteger(normalRow.distanceKm)).toBe(true);
     expect(normalRow.pickupToDropoffKm).toBe(null);
     // 送货单：距离按取货点（与可见性同一个点）算，另带取货到送达估算。
     expect(deliveryRow.isDelivery).toBe(true);
-    expect(deliveryRow.distanceKm).toBeCloseTo(
-      haversineKm(otahuhu, mtWellington),
-      6,
+    expect(deliveryRow.distanceKm).toBe(
+      roundDistanceKm(haversineKm(otahuhu, mtWellington)),
     );
-    expect(deliveryRow.pickupToDropoffKm).toBeCloseTo(
-      haversineKm(mtWellington, ponsonby),
-      6,
+    // 取货到送达：只下发整公里（11），不下发 11.309… 这样的原始浮点。
+    expect(deliveryRow.pickupToDropoffKm).toBe(
+      roundDistanceKm(haversineKm(mtWellington, ponsonby)),
+    );
+    expect(Number.isInteger(deliveryRow.pickupToDropoffKm)).toBe(true);
+    expect(JSON.stringify(result.rows)).not.toContain(
+      String(haversineKm(mtWellington, ponsonby)),
     );
     // 否定断言：送达地址与取货凭证不进行数据（restricted 字段不下发）。
     const rowsText = JSON.stringify(result.rows);

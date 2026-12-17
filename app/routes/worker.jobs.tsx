@@ -20,6 +20,10 @@ import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatRating } from "../i18n/rating-format";
 import { formatDistanceKm, formatPickupToDropoffKm } from "../i18n/distance-format";
+import {
+  roundDistanceKm,
+  type RoundedDistanceKm,
+} from "../core/distance-rounding";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { Alert } from "../ui/alert";
@@ -47,13 +51,15 @@ type OpenJobRow = {
   requesterRating: { average: number | null; count: number };
   /**
    * 大约距离（#1828，ADR 0009 / ADR 0017）：命令层用 suburb 中心点算的
-   * 原始 km（取整与文案在渲染时做）；任一 suburb 查不到中心点时是
+   * km，loader 在服务端取整后才下发（整公里或「<1」，文案在渲染时做）。
+   * 原始浮点不能下发：取货 suburb 公开，精确的取货到送达距离能在公开的
+   * suburb 中心点表里唯一反推出送达 suburb。任一 suburb 查不到中心点时是
    * null（卡片不渲染距离——这种 Job 本来不可见，只是兜底）。只带数字，
    * 不带地址字段（street / postcode / 送达地址不下发）。
    */
-  distanceKm: number | null;
-  /** 送货单的取货到送达估算（#1828）：非送货单或查不到中心点是 null。 */
-  pickupToDropoffKm: number | null;
+  distanceKm: RoundedDistanceKm | null;
+  /** 送货单的取货到送达估算（#1828，同样已取整）：非送货单或查不到中心点是 null。 */
+  pickupToDropoffKm: RoundedDistanceKm | null;
   /** 送货单（#1828）：距离按取货点算，卡片写明「到取货点」。 */
   isDelivery: boolean;
   /**
@@ -123,10 +129,15 @@ export async function loader({ request }: Route.LoaderArgs) {
       average: entry.requesterRating.average,
       count: entry.requesterRating.count,
     },
-    // 大约距离（#1828）：命令层在地址裁剪前算好，这里只透出数字；
-    // 没写的键（suburb 查不到中心点）落 null，卡片不渲染距离。
-    distanceKm: entry.toJobKm ?? null,
-    pickupToDropoffKm: entry.pickupToDropoffKm ?? null,
+    // 大约距离（#1828）：命令层在地址裁剪前算好，这里在服务端取整后
+    // 才下发（原始浮点能反推送达 suburb，见 OpenJobRow 注释）；没写的键
+    // （suburb 查不到中心点）落 null，卡片不渲染距离。
+    distanceKm:
+      entry.toJobKm === undefined ? null : roundDistanceKm(entry.toJobKm),
+    pickupToDropoffKm:
+      entry.pickupToDropoffKm === undefined
+        ? null
+        : roundDistanceKm(entry.pickupToDropoffKm),
     isDelivery: entry.job.category?.categoryId === "delivery",
     // waiting 行带开放时刻（#744），其余行 null：ISO 下发（loader 数据
     // 要过 JSON 序列化），分钟数留给组件渲染时现算。
@@ -221,7 +232,7 @@ export default function WorkerJobsPage() {
                     {location && <span>{location}</span>}
                     {/* 大约距离（#1828，design-system/labors/pages/worker.md
                         第二行：地点、距离、开始时间）：suburb 中心点估算，
-                        取整在展示层；查不到中心点（distanceKm null）整段
+                        loader 已取整；查不到中心点（distanceKm null）整段
                         不渲染。送货单的距离按取货点算，写明「到取货点」；
                         「取货到送达」是另一个估算值。nowrap 防止数字与
                         单位断行。 */}

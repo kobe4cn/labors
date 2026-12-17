@@ -725,7 +725,7 @@ export interface Commands {
       /** waiting 时的开放时刻（= priorityUntil）；其他行不写这个键。 */
       opensAt?: Date;
       /**
-       * 大约距离（#1828，ADR 0009 / ADR 0017，原始 km，取整在展示层）：
+       * 大约距离（#1828，ADR 0009 / ADR 0017，原始 km，路由 loader 在服务端取整后才下发）：
        * Job（送货单即取货点）suburb 中心点到 Worker 常驻 suburb 中心点。
        * 任一 suburb 查不到中心点就不写这个键（这种 Job 本来不可见，
        * 只是兜底）；取整与文案在 app/i18n/distance-format.ts。
