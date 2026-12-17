@@ -64,8 +64,9 @@ resource "aws_iam_role" "task" {
 # 「创建第一个运营账号」）。ssmmessages 这四个动作不支持资源级权限，
 # Resource 只能是 "*"。ECS Exec 靠它们让容器里的 SSM agent 建会话通道；
 # 只有 run-task 带 --enable-execute-command 的任务才拿得到这条通道
-# （部署工作流的 run-task 与 web / scheduler 服务都不带）。会话不开
-# CloudWatch / S3 日志——开了会把终端里输入的手机号写进日志（ADR 0013）。
+# （部署工作流的 run-task 与 web / scheduler 服务都不带）。会话日志在集群
+# 上显式 logging = "NONE"（infra/ecs.tf）——开了会把终端里输入的手机号写
+# 进日志（ADR 0013）。
 resource "aws_iam_role_policy" "task_ecs_exec" {
   name = "task-ecs-exec"
   role = aws_iam_role.task.id

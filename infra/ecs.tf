@@ -1,14 +1,24 @@
 # ECS（#1423 拆 3b）：Web 多实例（至少 2、按平均 CPU 伸缩），调度进程固定
 # 1 个（多实例约定：Web 进程不留跨请求状态，定时规则只在调度进程推进），
-# 一次性任务只建任务定义、不挂服务——命令在 run-task 时 --overrides 覆盖
-# （运行镜像里没有 drizzle/ 和 tsx，迁移入口由 #1424 补，运营账号命令由
-# #1710 补），跑迁移和运营账号命令用。
+# 一次性任务只建任务定义、不挂服务——迁移等命令在 run-task 时 --overrides
+# 覆盖（运行镜像里没有 drizzle/ 和 tsx，迁移入口由 #1424 补）；建运营账号
+# 的命令带手机号，不走 --overrides，改用 ECS Exec 进容器手动输入（#1754，
+# 见 runbook「创建第一个运营账号」）。
 resource "aws_ecs_cluster" "app" {
   name = "${var.project}-${var.environment}"
 
   setting {
     name  = "containerInsights"
     value = "enabled"
+  }
+
+  # ECS Exec 会话不落日志（#1754，ADR 0013）：不写这块时 logging 默认
+  # DEFAULT，会话记录按任务定义的 awslogs 投递，终端回显的手机号会进日志
+  # 组（现在只因 task 角色没有 logs 权限才没写进去）。显式 NONE 不依赖这点。
+  configuration {
+    execute_command_configuration {
+      logging = "NONE"
+    }
   }
 }
 
@@ -130,7 +140,8 @@ resource "aws_ecs_task_definition" "scheduler" {
   ])
 }
 
-# 一次性任务不写 command：run-task --overrides 时按用途给。
+# 一次性任务不写 command：run-task --overrides 时按用途给（建运营账号
+# 只覆盖成 sleep，再用 ECS Exec 进容器手动输入，#1754）。
 resource "aws_ecs_task_definition" "oneoff" {
   family                   = "${var.project}-${var.environment}-oneoff"
   requires_compatibilities = ["FARGATE"]

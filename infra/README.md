@@ -221,7 +221,8 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
      --command "sh"
    ```
 
-   进入会话后**手动输入** `node build/scheduler/operator-create-cli.js
+   进入会话后先 `unset HISTFILE`（不留 shell 历史），再**手动输入**
+   `cd /app && node build/scheduler/operator-create-cli.js
    <手机号> <显示名> <finance|general>`（CLI 的输出与报错见 runbook 同名
    一节），跑完 `aws ecs stop-task --cluster <ecs_cluster_name> --task
    <task ARN>` 停掉任务（忘了 stop 时 `sleep 3600` 到点自然退出）。

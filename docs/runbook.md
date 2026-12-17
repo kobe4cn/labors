@@ -562,10 +562,14 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
    「成功」）：
 
    ```sh
-   node build/scheduler/operator-create-cli.js <手机号> <显示名> <finance|general>
+   unset HISTFILE
+   cd /app && node build/scheduler/operator-create-cli.js <手机号> <显示名> <finance|general>
    ```
 
-   输完 `exit` 退出会话。
+   先 `unset HISTFILE`：容器的 sh 是 busybox ash，交互会话默认把输入写进
+   `~/.ash_history`，不关的话手机号会留在任务的临时存储里直到任务结束。
+   `cd /app` 是镜像的 WORKDIR（会话起始目录不一定是它）。输完 `exit`
+   退出会话。
 4. 停掉任务：
 
    ```sh
@@ -582,13 +586,17 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
   只有 `sh`。
 - 不进 awslogs：CLI 的成功输出不含手机号（ADR 0013），SSM 会话里手动
   输入的内容也不会打进容器的 stdout 日志。
-- 只出现在运维人员本机终端，以及 SSM 会话的加密通道里（会话内容不落
-  任何存储）。
+- 只出现在运维人员本机终端，以及 SSM 会话的加密通道里：会话日志关着
+  （见下），先 `unset HISTFILE` 也不留 shell 历史；任务停掉后临时存储
+  随任务销毁。
 
 **不开 ECS Exec 会话日志**（CloudWatch / S3 的会话记录）：开了会把会话
-里输入的手机号写进日志（ADR 0013）。所以集群不配
-`execute_command_configuration`，run-task 也不带日志目的地；Terraform
-里保持没有会话日志配置（`app/infra-conventions.test.ts` 有断言）。
+里输入的手机号写进日志（ADR 0013）。注意「不配置」不等于「不记」：集群
+不写 `execute_command_configuration` 时 logging 默认是 `DEFAULT`，会话
+记录按任务定义的 awslogs 配置投递（oneoff 配的是 scheduler 日志组）。所
+以集群上显式写了 `logging = "NONE"`（`infra/ecs.tf`），run-task 也不带
+日志目的地；`app/infra-conventions.test.ts` 断言集群必须是 `NONE`、不带
+`log_configuration`。
 
 ## 告警总表
 

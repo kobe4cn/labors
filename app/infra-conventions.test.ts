@@ -6049,10 +6049,13 @@ export function deployExecuteCommandViolations(tf: string): string[] {
   return [];
 }
 
-// 集群与服务都不开 ECS Exec 会话配置：集群块配了 execute_command_configuration
-// 会话就落 CloudWatch / S3 日志（手机号进日志，ADR 0013）；服务块开了
-// enable_execute_command 会让 web / scheduler 的常驻任务可被 Exec（Exec
-// 只给 run-task 时带 --enable-execute-command 的一次性任务）。
+// ECS Exec 会话日志显式关掉：集群不写 execute_command_configuration 时
+// logging 默认是 DEFAULT——会话记录按任务定义的 awslogs 配置投递（oneoff
+// 配了 scheduler 日志组），现在只因 task 角色没有 logs:* 权限才写不进去；
+// 以后谁给 task 角色加了 logs 权限，会话里回显的手机号就进日志（ADR
+// 0013）。所以集群必须显式 logging = "NONE"、不带 log_configuration。服务
+// 块开了 enable_execute_command 会让 web / scheduler 的常驻任务可被 Exec
+// （Exec 只给 run-task 时带 --enable-execute-command 的一次性任务）。
 export function ecsExecConfigurationViolations(tf: string): string[] {
   const stripped = stripHclComments(tf);
   const violations: string[] = [];
@@ -6061,9 +6064,17 @@ export function ecsExecConfigurationViolations(tf: string): string[] {
     violations.push("解析不到 aws_ecs_cluster 块");
   }
   for (const cluster of clusters) {
-    if (cluster.body.includes("execute_command_configuration")) {
+    const body = cluster.body;
+    const loggingNone =
+      /execute_command_configuration\s*\{[^{}]*logging\s*=\s*"NONE"/;
+    if (!loggingNone.test(body)) {
       violations.push(
-        `aws_ecs_cluster.${cluster.name}：配了 execute_command_configuration（Exec 会话会落日志）`,
+        `aws_ecs_cluster.${cluster.name}：execute_command_configuration 要显式 logging = "NONE"（不写时默认 DEFAULT，会话按 awslogs 落日志）`,
+      );
+    }
+    if (body.includes("log_configuration")) {
+      violations.push(
+        `aws_ecs_cluster.${cluster.name}：配了 log_configuration（Exec 会话会落 CloudWatch / S3）`,
       );
     }
   }
@@ -6153,7 +6164,7 @@ describe("infra/ 约定：ECS Exec 建第一个运营账号（4e，#1754）", ()
     expect(deployExecuteCommandViolations(tf)).toEqual([]);
   });
 
-  it("集群与服务都不配 Exec 会话日志、服务不开 enable_execute_command（先断言块都在，防空跑）", () => {
+  it("集群显式 logging = NONE（不落 Exec 会话日志）、服务不开 enable_execute_command（先断言块都在，防空跑）", () => {
     const stripped = stripHclComments(readTfSources());
     expect(
       resourceBlocks(stripped, "aws_ecs_cluster").map((block) => block.name),
@@ -6281,7 +6292,7 @@ describe("4e 约定坏样例（去掉对应检查就要变红）", () => {
       "应恰好一个",
     ],
     [
-      "集群配了 execute_command_configuration",
+      "集群会话日志改成 OVERRIDE",
       [
         'resource "aws_ecs_cluster" "app" {',
         '  name = "${var.project}-${var.environment}-app"',
@@ -6294,7 +6305,17 @@ describe("4e 约定坏样例（去掉对应检查就要变红）", () => {
         "}",
       ].join("\n"),
       ecsExecConfigurationViolations,
-      "execute_command_configuration",
+      'logging = "NONE"',
+    ],
+    [
+      "集群删掉 execute_command_configuration（默认 DEFAULT，按 awslogs 落会话日志）",
+      [
+        'resource "aws_ecs_cluster" "app" {',
+        '  name = "${var.project}-${var.environment}-app"',
+        "}",
+      ].join("\n"),
+      ecsExecConfigurationViolations,
+      'logging = "NONE"',
     ],
     [
       "web 服务开了 enable_execute_command",
