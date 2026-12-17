@@ -37,6 +37,7 @@ import {
   seedOtherWorker,
   seedReassignedRepair,
   seedWorkerRouteUsers,
+  snapshotOfPreset,
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
@@ -855,6 +856,157 @@ describe("返修单的门牌地址（#1596，验收标准 1）", () => {
   });
 });
 
+describe("送货类的送达地址（#1682，验收标准 1）", () => {
+  // 造数 seedReassignedRepair 不支持 delivery：拿到 Job 后补上送货类
+  // category 与 dropoff* 再 updateJob（判别送货类只看 dropoffStreet 是否
+  // 存在，category 只是让造出来的 Job 名实相符）。
+  const DROPOFF_ADDRESS = "9 Delivery Road, Penrose, Auckland, 1061";
+  // 页面标记里 & 转义成 &amp;；.data 里的 dropoffMapUrl 是原值（& 不转义）。
+  const DROPOFF_MAP_URL_ATTR =
+    "https://www.google.com/maps/search/?api=1&amp;query=9%20Delivery%20Road%2C%20Penrose%2C%20Auckland%2C%201061";
+  const DROPOFF_MAP_URL_DATA = DROPOFF_MAP_URL_ATTR.replace("&amp;", "&");
+
+  async function seedDeliveryRepair() {
+    const seeded = await seedReassignedRepair();
+    const job = seeded.job;
+    job.category = snapshotOfPreset("delivery");
+    job.dropoffStreet = "9 Delivery Road";
+    job.dropoffSuburb = "Penrose";
+    job.dropoffCity = "Auckland";
+    job.dropoffPostcode = "1061";
+    await workerRouteState.repo!.updateJob(job);
+    return seeded;
+  }
+
+  /** 「Drop-off address」明细行的 <dd> 内容：先断言 <dt> 恰好一个（#1101），
+   *  再取它后面那段来断地址与链接，不整页搜字。 */
+  function dropoffRow(html: string): string {
+    const parts = html.split(">Drop-off address</dt>");
+    expect(parts, "恰好一个「Drop-off address」明细行").toHaveLength(2);
+    const after = parts[1] ?? "";
+    return after.slice(0, after.indexOf("</dd>"));
+  }
+
+  it("assigned：页面请求与 .data 都下发 dropoffAddress / dropoffMapUrl，页面有「Drop-off address」行、完整送达地址和 Open in Maps 链接", async () => {
+    const { Page, open } = await loadAsAssignee();
+    const { claimId } = await seedDeliveryRepair();
+
+    for (const suffix of ["", ".data"]) {
+      const body = (await open(claimId, suffix)).body as object;
+      expect(body, suffix || "页面请求").toMatchObject({
+        dropoffAddress: DROPOFF_ADDRESS,
+        dropoffMapUrl: DROPOFF_MAP_URL_DATA,
+      });
+    }
+
+    const html = await renderPage(Page, (await open(claimId)).body);
+    const row = dropoffRow(html);
+    expect(row).toContain(DROPOFF_ADDRESS);
+    expect(row).toContain(`href="${DROPOFF_MAP_URL_ATTR}"`);
+    expect(row).toContain(">Open in Maps</a>");
+    // 主地址行不受影响，仍然只有一行「Address」。
+    expect(html.split(">Address</dt>")).toHaveLength(2);
+  });
+
+  it("submitted：返修还没结束，送达地址和地图链接仍然可见", async () => {
+    const { Page, open } = await loadAsAssignee();
+    const { claimId, repairId } = await seedDeliveryRepair();
+    await claimStore().submitRepair(repairId, ENDED_AT);
+
+    const body = (await open(claimId)).body as object;
+    expect(body).toMatchObject({
+      status: "submitted",
+      dropoffAddress: DROPOFF_ADDRESS,
+    });
+    const html = await renderPage(Page, body);
+    const row = dropoffRow(html);
+    expect(row).toContain(DROPOFF_ADDRESS);
+    expect(row).toContain(`href="${DROPOFF_MAP_URL_ATTR}"`);
+  });
+
+  it("非送货类（Job 没有 dropoff*）：assigned 也不下发送达地址键", async () => {
+    const { Page, open } = await loadAsAssignee();
+    const { claimId } = await seedReassignedRepair();
+
+    for (const suffix of ["", ".data"]) {
+      const body = (await open(claimId, suffix)).body as object;
+      expect(body, suffix || "页面请求").not.toHaveProperty("dropoffAddress");
+      expect(body, suffix || "页面请求").not.toHaveProperty("dropoffMapUrl");
+    }
+
+    const html = await renderPage(Page, (await open(claimId)).body);
+    expect(html.split(">Drop-off address</dt>")).toHaveLength(1);
+  });
+
+  it.each(ENDED_REPAIRS.map((entry) => [entry[0], entry[3]] as const))(
+    "返修单已是 %s：页面请求与 .data 都没有 dropoffAddress / dropoffMapUrl 键，页面没有送达地址行",
+    async (_status, end) => {
+      const { Page, open } = await loadAsAssignee();
+      const { claimId, repairId } = await seedDeliveryRepair();
+      await end(claimId, repairId);
+
+      for (const suffix of ["", ".data"]) {
+        const body = (await open(claimId, suffix)).body as object;
+        expect(body, suffix || "页面请求").not.toHaveProperty("dropoffAddress");
+        expect(body, suffix || "页面请求").not.toHaveProperty("dropoffMapUrl");
+      }
+
+      const html = await renderPage(Page, (await open(claimId)).body);
+      // 先断言城区行存在且唯一，再断言送达街道不出现（#1101）；「Drop-off
+      // address」明细行与「Open in Maps」链接一次都不出现。
+      expect(html.split(">Suburb</dt>")).toHaveLength(2);
+      expect(html).not.toContain("Delivery Road");
+      expect(html.split(">Drop-off address</dt>")).toHaveLength(1);
+      expect(html.split(">Open in Maps</a>")).toHaveLength(1);
+    },
+  );
+
+  it("主地址已按保留期清除：送达地址一并不下发，页面只提示联系运营", async () => {
+    const { Page, open } = await loadAsAssignee();
+    const { job, claimId } = await seedDeliveryRepair();
+    // ADR 0017「保存期限」：清空后 PG 读出来没有 addressStreet 键——造数
+    // 直接删键，模拟清空后的读取结果。
+    delete job.addressStreet;
+    await workerRouteState.repo!.updateJob(job);
+
+    for (const suffix of ["", ".data"]) {
+      const body = (await open(claimId, suffix)).body as object;
+      expect(body, suffix || "页面请求").not.toHaveProperty("dropoffAddress");
+      expect(body, suffix || "页面请求").not.toHaveProperty("dropoffMapUrl");
+      expect(body, suffix || "页面请求").toHaveProperty("addressPurged", true);
+    }
+
+    const html = await renderPage(Page, (await open(claimId)).body);
+    expect(html.split(">Drop-off address</dt>")).toHaveLength(1);
+    expect(html).not.toContain("Delivery Road");
+  });
+
+  it.each([
+    ["原 Worker", "worker-1"],
+    ["别的 Worker", "worker-3"],
+  ])("%s 打开送货类返修单：页面请求与 .data 都 404，响应体不含送达街道", async (_label, userId) => {
+    const { loader, commitLogin } = await loadRoute();
+    const { claimId } = await seedDeliveryRepair();
+    await seedOtherWorker();
+    const cookie = await commitLogin(new Request("http://x/"), userId);
+
+    for (const suffix of ["", ".data"]) {
+      const outcome = await runLoader(
+        loader,
+        loaderArgsOf(claimId, { Cookie: cookie }, suffix),
+      );
+      expect(outcome.status, suffix || "页面请求").toBe(404);
+      expect(outcome.thrown, suffix || "页面请求").toBe(true);
+      expect(outcome.body, suffix || "页面请求").toBeNull();
+      // 响应体是 null：再确认一次里面连送达地址字符串都没有（#1596 同款）。
+      expect(JSON.stringify(outcome.body), suffix || "页面请求").not.toContain(
+        "Delivery Road",
+      );
+    }
+    await expectStillAssigned(claimId);
+  });
+});
+
 describe("action 出错后回到页面", () => {
   it("409（提交时返修单已被取消）：页面显示冲突提示和当前状态，没有提交按钮", async () => {
     const { Page, open } = await loadAsAssignee();
@@ -903,6 +1055,7 @@ const PINNED_TEXTS: ReadonlyArray<readonly [string, string, string]> = [
   ["worker.warrantyRepair.suburb", "Suburb", "所在城区"],
   ["worker.warrantyRepair.address", "Address", "地址"],
   ["worker.warrantyRepair.addressPurged", "Address cleared under the retention period. Please contact Operations.", "地址已按保留期清除，请联系运营。"],
+  ["worker.warrantyRepair.dropoffAddress", "Drop-off address", "送达地址"],
   ["worker.warrantyRepair.fee", "Repair fee", "返修费"],
   ["worker.warrantyRepair.feeHelp", "Paid by the platform when the requester confirms the repair.", "由平台出资，发单方确认返修后支付。"],
   ["worker.warrantyRepair.status", "Status", "状态"],
