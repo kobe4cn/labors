@@ -384,6 +384,22 @@ describe("seedDemo", () => {
         amount: job.price,
       }),
     ]);
+    // 退款分录当场用 seed 的 Fake 网关派发过（#1837）：演示数据里不留
+    // 待派发退款分录，否则开发、沙箱的调度进程每轮都拿 pi_fake_ 去退款、
+    // 每轮报错。条件同 refundDispatchRule 的待派发判断。
+    const dispatched = await repo.listGatewayRefundEntryIds();
+    expect(
+      (await repo.listLedgerEntries()).filter(
+        (entry) =>
+          entry.jobId !== undefined &&
+          entry.to.startsWith("REQUESTER:") &&
+          (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
+          !dispatched.has(entry.id),
+      ),
+    ).toEqual([]);
+    expect(await repo.listGatewayRefunds()).toEqual([
+      expect.objectContaining({ jobId: job.id, amount: job.price }),
+    ]);
     // Reliability 照常按 abandonedAt 扣分：开始后放弃扣 30，disputed 的
     // carpet 单还没裁决——分数应为 70（<100 且 ≥60，不会被 grabBlock）。
     expect(await worker2Score(repo)).toBe(70);

@@ -13,6 +13,7 @@ import {
 } from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
+import { refundDispatchRule } from "../core/refund-dispatch";
 import type { Cents } from "../core/money";
 import type {
   LocalizedText,
@@ -422,11 +423,13 @@ export async function seedDemo(
     }
   }
   const clock = new FakeClock(now);
+  // 放弃单段要用同一个网关实例派发退款（#1837），所以单独留引用。
+  const payments = new FakePaymentGateway();
   // #693：Fake 网关下模拟支付 webhook，发布后立即确认支付。
   const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
-    payments: new FakePaymentGateway(),
+    payments,
     notifier: new FakeNotifier(),
     photos,
     sms: new FakeSmsSender(),
@@ -494,6 +497,7 @@ export async function seedDemo(
   const abandonedJobCreated = await seedDemoAbandoned(
     repo,
     marketplace,
+    payments,
     clock,
     now,
   );
@@ -596,6 +600,7 @@ async function seedDemoOrganization(
 async function seedDemoAbandoned(
   repo: Repository,
   marketplace: Marketplace,
+  payments: FakePaymentGateway,
   clock: FakeClock,
   now: Date,
 ): Promise<boolean> {
@@ -628,6 +633,7 @@ async function seedDemoAbandoned(
     // 记 afterStart（app/core/reliability.ts），Job 转 expired。
     clock.set(new Date(start.getTime() + HOUR));
     await marketplace.abandon(WORKER_2, assignment.id);
+    await dispatchAbandonedRefund(repo, payments, job.id, clock.now());
     return true;
   }
   // 上次中断留下的单：只补缺的那一步，其余原样跳过。
@@ -646,14 +652,57 @@ async function seedDemoAbandoned(
     // Grab 与放弃之间中断：补放弃（拨到窗口开始后，等价首次跑的时点）。
     clock.set(new Date(existing.timeWindow.start.getTime() + HOUR));
     await marketplace.abandon(WORKER_2, unfinished.id);
+    await dispatchAbandonedRefund(repo, payments, existing.id, clock.now());
   } else if (assignments.length === 0 && existing.status === "open") {
     // 发布与 Grab 之间中断：先补 Grab 再补放弃。
     clock.set(new Date(existing.publishedAt.getTime() + HOUR));
     const assignment = await marketplace.grab(WORKER_2, existing.id);
     clock.set(new Date(existing.timeWindow.start.getTime() + HOUR));
     await marketplace.abandon(WORKER_2, assignment.id);
+    await dispatchAbandonedRefund(repo, payments, existing.id, clock.now());
   }
   return false;
+}
+
+/**
+ * 放弃单的退款分录当场用 seed 自己的 Fake 网关派发一次（#1837）。不派发
+ * 的话这条分录（演示数据里唯一的 SECURED → REQUESTER 分录）会一直留在
+ * 「待派发」：开发、沙箱的调度进程每轮都拿 pi_fake_ 的 PaymentIntent 去
+ * 真实或另一进程的网关退款，每轮都打「refund dispatch failed」。走真实的
+ * refundDispatchRule（网关退款 + gateway_refunds 记录），不直接写表；只
+ * 让它看到这张单的分录，库里别的待派发分录不碰。只有同一进程里建过
+ * PaymentIntent 的网关认得它：中断后补放弃的路径（新进程）不认得，就不
+ * 派发，留给调度进程按「refund dispatch failed」报出来、人工处理。
+ * withInstantPayment 只做 confirmJobPayment、不改网关里的意图状态，
+ * Fake 网关又只退 succeeded 的意图，所以派发前先把它标成 succeeded
+ *（等价于真实网关上已扣款成功）。
+ */
+async function dispatchAbandonedRefund(
+  repo: Repository,
+  payments: FakePaymentGateway,
+  jobId: string,
+  now: Date,
+): Promise<void> {
+  const paymentIntentId = (await repo.getJobPayment(jobId))?.paymentIntentId;
+  if (paymentIntentId === undefined) return;
+  try {
+    await payments.succeed(paymentIntentId);
+  } catch {
+    return;
+  }
+  const scoped = new Proxy(repo, {
+    get(target, property, receiver) {
+      if (property === "listLedgerEntries") {
+        return async () =>
+          (await target.listLedgerEntries()).filter(
+            (entry) => entry.jobId === jobId,
+          );
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await refundDispatchRule({ repo: scoped, payments })(now);
 }
 
 async function runDemoJob(
