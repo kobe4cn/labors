@@ -2049,6 +2049,94 @@ export function warrantyClaimStoreContract(
       );
     });
 
+    // ---- insertDispute 的引用完整性（#1979，#1334 验收留下的后续）----
+    // PG 靠 claim_id / assignment_id 的外键拒绝：Claim 不存在（或形状
+    // 不对，含 NUL 的串直接 invalid byte sequence）都抛原始错误、不落
+    // 行；内存实现挡在写入前，同样拒绝。两种实现的公开行为一致：抛错、
+    // 什么都不写。
+
+    it("insertDispute：Claim 不存在（形状合法的未知 id）拒绝插入，不落数据（#1979）", async () => {
+      const claim = await store.insert(newClaim("assignment-1"));
+      const saved = await store.insertDispute(newDispute(claim));
+      const ghostClaimId = "00000000-0000-4000-8000-000000000000";
+      await expect(
+        store.insertDispute({ ...newDispute(claim), claimId: ghostClaimId }),
+      ).rejects.toThrow();
+      // 被拒的那次不落库：已存的还是原来那一条，幽灵 Claim 下没有记录
+      expect(
+        (await store.listOpenDisputes()).map((dispute) => dispute.id),
+      ).toEqual([saved.id]);
+      expect(await store.getDisputeByClaim(ghostClaimId)).toBeUndefined();
+    });
+
+    it.each(allMaliciousStrings)(
+      "insertDispute：claimId 形状不符合 isPlausibleId（$label）拒绝插入，不落数据（#1979）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        const saved = await store.insertDispute(newDispute(claim));
+        await expect(
+          store.insertDispute({
+            ...newDispute(claim),
+            claimId: value as unknown as string,
+          }),
+        ).rejects.toThrow();
+        expect(
+          (await store.listOpenDisputes()).map((dispute) => dispute.id),
+        ).toEqual([saved.id]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "insertDispute：claimId 不是字符串（$label）拒绝插入，不落数据（#1979）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        const saved = await store.insertDispute(newDispute(claim));
+        await expect(
+          store.insertDispute({
+            ...newDispute(claim),
+            claimId: value as unknown as string,
+          }),
+        ).rejects.toThrow();
+        expect(
+          (await store.listOpenDisputes()).map((dispute) => dispute.id),
+        ).toEqual([saved.id]);
+      },
+    );
+
+    it.each(allMaliciousStrings)(
+      "insertDispute：assignmentId 形状不符合 isPlausibleId（$label）拒绝插入，不落数据（#1979）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        const saved = await store.insertDispute(newDispute(claim));
+        await expect(
+          store.insertDispute({
+            ...newDispute(claim),
+            assignmentId: value as unknown as string,
+          }),
+        ).rejects.toThrow();
+        expect(
+          (await store.listOpenDisputes()).map((dispute) => dispute.id),
+        ).toEqual([saved.id]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "insertDispute：assignmentId 不是字符串（$label）拒绝插入，不落数据（#1979）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        const saved = await store.insertDispute(newDispute(claim));
+        await expect(
+          store.insertDispute({
+            ...newDispute(claim),
+            assignmentId: value as unknown as string,
+          }),
+        ).rejects.toThrow();
+        expect(
+          (await store.listOpenDisputes()).map((dispute) => dispute.id),
+        ).toEqual([saved.id]);
+      },
+    );
+
     it("getDisputeByClaim：未知 id 返回 undefined", async () => {
       const claim = await store.insert(newClaim("assignment-1"));
       await store.insertDispute(newDispute(claim));

@@ -21,7 +21,10 @@ import {
 import type { Route } from "./+types/photos";
 
 import type { InMemoryDisputeStore } from "../core/dispute";
-import { InMemoryRepository } from "../core/fakes";
+import { FakeClock, InMemoryRepository } from "../core/fakes";
+import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
+import type { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
+import { countingProxy } from "../test/counting-proxy";
 import {
   GIF_BYTES,
   HTML_BYTES,
@@ -52,6 +55,10 @@ const state = vi.hoisted(() => ({
   // 共用同一个——测试直接调 store.recordRaise 造带照片的记录（不走
   // 门面：门面版会上传照片、要求 Assignment 已 disputed）。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
+  // #1979：质保期 Dispute 授权分支用的 store，mock 的
+  // getServerWarrantyClaimStore 与测试共用同一个——测试经门面造数
+  //（raise → Worker refuse → raiseDispute），照片由门面上传进真实存储。
+  warrantyClaimStore: undefined as InMemoryWarrantyClaimStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -72,6 +79,9 @@ vi.mock("../core/marketplace.server", async () => {
   const { createDisputes } = await import("../core/dispute");
   const { InMemoryDisputeStore } = await import("../core/dispute");
   const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  const { InMemoryWarrantyClaimStore } = await import(
+    "../core/warranty-claim"
+  );
   return {
     getServerDisputes: () => {
       const repo = state.repo!;
@@ -82,6 +92,12 @@ vi.mock("../core/marketplace.server", async () => {
         photos: new InMemoryPhotoStore(),
       });
     },
+    // #1979：photos loader 的质保期 Dispute 分支与测试造数共用这一份
+    // 单例（写法同上面的 disputeStore）。
+    getServerWarrantyClaimStore: () =>
+      (state.warrantyClaimStore ??= new InMemoryWarrantyClaimStore(
+        state.repo!,
+      )),
   };
 });
 
@@ -131,6 +147,7 @@ async function loadRoutes() {
     getServerPhotoStore: photoStore.getServerPhotoStore,
     closeServerPhotoStore: photoStore.closeServerPhotoStore,
     getServerDisputes: marketplace.getServerDisputes,
+    getServerWarrantyClaimStore: marketplace.getServerWarrantyClaimStore,
   };
 }
 
@@ -1251,6 +1268,430 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).status).toBe(302);
     expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
+  });
+});
+
+// 质保期 Dispute 说明照片（#1979，#1335 拆 2/2，#432 decided 第 5 条）：
+// 可见范围沿用 canViewAssignmentNow——本单 Requester（组织单含现任
+// Member）、本单 Worker、Operator 放行，其他人与「不存在」同一个 404，
+// 未登录 302。数据用门面造（raise → Worker refuse → raiseDispute，
+// #1334 提供的命令），不依赖 #1978 的页面：照片由门面上传进真实存储，
+// ref 只出现在 warranty_disputes.photoRefs 里，不在任何 Assignment 的
+// 引用列里。
+describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
+  const WARRANTY_VIEWERS = [
+    { viewerLabel: "本单 Requester", userId: "requester-1" },
+    { viewerLabel: "本单 Worker", userId: "worker-1" },
+    { viewerLabel: "Operator general", userId: "operator-general" },
+    { viewerLabel: "Operator finance", userId: "operator-finance" },
+  ] as const;
+
+  /** 两类非当事人：照片不在任何 Assignment 里，只能走质保期分支。 */
+  const WARRANTY_NON_PARTIES = [
+    { viewerLabel: "别的 Requester", userId: "requester-2" },
+    { viewerLabel: "别的 Worker", userId: "worker-2" },
+  ] as const;
+
+  /**
+   * 造一张已验收（accepted）的单，requesterId 可以是用户 id 或
+   * orgId（组织单）：Job 带 7 天质保的 Category 快照（carpet-cleaning），
+   * 门面 raise / raiseDispute 的质保期判断（isWithinWarranty）要它。
+   * acceptedAt 与门面时钟同为 NOW，恒在质保期内。
+   */
+  async function seedAcceptedAssignment(requesterId: string): Promise<void> {
+    const repo = state.repo!;
+    const job = await repo.saveJob({
+      requesterId,
+      title: "Fridge move",
+      description: { text: "Move the fridge downstairs", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: NOW,
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((c) => c.id === "carpet-cleaning")!,
+      ),
+    });
+    const claimed = await repo.claimJob(job.id, "worker-1", NOW);
+    if (claimed === undefined) {
+      throw new Error("seedAcceptedAssignment: claimJob failed");
+    }
+    const saved = await repo.transitionAssignment(
+      { ...claimed, status: "accepted", acceptedAt: NOW },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (saved === undefined) {
+      throw new Error("seedAcceptedAssignment: transitionAssignment failed");
+    }
+  }
+
+  /**
+   * worker-1 在自己 Assignment（requester-1 × worker-1）的质保期
+   * Dispute 里引用一张照片：走门面真实路径 raise → Worker refuse →
+   * raiseDispute，照片字节经门面写进真实存储，photoRefs 只在 Dispute
+   * 记录里。
+   */
+  async function seedWarrantyDisputePhoto(): Promise<{
+    ref: string;
+    bytes: Uint8Array;
+  }> {
+    // 先物化 store（与 loader 用同一份单例），再造 Claim 与 Dispute。
+    routes!.getServerWarrantyClaimStore();
+    await seedAcceptedAssignment("requester-1");
+    const assignment = (await state.repo!.listAssignments()).find(
+      (a) => a.requesterId === "requester-1" && a.workerId === "worker-1",
+    );
+    if (assignment === undefined) {
+      throw new Error("seedWarrantyDisputePhoto: assignment not seeded");
+    }
+    const { createWarrantyClaims } = await import("../core/warranty-claim");
+    const warranty = createWarrantyClaims({
+      clock: new FakeClock(NOW),
+      repo: state.repo!,
+      store: routes!.getServerWarrantyClaimStore(),
+      photos: routes!.getServerPhotoStore(),
+    });
+    const claim = await warranty.raise("requester-1", assignment.id, {
+      text: "Tap leaking again",
+      lang: "en",
+    });
+    await warranty.refuse("worker-1", claim.id);
+    const dispute = await warranty.raiseDispute("requester-1", claim.id, {
+      statement: { text: "Worker refused to fix it.", lang: "en" },
+      photos: [PNG_BYTES],
+    });
+    const ref = dispute.photoRefs[0];
+    if (ref === undefined) {
+      throw new Error("seedWarrantyDisputePhoto: dispute has no photo");
+    }
+    return { ref, bytes: PNG_BYTES };
+  }
+
+  /**
+   * 造一个 Organization：org-admin 是管理员（建组织的人），org-m1 是
+   * 普通成员，org-x 是不属于这个组织的 Requester（写法同上面
+   * 「Organization 的 Member」describe 的同名助手）。
+   */
+  async function seedOrganization(): Promise<string> {
+    const repo = state.repo!;
+    for (const [id, phone] of [
+      ["org-admin", "+64219990021"],
+      ["org-m1", "+64219990022"],
+      ["org-x", "+64219990023"],
+    ] as const) {
+      await repo.createUser({ id, phone, role: "requester" });
+    }
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "Acme Ltd",
+        nzbn: "9429041234567",
+        createdAt: NOW,
+      },
+      "org-admin",
+    );
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "org-m1",
+      role: "member",
+    });
+    return org.id;
+  }
+
+  /**
+   * 组织单的质保期 Dispute 照片：以 orgId 名义 raise（命令层把 Member
+   * 解析成 requesterId 后传给门面的就是它，#1334）→ Worker refuse →
+   * raiseDispute。照片由门面上传，ref 只在 Dispute 记录里。
+   */
+  async function seedOrgWarrantyDisputePhoto(orgId: string): Promise<string> {
+    routes!.getServerWarrantyClaimStore();
+    await seedAcceptedAssignment(orgId);
+    const assignment = (await state.repo!.listAssignments()).find(
+      (a) => a.requesterId === orgId,
+    );
+    if (assignment === undefined) {
+      throw new Error("seedOrgWarrantyDisputePhoto: assignment not seeded");
+    }
+    const { createWarrantyClaims } = await import("../core/warranty-claim");
+    const warranty = createWarrantyClaims({
+      clock: new FakeClock(NOW),
+      repo: state.repo!,
+      store: routes!.getServerWarrantyClaimStore(),
+      photos: routes!.getServerPhotoStore(),
+    });
+    const claim = await warranty.raise(orgId, assignment.id, {
+      text: "Tap leaking again",
+      lang: "en",
+    });
+    await warranty.refuse("worker-1", claim.id);
+    const dispute = await warranty.raiseDispute(orgId, claim.id, {
+      statement: { text: "Worker refused to fix it.", lang: "en" },
+      photos: [PNG_BYTES],
+    });
+    const ref = dispute.photoRefs[0];
+    if (ref === undefined) {
+      throw new Error("seedOrgWarrantyDisputePhoto: dispute has no photo");
+    }
+    return ref;
+  }
+
+  it.each(WARRANTY_VIEWERS)(
+    "$viewerLabel 读质保期 Dispute 说明照片：200、原字节和 contentType（#1979）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { ref, bytes } = await seedWarrantyDisputePhoto();
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+      const response = await routes.loader(loadPhoto(ref, cookie));
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/png");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it.each(WARRANTY_VIEWERS)(
+    "$viewerLabel 用 .data 请求读质保期 Dispute 说明照片：同样 200（门禁不能只挡页面）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { ref } = await seedWarrantyDisputePhoto();
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+      const response = await routes.loader(loadPhoto(ref, cookie, ".data"));
+
+      expect(response.status).toBe(200);
+    },
+  );
+
+  it.each(WARRANTY_NON_PARTIES)(
+    "$viewerLabel 用已知质保期 Dispute 照片 ref：404，与「不存在」不可区分；存储的 get 没被调用",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { ref } = await seedWarrantyDisputePhoto();
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      // 与「不存在」不可区分：对同一用户，已知 ref 与随机 ref 都是 404。
+      expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+      expect(getSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(WARRANTY_NON_PARTIES)(
+    "$viewerLabel 用 .data 请求已知质保期 Dispute 照片 ref：同样 404（与「不存在」不可区分）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { ref } = await seedWarrantyDisputePhoto();
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+      expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
+    },
+  );
+
+  it.each([
+    { viewerLabel: "普通 Member", userId: "org-m1" },
+    { viewerLabel: "管理员", userId: "org-admin" },
+  ])(
+    "$viewerLabel 读组织单的质保期 Dispute 说明照片：200（#1979）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const orgId = await seedOrganization();
+      const ref = await seedOrgWarrantyDisputePhoto(orgId);
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+      expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
+      expect(
+        (await routes.loader(loadPhoto(ref, cookie, ".data"))).status,
+      ).toBe(200);
+    },
+  );
+
+  it("非成员读组织单的质保期 Dispute 说明照片：404 且存储的 get 没被调用（含别的 Worker）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const ref = await seedOrgWarrantyDisputePhoto(orgId);
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    for (const userId of ["org-x", "worker-2"]) {
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
+    }
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("Member 被移出后读组织单的质保期 Dispute 说明照片：404 且存储的 get 没被调用（成员关系实时查，ADR 0007）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const ref = await seedOrgWarrantyDisputePhoto(orgId);
+    await state.repo!.removeOrganizationMember(orgId, "org-m1");
+    const cookie = await routes.commitLogin(new Request("http://x/"), "org-m1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("未登录用已知质保期 Dispute 照片 ref：302 到 /login", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { ref } = await seedWarrantyDisputePhoto();
+
+    let caught: unknown;
+    try {
+      await routes.loader(loadPhoto(ref));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
+  });
+
+  it.each(WARRANTY_VIEWERS)(
+    "$viewerLabel：质保期 Dispute 记录命中但它指向的 Assignment 不存在：404，存储的 get 没被调用",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const ref = await routes
+        .getServerPhotoStore()
+        .put(new Uint8Array([31, 32]), "image/png");
+      // 内存 store 没有外键：store 层直插一条 assignmentId 不存在的
+      // Dispute（门面拿不到这样的 Claim——claim.assignmentId 来自真实
+      // Assignment，写法同 Acceptance Dispute 的同款用例）。
+      const store = routes.getServerWarrantyClaimStore();
+      const claim = await store.insert({
+        assignmentId: "assignment-missing",
+        jobId: "job-missing",
+        requesterId: "requester-1",
+        workerId: "worker-1",
+        description: { text: "Leaking again", lang: "en" },
+        status: "refused",
+        raisedAt: NOW,
+      });
+      await store.insertDispute({
+        claimId: claim.id,
+        assignmentId: "assignment-missing",
+        jobId: "job-missing",
+        raisedBy: "requester-1",
+        raisedAt: NOW,
+        statement: { text: "Worker refused to fix it.", lang: "en" },
+        photoRefs: [ref],
+      });
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      expect(getSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("每次请求的查库次数固定：会话 1 次 + 引用扫描 1 次，Dispute 命中再查 1 次 Assignment；组织单成员判断再加 1 次（#1979）", async () => {
+    stubS3Env();
+    // 造数前换上计数代理：loader 经 mock 的 getServerRepository 拿到的
+    // 就是它（state.repo 已是 proxy，包着同一个实例）。
+    const counting = countingProxy(state.repo!);
+    state.repo = counting.proxy;
+    routes = await loadRoutes();
+    const { ref } = await seedWarrantyDisputePhoto();
+    const orgId = await seedOrganization();
+    const orgRef = await seedOrgWarrantyDisputePhoto(orgId);
+
+    // 登录也查库：先备好会话，再清零，只数被测请求。
+    const cookies = {
+      "requester-1": await routes.commitLogin(new Request("http://x/"), "requester-1"),
+      "worker-1": await routes.commitLogin(new Request("http://x/"), "worker-1"),
+      "worker-2": await routes.commitLogin(new Request("http://x/"), "worker-2"),
+      "operator-general": await routes.commitLogin(new Request("http://x/"), "operator-general"),
+      "org-m1": await routes.commitLogin(new Request("http://x/"), "org-m1"),
+      "org-x": await routes.commitLogin(new Request("http://x/"), "org-x"),
+    };
+
+    // 个人单：任何查看者都是 getUser + listAssignments + getAssignment
+    // 各 1 次——canViewAssignmentNow 同步放行（当事人 / Operator），
+    // 或者 requesterId 是用户 id、不查成员关系（非当事人）。
+    // 组织单：Member 与非成员都多一次 getOrganizationMember（实时查，
+    // ADR 0007，不缓存）。
+    const views = [
+      {
+        label: "本单 Worker 读个人单",
+        ref,
+        cookie: cookies["worker-1"],
+        status: 200,
+        calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
+      },
+      {
+        label: "本单 Requester 读个人单",
+        ref,
+        cookie: cookies["requester-1"],
+        status: 200,
+        calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
+      },
+      {
+        label: "Operator 读个人单",
+        ref,
+        cookie: cookies["operator-general"],
+        status: 200,
+        calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
+      },
+      {
+        label: "别的 Worker 读个人单",
+        ref,
+        cookie: cookies["worker-2"],
+        status: 404,
+        calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
+      },
+      {
+        label: "Member 读组织单",
+        ref: orgRef,
+        cookie: cookies["org-m1"],
+        status: 200,
+        calls: {
+          getUser: 1,
+          listAssignments: 1,
+          getAssignment: 1,
+          getOrganizationMember: 1,
+        },
+      },
+      {
+        label: "非成员读组织单",
+        ref: orgRef,
+        cookie: cookies["org-x"],
+        status: 404,
+        calls: {
+          getUser: 1,
+          listAssignments: 1,
+          getAssignment: 1,
+          getOrganizationMember: 1,
+        },
+      },
+    ];
+    for (const view of views) {
+      counting.reset();
+      const status =
+        view.status === 200
+          ? (await routes.loader(loadPhoto(view.ref, view.cookie))).status
+          : await catchStatus(routes, view.ref, view.cookie);
+      expect(status).toBe(view.status);
+      expect(counting.calls).toEqual(view.calls);
+    }
   });
 });
 

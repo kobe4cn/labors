@@ -6,8 +6,10 @@
 // Member（含管理员）也能读（判断复用 app/core/assignment-view.ts 的
 // canViewAssignmentNow，与 getAssignment、chat 同一份约定；成员关系
 // 每次实时查库，ADR 0007，不缓存）；Dispute 记录里的说明照片
-// （#658，disputes.photoRefs）按 Dispute 对应 Assignment 的同一份
-// canViewAssignmentNow 放行；Worker Credential 的证件照片（#496，
+// （#658，disputes.photoRefs）与质保期 Dispute 的说明照片（#1335，
+// warranty_disputes.photoRefs，#432 decided 第 5 条）都按对应
+// Assignment 的同一份 canViewAssignmentNow 放行；Worker Credential 的
+// 证件照片（#496，
 // worker_credentials.photoRef）只给 Operator（general / finance 两档
 // 都放：审核 Credential 归普通运营），上传照片的 Worker 本人、别的
 // Worker、Requester 一律 404（#14 决定 4）。打回照片与返工前的历史
@@ -21,7 +23,10 @@ import type { Route } from "./+types/photos";
 import { requireUser } from "../auth/session.server";
 import { canViewAssignmentNow } from "../core/assignment-view";
 import { beforePhotoRefsOf } from "../core/before-photos";
-import { getServerDisputes } from "../core/marketplace.server";
+import {
+  getServerDisputes,
+  getServerWarrantyClaimStore,
+} from "../core/marketplace.server";
 import { photoResponseContentType } from "../core/photo-content-type";
 import { getServerRepository } from "../db/repository.server";
 import { isValidPhotoRef } from "../photos/photo-ref";
@@ -52,7 +57,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   // evidence.photoRefs，以及打回记录的 photoRefs / evidencePhotoRefs
   //（#238 推翻 #49 B1 中打回照片不放行的规定；旧数据的
   // evidencePhotoRefs 可能没有，用 ?.）。Dispute 说明照片的查询
-  //（findByPhotoRef，#658）和证件照片的查询
+  //（findByPhotoRef，#658）、质保期 Dispute 说明照片的查询
+  //（findDisputeByPhotoRef，#1335）和证件照片的查询
   //（findWorkerCredentialByPhotoRef，#496）各有自己的端口方法，见
   // 下面的授权分支。
   const repo = getServerRepository();
@@ -91,12 +97,28 @@ export async function loader({ params, request }: Route.LoaderArgs) {
       disputeAssignment === undefined ||
       !(await canViewAssignmentNow(user, disputeAssignment, isOrgMember))
     ) {
-      const credential =
-        user.role === "operator"
-          ? await repo.findWorkerCredentialByPhotoRef(ref)
-          : undefined;
-      if (credential === undefined) {
-        throw data(null, { status: 404 });
+      // 质保期 Dispute 说明照片（#1979，#1335 拆 2/2）：按 ref 查一条
+      // warranty_disputes 记录（每请求固定 1 次），命中且其 Assignment
+      // 存在并可见（同一份 canViewAssignmentNow）就放行。可见范围沿用
+      // #432 decided 第 5 条：本单 Requester（组织单含现任 Member）、
+      // 本单 Worker、Operator；别的用户与「不存在」同一个 404。
+      const warrantyDispute =
+        await getServerWarrantyClaimStore().findDisputeByPhotoRef(ref);
+      const warrantyAssignment =
+        warrantyDispute === undefined
+          ? undefined
+          : await repo.getAssignment(warrantyDispute.assignmentId);
+      if (
+        warrantyAssignment === undefined ||
+        !(await canViewAssignmentNow(user, warrantyAssignment, isOrgMember))
+      ) {
+        const credential =
+          user.role === "operator"
+            ? await repo.findWorkerCredentialByPhotoRef(ref)
+            : undefined;
+        if (credential === undefined) {
+          throw data(null, { status: 404 });
+        }
       }
     }
   }
