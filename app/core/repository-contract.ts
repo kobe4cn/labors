@@ -556,6 +556,164 @@ export function repositoryContract(
       expect(await repo.getJob(both.id)).toEqual(both);
     });
 
+    it("updateJob 不碰坐标：传入带不同坐标的、去掉坐标键的 Job 都不改已存坐标；清空后再传旧 Job 也不写回（#1831）", async () => {
+      const saved = await repo.saveJob({
+        ...newJob(1),
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+
+      // 带别的坐标（可能是别的 Job 的地址）写回：整体覆盖但不覆盖坐标。
+      const withOtherCoordinates = await repo.updateJob({
+        ...saved,
+        addressLat: -45.0312,
+        addressLng: 168.6626,
+      });
+      expect(withOtherCoordinates).toEqual(saved);
+
+      // 坐标键缺失的副本（旧 Job 形态、或清空后读回的形态）：也不写回。
+      const bare: Job = { ...saved };
+      delete bare.addressLat;
+      delete bare.addressLng;
+      delete bare.dropoffLat;
+      delete bare.dropoffLng;
+      const withBareCopy = await repo.updateJob({ ...bare, title: "改了标题" });
+      expect(withBareCopy).toEqual({ ...saved, title: "改了标题" });
+
+      // 90 天清理清空后，传旧 Job（带坐标）updateJob：坐标不回来。
+      expect(await repo.clearJobCoordinates([saved.id])).toBe(1);
+      const cleared = await repo.getJob(saved.id);
+      if (cleared === undefined) throw new Error("前置：Job 要读得到");
+      for (const key of [
+        "addressLat",
+        "addressLng",
+        "dropoffLat",
+        "dropoffLng",
+      ] as const) {
+        expect(key in cleared).toBe(false);
+      }
+      const writtenBack = await repo.updateJob(saved);
+      // 标题等非坐标字段照传入的 Job 整体覆盖（上面改过的标题被写回），
+      // 只有坐标不写回。
+      expect(writtenBack).toEqual({ ...cleared, title: saved.title });
+      expect(await repo.getJob(saved.id)).toEqual({
+        ...cleared,
+        title: saved.title,
+      });
+    });
+
+    it("transitionOpenJobWithEntries 整体覆盖不碰坐标：坐标键缺失、带别的坐标的旧副本推进后坐标原样（#1831）", async () => {
+      const saved = await repo.saveJob({
+        ...newJob(2),
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+      const stale = await repo.getJob(saved.id);
+      if (stale === undefined) throw new Error("前置：Job 要读得到");
+      // 隐藏前读出的副本没有坐标键（同 updateJob 的 hiddenAt 用例口径）。
+      const bare: Job = { ...stale };
+      delete bare.addressLat;
+      delete bare.addressLng;
+      delete bare.dropoffLat;
+      delete bare.dropoffLng;
+
+      const cancelled = await repo.transitionOpenJobWithEntries(
+        {
+          ...bare,
+          // 可能混入了别的 Job 地址的坐标：不采信。
+          addressLat: -45.0312,
+          addressLng: 168.6626,
+          status: "cancelled",
+        },
+        { status: "open", price: stale.price },
+        [],
+      );
+      const expected: Job = { ...saved, status: "cancelled" };
+      expect(cancelled).toEqual(expected);
+      expect(await repo.getJob(saved.id)).toEqual(expected);
+    });
+
+    it("clearJobCoordinates 清掉四个坐标字段，其余字段原样读回；返回原来有坐标的条数（#1831）", async () => {
+      const saved = await repo.saveJob({
+        ...newJob(1),
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+
+      expect(await repo.clearJobCoordinates([saved.id])).toBe(1);
+
+      // 清完的对象 = 原对象去掉四个坐标键：toEqual 整体对照，标题、价格、
+      // 地址文字等其他字段都在比较范围内。
+      const expected: Job = { ...saved };
+      delete expected.addressLat;
+      delete expected.addressLng;
+      delete expected.dropoffLat;
+      delete expected.dropoffLng;
+      const read = await repo.getJob(saved.id);
+      expect(read).toEqual(expected);
+      expect(read).not.toHaveProperty("addressLat");
+      expect(read).not.toHaveProperty("addressLng");
+      expect(read).not.toHaveProperty("dropoffLat");
+      expect(read).not.toHaveProperty("dropoffLng");
+    });
+
+    it("clearJobCoordinates 只有一组坐标的 Job 也算 1 条，不在 ids 里的不动（#1831）", async () => {
+      const pickupOnly = await repo.saveJob({
+        ...newJob(1),
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+      });
+      const dropoffOnly = await repo.saveJob({
+        ...newJob(2),
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+      const untouched = await repo.saveJob({
+        ...newJob(3),
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+      });
+
+      expect(
+        await repo.clearJobCoordinates([pickupOnly.id, dropoffOnly.id]),
+      ).toBe(2);
+
+      const expectedPickup: Job = { ...pickupOnly };
+      delete expectedPickup.addressLat;
+      delete expectedPickup.addressLng;
+      const expectedDropoff: Job = { ...dropoffOnly };
+      delete expectedDropoff.dropoffLat;
+      delete expectedDropoff.dropoffLng;
+      expect(await repo.getJob(pickupOnly.id)).toEqual(expectedPickup);
+      expect(await repo.getJob(dropoffOnly.id)).toEqual(expectedDropoff);
+      // 不在 ids 里的保持原样
+      expect(await repo.getJob(untouched.id)).toEqual(untouched);
+    });
+
+    it("clearJobCoordinates 重复调用返回 0，数据不变；空数组返回 0；不存在的 id 不报错（#1831）", async () => {
+      const saved = await repo.saveJob({
+        ...newJob(1),
+        addressLat: -36.8485,
+        addressLng: 174.7633,
+        dropoffLat: -36.8981,
+        dropoffLng: 174.9135,
+      });
+
+      expect(await repo.clearJobCoordinates([])).toBe(0);
+      expect(await repo.clearJobCoordinates([saved.id])).toBe(1);
+      const afterFirst = await repo.getJob(saved.id);
+
+      expect(await repo.clearJobCoordinates([saved.id])).toBe(0);
+      expect(await repo.clearJobCoordinates(["missing-job"])).toBe(0);
+      expect(await repo.getJob(saved.id)).toEqual(afterFirst);
+    });
+
     it("requiredEquipment 读回和保存返回的数组改了不影响已存数据（两侧都是副本）", async () => {
       const saved = await repo.saveJob({
         ...newJob(1),

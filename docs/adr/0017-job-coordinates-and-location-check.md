@@ -32,7 +32,7 @@
 
 ## 保存期限
 
-Job 坐标和门牌地址一样是隐私数据，跟 Check-in 定位走同一条规则（`app/core/location-retention.ts`）：Acceptance 或 Dispute 结案满 90 天后清空。送货类的送达地址（dropoff*）同样适用（#1682）。坐标和地址一样，不进日志和错误信息。目前该模块只清 Assignment 定位，Job 坐标和门牌地址的 90 天清空尚未实现；实现前，地址被清空的分支按「Job 读不到 addressStreet」判定（#1596）。
+Job 坐标和门牌地址一样是隐私数据，跟 Check-in 定位走同一条规则（`app/core/location-retention.ts`）：Acceptance 或 Dispute 结案满 90 天后清空。送货类的送达地址（dropoff*）同样适用（#1682）。坐标和地址一样，不进日志和错误信息。Job 坐标已一并清空（#1831），门牌地址的 90 天清空尚未实现；实现前，地址被清空的分支按「Job 读不到 addressStreet」判定（#1596）。
 
 ## 考虑过的其他方案
 
