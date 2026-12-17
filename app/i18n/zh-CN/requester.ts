@@ -236,6 +236,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
   "requester.jobDetail.cancelJob.afterCheckInBody":
     "工人已签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
+  // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
+  "requester.jobDetail.originalAmounts.title": "发布时金额",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
   // 退款已提交、网关还没退（或差额没退出去）的区（#1875）。

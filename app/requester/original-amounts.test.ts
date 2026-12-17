@@ -1,0 +1,89 @@
+// originalAmountsFor 的纯函数单测（#695 拆 4d-4，#1412）：发布时金额
+// 卡两行的取数规则——付款记录优先（没有任何接口改写它的 price / fee），
+// 没有记录回落账本同 memo 的第一条分录；找不到返回 null。内存数据即可，
+// 不走 describePg。
+import { describe, expect, it } from "vitest";
+
+import type { LedgerEntry } from "../core/ledger";
+import type { JobPayment } from "../core/ports";
+import { originalAmountsFor } from "./original-amounts";
+
+const AT = new Date("2027-01-10T08:00:00.000Z");
+
+/** 账本分录的捷径：默认进本单托管账户 / FEE（confirmJobPayment 的写法）。 */
+function entry(
+  overrides: Partial<
+    Pick<LedgerEntry, "id" | "from" | "to" | "amount" | "memo" | "jobId">
+  > &
+    Pick<LedgerEntry, "amount" | "memo">,
+): LedgerEntry {
+  return {
+    id: `entry-${Math.random()}`,
+    at: AT,
+    from: "REQUESTER:requester-1",
+    to: "SECURED:job-1",
+    jobId: "job-1",
+    ...overrides,
+  };
+}
+
+const PAYMENT: JobPayment = {
+  jobId: "job-1",
+  price: 12000,
+  fee: 630,
+  status: "succeeded",
+  createdAt: AT,
+};
+
+describe("originalAmountsFor", () => {
+  it("有付款记录：取它的 price 与 fee，账本里有别的分录也不看", () => {
+    const ledger = [
+      entry({ memo: "Secured Amount", amount: 11000 }),
+      entry({ memo: "Service Fee", to: "FEE", amount: 580 }),
+    ];
+    expect(originalAmountsFor("job-1", PAYMENT, ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+  });
+
+  it("没有付款记录：回落账本，Secured Amount 与 Service Fee（to FEE）各取第一条", () => {
+    // 降价 / 加价会再写同 memo 的差额分录：第一条才是发布时的。
+    const ledger = [
+      entry({ memo: "Secured Amount", amount: 12000 }),
+      entry({ memo: "Service Fee", to: "FEE", amount: 630 }),
+      entry({ memo: "Secured Amount", amount: -1000 }),
+      entry({ memo: "Service Fee", to: "FEE", amount: -50 }),
+    ];
+    expect(originalAmountsFor("job-1", undefined, ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+    });
+  });
+
+  it("分录是别的 Job 的：不取，返回 null", () => {
+    const ledger = [
+      entry({ memo: "Secured Amount", amount: 12000, jobId: "job-2", to: "SECURED:job-2" }),
+      entry({ memo: "Service Fee", to: "FEE", amount: 630, jobId: "job-2" }),
+    ];
+    expect(originalAmountsFor("job-1", undefined, ledger)).toBeNull();
+  });
+
+  it("找不到匹配的分录（如只有 Service fee on publish 的旧 memo）：返回 null", () => {
+    // seedMyJob 写的 FEE 分录 memo 是 "Service fee on publish"，不是
+    // "Service Fee"：回落规则找不到它，不能拿别的分录凑数。
+    const ledger = [
+      entry({ memo: "Secured Amount", amount: 12000 }),
+      entry({ memo: "Service fee on publish", to: "FEE", amount: 900 }),
+    ];
+    expect(originalAmountsFor("job-1", undefined, ledger)).toBeNull();
+  });
+
+  it("两笔缺一笔（只有 Secured Amount 没有 Service Fee）：返回 null", () => {
+    expect(
+      originalAmountsFor("job-1", undefined, [
+        entry({ memo: "Secured Amount", amount: 12000 }),
+      ]),
+    ).toBeNull();
+  });
+});
