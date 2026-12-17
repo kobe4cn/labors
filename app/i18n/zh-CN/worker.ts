@@ -105,6 +105,15 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.location.hint":
     "提交时会尝试获取你的定位；拒绝或获取失败时将不带定位提交。",
   "worker.assignment.location.locating": "正在获取定位…",
+  // 提交前的定位偏离确认（#1903，ADR 0017 只提示不拦截）：距离超过
+  // 500 米才弹，确认后照常提交。{m} 是取整后的米数，代码 split/join 填；
+  // 对比点可能是取货或送达地址。标记按译名表「定位偏离」（terms.ts），
+  // 不夹英文。
+  "worker.assignment.location.mismatch.title": "定位偏离",
+  "worker.assignment.location.mismatch.body":
+    "你的定位离工单地址约 {m} 米，确认在现场吗？",
+  "worker.assignment.location.mismatch.confirm": "确认在现场",
+  "worker.assignment.location.mismatch.cancel": "取消",
   // 字段错误与 409：文案不带任何提交值（定位是隐私数据）
   "worker.assignment.error.location.invalid": "定位读取失败，请重新提交。",
   "worker.assignment.error.note.required": "请填写完工说明。",
