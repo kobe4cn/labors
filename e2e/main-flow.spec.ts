@@ -12030,15 +12030,19 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
-  // #1523（票面验收 2）：证据页的 Check-in 与完工定位。另建 Worker、另造
-  // 一张单并排在 describe 最后（理由同上面的 #1295）：新单会留在 Dispute
-  // 列表里，放到前面会改坏 #1210 写死 1 行的断言。号码 91–99 已被别的
-  // 用例占用（93 是 role-home 的 Worker）。两处定位取不同的坐标，每一行
-  // 断言自己的链接——Check-in 与完工调换了也会变红。入口照票面：Operator
-  // 导航 → Dispute → 列表里按 Job 标题进证据页，不 goto。复用 #1295 结束
-  // 时 operatorPage 的登录会话（operator-1，finance）：发码 60 秒限频，
-  // 紧接着再登录会撞上。
-  test("Operator Dispute 证据页：从导航进入，Check-in 与完工各显示坐标和「Open in Maps」链接（#1523）", async () => {
+  // #1523（票面验收 2）+ #1902（票面 Browser check）：证据页的 Check-in
+  // 与完工定位、定位核对距离。另建 Worker、另造一张单并排在 describe
+  // 最后（理由同上面的 #1295）：新单会留在 Dispute 列表里，放到前面会
+  // 改坏 #1210 写死 1 行的断言。号码 91–99 已被别的用例占用（93 是
+  // role-home 的 Worker）。两处定位取不同的坐标，每一行断言自己的链接
+  // ——Check-in 与完工调换了也会变红。Job 走 publishE2eJob 的默认地址
+  //（Mount Wellington，没有门牌级坐标）：两行各显示按城区中心点的估算
+  //（期望公里数按同一口径现算），没有 Location Mismatch 标记。入口照
+  // 票面：Operator 导航 → Dispute → 列表里按 Job 标题进证据页，不 goto。
+  // 复用 #1295 结束时 operatorPage 的登录会话（operator-1，finance）：
+  // 发码 60 秒限频，紧接着再登录会撞上；切 zh-CN 断言中文文案后 finally
+  // 切回 en，不把语言留给后面的用例。
+  test("Operator Dispute 证据页：从导航进入，Check-in 与完工各显示坐标、「Open in Maps」链接与按城区估算的距离，en / zh-CN 与 375 宽（#1523、#1902）", async () => {
     const page = operatorPage!;
     const disputeWorker = await repo.createUser({
       phone: "+64210000090",
@@ -12048,6 +12052,10 @@ test.describe.serial("主链路", () => {
       "requester-1",
       "E2E dispute location job",
     );
+    const pickupCenter = lookupSuburb("Mount Wellington", "Auckland");
+    if (!pickupCenter) {
+      throw new Error("nz-suburbs 表里查不到 Mount Wellington");
+    }
     const checkInLocation: GeoFix = {
       lat: -36.8485,
       lng: 174.7633,
@@ -12060,6 +12068,14 @@ test.describe.serial("主链路", () => {
       accuracyM: 12,
       capturedAt: new Date(),
     };
+    // 期望的公里数按与 loader 同一口径现算（suburb 中心点 + haversine +
+    // 整公里取整），坐标不写死成距离。
+    const checkInKm = roundDistanceKm(haversineKm(checkInLocation, pickupCenter));
+    const completionKm = roundDistanceKm(
+      haversineKm(completionLocation, pickupCenter),
+    );
+    expect(checkInKm).not.toBe("<1");
+    expect(completionKm).not.toBe("<1");
     const assignment = await grab(disputeWorker.id, job.id);
     await checkIn(disputeWorker.id, assignment.id, checkInLocation);
     await submitEvidence(
@@ -12119,9 +12135,12 @@ test.describe.serial("主链路", () => {
     await expect(completionRow).toHaveCount(1);
 
     // 坐标按 4 位小数显示；链接的期望值手写（6 位小数），不在 spec 里调
-    // mapPointUrl 算——改了链接格式，这里才会变红。
-    await expect(checkInRow.locator("dd p")).toHaveText("-36.8485, 174.7633");
-    await expect(completionRow.locator("dd p")).toHaveText(
+    // mapPointUrl 算——改了链接格式，这里才会变红。#1902 起行里还有
+    // 距离行，坐标取第一段 <p>。
+    await expect(checkInRow.locator("dd p").first()).toHaveText(
+      "-36.8485, 174.7633",
+    );
+    await expect(completionRow.locator("dd p").first()).toHaveText(
       "-36.8523, 174.7691",
     );
     const checkInLink = checkInRow.getByRole("link", { name: "Open in Maps" });
@@ -12146,19 +12165,101 @@ test.describe.serial("主链路", () => {
       locationCard.getByText("Location not provided"),
     ).toHaveCount(0);
 
-    // 票面验收 2：375 宽截图一张（写法同 #1056 的 390 宽截图：记下原视口
-    // → 改宽 → 截图 → finally 恢复）。先滚到定位区块，截图里才看得到它。
-    const originalViewport = page.viewportSize();
-    await page.setViewportSize({ width: 375, height: 812 });
+    // #1902：Job 没有门牌级坐标，两行各显示按城区中心点的估算文案，没有
+    // Location Mismatch 标记；#1523 的「Open in Maps」链接仍在（上面已
+    // 各断言一次）。行可见后再断言没有标记，否定断言才不会空过（#1101）。
+    const checkInDistance = checkInRow.getByText(
+      `about ${checkInKm} km (estimated by suburb)`,
+      { exact: true },
+    );
+    const completionDistance = completionRow.getByText(
+      `about ${completionKm} km (estimated by suburb)`,
+      { exact: true },
+    );
+    await expect(checkInDistance).toHaveCount(1);
+    await expect(completionDistance).toHaveCount(1);
+    await expect(checkInDistance).toBeVisible();
+    await expect(completionDistance).toBeVisible();
+    await expect(
+      locationCard.getByText("Location Mismatch"),
+    ).toHaveCount(0);
+    await fullPageScreenshot(
+      page,
+      "test-results/operator-1902-dispute-location-check-desktop-en.png",
+    );
+
+    // zh-CN：同一页两行显示中文估算文案，页面不出现英文 Location
+    // Mismatch；finally 里切回 en。切换语言是整页导航：行标签变成
+    //「到场签到 / 完工」，要按中文标签重新定位（上面的 checkInRow 锁的是
+    // 英文 dt 文本，切语言后查不到）。
+    const evidenceUrl = `/operator/disputes/${assignment.id}`;
     try {
-      await locationCard.scrollIntoViewIfNeeded();
-      await page.screenshot({
-        path: "test-results/operator-1523-dispute-location-375.png",
-      });
-    } finally {
-      if (originalViewport) {
+      await switchLang(page, "zh-CN", evidenceUrl);
+      await expect(
+        page.getByRole("heading", { level: 1, name: "E2E dispute location job" }),
+      ).toBeVisible();
+      const zhLocationCard = page
+        .getByRole("heading", { name: "定位", exact: true })
+        .locator("..");
+      await expect(zhLocationCard).toHaveCount(1);
+      const zhCheckInRow = zhLocationCard
+        .locator("dt", { hasText: /^到场签到$/ })
+        .locator("..");
+      const zhCompletionRow = zhLocationCard
+        .locator("dt", { hasText: /^完工$/ })
+        .locator("..");
+      await expect(zhCheckInRow).toHaveCount(1);
+      await expect(zhCompletionRow).toHaveCount(1);
+      const zhCheckInDistance = zhCheckInRow.getByText(
+        `约 ${checkInKm} 公里（按城区估算）`,
+        { exact: true },
+      );
+      const zhCompletionDistance = zhCompletionRow.getByText(
+        `约 ${completionKm} 公里（按城区估算）`,
+        { exact: true },
+      );
+      await expect(zhCheckInDistance).toHaveCount(1);
+      await expect(zhCompletionDistance).toHaveCount(1);
+      await expect(zhCheckInDistance).toBeVisible();
+      await expect(zhCompletionDistance).toBeVisible();
+      await expect(page.locator("body")).not.toContainText("Location Mismatch");
+
+      // 票面验收 2（#1523、#1902）：375 宽整页截图（fullPageScreenshot），
+      // 距离行一行排下、页面没有横向滚动（写法同 #1901 的 375 断言）。
+      const originalViewport = page.viewportSize();
+      if (!originalViewport) {
+        throw new Error("operatorPage 需要固定视口：viewportSize() 为空");
+      }
+      await page.setViewportSize({ width: 375, height: 812 });
+      try {
+        await expect(zhCheckInDistance).toBeVisible();
+        await expect(zhCompletionDistance).toBeVisible();
+        const fits = await zhCheckInDistance.evaluate((el) => {
+          const card = el.closest(".bg-card");
+          if (!card) return false;
+          const r = el.getBoundingClientRect();
+          const c = card.getBoundingClientRect();
+          return (
+            el.scrollWidth <= el.clientWidth &&
+            r.left >= c.left &&
+            r.right <= c.right
+          );
+        });
+        expect(fits).toBe(true);
+        expect(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= window.innerWidth,
+          ),
+        ).toBe(true);
+        await fullPageScreenshot(
+          page,
+          "test-results/operator-1902-dispute-location-check-375-zh-CN.png",
+        );
+      } finally {
         await page.setViewportSize(originalViewport);
       }
+    } finally {
+      await switchLang(page, "en", evidenceUrl);
     }
   });
 
@@ -14251,6 +14352,99 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
     } finally {
       await page.context().close();
+    }
+  });
+
+  // Requester 详情页的取货 / 送达地址（#1911，#1890 拆 1/2）：时间窗口卡
+  // 之后的地址卡，送货单两行（取货 + 送达），非送货单只有「地址」一行；zh-CN
+  // 标签是「取货地址」「送达地址」「地址」。坐标是隐私数据（ADR 0017）：页面 HTML
+  // 与 .data 里都没有坐标字段名，也没有该 Job 自己的坐标数值。放在最后：
+  // 新发两张 requester-1 的单，不改坏前面按条数断言的列表用例。
+  test("Requester 详情页地址卡：送货单显示取货与送达地址，非送货单只有「地址」一行，zh-CN 标签，页面与 .data 不含坐标（#1911）", async () => {
+    const deliveryJob = await publishE2eJob(
+      "requester-1",
+      "E2E requester address delivery job",
+      "delivery",
+    );
+    const plainJob = await publishE2eJob(
+      "requester-1",
+      "E2E requester address plain job",
+    );
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+
+    // 地址行：<p>标签<span>地址</span></p>，同一张卡里。
+    const addressRow = (label: string) =>
+      requester.locator("p").filter({
+        has: requester.locator("span"),
+        hasText: new RegExp(`^${label}`),
+      });
+
+    const deliveryUrl = `/requester/jobs/${deliveryJob.id}`;
+    await requester.goto(deliveryUrl);
+    const pickupRow = addressRow("Pick-up address");
+    const dropoffRow = addressRow("Drop-off address");
+    await expect(pickupRow).toHaveCount(1);
+    await expect(pickupRow.locator("span")).toHaveText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    await expect(dropoffRow).toHaveCount(1);
+    await expect(dropoffRow.locator("span")).toHaveText(
+      "128 Ponsonby Road, Ponsonby, Auckland, 1011",
+    );
+    // 两行在同一张卡里（地址卡唯一）。
+    await expect(
+      pickupRow.locator("xpath=..").locator("p"),
+    ).toHaveCount(2);
+
+    // 坐标不下发：HTML 与 .data 都没有坐标字段名，也没有该 Job 的坐标值。
+    const coords = [
+      deliveryJob.addressLat,
+      deliveryJob.addressLng,
+      deliveryJob.dropoffLat,
+      deliveryJob.dropoffLng,
+    ].filter((v): v is number => typeof v === "number");
+    const html = await requester.content();
+    const dataText = await (
+      await requester.request.get(`${deliveryUrl}.data`)
+    ).text();
+    expect(dataText).toContain("1 Smoke Test Lane, Mount Wellington");
+    for (const text of [html, dataText]) {
+      expect(text).not.toMatch(/(address|dropoff)(Lat|Lng)/);
+      for (const value of coords) {
+        expect(text).not.toContain(String(value));
+      }
+    }
+
+    // 非送货单：取货行在，送达行没有（取货行已断言唯一再做否定断言）。
+    const plainUrl = `/requester/jobs/${plainJob.id}`;
+    // 非送货类没有「取货」，标签是「Address」。
+    await requester.goto(plainUrl);
+    const plainRow = addressRow("Address");
+    await expect(plainRow).toHaveCount(1);
+    await expect(plainRow.locator("span")).toHaveText(
+      "1 Smoke Test Lane, Mount Wellington, Auckland, 1060",
+    );
+    await expect(pickupRow).toHaveCount(0);
+    await expect(dropoffRow).toHaveCount(0);
+
+    // zh-CN：标签换成「取货地址」「送达地址」；finally 切回 en。
+    try {
+      await switchLang(requester, "zh-CN", deliveryUrl);
+      await expect(addressRow("取货地址")).toHaveCount(1);
+      await expect(addressRow("送达地址")).toHaveCount(1);
+      await expect(addressRow("送达地址").locator("span")).toHaveText(
+        "128 Ponsonby Road, Ponsonby, Auckland, 1011",
+      );
+      await requester.goto(plainUrl);
+      await expect(addressRow("地址")).toHaveCount(1);
+      await expect(addressRow("取货地址")).toHaveCount(0);
+      await expect(addressRow("送达地址")).toHaveCount(0);
+    } finally {
+      await switchLang(requester, "en", plainUrl);
     }
   });
 });

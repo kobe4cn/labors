@@ -2,6 +2,7 @@
 // Job，重复执行幂等；缺种子账号时报错。
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { beforePhotoRefsOf } from "../core/before-photos";
 import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
 import {
   FakeClock,
@@ -163,6 +164,37 @@ describe("seedDemo", () => {
     expect(
       jobs.some((job) => (job.requiredEquipment ?? []).length > 0),
     ).toBe(true);
+  });
+
+  it("签到、完工与打回照片写入都带 contentType image/png 且字节非空（#1406）", async () => {
+    const repo = await seededRepo();
+    const photos = new InMemoryPhotoStore();
+
+    await seedDemo(repo, photos, NOW);
+
+    // 遍历演示 Assignment 的全部照片 ref：Before Photo（新旧两列合并）、
+    // 完工证据、打回照片。裸字节写入不带 contentType（putPhoto 只对对象
+    // 形式过白名单后存储），这里逐张断言存储里的类型与非空字节。
+    const beforeRefs: string[] = [];
+    const evidenceRefs: string[] = [];
+    const rejectionRefs: string[] = [];
+    for (const assignment of await repo.listAssignments()) {
+      beforeRefs.push(...beforePhotoRefsOf(assignment));
+      if (assignment.evidence !== undefined) {
+        evidenceRefs.push(...assignment.evidence.photoRefs);
+      }
+      for (const rejection of assignment.rejections) {
+        rejectionRefs.push(...rejection.photoRefs);
+      }
+    }
+    // 防空遍历空过：Before Photo 与完工证据至少各有 1 张。
+    expect(beforeRefs.length).toBeGreaterThan(0);
+    expect(evidenceRefs.length).toBeGreaterThan(0);
+    for (const ref of [...beforeRefs, ...evidenceRefs, ...rejectionRefs]) {
+      const photo = await photos.get(ref);
+      expect(photo?.contentType).toBe("image/png");
+      expect(photo?.data.length ?? 0).toBeGreaterThan(0);
+    }
   });
 
   it("worker-1 可抢列表里有一张 Mount Wellington 的普通单（非送货），可见且带大约距离（#1828 验收）", async () => {
