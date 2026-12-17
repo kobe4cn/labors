@@ -11,8 +11,7 @@
 // 首提与返工重交 → evidenceSubmitted；状态不对 → 409 不抛（不回显 Core
 // 的英文 message）；定位非法 → 400、响应不含提交的 lat 且不进日志（定位
 // 是隐私数据）；跨站 POST → 403 且不动状态（#226）。照片证据被拒
-// （#404）：Core 抛 EvidenceRejectedError → 400 照片字段错误（命令层
-// 还不会抛，用 spyOn 注入）。
+// （#404）：Core 抛 EvidenceRejectedError → 400 照片字段错误。
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // requester.jobs.$jobId.test.ts）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -167,12 +166,19 @@ const DELIVERY_JOB_SEED = {
 };
 
 /** worker-1 已抢走的单（直接走 repo.claimJob）：返回 {job, assignment}；
- *  delivery 时带 delivery 快照与送货字段（#690 的送货单种子）。 */
-async function seedGrabbedAssignment(options: { delivery?: boolean } = {}) {
+ *  delivery 时带 delivery 快照与送货字段（#690 的送货单种子）；coords
+ *  透传给 seedOpenJob（#1903 的带精确坐标种子）。 */
+async function seedGrabbedAssignment(options: {
+  delivery?: boolean;
+  coords?: NonNullable<Parameters<typeof seedOpenJob>[2]>["coords"];
+} = {}) {
   const job = await seedOpenJob(
     workerRouteState.repo!,
     options.delivery ? snapshotOfPreset("delivery") : undefined,
-    options.delivery ? { delivery: DELIVERY_JOB_SEED } : {},
+    {
+      ...(options.delivery ? { delivery: DELIVERY_JOB_SEED } : {}),
+      ...(options.coords === undefined ? {} : { coords: options.coords }),
+    },
   );
   const assignment = await workerRouteState.repo!.claimJob(
     job.id,
@@ -203,12 +209,18 @@ const withCapture = (data: Uint8Array | string) => ({
  */
 async function seedAcceptedAssignment(
   marketplace: Marketplace,
-  options: { delivery?: boolean } = {},
+  options: {
+    delivery?: boolean;
+    coords?: NonNullable<Parameters<typeof seedOpenJob>[2]>["coords"];
+  } = {},
 ) {
   const job = await seedOpenJob(
     workerRouteState.repo!,
     snapshotOfPreset(options.delivery ? "delivery" : "moving"),
-    options.delivery ? { delivery: DELIVERY_JOB_SEED } : {},
+    {
+      ...(options.delivery ? { delivery: DELIVERY_JOB_SEED } : {}),
+      ...(options.coords === undefined ? {} : { coords: options.coords }),
+    },
   );
   const grabbed = await marketplace.grab("worker-1", job.id);
   await atCheckInOpen(workerRouteState.clock!, job, () =>
@@ -1339,6 +1351,154 @@ describe("/worker/assignments/:assignmentId loader：在地图中打开（#1522�
       pickupMapUrl: null,
       dropoffMapUrl: null,
     });
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：提交前定位核对的对比点（#1903）", () => {
+  // 测试坐标任取（不与种子地址的 suburb 中心点对齐也无所谓：下发只看
+  // 精确坐标存在与否，距离计算在浏览器端）。
+  const PICKUP_COORDS = { lat: -36.8985, lng: 174.9033 };
+  const DROPOFF_COORDS = { lat: -36.8572, lng: 174.7628 };
+
+  type Targets = {
+    checkInTarget: { lat: number; lng: number } | null;
+    evidenceTarget: { lat: number; lng: number } | null;
+  };
+  type AssignmentLoader = Awaited<ReturnType<typeof loadAssignment>>["loader"];
+
+  /** 带给定会话读一次 loader，只取两个对比点（每个用例只
+   *  loadAssignment 一次：resetModules 后路由模块另起一份实例）。 */
+  async function targetsOf(
+    loader: AssignmentLoader,
+    cookie: string,
+    assignmentId: string,
+  ): Promise<Targets> {
+    const result = (await loader(
+      assignmentLoaderArgs(assignmentId, { Cookie: cookie }),
+    )) as Targets;
+    return {
+      checkInTarget: result.checkInTarget,
+      evidenceTarget: result.evidenceTarget,
+    };
+  }
+
+  it("grabbed 施工单带精确坐标：Check-in 与完工都下发取货（Job 地址）坐标", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment({
+      coords: { addressLat: PICKUP_COORDS.lat, addressLng: PICKUP_COORDS.lng },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    expect(await targetsOf(loader, cookie, assignment.id)).toEqual({
+      checkInTarget: PICKUP_COORDS,
+      evidenceTarget: PICKUP_COORDS,
+    });
+  });
+
+  it("grabbed 送货单带两组坐标：Check-in（取货）下发取货坐标、完工下发送达坐标", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment({
+      delivery: true,
+      coords: {
+        addressLat: PICKUP_COORDS.lat,
+        addressLng: PICKUP_COORDS.lng,
+        dropoffLat: DROPOFF_COORDS.lat,
+        dropoffLng: DROPOFF_COORDS.lng,
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    expect(await targetsOf(loader, cookie, assignment.id)).toEqual({
+      checkInTarget: PICKUP_COORDS,
+      evidenceTarget: DROPOFF_COORDS,
+    });
+  });
+
+  it("accepted：两个对比点都是 null（restricted 裁剪），响应里没有坐标", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace, {
+      coords: {
+        addressLat: PICKUP_COORDS.lat,
+        addressLng: PICKUP_COORDS.lng,
+        dropoffLat: DROPOFF_COORDS.lat,
+        dropoffLng: DROPOFF_COORDS.lng,
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as Targets & Record<string, unknown>;
+
+    expect(result.checkInTarget).toBe(null);
+    expect(result.evidenceTarget).toBe(null);
+    expect(JSON.stringify(result)).not.toContain(String(PICKUP_COORDS.lat));
+    expect(JSON.stringify(result)).not.toContain(String(DROPOFF_COORDS.lat));
+  });
+
+  it("Job 没存精确坐标：两个对比点都是 null（只有 suburb 估算不核对）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    expect(await targetsOf(loader, cookie, assignment.id)).toEqual({
+      checkInTarget: null,
+      evidenceTarget: null,
+    });
+  });
+});
+
+// 带对比点的水合形状渲染（#1903）：SSR 不体现核对行为（弹框只在采集
+// 回调里开，e2e 覆盖），这里锁的是页面吃下新 loaderData 字段后照常
+// 渲染——施工单、送货单两种对比点各渲染一次，Acceptance 后两个表单
+// 都不出现。按钮按元素断言（buttonTagsByName），不在整段 HTML 里搜词。
+describe("/worker/assignments/:assignmentId 页面：定位核对的对比点（#1903）", () => {
+  const TARGET = { lat: -36.8985, lng: 174.9033 };
+
+  it("grabbed 施工单带对比点：签到表单照常渲染、按钮可用，完工表单不出现", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      checkInTarget: TARGET,
+      evidenceTarget: TARGET,
+    });
+
+    const checkIn = buttonTagsByName(html, "Check in");
+    expect(checkIn).toHaveLength(1);
+    expect(checkIn[0]).not.toMatch(/\bdisabled/);
+    expect(buttonTagsByName(html, "Submit evidence")).toHaveLength(0);
+  });
+
+  it("grabbed 送货单带对比点：按钮是取货文案（Check-in 就是取货）", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      isDelivery: true,
+      checkInTarget: TARGET,
+      evidenceTarget: TARGET,
+    });
+
+    expect(buttonTagsByName(html, "Pick up")).toHaveLength(1);
+    expect(buttonTagsByName(html, "Check in")).toHaveLength(0);
+  });
+
+  it("accepted（对比点是 null）：签到与完工表单都不渲染", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      checkInTarget: null,
+      evidenceTarget: null,
+    });
+
+    expect(buttonTagsByName(html, "Check in")).toHaveLength(0);
+    expect(buttonTagsByName(html, "Submit evidence")).toHaveLength(0);
   });
 });
 
@@ -3620,7 +3780,7 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(await assignmentStatus(grabbed.id)).toBe("evidenceSubmitted");
   });
 
-  it("2 个文件只有 1 个 photoCapturedAt：真实 Core 判 capturedAtMissing，400、状态不推进（#666）", async () => {
+  it("2 个文件只有 1 个 photoCapturedAt：真实 Core 判 capturedAtMissing，400、不进日志、状态不推进（#666）", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
@@ -3649,19 +3809,35 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
       String(workerRouteState.clock!.now().getTime()),
     );
 
-    const result = (await action(
-      assignmentActionArgs(grabbed.id, fd, { Cookie: cookie }),
-    )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
+    // 被拒的证据不进日志（拍摄时间是隐私数据，#49）：三个 spy 逐个断言，
+    // 断言放 try 里、mockRestore 放 finally 里，断言失败也要还原。
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    try {
+      const result = (await action(
+        assignmentActionArgs(grabbed.id, fd, { Cookie: cookie }),
+      )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
 
-    expect(result.init.status).toBe(400);
-    expect(result.data.fieldErrors.photo).toBe("capturedAtMissing");
-    expect(JSON.stringify(result)).not.toContain("capture time");
-    // 失败路径无副作用：状态停在 checkedIn。
-    expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.photo).toBe("capturedAtMissing");
+      expect(JSON.stringify(result)).not.toContain("capture time");
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      // 失败路径无副作用：状态停在 checkedIn。
+      expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
   });
 
   it.each(["capturedOutOfWindow", "capturedAtMissing"] as const)(
-    "Core 拒绝完工证据（%s）：400 照片字段错误、不推进（#404）",
+    "Core 拒绝完工证据（%s）：400 照片字段错误、不进日志、不推进（#404）",
     async (code) => {
       const { action, commitLogin, marketplace } = await loadAssignment();
       await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -3677,7 +3853,13 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
         "submitCompletionEvidence",
         code,
       );
-      // mock 模块对象跨 resetModules 复用：断言失败也要还原。
+      // 被拒的证据不进日志（拍摄时间是隐私数据，#49），写法与签到那组
+      // 一致：mock 模块对象跨 resetModules 复用，断言失败也要还原。
+      const spies = [
+        vi.spyOn(console, "log"),
+        vi.spyOn(console, "error"),
+        vi.spyOn(console, "warn"),
+      ];
       try {
         const result = (await action(
           assignmentActionArgs(grabbed.id, evidenceForm(), { Cookie: cookie }),
@@ -3687,9 +3869,15 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
         expect(result.init.status).toBe(400);
         expect(result.data.fieldErrors.photo).toBe(code);
         expect(JSON.stringify(result)).not.toContain("capture time");
+        for (const spy of spies) {
+          expect(spy).not.toHaveBeenCalled();
+        }
         // 失败路径无副作用：状态停在 checkedIn。
         expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
       } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
         restore();
       }
     },
@@ -5423,6 +5611,10 @@ function renderPage(
     canCheckIn?: boolean;
     /** #1619 可签到时间文本（loader 下发的展示串）；缺省 "8:00 am"。 */
     checkInOpensAtText?: string;
+    /** #1903 提交前定位核对的对比点：loader 只在 Worker 看得到完整地址
+     *  且 Job 存了精确坐标时下发；缺省 null（旧用例不核对）。 */
+    checkInTarget?: { lat: number; lng: number } | null;
+    evidenceTarget?: { lat: number; lng: number } | null;
     actionData?: unknown;
   },
 ): string {
@@ -5485,6 +5677,9 @@ function renderPage(
             // #1619 签到开放判定（缺省已开放，旧用例按钮可用、无提示）。
             canCheckIn: hydration.canCheckIn ?? true,
             checkInOpensAtText: hydration.checkInOpensAtText ?? "8:00 am",
+            // #1903 提交前定位核对的对比点（缺省 null，旧用例不核对）。
+            checkInTarget: hydration.checkInTarget ?? null,
+            evidenceTarget: hydration.evidenceTarget ?? null,
           },
         },
         actionData: { page: hydration.actionData },
@@ -5602,16 +5797,15 @@ describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", ()
 });
 
 /**
- * 页面把 fieldErrors.photo 渲染成照片字段下的就近错误（#404）：命令层
- * 还不会抛 EvidenceRejectedError，运行中的服务造不出这个状态，用
- * createRoutesStub 的 hydrationData 直接注入 actionData 锁住渲染路径
- * （写法源自 app/root.render.test.tsx）。
+ * 页面把 fieldErrors.photo 渲染成照片字段下的就近错误（#404）：错误码
+ * 本身已由 action 的单测锁住（真实 Core 会抛，上面那组用 reject
+ * 注入），这里用 createRoutesStub 的 hydrationData 直接注入 actionData，
+ * 只锁渲染路径，不依赖真跑 action（写法源自 app/root.render.test.tsx）。
  */
 describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段错误文案", () => {
 
   it.each([
-    // tooFew 出现在签到表单（Check-in 张数规则后面的票加）；完工张数
-    // 已由 Core 检查（#405）。
+    // tooFew 出现在签到表单（#408）；完工张数已由 Core 检查（#405）。
     ["grabbed", "zh-CN", "tooFew", "照片张数不够，请按本类目要求补拍。"],
     // 拍摄时间两类出现在完工表单。
     [

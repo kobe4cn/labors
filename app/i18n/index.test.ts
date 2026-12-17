@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { PRESET_CATEGORIES } from "~/core/category";
+import { ZH_CN_KEPT_ENGLISH } from "./terms";
 
 import { allMaliciousStrings, nonStrings } from "../test/malicious-inputs";
 import {
@@ -244,7 +245,12 @@ describe("i18n 字典", () => {
       key.startsWith("worker."),
     );
     expect(scoped.length).toBeGreaterThan(0);
-    for (const [key, message] of scoped) {
+    for (const [key, raw] of scoped) {
+      // 保留英文的专有词（terms.ts ZH_CN_KEPT_ENGLISH，如 Auto-Grab Rule）先剔掉再扫。
+      const message = ZH_CN_KEPT_ENGLISH.reduce(
+        (text, term) => text.split(term).join(" "),
+        raw,
+      );
       expect(message, `${key} 仍含英文术语`).not.toMatch(
         /\b(jobs?|workers?|requesters?|operators?|assignments?|grab(?:s|bed|bing)?|payouts?|check-?ins?)\b/i,
       );

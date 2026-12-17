@@ -69,3 +69,39 @@ export function headingTagsByName(
 export function formTags(html: string): string[] {
   return html.match(/<form\b[^>]*>/g) ?? [];
 }
+
+/** 代替 Testing Library 的 getByLabelText(label) 再取 accessible description：
+ *  找文字等于 label 的 <label for>，按 for 找到控件，把控件 aria-describedby
+ *  指向的各元素文字（去掉子标记、trim）用空格拼起来返回。找不到 label 或控件
+ *  返回 undefined；控件没有 aria-describedby 返回 ""。React 的 useId 形如
+ *  `_R_xx_`，不含正则特殊字符以外的需要转义的字符，按字面量匹配。可访问名的
+ *  限制同 linkHrefsByName（name 里不要写会被 HTML 转义的字符）。 */
+export function descriptionByLabel(
+  html: string,
+  label: string,
+): string | undefined {
+  let id: string | undefined;
+  for (const match of html.matchAll(/<label\b([^>]*)>([\s\S]*?)<\/label>/g)) {
+    if (match[2]!.replace(/<[^>]+>/g, "").trim() === label) {
+      id = /\bfor="([^"]*)"/.exec(match[1]!)?.[1];
+      break;
+    }
+  }
+  if (id === undefined) return undefined;
+  const control = [...html.matchAll(/<(input|select|textarea)\b[^>]*>/g)].find(
+    (m) => m[0].includes(`id="${id}"`),
+  );
+  if (control === undefined) return undefined;
+  const describedBy = /aria-describedby="([^"]*)"/.exec(control[0])?.[1];
+  if (describedBy === undefined) return "";
+  return describedBy
+    .split(/\s+/)
+    .map((descId) => {
+      const el = new RegExp(
+        `<(\\w+)\\b[^>]*\\bid="${descId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"[^>]*>([\\s\\S]*?)</\\1>`,
+      ).exec(html);
+      return el ? el[2]!.replace(/<[^>]+>/g, "").trim() : "";
+    })
+    .filter((s) => s !== "")
+    .join(" ");
+}

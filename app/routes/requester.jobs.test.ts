@@ -594,6 +594,43 @@ describe("/requester/jobs loader：待付款 / 支付失败的单金额取付款
     expect(data.rows).toHaveLength(1);
     expect(paymentsSpy).toHaveBeenCalledTimes(0);
   });
+
+  it("隐藏过的支付失败单不再列出，未隐藏的照常列出，recover 转回 open 后重新出现（#1413）", async () => {
+    const { requesterJobs, cookie } = await loginWithPersonalJob();
+    const repo = state.repo!;
+    // 未隐藏的支付失败单：作为否定断言的对照，先证明它能列出。
+    const failed = await saveAwaitingPaymentJob("requester-1", 30_000, 1_500);
+    await repo.settleJobPayment(failed.id, "failed", []);
+    // 要隐藏的支付失败单（造法同 repository-contract：先绑 intent，再
+    // 结算成 failed，之后隐藏、最后 recover）。
+    const hidden = await saveAwaitingPaymentJob("requester-1", 35_000, 1_750);
+    await repo.setJobPaymentIntent(hidden.id, "pi_recover_1413");
+    await repo.settleJobPayment(hidden.id, "failed", []);
+
+    const load = async () =>
+      (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }),
+      )) as { rows: Array<{ id: string; status: string }> };
+
+    const before = await load();
+    expect(before.rows.some((row) => row.id === failed.id)).toBe(true);
+    expect(before.rows.some((row) => row.id === hidden.id)).toBe(true);
+
+    await repo.hideFailedJob(hidden.id, new Date("2027-01-06T00:00:00Z"));
+
+    const afterHide = await load();
+    // 未隐藏的支付失败单照常出现；隐藏过的消失。
+    expect(afterHide.rows.some((row) => row.id === failed.id)).toBe(true);
+    expect(afterHide.rows.some((row) => row.id === hidden.id)).toBe(false);
+
+    // 晚到的成功 webhook：recover 把单转回 open（hiddenAt 不清），
+    // 状态不再是 paymentFailed，重新出现在列表里。
+    expect(
+      await repo.recoverFailedJobPayment(hidden.id, "pi_recover_1413", []),
+    ).toBe(true);
+    const afterRecover = await load();
+    expect(afterRecover.rows.some((row) => row.id === hidden.id)).toBe(true);
+  });
 });
 
 describe("/requester loader：入口 302 到 /requester/jobs", () => {
