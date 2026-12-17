@@ -1295,8 +1295,12 @@ export function validateClaimDescription(input: unknown): LocalizedText {
 
 export interface WarrantyClaimsDeps {
   clock: Clock;
-  /** 质保判断要读 Assignment（状态、双方、acceptedAt）和 Job（Category 快照）；#458 指派要校验被指派者（getUser）。 */
-  repo: Pick<Repository, "getAssignment" | "getJob" | "getUser">;
+  /**
+   * 质保判断要读 Assignment（状态、双方、acceptedAt）和 Job（Category
+   * 快照）；#458 指派要校验被指派者（getUser）；#1961 另派不派给被
+   * Ban 的 Worker（activeBanFor，到期时间 ≤ now 算未 Ban）。
+   */
+  repo: Pick<Repository, "getAssignment" | "getJob" | "getUser" | "activeBanFor">;
   store: WarrantyClaimStore;
   /** 质保期 Dispute 说明所附照片的上传（#1334）：与 marketplace 共用同一个照片存储。 */
   photos: PhotoStore;
@@ -1370,7 +1374,8 @@ export interface WarrantyClaims {
    *（返修费在 Requester 确认后入账，4b）。返修费由 Operator 填写
    *（「元」的十进制字符串，复用 parseGuaranteeAmount），上限与 Guarantee
    * 退款同一算法：workerPayableOnAcceptance(job.price,
-   * assignment.variations)。
+   * assignment.variations)。被指派者当前被 Ban（#1961，到期时间
+   * ≤ now 算未 Ban）时抛 WarrantyRepairWorkerError，理由不进错误信息。
    */
   assignRepair(
     operatorId: string,
@@ -1790,6 +1795,13 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
           workerId,
           `has role ${assignee.role}`,
         );
+      }
+      // 被 Ban 的 Worker 不能接另派返修（#1961，#1493 决定 7）：生效中
+      // 的 Ban 就拒（到期时间 ≤ now 算未 Ban，到期或解除后照常可指派）。
+      // Ban 理由不进错误信息（不给 Operator 显示理由），沿用同一个错误
+      // 类型，路由按 workerId 字段错误提示。
+      if ((await repo.activeBanFor(workerId, clock.now())) !== null) {
+        throw new WarrantyRepairWorkerError(workerId, "is banned");
       }
       // 校验全部完成后才写库（同 guarantee）：单 Job 上限同一算法、
       // fail-closed；累计上限（已赔 / 已出资 + 进行中占用 + 本次 ≤ 上限）

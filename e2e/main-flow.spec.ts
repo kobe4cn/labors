@@ -1891,6 +1891,16 @@ test.describe.serial("主链路", () => {
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
+  // #1435（#1128 拆 4/4）：以 Organization 名义发布被拒（403 / 400 / 409）
+  // 与扣款失败（402）回主表单显示统一的 Alert。e2e 跑生产构建、收款关闭，
+  // intent=publish 在进命令层之前就返回 503（见上面 #1434 的用例），走不到
+  // 这些提示；沙箱 dev 服务（假 Stripe key、测试收款）下的 409 截图见该票
+  // 的 .browser-check，其余由 requester.jobs.new.test.ts 与
+  // requester.jobs.new.render.test.tsx 覆盖。主链路接上收款网关后补成真实
+  // 步骤：选 Demo Organization Ltd（没绑付款方式）发布 → 仍在发布页，顶部
+  // Alert「这个 Organization 还没有绑定付款方式，请联系管理员」，标题回填。
+  test.fixme("发布页：以 Organization 名义发布被拒时回主表单显示统一提示（#1435，需要在线支付网关）", async () => {});
+
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1");
