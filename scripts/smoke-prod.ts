@@ -859,6 +859,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker/assignments",
       "/worker/assignments/x",
       "/worker/me",
+      // Worker 的 Auto-Grab Rule 设置页（#1907）。
+      "/worker/me/auto-grab",
       "/worker/credentials",
       // Worker 的通知列表页（#654）。
       "/worker/notifications",
