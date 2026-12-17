@@ -7,7 +7,9 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # PR 上新推送取消旧运行；main 上不取消，否则连续合并时前一次的全量
+  # mutation 会被打断，出问题时难定位是哪个 PR 引入的。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # 只拉代码与跑测试，不给任何写权限（#1713 验收建议）。
 permissions:
@@ -88,10 +90,13 @@ jobs:
   # 分数），所以不需要 PG service，也不设 DATABASE_URL。与 check 并行。
   #
   # 全量跑一次约 15 分钟，是 CI 最长的一环。PR 上只在可能影响分数的改动
-  # 时才跑：mutate 范围内的文件（app/auth、stripe-config）、它们的测试、
-  # 共用恶意输入用例、Stryker / vitest 配置、依赖与本工作流。push 到 main
-  # 一律全量跑，兜住「别处测试被删、分数下降」这类 PR 上漏掉的情况。
-  # 不是 required check，跳过时作业照样显示通过。
+  # 时才跑：mutate 范围内的文件（app/auth、stripe-config）、共用恶意输入
+  # 用例、Stryker / vite / tsconfig 配置、依赖与本工作流，以及改到的、
+  # import 了 auth 或 stripe-config 的测试文件（Stryker 的 related 会把它们
+  # 拉进来杀变异体）。没覆盖的是 mutate 文件的下游依赖（app/core 等）：
+  # 这类改动在 PR 上跳过，靠 push 到 main 一律全量跑兜底。
+  # 不是 required check，跳过时作业照样显示通过；以后若改成 required，
+  # 要重新评估这里的跳过。
   mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -99,21 +104,25 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          fetch-depth: 0
+          fetch-depth: 2
 
       - name: 判断是否需要跑变异测试
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          changed=$(git diff --name-only "$BASE_SHA"...HEAD)
+          # PR 事件的 HEAD 是合并提交，第一个父提交就是 base。--no-renames
+          # 让改名同时列出旧路径（app/auth 挪走也算）。
+          changed=$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)
           echo "$changed"
-          if echo "$changed" | grep -qE '^(app/auth/|app/payments/stripe-config|app/test/malicious-inputs|stryker\.config\.mjs$|vitest\.config|vite\.config\.ts$|package(-lock)?\.json$|\.github/workflows/ci\.yml$)'; then
+          related=$(echo "$changed" | grep -E '\.test\.tsx?$' | while read -r f; do
+            [ -f "$f" ] && grep -lE "auth/|stripe-config" "$f" || true
+          done)
+          if [ -n "$related" ] || echo "$changed" | grep -qE '^(app/auth/|app/payments/stripe-config|app/test/malicious-inputs|stryker\.config\.mjs$|vitest\.config|vite\.config\.ts$|tsconfig.*\.json$|package(-lock)?\.json$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
