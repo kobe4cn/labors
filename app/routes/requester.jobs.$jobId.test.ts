@@ -1382,6 +1382,165 @@ describe("/requester/jobs/:jobId loader：404", () => {
     expect(JSON.stringify(caught)).not.toContain("Not yours");
   });
 
+  // #1912：#1890 给详情页加了取货 / 送达地址，地址（ADR 0017 连坐标都是
+  // 隐私数据）只给有权的人看。别人的送货单带全套地址字段与坐标，页面请求
+  // 与 .data 请求走同一个 loader：都是与不存在的 id 逐字相同的 404
+  //（data(null, ...)），序列化后没有该单的街道与坐标数值。
+  it("别人的送货单（页面请求）：404，抛出的值里不含该单街道与坐标", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await repo.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's fridge delivery",
+      description: { text: "Not yours", lang: "en" },
+      price: 20000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((category) => category.id === "delivery")!,
+      ),
+      addressStreet: "77 Restricted Lane",
+      addressSuburb: "Grey Lynn",
+      addressCity: "Auckland",
+      addressPostcode: "1021",
+      dropoffStreet: "9 Private Way",
+      dropoffSuburb: "Remuera",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1050",
+      addressLat: -36.811111,
+      addressLng: 174.722222,
+      dropoffLat: -36.833333,
+      dropoffLng: 174.804444,
+    });
+    // 否定断言的前提（#1101）：库里确实存了取货 / 送达街道与四个坐标，
+    // fake 丢字段时下面的「不含」不会静默空过。
+    const stored = await repo.getJob(theirs.id);
+    expect(stored?.addressStreet).toBe("77 Restricted Lane");
+    expect(stored?.dropoffStreet).toBe("9 Private Way");
+    expect([
+      stored?.addressLat,
+      stored?.addressLng,
+      stored?.dropoffLat,
+      stored?.dropoffLng,
+    ]).toEqual([-36.811111, 174.722222, -36.833333, 174.804444]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(theirs.id, { Cookie: cookie }),
+      ),
+    );
+    const missing = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs("nonexistent", { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    // 与不存在的 id 是同一个响应（序列化后逐字相同），不区分两者。
+    const serialized = JSON.stringify(caught);
+    expect(serialized).toBe(JSON.stringify(missing));
+    expect(serialized).not.toContain("77 Restricted Lane");
+    expect(serialized).not.toContain("9 Private Way");
+    for (const value of [-36.811111, 174.722222, -36.833333, 174.804444]) {
+      expect(serialized).not.toContain(String(value));
+    }
+  });
+
+  it("别人的送货单（.data 请求）：同样 404，与不存在的 id 同响应，不含该单街道与坐标", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await repo.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's sofa delivery",
+      description: { text: "Not yours", lang: "en" },
+      price: 20000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((category) => category.id === "delivery")!,
+      ),
+      addressStreet: "41 Hidden Court",
+      addressSuburb: "Mount Albert",
+      addressCity: "Auckland",
+      addressPostcode: "1025",
+      dropoffStreet: "6 Secluded Rise",
+      dropoffSuburb: "Mission Bay",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1071",
+      addressLat: -36.855555,
+      addressLng: 174.716666,
+      dropoffLat: -36.822222,
+      dropoffLng: 174.827777,
+    });
+    const stored = await repo.getJob(theirs.id);
+    expect(stored?.addressStreet).toBe("41 Hidden Court");
+    expect(stored?.dropoffStreet).toBe("6 Secluded Rise");
+    expect([
+      stored?.addressLat,
+      stored?.addressLng,
+      stored?.dropoffLat,
+      stored?.dropoffLng,
+    ]).toEqual([-36.855555, 174.716666, -36.822222, 174.827777]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          theirs.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${theirs.id}.data`,
+        ),
+      ),
+    );
+    const missing = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          "nonexistent",
+          { Cookie: cookie },
+          "http://x/requester/jobs/nonexistent.data",
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    const serialized = JSON.stringify(caught);
+    expect(serialized).toBe(JSON.stringify(missing));
+    expect(serialized).not.toContain("41 Hidden Court");
+    expect(serialized).not.toContain("6 Secluded Rise");
+    for (const value of [-36.855555, 174.716666, -36.822222, 174.827777]) {
+      expect(serialized).not.toContain(String(value));
+    }
+  });
+
   it("不存在的 jobId：同样 404（jobs.id 是 text，任意字符串只是查不到）", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     await seedMyJob(workerRouteState.repo!);
@@ -1439,9 +1598,12 @@ describe("/requester/jobs/:jobId loader：404", () => {
     // 与不存在的 id 是同一个响应（序列化后逐字相同），不区分两者。
     expect(JSON.stringify(caught)).toBe(JSON.stringify(missing));
     expect(JSON.stringify(caught)).not.toContain("Garden tidy-up");
+    // #1912：seedOpenJob 的单自带取货地址，非成员拿 404 也拿不到地址。
+    expect(JSON.stringify(caught)).not.toContain("12 Main Street");
+    expect(JSON.stringify(caught)).not.toContain("Mt Wellington");
   });
 
-  it("非成员打开 Organization 的单（.data 请求）：同样 404，与不存在的 id 同响应", async () => {
+  it("非成员打开 Organization 的单（.data 请求）：同样 404，与不存在的 id 同响应，不含该单地址", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const { job } = await seedOrgJob(false);
     const cookie = await commitLogin(new Request("http://x/"), "requester-2");
@@ -1459,9 +1621,11 @@ describe("/requester/jobs/:jobId loader：404", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     expect(JSON.stringify(caught)).toBe(JSON.stringify(missing));
+    expect(JSON.stringify(caught)).not.toContain("12 Main Street");
+    expect(JSON.stringify(caught)).not.toContain("Mt Wellington");
   });
 
-  it("Member 打开 Organization 的单：正常返回该单内容与 Organization 名", async () => {
+  it("Member 打开 Organization 的单：正常返回该单内容、Organization 名与取货地址", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const { org, job } = await seedOrgJob(true);
     const cookie = await commitLogin(new Request("http://x/"), "requester-2");
@@ -1473,12 +1637,16 @@ describe("/requester/jobs/:jobId loader：404", () => {
       status: string;
       organizationName: string | null;
       jobPriceCents: number;
+      pickupAddress: string | null;
     };
 
     expect(data.title).toBe("Garden tidy-up");
     expect(data.status).toBe("open");
     expect(data.jobPriceCents).toBe(12000);
     expect(data.organizationName).toBe(org.name);
+    // #1912：Organization Member 代看（ADR 0007 走现有门）同样拿到地址行
+    //（seedOpenJob 的四字段按 ", " 拼好；非送货单没有送达地址）。
+    expect(data.pickupAddress).toBe("12 Main Street, Mt Wellington, Auckland, 1060");
   });
 
   it("admin 打开 Organization 的单：同样放行（本人不是 Job 的 requesterId）", async () => {
