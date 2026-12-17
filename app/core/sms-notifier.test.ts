@@ -526,9 +526,15 @@ describe("SmsNotifier（#647）", () => {
       jobId: "job-1",
       assignmentId: "a-1",
     });
+    // #1825 的开始后放弃：同样只写站内通知，不发短信（白名单不变）。
+    await h.notifier.publish("requester-1", {
+      kind: "assignmentAbandonedExpired",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
 
     expect(h.sms.sent).toEqual([]);
-    expect(h.inner.items).toHaveLength(11);
+    expect(h.inner.items).toHaveLength(12);
   });
 
   describe("短信侧失败不拖垮站内通知", () => {

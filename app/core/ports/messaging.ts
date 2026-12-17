@@ -42,7 +42,8 @@ export type NotificationEvent =
   | { kind: "disputeOpened"; jobId: string; assignmentId: string }
   | { kind: "disputeResolved"; jobId: string; assignmentId: string }
   | { kind: "credentialReviewed"; credentialId: string; verified: boolean }
-  | { kind: "assignmentAbandoned"; jobId: string; assignmentId: string };
+  | { kind: "assignmentAbandoned"; jobId: string; assignmentId: string }
+  | { kind: "assignmentAbandonedExpired"; jobId: string; assignmentId: string };
 
 /**
  * pickNotificationEvent 的字段校验（#1778）：缺字段或字段类型错时抛
@@ -173,6 +174,16 @@ export function pickNotificationEvent(
         verified: requireBoolean(event.kind, "verified", event.verified),
       };
     case "assignmentAbandoned":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+      };
+    case "assignmentAbandonedExpired":
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),

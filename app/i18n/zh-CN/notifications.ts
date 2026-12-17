@@ -43,6 +43,7 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.credentialReviewedVerified": "你的 Credential 已通过核验。",
   "notifications.event.credentialReviewedRejected": "你的 Credential 已被驳回，请更新后重新提交。",
   "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
+  "notifications.event.assignmentAbandonedExpired": "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",

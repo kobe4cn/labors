@@ -7595,7 +7595,8 @@ describePg("PostgresNotifier（#538）", () => {
         ('n-dr-null', 'u1', 'disputeResolved', '{"jobId":null,"assignmentId":"a-1"}'::jsonb, now()),
         ('n-cr-miss', 'u1', 'credentialReviewed', '{"credentialId":"cred-1"}'::jsonb, now()),
         ('n-cr-num', 'u1', 'credentialReviewed', '{"credentialId":42,"verified":true}'::jsonb, now()),
-        ('n-ab-num', 'u1', 'assignmentAbandoned', '{"jobId":"job-1","assignmentId":42}'::jsonb, now())`,
+        ('n-ab-num', 'u1', 'assignmentAbandoned', '{"jobId":"job-1","assignmentId":42}'::jsonb, now()),
+        ('n-abe-miss', 'u1', 'assignmentAbandonedExpired', '{"assignmentId":"a-1"}'::jsonb, now())`,
     );
 
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -7605,7 +7606,7 @@ describePg("PostgresNotifier（#538）", () => {
       ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
       // 日志只有行 id 和原因类别，不含 params 内容。各行同一 now() 插入，
       // 读回顺序不定，排序后比对。
-      expect(error).toHaveBeenCalledTimes(7);
+      expect(error).toHaveBeenCalledTimes(8);
       expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
         [
           "notification row n-vp-num: badParams",
@@ -7615,6 +7616,7 @@ describePg("PostgresNotifier（#538）", () => {
           "notification row n-cr-miss: badParams",
           "notification row n-cr-num: badParams",
           "notification row n-ab-num: badParams",
+          "notification row n-abe-miss: badParams",
         ].sort(),
       );
     } finally {
@@ -7636,6 +7638,7 @@ describePg("PostgresNotifier（#538）", () => {
       { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
       { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
       { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "assignmentAbandonedExpired", jobId: "job-1", assignmentId: "a-1" },
     ];
     for (const event of events) {
       await notifier.publish("u1", event);
@@ -7645,6 +7648,11 @@ describePg("PostgresNotifier（#538）", () => {
       (n) => n.event,
     );
     expect(written).toEqual([
+      {
+        kind: "assignmentAbandonedExpired",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
       { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
       { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
       { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },

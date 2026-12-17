@@ -75,6 +75,7 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "disputeOpened":
     case "disputeResolved":
     case "assignmentAbandoned":
+    case "assignmentAbandonedExpired":
       return event.jobId;
     case "chatMessage":
       return event.jobId;
@@ -112,6 +113,7 @@ function textFor(
     case "disputeOpened":
     case "disputeResolved":
     case "assignmentAbandoned":
+    case "assignmentAbandonedExpired":
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);

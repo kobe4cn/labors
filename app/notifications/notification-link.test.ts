@@ -132,6 +132,15 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-33");
   });
 
+  it("assignmentAbandonedExpired → /requester/jobs/:jobId（#1825）", () => {
+    const event: NotificationEvent = {
+      kind: "assignmentAbandonedExpired",
+      jobId: "j-34",
+      assignmentId: "a-34",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-34");
+  });
+
   it("variationResponded：Requester → null（回复结果只发给 Worker，#1778）", () => {
     const event: NotificationEvent = {
       kind: "variationResponded",
@@ -270,6 +279,15 @@ describe("notificationHref：Worker 的跳转表", () => {
       kind: "assignmentAbandoned",
       jobId: "j-25",
       assignmentId: "a-25",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
+  it("assignmentAbandonedExpired：Worker → null（放弃过期只发给 Requester，#1825）", () => {
+    const event: NotificationEvent = {
+      kind: "assignmentAbandonedExpired",
+      jobId: "j-26",
+      assignmentId: "a-26",
     };
     expect(notificationHref("worker", event)).toBeNull();
   });
@@ -439,5 +457,15 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         assignmentId: "a",
       }),
     ).toBe("notifications.event.assignmentAbandoned");
+  });
+
+  it("assignmentAbandonedExpired（#1825）", () => {
+    expect(
+      notificationTextKey({
+        kind: "assignmentAbandonedExpired",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.assignmentAbandonedExpired");
   });
 });
