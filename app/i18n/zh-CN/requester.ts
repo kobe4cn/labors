@@ -60,6 +60,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.address.incomplete":
     "没能自动补全地址，请手动填写缺少的部分。",
   "requester.postJob.address.suggestionsLabel": "候选地址",
+  // 送达候选列表的 aria-label（#1834）：不能含「候选地址」——Playwright
+  // 的 name 按子串匹配，含了会让取货列表的选择器撞上两个。
+  "requester.postJob.address.dropoffSuggestionsLabel": "送达地址候选",
   // 送货字段（#598）：Pickup Reference 按 GLOSSARY 译「提货单号」。
   "requester.postJob.field.dropoffStreet": "送达街道地址",
   "requester.postJob.field.dropoffSuburb": "送达城区",

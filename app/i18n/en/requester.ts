@@ -64,6 +64,9 @@ export default {
   "requester.postJob.address.incomplete":
     "We couldn't complete the address automatically. Please fill in the missing fields.",
   "requester.postJob.address.suggestionsLabel": "Address suggestions",
+  // 送达候选列表的 aria-label（#1834）：不能含 Address suggestions——
+  // Playwright 的 name 按子串匹配，含了会让取货列表的选择器撞上两个。
+  "requester.postJob.address.dropoffSuggestionsLabel": "Drop-off suggestions",
   // 送货字段（#598）：送达地址四字段的 label 与取货地址区分（watch-out：
   // 同名会让按 label 文本找元素的断言撞车）。
   "requester.postJob.field.dropoffStreet": "Drop-off street address",

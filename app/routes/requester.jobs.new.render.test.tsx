@@ -855,6 +855,92 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
   });
 });
 
+// #1834：送达地址与取货同一套联想补全（useAddressAutocomplete 的第二个
+// 实例）。交互没有 jsdom（#52 决定），只断静态渲染：送达街道也是
+// combobox、两组 listbox 的 id 不同；hidden 的 dropoffLookupId 只在
+// delivery 类渲染；400 回填带回的 id 原样回显。
+describe("/requester/jobs/new 渲染：送达地址联想补全（#1834）", () => {
+  /** 截取某个 name 的第一个 input 标签（写法同上面的地址 describe）。 */
+  function inputTag(html: string, name: string): string {
+    return (
+      html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`))?.[0] ?? ""
+    );
+  }
+
+  it("选 Delivery：送达街道是 combobox，两个 listbox 的 id 不同、aria-label 各自独立", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "delivery" },
+    });
+
+    const dropoffStreet = inputTag(html, "dropoffStreet");
+    expect(dropoffStreet).toContain('role="combobox"');
+    expect(dropoffStreet).toContain('aria-expanded="false"');
+    expect(dropoffStreet).toContain('aria-autocomplete="list"');
+    // idle 态无高亮：不输出 aria-activedescendant。
+    expect(dropoffStreet).not.toContain("aria-activedescendant");
+
+    const listboxes = [...html.matchAll(/<ul[^>]*role="listbox"[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    expect(listboxes).toHaveLength(2);
+    const labels = listboxes.map(
+      (tag) => tag.match(/aria-label="([^"]*)"/)?.[1],
+    );
+    expect(labels).toEqual(["Address suggestions", "Drop-off suggestions"]);
+    const listIds = listboxes.map((tag) => tag.match(/id="([^"]*)"/)?.[1]);
+    expect(listIds[0]).toBeDefined();
+    expect(listIds[0]).not.toBe(listIds[1]);
+    // 各自街道框的 aria-controls 指向自己的列表，不串。
+    expect(inputTag(html, "addressStreet")).toContain(
+      `aria-controls="${listIds[0]}"`,
+    );
+    expect(dropoffStreet).toContain(`aria-controls="${listIds[1]}"`);
+    // 没选候选：hidden 的 dropoffLookupId 空串回显（delivery 类才渲染）。
+    expect(html).toContain('<input type="hidden" name="dropoffLookupId"');
+    // 送达补全提示也是常驻的 role=status 容器（现在全文有两个）。
+    expect(html.split('role="status"').length - 1).toBe(2);
+  });
+
+  it("400 回填（delivery）带回 dropoffLookupId：hidden 原样回显", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: {
+        categoryId: "delivery",
+        dropoffLookupId: "2-.F.1W.p.e2e1833",
+      },
+    });
+
+    expect(html).toContain(
+      '<input type="hidden" name="dropoffLookupId" value="2-.F.1W.p.e2e1833"',
+    );
+  });
+
+  it("非 delivery：不渲染 dropoffLookupId hidden（请求体不带这组字段）", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "plumbing" },
+    });
+
+    expect(html).not.toContain('name="dropoffLookupId"');
+    // 取货的 hidden 与补全照常。
+    expect(html).toContain('name="addressLookupId"');
+    expect(inputTag(html, "addressStreet")).toContain('role="combobox"');
+  });
+
+  it("zh-CN：送达候选列表 aria-label 是「送达地址候选」，全文仍只有一处「候选地址」", () => {
+    const html = renderNewJob(true, "zh-CN", {
+      errors: {},
+      values: { categoryId: "delivery" },
+    });
+
+    expect(html).toContain('aria-label="送达地址候选"');
+    // 「候选地址」仍只出现在取货列表的 aria-label（送达的词不含它，
+    // Playwright 按 name 子串匹配才不会撞上两个）。
+    expect(html.split("候选地址").length - 1).toBe(1);
+  });
+});
+
 // #383：所需 Equipment 多选。四个复选框按 EQUIPMENT_IDS 渲染、显示名走
 // common 字典（Worker 设置页之后共用）；400 的勾选值经单独的
 // requiredEquipment 通道回显；确认步骤把勾选值渲染成 hidden 字段。

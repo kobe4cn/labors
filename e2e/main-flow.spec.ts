@@ -1319,6 +1319,17 @@ test.describe.serial("主链路", () => {
   // 别的查询照旧 503。生产构建没有支付网关，走不到真正发布（服务端回查与
   // 存坐标由 requester.jobs.new.test.ts 覆盖）：这里断言 id 进表单、手改清空、
   // 重新选中后带进 review 确认步骤，且页面上任何地方都不出现坐标数字。
+  // 整页 HTML（含隐藏字段的值）里没有坐标数字（ADR 0017：坐标只由服务端
+  // 回查存库，前端不出现）。#1833 / #1834 的地址补全用例共用。
+  async function expectNoCoordinates(page: Page) {
+    const html = await page.content();
+    expect(html).not.toContain(CANDIDATE_LAT);
+    expect(html).not.toContain(CANDIDATE_LNG);
+    await expect(
+      page.locator('input[name$="Lat"], input[name$="Lng"]'),
+    ).toHaveCount(0);
+  }
+
   test("发布页：选中地址候选后带上 addressLookupId，手改街道清空，页面不显示坐标（#1833）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
@@ -1348,16 +1359,8 @@ test.describe.serial("主链路", () => {
       await expect(lookupId).toHaveValue(CANDIDATE_ID);
     }
 
-    /** 整页 HTML（含隐藏字段的值）里没有坐标数字。 */
-    async function expectNoCoordinates() {
-      const html = await page.content();
-      expect(html).not.toContain(CANDIDATE_LAT);
-      expect(html).not.toContain(CANDIDATE_LNG);
-      await expect(page.locator('input[name$="Lat"], input[name$="Lng"]')).toHaveCount(0);
-    }
-
     await pickCandidate();
-    await expectNoCoordinates();
+    await expectNoCoordinates(page);
 
     // 选中后手改街道：id 清空（服务端回查比对还有兜底）。
     await street.press("End");
@@ -1391,7 +1394,214 @@ test.describe.serial("主链路", () => {
     await expect(page.locator('form input[name="addressStreet"]')).toHaveValue(
       CANDIDATE_FIELDS.street,
     );
-    await expectNoCoordinates();
+    await expectNoCoordinates(page);
+  });
+
+  // #1834（ADR 0011 / 0017）：送达地址与取货同一套联想补全。两组候选下拉
+  // 与候选 id 互不影响——先在取货框、再在送达框各选中一次，断言另一边
+  // 不变；手改任一送达字段清空 dropoffLookupId；页面上同样不出现坐标。
+  // 桩只对以 10 Lookup 开头的查询和专用 pxid 应答（同上面 #1833 用例）；
+  // 生产构建没有支付网关，只走到 review 确认步骤，服务端按 id 回查与存
+  // 送达坐标由 requester.jobs.new.test.ts 覆盖。
+  test("发布页：送达地址选中候选后带上 dropoffLookupId，取货组不受影响，手改送达字段清空（#1834）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    await page.getByLabel("Category").selectOption("delivery");
+
+    const pickupStreet = page.getByRole("combobox", {
+      name: "Street address",
+      exact: true,
+    });
+    const dropoffStreet = page.getByRole("combobox", {
+      name: "Drop-off street address",
+    });
+    const pickupLookupId = page.locator('form input[name="addressLookupId"]');
+    const dropoffLookupId = page.locator('form input[name="dropoffLookupId"]');
+    // 两组下拉容器常驻，候选项重名（桩只有一个候选）：按 aria-label 各自
+    // 定位打开的那一组，避免 option 撞车。
+    const pickupOption = page
+      .getByRole("listbox", { name: "Address suggestions" })
+      .getByRole("option", { name: CANDIDATE_LABEL });
+    const dropoffOption = page
+      .getByRole("listbox", { name: "Drop-off suggestions" })
+      .getByRole("option", { name: CANDIDATE_LABEL });
+
+    /** 送达框选中桩候选，并等 resolve 把四个字段回填完（同上面 #1833
+        pickCandidate 的写法：等回填落地再继续，别让断言跑在响应前面）。 */
+    async function pickDropoffCandidate() {
+      await dropoffStreet.fill(CANDIDATE_QUERY);
+      await dropoffOption.click();
+      await expect(dropoffStreet).toHaveValue(CANDIDATE_FIELDS.street);
+      await expect(
+        page.getByLabel("Drop-off suburb", { exact: true }),
+      ).toHaveValue(CANDIDATE_FIELDS.suburb);
+      await expect(
+        page.getByLabel("Drop-off city", { exact: true }),
+      ).toHaveValue(CANDIDATE_FIELDS.city);
+      await expect(
+        page.getByLabel("Drop-off postcode", { exact: true }),
+      ).toHaveValue(CANDIDATE_FIELDS.postcode);
+      await expect(dropoffLookupId).toHaveValue(CANDIDATE_ID);
+    }
+
+    // 取货先选中一次候选（#1833 的行为不变；street 的值在 resolve 回填前
+    // 还是查询词，toHaveValue 会等回填落地），送达组还是空的。
+    await pickupStreet.fill(CANDIDATE_QUERY);
+    await pickupOption.click();
+    await expect(pickupStreet).toHaveValue(CANDIDATE_FIELDS.street);
+    await expect(page.getByLabel("Suburb", { exact: true })).toHaveValue(
+      CANDIDATE_FIELDS.suburb,
+    );
+    await expect(pickupLookupId).toHaveValue(CANDIDATE_ID);
+    await expect(dropoffStreet).toHaveValue("");
+    await expect(dropoffLookupId).toHaveValue("");
+
+    // 取货手改 city 不清 id（#1833 起的现有行为，抽 hook 后不得改变）。
+    // 回填后 city 已是 CANDIDATE_FIELDS.city，必须填一个不同的值，受控
+    // input 才会真的触发 onChange。
+    const PICKUP_CITY_EDITED = "Auckland City";
+    await page.getByLabel("City", { exact: true }).fill(PICKUP_CITY_EDITED);
+    await expect(page.getByLabel("City", { exact: true })).toHaveValue(
+      PICKUP_CITY_EDITED,
+    );
+    await expect(pickupLookupId).toHaveValue(CANDIDATE_ID);
+
+    // 送达框再选中一次：送达四字段被填好、带上候选 id；取货四字段与
+    // addressLookupId 不变。
+    await pickDropoffCandidate();
+    await expect(pickupStreet).toHaveValue(CANDIDATE_FIELDS.street);
+    await expect(page.getByLabel("Suburb", { exact: true })).toHaveValue(
+      CANDIDATE_FIELDS.suburb,
+    );
+    await expect(page.getByLabel("City", { exact: true })).toHaveValue(
+      PICKUP_CITY_EDITED,
+    );
+    await expect(page.getByLabel("Postcode", { exact: true })).toHaveValue(
+      CANDIDATE_FIELDS.postcode,
+    );
+    await expect(pickupLookupId).toHaveValue(CANDIDATE_ID);
+    await expectNoCoordinates(page);
+
+    // 手改送达 street / suburb / city / postcode 任一字段都清空
+    // dropoffLookupId（取货的 id 每次都不受影响）：每改一个字段重新选中
+    // 一次，保证每次断言的都是「这次手改真的清了 id」。
+    const dropoffFields = [
+      { label: "Drop-off street address", value: "10 Lookup Lane, Mount Eden" },
+      { label: "Drop-off suburb", value: "Eden Terrace" },
+      { label: "Drop-off city", value: "Auckland Central" },
+      { label: "Drop-off postcode", value: "1062" },
+    ] as const;
+    for (const field of dropoffFields) {
+      await pickDropoffCandidate();
+      await page.getByLabel(field.label, { exact: true }).fill(field.value);
+      await expect(dropoffLookupId).toHaveValue("");
+      await expect(pickupLookupId).toHaveValue(CANDIDATE_ID);
+    }
+
+    // 重新选中，填其余必填字段，进 review（不带 intent 的 requestSubmit，
+    // 同上面 #1833 用例）：确认步骤两个候选 id 原样带上，摘要卡显示送达
+    // 地址。
+    await pickDropoffCandidate();
+    await page.getByLabel("Job title").fill("Dropoff lookup id e2e");
+    await page
+      .getByLabel("Description")
+      .fill("Drop-off candidate selected, id carried.");
+    await page.getByLabel("Job price").fill("150");
+    await page.getByLabel("Pickup reference", { exact: true }).fill("PM-1834");
+    await page.getByLabel("Size", { exact: true }).fill("2 boxes");
+    await page.getByLabel("Weight (kg)", { exact: true }).fill("20");
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(200);
+    await expect(page.getByText("Review your job", { exact: true })).toBeVisible();
+    await expect(pickupLookupId).toHaveValue(CANDIDATE_ID);
+    await expect(dropoffLookupId).toHaveValue(CANDIDATE_ID);
+    const dropoffRow = page.locator("div.flex.items-baseline", {
+      hasText: "Drop-off address",
+    });
+    // 摘要行的字段用逗号拼接（含城市与邮编之间），与 #1833 取货行同款格式。
+    await expect(dropoffRow).toContainText(
+      "10 Lookup Lane, Mount Eden, Auckland, 1024",
+    );
+    await expectNoCoordinates(page);
+  });
+
+  // #1834 验收标准 2 / 3：补全接口不可用（e2e/run.ts 的桩默认 503）时，
+  // 送达框没有候选，手动填写照常进入 review 确认步骤，摘要卡显示刚填的
+  // 送达地址，表单里没有非空的 dropoffLookupId（服务端回查不到 id 就不存
+  // 送达坐标，ADR 0011：补全只是辅助、不挡发布）。
+  test("发布页：送达地址上游 503——候选为 0，手填送达地址照常进入 review（#1834）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    await page.getByLabel("Category").selectOption("delivery");
+
+    const dropoffStreet = page.getByRole("combobox", {
+      name: "Drop-off street address",
+    });
+    const dropoffListbox = page.getByRole("listbox", {
+      name: "Drop-off suggestions",
+      includeHidden: true,
+    });
+    // 非 10 Lookup 开头的查询，桩回 503：suggest 响应回来后候选为 0、
+    // 下拉收起（同上面 #1358 取货用例）。
+    const suggest = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/address-lookup"),
+    );
+    await dropoffStreet.fill("12 Karangahape");
+    expect((await suggest).status()).toBe(200);
+    await page.waitForLoadState("networkidle");
+    await expect(dropoffListbox).toHaveCount(1);
+    await expect(dropoffListbox.getByRole("option")).toHaveCount(0);
+    await expect(dropoffStreet).toHaveAttribute("aria-expanded", "false");
+
+    // 手填全部字段（suburb 用内置中心点表里有的 LINZ 规范名，确认步骤
+    // 不出「可能看不到」提示），进 review。
+    await dropoffStreet.fill("12 K Road");
+    await page.getByLabel("Drop-off suburb", { exact: true }).fill("Ōtāhuhu");
+    await page.getByLabel("Drop-off city", { exact: true }).fill("Auckland");
+    await page
+      .getByLabel("Drop-off postcode", { exact: true })
+      .fill("1062");
+    await page.getByLabel("Street address", { exact: true }).fill("1 Main St");
+    await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
+    await page.getByLabel("City", { exact: true }).fill("Auckland");
+    await page.getByLabel("Postcode", { exact: true }).fill("1062");
+    await page.getByLabel("Job title").fill("Dropoff manual e2e");
+    await page
+      .getByLabel("Description")
+      .fill("Drop-off stub answers 503; manual entry still works.");
+    await page.getByLabel("Job price").fill("150");
+    await page.getByLabel("Pickup reference", { exact: true }).fill("PM-1834B");
+    await page.getByLabel("Size", { exact: true }).fill("1 pallet");
+    await page.getByLabel("Weight (kg)", { exact: true }).fill("40");
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(200);
+    await expect(page.getByText("Review your job", { exact: true })).toBeVisible();
+    // 摘要卡的「Drop-off address」行显示刚填的送达地址。
+    const dropoffRow = page.locator("div.flex.items-baseline", {
+      hasText: "Drop-off address",
+    });
+    await expect(dropoffRow).toContainText("12 K Road, Ōtāhuhu, Auckland, 1062");
+    // 表单里没有非空的 dropoffLookupId。
+    await expect(
+      page.locator('form input[name="dropoffLookupId"]'),
+    ).toHaveValue("");
+    await expectNoCoordinates(page);
   });
 
   // #1612（#1540 部分 2）：确认步骤的「Expected to go public」按这张单

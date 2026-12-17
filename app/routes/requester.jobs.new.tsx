@@ -13,27 +13,17 @@
 // 所需 Credential（#500）：启用中的类型多选（loader 从 credential_types
 // 读，名称按界面语言，ADR 0008），表单层只判字符串与判重，类型存在 /
 // 启用由 Core 扣款前查库拒绝；确认步骤同样带 hidden 字段。
-import {
-  useEffect,
-  useId,
-  useRef,
-  useState,
-  type KeyboardEvent,
-} from "react";
+import { useState } from "react";
 import {
   Form,
   data,
   redirect,
   type ShouldRevalidateFunctionArgs,
   useActionData,
-  useFetcher,
   useLoaderData,
   useNavigation,
 } from "react-router";
 import type { Route } from "./+types/requester.jobs.new";
-// 只能 import 类型：该模块引用了 .server 依赖（值引用会把它们带进
-// 客户端 bundle）。
-import type { action as lookupAction } from "./requester.address-lookup";
 
 import { parseLookupId } from "../address/lookup-id";
 import { getServerAddressLookup } from "../address/address-lookup.server";
@@ -57,7 +47,6 @@ import {
   paymentCollectionStatus,
 } from "../core/marketplace.server";
 import type { ServiceFeeRate } from "../core/ports";
-import type { AddressSuggestion } from "../core/ports/address-lookup";
 import type { OpenPhaseConfig } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
@@ -67,16 +56,7 @@ import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
-import {
-  applyResolvedAddress,
-  mergeResolved,
-  nextActiveIndex,
-  parseSuggestions,
-  shouldShowSuggestions,
-  shouldSkipNextSuggest,
-  type AddressHintKey,
-  type ResolvedAddressFields,
-} from "../requester/address-autofill";
+import { useAddressAutocomplete } from "../requester/address-autocomplete";
 import { AddressSuggestionList } from "../requester/address-suggestion-list";
 import {
   expectedPublicAt,
@@ -598,205 +578,35 @@ export default function RequesterNewJobPage() {
   // edit 返回修改的回填不变。
   const [date, setDate] = useState(fieldValue("date", defaults.date));
   const [start, setStart] = useState(fieldValue("start", defaults.start));
-  // 地址四字段改受控（#830）：选中候选后要把 resolve 的结果写进 state；初值
-  // 仍走 fieldValue，400 回填与 edit 返回修改的回填不变（写法同上面的
-  // date / start）。
-  const [addressStreet, setAddressStreet] = useState(
-    fieldValue("addressStreet"),
-  );
-  const [addressSuburb, setAddressSuburb] = useState(
-    fieldValue("addressSuburb"),
-  );
-  const [addressCity, setAddressCity] = useState(fieldValue("addressCity"));
-  const [addressPostcode, setAddressPostcode] = useState(
-    fieldValue("addressPostcode"),
-  );
-  // 选中的候选 id（#1833）：selectSuggestion 记下，随 hidden 字段提交，
-  // 发布时服务端按它回查详情、一致才存坐标。手改街道 / suburb / postcode
-  // 任一项就在 onChange 里清空（服务端回查还有比对兜底）；400 回填与
-  // edit 返回修改的 values 带回原 id——地址没变就照常回查。prefill
-  // （重新发布）不带回 id：旧 Job 不存候选 id，回查不到就不存坐标。
-  const [addressLookupId, setAddressLookupId] = useState(
-    values?.addressLookupId ?? "",
-  );
-  // 候选地址下拉（#830，ADR 0011）：suggest / resolve 各用一个 fetcher，
-  // POST 到 /requester/address-lookup（#441 人的决定：地址不进 URL）。
-  // 只在浏览器里跑：SSR 渲染 idle 态，候选为空、下拉隐藏。
-  const suggestFetcher = useFetcher<typeof lookupAction>();
-  const resolveFetcher = useFetcher<typeof lookupAction>();
-  const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
-  // 地址补全提示键（#1156）：unmatched 与 ok 缺字段各有文案，undefined 是
-  // 不提示。存键而不是布尔——渲染时按键取 t()。
-  const [addressHintKey, setAddressHintKey] = useState<
-    AddressHintKey | undefined
-  >(undefined);
-  // combobox 高亮项（#1071 部分 3）：-1 表示无高亮；候选刷新、重新输入、
-  // 选中、Esc、失焦时重置。
-  const [activeIndex, setActiveIndex] = useState(-1);
-  // 选中候选后 resolve 会改写 addressStreet，别让 suggest 效应立刻拿完整
-  // 地址再查一轮候选（下拉刚关上又弹出来）：跳过紧随其后的那一次。
-  const skipNextSuggestRef = useRef(false);
-  // 发起 suggest 时的 query（#1071 部分 1）：suggest 响应不回带 q，fetcher
-  // 加载完也拿不到，只能自己记。晚到的响应回来时，渲染层用「当前街道仍
-  // 等于这个 query」决定下拉要不要弹（shouldShowSuggestions）。
-  const lastSuggestQueryRef = useRef<string | undefined>(undefined);
-  // 点击候选时四个地址字段的快照（#1071 部分 2）：resolve 返回时与当前值
-  // 比对（mergeResolved），用户手改过任一字段就整组不回填、不提示。
-  const resolveSnapshotRef = useRef<ResolvedAddressFields | undefined>(
-    undefined,
-  );
-  // 输入 3 个以上字符（trim 后）防抖约 300ms 才查候选；更短不发请求、清空
-  // 候选。setTimeout 在浏览器端组件里跑，不受多实例部署约束。
-  useEffect(() => {
-    if (skipNextSuggestRef.current) {
-      skipNextSuggestRef.current = false;
-      return;
-    }
-    const query = addressStreet.trim();
-    if (query.length < 3) {
-      setSuggestions([]);
-      setActiveIndex(-1);
-      return;
-    }
-    const timer = setTimeout(() => {
-      // 提交时才记 query：防抖期间用户继续输入的话，记的应该是真正发出去
-      // 的那一次。
-      lastSuggestQueryRef.current = query;
-      suggestFetcher.submit(
-        { intent: "suggest", q: query },
-        { method: "post", action: "/requester/address-lookup" },
-      );
-    }, 300);
-    return () => clearTimeout(timer);
-    // suggestFetcher 故意不进依赖：它的对象身份随 fetcher 状态变化，进了
-    // 会让每次状态翻动都重置防抖并重复提交（闭包里的 submit 绑定的是同
-    // 一个 router 实例，不会过期）。
-  }, [addressStreet]);
-  // suggest 返回：unavailable / 结构不对时 parseSuggestions 给空数组——
-  // 下拉隐藏、不报错，表单照常手动输入（#830 验收标准 2）。晚到的响应
-  // 仍会 set 候选，但下拉弹不弹由渲染层的 shouldShowSuggestions 挡
-  // （#1071 部分 1：街道删短或已选中候选后不弹）。
-  const suggestData = suggestFetcher.data;
-  useEffect(() => {
-    if (suggestData === undefined) return;
-    setSuggestions(parseSuggestions(suggestData));
-    setActiveIndex(-1);
-  }, [suggestData]);
-  // resolve 返回：ok 时把四个字段写进 state（suburb / 城市已是 LINZ 中心点
-  // 表的规范名）；unmatched（#969 部分 2，原 #955）时只写上游给的街道和
-  // 邮编，suburb / 城市保持用户已填的值、留给手动填，并挂「没能自动识别」
-  // 提示；ok 但缺字段（#1156）整组拒收、挂「没能自动补全」提示；
-  // unavailable / 结构不对时不动字段也不提示（applyResolvedAddress
-  // 的防御见该模块注释）。回填前先与点击时的快照比对（#1071 部分 2，
-  // 原 #1072）：返回前用户手改过任一地址框就整组放弃、也不提示，不覆盖
-  // 手改的字段。
-  const resolveData = resolveFetcher.data;
-  useEffect(() => {
-    if (resolveData === undefined) return;
-    const snapshot = resolveSnapshotRef.current;
-    if (snapshot === undefined) return;
-    const applied = applyResolvedAddress(resolveData);
-    const { fields, hintKey } = mergeResolved(
-      snapshot,
-      {
-        addressStreet,
-        addressSuburb,
-        addressCity,
-        addressPostcode,
-      },
-      applied,
-    );
-    if (fields.addressStreet !== undefined) {
-      // 回填的街道会触发上面的 suggest effect（拿完整地址再查一轮候选，
-      // 下拉刚关上又弹出来）：跳过紧随其后的那一次。只有值真的变了才置：
-      // 值相同时 React 不重跑 effect，无脑置 true 会让 ref 卡住、吞掉用户
-      // 下一次输入的候选查询（#1071 部分 1）。
-      skipNextSuggestRef.current = shouldSkipNextSuggest(
-        addressStreet,
-        fields.addressStreet,
-      );
-      setAddressStreet(fields.addressStreet);
-    }
-    if (fields.addressSuburb !== undefined) {
-      setAddressSuburb(fields.addressSuburb);
-    }
-    if (fields.addressCity !== undefined) {
-      setAddressCity(fields.addressCity);
-    }
-    if (fields.addressPostcode !== undefined) {
-      setAddressPostcode(fields.addressPostcode);
-    }
-    setSuggestions([]);
-    setActiveIndex(-1);
-    // hintKey 为 undefined（unavailable / 整组放弃）就是清掉提示。
-    setAddressHintKey(hintKey);
-  }, [resolveData]);
-  // 下拉显隐（#1071 部分 1）：不能只看有没有候选——晚到的 suggest 响应
-  // 回来时街道可能已删短（<3）或已选中候选，用 shouldShowSuggestions
-  // （当前街道 trim 后 ≥3 且等于发起查询的 query）挡掉；键盘导航
-  // （#1071 部分 3）也用同一条件。#1098 拆 1（#1155）：新一轮 suggest 在途
-  // （fetcher 非 idle）时下拉收起，不显示上一轮的旧候选。ref 只在事件 /
-  // 定时器回调里写，渲染读它只为挡晚到的响应。
-  const suggestionsListId = useId();
-  const suggestionsOpen =
-    suggestions.length > 0 &&
-    shouldShowSuggestions(
-      addressStreet,
-      lastSuggestQueryRef.current,
-      suggestFetcher.state !== "idle",
-    );
-  // 用户主动关闭下拉（选中候选、Esc、失焦）：清空候选并让 query 记录
-  // 失效——在途的 suggest 返回后 shouldShowSuggestions 不成立，下拉不再
-  // 弹出来（#1071 部分 1、3）。suggest / resolve 返回的 effect 不调它，
-  // 只清候选：resolve 晚到时不能把用户新一轮输入记下的 query 清掉。
-  const closeSuggestions = () => {
-    setSuggestions([]);
-    setActiveIndex(-1);
-    lastSuggestQueryRef.current = undefined;
-  };
-  // 选中候选（点击或 Enter）：关闭下拉（含 query 失效），同时存四个字段
-  // 的快照供 resolve 返回时比对（#1071 部分 2），并记下候选 id（#1833）
-  // 供发布时服务端回查。
-  const selectSuggestion = (suggestion: AddressSuggestion) => {
-    closeSuggestions();
-    setAddressLookupId(suggestion.id);
-    resolveSnapshotRef.current = {
-      addressStreet,
-      addressSuburb,
-      addressCity,
-      addressPostcode,
-    };
-    resolveFetcher.submit(
-      { intent: "resolve", id: suggestion.id },
-      { method: "post", action: "/requester/address-lookup" },
-    );
-  };
-  // combobox 键盘（#1071 部分 3）：方向键循环移动高亮（nextActiveIndex），
-  // Enter 选中高亮项——只有真有高亮项才 preventDefault，没有时让表单照常
-  // 行为（不吞提交）；Esc 关闭。onBlur 关闭即「点外面关闭」，不加
-  // document 级监听器。
-  const onStreetKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    // Esc 不看下拉是否已打开：防抖已发出、响应未回时按 Esc，也要让 query
-    // 失效，晚到的响应不再把下拉弹出来。
-    if (event.key === "Escape") {
-      closeSuggestions();
-      return;
-    }
-    if (!suggestionsOpen) return;
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      // 光标别跟着方向键跳到输入首尾。
-      event.preventDefault();
-      setActiveIndex((index) =>
-        nextActiveIndex(event.key, index, suggestions.length),
-      );
-    } else if (event.key === "Enter") {
-      const suggestion = suggestions[activeIndex];
-      if (suggestion !== undefined) {
-        event.preventDefault();
-        selectSuggestion(suggestion);
-      }
-    }
-  };
+  // 地址联想补全（#830、#1833、#1834）：取货、送达各调一次
+  // useAddressAutocomplete（逻辑抽在 app/requester/address-autocomplete.tsx），
+  // 两组的 fetcher、ref 与 state 完全独立。初值仍走 fieldValue（400 回填、
+  // edit 返回修改、prefill 的回填不变）；候选 id 初值来自 values（400 回填
+  // 与 edit 带回原 id——地址没变就照常回查；prefill 不带回 id：旧 Job 不
+  // 存候选 id，回查不到就不存坐标）。手改清 id 的范围不同：取货 city 不清
+  //（#1833 起的现有行为，服务端回查比对兜底），送达四个都清（本票要求）。
+  // 送货组无条件调用：非送货类初值都是空串，hook 只在浏览器里发请求，
+  // 不渲染就没有副作用。
+  const pickupAddress = useAddressAutocomplete({
+    initial: {
+      street: fieldValue("addressStreet"),
+      suburb: fieldValue("addressSuburb"),
+      city: fieldValue("addressCity"),
+      postcode: fieldValue("addressPostcode"),
+    },
+    initialLookupId: values?.addressLookupId ?? "",
+    clearsLookupId: { street: true, suburb: true, city: false, postcode: true },
+  });
+  const dropoffAddress = useAddressAutocomplete({
+    initial: {
+      street: fieldValue("dropoffStreet"),
+      suburb: fieldValue("dropoffSuburb"),
+      city: fieldValue("dropoffCity"),
+      postcode: fieldValue("dropoffPostcode"),
+    },
+    initialLookupId: values?.dropoffLookupId ?? "",
+    clearsLookupId: { street: true, suburb: true, city: true, postcode: true },
+  });
   // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
   // 送货字段组（条件渲染，不用 CSS 隐藏——改选别的 Category 后请求体里
   // 不能再带这些字段）。判断不 trim，与 parsePublishForm / Core 同一口径。
@@ -893,7 +703,11 @@ export default function RequesterNewJobPage() {
         <input type="hidden" name="submissionToken" value={submissionToken} />
         {/* 选中的候选 id（#1833）：只给服务端回查坐标用，不是用户数据。
             手改地址时 onChange 已清空；服务端回查比对不一致也不存坐标。 */}
-        <input type="hidden" name="addressLookupId" value={addressLookupId} />
+        <input
+          type="hidden"
+          name="addressLookupId"
+          value={pickupAddress.lookupId}
+        />
         <div className="flex flex-col gap-6">
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.content")}</CardTitle>
@@ -1020,34 +834,24 @@ export default function RequesterNewJobPage() {
                     // 关掉浏览器原生自动填充：两层候选叠在一起会互相挡
                     //（写法同下面的送达地址字段）。
                     autoComplete="off"
-                    value={addressStreet}
-                    onChange={(event) => {
-                      setAddressStreet(event.target.value);
-                      // 手改街道就不再算选中的那个候选（#1833）：候选 id
-                      // 一并清空，发布时服务端回查不到一致地址就不存坐标。
-                      setAddressLookupId("");
-                      // 用户重新输入后旧的补全提示（unmatched / 缺字段）
-                      // 不再挂着，高亮也作废（候选列表马上会被新的查询
-                      // 替换）。
-                      setAddressHintKey(undefined);
-                      setActiveIndex(-1);
-                    }}
+                    value={pickupAddress.street}
+                    onChange={pickupAddress.onStreetChange}
                     // combobox 语义（#1071 部分 3）：aria 属性与 control 的
                     // id / aria-describedby / aria-invalid 不冲突，放在
                     // {...control} 之后合进来。
                     role="combobox"
-                    aria-expanded={suggestionsOpen}
-                    aria-controls={suggestionsListId}
+                    aria-expanded={pickupAddress.suggestionsOpen}
+                    aria-controls={pickupAddress.listId}
                     aria-autocomplete="list"
                     aria-activedescendant={
-                      activeIndex >= 0
-                        ? `${suggestionsListId}-option-${activeIndex}`
+                      pickupAddress.activeIndex >= 0
+                        ? `${pickupAddress.listId}-option-${pickupAddress.activeIndex}`
                         : undefined
                     }
-                    onKeyDown={onStreetKeyDown}
+                    onKeyDown={pickupAddress.onStreetKeyDown}
                     // 失焦（含点外面）关闭；候选的 onMouseDown 有
                     // preventDefault，点候选不会先触发这里。
-                    onBlur={closeSuggestions}
+                    onBlur={pickupAddress.closeSuggestions}
                   />
                 )}
               </Field>
@@ -1057,11 +861,11 @@ export default function RequesterNewJobPage() {
                   候选项里不再嵌套 button）。#1071 部分 3：高亮跟随
                   aria-activedescendant。 */}
               <AddressSuggestionList
-                listId={suggestionsListId}
-                suggestions={suggestions}
-                activeIndex={activeIndex}
-                open={suggestionsOpen}
-                onSelect={selectSuggestion}
+                listId={pickupAddress.listId}
+                suggestions={pickupAddress.suggestions}
+                activeIndex={pickupAddress.activeIndex}
+                open={pickupAddress.suggestionsOpen}
+                onSelect={pickupAddress.selectSuggestion}
                 label={t(lang, "requester.postJob.address.suggestionsLabel")}
               />
               {/* resolve 映射不到 LINZ 规范名或补全缺字段时只提示、不拦发布
@@ -1070,7 +874,7 @@ export default function RequesterNewJobPage() {
                   文案）。#1071 部分 3：role=status 容器常驻、只切换文字
                   ——条件挂载的 live region 读屏常常不播报。 */}
               <p role="status" className="text-[13px] text-muted-foreground">
-                {addressHintKey ? t(lang, addressHintKey) : ""}
+                {pickupAddress.hintKey ? t(lang, pickupAddress.hintKey) : ""}
               </p>
               <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                 <Field
@@ -1082,12 +886,8 @@ export default function RequesterNewJobPage() {
                       {...control}
                       name="addressSuburb"
                       maxLength={MAX_ADDRESS_FIELD_LENGTH}
-                      value={addressSuburb}
-                      onChange={(event) => {
-                        setAddressSuburb(event.target.value);
-                        // 手改 suburb 不再算选中的候选（#1833），候选 id 清空。
-                        setAddressLookupId("");
-                      }}
+                      value={pickupAddress.suburb}
+                      onChange={pickupAddress.onSuburbChange}
                     />
                   )}
                 </Field>
@@ -1100,8 +900,8 @@ export default function RequesterNewJobPage() {
                       {...control}
                       name="addressCity"
                       maxLength={MAX_ADDRESS_FIELD_LENGTH}
-                      value={addressCity}
-                      onChange={(event) => setAddressCity(event.target.value)}
+                      value={pickupAddress.city}
+                      onChange={pickupAddress.onCityChange}
                     />
                   )}
                 </Field>
@@ -1114,12 +914,8 @@ export default function RequesterNewJobPage() {
                       {...control}
                       name="addressPostcode"
                       maxLength={4}
-                      value={addressPostcode}
-                      onChange={(event) => {
-                        setAddressPostcode(event.target.value);
-                        // 手改 postcode 不再算选中的候选（#1833），候选 id 清空。
-                        setAddressLookupId("");
-                      }}
+                      value={pickupAddress.postcode}
+                      onChange={pickupAddress.onPostcodeChange}
                     />
                   )}
                 </Field>
@@ -1129,16 +925,26 @@ export default function RequesterNewJobPage() {
               <p className="text-[13px] text-muted-foreground">
                 {t(lang, "requester.postJob.address.privacyNote")}
               </p>
-              {/* 送货字段（#598）：送达地址照取货地址四字段写（label 带
-                  Drop-off 前缀区分），autoComplete 关掉——浏览器按
-                  street / suburb 一类通用名自动填充会填成取货地址；
-                  Pickup Reference 的 64 与重量的 5 只是体验提示，边界在
-                  服务端（PICKUP_REFERENCE 的 {1,64}、CARGO_WEIGHT_STRING
-                  的 1–5 位数字）。cargoSize 用单行 input 不用 Textarea：
-                  不可见字符在 trim 前查，粘贴的结尾换行会被拒（#597
-                  验收）。 */}
+              {/* 送货字段（#598，#1834 加联想补全）：送达地址四字段与取货
+                  同一套受控 + combobox 写法（useAddressAutocomplete 的第二
+                  个实例），label 带 Drop-off 前缀区分，autoComplete 关掉
+                  ——浏览器按 street / suburb 一类通用名自动填充会填成取货
+                  地址；Pickup Reference 的 64 与重量的 5 只是体验提示，
+                  边界在服务端（PICKUP_REFERENCE 的 {1,64}、
+                  CARGO_WEIGHT_STRING 的 1–5 位数字）。cargoSize 用单行
+                  input 不用 Textarea：不可见字符在 trim 前查，粘贴的结尾
+                  换行会被拒（#597 验收）。非送货类整组不渲染（含 hidden
+                  的候选 id），请求体不带这组字段。 */}
               {isDelivery && (
                 <>
+                  {/* 送达候选 id（#1834）：与取货的 addressLookupId 同一口径
+                      ——选中候选后随表单提交，发布时服务端按它回查详情、
+                      一致才存送达坐标；手改任一送达字段 onChange 已清空。 */}
+                  <input
+                    type="hidden"
+                    name="dropoffLookupId"
+                    value={dropoffAddress.lookupId}
+                  />
                   <h3 className="text-sm font-medium">
                     {t(lang, "requester.postJob.section.dropoffAddress")}
                   </h3>
@@ -1152,10 +958,45 @@ export default function RequesterNewJobPage() {
                         name="dropoffStreet"
                         maxLength={MAX_ADDRESS_FIELD_LENGTH}
                         autoComplete="off"
-                        defaultValue={fieldValue("dropoffStreet")}
+                        value={dropoffAddress.street}
+                        onChange={dropoffAddress.onStreetChange}
+                        // combobox 语义（#1834）：aria 属性与 {...control}
+                        // 不冲突，放在它之后；写法与上面的取货街道一致。
+                        role="combobox"
+                        aria-expanded={dropoffAddress.suggestionsOpen}
+                        aria-controls={dropoffAddress.listId}
+                        aria-autocomplete="list"
+                        aria-activedescendant={
+                          dropoffAddress.activeIndex >= 0
+                            ? `${dropoffAddress.listId}-option-${dropoffAddress.activeIndex}`
+                            : undefined
+                        }
+                        onKeyDown={dropoffAddress.onStreetKeyDown}
+                        onBlur={dropoffAddress.closeSuggestions}
                       />
                     )}
                   </Field>
+                  <AddressSuggestionList
+                    listId={dropoffAddress.listId}
+                    suggestions={dropoffAddress.suggestions}
+                    activeIndex={dropoffAddress.activeIndex}
+                    open={dropoffAddress.suggestionsOpen}
+                    onSelect={dropoffAddress.selectSuggestion}
+                    label={t(
+                      lang,
+                      "requester.postJob.address.dropoffSuggestionsLabel",
+                    )}
+                  />
+                  {/* 补全提示（#1834）：文案与取货共用，role=status 容器
+                      常驻、只切换文字。 */}
+                  <p
+                    role="status"
+                    className="text-[13px] text-muted-foreground"
+                  >
+                    {dropoffAddress.hintKey
+                      ? t(lang, dropoffAddress.hintKey)
+                      : ""}
+                  </p>
                   <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                     <Field
                       label={t(lang, "requester.postJob.field.dropoffSuburb")}
@@ -1167,7 +1008,8 @@ export default function RequesterNewJobPage() {
                           name="dropoffSuburb"
                           maxLength={MAX_ADDRESS_FIELD_LENGTH}
                           autoComplete="off"
-                          defaultValue={fieldValue("dropoffSuburb")}
+                          value={dropoffAddress.suburb}
+                          onChange={dropoffAddress.onSuburbChange}
                         />
                       )}
                     </Field>
@@ -1181,7 +1023,8 @@ export default function RequesterNewJobPage() {
                           name="dropoffCity"
                           maxLength={MAX_ADDRESS_FIELD_LENGTH}
                           autoComplete="off"
-                          defaultValue={fieldValue("dropoffCity")}
+                          value={dropoffAddress.city}
+                          onChange={dropoffAddress.onCityChange}
                         />
                       )}
                     </Field>
@@ -1198,7 +1041,8 @@ export default function RequesterNewJobPage() {
                           name="dropoffPostcode"
                           maxLength={4}
                           autoComplete="off"
-                          defaultValue={fieldValue("dropoffPostcode")}
+                          value={dropoffAddress.postcode}
+                          onChange={dropoffAddress.onPostcodeChange}
                         />
                       )}
                     </Field>
