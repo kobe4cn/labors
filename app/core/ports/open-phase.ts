@@ -46,6 +46,36 @@ export const DEFAULT_OPEN_PHASE_CONFIG: OpenPhaseConfig = {
   priorityMinutes: 10,
 };
 
+/**
+ * 自动抢单的平台参数（#1894，ADR 0014）：Operator 之后可在配置页改
+ * （#1896）；本票只做存储。minReliability 与 RELIABILITY_CONFIG.
+ * minScoreToGrab（app/core/reliability.ts）同口径——还能手动 Grab 的
+ * Worker 就够得上自动抢单门槛。
+ */
+export interface AutoGrabConfig {
+  /** 每个开放阶段留给手动 Grab 的时长（分钟）。 */
+  manualGrabMinutes: number;
+  /** 每天自动抢单的平台上限（单数）。 */
+  dailyCap: number;
+  /** 两单之间的平台最低间隔（分钟）。 */
+  minIntervalMinutes: number;
+  /** 启用自动抢单的 Reliability 门槛（0–100）。 */
+  minReliability: number;
+}
+
+/**
+ * 默认配置（#1894）：迁移写入 auto_grab_config（drizzle/0071），内存
+ * fake 构造时装入同一份常量（同 DEFAULT_OPEN_PHASE_CONFIG 的约定）。
+ * 改这里的数值要连迁移一起改。门槛取 60：与 RELIABILITY_CONFIG.
+ * minScoreToGrab 一致。
+ */
+export const DEFAULT_AUTO_GRAB_CONFIG: AutoGrabConfig = {
+  manualGrabMinutes: 2,
+  dailyCap: 3,
+  minIntervalMinutes: 60,
+  minReliability: 60,
+};
+
 /** 开放阶段的持久化（#735：只做存储，业务接线在后续子票）。 */
 export interface OpenPhaseRepository {
   /**
@@ -54,6 +84,12 @@ export interface OpenPhaseRepository {
    */
   getOpenPhaseConfig(): Promise<OpenPhaseConfig>;
   saveOpenPhaseConfig(config: OpenPhaseConfig): Promise<void>;
+  /**
+   * 自动抢单配置（#1894）：单行表由迁移写入默认值，空表时回落
+   * DEFAULT_AUTO_GRAB_CONFIG。每次读库，不在进程里缓存（多实例约束）。
+   */
+  getAutoGrabConfig(): Promise<AutoGrabConfig>;
+  saveAutoGrabConfig(config: AutoGrabConfig): Promise<void>;
   /** 按 jobId 覆盖保存（每张 Job 至多一条）。 */
   saveJobOpenPhase(jobId: string, phase: JobOpenPhase): Promise<void>;
   /** 该 Job 的开放阶段截止时间；没存过返回 undefined。 */

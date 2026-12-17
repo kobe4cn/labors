@@ -1,7 +1,9 @@
 // 内存 Repository 的开放阶段部分（#735）。
 
 import {
+  DEFAULT_AUTO_GRAB_CONFIG,
   DEFAULT_OPEN_PHASE_CONFIG,
+  type AutoGrabConfig,
   type JobOpenPhase,
   type OpenPhaseConfig,
   type OpenPhaseRepository,
@@ -42,6 +44,12 @@ export class InMemoryOpenPhaseStore
    * 覆盖。
    */
   private openPhaseConfig: OpenPhaseConfig = { ...DEFAULT_OPEN_PHASE_CONFIG };
+  /**
+   * 自动抢单配置（#1894）：与开放阶段配置一样是配置数据，构造时装入
+   * 默认副本（与迁移写入的 PG 状态一致），reset 不清；saveAutoGrabConfig
+   * 覆盖。
+   */
+  private autoGrabConfig: AutoGrabConfig = { ...DEFAULT_AUTO_GRAB_CONFIG };
   /** Job 的开放阶段截止时间：键是 jobId，每张 Job 至多一条。 */
   private readonly jobOpenPhases = new Map<string, JobOpenPhase>();
   /**
@@ -56,6 +64,14 @@ export class InMemoryOpenPhaseStore
 
   async saveOpenPhaseConfig(config: OpenPhaseConfig): Promise<void> {
     this.openPhaseConfig = { ...config };
+  }
+
+  async getAutoGrabConfig(): Promise<AutoGrabConfig> {
+    return { ...this.autoGrabConfig };
+  }
+
+  async saveAutoGrabConfig(config: AutoGrabConfig): Promise<void> {
+    this.autoGrabConfig = { ...config };
   }
 
   async saveJobOpenPhase(jobId: string, phase: JobOpenPhase): Promise<void> {

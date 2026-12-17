@@ -54,7 +54,10 @@ import type {
 } from "./ports";
 import type { SavedPaymentMethod } from "./ports/payments";
 import { DEFAULT_TIER_RULES, TierRulesInvalidError } from "./tier";
-import { DEFAULT_OPEN_PHASE_CONFIG } from "./ports/open-phase";
+import {
+  DEFAULT_AUTO_GRAB_CONFIG,
+  DEFAULT_OPEN_PHASE_CONFIG,
+} from "./ports/open-phase";
 
 /**
  * Repository 契约用例：同一套用例分别跑 InMemoryRepository
@@ -8097,6 +8100,51 @@ export function repositoryContract(
           // open_phase_config 是迁移写入的配置、不进 truncateAll（同
           // tier_rules）：改过要还原，否则污染后面的用例。
           await repo.saveOpenPhaseConfig({ ...DEFAULT_OPEN_PHASE_CONFIG });
+        }
+      });
+
+      it("getAutoGrabConfig 空库（迁移后）返回默认配置，等于 DEFAULT_AUTO_GRAB_CONFIG", async () => {
+        expect(await repo.getAutoGrabConfig()).toEqual({
+          ...DEFAULT_AUTO_GRAB_CONFIG,
+        });
+      });
+
+      it("saveAutoGrabConfig 写入后读回一致", async () => {
+        try {
+          const updated = {
+            manualGrabMinutes: 5,
+            dailyCap: 10,
+            minIntervalMinutes: 30,
+            minReliability: 80,
+          };
+          await repo.saveAutoGrabConfig(updated);
+          expect(await repo.getAutoGrabConfig()).toEqual(updated);
+        } finally {
+          // auto_grab_config 是迁移写入的配置、不进 truncateAll（同
+          // tier_rules）：改过要还原，否则污染后面的用例。
+          await repo.saveAutoGrabConfig({ ...DEFAULT_AUTO_GRAB_CONFIG });
+        }
+      });
+
+      it("saveAutoGrabConfig 保存第二次覆盖第一次（仍只有一行，读到第二次的值）", async () => {
+        try {
+          const first = {
+            manualGrabMinutes: 3,
+            dailyCap: 4,
+            minIntervalMinutes: 45,
+            minReliability: 70,
+          };
+          await repo.saveAutoGrabConfig(first);
+          const second = {
+            manualGrabMinutes: 1,
+            dailyCap: 2,
+            minIntervalMinutes: 90,
+            minReliability: 50,
+          };
+          await repo.saveAutoGrabConfig(second);
+          expect(await repo.getAutoGrabConfig()).toEqual(second);
+        } finally {
+          await repo.saveAutoGrabConfig({ ...DEFAULT_AUTO_GRAB_CONFIG });
         }
       });
 
