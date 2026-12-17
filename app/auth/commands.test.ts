@@ -69,7 +69,9 @@ import {
   allMaliciousStrings,
   controlChars,
   emptyAndLong,
+  nonAsciiLookalikes,
   nonStrings,
+  slashBackslash,
 } from "../test/malicious-inputs";
 import {
   commandsFor,
@@ -5502,34 +5504,170 @@ describe("质保期 Dispute 命令（#1334）", () => {
     },
   );
 
-  it.each(allMaliciousStrings)(
-    "claimId 是恶意串（$label）：not found 且不落库（验收标准 2）",
-    async ({ value }) => {
-      const ctx = await refusedClaimCtx();
+  // ── 恶意输入：每个类别一个 it.each（验收标准 2，用法照
+  // app/test/malicious-inputs.test.ts）。claimId 五类都按 not found 拒。
 
-      await expect(
-        ctx.requester.raiseWarrantyDispute(value, {
-          statement: DISPUTE_STATEMENT,
-          photos: [],
-        }),
-      ).rejects.toThrow(WarrantyClaimAccessError);
-      expect(await ctx.warrantyStore.listOpenDisputes()).toEqual([]);
-    },
+  /** claimId 是恶意值：AccessError（not found），不落库、不上传照片。 */
+  async function expectClaimIdRejected(value: unknown) {
+    const ctx = await refusedClaimCtx();
+    const putsBefore = ctx.photos.puts.length;
+    await expect(
+      ctx.requester.raiseWarrantyDispute(value as string, {
+        statement: DISPUTE_STATEMENT,
+        photos: [withCapture("dispute-photo")],
+      }),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+    expect(await ctx.warrantyStore.listOpenDisputes()).toEqual([]);
+    expect(ctx.photos.puts).toHaveLength(putsBefore);
+  }
+
+  it.each(controlChars)(
+    "claimId 含控制字符（$label）：not found 且不落库（验收标准 2）",
+    async ({ value }) => expectClaimIdRejected(value),
   );
-
+  it.each(slashBackslash)(
+    "claimId 是斜杠 / 反斜杠（$label）：not found 且不落库（验收标准 2）",
+    async ({ value }) => expectClaimIdRejected(value),
+  );
+  it.each(nonAsciiLookalikes)(
+    "claimId 是近形字符（$label）：不当成合法 id，not found 且不落库（验收标准 2）",
+    async ({ value }) => expectClaimIdRejected(value),
+  );
+  it.each(emptyAndLong)(
+    "claimId 为空或超长（$label）：not found 且不落库（验收标准 2）",
+    async ({ value }) => expectClaimIdRejected(value),
+  );
   it.each(nonStrings)(
     "claimId 不是字符串（$label）：not found 且不落库（验收标准 2）",
-    async ({ value }) => {
-      const ctx = await refusedClaimCtx();
+    async ({ value }) => expectClaimIdRejected(value),
+  );
 
-      await expect(
-        ctx.requester.raiseWarrantyDispute(value as unknown as string, {
-          statement: DISPUTE_STATEMENT,
-          photos: [],
-        }),
-      ).rejects.toThrow(WarrantyClaimAccessError);
-      expect(await ctx.warrantyStore.listOpenDisputes()).toEqual([]);
+  /**
+   * input 是恶意值：命令层的 validateDisputeRaiseInput 抛校验错误，
+   * Claim 上没有 Dispute、照片一张没上传（input 里放一张合法照片，
+   * 绕过校验时它会被上传，用来证明校验先于上传）。
+   */
+  async function expectInputRejected(input: unknown, message: RegExp) {
+    const ctx = await refusedClaimCtx();
+    const putsBefore = ctx.photos.puts.length;
+    await expect(
+      ctx.requester.raiseWarrantyDispute(ctx.raised.id, input as never),
+    ).rejects.toThrow(message);
+    expect(
+      await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id),
+    ).toBeUndefined();
+    expect(ctx.photos.puts).toHaveLength(putsBefore);
+  }
+
+  /** input 被当成合法正文：按原文（换行规范化后）保存。 */
+  async function expectStatementSaved(text: string) {
+    const ctx = await refusedClaimCtx();
+    const dispute = await ctx.requester.raiseWarrantyDispute(ctx.raised.id, {
+      statement: { text, lang: "en" },
+      photos: [],
+    });
+    expect(dispute.statement.text).toBe(text.replace(/\r\n?/g, "\n"));
+    expect(
+      await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id),
+    ).toEqual(dispute);
+  }
+
+  // 说明允许换行（#1374，CR / CRLF 规范化成 LF）：controlChars 里含
+  // LF / CR 的那几条是合法正文，照 app/core/dispute.test.ts 的方式按
+  // value 过滤出会被拒的，并锁住过滤后仍有用例——全被滤掉时 it.each 会空过。
+  const rejectedStatementControlChars = controlChars.filter(
+    ({ value }) => /[\u0000-\u001f\u007f]/.test(value.replace(/[\r\n]/g, "")),
+  );
+  const acceptedStatementControlChars = controlChars.filter(
+    ({ value }) => !rejectedStatementControlChars.some((c) => c.value === value),
+  );
+  it("controlChars 过滤掉只含换行的用例后仍非空（否则下面的 it.each 空过）", () => {
+    expect(rejectedStatementControlChars.length).toBeGreaterThan(0);
+    expect(rejectedStatementControlChars.map(({ value }) => value)).toContain(
+      "\u0000",
+    );
+    expect(rejectedStatementControlChars.map(({ value }) => value)).toContain(
+      "\t",
+    );
+    expect(acceptedStatementControlChars.length).toBeGreaterThan(0);
+  });
+
+  it.each(rejectedStatementControlChars)(
+    "statement.text 含控制字符（$label）：校验失败，不落库、不上传照片（验收标准 2）",
+    async ({ value }) =>
+      expectInputRejected(
+        {
+          statement: { text: value, lang: "en" },
+          photos: [withCapture("dispute-photo")],
+        },
+        /empty|blank|control characters/,
+      ),
+  );
+  it.each(acceptedStatementControlChars)(
+    "statement.text 只含换行（$label）：是合法正文，按原文保存",
+    async ({ value }) => {
+      // 单独的 LF / CR 去掉后是空白，按空说明拒，其余照原文保存
+      if (value.trim().length === 0) {
+        await expectInputRejected(
+          { statement: { text: value, lang: "en" }, photos: [] },
+          /empty|blank/,
+        );
+      } else {
+        await expectStatementSaved(value);
+      }
     },
+  );
+  it.each(slashBackslash)(
+    "statement.text 是斜杠 / 反斜杠（$label）：合法正文，按原文保存",
+    async ({ value }) => expectStatementSaved(value),
+  );
+  it.each(nonAsciiLookalikes)(
+    "statement.text 是近形字符（$label）：合法正文，按原文保存",
+    async ({ value }) => expectStatementSaved(value),
+  );
+  it.each(emptyAndLong)(
+    "statement.text 为空或超长（$label）：校验失败，不落库、不上传照片（验收标准 2）",
+    async ({ value }) =>
+      expectInputRejected(
+        {
+          statement: { text: value, lang: "en" },
+          photos: [withCapture("dispute-photo")],
+        },
+        /empty|blank|exceed/,
+      ),
+  );
+  it.each(nonStrings)(
+    "statement.text 不是字符串（$label）：校验失败，不落库、不上传照片（验收标准 2）",
+    async ({ value }) =>
+      expectInputRejected(
+        {
+          statement: { text: value, lang: "en" },
+          photos: [withCapture("dispute-photo")],
+        },
+        /must be a string/,
+      ),
+  );
+  it.each(nonStrings)(
+    "statement.lang 不是字符串（$label）：校验失败，不落库、不上传照片（验收标准 2）",
+    async ({ value }) =>
+      expectInputRejected(
+        {
+          statement: { text: DISPUTE_STATEMENT.text, lang: value },
+          photos: [withCapture("dispute-photo")],
+        },
+        /lang must be/,
+      ),
+  );
+  it.each(nonStrings)(
+    "photos 元素不是照片（$label）：校验失败，前面的合法照片也不上传、不落库（验收标准 2）",
+    async ({ value }) =>
+      expectInputRejected(
+        {
+          statement: DISPUTE_STATEMENT,
+          photos: [withCapture("dispute-photo"), value],
+        },
+        /photo payloads/,
+      ),
   );
 });
 
