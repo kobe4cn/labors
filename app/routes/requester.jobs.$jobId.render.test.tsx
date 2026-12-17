@@ -13,6 +13,13 @@ import type { BadgeStatus } from "../ui/status-badge";
 import type { WarrantyClaimStatus } from "../core/warranty-claim";
 import { linkHrefsByName } from "../test/markup";
 
+/** 退款卡下发数据（#1875）：每行按网关结果拆 Refunded / Refund
+ *  processing 两格，只有金额、没有网关原始记录。 */
+interface RefundCardData {
+  jobPrice: { refundedCents: number; processingCents: number };
+  serviceFee: { refundedCents: number; processingCents: number };
+}
+
 // 与 requester.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化）。
 // acceptance 是 #239 的验收数据（GeoFix 已串行化；这里不带定位，
 // 「未提供定位」要显示）。
@@ -40,7 +47,7 @@ const DETAIL_BASE = {
   cancelCallOutFeeCents: null as number | null,
   cancelRefundCents: null as number | null,
   paymentAvailable: true,
-  refund: null as { jobPriceCents: number; serviceFeeCents: number } | null,
+  refund: null as RefundCardData | null,
   // #893 loader 新增：Grab 后取消的金额卡（只有未放弃 Assignment 的
   // cancelled 单才有）；金额全部取自账本。
   postGrabCancel: null as {
@@ -1661,7 +1668,11 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     status: "cancelled",
     canEdit: false,
     canCancel: false,
-    refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+    // 网关退款已派发（gateway_refunds 两条都有）：全部显示 Refunded（#1875）。
+    refund: {
+      jobPrice: { refundedCents: 12000, processingCents: 0 },
+      serviceFee: { refundedCents: 630, processingCents: 0 },
+    },
   };
 
   it("open：改价表单与取消入口都在，表单带 intent=changePrice 与当前价初值", () => {
@@ -1759,6 +1770,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).not.toContain("Total due");
     expect(html).not.toContain("NZ$9.00");
     expect(html).not.toContain("NZ$129.00");
+    // 全部已退（网关退款已派发）时没有「Refund processing」区（#1875）。
+    expect(textsOf(html, "h2")).not.toContain("Refund processing");
   });
 
   it("Grab 后取消：金额卡三行分开显示，没有 Total due 也没有退款区（#893，ADR 0004）", () => {
@@ -1968,7 +1981,11 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
         status: "cancelled",
         canEdit: false,
         canCancel: false,
-        refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+        // 网关退款已派发：全部显示 Refunded（#1875）。
+        refund: {
+          jobPrice: { refundedCents: 12000, processingCents: 0 },
+          serviceFee: { refundedCents: 630, processingCents: 0 },
+        },
       },
       "zh-CN",
     );
@@ -3003,7 +3020,11 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     canCancel: false,
     canRepublish: true,
     abandonedAfterStart: false,
-    refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+    // 网关退款已派发（gateway_refunds 两条都有）：全部显示 Refunded（#1875）。
+    refund: {
+      jobPrice: { refundedCents: 12000, processingCents: 0 },
+      serviceFee: { refundedCents: 630, processingCents: 0 },
+    },
   };
 
   /** 退款卡（标题 h2 是 title 的那张 Card）；先断言恰好一张再返回。 */
@@ -3040,6 +3061,81 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     // 链接照常在。
     expect(textsOf(html, "a")).toContain("Re-publish this job");
     expect(textsOf(html, "p")).not.toContain("Service Fee is not refunded");
+    // 全部已退时反过来：没有「Refund processing」区，也没有说明句（#1875）。
+    expect(textsOf(html, "h2")).not.toContain("Refund processing");
+    expect(html).not.toContain(
+      "Your refund has been submitted and usually arrives",
+    );
+  });
+
+  it("en：网关退款还没派发时显示「Refund processing」与说明句，不显示「Refunded」（#1875）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      // gateway_refunds 还没有这两条分录的记录：两行都是处理中。
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 12000 },
+        serviceFee: { refundedCents: 0, processingCents: 630 },
+      },
+    });
+
+    // 标题按 <h2> 元素断言：处理中恰好一处；「Refunded」区不渲染。
+    expect(textsOf(html, "h2").filter((h) => h === "Refund processing")).toHaveLength(1);
+    expect(textsOf(html, "h2")).not.toContain("Refunded");
+    // 两行应退金额，标签与 Refunded 区同一套（ADR 0004）。
+    expect(priceRows(refundCard(html, "Refund processing"))).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    // 说明句按 <p> 元素断言（内部字样不进页面）。
+    expect(textsOf(html, "p")).toContain(
+      "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
+    );
+    expect(textsOf(html, "p")).not.toContain("shortfall");
+  });
+
+  it("en：部分退款时两张卡都在，各区金额各取一格（#1875）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      // Job 价格退了 9000、差额 3000 处理中；Service Fee 还没退。
+      refund: {
+        jobPrice: { refundedCents: 9000, processingCents: 3000 },
+        serviceFee: { refundedCents: 0, processingCents: 630 },
+      },
+    });
+
+    expect(textsOf(html, "h2").filter((h) => h === "Refunded")).toHaveLength(1);
+    expect(textsOf(html, "h2").filter((h) => h === "Refund processing")).toHaveLength(1);
+    expect(priceRows(refundCard(html, "Refunded"))).toEqual([
+      ["Job price", "NZ$90.00"],
+    ]);
+    expect(priceRows(refundCard(html, "Refund processing"))).toEqual([
+      ["Job price", "NZ$30.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    expect(textsOf(html, "p")).toContain(
+      "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
+    );
+  });
+
+  it("zh-CN：网关退款还没派发时显示「退款处理中」与说明句，不显示「已退款」（#1875）", () => {
+    const html = renderDetail(
+      {
+        ...EXPIRED_REFUNDED,
+        refund: {
+          jobPrice: { refundedCents: 0, processingCents: 12000 },
+          serviceFee: { refundedCents: 0, processingCents: 630 },
+        },
+      },
+      "zh-CN",
+    );
+
+    expect(textsOf(html, "h2").filter((h) => h === "退款处理中")).toHaveLength(1);
+    expect(textsOf(html, "h2")).not.toContain("已退款");
+    expect(priceRows(refundCard(html, "退款处理中"))).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$6.30"],
+    ]);
+    expect(textsOf(html, "p")).toContain("退款已提交，通常几分钟到几个工作日到账。");
   });
 
   it("zh-CN：卡片标题是「已退款」，两行用中文标签，金额同上", () => {
