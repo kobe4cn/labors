@@ -22,6 +22,7 @@ import {
   seedClaimedAssignment,
   seedOpenJob,
   seedOrganization,
+  seedOtherWorker,
   seedWorkerRouteUsers,
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
@@ -627,5 +628,59 @@ describe("/worker 入口（worker.index）", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+});
+// 资料未填全（#1535）：loader 固定多查一次自己的资料，下发布尔
+// profileIncomplete，页面据此显示引导提示与空列表文案。种子的 worker-1
+// 资料完整（suburb + 全部 Category），worker-3 没存过资料（整行不存在）。
+describe("/worker/jobs loader：资料未填全（#1535）", () => {
+  it("资料完整（有 suburb、有 Category）：profileIncomplete false", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { profileIncomplete: boolean };
+
+    expect(result.profileIncomplete).toBe(false);
+  });
+
+  it("没存过资料：profileIncomplete true", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOtherWorker();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-3");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { profileIncomplete: boolean };
+
+    expect(result.profileIncomplete).toBe(true);
+  });
+
+  it("Category 一个都没勾（categoryIds 空数组）：profileIncomplete true", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "worker-4",
+      phone: "+64210000010",
+      role: "worker",
+    });
+    await workerRouteState.repo!.saveWorkerProfile({
+      userId: "worker-4",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: [],
+      equipment: [],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-4");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { profileIncomplete: boolean };
+
+    expect(result.profileIncomplete).toBe(true);
   });
 });

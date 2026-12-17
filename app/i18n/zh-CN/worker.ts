@@ -9,6 +9,14 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.metaTitle": "抢单 · Labors",
   "worker.jobs.empty.title": "现在没有可抢的工单",
   "worker.jobs.empty.description": "新工单会出现在这里，记得常回来看看。",
+  // 资料未填全的引导（#1535）：键与 en/worker.ts 一一对应。
+  "worker.jobs.profileIncomplete.title": "资料未填全",
+  "worker.jobs.profileIncomplete.body":
+    "服务区域和 Category 决定你能看到哪些工单，先去「我的」填好资料。",
+  "worker.jobs.profileIncomplete.link": "去完善资料",
+  "worker.jobs.empty.incompleteTitle": "先完成资料才能看到匹配的工单",
+  "worker.jobs.empty.incompleteDescription":
+    "去「我的」填写常驻区并至少勾选一个 Category，匹配的工单就会出现在这里。",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "工单详情 · Labors",
   "worker.jobDetail.youReceive": "到手金额",

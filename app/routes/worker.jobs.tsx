@@ -19,6 +19,8 @@ import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatRating } from "../i18n/rating-format";
 import { getServerContentTranslator } from "../translate/translator.server";
+import { isWorkerProfileComplete } from "../worker/profile-completeness";
+import { Alert } from "../ui/alert";
 import { Briefcase } from "../ui/icons";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
@@ -71,6 +73,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 查；查不到（个人 Requester）是 null。直接读 Organization 不违反
   // conventions 的「不直接读 Job」（读的不是 Job，也无地址裁剪问题）。
   const repository = getServerRepository();
+  // 资料完整度（#1535）：固定多查 1 次（getWorkerProfile 按 userId 取
+  // 一行，不随数据量增长），每次 loader 现算，不在客户端缓存。
+  const profileIncomplete = !isWorkerProfileComplete(
+    await repository.getWorkerProfile(user.id),
+  );
   const organizationNames = new Map(
     await Promise.all(
       [...new Set(jobs.map((entry) => entry.job.requesterId))].map(
@@ -124,7 +131,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       rows[index].translatedTitle = translated;
     }
   }
-  return { lang, rows };
+  return { lang, rows, profileIncomplete };
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -132,95 +139,124 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function WorkerJobsPage() {
-  const { lang, rows } = useLoaderData<typeof loader>();
+  const { lang, rows, profileIncomplete } = useLoaderData<typeof loader>();
+
+  // 资料未填全的引导（#1535）：按资料状态显示，不看列表是否为空——
+  // 填全前即使列表有单（少见，资料决定可见性）也要提示。链接文字避开
+  // 底栏的「Me」/「我的」，避免页面级 exact 定位撞车。
+  const hint = profileIncomplete ? (
+    <Alert tone="info" title={t(lang, "worker.jobs.profileIncomplete.title")}>
+      <p>
+        {t(lang, "worker.jobs.profileIncomplete.body")}{" "}
+        <Link to="/worker/me" className="text-primary underline">
+          {t(lang, "worker.jobs.profileIncomplete.link")}
+        </Link>
+      </p>
+    </Alert>
+  ) : null;
 
   if (rows.length === 0) {
+    const emptyKeys = profileIncomplete
+      ? {
+          title: "worker.jobs.empty.incompleteTitle",
+          description: "worker.jobs.empty.incompleteDescription",
+        } as const
+      : {
+          title: "worker.jobs.empty.title",
+          description: "worker.jobs.empty.description",
+        } as const;
     return (
-      <EmptyState
-        icon={<Briefcase size={24} />}
-        title={t(lang, "worker.jobs.empty.title")}
-        description={t(lang, "worker.jobs.empty.description")}
-      />
+      <>
+        {hint}
+        <EmptyState
+          icon={<Briefcase size={24} />}
+          title={t(lang, emptyKeys.title)}
+          description={t(lang, emptyKeys.description)}
+        />
+      </>
     );
   }
 
   return (
-    <ul className="flex flex-col gap-3">
-      {rows.map((row) => {
-        const location = [row.addressSuburb, row.addressCity]
-          .filter((part) => part !== null && part !== "")
-          .join(", ");
-        return (
-          <li key={row.id}>
-            {/* 整张卡是一个链接：卡片上不放抢单按钮，进详情后再抢。 */}
-            <Link to={`/worker/jobs/${row.id}`} className="block">
-              <Card className="transition-colors hover:border-primary">
-                <CardHeader>
-                  {/* 标题带译文时显示译文（#808），原文进详情页（#807）看。 */}
-                  <CardTitle className="line-clamp-2">
-                    {row.translatedTitle ?? row.title}
-                  </CardTitle>
-                  <span className="text-base font-semibold tabular-nums">
-                    <Money cents={row.priceCents} lang={lang} />
-                  </span>
-                </CardHeader>
-                <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-                  {location && <span>{location}</span>}
-                  <span className="tabular-nums">{row.timeWindowText}</span>
-                </p>
-                {/* Priority Window（#744）：Tier 不够的 Worker 可见但还
-                    不能抢，卡片带「X 分钟后开放」。分钟数渲染时现算
-                    （loader 只下发 opensAt，#744 的 decided 评论），
-                    suppressHydrationWarning 兜跨分钟边界的 ±1 差异。 */}
-                {row.opensAt !== null && (
-                  <p
-                    suppressHydrationWarning
-                    className="mt-1 text-sm text-muted-foreground"
-                  >
-                    {t(lang, "workerOpenPhase.opensInMinutes")
-                      .split("{minutes}")
-                      .join(
-                        String(
-                          minutesUntilOpen(new Date(row.opensAt), new Date()),
-                        ),
-                      )}
-                  </p>
-                )}
-                {/* Organization 名称（#748，ADR 0007）：Organization 名义
-                    发布的单显示名称、不显示发布的 Member；个人单
-                    organizationName 是 null，整行不渲染。名称是用户内容
-                    原样显示，不加文案键（企业名不走译名表）。 */}
-                {row.organizationName !== null && (
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    <span className="text-foreground">{row.organizationName}</span>
-                  </p>
-                )}
-                {/* Requester 评分（#490，卡片第三行，写法同详情页
-                    worker.jobs.$jobId）：平均分一位小数（formatRating 收
-                    number，null 先挡掉）+ 条数；无评分整句「暂无评分」。
-                    数字与单位分开渲染（t 不支持插值），括号用
-                    common.punct 的语言内标点。 */}
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {t(lang, "worker.jobDetail.requesterRating")}
-                  {row.requesterRating.average !== null ? (
-                    <span className="ml-2 text-foreground tabular-nums">
-                      {formatRating(row.requesterRating.average, lang)}
-                      {t(lang, "common.punct.openParen")}
-                      {row.requesterRating.count}{" "}
-                      {t(lang, "worker.jobDetail.ratingCountUnit")}
-                      {t(lang, "common.punct.closeParen")}
+    <>
+      {hint}
+      <ul className="flex flex-col gap-3">
+        {rows.map((row) => {
+          const location = [row.addressSuburb, row.addressCity]
+            .filter((part) => part !== null && part !== "")
+            .join(", ");
+          return (
+            <li key={row.id}>
+              {/* 整张卡是一个链接：卡片上不放抢单按钮，进详情后再抢。 */}
+              <Link to={`/worker/jobs/${row.id}`} className="block">
+                <Card className="transition-colors hover:border-primary">
+                  <CardHeader>
+                    {/* 标题带译文时显示译文（#808），原文进详情页（#807）看。 */}
+                    <CardTitle className="line-clamp-2">
+                      {row.translatedTitle ?? row.title}
+                    </CardTitle>
+                    <span className="text-base font-semibold tabular-nums">
+                      <Money cents={row.priceCents} lang={lang} />
                     </span>
-                  ) : (
-                    <span className="ml-2 text-foreground">
-                      {t(lang, "worker.jobDetail.noRating")}
-                    </span>
+                  </CardHeader>
+                  <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                    {location && <span>{location}</span>}
+                    <span className="tabular-nums">{row.timeWindowText}</span>
+                  </p>
+                  {/* Priority Window（#744）：Tier 不够的 Worker 可见但还
+                      不能抢，卡片带「X 分钟后开放」。分钟数渲染时现算
+                      （loader 只下发 opensAt，#744 的 decided 评论），
+                      suppressHydrationWarning 兜跨分钟边界的 ±1 差异。 */}
+                  {row.opensAt !== null && (
+                    <p
+                      suppressHydrationWarning
+                      className="mt-1 text-sm text-muted-foreground"
+                    >
+                      {t(lang, "workerOpenPhase.opensInMinutes")
+                        .split("{minutes}")
+                        .join(
+                          String(
+                            minutesUntilOpen(new Date(row.opensAt), new Date()),
+                          ),
+                        )}
+                    </p>
                   )}
-                </p>
-              </Card>
-            </Link>
-          </li>
-        );
-      })}
-    </ul>
+                  {/* Organization 名称（#748，ADR 0007）：Organization 名义
+                      发布的单显示名称、不显示发布的 Member；个人单
+                      organizationName 是 null，整行不渲染。名称是用户内容
+                      原样显示，不加文案键（企业名不走译名表）。 */}
+                  {row.organizationName !== null && (
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      <span className="text-foreground">{row.organizationName}</span>
+                    </p>
+                  )}
+                  {/* Requester 评分（#490，卡片第三行，写法同详情页
+                      worker.jobs.$jobId）：平均分一位小数（formatRating 收
+                      number，null 先挡掉）+ 条数；无评分整句「暂无评分」。
+                      数字与单位分开渲染（t 不支持插值），括号用
+                      common.punct 的语言内标点。 */}
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {t(lang, "worker.jobDetail.requesterRating")}
+                    {row.requesterRating.average !== null ? (
+                      <span className="ml-2 text-foreground tabular-nums">
+                        {formatRating(row.requesterRating.average, lang)}
+                        {t(lang, "common.punct.openParen")}
+                        {row.requesterRating.count}{" "}
+                        {t(lang, "worker.jobDetail.ratingCountUnit")}
+                        {t(lang, "common.punct.closeParen")}
+                      </span>
+                    ) : (
+                      <span className="ml-2 text-foreground">
+                        {t(lang, "worker.jobDetail.noRating")}
+                      </span>
+                    )}
+                  </p>
+                </Card>
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
+    </>
   );
 }

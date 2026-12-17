@@ -8,6 +8,15 @@ export default {
   "worker.jobs.empty.title": "No open jobs right now",
   "worker.jobs.empty.description":
     "New jobs will appear here — check back soon.",
+  // 资料未填全的引导（#1535）：按资料状态显示，不看列表是否为空。
+  // 链接文字避开底栏的「Me」，避免页面级 exact 定位撞车。
+  "worker.jobs.profileIncomplete.title": "Profile incomplete",
+  "worker.jobs.profileIncomplete.body":
+    "Your service area and Category decide which jobs you can see. Add them in your profile first.",
+  "worker.jobs.profileIncomplete.link": "Complete your profile",
+  "worker.jobs.empty.incompleteTitle": "Finish your profile to see matched jobs",
+  "worker.jobs.empty.incompleteDescription":
+    "Add your home suburb and at least one Category in Me, then matched jobs will appear here.",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "Job details · Labors",
   "worker.jobDetail.youReceive": "You receive",

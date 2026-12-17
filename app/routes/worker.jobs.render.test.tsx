@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import WorkerLayout from "./worker";
 import WorkerJobsPage from "./worker.jobs";
 import type { Lang } from "../i18n";
+import { linkHrefsByName } from "../test/markup";
 
 // 与 worker.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
 // 第一行有评分、第二行无评分（#490 的两种展示都覆盖）；两行都是个人
@@ -59,6 +60,8 @@ const ROWS: Array<{
 function renderJobs(
   rows: typeof ROWS,
   lang: Lang = "en",
+  /** 资料未填全（#1535）：loader 下发的 profileIncomplete，默认填全。 */
+  profileIncomplete = false,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -80,7 +83,7 @@ function renderJobs(
       hydrationData={{
         loaderData: {
           "routes/worker": { lang },
-          "routes/worker.jobs": { lang, rows },
+          "routes/worker.jobs": { lang, rows, profileIncomplete },
         },
       }}
     />,
@@ -236,5 +239,61 @@ describe("/worker/jobs 空状态", () => {
 
     expect(html).toContain("现在没有可抢的工单");
     expect(html).toContain("新工单会出现在这里，记得常回来看看。");
+  });
+});
+
+// 资料未填全的引导（#1535）：提示按资料状态显示（不看列表是否为空），
+// 内含指向 /worker/me 的链接；空列表换用「先完成资料」文案，填全后
+// 恢复原文案。链接按可访问名断言（linkHrefsByName，代替
+// getByRole("link", { name })）：底栏也有指向 /worker/me 的「Me」链接，
+// 整页搜 href 会空过，按名字取才能定位到提示里的那一个。
+describe("/worker/jobs 资料未填全的引导（#1535）", () => {
+  it("未填全 + 空列表：顶部提示与去「我的」的链接，空状态换新文案（en）", () => {
+    const html = renderJobs([], "en", true);
+
+    // 提示存在，链接恰好一个、指向 /worker/me。
+    expect(html).toContain("Profile incomplete");
+    expect(html).toContain(
+      "Your service area and Category decide which jobs you can see.",
+    );
+    expect(linkHrefsByName(html, "Complete your profile")).toEqual([
+      "/worker/me",
+    ]);
+    // 空状态是新文案，不再是原文案。
+    expect(html).toContain("Finish your profile to see matched jobs");
+    expect(html).not.toContain("No open jobs right now");
+    expect(html).not.toContain("New jobs will appear here");
+    expect(html).not.toContain("Garden tidy-up");
+  });
+
+  it("未填全 + 空列表：中文文案与链接", () => {
+    const html = renderJobs([], "zh-CN", true);
+
+    expect(html).toContain("资料未填全");
+    expect(html).toContain("服务区域和 Category 决定你能看到哪些工单");
+    expect(linkHrefsByName(html, "去完善资料")).toEqual(["/worker/me"]);
+    expect(html).toContain("先完成资料才能看到匹配的工单");
+  });
+
+  it("未填全 + 列表有单：提示照常显示在卡片上方（按资料状态判断，不看列表）", () => {
+    const html = renderJobs(ROWS, "en", true);
+
+    expect(html).toContain("Profile incomplete");
+    expect(linkHrefsByName(html, "Complete your profile")).toEqual([
+      "/worker/me",
+    ]);
+    // 卡片照常渲染。
+    expect(html).toContain("Garden tidy-up");
+  });
+
+  it("填全后：提示消失，空状态恢复原文案", () => {
+    const html = renderJobs([], "en", false);
+
+    // 先断言空状态渲染了（目标存在），再做否定断言，否则空过。
+    expect(html).toContain("No open jobs right now");
+    expect(html).toContain("New jobs will appear here");
+    expect(html).not.toContain("Profile incomplete");
+    expect(html).not.toContain("Finish your profile to see matched jobs");
+    expect(linkHrefsByName(html, "Complete your profile")).toEqual([]);
   });
 });
