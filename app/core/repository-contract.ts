@@ -8151,6 +8151,29 @@ export function repositoryContract(
         expect(await repo.getAutoGrabRule(existing)).toBeUndefined();
         expect(await repo.getAutoGrabRule(missing)).toBeUndefined();
       });
+
+      // #1953：调度规则每轮一次 listEnabledAutoGrabRules，不逐 Worker 查。
+      it("listEnabledAutoGrabRules 只返回 enabled = true 的规则；停用的和没存过规则的不在其中", async () => {
+        // 没存过任何规则时空数组。
+        expect(await repo.listEnabledAutoGrabRules()).toEqual([]);
+
+        const enabledWorker = await newWorker("+64211234567");
+        const disabledWorker = await newWorker("+64211234568");
+        const enabled = { ...maxDistanceRule(enabledWorker), enabled: true };
+        const disabled = { ...serviceAreaRule(disabledWorker), enabled: false };
+        await repo.saveAutoGrabRule(enabled);
+        await repo.saveAutoGrabRule(disabled);
+
+        // 启用的列出、停用的不列出；读回的是副本（改返回值不动已存数据）。
+        const listed = await repo.listEnabledAutoGrabRules();
+        expect(listed).toEqual([enabled]);
+        listed[0]?.categoryIds.push("hacked");
+        expect(await repo.getAutoGrabRule(enabledWorker)).toEqual(enabled);
+
+        // 同一 Worker 存成停用后不再列出（覆盖写语义同一份）。
+        await repo.saveAutoGrabRule({ ...enabled, enabled: false });
+        expect(await repo.listEnabledAutoGrabRules()).toEqual([]);
+      });
     });
 
     describe("新 Job 推送记录（listWorkerProfiles / claimJobPush）", () => {
