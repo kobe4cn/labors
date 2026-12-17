@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import RequesterNewJobPage from "./requester.jobs.new";
 import type { Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
+import { alertTexts } from "../test/markup";
 
 // 与 requester.jobs.new.tsx loader 下发的结构一致（#305 起含 categories：
 // id / 界面语言名称 / Service Fee 费率；#395 起含 Price Guide——delivery
@@ -1569,5 +1570,166 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
     expect(html).toContain(
       `<input type="hidden" name="onBehalfOf" value="${ORG_ID}"`,
     );
+  });
+});
+
+// Organization 发布失败提示（#1435）：action 以 orgError / orgPaymentFailed
+// 回主表单时，页头之下、主表单之上渲染恰好一条打断性 Alert（role="alert"，
+// destructive 色调），标题与正文只取字典固定键——细节（付款方式 id、
+// 网关的 declineCode / message）不在 actionData 里，页面也没有别的材料
+// 可拼。主表单照常回填用户自己填的 values（含名义下拉的选中），hidden
+// 令牌仍是 loader 本次下发的——提交上来的原令牌一个字都不回显（同
+// #1433：回显只会被下一次提交原样带上）。
+describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435）", () => {
+  // 与 orgFailureData 回传的 values 形状一致（readPublishFormValues 的
+  // PUBLISH_FIELDS）。提交令牌与 loader 夹具值故意不同，回显才断言得出。
+  const SUBMITTED = {
+    title: "Org failure keeps my input",
+    description: "Still here",
+    price: "120.00",
+    date: "2027-01-15",
+    start: "09:00",
+    end: "11:00",
+    categoryId: "plumbing",
+    addressStreet: "12 Main Street",
+    addressSuburb: "Mt Wellington",
+    addressCity: "Auckland",
+    addressPostcode: "1060",
+    submissionToken: "0c1e3f5a-7b9d-4e2f-8a6c-1d3b5f7a9c2e",
+    onBehalfOf: "7c2d4e6a-8b0c-4d2e-9a1b-3f5d7a9b1c3e",
+  };
+
+  /** orgFailureData 的回包形状 + values / 勾选通道一起渲染成静态标记。
+   *  testPaymentMode 传 false（live 密钥）：「测试支付」提示也是 warning
+   *  Alert（role="alert"），关掉它「恰好一条」才断言得出——org 的这条
+   *  是页面上唯一的打断性提示。 */
+  function renderWith(payload: object, lang: Lang = "en"): string {
+    return renderNewJob(
+      true,
+      lang,
+      {
+        ...payload,
+        values: SUBMITTED,
+        requiredEquipment: [],
+        requiredCredentials: [],
+      },
+      // onBehalfOf 在选择器列表里：回填后下拉应选中它（失败不丢名义）。
+      {
+        organizations: [
+          { id: SUBMITTED.onBehalfOf, name: "Kiwi Plumbing Ltd" },
+        ],
+      },
+      false,
+    );
+  }
+
+  // [标签, 回包, title, body]；文案与字典逐字一致（en 是键源）。
+  const CASES: [string, object, string, string][] = [
+    [
+      "orgError=forbidden（403）",
+      { orgError: "forbidden" },
+      "You don't have permission to post on behalf of this Organization",
+      "Ask an admin of this Organization to authorize you, or post under your own name.",
+    ],
+    [
+      "orgError=overLimit（400）",
+      { orgError: "overLimit" },
+      "This amount is over the Organization's per-job limit for you",
+      "Post at a lower price, or ask an admin to raise your limit.",
+    ],
+    [
+      "orgError=noPaymentMethod（409）",
+      { orgError: "noPaymentMethod" },
+      "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+      "Once a payment method is added, you can post under this Organization's name.",
+    ],
+    [
+      "orgPaymentFailed（402）",
+      { orgPaymentFailed: true },
+      "We couldn't charge the Organization's payment method, so the Job wasn't posted",
+      "You can try again, or post under your own name.",
+    ],
+  ];
+
+  it.each(CASES)("%s：表单上方恰好一条 Alert，标题与正文取固定字典键", (_label, payload, title, body) => {
+    const html = renderWith(payload);
+
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([{ title, body }]);
+    // 位置：页头之下、主表单之上（在 <form 开标签之前）。
+    expect(html.indexOf('role="alert"')).toBeLessThan(html.indexOf("<form"));
+  });
+
+  it.each(CASES)("%s：zh-CN 同一条 Alert，文案逐字对应", (_label, payload, _enTitle, _enBody) => {
+    const alerts = alertTexts(renderWith(payload, "zh-CN"));
+    const zh = ZH_TEXTS.get(_label);
+    expect(zh).toBeDefined();
+    expect(alerts).toEqual([{ title: zh![0], body: zh![1] }]);
+  });
+
+  // zh 文案（标题照票面原文）与 CASES 一一同键对应。
+  const ZH_TEXTS = new Map<string, [string, string]>([
+    [
+      "orgError=forbidden（403）",
+      [
+        "你没有以这个 Organization 名义发布的权限",
+        "请联系这个 Organization 的管理员，或改用个人名义发布。",
+      ],
+    ],
+    [
+      "orgError=overLimit（400）",
+      [
+        "超过 Organization 给你的单张上限",
+        "降低价格后再试，或请联系管理员上调你的上限。",
+      ],
+    ],
+    [
+      "orgError=noPaymentMethod（409）",
+      [
+        "这个 Organization 还没有绑定付款方式，请联系管理员",
+        "管理员绑定付款方式后，就能以这个 Organization 的名义发布。",
+      ],
+    ],
+    [
+      "orgPaymentFailed（402）",
+      [
+        "没能用 Organization 的付款方式完成扣款，Job 没有发布",
+        "你可以直接重试，或改用个人名义发布。",
+      ],
+    ],
+  ]);
+
+  it("回填：values 进主表单、名义下拉仍选中、hidden 令牌是 loader 新令牌", () => {
+    const html = renderWith({ orgError: "noPaymentMethod" });
+
+    const title = html.match(/<input[^>]*name="title"[^>]*>/);
+    expect(title).not.toBeNull();
+    expect(title![0]).toContain(`value="${SUBMITTED.title}"`);
+    const selected = html.match(/<option[^>]*selected[^>]*>/g) ?? [];
+    expect(
+      selected.some((tag) => tag.includes(SUBMITTED.onBehalfOf)),
+    ).toBe(true);
+    // 令牌：恰好一个 hidden，值是 loader 本次下发的；提交上来的原令牌
+    // 一个字都不出现在页面里（不回显）。
+    const tags = html.match(/<input[^>]*name="submissionToken"[^>]*>/g) ?? [];
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toContain(`value="${LOADER_DATA.submissionToken}"`);
+    expect(html).not.toContain(SUBMITTED.submissionToken);
+  });
+
+  // 脏 actionData 防线（同 #226 的口径）：未知错误码 / 非 true 标志不渲染
+  // alert，页面照常渲染表单。
+  it("orgError 是未知值：不渲染 Alert，页面照常", () => {
+    const html = renderWith({ orgError: "nonsense" });
+
+    expect(alertTexts(html)).toEqual([]);
+    expect(html).toContain('name="title"');
+  });
+
+  it("orgPaymentFailed 不是 true：不渲染 Alert，页面照常", () => {
+    const html = renderWith({ orgPaymentFailed: "yes" });
+
+    expect(alertTexts(html)).toEqual([]);
+    expect(html).toContain('name="title"');
   });
 });
