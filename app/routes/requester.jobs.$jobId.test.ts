@@ -13,13 +13,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Marketplace } from "../core/marketplace";
-import type { InMemoryRepository } from "../core/fakes";
-import { InMemoryPhotoStore } from "../core/fakes";
+import { InMemoryRepository, InMemoryPhotoStore } from "../core/fakes";
 import {
   InMemoryTranslationCache,
   RecordingTranslator,
 } from "../core/fakes/translation";
 import type { Assignment, Job, PhotoStore } from "../core/ports";
+import type { JobPaymentStatus } from "../core/ports/job";
 import type { Translator } from "../core/ports";
 // 409 并发用例直接 new：resetModules 之后这里的 class 与路由侧不是同一个，
 // Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
@@ -801,6 +801,204 @@ describe("/requester/jobs/:jobId loader：去付款（#1482）", () => {
     expect(data.status).toBe("pendingPayment");
     expect(data.organizationName).not.toBeNull();
     expect(data.canPay).toBe(false);
+  });
+});
+
+// #1874（#1852 拆 3/6）：付款回跳的自动等待。URL 带 ?paid=1（付款页
+// return_url 拼的，Stripe 回跳时还会追加自己的参数）且是本人待付款的单、
+// 付款记录仍是 pending 时下发 awaitingPaymentConfirmation: true，组件据此
+// 在浏览器端每 2 秒重新取数等 webhook；其余一律 false——非回跳打开行为
+// 不变，乱序（付款记录先于 Job 推进，#1011 审查）、已付款、Organization
+// 代看（canPay false）都不等待。
+describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）", () => {
+  /** 一张停在 pendingPayment 的单 + pending 付款记录（requester-1 个人，
+   *  写法同上面 #695 组的 seedUnpaidJob）。 */
+  async function seedAwaitingPayment(): Promise<Job> {
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    return repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Fence painting",
+        description: { text: "Pay first", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      },
+      { price: 12_000, fee: 630 },
+    );
+  }
+
+  /** 乱序用例（#1011 审查）的测试口：只改付款记录状态、不动 Job。写法
+   *  同 app/routes/requester.jobs.$jobId.pay.test.ts 的 PayRouteRepository。 */
+  class PaymentAheadRepository extends InMemoryRepository {
+    async setJobPaymentStatus(
+      jobId: string,
+      status: JobPaymentStatus,
+    ): Promise<void> {
+      const payment = this.jobPayments.get(jobId);
+      if (payment !== undefined) {
+        this.jobPayments.set(jobId, { ...payment, status });
+      }
+    }
+  }
+
+  it("带 paid=1 且付款记录仍是 pending：awaitingPaymentConfirmation true", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const job = await seedAwaitingPayment();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1&redirect_status=succeeded&payment_intent=pi_1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
+    expect(data.canPay).toBe(true);
+    expect(data.awaitingPaymentConfirmation).toBe(true);
+    // 归属门的 1 次（#695）之外只多查这 1 次付款记录，不随轮询增长。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    );
+    expect(repoCounted.calls.getJobPayment).toBe(2);
+  });
+
+  it("不带 paid（非回跳打开）：false，也不多查付款记录", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const job = await seedAwaitingPayment();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { awaitingPaymentConfirmation: boolean };
+
+    expect(data.awaitingPaymentConfirmation).toBe(false);
+    // 归属门为待付款单查的那 1 次（#695 的两格金额）之外不多查：轮询只
+    // 在浏览器端，loader 不留定时任务。
+    expect(repoCounted.calls.getJobPayment).toBe(1);
+  });
+
+  it("paid=0（脏值只认字面 1）：false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const job = await seedAwaitingPayment();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=0`,
+      ),
+    )) as { awaitingPaymentConfirmation: boolean };
+
+    expect(data.awaitingPaymentConfirmation).toBe(false);
+  });
+
+  it("带 paid=1 但付款记录已 succeeded（乱序，#1011 审查）：false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = new PaymentAheadRepository();
+    workerRouteState.repo = repo;
+    const job = await seedAwaitingPayment();
+    await repo.setJobPaymentStatus(job.id, "succeeded");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
+    // Job 还停在 pendingPayment（canPay true），但付款记录已推进：不等待。
+    expect(data.canPay).toBe(true);
+    expect(data.awaitingPaymentConfirmation).toBe(false);
+  });
+
+  it("带 paid=1 但单已付款（open）：false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { status: string; awaitingPaymentConfirmation: boolean };
+
+    expect(data.status).toBe("open");
+    expect(data.awaitingPaymentConfirmation).toBe(false);
+  });
+
+  it("Organization Member 代看带 paid=1：false，也不查付款记录", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: org.id,
+        publishedBy: "requester-1",
+        title: "Garden tidy-up",
+        description: { text: "Mow the lawn", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: new Date("2027-01-11T20:00:00Z"),
+          end: new Date("2027-01-11T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-10T08:00:00Z"),
+      },
+      { price: 12_000, fee: 630 },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+    const repoCounted = countingProxy(repo);
+    workerRouteState.repo = repoCounted.proxy;
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
+    // canPay false（付款页对 Organization 名义的单一律 404）：不轮询，
+    // 付款记录只有归属门查的那 1 次。
+    expect(data.canPay).toBe(false);
+    expect(data.awaitingPaymentConfirmation).toBe(false);
+    expect(repoCounted.calls.getJobPayment).toBe(1);
   });
 });
 
