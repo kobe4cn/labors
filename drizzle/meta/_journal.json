@@ -498,6 +498,13 @@
       "when": 1797479336417,
       "tag": "0070_jobs_coordinates",
       "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1797493199351,
+      "tag": "0071_auto_grab_config",
+      "breakpoints": true
     }
   ]
 }
