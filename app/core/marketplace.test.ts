@@ -10820,6 +10820,51 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     error.mockRestore();
   });
 
+  it("第 3 次尝试发送期间 Requester 抢先验收：不再计数、不打放弃日志（#1777）", async () => {
+    let sendCalls = 0;
+    let acceptDuringSend: (() => Promise<unknown>) | undefined;
+    const failing: SmsSender = {
+      async sendSms() {
+        sendCalls += 1;
+        // 第 3 次发送时（再失败就到上限）验收抢先落地，remindDue 拿着
+        // 旧快照写回次数，前置条件不再满足
+        if (sendCalls === ACCEPTANCE_REMINDER_MAX_ATTEMPTS) {
+          await acceptDuringSend?.();
+        }
+        throw new Error("sms gateway down");
+      },
+    };
+    const { marketplace, clock, assignment } = await submittedAssignment({
+      sms: failing,
+    });
+    acceptDuringSend = () => marketplace.accept("r1", assignment.id);
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stepsMs = [
+      ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS,
+      2 * 3600_000,
+      2 * 3600_000,
+    ];
+    for (const step of stepsMs) {
+      clock.advance(step);
+      await marketplace.advanceToNow();
+    }
+
+    expect(sendCalls).toBe(ACCEPTANCE_REMINDER_MAX_ATTEMPTS);
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("accepted");
+    // 被抢先的那一轮不计数：停在 2，不是 3
+    expect(after?.acceptanceReminderAttempts).toBe(
+      ACCEPTANCE_REMINDER_MAX_ATTEMPTS - 1,
+    );
+    expect(
+      error.mock.calls.filter((call) =>
+        call.join(" ").startsWith("acceptance reminder given up"),
+      ),
+    ).toHaveLength(0);
+    error.mockRestore();
+  });
+
   it("失败 1 次后下一轮成功：照常记 reminderSentAt，acceptanceReminderAttempts 仍是 1 不清零（回归，#1777）", async () => {
     const inner = new FakeSmsSender();
     let failNext = true;
