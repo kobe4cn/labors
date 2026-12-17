@@ -34,6 +34,10 @@ import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 
+// 两张表单的 action 固定成本页路径：无 action 的 <Form> 会提交到当前 URL，
+// 保存成功后再提交就把 ?saved=autoGrab 带过去（#1896 浏览器验收）。
+const PAGE_PATH = "/operator/open-phases";
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能配置阶段时长（同 /operator/tiers）。
@@ -142,7 +146,7 @@ export default function OperatorOpenPhasesPage() {
         title={t(lang, "operator.openPhases.title")}
         description={t(lang, "operator.openPhases.description")}
       />
-      <Form method="post">
+      <Form method="post" action={PAGE_PATH}>
         <Card>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
@@ -188,12 +192,15 @@ export default function OperatorOpenPhasesPage() {
           </div>
         </Card>
       </Form>
-      {savedAutoGrab ? (
+      {/* 本次提交 400（任一表单）说明没保存：即使 loader 数据仍带着上次
+         的 savedAutoGrab（4xx 后不重跑 loader），也不显示成功提示，免得
+         和字段错误同时出现、让人以为非法值已存上（#1896 浏览器验收）。 */}
+      {savedAutoGrab && formResult === undefined ? (
         <Alert tone="success">
           {t(lang, "operator.openPhases.autoGrab.saved")}
         </Alert>
       ) : null}
-      <Form method="post">
+      <Form method="post" action={PAGE_PATH}>
         <Card>
           <CardTitle>
             {t(lang, "operator.openPhases.autoGrab.heading")}

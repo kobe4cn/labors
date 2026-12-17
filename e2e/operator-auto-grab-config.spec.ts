@@ -85,6 +85,10 @@ test("Operator 配置自动抢单参数：保存成功提示与新值、非法�
     await interval.fill("-1");
     await autoGrabSaveButton(page).click();
     await expect(page.getByText("Enter a valid value.")).toHaveCount(1);
+    // 刚才的保存成功提示不能和字段错误同时出现（URL 不再带
+    // ?saved=autoGrab），否则用户会以为 -1 已存上（#1896 浏览器验收）。
+    await expect(page.getByText("Auto-grab settings saved.")).toHaveCount(0);
+    await expect(page).toHaveURL(/\/operator\/open-phases$/);
     const describedId = await interval.getAttribute("aria-describedby");
     expect(describedId).toBeTruthy();
     await expect(page.locator(`[id="${describedId}"]`)).toHaveText(
