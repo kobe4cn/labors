@@ -16,8 +16,9 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import { isPlausibleId } from "./ids";
 import type { Cents } from "./money";
 import { isNzPublicHoliday } from "./nz-public-holidays";
+import { putPhoto, type PhotoUpload } from "./marketplace/context";
 import { workerPayableOnAcceptance } from "./payable";
-import type { Clock, LocalizedText, Repository } from "./ports";
+import type { Clock, LocalizedText, PhotoStore, Repository } from "./ports";
 import { addDays, isWithinWarranty } from "./warranty";
 
 /** Claim 提出后满多少个工作日未提交返修即超时（#330 决定 A：NZ 周一到周五；#336 再扣除全国性公共假日）。 */
@@ -192,6 +193,43 @@ export interface WarrantyRecoveryEvent extends NewWarrantyRecoveryEvent {
   claimId: string;
   workerId: string;
 }
+
+/** 质保期 Dispute 的裁决（#432 决定 3A）：退款或驳回，两种都由 Operator 提交、财务确认后才结案（#1337）。 */
+export type WarrantyDisputeVerdictKind = "refund" | "reject";
+
+/**
+ * 一条质保期 Dispute（#1334，GLOSSARY「Dispute」）：Requester 对质保期内
+ * refused / timedOut 的 Warranty Claim 发起的争议，按 Claim 记录（同一个
+ * Assignment 可以有多张 Claim，所以键一律是 claimId 不是 assignmentId）。
+ * 每个 Claim 至多一条（#432 决定 2A）；发起不改 Claim、Assignment 的状态，
+ * 也不动账本。
+ */
+export interface WarrantyDispute {
+  id: string;
+  claimId: string;
+  assignmentId: string;
+  jobId: string;
+  /** 发起人：个人单是 Requester 的用户 id，组织单是 orgId（ADR 0007）。 */
+  raisedBy: string;
+  raisedAt: Date;
+  /** Requester 的说明（原文 + 原文语言）。 */
+  statement: LocalizedText;
+  /** 说明所附照片的 refs（0–5 张，refs 由 photos.put 分配）。 */
+  photoRefs: string[];
+  /** 已提交的裁决（#1337）；未提交时 undefined。 */
+  verdictKind?: WarrantyDisputeVerdictKind;
+  /** 裁决退款的金额（分）；只有 verdictKind === "refund" 时有值。 */
+  amountCents?: Cents;
+  submittedBy?: string;
+  submittedAt?: Date;
+  /** 财务确认（#1337，确认即结案）；未确认时 undefined。 */
+  confirmedBy?: string;
+  /** 结案时刻 = 财务确认时刻；未结案时 undefined。 */
+  resolvedAt?: Date;
+}
+
+/** 待持久化的质保期 Dispute，id 由存储分配。 */
+export type NewWarrantyDispute = Omit<WarrantyDispute, "id">;
 
 /** Warranty Claim 存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。 */
 export interface WarrantyClaimStore {
@@ -379,6 +417,32 @@ export interface WarrantyClaimStore {
   listByStatuses(
     statuses: readonly WarrantyClaimStatus[],
   ): Promise<WarrantyClaim[]>;
+  /**
+   * 新建质保期 Dispute（#1334）。同一 Claim 已有 Dispute 时抛
+   * WarrantyDisputeAlreadyExistsError——PostgreSQL 侧由 claim_id 的唯一
+   * 约束兜底（#432 决定 2A），是并发下的最终防线。
+   */
+  insertDispute(dispute: NewWarrantyDispute): Promise<WarrantyDispute>;
+  /** 该 Claim 的质保期 Dispute；没有时 undefined。 */
+  getDisputeByClaim(claimId: string): Promise<WarrantyDispute | undefined>;
+  /**
+   * 该 Assignment 下有质保期 Dispute 的 Claim 及其 Dispute（#1337 的
+   * assignRepair 门禁用），一次查回、按 Dispute 的插入顺序返回；同一
+   * Assignment 的多张 Claim 各自的 Dispute 都在这里。id 形状不对或没有
+   * Dispute 时返回空数组。
+   */
+  listDisputesByAssignment(
+    assignmentId: string,
+  ): Promise<Array<{ dispute: WarrantyDispute; claim: WarrantyClaim }>>;
+  /**
+   * 按 photoRefs 里的一个 ref 查质保期 Dispute（照 DisputeStore 的
+   * findByPhotoRef：/photos/:ref 的授权分支）：完整相等才算命中（不是
+   * 子串匹配），命中返回副本，没有（含 ref 是别的 ref 的前缀）返回
+   * undefined。
+   */
+  findDisputeByPhotoRef(ref: string): Promise<WarrantyDispute | undefined>;
+  /** 未结案的质保期 Dispute（resolvedAt 为空），按插入顺序返回。 */
+  listOpenDisputes(): Promise<WarrantyDispute[]>;
 }
 
 /**
@@ -402,6 +466,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   private readonly claims: WarrantyClaim[] = [];
   private readonly repairs: WarrantyRepair[] = [];
   private readonly recoveryEvents: WarrantyRecoveryEvent[] = [];
+  private readonly disputes: WarrantyDispute[] = [];
   private readonly ledger?: AtomicLedger;
 
   constructor(ledger?: AtomicLedger) {
@@ -877,6 +942,76 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       .filter((claim) => statuses.includes(claim.status))
       .map(copyClaim);
   }
+
+  /** 同步按 Claim 查 Dispute：insertDispute 的前置检查不经过 await。 */
+  private disputeOfClaim(claimId: string): WarrantyDispute | undefined {
+    return this.disputes.find((dispute) => dispute.claimId === claimId);
+  }
+
+  async insertDispute(dispute: NewWarrantyDispute): Promise<WarrantyDispute> {
+    if (this.disputeOfClaim(dispute.claimId) !== undefined) {
+      throw new WarrantyDisputeAlreadyExistsError(dispute.claimId);
+    }
+    const saved: WarrantyDispute = {
+      ...dispute,
+      id: crypto.randomUUID(),
+      statement: { ...dispute.statement },
+      photoRefs: [...dispute.photoRefs],
+      raisedAt: new Date(dispute.raisedAt),
+    };
+    this.disputes.push(saved);
+    return copyDispute(saved);
+  }
+
+  async getDisputeByClaim(
+    claimId: string,
+  ): Promise<WarrantyDispute | undefined> {
+    if (!isPlausibleId(claimId)) {
+      return undefined;
+    }
+    const found = this.disputeOfClaim(claimId);
+    return found === undefined ? undefined : copyDispute(found);
+  }
+
+  async listDisputesByAssignment(
+    assignmentId: string,
+  ): Promise<Array<{ dispute: WarrantyDispute; claim: WarrantyClaim }>> {
+    if (!isPlausibleId(assignmentId)) {
+      return [];
+    }
+    // 保存顺序即 Dispute 的写入顺序（对齐 PG 的 ORDER BY seq）；对齐 PG
+    // 适配器的 inner join：Claim 已不存在的 Dispute 不返回。
+    const result: Array<{ dispute: WarrantyDispute; claim: WarrantyClaim }> =
+      [];
+    for (const dispute of this.disputes) {
+      const claim = this.claims.find(
+        (candidate) => candidate.id === dispute.claimId,
+      );
+      if (claim === undefined || claim.assignmentId !== assignmentId) {
+        continue;
+      }
+      result.push({ dispute: copyDispute(dispute), claim: copyClaim(claim) });
+    }
+    return result;
+  }
+
+  async findDisputeByPhotoRef(
+    ref: string,
+  ): Promise<WarrantyDispute | undefined> {
+    if (!isPlausibleId(ref)) {
+      return undefined;
+    }
+    const found = this.disputes.find((dispute) =>
+      dispute.photoRefs.includes(ref),
+    );
+    return found === undefined ? undefined : copyDispute(found);
+  }
+
+  async listOpenDisputes(): Promise<WarrantyDispute[]> {
+    return this.disputes
+      .filter((dispute) => dispute.resolvedAt === undefined)
+      .map(copyDispute);
+  }
 }
 
 function copyClaim(claim: WarrantyClaim): WarrantyClaim {
@@ -919,6 +1054,29 @@ function copyRepair(repair: WarrantyRepair): WarrantyRepair {
 
 function copyRecoveryEvent(event: WarrantyRecoveryEvent): WarrantyRecoveryEvent {
   return { ...event, at: new Date(event.at) };
+}
+
+function copyDispute(dispute: WarrantyDispute): WarrantyDispute {
+  return {
+    ...dispute,
+    statement: { ...dispute.statement },
+    photoRefs: [...dispute.photoRefs],
+    raisedAt: new Date(dispute.raisedAt),
+    ...(dispute.submittedAt === undefined
+      ? {}
+      : { submittedAt: new Date(dispute.submittedAt) }),
+    ...(dispute.resolvedAt === undefined
+      ? {}
+      : { resolvedAt: new Date(dispute.resolvedAt) }),
+  };
+}
+
+/** 同一 Claim 已有质保期 Dispute：每个 Claim 至多一条（#432 决定 2A）。 */
+export class WarrantyDisputeAlreadyExistsError extends Error {
+  constructor(claimId: string) {
+    super(`warranty claim ${claimId} already has a dispute record`);
+    this.name = "WarrantyDisputeAlreadyExistsError";
+  }
 }
 
 /**
@@ -1140,6 +1298,8 @@ export interface WarrantyClaimsDeps {
   /** 质保判断要读 Assignment（状态、双方、acceptedAt）和 Job（Category 快照）；#458 指派要校验被指派者（getUser）。 */
   repo: Pick<Repository, "getAssignment" | "getJob" | "getUser">;
   store: WarrantyClaimStore;
+  /** 质保期 Dispute 说明所附照片的上传（#1334）：与 marketplace 共用同一个照片存储。 */
+  photos: PhotoStore;
 }
 
 export interface WarrantyClaims {
@@ -1153,6 +1313,22 @@ export interface WarrantyClaims {
     assignmentId: string,
     description: LocalizedText,
   ): Promise<WarrantyClaim>;
+  /**
+   * Requester 对自己质保期内、状态 refused / timedOut 的 Warranty Claim
+   * 发起质保期 Dispute（#1334，GLOSSARY「Dispute」）：附说明与 0–5 张
+   * 照片，按 Claim 记录（每个 Claim 至多一条，#432 决定 2A）。不改
+   * Claim、Assignment 的状态，也不动账本。说明 / 照片的输入校验在命令
+   * 层（validateDisputeRaiseInput）先完成，这里收到的已是合法形状；
+   * Claim 归属、状态、质保期与「还没有 Dispute」的判断都在写库之前。
+   * 不是该 Claim 的 Requester（含别的 Requester / Worker / Operator 传
+   * 进来的场景，组织单比 orgId）抛 WarrantyClaimAccessError，不暴露
+   * Claim 是否存在。
+   */
+  raiseDispute(
+    requesterId: string,
+    claimId: string,
+    input: { statement: LocalizedText; photos: PhotoUpload[] },
+  ): Promise<WarrantyDispute>;
   /** 原 Worker 接受 Claim：open → accepted。 */
   accept(workerId: string, claimId: string): Promise<WarrantyClaim>;
   /** 原 Worker 拒绝 Claim：open → refused（之后由 Operator 处理，#331）。 */
@@ -1229,7 +1405,7 @@ export interface WarrantyClaims {
 }
 
 export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
-  const { clock, repo, store } = deps;
+  const { clock, repo, store, photos } = deps;
 
   /** 读出 Claim 并校验操作者身份；不存在或不是本人按同一个错误拒绝。 */
   async function requireClaim(
@@ -1369,6 +1545,69 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         description: normalized,
         status: "open",
         raisedAt: clock.now(),
+      });
+    },
+
+    async raiseDispute(requesterId, claimId, input) {
+      // 校验全部完成（归属、状态、质保期、未重复）后才碰存储：被挡下时
+      // 不上传照片、不写记录（失败路径不留副作用）。
+      const claim = await store.get(claimId);
+      // 归属判断只比 Claim 存的 requesterId（组织单存的是 orgId，ADR
+      // 0007）：onBehalfOf 的成员关系解析在命令层（requesterIdFor），到
+      // 这里传进来的已是解析后的实际 requesterId。与 requireClaim 的
+      // requester 分支同一写法。
+      if (claim === undefined || claim.requesterId !== requesterId) {
+        throw new WarrantyClaimAccessError("claim", claimId);
+      }
+      // 只有 refused / timedOut 能发起（#432）：Worker 没有返修、
+      // Operator 还没处理的状态。其余状态（含已经 guaranteed / closed）
+      // 一律按状态错误拒绝。
+      if (claim.status !== "refused" && claim.status !== "timedOut") {
+        throw new WarrantyClaimStateError(
+          claimId,
+          `in status ${claim.status}`,
+        );
+      }
+      // 「质保期内」按发起 Dispute 那一刻判断（#432 决定 2A）：与发起
+      // Claim 用同一个判定，从 Assignment 的 acceptedAt 起算。acceptedAt
+      // 是可选列：合法流转下 refused / timedOut 必有，防御非法状态也按
+      // 不在质保期内拒绝。
+      const assignment = await repo.getAssignment(claim.assignmentId);
+      const job =
+        assignment === undefined
+          ? undefined
+          : await repo.getJob(assignment.jobId);
+      if (
+        assignment?.acceptedAt === undefined ||
+        !isWithinWarranty(
+          assignment.acceptedAt,
+          job?.category?.warrantyDays,
+          clock.now(),
+        )
+      ) {
+        throw new WarrantyPeriodEndedError(claim.assignmentId);
+      }
+      const existing = await store.getDisputeByClaim(claimId);
+      if (existing !== undefined) {
+        throw new WarrantyDisputeAlreadyExistsError(claimId);
+      }
+      // 先上传照片再写记录：写记录失败时最多多出几张没有记录引用的照片，
+      // 不会出现记录里引用了不存在照片的半个状态（失败降级顺序照
+      // Disputes 的 recordRaise，#427 decided）。
+      const photoRefs: string[] = [];
+      for (const photo of input.photos) {
+        photoRefs.push(await putPhoto(photos, photo));
+      }
+      // 并发下两次发起可能同时通过上面的检查，insertDispute 撞 claim_id
+      // 的唯一约束（内存实现里是同步检查）时转成同一个错误
+      return store.insertDispute({
+        claimId,
+        assignmentId: claim.assignmentId,
+        jobId: claim.jobId,
+        raisedBy: requesterId,
+        raisedAt: clock.now(),
+        statement: input.statement,
+        photoRefs,
       });
     },
 

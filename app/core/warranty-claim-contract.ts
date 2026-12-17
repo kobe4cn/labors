@@ -4,13 +4,16 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type {
   GuaranteeCap,
   NewWarrantyClaim,
+  NewWarrantyDispute,
   NewWarrantyRecoveryEvent,
   NewWarrantyRepair,
+  WarrantyClaim,
   WarrantyClaimStore,
 } from "./warranty-claim";
 import {
   GuaranteeAmountError,
   WarrantyClaimAlreadyOpenError,
+  WarrantyDisputeAlreadyExistsError,
 } from "./warranty-claim";
 import { allMaliciousStrings, nonStrings } from "../test/malicious-inputs";
 
@@ -40,6 +43,9 @@ const COMPLETED_AT = new Date("2026-12-11T08:00:00.000Z");
 const RELEASED_AT = new Date("2026-12-12T08:00:00.000Z");
 const ESCALATED_AT = new Date("2026-12-13T08:00:00.000Z");
 const SETTLED_AT = new Date("2026-12-14T08:00:00.000Z");
+const DISPUTE_RAISED_AT = new Date("2026-12-15T08:00:00.000Z");
+const DISPUTE_RAISED_AT_2 = new Date("2026-12-15T09:00:00.000Z");
+const DISPUTE_RESOLVED_AT = new Date("2026-12-16T08:00:00.000Z");
 
 function newClaim(assignmentId: string): NewWarrantyClaim {
   return {
@@ -67,6 +73,19 @@ function newRepair(
     status: "assigned",
     assignedBy: "operator-1",
     assignedAt: ASSIGNED_AT,
+  };
+}
+
+/** #1334 质保期 Dispute：按 Claim 记录，raisedBy 固定用 Claim 的 requester。 */
+function newDispute(claim: WarrantyClaim): NewWarrantyDispute {
+  return {
+    claimId: claim.id,
+    assignmentId: claim.assignmentId,
+    jobId: claim.jobId,
+    raisedBy: "requester-1",
+    raisedAt: DISPUTE_RAISED_AT,
+    statement: { text: "Refused but the tap still leaks", lang: "en" },
+    photoRefs: ["photo-dispute-1"],
   };
 }
 
@@ -2004,5 +2023,178 @@ export function warrantyClaimStoreContract(
         await expect(store.listRepairsByWorker(id)).resolves.toEqual([]);
       },
     );
+
+    // ---- 质保期 Dispute（#1334）----
+
+    it("insertDispute 分配 id，getDisputeByClaim 把整条 Dispute（含说明、照片与各时间）原样读回", async () => {
+      const claim = await store.insert(newClaim("assignment-1"));
+      const saved = await store.insertDispute(newDispute(claim));
+      expect(typeof saved.id).toBe("string");
+      expect(saved).toEqual({ ...newDispute(claim), id: saved.id });
+      expect(await store.getDisputeByClaim(claim.id)).toEqual(saved);
+    });
+
+    it("insertDispute：同一 Claim 第二次发起抛 WarrantyDisputeAlreadyExistsError（每个 Claim 至多一次，#432 决定 2A）且不落库；别的 Claim 照常", async () => {
+      const claim = await store.insert(newClaim("assignment-1"));
+      const saved = await store.insertDispute(newDispute(claim));
+      await expect(store.insertDispute(newDispute(claim))).rejects.toThrow(
+        WarrantyDisputeAlreadyExistsError,
+      );
+      // 被拒的那次不落库：读回的还是原来那一条
+      expect(await store.getDisputeByClaim(claim.id)).toEqual(saved);
+
+      const other = await store.insert(newClaim("assignment-2"));
+      expect((await store.insertDispute(newDispute(other))).claimId).toBe(
+        other.id,
+      );
+    });
+
+    it("getDisputeByClaim：未知 id 返回 undefined", async () => {
+      const claim = await store.insert(newClaim("assignment-1"));
+      await store.insertDispute(newDispute(claim));
+      expect(
+        await store.getDisputeByClaim(
+          "00000000-0000-4000-8000-000000000000",
+        ),
+      ).toBeUndefined();
+    });
+
+    it.each(allMaliciousStrings)(
+      "getDisputeByClaim：非法形状的 claimId（$label）返回 undefined，不抛错（#1334）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        await store.insertDispute(newDispute(claim));
+        await expect(store.getDisputeByClaim(value)).resolves.toBeUndefined();
+      },
+    );
+
+    it.each(nonStrings)(
+      "getDisputeByClaim：claimId 不是字符串（$label）返回 undefined，不抛错（#1334）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        await store.insertDispute(newDispute(claim));
+        const id = value as unknown as string;
+        await expect(store.getDisputeByClaim(id)).resolves.toBeUndefined();
+      },
+    );
+
+    it("listDisputesByAssignment：一次查回该 Assignment 下每张有 Dispute 的 Claim 及其 Dispute，按 Dispute 的插入顺序；别的 Assignment 与没有 Dispute 的 Claim 不出现", async () => {
+      // 同一 Assignment 可以有多张 Claim（#432 Watch out），先结一张再发
+      // 第二张才能都插进去（内存实现同步挡「同一 Assignment 至多一张未结」）
+      const first = await store.insert(newClaim("assignment-1"));
+      await store.transition(first.id, ["open"], { status: "closed" });
+      const second = await store.insert(newClaim("assignment-1"));
+      const dispute1 = await store.insertDispute({
+        ...newDispute(first),
+        raisedAt: DISPUTE_RAISED_AT,
+      });
+      const dispute2 = await store.insertDispute({
+        ...newDispute(second),
+        raisedAt: DISPUTE_RAISED_AT_2,
+      });
+
+      const rows = await store.listDisputesByAssignment("assignment-1");
+      expect(rows.map((row) => row.dispute.id)).toEqual([
+        dispute1.id,
+        dispute2.id,
+      ]);
+      expect(rows.map((row) => row.claim.id)).toEqual([first.id, second.id]);
+
+      // 别的 Assignment：有 Claim 没 Dispute 返回 []，有 Dispute 只出它的
+      const other = await store.insert(newClaim("assignment-2"));
+      expect(await store.listDisputesByAssignment("assignment-2")).toEqual([]);
+      await store.insertDispute(newDispute(other));
+      expect(
+        (await store.listDisputesByAssignment("assignment-2")).map(
+          (row) => row.dispute.claimId,
+        ),
+      ).toEqual([other.id]);
+      expect(await store.listDisputesByAssignment("assignment-3")).toEqual([]);
+
+      // 返回的是副本：调用方改返回值（含就地改 Date）不污染存储
+      const before = await store.listDisputesByAssignment("assignment-1");
+      const returned = await store.listDisputesByAssignment("assignment-1");
+      returned[0]!.dispute.photoRefs.push("mutated");
+      returned[0]!.dispute.statement.text = "changed";
+      returned[0]!.dispute.raisedAt.setTime(0);
+      returned[0]!.claim.status = "open";
+      expect(await store.listDisputesByAssignment("assignment-1")).toEqual(
+        before,
+      );
+    });
+
+    it.each(allMaliciousStrings)(
+      "listDisputesByAssignment：非法形状的 id（$label）返回 []，不抛错（#1334）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        await store.insertDispute(newDispute(claim));
+        await expect(
+          store.listDisputesByAssignment(value),
+        ).resolves.toEqual([]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "listDisputesByAssignment：id 不是字符串（$label）返回 []，不抛错（#1334）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        await store.insertDispute(newDispute(claim));
+        const id = value as unknown as string;
+        await expect(store.listDisputesByAssignment(id)).resolves.toEqual([]);
+      },
+    );
+
+    it("findDisputeByPhotoRef：refs 完整相等才命中，子串 / 前缀 / 相似的 ref 不算；返回副本", async () => {
+      const claim = await store.insert(newClaim("assignment-1"));
+      const dispute = await store.insertDispute({
+        ...newDispute(claim),
+        photoRefs: ["photo-1", "photo-2"],
+      });
+      expect((await store.findDisputeByPhotoRef("photo-2"))?.id).toBe(
+        dispute.id,
+      );
+      expect(await store.findDisputeByPhotoRef("photo-")).toBeUndefined();
+      expect(
+        await store.findDisputeByPhotoRef("photo-2-extra"),
+      ).toBeUndefined();
+      expect(await store.findDisputeByPhotoRef("photo-9")).toBeUndefined();
+
+      // 返回的是副本：改返回值不污染存储
+      const returned = await store.findDisputeByPhotoRef("photo-1");
+      returned!.photoRefs.push("mutated");
+      returned!.statement.text = "changed";
+      expect(await store.findDisputeByPhotoRef("photo-1")).toEqual(dispute);
+    });
+
+    it.each(allMaliciousStrings)(
+      "findDisputeByPhotoRef：恶意 ref（$label）返回 undefined，不抛错（#1334）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        await store.insertDispute({
+          ...newDispute(claim),
+          photoRefs: ["photo-1", "photo-2"],
+        });
+        await expect(
+          store.findDisputeByPhotoRef(value),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it("listOpenDisputes：只列未结案（resolvedAt 为空）的，按插入顺序；结案的不列", async () => {
+      const open1 = await store.insert(newClaim("assignment-1"));
+      const open2 = await store.insert(newClaim("assignment-2"));
+      const d1 = await store.insertDispute(newDispute(open1));
+      const d2 = await store.insertDispute(newDispute(open2));
+      const resolvedClaim = await store.insert(newClaim("assignment-3"));
+      await store.insertDispute({
+        ...newDispute(resolvedClaim),
+        resolvedAt: DISPUTE_RESOLVED_AT,
+      });
+
+      expect((await store.listOpenDisputes()).map((d) => d.id)).toEqual([
+        d1.id,
+        d2.id,
+      ]);
+    });
   });
 }

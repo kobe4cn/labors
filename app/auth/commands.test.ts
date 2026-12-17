@@ -55,6 +55,9 @@ import {
   createWarrantyClaims,
   InMemoryWarrantyClaimStore,
   WarrantyClaimAccessError,
+  WarrantyClaimStateError,
+  WarrantyDisputeAlreadyExistsError,
+  WarrantyPeriodEndedError,
 } from "../core/warranty-claim";
 import { requesterJobRows } from "../requester/job-rows";
 import { workerEarnings } from "../worker/earnings";
@@ -125,6 +128,9 @@ function setup(opts?: { sharePhotos?: boolean }) {
     clock,
     repo,
     store: warrantyStore,
+    // 质保期 Dispute 的照片上传（#1334）：与生产同构，共用 marketplace
+    // 的同一个照片存储。
+    photos,
   });
   // #424：第五个参数（Disputes）同样按用例决定传不传；confirm 要写
   // 账本，store 同样传 repo（不传时 confirm 会抛错）。#426 起用例还要
@@ -669,6 +675,18 @@ const FORBIDDEN_CELLS: Array<{
       c.raiseWarrantyClaim("assignment-1", {
         text: "Leaking again.",
         lang: "en",
+      }),
+  },
+  {
+    // claim-1 不存在：input 合法（校验能过），去掉角色检查后命令会进
+    // core 抛 WarrantyClaimAccessError（不是 403），这条才会变红
+    //（守得住 denyIfNot 在最前，与 raiseWarrantyClaim 同款）。
+    command: "raiseWarrantyDispute",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.raiseWarrantyDispute("claim-1", {
+        statement: { text: "Refused but still leaking.", lang: "en" },
+        photos: [],
       }),
   },
   {
@@ -5246,7 +5264,284 @@ describe("Warranty Claim 命令（#356）", () => {
     await expectForbidden("三参调用提交返修", () =>
       worker.submitWarrantyRepair("claim-1"),
     );
+    // 质保期 Dispute（#1334）同样要接线后才能调：未接时 403
+    await expectForbidden("三参调用发起质保期 Dispute", () =>
+      requester.raiseWarrantyDispute("claim-1", {
+        statement: CLAIM_DESCRIPTION,
+        photos: [],
+      }),
+    );
   });
+});
+
+describe("质保期 Dispute 命令（#1334）", () => {
+  const DISPUTE_STATEMENT = {
+    text: "Refused but the tap still leaks.",
+    lang: "en",
+  } as const;
+
+  /**
+   * 公共起点：worker-1 的单走命令推进到 accepted（general-repair 30 天
+   * 质保，acceptedAt 是签到开放时刻，NOW 在期内）。
+   */
+  async function acceptedCtx() {
+    const ctx = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    const assignment = await acceptedAssignment(ctx.marketplace);
+    return { ...ctx, requester, worker, assignment };
+  }
+
+  /** acceptedCtx 之上提出并拒绝一张 Claim。 */
+  async function refusedClaimCtx() {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.requester.raiseWarrantyClaim(
+      ctx.assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await ctx.worker.refuseWarrantyClaim(raised.id);
+    return { ...ctx, raised };
+  }
+
+  it("Requester 对自己 refused 的 Claim 发起：warranty_disputes 新增一条记录；Claim 状态、Assignment 状态、账本分录数都不变（验收标准 1）", async () => {
+    const ctx = await refusedClaimCtx();
+    const claimBefore = await ctx.warrantyStore.get(ctx.raised.id);
+    const assignmentBefore = await ctx.marketplace.getAssignment(
+      ctx.assignment.id,
+    );
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    expect(claimBefore?.status).toBe("refused");
+    expect(assignmentBefore?.status).toBe("accepted");
+
+    ctx.clock.advance(60_000);
+    const dispute = await ctx.requester.raiseWarrantyDispute(
+      ctx.raised.id,
+      { statement: DISPUTE_STATEMENT, photos: [] },
+    );
+
+    expect(dispute.claimId).toBe(ctx.raised.id);
+    expect(dispute.assignmentId).toBe(ctx.assignment.id);
+    expect(dispute.jobId).toBe(ctx.assignment.jobId);
+    expect(dispute.raisedBy).toBe("requester-1");
+    expect(dispute.raisedAt).toEqual(ctx.clock.now());
+    expect(dispute.statement).toEqual(DISPUTE_STATEMENT);
+    expect(dispute.photoRefs).toEqual([]);
+    // warranty_disputes 新增一条记录：按 Claim 能读回
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      dispute,
+    );
+
+    // 发起不动任何现有状态（三项各断言一次）
+    expect(await ctx.warrantyStore.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.marketplace.getAssignment(ctx.assignment.id)).toEqual(
+      assignmentBefore,
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("timedOut 的 Claim 同样能发起（验收标准 1）", async () => {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.requester.raiseWarrantyClaim(
+      ctx.assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    // setup() 没注 dueRules（advanceToNow 不跑超时规则）：照
+    // warrantyClaimTimeoutRule 写入的字段把 Claim 标成 timedOut
+    ctx.clock.advance(7 * 24 * 3600_000);
+    await ctx.warrantyStore.transition(raised.id, ["open", "accepted"], {
+      status: "timedOut",
+      closedAt: ctx.clock.now(),
+    });
+
+    const dispute = await ctx.requester.raiseWarrantyDispute(raised.id, {
+      statement: DISPUTE_STATEMENT,
+      photos: [],
+    });
+    expect(dispute.claimId).toBe(raised.id);
+    expect(dispute.raisedAt).toEqual(ctx.clock.now());
+  });
+
+  it("说明可附最多 5 张照片：refs 按上传顺序落进记录，照片进了共享的照片存储（验收标准 1）", async () => {
+    const ctx = await refusedClaimCtx();
+    const putsBefore = ctx.photos.puts.length;
+
+    const dispute = await ctx.requester.raiseWarrantyDispute(ctx.raised.id, {
+      statement: DISPUTE_STATEMENT,
+      photos: [
+        withCapture("dispute-photo-1"),
+        withCapture("dispute-photo-2"),
+        withCapture("dispute-photo-3"),
+        withCapture("dispute-photo-4"),
+        withCapture("dispute-photo-5"),
+      ],
+    });
+
+    expect(dispute.photoRefs).toEqual(
+      ctx.photos.puts.slice(putsBefore).map((p) => p.ref),
+    );
+    for (const [i, ref] of dispute.photoRefs.entries()) {
+      expect((await ctx.photos.get(ref))?.data).toEqual(
+        new TextEncoder().encode(`dispute-photo-${i + 1}`),
+      );
+    }
+  });
+
+  it("状态不是 refused / timedOut 的 Claim 不能发起：拒绝且不落库（验收标准 2）", async () => {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.requester.raiseWarrantyClaim(
+      ctx.assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+
+    await expect(
+      ctx.requester.raiseWarrantyDispute(raised.id, {
+        statement: DISPUTE_STATEMENT,
+        photos: [],
+      }),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect(await ctx.warrantyStore.getDisputeByClaim(raised.id)).toBeUndefined();
+  });
+
+  it("已过质保期才发起：拒绝且不落库（验收标准 2）", async () => {
+    const ctx = await refusedClaimCtx();
+    // general-repair 30 天质保从 acceptedAt（签到开放时刻）起算：
+    // 2026-12-09 + 30 天 → 2027-01-08；拨到 2 月肯定出期
+    ctx.clock.set(new Date("2027-02-01T00:00:00.000Z"));
+
+    await expect(
+      ctx.requester.raiseWarrantyDispute(ctx.raised.id, {
+        statement: DISPUTE_STATEMENT,
+        photos: [],
+      }),
+    ).rejects.toThrow(WarrantyPeriodEndedError);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toBeUndefined();
+  });
+
+  it("同一 Claim 第二次发起：拒绝，库里还是第一条（每个 Claim 至多一次，验收标准 2）", async () => {
+    const ctx = await refusedClaimCtx();
+    const first = await ctx.requester.raiseWarrantyDispute(ctx.raised.id, {
+      statement: DISPUTE_STATEMENT,
+      photos: [],
+    });
+
+    await expect(
+      ctx.requester.raiseWarrantyDispute(ctx.raised.id, {
+        statement: { text: "Second try.", lang: "en" },
+        photos: [],
+      }),
+    ).rejects.toThrow(WarrantyDisputeAlreadyExistsError);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      first,
+    );
+  });
+
+  it("不是该 Claim 的 Requester：走 core 的 AccessError（不是 403），不落库（验收标准 2）", async () => {
+    const ctx = await refusedClaimCtx();
+    const other = commandsFor(
+      { ...USERS.requester, id: "requester-2" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+
+    await expect(
+      other.raiseWarrantyDispute(ctx.raised.id, {
+        statement: DISPUTE_STATEMENT,
+        photos: [],
+      }),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toBeUndefined();
+  });
+
+  it(
+    "input 不合法：校验先于一切——不落库、不上传照片（验收标准 2；" +
+      "完整类别在 app/core/dispute.test.ts 的 validateDisputeRaiseInput，" +
+      "两个命令共用同一校验函数）",
+    async () => {
+      const ctx = await refusedClaimCtx();
+      const putsBefore = ctx.photos.puts.length;
+
+      // input 不是普通对象（校验错误原样抛出，路由层负责映射 400）
+      await expect(
+        ctx.requester.raiseWarrantyDispute(ctx.raised.id, 42 as never),
+      ).rejects.toThrow(/must be an object/);
+      // 说明带控制字符（TAB；LF 是合法正文，见 dispute.test.ts 的说明）
+      await expect(
+        ctx.requester.raiseWarrantyDispute(ctx.raised.id, {
+          statement: { text: "still\tleaking", lang: "en" },
+          photos: [],
+        }),
+      ).rejects.toThrow(/control characters/);
+      // 照片超过 5 张
+      await expect(
+        ctx.requester.raiseWarrantyDispute(ctx.raised.id, {
+          statement: DISPUTE_STATEMENT,
+          photos: ["1", "2", "3", "4", "5", "6"],
+        }),
+      ).rejects.toThrow(/must not exceed 5/);
+      // photos 不是数组
+      await expect(
+        ctx.requester.raiseWarrantyDispute(ctx.raised.id, {
+          statement: DISPUTE_STATEMENT,
+          photos: "photo-bytes" as never,
+        }),
+      ).rejects.toThrow(/must be an array/);
+
+      expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toBeUndefined();
+      expect(ctx.photos.puts).toHaveLength(putsBefore);
+    },
+  );
+
+  it.each(allMaliciousStrings)(
+    "claimId 是恶意串（$label）：not found 且不落库（验收标准 2）",
+    async ({ value }) => {
+      const ctx = await refusedClaimCtx();
+
+      await expect(
+        ctx.requester.raiseWarrantyDispute(value, {
+          statement: DISPUTE_STATEMENT,
+          photos: [],
+        }),
+      ).rejects.toThrow(WarrantyClaimAccessError);
+      expect(await ctx.warrantyStore.listOpenDisputes()).toEqual([]);
+    },
+  );
+
+  // nonStrings 是为「字符串字段」设计的用例集：Symbol 那条在 core 拼
+  // AccessError 消息时才抛 TypeError（不是校验层挡的），照 dispute.test.ts
+  // 对数字 42 的先例按 value 过滤，并锁住过滤后仍有用例。
+  const rejectedNonStringIds = nonStrings.filter(
+    ({ value }) => typeof value !== "symbol",
+  );
+  it("nonStrings 过滤掉 Symbol 后仍非空（否则下面的 it.each 空过）", () => {
+    expect(rejectedNonStringIds.length).toBeGreaterThan(0);
+    expect(rejectedNonStringIds.length).toBeLessThan(nonStrings.length);
+  });
+
+  it.each(rejectedNonStringIds)(
+    "claimId 不是字符串（$label）：not found 且不落库（验收标准 2）",
+    async ({ value }) => {
+      const ctx = await refusedClaimCtx();
+
+      await expect(
+        ctx.requester.raiseWarrantyDispute(value as unknown as string, {
+          statement: DISPUTE_STATEMENT,
+          photos: [],
+        }),
+      ).rejects.toThrow(WarrantyClaimAccessError);
+      expect(await ctx.warrantyStore.listOpenDisputes()).toEqual([]);
+    },
+  );
 });
 
 describe("Dispute 裁决命令（#424）", () => {
@@ -6149,6 +6444,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       payments,
       organizations,
       warrantyClaims,
+      warrantyStore,
       disputes,
     } = setup();
     const a = commandsFor(
@@ -6184,6 +6480,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       payments,
       organizations,
       warrantyClaims,
+      warrantyStore,
       disputes,
       a,
       b,
@@ -7738,6 +8035,83 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expect(
       a.confirmWarrantyRepair(raised2.id, { onBehalfOf: org.id }),
     ).resolves.toMatchObject({ status: "closed" });
+  });
+
+  it("以 Organization 名义发起质保期 Dispute（#1334）：raisedBy 是 orgId、成员关系实时查；发起后 Claim 状态与账本分录数不变（验收标准 1）", async () => {
+    const {
+      repo,
+      marketplace,
+      warrantyClaims,
+      warrantyStore,
+      a,
+      b,
+      userB,
+      org,
+    } = await orgWithMemberB();
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+    await a.accept(assignment.id, { onBehalfOf: org.id });
+    const raised = await b.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+      { onBehalfOf: org.id },
+    );
+    await worker.refuseWarrantyClaim(raised.id);
+    const claimBefore = await warrantyStore.get(raised.id);
+    const assignmentBefore = await marketplace.getAssignment(assignment.id);
+    const ledgerBefore = await repo.listLedgerEntries();
+    expect(claimBefore?.status).toBe("refused");
+
+    // Member B 以组织名义发起：Dispute 存的 raisedBy 是 orgId（ADR 0007，
+    // 同 raiseWarrantyClaim 的 requesterId）
+    const dispute = await b.raiseWarrantyDispute(
+      raised.id,
+      {
+        statement: { text: "Refused but still leaking.", lang: "en" },
+        photos: [],
+      },
+      { onBehalfOf: org.id },
+    );
+
+    expect(dispute.claimId).toBe(raised.id);
+    expect(dispute.raisedBy).toBe(org.id);
+    expect(await warrantyStore.getDisputeByClaim(raised.id)).toEqual(dispute);
+    // 发起不动任何现有状态
+    expect(await warrantyStore.get(raised.id)).toEqual(claimBefore);
+    expect(await marketplace.getAssignment(assignment.id)).toEqual(
+      assignmentBefore,
+    );
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+
+    // 不带 onBehalfOf：个人身份不是 Claim 的 Requester（存的是 orgId），
+    // 走 core 的 AccessError（不是 403，同组织单 Claim 的 Watch out）
+    await expect(
+      b.raiseWarrantyDispute(raised.id, {
+        statement: { text: "Personal try.", lang: "en" },
+        photos: [],
+      }),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+
+    // 被移除的 Member 再以组织名义发起 → 403，成员关系实时查（ADR 0007）；
+    // 被拒的调用不碰已有的 Dispute（每个 Claim 至多一次，B 发起的那条还在）
+    await a.removeOrganizationMember(org.id, userB.id);
+    await expectForbidden("被移除的 B 以 org 名义发起 Dispute", () =>
+      b.raiseWarrantyDispute(
+        raised.id,
+        {
+          statement: { text: "Removed member try.", lang: "en" },
+          photos: [],
+        },
+        { onBehalfOf: org.id },
+      ),
+    );
+    expect(await warrantyStore.getDisputeByClaim(raised.id)).toEqual(dispute);
   });
 
   it("getJobContact 的电话（#508 AC3）：组织单取 publishedBy 用户，个人单取 requester 本人", async () => {
