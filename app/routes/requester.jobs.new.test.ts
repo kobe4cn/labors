@@ -3830,6 +3830,56 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
       );
     });
 
+    it("网关抛错且结单失败（Job 停在 pendingPayment）：不回 402、不换令牌，跳详情页看真实状态", async () => {
+      const { route, cookie, org } = await loginOrgAdmin();
+      state.gateway!.failNextPaymentIntent();
+      // core 的 failAfterGatewayError 吞掉结单错误：Job 留在 pendingPayment，
+      // 意图可能其实已扣成、之后由 webhook 推成 open——这时说「没有发布」
+      // 会诱导用户重试、重复扣款。
+      const settleSpy = vi
+        .spyOn(state.repo!, "settleJobPayment")
+        .mockRejectedValueOnce(new Error("db down"));
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const form = orgForm(org.id);
+
+        const response = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as Response;
+
+        const jobs = await state.repo!.listJobs();
+        expect(jobs).toHaveLength(1);
+        expect(jobs[0]?.status).toBe("pendingPayment");
+        expect(response.status).toBe(302);
+        expect(response.headers.get("Location")).toBe(
+          `/requester/jobs/${jobs[0]!.id}`,
+        );
+      } finally {
+        settleSpy.mockRestore();
+        errorSpy.mockRestore();
+      }
+    });
+
+    it("Organization 名义建单前出错（没落库、没扣款）：照常往外抛，不伪装成扣款失败", async () => {
+      const { route, cookie, org } = await loginOrgAdmin();
+      const saveSpy = vi
+        .spyOn(state.repo!, "saveJobAwaitingPayment")
+        .mockRejectedValueOnce(new Error("db down"));
+      try {
+        const form = orgForm(org.id);
+
+        const caught = (await catchThrown(() =>
+          route.action(actionArgs(form, { Cookie: cookie })),
+        )) as unknown;
+
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toBe("db down");
+        expect(await state.repo!.listJobs()).toHaveLength(0);
+      } finally {
+        saveSpy.mockRestore();
+      }
+    });
+
     it("个人发布网关抛错：照旧往外抛（不走 402 提示，#1435 不改个人路径）", async () => {
       const { route, cookie } = await loginOrgAdmin();
       state.gateway!.failNextPaymentIntent();

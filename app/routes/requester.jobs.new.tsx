@@ -462,11 +462,19 @@ export async function action({ request }: Route.ActionArgs) {
           ? undefined
           : await getServerRepository().findJobBySubmissionToken(token);
       const errorName = error instanceof Error ? error.name : typeof error;
-      console.error(
-        failedJob === undefined
-          ? `org publish failed without job record: ${errorName}`
-          : `org publish failed ${failedJob.id}: ${errorName}`,
-      );
+      // 没落库就没走到扣款（建单在建意图之前）：不是扣款失败，照常往外
+      // 抛，不伪装成「扣款失败」。
+      if (failedJob === undefined) {
+        throw error;
+      }
+      console.error(`org publish failed ${failedJob.id}: ${errorName}`);
+      // 网关抛错后 core 结单失败（failJobPayment 被吞）时 Job 停在
+      // pendingPayment，意图可能其实已扣成、之后由 webhook 推成 open。
+      // 这时不能说「没有发布」并换新令牌——用户重试会再建一张单、再扣
+      // 一次。只有确实是 paymentFailed 才回 402，其余去详情页看真实状态。
+      if (failedJob.status !== "paymentFailed") {
+        return redirect(`/requester/jobs/${failedJob.id}`);
+      }
       return orgFailureData(form, { orgPaymentFailed: true }, 402);
     }
     // Core 因时间窗口不合规（#225）、Category 不可用（#305：不存在 /
