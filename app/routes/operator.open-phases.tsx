@@ -1,9 +1,12 @@
 // /operator/open-phases（#737，开放阶段 3/14）：Operator 查看、修改
 // Favorite 专属期与 Priority Window 时长（分钟）的配置页。普通运营和财务
 // 都放行（阶段时长是运营参数、不涉及资金，同 /operator/tiers；ADR 0006）。
-// 配置每次请求现读现写，不在进程里缓存（多实例部署）；表单交给
-// parseOpenPhaseConfigForm 逐字段校验，非法输入 400 落字段并原样回填。
-// 上限 1440 只在表单层挡：DB 的 CHECK 只要求 ≥0（#735）。
+// #1896 在同一页加「自动抢单」平台参数（ADR 0014）：两张表单共用一个
+// action，按隐藏字段 intent 分流；自动抢单走 parseAutoGrabConfigForm，
+// 范围上限只在表单层挡（auto_grab_config 的 CHECK 只挡负数，#1894）。
+// 配置每次请求现读现写，不在进程里缓存（多实例部署）；表单逐字段校验，
+// 非法输入 400 落字段并原样回填。上限 1440 只在表单层挡：DB 的 CHECK
+// 只要求 ≥0（#735）。
 import { data, Form, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
 import type { Route } from "./+types/operator.open-phases";
 
@@ -16,12 +19,18 @@ import { t } from "../i18n";
 import type { Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import {
+  parseAutoGrabConfigForm,
+  type AutoGrabField,
+  type AutoGrabFieldError,
+} from "../operator/auto-grab-form";
+import {
   parseOpenPhaseConfigForm,
   type OpenPhaseField,
   type OpenPhaseFieldError,
 } from "../operator/open-phase-form";
+import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
-import { Card } from "../ui/card";
+import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 
@@ -30,8 +39,16 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 不传 permission：普通运营和财务都能配置阶段时长（同 /operator/tiers）。
   await requireOperator(request);
   const lang = await getLang(request);
-  const config = await getServerRepository().getOpenPhaseConfig();
-  return { lang, config };
+  const repo = getServerRepository();
+  const [config, autoGrab] = await Promise.all([
+    repo.getOpenPhaseConfig(),
+    repo.getAutoGrabConfig(),
+  ]);
+  // 保存成功的提示靠 URL 参数（#1112 decided：不能用进程内 flash，
+  // 多实例约束）。只给自动抢单表单加了提示，时长表单仍没有（#604）。
+  const savedAutoGrab =
+    new URL(request.url).searchParams.get("saved") === "autoGrab";
+  return { lang, config, autoGrab, savedAutoGrab };
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -43,6 +60,23 @@ export async function action({ request }: Route.ActionArgs) {
   }
   await requireOperator(request);
   const form = await readFormData(request);
+  // 自动抢单表单（隐藏字段 intent=autoGrab）：400 带回 intent，组件按它
+  // 把错误落在自动抢单那块的字段上，不牵动时长表单。
+  if (form.get("intent") === "autoGrab") {
+    const parsed = parseAutoGrabConfigForm(form);
+    if (!parsed.ok) {
+      return data(
+        {
+          intent: "autoGrab" as const,
+          errors: parsed.errors,
+          values: parsed.values,
+        },
+        { status: 400 },
+      );
+    }
+    await getServerRepository().saveAutoGrabConfig(parsed.config);
+    return redirect("/operator/open-phases?saved=autoGrab");
+  }
   const parsed = parseOpenPhaseConfigForm(form);
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
@@ -60,8 +94,14 @@ function errorText(lang: Lang, code: OpenPhaseFieldError): string {
   return t(lang, `operator.openPhases.error.${code}`);
 }
 
+function autoGrabErrorText(lang: Lang, code: AutoGrabFieldError): string {
+  return t(lang, `operator.openPhases.autoGrab.error.${code}`);
+}
+
 export default function OperatorOpenPhasesPage() {
-  const { lang, config } = useLoaderData<typeof loader>();
+  const { lang, config, autoGrab, savedAutoGrab } = useLoaderData<
+    typeof loader
+  >();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -70,13 +110,31 @@ export default function OperatorOpenPhasesPage() {
   // 400（errors + values）时回填用户输入；首次进入回填 loader 的当前配置。
   // actionData 经 formResultOf 只认对象：非对象值（如 ""）当作没有。
   const formResult = formResultOf(actionData);
-  const errors = formResult?.errors ?? {};
+  // 两张表单的错误按 intent 区分：带 intent=autoGrab 的 400 落到自动抢单
+  // 那块，时长表单只认不带 intent 的结果，互不牵动。
+  const autoGrabForm =
+    formResult !== undefined && "intent" in formResult
+      ? formResult
+      : undefined;
+  const openPhaseForm =
+    formResult !== undefined && !("intent" in formResult)
+      ? formResult
+      : undefined;
+  const errors = openPhaseForm?.errors ?? {};
   const errorFor = (field: OpenPhaseField): string | undefined => {
     const code = errors[field];
     return code === undefined ? undefined : errorText(lang, code);
   };
   const valueFor = (field: OpenPhaseField): string =>
-    formResult?.values[field] ?? String(config[field]);
+    openPhaseForm?.values[field] ?? String(config[field]);
+
+  const autoGrabErrors = autoGrabForm?.errors ?? {};
+  const autoGrabErrorFor = (field: AutoGrabField): string | undefined => {
+    const code = autoGrabErrors[field];
+    return code === undefined ? undefined : autoGrabErrorText(lang, code);
+  };
+  const autoGrabValueFor = (field: AutoGrabField): string =>
+    autoGrabForm?.values[field] ?? String(autoGrab[field]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -117,8 +175,97 @@ export default function OperatorOpenPhasesPage() {
             </Field>
           </div>
           <div className="mt-6">
-            {/* 保存按钮复用 categoryEdit 的键，不加保存成功提示（同
-               /operator/tiers 的 #604 代拍板：不为本页新增三语文案）。 */}
+            {/* 保存按钮复用 categoryEdit 的键。这块时长表单不加保存成功
+               提示（同 /operator/tiers 的 #604 代拍板）；同一页的自动抢单
+               表单有提示（?saved=autoGrab，#1112 decided 评论）。 */}
+            <Button
+              type="submit"
+              loading={submitting}
+              loadingLabel={t(lang, "operator.categoryEdit.saving")}
+            >
+              {t(lang, "operator.categoryEdit.save")}
+            </Button>
+          </div>
+        </Card>
+      </Form>
+      {savedAutoGrab ? (
+        <Alert tone="success">
+          {t(lang, "operator.openPhases.autoGrab.saved")}
+        </Alert>
+      ) : null}
+      <Form method="post">
+        <Card>
+          <CardTitle>
+            {t(lang, "operator.openPhases.autoGrab.heading")}
+          </CardTitle>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(lang, "operator.openPhases.autoGrab.description")}
+          </p>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <Field
+              label={t(
+                lang,
+                "operator.openPhases.autoGrab.field.manualGrabMinutes",
+              )}
+              error={autoGrabErrorFor("manualGrabMinutes")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="manualGrabMinutes"
+                  inputMode="numeric"
+                  defaultValue={autoGrabValueFor("manualGrabMinutes")}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "operator.openPhases.autoGrab.field.dailyCap")}
+              error={autoGrabErrorFor("dailyCap")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="dailyCap"
+                  inputMode="numeric"
+                  defaultValue={autoGrabValueFor("dailyCap")}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(
+                lang,
+                "operator.openPhases.autoGrab.field.minIntervalMinutes",
+              )}
+              error={autoGrabErrorFor("minIntervalMinutes")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="minIntervalMinutes"
+                  inputMode="numeric"
+                  defaultValue={autoGrabValueFor("minIntervalMinutes")}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(
+                lang,
+                "operator.openPhases.autoGrab.field.minReliability",
+              )}
+              error={autoGrabErrorFor("minReliability")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="minReliability"
+                  inputMode="numeric"
+                  defaultValue={autoGrabValueFor("minReliability")}
+                />
+              )}
+            </Field>
+          </div>
+          <input type="hidden" name="intent" value="autoGrab" />
+          <div className="mt-6">
             <Button
               type="submit"
               loading={submitting}
