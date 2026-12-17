@@ -2337,6 +2337,37 @@ describePg("auto_grab_config 预置（迁移写入）", () => {
     expect(await configRows()).toEqual([defaultRow]);
   });
 
+  it("连续保存两次：表里仍只有一行，值是第二次保存的", async () => {
+    const repo = new PostgresRepository(pool);
+    const first = {
+      manualGrabMinutes: 5,
+      dailyCap: 7,
+      minIntervalMinutes: 30,
+      minReliability: 70,
+    };
+    const second = {
+      manualGrabMinutes: 9,
+      dailyCap: 11,
+      minIntervalMinutes: 45,
+      minReliability: 80,
+    };
+    try {
+      await repo.saveAutoGrabConfig(first);
+      await repo.saveAutoGrabConfig(second);
+      expect(await configRows()).toEqual([
+        {
+          id: 1,
+          manual_grab_minutes: 9,
+          daily_cap: 11,
+          min_interval_minutes: 45,
+          min_reliability: 80,
+        },
+      ]);
+    } finally {
+      await repo.saveAutoGrabConfig({ ...DEFAULT_AUTO_GRAB_CONFIG });
+    }
+  });
+
   it("有预置行时 getAutoGrabConfig 不打告警", async () => {
     const repo = new PostgresRepository(pool);
     // vite.config.ts 设了 disableConsoleIntercept: true，spy 要换成空实现
