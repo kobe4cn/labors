@@ -13939,11 +13939,10 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     );
 
     // #1342：自动退款只认 gateway_error（#1126 拆 2/2），其他原因的
-    // paymentFailed + 记录没有 intent（在线发布建 intent 时网关抛错原因
-    // 为空、webhook failed 事件不写原因码）收不到 succeeded，现实中钱
-    // 扣不成；真收到就只告警、人工对账。customer 两边一致，让
-    // failureReason 成为与自动退款分支的唯一判别条件：删掉
-    // gateway_error 的条件这条就会变红。
+    // paymentFailed + 记录没有 intent（在线发布建 intent 时网关抛错，
+    // 原因为空）收不到 succeeded，现实中钱扣不成；真收到就只告警、人工
+    // 对账。补上 card_declined / requires_action 两种原因与重投：customer
+    // 两边一致，删掉 gateway_error 的条件这条就会变红。
     it.each([
       { label: "原因没有记", reason: undefined },
       { label: "原因是 card_declined", reason: "card_declined" },

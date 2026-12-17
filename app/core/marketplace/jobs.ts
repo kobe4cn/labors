@@ -988,12 +988,13 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           await repo.setJobPaymentIntent(job.id, intent.id);
         } catch (err) {
           // 原因为空、没有 intent 的 paymentFailed（#1342）：try 同时包
-          // 住 createPaymentIntent 与 setJobPaymentIntent，Stripe 端可能
-          // 已建好 intent（网关带 idempotencyKey: jobId）。但在线 intent
-          // 不带 confirm，只能在付款页用 clientSecret 确认；付款页
-          // loader 要求记录是 pending 且有 paymentIntentId，这里两条都
-          // 不满足，intent 永远不会被确认、收不到 succeeded。真收到时走
-          // payment-fallback-mismatch 告警、人工对账（#1342）。
+          // 住 createPaymentIntent 与 setJobPaymentIntent，create 成功或
+          // 超时后本地报错时，Stripe 端可能已有这条 intent。但在线 intent
+          // 不带 confirm，只能在付款页用 clientSecret 确认，而全仓只有
+          // 付款页下发 clientSecret：Job 已不是 pendingPayment、或记录没有
+          // intent 时付款页 302 回详情页，intent 不会被确认、收不到
+          // succeeded。真收到时走 payment-fallback-mismatch 告警、人工
+          // 对账（#1342）。
           await failAfterGatewayError(job.id, undefined);
           throw err;
         }
