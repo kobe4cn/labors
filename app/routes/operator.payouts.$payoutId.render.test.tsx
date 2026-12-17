@@ -517,6 +517,36 @@ describe("批次明细页：逐行登记（#1441）", () => {
     expect(labels(rows[0]!)).toEqual(["Bank reference (optional)", "Failure reason"]);
   });
 
+  // #1607：1280px 下登记列放不下横排（min-w-72 会把表格撑出容器），待
+  // 转账行的两个表单竖排（输入框占满列宽、按钮另起一行）；表格上方卡片
+  // 里的全批表单列宽够，保持横排。实际宽度由 e2e 断言（jsdom 量不了）。
+  it("待转账行的登记表单输入框与按钮竖排（flex-col），全批登记表单保持横排", () => {
+    const html = renderBatch(WITH_LINES);
+
+    // 逐行登记的两个表单（待转账行的登记列）里，包住输入框与按钮的
+    // span 是竖排的 flex-col，不是横排的 flex。
+    const rows = rowHtmls(html);
+    const lineForms = [
+      ...recordCell(rows[0]!).matchAll(/<form\b[^>]*>(.*?)<\/form>/gs),
+    ].map((match) => match[1]!);
+    expect(lineForms).toHaveLength(2);
+    for (const form of lineForms) {
+      expect(form).toContain('<span class="flex flex-col gap-2">');
+      expect(form).not.toContain('<span class="flex gap-2">');
+    }
+    // 全批登记的两个表单（hidden intent 是 batch-*）保持横排。
+    const batchForms = [
+      ...html.matchAll(/<form\b[^>]*>(.*?)<\/form>/gs),
+    ]
+      .map((match) => match[1]!)
+      .filter((form) => /value="batch-(paid|failed)"/.test(form));
+    expect(batchForms).toHaveLength(2);
+    for (const form of batchForms) {
+      expect(form).toContain('<span class="flex gap-2">');
+      expect(form).not.toContain('<span class="flex flex-col gap-2">');
+    }
+  });
+
   it("登记成已转账的行：按「操作人 / 登记时间 / 银行流水号」显示登记信息，没有失败原因，也没有登记表单", () => {
     const html = renderBatch(WITH_LINES);
 

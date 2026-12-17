@@ -438,6 +438,7 @@ function RecordForm({
   button,
   busy,
   disabled,
+  stacked = false,
 }: {
   lang: Lang;
   intent: "line-paid" | "line-failed" | BatchIntent;
@@ -450,6 +451,10 @@ function RecordForm({
   busy: boolean;
   /** 有登记表单在提交（含自己）：按钮禁用，防重复提交。 */
   disabled: boolean;
+  /** 1280px 下登记列放不下横排（#1607）：true 时输入框与按钮竖排、输入
+   *  框占满列宽，提交前能看全自己填的内容；横排的 min-w-0 只在行内收缩
+   *  时才有意义，竖排下不带。 */
+  stacked?: boolean;
 }) {
   return (
     <Form method="post" className="flex flex-col gap-1">
@@ -459,19 +464,19 @@ function RecordForm({
       )}
       <Field label={field.label}>
         {(control) => (
-          <span className="flex gap-2">
+          <span className={stacked ? "flex flex-col gap-2" : "flex gap-2"}>
             <Input
               {...control}
               name={field.name}
               type="text"
               maxLength={field.maxLength}
               autoComplete="off"
-              className="min-w-0"
+              className={stacked ? "" : "min-w-0"}
             />
             <Button
               type="submit"
               variant={button.variant}
-              className="shrink-0"
+              className={stacked ? "self-start" : "shrink-0"}
               loading={busy}
               loadingLabel={t(lang, "operator.payoutBatch.record.saving")}
               disabled={disabled}
@@ -486,7 +491,8 @@ function RecordForm({
 }
 
 /** 待转账的行的两个登记表单（#1441）：提交中的那一行按钮转圈，有登记
- *  表单在提交时（含全批的）按钮都禁用。 */
+ *  表单在提交时（含全批的）按钮都禁用。不设 min-w：1280px 下登记列只有
+ *  约 219px（#1607），竖排后内容随列宽收缩，列的最小宽度由其他列决定。 */
 function RecordForms({
   line,
   lang,
@@ -502,11 +508,12 @@ function RecordForms({
 }) {
   const busy = submittingLineId === line.id;
   return (
-    <div className="flex min-w-72 flex-col gap-3">
+    <div className="flex flex-col gap-3">
       <RecordForm
         lang={lang}
         intent="line-paid"
         lineId={line.id}
+        stacked
         field={{
           name: "reference",
           label: t(lang, "operator.payoutBatch.record.referenceInput"),
@@ -520,6 +527,7 @@ function RecordForms({
         lang={lang}
         intent="line-failed"
         lineId={line.id}
+        stacked
         field={{
           name: "reason",
           label: t(lang, "operator.payoutBatch.record.reason"),
