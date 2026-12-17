@@ -2392,6 +2392,134 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 排序切换（#1829，票面验收标准 3）：worker-1 常驻 Ōtāhuhu，先发
+  // Mount Wellington 单、再发 Ōtāhuhu 单（后发布 → 开始更晚、距离更近
+  // <1 km）——默认按开始时间 Mt Wellington 在前，按距离反过来。列表里
+  // 还有别的用例留下的单，只比较这两张卡（按 href 定位）的相对顺序。
+  // 用完取消，不影响后面按列表断言的用例。
+  test("worker-1 可抢列表：按开始时间 / 按距离切换，URL 记住选择（#1829）", async () => {
+    const farJob = await publishE2eJob(
+      "requester-1",
+      "E2E sort by distance far job",
+    );
+    const nearJob = await publishE2eJob(
+      "requester-1",
+      "E2E sort by distance near job",
+      "general-repair",
+      undefined,
+      undefined,
+      { suburb: "Ōtāhuhu", city: "Auckland" },
+    );
+    const page = workerPage!;
+    /** 卡片列表（ul 里的整卡链接）按文档顺序的 href：外壳导航的 Jobs
+     *  项 href 是 /worker/jobs（不带 /<id>），不会混进来。 */
+    const cardHrefs = () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll("ul a[href^='/worker/jobs/']")].map(
+          (a) => a.getAttribute("href"),
+        ),
+      );
+    /** first 在 second 之前的文档序距离（负数=在前，都缺位时报错重试）。 */
+    const orderGap = async (first: string, second: string) => {
+      const hrefs = await cardHrefs();
+      const at = (id: string) => hrefs.indexOf(`/worker/jobs/${id}`);
+      expect(at(first)).toBeGreaterThanOrEqual(0);
+      expect(at(second)).toBeGreaterThanOrEqual(0);
+      return at(first) - at(second);
+    };
+    try {
+      await page.goto("/worker/me");
+      await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+
+      // zh-CN 下卡片显示「约 N km」（<1 km 不带「约」，见 distance-format）。
+      await switchLang(page, "zh-CN", "/worker/jobs");
+      const farCard = page.locator(`a[href="/worker/jobs/${farJob.id}"]`);
+      const nearCard = page.locator(`a[href="/worker/jobs/${nearJob.id}"]`);
+      await expect(farCard).toHaveCount(1);
+      await expect(nearCard).toHaveCount(1);
+      await expect(nearCard).toContainText("<1 km");
+      await expect(farCard).toContainText("约 3 km");
+      // 默认按开始时间：先发布的远单在前。
+      await expect.poll(() => orderGap(farJob.id, nearJob.id)).toBeLessThan(0);
+
+      // 点「按距离」：URL 变成 ?sort=distance，顺序反过来（由近到远）。
+      await page.getByRole("link", { name: "按距离", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+      await expect.poll(() => orderGap(nearJob.id, farJob.id)).toBeLessThan(0);
+      // 高亮跟 URL 走：当前项 aria-current="page"，另一项没有。
+      await expect(
+        page.getByRole("link", { name: "按距离", exact: true }),
+      ).toHaveAttribute("aria-current", "page");
+      const startLink = page.getByRole("link", {
+        name: "按开始时间",
+        exact: true,
+      });
+      await expect(startLink).toHaveCount(1);
+      await expect(startLink).not.toHaveAttribute("aria-current", "page");
+
+      // 刷新后仍是按距离：URL、顺序、高亮都不丢（选择只记在 URL）。
+      await page.reload();
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+      await expect.poll(() => orderGap(nearJob.id, farJob.id)).toBeLessThan(0);
+      await expect(
+        page.getByRole("link", { name: "按距离", exact: true }),
+      ).toHaveAttribute("aria-current", "page");
+
+      // 点「按开始时间」回默认项：URL 不带 ?sort=start（避免两个等价
+      // URL），顺序恢复按开始时间，高亮换回来。
+      await startLink.click();
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      await expect.poll(() => orderGap(farJob.id, nearJob.id)).toBeLessThan(0);
+      await expect(
+        page.getByRole("link", { name: "按开始时间", exact: true }),
+      ).toHaveAttribute("aria-current", "page");
+      await expect(
+        page.getByRole("link", { name: "按距离", exact: true }),
+      ).not.toHaveAttribute("aria-current", "page");
+    } finally {
+      await switchLang(page, "en", "/worker/jobs");
+      await cancelE2eJob("requester-1", farJob.id);
+      await cancelE2eJob("requester-1", nearJob.id);
+    }
+  });
+
+  // 375px 视口（#1829，票面验收标准 2）：手机宽度下卡片第二行的距离
+  // 不换行（nowrap）、不挤掉价格——断言距离元素高度只有一行（text-sm
+  // 单行 20px，换行会到 40px）、价格元素可见，并按票面 Browser check
+  // 截整页图；视口在 finally 里恢复（写法照 #1612 的 390 切换）。
+  test("worker-1 可抢列表 375px：距离不换行、价格可见（#1829）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E 375px layout job");
+    const page = workerPage!;
+    const original = page.viewportSize();
+    try {
+      await page.setViewportSize({ width: 375, height: 812 });
+      await page.goto("/worker/me");
+      await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+
+      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(card).toHaveCount(1);
+      const distance = card.getByTestId("job-distance");
+      await expect(distance).toBeVisible();
+      await expect(distance).toContainText("~3 km");
+      // 价格可见（不因第二行加长被挤出卡片）。
+      const price = card.getByTestId("job-price");
+      await expect(price).toBeVisible();
+      // 距离元素高度只有一行（单行 20px，留余量到 30；换行会到 40）。
+      const box = await distance.boundingBox();
+      expect(box?.height).toBeGreaterThan(0);
+      expect(box?.height).toBeLessThan(30);
+
+      await fullPageScreenshot(page, "test-results/worker-jobs-1829-375.png");
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+      await cancelE2eJob("requester-1", job.id);
+    }
+  });
+
   // Organization 名义发布的 Job（#748，票面 Browser check）：可抢列表与
   // 详情显示 Organization 名称和它的整体评分，不显示发布的 Member。夹具
   // 造 Organization（requester-1 当 admin Member）并以 orgId 发布；这张单
@@ -3388,7 +3516,10 @@ test.describe.serial("主链路", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     try {
       await page.goto("/worker/jobs");
-      const tabbar = page.locator("nav[aria-label]");
+      // 列表上方新增排序切换条（#1829）后页面上有两个 nav[aria-label]，
+      // 泛化选择器会撞上 strict mode：点名 TabBar 的可访问名（本组用例
+      // 跑在英文界面上，#385 等也断言英文标题）。
+      const tabbar = page.locator('nav[aria-label="Worker main navigation"]');
       await expect(tabbar).toBeVisible();
 
       // TabBar 底边贴视口底部（844），页面级滚动条始终不动。
@@ -3404,8 +3535,9 @@ test.describe.serial("主链路", () => {
 
       // 中间滚动区（TabBar 的前一个兄弟节点）滚到底再断言一次。
       const scrolled = await page.evaluate(() => {
-        const scroller = document.querySelector("nav[aria-label]")!
-          .previousElementSibling as HTMLElement;
+        const scroller = document.querySelector(
+          'nav[aria-label="Worker main navigation"]',
+        )!.previousElementSibling as HTMLElement;
         scroller.scrollTop = scroller.scrollHeight;
         return scroller.scrollTop;
       });
@@ -3436,8 +3568,11 @@ test.describe.serial("主链路", () => {
       // 外壳滚动区还是 TabBar 的前一个兄弟节点；root 的内容包裹层也带
       // data-scroll-reset，不能用「第一个带标记的元素」选。
       const scrolled = await page.evaluate(() => {
-        const scroller = document.querySelector("nav[aria-label]")!
-          .previousElementSibling as HTMLElement;
+        // 列表上方还有排序切换条的 nav（#1829）：点名 TabBar 才能拿到
+        // 外壳滚动区（TabBar 的前一个兄弟节点）。
+        const scroller = document.querySelector(
+          'nav[aria-label="Worker main navigation"]',
+        )!.previousElementSibling as HTMLElement;
         scroller.scrollTop = scroller.scrollHeight;
         return scroller.scrollTop;
       });
@@ -4512,6 +4647,45 @@ test.describe.serial("主链路", () => {
       "delivery",
     );
     const deliveryAssignment = await grab("worker-1", deliveryJob.id);
+
+    // #1849：挪近 Time Window 之前先看太早取货——「Pick up」置灰并提示
+    // 可取货时间；绕过按钮直接 POST 取货（intent=checkIn，同一个签到
+    // 命令）得 400、带同一句提示，Assignment 仍是 grabbed。
+    await page.goto(`/worker/assignments/${deliveryAssignment.id}`);
+    await expect(
+      page.getByRole("button", { name: "Pick up", exact: true }),
+    ).toBeDisabled();
+    await expect(page.getByText(/^Pick-up opens at /)).toHaveText(
+      /^Pick-up opens at \d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    const tooEarly = await page.evaluate(
+      async ({ base64, mimeType }) => {
+        const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+        const fd = new FormData();
+        fd.append("intent", "checkIn");
+        fd.append("photo", new File([bytes], "pickup.jpg", { type: mimeType }));
+        fd.append("photoCapturedAt", String(Date.now()));
+        const response = await fetch(location.pathname, {
+          method: "POST",
+          body: fd,
+        });
+        return { status: response.status, body: await response.text() };
+      },
+      {
+        base64: PLACEHOLDER_JPEG_PHOTO.buffer.toString("base64"),
+        mimeType: PLACEHOLDER_JPEG_PHOTO.mimeType,
+      },
+    );
+    expect(tooEarly.status).toBe(400);
+    expect(tooEarly.body).toMatch(
+      /Pick-up opens at \d{1,2} [A-Za-z]{3} 20\d\d/,
+    );
+    expect((await repo.getAssignment(deliveryAssignment.id))?.status).toBe(
+      "grabbed",
+    );
+    await page.reload();
+    await expect(page.locator("h1 span span")).toHaveText("Grabbed");
+
     // 同上（#1616）：页面点「Pick up」签到前先挪近 Time Window。
     await moveJobStartToSoon(deliveryJob.id);
     await page.goto(`/worker/assignments/${deliveryAssignment.id}`);
@@ -8866,7 +9040,7 @@ test.describe.serial("主链路", () => {
     // 一个同名 h1（#385 Watch out），不限定会触发 strict mode 报错。
     await expect(page.locator("header h1")).toHaveText("Jobs");
     const me = page
-      .locator("nav[aria-label]")
+      .locator('nav[aria-label="Worker main navigation"]')
       .getByRole("link", { name: "Me", exact: true });
     await expect(me).toHaveAttribute("href", "/worker/me");
 
@@ -8875,7 +9049,7 @@ test.describe.serial("主链路", () => {
     await expect(page.locator("header h1")).toHaveText("My settings");
     await expect(me).toHaveAttribute("aria-current", "page");
     const jobs = page
-      .locator("nav[aria-label]")
+      .locator('nav[aria-label="Worker main navigation"]')
       .getByRole("link", { name: "Jobs", exact: true });
     await expect(jobs).not.toHaveAttribute("aria-current", "page");
     // 设置页本体渲染出来（资料表单可见）。
@@ -8890,7 +9064,7 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
 
-    const nav = page.locator("nav[aria-label]");
+    const nav = page.locator('nav[aria-label="Worker main navigation"]');
     await expect(nav.getByRole("link")).toHaveCount(4);
     await expect(nav.locator("[aria-disabled]")).toHaveCount(0);
 

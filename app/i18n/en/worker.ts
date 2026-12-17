@@ -26,6 +26,11 @@ export default {
   // 估算。{distance} 是同语言 formatDistanceKm 的结果（带「~」或「<1」）。
   "worker.jobs.distanceToPickup": "to pickup",
   "worker.jobs.pickupToDropoff": "Pickup to drop-off {distance}",
+  // 列表的排序切换（#1829）：当前项带 aria-current，label 是切换条的
+  // 可访问名（nav aria-label）。
+  "worker.jobs.sort.label": "Sort",
+  "worker.jobs.sort.start": "Start time",
+  "worker.jobs.sort.distance": "Distance",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "Job details · Labors",
   "worker.jobDetail.youReceive": "You receive",

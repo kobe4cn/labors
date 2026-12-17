@@ -6,7 +6,9 @@
 // 名义发布的单带 Organization 名称行（#748，ADR 0007，不显示发布的
 // Member），第三行 Requester 评分（#490，聚合 { average, count }，
 // 无评分显示「暂无评分」）；整张卡链接到详情页，卡片上不放抢单按钮
-//（避免误触，抢单只在详情页底部操作栏）。筛选条、标签由后续子票补。
+//（避免误触，抢单只在详情页底部操作栏）。列表上方有按开始时间 / 按
+// 距离的排序切换（#1829，选择记在 URL 参数里），筛选条、标签由后续
+// 子票补。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.jobs";
 
@@ -26,6 +28,7 @@ import {
 } from "../core/distance-rounding";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
+import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
 import { Alert } from "../ui/alert";
 import { Briefcase } from "../ui/icons";
 import { Card, CardHeader, CardTitle } from "../ui/card";
@@ -79,6 +82,9 @@ type OpenJobRow = {
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
+  // 排序选择只放 URL（#1829，多实例约定不存 session / cookie）：默认按
+  // 开始时间，?sort=distance 按距离由近到远；非法值回落按开始时间。
+  const sort = parseJobSort(new URL(request.url).searchParams.get("sort"));
   // user 已取到，经 opts 传入（不重复读会话），写法同 /worker/assignments。
   const lang = await getLang(request, { user });
   const marketplace = getServerMarketplace();
@@ -107,11 +113,10 @@ export async function loader({ request }: Route.LoaderArgs) {
       ),
     ),
   );
-  // 默认按开始时间升序（design-system/labors/pages/worker.md 第 1 节）。
-  // slice 复制后再排（不改门面返回的数组；conventions 禁止 ...jobs 写法）。
-  const sorted = jobs.slice().sort(
-    (a, b) => a.job.timeWindow.start.getTime() - b.job.timeWindow.start.getTime(),
-  );
+  // 排序（#1829）在内存里做，查库次数不变：sortOpenJobs 先 slice 复制
+  // 再排（不改门面返回的数组），rows 与下面的翻译循环必须用同一个排好
+  // 的数组，译文才跟得上行的位置。
+  const sorted = sortOpenJobs(jobs, sort);
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发；
   // 字段逐个列（conventions：不整体下发 Job），requesterRating 只带
   // average / count（不带评分人 id 或单条评分）。
@@ -160,15 +165,24 @@ export async function loader({ request }: Route.LoaderArgs) {
       rows[index].translatedTitle = translated;
     }
   }
-  return { lang, rows, profileIncomplete };
+  return { lang, rows, profileIncomplete, sort };
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "worker.jobs.metaTitle") }];
 }
 
+/** 排序切换的两个选项（#1829）：默认项不带 ?sort=start，避免两个等价
+ * URL（刷新、分享都只回一个地址）；当前项的判断见下面的切换条。 */
+const SORT_OPTIONS = [
+  { value: "start", href: "/worker/jobs" },
+  { value: "distance", href: "/worker/jobs?sort=distance" },
+] as const;
+
 export default function WorkerJobsPage() {
-  const { lang, rows, profileIncomplete } = useLoaderData<typeof loader>();
+  const { lang, rows, profileIncomplete, sort } = useLoaderData<
+    typeof loader
+  >();
 
   // 资料未填全的引导（#1535）：按资料状态显示，不看列表是否为空——
   // 填全前即使列表有单（少见，资料决定可见性）也要提示。链接文字避开
@@ -206,9 +220,33 @@ export default function WorkerJobsPage() {
     );
   }
 
+  // 外壳滚动区不是 flex/gap 容器：提示、切换条、列表包一层 gap-3，
+  // 切换条和第一张卡片之间的空隙与卡片间距一致（#1829 review）。
   return (
-    <>
+    <div className="flex flex-col gap-3">
       {hint}
+      {/* 排序切换（#1829）：纯 GET 导航（链接换 ?sort=），当前项高亮 +
+          aria-current，写法同 operator.jobs 的筛选条。空列表不渲染（上面
+          提前返回）。切到默认项回不带参数的地址，避免两个等价 URL。 */}
+      <nav
+        aria-label={t(lang, "worker.jobs.sort.label")}
+        className="flex flex-wrap gap-2"
+      >
+        {SORT_OPTIONS.map((option) => (
+          <Link
+            key={option.value}
+            to={option.href}
+            aria-current={sort === option.value ? "page" : undefined}
+            className={`inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
+              sort === option.value
+                ? "border-primary bg-info-soft text-primary"
+                : "border-border text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {t(lang, `worker.jobs.sort.${option.value}`)}
+          </Link>
+        ))}
+      </nav>
       <ul className="flex flex-col gap-3">
         {rows.map((row) => {
           const location = [row.addressSuburb, row.addressCity]
@@ -224,7 +262,10 @@ export default function WorkerJobsPage() {
                     <CardTitle className="line-clamp-2">
                       {row.translatedTitle ?? row.title}
                     </CardTitle>
-                    <span className="text-base font-semibold tabular-nums">
+                    <span
+                      data-testid="job-price"
+                      className="text-base font-semibold tabular-nums"
+                    >
                       <Money cents={row.priceCents} lang={lang} />
                     </span>
                   </CardHeader>
@@ -237,7 +278,10 @@ export default function WorkerJobsPage() {
                         「取货到送达」是另一个估算值。nowrap 防止数字与
                         单位断行。 */}
                     {row.distanceKm !== null && (
-                      <span className="whitespace-nowrap tabular-nums">
+                      <span
+                        data-testid="job-distance"
+                        className="whitespace-nowrap tabular-nums"
+                      >
                         {/* 送货单的距离按取货点算：同一文本节点拼「到取货
                             点」，整段不断行（大约距离 + 单位之间也不换行）。 */}
                         {row.isDelivery
@@ -309,6 +353,6 @@ export default function WorkerJobsPage() {
           );
         })}
       </ul>
-    </>
+    </div>
   );
 }

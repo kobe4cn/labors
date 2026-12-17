@@ -208,6 +208,111 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
 守着）：上线时照它逐个填进 `${project}/${environment}/app` 这份 JSON
 secret 的对应键（写法见 `infra/README.md`「写 secret」一步）。
 
+## 部署（#1424）
+
+生产部署走 GitHub Actions 的 `.github/workflows/deploy.yml`（只能手动触
+发），不在本机跑 terraform 或 docker push：它用 GitHub OIDC 换
+`infra/github-oidc.tf` 的部署角色（每次运行临时凭据，仓库与 workflow 里
+都不存长期 AWS key），构建推镜像、跑迁移、再滚动更新 scheduler 与 web。
+
+- **要配好的**：GitHub environment `production` 的 variables——
+  `AWS_REGION`、`AWS_DEPLOY_ROLE_ARN`、`ECR_REPOSITORY_URL`、
+  `ECS_CLUSTER`、`WEB_SERVICE`、`SCHEDULER_SERVICE`、
+  `ONEOFF_TASK_FAMILY`、`APP_ORIGIN`，与 terraform output 的对照表见
+  `deploy.yml` 文件头注释（配法见 `infra/README.md`「需要人准备」一节）。
+- **保护规则**：给 `production` environment 设 required reviewers（部署
+  要人批准），Deployment branches 只许 main——工作流里也有同样的分支检
+  查，真正起约束作用的是 environment 的这条规则。
+- **怎么触发**：GitHub 仓库 → Actions → 「生产部署」→ Run workflow：分
+  支选 main，`confirm` 输入 `deploy`（回滚加填 `image_tag`，见下面
+  「回滚（#1424）」一节）。
+- **每步做什么**（按工作流顺序）：
+  1. 校验确认输入：`confirm` 必须等于 `deploy`；可选的 `image_tag` 必
+     须是 40 位小写十六进制，格式不对就地中止。
+  2. 只允许从 main 部署。
+  3. APP_ORIGIN 一致性检查：web、scheduler、oneoff 三个任务定义的运行
+     时 APP_ORIGIN 与 environment var `APP_ORIGIN` 比对，不一致直接失
+     败、不推镜像。
+  4. 查镜像、构建推镜像：tag = 提交 sha（ECR IMMUTABLE，先查再推，修
+     好重跑时直接复用已推的镜像）。
+  5. 跑一次性迁移任务：退出码非 0（含任务没起来）整个部署失败、服务
+     不动。
+  6. scheduler 先、web 后逐个滚动更新并等服务稳定，再核对 PRIMARY 部
+     署的 rolloutState 指向刚注册的新版本。
+- **失败时服务是什么状态**：迁移失败（连库失败、迁移 SQL 报错）时工作
+  流就地失败，scheduler 与 web 还指向旧任务定义，线上不动；滚动更新被
+  circuit breaker 回滚时 `services-stable` 照样返回成功，工作流靠
+  rolloutState 检查判失败——两种失败都要人来看，不会静默。
+
+## 回滚（#1424）
+
+回滚 = 给 `deploy.yml` 的可选输入 `image_tag` 传一个已在 ECR 里的旧提交
+sha（40 位小写十六进制）重跑工作流：不构建、不跑迁移，直接用那个镜像滚
+动更新 scheduler 与 web。
+
+**回滚只回滚代码，不回滚迁移。** 迁移原则上只新增（新表、新列、新索
+引），旧代码能在新表结构上运行；反过来新代码跑不了旧表结构，所以不存在
+「回滚迁移」这个动作。删列这类破坏性迁移（已有 0063、0067）是例外，回滚
+不能越过它们，见下面「范围」和「破坏性迁移（#1424）」一节。
+
+- **范围**：能回滚到的是 ECR 生命周期策略保留的最近 `ecr_keep_images`
+  个镜像（`infra/variables.tf`，默认 20）。「最近」按推送时间算：迁移失
+  败那些运行推上去的镜像也占名额；回滚不会重新推送，回滚上去的旧镜像
+  在 ECR 里仍按当初的推送时间排，之后再推几次就可能被清掉，届时 ECS 换
+  任务会拉不到镜像——回滚后尽快修好问题、正常部署一版新的。更早的镜像
+  已被清掉，找回 tag 也拉不到镜像。另外不能越过已上线的破坏性迁移往回
+  滚：回滚目标不能早于该破坏性迁移上线的那次部署，否则旧代码会去读写已
+  经删掉的列（见下面「破坏性迁移（#1424）」一节）。
+- **只往回、不往前**：`image_tag` 只填线上之前跑过的版本。不要用它把迁
+  移失败那次已经推上去的新镜像（或 main 的 HEAD）部署上去——回滚跳过迁
+  移，那样就成了「新代码配旧表结构」，绕开了「迁移失败不更新服务」这条
+  保证；迁移失败要修好后不填 `image_tag` 正常重跑。
+- **怎么找旧 sha**：以线上实际在跑的镜像为准。正常部署运行顶部的提交
+  就是镜像 tag；回滚运行顶部显示的是当时 main 的 HEAD，不是它部署的镜
+  像（运行标题会写成「生产部署（回滚到 <sha>）」）。当前线上镜像可以这
+  样查：先 `aws ecs describe-services --cluster <集群> --services <服务>
+  --query 'services[0].taskDefinition' --output text` 拿到任务定义，再
+  `aws ecs describe-task-definition --task-definition <上一步的 ARN>
+  --query 'taskDefinition.containerDefinitions[0].image' --output text`，
+  冒号后面就是 tag。scheduler 和 web 两个服务都要查：工作流先更新
+  scheduler、再更新 web，web 被 circuit breaker 回滚时两者会跑在不同镜
+  像上。要回到更早的版本，按运行标题和**成功的**那次运行日志里「镜像
+  …:<tag> 已存在」或推送那一行，确认它实际部署的 tag（失败的运行也会有
+  这两行）。
+- **步骤**：Actions → 「生产部署」→ Run workflow → 分支选 main，
+  `confirm` 填 `deploy`、`image_tag` 填那个 sha。ECR 里没有这个 tag 时
+  工作流直接失败（不替它构建镜像）；回滚跳过迁移，其余检查（APP_ORIGIN
+  一致性、rolloutState）照跑。
+
+## 破坏性迁移（#1424）
+
+迁移只向前：迁移目录里不加「往下」的迁移，生产上也不手动 DROP 已经上线
+的列或表。删列、改列类型这类破坏性迁移必须带守卫（迁移 SQL 里先检查前
+提，不满足就报错中止），库里已有数据时二选一，并在对应票里写明选了哪
+个（做法以「删列迁移 0063 的上线方式」一节末尾为准）：
+
+1. **分两次发布**：第一版带一条把要删的列 `DROP NOT NULL` 的迁移，代码
+   同时停止读写它（只发代码、不先放开 `NOT NULL`，新代码 insert 不写这
+   列会报 `23502`）；新代码稳定之后，第二版再删列。0067 走的是这条路的
+   变体：先发加列、双写的版本，回填完再发删列和只认密文的代码。
+2. **维护窗口**：停掉 Web 和调度进程，跑迁移，再起新版本。部署工作流是
+   「先迁移、再滚动更新」，迁移期间旧实例一直在跑，不会替你停服，维护窗
+   口要人工做。注意 web 挂了自动伸缩（只调 desired count 会被拉回最小
+   任务数），scheduler 的任务数由 terraform 管（手改会被下次 apply 覆盖
+   回去），做完要把两个服务的任务数恢复；具体步骤在第一次真要用时写进
+   对应票。
+
+目标是任何时候线上都是「代码 ↔ 表结构」匹配的组合——这也是回滚（只回
+滚代码，不回滚迁移）能成立的前提。
+
+实例见本文档
+[「Worker 银行账号加密：密钥轮换、部署顺序与回滚（#1329、#1669）」](#worker-银行账号加密密钥轮换部署顺序与回滚13291669)
+一节，其中[「删列迁移 0063 的上线方式」](#删列迁移-0063-的上线方式)
+是一个带守卫的 contract 迁移（删明文列）实例：首次部署时生产库没有数
+据，迁移和代码一起上线；那一节末尾写了以后库里有数据时的两种做法。
+[「payout_lines：部署 0067 之前（一次性）」](#payout_lines部署-0067-之前一次性)
+是分两次发布的实例。迁移是 SQL、删数据要人看，见 ADR 0005。
+
 ## 定时推进调度进程（#560）
 
 到期推进（advanceToNow 的到期规则：72 小时自动 Acceptance、48 小时自动
@@ -1166,7 +1271,8 @@ npm run db:reencrypt-bank-accounts
   用旧 tag 跑会因为找不到文件、任务直接失败（日志里是 node 报模块找不到，
   不是本 CLI 的固定文案）；这时先按 `infra/README.md` 的流程把
   `image_tag` 更新为含本产物的 tag（推镜像见该文件「首次 apply 顺序」
-  第 6 步）再 `terraform apply`，然后重跑上面的 run-task。
+  里触发部署工作流推镜像那一步）再 `terraform apply`，然后重跑上面的
+  run-task。
 
   `DATABASE_URL` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 由任务定义从 app secret
   注入，`NODE_ENV=production` 来自任务定义的 `app_environment`：
