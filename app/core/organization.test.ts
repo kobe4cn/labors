@@ -1665,6 +1665,9 @@ describe("listJobRows（#186）", () => {
       await repo.recoverFailedJobPayment(hidden.id, "pi_recover_1413", []),
     ).toBe(true);
     const afterRecover = await orgs.listJobRows(organization.id);
-    expect(afterRecover.map((row) => row.id)).toEqual([failed.id, hidden.id]);
+    // 两张单 createdAt 相同，列表顺序随 id 而定：按集合比对，不依赖顺序。
+    expect(afterRecover.map((row) => row.id).sort()).toEqual(
+      [failed.id, hidden.id].sort(),
+    );
   });
 });
