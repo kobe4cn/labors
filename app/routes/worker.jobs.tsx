@@ -220,8 +220,10 @@ export default function WorkerJobsPage() {
     );
   }
 
+  // 外壳滚动区不是 flex/gap 容器：提示、切换条、列表包一层 gap-3，
+  // 切换条和第一张卡片之间的空隙与卡片间距一致（#1829 review）。
   return (
-    <>
+    <div className="flex flex-col gap-3">
       {hint}
       {/* 排序切换（#1829）：纯 GET 导航（链接换 ?sort=），当前项高亮 +
           aria-current，写法同 operator.jobs 的筛选条。空列表不渲染（上面
@@ -351,6 +353,6 @@ export default function WorkerJobsPage() {
           );
         })}
       </ul>
-    </>
+    </div>
   );
 }
