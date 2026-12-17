@@ -1,6 +1,13 @@
 // 展示型名称字段的共用校验常量（#492 从 app/operator/new-category-form.ts
-// 搬进 core）：Category 与 Credential 类型的名称共用同一条规则——
-// 「同一种校验全仓只有一份」。规则本身见 NAME_INVISIBLE 的注释。
+// 搬进 core，「同一种校验全仓只有一份」）。三个名称字段——账号显示名
+// parseDisplayName（本文件，#1029）、Category 名称（app/operator/
+// new-category-form.ts）、Credential 类型名称（app/core/credential-type.ts）
+// ——都查 NAME_INVISIBLE 加 INVISIBLE_FORMATTING_RE（不可见格式字符与
+// tag 字符；后两个是 #1767 接上的）。别的使用处：Organization 名称与
+// 收款户名各持一份同样的格式字符正则（app/core/organization.ts、
+// app/worker/bank-account.ts，暂不合并），货物尺寸 cargoSize 只借
+// NAME_INVISIBLE（app/core/delivery-job.ts、app/requester/publish-form.ts）。
+// 规则本身见 NAME_INVISIBLE 与 INVISIBLE_FORMATTING_RE 的注释。
 
 import { INVISIBLE_FORMATTING, INVISIBLE_TAG_CHARS } from "./invisible-chars";
 
@@ -23,7 +30,7 @@ export const NAME_INVISIBLE =
  * INVISIBLE_TAG_CHARS 是代理对片段，只能用 | 拼在字符类外面
  *（#1676），命中时与不可见格式字符同报 invalidCharacters，不加新文案。
  */
-const INVISIBLE_FORMATTING_RE = new RegExp(
+export const INVISIBLE_FORMATTING_RE = new RegExp(
   `[${INVISIBLE_FORMATTING}]|${INVISIBLE_TAG_CHARS}`,
 );
 

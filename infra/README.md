@@ -171,6 +171,12 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    `db:restore-check`，run-task 示例与结果查看见 runbook
    「数据库备份与恢复（#1426）」的「连接」一节；也用来跑银行账号密钥轮换
    `db:reencrypt-bank-accounts`，见 runbook「Worker 银行账号加密」。
+   恢复后的**资金对账补录不用 oneoff**：用
+   `refund_backfill_task_definition_family`（默认 command 固定为
+   `db:refund-backfill`），授权走 `refund_backfill_run_task_policy_arn`
+   ——默认不挂给任何人，由管理员临时挂给执行人、跑完立即卸下，步骤见
+   runbook「数据库备份与恢复（#1426）」的「恢复后的外部资金对账（事故
+   切换）」一节。
 9. **域名指向**：把域名 CNAME 到 `alb_dns_name` 输出。
 
 ### DATABASE_URL 与 TLS
@@ -272,4 +278,7 @@ infra/ 的资源写法（安全组最小放行、加密、密钥不进 state 等
 - `docs/runbook.md`「数据库备份与恢复（#1426）」：恢复演练（恢复到临时
   库只核对）与事故切换（停写、改名、恢复、Terraform 接管、换密码）的
   步骤、恢复后的核对清单（行数、账本前缀与平衡，用一次性任务跑
-  `db:restore-check` 核对）与照片误删的恢复方式。
+  `db:restore-check` 核对）与照片误删的恢复方式。其「恢复后的外部资金
+  对账（事故切换）」一节：资金对账补录用单独的
+  `refund_backfill_task_definition_family` 跑，授权走
+  `refund_backfill_run_task_policy_arn` 临时挂载与收回（#1827）。

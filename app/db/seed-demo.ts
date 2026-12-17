@@ -21,6 +21,7 @@ import type {
   WorkerBankAccountInput,
 } from "../core/ports";
 import { isProduction } from "../env.server";
+import { DEMO_ORGANIZATION } from "./seed";
 
 const REQUESTER = "requester-1";
 const WORKER_1 = "worker-1";
@@ -35,6 +36,19 @@ const DEMO_BANK_ACCOUNT: WorkerBankAccountInput = {
   accountName: "Demo Worker",
   accountNumber: "12-3456-0000000-001",
 };
+
+/**
+ * Organization 演示段的 Member 账号（#1836）：requester-1 之外的第二个人，
+ * 加进 seed.ts 建好的演示组织，浏览器验收才能用 Member 账号验证「组织的
+ * 其他 Member 也能看到和操作这张单」。账号放这里不放 seed.ts（#1559 的
+ * 决定），手机号接着 seed.ts 占用的 0001–0005 用 0006；导出给 CLI 的
+ * 提示语带上登录用的号码。
+ */
+export const DEMO_MEMBER = {
+  id: "requester-2",
+  phone: "+64210000006",
+  displayName: "Demo Member",
+} as const;
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -98,6 +112,27 @@ interface DemoJob {
 }
 
 const en = (text: string): LocalizedText => ({ text, lang: "en" });
+
+/**
+ * Organization 演示单：gardening 不要求 Credential；地址的 suburb 取
+ * 表里查得到的 Ellerslie（Ōtāhuhu 50km 内，同 DEMO_JOBS 的约定），
+ * Time Window 在 seedDemoOrganization 里放未来、不与 worker-1 已接的
+ * 演示单重叠。
+ */
+export const DEMO_ORG_JOB = {
+  title: "Office garden tidy-up before client visit",
+  description: en(
+    "Trim the hedges along the office car park and bag the clippings for green waste. Keep the entrance clear, we have a client visit that day.",
+  ),
+  price: 21000,
+  categoryId: "gardening",
+  address: {
+    street: "8 Grove Road",
+    suburb: "Ellerslie",
+    city: "Auckland",
+    postcode: "1051",
+  },
+};
 
 export const DEMO_JOBS: DemoJob[] = [
   {
@@ -334,6 +369,12 @@ function reaches(stage: DemoStage, target: DemoStage): boolean {
 export interface SeedDemoResult {
   created: number;
   skipped: boolean;
+  /**
+   * Organization 演示段（#1836）本次有没有新建 Organization 单。这段
+   * 不靠下面的整批开关：Member / 成员关系 / Organization 单每一步单独
+   * 判断，老库（只有 requester-1 名下的演示 Job）重跑也补建。
+   */
+  orgJobCreated: boolean;
 }
 
 export async function seedDemo(
@@ -350,35 +391,7 @@ export async function seedDemo(
       throw new Error(`缺少种子账号 ${id}：请先运行 npm run db:seed`);
     }
   }
-  // 幂等：requester-1 名下已有任何一张演示标题的 Job 就整批跳过。
-  const titles = new Set(DEMO_JOBS.map((job) => job.title));
-  const existing = await repo.listJobs();
-  if (
-    existing.some(
-      (job) => job.requesterId === REQUESTER && titles.has(job.title),
-    )
-  ) {
-    return { created: 0, skipped: true };
-  }
-
   const clock = new FakeClock(now);
-  // WORKER_1 要 Grab plumbing 的演示 Job（Fix leaking bathroom tap），
-  // plumbing 预置要求 plumber（#717）：先造一张有效的演示 Credential。
-  // 幂等靠上面的跳过检查：已有演示 Job 时整批跳过、不会重复插入；id 带
-  // 时间戳（写法同 e2e/support/flow.ts），上次中途失败后重跑不会撞唯一
-  // 约束。
-  await repo.createWorkerCredential({
-    id: `wc-demo-plumber-${now.getTime().toString(36)}`,
-    workerId: WORKER_1,
-    typeId: "plumber",
-    licenceNumber: "PL-DEMO-1",
-    photoRef: await photos.put(PLACEHOLDER_PNG, "image/png"),
-    status: "verified",
-    expiresAt: new Date(now.getTime() + 365 * 24 * 3600_000),
-    reviewedBy: "operator-1",
-    reviewedAt: now,
-    submittedAt: now,
-  });
   // #693：Fake 网关下模拟支付 webhook，发布后立即确认支付。
   const marketplace = withInstantPayment(createMarketplace({
     clock,
@@ -389,30 +402,148 @@ export async function seedDemo(
     sms: new FakeSmsSender(),
   }));
 
-  // #911：分三段——先跑完没有标记的单（sofa 走到 Acceptance，PAYABLE 有
-  // 余额；worker-1 的进行中数量也降回 2，新单才抢得进来），触发一次
-  // Payout 留下一个批次，再跑 afterPayout 的单把新的 Secured Amount
-  // 转成「待打款」。Payout.at（now−15min）早于这些单的证据与
-  // Acceptance（now−10min / now−5min）。
-  // #1308（ADR 0015）：runPayout 建的是「待转账」批次，没有银行账户的
-  // Worker 不入批——演示里只有 worker-1 有应付，所以先给 worker-1 存一个
-  // 演示用的收款账户（虚构的账号，新西兰格式），否则整批不入、抛
-  // NothingToPayError。开发者已经在页面上给 worker-1 存过账户时沿用
-  // 那一份，不覆盖。批次行的户名 / 账号快照取自它。
-  for (const demo of DEMO_JOBS) {
-    if (demo.afterPayout) continue;
-    await runDemoJob(marketplace, clock, now, demo);
+  // 幂等：requester-1 名下已有任何一张演示标题的 Job 就整批跳过。开关
+  // 只管 requester-1 名下的 DEMO_JOBS，管不到 Organization 段。
+  const titles = new Set(DEMO_JOBS.map((job) => job.title));
+  const existing = await repo.listJobs();
+  const skipped = existing.some(
+    (job) => job.requesterId === REQUESTER && titles.has(job.title),
+  );
+  let created = 0;
+  if (!skipped) {
+    // WORKER_1 要 Grab plumbing 的演示 Job（Fix leaking bathroom tap），
+    // plumbing 预置要求 plumber（#717）：先造一张有效的演示 Credential。
+    // 幂等靠上面的跳过检查：已有演示 Job 时整批跳过、不会重复插入；id
+    // 带时间戳（写法同 e2e/support/flow.ts），上次中途失败后重跑不会撞
+    // 唯一约束。
+    await repo.createWorkerCredential({
+      id: `wc-demo-plumber-${now.getTime().toString(36)}`,
+      workerId: WORKER_1,
+      typeId: "plumber",
+      licenceNumber: "PL-DEMO-1",
+      photoRef: await photos.put(PLACEHOLDER_PNG, "image/png"),
+      status: "verified",
+      expiresAt: new Date(now.getTime() + 365 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: now,
+      submittedAt: now,
+    });
+    // #911：分三段——先跑完没有标记的单（sofa 走到 Acceptance，PAYABLE 有
+    // 余额；worker-1 的进行中数量也降回 2，新单才抢得进来），触发一次
+    // Payout 留下一个批次，再跑 afterPayout 的单把新的 Secured Amount
+    // 转成「待打款」。Payout.at（now−15min）早于这些单的证据与
+    // Acceptance（now−10min / now−5min）。
+    // #1308（ADR 0015）：runPayout 建的是「待转账」批次，没有银行账户的
+    // Worker 不入批——演示里只有 worker-1 有应付，所以先给 worker-1 存一个
+    // 演示用的收款账户（虚构的账号，新西兰格式），否则整批不入、抛
+    // NothingToPayError。开发者已经在页面上给 worker-1 存过账户时沿用
+    // 那一份，不覆盖。批次行的户名 / 账号快照取自它。
+    for (const demo of DEMO_JOBS) {
+      if (demo.afterPayout) continue;
+      await runDemoJob(marketplace, clock, now, demo);
+    }
+    clock.set(new Date(now.getTime() - 15 * 60 * 1000));
+    if ((await repo.getWorkerBankAccount(WORKER_1)) === undefined) {
+      await repo.saveWorkerBankAccount(DEMO_BANK_ACCOUNT, clock.now());
+    }
+    await marketplace.runPayout("operator-1");
+    for (const demo of DEMO_JOBS) {
+      if (!demo.afterPayout) continue;
+      await runDemoJob(marketplace, clock, now, demo);
+    }
+    created = DEMO_JOBS.length;
   }
-  clock.set(new Date(now.getTime() - 15 * 60 * 1000));
-  if ((await repo.getWorkerBankAccount(WORKER_1)) === undefined) {
-    await repo.saveWorkerBankAccount(DEMO_BANK_ACCOUNT, clock.now());
+  const orgJobCreated = await seedDemoOrganization(
+    repo,
+    marketplace,
+    clock,
+    now,
+  );
+  return { created, skipped, orgJobCreated };
+}
+
+/**
+ * Organization 演示段（#1836）：补 Member 账号（requester-2）、把它加进
+ * seed.ts 建的演示组织（requester-1 是 admin），再以组织名义发一张已被
+ * worker-1 接单的 Job。返回本次是否新建了这张单。每一步单独判断是否已
+ * 存在：老库整批跳过时这一段照样补建。seed 直调 core，不经命令层的
+ * 成员校验与「没绑付款方式就 409」，也不传 customer /
+ * paymentLimitCents——付款照 publishJob 的个人路径走 Fake 网关。
+ */
+async function seedDemoOrganization(
+  repo: Repository,
+  marketplace: Marketplace,
+  clock: FakeClock,
+  now: Date,
+): Promise<boolean> {
+  const org = (await repo.listOrganizationsForUser(REQUESTER)).find(
+    (candidate) => candidate.name === DEMO_ORGANIZATION.name,
+  );
+  if (org === undefined) {
+    throw new Error(
+      `缺少演示 Organization ${DEMO_ORGANIZATION.name}：请先运行 npm run db:seed`,
+    );
   }
-  await marketplace.runPayout("operator-1");
-  for (const demo of DEMO_JOBS) {
-    if (!demo.afterPayout) continue;
-    await runDemoJob(marketplace, clock, now, demo);
+  // Member 账号：已存在就不动（本地可能已改过语言、姓名等资料）。
+  if ((await repo.getUser(DEMO_MEMBER.id)) === undefined) {
+    await repo.createUser({
+      id: DEMO_MEMBER.id,
+      phone: DEMO_MEMBER.phone,
+      role: "requester",
+      displayName: DEMO_MEMBER.displayName,
+    });
   }
-  return { created: DEMO_JOBS.length, skipped: false };
+  // 成员关系：先查再加，已是成员时 addOrganizationMember 会抛
+  // OrganizationMemberExistsError。
+  if (
+    (await repo.getOrganizationMember(org.id, DEMO_MEMBER.id)) === undefined
+  ) {
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: DEMO_MEMBER.id,
+      role: "member",
+    });
+  }
+  // Organization 单按 requesterId + 标题判断是否已存在（演示账号的
+  // 个人单不在组织名下，不会误判）。
+  const orgJob = (await repo.listJobs()).find(
+    (job) => job.requesterId === org.id && job.title === DEMO_ORG_JOB.title,
+  );
+  if (orgJob !== undefined) {
+    // 单已在：只在缺 worker-1 的 Assignment（上次在发布与 Grab 之间中断）
+    // 时补一次 Grab，其余原样跳过。
+    const assigned = (await repo.listAssignments()).some(
+      (assignment) =>
+        assignment.jobId === orgJob.id && assignment.workerId === WORKER_1,
+    );
+    if (assigned || orgJob.status !== "open") {
+      return false;
+    }
+    clock.set(new Date(orgJob.publishedAt.getTime() + HOUR));
+    await marketplace.grab(WORKER_1, orgJob.id);
+    return false;
+  }
+  // 发布时刻放 now−10min（列表最上面是这张最新的组织单）；Time Window
+  // 放发布后 3 天起的 4 小时：worker-1 此时已有 gardening、plumbing 两张
+  // 进行中的演示单（时间都在 now+2d 之前），这是第 3 张，不超 newcomer
+  // 的并发上限 3（app/core/tier.ts），窗口也不与它们重叠。
+  clock.set(new Date(now.getTime() - 10 * 60 * 1000));
+  const publishedAt = clock.now();
+  const start = new Date(publishedAt.getTime() + 3 * DAY);
+  const job = await marketplace.publishJob({
+    requesterId: org.id,
+    // publishedBy 记发布 Member（ADR 0007）：这里是演示的 requester-1。
+    publishedBy: REQUESTER,
+    title: DEMO_ORG_JOB.title,
+    description: DEMO_ORG_JOB.description,
+    price: DEMO_ORG_JOB.price,
+    categoryId: DEMO_ORG_JOB.categoryId,
+    timeWindow: { start, end: new Date(start.getTime() + 4 * HOUR) },
+    address: DEMO_ORG_JOB.address,
+  });
+  clock.set(new Date(publishedAt.getTime() + HOUR));
+  await marketplace.grab(WORKER_1, job.id);
+  return true;
 }
 
 async function runDemoJob(

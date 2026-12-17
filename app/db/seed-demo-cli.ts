@@ -4,7 +4,7 @@ import { isProduction } from "../env.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 
 import { closeServerRepository, getServerRepository } from "./repository.server";
-import { seedDemo } from "./seed-demo";
+import { DEMO_MEMBER, seedDemo } from "./seed-demo";
 
 if (isProduction()) {
   console.error("生产环境禁止运行演示数据脚本：会写入虚构的 Job 和账本");
@@ -13,9 +13,14 @@ if (isProduction()) {
   try {
     const result = await seedDemo(getServerRepository(), getServerPhotoStore());
     console.log(
-      result.skipped
-        ? "演示 Job 已存在，跳过"
-        : `已创建 ${result.created} 张演示 Job（requester-1 名下）`,
+      [
+        result.skipped
+          ? "演示 Job 已存在，跳过"
+          : `已创建 ${result.created} 张演示 Job（requester-1 名下）`,
+        result.orgJobCreated
+          ? `Organization 演示单已新建（Member 账号 ${DEMO_MEMBER.phone}）`
+          : "Organization 演示单已存在，跳过",
+      ].join("；"),
     );
   } catch (error) {
     // 只打印 message：错误信息不含连接串。
