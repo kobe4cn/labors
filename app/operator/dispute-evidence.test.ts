@@ -7,14 +7,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createChat, InMemoryChatStore } from "../core/chat";
+import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import {
   createDisputes,
   InMemoryDisputeStore,
   type DisputeRecord,
 } from "../core/dispute";
+import { roundDistanceKm } from "../core/distance-rounding";
 import { FakeClock, FakeNotifier, InMemoryPhotoStore } from "../core/fakes";
+import { haversineKm, type LatLng } from "../core/geo";
 import { InMemoryRepository } from "../core/fakes/repository/in-memory-repository";
-import type { Assignment, LocalizedText } from "../core/ports";
+import { lookupSuburb } from "../core/nz-suburbs";
+import type { Assignment, GeoFix, LocalizedText, NewJob } from "../core/ports";
 import { disputeRulingStatus, loadDisputeEvidence } from "./dispute-evidence";
 
 const NOW = new Date("2026-12-14T03:00:00Z");
@@ -36,6 +40,9 @@ beforeEach(() => {
 /** 造 requester-1 / worker-1 / Job，Grab 出一条 Assignment 再按 overrides 改写。 */
 async function seedAssignment(
   overrides: Partial<Assignment> = {},
+  // Job 的改写（#1902 定位核对要地址与品类）：默认的 Job 没有地址，
+  // 定位核对选不出对比点。
+  jobOverrides: Partial<NewJob> = {},
 ): Promise<Assignment> {
   seedSeq += 1;
   const requester = seedSeq === 1 ? "requester-1" : `requester-dup-${seedSeq}`;
@@ -53,6 +60,7 @@ async function seedAssignment(
     },
     status: "open",
     publishedAt: new Date("2026-12-06T00:00:00Z"),
+    ...jobOverrides,
   });
   const grabbed = await repo.claimJob(job.id, worker, new Date("2026-12-13T19:00:00Z"));
   const assignment = await repo.transitionAssignment(
@@ -316,6 +324,173 @@ describe("loadDisputeEvidence", () => {
     expect(result!.evidenceLocation).toBeNull();
   });
 
+  // 定位核对（#1902，ADR 0017）：Check-in 与完工各返回一条结果，对比点
+  // 按 locationCheckTarget 选（施工类两相都用 Job 地址、送货类完工用送达
+  // 地址），判定与取整口径同 app/core/location-check.test.ts。期望的米数
+  // 按 haversineKm 现算（不写死数字），取整后进结果。
+  /** 施工单的 Job 地址坐标（同 location-check.test.ts 的 baseJob）。 */
+  const ADDRESS: LatLng = { lat: -36.9471, lng: 174.876 };
+  /** 送货单的送达地址坐标（Ponsonby，同 location-check.test.ts）。 */
+  const DROPOFF: LatLng = { lat: -36.8562, lng: 174.7442 };
+
+  /** 真预置的 Category 快照（Job 的 category 字段按预置 id 校验）。 */
+  function snapshotOfPreset(id: string): ReturnType<typeof snapshotOf> {
+    const preset = PRESET_CATEGORIES.find((category) => category.id === id);
+    if (preset === undefined) throw new Error(`missing preset category ${id}`);
+    return snapshotOf(preset);
+  }
+
+  /** 把一个点向北挪 meters 米（同 location-check.test.ts 的逆公式），包成 GeoFix。 */
+  function fixNorthOf(point: LatLng, meters: number): GeoFix {
+    return {
+      lat: point.lat + ((meters / 1000 / 6371) * 180) / Math.PI,
+      lng: point.lng,
+      accuracyM: 10,
+      capturedAt: new Date("2026-12-13T20:05:00Z"),
+    };
+  }
+
+  function jobAtAddress(): Partial<NewJob> {
+    return {
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressLat: ADDRESS.lat,
+      addressLng: ADDRESS.lng,
+      category: snapshotOfPreset("plumbing"),
+    };
+  }
+
+  function evidenceAt(fix: GeoFix): NonNullable<Assignment["evidence"]> {
+    return {
+      photoRefs: ["done-1"],
+      note: en("All done."),
+      submittedAt: new Date("2026-12-13T21:45:00Z"),
+      location: fix,
+    };
+  }
+
+  it("施工单：Check-in 与完工各对比 Job 地址给精确距离，超过 500 米判 Mismatch", async () => {
+    const assignment = await seedAssignment(
+      {
+        status: "disputed",
+        checkInLocation: fixNorthOf(ADDRESS, 600),
+        evidence: evidenceAt(fixNorthOf(ADDRESS, 320)),
+      },
+      jobAtAddress(),
+    );
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    // 期望的米数按 haversineKm 现算，锁住「精确距离取整到米」的口径；
+    // 600 米判 Mismatch、320 米不判（阈值 500 米、严格大于才算）。
+    expect(result!.checkInCheck).toEqual({
+      kind: "exact",
+      meters: Math.round(haversineKm(ADDRESS, fixNorthOf(ADDRESS, 600)) * 1000),
+      mismatch: true,
+    });
+    expect(result!.evidenceCheck).toEqual({
+      kind: "exact",
+      meters: Math.round(
+        haversineKm(ADDRESS, fixNorthOf(ADDRESS, 320)) * 1000,
+      ),
+      mismatch: false,
+    });
+    // 核对结果不带坐标：坐标只走 checkInLocation / evidenceLocation。
+    expect(JSON.stringify(result!.checkInCheck)).not.toContain("lat");
+  });
+
+  it("送货单：完工对比送达地址（不是取货地址），Check-in 对比取货地址", async () => {
+    const assignment = await seedAssignment(
+      {
+        status: "disputed",
+        checkInLocation: fixNorthOf(ADDRESS, 300),
+        evidence: evidenceAt(fixNorthOf(DROPOFF, 600)),
+      },
+      {
+        ...jobAtAddress(),
+        category: snapshotOfPreset("delivery"),
+        dropoffSuburb: "Ponsonby",
+        dropoffCity: "Auckland",
+        dropoffLat: DROPOFF.lat,
+        dropoffLng: DROPOFF.lng,
+      },
+    );
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    // 完工距送达地址 600 米判 Mismatch：若错对比取货地址（约 10 km 外），
+    // 距离与判定都会变红。Check-in 仍对比取货（Job）地址。
+    expect(result!.evidenceCheck).toEqual({
+      kind: "exact",
+      meters: Math.round(haversineKm(DROPOFF, fixNorthOf(DROPOFF, 600)) * 1000),
+      mismatch: true,
+    });
+    expect(result!.checkInCheck).toEqual({
+      kind: "exact",
+      meters: Math.round(haversineKm(ADDRESS, fixNorthOf(ADDRESS, 300)) * 1000),
+      mismatch: false,
+    });
+  });
+
+  it("没存精确坐标：按 suburb 中心点估算（取整口径同列表距离），不判定", async () => {
+    const center = lookupSuburb("Ōtāhuhu", "Auckland");
+    if (center === undefined) throw new Error("nz-suburbs 表里查不到 Ōtāhuhu");
+    const fix = fixNorthOf(center, 800);
+    const assignment = await seedAssignment(
+      { status: "disputed", checkInLocation: fix, evidence: evidenceAt(fix) },
+      // 地址只有 suburb / city，没有门牌级坐标：走中心点估算。
+      { addressSuburb: "Ōtāhuhu", addressCity: "Auckland" },
+    );
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    // 期望值照 requester.jobs.$jobId.test.ts 的口径：中心点 + haversine +
+    // roundDistanceKm（估算不判定，没有 mismatch 可断言）。
+    const expectedKm = roundDistanceKm(haversineKm(center, fix));
+    expect(result!.checkInCheck).toEqual({ kind: "estimate", km: expectedKm });
+    expect(result!.evidenceCheck).toEqual({ kind: "estimate", km: expectedKm });
+  });
+
+  it("没有定位（Check-in 与完工都没带）：两条核对都是 noLocation，不查中心点", async () => {
+    const assignment = await seedAssignment(
+      {
+        status: "disputed",
+        evidence: {
+          photoRefs: ["done-1"],
+          note: en("All done."),
+          submittedAt: new Date("2026-12-13T21:45:00Z"),
+        },
+      },
+      // Job 存了精确坐标：noLocation 优先于一切，不给距离。
+      jobAtAddress(),
+    );
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.checkInCheck).toEqual({ kind: "noLocation" });
+    expect(result!.evidenceCheck).toEqual({ kind: "noLocation" });
+  });
+
   it("Variation 全部列出：金额、状态、说明与提出时刻都带出", async () => {
     const assignment = await seedAssignment({
       status: "checkedIn",
@@ -573,7 +748,16 @@ describe("loadDisputeEvidence", () => {
   });
 
   it("Job 读不到（脏数据）：splitBase 不下发，其余区块照常", async () => {
-    const assignment = await seedAssignment({ status: "disputed", jobId: "job-gone" });
+    const assignment = await seedAssignment({
+      status: "disputed",
+      jobId: "job-gone",
+      checkInLocation: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 10,
+        capturedAt: new Date("2026-12-13T20:05:00Z"),
+      },
+    });
     const { viewer, chat, disputes } = await depsFor();
 
     const result = await loadDisputeEvidence(
@@ -585,6 +769,10 @@ describe("loadDisputeEvidence", () => {
     expect(result!.splitBase).toBeUndefined();
     expect(result!.title).toBe(assignment.jobId);
     expect(result!.status).toBe("disputed");
+    // 定位核对选不出对比点（Job 没了）：有定位是 unknown、没有定位是
+    // noLocation，不 500。
+    expect(result!.checkInCheck).toEqual({ kind: "unknown" });
+    expect(result!.evidenceCheck).toEqual({ kind: "noLocation" });
   });
 
   it("Job 标题查不到（脏数据）：回落 jobId，不抛错", async () => {

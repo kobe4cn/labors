@@ -16,6 +16,7 @@ import { describe, expect, it } from "vitest";
 
 import OperatorLayout from "./operator";
 import OperatorDisputeEvidencePage from "./operator.disputes.$assignmentId";
+import type { LocationCheckView } from "../operator/dispute-evidence";
 import type { Lang } from "../i18n";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
 import type { DisputeRulingStatus } from "../operator/dispute-evidence";
@@ -46,6 +47,11 @@ type LoaderData = {
   location: {
     checkIn: { lat: number; lng: number; mapUrl: string | null } | null;
     completion: { lat: number; lng: number; mapUrl: string | null } | null;
+  };
+  /** 定位核对（#1902）：距离与 Mismatch 已在 loader 侧算好下发。 */
+  locationCheck: {
+    checkIn: LocationCheckView;
+    completion: LocationCheckView;
   };
   /** 权限列严格等于 finance 才为 true（#1295 财务确认入口的出现条件之一）。 */
   isFinance: boolean;
@@ -92,6 +98,12 @@ const FULL: LoaderData = {
   assignmentId: "asg-1",
   title: "Steam-clean lounge carpet",
   status: "disputed",
+  // 定位核对（#1902）：都没超 500 米，FULL 的定位区块不出现偏离标记
+  //（标记在各状态的用例里单独给）。
+  locationCheck: {
+    checkIn: { kind: "exact", meters: 320, mismatch: false },
+    completion: { kind: "exact", meters: 480, mismatch: false },
+  },
   ruling: {
     status: "resolved",
     reworkOrdered: false,
@@ -185,6 +197,11 @@ function emptyData(lang: Lang): LoaderData {
     canOrderRework: false,
     splitBase: null,
     location: { checkIn: null, completion: null },
+    // 定位核对（#1902）：没有定位，行里只显示「未提供定位」，不重复。
+    locationCheck: {
+      checkIn: { kind: "noLocation" },
+      completion: { kind: "noLocation" },
+    },
     isFinance: false,
     selfSubmitted: false,
     evidence: null,
@@ -584,6 +601,128 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(section).not.toContain("Open in Maps");
     // 完工那一行仍显示空态。
     expect(section.match(/>Location not provided</g)).toHaveLength(1);
+  });
+
+  // 定位核对（#1902，ADR 0017）：两行各显示 loader 下发的距离与标记，
+  // 判定本身在 app/core/location-check.test.ts 与
+  // app/operator/dispute-evidence.test.ts，这里只断言渲染。
+  const pointOf = (lat: number, lng: number) => ({
+    lat,
+    lng,
+    mapUrl: `https://www.google.com/maps/search/?api=1&query=${lat.toFixed(6)},${lng.toFixed(6)}`,
+  });
+
+  it("定位核对（#1902）：两行显示精确距离，超 500 米的一行加 Location Mismatch 标记（en）", () => {
+    const html = renderPage({
+      ...emptyData("en"),
+      location: {
+        checkIn: pointOf(-36.8485, 174.7633),
+        completion: pointOf(-36.8501, 174.7644),
+      },
+      locationCheck: {
+        checkIn: { kind: "exact", meters: 320, mismatch: false },
+        completion: { kind: "exact", meters: 1200, mismatch: true },
+      },
+    });
+    expect(html.split(">Location</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "Location");
+
+    // 距离按行显示在各自 <dt> 后（满 1 km 换一位小数的公里）。
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain(">320 m away<");
+    expect(rows[0]).not.toContain("Location Mismatch");
+    expect(rows[1]).toContain(">1.2 km away<");
+    // 标记是徽章（warning 色的 span），恰好一条（只在完工那一行）。
+    expect(section.match(/>Location Mismatch<\/span>/g)).toHaveLength(1);
+    // 坐标与「Open in Maps」链接不受影响。
+    expect(rows[0]).toContain(">-36.8485, 174.7633<");
+    expect(section.match(/>Open in Maps<\/a>/g)).toHaveLength(2);
+  });
+
+  it("定位核对（#1902）：zh-CN 显示「相距 X 米 / X 公里」与「定位偏离」，不出现英文 Location Mismatch", () => {
+    const html = renderPage({
+      ...emptyData("zh-CN"),
+      location: {
+        checkIn: pointOf(-36.8485, 174.7633),
+        completion: pointOf(-36.8501, 174.7644),
+      },
+      locationCheck: {
+        checkIn: { kind: "exact", meters: 320, mismatch: false },
+        completion: { kind: "exact", meters: 1200, mismatch: true },
+      },
+    });
+    expect(html.split(">定位</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "定位");
+
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain(">相距 320 米<");
+    expect(rows[1]).toContain(">相距 1.2 公里<");
+    expect(section.match(/>定位偏离<\/span>/g)).toHaveLength(1);
+    expect(section).not.toContain("Location Mismatch");
+    expect(section).not.toContain("m away");
+  });
+
+  it("定位核对（#1902）：没有精确坐标显示按城区的估算，unknown 只显示坐标（en）", () => {
+    const html = renderPage({
+      ...emptyData("en"),
+      location: {
+        checkIn: pointOf(-36.8485, 174.7633),
+        completion: pointOf(-36.8501, 174.7644),
+      },
+      locationCheck: {
+        checkIn: { kind: "estimate", km: 8 },
+        completion: { kind: "unknown" },
+      },
+    });
+    expect(html.split(">Location</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "Location");
+
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    // 估算行显示「about X km (estimated by suburb)」（<1 经 HTML 转义），
+    // 估算永不加标记。
+    expect(rows[0]).toContain(">about 8 km (estimated by suburb)<");
+    // unknown 只显示坐标，没有距离行。
+    expect(rows[1]).toContain(">-36.8501, 174.7644<");
+    expect(rows[1]).not.toContain("km away");
+    expect(section).not.toContain("Location Mismatch");
+    expect(section.match(/ km away</g)).toBeNull();
+  });
+
+  it("定位核对（#1902）：zh-CN 的估算显示「约 X 公里（按城区估算）」，不足 1 km 是「<1」", () => {
+    const html = renderPage({
+      ...emptyData("zh-CN"),
+      location: {
+        checkIn: pointOf(-36.8485, 174.7633),
+        completion: pointOf(-36.8501, 174.7644),
+      },
+      locationCheck: {
+        checkIn: { kind: "estimate", km: 8 },
+        completion: { kind: "estimate", km: "<1" },
+      },
+    });
+    expect(html.split(">定位</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "定位");
+
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain(">约 8 公里（按城区估算）<");
+    expect(rows[1]).toContain(">约 &lt;1 公里（按城区估算）<");
+    expect(section).not.toContain("定位偏离");
+    expect(section).not.toContain("Location Mismatch");
+  });
+
+  it("定位核对（#1902）：noLocation 沿用「未提供定位」不重复显示（zh-CN）", () => {
+    const html = renderPage(emptyData("zh-CN"));
+    expect(html.split(">定位</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "定位");
+
+    // 两行各一条空态文案：核对结果不再补第二条（先断言目标在，#1101）。
+    expect(section.match(/>未提供定位</g)).toHaveLength(2);
+    expect(section).not.toContain("相距");
+    expect(section).not.toContain("约 ");
   });
 
   it("Assignment 状态徽章按状态渲染（disputed）", () => {

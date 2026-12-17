@@ -20,6 +20,13 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.location.completion": "完工",
   "operator.disputeEvidence.location.openInMaps": "在地图中打开",
   "operator.disputeEvidence.location.none": "未提供定位",
+  // 定位核对（#1902）：与对比点（Job 地址；送货单完工对比送达地址）的
+  // 距离与偏离标记，文案同 Requester 验收区（#1901），行内不写对比点是
+  // 什么。标记按译名表译「定位偏离」（terms.ts，zh-CN 不写英文）。
+  "operator.disputeEvidence.location.exactMeters": "相距 {m} 米",
+  "operator.disputeEvidence.location.exactKm": "相距 {km} 公里",
+  "operator.disputeEvidence.location.estimate": "约 {km} 公里（按城区估算）",
+  "operator.disputeEvidence.location.mismatch": "定位偏离",
   "operator.disputeEvidence.section.ruling": "裁决状态",
   "operator.disputeEvidence.section.rework": "打回",
   "operator.disputeEvidence.section.variations": "Variation",

@@ -25,7 +25,8 @@ import {
   InMemoryTranslationCache,
   RecordingTranslator,
 } from "../core/fakes/translation";
-import type { Assignment, GeoFix, LocalizedText, Translator } from "../core/ports";
+import type { Assignment, GeoFix, LocalizedText, NewJob, Translator } from "../core/ports";
+import { haversineKm, type LatLng } from "../core/geo";
 import type { TranslateContent } from "../core/translation";
 import { countingProxy } from "../test/counting-proxy";
 import {
@@ -201,6 +202,9 @@ function en(text: string): LocalizedText {
  */
 async function seedDisputedAssignment(
   locations: { checkIn?: GeoFix; evidence?: GeoFix } = {},
+  // Job 的改写（#1902 定位核对要地址与品类）：默认的 Job 没有地址，
+  // 定位核对选不出对比点。
+  jobOverrides: Partial<NewJob> = {},
 ): Promise<string> {
   const repo = state.repo!;
   await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
@@ -216,6 +220,7 @@ async function seedDisputedAssignment(
     },
     status: "open",
     publishedAt: new Date("2026-12-06T00:00:00Z"),
+    ...jobOverrides,
   });
   const grabbed = await repo.claimJob(job.id, "worker-1", new Date("2026-12-13T19:00:00Z"));
   const disputed = await repo.transitionAssignment(
@@ -725,6 +730,11 @@ describe("/operator/disputes/:assignmentId loader：定位与地图链接（#152
     );
 
     expect(data.location).toEqual({ checkIn: null, completion: null });
+    // 定位核对（#1902）：没有定位两条都是 noLocation，不给距离。
+    expect(data.locationCheck).toEqual({
+      checkIn: { kind: "noLocation" },
+      completion: { kind: "noLocation" },
+    });
   });
 
   it("只有 Check-in 定位：完工那一行为 null", async () => {
@@ -803,6 +813,95 @@ describe("/operator/disputes/:assignmentId loader：定位与地图链接（#152
       checkIn: { lat: 999, lng: 174.7633, mapUrl: null },
       completion: { lat: -36.8501, lng: 181, mapUrl: null },
     });
+  });
+
+  // 定位核对（#1902）：对比点按 locationCheckTarget 选（Job 地址），
+  // 距离取整到米、超过 500 米判 Mismatch。期望米数按 haversineKm 现算
+  //（同 dispute-evidence.test.ts），坐标与原始浮点不进核对结果。
+  it("定位核对（#1902）：两行各下发精确距离与 Mismatch 判定，结果里没有坐标", async () => {
+    const { route } = await loadRoute();
+    const address: LatLng = { lat: -36.9471, lng: 174.876 };
+    const fixNorthOf = (meters: number): GeoFix => ({
+      lat: address.lat + ((meters / 1000 / 6371) * 180) / Math.PI,
+      lng: address.lng,
+      accuracyM: 10,
+      capturedAt: new Date("2026-12-13T20:05:00Z"),
+    });
+    const assignmentId = await seedDisputedAssignment(
+      { checkIn: fixNorthOf(600), evidence: fixNorthOf(320) },
+      {
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressLat: address.lat,
+        addressLng: address.lng,
+      },
+    );
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.locationCheck.checkIn).toEqual({
+      kind: "exact",
+      meters: Math.round(haversineKm(address, fixNorthOf(600)) * 1000),
+      mismatch: true,
+    });
+    expect(data.locationCheck.completion).toEqual({
+      kind: "exact",
+      meters: Math.round(haversineKm(address, fixNorthOf(320)) * 1000),
+      mismatch: false,
+    });
+    // 核对结果不带坐标：坐标只走上面的 location（#40 决定 2）。
+    expect(Object.keys(data.locationCheck.checkIn).sort()).toEqual([
+      "kind",
+      "meters",
+      "mismatch",
+    ]);
+  });
+
+  // #1902 复用已有的 getJob 结果算定位核对：查库次数不随新区块增加。
+  it("定位核对不新增查库：getJob 只调 1 次", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment(
+      {
+        checkIn: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 10,
+          capturedAt: new Date("2026-12-13T20:05:00Z"),
+        },
+        evidence: {
+          lat: -36.8501,
+          lng: 174.7644,
+          accuracyM: 25,
+          capturedAt: new Date("2026-12-13T22:40:00Z"),
+        },
+      },
+      {
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressLat: -36.9471,
+        addressLng: 174.876,
+      },
+    );
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    await route.loader(loaderArgs(assignmentId, { Cookie: cookie }));
+
+    expect(counted.calls.getJob).toBe(1);
   });
 });
 
