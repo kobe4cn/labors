@@ -167,9 +167,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 定位核对（#1901，ADR 0017）：验收两栏照片下的距离行。{m} / {km} 由
   // 代码 split/join 填；估算是没有精确坐标时按 suburb 中心点的估算，
   // 不判定偏离。标记按译名表「定位偏离」（terms.ts，zh-CN 不写英文）。
-  "requester.jobDetail.acceptance.checkDistance.exact.meters": "距工单地址 {m} 米",
+  // 精确距离不提对比点：送货单取货 / 完工分别对比取货 / 送达地址。
+  "requester.jobDetail.acceptance.checkDistance.exact.meters": "相距 {m} 米",
   "requester.jobDetail.acceptance.checkDistance.exact.km":
-    "距工单地址 {km} 公里",
+    "相距 {km} 公里",
   "requester.jobDetail.acceptance.checkDistance.estimate":
     "约 {km} 公里（按城区估算）",
   "requester.jobDetail.acceptance.checkDistance.mismatch": "定位偏离",

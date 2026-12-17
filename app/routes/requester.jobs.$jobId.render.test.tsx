@@ -311,6 +311,14 @@ function acceptanceCardOf(html: string, title: string): string {
   return card!;
 }
 
+/** 验收卡里「完工后」那一栏（After 标题到该 <section> 结束）：送货单
+ * 完工对比的是送达地址（#1901 review），按栏断言距离行文案。 */
+function afterColumnOf(card: string, afterTitle: string): string {
+  const start = card.indexOf(`>${afterTitle}</h3>`);
+  expect(start, "完工栏没渲染").toBeGreaterThanOrEqual(0);
+  return card.slice(start, card.indexOf("</section>", start));
+}
+
 /** 价格卡（PriceBreakdown 所在的 Card）：按 Job 价格标签的那一行筛
  *（改价 / 取消入口关掉时整页只有价格卡有它），恰好一张时返回它——
  *  调用方随后在这张卡里按元素断言标签与金额（#1101：否定断言之前先
@@ -922,8 +930,8 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     });
     const card = acceptanceCardOf(html, "Review and accept");
 
-    expect(card).toContain("320 m from the job address");
-    expect(card).toContain("480 m from the job address");
+    expect(card).toContain("320 m away");
+    expect(card).toContain("480 m away");
     expect(card.match(/>Location Mismatch<\/span>/g)).toBeNull();
   });
 
@@ -938,10 +946,32 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     });
     const card = acceptanceCardOf(html, "Review and accept");
 
-    expect(card).toContain("499 m from the job address");
-    expect(card).toContain("1.2 km from the job address");
+    expect(card).toContain("499 m away");
+    expect(card).toContain("1.2 km away");
     // 标记是徽章（warning 色的 span），恰好一条（只在完工栏）。
     expect(card.match(/>Location Mismatch<\/span>/g)).toHaveLength(1);
+  });
+
+  // #1901 review：送货单完工对比的是送达地址、取货对比取货地址，距离行
+  // 不提对比点（不能写成「距 Job 地址」误导 Requester）。
+  it("定位核对：送货单完工栏的精确距离不提对比点（对比的是送达地址）", () => {
+    const html = renderDetail({
+      ...PENDING,
+      isDelivery: true,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "exact", meters: 320, mismatch: false },
+        evidenceDistance: { kind: "exact", meters: 1200, mismatch: true },
+      },
+    });
+    const after = afterColumnOf(
+      acceptanceCardOf(html, "Review and accept"),
+      "After completion",
+    );
+
+    expect(after).toContain(">1.2 km away<");
+    expect(after.match(/>Location Mismatch<\/span>/g)).toHaveLength(1);
+    expect(after).not.toContain("job address");
   });
 
   it("定位核对：没有精确坐标显示按 suburb 的估算（约 X km），不出现 Mismatch 标记", () => {
@@ -957,7 +987,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
 
     expect(card).toContain("about 8 km (estimated by suburb)");
     expect(card).toContain("about &lt;1 km (estimated by suburb)");
-    expect(card).not.toContain("from the job address");
+    expect(card).not.toMatch(/ k?m away</);
     expect(card.match(/>Location Mismatch<\/span>/g)).toBeNull();
   });
 
@@ -976,7 +1006,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     expect(watermarkTexts(html)["/photos/before-1"]).toBe(
       "Location not provided",
     );
-    expect(card).not.toContain("from the job address");
+    expect(card).not.toMatch(/ k?m away</);
     expect(card).not.toContain("(estimated by suburb)");
     expect(card).not.toContain("Location Mismatch");
   });
@@ -1296,12 +1326,35 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
     );
     const card = acceptanceCardOf(html, "对比照片并验收");
 
-    expect(card).toContain("距工单地址 320 米");
-    expect(card).toContain("距工单地址 1.2 公里");
+    expect(card).toContain("相距 320 米");
+    expect(card).toContain("相距 1.2 公里");
     // 标记恰好一条（只在完工栏）。
     expect(card.match(/>定位偏离<\/span>/g)).toHaveLength(1);
     // 译名表（terms.ts）：zh-CN 文案不出现英文 Location Mismatch。
     expect(html).not.toContain("Location Mismatch");
+  });
+
+  it("定位核对：送货单完工栏的中文精确距离不提对比点（对比的是送达地址）", () => {
+    const html = renderDetail(
+      {
+        ...PENDING_ZH,
+        isDelivery: true,
+        acceptance: {
+          ...ACCEPTANCE,
+          checkInDistance: { kind: "exact", meters: 320, mismatch: false },
+          evidenceDistance: { kind: "exact", meters: 1200, mismatch: true },
+        },
+      },
+      "zh-CN",
+    );
+    const after = afterColumnOf(
+      acceptanceCardOf(html, "对比照片并验收"),
+      "完工后",
+    );
+
+    expect(after).toContain(">相距 1.2 公里<");
+    expect(after.match(/>定位偏离<\/span>/g)).toHaveLength(1);
+    expect(after).not.toContain("工单地址");
   });
 
   it("定位核对：没有精确坐标显示中文估算「约 X 公里」；没有定位不渲染距离行", () => {
@@ -1319,7 +1372,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
     const card = acceptanceCardOf(html, "对比照片并验收");
 
     expect(card).toContain("约 &lt;1 公里（按城区估算）");
-    expect(card).not.toContain("距工单地址");
+    expect(card).not.toContain("相距");
     expect(card).not.toContain("定位偏离");
   });
 

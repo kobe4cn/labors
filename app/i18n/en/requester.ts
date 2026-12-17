@@ -191,11 +191,12 @@ export default {
   // 定位核对（#1901，ADR 0017 / GLOSSARY「Location Mismatch」）：验收两栏
   // 照片下的距离行。t 不支持插值，{m} / {km} 由代码 split/join 填（写法同
   // worker.jobs.distance）；估算是没有精确坐标时按 suburb 中心点的估算，
-  // 不判定 Mismatch。标记按译名表译「定位偏离」（terms.ts）。
+  // 不判定 Mismatch。标记按译名表译「定位偏离」（terms.ts）。精确距离不提
+  // 对比点：送货单取货对比取货地址、完工对比送达地址，不一定是 Job 地址。
   "requester.jobDetail.acceptance.checkDistance.exact.meters":
-    "{m} m from the job address",
+    "{m} m away",
   "requester.jobDetail.acceptance.checkDistance.exact.km":
-    "{km} km from the job address",
+    "{km} km away",
   "requester.jobDetail.acceptance.checkDistance.estimate":
     "about {km} km (estimated by suburb)",
   "requester.jobDetail.acceptance.checkDistance.mismatch": "Location Mismatch",
