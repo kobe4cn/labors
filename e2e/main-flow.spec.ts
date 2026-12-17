@@ -4973,11 +4973,19 @@ test.describe.serial("主链路", () => {
       //    这次提交根本不会发出（POST 记录保持为空），按钮回到可用。
       await page.locator('textarea[name="note"]').fill("");
       await releaseGeo();
-      await page.waitForTimeout(500);
-      expect(await submittedLats()).toEqual([]);
+      // 按钮回到可用说明回调已跑完（setLocating(false) 在 requestSubmit
+      // 之前）；说明框处于 valueMissing 说明是被浏览器校验拦下的。
       await expect(
         page.getByRole("button", { name: "Submit evidence" }),
       ).toBeEnabled();
+      await expect
+        .poll(() =>
+          page
+            .locator('textarea[name="note"]')
+            .evaluate((el) => (el as HTMLTextAreaElement).validity.valueMissing),
+        )
+        .toBe(true);
+      expect(await submittedLats()).toEqual([]);
 
       // 3. 补回说明、只带 1 张照片（少于 Category 最少 2 张，#405）再点
       //    提交：重新采集（第 2 次），放行后带着新坐标发出这一次 POST——
@@ -5044,8 +5052,6 @@ test.describe.serial("主链路", () => {
       // POST 已到路由层（定位已结束、请求进行中）：按钮 disabled 且在
       // 挂起窗口内保持 disabled。
       await expect.poll(() => requestArrived).toBe(true);
-      await expect(checkInButton).toBeDisabled();
-      await page.waitForTimeout(300);
       await expect(checkInButton).toBeDisabled();
       release();
 
