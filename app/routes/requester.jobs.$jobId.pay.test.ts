@@ -181,12 +181,18 @@ describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
       publishableKey?: string;
       clientSecret?: string;
       returnUrl?: string;
+      paymentsAvailable?: boolean;
+      testPaymentMode?: boolean;
     };
 
     expect(loaded.publishableKey).toBe("pk_test_1012");
     expect(loaded.clientSecret).toBe(intent.clientSecret);
-    // APP_ORIGIN 没配（dev / 测试）：回退到请求的 origin。
-    expect(loaded.returnUrl).toBe(`http://x/requester/jobs/${job.id}`);
+    // APP_ORIGIN 没配（dev / 测试）：回退到请求的 origin。末尾带 ?paid=1
+    // （#1874）：详情页据此进入「正在确认付款」的自动等待。
+    expect(loaded.returnUrl).toBe(`http://x/requester/jobs/${job.id}?paid=1`);
+    // Vitest 的 Fake 网关恒是测试模式（#1874）：付款页显示「测试支付」提示。
+    expect(loaded.paymentsAvailable).toBe(true);
+    expect(loaded.testPaymentMode).toBe(true);
   });
 
   it("配了 APP_ORIGIN：returnUrl 以它为本站来源，不带 .data 后缀", async () => {
@@ -206,10 +212,29 @@ describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
         ),
       )) as { returnUrl?: string };
 
-      expect(loaded.returnUrl).toBe(`https://labors.example/requester/jobs/${job.id}`);
+      expect(loaded.returnUrl).toBe(
+        `https://labors.example/requester/jobs/${job.id}?paid=1`,
+      );
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("收款可用但不是测试模式（生产 live 密钥）：testPaymentMode false（#1874）", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_live_1874";
+    workerRouteState.paymentCollectionTestMode = false;
+    const { job } = await seedAwaitingPaymentWithIntent(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { paymentsAvailable?: boolean; testPaymentMode?: boolean };
+
+    // 收款可用、不是测试模式：付款控件照常下发，但「测试支付」提示不显示。
+    expect(loaded.paymentsAvailable).toBe(true);
+    expect(loaded.testPaymentMode).toBe(false);
   });
 
   it("没配公钥：不调网关", async () => {
@@ -241,9 +266,12 @@ describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
     )) as Record<string, unknown>;
 
     expect(spy).toHaveBeenCalledTimes(0);
-    // 和「没配公钥」同样的不可付款数据：金额照常，付款要素都不下发。
+    // 和「没配公钥」同样的不可付款数据：金额照常，付款要素都不下发；
+    // 收款关着时 testPaymentMode 一并是 false（#1874，提示不显示）。
     expect(loaded).toMatchObject({
       jobPriceCents: 12_000,
+      paymentsAvailable: false,
+      testPaymentMode: false,
       publishableKey: undefined,
       clientSecret: undefined,
       returnUrl: undefined,

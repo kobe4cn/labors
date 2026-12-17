@@ -64,6 +64,10 @@ export const workerRouteState = {
   // 收款开关（#1452）：付款页 loader 的 isPaymentCollectionAvailable 从这取。
   // 默认可用（Vitest 的 Fake 网关恒可用），测试收款关闭的用例自己设 false。
   paymentCollectionAvailable: true,
+  // 收款开关的测试模式（#1874）：付款页 loader 的 paymentCollectionStatus
+  // 从这取。默认 true（Vitest 的 Fake 网关恒是测试模式），要测「收款可用
+  // 但不是测试模式」（生产 live 密钥）的用例自己设 false。
+  paymentCollectionTestMode: true,
   // Disputes 单例（#426）：getServerDisputes 懒建在这，与 repo 同轮重置。
   disputes: undefined as Disputes | undefined,
   // Organizations 单例（#767 拆 2+3）：getServerOrganizations 懒建在这，
@@ -117,6 +121,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.stripePublishableKey = undefined;
   workerRouteState.paymentAvailable = true;
   workerRouteState.paymentCollectionAvailable = true;
+  workerRouteState.paymentCollectionTestMode = true;
   workerRouteState.disputes = undefined;
   workerRouteState.organizations = undefined;
   workerRouteState.disputeStore = undefined;
@@ -195,6 +200,15 @@ export async function workerRouteMarketplaceModule() {
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
     // #1452 付款页 loader 先判收款开关，关着就不查公钥、不调网关。
     isPaymentCollectionAvailable: () => workerRouteState.paymentCollectionAvailable,
+    // #1874 付款页 loader 的开关完整状态：与真实 paymentCollectionStatus
+    // 同构——不可用时 testMode 一并是 false（生产实现的两条返回路径都
+    // 这样），可用与否、测试模式与否都由 state 驱动。
+    paymentCollectionStatus: () => ({
+      available: workerRouteState.paymentCollectionAvailable,
+      testMode:
+        workerRouteState.paymentCollectionAvailable &&
+        workerRouteState.paymentCollectionTestMode,
+    }),
     // #1012 付款页 loader 的两个入口：公钥由用例设（默认没配，loader
     // 不该再调网关）；网关共享同一份 Fake（charges / paymentIntents 可断言）。
     readStripePublishableKey: () => workerRouteState.stripePublishableKey,

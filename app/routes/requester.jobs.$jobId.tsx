@@ -108,8 +108,14 @@ import {
   parsePrice,
   type PublishErrorCode,
 } from "../requester/publish-form";
+import {
+  isConfirmingPayment,
+  isPaymentReturn,
+} from "../requester/payment-return";
+import { usePaymentReturnPolling } from "../requester/payment-return-poller";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { TranslatedText } from "../ui/translated-text";
+import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
@@ -231,6 +237,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 送回详情页，属付款页现有的门禁。
   const canPay =
     job.status === "pendingPayment" && access.onBehalfOf === undefined;
+  // 付款回跳的自动等待（#1874）：URL 带 ?paid=1（付款页 return_url 拼的，
+  // Stripe 会再追加自己的参数）且是本人待付款的单时，查一次付款记录，
+  // 仍是 pending 就让浏览器端每 2 秒重新取数、等 webhook 推进（约 1 秒
+  // 后到）。付款记录已不是 pending（#1011 审查的乱序：记录先于 Job 推
+  // 进）或不是回跳打开都不等待，行为不变；Organization 代看的单 canPay
+  // 为 false，不查、不轮询。只读 paid 一个参数，Stripe 的 client secret
+  // 不读、不下发、不打日志。
+  const awaitingPaymentConfirmation =
+    canPay && isPaymentReturn(new URL(request.url).searchParams)
+      ? (await repo.getJobPayment(job.id))?.status === "pending"
+      : false;
   // 内容翻译（#807）：标题 / 描述 / 完工说明按阅读者语言取译文，逐个
   // 串行 await（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，
   // 并发会占满连接池）。同语言、翻译失败（记 `console.error`）都返回
@@ -627,6 +644,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     abandonedAfterStart: abandonedAfterStart(job, assignments),
     // 去付款按钮（#1482）：href 用同一个 jobId 拼。
     canPay,
+    // 付款回跳的自动等待（#1874）：true 时组件轮询等付款结果，期间隐藏
+    // Pay now、显示「正在确认付款」；付款推进后 loader 重跑自然变 false。
+    awaitingPaymentConfirmation,
     // 聊天入口（#1529）：有未放弃的 Assignment 才给链接，本人的单和
     // Organization 的 Member 代看都一样。不看 Job 状态（已取消、已验收
     // 的单只要 Assignment 还在就照样能进聊天页）；能否查看由聊天页自己
@@ -1362,8 +1382,20 @@ export default function RequesterJobDetailPage() {
     canRepublish,
     abandonedAfterStart,
     canPay,
+    awaitingPaymentConfirmation,
     chatHref,
   } = useLoaderData<typeof loader>();
+  // 付款回跳的自动等待（#1874）：取数次数留在页面里，计满上限后
+  // isConfirmingPayment 变 false，提示换回 Pay now（loader 仍下发 true
+  // 也一样）。Organization 代看 canPay 为 false，loader 不会要求等待。
+  const paymentPollAttempts = usePaymentReturnPolling(
+    awaitingPaymentConfirmation,
+    jobId,
+  );
+  const confirmingPayment = isConfirmingPayment(
+    awaitingPaymentConfirmation,
+    paymentPollAttempts,
+  );
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
   const navigation = useNavigation();
@@ -1652,8 +1684,23 @@ export default function RequesterJobDetailPage() {
           {/* 去付款（#1482）：本人待付款的单在明细下方给回付款页的按钮
              （金额与确认扣款都在付款页，这里只放链接，按钮本身不写金额）。
              只跟 loader 的 canPay 走、不看 status：Organization Member 代看
-             的待付款单付款页是 404，不能显示。 */}
-          {canPay && (
+             的待付款单付款页是 404，不能显示。付款回跳的等待期间（#1874）
+             不显示按钮——付款可能已在推进，再点会建新的 PaymentIntent；
+             换成「正在确认付款」提示。usePaymentReturnPolling 在浏览器端每
+             2 秒重取一次，计满 15 次（confirmingPayment 变 false）恢复按钮；
+             付款推进后 loader 重跑把 awaitingPaymentConfirmation 变 false，
+             提示消失、轮询停。 */}
+          {canPay && confirmingPayment && (
+            <div className="mt-4">
+              <Alert
+                tone="info"
+                title={t(lang, "requester.jobDetail.confirmingPayment.title")}
+              >
+                {t(lang, "requester.jobDetail.confirmingPayment.body")}
+              </Alert>
+            </div>
+          )}
+          {canPay && !confirmingPayment && (
             <div className="mt-4">
               <Button as="link" to={`/requester/jobs/${jobId}/pay`}>
                 {t(lang, "requester.jobDetail.payNow")}

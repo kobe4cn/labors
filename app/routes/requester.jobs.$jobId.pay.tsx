@@ -20,9 +20,11 @@ import { getLang } from "../i18n/lang.server";
 import {
   getServerPaymentGateway,
   isPaymentCollectionAvailable,
+  paymentCollectionStatus,
   readStripePublishableKey,
 } from "../core/marketplace.server";
 import { readAppOrigin } from "../http.server";
+import { Alert } from "../ui/alert";
 import { Card } from "../ui/card";
 import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
@@ -63,6 +65,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 先判收款开关、再查公钥，最后才调网关（#1452）：收款不可用（如 e2e
   // 配了假的测试 key 但没放行）时直接按不可付款返回——拿假 key 调
   // getPaymentIntent 会去请求 api.stripe.com（CI 不连外网，#441）。
+  // #1874：开关的完整状态一并下发，testPaymentMode 决定付款页的「测试
+  // 支付」提示（判定与发布表单 / 复核页同一套 paymentCollectionStatus）。
+  const collection = paymentCollectionStatus();
   const publishableKey = isPaymentCollectionAvailable()
     ? readStripePublishableKey()
     : undefined;
@@ -71,6 +76,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       lang,
       jobPriceCents: payment.price,
       serviceFeeCents: payment.fee,
+      paymentsAvailable: collection.available,
+      testPaymentMode: collection.testMode,
       publishableKey: undefined,
       clientSecret: undefined,
       returnUrl: undefined,
@@ -91,12 +98,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     clientSecret = undefined;
   }
   // confirm 成功后 Stripe 整页回跳到 return_url：必须用 APP_ORIGIN 拼
-  // 绝对地址（生产 request.url 是反代后的 http，不能当本站来源）。
-  const returnUrl = `${readAppOrigin() ?? new URL(request.url).origin}/requester/jobs/${job.id}`;
+  // 绝对地址（生产 request.url 是反代后的 http，不能当本站来源）。末尾
+  // 带 ?paid=1（#1874）：详情页据此进入「正在确认付款」的自动等待；
+  // Stripe 回跳时会再追加 payment_intent、payment_intent_client_secret、
+  // redirect_status（secret 不落库、不打日志，详情页 loader 只读 paid）。
+  const returnUrl = `${readAppOrigin() ?? new URL(request.url).origin}/requester/jobs/${job.id}?paid=1`;
   return {
     lang,
     jobPriceCents: payment.price,
     serviceFeeCents: payment.fee,
+    paymentsAvailable: collection.available,
+    testPaymentMode: collection.testMode,
     publishableKey,
     clientSecret,
     returnUrl,
@@ -112,8 +124,16 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function RequesterJobPayPage() {
-  const { lang, jobPriceCents, serviceFeeCents, publishableKey, clientSecret, returnUrl } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    jobPriceCents,
+    serviceFeeCents,
+    paymentsAvailable,
+    testPaymentMode,
+    publishableKey,
+    clientSecret,
+    returnUrl,
+  } = useLoaderData<typeof loader>();
   // Job 价格 / Service Fee 用术语键、合计用价格键（同详情页的 priceLabels
   // 与 dev.ui 的用法），不为本页另写一套标签。
   const priceLabels = {
@@ -157,6 +177,19 @@ export default function RequesterJobPayPage() {
             labels={priceLabels}
             lang={lang}
           />
+          {/* #1874：测试支付提示与发布表单 / 复核页同一套判定与文案
+              （paymentCollectionStatus 的 testMode）——dev 恒为测试模式，
+              生产 live 密钥是真实扣款，不提示。 */}
+          {paymentsAvailable && testPaymentMode && (
+            <div className="mt-4">
+              <Alert
+                tone="warning"
+                title={t(lang, "requester.postJob.testPayment.title")}
+              >
+                {t(lang, "requester.postJob.testPayment.body")}
+              </Alert>
+            </div>
+          )}
           {paymentReady ? (
             <StripePaymentForm
               publishableKey={publishableKey}
