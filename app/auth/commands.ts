@@ -1337,7 +1337,10 @@ export function commandsFor(
       // 离线扣款的付款方式（#1125，ADR 0010）：在权限判断之后、进 core
       // 之前实时读 Organization 的绑定——还没绑定 409（#523 拆票决定 4），
       // 不落库、不建 PaymentIntent。取到的值写在展开之后覆盖输入，输入
-      // 夹带的 customer 到不了 core。
+      // 夹带的 customer 到不了 core。409 带 reason=noPaymentMethod（#2006）：
+      // 409 的另一个来源（别人的提交令牌，core 归属比对不过）响应体是
+      // null，路由按 reason 区分，不用查库反推——令牌已落库又没绑付款
+      // 方式时，查库反推会把可读提示吞掉。
       const customer =
         input.onBehalfOf === undefined
           ? undefined
@@ -1345,7 +1348,7 @@ export function commandsFor(
               input.onBehalfOf,
             );
       if (input.onBehalfOf !== undefined && customer === undefined) {
-        throw data(null, { status: 409 });
+        throw data({ reason: "noPaymentMethod" }, { status: 409 });
       }
       // requesterId / publishedBy / paymentLimitCents 以会话与成员关系
       // 为准：放在展开之后，输入里夹带的值（含个人发布时夹带的
