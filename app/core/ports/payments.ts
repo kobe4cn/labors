@@ -211,3 +211,19 @@ export class RefundAlreadyCompletedError extends Error {
     this.name = "RefundAlreadyCompletedError";
   }
 }
+
+/**
+ * createCustomer / createSetupIntent 遇到网关的幂等冲突（#1366，两位
+ * Organization 管理员并发发起绑定时，Stripe 对后到的请求回 409）：只有
+ * 网关明确回答「幂等键冲突」才抛它；网络故障、鉴权失败这些网关自己的
+ * 故障照旧原样抛。真实 stripe-node 的 StripeIdempotencyError 的 error.name
+ * 是 "Error"，调用方没法按 name 分辨，由适配器用 instanceof 转成它。
+ * message 是固定文案、不带 cus_/seti_ 等 id：路由层会把错误记进日志。
+ * 调用方用 instanceof 判断。
+ */
+export class GatewayIdempotencyConflictError extends Error {
+  constructor() {
+    super("payments gateway: idempotency conflict");
+    this.name = "GatewayIdempotencyConflictError";
+  }
+}
