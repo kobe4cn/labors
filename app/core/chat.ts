@@ -200,8 +200,9 @@ export function createChat(deps: ChatDeps): Chat {
       // 沿用 #187 的 recipientsFor 规则（发布 Member，已不是 Member 或
       // 没记录时改发全部 admin）——不能 publish 给 orgId 这个非用户 id。
       // 其他参与者（个人 Requester 或 Organization 的 Member）发送时只
-      // 提醒 Worker，不给 Member 群发。事件只带 Assignment 编号：正文
-      // 可能含电话和地址，不进通知（#27）。通知写入失败不影响发送：
+      // 提醒 Worker，不给 Member 群发。事件带 Assignment 编号和 Job
+      // 编号（#1785 拆 1/2）：正文可能含电话和地址，不进通知（#27）。
+      // 通知写入失败不影响发送：
       // 逐个 publish、每个只记一条日志（#536，决定见 #468 的评论）。
       // 收件人解析要查库，消息已写库，查库失败也只记日志、不让 send 抛错
       let recipientIds: string[];
@@ -226,6 +227,7 @@ export function createChat(deps: ChatDeps): Chat {
           await notifier.publish(recipientId, {
             kind: "chatMessage",
             assignmentId,
+            jobId: assignment.jobId,
           });
         } catch (error) {
           const errorName = error instanceof Error ? error.name : typeof error;

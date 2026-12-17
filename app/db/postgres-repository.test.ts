@@ -2792,9 +2792,9 @@ describePg("PostgresChatStore", () => {
       "requester-1",
       "worker-1",
     ]);
-    expect(notifier.items.map((n) => n.event)).toEqual([
-      { kind: "chatMessage", assignmentId: claimed.id },
-      { kind: "chatMessage", assignmentId: claimed.id },
+    expect(notifier.items.map((n) => n.event)).toStrictEqual([
+      { kind: "chatMessage", assignmentId: claimed.id, jobId: job.id },
+      { kind: "chatMessage", assignmentId: claimed.id, jobId: job.id },
     ]);
 
     // NUL 在 core 层挡掉，不会以 500 的形式撞上 PostgreSQL
@@ -7475,6 +7475,39 @@ describePg("PostgresNotifier（#538）", () => {
     } finally {
       error.mockRestore();
     }
+  });
+
+  // #1809：chatMessage 的 jobId 是后加的可选字段。旧行（params 没有
+  // jobId）和 jobId 不是字符串的行都还能读出，读回只有 assignmentId，
+  // 不当 badParams 丢掉；新行带 jobId 存取后保留。
+  it("chatMessage 的 jobId 可选：旧行与 jobId 非字符串的行读回只有 assignmentId，新行保留 jobId（#1809）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-cm-old', 'u1', 'chatMessage', '{"assignmentId":"a-1"}'::jsonb, now()),
+        ('n-cm-bad', 'u1', 'chatMessage', '{"assignmentId":"a-1","jobId":42}'::jsonb, now())`,
+    );
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toStrictEqual([
+      { kind: "chatMessage", assignmentId: "a-1" },
+      { kind: "chatMessage", assignmentId: "a-1" },
+    ]);
+
+    await notifier.publish("u1", {
+      kind: "chatMessage",
+      assignmentId: "a-2",
+      jobId: "job-2",
+    });
+    // 新的在前：publish 的新行带 jobId，两行旧行为不变
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toStrictEqual([
+      { kind: "chatMessage", assignmentId: "a-2", jobId: "job-2" },
+      { kind: "chatMessage", assignmentId: "a-1" },
+      { kind: "chatMessage", assignmentId: "a-1" },
+    ]);
   });
 
   // #1449：付款需要验证的通知带 jobId（查标题）和 orgId（决定跳到哪个

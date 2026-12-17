@@ -1708,14 +1708,75 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
   deleted"，实例会重启）；用原 identifier 恢复出的新库沿用原主机名，
   `DATABASE_URL` 的主机部分不用改。也正因为这样，新库一变成 available，
   还在跑的服务就会直接写进去——事故切换必须**先停写**再改名和恢复。
-- **连接（现在还走不通）**：RDS 安全组只放行 ECS 任务，infra 里没有
-  堡垒机、SSM 或 ECS Exec，镜像里也没有 psql，所以下面核对清单和退款
-  对账里的 SQL **目前没有人能执行的地方**。人工只读执行这些查询的通路
-  在 #1759 做（连接用的 TLS 已定为 `sslmode=no-verify`，#1716）；两张票
-  落地前演练（#1755）做不了。落地前真出了事故，找有 AWS 管理权限的人
-  临时开一条只读通路（例如临时一次性任务），**不要**为了核对把 RDS 开到公网或
-  放宽安全组。连接串拼法与 TLS 参数照 `infra/README.md` 的
-  「DATABASE_URL 与 TLS」一节。
+- **连接：一次性任务跑 `db:restore-check`（#1803）**：RDS 安全组只放行
+  ECS 任务，infra 里没有堡垒机、SSM 或 ECS Exec，镜像里也没有 psql，人
+  连不上库。下面核对清单和退款对账里的核对用一次性任务定义
+  （`oneoff_task_definition_family`）跑 `npm run db:restore-check`：只读
+  命令，全程只读事务，`== 标题 ==` 分节打到 stdout，顺序是行数核对 →
+  账本前缀 → 账户余额 → 待派发退款，`--max-seq` 只限定账本前缀与账户
+  余额两节（`--key-version` 供密钥轮换用，属 #1805）。连接串由任务定义
+  的 secrets 注入、命令只替换主机名，`--host` 只传 endpoint 主机名
+  （不带端口），用户名密码与 `?sslmode=no-verify` 都不用改（拼法照
+  `infra/README.md` 的「DATABASE_URL 与 TLS」一节）。占位符照
+  `infra/outputs.tf` 的输出填：
+
+  ```sh
+  # 对新库跑一遍（演练库 / 事故切换恢复出的库），不带 --max-seq：
+  aws ecs run-task \
+    --cluster <ecs_cluster_name> \
+    --task-definition <oneoff_task_definition_family> \
+    --launch-type FARGATE \
+    --network-configuration 'awsvpcConfiguration={subnets=[<private_subnet_ids 输出，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}' \
+    --overrides '{
+      "containerOverrides": [
+        {
+          "name": "oneoff",
+          "command": ["node", "build/scheduler/restore-check-cli.js", "--host", "<演练库 / 新库 endpoint>"]
+        }
+      ]
+    }'
+
+  # 对旧库跑一遍：演练的旧库是生产库（endpoint 即 db_endpoint 输出），
+  # 事故切换的旧库是 -retired（endpoint 用 describe-db-instances 查）。
+  # --max-seq 填上一次对新库跑出的 max(seq)，旧库只数到新库的 seq 为止，
+  # 两边的条数与金额合计才可比：
+  aws ecs run-task \
+    --cluster <ecs_cluster_name> \
+    --task-definition <oneoff_task_definition_family> \
+    --launch-type FARGATE \
+    --network-configuration 'awsvpcConfiguration={subnets=[<private_subnet_ids 输出，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}' \
+    --overrides '{
+      "containerOverrides": [
+        {
+          "name": "oneoff",
+          "command": ["node", "build/scheduler/restore-check-cli.js", "--host", "<旧库 endpoint>", "--max-seq", "<新库 max(seq)>"]
+        }
+      ]
+    }'
+  ```
+
+  看结果：日志进 CloudWatch 日志组 `/<project>/<environment>/scheduler`
+  （与调度进程共用），run-task 输出的任务 ARN 末段是任务 id，日志流是
+  `oneoff/oneoff/<任务 id>`：
+
+  ```sh
+  aws logs tail /<project>/<environment>/scheduler \
+    --log-stream-name-prefix oneoff/oneoff --since 30m
+  ```
+
+  任务起不来（拉镜像失败、子网没有可用 IP、secret 读不到等）时日志流是
+  空的，照「调度进程健康检查（#790）」里 `scheduler-health-missing` 的
+  排法看已停止任务的 `stoppedReason`：
+
+  ```sh
+  aws ecs describe-tasks --cluster <ecs_cluster_name> --tasks <任务 id> \
+    --query 'tasks[0].[lastStatus,stoppedReason]'
+  ```
+
+  命令进程失败时退出码 1，stderr 只有固定文案（参数不合法打用法一行；
+  连接串缺失或不合法、连不上库或查询出错各有一条，都不回显连接串与
+  主机名），按文案里的方向排查。**不要**为了核对把 RDS 开到公网或放宽
+  安全组；往新库补录的写入通路还没做，见 #1806。
 
 ### 演练：恢复到临时库并核对（不碰生产）
 
@@ -1749,11 +1810,12 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    `--storage-type` 默认 gp3，不一定和源库相同，不一致的项在事故切换第
    4 步要显式带上，
    发现了就在 #1755 回帖里写明。
-2. 按下面「恢复后核对清单」核对，「新库」是演练库，「旧库」是生产库。
-   连演练库用生产 `DATABASE_URL` 的用户名与密码，主机换成演练库的
-   endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`），
-   连接串里的 `?sslmode=no-verify` 原样保留（拼法见 `infra/README.md`
-   「DATABASE_URL 与 TLS」）。
+2. 按上面「连接」的 run-task 示例跑 `db:restore-check` 核对，步骤与比对
+   方法见下面「恢复后核对清单」；「新库」是演练库，「旧库」是生产库。
+   新库那一次的 `--host` 填演练库的 endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`），
+   旧库那一次的 `--host` 填 `db_endpoint`、`--max-seq` 填新库的
+   max(seq)。不再手连库，用户名密码与 TLS 都由任务定义的 secrets 和
+   连接串自己带上。
 3. 删掉演练库（不留最终快照、不留它自己的自动备份，免得继续计费）：
 
    ```sh
@@ -1899,10 +1961,12 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    - 只有自动备份不可用、但留有快照时才从快照恢复：
      `aws rds restore-db-instance-from-db-snapshot --db-instance-identifier <project>-<environment>-db --db-snapshot-identifier <快照 id> …`，
      其余参数同上。
-5. **核对**：按下面「恢复后核对清单」，「新库」是恢复出的
-   `<project>-<environment>-db`，「旧库」是 `-retired`（旧库已删时
-   跳过与旧库的比对，只做新库自身的核对）。核对不通过就删掉新库、换
-   时间点回到第 4 步——服务还停着，不会有写入丢在中间。这组命令针对的
+5. **核对**：按上面「连接」的 run-task 示例跑 `db:restore-check`，步骤
+   照下面「恢复后核对清单」：「新库」是恢复出的
+   `<project>-<environment>-db`（沿用原主机名，`--host` 填 `db_endpoint`
+   的值），「旧库」是 `-retired`（endpoint 用 describe-db-instances 查；
+   旧库已删时跳过与旧库的比对，只做新库自身的核对）。核对不通过就删掉
+   新库、换时间点回到第 4 步——服务还停着，不会有写入丢在中间。这组命令针对的
    identifier 和生产库同名，删之前**先确认它是刚恢复出的那台**（创建
    时间是几十分钟前，`DbiResourceId` 与 `-retired` 的不同）；新库开着
    删除保护，删之前先关，删完等它真的消失再重新恢复：
@@ -2046,7 +2110,17 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 只挡逐行 UPDATE / DELETE，挡不住 TRUNCATE、DROP）。例外是下面
 「恢复后的外部资金对账」里的补录，按那里的条件与闸门做。
 
-1. **行数核对**：新旧库各跑一遍：
+第 1–3 步用上面「连接」的 run-task 示例跑 `db:restore-check`：先对新库
+跑一次（不带 `--max-seq`，从 `== 账本前缀 ==` 记下 max(seq)），再对旧库
+跑一次（带 `--max-seq <新库 max(seq)>`；旧库已删就只跑新库）。每步看
+命令输出的一节：`== 行数核对 ==` 是第 1 步、`== 账本前缀 ==` 是第 2 步、
+`== 账户余额 ==` 是第 3 步（`== 待派发退款 ==` 给「恢复后的外部资金
+对账」第 1 类用）。下面的 SQL 保留作对照；其中差集与 `AND id NOT IN
+(…)` 两处命令给不了逐条 `id`，保留为手工说明（要做需要人工连库，平时
+没有这条通路）。
+
+1. **行数核对**：新旧库各跑一遍（对应 `== 行数核对 ==` 一节，两次
+   run-task 各出一节）：
 
    ```sql
    SELECT 'users' AS t, count(*) FROM users
@@ -2073,7 +2147,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      是 TRUNCATE / DROP，旧库这边会少，下一步的前缀比对改为只看新库
      自身与平衡。
 2. **账本前缀核对**：`ledger_entries` 只追加，新库的分录应正好是旧库按
-   `seq` 排序的前缀。先在新库取尾部：
+   `seq` 排序的前缀（对应 `== 账本前缀 ==` 一节：新库那一次给
+   `max_seq` / `entry_count` / `amount_sum`，旧库带 `--max-seq` 那一次的
+   `entry_count` / `amount_sum` 与它一致即通过）。先在新库取尾部：
 
    ```sql
    SELECT max(seq), count(*), sum(amount) FROM ledger_entries;
@@ -2087,7 +2163,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    WHERE seq <= <新库的 max(seq)>;
    ```
 
-   不一致时两边导出 `seq <= <新库的 max(seq)>` 的 `id` 求差集：`seq`
+   不一致时两边导出 `seq <= <新库的 max(seq)>` 的 `id` 求差集（命令给
+   不了逐条 `id`，这一段是手工说明）：`seq`
    在插入时分配、提交顺序可以不同，恢复点上还没提交的事务会让旧库多出
    少量分录（`at` 是应用写入的业务时间，在提交前就赋了值，只能当参考，
    通常在恢复点前几秒内）。差集只允许是这类分录，新库有而旧库没有的
@@ -2095,7 +2172,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 
 3. **账本平衡核对**：每条分录 `from_account` 记 `-amount`、`to_account`
    记 `+amount`（不变式见 `app/core/ledger.ts` 的 `balances()`），两边
-   UNION ALL 后按账户求余额：
+   UNION ALL 后按账户求余额（对应 `== 账户余额 ==` 一节：`--max-seq`
+   已把两个分支都限定到新库的 seq，等价于旧库侧加 `WHERE seq <= …`）：
 
    ```sql
    WITH movements AS (
@@ -2115,7 +2193,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    - 与旧库按账户逐一比对余额：旧库在恢复点之后还有写入，所以旧库那边
      在 `movements` 的两个 SELECT 里都加上
      `WHERE seq <= <新库的 max(seq)>` 再算（上一步差集里那几条恢复点上
-     没提交的分录，也用 `AND id NOT IN (…)` 排除），两边应完全一致，特别留意
+     没提交的分录，也用 `AND id NOT IN (…)` 排除，命令排除不了，有差集
+     时回到手工比对），两边应完全一致，特别留意
      `PAYABLE:`、`PAYOUT_PENDING:`、`PAIDOUT:` 三类打款账户与
      `REQUESTER:`。旧库已被删时跳过。
 
@@ -2168,8 +2247,10 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      时才记下即可；新库里这单是别的状态（例如还在待付款），或来源不明
      的退款，都列为**未决项**，并且这单**不能**按第 2 类重发事件。
 
-   反过来，在新库列出待派发的退款分录，逐条确认 Stripe 上**没有**带这个
-   `ledgerEntryId` 的退款（打开该单 `job_payments.payment_intent_id`
+   反过来，在新库列出待派发的退款分录——这一列就是 `db:restore-check`
+   的 `== 待派发退款 ==` 一节（按上面「连接」的 run-task 示例对新库跑，
+   不带 `--max-seq`；下面的 SQL 留作对照）——逐条确认 Stripe 上**没有**
+   带这个 `ledgerEntryId` 的退款（打开该单 `job_payments.payment_intent_id`
    对应的 PaymentIntent，看它下面的退款列表）；有的话按上面第一种补录。
    查出来的分录里没有付款记录或还没有 PaymentIntent 的，调度本来就会
    跳过，属正常：

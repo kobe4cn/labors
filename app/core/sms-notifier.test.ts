@@ -483,6 +483,8 @@ describe("SmsNotifier（#647）", () => {
     await h.notifier.publish("requester-1", {
       kind: "chatMessage",
       assignmentId: "a-1",
+      // #1809 起 chatMessage 带 jobId，仍然不发短信
+      jobId: "job-1",
     });
     // #1778 的六个新 kind：只写站内通知，不发短信（触发点由后续子票接，
     // 短信白名单仍只有 newJobAvailable 与 evidenceRejected）。
