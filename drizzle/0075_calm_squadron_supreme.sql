@@ -1,0 +1,1 @@
+ALTER TABLE "auto_grab_rules" ADD COLUMN "pause_notified_at" timestamp with time zone;
