@@ -101,6 +101,7 @@ describe("zh-CN 译名表自动检查（#1172）", () => {
       { en: "Service Fee", zhCN: "平台服务费" },
       { en: "Payout", zhCN: "打款" },
       { en: "Time Window", zhCN: "时间窗口" },
+      { en: "Location Mismatch", zhCN: "定位偏离" },
     ]);
     expect(ZH_CN_FORBIDDEN_CHINESE).toEqual([
       { zhCN: "档位", use: "Tier" },
