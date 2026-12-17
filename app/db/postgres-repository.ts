@@ -2816,6 +2816,35 @@ export class PostgresRepository implements Repository {
     return rows.map((row) => organizationFromRow(row.organization));
   }
 
+  async listOrganizationMembershipsForUser(
+    userId: string,
+  ): Promise<{ organization: Organization; member: OrganizationMember }[]> {
+    // userId 形状先挡（同 listOrganizationsForUser：含 NUL / 斜杠的串会
+    // 让 PG 抛原始错误），不对就按「不属于任何 Organization」返回空数组；
+    // 不用更严的 isValidOrgId——用户 id 不一定是 UUID（种子账号是
+    // requester-1 一类）。
+    if (!isPlausibleUserId(userId)) return [];
+    // 一条 SQL 把组织行和成员行一起带回（#1431），按成员行的 seq 排序，
+    // 对齐 fake 的「按加入顺序返回」。成员关系每次实时查（ADR 0007），
+    // 调用方不得缓存结果。
+    const rows = await this.db
+      .select({
+        organization: schema.organizations,
+        member: schema.organizationMembers,
+      })
+      .from(schema.organizationMembers)
+      .innerJoin(
+        schema.organizations,
+        eq(schema.organizations.id, schema.organizationMembers.orgId),
+      )
+      .where(eq(schema.organizationMembers.userId, userId))
+      .orderBy(schema.organizationMembers.seq);
+    return rows.map((row) => ({
+      organization: organizationFromRow(row.organization),
+      member: organizationMemberFromRow(row.member),
+    }));
+  }
+
   async setOrganizationMemberPaymentLimit(
     orgId: string,
     userId: string,

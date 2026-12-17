@@ -1920,6 +1920,90 @@ describePg("listOrganizationsForUser SQL 形状与次数（PG 专属）", () => 
   });
 });
 
+// listOrganizationMembershipsForUser 的 SQL 形状（#1431）：发布页选择器
+// 的数据源，和 listOrganizationsForUser 一样「userId 形状不对在查库前
+// 就返回空数组、合法调用只发一条 SQL」——授权筛选在 core 内存里做，
+// 不能对每个 Organization 再逐个查成员关系（N+1）。
+describePg(
+  "listOrganizationMembershipsForUser SQL 形状与次数（PG 专属）",
+  () => {
+    let pool: Pool;
+    let repo: PostgresRepository;
+
+    beforeAll(async () => {
+      pool = new Pool({ connectionString: pgTestUrl() });
+      await runMigrations(pool);
+      repo = new PostgresRepository(pool);
+    });
+
+    beforeEach(async () => {
+      await truncateAll(pool);
+    });
+
+    afterAll(async () => {
+      await pool.end();
+    });
+
+    it.each(allMaliciousStrings)(
+      "形状不对的 userId（$label）返回 []，pool.query 一次都没调",
+      async ({ value }) => {
+        const query = vi.spyOn(pool, "query");
+        try {
+          await expect(
+            repo.listOrganizationMembershipsForUser(value),
+          ).resolves.toEqual([]);
+          expect(query).not.toHaveBeenCalled();
+        } finally {
+          query.mockRestore();
+        }
+      },
+    );
+
+    it("库里还有与本人无关的 Organization 时一次调用只发一条 SQL，按加入顺序带回组织行与成员行", async () => {
+      const member = await repo.createUser({
+        phone: "+64211234595",
+        role: "requester",
+      });
+      // 与本人无关的 Organization 先造一批：次数不随 Organization 总数增长。
+      for (const name of ["无关组织甲", "无关组织乙", "无关组织丙"]) {
+        await repo.createOrganization({
+          name,
+          nzbn: "9429035681285",
+          createdAt: new Date("2026-01-09T08:00:00.000Z"),
+        });
+      }
+      const ownOrgNames = ["本人组织甲", "本人组织乙"];
+      for (const name of ownOrgNames) {
+        const org = await repo.createOrganization({
+          name,
+          nzbn: "9429035681286",
+          createdAt: new Date("2026-01-09T09:00:00.000Z"),
+        });
+        await repo.addOrganizationMember({
+          orgId: org.id,
+          userId: member.id,
+          role: "admin",
+        });
+      }
+      const query = vi.spyOn(pool, "query");
+      try {
+        const memberships = await repo.listOrganizationMembershipsForUser(
+          member.id,
+        );
+        expect(memberships.map((m) => m.organization.name)).toEqual(
+          ownOrgNames,
+        );
+        expect(
+          memberships.every((m) => m.member.userId === member.id),
+        ).toBe(true);
+        expect(query).toHaveBeenCalledTimes(1);
+      } finally {
+        query.mockRestore();
+      }
+    });
+  },
+);
+
 // clearAssignmentLocations 的 8 列必须全部置 NULL（#462）：读回路径
 // assignmentFromRow 是「四列全非 NULL 才算有定位」，只清一部分列时读回
 // 也显示未提供定位、契约用例看不出来，这里用原始 SQL 直接查列。

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "./fakes";
 import {
+  canPublishOnBehalf,
   createOrganizations,
   isValidGstNumber,
   isValidNzbn,
@@ -16,7 +17,7 @@ import {
 } from "./organization";
 import { MAX_PAYMENT_LIMIT_CENTS } from "./payment-limit";
 import { OrganizationMemberExistsError } from "./ports";
-import type { NewJob, Repository, User } from "./ports";
+import type { NewJob, OrganizationMember, Repository, User } from "./ports";
 
 /**
  * Organization 领域服务（#184，ADR 0007）的规则测试：注册、加 / 移
@@ -1669,5 +1670,131 @@ describe("listJobRows（#186）", () => {
     expect(afterRecover.map((row) => row.id).sort()).toEqual(
       [failed.id, hidden.id].sort(),
     );
+  });
+});
+
+// #1431：发布页 Organization 选择器的数据源。授权规则与命令层
+// paymentLimitFor（#1125）同一条：管理员可以，Member 要有
+// paymentLimitCents 键；付款方式绑定与否不参与筛选（那是发布时的 409）。
+describe("listPublishableOrganizations（#1431）", () => {
+  it("管理员：看到自己管理的 Organization，返回值只有 id 和 name", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    expect(await orgs.listPublishableOrganizations(owner.id)).toEqual([
+      { id: organization.id, name: organization.name },
+    ]);
+  });
+
+  it("已授权 Member（paymentLimitCents 键存在）：列表里有该 Organization", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    await requester(2);
+    const member = await orgs.addMember(owner, organization.id, "+64210000002");
+    await orgs.setMemberPaymentLimit(
+      owner,
+      organization.id,
+      member.userId,
+      "50000",
+    );
+    expect(await orgs.listPublishableOrganizations(member.userId)).toEqual([
+      { id: organization.id, name: organization.name },
+    ]);
+  });
+
+  it("未授权 Member（没有 paymentLimitCents 键）：列表里没有该 Organization", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    await requester(2);
+    const member = await orgs.addMember(owner, organization.id, "+64210000002");
+    expect(await orgs.listPublishableOrganizations(member.userId)).toEqual([]);
+  });
+
+  it("被移出的 Member：列表里不再有该 Organization", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    await requester(2);
+    const member = await orgs.addMember(owner, organization.id, "+64210000002");
+    await orgs.setMemberPaymentLimit(
+      owner,
+      organization.id,
+      member.userId,
+      "50000",
+    );
+
+    await orgs.removeMember(owner, organization.id, member.userId);
+    expect(await orgs.listPublishableOrganizations(member.userId)).toEqual([]);
+    // 管理员不受影响，照常看到该 Organization。
+    expect(await orgs.listPublishableOrganizations(owner.id)).toEqual([
+      { id: organization.id, name: organization.name },
+    ]);
+  });
+
+  it("非成员：列表为空", async () => {
+    await ownerWithOrg();
+    const outsider = await requester(2);
+    expect(await orgs.listPublishableOrganizations(outsider.id)).toEqual([]);
+  });
+
+  it("同一个人在多个 Organization：只列可以以其名义发布的，按加入顺序", async () => {
+    const user = await requester(1);
+    const { organization: orgA } = await registerOrg(user, "Alpha Org");
+    const otherOwner = await requester(2);
+    const { organization: orgB } = await registerOrg(otherOwner, "Beta Org");
+
+    // user 在 orgB 只是未授权 Member：列表里只有自己管理的 orgA。
+    await orgs.addMember(otherOwner, orgB.id, "+64210000001");
+    expect(await orgs.listPublishableOrganizations(user.id)).toEqual([
+      { id: orgA.id, name: orgA.name },
+    ]);
+
+    // 授权后 orgB 也出现，按加入顺序排在 orgA 之后。
+    await orgs.setMemberPaymentLimit(otherOwner, orgB.id, user.id, "50000");
+    expect(await orgs.listPublishableOrganizations(user.id)).toEqual([
+      { id: orgA.id, name: orgA.name },
+      { id: orgB.id, name: orgB.name },
+    ]);
+  });
+
+  it("Organization 绑了付款方式后，返回值里不出现 Customer id、付款方式 id 和 last4", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    expect(
+      await repo.setOrganizationStripeCustomer(organization.id, "cus_1431"),
+    ).toBe(true);
+    expect(
+      await repo.setOrganizationPaymentMethod(organization.id, "pm_1431", null),
+    ).toBe(true);
+
+    // 先断言列表非空，避免「没有数据」时 JSON 断言空过（#1101）。
+    const publishable = await orgs.listPublishableOrganizations(owner.id);
+    expect(publishable).toHaveLength(1);
+    expect(publishable[0]!.id).toBe(organization.id);
+    const serialized = JSON.stringify(publishable);
+    expect(serialized).not.toContain("cus_");
+    expect(serialized).not.toContain("pm_");
+    expect(serialized).not.toContain("last4");
+  });
+});
+
+// canPublishOnBehalf 的边界：判「键在不在」用 Object.hasOwn。额度为 0 的
+// 授权实际写不进存储（parsePaymentLimitCents 和 PG 的 CHECK 都拒非正数），
+// 但这条锁住「不写成真值 / 大于 0 判断」——有的话也按已授权算。
+describe("canPublishOnBehalf（#1431）", () => {
+  const member = (extra: Partial<OrganizationMember> = {}): OrganizationMember => ({
+    orgId: "org-1",
+    userId: "u-1",
+    role: "member",
+    ...extra,
+  });
+
+  it("member 没有 paymentLimitCents 键：不能发布", () => {
+    expect(canPublishOnBehalf(member())).toBe(false);
+  });
+
+  it("member 有 paymentLimitCents 键（额度 0 也算已授权）：可以发布", () => {
+    expect(canPublishOnBehalf(member({ paymentLimitCents: 0 }))).toBe(true);
+    expect(canPublishOnBehalf(member({ paymentLimitCents: 50000 }))).toBe(true);
+  });
+
+  it("admin：可以发布（有没有 paymentLimitCents 键都一样）", () => {
+    expect(canPublishOnBehalf({ orgId: "org-1", userId: "u-1", role: "admin" })).toBe(true);
+    expect(
+      canPublishOnBehalf({ orgId: "org-1", userId: "u-1", role: "admin", paymentLimitCents: 0 }),
+    ).toBe(true);
   });
 });
