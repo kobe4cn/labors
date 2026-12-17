@@ -165,6 +165,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.rejected.title": "Variation 已被拒绝",
   "worker.assignment.variation.rejected.timeoutHint":
     "发单方未在 2 小时内回应，这条 Variation 超时视为拒绝。",
+  // 最后一条 Variation 已批准（#1780）：卡片与被拒卡片同规则只在
+  // checkedIn 显示，金额由 loader formatNzd 后拼接。
+  "worker.assignment.variation.approved.title": "Variation 已批准",
+  "worker.assignment.variation.approved.amountLabel": "追加金额",
   "worker.assignment.variation.withdraw.submit": "免责退出",
   "worker.assignment.variation.withdraw.callOutFee":
     "本次退出可得的 Call-out Fee：",

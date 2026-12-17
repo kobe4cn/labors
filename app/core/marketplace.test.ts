@@ -8243,6 +8243,195 @@ describe("Variation 提出（#18）", () => {
       ).toBe(true);
     });
 
+    describe("站内通知 variationResponded（#1780）", () => {
+      // 只数本票的事件：造数阶段的 grab / check-in 通知也在 items 里
+      const respondedEvents = (notifier: FakeNotifier) =>
+        notifier.items.filter((n) => n.event.kind === "variationResponded");
+
+      it("批准成功给工人发一条 variationResponded approved: true：只发本单工人一次，事件带 jobId、assignmentId", async () => {
+        const { marketplace, notifier, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        await marketplace.approveVariation("r1", assignment.id);
+
+        const events = respondedEvents(notifier);
+        expect(events).toHaveLength(1);
+        // 收件人只有本单工人 w1：Requester 不收
+        expect(events.map((n) => n.userId)).toEqual(["w1"]);
+        // 事件逐字段核对（多余字段由 tsc 与 notifier 按 kind 挑字段挡）
+        expect(events[0].event).toEqual({
+          kind: "variationResponded",
+          jobId: assignment.jobId,
+          assignmentId: assignment.id,
+          approved: true,
+        });
+      });
+
+      it("拒绝成功给工人发一条 variationResponded approved: false：字段同批准，approved 为 false", async () => {
+        const { marketplace, notifier, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        await marketplace.rejectVariation("r1", assignment.id);
+
+        const events = respondedEvents(notifier);
+        expect(events).toHaveLength(1);
+        expect(events.map((n) => n.userId)).toEqual(["w1"]);
+        expect(events[0].event).toEqual({
+          kind: "variationResponded",
+          jobId: assignment.jobId,
+          assignmentId: assignment.id,
+          approved: false,
+        });
+      });
+
+      it("通知发送失败不拖垮批准：照常落库返回，只记一条日志（kind、id 与错误名，不含错误文本）", async () => {
+        // 前面几步的通知也失败，所以 spy 装在造数之后，只数批准这一条日志
+        const { marketplace, repo, assignment } = await pendingVariationOn(
+          ZERO_FEE_CATEGORY_ID,
+          { notifier: new PublishFailsNotifier() },
+        );
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const approved = await marketplace.approveVariation(
+            "r1",
+            assignment.id,
+          );
+          expect(approved.variations.at(-1)?.status).toBe("approved");
+          expect(
+            (await repo.getAssignment(assignment.id))?.variations.at(-1)
+              ?.status,
+          ).toBe("approved");
+          expect(error).toHaveBeenCalledTimes(1);
+          expect(error.mock.calls[0][0]).toBe(
+            `notification variationResponded ${assignment.id}: Error`,
+          );
+        } finally {
+          error.mockRestore();
+        }
+      });
+
+      it("通知发送失败不拖垮拒绝：照常落库返回，日志口径同批准", async () => {
+        const { marketplace, repo, assignment } = await pendingVariationOn(
+          ZERO_FEE_CATEGORY_ID,
+          { notifier: new PublishFailsNotifier() },
+        );
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const rejected = await marketplace.rejectVariation(
+            "r1",
+            assignment.id,
+          );
+          expect(rejected.variations.at(-1)?.status).toBe("rejected");
+          expect(
+            (await repo.getAssignment(assignment.id))?.variations.at(-1)
+              ?.status,
+          ).toBe("rejected");
+          expect(error).toHaveBeenCalledTimes(1);
+          expect(error.mock.calls[0][0]).toBe(
+            `notification variationResponded ${assignment.id}: Error`,
+          );
+        } finally {
+          error.mockRestore();
+        }
+      });
+
+      it("批准被拒不发 variationResponded：越权、超出累计上限、扣款失败、并发条件更新落空都一条不发", async () => {
+        // 越权（r2 不是本单 Requester）：校验在扣款之前抛错
+        const stranger = await checkedInAssignment();
+        await stranger.marketplace.proposeVariation(
+          "w1",
+          stranger.assignment.id,
+          variationInput(),
+        );
+        await expect(
+          stranger.marketplace.approveVariation("r2", stranger.assignment.id),
+        ).rejects.toThrow(
+          /cannot have its variation responded to by requester r2/,
+        );
+        expect(respondedEvents(stranger.notifier)).toHaveLength(0);
+
+        // 超出累计上限（照上面「超出累计上限」用例直接写库插一条 approved）
+        const capped = await pendingVariationOn("plumbing");
+        await capped.repo.transitionAssignment(
+          {
+            ...capped.assignment,
+            variations: [
+              {
+                amount: 7_501,
+                status: "approved",
+                note: { text: "Extra movers", lang: "en" },
+                proposedAt: NOW,
+                respondedAt: NOW,
+              },
+              ...capped.assignment.variations.slice(-1),
+            ],
+          },
+          preconditionOf("checkedIn", capped.assignment),
+        );
+        await expect(
+          capped.marketplace.approveVariation("r1", capped.assignment.id),
+        ).rejects.toBeInstanceOf(VariationRejectedError);
+        expect(respondedEvents(capped.notifier)).toHaveLength(0);
+
+        // 网关扣款失败：charge 抛错，不落库、不发通知
+        const failed = await pendingVariationOn("plumbing");
+        failed.payments.failNextCharge();
+        await expect(
+          failed.marketplace.approveVariation("r1", failed.assignment.id),
+        ).rejects.toThrow(/charge failed/);
+        expect(respondedEvents(failed.notifier)).toHaveLength(0);
+
+        // 并发下条件更新落空返回 undefined：抛错，不发通知
+        const raced = await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+        vi.spyOn(
+          raced.repo,
+          "transitionAssignmentWithEntries",
+        ).mockResolvedValueOnce(undefined);
+        await expect(
+          raced.marketplace.approveVariation("r1", raced.assignment.id),
+        ).rejects.toThrow(/no longer checkedIn/);
+        expect(respondedEvents(raced.notifier)).toHaveLength(0);
+      });
+
+      it("超时自动拒绝（autoRejectVariationDue）不发 variationResponded：触发点由 #1784 接（#1780）", async () => {
+        const { marketplace, clock, notifier, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0]
+            .status,
+        ).toBe("rejected");
+        expect(respondedEvents(notifier)).toHaveLength(0);
+      });
+
+      it("拒绝被拒不发 variationResponded：越权、并发条件更新落空都一条不发", async () => {
+        const stranger = await checkedInAssignment();
+        await stranger.marketplace.proposeVariation(
+          "w1",
+          stranger.assignment.id,
+          variationInput(),
+        );
+        await expect(
+          stranger.marketplace.rejectVariation("r2", stranger.assignment.id),
+        ).rejects.toThrow(
+          /cannot have its variation responded to by requester r2/,
+        );
+        expect(respondedEvents(stranger.notifier)).toHaveLength(0);
+
+        const raced = await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+        vi.spyOn(raced.repo, "transitionAssignment").mockResolvedValueOnce(
+          undefined,
+        );
+        await expect(
+          raced.marketplace.rejectVariation("r1", raced.assignment.id),
+        ).rejects.toThrow(/no longer checkedIn/);
+        expect(respondedEvents(raced.notifier)).toHaveLength(0);
+      });
+    });
+
     describe("2 小时未回应视为拒绝（advanceToNow，#400 拆 2/2）", () => {
       it("差 1ms 不满 2 小时：advanceToNow 后最后一条仍 pending、状态不动、不记账", async () => {
         const { marketplace, clock, assignment } =

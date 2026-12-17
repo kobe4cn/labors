@@ -176,6 +176,10 @@ export default {
   "worker.assignment.variation.rejected.title": "Variation rejected",
   "worker.assignment.variation.rejected.timeoutHint":
     "The requester didn't respond within 2 hours, so this variation is treated as rejected.",
+  // 最后一条 Variation 已批准（#1780）：卡片与被拒卡片同规则只在
+  // checkedIn 显示，金额由 loader formatNzd 后拼接。
+  "worker.assignment.variation.approved.title": "Variation approved",
+  "worker.assignment.variation.approved.amountLabel": "Additional amount",
   "worker.assignment.variation.withdraw.submit": "Withdraw without penalty",
   "worker.assignment.variation.withdraw.callOutFee":
     "Call-out Fee for withdrawing:",
