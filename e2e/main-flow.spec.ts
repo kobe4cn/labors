@@ -31,6 +31,9 @@ import {
   localDayKey,
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
+import { roundDistanceKm } from "../app/core/distance-rounding";
+import { haversineKm } from "../app/core/geo";
+import { lookupSuburb } from "../app/core/nz-suburbs";
 import { tierForWorker } from "../app/core/tier";
 import { maskNzBankAccount } from "../app/worker/bank-account";
 import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
@@ -13740,6 +13743,170 @@ test.describe.serial("主链路", () => {
       );
     } finally {
       await requester.setViewportSize(originalViewport);
+    }
+  });
+
+  // 定位核对（#1901，票面 Browser check）：Requester 从「我的工单」进一张
+  // Worker 已提交完工、Check-in 与完工都带定位的单，验收两栏下各显示一行
+  // 「约 X km」估算（publishE2eJob 没有精确坐标），没有 Location Mismatch
+  // 标记；切中文显示「约 X 公里」、页面不出现英文 Location Mismatch；375
+  // 宽时距离行不溢出卡片。用 delivery 单顺带覆盖两个对比点：Check-in
+  // （取货）对比取货地址 Mount Wellington，完工对比送达地址 Ponsonby。
+  // 放在 #1614 之后：理由同它（多一张没结的单，别改坏前面写死数量的断言）。
+  test("Requester 验收区：Check-in 与完工两栏各显示按城区估算的距离，无定位偏离标记，en / zh-CN 与 375 宽（#1901）", async () => {
+    const title = "E2E requester location check job";
+    const job = await publishE2eJob("requester-1", title, "delivery");
+    const pickupCenter = lookupSuburb("Mount Wellington", "Auckland");
+    const dropoffCenter = lookupSuburb("Ponsonby", "Auckland");
+    if (!pickupCenter || !dropoffCenter) {
+      throw new Error("nz-suburbs 表里查不到 Mount Wellington / Ponsonby");
+    }
+    // Check-in 定在市中心（离取货 suburb 几公里），完工定在送达 suburb
+    // 中心点上（估算 <1 km）。期望的公里数按同一口径（suburb 中心点 +
+    // haversine + 整公里取整）现算，坐标不写死成距离。
+    const checkInLocation: GeoFix = {
+      lat: -36.8485,
+      lng: 174.7633,
+      accuracyM: 10,
+      capturedAt: new Date(),
+    };
+    const completionLocation: GeoFix = {
+      lat: dropoffCenter.lat,
+      lng: dropoffCenter.lng,
+      accuracyM: 12,
+      capturedAt: new Date(),
+    };
+    const checkInKm = roundDistanceKm(haversineKm(checkInLocation, pickupCenter));
+    const completionKm = roundDistanceKm(
+      haversineKm(completionLocation, dropoffCenter),
+    );
+    expect(checkInKm).not.toBe("<1");
+    expect(completionKm).toBe("<1");
+
+    // 另建一个 Worker 抢单（号码 88 没有别的用例占用）：用 worker-1 会多占
+    // 它一个在岗名额，后面 #1403 用例按「恰好顶满上限」放宽 1 个名额会撞
+    // concurrencyLimit。新 Worker 名下没有别的单，不碰 tier_rules。
+    const locationWorker = await repo.createUser({
+      phone: "+64210000088",
+      role: "worker",
+    });
+    const assignment = await grab(locationWorker.id, job.id);
+    await checkIn(locationWorker.id, assignment.id, checkInLocation);
+    await submitEvidence(
+      locationWorker.id,
+      assignment.id,
+      undefined,
+      completionLocation,
+    );
+
+    const detailUrl = `/requester/jobs/${job.id}`;
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+    const detailLink = requester
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: title })
+      .locator(`a[href="${detailUrl}"]`);
+    await expect(detailLink).toHaveCount(1);
+    await detailLink.click();
+    await expect(requester).toHaveURL(new RegExp(`${detailUrl}$`));
+    await expect(
+      requester
+        .getByRole("heading", { level: 1 })
+        .getByText("Evidence submitted", { exact: true }),
+    ).toBeVisible();
+
+    const sectionOf = (name: string) =>
+      requester
+        .getByRole("heading", { name, exact: true })
+        .locator("xpath=ancestor::section[1]");
+    const expectRows = async (labels: {
+      before: string;
+      after: string;
+      estimate: (km: string) => string;
+      mismatch: string;
+    }) => {
+      const before = sectionOf(labels.before);
+      const after = sectionOf(labels.after);
+      await expect(before).toHaveCount(1);
+      await expect(after).toHaveCount(1);
+      const beforeRow = before.getByText(labels.estimate(String(checkInKm)), {
+        exact: true,
+      });
+      const afterRow = after.getByText(labels.estimate(String(completionKm)), {
+        exact: true,
+      });
+      await expect(beforeRow).toHaveCount(1);
+      await expect(afterRow).toHaveCount(1);
+      await expect(beforeRow).toBeVisible();
+      await expect(afterRow).toBeVisible();
+      // 行可见后再断言没有标记，否定断言才不会空过（#1101）。
+      await expect(requester.getByText(labels.mismatch)).toHaveCount(0);
+      return { beforeRow, afterRow };
+    };
+
+    const en = {
+      before: "Before start",
+      after: "After completion",
+      estimate: (km: string) => `about ${km} km (estimated by suburb)`,
+      mismatch: "Location Mismatch",
+    };
+    const zhCN = {
+      before: "开工前",
+      after: "完工后",
+      estimate: (km: string) => `约 ${km} 公里（按城区估算）`,
+      mismatch: "定位偏离",
+    };
+    await expectRows(en);
+    await fullPageScreenshot(
+      requester,
+      "test-results/requester-1901-location-check-desktop-en.png",
+    );
+
+    await switchLang(requester, "zh-CN", detailUrl);
+    const zhRows = await expectRows(zhCN);
+    // zh-CN 页面不出现英文 Location Mismatch（GLOSSARY 译名「定位偏离」）。
+    await expect(requester.locator("body")).not.toContainText(
+      "Location Mismatch",
+    );
+
+    const originalViewport = requester.viewportSize();
+    if (!originalViewport) {
+      throw new Error("requesterPage 需要固定视口：viewportSize() 为空");
+    }
+    await requester.setViewportSize({ width: 375, height: 812 });
+    try {
+      for (const row of [zhRows.beforeRow, zhRows.afterRow]) {
+        await expect(row).toBeVisible();
+        // 距离行一行排下、不超出所在卡片，页面没有横向滚动。
+        const fits = await row.evaluate((el) => {
+          const card = el.closest(".bg-card");
+          if (!card) return false;
+          const r = el.getBoundingClientRect();
+          const c = card.getBoundingClientRect();
+          return (
+            el.scrollWidth <= el.clientWidth &&
+            r.left >= c.left &&
+            r.right <= c.right
+          );
+        });
+        expect(fits).toBe(true);
+      }
+      expect(
+        await requester.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth,
+        ),
+      ).toBe(true);
+      await fullPageScreenshot(
+        requester,
+        "test-results/requester-1901-location-check-375-zh-CN.png",
+      );
+    } finally {
+      await requester.setViewportSize(originalViewport);
+      await switchLang(requester, "en", detailUrl);
     }
   });
 
