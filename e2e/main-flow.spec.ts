@@ -3853,6 +3853,82 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 自动抢单的两个站内通知事件（#1951，#1114 拆 3/9；浏览器验收沉淀）：
+  // autoGrabbed 带 Job 标题、不出现地址和价格，点开 302 到 Assignment
+  // 详情并标记已读；autoGrabPaused 不带业务数据，点开到 Auto-Grab Rule
+  // 设置页。直插未读行（发事件的是 #1114 的其他子票），用例结束删掉。
+  test("worker-1 自动抢单通知：autoGrabbed / autoGrabPaused 的 en / zh-CN 文案，点开跳 Assignment 详情与设置页并标记已读（#1951）", async () => {
+    const page = workerPage!;
+    const grabbedId = crypto.randomUUID();
+    const pausedId = crypto.randomUUID();
+    const grabbed = {
+      en: `Your Auto-Grab Rule grabbed job "${jobTitle}" for you.`,
+      zh: `你的 Auto-Grab Rule 已为你抢到工单「${jobTitle}」。`,
+    };
+    const paused = {
+      en: "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
+      zh: "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
+    };
+    try {
+      await pool.query(
+        `insert into notifications (id, user_id, kind, params, created_at)
+         values ($1, 'worker-1', 'autoGrabbed', $2::jsonb, now()),
+                ($3, 'worker-1', 'autoGrabPaused', '{}'::jsonb, now())`,
+        [grabbedId, JSON.stringify({ jobId, assignmentId }), pausedId],
+      );
+      const { rows } = await pool.query<{ address_street: string; address_suburb: string }>(
+        `select address_street, address_suburb from jobs where id = $1`,
+        [jobId],
+      );
+      const job = rows[0]!;
+
+      await page.goto("/worker/notifications");
+      const grabbedRow = page.locator("ul li").filter({ hasText: grabbed.en });
+      await expect(grabbedRow).toHaveCount(1);
+      await expect(page.locator("ul li").filter({ hasText: paused.en })).toHaveCount(1);
+
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      const grabbedZh = page.locator("ul li").filter({ hasText: grabbed.zh });
+      await expect(grabbedZh).toHaveCount(1);
+      await expect(page.locator("ul li").filter({ hasText: paused.zh })).toHaveCount(1);
+      // 不含业务数据：先断言唯一，再否定地址与价格（价格显示带 NZ$ / $）。
+      const zhText = await grabbedZh.innerText();
+      expect(zhText).not.toContain(job.address_street);
+      expect(zhText).not.toContain(job.address_suburb);
+      expect(zhText).not.toContain("$");
+      await switchLang(page, "en", "/worker/notifications");
+
+      await page.goto("/worker/notifications");
+      await page
+        .locator("ul li")
+        .filter({ hasText: grabbed.en })
+        .getByRole("button")
+        .click();
+      await expect(page).toHaveURL(`/worker/assignments/${assignmentId}`);
+      await page.goto("/worker/notifications");
+      await expect(
+        page.locator("ul li").filter({ hasText: grabbed.en }).locator("[data-unread]"),
+      ).toHaveCount(0);
+
+      await page
+        .locator("ul li")
+        .filter({ hasText: paused.en })
+        .getByRole("button")
+        .click();
+      await expect(page).toHaveURL("/worker/me/auto-grab");
+
+      const read = await pool.query<{ id: string }>(
+        `select id from notifications where id = any($1) and read_at is not null`,
+        [[grabbedId, pausedId]],
+      );
+      expect(read.rows).toHaveLength(2);
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [
+        [grabbedId, pausedId],
+      ]);
+    }
+  });
+
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
@@ -11200,6 +11276,74 @@ test.describe.serial("主链路", () => {
     );
     await expect(
       page.getByText("Your dispute statement", { exact: true }),
+    ).toBeVisible();
+  });
+
+  // #1960（票面 Browser check）：被 Ban 的 Worker 在详情页手动 Grab 被拒。
+  // Operator 下 Ban 的页面（#1939）未合并，直接调仓库 banWorker 给
+  // worker-2 下一个不设到期的 Ban。本票不改 GRAB_BLOCKER_PRIORITY，
+  // 事先评估不显示 Ban：按钮可点，点下后 action 回 409、出现 Ban 文案
+  //（en / zh-CN 各一次），Job 仍 open、没有新 Assignment。排在 #898 之前
+  //（那条会让 worker-2 进暂停期，暂停也会盖住按钮），结束时解除 Ban 并
+  // 切回 en，不影响 #898 与后面的用例。
+  test("worker-2 被 Ban：详情页点 Grab 被拒，en / zh-CN 显示 Ban 文案，Job 仍 open（#1960）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E banned grab job");
+    await repo.banWorker({
+      workerId: "worker-2",
+      operatorId: "operator-2",
+      reason: "E2E ban for grab check",
+      expiresAt: null,
+      at: new Date(),
+    });
+    const page = worker2Page!;
+    try {
+      await page.goto(`/worker/jobs/${job.id}`);
+      if (page.url().includes("/login")) {
+        await login(page, WORKER2_PHONE, `/worker/jobs/${job.id}`);
+      }
+      const grabButton = page.getByRole("button", { name: "Grab this job" });
+      await expect(grabButton).toBeEnabled();
+      await grabButton.click();
+      const enText = "Your account has been banned from grabbing new jobs.";
+      await expect(page.getByRole("alert")).toHaveText(enText);
+      await expect(page.getByText("Open", { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Already grabbed" }),
+      ).toHaveCount(0);
+      await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-en.png");
+
+      await switchLang(page, "zh-CN", `/worker/jobs/${job.id}`);
+      const zhButton = page.getByRole("button", { name: "抢单" });
+      await expect(zhButton).toBeEnabled();
+      await zhButton.click();
+      await expect(page.getByRole("alert")).toHaveText(
+        "你的账号已被平台暂停接单。",
+      );
+      await expect(page.getByText(enText)).toHaveCount(0);
+      await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-zh.png");
+
+      // 拦下不留写入：Job 仍 open，没有任何 Assignment。
+      const { rows: jobRows } = await pool.query<{ status: string }>(
+        "select status from jobs where id = $1",
+        [job.id],
+      );
+      expect(jobRows[0]?.status).toBe("open");
+      const { rows: assignmentRows } = await pool.query<{ n: number }>(
+        "select count(*)::int as n from assignments where job_id = $1",
+        [job.id],
+      );
+      expect(assignmentRows[0]?.n).toBe(0);
+    } finally {
+      await repo.unbanWorker({
+        workerId: "worker-2",
+        operatorId: "operator-2",
+        reason: "E2E unban after grab check",
+        at: new Date(),
+      });
+      await switchLang(page, "en", `/worker/jobs/${job.id}`);
+    }
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
     ).toBeVisible();
   });
 
