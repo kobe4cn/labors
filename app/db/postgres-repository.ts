@@ -372,6 +372,10 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   }
   if (row.disputedAt !== null) assignment.disputedAt = row.disputedAt;
   if (row.reminderSentAt !== null) assignment.reminderSentAt = row.reminderSentAt;
+  // 验收提醒轮数（#1533）：旧数据/清零后为 0，不放键（与省略等价）
+  if (row.acceptanceReminderAttempts > 0) {
+    assignment.acceptanceReminderAttempts = row.acceptanceReminderAttempts;
+  }
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
   // Abandonment（#629）的时刻：旧数据 NULL 不放键
   if (row.abandonedAt !== null) assignment.abandonedAt = row.abandonedAt;
@@ -1697,6 +1701,8 @@ export class PostgresRepository implements Repository {
         rejections: next.rejections,
         disputedAt: next.disputedAt ?? null,
         reminderSentAt: next.reminderSentAt ?? null,
+        // 验收提醒轮数（#1533）：不带时写 0（整体覆盖语义，同上）
+        acceptanceReminderAttempts: next.acceptanceReminderAttempts ?? 0,
         acceptedAt: next.acceptedAt ?? null,
         // Abandonment（#629）：不带时写 NULL（整体覆盖语义，同上）
         abandonedAt: next.abandonedAt ?? null,

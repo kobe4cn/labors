@@ -8534,6 +8534,117 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("No pending applications.")).toBeVisible();
   });
 
+  // #1782（#1534 拆 5/9，浏览器验收沉淀）：Operator 在审核页通过 / 驳回
+  // worker-1 的 Credential 后，库里各写一条 credentialReviewed 站内通知，
+  // 只带 credentialId 与 verified；对已审核的记录再 POST（not-pending 409）
+  // 不再多写。worker-1 的通知页最上面两条是驳回、通过的文案，点开跳到
+  // /worker/credentials。夹具申请先后各造一条（先审完第一条再造第二条，
+  // 避免同一毫秒撞 id）。收尾删掉这两条申请和本用例及 #497 审核留下的
+  // credentialReviewed 通知，后面的 worker-1 用例不受影响。
+  test("Operator 通过 / 驳回 Credential 后 worker-1 收到站内通知，点开跳到 /worker/credentials（#1782）", async () => {
+    const operator = operatorPage!;
+    const worker = workerPage!;
+    const suffix = Date.now().toString(36);
+    const created: string[] = [];
+    const reviewedRows = async (credentialId: string) =>
+      (
+        await pool.query<{ user_id: string; params: Record<string, unknown> }>(
+          `select user_id, params from notifications
+           where kind = 'credentialReviewed' and params->>'credentialId' = $1`,
+          [credentialId],
+        )
+      ).rows;
+    try {
+      const approved = await submitE2eCredential(
+        "worker-1",
+        "police-vetting",
+        `E2E-PV-${suffix}`,
+      );
+      created.push(approved.id);
+      await operator.goto("/operator/credentials");
+      if (new URL(operator.url()).pathname === "/login") {
+        await login(operator, "+64210000005", "/operator/credentials");
+      }
+      await expect(
+        operator.getByRole("heading", { level: 2, name: "Police Vetting" }),
+      ).toBeVisible();
+      const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+      const nextYear =
+        m === 2 && d === 29
+          ? `${y + 1}-03-01`
+          : `${y + 1}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      await operator.getByLabel("Expiry date").fill(nextYear);
+      await operator.getByRole("button", { name: "Approve" }).click();
+      await expect(operator.getByText("No pending applications.")).toBeVisible();
+      expect(await reviewedRows(approved.id)).toEqual([
+        {
+          user_id: "worker-1",
+          params: { credentialId: approved.id, verified: true },
+        },
+      ]);
+
+      const rejected = await submitE2eCredential(
+        "worker-1",
+        "public-liability",
+        `E2E-PL-${suffix}`,
+      );
+      created.push(rejected.id);
+      await operator.reload();
+      await expect(
+        operator.getByRole("heading", { level: 2, name: "Public Liability Insurance" }),
+      ).toBeVisible();
+      await operator.getByRole("button", { name: "Reject" }).click();
+      await expect(operator.getByText("No pending applications.")).toBeVisible();
+      expect(await reviewedRows(rejected.id)).toEqual([
+        {
+          user_id: "worker-1",
+          params: { credentialId: rejected.id, verified: false },
+        },
+      ]);
+
+      // 已审核的记录再驳回一次：not-pending 409，通知不多写。
+      const status = await operator.evaluate(
+        (id) =>
+          fetch("/operator/credentials", {
+            method: "POST",
+            body: new URLSearchParams({ id, intent: "reject" }),
+          }).then((r) => r.status),
+        approved.id,
+      );
+      expect(status).toBe(409);
+      expect(await reviewedRows(approved.id)).toHaveLength(1);
+
+      // worker-1：通知页最新两条依次是驳回、通过；点开跳到 credentials 页。
+      await worker.goto("/worker/notifications");
+      if (new URL(worker.url()).pathname === "/login") {
+        await login(worker, "+64210000002", "/worker/notifications");
+      }
+      const items = worker.locator("ul li");
+      await expect(items.nth(0)).toContainText(
+        "Your Credential was rejected. Please update it and submit it again.",
+      );
+      await expect(items.nth(1)).toContainText("Your Credential has been verified.");
+      await items.nth(1).getByRole("button").click();
+      await expect(worker).toHaveURL(/\/worker\/credentials$/);
+      await expect(
+        worker.getByRole("region", { name: "Police Vetting" }).getByText("Verified"),
+      ).toBeVisible();
+      await worker.goto("/worker/notifications");
+      await worker.locator("ul li").nth(0).getByRole("button").click();
+      await expect(worker).toHaveURL(/\/worker\/credentials$/);
+      await expect(
+        worker
+          .getByRole("region", { name: "Public Liability Insurance" })
+          .getByText("Rejected"),
+      ).toBeVisible();
+    } finally {
+      await pool.query(
+        `delete from notifications where user_id = 'worker-1' and kind = 'credentialReviewed'`,
+      );
+      await pool.query(`delete from worker_credentials where id = any($1)`, [created]);
+    }
+  });
+
   // #385（导航「我的」入口与顶栏标题）：/worker/jobs 顶栏标题是 Jobs、
   // 底部导航「我的」是链接；点进去后 URL、顶栏标题与当前项都切到「我的」。
   test("Worker 外壳导航：「我的」链接到 /worker/me，顶栏标题随页面切换（#385）", async () => {

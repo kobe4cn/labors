@@ -9,13 +9,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.credentials";
-import { InMemoryRepository } from "../core/fakes";
+import { FakeNotifier, InMemoryRepository } from "../core/fakes";
 import type { WorkerCredential } from "../core/ports/worker-profile";
 import { countingProxy } from "../test/counting-proxy";
 import { serializeLangCookie } from "../i18n/lang.server";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+  notifier: undefined as FakeNotifier | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -23,6 +24,15 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// 站内通知渠道也 mock 掉：不 mock 会经 marketplace.server 加载 Postgres
+// 与 AWS 短信配置（写法照 app/test/worker-routes.ts 的 getServerNotifier）。
+vi.mock("../core/marketplace.server", async () => {
+  const { FakeNotifier } = await import("../core/fakes");
+  return {
+    getServerNotifier: () => (state.notifier ??= new FakeNotifier()),
   };
 });
 
@@ -149,6 +159,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   state.repo = new InMemoryRepository();
+  state.notifier = undefined;
 });
 
 afterEach(() => {
@@ -423,6 +434,25 @@ describe("/operator/credentials action：通过", () => {
       rows: { id: string }[];
     };
     expect(data.rows.map((row) => row.id)).toEqual(["cred-2"]);
+  });
+
+  it("通过后给 Worker 发恰好一条 credentialReviewed 站内通知（verified: true）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    await route.action(
+      actionArgs(approveForm(created.id), { Cookie: cookie }),
+    );
+
+    expect(state.notifier).toBeDefined();
+    expect(state.notifier!.items).toHaveLength(1);
+    expect(state.notifier!.items[0]!.userId).toBe("worker-1");
+    expect(state.notifier!.items[0]!.event).toEqual({
+      kind: "credentialReviewed",
+      credentialId: created.id,
+      verified: true,
+    });
   });
 });
 

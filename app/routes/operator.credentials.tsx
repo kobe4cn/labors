@@ -5,7 +5,8 @@
 // YYYY-MM-DD，按新西兰日期理解、当天整天有效，入库为次日 NZ 00:00 的
 // UTC，且必须晚于今天——parseExpiryDate 在路由层先挡成 400，core 的
 // reviewWorkerCredential 对不晚于 now 的 expiresAt 会直接 throw）或
-// 「驳回」（不填日期）。审核人只取 requireOperator 返回的 user.id，不读
+// 「驳回」（不填日期）。审核出结果后站内通知 Worker（#1782），不发短信。
+// 审核人只取 requireOperator 返回的 user.id，不读
 // 表单；执照号、photoRef 不进日志。导航入口由 #14 的最后一张子票接上。
 import {
   data,
@@ -23,6 +24,7 @@ import {
   reviewWorkerCredential,
   type CredentialReviewDecision,
 } from "../core/credential";
+import { getServerNotifier } from "../core/marketplace.server";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -135,7 +137,12 @@ export async function action({ request }: Route.ActionArgs) {
     decision = { status: "rejected" };
   }
   const result = await reviewWorkerCredential(
-    { repo: getServerRepository(), clock: { now: () => new Date() } },
+    {
+      repo: getServerRepository(),
+      clock: { now: () => new Date() },
+      // 只写站内的 PostgresNotifier（#1782）：getServerNotifier 不包短信层。
+      notifier: getServerNotifier(),
+    },
     user.id,
     id,
     decision,
