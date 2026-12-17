@@ -4730,6 +4730,12 @@ test.describe.serial("主链路", () => {
       const priority = page.getByLabel("Priority Window (minutes)");
       await expect(favorite).toHaveValue("30");
       await expect(priority).toHaveValue("10");
+      // #1896 起本页有两张表单、两个「Save changes」（下方多了自动抢单
+      // 一块）：把按钮收窄到时长表单，别让 strict mode 撞两个元素。
+      const durationSave = page
+        .locator("form")
+        .filter({ has: page.getByLabel("Favorite-only period (minutes)") })
+        .getByRole("button", { name: "Save changes" });
 
       // Priority Window 改 15 保存：回本页、刷新（重新走 loader 现读）
       // 后仍是 15。等保存的 POST 返回再往下（写法同上面 Tier 用例，
@@ -4741,7 +4747,7 @@ test.describe.serial("主链路", () => {
             res.request().method() === "POST" &&
             new URL(res.url()).pathname.startsWith("/operator/open-phases"),
         ),
-        page.getByRole("button", { name: "Save changes" }).click(),
+        durationSave.click(),
       ]);
       await expect(page).toHaveURL(/\/operator\/open-phases$/);
       await expect(priority).toHaveValue("15");
@@ -4756,7 +4762,7 @@ test.describe.serial("主链路", () => {
       // /^\d{1,4}$/，落 invalid 而不是 outOfRange）、输入框回填 -1、
       // aria-invalid；刷新后仍是 15（没写库）。
       await priority.fill("-1");
-      await page.getByRole("button", { name: "Save changes" }).click();
+      await durationSave.click();
       await expect(page.getByText("Enter a valid value.")).toBeVisible();
       await expect(priority).toHaveValue("-1");
       await expect(priority).toHaveAttribute("aria-invalid", "true");
