@@ -877,7 +877,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 不推进状态；旧 Job 没有 category 快照时按默认下限
       // DEFAULT_MIN_PHOTOS（与预置 Category 的 minPhotos 同一常量）。
       const job = await repo.getJob(current.jobId);
-      if (input.photos.length < (job?.category?.minPhotos ?? DEFAULT_MIN_PHOTOS)) {
+      if (
+        input.photos.length < (job?.category?.minPhotos ?? DEFAULT_MIN_PHOTOS)
+      ) {
         throw new EvidenceRejectedError("tooFewPhotos");
       }
       // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入。
