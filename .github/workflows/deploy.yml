@@ -99,7 +99,7 @@ jobs:
             echo "确认字串不是 deploy（confirm 必须填 deploy），部署中止。"
             exit 1
           fi
-          if [ -n "$IMAGE_TAG_INPUT" ] && ! grep -qE '^[0-9a-f]{40}$' <<<"$IMAGE_TAG_INPUT"; then
+          if [ -n "$IMAGE_TAG_INPUT" ] && ! [[ "$IMAGE_TAG_INPUT" =~ ^[0-9a-f]{40}$ ]]; then
             echo "image_tag 必须是 40 位小写十六进制的提交 sha（要回滚到的版本），部署中止。" >&2
             exit 1
           fi

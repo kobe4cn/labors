@@ -280,8 +280,16 @@ export function rollbackViolations(text: string): string[] {
   const violations: string[] = [];
   if (!/^ {6}image_tag:\n(?: {8}[^\n]*\n)* {8}required: false$/m.test(text))
     violations.push("workflow_dispatch 没有可选输入 image_tag（required: false，按 sha 回滚的入口）");
-  if (!text.includes("'^[0-9a-f]{40}$'"))
-    violations.push("image_tag 没有按 40 位小写十六进制校验格式（只收提交 sha）");
+  // 必须用 bash 的 [[ =~ ]] 对整串匹配：grep -qE 按行匹配，多行输入里只要
+  // 有一行是 40 位十六进制就会放行。
+  if (
+    !text.includes(
+      'if [ -n "$IMAGE_TAG_INPUT" ] && ! [[ "$IMAGE_TAG_INPUT" =~ ^[0-9a-f]{40}$ ]]; then',
+    )
+  )
+    violations.push(
+      "image_tag 没有按 40 位小写十六进制对整串校验格式（只收提交 sha；要用 [[ =~ ]]，不能用按行匹配的 grep）",
+    );
   if (!/^ {6}IMAGE_TAG_INPUT: \$\{\{ inputs\.image_tag \}\}$/m.test(text))
     violations.push("image_tag 输入没有经 job env 传进脚本（不能把 ${{ inputs.image_tag }} 直接插值进 run）");
   const lines = linesOf(text);
@@ -674,9 +682,18 @@ describe("部署工作流契约（#1752）", () => {
     ],
     [
       "image_tag 格式校验放宽",
-      workflow.replace("'^[0-9a-f]{40}$'", "'^[0-9a-f]{8}$'"),
+      workflow.replace("=~ ^[0-9a-f]{40}$ ]]", "=~ ^[0-9a-f]{8}$ ]]"),
       rollbackViolations,
       "40 位小写十六进制",
+    ],
+    [
+      "image_tag 格式校验按行匹配（多行输入能混过）",
+      workflow.replace(
+        '! [[ "$IMAGE_TAG_INPUT" =~ ^[0-9a-f]{40}$ ]]',
+        "! grep -qE '^[0-9a-f]{40}$' <<<\"$IMAGE_TAG_INPUT\"",
+      ),
+      rollbackViolations,
+      "整串",
     ],
     [
       "image_tag 直接插值进脚本",
