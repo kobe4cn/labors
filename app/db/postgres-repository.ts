@@ -181,6 +181,12 @@ function jobFromRow(row: JobRow): Job {
   if (row.dropoffCity !== null) job.dropoffCity = row.dropoffCity;
   if (row.dropoffPostcode !== null) job.dropoffPostcode = row.dropoffPostcode;
   if (row.pickupReference !== null) job.pickupReference = row.pickupReference;
+  // 取货/送达坐标（#1830）：照地址列的写法，NULL 不放键（旧 Job 形态）。
+  // double precision 读回是 number，fake 同形状（契约用 toEqual 比较）。
+  if (row.addressLat !== null) job.addressLat = row.addressLat;
+  if (row.addressLng !== null) job.addressLng = row.addressLng;
+  if (row.dropoffLat !== null) job.dropoffLat = row.dropoffLat;
+  if (row.dropoffLng !== null) job.dropoffLng = row.dropoffLng;
   if (row.cargoSize !== null) job.cargoSize = row.cargoSize;
   // integer 列读回是 number，fake 同形状（契约用 toEqual 比较）。
   if (row.cargoWeightKg !== null) job.cargoWeightKg = row.cargoWeightKg;
@@ -536,6 +542,11 @@ function jobColumns(job: NewJob | Job) {
     dropoffCity: job.dropoffCity ?? null,
     dropoffPostcode: job.dropoffPostcode ?? null,
     pickupReference: job.pickupReference ?? null,
+    // 坐标（#1830）：没给就写 NULL（?? null 的理由见下面 requiredEquipment）。
+    addressLat: job.addressLat ?? null,
+    addressLng: job.addressLng ?? null,
+    dropoffLat: job.dropoffLat ?? null,
+    dropoffLng: job.dropoffLng ?? null,
     cargoSize: job.cargoSize ?? null,
     cargoWeightKg: job.cargoWeightKg ?? null,
     categoryId: job.category?.categoryId ?? null,

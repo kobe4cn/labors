@@ -45,6 +45,11 @@ function jobWithAddress(): Job {
     dropoffSuburb: "Auckland Central",
     dropoffCity: "Auckland",
     dropoffPostcode: "1010",
+    // 坐标（#1830）：restricted，完整视图才给，裁剪视图删键。
+    addressLat: -36.8485,
+    addressLng: 174.7633,
+    dropoffLat: -36.8981,
+    dropoffLng: 174.9135,
     pickupReference: "PKG-772019",
     cargoSize: "Fits in a station wagon",
     cargoWeightKg: 12,
@@ -173,6 +178,11 @@ describe("jobViewFor", () => {
           dropoffSuburb: "Auckland Central",
           dropoffCity: "Auckland",
           dropoffPostcode: "1010",
+          // 坐标（#1830）：与完整地址同一档位下发。
+          addressLat: -36.8485,
+          addressLng: 174.7633,
+          dropoffLat: -36.8981,
+          dropoffLng: 174.9135,
           pickupReference: "PKG-772019",
         });
       } else {
@@ -189,6 +199,11 @@ describe("jobViewFor", () => {
         expect(view, viewerLabel).not.toHaveProperty("dropoffSuburb");
         expect(view, viewerLabel).not.toHaveProperty("dropoffCity");
         expect(view, viewerLabel).not.toHaveProperty("dropoffPostcode");
+        // 坐标（#1830）：与 street / postcode 同批被裁掉（restricted）。
+        expect(view, viewerLabel).not.toHaveProperty("addressLat");
+        expect(view, viewerLabel).not.toHaveProperty("addressLng");
+        expect(view, viewerLabel).not.toHaveProperty("dropoffLat");
+        expect(view, viewerLabel).not.toHaveProperty("dropoffLng");
       }
       // cargoSize / cargoWeightKg（#473）对所有人可见，与档位无关。
       expect(view, viewerLabel).toMatchObject({
@@ -296,6 +311,10 @@ describe("jobViewFor", () => {
     delete job.dropoffCity;
     delete job.dropoffPostcode;
     delete job.pickupReference;
+    delete job.addressLat; // restricted（#1830 新增），同上
+    delete job.addressLng;
+    delete job.dropoffLat;
+    delete job.dropoffLng;
 
     const view = jobViewFor(OTHER_WORKER, job, undefined);
 
