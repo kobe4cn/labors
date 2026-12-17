@@ -1,7 +1,8 @@
 // 支付网关端口（#466 从 ports.ts 拆出；#515 扩展收款三方法；#1033 加
 // 按 Job 找已扣款意图的兜底查询；#1122 加 Organization 绑定付款方式的
 // SetupIntent 操作与离线扣款结果，ADR 0010；#1317 加 SetupIntent 不存在
-// 的错误类型；#1341 加「已全额退款」的错误类型；#1474 退款带账本分录 id）。
+// 的错误类型；#1341 加「已全额退款」的错误类型；#1474 退款带账本分录 id；
+// #1986 加 Top-up 的收款意图创建、取消与兜底查询的 Top-up 排除，ADR 0018）。
 
 import type { Cents } from "../money";
 
@@ -19,6 +20,23 @@ export interface CreatePaymentIntentInput {
    * ADR 0010：Member 以 Organization 名义发布 Job 时扣共享付款方式）。
    */
   customer?: SavedPaymentMethod;
+}
+
+/**
+ * 为 Top-up 建收款意图的输入（#1986，ADR 0018）：Price Change 加价与
+ * Variation 的补付用一次新的付款完成，走在线付款页，不从存好的卡上
+ * 离线扣款，所以没有 CreatePaymentIntentInput 的 customer 字段。
+ */
+export interface CreateTopUpPaymentIntentInput {
+  /** 这笔 Top-up 所属的 Job：进网关侧 metadata 与 transfer_group，对账用。 */
+  jobId: string;
+  /**
+   * 这笔 Top-up 的 id：幂等键按它固定（`topup:<topUpId>`），同一个
+   * topUpId 重复创建返回同一个 PaymentIntent；与首次付款的幂等键
+   * （jobId）空间不同，同一 Job 的两笔意图互不命中。
+   */
+  topUpId: string;
+  amount: Cents;
 }
 
 export interface RefundInput {
@@ -73,6 +91,17 @@ export interface PaymentIntentInfo {
 }
 
 /**
+ * 取消收款意图的结果（#1986）：canceled 是取消成功，意图进 canceled
+ * 终态；succeeded 是意图已经扣款成功、取消不了——这是业务结果不是
+ * 异常，不抛未分类的错，调用方据此改走 refund（ADR 0018：到账时已经
+ * 不能生效的 Top-up 自动退回）。网关自己的故障（网络、鉴权等）照旧
+ * 原样抛。
+ */
+export type CancelPaymentIntentResult =
+  | { outcome: "canceled" }
+  | { outcome: "succeeded" };
+
+/**
  * SetupIntent 的对外信息。status 与 PaymentIntentInfo 取同一套相关子集
  * （Stripe 两边状态同名同义），Fake 使用同一套值。
  */
@@ -111,15 +140,38 @@ export interface PaymentGateway {
     input: CreatePaymentIntentInput,
   ): Promise<PaymentIntentInfo>;
 
+  /**
+   * 为 Top-up 创建收款意图（#1986，ADR 0018）。幂等键按 Top-up 固定
+   * （`topup:<topUpId>`）：同一个 topUpId 重复创建（重试、重放）返回
+   * 同一个 PaymentIntent，与首次付款的幂等键（jobId）空间不同，同一
+   * Job 的 Top-up 意图与首次付款意图互不命中。metadata 同时带 jobId
+   * 与 topUpId：jobId 是网关读回意图的必要字段，topUpId 供 webhook 按
+   * Top-up 分派（#1987）。在线付款：只开卡、不 confirm，客户端凭
+   * clientSecret 在付款页完成。
+   */
+  createTopUpPaymentIntent(
+    input: CreateTopUpPaymentIntentInput,
+  ): Promise<PaymentIntentInfo>;
+
   getPaymentIntent(id: string): Promise<PaymentIntentInfo>;
+
+  /**
+   * 取消收款意图（#1986）：Top-up 作废（还没付，Job 已被 Grab、已取消，
+   * ADR 0018）时取消意图。结果见 CancelPaymentIntentResult：「意图已经
+   * 扣款成功」交回 succeeded 而不抛未分类的错，调用方据此改走 refund；
+   * 已 canceled 的意图重复取消照样回 canceled。
+   */
+  cancelPaymentIntent(id: string): Promise<CancelPaymentIntentResult>;
 
   /**
    * 按 metadata.jobId 找该 Job 名下已扣款成功（succeeded）的
    * PaymentIntent；没有（从未创建、或还没有一条成功）返回 undefined。
-   * 给待付款超时对账的兜底用（#1033）：succeeded webhook 比
-   * setJobPaymentIntent 落库先到时，付款记录上还没有 intent id，靠它把
-   * 已扣款的意图找回来补记。真实实现走 Stripe Search API，数据可查有
-   * 约 1 分钟延迟——只用于超时兜底，不用于读后即写的强一致流程。
+   * 带 metadata.topUpId 的意图不算（#1986）：那是 Top-up 的补付，不是
+   * 首次付款，把它当首次付款找回会重复记账。给待付款超时对账的兜底用
+   * （#1033）：succeeded webhook 比 setJobPaymentIntent 落库先到时，
+   * 付款记录上还没有 intent id，靠它把已扣款的意图找回来补记。真实
+   * 实现走 Stripe Search API，数据可查有约 1 分钟延迟——只用于超时
+   * 兜底，不用于读后即写的强一致流程。
    */
   findSucceededPaymentIntentByJob(
     jobId: string,

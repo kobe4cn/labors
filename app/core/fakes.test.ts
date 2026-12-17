@@ -79,6 +79,8 @@ paymentGatewayContract("FakePaymentGateway", async () => {
     gateway,
     succeed: (id) => gateway.succeed(id),
     completeSetupIntent: (id) => gateway.completeSetupIntent(id),
+    // Fake 的意图当场可查（不走 Search），没有延迟这道等待
+    waitForPaymentIntentSearch: async () => {},
     savedPaymentMethodThatDeclines: async () => {
       const saved = await bindCard();
       gateway.declineNextOffSessionPayment("generic_decline");
