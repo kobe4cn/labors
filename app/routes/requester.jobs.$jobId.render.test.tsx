@@ -1803,8 +1803,16 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     // 两个按钮各自带 hidden intent（#601 的 action 分发）。
     expect(html).toContain('name="intent" value="approveVariation"');
     expect(html).toContain('name="intent" value="rejectVariation"');
-    expect(html).toContain(">Approve</button>");
+    // 网关可用（paymentAvailable true）：「批准」恰好 1 个，不显示
+    // 「暂不支持在线批准」说明（#1854）。
+    expect(html.match(/>Approve<\/button>/g)).toHaveLength(1);
     expect(html).toContain(">Reject</button>");
+    const paragraphs = textsOf(html, "p");
+    // textsOf 确实抓到了这张卡里的 <p>（否定断言不空过，#1101）。
+    expect(paragraphs).toContain("Details");
+    expect(
+      paragraphs.filter((text) => text.includes("isn&#x27;t available yet")),
+    ).toHaveLength(0);
     // 两个表单都带回这条 Variation 的序号（#602 验收：页面过期不按新那条扣款）。
     expect(
       html.match(/name="variationIndex" value="2"/g),
@@ -1864,13 +1872,37 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(html).not.toContain("The English version is binding.");
   });
 
-  it("网关不可用（paymentAvailable false）：不渲染「批准」，「拒绝」仍在", () => {
+  it("网关不可用（paymentAvailable false）：按钮区上方显示「暂不支持在线批准」说明，不渲染「批准」，「拒绝」仍在", () => {
     const html = renderDetail({ ...PENDING, paymentAvailable: false });
 
-    expect(html).not.toContain('name="intent" value="approveVariation"');
-    expect(html).not.toContain(">Approve</button>");
-    expect(html).toContain('name="intent" value="rejectVariation"');
-    expect(html).toContain(">Reject</button>");
+    // 否定断言之前先确认待批准卡片存在且唯一（#1101）。
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation from the worker"),
+    );
+    expect(cards).toHaveLength(1);
+    const card = cards[0];
+    // 「拒绝」恰好 1 个。
+    expect(card.match(/>Reject<\/button>/g)).toHaveLength(1);
+    // 说明 <p> 恰好 1 个，整句等于完整英文文案（撇号在 HTML 里被转义，
+    // 同 alertTexts 先还原再整句比对）。
+    const paragraphs = textsOf(card, "p").map((text) =>
+      text.replaceAll("&#x27;", "'").replaceAll("&amp;", "&"),
+    );
+    expect(
+      paragraphs.filter(
+        (text) =>
+          text ===
+          "Approving additional payment online isn't available yet. You can reject it, or use Chat to talk it through with the worker.",
+      ),
+    ).toHaveLength(1);
+    // 说明在按钮区上方：先于「拒绝」表单出现。
+    expect(
+      card.indexOf("Approving additional payment online") <
+        card.indexOf('name="intent" value="rejectVariation"'),
+    ).toBe(true);
+    // 不渲染「批准」。
+    expect(card).not.toContain('name="intent" value="approveVariation"');
+    expect(card).not.toContain(">Approve</button>");
   });
 
   it("没有 Category 快照（pendingVariationFeeCents null）：不渲染「批准」与追加 Service Fee 行", () => {
@@ -2024,6 +2056,32 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
     expect(html).toContain(">批准</button>");
+    expect(html).toContain(">拒绝</button>");
+  });
+
+  it("网关不可用（paymentAvailable false）：显示中文「暂不支持在线批准」说明，「批准」不渲染，「拒绝」仍在（#1854）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variationActionable: true,
+        variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "pending" },
+        pendingVariationFeeCents: 125,
+        paymentAvailable: false,
+      },
+      "zh-CN",
+    );
+
+    // 完整中文文案的说明 <p> 恰好 1 个。
+    expect(
+      textsOf(html, "p").filter(
+        (text) =>
+          text === "暂不支持在线批准追加付款。你可以拒绝，或者先通过聊天和工人沟通。",
+      ),
+    ).toHaveLength(1);
+    expect(html).not.toContain(">批准</button>");
     expect(html).toContain(">拒绝</button>");
   });
 
