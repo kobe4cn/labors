@@ -1219,14 +1219,31 @@ function policyShapeViolations(body: string, label: string): string[] {
       `${label}：jsonencode 里只许 Version 与字面的 Statement = [ ... ] 列表（concat / 变量等写法读不出逐条权限）`,
     ];
   }
+  const violations: string[] = [];
+  // 去掉字符串后还剩 # 或 /*：行尾带引号的注释或块注释没被 stripHclComments
+  // 去掉，里面可能藏键值；for 表达式（{ for k, v in ... : k => v }）能把任意
+  // 内容伪装成一个 {...} 对象。都不认，直接报。
+  const unquoted = body.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  if (/#|\/\*/.test(unquoted)) {
+    violations.push(`${label}：jsonencode 里不许留注释（行尾 # 或 /* */）`);
+  }
+  if (/=>|\bfor\s+\w+/.test(unquoted)) {
+    violations.push(`${label}：jsonencode 里不许用 for 表达式`);
+  }
   const residue = shape[1].replace(STATEMENT_BLOCK, "").replace(/[\s,]/g, "");
   return residue.length === 0
-    ? []
+    ? violations
     : [
+        ...violations,
         `${label}：Statement 列表里只许 { ... } 对象，混进了别的元素（${residue.slice(0, 40)}）`,
       ];
 }
 
+// 检查边界：这些都是对 terraform 源码的正则约定，挡的是顺手写错和常见的
+// 扩权写法，不是对抗刻意绕过的证明（比如经 local 中转再引用、按名字拼 ARN
+// 的资源侧授权仍读不出来）。部署角色相关改动走 human-merge 人工审，生产
+// 还有 GitHub production environment 的保护规则兜底。正当新增引用（比如再
+// 输出角色名）时，同步更新下面的白名单。
 // aws_iam_role.deploy 全仓只许被这两处引用：它自己的内联策略、outputs 里的
 // ARN 输出。别的地方引用它（托管策略附加、module 入参、别的角色信任策略里
 // Principal = { AWS = aws_iam_role.deploy.arn }、资源策略点名它）都可能给
@@ -1244,7 +1261,9 @@ const DEPLOY_ROLE_ALLOWED_REFERENCES = [
  */
 function statementValues(statement: string, key: string): string[] {
   const match = new RegExp(
-    `\\b"?${key}"?\\s*=\\s*(?:"([^"]*)"|\\[([^\\]]*)\\]|([A-Za-z_][\\w.]*))`,
+    // 锚定行首：行尾注释里藏的 Action = "..." 不会被当成真值读走。
+    `^\\s*"?${key}"?\\s*=\\s*(?:"([^"]*)"|\\[([^\\]]*)\\]|([A-Za-z_][\\w.]*))`,
+    "m",
   ).exec(statement);
   if (match === null) return [];
   if (match[1] !== undefined) return [match[1]];
@@ -1286,16 +1305,18 @@ export function deployRoleTrustViolations(source: string): string[] {
   }
   for (const statement of trustStatements) {
     if (
-      !/\bPrincipal\s*=\s*\{\s*Federated\s*=\s*aws_iam_openid_connect_provider\.github\.arn\s*\}/.test(
+      !/^\s*Principal\s*=\s*\{\s*Federated\s*=\s*aws_iam_openid_connect_provider\.github\.arn\s*\}\s*$/m.test(
         statement,
-      )
+      ) ||
+      [...statement.matchAll(/^\s*Principal\s*=/gm)].length !== 1
     ) {
       violations.push(
         "信任策略的 Principal 只许 { Federated = aws_iam_openid_connect_provider.github.arn }",
       );
     }
     if (
-      !/\bAction\s*=\s*"sts:AssumeRoleWithWebIdentity"/.test(statement)
+      !/^\s*Action\s*=\s*"sts:AssumeRoleWithWebIdentity"\s*$/m.test(statement) ||
+      [...statement.matchAll(/^\s*Action\s*=/gm)].length !== 1
     ) {
       violations.push(
         '信任策略的 Action 只许 "sts:AssumeRoleWithWebIdentity"',
@@ -1360,6 +1381,19 @@ export function deployRolePolicyViolations(source: string): string[] {
   }
   for (const type of ROLE_GRANT_TYPES) {
     for (const block of resourceBlocks(tf, type)) {
+      // role / roles 只许写成 aws_iam_role.<名字>.id|name 引用：写成字符串、
+      // local、var 或 join(...) 就能按角色名挂到部署角色上，读不出挂给了谁。
+      for (const line of block.body.match(/^\s*roles?\s*=.*$/gm) ?? []) {
+        if (
+          !/^\s*roles?\s*=\s*(?:\[\s*)?aws_iam_role\.\w+\.(?:id|name)(?:\s*\])?\s*$/.test(
+            line,
+          )
+        ) {
+          grantViolations.push(
+            `${type}.${block.name}：role 只许写 aws_iam_role.<名字>.id / .name 引用（字符串、local、var、函数都读不出挂给了谁）`,
+          );
+        }
+      }
       if (!/\baws_iam_role\.deploy\b/.test(block.body)) continue;
       if (type === "aws_iam_role_policy" && block.name === "deploy") continue;
       grantViolations.push(
@@ -2550,7 +2584,7 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
         "      },",
       ]),
       deployRolePolicyViolations,
-      "oneoff",
+      "oneoff 任务定义 family",
     ],
     [
       "部署角色 DescribeTasks 授权到全部 task",
@@ -2820,6 +2854,77 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ),
       deployRoleTrustViolations,
       "Action 只许",
+    ],
+    [
+      "部署角色策略用带引号的行尾注释藏 Action",
+      DEPLOY_POLICY([
+        ...PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow" # Action = "ecr:GetAuthorizationToken"',
+        '        Action   = "*"',
+        '        Resource = "*"',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "不许留注释",
+    ],
+    [
+      "部署角色策略用块注释藏 Action",
+      DEPLOY_POLICY([
+        ...PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        /* Action = "ecr:GetAuthorizationToken" */',
+        '        Action   = "*"',
+        '        Resource = "*"',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "Action 不许通配（*）",
+    ],
+    [
+      "部署角色策略用 for 表达式伪装成一条 Statement",
+      DEPLOY_POLICY([
+        ...PASS_ROLE_STATEMENT,
+        "      {",
+        '        for k, v in merge({ Effect = "Allow", Action = "ecr:GetAuthorizationToken", Resource = "*" }, local.admin) : k => v',
+        "      },",
+      ]),
+      deployRolePolicyViolations,
+      "for 表达式",
+    ],
+    [
+      "托管策略附加的 role 写成 local",
+      [
+        DEPLOY_POLICY(PASS_ROLE_STATEMENT),
+        'resource "aws_iam_role_policy_attachment" "by_local" {',
+        "  role       = local.deploy_role_name",
+        '  policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess"',
+        "}",
+      ].join("\n"),
+      deployRolePolicyViolations,
+      "role 只许写 aws_iam_role",
+    ],
+    [
+      "部署角色信任策略用行尾注释藏合规的 Principal",
+      DEPLOY_ROLE_TRUST(GOOD_TRUST_CONDITION).replace(
+        "        Principal = { Federated = aws_iam_openid_connect_provider.github.arn }",
+        '        Principal = { AWS = "*" } # Principal = { Federated = aws_iam_openid_connect_provider.github.arn }',
+      ),
+      deployRoleTrustViolations,
+      "Principal 只许",
+    ],
+    [
+      "部署角色信任策略在合规 Principal 后面再写一个 Principal",
+      DEPLOY_ROLE_TRUST(GOOD_TRUST_CONDITION).replace(
+        "        Principal = { Federated = aws_iam_openid_connect_provider.github.arn }",
+        [
+          "        Principal = { Federated = aws_iam_openid_connect_provider.github.arn }",
+          '        Principal = { AWS = "*" }',
+        ].join("\n"),
+      ),
+      deployRoleTrustViolations,
+      "Principal 只许",
     ],
     [
       "scheduler 服务没有 lifecycle",
