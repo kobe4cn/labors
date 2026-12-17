@@ -23,6 +23,13 @@ Worker 可以设置 Auto-Grab Rule，由系统替他 Grab（2026-12-13 决定）
 - 每天上限：不能超过平台上限；
 - 两单最小间隔：不能低于平台的最低值。
 
+**上限和间隔怎么算**（2026-12-18 决定，#1954）：
+- 两单最小间隔：同一个 Worker 相邻两次**自动** Grab 的成交时刻之间，至少隔规则设定的分钟数。不看 Time Window。
+- 每天上限：按 Grab 成交时刻所在的 Pacific/Auckland 本地日计数。
+- 两者都只计自动抢到的单，Worker 手动 Grab 的单不计。Assignment 上要记一个「自动抢到」的时刻，才能区分来源。
+
+**放弃后回到可抢**（2026-12-18 决定，#1954）：Worker 在 Time Window 开始前放弃、Job 回到可抢后，不重新给手动时段；但调度进程给这张 Job 分配时，排除在这张 Job 上放弃过的 Worker，不会把单又派回给他。他仍可以手动 Grab。
+
 **资格**：只有不是 newcomer、且 Reliability 达到门槛的 Worker 能启用 Auto-Grab Rule；Reliability 掉到门槛以下时，规则自动暂停。门槛、平台上限和最低间隔都由 Operator 配置。
 
 ## 为什么

@@ -57,6 +57,8 @@ vi.mock("../core/marketplace.server", async () => {
         clock: new FakeClock(new Date()),
         repo: state.repo!,
         store: claimStore(),
+        // 质保期 Dispute 的照片上传（#1334）
+        photos: new InMemoryPhotoStore(),
       }),
     // 另派被挡的判断走裸 store 的 listByAssignment（#1698），与上面共用。
     getServerWarrantyClaimStore: () => claimStore(),

@@ -241,6 +241,9 @@ export async function workerRouteMarketplaceModule() {
         repo,
         store: (workerRouteState.warrantyClaimStore ??=
           new InMemoryWarrantyClaimStore(repo)),
+        // 质保期 Dispute 的照片上传（#1334）；facade 已由 ??= 记住，
+        // 内联新建的存储只会建一次。
+        photos: new InMemoryPhotoStore(),
       }));
     },
     getServerWarrantyClaimStore: () =>

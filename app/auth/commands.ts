@@ -12,6 +12,8 @@
 //   escalateDispute（#549，返工提交证据后把单子交 Operator 终裁，可选
 //   以 Organization 名义）/
 //   raiseWarrantyClaim（可选以 Organization 名义）/
+//   raiseWarrantyDispute（#1334，对自己质保期内 refused / timedOut 的
+//   Claim 发起质保期 Dispute，可选以 Organization 名义）/
 //   confirmWarrantyRepair（可选以 Organization 名义）/
 //   markWorker / unmarkWorker / listWorkerMarks（#874，把 Worker 加入
 //   Favorite / Block 或取消标记、查 owner 名下的标记；#740 起可选以
@@ -104,7 +106,7 @@
 //   命令同样 403。
 // - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim +
 //   #458 assignWarrantyRepair + #459 submitAssignedWarrantyRepair + #758
-//   cancelWarrantyRepair）走
+//   cancelWarrantyRepair + #1334 raiseWarrantyDispute）走
 //   第四个参数 warrantyClaims（服务端从
 //   getServerWarrantyClaims() 拿）：
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
@@ -222,6 +224,7 @@ import type { RecoveryAction } from "../core/recovery-actions";
 import type {
   WarrantyClaim,
   WarrantyClaims,
+  WarrantyDispute,
   WarrantyRepair,
 } from "../core/warranty-claim";
 import type { RequesterJobRow } from "../requester/job-rows";
@@ -422,6 +425,21 @@ export interface Commands {
     description: LocalizedText,
     opts?: OnBehalfOfOpts,
   ): Promise<WarrantyClaim>;
+  /**
+   * Requester 对自己质保期内、状态 refused / timedOut 的 Warranty Claim
+   * 发起质保期 Dispute（#1334）；onBehalfOf 时以 Organization 名义
+   * （Dispute 存的 raisedBy 是 orgId，ADR 0007）。input 是不可信输入：
+   * 先 validateDisputeRaiseInput（说明 + 0–5 张照片，不合法直接抛、
+   * 不上传照片、不写记录），再交给 core 判归属 / 状态 / 质保期 /
+   * 未重复。core 抛的错（WarrantyClaimAccessError、状态 / 质保期 /
+   * 已有 Dispute 的错）原样抛出，不在这层转 403——Claim 级的当事人
+   * 判断在 core。
+   */
+  raiseWarrantyDispute(
+    claimId: string,
+    input: unknown,
+    opts?: OnBehalfOfOpts,
+  ): Promise<WarrantyDispute>;
   /** Requester 确认返修完成：repairSubmitted → closed（#356）；Claim 已另派
    *  （reassigned）且新 Worker 已提交返修单的也走这里，返修单 completed、
    *  返修费由 Core 记账（#459，#1595）。 */
@@ -1620,6 +1638,17 @@ export function commandsFor(
         await requesterIdFor(opts),
         assignmentId,
         description,
+      );
+    },
+    async raiseWarrantyDispute(claimId, input, opts) {
+      denyIfNot("requester");
+      // 照 raiseDispute（#657）的先例：全部校验（纯函数）在动任何东西
+      // 之前完成——不合法的说明 / 照片不上传照片、不写记录
+      const parsed = validateDisputeRaiseInput(input);
+      return denyIfNoWarrantyClaims().raiseDispute(
+        await requesterIdFor(opts),
+        claimId,
+        parsed,
       );
     },
     async confirmWarrantyRepair(claimId, opts) {

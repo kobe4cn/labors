@@ -118,6 +118,10 @@ _Avoid_: 定位异常、Geofence、Out of range
 Worker 在现场发现实际工作超出 Job 描述时，向 Requester 提出的追加金额和内容，需要 Requester 同意并补付；补付的金额按发布时的同一费率另收 Service Fee 的比例部分（不再收固定部分）。同一个 Assignment 已批准和待批准的 Variation 金额累计不能超过 Job 价格；超出的 Variation 不能提出，改动这么大应由 Requester 另发一张 Job。
 _Avoid_: 加价、Change order、Extra
 
+**Price Change**:
+Requester 在 Grab 之前修改 Job 价格。降价多退；加价要先补付（Top-up），补付到账后新价格才生效，在此之前 Job 按旧价格开放、可抢（ADR 0018）。
+_Avoid_: 加价、改单、Repricing
+
 **Acceptance**:
 Requester 对 Worker 提交的完工凭证的确认；超时未回应视为自动通过。
 _Avoid_: 验收通过、Approval、Sign-off
@@ -131,7 +135,7 @@ _Avoid_: 返修（返修指 Warranty Claim）、Redo
 _Avoid_: Complaint、售后
 
 **Dispute**:
-Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项，每个 Assignment 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）提交后由另一位财务权限的 Operator 确认才生效并写账本，提交人本人不能确认自己提交的裁决（四眼原则）。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；Acceptance 阶段的 Dispute 按 Assignment 记录，每个 Assignment 至多一次，质保期 Dispute 按 Warranty Claim 记录，每个 Claim 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）提交后由另一位财务权限的 Operator 确认才生效并写账本，提交人本人不能确认自己提交的裁决（四眼原则）。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。
 _Avoid_: 投诉、Complaint、Claim
 
 **Bad-faith Flag**:
@@ -159,6 +163,10 @@ _Avoid_: Deposit、定金、预付款
 **Retention**:
 （不启用，见 ADR 0004）从 Worker 应得金额中扣下、质保期满后才放给 Worker 的部分。平台目前不扣 Retention，任何把 Job 价格延后支付以担保履约的做法都属于 Retention。
 _Avoid_: 尾款、质保金、Warranty fee、Holdback
+
+**Top-up**:
+Price Change 加价或 Variation 获批后，Requester 为差额（含相应的 Service Fee）另付的一笔钱，用一次新的付款完成，不从已存的卡上直接扣。到账后才记账；到账时 Job 或 Variation 已经不能再改（例如已被 Grab、已取消、Variation 已被拒或超时），这笔钱自动退回（ADR 0018）。
+_Avoid_: 补扣、加价款、追加付款、Extra charge
 
 **Guarantee**:
 质保期内 Dispute 裁决退款时，平台用自有资金赔付 Requester 的兜底，之后再向 Worker 追偿。

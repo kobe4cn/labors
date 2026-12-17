@@ -7,15 +7,18 @@ import {
   ACTIVE_WARRANTY_REPAIR_STATUSES,
   GuaranteeAmountError,
   WarrantyClaimAlreadyOpenError,
+  WarrantyDisputeAlreadyExistsError,
   guaranteePaidForJob,
   type GuaranteeCap,
   type NewWarrantyClaim,
+  type NewWarrantyDispute,
   type NewWarrantyRepair,
   type NewWarrantyRecoveryEvent,
   type WarrantyClaim,
   type WarrantyClaimStatus,
   type WarrantyClaimStore,
   type WarrantyClaimUpdate,
+  type WarrantyDispute,
   type WarrantyRecoveryEvent,
   type WarrantyRepair,
   type WarrantyRepairStatus,
@@ -115,6 +118,29 @@ function repairFromRow(row: WarrantyRepairRow): WarrantyRepair {
     repair.recoverySettledAt = row.recoverySettledAt;
   }
   return repair;
+}
+
+type WarrantyDisputeRow = typeof schema.warrantyDisputes.$inferSelect;
+
+function disputeFromRow(row: WarrantyDisputeRow): WarrantyDispute {
+  // statement 是 jsonb（LocalizedText），里面没有 Date，不需要转回。
+  const dispute: WarrantyDispute = {
+    id: row.id,
+    claimId: row.claimId,
+    assignmentId: row.assignmentId,
+    jobId: row.jobId,
+    raisedBy: row.raisedBy,
+    raisedAt: row.raisedAt,
+    statement: row.statement,
+    photoRefs: row.photoRefs,
+  };
+  if (row.verdictKind !== null) dispute.verdictKind = row.verdictKind;
+  if (row.amountCents !== null) dispute.amountCents = row.amountCents;
+  if (row.submittedBy !== null) dispute.submittedBy = row.submittedBy;
+  if (row.submittedAt !== null) dispute.submittedAt = row.submittedAt;
+  if (row.confirmedBy !== null) dispute.confirmedBy = row.confirmedBy;
+  if (row.resolvedAt !== null) dispute.resolvedAt = row.resolvedAt;
+  return dispute;
 }
 
 /**
@@ -783,5 +809,100 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       source: row.source,
       at: row.at,
     }));
+  }
+
+  async insertDispute(dispute: NewWarrantyDispute): Promise<WarrantyDispute> {
+    try {
+      const rows = await this.db
+        .insert(schema.warrantyDisputes)
+        .values({
+          id: crypto.randomUUID(),
+          claimId: dispute.claimId,
+          assignmentId: dispute.assignmentId,
+          jobId: dispute.jobId,
+          raisedBy: dispute.raisedBy,
+          raisedAt: dispute.raisedAt,
+          statement: dispute.statement,
+          photoRefs: [...dispute.photoRefs],
+          verdictKind: dispute.verdictKind ?? null,
+          amountCents: dispute.amountCents ?? null,
+          submittedBy: dispute.submittedBy ?? null,
+          submittedAt: dispute.submittedAt ?? null,
+          confirmedBy: dispute.confirmedBy ?? null,
+          resolvedAt: dispute.resolvedAt ?? null,
+        })
+        .returning();
+      return disputeFromRow(rows[0]!);
+    } catch (error) {
+      // 并发下两次发起同时插入：claim_id 的唯一约束只放一张过（#432
+      // 决定 2A），转成与内存实现相同的业务错误
+      if (isUniqueViolationOn(error, "warranty_disputes_claim_id_unique")) {
+        throw new WarrantyDisputeAlreadyExistsError(dispute.claimId);
+      }
+      throw error;
+    }
+  }
+
+  async getDisputeByClaim(
+    claimId: string,
+  ): Promise<WarrantyDispute | undefined> {
+    if (!isPlausibleId(claimId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyDisputes)
+      .where(eq(schema.warrantyDisputes.claimId, claimId));
+    return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+  }
+
+  async listDisputesByAssignment(
+    assignmentId: string,
+  ): Promise<Array<{ dispute: WarrantyDispute; claim: WarrantyClaim }>> {
+    if (!isPlausibleId(assignmentId)) return [];
+    // 固定 1 次查询（inner join 带上每条 Dispute 的 Claim，不逐条查），
+    // 顺带把 Claim 已不存在的 Dispute 排除掉，与内存实现对齐（写法同
+    // listRepairsByWorker）。ORDER BY seq = Dispute 的写入顺序。
+    const rows = await this.db
+      .select({ dispute: schema.warrantyDisputes, claim: schema.warrantyClaims })
+      .from(schema.warrantyDisputes)
+      .innerJoin(
+        schema.warrantyClaims,
+        eq(schema.warrantyDisputes.claimId, schema.warrantyClaims.id),
+      )
+      .where(eq(schema.warrantyClaims.assignmentId, assignmentId))
+      .orderBy(schema.warrantyDisputes.seq);
+    return rows.map((row) => ({
+      dispute: disputeFromRow(row.dispute),
+      claim: claimFromRow(row.claim),
+    }));
+  }
+
+  // photo_refs 是 jsonb（不是 text[]），不能用 = ANY；@> jsonb_build_array
+  // 做包含判断（jsonb 数组包含 = 元素完整相等，与内存实现逐条相等一致，
+  // 写法同 postgres-dispute-store.ts 的 findByPhotoRef）。ref 走参数绑定，
+  // 不拼字符串。每个请求固定 1 次查询。
+  async findDisputeByPhotoRef(
+    ref: string,
+  ): Promise<WarrantyDispute | undefined> {
+    // ref 含 NUL 时 PG 直接抛 invalid byte sequence（同 get* 的做法，
+    // #325）：形状不对的 ref 不碰库，按「没有 Dispute 引用它」返回
+    if (!isPlausibleId(ref)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyDisputes)
+      .where(
+        sql`${schema.warrantyDisputes.photoRefs} @> jsonb_build_array(${ref}::text)`,
+      )
+      .limit(1);
+    return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+  }
+
+  async listOpenDisputes(): Promise<WarrantyDispute[]> {
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyDisputes)
+      // 未结案 = 财务还没确认（resolvedAt 为空）；ORDER BY seq = 写入顺序
+      .where(isNull(schema.warrantyDisputes.resolvedAt))
+      .orderBy(schema.warrantyDisputes.seq);
+    return rows.map(disputeFromRow);
   }
 }

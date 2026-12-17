@@ -5247,6 +5247,100 @@ describe("grab 按 Reliability 拦截（#898）", () => {
   });
 });
 
+// #747 / #1960：被 Ban 的 Worker 手动 Grab 被拒（原因码 banned）。
+// 生效与否用 activeBanFor 按读取时刻的 clock.now() 判断：到期即失效，
+// 不需要定时任务。原因排序与「已有 Assignment 照常」在 #747 的下一张
+// 子票；这里只锁 grab 入口的快速拒绝。
+describe("grab 按 Ban 拦截（#1960）", () => {
+  // banWorker 对不存在的用户抛错（#1937），Ban 用例必须先 createUser。
+  // 每个 it 都有独立的 setup()，固定手机号不会跨用例撞唯一约束。
+  const createBannedWorker = async (
+    repo: Awaited<ReturnType<typeof setup>>["repo"],
+    overrides?: Partial<Parameters<InMemoryRepository["banWorker"]>[0]>,
+  ) => {
+    const worker = await repo.createUser({
+      phone: "+64219600001",
+      role: "worker",
+    });
+    await repo.banWorker({
+      workerId: worker.id,
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+      at: NOW,
+      ...overrides,
+    });
+    return worker.id;
+  };
+
+  it("被 Ban 的 Worker 手动 Grab 被拒（banned）：Job 仍 open、无新 Assignment；没被 Ban 的对照 Worker 照常抢到", async () => {
+    const { marketplace, repo } = await setup();
+    const bannedWorkerId = await createBannedWorker(repo);
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    const rejection = await marketplace.grab(bannedWorkerId, job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("banned");
+    }
+    // 拒绝不留副作用：Job 仍 open、没有新 Assignment。
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toHaveLength(0);
+
+    // 对照：没被 Ban 的 Worker 对同一张单照常抢到。
+    await expect(marketplace.grab("w1", job.id)).resolves.toMatchObject({
+      jobId: job.id,
+      workerId: "w1",
+      status: "grabbed",
+    });
+  });
+
+  it("Ban 带到期日：到期前被拒，拨过到期时刻后照常抢到（到期按读取时刻判断）", async () => {
+    const { marketplace, repo, clock } = await setup();
+    const bannedWorkerId = await createBannedWorker(repo, {
+      expiresAt: new Date("2026-12-09T00:00:00.000Z"),
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    const rejection = await marketplace.grab(bannedWorkerId, job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("banned");
+    }
+
+    // 到期（2026-12-09T00:00Z，NOW + 16 小时）之后同一 Worker 照常抢到：
+    // 不需要定时任务，读取时刻一到自动失效。
+    clock.advance(16 * 3_600_000 + 60_000);
+    await expect(marketplace.grab(bannedWorkerId, job.id)).resolves.toMatchObject(
+      { status: "grabbed" },
+    );
+  });
+
+  it("grabBlockersFor：被 Ban 的 Worker codes 是 [banned]；不存在的用户 id 不报错、按没有 Ban 处理", async () => {
+    const { marketplace, repo } = await setup();
+    const bannedWorkerId = await createBannedWorker(repo);
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    await expect(
+      marketplace.grabBlockersFor(bannedWorkerId, job.id),
+    ).resolves.toEqual({ codes: ["banned"] });
+    // "w1" 这类测试里的非真实用户：activeBanFor 不抛错、返回未 Ban。
+    await expect(marketplace.grabBlockersFor("w1", job.id)).resolves.toEqual({
+      codes: [],
+    });
+  });
+});
+
 // #746：事先评估 Worker 现在不能 Grab 的全部原因（不含 openPhase——
 // 它在命令层判，#1049；不含 priceChanged——它是提交时的比价，#961）。
 // 各项与 grab 的判定同口径；展示优先级的取舍在 grab-eligibility.ts 的

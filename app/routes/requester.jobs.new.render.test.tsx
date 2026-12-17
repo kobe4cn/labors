@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import RequesterNewJobPage from "./requester.jobs.new";
 import type { Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
+import { alertTexts } from "../test/markup";
 
 // 与 requester.jobs.new.tsx loader 下发的结构一致（#305 起含 categories：
 // id / 界面语言名称 / Service Fee 费率；#395 起含 Price Guide——delivery
@@ -52,6 +53,9 @@ const LOADER_DATA = {
     { id: "police-vetting", name: "Police Vetting" },
     { id: "public-liability", name: "Public Liability Insurance" },
   ],
+  // 发布名义选择器（#1434）：默认空（不属于任何可发布的 Organization，
+  // 不渲染选择）；非空用例经 loaderOverrides 覆盖。
+  organizations: [],
 };
 
 function renderNewJob(
@@ -409,6 +413,9 @@ const review = {
   // 之后 loader 必然 revalidate 换新令牌，确认视图用 loader 值就对不上
   // 第一次提交了。值与 LOADER_DATA.submissionToken 故意不同。
   submissionToken: "01234567-89ab-cdef-0123-456789abcdef",
+  // 发布名义（#1434）进了 PUBLISH_FIELDS：个人发布的 review 值是空串。
+  // 非空的名义走下面的 #1434 用例（空串不输出 hidden，不进上面的循环）。
+  onBehalfOf: "",
 };
 
 describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
@@ -434,6 +441,11 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
     const html = renderNewJob(true, "en", { review });
 
     for (const [name, value] of Object.entries(review)) {
+      // onBehalfOf（#1434）空串时不输出 hidden（按个人发布），单独在
+      // #1434 的 describe 里断言。
+      if (name === "onBehalfOf") {
+        continue;
+      }
       expect(html).toContain(
         `<input type="hidden" name="${name}" value="${value}"`,
       );
@@ -1420,5 +1432,304 @@ describe("/requester/jobs/new 渲染：提交令牌（#1433）", () => {
     expect(tokenTags(html)).toHaveLength(0);
     // 其余字段照常输出（只跳过空令牌这一个）。
     expect(html).toMatch(/<input type="hidden" name="title"/);
+  });
+});
+
+// 发布名义选择器（#1128 验收 1，#1434）：列表非空时渲染「以谁的名义
+// 发布」下拉（首项空值 = 以个人名义、默认选中），列表为空时整块不渲染；
+// 确认步骤以 Organization 名义时回显「以 <名称> 名义发布」。
+describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
+  const ORG_ID = "5f0a80f6-4d9c-4f27-9a86-8b7e3d21c904";
+  const ORG_ID_2 = "01234567-89ab-cdef-0123-456789abcdef";
+  const ORGS = [
+    { id: ORG_ID, name: "Kiwi Plumbing Ltd" },
+    { id: ORG_ID_2, name: "Demo Organization Ltd" },
+  ];
+
+  it("列表非空：下拉按顺序渲染，首项「Personally」默认选中（en）", () => {
+    const html = renderNewJob(true, "en", undefined, { organizations: ORGS });
+
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    // 先断言存在且唯一，后面的切片断言才不会空过（#1101）。
+    expect(selects).toHaveLength(1);
+    // 切片从本 select 起找闭合标签（categoryId 的 select 在页面更前面，
+    // 全局第一个 </select> 不是本 select 的）。
+    const start = html.indexOf(selects[0]!);
+    const body = html.slice(start, html.indexOf("</select>", start));
+    // SSR 把 defaultSelected 渲染成 selected="" 属性，顺带断言了默认选中。
+    expect(body).toContain('<option value="" selected="">Personally</option>');
+    expect(body).toContain(
+      `<option value="${ORG_ID}">Kiwi Plumbing Ltd</option>`,
+    );
+    expect(body).toContain(
+      `<option value="${ORG_ID_2}">Demo Organization Ltd</option>`,
+    );
+    // 顺序：个人名义 → Organization（按 loader 下发顺序）。
+    expect(body.indexOf("<option")).toBeLessThan(body.indexOf(ORG_ID));
+    expect(body.indexOf(ORG_ID)).toBeLessThan(body.indexOf(ORG_ID_2));
+    // 默认选中：首项（空值）带 selected。
+    expect(body).toMatch(/<option value=""[^>]*selected[^>]*>Personally<\/option>/);
+  });
+
+  it("zh-CN：label「发布名义」、首项「以个人名义」", () => {
+    const html = renderNewJob(true, "zh-CN", undefined, {
+      organizations: ORGS,
+    });
+
+    expect(html).toContain(">发布名义</label>");
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    expect(selects).toHaveLength(1);
+    const zhStart = html.indexOf(selects[0]!);
+    const body = html.slice(zhStart, html.indexOf("</select>", zhStart));
+    expect(body).toContain(">以个人名义</option>");
+  });
+
+  it("列表为空：整块不渲染（不属于任何可发布的 Organization 时没有这个选择）", () => {
+    const html = renderNewJob(true);
+
+    // 正向对照：同页的 Category 下拉在（定位得到页面，断言不空过）。
+    expect(html).toMatch(/<select[^>]*name="categoryId"/);
+    expect(html).not.toContain('name="onBehalfOf"');
+    expect(html).not.toContain("Publish as");
+  });
+
+  it("确认步骤：以 Organization 名义发布时显示「Publish as Kiwi Plumbing Ltd」，hidden 带回名义 id", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: ORGS },
+    );
+
+    expect(html).toContain("Publish as");
+    // ReviewRow 的 value 是整句插值结果（t 不支持插值，.replace 拼的）。
+    expect(html).toContain("<span>Publish as Kiwi Plumbing Ltd</span>");
+    expect(html).toContain(
+      `<input type="hidden" name="onBehalfOf" value="${ORG_ID}"`,
+    );
+  });
+
+  it("确认步骤：名称含 $&、$` 时按字面显示（不按 replace 的替换模式解析）", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: [{ id: ORG_ID, name: "A$&B$`C Ltd" }] },
+    );
+
+    expect(html).toContain("<span>Publish as A$&amp;B$`C Ltd</span>");
+  });
+
+  it("400 回填：values 带 onBehalfOf 时下拉选中该 Organization（不退回个人名义）", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { onBehalfOf: ORG_ID_2 } },
+      { organizations: ORGS },
+    );
+
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    expect(selects).toHaveLength(1);
+    const start = html.indexOf(selects[0]!);
+    const body = html.slice(start, html.indexOf("</select>", start));
+    expect(body).toMatch(
+      new RegExp(
+        `<option value="${ORG_ID_2}"[^>]*selected[^>]*>Demo Organization Ltd</option>`,
+      ),
+    );
+    expect(body).not.toMatch(/<option value=""[^>]*selected/);
+  });
+
+  it("确认步骤：zh-CN 显示「以 Kiwi Plumbing Ltd 名义发布」", () => {
+    const html = renderNewJob(
+      true,
+      "zh-CN",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: ORGS },
+    );
+
+    expect(html).toContain("以 Kiwi Plumbing Ltd 名义发布");
+  });
+
+  it("确认步骤：个人名义（空串）不显示名义行、不输出 hidden", () => {
+    const html = renderNewJob(true, "en", { review }, { organizations: ORGS });
+
+    expect(html).not.toContain("Publish as");
+    expect(html).not.toContain('name="onBehalfOf"');
+  });
+
+  it("确认步骤：名义 id 不在列表里（提交后列表已变）不显示名义行，hidden 照带原值", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: [] },
+    );
+
+    expect(html).not.toContain("Publish as");
+    expect(html).toContain(
+      `<input type="hidden" name="onBehalfOf" value="${ORG_ID}"`,
+    );
+  });
+});
+
+// Organization 发布失败提示（#1435）：action 以 orgError / orgPaymentFailed
+// 回主表单时，页头之下、主表单之上渲染恰好一条打断性 Alert（role="alert"，
+// destructive 色调），标题与正文只取字典固定键——细节（付款方式 id、
+// 网关的 declineCode / message）不在 actionData 里，页面也没有别的材料
+// 可拼。主表单照常回填用户自己填的 values（含名义下拉的选中），hidden
+// 令牌仍是 loader 本次下发的——提交上来的原令牌一个字都不回显（同
+// #1433：回显只会被下一次提交原样带上）。
+describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435）", () => {
+  // 与 orgFailureData 回传的 values 形状一致（readPublishFormValues 的
+  // PUBLISH_FIELDS）。提交令牌与 loader 夹具值故意不同，回显才断言得出。
+  const SUBMITTED = {
+    title: "Org failure keeps my input",
+    description: "Still here",
+    price: "120.00",
+    date: "2027-01-15",
+    start: "09:00",
+    end: "11:00",
+    categoryId: "plumbing",
+    addressStreet: "12 Main Street",
+    addressSuburb: "Mt Wellington",
+    addressCity: "Auckland",
+    addressPostcode: "1060",
+    submissionToken: "0c1e3f5a-7b9d-4e2f-8a6c-1d3b5f7a9c2e",
+    onBehalfOf: "7c2d4e6a-8b0c-4d2e-9a1b-3f5d7a9b1c3e",
+  };
+
+  /** orgFailureData 的回包形状 + values / 勾选通道一起渲染成静态标记。
+   *  testPaymentMode 传 false（live 密钥）：「测试支付」提示也是 warning
+   *  Alert（role="alert"），关掉它「恰好一条」才断言得出——org 的这条
+   *  是页面上唯一的打断性提示。 */
+  function renderWith(payload: object, lang: Lang = "en"): string {
+    return renderNewJob(
+      true,
+      lang,
+      {
+        ...payload,
+        values: SUBMITTED,
+        requiredEquipment: [],
+        requiredCredentials: [],
+      },
+      // onBehalfOf 在选择器列表里：回填后下拉应选中它（失败不丢名义）。
+      {
+        organizations: [
+          { id: SUBMITTED.onBehalfOf, name: "Kiwi Plumbing Ltd" },
+        ],
+      },
+      false,
+    );
+  }
+
+  // [标签, 回包, title, body]；文案与字典逐字一致（en 是键源）。
+  const CASES: [string, object, string, string][] = [
+    [
+      "orgError=forbidden（403）",
+      { orgError: "forbidden" },
+      "You don't have permission to post on behalf of this Organization",
+      "Ask an admin of this Organization to authorize you, or post under your own name.",
+    ],
+    [
+      "orgError=overLimit（400）",
+      { orgError: "overLimit" },
+      "This amount is over the Organization's per-job limit for you",
+      "Post at a lower price, or ask an admin to raise your limit.",
+    ],
+    [
+      "orgError=noPaymentMethod（409）",
+      { orgError: "noPaymentMethod" },
+      "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+      "Once a payment method is added, you can post under this Organization's name.",
+    ],
+    [
+      "orgPaymentFailed（402）",
+      { orgPaymentFailed: true },
+      "We couldn't charge the Organization's payment method, so the Job wasn't posted",
+      "You can try again, or post under your own name.",
+    ],
+  ];
+
+  it.each(CASES)("%s：表单上方恰好一条 Alert，标题与正文取固定字典键", (_label, payload, title, body) => {
+    const html = renderWith(payload);
+
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([{ title, body }]);
+    // 位置：页头之下、主表单之上（在 <form 开标签之前）。
+    expect(html.indexOf('role="alert"')).toBeLessThan(html.indexOf("<form"));
+  });
+
+  it.each(CASES)("%s：zh-CN 同一条 Alert，文案逐字对应", (_label, payload, _enTitle, _enBody) => {
+    const alerts = alertTexts(renderWith(payload, "zh-CN"));
+    const zh = ZH_TEXTS.get(_label);
+    expect(zh).toBeDefined();
+    expect(alerts).toEqual([{ title: zh![0], body: zh![1] }]);
+  });
+
+  // zh 文案（标题照票面原文）与 CASES 一一同键对应。
+  const ZH_TEXTS = new Map<string, [string, string]>([
+    [
+      "orgError=forbidden（403）",
+      [
+        "你没有以这个 Organization 名义发布的权限",
+        "请联系这个 Organization 的管理员，或改用个人名义发布。",
+      ],
+    ],
+    [
+      "orgError=overLimit（400）",
+      [
+        "超过 Organization 给你的单张上限",
+        "降低价格后再试，或请联系管理员上调你的上限。",
+      ],
+    ],
+    [
+      "orgError=noPaymentMethod（409）",
+      [
+        "这个 Organization 还没有绑定付款方式，请联系管理员",
+        "管理员绑定付款方式后，就能以这个 Organization 的名义发布。",
+      ],
+    ],
+    [
+      "orgPaymentFailed（402）",
+      [
+        "没能用 Organization 的付款方式完成扣款，Job 没有发布",
+        "你可以直接重试，或改用个人名义发布。",
+      ],
+    ],
+  ]);
+
+  it("回填：values 进主表单、名义下拉仍选中、hidden 令牌是 loader 新令牌", () => {
+    const html = renderWith({ orgError: "noPaymentMethod" });
+
+    const title = html.match(/<input[^>]*name="title"[^>]*>/);
+    expect(title).not.toBeNull();
+    expect(title![0]).toContain(`value="${SUBMITTED.title}"`);
+    const selected = html.match(/<option[^>]*selected[^>]*>/g) ?? [];
+    expect(
+      selected.some((tag) => tag.includes(SUBMITTED.onBehalfOf)),
+    ).toBe(true);
+    // 令牌：恰好一个 hidden，值是 loader 本次下发的；提交上来的原令牌
+    // 一个字都不出现在页面里（不回显）。
+    const tags = html.match(/<input[^>]*name="submissionToken"[^>]*>/g) ?? [];
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toContain(`value="${LOADER_DATA.submissionToken}"`);
+    expect(html).not.toContain(SUBMITTED.submissionToken);
+  });
+
+  // 脏 actionData 防线（同 #226 的口径）：未知错误码 / 非 true 标志不渲染
+  // alert，页面照常渲染表单。
+  it("orgError 是未知值：不渲染 Alert，页面照常", () => {
+    const html = renderWith({ orgError: "nonsense" });
+
+    expect(alertTexts(html)).toEqual([]);
+    expect(html).toContain('name="title"');
+  });
+
+  it("orgPaymentFailed 不是 true：不渲染 Alert，页面照常", () => {
+    const html = renderWith({ orgPaymentFailed: "yes" });
+
+    expect(alertTexts(html)).toEqual([]);
+    expect(html).toContain('name="title"');
   });
 });

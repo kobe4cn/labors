@@ -272,5 +272,7 @@ export function warrantyClaims() {
     clock: { now: () => new Date() },
     repo,
     store: new PostgresWarrantyClaimStore(pool),
+    // 质保期 Dispute 说明所附照片的上传（#1334）：与 disputes() 同一套
+    photos: e2ePhotoStore(),
   });
 }
