@@ -21,7 +21,7 @@ This directory is the maintained source for verifying Labors. Read this index, t
 
 - Capture the action and the resulting state.
 - Page proof includes the Chrome JSON snapshot and a PNG, plus the curl body where the feature saves one.
-- Domain proof includes the script JSON and a second view: `psql` output, or the photo file and its sha256.
+- Domain proof includes the script JSON and a second view: `psql` output, or the direct-GET photo bytes and their sha256.
 - Record which feature script ran.
 - `GET /dev/requester` is 404. Do not report that screen as verified through `drive-marketplace.sh`. `drive-otp.sh` opens the real `/login` page.
 
@@ -34,6 +34,6 @@ Each feature file has an H1, one paragraph, then the four H2 sections `Sub-featu
 - [Home](./home.md) — `GET /` renders the Labors welcome page with a log-in link.
 - [Phone OTP](./phone-otp.md) — `/login` sends a code, registers a new worker, and stores `labors_session`.
 - [Marketplace publish and grab](./marketplace.md) — no post-job page; `createMarketplace` can publish and grab on the local verify database.
-- [Photo store](./photo-store.md) — no upload page; `DiskPhotoStore` writes a local file. S3 is not driven.
+- [Photo store](./photo-store.md) — no upload page; `S3PhotoStore` round-trips through the in-process S3 stub.
 
 `scripts/drive-dev-ui.sh` opens `/dev/ui` and the discard-draft dialog. It is a component gallery, not one of the four product flows above.

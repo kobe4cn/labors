@@ -1,11 +1,11 @@
 ---
 name: verify-labors
-description: Drive the Labors dev server in headless Chrome and curl (home, dev UI, phone login) and the local Postgres domain flows that have no page yet (marketplace publish and grab, disk photo store). Use when proving Labors behavior or accepting a PR against a disposable local instance.
+description: Drive the Labors dev server in headless Chrome and curl (home, dev UI, phone login) and the local Postgres domain flows that have no page yet (marketplace publish and grab, the S3 photo store). Use when proving Labors behavior or accepting a PR against a disposable local instance.
 ---
 
 # Verify Labors
 
-Labors is a React Router 8 SSR app (Vite dev server, Tailwind). The routes registered in `app/routes.ts` include `/`, `/login`, `/logout`, `/dev`, and `/dev/ui`. Marketplace publish/grab (`app/core/marketplace.ts`) and `DiskPhotoStore` (`app/photos/disk-photo-store.ts`) have no HTTP route. There is no CLI. `npm run db:seed` inserts `requester-1`, `worker-1`, `worker-2`, and `operator-1`. `launch.sh` does not run it.
+Labors is a React Router 8 SSR app (Vite dev server, Tailwind). The routes registered in `app/routes.ts` include `/`, `/login`, `/logout`, `/dev`, `/dev/ui`, and `photos/:ref` (reads a stored photo back; nothing uploads one). Marketplace publish/grab (`app/core/marketplace.ts`) and photo upload have no HTTP route. There is no CLI. `npm run db:seed` inserts `requester-1`, `worker-1`, `worker-2`, and `operator-1`. `launch.sh` does not run it.
 
 Run every command from the repo root. Do not point `DATABASE_URL` at a database you did not start with `scripts/launch.sh`. The domain scripts refuse any host other than `127.0.0.1` / `localhost` and any database name that does not start with `labors_verify`. They do not read `.env`.
 
@@ -33,11 +33,11 @@ The script:
 2. `initdb -D "$STATE/pgdata" --username=labors --auth=trust --encoding=UTF8 --locale=C` and listens only on `127.0.0.1` on a free port. Socket directory is the state dir.
 3. `createdb -h 127.0.0.1 -p "$PG_PORT" -U labors labors_verify`.
 4. `DATABASE_URL=postgres://labors@127.0.0.1:$PG_PORT/labors_verify npm run db:migrate` (`drizzle-kit migrate`, migrations in `drizzle/`, same path as `app/db/migrate.ts` for tests). It does not run `npm run db:seed`.
-5. `npm run dev -- --host 127.0.0.1 --port "$APP_PORT" --strictPort`. It does not run `npm run db:seed`.
+5. `npm run dev -- --host 127.0.0.1 --port "$APP_PORT" --strictPort`, with placeholder external-service variables inlined on the command (4 `S3_*`, 4 `AWS_SMS_*`, 3 `STRIPE_*`, 2 `ADDRESSFINDER_*`, `GOOGLE_TRANSLATE_API_KEY`): the dev server refuses to start without them (#1357, #1452, #1360, #1361). They are placeholders pointing at no real service, so address completion and translation fail at runtime; no stub process is started here — drives that need one start their own in-process stub (`drive-photo.sh` uses `scripts/s3-stub.ts`). It does not run `npm run db:seed`.
 6. Ready when `curl` of `/` returns 200, the body contains `<title>Labors</title>`, and the dev log contains `http://127.0.0.1:$APP_PORT/`.
 7. Starts `google-chrome --headless=new --disable-gpu --no-sandbox --disable-dev-shm-usage --remote-debugging-port="$CDP_PORT" --user-data-dir="$STATE/chrome" about:blank`. Ready when `curl` of `/json/version` succeeds.
 
-It prints `launch ready` and the evidence directory. State (pids, ports, database URL, Chrome profile, photo scratch) is `$LABORS_VERIFY_ROOT/state`. Evidence is `$LABORS_VERIFY_ROOT/evidence/$RUN_ID`.
+It prints `launch ready` and the evidence directory. State (pids, ports, database URL, Chrome profile) is `$LABORS_VERIFY_ROOT/state`. Evidence is `$LABORS_VERIFY_ROOT/evidence/$RUN_ID`.
 
 If launch fails partway, run `scripts/cleanup.sh` before trying again.
 
@@ -70,7 +70,7 @@ bash .cursor/skills/verify-labors/scripts/drive-marketplace.sh
 bash .cursor/skills/verify-labors/scripts/drive-photo.sh
 ```
 
-`drive-otp.sh` opens `/login` in that Chrome and submits a phone number. The code is the `[sms]` line in the dev log. `drive-marketplace.sh` and `drive-photo.sh` still record that `/dev/requester` is 404. Their service half uses `node_modules/.bin/tsx` to call the public module against the verify database or a scratch directory under `state/`. Payment is `FakePaymentGateway` because the repo has no live payment gateway. S3 is not called. The marketplace drive publishes the Job in the `house-cleaning` Category; the Service Fee is computed from the rate snapshotted on the Job at publish time (`serviceFeeFor`), and the drive checks the two ledger lines that `publishJob` writes (`Secured Amount` and `Service Fee`).
+`drive-otp.sh` opens `/login` in that Chrome and submits a phone number. The code is the `[sms]` line in the dev log. `drive-marketplace.sh` and `drive-photo.sh` still record that `/dev/requester` is 404. Their service half uses `node_modules/.bin/tsx` to call the public module against the verify database or — for the photo drive — against the in-process S3 stub (`scripts/s3-stub.ts`): `drive-photo.sh` puts and reads through two `S3PhotoStore` instances and GETs the stub directly as the second view. Payment is `FakePaymentGateway` because the repo has no live payment gateway. The marketplace drive publishes the Job in the `house-cleaning` Category; the Service Fee is computed from the rate snapshotted on the Job at publish time (`serviceFeeFor`), and the drive checks the two ledger lines that `publishJob` writes (`Secured Amount` and `Service Fee`).
 
 Recipes and gotchas: `features/README.md`.
 
@@ -86,7 +86,7 @@ bash .cursor/skills/verify-labors/scripts/evidence.sh
 
 That lists the files and writes `manifest.txt` inside the evidence directory.
 
-Standards: drive the page a person uses when one exists. `/login` is that page for phone OTP. For marketplace and photos, a 200 from a service script does not verify a screen. Capture the action and a second view (Chrome plus curl, or the module result plus `psql` / a new `DiskPhotoStore` instance). Do not treat `npm test` as this drive.
+Standards: drive the page a person uses when one exists. `/login` is that page for phone OTP. For marketplace and photos, a 200 from a service script does not verify a screen. Capture the action and a second view (Chrome plus curl, or the module result plus `psql` / a direct `GET` of the S3 stub). Do not treat `npm test` as this drive.
 
 ## Cleanup
 
@@ -94,7 +94,7 @@ Standards: drive the page a person uses when one exists. `/login` is that page f
 bash .cursor/skills/verify-labors/scripts/cleanup.sh
 ```
 
-This signals the dev-server process group and the listener pid recorded at launch, signals the Chrome process group and the Chrome listener pid, runs `pg_ctl -D "$STATE/pgdata" -m fast -w stop`, then deletes the state directory (database files, Chrome profile, photo scratch). It does not delete `$LABORS_VERIFY_ROOT/evidence`. It does not kill processes by name.
+This signals the dev-server process group and the listener pid recorded at launch, signals the Chrome process group and the Chrome listener pid, runs `pg_ctl -D "$STATE/pgdata" -m fast -w stop`, then deletes the state directory (database files, Chrome profile). It does not delete `$LABORS_VERIFY_ROOT/evidence`. It does not kill processes by name.
 
 Confirm with `find "$LABORS_VERIFY_ROOT/evidence" -type f` after cleanup. `home/home.png` must still be there.
 
@@ -109,7 +109,7 @@ Confirm with `find "$LABORS_VERIFY_ROOT/evidence" -type f` after cleanup. `home/
 | `scripts/drive-dev-ui.sh` | Component gallery and discard dialog |
 | `scripts/drive-otp.sh` / `drive-login-page.mjs` | `/login` in Chrome, then curl for invalid phone, resend, and operator |
 | `scripts/drive-marketplace.sh` / `drive-marketplace.ts` | Publish and grab plus `psql` |
-| `scripts/drive-photo.sh` / `drive-photo.ts` | Disk photo store |
+| `scripts/drive-photo.sh` / `drive-photo.ts` | S3 photo store via the in-process stub |
 | `scripts/evidence.sh` | List proof files |
 | `scripts/cleanup.sh` | Stop what launch started |
 | `scripts/guard.ts` | Rejects non-local database URLs |
@@ -123,5 +123,5 @@ This proof did not do these CI steps, so they stay unverified:
 - `actions/setup-node` Node 26. This machine's `node -v` was v22.23.5.
 - `npm test` and `npm run build` are CI steps. They are not this skill's drive.
 - `playwright-cli` is what `/.sandcastle/PROJECT.md` names for browser checks. It is not installed. The driver is headless `google-chrome` on a DevTools port. `@playwright/test` is not a dependency and was not added.
-- S3 (`createS3Client` in `app/photos/s3-photo-store.ts`) was not called. There is no local S3 endpoint in this run.
+- Photos went through the in-process S3 stub (`scripts/s3-stub.ts` and `S3PhotoStore`), not a live S3-compatible endpoint.
 - No production database and no `.env` file were used.
