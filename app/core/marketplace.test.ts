@@ -39,6 +39,7 @@ import {
   EXPIRY_REMINDER_LEAD_MS,
   EXPIRY_REMINDER_MAX_ATTEMPTS,
 } from "./marketplace/expiry-reminder";
+import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
 import {
   CATEGORY_ID,
@@ -10702,6 +10703,12 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     await ctx.marketplace.advanceToNow();
 
     expect(ctx.sms.sent).toEqual([]);
+    // 「没有手机号」也算一次没送达：计一次尝试（#1533 决定），只是
+    // 不记 reminderSentAt
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(1);
     expect(
       (await ctx.marketplace.getAssignment(ctx.assignment.id))?.status,
     ).toBe("evidenceSubmitted");
@@ -10756,6 +10763,164 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     ctx.clock.advance(3600_000);
     await ctx.marketplace.advanceToNow();
     expect(inner.sent).toHaveLength(1);
+  });
+
+  it("短信一直失败：同一次提交的验收提醒最多尝试 3 次，第 4 轮起不再调 sendSms，放弃日志只打一次且不带手机号（#1777）", async () => {
+    let sendCalls = 0;
+    const failing: SmsSender = {
+      async sendSms() {
+        sendCalls += 1;
+        throw new Error("sms gateway down");
+      },
+    };
+    const ctx = await submittedAssignment({ sms: failing });
+    const { marketplace, clock, repo, assignment } = ctx;
+    const phone = (await repo.getUser("r1"))?.phone;
+    expect(phone).toBeTruthy();
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBeUndefined();
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 4 轮推进都落在提交后 [60h, 72h) 的提醒窗口内（60h、62h、64h、66h），
+    // 区别只在尝试次数是否已达上限
+    const stepsMs = [
+      ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS,
+      2 * 3600_000,
+      2 * 3600_000,
+      2 * 3600_000,
+    ];
+    const callsPerRound = [1, 1, 1, 0];
+    const attemptsPerRound = [1, 2, 3, 3];
+    for (let round = 0; round < 4; round += 1) {
+      const before = sendCalls;
+      clock.advance(stepsMs[round]);
+      await marketplace.advanceToNow();
+      expect(sendCalls - before).toBe(callsPerRound[round]);
+      expect(
+        (await marketplace.getAssignment(assignment.id))
+          ?.acceptanceReminderAttempts,
+      ).toBe(attemptsPerRound[round]);
+    }
+
+    // 前 3 轮各有 1 条 send failed 日志，第 3 轮记上限时多 1 条放弃
+    // 日志；第 4 轮起跳过条件直接跳过，日志也不再新增
+    expect(error).toHaveBeenCalledTimes(4);
+    const givenUp = `acceptance reminder given up for job ${assignment.jobId} (assignment ${assignment.id}) after ${ACCEPTANCE_REMINDER_MAX_ATTEMPTS} attempts`;
+    expect(
+      error.mock.calls.filter((call) => call.join(" ") === givenUp),
+    ).toHaveLength(1);
+    // 所有 error 日志（含放弃日志）都不带手机号（隐私红线）
+    expect(error.mock.calls.flat().join(" ")).not.toContain(phone);
+    // 仍不记送达时间：放弃这个状态由次数表达，不靠 sentAt
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+    error.mockRestore();
+  });
+
+  it("失败 1 次后下一轮成功：照常记 reminderSentAt，acceptanceReminderAttempts 仍是 1 不清零（回归，#1777）", async () => {
+    const inner = new FakeSmsSender();
+    let failNext = true;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        if (failNext) {
+          failNext = false;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    const { marketplace, clock, assignment } = await submittedAssignment({
+      sms: flaky,
+    });
+
+    // 第 1 轮（提交后 60h）失败：计一次尝试，不记送达时间
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    expect(inner.sent).toEqual([]);
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(1);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+
+    // 第 2 轮（62h）成功：照常记送达时间，次数保留不清零
+    clock.advance(2 * 3600_000);
+    await marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toEqual(clock.now());
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(1);
+
+    // 已记 reminderSentAt：再推进不重复发
+    clock.advance(2 * 3600_000);
+    await marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+  });
+
+  it("Rework 重交后 acceptanceReminderAttempts 清零：新一轮窗口里照常提醒、次数从 1 重新计（#1777）", async () => {
+    let sendCalls = 0;
+    const failing: SmsSender = {
+      async sendSms() {
+        sendCalls += 1;
+        throw new Error("sms gateway down");
+      },
+    };
+    const { marketplace, clock, assignment } = await submittedAssignment({
+      sms: failing,
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 第 1 轮提交的窗口内把次数打满：60h、62h、64h 三轮都失败
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    clock.advance(2 * 3600_000);
+    await marketplace.advanceToNow();
+    clock.advance(2 * 3600_000);
+    await marketplace.advanceToNow();
+    expect(sendCalls).toBe(3);
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(3);
+
+    // 65h 打回后重交：submittedAt 重新起算，次数清零（仓库层写 0 读回无键）
+    clock.advance(3600_000);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
+      note: { text: "Fixed.", lang: "en" },
+    });
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts ?? 0,
+    ).toBe(0);
+
+    // 新一轮窗口（重交后 60h）照常提醒：若没清零，第 4 轮起会被上限挡住
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    expect(sendCalls).toBe(4);
+    expect(
+      (await marketplace.getAssignment(assignment.id))
+        ?.acceptanceReminderAttempts,
+    ).toBe(1);
+    // 两个周期里放弃日志只在第 1 轮打满时出现一次
+    const givenUp = `acceptance reminder given up for job ${assignment.jobId} (assignment ${assignment.id}) after ${ACCEPTANCE_REMINDER_MAX_ATTEMPTS} attempts`;
+    expect(
+      error.mock.calls.filter((call) => call.join(" ") === givenUp),
+    ).toHaveLength(1);
+    error.mockRestore();
   });
 
   it("两条 Assignment 同时到期：第一条的短信发送失败不挡第二条的提醒", async () => {

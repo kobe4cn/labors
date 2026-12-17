@@ -196,6 +196,12 @@ export async function autoAcceptDue(
 }
 
 /**
+ * 提醒尝试上限：连续这么多个推进轮次一条都没送达就放弃，之后的推进
+ * 不再发送（#1533）。不加间隔翻倍，每轮推进最多尝试一次。
+ */
+export const ACCEPTANCE_REMINDER_MAX_ATTEMPTS = 3;
+
+/**
  * 剩 12 小时验收提醒（#104）：advanceToNow 内置规则，在 autoDisputeDue
  * 之后、注入的 dueRules 之前执行。给 72 小时窗口只剩 12 小时仍未处理
  * 的 Assignment 的 Requester 发一条短信，每次提交各发一次；收件人按
@@ -208,6 +214,15 @@ export async function autoAcceptDue(
  * 这一条——不记 reminderSentAt，下次推进仍在窗口内就重试；绝不能让
  * 整次 advanceToNow 抛错，否则会卡住其他提醒、注入的 dueRules
  * （Time Window 过期退款等动钱的规则）和推进时间的保存。
+ *
+ * 尝试次数上限（#1777）：一条都没送达（包括「没有手机号」）也把
+ * acceptanceReminderAttempts 加 1，连续达到上限记为「已放弃」——之后的
+ * 推进在跳过条件处直接跳过，所以放弃日志自然只打一次；成功时不清零，
+ * Rework 重交证据时清零（见 submitCompletionEvidence）。次数与
+ * reminderSentAt 一样经 transitionAssignment / updateAssignmentWhere
+ * 整行覆盖写回，前置条件（status、rejections、variations、disputed）里
+ * 不含这个计数：别的路径若拿着旧快照、在前置条件不变时推进，可能把
+ * 次数写回旧值，最坏的后果是多发一轮提醒，可接受，不在这里修。
  */
 export async function remindDue(
   ctx: MarketplaceContext,
@@ -216,7 +231,13 @@ export async function remindDue(
   const { repo } = ctx;
   for (const current of await repo.listAssignments()) {
     const submittedAt = current.evidence?.submittedAt;
-    if (submittedAt === undefined || !isReminderDue(current, now)) {
+    if (
+      submittedAt === undefined ||
+      !isReminderDue(current, now) ||
+      // 已达尝试上限的 Assignment 放弃，不再发送（次数见下方没送达分支）
+      (current.acceptanceReminderAttempts ?? 0) >=
+        ACCEPTANCE_REMINDER_MAX_ATTEMPTS
+    ) {
       continue;
     }
     // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
@@ -232,6 +253,25 @@ export async function remindDue(
     // （收件人都查不到手机号或全部失败）时不记，下次推进仍在窗口内
     // 就重试。
     if (!sentAny) {
+      // 一条都没送达也计一次尝试：连续达到上限记为「已放弃」。放弃
+      // 日志只在记下上限的这一轮打——之后轮次跳过条件直接跳过这个
+      // Assignment，不会重复打。
+      const attempts = (current.acceptanceReminderAttempts ?? 0) + 1;
+      const updated = await repo.transitionAssignment(
+        { ...current, acceptanceReminderAttempts: attempts },
+        preconditionOf("evidenceSubmitted", current),
+      );
+      // 被验收 / 拒收抢先（返回 undefined）：不给已不在提交状态的
+      // Assignment 计数，也不打放弃日志
+      if (
+        updated !== undefined &&
+        attempts === ACCEPTANCE_REMINDER_MAX_ATTEMPTS
+      ) {
+        // 只写 job / assignment id 与次数：不带手机号（隐私红线）
+        console.error(
+          `acceptance reminder given up for job ${current.jobId} (assignment ${current.id}) after ${ACCEPTANCE_REMINDER_MAX_ATTEMPTS} attempts`,
+        );
+      }
       continue;
     }
     await repo.transitionAssignment(
