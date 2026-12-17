@@ -32,6 +32,7 @@ import {
   NothingToPayError,
   type Marketplace,
 } from "../core/marketplace";
+import { JobNotHideableError } from "../core/marketplace/jobs";
 import {
   PayoutLineAlreadySettledError,
   PayoutLineNotFoundError,
@@ -6342,8 +6343,8 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await repo.updateJob({ ...job, status: "paymentFailed" });
 
     // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester（orgId），
-    // Core 拒绝（抛普通 Error）
-    await expect(b.hideJob(job.id)).rejects.toThrow();
+    // Core 拒绝（JobNotHideableError；不能放过别的异常）
+    await expect(b.hideJob(job.id)).rejects.toBeInstanceOf(JobNotHideableError);
     expect((await marketplace.getJob(job.id))?.hiddenAt).toBeUndefined();
 
     await b.hideJob(job.id, { onBehalfOf: org.id });
