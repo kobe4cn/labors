@@ -9780,6 +9780,84 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "en", "/worker/me");
   });
 
+  // #1907（Auto-Grab Rule 设置页，#1113 拆 3/5）：从「我的」页的链接进
+  // /worker/me/auto-grab；没存过规则时显示默认值（每天上限与间隔取平台
+  // 参数）；勾一个 Category、最低价格 50 保存后出现 role="status" 成功
+  // 提示并回显；每天上限超过平台上限时字段下报错、最低价格保留刚填的值、
+  // 不写库。auto_grab_rules 每次 e2e 开场都会清空，起点是「没存过」。
+  test("Worker Auto-Grab Rule 设置页：默认值、保存成功回显、超平台上限字段报错（#1907）", async () => {
+    const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。
+    await login(page, WORKER_PHONE, "/worker/me");
+    await page.goto("/worker/me");
+    const config = await repo.getAutoGrabConfig();
+
+    // 1. 「我的」页的链接进入本页，看到标题与默认值。
+    const link = page.getByRole("link", { name: "Auto-Grab Rule", exact: true });
+    await expect(link).toHaveAttribute("href", "/worker/me/auto-grab");
+    await link.click();
+    await expect(page).toHaveURL(/\/worker\/me\/auto-grab$/);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Auto-Grab Rule" }),
+    ).toBeVisible();
+    const dailyCap = page.getByLabel("Daily auto-grab cap");
+    const interval = page.getByLabel(
+      "Minimum interval between auto-grabs (minutes)",
+    );
+    const minPrice = page.getByLabel("Minimum Job price (NZ$)");
+    await expect(dailyCap).toHaveValue(String(config.dailyCap));
+    await expect(interval).toHaveValue(String(config.minIntervalMinutes));
+    await expect(minPrice).toHaveValue("0");
+    for (const day of ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]) {
+      await expect(
+        page.getByRole("checkbox", { name: day, exact: true }),
+      ).toBeChecked();
+    }
+    for (const day of ["Saturday", "Sunday"]) {
+      await expect(
+        page.getByRole("checkbox", { name: day, exact: true }),
+      ).not.toBeChecked();
+    }
+    await expect(
+      page.getByRole("radio", { name: "Service area", exact: true }),
+    ).toBeChecked();
+    const gardening = page.locator(
+      'input[name="categoryIds"][value="gardening"]',
+    );
+    await expect(gardening).toHaveCount(1);
+    await expect(page.locator('input[name="categoryIds"]:checked')).toHaveCount(
+      0,
+    );
+
+    // 2. 勾一个 Category、最低价格 50 保存：跳回本页出现成功提示并回显。
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    await gardening.check();
+    await minPrice.fill("50");
+    await save.click();
+    await expect(page).toHaveURL(/\/worker\/me\/auto-grab\?saved=1$/);
+    await expect(page.getByRole("status")).toHaveText("Auto-Grab Rule saved.");
+    await expect(minPrice).toHaveValue("50");
+    await expect(gardening).toBeChecked();
+    // 去掉 ?saved=1 重新打开：值来自库，没有成功提示。
+    await page.goto("/worker/me/auto-grab");
+    await expect(minPrice).toHaveValue("50");
+    await expect(gardening).toBeChecked();
+    await expect(page.getByRole("status")).toHaveCount(0);
+
+    // 3. 每天上限填 99：字段下出现超平台上限的错误，最低价格保留 50。
+    await dailyCap.fill("99");
+    await save.click();
+    await expect(dailyCap).toHaveAttribute("aria-invalid", "true");
+    await expect(dailyCap).toHaveAccessibleDescription(
+      /The daily cap cannot exceed the platform limit\./,
+    );
+    await expect(dailyCap).toHaveValue("99");
+    await expect(minPrice).toHaveValue("50");
+    // 不写库：重新打开仍是平台默认的每天上限。
+    await page.goto("/worker/me/auto-grab");
+    await expect(dailyCap).toHaveValue(String(config.dailyCap));
+  });
+
   // #1306（/worker/me 收款银行账户卡片，ADR 0015）：第三张独立表单。
   // 填户名和账号保存后，卡片只显示户名和掩码、账号输入框清空，整页
   //（含序列化进 <script> 的 loaderData / actionData）不含完整账号的
