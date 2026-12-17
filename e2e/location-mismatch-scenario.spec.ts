@@ -263,29 +263,35 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   // switchLang 在当前文档上造表单 POST /lang 再整页跳回详情（不算直接输
   // 网址）；它在 302 中途就返回，等中文完工表单出现再继续。
   const workerDetailUrl = `/worker/assignments/${assignment.id}`;
-  await switchLang(worker, "zh-CN", workerDetailUrl);
-  const zhSubmit = worker.getByRole("button", { name: "提交完工凭证", exact: true });
-  await expect(zhSubmit).toBeVisible({ timeout: 60_000 });
-  await expect(worker.getByText("拍照", { exact: true })).toBeVisible();
-  await worker
-    .locator('input[name="photos"]')
-    .setInputFiles([PLACEHOLDER_PHOTO, { ...PLACEHOLDER_PHOTO, name: "placeholder-2.png" }]);
-  await worker.locator('textarea[name="note"]').fill("已在现场完成。");
-  await zhSubmit.click();
+  // 用完切回 en（同 Requester / Operator，票面要求），等英文状态徽章出现。
+  try {
+    await switchLang(worker, "zh-CN", workerDetailUrl);
+    const zhSubmit = worker.getByRole("button", { name: "提交完工凭证", exact: true });
+    await expect(zhSubmit).toBeVisible({ timeout: 60_000 });
+    await expect(worker.getByText("拍照", { exact: true })).toBeVisible();
+    await worker
+      .locator('input[name="photos"]')
+      .setInputFiles([PLACEHOLDER_PHOTO, { ...PLACEHOLDER_PHOTO, name: "placeholder-2.png" }]);
+    await worker.locator('textarea[name="note"]').fill("已在现场完成。");
+    await zhSubmit.click();
 
-  // 中文确认框（#1903 落地的实际文案；票面引的「离 Job 地址」实际是
-  // 「离工单地址」）。
-  const zhDialog = worker.getByRole("dialog");
-  await expect(zhDialog).toBeVisible();
-  await expect(zhDialog.getByText("定位偏离", { exact: true })).toBeVisible();
-  await expect(
-    zhDialog.getByText(`你的定位离工单地址约 ${expectedMeters} 米，确认在现场吗？`, {
-      exact: true,
-    }),
-  ).toBeVisible();
-  await zhDialog.getByRole("button", { name: "确认在现场" }).click();
-  await expect(zhSubmit).toHaveCount(0);
-  await statusBadge(worker, "已提交完工凭证");
+    // 中文确认框（#1903 落地的实际文案；票面引的「离 Job 地址」实际是
+    // 「离工单地址」）。
+    const zhDialog = worker.getByRole("dialog");
+    await expect(zhDialog).toBeVisible();
+    await expect(zhDialog.getByText("定位偏离", { exact: true })).toBeVisible();
+    await expect(
+      zhDialog.getByText(`你的定位离工单地址约 ${expectedMeters} 米，确认在现场吗？`, {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await zhDialog.getByRole("button", { name: "确认在现场" }).click();
+    await expect(zhSubmit).toHaveCount(0);
+    await statusBadge(worker, "已提交完工凭证");
+  } finally {
+    await switchLang(worker, "en", workerDetailUrl);
+    await statusBadge(worker, "Evidence submitted");
+  }
 
   // ---- Requester：导航 → 我的 Job → 详情（验收），en 与 zh-CN ----
   const detailUrl = `/requester/jobs/${job.id}`;
