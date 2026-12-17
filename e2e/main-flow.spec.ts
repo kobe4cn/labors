@@ -1944,8 +1944,8 @@ test.describe.serial("主链路", () => {
       return job;
     };
     const hiddenTitle = "E2E 1414 hidden failed job";
-    const recoveredTitle = "E2E 1414 recovered failed job";
-    await failedJob(recoveredTitle);
+    const visibleTitle = "E2E 1414 visible failed job";
+    await failedJob(visibleTitle);
     const hidden = await failedJob(hiddenTitle);
     const rowOf = (title: string) =>
       page.getByRole("table").getByRole("row").filter({ hasText: title });
@@ -1967,8 +1967,8 @@ test.describe.serial("主链路", () => {
     await hideButton.click();
     await page.waitForURL("**/requester/jobs");
     // 先断言未隐藏的那行在（页面已渲染），再断言隐藏的不在。
-    await expect(rowOf(recoveredTitle)).toHaveCount(1);
-    await expect(rowOf(recoveredTitle).getByRole("cell").nth(1)).toContainText(
+    await expect(rowOf(visibleTitle)).toHaveCount(1);
+    await expect(rowOf(visibleTitle).getByRole("cell").nth(1)).toContainText(
       "Payment failed",
     );
     await expect(rowOf(hiddenTitle)).toHaveCount(0);

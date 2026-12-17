@@ -9723,6 +9723,51 @@ describe("/requester/jobs/:jobId action：隐藏支付失败的单（#1414）", 
     expect(payment?.status).toBe("failed");
   });
 
+  // loader 的 canHide（#1414 验收补）：渲染测试把 canHide 直接传进组件，
+  // 这里锁住 loader 的判定本身——只有「paymentFailed 且未隐藏」为 true；
+  // 待付款、open 与已隐藏的支付失败单都是 false。
+  it("loader：canHide 只对未隐藏的支付失败单为 true（待付款、open、已隐藏都是 false）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const canHideOf = async (jobId: string) =>
+      (
+        (await requesterJobDetail.loader(
+          getDetailLoaderArgs(jobId, { Cookie: cookie }),
+        )) as { canHide: boolean }
+      ).canHide;
+
+    const failed = await seedFailedJob();
+    expect(await canHideOf(failed.id)).toBe(true);
+
+    const pending = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Fence painting",
+        description: { text: "Pay first", lang: "en" },
+        price: PRICE,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      },
+      { price: PRICE, fee: FEE },
+    );
+    expect(await canHideOf(pending.id)).toBe(false);
+
+    const open = await publishMyJob(marketplace);
+    expect(await canHideOf(open.id)).toBe(false);
+
+    await requesterJobDetail.action(
+      formActionArgs(failed.id, { intent: "hide" }, { Cookie: cookie }),
+    );
+    expect((await readJob(failed.id))?.hiddenAt).toBeInstanceOf(Date);
+    expect(await canHideOf(failed.id)).toBe(false);
+  });
+
   it("已隐藏的单再 POST：照样 302（幂等），hiddenAt 不变", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
