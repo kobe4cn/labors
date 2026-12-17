@@ -6066,7 +6066,7 @@ export function ecsExecConfigurationViolations(tf: string): string[] {
   for (const cluster of clusters) {
     const body = cluster.body;
     const loggingNone =
-      /execute_command_configuration\s*\{[^{}]*logging\s*=\s*"NONE"/;
+      /execute_command_configuration\s*\{[^{}]*\blogging\s*=\s*"NONE"/;
     if (!loggingNone.test(body)) {
       violations.push(
         `aws_ecs_cluster.${cluster.name}：execute_command_configuration 要显式 logging = "NONE"（不写时默认 DEFAULT，会话按 awslogs 落日志）`,
@@ -6123,6 +6123,18 @@ export function operatorCreateRunbookViolations(section: string): string[] {
     if (!section.includes(needle)) {
       violations.push(`runbook 建运营账号一节缺少「${needle}」`);
     }
+  }
+  // busybox ash 只在启动时读 HISTFILE：进会话后 unset 不起作用，输入照样
+  // 追加进 ~/.ash_history（node:24-alpine 实测），所以要在启动 sh 时置空。
+  if (!section.includes("env HISTFILE= sh")) {
+    violations.push(
+      'runbook 建运营账号一节要用 --command "env HISTFILE= sh" 启动 sh（不写 shell 历史）',
+    );
+  }
+  if (section.includes("unset HISTFILE") && !section.includes("不起作用")) {
+    violations.push(
+      "runbook 建运营账号一节把 unset HISTFILE 当成防护：ash 启动后 unset 不起作用",
+    );
   }
   if (!/不开[^。\n]*会话日志/.test(section)) {
     violations.push("runbook 建运营账号一节要写明不开 ECS Exec 会话日志");
@@ -6352,6 +6364,15 @@ describe("4e 约定坏样例（去掉对应检查就要变红）", () => {
       ].join("\n"),
       operatorCreateRunbookViolations,
       "不开",
+    ],
+    [
+      "runbook 进会话后才 unset HISTFILE（ash 启动后改不了历史文件）",
+      [
+        'aws ecs execute-command --interactive --command "sh"',
+        "进会话后先 unset HISTFILE，再手动输入 CLI。不开 ECS Exec 会话日志，awslogs 收 stdout，CloudTrail 记 RunTask，跑完 stop-task，--enable-execute-command 起任务，sleep 3600，装 Session Manager plugin，需要 ecs:ExecuteCommand。",
+      ].join("\n"),
+      operatorCreateRunbookViolations,
+      "HISTFILE",
     ],
   ])("抓到 %s", (_name, sample, check, needle) => {
     const violations = check(sample);

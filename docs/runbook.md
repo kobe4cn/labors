@@ -547,7 +547,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
    ```sh
    aws ecs wait tasks-running --cluster <ecs_cluster_name> --tasks <task ARN>
    ```
-3. 进容器（`--command` 只给 `sh`），在容器里**手动输入** CLI：
+3. 进容器（`--command` 只给 `env HISTFILE= sh`，不含手机号），在容器里**手动输入** CLI：
 
    ```sh
    aws ecs execute-command \
@@ -555,19 +555,21 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
      --task <task ARN> \
      --container oneoff \
      --interactive \
-     --command "sh"
+     --command "env HISTFILE= sh"
    ```
 
    进入 SSM 会话后再输入（显示名带空格要加引号，成功输出见上文
    「成功」）：
 
    ```sh
-   unset HISTFILE
    cd /app && node build/scheduler/operator-create-cli.js <手机号> <显示名> <finance|general>
    ```
 
-   先 `unset HISTFILE`：容器的 sh 是 busybox ash，交互会话默认把输入写进
-   `~/.ash_history`，不关的话手机号会留在任务的临时存储里直到任务结束。
+   `env HISTFILE= sh`：容器的 sh 是 busybox ash，交互会话每输一行就追加
+   写进 `~/.ash_history`，不关的话手机号会留在任务的临时存储里直到任务
+   结束。ash 只在**启动时**读一次 HISTFILE，进会话后再 `unset HISTFILE`
+   不起作用（node:24-alpine 实测：unset 之后输入照样写进历史文件），所以
+   要在启动 sh 时就把 HISTFILE 设成空。
    `cd /app` 是镜像的 WORKDIR（会话起始目录不一定是它）。输完 `exit`
    退出会话。
 4. 停掉任务：
@@ -583,11 +585,11 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 - 不进 task overrides：`--overrides` 里只有 `sleep`，`describe-tasks`
   看不到 CLI 参数。
 - 不进 CloudTrail：`RunTask` 事件里只有 `sleep`，`ExecuteCommand` 事件里
-  只有 `sh`。
+  只有 `env HISTFILE= sh`。
 - 不进 awslogs：CLI 的成功输出不含手机号（ADR 0013），SSM 会话里手动
   输入的内容也不会打进容器的 stdout 日志。
 - 只出现在运维人员本机终端，以及 SSM 会话的加密通道里：会话日志关着
-  （见下），先 `unset HISTFILE` 也不留 shell 历史；任务停掉后临时存储
+  （见下），sh 用 `env HISTFILE= sh` 启动不写 shell 历史；任务停掉后临时存储
   随任务销毁。
 
 **不开 ECS Exec 会话日志**（CloudWatch / S3 的会话记录）：开了会把会话
