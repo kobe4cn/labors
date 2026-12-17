@@ -42,6 +42,32 @@ S3 照片桶及照片 IAM 用户（3c）。单个资源的设计取舍看各 `.t
 - **变量值**：把 `terraform.tfvars.example` 复制为 `terraform.tfvars`，
   填 `domain_name`、`photo_bucket_name`（全局唯一的桶名）、
   `stripe_publishable_key` 等；敏感值不进仓库。
+- **GitHub environment `production`**（部署 4c）：在仓库
+  Settings → Environments 建名为 `production` 的 environment，把下面这些
+  值配成它的 environment variables（不是 secrets，对照与
+  `.github/workflows/deploy.yml` 头注释一致）；部署角色只信任
+  `repo:<owner>/<repo>:environment:production`（`infra/github-oidc.tf`），
+  environment 名字与 terraform 变量 `github_environment` 不一致时 OIDC
+  登录会被拒。
+
+  | environment variable | 值（terraform output / 填法） |
+  | --- | --- |
+  | `AWS_REGION` | 区域，与 `var.region` 一致（默认 `ap-southeast-6`） |
+  | `AWS_DEPLOY_ROLE_ARN` | `deploy_role_arn` |
+  | `ECR_REPOSITORY_URL` | `ecr_repository_url` |
+  | `ECS_CLUSTER` | `ecs_cluster_name` |
+  | `WEB_SERVICE` | `web_service_name` |
+  | `SCHEDULER_SERVICE` | `scheduler_service_name` |
+  | `ONEOFF_TASK_FAMILY` | `oneoff_task_definition_family` |
+  | `APP_ORIGIN` | `https://<domain_name>`，与 `var.domain_name` 一致 |
+
+  environment 的保护规则由人在同一页面配置，两项都要配：
+  - **Required reviewers**（必需审核人）：部署要人批准。
+  - **Deployment branches and tags** 选 Selected branches，只许 `main`：
+    `workflow_dispatch` 可以选任意分支、跑那个分支上的工作流文本，OIDC
+    信任条件只看 environment 不看分支；不限分支时，推一个改过的工作流到
+    别的分支同样能拿到部署角色。工作流里「只允许从 main 部署」那一步只是
+    提示与兜底。
 
 ## 远端 state 初始化
 
@@ -80,9 +106,12 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    `sms_iam_user_name`、`app_secret_arn`、`alb_dns_name`、
    `ecs_cluster_name`、`web_service_name`、`scheduler_service_name`、
    `oneoff_task_definition_family`。
-4. **构建并推镜像**：把 Web / 调度镜像推到 `ecr_repository_url` 指向的
-   仓库（构建命令见 #1424，注意必须带
-   `--build-arg APP_ORIGIN=https://<你的域名>`）。
+4. **配好部署工作流并推镜像**：构建推镜像走 `.github/workflows/deploy.yml`
+   （部署 4c）：在 GitHub 上手动触发（`production` environment），输入确认
+   字串 `deploy`，工作流用部署角色（OIDC）构建（带
+   `--build-arg APP_ORIGIN=https://<你的域名>`）并推到 `ecr_repository_url`
+   指向的仓库；构建前它会核对三个任务定义里的运行时 `APP_ORIGIN` 与
+   environment var `APP_ORIGIN` 一致，不一致直接失败、不推镜像。
 5. **生成 IAM access key**：在控制台给 `sms_iam_user_name`（短信）和
    `photo_iam_user_name`（照片）两个用户各生成一个 access key。Terraform
    不建 `aws_iam_access_key`——key 会进 state，所以由人生成后只填进
@@ -130,10 +159,14 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
      --force-new-deployment
    ```
 
-8. **跑迁移与建运营账号**：用一次性任务定义（`oneoff_task_definition_family`）
-   在私有子网里 run-task（网络配置用私有子网 + ECS 安全组，`--overrides`
-   的 container `command` 分别跑迁移与建运营账号命令，见 #1424 与
-   #1710；runbook 的「上线配置（#1422）」一节有运行层配置的对照表）。
+8. **跑迁移与建运营账号**：迁移由 `.github/workflows/deploy.yml` 的一次性
+   迁移任务跑（用新镜像注册 oneoff 新版本后 run-task，跑
+   `node build/scheduler/migrate-cli.js`，退出码非 0 即整个部署失败、
+   不更新服务），手动触发工作流即完成。建运营账号命令仍手动跑：用一次性
+   任务定义（`oneoff_task_definition_family`）在私有子网里 run-task
+   （网络配置用私有子网 + ECS 安全组，`--overrides` 的 container
+   `command` 给建运营账号命令，见 #1710；runbook 的「上线配置（#1422）」
+   一节有运行层配置的对照表）。
    同一个任务定义也用来跑恢复后的只读核对：`command` 换成
    `db:restore-check`，run-task 示例与结果查看见 runbook
    「数据库备份与恢复（#1426）」的「连接」一节；也用来跑银行账号密钥轮换
