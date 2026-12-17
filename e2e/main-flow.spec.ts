@@ -12091,6 +12091,10 @@ test.describe.serial("主链路", () => {
     await expect(
       locationCard.getByText("Location Mismatch"),
     ).toHaveCount(0);
+    await fullPageScreenshot(
+      page,
+      "test-results/operator-1902-dispute-location-check-desktop-en.png",
+    );
 
     // zh-CN：同一页两行显示中文估算文案，页面不出现英文 Location
     // Mismatch；finally 里切回 en。切换语言是整页导航：行标签变成
