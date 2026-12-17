@@ -627,8 +627,9 @@ test.describe.serial("主链路", () => {
   // 到不了 action：requireRole 抛 302。文档 POST 是 HTTP 302；.data POST 是
   // 单次抓取，重定向不算错误，HTTP 状态是 202，302 和目标地址在响应体里
   //（"redirect" 描述符）。用独立的未登录 context，不依赖主链路里
-  // requesterPage 当时的登录状态。
-  test("付款方式页：未登录直接 POST 绑定流程跳登录页（#1319）", async ({
+  // requesterPage 当时的登录状态。（#1390：解绑走同一个 action，同样被门禁
+  // 挡下。）
+  test("付款方式页：未登录直接 POST 绑定流程跳登录页（#1319、#1390）", async ({
     browser,
   }) => {
     const path =
