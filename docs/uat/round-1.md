@@ -101,7 +101,7 @@ SEED_PHONE_WORKER_2=+64xxxxxxxxxx
 
 > ⚠️ 不要把开发用的 `.env` 整个拷过来：`PAYMENT_GATEWAY` 和 `*_API_BASE`（`STRIPE_API_BASE`、`ADDRESSFINDER_API_BASE`、`GOOGLE_TRANSLATE_API_BASE`）只给自动化测试的本机桩用（e2e / smoke:prod），UAT 不配；`PAYMENT_GATEWAY` 一旦漏进来，生产模式的调度进程会拒绝启动。
 > 开发环境的 `SESSION_SECRET` 有内置回退值，不用配。
-> 同理，`.env.example` 里的 `APP_ORIGIN` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 本地 dev（含本轮 UAT）也不用配：`APP_ORIGIN` 不配时回退到请求的 origin，`BANK_ACCOUNT_ENCRYPTION_KEYS` 不配时 dev 回退到仓库里的开发密钥。生产环境（含 `npm run scheduler` 跑的构建产物，见第 5 节）两个仍然必填。
+> 同理，`.env.example` 里的 `APP_ORIGIN` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 本地 dev（含本轮 UAT）也不用配：`APP_ORIGIN` 不配时回退到请求的 origin，`BANK_ACCOUNT_ENCRYPTION_KEYS` 不配时 dev 回退到仓库里的开发密钥。生产 Web 两个都必填；`npm run scheduler` 跑的构建产物按生产判定，必须配 `BANK_ACCOUNT_ENCRYPTION_KEYS`（不需要 `APP_ORIGIN`，见第 5 节）。
 
 ## 3. 建表、建测试账号、灌演示数据
 
