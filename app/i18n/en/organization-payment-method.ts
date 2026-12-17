@@ -29,6 +29,10 @@ export default {
   "organizationPaymentMethod.removeSuccess": "Payment method removed.",
   "organizationPaymentMethod.paymentMethodChanged":
     "Payment method was changed. Please refresh and try again.",
+  // #1923：绑定的幂等冲突（409）与命令层 / 网关拒绝（bindFailed）都留在
+  // 本页提示，不再跳错误页。
+  "organizationPaymentMethod.retryLater":
+    "Another request is in progress. Please try again later.",
   "organizationPaymentMethod.bindFailed":
     "Could not save payment method. Please check your details and try again.",
 } as const;
