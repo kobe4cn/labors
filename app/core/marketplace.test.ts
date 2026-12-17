@@ -6325,6 +6325,75 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     ]);
   });
 
+  // 重复请求由状态转移拒绝（#1851）：抛错、状态与已存数据不变，也不给
+  // Requester 再发一次通知。
+  it("重复 checkIn 被拒：状态与 Before Photo 不变，不重复通知 Requester", async () => {
+    const { marketplace, repo, notifier, assignment } = await grabbedAssignment();
+    // advanceToNow 的提醒要查 Requester 的手机号（#104），r1 得是真实用户
+    await repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    const notificationsBefore = notifier.items.filter(
+      (n) => n.userId === "r1",
+    ).length;
+
+    await expect(
+      marketplace.checkIn("w1", assignment.id, {
+        beforePhotos: [withCapture("another-before-photo")],
+      }),
+    ).rejects.toThrow(/cannot be checked in/);
+
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.status).toBe("checkedIn");
+    expect(stored?.beforePhotoRefs).toEqual(["photo-1"]);
+    expect(notifier.items.filter((n) => n.userId === "r1")).toHaveLength(
+      notificationsBefore,
+    );
+  });
+
+  it("重复 submitCompletionEvidence 被拒：状态与已存凭证不变，不重复通知 Requester", async () => {
+    const { marketplace, repo, notifier, clock, assignment } =
+      await grabbedAssignment();
+    await repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    clock.advance(60 * 1000);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.status).toBe("evidenceSubmitted");
+    const notificationsBefore = notifier.items.filter(
+      (n) => n.userId === "r1",
+    ).length;
+
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: [withCapture("more-photo-1"), withCapture("more-photo-2")],
+        note: { text: "Second submission.", lang: "en" },
+      }),
+    ).rejects.toThrow(/cannot receive completion evidence/);
+
+    const after = await repo.getAssignment(assignment.id);
+    expect(after?.status).toBe("evidenceSubmitted");
+    // 已存凭证（照片、拍摄时间、说明）原样不动。
+    expect(after?.evidence).toEqual(stored?.evidence);
+    expect(notifier.items.filter((n) => n.userId === "r1")).toHaveLength(
+      notificationsBefore,
+    );
+  });
+
   it("通知写入失败不影响提交凭证：状态照常推进到 evidenceSubmitted，错误只记一条日志且不带错误文本（#536）", async () => {
     // 从 Grab 起就用会失败的 Notifier：两步的通知都失败，主流程不受影响
     const { marketplace, clock, assignment } = await grabbedAssignment({

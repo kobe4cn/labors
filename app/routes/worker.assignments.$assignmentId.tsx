@@ -1166,11 +1166,16 @@ function writeCapturedAtFields(form: HTMLFormElement) {
  * 不支持、10 秒内拿不到——#1403 请求带 timeout 另有兜底定时器，权限框
  * 被忽略时按未提供定位提交）时不写、照常提交（#40 人工确认：视为
  * 「未提供定位」）。隐藏字段不预填默认值，每次采集前先清空（防 400
- * 重交带上次的旧坐标）。采集期间禁用提交按钮，防双击。
+ * 重交带上次的旧坐标）。采集期间和提交请求进行中（React Router 的
+ * navigation 不在 idle）都禁用提交按钮，防双击与重复提交。
  *
  * 采集完用 requestSubmit 重发：它同样会走本组件的 onSubmit——没有标记的
  * 话会再次 preventDefault、再次采集，死循环卡在「采集中」。resubmitRef
  * 只放行我们自己触发的这一次（用户下次提交重新采集，比如 400 改完重交）。
+ * requestSubmit 会被浏览器表单校验拦下（比如采集期间必填项被清空），
+ * 那次 onSubmit 不会跑、复位不会发生，所以调用返回后立刻复位——校验
+ * 放行时 onSubmit 里已经复位过，这里再复位是幂等的；不复位的话标记
+ * 停在 true，下一次提交会绕过采集、带着旧坐标或空坐标直接提交。
  */
 function GeoLocatingForm({
   intent,
@@ -1191,6 +1196,7 @@ function GeoLocatingForm({
   hint?: string;
 }) {
   const [locating, setLocating] = useState(false);
+  const navigation = useNavigation();
   const resubmitRef = useRef(false);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -1238,6 +1244,8 @@ function GeoLocatingForm({
       setLocating(false);
       resubmitRef.current = true;
       form.requestSubmit();
+      // 校验拦下时 onSubmit 不跑，复位要放在调用之后（见组件注释）。
+      resubmitRef.current = false;
     });
   };
 
@@ -1259,7 +1267,10 @@ function GeoLocatingForm({
       {hint !== undefined && (
         <p className="text-[13px] text-muted-foreground">{hint}</p>
       )}
-      <Button type="submit" disabled={locating || submitDisabled}>
+      <Button
+        type="submit"
+        disabled={locating || submitDisabled || navigation.state !== "idle"}
+      >
         {locating ? locatingLabel : submitLabel}
       </Button>
     </Form>

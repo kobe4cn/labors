@@ -4876,6 +4876,191 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 提交健壮性（#1851 验收 1）：采集回调里的 requestSubmit 被浏览器表单
+  // 校验拦下时（定位期间必填说明被清空），onSubmit 不会跑、标记复位不会
+  // 发生——不复位的话标记停在 true，下一次提交绕过采集、带着上一次的
+  // 旧坐标直接提交。独立新工单（自己的 checkedIn 单），新开一个同
+  // context 的页面（共享 worker-1 登录态）。定位桩把成功回调存起来由
+  // 测试触发（真实 API 总是异步回调，同步回调里 requestSubmit 会被
+  // 忽略），第 1 次给 A 坐标、第 2 次给 B 坐标。
+  test("完工表单校验拦下 requestSubmit 后，下一次提交重新采集定位（#1851）", async () => {
+    const page = await workerPage!.context().newPage();
+    try {
+      await page.addInitScript(() => {
+        // Playwright 拿不到带文件的 multipart 请求体（postDataBuffer 为
+        // null），所以在页面里包一层 fetch，记下每次提交的 location.lat。
+        const seen: (string | null)[] = [];
+        (window as unknown as { __locationLats: typeof seen }).__locationLats =
+          seen;
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          // React Router 提交时传的是带 FormData 请求体的 Request。
+          if (input instanceof Request && input.method === "POST") {
+            const lat = (await input.clone().formData()).get("location.lat");
+            seen.push(typeof lat === "string" ? lat : null);
+          }
+          return originalFetch(input, init);
+        };
+        type Fix = { latitude: number; longitude: number; accuracy: number };
+        const coordsByCall: Record<number, Fix> = {
+          1: { latitude: -36.85, longitude: 174.76, accuracy: 12 },
+          2: { latitude: -36.86, longitude: 174.77, accuracy: 15 },
+        };
+        const w = window as unknown as {
+          __geoCalls: number;
+          __releaseGeo: () => void;
+        };
+        w.__geoCalls = 0;
+        let pending: (() => void) | null = null;
+        w.__releaseGeo = () => {
+          const fire = pending;
+          pending = null;
+          fire?.();
+        };
+        Object.defineProperty(Navigator.prototype, "geolocation", {
+          configurable: true,
+          get: () => ({
+            getCurrentPosition(success: PositionCallback) {
+              const call = ++w.__geoCalls;
+              // 回调挂起等测试放行：放行前先把必填说明清空，让接下来的
+              // requestSubmit 被浏览器校验拦下。
+              pending = () =>
+                success({
+                  coords: coordsByCall[call],
+                  timestamp: Date.now(),
+                } as GeolocationPosition);
+            },
+          }),
+        });
+      });
+
+      const retryJob = await publishE2eJob(
+        "requester-1",
+        "E2E resubmit location job",
+      );
+      const retryAssignment = await grabAndCheckIn("worker-1", retryJob.id);
+      await page.goto(`/worker/assignments/${retryAssignment.id}`);
+
+      const geoCalls = () =>
+        page.evaluate(
+          () => (window as unknown as { __geoCalls: number }).__geoCalls,
+        );
+      const submittedLats = () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __locationLats: (string | null)[] })
+              .__locationLats,
+        );
+      const releaseGeo = () =>
+        page.evaluate(() =>
+          (window as unknown as { __releaseGeo: () => void }).__releaseGeo(),
+        );
+
+      // 动文件控件前等 hydrate 翻面：翻面前的原生 input 上设的文件会在
+      // 翻面重建后整个丢掉（写法同 #1403 用例）。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+
+      // 1. 表单填好（说明必填）点提交：第 1 次采集开始，成功回调挂起。
+      await page.locator('input[name="photos"]').setInputFiles([
+        PLACEHOLDER_PHOTO,
+        PLACEHOLDER_PHOTO,
+      ]);
+      await page.locator('textarea[name="note"]').fill("First attempt.");
+      await page.getByRole("button", { name: "Submit evidence" }).click();
+      await expect.poll(geoCalls).toBe(1);
+
+      // 2. 定位挂起期间清空说明再放行：requestSubmit 被浏览器校验拦下，
+      //    这次提交根本不会发出（POST 记录保持为空），按钮回到可用。
+      await page.locator('textarea[name="note"]').fill("");
+      await releaseGeo();
+      await page.waitForTimeout(500);
+      expect(await submittedLats()).toEqual([]);
+      await expect(
+        page.getByRole("button", { name: "Submit evidence" }),
+      ).toBeEnabled();
+
+      // 3. 补回说明、只带 1 张照片（少于 Category 最少 2 张，#405）再点
+      //    提交：重新采集（第 2 次），放行后带着新坐标发出这一次 POST——
+      //    第一次的旧坐标不得出现，也只发出这一次 POST。服务端按
+      //    tooFewPhotos 打回 400，状态留在 checkedIn（收尾把整单取消，
+      //    withdrawn 不计入后面收入页的锁定中统计）。
+      await page
+        .locator('textarea[name="note"]')
+        .fill("Resubmitted with a fresh location.");
+      await page
+        .locator('input[name="photos"]')
+        .setInputFiles([PLACEHOLDER_PHOTO]);
+      await page.getByRole("button", { name: "Submit evidence" }).click();
+      await expect.poll(geoCalls).toBe(2);
+      await releaseGeo();
+      await expect.poll(submittedLats).toEqual(["-36.86"]);
+      await expect(
+        page.getByText(
+          "Not enough photos. Please retake them following this category's requirements.",
+        ),
+      ).toBeVisible();
+      await cancelE2eJob("requester-1", retryJob.id);
+    } finally {
+      await page.close();
+    }
+  });
+
+  // 提交健壮性（#1851 验收 2）：POST 还没返回（React Router 的
+  // navigation 不在 idle）时提交按钮必须保持 disabled——只禁用「采集中」
+  // 不够，采集结束到请求返回之间会重新可点。拦 .data POST 延迟放行来
+  // 制造进行中的窗口：独立新工单（自己的 grabbed 单），点签到前先把
+  // Time Window 挪近（#1619，不挪按钮置灰）。
+  test("签到提交进行中按钮 disabled，放行后推进到完工表单（#1851）", async () => {
+    const page = await workerPage!.context().newPage();
+    // 第一个 .data 请求挂起等测试放行，之后的请求直通（放行后的
+    // promise 已 resolve）。
+    let requestArrived = false;
+    let release!: () => void;
+    const releaseRequest = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route("**/*.data", async (route) => {
+      requestArrived = true;
+      await releaseRequest;
+      await route.continue();
+    });
+    try {
+      const gateJob = await publishE2eJob("requester-1", "E2E submit gate job");
+      const gateAssignment = await grab("worker-1", gateJob.id);
+      await moveJobStartToSoon(gateJob.id);
+      await page.goto(`/worker/assignments/${gateAssignment.id}`);
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page
+        .locator('input[name="photo"]')
+        .setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+      const checkInButton = page.getByRole("button", {
+        name: "Check in",
+        exact: true,
+      });
+      await expect(checkInButton).toHaveCount(1);
+      await expect(checkInButton).toBeEnabled();
+      await checkInButton.click();
+
+      // POST 已到路由层（定位已结束、请求进行中）：按钮 disabled 且在
+      // 挂起窗口内保持 disabled。
+      await expect.poll(() => requestArrived).toBe(true);
+      await expect(checkInButton).toBeDisabled();
+      await page.waitForTimeout(300);
+      await expect(checkInButton).toBeDisabled();
+      release();
+
+      // 放行后请求完成，页面推进到完工表单（签到后的下一状态）。
+      await expect(
+        page.getByRole("button", { name: "Submit evidence" }),
+      ).toBeVisible();
+      // 收尾把整单取消：assignment 转 withdrawn（不带 abandonedAt，不算
+      // 放弃），locked-in 统计与后面的收入页用例不受影响。
+      await cancelE2eJob("requester-1", gateJob.id);
+    } finally {
+      await page.close();
+    }
+  });
+
   // Worker 在 UI 上提出 Variation、Requester 批准 / 拒绝（#399 / #602）：
   // 独立新工单（自己的 checkedIn 单，不动主链路的 assignmentId；本测试
   // 收尾把 Variation 批准 / 拒绝掉，不在主链上留 pending 卡住完工提交）。
