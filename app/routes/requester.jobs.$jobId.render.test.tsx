@@ -33,6 +33,11 @@ const DETAIL_BASE = {
   status: "open" as BadgeStatus,
   // 送货类 Job：checkedIn 的徽章换取货文案（#958 拆 3）。
   isDelivery: false,
+  // #1890 拆 1/2 loader 新增：拼好的取货 / 送达地址行（坐标数值不出
+  // loader，ADR 0017）；非送货类 dropoffAddress 固定 null。默认没有
+  // 地址（地址卡不渲染），要地址卡的用例自己带值。
+  pickupAddress: null as string | null,
+  dropoffAddress: null as string | null,
   timeWindowText: "9 Jan 2027, 9:00 am – 11:00 am",
   jobPriceCents: 12000,
   serviceFeeCents: 900,
@@ -309,6 +314,15 @@ function cardContents(html: string): string[] {
   return parts.slice(1);
 }
 
+/** 地址卡（#1890 拆 1/2）里的行：标签（<p> 开头的字典文案）与紧随
+ *  <span> 里的地址值成对返回。按行断言标签与值，不做全页子串匹配
+ * （#1101）；只对筛出来的地址卡段用，整页上会误配别的卡的行。 */
+function addressRows(card: string): string[][] {
+  return [
+    ...card.matchAll(/<p[^>]*>([^<]*)<span[^>]*>([^<]*)<\/span><\/p>/g),
+  ].map((m) => [m[1]!, m[2]!]);
+}
+
 /** 验收卡（#239）：含验收标题的那段 Card——定位核对行在照片两栏里，
  * 按 Card 段断言，避免别的区块碰巧出现同样的词（#1101：否定断言之前
  * 先确认目标存在）。 */
@@ -361,6 +375,52 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
     expect(html).toContain("Waiting for a worker");
     expect(html).toContain("9 Jan 2027, 9:00 am – 11:00 am");
     expect(html).toContain("Time Window");
+  });
+
+  // 地址卡（#1890 拆 1/2）：在时间窗口卡下面，送货单取货 + 送达两行；
+  // 坐标数值不出 loader（ADR 0017），渲染测试喂 loaderData 本就不带，
+  // 真正锁住坐标的是 loader 测试里的 JSON 断言。
+  it("送货单在时间窗口卡后面显示地址卡：取货与送达两行，一行一个标签一个值", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      isDelivery: true,
+      pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
+      dropoffAddress: "8 Queen Street, Auckland Central, Auckland, 1010",
+    });
+
+    // 地址卡存在且唯一，且排在时间窗口卡之后（#1101：否定断言之前
+    // 先确认目标存在且唯一）。
+    const cards = cardContents(html);
+    const addressCards = cards.filter((card) =>
+      card.includes("Pick-up address"),
+    );
+    expect(addressCards).toHaveLength(1);
+    expect(
+      cards.findIndex((card) => card.includes("Time Window")),
+    ).toBeLessThan(cards.findIndex((card) => card.includes("Pick-up address")));
+
+    // 按行断言：标签是字典文案，值是拼好的四字段地址行。
+    expect(addressRows(addressCards[0]!)).toEqual([
+      ["Pick-up address", "12 Main Street, Parnell, Auckland, 1010"],
+      ["Drop-off address", "8 Queen Street, Auckland Central, Auckland, 1010"],
+    ]);
+  });
+
+  it("非送货单只有取货地址一行，没有送达这一行", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
+    });
+
+    // 先确认地址卡存在且唯一，再做否定断言（#1101）。
+    const addressCards = cardContents(html).filter((card) =>
+      card.includes("Pick-up address"),
+    );
+    expect(addressCards).toHaveLength(1);
+    expect(addressRows(addressCards[0]!)).toEqual([
+      ["Pick-up address", "12 Main Street, Parnell, Auckland, 1010"],
+    ]);
+    expect(addressCards[0]).not.toContain("Drop-off address");
   });
 
   it("标题旁的徽章是 Requester 视角的文字，不再是「Open」（#159）", () => {
@@ -480,6 +540,42 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+
+  // 地址卡（#1890 拆 1/2，同 en 的用例）：标签用 zh-CN 文案；地址值
+  // 是数据不是文案，两种语言同形。
+  it("送货单显示取货地址与送达地址两行，非送货单只有取货一行", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        isDelivery: true,
+        pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
+        dropoffAddress: "8 Queen Street, Auckland Central, Auckland, 1010",
+      },
+      "zh-CN",
+    );
+
+    const addressCards = cardContents(html).filter((card) =>
+      card.includes("取货地址"),
+    );
+    expect(addressCards).toHaveLength(1);
+    expect(addressRows(addressCards[0]!)).toEqual([
+      ["取货地址", "12 Main Street, Parnell, Auckland, 1010"],
+      ["送达地址", "8 Queen Street, Auckland Central, Auckland, 1010"],
+    ]);
+
+    const nonDelivery = renderDetail(
+      {
+        ...DETAIL,
+        pickupAddress: "12 Main Street, Parnell, Auckland, 1010",
+      },
+      "zh-CN",
+    );
+    const nonDeliveryCards = cardContents(nonDelivery).filter((card) =>
+      card.includes("取货地址"),
+    );
+    expect(nonDeliveryCards).toHaveLength(1);
+    expect(nonDeliveryCards[0]).not.toContain("送达地址");
   });
 
   // #1259：被打回（rejected）的徽章是「被打回」；「已拒绝」只留给 Variation 被拒。

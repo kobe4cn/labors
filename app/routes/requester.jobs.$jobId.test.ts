@@ -511,6 +511,114 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
     expect(data.serviceFeeCents).toBe(900);
   });
 
+  // #1890 拆 1/2：地址行按四字段顺序拼好下发；坐标数值是隐私数据
+  //（ADR 0017），连 JSON 序列化后的 loader 返回值里都不能出现——
+  // 页面 HTML 与 .data 都由它序列化而来，锁住这里就锁住了两处。
+  it("送货单下发拼好的取货与送达地址，返回值 JSON 里没有该单的四个坐标数值", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const delivery = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Fridge delivery",
+      description: { text: "Deliver a fridge", lang: "en" },
+      price: 20000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((category) => category.id === "delivery")!,
+      ),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Parnell",
+      addressCity: "Auckland",
+      addressPostcode: "1010",
+      dropoffStreet: "8 Queen Street",
+      dropoffSuburb: "Auckland Central",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1010",
+      // 坐标取不易撞的值：验收区照片水印会带 Worker 的定位数值（别的
+      // 值），这里只断言本单自己的四个坐标（不上传验收照片，水印根本
+      // 不出现，断言更干净）。
+      addressLat: -36.912345,
+      addressLng: 174.678901,
+      dropoffLat: -36.851234,
+      dropoffLng: 174.763321,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await requesterJobDetail.loader(
+      getDetailLoaderArgs(delivery.id, { Cookie: cookie }),
+    );
+    const view = data as {
+      pickupAddress: string | null;
+      dropoffAddress: string | null;
+    };
+
+    expect(view.pickupAddress).toBe("12 Main Street, Parnell, Auckland, 1010");
+    expect(view.dropoffAddress).toBe(
+      "8 Queen Street, Auckland Central, Auckland, 1010",
+    );
+    const serialized = JSON.stringify(data);
+    expect(serialized).not.toContain("-36.912345");
+    expect(serialized).not.toContain("174.678901");
+    expect(serialized).not.toContain("-36.851234");
+    expect(serialized).not.toContain("174.763321");
+  });
+
+  it("非送货单下发取货地址，送达地址固定 null", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    // seedOpenJob 建的是 general-repair 快照的单，地址四字段齐全
+    //（Mt Wellington），没有送货列。
+    const mine = await seedOpenJob(repo);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const view = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(mine.id, { Cookie: cookie }),
+    )) as { pickupAddress: string | null; dropoffAddress: string | null };
+
+    expect(view.pickupAddress).toBe(
+      "12 Main Street, Mt Wellington, Auckland, 1060",
+    );
+    expect(view.dropoffAddress).toBeNull();
+  });
+
+  it("地址缺个别字段时跳过该列，不出现悬空逗号", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const partial = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Shelf assembly",
+      description: { text: "Assemble a shelf", lang: "en" },
+      price: 8000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      // 故意缺 Suburb（写入侧保证四列齐全，这里钉住拼接函数的防御：
+      // 少一列也不出 , , 或行首行尾逗号）。
+      addressStreet: "3 Harbour Road",
+      addressCity: "Wellington",
+      addressPostcode: "6011",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const view = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(partial.id, { Cookie: cookie }),
+    )) as { pickupAddress: string | null; dropoffAddress: string | null };
+
+    expect(view.pickupAddress).toBe("3 Harbour Road, Wellington, 6011");
+    expect(view.dropoffAddress).toBeNull();
+  });
+
   it("状态取 Assignment 的 status（有 Assignment 时优先于 Job.status）", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const mine = await seedMyJob(workerRouteState.repo!);
