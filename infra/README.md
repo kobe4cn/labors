@@ -136,7 +136,8 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    #1710；runbook 的「上线配置（#1422）」一节有运行层配置的对照表）。
    同一个任务定义也用来跑恢复后的只读核对：`command` 换成
    `db:restore-check`，run-task 示例与结果查看见 runbook
-   「数据库备份与恢复（#1426）」的「连接」一节。
+   「数据库备份与恢复（#1426）」的「连接」一节；也用来跑银行账号密钥轮换
+   `db:reencrypt-bank-accounts`，见 runbook「Worker 银行账号加密」。
 9. **域名指向**：把域名 CNAME 到 `alb_dns_name` 输出。
 
 ### DATABASE_URL 与 TLS

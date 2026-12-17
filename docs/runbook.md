@@ -1136,47 +1136,51 @@ Worker 收款银行账号的完整账号存在 `worker_bank_accounts` 的密文�
 npm run db:reencrypt-bank-accounts
 ```
 
-- **在哪个环境、怎么执行**：同「定位保存期限清理」一节——在带开发依赖的
-  仓库检出里执行（`npm ci` 之后），`DATABASE_URL` 指向目标库；对生产库
-  连接串要带 `?sslmode=no-verify`（拼法见 `infra/README.md`
-  「DATABASE_URL 与 TLS」）。执行**必须**带 `NODE_ENV=production`，并把生产的
-  `BANK_ACCOUNT_ENCRYPTION_KEYS` 放进环境变量：不是生产模式时，密钥没配
-  会静默退回仓库里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，
-  生产 Web 之后读这些行会整批解密失败、卡住打款。`DATABASE_URL` 和
-  `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读仓库检出里的 `.env`，不要
-  依赖它，执行前先确认指向的是哪个库、用的是哪组密钥。Web 进程和调度进程
-  都不跑它。
-
-  **生产库目前还没有执行通路**：RDS 不对公网开放、安全组只放行 ECS 任务
-  （`infra/rds.tf`、`infra/security-groups.tf`），仓库里没有堡垒机或 SSM
-  端口转发；生产镜像又不含 `tsx` 和 `app/` 源码，oneoff 任务也跑不了这条
-  CLI。在 #1759 补上执行通路之前，下面的命令以及「密钥轮换」第 4、5 步
-  对生产库照做不了——不要为此临时放开 RDS 的公网访问或安全组。
-
-  生产密钥**不要在命令行明文写**（会进 shell 历史）：用
-  `secret_admin_principal_arns` 名单里的运维身份登录 AWS，从 Secrets
-  Manager 取一次 secret 的 JSON，两把「钥匙」都用 `jq` 拆出来进环境变量，
-  值不落参数、不落终端：
+- **在哪个环境、怎么执行**：生产用一次性任务（`oneoff_task_definition_family`）
+  run-task（RDS 安全组只放行 ECS 任务，不要为此临时放开 RDS 的公网访问或
+  安全组）。`--overrides` 的 container `command` 写
+  `["node", "build/scheduler/reencrypt-bank-accounts-cli.js"]`——CLI 不读
+  argv，不带参数。完整可复制的命令（占位符照 `infra/outputs.tf` 的输出
+  填，网络配置同「数据库备份与恢复（#1426）」的「连接：一次性任务跑
+  `db:restore-check`」一节）：
 
   ```sh
-  (
-    SECRET_JSON="$(aws secretsmanager get-secret-value \
-      --secret-id <app_secret_arn> \
-      --query SecretString --output text)"
-    DATABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.DATABASE_URL')" \
-    BANK_ACCOUNT_ENCRYPTION_KEYS="$(printf '%s' "$SECRET_JSON" | jq -r '.BANK_ACCOUNT_ENCRYPTION_KEYS')" \
-    NODE_ENV=production npm run db:reencrypt-bank-accounts
-  )
+  aws ecs run-task \
+    --cluster <ecs_cluster_name> \
+    --task-definition <oneoff_task_definition_family> \
+    --launch-type FARGATE \
+    --network-configuration 'awsvpcConfiguration={subnets=[<private_subnet_ids 输出，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}' \
+    --overrides '{
+      "containerOverrides": [
+        {
+          "name": "oneoff",
+          "command": ["node", "build/scheduler/reencrypt-bank-accounts-cli.js"]
+        }
+      ]
+    }'
   ```
 
-  （包在子 shell 里，`SECRET_JSON` 跑完就随子 shell 消失，不留在当前
-  shell。bash / zsh 语法；fish 用户先进 `bash` 再执行。secret 里的
-  `DATABASE_URL` 值本身应已带 `?sslmode=no-verify`——上线配置时按
-  `infra/README.md`「DATABASE_URL 与 TLS」拼进去的，取出来原样用。）
+  `DATABASE_URL` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 由任务定义从 app secret
+  注入，`NODE_ENV=production` 来自任务定义的 `app_environment`：
+  **不要**在 `--overrides` 的 `environment` 里覆盖这三项，也不要把它们的
+  值写进命令行。secret 里的 `DATABASE_URL` 值本身应已带
+  `?sslmode=no-verify`——上线配置时按 `infra/README.md`
+  「DATABASE_URL 与 TLS」拼进去的，任务原样注入、原样用。看日志
+  （CloudWatch 日志组 `/<project>/<environment>/scheduler` 的
+  `oneoff/oneoff/<任务 id>` 流）与任务起不来时看 `stoppedReason`，照
+  「连接」一节的「看结果」与排查办法。
 
-  （`<app_secret_arn>` 是 `terraform output app_secret_arn`，secret 名字
-  是 `${project}/${environment}/app`；名单外的身份会被
-  `infra/secrets.tf` 的 resource policy Deny。）
+  执行**必须**带 `NODE_ENV=production`，并把生产的
+  `BANK_ACCOUNT_ENCRYPTION_KEYS` 放进环境变量：不是生产模式时，密钥没配
+  会静默退回仓库里公开的开发回退密钥，脚本照样「轮换成功」、退出码 0，
+  生产 Web 之后读这些行会整批解密失败、卡住打款。一次性任务里这三项已由
+  任务定义和 secret 固定；开发库先 `npm run build`（或只
+  `npx vite build -c vite.scheduler.config.ts`）再跑
+  `npm run db:reencrypt-bank-accounts`——跑的是打包产物
+  `build/scheduler/reencrypt-bank-accounts-cli.js`，`DATABASE_URL` 指向
+  目标库，`DATABASE_URL` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 没设时都会读
+  仓库检出里的 `.env`，不要依赖它，执行前先确认指向的是哪个库、用的是
+  哪组密钥。Web 进程和调度进程都不跑它。
 
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
@@ -1215,9 +1219,7 @@ npm run db:reencrypt-bank-accounts
 
    （连接串和密钥用 `read -s` 读入再 `export`，输入不回显、不进 shell
    历史；生产连接串输入时要带 `?sslmode=no-verify`（拼法见
-   `infra/README.md`「DATABASE_URL 与 TLS」）；或者照上面「在哪个环境、
-   怎么执行」的 Secrets Manager 片段从密钥管理导出成环境变量，不要写在
-   命令行上。）
+   `infra/README.md`「DATABASE_URL 与 TLS」）。）
 
    旧版本的输出是 `已回填 x 行，已轮换 y 行，失败 z 行`。失败数不为 0 时
    先按旧版本的 runbook 修正失败行再重跑。
@@ -1306,7 +1308,7 @@ PGOPTIONS="-c lock_timeout=5s" npm run db:migrate
    `payout_lines`：用 `5043ea18`（即 `c3e6e08e^`，含 #1721 的回填；当前
    版本已随 `0067` 去掉回填，更早的版本又不认识这张表）。执行环境同
    「部署 0063 之前」第 2 步（取 `5043ea18` 的检出、`npm ci`、连接串和
-   密钥用 `read -s` 读入或照「在哪个环境、怎么执行」从密钥管理导出、带
+   密钥用 `read -s` 读入、带
    `NODE_ENV=production`），不重复。旧版 CLI 认识明文列、按它回填，所以
    必须在 `0067` 删列**之前**跑。滚动部署期间旧实例新建的行可能只写了
    明文、漏了密文，重跑可以补上——回填是幂等的，已经有当前版本密文的行
@@ -1524,13 +1526,26 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    `STABLE`。分两次部署是因为滚动部署时新旧任务并存：一步到位的话，新
    任务按新版本加密写入的行，旧任务手里没有新密钥，读不了；第 2 步先让
    所有任务都能解新版本，这个窗口就没有了。
-4. 带 `NODE_ENV=production` 和新的密钥列表跑
-   `npm run db:reencrypt-bank-accounts`（取密钥照上面「在哪个环境、怎么
-   执行」的 `jq` 命令；生产目前没有执行通路，见那一节和 #1759）：密文
-   版本不是当前版本的行先解密密文、再用当前密钥重新加密，同时重写掩码。
+4. 带新的密钥列表跑 `db:reencrypt-bank-accounts`（生产照上面「在哪个环境、
+   怎么执行」用一次性任务 run-task）：密文版本不是当前版本的行先解密
+   密文、再用当前密钥重新加密，同时重写掩码。
 5. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
    账号密文，轮换 CLI 已一并覆盖（#1721）；只查 `worker_bank_accounts`
-   就删旧密钥，打款批次里没轮换到的行会再也解不开）：
+   就删旧密钥，打款批次里没轮换到的行会再也解不开）：照「数据库备份与
+   恢复（#1426）」的「连接：一次性任务跑 `db:restore-check`」一节，用
+   一次性任务跑 `db:restore-check --host <数据库 endpoint> --key-version
+   <N>`（`N` 是第 1 步的新版本号），看输出最后一节 `== 旧版本行数 ==`：
+   每行一条 JSON，`payout_lines` 在前、`worker_bank_accounts` 在后，
+   `count` 是字符串，两条都是 `"0"` 才进第 6 步删旧密钥：
+
+   ```text
+   == 旧版本行数 ==
+   {"t":"payout_lines","count":"0"}
+   {"t":"worker_bank_accounts","count":"0"}
+   ```
+
+   与 SQL 的对应关系留作对照（不在任务上跑 psql——镜像里没有；要手工
+   核对时才在能连库的环境跑）：
 
    ```sql
    SELECT count(*) FROM worker_bank_accounts
@@ -1640,7 +1655,9 @@ WHERE account_number_masked !~ '^[0-9]{2}-•{4}-•{5}[0-9]{2}-[0-9]{2}$';
 解不开，`listWorkerBankAccountsForPayout` 会**整批**抛
 「银行账号解密失败：密钥不对、密文被篡改，或不属于这个 Worker」。处理
 办法和轮换一样：把回退密钥留在密钥列表后面，再跑一次
-`npm run db:reencrypt-bank-accounts`，跑完确认旧版本行数为 0 后删掉它。
+`npm run db:reencrypt-bank-accounts`（跑的是打包产物，先 `npm run build`
+或 `npx vite build -c vite.scheduler.config.ts`，见「Worker 银行账号
+加密」的「在哪个环境、怎么执行」），跑完确认旧版本行数为 0 后删掉它。
 
 回退密钥占用版本 1，同一个版本号在列表里只能出现一次（重复会报「版本 1
 重复」），所以自己的密钥要用版本 2 或更大。回退密钥那一项可以这样打印出来
@@ -1714,7 +1731,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
   （`oneoff_task_definition_family`）跑 `npm run db:restore-check`：只读
   命令，全程只读事务，`== 标题 ==` 分节打到 stdout，顺序是行数核对 →
   账本前缀 → 账户余额 → 待派发退款，`--max-seq` 只限定账本前缀与账户
-  余额两节（`--key-version` 供密钥轮换用，属 #1805）。连接串由任务定义
+  余额两节（`--key-version` 供密钥轮换第 5 步用，见
+  「Worker 银行账号加密」的「密钥轮换」）。连接串由任务定义
   的 secrets 注入、命令只替换主机名，`--host` 只传 endpoint 主机名
   （不带端口），用户名密码与 `?sslmode=no-verify` 都不用改（拼法照
   `infra/README.md` 的「DATABASE_URL 与 TLS」一节）。占位符照
