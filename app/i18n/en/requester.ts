@@ -95,6 +95,27 @@ export default {
     "Online payments are not available yet",
   "requester.postJob.paymentsUnavailable.body":
     "Online payment hasn't launched yet — you'll be able to post jobs with payment once it goes live.",
+  // 以 Organization 名义发布的拒绝与扣款失败（#1435）：四种失败都回主
+  // 表单顶部一条 Alert，文案只有固定字典键——不拼网关的 declineCode、
+  // error message，也不出现付款方式 id / Customer id。Organization、Job
+  // 按术语表保留英文。扣款失败的正文不承诺「扣没扣到钱」：网关抛错时
+  // 可能已扣成、由 webhook 退款，页面上说不了这个准。
+  "requester.postJob.orgError.forbidden.title":
+    "You don't have permission to post on behalf of this Organization",
+  "requester.postJob.orgError.forbidden.body":
+    "Ask an admin of this Organization to authorize you, or post under your own name.",
+  "requester.postJob.orgError.overLimit.title":
+    "This amount is over the Organization's per-job limit for you",
+  "requester.postJob.orgError.overLimit.body":
+    "Post at a lower price, or ask an admin to raise your limit.",
+  "requester.postJob.orgError.noPaymentMethod.title":
+    "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+  "requester.postJob.orgError.noPaymentMethod.body":
+    "Once a payment method is added, you can post under this Organization's name.",
+  "requester.postJob.orgError.paymentFailed.title":
+    "We couldn't charge the Organization's payment method, so the Job wasn't posted",
+  "requester.postJob.orgError.paymentFailed.body":
+    "You can try again, or post under your own name.",
   "requester.postJob.error.required": "This field is required.",
   "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。

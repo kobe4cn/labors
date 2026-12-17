@@ -1202,6 +1202,111 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
+  it("被 Ban 的 Worker 不能被指派：WarrantyRepairWorkerError，Claim 状态、返修单与账本不变", async () => {
+    const ctx = await refusedClaim();
+    // setup 不建用户（w1、w2 都不是 users 行），banWorker 对不存在的
+    // 用户抛错，先落被 Ban 的第三名 Worker。
+    await ctx.repo.createUser({ id: "w3", phone: "+64211234504", role: "worker" });
+    await ctx.repo.banWorker({
+      workerId: "w3",
+      operatorId: "operator-1",
+      reason: "serious violation",
+      expiresAt: null,
+      at: NOW,
+    });
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    const assignmentBefore = await ctx.repo.getAssignment(ctx.assignmentId);
+
+    const p = ctx.claims.assignRepair("operator-1", ctx.raised.id, "w3", FEE);
+    await expect(p).rejects.toThrow(WarrantyRepairWorkerError);
+    await expect(p).rejects.toThrow(/is banned/);
+    // 理由不进错误信息（不给 Operator 显示 Ban 理由）
+    const error = await p.catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toContain("serious violation");
+
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
+    // Assignment 原样（仍是 accepted，双方不变）
+    expect(await ctx.repo.getAssignment(ctx.assignmentId)).toEqual(
+      assignmentBefore,
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("Ban 已到期（时钟推过 expiresAt）的 Worker 照常被指派", async () => {
+    const ctx = await refusedClaim();
+    await ctx.repo.createUser({ id: "w3", phone: "+64211234504", role: "worker" });
+    await ctx.repo.banWorker({
+      workerId: "w3",
+      operatorId: "operator-1",
+      reason: "temporary violation",
+      expiresAt: new Date(NOW.getTime() + 60_000),
+      at: NOW,
+    });
+    ctx.clock.advance(120_000);
+
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w3",
+      FEE,
+    );
+    expect(reassigned.status).toBe("reassigned");
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.workerId).toBe(
+      "w3",
+    );
+  });
+
+  it("Ban 已解除（unbanWorker 之后）的 Worker 照常被指派", async () => {
+    const ctx = await refusedClaim();
+    await ctx.repo.createUser({ id: "w3", phone: "+64211234504", role: "worker" });
+    await ctx.repo.banWorker({
+      workerId: "w3",
+      operatorId: "operator-1",
+      reason: "temporary violation",
+      expiresAt: null,
+      at: NOW,
+    });
+    await ctx.repo.unbanWorker({
+      workerId: "w3",
+      operatorId: "operator-2",
+      reason: "appeal upheld",
+      at: new Date(NOW.getTime() + 30_000),
+    });
+
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w3",
+      FEE,
+    );
+    expect(reassigned.status).toBe("reassigned");
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.workerId).toBe(
+      "w3",
+    );
+  });
+
+  it("被 Ban 的原 Worker 对自己 Assignment 的质保返修照常成功（不经过另派）", async () => {
+    const ctx = await acceptedCtx();
+    // setup 不建用户：先落 w1 的账号才能 Ban 它（Job 已 accepted，之后
+    // 的 Claim 流程不再查 Ban）。
+    await ctx.repo.createUser({ id: "w1", phone: "+64211234501", role: "worker" });
+    await ctx.repo.banWorker({
+      workerId: "w1",
+      operatorId: "operator-1",
+      reason: "serious violation",
+      expiresAt: null,
+      at: NOW,
+    });
+
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    await ctx.claims.accept("w1", raised.id);
+    await expect(ctx.claims.submitRepair("w1", raised.id)).resolves.toMatchObject(
+      { status: "repairSubmitted" },
+    );
+  });
+
   it.each(nonStrings)("被指派者是非字符串：$label 一律 WarrantyRepairWorkerError", async ({ value }) => {
     const ctx = await refusedClaim();
     await expect(
