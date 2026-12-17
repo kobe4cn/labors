@@ -23,7 +23,7 @@
 # 匹配（infra/github-oidc.tf），所以 job 必须写 environment: production，
 # 名字不一致时 assume 这一步就会被拒。
 #
-# 流程：确认字串 → 三个任务定义的运行时 APP_ORIGIN 与 vars.APP_ORIGIN
+# 流程：确认字串 → 只许 main → 三个任务定义的运行时 APP_ORIGIN 与 vars.APP_ORIGIN
 # 一致（不一致直接失败，不推镜像）→ 构建推镜像（tag = 提交 sha；ECR 是
 # IMMUTABLE 不可重推，先查再推）→ 一次性迁移任务（退出码非 0 整个部署
 # 失败、不更新服务）→ scheduler、web 逐个滚动更新并等服务稳定。稳定之后
@@ -85,8 +85,23 @@ jobs:
             exit 1
           fi
 
+      # ①b 只部署 main：workflow_dispatch 可以选任意分支，跑的也是那个分支
+      # 上的工作流文本。真正起约束作用的是 environment `production` 的
+      # Deployment branches（只许 main，见 infra/README.md），这一步是
+      # 工作流侧的提示与兜底。GITHUB_REF 是 runner 内置变量，不插值。
+      - name: 只允许从 main 部署
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "只能从 main 部署（当前 $GITHUB_REF），部署中止。"
+            exit 1
+          fi
+
       - name: 检出代码
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # 构建上下文 COPY . 会带上 .git：不把 GITHUB_TOKEN 留在 .git/config。
+          persist-credentials: false
 
       # ② OIDC 登录：只给角色 ARN 与 region，不配长期 key。
       - name: 用 OIDC 登录 AWS
@@ -103,6 +118,12 @@ jobs:
       - name: APP_ORIGIN 一致性检查
         run: |
           set -euo pipefail
+          # vars.APP_ORIGIN 没配时空串会和缺 APP_ORIGIN 的任务定义「一致」，
+          # 镜像已存在跳过构建时也靠不到 Dockerfile 的空值检查：先拦下。
+          if [ -z "$EXPECTED_APP_ORIGIN" ]; then
+            echo "environment var APP_ORIGIN 没有配置，中止（不构建、不部署）" >&2
+            exit 1
+          fi
           check_origin() {
             family=$1 container=$2
             origin=$(aws ecs describe-task-definition --task-definition "$family" \
@@ -158,14 +179,17 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # ⑤ 构建：Fargate 任务定义固定 X86_64（infra/ecs.tf），必须
-      # linux/amd64；APP_ORIGIN 与 ③ 校验的运行时值是同一个 vars.APP_ORIGIN。
+      # linux/amd64；APP_ORIGIN 与 ③ 校验的是同一个 EXPECTED_APP_ORIGIN
+      # （= vars.APP_ORIGIN，走 env 不直接插值进脚本）。镜像已存在时跳过
+      # 构建，镜像里固化的是当初构建时的值：改了 APP_ORIGIN 要换一个提交
+      # 再部署。
       - name: 构建并推镜像
         if: steps.image.outputs.exists == 'false'
         run: |
           set -euo pipefail
           docker buildx build \
             --platform linux/amd64 \
-            --build-arg APP_ORIGIN=${{ vars.APP_ORIGIN }} \
+            --build-arg "APP_ORIGIN=$EXPECTED_APP_ORIGIN" \
             -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" \
             --push .
 

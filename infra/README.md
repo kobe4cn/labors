@@ -61,7 +61,13 @@ S3 照片桶及照片 IAM 用户（3c）。单个资源的设计取舍看各 `.t
   | `ONEOFF_TASK_FAMILY` | `oneoff_task_definition_family` |
   | `APP_ORIGIN` | `https://<domain_name>`，与 `var.domain_name` 一致 |
 
-  environment 的保护规则（必需审核人，部署要人批准）由人在同一页面配置。
+  environment 的保护规则由人在同一页面配置，两项都要配：
+  - **Required reviewers**（必需审核人）：部署要人批准。
+  - **Deployment branches and tags** 选 Selected branches，只许 `main`：
+    `workflow_dispatch` 可以选任意分支、跑那个分支上的工作流文本，OIDC
+    信任条件只看 environment 不看分支；不限分支时，推一个改过的工作流到
+    别的分支同样能拿到部署角色。工作流里「只允许从 main 部署」那一步只是
+    提示与兜底。
 
 ## 远端 state 初始化
 

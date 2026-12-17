@@ -82,13 +82,23 @@ export function buildViolations(text: string): string[] {
   const violations: string[] = [];
   if (!text.includes("${{ github.sha }}"))
     violations.push("镜像 tag 没有用 github.sha（镜像与提交一一对应）");
+  // 构建参数与一致性检查读同一个 env（= vars.APP_ORIGIN），不直接插值进脚本。
+  if (!/^ {6}EXPECTED_APP_ORIGIN: \$\{\{ vars\.APP_ORIGIN \}\}$/m.test(text))
+    violations.push(
+      "job env 没有 EXPECTED_APP_ORIGIN: ${{ vars.APP_ORIGIN }}（三处同值的来源）",
+    );
   const buildArgLine = linesOf(text).find((line) =>
-    line.includes("--build-arg APP_ORIGIN="),
+    line.includes("--build-arg"),
   );
-  if (!buildArgLine || !buildArgLine.includes("vars.APP_ORIGIN"))
-    violations.push("构建命令没有用 vars.APP_ORIGIN 作为 --build-arg APP_ORIGIN 的值（三处同值）");
-  if (!text.includes("vars.APP_ORIGIN"))
-    violations.push("一致性检查没有引用 vars.APP_ORIGIN");
+  if (
+    !buildArgLine ||
+    !buildArgLine.includes('"APP_ORIGIN=$EXPECTED_APP_ORIGIN"')
+  )
+    violations.push(
+      '构建命令没有用 "APP_ORIGIN=$EXPECTED_APP_ORIGIN" 作为 --build-arg（三处同值、不插值）',
+    );
+  if (!text.includes('[ -z "$EXPECTED_APP_ORIGIN" ]'))
+    violations.push("一致性检查没有先拦下空的 APP_ORIGIN");
   const lines = linesOf(text);
   const consistency = lines.findIndex((line) =>
     /^ *- name: APP_ORIGIN 一致性检查$/.test(line),
@@ -110,16 +120,32 @@ export function buildViolations(text: string): string[] {
 export function migrationOrderViolations(text: string): string[] {
   const violations: string[] = [];
   const lines = linesOf(text);
-  const migrate = lines.findIndex((line) => line.includes("migrate-cli.js"));
+  // 只认真正起任务的 run-task 那一行，注释里提到 migrate-cli.js 不算。
+  const migrate = lines.findIndex(
+    (line) =>
+      !line.trimStart().startsWith("#") && line.includes("aws ecs run-task"),
+  );
   const firstUpdate = lines.findIndex((line) => line.includes("update-service"));
   if (migrate === -1)
-    violations.push("没有跑 build/scheduler/migrate-cli.js 的一次性迁移任务");
+    violations.push("没有 aws ecs run-task 起一次性迁移任务");
+  if (!text.includes('"command":["node","build/scheduler/migrate-cli.js"]'))
+    violations.push(
+      "一次性任务的 command 不是 node build/scheduler/migrate-cli.js",
+    );
   if (firstUpdate === -1)
     violations.push("没有 update-service（不更新服务的工作流没有意义）");
   if (migrate !== -1 && firstUpdate !== -1 && migrate > firstUpdate)
     violations.push("迁移任务必须在第一次 update-service 之前（迁移失败不更新服务）");
-  if (!text.includes("exitCode"))
-    violations.push("没有检查迁移任务的 exitCode（非 0 判部署失败）");
+  if (
+    !/if \[ "\$exit_code" != "0" \]; then\n(?:[^\n]*\n)?\s*exit 1$/m.test(text)
+  )
+    violations.push("没有检查迁移任务的 exitCode（非 0 判部署失败并 exit 1）");
+  if (!text.includes("jq -r '.exitCode // \"null\"'"))
+    violations.push("exitCode 为空（任务没起来）时没有当成失败");
+  if (!text.includes("aws ecs wait tasks-stopped"))
+    violations.push("没有等迁移任务停止（wait tasks-stopped）就判结果");
+  if (!/\[ "\$task_arn" = "None" \]; then\n(?:[^\n]*\n)?\s*exit 1$/m.test(text))
+    violations.push("run-task 没返回任务（tasks 为空）时没有判失败");
   return violations;
 }
 
@@ -130,6 +156,38 @@ export function rolloutCheckViolations(text: string): string[] {
     violations.push("没有检查部署的 rolloutState（circuit breaker 回滚后 services-stable 也成功）");
   if (!text.includes('"COMPLETED"'))
     violations.push('rolloutState 没有比对 "COMPLETED"');
+  if (!text.includes('[ "$primary_arn" != "$new_arn" ]'))
+    violations.push(
+      "没有核对 PRIMARY 部署指向刚注册的新版本（回滚后 PRIMARY 是旧版本）",
+    );
+  return violations;
+}
+
+// 同一时间只跑一个部署，后来的排队、不取消进行中的部署（迁移跑一半被取消）。
+export function concurrencyViolations(text: string): string[] {
+  const violations: string[] = [];
+  if (
+    !/^concurrency:\n {2}group: deploy-production\n {2}cancel-in-progress: false$/m.test(
+      text,
+    )
+  )
+    violations.push(
+      "没有 concurrency（group: deploy-production、cancel-in-progress: false）",
+    );
+  if (!/^permissions:\n {2}contents: read\n\n/m.test(text))
+    violations.push("顶层 permissions 不是只有 contents: read");
+  return violations;
+}
+
+// 只从 main 部署（工作流侧兜底；真正的约束是 environment 的分支策略）。
+export function branchViolations(text: string): string[] {
+  const violations: string[] = [];
+  if (
+    !/if \[ "\$GITHUB_REF" != "refs\/heads\/main" \]; then\n(?:[^\n]*\n)?\s*exit 1$/m.test(
+      text,
+    )
+  )
+    violations.push("没有拦下非 main 分支的部署");
   return violations;
 }
 
@@ -182,7 +240,9 @@ const buildBeforeConsistency = [
   "        run: aws ecs describe-task-definition",
 ].join("\n");
 
+// 注释里提到 migrate-cli.js 的位置在前，真正的 run-task 挪到更新之后。
 const migrateAfterUpdate = [
+  "      # 先跑 build/scheduler/migrate-cli.js 再更新服务",
   "      - run: aws ecs update-service --cluster c --service s",
   "      - run: aws ecs run-task --overrides '{\"containerOverrides\":[{\"name\":\"oneoff\",\"command\":[\"node\",\"build/scheduler/migrate-cli.js\"]}]}'",
 ].join("\n");
@@ -198,6 +258,8 @@ describe("部署工作流契约（#1752）", () => {
     expect(rolloutCheckViolations(workflow)).toEqual([]);
     expect(actionPinningViolations(workflow)).toEqual([]);
     expect(cliQueryViolations(workflow)).toEqual([]);
+    expect(concurrencyViolations(workflow)).toEqual([]);
+    expect(branchViolations(workflow)).toEqual([]);
   });
 
   it.each<[string, string, (text: string) => string[], string]>([
@@ -252,11 +314,29 @@ describe("部署工作流契约（#1752）", () => {
     [
       "构建不传 APP_ORIGIN",
       workflow.replace(
-        "--build-arg APP_ORIGIN=${{ vars.APP_ORIGIN }}",
+        '--build-arg "APP_ORIGIN=$EXPECTED_APP_ORIGIN"',
         "--build-arg APP_ORIGIN=placeholder",
       ),
       buildViolations,
-      "--build-arg APP_ORIGIN",
+      "--build-arg",
+    ],
+    [
+      "构建参数改回直接插值 vars.APP_ORIGIN",
+      workflow.replace(
+        '--build-arg "APP_ORIGIN=$EXPECTED_APP_ORIGIN"',
+        "--build-arg APP_ORIGIN=${{ vars.APP_ORIGIN }}",
+      ),
+      buildViolations,
+      "--build-arg",
+    ],
+    [
+      "不拦空的 APP_ORIGIN",
+      workflow.replace(
+        'if [ -z "$EXPECTED_APP_ORIGIN" ]; then',
+        "if false; then",
+      ),
+      buildViolations,
+      "空的 APP_ORIGIN",
     ],
     [
       "一致性检查步骤改名（找不到）",
@@ -277,10 +357,70 @@ describe("部署工作流契约（#1752）", () => {
       "迁移任务必须",
     ],
     [
-      "不检查迁移退出码",
-      workflow.replaceAll("exitCode", "statusCode"),
+      "不检查迁移退出码（删掉 if 块，exitCode 字样仍在）",
+      workflow.replace(
+        /\n *if \[ "\$exit_code" != "0" \]; then\n[^\n]*\n *exit 1\n *fi/,
+        "",
+      ),
       migrationOrderViolations,
       "exitCode",
+    ],
+    [
+      "退出码为空不当失败",
+      workflow.replace(
+        "jq -r '.exitCode // \"null\"'",
+        "jq -r '.exitCode // 0'",
+      ),
+      migrationOrderViolations,
+      "exitCode 为空",
+    ],
+    [
+      "不等迁移任务停止",
+      workflow.replace(/\n *aws ecs wait tasks-stopped[^\n]*/, ""),
+      migrationOrderViolations,
+      "wait tasks-stopped",
+    ],
+    [
+      "run-task 没返回任务不判失败",
+      workflow.replace(' || [ "$task_arn" = "None" ]', ""),
+      migrationOrderViolations,
+      "tasks 为空",
+    ],
+    [
+      "不核对 PRIMARY 指向新版本",
+      workflow.replace(' || [ "$primary_arn" != "$new_arn" ]', ""),
+      rolloutCheckViolations,
+      "新版本",
+    ],
+    [
+      "去掉 concurrency",
+      workflow.replace(/\nconcurrency:\n[^\n]*\n[^\n]*\n/, "\n"),
+      concurrencyViolations,
+      "concurrency",
+    ],
+    [
+      "concurrency 改成取消进行中的部署",
+      workflow.replace("cancel-in-progress: false", "cancel-in-progress: true"),
+      concurrencyViolations,
+      "concurrency",
+    ],
+    [
+      "顶层 permissions 放宽",
+      workflow.replace(
+        "permissions:\n  contents: read\n\n",
+        "permissions:\n  contents: write\n\n",
+      ),
+      concurrencyViolations,
+      "contents: read",
+    ],
+    [
+      "不拦非 main 分支",
+      workflow.replace(
+        'if [ "$GITHUB_REF" != "refs/heads/main" ]; then',
+        "if false; then",
+      ),
+      branchViolations,
+      "非 main",
     ],
     [
       "不查 rolloutState",
