@@ -2730,6 +2730,41 @@ test.describe.serial("主链路", () => {
     // 一个字段，整个响应体里没有 clientSecret，所以整条比对。
     const payload: unknown = await startData.json();
     expect(payload).toEqual([{ _1: 2 }, "data", { _3: 4 }, "paymentsUnavailable", true]);
+
+    // #1923：confirm 被命令层拒绝不再抛给错误页，按返回体回 { bindFailed:
+    // true }、状态原样（形状不合法的 setupIntentId 在命令层是 403），页面
+    // 留在原地提示「绑定失败」。返回体只有这个标记，不带任何 id。
+    const confirmRejected = await requester.request.post(
+      `${origin}${path}.data`,
+      {
+        form: { intent: "confirm", setupIntentId: "not a setup intent" },
+        headers: { Origin: origin },
+        maxRedirects: 0,
+      },
+    );
+    expect(confirmRejected.status()).toBe(403);
+    expect(await confirmRejected.json()).toEqual([
+      { _1: 2 },
+      "data",
+      { _3: 4 },
+      "bindFailed",
+      true,
+    ]);
+
+    // 缺 setupIntentId 是请求体格式错误（#1923 决定 3），仍按 400 抛出，
+    // 不算「绑定失败」：单次抓取的返回体是错误响应，不是 bindFailed 数据。
+    const confirmMalformed = await requester.request.post(
+      `${origin}${path}.data`,
+      {
+        form: { intent: "confirm" },
+        headers: { Origin: origin },
+        maxRedirects: 0,
+      },
+    );
+    expect(confirmMalformed.status()).toBe(400);
+    const malformedText = await confirmMalformed.text();
+    expect(malformedText).toContain("ErrorResponse");
+    expect(malformedText).not.toContain("bindFailed");
   });
 
   // #829：worker-1 已登录时直接 POST 地址查询资源路由，requireRole 挡成 403。
@@ -9939,6 +9974,22 @@ test.describe.serial("主链路", () => {
     await expect(page.locator('input[name="categoryIds"]:checked')).toHaveCount(
       0,
     );
+    // #1908：种子 Worker 是 newcomer，启用开关禁用并显示原因；没启用过，
+    // 不出现「已暂停」区域。资格达标后的启用 / 停用与「已暂停」由
+    // app/routes/worker.me.auto-grab.test.ts 覆盖（#1113 最后一张子票走通）。
+    const enableToggle = page.getByRole("checkbox", {
+      name: "Enable Auto-Grab Rule",
+      exact: true,
+    });
+    await expect(enableToggle).toBeDisabled();
+    await expect(enableToggle).not.toBeChecked();
+    await expect(
+      page.getByText(
+        "Newcomers cannot enable Auto-Grab yet: complete Jobs to reach a higher tier first.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(page.getByTestId("auto-grab-paused")).toHaveCount(0);
 
     // 2. 勾一个 Category、最低价格 50 保存：跳回本页出现成功提示并回显。
     const save = page.getByRole("button", { name: "Save", exact: true });

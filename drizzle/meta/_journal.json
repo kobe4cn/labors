@@ -512,6 +512,13 @@
       "when": 1797503258369,
       "tag": "0072_auto_grab_rules",
       "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1797521367147,
+      "tag": "0073_worker_ban_events",
+      "breakpoints": true
     }
   ]
 }

@@ -1,6 +1,7 @@
 // 用户、Operator 权限领域类型、错误与 UserRepository（#466 从 ports.ts 拆出）。
 
 import type { Lang } from "../../i18n";
+import type { ActiveBan, WorkerBanEvent } from "../worker-ban-state";
 
 /**
  * 账号角色（#7 的决定）：一个手机号只对应一个角色；
@@ -148,4 +149,53 @@ export interface UserRepository {
    * 重新登录拿到的新会话踢下线（PR #137 review 打回）。
    */
   bumpSessionVersion(id: string, expectedVersion: number): Promise<void>;
+  /**
+   * 下 Ban（#1937，GLOSSARY「Ban」）：往 worker_ban_events 追加一条 ban
+   * 事件并返回 true。该 Worker 当前已被 Ban（最后一条事件是未到期的
+   * ban，「到期」按入参 at 判断）时返回 false、不写事件；并发下同时下
+   * Ban 恰好一次成功。workerId 形状不合法（isPlausibleUserId 不过）返回
+   * false、不碰存储；形状合法但用户不存在时抛错（信息只带 id）。
+   * 理由与到期日的业务校验在命令层（#1938），仓库只负责写。
+   */
+  banWorker(input: {
+    workerId: string;
+    operatorId: string;
+    reason: string;
+    /** 到期时刻；不设到期（持续到解除）传 null。 */
+    expiresAt: Date | null;
+    at: Date;
+  }): Promise<boolean>;
+  /**
+   * 解除 Ban（#1937）：追加一条 unban 事件并返回 true。该 Worker 当前
+   * 没有 Ban（从未 Ban、已解除过或已到期——按入参 at 判断）时返回
+   * false、不写事件；并发下同时解除恰好一次成功。workerId 形状不合法
+   * 返回 false、不碰存储；形状合法但用户不存在时抛错（信息只带 id）。
+   */
+  unbanWorker(input: {
+    workerId: string;
+    operatorId: string;
+    reason: string;
+    at: Date;
+  }): Promise<boolean>;
+  /**
+   * 这个 Worker 现在是否被 Ban（#747 用它拦 Grab）：生效中返回
+   * ActiveBan（理由、到期日可空、下 Ban 时刻与操作人），否则 null。
+   * 「生效中」的判定与 fake / PG 一致地走 activeBanFromEvents；到期
+   * 时间 ≤ now 算未 Ban。workerId 形状不合法返回 null、不碰存储。
+   */
+  activeBanFor(workerId: string, now: Date): Promise<ActiveBan | null>;
+  /**
+   * 全部 Worker（users 里 role='worker'，没存资料的也算）及其当前
+   * Ban 状态（#1939 运营列表）：一次调用一条 SQL，查库次数不随 Worker
+   * 数增长。name 是账号姓名（ADR 0013），没存为 null。
+   */
+  listWorkersWithBan(now: Date): Promise<
+    Array<{ id: string; name: string | null; ban: ActiveBan | null }>
+  >;
+  /**
+   * 该 Worker 的 Ban 历史审计（#1937）：每次下 Ban / 解除的操作人、
+   * 时刻、理由与到期日，按发生顺序（seq）升序。workerId 形状不合法
+   * 返回空数组、不碰存储。
+   */
+  listWorkerBanEvents(workerId: string): Promise<WorkerBanEvent[]>;
 }
