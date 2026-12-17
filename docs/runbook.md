@@ -1808,7 +1808,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
   命令进程失败时退出码 1，stderr 只有固定文案（参数不合法打用法一行；
   连接串缺失或不合法、连不上库或查询出错各有一条，都不回显连接串与
   主机名），按文案里的方向排查。**不要**为了核对把 RDS 开到公网或放宽
-  安全组；往新库补录的写入通路还没做，见 #1806。
+  安全组；往新库补录走单独的补录任务（`refund_backfill`，与只读核对
+  分开授权），见下面「恢复后的外部资金对账（事故切换）」第 1 类。
 
 ### 演练：恢复到临时库并核对（不碰生产）
 
@@ -2140,7 +2141,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 跑 SELECT；不要跑 UPDATE / DELETE——误改会盖掉本来还能从旧库找回的
 数据（`ledger_entries` 的只追加触发器 `drizzle/0001_ledger_append_only.sql`
 只挡逐行 UPDATE / DELETE，挡不住 TRUNCATE、DROP）。例外是下面
-「恢复后的外部资金对账」里的补录，按那里的条件与闸门做。
+「恢复后的外部资金对账」里的补录：走补录一次性任务（
+`refund_backfill_task_definition_family`，默认只预演），按那里的条件与
+闸门做。
 
 第 1–3 步用上面「连接」的 run-task 示例跑 `db:restore-check`：先对新库
 跑一次（不带 `--max-seq`，从 `== 账本前缀 ==` 记下 max(seq)），再对旧库
@@ -2255,8 +2258,11 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 **本节只给出能安全照做的处理**，其余一律记成**未决项**，交负责人逐项
 决定：应用没有「把恢复点之后的业务补回新库」的能力，运营页大多只读，
 取消、降价只有 Requester 能做，过期退款由调度在同一轮里生成并派发，
-没有可插手的时间窗。下面的补录要往新库写，写入通路在 #1759 做；它落地
-前只能由有数据库管理权限的人照模板做，两人复核，用完收回。
+没有可插手的时间窗。下面的补录要往新库写，走**补录一次性任务**（
+`refund_backfill_task_definition_family`，#1827）：命令默认只预演，
+管理员先把 `refund_backfill_run_task_policy_arn` 临时挂给执行人，
+预演输出经两人复核后再正式写入，跑完立即卸下（步骤见第 1 类）。oneoff 与补录任务的 RunTask 权限都是高权限，只给
+有管理权限的人。
 
 1. **退款**。用 Stripe 列出恢复点之后创建的 Refund（Dashboard 按时间
    筛选，或 `stripe refunds list -d "created[gte]=<恢复点 Unix 秒>" --limit 100`，
@@ -2264,10 +2270,11 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    的：`pending` 的现在就当已退处理，事后变成 `failed` / `canceled` 再
    交负责人；`failed`、`canceled` 的没退成，不补录。
    逐笔看 metadata 里的 `ledgerEntryId`：
-   - **新库里有这条分录、但没有 `gateway_refunds` 记录**：按下面模板补录
-     （`ledger_entry_id` 就是这个 `ledgerEntryId`，`amount` 填 Stripe 上
-     实际退出的金额）。旧库里这条分录还有 `gateway_refund_shortfalls` 行
-     的（被封顶），一并按第二个模板补。
+   - **新库里有这条分录、但没有 `gateway_refunds` 记录**：按下面第 1 类
+     末尾的步骤用补录任务补（`--ledger-entry` 填这个 `ledgerEntryId`，
+     `--refund` 填退款 id `re_…`，`--amount` 填 Stripe 上实际退出的金额，
+     `--refunded-at` 填 Stripe 退款时间）。部分退款（退的比分录金额少）
+     命令会自动补一行差额（`gateway_refund_shortfalls`），不用单独处理。
    - **新库里没有这条分录**（取消、降价、过期、Dispute 等发生在恢复点
      之后）：**未决项**。这单的钱在新库里还记在 `SECURED:`，调度一起来
      可能照常推进、再退一次或把钱付给 Worker。在未决项清单里写明 Job、
@@ -2283,7 +2290,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    的 `== 待派发退款 ==` 一节（按上面「连接」的 run-task 示例对新库跑，
    不带 `--max-seq`；下面的 SQL 留作对照）——逐条确认 Stripe 上**没有**
    带这个 `ledgerEntryId` 的退款（打开该单 `job_payments.payment_intent_id`
-   对应的 PaymentIntent，看它下面的退款列表）；有的话按上面第一种补录。
+   对应的 PaymentIntent，看它下面的退款列表）；有的话按上面第一种子项
+   的补录任务步骤补。
    查出来的分录里没有付款记录或还没有 PaymentIntent 的，调度本来就会
    跳过，属正常：
 
@@ -2298,18 +2306,105 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    ORDER BY e.seq;
    ```
 
-   补录模板（金额单位分；`reference` 是 `re_…`；shortfall 行的值从旧库
-   原样抄）：
+   补录用**补录一次性任务**跑（一次一条分录；金额单位分；`--refund` 是
+   `re_…`），手写 SQL 不提供模板。一次性任务定义的镜像是
+   `var.image_tag`：这个 `image_tag` 必须是**已经包含补录命令打包产物
+   （`build/scheduler/refund-backfill-cli.js`，#1826）的当前部署
+   tag**。旧镜像里没有这个文件，用旧 tag 跑会因为找不到文件、任务直接
+   失败（日志里是 node 报模块找不到，不是补录命令的固定文案）；这时先
+   照「Worker 银行账号加密」一节的 image_tag 提示把 tag 更新为含本产物
+   的再跑。另外 `image_tag` 要与当前 web 服务实际部署的 sha 一致（部署工作流只给
+   web / scheduler / oneoff 注册新 revision，不更新补录任务定义），否则旧代码会对着
+   已迁移的新 schema 写库。管理员先用 `aws ecs describe-services --query
+   'services[0].taskDefinition'` 取 web 服务**正在跑的** revision（部署失败时 family
+   最新注册的版本未必在跑），再用 `aws ecs describe-task-definition` 对比它和补录
+   任务定义的 `containerDefinitions[0].image`（补录 policy 不含这些权限）。对不上时
+   把 `image_tag` 设成 web 正在跑的 sha，`terraform apply` 后再从第 1 步开始。
+   挂授权要在预演之前：预演本身也要 RunTask，没挂授权时执行人跑不了。步骤：
 
-   ```sql
-   INSERT INTO gateway_refunds
-     (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
-   VALUES ('<分录 id>', '<job id>', '<pi_…>', <实际退款金额>, '<re_…>', '<Stripe 退款时间>');
+   1. **管理员临时挂授权**：`refund_backfill_run_task_policy_arn` 默认
+      不挂给任何人。执行人由管理员先把 policy 挂上，预演和正式补录都靠它（挂用户或角色按执行
+      人用的身份选一个）：
 
-   INSERT INTO gateway_refund_shortfalls
-     (ledger_entry_id, job_id, payment_intent_id, entry_amount, refunded_amount, shortfall, created_at)
-   VALUES ('<分录 id>', '<job id>', '<pi_…>', <分录金额>, <实际退款金额>, <差额>, '<旧库的 created_at>');
-   ```
+      ```sh
+      aws iam attach-user-policy \
+        --policy-arn <refund_backfill_run_task_policy_arn> \
+        --user-name <执行人>
+      # 执行人用角色时改用：aws iam attach-role-policy \
+      #   --policy-arn <…> --role-name <执行角色>
+      ```
+
+      只有管理员能做这一步，而且要想清楚：这个 policy 的 RunTask 权限
+      **等同用任务里注入的 `DATABASE_URL` 跑任意命令**——`--overrides`
+      能把 command 换成任何命令，IAM 挡不住这一点；oneoff 的 RunTask
+      权限同理且更宽，同样能把命令换成补录（迁移、建运营账号、换密码、
+      补录都跑它）。两类权限都只给有管理权限的人。
+   2. **预演**：不带 `--confirm` 跑。run-task 示例照上面「连接」一节的
+      网络配置（私有子网 + ECS 安全组），任务定义与容器名换补录的；
+      `--overrides` 是**整体替换** command，参数要写全（含前面的
+      `npm run db:refund-backfill --`）：
+
+      ```sh
+      aws ecs run-task \
+        --cluster <ecs_cluster_name> \
+        --task-definition <refund_backfill_task_definition_family> \
+        --launch-type FARGATE \
+        --network-configuration 'awsvpcConfiguration={subnets=[<private_subnet_ids 输出，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}' \
+        --overrides '{
+          "containerOverrides": [
+            {
+              "name": "refund_backfill",
+              "command": ["npm", "run", "db:refund-backfill", "--", "--ledger-entry", "<分录 id>", "--refund", "<re_…>", "--amount", "<实际退款金额，分>", "--refunded-at", "<Stripe 退款时间，ISO>"]
+            }
+          ]
+        }'
+      ```
+
+      参数从 Stripe 的 metadata 与 Refund 对象抄，**不要**把
+      `DATABASE_URL` 写进 `--overrides`（连接串由任务定义的 secrets
+      注入，覆盖它是把库换成别的库）。
+   3. **两人复核**预演输出：stdout 是 `预演，未写入。将写入的行：` 加
+      JSON（列名与表一致），`ledger_entry_id`、`job_id`、
+      `payment_intent_id`、`amount`、`reference`、`created_at` 逐个和
+      Stripe 对；部分退款还有一行 `gateway_refund_shortfalls` 的 JSON
+      （`shortfall` 是分录金额减退款金额）。命令拒绝执行时打固定文案
+      （分录不存在、已有退款或差额记录、金额超过分录金额等），按文案
+      处理，不硬重试。看日志：日志流是
+      `refund-backfill/refund_backfill/<任务 id>`：
+
+      ```sh
+      aws logs tail /<project>/<environment>/scheduler \
+        --log-stream-name-prefix refund-backfill/refund_backfill --since 30m
+      ```
+   4. **正式补录**：执行人带 `--confirm` 再跑同一条命令（第 2 步的
+      `command` 数组末尾加 `"--confirm"`）。stdout 变成
+      `已提交。写入的行：` 加同样的 JSON，核对内容与预演一致。多笔退款
+      逐条跑，一笔一个任务。
+   5. **立即收回并核对**：跑完马上卸下，并核对没挂在任何人身上：
+
+      ```sh
+      aws iam detach-user-policy \
+        --policy-arn <refund_backfill_run_task_policy_arn> \
+        --user-name <执行人>
+      # 对应 attach-role-policy 的用 detach-role-policy。
+
+      aws iam list-entities-for-policy \
+        --policy-arn <refund_backfill_run_task_policy_arn> \
+        --query 'PolicyUsers[].UserName'
+      aws iam list-entities-for-policy \
+        --policy-arn <refund_backfill_run_task_policy_arn> \
+        --query 'PolicyRoles[].RoleName'
+      aws iam list-entities-for-policy \
+        --policy-arn <refund_backfill_run_task_policy_arn> \
+        --query 'PolicyGroups[].GroupName'
+      ```
+
+      三个列表都必须是空；还有残留就逐个 detach，清零为止。
+
+   「一分没退、只有差额」的 shortfall（分录被封顶：
+   `gateway_refund_shortfalls` 里有行、`gateway_refunds` 里没有）**命令
+   补不了**——补录以 Stripe 退款为准，没有退款就没有可补的行，列为
+   **未决项**交负责人。
 
    Stripe 的幂等键只保留 24 小时，过期后重放会真的再退一次，**不能指望
    幂等键挡住**。

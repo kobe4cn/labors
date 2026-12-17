@@ -164,6 +164,45 @@ resource "aws_ecs_task_definition" "oneoff" {
   ])
 }
 
+# 资金对账补录任务定义（#1827，父票 #1806）：与 oneoff 的差别是默认
+# command 固定为补录命令——npm 透传参数要 `--`，run-task --overrides 会
+# 整体替换 command，参数要连前缀一起写全。授权走独立的 refund-backfill.tf
+# （只对本任务定义 RunTask / PassRole，默认不挂给任何人），不共用 oneoff
+# 的授权：oneoff 的 RunTask 能用 --overrides 跑任意命令，权限比补录宽。
+resource "aws_ecs_task_definition" "refund_backfill" {
+  family                   = "${var.project}-${var.environment}-refund-backfill"
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = var.web_cpu
+  memory                   = var.web_memory
+  execution_role_arn       = aws_iam_role.execution.arn
+  task_role_arn            = aws_iam_role.task.arn
+
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = "X86_64"
+  }
+
+  container_definitions = jsonencode([
+    {
+      name        = "refund_backfill"
+      image       = "${aws_ecr_repository.app.repository_url}:${var.image_tag}"
+      command     = ["npm", "run", "db:refund-backfill", "--"]
+      environment = local.app_environment
+      secrets     = local.app_secrets
+
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.scheduler.name
+          "awslogs-region"        = var.region
+          "awslogs-stream-prefix" = "refund-backfill"
+        }
+      }
+    }
+  ])
+}
+
 resource "aws_ecs_service" "web" {
   name            = "${var.project}-${var.environment}-web"
   cluster         = aws_ecs_cluster.app.id

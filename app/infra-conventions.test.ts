@@ -1119,16 +1119,247 @@ export function schedulerServiceViolations(tf: string): string[] {
 }
 
 /**
- * 挂了一次性任务定义的服务：oneoff 供 run-task --overrides 用，挂上
- * 服务就会常驻多份，跑重复的命令。
+ * 挂了一次性任务定义的服务：oneoff 供 run-task --overrides 用，
+ * refund_backfill 供补录用，挂上服务就会常驻多份，跑重复的命令。
  */
 export function servicesRunningOneoff(tf: string): string[] {
   const violations: string[] = [];
   for (const service of resourceBlocks(tf, "aws_ecs_service")) {
-    if (service.body.includes("aws_ecs_task_definition.oneoff")) {
+    if (
+      service.body.includes("aws_ecs_task_definition.oneoff") ||
+      service.body.includes("aws_ecs_task_definition.refund_backfill")
+    ) {
       violations.push(`${service.name}：服务挂了一次性任务定义`);
     }
   }
+  return violations;
+}
+
+// 补录 RunTask 授权的 Resource：只能写成本地 ecs_arn_prefix 拼出的
+// refund_backfill family ARN，且必须带 :*（授权时任务定义先解析成带
+// revision 的 ARN 再比 Resource，不带 :* 匹配不上）。
+const REFUND_BACKFILL_RUN_TASK_RESOURCE =
+  "task-definition/${aws_ecs_task_definition.refund_backfill.family}:*";
+
+// 补录 policy 允许出现的全部 Action：RunTask / PassRole 是执行必需，
+// DescribeTasks 与两个日志读取方便执行人看结果；多出来的一律报。
+const REFUND_BACKFILL_ALLOWED_ACTIONS = [
+  "ecs:RunTask",
+  "ecs:DescribeTasks",
+  "logs:GetLogEvents",
+  "logs:FilterLogEvents",
+  "iam:PassRole",
+];
+
+/**
+ * 资金对账补录的任务定义与 RunTask 授权 policy（#1827）：
+ * - 任务定义 family 是 *-refund-backfill，默认 command 跑补录命令，日志
+ *   流前缀 refund-backfill；
+ * - policy 只允许对 refund_backfill family 的 RunTask（限定本集群）、
+ *   PassRole 只传 execution / task 两个角色且只传给 ecs-tasks；
+ * - 每条 RunTask / PassRole 语句都逐条检查，不只看第一条；
+ * - 无 Action 通配（含 ecs:* 这类服务前缀通配）、无 Resource "*"，Action
+ *   只在白名单内，不带 GetSecretValue；
+ * - 四类挂载资源都不引用这条 policy（默认不挂，收回靠 detach）；
+ * - outputs.tf 输出 family 与 policy ARN。
+ */
+export function refundBackfillPolicyViolations(tf: string): string[] {
+  const violations: string[] = [];
+
+  const taskDefs = resourceBlocks(tf, "aws_ecs_task_definition").filter(
+    (block) => block.name === "refund_backfill",
+  );
+  if (taskDefs.length === 0) {
+    violations.push("没有 aws_ecs_task_definition.refund_backfill");
+  } else {
+    const block = taskDefs[0];
+    if (
+      !/family\s*=\s*"\$\{var\.project\}-\$\{var\.environment\}-refund-backfill"/.test(
+        block.body,
+      )
+    ) {
+      violations.push(
+        "补录任务定义的 family 不是 ${var.project}-${var.environment}-refund-backfill",
+      );
+    }
+    if (
+      !/command\s*=\s*\[\s*"npm"\s*,\s*"run"\s*,\s*"db:refund-backfill"/.test(
+        block.body,
+      )
+    ) {
+      violations.push(
+        "补录任务定义的默认 command 不是 npm run db:refund-backfill",
+      );
+    }
+    if (!/"awslogs-stream-prefix"\s*=\s*"refund-backfill"/.test(block.body)) {
+      violations.push("补录任务的日志流前缀不是 refund-backfill");
+    }
+  }
+
+  const policies = resourceBlocks(tf, "aws_iam_policy").filter(
+    (block) => block.name === "refund_backfill_run_task",
+  );
+  if (policies.length === 0) {
+    return [...violations, "没有 aws_iam_policy.refund_backfill_run_task"];
+  }
+  const policy = [...policies[0].body.matchAll(POLICY_BLOCK)]
+    .map((match) => match[1])
+    .join("\n");
+  if (policy.length === 0) {
+    return [...violations, "补录 policy 没有 policy = jsonencode({...}) 块"];
+  }
+
+  if (policy.includes('"*"')) {
+    violations.push('补录 policy 里出现通配 "*"');
+  }
+  if (policy.includes("secretsmanager:GetSecretValue")) {
+    violations.push("补录 policy 不许带 secretsmanager:GetSecretValue");
+  }
+
+  const statements = [...policy.matchAll(STATEMENT_BLOCK)].map(
+    (match) => match[1],
+  );
+
+  // 逐条语句取 Action（字符串或列表都行）：ecs:*、iam:*、ecs:Run* 这类
+  // 服务前缀通配也算通配；所有 Action 合起来只能落在白名单里。
+  for (const statement of statements) {
+    if (/^\s*"?NotAction"?\s*=/m.test(statement)) {
+      violations.push("补录 policy 不许用 NotAction");
+    }
+    for (const action of statementValues(statement, "Action")) {
+      if (action.includes("*")) {
+        violations.push(`补录 policy 的 Action 带通配：${action}`);
+      } else if (!REFUND_BACKFILL_ALLOWED_ACTIONS.includes(action)) {
+        violations.push(`补录 policy 出现白名单外的 Action：${action}`);
+      }
+    }
+  }
+
+  const statementsWith = (action: string) =>
+    statements.filter((statement) =>
+      statementValues(statement, "Action").includes(action),
+    );
+
+  // RunTask：每一条带 ecs:RunTask 的语句都要只指 refund_backfill family:*
+  // 且限定本集群，不能只查第一条。
+  const runTasks = statementsWith("ecs:RunTask");
+  if (runTasks.length === 0) {
+    violations.push("补录 policy 没有 ecs:RunTask");
+  }
+  for (const runTask of runTasks) {
+    const resources = statementValues(runTask, "Resource").map((entry) =>
+      // 前缀 ${local.ecs_arn_prefix}: 是本项目 ARN 拼法，剥掉后整体比对。
+      entry.replace(/^\$\{local\.ecs_arn_prefix\}:/, ""),
+    );
+    if (
+      resources.length !== 1 ||
+      resources[0] !== REFUND_BACKFILL_RUN_TASK_RESOURCE
+    ) {
+      violations.push(
+        "RunTask 的 Resource 不是 refund_backfill family:*（指到别的任务定义、多列或漏 :* 都过不了）",
+      );
+    }
+    if (
+      !/(?:StringEquals|ArnEquals)\s*=\s*\{[^}]*"ecs:cluster"\s*=\s*aws_ecs_cluster\.app\.arn/.test(
+        runTask,
+      )
+    ) {
+      // family ARN 不含集群，条件没带上的话别的集群也能启动。
+      violations.push("RunTask 没限定在本集群");
+    }
+  }
+
+  // PassRole：同样逐条查，每条都只传 execution / task 且只传给 ecs-tasks。
+  const passRoles = statementsWith("iam:PassRole");
+  if (passRoles.length === 0) {
+    violations.push("补录 policy 没有 iam:PassRole");
+  }
+  const allPassedRoles = new Set<string>();
+  for (const passRole of passRoles) {
+    if (!/"iam:PassedToService"\s*=\s*"ecs-tasks\.amazonaws\.com"/.test(passRole)) {
+      violations.push("PassRole 没限定只传给 ecs-tasks");
+    }
+    for (const resource of statementValues(passRole, "Resource")) {
+      const role = /^aws_iam_role\.(\w+)\.arn$/.exec(resource)?.[1];
+      if (role === undefined || !["execution", "task"].includes(role)) {
+        violations.push(`PassRole 传了别的角色：${role ?? resource}`);
+      } else {
+        allPassedRoles.add(role);
+      }
+    }
+  }
+  if (passRoles.length > 0) {
+    for (const name of ["execution", "task"]) {
+      if (!allPassedRoles.has(name)) {
+        violations.push(`PassRole 没传 ${name}`);
+      }
+    }
+  }
+
+  // DescribeTasks 只许看本集群的任务。
+  for (const describe of statementsWith("ecs:DescribeTasks")) {
+    const resources = statementValues(describe, "Resource");
+    if (
+      resources.length !== 1 ||
+      resources[0] !==
+        "${local.ecs_arn_prefix}:task/${aws_ecs_cluster.app.name}/*"
+    ) {
+      violations.push("DescribeTasks 的 Resource 不是本集群的 task ARN");
+    }
+  }
+
+  // 日志读取只许 scheduler 日志组：GetLogEvents 的资源类型是 log-stream，
+  // aws_cloudwatch_log_group 的 arn 属性不带 :*，只写组 ARN 时授权不生效，
+  // 必须同时列出 "${...arn}:*"。
+  const schedulerLogGroup = "aws_cloudwatch_log_group.scheduler.arn";
+  const schedulerLogStreams = "${aws_cloudwatch_log_group.scheduler.arn}:*";
+  for (const logAction of ["logs:GetLogEvents", "logs:FilterLogEvents"]) {
+    for (const logs of statementsWith(logAction)) {
+      const resources = statementValues(logs, "Resource");
+      for (const resource of resources) {
+        if (![schedulerLogGroup, schedulerLogStreams].includes(resource)) {
+          violations.push(`${logAction} 的 Resource 不是 scheduler 日志组：${resource}`);
+        }
+      }
+      if (
+        logAction === "logs:FilterLogEvents" &&
+        !resources.includes(schedulerLogGroup)
+      ) {
+        violations.push(`${logAction} 的 Resource 缺日志组 ARN`);
+      }
+      if (!resources.includes(schedulerLogStreams)) {
+        violations.push(`${logAction} 的 Resource 缺日志流 ARN（组 ARN 加 :*）`);
+      }
+    }
+  }
+
+  // 四类挂载资源谁都不许引用这条 policy：默认不挂给任何人，「用完卸下」
+  // 靠 detach， Terraform 里出现挂载就是有人把它固化到了身份上。
+  const attachmentTypes = [
+    "aws_iam_role_policy_attachment",
+    "aws_iam_user_policy_attachment",
+    "aws_iam_group_policy_attachment",
+    "aws_iam_policy_attachment",
+  ];
+  for (const type of attachmentTypes) {
+    for (const block of resourceBlocks(tf, type)) {
+      if (block.body.includes("aws_iam_policy.refund_backfill_run_task")) {
+        violations.push(
+          `${type}.${block.name}：把补录 policy 挂到了身份上（默认必须无人挂载）`,
+        );
+      }
+    }
+  }
+
+  for (const name of [
+    "refund_backfill_task_definition_family",
+    "refund_backfill_run_task_policy_arn",
+  ]) {
+    if (!new RegExp(`^output "${name}" \\{`, "m").test(tf)) {
+      violations.push(`缺 output "${name}"`);
+    }
+  }
+
   return violations;
 }
 
@@ -1598,7 +1829,12 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
   // 先防空跑：解析出的块数、名字数都 >0，下面的否定断言才不是空过。
   it("解析出的任务定义、服务与监听器都齐（防空跑）", () => {
     const tf = readTfSources();
-    expect(taskDefinitionNames(tf)).toEqual(["oneoff", "scheduler", "web"]);
+    expect(taskDefinitionNames(tf)).toEqual([
+      "oneoff",
+      "refund_backfill",
+      "scheduler",
+      "web",
+    ]);
     expect(
       resourceBlocks(tf, "aws_ecs_service")
         .map((block) => block.name)
@@ -1668,6 +1904,20 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
 
   it("一次性任务定义不挂任何服务", () => {
     expect(servicesRunningOneoff(readTfSources())).toEqual([]);
+  });
+
+  it("补录任务定义与 RunTask 授权：family、默认 command、日志前缀、policy 收窄、无挂载、输出都齐（#1827，防空跑）", () => {
+    const tf = readTfSources();
+    // 先防空跑：任务定义与 policy 都解析得到，下面的空数组断言才不是空过。
+    expect(taskDefinitionNames(tf)).toContain("refund_backfill");
+    expect(
+      resourceBlocks(tf, "aws_iam_policy").map((block) => block.name),
+    ).toContain("refund_backfill_run_task");
+    expect(refundBackfillPolicyViolations(tf)).toEqual([]);
+    // 复述两件 getSecretValue 大扫描也覆盖的事，防这条检查被改坏后静默：
+    // 补录 policy 与它的挂载面都不碰 secret、不把 policy 固化到身份上。
+    expect(getSecretValueAllowOutsideExecutionViolations(tf)).toEqual([]);
+    expect(servicesRunningOneoff(tf)).toEqual([]);
   });
 
   it("GitHub OIDC 部署角色：信任条件精确到本仓库 environment，权限只到本项目资源", () => {
@@ -1764,6 +2014,46 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
     '            "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"',
     '            "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:environment:${var.github_environment}"',
     "          }",
+  ];
+
+  // 补录 policy 骨架（#1827）：坏样例只换 Statement 条目。
+  const REFUND_BACKFILL_POLICY = (statementLines: string[]) =>
+    [
+      'resource "aws_iam_policy" "refund_backfill_run_task" {',
+      '  name = "labors-prod-refund-backfill-run-task"',
+      "",
+      "  policy = jsonencode({",
+      '    Version = "2012-10-17"',
+      "    Statement = [",
+      ...statementLines,
+      "    ]",
+      "  })",
+      "}",
+    ].join("\n");
+
+  // 一条合规的补录 RunTask / PassRole 语句：坏样例垫着它，保证违规只来自
+  // 另加或改坏的那部分。
+  const REFUND_BACKFILL_RUN_TASK_STATEMENT = [
+    "      {",
+    '        Sid      = "EcsRunRefundBackfillTask"',
+    '        Effect   = "Allow"',
+    '        Action   = "ecs:RunTask"',
+    '        Resource = ["${local.ecs_arn_prefix}:task-definition/${aws_ecs_task_definition.refund_backfill.family}:*"]',
+    "        Condition = {",
+    '          StringEquals = { "ecs:cluster" = aws_ecs_cluster.app.arn }',
+    "        }",
+    "      },",
+  ];
+  const REFUND_BACKFILL_PASS_ROLE_STATEMENT = [
+    "      {",
+    '        Sid      = "IamPassTaskRoles"',
+    '        Effect   = "Allow"',
+    '        Action   = "iam:PassRole"',
+    "        Resource = [aws_iam_role.execution.arn, aws_iam_role.task.arn]",
+    "        Condition = {",
+    '          StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" }',
+    "        }",
+    "      },",
   ];
 
   it.each([
@@ -2974,6 +3264,303 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ].join("\n"),
       servicesNotIgnoringTaskDefinition,
       "丢了 desired_count",
+    ],
+    [
+      "服务挂了补录任务定义",
+      [
+        'resource "aws_ecs_service" "backfill" {',
+        '  name            = "backfill"',
+        "  cluster         = aws_ecs_cluster.app.id",
+        "  task_definition = aws_ecs_task_definition.refund_backfill.arn",
+        "  desired_count   = 1",
+        "}",
+      ].join("\n"),
+      servicesRunningOneoff,
+      "backfill：服务挂了一次性任务定义",
+    ],
+    // ── 补录任务定义与 RunTask 授权（#1827）─────────────────────────
+    // 补录任务定义骨架：坏样例只换 family / command / 日志前缀。
+    [
+      "补录任务定义的 family 写错",
+      [
+        'resource "aws_ecs_task_definition" "refund_backfill" {',
+        '  family = "${var.project}-${var.environment}-oneoff"',
+        "}",
+      ].join("\n"),
+      refundBackfillPolicyViolations,
+      "补录任务定义的 family 不是",
+    ],
+    [
+      "补录任务定义的默认 command 不是补录命令",
+      [
+        'resource "aws_ecs_task_definition" "refund_backfill" {',
+        '  family = "${var.project}-${var.environment}-refund-backfill"',
+        "  container_definitions = jsonencode([",
+        "    {",
+        '      name    = "refund_backfill"',
+        '      command = ["node", "build/scheduler/migrate-cli.js"]',
+        "    }",
+        "  ])",
+        "}",
+      ].join("\n"),
+      refundBackfillPolicyViolations,
+      "默认 command 不是 npm run db:refund-backfill",
+    ],
+    [
+      "补录任务定义的日志流前缀写错",
+      [
+        'resource "aws_ecs_task_definition" "refund_backfill" {',
+        "  container_definitions = jsonencode([",
+        "    {",
+        '      name = "refund_backfill"',
+        "      logConfiguration = {",
+        "        options = {",
+        '          "awslogs-stream-prefix" = "oneoff"',
+        "        }",
+        "      }",
+        "    }",
+        "  ])",
+        "}",
+      ].join("\n"),
+      refundBackfillPolicyViolations,
+      "日志流前缀不是 refund-backfill",
+    ],
+    // policy 骨架：坏样例只换 Statement 条目，垫着合规的 RunTask /
+    // PassRole 语句，保证违规只来自另加或改坏的那部分。
+    [
+      "补录 RunTask 不带集群条件",
+      REFUND_BACKFILL_POLICY([
+        "      {",
+        '        Sid      = "EcsRunRefundBackfillTask"',
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:RunTask"',
+        '        Resource = ["${local.ecs_arn_prefix}:task-definition/${aws_ecs_task_definition.refund_backfill.family}:*"]',
+        "      },",
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+      ]),
+      refundBackfillPolicyViolations,
+      "RunTask 没限定在本集群",
+    ],
+    [
+      "补录 RunTask 的 Resource 用不带 :* 的 family ARN",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT.map((line) =>
+          line.replace(
+            'family}:*"',
+            'family}"',
+          ),
+        ),
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+      ]),
+      refundBackfillPolicyViolations,
+      "RunTask 的 Resource 不是 refund_backfill family:*",
+    ],
+    [
+      "补录 RunTask 的 Resource 指到别的任务定义",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT.map((line) =>
+          line.replace("refund_backfill.family", "oneoff.family"),
+        ),
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+      ]),
+      refundBackfillPolicyViolations,
+      "RunTask 的 Resource 不是 refund_backfill family:*",
+    ],
+    [
+      "补录 PassRole 没限定只传给 ecs-tasks",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        "      {",
+        '        Sid      = "IamPassTaskRoles"',
+        '        Effect   = "Allow"',
+        '        Action   = "iam:PassRole"',
+        "        Resource = [aws_iam_role.execution.arn, aws_iam_role.task.arn]",
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "PassRole 没限定只传给 ecs-tasks",
+    ],
+    [
+      "补录 PassRole 传了别的角色",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT.map((line) =>
+          line.replace(
+            "[aws_iam_role.execution.arn, aws_iam_role.task.arn]",
+            "[aws_iam_role.execution.arn, aws_iam_role.task.arn, aws_iam_role.deploy.arn]",
+          ),
+        ),
+      ]),
+      refundBackfillPolicyViolations,
+      "PassRole 传了别的角色",
+    ],
+    [
+      "补录 policy 出现通配",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "*"',
+        '        Resource = ["*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      '补录 policy 里出现通配 "*"',
+    ],
+    [
+      "补录 policy 用服务前缀通配 ecs:*",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["ecs:*"]',
+        '        Resource = ["${local.ecs_arn_prefix}:task-definition/${aws_ecs_task_definition.oneoff.family}:*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "补录 policy 的 Action 带通配：ecs:*",
+    ],
+    [
+      "补录 policy 第二条 RunTask 语句指向 oneoff family",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:RunTask"',
+        '        Resource = ["${local.ecs_arn_prefix}:task-definition/${aws_ecs_task_definition.oneoff.family}:*"]',
+        "        Condition = {",
+        '          StringEquals = { "ecs:cluster" = aws_ecs_cluster.app.arn }',
+        "        }",
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "RunTask 的 Resource 不是 refund_backfill family:*",
+    ],
+    [
+      "补录 policy 出现白名单外的 Action（ecs:UpdateService）",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:UpdateService"',
+        '        Resource = [aws_ecs_service.web.id]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "补录 policy 出现白名单外的 Action：ecs:UpdateService",
+    ],
+    [
+      "补录 policy 的日志读取只写组 ARN（GetLogEvents 授权不生效）",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["logs:GetLogEvents", "logs:FilterLogEvents"]',
+        "        Resource = [aws_cloudwatch_log_group.scheduler.arn]",
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "logs:GetLogEvents 的 Resource 缺日志流 ARN",
+    ],
+    [
+      "补录 policy 的日志读取指到 web 日志组",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["logs:GetLogEvents", "logs:FilterLogEvents"]',
+        '        Resource = [aws_cloudwatch_log_group.web.arn, "${aws_cloudwatch_log_group.scheduler.arn}:*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "logs:GetLogEvents 的 Resource 不是 scheduler 日志组：aws_cloudwatch_log_group.web.arn",
+    ],
+    [
+      "补录 policy 的日志读取只写日志流 ARN（FilterLogEvents 授权不生效）",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["logs:GetLogEvents", "logs:FilterLogEvents"]',
+        '        Resource = ["${aws_cloudwatch_log_group.scheduler.arn}:*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "logs:FilterLogEvents 的 Resource 缺日志组 ARN",
+    ],
+    [
+      "补录 policy 的 DescribeTasks 授权到所有集群",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:DescribeTasks"',
+        '        Resource = ["${local.ecs_arn_prefix}:task/*/*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "DescribeTasks 的 Resource 不是本集群的 task ARN",
+    ],
+    [
+      "补录 policy 第二条 PassRole 语句不限定 ecs-tasks",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "iam:PassRole"',
+        "        Resource = [aws_iam_role.task.arn]",
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "PassRole 没限定只传给 ecs-tasks",
+    ],
+    [
+      "补录 policy 带 GetSecretValue",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "secretsmanager:GetSecretValue"',
+        '        Resource = [aws_secretsmanager_secret.app.arn]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "补录 policy 不许带 secretsmanager:GetSecretValue",
+    ],
+    [
+      "补录 policy 被挂到用户身上",
+      [
+        REFUND_BACKFILL_POLICY([
+          ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+          ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        ]),
+        "",
+        'resource "aws_iam_user_policy_attachment" "backfill_ops" {',
+        "  user       = aws_iam_user.sms.name",
+        "  policy_arn = aws_iam_policy.refund_backfill_run_task.arn",
+        "}",
+      ].join("\n"),
+      refundBackfillPolicyViolations,
+      "把补录 policy 挂到了身份上",
+    ],
+    [
+      "缺补录输出",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+      ]),
+      refundBackfillPolicyViolations,
+      '缺 output "refund_backfill_run_task_policy_arn"',
     ],
   ])("抓到 %s", (_name, sample, check, needle) => {
     const violations = check(sample);
