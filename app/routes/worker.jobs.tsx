@@ -1,11 +1,12 @@
 // Worker 的可抢工单列表（#235，design-system/labors/pages/worker.md
 // 「工单卡片」）：数据经 commandsFor 走查询门面——Grab 前地址按查看者
 // 裁剪，只有区 / 城市（#164）。手机优先，一列卡片：标题 + 到手金额，
-// 区 / 城市与时间窗口，Organization 名义发布的单带 Organization 名称行
-//（#748，ADR 0007，不显示发布的 Member），第三行 Requester 评分（#490，
-// 聚合 { average, count }，无评分显示「暂无评分」）；整张卡链接到详情页，
-// 卡片上不放抢单按钮（避免误触，抢单只在详情页底部操作栏）。筛选条、
-// 距离、标签由后续子票补。
+// 第二行区 / 城市、大约距离（#1828，suburb 中心点估算；送货单写明
+// 「到取货点」并另显示「取货到送达」估算）与时间窗口，Organization
+// 名义发布的单带 Organization 名称行（#748，ADR 0007，不显示发布的
+// Member），第三行 Requester 评分（#490，聚合 { average, count }，
+// 无评分显示「暂无评分」）；整张卡链接到详情页，卡片上不放抢单按钮
+//（避免误触，抢单只在详情页底部操作栏）。筛选条、标签由后续子票补。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.jobs";
 
@@ -18,6 +19,11 @@ import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatRating } from "../i18n/rating-format";
+import { formatDistanceKm, formatPickupToDropoffKm } from "../i18n/distance-format";
+import {
+  roundDistanceKm,
+  type RoundedDistanceKm,
+} from "../core/distance-rounding";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { Alert } from "../ui/alert";
@@ -43,6 +49,19 @@ type OpenJobRow = {
   organizationName: string | null;
   /** Requester 的评分聚合（#490）：键只有 average / count，无评分 null + 0。 */
   requesterRating: { average: number | null; count: number };
+  /**
+   * 大约距离（#1828，ADR 0009 / ADR 0017）：命令层用 suburb 中心点算的
+   * km，loader 在服务端取整后才下发（整公里或「<1」，文案在渲染时做）。
+   * 原始浮点不能下发：取货 suburb 公开，精确的取货到送达距离能在公开的
+   * suburb 中心点表里唯一反推出送达 suburb。任一 suburb 查不到中心点时是
+   * null（卡片不渲染距离——这种 Job 本来不可见，只是兜底）。只带数字，
+   * 不带地址字段（street / postcode / 送达地址不下发）。
+   */
+  distanceKm: RoundedDistanceKm | null;
+  /** 送货单的取货到送达估算（#1828，同样已取整）：非送货单或查不到中心点是 null。 */
+  pickupToDropoffKm: RoundedDistanceKm | null;
+  /** 送货单（#1828）：距离按取货点算，卡片写明「到取货点」。 */
+  isDelivery: boolean;
   /**
    * Priority Window 内 Tier 不够时的开放时刻（#744，ISO 字符串，卡片
    * 显示「X 分钟后开放」）：可抢（含 Favorite / Tier 够 / 公开阶段）是
@@ -110,6 +129,16 @@ export async function loader({ request }: Route.LoaderArgs) {
       average: entry.requesterRating.average,
       count: entry.requesterRating.count,
     },
+    // 大约距离（#1828）：命令层在地址裁剪前算好，这里在服务端取整后
+    // 才下发（原始浮点能反推送达 suburb，见 OpenJobRow 注释）；没写的键
+    // （suburb 查不到中心点）落 null，卡片不渲染距离。
+    distanceKm:
+      entry.toJobKm === undefined ? null : roundDistanceKm(entry.toJobKm),
+    pickupToDropoffKm:
+      entry.pickupToDropoffKm === undefined
+        ? null
+        : roundDistanceKm(entry.pickupToDropoffKm),
+    isDelivery: entry.job.category?.categoryId === "delivery",
     // waiting 行带开放时刻（#744），其余行 null：ISO 下发（loader 数据
     // 要过 JSON 序列化），分钟数留给组件渲染时现算。
     opensAt: entry.opensAt === undefined ? null : entry.opensAt.toISOString(),
@@ -201,6 +230,29 @@ export default function WorkerJobsPage() {
                   </CardHeader>
                   <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
                     {location && <span>{location}</span>}
+                    {/* 大约距离（#1828，design-system/labors/pages/worker.md
+                        第二行：地点、距离、开始时间）：suburb 中心点估算，
+                        loader 已取整；查不到中心点（distanceKm null）整段
+                        不渲染。送货单的距离按取货点算，写明「到取货点」；
+                        「取货到送达」是另一个估算值。nowrap 防止数字与
+                        单位断行。 */}
+                    {row.distanceKm !== null && (
+                      <span className="whitespace-nowrap tabular-nums">
+                        {/* 送货单的距离按取货点算：同一文本节点拼「到取货
+                            点」，整段不断行（大约距离 + 单位之间也不换行）。 */}
+                        {row.isDelivery
+                          ? `${formatDistanceKm(lang, row.distanceKm)} ${t(
+                              lang,
+                              "worker.jobs.distanceToPickup",
+                            )}`
+                          : formatDistanceKm(lang, row.distanceKm)}
+                      </span>
+                    )}
+                    {row.isDelivery && row.pickupToDropoffKm !== null && (
+                      <span className="whitespace-nowrap tabular-nums">
+                        {formatPickupToDropoffKm(lang, row.pickupToDropoffKm)}
+                      </span>
+                    )}
                     <span className="tabular-nums">{row.timeWindowText}</span>
                   </p>
                   {/* Priority Window（#744）：Tier 不够的 Worker 可见但还

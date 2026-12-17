@@ -17,6 +17,15 @@ export default {
   "worker.jobs.empty.incompleteTitle": "Finish your profile to see matched jobs",
   "worker.jobs.empty.incompleteDescription":
     "Add your home suburb and at least one Category in Me, then matched jobs will appear here.",
+  // 卡片的大约距离（#1828，ADR 0009 / ADR 0017：suburb 中心点估算）。
+  // 数字由 roundDistanceKm 取整后填入 {km}（t 不支持插值）；不足 1 km
+  // 用 distanceUnder1（不带「~」，避免「~<1 km」这种别扭文案）。
+  "worker.jobs.distance": "~{km} km",
+  "worker.jobs.distanceUnder1": "<1 km",
+  // 送货单（#1828）：距离按取货点算，卡片写明；另显示取货到送达的
+  // 估算。{distance} 是同语言 formatDistanceKm 的结果（带「~」或「<1」）。
+  "worker.jobs.distanceToPickup": "to pickup",
+  "worker.jobs.pickupToDropoff": "Pickup to drop-off {distance}",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "Job details · Labors",
   "worker.jobDetail.youReceive": "You receive",

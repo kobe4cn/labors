@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
 import { InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
+import { jobDistancesKm } from "../core/job-distance";
 import { lookupSuburb } from "../core/nz-suburbs";
+import { isJobVisibleToWorker } from "../core/worker-visibility";
 import { requesterJobRows } from "../requester/job-rows";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { workerEarnings } from "../worker/earnings";
@@ -87,6 +89,30 @@ describe("seedDemo", () => {
     expect(
       jobs.some((job) => (job.requiredEquipment ?? []).length > 0),
     ).toBe(true);
+  });
+
+  it("worker-1 可抢列表里有一张 Mount Wellington 的普通单（非送货），可见且带大约距离（#1828 验收）", async () => {
+    const repo = await seededRepo();
+    await seedDemo(repo, new InMemoryPhotoStore(), NOW);
+
+    // 浏览器验收要在 /worker/jobs 现场看到 Ōtāhuhu→Mount Wellington 普通单的
+    // 「约 N km」（不带「到取货点」）：演示数据里得有这么一张 open 单，并且
+    // 对 worker-1 可见（Category / Equipment / Service Area 都满足）。
+    const profile = await repo.getWorkerProfile("worker-1");
+    expect(profile).toBeDefined();
+    const candidates = (await repo.listJobs()).filter(
+      (job) =>
+        job.status === "open" &&
+        job.addressSuburb === "Mount Wellington" &&
+        job.category?.categoryId !== "delivery",
+    );
+    expect(candidates).toHaveLength(1);
+    const [job] = candidates;
+    expect(job.category?.requiredCredential).toBeUndefined();
+    expect(isJobVisibleToWorker(profile, job)).toBe(true);
+    expect(jobDistancesKm(profile, job)).toEqual({
+      toJobKm: expect.any(Number),
+    });
   });
 
   it("给 worker-1 造出锁定中、待打款和一个待转账批次，worker-2 看不到 worker-1 的数", async () => {
