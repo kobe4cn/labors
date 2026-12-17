@@ -243,6 +243,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.variation.approvedAmountLabel": "已批准的追加金额",
   "requester.jobDetail.variation.approve": "批准",
   "requester.jobDetail.variation.reject": "拒绝",
+  // 网关不支持追加扣款（paymentAvailable false）时待批准卡片的说明
+  //（#1854，方案 C）。
+  "requester.jobDetail.variation.approveUnavailable":
+    "暂不支持在线批准追加付款。你可以拒绝，或者先通过聊天和工人沟通。",
   "requester.jobDetail.variation.approvedSection":
     "已批准的 Variation（另行扣款，不含在上方合计中）",
   "requester.jobDetail.variation.rejected": "已拒绝",
