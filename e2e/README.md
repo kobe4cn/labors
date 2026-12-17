@@ -90,4 +90,11 @@ public 下的全部业务表执行 `TRUNCATE ... RESTART IDENTITY CASCADE`。这
 
 否则拒绝运行：打印原因、退出码非 0，不 TRUNCATE 任何表。
 
+**流水线沙箱里不用手设**：有 `SANDCASTLE_PROFILE` 或 `SANDCASTLE_RUN_ID`、库名是 sandpipe
+的每票测试库（`sp_<哈希>_…`）时，建库报 42501 会自动按 `E2E_REUSE_DB=<库名>` 复用当前库，
+直接 `npm run e2e` 即可。`E2E_REUSE_DB` 是空串时按没设处理。
+
+复用模式清空后还会删掉 `categories` 里 `test-` 前缀的行：复用库同时是 Vitest 的测试库，
+PG 契约测试建的这些类目不在清表范围内，留着会让类目下拉多出几项。
+
 注意：角色有 `CREATEDB` 时一律建临时库（用完即 DROP），`E2E_REUSE_DB` 不会被用到。
