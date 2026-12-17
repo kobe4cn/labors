@@ -2260,9 +2260,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
 取消、降价只有 Requester 能做，过期退款由调度在同一轮里生成并派发，
 没有可插手的时间窗。下面的补录要往新库写，走**补录一次性任务**（
 `refund_backfill_task_definition_family`，#1827）：命令默认只预演，
-正式写入前要两人复核预演输出、管理员把
-`refund_backfill_run_task_policy_arn` 临时挂给执行人、跑完立即卸下
-（步骤见第 1 类）。oneoff 与补录任务的 RunTask 权限都是高权限，只给
+管理员先把
+`refund_backfill_run_task_policy_arn` 临时挂给执行人，预演输出经两人
+复核后再正式写入，跑完立即卸下（步骤见第 1 类）。oneoff 与补录任务的 RunTask 权限都是高权限，只给
 有管理权限的人。
 
 1. **退款**。用 Stripe 列出恢复点之后创建的 Refund（Dashboard 按时间
@@ -2314,9 +2314,30 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    tag**。旧镜像里没有这个文件，用旧 tag 跑会因为找不到文件、任务直接
    失败（日志里是 node 报模块找不到，不是补录命令的固定文案）；这时先
    照「Worker 银行账号加密」一节的 image_tag 提示把 tag 更新为含本产物
-   的再跑。步骤：
+   的再跑。另外 `image_tag` 要与当前 web 服务实际部署的 sha 一致（部署工作流只给
+   web / scheduler / oneoff 注册新 revision，不更新补录任务定义），否则旧代码会对着
+   已迁移的新 schema 写库：管理员先用 `aws ecs describe-task-definition` 对比两个
+   任务定义的 `containerDefinitions[0].image`（补录 policy 不含这个权限）。
+   挂授权要在预演之前：预演本身也要 RunTask，没挂授权时执行人跑不了。步骤：
 
-   1. **预演**：不带 `--confirm` 跑。run-task 示例照上面「连接」一节的
+   1. **管理员临时挂授权**：`refund_backfill_run_task_policy_arn` 默认
+      不挂给任何人。执行人由管理员先把 policy 挂上，预演和正式补录都靠它（挂用户或角色按执行
+      人用的身份选一个）：
+
+      ```sh
+      aws iam attach-user-policy \
+        --policy-arn <refund_backfill_run_task_policy_arn> \
+        --user-name <执行人>
+      # 执行人用角色时改用：aws iam attach-role-policy \
+      #   --policy-arn <…> --role-name <执行角色>
+      ```
+
+      只有管理员能做这一步，而且要想清楚：这个 policy 的 RunTask 权限
+      **等同用任务里注入的 `DATABASE_URL` 跑任意命令**——`--overrides`
+      能把 command 换成任何命令，IAM 挡不住这一点；oneoff 的 RunTask
+      权限同理且更宽，同样能把命令换成补录（迁移、建运营账号、换密码、
+      补录都跑它）。两类权限都只给有管理权限的人。
+   2. **预演**：不带 `--confirm` 跑。run-task 示例照上面「连接」一节的
       网络配置（私有子网 + ECS 安全组），任务定义与容器名换补录的；
       `--overrides` 是**整体替换** command，参数要写全（含前面的
       `npm run db:refund-backfill --`）：
@@ -2340,7 +2361,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
       参数从 Stripe 的 metadata 与 Refund 对象抄，**不要**把
       `DATABASE_URL` 写进 `--overrides`（连接串由任务定义的 secrets
       注入，覆盖它是把库换成别的库）。
-   2. **两人复核**预演输出：stdout 是 `预演，未写入。将写入的行：` 加
+   3. **两人复核**预演输出：stdout 是 `预演，未写入。将写入的行：` 加
       JSON（列名与表一致），`ledger_entry_id`、`job_id`、
       `payment_intent_id`、`amount`、`reference`、`created_at` 逐个和
       Stripe 对；部分退款还有一行 `gateway_refund_shortfalls` 的 JSON
@@ -2353,24 +2374,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
       aws logs tail /<project>/<environment>/scheduler \
         --log-stream-name-prefix refund-backfill/refund_backfill --since 30m
       ```
-   3. **管理员临时挂授权**：`refund_backfill_run_task_policy_arn` 默认
-      不挂给任何人。执行人由管理员先把 policy 挂上（挂用户或角色按执行
-      人用的身份选一个）：
-
-      ```sh
-      aws iam attach-user-policy \
-        --policy-arn <refund_backfill_run_task_policy_arn> \
-        --user-name <执行人>
-      # 执行人用角色时改用：aws iam attach-role-policy \
-      #   --policy-arn <…> --role-name <执行角色>
-      ```
-
-      只有管理员能做这一步，而且要想清楚：这个 policy 的 RunTask 权限
-      **等同用任务里注入的 `DATABASE_URL` 跑任意命令**——`--overrides`
-      能把 command 换成任何命令，IAM 挡不住这一点；oneoff 的 RunTask
-      权限同理且更宽，同样能把命令换成补录（迁移、建运营账号、换密码、
-      补录都跑它）。两类权限都只给有管理权限的人。
-   4. **正式补录**：执行人带 `--confirm` 再跑同一条命令（第 1 步的
+   4. **正式补录**：执行人带 `--confirm` 再跑同一条命令（第 2 步的
       `command` 数组末尾加 `"--confirm"`）。stdout 变成
       `已提交。写入的行：` 加同样的 JSON，核对内容与预演一致。多笔退款
       逐条跑，一笔一个任务。

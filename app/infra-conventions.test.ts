@@ -1296,6 +1296,37 @@ export function refundBackfillPolicyViolations(tf: string): string[] {
     }
   }
 
+  // DescribeTasks 只许看本集群的任务。
+  for (const describe of statementsWith("ecs:DescribeTasks")) {
+    const resources = statementValues(describe, "Resource");
+    if (
+      resources.length !== 1 ||
+      resources[0] !==
+        "${local.ecs_arn_prefix}:task/${aws_ecs_cluster.app.name}/*"
+    ) {
+      violations.push("DescribeTasks 的 Resource 不是本集群的 task ARN");
+    }
+  }
+
+  // 日志读取只许 scheduler 日志组：GetLogEvents 的资源类型是 log-stream，
+  // aws_cloudwatch_log_group 的 arn 属性不带 :*，只写组 ARN 时授权不生效，
+  // 必须同时列出 "${...arn}:*"。
+  const schedulerLogGroup = "aws_cloudwatch_log_group.scheduler.arn";
+  const schedulerLogStreams = "${aws_cloudwatch_log_group.scheduler.arn}:*";
+  for (const logAction of ["logs:GetLogEvents", "logs:FilterLogEvents"]) {
+    for (const logs of statementsWith(logAction)) {
+      const resources = statementValues(logs, "Resource");
+      for (const resource of resources) {
+        if (![schedulerLogGroup, schedulerLogStreams].includes(resource)) {
+          violations.push(`${logAction} 的 Resource 不是 scheduler 日志组：${resource}`);
+        }
+      }
+      if (!resources.includes(schedulerLogStreams)) {
+        violations.push(`${logAction} 的 Resource 缺日志流 ARN（组 ARN 加 :*）`);
+      }
+    }
+  }
+
   // 四类挂载资源谁都不许引用这条 policy：默认不挂给任何人，「用完卸下」
   // 靠 detach， Terraform 里出现挂载就是有人把它固化到了身份上。
   const attachmentTypes = [
@@ -3415,6 +3446,48 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ]),
       refundBackfillPolicyViolations,
       "补录 policy 出现白名单外的 Action：ecs:UpdateService",
+    ],
+    [
+      "补录 policy 的日志读取只写组 ARN（GetLogEvents 授权不生效）",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["logs:GetLogEvents", "logs:FilterLogEvents"]',
+        "        Resource = [aws_cloudwatch_log_group.scheduler.arn]",
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "logs:GetLogEvents 的 Resource 缺日志流 ARN",
+    ],
+    [
+      "补录 policy 的日志读取指到 web 日志组",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = ["logs:GetLogEvents", "logs:FilterLogEvents"]',
+        '        Resource = [aws_cloudwatch_log_group.web.arn, "${aws_cloudwatch_log_group.scheduler.arn}:*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "logs:GetLogEvents 的 Resource 不是 scheduler 日志组：aws_cloudwatch_log_group.web.arn",
+    ],
+    [
+      "补录 policy 的 DescribeTasks 授权到所有集群",
+      REFUND_BACKFILL_POLICY([
+        ...REFUND_BACKFILL_RUN_TASK_STATEMENT,
+        ...REFUND_BACKFILL_PASS_ROLE_STATEMENT,
+        "      {",
+        '        Effect   = "Allow"',
+        '        Action   = "ecs:DescribeTasks"',
+        '        Resource = ["${local.ecs_arn_prefix}:task/*/*"]',
+        "      },",
+      ]),
+      refundBackfillPolicyViolations,
+      "DescribeTasks 的 Resource 不是本集群的 task ARN",
     ],
     [
       "补录 policy 第二条 PassRole 语句不限定 ecs-tasks",

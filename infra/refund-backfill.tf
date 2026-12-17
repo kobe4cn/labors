@@ -30,11 +30,15 @@ resource "aws_iam_policy" "refund_backfill_run_task" {
         Resource = ["${local.ecs_arn_prefix}:task/${aws_ecs_cluster.app.name}/*"]
       },
       # 补录结果打 stdout，日志与调度进程共用一个日志组，只读不写。
+      # GetLogEvents 的资源类型是 log-stream：aws_cloudwatch_log_group 的
+      # arn 不带 :*，只写组 ARN 时这条授权不生效，要同时列出 "arn:*"。
+      # FilterLogEvents 只能按组授权，执行人能读到整个 scheduler 日志组
+      #（含调度进程与 oneoff 的输出），属可接受的范围。
       {
         Sid      = "LogsReadRefundBackfill"
         Effect   = "Allow"
         Action   = ["logs:GetLogEvents", "logs:FilterLogEvents"]
-        Resource = [aws_cloudwatch_log_group.scheduler.arn]
+        Resource = [aws_cloudwatch_log_group.scheduler.arn, "${aws_cloudwatch_log_group.scheduler.arn}:*"]
       },
       # RunTask 要引用 execution / task 角色：PassRole 只到这两个角色，
       # 且只传给 ECS，传给别的服务一律拒绝。
