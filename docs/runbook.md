@@ -1166,7 +1166,7 @@ npm run db:reencrypt-bank-accounts
   用旧 tag 跑会因为找不到文件、任务直接失败（日志里是 node 报模块找不到，
   不是本 CLI 的固定文案）；这时先按 `infra/README.md` 的流程把
   `image_tag` 更新为含本产物的 tag（推镜像见该文件「首次 apply 顺序」
-  第 4 步）再 `terraform apply`，然后重跑上面的 run-task。
+  第 6 步）再 `terraform apply`，然后重跑上面的 run-task。
 
   `DATABASE_URL` 和 `BANK_ACCOUNT_ENCRYPTION_KEYS` 由任务定义从 app secret
   注入，`NODE_ENV=production` 来自任务定义的 `app_environment`：

@@ -3984,11 +3984,6 @@ export function readmeContentViolations(readme: string): string[] {
     "--service <web_service_name>",
     "--service <scheduler_service_name>",
     "--force-new-deployment",
-    "--launch-type FARGATE",
-    "assignPublicIp=DISABLED",
-    "migrate-cli.js",
-    "private_subnet_ids",
-    "ecs_security_group_id",
     "#1716",
   ];
   for (const needle of requiredStrings) {
@@ -4007,22 +4002,58 @@ export function readmeContentViolations(readme: string): string[] {
       "README 的「写 secret」步骤要排在「触发部署工作流」之前：先有 secret 再触发部署",
     );
   }
-  // 第 7 步强制重新部署用的是 Terraform 注册的任务定义（镜像 tag 是
-  // var.image_tag），必须写明只在 image_tag 等于已推送 sha 时适用（#1863）。
-  // README 别处（DATABASE_URL 一节）也有 --force-new-deployment，所以只看
-  // 第 7 步到第 8 步之间的文本。
-  const forceStepAt = readme.indexOf("**强制重新部署两个服务**");
-  const forceStepEnd = forceStepAt === -1 ? -1 : readme.indexOf("\n8. ", forceStepAt);
-  const forceStep =
-    forceStepAt === -1
-      ? ""
-      : readme.slice(forceStepAt, forceStepEnd === -1 ? undefined : forceStepEnd);
-  if (!forceStep.includes("image_tag") || !forceStep.includes("--force-new-deployment")) {
+  // 第 7 步强制重新部署用的是服务当前指向的任务定义；两个服务对
+  // task_definition 设了 ignore_changes，工作流没更新过服务时它还停在
+  // Terraform 首次建的版本上，必须写明这一点（#1863）。README 别处
+  // （DATABASE_URL 一节）也有 --force-new-deployment，所以只看第 7 步到
+  // 第 8 步之间的文本。
+  const forceStep = readmeStepText(
+    readme,
+    "**强制重新部署两个服务**",
+    "**手工补跑迁移**",
+  );
+  if (
+    !forceStep.includes("ignore_changes") ||
+    !forceStep.includes("--force-new-deployment")
+  ) {
     violations.push(
-      "README 第 7 步强制重新部署要写明只在 image_tag 等于已推送 sha 时适用",
+      "README 第 7 步强制重新部署要写明服务对 task_definition 的 ignore_changes 与适用条件",
     );
   }
+  // 第 8 步手工补跑迁移：完整 run-task 命令的关键片段要写在第 8 步里（第 3
+  // 步的输出清单也有子网、安全组的名字，所以不能全文搜），任务定义要用工作
+  // 流日志里的完整 ARN，不能只写 family 名（terraform apply 会注册更新版本）。
+  const migrateStep = readmeStepText(
+    readme,
+    "**手工补跑迁移**",
+    "**域名指向**",
+  );
+  for (const needle of [
+    "--launch-type FARGATE",
+    "assignPublicIp=DISABLED",
+    "migrate-cli.js",
+    "private_subnet_ids",
+    "ecs_security_group_id",
+    "oneoff 新版本",
+  ]) {
+    if (!migrateStep.includes(needle)) {
+      violations.push(`README 第 8 步手工补跑迁移缺少「${needle}」`);
+    }
+  }
   return violations;
+}
+
+// 取 README 里从 startMarker 到 endMarker 之间的文本；找不到起点返回空串，
+// 找不到终点取到文末。
+function readmeStepText(
+  readme: string,
+  startMarker: string,
+  endMarker: string,
+): string {
+  const start = readme.indexOf(startMarker);
+  if (start === -1) return "";
+  const end = readme.indexOf(endMarker, start);
+  return readme.slice(start, end === -1 ? undefined : end);
 }
 
 function readInfraReadme(): string {
@@ -4430,9 +4461,10 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
       "3. **全量 apply**：记下 ecr_repository_url、private_subnet_ids、ecs_security_group_id 输出。",
       "5. **写 secret**：写进 app_secret_arn 指向的 secret。",
       "6. **触发部署工作流（推镜像、迁移、滚动更新）**：手动触发。",
-      "7. **强制重新部署两个服务**：只在 var.image_tag 等于已推送的提交 sha 时适用。--service <web_service_name> --force-new-deployment",
+      "7. **强制重新部署两个服务**：两个服务对 task_definition 设了 ignore_changes。--service <web_service_name> --force-new-deployment",
       "--service <scheduler_service_name> --force-new-deployment",
-      "8. **手工补跑迁移**：aws ecs run-task --launch-type FARGATE，网络配置 assignPublicIp=DISABLED，command 跑 node build/scheduler/migrate-cli.js。",
+      "8. **手工补跑迁移**：任务定义用工作流日志里 oneoff 新版本的 ARN，aws ecs run-task --launch-type FARGATE，subnets=[<private_subnet_ids>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED，command 跑 node build/scheduler/migrate-cli.js。",
+      "9. **域名指向**：CNAME 到 alb_dns_name。",
     ];
     const full = [...head, ...steps].join("\n");
     expect(readmeSectionViolations(full)).toEqual([]);
@@ -4445,24 +4477,34 @@ describe("3c 约定坏样例（去掉对应检查就要变红）", () => {
           .replace("scheduler_service_name> --force-new-deployment", "scheduler_service_name> 重新部署"),
       ),
     ).not.toEqual([]);
-    // 手工补跑迁移命令的每个关键片段删掉都要变红。
+    // 手工补跑迁移命令的每个关键片段从第 8 步删掉都要变红（第 3 步还留着
+    // 子网、安全组的名字，也要变红）。
+    const migrateLine = steps[5];
     for (const needle of [
       "--launch-type FARGATE",
       "assignPublicIp=DISABLED",
       "migrate-cli.js",
       "private_subnet_ids",
       "ecs_security_group_id",
+      "oneoff 新版本",
     ]) {
-      expect(readmeContentViolations(full.replace(needle, "已删")).join("；")).toContain(
-        needle,
+      const broken = full.replace(
+        migrateLine,
+        migrateLine.replace(needle, "已删"),
+      );
+      expect(broken).toContain(steps[0]);
+      expect(readmeContentViolations(broken).join("；")).toContain(
+        `第 8 步手工补跑迁移缺少「${needle}」`,
       );
     }
-    // 第 7 步删掉 image_tag 适用条件、恢复成无条件强制重新部署要变红。
+    // 第 7 步删掉 ignore_changes 说明、恢复成无条件强制重新部署要变红。
     expect(
       readmeContentViolations(
-        full.replace("只在 var.image_tag 等于已推送的提交 sha 时适用。", ""),
+        full.replace("两个服务对 task_definition 设了 ignore_changes。", ""),
       ).join("；"),
-    ).toContain("README 第 7 步强制重新部署要写明只在 image_tag 等于已推送 sha 时适用");
+    ).toContain(
+      "README 第 7 步强制重新部署要写明服务对 task_definition 的 ignore_changes",
+    );
     // 把触发部署工作流挪回写 secret 之前要变红。
     const swapped = [...head, steps[0], steps[2], steps[1], ...steps.slice(3)].join("\n");
     expect(readmeContentViolations(swapped).join("；")).toContain("写 secret");

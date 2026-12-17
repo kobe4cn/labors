@@ -106,7 +106,7 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    `sms_iam_user_name`、`app_secret_arn`、`ecr_repository_url`、
    `alb_dns_name`、`ecs_cluster_name`、`private_subnet_ids`、
    `ecs_security_group_id`、`web_service_name`、`scheduler_service_name`、
-   `oneoff_task_definition_family`。
+   `oneoff_task_definition_family`、`deploy_role_arn`。
 4. **生成 IAM access key**：在控制台给 `sms_iam_user_name`（短信）和
    `photo_iam_user_name`（照片）两个用户各生成一个 access key。Terraform
    不建 `aws_iam_access_key`——key 会进 state，所以由人生成后只填进
@@ -138,7 +138,9 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    {"DATABASE_URL":"<见下一节>","SESSION_SECRET":"<随机长串>","S3_ACCESS_KEY_ID":"<照片用户 key id>","S3_SECRET_ACCESS_KEY":"<照片用户 key>","AWS_SMS_ACCESS_KEY_ID":"<短信用户 key id>","AWS_SMS_SECRET_ACCESS_KEY":"<短信用户 key>","BANK_ACCOUNT_ENCRYPTION_KEYS":"<按 runbook 密钥轮换一节>","STRIPE_SECRET_KEY":"<…>","STRIPE_WEBHOOK_SECRET":"<…>","GOOGLE_TRANSLATE_API_KEY":"<…>","ADDRESSFINDER_KEY":"<…>","ADDRESSFINDER_SECRET":"<…>"}
    ```
 
-6. **触发部署工作流（推镜像、迁移、滚动更新）**：构建推镜像走
+6. **触发部署工作流（推镜像、迁移、滚动更新）**：先按「需要人准备」一
+   节把第 3 步的输出填进 GitHub environment `production` 的 environment
+   variables（含 `deploy_role_arn`），再触发。构建推镜像走
    `.github/workflows/deploy.yml`（部署 4c）：在 GitHub 上手动触发
    （`production` environment），输入确认字串 `deploy`，工作流用部署角色
    （OIDC）构建（带 `--build-arg APP_ORIGIN=https://<你的域名>`）并推到
@@ -147,12 +149,16 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    不推镜像。镜像推上去后工作流用新镜像注册 oneoff 新版本、run-task 跑
    迁移（退出码非 0 即整个部署失败、不更新服务），迁移成功后再滚动更新
    Web 与调度两个服务——首次部署的服务到这一步才第一次跑起来。
-7. **强制重新部署两个服务**：只在 `var.image_tag`（Terraform 注册的任务
-   定义里的镜像 tag）恰好等于刚推送的提交 sha 时才用得上——
-   `--force-new-deployment` 让 ECS 按 Terraform 里的任务定义重新拉镜像，
-   tag 对不上就拉不到镜像。正常走完第 6 步时工作流已把两个服务指向新
-   任务定义，用不着这一步；确认前提成立后对 Web 和调度两个服务**各**
-   执行一次：
+7. **强制重新部署两个服务**：`--force-new-deployment` 按服务**当前**指
+   向的任务定义重新起任务，不换镜像。正常走完第 6 步时工作流已把两个服
+   务指向新任务定义，首次部署用不着这一步；它用在服务已经指向可用镜像、
+   只是要让任务重新读 secret 的时候（例如下面换数据库密码、runbook 换密
+   钥之后）。注意两个服务对 `task_definition` 设了 `ignore_changes`：工
+   作流没走到更新服务那步时，服务还停在第 3 步 Terraform 建的版本上，那
+   个版本的镜像 tag 是当时的 `var.image_tag`（ECR 里没有这个 tag 就起不
+   来），事后改 `image_tag` 再 apply 也不会改服务指向的版本——这种情况
+   别用这一步，重新触发第 6 步的工作流。对 Web 和调度两个服务**各**执
+   行一次：
 
    ```sh
    aws ecs update-service \
@@ -167,22 +173,30 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    ```
 
 8. **手工补跑迁移**：第 6 步工作流的迁移失败、修好之后想单独重跑
-   （不重新触发整条工作流）时手动 run-task；网络配置与工作流里的一样
-   （私有子网 + ECS 安全组，不开公网 IP）：
+   （不重新触发整条工作流）时手动 run-task。任务定义用那次工作流日志里
+   「oneoff 新版本：」打印的完整 ARN，不要只写 family 名：family 名解析
+   到最新 ACTIVE 版本，而 `terraform apply` 只要改到 oneoff 的任何输入
+   （`image_tag`、`domain_name`、secret 键等）就会注册一个镜像为
+   `var.image_tag` 的更新版本，那时最新版本不一定是工作流推的镜像（拿不
+   准就先 `aws ecs describe-task-definition --task-definition <ARN>
+   --query 'taskDefinition.containerDefinitions[0].image'` 核对镜像）。
+   网络配置与工作流里的一样（私有子网 + ECS 安全组，不开公网 IP）：
 
    ```sh
    aws ecs run-task \
      --cluster <ecs_cluster_name> \
-     --task-definition <oneoff_task_definition_family> \
+     --task-definition <工作流日志里 oneoff 新版本的完整 ARN> \
      --launch-type FARGATE \
      --network-configuration \
      "awsvpcConfiguration={subnets=[<private_subnet_ids，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}" \
      --overrides '{"containerOverrides":[{"name":"oneoff","command":["node","build/scheduler/migrate-cli.js"]}]}'
    ```
 
-   family 名不带版本号，解析到最新 ACTIVE 版本，也就是最近一次部署
-   工作流注册的镜像；任务退出码要为 0 才算迁移成功（wait tasks-stopped
-   之后 describe-tasks 查 exitCode，与 deploy.yml 的做法一致）。
+   任务退出码要为 0 才算迁移成功（`aws ecs wait tasks-stopped` 之后
+   `describe-tasks` 查 `tasks[0].containers[0].exitCode`，与 deploy.yml
+   的做法一致）。手工迁移成功后服务仍停在原来的任务定义上，首次部署时
+   还要重新触发第 6 步的工作流让服务换上新镜像（镜像已存在会跳过构建，
+   迁移重跑一次无害）。
    建第一个运营账号也用这个任务定义手动跑：`--overrides` 的 `command`
    换成建运营账号命令，见 runbook「创建第一个运营账号（#1710）」。
    同一个任务定义也用来跑恢复后的只读核对：`command` 换成
