@@ -2257,6 +2257,13 @@ describe("/worker/me 渲染：「我的 Credential」链接与提醒标记（#76
     expect(html).toContain("Needs attention");
   });
 
+  it("有进入 Auto-Grab Rule 设置页的链接（#1907）：href 指向 /worker/me/auto-grab", async () => {
+    const html = await renderWithCredentials();
+
+    expect(html).toContain('href="/worker/me/auto-grab"');
+    expect(html).toContain("Auto-Grab Rule");
+  });
+
   it("中文界面：链接与标记都用字典文案（全角标点）", async () => {
     const html = await renderWithCredentials({ lang: "zh-CN" });
 

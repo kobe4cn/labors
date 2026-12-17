@@ -524,6 +524,13 @@ export default function WorkerMePage() {
             {t(lang, "worker.me.credentialsAttention")}
           </span>
         )}
+        {/* 自动抢单规则入口（#1907）：条件在独立子页设置。 */}
+        <Link
+          to="/worker/me/auto-grab"
+          className="font-semibold text-primary hover:underline"
+        >
+          {t(lang, "worker.me.autoGrabLink")}
+        </Link>
       </div>
       {/* Tier 卡片是只读展示，不进下面的表单（#489）；Reliability 卡片
           同样只读（#635）。 */}
