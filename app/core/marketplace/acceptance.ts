@@ -25,6 +25,8 @@ import { type MarketplaceContext, putPhoto, type PhotoUpload } from "./context";
 import {
   completeAcceptance,
   preconditionOf,
+  publishDisputeToEach,
+  recipientsFor,
   sendSmsToRequesterSide,
 } from "./shared";
 
@@ -395,6 +397,18 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       } catch (error) {
         const errorName = error instanceof Error ? error.name : typeof error;
         console.error(`notification evidenceRejected ${next.id}: ${errorName}`);
+      }
+      // 第二次打回进 Dispute（#1781）：给 Requester 一侧发 disputeOpened
+      // （个人发本人、Organization 按 recipientsFor 展开）。不给 Worker
+      // 发——上面已有 evidenceRejected{disputed:true}，不重复通知。用
+      // next 判断（ABA 下 current 的 rejections 可能还是 0 条）。
+      if (next.status === "disputed") {
+        await publishDisputeToEach(
+          notifier,
+          "disputeOpened",
+          next,
+          await recipientsFor(ctx, next.requesterId, next.jobId),
+        );
       }
       // 打回不碰账本：钱只在 Acceptance 时从 SECURED 转 PAYABLE（ADR 0004）
       return next;

@@ -3,7 +3,11 @@ import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
 import { isPlausibleId } from "./ids";
-import { preconditionOf } from "./marketplace/shared";
+import {
+  preconditionOf,
+  publishDisputeToEach,
+  recipientsFor,
+} from "./marketplace/shared";
 import { isPhotoUpload } from "./photo-limits";
 import { MAX_CLAIM_DESCRIPTION_LENGTH } from "./warranty-claim";
 import { putPhoto, type PhotoUpload } from "./marketplace/context";
@@ -12,6 +16,7 @@ import type {
   Clock,
   Job,
   LocalizedText,
+  Notifier,
   PhotoStore,
   Repository,
 } from "./ports";
@@ -852,10 +857,25 @@ function copyDisputeRecord(record: DisputeRecord): DisputeRecord {
 export interface DisputesDeps {
   clock: Clock;
   /** 裁决要读 Assignment（状态、双方、variations）和 Job（价格）；Rework 要转移 Assignment。 */
-  repo: Pick<Repository, "getAssignment" | "getJob" | "transitionAssignment">;
+  repo: Pick<
+    Repository,
+    | "getAssignment"
+    | "getJob"
+    | "transitionAssignment"
+    // 通知收件人按 ADR 0007 展开（#1781）：requesterId 可能是 orgId，
+    // 要经 recipientsFor 查 Organization、发布 Member 和管理员
+    | "getOrganization"
+    | "getOrganizationMember"
+    | "listOrganizationMembers"
+  >;
   store: DisputeStore;
   /** 说明所附照片的上传（#657）：与 marketplace 共用同一个照片存储。 */
   photos: PhotoStore;
+  /**
+   * 站内通知（#1781）：可选——10 处既有测试都没传，未注入时整段跳过。
+   * 生产组装传 getServerNotifier()（只写站内，不发短信）。
+   */
+  notifier?: Notifier;
 }
 
 /**
@@ -963,6 +983,28 @@ export interface Disputes {
    * 事件里的理由不下发给 Worker（#439 只做中性提示）。
    */
   badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]>;
+}
+
+/**
+ * Dispute 门面的站内通知（#1781）：Requester 一侧按 ADR 0007 的
+ * recipientsFor 展开（个人发本人、Organization 发发布 Member 或管理员），
+ * Worker 另发 workerId。notifier 未注入时整段跳过（10 处既有测试都没传）；
+ * 发送骨架见 publishDisputeToEach：publish 失败只记一条日志，不影响
+ * 命令结果。
+ */
+async function notifyDisputeEvent(
+  notifier: Notifier | undefined,
+  repo: DisputesDeps["repo"],
+  assignment: Assignment,
+  kind: "disputeOpened" | "disputeResolved",
+): Promise<void> {
+  if (notifier === undefined) {
+    return;
+  }
+  await publishDisputeToEach(notifier, kind, assignment, [
+    ...(await recipientsFor({ repo }, assignment.requesterId, assignment.jobId)),
+    assignment.workerId,
+  ]);
 }
 
 export function createDisputes(deps: DisputesDeps): Disputes {
@@ -1192,6 +1234,8 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           "assignment is no longer evidenceSubmitted",
         );
       }
+      // Requester 主动送回 Dispute 也算一条进入路径（#1781）：通知双方
+      await notifyDisputeEvent(deps.notifier, repo, assignment, "disputeOpened");
       return moved;
     },
 
@@ -1266,6 +1310,14 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           "verdict is not pending confirmation",
         );
       }
+      // 只在财务确认成功后通知双方（#1781）：提交裁决、四眼被拒、存储层
+      // 拒绝的分支都在上面抛错，走不到这里
+      await notifyDisputeEvent(
+        deps.notifier,
+        repo,
+        assignment,
+        "disputeResolved",
+      );
       return next;
     },
 

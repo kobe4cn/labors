@@ -5,6 +5,7 @@ import type {
   Assignment,
   AssignmentPrecondition,
   AssignmentStatus,
+  Notifier,
   Repository,
 } from "../ports";
 import { hasPendingVariation } from "../variation";
@@ -192,4 +193,33 @@ export async function sendSmsToRequesterSide(
     sentAny = true;
   }
   return sentAny;
+}
+
+/**
+ * Dispute 站内通知的共用发送骨架（#1781，raiseDispute / autoDisputeDue /
+ * 第二次打回 / escalate / confirmVerdict 五处共用）：事件只有
+ * disputeOpened 与 disputeResolved 两种，都带 jobId 与 assignmentId，
+ * 不带裁决金额和裁决种类（#27 的红线）。每个收件人单独 try/catch，
+ * publish 失败只记一条日志（kind、id 与错误名），一个失败不挡后面的
+ * 收件人（#536，决定见 #468 的评论）；调用方保证先落库再通知，通知失败
+ * 不影响命令结果。
+ */
+export async function publishDisputeToEach(
+  notifier: Notifier,
+  kind: "disputeOpened" | "disputeResolved",
+  assignment: Pick<Assignment, "id" | "jobId">,
+  recipients: ReadonlyArray<string>,
+): Promise<void> {
+  for (const userId of recipients) {
+    try {
+      await notifier.publish(userId, {
+        kind,
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(`notification ${kind} ${assignment.id}: ${errorName}`);
+    }
+  }
 }
