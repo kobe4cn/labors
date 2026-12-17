@@ -199,6 +199,18 @@ export interface PublishJobInput {
    */
   customer?: SavedPaymentMethod;
   /**
+   * 取货/送达地址的门牌级坐标（#1833，ADR 0017）：只由服务端按
+   * AddressFinder 地址 id 回查、与提交地址一致才填入（路由 action 的
+   * verifiedCoordinates），不接受浏览器提交的坐标。undefined = 手改 /
+   * 手输地址或回查失败，照常发布、不存坐标。隐私数据（ADR 0017）：
+   * 不进日志和错误信息。
+   */
+  addressLat?: number;
+  addressLng?: number;
+  /** 送达地址的坐标（#1833）：约定同上，只在 delivery 类时写。 */
+  dropoffLat?: number;
+  dropoffLng?: number;
+  /**
    * 发布提交令牌（#1433，#1128 的方案 A，防重复提交）：发布页每次加载
    * 生成一个 UUID，随确认步骤原样带回。带同一令牌的第二次提交在存储侧
    * （部分唯一索引）回滚并抛 JobSubmissionDuplicateError，这里按归属查
@@ -861,6 +873,17 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
                   addressCity: address.city,
                   addressPostcode: address.postcode,
                 }),
+            // 门牌级坐标（#1830，ADR 0017）：只由服务端回查填入，两项都
+            // 有才写；手改 / 手输 / 回查失败的 Job 没有这些键。
+            ...(input.addressLat === undefined || input.addressLng === undefined
+              ? {}
+              : { addressLat: input.addressLat, addressLng: input.addressLng }),
+            // 送达坐标（#1833）：只在 delivery 类且两项都有时写。
+            ...(delivery === undefined ||
+              input.dropoffLat === undefined ||
+              input.dropoffLng === undefined
+              ? {}
+              : { dropoffLat: input.dropoffLat, dropoffLng: input.dropoffLng }),
             // requiredEquipment 只在非空时写（#381）：不要求的 Job 没有这个键。
             ...(requiredEquipment === undefined
               ? {}
