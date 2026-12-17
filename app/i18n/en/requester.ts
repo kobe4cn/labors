@@ -260,6 +260,11 @@ export default {
     "The worker has checked in. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "Refunded",
+  // 退款已提交、网关还没退（或差额没退出去）的区（#1875）：标题含
+  // "Refund" 但不与 "Refunded" 相同，e2e 按 exact: true 区分两张卡。
+  "requester.jobDetail.refundProcessing.title": "Refund processing",
+  "requester.jobDetail.refundProcessing.note":
+    "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；标题不含 "Refunded"，
   // e2e 靠它断言退款区出现 0 次。分行展示，不加合计（ADR 0004 第 4 条）。
