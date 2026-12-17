@@ -10607,9 +10607,11 @@ test.describe.serial("主链路", () => {
     await page.setViewportSize({ width: 1280, height: 800 });
     try {
       await expect.poll(() => overflowOf(tableWrap)).toBeLessThanOrEqual(0);
-      // 竖排后行变高，先滚进视口再断言，视口下缘不参与截断。
+      // 竖排后行变高，两个按钮一上一下，各自先滚进视口再断言，视口下缘
+      // 不参与截断；卡片右边界若还在截按钮，滚完竖向位置也过不了 ratio 1。
       await transferredButton.scrollIntoViewIfNeeded();
       await expect(transferredButton).toBeInViewport({ ratio: 1 });
+      await failedButton.scrollIntoViewIfNeeded();
       await expect(failedButton).toBeInViewport({ ratio: 1 });
       const wrapBox = await tableWrap.boundingBox();
       const transferredBox = await transferredButton.boundingBox();
@@ -10794,6 +10796,7 @@ test.describe.serial("主链路", () => {
     await expect.poll(() => overflowOf(tableWrap)).toBeLessThanOrEqual(0);
     await zhTransferredButton.scrollIntoViewIfNeeded();
     await expect(zhTransferredButton).toBeInViewport({ ratio: 1 });
+    await zhFailedButton.scrollIntoViewIfNeeded();
     await expect(zhFailedButton).toBeInViewport({ ratio: 1 });
     await switchLang(page, "en", failedBatchPath);
 

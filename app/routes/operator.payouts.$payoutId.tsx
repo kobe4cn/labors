@@ -592,7 +592,11 @@ function BatchRecordForms({
   );
 }
 
-/** 已登记的行：操作人、时间，以及流水号（已转账）或原因（转账失败）。 */
+/** 已登记的行：操作人、时间，以及流水号（已转账）或原因（转账失败）。
+ *  说明列用 minmax(0, 1fr)：dt 的 nowrap 和说明文字的最长词会把这一列的
+ *  min-content 顶到约 195px（#1607），1280px 下九列合计超出容器 11px；
+ *  轨道最小值归 0 后这列能收窄，说明在窄列里折行（票面允许折行），
+ *  break-words 兜住没有空格的超长值，不横向溢出格子。 */
 function LineRecord({
   record,
   lang,
@@ -601,15 +605,15 @@ function LineRecord({
   lang: Lang;
 }) {
   return (
-    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-sm">
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-sm">
       <dt className="whitespace-nowrap text-muted-foreground">
         {t(lang, "operator.payoutBatch.record.operator")}
       </dt>
-      <dd>{record.operatorName}</dd>
+      <dd className="break-words">{record.operatorName}</dd>
       <dt className="whitespace-nowrap text-muted-foreground">
         {t(lang, "operator.payoutBatch.record.at")}
       </dt>
-      <dd>{record.at}</dd>
+      <dd className="break-words">{record.at}</dd>
       {record.bankReference !== undefined ? (
         <>
           <dt className="whitespace-nowrap text-muted-foreground">
