@@ -345,7 +345,8 @@ export interface Organizations {
    * 管理员解绑付款方式（#1243，ADR 0010）：先清库再 detach 旧的，
    * detach 失败只记日志、解绑照样生效。Customer id 保留。还没绑定时
    * 什么都不做，也不调网关。并发方已换过付款方式时抛
-   * PaymentMethodChangedError（#1389），不调网关。
+   * PaymentMethodChangedError（#1389），不调网关；并发方已解绑时按
+   * 幂等成功返回。
    */
   removePaymentMethod(actor: User, orgId: string): Promise<void>;
 }
@@ -631,7 +632,9 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
     // 日志、解绑照样生效；没绑定时什么都不做，网关零调用。清库同样带
     // 读到的旧值作条件（#1318）：并发方已经换过时条件不满足，盖不掉
     //（#1389）——此时抛 PaymentMethodChangedError，不 detach，让调用
-    // 方按 409 提示刷新后重试，而不是静默地什么都没解绑。
+    // 方按 409 提示刷新后重试，而不是静默地什么都没解绑。并发方同样是
+    // 解绑（重读已是未绑定）时目标已达成，按幂等成功返回，旧 pm 由先
+    // 清库的那一方 detach。
     async removePaymentMethod(actor, orgId) {
       await requireAdmin(actor, orgId);
       const previousPaymentMethodId =
@@ -646,6 +649,9 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
           previousPaymentMethodId,
         ))
       ) {
+        if ((await repo.getOrganization(orgId))?.paymentMethod === undefined) {
+          return;
+        }
         throw new PaymentMethodChangedError();
       }
       await detachPaymentMethodQuietly(orgId, previousPaymentMethodId);

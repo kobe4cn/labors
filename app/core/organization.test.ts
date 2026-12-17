@@ -1513,6 +1513,38 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     expect(await attachedTo(first.paymentMethodId)).toBe(customerId);
     expect(await attachedTo(other.paymentMethodId)).toBe(customerId);
   });
+
+  // #1389 审查：两个管理员同时解绑同一张卡，后到的一方条件写失败，但
+  // 库里已是未绑定、目标已达成：按幂等成功返回，不报冲突、不再 detach。
+  it("两人同时解绑：后到的一方条件写失败但库已未绑定，幂等成功、不报冲突、不 detach（#1389）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(
+      owner,
+      organization.id,
+      first.intentId,
+    );
+    const stale = await repo.getOrganization(organization.id);
+    concurrentWriteBeforeRead(
+      organization.id,
+      null,
+      first.paymentMethodId,
+      stale,
+    );
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
+
+    await expect(
+      orgs.removePaymentMethod(owner, organization.id),
+    ).resolves.toBeUndefined();
+
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(await write.mock.results[1].value).toBe(false);
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toBeUndefined();
+    expect(detach).toHaveBeenCalledTimes(0);
+  });
 });
 
 describe("listJobRows（#186）", () => {
