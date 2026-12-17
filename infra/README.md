@@ -197,9 +197,37 @@ init 成功后 `infra/` 下会生成 `.terraform.lock.hcl`（`.gitignore` 没有
    的做法一致）。手工迁移成功后服务仍停在原来的任务定义上，首次部署时
    还要重新触发第 6 步的工作流让服务换上新镜像（镜像已存在会跳过构建，
    迁移重跑一次无害）。
-   建第一个运营账号也用 oneoff 任务定义手动跑（用当前线上部署那次工作流
-   注册的版本，不是某次失败部署的旧 ARN）：`--overrides` 的 `command`
-   换成建运营账号命令，见 runbook「创建第一个运营账号（#1710）」。
+   建第一个运营账号也用 oneoff 任务定义手动跑，但**不走 `--overrides`
+   覆盖命令**：命令参数（手机号）会进 task overrides 和 CloudTrail。改用
+   ECS Exec 起一个只 `sleep` 的任务再进容器手动执行。任务定义同样用当前
+   线上部署那次工作流注册的完整 ARN（不是某次失败部署的旧 ARN）：
+
+   ```sh
+   aws ecs run-task \
+     --cluster <ecs_cluster_name> \
+     --task-definition <工作流日志里 oneoff 新版本的完整 ARN> \
+     --launch-type FARGATE \
+     --network-configuration \
+     "awsvpcConfiguration={subnets=[<private_subnet_ids，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}" \
+     --enable-execute-command \
+     --overrides '{"containerOverrides":[{"name":"oneoff","command":["sleep","3600"]}]}' \
+     --query 'tasks[0].taskArn' --output text
+   aws ecs wait tasks-running --cluster <ecs_cluster_name> --tasks <task ARN>
+   aws ecs execute-command \
+     --cluster <ecs_cluster_name> \
+     --task <task ARN> \
+     --container oneoff \
+     --interactive \
+     --command "sh"
+   ```
+
+   进入会话后**手动输入** `node build/scheduler/operator-create-cli.js
+   <手机号> <显示名> <finance|general>`（CLI 的输出与报错见 runbook 同名
+   一节），跑完 `aws ecs stop-task --cluster <ecs_cluster_name> --task
+   <task ARN>` 停掉任务（忘了 stop 时 `sleep 3600` 到点自然退出）。
+   `--command` 里不要带手机号——`--command` 的参数会进 CloudTrail。前置
+   条件与「手机号会 / 不会出现在哪」清单见 runbook「创建第一个运营账号
+   （#1710）」的「在 ECS 上执行（方案 B）」一节。
    oneoff 任务定义也用来跑恢复后的只读核对：`command` 换成
    `db:restore-check`，run-task 示例与结果查看见 runbook
    「数据库备份与恢复（#1426）」的「连接」一节；也用来跑银行账号密钥轮换

@@ -479,7 +479,8 @@ npm run operator:create -- +6421xxxxxxx "姓名" finance
 
 - **怎么跑**：`node build/scheduler/operator-create-cli.js <手机号>
   <显示名> <finance|general>`（即 `npm run operator:create`），部署后在
-  带完整 `build/` 的镜像或仓库检出里手动执行。`npm run build` 打 Web
+  带完整 `build/` 的镜像或仓库检出里手动执行（生产库在 ECS 上，跑法见
+  下文「在 ECS 上执行（方案 B）」一节）。`npm run build` 打 Web
   产物的同时也用 `vite.scheduler.config.ts` 打出了这个入口，不需要单独
   构建；产物在 node 上直跑、不依赖 devDependencies（`npm run smoke:prod`
   有对应的产物 import 与直跑检查）。手机号可写 `0` 开头的本地号（如
@@ -506,6 +507,88 @@ npm run operator:create -- +6421xxxxxxx "姓名" finance
 - **建好之后**：用该号码走 `/login`（验证码登录）进 Operator 后台
   `/operator/jobs`；`finance` 权限另能开打款页 `/operator/payouts`，
   `general` 打开是 403。
+
+### 在 ECS 上执行（方案 B）
+
+生产库不在本机，上面的命令要在 ECS 容器里跑（#1754）。方式：一次性任务
+定义起一个只 `sleep` 的任务（带 `--enable-execute-command`），再用
+`aws ecs execute-command` 进容器**手动输入** CLI。参数只在本机终端里敲，
+不进 `--overrides`、不进 `--command`（见下面的清单）。
+
+**前置条件**：本机装好
+[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)；
+运维身份由人给自己的 IAM 身份授（Terraform 不建运维身份），需要
+`ecs:RunTask`、`iam:PassRole`（task / execution 角色）、`ecs:ExecuteCommand`、
+`ecs:StopTask`、`ecs:DescribeTasks`。`ecs:ExecuteCommand` **不给** GitHub
+OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通道
+授权在 `infra/iam.tf`（`task_ecs_exec`）。
+
+1. 起一个只 `sleep` 的任务。任务定义用当前线上部署那次工作流日志里
+   「oneoff 新版本：」打印的完整 ARN（与 `infra/README.md` 第 8 步手工
+   迁移的要求一致，不是只写 family、也不是失败部署的旧 ARN）；网络配置
+   同工作流（私有子网 + ECS 安全组，不开公网 IP——Exec 会话走 SSM 的
+   出站通道，不需要入站端口）：
+
+   ```sh
+   aws ecs run-task \
+     --cluster <ecs_cluster_name> \
+     --task-definition <工作流日志里 oneoff 新版本的完整 ARN> \
+     --launch-type FARGATE \
+     --network-configuration \
+     "awsvpcConfiguration={subnets=[<private_subnet_ids，逗号分隔>],securityGroups=[<ecs_security_group_id>],assignPublicIp=DISABLED}" \
+     --enable-execute-command \
+     --overrides '{"containerOverrides":[{"name":"oneoff","command":["sleep","3600"]}]}' \
+     --query 'tasks[0].taskArn' --output text
+   ```
+
+   `--overrides` 只覆盖成 `sleep 3600`，命令参数一个都不写。
+2. 等任务跑起来：
+
+   ```sh
+   aws ecs wait tasks-running --cluster <ecs_cluster_name> --tasks <task ARN>
+   ```
+3. 进容器（`--command` 只给 `sh`），在容器里**手动输入** CLI：
+
+   ```sh
+   aws ecs execute-command \
+     --cluster <ecs_cluster_name> \
+     --task <task ARN> \
+     --container oneoff \
+     --interactive \
+     --command "sh"
+   ```
+
+   进入 SSM 会话后再输入（显示名带空格要加引号，成功输出见上文
+   「成功」）：
+
+   ```sh
+   node build/scheduler/operator-create-cli.js <手机号> <显示名> <finance|general>
+   ```
+
+   输完 `exit` 退出会话。
+4. 停掉任务：
+
+   ```sh
+   aws ecs stop-task --cluster <ecs_cluster_name> --task <task ARN> --reason "operator-create done"
+   ```
+
+   忘了 stop 也有兜底：`sleep 3600` 到点自然退出，任务结束。
+
+**手机号会 / 不会出现在哪些 AWS 记录里**：
+
+- 不进 task overrides：`--overrides` 里只有 `sleep`，`describe-tasks`
+  看不到 CLI 参数。
+- 不进 CloudTrail：`RunTask` 事件里只有 `sleep`，`ExecuteCommand` 事件里
+  只有 `sh`。
+- 不进 awslogs：CLI 的成功输出不含手机号（ADR 0013），SSM 会话里手动
+  输入的内容也不会打进容器的 stdout 日志。
+- 只出现在运维人员本机终端，以及 SSM 会话的加密通道里（会话内容不落
+  任何存储）。
+
+**不开 ECS Exec 会话日志**（CloudWatch / S3 的会话记录）：开了会把会话
+里输入的手机号写进日志（ADR 0013）。所以集群不配
+`execute_command_configuration`，run-task 也不带日志目的地；Terraform
+里保持没有会话日志配置（`app/infra-conventions.test.ts` 有断言）。
 
 ## 告警总表
 
@@ -1846,8 +1929,10 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
   `DATABASE_URL` 的主机部分不用改。也正因为这样，新库一变成 available，
   还在跑的服务就会直接写进去——事故切换必须**先停写**再改名和恢复。
 - **连接：一次性任务跑 `db:restore-check`（#1803）**：RDS 安全组只放行
-  ECS 任务，infra 里没有堡垒机、SSM 或 ECS Exec，镜像里也没有 psql，人
-  连不上库。下面核对清单和退款对账里的核对用一次性任务定义
+  ECS 任务，infra 里没有堡垒机，镜像里也没有 psql，人连不上库；ECS Exec
+  只用于建运营账号（见上文「创建第一个运营账号（#1710）」的
+  「在 ECS 上执行」一节），不用来连库。下面核对清单和退款对账里的核对用
+  一次性任务定义
   （`oneoff_task_definition_family`）跑 `npm run db:restore-check`：只读
   命令，全程只读事务，`== 标题 ==` 分节打到 stdout，顺序是行数核对 →
   账本前缀 → 账户余额 → 待派发退款，`--max-seq` 只限定账本前缀与账户
