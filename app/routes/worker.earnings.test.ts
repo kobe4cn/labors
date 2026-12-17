@@ -473,7 +473,11 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(serialized2).not.toContain(accepted1JobId);
     // #909 验收补：原先断言不含 "worker-1"，但 loader 返回里本来就没有
     // Worker id，恒真——比照批次行 id 与批次 id。
-    expect(serialized2).not.toContain(line1.amount.toString());
+    // 按 JSON 数值匹配（前后是 : [ , 与 , ] }），不用裸子串：随机 UUID
+    // 里可能恰好含 "6000" 这样的片段，裸子串会偶发误报。
+    expect(serialized2).not.toMatch(
+      new RegExp(`[:\\[,]${line1.amount}[,\\]}]`),
+    );
   });
 
   it("loader 只返回 workerEarnings 的返回对象加 lang，不下发账本条目、余额表或完整账号", async () => {
