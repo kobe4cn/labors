@@ -255,6 +255,37 @@ function publishInput(requesterId: string): PublishJobInput {
   };
 }
 
+/** 取货地址（#12 决定 2：沿用现有 address 四字段，Mount Wellington 查得到）。 */
+const PICKUP_ADDRESS = {
+  street: "12 Penrose Road",
+  suburb: "Mount Wellington",
+  city: "Auckland",
+  postcode: "1060",
+};
+
+/** 字段齐全的送货输入（取值同 app/db/seed-demo.ts 的演示单）。 */
+const FULL_DELIVERY = {
+  dropoff: {
+    street: "128 Ponsonby Road",
+    suburb: "Ponsonby",
+    city: "Auckland",
+    postcode: "1011",
+  },
+  pickupReference: "PM-48213",
+  cargoSize: "12 lengths of 4.8 m timber",
+  cargoWeightKg: 180,
+};
+
+/** 送货类发布输入（categoryId = delivery，address 是取货地址）。 */
+function deliveryInput(delivery: unknown = FULL_DELIVERY): PublishJobInput {
+  return {
+    ...publishInput("r1"),
+    categoryId: "delivery",
+    address: PICKUP_ADDRESS,
+    delivery,
+  };
+}
+
 /**
  * 喂「没传 categoryId」的输入（#316 Core 必填的运行时兜底）：类型上
  * categoryId 必填 string，测试经 Partial 超类型视图删键（安全的视图
@@ -2481,35 +2512,8 @@ function assert(condition: boolean): asserts condition {
 }
 
 describe("publishJob 的送货字段（#474，#12）", () => {
-  /** 取货地址（#12 决定 2：沿用现有 address 四字段，Mount Wellington 查得到）。 */
-  const PICKUP_ADDRESS = {
-    street: "12 Penrose Road",
-    suburb: "Mount Wellington",
-    city: "Auckland",
-    postcode: "1060",
-  };
-
-  /** 字段齐全的送货输入（取值同 app/db/seed-demo.ts 的演示单）。 */
-  const FULL_DELIVERY = {
-    dropoff: {
-      street: "128 Ponsonby Road",
-      suburb: "Ponsonby",
-      city: "Auckland",
-      postcode: "1011",
-    },
-    pickupReference: "PM-48213",
-    cargoSize: "12 lengths of 4.8 m timber",
-    cargoWeightKg: 180,
-  };
-
-  function deliveryInput(delivery: unknown = FULL_DELIVERY): PublishJobInput {
-    return {
-      ...publishInput("r1"),
-      categoryId: "delivery",
-      address: PICKUP_ADDRESS,
-      delivery,
-    };
-  }
+  // PICKUP_ADDRESS / FULL_DELIVERY / deliveryInput 提到模块层（#1849）：
+  // checkIn 的送货取货用例也要造同一形状的送货单，不复制字面量。
 
   it("字段齐全：7 个送货字段原样存进 Job", async () => {
     const { repo, marketplace } = await setup();
@@ -6993,6 +6997,39 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     // 不上传照片、状态不变、不记账、不通知
     expect(photos.puts).toEqual([]);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("送货类 Job 早于开放时刻 1ms 取货被拒：同一个 checkIn 抛 CheckInTooEarlyError、不上传、不推进、不记账、不通知（#1849）", async () => {
+    const { marketplace, clock, photos, notifier } = await setup();
+
+    // 送货单照 #690 的取货用例造：publishJob（delivery 字段齐全）→ grab。
+    const job = await marketplace.publishJob(deliveryInput());
+    const grabbed = await marketplace.grab("w1", job.id);
+    // 空过保险：这张单确实是送货类（提货单号在），取货走的就是 checkIn。
+    expect(job.pickupReference).toBe("PM-48213");
+
+    // 同一条签到时间规则（GLOSSARY：送货类最早可取货时间同 Check-in）：
+    // 时钟拨到开放时刻前 1ms 即过早。核对在照片校验之前，抛的是
+    // CheckInTooEarlyError 而不是照片错误。
+    clock.set(new Date(checkInOpensAt(job.timeWindow).getTime() - 1));
+    const notificationsBefore = notifier.items.length;
+    const rejected = await marketplace
+      .checkIn("w1", grabbed.id, {
+        beforePhotos: [withCapture("pickup-photo-bytes")],
+      })
+      .catch((error: unknown) => error);
+    expect(isCheckInTooEarlyError(rejected)).toBe(true);
+    expect(
+      isCheckInTooEarlyError(rejected) ? rejected.opensAt.getTime() : undefined,
+    ).toBe(job.timeWindow.start.getTime() - 3_600_000);
+
+    // 不上传照片、状态不变、不记账、不通知
+    expect(photos.puts).toEqual([]);
+    expect((await marketplace.getAssignment(grabbed.id))?.status).toBe(
       "grabbed",
     );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
