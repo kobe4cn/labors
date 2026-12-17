@@ -765,14 +765,30 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
   });
 
   it.each([
-    { userId: "worker-1", label: "Worker" },
-    { userId: "operator-1", label: "Operator（finance）" },
-    { userId: "operator-2", label: "Operator（general）" },
-    { userId: "requester-member", label: "本 Organization 的普通 Member" },
-    { userId: "requester-outsider", label: "非成员 Requester" },
+    { userId: "worker-1", label: "Worker", confirmBindFailed: false },
+    {
+      userId: "operator-1",
+      label: "Operator（finance）",
+      confirmBindFailed: false,
+    },
+    {
+      userId: "operator-2",
+      label: "Operator（general）",
+      confirmBindFailed: false,
+    },
+    {
+      userId: "requester-member",
+      label: "本 Organization 的普通 Member",
+      confirmBindFailed: true,
+    },
+    {
+      userId: "requester-outsider",
+      label: "非成员 Requester",
+      confirmBindFailed: true,
+    },
   ])(
     "$label：start、confirm 与 remove 都是 403，不建 Customer / SetupIntent、不清已绑定的付款方式（页面与 .data）",
-    async ({ userId }) => {
+    async ({ userId, confirmBindFailed }) => {
       const { action, commitLogin, organizations } = await loadRoute();
       const repo = workerRouteState.repo!;
       const org = await seedOrgActors();
@@ -799,7 +815,7 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
           // 的 confirm 被命令层拒，#1923 起按返回体回 { bindFailed: true }，
           // 留在本页不抛出。
           expect(result.init?.status).toBe(403);
-          if (body === confirmBody && result.data !== null) {
+          if (body === confirmBody && confirmBindFailed) {
             expect(result.data).toEqual({ bindFailed: true });
           } else {
             expect(result.data).toBeNull();
