@@ -3261,6 +3261,40 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
   });
 
+  // 重复的完工请求由状态转移拒绝（#1851）：第一次已推进到
+  // evidenceSubmitted，重复 POST 不得冒 500，也不得改写已存的凭证。
+  it("已提交完工凭证后重复提交：409（conflict），状态与凭证不变", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, assignment } = await seedGrabbedAssignment();
+    // 照片拍摄时间核对（#666）：先拨到开放时刻再签到、提交。
+    openCheckInClock(job);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(
+      assignmentActionArgs(assignment.id, checkInForm(), { Cookie: cookie }),
+    );
+    await action(
+      assignmentActionArgs(assignment.id, evidenceForm(), { Cookie: cookie }),
+    );
+    const afterFirst = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(afterFirst?.status).toBe("evidenceSubmitted");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, evidenceForm("Second try"), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    // 409 响应不回显 Core 的英文 message（conflictOrRethrow 只给固定形状）。
+    expect(JSON.stringify(result)).not.toContain("cannot");
+    const afterSecond = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(afterSecond?.status).toBe("evidenceSubmitted");
+    // 已存的完工凭证（照片、拍摄时间、说明）原样不动。
+    expect(afterSecond?.evidence).toEqual(afterFirst?.evidence);
+  });
+
   // #811：最后一条 pending 已超时（还没被调度推进）时 Core 在同一次
   // 转移里先把它视为拒绝再收完工凭证（口径同免责退出 #402 decided
   // 第 1 条），不再抛错——action 直接走成功重定向，路由的 409 收窄
