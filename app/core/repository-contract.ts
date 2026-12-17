@@ -5116,6 +5116,134 @@ export function repositoryContract(
       expect(await repo.listGatewayRefunds()).toEqual([record]);
     });
 
+    // #1873：Requester 详情页要按每条退款分录的网关结果显示 Refunded /
+    // Refund processing，按 Job 一次查出两边的记录（#1101 查库次数约定：
+    // 查询次数不随全表数据量增长，InMemory 与 PG 同契约）。
+    it("listGatewayRefundOutcomes 只返回给定 Job 的退款与差额记录；空 jobIds 返回空结果", async () => {
+      const refundedEntry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const refund = {
+        ledgerEntryId: refundedEntry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        reference: "refund-1",
+      };
+      await repo.recordGatewayRefund(refund);
+      const shortfallEntry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-2",
+        to: "REQUESTER:requester-1",
+        amount: 15_000,
+        jobId: "job-2",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const shortfall = {
+        ledgerEntryId: shortfallEntry.id,
+        jobId: "job-2",
+        paymentIntentId: "pi_test_2",
+        entryAmount: 15_000,
+        refundedAmount: 10_000,
+        shortfall: 5_000,
+      };
+      await repo.recordGatewayRefundShortfall(shortfall);
+
+      // 别的 Job 的两类记录：查询结果里都不该出现
+      const otherEntry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-3",
+        to: "REQUESTER:requester-1",
+        amount: 1_000,
+        jobId: "job-3",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: otherEntry.id,
+        jobId: "job-3",
+        paymentIntentId: "pi_test_3",
+        amount: 1_000,
+        reference: "refund-3",
+      });
+      await repo.recordGatewayRefundShortfall({
+        ledgerEntryId: otherEntry.id,
+        jobId: "job-3",
+        paymentIntentId: "pi_test_3",
+        entryAmount: 1_000,
+        refundedAmount: 0,
+        shortfall: 1_000,
+      });
+
+      const outcomes = await repo.listGatewayRefundOutcomes([
+        "job-1",
+        "job-2",
+      ]);
+      expect(outcomes.refunds).toEqual([refund]);
+      expect(outcomes.shortfalls).toEqual([shortfall]);
+
+      // 查别的 Job：只返回那一 Job 的记录
+      const onlyOther = await repo.listGatewayRefundOutcomes(["job-3"]);
+      expect(onlyOther.refunds).toHaveLength(1);
+      expect(onlyOther.refunds[0].ledgerEntryId).toBe(otherEntry.id);
+      expect(onlyOther.shortfalls).toHaveLength(1);
+      expect(onlyOther.shortfalls[0].ledgerEntryId).toBe(otherEntry.id);
+
+      // 空数组直接返回空结果
+      expect(await repo.listGatewayRefundOutcomes([])).toEqual({
+        refunds: [],
+        shortfalls: [],
+      });
+
+      // 非法形状的 id（控制字符、斜杠、非 ASCII 近形字符）按查无处理，
+      // 与 getJobTitles 一类的按 id 批量读同语义
+      expect(
+        await repo.listGatewayRefundOutcomes([
+          "job\u00001",
+          "job/1",
+          "job／1",
+        ]),
+      ).toEqual({ refunds: [], shortfalls: [] });
+    });
+
+    // #1852 部分 4：一条分录封顶后退出去一部分（退款记录）、剩下的记成
+    // 差额，页面按分录聚合时两边都要拿到才判断得出「部分退款」。
+    it("同一分录同时有退款和差额记录：listGatewayRefundOutcomes 两边都返回", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 15_000,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const refund = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        reference: "refund-1",
+      };
+      await repo.recordGatewayRefund(refund);
+      const shortfall = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_test_1",
+        entryAmount: 15_000,
+        refundedAmount: 12_345,
+        shortfall: 2_655,
+      };
+      await repo.recordGatewayRefundShortfall(shortfall);
+
+      const outcomes = await repo.listGatewayRefundOutcomes(["job-1"]);
+      expect(outcomes.refunds).toEqual([refund]);
+      expect(outcomes.shortfalls).toEqual([shortfall]);
+    });
+
     // #1024：Recovery 处理记录与账本条目同一事务写入。fake 不查外键、
     // PG 查，所以先建 worker 和 operator 两个用户（写法同上面的
     // recordAdditionalBonus）；失败回滚不在契约里测（注入手段两边不同），

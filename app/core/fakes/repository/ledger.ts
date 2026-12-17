@@ -6,6 +6,7 @@ import {
   type AdditionalBonus,
   type NewAdditionalBonus,
 } from "../../additional-bonus";
+import { isPlausibleId } from "../../ids";
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type {
   GatewayRefundRecord,
@@ -191,5 +192,24 @@ export class InMemoryLedgerStore implements LedgerRepository {
     if (!this.gatewayRefundShortfalls.has(record.ledgerEntryId)) {
       this.gatewayRefundShortfalls.set(record.ledgerEntryId, record);
     }
+  }
+
+  async listGatewayRefundOutcomes(jobIds: readonly string[]): Promise<{
+    refunds: GatewayRefundRecord[];
+    shortfalls: GatewayRefundShortfallRecord[];
+  }> {
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空直接返回空结果
+    const ids = new Set(jobIds.filter(isPlausibleId));
+    if (ids.size === 0) {
+      return { refunds: [], shortfalls: [] };
+    }
+    return {
+      refunds: [...this.gatewayRefunds.values()].filter((record) =>
+        ids.has(record.jobId),
+      ),
+      shortfalls: [...this.gatewayRefundShortfalls.values()].filter(
+        (record) => ids.has(record.jobId),
+      ),
+    };
   }
 }

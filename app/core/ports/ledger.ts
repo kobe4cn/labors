@@ -48,6 +48,17 @@ export interface LedgerRepository {
    * 已退金额（#1036）。顺序不作约定；差额记录不在其中。
    */
   listGatewayRefunds(): Promise<GatewayRefundRecord[]>;
+  /**
+   * 按 Job 一次查出网关退款与退款差额记录（#1873）：详情页按每条退款
+   * 分录的网关结果显示 Refunded / Refund processing。只返回给定 Job 的
+   * 记录，两张表各最多一条 SQL；空 jobIds（或整理后全是非法形状的 id）
+   * 直接返回空结果、不查库。顺序不作约定；同一分录可以两边都有
+   * （封顶后部分退款，#1036）。
+   */
+  listGatewayRefundOutcomes(jobIds: readonly string[]): Promise<{
+    refunds: GatewayRefundRecord[];
+    shortfalls: GatewayRefundShortfallRecord[];
+  }>;
   /** 落一条网关退款记录；同一 ledgerEntryId 重复落幂等，不报错。 */
   recordGatewayRefund(record: GatewayRefundRecord): Promise<void>;
   /** 落一条退款差额记录；同一 ledgerEntryId 重复落幂等，不报错。 */

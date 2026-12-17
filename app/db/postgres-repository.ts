@@ -2173,6 +2173,54 @@ export class PostgresRepository implements Repository {
       .onConflictDoNothing();
   }
 
+  async listGatewayRefundOutcomes(jobIds: readonly string[]): Promise<{
+    refunds: GatewayRefundRecord[];
+    shortfalls: GatewayRefundShortfallRecord[];
+  }> {
+    // 非法 id 的整理见 plausibleIds：脏 id（含 NUL 的串会让 PG 抛
+    // invalid byte sequence 的 500）按查无处理；整理后为空就不发 SQL，
+    // inArray 空数组也生成不了合法的 IN 列表
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) {
+      return { refunds: [], shortfalls: [] };
+    }
+    // 两张表各一条查询（#1101 查库次数约定：不随全表数据量增长），
+    // 排序理由同 listGatewayRefunds——顺序不是契约的一部分
+    const refundRows = await this.db
+      .select()
+      .from(schema.gatewayRefunds)
+      .where(inArray(schema.gatewayRefunds.jobId, plausible))
+      .orderBy(
+        asc(schema.gatewayRefunds.createdAt),
+        asc(schema.gatewayRefunds.ledgerEntryId),
+      );
+    const shortfallRows = await this.db
+      .select()
+      .from(schema.gatewayRefundShortfalls)
+      .where(inArray(schema.gatewayRefundShortfalls.jobId, plausible))
+      .orderBy(
+        asc(schema.gatewayRefundShortfalls.createdAt),
+        asc(schema.gatewayRefundShortfalls.ledgerEntryId),
+      );
+    return {
+      refunds: refundRows.map((row) => ({
+        ledgerEntryId: row.ledgerEntryId,
+        jobId: row.jobId,
+        paymentIntentId: row.paymentIntentId,
+        amount: row.amount,
+        reference: row.reference,
+      })),
+      shortfalls: shortfallRows.map((row) => ({
+        ledgerEntryId: row.ledgerEntryId,
+        jobId: row.jobId,
+        paymentIntentId: row.paymentIntentId,
+        entryAmount: row.entryAmount,
+        refundedAmount: row.refundedAmount,
+        shortfall: row.shortfall,
+      })),
+    };
+  }
+
   async recordRecoveryAction(
     action: NewRecoveryAction,
     entry?: NewLedgerEntry,
