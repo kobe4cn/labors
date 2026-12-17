@@ -6873,6 +6873,59 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
+  it("Job 没有 Category 快照时按默认下限 2 张：1 张被拒、2 张通过（#405）", async () => {
+    const { marketplace, repo, photos, clock } = await setup();
+    const legacy = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open",
+      publishedAt: NOW,
+    });
+    // 先断言前提：直存的旧 Job 确实没有 Category 快照，走的是
+    // `?? DEFAULT_MIN_PHOTOS` 的兜底，不是预置的 minPhotos。
+    expect((await repo.getJob(legacy.id))?.category).toBeUndefined();
+
+    // Core 的 grab 不检查 category（#387），旧 Job 照常可抢、签到。
+    const assignment = await marketplace.grab("w1", legacy.id);
+    clock.set(checkInOpensAt(legacy.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+
+    const rejected = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [withCapture("only-one-completion-photo")],
+        note: { text: "Fridge moved.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(rejected)).toBe(true);
+    expect(
+      isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+    ).toBe("tooFewPhotos");
+
+    // 按默认 2 张拒绝：不上传照片、不推进状态（直存的 Job 没有账本
+    // 记录，不套用 LEDGER_AFTER_PUBLISH）。
+    expect(photos.puts).toHaveLength(1); // 只有 Check-in 的 Before Photo
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("checkedIn");
+    expect(after?.evidence).toBeUndefined();
+
+    // 补到默认下限 2 张后通过。
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture("completion-photo-1"),
+        withCapture("completion-photo-2"),
+      ],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    const accepted = await marketplace.getAssignment(assignment.id);
+    expect(accepted?.status).toBe("evidenceSubmitted");
+    expect(accepted?.evidence).toBeDefined();
+  });
+
   // 完工说明的 Core 层校验（#753）：与打回理由同一道底线（非空、无控制
   // 字符），但说明是多行文本，TAB/LF/CR 放行（口径同 Variation 说明）。
   // 拒绝时不上传照片、不推进状态。

@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
+import { linkHrefsByName } from "../test/markup";
 
 import type { Route } from "./+types/worker.me";
 import { reviewWorkerCredential } from "../core/credential";
@@ -2255,6 +2256,14 @@ describe("/worker/me 渲染：「我的 Credential」链接与提醒标记（#76
     expect(html).toContain("My credentials");
     // 标记：可见文字 = worker.me.credentialsAttention，方便断言。
     expect(html).toContain("Needs attention");
+  });
+
+  it("有进入 Auto-Grab Rule 设置页的链接（#1907）：href 指向 /worker/me/auto-grab", async () => {
+    const html = await renderWithCredentials();
+
+    expect(linkHrefsByName(html, "Auto-Grab Rule")).toEqual([
+      "/worker/me/auto-grab",
+    ]);
   });
 
   it("中文界面：链接与标记都用字典文案（全角标点）", async () => {

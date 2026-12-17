@@ -7,6 +7,7 @@ import {
   serviceFeeFor,
   snapshotOf,
 } from "./category";
+import { DEFAULT_MIN_PHOTOS } from "./photo-limits";
 
 /**
  * Category 预置与 Service Fee 费率的纯函数（#173）：
@@ -129,7 +130,7 @@ describe("PRESET_CATEGORIES", () => {
       expect(preset.warrantyDays, preset.id).toBe(expected.warrantyDays);
       expect(preset.evidenceType, preset.id).toBe(expected.evidenceType);
       expect(preset.callOutFee, preset.id).toBe(expected.callOutFee);
-      expect(preset.minPhotos, preset.id).toBe(2);
+      expect(preset.minPhotos, preset.id).toBe(DEFAULT_MIN_PHOTOS);
       expect(preset.active, preset.id).toBe(true);
     }
   });

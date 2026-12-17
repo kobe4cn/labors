@@ -196,6 +196,16 @@ function toCapturedAt(
   return iso === undefined ? undefined : new Date(iso);
 }
 
+/** 地址四字段（Job 的扁平可选字段）滤掉 undefined / null / 空串后用
+ *  ", " 拼成一行；全空返回 null，页面不渲染该行（不出现悬空逗号）。
+ *  只挑字符串字段：坐标数值是隐私数据（ADR 0017），不会经这里下发。 */
+function addressLineOf(parts: Array<string | null | undefined>): string | null {
+  const line = parts
+    .filter((part) => part !== undefined && part !== null && part !== "")
+    .join(", ");
+  return line === "" ? null : line;
+}
+
 /** 定位核对行（#1901，ADR 0017）下发前的形状：只有状态与取整后的数字，
  * 原始浮点距离和坐标不出 loader（坐标是隐私数据，ADR 0017）；估算的
  * km 沿用列表距离的取整口径（distance-rounding.ts 的「<1」/ 整公里）。 */
@@ -681,6 +691,24 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     status: row.status,
     // 送货类的 Check-in 是取货（#958 拆 3）：徽章文案用。
     isDelivery: row.isDelivery,
+    // 取货 / 送达地址（#1890 拆 1/2；用户 2026-12-17 在 #1890 拍板显示
+    // 四个字段、不显示坐标）：从已读出的 job 逐字段挑字符串拼好再下发，
+    // 整条 Job 与坐标数值（ADR 0017 隐私数据）都不出 loader。非送货类
+    // 固定 null（页面不渲染送达这一行）。
+    pickupAddress: addressLineOf([
+      job.addressStreet,
+      job.addressSuburb,
+      job.addressCity,
+      job.addressPostcode,
+    ]),
+    dropoffAddress: row.isDelivery
+      ? addressLineOf([
+          job.dropoffStreet,
+          job.dropoffSuburb,
+          job.dropoffCity,
+          job.dropoffPostcode,
+        ])
+      : null,
     timeWindowText: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
@@ -1475,6 +1503,9 @@ export default function RequesterJobDetailPage() {
     organizationName,
     status,
     isDelivery,
+    // 地址行（#1890 拆 1/2）：loader 已按四字段拼好，非送货类是 null。
+    pickupAddress,
+    dropoffAddress,
     timeWindowText,
     jobPriceCents,
     serviceFeeCents,
@@ -1794,6 +1825,34 @@ export default function RequesterJobDetailPage() {
           </p>
         )}
       </Card>
+      {/* 取货 / 送达地址（#1890 拆 1/2）：时间窗口卡之后、描述卡之前，
+          写法同 Worker 详情页的地址卡。坐标是隐私数据（ADR 0017），
+          loader 不下发坐标，这里只显示拼好的地址行；非送货类的送达行
+          loader 固定 null，不渲染。字段为空的行不渲染，没有悬空逗号。 */}
+      {(pickupAddress !== null || dropoffAddress !== null) && (
+        <Card>
+          {pickupAddress !== null && (
+            <p className="text-sm text-muted-foreground">
+              {/* 非送货类没有「取货」，标签用「地址」（同发单页：只有
+                  送货类才给这四字段加「取货地址」小标题）。 */}
+              {t(
+                lang,
+                isDelivery
+                  ? "requester.jobDetail.pickupAddress"
+                  : "requester.jobDetail.address",
+              )}
+              <span className="ml-2 text-foreground">{pickupAddress}</span>
+            </p>
+          )}
+          {/* 兜底：送达行只在送货类渲染，loader 写错也不会给非送货单多一行。 */}
+          {isDelivery && dropoffAddress !== null && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(lang, "requester.jobDetail.dropoffAddress")}
+              <span className="ml-2 text-foreground">{dropoffAddress}</span>
+            </p>
+          )}
+        </Card>
+      )}
       <Card>
         <h2 className="text-base font-semibold">
           {t(lang, "requester.jobDetail.descriptionTitle")}
