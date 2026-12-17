@@ -930,6 +930,8 @@ describe("送货类的送达地址（#1682，验收标准 1）", () => {
 
     for (const suffix of ["", ".data"]) {
       const body = (await open(claimId, suffix)).body as object;
+      // 正向锚点：确实处在会下发主地址的状态，否定断言才有意义。
+      expect(body, suffix || "页面请求").toHaveProperty("address");
       expect(body, suffix || "页面请求").not.toHaveProperty("dropoffAddress");
       expect(body, suffix || "页面请求").not.toHaveProperty("dropoffMapUrl");
     }
