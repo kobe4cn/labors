@@ -1457,7 +1457,13 @@ test.describe.serial("主链路", () => {
     await expect(dropoffLookupId).toHaveValue("");
 
     // 取货手改 city 不清 id（#1833 起的现有行为，抽 hook 后不得改变）。
-    await page.getByLabel("City", { exact: true }).fill("Auckland");
+    // 回填后 city 已是 CANDIDATE_FIELDS.city，必须填一个不同的值，受控
+    // input 才会真的触发 onChange。
+    const PICKUP_CITY_EDITED = "Auckland City";
+    await page.getByLabel("City", { exact: true }).fill(PICKUP_CITY_EDITED);
+    await expect(page.getByLabel("City", { exact: true })).toHaveValue(
+      PICKUP_CITY_EDITED,
+    );
     await expect(pickupLookupId).toHaveValue(CANDIDATE_ID);
 
     // 送达框再选中一次：送达四字段被填好、带上候选 id；取货四字段与
@@ -1468,7 +1474,7 @@ test.describe.serial("主链路", () => {
       CANDIDATE_FIELDS.suburb,
     );
     await expect(page.getByLabel("City", { exact: true })).toHaveValue(
-      CANDIDATE_FIELDS.city,
+      PICKUP_CITY_EDITED,
     );
     await expect(page.getByLabel("Postcode", { exact: true })).toHaveValue(
       CANDIDATE_FIELDS.postcode,
