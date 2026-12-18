@@ -32,6 +32,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.section.content": "工单内容",
   "requester.postJob.section.schedule": "时间与地点",
   "requester.postJob.section.price": "价格",
+  // 发布名义（#1434）：发布页的「以谁的名义发布」下拉与确认步骤回显。
+  // t 不支持插值，review 的 {name} 由调用方 .replace 拼名称。
+  "requester.postJob.publishAs.label": "发布名义",
+  "requester.postJob.publishAs.personal": "以个人名义",
+  "requester.postJob.publishAs.review": "以 {name} 名义发布",
   // 送货字段（#598）：Category 选 delivery（送货 / 取货）时出现；取货
   // 地址是现有地址四字段（#12 的决定 2），送达地址另起一组。
   "requester.postJob.section.pickupAddress": "取货地址",
@@ -83,6 +88,27 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.paymentsUnavailable.title": "在线支付尚未开放",
   "requester.postJob.paymentsUnavailable.body":
     "在线支付功能尚未上线，上线后即可在这里发布带付款的工单。",
+  // 以 Organization 名义发布的拒绝与扣款失败（#1435）：标题照票面原文，
+  // 只用固定字典键——不拼网关的 declineCode、error message，也不出现
+  // 付款方式 id / Customer id。Organization、Job 按术语表保留英文。
+  // 扣款失败的正文不承诺「扣没扣到钱」：网关抛错时可能已扣成、由
+  // webhook 退款，页面上说不了这个准。
+  "requester.postJob.orgError.forbidden.title":
+    "你没有以这个 Organization 名义发布的权限",
+  "requester.postJob.orgError.forbidden.body":
+    "请联系这个 Organization 的管理员，或改用个人名义发布。",
+  "requester.postJob.orgError.overLimit.title":
+    "超过 Organization 给你的单张上限",
+  "requester.postJob.orgError.overLimit.body":
+    "降低价格后再试，或请联系管理员上调你的上限。",
+  "requester.postJob.orgError.noPaymentMethod.title":
+    "这个 Organization 还没有绑定付款方式，请联系管理员",
+  "requester.postJob.orgError.noPaymentMethod.body":
+    "管理员绑定付款方式后，就能以这个 Organization 的名义发布。",
+  "requester.postJob.orgError.paymentFailed.title":
+    "没能用 Organization 的付款方式完成扣款，Job 没有发布",
+  "requester.postJob.orgError.paymentFailed.body":
+    "你可以直接重试，或改用个人名义发布。",
   "requester.postJob.error.required": "请填写这一项。",
   "requester.postJob.error.invalidPrice": "请输入有效金额，如 150 或 150.50。",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。
@@ -111,6 +137,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
   // 文案只为 errorText 的取值兜底；不回显用户输入。
   "requester.postJob.error.invalidSubmissionToken":
+    "这张工单暂时无法提交，请刷新页面后重试。",
+  // 发布名义非法（#1434）：正常下拉只会提交空串或列表里的 id，非法值
+  // 只来自直接 POST 篡改；不回显用户输入。可读的 403/400/409 提示由
+  // #1435 补，这条只为 errorText 的取值兜底。
+  "requester.postJob.error.invalidOnBehalfOf":
     "这张工单暂时无法提交，请刷新页面后重试。",
   // 送货字段的两个错误码（#474/#597）；提货单号与送达地址是隐私数据，
   // 文案不回显输入值。
@@ -261,6 +292,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.republish.hintProcessing":
     "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
+  // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
+  // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
+  "requester.jobDetail.paymentFailed.hint":
+    "支付失败，这张单只读；要继续请重新发布一张新单。",
+  "requester.jobDetail.paymentFailed.hide": "从我的单里隐藏",
+  "requester.jobDetail.paymentFailed.newJob": "发布新单",
+  "requester.jobDetail.paymentFailed.hideConflict":
+    "这张单现在不能隐藏，请刷新页面。",
   "requester.jobDetail.payNow": "去付款",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。

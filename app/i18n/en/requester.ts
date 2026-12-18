@@ -35,6 +35,11 @@ export default {
   "requester.postJob.section.content": "About the job",
   "requester.postJob.section.schedule": "Time & place",
   "requester.postJob.section.price": "Price",
+  // 发布名义（#1434）：发布页的「以谁的名义发布」下拉与确认步骤回显。
+  // t 不支持插值，review 的 {name} 由调用方 .replace 拼名称。
+  "requester.postJob.publishAs.label": "Publish as",
+  "requester.postJob.publishAs.personal": "Personally",
+  "requester.postJob.publishAs.review": "Publish as {name}",
   // 送货字段（#598）：Category 选 delivery 时出现。取货地址是现有地址
   // 四字段（#12 的决定 2），送达地址另起一组；label 带前缀区分。
   "requester.postJob.section.pickupAddress": "Pickup address",
@@ -90,6 +95,27 @@ export default {
     "Online payments are not available yet",
   "requester.postJob.paymentsUnavailable.body":
     "Online payment hasn't launched yet — you'll be able to post jobs with payment once it goes live.",
+  // 以 Organization 名义发布的拒绝与扣款失败（#1435）：四种失败都回主
+  // 表单顶部一条 Alert，文案只有固定字典键——不拼网关的 declineCode、
+  // error message，也不出现付款方式 id / Customer id。Organization、Job
+  // 按术语表保留英文。扣款失败的正文不承诺「扣没扣到钱」：网关抛错时
+  // 可能已扣成、由 webhook 退款，页面上说不了这个准。
+  "requester.postJob.orgError.forbidden.title":
+    "You don't have permission to post on behalf of this Organization",
+  "requester.postJob.orgError.forbidden.body":
+    "Ask an admin of this Organization to authorize you, or post under your own name.",
+  "requester.postJob.orgError.overLimit.title":
+    "This amount is over the Organization's per-job limit for you",
+  "requester.postJob.orgError.overLimit.body":
+    "Post at a lower price, or ask an admin to raise your limit.",
+  "requester.postJob.orgError.noPaymentMethod.title":
+    "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+  "requester.postJob.orgError.noPaymentMethod.body":
+    "Once a payment method is added, you can post under this Organization's name.",
+  "requester.postJob.orgError.paymentFailed.title":
+    "We couldn't charge the Organization's payment method, so the Job wasn't posted",
+  "requester.postJob.orgError.paymentFailed.body":
+    "You can try again, or post under your own name.",
   "requester.postJob.error.required": "This field is required.",
   "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。
@@ -127,6 +153,11 @@ export default {
   // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
   // 文案只为 errorText 的取值兜底；不回显用户输入。
   "requester.postJob.error.invalidSubmissionToken":
+    "This posting can't be submitted. Reload the page and try again.",
+  // 发布名义非法（#1434）：正常下拉只会提交空串或列表里的 id，非法值
+  // 只来自直接 POST 篡改；不回显用户输入。可读的 403/400/409 提示由
+  // #1435 补，这条只为 errorText 的取值兜底。
+  "requester.postJob.error.invalidOnBehalfOf":
     "This posting can't be submitted. Reload the page and try again.",
   // 送货字段的两个错误码（#474/#597，表单 400 与 Core 拒绝同一组）；
   // Pickup Reference 与送达地址是隐私数据，文案不回显输入值。
@@ -294,6 +325,14 @@ export default {
   "requester.jobDetail.republish.hintProcessing":
     "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
+  // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
+  // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
+  "requester.jobDetail.paymentFailed.hint":
+    "Payment failed. This job is read-only — publish a new job to continue.",
+  "requester.jobDetail.paymentFailed.hide": "Hide from my jobs",
+  "requester.jobDetail.paymentFailed.newJob": "Publish a new job",
+  "requester.jobDetail.paymentFailed.hideConflict":
+    "This job can no longer be hidden. Refresh the page.",
   // 本人待付款的单回付款页的按钮（#1482）：在价格卡三行金额之下，不写
   // 金额（价格与 Service Fee 由上面的三行分开列，ADR 0004）。
   "requester.jobDetail.payNow": "Pay now",

@@ -503,6 +503,76 @@ describe("新通知 kind（#1778）：Worker 一侧的双语文案", () => {
   });
 });
 
+describe("自动抢单通知（#1951）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #1778 describe 的 textsOf）：造一张
+   * 默认种子的 Job（标题 "Garden tidy-up"，价 12000 分、地址
+   * Mt Wellington），发 autoGrabbed 与 autoGrabPaused 各一条，返回文案
+   * （新的在前 → reverse 后按 publish 顺序）与 jobId。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "autoGrabbed",
+      jobId: job.id,
+      assignmentId: "asg-ag",
+    });
+    await publish(notifier, "worker-1", { kind: "autoGrabPaused" });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return { texts: data.rows.map((row) => row.text).reverse(), jobId: job.id };
+  }
+
+  it("en：逐条完整文案，autoGrabbed 带 Job 标题", async () => {
+    const { texts } = await textsOf("en");
+    expect(texts).toEqual([
+      'Your Auto-Grab Rule grabbed job "Garden tidy-up" for you.',
+      "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
+    ]);
+  });
+
+  it("zh-CN：逐条完整文案（Auto-Grab Rule / Reliability 保留英文），autoGrabbed 带 Job 标题", async () => {
+    const { texts } = await textsOf("zh-CN");
+    expect(texts).toEqual([
+      "你的 Auto-Grab Rule 已为你抢到工单「Garden tidy-up」。",
+      "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
+    ]);
+  });
+
+  it("两种文案都不含地址、价格、电话这类业务数据（#27 红线）", async () => {
+    const { texts, jobId } = await textsOf("en");
+    // 空列表会让不含断言白白通过：先钉住两条都在、autoGrabbed 显示标题。
+    expect(texts).toHaveLength(2);
+    expect(texts[0]).toContain("Garden tidy-up");
+    // autoGrabPaused 不带业务数据：连 Job 标题也不出现。
+    expect(texts[1]).not.toContain("Garden tidy-up");
+    for (const text of texts) {
+      expect(text).not.toContain(jobId);
+      expect(text).not.toContain("+64");
+      expect(text).not.toContain("Main Street");
+      expect(text).not.toContain("Mt Wellington");
+      expect(text).not.toContain("1060");
+      expect(text).not.toContain("$");
+    }
+  });
+});
+
 describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
   /** 给 worker-1 造 count 条通知，返回按发布顺序的 id 数组。 */
   async function seedNotifications(notifier: FakeNotifier, count: number) {
@@ -972,6 +1042,38 @@ describe("/worker/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/worker/credentials");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("autoGrabbed：302 到 /worker/assignments/:assignmentId，仍标记已读（#1951）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "autoGrabbed",
+      jobId: "job-ag",
+      assignmentId: "asg-ag",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-ag");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("autoGrabPaused：302 到 /worker/me/auto-grab，仍标记已读（#1951）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "autoGrabPaused",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/me/auto-grab");
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 

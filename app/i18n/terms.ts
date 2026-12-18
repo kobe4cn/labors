@@ -64,13 +64,19 @@ export const ZH_CN_STATUS_TERMS: readonly { status: string; zhCN: string }[] = [
 
 /**
  * 允许清单：确有必要的例外（品牌名、产品名），按 (key, term) 成对放行，
- * 每条写明理由。目前为空——zh-CN 字典值里没有例外；有新例外先补理由再上线。
+ * 每条写明理由；同 key 的其他术语照常报。有新例外先补理由再上线。
  */
 export const ZH_CN_TERM_ALLOWLIST: readonly {
   key: MessageKey;
   term: string;
   reason: string;
-}[] = [];
+}[] = [
+  {
+    key: "requester.postJob.orgError.paymentFailed.title",
+    term: "Job",
+    reason: "票面指定原文照抄（#1435），且 Job 在这句里指用户手里的这张单、按 GLOSSARY 保留英文",
+  },
+];
 
 /** 正则元字符转义：术语按字面匹配（`-`、空格、括号都不当语法）。 */
 function escapeRegExp(term: string): string {

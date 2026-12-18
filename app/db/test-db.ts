@@ -26,6 +26,6 @@ export const describePg = describe.skipIf(!pgTestUrl());
 export async function truncateAll(pool: Pool): Promise<void> {
   await pool.query(
     // open_phase_config 不清（同 categories / tier_rules：迁移写入的配置）。
-    "TRUNCATE jobs, job_payments, assignments, ratings, warranty_claims, warranty_repairs, warranty_recovery_events, disputes, dispute_loss_events, bad_faith_flag_events, ledger_entries, gateway_refunds, gateway_refund_shortfalls, payout_line_results, payout_lines, payouts, additional_bonuses, recovery_actions, system_state, users, worker_profiles, worker_bank_accounts, auto_grab_rules, worker_credentials, job_push_deliveries, otp_challenges, chat_messages, organizations, organization_members, notifications, job_open_phases, requester_worker_marks, content_translations RESTART IDENTITY",
+    "TRUNCATE jobs, job_payments, assignments, ratings, warranty_claims, warranty_repairs, warranty_recovery_events, warranty_disputes, disputes, dispute_loss_events, bad_faith_flag_events, worker_ban_events, ledger_entries, gateway_refunds, gateway_refund_shortfalls, payout_line_results, payout_lines, payouts, additional_bonuses, recovery_actions, system_state, users, worker_profiles, worker_bank_accounts, auto_grab_rules, worker_credentials, job_push_deliveries, otp_challenges, chat_messages, organizations, organization_members, notifications, job_open_phases, requester_worker_marks, content_translations RESTART IDENTITY",
   );
 }

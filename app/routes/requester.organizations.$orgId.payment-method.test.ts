@@ -9,14 +9,22 @@
 //    「尚未绑定付款方式」/「No payment method saved yet」；已绑定卡或
 //    NZ 银行账户时只下发与显示 type / brand? / last4，HTML 和 .data
 //    响应里均不出现 pm_ / cus_ id 或 orgId。
-// 3. action（#1319，#1124 拆 4/5；解绑 #1390）：同源校验与角色门禁在前；
-//    intent=start 先看收款开关（关闭时 503，不建 Customer / SetupIntent）
-//    再调命令层，返回体只有 clientSecret；intent=confirm 成功返回
-//    { ok: true }；intent=remove 成功返回 { removeSuccess: true }——库里的
-//    PaymentMethod 清空（Customer id 保留）、网关 detach；撞上并发替换时
-//    409 { paymentMethodChanged: true }（#1389），库保持并发方的值。这些
-//    响应与 loader 都不含 pm_ / cus_ id，clientSecret 只出现在 start 的响应
-//    里；网关故障时日志只记错误名（文案里带付款方式 id），不记 message。
+// 3. action（#1319，#1124 拆 4/5；解绑 #1390；失败留在本页 #1923）：同源校验
+//    与角色门禁在前；intent=start 先看收款开关（关闭时 503，不建 Customer /
+//    SetupIntent）再调命令层，返回体只有 clientSecret；intent=confirm 成功
+//    返回 { ok: true }；intent=remove 成功返回 { removeSuccess: true }——库里
+//    的 PaymentMethod 清空（Customer id 保留）、网关 detach；remove 撞上并发
+//    替换时 409 { paymentMethodChanged: true }（#1389），库保持并发方的值。
+//    #1923 起：start / confirm 撞上网关幂等冲突回 409 { retryLater: true }，
+//    confirm 被命令层拒绝（400 / 403）或网关故障（500）回 { bindFailed:
+//    true }——这些失败都留在本页，不再抛进错误页。响应与 loader 都不含
+//    pm_ / cus_ id，clientSecret 只出现在 start 的响应里；网关故障时日志只
+//    记错误名（文案里带付款方式 id），不记 message。detach 失败只记日志、
+//    命令照样成功（#1243，#1943 按 sandcastle:decided 收窄不改）。
+// 4. 解绑入口（#1943）：点「解绑」先弹确认框（SSR 关闭态也输出），确认后才
+//    提交 intent=remove，页面不再有解绑表单；解绑成功（removeSuccess）后
+//    替换表单关掉（setupSecret 清掉），409 只提示、不关表单——映射在纯函数
+//    removeOutcome 里测，effect 只调它。
 import { randomUUID } from "node:crypto";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -24,7 +32,12 @@ import { createRoutesStub } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FakePaymentGateway } from "../core/fakes";
-import type { OperatorPermission, PaymentMethodSummary, User } from "../core/ports";
+import {
+  GatewayIdempotencyConflictError,
+  type OperatorPermission,
+  type PaymentMethodSummary,
+  type User,
+} from "../core/ports";
 import type { Lang } from "../i18n";
 import { allMaliciousStrings } from "../test/malicious-inputs";
 import {
@@ -561,7 +574,7 @@ describe("/requester/organizations/:orgId/payment-method loader：Stripe 公钥�
   });
 });
 
-describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替换 / 解绑入口（#1319、#1390）", () => {
+describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替换 / 解绑入口（#1319、#1390；解绑确认框 #1943）", () => {
   it.each([
     { lang: "en" as const, bound: false, button: "Add payment method" },
     { lang: "zh-CN" as const, bound: false, button: "绑定付款方式" },
@@ -584,26 +597,49 @@ describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替�
       );
 
       // 先断言入口存在且唯一，下面的「不包含」才不是空过（#1101）。
-      // 已绑定时多一个「解绑」提交按钮（#1390），绑定 / 替换按钮照旧恰好一个。
-      expect(html.match(/<button/g)).toHaveLength(bound ? 2 : 1);
+      // 已绑定时多「解绑」触发按钮（#1390）与确认框的取消 / 确认按钮
+      //（#1943，原生 <dialog> 在 SSR 关闭态也输出），绑定 / 替换按钮照旧
+      // 恰好一个。
+      expect(html.match(/<button/g)).toHaveLength(bound ? 4 : 1);
       expect(html).toMatch(
         new RegExp(`<button[^>]*type="button"[^>]*>${button}</button>`),
       );
+      const dialogTitle =
+        lang === "en"
+          ? "Remove payment method?"
+          : "确认解绑付款方式？";
+      const dialogBody =
+        lang === "en"
+          ? "After removing, this Organization will have no payment method."
+          : "解绑后这个 Organization 就没有付款方式了。";
+      const dialogConfirmLabel = lang === "en" ? "Remove" : "解绑";
       if (bound) {
         const removeLabel = lang === "en" ? "Remove" : "解绑";
+        // 解绑不再直接提交（#1943）：触发按钮是 type=button，提交移进确认
+        // 框的 onConfirm；页面不再有 intent=remove 的表单。
         expect(html).toMatch(
-          new RegExp(`<button[^>]*type="submit"[^>]*>${removeLabel}</button>`),
+          new RegExp(`<button[^>]*type="button"[^>]*>${removeLabel}</button>`),
+        );
+        expect(html).not.toMatch(/type="submit"/);
+        expect(html.match(/<dialog/g)).toHaveLength(1);
+        const dialog = html.match(/<dialog[\s\S]*?<\/dialog>/)![0];
+        // 关闭态不带 open 属性（带 open 会变成非模态并水合不一致）。
+        expect(dialog.slice(0, dialog.indexOf(">"))).not.toContain("open");
+        expect(dialog).toContain(dialogTitle);
+        expect(dialog).toContain(dialogBody);
+        expect(dialog).toMatch(
+          new RegExp(`<button[^>]*>${dialogConfirmLabel}</button>`),
         );
       } else {
         expect(html).not.toMatch(/解绑/);
         expect(html).not.toMatch(/>Remove</);
+        expect(html).not.toContain(dialogTitle);
+        expect(html.match(/<dialog/g)).toBeNull();
       }
-      // 绑定表单只在拿到 clientSecret 之后才渲染；已绑定时的唯一表单是解绑
-      // 表单（#1390），提交 intent=remove。提示只在 action 返回后出现。
-      expect(html.match(/<form/g) ?? []).toHaveLength(bound ? 1 : 0);
-      if (bound) {
-        expect(html).toMatch(/<input[^>]*name="intent"[^>]*value="remove"/);
-      }
+      // 绑定表单只在拿到 clientSecret 之后才渲染；解绑（#1943）不再有自己的
+      // 表单，两种状态 SSR 里都没有 <form>。提示只在 action 返回后出现。
+      expect(html.match(/<form/g) ?? []).toHaveLength(0);
+      expect(html).not.toMatch(/name="intent"[^>]*value="remove"/);
       expect(html).not.toContain("seti_");
       expect(html).not.toContain("Payment method saved.");
       expect(html).not.toContain("Payment method removed.");
@@ -611,26 +647,36 @@ describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替�
       expect(html).not.toContain("付款方式已被更改");
       expect(html).not.toContain("Payment gateway is not configured.");
       expect(html).not.toContain("Payment collection is not enabled.");
+      // #1923 的两条新提示同样只在 action 返回后出现，SSR 标记里没有。
+      expect(html).not.toContain("请稍后重试");
+      expect(html).not.toContain("Please try again later.");
+      expect(html).not.toContain("绑定失败");
+      expect(html).not.toContain("Could not save payment method.");
     },
   );
 });
 
-// ───────────────────────── action（#1319；解绑 #1390）─────────────────────────
+// ───────────────────── action（#1319；解绑 #1390；#1923）─────────────────────
 // 契约：intent=start 返回 { clientSecret }（响应头 private, no-store）或
 // 503 { paymentsUnavailable: true }；intent=confirm 带 setupIntentId，
 // 成功返回 { ok: true }；intent=remove 成功返回 { removeSuccess: true }，
-// 撞上并发替换是 409 { paymentMethodChanged: true }。这些返回体都不带
-// pm_ / cus_ id，clientSecret 只出现在 start 的响应里。
+// 撞上并发替换是 409 { paymentMethodChanged: true }。#1923 起：start /
+// confirm 撞上网关幂等冲突是 409 { retryLater: true }，confirm 被命令层
+// 拒（400 / 403）或网关故障（500）是 { bindFailed: true }——都按返回体
+// 回、留在本页。这些返回体都不带 pm_ / cus_ id，clientSecret 只出现在
+// start 的响应里。
 /** action 里 data() 的返回（DataWithResponseInit）：读返回体与响应 init
- * （状态、头），写法同 login.test.ts。 */
-function dataOf(result: Awaited<ReturnType<typeof route.action>>): {
+ * （状态、头），写法同 login.test.ts。#1923 起也接 actionResult 带回的
+ * 返回体（unknown——抛出的 Response 在调用处先按 instanceof 分流）。 */
+function dataOf(result: unknown): {
   data: unknown;
   init: ResponseInit | null | undefined;
 } {
-  if (!("data" in result)) {
+  if (typeof result !== "object" || result === null || !("data" in result)) {
     throw new Error("预期返回 data()，实际是 Response");
   }
-  return { data: result.data, init: result.init };
+  const payload = result as { data: unknown; init?: ResponseInit };
+  return { data: payload.data, init: payload.init };
 }
 
 /** 返回体必须是以 key 为键的对象，取出这个字段（顺带把 unknown 收窄）。 */
@@ -706,6 +752,16 @@ function statusOf(caught: unknown): number | undefined {
   return (caught as { init?: ResponseInit }).init?.status;
 }
 
+/** action 抛出的（Response / DataWithResponseInit）捕下来；正常返回的
+ * （#1923 起 confirm 的 409 / 400 / 403 / 500 按返回体回）原样带回。 */
+async function actionResult(fn: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return await fn();
+  } catch (error) {
+    return error;
+  }
+}
+
 async function loginAdmin(): Promise<{
   cookie: string;
 }> {
@@ -737,14 +793,30 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
   });
 
   it.each([
-    { userId: "worker-1", label: "Worker" },
-    { userId: "operator-1", label: "Operator（finance）" },
-    { userId: "operator-2", label: "Operator（general）" },
-    { userId: "requester-member", label: "本 Organization 的普通 Member" },
-    { userId: "requester-outsider", label: "非成员 Requester" },
+    { userId: "worker-1", label: "Worker", confirmBindFailed: false },
+    {
+      userId: "operator-1",
+      label: "Operator（finance）",
+      confirmBindFailed: false,
+    },
+    {
+      userId: "operator-2",
+      label: "Operator（general）",
+      confirmBindFailed: false,
+    },
+    {
+      userId: "requester-member",
+      label: "本 Organization 的普通 Member",
+      confirmBindFailed: true,
+    },
+    {
+      userId: "requester-outsider",
+      label: "非成员 Requester",
+      confirmBindFailed: true,
+    },
   ])(
     "$label：start、confirm 与 remove 都是 403，不建 Customer / SetupIntent、不清已绑定的付款方式（页面与 .data）",
-    async ({ userId }) => {
+    async ({ userId, confirmBindFailed }) => {
       const { action, commitLogin, organizations } = await loadRoute();
       const repo = workerRouteState.repo!;
       const org = await seedOrgActors();
@@ -758,12 +830,29 @@ describe("/requester/organizations/:orgId/payment-method action：门禁", () =>
       const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
       const detach = vi.spyOn(gateway, "detachPaymentMethod");
 
+      const confirmBody = confirmForm("seti_fake_1319");
       for (const dataRequest of [false, true]) {
-        for (const body of [START, REMOVE, confirmForm("seti_fake_1319")]) {
-          const caught = await catchThrown(() =>
-            action(actionArgs(org.id, body, { cookie, dataRequest })),
+        for (const body of [START, REMOVE, confirmBody]) {
+          // 留在本页的 confirm 拒绝必须是返回体；其余拒绝必须仍是抛出——
+          // 用 catchThrown（没抛就拿到 undefined 变红）区分两者。
+          const returnsBindFailed = body === confirmBody && confirmBindFailed;
+          const result = dataOf(
+            returnsBindFailed
+              ? await action(actionArgs(org.id, body, { cookie, dataRequest }))
+              : await catchThrown(() =>
+                  action(actionArgs(org.id, body, { cookie, dataRequest })),
+                ),
           );
-          expect(statusOf(caught)).toBe(403);
+          // 都是 403。Worker / Operator 与 start / remove 的拒绝照旧抛出
+          // （命令层 data(null, …)，返回体 null）；Member / 非成员 Requester
+          // 的 confirm 被命令层拒，#1923 起按返回体回 { bindFailed: true }，
+          // 留在本页不抛出。
+          expect(result.init?.status).toBe(403);
+          if (returnsBindFailed) {
+            expect(result.data).toEqual({ bindFailed: true });
+          } else {
+            expect(result.data).toBeNull();
+          }
         }
       }
       expect(createCustomer).not.toHaveBeenCalled();
@@ -969,10 +1058,22 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
         paymentMethod: boundData.paymentMethod,
       });
       expect(html).toMatch(/<dd[^>]*>4242<\/dd>/);
-      expect(html).toMatch(
-        new RegExp(`<button[^>]*>${removeLabel}</button>`),
+      // 确认框（#1943）的标题、正文、确认按钮也带「解绑 / Remove」，整段
+      // HTML 计数会把别的元素算进来：入口按钮与确认框元素各自按元素断言。
+      expect(
+        html.match(
+          new RegExp(`<button[^>]*type="button"[^>]*>${removeLabel}</button>`, "g"),
+        ),
+      ).toHaveLength(1);
+      const dialog = html.match(/<dialog[\s\S]*?<\/dialog>/)![0];
+      expect(dialog).toContain(
+        removeLabel === "解绑" ? "确认解绑付款方式？" : "Remove payment method?",
       );
-      expect(html.match(new RegExp(removeLabel, "g"))).toHaveLength(1);
+      expect(dialog).toContain(
+        removeLabel === "解绑"
+          ? "解绑后这个 Organization 就没有付款方式了。"
+          : "After removing, this Organization will have no payment method.",
+      );
       // 未绑定的空状态和这条提示都只在解绑后出现。
       expect(html).not.toContain("尚未绑定付款方式");
       expect(html).not.toContain("No payment method saved yet");
@@ -1088,7 +1189,7 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
     }
   });
 
-  it("confirm 被命令层拒绝：状态原样返回（没成功 400、别的 Organization 的 400、形状不对 403），不落库", async () => {
+  it("confirm 被命令层拒绝：按返回体 { bindFailed: true } 留在本页（没成功 400、别的 Organization 的 400、形状不对 403），状态原样返回，不落库", async () => {
     const { action } = await loadRoute();
     const repo = workerRouteState.repo!;
     const gateway = workerRouteState.gateway!;
@@ -1108,14 +1209,18 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
     const pendingId = await startFor(org.id);
     const otherOrgIntentId = await startFor(otherOrg.id);
     await gateway.completeSetupIntent(otherOrgIntentId);
-    const confirmStatus = async (setupIntentId: string): Promise<
-      number | undefined
-    > =>
-      statusOf(
-        await catchThrown(() =>
-          action(actionArgs(org.id, confirmForm(setupIntentId), { cookie })),
+    // #1923 起不再抛出：返回体只有 bindFailed 标记，状态原样带回。
+    const confirmStatus = async (
+      setupIntentId: string,
+    ): Promise<number | undefined> => {
+      const result = dataOf(
+        await action(
+          actionArgs(org.id, confirmForm(setupIntentId), { cookie }),
         ),
       );
+      expect(result.data).toEqual({ bindFailed: true });
+      return result.init?.status;
+    };
 
     // SetupIntent 还没成功（客户端没在 Stripe 那边完成）。
     expect(await confirmStatus(pendingId)).toBe(400);
@@ -1139,7 +1244,7 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
   });
 
   it.each(allMaliciousStrings)(
-    "setupIntentId 恶意输入（$label）：403，不碰网关",
+    "setupIntentId 恶意输入（$label）：按返回体回 403 { bindFailed: true }，不碰网关",
     async ({ value }) => {
       const { action } = await loadRoute();
       const org = await seedOrgActors();
@@ -1147,11 +1252,12 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
       const { cookie } = await loginAdmin();
       const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
 
-      const caught = await catchThrown(() =>
-        action(actionArgs(org.id, confirmForm(value), { cookie })),
+      const result = dataOf(
+        await action(actionArgs(org.id, confirmForm(value), { cookie })),
       );
 
-      expect(statusOf(caught)).toBe(403);
+      expect(result.init?.status).toBe(403);
+      expect(result.data).toEqual({ bindFailed: true });
       expect(getSetupIntent).not.toHaveBeenCalled();
     },
   );
@@ -1233,7 +1339,68 @@ describe("/requester/organizations/:orgId/payment-method action：网关故障�
     ]);
   });
 
-  it("confirm 时网关抛的不是 Error（字符串带 pm_ id）：500，日志只记类型名", async () => {
+  // #1943（按 2026-12-17 的 sandcastle:decided 评论收窄）：#1243 定下 detach
+  // 失败只记日志、命令照样成功，不改行为；remove 的 500 分支由下一条
+  // 「仓库写入抛错」覆盖。
+  it("remove 时网关 detach 抛错（文案带 pm_ id）：仍返回 200 { removeSuccess: true }、库已清空，日志恰好一条、只记错误名", async () => {
+    const { action, organizations } = await loadRoute();
+    const repo = workerRouteState.repo!;
+    const org = await seedOrgActors();
+    const saved = await bindPaymentMethod(organizations, org.id, {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    const { cookie } = await loginAdmin();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(
+      workerRouteState.gateway!,
+      "detachPaymentMethod",
+    ).mockRejectedValueOnce(new Error(`detach failed for ${saved.paymentMethodId}`));
+
+    const result = dataOf(
+      await action(actionArgs(org.id, REMOVE, { cookie })),
+    );
+
+    // remove 不掉进错误页（改回 detach 失败抛 500 这条就变红），返回 200。
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toEqual({ removeSuccess: true });
+    // 库里的在用值已经清掉了，网关侧失败不回滚。
+    expect((await repo.getOrganization(org.id))!.paymentMethod).toBeUndefined();
+    // 文案带付款方式 id：只记错误名，记 message、多打一条都变红（#1096）。
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls).toEqual([
+      [`payment method detach ${org.id}: Error`],
+    ]);
+  });
+
+  it("remove 时仓库写入抛错（文案带 pm_ id）：action 抛 500，日志恰好一条、只有错误名", async () => {
+    const { action, organizations } = await loadRoute();
+    const org = await seedOrgActors();
+    await bindPaymentMethod(organizations, org.id, {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    const { cookie } = await loginAdmin();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(
+      workerRouteState.repo!,
+      "setOrganizationPaymentMethod",
+    ).mockRejectedValueOnce(new Error("write failed for pm_x"));
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(org.id, REMOVE, { cookie })),
+    );
+
+    expect(statusOf(caught)).toBe(500);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls).toEqual([
+      ["organization payment method action failed", "Error"],
+    ]);
+  });
+
+  it("confirm 时网关抛的不是 Error（字符串带 pm_ id）：按返回体回 500 { bindFailed: true } 留在本页，日志只记类型名", async () => {
     const { action } = await loadRoute();
     const org = await seedOrgActors();
     const gateway = workerRouteState.gateway!;
@@ -1244,11 +1411,12 @@ describe("/requester/organizations/:orgId/payment-method action：网关故障�
       "stripe unavailable for pm_y",
     );
 
-    const caught = await catchThrown(() =>
-      action(actionArgs(org.id, confirmForm(setupIntentId), { cookie })),
+    const result = dataOf(
+      await action(actionArgs(org.id, confirmForm(setupIntentId), { cookie })),
     );
 
-    expect(statusOf(caught)).toBe(500);
+    expect(result.init?.status).toBe(500);
+    expect(result.data).toEqual({ bindFailed: true });
     expect(errorSpy).toHaveBeenCalledTimes(1);
     expect(errorSpy.mock.calls).toEqual([
       ["organization payment method action failed", "string"],
@@ -1274,8 +1442,9 @@ describe("/requester/organizations/:orgId/payment-method action：网关故障�
     const forbidden = await catchThrown(() =>
       action(actionArgs(org.id, START, { cookie: memberCookie })),
     );
-    const rejected = await catchThrown(() =>
-      action(
+    // confirm 被命令层拒（400）自 #1923 起按返回体回，不再抛出。
+    const rejected = dataOf(
+      await action(
         actionArgs(org.id, confirmForm(setupIntentId), {
           cookie: adminCookie.cookie,
         }),
@@ -1283,8 +1452,171 @@ describe("/requester/organizations/:orgId/payment-method action：网关故障�
     );
 
     expect(statusOf(forbidden)).toBe(403);
-    expect(statusOf(rejected)).toBe(400);
+    expect(rejected.init?.status).toBe(400);
+    expect(rejected.data).toEqual({ bindFailed: true });
     expect(errorSpy).not.toHaveBeenCalled();
     expect(gateway.setupIntents.size).toBe(1);
+  });
+
+  it("start 撞上网关幂等冲突（#1923）：返回 409 { retryLater: true } 留在本页，日志恰好一条、只有错误名", async () => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const { cookie } = await loginAdmin();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(gateway, "createSetupIntent").mockRejectedValueOnce(
+      new GatewayIdempotencyConflictError(),
+    );
+
+    // 直接 await（不经 actionResult）：409 必须是返回体，退化成 throw 会
+    // 掉进错误页——那样这里直接抛错变红。
+    const result: unknown = await action(actionArgs(org.id, START, { cookie }));
+
+    // 409 而不是 500：识别逻辑去掉（或改成按 error.name / statusCode 识别）
+    // 这条就变红。
+    expect(statusOf(result)).toBe(409);
+    const payload = dataOf(result);
+    expect(payload.data).toEqual({ retryLater: true });
+    // 返回体只带标记：网关与命令层的报错文案带 cus_ / seti_ id，不能下发。
+    const serialized = JSON.stringify(payload.data);
+    expect(serialized).not.toContain("cus_");
+    expect(serialized).not.toContain("seti_");
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "organization payment method action failed",
+        "GatewayIdempotencyConflictError",
+      ],
+    ]);
+  });
+
+  it("confirm 撞上网关幂等冲突（#1923）：返回 409 { retryLater: true } 留在本页，日志恰好一条、只有错误名", async () => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const { cookie } = await loginAdmin();
+    const setupIntentId = await startSetupId(action, org.id, cookie);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(gateway, "getSetupIntent").mockRejectedValueOnce(
+      new GatewayIdempotencyConflictError(),
+    );
+
+    // 直接 await：409 必须是返回体，不能是抛出（同上一条）。
+    const result: unknown = await action(
+      actionArgs(org.id, confirmForm(setupIntentId), { cookie }),
+    );
+
+    expect(statusOf(result)).toBe(409);
+    const payload = dataOf(result);
+    expect(payload.data).toEqual({ retryLater: true });
+    expect(JSON.stringify(payload.data)).not.toContain("seti_");
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "organization payment method action failed",
+        "GatewayIdempotencyConflictError",
+      ],
+    ]);
+  });
+
+  it("start 时抛的普通 Error 就算 name 相同（不是端口的错误类型）：仍抛 500，不按 error.name 识别", async () => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const { cookie } = await loginAdmin();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 网关自己的故障偶尔会顶着一个相同的 name：只有 instanceof 端口错误
+    // 才算幂等冲突，其他照旧 500（按 name 字符串识别这条就变红）。
+    const imposter = new Error("customer not found: cus_x");
+    imposter.name = "GatewayIdempotencyConflictError";
+    vi.spyOn(gateway, "createSetupIntent").mockRejectedValueOnce(imposter);
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(org.id, START, { cookie })),
+    );
+
+    expect(statusOf(caught)).toBe(500);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "organization payment method action failed",
+        "GatewayIdempotencyConflictError",
+      ],
+    ]);
+  });
+});
+
+describe("/requester/organizations/:orgId/payment-method 页面：action 返回体 → 提示（#1923）", () => {
+  it("noticeFromActionData：retryLater / bindFailed / ok / 其余标记的映射，无标记与 undefined 时页面不动", () => {
+    expect(route.noticeFromActionData({ retryLater: true })).toBe("retryLater");
+    expect(route.noticeFromActionData({ bindFailed: true })).toBe("bindFailed");
+    expect(route.noticeFromActionData({ ok: true })).toBe("bindSuccess");
+    expect(route.noticeFromActionData({ paymentsUnavailable: true })).toBe(
+      "paymentsUnavailable",
+    );
+    expect(route.noticeFromActionData({ paymentMethodChanged: true })).toBe(
+      "paymentMethodChanged",
+    );
+    expect(route.noticeFromActionData({ removeSuccess: true })).toBe(
+      "removeSuccess",
+    );
+    // start 成功的返回体不是提示（它要打开表单，由页面单独处理）。
+    expect(
+      route.noticeFromActionData({ clientSecret: "seti_x_secret_fake" }),
+    ).toBeUndefined();
+    expect(route.noticeFromActionData(undefined)).toBeUndefined();
+    expect(route.noticeFromActionData("not an object")).toBeUndefined();
+    expect(route.noticeFromActionData({ ok: false })).toBeUndefined();
+  });
+
+  it("removeOutcome（#1943）：removeSuccess 要关掉替换表单；paymentMethodChanged 只提示、不关表单；undefined 与无标记返回体什么都不变", () => {
+    // 解绑成功：提示 + 关表单（去掉 closeSetupForm 这条就变红）。
+    expect(route.removeOutcome({ removeSuccess: true })).toEqual({
+      notice: "removeSuccess",
+      closeSetupForm: true,
+    });
+    // 409：提示刷新重试，表单留给刷新后按新状态处理。
+    expect(route.removeOutcome({ paymentMethodChanged: true })).toEqual({
+      notice: "paymentMethodChanged",
+      closeSetupForm: false,
+    });
+    // remove 的 403 / 500 是抛出的（错误页接住），到不了 effect；fetcher
+    // 未提交过（undefined）与没有可识别标记的返回体什么都不变。
+    expect(route.removeOutcome(undefined)).toEqual({
+      notice: undefined,
+      closeSetupForm: false,
+    });
+    expect(route.removeOutcome("not an object")).toEqual({
+      notice: undefined,
+      closeSetupForm: false,
+    });
+    // 只有 removeSuccess 关表单：confirm 成功（{ ok: true }）不在 remove
+    // fetcher 的返回体里，就算混进来也不关表单。
+    expect(route.removeOutcome({ ok: true })).toEqual({
+      notice: "bindSuccess",
+      closeSetupForm: false,
+    });
+  });
+
+  it("NoticeAlert：409 的「请稍后重试」与 confirm 失败的「绑定失败」按元素显示（zh 与 en，role=alert 恰好一个）", () => {
+    for (const [notice, lang, text] of [
+      ["retryLater", "zh-CN", "有另一个请求正在处理，请稍后重试"],
+      [
+        "retryLater",
+        "en",
+        "Another request is in progress. Please try again later.",
+      ],
+      ["bindFailed", "zh-CN", "绑定失败，请核对信息后重试。"],
+      [
+        "bindFailed",
+        "en",
+        "Could not save payment method. Please check your details and try again.",
+      ],
+    ] as const) {
+      const html = renderToStaticMarkup(
+        createElement(route.NoticeAlert, { notice, lang }),
+      );
+      expect(html.match(/role="alert"/g)).toHaveLength(1);
+      expect(html).toContain(text);
+    }
   });
 });

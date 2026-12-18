@@ -1388,6 +1388,43 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(await workerRouteState.repo!.listAssignments()).toHaveLength(1);
   });
 
+  // #1960：被 Ban 的 Worker 手动 Grab 被拒。命令层的 primaryGrabBlocker
+  // 暂不认 banned（排序在 #747 的下一张子票），拒绝由 Core grab 的快速
+  // 拒绝抛出、action 转 409：这条用例锁的是「命令层不吞掉 banned、
+  // 409 带原因码回到页面」这一段接线。
+  it("被 Ban 的 Worker 抢单被拦（#1960）：页面请求与 .data 请求都返回 409 和 grabRejected: banned，Job 仍 open、无新 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    // worker-1 是 seedWorkerRouteUsers 建的真实用户，可直接下 Ban
+    //（banWorker 对不存在的用户抛错；不设到期，持续到解除）。
+    await repo.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+      at: new Date("2027-01-09T08:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const args of [
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(job.id, cookie, GRAB_FORM),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("banned");
+    }
+    // 拦下时 Job 保持 open、没有新 Assignment。
+    const jobs = await repo.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    expect(await repo.listAssignments()).toHaveLength(0);
+  });
+
   // #1049（#743 拆 1/2）：Priority Window 内 Tier 不够（waiting）的
   // Worker 看得到详情，但 Grab 被命令层拦下（openPhase）。阶段记录直接
   // 写：夹具时钟 2027-01-10T08:00Z，favoriteUntil 已过、priorityUntil

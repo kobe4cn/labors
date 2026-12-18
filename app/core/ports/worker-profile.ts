@@ -212,6 +212,22 @@ export interface WorkerProfileRepository {
    */
   saveAutoGrabRule(rule: AutoGrabRule): Promise<void>;
   /**
+   * 全部启用的 Auto-Grab Rule（#1953 自动抢单调度规则用）：一次查出
+   * enabled = true 的规则，停用的和没存过的不返回。规则量级是 Worker
+   * 数，调度每轮一次查询，不逐 Worker 查。顺序不做保证，调用方别依赖。
+   */
+  listEnabledAutoGrabRules(): Promise<AutoGrabRule[]>;
+  /**
+   * 「暂停已通知」标记（#1955）：Reliability 掉到门槛以下、规则自动暂停
+   * 并通知 Worker 时写一次，保证同一次下跌只通知一次。只在规则存在且标记
+   * 为空时写入并返回 true（并发下也只有一个调用得到 true，ADR 0005 条件
+   * 更新）；规则不存在或已通知过返回 false，不写入。标记不是「已暂停」
+   * 的事实来源，用标记发通知的是 #1114 的暂停子票。
+   */
+  markAutoGrabPauseNotified(workerId: string, at: Date): Promise<boolean>;
+  /** 清掉「暂停已通知」标记（#1955）：Worker 恢复资格后调用，下次再跌时能再通知。规则不存在时同样直接清空、不报错。 */
+  clearAutoGrabPauseNotified(workerId: string): Promise<void>;
+  /**
    * 唯一的解密读取入口（#1461，ADR 0015）：一次查出全部 Worker 银行账户，
    * accountNumber 是解密后的完整账号。完整账号有两个读取入口（#1463）：
    * Worker 当前账户走这里，只给财务路由和付款文件生成用；打款批次的账号

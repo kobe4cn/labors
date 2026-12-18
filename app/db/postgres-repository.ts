@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -8,6 +8,11 @@ import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
 import { TIERS, validateTierRules } from "../core/tier";
 import { GrabRejectedError } from "../core/marketplace/assignments";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
+import {
+  activeBanFromEvents,
+  type ActiveBan,
+  type WorkerBanEvent,
+} from "../core/worker-ban-state";
 import { isRatingSide } from "../core/rating";
 import {
   AdditionalBonusDuplicateError,
@@ -124,6 +129,16 @@ const EXCLUSIVE_LOCK_NAMESPACE = 0x4558_434c;
  * 互不排队。
  */
 const JOB_PUSH_LOCK_NAMESPACE = 0x5055_5348;
+
+/**
+ * Worker Ban 写入用的双 int 形式 advisory lock 的命名空间（#1937，
+ * "BANW" 四个字母的 ASCII 字节拼成，须在 int4 范围内）。按 Worker 一把
+ * 锁：下 Ban 与解除都在锁内「读最后一条事件、判断后插入」，同一 Worker
+ * 事件的 seq 顺序与提交顺序一致，并发的两次下 Ban 不会都读到「未 Ban」
+ * （写法照 postgres-dispute-store.ts 的 BADF）。与 EXCL / PUSH 以及
+ * claimJob 的单参数 hashtext(workerId) 处在不同键空间，互不排队。
+ */
+const WORKER_BAN_LOCK_NAMESPACE = 0x4241_4e57;
 
 type JobRow = typeof schema.jobs.$inferSelect;
 type JobPaymentRow = typeof schema.jobPayments.$inferSelect;
@@ -2816,6 +2831,35 @@ export class PostgresRepository implements Repository {
     return rows.map((row) => organizationFromRow(row.organization));
   }
 
+  async listOrganizationMembershipsForUser(
+    userId: string,
+  ): Promise<{ organization: Organization; member: OrganizationMember }[]> {
+    // userId 形状先挡（同 listOrganizationsForUser：含 NUL / 斜杠的串会
+    // 让 PG 抛原始错误），不对就按「不属于任何 Organization」返回空数组；
+    // 不用更严的 isValidOrgId——用户 id 不一定是 UUID（种子账号是
+    // requester-1 一类）。
+    if (!isPlausibleUserId(userId)) return [];
+    // 一条 SQL 把组织行和成员行一起带回（#1431），按成员行的 seq 排序，
+    // 对齐 fake 的「按加入顺序返回」。成员关系每次实时查（ADR 0007），
+    // 调用方不得缓存结果。
+    const rows = await this.db
+      .select({
+        organization: schema.organizations,
+        member: schema.organizationMembers,
+      })
+      .from(schema.organizationMembers)
+      .innerJoin(
+        schema.organizations,
+        eq(schema.organizations.id, schema.organizationMembers.orgId),
+      )
+      .where(eq(schema.organizationMembers.userId, userId))
+      .orderBy(schema.organizationMembers.seq);
+    return rows.map((row) => ({
+      organization: organizationFromRow(row.organization),
+      member: organizationMemberFromRow(row.member),
+    }));
+  }
+
   async setOrganizationMemberPaymentLimit(
     orgId: string,
     userId: string,
@@ -2947,6 +2991,224 @@ export class PostgresRepository implements Repository {
           eq(schema.users.sessionVersion, expectedVersion),
         ),
       );
+  }
+
+  /**
+   * 下 Ban / 解除共用的写入前置（ADR 0005）：先拿该 Worker 的事务级
+   * advisory lock，再「读最后一条事件、用纯函数判断当前状态」，通过才
+   * 插入——并发的第二次写会在锁上排队，拿到锁后按新状态重判，恰好一次
+   * 成功（写法照 postgres-dispute-store.ts 的 revokeBadFaithFlag）。
+   * 「是否被 Ban」按入参 at 判断（仓库不取当前时刻，watch-out #1937），
+   * 判定与 activeBanFromEvents 一致。用户不存在时抛错（信息只带 id），
+   * 在锁内、插入前发生，无副作用；外键兜底并发删除的窗口（现在没有
+   * 删用户的路径，纯防御）。
+   */
+  private async appendWorkerBanEvent(
+    operation: "banWorker" | "unbanWorker",
+    values: {
+      workerId: string;
+      action: WorkerBanEvent["action"];
+      operatorId: string;
+      reason: string;
+      expiresAt: Date | null;
+      at: Date;
+    },
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(${WORKER_BAN_LOCK_NAMESPACE}, hashtext(${values.workerId}))`,
+      );
+      const worker = await tx
+        .select({ id: schema.users.id })
+        .from(schema.users)
+        .where(eq(schema.users.id, values.workerId));
+      if (worker.length === 0) {
+        throw new Error(`${operation}: worker ${values.workerId} not found`);
+      }
+      const last = await tx
+        .select({
+          seq: schema.workerBanEvents.seq,
+          workerId: schema.workerBanEvents.workerId,
+          action: schema.workerBanEvents.action,
+          operatorId: schema.workerBanEvents.operatorId,
+          reason: schema.workerBanEvents.reason,
+          expiresAt: schema.workerBanEvents.expiresAt,
+          at: schema.workerBanEvents.at,
+        })
+        .from(schema.workerBanEvents)
+        .where(eq(schema.workerBanEvents.workerId, values.workerId))
+        .orderBy(desc(schema.workerBanEvents.seq))
+        .limit(1);
+      // 状态只由最后一条事件决定：把它交给与 fake 共用的纯函数判断
+      //（ban：当前已被 Ban 则拒；unban：当前没被 Ban 则拒）。
+      const active =
+        last.length === 0
+          ? null
+          : activeBanFromEvents(last, values.at);
+      if (values.action === "ban" ? active !== null : active === null) {
+        return false;
+      }
+      try {
+        await tx.insert(schema.workerBanEvents).values({
+          workerId: values.workerId,
+          action: values.action,
+          operatorId: values.operatorId,
+          reason: values.reason,
+          expiresAt: values.expiresAt,
+          at: values.at,
+        });
+      } catch (error) {
+        if (
+          isForeignKeyViolationOn(
+            error,
+            "worker_ban_events_worker_id_users_id_fk",
+          )
+        ) {
+          // 只带 workerId，不挂原错误作 cause：DrizzleQueryError 的
+          // message / stack 带查询参数（理由等，#1307 的红线）。
+          throw new Error(`${operation}: worker ${values.workerId} not found`);
+        }
+        // 其余写库错误同样剥离查询参数（同 savePayoutWithLines，#1307）。
+        throw redactedDbError(operation, error);
+      }
+      return true;
+    });
+  }
+
+  async banWorker(input: {
+    workerId: string;
+    operatorId: string;
+    reason: string;
+    expiresAt: Date | null;
+    at: Date;
+  }): Promise<boolean> {
+    // 含 NUL 等非法形状的 id 会让 PG 抛错：按「不能 Ban」返回，不碰库
+    //（与 fake 一致，照 revokeBadFaithFlag 的先例）。
+    if (!isPlausibleUserId(input.workerId)) return false;
+    return this.appendWorkerBanEvent("banWorker", {
+      workerId: input.workerId,
+      action: "ban",
+      operatorId: input.operatorId,
+      reason: input.reason,
+      expiresAt: input.expiresAt,
+      at: input.at,
+    });
+  }
+
+  async unbanWorker(input: {
+    workerId: string;
+    operatorId: string;
+    reason: string;
+    at: Date;
+  }): Promise<boolean> {
+    if (!isPlausibleUserId(input.workerId)) return false;
+    return this.appendWorkerBanEvent("unbanWorker", {
+      workerId: input.workerId,
+      action: "unban",
+      operatorId: input.operatorId,
+      reason: input.reason,
+      expiresAt: null,
+      at: input.at,
+    });
+  }
+
+  async activeBanFor(workerId: string, now: Date): Promise<ActiveBan | null> {
+    if (!isPlausibleUserId(workerId)) return null;
+    // 只取最后一条事件：状态只由它决定（(worker_id, seq) 索引倒序一遍
+    // 命中），判定走与 fake 共用的纯函数。
+    const last = await this.db
+      .select({
+        seq: schema.workerBanEvents.seq,
+        workerId: schema.workerBanEvents.workerId,
+        action: schema.workerBanEvents.action,
+        operatorId: schema.workerBanEvents.operatorId,
+        reason: schema.workerBanEvents.reason,
+        expiresAt: schema.workerBanEvents.expiresAt,
+        at: schema.workerBanEvents.at,
+      })
+      .from(schema.workerBanEvents)
+      .where(eq(schema.workerBanEvents.workerId, workerId))
+      .orderBy(desc(schema.workerBanEvents.seq))
+      .limit(1);
+    return activeBanFromEvents(last, now);
+  }
+
+  async listWorkersWithBan(
+    now: Date,
+  ): Promise<Array<{ id: string; name: string | null; ban: ActiveBan | null }>> {
+    // 一条 SQL（#1101）：每个 Worker 的最后一条事件用 max(seq) 子查询
+    // join 出来（seq 是主键、单调递增，等价于 distinct on (worker_id) …
+    // order by seq desc），没有事件的事件列为 NULL；没存资料的 Worker 也
+    // 在 users 里，不用 listWorkerProfiles（会漏）。是否生效中在返回后
+    // 用纯函数按 now 判断。
+    const lastBanEvent = this.db
+      .select({
+        workerId: schema.workerBanEvents.workerId,
+        lastSeq: sql<number>`max(${schema.workerBanEvents.seq})`.as("last_seq"),
+      })
+      .from(schema.workerBanEvents)
+      .groupBy(schema.workerBanEvents.workerId)
+      .as("last_ban_event");
+    const rows = await this.db
+      .select({
+        id: schema.users.id,
+        displayName: schema.users.displayName,
+        seq: schema.workerBanEvents.seq,
+        action: schema.workerBanEvents.action,
+        operatorId: schema.workerBanEvents.operatorId,
+        reason: schema.workerBanEvents.reason,
+        expiresAt: schema.workerBanEvents.expiresAt,
+        at: schema.workerBanEvents.at,
+      })
+      .from(schema.users)
+      .leftJoin(lastBanEvent, eq(schema.users.id, lastBanEvent.workerId))
+      .leftJoin(
+        schema.workerBanEvents,
+        eq(schema.workerBanEvents.seq, lastBanEvent.lastSeq),
+      )
+      .where(eq(schema.users.role, "worker"))
+      .orderBy(schema.users.id);
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.displayName,
+      ban:
+        row.seq === null
+          ? null
+          : activeBanFromEvents(
+              [
+                {
+                  seq: row.seq,
+                  workerId: row.id,
+                  action: row.action!,
+                  operatorId: row.operatorId!,
+                  reason: row.reason!,
+                  expiresAt: row.expiresAt,
+                  at: row.at!,
+                },
+              ],
+              now,
+            ),
+    }));
+  }
+
+  async listWorkerBanEvents(workerId: string): Promise<WorkerBanEvent[]> {
+    if (!isPlausibleUserId(workerId)) return [];
+    // 一次查询：(worker_id, seq) 索引同时管过滤与排序（同
+    // badFaithFlagEventsFor）。
+    const rows = await this.db
+      .select()
+      .from(schema.workerBanEvents)
+      .where(eq(schema.workerBanEvents.workerId, workerId))
+      .orderBy(asc(schema.workerBanEvents.seq));
+    return rows.map((row) => ({
+      seq: row.seq,
+      workerId: row.workerId,
+      action: row.action,
+      operatorId: row.operatorId,
+      reason: row.reason,
+      expiresAt: row.expiresAt,
+      at: row.at,
+    }));
   }
 
   async getWorkerProfile(userId: string): Promise<WorkerProfile | undefined> {
@@ -3134,6 +3396,53 @@ export class PostgresRepository implements Repository {
       }
       // 其余写库错误同样剥离查询参数（同 saveWorkerBankAccount）。
       throw redactedDbError("saveAutoGrabRule", error);
+    }
+  }
+
+  async listEnabledAutoGrabRules(): Promise<AutoGrabRule[]> {
+    // 一条 select 读完（#1953 调度每轮一次，不随 Worker 数增长），停用
+    // 的不返回；顺序按 userId 排便于复现（契约上不做保证，同 listWorkerBankAccounts）。
+    const rows = await this.db
+      .select()
+      .from(schema.autoGrabRules)
+      .where(eq(schema.autoGrabRules.enabled, true))
+      .orderBy(schema.autoGrabRules.userId);
+    return rows.map(autoGrabRuleFromRow);
+  }
+
+  async markAutoGrabPauseNotified(workerId: string, at: Date): Promise<boolean> {
+    // 形状非法的 workerId 按不存在处理（同 getAutoGrabRule），不查库。
+    if (!isPlausibleUserId(workerId)) return false;
+    try {
+      // 条件 UPDATE（ADR 0005）：只放行「规则存在且标记为空」，并发调用
+      // 只有一个更新到行。时间一律用调用方传入的 at。
+      const rows = await this.db
+        .update(schema.autoGrabRules)
+        .set({ pauseNotifiedAt: at })
+        .where(
+          and(
+            eq(schema.autoGrabRules.userId, workerId),
+            isNull(schema.autoGrabRules.pauseNotifiedAt),
+          ),
+        )
+        .returning({ userId: schema.autoGrabRules.userId });
+      return rows.length > 0;
+    } catch (error) {
+      // 剥离查询参数（同 saveAutoGrabRule 的红线）。
+      throw redactedDbError("markAutoGrabPauseNotified", error);
+    }
+  }
+
+  async clearAutoGrabPauseNotified(workerId: string): Promise<void> {
+    // 形状非法的 workerId 按不存在处理，不查库（与 mark 同口径）。
+    if (!isPlausibleUserId(workerId)) return;
+    try {
+      await this.db
+        .update(schema.autoGrabRules)
+        .set({ pauseNotifiedAt: null })
+        .where(eq(schema.autoGrabRules.userId, workerId));
+    } catch (error) {
+      throw redactedDbError("clearAutoGrabPauseNotified", error);
     }
   }
 

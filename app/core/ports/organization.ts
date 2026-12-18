@@ -102,6 +102,15 @@ export interface OrganizationRepository {
    */
   listOrganizationsForUser(userId: string): Promise<Organization[]>;
   /**
+   * 该用户所属的全部 Organization 及其成员行，按加入顺序（#1431）：一条
+   * 查询同时带回组织与成员行，发布页选择器据此按命令层 paymentLimitFor
+   * 的同一条规则（#1125）筛「可以以其名义发布的 Organization」。成员
+   * 关系每次实时查（ADR 0007），调用方不得缓存结果。
+   */
+  listOrganizationMembershipsForUser(
+    userId: string,
+  ): Promise<{ organization: Organization; member: OrganizationMember }[]>;
+  /**
    * 写入或清空 Member 使用 Organization 付款方式的单张上限（#864，
    * ADR 0010）：limit 为 null 清空（未授权）。返回 true=已写入或清空；
    * false=目标不是该 Organization 的成员，未写任何行。limit 为 0 或

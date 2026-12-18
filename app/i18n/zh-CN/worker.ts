@@ -67,6 +67,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "你近期多次放弃工单，暂时不能抢单。",
   "worker.jobDetail.grabRejected.reliabilityLow":
     "你的 Reliability 分数过低，暂时不能抢单。",
+  // 被 Ban（#1960）：通用说明，不带理由与到期日（t 不支持插值）。
+  "worker.jobDetail.grabRejected.banned": "你的账号已被平台暂停接单。",
   // Grab 时 Job 价格已变（#853）：不带具体价格（t 不支持插值），
   // 引导 Worker 看清新价格再抢。
   "worker.jobDetail.grabRejected.priceChanged":

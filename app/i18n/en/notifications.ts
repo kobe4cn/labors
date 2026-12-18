@@ -51,6 +51,13 @@ const en = {
     'The assignment for job "{title}" was abandoned and the job is open to grab again.',
   "notifications.event.assignmentAbandonedExpired":
     'The Worker abandoned job "{title}" after the Time Window started. The job has expired and will not reopen for grabbing.',
+  // 自动抢单的两个事件（#1951，#1114 拆 3/9）：autoGrabbed 插 Job 标题；
+  // autoGrabPaused 不带业务数据，不写具体的 Reliability 分数（与设置页
+  // 「已暂停」的说法一致：Reliability 回到门槛后自动恢复生效）。
+  "notifications.event.autoGrabbed":
+    'Your Auto-Grab Rule grabbed job "{title}" for you.',
+  "notifications.event.autoGrabPaused":
+    "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
   "notifications.unread": "Unread: {count}",
   "notifications.bell.labelWithCount": "Notifications ({count} unread)",
   "notifications.empty.title": "No notifications",

@@ -14,6 +14,7 @@ import {
 } from "vitest";
 
 import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
+import { autoGrabRule } from "../core/auto-grab-rule";
 import {
   checkInOpensAt,
   isCheckInTooEarlyError,
@@ -57,6 +58,7 @@ import {
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import type {
   Assignment,
+  AutoGrabRule,
   Clock,
   NewJob,
   NewPayoutBatchLine,
@@ -78,6 +80,7 @@ import { PostgresDisputeStore } from "./postgres-dispute-store";
 import { PostgresNotifier } from "./postgres-notifier";
 import { DisputeAlreadyExistsError, type DisputeRecord } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
+import { workerBanContract } from "../core/worker-ban-contract";
 import { notifierContract } from "../core/notifier-contract";
 import {
   createWarrantyClaims,
@@ -548,6 +551,71 @@ describePg("迁移", () => {
     await truncateAll(pool);
   });
 
+  // worker_ban_events 的只追加触发器与 action CHECK（#1937，触发器在
+  // 迁移 0073 里手写，不进 snapshot，只能靠用例锁住）。worker_id 设外键
+  // users：Ban 只针对真实存在的 Worker。
+  it("worker_ban_events 只允许插入：改写与移除都被拒绝；action 与外键由数据库兜底", async () => {
+    await truncateAll(pool);
+    // 外键要真实存在的 Worker：先建人，再直插事件（绕过 core 的路径由
+    // CHECK / 触发器 / 外键兜底，这里验证的正是这层）
+    await pool.query(
+      "INSERT INTO users (id, phone, role, created_at) VALUES ('worker-ban-t', '+64219999901', 'worker', now())",
+    );
+    const insert = (sql: string) =>
+      pool.query(
+        `INSERT INTO worker_ban_events
+           (worker_id, action, operator_id, reason, expires_at, at)
+         VALUES ${sql}`,
+      );
+    // 合法组合：下 Ban（可带到期日）与解除（expires_at 为 NULL）
+    await insert("('worker-ban-t', 'ban', 'operator-1', 'Repeated no-shows', now(), now())");
+    await insert("('worker-ban-t', 'unban', 'operator-2', 'Appeal upheld', NULL, now())");
+    await expect(
+      pool.query(
+        "UPDATE worker_ban_events SET reason = 'rewritten' WHERE action = 'ban'",
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query("DELETE FROM worker_ban_events WHERE action = 'unban'"),
+    ).rejects.toThrow(/append-only/);
+    // 触发器拒的是整条语句，两行原样保留（审计可按 seq 复原）
+    const after = await pool.query(
+      "SELECT seq, worker_id, action, operator_id, reason, expires_at FROM worker_ban_events ORDER BY seq",
+    );
+    expect(after.rows).toHaveLength(2);
+    expect(after.rows[0]).toMatchObject({
+      worker_id: "worker-ban-t",
+      action: "ban",
+      operator_id: "operator-1",
+      reason: "Repeated no-shows",
+    });
+    expect(after.rows[1]).toMatchObject({
+      action: "unban",
+      expires_at: null,
+    });
+    // action 只认 ban / unban
+    await expect(
+      insert("('worker-ban-t', 'flag', 'operator-1', 'x', NULL, now())"),
+    ).rejects.toThrow(/worker_ban_events_action_check/);
+    // worker_id 必须是真实存在的用户（23503）
+    await expect(
+      insert("('ghost-worker', 'ban', 'operator-1', 'x', NULL, now())"),
+    ).rejects.toMatchObject({ code: "23503" });
+    // 对象、操作人、理由、时刻都不能为空（23502）
+    for (const badRow of [
+      "(NULL, 'ban', 'operator-1', 'x', NULL, now())",
+      "('worker-ban-t', 'ban', NULL, 'x', NULL, now())",
+      "('worker-ban-t', 'ban', 'operator-1', NULL, NULL, now())",
+      "('worker-ban-t', 'ban', 'operator-1', 'x', NULL, NULL)",
+    ]) {
+      await expect(insert(badRow)).rejects.toMatchObject({ code: "23502" });
+    }
+    expect(
+      (await pool.query("SELECT count(*)::int AS n FROM worker_ban_events")).rows[0].n,
+    ).toBe(2);
+    await truncateAll(pool);
+  });
+
   // gateway_refund_shortfalls 的表结构（#1036，迁移 0058 由 drizzle-kit 按
   // schema 生成）：这里锁住落到库里的约束——主键是指向 ledger_entries 的
   // 外键、金额列是 bigint 且 NOT NULL；重复写靠主键 + ON CONFLICT DO
@@ -930,6 +998,13 @@ describePg("PostgresRepository 契约", () => {
   });
 
   repositoryContract("PostgresRepository", async () => ({
+    repo: new PostgresRepository(pool),
+    reset: () => truncateAll(pool),
+  }));
+
+  // Worker Ban 同理（app/core/worker-ban-contract.ts，#1937）：InMemory
+  // 侧在 fakes.test.ts。
+  workerBanContract("PostgresRepository Worker Ban", async () => ({
     repo: new PostgresRepository(pool),
     reset: () => truncateAll(pool),
   }));
@@ -1500,6 +1575,65 @@ describePg("getUsersByIds SQL 次数（PG 专属）", () => {
   });
 });
 
+// listWorkersWithBan 的 SQL 形状（#1937，#1101）：运营列表按它一次读出
+// 全部 Worker 及其当前 Ban 状态，这里 spy 连接池证明「一次调用一条 SQL、
+// 不随 Worker 数增长」——每个 Worker 单独查最后一条事件的写法（N+1）会
+// 变红。事件用 max(seq) 子查询 join 出来，没有事件的 Worker 也进结果。
+describePg("listWorkersWithBan SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("三个 Worker（其中一个被 Ban）一次调用只发一条 SQL，Ban 状态正确", async () => {
+    const first = await repo.createUser({ phone: "+64219999911", role: "worker", displayName: "Worker One" });
+    const second = await repo.createUser({ phone: "+64219999912", role: "worker" });
+    const banned = await repo.createUser({ phone: "+64219999913", role: "worker" });
+    const expiresAt = new Date("2026-12-31T00:00:00.000Z");
+    expect(
+      await repo.banWorker({
+        workerId: banned.id,
+        operatorId: "operator-1",
+        reason: "Repeated no-shows",
+        expiresAt,
+        at: GRAB_AT,
+      }),
+    ).toBe(true);
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      const rows = await repo.listWorkersWithBan(GRAB_AT);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(rows.map((r) => r.id).sort()).toEqual(
+        [first.id, second.id, banned.id].sort(),
+      );
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      expect(byId.get(banned.id)?.ban).toEqual({
+        reason: "Repeated no-shows",
+        expiresAt,
+        bannedAt: GRAB_AT,
+        operatorId: "operator-1",
+      });
+      expect(byId.get(first.id)).toEqual({ id: first.id, name: "Worker One", ban: null });
+      expect(byId.get(second.id)).toEqual({ id: second.id, name: null, ban: null });
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // getJobPayments 的 SQL 形状（#1409）：契约只看结果，这里 spy 连接池证明
 // 「一次调用最多一条 SQL、空数组与全是非法 id 时一条都不发」——Requester
 // 列表按它保证一页只查一次、不是 N+1，含 NUL 的串也不会冒成 PG 的
@@ -1919,6 +2053,90 @@ describePg("listOrganizationsForUser SQL 形状与次数（PG 专属）", () => 
     expect(orgs.map((o) => o.id)).toEqual([org.id]);
   });
 });
+
+// listOrganizationMembershipsForUser 的 SQL 形状（#1431）：发布页选择器
+// 的数据源，和 listOrganizationsForUser 一样「userId 形状不对在查库前
+// 就返回空数组、合法调用只发一条 SQL」——授权筛选在 core 内存里做，
+// 不能对每个 Organization 再逐个查成员关系（N+1）。
+describePg(
+  "listOrganizationMembershipsForUser SQL 形状与次数（PG 专属）",
+  () => {
+    let pool: Pool;
+    let repo: PostgresRepository;
+
+    beforeAll(async () => {
+      pool = new Pool({ connectionString: pgTestUrl() });
+      await runMigrations(pool);
+      repo = new PostgresRepository(pool);
+    });
+
+    beforeEach(async () => {
+      await truncateAll(pool);
+    });
+
+    afterAll(async () => {
+      await pool.end();
+    });
+
+    it.each(allMaliciousStrings)(
+      "形状不对的 userId（$label）返回 []，pool.query 一次都没调",
+      async ({ value }) => {
+        const query = vi.spyOn(pool, "query");
+        try {
+          await expect(
+            repo.listOrganizationMembershipsForUser(value),
+          ).resolves.toEqual([]);
+          expect(query).not.toHaveBeenCalled();
+        } finally {
+          query.mockRestore();
+        }
+      },
+    );
+
+    it("库里还有与本人无关的 Organization 时一次调用只发一条 SQL，按加入顺序带回组织行与成员行", async () => {
+      const member = await repo.createUser({
+        phone: "+64211234595",
+        role: "requester",
+      });
+      // 与本人无关的 Organization 先造一批：次数不随 Organization 总数增长。
+      for (const name of ["无关组织甲", "无关组织乙", "无关组织丙"]) {
+        await repo.createOrganization({
+          name,
+          nzbn: "9429035681285",
+          createdAt: new Date("2026-01-09T08:00:00.000Z"),
+        });
+      }
+      const ownOrgNames = ["本人组织甲", "本人组织乙"];
+      for (const name of ownOrgNames) {
+        const org = await repo.createOrganization({
+          name,
+          nzbn: "9429035681286",
+          createdAt: new Date("2026-01-09T09:00:00.000Z"),
+        });
+        await repo.addOrganizationMember({
+          orgId: org.id,
+          userId: member.id,
+          role: "admin",
+        });
+      }
+      const query = vi.spyOn(pool, "query");
+      try {
+        const memberships = await repo.listOrganizationMembershipsForUser(
+          member.id,
+        );
+        expect(memberships.map((m) => m.organization.name)).toEqual(
+          ownOrgNames,
+        );
+        expect(
+          memberships.every((m) => m.member.userId === member.id),
+        ).toBe(true);
+        expect(query).toHaveBeenCalledTimes(1);
+      } finally {
+        query.mockRestore();
+      }
+    });
+  },
+);
 
 // clearAssignmentLocations 的 8 列必须全部置 NULL（#462）：读回路径
 // assignmentFromRow 是「四列全非 NULL 才算有定位」，只清一部分列时读回
@@ -2938,6 +3156,67 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     expect(after.filter((j) => j?.status === "open")).toHaveLength(1);
     // 已持有的 1 张 + 成功的那张
     expect(await repo.listAssignments()).toHaveLength(2);
+  });
+
+  it("banWorker 先拿同一 Worker 的 advisory lock 再读最后一条事件（#1937）：锁被别的事务占着时阻塞、不同 Worker 不受影响，锁释放后照常完成", async () => {
+    // 并发两次下 Ban 的「恰好一次成功」在契约用例里（PG 上常常不交错，
+    // 去掉锁也可能过）；这里用另一条连接确定性地占住同一把锁，断言
+    // banWorker 真的在等它——去掉 pg_advisory_xact_lock(BANW,
+    // hashtext(workerId)) 这条就变红（写法照 claimJob 的 #479 用例）。
+    const worker = await repo.createUser({
+      phone: "+64219999902",
+      role: "worker",
+    });
+    const other = await repo.createUser({
+      phone: "+64219999903",
+      role: "worker",
+    });
+    const holder = await pool.connect();
+    let released = false;
+    try {
+      await holder.query("BEGIN");
+      // 命名空间与实现的 WORKER_BAN_LOCK_NAMESPACE（"BANW"）一致
+      await holder.query("SELECT pg_advisory_xact_lock($1::int, hashtext($2))", [
+        0x4241_4e57,
+        worker.id,
+      ]);
+
+      let settled = false;
+      const pending = repo
+        .banWorker({
+          workerId: worker.id,
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: GRAB_AT,
+        })
+        .finally(() => {
+          settled = true;
+        });
+      // 不同 Worker 的锁键不同，不被这把锁挡住
+      expect(
+        await repo.banWorker({
+          workerId: other.id,
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: GRAB_AT,
+        }),
+      ).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      expect(await repo.listWorkerBanEvents(worker.id)).toEqual([]);
+
+      await holder.query("ROLLBACK");
+      released = true;
+      expect(await pending).toBe(true);
+      expect(await repo.listWorkerBanEvents(worker.id)).toHaveLength(1);
+    } finally {
+      if (!released) {
+        await holder.query("ROLLBACK");
+      }
+      holder.release();
+    }
   });
 });
 
@@ -4059,6 +4338,43 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     expect(rejected[0].reason).toBeInstanceOf(PayoutLineAlreadySettledError);
     expect(await repoA.listPayoutLineResults()).toHaveLength(1);
     expect(await repoA.listLedgerEntries()).toHaveLength(1);
+  });
+
+  // #1955：「暂停已通知」标记的条件 UPDATE（规则存在且标记为空才放行）。
+  it("两池并发 markAutoGrabPauseNotified：条件更新恰好放行一次，一个 true 一个 false，之后 mark 仍得 false", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const repoB = new PostgresRepository(poolB);
+    const worker = await repoA.createUser({
+      phone: "+64219993025",
+      role: "worker",
+    });
+    await repoA.saveAutoGrabRule({
+      workerId: worker.id,
+      categoryIds: ["moving"],
+      areaMode: "maxDistance",
+      maxDistanceKm: 25,
+      minPriceCents: 5000,
+      days: [1, 2, 3, 4, 5],
+      startTime: "08:00",
+      endTime: "18:00",
+      dailyCap: 3,
+      minIntervalMinutes: 60,
+      enabled: true,
+    });
+    const at = NOW;
+    // 两池并发：条件更新只放行一个（同 #2658 的注，单池 Promise.all 在
+    // PG 上不一定真交错，这里用两个独立连接池）。
+    const results = await Promise.all([
+      repoA.markAutoGrabPauseNotified(worker.id, at),
+      repoB.markAutoGrabPauseNotified(worker.id, at),
+    ]);
+    expect(results.sort()).toEqual([false, true]);
+
+    // 放行的那个已写入标记：之后（包括另一个池）再 mark 仍得 false。
+    expect(await repoB.markAutoGrabPauseNotified(worker.id, at)).toBe(false);
+    // clear 之后重新放行：清的正是这一条标记。
+    await repoA.clearAutoGrabPauseNotified(worker.id);
+    expect(await repoB.markAutoGrabPauseNotified(worker.id, at)).toBe(true);
   });
 });
 
@@ -6636,6 +6952,8 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       clock,
       repo: new PostgresRepository(pool),
       store,
+      // 质保期 Dispute 的照片上传（#1334）：门槛里用内存存储
+      photos: new InMemoryPhotoStore(),
     });
 
     const raised = await claims.raise("r1", assignment.id, {
@@ -6711,7 +7029,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -6760,7 +7083,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -6819,7 +7147,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -6875,7 +7208,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { job, assignment } = await acceptedAssignment(clock);
     const repo = new PostgresRepository(pool);
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -6942,7 +7280,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);
     const repo = new PostgresRepository(pool);
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -6957,6 +7300,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         clock,
         repo: new PostgresRepository(poolB),
         store: storeB,
+        photos: new InMemoryPhotoStore(),
       });
       const results = await Promise.allSettled([
         claims.guarantee("op-finance", raised.id, "80.00"),
@@ -6998,7 +7342,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const clock = new FakeClock(CLAIM_NOW);
     const { assignment } = await acceptedAssignment(clock);
     const repo = new PostgresRepository(pool);
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     // 两张都到 refused（refused 不算未结，第二张能开）
     const first = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
@@ -7023,6 +7372,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         clock,
         repo: new PostgresRepository(poolB),
         store: storeB,
+        photos: new InMemoryPhotoStore(),
       });
       const results = await Promise.allSettled([
         claims.guarantee("op-finance", first.id, "60.00"),
@@ -7057,7 +7407,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7104,7 +7459,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7182,7 +7542,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7221,7 +7586,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     const raised = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
       lang: "en",
@@ -7242,6 +7612,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         clock,
         repo: new PostgresRepository(poolB),
         store: storeB,
+        photos: new InMemoryPhotoStore(),
       });
       const results = await Promise.allSettled([
         claims.confirm("r1", raised.id),
@@ -7288,7 +7659,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       phone: "+64219942001",
       role: "worker",
     });
-    const claims = createWarrantyClaims({ clock, repo, store });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
     // 两张都到 refused（refused 不算未结，第二张能开）
     const first = await claims.raise("r1", assignment.id, {
       text: "Tap is leaking again.",
@@ -7313,6 +7689,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         clock,
         repo: new PostgresRepository(poolB),
         store: storeB,
+        photos: new InMemoryPhotoStore(),
       });
       const results = await Promise.allSettled([
         claims.assignRepair("op-finance", first.id, "worker-repair", "60.00"),
@@ -7354,7 +7731,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const repo = new PostgresRepository(pool);
     // 门面带全第四个参数：403 只能来自命令层的财务检查（denyIfNotFinance），
     // 不是「未接 WarrantyClaims」的 403。
-    const warrantyClaims = createWarrantyClaims({ clock, repo, store });
+    const warrantyClaims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
 
     /** 读回用户后走门面调 guaranteeWarrantyClaim，断言 403。 */
     async function expectGuaranteeForbidden(id: string) {
@@ -7411,7 +7793,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const repo = new PostgresRepository(pool);
     // 门面带全第四个参数：403 只能来自命令层的财务检查（denyIfNotFinance），
     // 不是「未接 WarrantyClaims」的 403。
-    const warrantyClaims = createWarrantyClaims({ clock, repo, store });
+    const warrantyClaims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
 
     /** 读回用户后走门面调 assignWarrantyRepair，断言 403。 */
     async function expectAssignRepairForbidden(id: string) {
@@ -7844,7 +8231,8 @@ describePg("PostgresNotifier（#538）", () => {
         ('n-cr-miss', 'u1', 'credentialReviewed', '{"credentialId":"cred-1"}'::jsonb, now()),
         ('n-cr-num', 'u1', 'credentialReviewed', '{"credentialId":42,"verified":true}'::jsonb, now()),
         ('n-ab-num', 'u1', 'assignmentAbandoned', '{"jobId":"job-1","assignmentId":42}'::jsonb, now()),
-        ('n-abe-miss', 'u1', 'assignmentAbandonedExpired', '{"assignmentId":"a-1"}'::jsonb, now())`,
+        ('n-abe-miss', 'u1', 'assignmentAbandonedExpired', '{"assignmentId":"a-1"}'::jsonb, now()),
+        ('n-ag-miss', 'u1', 'autoGrabbed', '{"jobId":"job-1"}'::jsonb, now())`,
     );
 
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -7854,7 +8242,7 @@ describePg("PostgresNotifier（#538）", () => {
       ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
       // 日志只有行 id 和原因类别，不含 params 内容。各行同一 now() 插入，
       // 读回顺序不定，排序后比对。
-      expect(error).toHaveBeenCalledTimes(8);
+      expect(error).toHaveBeenCalledTimes(9);
       expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
         [
           "notification row n-vp-num: badParams",
@@ -7865,6 +8253,7 @@ describePg("PostgresNotifier（#538）", () => {
           "notification row n-cr-num: badParams",
           "notification row n-ab-num: badParams",
           "notification row n-abe-miss: badParams",
+          "notification row n-ag-miss: badParams",
         ].sort(),
       );
     } finally {
@@ -7887,6 +8276,9 @@ describePg("PostgresNotifier（#538）", () => {
       { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
       { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
       { kind: "assignmentAbandonedExpired", jobId: "job-1", assignmentId: "a-1" },
+      // 自动抢单的两个 kind（#1951）：autoGrabPaused 没有 params。
+      { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "autoGrabPaused" },
     ];
     for (const event of events) {
       await notifier.publish("u1", event);
@@ -7896,6 +8288,8 @@ describePg("PostgresNotifier（#538）", () => {
       (n) => n.event,
     );
     expect(written).toEqual([
+      { kind: "autoGrabPaused" },
+      { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
       {
         kind: "assignmentAbandonedExpired",
         jobId: "job-1",
@@ -11076,5 +11470,284 @@ describePg("backfillRefund：逐项校验与写入", () => {
       created_at: REFUND_AT,
     });
     expect(await refundRowCounts()).toEqual({ refunds: 1, shortfalls: 1 });
+  });
+});
+
+describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let clock: FakeClock;
+  let autoNotifier: FakeNotifier;
+
+  // 照 auto-grab-rule.test.ts：Auckland 21:00 发布，Time Window 在 48
+  // 小时后、同一 Auckland 本地日的 11:00–12:00（周五），落在规则时段
+  // 09:00–18:00 内。
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+  const START = new Date("2026-12-10T22:00:00.000Z");
+  const END = new Date("2026-12-10T23:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    clock = new FakeClock(NOW);
+    autoNotifier = new FakeNotifier();
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  const sleep = (ms: number) =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** 候选 Worker：Mount Eden 资料（到 Ōtāhuhu 约 10.51 km，半径内）。
+      general-repair 不要求 Credential，qualifiedCategoryIds 天然合格。 */
+  async function candidateWorker(phone: string): Promise<User> {
+    const user = await repo.createUser({ phone, role: "worker" });
+    await repo.saveWorkerProfile({
+      userId: user.id,
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["general-repair"],
+      equipment: ["ute", "trailer", "car"],
+    });
+    return user;
+  }
+
+  /** 启用的 serviceArea 规则：general-repair、价格 ≥ 50、全周 09:00–18:00。 */
+  function ruleFor(workerId: string): AutoGrabRule {
+    return {
+      workerId,
+      categoryIds: ["general-repair"],
+      areaMode: "serviceArea",
+      minPriceCents: 5000,
+      days: [0, 1, 2, 3, 4, 5, 6],
+      startTime: "09:00",
+      endTime: "18:00",
+      dailyCap: 3,
+      minIntervalMinutes: 60,
+      enabled: true,
+    };
+  }
+
+  /** skilled Tier 历史（照 auto-grab-rule.test.ts 的 giveCompletedJobs）：
+      10 张过去窗口、两两不重叠的 accepted 单 + 一条 Requester 4.0 评分。 */
+  async function giveSkilledHistory(workerId: string, requesterId: string): Promise<void> {
+    let lastAssignmentId: string | undefined;
+    for (let i = 0; i < 10; i += 1) {
+      const day = new Date(NOW.getTime() - (i + 1) * 24 * 3600_000);
+      const job = await repo.saveJob({
+        requesterId,
+        title: `history-${i}`,
+        description: { text: "history", lang: "en" },
+        price: 10_000,
+        timeWindow: { start: day, end: new Date(day.getTime() + 3600_000) },
+        status: "open",
+        publishedAt: day,
+      });
+      const claimed = await repo.claimJob(job.id, workerId, day);
+      if (claimed === undefined) {
+        throw new Error(`前置 claimJob 意外返回 undefined（${i}）`);
+      }
+      const next = await repo.transitionAssignment(
+        { ...claimed, status: "accepted", acceptedAt: day },
+        {
+          status: "grabbed",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+          disputed: false,
+        },
+      );
+      if (next === undefined) {
+        throw new Error(`前置 transitionAssignment 意外返回 undefined（${i}）`);
+      }
+      lastAssignmentId = next.id;
+    }
+    if (lastAssignmentId === undefined) {
+      throw new Error("前置历史单缺失");
+    }
+    await repo.saveRating({
+      assignmentId: lastAssignmentId,
+      raterSide: "requester",
+      raterId: requesterId,
+      rateeId: workerId,
+      score: 4,
+      createdAt: NOW,
+    });
+  }
+
+  function publishInput(requesterId: string): PublishJobInput {
+    return {
+      requesterId,
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      // 预置 Category（truncateAll 不清 categories），不要求 Credential。
+      categoryId: "general-repair",
+      timeWindow: { start: START, end: END },
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+      requiredEquipment: ["ute", "trailer"],
+    };
+  }
+
+  /** marketplace：withInstantPayment 让发布立即确认成 open；不注
+      dueRules——规则由用例直接驱动，才能和手动 Grab 真并发（走
+      advanceToNow 会把两者排成先后，抢不到同一原子段）。 */
+  function buildMarketplace(): Marketplace {
+    return withInstantPayment(
+      createMarketplace({
+        clock,
+        repo,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
+    );
+  }
+
+  /** 到期时刻的规则那一轮：无 Favorite / Priority 候选，阶段压缩、
+      手动时段从发布起算，发布 + 2 分钟整（manualGrabMinutes 默认 2）
+      到期。 */
+  function dueRound(marketplace: Marketplace): Promise<void> {
+    return autoGrabRule({
+      repo,
+      notifier: autoNotifier,
+      settle: () => marketplace,
+    })(new Date(NOW.getTime() + 2 * 60_000));
+  }
+
+  /** 用另一条连接锁住 Job 行（写法同 #479）：claimJob 在原子段开头
+      SELECT … FOR UPDATE，锁着时两边都停在原子段门口，回滚放行后才
+      真正竞争同一段条件 UPDATE——不是靠调度的运气交错。 */
+  async function holdJobRow(jobId: string): Promise<{
+    release: () => Promise<void>;
+  }> {
+    const holder = await pool.connect();
+    let released = false;
+    // 幂等：try 里放行一次，finally 兜底再调是空操作。
+    const release = async (): Promise<void> => {
+      if (released) {
+        return;
+      }
+      released = true;
+      await holder.query("ROLLBACK");
+      holder.release();
+    };
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", [jobId]);
+    return { release };
+  }
+
+  /** 持锁期间的停靠核对：这张 Job 仍 open、还没有它的 Assignment——
+      两边都真的停在原子段门口。claimJob 若去掉行锁（FOR UPDATE），先到
+      的一方会在这里已经占单，这条断言变红。 */
+  async function expectBothParked(jobId: string): Promise<void> {
+    expect((await repo.getJob(jobId))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).some(
+        (assignment) => assignment.jobId === jobId,
+      ),
+    ).toBe(false);
+  }
+
+  it("规则先到、手动 Grab 后到：规则成交，恰好一条 autoGrabbed，手动 Grab 得『no longer open』，账本分录不变", async () => {
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await candidateWorker("+64210000002");
+    await giveSkilledHistory(worker.id, requester.id);
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    const manualWorker = await repo.createUser({ phone: "+64210000003", role: "worker" });
+    const marketplace = buildMarketplace();
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    const entriesBefore = await repo.listLedgerEntries();
+
+    const { release } = await holdJobRow(job.id);
+    let ruleRound: Promise<void>;
+    let manualGrab: Promise<Assignment>;
+    try {
+      // 规则先出发：批量读、筛候选都在锁外完成，claimJob 停在原子段门口。
+      ruleRound = dueRound(marketplace);
+      await sleep(600);
+      // 手动 Grab 后出发，同样停进门里。
+      manualGrab = marketplace.grab(manualWorker.id, job.id);
+      await sleep(400);
+      await expectBothParked(job.id);
+      await release();
+      await Promise.allSettled([ruleRound, manualGrab]);
+    } finally {
+      await release();
+    }
+
+    // 原子占单：恰好一条 Assignment，Job 到 grabbed。
+    const assignments = (await repo.listAssignments()).filter(
+      (assignment) => assignment.jobId === job.id,
+    );
+    expect(assignments).toHaveLength(1);
+    const assignment = assignments[0]!;
+    expect(assignment.workerId).toBe(worker.id);
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    // 和手动 Grab 一样不写账本分录：成交前后逐条相等。
+    expect(await repo.listLedgerEntries()).toEqual(entriesBefore);
+    // 成交后恰好一条 autoGrabbed 给 Worker，jobId 与 assignmentId 都对。
+    expect(autoNotifier.items.map((n) => ({ userId: n.userId, event: n.event }))).toEqual([
+      {
+        userId: worker.id,
+        event: { kind: "autoGrabbed", jobId: job.id, assignmentId: assignment.id },
+      },
+    ]);
+    // 手动 Grab 拿不到占单，按既定错误被拒。
+    await expect(manualGrab).rejects.toThrow("no longer open");
+  });
+
+  it("手动 Grab 先到、规则后到：手动成交，无 autoGrabbed，规则整轮正常返回（单张 Job 失败不冒出），账本分录不变", async () => {
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await candidateWorker("+64210000002");
+    await giveSkilledHistory(worker.id, requester.id);
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    const manualWorker = await repo.createUser({ phone: "+64210000003", role: "worker" });
+    const marketplace = buildMarketplace();
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    const entriesBefore = await repo.listLedgerEntries();
+
+    const { release } = await holdJobRow(job.id);
+    let manualGrab: Promise<Assignment>;
+    let ruleRound: Promise<void>;
+    try {
+      // 手动 Grab 先出发，停在原子段门口。
+      manualGrab = marketplace.grab(manualWorker.id, job.id);
+      await sleep(400);
+      // 规则后出发，同样停进门里。
+      ruleRound = dueRound(marketplace);
+      await sleep(400);
+      await expectBothParked(job.id);
+      await release();
+      await Promise.allSettled([manualGrab, ruleRound]);
+    } finally {
+      await release();
+    }
+
+    const assignments = (await repo.listAssignments()).filter(
+      (assignment) => assignment.jobId === job.id,
+    );
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0]!.workerId).toBe(manualWorker.id);
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    expect(await repo.listLedgerEntries()).toEqual(entriesBefore);
+    // 手动赢：没有 autoGrabbed；「Job 已被抢走」兜在这一单上，规则整轮
+    // 正常返回（其他 Job 不受影响）。
+    expect(autoNotifier.items).toEqual([]);
+    expect(await ruleRound).toBeUndefined();
   });
 });

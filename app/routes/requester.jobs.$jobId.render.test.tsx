@@ -81,6 +81,10 @@ const DETAIL_BASE = {
   // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
   // false），按钮在价格卡里。
   canPay: false,
+  // #1414 loader 新增：支付失败且未隐藏的单才有「从我的单里隐藏」卡
+  //（canHide = paymentFailed 且 hiddenAt 为空；hiddenAt 不下发，
+  // app/core/job-view.ts 把它列为 restricted）。
+  canHide: false,
   // #1874 loader 新增：付款回跳（URL 带 ?paid=1）且付款记录仍是 pending
   // 时 true——轮询等 webhook 期间隐藏按钮、显示「正在确认付款」提示。
   awaitingPaymentConfirmation: false,
@@ -220,7 +224,10 @@ const DETAIL: DetailData = { ...DETAIL_BASE, acceptance: null };
  * 评分 / 打回的只有字段错误码。 */
 type DetailActionData =
   | { conflict: true }
-  | { conflict: true; intent: "changePrice" | "cancel" | "rate" | "escalate" }
+  | {
+      conflict: true;
+      intent: "changePrice" | "cancel" | "hide" | "rate" | "escalate";
+    }
   | {
       conflict: true;
       intent: "approveVariation" | "rejectVariation";
@@ -899,6 +906,145 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
       ["平台服务费", "NZ$9.00"],
       ["合计应付", "NZ$129.00"],
     ]);
+  });
+});
+
+// 支付失败单的隐藏卡（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
+// 按钮（name="intent" value="hide"）、去发布页的链接。open /
+// pendingPayment / cancelled 与已隐藏（canHide false）的单都不显示按钮。
+describe("/requester/jobs/:jobId 渲染：支付失败单的隐藏卡（#1414）", () => {
+  /** 支付失败单：付款记录 price 50000 / fee 2500（照上面 FAILED 的口径）。 */
+  const FAILED: DetailData = {
+    ...DETAIL,
+    canEdit: false,
+    canCancel: false,
+    status: "paymentFailed",
+    jobPriceCents: 50_000,
+    serviceFeeCents: 2_500,
+    publishServiceFeeCents: 2_500,
+  };
+
+  /** 全页里 name="intent" value="hide" 的提交按钮文字列表：按元素断言
+   *  文案与个数，不在整页里搜字（#1101）。属性顺序不固定，先抓 button
+   *  开标签再同时认 name 与 value。 */
+  function hideButtons(html: string): string[] {
+    return [
+      ...html.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g),
+    ]
+      .filter(
+        ([tag]) =>
+          tag!.includes('name="intent"') && tag!.includes('value="hide"'),
+      )
+      .map((m) => m[2]!);
+  }
+
+  /** 隐藏卡（含 value="hide" 按钮的 Card 段）：提示按卡断言——外壳导航
+   *  本就有指向发布页的链接，不能在整页数（#1101）。 */
+  function hideCard(html: string): string {
+    const card = cardContents(html).find((c) => c.includes('value="hide"'));
+    expect(card).toBeDefined();
+    return card!;
+  }
+
+  /** 隐藏卡里「去发布页」的链接（href + 文字）：紧跟在隐藏按钮的
+   *  </form> 之后。外壳导航也有指向发布页的链接，只能按「与隐藏按钮
+   *  相邻」定位，不在整页数（#1101）。 */
+  function newJobLinkOf(
+    html: string,
+    buttonText: string,
+  ): { href: string; text: string } | undefined {
+    const m = html.match(
+      new RegExp(
+        `<button[^>]*>${buttonText}</button></form><a[^>]*href="([^"]*)"[^>]*>([^<]*)</a>`,
+      ),
+    );
+    return m === null ? undefined : { href: m[1]!, text: m[2]! };
+  }
+
+  it("en 支付失败未隐藏：提示与按钮在同一张卡里，按钮唯一、链接指向发布页", () => {
+    const html = renderDetail({ ...FAILED, canHide: true });
+
+    // 按钮存在且唯一，名字按元素断言（先于其他用例的否定断言）。
+    expect(hideButtons(html)).toEqual(["Hide from my jobs"]);
+    // 提示按元素断言（<p> 无子元素，textsOf 取到全文），且与按钮同一张卡。
+    const hint =
+      "Payment failed. This job is read-only — publish a new job to continue.";
+    expect(textsOf(html, "p").filter((t) => t === hint)).toHaveLength(1);
+    expect(hideCard(html)).toContain(hint);
+    // 去发布页的链接（按钮旁边的那个）指向发布页、文案按元素断言；
+    // 不带 ?from=（预填只认本人的过期单，canRepublish 口径）。
+    expect(newJobLinkOf(html, "Hide from my jobs")).toEqual({
+      href: "/requester/jobs/new",
+      text: "Publish a new job",
+    });
+  });
+
+  it("zh-CN 支付失败未隐藏：提示与按钮都是中文文案", () => {
+    const html = renderDetail({ ...FAILED, canHide: true }, "zh-CN");
+
+    expect(hideButtons(html)).toEqual(["从我的单里隐藏"]);
+    const hint = "支付失败，这张单只读；要继续请重新发布一张新单。";
+    expect(textsOf(html, "p").filter((t) => t === hint)).toHaveLength(1);
+    expect(hideCard(html)).toContain(hint);
+    expect(newJobLinkOf(html, "从我的单里隐藏")).toEqual({
+      href: "/requester/jobs/new",
+      text: "发布新单",
+    });
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(textsOf(html, "button")).not.toContain("Hide from my jobs");
+  });
+
+  it.each([
+    { label: "en", lang: "en" as Lang, text: "This job can no longer be hidden. Refresh the page." },
+    { label: "zh-CN", lang: "zh-CN" as Lang, text: "这张单现在不能隐藏，请刷新页面。" },
+  ])(
+    "$label 隐藏撞上状态变化（409 conflict + intent=hide）：alert 是 hideConflict 的文案，不落到通用的 editConflict",
+    ({ lang, text }) => {
+      const html = renderDetail(
+        { ...FAILED, canHide: false },
+        lang,
+        { conflict: true, intent: "hide" },
+      );
+
+      // 页面先有 alert（目标存在），再断言它恰好是 hideConflict 那条。
+      expect(alertTexts(html)).toContain(text);
+      expect(alertTexts(html)).not.toContain(
+        "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
+      );
+    },
+  );
+
+  it.each([
+    { label: "open", override: { status: "open" as BadgeStatus } },
+    {
+      label: "pendingPayment",
+      override: {
+        status: "pendingPayment" as BadgeStatus,
+        jobPriceCents: 30_000,
+        serviceFeeCents: 1_500,
+        publishServiceFeeCents: 1_500,
+      },
+    },
+    { label: "cancelled", override: { status: "cancelled" as BadgeStatus } },
+  ])(
+    "en 状态不是 paymentFailed（$label）也不显示按钮：canHide 只认 paymentFailed",
+    ({ override }) => {
+      const html = renderDetail({ ...FAILED, ...override, canHide: false });
+
+      expect(hideButtons(html)).toEqual([]);
+    },
+  );
+
+  it("en 已隐藏的支付失败单（canHide false）不显示按钮，页面照常打开", () => {
+    const html = renderDetail({ ...FAILED, canHide: false });
+
+    // 否定断言之前先确认页面渲染了状态徽章（#1101）。
+    expect(textsOf(html, "span").length).toBeGreaterThan(0);
+    expect(hideButtons(html)).toEqual([]);
+    expect(textsOf(html, "a")).not.toContain("Publish a new job");
+    expect(textsOf(html, "p")).not.toContain(
+      "Payment failed. This job is read-only — publish a new job to continue.",
+    );
   });
 });
 

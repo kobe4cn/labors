@@ -36,6 +36,9 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // 在财务的 Claim 详情页，被另派的 Worker 提交返修在返修单页），超时由
   // advanceToNow 推进。直接 Guarantee 入口由 #1337 删除，不再补入口。
   guaranteeWarrantyClaim: "由 #1337 删除",
+  // 质保期 Dispute：#1334（拆票 1/5）只做建表、core 与命令层，发起入口
+  // （Requester / 组织成员对 refused / timedOut 的 Claim）由后续子票接线。
+  raiseWarrantyDispute: "#1334 后续子票",
   // Organization：入口由 #1478 接上。
   registerOrganization: "#1478",
   addOrganizationMember: "#1478",
@@ -45,8 +48,11 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   listOrganizationJobs: "#1478",
   // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
-  // 隐藏支付失败的单：详情页的「隐藏」按钮由 #1414 接上。
-  hideJob: "#1414",
+  // Worker Ban：页面由 #1939 接上。
+  banWorker: "#1939",
+  unbanWorker: "#1939",
+  listWorkersWithBan: "#1939",
+  workerBanHistory: "#1939",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:

@@ -7188,6 +7188,133 @@ export function repositoryContract(
       expect(await repo.listOrganizationsForUser(u1.id)).toEqual([second]);
     });
 
+    // #1431：发布页 Organization 选择器的数据源。一次查询同时带回组织行
+    // 与成员行，授权筛选（#1125 paymentLimitFor 的同一条规则）由 core 层
+    // 做，仓库只管按加入顺序给全量成员关系。
+    it("listOrganizationMembershipsForUser 按加入顺序返回 { organization, member }；不属于的不出现，被移出后不再列出（#1431）", async () => {
+      const otherAdmin = await repo.createUser({
+        phone: "+64211234591",
+        role: "requester",
+      });
+      const u1 = await repo.createUser({
+        phone: "+64211234592",
+        role: "requester",
+      });
+      const u2 = await repo.createUser({
+        phone: "+64211234593",
+        role: "requester",
+      });
+
+      // 没有组织：任何组织都不存在时返回空数组。
+      expect(await repo.listOrganizationMembershipsForUser(u1.id)).toEqual([]);
+
+      const first = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681282",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const second = await repo.createOrganization({
+        name: "Alpha Fencing Ltd",
+        nzbn: "9429035681283",
+        createdAt: new Date("2026-01-06T08:00:00.000Z"),
+      });
+      // u1 先进 second（member）、后进 first（admin，另留一个管理员保住
+      // lastAdmin 底线）；u2 哪里都不加。加入顺序故意和组织创建顺序相反，
+      // 按 createdAt 或 org id 排序的实现会在这里变红。
+      const secondMember = await repo.addOrganizationMember({
+        orgId: second.id,
+        userId: u1.id,
+        role: "member",
+      });
+      await repo.addOrganizationMember({
+        orgId: first.id,
+        userId: u1.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: first.id,
+        userId: otherAdmin.id,
+        role: "admin",
+      });
+
+      // 属于多个：按加入顺序返回组织行加成员行，成员行带上角色（调用方
+      // 不用再逐个 getOrganizationMember）；u1 没加入别的组织，它们不出现。
+      expect(await repo.listOrganizationMembershipsForUser(u1.id)).toEqual([
+        { organization: second, member: secondMember },
+        {
+          organization: first,
+          member: { orgId: first.id, userId: u1.id, role: "admin" },
+        },
+      ]);
+      // 组织已存在但 u2 不是任何组织的 Member：仍返回空数组。
+      expect(await repo.listOrganizationMembershipsForUser(u2.id)).toEqual([]);
+
+      // 已授权 Member：成员行带上 paymentLimitCents 键（PG 的 NULL 不放键、
+      // 有值放键），发布页的授权筛选靠的就是这个键。
+      await repo.setOrganizationMemberPaymentLimit(second.id, u1.id, 500_000);
+      expect(
+        (await repo.listOrganizationMembershipsForUser(u1.id))[0]?.member,
+      ).toEqual({ ...secondMember, paymentLimitCents: 500_000 });
+
+      // 被移出（还留着另一个 admin，能删掉）：不再列出。
+      expect(
+        await repo.removeOrganizationMember(first.id, u1.id),
+      ).toBe("removed");
+      expect(
+        (
+          await repo.listOrganizationMembershipsForUser(u1.id)
+        ).map((m) => m.organization.id),
+      ).toEqual([second.id]);
+    });
+
+    it.each(emptyAndLong)(
+      "空串与超长串的 userId（$label）：listOrganizationMembershipsForUser 返回 []，不抛错（#1431）",
+      async ({ value }) => {
+        await expect(
+          repo.listOrganizationMembershipsForUser(value),
+        ).resolves.toEqual([]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "非字符串的 userId（$label）：listOrganizationMembershipsForUser 返回 []，不抛错（#1431）",
+      async ({ value }) => {
+        await expect(
+          repo.listOrganizationMembershipsForUser(value as string),
+        ).resolves.toEqual([]);
+      },
+    );
+
+    // 守卫是 isPlausibleUserId 不是 isValidOrgId：种子账号 id 形如
+    // requester-1，不是 UUID，换成只认 UUID 的守卫会让这类用户永远查出
+    // []（#1431 的 sandcastle:decided 评论选了沿用 isPlausibleUserId）。
+    it("非 UUID 形状的 userId（requester-1 一类）照样查得出所属 Organization（#1431）", async () => {
+      const user = await repo.createUser({
+        id: "requester-publishable-1431",
+        phone: "+64211234594",
+        role: "requester",
+      });
+      const org = await repo.createOrganization({
+        name: "Non UUID User Org",
+        nzbn: "9429035681284",
+        createdAt: new Date("2026-01-08T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: user.id,
+        role: "admin",
+      });
+      const memberships = await repo.listOrganizationMembershipsForUser(
+        user.id,
+      );
+      expect(memberships.map((m) => m.organization.id)).toEqual([org.id]);
+      expect(memberships[0]!.member).toEqual({
+        orgId: org.id,
+        userId: user.id,
+        role: "admin",
+      });
+    });
+
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
       const first: OtpChallenge = {
         phone: "+64211234567",
@@ -8023,6 +8150,112 @@ export function repositoryContract(
         // 抛错时没有副作用：已有 Worker 仍没有规则，missing 也没有被写出。
         expect(await repo.getAutoGrabRule(existing)).toBeUndefined();
         expect(await repo.getAutoGrabRule(missing)).toBeUndefined();
+      });
+
+      // #1953：调度规则每轮一次 listEnabledAutoGrabRules，不逐 Worker 查。
+      it("listEnabledAutoGrabRules 只返回 enabled = true 的规则；停用的和没存过规则的不在其中", async () => {
+        // 没存过任何规则时空数组。
+        expect(await repo.listEnabledAutoGrabRules()).toEqual([]);
+
+        const enabledWorker = await newWorker("+64211234567");
+        const disabledWorker = await newWorker("+64211234568");
+        const enabled = { ...maxDistanceRule(enabledWorker), enabled: true };
+        const disabled = { ...serviceAreaRule(disabledWorker), enabled: false };
+        await repo.saveAutoGrabRule(enabled);
+        await repo.saveAutoGrabRule(disabled);
+
+        // 启用的列出、停用的不列出；读回的是副本（改返回值不动已存数据）。
+        const listed = await repo.listEnabledAutoGrabRules();
+        expect(listed).toEqual([enabled]);
+        listed[0]?.categoryIds.push("hacked");
+        expect(await repo.getAutoGrabRule(enabledWorker)).toEqual(enabled);
+
+        // 同一 Worker 存成停用后不再列出（覆盖写语义同一份）。
+        await repo.saveAutoGrabRule({ ...enabled, enabled: false });
+        expect(await repo.listEnabledAutoGrabRules()).toEqual([]);
+      });
+
+      // #1955：「暂停已通知」标记。存储层只保证「同一次下跌只通知一次」
+      // 的去重语义；用标记发通知的是 #1114 的暂停子票。
+      describe("暂停已通知标记（markAutoGrabPauseNotified / clearAutoGrabPauseNotified）", () => {
+        it("没有规则时 mark 得 false；首存规则后首次 mark 得 true、再次 mark 得 false（同一次下跌只通知一次）", async () => {
+          const workerId = await newWorker("+64211234567");
+          const at = new Date("2026-12-17T05:00:00.000Z");
+          expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(
+            false,
+          );
+
+          await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+          expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(true);
+          expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(
+            false,
+          );
+
+          // 其他 Worker 的规则不受影响：没规则的第二个 Worker 仍是 false。
+          const other = await newWorker("+64211234568");
+          expect(await repo.markAutoGrabPauseNotified(other, at)).toBe(false);
+        });
+
+        it("clear 之后 mark 再得 true（Worker 恢复资格后，下次再跌时能再通知）；标记为空的 clear 也是幂等的", async () => {
+          const workerId = await newWorker("+64211234567");
+          await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+          expect(
+            await repo.markAutoGrabPauseNotified(
+              workerId,
+              new Date("2026-12-17T05:00:00.000Z"),
+            ),
+          ).toBe(true);
+
+          // 规则还在（clear 只清标记）；再 mark 重新放行。
+          await repo.clearAutoGrabPauseNotified(workerId);
+          expect(await repo.getAutoGrabRule(workerId)).toEqual(
+            maxDistanceRule(workerId),
+          );
+          expect(
+            await repo.markAutoGrabPauseNotified(
+              workerId,
+              new Date("2026-12-17T06:00:00.000Z"),
+            ),
+          ).toBe(true);
+
+          // 没写过标记的 Worker 上 clear 不报错、也没有副作用。
+          const other = await newWorker("+64211234568");
+          await repo.clearAutoGrabPauseNotified(other);
+          await repo.saveAutoGrabRule(maxDistanceRule(other));
+          expect(await repo.markAutoGrabPauseNotified(other, new Date())).toBe(
+            true,
+          );
+        });
+
+        it("mark 之后再 saveAutoGrabRule 覆盖保存，标记不被清掉：再 mark 仍得 false", async () => {
+          const workerId = await newWorker("+64211234567");
+          await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+          expect(await repo.markAutoGrabPauseNotified(workerId, new Date())).toBe(
+            true,
+          );
+
+          // 覆盖保存（字段有变化）不动标记：同一次下跌里 Worker 改规则
+          // 也不会被再通知一次。
+          await repo.saveAutoGrabRule({
+            ...maxDistanceRule(workerId),
+            minPriceCents: 6000,
+          });
+          expect(await repo.markAutoGrabPauseNotified(workerId, new Date())).toBe(
+            false,
+          );
+        });
+
+        it("workerId 形状非法：mark 得 false、clear 直接返回，都没有副作用", async () => {
+          const workerId = await newWorker("+64211234567");
+          await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+          const at = new Date("2026-12-17T05:00:00.000Z");
+          for (const badId of ["", "bad\0id", "../worker-1", "worker\nid"]) {
+            expect(await repo.markAutoGrabPauseNotified(badId, at)).toBe(false);
+            await repo.clearAutoGrabPauseNotified(badId);
+          }
+          // 非法调用没碰已存的标记：合法 Worker 首次 mark 仍得 true。
+          expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(true);
+        });
       });
     });
 

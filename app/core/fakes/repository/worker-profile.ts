@@ -224,6 +224,34 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
     this.autoGrabRules.set(rule.workerId, copyAutoGrabRule(rule));
   }
 
+  async listEnabledAutoGrabRules(): Promise<AutoGrabRule[]> {
+    // 插入顺序返回（顺序契约上不做保证，调用方别依赖，同 listWorkerBankAccounts）。
+    return [...this.autoGrabRules.values()]
+      .filter((rule) => rule.enabled)
+      .map(copyAutoGrabRule);
+  }
+
+  // 「暂停已通知」标记（#1955）：单独一个 Map，不放进规则对象——
+  // saveAutoGrabRule 是整对象覆盖，放进对象里一覆盖标记就丢了。
+  private readonly autoGrabPauseNotified = new Map<string, Date>();
+
+  async markAutoGrabPauseNotified(workerId: string, at: Date): Promise<boolean> {
+    // 形状非法的 workerId 按不存在处理（同 getAutoGrabRule），不查 Map。
+    if (!isPlausibleUserId(workerId)) return false;
+    // has 与 set 之间没有 await：并发调用也只有一个写入成功（同 PG 的
+    // 条件 UPDATE 语义）。
+    if (!this.autoGrabRules.has(workerId)) return false;
+    if (this.autoGrabPauseNotified.has(workerId)) return false;
+    this.autoGrabPauseNotified.set(workerId, new Date(at));
+    return true;
+  }
+
+  async clearAutoGrabPauseNotified(workerId: string): Promise<void> {
+    // 形状非法的 workerId 按不存在处理，不查 Map（与 mark 同口径）。
+    if (!isPlausibleUserId(workerId)) return;
+    this.autoGrabPauseNotified.delete(workerId);
+  }
+
   async claimJobPush(input: {
     jobId: string;
     workerId: string;
