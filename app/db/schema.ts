@@ -21,7 +21,7 @@ import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
 import type { BadFaithFlagAction, DisputeVerdictKind } from "../core/dispute";
 import type { WorkerBanAction } from "../core/worker-ban-state";
-import type { NotificationEvent } from "../core/ports";
+import type { GatewayRefundStatus, NotificationEvent } from "../core/ports";
 import type { RequesterMarkKind } from "../core/ports/open-phase";
 import type {
   AssignmentStatus,
@@ -949,6 +949,46 @@ export const gatewayRefundRegistrations = pgTable(
     operatorId: text("operator_id").notNull(),
     at: at("at"),
   },
+);
+
+/**
+ * Stripe 退款事件（#1996 退款派发对账 3/6）：webhook 收到的
+ * refund.created / refund.updated / refund.failed 落这里，每个 Stripe
+ * 退款号一行、只记最新状态。origin 是发起方：platform——退款 metadata
+ * 带 ledgerEntryId，是退款派发规则发出的；external——没带，例如 Stripe
+ * 后台手工退款、refundFailedJobPayment 的自动全额退款。#2130（webhook
+ * 接退款事件）往里写，#2129（已退金额口径）从里读；origin / amount /
+ * payment_intent_id 首次写入后不再改，后续事件只更新 status。
+ */
+export const gatewayRefundEvents = pgTable(
+  "gateway_refund_events",
+  {
+    /** 主键就是 Stripe 退款号（re_…）：一个退款号一行。 */
+    refundId: text("refund_id").primaryKey(),
+    paymentIntentId: text("payment_intent_id").notNull(),
+    /** 退款金额（分，含 Service Fee，与 gateway_refunds 口径一致）。 */
+    amount: cents("amount"),
+    /** platform：退款 metadata 带 ledgerEntryId；external：没带。 */
+    origin: text("origin").$type<"platform" | "external">().notNull(),
+    /** Stripe Refund 的状态（GatewayRefundStatus 全集）。 */
+    status: text("status").$type<GatewayRefundStatus>().notNull(),
+    /** 首次记录这条退款的时刻（第一个事件的时间）。 */
+    recordedAt: at("recorded_at"),
+    /** 最近一次事件的时间；进入 failed / canceled 后不再变。 */
+    updatedAt: at("updated_at"),
+  },
+  (table) => [
+    // 存储层兜底（写法同 top_ups_status_check）：origin 与状态白名单，
+    // 越界由调用方先挡，这里防绕过 core 直接写库。
+    check(
+      "gateway_refund_events_origin_check",
+      sql`${table.origin} in ('platform', 'external')`,
+    ),
+    check(
+      "gateway_refund_events_status_check",
+      sql`${table.status} in ('succeeded', 'pending', 'failed', 'canceled', 'requires_action')`,
+    ),
+  ],
 );
 
 /**
