@@ -6966,6 +6966,26 @@ export function repositoryContract(
           amount: 4_000,
           reference: "re_dispatched",
         });
+        // 反例：已有差额记录的退款分录
+        const shortfallEntry = await refundEntry("job-1", 6_000);
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: shortfallEntry.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_test_1",
+          entryAmount: 6_000,
+          refundedAmount: 0,
+          shortfall: 6_000,
+        });
+        // 反例：已有拆分记录的退款分录（代拍板 1：parts 也算已记录）
+        const partEntry = await refundEntry("job-1", 7_000);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: partEntry.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_top_up",
+          amount: 5_000,
+          reference: "re_part",
+          createdAt: PUBLISHED_AT,
+        });
 
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
           { id: secured.id, amount: 10_000, at: PUBLISHED_AT },
