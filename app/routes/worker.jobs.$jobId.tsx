@@ -126,12 +126,6 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     job.status === "open" && myAssignmentId === null
       ? await commands.grabBlockerFor(job.id)
       : undefined;
-  // 所需 Credential 的 { id, name }（#501）：类型名单每次请求现查，不做
-  // 模块级缓存（多实例约束）。不按 active 过滤——Job 发布后类型被停用，
-  // 这项要求仍保留、名称照常显示（#493：停用只是不再接受新申请）；名称
-  // 按界面语言取（credential_types.names 只有 en / zh-CN 两键，写法同
-  // operator.credentials.tsx），查不到的类型回落显示 id。只带类型 id 和
-  // 名称，不带 Worker 的执照号、证件照片之类信息。
   // Requester 的 Bad-faith Flag 中性提示（#439，GLOSSARY「Bad-faith
   // Flag」）：只在提示会显示时（open 且不是本单 Worker）查，只下发算出
   // 的布尔值——事件里的理由、operatorId、次数都不进 loader 数据，也不打
@@ -144,6 +138,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           await disputes.badFaithFlagEventsFor(job.requesterId),
         )
       : false;
+  // 所需 Credential 的 { id, name }（#501）：类型名单每次请求现查，不做
+  // 模块级缓存（多实例约束）。不按 active 过滤——Job 发布后类型被停用，
+  // 这项要求仍保留、名称照常显示（#493：停用只是不再接受新申请）；名称
+  // 按界面语言取（credential_types.names 只有 en / zh-CN 两键，写法同
+  // operator.credentials.tsx），查不到的类型回落显示 id。只带类型 id 和
+  // 名称，不带 Worker 的执照号、证件照片之类信息。
   const repository = getServerRepository();
   const credentialTypes = await repository.listCredentialTypes();
   // Organization 名称（#748，ADR 0007）：Organization 单的 requesterId 就是
