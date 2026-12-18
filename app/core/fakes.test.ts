@@ -119,6 +119,27 @@ describe("FakePaymentGateway 的契约 handle", () => {
       fakeRefundLedgerEntryId(new FakePaymentGateway(), "refund-no-such"),
     ).rejects.toThrow("Fake 网关上没有 reference 为 refund-no-such 的退款记录");
   });
+
+  // #2127：空串 reference 同样按找不到抛错（与 Stripe handle 同口径）；
+  // 网关上已经有一笔退款时也不能被空串命中（例如改成前缀匹配）
+  it("refundLedgerEntryId：reference 为空串时抛错，即使网关上已有退款", async () => {
+    const gateway = new FakePaymentGateway();
+    const intent = await gateway.createPaymentIntent({
+      jobId: "job-2127",
+      amount: 1_000,
+    });
+    await gateway.succeed(intent.id);
+    await gateway.refund({
+      paymentIntentId: intent.id,
+      amount: 500,
+      idempotencyKey: "entry-2127",
+      ledgerEntryId: "entry-2127",
+    });
+
+    await expect(fakeRefundLedgerEntryId(gateway, "")).rejects.toThrow(
+      "Fake 网关上没有 reference 为  的退款记录",
+    );
+  });
 });
 
 // Notifier 同理（app/core/notifier-contract.ts，#536）：FakeNotifier 与
