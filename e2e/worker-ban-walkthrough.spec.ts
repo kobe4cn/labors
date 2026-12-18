@@ -779,6 +779,9 @@ test.describe.serial("Ban 走通检查", () => {
 
     const flow = "flow2";
     const step = (step: Step) => walkthrough(flow, DESKTOP, step);
+    // 只算一次（#2207 代理验收补充）：跑的过程中跨过 NZ 午夜时，填表与
+    // 后面断言用的日期不会对不上
+    const banExpiry = tomorrowNzIso();
 
     // 0. Operator「Workers」：worker2 那行先是 Not banned；填 Reason、
     //    NZ 明天到期 → Ban，行状态变 Banned、到期日是所填的那天（写法
@@ -799,10 +802,10 @@ test.describe.serial("Ban 走通检查", () => {
           name: new RegExp(`^${WORKER2_NAME}\\b`),
         });
         await row.getByLabel("Reason").fill(BAN_REASON_2);
-        await row.getByLabel("Expiry date (optional)").fill(tomorrowNzIso());
+        await row.getByLabel("Expiry date (optional)").fill(banExpiry);
         await row.getByRole("button", { name: "Ban", exact: true }).click();
         await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
-        await expect(row.getByRole("cell").nth(2)).toHaveText(tomorrowNzIso());
+        await expect(row.getByRole("cell").nth(2)).toHaveText(banExpiry);
       },
     });
 
@@ -871,7 +874,7 @@ test.describe.serial("Ban 走通检查", () => {
         });
         await expect(row).toHaveCount(1);
         await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
-        await expect(row.getByRole("cell").nth(2)).toHaveText(tomorrowNzIso());
+        await expect(row.getByRole("cell").nth(2)).toHaveText(banExpiry);
       },
     });
 

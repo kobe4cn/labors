@@ -132,6 +132,7 @@ import {
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
+  fullWidthDigits,
   nonStrings,
   protocolAndAt,
   slashBackslash,
@@ -1194,6 +1195,51 @@ describePg("dev-expire-ban：让指定 Worker 的 Ban 到期（PG，#2073）", (
     });
   });
 
+  // #2207 代理验收补充：与命令层（banWorker / unbanWorker）用同一把
+  // advisory lock，「读最后一条 → 判断 → 追加」不被插进来。另一个连接先
+  // 拿住锁并在锁内追加 unban：expireLatestBan 必须等锁释放后再读，读到
+  // unban 就拒；不拿锁的实现会读到旧的 ban 并追加
+  it("命令层持有同一把锁时排队：锁内追加的 unban 提交后才读，返回 no_active_expiring_ban、不追加", async () => {
+    await seedUser(WORKER_A);
+    await seedBanEvent({
+      workerId: WORKER_A.id,
+      expiresAt: new Date(NOW.getTime() + HOUR),
+      at: new Date(NOW.getTime() - HOUR),
+    });
+    const holder = await pool.connect();
+    let released = false;
+    try {
+      await holder.query("BEGIN");
+      // 命名空间与实现的 WORKER_BAN_LOCK_NAMESPACE（"BANW"）一致
+      await holder.query(
+        "SELECT pg_advisory_xact_lock($1::int, hashtext($2))",
+        [0x4241_4e57, WORKER_A.id],
+      );
+      await holder.query(
+        "INSERT INTO worker_ban_events (worker_id, action, operator_id, reason, expires_at, at) VALUES ($1, 'unban', $2, 'Lifted early', NULL, $3)",
+        [WORKER_A.id, OPERATOR_ID, NOW],
+      );
+      let settled = false;
+      const pending = expireLatestBan(pool, WORKER_A.phone, NOW).finally(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      await holder.query("COMMIT");
+      released = true;
+
+      expect(await pending).toEqual({
+        ok: false,
+        reason: "no_active_expiring_ban",
+      });
+      const events = await eventsOf(WORKER_A.id);
+      expect(events.map((e) => e.action)).toEqual(["ban", "unban"]);
+    } finally {
+      if (!released) await holder.query("ROLLBACK").catch(() => {});
+      holder.release();
+    }
+  });
+
   describe("失败：最新事件不是带未来到期日的 ban，报错且不写库", () => {
     it.each([
       {
@@ -1246,10 +1292,20 @@ describePg("dev-expire-ban：让指定 Worker 的 Ban 到期（PG，#2073）", (
     it("手机号未注册：返回 no_worker，不写事件", async () => {
       await seedUser(WORKER_A);
 
+      await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+
       const result = await expireLatestBan(pool, "+64219999999", NOW);
 
       expect(result).toEqual({ ok: false, reason: "no_worker" });
-      expect(await eventCount(WORKER_A.id)).toBe(0);
+      // 查全表（#2207 代理验收补充）：库里有一条可到期的 Ban，也不能被动
+      const rows = await pool.query(
+        "select count(*)::int as n from worker_ban_events",
+      );
+      expect(rows.rows[0]!.n).toBe(1);
     });
 
     it("手机号是 Requester：返回 no_worker，不写库（Ban 只针对 Worker）", async () => {
@@ -1277,47 +1333,76 @@ describePg("dev-expire-ban：让指定 Worker 的 Ban 到期（PG，#2073）", (
     });
 
     // 每个类别一个 it.each：一律 invalid_phone，不查库、不写事件。
-    it.each(controlChars)("$label：返回 invalid_phone，不写库", async ({ value }) => {
-      const result = await expireLatestBan(pool, value, NOW);
+    it.each(controlChars)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
 
-      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
-      expect(await eventCount(WORKER_A.id)).toBe(1);
-    });
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
 
-    it.each(slashBackslash)("$label：返回 invalid_phone，不写库", async ({ value }) => {
-      const result = await expireLatestBan(pool, value, NOW);
+    it.each(slashBackslash)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
 
-      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
-      expect(await eventCount(WORKER_A.id)).toBe(1);
-    });
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
 
-    it.each(protocolAndAt)("$label：返回 invalid_phone，不写库", async ({ value }) => {
-      const result = await expireLatestBan(pool, value, NOW);
+    it.each(protocolAndAt)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
 
-      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
-      expect(await eventCount(WORKER_A.id)).toBe(1);
-    });
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
 
-    it.each(nonAsciiLookalikes)("$label：返回 invalid_phone，不写库", async ({ value }) => {
-      const result = await expireLatestBan(pool, value, NOW);
+    // 票面点名的全角数字（#2207 代理验收补充）
+    it.each(fullWidthDigits)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
 
-      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
-      expect(await eventCount(WORKER_A.id)).toBe(1);
-    });
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
 
-    it.each(emptyAndLong)("$label：返回 invalid_phone，不写库", async ({ value }) => {
-      const result = await expireLatestBan(pool, value, NOW);
+    it.each(nonAsciiLookalikes)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
 
-      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
-      expect(await eventCount(WORKER_A.id)).toBe(1);
-    });
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
 
-    it.each(nonStrings)("$label：返回 invalid_phone，不抛错，不写库", async ({ value }) => {
-      const result = await expireLatestBan(pool, value, NOW);
+    it.each(emptyAndLong)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
 
-      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
-      expect(await eventCount(WORKER_A.id)).toBe(1);
-    });
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
+
+    it.each(nonStrings)(
+      "$label：返回 invalid_phone，不抛错，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
+
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
   });
 });
 
