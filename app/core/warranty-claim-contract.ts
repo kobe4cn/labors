@@ -2623,6 +2623,9 @@ export function warrantyClaimStoreContract(
       const dispute = await store.insertDispute({
         ...newDispute(claim),
         submittedAt: DISPUTE_SUBMITTED_AT,
+        // 带上驳回类型（4c-2b 起结案条件含裁决类型），让这条用例落在
+        // 「提交人为空」这一分支上，而不是先被类型条件挡掉
+        verdictKind: "reject",
       });
 
       await expect(
@@ -2933,6 +2936,66 @@ export function warrantyClaimStoreContract(
       expect(confirmed?.resolvedAt).toEqual(DISPUTE_RESOLVED_AT);
       expect((await store.get(claim.id))?.status).toBe("guaranteed");
       expect(await handle.ledger()).toHaveLength(ledgerBefore.length + 2);
+    });
+
+    // 裁决类型把关（4c-2b）：refund 参数决定只结哪一类裁决，类型不符
+    // 返回 undefined、什么都不写——防止绕过门面把退款裁决「无账结案」
+    // 或给驳回裁决写账。
+
+    it("confirmDispute 带 refund：裁决是 reject 时类型不符返回 undefined，不结案、Claim 与账本都不动", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      const ledgerBefore = await handle.ledger();
+
+      // refund 字面量完整照 refund 用例拼：缺字段测的是参数缺失，这里
+      // 要测的是「reject 裁决不收 refund」本身
+      await expect(
+        store.confirmDispute(
+          dispute.id,
+          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          {
+            claimId: claim.id,
+            expected: ["refused", "timedOut"],
+            update: { status: "guaranteed" },
+            entries: refundEntriesFor(claim),
+            cap: { jobId: claim.jobId, limit: 10_000 },
+            recoveryEvent: {
+              cause: "refused",
+              source: "guarantee",
+              at: DISPUTE_RESOLVED_AT,
+            },
+          },
+        ),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+    });
+
+    it("confirmDispute 不带 refund：裁决是 refund 时类型不符返回 undefined，不结案、Claim 与账本都不动", async () => {
+      const { claim, dispute } = await refundVerdictFor("assignment-2");
+      const ledgerBefore = await handle.ledger();
+
+      await expect(
+        store.confirmDispute(dispute.id, {
+          confirmedBy: "operator-2",
+          resolvedAt: DISPUTE_RESOLVED_AT,
+        }),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
     });
   });
 }

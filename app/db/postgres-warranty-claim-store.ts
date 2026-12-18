@@ -1014,8 +1014,10 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
   }
 
-  // 条件写入财务确认（#1337 拆 4c-1 / 4c-2a，确认即结案）：单条 UPDATE
-  // 只在已提交、未结案且提交人 ≠ 确认人时命中（submitted_at IS NOT NULL、
+  // 条件写入财务确认（#1337 拆 4c-1 / 4c-2a / 4c-2b，确认即结案）：单条
+  // UPDATE 只在已提交、未结案、提交人 ≠ 确认人且裁决类型与 refund 参数
+  // 一致（不带 refund 只结 verdict_kind = 'reject'，带 refund 只结
+  // 'refund'，类型不符 0 行）时命中（submitted_at IS NOT NULL、
   // resolved_at IS NULL、submitted_by <> confirmed_by——submitted_by 为
   // NULL 时 <> 是 NULL、同样 0 行，fail-closed）。并发下第二个确认先在
   // Assignment 行锁上排队，放行后重判条件得 0 行，按 undefined 返回。
@@ -1058,6 +1060,10 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
             isNotNull(schema.warrantyDisputes.submittedAt),
             isNull(schema.warrantyDisputes.resolvedAt),
             ne(schema.warrantyDisputes.submittedBy, confirm.confirmedBy),
+            eq(
+              schema.warrantyDisputes.verdictKind,
+              refund === undefined ? "reject" : "refund",
+            ),
           ),
         )
         .returning();
