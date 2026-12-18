@@ -669,6 +669,33 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   }
 
   /**
+   * 付款确认晚于发布、Job 从 pendingPayment 转 open 时（#2070）：以
+   * 确认时刻为起点重新起算开放阶段（Favorite 专属期、Priority Window，
+   * 口径同发布时，不用加价的 openPhaseForReprice），并记下 startsAt，
+   * 自动抢单的手动时段从它起算（ADR 0014）。否则付款晚到的 Job 转
+   * open 后第一轮调度就会被自动抢走、专属期也已过完。写在结算事务
+   * 之后、不进事务：这里出错时钱已记账、Job 已 open，抛错会让
+   * webhook 回 5xx 被重投，所以只记日志不抛（口径同 publishJob）。
+   * 动态 import 的原因同 publishJob。传入的 job 是结算前读出的
+   * （status 仍是 pendingPayment），候选判定不看 status。
+   */
+  async function reopenPhasesOnPaymentConfirm(
+    job: Job,
+    at: Date,
+  ): Promise<void> {
+    try {
+      const { openPhaseForNewJob } = await import("./open-phase-candidates");
+      const phase = await openPhaseForNewJob(repo, job, at);
+      await repo.saveJobOpenPhase(job.id, { ...phase, startsAt: at });
+    } catch (phaseError) {
+      // 日志只写 jobId 与错误名，不写个人数据（口径同 publishJob）。
+      const errorName =
+        phaseError instanceof Error ? phaseError.name : typeof phaseError;
+      console.error(`open phase on payment confirm ${job.id}: ${errorName}`);
+    }
+  }
+
+  /**
    * 传了 intent 时核对本单的付款记录（#519 决定 A）：记录上的 intent
    * 与事件的一致才推进。记录还没有 intent 时按事件带回的金额币种
    * 兜底关联（#1126，#523 决定 1 (c)）：离线扣款时 intent id 存库
@@ -1597,6 +1624,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         },
       ];
       const settled = await repo.settleJobPayment(jobId, "succeeded", entries);
+      // 付款晚于发布才转 open（webhook 或付款对账兜底，#2070）：按确认
+      // 时刻重算开放阶段。发布同一时刻确认的（按时付款）阶段不变。
+      if (settled && at > job.publishedAt) {
+        await reopenPhasesOnPaymentConfirm(job, at);
+      }
       if (paymentIntentId === undefined || settled) {
         return;
       }
