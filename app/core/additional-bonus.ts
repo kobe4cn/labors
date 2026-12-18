@@ -72,7 +72,7 @@ export const MAX_ADDITIONAL_BONUS_REASON_LENGTH = 500;
  */
 export class AdditionalBonusInputError extends Error {
   constructor(
-    readonly code: "amount" | "reason",
+    readonly code: "amount" | "reason" | "idempotencyKey",
     reason: string,
   ) {
     super(`invalid additional bonus ${code}: ${reason}`);
@@ -142,6 +142,30 @@ export function parseAdditionalBonusAmount(input: unknown): Cents {
     }
     throw error;
   }
+}
+
+/** 幂等键长度上限（#1282）：表单 nonce 用 crypto.randomUUID（36 字符），
+ *  上限放宽到 100 留余量；prep 定的局部取舍，以后放宽容易。 */
+export const MAX_ADDITIONAL_BONUS_IDEMPOTENCY_KEY_LENGTH = 100;
+
+/**
+ * 解析发放表单的幂等键（#1282）：隐藏字段带来的不可信输入，只放行
+ * ^[A-Za-z0-9-]{1,100}$（crypto.randomUUID 的字符集），其余——控制
+ * 字符、斜杠 / 反斜杠、非 ASCII 近形、空串、超长、非字符串——一律抛
+ * AdditionalBonusInputError（code "idempotencyKey"，供命令层映射 400）。
+ * 键非法不回落安全值：宁可拒绝发放，也不能让两笔 Bonus 共用一个键。
+ */
+export function parseAdditionalBonusIdempotencyKey(input: unknown): string {
+  if (
+    typeof input !== "string" ||
+    !/^[A-Za-z0-9-]{1,100}$/.test(input)
+  ) {
+    throw new AdditionalBonusInputError(
+      "idempotencyKey",
+      "must be 1-100 chars of [A-Za-z0-9-]",
+    );
+  }
+  return input;
 }
 
 /**

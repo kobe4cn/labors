@@ -21,6 +21,7 @@ type LoaderData = Awaited<ReturnType<typeof loader>>;
 
 const EMPTY_DATA: LoaderData = {
   lang: "en",
+  bonusNonce: "01234567-89ab-cdef-0123-456789abcdef",
   total: 0,
   recoveredTotal: 0,
   payoutTotal: 0,
@@ -315,6 +316,32 @@ describe("打款页：历史表格", () => {
       ["NZ$0.00", "NZ$111.50", "NZ$0.00"],
       ["—", "—", "—"],
     ]);
+  });
+
+  it("发放表单带唯一的幂等键隐藏字段，值是 loader 下发的 bonusNonce（#1282）", () => {
+    const html = renderPayouts(EMPTY_DATA);
+
+    const inputs = html.match(/<input[^>]*name="idempotencyKey"[^>]*>/g) ?? [];
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]).toContain(`value="${EMPTY_DATA.bonusNonce}"`);
+    // intent 隐藏字段仍在：路由按它分流。
+    expect(
+      (html.match(/<input[^>]*name="intent"[^>]*>/g) ?? []).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("发放表单三个输入都带 required：清空后直接提交由浏览器挡住、不发请求（#2199 代理验收补充）", () => {
+    const html = renderPayouts(EMPTY_DATA);
+
+    for (const name of ["workerId", "amount"]) {
+      const tags =
+        html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g")) ?? [];
+      expect(tags, name).toHaveLength(1);
+      expect(tags[0], name).toMatch(/\srequired(=""|\s|\/|>)/);
+    }
+    const reason = html.match(/<textarea[^>]*name="reason"[^>]*>/g) ?? [];
+    expect(reason).toHaveLength(1);
+    expect(reason[0]).toMatch(/\srequired(=""|\s|\/|>)/);
   });
 
   it("无记录时显示空状态「还没有打款记录」的英文文案", () => {
