@@ -103,10 +103,13 @@ export type DisputeRulingStatus =
  * 裁决状态区块：状态名，以及三种有裁决的状态的提交人 / 确认人与时刻
  * （人用 id，路由再按用户文案键翻译；none 时不带这几行，页面不渲染）。
  * 已要求 Rework 的提交人 / 提交时间是打回的留痕（Rework 不写裁决字段，
- * 不动钱）。`verdictKind` / `workerBps` 是已提交的资金类裁决内容（#1293：
- * 待确认 / 已结案时页面显示裁的是什么）；`reworkOrdered` 是「这单曾要求
- * Rework」的标记——escalate 回 disputed、仍未裁决时状态名是未裁决，
- * 页面靠它说明为什么还要终裁。
+ * 不动钱）。`escalatedBy` / `escalatedAt` 是 Requester 交终裁的留痕
+ *（#1349 写入、#1350 显示）：escalate 之后状态正是 none，所以 none 也有
+ * 可能带这两项，页面按 `escalatedAt` 有没有值决定渲染；老数据两项为空
+ * （#1294 的推断提示兜底）。`verdictKind` / `workerBps` 是已提交的
+ * 资金类裁决内容（#1293：待确认 / 已结案时页面显示裁的是什么）；
+ * `reworkOrdered` 是「这单曾要求 Rework」的标记——escalate 回 disputed、
+ * 仍未裁决时状态名是未裁决，页面靠它说明为什么还要终裁。
  */
 export interface DisputeRulingView {
   status: DisputeRulingStatus;
@@ -115,6 +118,9 @@ export interface DisputeRulingView {
   submittedAt?: Date;
   confirmedBy?: string;
   confirmedAt?: Date;
+  /** Requester 交终裁的下达人与时刻（#1350）；没交过（含老数据）不带。 */
+  escalatedBy?: string;
+  escalatedAt?: Date;
   verdictKind?: DisputeVerdictKind;
   /** 拆分比例（基点）；只有 verdictKind === "split" 时有值。 */
   workerBps?: number;
@@ -154,7 +160,11 @@ export function disputeRulingStatus(
   return "none";
 }
 
-/** 记录 → 裁决区块：none 不带人与时刻，其余按状态取对应的留痕字段。 */
+/**
+ * 记录 → 裁决区块：none 不带裁决的提交 / 确认人与时刻，其余按状态取
+ * 对应的留痕字段。交终裁留痕（#1350）三个分支都带：escalate 之后状态
+ * 正是 none，结案后也不清空；没交过（含老数据）两项为空。
+ */
 function rulingView(
   record: DisputeRecord | undefined,
   assignmentStatus: AssignmentStatus,
@@ -162,7 +172,12 @@ function rulingView(
   const status = disputeRulingStatus(record, assignmentStatus);
   const reworkOrdered = record?.reworkOrderedAt !== undefined;
   if (record === undefined || status === "none") {
-    return { status, reworkOrdered };
+    return {
+      status,
+      reworkOrdered,
+      escalatedBy: record?.escalatedBy,
+      escalatedAt: record?.escalatedAt,
+    };
   }
   if (status === "reworkOrdered") {
     return {
@@ -170,6 +185,8 @@ function rulingView(
       reworkOrdered,
       submittedBy: record.reworkOrderedBy,
       submittedAt: record.reworkOrderedAt,
+      escalatedBy: record.escalatedBy,
+      escalatedAt: record.escalatedAt,
     };
   }
   return {
@@ -179,6 +196,8 @@ function rulingView(
     submittedAt: record.submittedAt,
     confirmedBy: record.confirmedBy,
     confirmedAt: record.confirmedAt,
+    escalatedBy: record.escalatedBy,
+    escalatedAt: record.escalatedAt,
     ...(record.verdictKind !== undefined
       ? { verdictKind: record.verdictKind }
       : {}),

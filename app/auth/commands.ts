@@ -148,6 +148,7 @@ import { data } from "react-router";
 import {
   type AdditionalBonus,
   AdditionalBonusWorkerNotFoundError,
+  isAdditionalBonusDuplicateError,
   isAdditionalBonusInputError,
 } from "../core/additional-bonus";
 import { assignmentViewFor } from "../core/assignment-view";
@@ -647,11 +648,13 @@ export interface Commands {
    * 财务 Operator（ADR 0006）发放 Additional Bonus（#1018）：操作者
    * 记录为会话用户，不接 operatorId 参数。workerId / amount / reason
    * 的业务校验在 core：目标不是 Worker 账号 404、金额或原因不合法 400。
+   * 幂等键必填（#1282）：形状不合法 400，同一键重复发放 409。
    */
   grantAdditionalBonus(
     workerId: string,
     amount: string,
     reason: string,
+    idempotencyKey: string,
   ): Promise<AdditionalBonus>;
   /** Operator 推进到期规则。 */
   advanceToNow(): Promise<void>;
@@ -957,7 +960,8 @@ function requesterMarkErrorResponse(error: unknown): unknown {
 /**
  * core 的 Additional Bonus 错误映射成 HTTP 状态（#1018）：目标不是
  * Worker 账号（不存在、形状不对、角色不符）404；金额或原因不合法
- * 400。其余错误原样抛出（写法同 requesterMarkErrorResponse）。
+ * 400；幂等键不合法 400、同一键重复发放 409（#1282）。其余错误原样
+ * 抛出（写法同 requesterMarkErrorResponse）。
  */
 function additionalBonusErrorResponse(error: unknown): unknown {
   if (error instanceof AdditionalBonusWorkerNotFoundError) {
@@ -965,6 +969,11 @@ function additionalBonusErrorResponse(error: unknown): unknown {
   }
   if (isAdditionalBonusInputError(error)) {
     return data(null, { status: 400 });
+  }
+  // Duplicate 必须用 is… 函数：路由测试的 vi.resetModules() 会造出两份
+  // 模块实例，instanceof 判不出来（见该函数注释）。
+  if (isAdditionalBonusDuplicateError(error)) {
+    return data(null, { status: 409 });
   }
   throw error;
 }
@@ -1845,7 +1854,7 @@ export function commandsFor(
       denyIfNotFinance();
       return marketplace.runPayout(user.id);
     },
-    async grantAdditionalBonus(workerId, amount, reason) {
+    async grantAdditionalBonus(workerId, amount, reason, idempotencyKey) {
       // 只有财务能发（ADR 0006）：发放即写账本，归财务。403 抛出不
       // return；operatorId 取会话用户，调用方夹带不进来。
       denyIfNotFinance();
@@ -1855,6 +1864,7 @@ export function commandsFor(
           workerId,
           amount,
           reason,
+          idempotencyKey,
         );
       } catch (error) {
         throw additionalBonusErrorResponse(error);

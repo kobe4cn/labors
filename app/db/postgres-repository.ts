@@ -151,7 +151,9 @@ const JOB_PUSH_LOCK_NAMESPACE = 0x5055_5348;
  * （写法照 postgres-dispute-store.ts 的 BADF）。与 EXCL / PUSH 以及
  * claimJob 的单参数 hashtext(workerId) 处在不同键空间，互不排队。
  */
-const WORKER_BAN_LOCK_NAMESPACE = 0x4241_4e57;
+// 导出给 scripts/dev-expire-ban.ts：dev CLI 让 Ban 到期也在锁内「读最后
+// 一条事件、判断后追加」，不锁的话与命令层并发会读到中间状态。
+export const WORKER_BAN_LOCK_NAMESPACE = 0x4241_4e57;
 
 type JobRow = typeof schema.jobs.$inferSelect;
 type JobPaymentRow = typeof schema.jobPayments.$inferSelect;
@@ -2186,6 +2188,71 @@ export class PostgresRepository implements Repository {
           .insert(schema.ledgerEntries)
           .values(entries.map(ledgerValues));
       }
+      return assignmentFromRow(rows[0]);
+    });
+  }
+
+  async applyVariationTopUp(
+    topUpId: string,
+    next: Assignment,
+    expected: AssignmentPrecondition,
+    entries: NewLedgerEntry[],
+    appliedAt: Date,
+  ): Promise<Assignment | undefined> {
+    // 同 getTopUp（#325）：非法形状按「不存在」处理。
+    if (!isPlausibleId(topUpId)) return undefined;
+    // 一个事务（同一连接）里完成批准 Variation（条件更新）、账本追加与
+    // Top-up 转 applied（#1989，ADR 0018「到账再生效」）：任一笔写入
+    // 失败时整个事务回滚，与 InMemoryRepository 的语义一致。先锁这笔
+    // Top-up（FOR UPDATE，写法同 applyTopUpPriceChange）：并发的第二次
+    // 生效会等行锁，拿到锁后读到已转 applied 的行、条件不再成立，返回
+    // undefined，不重复记账。
+    return this.db.transaction(async (tx) => {
+      const topUpRows = await tx
+        .select()
+        .from(schema.topUps)
+        .where(
+          and(
+            eq(schema.topUps.id, topUpId),
+            eq(schema.topUps.status, "pending"),
+          ),
+        )
+        .for("update");
+      const topUp = topUpRows[0];
+      if (
+        topUp === undefined ||
+        topUp.kind !== "variation" ||
+        // 挂在别的 Assignment 上的 Variation Top-up 不许改这一条；
+        // assignment_id 为 NULL（脏行兜不住 CHECK 的口径同
+        // applyTopUpPriceChange 的 newPrice）也在这里挡下
+        topUp.assignmentId !== next.id ||
+        // 只许批准这笔 Top-up 对应的那条 Variation（#2205 代理验收补充）：
+        // 快照里最后一条必须是 pending、且下标等于 Top-up 的
+        // variationIndex。旧 Variation 被拒 / 撤回后它的 Top-up 没被作废、
+        // webhook 晚到时，不能拿旧钱批准新提的那条
+        !expected.variationPending ||
+        topUp.variationIndex !== expected.variations - 1
+      ) {
+        return undefined;
+      }
+      const rows = await this.updateAssignmentWhere(tx, next, expected);
+      if (rows.length === 0) {
+        // 条件没够着（已被并发推进 / id 不存在）：到这里还没写过任何
+        // 东西，返回 undefined 即可（同 transitionAssignmentWithEntries）
+        return undefined;
+      }
+      if (entries.length > 0) {
+        await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
+      }
+      await tx
+        .update(schema.topUps)
+        .set({ status: "applied", updatedAt: appliedAt })
+        .where(
+          and(
+            eq(schema.topUps.id, topUpId),
+            eq(schema.topUps.status, "pending"),
+          ),
+        );
       return assignmentFromRow(rows[0]);
     });
   }
