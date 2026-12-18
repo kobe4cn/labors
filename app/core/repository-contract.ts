@@ -10062,6 +10062,24 @@ export function repositoryContract(
         ).toEqual(phase1.favoriteUntil);
       });
 
+      // 口径同 getJobTitles（#1409）：形状非法的 id（含 NUL，PG 会直接
+      // 抛错）与重复的 id 按不存在处理，不抛错，不拖垮整轮自动抢单。
+      it("listJobOpenPhases：形状非法的、重复的 id 不进结果也不抛错（#2077）", async () => {
+        const job = await repo.saveJob(newJob(9));
+        const phase = {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(job.id, phase);
+        const phases = await repo.listJobOpenPhases([
+          "\u0000bad id",
+          job.id,
+          job.id,
+        ]);
+        expect(phases).toEqual(new Map([[job.id, phase]]));
+        expect((await repo.listJobOpenPhases(["\u0000bad id"])).size).toBe(0);
+      });
+
       it("saveJobOpenPhase 带 startsAt 保存后读回一致（Job 转 open 时刻，#2063）", async () => {
         const job = await repo.saveJob(newJob(2));
         const phase = {
