@@ -49,7 +49,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // Worker Ban：页面由 #1939 接上。
   banWorker: "#1939",
   unbanWorker: "#1939",
-  listWorkersWithBan: "#1939",
   workerBanHistory: "#1939",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
@@ -62,6 +61,8 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
 // 页面豁免名单：键是路由表里的路径（含 :param），值是补入口的票号或永久豁免的原因。
 export const PAGE_EXEMPTIONS: Readonly<Record<string, string>> = {
   "/dev/ui": "永久豁免：开发用的组件展示页，只在开发环境可见（生产构建下 404），直接输入地址打开",
+  // Worker 列表页（#2013）：导航入口由 #1940 接上，#1940 合并时删掉这项。
+  "/operator/workers": "#1940",
 };
 
 const COMMANDS_INTERFACE = "export interface Commands {";

@@ -853,6 +853,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       // 挡非 Operator。
       "/operator/warranty-claims",
       "/operator/warranty-claims/x",
+      // Worker 列表页（#2013，Ban 1c-1）：只读，门禁一并挡非 Operator。
+      "/operator/workers",
       "/worker",
       "/worker/jobs",
       `/worker/jobs/${job.id}`,
