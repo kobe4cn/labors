@@ -66,6 +66,8 @@ export default {
   "worker.jobDetail.requesterRating": "Requester rating",
   "worker.jobDetail.ratingCountUnit": "rating(s)",
   "worker.jobDetail.noRating": "No ratings yet",
+  "worker.jobDetail.requesterDisputeNotice":
+    "This requester has a dispute record. Please confirm the requirements before grabbing.",
   // Grab 被平台限制拦下的原因（#483）：不带具体上限数值（t 不支持插值）。
   "worker.jobDetail.grabRejected.timeWindowOverlap":
     "You already have a job that overlaps this time window.",
