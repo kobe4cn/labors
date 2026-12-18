@@ -5075,6 +5075,8 @@ describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
     await pool.end();
   });
 
+  // applyTopUpPriceChange 的生效时间（#2087 review）：显式传入，不再用宿主机时间
+  const APPLIED_AT = new Date("2026-01-03T08:30:00.000Z");
   function topUpEntries(jobId: string): NewLedgerEntry[] {
     const at = new Date("2026-01-03T08:00:00.000Z");
     return [
@@ -5114,6 +5116,7 @@ describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
         topUp.id,
         { status: "open", price: job.price },
         [{ ...topUpEntries(job.id)[0], amount: 10_000_000_000_000_000_000 }],
+        APPLIED_AT,
       ),
     ).rejects.toThrow(/ledger_entries/);
 
@@ -5139,6 +5142,7 @@ describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
         topUp.id,
         { status: "open", price: job.price },
         topUpEntries(job.id),
+        APPLIED_AT,
       ),
     ).toBeDefined();
     expect((await repo.getJob(job.id))?.price).toBe(12_000);
