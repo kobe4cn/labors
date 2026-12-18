@@ -14247,6 +14247,65 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
   });
 
+  // 票面要求的顺序（#2068）：applied / refunded 的判断在 PI 核对之前，
+  // 已生效的 Top-up 再收到别的 PI 的事件也静默返回、不告警、不退款。
+  it("Top-up 已 applied、事件 PI 与记录不同：直接返回，不告警、不退款，什么都不写（#2068 代理验收）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId } = await seedPendingTopUp(repo, job.id);
+    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+    const refundSpy = vi.spyOn(payments, "refund");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await marketplace.confirmTopUp(topUpId, "pi_other");
+      expect(error.mock.calls).toEqual([]);
+    } finally {
+      error.mockRestore();
+    }
+
+    expect(refundSpy).not.toHaveBeenCalled();
+    expect(await marketplace.getLedger()).toHaveLength(4);
+    expect((await marketplace.getJob(job.id))?.price).toBe(12_000);
+    const topUp = await repo.getTopUp(topUpId);
+    expect(topUp?.status).toBe("applied");
+    expect(topUp?.paymentIntentId).toBe(TOP_UP_INTENT);
+  });
+
+  // variation 的生效走它自己的路径：confirmTopUp 收到 variation 的
+  // topUpId 静默返回，不按「对不上」告警（#2068）。
+  it("Top-up 是 variation：直接返回，不告警、不退款，什么都不写（#2068 代理验收）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const assignment = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2026-01-02T08:00:00.000Z"),
+    );
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "variation",
+      assignmentId: assignment!.id,
+      variationIndex: 0,
+      amount: 1_500,
+      fee: 80,
+    });
+    await repo.setTopUpPaymentIntent(topUp.id, TOP_UP_INTENT);
+    const ledgerBefore = await marketplace.getLedger();
+    const refundSpy = vi.spyOn(payments, "refund");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await marketplace.confirmTopUp(topUp.id, "pi_other");
+      await marketplace.confirmTopUp(topUp.id, TOP_UP_INTENT);
+      expect(error.mock.calls).toEqual([]);
+    } finally {
+      error.mockRestore();
+    }
+
+    expect(refundSpy).not.toHaveBeenCalled();
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+  });
+
   it("网关答已全额退款（幂等键过期后的重投）：按已退处理，Top-up 转 refunded、凭据记 already-refunded", async () => {
     const { marketplace, repo, payments, job } = await seedPaidOpenJob();
     const { topUpId, paymentIntentId } = await seedPendingTopUp(
@@ -14291,8 +14350,15 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     // 数 refunds 量不出调用次数：Fake 网关同一幂等键直接返回第一次的
     // 结果、不再记一笔。要断言的是 refund 根本没被调。
     const refundSpy = vi.spyOn(payments, "refund");
+    // 已 refunded 的重投也是正常幂等：不打告警（#2068 代理验收）
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+    try {
+      await marketplace.confirmTopUp(topUpId, paymentIntentId);
+      expect(error.mock.calls).toEqual([]);
+    } finally {
+      error.mockRestore();
+    }
 
     expect(refundSpy).not.toHaveBeenCalled();
     expect(payments.refunds).toHaveLength(1);
