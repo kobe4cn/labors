@@ -54,9 +54,11 @@ import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import {
   createWarrantyClaims,
   InMemoryWarrantyClaimStore,
+  GuaranteeAmountError,
   WarrantyClaimAccessError,
   WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
+  WarrantyDisputeVerdictStateError,
   WarrantyPeriodEndedError,
 } from "../core/warranty-claim";
 import { requesterJobRows } from "../requester/job-rows";
@@ -757,6 +759,11 @@ const FORBIDDEN_CELLS: Array<{
     command: "cancelWarrantyRepair",
     roles: ["requester", "worker"],
     call: (c) => c.cancelWarrantyRepair("claim-1"),
+  },
+  {
+    command: "submitWarrantyDisputeVerdict",
+    roles: ["requester", "worker"],
+    call: (c) => c.submitWarrantyDisputeVerdict("claim-1", { kind: "reject" }),
   },
   {
     command: "submitDisputeVerdict",
@@ -5789,6 +5796,252 @@ describe("质保期 Dispute 命令（#1334）", () => {
         },
         /photo payloads/,
       ),
+  );
+});
+
+describe("质保期 Dispute 裁决命令（#1337）", () => {
+  const AMOUNT = "80.00"; // 8_000 分：上限（Job 价格 10_000 分）内的部分退款
+
+  /**
+   * 公共起点：refused 的 Claim 已发起质保期 Dispute（写法照上面
+   * #1334 describe 的 refusedClaimCtx）。裁决只由 Operator 提交。
+   */
+  async function disputedClaimCtx() {
+    const ctx = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    const assignment = await acceptedAssignment(ctx.marketplace);
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await worker.refuseWarrantyClaim(raised.id);
+    const dispute = await requester.raiseWarrantyDispute(raised.id, {
+      statement: { text: "Refused but the tap still leaks.", lang: "en" },
+      photos: [],
+    });
+    return { ...ctx, requester, worker, assignment, raised, dispute };
+  }
+
+  function operatorCommands(ctx: ReturnType<typeof setup>, tier?: "general" | "finance") {
+    return commandsFor(
+      tier === undefined
+        ? USERS.operator
+        : { ...USERS.operator, operatorPermission: tier },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+  }
+
+  it("普通运营提交 refund：Dispute 记下 verdictKind / amountCents / submittedBy / submittedAt；Claim 状态、Assignment 状态、账本分录数都不变（验收标准 1）", async () => {
+    const ctx = await disputedClaimCtx();
+    const claimBefore = await ctx.warrantyStore.get(ctx.raised.id);
+    const assignmentBefore = await ctx.marketplace.getAssignment(
+      ctx.assignment.id,
+    );
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    ctx.clock.advance(60_000);
+
+    const updated = await operatorCommands(ctx).submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "refund", amount: AMOUNT },
+    );
+
+    expect(updated.verdictKind).toBe("refund");
+    expect(updated.amountCents).toBe(8_000);
+    expect(updated.submittedBy).toBe("operator-1");
+    expect(updated.submittedAt).toEqual(ctx.clock.now());
+    // 逐条断言：裁决只留痕，Claim / Assignment / 账本都不动
+    expect(await ctx.warrantyStore.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.marketplace.getAssignment(ctx.assignment.id)).toEqual(
+      assignmentBefore,
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      updated,
+    );
+  });
+
+  it("提交 reject：amountCents 为空，其余裁决字段照记；Claim 状态、账本分录数不变（验收标准 1）", async () => {
+    const ctx = await disputedClaimCtx();
+    const claimBefore = await ctx.warrantyStore.get(ctx.raised.id);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    const updated = await operatorCommands(ctx).submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "reject" },
+    );
+
+    expect(updated.verdictKind).toBe("reject");
+    expect(updated.amountCents).toBeUndefined();
+    expect(updated.submittedBy).toBe("operator-1");
+    expect(await ctx.warrantyStore.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      updated,
+    );
+  });
+
+  // 两档 Operator（ADR 0006）：普通运营与财务都能提交裁决（只留痕，
+  // 动钱要等财务确认）。USERS.operator 本身没设权限档（按普通运营
+  // 对待），两行都显式设（写法照「Ban 命令」的 TIERS）。
+  const TIERS = [
+    ["general", "general"],
+    ["finance", "finance"],
+  ] as const;
+
+  it.each(TIERS)(
+    "%s Operator 能提交 refund 裁决（两档都能调，ADR 0006）",
+    async (_label, tier) => {
+      const ctx = await disputedClaimCtx();
+      const updated = await operatorCommands(ctx, tier).submitWarrantyDisputeVerdict(
+        ctx.raised.id,
+        { kind: "refund", amount: AMOUNT },
+      );
+      expect(updated.verdictKind).toBe("refund");
+      expect(updated.submittedBy).toBe("operator-1");
+    },
+  );
+
+  it("已提交过再提交被拒（WarrantyDisputeVerdictStateError），原记录不变（验收标准 2）", async () => {
+    const ctx = await disputedClaimCtx();
+    const operator = operatorCommands(ctx);
+    await operator.submitWarrantyDisputeVerdict(ctx.raised.id, {
+      kind: "reject",
+    });
+    const before = await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id);
+
+    await expect(
+      operator.submitWarrantyDisputeVerdict(ctx.raised.id, {
+        kind: "refund",
+        amount: AMOUNT,
+      }),
+    ).rejects.toThrow(WarrantyDisputeVerdictStateError);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      before,
+    );
+  });
+
+  it("已结案（resolvedAt 已设）的 Dispute 再提交被拒，原记录不变（验收标准 2）", async () => {
+    const ctx = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    const assignment = await acceptedAssignment(ctx.marketplace);
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await worker.refuseWarrantyClaim(raised.id);
+    // 结案 = 财务确认（下一张票才接）：这里直接经存储造一条已结案的
+    await ctx.warrantyStore.insertDispute({
+      claimId: raised.id,
+      assignmentId: assignment.id,
+      jobId: raised.jobId,
+      raisedBy: "requester-1",
+      raisedAt: ctx.clock.now(),
+      statement: { text: "Refused but the tap still leaks.", lang: "en" },
+      photoRefs: [],
+      resolvedAt: new Date(ctx.clock.now().getTime() + 86_400_000),
+    });
+    const before = await ctx.warrantyStore.getDisputeByClaim(raised.id);
+
+    await expect(
+      operatorCommands(ctx).submitWarrantyDisputeVerdict(raised.id, {
+        kind: "reject",
+      }),
+    ).rejects.toThrow(WarrantyDisputeVerdictStateError);
+    expect(await ctx.warrantyStore.getDisputeByClaim(raised.id)).toEqual(
+      before,
+    );
+  });
+
+  it("kind 白名单外的值与不是对象的 input 一律 DisputeVerdictError，不落裁决（写法照 Job Dispute 的 submitDisputeVerdict）", async () => {
+    const ctx = await disputedClaimCtx();
+
+    const badInputs: unknown[] = [
+      { kind: "bogus" },
+      { kind: "payWorker" },
+      {},
+      "reject",
+      null,
+      42,
+    ];
+    for (const input of badInputs) {
+      await expect(
+        operatorCommands(ctx).submitWarrantyDisputeVerdict(
+          ctx.raised.id,
+          input as never,
+        ),
+        JSON.stringify(input),
+      ).rejects.toBeInstanceOf(DisputeVerdictError);
+    }
+    // 被挡下后 Dispute 原样：没提交过裁决
+    expect(
+      (await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id))?.submittedAt,
+    ).toBeUndefined();
+  });
+
+  // ── 退款金额的恶意输入（验收标准 3，每类一个 it.each，用法照
+  // app/test/malicious-inputs.test.ts）：全部校验失败、不落库。
+
+  /** 金额是恶意值：GuaranteeAmountError，Dispute 仍未提交。 */
+  async function expectAmountRejected(amount: unknown) {
+    const ctx = await disputedClaimCtx();
+    await expect(
+      operatorCommands(ctx).submitWarrantyDisputeVerdict(ctx.raised.id, {
+        kind: "refund",
+        amount,
+      }),
+    ).rejects.toThrow(GuaranteeAmountError);
+    expect(
+      (await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id))?.submittedAt,
+    ).toBeUndefined();
+  }
+
+  it.each(controlChars)(
+    "退款金额含控制字符（$label）：校验失败，不落库（验收标准 3）",
+    async ({ value }) => expectAmountRejected(value),
+  );
+  it.each(nonAsciiLookalikes)(
+    "退款金额是近形字符（$label）：校验失败，不落库（验收标准 3）",
+    async ({ value }) => expectAmountRejected(value),
+  );
+  it.each(emptyAndLong)(
+    "退款金额为空或超长（$label）：校验失败，不落库（验收标准 3）",
+    async ({ value }) => expectAmountRejected(value),
+  );
+  it.each(nonStrings)(
+    "退款金额不是字符串（$label）：校验失败，不落库（验收标准 3）",
+    async ({ value }) => expectAmountRejected(value),
+  );
+  it.each([
+    ["负数", "-1"],
+    ["0", "0"],
+    ["超上限 1 分", "100.01"],
+  ])(
+    "退款金额是%s：校验失败，不落库（验收标准 3）",
+    async (_label, value) => expectAmountRejected(value),
   );
 });
 

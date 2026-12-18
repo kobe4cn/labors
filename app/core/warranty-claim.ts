@@ -444,6 +444,22 @@ export interface WarrantyClaimStore {
   findDisputeByPhotoRef(ref: string): Promise<WarrantyDispute | undefined>;
   /** 未结案的质保期 Dispute（resolvedAt 为空），按插入顺序返回。 */
   listOpenDisputes(): Promise<WarrantyDispute[]>;
+  /**
+   * 条件写入质保期 Dispute 的裁决（#1337）：只在未提交且未结案
+   *（submitted_at / resolved_at 都为空）时写入 verdictKind /
+   * amountCents / submittedBy / submittedAt 并返回更新后的 Dispute；
+   * Dispute 不存在、已提交或已结案都不写、返回 undefined（调用方转成
+   * 业务错误）。金额合法性与上限由调用方在写库前校验，这里不再判。
+   */
+  submitDisputeVerdict(
+    disputeId: string,
+    verdict: {
+      kind: WarrantyDisputeVerdictKind;
+      amountCents?: Cents;
+      submittedBy: string;
+      submittedAt: Date;
+    },
+  ): Promise<WarrantyDispute | undefined>;
 }
 
 /**
@@ -1055,6 +1071,36 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       .filter((dispute) => dispute.resolvedAt === undefined)
       .map(copyDispute);
   }
+
+  async submitDisputeVerdict(
+    disputeId: string,
+    verdict: {
+      kind: WarrantyDisputeVerdictKind;
+      amountCents?: Cents;
+      submittedBy: string;
+      submittedAt: Date;
+    },
+  ): Promise<WarrantyDispute | undefined> {
+    // 检查与写入之间没有 await（写法同 disputeOfClaim 前置检查，验收
+    // 标准 2）：找到「未提交且未结案」的 Dispute 后直接改可写列——事件
+    // 循环不插队，内存实现里判断与写入原子；条件写入对齐 PG 的
+    // UPDATE ... WHERE submitted_at IS NULL AND resolved_at IS NULL。
+    // 形状不对的 id 按「没有 Dispute」返回 undefined（写法同 transition）。
+    if (!isPlausibleId(disputeId)) return undefined;
+    const dispute = this.disputes.find((entry) => entry.id === disputeId);
+    if (
+      dispute === undefined ||
+      dispute.submittedAt !== undefined ||
+      dispute.resolvedAt !== undefined
+    ) {
+      return undefined;
+    }
+    dispute.verdictKind = verdict.kind;
+    dispute.amountCents = verdict.amountCents;
+    dispute.submittedBy = verdict.submittedBy;
+    dispute.submittedAt = new Date(verdict.submittedAt);
+    return copyDispute(dispute);
+  }
 }
 
 function copyClaim(claim: WarrantyClaim): WarrantyClaim {
@@ -1119,6 +1165,21 @@ export class WarrantyDisputeAlreadyExistsError extends Error {
   constructor(claimId: string) {
     super(`warranty claim ${claimId} already has a dispute record`);
     this.name = "WarrantyDisputeAlreadyExistsError";
+  }
+}
+
+/**
+ * 质保期 Dispute 当前状态不允许提交裁决（#1337）：没有 Dispute、已提交
+ * 过裁决（submittedAt 已设）或已结案（resolvedAt 已设，GLOSSARY
+ * 「Dispute」：结案 = 财务确认）。三种情况用同一个错误（写法同
+ * WarrantyClaimStateError）。
+ */
+export class WarrantyDisputeVerdictStateError extends Error {
+  constructor(claimId: string, reason: string) {
+    super(
+      `warranty dispute ${claimId} does not allow submitting a verdict: ${reason}`,
+    );
+    this.name = "WarrantyDisputeVerdictStateError";
   }
 }
 
@@ -1376,6 +1437,24 @@ export interface WarrantyClaims {
     claimId: string,
     input: { statement: LocalizedText; photos: PhotoUpload[] },
   ): Promise<WarrantyDispute>;
+  /**
+   * Operator（普通运营或财务都能调，ADR 0006）对未结案的质保期 Dispute
+   * 提交裁决（#1337，#432 决定 3）：refund（带退款金额，可以部分退，
+   * 上限与 Guarantee 退款同一算法：workerPayableOnAcceptance(job.price,
+   * assignment.variations)，金额解析复用 parseGuaranteeAmount）或
+   * reject（不许带金额）。只记裁决（verdictKind / amountCents /
+   * submittedBy / submittedAt），不改 Claim 状态、不写账本——结案要等
+   * 财务确认（#1337 后续票），累计上限也在确认那一步判。kind 白名单在
+   * 命令层挡（这里只收两种合法值）；Claim 不存在或 claimId 形状不对抛
+   * WarrantyClaimAccessError（不暴露是否存在）；没有 Dispute、已提交
+   * 过或已结案抛 WarrantyDisputeVerdictStateError。金额校验在写库前
+   * 完成：被挡下时不落任何裁决。
+   */
+  submitDisputeVerdict(
+    operatorId: string,
+    claimId: string,
+    input: { kind: WarrantyDisputeVerdictKind; amount?: unknown },
+  ): Promise<WarrantyDispute>;
   /** 原 Worker 接受 Claim：open → accepted。 */
   accept(workerId: string, claimId: string): Promise<WarrantyClaim>;
   /** 原 Worker 拒绝 Claim：open → refused（之后由 Operator 处理，#331）。 */
@@ -1483,6 +1562,22 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       );
     }
     return next;
+  }
+
+  /**
+   * 单 Job 上限 = Job 价格 + 已批准 Variation（workerPayableOnAcceptance，
+   * ADR 0004：Worker 到手价）——Guarantee 退款、另派返修费与质保期
+   * Dispute 的退款裁决共用这一个算法。读不到 Job / Assignment（外键下
+   * 不该发生）按上限 0 拒绝，fail-closed。这里只算单次上限：累计上限
+   *（该 Job 已赔合计 + 本次 ≤ 上限）在 store 的原子写入里判断（#421），
+   * 不能在 core 里先读账本（ADR 0005）。
+   */
+  async function jobCapFor(claim: WarrantyClaim): Promise<Cents> {
+    const job = await repo.getJob(claim.jobId);
+    const assignment = await repo.getAssignment(claim.assignmentId);
+    return job === undefined || assignment === undefined
+      ? 0
+      : workerPayableOnAcceptance(job.price, assignment.variations);
   }
 
   /**
@@ -1665,6 +1760,63 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       });
     },
 
+    async submitDisputeVerdict(operatorId, claimId, input) {
+      // claimId 是不可信输入：形状不合法（含非字符串，如 Symbol——拼进
+      // 错误消息的模板字符串会抛 TypeError）直接按 not found 拒，消息里
+      // 不插值原始值（写法同 raiseDispute）。
+      if (!isPlausibleId(claimId)) {
+        throw new WarrantyClaimAccessError("claim", "<invalid>");
+      }
+      // Operator 不是 Claim 当事人：只按 id 读，不存在时与当事人操作一样
+      // 用 AccessError 拒（不向调用方暴露 id 是否存在）。
+      const claim = await store.get(claimId);
+      if (claim === undefined) {
+        throw new WarrantyClaimAccessError("claim", claimId);
+      }
+      // 只有「已发起且未提交、未结案」的 Dispute 能收裁决（#1337）：
+      // 状态检查在写库之前完成。这里只做前置提示，最终判定在 store 的
+      // 条件写入里（并发下财务确认 / 另一次提交撞车时由存储层拦下）。
+      const dispute = await store.getDisputeByClaim(claimId);
+      if (dispute === undefined) {
+        throw new WarrantyDisputeVerdictStateError(claimId, "has no dispute");
+      }
+      if (dispute.resolvedAt !== undefined) {
+        throw new WarrantyDisputeVerdictStateError(claimId, "already resolved");
+      }
+      if (dispute.submittedAt !== undefined) {
+        throw new WarrantyDisputeVerdictStateError(claimId, "already submitted");
+      }
+      // 校验全部完成后才写库（金额非法 / 超上限不留任何裁决）：refund
+      // 的金额上限与 Guarantee 退款同一算法（jobCapFor）；reject 不许带
+      // 金额——amount_cents 只在 refund 时有值，带了的输入直接拒。
+      let amountCents: Cents | undefined;
+      if (input.kind === "refund") {
+        amountCents = parseGuaranteeAmount(
+          input.amount,
+          await jobCapFor(claim),
+        );
+      } else if (input.amount !== undefined) {
+        throw new GuaranteeAmountError(
+          "reject verdict must not carry an amount",
+        );
+      }
+      // 条件写入：并发下另一名 Operator 已提交或财务已确认时拿回
+      // undefined，转成同一个状态错误，原记录不变。
+      const updated = await store.submitDisputeVerdict(dispute.id, {
+        kind: input.kind,
+        amountCents,
+        submittedBy: operatorId,
+        submittedAt: clock.now(),
+      });
+      if (updated === undefined) {
+        throw new WarrantyDisputeVerdictStateError(
+          claimId,
+          "no longer open for a verdict (concurrently submitted or resolved)",
+        );
+      }
+      return updated;
+    },
+
     async accept(workerId, claimId) {
       const claim = await requireClaim(claimId, workerId, "worker");
       if (claim.status !== "open") {
@@ -1751,18 +1903,11 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (claim.status !== "refused" && claim.status !== "timedOut") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }
-      // 校验全部完成后才写库（金额非法 / 超上限不留任何写入）。单 Job
-      // 上限 = Job 价格 + 已批准 Variation（workerPayableOnAcceptance，
-      // ADR 0004：Worker 到手价）；读不到 Job / Assignment（外键下不该
-      // 发生）按上限 0 拒绝，fail-closed。parseGuaranteeAmount 只做单次
-      // 快速拒绝，累计上限（该 Job 已赔合计 + 本次 ≤ 上限）在 store 的
-      // 原子写入里判断（#421），不能在 core 里先读账本（ADR 0005）。
-      const job = await repo.getJob(claim.jobId);
-      const assignment = await repo.getAssignment(claim.assignmentId);
-      const jobCap =
-        job === undefined || assignment === undefined
-          ? 0
-          : workerPayableOnAcceptance(job.price, assignment.variations);
+      // 校验全部完成后才写库（金额非法 / 超上限不留任何写入）。
+      // parseGuaranteeAmount 只做单次快速拒绝，累计上限（该 Job 已赔
+      // 合计 + 本次 ≤ 上限）在 store 的原子写入里判断（#421），不能在
+      // core 里先读账本（ADR 0005）。
+      const jobCap = await jobCapFor(claim);
       const cents = parseGuaranteeAmount(amount, jobCap);
       const at = clock.now();
       // 两条账（决定 3）：平台 Guarantee 资金赔给 Requester；原 Worker 产生
@@ -1861,12 +2006,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       // 校验全部完成后才写库（同 guarantee）：单 Job 上限同一算法、
       // fail-closed；累计上限（已赔 / 已出资 + 进行中占用 + 本次 ≤ 上限）
       // 在 store 的原子写入里判断（#421 / ADR 0005）。
-      const job = await repo.getJob(claim.jobId);
-      const assignment = await repo.getAssignment(claim.assignmentId);
-      const jobCap =
-        job === undefined || assignment === undefined
-          ? 0
-          : workerPayableOnAcceptance(job.price, assignment.variations);
+      const jobCap = await jobCapFor(claim);
       const cents = parseGuaranteeAmount(fee, jobCap);
       const next = await store.assignRepair(
         claim.id,

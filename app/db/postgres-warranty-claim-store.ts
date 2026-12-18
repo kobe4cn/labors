@@ -31,12 +31,14 @@ import {
   type WarrantyClaimStore,
   type WarrantyClaimUpdate,
   type WarrantyDispute,
+  type WarrantyDisputeVerdictKind,
   type WarrantyRecoveryEvent,
   type WarrantyRepair,
   type WarrantyRepairStatus,
 } from "../core/warranty-claim";
 import type { NewLedgerEntry } from "../core/ledger";
 import { isPlausibleId } from "../core/ids";
+import type { Cents } from "../core/money";
 import * as schema from "./schema";
 import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
 
@@ -972,5 +974,40 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       .where(isNull(schema.warrantyDisputes.resolvedAt))
       .orderBy(schema.warrantyDisputes.seq);
     return rows.map(disputeFromRow);
+  }
+
+  // 条件写入裁决（#1337）：单条 UPDATE 只在未提交且未结案时命中
+  //（submitted_at / resolved_at 都 IS NULL），并发下第二次提交 / 财务
+  // 确认先到时 0 行，按 undefined 返回（写法同 transition：形状不对的
+  // id 不碰数据库）。金额合法性由调用方在写库前校验。
+  async submitDisputeVerdict(
+    disputeId: string,
+    verdict: {
+      kind: WarrantyDisputeVerdictKind;
+      amountCents?: Cents;
+      submittedBy: string;
+      submittedAt: Date;
+    },
+  ): Promise<WarrantyDispute | undefined> {
+    if (!isPlausibleId(disputeId)) return undefined;
+    const rows = await this.db
+      .update(schema.warrantyDisputes)
+      .set({
+        verdictKind: verdict.kind,
+        amountCents: verdict.amountCents ?? null,
+        submittedBy: verdict.submittedBy,
+        submittedAt: verdict.submittedAt,
+      })
+      .where(
+        and(
+          eq(schema.warrantyDisputes.id, disputeId),
+          // 前置条件防并发覆盖：已提交（submitted_at 非空）或已结案
+          //（resolved_at 非空）的 Dispute 不再改
+          isNull(schema.warrantyDisputes.submittedAt),
+          isNull(schema.warrantyDisputes.resolvedAt),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
   }
 }
