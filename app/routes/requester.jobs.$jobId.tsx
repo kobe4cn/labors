@@ -2250,7 +2250,7 @@ export default function RequesterJobDetailPage() {
               <div className="mt-2">
                 <Button
                   as="link"
-                  to={`/requester/jobs/${jobId}/pay?topUp=${pendingTopUp.id}`}
+                  to={`/requester/jobs/${jobId}/pay?topUp=${encodeURIComponent(pendingTopUp.id)}`}
                 >
                   {t(lang, "requester.jobDetail.topUp.payLink")}
                 </Button>
