@@ -917,23 +917,6 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     }
   });
 
-  it("重复的 topUp 参数（?topUp=<合法id>&topUp=<合法id>）：404，不走分派", async () => {
-    const { pay, commitLogin } = await loadPayRoute();
-    await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { job, topUp } = await seedPendingPriceChangeTopUp();
-    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
-    const url = new URL(`http://x/requester/jobs/${job.id}/pay`);
-    url.searchParams.append("topUp", topUp.id);
-    url.searchParams.append("topUp", topUp.id);
-
-    const caught = await catchThrown(() =>
-      pay.loader(payLoaderArgs(job.id, { Cookie: cookie }, url.toString())),
-    );
-
-    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
-  });
-
-
   // topUp 是不可信输入（#2123 验收 3）：每类恶意用例一个 it.each，统一
   // String(value) 后放进查询串（null / undefined 不被当成「没带参数」），
   // 页面请求和 .data 请求都得 404。用 open 的单造：掉回首次付款分支会
@@ -1013,6 +996,35 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
       const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
       await expectBoth404(pay, job.id, cookie, String(value));
+    });
+
+    // 重复键（验收 3「另加重复键 ?topUp=a&topUp=b」）：getAll 长度不为 1
+    // 一律 404，连两个都是同一个合法 pending Top-up id 也不放行。用 open
+    // 的单造，掉回首次付款分支会得 302，和 404 区分得开。
+    it.each([
+      { label: "?topUp=a&topUp=b", values: () => ["a", "b"] },
+      {
+        label: "?topUp=<合法 pending id>&topUp=<同一个 id>",
+        values: (topUpId: string) => [topUpId, topUpId],
+      },
+    ])("重复键 $label：404，页面请求和 .data 请求一样", async ({ values }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { job, topUp } = await seedPendingPriceChangeTopUp();
+      expect(job.status).toBe("open");
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      for (const suffix of ["", ".data"]) {
+        const url = new URL(`http://x/requester/jobs/${job.id}/pay${suffix}`);
+        for (const value of values(topUp.id)) {
+          url.searchParams.append("topUp", value);
+        }
+        const caught = await catchThrown(() =>
+          pay.loader(payLoaderArgs(job.id, { Cookie: cookie }, url.toString())),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
     });
   });
 });
