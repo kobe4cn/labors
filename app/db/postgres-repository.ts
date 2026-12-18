@@ -40,6 +40,7 @@ import type {
   ExternalRefundRegistration,
   ExternalRefundRegistrationResult,
   GatewayRefundEventInput,
+  GatewayRefundEventWriteResult,
   GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
@@ -2929,7 +2930,7 @@ export class PostgresRepository implements Repository {
 
   async recordGatewayRefundEvent(
     input: GatewayRefundEventInput,
-  ): Promise<{ previousStatus: GatewayRefundStatus | undefined }> {
+  ): Promise<GatewayRefundEventWriteResult> {
     // 先 INSERT … ON CONFLICT DO NOTHING 再锁行读旧值（#1996）：同一退款号
     // 的两个首次事件并发到达时，后到方的 INSERT 会等先到方提交，然后什么
     // 也不插（返回空），再 FOR UPDATE 锁住先到方已提交的行、读出它的
@@ -2953,13 +2954,15 @@ export class PostgresRepository implements Repository {
         })
         .onConflictDoNothing({ target: schema.gatewayRefundEvents.refundId })
         .returning({ refundId: schema.gatewayRefundEvents.refundId });
-      if (inserted.length > 0) return { previousStatus: undefined };
+      if (inserted.length > 0) {
+        return { previousStatus: undefined, status: input.status };
+      }
       const previous = await tx
         .select({ status: schema.gatewayRefundEvents.status })
         .from(schema.gatewayRefundEvents)
         .where(eq(schema.gatewayRefundEvents.refundId, input.refundId))
         .for("update");
-      await tx
+      const updated = await tx
         .update(schema.gatewayRefundEvents)
         .set({ status: input.status, updatedAt: input.at })
         .where(
@@ -2968,8 +2971,16 @@ export class PostgresRepository implements Repository {
             sql`${schema.gatewayRefundEvents.status} not in ('failed', 'canceled')`,
             lte(schema.gatewayRefundEvents.updatedAt, input.at),
           ),
-        );
-      return { previousStatus: previous[0]?.status };
+        )
+        .returning({ status: schema.gatewayRefundEvents.status });
+      // 行已在锁内（FOR UPDATE），UPDATE 没改到就是被守卫挡住，存储里仍是旧值
+      const previousStatus = previous[0]?.status;
+      const status = updated[0]?.status ?? previousStatus;
+      if (status === undefined) {
+        // INSERT 撞冲突却读不到行：只有行被并发删除才会出现，这张表没有删除路径
+        throw new Error("gateway_refund_events row vanished during upsert");
+      }
+      return { previousStatus, status };
     });
   }
 

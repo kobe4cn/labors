@@ -1,0 +1,2 @@
+CREATE INDEX "gateway_refund_parts_reference_idx" ON "gateway_refund_parts" USING btree ("reference");--> statement-breakpoint
+CREATE INDEX "gateway_refunds_reference_idx" ON "gateway_refunds" USING btree ("reference");

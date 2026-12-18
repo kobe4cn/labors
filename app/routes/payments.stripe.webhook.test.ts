@@ -21,11 +21,13 @@ import { PRESET_CATEGORIES, serviceFeeFor } from "../core/category";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import type { Job, NewJob, Organization, SavedPaymentMethod } from "../core/ports";
 import { RefundAlreadyCompletedError } from "../core/ports";
+import { refundDispatchRule } from "../core/refund-dispatch";
 import {
   allMaliciousStrings,
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
+  nonStrings,
   slashBackslash,
 } from "../test/malicious-inputs";
 
@@ -48,6 +50,15 @@ vi.mock("node:fs", async (importOriginal) => ({
   // .env（开发者联调时写过 whsec_...）干扰：existsSync 一律当没有 .env。
   existsSync: () => false,
 }));
+
+// 退款事件（#2130）不经 Marketplace，路由直接拿 getServerRepository()
+// 写 gateway_refund_events：同样指到 state.repo，测试里读得到。
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+  };
+});
 
 vi.mock("../core/marketplace.server", async () => {
   const {
@@ -1651,5 +1662,235 @@ describe("POST /payments/stripe/webhook：BECS 延迟到账（#524，ADR 0010）
     ).toEqual([
       { userId: "m1", event: { kind: "jobPaymentFailed", jobId } },
     ]);
+  });
+});
+
+describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
+  const REFUND_INTENT = "pi_2130";
+  /** 事件的 created（秒）：2027-01-10T08:00:00Z，与 mock 里 FakeClock 的起点一致。 */
+  const CREATED = Date.UTC(2027, 0, 10, 8, 0, 0) / 1000;
+
+  /** 一个退款事件体；fields 里的值原样进 data.object（不可信输入用例用它塞坏值）。 */
+  function refundEvent(
+    type: string,
+    fields: {
+      id?: unknown;
+      paymentIntent?: unknown;
+      amount?: unknown;
+      status?: unknown;
+      ledgerEntryId?: string;
+      created?: number;
+    } = {},
+  ): Record<string, unknown> {
+    const object: Record<string, unknown> = {
+      object: "refund",
+      id: "id" in fields ? fields.id : "re_manual_2130",
+      payment_intent:
+        "paymentIntent" in fields ? fields.paymentIntent : REFUND_INTENT,
+      amount: "amount" in fields ? fields.amount : 3_000,
+      status: "status" in fields ? fields.status : "succeeded",
+      metadata:
+        fields.ledgerEntryId === undefined
+          ? {}
+          : { ledgerEntryId: fields.ledgerEntryId },
+    };
+    return {
+      id: "evt_2130",
+      type,
+      created: fields.created ?? CREATED,
+      data: { object },
+    };
+  }
+
+  /**
+   * 造一张经 webhook 付款成功、转 open 的 Job（付款记录 10_000 + 500，
+   * intent REFUND_INTENT 在 Fake 网关里已 succeeded），返回 jobId。
+   * 必须在 loadRoute 之后、别的 action 调用之前调：先把 state.payments
+   * 赋值，action 和派发规则拿到的才是同一个网关。
+   */
+  async function seedPaidJob(
+    route: typeof import("./payments.stripe.webhook"),
+  ): Promise<string> {
+    state.payments ??= new FakePaymentGateway();
+    const jobId = await seedAwaitingPaymentJob(REFUND_INTENT);
+    state.payments.paymentIntents.push({
+      id: REFUND_INTENT,
+      jobId,
+      amount: 10_500,
+      status: "succeeded",
+      clientSecret: null,
+    });
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.succeeded", jobId, REFUND_INTENT),
+    );
+    expect((await callAction(route, body, signature)).status).toBe(200);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("open");
+    return jobId;
+  }
+
+  function appendRefundEntry(jobId: string, amount: number) {
+    return state.repo!.appendLedgerEntry({
+      at: new Date("2027-01-10T08:00:00.000Z"),
+      from: `SECURED:${jobId}`,
+      to: "REQUESTER:r1",
+      amount,
+      jobId,
+      memo: "Refund Secured Amount",
+    });
+  }
+
+  async function post(
+    route: typeof import("./payments.stripe.webhook"),
+    event: Record<string, unknown>,
+  ): Promise<Response> {
+    const { body, signature } = signedEvent(event);
+    return callAction(route, body, signature);
+  }
+
+  const dispatch = () =>
+    refundDispatchRule({ repo: state.repo!, payments: state.payments! })(
+      new Date("2027-01-10T09:00:00.000Z"),
+    );
+
+  it("refund.created 不带 ledgerEntryId：200、按 external 落一条事件；之后同 Job 的退款分录按余额封顶，网关只调一次（验收标准 1）", async () => {
+    const route = await loadRoute();
+    const jobId = await seedPaidJob(route);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const response = await post(route, refundEvent("refund.created"));
+
+    expect(response.status).toBe(200);
+    expect(await state.repo!.listGatewayRefundEvents()).toEqual([
+      expect.objectContaining({
+        refundId: "re_manual_2130",
+        paymentIntentId: REFUND_INTENT,
+        amount: 3_000,
+        origin: "external",
+        status: "succeeded",
+      }),
+    ]);
+    expect(alert).not.toHaveBeenCalled();
+
+    const entry = await appendRefundEntry(jobId, 10_000);
+    const refundCalls = vi.spyOn(state.payments!, "refund");
+    await dispatch();
+
+    // 10_500 − 3_000 = 7_500；不计网关外退款的话会照 10_000 去退
+    expect(
+      refundCalls.mock.calls.map(([input]) => [
+        input.paymentIntentId,
+        input.idempotencyKey,
+        input.amount,
+      ]),
+    ).toEqual([[REFUND_INTENT, entry.id, 7_500]]);
+    expect(
+      (await state.repo!.listGatewayRefundOutcomes([jobId])).shortfalls.map(
+        (record) => [record.ledgerEntryId, record.shortfall],
+      ),
+    ).toEqual([[entry.id, 2_500]]);
+  });
+
+  it("平台退款收到 refund.failed：200、只告警一次（全文断言）；同一事件重放不再告警；随后 refund.updated canceled 也不告警；下一轮派发网关调用 0 次（验收标准 2）", async () => {
+    const route = await loadRoute();
+    const jobId = await seedPaidJob(route);
+    const entry = await appendRefundEntry(jobId, 4_000);
+    // Fake 网关的退款号是 refund-<n>，真实 Stripe 是 re_...：把派发
+    // 拿到的退款号换成 re_ 形状，webhook 的退款号校验才放得过
+    const payments = state.payments!;
+    const realRefund = payments.refund.bind(payments);
+    vi.spyOn(payments, "refund").mockImplementation(async (input) => {
+      const { reference } = await realRefund(input);
+      return { reference: `re_${reference.replace("-", "_")}` };
+    });
+    await dispatch();
+    const [record] = await state.repo!.listGatewayRefunds();
+    expect(record?.reference).toBe("re_refund_1");
+    payments.failRefund("refund-1");
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const failed = refundEvent("refund.failed", {
+      id: "re_refund_1",
+      amount: 4_000,
+      status: "failed",
+      ledgerEntryId: entry.id,
+      created: CREATED + 60,
+    });
+    expect((await post(route, failed)).status).toBe(200);
+    expect((await post(route, failed)).status).toBe(200);
+    expect(
+      (await post(
+        route,
+        refundEvent("refund.updated", {
+          id: "re_refund_1",
+          amount: 4_000,
+          status: "canceled",
+          ledgerEntryId: entry.id,
+          created: CREATED + 120,
+        }),
+      )).status,
+    ).toBe(200);
+
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] refund-failed refundId=re_refund_1 paymentIntentId=${REFUND_INTENT} origin=platform`,
+    ]);
+    expect(await state.repo!.listGatewayRefundEvents()).toEqual([
+      expect.objectContaining({
+        refundId: "re_refund_1",
+        origin: "platform",
+        // 终止状态之间不互相覆盖（#2129 的写入守卫）：仍是 failed
+        status: "failed",
+      }),
+    ]);
+
+    const refundCalls = vi.mocked(payments.refund);
+    refundCalls.mockClear();
+    await dispatch();
+    expect(refundCalls).toHaveBeenCalledTimes(0);
+  });
+
+  it("乱序：succeeded（t2）先到、failed（t1）后到：都 200，存的仍是 succeeded，不告警（验收标准 4）", async () => {
+    const route = await loadRoute();
+    await seedPaidJob(route);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await post(route, refundEvent("refund.updated", { created: CREATED + 60 }));
+    const response = await post(
+      route,
+      refundEvent("refund.failed", { status: "failed", created: CREATED }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await state.repo!.listGatewayRefundEvents()).toEqual([
+      expect.objectContaining({ refundId: "re_manual_2130", status: "succeeded" }),
+    ]);
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  // 解析层的逐类恶意输入在 stripe-webhook.test.ts；这里证明路由对
+  // ignored 回 200、不写库、不告警
+  it.each([
+    ...[...nonStrings, ...emptyAndLong, ...controlChars].map((c) => ({
+      label: `退款号 ${c.label}`,
+      fields: { id: c.value },
+    })),
+    { label: "退款号不是 re_ 开头", fields: { id: "ch_123" } },
+    { label: "payment_intent 是对象", fields: { paymentIntent: { id: REFUND_INTENT } } },
+    { label: "金额 0", fields: { amount: 0 } },
+    { label: "金额 -1", fields: { amount: -1 } },
+    { label: "金额 1.5", fields: { amount: 1.5 } },
+    { label: "金额字符串", fields: { amount: "3000" } },
+    { label: "status 不认识", fields: { status: "reversed" } },
+  ])("不可信事件体（$label）：200、不写事件、不告警（验收标准 3）", async ({ fields }) => {
+    const route = await loadRoute();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const response = await post(
+      route,
+      refundEvent("refund.failed", { status: "failed", ...fields }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await state.repo!.listGatewayRefundEvents()).toEqual([]);
+    expect(alert).not.toHaveBeenCalled();
   });
 });
