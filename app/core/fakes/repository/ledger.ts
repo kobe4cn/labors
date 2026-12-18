@@ -396,6 +396,11 @@ export class InMemoryLedgerStore implements LedgerRepository {
           (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
           !this.hasGatewayRecord(entry.id),
       )
-      .map((entry) => ({ id: entry.id, amount: entry.amount, at: entry.at }));
+      .map((entry) => ({
+        id: entry.id,
+        amount: entry.amount,
+        at: entry.at,
+        memo: entry.memo,
+      }));
   }
 }
