@@ -607,6 +607,9 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     // 已标记徽章是 destructive 色调（同 disputed 的风险信号）：文字对了、
     // 状态值传错（配色回落 neutral）也会红。
     expect(section).toContain("bg-destructive-soft");
+    // 徽章外层包一层 self-start（#2174 review）：不被 flex-col 容器的默认
+    // stretch 拉成整行宽，保持和页首状态徽章一样的胶囊宽度。
+    expect(section).toMatch(/<div class="self-start"><span[^>]*>(?:(?!<\/span>).)*>Flagged</s);
     // 记录表四列的表头按 <th> 断言。
     expect(section).toContain(">Action</th>");
     expect(section).toContain(">By</th>");
@@ -653,6 +656,8 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
 
     const section = sectionOf(html, "Bad-faith flag");
     expect(section.split(">Not flagged<").length - 1).toBe(1);
+    // 徽章外层包一层 self-start（#2174 review），不被拉成整行宽。
+    expect(section).toMatch(/<div class="self-start"><span[^>]*>(?:(?!<\/span>).)*>Not flagged</s);
     // 未标记不是风险态：没有 destructive 徽章。
     expect(section).not.toContain("bg-destructive-soft");
     // 空态文案在徽章下面，恰好一次；没有 <th>（没渲染记录表）。

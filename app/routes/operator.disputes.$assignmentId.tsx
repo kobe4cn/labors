@@ -1282,15 +1282,20 @@ export default function OperatorDisputeEvidencePage() {
       <Card>
         <CardTitle>{t(lang, "operator.disputeEvidence.section.badFaith")}</CardTitle>
         <div className="mt-2 flex flex-col gap-2">
-          <StatusBadge
-            status={badFaithActive ? "badFaithFlagged" : "badFaithClear"}
-            label={t(
-              lang,
-              badFaithActive
-                ? "operator.disputeEvidence.badFaith.status.flagged"
-                : "operator.disputeEvidence.badFaith.status.clear",
-            )}
-          />
+          {/* self-start：不被 flex-col 默认的 stretch 拉成整行宽，保持和页首
+              状态徽章一样的胶囊宽度（MASTER.md）；不给整个容器加 items-start，
+              否则记录表也会缩到内容宽。 */}
+          <div className="self-start">
+            <StatusBadge
+              status={badFaithActive ? "badFaithFlagged" : "badFaithClear"}
+              label={t(
+                lang,
+                badFaithActive
+                  ? "operator.disputeEvidence.badFaith.status.flagged"
+                  : "operator.disputeEvidence.badFaith.status.clear",
+              )}
+            />
+          </div>
           {badFaithEvents.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               {t(lang, "operator.disputeEvidence.badFaith.empty")}
