@@ -14231,8 +14231,15 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     const { topUpId } = await seedPendingTopUp(repo, job.id);
     await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
     expect(payments.refunds).toHaveLength(0);
+    // 已 applied 的重投是正常幂等，不是对不上：不打告警（#2068）
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+    try {
+      await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+      expect(error.mock.calls).toEqual([]);
+    } finally {
+      error.mockRestore();
+    }
 
     expect(payments.refunds).toHaveLength(0);
     expect(await marketplace.getLedger()).toHaveLength(4);
@@ -14411,11 +14418,23 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     }
   });
 
-  it("paymentIntentId 与记录不一致：什么都不写（Job、账本、Top-up 全不变）", async () => {
+  it("paymentIntentId 与记录不一致：打一行 topup-intent-mismatch、不退款，什么都不写（Job、账本、Top-up 全不变）", async () => {
     const { marketplace, repo, job } = await seedPaidOpenJob();
     const { topUpId } = await seedPendingTopUp(repo, job.id);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await marketplace.confirmTopUp(topUpId, "pi_other");
+    try {
+      await marketplace.confirmTopUp(topUpId, "pi_other");
+
+      // 整行精确相等：只有 topUpId 与事件的 intentId，不带 Job、地址等
+      expect(error.mock.calls).toEqual([
+        [
+          `[ops-alert] topup-intent-mismatch topUpId=${topUpId} intentId=pi_other`,
+        ],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
 
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(2);
@@ -14429,7 +14448,7 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     ["Job 已被 Grab、事件 PI 与记录不一致", "pending", true],
     ["Top-up 已 void、记录上没有 PI", "void", false],
   ] as const)(
-    "%s：绝不退款（PI 核对在退款判断之前），不抛错，Top-up、Job、账本全不变",
+    "%s：绝不退款（PI 核对在退款判断之前）、打一行 topup-intent-mismatch，不抛错，Top-up、Job、账本全不变",
     async (_case, expectedStatus, withIntent) => {
       const { marketplace, repo, clock, payments, job } =
         await seedPaidOpenJob();
@@ -14461,10 +14480,23 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
       const jobBefore = await marketplace.getJob(job.id);
       const ledgerBefore = await marketplace.getLedger();
       const refundSpy = vi.spyOn(payments, "refund");
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-      await expect(
-        marketplace.confirmTopUp(topUpId, "pi_other"),
-      ).resolves.toBeUndefined();
+      try {
+        await expect(
+          marketplace.confirmTopUp(topUpId, "pi_other"),
+        ).resolves.toBeUndefined();
+
+        // 三种情况（含记录上没有 PI）都按对不上处理：告警恰好一行，
+        // intentId 取事件的 PI（不是记录上的值）
+        expect(error.mock.calls).toEqual([
+          [
+            `[ops-alert] topup-intent-mismatch topUpId=${topUpId} intentId=pi_other`,
+          ],
+        ]);
+      } finally {
+        error.mockRestore();
+      }
 
       expect(refundSpy).not.toHaveBeenCalled();
       const after = await repo.getTopUp(topUpId);
@@ -14477,13 +14509,25 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     },
   );
 
-  it("Top-up 不存在：不抛错、什么都不写", async () => {
+  it("Top-up 不存在：打一行 topup-intent-mismatch、不抛错、什么都不写", async () => {
     const { marketplace, repo, job } = await seedPaidOpenJob();
     const { topUpId } = await seedPendingTopUp(repo, job.id);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await expect(
-      marketplace.confirmTopUp("topup-missing", TOP_UP_INTENT),
-    ).resolves.toBeUndefined();
+    try {
+      await expect(
+        marketplace.confirmTopUp("topup-missing", TOP_UP_INTENT),
+      ).resolves.toBeUndefined();
+
+      expect(error.mock.calls).toEqual([
+        [
+          `[ops-alert] topup-intent-mismatch topUpId=topup-missing intentId=${TOP_UP_INTENT}`,
+        ],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(2);
     expect((await repo.getTopUp(topUpId))?.status).toBe("pending");

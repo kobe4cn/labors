@@ -1129,6 +1129,32 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
     ]);
   });
 
+  it("带 topUpId 的 succeeded、PI 对不上：回 200，打一行 topup-intent-mismatch，Top-up / Job / 账本不变", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.succeeded",
+        jobId,
+        "pi_topup_other",
+        undefined,
+        undefined,
+        topUpId,
+      ),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] topup-intent-mismatch topUpId=${topUpId} intentId=pi_topup_other`,
+    ]);
+    expect((await state.repo!.getJob(jobId))?.price).toBe(10_000);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("pending");
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+  });
+
   it("带 topUpId 的 canceled：回 200，不调 failJobPayment——Job、付款记录、账本、Top-up 都不变，不打告警", async () => {
     const route = await loadRoute();
     const { jobId, topUpId } = await seedOpenJobWithTopUp();
