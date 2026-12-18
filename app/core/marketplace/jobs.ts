@@ -820,6 +820,17 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   ): Promise<void> {
     // 调用方只在事件的 intent 与记录上一致后才走到这里，这里拿到的
     // paymentIntentId 就是这笔 Top-up 的 PI。
+    //
+    // 退款前重读一次 Top-up（#2066 验收）：webhook 没有串行化，同一事件
+    // 的并发重投可能在本次读到 pending 之后先生效。生效把改价与转
+    // applied 放在同一个事务里提交，本次只要读到了涨过的 Job（于是判成
+    // 「价格对不上」），这里重读必然是 applied——已生效的钱绝不能退
+    // （markTopUpRefunded 允许 applied → refunded，挡不住这种情况）；
+    // 已 refunded 的也不再退第二次。
+    const latest = await repo.getTopUp(topUp.id);
+    if (latest?.status === "applied" || latest?.status === "refunded") {
+      return;
+    }
     try {
       const { reference } = await payments.refund({
         paymentIntentId,

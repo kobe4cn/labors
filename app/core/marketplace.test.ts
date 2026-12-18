@@ -14611,6 +14611,37 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     expect(await marketplace.getLedger()).toHaveLength(4);
     expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
   });
+
+  it("并发重投：本次读到 pending 后另一投递先生效、再读 Job 时价格已对不上——不退款，Top-up 保持 applied（#2066 代理验收）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
+    // 本次投递 getTopUp 读到 pending 之后、getJob 之前，另一次投递跑完
+    // 整个生效（Job 涨到 newPrice、Top-up 转 applied）；本次再读 Job
+    // 时「当前价 + 差额 ≠ newPrice」。
+    const realGetJob = repo.getJob.bind(repo);
+    let raced = false;
+    const getJob = vi.spyOn(repo, "getJob").mockImplementation(async (id) => {
+      if (!raced) {
+        raced = true;
+        await marketplace.confirmTopUp(topUpId, paymentIntentId);
+      }
+      return realGetJob(id);
+    });
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    getJob.mockRestore();
+    expect(raced).toBe(true);
+    expect(payments.refunds).toHaveLength(0);
+    expect((await marketplace.getJob(job.id))?.price).toBe(12_000);
+    expect(await marketplace.getLedger()).toHaveLength(4);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
+  });
 });
 
 describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回 open（#859，#519 决定 A）", () => {
