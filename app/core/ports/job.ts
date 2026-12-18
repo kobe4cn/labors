@@ -247,8 +247,8 @@ export interface JobFundingSource {
   amount: Cents;
   /**
    * 生效时间：Top-up 取 updated_at（转 applied 只有
-   * applyTopUpPriceChange 一条路径，它写 updated_at，不另设列）；首次
-   * 付款取付款记录的 createdAt。
+   * applyTopUpPriceChange 一条路径，它把调用方传的 appliedAt 写进
+   * updated_at，不另设列）；首次付款取付款记录的 createdAt。
    */
   effectiveAt: Date;
   /** 已退的金额：gateway_refunds 与 gateway_refund_parts 记在这笔 PI 上的合计。 */
@@ -501,11 +501,19 @@ export interface JobRepository {
    * variation、已转过）时返回 undefined，价格、账本、Top-up 都不变，
    * 可从原状态重做。记账写入失败时整个事务回滚。到账时已不能生效的
    * 退款由调用方用 markTopUpRefunded 处理（#1987）。
+   *
+   * appliedAt 是生效时间，写进 top_ups.updated_at（转 applied 只此一
+   * 条路径，不另设列），getJobFundingSources 的 top_up 来源拿它当
+   * effectiveAt。调用方传注入时钟的当前时刻，与同一事务里账本分录的
+   * at 取自同一次读时钟：退款派发按「effectiveAt <= 分录 at」筛每条
+   * 分录可用的来源，分录产生后来源集合不再变，重试之间的幂等键才稳
+   * 定（#2087 review）。写宿主机时间的话两边时钟不同源，没法比较。
    */
   applyTopUpPriceChange(
     topUpId: string,
     expected: { status: "open"; price: Cents },
     entries: NewLedgerEntry[],
+    appliedAt: Date,
   ): Promise<Job | undefined>;
   /**
    * 按一组 jobId 一次查出每个 Job 的资金来源（#2043，ADR 0018）：首次
