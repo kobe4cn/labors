@@ -952,7 +952,14 @@ function autoGrabConfigFromRow(row: AutoGrabConfigRow): AutoGrabConfig {
 
 /** job_open_phases 行到 JobOpenPhase 的映射（#735）。 */
 function jobOpenPhaseFromRow(row: JobOpenPhaseRow): JobOpenPhase {
-  return { favoriteUntil: row.favoriteUntil, priorityUntil: row.priorityUntil };
+  const phase: JobOpenPhase = {
+    favoriteUntil: row.favoriteUntil,
+    priorityUntil: row.priorityUntil,
+  };
+  // starts_at 为 NULL（旧行、没写它的调用方）时不放这个键：现有 toEqual
+  // 断言不因多出 startsAt: undefined 而失败（键值为 undefined 的键仍算存在）。
+  if (row.startsAt !== null) phase.startsAt = row.startsAt;
+  return phase;
 }
 
 /** requester_worker_marks 行到 RequesterMark 的映射（#735）。 */
@@ -4137,14 +4144,22 @@ export class PostgresRepository implements Repository {
 
   async saveJobOpenPhase(jobId: string, phase: JobOpenPhase): Promise<void> {
     // 按 jobId 覆盖（每张 Job 至多一条，写法同 saveWorkerProfile 的 upsert）。
+    // startsAt 在 insert 和 onConflict 的 set 里都显式写 ?? null：
+    // 不带的 phase 覆盖保存时要把旧值清成 NULL（覆盖写语义不变）。
     await this.db
       .insert(schema.jobOpenPhases)
-      .values({ jobId, ...phase })
+      .values({
+        jobId,
+        favoriteUntil: phase.favoriteUntil,
+        priorityUntil: phase.priorityUntil,
+        startsAt: phase.startsAt ?? null,
+      })
       .onConflictDoUpdate({
         target: schema.jobOpenPhases.jobId,
         set: {
           favoriteUntil: phase.favoriteUntil,
           priorityUntil: phase.priorityUntil,
+          startsAt: phase.startsAt ?? null,
         },
       });
   }
