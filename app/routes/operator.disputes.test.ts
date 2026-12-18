@@ -322,6 +322,8 @@ describe("/operator/disputes loader：行接线", () => {
         assignmentId,
         title: "Steam-clean lounge carpet",
         status: "disputed",
+        // 没有打回、没有 Dispute 记录（#1351）：来源归「其他」。
+        origin: "other",
       },
     ]);
   });
@@ -436,6 +438,8 @@ describe("/operator/disputes loader：行接线", () => {
         assignmentId,
         title: "Steam-clean lounge carpet",
         status: "disputed",
+        // 没有打回、没有 Dispute 记录（#1351）：来源归「其他」。
+        origin: "other",
       },
       {
         phase: "warranty",

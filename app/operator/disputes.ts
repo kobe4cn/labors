@@ -20,6 +20,48 @@ export interface AcceptanceDisputeRow {
   /** Job 标题，取不到时回落 jobId（Job 已删等脏数据不能让整页 500）。 */
   title: string;
   status: AssignmentStatus;
+  /** 进 Dispute 的来源（#1351），见 disputeOrigin。 */
+  origin: DisputeOrigin;
+}
+
+/**
+ * Acceptance 阶段 Dispute 的来源（#1351，#1296 决定 3A）：「Rework 后交
+ * 终裁」、「两次打回自动进 Dispute」、其余（Worker 发起、一次打回后 48h
+ * 自动）归「其他」，不混进前两类。
+ */
+export type DisputeOrigin = "escalated" | "twoRejections" | "other";
+
+/**
+ * 按 Assignment 与 Dispute 记录判断来源（纯函数，数据都来自列表已查的
+ * listAssignments / listAll，不加查库）：
+ * - escalatedAt 有值（#1349 起交终裁留痕），或老数据里 disputed 且有
+ *   reworkOrderedAt（#1349 之前交终裁没留痕，迁移不回填）→ escalated；
+ * - 打回 ≥ 2、没有 Rework、也不是 Worker 发起（raisedBy 只由 Worker 的
+ *   recordRaise 写入）→ twoRejections；
+ * - 其余 → other。record 可能是 undefined（第二次打回自动进 disputed、
+ *   还没人建记录，seed-demo 的 disputed 单也是这样）。
+ * Rework 已下达、还没交终裁的行（rejected / evidenceSubmitted 等返工）
+ * 有 reworkOrderedAt，按票面规则不算两次打回，归 other。
+ */
+export function disputeOrigin(
+  assignment: Pick<Assignment, "status" | "rejections">,
+  record: DisputeRecord | undefined,
+): DisputeOrigin {
+  if (record?.escalatedAt !== undefined) return "escalated";
+  if (
+    assignment.status === "disputed" &&
+    record?.reworkOrderedAt !== undefined
+  ) {
+    return "escalated";
+  }
+  if (
+    assignment.rejections.length >= 2 &&
+    record?.reworkOrderedAt === undefined &&
+    record?.raisedBy === undefined
+  ) {
+    return "twoRejections";
+  }
+  return "other";
 }
 
 /**
@@ -68,6 +110,7 @@ export function selectDisputeRows(
       jobId: assignment.jobId,
       title: titles.get(assignment.jobId) ?? assignment.jobId,
       status: assignment.status,
+      origin: disputeOrigin(assignment, record),
     });
   }
   return rows;

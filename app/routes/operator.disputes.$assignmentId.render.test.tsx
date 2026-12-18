@@ -437,6 +437,44 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html.match(/>On my way.</g)).toHaveLength(1);
   });
 
+  // 多行 Dispute 说明（#1375）：说明区块里承载文本的 <p> 原样带 \n 且有
+  // whitespace-pre-line（去掉 class 就变红）；先断言文本在整页恰好一次。
+  it("Dispute 说明多行、没有译文：说明区块里原文按分行渲染（whitespace-pre-line + \\n）", () => {
+    const html = renderPage({
+      ...FULL,
+      dispute: { ...FULL.dispute!, statement: "Line one\nLine two" },
+    });
+
+    expect(html.split("Line one\nLine two").length - 1).toBe(1);
+    const section = sectionOf(html, "Dispute statement");
+    expect(section).toContain(
+      '<p class="whitespace-pre-line">Line one\nLine two</p>',
+    );
+  });
+
+  it("Dispute 说明多行、有译文（zh-CN）：译文与展开区里的原文都按分行渲染", () => {
+    const html = renderPage({
+      ...FULL,
+      lang: "zh-CN",
+      dispute: {
+        ...FULL.dispute!,
+        statement: "Line one\nLine two",
+        translatedStatement: "第一行\n第二行",
+      },
+    });
+
+    expect(html.split("第一行\n第二行").length - 1).toBe(1);
+    expect(html.split("Line one\nLine two").length - 1).toBe(1);
+    const section = sectionOf(html, "Dispute 说明");
+    expect(section).toContain(
+      '<p class="whitespace-pre-line">第一行\n第二行</p>',
+    );
+    const details = section.slice(section.indexOf("<details"));
+    expect(details).toContain(
+      '<p class="mt-1 whitespace-pre-line">Line one\nLine two</p>',
+    );
+  });
+
   it("Variation 显示金额、状态名与说明", () => {
     const html = renderPage(FULL);
 
@@ -1148,6 +1186,147 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(section.split('role="alert"').length - 1).toBe(1);
+  });
+});
+
+// 「恶意发起」勾选框与理由框（#1323，GLOSSARY「Bad-faith Flag」）：只随
+// 资金类裁决出现；勾选状态经 echo 的 badFaithChecked 回填，理由文本不回填
+//（留在服务器侧的只有不合法输入）。真正的提交门禁在 action（见同目录
+// .test.ts 的 #1323 describe），这里锁页面结构。
+describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
+  const EN_LABEL = "Flag the requester for bad faith";
+  const EN_REASON = "Reason for the bad-faith flag";
+
+  it("未选裁决：勾选框、理由框与帮助文案都不出现", () => {
+    const html = renderPage(submittableData("en"));
+    const section = sectionOf(html, "Ruling status");
+
+    // 先断言表单存在，否定断言才有定位（#1101）。
+    expect(section).toContain(">Ruling</legend>");
+    expect(section).not.toContain('name="badFaith"');
+    expect(section).not.toContain(EN_LABEL);
+    expect(section).not.toContain(EN_REASON);
+  });
+
+  it("选了 Rework（409 回填）：勾选框不出现（flag 只随资金类裁决写）", () => {
+    const html = renderPage(escalatedAfterReworkData("en"), {
+      error: "conflict",
+      echo: { intent: "rework", workerPercent: "", badFaithChecked: false },
+    });
+    const section = sectionOf(html, "Ruling status");
+
+    // 先断言表单在（三个资金类 radio），echo 的 rework 在这里没有对应
+    // 选项、不该带出任何勾选。
+    expect(section).toContain(">Ruling</legend>");
+    expect(section).not.toContain("checked=");
+    expect(section).not.toContain('name="badFaith"');
+    expect(section).not.toContain(EN_LABEL);
+  });
+
+  it("资金类选中（409 回填，未勾选）：勾选框未勾选、帮助文案出现，理由框不下发", () => {
+    const html = renderPage(submittableData("en"), {
+      error: "conflict",
+      echo: { intent: "payWorker", workerPercent: "", badFaithChecked: false },
+    });
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toMatch(/<input type="checkbox"[^>]*name="badFaith"/);
+    expect(section).toContain(`>${EN_LABEL}</span>`);
+    expect(section).toContain(
+      "Records a bad-faith flag against this requester.",
+    );
+    expect(section).not.toContain('name="badFaithReason"');
+    // 未勾选的是 checkbox 本身（radio 的 echo 回填自带 checked=""）。
+    expect(section).not.toMatch(/<input type="checkbox"[^>]*checked=/);
+  });
+
+  it("勾选回填（echo badFaithChecked: true）：勾选框 checked，理由框带 label、帮助与 500 上限", () => {
+    const html = renderPage(submittableData("en"), {
+      error: "conflict",
+      echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+    });
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toMatch(
+      /<input type="checkbox"[^>]*name="badFaith"[^>]*checked=""/,
+    );
+    expect(section).toMatch(/name="badFaithReason"/);
+    expect(section).toContain(`>${EN_REASON}</label>`);
+    expect(section).toContain(
+      "Plain text, at most 500 characters, no tabs or line breaks.",
+    );
+    expect(section).toMatch(/maxLength="500"/);
+  });
+
+  it("旧形状 echo（无 badFaithChecked 键）：按未勾选回填，理由框不下发", () => {
+    const html = renderPage(submittableData("en"), {
+      error: "conflict",
+      echo: { intent: "split", workerPercent: "30" },
+    });
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toMatch(/<input type="checkbox"[^>]*name="badFaith"/);
+    expect(section).not.toMatch(/<input type="checkbox"[^>]*checked=/);
+    expect(section).not.toContain('name="badFaithReason"');
+  });
+
+  it("勾选了但没填理由（400 回填）：理由框就近报错且 aria-invalid，勾选保持", () => {
+    const html = renderPage(submittableData("en"), {
+      error: "badFaithReasonRequired",
+      echo: {
+        intent: "refundRequester",
+        workerPercent: "",
+        badFaithChecked: true,
+      },
+    });
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toContain("Enter the reason for the bad-faith flag.");
+    expect(section).toMatch(/<textarea[^>]*name="badFaithReason"/);
+    expect(section.split('aria-invalid="true"').length - 1).toBe(1);
+    expect(section).toMatch(
+      /<input type="checkbox"[^>]*name="badFaith"[^>]*checked=""/,
+    );
+  });
+
+  it("理由不合法（400 回填）：报字符或过长错误，勾选保持", () => {
+    const html = renderPage(submittableData("en"), {
+      error: "badFaithReasonInvalid",
+      echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+    });
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toContain(
+      "The reason contains characters that are not allowed or is too long.",
+    );
+    expect(section).toMatch(
+      /<input type="checkbox"[^>]*name="badFaith"[^>]*checked=""/,
+    );
+  });
+
+  it("zh-CN：勾选框、理由框与两条错误文案按译名出现", () => {
+    const required = renderPage(submittableData("zh-CN"), {
+      error: "badFaithReasonRequired",
+      echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+    });
+    const requiredSection = sectionOf(required, "裁决状态");
+    expect(requiredSection).toContain(">标记恶意发起</span>");
+    expect(requiredSection).toContain(
+      "给这单的发单方记一条恶意发起标记。理由只作审计记录，不展示给工人和发单方。",
+    );
+    expect(requiredSection).toContain(">恶意发起理由</label>");
+    expect(requiredSection).toContain(
+      "纯文本，最多 500 字，不能含制表符或换行。",
+    );
+    expect(requiredSection).toContain("勾选了恶意发起就必须填写理由。");
+
+    const invalid = renderPage(submittableData("zh-CN"), {
+      error: "badFaithReasonInvalid",
+      echo: { intent: "split", workerPercent: "30", badFaithChecked: true },
+    });
+    expect(sectionOf(invalid, "裁决状态")).toContain(
+      "理由包含不允许的字符或过长。",
+    );
   });
 });
 

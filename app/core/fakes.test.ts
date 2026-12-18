@@ -626,6 +626,7 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
         reason: "Tier: senior, weekly reward",
         operatorId: "operator-1",
         at: new Date("2026-01-05T08:00:00.000Z"),
+        idempotencyKey: null,
       }),
     ).rejects.toThrow(/ledger append failed/);
     expect(await repo.listLedgerEntries()).toEqual([]);
@@ -638,6 +639,7 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
       reason: "Tier: senior, weekly reward",
       operatorId: "operator-1",
       at: new Date("2026-01-05T08:00:00.000Z"),
+      idempotencyKey: null,
     });
     expect(await repo.listLedgerEntries()).toHaveLength(1);
     expect(await repo.listAdditionalBonuses()).toHaveLength(1);
@@ -646,7 +648,7 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
   // 幂等键查重（#1222）：契约测不了 Bonus 记录条数（port 上没有读取
   // 接口），这里用 fake 专用的 listAdditionalBonuses 断言；PG 侧在
   // app/db/postgres-repository.test.ts 用 bonusRowCount 做同样断言。
-  it("recordAdditionalBonus 同一 idempotencyKey 第二次抛 AdditionalBonusDuplicateError；不带键互不冲突", async () => {
+  it("recordAdditionalBonus 同一 idempotencyKey 第二次抛 AdditionalBonusDuplicateError；null 互不冲突；listAdditionalBonuses 读出的记录都带 idempotencyKey", async () => {
     const repo = new InMemoryRepository();
     const base = {
       workerId: "worker-1",
@@ -664,16 +666,34 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
     expect(await repo.listAdditionalBonuses()).toHaveLength(1);
     expect(await repo.listLedgerEntries()).toHaveLength(1);
 
-    // 不带键（undefined / null）互不冲突，各记一笔；不带键的记录不出现
-    // idempotencyKey 属性（与 PG 行映射一致，契约的 toEqual 依赖它）
-    await repo.recordAdditionalBonus({ ...base, idempotencyKey: undefined });
+    // 键为 null 的两笔互不冲突，各记一笔
+    await repo.recordAdditionalBonus({ ...base, idempotencyKey: null });
     await repo.recordAdditionalBonus({ ...base, idempotencyKey: null });
     const bonuses = await repo.listAdditionalBonuses();
-    expect(bonuses).toHaveLength(3);
-    // 只有带键的第一条有属性
-    expect(bonuses.slice(1).map((b) => "idempotencyKey" in b)).toEqual([
-      false,
-      false,
+    // 读出的记录总带属性（#1281）：带键的是那个键，null 写入的是 null
+    expect(bonuses.map((b) => b.idempotencyKey)).toEqual([
+      "bonus-2026-W51-worker",
+      null,
+      null,
+    ]);
+  });
+
+  // #2156 代理验收补充：绕过类型传 undefined 时，fake 和 PG 写入处的
+  // `?? null` 一样归一成 null，不存成 undefined。
+  it("recordAdditionalBonus 绕过类型传 undefined：返回值和读出的记录都是 idempotencyKey: null", async () => {
+    const repo = new InMemoryRepository();
+    const { bonus } = await repo.recordAdditionalBonus({
+      workerId: "worker-1",
+      amount: 4_500,
+      reason: "Tier: senior, weekly reward",
+      operatorId: "operator-1",
+      at: new Date("2026-01-05T08:00:00.000Z"),
+      idempotencyKey: undefined as unknown as null,
+    });
+
+    expect(bonus).toHaveProperty("idempotencyKey", null);
+    expect(await repo.listAdditionalBonuses()).toEqual([
+      expect.objectContaining({ idempotencyKey: null }),
     ]);
   });
 

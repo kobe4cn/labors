@@ -88,6 +88,37 @@ describe("TranslatedText", () => {
     expect(html.indexOf("花园整理")).toBeLessThan(html.indexOf("割草并运走"));
   });
 
+  // 多行（#1375）：承载正文的 <p> 原样带 \n 且有 whitespace-pre-line，
+  // 浏览器才会分行显示；按「class + 文本」整段匹配，去掉 class 就变红。
+  it("多行、没有译文：原文 <p> 保留换行且带 whitespace-pre-line，恰好一次", () => {
+    const html = renderToStaticMarkup(
+      <TranslatedText lang="en" original={"Line one\nLine two"} />,
+    );
+
+    expect(html.split("Line one\nLine two").length - 1).toBe(1);
+    expect(html).toBe('<p class="whitespace-pre-line">Line one\nLine two</p>');
+  });
+
+  it("多行、有译文：译文 <p> 和展开区里的原文 <p> 都保留换行且带 whitespace-pre-line", () => {
+    const html = renderToStaticMarkup(
+      <TranslatedText
+        lang="en"
+        original={"第一行\n第二行"}
+        translated={"Line one\nLine two"}
+      />,
+    );
+
+    expect(html.split("Line one\nLine two").length - 1).toBe(1);
+    expect(html).toContain(
+      '<p class="whitespace-pre-line">Line one\nLine two</p>',
+    );
+    expect(html.split("第一行\n第二行").length - 1).toBe(1);
+    const details = html.slice(html.indexOf("<details"));
+    expect(details).toContain(
+      '<p class="mt-1 whitespace-pre-line">第一行\n第二行</p>',
+    );
+  });
+
   it("zh-CN：标记与 summary 用中文字典文案", () => {
     const html = renderToStaticMarkup(
       <TranslatedText lang="zh-CN" original="Hello" translated="你好" />,

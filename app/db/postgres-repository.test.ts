@@ -5914,6 +5914,7 @@ describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
       reason: "Tier: senior, weekly reward",
       operatorId,
       at: new Date("2026-01-05T08:00:00.000Z"),
+      idempotencyKey: null,
     };
   }
 
@@ -5963,8 +5964,8 @@ describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
   });
 
   // 幂等键（#1222）：重复键第二笔整体回滚（唯一索引拒绝），Bonus 记录
-  // 条数用 port 外的 SQL 数（契约测不了）；不带键互不冲突。
-  it("③ 同一 idempotencyKey 第二次抛 AdditionalBonusDuplicateError：记录与账本都不多；不带键互不冲突", async () => {
+  // 条数用 port 外的 SQL 数（契约测不了）；键为 null 互不冲突。
+  it("③ 同一 idempotencyKey 第二次抛 AdditionalBonusDuplicateError：记录与账本都不多；键为 null 互不冲突、读出 null", async () => {
     const key = "bonus-2026-W51-worker";
     const first = await repo.recordAdditionalBonus({
       ...newBonus(),
@@ -5973,17 +5974,18 @@ describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
     await expect(
       repo.recordAdditionalBonus({ ...newBonus(), idempotencyKey: key }),
     ).rejects.toBeInstanceOf(AdditionalBonusDuplicateError);
+    expect(first.bonus.idempotencyKey).toBe(key);
     expect(await bonusRowCount()).toBe(1);
     const entries = await repo.listLedgerEntries();
     expect(entries).toHaveLength(1);
     expect(entries[0].memo).toBe(`additional-bonus:${first.bonus.id}`);
 
-    await repo.recordAdditionalBonus({
-      ...newBonus(),
-      idempotencyKey: undefined,
-    });
-    await repo.recordAdditionalBonus({ ...newBonus(), idempotencyKey: null });
+    const nullA = await repo.recordAdditionalBonus(newBonus());
+    const nullB = await repo.recordAdditionalBonus(newBonus());
     expect(await bonusRowCount()).toBe(3);
+    // 行映射总带属性（#1281）：null 列读出 null，不是缺属性
+    expect(nullA.bonus).toHaveProperty("idempotencyKey", null);
+    expect(nullB.bonus).toHaveProperty("idempotencyKey", null);
   });
 });
 
@@ -9626,6 +9628,137 @@ describePg("PostgresDisputeStore（#423）", () => {
         (e) => e.action,
       ),
     ).toEqual(["flag"]);
+  });
+
+  // badFaithFlagEventsFor（#1399，#1322 验收标准 3 后半句）：契约用例只
+  // 看返回结果，这里 spy 连接池锁住「一次调用只发一条 SQL」，再把这条
+  // SQL 原样送 EXPLAIN，锁住计划走 (requester_id, seq) 索引、没有
+  // Seq Scan 与 Sort——证据页每个请求查一次，不随事件表变大退化成全表
+  // 扫。仓库第一条 EXPLAIN 用例：#1322 实测只关 enable_seqscan 时小表
+  // 走 Sort + Bitmap Heap Scan，必须连 enable_bitmapscan 一起关。
+
+  /** 从 spy 记录里按运行时形状取出 SQL 文本与参数：pg 驱动对 select 调
+   *  的是 query(config, params)，config.text 是占位符形式的 SQL；rowMode、
+   *  types 是驱动配置，不带去 EXPLAIN。pool.query 重载多、mock.calls 推
+   *  不出类型，这里不用 as 断言，形状不对就抛错。 */
+  function sqlAndValuesOf(call: unknown[]): {
+    text: string;
+    values: unknown[];
+  } {
+    const [config, values] = call;
+    if (
+      typeof config !== "object" ||
+      config === null ||
+      !("text" in config) ||
+      typeof config.text !== "string"
+    ) {
+      throw new Error(
+        `spy 记录不是 query(config, params) 形状：${JSON.stringify(config)}`,
+      );
+    }
+    if (!Array.isArray(values)) {
+      throw new Error("spy 记录缺第 2 个实参（参数数组）");
+    }
+    return { text: config.text, values };
+  }
+
+  /** 递归收集 EXPLAIN 计划每个节点的 Node Type 与 Index Name。 */
+  function collectPlanNodes(
+    node: unknown,
+    nodeTypes: string[],
+    indexNames: string[],
+  ): void {
+    if (
+      typeof node !== "object" ||
+      node === null ||
+      !("Node Type" in node) ||
+      typeof node["Node Type"] !== "string"
+    ) {
+      throw new Error(`查询计划节点缺 Node Type：${JSON.stringify(node)}`);
+    }
+    nodeTypes.push(node["Node Type"]);
+    if ("Index Name" in node && typeof node["Index Name"] === "string") {
+      indexNames.push(node["Index Name"]);
+    }
+    if ("Plans" in node && Array.isArray(node.Plans)) {
+      for (const child of node.Plans) {
+        collectPlanNodes(child, nodeTypes, indexNames);
+      }
+    }
+  }
+
+  it("badFaithFlagEventsFor：一次调用只发一条 SQL，EXPLAIN 计划走 requester_id_seq 索引、无 Seq Scan 与 Sort（#1399）", async () => {
+    // 表里先有规模：300 条别的 Requester 的噪声事件（表不设外键，直接
+    // SQL 种）。真数据量下 pkey 全索引扫 + 过滤的成本远高于复合索引，
+    // 计划选择才稳定——只有 2 行的小表上规划器会在两个索引之间摇摆，
+    // 全量跑时踩过：pkey 扫同样无 Sort，索引名断言却对不上。
+    await pool.query(
+      `INSERT INTO bad_faith_flag_events (requester_id, action, operator_id, reason, at)
+       SELECT 'requester-noise-' || g, 'flag', 'operator-noise', '噪音事件', $1
+       FROM generate_series(1, 300) AS g`,
+      [DISPUTE_NOW],
+    );
+    // 种子数据在 spy 之前写好：同一个 Requester 两次裁决，两条 flag 事件
+    await flagOf("plan-1", "requester-plan");
+    await flagOf("plan-2", "requester-plan");
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE bad_faith_flag_events");
+    const query = vi.spyOn(pool, "query");
+    let sql: { text: string; values: unknown[] } | undefined;
+    try {
+      const events = await store.badFaithFlagEventsFor("requester-plan");
+      // mockRestore 会清掉调用记录：次数与 SQL、参数都得先取
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      sql = sqlAndValuesOf(call);
+      // 返回值就是种进去的事件，按发生顺序（seq 升序）排列
+      expect(events.map((event) => event.action)).toEqual(["flag", "flag"]);
+      expect(events.map((event) => event.assignmentId)).toEqual([
+        "assignment-plan-1",
+        "assignment-plan-2",
+      ]);
+      expect(events.map((event) => event.requesterId)).toEqual([
+        "requester-plan",
+        "requester-plan",
+      ]);
+    } finally {
+      query.mockRestore();
+    }
+    assert(sql !== undefined);
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      await client.query("SET LOCAL enable_bitmapscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      // EXPLAIN (FORMAT JSON) 顶层是数组，根节点在元素的 Plan 键里
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames);
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+    // 否定断言之前先断言索引名确实出现：计划坏了（比如全表扫）不能让
+    // 「没有 Seq Scan / Sort」空过
+    expect(indexNames).toContain("bad_faith_flag_events_requester_id_seq_idx");
+    expect(nodeTypes).not.toContain("Seq Scan");
+    expect(nodeTypes).not.toContain("Sort");
   });
 });
 
