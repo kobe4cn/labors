@@ -36,6 +36,8 @@ import type {
   CreateCategoryResult,
   CreateCredentialTypeResult,
   CredentialType,
+  ExternalRefundRegistration,
+  ExternalRefundRegistrationResult,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
@@ -58,6 +60,7 @@ import type {
   PayoutLineResult,
   Rating,
   RatingSide,
+  RegistrableRefundEntry,
   Rejection,
   Repository,
   SystemState,
@@ -2680,7 +2683,10 @@ export class PostgresRepository implements Repository {
   }
 
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
-    // 两张表各查一次再合并：差额记录与退款记录都可能单独存在（#1036）
+    // 三路再合并：差额记录与退款记录都可能单独存在（#1036）；拆分路径
+    // 只写 parts，合计到分录金额的也算已处理（#2088）——parts 那路按
+    // 分录聚合后和 ledger_entries 的金额比，分录查无的比不出来、不进
+    // 集合。三条都是全表聚合，查询次数不随分录数增长（#1101）
     const refunded = await this.db
       .select({ ledgerEntryId: schema.gatewayRefunds.ledgerEntryId })
       .from(schema.gatewayRefunds);
@@ -2689,8 +2695,26 @@ export class PostgresRepository implements Repository {
         ledgerEntryId: schema.gatewayRefundShortfalls.ledgerEntryId,
       })
       .from(schema.gatewayRefundShortfalls);
+    const partsFull = await this.db
+      .select({ ledgerEntryId: schema.gatewayRefundParts.ledgerEntryId })
+      .from(schema.gatewayRefundParts)
+      .innerJoin(
+        schema.ledgerEntries,
+        eq(schema.ledgerEntries.id, schema.gatewayRefundParts.ledgerEntryId),
+      )
+      .groupBy(
+        schema.gatewayRefundParts.ledgerEntryId,
+        // id 是主键、amount 函数依赖于它，但 PG 只对分组列本身的表推断
+        // 函数依赖，跨表的要一起列进 GROUP BY
+        schema.ledgerEntries.amount,
+      )
+      .having(
+        sql`sum(${schema.gatewayRefundParts.amount}) >= ${schema.ledgerEntries.amount}`,
+      );
     return new Set(
-      [...refunded, ...shortfalls].map((row) => row.ledgerEntryId),
+      [...refunded, ...shortfalls, ...partsFull].map(
+        (row) => row.ledgerEntryId,
+      ),
     );
   }
 
@@ -2865,6 +2889,118 @@ export class PostgresRepository implements Repository {
         asc(schema.gatewayRefundParts.paymentIntentId),
       );
     return rows.map(gatewayRefundPartFromRow);
+  }
+
+  async registerExternalRefund(
+    input: ExternalRefundRegistration,
+  ): Promise<ExternalRefundRegistrationResult> {
+    // 先在事务里逐项查冲突再插入（普通 INSERT，不用 ON CONFLICT DO
+    // NOTHING——那是派发规则的幂等语义，这里冲突要报出来）。并发时两边
+    // 都可能先查过：后到的那边撞 refund_id 唯一约束或 gateway_refunds
+    // 主键，事务整体回滚，同样映射成两种结果，不冒成 500。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const takenByRegistration = await tx
+          .select({ id: schema.gatewayRefundRegistrations.id })
+          .from(schema.gatewayRefundRegistrations)
+          .where(eq(schema.gatewayRefundRegistrations.refundId, input.refundId))
+          .limit(1);
+        const takenByDispatch = await tx
+          .select({ id: schema.gatewayRefunds.ledgerEntryId })
+          .from(schema.gatewayRefunds)
+          .where(eq(schema.gatewayRefunds.reference, input.refundId))
+          .limit(1);
+        // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts
+        const takenBySplit = await tx
+          .select({ id: schema.gatewayRefundParts.ledgerEntryId })
+          .from(schema.gatewayRefundParts)
+          .where(eq(schema.gatewayRefundParts.reference, input.refundId))
+          .limit(1);
+        if (
+          takenByRegistration.length > 0 ||
+          takenByDispatch.length > 0 ||
+          takenBySplit.length > 0
+        ) {
+          return { ok: false, reason: "duplicateRefundId" } as const;
+        }
+        const recorded = await tx.execute(sql`
+          select 1 from ${schema.gatewayRefunds}
+            where ${schema.gatewayRefunds.ledgerEntryId} = ${input.ledgerEntryId}
+          union all
+          select 1 from ${schema.gatewayRefundShortfalls}
+            where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${input.ledgerEntryId}
+          union all
+          select 1 from ${schema.gatewayRefundParts}
+            where ${schema.gatewayRefundParts.ledgerEntryId} = ${input.ledgerEntryId}
+          limit 1
+        `);
+        if (recorded.rows.length > 0) {
+          return { ok: false, reason: "alreadyRecorded" } as const;
+        }
+        await tx.insert(schema.gatewayRefundRegistrations).values({
+          id: crypto.randomUUID(),
+          ledgerEntryId: input.ledgerEntryId,
+          jobId: input.jobId,
+          paymentIntentId: input.paymentIntentId,
+          amount: input.amount,
+          refundId: input.refundId,
+          reason: input.reason,
+          operatorId: input.operatorId,
+          at: input.at,
+        });
+        await tx.insert(schema.gatewayRefunds).values({
+          ledgerEntryId: input.ledgerEntryId,
+          jobId: input.jobId,
+          paymentIntentId: input.paymentIntentId,
+          amount: input.amount,
+          reference: input.refundId,
+          createdAt: input.at,
+        });
+        return { ok: true } as const;
+      });
+    } catch (error) {
+      if (
+        isUniqueViolationOn(
+          error,
+          "gateway_refund_registrations_refund_id_unique",
+        )
+      ) {
+        return { ok: false, reason: "duplicateRefundId" };
+      }
+      if (isUniqueViolationOn(error, "gateway_refunds_pkey")) {
+        return { ok: false, reason: "alreadyRecorded" };
+      }
+      // 其他写库错误（如分录不存在撞外键）的 message / stack 带着全部查询
+      // 参数，其中有 Operator 填的 reason——剥掉，#1307 的红线。
+      throw redactedDbError("registerExternalRefund", error);
+    }
+  }
+
+  async listRegistrableRefundEntries(
+    jobId: string,
+  ): Promise<RegistrableRefundEntry[]> {
+    // 非法形状的 id 按查无处理、不发 SQL（含 NUL 的串会让 PG 抛 500）
+    if (!isPlausibleId(jobId)) {
+      return [];
+    }
+    // 一条 SQL（#1101）：按 job_id 过滤账本，三张记录表用 NOT EXISTS
+    // 按主键 / 外键列排除，查库次数不随全表数据量增长。
+    const entries = schema.ledgerEntries;
+    const rows = await this.db
+      .select({ id: entries.id, amount: entries.amount, at: entries.at })
+      .from(entries)
+      .where(
+        and(
+          eq(entries.jobId, jobId),
+          sql`${entries.toAccount} like 'REQUESTER:%'`,
+          or(sql`${entries.fromAccount} like 'SECURED:%'`, eq(entries.fromAccount, "FEE")),
+          sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id})`,
+          sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
+          sql`not exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id})`,
+        ),
+      )
+      .orderBy(entries.seq);
+    return rows;
   }
 
   async recordRecoveryAction(

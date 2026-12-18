@@ -9,10 +9,13 @@ import {
 import { isPlausibleId } from "../../ids";
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type {
+  ExternalRefundRegistration,
+  ExternalRefundRegistrationResult,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   LedgerRepository,
+  RegistrableRefundEntry,
 } from "../../ports";
 import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
 
@@ -161,10 +164,32 @@ export class InMemoryLedgerStore implements LedgerRepository {
   protected readonly gatewayRefunds = new Map<string, GatewayRefundRecord>();
 
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
-    return new Set([
+    const ids = new Set([
       ...this.gatewayRefunds.keys(),
       ...this.gatewayRefundShortfalls.keys(),
     ]);
+    // parts 合计到分录金额的也算已处理（#2088）：拆分路径只写 parts，
+    // 满额即整条完成。分录在账本里查无（比不了金额）时不进集合
+    const partsByEntry = new Map<string, number>();
+    for (const part of this.gatewayRefundParts.values()) {
+      partsByEntry.set(
+        part.ledgerEntryId,
+        (partsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
+      );
+    }
+    if (partsByEntry.size > 0) {
+      for (const entry of this.ledger) {
+        // 防御：PG 里 amount 非空、parts 有外键指向分录，这两种都不会出现；
+        // InMemory 的类型允许 null，比不了就不算满额
+        if (
+          entry.amount !== null &&
+          (partsByEntry.get(entry.id) ?? 0) >= entry.amount
+        ) {
+          ids.add(entry.id);
+        }
+      }
+    }
+    return ids;
   }
 
   async listGatewayRefunds(): Promise<GatewayRefundRecord[]> {
@@ -249,5 +274,70 @@ export class InMemoryLedgerStore implements LedgerRepository {
     return [...this.gatewayRefundParts.values()].filter((record) =>
       ids.has(record.jobId),
     );
+  }
+
+  /** 网关外退款登记（gateway_refund_registrations 的内存版，#1995）。 */
+  protected readonly externalRefundRegistrations: ExternalRefundRegistration[] =
+    [];
+
+  /** 分录在退款、差额、拆分三处任一处有记录（与 PG 同口径）。 */
+  private hasGatewayRecord(ledgerEntryId: string): boolean {
+    return (
+      this.gatewayRefunds.has(ledgerEntryId) ||
+      this.gatewayRefundShortfalls.has(ledgerEntryId) ||
+      [...this.gatewayRefundParts.values()].some(
+        (part) => part.ledgerEntryId === ledgerEntryId,
+      )
+    );
+  }
+
+  async registerExternalRefund(
+    input: ExternalRefundRegistration,
+  ): Promise<ExternalRefundRegistrationResult> {
+    // 判断顺序与 PG 一致：先退款号、再分录；全部判断完才写，两处一起写
+    // （方法体同步，对齐 PG 的同一个事务）
+    const refundIdTaken =
+      this.externalRefundRegistrations.some(
+        (registration) => registration.refundId === input.refundId,
+      ) ||
+      [...this.gatewayRefunds.values()].some(
+        (record) => record.reference === input.refundId,
+      ) ||
+      // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts
+      [...this.gatewayRefundParts.values()].some(
+        (part) => part.reference === input.refundId,
+      );
+    if (refundIdTaken) {
+      return { ok: false, reason: "duplicateRefundId" };
+    }
+    if (this.hasGatewayRecord(input.ledgerEntryId)) {
+      return { ok: false, reason: "alreadyRecorded" };
+    }
+    this.externalRefundRegistrations.push({ ...input });
+    this.gatewayRefunds.set(input.ledgerEntryId, {
+      ledgerEntryId: input.ledgerEntryId,
+      jobId: input.jobId,
+      paymentIntentId: input.paymentIntentId,
+      amount: input.amount,
+      reference: input.refundId,
+    });
+    return { ok: true };
+  }
+
+  async listRegistrableRefundEntries(
+    jobId: string,
+  ): Promise<RegistrableRefundEntry[]> {
+    if (!isPlausibleId(jobId)) {
+      return [];
+    }
+    return this.ledger
+      .filter(
+        (entry) =>
+          entry.jobId === jobId &&
+          entry.to.startsWith("REQUESTER:") &&
+          (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
+          !this.hasGatewayRecord(entry.id),
+      )
+      .map((entry) => ({ id: entry.id, amount: entry.amount, at: entry.at }));
   }
 }

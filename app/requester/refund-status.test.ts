@@ -86,4 +86,38 @@ describe("refundLineDisplay（#1875）", () => {
   it("0 元行（没有退款分录的 Service Fee）：两格都是 0，不显示处理中", () => {
     expect(refundLineDisplay(0)).toEqual({ refundedCents: 0, processingCents: 0 });
   });
+
+  describe("按资金来源拆退的 parts 合计（#2090）", () => {
+    it("parts 合计满额：全部显示 Refunded，处理中为 0", () => {
+      expect(refundLineDisplay(12000, undefined, undefined, 12000)).toEqual({
+        refundedCents: 12000,
+        processingCents: 0,
+      });
+    });
+
+    it("parts 合计不足（某笔 PI 还没退）：差额显示处理中", () => {
+      expect(refundLineDisplay(12000, undefined, undefined, 7000)).toEqual({
+        refundedCents: 7000,
+        processingCents: 5000,
+      });
+    });
+
+    it("parts 与 shortfall 同时存在：以 shortfall.refundedAmount 为准", () => {
+      expect(
+        refundLineDisplay(
+          12000,
+          undefined,
+          shortfall({ refundedAmount: 9000, shortfall: 3000 }),
+          12000,
+        ),
+      ).toEqual({ refundedCents: 9000, processingCents: 3000 });
+    });
+
+    it("parts 合计超过分录金额：已退封顶为分录金额", () => {
+      expect(refundLineDisplay(12000, undefined, undefined, 15000)).toEqual({
+        refundedCents: 12000,
+        processingCents: 0,
+      });
+    });
+  });
 });

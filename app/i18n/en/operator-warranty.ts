@@ -3,9 +3,10 @@
 // page's reassign / cancel forms, #1544 and #1546) plus the sidebar label
 // common.nav.operator.warranty. The sidebar entry itself is wired in #1545;
 // its key lives here so that ticket does not need to touch the i18n files.
-// operator.warranty.dispute.* is the read-only warranty-dispute evidence
-// page (/operator/disputes/warranty/:claimId, #2025); detail.viewDispute is
-// the Claim detail page's link to it, wired in the next ticket (#2026).
+// operator.warranty.dispute.* is the warranty-dispute evidence page
+// (/operator/disputes/warranty/:claimId, #2025) plus its ruling form
+// (#2107); detail.viewDispute is the Claim detail page's link to it,
+// wired in the next ticket (#2026).
 // Key sets across languages are kept identical via Record<keyof typeof en,
 // string>. Claim and repair statuses use their own keys here: common.status.*
 // names Job / Assignment statuses, where open / accepted mean something else.
@@ -97,6 +98,24 @@ export default {
   "operator.warranty.dispute.verdict.kind.refund": "Refund",
   "operator.warranty.dispute.verdict.kind.reject": "Reject",
   "operator.warranty.dispute.verdict.amount": "Refund amount",
+  // Ruling form on the evidence page (#2107): both general and finance
+  // operators may submit; only refunds carry an amount. Wording follows
+  // operator.disputeEvidence.form.*.
+  "operator.warranty.dispute.verdict.form.title": "Submit ruling",
+  "operator.warranty.dispute.verdict.form.kindLabel": "Ruling",
+  "operator.warranty.dispute.verdict.form.kind.refund": "Refund",
+  "operator.warranty.dispute.verdict.form.kind.reject": "Reject",
+  "operator.warranty.dispute.verdict.form.amount": "Refund amount (NZD)",
+  "operator.warranty.dispute.verdict.form.amountHelp":
+    "More than NZ$0 and no more than the amount payable to the Worker for this job. Rejections carry no amount.",
+  "operator.warranty.dispute.verdict.form.submit": "Submit ruling",
+  "operator.warranty.dispute.verdict.form.saving": "Submitting",
+  "operator.warranty.dispute.verdict.form.error.amount":
+    "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+  "operator.warranty.dispute.verdict.form.error.kind":
+    "Choose one of the ruling options.",
+  "operator.warranty.dispute.verdict.form.error.conflict":
+    "This dispute has already been ruled on or resolved. Reload the page to see the current state.",
   // Link from the Claim detail page to this evidence page (#2026).
   "operator.warranty.detail.viewDispute": "View dispute",
 };
