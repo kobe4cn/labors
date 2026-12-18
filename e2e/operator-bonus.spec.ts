@@ -97,6 +97,34 @@ test("财务 Operator 发放 Additional Bonus：成功提示与账本条目；�
   expect(replay.status()).toBe(409);
   expect(await worker1BonusEntries()).toHaveLength(before.length + 1);
 
+  // 页面上用旧键提交（模拟同一表单重复提交）：action 得 409，表单上方
+  // 显示重复提示，账本不变。409 后 loader 不重跑、nonce 不换，照提示
+  // 刷新页面后再发。
+  await page.getByLabel("Worker id").fill("worker-1");
+  await page.getByLabel("Amount (NZD)").fill("25.00");
+  await page.getByLabel("Reason").fill("Weekend overtime");
+  await idempotencyKeyInput.evaluate((el, key) => {
+    (el as HTMLInputElement).value = key;
+  }, firstKey);
+  const duplicateResponse = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname.startsWith("/operator/payouts"),
+  );
+  await page.getByRole("button", { name: "Grant bonus" }).click();
+  expect((await duplicateResponse).status()).toBe(409);
+  await expect(
+    page.getByText(
+      "This bonus was already granted. Refresh the page and try again.",
+    ),
+  ).toBeVisible();
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 1);
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Grant Additional Bonus" }),
+  ).toBeVisible();
+  await expect(idempotencyKeyInput).not.toHaveValue(firstKey);
+
   // 三项重新填写后提交：再成功一笔（新键放行，不被旧键挡）。
   await page.getByLabel("Worker id").fill("worker-1");
   await page.getByLabel("Amount (NZD)").fill("25.00");
