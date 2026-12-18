@@ -263,6 +263,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "你没有使用 Organization 付款方式加价的权限。",
   "requester.jobDetail.changePrice.error.paymentLimitExceeded":
     "加价后的总额超过你对 Organization 单张付款的上限。",
+  // 待补付（#2124，ADR 0018）：价格明细旁的徽章、到账后生效的新价格与
+  // 去付款页的入口；金额行在下面的链接上方。Top-up 按术语表译「补付」
+  //（#2123 的付款页同一口径）。
+  "requester.jobDetail.topUp.pendingBadge": "待补付",
+  "requester.jobDetail.topUp.payLink": "去付款",
   "requester.jobDetail.cancelJob.submit": "取消工单",
   "requester.jobDetail.cancelJob.confirmTitle": "取消这一单",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。

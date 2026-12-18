@@ -2664,6 +2664,98 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", otherJob.id);
   });
 
+  // 详情页待补付（#2124，#1988 拆 2/3，ADR 0018）：UI 加价走不到 pending
+  // Top-up（生产构建不连 Stripe，加价被网关开关拦下，见上一条 #2123），
+  // 夹具直写库造 pending Top-up 并补写 intent。pending 时价格明细仍是旧
+  // 价，下方「Top-up pending」徽章 + 新价格 + 去付款页的链接；到账
+  // （confirmTopUp，与 webhook 同一命令）后只剩新价格；Job 被 Grab 后
+  // 即使库里还留着 pending 也不显示。否定断言前先断言价格元素唯一。
+  test("详情页待补付：pending 显示旧价、徽章、新价格与付款链接，到账后只显示新价格，被 Grab 后不显示（#2124）", async () => {
+    const page = requesterPage!;
+    // 取消确认框（关着）里也有一行 Job price，只数可见的那一个。
+    const jobPrice = () =>
+      page
+        .getByText("Job price", { exact: true })
+        .filter({ visible: true })
+        .locator("..");
+
+    // pending：旧价 NZ$120.00 仍在明细里，徽章旁是新价格 NZ$150.00，
+    // 链接指向这笔 Top-up 的付款页，点进去是补付分支。
+    const job = await publishE2eJob("requester-1", "E2E top-up detail job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    const intentId = `pi_e2etopupdetail${Date.now()}`;
+    await repo.setTopUpPaymentIntent(topUp.id, intentId);
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$120.00");
+    const badge = page.getByText("Top-up pending", { exact: true });
+    await expect(badge).toBeVisible();
+    await expect(badge.locator("..")).toContainText("NZ$150.00");
+    const payLink = page.getByRole("link", { name: "Pay the top-up" });
+    await expect(payLink).toHaveAttribute(
+      "href",
+      `/requester/jobs/${job.id}/pay?topUp=${topUp.id}`,
+    );
+    await payLink.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/requester/jobs/${job.id}/pay\\?topUp=${topUp.id}$`),
+    );
+    await expect(
+      page.getByRole("heading", { name: "Pay the top-up" }),
+    ).toBeVisible();
+
+    // 到账：Job 改成 NZ$150.00，徽章与付款链接都不在。
+    await marketplace().confirmTopUp(topUp.id, intentId);
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$150.00");
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+
+    // Job 不是 open：另一张单留着 pending Top-up 后被 Grab，详情页不显示
+    // 待补付与付款链接。
+    const grabbedJob = await publishE2eJob(
+      "requester-1",
+      "E2E top-up grabbed job",
+    );
+    await repo.savePendingTopUp({
+      jobId: grabbedJob.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    const grabber = await repo.createUser({
+      phone: "+64210000084",
+      role: "worker",
+    });
+    await grab(grabber.id, grabbedJob.id);
+    await page.goto(`/requester/jobs/${grabbedJob.id}`);
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .getByText("Worker assigned", { exact: true }),
+    ).toBeVisible();
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$120.00");
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+  });
+
   // Grab 后取消（#632 / #782 / #784 / #893）：#784 起取消入口在 Assignment
   // 处于 grabbed / checkedIn 时也显示，这里走真实 UI（按钮 → 确认框 →
   // 提交）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
