@@ -20,7 +20,8 @@ import {
 // withdrawn，JobStatus 的 open、expired、pendingPayment、paymentFailed，
 // 加 UI 层独有的 paidOut、cancelled；#1706 起加 Worker 收入页按单列表的
 // 资金状态徽章 fundsLocked / fundsPayable / fundsInTransfer（已打款复用
-// paidOut），共 16 个。
+// paidOut）；#2163 起加 Dispute 结案徽章 disputeResolved（共用口径见
+// dispute-badge.ts，不是 Assignment 状态），共 17 个。
 export type BadgeStatus =
   | JobStatus
   | AssignmentStatus
@@ -28,7 +29,8 @@ export type BadgeStatus =
   | "cancelled"
   | "fundsLocked"
   | "fundsPayable"
-  | "fundsInTransfer";
+  | "fundsInTransfer"
+  | "disputeResolved";
 
 /** 回落到 `common.status.<status>` 取文案的徽章状态。资金状态徽章
  *  （funds*，#1706）的文案在各页自己的字典里（worker.earnings.fundStatus.*），
@@ -60,6 +62,10 @@ const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
   expired: { tone: "destructive", Icon: XCircle },
   rejected: { tone: "destructive", Icon: XCircle },
   disputed: { tone: "destructive", Icon: AlertTriangle },
+  // Dispute 结案徽章（#2163，#956 拆）：资金裁决经财务确认结案后
+  // Assignment 仍停在 disputed（#22 决定 2A），neutral 灰 / check-circle
+  // 表示已了结；口径见 dispute-badge.ts，文案 common.status.disputeResolved。
+  disputeResolved: { tone: "neutral", Icon: CheckCircle },
   withdrawn: { tone: "neutral", Icon: XCircle },
   pendingPayment: { tone: "warning", Icon: Banknote },
   paymentFailed: { tone: "destructive", Icon: XCircle },
