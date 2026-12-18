@@ -336,9 +336,10 @@ export interface Commands {
    * Worker 打开 Job 详情时事先评估不能 Grab 的唯一原因（#746）：可见性
    * 门禁与 grab 同口径（不可见的 Job → 404，与不存在一致，ADR 0009）；
    * Job 已不是 open 返回 undefined——没有「事先可知的原因」可显示。
-   * 多个原因按展示优先级取一个（primaryGrabBlocker，#746），
-   * credentialMissing 带 missing（缺的类型 id，顺序与 Job 的
-   * requiredCredentials 一致）。openPhase（Priority Window 内 Tier 不够，
+   * 多个原因按展示优先级取一个（primaryGrabBlocker，#746）：Ban 最高
+   *（#1971），只有 primary 是 credentialMissing 时带 missing（缺的
+   * 类型 id，顺序与 Job 的 requiredCredentials 一致），其余码一律不带。
+   * openPhase（Priority Window 内 Tier 不够，
    * #1049）由命令层并入同一张优先级表：其余原因优先级都更高，waiting
    * 的 Worker 缺 Credential 时显示的是 Credential 而不是「X 分钟后开放」。
    * 只读评估，不产生任何写入、不发通知；每次请求现算，不缓存（多实例
@@ -1488,7 +1489,12 @@ export function commandsFor(
       }
       const primary = primaryGrabBlocker(blockers.codes);
       if (primary !== undefined) {
-        throw new GrabRejectedError(primary, blockers.missing);
+        // missing 只属于 credentialMissing（#1971）：Ban 排到首位后，
+        // 其余码（banned / openPhase…）不带 missing。
+        throw new GrabRejectedError(
+          primary,
+          primary === "credentialMissing" ? blockers.missing : undefined,
+        );
       }
       return marketplace.grab(user.id, jobId, {
         expectedPrice: opts?.expectedPrice,
@@ -1515,13 +1521,15 @@ export function commandsFor(
         codes.push("openPhase");
       }
       const primary = primaryGrabBlocker(codes);
-      // credentialMissing 是最高优先级：primary 是它时 missing 必有值，
-      // 其余码不带 missing。
+      // missing 只属于 credentialMissing（#1971）：primary 是它时才带
+      //（Ban 在表里排第一，其余码不带 missing）。
       return primary === undefined
         ? undefined
         : {
             code: primary,
-            ...(blockers.missing === undefined ? {} : { missing: blockers.missing }),
+            ...(primary === "credentialMissing" && blockers.missing !== undefined
+              ? { missing: blockers.missing }
+              : {}),
           };
     },
     async checkIn(assignmentId, input) {

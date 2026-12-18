@@ -2761,6 +2761,20 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
+  //（页面与 .data）。worker-1 上面已登录、已切回英文。
+  test("Worker 列表：worker-1 访问 /operator/workers 与 .data 都是 403（#2013）", async () => {
+    const page = workerPage!;
+    const response = await page.goto("/operator/workers");
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const dataResponse = await page.request.get(`${origin}/operator/workers.data`);
+    expect(dataResponse.status()).toBe(403);
+  });
+
   // #1319 / #1390：付款方式 action（intent=start / confirm / remove）的门禁，
   // 文档 POST 与页面实际发的 .data POST 都测。
   // - Worker：角色门禁在前，403。
@@ -4607,6 +4621,26 @@ test.describe.serial("主链路", () => {
       await login(page, "+64210000005", "/operator/categories");
     }
     await expectPaymentMethodPageForbidden(page, path);
+  });
+
+  // #2013（票面 Browser check）：Operator「Worker」只读列表。operator-2
+  //（general）沿用上面的会话；单跑时落在 /login 才补登录。断言 Worker 2
+  // 一行存在且唯一、状态未被 Ban，页面不下发手机号（ADR 0013）。
+  test("Worker 列表：operator-2（general）看到 Worker 2 未被 Ban，不下发手机号（#2013）", async () => {
+    const page = operatorPage!;
+    const response = await page.goto("/operator/workers");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/workers");
+    } else {
+      expect(response?.status()).toBe(200);
+    }
+    await expect(page.getByRole("heading", { name: "Workers", level: 1 })).toBeVisible();
+    const row = page.getByRole("row", { name: /^Worker 2\b/ });
+    await expect(row).toHaveCount(1);
+    await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
+    const html = await page.content();
+    expect(html).not.toContain(WORKER2_PHONE);
+    expect(html).not.toContain(WORKER2_PHONE.replace("+64", "0"));
   });
 
   // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
@@ -8955,6 +8989,18 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #2013（票面 Browser check）：财务 Operator（operator-1，#374 用例末已
+  // 登录）同样能打开 Worker 列表。
+  test("Worker 列表：operator-1（finance）同样看到 Worker 列表（#2013）", async () => {
+    const page = operatorPage!;
+    const response = await page.goto("/operator/workers");
+    expect(response?.status()).toBe(200);
+    await expect(page.getByRole("heading", { name: "Workers", level: 1 })).toBeVisible();
+    await expect(page.getByText("Finance", { exact: true })).toBeVisible();
+    await expect(page.getByRole("row", { name: /^Worker 1\b/ })).toHaveCount(1);
+    await expect(page.getByRole("row", { name: /^Worker 2\b/ })).toHaveCount(1);
+  });
+
   // #376（历史行抽屉 + 页面执行的 Payout；原 #375 的执行打款并到这里）：
   // #1309 起生产构建也渲染「Run payout」，且不再因支付网关未接入而 503
   //（ADR 0015：只给有银行账户的 Worker 建「待转账」批次、账本记
@@ -11396,14 +11442,15 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  // #1960（票面 Browser check）：被 Ban 的 Worker 在详情页手动 Grab 被拒。
+  // #1960（票面 Browser check），#1971 起改从列表入口与事先评估断言：
   // Operator 下 Ban 的页面（#1939）未合并，直接调仓库 banWorker 给
-  // worker-2 下一个不设到期的 Ban。本票不改 GRAB_BLOCKER_PRIORITY，
-  // 事先评估不显示 Ban：按钮可点，点下后 action 回 409、出现 Ban 文案
-  //（en / zh-CN 各一次），Job 仍 open、没有新 Assignment。排在 #898 之前
-  //（那条会让 worker-2 进暂停期，暂停也会盖住按钮），结束时解除 Ban 并
-  // 切回 en，不影响 #898 与后面的用例。
-  test("worker-2 被 Ban：详情页点 Grab 被拒，en / zh-CN 显示 Ban 文案，Job 仍 open（#1960）", async () => {
+  // worker-2 下一个不设到期的 Ban。Ban 进了 GRAB_BLOCKER_PRIORITY 首位
+  // 后，Worker 从 Jobs 列表点进详情就直接显示 Ban 的不能 Grab 提示、
+  // Grab 按钮禁用、页面没有可提交的 Grab 表单（en / zh-CN 各一次；先
+  // 断言 Ban 提示唯一，再断言缺 Credential 的文案不出现——多个原因只
+  // 显示一个）。排在 #898 之前（那条会让 worker-2 进暂停期，暂停也会
+  // 盖住按钮），结束时解除 Ban 并切回 en，不影响 #898 与后面的用例。
+  test("worker-2 被 Ban：Jobs 列表进详情即显示 Ban 提示、按钮禁用，Job 仍 open（#1960，#1971）", async () => {
     const job = await publishE2eJob("requester-1", "E2E banned grab job");
     await repo.banWorker({
       workerId: "worker-2",
@@ -11414,29 +11461,50 @@ test.describe.serial("主链路", () => {
     });
     const page = worker2Page!;
     try {
-      await page.goto(`/worker/jobs/${job.id}`);
+      // 从 Jobs 列表点卡片进详情（入口是列表，不是直接输地址）。卡片是
+      // 整卡链接（可访问名带价格、距离等），按 href 定位（写法同 #235）。
+      await page.goto("/worker/jobs");
       if (page.url().includes("/login")) {
-        await login(page, WORKER2_PHONE, `/worker/jobs/${job.id}`);
+        await login(page, WORKER2_PHONE, "/worker/jobs");
       }
-      const grabButton = page.getByRole("button", { name: "Grab this job" });
-      await expect(grabButton).toBeEnabled();
-      await grabButton.click();
+      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(card).toHaveCount(1);
+      await card.click();
+      await expect(page).toHaveURL(new RegExp(`/worker/jobs/${job.id}$`));
+
+      // en：loader 事先评估，不用点按钮——Ban 提示恰一条，按钮禁用、
+      // 没有可提交的表单，缺 Credential 的文案不出现（只显示一个原因）。
+      // Grab 表单以 expectedPrice 隐藏域为标记（页头还有 /lang、/logout
+      // 的表单，不能按 form 总数断言）。
       const enText = "Your account has been banned from grabbing new jobs.";
+      await expect(page.getByRole("alert")).toHaveCount(1);
       await expect(page.getByRole("alert")).toHaveText(enText);
+      const grabButton = page.getByRole("button", { name: "Grab this job" });
+      await expect(grabButton).toBeDisabled();
+      await expect(
+        page.locator("form:has(input[name=\"expectedPrice\"])"),
+      ).toHaveCount(0);
       await expect(page.getByText("Open", { exact: true })).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Already grabbed" }),
       ).toHaveCount(0);
+      await expect(
+        page.getByText("You don't have the credentials this job requires"),
+      ).toHaveCount(0);
       await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-en.png");
 
+      // zh-CN：同一页面显示中文 Ban 提示，按钮仍禁用。
       await switchLang(page, "zh-CN", `/worker/jobs/${job.id}`);
-      const zhButton = page.getByRole("button", { name: "抢单" });
-      await expect(zhButton).toBeEnabled();
-      await zhButton.click();
+      await expect(page.getByRole("alert")).toHaveCount(1);
       await expect(page.getByRole("alert")).toHaveText(
         "你的账号已被平台暂停接单。",
       );
+      await expect(page.getByRole("button", { name: "抢单" })).toBeDisabled();
+      await expect(
+        page.locator("form:has(input[name=\"expectedPrice\"])"),
+      ).toHaveCount(0);
       await expect(page.getByText(enText)).toHaveCount(0);
+      await expect(page.getByText("你没有这张单要求的资质")).toHaveCount(0);
       await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-zh.png");
 
       // 拦下不留写入：Job 仍 open，没有任何 Assignment。
@@ -11459,9 +11527,13 @@ test.describe.serial("主链路", () => {
       });
       await switchLang(page, "en", `/worker/jobs/${job.id}`);
     }
+    // 解除 Ban 后同一单恢复可抢：提示消失，按钮回来且可点。
     await expect(
       page.getByRole("button", { name: "Grab this job" }),
     ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeEnabled();
   });
 
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：

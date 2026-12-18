@@ -1,0 +1,56 @@
+// 简体中文字典，运营后台 Worker Ban 相关页面的键（operator.workers.*）：
+// 只读 Worker 列表（#2013）、列表页的下 Ban / 解除表单（#2014）、单个
+// Worker 的 Ban 历史详情页（#2015）。三张票要用的键在 #2013 一次加齐，
+// 后面的票不再改文案文件；侧栏标签由 #1940 接线（common.nav.operator.
+// workers 暂不进本文件）。术语用「Ban」，不写封号、Suspension、暂停接单
+//（GLOSSARY）；Worker 照现有译法「工人」。与 en/operator-workers.ts 的
+// 键集合一致（Record<keyof typeof enOperatorWorkers, string> 强制齐全）。
+import enOperatorWorkers from "../en/operator-workers";
+
+const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
+  // 列表页（#2013）：全部 Worker 的只读表格。
+  "operator.workers.metaTitle": "工人 · Labors",
+  "operator.workers.title": "工人",
+  "operator.workers.description": "平台上的全部工人及其当前 Ban 状态。",
+  "operator.workers.column.worker": "工人",
+  "operator.workers.column.status": "状态",
+  "operator.workers.column.expires": "到期日",
+  "operator.workers.status.banned": "已被 Ban",
+  "operator.workers.status.notBanned": "未被 Ban",
+  "operator.workers.noExpiry": "无到期日",
+  "operator.workers.empty": "还没有工人。",
+  // 列表页的下 Ban / 解除表单（#2014）；解除表单复用下 Ban 表单的
+  // 理由标签与提示。
+  "operator.workers.ban.title": "下 Ban",
+  "operator.workers.ban.reason": "理由",
+  "operator.workers.ban.reasonHelp": "工人会看到这段理由。",
+  "operator.workers.ban.expires": "到期日（可选）",
+  "operator.workers.ban.expiresHelp":
+    "Ban 持续到新西兰时间这一天当天结束。不填则不设到期日，直到解除。",
+  "operator.workers.ban.submit": "下 Ban",
+  "operator.workers.ban.submitting": "下 Ban 中…",
+  "operator.workers.unban.submit": "解除",
+  "operator.workers.unban.submitting": "解除中…",
+  // 表单错误（#2014），按 core 的错误码（WorkerBanErrorCode）对应。
+  "operator.workers.form.error.invalid_reason":
+    "理由不合法：不能为空，也不能包含控制字符。",
+  "operator.workers.form.error.invalid_expires_at":
+    "到期日不合法：请填写新西兰时间今天之后的日期，或不填。",
+  "operator.workers.form.error.invalid_worker": "该工人不存在。",
+  "operator.workers.form.error.already_banned": "该工人已被 Ban。",
+  "operator.workers.form.error.not_banned": "该工人当前未被 Ban。",
+  // Ban 历史详情页（#2015）：按发生顺序，一条一行。
+  "operator.workers.detail.metaTitle": "Ban 历史 · Labors",
+  "operator.workers.detail.title": "Ban 历史",
+  "operator.workers.detail.back": "返回列表",
+  "operator.workers.detail.column.action": "动作",
+  "operator.workers.detail.column.operator": "操作人",
+  "operator.workers.detail.column.at": "时间",
+  "operator.workers.detail.column.reason": "理由",
+  "operator.workers.detail.column.expires": "到期日",
+  "operator.workers.detail.action.ban": "下 Ban",
+  "operator.workers.detail.action.unban": "解除",
+  "operator.workers.detail.empty": "无历史。",
+};
+
+export default zhCN;
