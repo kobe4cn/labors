@@ -120,6 +120,7 @@ const TOPUP_LOADER_DATA = {
   lang: "en" as Lang,
   topUpAmountCents: 3_000,
   topUpFeeCents: 150,
+  topUpStale: false,
   paymentsAvailable: true,
   testPaymentMode: true,
   publishableKey: "pk_test_2123",
@@ -129,7 +130,10 @@ const TOPUP_LOADER_DATA = {
   returnUrl: "https://labors.example/requester/jobs/job-1",
 };
 
-function renderTopUpPage(lang: Lang = "en"): string {
+function renderTopUpPage(
+  lang: Lang = "en",
+  overrides: Partial<Record<keyof typeof TOPUP_LOADER_DATA, unknown>> = {},
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/requester",
@@ -150,7 +154,11 @@ function renderTopUpPage(lang: Lang = "en"): string {
       hydrationData={{
         loaderData: {
           "routes/requester": { lang },
-          "routes/requester.jobs.$jobId.pay": { ...TOPUP_LOADER_DATA, lang },
+          "routes/requester.jobs.$jobId.pay": {
+            ...TOPUP_LOADER_DATA,
+            lang,
+            ...overrides,
+          },
         },
       }}
     />,
@@ -215,5 +223,57 @@ describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", 
     expect(headings[0]).toContain("补付差额");
     // 英文文案不出现（字典按语言取，不串）。
     expect(html).not.toContain("Top-up amount");
+  });
+});
+
+// #2125：这笔补付已不能付（PI canceled / 金额对不上 / 补付期间降过价）
+// ——loader 不下发付款三件套、标 topUpStale；页面显示「放弃这笔补付后
+// 重新加价」的提示，不渲染付款控件，也不显示「暂时无法付款」与测试
+// 支付提示（那两条说的是收款开关，不是这笔补付）。
+const STALE_OVERRIDES = {
+  topUpStale: true,
+  publishableKey: undefined,
+  clientSecret: undefined,
+  returnUrl: undefined,
+};
+
+function alerts(html: string): string[] {
+  return html.match(/<div role="alert"[\s\S]*?<\/div><\/div>/g) ?? [];
+}
+
+describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", () => {
+  it("英文：唯一一条提示让 Requester 放弃这笔补付再重新加价，没有付款按钮", () => {
+    const html = renderTopUpPage("en", STALE_OVERRIDES);
+
+    const shown = alerts(html);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toContain("This top-up can no longer be paid");
+    expect(shown[0]).toContain(
+      "Cancel this top-up, then change the price again.",
+    );
+    // 金额照常展示两行。
+    expect(amountRows(html)).toHaveLength(2);
+    // 付款控件、「暂时无法付款」、测试支付提示都不出现（锚：上面的提示与
+    // 金额行存在）。
+    expect(html).not.toContain("Pay now");
+    expect(html).not.toContain("Online payment is temporarily unavailable");
+    expect(html).not.toContain("Test payment");
+  });
+
+  it("中文：提示是「这笔补付已不能付款」，说明先放弃再重新加价", () => {
+    const html = renderTopUpPage("zh-CN", STALE_OVERRIDES);
+
+    const shown = alerts(html);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toContain("这笔补付已不能付款");
+    expect(shown[0]).toContain("请放弃这笔补付后重新加价。");
+    expect(html).not.toContain("立即支付");
+  });
+
+  it("可以付（topUpStale false）：不出现这条提示，付款按钮照常", () => {
+    const html = renderTopUpPage("en");
+
+    expect(html).toContain("Pay now");
+    expect(html).not.toContain("This top-up can no longer be paid");
   });
 });

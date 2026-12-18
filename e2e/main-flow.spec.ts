@@ -2807,6 +2807,67 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", otherJob.id);
   });
 
+  // 付款页核对补付还能不能付（#2125，#1988 拆 3/3）：加价 → 补付期间
+  // 降价后，现价 + 差额 ≠ newPrice，付完会被 confirmTopUp 全额退回，付款页
+  // 不下发付款要素、提示放弃后重新加价。降价走真实 changeJobPrice（不调
+  // 网关），pending Top-up 仍直写库造（同上一条 #2123）。PI canceled / 金额
+  // 对不上要网关返回真实 PI，e2e 不连 Stripe，由
+  // app/routes/requester.jobs.$jobId.pay.test.ts 的 #2125 用例覆盖。
+  test("付款页 ?topUp=：加价后补付期间降价，提示这笔补付已不能付款、不发起付款（#2125）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E stale top-up job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    await repo.setTopUpPaymentIntent(topUp.id, `pi_e2etopupstale${Date.now()}`);
+    const payPath = `/requester/jobs/${job.id}/pay?topUp=${topUp.id}`;
+    const staleTitle = page.getByText("This top-up can no longer be paid");
+
+    // 降价前对得上：不出现「已不能付款」，只是 e2e 没放行收款。
+    await page.goto(payPath);
+    await expect(
+      page.getByRole("heading", { name: "Pay the top-up" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Online payment is temporarily unavailable"),
+    ).toBeVisible();
+    await expect(staleTitle).toHaveCount(0);
+
+    // 补付期间降价到 NZ$110：Top-up 仍 pending，110 + 30 ≠ 150。
+    await changeE2eJobPrice("requester-1", job.id, 11000);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+
+    // 付款页：差额两行照常，唯一一条提示让 Requester 放弃后重新加价；没有
+    // 「暂时无法付款」「测试支付」、没有 Pay now 按钮。
+    await page.goto(payPath);
+    await expect(staleTitle).toBeVisible();
+    await expect(
+      page.getByText("Cancel this top-up, then change the price again."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Top-up amount", { exact: true }).locator(".."),
+    ).toContainText("NZ$30.00");
+    await expect(
+      page.getByText("Online payment is temporarily unavailable"),
+    ).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Pay now" })).toHaveCount(0);
+    const staleData = await page.request.get(
+      `/requester/jobs/${job.id}/pay.data?topUp=${topUp.id}`,
+    );
+    expect(staleData.status()).toBe(200);
+    expect(await staleData.text()).toContain('topUpStale",true');
+    await fullPageScreenshot(
+      page,
+      "test-results/requester-pay-top-up-stale.png",
+    );
+
+    await cancelE2eJob("requester-1", job.id);
+  });
+
   // 详情页待补付（#2124，#1988 拆 2/3，ADR 0018）：UI 加价走不到 pending
   // Top-up（生产构建不连 Stripe，加价被网关开关拦下，见上一条 #2123），
   // 夹具直写库造 pending Top-up 并补写 intent。pending 时价格明细仍是旧
