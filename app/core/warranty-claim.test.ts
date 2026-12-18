@@ -1313,10 +1313,12 @@ describe("质保期 Dispute 财务确认（驳回裁决结案，四眼原则，#
       ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
     ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
-    // 提交人补上之后（同一 Operator 提交的情形）另一位照常确认得动
+    // 被拒后 Dispute 不变：仍有提交时刻、确认留痕没落
     const dispute = await ctx.store.getDisputeByClaim(ctx.raised.id);
     if (dispute === undefined) throw new Error("dispute missing");
     expect(dispute.submittedAt).not.toBeUndefined();
+    expect(dispute.confirmedBy).toBeUndefined();
+    expect(dispute.resolvedAt).toBeUndefined();
   });
 
   it("不存在的 Claim：WarrantyClaimAccessError（不暴露是否存在）", async () => {
