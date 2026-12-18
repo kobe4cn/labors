@@ -553,18 +553,16 @@ function ledgerEntryFromRow(row: LedgerRow): LedgerEntry {
 }
 
 function additionalBonusFromRow(row: AdditionalBonusRow): AdditionalBonus {
-  const bonus: AdditionalBonus = {
+  return {
     id: row.id,
     workerId: row.workerId,
     amount: row.amount,
     reason: row.reason,
     operatorId: row.operatorId,
     at: row.createdAt,
+    // 列可空：旧行和不带键写入的读出 null，属性总在（#1281）。
+    idempotencyKey: row.idempotencyKey,
   };
-  // 列可空：null 时省略属性，与 fake 的不带键记录一致（契约的
-  // toEqual 忽略 undefined 不忽略 null，写法同 ledgerEntryFromRow）。
-  if (row.idempotencyKey !== null) bonus.idempotencyKey = row.idempotencyKey;
-  return bonus;
 }
 
 function recoveryActionFromRow(row: RecoveryActionRow): RecoveryAction {
@@ -740,7 +738,7 @@ function payoutLineResultFromRow(row: PayoutLineResultRow): PayoutLineResult {
     at: row.at,
   };
   // 列可空：null 时省略属性，与 fake 的不带键记录一致（写法同
-  // additionalBonusFromRow）。
+  // ledgerEntryFromRow）。
   if (row.bankReference !== null) result.bankReference = row.bankReference;
   if (row.reason !== null) result.reason = row.reason;
   return result;
