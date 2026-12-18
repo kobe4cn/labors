@@ -1,24 +1,42 @@
-// /operator/workers（#2013，Ban 1c-1 / #1939 拆 1/3）：运营后台的 Worker
-// 只读列表——全部 Worker 的姓名、当前 Ban 状态与到期日（listWorkersWithBan
-// 一次查回，一条 SQL，查库次数不随 Worker 数增长）。普通运营和财务都放行
-//（ADR 0006）；布局 loader 与页面 loader 并行执行，本页必须自己挡
-//（app/routes.ts 注释）。姓名按 displayName → 种子预置名 → id 的口径在
-// 服务端拼好，状态与到期日也按语言拼好；不下发手机号（ADR 0013）。到期
-// 时刻是「最后有效日次日的 NZ 00:00」，显示 Operator 定的那一天要往前退
-// 1 毫秒再取日期（同 worker.credentials）。下 Ban / 解除表单在 #2014，
-// Ban 历史详情页在 #2015，侧栏入口在 #1940。
-import { useLoaderData } from "react-router";
+// /operator/workers（#2013、#2014，Ban 1c / #1939 拆 1/3、2/3）：运营
+// 后台的 Worker 列表——全部 Worker 的姓名、当前 Ban 状态与到期日
+//（listWorkersWithBan 一次查回，一条 SQL，查库次数不随 Worker 数增长）。
+// 普通运营和财务都放行（ADR 0006）；布局 loader 与页面 loader 并行执行，
+// 本页必须自己挡（app/routes.ts 注释）。姓名按 displayName → 种子预置名
+// → id 的口径在服务端拼好，状态与到期日也按语言拼好；不下发手机号
+//（ADR 0013）。到期时刻是「最后有效日次日的 NZ 00:00」，显示 Operator
+// 定的那一天要往前退 1 毫秒再取日期（同 worker.credentials）。未被 Ban
+// 的行内下 Ban（理由 + 可选到期日），已被 Ban 的行内解除（理由）；理由
+// 与到期日的校验在 core（worker-ban.ts），到期日的「表单值 → Date」
+// 转换在路由层做，错误按 workerId 落回对应行。Ban 历史详情页在 #2015，
+// 侧栏入口在 #1940。
+import {
+  data,
+  Form,
+  redirect,
+  useActionData,
+  useLoaderData,
+  useNavigation,
+} from "react-router";
 import type { Route } from "./+types/operator.workers";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { isWorkerBanError } from "../core/marketplace";
+import type { WorkerBanErrorCode } from "../core/marketplace/worker-ban";
 import { getServerMarketplace } from "../core/marketplace.server";
 import type { ActiveBan } from "../core/worker-ban-state";
-import { t, type Lang } from "../i18n";
+import { readFormData } from "../form.server";
+import { rejectCrossSitePost } from "../http.server";
+import { t, type Lang, type MessageKey } from "../i18n";
 import { localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { singleString } from "../operator/category-form";
+import { parseExpiryDate } from "../operator/credential-review-form";
 import { userDisplayName } from "../operator/user-names";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { Field, Input, Textarea } from "../ui/field";
+import { Button } from "../ui/button";
 import { PageHeader } from "../ui/page-header";
 import { TextLabel } from "../ui/text-label";
 
@@ -26,8 +44,16 @@ import { TextLabel } from "../ui/text-label";
 type Row = {
   id: string;
   name: string;
+  /** 当前是否生效中的 Ban：决定行内渲染下 Ban 表单还是解除表单。 */
+  banned: boolean;
   statusLabel: string;
   expiresLabel: string;
+};
+
+/** action 400 / 409 时下发的错误（页面按 workerId 落到对应行）。 */
+type BanFormError = {
+  workerId: string;
+  error: WorkerBanErrorCode;
 };
 
 /** 当前 Ban 的展示状态（未 Ban / 到期都是「未被 Ban」，口径同 core）。 */
@@ -62,10 +88,96 @@ export async function loader({ request }: Route.LoaderArgs) {
   const rows: Row[] = workers.map((worker) => ({
     id: worker.id,
     name: userDisplayName(lang, worker.id, worker.name ?? undefined),
+    banned: worker.ban !== null,
     statusLabel: statusLabelOf(lang, worker.ban),
     expiresLabel: expiresLabelOf(lang, worker.ban),
   }));
   return { lang, rows };
+}
+
+/**
+ * Ban 表单的到期日 → core 的到期时刻：core 的 parseBanExpiresAt 只收
+ * null（不设到期）或晚于 now 的 Date，收到别的算调用方 bug，所以
+ * 「表单值 → Date」在路由层换好。严格空串 = 不填（null）；其余交给
+ * parseExpiryDate（YYYY-MM-DD 整串、真实存在、NZ 今天之后），非法返回
+ * "invalid"，action 挡成 400、不调命令。纯空白不单独放行——走
+ * parseExpiryDate 被拒。抽成纯函数：FormData 里放不进非字符串（会成
+ * File / 重复键，singleString 得 null，同样是 invalid），nonStrings
+ * 类别直接测本函数。
+ */
+export function banExpiresAtOf(input: unknown): Date | null | "invalid" {
+  if (input === "") {
+    return null;
+  }
+  if (typeof input !== "string") {
+    return "invalid";
+  }
+  return parseExpiryDate(input, new Date()) ?? "invalid";
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  // 先挡来源再动库（同 operator.credentials.tsx）。403 要 throw：return
+  // 裸 Response 会变成 actionData（空 body 解析成 ""），组件取属性就 500。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireOperator(request);
+  const form = await readFormData(request);
+  // intent 值严格相等且恰好一个（getAll）：空串、大小写变体、伪造值、
+  // 重复键一律 400，不落到任何一个分支。
+  const intents = form.getAll("intent");
+  const intent = intents.length === 1 ? intents[0] : undefined;
+  if (intent !== "ban" && intent !== "unban") {
+    return data(null, { status: 400 });
+  }
+  const workerId = singleString(form, "workerId");
+  if (workerId === null) {
+    return data(null, { status: 400 });
+  }
+  // 只有下 Ban 读到期日字段（解除表单里没有）；非法（含今天 / 更早、
+  // File / 重复键）挡成 400、不调命令——core 对 ≤ now 的 Date 直接
+  // throw（调用方 bug 而不是业务拒绝）。
+  const expiresAt =
+    intent === "ban" ? banExpiresAtOf(singleString(form, "expiresOn")) : null;
+  if (expiresAt === "invalid") {
+    return data(
+      { workerId, error: "invalid_expires_at" } satisfies BanFormError,
+      { status: 400 },
+    );
+  }
+  // 第二个参数一定传对象：缺字段成 { reason: undefined }，由 core 报
+  // invalid_reason；整个传 undefined 会成 500。理由校验全在 core（不
+  // trim、不重复校验）；operatorId 从会话用户取，不从表单读。
+  const commands = commandsFor(user, getServerMarketplace());
+  try {
+    if (intent === "ban") {
+      await commands.banWorker(workerId, {
+        reason: singleString(form, "reason"),
+        expiresAt,
+      });
+    } else {
+      await commands.unbanWorker(workerId, {
+        reason: singleString(form, "reason"),
+      });
+    }
+  } catch (error) {
+    // core 的业务拒绝（理由 / 目标不合法、重复下 Ban / 未 Ban 时解除）：
+    // 4xx + 错误码，事件没写；其他错误照常抛。already_banned /
+    // not_banned 是「对象状态不对」的并发拒绝，给 409；字段值不合法给
+    // 400。不 throw：页面把错误落回对应行重新显示。
+    if (!isWorkerBanError(error)) {
+      throw error;
+    }
+    const conflict =
+      error.code === "already_banned" || error.code === "not_banned";
+    return data(
+      { workerId, error: error.code } satisfies BanFormError,
+      { status: conflict ? 409 : 400 },
+    );
+  }
+  // 成功回列表，loader 重新验证，这一行的状态与到期日立即更新。
+  return redirect("/operator/workers");
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -73,8 +185,138 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "operator.workers.metaTitle") }];
 }
 
+/** 错误码 → 文案键（en / zh-CN 同 key，#2013 已备齐）。 */
+const FORM_ERROR_KEYS: Record<WorkerBanErrorCode, MessageKey> = {
+  invalid_reason: "operator.workers.form.error.invalid_reason",
+  invalid_expires_at: "operator.workers.form.error.invalid_expires_at",
+  invalid_worker: "operator.workers.form.error.invalid_worker",
+  already_banned: "operator.workers.form.error.already_banned",
+  not_banned: "operator.workers.form.error.not_banned",
+};
+
+/** actionData 过了序列化，先确认形状再取键（同 operator.credentials.tsx）。 */
+function banErrorOf(actionData: unknown): BanFormError | undefined {
+  if (typeof actionData !== "object" || actionData === null) {
+    return undefined;
+  }
+  if (!("workerId" in actionData) || !("error" in actionData)) {
+    return undefined;
+  }
+  const { workerId, error } = actionData;
+  if (typeof workerId !== "string") {
+    return undefined;
+  }
+  if (
+    error !== "invalid_reason" &&
+    error !== "invalid_expires_at" &&
+    error !== "invalid_worker" &&
+    error !== "already_banned" &&
+    error !== "not_banned"
+  ) {
+    return undefined;
+  }
+  return { workerId, error };
+}
+
+/**
+ * 行内下 Ban / 解除表单：未被 Ban 的行下 Ban（理由 + 可选到期日），已被
+ * Ban 的行解除（理由）。理由的标签与提示两份表单复用（解除的理由同样
+ * Worker 可见）。错误按 code 挂回：理由与到期日在字段下，其余（目标
+ * 不存在、状态不对）作为表单级提示。
+ */
+function WorkerBanForm({
+  lang,
+  row,
+  error,
+  submitting,
+}: {
+  lang: Lang;
+  row: Row;
+  error: WorkerBanErrorCode | undefined;
+  submitting: boolean;
+}) {
+  const errorText = (code: WorkerBanErrorCode) => t(lang, FORM_ERROR_KEYS[code]);
+  const reasonError =
+    error === "invalid_reason" ? errorText("invalid_reason") : undefined;
+  const expiresError =
+    error === "invalid_expires_at" ? errorText("invalid_expires_at") : undefined;
+  const formError =
+    error === "invalid_worker" ||
+    error === "already_banned" ||
+    error === "not_banned"
+      ? errorText(error)
+      : undefined;
+  return (
+    <Form method="post" className="grid w-64 gap-2">
+      <input type="hidden" name="workerId" value={row.id} />
+      <Field
+        label={t(lang, "operator.workers.ban.reason")}
+        help={t(lang, "operator.workers.ban.reasonHelp")}
+        error={reasonError}
+      >
+        {(control) => (
+          <Textarea {...control} name="reason" rows={2} autoComplete="off" />
+        )}
+      </Field>
+      {row.banned ? null : (
+        <Field
+          label={t(lang, "operator.workers.ban.expires")}
+          help={t(lang, "operator.workers.ban.expiresHelp")}
+          error={expiresError}
+        >
+          {(control) => (
+            <Input
+              {...control}
+              name="expiresOn"
+              type="date"
+              autoComplete="off"
+            />
+          )}
+        </Field>
+      )}
+      {formError ? (
+        <p className="text-[13px] text-destructive" aria-live="polite">
+          {formError}
+        </p>
+      ) : null}
+      <div>
+        <Button
+          type="submit"
+          name="intent"
+          value={row.banned ? "unban" : "ban"}
+          variant={row.banned ? "primary" : "destructive"}
+          loading={submitting}
+          loadingLabel={t(
+            lang,
+            row.banned
+              ? "operator.workers.unban.submitting"
+              : "operator.workers.ban.submitting",
+          )}
+        >
+          {t(
+            lang,
+            row.banned
+              ? "operator.workers.unban.submit"
+              : "operator.workers.ban.submit",
+          )}
+        </Button>
+      </div>
+    </Form>
+  );
+}
+
 export default function OperatorWorkersPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
+  const actionData = useActionData<typeof action>();
+  const navigation = useNavigation();
+  const submitting =
+    navigation.state === "submitting" && navigation.formMethod === "POST";
+  const banError = banErrorOf(actionData);
+  // 只有正在提交的那一行转圈：行内表单带隐藏 workerId（同 credential-types
+  // 的行内提交）。redirect 成功后 400 / 409 的数据落在对应行。
+  const submitWorkerId = navigation.formData?.get("workerId");
+  const submittingRowId =
+    submitting && typeof submitWorkerId === "string" ? submitWorkerId : null;
 
   const columns: DataTableColumn<Row>[] = [
     {
@@ -92,6 +334,19 @@ export default function OperatorWorkersPage() {
       key: "expires",
       header: t(lang, "operator.workers.column.expires"),
       render: (row) => row.expiresLabel,
+    },
+    {
+      // 操作列必须放最后：e2e 主流程按行名定位、cell.nth(1) 取状态列。
+      key: "actions",
+      header: t(lang, "operator.workers.ban.title"),
+      render: (row) => (
+        <WorkerBanForm
+          lang={lang}
+          row={row}
+          error={banError?.workerId === row.id ? banError?.error : undefined}
+          submitting={submittingRowId === row.id}
+        />
+      ),
     },
   ];
 

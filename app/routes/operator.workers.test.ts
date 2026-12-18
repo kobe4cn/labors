@@ -1,15 +1,28 @@
-// /operator/workers 的 loader 契约（#2013，Ban 1c-1 / #1939 拆 1/3）：只读
-// 列表页。普通运营与财务都放行（ADR 0006）；未登录 302 到登录页，
-// Worker / Requester 403（页面与 .data 请求都挡，#339）。列表一次查回
-//（listWorkersWithBan 一条 SQL），不逐个补查用户（getUsersByIds 0 次，
-// 查库次数不随 Worker 数增长）；loader 只下发姓名与拼好的展示串，不下发
-// 手机号（ADR 0013）。下 Ban / 解除在 #2014，Ban 历史详情页在 #2015。
-// marketplace 写法照 app/routes/operator.recoveries.test.ts。
+// /operator/workers 的 loader 与 action 契约（#2013、#2014，Ban 1c /
+// #1939 拆 1/3、2/3）：列表页 + 行内下 Ban / 解除表单。普通运营与财务都
+// 放行（ADR 0006）；未登录 302 到登录页，Worker / Requester 403（页面
+// 与 .data 请求都挡，#339）。列表一次查回（listWorkersWithBan 一条
+// SQL），不逐个补查用户（getUsersByIds 0 次，查库次数不随 Worker 数增
+// 长）；loader 只下发姓名与拼好的展示串，不下发手机号（ADR 0013）。
+// action 的门禁与拒绝用例照 app/routes/operator.credentials.test.ts；
+// 到期日的恶意输入类别照 app/test/malicious-inputs.test.ts。Ban 历史
+// 详情页在 #2015。marketplace 写法照 operator.recoveries.test.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.workers";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { InMemoryRepository } from "../core/fakes";
 import { countingProxy } from "../test/counting-proxy";
+import {
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+  type MaliciousCase,
+} from "../test/malicious-inputs";
 import { serializeLangCookie } from "../i18n/lang.server";
 
 const state = vi.hoisted(() => ({
@@ -129,6 +142,7 @@ async function seedBan(
 type Row = {
   id: string;
   name: string;
+  banned: boolean;
   statusLabel: string;
   expiresLabel: string;
 };
@@ -251,12 +265,14 @@ describe("/operator/workers loader：列表内容", () => {
       {
         id: "worker-1",
         name: "Worker 1",
+        banned: false,
         statusLabel: "Not banned",
         expiresLabel: "—",
       },
       {
         id: "worker-2",
         name: "Worker 2",
+        banned: true,
         statusLabel: "Banned",
         expiresLabel: "2026-12-20",
       },
@@ -275,12 +291,14 @@ describe("/operator/workers loader：列表内容", () => {
       {
         id: "worker-1",
         name: "Worker 1",
+        banned: false,
         statusLabel: "Not banned",
         expiresLabel: "—",
       },
       {
         id: "worker-2",
         name: "Worker 2",
+        banned: true,
         statusLabel: "Banned",
         expiresLabel: "2026-12-20",
       },
@@ -370,5 +388,505 @@ describe("/operator/workers loader：列表内容", () => {
     expect(counted.calls.listWorkersWithBan).toBe(1);
     // countingProxy 只给调用过的方法记键：没调过就是 undefined。
     expect(counted.calls.getUsersByIds ?? 0).toBe(0);
+  });
+});
+
+// ===== action（#2014）：行内下 Ban / 解除 =====
+
+const TODAY_NZ = "2026-12-11"; // NOW = 2026-12-11T05:00Z，NZDT +13。
+const TOMORROW_NZ = "2026-12-12";
+// 到期日 D 的到期时刻 = D 次日的 NZ 00:00（2026-12-12 → UTC 12T11:00Z）。
+const TOMORROW_EXPIRY = new Date("2026-12-12T11:00:00Z");
+
+/** action 请求：POST 到页面 URL，默认带同源 Origin（credentials.test.ts 同款）。 */
+function actionArgs(
+  body: FormData,
+  headers: Record<string, string> = {},
+  url = "http://x/operator/workers",
+): Route.ActionArgs {
+  return {
+    request: new Request(url, {
+      method: "post",
+      body,
+      headers: { Origin: "http://x", ...headers },
+    }),
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 下 Ban 表单：理由默认合法；expiresOn 不传 = 字段缺失（非法，见拒绝用例）。 */
+function banForm(
+  workerId: string,
+  overrides: { reason?: string; expiresOn?: string | File } = {},
+): FormData {
+  const form = new FormData();
+  form.set("workerId", workerId);
+  form.set("intent", "ban");
+  form.set("reason", overrides.reason ?? "测试 Ban");
+  if (overrides.expiresOn !== undefined) {
+    form.set("expiresOn", overrides.expiresOn);
+  }
+  return form;
+}
+
+/** 解除表单。 */
+function unbanForm(workerId: string, reason = "解除测试"): FormData {
+  const form = new FormData();
+  form.set("workerId", workerId);
+  form.set("intent", "unban");
+  form.set("reason", reason);
+  return form;
+}
+
+/** 某 Worker 的 Ban 历史事件（repo 层直读，审计断言不算查库）。 */
+function banHistory(workerId: string): Promise<unknown[]> {
+  return state.repo!.listWorkerBanEvents(workerId) as Promise<unknown[]>;
+}
+
+type BanActionData = {
+  data: { workerId: string; error: string };
+  init: ResponseInit;
+};
+
+/**
+ * 提交下 Ban（目标 worker-1 未 Ban、理由合法）并断言到期日被 400 挡下、
+ * 历史不写入：校验若被删掉，Ban 会写进去，条数断言变红。
+ */
+async function expectExpiryRejected(expiresOn: string | File): Promise<void> {
+  const { route, commitLogin } = await loadRoute();
+  await seedWorkers(state.repo!);
+  const cookie = await loginOperator(commitLogin, "general");
+
+  const result = (await route.action(
+    actionArgs(banForm("worker-1", { expiresOn }), { Cookie: cookie }),
+  )) as BanActionData;
+
+  expect(result.init.status).toBe(400);
+  expect(result.data).toEqual({
+    workerId: "worker-1",
+    error: "invalid_expires_at",
+  });
+  expect(await banHistory("worker-1")).toHaveLength(0);
+}
+
+describe("/operator/workers action：下 Ban 放行（#2014）", () => {
+  it("general Operator 下 Ban（理由 + 到期日）：302 回列表，历史记当前 Operator，重跑 loader 该行已更新", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(
+        banForm("worker-2", { reason: "违规操作", expiresOn: TOMORROW_NZ }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/operator/workers");
+
+    const events = await banHistory("worker-2");
+    expect(events).toHaveLength(1);
+    // 操作人是会话里的 Operator，不是表单可伪造的字段。
+    expect(events[0]).toMatchObject({
+      operatorId: "operator-test",
+      action: "ban",
+      reason: "违规操作",
+      expiresAt: TOMORROW_EXPIRY,
+    });
+
+    const rows = ((await route.loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as { rows: Row[] }).rows;
+    const row = rows.find((candidate) => candidate.id === "worker-2");
+    expect(row).toMatchObject({
+      banned: true,
+      statusLabel: "Banned",
+      expiresLabel: TOMORROW_NZ,
+    });
+  });
+
+  it("general Operator 下 Ban 严格空串到期日：按不填处理，无到期日（持续到解除）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(banForm("worker-2", { expiresOn: "" }), { Cookie: cookie }),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    const events = await banHistory("worker-2");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      operatorId: "operator-test",
+      action: "ban",
+      expiresAt: null,
+    });
+    const rows = ((await route.loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as { rows: Row[] }).rows;
+    const row = rows.find((candidate) => candidate.id === "worker-2");
+    expect(row).toMatchObject({ banned: true, statusLabel: "Banned" });
+    expect(row!.expiresLabel).toBe("No expiry");
+  });
+
+  it("finance Operator 下 Ban：同样放行（ADR 0006 两档都不挡）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const result = (await route.action(
+      actionArgs(banForm("worker-2", { expiresOn: TOMORROW_NZ }), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    const events = await banHistory("worker-2");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      operatorId: "operator-test",
+      action: "ban",
+    });
+  });
+});
+
+describe("/operator/workers action：解除放行（#2014）", () => {
+  it("general Operator 解除已被 Ban 的 Worker：302 回列表，历史记 unban 事件，该行回到未被 Ban", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedBan(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(unbanForm("worker-2", "复核后解除"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    const events = await banHistory("worker-2");
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({
+      operatorId: "operator-test",
+      action: "unban",
+      reason: "复核后解除",
+    });
+
+    const rows = ((await route.loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as { rows: Row[] }).rows;
+    const row = rows.find((candidate) => candidate.id === "worker-2");
+    expect(row).toMatchObject({
+      banned: false,
+      statusLabel: "Not banned",
+      expiresLabel: "—",
+    });
+  });
+
+  it("finance Operator 解除：同样放行（ADR 0006 两档都不挡）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedBan(state.repo!);
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const result = (await route.action(
+      actionArgs(unbanForm("worker-2"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    const events = await banHistory("worker-2");
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ operatorId: "operator-test", action: "unban" });
+  });
+});
+
+describe("/operator/workers action：业务拒绝（不写入）（#2014）", () => {
+  // 理由校验在 core（parseBanReason）：空 / 纯空白 / 控制字符 / 超长都拒。
+  it.each([
+    { label: "空串", value: "" },
+    { label: "纯空白", value: "   " },
+    { label: "含 TAB", value: "违规\t操作" },
+    {
+      label: `超长（${MAX_REJECTION_REASON_LENGTH + 1} 字符）`,
+      value: "a".repeat(MAX_REJECTION_REASON_LENGTH + 1),
+    },
+  ])("理由 $label：400 invalid_reason，历史条数不变", async ({ value }) => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(banForm("worker-2", { reason: value, expiresOn: TOMORROW_NZ }), {
+        Cookie: cookie,
+      }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ workerId: "worker-2", error: "invalid_reason" });
+    expect(await banHistory("worker-2")).toHaveLength(0);
+  });
+
+  it.each([
+    { label: "NZ 今天", value: TODAY_NZ },
+    { label: "NZ 昨天", value: "2026-12-10" },
+  ])("到期日是 $label：400 invalid_expires_at，不写入", async ({ value }) => {
+    await expectExpiryRejected(value);
+  });
+
+  it("已被 Ban 的再下 Ban：409 already_banned，历史仍只有 seedBan 一条", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedBan(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(banForm("worker-2", { expiresOn: TOMORROW_NZ }), {
+        Cookie: cookie,
+      }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ workerId: "worker-2", error: "already_banned" });
+    const events = await banHistory("worker-2");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ action: "ban", reason: "测试 Ban" });
+  });
+
+  it("未被 Ban 的解除：409 not_banned，历史条数不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(unbanForm("worker-2"), { Cookie: cookie }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ workerId: "worker-2", error: "not_banned" });
+    expect(await banHistory("worker-2")).toHaveLength(0);
+  });
+
+  it("目标 Worker 不存在：400 invalid_worker（不 500），不写入", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(banForm("worker-999", { expiresOn: TOMORROW_NZ }), {
+        Cookie: cookie,
+      }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({
+      workerId: "worker-999",
+      error: "invalid_worker",
+    });
+    expect(await banHistory("worker-2")).toHaveLength(0);
+  });
+
+  it("解除理由为空：400 invalid_reason，历史仍只有 seedBan 一条", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedBan(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(unbanForm("worker-2", ""), { Cookie: cookie }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ workerId: "worker-2", error: "invalid_reason" });
+    expect(await banHistory("worker-2")).toHaveLength(1);
+  });
+
+  it("到期日是 File：400 invalid_expires_at（singleString 得 null），不写入", async () => {
+    await expectExpiryRejected(
+      new File(["evil"], "evil.txt", { type: "text/plain" }),
+    );
+  });
+
+  it("到期日重复键：400 invalid_expires_at，不写入", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+    const form = banForm("worker-1", { expiresOn: TOMORROW_NZ });
+    form.append("expiresOn", "2027-01-01");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({
+      workerId: "worker-1",
+      error: "invalid_expires_at",
+    });
+    expect(await banHistory("worker-1")).toHaveLength(0);
+  });
+});
+
+describe("/operator/workers action：门禁（#2014）", () => {
+  it("Worker 登录（页面与 .data）：403，历史不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of [
+      "http://x/operator/workers",
+      "http://x/operator/workers.data",
+    ]) {
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(banForm("worker-2"), { Cookie: cookie }, url)),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(await banHistory("worker-2")).toHaveLength(0);
+    }
+  });
+
+  it("Requester 登录：同样 403，历史不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(banForm("worker-2"), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await banHistory("worker-2")).toHaveLength(0);
+  });
+
+  it("跨站 POST：403，且不产生任何副作用（历史仍是 seedBan 那条）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedBan(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(banForm("worker-1", { expiresOn: TOMORROW_NZ }), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    const events = await banHistory("worker-2");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ action: "ban", reason: "测试 Ban" });
+    expect(await banHistory("worker-1")).toHaveLength(0);
+  });
+
+  it("伪造 intent 值：400，历史不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+    const form = new FormData();
+    form.set("workerId", "worker-2");
+    form.set("intent", "delete");
+    form.set("reason", "测试 Ban");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(await banHistory("worker-2")).toHaveLength(0);
+  });
+
+  it("重复的 intent 键（ban + unban）：400，历史不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+    const form = banForm("worker-2", { expiresOn: TOMORROW_NZ });
+    form.append("intent", "unban");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(await banHistory("worker-2")).toHaveLength(0);
+  });
+});
+
+describe("/operator/workers action：到期日恶意输入（#2014）", () => {
+  // 各类别都提交一遍：非法 → 400 invalid_expires_at、历史不写入。目标
+  // worker-1 未 Ban——校验被删掉时 Ban 会写进去，条数断言变红。
+  it.each(controlChars)("$label：到期日错误，不写入", async (c) => {
+    await expectExpiryRejected(c.value);
+  });
+
+  it.each(slashBackslash)("$label：到期日错误，不写入", async (c) => {
+    await expectExpiryRejected(c.value);
+  });
+
+  it.each(protocolAndAt)("$label：到期日错误，不写入", async (c) => {
+    await expectExpiryRejected(c.value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：到期日错误，不写入", async (c) => {
+    await expectExpiryRejected(c.value);
+  });
+
+  // 全角数字日期：形状像 2026-12-12，但不是 ASCII 数字，必须被拒。
+  it.each(fullWidthDigits)("$label：到期日错误，不写入", async (c) => {
+    await expectExpiryRejected(c.value);
+  });
+
+  it.each(emptyAndLong)("$label", async (c) => {
+    if (c.value === "") {
+      // 严格空串是唯一放行分支：按「不填」处理，Ban 成功且无到期日。
+      const { route, commitLogin } = await loadRoute();
+      await seedWorkers(state.repo!);
+      const cookie = await loginOperator(commitLogin, "general");
+
+      const result = (await route.action(
+        actionArgs(banForm("worker-2", { expiresOn: c.value }), {
+          Cookie: cookie,
+        }),
+      )) as Response;
+
+      expect(result.status).toBe(302);
+      const events = await banHistory("worker-2");
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ action: "ban", expiresAt: null });
+    } else {
+      await expectExpiryRejected(c.value);
+    }
+  });
+});
+
+describe("banExpiresAtOf：表单值 → 到期时刻（#2014）", () => {
+  it("严格空串返回 null（不填），null（缺失键 / File / 重复键）返回 invalid", async () => {
+    const { route } = await loadRoute();
+    expect(route.banExpiresAtOf("")).toBeNull();
+    expect(route.banExpiresAtOf(null)).toBe("invalid");
+  });
+
+  it("合法日期返回次日的 NZ 00:00；NZ 今天或更早、带空白、非整串返回 invalid", async () => {
+    const { route } = await loadRoute();
+    expect(route.banExpiresAtOf(TOMORROW_NZ)).toEqual(TOMORROW_EXPIRY);
+    expect(route.banExpiresAtOf(TODAY_NZ)).toBe("invalid");
+    expect(route.banExpiresAtOf("2026-12-10")).toBe("invalid");
+    expect(route.banExpiresAtOf(" 2026-12-12 ")).toBe("invalid");
+    expect(route.banExpiresAtOf("2026/12/12")).toBe("invalid");
+    expect(route.banExpiresAtOf("2026-13-01")).toBe("invalid");
+  });
+
+  // FormData 里放不进非字符串（会成 File / 重复键，singleString 得
+  // null），nonStrings 类别直接测本函数：一律 invalid，不强转放行。
+  it.each(nonStrings)("$label：返回 invalid", async ({ value }) => {
+    const { route } = await loadRoute();
+    expect(route.banExpiresAtOf(value)).toBe("invalid");
   });
 });
