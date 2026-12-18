@@ -2680,7 +2680,10 @@ export class PostgresRepository implements Repository {
   }
 
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
-    // 两张表各查一次再合并：差额记录与退款记录都可能单独存在（#1036）
+    // 三路再合并：差额记录与退款记录都可能单独存在（#1036）；拆分路径
+    // 只写 parts，合计到分录金额的也算已处理（#2088）——parts 那路按
+    // 分录聚合后和 ledger_entries 的金额比，分录查无的比不出来、不进
+    // 集合。三条都是全表聚合，查询次数不随分录数增长（#1101）
     const refunded = await this.db
       .select({ ledgerEntryId: schema.gatewayRefunds.ledgerEntryId })
       .from(schema.gatewayRefunds);
@@ -2689,8 +2692,26 @@ export class PostgresRepository implements Repository {
         ledgerEntryId: schema.gatewayRefundShortfalls.ledgerEntryId,
       })
       .from(schema.gatewayRefundShortfalls);
+    const partsFull = await this.db
+      .select({ ledgerEntryId: schema.gatewayRefundParts.ledgerEntryId })
+      .from(schema.gatewayRefundParts)
+      .innerJoin(
+        schema.ledgerEntries,
+        eq(schema.ledgerEntries.id, schema.gatewayRefundParts.ledgerEntryId),
+      )
+      .groupBy(
+        schema.gatewayRefundParts.ledgerEntryId,
+        // id 是主键、amount 函数依赖于它，但 PG 只对分组列本身的表推断
+        // 函数依赖，跨表的要一起列进 GROUP BY
+        schema.ledgerEntries.amount,
+      )
+      .having(
+        sql`sum(${schema.gatewayRefundParts.amount}) >= ${schema.ledgerEntries.amount}`,
+      );
     return new Set(
-      [...refunded, ...shortfalls].map((row) => row.ledgerEntryId),
+      [...refunded, ...shortfalls, ...partsFull].map(
+        (row) => row.ledgerEntryId,
+      ),
     );
   }
 
