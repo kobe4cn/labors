@@ -36,6 +36,7 @@ import type {
   CreateCategoryResult,
   CreateCredentialTypeResult,
   CredentialType,
+  GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   Job,
@@ -174,6 +175,7 @@ type JobOpenPhaseRow = typeof schema.jobOpenPhases.$inferSelect;
 type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
 type AdditionalBonusRow = typeof schema.additionalBonuses.$inferSelect;
 type RecoveryActionRow = typeof schema.recoveryActions.$inferSelect;
+type GatewayRefundPartRow = typeof schema.gatewayRefundParts.$inferSelect;
 
 /**
  * 批量按 id 查之前的整理（getJobTitles / getJobPayments 共用，#1409）：
@@ -566,6 +568,19 @@ function recoveryActionFromRow(row: RecoveryActionRow): RecoveryAction {
     reason: row.reason,
     operatorId: row.operatorId,
     at: row.at,
+  };
+}
+
+function gatewayRefundPartFromRow(
+  row: GatewayRefundPartRow,
+): GatewayRefundPartRecord {
+  return {
+    ledgerEntryId: row.ledgerEntryId,
+    jobId: row.jobId,
+    paymentIntentId: row.paymentIntentId,
+    amount: row.amount,
+    reference: row.reference,
+    createdAt: row.createdAt,
   };
 }
 
@@ -2680,6 +2695,77 @@ export class PostgresRepository implements Repository {
         shortfall: row.shortfall,
       })),
     };
+  }
+
+  async recordGatewayRefundPart(
+    record: GatewayRefundPartRecord,
+  ): Promise<GatewayRefundPartRecord> {
+    // 同一 (ledgerEntryId, paymentIntentId) 重复落记录幂等：保留第一次
+    // 的记录，返回已落的那条（对齐内存 fake 的 Map 写入语义）。竞态下
+    // onConflictDoNothing 只返回空数组，再按两列查出已有那条
+    const rows = await this.db
+      .insert(schema.gatewayRefundParts)
+      .values({
+        ledgerEntryId: record.ledgerEntryId,
+        jobId: record.jobId,
+        paymentIntentId: record.paymentIntentId,
+        amount: record.amount,
+        reference: record.reference,
+        createdAt: record.createdAt,
+      })
+      .onConflictDoNothing({
+        target: [
+          schema.gatewayRefundParts.ledgerEntryId,
+          schema.gatewayRefundParts.paymentIntentId,
+        ],
+      })
+      .returning();
+    if (rows.length > 0) {
+      return gatewayRefundPartFromRow(rows[0]);
+    }
+    const existing = await this.db
+      .select()
+      .from(schema.gatewayRefundParts)
+      .where(
+        and(
+          eq(
+            schema.gatewayRefundParts.ledgerEntryId,
+            record.ledgerEntryId,
+          ),
+          eq(
+            schema.gatewayRefundParts.paymentIntentId,
+            record.paymentIntentId,
+          ),
+        ),
+      );
+    if (existing.length === 0) {
+      throw new Error(
+        `gateway_refund_parts: neither inserted nor found for ${record.ledgerEntryId}/${record.paymentIntentId}`,
+      );
+    }
+    return gatewayRefundPartFromRow(existing[0]);
+  }
+
+  async listGatewayRefundParts(
+    jobIds: readonly string[],
+  ): Promise<GatewayRefundPartRecord[]> {
+    // 非法 id 的整理见 plausibleIds（同 listGatewayRefundOutcomes）：
+    // 整理后为空就不发 SQL
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) {
+      return [];
+    }
+    // 一条查询（#1101 查库次数约定）；顺序不是契约的一部分
+    const rows = await this.db
+      .select()
+      .from(schema.gatewayRefundParts)
+      .where(inArray(schema.gatewayRefundParts.jobId, plausible))
+      .orderBy(
+        asc(schema.gatewayRefundParts.createdAt),
+        asc(schema.gatewayRefundParts.ledgerEntryId),
+        asc(schema.gatewayRefundParts.paymentIntentId),
+      );
+    return rows.map(gatewayRefundPartFromRow);
   }
 
   async recordRecoveryAction(

@@ -901,6 +901,28 @@ export const gatewayRefundShortfalls = pgTable("gateway_refund_shortfalls", {
 });
 
 /**
+ * 退款按资金来源退的拆分（#2042，ADR 0018）：一条退款分录退到哪几笔
+ * PaymentIntent、各退多少。一条分录可能拆到首次付款和几笔 Top-up 上，
+ * gateway_refunds 以 ledger_entry_id 为主键只能记一笔，拆分记这里；
+ * 主键 (ledger_entry_id, payment_intent_id)，同一分录同一笔付款只退一次。
+ * gateway_refunds 的结构和已有数据不动（#1491 的决定）。job_id 不加
+ * 外键，与 gateway_refunds 同口径。
+ */
+export const gatewayRefundParts = pgTable("gateway_refund_parts", {
+  ledgerEntryId: text("ledger_entry_id")
+    .notNull()
+    .references(() => ledgerEntries.id),
+  jobId: text("job_id").notNull(),
+  paymentIntentId: text("payment_intent_id").notNull(),
+  /** 这条分录退到这笔 PaymentIntent 上的金额（含 Service Fee）。 */
+  amount: cents("amount"),
+  reference: text("reference").notNull(),
+  createdAt: at("created_at"),
+}, (table) => [
+  primaryKey({ columns: [table.ledgerEntryId, table.paymentIntentId] }),
+]);
+
+/**
  * Recovery 处理记录（#1024，ADR 0012）：财务 Operator 按 Worker 的
  * `RECOVERY:<workerId>` 欠款余额做的核销（Write-off）/ 收回
  * （Collection）/ 催收中（Collecting）标记。只追加：UPDATE / DELETE 由

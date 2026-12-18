@@ -6229,6 +6229,159 @@ export function repositoryContract(
       expect(outcomes.shortfalls).toEqual([shortfall]);
     });
 
+    // #2042（ADR 0018）：退款按资金来源退，一条分录可拆到首次付款和几笔
+    // Top-up 上，gateway_refund_parts 按 (ledgerEntryId, paymentIntentId)
+    // 幂等记录每笔付款退了多少。
+    it("recordGatewayRefundPart 落一条拆分后 listGatewayRefundParts 按 Job 查到", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const part = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_first",
+        amount: 12_345,
+        reference: "re_part_1",
+        createdAt: PUBLISHED_AT,
+      };
+      const saved = await repo.recordGatewayRefundPart(part);
+      expect(saved).toEqual(part);
+
+      expect(await repo.listGatewayRefundParts(["job-1"])).toEqual([part]);
+      // 别的 Job 查不到这条
+      expect(await repo.listGatewayRefundParts(["job-2"])).toEqual([]);
+    });
+
+    it("同一 (ledgerEntryId, paymentIntentId) 换金额再写幂等：返回第一次的记录、金额不变", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const first = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_first",
+        amount: 12_345,
+        reference: "re_first",
+        createdAt: PUBLISHED_AT,
+      };
+      await repo.recordGatewayRefundPart(first);
+      // 同一组键再写：换金额、参考号、时间，都不覆盖第一次的记录
+      const second = await repo.recordGatewayRefundPart({
+        ...first,
+        amount: 1,
+        reference: "re_second",
+        createdAt: new Date("2026-06-01T08:00:00.000Z"),
+      });
+      expect(second).toEqual(first);
+
+      const listed = await repo.listGatewayRefundParts(["job-1"]);
+      expect(listed).toEqual([first]);
+      expect(listed[0].amount).toBe(12_345);
+    });
+
+    it("同一分录拆到多笔 PaymentIntent：每笔一条记录、都能查到", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 15_000,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const onTopUp = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_top_up",
+        amount: 5_000,
+        reference: "re_top_up",
+        createdAt: PUBLISHED_AT,
+      };
+      const onFirst = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_first",
+        amount: 10_000,
+        reference: "re_first",
+        createdAt: PUBLISHED_AT,
+      };
+      await repo.recordGatewayRefundPart(onTopUp);
+      await repo.recordGatewayRefundPart(onFirst);
+
+      // 端口不约定顺序：先断言条数，再逐条比对
+      const listed = await repo.listGatewayRefundParts(["job-1"]);
+      expect(listed).toHaveLength(2);
+      expect(listed).toContainEqual(onTopUp);
+      expect(listed).toContainEqual(onFirst);
+    });
+
+    it("listGatewayRefundParts 只返回给定 Job 的拆分；空 jobIds 返回空结果", async () => {
+      const job1Entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const job1Part = {
+        ledgerEntryId: job1Entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_first",
+        amount: 12_345,
+        reference: "re_job_1",
+        createdAt: PUBLISHED_AT,
+      };
+      await repo.recordGatewayRefundPart(job1Part);
+      const job2Entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-2",
+        to: "REQUESTER:requester-1",
+        amount: 1_000,
+        jobId: "job-2",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const job2Part = {
+        ledgerEntryId: job2Entry.id,
+        jobId: "job-2",
+        paymentIntentId: "pi_top_up",
+        amount: 1_000,
+        reference: "re_job_2",
+        createdAt: PUBLISHED_AT,
+      };
+      await repo.recordGatewayRefundPart(job2Part);
+
+      expect(await repo.listGatewayRefundParts(["job-1"])).toEqual([job1Part]);
+
+      // 一次给一组 jobId：两边的都查出来（端口不约定顺序）
+      const both = await repo.listGatewayRefundParts(["job-1", "job-2"]);
+      expect(both).toHaveLength(2);
+      expect(both).toContainEqual(job1Part);
+      expect(both).toContainEqual(job2Part);
+
+      // 空数组直接返回空结果
+      expect(await repo.listGatewayRefundParts([])).toEqual([]);
+
+      // 非法形状的 id（控制字符、斜杠、非 ASCII 近形字符）按查无处理，
+      // 与 listGatewayRefundOutcomes 同语义
+      expect(
+        await repo.listGatewayRefundParts([
+          "job\u00001",
+          "job/1",
+          "job／1",
+        ]),
+      ).toEqual([]);
+    });
+
     // #1024：Recovery 处理记录与账本条目同一事务写入。fake 不查外键、
     // PG 查，所以先建 worker 和 operator 两个用户（写法同上面的
     // recordAdditionalBonus）；失败回滚不在契约里测（注入手段两边不同），

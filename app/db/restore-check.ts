@@ -33,7 +33,7 @@ export interface RestoreCheckOptions {
   keyVersion?: number;
 }
 
-/** 行数核对的 14 张表，照 runbook「恢复后核对清单」第 1 步原文，固定顺序。 */
+/** 行数核对的 15 张表，照 runbook「恢复后核对清单」第 1 步原文，固定顺序。 */
 const ROW_COUNT_TABLES = [
   "users",
   "jobs",
@@ -45,6 +45,7 @@ const ROW_COUNT_TABLES = [
   "job_payments",
   "gateway_refunds",
   "gateway_refund_shortfalls",
+  "gateway_refund_parts",
   "recovery_actions",
   "additional_bonuses",
   "worker_bank_accounts",
@@ -101,7 +102,7 @@ export async function runRestoreCheck(
   const maxSeqWhere = maxSeq === undefined ? "" : " WHERE seq <= $1";
   const maxSeqParams = maxSeq === undefined ? [] : [maxSeq];
 
-  // 第 1 步：行数核对（14 张表 UNION ALL，ORDER BY t）。
+  // 第 1 步：行数核对（15 张表 UNION ALL，ORDER BY t）。
   const rowCountSql =
     ROW_COUNT_TABLES.map(
       (table, index) =>
