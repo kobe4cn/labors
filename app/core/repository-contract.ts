@@ -7083,6 +7083,35 @@ export function repositoryContract(
           expect(await repo.listPendingRefundEntries(bad)).toEqual([]);
         }
       });
+
+      it("FEE 出资、有 jobId 的 Service Fee 退款分录进结果（#2189 代理验收补充）", async () => {
+        const jobId = await paidJob(1, "pi_pending_fee");
+        const feeEntry = await seedEntry({ jobId, from: "FEE", amount: 530 });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([feeEntry]);
+      });
+
+      it("先过滤再限量：排在前面的已处理、没有 PI 的分录不占名额（#2189 代理验收补充）", async () => {
+        const refundedJobId = await paidJob(1, "pi_pending_order_done");
+        const refunded = await seedEntry({ jobId: refundedJobId });
+        await repo.recordGatewayRefund({
+          ledgerEntryId: refunded.id,
+          jobId: refundedJobId,
+          paymentIntentId: "pi_pending_order_done",
+          amount: 5_000,
+          reference: "re_pending_order_done",
+        });
+        const noIntent = await repo.saveJobAwaitingPayment(newJob(2), {
+          price: 10_000,
+          fee: 530,
+        });
+        await seedEntry({ jobId: noIntent.id });
+        const due = await seedEntry({
+          jobId: await paidJob(3, "pi_pending_order_due"),
+        });
+        expect(
+          (await repo.listPendingRefundEntries(1)).map((entry) => entry.id),
+        ).toEqual([due.id]);
+      });
     });
 
     // #1995 拆 2/5：网关外退款登记。钱已在 Stripe 后台手工退了，Operator
