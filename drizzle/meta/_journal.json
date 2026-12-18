@@ -540,6 +540,13 @@
       "when": 1797563894292,
       "tag": "0076_tiresome_piledriver",
       "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "7",
+      "when": 1797565981056,
+      "tag": "0077_assignments_auto_grabbed_at",
+      "breakpoints": true
     }
   ]
 }

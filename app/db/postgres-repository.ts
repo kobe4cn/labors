@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -452,6 +452,8 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
   // Abandonment（#629）的时刻：旧数据 NULL 不放键
   if (row.abandonedAt !== null) assignment.abandonedAt = row.abandonedAt;
+  // 自动成交时刻（#1997）：手动 Grab 为 NULL，不放键
+  if (row.autoGrabbedAt !== null) assignment.autoGrabbedAt = row.autoGrabbedAt;
   return assignment;
 }
 
@@ -1236,6 +1238,7 @@ export class PostgresRepository implements Repository {
     at: Date,
     limits?: { maxConcurrent: number },
     expectedPrice?: Cents,
+    opts?: { auto?: boolean },
   ): Promise<Assignment | undefined> {
     return this.db.transaction(async (tx) => {
       // 同一 Worker 的 Grab 串行化（#479）：事务级 advisory lock，事务
@@ -1369,6 +1372,8 @@ export class PostgresRepository implements Repository {
           grabbedAt: at,
           variations: [],
           rejections: [],
+          // 自动成交（#1997，ADR 0014）才写 auto_grabbed_at，手动为 NULL
+          autoGrabbedAt: opts?.auto === true ? at : null,
         })
         .returning();
       return assignmentFromRow(rows[0]);
@@ -2155,6 +2160,10 @@ export class PostgresRepository implements Repository {
         acceptedAt: next.acceptedAt ?? null,
         // Abandonment（#629）：不带时写 NULL（整体覆盖语义，同上）
         abandonedAt: next.abandonedAt ?? null,
+        // 自动成交时刻（#1997）：整体覆盖语义同上。调用方的 next 都从
+        // 存储读出、带着这一列，状态推进（含放弃转 withdrawn）原样写
+        // 回；成交后没有任何命令会清它。
+        autoGrabbedAt: next.autoGrabbedAt ?? null,
       })
       .where(
         and(
@@ -2193,6 +2202,32 @@ export class PostgresRepository implements Repository {
       .from(schema.assignments)
       .orderBy(schema.assignments.seq);
     return rows.map(assignmentFromRow);
+  }
+
+  async listAutoGrabsSince(
+    since: Date,
+  ): Promise<Array<{ workerId: string; autoGrabbedAt: Date }>> {
+    // 一条查询（#1101：查库次数不随数据量增长）：只取需要的两列，
+    // NULL（手动 Grab）与 since 之前的都在 WHERE 里挡掉，边界当刻算
+    // 在内（>=）。排序与 fake 一致（autoGrabbedAt 升序）。
+    const rows = await this.db
+      .select({
+        workerId: schema.assignments.workerId,
+        autoGrabbedAt: schema.assignments.autoGrabbedAt,
+      })
+      .from(schema.assignments)
+      .where(
+        and(
+          isNotNull(schema.assignments.autoGrabbedAt),
+          gte(schema.assignments.autoGrabbedAt, since),
+        ),
+      )
+      .orderBy(schema.assignments.autoGrabbedAt, schema.assignments.seq);
+    return rows.flatMap((row) =>
+      row.autoGrabbedAt === null
+        ? []
+        : [{ workerId: row.workerId, autoGrabbedAt: row.autoGrabbedAt }],
+    );
   }
 
   async clearAssignmentLocations(ids: readonly string[]): Promise<number> {

@@ -409,6 +409,15 @@ export const assignments = pgTable(
      * 唯一索引位（Job 可再被 Grab）；旧数据全为 NULL，读回不带键。
      */
     abandonedAt: timestamp("abandoned_at", { withTimezone: true, mode: "date" }),
+    /**
+     * 自动抢到（Auto Grab）的成交时刻（#1997，ADR 0014「上限和间隔
+     * 怎么算」）：调度进程代抢成交时写入，手动 Grab 保持 NULL。每天
+     * 上限和两单最小间隔只按非 NULL 行计数；状态推进不改它。
+     */
+    autoGrabbedAt: timestamp("auto_grabbed_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
   },
   (table) => [
     // 每个 Job 至多一条未放弃的 Assignment（#629）：写法同
@@ -417,6 +426,12 @@ export const assignments = pgTable(
     uniqueIndex("assignments_job_id_active_unique")
       .on(table.jobId)
       .where(sql`abandoned_at IS NULL`),
+    // listAutoGrabsSince（#1997）按 auto_grabbed_at 取一段时间内的自动
+    // 成交，调度进程每轮都查（#1998）；部分索引只收自动单（手动 Grab
+    // 为 NULL），表再大也不用扫全表。
+    index("assignments_auto_grabbed_at_idx")
+      .on(table.autoGrabbedAt)
+      .where(sql`auto_grabbed_at IS NOT NULL`),
   ],
 );
 

@@ -1015,6 +1015,61 @@ describePg("PostgresRepository 契约", () => {
   }));
 });
 
+// listAutoGrabsSince 给每天上限与两单间隔的核对用（#1997，#1998 接进
+// 调度规则），#1101：列表查询的查库次数必须是常数，不是对全表逐条查。
+describePg("listAutoGrabsSince 查库次数（PG 专属，#1997）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("查库次数是常数，不随 Assignment 数量增长", async () => {
+    // 造 3 条自动成交（同 Worker 时间窗错开，避开重叠拦截）
+    const windows: Array<[number, number]> = [
+      [9, 10],
+      [11, 12],
+      [13, 14],
+    ];
+    for (const [start, end] of windows) {
+      const job = await repo.saveJob({
+        requesterId: "requester-1",
+        title: `自动单 ${start}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date(`2026-01-05T${String(start).padStart(2, "0")}:00:00.000Z`),
+          end: new Date(`2026-01-05T${String(end).padStart(2, "0")}:00:00.000Z`),
+        },
+        status: "open",
+        publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+      });
+      const claimed = await repo.claimJob(job.id, "worker-1", new Date("2026-01-05T08:30:00.000Z"), undefined, undefined, { auto: true });
+      expect(claimed?.autoGrabbedAt).toEqual(new Date("2026-01-05T08:30:00.000Z"));
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      const grabs = await repo.listAutoGrabsSince(new Date("2026-01-01T00:00:00.000Z"));
+      expect(grabs).toHaveLength(3);
+      // 一条 WHERE auto_grabbed_at >= since 查询拿全部，不随数据量增长
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // savePayoutWithLines 的事务性（#1307，PG 专属）：任一批次行写失败
 // 整批回滚。内存 fake 没有 FK，契约演不出回滚，只有 PG 能锁住。
 describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {

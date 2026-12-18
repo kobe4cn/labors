@@ -1343,6 +1343,145 @@ export function repositoryContract(
       expect(await repo.listAssignments()).toEqual([assignment]);
     });
 
+    // #1997（ADR 0014「上限和间隔怎么算」）：自动成交在 Assignment 上
+    // 记 autoGrabbedAt，手动 Grab 不记——每天上限和两单最小间隔只数
+    // 自动单，来源靠这个键区分。整个对象 toEqual：手动单读回不能多出
+    // 键（键值为 undefined 也不行，显式用 in 断言）。
+    it("claimJob 带 { auto: true } 建 autoGrabbedAt = 成交时刻；不带时读回无此键（#1997）", async () => {
+      const autoJob = await repo.saveJob(newJob(1));
+      const auto = await repo.claimJob(
+        autoJob.id,
+        "worker-1",
+        GRABBED_AT,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      if (auto === undefined) {
+        throw new Error("claimJob(…, { auto: true }) 意外返回 undefined");
+      }
+      expect(auto).toEqual({
+        id: expect.any(String),
+        jobId: autoJob.id,
+        workerId: "worker-1",
+        requesterId: autoJob.requesterId,
+        status: "grabbed",
+        grabbedAt: GRABBED_AT,
+        variations: [],
+        rejections: [],
+        autoGrabbedAt: GRABBED_AT,
+      });
+      const manualJob = await repo.saveJob(newJob(2));
+      const manual = await claimOrFail(repo, manualJob.id, "worker-2");
+      expect(manual).toEqual({
+        id: expect.any(String),
+        jobId: manualJob.id,
+        workerId: "worker-2",
+        requesterId: manualJob.requesterId,
+        status: "grabbed",
+        grabbedAt: GRABBED_AT,
+        variations: [],
+        rejections: [],
+      });
+      expect("autoGrabbedAt" in manual).toBe(false);
+      expect("autoGrabbedAt" in (await repo.getAssignment(manual.id))!).toBe(
+        false,
+      );
+      // 自动单读回带键、时刻等于成交时刻
+      const autoStored = await repo.getAssignment(auto.id);
+      expect(autoStored?.autoGrabbedAt).toEqual(GRABBED_AT);
+    });
+
+    // #1997：给每天上限和两单最小间隔的核对（#1998 接进调度规则），
+    // 一次查出；只含自动单，边界当刻算在内、早 1ms 的不算。
+    it("listAutoGrabsSince 一次查出 autoGrabbedAt >= since 的自动成交：边界当刻在内、早 1ms 不算，手动单不在结果（#1997）", async () => {
+      // 同一 Worker 的两张单时间窗错开，避开重叠拦截（#479）。较晚的
+      // t2 先成交、较早的 t1 后成交：插入顺序与时刻顺序相反，结果仍按
+      // autoGrabbedAt 升序才锁得住排序（#2036 验收）。
+      const first = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const second = await repo.saveJob(newJobWithWindow(2, 11, 12));
+      const manualJob = await repo.saveJob(newJobWithWindow(3, 9, 10));
+      const t1 = new Date("2026-02-01T03:00:00.000Z");
+      const t2 = new Date(t1.getTime() + 1);
+      const auto2 = await repo.claimJob(
+        second.id,
+        "worker-1",
+        t2,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      const auto1 = await repo.claimJob(
+        first.id,
+        "worker-1",
+        t1,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      const manual = await repo.claimJob(manualJob.id, "worker-2", t2);
+      expect(manual).toBeDefined();
+      expect(auto1).toBeDefined();
+      expect(auto2).toBeDefined();
+
+      // since 早于全部成交：两单都在，按 autoGrabbedAt 升序
+      expect(
+        await repo.listAutoGrabsSince(new Date(t1.getTime() - 1)),
+      ).toEqual([
+        { workerId: "worker-1", autoGrabbedAt: t1 },
+        { workerId: "worker-1", autoGrabbedAt: t2 },
+      ]);
+      // 边界当刻算在内
+      expect(await repo.listAutoGrabsSince(t1)).toEqual([
+        { workerId: "worker-1", autoGrabbedAt: t1 },
+        { workerId: "worker-1", autoGrabbedAt: t2 },
+      ]);
+      // 早 1ms 的不算：since = t2 时 t1 那单（早 1ms）不在结果里
+      expect(await repo.listAutoGrabsSince(t2)).toEqual([
+        { workerId: "worker-1", autoGrabbedAt: t2 },
+      ]);
+      expect(
+        await repo.listAutoGrabsSince(new Date(t2.getTime() + 1)),
+      ).toEqual([]);
+    });
+
+    // #1997：autoGrabbedAt 是成交时刻的历史事实，状态推进（含放弃转
+    // withdrawn）不改它——上限和间隔按它算，被清空就少算单。
+    it("autoGrabbedAt 在状态变化（含放弃转 withdrawn）后保留（#1997）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await repo.claimJob(
+        job.id,
+        "worker-1",
+        GRABBED_AT,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      expect(claimed).toBeDefined();
+      if (claimed === undefined) throw new Error("claimJob 意外返回 undefined");
+      // 放弃转 withdrawn：autoGrabbedAt 不被条件更新的整行覆盖清掉
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimed, status: "withdrawn", abandonedAt: claimed.grabbedAt },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toEqual({
+        ...claimed,
+        status: "withdrawn",
+        abandonedAt: claimed.grabbedAt,
+        autoGrabbedAt: claimed.grabbedAt,
+      });
+      expect(
+        (await repo.getAssignment(claimed.id))?.autoGrabbedAt,
+      ).toEqual(claimed.grabbedAt);
+      // 推进后的单仍按原成交时刻查出
+      expect(await repo.listAutoGrabsSince(claimed.grabbedAt)).toEqual([
+        { workerId: claimed.workerId, autoGrabbedAt: claimed.grabbedAt },
+      ]);
+    });
+
     // #581：待付款 / 支付失败的 Job 不是 open，claimJob 一律拿不到，
     // 状态与 Assignment 都不动（对 Worker 按不存在的 Job 处理）。
     it.each(["pendingPayment", "paymentFailed"] as const)(
