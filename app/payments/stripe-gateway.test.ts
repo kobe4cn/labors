@@ -154,6 +154,55 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
         undefined,
       );
     });
+
+    // #1986：metadata 带 topUpId 的意图是 Top-up 的补付，不是首次付款。
+    // 同一 Job 只剩 Top-up 成功时必须返回 undefined——去掉这个排除判断，
+    // 下面第一条就把 Top-up 的钱当首次付款返回（红）。
+    it("metadata 带 topUpId 的 succeeded 意图被跳过：只剩 Top-up 成功时返回 undefined", async () => {
+      stubSearch([
+        {
+          ...intent("pi_topup_ok", "succeeded"),
+          metadata: { jobId, topUpId: "topup-1986" },
+        } as unknown as Stripe.PaymentIntent,
+        intent("pi_first", "requires_payment_method"),
+      ]);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.findSucceededPaymentIntentByJob(jobId)).toBe(
+        undefined,
+      );
+    });
+
+    // 首次付款也成功了：找回的是首次付款那条，不是 Top-up 的
+    it("首次付款与 Top-up 都 succeeded：返回首次付款那条", async () => {
+      stubSearch([
+        {
+          ...intent("pi_topup_ok", "succeeded"),
+          metadata: { jobId, topUpId: "topup-1986" },
+        } as unknown as Stripe.PaymentIntent,
+        intent("pi_first_ok", "succeeded"),
+      ]);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(
+        (await gateway.findSucceededPaymentIntentByJob(jobId))?.id,
+      ).toBe("pi_first_ok");
+    });
+
+    // topUpId 不是非空字符串的意图不算 Top-up（与 webhook 的判型一致）
+    it("metadata.topUpId 是空串的 succeeded 意图不算 Top-up，照常找回", async () => {
+      stubSearch([
+        {
+          ...intent("pi_empty_topup", "succeeded"),
+          metadata: { jobId, topUpId: "" },
+        } as unknown as Stripe.PaymentIntent,
+      ]);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(
+        (await gateway.findSucceededPaymentIntentByJob(jobId))?.id,
+      ).toBe("pi_empty_topup");
+    });
   });
 
   // #1122：离线扣款的请求形状与被拒转状态的分支，离线打桩锁住（sandbox
@@ -364,6 +413,169 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       await expect(chargeOffline(gateway)).rejects.toThrow(
         "Your card was declined.",
       );
+    });
+  });
+
+  // #1986：Top-up 的请求形状与取消的状态分类，离线打桩锁住（sandbox 只
+  // 看得到结果，看不到请求参数）。
+  describe("Top-up（离线打桩）", () => {
+    const sdk = new Stripe("sk_test_构造不调用 API");
+    function topUpIntent(status: Stripe.PaymentIntent.Status) {
+      return {
+        id: "pi_topup_1986",
+        status,
+        amount: 1_200,
+        metadata: { jobId: "job-1986", topUpId: "topup-1986" },
+        client_secret: "pi_topup_1986_secret_x",
+      } as unknown as Stripe.PaymentIntent;
+    }
+    function stubUnexpectedState() {
+      return vi
+        .spyOn(protoOf(sdk.paymentIntents), "cancel")
+        .mockRejectedValue(
+          new Stripe.errors.StripeInvalidRequestError({
+            message:
+              "This PaymentIntent could not be canceled because it has a status of succeeded.",
+            code: "payment_intent_unexpected_state",
+          }),
+        );
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("createTopUpPaymentIntent：幂等键是 topup:<topUpId>，metadata 带 jobId 与 topUpId，NZD、只开卡、不 confirm", async () => {
+      const create = vi
+        .spyOn(protoOf(sdk.paymentIntents), "create")
+        .mockResolvedValue(
+          topUpIntent("requires_payment_method") as unknown as Awaited<
+            ReturnType<Stripe.PaymentIntentResource["create"]>
+          >,
+        );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const intent = await gateway.createTopUpPaymentIntent({
+        jobId: "job-1986",
+        topUpId: "topup-1986",
+        amount: 1_200,
+      });
+
+      expect(create).toHaveBeenCalledTimes(1);
+      const [params, options] = create.mock.calls[0];
+      // metadata 少 jobId（读不回意图）或少 topUpId（webhook 分派不了
+      // #1987）、幂等键不是 topup: 前缀（同一 topUpId 重复创建会建出
+      // 第二笔），任何一条去掉这条断言都红。
+      expect(params).toEqual({
+        amount: 1_200,
+        currency: "nzd",
+        transfer_group: "job-1986",
+        metadata: { jobId: "job-1986", topUpId: "topup-1986" },
+        allowed_payment_method_types: ["card"],
+      });
+      expect(options).toEqual({ idempotencyKey: "topup:topup-1986" });
+      expect(intent).toEqual({
+        id: "pi_topup_1986",
+        jobId: "job-1986",
+        amount: 1_200,
+        status: "requires_payment_method",
+        clientSecret: "pi_topup_1986_secret_x",
+      });
+    });
+
+    it("cancelPaymentIntent：调 paymentIntents.cancel，取消成功返回 canceled", async () => {
+      const cancel = vi
+        .spyOn(protoOf(sdk.paymentIntents), "cancel")
+        .mockResolvedValue(
+          topUpIntent("canceled") as unknown as Awaited<
+            ReturnType<Stripe.PaymentIntentResource["cancel"]>
+          >,
+        );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.cancelPaymentIntent("pi_topup_1986")).toEqual({
+        outcome: "canceled",
+      });
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(cancel.mock.calls[0][0]).toBe("pi_topup_1986");
+    });
+
+    // 意图已经扣款成功时取消：Stripe 回 400 payment_intent_unexpected_
+    // state，适配器读回真实状态交回明确的业务结果（不抛未分类的错），
+    // 调用方据此改走退款（ADR 0018）。只认「读回是 succeeded / canceled」：
+    // 其余状态不是「能取消而取消失败」，照旧抛。
+    it("cancelPaymentIntent 遇 unexpected_state 且读回 succeeded：返回 succeeded，不抛", async () => {
+      const cancel = stubUnexpectedState();
+      const retrieve = vi
+        .spyOn(protoOf(sdk.paymentIntents), "retrieve")
+        .mockResolvedValue(
+          topUpIntent("succeeded") as unknown as Awaited<
+            ReturnType<Stripe.PaymentIntentResource["retrieve"]>
+          >,
+        );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.cancelPaymentIntent("pi_topup_1986")).toEqual({
+        outcome: "succeeded",
+      });
+      expect(cancel).toHaveBeenCalledTimes(1);
+      // 分类靠读回的真实状态：去掉 retrieve 这一步就没有依据（红）
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(retrieve.mock.calls[0][0]).toBe("pi_topup_1986");
+    });
+
+    it("cancelPaymentIntent 遇 unexpected_state 且读回 canceled：返回 canceled（重复取消）", async () => {
+      stubUnexpectedState();
+      vi.spyOn(protoOf(sdk.paymentIntents), "retrieve").mockResolvedValue(
+        topUpIntent("canceled") as unknown as Awaited<
+          ReturnType<Stripe.PaymentIntentResource["retrieve"]>
+        >,
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.cancelPaymentIntent("pi_topup_1986")).toEqual({
+        outcome: "canceled",
+      });
+    });
+
+    it("cancelPaymentIntent 遇 unexpected_state 但读回的是别的状态：原样抛，不冒充业务结果", async () => {
+      stubUnexpectedState();
+      vi.spyOn(protoOf(sdk.paymentIntents), "retrieve").mockResolvedValue(
+        topUpIntent("processing") as unknown as Awaited<
+          ReturnType<Stripe.PaymentIntentResource["retrieve"]>
+        >,
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await expect(gateway.cancelPaymentIntent("pi_topup_1986")).rejects.toThrow(
+        Stripe.errors.StripeInvalidRequestError,
+      );
+    });
+
+    // 鉴权失败、网络故障这些网关自己的故障不是「已成功」，不能被归类
+    // 成业务结果让调用方去退款
+    it.each([
+      {
+        label: "别的 code 的 StripeInvalidRequestError",
+        error: new Stripe.errors.StripeInvalidRequestError({
+          message: "No such payment_intent: 'pi_topup_1986'",
+          code: "resource_missing",
+        }),
+      },
+      {
+        label: "普通网络错误",
+        error: new Error("network down"),
+      },
+    ])("cancelPaymentIntent 遇 $label：原样抛", async ({ error }) => {
+      vi.spyOn(protoOf(sdk.paymentIntents), "cancel").mockRejectedValue(error);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const caught: unknown = await gateway
+        .cancelPaymentIntent("pi_topup_1986")
+        .catch((caught: unknown) => caught);
+
+      // 传进来的错误对象原样抛出，不是新包的错
+      expect(caught).toBe(error);
     });
   });
 
@@ -1127,6 +1339,26 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
       await stripe().setupIntents.confirm(id, {
         payment_method: "pm_card_visa",
       });
+    },
+    // #1986：等 PaymentIntent Search 把这条意图已成功的状态变成按
+    // metadata.jobId 可查（可查有约 1 分钟延迟）。等到「按 Job 能查到
+    // 这条且已是 succeeded」才返回；一直查不到就抛错让用例失败，
+    // 不静默等到超时。
+    waitForPaymentIntentSearch: async (jobId, intentId) => {
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const page = await stripe().paymentIntents.search({
+          query: `metadata['jobId']:'${jobId}'`,
+        });
+        if (
+          page.data.some(
+            (item) => item.id === intentId && item.status === "succeeded",
+          )
+        ) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+      }
+      throw new Error(`Search 90 秒后仍查不到已成功的意图 ${intentId}`);
     },
     // #1122 离线扣款结果用的测试卡（Stripe 文档的内置测试付款方式，
     // 2026-12 sandbox 实跑核实）：
