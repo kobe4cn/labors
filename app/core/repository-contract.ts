@@ -6323,6 +6323,7 @@ export function repositoryContract(
         reason: "Tier: senior, weekly reward",
         operatorId: operator.id,
         at: PUBLISHED_AT,
+        idempotencyKey: null,
       });
       expect(typeof bonus.id).toBe("string");
       expect(bonus).toEqual({
@@ -6332,6 +6333,7 @@ export function repositoryContract(
         reason: "Tier: senior, weekly reward",
         operatorId: operator.id,
         at: PUBLISHED_AT,
+        idempotencyKey: null,
       });
 
       const entries = await repo.listLedgerEntries();
@@ -6368,6 +6370,7 @@ export function repositoryContract(
       };
 
       const first = await repo.recordAdditionalBonus(input);
+      expect(first.bonus.idempotencyKey).toBe("bonus-2026-W51-worker");
       await expect(
         repo.recordAdditionalBonus(input),
       ).rejects.toBeInstanceOf(AdditionalBonusDuplicateError);
@@ -6378,7 +6381,7 @@ export function repositoryContract(
       expect(entries[0].memo).toContain(first.bonus.id);
     });
 
-    it("recordAdditionalBonus 不带幂等键（undefined / null）互不冲突，各记一笔", async () => {
+    it("recordAdditionalBonus 幂等键为 null 的多笔互不冲突，各记一笔；读出的记录都带 idempotencyKey: null", async () => {
       const worker = await repo.createUser({
         phone: "+64211234602",
         role: "worker",
@@ -6394,35 +6397,23 @@ export function repositoryContract(
         reason: "Tier: senior, weekly reward",
         operatorId: operator.id,
         at: PUBLISHED_AT,
+        idempotencyKey: null,
       };
 
-      const withoutKey = await repo.recordAdditionalBonus(base);
-      const withNull = await repo.recordAdditionalBonus({
-        ...base,
-        idempotencyKey: null,
-      });
-      expect(withNull.bonus.id).not.toBe(withoutKey.bonus.id);
-      // 连续两次同为 undefined / 同为 null 也互不冲突（查重漏了
-      // 「键为空不查」时，两个 undefined 会被当成同一个键）
-      const withoutKeyAgain = await repo.recordAdditionalBonus(base);
-      const withNullAgain = await repo.recordAdditionalBonus({
-        ...base,
-        idempotencyKey: null,
-      });
+      // 连续三次同为 null 也互不冲突（查重漏了「键为 null 不查」时，
+      // 两个 null 会被当成同一个键）
+      const first = await repo.recordAdditionalBonus(base);
+      const second = await repo.recordAdditionalBonus(base);
+      const third = await repo.recordAdditionalBonus(base);
       expect(
-        new Set([
-          withoutKey.bonus.id,
-          withNull.bonus.id,
-          withoutKeyAgain.bonus.id,
-          withNullAgain.bonus.id,
-        ]).size,
-      ).toBe(4);
+        new Set([first.bonus.id, second.bonus.id, third.bonus.id]).size,
+      ).toBe(3);
 
-      // 不带键的记录不带 idempotencyKey 属性（toEqual 忽略 undefined
-      // 不忽略 null，两边适配器一致才过）
-      expect(withoutKey.bonus).not.toHaveProperty("idempotencyKey");
-      expect(withNull.bonus).not.toHaveProperty("idempotencyKey");
-      expect(await repo.listLedgerEntries()).toHaveLength(4);
+      // 属性总在且为 null（#1281）：适配器漏映射时读出 undefined，这里变红
+      for (const { bonus } of [first, second, third]) {
+        expect(bonus).toHaveProperty("idempotencyKey", null);
+      }
+      expect(await repo.listLedgerEntries()).toHaveLength(3);
     });
 
     it("recordGatewayRefund 落记录后 id 出现在 listGatewayRefundEntryIds；同一 id 重复记录不报错、不重复", async () => {

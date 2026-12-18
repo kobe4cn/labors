@@ -5880,6 +5880,7 @@ describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
       reason: "Tier: senior, weekly reward",
       operatorId,
       at: new Date("2026-01-05T08:00:00.000Z"),
+      idempotencyKey: null,
     };
   }
 
@@ -5929,8 +5930,8 @@ describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
   });
 
   // 幂等键（#1222）：重复键第二笔整体回滚（唯一索引拒绝），Bonus 记录
-  // 条数用 port 外的 SQL 数（契约测不了）；不带键互不冲突。
-  it("③ 同一 idempotencyKey 第二次抛 AdditionalBonusDuplicateError：记录与账本都不多；不带键互不冲突", async () => {
+  // 条数用 port 外的 SQL 数（契约测不了）；键为 null 互不冲突。
+  it("③ 同一 idempotencyKey 第二次抛 AdditionalBonusDuplicateError：记录与账本都不多；键为 null 互不冲突、读出 null", async () => {
     const key = "bonus-2026-W51-worker";
     const first = await repo.recordAdditionalBonus({
       ...newBonus(),
@@ -5939,17 +5940,18 @@ describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
     await expect(
       repo.recordAdditionalBonus({ ...newBonus(), idempotencyKey: key }),
     ).rejects.toBeInstanceOf(AdditionalBonusDuplicateError);
+    expect(first.bonus.idempotencyKey).toBe(key);
     expect(await bonusRowCount()).toBe(1);
     const entries = await repo.listLedgerEntries();
     expect(entries).toHaveLength(1);
     expect(entries[0].memo).toBe(`additional-bonus:${first.bonus.id}`);
 
-    await repo.recordAdditionalBonus({
-      ...newBonus(),
-      idempotencyKey: undefined,
-    });
-    await repo.recordAdditionalBonus({ ...newBonus(), idempotencyKey: null });
+    const nullA = await repo.recordAdditionalBonus(newBonus());
+    const nullB = await repo.recordAdditionalBonus(newBonus());
     expect(await bonusRowCount()).toBe(3);
+    // 行映射总带属性（#1281）：null 列读出 null，不是缺属性
+    expect(nullA.bonus).toHaveProperty("idempotencyKey", null);
+    expect(nullB.bonus).toHaveProperty("idempotencyKey", null);
   });
 });
 
