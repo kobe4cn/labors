@@ -58,6 +58,13 @@ const en = {
     'Your Auto-Grab Rule grabbed job "{title}" for you.',
   "notifications.event.autoGrabPaused":
     "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
+  // Ban 的两个事件（#2011，#1504 拆 4/5）：不带理由、到期日等业务数据
+  // （#27 的红线，那两样在「我的」页的暂停提示区块显示）；unbanned 之后
+  // 提示区块消失，文案要能单独看懂。
+  "notifications.event.workerBanned":
+    "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
+  "notifications.event.workerUnbanned":
+    "You can grab new jobs again. The platform has lifted the pause.",
   "notifications.unread": "Unread: {count}",
   "notifications.bell.labelWithCount": "Notifications ({count} unread)",
   "notifications.empty.title": "No notifications",

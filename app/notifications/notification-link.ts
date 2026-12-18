@@ -76,6 +76,15 @@ export function notificationHref(
       // （页面自己显示「已暂停」的原因，事件不带业务数据，没有更多详情）。
       // Requester 一侧收不到，保底回本页。
       return role === "worker" ? "/worker/me/auto-grab" : null;
+    case "workerBanned":
+      // 被 Ban（#2011）只发给该 Worker：回「我的」页的暂停提示区块
+      // （#2009 已落地 id="ban" 锚点），理由与到期日在那里显示，通知
+      // 不带业务数据。Requester 一侧收不到，保底回本页。
+      return role === "worker" ? "/worker/me#ban" : null;
+    case "workerUnbanned":
+      // 解除 Ban（#2011）只发给该 Worker：回「我的」页（解除后提示区块
+      // 消失，没有更多详情）。Requester 一侧收不到，保底回本页。
+      return role === "worker" ? "/worker/me" : null;
     case "evidenceRejected":
       // 打回（#1117）只发给本单 Worker：直达 Assignment 详情看打回
       // 理由与照片；Requester 一侧收不到，保底回本页。
@@ -152,6 +161,10 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.autoGrabbed";
     case "autoGrabPaused":
       return "notifications.event.autoGrabPaused";
+    case "workerBanned":
+      return "notifications.event.workerBanned";
+    case "workerUnbanned":
+      return "notifications.event.workerUnbanned";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;

@@ -573,6 +573,67 @@ describe("自动抢单通知（#1951）：Worker 一侧的双语文案", () => {
   });
 });
 
+describe("Ban 通知（#2011）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #1951 describe 的 textsOf）：发
+   * workerBanned 与 workerUnbanned 各一条，返回文案（新的在前 →
+   * reverse 后按 publish 顺序）。两个事件都不带业务数据，不需要造 Job。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    await publish(notifier, "worker-1", { kind: "workerUnbanned" });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return { texts: data.rows.map((row) => row.text).reverse() };
+  }
+
+  it("en：逐条完整文案", async () => {
+    const { texts } = await textsOf("en");
+    expect(texts).toEqual([
+      "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
+      "You can grab new jobs again. The platform has lifted the pause.",
+    ]);
+  });
+
+  it("zh-CN：逐条完整文案（Grab → 抢单）", async () => {
+    const { texts } = await textsOf("zh-CN");
+    expect(texts).toEqual([
+      "平台已暂停你抢新单，点开查看理由和到期时间。",
+      "平台已解除暂停，你可以重新抢单。",
+    ]);
+  });
+
+  it("两种文案都不含理由、日期、电话、地址这类业务数据（#27 红线）", async () => {
+    const { texts } = await textsOf("en");
+    // 空列表会让不含断言白白通过：先钉住两条都在。
+    expect(texts).toHaveLength(2);
+    for (const text of texts) {
+      expect(text).not.toContain("+64");
+      expect(text).not.toContain("Main Street");
+      expect(text).not.toContain("Mt Wellington");
+      expect(text).not.toContain("Repeated no-shows");
+      expect(text).not.toContain("2026");
+      expect(text).not.toContain("$");
+    }
+  });
+});
+
 describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
   /** 给 worker-1 造 count 条通知，返回按发布顺序的 id 数组。 */
   async function seedNotifications(notifier: FakeNotifier, count: number) {
@@ -1074,6 +1135,36 @@ describe("/worker/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/worker/me/auto-grab");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("workerBanned：302 到 /worker/me#ban，仍标记已读（#2011）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "workerBanned",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/me#ban");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("workerUnbanned：302 到 /worker/me，仍标记已读（#2011）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "workerUnbanned",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/me");
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 
