@@ -34,6 +34,7 @@ import {
   warrantyClaimTimeoutRule,
   warrantyRepairTimeoutRule,
 } from "./warranty-claim";
+import type { WarrantyDispute } from "./warranty-claim";
 import { warrantyClaimStoreContract } from "./warranty-claim-contract";
 import {
   controlChars,
@@ -1319,6 +1320,65 @@ describe("质保期 Dispute 财务确认（驳回裁决结案，四眼原则，#
     expect(dispute.submittedAt).not.toBeUndefined();
     expect(dispute.confirmedBy).toBeUndefined();
     expect(dispute.resolvedAt).toBeUndefined();
+  });
+
+  /**
+   * 门面快速检查之后、条件写入之前记录被并发改动（#2051 验收补充）：
+   * 包一层 store，让 confirmDispute 返回 undefined（条件写入没命中），
+   * 第一次读给快速检查用的原记录，之后的重读给 afterRead 改过的记录。
+   */
+  function racedClaims(
+    ctx: Awaited<ReturnType<typeof rejectedVerdictCtx>>,
+    afterRead: (dispute: WarrantyDispute) => WarrantyDispute,
+  ) {
+    let reads = 0;
+    const store = new Proxy(ctx.store, {
+      get(target, prop, receiver) {
+        if (prop === "confirmDispute") return async () => undefined;
+        if (prop === "getDisputeByClaim") {
+          return async (claimId: string) => {
+            const dispute = await target.getDisputeByClaim(claimId);
+            reads += 1;
+            return reads === 1 || dispute === undefined
+              ? dispute
+              : afterRead(dispute);
+          };
+        }
+        const value: unknown = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return createWarrantyClaims({
+      clock: ctx.clock,
+      repo: ctx.repo,
+      store,
+      photos: ctx.photos,
+    });
+  }
+
+  it("条件写入没命中后重读：提交人已变成确认人本人时抛 DisputeSelfConfirmationError（四眼由存储层兜底，#2051 验收补充）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const claims = racedClaims(ctx, (dispute) => ({
+      ...dispute,
+      submittedBy: "operator-2",
+    }));
+
+    await expect(
+      claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+  });
+
+  it("条件写入没命中后重读：别人已并发结案时抛 WarrantyDisputeConfirmStateError，不误报四眼（#2051 验收补充）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const claims = racedClaims(ctx, (dispute) => ({
+      ...dispute,
+      confirmedBy: "operator-3",
+      resolvedAt: ctx.clock.now(),
+    }));
+
+    await expect(
+      claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+    ).rejects.toBeInstanceOf(WarrantyDisputeConfirmStateError);
   });
 
   it("不存在的 Claim：WarrantyClaimAccessError（不暴露是否存在）", async () => {
