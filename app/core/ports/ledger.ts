@@ -150,6 +150,21 @@ export interface LedgerRepository {
    */
   listGatewayRefunds(): Promise<GatewayRefundRecord[]>;
   /**
+   * 待派发的退款分录（#1014），即退款派发规则每一轮的输入，按条件查出、
+   * 不全表读。口径：①形状同原退款派发规则——jobId 非空、to 以 REQUESTER:
+   * 开头、from 以 SECURED: 开头或等于 FEE（GUARANTEE 出资的不在内）；
+   * ②还没有处理完——不在 gateway_refunds、不在 gateway_refund_shortfalls，
+   * 且 gateway_refund_parts 合计 < 分录金额（与 listGatewayRefundEntryIds
+   * 互补：那边是已处理集合，parts 不满额的仍算待派发）；③该 Job 有
+   * paymentIntentId 不为空的付款记录——没有 PI 的分录派发不了，不排除
+   * 的话限量之后会每轮占住前 limit 个名额，后面的分录饿死。按账本写入
+   * 顺序（seq 升序）取前 limit 条；limit 不是正整数时直接返回空数组、
+   * 不查库。
+   */
+  listPendingRefundEntries(
+    limit: number,
+  ): Promise<(LedgerEntry & { jobId: string })[]>;
+  /**
    * 按 Job 一次查出网关退款与退款差额记录（#1873）：详情页按每条退款
    * 分录的网关结果显示 Refunded / Refund processing。只返回给定 Job 的
    * 记录，两张表各最多一条 SQL；空 jobIds（或整理后全是非法形状的 id）
@@ -221,8 +236,8 @@ export interface LedgerRepository {
   ): Promise<ExternalRefundRegistrationResult>;
   /**
    * 这个 Job 还能登记的退款分录（#1995）：job_id 等于该 Job、
-   * to = REQUESTER:*、from = SECURED:* 或 FEE（口径同退款派发的
-   * isRefundEntry），且在 gateway_refunds / gateway_refund_shortfalls /
+   * to = REQUESTER:*、from = SECURED:* 或 FEE（形状口径同
+   * listPendingRefundEntries 的条件①），且在 gateway_refunds / gateway_refund_shortfalls /
    * gateway_refund_parts 里都没有记录。一条 SQL，按账本写入顺序；
    * 非法形状的 jobId 按查无处理、不查库。
    */

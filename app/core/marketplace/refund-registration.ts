@@ -161,7 +161,8 @@ export function createRefundRegistrationCommands(
       const reason = parseRegistrationReason(input.reason);
 
       // 分录白名单：必须在 listRegistrableRefundEntries(jobId) 的结果里
-      // （口径同退款派发的 isRefundEntry，且三张网关表都还没有记录）。
+      // （形状口径同退款派发的待派发查询 listPendingRefundEntries，且三张
+      // 网关表都还没有记录）。
       // 分录属于别的 Job、不是退款分录、已经登记 / 派发过，都落在这里。
       const entry = (await repo.listRegistrableRefundEntries(jobId)).find(
         (candidate) => candidate.id === ledgerEntryId,
