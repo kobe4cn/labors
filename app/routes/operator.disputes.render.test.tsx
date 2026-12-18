@@ -12,6 +12,7 @@ import OperatorDisputesPage from "./operator.disputes";
 import { linkHrefsByName } from "../test/markup";
 import type { Lang } from "../i18n";
 import type { AssignmentStatus } from "../core/ports";
+import type { DisputeOrigin } from "../operator/disputes";
 
 // 与 operator.disputes.tsx loader 下发的行结构一致（标题已在服务端拼好）。
 // 一行验收阶段、一行质保期（#2027 的两种都覆盖）。
@@ -21,6 +22,7 @@ type Row =
       assignmentId: string;
       title: string;
       status: AssignmentStatus;
+      origin: DisputeOrigin;
     }
   | { phase: "warranty"; claimId: string; title: string };
 
@@ -30,6 +32,7 @@ const ROWS: Row[] = [
     assignmentId: "asg-1",
     title: "Steam-clean lounge carpet",
     status: "disputed",
+    origin: "twoRejections",
   },
   {
     phase: "warranty",
@@ -37,6 +40,51 @@ const ROWS: Row[] = [
     title: "Water-blast exterior walls",
   },
 ];
+
+// 三种来源各一行（#1351），加一行质保行（来源列「—」）。
+const ORIGIN_ROWS: Row[] = [
+  {
+    phase: "acceptance",
+    assignmentId: "asg-esc",
+    title: "Escalated job",
+    status: "disputed",
+    origin: "escalated",
+  },
+  {
+    phase: "acceptance",
+    assignmentId: "asg-two",
+    title: "Twice rejected job",
+    status: "disputed",
+    origin: "twoRejections",
+  },
+  {
+    phase: "acceptance",
+    assignmentId: "asg-other",
+    title: "Worker raised job",
+    status: "disputed",
+    origin: "other",
+  },
+  {
+    phase: "warranty",
+    claimId: "claim-1",
+    title: "Warranty job",
+  },
+];
+
+/**
+ * 找出含链接文字 title 的那一行 <tr>，返回各 <td> 去掉标记后的文字；
+ * 断言调用方先确认恰好一行（否则 toHaveLength 先红）。
+ */
+function rowCells(html: string, title: string): string[][] {
+  const rows: string[][] = [];
+  for (const tr of html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)) {
+    const cells = [...tr[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(
+      (td) => td[1].replace(/<[^>]+>/g, "").trim(),
+    );
+    if (cells.includes(title)) rows.push(cells);
+  }
+  return rows;
+}
 
 function renderDisputes(
   rows: Row[],
@@ -97,7 +145,8 @@ describe("/operator/disputes 渲染（en）", () => {
     expect(html.match(/>Acceptance</g)).toHaveLength(1);
     expect(html.match(/>Warranty</g)).toHaveLength(1);
     // 质保行不查 Claim，状态列「—」恰好一个；验收行照常是状态徽章。
-    expect(html.match(/>—</g)).toHaveLength(1);
+    // 来源列在质保行也是「—」（#1351），合计两个。
+    expect(html.match(/>—</g)).toHaveLength(2);
     expect(html.match(/>In dispute</g)).toHaveLength(1);
   });
 
@@ -113,6 +162,45 @@ describe("/operator/disputes 渲染（en）", () => {
 
     expect(html.match(/<table/g)).toHaveLength(1);
     expect(html).not.toContain(">No disputes waiting for a decision.<");
+  });
+});
+
+describe("/operator/disputes 来源列（#1351）", () => {
+  it("en：表头「Origin」按 <th> 断言；每行来源单元格对应文案，质保行「—」", () => {
+    const html = renderDisputes(ORIGIN_ROWS);
+
+    expect(html).toContain(">Origin</th>");
+    // 列顺序：阶段、工单、状态、来源。
+    expect(rowCells(html, "Escalated job")).toEqual([
+      ["Acceptance", "Escalated job", "In dispute", "Escalated after rework"],
+    ]);
+    expect(rowCells(html, "Twice rejected job")).toEqual([
+      ["Acceptance", "Twice rejected job", "In dispute", "Rejected twice"],
+    ]);
+    expect(rowCells(html, "Worker raised job")).toEqual([
+      ["Acceptance", "Worker raised job", "In dispute", "Other"],
+    ]);
+    expect(rowCells(html, "Warranty job")).toEqual([
+      ["Warranty", "Warranty job", "—", "—"],
+    ]);
+  });
+
+  it("zh-CN：表头「来源」；返工后交终裁 / 两次打回 / 其他", () => {
+    const html = renderDisputes(ORIGIN_ROWS, "zh-CN");
+
+    expect(html).toContain(">来源</th>");
+    expect(rowCells(html, "Escalated job")).toEqual([
+      ["验收", "Escalated job", "Dispute 中", "返工后交终裁"],
+    ]);
+    expect(rowCells(html, "Twice rejected job")).toEqual([
+      ["验收", "Twice rejected job", "Dispute 中", "两次打回"],
+    ]);
+    expect(rowCells(html, "Worker raised job")).toEqual([
+      ["验收", "Worker raised job", "Dispute 中", "其他"],
+    ]);
+    expect(rowCells(html, "Warranty job")).toEqual([
+      ["质保期", "Warranty job", "—", "—"],
+    ]);
   });
 });
 
@@ -138,8 +226,8 @@ describe("/operator/disputes 渲染（zh-CN）", () => {
     const html = renderDisputes(ROWS, "zh-CN");
 
     expect(html.match(/>Dispute 中</g)).toHaveLength(1);
-    // 质保行状态列「—」；空态不出现。
-    expect(html.match(/>—</g)).toHaveLength(1);
+    // 质保行状态列与来源列「—」；空态不出现。
+    expect(html.match(/>—</g)).toHaveLength(2);
     expect(html).not.toContain(">没有待处理的 Dispute。<");
   });
 
