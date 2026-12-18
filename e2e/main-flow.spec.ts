@@ -12225,7 +12225,9 @@ test.describe.serial("主链路", () => {
 
     // Rework 待重交：裁决卡「已要求返工」里照旧显示说明（回归）。
     await switchLang(page, "zh-CN", detailUrl);
-    await expect(page.getByRole("heading", { name: "已要求返工" })).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "已要求返工" }),
+    ).toBeVisible();
     const reworkCard = page
       .getByRole("heading", { name: "已要求返工" })
       .locator("..");
