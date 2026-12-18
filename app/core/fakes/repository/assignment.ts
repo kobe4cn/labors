@@ -354,6 +354,24 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     );
   }
 
+  async listAbandonedWorkers(
+    jobIds: readonly string[],
+  ): Promise<Array<{ jobId: string; workerId: string }>> {
+    // 单次遍历，不随数据量分次查；只认 abandonedAt，不认 status
+    // （免责退出与 Grab 后取消也是 withdrawn 但不算放弃）。
+    const ids = new Set(jobIds);
+    const abandoned: Array<{ jobId: string; workerId: string }> = [];
+    for (const assignment of this.assignments) {
+      if (assignment.abandonedAt !== undefined && ids.has(assignment.jobId)) {
+        abandoned.push({
+          jobId: assignment.jobId,
+          workerId: assignment.workerId,
+        });
+      }
+    }
+    return abandoned;
+  }
+
   async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
     // 同步段内完成去键（同 claimJob 的约定，避免与 transition 交错）。
     // 用 delete 而不是赋 undefined：约定是「未提供时无此键」，
