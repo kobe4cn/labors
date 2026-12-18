@@ -21,6 +21,7 @@ import routesConfig from "../routes";
 import { snapshotOf, PRESET_CATEGORIES } from "../core/category";
 import { InMemoryRepository } from "../core/fakes";
 import {
+  GuaranteeAmountError,
   InMemoryWarrantyClaimStore,
   type WarrantyDispute,
 } from "../core/warranty-claim";
@@ -1590,6 +1591,60 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
     expect((await disputeOf(claimId))?.resolvedAt).toBeUndefined();
   });
+
+  // 页面过期时确认退款：Claim 已不在 refused / timedOut（core 的快速检查
+  // 抛 WarrantyClaimStateError），或累计上限在存储层原子写入里被越过
+  //（GuaranteeAmountError）。两者都映射成 409 冲突，不能冒成 500
+  //（#2148 代理验收补充）。
+  it.each([
+    [
+      "Claim 已不在可赔付状态",
+      () => {
+        const store = claimStore();
+        const get = store.get.bind(store);
+        vi.spyOn(store, "get").mockImplementation(async (id) => {
+          const claim = await get(id);
+          return claim === undefined
+            ? claim
+            : { ...claim, status: "guaranteed" as const };
+        });
+      },
+    ],
+    [
+      "累计上限在原子写入里被越过",
+      () => {
+        vi.spyOn(claimStore(), "confirmDispute").mockRejectedValue(
+          new GuaranteeAmountError("exceeds cumulative cap"),
+        );
+      },
+    ],
+  ] as const)(
+    "确认退款时%s：409 冲突，账本与 Dispute 记录不变",
+    async (_label, arrange) => {
+      const { route } = await loadRoute();
+      const { claimId } = await seedSubmittedVerdict({
+        kind: "refund",
+        amount: "10.00",
+      });
+      const cookie = await createOperator(
+        "finance-2",
+        "+64210000006",
+        "finance",
+      );
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+      const before = await disputeOf(claimId);
+      arrange();
+
+      const result = await route.action(
+        actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+      expect(result).toMatchObject({ data: { error: "conflict" } });
+      expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+      expect(await disputeOf(claimId)).toEqual(before);
+    },
+  );
 
   it("外站 Origin POST 确认：403，账本与 Dispute 记录不变", async () => {
     const { route } = await loadRoute();
