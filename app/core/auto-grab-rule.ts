@@ -21,8 +21,9 @@
 // 由 marketplace.server.ts 注入（#2000），排在十条规则的最后。每轮批量
 // 读数据每样一次；每张 open Job 另
 // 查 2 次（阶段、Requester 标记），Reliability 只对筛完剩下的候选逐个
-// 查。单张 Job 兜住异常只记日志：一条失败不拖垮同一轮的其他 Job（安全
-// 与部署约定）。
+// 查，且同一轮里同一个 Worker 只算一次（本轮 RoundData 内复用，#2076）。
+// 没有启用的规则时整轮提前返回，连全表 Job 都不读（#2076）。单张 Job
+// 兜住异常只记日志：一条失败不拖垮同一轮的其他 Job（安全与部署约定）。
 
 import { autoGrabEligibility } from "./auto-grab-eligibility";
 import { autoGrabLimitReached } from "./auto-grab-limits";
@@ -101,6 +102,14 @@ interface RoundData {
    * 下一轮从仓库重新读。
    */
   autoGrabs: Map<string, Date[]>;
+  /**
+   * workerId → 本轮已发起的 Reliability 计算（#2076）：同一轮里同一个
+   * Worker 是多张到期 Job 的候选时只算一次，后面的 Job 直接复用。存
+   * Promise 让首个调用处与后续复用处等式一致；失败的不留缓存，同一轮
+   * 后面的 Job 重新查。不跨轮缓存（多实例约定），下一轮重新计算——
+   * 成交会改 Tier 相关统计，但 Reliability 在同一轮里不会变，缓存安全。
+   */
+  reliabilityByWorker: Map<string, Promise<number>>;
 }
 
 export function autoGrabRule(deps: {
@@ -122,6 +131,9 @@ export function autoGrabRule(deps: {
     // 这一条依赖前两条的结果，不能与其余批量读并行。总量仍是每样一次。
     const config = await deps.repo.getAutoGrabConfig();
     const rules = await deps.repo.listEnabledAutoGrabRules();
+    // 没有启用的规则时整轮直接返回：没有要成交的东西，不读全表 Job、
+    // 不逐张查开放阶段（#2076）。
+    if (rules.length === 0) return;
     const since = new Date(
       now.getTime() -
         Math.max(
@@ -166,6 +178,7 @@ export function autoGrabRule(deps: {
       tierRules,
       categories,
       autoGrabs,
+      reliabilityByWorker: new Map(),
     };
 
     // 算每张 open Job 当前阶段的开始时刻，过了手动时段的才处理；阶段
@@ -227,6 +240,27 @@ export function autoGrabRule(deps: {
       }
     }
   };
+}
+
+/** 本轮内复用 Reliability（#2076，data.reliabilityByWorker 的取用逻辑）：
+    同一 Worker 第一次算、之后直接复用；失败的不留缓存，错误照旧冒给
+    单张 Job 的 try/catch。 */
+function reliabilityScore(
+  data: RoundData,
+  workerId: string,
+  settle: () => Pick<Marketplace, "getReliability">,
+): Promise<number> {
+  const cached = data.reliabilityByWorker.get(workerId);
+  if (cached !== undefined) return cached;
+  const pending = settle().getReliability(workerId).then(
+    (assessment) => assessment.score,
+    (error: unknown) => {
+      data.reliabilityByWorker.delete(workerId);
+      throw error;
+    },
+  );
+  data.reliabilityByWorker.set(workerId, pending);
+  return pending;
 }
 
 /** 处理一张过了手动时段的 open Job：筛候选、按顺序排、依次尝试成交。 */
@@ -311,7 +345,7 @@ async function autoGrabJob(input: {
     ) {
       continue;
     }
-    const { score } = await input.settle().getReliability(workerId);
+    const score = await reliabilityScore(data, workerId, input.settle);
     if (
       !autoGrabEligibility(
         // 被 Ban 的 Worker 在循环开头已按 data.banned（批量
