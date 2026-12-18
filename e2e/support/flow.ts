@@ -142,6 +142,23 @@ export function publishE2eOverlappingJob(
 }
 
 /**
+ * 发布一张指定 Category 与 Time Window 的单（#2079 自动抢单场景 e2e 用）：
+ * 其余字段同 publishE2eJob（价格 NZ$120、默认 Mount Wellington 地址）。
+ * 起止时间由调用方保证在同一个 Pacific/Auckland 本地日（自动抢单规则的
+ * 时段条件要求，app/core/auto-grab-match.ts）且 start 不早于现在
+ * （publishJob 校验）。走 marketplace()：包了 withInstantPayment，发布后
+ * 同步 confirmJobPayment，返回时 Job 已 open、不用另外调付款 helper。
+ */
+export function publishE2eJobInWindow(
+  requesterId: string,
+  title: string,
+  categoryId: string,
+  timeWindow: { start: Date; end: Date },
+): Promise<Job> {
+  return publishMainFlowJob(requesterId, title, categoryId, timeWindow);
+}
+
+/**
  * 发布一张 Time Window 现在就开着的单（#1065 的免责退出支线）：start 取
  * 3 秒后（publishJob 拒绝 start 早于现在，留 3 秒余量给发布请求本身），
  * end 再过 8 小时。免责退出要 Call-out Fee 就得在 [start, end] 内带定位
