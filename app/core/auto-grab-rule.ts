@@ -13,13 +13,16 @@
 // 内部不能再调 repo.exclusive，否则死锁；grab / claimJob 只拿
 // hashtext(workerId) 的 advisory lock，不会死锁。
 //
-// 本票不接 dueRules（#1114 的上限子票先做每天上限与两单最小间隔）：
-// 接线前同一轮里一个 Worker 可以被自动抢到多张，接上限子票时收紧。
-// 每轮批量读数据每样一次；每张 open Job 另查 2 次（阶段、Requester
-// 标记），Reliability 只对筛完剩下的候选逐个查。单张 Job 兜住异常只记
-// 日志：一条失败不拖垮同一轮的其他 Job（安全与部署约定）。
+// 每天上限与两单最小间隔已在筛候选时核对（#1998，ADR 0014「上限和间
+// 隔怎么算」）：同一 Worker 每成交一张就重新核对，超出的跳过、换下一
+// 位候选；只数自动成交的单（手动 Grab 没有 autoGrabbedAt，天然不计）。
+// dueRules 的接线留给 #2000。每轮批量读数据每样一次；每张 open Job 另
+// 查 2 次（阶段、Requester 标记），Reliability 只对筛完剩下的候选逐个
+// 查。单张 Job 兜住异常只记日志：一条失败不拖垮同一轮的其他 Job（安全
+// 与部署约定）。
 
 import { autoGrabEligibility } from "./auto-grab-eligibility";
+import { autoGrabLimitReached } from "./auto-grab-limits";
 import { autoGrabRuleMatches } from "./auto-grab-match";
 import {
   defaultRandom,
@@ -33,6 +36,7 @@ import { isGrabRejectedError } from "./marketplace/assignments";
 import type { Marketplace } from "./marketplace";
 import { openPhaseAccess } from "./open-phase-access";
 import type {
+  Assignment,
   AutoGrabRule,
   Category,
   Job,
@@ -44,6 +48,11 @@ import type {
 } from "./ports";
 import type { AutoGrabConfig, JobOpenPhase } from "./ports/open-phase";
 import { tierOf } from "./tier";
+
+const MINUTE_MS = 60_000;
+// 自动成交的回看窗口下限：本地一天最长 25 小时（夏令时切换日），当天
+// 已成交的单最早在 now − 25h；有效间隔上限可能更长，取更早者。
+const DAY_LOOKBACK_MS = 25 * 60 * MINUTE_MS;
 
 /**
  * 一张 Job 当前所在开放阶段的开始时刻（ADR 0014 的手动时段从当前阶段
@@ -82,6 +91,13 @@ interface RoundData {
   tierInputByUser: ReadonlyMap<string, WorkerTierInput>;
   tierRules: TierRule[];
   categories: Category[];
+  /**
+   * workerId → 本轮回看窗口内的自动成交时刻（升序，含已放弃的单）。
+   * 只在本轮内存里用：成交后追加、跨 Job 共享，让同一 Worker 每成交
+   * 一张就重新核对上限与间隔（ADR 0014）；不跨轮缓存（多实例约定），
+   * 下一轮从仓库重新读。
+   */
+  autoGrabs: Map<string, Date[]>;
 }
 
 export function autoGrabRule(deps: {
@@ -98,18 +114,42 @@ export function autoGrabRule(deps: {
 }): (now: Date) => Promise<void> {
   const random = deps.random ?? defaultRandom;
   return async (now: Date) => {
+    // config 与规则先读：每天上限 / 两单间隔的有效值要夹到平台值
+    //（#1954 决定 1），自动成交的回看窗口取决于全轮最大的有效间隔，
+    // 这一条依赖前两条的结果，不能与其余批量读并行。总量仍是每样一次。
+    const config = await deps.repo.getAutoGrabConfig();
+    const rules = await deps.repo.listEnabledAutoGrabRules();
+    const since = new Date(
+      now.getTime() -
+        Math.max(
+          DAY_LOOKBACK_MS,
+          Math.max(
+            config.minIntervalMinutes,
+            ...rules.map((rule) => rule.minIntervalMinutes),
+          ) * MINUTE_MS,
+        ),
+    );
     // 批量读数据，每样每轮只查一次（查库次数不随数据量增长）。
-    const [config, jobs, rules, profiles, tierInputs, tierRules, categories, workersWithBan] =
+    const [jobs, profiles, tierInputs, tierRules, categories, workersWithBan, autoGrabRecords] =
       await Promise.all([
-        deps.repo.getAutoGrabConfig(),
         deps.repo.listJobs(),
-        deps.repo.listEnabledAutoGrabRules(),
         deps.repo.listWorkerProfiles(),
         deps.repo.listWorkerTierInputs(),
         deps.repo.listTierRules(),
         deps.repo.listCategories(),
         deps.repo.listWorkersWithBan(now),
+        deps.repo.listAutoGrabsSince(since),
       ]);
+    // listAutoGrabsSince 按成交时刻升序返回，追加建组保持升序。
+    const autoGrabs = new Map<string, Date[]>();
+    for (const record of autoGrabRecords) {
+      const grabs = autoGrabs.get(record.workerId);
+      if (grabs === undefined) {
+        autoGrabs.set(record.workerId, [record.autoGrabbedAt]);
+      } else {
+        grabs.push(record.autoGrabbedAt);
+      }
+    }
     const data: RoundData = {
       config,
       rules,
@@ -122,12 +162,13 @@ export function autoGrabRule(deps: {
       tierInputByUser: new Map(tierInputs.map((input) => [input.userId, input])),
       tierRules,
       categories,
+      autoGrabs,
     };
 
     // 算每张 open Job 当前阶段的开始时刻，过了手动时段的才处理；阶段
     // 记录留给 openPhaseAccess 用，不再二次查库。listJobs 是全表查询，
     // 状态在这里筛（仓库没有按状态查的方法）。按开始时刻升序处理。
-    const manualUntilMs = config.manualGrabMinutes * 60_000;
+    const manualUntilMs = config.manualGrabMinutes * MINUTE_MS;
     const due: DueJob[] = [];
     for (const job of jobs) {
       if (job.status !== "open") continue;
@@ -137,7 +178,14 @@ export function autoGrabRule(deps: {
         due.push({ job, phase, startedAt });
       }
     }
-    due.sort((a, b) => a.startedAt.getTime() - b.startedAt.getTime());
+    // 开放时刻相同时按发布时刻、再按 id 排：顺序确定，不依赖仓库的
+    // 返回顺序（多实现一致）。
+    due.sort(
+      (a, b) =>
+        a.startedAt.getTime() - b.startedAt.getTime() ||
+        a.job.publishedAt.getTime() - b.job.publishedAt.getTime() ||
+        a.job.id.localeCompare(b.job.id),
+    );
 
     for (const { job, phase } of due) {
       try {
@@ -225,6 +273,18 @@ async function autoGrabJob(input: {
       tierAllowsPriority: tier === "senior" || tier === "certified",
     });
     if (access.kind !== "open") continue;
+    // 每天上限与两单最小间隔（#1998，ADR 0014）：记录批量读好，这里
+    // 纯内存核对，超限的先跳过、不查 Reliability（查询预算）。
+    if (
+      autoGrabLimitReached({
+        grabs: data.autoGrabs.get(workerId) ?? [],
+        now,
+        rule,
+        config: data.config,
+      })
+    ) {
+      continue;
+    }
     const { score } = await input.settle().getReliability(workerId);
     if (
       !autoGrabEligibility(
@@ -246,12 +306,14 @@ async function autoGrabJob(input: {
   }
 
   for (const candidate of orderAutoGrabCandidates(candidates, input.random)) {
-    let assignmentId: string;
+    let assignment: Assignment;
     try {
-      const assignment = await input.settle().grab(candidate.workerId, job.id, {
+      assignment = await input.settle().grab(candidate.workerId, job.id, {
         expectedPrice: job.price,
+        // 自动成交记来源（#1998）：Assignment.autoGrabbedAt = 成交时刻，
+        // 每天上限与两单间隔只数有这个时刻的单。
+        auto: true,
       });
-      assignmentId = assignment.id;
     } catch (error) {
       if (isGrabRejectedError(error)) {
         // 时间窗重叠、Tier 并发上限等：换下一位候选。
@@ -260,11 +322,23 @@ async function autoGrabJob(input: {
       // Job 已被抢走等：停止处理这张 Job（冒给上层按 Job 兜住）。
       throw error;
     }
+    // 每成交一张就把这次成交加进该 Worker 的记录，同一轮里后面的 Job
+    // 重新核对上限与间隔（ADR 0014「每抢到一张，就重新核对」）。grab
+    // 内部以 clock.now() 为成交时刻，与规则的 now 可能差一点，以返回
+    // 值为准；auto: true 下缺键到不了，兜底退回规则的 now。
+    const grabbedAt = assignment.autoGrabbedAt ?? now;
+    const grabs = data.autoGrabs.get(candidate.workerId);
+    if (grabs === undefined) {
+      data.autoGrabs.set(candidate.workerId, [grabbedAt]);
+    } else {
+      grabs.push(grabbedAt);
+      grabs.sort((a, b) => a.getTime() - b.getTime());
+    }
     try {
       await input.notifier.publish(candidate.workerId, {
         kind: "autoGrabbed",
         jobId: job.id,
-        assignmentId,
+        assignmentId: assignment.id,
       });
     } catch (error) {
       // 通知失败不影响成交结果：只记日志（同 grab 里 jobGrabbed 的口径）。
