@@ -22,6 +22,7 @@ import { createMarketplace, type PublishJobInput } from "./marketplace";
 import type { AutoGrabRule, NewJob, WorkerProfile } from "./ports";
 import {
   DEFAULT_AUTO_GRAB_CONFIG,
+  DEFAULT_OPEN_PHASE_CONFIG,
   type JobOpenPhase,
 } from "./ports/open-phase";
 
@@ -349,6 +350,62 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     expect(await repo.listLedgerEntries()).toEqual(entriesBefore);
   });
 
+  it("Favorite 专属期起算边界：发布 + 手动时段 − 1ms 不分配（Job 仍 open、没有 Assignment），正好到点分配给 Favorite", async () => {
+    const { clock, repo, marketplace, autoNotifier } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const favorite = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, favorite.id, requester.id, 10, 5);
+    await repo.saveAutoGrabRule(ruleFor(favorite.id));
+    // Favorite 标记让专属期真实开出：阶段开始就是发布时刻。
+    await repo.setRequesterMark(requester.id, favorite.id, "favorite");
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    const manualMs = DEFAULT_AUTO_GRAB_CONFIG.manualGrabMinutes * MINUTE_MS;
+
+    clock.set(new Date(NOW.getTime() + manualMs - 1));
+    await marketplace.advanceToNow();
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await assignmentsFor(repo, job.id)).toEqual([]);
+    expect(autoNotifier.items).toEqual([]);
+
+    clock.set(new Date(NOW.getTime() + manualMs));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job.id)).toEqual([
+      expect.objectContaining({ workerId: favorite.id, jobId: job.id }),
+    ]);
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([favorite.id]);
+  });
+
+  it("Priority Window 起算边界：favoriteUntil + 手动时段 − 1ms 不分配（Job 仍 open、没有 Assignment），正好到点分配给 senior", async () => {
+    const { clock, repo, marketplace, autoNotifier } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const senior = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, senior.id, requester.id, 50, 5);
+    await repo.saveAutoGrabRule(ruleFor(senior.id));
+    // Favorite 种子（无规则）让专属期真实开出：Priority Window 从
+    // favoriteUntil（发布 + 30 分钟）起算，而不是从发布时刻。
+    const favoriteSeed = await workerWithProfile(repo, "+64210000003");
+    await repo.setRequesterMark(requester.id, favoriteSeed.id, "favorite");
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    const favoriteUntilMs =
+      NOW.getTime() + DEFAULT_OPEN_PHASE_CONFIG.favoriteMinutes * MINUTE_MS;
+    const manualMs = DEFAULT_AUTO_GRAB_CONFIG.manualGrabMinutes * MINUTE_MS;
+
+    clock.set(new Date(favoriteUntilMs + manualMs - 1));
+    await marketplace.advanceToNow();
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await assignmentsFor(repo, job.id)).toEqual([]);
+    expect(autoNotifier.items).toEqual([]);
+
+    clock.set(new Date(favoriteUntilMs + manualMs));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job.id)).toEqual([
+      expect.objectContaining({ workerId: senior.id, jobId: job.id }),
+    ]);
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([senior.id]);
+  });
+
   it("manualGrabMinutes 按配置取：5 分钟时段内不分配，到点分配", async () => {
     const { clock, repo, marketplace, autoNotifier } = await setup();
     await repo.saveAutoGrabConfig({ ...DEFAULT_AUTO_GRAB_CONFIG, manualGrabMinutes: 5 });
@@ -531,15 +588,22 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     expect(autoNotifier.items).toEqual([]);
   });
 
-  it("被 Ban 的 Worker 不分配（Ban 期间 Auto-Grab Rule 不触发）", async () => {
-    const { clock, repo, marketplace, autoNotifier } = await setup();
+  it("被 Ban 的 Worker 不分配（Ban 期间 Auto-Grab Rule 不触发）：不查他的 Reliability、不对他调 grab，另一位候选成交", async () => {
+    const { clock, repo, marketplace, autoNotifier, reliabilityCalls, grabCalls } =
+      await setup();
     const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
     const operator = await repo.createUser({ phone: "+64210000009", role: "operator" });
-    const worker = await workerWithProfile(repo, "+64210000002");
-    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
-    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    // 被 Ban 的是 senior、另一位是 skilled：不排除 Ban 时 senior 按
+    // Tier 排在前面会先被尝试，下面的否定断言才挡得住。
+    const banned = await workerWithProfile(repo, "+64210000002");
+    const other = await workerWithProfile(repo, "+64210000003");
+    await giveCompletedJobs(repo, banned.id, requester.id, 50, 5);
+    await giveCompletedJobs(repo, other.id, requester.id, 10, 5);
+    for (const worker of [banned, other]) {
+      await repo.saveAutoGrabRule(ruleFor(worker.id));
+    }
     await repo.banWorker({
-      workerId: worker.id,
+      workerId: banned.id,
       operatorId: operator.id,
       reason: "test ban",
       expiresAt: null,
@@ -550,8 +614,16 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
     await marketplace.advanceToNow();
 
-    expect(await assignmentsFor(repo, job.id)).toEqual([]);
-    expect(autoNotifier.items).toEqual([]);
+    // 先钉住另一位候选确实被查过、被分配了，而且只有一位。
+    expect(reliabilityCalls).toContain(other.id);
+    expect(grabCalls).toEqual([other.id]);
+    expect(await assignmentsFor(repo, job.id)).toEqual([
+      expect.objectContaining({ workerId: other.id, jobId: job.id }),
+    ]);
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([other.id]);
+    // 再断言被 Ban 的 Worker 既没被查 Reliability，也没被尝试 grab。
+    expect(reliabilityCalls).not.toContain(banned.id);
+    expect(grabCalls).not.toContain(banned.id);
   });
 
   it("被 Requester Block 的 Worker 不分配（规则再符合也不行）；没被 Block 的候选成交", async () => {
