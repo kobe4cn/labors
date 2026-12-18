@@ -21,7 +21,7 @@ import type {
 import { RatingAlreadyExistsError } from "../../ports";
 import { DEFAULT_TIER_RULES, validateTierRules } from "../../tier";
 import { hasPendingVariation } from "../../variation";
-import { copyJob, InMemoryJobStore } from "./job";
+import { copyJob, copyTopUp, InMemoryJobStore } from "./job";
 
 /**
  * 存储里的 Assignment 是否仍满足条件更新的前置条件（见 ports.ts）。
@@ -268,6 +268,57 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       }
     } catch (error) {
       this.assignments[index] = previous;
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return copyAssignment(stored);
+  }
+
+  async applyVariationTopUp(
+    topUpId: string,
+    next: Assignment,
+    expected: AssignmentPrecondition,
+    entries: NewLedgerEntry[],
+    appliedAt: Date,
+  ): Promise<Assignment | undefined> {
+    // 同 PostgreSQL 一个事务的语义：全部前提在同步段查完再写，检查与
+    // 写入之间不能 await（同 applyTopUpPriceChange）：并发的第二次生效
+    // 会看到已转 applied 的 Top-up 或已推进的 Assignment 而返回
+    // undefined，不重复记账。id 形状非法按「不存在」处理（同 getTopUp）。
+    if (!isPlausibleId(topUpId)) return undefined;
+    const previousTopUp = this.topUps.get(topUpId);
+    const index = this.assignments.findIndex((a) => a.id === next.id);
+    if (
+      previousTopUp === undefined ||
+      previousTopUp.status !== "pending" ||
+      previousTopUp.kind !== "variation" ||
+      // 挂在别的 Assignment 上的 Variation Top-up 不许改这一条
+      previousTopUp.assignmentId !== next.id ||
+      index === -1 ||
+      !matchesPrecondition(this.assignments[index], expected)
+    ) {
+      return undefined;
+    }
+    const previous = this.assignments[index];
+    const stored = copyAssignment(next);
+    this.assignments[index] = stored;
+    this.topUps.set(
+      topUpId,
+      copyTopUp({ ...previousTopUp, status: "applied", updatedAt: appliedAt }),
+    );
+    this.unindexPendingTopUp(previousTopUp);
+    const appended: LedgerEntry[] = [];
+    try {
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
+    } catch (error) {
+      this.assignments[index] = previous;
+      this.topUps.set(topUpId, previousTopUp);
+      this.indexPendingTopUp(previousTopUp);
       // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
       this.ledger.splice(this.ledger.length - appended.length, appended.length);
       throw error;
