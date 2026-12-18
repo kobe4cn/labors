@@ -30,6 +30,10 @@
 // unknownBankBranch、同样 400 不写库；库里已有的历史账号不受影响。
 // #1525（#1480 拆 2/4）起页尾另有「退出登录」按钮：独立的原生表单 POST
 // /logout 作废会话、回到首页，不经过本 action。
+// #2009（#1504 拆 2/5）起 PageHeader 下另有「已被平台暂停接单」提示
+//（共用组件 app/worker/ban-notice.tsx，接单列表 #2010 复用）：命令层
+// myActiveBan 按 marketplace 的 clock 判定是否生效，loader 只下发理由
+// 与到期日（operatorId 不离开服务端），解除或到期后不渲染。
 import { useEffect, useState } from "react";
 import {
   Form,
@@ -41,6 +45,7 @@ import {
 } from "react-router";
 import type { Route } from "./+types/worker.me";
 
+import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { credentialAttention } from "../core/credential-attention";
 import { EQUIPMENT_IDS } from "../core/equipment";
@@ -75,6 +80,7 @@ import {
   parseNzBankAccount,
 } from "../worker/bank-account";
 import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
+import { WorkerBanNotice } from "../worker/ban-notice";
 import {
   MAX_PROFILE_TEXT_LENGTH,
   parseWorkerProfileForm,
@@ -153,6 +159,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     credentials,
     reliabilityAssessment,
     bankAccount,
+    ban,
   ] = await Promise.all([
     repo.getWorkerProfile(user.id),
     repo.listCategories(),
@@ -160,6 +167,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     repo.listWorkerCredentials(user.id),
     getServerMarketplace().getReliability(user.id),
     repo.getWorkerBankAccount(user.id),
+    // 被 Ban 的提示（#2009）：是否生效由命令层按 marketplace 的 clock
+    // 判定（不拿本页的 now，测试才拨得动钟）；到期那一刻起不再算 Ban。
+    commandsFor(user, getServerMarketplace()).myActiveBan(),
   ]);
   const values: ProfileValues = {
     homeSuburb: profile?.homeSuburb ?? "",
@@ -220,6 +230,17 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
   return {
     lang,
+    // 被 Ban 的提示（#2009）：只下发理由与到期（operatorId / bannedAt
+    // 是 Operator 侧审计数据，不离开服务端），expiresAt 转 ISO 供组件
+    // 按界面语言格式化。
+    ban:
+      ban === null
+        ? null
+        : {
+            reason: ban.reason,
+            expiresAt:
+              ban.expiresAt === null ? null : ban.expiresAt.toISOString(),
+          },
     // tierProgress 只按当前档规则取并发上限，传 tierForWorker 带回的
     // 这一条即可；仓库缺当前档时传空数组，由它兜底 DEFAULT_TIER_RULES。
     tier: tierProgress(assessment, assessment.rule ? [assessment.rule] : []),
@@ -408,6 +429,7 @@ export default function WorkerMePage() {
   // 改名避免遮蔽上面 import 的同名纯函数。
   const {
     lang,
+    ban,
     tier,
     reliability,
     profile,
@@ -510,6 +532,9 @@ export default function WorkerMePage() {
         title={t(lang, "worker.me.title")}
         description={t(lang, "worker.me.description")}
       />
+      {/* 被 Ban 的暂停接单提示（#2009）：锚点 id="ban" 整页唯一，后面的
+          Ban 通知（#2011）点进来落在这里；ban 为 null 时不渲染。 */}
+      <WorkerBanNotice lang={lang} ban={ban} />
       {/* 「我的 Credential」入口（#761）：有记录处于提醒期或（未续期的）
           过期时，链接旁出现标记，点进去处理；判定在 loader（布尔下发）。 */}
       <div className="flex flex-wrap items-center gap-2">

@@ -50,8 +50,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   listWorkerMarks: "#1479",
   // Worker Ban：下 Ban / 解除在列表页（#2014）；历史详情页由 #2015 接上。
   workerBanHistory: "#1939",
-  // Worker 读自己当前的 Ban：「我的」页提示由 #2009 接上。
-  myActiveBan: "#2009",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:
