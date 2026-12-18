@@ -25,7 +25,7 @@ import {
   rejectOnce,
   submitEvidence,
 } from "./support/flow";
-import { pool, repo } from "./support/db";
+import { pool, repo, warrantyClaims } from "./support/db";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 
@@ -41,6 +41,10 @@ const VERDICT_OPERATOR_PHONE = "+64210000204";
 const CONFIRM_WORKER_PHONE = "+64210000205";
 const CONFIRM_GENERAL_PHONE = "+64210000206";
 const CONFIRM_FINANCE_PHONE = "+64210000207";
+// 第四个用例（#2109）：照 #1338 Scenario 从 Dispute 列表入口走完整个裁决。
+const SCENARIO_WORKER_PHONE = "+64210000208";
+const SCENARIO_GENERAL_PHONE = "+64210000209";
+const SCENARIO_FINANCE_PHONE = "+64210000210";
 
 test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
   let generalPage: Page | undefined;
@@ -150,8 +154,10 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     await expect(
       warrantyRow.getByText("Warranty", { exact: true }),
     ).toBeVisible();
-    // 质保行不查 Claim，状态列是「—」。
-    await expect(warrantyRow.getByText("—", { exact: true })).toBeVisible();
+    // 质保行不查 Claim，状态列是「—」；来源列（#1351）对质保行也是「—」。
+    const warrantyCells = warrantyRow.getByRole("cell");
+    await expect(warrantyCells.nth(2)).toHaveText("—");
+    await expect(warrantyCells.nth(3)).toHaveText("—");
 
     await warrantyRow
       .getByRole("link", { name: warrantyTitle, exact: true })
@@ -428,7 +434,137 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     expect(disputeRows[0].resolved_at).not.toBeNull();
     expect(disputeRows[0].status).toBe("guaranteed");
   });
+
+  // #1338 Scenario 走通（#2109）：普通运营从侧栏「Dispute」→ 列表的
+  // Warranty 行进证据页，提交退款 10.00 → 待财务确认、NZ$10.00、表单
+  // 消失、没有「Confirm ruling」；财务同样从列表进同一页点确认 →
+  // Resolved，Claim 状态行显示 guaranteed 的文案（与 Requester 页面的
+  // requester.jobDetail.warranty.status.guaranteed 一致），库里 Claim 为
+  // guaranteed。四眼原则：提交人与确认人是两个账号。自己造一条
+  // Dispute，不依赖前面用例的数据。登录后禁止直接输网址。
+  test("照 #1338 Scenario 从 Dispute 列表走完：普通运营提交退款 10.00 后待财务确认、表单消失、没有确认按钮；财务确认后 Resolved、Claim 状态显示 guaranteed（#2109）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: SCENARIO_WORKER_PHONE,
+      role: "worker",
+    });
+    const title = "E2E warranty dispute scenario";
+    const job = await publishE2eJob("requester-1", title);
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await submitEvidence(worker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The shower door seal is leaking again",
+    );
+    await refuseWarrantyClaim(worker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "Worker refused to reseal the shower door.",
+    );
+    await repo.createUser({
+      phone: SCENARIO_GENERAL_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await repo.createUser({
+      phone: SCENARIO_FINANCE_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+
+    // ---- 普通运营：列表入口 → 提交退款 10.00。----
+    const generalContext = await browser.newContext();
+    try {
+      const general = await generalContext.newPage();
+      await login(general, SCENARIO_GENERAL_PHONE, "/operator/categories");
+      forbidDirectNavigation(general);
+      await openFromDisputeList(general, title, evidenceUrl);
+
+      const form = general.getByTestId("warranty-verdict-form");
+      await expect(form).toHaveCount(1);
+      await form.getByRole("radio", { name: "Refund" }).check();
+      await form
+        .getByRole("textbox", { name: "Refund amount (NZD)" })
+        .fill("10.00");
+      await form.getByRole("button", { name: "Submit ruling" }).click();
+
+      const verdictCard = cardOf(general, "Ruling status");
+      await expect(verdictCard).toHaveCount(1);
+      const rows = rowsOf(verdictCard);
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(cell(rows, "Refund amount")).toHaveText(/^NZ\$10\.00$/);
+      await expect(form).toHaveCount(0);
+      await expect(
+        general.getByRole("button", { name: "Confirm ruling" }),
+      ).toHaveCount(0);
+    } finally {
+      await generalContext.close();
+    }
+
+    // ---- 财务：同样从列表进同一页 → 确认裁决。----
+    const financeContext = await browser.newContext();
+    try {
+      const page = await financeContext.newPage();
+      await login(page, SCENARIO_FINANCE_PHONE, "/operator/categories");
+      forbidDirectNavigation(page);
+      await openFromDisputeList(page, title, evidenceUrl);
+
+      const verdictCard = cardOf(page, "Ruling status");
+      await expect(verdictCard).toHaveCount(1);
+      const rows = rowsOf(verdictCard);
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      // 确认前 Claim 是 refused：状态行显示 Refused，确认后才变。
+      const claimCard = cardOf(page, "Claim");
+      await expect(claimCard).toHaveCount(1);
+      const claimStatus = cell(rowsOf(claimCard), "Claim status");
+      await expect(claimStatus).toHaveText(/^Refused$/);
+
+      const confirm = page.getByRole("button", { name: "Confirm ruling" });
+      await expect(confirm).toHaveCount(1);
+      await confirm.click();
+      await expect(page).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      await expect(cell(rows, "Status")).toHaveText(/^Resolved$/);
+      await expect(confirm).toHaveCount(0);
+      await expect(claimStatus).toHaveText(/^Refunded under the Guarantee$/);
+    } finally {
+      await financeContext.close();
+    }
+
+    await expect
+      .poll(
+        async () =>
+          (await warrantyClaims().getForOperator(claim.id))?.claim.status,
+      )
+      .toBe("guaranteed");
+  });
 });
+
+/**
+ * 侧栏「Dispute」→ 列表里按 Job 标题定位 Warranty 行（共享库里还有别的
+ * 用例留下的 Warranty 行）→ 点进证据页。
+ */
+async function openFromDisputeList(
+  page: Page,
+  title: string,
+  evidenceUrl: string,
+): Promise<void> {
+  await clickNav(page, new RegExp(OPERATOR_NAV), /^Dispute$/);
+  await expect(page).toHaveURL(/\/operator\/disputes$/);
+  const row = page.getByRole("row").filter({ hasText: title });
+  await expect(row).toHaveCount(1);
+  await expect(row.getByText("Warranty", { exact: true })).toBeVisible();
+  await row.getByRole("link", { name: title, exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`${evidenceUrl}$`));
+}
 
 /**
  * 质保期 Dispute 证据页的三项（#2027 验收标准 2）：Claim 描述、Dispute

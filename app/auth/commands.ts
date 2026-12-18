@@ -1505,11 +1505,14 @@ export function commandsFor(
     },
     async escalateDispute(assignmentId, opts) {
       // #549：返工提交证据后只有 Requester 能交终裁（可 Organization 代发，
-      // 名下 Job 的 requesterId 是 orgId，与 requesterIdFor 的结果对得上）
+      // 名下 Job 的 requesterId 是 orgId，与 requesterIdFor 的结果对得上）。
+      // 留痕记实际操作的会话用户（#1349，ADR 0007）：以 Organization 名义
+      // 操作时是 Member 的 user id，不是 orgId。
       denyIfNot("requester");
       return denyIfNoDisputes().escalate(
         await requesterIdFor(opts),
         assignmentId,
+        user.id,
       );
     },
     async grab(jobId, opts) {
