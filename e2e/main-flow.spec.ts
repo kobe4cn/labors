@@ -13429,6 +13429,7 @@ test.describe.serial("主链路", () => {
       "/operator/credentials",
       "/operator/disputes",
       "/operator/warranty-claims",
+      "/operator/workers",
       "/operator/categories",
     ];
     if (isFinance) {
@@ -13437,6 +13438,7 @@ test.describe.serial("主链路", () => {
         "/operator/credentials",
         "/operator/disputes",
         "/operator/warranty-claims",
+        "/operator/workers",
         "/operator/payouts",
         "/operator/recoveries",
         "/operator/reconciliation",
