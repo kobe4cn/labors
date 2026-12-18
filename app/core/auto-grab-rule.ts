@@ -18,7 +18,8 @@
 // 位候选；只数自动成交的单（手动 Grab 没有 autoGrabbedAt，天然不计）。
 // 放弃过这张 Job 的 Worker 也不再自动派（#1999，ADR 0014「放弃后回到
 // 可抢」）：他本人手动 Grab 不受限，每轮多 1 次查询。dueRules 的接线
-// 留给 #2000。每轮批量读数据每样一次；每张 open Job 另
+// 由 marketplace.server.ts 注入（#2000），排在九条规则的最后。每轮批量
+// 读数据每样一次；每张 open Job 另
 // 查 2 次（阶段、Requester 标记），Reliability 只对筛完剩下的候选逐个
 // 查。单张 Job 兜住异常只记日志：一条失败不拖垮同一轮的其他 Job（安全
 // 与部署约定）。
