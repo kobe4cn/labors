@@ -2811,6 +2811,24 @@ describe("listOpenJobs / grab", () => {
     error.mockRestore();
   });
 
+  // #1998：自动成交记来源。grab 的 opts.auto 只有调度进程传（ADR 0014），
+  // 命令层的手动入口不暴露；autoGrabbedAt 是每天上限与两单最小间隔的
+  // 计数依据（#1997 的存储，#1998 接进规则）。
+  it("grab 带 auto: true 记 autoGrabbedAt = 成交时刻；不带则不记（#1998）", async () => {
+    const { marketplace, clock, repo } = await setup();
+    const autoJob = await marketplace.publishJob(publishInput("r1"));
+    const manualJob = await marketplace.publishJob(publishInput("r2"));
+
+    const auto = await marketplace.grab("w1", autoJob.id, { auto: true });
+    expect(auto.autoGrabbedAt).toEqual(clock.now());
+    // 存储里也带（getAssignment 读回同一份）。
+    expect((await repo.getAssignment(auto.id))?.autoGrabbedAt).toEqual(clock.now());
+
+    const manual = await marketplace.grab("w2", manualJob.id);
+    expect("autoGrabbedAt" in manual).toBe(false);
+    expect("autoGrabbedAt" in (await repo.getAssignment(manual.id))!).toBe(false);
+  });
+
   // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠的 Job 不能
   // Grab。按小时偏移取时间段（validTimeWindow 的 start 是当天 08:00Z）。
   function windowAt(startHour: number, endHour: number) {

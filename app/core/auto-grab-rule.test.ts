@@ -653,13 +653,21 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     ]);
   });
 
-  it("一轮处理多张 Job：同一 Worker 可以被自动抢到多张（本票不接上限，#1114 上限子票收紧）", async () => {
-    const { clock, repo, marketplace, autoNotifier } = await setup();
+  it("受两单最小间隔限制：同一 Worker 抢到第一张后，第二张换下一位候选（按开放先后处理，#1998）", async () => {
+    const { clock, repo, marketplace, autoNotifier, grabCalls } = await setup();
     const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
-    const worker = await workerWithProfile(repo, "+64210000002");
-    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
-    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    const first = await workerWithProfile(repo, "+64210000002");
+    const second = await workerWithProfile(repo, "+64210000003");
+    // first 是 Favorite：两位都符合时排序确定 first 先被试（照 :595 的
+    // 去随机写法，断言不靠运气）。
+    await repo.setRequesterMark(requester.id, first.id, "favorite");
+    for (const worker of [first, second]) {
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+      await repo.saveAutoGrabRule(ruleFor(worker.id));
+    }
+    // job1 先发布、先进入开放阶段：按开放先后先处理 job1。
     const job1 = await marketplace.publishJob(publishInput(requester.id));
+    clock.set(new Date(NOW.getTime() + MINUTE_MS));
     // 第二张的 Time Window 在另一天（不重叠，claimJob 不拒），同样落在
     // 规则时段与同一本地日（周六 11:00–12:00）。
     const job2 = await marketplace.publishJob({
@@ -674,23 +682,100 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
     await marketplace.advanceToNow();
 
-    const grabbed = (
-      await Promise.all([
-        assignmentsFor(repo, job1.id),
-        assignmentsFor(repo, job2.id),
-      ])
-    ).flat();
-    expect(
-      grabbed
-        .map((a) => ({ workerId: a.workerId, jobId: a.jobId }))
-        .sort((a, b) => a.jobId.localeCompare(b.jobId)),
-    ).toEqual(
-      [
-        { workerId: worker.id, jobId: job1.id },
-        { workerId: worker.id, jobId: job2.id },
-      ].sort((a, b) => a.jobId.localeCompare(b.jobId)),
+    // job1 给 first；同一轮处理 job2 时 first 刚成交、距 now 不足间隔
+    //（60 分钟），跳过换 second 成交。
+    expect(await assignmentsFor(repo, job1.id)).toEqual([
+      expect.objectContaining({ workerId: first.id, jobId: job1.id }),
+    ]);
+    expect(await assignmentsFor(repo, job2.id)).toEqual([
+      expect.objectContaining({ workerId: second.id, jobId: job2.id }),
+    ]);
+    // first 在 job2 上没被试过：筛选阶段就跳过，不是 grab 被拒。
+    expect(grabCalls).toEqual([first.id, second.id]);
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([first.id, second.id]);
+    // 自动成交的 Assignment 记 autoGrabbedAt = 成交时刻（grab 里的
+    // clock.now()，#1998）。
+    const autoAssignment = (await assignmentsFor(repo, job1.id))[0];
+    expect(autoAssignment?.autoGrabbedAt).toEqual(
+      new Date(NOW.getTime() + MANUAL_DEADLINE_MS),
     );
-    expect(autoNotifier.items).toHaveLength(2);
+  });
+
+  it("dailyCap 到达后换人：间隔已过、只超每天上限（#1998）", async () => {
+    const { clock, repo, marketplace, grabCalls } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const first = await workerWithProfile(repo, "+64210000002");
+    const second = await workerWithProfile(repo, "+64210000003");
+    await repo.setRequesterMark(requester.id, first.id, "favorite");
+    for (const worker of [first, second]) {
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    }
+    // first 的规则每天只让自动抢 1 单；间隔仍是 60 分钟。
+    await repo.saveAutoGrabRule({ ...ruleFor(first.id), dailyCap: 1 });
+    await repo.saveAutoGrabRule(ruleFor(second.id));
+
+    const job1 = await marketplace.publishJob(publishInput(requester.id));
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job1.id)).toEqual([
+      expect.objectContaining({ workerId: first.id, jobId: job1.id }),
+    ]);
+
+    // 第二轮在 61 分钟后：间隔（60 分钟）已过；first 当天已有 1 张自动
+    // 单、dailyCap 1 已到，job2 跳过 first、换 second 成交。上一轮的
+    // 成交记录按 autoGrabbedAt 从仓库读回，跨轮仍然有效。
+    const job2 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(START.getTime() + 24 * 3600_000),
+        end: new Date(END.getTime() + 24 * 3600_000),
+      },
+    });
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS + 61 * MINUTE_MS));
+    await marketplace.advanceToNow();
+
+    expect(await assignmentsFor(repo, job2.id)).toEqual([
+      expect.objectContaining({ workerId: second.id, jobId: job2.id }),
+    ]);
+    expect(grabCalls).toEqual([first.id, second.id]);
+    const secondAssignment = (await assignmentsFor(repo, job2.id))[0];
+    expect(secondAssignment?.autoGrabbedAt).toEqual(
+      new Date(NOW.getTime() + MANUAL_DEADLINE_MS + 61 * MINUTE_MS),
+    );
+  });
+
+  it("手动 Grab 的单不计入：先手动抢一张，自动照样成交，手动单不带 autoGrabbedAt（#1998）", async () => {
+    const { clock, repo, marketplace, autoNotifier } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    // dailyCap 1：手动那张不占自动配额（间隔同样不看手动单）。
+    await repo.saveAutoGrabRule({ ...ruleFor(worker.id), dailyCap: 1 });
+    // 手动抢一张窗口不重叠的 Job（两天后）。
+    const manualJob = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Manual one",
+      timeWindow: {
+        start: new Date(START.getTime() + 48 * 3600_000),
+        end: new Date(END.getTime() + 48 * 3600_000),
+      },
+    });
+    const manual = await marketplace.grab(worker.id, manualJob.id);
+    expect("autoGrabbedAt" in manual).toBe(false);
+
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    // 手动单没占每天上限：同一 Worker 的自动成交照常发生。
+    expect(await assignmentsFor(repo, job.id)).toEqual([
+      expect.objectContaining({ workerId: worker.id, jobId: job.id }),
+    ]);
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([worker.id]);
+    const auto = (await assignmentsFor(repo, job.id))[0];
+    expect(auto?.autoGrabbedAt).toEqual(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    expect("autoGrabbedAt" in manual).toBe(false);
   });
 
   it("Tier 并发上限照常生效：首位候选满载被拒（concurrencyLimit），换下一位成交", async () => {

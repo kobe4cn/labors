@@ -172,12 +172,16 @@ export interface AssignmentCommands {
    *（app/auth/commands.ts 的 grab）用 openPhaseAccessFor 判为 waiting
    * 时抛，同样 Job 保持 open。opts.tierMemo（#1050）是命令层传入的
    * 请求内 Tier 缓存格：命令层开放阶段判定已算过 Tier 时这里复用，
-   * 一次 Grab 整个请求只算一次；不传时现算，行为不变。
+   * 一次 Grab 整个请求只算一次；不传时现算，行为不变。opts.auto
+   * （#1998）只有调度进程的 autoGrabRule 传：把这次成交标记为自动
+   * （Assignment.autoGrabbedAt = 成交时刻，ADR 0014「上限和间隔怎么
+   * 算」，每天上限与两单最小间隔只数有这个时刻的单）。手动 Grab 的
+   * 命令层入口不暴露它，一律不带。
    */
   grab(
     workerId: string,
     jobId: string,
-    opts?: { expectedPrice?: Cents; tierMemo?: TierMemo },
+    opts?: { expectedPrice?: Cents; tierMemo?: TierMemo; auto?: true },
   ): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
@@ -578,6 +582,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         clock.now(),
         { maxConcurrent },
         opts?.expectedPrice,
+        // 自动成交（#1998）才传：claimJob 里只有这个参数影响
+        // autoGrabbedAt 的写入，其余检查与手动完全一致。
+        opts?.auto === true ? { auto: true } : undefined,
       );
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
