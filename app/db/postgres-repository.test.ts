@@ -12205,17 +12205,17 @@ describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
     }
   }
 
+  /** 用例超时要长过两段锁等待轮询（各 5 秒）：轮询等不到时报的是计数
+      断言、finally 能放锁，而不是用例先超时、持锁连接一直挂着拖住后面
+      的 truncate。 */
+  const LOCK_WAIT_TEST_TIMEOUT_MS = 20_000;
+
   /** 轮询等本库里停在锁上的会话数到 expected（写法同 #479 的屏障）：
       排除持锁连接自己的 pid、限定 current_database()，并行的其他 PG
       用例不干扰计数。只看 wait_event_type = 'Lock'，不细分 wait_event
       （等行锁时可能是 tuple，也可能是 transactionid）。规则一轮在
       claimJob 之前有很多批量读，什么时候停到门口只能轮询，不能靠固定
       等待。 */
-  /** 用例超时要长过两段锁等待轮询（各 5 秒）：轮询等不到时报的是计数
-      断言、finally 能放锁，而不是用例先超时、持锁连接一直挂着拖住后面
-      的 truncate。 */
-  const LOCK_WAIT_TEST_TIMEOUT_MS = 20_000;
-
   async function waitForLockWaiters(holderPid: number, expected: number): Promise<void> {
     await vi.waitFor(async () => {
       const { rows } = await pool.query<{ n: number }>(
