@@ -4862,7 +4862,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     // label 断言放在表单片段作用域：卡里还有发起 Claim 表单的 label
     // （refused 已结束、不拦发起 Claim，两个表单同卡共存）。
     expect(textsOf(forms[0]!, "label")).toEqual([
-      "写明争议所在（必填）",
+      "写明分歧所在（必填）",
       "添加照片（可选，最多 5 张）",
     ]);
     expect(textsOf(items[0]!, "button")).toEqual(["发起 Dispute"]);

@@ -399,13 +399,13 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 质保期内且没有 Dispute 的 Claim 带「发起 Dispute」表单（说明加照片，
   // 与 Worker 发起 Dispute 同一套规则）；提交后这条 Claim 显示等待运营
   // 裁决（Operator 按术语表译「运营」，Dispute 不译）。
-  "requester.jobDetail.warranty.dispute.statementLabel": "写明争议所在（必填）",
+  "requester.jobDetail.warranty.dispute.statementLabel": "写明分歧所在（必填）",
   "requester.jobDetail.warranty.dispute.photoLabel": "添加照片（可选，最多 5 张）",
   "requester.jobDetail.warranty.dispute.submit": "发起 Dispute",
   "requester.jobDetail.warranty.dispute.pending": "已提交 Dispute，等待运营裁决",
   // 说明的字段错误码（与 Worker 发起 Dispute 同一套）：不回显提交的说明。
   "requester.jobDetail.warranty.dispute.error.statement.required":
-    "请写明争议所在。",
+    "请写明分歧所在。",
   "requester.jobDetail.warranty.dispute.error.statement.invalidCharacters":
     "说明包含无法保存的字符，请去掉特殊字符后重试。",
   "requester.jobDetail.warranty.dispute.error.statement.tooLong":
