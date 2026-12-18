@@ -185,9 +185,6 @@ export function refundDispatchRule(deps: {
       // 耗尽的就是它）。本轮没有来源可退（sources 不会为空：走这条路径
       // 的 Job 至少有一笔 Top-up）时保持 undefined
       let shortfallIntentId: string | undefined;
-      // 有来源因为已退金额不确定被跳过时不是「退完」：差额不记，下一轮
-      // 按落库的记录重算后还能接着退
-      let skippedUncertain = false;
       for (const source of sources) {
         if (remaining === 0) {
           break;
@@ -198,10 +195,13 @@ export function refundDispatchRule(deps: {
           continue;
         }
         // 本轮这个 PaymentIntent 的已退金额不确定（前面分录的网关调用
-        // 抛错或落记录失败）：不调网关，差额也不记，下一轮重算
+        // 抛错或落记录失败）：本轮放弃这条分录剩下的来源，不调网关、差
+        // 额也不记，下一轮按落库的记录重算。不能跳过它接着退后面的来源：
+        // 一条分录只按来源顺序的前缀推进，否则下一轮这笔来源恢复可退时
+        // 分录会改从它退、换了幂等键，本轮在后面来源上抛错（钱可能已退）
+        // 的那个键永远不再重放，就是重复退款（#2100 代理验收）
         if (uncertain.has(source.paymentIntentId)) {
-          skippedUncertain = true;
-          continue;
+          return;
         }
         // 这笔来源还剩下的可退额 = 实收 − 落库已退 − 本轮已退，下限 0
         const refundable = Math.max(
@@ -259,11 +259,7 @@ export function refundDispatchRule(deps: {
         }
         remaining -= toRefund;
       }
-      if (
-        remaining > 0 &&
-        !skippedUncertain &&
-        shortfallIntentId !== undefined
-      ) {
+      if (remaining > 0 && shortfallIntentId !== undefined) {
         // 所有来源退完还不够：沿用差额分支，refundedAmount 是这条分录
         // 已退的合计（含之前的 parts）。完整口径在 #2088
         await recordShortfall(

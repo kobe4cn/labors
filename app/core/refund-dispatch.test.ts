@@ -1441,4 +1441,71 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       new Set([beforeEntry.id]),
     );
   });
+
+  it("Top-up 的生效时间与分录 at 恰好相同（同一次读时钟）：这笔 Top-up 算进分录的来源，走拆分、先退 Top-up（#2100 代理验收）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const job = paid.job;
+    const same = new Date(NOW.getTime() + 60_000);
+    const topUp = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      same,
+    );
+    const entry = await appendRefundEntry(repo, job.id, "r1", 1_262, same);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds).toHaveLength(1);
+    expect(payments.refunds[0]).toMatchObject({
+      paymentIntentId: topUp.paymentIntentId,
+      amount: 1_262,
+      idempotencyKey: `${entry.id}:${topUp.paymentIntentId}`,
+    });
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+  });
+
+  it("前一条分录让 Top-up 的已退金额变得不确定：同一轮后面的分录不跳过它去退首次付款，整条留到下一轮按「最新 Top-up 在先」退（#2100 代理验收）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const job = paid.job;
+    const initialIntentId = paid.intentId;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    // 来源 [Y（1_262）, 首次付款]，两条分录都在 Y 生效之后产生
+    const topUpY = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    const first = await appendRefundEntry(repo, job.id, "r1", 500);
+    const second = await appendRefundEntry(repo, job.id, "r1", 500);
+
+    // 第一轮：第一条在 Y 上抛错（钱可能已退），Y 本轮不确定；第二条
+    // 不能绕过 Y 去退首次付款，否则下一轮它会改从 Y 退、换了键
+    payments.failNextRefund();
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledTimes(1);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    const keys = refundCalls.mock.calls.map((call) => call[0]?.idempotencyKey);
+    expect(keys).toEqual([
+      `${first.id}:${topUpY.paymentIntentId}`,
+      `${first.id}:${topUpY.paymentIntentId}`,
+      `${second.id}:${topUpY.paymentIntentId}`,
+    ]);
+    expect(keys).not.toContain(`${second.id}:${initialIntentId}`);
+    expect(error).toHaveBeenCalledTimes(1);
+  });
 });
