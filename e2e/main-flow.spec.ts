@@ -8941,6 +8941,14 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toHaveCount(0);
+    // #1350（票面 Browser check 3）：两次打回自动进的 Dispute 没有交终裁
+    // 留痕，裁决区不渲染「Escalated by / Escalated at」两行。
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      rulingCard.getByText("Escalated at", { exact: true }),
+    ).toHaveCount(0);
     await reworkOption.check();
     await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
 
