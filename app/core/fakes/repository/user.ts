@@ -148,15 +148,16 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
     at: Date,
     limits?: { maxConcurrent: number },
     expectedPrice?: Cents,
+    opts?: { auto?: boolean },
   ): Promise<Assignment | undefined> {
     const job = this.jobs.get(jobId);
     if (job === undefined || job.status !== "open") {
-      return super.claimJob(jobId, workerId, at, limits, expectedPrice);
+      return super.claimJob(jobId, workerId, at, limits, expectedPrice, opts);
     }
     if (activeBanFromEvents(this.banEventsOf(workerId), at) !== null) {
       throw new GrabRejectedError("banned");
     }
-    return super.claimJob(jobId, workerId, at, limits, expectedPrice);
+    return super.claimJob(jobId, workerId, at, limits, expectedPrice, opts);
   }
 
   /** 该 Worker 的全部 Ban 事件（seq 升序），读写共用。 */

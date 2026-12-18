@@ -228,7 +228,9 @@ async function autoGrabJob(input: {
     const { score } = await input.settle().getReliability(workerId);
     if (
       !autoGrabEligibility(
-        { tier, reliability: score },
+        // 被 Ban 的 Worker 在循环开头已按 data.banned（批量
+        // listWorkersWithBan）跳过，这里不再逐人查 Ban。
+        { tier, reliability: score, banned: false },
         data.config.minReliability,
       ).ok
     ) {

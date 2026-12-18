@@ -139,6 +139,13 @@ export interface Assignment {
    * Grab）。
    */
   abandonedAt?: Date;
+  /**
+   * 自动抢到（Auto Grab）的成交时刻（ADR 0014「上限和间隔怎么算」，
+   * #1997）：claimJob 带 { auto: true } 时写入，手动 Grab 不写、读回
+   * 无此键。每天上限和两单最小间隔只按有这个时刻的单计数，状态推进
+   * （含放弃转 withdrawn）不改它。
+   */
+  autoGrabbedAt?: Date;
 }
 
 /**
@@ -270,6 +277,10 @@ export interface AssignmentRepository {
    * banned）。与下 Ban 并发时按谁先提交来裁定：Grab 先提交、Ban 随后
    * 生效，这单已有 Assignment、照常做完；Ban 先提交则 Grab 被拒——
    * 不会出现「Ban 已生效、Grab 仍成功」。
+   * #1997 起可选传 opts：{ auto: true } 表示调度进程代抢的自动成交
+   * （ADR 0014），建出的 Assignment 带 autoGrabbedAt = at；不传或
+   * auto 不为 true 是手动 Grab，不写。两个实现的其他检查与置位顺序
+   * 完全一致，auto 只影响这一列。
    * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
    */
   claimJob(
@@ -278,6 +289,7 @@ export interface AssignmentRepository {
     at: Date,
     limits?: { maxConcurrent: number },
     expectedPrice?: Cents,
+    opts?: { auto?: boolean },
   ): Promise<Assignment | undefined>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   /**
@@ -332,6 +344,16 @@ export interface AssignmentRepository {
     entries: NewLedgerEntry[],
   ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;
+  /**
+   * 一次查出 autoGrabbedAt >= since 的自动成交（#1997，ADR 0014）：
+   * 给每天上限和两单最小间隔的核对用（#1998 接进调度规则）。只含
+   * 自动抢到的单，手动 Grab 不在结果里；边界当刻算在内。结果按
+   * autoGrabbedAt 升序。查库次数固定（一条查询），不随数据量增长
+   * （#1101）。
+   */
+  listAutoGrabsSince(
+    since: Date,
+  ): Promise<Array<{ workerId: string; autoGrabbedAt: Date }>>;
   /**
    * 清掉这批 Assignment 的两组定位（#462 定位保存期限）：Check-in 的
    * checkInLocation 与 Completion Evidence 的 evidence.location（存储里

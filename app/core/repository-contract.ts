@@ -31,6 +31,7 @@ import {
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
+  TopUpPaymentIntentConflictError,
 } from "./ports";
 import type {
   Assignment,
@@ -50,6 +51,7 @@ import type {
   Rejection,
   Repository,
   TierRule,
+  TopUp,
   WorkerCredential,
   WorkerProfile,
 } from "./ports";
@@ -1339,6 +1341,145 @@ export function repositoryContract(
         await repo.claimJob("missing", "worker-1", GRABBED_AT),
       ).toBeUndefined();
       expect(await repo.listAssignments()).toEqual([assignment]);
+    });
+
+    // #1997（ADR 0014「上限和间隔怎么算」）：自动成交在 Assignment 上
+    // 记 autoGrabbedAt，手动 Grab 不记——每天上限和两单最小间隔只数
+    // 自动单，来源靠这个键区分。整个对象 toEqual：手动单读回不能多出
+    // 键（键值为 undefined 也不行，显式用 in 断言）。
+    it("claimJob 带 { auto: true } 建 autoGrabbedAt = 成交时刻；不带时读回无此键（#1997）", async () => {
+      const autoJob = await repo.saveJob(newJob(1));
+      const auto = await repo.claimJob(
+        autoJob.id,
+        "worker-1",
+        GRABBED_AT,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      if (auto === undefined) {
+        throw new Error("claimJob(…, { auto: true }) 意外返回 undefined");
+      }
+      expect(auto).toEqual({
+        id: expect.any(String),
+        jobId: autoJob.id,
+        workerId: "worker-1",
+        requesterId: autoJob.requesterId,
+        status: "grabbed",
+        grabbedAt: GRABBED_AT,
+        variations: [],
+        rejections: [],
+        autoGrabbedAt: GRABBED_AT,
+      });
+      const manualJob = await repo.saveJob(newJob(2));
+      const manual = await claimOrFail(repo, manualJob.id, "worker-2");
+      expect(manual).toEqual({
+        id: expect.any(String),
+        jobId: manualJob.id,
+        workerId: "worker-2",
+        requesterId: manualJob.requesterId,
+        status: "grabbed",
+        grabbedAt: GRABBED_AT,
+        variations: [],
+        rejections: [],
+      });
+      expect("autoGrabbedAt" in manual).toBe(false);
+      expect("autoGrabbedAt" in (await repo.getAssignment(manual.id))!).toBe(
+        false,
+      );
+      // 自动单读回带键、时刻等于成交时刻
+      const autoStored = await repo.getAssignment(auto.id);
+      expect(autoStored?.autoGrabbedAt).toEqual(GRABBED_AT);
+    });
+
+    // #1997：给每天上限和两单最小间隔的核对（#1998 接进调度规则），
+    // 一次查出；只含自动单，边界当刻算在内、早 1ms 的不算。
+    it("listAutoGrabsSince 一次查出 autoGrabbedAt >= since 的自动成交：边界当刻在内、早 1ms 不算，手动单不在结果（#1997）", async () => {
+      // 同一 Worker 的两张单时间窗错开，避开重叠拦截（#479）。较晚的
+      // t2 先成交、较早的 t1 后成交：插入顺序与时刻顺序相反，结果仍按
+      // autoGrabbedAt 升序才锁得住排序（#2036 验收）。
+      const first = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const second = await repo.saveJob(newJobWithWindow(2, 11, 12));
+      const manualJob = await repo.saveJob(newJobWithWindow(3, 9, 10));
+      const t1 = new Date("2026-02-01T03:00:00.000Z");
+      const t2 = new Date(t1.getTime() + 1);
+      const auto2 = await repo.claimJob(
+        second.id,
+        "worker-1",
+        t2,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      const auto1 = await repo.claimJob(
+        first.id,
+        "worker-1",
+        t1,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      const manual = await repo.claimJob(manualJob.id, "worker-2", t2);
+      expect(manual).toBeDefined();
+      expect(auto1).toBeDefined();
+      expect(auto2).toBeDefined();
+
+      // since 早于全部成交：两单都在，按 autoGrabbedAt 升序
+      expect(
+        await repo.listAutoGrabsSince(new Date(t1.getTime() - 1)),
+      ).toEqual([
+        { workerId: "worker-1", autoGrabbedAt: t1 },
+        { workerId: "worker-1", autoGrabbedAt: t2 },
+      ]);
+      // 边界当刻算在内
+      expect(await repo.listAutoGrabsSince(t1)).toEqual([
+        { workerId: "worker-1", autoGrabbedAt: t1 },
+        { workerId: "worker-1", autoGrabbedAt: t2 },
+      ]);
+      // 早 1ms 的不算：since = t2 时 t1 那单（早 1ms）不在结果里
+      expect(await repo.listAutoGrabsSince(t2)).toEqual([
+        { workerId: "worker-1", autoGrabbedAt: t2 },
+      ]);
+      expect(
+        await repo.listAutoGrabsSince(new Date(t2.getTime() + 1)),
+      ).toEqual([]);
+    });
+
+    // #1997：autoGrabbedAt 是成交时刻的历史事实，状态推进（含放弃转
+    // withdrawn）不改它——上限和间隔按它算，被清空就少算单。
+    it("autoGrabbedAt 在状态变化（含放弃转 withdrawn）后保留（#1997）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await repo.claimJob(
+        job.id,
+        "worker-1",
+        GRABBED_AT,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      expect(claimed).toBeDefined();
+      if (claimed === undefined) throw new Error("claimJob 意外返回 undefined");
+      // 放弃转 withdrawn：autoGrabbedAt 不被条件更新的整行覆盖清掉
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimed, status: "withdrawn", abandonedAt: claimed.grabbedAt },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toEqual({
+        ...claimed,
+        status: "withdrawn",
+        abandonedAt: claimed.grabbedAt,
+        autoGrabbedAt: claimed.grabbedAt,
+      });
+      expect(
+        (await repo.getAssignment(claimed.id))?.autoGrabbedAt,
+      ).toEqual(claimed.grabbedAt);
+      // 推进后的单仍按原成交时刻查出
+      expect(await repo.listAutoGrabsSince(claimed.grabbedAt)).toEqual([
+        { workerId: claimed.workerId, autoGrabbedAt: claimed.grabbedAt },
+      ]);
     });
 
     // #581：待付款 / 支付失败的 Job 不是 open，claimJob 一律拿不到，
@@ -3980,6 +4121,600 @@ export function repositoryContract(
         true,
       );
     });
+
+    // Top-up 补付（#1985，ADR 0018「先记待补付，到账再生效」）：一次
+    // 只有一笔 pending（两个部分唯一索引）、读写方法，以及到账后
+    // 「改价 + 记账 + 转 applied」的单事务方法。
+
+    /** Top-up 用例共用的前置：open 的 Job 与一笔 pending 的 Price Change Top-up。 */
+    async function openJobWithPriceChangeTopUp(
+      repo: Repository,
+      n = 1,
+    ): Promise<{ job: Job; topUp: TopUp }> {
+      const job = await repo.saveJob(newJob(n));
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      return { job, topUp };
+    }
+
+    /** Variation Top-up 用例共用的前置：被 Grab 的 Job、它的 Assignment 与一笔 pending 的 Variation Top-up。 */
+    async function grabbedJobWithVariationTopUp(
+      repo: Repository,
+      n = 2,
+    ): Promise<{ job: Job; assignment: Assignment; topUp: TopUp }> {
+      const job = await repo.saveJob(newJob(n));
+      const assignment = await claimOrFail(repo, job.id, `worker-${n}`);
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 1_500,
+        fee: 80,
+      });
+      return { job, assignment, topUp };
+    }
+
+    /** Top-up 到账要记的两笔分录（差额进托管、Service Fee 进 FEE，ADR 0004）。 */
+    function topUpEntries(jobId: string): NewLedgerEntry[] {
+      const at = new Date("2026-01-03T08:00:00.000Z");
+      return [
+        {
+          at,
+          from: "REQUESTER:requester-1",
+          to: `SECURED:${jobId}`,
+          amount: 2_000,
+          jobId,
+          memo: "Top-up Secured Amount",
+        },
+        {
+          at,
+          from: "REQUESTER:requester-1",
+          to: "FEE",
+          amount: 106,
+          jobId,
+          memo: "Top-up Service Fee",
+        },
+      ];
+    }
+
+    it("savePendingTopUp 新建 pending：price_change 带 newPrice、variation 带 Assignment 与下标；读回形状一致", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      expect(topUp).toEqual({
+        id: topUp.id,
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+        status: "pending",
+        createdAt: expect.any(Date),
+        updatedAt: expect.any(Date),
+      });
+      // intent 与退款凭据落库时还没有：键都不带
+      expect(topUp).not.toHaveProperty("paymentIntentId");
+      expect(topUp).not.toHaveProperty("refundReference");
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+
+      const { job: grabbed, assignment, topUp: variationTopUp } =
+        await grabbedJobWithVariationTopUp(repo, 2);
+      expect(variationTopUp).toEqual({
+        id: variationTopUp.id,
+        jobId: grabbed.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 1_500,
+        fee: 80,
+        status: "pending",
+        createdAt: expect.any(Date),
+        updatedAt: expect.any(Date),
+      });
+      expect(await repo.getTopUp(variationTopUp.id)).toEqual(variationTopUp);
+    });
+
+    it("savePendingTopUp 已有 pending 时沿用：再提交返回同一条记录、金额与新价不被改写；不同下标是另一笔；转 void 后同槽位再提交新建一笔", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      // 同槽位再提交（金额与新价都不同）：沿用已有那笔、不改写（差异
+      // 怎么处理由 #1987 决定）
+      const again = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 9_999,
+        amount: 9_999,
+        fee: 1,
+      });
+      expect(again).toEqual(topUp);
+      // 沿用不改写落库那笔：amount、newPrice 都原样保留（整行逐字段相等）
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+
+      // Variation 同理：同一条 Variation 再提交沿用，不同下标是另一笔
+      const { job: grabbed, assignment, topUp: variationTopUp } =
+        await grabbedJobWithVariationTopUp(repo, 2);
+      const sameVariation = await repo.savePendingTopUp({
+        jobId: grabbed.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 777,
+        fee: 41,
+      });
+      expect(sameVariation).toEqual(variationTopUp);
+      const otherIndex = await repo.savePendingTopUp({
+        jobId: grabbed.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 1,
+        amount: 1_500,
+        fee: 80,
+      });
+      expect(otherIndex.id).not.toBe(variationTopUp.id);
+
+      // 部分唯一索引只限 pending：转 void 后同槽位能再建一笔
+      expect(await repo.voidTopUp(topUp.id)).toBe(true);
+      const reissued = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      expect(reissued.id).not.toBe(topUp.id);
+      expect(reissued.status).toBe("pending");
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("void");
+    });
+
+    it("savePendingTopUp 并发两次同槽位（price_change 与 variation 各测一次）：只落一笔，两边拿到同一条记录", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const priceChangeInput = {
+        jobId: job.id,
+        kind: "price_change" as const,
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      };
+      // 先并发读几次预热 PG 连接池（写法同 submissionToken 的并发用例），
+      // 否则后几个并发保存可能因连接还在建立而变成顺序执行。
+      await Promise.all([
+        repo.getJob(job.id),
+        repo.getJob(job.id),
+        repo.getJob(job.id),
+      ]);
+      const [a, b] = await Promise.all([
+        repo.savePendingTopUp(priceChangeInput),
+        repo.savePendingTopUp(priceChangeInput),
+      ]);
+      expect(b).toEqual(a);
+      const priceChangeRows = await repo.getTopUpsByJobIds([job.id]);
+      expect(priceChangeRows.get(job.id)).toHaveLength(1);
+
+      // Variation 槽位同理：并发两次只落一笔
+      const grabbed = await repo.saveJob(newJob(2));
+      const assignment = await claimOrFail(repo, grabbed.id, "worker-2");
+      const variationInput = {
+        jobId: grabbed.id,
+        kind: "variation" as const,
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 1_500,
+        fee: 80,
+      };
+      const [c, d] = await Promise.all([
+        repo.savePendingTopUp(variationInput),
+        repo.savePendingTopUp(variationInput),
+      ]);
+      expect(d).toEqual(c);
+      const variationRows = await repo.getTopUpsByJobIds([grabbed.id]);
+      expect(variationRows.get(grabbed.id)).toHaveLength(1);
+    });
+
+    it("setTopUpPaymentIntent 只补写 intent：同值幂等、数据不动；覆盖不同 intent 或写被别的 Top-up 占用的 intent 抛 TopUpPaymentIntentConflictError；id 不存在静默不写", async () => {
+      const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      await repo.setTopUpPaymentIntent(topUp.id, "pi_topup_1985");
+      const withIntent = await repo.getTopUp(topUp.id);
+      expect(withIntent).toEqual({
+        ...topUp,
+        paymentIntentId: "pi_topup_1985",
+      });
+
+      // 同值重复写入：幂等，整行逐字段相等（连 updatedAt 都不动）
+      await repo.setTopUpPaymentIntent(topUp.id, "pi_topup_1985");
+      expect(await repo.getTopUp(topUp.id)).toEqual(withIntent);
+
+      // 覆盖本笔已有的不同 intent：抛错，数据没变
+      await expect(
+        repo.setTopUpPaymentIntent(topUp.id, "pi_topup_other"),
+      ).rejects.toBeInstanceOf(TopUpPaymentIntentConflictError);
+      expect(await repo.getTopUp(topUp.id)).toEqual(withIntent);
+
+      // 写入被另一笔占用的 intent：抛错，两边都没动
+      const { topUp: second } = await openJobWithPriceChangeTopUp(repo, 2);
+      await expect(
+        repo.setTopUpPaymentIntent(second.id, "pi_topup_1985"),
+      ).rejects.toBeInstanceOf(TopUpPaymentIntentConflictError);
+      expect(await repo.getTopUp(second.id)).toEqual(second);
+      expect((await repo.getTopUp(topUp.id))?.paymentIntentId).toBe(
+        "pi_topup_1985",
+      );
+
+      // id 不存在：静默不写、不抛
+      await repo.setTopUpPaymentIntent("missing-top-up", "pi_topup_missing");
+    });
+
+    it("getTopUp 与 getTopUpByPaymentIntent：按 id / 按 intent 读回；没补写 intent、不存在的与形状非法的都返回 undefined", async () => {
+      const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+      // 还没补写 intent：按 intent 查不到
+      expect(
+        await repo.getTopUpByPaymentIntent("pi_topup_none"),
+      ).toBeUndefined();
+
+      await repo.setTopUpPaymentIntent(topUp.id, "pi_topup_lookup");
+      expect(await repo.getTopUpByPaymentIntent("pi_topup_lookup")).toEqual(
+        await repo.getTopUp(topUp.id),
+      );
+      expect(await repo.getTopUp("missing-top-up")).toBeUndefined();
+      expect(
+        await repo.getTopUpByPaymentIntent("pi_topup_none"),
+      ).toBeUndefined();
+    });
+
+    it("getTopUpsByJobIds 按 Job 分组、按创建顺序返回全部状态；别的 Job、不存在的与形状非法的 id 不进结果；空数组返回空 Map", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      // 第一笔到账（转 applied），再建第二笔 pending：同一 Job 两种状态各一笔
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+        ),
+      ).toBeDefined();
+      const second = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 4_000,
+        amount: 4_000,
+        fee: 212,
+      });
+      const { topUp: variationTopUp } = await grabbedJobWithVariationTopUp(
+        repo,
+        2,
+      );
+      const other = await openJobWithPriceChangeTopUp(repo, 3);
+
+      const grouped = await repo.getTopUpsByJobIds([
+        job.id,
+        variationTopUp.jobId,
+        other.job.id,
+        "missing-job",
+        "\u0000bad",
+        job.id,
+      ]);
+      expect([...grouped.keys()].sort()).toEqual(
+        [job.id, variationTopUp.jobId, other.job.id].sort(),
+      );
+      expect(grouped.get(job.id)).toEqual([
+        await repo.getTopUp(topUp.id),
+        await repo.getTopUp(second.id),
+      ]);
+      expect(grouped.get(variationTopUp.jobId)).toEqual([variationTopUp]);
+      expect(grouped.get(other.job.id)).toEqual([other.topUp]);
+
+      expect((await repo.getTopUpsByJobIds([])).size).toBe(0);
+    });
+
+    it("voidTopUp：pending 与 applied 都能转 void；void 是终态、再转返回 false 且数据不变；id 不存在返回 false", async () => {
+      const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      expect(await repo.voidTopUp(topUp.id)).toBe(true);
+      const voided = await repo.getTopUp(topUp.id);
+      // 状态转移写业务状态：updatedAt 随之更新（对比 intent 补写不动它）
+      expect(voided).toEqual({
+        ...topUp,
+        status: "void",
+        updatedAt: expect.any(Date),
+      });
+
+      // 已是 void（终态）：再转返回 false，数据不动
+      expect(await repo.voidTopUp(topUp.id)).toBe(false);
+      expect(await repo.getTopUp(topUp.id)).toEqual(voided);
+
+      // applied 也能转 void（到账后作废，退款由调用方接手，#1987）
+      const { job, topUp: applied } = await openJobWithPriceChangeTopUp(
+        repo,
+        2,
+      );
+      expect(
+        await repo.applyTopUpPriceChange(
+          applied.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+        ),
+      ).toBeDefined();
+      expect(await repo.voidTopUp(applied.id)).toBe(true);
+      expect((await repo.getTopUp(applied.id))?.status).toBe("void");
+
+      expect(await repo.voidTopUp("missing-top-up")).toBe(false);
+    });
+
+    it("markTopUpRefunded：pending 与 applied 都能转 refunded 并写退款凭据；从 void 或 refunded 转返回 false（状态不对）且数据不变", async () => {
+      // pending 直接转 refunded（钱到账前作废不了、gateway 已扣的路径）
+      const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      expect(await repo.markTopUpRefunded(topUp.id, "re_topup_1")).toBe(true);
+      const refunded = await repo.getTopUp(topUp.id);
+      expect(refunded).toEqual({
+        ...topUp,
+        status: "refunded",
+        refundReference: "re_topup_1",
+        updatedAt: expect.any(Date),
+      });
+
+      // 已是 refunded（终态）：再转 false，凭据不被覆盖
+      expect(await repo.markTopUpRefunded(topUp.id, "re_topup_again")).toBe(
+        false,
+      );
+      expect(await repo.getTopUp(topUp.id)).toEqual(refunded);
+
+      // void 不能转 refunded：状态不对返回 false，整行不动
+      const { topUp: voidedSource } = await openJobWithPriceChangeTopUp(
+        repo,
+        2,
+      );
+      expect(await repo.voidTopUp(voidedSource.id)).toBe(true);
+      const afterVoid = await repo.getTopUp(voidedSource.id);
+      expect(await repo.markTopUpRefunded(voidedSource.id, "re_topup_void")).toBe(
+        false,
+      );
+      expect(await repo.getTopUp(voidedSource.id)).toEqual(afterVoid);
+
+      // applied 转 refunded（到账生效后又作废退回，#1987 的路径）
+      const { job, topUp: applied } = await openJobWithPriceChangeTopUp(
+        repo,
+        3,
+      );
+      expect(
+        await repo.applyTopUpPriceChange(
+          applied.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+        ),
+      ).toBeDefined();
+      expect(await repo.markTopUpRefunded(applied.id, "re_topup_2")).toBe(
+        true,
+      );
+      expect(await repo.getTopUp(applied.id)).toMatchObject({
+        status: "refunded",
+        refundReference: "re_topup_2",
+      });
+
+      // Variation Top-up 同一个状态机
+      const { topUp: variationTopUp } = await grabbedJobWithVariationTopUp(
+        repo,
+        4,
+      );
+      expect(
+        await repo.markTopUpRefunded(variationTopUp.id, "re_topup_3"),
+      ).toBe(true);
+      expect(await repo.getTopUp(variationTopUp.id)).toMatchObject({
+        status: "refunded",
+        refundReference: "re_topup_3",
+      });
+
+      expect(await repo.markTopUpRefunded("missing-top-up", "re_x")).toBe(
+        false,
+      );
+    });
+
+    it("applyTopUpPriceChange 成功：Job 改成 newPrice、两笔分录落账、Top-up 转 applied，三件事一起落；重复生效返回 undefined 且不再记账", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      const entries = topUpEntries(job.id);
+      const updated = await repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        entries,
+      );
+      expect(updated?.status).toBe("open");
+      expect(updated?.price).toBe(job.price + 2_000);
+      expect(await repo.getJob(job.id)).toEqual(updated);
+      expect(await repo.getTopUp(topUp.id)).toEqual({
+        ...topUp,
+        status: "applied",
+        updatedAt: expect.any(Date),
+      });
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entries[0], id: expect.any(String) },
+        { ...entries[1], id: expect.any(String) },
+      ]);
+
+      // 重复生效（webhook 重投）：Top-up 已不是 pending，返回 undefined、
+      // 不再改价、不再记账
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price + 2_000 },
+          entries,
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(job.id))?.price).toBe(job.price + 2_000);
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    it("applyTopUpPriceChange 条件不符：价格不符、Job 不是 open、Top-up 已 void、kind 是 variation 都返回 undefined，价格、账本、Top-up 都不变", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      const entries = topUpEntries(job.id);
+
+      // 期望 price 不符（并发改价后的形态）：什么都不写
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price + 1 },
+          entries,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(job.id)).toEqual(job);
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+
+      // Job 已被 Grab（不是 open）：什么都不写
+      await claimOrFail(repo, job.id, "worker-1");
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          entries,
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      expect((await repo.getJob(job.id))?.price).toBe(job.price);
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+
+      // Top-up 已 void（Job 仍是本来的状态）：什么都不写
+      const { job: openJob, topUp: voidedTopUp } =
+        await openJobWithPriceChangeTopUp(repo, 2);
+      expect(await repo.voidTopUp(voidedTopUp.id)).toBe(true);
+      const afterVoid = await repo.getTopUp(voidedTopUp.id);
+      expect(
+        await repo.applyTopUpPriceChange(
+          voidedTopUp.id,
+          { status: "open", price: openJob.price },
+          topUpEntries(openJob.id),
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(openJob.id)).toEqual(openJob);
+      expect(await repo.getTopUp(voidedTopUp.id)).toEqual(afterVoid);
+
+      // kind 是 variation：不走改价（它的生效在 #1989 的单事务方法里）
+      const { job: grabbed, topUp: variationTopUp } =
+        await grabbedJobWithVariationTopUp(repo, 3);
+      expect(
+        await repo.applyTopUpPriceChange(
+          variationTopUp.id,
+          { status: "open", price: grabbed.price },
+          topUpEntries(grabbed.id),
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(grabbed.id)).toMatchObject({
+        price: grabbed.price,
+      });
+
+      expect(await repo.listLedgerEntries()).toEqual([]);
+    });
+
+    it("applyTopUpPriceChange 期望价加实收差额不等于 newPrice（补付期间降过价，拿降后的当前价来生效）：返回 undefined，价格、账本、Top-up 都不变", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      // 差额 2_000 是按 job.price → job.price + 2_000 收的；假设 Requester
+      // 期间把价降了 1_000，调用方拿降后的价当期望价：Job 的 status 与
+      // price 在这里都对得上（下面用一张价格本就是降后价的 Job 造出来）
+      const lowered = await repo.saveJob({
+        ...newJob(5),
+        price: job.price - 1_000,
+      });
+      const stale = await repo.savePendingTopUp({
+        jobId: lowered.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      expect(
+        await repo.applyTopUpPriceChange(
+          stale.id,
+          { status: "open", price: lowered.price },
+          topUpEntries(lowered.id),
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(lowered.id)).toEqual(lowered);
+      expect(await repo.getTopUp(stale.id)).toEqual(stale);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      // 期望价与 Top-up 自洽、但 Job 实际价格已变（期间被别处改过价）：
+      // 改价的 price 条件挡住，同样什么都不写
+      const moved = await repo.saveJob({ ...newJob(6), price: 9_999 });
+      const consistent = await repo.savePendingTopUp({
+        jobId: moved.id,
+        kind: "price_change",
+        newPrice: 12_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      expect(
+        await repo.applyTopUpPriceChange(
+          consistent.id,
+          { status: "open", price: 10_000 },
+          topUpEntries(moved.id),
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(moved.id)).toEqual(moved);
+      expect(await repo.getTopUp(consistent.id)).toEqual(consistent);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 对照：一致的那笔照常生效
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+        ),
+      ).toBeDefined();
+    });
+
+    it("setTopUpPaymentIntent 形状非法（含 NUL）：Top-up id 不写不抛；intent 抛错不写", async () => {
+      const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      await expect(
+        repo.setTopUpPaymentIntent("bad\u0000id", "pi_ok"),
+      ).resolves.toBeUndefined();
+      await expect(
+        repo.setTopUpPaymentIntent(topUp.id, "pi_\u0000bad"),
+      ).rejects.toThrow(/invalid payment intent id/);
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+      expect(await repo.getTopUpByPaymentIntent("pi_ok")).toBeUndefined();
+    });
+
+    it("同一笔 Top-up 并发两次 applyTopUpPriceChange：恰好一次生效，价格改一次、账本只记一轮、Top-up 只转一次 applied", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      const entries = topUpEntries(job.id);
+      const results = await Promise.all([
+        repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          entries,
+        ),
+        repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          entries,
+        ),
+      ]);
+      // 恰好一次成功（写法同 settleJobPayment 的并发用例）
+      expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+      expect(results.filter((r) => r === undefined)).toHaveLength(1);
+      expect((await repo.getJob(job.id))?.price).toBe(job.price + 2_000);
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    // 同 getRating 的口径（#325）：五类恶意输入的 id 都按「不存在」处理、
+    // 不抛错——含 NUL 的串直接进 PG 会抛 invalid byte sequence。id 来自
+    // webhook metadata（不可信输入），读路径与写路径都要挡。
+    it.each(allMaliciousStrings)(
+      "非法形状的 id（$label）：Top-up 的读与写都按不存在处理，不抛错",
+      async ({ value }) => {
+        expect(await repo.getTopUp(value)).toBeUndefined();
+        expect(await repo.getTopUpByPaymentIntent(value)).toBeUndefined();
+        expect(await repo.voidTopUp(value)).toBe(false);
+        expect(await repo.markTopUpRefunded(value, "re_topup_x")).toBe(false);
+        expect(
+          await repo.applyTopUpPriceChange(
+            value,
+            { status: "open", price: 10_001 },
+            [],
+          ),
+        ).toBeUndefined();
+        expect(await repo.listLedgerEntries()).toEqual([]);
+      },
+    );
 
     // hiddenAt 的读写口径（#1409）：getJob / listJobs 读得出；整体写入
     // 不碰这一列——updateJob 传入的 Job 是隐藏前读出的副本时，也不能把

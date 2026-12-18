@@ -37,6 +37,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.publishAs.label": "发布名义",
   "requester.postJob.publishAs.personal": "以个人名义",
   "requester.postJob.publishAs.review": "以 {name} 名义发布",
+  "requester.postJob.publishAs.unavailable.title":
+    "你已不能以这个 Organization 的名义发布",
+  "requester.postJob.publishAs.unavailable.body":
+    "你的权限可能已变更，请重新选择发布名义。",
+  "requester.postJob.publishAs.unavailable.option": "已不可用的 Organization",
   // 送货字段（#598）：Category 选 delivery（送货 / 取货）时出现；取货
   // 地址是现有地址四字段（#12 的决定 2），送达地址另起一组。
   "requester.postJob.section.pickupAddress": "取货地址",

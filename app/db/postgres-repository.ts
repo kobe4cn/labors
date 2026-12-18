@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -44,6 +44,7 @@ import type {
   NewPayoutBatchLine,
   NewPayoutLineResult,
   NewRating,
+  NewTopUp,
   Organization,
   OrganizationMember,
   OrganizationMemberRemoval,
@@ -59,6 +60,7 @@ import type {
   Repository,
   SystemState,
   TierRule,
+  TopUp,
   User,
   UserRole,
   Variation,
@@ -81,6 +83,7 @@ import {
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
+  TopUpPaymentIntentConflictError,
 } from "../core/ports";
 import {
   DEFAULT_AUTO_GRAB_CONFIG,
@@ -142,6 +145,7 @@ const WORKER_BAN_LOCK_NAMESPACE = 0x4241_4e57;
 
 type JobRow = typeof schema.jobs.$inferSelect;
 type JobPaymentRow = typeof schema.jobPayments.$inferSelect;
+type TopUpRow = typeof schema.topUps.$inferSelect;
 type CategoryRow = typeof schema.categories.$inferSelect;
 type CredentialTypeRow = typeof schema.credentialTypes.$inferSelect;
 type AssignmentRow = typeof schema.assignments.$inferSelect;
@@ -271,6 +275,47 @@ function jobPaymentFromRow(row: JobPaymentRow): JobPayment {
     payment.failureReason = row.failureReason;
   }
   return payment;
+}
+
+/**
+ * top_ups 行到 TopUp 的映射（#1985）：可空列是 NULL 就不放键（同
+ * jobPaymentFromRow）。两类来源的定位键按 kind 拼进可辨识联合；
+ * kind 与可空列对不上（CHECK top_ups_kind_shape_check 兜不住的脏行）
+ * 抛错而不是按错误的形状读回。
+ */
+function topUpFromRow(row: TopUpRow): TopUp {
+  const common = {
+    id: row.id,
+    jobId: row.jobId,
+    amount: row.amount,
+    fee: row.fee,
+    status: row.status,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    ...(row.paymentIntentId === null
+      ? {}
+      : { paymentIntentId: row.paymentIntentId }),
+    ...(row.refundReference === null
+      ? {}
+      : { refundReference: row.refundReference }),
+  };
+  if (row.kind === "variation") {
+    if (row.assignmentId === null || row.variationIndex === null) {
+      throw new Error(
+        `top_ups ${row.id}: kind=variation 缺 assignment_id / variation_index`,
+      );
+    }
+    return {
+      ...common,
+      kind: "variation",
+      assignmentId: row.assignmentId,
+      variationIndex: row.variationIndex,
+    };
+  }
+  if (row.kind !== "price_change" || row.newPrice === null) {
+    throw new Error(`top_ups ${row.id}: kind=${row.kind} 缺 new_price`);
+  }
+  return { ...common, kind: "price_change", newPrice: row.newPrice };
 }
 
 /**
@@ -407,6 +452,8 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
   // Abandonment（#629）的时刻：旧数据 NULL 不放键
   if (row.abandonedAt !== null) assignment.abandonedAt = row.abandonedAt;
+  // 自动成交时刻（#1997）：手动 Grab 为 NULL，不放键
+  if (row.autoGrabbedAt !== null) assignment.autoGrabbedAt = row.autoGrabbedAt;
   return assignment;
 }
 
@@ -1191,6 +1238,7 @@ export class PostgresRepository implements Repository {
     at: Date,
     limits?: { maxConcurrent: number },
     expectedPrice?: Cents,
+    opts?: { auto?: boolean },
   ): Promise<Assignment | undefined> {
     return this.db.transaction(async (tx) => {
       // 同一 Worker 的 Grab 串行化（#479）：事务级 advisory lock，事务
@@ -1324,6 +1372,8 @@ export class PostgresRepository implements Repository {
           grabbedAt: at,
           variations: [],
           rejections: [],
+          // 自动成交（#1997，ADR 0014）才写 auto_grabbed_at，手动为 NULL
+          autoGrabbedAt: opts?.auto === true ? at : null,
         })
         .returning();
       return assignmentFromRow(rows[0]);
@@ -1611,6 +1661,280 @@ export class PostgresRepository implements Repository {
     return recovered;
   }
 
+  // Top-up 补付（#1985，ADR 0018 先记待补付、到账再生效）。
+
+  /** 这个槽位（price_change 按 Job、variation 按 Assignment + 下标）上 pending 的那一行。 */
+  private async pendingTopUpRow(input: NewTopUp): Promise<TopUpRow | undefined> {
+    const conditions =
+      input.kind === "price_change"
+        ? [
+            eq(schema.topUps.status, "pending"),
+            eq(schema.topUps.kind, "price_change"),
+            eq(schema.topUps.jobId, input.jobId),
+          ]
+        : [
+            eq(schema.topUps.status, "pending"),
+            eq(schema.topUps.kind, "variation"),
+            eq(schema.topUps.assignmentId, input.assignmentId),
+            eq(schema.topUps.variationIndex, input.variationIndex),
+          ];
+    const rows = await this.db
+      .select()
+      .from(schema.topUps)
+      .where(and(...conditions))
+      .limit(1);
+    return rows[0];
+  }
+
+  async savePendingTopUp(topUp: NewTopUp): Promise<TopUp> {
+    const now = new Date();
+    const values = {
+      id: crypto.randomUUID(),
+      jobId: topUp.jobId,
+      kind: topUp.kind,
+      amount: topUp.amount,
+      fee: topUp.fee,
+      status: "pending" as const,
+      createdAt: now,
+      updatedAt: now,
+      // 两类来源的形状由 NewTopUp 的可辨识联合区分，按 kind 写各自的
+      // 定位键（对齐 InMemory 与 top_ups_kind_shape_check）。
+      ...(topUp.kind === "price_change"
+        ? { newPrice: topUp.newPrice }
+        : {
+            assignmentId: topUp.assignmentId,
+            variationIndex: topUp.variationIndex,
+          }),
+    };
+    let inserted: TopUpRow[];
+    try {
+      inserted = await this.db
+        .insert(schema.topUps)
+        .values(values)
+        .returning();
+    } catch (error) {
+      // 撞「一次只有一笔」的部分唯一索引（ADR 0018）：该槽位已有
+      // pending，转成沿用——读回先落库那一笔（写法同
+      // saveJobAwaitingPayment 撞 jobs_submission_token_unique）。
+      if (
+        isUniqueViolationOn(error, "top_ups_price_change_pending_unique") ||
+        isUniqueViolationOn(error, "top_ups_variation_pending_unique")
+      ) {
+        const existing = await this.pendingTopUpRow(topUp);
+        if (existing !== undefined) {
+          return topUpFromRow(existing);
+        }
+      }
+      throw error;
+    }
+    return topUpFromRow(inserted[0]);
+  }
+
+  async setTopUpPaymentIntent(
+    topUpId: string,
+    paymentIntentId: string,
+  ): Promise<void> {
+    // 形状非法（含 NUL 等）不碰数据库、不让 PG 抛 invalid byte sequence
+    //（#2030 验收）：intent 来自网关，形状不对是 bug，抛错；Top-up id 按
+    // 「不存在」处理、不写不抛（端口约定）。
+    if (!isPlausibleId(paymentIntentId)) {
+      throw new Error(
+        `setTopUpPaymentIntent: invalid payment intent id for top-up ${topUpId}`,
+      );
+    }
+    if (!isPlausibleId(topUpId)) return;
+    // 条件更新（写法同 setJobPaymentIntent，#519 真实收款 5a）：只在
+    // intent 还是空或与传入值相同时写入（同值幂等）。并发下靠行锁 +
+    // 条件重估：先到的写入提交后，后到的 UPDATE 够不着这行（0 行），
+    // 跨单撞唯一约束则报 23505。
+    let updated: { id: string }[];
+    try {
+      updated = await this.db
+        .update(schema.topUps)
+        // intent 是补写的凭据、不是业务状态：同值重放（webhook 重投）
+        // 连 updated_at 也不动，整行保持逐字段相等。
+        .set({ paymentIntentId })
+        .where(
+          and(
+            eq(schema.topUps.id, topUpId),
+            or(
+              isNull(schema.topUps.paymentIntentId),
+              eq(schema.topUps.paymentIntentId, paymentIntentId),
+            ),
+          ),
+        )
+        .returning({ id: schema.topUps.id });
+    } catch (error) {
+      if (isUniqueViolationOn(error, "top_ups_payment_intent_id_unique")) {
+        // intent 已被另一笔 Top-up 占用
+        throw new TopUpPaymentIntentConflictError(topUpId, paymentIntentId);
+      }
+      throw error;
+    }
+    // 0 行：要么没有这笔 Top-up（保持静默不写），要么这笔已持有不同
+    // 的 intent（条件没够着）——后者是冲突。
+    if (updated.length === 0) {
+      if ((await this.getTopUp(topUpId)) !== undefined) {
+        throw new TopUpPaymentIntentConflictError(topUpId, paymentIntentId);
+      }
+    }
+  }
+
+  async getTopUp(id: string): Promise<TopUp | undefined> {
+    // 同 getJob（#325）：非法形状按「不存在」处理，不碰数据库。
+    if (!isPlausibleId(id)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.topUps)
+      .where(eq(schema.topUps.id, id));
+    return rows.length === 0 ? undefined : topUpFromRow(rows[0]);
+  }
+
+  async getTopUpByPaymentIntent(
+    paymentIntentId: string,
+  ): Promise<TopUp | undefined> {
+    // 同 getTopUp（#325）：webhook 带来的 intent id 是不可信输入。
+    if (!isPlausibleId(paymentIntentId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.topUps)
+      .where(eq(schema.topUps.paymentIntentId, paymentIntentId));
+    return rows.length === 0 ? undefined : topUpFromRow(rows[0]);
+  }
+
+  async getTopUpsByJobIds(
+    jobIds: readonly string[],
+  ): Promise<Map<string, TopUp[]>> {
+    // 同 getJobPayments（#1101）：单条 SELECT，一次调用最多一条 SQL；
+    // 不存在的 id 查不到就是没有，重复的 id 由去重后的 IN 列表兜住。
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) {
+      return new Map();
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.topUps)
+      .where(inArray(schema.topUps.jobId, plausible))
+      .orderBy(schema.topUps.seq);
+    const grouped = new Map<string, TopUp[]>();
+    for (const row of rows) {
+      const topUp = topUpFromRow(row);
+      const list = grouped.get(row.jobId);
+      if (list === undefined) {
+        grouped.set(row.jobId, [topUp]);
+      } else {
+        list.push(topUp);
+      }
+    }
+    return grouped;
+  }
+
+  async voidTopUp(id: string): Promise<boolean> {
+    return this.transitionTopUp(id, "void", {});
+  }
+
+  async markTopUpRefunded(
+    id: string,
+    refundReference: string,
+  ): Promise<boolean> {
+    return this.transitionTopUp(id, "refunded", { refundReference });
+  }
+
+  // void / refunded 共用的转移（#1985）：一条条件 UPDATE，returning 有
+  // 行才算本次生效（写法同 hideFailedJob）；并发的两次转移里，后拿到
+  // 行锁的那次条件重估后更新 0 行、返回 false，不会把终态改回去。
+  private async transitionTopUp(
+    id: string,
+    status: "void" | "refunded",
+    extra: { refundReference?: string },
+  ): Promise<boolean> {
+    // 同 getTopUp（#325）：非法形状按「不存在」处理。
+    if (!isPlausibleId(id)) return false;
+    const rows = await this.db
+      .update(schema.topUps)
+      .set({ status, updatedAt: new Date(), ...extra })
+      .where(
+        and(
+          eq(schema.topUps.id, id),
+          inArray(schema.topUps.status, ["pending", "applied"]),
+        ),
+      )
+      .returning({ id: schema.topUps.id });
+    return rows.length > 0;
+  }
+
+  async applyTopUpPriceChange(
+    topUpId: string,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined> {
+    // 同 getTopUp（#325）：非法形状按「不存在」处理。
+    if (!isPlausibleId(topUpId)) return undefined;
+    // 一个事务（同一连接）里完成改价、账本追加与 Top-up 转 applied
+    //（写法同 settleJobPayment）：记账写入失败时整个事务回滚，Job 价格
+    // 与 Top-up 状态都可从原状态重做。先锁这笔 Top-up（FOR UPDATE）：
+    // 并发的第二次生效会等行锁，拿到锁后读到已转 applied 的行、条件
+    // 不再成立，返回 undefined。改价的条件写照
+    // transitionOpenJobWithEntries：status 与 price 都进条件，防与
+    // Grab / 取消 / 并发改价的覆盖。
+    return this.db.transaction(async (tx) => {
+      const topUpRows = await tx
+        .select()
+        .from(schema.topUps)
+        .where(
+          and(
+            eq(schema.topUps.id, topUpId),
+            eq(schema.topUps.status, "pending"),
+          ),
+        )
+        .for("update");
+      const topUp = topUpRows[0];
+      if (topUp === undefined || topUp.kind !== "price_change") {
+        return undefined;
+      }
+      if (topUp.newPrice === null) {
+        // CHECK 兜不住的脏行：按「不是能生效的 Top-up」处理
+        return undefined;
+      }
+      // 表里不存旧价：差额是按「旧价 → newPrice」收的，期望价加上实收
+      // 差额必须正好等于 newPrice（#2030 验收）。补付期间 Requester 降过
+      // 价、调用方拿降后的当前价来生效时，这里不符就不改价，否则 Job 会
+      // 跳到 newPrice、实收却只有原差额（少收）。
+      if (expected.price + topUp.amount !== topUp.newPrice) {
+        return undefined;
+      }
+      const jobRows = await tx
+        .update(schema.jobs)
+        .set({ price: topUp.newPrice })
+        .where(
+          and(
+            eq(schema.jobs.id, topUp.jobId),
+            eq(schema.jobs.status, expected.status),
+            eq(schema.jobs.price, expected.price),
+          ),
+        )
+        .returning();
+      if (jobRows.length === 0) {
+        // 条件没够着（已被 Grab / 取消 / 改价 / id 不存在）：返回
+        // undefined，事务回滚，Top-up 仍是 pending，退款由调用方处理
+        return undefined;
+      }
+      if (entries.length > 0) {
+        await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
+      }
+      await tx
+        .update(schema.topUps)
+        .set({ status: "applied", updatedAt: new Date() })
+        .where(
+          and(
+            eq(schema.topUps.id, topUpId),
+            eq(schema.topUps.status, "pending"),
+          ),
+        );
+      return jobFromRow(jobRows[0]);
+    });
+  }
+
   async hideFailedJob(jobId: string, at: Date): Promise<boolean> {
     // 同 getJob（#325）：非法形状按「不存在」处理，不碰数据库。
     if (!isPlausibleId(jobId)) return false;
@@ -1836,6 +2160,10 @@ export class PostgresRepository implements Repository {
         acceptedAt: next.acceptedAt ?? null,
         // Abandonment（#629）：不带时写 NULL（整体覆盖语义，同上）
         abandonedAt: next.abandonedAt ?? null,
+        // 自动成交时刻（#1997）：整体覆盖语义同上。调用方的 next 都从
+        // 存储读出、带着这一列，状态推进（含放弃转 withdrawn）原样写
+        // 回；成交后没有任何命令会清它。
+        autoGrabbedAt: next.autoGrabbedAt ?? null,
       })
       .where(
         and(
@@ -1874,6 +2202,32 @@ export class PostgresRepository implements Repository {
       .from(schema.assignments)
       .orderBy(schema.assignments.seq);
     return rows.map(assignmentFromRow);
+  }
+
+  async listAutoGrabsSince(
+    since: Date,
+  ): Promise<Array<{ workerId: string; autoGrabbedAt: Date }>> {
+    // 一条查询（#1101：查库次数不随数据量增长）：只取需要的两列，
+    // NULL（手动 Grab）与 since 之前的都在 WHERE 里挡掉，边界当刻算
+    // 在内（>=）。排序与 fake 一致（autoGrabbedAt 升序）。
+    const rows = await this.db
+      .select({
+        workerId: schema.assignments.workerId,
+        autoGrabbedAt: schema.assignments.autoGrabbedAt,
+      })
+      .from(schema.assignments)
+      .where(
+        and(
+          isNotNull(schema.assignments.autoGrabbedAt),
+          gte(schema.assignments.autoGrabbedAt, since),
+        ),
+      )
+      .orderBy(schema.assignments.autoGrabbedAt, schema.assignments.seq);
+    return rows.flatMap((row) =>
+      row.autoGrabbedAt === null
+        ? []
+        : [{ workerId: row.workerId, autoGrabbedAt: row.autoGrabbedAt }],
+    );
   }
 
   async clearAssignmentLocations(ids: readonly string[]): Promise<number> {

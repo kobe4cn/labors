@@ -204,6 +204,38 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result.payouts).toEqual([]);
   });
 
+  it("被 Ban（未到期）的 Worker 仍能看收入（#2008，#1493 Q4/Q6）：loader 照常返回锁定中与待打款", async () => {
+    const { loader, commitLogin, marketplace } = await loadEarnings();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedFundedJob();
+    await marketplace.grab("worker-1", open);
+    await seedAcceptedAssignment(marketplace, 1);
+    await marketplace.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows",
+      // 到期按共享的 FakeClock 算（resetWorkerRouteState 停在 2027-01-10）。
+      expiresAt: new Date(workerRouteState.clock!.now().getTime() + 7 * 24 * 60 * 60_000),
+    });
+    // 前置条件：Ban 确实生效中，否则这条回归测试会空过。
+    expect(await marketplace.activeBanOf("worker-1")).toMatchObject({
+      reason: "Repeated no-shows",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      locked: number;
+      payable: number;
+      paidTotal: number;
+      payouts: unknown[];
+    };
+
+    expect(result.locked).toBe(12_000);
+    expect(result.payable).toBe(12_000);
+    expect(result.paidTotal).toBe(0);
+    expect(result.payouts).toEqual([]);
+  });
+
   it("runPayout 建批之后：待打款清零，钱记在转账中——不算已打款，打款记录出现待转账的批次行（#1308、#1705）", async () => {
     const { loader, commitLogin, marketplace } = await loadEarnings();
     await seedWorkerRouteUsers(workerRouteState.repo!);

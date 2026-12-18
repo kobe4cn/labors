@@ -702,6 +702,99 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
   });
 });
 
+// applyTopUpPriceChange 的记账失败回滚（#1985）：写法同上面的
+// settleJobPayment——注入钩子不在 port 上，契约测不了；PG 侧在
+// app/db/postgres-repository.test.ts 用超出 bigint 的金额让 INSERT 真实
+// 失败，两边各测各的。三步（改价、记账、转 applied）一起撤回，pending
+// 槽位也要空出来（同槽位能再次「新建或沿用」）。
+describe("InMemoryRepository applyTopUpPriceChange 写账失败回滚（#1985）", () => {
+  function openJob() {
+    return {
+      requesterId: "requester-1",
+      title: "Job 1",
+      description: { text: "description", lang: "en" },
+      price: 10_001,
+      timeWindow: {
+        start: new Date("2026-01-05T09:00:00.000Z"),
+        end: new Date("2026-01-05T12:00:00.000Z"),
+      },
+      status: "open" as const,
+      publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+    };
+  }
+
+  function topUpEntries(jobId: string): NewLedgerEntry[] {
+    const at = new Date("2026-01-03T08:00:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount: 2_000,
+        jobId,
+        memo: "Top-up Secured Amount",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 106,
+        jobId,
+        memo: "Top-up Service Fee",
+      },
+    ];
+  }
+
+  it("failNextLedgerAppend：Job 价格不变、Top-up 回到 pending、账本没多、pending 槽位还在；重试三件事一起落", async () => {
+    const repo = new InMemoryRepository();
+    const job = await repo.saveJob(openJob());
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 12_001,
+      amount: 2_000,
+      fee: 106,
+    });
+    const entries = topUpEntries(job.id);
+
+    repo.failNextLedgerAppend();
+    await expect(
+      repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        entries,
+      ),
+    ).rejects.toThrow(/ledger append failed/);
+    expect(await repo.getJob(job.id)).toEqual(job);
+    expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 回滚把 pending 槽位让了出来：同槽位「新建或沿用」拿到原笔，不是
+    // 撞唯一约束后卡死
+    expect(
+      await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: 12_001,
+        amount: 2_000,
+        fee: 106,
+      }),
+    ).toEqual(topUp);
+
+    // 重试（故障一次后钩子自动复位）：三件事一起落库
+    expect(
+      await repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        entries,
+      ),
+    ).toBeDefined();
+    expect((await repo.getJob(job.id))?.price).toBe(12_001);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
+});
+
 // savePayoutWithLines 的原子性（#1307）：注入钩子不在 port 上，契约测
 // 不了；PG 侧在 app/db/postgres-repository.test.ts 用 FK 对不上的 worker
 // 让行 insert 真实失败。放行第一条、第二条抛错：批次、行、条目都不留。
