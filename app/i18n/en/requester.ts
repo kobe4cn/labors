@@ -507,4 +507,11 @@ export default {
     "The payment could not be completed. Check your details and try again.",
   "requester.pay.unavailable":
     "Online payment is temporarily unavailable. Please try again later.",
+  // Top-up 补付分支（#2123，#1988 拆 1/3）：付款页带 ?topUp= 时显示差额
+  // 与 Service Fee 差额两行（ADR 0004 分开列），标题与首次付款分开；
+  // 译名按 GLOSSARY，Top-up 写「补付」（zh-CN 同）。
+  "requester.pay.topUp.metaTitle": "Pay the top-up · Labors",
+  "requester.pay.topUp.title": "Pay the top-up",
+  "requester.pay.topUp.amountLabel": "Top-up amount",
+  "requester.pay.topUp.serviceFeeLabel": "Service Fee for the top-up",
 } as const;
