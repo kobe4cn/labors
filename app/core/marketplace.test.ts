@@ -7103,6 +7103,9 @@ function gatedPayments() {
     getRefund(refundId) {
       return inner.getRefund(refundId);
     },
+    listRefunds(paymentIntentId) {
+      return inner.listRefunds(paymentIntentId);
+    },
     findSucceededPaymentIntentByJob(jobId) {
       return inner.findSucceededPaymentIntentByJob(jobId);
     },
