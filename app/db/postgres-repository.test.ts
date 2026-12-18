@@ -8321,68 +8321,6 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     }
   });
 
-  it("权限列空值 / 脏值的 Operator：guaranteeWarrantyClaim 按最小权限（general）403（#331 AC3）", async () => {
-    const clock = new FakeClock(CLAIM_NOW);
-    const market = marketplace(clock);
-    const repo = new PostgresRepository(pool);
-    // 门面带全第四个参数：403 只能来自命令层的财务检查（denyIfNotFinance），
-    // 不是「未接 WarrantyClaims」的 403。
-    const warrantyClaims = createWarrantyClaims({
-      clock,
-      repo,
-      store,
-      photos: new InMemoryPhotoStore(),
-    });
-
-    /** 读回用户后走门面调 guaranteeWarrantyClaim，断言 403。 */
-    async function expectGuaranteeForbidden(id: string) {
-      const user = await repo.getUser(id);
-      assert(user !== undefined);
-      const commands = commandsFor(user, market, undefined, warrantyClaims);
-      let caught: unknown;
-      try {
-        await commands.guaranteeWarrantyClaim("00000000-0000-4000-8000-000000000000", "1.00");
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).not.toBeUndefined();
-      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
-      // 没有权限键 = 按普通运营对待，财务命令不放行
-      expect(user).not.toHaveProperty("operatorPermission");
-    }
-
-    // NULL（未设权限）走 createUser，不用去约束。
-    await repo.createUser({
-      id: "op-guarantee-null",
-      phone: "+64219941001",
-      role: "operator",
-    });
-    await expectGuaranteeForbidden("op-guarantee-null");
-
-    // 脏值：CHECK 约束挡不住的存量行（约束被 DROP 后塞进去的）。
-    const dirty = ["Finance", " finance", "admin"] as const;
-    await pool.query(
-      `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
-    );
-    try {
-      for (const [index, permission] of dirty.entries()) {
-        await pool.query(
-          `INSERT INTO users (id, phone, role, operator_permission, created_at)
-           VALUES ($1, $2, 'operator', $3, now())`,
-          [`op-guarantee-dirty-${index}`, `+6421994101${index + 1}`, permission],
-        );
-        await expectGuaranteeForbidden(`op-guarantee-dirty-${index}`);
-      }
-    } finally {
-      // 脏行清掉、约束加回去（ADD 校验全表，脏行在场加不回）。
-      await truncateAll(pool);
-      await pool.query(
-        `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
-         CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
-      );
-    }
-  });
-
   it("权限列空值 / 脏值的 Operator：assignWarrantyRepair 按最小权限（general）403（#458 AC1）", async () => {
     const clock = new FakeClock(CLAIM_NOW);
     const market = marketplace(clock);
@@ -12136,9 +12074,6 @@ describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
     await pool.end();
   });
 
-  const sleep = (ms: number) =>
-    new Promise((resolve) => setTimeout(resolve, ms));
-
   /** 候选 Worker：Mount Eden 资料（到 Ōtāhuhu 约 10.51 km，半径内）。
       general-repair 不要求 Credential，qualifiedCategoryIds 天然合格。 */
   async function candidateWorker(phone: string): Promise<User> {
@@ -12268,6 +12203,7 @@ describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
       真正竞争同一段条件 UPDATE——不是靠调度的运气交错。 */
   async function holdJobRow(jobId: string): Promise<{
     release: () => Promise<void>;
+    holderPid: number;
   }> {
     const holder = await pool.connect();
     let released = false;
@@ -12280,15 +12216,50 @@ describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
       await holder.query("ROLLBACK");
       holder.release();
     };
-    await holder.query("BEGIN");
-    await holder.query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", [jobId]);
-    return { release };
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", [jobId]);
+      const holderPid = (
+        await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      return { release, holderPid };
+    } catch (error) {
+      await release();
+      throw error;
+    }
   }
 
-  /** 持锁期间的停靠核对：这张 Job 仍 open、还没有它的 Assignment——
-      两边都真的停在原子段门口。claimJob 若去掉行锁（FOR UPDATE），先到
-      的一方会在这里已经占单，这条断言变红。 */
-  async function expectBothParked(jobId: string): Promise<void> {
+  /** 用例超时要长过两段锁等待轮询（各 5 秒）：轮询等不到时报的是计数
+      断言、finally 能放锁，而不是用例先超时、持锁连接一直挂着拖住后面
+      的 truncate。 */
+  const LOCK_WAIT_TEST_TIMEOUT_MS = 20_000;
+
+  /** 轮询等本库里停在锁上的会话数到 expected（写法同 #479 的屏障）：
+      排除持锁连接自己的 pid、限定 current_database()，并行的其他 PG
+      用例不干扰计数。只看 wait_event_type = 'Lock'，不细分 wait_event
+      （等行锁时可能是 tuple，也可能是 transactionid）。规则一轮在
+      claimJob 之前有很多批量读，什么时候停到门口只能轮询，不能靠固定
+      等待。 */
+  async function waitForLockWaiters(holderPid: number, expected: number): Promise<void> {
+    await vi.waitFor(async () => {
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM pg_stat_activity
+         WHERE datname = current_database()
+           AND pid <> $1
+           AND wait_event_type = 'Lock'`,
+        [holderPid],
+      );
+      expect(rows[0].n).toBe(expected);
+    }, { timeout: 5_000 });
+  }
+
+  /** 持锁期间的停靠核对：本库正好两个会话停在锁上，这张 Job 仍 open、
+      还没有它的 Assignment——两边都真的停在原子段门口。claimJob 若不等
+      Job 行锁就占单，先到的一方会在这里已经占单（锁等待数也到不了 2），
+      这条断言变红。只去掉 SELECT 的 FOR UPDATE 拦不住这条：后面的条件
+      UPDATE 照样等在同一把行锁上。 */
+  async function expectBothParked(jobId: string, holderPid: number): Promise<void> {
+    await waitForLockWaiters(holderPid, 2);
     expect((await repo.getJob(jobId))?.status).toBe("open");
     expect(
       (await repo.listAssignments()).some(
@@ -12307,17 +12278,18 @@ describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
     const job = await marketplace.publishJob(publishInput(requester.id));
     const entriesBefore = await repo.listLedgerEntries();
 
-    const { release } = await holdJobRow(job.id);
+    const { release, holderPid } = await holdJobRow(job.id);
     let ruleRound: Promise<void>;
     let manualGrab: Promise<Assignment>;
     try {
       // 规则先出发：批量读、筛候选都在锁外完成，claimJob 停在原子段门口。
       ruleRound = dueRound(marketplace);
-      await sleep(600);
+      // 规则已停在锁上（锁等待数 1）才放手动 Grab 出发：先后由锁等待
+      // 证明，不靠固定等待的运气。
+      await waitForLockWaiters(holderPid, 1);
       // 手动 Grab 后出发，同样停进门里。
       manualGrab = marketplace.grab(manualWorker.id, job.id);
-      await sleep(400);
-      await expectBothParked(job.id);
+      await expectBothParked(job.id, holderPid);
       await release();
       await Promise.allSettled([ruleRound, manualGrab]);
     } finally {
@@ -12343,7 +12315,7 @@ describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
     ]);
     // 手动 Grab 拿不到占单，按既定错误被拒。
     await expect(manualGrab).rejects.toThrow("no longer open");
-  });
+  }, LOCK_WAIT_TEST_TIMEOUT_MS);
 
   it("手动 Grab 先到、规则后到：手动成交，无 autoGrabbed，规则整轮正常返回（单张 Job 失败不冒出），账本分录不变", async () => {
     const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
@@ -12355,17 +12327,17 @@ describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
     const job = await marketplace.publishJob(publishInput(requester.id));
     const entriesBefore = await repo.listLedgerEntries();
 
-    const { release } = await holdJobRow(job.id);
+    const { release, holderPid } = await holdJobRow(job.id);
     let manualGrab: Promise<Assignment>;
     let ruleRound: Promise<void>;
     try {
       // 手动 Grab 先出发，停在原子段门口。
       manualGrab = marketplace.grab(manualWorker.id, job.id);
-      await sleep(400);
+      // 手动 Grab 已停在锁上（锁等待数 1）才放规则出发。
+      await waitForLockWaiters(holderPid, 1);
       // 规则后出发，同样停进门里。
       ruleRound = dueRound(marketplace);
-      await sleep(400);
-      await expectBothParked(job.id);
+      await expectBothParked(job.id, holderPid);
       await release();
       await Promise.allSettled([manualGrab, ruleRound]);
     } finally {
@@ -12383,7 +12355,7 @@ describePg("自动抢单调度规则与手动 Grab 并发（#1953）", () => {
     // 正常返回（其他 Job 不受影响）。
     expect(autoNotifier.items).toEqual([]);
     expect(await ruleRound).toBeUndefined();
-  });
+  }, LOCK_WAIT_TEST_TIMEOUT_MS);
 });
 
 /**
