@@ -6,7 +6,7 @@
 // Mount Eden → Ōtāhuhu 约 10.51 km，Category / Equipment / Service
 // Area 三项全匹配。Tier 输入用真实 Assignment 造（claimJob +
 // transitionAssignment 到 accepted + saveRating），不用改仓库方法。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { autoGrabPhaseStartAt, autoGrabRule } from "./auto-grab-rule";
 import {
@@ -960,5 +960,137 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
 
     expect(await assignmentsFor(repo, pending.id)).toEqual([]);
     expect(autoNotifier.items).toEqual([]);
+  });
+
+  it("放弃过这张 Job 的 Worker 不再被自动分配：换下一位候选；别的 Job 他照常是候选（#1999）", async () => {
+    const { clock, repo, marketplace, autoNotifier, grabCalls } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const first = await workerWithProfile(repo, "+64210000002");
+    const second = await workerWithProfile(repo, "+64210000003");
+    // first 是 Favorite：不排除时排序确定他先被试（照 #1998 的间隔
+    // 用例去随机写法，对照结论不靠运气）。
+    await repo.setRequesterMark(requester.id, first.id, "favorite");
+    for (const worker of [first, second]) {
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+      await repo.saveAutoGrabRule(ruleFor(worker.id));
+    }
+    const job1 = await marketplace.publishJob(publishInput(requester.id));
+
+    // Time Window 开始前（START 在 48 小时后）：first 在 Favorite 专属
+    // 期内手动 Grab 再放弃。手动单没有 autoGrabbedAt，不占每天上限与
+    // 两单间隔（否则间隔本身就会挡掉他，排除与否看不出区别）；放弃
+    // 不重置开放阶段记录，Job 回 open 后下一轮就能自动分配。
+    clock.set(new Date(NOW.getTime() + MINUTE_MS));
+    const manual = await marketplace.grab(first.id, job1.id);
+    clock.set(new Date(NOW.getTime() + 2 * MINUTE_MS));
+    const abandoned = await marketplace.abandon(first.id, manual.id);
+    expect(abandoned).toMatchObject({ status: "withdrawn" });
+    expect(abandoned.abandonedAt).toBeDefined();
+    expect((await marketplace.getJob(job1.id))?.status).toBe("open");
+
+    // job2 同场景（Time Window 另一天不重叠），没人放弃过。
+    const job2 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(START.getTime() + 24 * 3600_000),
+        end: new Date(END.getTime() + 24 * 3600_000),
+      },
+    });
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    // job1 派给 second；Job 名下两条 Assignment：first 的放弃单与
+    // second 的自动成交单。
+    expect(await assignmentsFor(repo, job1.id)).toEqual([
+      expect.objectContaining({ workerId: first.id, status: "withdrawn" }),
+      expect.objectContaining({
+        workerId: second.id,
+        status: "grabbed",
+        autoGrabbedAt: new Date(NOW.getTime() + MANUAL_DEADLINE_MS),
+      }),
+    ]);
+    // 对照（同一轮）：job2 没人放弃过，first 照常中标——排除只作用于
+    // 放弃过的那张 Job，也证明不排除时 first 确实先于 second 被派。
+    expect(await assignmentsFor(repo, job2.id)).toEqual([
+      expect.objectContaining({
+        workerId: first.id,
+        status: "grabbed",
+        autoGrabbedAt: new Date(NOW.getTime() + MANUAL_DEADLINE_MS),
+      }),
+    ]);
+    // first 在 job1 上没被试过：筛选阶段就跳过，不是 grab 被拒。
+    expect(grabCalls).toEqual([second.id, first.id]);
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([second.id, first.id]);
+  });
+
+  it("只有放弃者一个候选时：下一轮没有新 Assignment，他仍可手动 Grab（ADR 0014「放弃后回到可抢」，#1999）", async () => {
+    const { clock, repo, marketplace, grabCalls } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const first = await workerWithProfile(repo, "+64210000002");
+    await repo.setRequesterMark(requester.id, first.id, "favorite");
+    await giveCompletedJobs(repo, first.id, requester.id, 10, 5);
+    await repo.saveAutoGrabRule(ruleFor(first.id));
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    // Time Window 开始前手动 Grab 再放弃（手动单不占上限与间隔）。
+    clock.set(new Date(NOW.getTime() + MINUTE_MS));
+    const manual = await marketplace.grab(first.id, job.id);
+    clock.set(new Date(NOW.getTime() + 2 * MINUTE_MS));
+    await marketplace.abandon(first.id, manual.id);
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    // 唯一候选放弃过这张 Job：没有新 Assignment，Job 名下只剩那条
+    // withdrawn，Job 仍 open。
+    const rows = await assignmentsFor(repo, job.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ workerId: first.id, status: "withdrawn" });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(grabCalls).toEqual([]);
+
+    // 规则不派给他，但手动 Grab 不受限：放弃后本人能再抢回，手动单
+    // 不带 autoGrabbedAt。
+    const again = await marketplace.grab(first.id, job.id);
+    expect(again).toMatchObject({
+      jobId: job.id,
+      workerId: first.id,
+      status: "grabbed",
+    });
+    expect(again.autoGrabbedAt).toBeUndefined();
+  });
+
+  it("listAbandonedWorkers 每轮只调一次，不随 due Job 数增长（#1999）", async () => {
+    const { clock, repo, marketplace } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const first = await workerWithProfile(repo, "+64210000002");
+    const second = await workerWithProfile(repo, "+64210000003");
+    await repo.setRequesterMark(requester.id, first.id, "favorite");
+    for (const worker of [first, second]) {
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+      await repo.saveAutoGrabRule(ruleFor(worker.id));
+    }
+    const job1 = await marketplace.publishJob(publishInput(requester.id));
+    clock.set(new Date(NOW.getTime() + MINUTE_MS));
+    const job2 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(START.getTime() + 24 * 3600_000),
+        end: new Date(END.getTime() + 24 * 3600_000),
+      },
+    });
+
+    const spy = vi.spyOn(repo, "listAbandonedWorkers");
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    // 两张 due Job 一轮也只查一次（一次查出，#1101）。
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(await assignmentsFor(repo, job1.id)).toHaveLength(1);
+    expect(await assignmentsFor(repo, job2.id)).toHaveLength(1);
+    spy.mockRestore();
   });
 });

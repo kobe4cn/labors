@@ -2230,6 +2230,34 @@ export class PostgresRepository implements Repository {
     );
   }
 
+  async listAbandonedWorkers(
+    jobIds: readonly string[],
+  ): Promise<Array<{ jobId: string; workerId: string }>> {
+    // 空 ids 不发 SQL：inArray 空数组生成不了合法的 IN 列表
+    if (jobIds.length === 0) {
+      return [];
+    }
+    // 一条查询（#1101：每轮调度规则只调一次，查库次数是常数）：只取
+    // 两列，只认 abandoned_at 非 NULL、不认状态（免责退出与 Grab 后
+    // 取消也是 withdrawn 但不算放弃）。不加索引——每轮一次、id 个数
+    // 受 open Job 数约束，全表过滤足够。排序按 jobId、seq，确定性
+    // 不依赖仓库返回顺序的调用方（建 Map）对顺序无要求。
+    const rows = await this.db
+      .select({
+        jobId: schema.assignments.jobId,
+        workerId: schema.assignments.workerId,
+      })
+      .from(schema.assignments)
+      .where(
+        and(
+          inArray(schema.assignments.jobId, [...jobIds]),
+          isNotNull(schema.assignments.abandonedAt),
+        ),
+      )
+      .orderBy(schema.assignments.jobId, schema.assignments.seq);
+    return rows;
+  }
+
   async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
     // 空 ids 不发 SQL：inArray 空数组生成不了合法的 IN 列表
     if (ids.length === 0) {

@@ -355,6 +355,17 @@ export interface AssignmentRepository {
     since: Date,
   ): Promise<Array<{ workerId: string; autoGrabbedAt: Date }>>;
   /**
+   * 一次查出这些 Job 上放弃过（abandonedAt 有值）的 Worker（#1999，
+   * ADR 0014「放弃后回到可抢」）：Job 回 open 后自动分配不再派给
+   * 他们，本人仍可手动 Grab。放弃不删行：Assignment 转 withdrawn 并
+   * 写 abandonedAt；只按 abandonedAt 筛、不按 status——免责退出
+   * （#402）与 Grab 后取消（#19）也是 withdrawn 但不算放弃。查库次数
+   * 固定（一条查询），不随数据量增长（#1101）。
+   */
+  listAbandonedWorkers(
+    jobIds: readonly string[],
+  ): Promise<Array<{ jobId: string; workerId: string }>>;
+  /**
    * 清掉这批 Assignment 的两组定位（#462 定位保存期限）：Check-in 的
    * checkInLocation 与 Completion Evidence 的 evidence.location（存储里
    * 共 8 列），照片、状态、金额、acceptedAt 等其他字段一概不动。
