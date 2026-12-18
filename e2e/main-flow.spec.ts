@@ -9503,6 +9503,66 @@ test.describe.serial("主链路", () => {
       operator_id: "operator-2",
       reason: "Photos are of a different property; dispute looks abusive.",
     });
+
+    // #2174（票面 Browser check 1）：刷新后 Bad-faith Flag 卡片显示「Flagged」，
+    // 记录表里恰好一行「Flag」，操作人 Operator 2（种子预置名），带理由。
+    // 卡片是只读的：本票不渲染撤销表单。
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Bad-faith flag", exact: true }),
+    ).toHaveCount(1);
+    const flagCard = cardOf(page, "Bad-faith flag");
+    await expect(flagCard.getByText("Flagged", { exact: true })).toBeVisible();
+    const flagTable = flagCard.getByRole("table");
+    await expect(
+      flagTable.getByRole("columnheader", { name: "Reason" }),
+    ).toBeVisible();
+    const flagRows = flagTable.locator("tbody tr");
+    await expect(flagRows).toHaveCount(1);
+    await expect(flagRows.first().getByRole("cell")).toHaveText([
+      "Flag",
+      "Operator 2",
+      /\d{4}/,
+      "Photos are of a different property; dispute looks abusive.",
+    ]);
+    await expect(flagCard.locator("form")).toHaveCount(0);
+  });
+
+  // #2174（票面 Browser check 2）：没被标记过的 Requester（Organization 单的
+  // Requester 是 orgId）的证据页，Bad-faith Flag 卡片只显示「Not flagged」
+  // 与空态文案，没有记录表、没有撤销表单。复用 #1182 用例造的组织单；
+  // 单跑（-g 过滤）时那单不存在，现造一张。
+  test("证据页 Bad-faith Flag 卡片：未标记的 Requester 只显示 Not flagged，没有撤销表单（#2174）", async () => {
+    const existing = await pool.query<{ id: string }>(
+      `select a.id from assignments a join jobs j on j.id = a.job_id
+        where j.title = 'E2E org photo job' limit 1`,
+    );
+    let assignmentId = existing.rows[0]?.id;
+    if (assignmentId === undefined) {
+      const organization = await seedE2eOrganization("E2E Photo Org Ltd");
+      const orgJob = await publishE2eJob(organization.id, "E2E org photo job");
+      assignmentId = (await grabAndCheckIn("worker-1", orgJob.id)).id;
+    }
+
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${assignmentId}`);
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", `/operator/disputes/${assignmentId}`);
+    }
+    await expect(
+      page.getByRole("heading", { name: "Bad-faith flag", exact: true }),
+    ).toHaveCount(1);
+    const flagCard = cardOf(page, "Bad-faith flag");
+    await expect(
+      flagCard.getByText("Not flagged", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      flagCard.getByText("No flag or revocation records.", { exact: true }),
+    ).toBeVisible();
+    await expect(flagCard.getByRole("table")).toHaveCount(0);
+    await expect(flagCard.locator("form")).toHaveCount(0);
+    await expect(flagCard.getByRole("textbox")).toHaveCount(0);
+    await expect(flagCard.getByRole("button")).toHaveCount(0);
   });
 
   test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
