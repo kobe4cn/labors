@@ -2369,6 +2369,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    UNION ALL SELECT 'job_payments', count(*) FROM job_payments
    UNION ALL SELECT 'gateway_refunds', count(*) FROM gateway_refunds
    UNION ALL SELECT 'gateway_refund_shortfalls', count(*) FROM gateway_refund_shortfalls
+   UNION ALL SELECT 'gateway_refund_parts', count(*) FROM gateway_refund_parts
    UNION ALL SELECT 'recovery_actions', count(*) FROM recovery_actions
    UNION ALL SELECT 'additional_bonuses', count(*) FROM additional_bonuses
    UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts

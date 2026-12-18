@@ -11292,6 +11292,8 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
         ('rc-e6', 'rc-j1', 'pi_rc_1', 300, 're_rc_1', '2026-12-02T13:00:00Z');
       INSERT INTO gateway_refund_shortfalls (ledger_entry_id, job_id, payment_intent_id, entry_amount, refunded_amount, shortfall, created_at) VALUES
         ('rc-e7', 'rc-j2', 'pi_rc_2', 500, 300, 200, '2026-12-02T13:01:00Z');
+      INSERT INTO gateway_refund_parts (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at) VALUES
+        ('rc-e6', 'rc-j1', 'pi_rc_1', 300, 're_rc_1', '2026-12-02T13:00:00Z');
       INSERT INTO payouts (id, at, operator_id, lines) VALUES ('rc-p1', '2026-12-03T08:00:00Z', 'rc-op1', '[]');
       INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, account_name, account_number_ciphertext, account_number_masked, payable_entry_ids) VALUES
         ('rc-pl1', 'rc-p1', 1, 'rc-w1', 4000, 'W One', 'v2:iv:tag:ct', '…1234', '["rc-e2"]'),
@@ -11323,7 +11325,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     return seq;
   }
 
-  /** 照 runbook 原文手写的第 1 步：14 张表行数。 */
+  /** 照 runbook 原文手写的第 1 步：15 张表行数。 */
   function handwrittenRowCounts(): Promise<{ rows: unknown[] }> {
     return pool.query(
       "SELECT 'users' AS t, count(*) AS count FROM users " +
@@ -11336,6 +11338,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
         "UNION ALL SELECT 'job_payments', count(*) FROM job_payments " +
         "UNION ALL SELECT 'gateway_refunds', count(*) FROM gateway_refunds " +
         "UNION ALL SELECT 'gateway_refund_shortfalls', count(*) FROM gateway_refund_shortfalls " +
+        "UNION ALL SELECT 'gateway_refund_parts', count(*) FROM gateway_refund_parts " +
         "UNION ALL SELECT 'recovery_actions', count(*) FROM recovery_actions " +
         "UNION ALL SELECT 'additional_bonuses', count(*) FROM additional_bonuses " +
         "UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts " +
@@ -11398,9 +11401,9 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
       "待派发退款",
     ]);
 
-    // 行数核对：14 行，测试数据涉及到的表行数非零（先验地断言几行，
+    // 行数核对：15 行，测试数据涉及到的表行数非零（先验地断言几行，
     // 防 toEqual 与同样空的手写 SQL 空过）。
-    expect(sections[0].rows).toHaveLength(14);
+    expect(sections[0].rows).toHaveLength(15);
     expect(sections[0].rows).toEqual((await handwrittenRowCounts()).rows);
     const counts = Object.fromEntries(
       sections[0].rows.map((row) => [row.t, row.count]),
@@ -11412,6 +11415,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
       ledger_entries: "10",
       payout_lines: "2",
       gateway_refunds: "1",
+      gateway_refund_parts: "1",
       top_ups: "1",
     });
 
