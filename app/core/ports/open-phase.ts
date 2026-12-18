@@ -18,6 +18,11 @@ export interface JobOpenPhase {
   favoriteUntil: Date;
   /** Priority Window 截止：顺接 favoriteUntil（GLOSSARY：接在专属期之后），按 computeOpenPhases 算。 */
   priorityUntil: Date;
+  /**
+   * Job 转 open 的时刻（#2063）；没有时读取方退回 `job.publishedAt`。
+   * 可选：发布路径没写它的调用方（旧行为）读出来是 undefined，不是 null。
+   */
+  startsAt?: Date;
 }
 
 /** Requester 标记的种类（#735，GLOSSARY「Favorite」「Block」）。 */

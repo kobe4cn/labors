@@ -10021,6 +10021,52 @@ export function repositoryContract(
         );
       });
 
+      it("saveJobOpenPhase 带 startsAt 保存后读回一致（Job 转 open 时刻，#2063）", async () => {
+        const job = await repo.saveJob(newJob(2));
+        const phase = {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+          startsAt: new Date("2026-12-12T07:50:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(job.id, phase);
+        expect(await repo.getJobOpenPhase(job.id)).toEqual(phase);
+      });
+
+      it("saveJobOpenPhase 不带 startsAt 保存后读出没有 startsAt 键（旧行为不变，PG 存 NULL）", async () => {
+        const job = await repo.saveJob(newJob(3));
+        await repo.saveJobOpenPhase(job.id, {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+        });
+        const read = await repo.getJobOpenPhase(job.id);
+        expect(read).toEqual({
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+        });
+        // toEqual 不区分「缺键」和「键值为 undefined」，这里按存在性断言：
+        // 实现多放了 startsAt: undefined 也要变红。
+        expect(read).not.toHaveProperty("startsAt");
+      });
+
+      it("带过 startsAt 的行再用不带的 phase 覆盖保存后读出没有 startsAt 键（覆盖写清空）", async () => {
+        const job = await repo.saveJob(newJob(4));
+        await repo.saveJobOpenPhase(job.id, {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+          startsAt: new Date("2026-12-12T07:50:00.000Z"),
+        });
+        await repo.saveJobOpenPhase(job.id, {
+          favoriteUntil: new Date("2026-12-12T09:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T09:10:00.000Z"),
+        });
+        const read = await repo.getJobOpenPhase(job.id);
+        expect(read).toEqual({
+          favoriteUntil: new Date("2026-12-12T09:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T09:10:00.000Z"),
+        });
+        expect(read).not.toHaveProperty("startsAt");
+      });
+
       it("setRequesterMark 对同一 (ownerId, workerId) 只留一条（后写覆盖）；getRequesterMark / removeRequesterMark 一致", async () => {
         const owner = "requester-1";
         // requester_worker_marks.worker_id 有外键：先建 Worker 用户。

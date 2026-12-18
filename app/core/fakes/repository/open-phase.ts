@@ -14,10 +14,14 @@ import { InMemoryOtpStore } from "./otp";
 
 /** 存取都复制 Date，调用方改手里的 Date 不动存储（写法同 copyOtpChallenge）。 */
 function copyJobOpenPhase(phase: JobOpenPhase): JobOpenPhase {
-  return {
+  const copy: JobOpenPhase = {
     favoriteUntil: new Date(phase.favoriteUntil),
     priorityUntil: new Date(phase.priorityUntil),
   };
+  // startsAt 可选：有就复制成新 Date，没有时不放键（同 PG 的 NULL 语义，
+  // 读出不带这个键）。
+  if (phase.startsAt !== undefined) copy.startsAt = new Date(phase.startsAt);
+  return copy;
 }
 
 /** 同上：RequesterMark 的 Date 也复制。 */
