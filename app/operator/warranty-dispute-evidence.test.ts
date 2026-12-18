@@ -75,6 +75,39 @@ describe("warrantyDisputeEvidenceView：字段组装", () => {
     expect(view.statusLabel).toBeNull();
   });
 
+  // 退款裁决经财务确认后 Claim 变成 guaranteed（#2109）：文案与
+  // Requester / Worker 页面的 requester.jobDetail.warranty.status.guaranteed
+  // 一致，不能回落 null（页面会显示「其他状态」）。
+  it("guaranteed 状态有文案：en、zh-CN 都与 Requester 页面的 guaranteed 文案一致", () => {
+    const claim = { ...CLAIM, id: "claim-1", status: "guaranteed" as const };
+    const dispute = { ...DISPUTE, id: "dispute-1" };
+    expect(warrantyDisputeEvidenceView(claim, dispute, "Alice", "en").statusLabel).toBe(
+      "Refunded under the Guarantee",
+    );
+    expect(
+      warrantyDisputeEvidenceView(claim, dispute, "Alice", "zh-CN").statusLabel,
+    ).toBe("已由平台兜底赔付");
+    expect(t("en", "operator.warranty.dispute.claimStatus.guaranteed")).toBe(
+      t("en", "requester.jobDetail.warranty.status.guaranteed"),
+    );
+    expect(t("zh-CN", "operator.warranty.dispute.claimStatus.guaranteed")).toBe(
+      t("zh-CN", "requester.jobDetail.warranty.status.guaranteed"),
+    );
+  });
+
+  it.each([
+    ["refused", "Refused", "已拒绝"],
+    ["timedOut", "Timed out", "超时"],
+    ["reassigned", "Reassigned", "已另派"],
+  ] as const)("队列状态 %s 的文案不变：en %s，zh-CN %s", (status, en, zh) => {
+    const claim = { ...CLAIM, id: "claim-1", status };
+    const dispute = { ...DISPUTE, id: "dispute-1" };
+    expect(warrantyDisputeEvidenceView(claim, dispute, "Alice", "en").statusLabel).toBe(en);
+    expect(
+      warrantyDisputeEvidenceView(claim, dispute, "Alice", "zh-CN").statusLabel,
+    ).toBe(zh);
+  });
+
   // photoRefs 是副本（store 的读路径返回副本，这里再拷一层）：改返回值
   // 不能穿透到调用方的对象。
   it("photoRefs 是副本：改动视图数组不影响原记录", () => {
