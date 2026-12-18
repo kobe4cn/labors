@@ -1903,6 +1903,11 @@ test.describe.serial("主链路", () => {
   // requester.jobs.new.render.test.tsx 覆盖。主链路接上收款网关后补成真实
   // 步骤：选 Demo Organization Ltd（没绑付款方式）发布 → 仍在发布页，顶部
   // Alert「这个 Organization 还没有绑定付款方式，请联系管理员」，标题回填。
+  // #2006：再补一步——先个人名义用同一个提交令牌发一次（落库），再以
+  // Organization 名义带这个令牌提交，仍是 409 + 同一条 Alert（命令层带
+  // reason=noPaymentMethod，路由不再查库反推）；沙箱截图见该票的
+  // .browser-check，单测见 requester.jobs.new.test.ts「令牌已落库且没绑
+  // 付款方式」。402 分支查库失败跳 /requester/jobs 只有单测能造。
   test.fixme("发布页：以 Organization 名义发布被拒时回主表单显示统一提示（#1435，需要在线支付网关）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {

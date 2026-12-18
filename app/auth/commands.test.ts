@@ -7160,15 +7160,25 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
   });
 
-  it("Organization 还没绑定付款方式：以它名义发布 409，不落库、网关没有 PaymentIntent；个人名义发布不受影响（#1125）", async () => {
+  it("Organization 还没绑定付款方式：以它名义发布 409（data 带 reason=noPaymentMethod），不落库、网关没有 PaymentIntent；个人名义发布不受影响（#1125，#2006）", async () => {
     const { repo, payments, a, b, org } = await orgWithMemberB();
     // 解绑付款方式（Customer 保留）：回到「没绑定」状态
     await a.removeOrganizationPaymentMethod(org.id);
 
     const jobsBefore = (await repo.listJobs()).length;
-    await expectStatus("没绑定付款方式 409", 409, () =>
-      b.publishJob({ ...publishInput(), onBehalfOf: org.id }),
-    );
+    let caught: unknown;
+    try {
+      await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).not.toBeUndefined();
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(409);
+    // 409 带原因（#2006）：路由按 reason 区分「没绑付款方式」与别人的
+    // 提交令牌（后者 data 仍是 null），不再靠查库反推。响应体只有 reason。
+    expect((caught as { data?: unknown }).data).toEqual({
+      reason: "noPaymentMethod",
+    });
     // 不产生任何副作用：Job 数不变、网关一个意图都没有
     expect((await repo.listJobs()).length).toBe(jobsBefore);
     expect(payments.paymentIntents).toEqual([]);
