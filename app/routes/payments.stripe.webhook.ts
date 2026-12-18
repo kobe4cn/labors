@@ -6,7 +6,8 @@
 // 调用方是 Stripe 服务器，不是浏览器，身份靠签名验证。
 //
 // 幂等不在这层做：confirmJobPayment / failJobPayment 靠 Job 状态的
-// 条件转移挡住重放（#859），不另建事件表。
+// 条件转移挡住重放（#859），confirmTopUp 靠 Top-up 的状态与 intent
+// 比对（#1987），不另建事件表。
 // 事件带回的金额、币种与 Stripe Customer（#1126、#1400）原样交给 Core：
 // 付款记录没有 intent 时 Core 按 metadata.jobId 找到本单、核对状态、
 // 金额、币种和 Customer 后兜底关联，路由这一层不做判断。未知事件、找不到 Job 的
@@ -55,6 +56,17 @@ export async function action({
     const event = parseStripeEvent(rawBody, signature, secret);
     switch (event.kind) {
       case "succeeded":
+        // Top-up 的补付（ADR 0018）按 metadata.topUpId 分派到 Top-up 的
+        // 推进（#1987）：不落进首次付款的 confirmJobPayment——Top-up 的
+        // intent 不在 Job 的付款记录上，落进去只会误报
+        // payment-intent-mismatch（#1986 验收后续第 2 条）。
+        if (event.topUpId !== undefined) {
+          await getServerMarketplace().confirmTopUp(
+            event.topUpId,
+            event.paymentIntentId,
+          );
+          break;
+        }
         // 金额币种与 Stripe Customer（#1126、#1400）：只在付款记录没有
         // intent 时用来兜底关联，对不上时 Core 只告警、不推进。
         await getServerMarketplace().confirmJobPayment(
@@ -68,6 +80,12 @@ export async function action({
         );
         break;
       case "failed":
+        // Top-up 的 PI 失败 / 取消不影响 Job（#1987）：钱没到账，Job
+        // 价格没动、没有它可结算的付款记录，不调 failJobPayment；作废
+        // 由 Requester 放弃或 #1990 处理。
+        if (event.topUpId !== undefined) {
+          break;
+        }
         // reason 不传：事件的失败原因不入库，原因码由调度重放写（#1127）。
         await getServerMarketplace().failJobPayment(
           event.jobId,

@@ -540,6 +540,24 @@ export interface JobCommands {
     charged?: ChargedAmount,
   ): Promise<void>;
   /**
+   * Price Change 的 Top-up 到账生效（#1987，ADR 0018「到账才生效」）：
+   * Top-up 是 pending、paymentIntentId 与记录上存的一致（严格相等）、
+   * Job 仍 open 且 job.price + topUp.amount === topUp.newPrice 时，同一
+   * 事务里把 Job 改成 newPrice、按记录上的 amount / fee 追加 Secured
+   * Amount 与 Service Fee 两笔分录（为 0 的不写、不按费率重算——费率
+   * 是记待补付那一刻定下的），Top-up 转 applied，然后照 changeJobPrice
+   * 加价那一支重开 Priority Window（以到账时刻起算，ADR 0018）。
+   *
+   * 不能生效时（Top-up 不存在 / kind 不是 price_change / 已不是
+   * pending——含已 applied 的重投与已 void、intent 对不上、Job 已不是
+   * open、价格对不上）什么都不写、直接返回：applied 的重投要幂等，
+   * 到账但已不能生效的退款由后续子票接上（#1987 拆票范围）。记账
+   * 写入失败时整个事务回滚（applyTopUpPriceChange 的语义），可从原
+   * 状态重做。webhook 按 metadata.topUpId 分派到这里，不再落进首次
+   * 付款的 confirmJobPayment，也就不会误报 payment-intent-mismatch。
+   */
+  confirmTopUp(topUpId: string, paymentIntentId: string): Promise<void>;
+  /**
    * 支付失败结算（#692）：把 pendingPayment 的 Job 转 paymentFailed、
    * 不记账（#517：Job 不发布，资金没动）。只有这次真的转移了状态才
    * 通知 Requester 一方（个人发本人，Organization 的 Job 发经办
@@ -607,6 +625,34 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       console.error(
         `failJobPayment after gateway error ${jobId}: ${errorName}`,
       );
+    }
+  }
+
+  /**
+   * 加价生效后重开 Priority Window（#745，ADR 0018：到账改价也重开）：
+   * changeJobPrice（加价立即生效）与 confirmTopUp（Top-up 到账生效）
+   * 共用。以生效时刻为起点重新起算、只开 Priority Window（算与存的
+   * 口径同发布时，见 open-phase-candidates）。写在生效事务成功之后、
+   * 不进事务：这里出错时钱已扣、价已改，抛错会让调用方误以为改价
+   * 失败，所以只记日志不抛（口径同 publishJob），没有阶段记录的 Job
+   * 按直接公开处理。动态 import 的原因同 publishJob：本模块打进前端
+   * 包，候选判定连带 nz-suburbs 大表不能静态引入。
+   */
+  async function reopenPriorityWindowForReprice(
+    job: Job,
+    now: Date,
+  ): Promise<void> {
+    try {
+      const { openPhaseForReprice } = await import(
+        "./open-phase-candidates"
+      );
+      const phase = await openPhaseForReprice(repo, job, now);
+      await repo.saveJobOpenPhase(job.id, phase);
+    } catch (phaseError) {
+      // 日志只写 jobId 与错误名，不写个人数据（口径同 publishJob）。
+      const errorName =
+        phaseError instanceof Error ? phaseError.name : typeof phaseError;
+      console.error(`open phase for repriced job ${job.id}: ${errorName}`);
     }
   }
 
@@ -1386,24 +1432,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // 决定），按改价时刻重新起算、只开 Priority Window（算与存的口径
       // 同发布时，见 open-phase-candidates）。降价（及价格不变、上面已
       // 抛错）不写，阶段记录保持原样。写在改价事务成功之后、不进事务：
-      // 扣款失败在上面 charge 就抛出，不会留下新阶段；这里出错时钱已
-      // 扣、价已改，抛错会让调用方误以为改价失败，所以只记日志不抛
-      // （口径同 publishJob），没有阶段记录的 Job 按直接公开处理。
-      // 动态 import 的原因同 publishJob：本模块打进前端包，候选判定
-      // 连带 nz-suburbs 大表不能静态引入。
+      // 扣款失败在上面 charge 就抛出，不会留下新阶段；出错只记日志不
+      // 抛的口径见 reopenPriorityWindowForReprice。
       if (price > job.price) {
-        try {
-          const { openPhaseForReprice } = await import(
-            "./open-phase-candidates"
-          );
-          const phase = await openPhaseForReprice(repo, job, now);
-          await repo.saveJobOpenPhase(job.id, phase);
-        } catch (phaseError) {
-          // 日志只写 jobId 与错误名，不写个人数据（口径同 publishJob）。
-          const errorName =
-            phaseError instanceof Error ? phaseError.name : typeof phaseError;
-          console.error(`open phase for repriced job ${job.id}: ${errorName}`);
-        }
+        await reopenPriorityWindowForReprice(job, now);
       }
       return changed;
     },
@@ -1524,6 +1556,75 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           );
         }
       }
+    },
+
+    async confirmTopUp(topUpId, paymentIntentId) {
+      // 重投幂等的基准先查 Top-up（查库次数固定：getTopUp + getJob +
+      // applyTopUpPriceChange 的一次事务）。不存在、kind 不是 price_change
+      // （variation 的生效走它自己的路径）、intent 与记录不一致、或已不是
+      // pending（applied 的重投、void / refunded 的作废与退款）时都直接
+      // 返回：已生效的不再生效，不能生效的也什么都不写（退款见后续
+      // 子票），webhook 重放没有副作用。
+      const topUp = await repo.getTopUp(topUpId);
+      if (
+        topUp === undefined ||
+        topUp.kind !== "price_change" ||
+        topUp.status !== "pending" ||
+        topUp.paymentIntentId !== paymentIntentId
+      ) {
+        return;
+      }
+      const job = await repo.getJob(topUp.jobId);
+      // Job 已不是 open（被 Grab / 取消 / 付款失败），或当前价加这笔差额
+      // 不等于记录上的 newPrice（补付期间又降过价：差额按「旧价 →
+      // newPrice」收，跳价生效会少收，#2030）时不能生效。
+      if (
+        job === undefined ||
+        job.status !== "open" ||
+        job.price + topUp.amount !== topUp.newPrice
+      ) {
+        return;
+      }
+      const now = clock.now();
+      const entries: NewLedgerEntry[] = [];
+      // memo 口径同 changeJobPrice 加价那一支；金额直接用 Top-up 记录上
+      // 的 amount / fee，不按费率重算（费率是记待补付那一刻定下的）。
+      // 为 0 的那笔不写（零费率 Job 的 Top-up 只有 Secured Amount 一笔）。
+      if (topUp.amount !== 0) {
+        entries.push({
+          at: now,
+          from: `REQUESTER:${job.requesterId}`,
+          to: `SECURED:${job.id}`,
+          amount: assertCents(topUp.amount),
+          jobId: job.id,
+          memo: "Secured Amount",
+        });
+      }
+      if (topUp.fee !== 0) {
+        entries.push({
+          at: now,
+          from: `REQUESTER:${job.requesterId}`,
+          to: "FEE",
+          amount: assertCents(topUp.fee),
+          jobId: job.id,
+          memo: "Service Fee",
+        });
+      }
+      // 条件更新（status + price）把改价、记账与 Top-up 转 applied 绑在
+      // 同一个事务里（ADR 0018）：与 Grab / 取消 / 并发改价并发时只有
+      // 一方成功，返回 undefined（没够着）时上面读到的状态已过期，
+      // 什么都不写、可从原状态重做。
+      const changed = await repo.applyTopUpPriceChange(
+        topUpId,
+        { status: "open", price: job.price },
+        entries,
+      );
+      if (changed === undefined) {
+        return;
+      }
+      // 生效后重开 Priority Window（ADR 0018），口径同 changeJobPrice：
+      // 传改价前的快照（openPhaseForReprice 只用 timeWindow 与 id）。
+      await reopenPriorityWindowForReprice(job, now);
     },
 
     async failJobPayment(jobId, paymentIntentId, reason, charged) {

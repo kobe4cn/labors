@@ -167,10 +167,12 @@ function intentEvent(
     amountReceived?: unknown;
     currency?: unknown;
   },
+  /** metadata 带 topUpId 是 Top-up 的补付意图（#1986）：路由按它分派（#1987）。 */
+  topUpId?: string,
 ): Record<string, unknown> {
   const object: Record<string, unknown> = {
     id: paymentIntentId,
-    metadata: { jobId },
+    metadata: { jobId, ...(topUpId !== undefined ? { topUpId } : {}) },
   };
   if (customer !== undefined) {
     object.customer = customer;
@@ -947,6 +949,180 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
     // 恰好一条：重放不重复通知
     expect(notifiedNotifier().items).toHaveLength(1);
+    expect(alert).not.toHaveBeenCalled();
+  });
+});
+
+// Top-up 的分派（#1987，ADR 0018）：metadata 带 topUpId 的意图是 Top-up
+// 的补付（#1986 解析带出），路由按它分派——succeeded 调 confirmTopUp，
+// 不再落进首次付款的 confirmJobPayment（Top-up 的 intent 不在 Job 的
+// 付款记录上，落进去只会误报 payment-intent-mismatch）；failed /
+// canceled 直接忽略：Top-up 的钱没到账、Job 价格没变，作废由 Requester
+// 放弃或 #1990 处理，不调 failJobPayment。
+describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up（#1987）", () => {
+  /** Top-up 补付的意图 id（setTopUpPaymentIntent 补写、事件带回的要一致）。 */
+  const TOP_UP_INTENT = "pi_topup_1987";
+
+  /**
+   * 造一张已付款 open 的 Job（price 10_000，首次付款两笔分录在账上）
+   * 加一笔 pending 的 Price Change Top-up（newPrice 12_000 = 10_000 +
+   * 2_000，fee 100，intent 已补写），返回各 id。
+   */
+  async function seedOpenJobWithTopUp(): Promise<{
+    jobId: string;
+    topUpId: string;
+  }> {
+    const job = await state.repo!.saveJobAwaitingPayment(
+      awaitingPaymentJob("r1"),
+      { price: 10_000, fee: 500 },
+    );
+    await state.repo!.settleJobPayment(job.id, "succeeded", [
+      {
+        at: new Date(),
+        from: "REQUESTER:r1",
+        to: `SECURED:${job.id}`,
+        amount: 10_000,
+        jobId: job.id,
+        memo: "Secured Amount",
+      },
+      {
+        at: new Date(),
+        from: "REQUESTER:r1",
+        to: "FEE",
+        amount: 500,
+        jobId: job.id,
+        memo: "Service Fee",
+      },
+    ]);
+    const topUp = await state.repo!.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 12_000,
+      amount: 2_000,
+      fee: 100,
+    });
+    await state.repo!.setTopUpPaymentIntent(topUp.id, TOP_UP_INTENT);
+    return { jobId: job.id, topUpId: topUp.id };
+  }
+
+  it("带 topUpId 的 succeeded：分派 confirmTopUp——Job 改价、追加两笔、Top-up applied，回 200，不打 payment-intent-mismatch", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.succeeded",
+        jobId,
+        TOP_UP_INTENT,
+        undefined,
+        undefined,
+        topUpId,
+      ),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    expect((await state.repo!.getJob(jobId))?.price).toBe(12_000);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("applied");
+    expect(
+      (await state.repo!.listLedgerEntries()).map((e) => [
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      ["REQUESTER:r1", `SECURED:${jobId}`, 10_000, "Secured Amount"],
+      ["REQUESTER:r1", "FEE", 500, "Service Fee"],
+      ["REQUESTER:r1", `SECURED:${jobId}`, 2_000, "Secured Amount"],
+      ["REQUESTER:r1", "FEE", 100, "Service Fee"],
+    ]);
+    // succeeded 路径同样不打 payment-intent-mismatch（票面要求）：
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("同一 succeeded 事件重放两次：两次都 200，账本仍只多两笔（幂等靠 Top-up 状态条件转移）", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.succeeded",
+        jobId,
+        TOP_UP_INTENT,
+        undefined,
+        undefined,
+        topUpId,
+      ),
+    );
+    expect((await callAction(route, body, signature)).status).toBe(200);
+    const replay = await callAction(route, body, signature);
+
+    expect(replay.status).toBe(200);
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(4);
+    expect((await state.repo!.getJob(jobId))?.price).toBe(12_000);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("applied");
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("带 topUpId 的 canceled：回 200，不调 failJobPayment——Job、付款记录、账本、Top-up 都不变，不打告警", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.canceled",
+        jobId,
+        TOP_UP_INTENT,
+        undefined,
+        undefined,
+        topUpId,
+      ),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    const job = await state.repo!.getJob(jobId);
+    expect(job?.status).toBe("open");
+    expect(job?.price).toBe(10_000);
+    expect((await state.repo!.getJobPayment(jobId))?.status).toBe("succeeded");
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("pending");
+    // 不调 failJobPayment 的直接证据：failed 分支带 topUpId 时连
+    // marketplace 都不会实例化（notifier 未建）；建了也一条通知都没有。
+    expect(state.notifier?.items ?? []).toEqual([]);
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("带 topUpId 的 payment_failed（离线、带 customer）：同样不调 failJobPayment，什么都不变、不打告警", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.payment_failed",
+        jobId,
+        TOP_UP_INTENT,
+        "cus_x",
+        undefined,
+        topUpId,
+      ),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    const job = await state.repo!.getJob(jobId);
+    expect(job?.status).toBe("open");
+    expect(job?.price).toBe(10_000);
+    expect((await state.repo!.getJobPayment(jobId))?.status).toBe("succeeded");
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("pending");
+    // 同上：break 在实例化 marketplace 之前。
+    expect(state.notifier?.items ?? []).toEqual([]);
     expect(alert).not.toHaveBeenCalled();
   });
 });
