@@ -58,6 +58,50 @@ function protoOf<T extends object>(resource: T): T {
   return Object.getPrototypeOf(resource) as T;
 }
 
+// #1366 / #1922 / #1987：幂等冲突的分类夹具，createCustomer /
+// createSetupIntent / createTopUpPaymentIntent 三处共用。错误对象用 SDK
+// 自己的 StripeError.generate 按 HTTP 状态码生成，和真实请求走同一条分类：
+// 409 得到的是 StripeAPIError（不是 StripeIdempotencyError），400 同键不同
+// 参才是 StripeIdempotencyError；两种都要归到端口的
+// GatewayIdempotencyConflictError。去掉转换逻辑，或改回只认
+// StripeIdempotencyError，用到它们的用例要红。
+const idempotencyConflicts = [
+  {
+    label: "409 同键请求处理中",
+    statusCode: 409,
+    sdkClass: "StripeAPIError",
+  },
+  {
+    label: "400 同键不同参",
+    statusCode: 400,
+    sdkClass: "StripeIdempotencyError",
+  },
+];
+function sdkIdempotencyError(statusCode: number, id: string): Error {
+  return Stripe.errors.StripeError.generate({
+    type: "idempotency_error",
+    statusCode,
+    message: `Keys for idempotent requests can only be used for one request at a time (${id})`,
+  });
+}
+
+// 幂等冲突以外的网关故障照旧原样抛：把「该重试的冲突」和「网关自己出故障」
+// 分开，吞掉的话网关故障会被调用方当成可重试的冲突。
+const otherGatewayErrors = [
+  {
+    label: "网关故障 StripeAPIError",
+    error: new Stripe.errors.StripeAPIError({
+      message: "Internal server error.",
+    }),
+  },
+  {
+    label: "网络故障 StripeConnectionError",
+    error: new Stripe.errors.StripeConnectionError({
+      message: "connection error",
+    }),
+  },
+];
+
 describe("createStripeGateway（不需要密钥的行为）", () => {
   it("charge 抛错：改价、加价的补扣不在 #23 范围内", async () => {
     const gateway = createStripeGateway("sk_test_构造不调用 API");
@@ -577,6 +621,61 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       // 传进来的错误对象原样抛出，不是新包的错
       expect(caught).toBe(error);
     });
+
+    // #1987：createTopUpPaymentIntent 遇幂等冲突（同一个 topUpId 换了金额
+    // 再建）也归到端口的 GatewayIdempotencyConflictError，口径同
+    // createCustomer / createSetupIntent（#1366 / #1922）：message 是固定
+    // 文案，不带 Stripe 原始文案里的 id；去掉 try/catch 这几条要红。
+    it.each(idempotencyConflicts)(
+      "createTopUpPaymentIntent 遇幂等冲突（$label）：抛 GatewayIdempotencyConflictError，message 是固定文案不带 id（#1987）",
+      async ({ statusCode, sdkClass }) => {
+        const sdkError = sdkIdempotencyError(statusCode, "topup-1987");
+        // 前提：SDK 对这个状态码生成的确实是这个类
+        expect(sdkError.constructor.name).toBe(sdkClass);
+        const create = vi
+          .spyOn(protoOf(sdk.paymentIntents), "create")
+          .mockRejectedValue(sdkError);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        const error: unknown = await gateway
+          .createTopUpPaymentIntent({
+            jobId: "job-1987",
+            topUpId: "topup-1987",
+            amount: 1_200,
+          })
+          .catch((caught: unknown) => caught);
+
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(error).toBeInstanceOf(GatewayIdempotencyConflictError);
+        expect((error as Error).name).toBe("GatewayIdempotencyConflictError");
+        // 完整比对固定文案：Stripe 的原始 message 带 id，不能带出来。
+        expect((error as Error).message).toBe(
+          "payments gateway: idempotency conflict",
+        );
+        expect((error as Error).message).not.toContain("topup-1987");
+      },
+    );
+    it.each(otherGatewayErrors)(
+      "createTopUpPaymentIntent 遇其他错误原样抛，不归成幂等冲突：$label（#1987）",
+      async ({ error }) => {
+        const create = vi
+          .spyOn(protoOf(sdk.paymentIntents), "create")
+          .mockRejectedValue(error);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        const caught: unknown = await gateway
+          .createTopUpPaymentIntent({
+            jobId: "job-1987",
+            topUpId: "topup-1987",
+            amount: 1_200,
+          })
+          .catch((caught: unknown) => caught);
+
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(caught).toBe(error);
+        expect(caught).not.toBeInstanceOf(GatewayIdempotencyConflictError);
+      },
+    );
   });
 
   // #1122：绑定付款方式的请求形状与摘要裁剪，离线打桩锁住（sandbox 只
@@ -735,34 +834,6 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       },
     );
 
-    // #1366 / #1922：createCustomer / createSetupIntent 的幂等冲突分类。
-    // 两位 Organization 管理员并发发起绑定时，Stripe 对后到的请求回 409
-    // 幂等冲突。错误对象用 SDK 自己的 StripeError.generate 按 HTTP 状态码
-    // 生成，和真实请求走同一条分类：409 得到的是 StripeAPIError（不是
-    // StripeIdempotencyError），400 同键不同参才是 StripeIdempotencyError；
-    // 两种都要归到端口的 GatewayIdempotencyConflictError。新错误的 message
-    // 是固定文案，不带 Stripe 原始文案里的 id（路由层会把错误记进日志）。
-    // 去掉转换逻辑，或改回只认 StripeIdempotencyError，这几条要红。
-    const idempotencyConflicts = [
-      {
-        label: "409 同键请求处理中",
-        statusCode: 409,
-        sdkClass: "StripeAPIError",
-      },
-      {
-        label: "400 同键不同参",
-        statusCode: 400,
-        sdkClass: "StripeIdempotencyError",
-      },
-    ];
-    function sdkIdempotencyError(statusCode: number, id: string): Error {
-      return Stripe.errors.StripeError.generate({
-        type: "idempotency_error",
-        statusCode,
-        message: `Keys for idempotent requests can only be used for one request at a time (${id})`,
-      });
-    }
-
     it.each(idempotencyConflicts)(
       "createCustomer 遇幂等冲突（$label）：抛 GatewayIdempotencyConflictError，message 是固定文案不带 id（#1366）",
       async ({ statusCode, sdkClass }) => {
@@ -813,22 +884,6 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       },
     );
 
-    // 幂等冲突以外的网关故障照旧原样抛：把「该重试的冲突」和「网关自己
-    // 出故障」分开，吞掉的话网关故障会被调用方当成可重试的冲突。
-    const otherGatewayErrors = [
-      {
-        label: "网关故障 StripeAPIError",
-        error: new Stripe.errors.StripeAPIError({
-          message: "Internal server error.",
-        }),
-      },
-      {
-        label: "网络故障 StripeConnectionError",
-        error: new Stripe.errors.StripeConnectionError({
-          message: "connection error",
-        }),
-      },
-    ];
     it.each(otherGatewayErrors)(
       "createCustomer 遇其他错误原样抛，不归成幂等冲突：$label（#1922）",
       async ({ error }) => {

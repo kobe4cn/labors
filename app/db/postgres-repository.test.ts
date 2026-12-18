@@ -8667,6 +8667,9 @@ describePg("PostgresNotifier（#538）", () => {
       // 自动抢单的两个 kind（#1951）：autoGrabPaused 没有 params。
       { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
       { kind: "autoGrabPaused" },
+      // Ban 的两个 kind（#2011）：没有 params（理由、到期日不进通知）。
+      { kind: "workerBanned" },
+      { kind: "workerUnbanned" },
     ];
     for (const event of events) {
       await notifier.publish("u1", event);
@@ -8676,6 +8679,8 @@ describePg("PostgresNotifier（#538）", () => {
       (n) => n.event,
     );
     expect(written).toEqual([
+      { kind: "workerUnbanned" },
+      { kind: "workerBanned" },
       { kind: "autoGrabPaused" },
       { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
       {

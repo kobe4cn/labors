@@ -2,12 +2,16 @@
 // #1122 加绑定付款方式的 SetupIntent 操作与离线扣款结果旋钮；#1341 加
 // refund 失败旋钮；#1474 退款记录带账本分录 id，同键换了它按参数不同
 // 抛错；#1986 加 Top-up 的意图创建与取消，首次付款与兜底查询都跳过
-// Top-up 的意图）。
+// Top-up 的意图；#1987 同键不同参数的冲突归到端口的
+// GatewayIdempotencyConflictError）。
 
 import { randomUUID } from "node:crypto";
 
 import type { Cents } from "../money";
-import { SetupIntentNotFoundError } from "../ports";
+import {
+  GatewayIdempotencyConflictError,
+  SetupIntentNotFoundError,
+} from "../ports";
 import type {
   CancelPaymentIntentResult,
   CreatePaymentIntentInput,
@@ -210,9 +214,9 @@ export class FakePaymentGateway implements PaymentGateway {
     );
     if (existing) {
       if (existing.amount !== input.amount) {
-        throw new Error(
-          `payment intent for top-up ${input.topUpId} already exists with amount ${existing.amount}, got ${input.amount}`,
-        );
+        // 同键不同参数（#1987）：归到端口的 GatewayIdempotencyConflictError，
+        // 与 Stripe 适配器的口径一致，调用方用一种 instanceof 分辨冲突
+        throw new GatewayIdempotencyConflictError();
       }
       return { ...existing };
     }
