@@ -1591,6 +1591,56 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(refundedByIntent.get(topUp.paymentIntentId)).toBe(1_262);
   });
 
+  // #2141 代理验收补充：两条路径共用一张 uncertain 表。原路径在首次
+  // 付款上网关抛错（钱可能已退）之后，同一轮里拆分路径走到同一笔首次
+  // 付款要被挡住、打「refund deferred」，不能照没扣这笔的余额再调网关
+  it("同一轮里原路径在首次付款上网关抛错：拆分那条退完 Top-up 后在首次付款处被挡，不调网关、打 refund deferred（#2141 代理验收补充）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const job = paid.job;
+    const initialIntentId = paid.intentId;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi
+      .spyOn(payments, "refund")
+      .mockRejectedValueOnce(new Error("gateway timeout"));
+    const beforeEntry = await appendRefundEntry(repo, job.id, "r1", 9_000);
+    const topUp = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() + 60_000),
+    );
+    const afterEntry = await appendRefundEntry(
+      repo,
+      job.id,
+      "r1",
+      3_262,
+      new Date(NOW.getTime() + 120_000),
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 网关只调了两次：E1 抛错的那次，E2 退 Top-up 的那次；E2 没有再碰
+    // 首次付款
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(
+      refundCalls.mock.calls.map((call) => call[0].paymentIntentId),
+    ).toEqual([initialIntentId, topUp.paymentIntentId]);
+    expect(
+      payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([[topUp.paymentIntentId, 1_262]]);
+    expect(error).toHaveBeenCalledWith(
+      `refund deferred for entry ${afterEntry.id} (paymentIntent ${initialIntentId}): refunded amount uncertain this round`,
+    );
+    expect(error).toHaveBeenCalledWith(
+      `refund dispatch failed for entry ${beforeEntry.id} (job ${job.id}, paymentIntent ${initialIntentId}): Error`,
+    );
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+  });
+
   it("同一轮里拆分先退、原路径后退同一笔首次付款：原路径那条的可退余额已经扣掉拆分本轮退的，网关一次就退成（#1996 验收 5）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
