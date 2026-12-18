@@ -22,6 +22,7 @@ import {
   GuaranteeAmountError,
   guaranteePaidForJob,
   InMemoryWarrantyClaimStore,
+  refundBindsDispute,
   validateClaimDescription,
   WarrantyClaimAccessError,
   WarrantyClaimAlreadyOpenError,
@@ -34,7 +35,7 @@ import {
   warrantyClaimTimeoutRule,
   warrantyRepairTimeoutRule,
 } from "./warranty-claim";
-import type { WarrantyDispute } from "./warranty-claim";
+import type { ConfirmDisputeRefund, WarrantyDispute } from "./warranty-claim";
 import { warrantyClaimStoreContract } from "./warranty-claim-contract";
 import {
   controlChars,
@@ -3260,4 +3261,84 @@ warrantyClaimStoreContract("InMemoryWarrantyClaimStore", async () => {
     ledger: () => repo.listLedgerEntries(),
     reset: async () => {},
   };
+});
+
+describe("refundBindsDispute：只有 GUARANTEE → REQUESTER:* 分录算赔付（#2117 代理验收）", () => {
+  const at = new Date("2026-01-01T00:00:00Z");
+  const entry = (from: string, to: string, amount: number) => ({
+    from,
+    to,
+    amount,
+    jobId: "job-1",
+    at,
+    memo: "test",
+  });
+  const refundWith = (
+    entries: ConfirmDisputeRefund["entries"],
+  ): ConfirmDisputeRefund =>
+    ({ claimId: "claim-1", entries }) as unknown as ConfirmDisputeRefund;
+  const dispute = { claimId: "claim-1", amountCents: 5_000 };
+
+  it("赔付合计对上裁决金额：放行；多条赔付分录按合计算，RECOVERY → GUARANTEE 不计", () => {
+    expect(
+      refundBindsDispute(
+        dispute,
+        refundWith([
+          entry("GUARANTEE", "REQUESTER:r1", 5_000),
+          entry("RECOVERY:w1", "GUARANTEE", 5_000),
+        ]),
+      ),
+    ).toBe(true);
+    expect(
+      refundBindsDispute(
+        dispute,
+        refundWith([
+          entry("GUARANTEE", "REQUESTER:r1", 2_000),
+          entry("GUARANTEE", "REQUESTER:r1", 3_000),
+        ]),
+      ),
+    ).toBe(true);
+  });
+
+  it("GUARANTEE → PAYABLE:*（平台出资返修）不算赔付：凑不够裁决金额就不绑", () => {
+    expect(
+      refundBindsDispute(
+        dispute,
+        refundWith([entry("GUARANTEE", "PAYABLE:w2", 5_000)]),
+      ),
+    ).toBe(false);
+    expect(
+      refundBindsDispute(
+        dispute,
+        refundWith([
+          entry("GUARANTEE", "REQUESTER:r1", 3_000),
+          entry("GUARANTEE", "PAYABLE:w2", 2_000),
+        ]),
+      ),
+    ).toBe(false);
+  });
+
+  it("多赔、或从 GUARANTEE 以外的账户付给 Requester：都不绑", () => {
+    expect(
+      refundBindsDispute(
+        dispute,
+        refundWith([entry("GUARANTEE", "REQUESTER:r1", 6_000)]),
+      ),
+    ).toBe(false);
+    expect(
+      refundBindsDispute(
+        dispute,
+        refundWith([entry("RECOVERY:w1", "REQUESTER:r1", 5_000)]),
+      ),
+    ).toBe(false);
+  });
+
+  it("裁决没记金额：不绑", () => {
+    expect(
+      refundBindsDispute(
+        { claimId: "claim-1", amountCents: undefined },
+        refundWith([entry("GUARANTEE", "REQUESTER:r1", 5_000)]),
+      ),
+    ).toBe(false);
+  });
 });
