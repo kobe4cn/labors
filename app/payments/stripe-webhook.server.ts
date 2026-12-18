@@ -33,6 +33,11 @@
 // failed（payment_failed / canceled）读 object.amount：自动扣款时两者
 // 相等，以后改手动 capture 时 amount 是授权额、amount_received 才是
 // 实收；失败事件的 amount_received 通常是 0。
+//
+// Top-up（#1986）：metadata 带 topUpId 的意图是 Top-up 的补付（ADR
+// 0018），路由按它分派到 Top-up 的推进（#1987），所以解析结果带出
+// 可选的 topUpId——metadata 里是非空字符串才带，否则不带（jobId 缺失
+// 时 ignored 的现有规则不变：Top-up 的意图创建时也写了 metadata.jobId）。
 
 import Stripe from "stripe";
 
@@ -55,6 +60,12 @@ export type StripeWebhookEvent =
        * 不是非空字符串时省略。只在兜底关联时供 Core 核对（#1400）。
        */
       customer?: string;
+      /**
+       * metadata 里的 Top-up id（#1986）：带它是 Top-up 的补付，路由按
+       * 它分派到 Top-up 的推进（#1987）；缺失或不是非空字符串时省略
+       * （那就是首次付款的意图）。
+       */
+      topUpId?: string;
     };
 
 const KIND_BY_EVENT_TYPE: ReadonlyMap<string, "succeeded" | "failed"> = new Map(
@@ -133,6 +144,9 @@ export function parseStripeEvent(
   // 只有非空字符串才算有，其余省略、不判 ignored（带 intent 的正常付款
   // 事件不靠它）。
   const customer: unknown = object.customer;
+  // Top-up 的分派键（#1986）：metadata 里是非空字符串才带出。事件体是
+  // 不可信输入，判型同上——缺失或类型不对只省略字段、不判 ignored
+  const topUpId: unknown = isRecord(metadata) ? metadata.topUpId : undefined;
   return {
     kind,
     jobId,
@@ -144,6 +158,7 @@ export function parseStripeEvent(
       : {}),
     ...(isNonEmptyString(currency) ? { currency } : {}),
     ...(isNonEmptyString(customer) ? { customer } : {}),
+    ...(isNonEmptyString(topUpId) ? { topUpId } : {}),
   };
 }
 

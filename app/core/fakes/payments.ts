@@ -1,14 +1,17 @@
 // 记录调用的假支付网关（#466 从 fakes.ts 拆出；#515 扩展收款三方法；
 // #1122 加绑定付款方式的 SetupIntent 操作与离线扣款结果旋钮；#1341 加
 // refund 失败旋钮；#1474 退款记录带账本分录 id，同键换了它按参数不同
-// 抛错）。
+// 抛错；#1986 加 Top-up 的意图创建与取消，首次付款与兜底查询都跳过
+// Top-up 的意图）。
 
 import { randomUUID } from "node:crypto";
 
 import type { Cents } from "../money";
 import { SetupIntentNotFoundError } from "../ports";
 import type {
+  CancelPaymentIntentResult,
   CreatePaymentIntentInput,
+  CreateTopUpPaymentIntentInput,
   PaymentGateway,
   PaymentIntentInfo,
   PaymentMethodSummary,
@@ -46,14 +49,25 @@ interface FakeSetupIntent {
 }
 
 /**
+ * Fake 里记下的收款意图：Top-up 的意图（#1986）额外带 topUpId。首次
+ * 付款的去重与 findSucceededPaymentIntentByJob 都按它跳过 Top-up 的
+ * 意图——两者按不同键去重，不能互相命中。
+ */
+interface FakePaymentIntent extends PaymentIntentInfo {
+  /** 只有 Top-up 的意图有。 */
+  topUpId?: string;
+}
+
+/**
  * 记录调用、可配置让下一次 charge / createPaymentIntent 失败的假支付网关。
- * 收款意图按 jobId 去重实现幂等，与 Stripe 的幂等键语义对齐：同键不同
- * 参数（金额）的重放抛错而不是静默返回旧意图。
+ * 收款意图按 jobId（首次付款）与 topUpId（Top-up，#1986）两套键分别去重
+ * 实现幂等，与 Stripe 的幂等键语义对齐：同键不同参数（金额）的重放抛错
+ * 而不是静默返回旧意图。
  */
 export class FakePaymentGateway implements PaymentGateway {
   readonly charges: ChargeCall[] = [];
   readonly payouts: PayoutCall[] = [];
-  readonly paymentIntents: PaymentIntentInfo[] = [];
+  readonly paymentIntents: FakePaymentIntent[] = [];
   readonly refunds: RefundCall[] = [];
   /** customerId → organizationId（网关侧 metadata 的对应物）。 */
   readonly customers = new Map<string, string>();
@@ -140,7 +154,10 @@ export class FakePaymentGateway implements PaymentGateway {
       throw new Error("payment gateway createPaymentIntent failed");
     }
     const existing = this.paymentIntents.find(
-      (intent) => intent.jobId === input.jobId,
+      (intent) =>
+        intent.jobId === input.jobId &&
+        // Top-up 的意图按 topUpId 另去重（#1986），不算同一 Job 的首次付款
+        intent.topUpId === undefined,
     );
     if (existing) {
       if (existing.amount !== input.amount) {
@@ -180,17 +197,66 @@ export class FakePaymentGateway implements PaymentGateway {
     return input.customer ? offSessionView(intent) : { ...intent };
   }
 
+  /**
+   * 为 Top-up 建收款意图（#1986）：按 topUpId 去重，与首次付款互不命中
+   * （createPaymentIntent 那边也跳过带 topUpId 的意图）。同 topUpId 金额
+   * 不同按「同键不同参数」抛错，与 Stripe 幂等键的语义对齐。
+   */
+  async createTopUpPaymentIntent(
+    input: CreateTopUpPaymentIntentInput,
+  ): Promise<PaymentIntentInfo> {
+    const existing = this.paymentIntents.find(
+      (intent) => intent.topUpId === input.topUpId,
+    );
+    if (existing) {
+      if (existing.amount !== input.amount) {
+        throw new Error(
+          `payment intent for top-up ${input.topUpId} already exists with amount ${existing.amount}, got ${input.amount}`,
+        );
+      }
+      return { ...existing };
+    }
+    // 意图 id 的形状与首次付款一致（随机后缀，见 createPaymentIntent 里
+    // 的注释）；在线付款，不确认，停在 requires_payment_method
+    const id = `pi_fake_${randomUUID()}`;
+    const intent: FakePaymentIntent = {
+      id,
+      jobId: input.jobId,
+      topUpId: input.topUpId,
+      amount: input.amount,
+      status: "requires_payment_method",
+      clientSecret: `${id}_secret_fake`,
+    };
+    this.paymentIntents.push(intent);
+    return { ...intent };
+  }
+
   async getPaymentIntent(id: string): Promise<PaymentIntentInfo> {
     return { ...this.findIntent(id) };
+  }
+
+  async cancelPaymentIntent(id: string): Promise<CancelPaymentIntentResult> {
+    const intent = this.findIntent(id);
+    // 已扣款成功的取消不了：业务结果交回，不抛未分类的错（#1986），
+    // 调用方据此改走退款。状态也不动：钱已经到账
+    if (intent.status === "succeeded") {
+      return { outcome: "succeeded" };
+    }
+    intent.status = "canceled";
+    return { outcome: "canceled" };
   }
 
   async findSucceededPaymentIntentByJob(
     jobId: string,
   ): Promise<PaymentIntentInfo | undefined> {
-    // 兜底对账（#1033）用。Fake 每个 Job 至多一条意图
+    // 兜底对账（#1033）用。Fake 每个 Job 至多一条首次付款意图
     //（createPaymentIntent 按 jobId 去重），没有成功的就 undefined。
+    // Top-up 的意图跳过（#1986）：只有 Top-up 成功不算首次付款成功。
     const intent = this.paymentIntents.find(
-      (item) => item.jobId === jobId && item.status === "succeeded",
+      (item) =>
+        item.jobId === jobId &&
+        item.status === "succeeded" &&
+        item.topUpId === undefined,
     );
     return intent === undefined ? undefined : { ...intent };
   }
