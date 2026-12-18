@@ -14,6 +14,14 @@ export default {
   "worker.jobs.profileIncomplete.body":
     "Your service area and Category decide which jobs you can see. Add them in your profile first.",
   "worker.jobs.profileIncomplete.link": "Complete your profile",
+  // 被 Ban 的暂停接单提示（#2009）：「我的」页与接单列表（#2010）共用
+  // WorkerBanNotice。理由是 Operator 写的原文，按纯文本渲染。
+  "worker.ban.title": "Paused from grabbing new jobs",
+  "worker.ban.until": "Until {date}",
+  "worker.ban.untilLifted": "Until the platform lifts it",
+  "worker.ban.reason": "Reason: {reason}",
+  "worker.ban.body":
+    "You can still sign in, finish the Assignments you already have, and view your earnings.",
   "worker.jobs.empty.incompleteTitle": "Finish your profile to see matched jobs",
   "worker.jobs.empty.incompleteDescription":
     "Add your home suburb and at least one Category in Me, then matched jobs will appear here.",

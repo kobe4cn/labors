@@ -14,6 +14,13 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.profileIncomplete.body":
     "服务区域和 Category 决定你能看到哪些工单，先去「我的」填好资料。",
   "worker.jobs.profileIncomplete.link": "去完善资料",
+  // 被 Ban 的暂停接单提示（#2009），键与 en/worker.ts 一一对应。
+  "worker.ban.title": "已被平台暂停接单",
+  "worker.ban.until": "到期：{date}",
+  "worker.ban.untilLifted": "直到平台解除",
+  "worker.ban.reason": "理由：{reason}",
+  // 「Assignment」按译名表写中文（terms.test.ts 会拦英文术语写回）。
+  "worker.ban.body": "你仍可以登录、做完手上的工单、查看收入。",
   "worker.jobs.empty.incompleteTitle": "先完成资料才能看到匹配的工单",
   "worker.jobs.empty.incompleteDescription":
     "去「我的」填写常驻区并至少勾选一个 Category，匹配的工单就会出现在这里。",
