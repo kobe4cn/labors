@@ -7789,6 +7789,59 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
     },
   );
 
+  // 裁决状态卡不渲染的状态（#1394，#1331 后续）：Rework 后 Worker 重交，
+  // 状态回到 evidenceSubmitted、disputedAt 保留，workerDisputeView 算出
+  // null——说明还在记录里，但卡不渲染，说明不取、不翻译、不下发。
+  it("Rework 后重交（disputeView 为 null）：disputeStatement 为 null，zh-CN 阅读者也不去翻说明", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    // 门面要求单子还在 disputed 时才写得了说明：先写说明、再 Rework、
+    // 再重交（从 rejected 重交可行，写法同 seedDisputedBySecondRejection）。
+    await recordOwnStatement(disputed.id);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", disputed.id);
+    await marketplace.submitCompletionEvidence("worker-1", disputed.id, {
+      photos: [
+        withCapture(new Uint8Array([3])),
+        withCapture(new Uint8Array([4])),
+      ],
+      note: { text: "Redone.", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    // 先确认该单确实带着本人写的说明（排除「本来就没有说明」的空过），
+    // 再断言 loader 没有取它。
+    expect(
+      (await workerRouteState.disputeStore!.get(disputed.id))?.statement,
+    ).toStrictEqual({ text: OWN_STATEMENT, lang: "en" });
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, {
+        Cookie: `${cookie}; ${langCookie}`,
+      }),
+    )) as { status: string; disputeView: unknown; disputeStatement: unknown };
+
+    // 状态确实是「有 disputedAt、裁决状态卡不渲染」：重交回到
+    // evidenceSubmitted，workerDisputeView 为 null。
+    expect(result.status).toBe("evidenceSubmitted");
+    expect(result.disputeView).toBeNull();
+    expect(result.disputeStatement).toBeNull();
+    // 翻译调用恰好是标题、重交的完工说明、打回原因三条：Rework 不加打回
+    // 条目，说明不出现在任何一次调用里。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "Redone.", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+    ]);
+    expect(translator.calls.map((call) => call.text)).not.toContain(
+      OWN_STATEMENT,
+    );
+  });
+
   it("本单 Worker：数据里先有 disputeView 与自己写的说明，再断言不含 Operator 的 id 与记录的其余字段", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
