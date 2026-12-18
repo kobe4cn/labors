@@ -1713,6 +1713,105 @@ describePg("getJobPayments SQL 次数（PG 专属）", () => {
   });
 });
 
+describePg("top_ups PG 专属：查库次数与金额 CHECK（#2030 验收）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("getTopUpsByJobIds：三张 Job 一次调用只发一条 SQL，不随 Job 数增长；空数组不发 SQL", async () => {
+    const jobs = [];
+    for (const title of ["补付甲", "补付乙", "补付丙"]) {
+      const job = await repo.saveJob(openJob(title));
+      await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 1_000,
+        amount: 1_000,
+        fee: 50,
+      });
+      jobs.push(job);
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect((await repo.getTopUpsByJobIds([])).size).toBe(0);
+      expect(query).not.toHaveBeenCalled();
+      const byJob = await repo.getTopUpsByJobIds(jobs.map((job) => job.id));
+      expect(byJob.size).toBe(3);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("金额 CHECK：差额为 0 或负、Service Fee 为负、新价不为正都被存储层拒绝，不落行", async () => {
+    const job = await repo.saveJob(openJob("补付金额"));
+    const base = {
+      jobId: job.id,
+      kind: "price_change" as const,
+      newPrice: job.price + 1_000,
+      amount: 1_000,
+      fee: 50,
+    };
+    for (const bad of [
+      { amount: 0 },
+      { amount: -1_000 },
+      { fee: -1 },
+      { newPrice: 0 },
+    ]) {
+      // drizzle 把驱动错误包成 Failed query，约束名在 cause 里
+      const error = await repo.savePendingTopUp({ ...base, ...bad }).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      expect(String((error as { cause?: unknown } | undefined)?.cause)).toMatch(
+        /top_ups_amount_check/,
+      );
+    }
+    expect((await repo.getTopUpsByJobIds([job.id])).get(job.id) ?? []).toEqual(
+      [],
+    );
+    // 对照：合法金额照常落库
+    expect(await repo.savePendingTopUp(base)).toMatchObject({ amount: 1_000 });
+
+    // Variation 一侧：下标为负被拒；new_price 为空、下标 0 照常落库
+    const grabbed = await repo.saveJob(openJob("补付下标"));
+    const assignment = await repo.claimJob(grabbed.id, "worker-1", GRAB_AT);
+    assert(assignment !== undefined);
+    const variation = {
+      jobId: grabbed.id,
+      kind: "variation" as const,
+      assignmentId: assignment.id,
+      amount: 500,
+      fee: 25,
+    };
+    const negative = await repo
+      .savePendingTopUp({ ...variation, variationIndex: -1 })
+      .then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+    expect(
+      String((negative as { cause?: unknown } | undefined)?.cause),
+    ).toMatch(/top_ups_amount_check/);
+    expect(
+      await repo.savePendingTopUp({ ...variation, variationIndex: 0 }),
+    ).toMatchObject({ variationIndex: 0 });
+  });
+});
+
 // clearJobCoordinates 的 SQL 次数（#1831）：契约只看结果，这里 spy 连接池
 // 证明「空数组一条 SQL 都不发、一次调用只发一条 SQL」——定位清理的查库
 // 次数不随 Job 数量增长。
@@ -4767,6 +4866,101 @@ describePg("settleJobPayment 事务回滚（#517）", () => {
 
     const listed = await repo.listPendingPaymentsWithoutIntent();
     expect(listed.map((p) => p.jobId)).toEqual([valid.id]);
+  });
+});
+
+// applyTopUpPriceChange 的事务回滚（#1985）：真实故障用超出 bigint 的
+// amount 让 INSERT 失败（写法同上 settleJobPayment 的 #517 用例），
+// fake 侧的注入钩子（failNextLedgerAppend）在 app/core/fakes.test.ts。
+// 改价、记账、转 applied 三步在同一事务里：账本写入失败时一起回滚，
+// pending 槽位也空出来（同槽位能再次「新建或沿用」）。
+describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function topUpEntries(jobId: string): NewLedgerEntry[] {
+    const at = new Date("2026-01-03T08:00:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount: 2_000,
+        jobId,
+        memo: "Top-up Secured Amount",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 106,
+        jobId,
+        memo: "Top-up Service Fee",
+      },
+    ];
+  }
+
+  it("账本写入在事务内失败：Job 价格、Top-up 状态一起回滚，pending 槽位还在；重试从改价重做、只记两笔", async () => {
+    const job = await repo.saveJob(openJob("Top-up 结算回滚"));
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 12_000,
+      amount: 2_000,
+      fee: 106,
+    });
+
+    // amount 超出 bigint 范围：INSERT 在事务内真实失败（真实故障，不是
+    // 注入；此时改价的 UPDATE 已在事务里执行过，必须一起回滚）
+    await expect(
+      repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        [{ ...topUpEntries(job.id)[0], amount: 10_000_000_000_000_000_000 }],
+      ),
+    ).rejects.toThrow(/ledger_entries/);
+
+    // 三样都跟着回滚：Job 价格没动、Top-up 还是 pending、账本一条没有
+    expect(await repo.getJob(job.id)).toEqual(job);
+    expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 回滚把 pending 槽位让了出来：同槽位「新建或沿用」拿到原笔
+    expect(
+      await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: 12_000,
+        amount: 2_000,
+        fee: 106,
+      }),
+    ).toEqual(topUp);
+
+    // 重试（金额合法）：三步一起落库
+    expect(
+      await repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        topUpEntries(job.id),
+      ),
+    ).toBeDefined();
+    expect((await repo.getJob(job.id))?.price).toBe(12_000);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
   });
 });
 
