@@ -109,10 +109,14 @@ describe("TranslatedText", () => {
     );
 
     expect(html.split("Line one\nLine two").length - 1).toBe(1);
-    expect(html).toContain('<p class="whitespace-pre-line">Line one\nLine two</p>');
+    expect(html).toContain(
+      '<p class="whitespace-pre-line">Line one\nLine two</p>',
+    );
     expect(html.split("第一行\n第二行").length - 1).toBe(1);
     const details = html.slice(html.indexOf("<details"));
-    expect(details).toContain('<p class="mt-1 whitespace-pre-line">第一行\n第二行</p>');
+    expect(details).toContain(
+      '<p class="mt-1 whitespace-pre-line">第一行\n第二行</p>',
+    );
   });
 
   it("zh-CN：标记与 summary 用中文字典文案", () => {

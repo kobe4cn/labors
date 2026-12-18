@@ -447,7 +447,9 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
 
     expect(html.split("Line one\nLine two").length - 1).toBe(1);
     const section = sectionOf(html, "Dispute statement");
-    expect(section).toContain('<p class="whitespace-pre-line">Line one\nLine two</p>');
+    expect(section).toContain(
+      '<p class="whitespace-pre-line">Line one\nLine two</p>',
+    );
   });
 
   it("Dispute 说明多行、有译文（zh-CN）：译文与展开区里的原文都按分行渲染", () => {
@@ -466,7 +468,9 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     const section = sectionOf(html, "Dispute 说明");
     expect(section).toContain('<p class="whitespace-pre-line">第一行\n第二行</p>');
     const details = section.slice(section.indexOf("<details"));
-    expect(details).toContain('<p class="mt-1 whitespace-pre-line">Line one\nLine two</p>');
+    expect(details).toContain(
+      '<p class="mt-1 whitespace-pre-line">Line one\nLine two</p>',
+    );
   });
 
   it("Variation 显示金额、状态名与说明", () => {
