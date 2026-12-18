@@ -34,6 +34,23 @@ export interface GatewayRefundShortfallRecord {
   shortfall: Cents;
 }
 
+/**
+ * 一条退款分录退到一笔 PaymentIntent 上的拆分（gateway_refund_parts，
+ * #2042，ADR 0018）：一个 Job 的钱可能来自首次付款和几笔 Top-up，退款
+ * 按资金来源退时一条分录拆到多笔付款上，幂等键是
+ * (ledgerEntryId, paymentIntentId)。amount 含 Service Fee，与
+ * gateway_refunds 口径一致。
+ */
+export interface GatewayRefundPartRecord {
+  ledgerEntryId: string;
+  jobId: string;
+  paymentIntentId: string;
+  amount: Cents;
+  /** 网关返回的退款参考号。 */
+  reference: string;
+  createdAt: Date;
+}
+
 /** 账本只追加（#466 从 Repository 拆出）。 */
 export interface LedgerRepository {
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
@@ -63,6 +80,17 @@ export interface LedgerRepository {
   recordGatewayRefund(record: GatewayRefundRecord): Promise<void>;
   /** 落一条退款差额记录；同一 ledgerEntryId 重复落幂等，不报错。 */
   recordGatewayRefundShortfall(record: GatewayRefundShortfallRecord): Promise<void>;
+  /**
+   * 落一条退款拆分记录（#2042）：同一 (ledgerEntryId, paymentIntentId)
+   * 重复落幂等——返回已落的那条（第一次写入的）、不报错、不覆盖。
+   */
+  recordGatewayRefundPart(record: GatewayRefundPartRecord): Promise<GatewayRefundPartRecord>;
+  /**
+   * 按 Job 一次查出退款拆分记录（#2042）：资金来源查询按 Job 汇总每笔
+   * PaymentIntent 已退多少。只返回给定 Job 的记录，一条 SQL；空 jobIds
+   * （或整理后全是非法形状的 id）直接返回空结果、不查库。顺序不作约定。
+   */
+  listGatewayRefundParts(jobIds: readonly string[]): Promise<GatewayRefundPartRecord[]>;
   /**
    * 同一事务写一条 additional_bonuses 记录和一条账本条目
    * `BONUS → PAYABLE:<workerId>`（#1017）：任一步失败两者都不留。

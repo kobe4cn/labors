@@ -9,6 +9,7 @@ import {
 import { isPlausibleId } from "../../ids";
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type {
+  GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   LedgerRepository,
@@ -211,5 +212,42 @@ export class InMemoryLedgerStore implements LedgerRepository {
         (record) => ids.has(record.jobId),
       ),
     };
+  }
+
+  /**
+   * 退款拆分记录（gateway_refund_parts 的内存版，#2042）：一条分录可拆
+   * 到多笔 PaymentIntent 上，key 是分录 id + NUL + PaymentIntent id。
+   * protected：下一张票的 InMemoryJobStore（资金来源查询）要读它。
+   */
+  protected readonly gatewayRefundParts = new Map<
+    string,
+    GatewayRefundPartRecord
+  >();
+
+  async recordGatewayRefundPart(
+    record: GatewayRefundPartRecord,
+  ): Promise<GatewayRefundPartRecord> {
+    // 同一 (分录, PaymentIntent) 重复落记录幂等：保留第一次的记录并
+    // 返回它，与 PG 的 ON CONFLICT DO NOTHING 一致
+    const key = `${record.ledgerEntryId}\u0000${record.paymentIntentId}`;
+    const existing = this.gatewayRefundParts.get(key);
+    if (existing) {
+      return existing;
+    }
+    this.gatewayRefundParts.set(key, record);
+    return record;
+  }
+
+  async listGatewayRefundParts(
+    jobIds: readonly string[],
+  ): Promise<GatewayRefundPartRecord[]> {
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空直接返回空结果
+    const ids = new Set(jobIds.filter(isPlausibleId));
+    if (ids.size === 0) {
+      return [];
+    }
+    return [...this.gatewayRefundParts.values()].filter((record) =>
+      ids.has(record.jobId),
+    );
   }
 }
