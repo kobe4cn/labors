@@ -923,6 +923,35 @@ export const gatewayRefundParts = pgTable("gateway_refund_parts", {
 ]);
 
 /**
+ * 网关外退款登记（#1995 退款对账，ADR 0018）：钱已经在 Stripe 后台手工
+ * 退了、平台没有记录时，Operator 把那笔退款号登记到一条退款分录上。
+ * 只追加：UPDATE / DELETE 由迁移 0080 的触发器拒绝（写法同
+ * recovery_actions）。与 gateway_refunds 的那条记录在同一个事务里写入
+ * （registerExternalRefund），派发规则随之跳过这条分录。refund_id 唯一：
+ * 同一个 Stripe 退款号只能登记一次。job_id / operator_id 不加外键，与
+ * gateway_refunds、payouts 同口径。
+ */
+export const gatewayRefundRegistrations = pgTable(
+  "gateway_refund_registrations",
+  {
+    id: text("id").primaryKey(),
+    ledgerEntryId: text("ledger_entry_id")
+      .notNull()
+      .references(() => ledgerEntries.id),
+    jobId: text("job_id").notNull(),
+    paymentIntentId: text("payment_intent_id").notNull(),
+    /** 登记的退款金额（含 Service Fee，与 gateway_refunds 口径一致）。 */
+    amount: cents("amount"),
+    /** Stripe 退款号（re_…）。 */
+    refundId: text("refund_id").notNull().unique(),
+    /** Operator 写明的登记原因（自由文本，不进日志）。 */
+    reason: text("reason").notNull(),
+    operatorId: text("operator_id").notNull(),
+    at: at("at"),
+  },
+);
+
+/**
  * Recovery 处理记录（#1024，ADR 0012）：财务 Operator 按 Worker 的
  * `RECOVERY:<workerId>` 欠款余额做的核销（Write-off）/ 收回
  * （Collection）/ 催收中（Collecting）标记。只追加：UPDATE / DELETE 由
