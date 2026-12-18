@@ -249,6 +249,31 @@ export interface ConfirmDisputeRefund {
   recoveryEvent: NewWarrantyRecoveryEvent;
 }
 
+/**
+ * refund 参数与这张 Dispute 的绑定检查（4d-2）：refund.claimId 是这张
+ * Dispute 的 Claim、entries 非空、GUARANTEE → REQUESTER:* 分录的赔付
+ * 合计等于裁决金额（amountCents 为空 = 裁决没记金额，同样不绑），
+ * 三者缺一不可。存储层确认退款前先核对这一条，防止绕过门面用退款
+ * 裁决 X 去流转 Claim Y、或传空 entries 做到无账结案。不复用
+ * guaranteePaidForJob：它把 GUARANTEE → PAYABLE:*（平台出资返修）也
+ * 算进已赔合计——算占用额度时口径对，逐分对上裁决金额时不对。
+ */
+export function refundBindsDispute(
+  dispute: Pick<WarrantyDispute, "claimId" | "amountCents">,
+  refund: ConfirmDisputeRefund,
+): boolean {
+  if (refund.claimId !== dispute.claimId) return false;
+  if (refund.entries.length === 0) return false;
+  if (dispute.amountCents === undefined) return false;
+  let payout: Cents = 0;
+  for (const entry of refund.entries) {
+    if (entry.from === "GUARANTEE" && entry.to.startsWith("REQUESTER:")) {
+      payout += entry.amount;
+    }
+  }
+  return payout === dispute.amountCents;
+}
+
 /** Warranty Claim 存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。 */
 export interface WarrantyClaimStore {
   /**
@@ -494,7 +519,10 @@ export interface WarrantyClaimStore {
    *（已赔 / 已出资 + 进行中返修占用 + 本次 entries ≤ refund.cap.limit，
    * 超了抛 GuaranteeAmountError）、全部通过才流转 Claim（refund.update）、
    * 写 refund.entries 与 refund.recoveryEvent。两个错误都让 Dispute 的
-   * 结案一起回滚（内存实现先检查后写，PG 抛错回滚事务）。
+   * 结案一起回滚（内存实现先检查后写，PG 抛错回滚事务）。refund 参数
+   * 与这张 Dispute 不绑定（refundBindsDispute：claimId 不是这张
+   * Dispute 的 Claim、entries 为空或赔付合计 ≠ 裁决金额，4d-2）同样
+   * 不写、返回 undefined。
    */
   confirmDispute(
     disputeId: string,
@@ -1184,6 +1212,13 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       dispute.submittedBy === confirm.confirmedBy ||
       dispute.verdictKind !== (refund === undefined ? "reject" : "refund")
     ) {
+      return undefined;
+    }
+    // refund 参数与 Dispute 绑定（4d-2）：claimId 不是这张 Dispute 的
+    // Claim、entries 为空或赔付合计对不上裁决金额，都不结案、不写
+    // （返回 undefined，写法同上面的状态不符）。仍在无 await 的同步
+    // 块里，检查与下面的写入之间没有交错点。
+    if (refund !== undefined && !refundBindsDispute(dispute, refund)) {
       return undefined;
     }
     if (refund === undefined || ledger === undefined) {

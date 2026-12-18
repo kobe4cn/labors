@@ -244,6 +244,7 @@ export type PublishJobCommand = Omit<
   PublishJobInput,
   "requesterId" | "publishedBy" | "paymentLimitCents" | "customer"
 > & { onBehalfOf?: string };
+type ChangeJobPriceResult = Awaited<ReturnType<Marketplace["changeJobPrice"]>>;
 type CheckInInput = Parameters<Marketplace["checkIn"]>[2];
 type EvidenceInput = Parameters<Marketplace["submitCompletionEvidence"]>[2];
 type RejectInput = Parameters<Marketplace["reject"]>[2];
@@ -277,11 +278,13 @@ export interface Commands {
   /** Requester 验收 Assignment：evidenceSubmitted → accepted。 */
   accept(assignmentId: string, opts?: OnBehalfOfOpts): Promise<Assignment>;
   /**
-   * Requester 在 Grab 前修改自己 Job 的价格（#390）：加价补付、降价退
-   * 差额，Service Fee 按新价重算；onBehalfOf 时以 Organization 名义
+   * Requester 在 Grab 前修改自己 Job 的价格（#390）：加价先记待补付、
+   * 返回 topUpPending（#2041，ADR 0018，到账才改价），降价立即退差额、
+   * 返回 changed，Service Fee 按新价重算；已有不能沿用的 pending
+   * Top-up 时 core 抛的 TopUpAlreadyPendingError 原样上抛；onBehalfOf 时以 Organization 名义
    * （Job 存的 requesterId 是 orgId，ADR 0007），加价按**操作者本人**
    * 的单张上限检查：新总额（新价 + 按新价重算的 Service Fee）超上限
-   * 400，不扣款、不记账、价格不变；恰好等于上限放行，降价不检查
+   * 400，不记 Top-up、不记账、价格不变；恰好等于上限放行，降价不检查
    * （#867）。未授权的普通 Member（上限为 NULL）以 Organization 名义
    * 加价是权限问题，403（#1038 决定 B，ADR 0010）；管理员不受限。
    */
@@ -289,7 +292,7 @@ export interface Commands {
     jobId: string,
     newPrice: Cents,
     opts?: OnBehalfOfOpts,
-  ): Promise<Job>;
+  ): Promise<ChangeJobPriceResult>;
   /**
    * Requester 在 Grab 前取消自己的 Job（#389）：整单退款记账；
    * onBehalfOf 时以 Organization 名义（同上）。
@@ -1419,7 +1422,7 @@ export function commandsFor(
       const requesterId = await requesterIdFor(opts);
       // 加价受操作者的单张上限约束（#867）：宽松模式取上限，个人名义
       // 不检查。未授权的普通 Member 按 0 处理（#1038 决定 B）：core 只
-      // 在加价时比较上限，任何加价都在扣款前被拒，降价照常。
+      // 在加价时比较上限，任何加价都在记 Top-up 前被拒，降价照常。
       const limit =
         opts?.onBehalfOf === undefined
           ? { limitCents: undefined, unauthorized: false }
