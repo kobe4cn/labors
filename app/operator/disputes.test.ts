@@ -3,11 +3,19 @@
 // 空）、有 Rework 裁决还没结案（reworkOrderedAt 有值，resolvedAt 与
 // acceptedAt 都为空、状态不是 withdrawn）。已结案的不列：资金类裁决经
 // 财务确认后 Assignment 仍停在 disputed、只有 resolvedAt 有值。标题取
-// 不到时回落 jobId。listDisputeRows 用计数替身测查库次数固定。
+// 不到时回落 jobId。listDisputeRows 用计数替身测查库次数固定；质保期
+// Dispute 并进同一张列表（#2027，#432 决定 2A）：Acceptance 行在前、
+// 质保行在后，「已结案不列」用真 InMemory 存储测（替身绕过了过滤就不
+// 算覆盖）。
 import { describe, expect, it } from "vitest";
 
 import type { DisputeRecord } from "../core/dispute";
 import type { Assignment, AssignmentStatus } from "../core/ports";
+import {
+  InMemoryWarrantyClaimStore,
+  type NewWarrantyDispute,
+  type WarrantyClaim,
+} from "../core/warranty-claim";
 import {
   listDisputeRows,
   selectDisputeRows,
@@ -46,6 +54,7 @@ function record(
 
 const RESOLVED = new Date("2026-12-10T00:00:00Z");
 const REWORKED = new Date("2026-12-09T00:00:00Z");
+const RAISED = new Date("2026-12-05T00:00:00Z");
 
 describe("selectDisputeRows：在列表里的三种", () => {
   it("disputed 且没有 Dispute 记录（第二次打回自动进 disputed）", () => {
@@ -56,7 +65,13 @@ describe("selectDisputeRows：在列表里的三种", () => {
     );
 
     expect(rows).toEqual([
-      { assignmentId: "asg-1", jobId: "job-asg-1", title: "job-asg-1", status: "disputed" },
+      {
+        phase: "acceptance",
+        assignmentId: "asg-1",
+        jobId: "job-asg-1",
+        title: "job-asg-1",
+        status: "disputed",
+      },
     ]);
   });
 
@@ -181,8 +196,17 @@ describe("selectDisputeRows：不在列表里的几种", () => {
 });
 
 /** 计数替身：只数每个依赖被调几次。 */
-function countingDeps(assignments: Assignment[], records: DisputeRecord[]) {
-  const calls = { listAssignments: 0, getJobTitles: 0, listAll: 0 };
+function countingDeps(
+  assignments: Assignment[],
+  records: DisputeRecord[],
+  openDisputes: NewWarrantyDispute[] = [],
+) {
+  const calls = {
+    listAssignments: 0,
+    getJobTitles: 0,
+    listAll: 0,
+    listOpenDisputes: 0,
+  };
   const titleIds: string[][] = [];
   return {
     calls,
@@ -204,6 +228,15 @@ function countingDeps(assignments: Assignment[], records: DisputeRecord[]) {
         return records;
       },
     },
+    warrantyClaims: {
+      async listOpenDisputes() {
+        calls.listOpenDisputes += 1;
+        return openDisputes.map((dispute, index) => ({
+          ...dispute,
+          id: `dispute-${index}`,
+        }));
+      },
+    },
   };
 }
 
@@ -214,43 +247,247 @@ describe("listDisputeRows：查库次数固定", () => {
     assignment("asg-3", { status: "evidenceSubmitted" }),
   ];
 
-  it("listAssignments / listAll 各 1 次、getJobTitles 1 次（只查选中行）", async () => {
-    const { calls, titleIds, repo, disputes } = countingDeps(ASSIGNS, [
-      record("asg-1", { reworkOrderedAt: REWORKED }),
-    ]);
+  it("listAssignments / listAll / listOpenDisputes 各 1 次、getJobTitles 1 次（两类行的标题并进同一次查询）", async () => {
+    const { calls, titleIds, repo, disputes, warrantyClaims } = countingDeps(
+      ASSIGNS,
+      [record("asg-1", { reworkOrderedAt: REWORKED })],
+      [
+        {
+          claimId: "claim-1",
+          assignmentId: "asg-w-1",
+          jobId: "job-asg-1", // 与 Acceptance 行同一张 Job：去重后只查一次
+          raisedBy: "requester-1",
+          raisedAt: RAISED,
+          statement: { text: "Still leaking", lang: "en" },
+          photoRefs: [],
+        },
+        {
+          claimId: "claim-2",
+          assignmentId: "asg-w-2",
+          jobId: "job-w-2",
+          raisedBy: "requester-1",
+          raisedAt: RAISED,
+          statement: { text: "Broken again", lang: "en" },
+          photoRefs: [],
+        },
+      ],
+    );
 
-    const rows = await listDisputeRows(repo, disputes);
+    const rows = await listDisputeRows(repo, disputes, warrantyClaims);
 
-    expect(calls).toEqual({ listAssignments: 1, getJobTitles: 1, listAll: 1 });
-    // 只查选中行的标题：没选中的 asg-2、asg-3 的 jobId 不在参数里
-    expect(titleIds).toEqual([["job-asg-1"]]);
+    expect(calls).toEqual({
+      listAssignments: 1,
+      getJobTitles: 1,
+      listAll: 1,
+      listOpenDisputes: 1,
+    });
+    // 只查选中行的标题：两类行的 jobId 去重合并（job-asg-1 只出现一次），
+    // 没选中的 asg-2、asg-3 的 jobId 不在参数里。
+    expect(titleIds).toEqual([["job-asg-1", "job-w-2"]]);
+    // Acceptance 行在前（assignments 的顺序），质保行接在后面
+    //（listOpenDisputes 的顺序）。
     expect(rows).toEqual([
-      { assignmentId: "asg-1", jobId: "job-asg-1", title: "title-job-asg-1", status: "disputed" },
+      {
+        phase: "acceptance",
+        assignmentId: "asg-1",
+        jobId: "job-asg-1",
+        title: "title-job-asg-1",
+        status: "disputed",
+      },
+      {
+        phase: "warranty",
+        claimId: "claim-1",
+        jobId: "job-asg-1",
+        title: "title-job-asg-1",
+      },
+      {
+        phase: "warranty",
+        claimId: "claim-2",
+        jobId: "job-w-2",
+        title: "title-job-w-2",
+      },
     ]);
   });
 
   it("数据量变大：次数不变", async () => {
     const many = Array.from({ length: 50 }, (_, i) => assignment(`asg-${i}`));
     const records = many.map((a) => record(a.id));
-    const { calls, repo, disputes } = countingDeps(
+    const manyDisputes = Array.from({ length: 30 }, (_, i) => ({
+      claimId: `claim-${i}`,
+      assignmentId: `asg-d-${i}`,
+      jobId: `job-d-${i}`,
+      raisedBy: "requester-1",
+      raisedAt: RAISED,
+      statement: { text: `Dispute ${i}`, lang: "en" },
+      photoRefs: [],
+    }));
+    const { calls, repo, disputes, warrantyClaims } = countingDeps(
       [...ASSIGNS, ...many],
       records,
+      manyDisputes,
     );
 
-    await listDisputeRows(repo, disputes);
+    await listDisputeRows(repo, disputes, warrantyClaims);
 
-    expect(calls).toEqual({ listAssignments: 1, getJobTitles: 1, listAll: 1 });
+    expect(calls).toEqual({
+      listAssignments: 1,
+      getJobTitles: 1,
+      listAll: 1,
+      listOpenDisputes: 1,
+    });
   });
 
-  it("没有待处理行时不调 getJobTitles", async () => {
-    const { calls, repo, disputes } = countingDeps(
+  it("两类都没有待处理行时不调 getJobTitles", async () => {
+    const { calls, repo, disputes, warrantyClaims } = countingDeps(
       [assignment("asg-1", { status: "accepted", acceptedAt: RESOLVED })],
       [],
     );
 
-    const rows = await listDisputeRows(repo, disputes);
+    const rows = await listDisputeRows(repo, disputes, warrantyClaims);
 
     expect(rows).toEqual([]);
-    expect(calls).toEqual({ listAssignments: 1, getJobTitles: 0, listAll: 1 });
+    expect(calls).toEqual({
+      listAssignments: 1,
+      getJobTitles: 0,
+      listAll: 1,
+      listOpenDisputes: 1,
+    });
+  });
+
+  it("只有质保行、没有 Acceptance 行：也查标题（getJobTitles 1 次）", async () => {
+    const { calls, repo, disputes, warrantyClaims } = countingDeps(
+      [assignment("asg-1", { status: "accepted", acceptedAt: RESOLVED })],
+      [],
+      [
+        {
+          claimId: "claim-1",
+          assignmentId: "asg-w-1",
+          jobId: "job-w-1",
+          raisedBy: "requester-1",
+          raisedAt: RAISED,
+          statement: { text: "Still leaking", lang: "en" },
+          photoRefs: [],
+        },
+      ],
+    );
+
+    const rows = await listDisputeRows(repo, disputes, warrantyClaims);
+
+    expect(rows).toEqual([
+      {
+        phase: "warranty",
+        claimId: "claim-1",
+        jobId: "job-w-1",
+        title: "title-job-w-1",
+      },
+    ]);
+    expect(calls).toEqual({
+      listAssignments: 1,
+      getJobTitles: 1,
+      listAll: 1,
+      listOpenDisputes: 1,
+    });
+  });
+});
+
+describe("listDisputeRows：质保期 Dispute（#2027）", () => {
+  /** 造一个带一条 refused Claim 的内存存储（Dispute 只能对 refused 发起）。 */
+  async function storeWithRefusedClaim(
+    assignmentId: string,
+  ): Promise<{ store: InMemoryWarrantyClaimStore; claim: WarrantyClaim }> {
+    const store = new InMemoryWarrantyClaimStore();
+    const claim = await store.insert({
+      assignmentId,
+      jobId: `job-${assignmentId}`,
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Leaking again", lang: "en" },
+      status: "open",
+      raisedAt: RAISED,
+    });
+    const refused = await store.transition(claim.id, ["open"], {
+      status: "refused",
+      respondedAt: RAISED,
+    });
+    if (refused === undefined) {
+      throw new Error("storeWithRefusedClaim: transition failed");
+    }
+    return { store, claim: refused };
+  }
+
+  function disputeOf(claim: WarrantyClaim): NewWarrantyDispute {
+    return {
+      claimId: claim.id,
+      assignmentId: claim.assignmentId,
+      jobId: claim.jobId,
+      raisedBy: "requester-1",
+      raisedAt: RAISED,
+      statement: { text: "Refused but still leaking", lang: "en" },
+      photoRefs: [],
+    };
+  }
+
+  it("已结案的质保期 Dispute（resolvedAt 有值）不列：存储过滤后 listDisputeRows 不再列", async () => {
+    // 用真 InMemory 存储而不是计数替身：替身返回什么列什么，测不出
+    // 「结案的不列」（listOpenDisputes 的过滤在存储层，契约测试覆盖）。
+    // 这里锁的是 listDisputeRows 取数走 listOpenDisputes：改成调别的
+    // 不过滤的端口，这条就红。
+    const open = await storeWithRefusedClaim("asg-open");
+    const openDispute = await open.store.insertDispute(disputeOf(open.claim));
+    const resolved = await storeWithRefusedClaim("asg-resolved");
+    await resolved.store.insertDispute({
+      ...disputeOf(resolved.claim),
+      resolvedAt: RESOLVED,
+    });
+
+    const { repo, disputes } = countingDeps([], []);
+    const rows = await listDisputeRows(repo, disputes, open.store);
+
+    expect(rows).toEqual([
+      {
+        phase: "warranty",
+        claimId: openDispute.claimId,
+        jobId: "job-asg-open",
+        title: "title-job-asg-open",
+      },
+    ]);
+  });
+
+  it("标题取不到时回落 jobId（Job 已删等脏数据不能让整页 500）", async () => {
+    const { repo, disputes, warrantyClaims } = countingDeps(
+      [],
+      [],
+      [
+        {
+          claimId: "claim-1",
+          assignmentId: "asg-w-1",
+          jobId: "job-deleted",
+          raisedBy: "requester-1",
+          raisedAt: RAISED,
+          statement: { text: "Still leaking", lang: "en" },
+          photoRefs: [],
+        },
+      ],
+    );
+    // getJobTitles 对不存在的 id 不返回条目（端口口径），标题回落 jobId。
+    const rows = await listDisputeRows(
+      {
+        ...repo,
+        async getJobTitles() {
+          return new Map();
+        },
+      },
+      disputes,
+      warrantyClaims,
+    );
+
+    expect(rows).toEqual([
+      {
+        phase: "warranty",
+        claimId: "claim-1",
+        jobId: "job-deleted",
+        title: "job-deleted",
+      },
+    ]);
   });
 });

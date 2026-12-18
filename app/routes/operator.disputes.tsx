@@ -1,16 +1,17 @@
 // /operator/disputes（#1210，Dispute 7a/10）：运营后台的只读 Dispute
-// 列表，列出待处理的两类 Assignment（disputed 未结案、Rework 未结案，
-// 规则与结案口径在 app/operator/disputes.ts）。每行链接到证据页
-// /operator/disputes/<assignmentId>（#1211）。普通运营和财务都放行
-//（ADR 0006：非资金功能不区分档位）；布局 loader 虽然也调了
-// requireOperator，但两个 loader 并行执行，本页必须自己挡。只读页面：
-// 不导出 action。
+// 列表。Acceptance 阶段与质保期两类 Dispute 并进同一张列表（#2027，
+// #432 决定 2A），「阶段」列区分：验收阶段的行链接到证据页
+// /operator/disputes/<assignmentId>（#1211），质保期的行链接到
+// /operator/disputes/warranty/<claimId>（#2025）；行拼装与结案口径在
+// app/operator/disputes.ts。普通运营和财务都放行（ADR 0006：非资金功能
+// 不区分档位）；布局 loader 虽然也调了 requireOperator，但两个 loader
+// 并行执行，本页必须自己挡。只读页面：不导出 action。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.disputes";
 
 import { requireOperator } from "../auth/session.server";
 import type { AssignmentStatus } from "../core/ports";
-import { getServerDisputes } from "../core/marketplace.server";
+import { getServerDisputes, getServerWarrantyClaimStore } from "../core/marketplace.server";
 import { getServerRepository } from "../db/repository.server";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
@@ -19,12 +20,18 @@ import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
 
-/** loader 下发给组件的行：标题已在服务端拼好，jobId 不下发（页面用不到）。 */
-type Row = {
-  assignmentId: string;
-  title: string;
-  status: AssignmentStatus;
-};
+/**
+ * loader 下发给组件的行：标题已在服务端拼好，jobId / statement / 照片都
+ * 不下发（页面用不到，证据页自己查）。
+ */
+type Row =
+  | {
+      phase: "acceptance";
+      assignmentId: string;
+      title: string;
+      status: AssignmentStatus;
+    }
+  | { phase: "warranty"; claimId: string; title: string };
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -34,14 +41,20 @@ export async function loader({ request }: Route.LoaderArgs) {
   const rows = await listDisputeRows(
     getServerRepository(),
     getServerDisputes(),
+    getServerWarrantyClaimStore(),
   );
   return {
     lang,
-    rows: rows.map(({ assignmentId, title, status }) => ({
-      assignmentId,
-      title,
-      status,
-    })),
+    rows: rows.map((row) =>
+      row.phase === "acceptance"
+        ? {
+            phase: row.phase,
+            assignmentId: row.assignmentId,
+            title: row.title,
+            status: row.status,
+          }
+        : { phase: row.phase, claimId: row.claimId, title: row.title },
+    ),
   };
 }
 
@@ -55,12 +68,22 @@ export default function OperatorDisputesPage() {
 
   const columns: DataTableColumn<Row>[] = [
     {
+      key: "phase",
+      header: t(lang, "operator.disputes.column.phase"),
+      render: (row) => t(lang, `operator.disputes.phase.${row.phase}`),
+    },
+    {
       key: "job",
       header: t(lang, "operator.disputes.column.job"),
-      // 标题链到证据页（后续子票）：运营从列表点进证据页裁决。
+      // 标题链到对应证据页：Acceptance 行按 Assignment，质保行按 Claim
+      // （同一个 Assignment 可以有多张 Claim，质保行不能链 :assignmentId）。
       render: (row) => (
         <Link
-          to={`/operator/disputes/${row.assignmentId}`}
+          to={
+            row.phase === "acceptance"
+              ? `/operator/disputes/${row.assignmentId}`
+              : `/operator/disputes/warranty/${row.claimId}`
+          }
           className="font-medium text-primary hover:underline"
         >
           {row.title}
@@ -70,12 +93,16 @@ export default function OperatorDisputesPage() {
     {
       key: "status",
       header: t(lang, "operator.disputes.column.status"),
-      render: (row) => (
-        <StatusBadge
-          status={row.status}
-          label={t(lang, `common.status.${row.status}`)}
-        />
-      ),
+      // 质保行显示「—」：Claim 状态不在列表查（点进证据页再看）。
+      render: (row) =>
+        row.phase === "warranty" ? (
+          <span className="text-muted-foreground">—</span>
+        ) : (
+          <StatusBadge
+            status={row.status}
+            label={t(lang, `common.status.${row.status}`)}
+          />
+        ),
     },
   ];
 
@@ -88,7 +115,11 @@ export default function OperatorDisputesPage() {
       <DataTable
         columns={columns}
         rows={rows}
-        getRowKey={(row) => row.assignmentId}
+        getRowKey={(row) =>
+          row.phase === "acceptance"
+            ? `a:${row.assignmentId}`
+            : `w:${row.claimId}`
+        }
         empty={t(lang, "operator.disputes.empty")}
       />
     </div>

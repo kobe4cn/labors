@@ -3,13 +3,17 @@
 // 不区分档位），权限列空值 / 脏值也放行；未登录 302 到登录页、Worker /
 // Requester 403（页面与 .data 请求都挡）。行拼装与结案口径在
 // app/operator/disputes.test.ts，这里只测路由接线：disputed 的行下发
-// Job 标题与状态。mock 写法照 app/routes/operator.jobs.test.ts，
-// getServerDisputes 照 app/routes/photos.test.ts。
+// Job 标题与状态，未结案的质保期 Dispute 行下发 claimId 与标题（#2027）。
+// mock 写法照 app/routes/operator.jobs.test.ts，getServerDisputes 照
+// app/routes/photos.test.ts，getServerWarrantyClaimStore 照
+// operator.disputes.warranty.$claimId.test.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.disputes";
+import { snapshotOf, PRESET_CATEGORIES } from "../core/category";
 import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
+import type { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -17,6 +21,9 @@ const state = vi.hoisted(() => ({
   // 的结果跨 resetModules 缓存，不能在工厂体里建；beforeEach 清掉即与
   // repo 同轮换新（写法同 app/routes/photos.test.ts）。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
+  // getServerWarrantyClaimStore 同上（写法同
+  // operator.disputes.warranty.$claimId.test.ts）。
+  claimStore: undefined as InMemoryWarrantyClaimStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -28,11 +35,14 @@ vi.mock("../db/repository.server", async () => {
 });
 
 // marketplace.server 拉进 Postgres 连接池、SMS、Stripe 等依赖，mock 成
-// 只提供 getServerDisputes：内存 fake 组装（与生产同构：单例、与
+// 只提供本路由用的两个取数口：内存 fake 组装（与生产同构：单例、与
 // marketplace 共用 repo）。
 vi.mock("../core/marketplace.server", async () => {
   const { createDisputes, InMemoryDisputeStore } = await import(
     "../core/dispute"
+  );
+  const { InMemoryWarrantyClaimStore } = await import(
+    "../core/warranty-claim"
   );
   const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
   return {
@@ -45,6 +55,8 @@ vi.mock("../core/marketplace.server", async () => {
         photos: new InMemoryPhotoStore(),
       });
     },
+    getServerWarrantyClaimStore: () =>
+      (state.claimStore ??= new InMemoryWarrantyClaimStore(state.repo)),
   };
 });
 
@@ -110,6 +122,7 @@ async function createOperator(
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.disputeStore = undefined;
+  state.claimStore = undefined;
 });
 
 describe("/operator/disputes loader：权限门禁", () => {
@@ -305,9 +318,129 @@ describe("/operator/disputes loader：行接线", () => {
 
     expect(data.rows).toEqual([
       {
+        phase: "acceptance",
         assignmentId,
         title: "Steam-clean lounge carpet",
         status: "disputed",
+      },
+    ]);
+  });
+
+  /**
+   * 造一条未结案的质保期 Dispute，返回 Claim id（造数照
+   * operator.disputes.warranty.$claimId.test.ts 的 seedWarrantyDispute：
+   * Job 带质保品类快照、acceptedAt 与门面时钟同为 now，恒在质保期内；
+   * raise → refuse → raiseDispute）。走 mock 的同一个 claim store，
+   * loader 读到的就是这条。
+   */
+  async function seedOpenWarrantyDispute(title: string): Promise<string> {
+    const repo = state.repo!;
+    const now = new Date();
+    // 用户 id / 手机号与 seedDisputedAssignment 错开：两类行同页的用例里
+    // 两个种子跑在同一个 repo 上。
+    await repo.createUser({
+      id: "requester-w",
+      phone: "+64219941001",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "worker-w",
+      phone: "+64219941002",
+      role: "worker",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-w",
+      title,
+      description: { text: "desc", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: now,
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((c) => c.id === "carpet-cleaning")!,
+      ),
+    });
+    const grabbed = await repo.claimJob(job.id, "worker-w", now);
+    const accepted = await repo.transitionAssignment(
+      { ...grabbed!, status: "accepted", acceptedAt: now },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    const { createWarrantyClaims, InMemoryWarrantyClaimStore } = await import(
+      "../core/warranty-claim"
+    );
+    const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+    state.claimStore ??= new InMemoryWarrantyClaimStore(repo);
+    const warranty = createWarrantyClaims({
+      clock: new FakeClock(now),
+      repo,
+      store: state.claimStore,
+      photos: new InMemoryPhotoStore(),
+    });
+    const claim = await warranty.raise("requester-w", accepted!.id, {
+      text: "Tap leaking again",
+      lang: "en",
+    });
+    await warranty.refuse("worker-w", claim.id);
+    await warranty.raiseDispute("requester-w", claim.id, {
+      statement: { text: "Refused but still leaking", lang: "en" },
+      photos: [],
+    });
+    return claim.id;
+  }
+
+  it("general Operator：未结案的质保期 Dispute 行下发 claimId 与标题，不带 statement 与照片（#2027）", async () => {
+    const title = "E2E warranty dispute row";
+    const claimId = await seedOpenWarrantyDispute(title);
+    const { route } = await loadRoute();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.rows).toEqual([
+      {
+        phase: "warranty",
+        claimId,
+        title,
+      },
+    ]);
+  });
+
+  it("两类行同页：Acceptance 行在前、质保行在后（#2027）", async () => {
+    const assignmentId = await seedDisputedAssignment("Steam-clean lounge carpet");
+    const claimId = await seedOpenWarrantyDispute("E2E warranty dispute row");
+    const { route } = await loadRoute();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.rows).toEqual([
+      {
+        phase: "acceptance",
+        assignmentId,
+        title: "Steam-clean lounge carpet",
+        status: "disputed",
+      },
+      {
+        phase: "warranty",
+        claimId,
+        title: "E2E warranty dispute row",
       },
     ]);
   });
