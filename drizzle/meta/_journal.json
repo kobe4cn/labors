@@ -575,6 +575,13 @@
       "when": 1797612273370,
       "tag": "0081_optimal_valeria_richards",
       "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "7",
+      "when": 1797616310528,
+      "tag": "0082_unusual_satana",
+      "breakpoints": true
     }
   ]
 }
