@@ -746,11 +746,6 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.submitAssignedWarrantyRepair("claim-1"),
   },
   {
-    command: "guaranteeWarrantyClaim",
-    roles: ["requester", "worker"],
-    call: (c) => c.guaranteeWarrantyClaim("claim-1", "80.00"),
-  },
-  {
     command: "assignWarrantyRepair",
     roles: ["requester", "worker"],
     call: (c) => c.assignWarrantyRepair("claim-1", "worker-2", "80.00"),
@@ -1992,7 +1987,7 @@ describe("命令门面的角色收口", () => {
     ).resolves.toEqual([]);
   });
 
-  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / previewPayout / getPayoutBatch / listPayoutLines / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair / cancelWarrantyRepair / confirmWarrantyDisputeVerdict 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
+  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / previewPayout / getPayoutBatch / listPayoutLines / getLedger / assignWarrantyRepair / cancelWarrantyRepair / confirmWarrantyDisputeVerdict 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
     const { marketplace, warrantyClaims } = setup();
     // USERS.operator 没设 operatorPermission：两种普通运营只差有没有键。
     // 门面带全第四个参数：403 只能来自财务检查，不是「未接 WarrantyClaims」。
@@ -2027,9 +2022,6 @@ describe("命令门面的角色收口", () => {
       );
       await expectForbidden("Operator 调 getLedger", () =>
         commands.getLedger(),
-      );
-      await expectForbidden("Operator 调 guaranteeWarrantyClaim", () =>
-        commands.guaranteeWarrantyClaim("claim-1", "80.00"),
       );
       await expectForbidden("Operator 调 assignWarrantyRepair", () =>
         commands.assignWarrantyRepair("claim-1", "worker-2", "80.00"),
@@ -5118,46 +5110,6 @@ describe("Warranty Claim 命令（#356）", () => {
 
     expect(refused.status).toBe("refused");
     expect(refused.respondedAt).toEqual(CHECK_IN_OPEN_AT);
-  });
-
-  it("财务 Operator 对 refused 的 Claim 执行 Guarantee 退款（#331）：状态 guaranteed，操作者取自会话用户", async () => {
-    const { repo, marketplace, warrantyClaims } = setup();
-    const requester = commandsFor(
-      USERS.requester,
-      marketplace,
-      undefined,
-      warrantyClaims,
-    );
-    const worker = commandsFor(
-      USERS.worker,
-      marketplace,
-      undefined,
-      warrantyClaims,
-    );
-    const financeOperator = commandsFor(
-      { ...USERS.operator, id: "operator-1", operatorPermission: "finance" },
-      marketplace,
-      undefined,
-      warrantyClaims,
-    );
-    const assignment = await acceptOne(marketplace);
-    const raised = await requester.raiseWarrantyClaim(
-      assignment.id,
-      CLAIM_DESCRIPTION,
-    );
-    await worker.refuseWarrantyClaim(raised.id);
-    const ledgerBefore = (await repo.listLedgerEntries()).length;
-
-    const guaranteed = await financeOperator.guaranteeWarrantyClaim(
-      raised.id,
-      "80.00",
-    );
-
-    expect(guaranteed.status).toBe("guaranteed");
-    const entries = await repo.listLedgerEntries();
-    expect(entries).toHaveLength(ledgerBefore + 2);
-    // 操作者是会话用户（财务 Operator），不是表单传进来的
-    expect(entries.at(-2)?.memo).toContain("operator-1");
   });
 
   it("财务 Operator 对 refused 的 Claim 指派另一名 Worker 返修（#458）：Claim 变 reassigned、返修单 assigned 落库且不记账，操作者取自会话用户", async () => {

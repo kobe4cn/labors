@@ -34,9 +34,7 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // 质保：其余质保命令已有路由调用（发起 Claim / 确认 / 发起质保期
   // Dispute 在 Requester 的 Job 详情页，接受 / 拒绝 / 提交返修在 Worker
   // 的 Assignment 详情页，另派 / 取消另派在财务的 Claim 详情页，被另派
-  // 的 Worker 提交返修在返修单页），超时由 advanceToNow 推进。直接
-  // Guarantee 入口由 #1337 删除，不再补入口。
-  guaranteeWarrantyClaim: "由 #1337 删除",
+  // 的 Worker 提交返修在返修单页），超时由 advanceToNow 推进。
   // 质保期 Dispute 的裁决入口（Operator 详情页）由 #1338 接。
   submitWarrantyDisputeVerdict: "#1338",
   // 财务确认裁决的入口同样由 #1338 接。

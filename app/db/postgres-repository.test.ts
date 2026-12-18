@@ -8317,68 +8317,6 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     }
   });
 
-  it("权限列空值 / 脏值的 Operator：guaranteeWarrantyClaim 按最小权限（general）403（#331 AC3）", async () => {
-    const clock = new FakeClock(CLAIM_NOW);
-    const market = marketplace(clock);
-    const repo = new PostgresRepository(pool);
-    // 门面带全第四个参数：403 只能来自命令层的财务检查（denyIfNotFinance），
-    // 不是「未接 WarrantyClaims」的 403。
-    const warrantyClaims = createWarrantyClaims({
-      clock,
-      repo,
-      store,
-      photos: new InMemoryPhotoStore(),
-    });
-
-    /** 读回用户后走门面调 guaranteeWarrantyClaim，断言 403。 */
-    async function expectGuaranteeForbidden(id: string) {
-      const user = await repo.getUser(id);
-      assert(user !== undefined);
-      const commands = commandsFor(user, market, undefined, warrantyClaims);
-      let caught: unknown;
-      try {
-        await commands.guaranteeWarrantyClaim("00000000-0000-4000-8000-000000000000", "1.00");
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).not.toBeUndefined();
-      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
-      // 没有权限键 = 按普通运营对待，财务命令不放行
-      expect(user).not.toHaveProperty("operatorPermission");
-    }
-
-    // NULL（未设权限）走 createUser，不用去约束。
-    await repo.createUser({
-      id: "op-guarantee-null",
-      phone: "+64219941001",
-      role: "operator",
-    });
-    await expectGuaranteeForbidden("op-guarantee-null");
-
-    // 脏值：CHECK 约束挡不住的存量行（约束被 DROP 后塞进去的）。
-    const dirty = ["Finance", " finance", "admin"] as const;
-    await pool.query(
-      `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
-    );
-    try {
-      for (const [index, permission] of dirty.entries()) {
-        await pool.query(
-          `INSERT INTO users (id, phone, role, operator_permission, created_at)
-           VALUES ($1, $2, 'operator', $3, now())`,
-          [`op-guarantee-dirty-${index}`, `+6421994101${index + 1}`, permission],
-        );
-        await expectGuaranteeForbidden(`op-guarantee-dirty-${index}`);
-      }
-    } finally {
-      // 脏行清掉、约束加回去（ADD 校验全表，脏行在场加不回）。
-      await truncateAll(pool);
-      await pool.query(
-        `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
-         CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
-      );
-    }
-  });
-
   it("权限列空值 / 脏值的 Operator：assignWarrantyRepair 按最小权限（general）403（#458 AC1）", async () => {
     const clock = new FakeClock(CLAIM_NOW);
     const market = marketplace(clock);
