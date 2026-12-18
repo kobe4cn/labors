@@ -14271,9 +14271,13 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     expect(await repo.voidTopUp(topUpId)).toBe(true);
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
     expect(payments.refunds).toHaveLength(1);
+    // 数 refunds 量不出调用次数：Fake 网关同一幂等键直接返回第一次的
+    // 结果、不再记一笔。要断言的是 refund 根本没被调。
+    const refundSpy = vi.spyOn(payments, "refund");
 
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
 
+    expect(refundSpy).not.toHaveBeenCalled();
     expect(payments.refunds).toHaveLength(1);
     expect((await repo.getTopUp(topUpId))?.status).toBe("refunded");
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
