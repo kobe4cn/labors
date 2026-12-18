@@ -1646,7 +1646,7 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
     [
       "orgPaymentFailed（402）",
       { orgPaymentFailed: true },
-      "We couldn't charge the Organization's payment method, so the Job wasn't posted",
+      "This Job wasn't posted",
       "You can try again, or post under your own name.",
     ],
   ];
@@ -1693,7 +1693,7 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
     [
       "orgPaymentFailed（402）",
       [
-        "没能用 Organization 的付款方式完成扣款，Job 没有发布",
+        "这张工单没有发布成功",
         "你可以直接重试，或改用个人名义发布。",
       ],
     ],
