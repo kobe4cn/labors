@@ -17,11 +17,11 @@ export interface AdditionalBonus {
   operatorId: string;
   at: Date;
   /**
-   * 幂等键（#1222，可空）：带同一非空键的重复发放抛
-   * AdditionalBonusDuplicateError；不带键互不冲突。不带键的记录不带
-   * 这个属性（与 PG 行映射一致，契约的 toEqual 依赖它）。
+   * 幂等键（#1222，必填但可为 null，#1281）：带同一非空键的重复发放抛
+   * AdditionalBonusDuplicateError；null 互不冲突。旧行和不带键写入的
+   * 记录读出来是 null——两个 Repository 总带这个属性。
    */
-  idempotencyKey?: string | null;
+  idempotencyKey: string | null;
 }
 
 /** 待持久化的 Additional Bonus，id 由 Repository 分配。 */

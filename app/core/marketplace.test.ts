@@ -13678,6 +13678,9 @@ describe("grantAdditionalBonus（#161）", () => {
       reason: "周末加班",
       operatorId: "op-1",
     });
+    // 暂不带幂等键（#1281）：返回值和读出的记录都显式是 null
+    expect(bonus).toHaveProperty("idempotencyKey", null);
+    expect(await repo.listAdditionalBonuses()).toEqual([bonus]);
     const entries = await marketplace.getLedger();
     // Bonus 这一条：平台专户 BONUS 出资，不挂 Job（ADR 0004 边界 2）
     expect(entries.at(-1)).toMatchObject({
