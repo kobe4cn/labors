@@ -112,11 +112,12 @@ function setup(opts?: { sharePhotos?: boolean }) {
   activeClock = clock;
   const payments = new FakePaymentGateway();
   const photos = new InMemoryPhotoStore();
+  const notifier = new FakeNotifier();
   const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
     payments,
-    notifier: new FakeNotifier(),
+    notifier,
     photos,
     sms: new FakeSmsSender(),
   }));
@@ -166,6 +167,7 @@ function setup(opts?: { sharePhotos?: boolean }) {
     payments,
     photos,
     disputePhotos,
+    notifier,
     organizations,
     warrantyStore,
     warrantyClaims,
@@ -4562,7 +4564,7 @@ describe("grabBlockerFor 与 grab 的事先评估（#746）", () => {
   /** 造一张正处 Priority Window 且要求 electrician 的 open Job：等待
    * （openPhase）与缺 Credential（credentialMissing）两个原因同时成立。 */
   async function seedWaitingJobMissingCredential() {
-    const { repo, marketplace, clock } = setup();
+    const { repo, marketplace, clock, notifier } = setup();
     await createWorker(repo, "worker-2", "+64210000003");
     await saveWorkerProfileFixture(repo, "worker-2");
     const job = await openJob(marketplace, true);
@@ -4575,7 +4577,14 @@ describe("grabBlockerFor 与 grab 的事先评估（#746）", () => {
     });
     // Job 要求 Credential：worker-2 没有任何有效 Credential，缺项成立。
     await repo.updateJob({ ...job, requiredCredentials: ["electrician"] });
-    return { repo, marketplace, job, worker: commandsAs(marketplace, "worker", "worker-2") };
+    return {
+      repo,
+      marketplace,
+      clock,
+      notifier,
+      job,
+      worker: commandsAs(marketplace, "worker", "worker-2"),
+    };
   }
 
   it("Priority Window 等待中且缺 Credential：grabBlockerFor 返回 credentialMissing（优先级高于 openPhase），missing 带缺的类型", async () => {
@@ -4720,6 +4729,86 @@ describe("grabBlockerFor 与 grab 的事先评估（#746）", () => {
     await expectStatus("专属期内的非 Favorite grab", 404, () =>
       worker.grab(job.id),
     );
+  });
+
+  // #1971：Ban 排在不能 Grab 原因首位——Ban 与缺 Credential 同时成立
+  // 时，grabBlockerFor 与 grab 都只报 banned，missing 为 undefined
+  //（missing 只属于 credentialMissing）。
+  it("被 Ban + 缺 Credential 同时成立：grabBlockerFor 与 grab 都报 banned、missing 为 undefined，不发 jobGrabbed 通知", async () => {
+    const { repo, notifier, job, worker } =
+      await seedWaitingJobMissingCredential();
+    await repo.banWorker({
+      workerId: "worker-2",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+      at: NOW,
+    });
+    // 造数据阶段 publishJob 可能已发通知，先清空再评估 / 提交。
+    notifier.items.length = 0;
+
+    await expect(worker.grabBlockerFor(job.id)).resolves.toEqual({
+      code: "banned",
+    });
+    const rejection = await worker.grab(job.id).then(
+      () => {
+        throw new Error("expected the banned grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("banned");
+      expect(rejection.missing).toBeUndefined();
+    }
+    // 被拒不发 jobGrabbed。
+    expect(
+      notifier.items.filter((n) => n.event.kind === "jobGrabbed"),
+    ).toEqual([]);
+    // 拒绝不留副作用：Job 仍 open、没有 Assignment。
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+  });
+
+  it("被 Ban + Priority Window 等待中同时成立：grabBlockerFor 与 grab 都报 banned 而不是 openPhase，不发 jobGrabbed 通知", async () => {
+    const { repo, marketplace, notifier } = setup();
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const worker = commandsAs(marketplace, "worker", "worker-2");
+    const job = await openJob(marketplace, true);
+    // worker-2 是 newcomer → Priority Window 内 waiting（#1049）。
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    await repo.banWorker({
+      workerId: "worker-2",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+      at: NOW,
+    });
+    notifier.items.length = 0;
+
+    await expect(worker.grabBlockerFor(job.id)).resolves.toEqual({
+      code: "banned",
+    });
+    const rejection = await worker.grab(job.id).then(
+      () => {
+        throw new Error("expected the banned grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("banned");
+      expect(rejection.missing).toBeUndefined();
+    }
+    expect(
+      notifier.items.filter((n) => n.event.kind === "jobGrabbed"),
+    ).toEqual([]);
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
   });
 });
 

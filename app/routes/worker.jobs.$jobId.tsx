@@ -113,9 +113,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ? assignment.id
       : null;
   // 不能 Grab 的原因事先评估（#746）：Job 仍 open 且查看者不是本单
-  // Worker 时，按 grab 同一口径逐项评估（credentialMissing /
+  // Worker 时，按 grab 同一口径逐项评估（banned / credentialMissing /
   // suspended / reliabilityLow / concurrencyLimit / timeWindowOverlap，
-  // 命令层再并入 openPhase），多个原因只下发优先级最高的一个。两个键
+  // 命令层再并入 openPhase；Ban 排首位，#1971），多个原因只下发优先级
+  // 最高的一个。两个键
   // 恒下发：无原因 null（页面渲染可点的抢单按钮）。只回原因码与缺的
   // Credential 类型 id，不带分数、暂停到期日（#898 的口径）。每次
   // 请求现算，不做进程内缓存（多实例约束）。
