@@ -60,7 +60,9 @@ const DAY_LOOKBACK_MS = 25 * 60 * MINUTE_MS;
 
 /**
  * 一张 Job 当前所在开放阶段的开始时刻（ADR 0014 的手动时段从当前阶段
- * 起算）：没有阶段记录、或在 Favorite 专属期内取发布时刻；Priority
+ * 起算）：没有阶段记录取发布时刻；在 Favorite 专属期内取阶段起点
+ * startsAt（付款晚于发布、转 open 时重算阶段才有，#2070），没有就取
+ * 发布时刻；Priority
  * Window 内取 favoriteUntil；之后取 priorityUntil。阶段被压缩得比
  * manualGrabMinutes 还短时，开始时刻随阶段顺延，这个阶段里自然到不了
  * 点（宁可少抢，不特判）。
@@ -70,8 +72,11 @@ export function autoGrabPhaseStartAt(
   job: Pick<Job, "publishedAt">,
   now: Date,
 ): Date {
-  if (phase === undefined || now < phase.favoriteUntil) {
+  if (phase === undefined) {
     return job.publishedAt;
+  }
+  if (now < phase.favoriteUntil) {
+    return phase.startsAt ?? job.publishedAt;
   }
   if (now < phase.priorityUntil) {
     return phase.favoriteUntil;

@@ -19,6 +19,7 @@ import {
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import { createMarketplace, type PublishJobInput } from "./marketplace";
+import { paymentReconcileRule } from "./payment-reconcile";
 import type { AutoGrabRule, NewJob, WorkerProfile } from "./ports";
 import {
   DEFAULT_AUTO_GRAB_CONFIG,
@@ -68,7 +69,7 @@ function ruleRepoCounting(
   });
 }
 
-async function setup() {
+async function setup(options: { withPaymentReconcile?: boolean } = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   // 规则这轮查了几次全表 Job 与开放阶段：提前返回后两个都是 0（#2076）。
@@ -95,7 +96,12 @@ async function setup() {
     sms,
     // settle 闭包懒取下面的 marketplace（TDZ 在规则真正跑 advanceToNow
     // 时才解引用，写法照 marketplace.server.ts 的 paymentReconcileRule）。
+    // withPaymentReconcile：对账规则排在 autoGrab 前（调度顺序同
+    // marketplace.server.ts），同一轮先兜底确认、再自动抢（#2070）。
     dueRules: [
+      ...(options.withPaymentReconcile === true
+        ? [paymentReconcileRule({ repo, payments, settle: () => raw })]
+        : []),
       autoGrabRule({
         repo: ruleRepoCounting(repo, ruleRepoCalls),
         notifier: autoNotifier,
@@ -129,6 +135,7 @@ async function setup() {
     grabCalls,
     sms,
     ruleRepoCalls,
+    payments,
   };
 }
 
@@ -294,6 +301,27 @@ describe("autoGrabPhaseStartAt（阶段开始时刻）", () => {
   it("没有阶段记录取发布时刻", () => {
     expect(
       autoGrabPhaseStartAt(undefined, job, new Date(NOW.getTime() + 60 * MINUTE_MS)),
+    ).toEqual(NOW);
+  });
+
+  it("Favorite 专属期内有 startsAt（付款晚到转 open 时重算）取 startsAt（#2070）", () => {
+    const startsAt = new Date(NOW.getTime() + 10 * MINUTE_MS);
+    const late: JobOpenPhase = {
+      favoriteUntil: new Date(startsAt.getTime() + 30 * MINUTE_MS),
+      priorityUntil: new Date(startsAt.getTime() + 40 * MINUTE_MS),
+      startsAt,
+    };
+    expect(
+      autoGrabPhaseStartAt(late, job, new Date(startsAt.getTime() + MINUTE_MS)),
+    ).toEqual(startsAt);
+    // 过了专属期照旧取各阶段的截止时刻，不再看 startsAt。
+    expect(autoGrabPhaseStartAt(late, job, late.favoriteUntil)).toEqual(late.favoriteUntil);
+    expect(autoGrabPhaseStartAt(late, job, late.priorityUntil)).toEqual(late.priorityUntil);
+  });
+
+  it("Favorite 专属期内没有 startsAt 取发布时刻", () => {
+    expect(
+      autoGrabPhaseStartAt(full, job, new Date(NOW.getTime() + 10 * MINUTE_MS)),
     ).toEqual(NOW);
   });
 
@@ -1006,6 +1034,129 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
 
     expect(await assignmentsFor(repo, pending.id)).toEqual([]);
     expect(autoNotifier.items).toEqual([]);
+  });
+
+  it("webhook 路径：付款比发布晚 10 分钟确认，阶段按确认时刻重算并带 startsAt；确认后第一轮不自动抢，确认 + 手动时段才抢（#2070）", async () => {
+    const { clock, repo, marketplace, raw, autoNotifier, payments } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    await seedFullPhases(repo, requester.id);
+    // 不套 withInstantPayment：Job 停在 pendingPayment，等 webhook 确认。
+    const job = await raw.publishJob(publishInput(requester.id));
+    expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+    const intent = payments.paymentIntents.find((item) => item.jobId === job.id);
+    expect(intent).toBeDefined();
+
+    const confirmedAt = new Date(NOW.getTime() + 10 * MINUTE_MS);
+    clock.set(confirmedAt);
+    await raw.confirmJobPayment(job.id, intent!.id);
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    const recomputed = {
+      favoriteUntil: new Date(confirmedAt.getTime() + 30 * MINUTE_MS),
+      priorityUntil: new Date(confirmedAt.getTime() + 40 * MINUTE_MS),
+      startsAt: confirmedAt,
+    };
+    expect(await repo.getJobOpenPhase(job.id)).toEqual(recomputed);
+
+    // 5 分钟后 webhook 重投同一事件：Job 已 open、没转移，阶段不再重算。
+    clock.set(new Date(confirmedAt.getTime() + 5 * MINUTE_MS));
+    await raw.confirmJobPayment(job.id, intent!.id);
+    expect(await repo.getJobOpenPhase(job.id)).toEqual(recomputed);
+    clock.set(confirmedAt);
+
+    // 确认后的第一个调度轮：不分配。
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job.id)).toEqual([]);
+    expect(autoNotifier.items).toEqual([]);
+
+    // 按发布时刻算早已过了手动时段（发布 + 42 分钟），按确认时刻还差 1ms：不分配。
+    clock.set(new Date(confirmedAt.getTime() + MANUAL_DEADLINE_MS - 1));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job.id)).toEqual([]);
+    expect(autoNotifier.items).toEqual([]);
+
+    clock.set(new Date(confirmedAt.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+    const assignments = await assignmentsFor(repo, job.id);
+    expect(assignments.map((a) => a.workerId)).toEqual([worker.id]);
+    expect(autoNotifier.items.map((n) => n.event)).toEqual([
+      { kind: "autoGrabbed", jobId: job.id, assignmentId: assignments[0]!.id },
+    ]);
+  });
+
+  it("对账路径：在发布 + 24h 兜底确认的 Job，同一轮先确认、后跑自动抢但不分配；Favorite 专属期内从确认时刻起算手动时段（#2070）", async () => {
+    const { clock, repo, marketplace, raw, autoNotifier, payments } = await setup({
+      withPaymentReconcile: true,
+    });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    await seedFullPhases(repo, requester.id);
+    // 规则 Worker 也是 Favorite：专属期内他就有资格，手动时段的起点只能
+    // 是阶段记录的 startsAt；退回 publishedAt（24h 前）会在同一轮被抢。
+    await repo.setRequesterMark(requester.id, worker.id, "favorite");
+    const manualMs = DEFAULT_AUTO_GRAB_CONFIG.manualGrabMinutes * MINUTE_MS;
+    const job = await raw.publishJob(publishInput(requester.id));
+    const intent = payments.paymentIntents.find((item) => item.jobId === job.id);
+    expect(intent).toBeDefined();
+    await payments.succeed(intent!.id);
+
+    // 本文件的 START 晚于发布 + 24h：对账截止时刻就是发布 + 24h。
+    const deadline = new Date(NOW.getTime() + 24 * 60 * MINUTE_MS);
+    clock.set(deadline);
+    await marketplace.advanceToNow();
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect((await repo.getJobOpenPhase(job.id))?.startsAt).toEqual(deadline);
+    expect(await assignmentsFor(repo, job.id)).toEqual([]);
+    expect(autoNotifier.items).toEqual([]);
+
+    clock.set(new Date(deadline.getTime() + manualMs - 1));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job.id)).toEqual([]);
+    expect(autoNotifier.items).toEqual([]);
+
+    clock.set(new Date(deadline.getTime() + manualMs));
+    await marketplace.advanceToNow();
+    const assignments = await assignmentsFor(repo, job.id);
+    expect(assignments.map((a) => a.workerId)).toEqual([worker.id]);
+    expect(autoNotifier.items.map((n) => n.event)).toEqual([
+      { kind: "autoGrabbed", jobId: job.id, assignmentId: assignments[0]!.id },
+    ]);
+  });
+
+  it("按时付款（发布同一时刻确认）的 Job：阶段记录不重算、不带 startsAt（#2070）", async () => {
+    const { repo, marketplace } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    await seedFullPhases(repo, requester.id);
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase).toMatchObject({
+      favoriteUntil: new Date(NOW.getTime() + 30 * MINUTE_MS),
+      priorityUntil: new Date(NOW.getTime() + 40 * MINUTE_MS),
+    });
+    expect(phase).not.toHaveProperty("startsAt");
+  });
+
+  it("直接 open 的 Job（不经过 pendingPayment）：晚些再来一次付款确认也不重算阶段、不带 startsAt（#2070）", async () => {
+    const { clock, repo, raw } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const job = await repo.saveJob(historyJob(requester.id, "direct-open", NOW));
+    const seeded: JobOpenPhase = {
+      favoriteUntil: new Date(NOW.getTime() + 30 * MINUTE_MS),
+      priorityUntil: new Date(NOW.getTime() + 40 * MINUTE_MS),
+    };
+    await repo.saveJobOpenPhase(job.id, seeded);
+
+    clock.set(new Date(NOW.getTime() + 10 * MINUTE_MS));
+    await raw.confirmJobPayment(job.id);
+
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase).toMatchObject(seeded);
+    expect(phase).not.toHaveProperty("startsAt");
   });
 
   it("放弃过这张 Job 的 Worker 不再被自动分配：换下一位候选；别的 Job 他照常是候选（#1999）", async () => {
