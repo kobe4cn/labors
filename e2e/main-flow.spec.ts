@@ -11945,6 +11945,70 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #2010（票面 Browser check）：被 Ban 的 Worker 在接单列表（/worker/jobs）
+  // 顶部看到与「我的」页同一个暂停接单提示（#2009 的 WorkerBanNotice），
+  // 解除后消失、列表照常渲染。用本用例现建的 Worker（不给 worker-1 /
+  // worker-2 留 Ban）；新 Worker 没填资料，列表走空状态分支，提示照样
+  // 在最顶部。先断言提示存在且唯一，再在解除后做否定断言。
+  test("被 Ban 的 Worker 接单列表顶部显示暂停接单提示与理由，解除后消失（#2010）", async ({
+    browser,
+  }) => {
+    const bannedPhone = "+64212009002";
+    const banned = await repo.createUser({ phone: bannedPhone, role: "worker" });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    try {
+      await login(page, bannedPhone, "/worker/jobs");
+      // 没被 Ban：页面没有提示区块（空状态分支照常渲染，作为已加载标记）。
+      await expect(
+        page.getByText("Finish your profile to see matched jobs"),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).toHaveCount(0);
+
+      await repo.banWorker({
+        workerId: banned.id,
+        operatorId: "operator-2",
+        reason: "Repeated no-shows",
+        expiresAt,
+        at: new Date(),
+      });
+      await page.reload();
+      const notice = page.locator("#ban");
+      await expect(notice).toHaveCount(1);
+      await expect(
+        notice.getByText("Paused from grabbing new jobs"),
+      ).toBeVisible();
+      await expect(
+        notice.getByText(`Until ${formatDateTime(expiresAt, "en")}`, {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(
+        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+      ).toBeVisible();
+      await fullPageScreenshot(page, "test-results/worker-2010-ban-notice-jobs-en.png");
+
+      // 解除后刷新：提示区块不再出现，页面照常渲染。
+      await repo.unbanWorker({
+        workerId: banned.id,
+        operatorId: "operator-2",
+        reason: "E2E unban after jobs notice check",
+        at: new Date(),
+      });
+      await page.reload();
+      await expect(
+        page.getByText("Finish your profile to see matched jobs"),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).toHaveCount(0);
+      await expect(page.getByText("Paused from grabbing new jobs")).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
   // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
   // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在
