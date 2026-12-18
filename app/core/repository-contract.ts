@@ -5048,6 +5048,115 @@ export function repositoryContract(
       ).toEqual(new Map());
     });
 
+    it("getJobFundingSources 一次查多个 Job：各自列表与已退金额互不串；同一 PI 上的 gateway_refunds 与 parts 累加；void / refunded / 没有付款单号的 Top-up 与 failed 的首次付款不进结果", async () => {
+      // 代理验收补充（#2043）：同一 PI 两张表都有记录时要相加而不是覆盖；
+      // 两个 Job 一起查时来源不归错、退款不串到另一个 Job。
+      const a = await settledJobWithTopUps(repo, 7, [
+        { amount: 1_000, fee: 50 },
+      ]);
+      const b = await settledJobWithTopUps(repo, 8, [
+        { amount: 2_000, fee: 100 },
+        { amount: 3_000, fee: 150 },
+      ]);
+      const refundEntry = async (jobId: string, amount: number) =>
+        repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      // Job a 的首次付款 PI：一条 gateway_refunds 加一条 parts，合计 900
+      const first = await refundEntry(a.job.id, 400);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: first.id,
+        jobId: a.job.id,
+        paymentIntentId: a.initialPaymentIntentId,
+        amount: 400,
+        reference: "re_funding_a_1",
+      });
+      const second = await refundEntry(a.job.id, 500);
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: second.id,
+        jobId: a.job.id,
+        paymentIntentId: a.initialPaymentIntentId,
+        amount: 500,
+        reference: "re_funding_a_2",
+        createdAt: PUBLISHED_AT,
+      });
+      // Job b：第一笔 Top-up 作废、第二笔记成已退款，都不再是资金来源
+      expect(await repo.voidTopUp(b.applied[0].topUp.id)).toBe(true);
+      expect(
+        await repo.markTopUpRefunded(
+          b.applied[1].topUp.id,
+          "re_funding_b_topup",
+        ),
+      ).toBe(true);
+      // 首次付款 failed 的 Job：不进结果
+      const failed = await repo.saveJobAwaitingPayment(newJob(9), {
+        price: 10_009,
+        fee: 500,
+      });
+      await repo.setJobPaymentIntent(failed.id, "pi_funding_failed_9");
+      expect(
+        await repo.settleJobPayment(failed.id, "failed", [], "card_declined"),
+      ).toBe(true);
+
+      // 生效了却没落付款单号的 Top-up（脏数据）：不算资金来源，退不出去
+      const c = await settledJobWithTopUps(repo, 10, []);
+      const noPi = await repo.savePendingTopUp({
+        jobId: c.job.id,
+        kind: "price_change",
+        newPrice: 10_010 + 700,
+        amount: 700,
+        fee: 35,
+      });
+      expect(
+        await repo.applyTopUpPriceChange(
+          noPi.id,
+          { status: "open", price: 10_010 },
+          [],
+        ),
+      ).toBeDefined();
+
+      const sources = await repo.getJobFundingSources([
+        b.job.id,
+        a.job.id,
+        failed.id,
+        c.job.id,
+      ]);
+      expect(new Set(sources.keys())).toEqual(
+        new Set([a.job.id, b.job.id, c.job.id]),
+      );
+      expect(sources.get(c.job.id)).toEqual([
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: c.initialPaymentIntentId,
+        }),
+      ]);
+      expect(sources.get(a.job.id)).toEqual([
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: a.applied[0].topUp.id,
+          refunded: 0,
+        }),
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: a.initialPaymentIntentId,
+          refunded: 900,
+        }),
+      ]);
+      expect(sources.get(b.job.id)).toEqual([
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: b.initialPaymentIntentId,
+          amount: b.initialAmount,
+          refunded: 0,
+        }),
+      ]);
+    });
+
     // hiddenAt 的读写口径（#1409）：getJob / listJobs 读得出；整体写入
     // 不碰这一列——updateJob 传入的 Job 是隐藏前读出的副本时，也不能把
     // 已存的 hiddenAt 清掉。
