@@ -41,6 +41,9 @@ test(
 
     await login(page, WORKER_PHONE, "/");
     const desktopViewport = page.viewportSize();
+    if (!desktopViewport) {
+      throw new Error("worker-ban 截图需要固定视口：viewportSize() 为空");
+    }
 
     // 通知页恰好一条 banned 通知按钮。
     await page.goto("/worker/notifications");
@@ -93,7 +96,7 @@ test(
     await page.goto("/worker/jobs");
     await expect(page.locator("#ban")).toHaveCount(1);
     await fullPageScreenshot(page, "test-results/worker-ban/jobs-ban-390.png");
-    await page.setViewportSize(desktopViewport!);
+    await page.setViewportSize(desktopViewport);
 
     // 解除：unbanned 通知、点进「我的」页提示消失；仍然不发短信。
     await commands.unbanWorker({
