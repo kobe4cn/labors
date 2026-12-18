@@ -330,6 +330,20 @@ describe("打款页：历史表格", () => {
     ).toBeGreaterThan(0);
   });
 
+  it("发放表单三个输入都带 required：清空后直接提交由浏览器挡住、不发请求（#2199 代理验收补充）", () => {
+    const html = renderPayouts(EMPTY_DATA);
+
+    for (const name of ["workerId", "amount"]) {
+      const tags =
+        html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g")) ?? [];
+      expect(tags, name).toHaveLength(1);
+      expect(tags[0], name).toMatch(/\srequired(=""|\s|\/|>)/);
+    }
+    const reason = html.match(/<textarea[^>]*name="reason"[^>]*>/g) ?? [];
+    expect(reason).toHaveLength(1);
+    expect(reason[0]).toMatch(/\srequired(=""|\s|\/|>)/);
+  });
+
   it("无记录时显示空状态「还没有打款记录」的英文文案", () => {
     const html = renderPayouts(EMPTY_DATA);
 
