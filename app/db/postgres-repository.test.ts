@@ -9605,9 +9605,10 @@ describePg("PostgresDisputeStore（#423）", () => {
    *  的是 query(config, params)，config.text 是占位符形式的 SQL；rowMode、
    *  types 是驱动配置，不带去 EXPLAIN。pool.query 重载多、mock.calls 推
    *  不出类型，这里不用 as 断言，形状不对就抛错。 */
-  function sqlAndValuesOf(
-    call: unknown[],
-  ): { text: string; values: unknown[] } {
+  function sqlAndValuesOf(call: unknown[]): {
+    text: string;
+    values: unknown[];
+  } {
     const [config, values] = call;
     if (
       typeof config !== "object" ||
