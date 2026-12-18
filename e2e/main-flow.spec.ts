@@ -84,6 +84,7 @@ import {
   refuseWarrantyClaim,
   rejectOnce,
   rejectVariation,
+  orderRework,
   proposeVariation,
   proposeVariationWithNoteEn,
   seedE2eOrganization,
@@ -12207,6 +12208,63 @@ test.describe.serial("主链路", () => {
     );
     await expect(
       page.getByText("Your dispute statement", { exact: true }),
+    ).toBeVisible();
+  });
+
+  // #1394（#1331 后续）：Rework 后 Worker 重交，状态回到 evidenceSubmitted、
+  // disputedAt 保留，算不出裁决状态（disputeView 为 null）——裁决卡不渲染，
+  // loader 也不再取、不再翻译、不再下发 Worker 自己写的 Dispute 说明。排在
+  // #1330 之后：复用同一条 Dispute（worker-2 发起、说明是两段英文原文），
+  // 先在 Rework 待重交时确认说明照旧显示，再重交、断言页面和 loader 数据里
+  // 都没有说明原文。zh-CN 阅读者才会去调 Translator，断言用 zh-CN 读，完后
+  // 切回 en。
+  test("Rework 后重交（裁决卡不渲染）：Worker 详情页与 loader 数据都不含自己写的 Dispute 说明（#1394）", async () => {
+    const page = worker2Page!;
+    const detailUrl = `/worker/assignments/${raiseDisputeAssignmentId}`;
+    await orderRework("operator-2", raiseDisputeAssignmentId);
+
+    // Rework 待重交：裁决卡「已要求返工」里照旧显示说明（回归）。
+    await switchLang(page, "zh-CN", detailUrl);
+    await expect(page.getByRole("heading", { name: "已要求返工" })).toBeVisible();
+    const reworkCard = page
+      .getByRole("heading", { name: "已要求返工" })
+      .locator("..");
+    await expect(
+      reworkCard.getByText("你提交的 Dispute 说明", { exact: true }),
+    ).toHaveCount(1);
+    await expectStatementWithLineBreaks(reworkCard);
+
+    // 重交：evidenceSubmitted、disputedAt 保留。徽章变「已提交完工凭证」，
+    // 裁决卡的几种标题和说明小标题、原文都不出现。
+    await submitEvidence("worker-2", raiseDisputeAssignmentId);
+    await page.goto(detailUrl);
+    await expect(
+      page.getByRole("heading", { level: 1 }).getByText("已提交完工凭证"),
+    ).toBeVisible();
+    for (const heading of ["等待运营裁决", "已要求返工"]) {
+      await expect(page.getByRole("heading", { name: heading })).toHaveCount(0);
+    }
+    await expect(page.getByText("你提交的 Dispute 说明")).toHaveCount(0);
+    for (const line of RAISE_DISPUTE_STATEMENT_LINES) {
+      await expect(page.getByText(line)).toHaveCount(0);
+    }
+
+    // loader 数据（single fetch 的 .data）里也没有说明原文：不只是没渲染，
+    // 而是根本没下发。先断言数据里有本页别的内容，排除空响应的空过。
+    const response = await page.request.get(
+      new URL(`${detailUrl}.data`, page.url()).toString(),
+    );
+    expect(response.status()).toBe(200);
+    const data = await response.text();
+    expect(data).toContain("All done, photos attached.");
+    for (const line of RAISE_DISPUTE_STATEMENT_LINES) {
+      expect(data).not.toContain(line);
+    }
+
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(page, "en", detailUrl);
+    await expect(
+      page.getByRole("heading", { level: 1 }).getByText("Evidence submitted"),
     ).toBeVisible();
   });
 
