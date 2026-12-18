@@ -57,3 +57,61 @@ describe("FakePaymentGateway.createTopUpPaymentIntent", () => {
     expect(gateway.paymentIntents[0]?.jobId).toBe(input.jobId);
   });
 });
+
+// #2129：退款后来失败（failRefund）时钱回到 PaymentIntent，refund() 的
+// 超额检查不再算它——退款派发「失败回扣」的用例靠这条才能退出加回的余额
+describe("FakePaymentGateway.failRefund", () => {
+  async function paidIntent(gateway: FakePaymentGateway) {
+    const intent = await gateway.createTopUpPaymentIntent({
+      jobId: "job-2129",
+      topUpId: "topup-2129",
+      amount: 1_000,
+    });
+    await gateway.succeed(intent.id);
+    return intent.id;
+  }
+
+  it("失败的退款不再占可退额度，getRefund 读回 failed", async () => {
+    const gateway = new FakePaymentGateway();
+    const paymentIntentId = await paidIntent(gateway);
+    const first = await gateway.refund({
+      paymentIntentId,
+      amount: 800,
+      idempotencyKey: "entry-1",
+      ledgerEntryId: "entry-1",
+    });
+    const overRefund = {
+      paymentIntentId,
+      amount: 1_000,
+      idempotencyKey: "entry-2",
+      ledgerEntryId: "entry-2",
+    };
+    await expect(gateway.refund(overRefund)).rejects.toThrow(
+      "refund exceeds paid amount: 1800 > 1000",
+    );
+
+    gateway.failRefund(first.reference);
+
+    expect((await gateway.getRefund(first.reference))?.status).toBe("failed");
+    await expect(gateway.refund(overRefund)).resolves.toEqual({
+      reference: expect.any(String),
+    });
+  });
+
+  it("不是 refund() 发出的退款号抛错", async () => {
+    const gateway = new FakePaymentGateway();
+    const paymentIntentId = await paidIntent(gateway);
+    await gateway.seedExternalRefund({
+      id: "re_manual",
+      paymentIntentId,
+      amount: 100,
+      status: "succeeded",
+    });
+    expect(() => gateway.failRefund("re_manual")).toThrow(
+      "failRefund: refund re_manual was not issued by refund()",
+    );
+    expect(() => gateway.failRefund("refund-404")).toThrow(
+      "failRefund: refund refund-404 was not issued by refund()",
+    );
+  });
+});
