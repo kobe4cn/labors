@@ -1017,6 +1017,102 @@ describe("/worker/assignments/:assignmentId loader：打回节点（#1174）", (
   });
 });
 
+// #2150：Dispute 结案（资金类裁决经财务确认）后时间线不再把
+// 「In dispute」标成 current，改以「Resolved」done 带结案时刻收尾、
+// 去掉「已验收」「已打款」；进行中的 Dispute 保持 #1288 的显示。
+// 纯函数判定在 app/worker/assignment-timeline.test.ts，这里走 loader
+// 断言真实数据（workerDisputeView 口径、disputes.get 共用读取）。
+describe("/worker/assignments/:assignmentId loader：Dispute 结案后的时间线（#2150）", () => {
+  it("资金类裁决已财务确认：时间线以 Resolved done 带时间收尾，没有 In dispute / Accepted / Paid out", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // seedDisputedAssignment 走打回一次后 Worker 发起，结案节点前面
+    // 还有「被打回」。
+    const disputed = await seedDisputedAssignment(marketplace);
+    await verdictDispute(disputed.id, { confirm: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData };
+
+    expect(result.timeline).toHaveLength(5);
+    // 完整序列：结案节点在末尾，In dispute / Accepted / Paid out 都不出现。
+    expect(result.timeline.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Sent back",
+      "Resolved",
+    ]);
+    // 结案是终态：没有 current，全部 done。
+    expect(result.timeline.map((item) => item.state)).toEqual([
+      "done",
+      "done",
+      "done",
+      "done",
+      "done",
+    ]);
+    // 结案时刻 = 财务确认时刻 = FakeClock 固定时刻（确认即结案），
+    // 奥克兰本地（NZDT +13）21:00。
+    expect(result.timeline[4]!.time).toBe("10 Jan 2027, 9:00 pm");
+  });
+
+  it.each([
+    {
+      label: "只提交裁决、财务未确认",
+      seed: "submitOnly" as const,
+    },
+    {
+      // 第二次打回自动进的 Dispute 没有 Dispute 记录（ensure 只在
+      // Dispute 命令里建），这是 loader 走公开接口能到的无记录 disputed 单。
+      label: "第二次打回自动进 Dispute（没有记录）",
+      seed: "secondRejection" as const,
+    },
+  ] as const)(
+    "$label：时间线仍以 In dispute 为唯一 current，Accepted / Paid out upcoming",
+    async ({ seed }) => {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const disputed =
+        seed === "submitOnly"
+          ? await seedDisputedAssignment(marketplace).then(async (a) => {
+              await verdictDispute(a.id);
+              return a;
+            })
+          : await seedDisputedBySecondRejection(marketplace);
+      expect(disputed.status).toBe("disputed");
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+      )) as { timeline: TimelineData };
+
+      // 「In dispute」存在且是唯一 current（先断言存在，再做否定）。
+      const inDispute = result.timeline.filter(
+        (item) => item.label === "In dispute",
+      );
+      expect(inDispute).toHaveLength(1);
+      expect(inDispute[0]!.state).toBe("current");
+      expect(inDispute[0]!.time).toBeUndefined();
+      expect(result.timeline.map((item) => item.label)).not.toContain(
+        "Resolved",
+      );
+      // 「已验收」「已打款」仍在、都是 upcoming（#1288 的显示不变）。
+      const accepted = result.timeline.filter(
+        (item) => item.label === "Accepted",
+      );
+      const paidOut = result.timeline.filter(
+        (item) => item.label === "Paid out",
+      );
+      expect(accepted).toHaveLength(1);
+      expect(paidOut).toHaveLength(1);
+      expect(accepted[0]!.state).toBe("upcoming");
+      expect(paidOut[0]!.state).toBe("upcoming");
+    },
+  );
+});
+
 describe("/worker/assignments/:assignmentId loader：质保到期日（#329）", () => {
   it("accepted：下发质保到期日 = Acceptance 的 NZ 本地日期 + 快照天数（moving 7 天）", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
