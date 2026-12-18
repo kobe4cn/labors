@@ -116,6 +116,13 @@ export default {
     "Choose one of the ruling options.",
   "operator.warranty.dispute.verdict.form.error.conflict":
     "This dispute has already been ruled on or resolved. Reload the page to see the current state.",
+  // Finance confirmation on the evidence page (#2138): only a finance
+  // operator other than the submitter sees the button. Wording follows
+  // operator.disputeEvidence.confirm.*.
+  "operator.warranty.dispute.verdict.confirm.button": "Confirm ruling",
+  "operator.warranty.dispute.verdict.confirm.saving": "Confirming",
+  "operator.warranty.dispute.verdict.confirm.selfSubmitted":
+    "A ruling you submitted must be confirmed by another finance operator.",
   // Link from the Claim detail page to this evidence page (#2026).
   "operator.warranty.detail.viewDispute": "View dispute",
 };
