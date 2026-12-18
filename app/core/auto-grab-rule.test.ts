@@ -1086,6 +1086,45 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     ]);
   });
 
+  it("付款晚到转 open 时重算阶段出错：确认照常完成（Job 转 open、记账），阶段记录保持发布时的、只记 jobId 与错误名，不往外抛（#2114 代理验收）", async () => {
+    const { clock, repo, marketplace, raw, payments } = await setup();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await seedFullPhases(repo, requester.id);
+    const job = await raw.publishJob(publishInput(requester.id));
+    const intent = payments.paymentIntents.find(
+      (item) => item.jobId === job.id,
+    );
+    expect(intent).toBeDefined();
+    const phaseAtPublish = await repo.getJobOpenPhase(job.id);
+    expect(phaseAtPublish).toBeDefined();
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    const saveJobOpenPhase = repo.saveJobOpenPhase.bind(repo);
+    repo.saveJobOpenPhase = () => Promise.reject(new Error("db down"));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      clock.set(new Date(NOW.getTime() + 10 * MINUTE_MS));
+      // 抛出去会让 webhook 回 5xx 被重投：这里必须正常返回。
+      await expect(
+        raw.confirmJobPayment(job.id, intent!.id),
+      ).resolves.toBeUndefined();
+      expect((await marketplace.getJob(job.id))?.status).toBe("open");
+      expect((await repo.listLedgerEntries()).length).toBeGreaterThan(
+        ledgerBefore.length,
+      );
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(phaseAtPublish);
+      expect(errors).toHaveBeenCalledWith(
+        `open phase on payment confirm ${job.id}: Error`,
+      );
+    } finally {
+      errors.mockRestore();
+      repo.saveJobOpenPhase = saveJobOpenPhase;
+    }
+  });
+
   it("对账路径：在发布 + 24h 兜底确认的 Job，同一轮先确认、后跑自动抢但不分配；Favorite 专属期内从确认时刻起算手动时段（#2070）", async () => {
     const { clock, repo, marketplace, raw, autoNotifier, payments } = await setup({
       withPaymentReconcile: true,
