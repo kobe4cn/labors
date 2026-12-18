@@ -90,8 +90,12 @@ export interface LedgerRepository {
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;
   /**
-   * 已发出网关退款或已记差额的分录 id 集合（gateway_refunds 与
-   * gateway_refund_shortfalls 两张表的并集）：退款派发靠它跳过已处理的分录。
+   * 已处理完的退款分录 id 集合：gateway_refunds、
+   * gateway_refund_shortfalls 两张表出现过的 id，并上 gateway_refund_parts
+   * 合计已到分录金额的分录（#2088）——拆分路径只写 parts，合计满额即
+   * 整条分录处理完，不并进来的话这些分录每轮都要重新查出资金来源和
+   * parts 再算一遍，查询量随历史线性增长。退款派发靠这个集合跳过已
+   * 处理的分录。parts 引用的分录在账本里查无（金额比不了）时不进集合。
    */
   listGatewayRefundEntryIds(): Promise<Set<string>>;
   /**

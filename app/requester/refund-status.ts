@@ -27,15 +27,19 @@ export interface RefundLineDisplay {
  *   与 refund.amount 相同），差额处理中；
  * - 只有 refund：按实际退款金额，写 refund 成功而写 shortfall 失败时
  *   剩下的部分也显示为处理中；
+ * - 只有 parts 合计（按资金来源拆退，#2087 起有 Top-up 的 Job 不写
+ *   refund、只写 parts，#2090）：按合计金额，某笔 PI 还没退时差额处理中；
+ *   派发在所有来源退完仍不够时写 shortfall，所以 shortfall 优先；
  * - 都没有：全部处理中（退款已提交、等调度派发）。
  */
 export function refundLineDisplay(
   entryCents: Cents,
   refund?: GatewayRefundRecord,
   shortfall?: GatewayRefundShortfallRecord,
+  partsCents?: Cents,
 ): RefundLineDisplay {
   const refundedCents = Math.min(
-    shortfall?.refundedAmount ?? refund?.amount ?? 0,
+    shortfall?.refundedAmount ?? refund?.amount ?? partsCents ?? 0,
     entryCents,
   );
   return {

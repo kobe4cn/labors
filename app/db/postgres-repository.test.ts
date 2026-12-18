@@ -11594,8 +11594,9 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
   /**
    * 一套有各节都有非空结果的测试数据：两个 Job 的托管与完工、两条待派发
    * 退款（SECURED / FEE 来源各一）、有网关退款与差额记录的退款（不算待
-   * 派发）、打款与奖励分录，两张表的密文行 v2 / v3 各一条。账本行数 10，
-   * seq 由 RESTART IDENTITY 后的 bigserial 依次给出。
+   * 派发）、parts 拆满额与只拆一部分的退款各一条、打款与奖励分录，两张
+   * 表的密文行 v2 / v3 各一条。账本行数 12，seq 由 RESTART IDENTITY 后的
+   * bigserial 依次给出。
    */
   async function insertFixture(): Promise<void> {
     await pool.query(`
@@ -11619,13 +11620,20 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
         ('rc-e7', '2026-12-02T12:02:00Z', 'SECURED:rc-j2', 'REQUESTER:rc-r1', 500, 'rc-j2', '退款差额（已登记 shortfall）'),
         ('rc-e8', '2026-12-03T09:00:00Z', 'PAYABLE:rc-w1', 'PAIDOUT:rc-w1', 4000, NULL, '打款'),
         ('rc-e9', '2026-12-03T09:00:00Z', 'BONUS', 'PAYABLE:rc-w2', 200, NULL, '奖励'),
-        ('rc-e10', '2026-12-03T09:01:00Z', 'FEE', 'REQUESTER:rc-r1', 100, 'rc-j2', '费用退款（待派发）');
+        ('rc-e10', '2026-12-03T09:01:00Z', 'FEE', 'REQUESTER:rc-r1', 100, 'rc-j2', '费用退款（待派发）'),
+        ('rc-e11', '2026-12-03T09:02:00Z', 'SECURED:rc-j2', 'REQUESTER:rc-r1', 600, 'rc-j2', '过期退款（parts 拆满额，不算待派发）'),
+        ('rc-e12', '2026-12-03T09:03:00Z', 'FEE', 'REQUESTER:rc-r1', 700, 'rc-j2', '费用退款（parts 只拆一部分，仍待派发）');
       INSERT INTO gateway_refunds (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at) VALUES
         ('rc-e6', 'rc-j1', 'pi_rc_1', 300, 're_rc_1', '2026-12-02T13:00:00Z');
       INSERT INTO gateway_refund_shortfalls (ledger_entry_id, job_id, payment_intent_id, entry_amount, refunded_amount, shortfall, created_at) VALUES
         ('rc-e7', 'rc-j2', 'pi_rc_2', 500, 300, 200, '2026-12-02T13:01:00Z');
+      -- 拆退按资金来源记 gateway_refund_parts（ADR 0018）：rc-e11 拆到两笔
+      -- PaymentIntent 上合计满额，rc-e12 只拆了一部分。rc-e6 不写 parts，
+      -- 同一笔 PI 的 300 只在 gateway_refunds 记一次（同一笔钱只记一次）。
       INSERT INTO gateway_refund_parts (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at) VALUES
-        ('rc-e6', 'rc-j1', 'pi_rc_1', 300, 're_rc_1', '2026-12-02T13:00:00Z');
+        ('rc-e11', 'rc-j2', 'pi_rc_3', 400, 're_rc_3', '2026-12-03T10:00:00Z'),
+        ('rc-e11', 'rc-j2', 'pi_rc_4', 200, 're_rc_4', '2026-12-03T10:00:01Z'),
+        ('rc-e12', 'rc-j2', 'pi_rc_3', 300, 're_rc_5', '2026-12-03T10:01:00Z');
       INSERT INTO payouts (id, at, operator_id, lines) VALUES ('rc-p1', '2026-12-03T08:00:00Z', 'rc-op1', '[]');
       INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, account_name, account_number_ciphertext, account_number_masked, payable_entry_ids) VALUES
         ('rc-pl1', 'rc-p1', 1, 'rc-w1', 4000, 'W One', 'v2:iv:tag:ct', '…1234', '["rc-e2"]'),
@@ -11693,14 +11701,17 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     return { prefix: prefix.rows, balances: balances.rows };
   }
 
-  /** 照 runbook 原文手写的待派发退款查询。 */
-  function handwrittenPendingRefunds(): Promise<{ rows: unknown[] }> {
+  /** 照 runbook 原文手写的待派发退款查询（含 parts 合计不满额）。 */
+  function handwrittenPendingRefunds(): Promise<{
+    rows: Record<string, unknown>[];
+  }> {
     return pool.query(
       "SELECT e.id, e.job_id, e.amount, e.at FROM ledger_entries e " +
         "WHERE e.job_id IS NOT NULL AND e.to_account LIKE 'REQUESTER:%' " +
         "AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE') " +
         "AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id) " +
         "AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id) " +
+        "AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id) < e.amount " +
         "ORDER BY e.seq",
     );
   }
@@ -11744,21 +11755,21 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
       users: "4",
       jobs: "2",
       assignments: "1",
-      ledger_entries: "10",
+      ledger_entries: "12",
       payout_lines: "2",
       gateway_refunds: "1",
-      gateway_refund_parts: "1",
+      gateway_refund_parts: "3",
       top_ups: "1",
     });
 
-    // 账本前缀（全量）：10 条；合计是金额列的代数和（全是正数），
+    // 账本前缀（全量）：12 条；合计是金额列的代数和（全是正数），
     // 不是 0——runbook 写明「合计不是 0 是正常的，平衡看下一步」。
     const { prefix, balances } = await handwrittenLedgerSections(undefined);
     expect(sections[1].rows).toEqual(prefix);
     expect(sections[1].rows[0]).toMatchObject({
-      max_seq: "10",
-      entry_count: "10",
-      amount_sum: "45200",
+      max_seq: "12",
+      entry_count: "12",
+      amount_sum: "46500",
     });
 
     // 账户余额：托管、打款、费用等账户逐一与手写 SQL 一致。
@@ -11768,14 +11779,27 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     );
     expect(balanceOf).toMatchObject({
       "SECURED:rc-j1": "0",
+      "SECURED:rc-j2": "-600",
       "PAYABLE:rc-w1": "6000",
       "PAIDOUT:rc-w1": "4000",
-      "REQUESTER:rc-r1": "-10600",
+      "REQUESTER:rc-r1": "-9300",
     });
 
-    // 待派发退款：只有没登记网关退款 / 差额的两条（rc-e5、rc-e10）。
-    expect(sections[3].rows).toEqual((await handwrittenPendingRefunds()).rows);
-    expect(sections[3].rows.map((row) => row.id)).toEqual(["rc-e5", "rc-e10"]);
+    // 待派发退款：没登记网关退款 / 差额的两条（rc-e5、rc-e10）加上
+    // parts 只拆了一部分的 rc-e12；parts 拆满额的 rc-e11 不算待派发。
+    // toEqual 只保证两边一致，两边同时漏掉新条件时仍会全同，所以再按
+    // 分录 id 逐条断言在不在结果里。
+    const pendingRows = await handwrittenPendingRefunds();
+    expect(sections[3].rows).toEqual(pendingRows.rows);
+    expect(pendingRows.rows.map((row) => row.id)).toEqual([
+      "rc-e5",
+      "rc-e10",
+      "rc-e12",
+    ]);
+    const pendingIds = sections[3].rows.map((row) => row.id);
+    expect(pendingIds).toContain("rc-e12");
+    expect(pendingIds).not.toContain("rc-e11");
+    expect(pendingIds).toEqual(["rc-e5", "rc-e10", "rc-e12"]);
   });
 
   it("带 --max-seq 与 --key-version：五节，账本两节按 seq 限定、旧版本按 v3 前缀", async () => {
@@ -11799,7 +11823,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     expect(sections[1].rows).toEqual(prefix);
     expect(sections[1].rows[0]).toMatchObject({ entry_count: "6" });
     expect(sections[2].rows).toEqual(balances);
-    // 前缀里 rc-e7～rc-e10 不计入：REQUESTER 余额只剩前 6 条的进出。
+    // 前缀里 rc-e7～rc-e12 不计入：REQUESTER 余额只剩前 6 条的进出。
     const limitedBalanceOf = Object.fromEntries(
       sections[2].rows.map((row) => [row.account, row.balance]),
     );
@@ -11829,7 +11853,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     const { rows } = await pool.query(
       "SELECT count(*) AS count FROM ledger_entries",
     );
-    expect(rows[0].count).toBe("10");
+    expect(rows[0].count).toBe("12");
   });
 
   it("withReadOnly 返回 run 的结果；run 抛错时原样上抛、连接归还后池仍可用", async () => {
@@ -11851,7 +11875,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     const { rows } = await pool.query(
       "SELECT count(*) AS count FROM ledger_entries",
     );
-    expect(rows[0].count).toBe("10");
+    expect(rows[0].count).toBe("12");
   });
 });
 
@@ -12081,6 +12105,82 @@ describePg("backfillRefund：逐项校验与写入", () => {
     expect(result).toEqual({ ok: false, reason: "alreadyInShortfalls" });
     expect(await refundRowCounts()).toEqual(before);
   });
+
+  // 按资金来源拆退的分录（#2087）只写 parts：补录写进 gateway_refunds 会让
+  // 派发规则把整条分录当已处理、剩下的来源不再退，所以拆了一部分也要拒绝
+  // （#2118 代理验收）。
+  it("已有 gateway_refund_parts 记录（只拆了一部分）：拒绝且两张表都不写", async () => {
+    await pool.query(
+      "INSERT INTO gateway_refund_parts (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at) VALUES ('rb-e1', 'rb-j1', 'pi_rb_topup', 4000, 're_part_1', '2026-12-16T00:00:00Z')",
+    );
+    const before = await refundRowCounts();
+
+    const result = await backfillRefund(
+      pool,
+      {
+        ledgerEntryId: "rb-e1",
+        refundId: "re_test_part",
+        amount: 7000,
+        refundedAt: REFUND_AT,
+      },
+      { confirm: true },
+    );
+
+    expect(result).toEqual({ ok: false, reason: "alreadyInRefundParts" });
+    expect(await refundRowCounts()).toEqual(before);
+  });
+
+  // 拆分路径的第一笔就没落下记录时还没有 parts：路径按分录定（分录 at
+  // 之前已 applied、带 PI 的 Top-up），口径同 refund-dispatch（#2118 代理验收）。
+  it("分录产生前这单已有生效的 Top-up（还没有 parts）：拒绝且两张表都不写", async () => {
+    await pool.query(
+      "INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, created_at, updated_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, 'pi_rb_topup', 'applied', '2026-12-02T09:00:00Z', '2026-12-02T10:00:00Z')",
+    );
+    const before = await refundRowCounts();
+
+    const result = await backfillRefund(
+      pool,
+      {
+        ledgerEntryId: "rb-e1",
+        refundId: "re_test_split",
+        amount: 11000,
+        refundedAt: REFUND_AT,
+      },
+      { confirm: true },
+    );
+
+    expect(result).toEqual({ ok: false, reason: "fundingSplitEntry" });
+    expect(await refundRowCounts()).toEqual(before);
+  });
+
+  // 反面：Top-up 晚于分录生效、还是 pending、或没有 PI，这条分录仍走原
+  // 路径，补录照常写入。
+  it.each([
+    ["晚于分录生效", "applied", "'pi_rb_topup'", "2026-12-02T10:00:01Z"],
+    ["还是 pending", "pending", "'pi_rb_topup'", "2026-12-02T09:30:00Z"],
+    ["applied 但没有 PI", "applied", "NULL", "2026-12-02T09:30:00Z"],
+  ] as const)(
+    "Top-up %s：不算拆分路径，补录照常写入 gateway_refunds",
+    async (_name, status, intent, updatedAt) => {
+      await pool.query(
+        `INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, created_at, updated_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, ${intent}, '${status}', '2026-12-02T09:00:00Z', '${updatedAt}')`,
+      );
+
+      const result = await backfillRefund(
+        pool,
+        {
+          ledgerEntryId: "rb-e1",
+          refundId: "re_test_orig",
+          amount: 11000,
+          refundedAt: REFUND_AT,
+        },
+        { confirm: true },
+      );
+
+      expect(result).toMatchObject({ ok: true, dryRun: false });
+      expect(await refundRowCounts()).toEqual({ refunds: 1, shortfalls: 0 });
+    },
+  );
 
   it("预演（不带 confirm）全额：返回将写入的一行，两张表行数不变", async () => {
     const result = await backfillRefund(
