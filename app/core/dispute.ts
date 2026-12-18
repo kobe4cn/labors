@@ -1285,12 +1285,18 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       // 先改状态再写留痕（#1349）：顺序反了会撞 72h 自动 Acceptance，留下
       // 「交过终裁」但单子没进 disputed 的错记录。写留痕撞上已交过（并发
       // 第二次，状态已由先到的那次推进）时返回 undefined，静默跳过——
-      // 不需要 orderRework 那样的撤回逻辑；写不进去（库故障）时读取端
-      // 仍有 #1294 的推断兜底。
-      await store.recordEscalation(assignmentId, {
-        escalatedBy: actorId,
-        escalatedAt: clock.now(),
-      });
+      // 不需要 orderRework 那样的撤回逻辑；写不进去（库故障）时只记日志、
+      // 照常返回——状态已推进，抛错会让 Requester 以为没交成、重试只拿到
+      // DisputeStateError，也会漏掉下面的通知；读取端仍有 #1294 的推断兜底。
+      try {
+        await store.recordEscalation(assignmentId, {
+          escalatedBy: actorId,
+          escalatedAt: clock.now(),
+        });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(`dispute escalation trail ${assignmentId}: ${errorName}`);
+      }
       // Requester 主动送回 Dispute 也算一条进入路径（#1781）：通知双方
       await notifyDisputeEvent(deps.notifier, repo, assignment, "disputeOpened");
       return moved;

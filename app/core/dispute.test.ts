@@ -1217,6 +1217,48 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(record.escalatedAt).toBeDefined();
   });
 
+  it("escalate 转移 Assignment 返回 undefined（已被 72h 自动 Acceptance 推进）：抛 DisputeStateError，不写终裁留痕（#2149 代理验收补充）", async () => {
+    const ctx = await reworkSubmittedCtx();
+    const { disputes, repo, store } = ctx;
+    const spy = vi
+      .spyOn(repo, "transitionAssignment")
+      .mockResolvedValueOnce(undefined);
+
+    await expect(
+      disputes.escalate("r1", ctx.assignmentId, "r1"),
+    ).rejects.toThrow(DisputeStateError);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+
+    // 先改状态再写留痕：转移输了就不能留下「交过终裁」的记录
+    const record = await store.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.escalatedBy).toBeUndefined();
+    expect(record.escalatedAt).toBeUndefined();
+  });
+
+  it("escalate 写终裁留痕失败（库故障）：状态照常送回 disputed 并返回，只记日志（#2149 代理验收补充）", async () => {
+    const ctx = await reworkSubmittedCtx();
+    const { disputes, repo, store } = ctx;
+    const spy = vi
+      .spyOn(store, "recordEscalation")
+      .mockRejectedValueOnce(new Error("connection reset"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const escalated = await disputes.escalate("r1", ctx.assignmentId, "r1");
+
+    expect(escalated.status).toBe("disputed");
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(
+      `dispute escalation trail ${ctx.assignmentId}: Error`,
+    );
+    spy.mockRestore();
+    log.mockRestore();
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("disputed");
+  });
+
   it("escalate 非本人 Requester：抛 DisputeAccessError，Assignment 不动、不写终裁留痕（#549，#803 审查）", async () => {
     const ctx = await reworkSubmittedCtx();
     const { disputes, repo, store } = ctx;
