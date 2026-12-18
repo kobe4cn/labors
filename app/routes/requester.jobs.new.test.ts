@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 
 import type { Route } from "./+types/requester.jobs.new";
 import { PRESET_CATEGORIES } from "../core/category";
+import { DEFAULT_TIER_RULES } from "../core/tier";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import type { CategorySnapshot } from "../core/ports/category";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
@@ -1048,6 +1049,62 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     });
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(state.gateway!.charges).toEqual([]);
+  });
+
+  it("intent=review：Priority 候选口径同发布，要持有 Category 预置的 Credential（#2171 代理验收补充）", async () => {
+    const { route, cookie } = await loginRequester();
+    // 表单是 plumbing（Category 预置 plumber）/ Ōtāhuhu。senior / certified
+    // 只看「有没有有效 Credential」：持 electrician 就判到 certified、对这张
+    // 单可见，但缺 plumber 抢不了，发布时 Priority Window 会被跳过——确认
+    // 步骤的估算要和发布一致。
+    await state.repo!.saveTierRules(
+      DEFAULT_TIER_RULES.map((rule) => ({
+        ...rule,
+        minCompletedJobs: 0,
+        minAverageRating: null,
+        requiresCredential: rule.tier === "senior" || rule.tier === "certified",
+      })),
+    );
+    await state.repo!.saveWorkerProfile({
+      userId: "w-cert",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["plumbing"],
+      equipment: [],
+    });
+    const grant = (id: string, typeId: string) =>
+      state.repo!.createWorkerCredential({
+        id,
+        workerId: "w-cert",
+        typeId,
+        licenceNumber: `L-${id}`,
+        photoRef: `photo-${id}`,
+        status: "verified",
+        expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+        reviewedBy: "operator-1",
+        reviewedAt: new Date("2027-01-01T00:00:00.000Z"),
+        submittedAt: new Date("2027-01-01T00:00:00.000Z"),
+      });
+    async function priorityCandidate() {
+      const result = (await route.action(
+        actionArgs(reviewForm("review"), { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          publicPhaseCandidates: { favorite: boolean; priority: boolean };
+        };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(200);
+      return result.data.publicPhaseCandidates.priority;
+    }
+
+    await grant("wc-2171-a", "electrician");
+    expect(await priorityCandidate()).toBe(false);
+
+    // 对照：补上有效 plumber，同一个人就算 Priority 候选。
+    await grant("wc-2171-b", "plumber");
+    expect(await priorityCandidate()).toBe(true);
   });
 
   it("intent=review：候选查库出错不挡确认步骤，照常 200、不下发候选标志（页面退回上限估计，#1612）", async () => {
