@@ -91,13 +91,14 @@ async function depsFor() {
     store: new InMemoryChatStore(),
     notifier: new FakeNotifier(),
   });
+  const disputeStore = new InMemoryDisputeStore(repo);
   const disputes = createDisputes({
     clock,
     repo,
-    store: new InMemoryDisputeStore(repo),
+    store: disputeStore,
     photos: new InMemoryPhotoStore(),
   });
-  return { viewer, chat, disputes };
+  return { viewer, chat, disputes, disputeStore };
 }
 
 describe("loadDisputeEvidence", () => {
@@ -665,6 +666,100 @@ describe("loadDisputeEvidence", () => {
     // reworkOrdered 标记：页面靠它说明这单曾要求 Rework（#1293）。
     expect(result!.ruling.reworkOrdered).toBe(true);
     expect(result!.ruling.verdictKind).toBeUndefined();
+  });
+
+  // 交终裁留痕（#1350）：escalate 之后状态正是 none，rulingView 的早退
+  // 分支也要把 escalatedBy / escalatedAt 带出去；结案后不清空，两行继续
+  // 显示（老数据两项为空时不下发，页面只出 #1294 的推断提示）。
+  it("escalate 回 disputed 后状态 none：ruling 带 escalatedBy / escalatedAt（#1350）", async () => {
+    const assignment = await seedAssignment({ status: "disputed" });
+    const { viewer, chat, disputes, disputeStore } = await depsFor();
+    await disputes.orderRework("operator-2", assignment.id);
+    // escalate 先把 Assignment 送回 disputed（门面顺序：先状态再留痕），
+    // 再由存储层写留痕：记录必须已存在（orderRework 建）。
+    const reworkDone = (await repo.getAssignment(assignment.id))!;
+    await repo.transitionAssignment(
+      { ...reworkDone, status: "disputed" },
+      {
+        status: reworkDone.status,
+        rejections: reworkDone.rejections.length,
+        variations: reworkDone.variations.length,
+        variationPending: false,
+        disputed: reworkDone.disputedAt !== undefined,
+      },
+    );
+    const recorded = await disputeStore.recordEscalation(assignment.id, {
+      escalatedBy: "requester-1",
+      escalatedAt: NOW,
+    });
+    expect(recorded?.escalatedAt).toEqual(NOW);
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.ruling.status).toBe("none");
+    expect(result!.ruling.escalatedBy).toBe("requester-1");
+    expect(result!.ruling.escalatedAt).toEqual(NOW);
+
+    // 结案不清空：escalatedAt 有值就一直随 ruling 下发。
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const resolved = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+    expect(resolved!.ruling.status).toBe("resolved");
+    expect(resolved!.ruling.escalatedBy).toBe("requester-1");
+    expect(resolved!.ruling.escalatedAt).toEqual(NOW);
+  });
+
+  it("没交终裁：escalatedBy / escalatedAt 都不下发（老数据只留 #1294 推断）", async () => {
+    const assignment = await seedAssignment({ status: "disputed" });
+    const { viewer, chat, disputes } = await depsFor();
+    await disputes.orderRework("operator-2", assignment.id);
+
+    const reworked = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+    expect(reworked!.ruling.status).toBe("reworkOrdered");
+    expect(reworked!.ruling.escalatedBy).toBeUndefined();
+    expect(reworked!.ruling.escalatedAt).toBeUndefined();
+
+    // 老数据形态：单子已 escalate 回 disputed 但没写留痕（#1349 之前的
+    // 版本）——照路由测试的 escalateBackToDisputed 用仓库条件更新送回。
+    const reworkDone = (await repo.getAssignment(assignment.id))!;
+    await repo.transitionAssignment(
+      { ...reworkDone, status: "disputed" },
+      {
+        status: reworkDone.status,
+        rejections: reworkDone.rejections.length,
+        variations: reworkDone.variations.length,
+        variationPending: false,
+        disputed: reworkDone.disputedAt !== undefined,
+      },
+    );
+
+    // 没留痕就直接裁决：结案后同样不下发。
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const resolved = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+    expect(resolved!.ruling.status).toBe("resolved");
+    expect(resolved!.ruling.escalatedBy).toBeUndefined();
+    expect(resolved!.ruling.escalatedAt).toBeUndefined();
   });
 
   it("资金类裁决经财务确认：ruling 为已结案，下发提交人 / 提交时刻与确认人 / 确认时刻", async () => {

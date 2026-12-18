@@ -628,10 +628,17 @@ describe("/operator/disputes/:assignmentId loader：名字口径（#1690）", ()
     expect(JSON.stringify(data)).not.toContain("Unknown user");
   });
 
-  it("查库次数固定：提交 / 确认人与聊天发送人 id 去重后一次批量取回，getUsersByIds 只调 1 次（#1690）", async () => {
+  it("查库次数固定：提交 / 确认人、交终裁人与聊天发送人 id 去重后一次批量取回，getUsersByIds 只调 1 次（#1690、#1350）", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
     await submitAndConfirm(assignmentId);
+    // 交终裁留痕（#1350）：escalatedBy 也进同一个批量集合，不单独再查。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    getServerDisputes();
+    await state.disputeStore!.recordEscalation(assignmentId, {
+      escalatedBy: "requester-1",
+      escalatedAt: new Date("2026-12-13T23:30:00Z"),
+    });
     await appendChat(assignmentId, "worker-1");
     // 同一发送人再发一条：id 重复出现，去重后仍是一批。
     await state.chatStore!.append({
@@ -655,7 +662,99 @@ describe("/operator/disputes/:assignmentId loader：名字口径（#1690）", ()
     );
 
     expect(data.chat).toHaveLength(2);
+    expect(data.ruling.escalatedBy).toBe("Requester 1");
     expect(counted.calls.getUsersByIds).toBe(1);
+  });
+});
+
+// 交终裁留痕（#1350）：escalate 写入的 escalatedBy / escalatedAt 进
+// ruling 下发（结案后不清空）；老数据（#1349 之前 escalate 只改状态）
+// 两项下发 null，页面只出 #1294 的推断提示。
+describe("/operator/disputes/:assignmentId loader：交终裁留痕（#1350）", () => {
+  /**
+   * 交终裁留痕照 #1349 的存储层写入路径补：门面的 escalate 要先走完
+   * Rework 与返工重交，造数直接写 store（记录已在 orderRework 时建）。
+   */
+  async function recordEscalation(
+    assignmentId: string,
+    escalatedBy: string,
+  ): Promise<void> {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    getServerDisputes();
+    // 记录不存在时 recordEscalation 什么都不写：seed 出的 Assignment 没有
+    // 记录，先 ensure 惰性建（交终裁沿用 Rework 时建的那一条，语义相同）。
+    await getServerDisputes().ensure(assignmentId);
+    const recorded = await state.disputeStore!.recordEscalation(assignmentId, {
+      escalatedBy,
+      escalatedAt: new Date("2026-12-13T23:30:00Z"),
+    });
+    expect(recorded?.escalatedBy).toBe(escalatedBy);
+  }
+
+  it("zh-CN Operator：交终裁留痕进 ruling，人名按文案键翻译、时间按 zh-CN 格式化，结案后不清空", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await state.repo!.createUser({
+      id: "operator-zh",
+      phone: "+64219941097",
+      role: "operator",
+      operatorPermission: "general",
+      lang: "zh-CN",
+    });
+    const cookie = await loginExisting("operator-zh");
+    // 交终裁人是 seed 的 requester-1：预置名按 zh-CN 文案键翻译。
+    await recordEscalation(assignmentId, "requester-1");
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.ruling.status).toBe("none");
+    expect(data.ruling.escalatedBy).toBe("发单方 1");
+    // 留痕时间不写死日期（跨过午夜会红）；只核对 zh-CN 格式。
+    expect(data.ruling.escalatedAt).toMatch(
+      /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/,
+    );
+
+    // 结案不清空：提交裁决（另一位 Operator）并财务确认后两行仍下发。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await createOperator("operator-a", "+64219941095", "general");
+    await createOperator("operator-b", "+64219941096", "finance");
+    await getServerDisputes().submitMoneyVerdict("operator-a", assignmentId, {
+      kind: "payWorker",
+    });
+    await getServerDisputes().confirmVerdict("operator-b", assignmentId);
+    const resolved = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+    expect(resolved.ruling.status).toBe("resolved");
+    expect(resolved.ruling.escalatedBy).toBe("发单方 1");
+    expect(resolved.ruling.escalatedAt).toMatch(
+      /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/,
+    );
+  });
+
+  it("老数据（escalate 只改状态、没写留痕）：两项下发 null，仍按未裁决处理", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", assignmentId);
+    // 老数据的落库结果：状态回 disputed、没有 escalatedAt（#1349 之前）。
+    await escalateBackToDisputed(assignmentId);
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.ruling.status).toBe("none");
+    expect(data.ruling.reworkOrdered).toBe(true);
+    expect(data.ruling.escalatedBy).toBeNull();
+    expect(data.ruling.escalatedAt).toBeNull();
   });
 });
 
