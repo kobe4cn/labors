@@ -20,10 +20,10 @@ import {
 } from "vitest";
 import type { Route } from "./+types/photos";
 
-import type { InMemoryDisputeStore } from "../core/dispute";
+import { InMemoryDisputeStore } from "../core/dispute";
 import { FakeClock, InMemoryRepository } from "../core/fakes";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
-import type { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
+import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 import { countingProxy } from "../test/counting-proxy";
 import {
   GIF_BYTES,
@@ -315,6 +315,7 @@ beforeEach(async () => {
   state.repo = new InMemoryRepository();
   // store 与 repo 同轮重置：旧 store 持有旧 repo 的记录数组。
   state.disputeStore = undefined;
+  state.warrantyClaimStore = undefined;
   for (const user of TEST_USERS) {
     await state.repo.createUser(user);
   }
@@ -1603,12 +1604,23 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
     },
   );
 
-  it("每次请求的查库次数固定：会话 1 次 + 引用扫描 1 次，Dispute 命中再查 1 次 Assignment；组织单成员判断再加 1 次（#1979）", async () => {
+  it("每次请求的查库次数固定：会话 1 次 + 引用扫描 1 次 + 验收 Dispute、质保期 Dispute 按 ref 各查 1 次，Dispute 命中再查 1 次 Assignment；组织单成员判断再加 1 次（#1979）", async () => {
     stubS3Env();
     // 造数前换上计数代理：loader 经 mock 的 getServerRepository 拿到的
     // 就是它（state.repo 已是 proxy，包着同一个实例）。
     const counting = countingProxy(state.repo!);
     state.repo = counting.proxy;
+    // 两个 Dispute store 在 PG 下各是一次真查库，也要数进来：先建好
+    // 实例、换成计数代理，mock 的 getServerDisputes /
+    // getServerWarrantyClaimStore 经 ??= 拿到的就是代理。
+    const disputeCounting = countingProxy(
+      new InMemoryDisputeStore(counting.proxy),
+    );
+    state.disputeStore = disputeCounting.proxy;
+    const warrantyCounting = countingProxy(
+      new InMemoryWarrantyClaimStore(counting.proxy),
+    );
+    state.warrantyClaimStore = warrantyCounting.proxy;
     routes = await loadRoutes();
     const { ref } = await seedWarrantyDisputePhoto();
     const orgId = await seedOrganization();
@@ -1635,6 +1647,8 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         ref,
         cookie: cookies["worker-1"],
         status: 200,
+        disputeCalls: { findByPhotoRef: 1 },
+        warrantyCalls: { findDisputeByPhotoRef: 1 },
         calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
       },
       {
@@ -1642,6 +1656,8 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         ref,
         cookie: cookies["requester-1"],
         status: 200,
+        disputeCalls: { findByPhotoRef: 1 },
+        warrantyCalls: { findDisputeByPhotoRef: 1 },
         calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
       },
       {
@@ -1649,6 +1665,8 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         ref,
         cookie: cookies["operator-general"],
         status: 200,
+        disputeCalls: { findByPhotoRef: 1 },
+        warrantyCalls: { findDisputeByPhotoRef: 1 },
         calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
       },
       {
@@ -1656,6 +1674,8 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         ref,
         cookie: cookies["worker-2"],
         status: 404,
+        disputeCalls: { findByPhotoRef: 1 },
+        warrantyCalls: { findDisputeByPhotoRef: 1 },
         calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
       },
       {
@@ -1663,6 +1683,8 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         ref: orgRef,
         cookie: cookies["org-m1"],
         status: 200,
+        disputeCalls: { findByPhotoRef: 1 },
+        warrantyCalls: { findDisputeByPhotoRef: 1 },
         calls: {
           getUser: 1,
           listAssignments: 1,
@@ -1675,6 +1697,8 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         ref: orgRef,
         cookie: cookies["org-x"],
         status: 404,
+        disputeCalls: { findByPhotoRef: 1 },
+        warrantyCalls: { findDisputeByPhotoRef: 1 },
         calls: {
           getUser: 1,
           listAssignments: 1,
@@ -1685,12 +1709,16 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
     ];
     for (const view of views) {
       counting.reset();
+      disputeCounting.reset();
+      warrantyCounting.reset();
       const status =
         view.status === 200
           ? (await routes.loader(loadPhoto(view.ref, view.cookie))).status
           : await catchStatus(routes, view.ref, view.cookie);
       expect(status).toBe(view.status);
       expect(counting.calls).toEqual(view.calls);
+      expect(disputeCounting.calls).toEqual(view.disputeCalls);
+      expect(warrantyCounting.calls).toEqual(view.warrantyCalls);
     }
   });
 });
