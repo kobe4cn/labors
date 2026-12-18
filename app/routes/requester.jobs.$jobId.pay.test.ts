@@ -16,8 +16,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
 import { InMemoryRepository } from "../core/fakes";
-import type { JobPaymentStatus } from "../core/ports/job";
+import type { Job, JobPaymentStatus, TopUp } from "../core/ports/job";
 import type { Route } from "./+types/requester.jobs.$jobId.pay";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -120,6 +128,68 @@ async function seedGeneralOperator(): Promise<void> {
     phone: "+64210000005",
     role: "operator",
   });
+}
+
+/**
+ * 以 marketplace.publishJob 发布一张已付款的 open 单（instantPayment 开着
+ * 模拟 webhook 到账，账本记齐——changeJobPrice 对账本净额核账，没有分录
+ * 的单直接拒绝）。requesterId 传 orgId 时以 Organization 名义发布
+ *（ADR 0007）。
+ */
+async function publishPaidOpenJob(
+  requesterId: string,
+): Promise<Job> {
+  workerRouteState.instantPayment = true;
+  const { getServerMarketplace } = await import("../core/marketplace.server");
+  return getServerMarketplace().publishJob({
+    requesterId,
+    title: "Garden tidy-up",
+    description: { text: "Mow the lawn", lang: "en" },
+    price: 12_000,
+    categoryId: "general-repair",
+    timeWindow: {
+      start: new Date("2027-01-11T20:00:00Z"),
+      end: new Date("2027-01-11T22:00:00Z"),
+    },
+    address: {
+      street: "12 Main Street",
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: "1060",
+    },
+  });
+}
+
+/**
+ * 造一笔 pending 的 Price Change Top-up（#2123）：发布上面那种已付款的
+ * open 单，再关掉 instantPayment 加价——加价只记 pending 的 Top-up、不改
+ * 价（#2041，ADR 0018），留下一笔待补付。
+ */
+async function seedPendingPriceChangeTopUp(
+  options: { requesterId?: string; newPrice?: number } = {},
+): Promise<{ job: Job; topUp: TopUp }> {
+  const requesterId = options.requesterId ?? "requester-1";
+  const job = await publishPaidOpenJob(requesterId);
+  workerRouteState.instantPayment = false;
+  const result = await (
+    await import("../core/marketplace.server")
+  ).getServerMarketplace().changeJobPrice(
+    requesterId,
+    job.id,
+    options.newPrice ?? 15_000,
+  );
+  if (result.kind !== "topUpPending") {
+    throw new Error(`expected topUpPending, got ${result.kind}`);
+  }
+  return { job, topUp: result.topUp };
+}
+
+/** 付款页带 ?topUp= 的 URL：值经 URLSearchParams 编码（控制字符、全角
+ * 斜杠等原样放进去也不破 URL 本身）；suffix 是 ""（页面请求）或 ".data"。 */
+function payTopUpUrl(jobId: string, topUpValue: string, suffix = ""): string {
+  const url = new URL(`http://x/requester/jobs/${jobId}/pay${suffix}`);
+  url.searchParams.set("topUp", topUpValue);
+  return url.toString();
 }
 
 beforeEach(() => {
@@ -263,7 +333,7 @@ describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
 
     const loaded = (await pay.loader(
       payLoaderArgs(job.id, { Cookie: cookie }),
-    )) as Record<string, unknown>;
+    )) as unknown as Record<string, unknown>;
 
     expect(spy).toHaveBeenCalledTimes(0);
     // 和「没配公钥」同样的不可付款数据：金额照常，付款要素都不下发；
@@ -527,5 +597,422 @@ describe("/requester/jobs/:jobId/pay loader：状态与付款记录（302 回详
     const response = caught as Response;
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+  });
+});
+
+describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", () => {
+  it("pending 的 Top-up：分开下发差额与 Service Fee 差额，clientSecret 用这笔 Top-up 的 PI，returnUrl 回详情页不带 ?paid=1", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_2123";
+    const { job, topUp } = await seedPendingPriceChangeTopUp();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        payTopUpUrl(job.id, topUp.id),
+      ),
+    )) as {
+      kind?: string;
+      topUpAmountCents?: number;
+      topUpFeeCents?: number;
+      clientSecret?: string;
+      returnUrl?: string;
+    };
+
+    // 分支标记 topUp，金额是这笔 Top-up 自己的 amount / fee（ADR 0004
+    // 分开列）：$120 → $150 差额 $30，Fee 按快照费率（5% + $0.30）差
+    // $1.50，不是新价的整单 Service Fee $7.80。
+    expect(loaded.kind).toBe("topUp");
+    expect(topUp.amount).toBe(3_000);
+    expect(topUp.fee).toBe(150);
+    expect(loaded.topUpAmountCents).toBe(3_000);
+    expect(loaded.topUpFeeCents).toBe(150);
+    // client secret 是这笔 Top-up 自己的 PI 的（不是首次付款那个 intent）。
+    expect(topUp.paymentIntentId).toBeDefined();
+    const intent = await workerRouteState.gateway!.getPaymentIntent(
+      topUp.paymentIntentId!,
+    );
+    expect(loaded.clientSecret).toBe(intent.clientSecret);
+    // 回详情页：不带 ?paid=1（那个轮询只认首次付款的 pendingPayment）。
+    expect(loaded.returnUrl).toBe(`http://x/requester/jobs/${job.id}`);
+  });
+
+  it("配了 APP_ORIGIN：topUp 分支的 returnUrl 也以它为本站来源", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_2123";
+    const { job, topUp } = await seedPendingPriceChangeTopUp();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    vi.stubEnv("APP_ORIGIN", "https://labors.example");
+
+    try {
+      const loaded = (await pay.loader(
+        payLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          payTopUpUrl(job.id, topUp.id),
+        ),
+      )) as { returnUrl?: string };
+
+      expect(loaded.returnUrl).toBe(
+        `https://labors.example/requester/jobs/${job.id}`,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("Organization 名义的单：admin Member 带 topUp 打开放行，不带 topUp 仍是首次付款的 404", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const org = await seedOrganization(workerRouteState.repo!);
+    const { job, topUp } = await seedPendingPriceChangeTopUp(
+      { requesterId: org.id },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 不带 topUp：首次付款分支的门禁没放宽，个人 Member 也 404（原行为）。
+    const initial = await catchThrown(() =>
+      pay.loader(payLoaderArgs(job.id, { Cookie: cookie })),
+    );
+    expect((initial as { init?: ResponseInit }).init?.status).toBe(404);
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        payTopUpUrl(job.id, topUp.id),
+      ),
+    )) as { kind?: string; topUpAmountCents?: number };
+    expect(loaded.kind).toBe("topUp");
+    expect(loaded.topUpAmountCents).toBe(3_000);
+  });
+
+  it.each([
+    { id: "worker-1", label: "Worker" },
+    { id: "operator-1", label: "Operator（财务）" },
+    // 别的个人 Requester：单子不是他的，和 Worker / Operator 同一个 404。
+    { id: "requester-2", label: "别的 Requester（个人单）" },
+  ])("$label 带 topUp 打开别人的单：仍是 404，不是首次付款的 302", async ({ id }) => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // requester-2 不在默认名册里（手机号唯一约束，一个用例只建一次）。
+    if (id === "requester-2") {
+      await workerRouteState.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000009",
+        role: "requester",
+      });
+    }
+    // 默认是 requester-1 的个人单（Organization 单的对照在上面那条）。
+    const { job, topUp } = await seedPendingPriceChangeTopUp();
+    const cookie = await commitLogin(new Request("http://x/"), id);
+
+    const caught = await catchThrown(() =>
+      pay.loader(
+        payLoaderArgs(job.id, { Cookie: cookie }, payTopUpUrl(job.id, topUp.id)),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+  it("非成员访问 Organization 单的 topUp：404，页面请求和 .data 请求一样", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(workerRouteState.repo!);
+    const { job, topUp } = await seedPendingPriceChangeTopUp(
+      { requesterId: org.id },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, topUp.id, suffix),
+          ),
+        ),
+      );
+
+      // 几种 404 都一样（不泄露 Top-up 是否存在），也不是 302。
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+  });
+
+  it("topUp 不属于这个 Job（另一张单的 pending Top-up）：404，页面请求和 .data 请求一样", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job } = await seedPendingPriceChangeTopUp();
+    const other = await seedPendingPriceChangeTopUp();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, other.topUp.id, suffix),
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+  });
+
+  it("Top-up 已 applied（到账即生效的夹具默认行为）：404，页面请求和 .data 请求一样", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // instantPayment 开着（默认）：加价立即到账，Top-up 转 applied。
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const job = await getServerMarketplace().publishJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const changed = await getServerMarketplace().changeJobPrice(
+      "requester-1",
+      job.id,
+      15_000,
+    );
+    expect(changed.kind).toBe("changed");
+    const applied = (await workerRouteState.repo!.getTopUpsByJobIds([job.id]))
+      .get(job.id)
+      ?.find((topUp) => topUp.status === "applied");
+    expect(applied).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, applied!.id, suffix),
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+  });
+
+  it("Top-up 已 void / 已 refunded：同样 404，页面请求和 .data 请求一样", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, topUp } = await seedPendingPriceChangeTopUp();
+    const voided = await seedPendingPriceChangeTopUp();
+    await workerRouteState.repo!.voidTopUp(voided.topUp.id);
+    const refunded = await seedPendingPriceChangeTopUp();
+    await workerRouteState.repo!.markTopUpRefunded(
+      refunded.topUp.id,
+      "re_test_2123",
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 对照组：pending 的那笔照常放行——下面的 404 是「不是 pending」挡的，
+    // 不是门禁别处失败造成的。
+    const pendingLoaded = (await pay.loader(
+      payLoaderArgs(job.id, { Cookie: cookie }, payTopUpUrl(job.id, topUp.id)),
+    )) as { kind?: string };
+    expect(pendingLoaded.kind).toBe("topUp");
+
+    for (const notPending of [voided.topUp, refunded.topUp]) {
+      expect(notPending.jobId).not.toBe(job.id);
+      for (const suffix of ["", ".data"]) {
+        const caught = await catchThrown(() =>
+          pay.loader(
+            payLoaderArgs(
+              notPending.jobId,
+              { Cookie: cookie },
+              payTopUpUrl(notPending.jobId, notPending.id, suffix),
+            ),
+          ),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+    }
+  });
+
+  it("Job 已不是 open（pending 补付期间被 Grab）：404，页面请求和 .data 请求一样", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, topUp } = await seedPendingPriceChangeTopUp();
+    // 补付没到账时被 Grab（仓库层直接 claim，不经 marketplace 校验）：
+    // Job 转 grabbed，这笔 pending 的 Top-up 不再能生效。
+    const claimed = await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-2",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    expect(claimed).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, topUp.id, suffix),
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+  });
+
+  it("pending 的 Top-up 还没补 PI id：404，页面请求和 .data 请求一样", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 直接落一笔没有 PI 的 pending（上次建 PI 前中断的形态，#1987）。
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const topUp = await workerRouteState.repo!.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 15_000,
+      amount: 3_000,
+      fee: 150,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, topUp.id, suffix),
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+  });
+
+  it("重复的 topUp 参数（?topUp=<合法id>&topUp=<合法id>）：404，不走分派", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, topUp } = await seedPendingPriceChangeTopUp();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const url = new URL(`http://x/requester/jobs/${job.id}/pay`);
+    url.searchParams.append("topUp", topUp.id);
+    url.searchParams.append("topUp", topUp.id);
+
+    const caught = await catchThrown(() =>
+      pay.loader(payLoaderArgs(job.id, { Cookie: cookie }, url.toString())),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+
+  // topUp 是不可信输入（#2123 验收 3）：每类恶意用例一个 it.each，统一
+  // String(value) 后放进查询串（null / undefined 不被当成「没带参数」），
+  // 页面请求和 .data 请求都得 404。用 open 的单造：掉回首次付款分支会
+  // 302（状态不是 pendingPayment），404 证明走的是补付分支的校验。
+  describe("topUp 参数的恶意输入（复用 app/test/malicious-inputs.ts）", () => {
+    /** 一个值的页面请求与 .data 请求都得 404（不是首次付款分支的 302）。 */
+    async function expectBoth404(
+      pay: typeof import("./requester.jobs.$jobId.pay"),
+      jobId: string,
+      cookie: string,
+      topUpValue: string,
+    ): Promise<void> {
+      for (const suffix of ["", ".data"]) {
+        const caught = await catchThrown(() =>
+          pay.loader(
+            payLoaderArgs(
+              jobId,
+              { Cookie: cookie },
+              payTopUpUrl(jobId, topUpValue, suffix),
+            ),
+          ),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+    }
+
+    it.each(controlChars)("$label：404，页面请求和 .data 请求一样", async ({ value }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      const job = await seedOpenJob(workerRouteState.repo!);
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      await expectBoth404(pay, job.id, cookie, value);
+    });
+
+    it.each(slashBackslash)("$label：404，页面请求和 .data 请求一样", async ({ value }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      const job = await seedOpenJob(workerRouteState.repo!);
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      await expectBoth404(pay, job.id, cookie, value);
+    });
+
+    it.each(protocolAndAt)("$label：404，页面请求和 .data 请求一样", async ({ value }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      const job = await seedOpenJob(workerRouteState.repo!);
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      await expectBoth404(pay, job.id, cookie, value);
+    });
+
+    it.each(nonAsciiLookalikes)("$label：404，页面请求和 .data 请求一样", async ({ value }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      const job = await seedOpenJob(workerRouteState.repo!);
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      await expectBoth404(pay, job.id, cookie, value);
+    });
+
+    it.each(emptyAndLong)("$label：404（空串也不是「没带参数」的 302），页面请求和 .data 请求一样", async ({ value }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      const job = await seedOpenJob(workerRouteState.repo!);
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      await expectBoth404(pay, job.id, cookie, value);
+    });
+
+    it.each(nonStrings)("$label（String(value) 后放进查询串）：404，页面请求和 .data 请求一样", async ({ value }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      const job = await seedOpenJob(workerRouteState.repo!);
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      await expectBoth404(pay, job.id, cookie, String(value));
+    });
   });
 });

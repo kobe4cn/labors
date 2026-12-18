@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import RequesterLayout from "./requester";
 import RequesterJobPayPage from "./requester.jobs.$jobId.pay";
 import type { Lang } from "../i18n";
+import { formatNzd } from "../i18n/money";
 
 // 与 requester.jobs.$jobId.pay.tsx loader 下发的结构一致：金额取付款记录
 // 的快照（$120 + $6.30）；付款要素齐（公钥 + client secret + returnUrl，
@@ -108,5 +109,111 @@ describe("/requester/jobs/:jobId/pay 渲染：测试支付提示（#1874）", ()
     expect(html).toContain("不会真实扣款");
     // 英文文案不出现（字典按语言取，不串）。
     expect(html).not.toContain("Test payment");
+  });
+});
+
+// #2123：?topUp= 补付分支的渲染——差额与 Service Fee 差额分两行
+//（ADR 0004 分开列），不出现首次付款的三行金额（含合计）；标题换成
+// 补付的，付款控件照常下发。
+const TOPUP_LOADER_DATA = {
+  kind: "topUp" as const,
+  lang: "en" as Lang,
+  topUpAmountCents: 3_000,
+  topUpFeeCents: 150,
+  paymentsAvailable: true,
+  testPaymentMode: true,
+  publishableKey: "pk_test_2123",
+  clientSecret: "cs_test_2123",
+  // 补付的 returnUrl 回详情页，不带 ?paid=1（loader 测试锁地址，这里
+  // 只关心渲染）。
+  returnUrl: "https://labors.example/requester/jobs/job-1",
+};
+
+function renderTopUpPage(lang: Lang = "en"): string {
+  const Stub = createRoutesStub([
+    {
+      id: "routes/requester",
+      path: "/requester",
+      Component: RequesterLayout,
+      children: [
+        {
+          id: "routes/requester.jobs.$jobId.pay",
+          path: "jobs/:jobId/pay",
+          Component: RequesterJobPayPage,
+        },
+      ],
+    },
+  ]);
+  return renderToStaticMarkup(
+    <Stub
+      initialEntries={["/requester/jobs/job-1/pay"]}
+      hydrationData={{
+        loaderData: {
+          "routes/requester": { lang },
+          "routes/requester.jobs.$jobId.pay": { ...TOPUP_LOADER_DATA, lang },
+        },
+      }}
+    />,
+  );
+}
+
+/** 金额行（label span + Money span）按元素取：label 在哪一行，金额就
+ * 必须在哪一行里，不做全页子串匹配（#1101）。 */
+function amountRow(html: string, label: string): string | undefined {
+  return (
+    html.match(
+      /<div class="flex items-baseline justify-between gap-4 py-1\.5">[\s\S]*?<\/div>/g,
+    ) ?? []
+  ).find((row) => row.includes(label));
+}
+
+/** 页面上全部金额行（与 amountRow 同一匹配）。 */
+function amountRows(html: string): string[] {
+  return (
+    html.match(
+      /<div class="flex items-baseline justify-between gap-4 py-1\.5">[\s\S]*?<\/div>/g,
+    ) ?? []
+  );
+}
+
+describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", () => {
+  it("英文：差额与 Service Fee 差额各一行、各归各的金额，不出现首次付款的三行", () => {
+    const html = renderTopUpPage();
+
+    const amount = amountRow(html, "Top-up amount");
+    expect(amount).toBeDefined();
+    expect(amount).toContain(formatNzd(3_000, "en"));
+    const fee = amountRow(html, "Service Fee for the top-up");
+    expect(fee).toBeDefined();
+    expect(fee).toContain(formatNzd(150, "en"));
+    // 金额行只有这两行：没有首次付款的 Job price / Service Fee / Total
+    //（负向断言锚在「行集合非空、且就是上面两行」上）。
+    expect(amountRows(html)).toHaveLength(2);
+    expect(amountRows(html).some((row) => /Job price|Total due/.test(row))).toBe(
+      false,
+    );
+    // 标题是补付的（h1 存在且唯一，#1101）。
+    const headings = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g) ?? [];
+    expect(headings).toHaveLength(1);
+    expect(headings[0]).toContain("Pay the top-up");
+    // 付款控件照常下发。
+    expect(html).toContain("Pay now");
+  });
+
+  it("中文：两行是「补付金额」与「补付的平台服务费」，标题是「补付差额」", () => {
+    const html = renderTopUpPage("zh-CN");
+
+    const amount = amountRow(html, "补付金额");
+    expect(amount).toBeDefined();
+    expect(amount).toContain(formatNzd(3_000, "zh-CN"));
+    const fee = amountRow(html, "补付的平台服务费");
+    expect(fee).toBeDefined();
+    expect(fee).toContain(formatNzd(150, "zh-CN"));
+    expect(amountRows(html)).toHaveLength(2);
+    const headings = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g) ?? [];
+    expect(headings).toHaveLength(1);
+    expect(headings[0]).toContain("补付差额");
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(html).not.toContain("Top-up amount");
   });
 });

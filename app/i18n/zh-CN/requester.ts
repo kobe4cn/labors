@@ -450,6 +450,13 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.pay.submitting": "正在处理付款…",
   "requester.pay.error": "付款没有完成，请核对付款信息后重试。",
   "requester.pay.unavailable": "在线支付暂时不可用，请稍后再试。",
+  // Top-up 补付分支（#2123，#1988 拆 1/3）：付款页带 ?topUp= 时显示差额
+  // 与 Service Fee 差额两行（ADR 0004 分开列），标题与首次付款分开；
+  // 译名按 GLOSSARY，Top-up 写「补付」，Service Fee 写「平台服务费」。
+  "requester.pay.topUp.metaTitle": "补付差额 · Labors",
+  "requester.pay.topUp.title": "补付差额",
+  "requester.pay.topUp.amountLabel": "补付金额",
+  "requester.pay.topUp.serviceFeeLabel": "补付的平台服务费",
 };
 
 export default zhCN;

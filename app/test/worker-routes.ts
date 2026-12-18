@@ -51,6 +51,11 @@ import { checkInOpensAt } from "../core/check-in-rejected";
 /** repository.server / marketplace.server / translator.server 三个 mock 共享的状态。 */
 export const workerRouteState = {
   repo: undefined as InMemoryRepository | undefined,
+  // marketplace mock 是否包 withInstantPayment（#693，默认 true）：包上
+  // 时 publishJob / changeJobPrice 到账即生效（模拟支付 webhook）。付款页
+  // ?topUp= 分支的用例（#2123）要留一笔 pending 的 Top-up，先设 false 再
+  // changeJobPrice；beforeEach 重置回 true，既有用例不受影响。
+  instantPayment: true as boolean,
   clock: undefined as FakeClock | undefined,
   // 网关提到共享 state：需要断言「跨站 POST 不扣款」时读 charges。
   gateway: undefined as FakePaymentGateway | undefined,
@@ -115,6 +120,7 @@ export const workerRouteState = {
 /** beforeEach 用：换一套干净的 repo / 时钟 / 网关。 */
 export function resetWorkerRouteState(): void {
   workerRouteState.repo = new InMemoryRepository();
+  workerRouteState.instantPayment = true;
   // 时钟取明天开始的窗口附近：publishJob / grab 的校验都要求时间窗不早于现在。
   workerRouteState.clock = new FakeClock(new Date("2027-01-10T08:00:00Z"));
   workerRouteState.gateway = new FakePaymentGateway();
@@ -177,8 +183,9 @@ export async function workerRouteMarketplaceModule() {
     getServerMarketplace: () => {
       const repo = (workerRouteState.repo ??= new InMemoryRepository());
       // #693：与服务端组装的 Fake 分支（Vitest 经 PAYMENT_GATEWAY=fake）同构，
-      // 包上 withInstantPayment 模拟支付 webhook。
-      return withInstantPayment(createMarketplace({
+      // 包上 withInstantPayment 模拟支付 webhook；#2123 起开关在 state 上
+      //（默认包，付款页 Top-up 用例关掉它留 pending 的待补付）。
+      const marketplace = createMarketplace({
         clock: (workerRouteState.clock ??= new FakeClock(new Date())),
         repo,
         payments: (workerRouteState.gateway ??= new FakePaymentGateway()),
@@ -194,7 +201,10 @@ export async function workerRouteMarketplaceModule() {
         // #1048：recoveriesStub 设了就传（固定 Recovery 事件的用例），
         // 没设传 undefined，core 组装时兜底成空数组。
         recoveries: workerRouteState.recoveriesStub,
-      }));
+      });
+      return workerRouteState.instantPayment
+        ? withInstantPayment(marketplace)
+        : marketplace;
     },
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
