@@ -161,10 +161,31 @@ export class InMemoryLedgerStore implements LedgerRepository {
   protected readonly gatewayRefunds = new Map<string, GatewayRefundRecord>();
 
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
-    return new Set([
+    const ids = new Set([
       ...this.gatewayRefunds.keys(),
       ...this.gatewayRefundShortfalls.keys(),
     ]);
+    // parts 合计到分录金额的也算已处理（#2088）：拆分路径只写 parts，
+    // 满额即整条完成。分录在账本里查无（比不了金额）时不进集合
+    const partsByEntry = new Map<string, number>();
+    for (const part of this.gatewayRefundParts.values()) {
+      partsByEntry.set(
+        part.ledgerEntryId,
+        (partsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
+      );
+    }
+    if (partsByEntry.size > 0) {
+      for (const entry of this.ledger) {
+        // 金额比不了（列可空）与 PG 的 HAVING 同语义：不算满额
+        if (
+          entry.amount !== null &&
+          (partsByEntry.get(entry.id) ?? 0) >= entry.amount
+        ) {
+          ids.add(entry.id);
+        }
+      }
+    }
+    return ids;
   }
 
   async listGatewayRefunds(): Promise<GatewayRefundRecord[]> {
