@@ -39,9 +39,10 @@ export function netForJob(
  * 一笔退给 Requester 的反向分录，净额为 0 的那笔不生成
  * （没托管过就不退）。金额从账本算、不按 job.price 重算：改价等
  * 后续规则多退少补后「价格」与「已托管净额」会不一致，账本才是
- * 事实。退款在支付网关接入（#24）前只记账、不调网关（#11 人的
- * 决定；ADR 0004 边界 1 的补充：Grab 前未成交不属于 Worker 履约
- * 情况，Service Fee 随 Job 价格一起退还）。
+ * 事实。分录落账后由 refundDispatchRule 派发到支付网关，按资金来源
+ * （首次付款与各笔 Top-up）原路退回（ADR 0018；ADR 0004 边界 1 的
+ * 补充：Grab 前未成交不属于 Worker 履约情况，Service Fee 随 Job
+ * 价格一起退还）。
  */
 export function refundEntriesForJob(
   job: Job,

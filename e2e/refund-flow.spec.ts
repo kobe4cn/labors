@@ -574,3 +574,98 @@ test("Grab 后取消：取消金额卡先显示 Job 价格退款处理中 → �
   // 再推进不重复退款：同一分录不会派发第二次。
   await expectNoFurtherRefunds(paid.paymentIntent, refunds, advancedAfter);
 });
+
+test("按资金来源拆退（#2090）：取消后退款分录只有 gateway_refund_parts——某笔 PI 还没退时显示 Refund processing（差额），各分录 parts 合计满额后显示 Refunded、没有 Refund processing", async ({
+  page,
+}) => {
+  // 有 Top-up 的单在 e2e 里造不出来（加价要真实网关）：取消后直接按派发
+  // 规则的写法往 gateway_refund_parts 落记录，模拟「首次付款 + 一笔
+  // Top-up」两笔 PaymentIntent 各退一部分（parts 只在网关退款成功后才
+  // 写，有一行就是一笔已退）。本用例不推进调度，退款请求不经过桩。
+  const job = await publishE2eJob(
+    "requester-1",
+    "E2E refund by funding source job",
+  );
+  const paid = await paidIntentOf(job.id);
+  const topUpIntent = `pi_e2e_topup_${job.id}`;
+
+  await openJobDetailFromMyJobs(page, job);
+  const cancelButton = page.getByRole("button", { name: "Cancel job" });
+  await expect(cancelButton).toHaveCount(1);
+  await cancelButton.click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("heading", { name: "Cancel this job" }),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel job" }).click();
+  const processingHeading = page.getByRole("heading", {
+    name: "Refund processing",
+    exact: true,
+  });
+  const refundedHeading = page.getByRole("heading", {
+    name: "Refunded",
+    exact: true,
+  });
+  await expect(processingHeading).toHaveCount(1);
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+
+  const ledger = await repo.listLedgerEntries();
+  const securedRefund = refundEntryOf(ledger, job.id, "Refund Secured Amount");
+  const feeRefund = refundEntryOf(ledger, job.id, "Refund Service Fee");
+  const part = (
+    entry: LedgerEntry,
+    paymentIntentId: string,
+    amount: number,
+  ) =>
+    repo.recordGatewayRefundPart({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId,
+      amount,
+      reference: `re_e2e_${entry.id}_${paymentIntentId}`,
+      createdAt: new Date(),
+    });
+
+  // 部分拆退：Job 价格那条只退了 Top-up 那笔（4000），首次付款那笔还没退；
+  // Service Fee 那条两笔都退完。价格和 Service Fee 各自和自己的分录比。
+  const topUpShare = 4000;
+  expect(securedRefund.amount).toBeGreaterThan(topUpShare);
+  await part(securedRefund, topUpIntent, topUpShare);
+  await part(feeRefund, topUpIntent, 100);
+  await part(feeRefund, paid.paymentIntent, feeRefund.amount - 100);
+  await page.reload();
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+  await expect(refundedHeading).toHaveCount(1);
+  await expect(processingHeading).toHaveCount(1);
+  const refundedCard = refundedHeading.locator("..");
+  await expect(
+    refundedCard.getByText("Job price", { exact: true }).locator(".."),
+  ).toContainText(nzd(topUpShare));
+  await expect(
+    refundedCard.getByText("Service Fee", { exact: true }).locator(".."),
+  ).toContainText(nzd(feeRefund.amount));
+  const processingCard = processingHeading.locator("..");
+  await expect(
+    processingCard.getByText("Job price", { exact: true }).locator(".."),
+  ).toContainText(nzd(securedRefund.amount - topUpShare));
+  await expect(processingCard.getByText("Service Fee", { exact: true })).toHaveCount(0);
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-flow-2090-1-parts-partial-processing-desktop-en.png",
+  );
+
+  // 首次付款那笔也退了：两条分录 parts 合计都满额 → 只剩 Refunded。
+  await part(
+    securedRefund,
+    paid.paymentIntent,
+    securedRefund.amount - topUpShare,
+  );
+  await page.reload();
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+  await expectRefundCardRows(page, securedRefund, feeRefund);
+  await expect(processingHeading).toHaveCount(0);
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-flow-2090-2-parts-full-refunded-desktop-en.png",
+  );
+});
