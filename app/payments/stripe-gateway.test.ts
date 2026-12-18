@@ -21,7 +21,10 @@ import Stripe from "stripe";
 
 import type { PublishJobInput } from "../core/marketplace";
 import { createMarketplace } from "../core/marketplace";
-import { paymentGatewayContract } from "../core/payment-gateway-contract";
+import {
+  paymentGatewayContract,
+  pollUntil,
+} from "../core/payment-gateway-contract";
 import {
   GatewayIdempotencyConflictError,
   RefundAlreadyCompletedError,
@@ -49,7 +52,9 @@ const secretKey = process.env.STRIPE_SECRET_KEY;
 /**
  * sandbox 两组的超时（#1561）：走真实 Stripe 网络，一条用例会连发好几次
  * 请求（部分退款重放那条实测约 3.5 秒），默认的 5 秒在网络慢时会误报超时。
- * 设在 describe 上，paymentGatewayContract 里嵌套的用例继承同一个值。
+ * 设在 describe 上，paymentGatewayContract 里嵌套的用例继承同一个值；
+ * describe 的 { timeout } 管不到 hook（hook 默认 10 秒），make() 的
+ * beforeEach 经契约的 hookTimeoutMs 一起放宽（#2127）。
  */
 const SANDBOX_TEST_TIMEOUT_MS = 30_000;
 
@@ -1554,23 +1559,21 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
     },
     // #1986：等 PaymentIntent Search 把这条意图已成功的状态变成按
     // metadata.jobId 可查（可查有约 1 分钟延迟）。等到「按 Job 能查到
-    // 这条且已是 succeeded」才返回；一直查不到就抛错让用例失败，
-    // 不静默等到超时。
+    // 这条且已是 succeeded」才返回；一直查不到由 pollUntil 抛错让用例
+    // 失败，不静默等到超时。
     waitForPaymentIntentSearch: async (jobId, intentId) => {
-      for (let attempt = 0; attempt < 30; attempt++) {
+      await pollUntil(async () => {
         const page = await stripe().paymentIntents.search({
           query: `metadata['jobId']:'${jobId}'`,
         });
-        if (
-          page.data.some(
-            (item) => item.id === intentId && item.status === "succeeded",
-          )
-        ) {
-          return;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 3_000));
-      }
-      throw new Error(`Search 90 秒后仍查不到已成功的意图 ${intentId}`);
+        return page.data.find(
+          (item) => item.id === intentId && item.status === "succeeded",
+        );
+      }, {
+        attempts: 30,
+        intervalMs: 3_000,
+        label: `Search 查不到已成功的意图 ${intentId}`,
+      });
     },
     // #1122 离线扣款结果用的测试卡（Stripe 文档的内置测试付款方式，
     // 2026-12 sandbox 实跑核实）：
@@ -1608,9 +1611,17 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
       return { customerId, paymentMethodId: paymentMethod.id };
     },
     // #1474：用 SDK 把网关上这笔退款读回来，取 metadata.ledgerEntryId；
-    // 没写这个键时 Stripe 回空对象，读出 undefined
-    refundLedgerEntryId: async (reference) =>
-      (await stripe().refunds.retrieve(reference)).metadata?.ledgerEntryId,
+    // 没写这个键时 Stripe 回空对象，读出 undefined。空串在发请求之前
+    // 挡下（#2127）：SDK 会把空串当列表接口（GET /v1/refunds/）请求，
+    // 返回的列表对象读不出 metadata，handle 回 undefined，「找不到抛错」
+    // 的口径对空串失效
+    refundLedgerEntryId: async (reference) => {
+      if (reference === "") {
+        throw new Error("refundLedgerEntryId：reference 是空串，按找不到抛错");
+      }
+      return (await stripe().refunds.retrieve(reference)).metadata
+        ?.ledgerEntryId;
+    },
     // #2091：网关外退款造数——用 SDK 直接 create，平台 refund() 不经过
     // 它（没有幂等键和 metadata），等价于 Stripe 后台手工退。sandbox 里
     // 退款立即 succeeded；不是的话抛错，别让用例拿假数据空过。
@@ -1634,7 +1645,7 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
         status: "succeeded",
       };
     },
-  }));
+  }), { hookTimeoutMs: SANDBOX_TEST_TIMEOUT_MS });
 
   // Stripe 特有的结构断言（#23 验收 7）：端口看不到这些字段，
   // 用 SDK 把 PaymentIntent 读回来逐项核对——平台是收款方

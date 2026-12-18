@@ -1,12 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Cents } from "./money";
-import { SetupIntentNotFoundError } from "./ports";
+import { GatewayIdempotencyConflictError, SetupIntentNotFoundError } from "./ports";
 import type {
   GatewayRefundInfo,
   GatewayRefundStatus,
   PaymentGateway,
-  PaymentIntentInfo,
   SavedPaymentMethod,
 } from "./ports";
 
@@ -95,8 +94,10 @@ export interface PaymentGatewayHandle {
    * 按退款 reference 读回网关侧这笔退款的 metadata.ledgerEntryId（#1474）；
    * 网关上这笔退款没有这个键时返回 undefined，网关上找不到这个 reference
    * 对应的退款时抛错——找不到也回 undefined 的话，「传 null」那条用例在
-   * reference 传错时空过（#1561）。Fake 从退款记录里取，Stripe 用 SDK
-   * retrieve（不存在的 id 由 SDK 抛错）。
+   * reference 传错时空过（#1561）。空串同样按「找不到」抛错（#2127：
+   * Stripe 的 handle 不挡的话，SDK 会把空串当列表接口请求，读回
+   * undefined，空过）。Fake 从退款记录里取，Stripe 用 SDK retrieve
+   * （不存在的 id 由 SDK 抛错，空串在发请求之前挡下）。
    */
   refundLedgerEntryId(reference: string): Promise<string | undefined>;
   /**
@@ -125,9 +126,42 @@ export interface PaymentGatewayHandle {
   ): Promise<GatewayRefundInfo>;
 }
 
+/**
+ * Search 类断言的共用轮询（#2127）：有次数上限（attempts）和时间上限
+ * （attempts × intervalMs），到上限还没等到就抛错让用例失败，不静默耗
+ * 到用例自己的超时。fn 返回 undefined 表示还没等到；第一轮就拿到
+ * （Fake 当场可查）不等待。Stripe 的 sandbox handle 与契约用例共用。
+ */
+export async function pollUntil<T>(
+  fn: () => Promise<T | undefined>,
+  options: { attempts: number; intervalMs: number; label: string },
+): Promise<T> {
+  for (let attempt = 0; attempt < options.attempts; attempt++) {
+    const found = await fn();
+    if (found !== undefined) {
+      return found;
+    }
+    if (attempt < options.attempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, options.intervalMs));
+    }
+  }
+  throw new Error(
+    `${options.label}：${options.attempts} 次轮询（约 ${
+      (options.attempts * options.intervalMs) / 1000
+    } 秒）后仍没等到`,
+  );
+}
+
+/**
+ * @param options.hookTimeoutMs 传给 beforeEach（make）的 hook 超时：
+ *   describe 上的 { timeout } 只管用例，管不到 hook，hook 默认还是
+ *   10 秒（#2127）；走真实网络的实现（Stripe sandbox）把它放宽到和
+ *   用例一致的值。内存实现不用传。
+ */
 export function paymentGatewayContract(
   name: string,
   make: () => Promise<PaymentGatewayHandle>,
+  options?: { hookTimeoutMs?: number },
 ): void {
   describe(name, () => {
     let gateway: PaymentGateway;
@@ -151,7 +185,7 @@ export function paymentGatewayContract(
       refundLedgerEntryId = handle.refundLedgerEntryId;
       seedExternalRefund = handle.seedExternalRefund;
       seedRefundWithStatus = handle.seedRefundWithStatus;
-    });
+    }, options?.hookTimeoutMs);
 
     it("createPaymentIntent 返回入参的 jobId 与金额，初始 requires_payment_method，clientSecret 以 id 开头；getPaymentIntent 读回同一条", async () => {
       const jobId = `job-${crypto.randomUUID()}`;
@@ -226,6 +260,73 @@ export function paymentGatewayContract(
       expect(firstAgain.id).toBe(first.id);
     });
 
+    // #2127：Fake 内部给 Top-up 的意图记 topUpId（去重、兜底查询按它
+    // 跳过 Top-up 的意图），但端口返回值必须和 Stripe 同形——多带一个
+    // 内部字段，调用方写出的就是只在 Fake 上跑得通的代码。创建与读回的
+    // 每条返回路径都用 toEqual 锁键集合（toMatchObject 测不出多出来的
+    // 字段）。
+    it("createPaymentIntent / createTopUpPaymentIntent / getPaymentIntent 返回的意图只有端口字段，不带网关内部字段（#2127）", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const topUpId = `topup-${crypto.randomUUID()}`;
+      const shape = {
+        id: expect.any(String),
+        jobId,
+        amount: 1_200,
+        status: "requires_payment_method" as const,
+        clientSecret: expect.any(String),
+      };
+
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 1_200,
+      });
+      expect(intent).toEqual(shape);
+      // 幂等重放走的是另一条返回路径，形状同锁
+      const replay = await gateway.createPaymentIntent({
+        jobId,
+        amount: 1_200,
+      });
+      expect(replay).toEqual(shape);
+
+      const topUp = await gateway.createTopUpPaymentIntent({
+        jobId,
+        topUpId,
+        amount: 1_200,
+      });
+      expect(topUp).toEqual({ ...shape, id: topUp.id });
+      const topUpReplay = await gateway.createTopUpPaymentIntent({
+        jobId,
+        topUpId,
+        amount: 1_200,
+      });
+      expect(topUpReplay).toEqual({ ...shape, id: topUp.id });
+
+      const read = await gateway.getPaymentIntent(topUp.id);
+      expect(read).toEqual({ ...shape, id: topUp.id });
+    });
+
+    // #2127：Stripe 的幂等键是 topup:<topUpId>，同一个 topUpId 换了参数
+    // （金额、jobId）就是幂等冲突；Fake 同口径抛错，不能拿旧意图静默顶回。
+    it("createTopUpPaymentIntent：同一个 topUpId 换了 jobId 再创建，抛 GatewayIdempotencyConflictError", async () => {
+      const topUpId = `topup-${crypto.randomUUID()}`;
+
+      await gateway.createTopUpPaymentIntent({
+        jobId: `job-${crypto.randomUUID()}`,
+        topUpId,
+        amount: 1_200,
+      });
+
+      const error: unknown = await gateway
+        .createTopUpPaymentIntent({
+          jobId: `job-${crypto.randomUUID()}`,
+          topUpId,
+          amount: 1_200,
+        })
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(GatewayIdempotencyConflictError);
+    });
+
     it("succeed 后 getPaymentIntent 报告 succeeded，id、jobId、金额不变", async () => {
       const jobId = `job-${crypto.randomUUID()}`;
       const intent = await gateway.createPaymentIntent({
@@ -280,8 +381,9 @@ export function paymentGatewayContract(
 
     // #1033 的兜底对账查询：付款记录还没落到 intent id 时按 Job 找回
     // 已扣款的意图。Stripe 走 Search API，数据可查有约 1 分钟延迟——
-    // succeed 后轮询等它可查（用例超时放宽到 120s）；Fake 立即可见，
-    // 第一轮就返回不会真等。
+    // succeed 后用共用的 pollUntil 等它可查（有次数与时间上限，超上限
+    // 抛错，用例超时放宽到 120s 兜住轮询窗口）；Fake 立即可见，第一轮
+    // 就返回不会真等。
     it("findSucceededPaymentIntentByJob：意图未成功时 undefined，succeed 后按 Job 找回同一条", async () => {
       const jobId = `job-${crypto.randomUUID()}`;
       const intent = await gateway.createPaymentIntent({
@@ -293,17 +395,18 @@ export function paymentGatewayContract(
 
       await succeed(intent.id);
 
-      let found: PaymentIntentInfo | undefined;
-      for (let attempt = 0; attempt < 30 && found === undefined; attempt++) {
-        found = await gateway.findSucceededPaymentIntentByJob(jobId);
-        if (found === undefined) {
-          await new Promise((resolve) => setTimeout(resolve, 3_000));
-        }
-      }
-      expect(found?.id).toBe(intent.id);
-      expect(found?.jobId).toBe(jobId);
-      expect(found?.amount).toBe(6_000);
-      expect(found?.status).toBe("succeeded");
+      const found = await pollUntil(
+        () => gateway.findSucceededPaymentIntentByJob(jobId),
+        {
+          attempts: 30,
+          intervalMs: 3_000,
+          label: `findSucceededPaymentIntentByJob：已成功的意图 ${intent.id}`,
+        },
+      );
+      expect(found.id).toBe(intent.id);
+      expect(found.jobId).toBe(jobId);
+      expect(found.amount).toBe(6_000);
+      expect(found.status).toBe("succeeded");
     }, 120_000);
 
     // #1986：兜底对账只找回首次付款，带 topUpId 的意图成功了也不算——
@@ -409,6 +512,14 @@ export function paymentGatewayContract(
       });
 
       expect(await refundLedgerEntryId(reference)).toBeUndefined();
+    });
+
+    // #2127：reference 是空串统一按「找不到」抛错，不回 undefined。Stripe
+    // 的 handle 不挡的话，SDK 会把空串当列表接口（GET /v1/refunds/）请求，
+    // 返回的列表对象读不出 metadata，handle 回 undefined，「找不到抛错」
+    // 的口径对空串失效。
+    it("refundLedgerEntryId：reference 是空串按「找不到」抛错，不回 undefined（#2127）", async () => {
+      await expect(refundLedgerEntryId("")).rejects.toThrow();
     });
 
     // #2091：getRefund 按退款号取退款，退款对账的读侧。refund() 发出的
