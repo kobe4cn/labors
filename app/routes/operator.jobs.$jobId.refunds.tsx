@@ -99,7 +99,9 @@ type RefundRegistrationFormResult = {
 
 /** actionData 过了序列化，error 只能当 string 读：字典外的值（正常不
  *  会出现）回落到无提示，不让页面 500（同 operator.recoveries #226）。 */
-function formResultOf(actionData: unknown): RefundRegistrationFormResult | undefined {
+function formResultOf(
+  actionData: unknown,
+): RefundRegistrationFormResult | undefined {
   if (typeof actionData !== "object" || actionData === null) {
     return undefined;
   }
@@ -145,7 +147,10 @@ export async function action({ request, params }: Route.ActionArgs) {
   );
   if ("error" in reason) {
     return data(
-      { error: reason.error, field: "reason" } satisfies RefundRegistrationFormResult,
+      {
+        error: reason.error,
+        field: "reason",
+      } satisfies RefundRegistrationFormResult,
       { status: 400 },
     );
   }
@@ -203,7 +208,12 @@ export async function action({ request, params }: Route.ActionArgs) {
 export function meta({ loaderData }: Route.MetaArgs) {
   // 404 / 403 时框架不走本模块的 meta，loaderData 回退默认语言 en。
   return [
-    { title: t(loaderData?.lang ?? "en", "operator.refundRegistration.metaTitle") },
+    {
+      title: t(
+        loaderData?.lang ?? "en",
+        "operator.refundRegistration.metaTitle",
+      ),
+    },
   ];
 }
 
@@ -251,7 +261,10 @@ function formErrorMessage(
     case "required":
       return t(lang, "operator.refundRegistration.form.reasonRequired");
     case "invalidCharacters":
-      return t(lang, "operator.refundRegistration.form.reasonInvalidCharacters");
+      return t(
+        lang,
+        "operator.refundRegistration.form.reasonInvalidCharacters",
+      );
     case "tooLong":
       return t(lang, "operator.refundRegistration.form.reasonTooLong");
   }
@@ -553,7 +566,10 @@ export default function OperatorRefundRegistrationPage() {
             {t(lang, "operator.refundRegistration.form.title")}
           </CardTitle>
           <div className="mt-3">
+            {/* key：换一条分录就换一个表单实例，上一条的错误提示和已填的
+                退款号不串到下一条（#2160 代理验收）。 */}
             <RegistrationForm
+              key={selected.id}
               entry={selected}
               lang={lang}
               onDone={() => {

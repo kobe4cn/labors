@@ -9584,9 +9584,14 @@ test.describe.serial("主链路", () => {
       `/operator/jobs/${jobId}/refunds`,
     );
     await entry.click();
-    await expect(page).toHaveURL(new RegExp(`/operator/jobs/${jobId}/refunds$`));
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/jobs/${jobId}/refunds$`),
+    );
     await expect(
-      page.getByRole("heading", { level: 2, name: "External refund registration" }),
+      page.getByRole("heading", {
+        level: 2,
+        name: "External refund registration",
+      }),
     ).toBeVisible();
 
     const rows = page.getByRole("main").locator("tbody tr");

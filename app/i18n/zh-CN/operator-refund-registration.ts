@@ -4,10 +4,7 @@ import type enOperatorRefundRegistration from "../en/operator-refund-registratio
 // 约定：网关外退款是财务在支付网关后台手工退的款（ADR 0006）。整单退款
 // 在账本里记两条分录（工单价格一条、平台服务费一条，#2139），文案里要把
 // 「按分录逐条退款、金额必须等于分录」讲清楚，避免整单金额一次退掉。
-const zhCN: Record<
-  keyof typeof enOperatorRefundRegistration,
-  string
-> = {
+const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   "operator.refundRegistration.metaTitle": "网关外退款登记 · Labors",
   "operator.refundRegistration.title": "网关外退款登记",
   "operator.refundRegistration.description":
@@ -44,7 +41,8 @@ const zhCN: Record<
   "operator.refundRegistration.success": "登记成功",
   // 错误文案按 core 的错误码取固定话术：不回显用户输入和网关原文。
   "operator.refundRegistration.error.unconfirmed": "请先确认登记再提交。",
-  "operator.refundRegistration.error.invalidInput": "请求不合法。请刷新后重试。",
+  "operator.refundRegistration.error.invalidInput":
+    "请求不合法。请刷新后重试。",
   "operator.refundRegistration.error.invalidRefundId":
     "退款号必须是 re_ 开头，后面是字母、数字或下划线。",
   "operator.refundRegistration.error.refundNotFound":

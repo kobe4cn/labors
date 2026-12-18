@@ -7209,7 +7209,12 @@ export function repositoryContract(
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
           },
-          { id: fee.id, amount: 500, at: REGISTERED_AT, memo: "Refund Service Fee" },
+          {
+            id: fee.id,
+            amount: 500,
+            at: REGISTERED_AT,
+            memo: "Refund Service Fee",
+          },
         ]);
         expect(await repo.listRegistrableRefundEntries("job-3")).toEqual([]);
       });

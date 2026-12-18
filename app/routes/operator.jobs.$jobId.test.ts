@@ -290,7 +290,10 @@ describe("/operator/jobs/:jobId loader：权限门禁", () => {
         role: "operator",
       });
       const { commitLogin } = await import("../auth/session.server");
-      const cookie = await commitLogin(new Request("http://x/"), "operator-none");
+      const cookie = await commitLogin(
+        new Request("http://x/"),
+        "operator-none",
+      );
 
       const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 

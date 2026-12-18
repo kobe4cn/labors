@@ -2,7 +2,8 @@
 // page (operator.refundRegistration.*, #2094). Key sets across languages are
 // kept identical via Record<keyof typeof en, string> in the zh-CN file.
 export default {
-  "operator.refundRegistration.metaTitle": "External refund registration · Labors",
+  "operator.refundRegistration.metaTitle":
+    "External refund registration · Labors",
   "operator.refundRegistration.title": "External refund registration",
   "operator.refundRegistration.description":
     "Ledger refund entries of this job that have no gateway record yet. Register each one by its Stripe refund id.",
@@ -44,7 +45,8 @@ export default {
   // user input and gateway messages are never echoed back.
   "operator.refundRegistration.error.unconfirmed":
     "Confirm the registration before submitting.",
-  "operator.refundRegistration.error.invalidInput": "Invalid request. Refresh and try again.",
+  "operator.refundRegistration.error.invalidInput":
+    "Invalid request. Refresh and try again.",
   "operator.refundRegistration.error.invalidRefundId":
     "The refund id must look like re_, followed by letters, digits or underscores.",
   "operator.refundRegistration.error.refundNotFound":

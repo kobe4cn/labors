@@ -202,9 +202,7 @@ async function setupPaidJob(requesterId = "requester-1") {
     categoryId: "plumbing",
     timeWindow: { start: START, end: END },
   });
-  const intent = payments.paymentIntents.find(
-    (item) => item.jobId === job.id,
-  );
+  const intent = payments.paymentIntents.find((item) => item.jobId === job.id);
   if (intent === undefined) {
     throw new Error(`payment intent for job ${job.id} not found`);
   }
@@ -216,7 +214,12 @@ async function setupPaidJob(requesterId = "requester-1") {
  * refund-registration.test.ts）：listRegistrableRefundEntries 认的形状。 */
 function appendRefundEntry(
   jobId: string,
-  overrides: { from?: string; to?: string; amount?: number; memo?: string } = {},
+  overrides: {
+    from?: string;
+    to?: string;
+    amount?: number;
+    memo?: string;
+  } = {},
 ) {
   return state.repo!.appendLedgerEntry({
     at: NOW,
@@ -300,9 +303,7 @@ describe("/operator/jobs/:jobId/refunds loader：财务门禁", () => {
     const { route } = await loadRoutes();
     const { jobId } = await setupPaidJob();
 
-    const caught = await catchThrown(() =>
-      route.loader(loaderArgs(jobId)),
-    );
+    const caught = await catchThrown(() => route.loader(loaderArgs(jobId)));
 
     expect(caught).toBeInstanceOf(Response);
     const response = caught as Response;
@@ -358,9 +359,9 @@ describe("/operator/jobs/:jobId/refunds loader：财务门禁", () => {
   // 权限列脏值：绕过 createUser 的 fail-closed 校验，让 getUser 返回脏值
   // （模拟库里已有的脏数据）。requireOperator 必须严格比较 "finance"。
   it.each([
-    ["\"Finance\"（大小写不对）", "Finance"],
-    ["\" finance \"（带空白）", " finance "],
-    ["\"admin\"（非法值）", "admin"],
+    ['"Finance"（大小写不对）', "Finance"],
+    ['" finance "（带空白）', " finance "],
+    ['"admin"（非法值）', "admin"],
     ["null（空值）", null],
   ])("权限列为 %s 的 Operator：403", async (_label, permission) => {
     const { route } = await loadRoutes();
@@ -499,11 +500,9 @@ describe("/operator/jobs/:jobId/refunds action：门禁", () => {
     await withoutWrite(async () => {
       const caught = await catchThrown(() =>
         route.action(
-          actionArgs(
-            jobId,
-            refundForm({ ledgerEntryId: entryId }),
-            { Cookie: cookie },
-          ),
+          actionArgs(jobId, refundForm({ ledgerEntryId: entryId }), {
+            Cookie: cookie,
+          }),
         ),
       );
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
@@ -542,7 +541,10 @@ describe("/operator/jobs/:jobId/refunds action：门禁", () => {
   // 所以这里专门提交坏表单——门禁漏掉时会拿到 400 而不是 403。
   it.each(
     [
-      ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+      [
+        "Worker",
+        () => createUserAndLogin("worker-1", "+64210000002", "worker"),
+      ],
       [
         "Requester",
         () => createUserAndLogin("requester-1", "+64210000001", "requester"),
@@ -553,8 +555,7 @@ describe("/operator/jobs/:jobId/refunds action：门禁", () => {
         ["缺 confirmed", { dropConfirmed: true }],
         ["空原因", { reason: "" }],
       ].map(
-        ([formLabel, fields]) =>
-          [label, formLabel, login, fields] as const,
+        ([formLabel, fields]) => [label, formLabel, login, fields] as const,
       ),
     ),
   )(
@@ -583,42 +584,47 @@ describe("/operator/jobs/:jobId/refunds action：门禁", () => {
   );
 
   // 权限列脏值（写库路径同样要挡）：requireOperator 必须严格比较 "finance"。
-  it.each([
-    ["\"Finance\"（大小写不对）", "Finance"],
-    ["\" finance \"（带空白）", " finance "],
-    ["\"admin\"（非法值）", "admin"],
-    ["null（空值）", null],
-  ].flatMap(([label, permission]) =>
-    [pageUrl("job-x"), dataUrl("job-x")].map(
-      (url) => [label, url, permission] as const,
+  it.each(
+    [
+      ['"Finance"（大小写不对）', "Finance"],
+      ['" finance "（带空白）', " finance "],
+      ['"admin"（非法值）', "admin"],
+      ["null（空值）", null],
+    ].flatMap(([label, permission]) =>
+      [pageUrl("job-x"), dataUrl("job-x")].map(
+        (url) => [label, url, permission] as const,
+      ),
     ),
-  ))("权限列为 %s 的 Operator POST %s：403，不写库", async (_label, url, permission) => {
-    const { route } = await loadRoutes();
-    const { jobId, entryId } = await seedRegistrable();
-    const cookie = await createOperator("operator-dirty", "+64219941098");
-    const repo = state.repo!;
-    const getUser = repo.getUser.bind(repo);
-    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
-      const user = await getUser(id);
-      return user === undefined
-        ? user
-        : { ...user, operatorPermission: permission as never };
-    });
+  )(
+    "权限列为 %s 的 Operator POST %s：403，不写库",
+    async (_label, url, permission) => {
+      const { route } = await loadRoutes();
+      const { jobId, entryId } = await seedRegistrable();
+      const cookie = await createOperator("operator-dirty", "+64219941098");
+      const repo = state.repo!;
+      const getUser = repo.getUser.bind(repo);
+      vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+        const user = await getUser(id);
+        return user === undefined
+          ? user
+          : { ...user, operatorPermission: permission as never };
+      });
 
-    await withoutWrite(async () => {
-      const caught = await catchThrown(() =>
-        route.action(
-          actionArgs(
-            jobId,
-            refundForm({ ledgerEntryId: entryId }),
-            { Cookie: cookie },
-            { url },
+      await withoutWrite(async () => {
+        const caught = await catchThrown(() =>
+          route.action(
+            actionArgs(
+              jobId,
+              refundForm({ ledgerEntryId: entryId }),
+              { Cookie: cookie },
+              { url },
+            ),
           ),
-        ),
-      );
-      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
-    });
-  });
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      });
+    },
+  );
 
   it("跨站 POST（外站 Origin）：抛出 403，不写库", async () => {
     const { route } = await loadRoutes();
@@ -628,11 +634,10 @@ describe("/operator/jobs/:jobId/refunds action：门禁", () => {
     await withoutWrite(async () => {
       const caught = await catchThrown(() =>
         route.action(
-          actionArgs(
-            jobId,
-            refundForm({ ledgerEntryId: entryId }),
-            { Cookie: cookie, Origin: "http://evil" },
-          ),
+          actionArgs(jobId, refundForm({ ledgerEntryId: entryId }), {
+            Cookie: cookie,
+            Origin: "http://evil",
+          }),
         ),
       );
       expect((caught as Response).status).toBe(403);
@@ -666,11 +671,9 @@ describe("/operator/jobs/:jobId/refunds action：门禁", () => {
     await withoutWrite(async () => {
       const caught = await catchThrown(() =>
         route.action(
-          actionArgs(
-            jobId,
-            refundForm({ ledgerEntryId: entryId }),
-            { Origin: "http://evil" },
-          ),
+          actionArgs(jobId, refundForm({ ledgerEntryId: entryId }), {
+            Origin: "http://evil",
+          }),
         ),
       );
       expect((caught as Response).status).toBe(403);
@@ -713,11 +716,9 @@ describe("/operator/jobs/:jobId/refunds action：confirmed 二次确认门禁", 
 
     await withoutWrite(async () => {
       const result = (await route.action(
-        actionArgs(
-          jobId,
-          refundForm({ ledgerEntryId: entryId, ...fields }),
-          { Cookie: cookie },
-        ),
+        actionArgs(jobId, refundForm({ ledgerEntryId: entryId, ...fields }), {
+          Cookie: cookie,
+        }),
       )) as ActionData;
 
       expect(result.data).toEqual({ error: "unconfirmed" });
@@ -756,11 +757,9 @@ describe("/operator/jobs/:jobId/refunds action：原因的不可信输入", () =
 
     await withoutWrite(async () => {
       const result = (await route.action(
-        actionArgs(
-          jobId,
-          refundForm({ ledgerEntryId: entryId, reason }),
-          { Cookie: cookie },
-        ),
+        actionArgs(jobId, refundForm({ ledgerEntryId: entryId, reason }), {
+          Cookie: cookie,
+        }),
       )) as ActionData;
 
       expect(result.data).toEqual({ error, field: "reason" });
@@ -838,7 +837,10 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
       const result = (await route.action(
         actionArgs(
           jobId,
-          refundForm({ ledgerEntryId: entryId, refundId: "<script>alert(1)</script>" }),
+          refundForm({
+            ledgerEntryId: entryId,
+            refundId: "<script>alert(1)</script>",
+          }),
           { Cookie: cookie },
         ),
       )) as ActionData;
@@ -856,8 +858,7 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
     const { jobId, entryId } = await seedRegistrable();
     const cookie = await financeCookie();
     const pendingId = seedGatewayRefund(
-      state.gateway!.paymentIntents.find((item) => item.jobId === jobId)!
-        .id,
+      state.gateway!.paymentIntents.find((item) => item.jobId === jobId)!.id,
       10_000,
       "pending",
     );
@@ -910,8 +911,7 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
     const { jobId, entryId } = await seedRegistrable();
     const cookie = await financeCookie();
     const shortId = seedGatewayRefund(
-      state.gateway!.paymentIntents.find((item) => item.jobId === jobId)!
-        .id,
+      state.gateway!.paymentIntents.find((item) => item.jobId === jobId)!.id,
       9_999,
     );
 
@@ -947,9 +947,27 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
 
     await withoutWrite(async () => {
       const result = (await route.action(
+        actionArgs(jobId, refundForm({ ledgerEntryId: "ledger-forged" }), {
+          Cookie: cookie,
+        }),
+      )) as ActionData;
+
+      expect(result.data).toEqual({ error: "entryNotRegistrable" });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
+  it("URL 是 Job B、表单带 Job A 真实存在的分录和退款号：409 entryNotRegistrable，不写库（#2160 代理验收补充）", async () => {
+    const { route } = await loadRoutes();
+    const a = await seedRegistrable();
+    const b = await seedRegistrable();
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
         actionArgs(
-          jobId,
-          refundForm({ ledgerEntryId: "ledger-forged" }),
+          b.jobId,
+          refundForm({ ledgerEntryId: a.entryId, refundId: a.refundId }),
           { Cookie: cookie },
         ),
       )) as ActionData;
@@ -969,11 +987,9 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
 
     await withoutWrite(async () => {
       const result = (await route.action(
-        actionArgs(
-          jobId,
-          refundForm({ ledgerEntryId: entryId }),
-          { Cookie: cookie },
-        ),
+        actionArgs(jobId, refundForm({ ledgerEntryId: entryId }), {
+          Cookie: cookie,
+        }),
       )) as ActionData;
 
       expect(result.data).toEqual({ error: "gatewayUnavailable" });
@@ -989,11 +1005,9 @@ describe("/operator/jobs/:jobId/refunds action：登记成功与重复登记", (
     const cookie = await financeCookie();
 
     const result = (await route.action(
-      actionArgs(
-        jobId,
-        refundForm({ ledgerEntryId: entryId, refundId }),
-        { Cookie: cookie },
-      ),
+      actionArgs(jobId, refundForm({ ledgerEntryId: entryId, refundId }), {
+        Cookie: cookie,
+      }),
     )) as ActionData;
     expect(result.data).toBeNull();
 
@@ -1022,9 +1036,7 @@ describe("/operator/jobs/:jobId/refunds action：登记成功与重复登记", (
 
     // 分录从列表消失（loader 重新口径后不再返回它）。
     const { route: fresh } = await loadRoutes();
-    const data = await fresh.loader(
-      loaderArgs(jobId, { Cookie: cookie }),
-    );
+    const data = await fresh.loader(loaderArgs(jobId, { Cookie: cookie }));
     expect(data.entries).toEqual([]);
   });
 
@@ -1037,21 +1049,17 @@ describe("/operator/jobs/:jobId/refunds action：登记成功与重复登记", (
     const cookie = await financeCookie();
 
     const firstResult = (await route.action(
-      actionArgs(
-        jobId,
-        refundForm({ ledgerEntryId: first.id, refundId }),
-        { Cookie: cookie },
-      ),
+      actionArgs(jobId, refundForm({ ledgerEntryId: first.id, refundId }), {
+        Cookie: cookie,
+      }),
     )) as ActionData;
     expect(firstResult.data).toBeNull();
 
     await withoutWrite(async () => {
       const result = (await route.action(
-        actionArgs(
-          jobId,
-          refundForm({ ledgerEntryId: second.id, refundId }),
-          { Cookie: cookie },
-        ),
+        actionArgs(jobId, refundForm({ ledgerEntryId: second.id, refundId }), {
+          Cookie: cookie,
+        }),
       )) as ActionData;
 
       expect(result.data).toEqual({ error: "duplicateRefundId" });
