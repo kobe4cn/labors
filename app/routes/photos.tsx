@@ -9,9 +9,8 @@
 // （#658，disputes.photoRefs）与质保期 Dispute 的说明照片（#1335，
 // warranty_disputes.photoRefs，#432 decided 第 5 条）都按对应
 // Assignment 的同一份 canViewAssignmentNow 放行；Worker Credential 的
-// 证件照片（#496，
-// worker_credentials.photoRef）只给 Operator（general / finance 两档
-// 都放：审核 Credential 归普通运营），上传照片的 Worker 本人、别的
+// 证件照片（#496，worker_credentials.photoRef）只给 Operator
+//（general / finance 两档都放：审核 Credential 归普通运营），上传照片的 Worker 本人、别的
 // Worker、Requester 一律 404（#14 决定 4）。打回照片与返工前的历史
 // 完工照片也放行：#238 的产品决定，推翻 #49 决定 B1 中「打回照片不
 // 放行」那一句，历史完工照片靠打回时快照的 evidencePhotoRefs 保留
