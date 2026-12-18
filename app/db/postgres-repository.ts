@@ -40,6 +40,7 @@ import type {
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   Job,
+  JobFundingSource,
   JobPayment,
   NewJob,
   NewPayoutBatchLine,
@@ -1840,6 +1841,96 @@ export class PostgresRepository implements Repository {
       } else {
         list.push(topUp);
       }
+    }
+    return grouped;
+  }
+
+  async getJobFundingSources(
+    jobIds: readonly string[],
+  ): Promise<Map<string, JobFundingSource[]>> {
+    // 同 getTopUpsByJobIds（#325 / #1101）：非法 id 先滤掉再去重，整理后
+    // 为空直接返回空 Map、不发 SQL。固定 4 条查询，不按 Job 循环。
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) {
+      return new Map();
+    }
+    // 首次付款只认 succeeded 且落了 PI 的（PI 是空的不算资金来源）；
+    // Top-up 只认 applied 且落了 PI 的（pending 没收到钱、void 不生效、
+    // refunded 的钱已退回，都不能再往上退）。
+    const [paymentRows, topUpRows, refundRows, partRows] = await Promise.all([
+      this.db
+        .select()
+        .from(schema.jobPayments)
+        .where(
+          and(
+            inArray(schema.jobPayments.jobId, plausible),
+            eq(schema.jobPayments.status, "succeeded"),
+            isNotNull(schema.jobPayments.paymentIntentId),
+          ),
+        ),
+      this.db
+        .select()
+        .from(schema.topUps)
+        .where(
+          and(
+            inArray(schema.topUps.jobId, plausible),
+            eq(schema.topUps.status, "applied"),
+            isNotNull(schema.topUps.paymentIntentId),
+          ),
+        )
+        // 排序即契约（见端口注释）：最新的 Top-up 在前；updated_at 只
+        // 到毫秒、同毫秒时按 seq 新→旧兜底（seq 是插入顺序）。
+        .orderBy(desc(schema.topUps.updatedAt), desc(schema.topUps.seq)),
+      this.db
+        .select()
+        .from(schema.gatewayRefunds)
+        .where(inArray(schema.gatewayRefunds.jobId, plausible)),
+      this.db
+        .select()
+        .from(schema.gatewayRefundParts)
+        .where(inArray(schema.gatewayRefundParts.jobId, plausible)),
+    ]);
+    // 已退金额按 PI 汇总：两张表都只记「这笔 PI 退了多少」，一个 PI 可
+    // 以两边都有（一条分录封顶后退一部分、拆分退剩下的，#1036、#2042）。
+    const refundedByPi = new Map<string, number>();
+    for (const row of [...refundRows, ...partRows]) {
+      refundedByPi.set(
+        row.paymentIntentId,
+        (refundedByPi.get(row.paymentIntentId) ?? 0) + row.amount,
+      );
+    }
+    const grouped = new Map<string, JobFundingSource[]>();
+    const push = (jobId: string, source: JobFundingSource) => {
+      const list = grouped.get(jobId);
+      if (list === undefined) {
+        grouped.set(jobId, [source]);
+      } else {
+        list.push(source);
+      }
+    };
+    // Top-up 先放（查询已按新→旧排好），首次付款统一放每个 Job 的最后。
+    for (const row of topUpRows) {
+      const paymentIntentId = row.paymentIntentId;
+      if (paymentIntentId === null) continue;
+      push(row.jobId, {
+        kind: "top_up",
+        topUpId: row.id,
+        paymentIntentId,
+        amount: row.amount + row.fee,
+        effectiveAt: row.updatedAt,
+        refunded: refundedByPi.get(paymentIntentId) ?? 0,
+      });
+    }
+    for (const row of paymentRows) {
+      const paymentIntentId = row.paymentIntentId;
+      if (paymentIntentId === null) continue;
+      push(row.jobId, {
+        kind: "initial_payment",
+        paymentIntentId,
+        amount: row.price + row.fee,
+        effectiveAt: row.createdAt,
+        refunded: refundedByPi.get(paymentIntentId) ?? 0,
+      });
     }
     return grouped;
   }

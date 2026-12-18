@@ -12,6 +12,7 @@ import {
 import type {
   CategorySnapshot,
   Job,
+  JobFundingSource,
   JobPayment,
   JobRepository,
   NewJob,
@@ -440,6 +441,87 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       } else {
         list.push(copyTopUp(topUp));
       }
+    }
+    return grouped;
+  }
+
+  async getJobFundingSources(
+    jobIds: readonly string[],
+  ): Promise<Map<string, JobFundingSource[]>> {
+    // 契约同 PG 实现：非法 id 按查无处理，整理后为空不遍历（对齐「不
+    // 发 SQL」）；这里天然一次遍历出全部结果。
+    const plausible = new Set(jobIds.filter(isPlausibleId));
+    if (plausible.size === 0) {
+      return new Map();
+    }
+    // 已退金额按 PI 汇总：gatewayRefunds（key 是分录 id）与
+    // gatewayRefundParts（key 是分录 id + NUL + PI id）都按值遍历。
+    const refundedByPi = new Map<string, number>();
+    for (const refund of this.gatewayRefunds.values()) {
+      if (!plausible.has(refund.jobId)) continue;
+      refundedByPi.set(
+        refund.paymentIntentId,
+        (refundedByPi.get(refund.paymentIntentId) ?? 0) + refund.amount,
+      );
+    }
+    for (const part of this.gatewayRefundParts.values()) {
+      if (!plausible.has(part.jobId)) continue;
+      refundedByPi.set(
+        part.paymentIntentId,
+        (refundedByPi.get(part.paymentIntentId) ?? 0) + part.amount,
+      );
+    }
+    const grouped = new Map<string, JobFundingSource[]>();
+    const push = (jobId: string, source: JobFundingSource) => {
+      const list = grouped.get(jobId);
+      if (list === undefined) {
+        grouped.set(jobId, [source]);
+      } else {
+        list.push(source);
+      }
+    };
+    // 已 applied 且落了 PI 的 Top-up 在前：按插入顺序遍历、逐条 unshift
+    //（先倒成新→旧），再按 updatedAt 降序稳定排序——同毫秒时保留倒序后
+    // 的插入顺序，对齐 PG 的 ORDER BY updated_at DESC, seq DESC。
+    const appliedTopUps: { topUp: TopUp; paymentIntentId: string }[] = [];
+    for (const topUp of this.topUps.values()) {
+      if (
+        topUp.status === "applied" &&
+        topUp.paymentIntentId !== undefined &&
+        plausible.has(topUp.jobId)
+      ) {
+        appliedTopUps.unshift({ topUp, paymentIntentId: topUp.paymentIntentId });
+      }
+    }
+    appliedTopUps.sort(
+      (a, b) => b.topUp.updatedAt.getTime() - a.topUp.updatedAt.getTime(),
+    );
+    for (const { topUp, paymentIntentId } of appliedTopUps) {
+      push(topUp.jobId, {
+        kind: "top_up",
+        topUpId: topUp.id,
+        paymentIntentId,
+        amount: topUp.amount + topUp.fee,
+        effectiveAt: topUp.updatedAt,
+        refunded: refundedByPi.get(paymentIntentId) ?? 0,
+      });
+    }
+    // 首次付款统一放每个 Job 的最后；succeeded 但没落 PI 的不算来源。
+    for (const payment of this.jobPayments.values()) {
+      if (
+        payment.status !== "succeeded" ||
+        payment.paymentIntentId === undefined ||
+        !plausible.has(payment.jobId)
+      ) {
+        continue;
+      }
+      push(payment.jobId, {
+        kind: "initial_payment",
+        paymentIntentId: payment.paymentIntentId,
+        amount: payment.price + payment.fee,
+        effectiveAt: payment.createdAt,
+        refunded: refundedByPi.get(payment.paymentIntentId) ?? 0,
+      });
     }
     return grouped;
   }

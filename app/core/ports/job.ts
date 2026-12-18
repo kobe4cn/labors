@@ -231,6 +231,30 @@ export interface TopUpFields {
   updatedAt: Date;
 }
 
+/**
+ * 一个 Job 的一笔资金来源（#2043，ADR 0018 退款按资金来源退）：一笔
+ * 实际收过钱的 PaymentIntent——首次付款或一笔已生效的 Top-up——加上
+ * 它上面已退的金额。退款派发按「最新 Top-up 在先、首次付款最后」把
+ * 退款拆到这些来源上。
+ */
+export interface JobFundingSource {
+  /** initial_payment：首次付款（job_payments）；top_up：已 applied 的补付。 */
+  kind: "initial_payment" | "top_up";
+  /** kind=top_up 时有值：这笔补付的 id。 */
+  topUpId?: string;
+  paymentIntentId: string;
+  /** 这笔来源收到的金额（含 Service Fee，ADR 0004）：首次付款是 price + fee，Top-up 是 amount + fee。 */
+  amount: Cents;
+  /**
+   * 生效时间：Top-up 取 updated_at（转 applied 只有
+   * applyTopUpPriceChange 一条路径，它写 updated_at，不另设列）；首次
+   * 付款取付款记录的 createdAt。
+   */
+  effectiveAt: Date;
+  /** 已退的金额：gateway_refunds 与 gateway_refund_parts 记在这笔 PI 上的合计。 */
+  refunded: Cents;
+}
+
 /** 待持久化的 Price Change Top-up（#1985）：id 由 Repository 分配。 */
 export interface NewPriceChangeTopUp {
   /** 这笔 Top-up 所属的 Job。 */
@@ -483,4 +507,19 @@ export interface JobRepository {
     expected: { status: "open"; price: Cents },
     entries: NewLedgerEntry[],
   ): Promise<Job | undefined>;
+  /**
+   * 按一组 jobId 一次查出每个 Job 的资金来源（#2043，ADR 0018）：首次
+   * 付款（succeeded 且有 PI 的 job_payments）加上已 applied 且有 PI 的
+   * Top-up，各带 PI、金额（含 Service Fee）与已退金额。每个 Job 的列
+   * 表按「最新的 Top-up 在前，首次付款在最后」排序：Top-up 按
+   * effectiveAt 新→旧，同一时刻按创建顺序新→旧兜底（PG 的 seq、
+   * InMemory 的插入顺序——updated_at 只到毫秒，两笔可能同毫秒）。没
+   * 有资金来源的 Job（没有付款记录、付款没成功、或都没有 PI）不进
+   * Map，调用方按 `map.get(id) ?? []` 取；不存在的、形状非法的、重复
+   * 的 id 不进结果也不抛错；传空数组（或整理后为空）不查库，直接返
+   * 回空 Map。
+   */
+  getJobFundingSources(
+    jobIds: readonly string[],
+  ): Promise<Map<string, JobFundingSource[]>>;
 }
