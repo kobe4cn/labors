@@ -112,8 +112,9 @@ export default {
     "This Organization doesn't have a payment method on file yet. Please contact an admin.",
   "requester.postJob.orgError.noPaymentMethod.body":
     "Once a payment method is added, you can post under this Organization's name.",
+  // 402 提示不断言扣款结果（#2005）：有没有扣到钱以详情页真实状态为准。
   "requester.postJob.orgError.paymentFailed.title":
-    "We couldn't charge the Organization's payment method, so the Job wasn't posted",
+    "This Job wasn't posted",
   "requester.postJob.orgError.paymentFailed.body":
     "You can try again, or post under your own name.",
   "requester.postJob.error.required": "This field is required.",
