@@ -76,8 +76,7 @@ export interface ExternalRefundRegistration {
  * 网关退款、差额或拆分记录。失败时两张表都不写。
  */
 export type ExternalRefundRegistrationResult =
-  | { ok: true }
-  | { ok: false; reason: "duplicateRefundId" | "alreadyRecorded" };
+  { ok: true } | { ok: false; reason: "duplicateRefundId" | "alreadyRecorded" };
 
 /** 还没有任何网关记录的退款分录（listRegistrableRefundEntries）。 */
 export interface RegistrableRefundEntry {
@@ -141,7 +140,9 @@ export interface LedgerRepository {
    * gateway_refund_parts 里都没有记录。一条 SQL，按账本写入顺序；
    * 非法形状的 jobId 按查无处理、不查库。
    */
-  listRegistrableRefundEntries(jobId: string): Promise<RegistrableRefundEntry[]>;
+  listRegistrableRefundEntries(
+    jobId: string,
+  ): Promise<RegistrableRefundEntry[]>;
   /**
    * 同一事务写一条 additional_bonuses 记录和一条账本条目
    * `BONUS → PAYABLE:<workerId>`（#1017）：任一步失败两者都不留。

@@ -2889,7 +2889,17 @@ export class PostgresRepository implements Repository {
           .from(schema.gatewayRefunds)
           .where(eq(schema.gatewayRefunds.reference, input.refundId))
           .limit(1);
-        if (takenByRegistration.length > 0 || takenByDispatch.length > 0) {
+        // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts
+        const takenBySplit = await tx
+          .select({ id: schema.gatewayRefundParts.ledgerEntryId })
+          .from(schema.gatewayRefundParts)
+          .where(eq(schema.gatewayRefundParts.reference, input.refundId))
+          .limit(1);
+        if (
+          takenByRegistration.length > 0 ||
+          takenByDispatch.length > 0 ||
+          takenBySplit.length > 0
+        ) {
           return { ok: false, reason: "duplicateRefundId" } as const;
         }
         const recorded = await tx.execute(sql`
@@ -2929,7 +2939,10 @@ export class PostgresRepository implements Repository {
       });
     } catch (error) {
       if (
-        isUniqueViolationOn(error, "gateway_refund_registrations_refund_id_unique")
+        isUniqueViolationOn(
+          error,
+          "gateway_refund_registrations_refund_id_unique",
+        )
       ) {
         return { ok: false, reason: "duplicateRefundId" };
       }

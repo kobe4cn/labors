@@ -280,6 +280,10 @@ export class InMemoryLedgerStore implements LedgerRepository {
       ) ||
       [...this.gatewayRefunds.values()].some(
         (record) => record.reference === input.refundId,
+      ) ||
+      // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts
+      [...this.gatewayRefundParts.values()].some(
+        (part) => part.reference === input.refundId,
       );
     if (refundIdTaken) {
       return { ok: false, reason: "duplicateRefundId" };

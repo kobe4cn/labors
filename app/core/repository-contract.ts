@@ -6876,6 +6876,31 @@ export function repositoryContract(
         ]);
       });
 
+      it("退款号已是派发规则拆分路径写的 gateway_refund_parts.reference：返回 duplicateRefundId，两张表都不写（#2122 代理验收补充）", async () => {
+        // 拆分路径的退款号只落在 parts 里；同一笔 Stripe 退款再登记到另一
+        // 条分录上，资金来源的已退会把它算两次
+        const split = await refundEntry();
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: split.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_top_up",
+          amount: 5_000,
+          reference: "re_split",
+          createdAt: PUBLISHED_AT,
+        });
+        const entry = await refundEntry();
+        const before = await repo.listGatewayRefunds();
+
+        expect(
+          await repo.registerExternalRefund(registration(entry.id, "re_split")),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+
+        expect(await repo.listGatewayRefunds()).toEqual(before);
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
+          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+        ]);
+      });
+
       it.each([
         ["已有网关退款记录", "refund"],
         ["已有差额记录", "shortfall"],
