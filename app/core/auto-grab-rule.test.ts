@@ -32,9 +32,37 @@ const START = new Date("2026-12-10T22:00:00.000Z");
 const END = new Date("2026-12-10T23:00:00.000Z");
 const MINUTE_MS = 60_000;
 
+/** 只数规则自己查库次数的 repo 包装（#2076）：过期提醒等内置到期规则
+    共用同一个 repo 也查 listJobs，从 repo 上 spy 分不清是谁调的。其余
+    属性原样转发。 */
+function ruleRepoCounting(
+  repo: InMemoryRepository,
+  calls: { listJobs: number; getJobOpenPhase: number },
+): InMemoryRepository {
+  return new Proxy(repo, {
+    get(target, prop) {
+      if (prop === "listJobs") {
+        return () => {
+          calls.listJobs += 1;
+          return target.listJobs();
+        };
+      }
+      if (prop === "getJobOpenPhase") {
+        return (jobId: string) => {
+          calls.getJobOpenPhase += 1;
+          return target.getJobOpenPhase(jobId);
+        };
+      }
+      return Reflect.get(target, prop, target);
+    },
+  });
+}
+
 async function setup() {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
+  // 规则这轮查了几次全表 Job 与开放阶段：提前返回后两个都是 0（#2076）。
+  const ruleRepoCalls = { listJobs: 0, getJobOpenPhase: 0 };
   const notifier = new FakeNotifier();
   const autoNotifier = new FakeNotifier();
   const sms = new FakeSmsSender();
@@ -57,7 +85,7 @@ async function setup() {
     // 时才解引用，写法照 marketplace.server.ts 的 paymentReconcileRule）。
     dueRules: [
       autoGrabRule({
-        repo,
+        repo: ruleRepoCounting(repo, ruleRepoCalls),
         notifier: autoNotifier,
         settle: () => ({
           grab: (...args) => {
@@ -83,6 +111,7 @@ async function setup() {
     reliabilityCalls,
     grabCalls,
     sms,
+    ruleRepoCalls,
   };
 }
 
@@ -1092,5 +1121,143 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     expect(await assignmentsFor(repo, job1.id)).toHaveLength(1);
     expect(await assignmentsFor(repo, job2.id)).toHaveLength(1);
     spy.mockRestore();
+  });
+
+  it("单张 Job 出错（抛非预期错误）只记日志、不影响同一轮的其他 Job：出错的不成交、下一轮照常分配（#2076）", async () => {
+    const { clock, repo, marketplace } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    // 间隔清零、上限放宽：同一轮成交两张、下一轮再成交第三张。
+    await repo.saveAutoGrabConfig({
+      ...DEFAULT_AUTO_GRAB_CONFIG,
+      minIntervalMinutes: 0,
+      dailyCap: 10,
+    });
+    await repo.saveAutoGrabRule({
+      ...ruleFor(worker.id),
+      minIntervalMinutes: 0,
+      dailyCap: 10,
+    });
+    const first = await marketplace.publishJob(publishInput(requester.id));
+    // 隔一分钟发布：due 按开始时刻升序处理，同刻发布时按 id 排（随机
+    // UUID），先抛错的是哪张就不确定了。
+    clock.advance(MINUTE_MS);
+    const second = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(START.getTime() + 24 * 3600_000),
+        end: new Date(END.getTime() + 24 * 3600_000),
+      },
+    });
+
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 第一张 Job 筛候选的第一次查库（Requester 标记）抛非预期错误；
+    // 第二张的同名调用放行。
+    vi.spyOn(repo, "listRequesterMarks").mockImplementationOnce(() => {
+      throw new TypeError("boom");
+    });
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS + MINUTE_MS));
+    await marketplace.advanceToNow();
+
+    // 日志恰好一次、文案完整等于 job id + 错误类型；不打 message（可能
+    // 带地址等隐私），也不带手机号。
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    expect(errorLog).toHaveBeenCalledWith(
+      `auto grab failed for job ${first.id}: TypeError`,
+    );
+    expect(errorLog.mock.calls.flat().join(" ")).not.toContain("boom");
+    expect(errorLog.mock.calls.flat().join(" ")).not.toContain("Queen St");
+    expect(errorLog.mock.calls.flat().join(" ")).not.toContain("+6421");
+    errorLog.mockRestore();
+
+    // 出错的第一张没有 Assignment、仍 open；同一轮的第二张照常成交。
+    expect(await assignmentsFor(repo, first.id)).toHaveLength(0);
+    expect((await marketplace.getJob(first.id))?.status).toBe("open");
+    expect(await assignmentsFor(repo, second.id)).toEqual([
+      expect.objectContaining({
+        workerId: worker.id,
+        status: "grabbed",
+        autoGrabbedAt: new Date(NOW.getTime() + MANUAL_DEADLINE_MS + MINUTE_MS),
+      }),
+    ]);
+
+    // 下一轮出错的第一张被照常分配（不标记、不重试记号，自然重试）。
+    clock.advance(MINUTE_MS);
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, first.id)).toEqual([
+      expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
+    ]);
+  });
+
+  it("没有任何启用的 Auto-Grab Rule 时整轮直接返回：不查全表 Job、不查开放阶段（#2076）", async () => {
+    const { clock, repo, marketplace, ruleRepoCalls } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    // 有 open Job 也没用：没有启用的规则，这轮没有要成交的东西。
+    await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(ruleRepoCalls).toEqual({ listJobs: 0, getJobOpenPhase: 0 });
+  });
+
+  it("同一轮里同一个 Worker 的 Reliability 只算一次（他是两张到期 Job 的候选也只查 1 次），下一轮重新计算（#2076）", async () => {
+    const { clock, repo, marketplace, reliabilityCalls } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    // 间隔清零、上限放宽：同一轮成交两张、下一轮再成交第三张。
+    await repo.saveAutoGrabConfig({
+      ...DEFAULT_AUTO_GRAB_CONFIG,
+      minIntervalMinutes: 0,
+      dailyCap: 10,
+    });
+    await repo.saveAutoGrabRule({
+      ...ruleFor(worker.id),
+      minIntervalMinutes: 0,
+      dailyCap: 10,
+    });
+    const job1 = await marketplace.publishJob(publishInput(requester.id));
+    const job2 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(START.getTime() + 24 * 3600_000),
+        end: new Date(END.getTime() + 24 * 3600_000),
+      },
+    });
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    // 两张都派给同一位 Worker，他是两张的候选；Reliability 只算一次。
+    expect(await assignmentsFor(repo, job1.id)).toEqual([
+      expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
+    ]);
+    expect(await assignmentsFor(repo, job2.id)).toEqual([
+      expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
+    ]);
+    expect(reliabilityCalls).toEqual([worker.id]);
+
+    // 下一轮不继承上一轮的缓存：新到点的 Job 重新算一次。
+    clock.advance(MINUTE_MS);
+    const job3 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a bed",
+      timeWindow: {
+        start: new Date(START.getTime() + 48 * 3600_000),
+        end: new Date(END.getTime() + 48 * 3600_000),
+      },
+    });
+    clock.set(new Date(NOW.getTime() + 2 * MANUAL_DEADLINE_MS + MINUTE_MS));
+    await marketplace.advanceToNow();
+
+    expect(await assignmentsFor(repo, job3.id)).toEqual([
+      expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
+    ]);
+    expect(reliabilityCalls).toEqual([worker.id, worker.id]);
   });
 });
