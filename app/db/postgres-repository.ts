@@ -1219,6 +1219,23 @@ export class PostgresRepository implements Repository {
       if (target.length === 0) {
         return undefined;
       }
+      // #1962（Ban 2b-1）：open 之后、比价之前查 Ban。整个原子段的检查
+      // 顺序固定为 Worker 锁 → open → BANW 锁 + Ban → priceChanged →
+      // 重叠 → 并发上限（契约用例锁定），并发按谁先提交来裁定：Grab 先
+      // 提交则 Ban 随后生效、这单已有 Assignment 照常做完；Ban 先提交
+      // 则这里抛 GrabRejectedError("banned")——不会出现「Ban 已生效、
+      // Grab 仍成功」。取 BANW 锁（与 banWorker 同一把）后再读事件：
+      // 比本事务先提交的 Ban 在 Read Committed 下由取锁返回后的单独
+      // SELECT 读到（不能并进取锁语句或 CTE）；比本事务晚提交的 Ban
+      // 会等在这把锁上，提交排在 Grab 之后、照常生效。BANW 是双 int
+      // 键、与开头单参数 hashtext(workerId) 处在不同键空间，banWorker
+      // 只取 BANW 不取后者，先单参数后双参数不会形成锁环。
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(${WORKER_BAN_LOCK_NAMESPACE}, hashtext(${workerId}))`,
+      );
+      if (activeBanFromEvents(await this.lastWorkerBanEvent(tx, workerId), at) !== null) {
+        throw new GrabRejectedError("banned");
+      }
       // #854：Worker 看到的价格（expectedPrice）与当前 price 不等时
       // 拒绝（code priceChanged），在事务内抛错回滚、不建 Assignment，
       // Job 保持 open。顺序在 open 检查之后（已被抢走的 Job 照旧返回
@@ -3025,26 +3042,11 @@ export class PostgresRepository implements Repository {
       if (worker.length === 0) {
         throw new Error(`${operation}: worker ${values.workerId} not found`);
       }
-      const last = await tx
-        .select({
-          seq: schema.workerBanEvents.seq,
-          workerId: schema.workerBanEvents.workerId,
-          action: schema.workerBanEvents.action,
-          operatorId: schema.workerBanEvents.operatorId,
-          reason: schema.workerBanEvents.reason,
-          expiresAt: schema.workerBanEvents.expiresAt,
-          at: schema.workerBanEvents.at,
-        })
-        .from(schema.workerBanEvents)
-        .where(eq(schema.workerBanEvents.workerId, values.workerId))
-        .orderBy(desc(schema.workerBanEvents.seq))
-        .limit(1);
+      const last = await this.lastWorkerBanEvent(tx, values.workerId);
       // 状态只由最后一条事件决定：把它交给与 fake 共用的纯函数判断
-      //（ban：当前已被 Ban 则拒；unban：当前没被 Ban 则拒）。
-      const active =
-        last.length === 0
-          ? null
-          : activeBanFromEvents(last, values.at);
+      //（ban：当前已被 Ban 则拒；unban：当前没被 Ban 则拒；没有事件
+      // 时函数返回 null）。
+      const active = activeBanFromEvents(last, values.at);
       if (values.action === "ban" ? active !== null : active === null) {
         return false;
       }
@@ -3073,6 +3075,33 @@ export class PostgresRepository implements Repository {
       }
       return true;
     });
+  }
+
+  /**
+   * 该 Worker 最后一条 Ban 事件（没有事件返回空数组）：状态只由最后
+   * 一条决定，(worker_id, seq) 索引倒序一遍命中。下 Ban / 解除
+   * （appendWorkerBanEvent）、activeBanFor、claimJob 的原子段（#1962）
+   * 三处共用同一查询；claimJob 在 BANW 锁返回之后、用单独一条 SELECT
+   * 调它，Read Committed 下才能读到刚提交的 Ban。
+   */
+  private async lastWorkerBanEvent(
+    db: Pick<Db, "select">,
+    workerId: string,
+  ): Promise<WorkerBanEvent[]> {
+    return db
+      .select({
+        seq: schema.workerBanEvents.seq,
+        workerId: schema.workerBanEvents.workerId,
+        action: schema.workerBanEvents.action,
+        operatorId: schema.workerBanEvents.operatorId,
+        reason: schema.workerBanEvents.reason,
+        expiresAt: schema.workerBanEvents.expiresAt,
+        at: schema.workerBanEvents.at,
+      })
+      .from(schema.workerBanEvents)
+      .where(eq(schema.workerBanEvents.workerId, workerId))
+      .orderBy(desc(schema.workerBanEvents.seq))
+      .limit(1);
   }
 
   async banWorker(input: {
@@ -3116,21 +3145,10 @@ export class PostgresRepository implements Repository {
     if (!isPlausibleUserId(workerId)) return null;
     // 只取最后一条事件：状态只由它决定（(worker_id, seq) 索引倒序一遍
     // 命中），判定走与 fake 共用的纯函数。
-    const last = await this.db
-      .select({
-        seq: schema.workerBanEvents.seq,
-        workerId: schema.workerBanEvents.workerId,
-        action: schema.workerBanEvents.action,
-        operatorId: schema.workerBanEvents.operatorId,
-        reason: schema.workerBanEvents.reason,
-        expiresAt: schema.workerBanEvents.expiresAt,
-        at: schema.workerBanEvents.at,
-      })
-      .from(schema.workerBanEvents)
-      .where(eq(schema.workerBanEvents.workerId, workerId))
-      .orderBy(desc(schema.workerBanEvents.seq))
-      .limit(1);
-    return activeBanFromEvents(last, now);
+    return activeBanFromEvents(
+      await this.lastWorkerBanEvent(this.db, workerId),
+      now,
+    );
   }
 
   async listWorkersWithBan(
