@@ -85,6 +85,18 @@ export default {
   "operator.warranty.dispute.statement": "Dispute statement",
   "operator.warranty.dispute.photos": "Photos",
   "operator.warranty.dispute.raisedAt": "Raised",
+  // Read-only ruling block on the evidence page (#2106); wording follows
+  // operator.disputeEvidence.ruling.*.
+  "operator.warranty.dispute.verdict.title": "Ruling status",
+  "operator.warranty.dispute.verdict.status": "Status",
+  "operator.warranty.dispute.verdict.status.pending": "Not ruled",
+  "operator.warranty.dispute.verdict.status.awaitingConfirmation":
+    "Pending finance confirmation",
+  "operator.warranty.dispute.verdict.status.resolved": "Resolved",
+  "operator.warranty.dispute.verdict.kind": "Ruling",
+  "operator.warranty.dispute.verdict.kind.refund": "Refund",
+  "operator.warranty.dispute.verdict.kind.reject": "Reject",
+  "operator.warranty.dispute.verdict.amount": "Refund amount",
   // Link from the Claim detail page to this evidence page (#2026).
   "operator.warranty.detail.viewDispute": "View dispute",
 };
