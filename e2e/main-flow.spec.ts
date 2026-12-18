@@ -14872,6 +14872,129 @@ test.describe.serial("主链路", () => {
     ).toBe(403);
   });
 
+  // 质保期 Dispute 3b（#2026，#1336 拆 2/3，票面 Browser check 的沉淀）：
+  // Claim 详情页进入质保期 Dispute 证据页。造数走真实命令层（同 #2025 的
+  // 用例，换一套手机号和 Job 标题）：两张验收过的 Job 各发起 Claim、原
+  // Worker 拒绝，其中一张 Requester 带 1 张照片发起 Dispute。普通运营（新建
+  // 的 general Operator，自己的 context）从侧栏「Warranty claims」进入队列，
+  // 点开有 Dispute 的 Claim：Claim 卡片里有链接「View dispute」、href 指向
+  // /operator/disputes/warranty/<claimId>；点进去地址变过去，页面上有 Claim
+  // 描述和 Dispute 说明。打开没有 Dispute 的 Claim：Claim 卡片唯一、里面
+  // 没有这个链接。finance 与已结案 Dispute 由
+  // app/routes/operator.warranty-claims.test.ts 覆盖。
+  test("普通运营从 Warranty claims 队列点开有质保期 Dispute 的 Claim：Claim 卡片有「View dispute」链接，点进证据页看到 Claim 描述与 Dispute 说明；没有 Dispute 的 Claim 没有链接（#2026）", async ({
+    browser,
+  }) => {
+    async function refusedClaim(
+      workerPhone: string,
+      jobTitle: string,
+      description: string,
+    ) {
+      const claimWorker = await repo.createUser({
+        phone: workerPhone,
+        role: "worker",
+      });
+      const job = await publishE2eJob("requester-1", jobTitle);
+      const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+      await submitEvidence(claimWorker.id, assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      const claim = await raiseWarrantyClaim(
+        "requester-1",
+        assignment.id,
+        description,
+      );
+      await refuseWarrantyClaim(claimWorker.id, claim.id);
+      return claim;
+    }
+    const disputedTitle = "E2E warranty claim links to dispute";
+    const disputedDescription = "The mirror fixing came loose again";
+    const disputed = await refusedClaim(
+      "+64210000189",
+      disputedTitle,
+      disputedDescription,
+    );
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      disputed.id,
+      "The worker refused to fix the mirror.",
+    );
+    const plainDescription = "The letterbox door is stuck again";
+    const plain = await refusedClaim(
+      "+64210000197",
+      "E2E warranty claim without dispute",
+      plainDescription,
+    );
+
+    const generalPhone = "+64210000198";
+    await repo.createUser({
+      phone: generalPhone,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const generalContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const general = await generalContext.newPage();
+      await login(general, generalPhone, "/operator/categories");
+      await expect(general.getByText("General", { exact: true })).toBeVisible();
+
+      // 侧栏「Warranty claims」→ 队列 → 点开有 Dispute 的那张。
+      await general
+        .getByRole("navigation", { name: "Operator main navigation" })
+        .getByRole("link", { name: "Warranty claims" })
+        .click();
+      await expect(general).toHaveURL(/\/operator\/warranty-claims$/);
+      await general
+        .getByRole("link", { name: disputedTitle, exact: true })
+        .click();
+      await expect(general).toHaveURL(
+        new RegExp(`/operator/warranty-claims/${disputed.id}$`),
+      );
+      const claimCard = cardOf(general, "Claim");
+      await expect(claimCard).toHaveCount(1);
+      const viewDispute = claimCard.getByRole("link", {
+        name: "View dispute",
+        exact: true,
+      });
+      await expect(viewDispute).toHaveAttribute(
+        "href",
+        `/operator/disputes/warranty/${disputed.id}`,
+      );
+
+      // 点进证据页：Claim 描述与 Dispute 说明都在。
+      await viewDispute.click();
+      await expect(general).toHaveURL(
+        new RegExp(`/operator/disputes/warranty/${disputed.id}$`),
+      );
+      await expect(
+        cardOf(general, "Claim")
+          .getByRole("paragraph")
+          .filter({ hasText: disputedDescription }),
+      ).toHaveText(disputedDescription);
+      await expect(
+        general
+          .getByRole("heading", { level: 2, name: "Warranty dispute", exact: true })
+          .locator("..")
+          .getByRole("paragraph")
+          .filter({ hasText: "The worker refused to fix the mirror." }),
+      ).toHaveCount(1);
+
+      // 没有 Dispute 的 Claim：卡片唯一，里面没有链接。
+      await general.goto(`/operator/warranty-claims/${plain.id}`);
+      const plainCard = cardOf(general, "Claim");
+      await expect(plainCard).toHaveCount(1);
+      await expect(
+        plainCard.getByRole("paragraph").filter({ hasText: plainDescription }),
+      ).toHaveText(plainDescription);
+      await expect(
+        plainCard.getByRole("link", { name: "View dispute" }),
+      ).toHaveCount(0);
+    } finally {
+      await generalContext.close();
+    }
+  });
+
   // 质保期 Dispute 2a（#1978，#1335 拆 1/2，票面 Browser check 的沉淀）：
   // Requester 在 Job 详情页质保区块对 refused 的 Claim 走页面发起 Dispute。
   // 造数走真实命令层（同 #1334 的用例，换一套手机号和 Job 标题）：验收 →
