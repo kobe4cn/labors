@@ -55,8 +55,11 @@ export {
   CATEGORY_ID,
   isPaymentLimitExceededError,
   isPublishJobRejectedError,
+  isTopUpAlreadyPendingError,
   PaymentLimitExceededError,
   PublishJobRejectedError,
+  TopUpAlreadyPendingError,
+  type ChangeJobPriceResult,
   type PublishJobInput,
   type PublishJobRejectedCode,
 } from "./marketplace/jobs";

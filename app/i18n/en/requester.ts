@@ -289,6 +289,10 @@ export default {
     "You don't have permission to use the Organization's payment method to raise the price.",
   "requester.jobDetail.changePrice.error.paymentLimitExceeded":
     "Raising the price would exceed your per-job payment limit for the Organization.",
+  // 待补付（#2124，ADR 0018）：价格明细旁的徽章、到账后生效的新价格与
+  // 去付款页的入口；金额行在下面的链接上方。
+  "requester.jobDetail.topUp.pendingBadge": "Top-up pending",
+  "requester.jobDetail.topUp.payLink": "Pay the top-up",
   "requester.jobDetail.cancelJob.submit": "Cancel job",
   "requester.jobDetail.cancelJob.confirmTitle": "Cancel this job",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
