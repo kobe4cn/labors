@@ -1138,7 +1138,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     // 两栏并排（#407）：外层容器是 grid gap-4 sm:grid-cols-2，里面先后是
     // 「开工前」「完工后」两个 section，各带 <h3> 标题。
     expect(html).toMatch(
-      /<div class="grid gap-4 sm:grid-cols-2"><section><h3[^>]*>Before start<\/h3>(?:(?!<\/section>)[\s\S])*<\/section><section><h3[^>]*>After completion<\/h3>(?:(?!<\/section>)[\s\S])*<\/section><\/div>/,
+      /<div class="grid gap-4 sm:grid-cols-2"><section aria-label="Before start"><h3[^>]*>Before start<\/h3>(?:(?!<\/section>)[\s\S])*<\/section><section aria-label="After completion"><h3[^>]*>After completion<\/h3>(?:(?!<\/section>)[\s\S])*<\/section><\/div>/,
     );
     // 栏内单列：sm:grid-cols-2 只出现在外层一次，栏内不再叠一层两列。
     expect(html.match(/sm:grid-cols-2/g)).toHaveLength(1);
