@@ -15,6 +15,10 @@ const zhCN: Record<keyof typeof enOperatorDisputes, string> = {
   "operator.disputes.phase.warranty": "质保期",
   "operator.disputes.column.job": "工单",
   "operator.disputes.column.status": "状态",
+  "operator.disputes.column.origin": "来源",
+  "operator.disputes.origin.escalated": "返工后交终裁",
+  "operator.disputes.origin.twoRejections": "两次打回",
+  "operator.disputes.origin.other": "其他",
   "operator.disputes.empty": "没有待处理的 Dispute。",
 };
 
