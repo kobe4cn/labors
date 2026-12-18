@@ -1071,6 +1071,171 @@ describePg("listAutoGrabsSince 查库次数（PG 专属，#1997）", () => {
   });
 });
 
+// 网关外退款登记（#1995 拆 2/5）的 PG 专属部分：只追加触发器（手写在
+// 迁移 0080，不进 snapshot，只能靠用例锁住）、审计行内容、列表查库次数，
+// 以及并发时预检没看到、插入撞唯一约束 / 主键也映射成业务结果。
+describePg("网关外退款登记（PG 专属，#2092）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const AT = new Date("2026-06-02T09:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  async function refundEntry(jobId = "job-1") {
+    return repo.appendLedgerEntry({
+      at: AT,
+      from: `SECURED:${jobId}`,
+      to: "REQUESTER:requester-1",
+      amount: 12_345,
+      jobId,
+      memo: "Refund Secured Amount",
+    });
+  }
+
+  function registration(ledgerEntryId: string, refundId = "re_manual_1") {
+    return {
+      ledgerEntryId,
+      jobId: "job-1",
+      paymentIntentId: "pi_test_1",
+      amount: 12_345,
+      refundId,
+      reason: "Refunded in Stripe dashboard",
+      operatorId: "operator-1",
+      at: AT,
+    };
+  }
+
+  async function registrationRows() {
+    const { rows } = await pool.query(
+      `SELECT ledger_entry_id, job_id, payment_intent_id, amount, refund_id, reason, operator_id, at
+       FROM gateway_refund_registrations ORDER BY refund_id`,
+    );
+    return rows;
+  }
+
+  it("成功时审计表落一行（列逐个对上），gateway_refunds.created_at 等于登记时刻", async () => {
+    const entry = await refundEntry();
+    expect(await repo.registerExternalRefund(registration(entry.id))).toEqual({ ok: true });
+    expect(await registrationRows()).toEqual([
+      {
+        ledger_entry_id: entry.id,
+        job_id: "job-1",
+        payment_intent_id: "pi_test_1",
+        amount: "12345",
+        refund_id: "re_manual_1",
+        reason: "Refunded in Stripe dashboard",
+        operator_id: "operator-1",
+        at: AT,
+      },
+    ]);
+    const { rows } = await pool.query(
+      "SELECT reference, created_at FROM gateway_refunds WHERE ledger_entry_id = $1",
+      [entry.id],
+    );
+    expect(rows).toEqual([{ reference: "re_manual_1", created_at: AT }]);
+  });
+
+  it("gateway_refund_registrations 只允许插入：改写与移除都被拒绝，行原样保留", async () => {
+    const entry = await refundEntry();
+    await repo.registerExternalRefund(registration(entry.id));
+    const before = await registrationRows();
+    expect(before).toHaveLength(1);
+    await expect(
+      pool.query("UPDATE gateway_refund_registrations SET reason = 'x'"),
+    ).rejects.toThrow(/gateway_refund_registrations is append-only/);
+    await expect(
+      pool.query("DELETE FROM gateway_refund_registrations"),
+    ).rejects.toThrow(/gateway_refund_registrations is append-only/);
+    expect(await registrationRows()).toEqual(before);
+  });
+
+  it("listRegistrableRefundEntries 一条 SQL，不随分录数增长", async () => {
+    for (let i = 0; i < 3; i += 1) {
+      await refundEntry();
+      await refundEntry("job-2");
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listRegistrableRefundEntries("job-1")).toHaveLength(3);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  /**
+   * 另一个连接先插入冲突行但不提交：registerExternalRefund 的预检看不到
+   * 它（READ COMMITTED），插入时卡在唯一索引上；确认卡住后提交另一个
+   * 连接，插入随之撞唯一约束 / 主键——模拟两个登记并发、都过了预检。
+   */
+  async function raceAgainst(conflictSql: string, params: unknown[], entryId: string) {
+    const other = await pool.connect();
+    try {
+      await other.query("BEGIN");
+      await other.query(conflictSql, params);
+      const otherPid = (
+        await other.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      const result = repo.registerExternalRefund(registration(entryId));
+      await vi.waitFor(async () => {
+        const { rows } = await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND pid <> $1 AND wait_event_type = 'Lock'`,
+          [otherPid],
+        );
+        expect(rows[0].n).toBe(1);
+      }, { timeout: 5_000 });
+      await other.query("COMMIT");
+      return await result;
+    } finally {
+      await other.query("ROLLBACK").catch(() => {});
+      other.release();
+    }
+  }
+
+  it("并发：另一边先提交了同一退款号的登记——撞 refund_id 唯一约束返回 duplicateRefundId，本次两张表都不写", async () => {
+    const mine = await refundEntry();
+    const theirs = await refundEntry();
+    const result = await raceAgainst(
+      `INSERT INTO gateway_refund_registrations
+         (id, ledger_entry_id, job_id, payment_intent_id, amount, refund_id, reason, operator_id, at)
+       VALUES ('reg-other', $1, 'job-1', 'pi_test_1', 12345, 're_manual_1', 'other', 'operator-2', now())`,
+      [theirs.id],
+      mine.id,
+    );
+    expect(result).toEqual({ ok: false, reason: "duplicateRefundId" });
+    expect(await registrationRows()).toHaveLength(1);
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+  });
+
+  it("并发：另一边先提交了这条分录的网关退款——撞 gateway_refunds 主键返回 alreadyRecorded，审计行随事务回滚", async () => {
+    const entry = await refundEntry();
+    const result = await raceAgainst(
+      `INSERT INTO gateway_refunds (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
+       VALUES ($1, 'job-1', 'pi_test_1', 12345, 're_dispatched', now())`,
+      [entry.id],
+      entry.id,
+    );
+    expect(result).toEqual({ ok: false, reason: "alreadyRecorded" });
+    expect(await registrationRows()).toEqual([]);
+    expect((await repo.listGatewayRefunds()).map((r) => r.reference)).toEqual([
+      "re_dispatched",
+    ]);
+  });
+});
+
 // listAbandonedWorkers 给自动分配排除放弃者用（#1999），#1101：查库
 // 次数必须是常数，不是对全表逐条查。
 describePg("listAbandonedWorkers 查库次数（PG 专属，#1999）", () => {

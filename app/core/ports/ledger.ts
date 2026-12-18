@@ -51,6 +51,41 @@ export interface GatewayRefundPartRecord {
   createdAt: Date;
 }
 
+/**
+ * 网关外退款登记（gateway_refund_registrations，#1995，ADR 0018）：钱已在
+ * Stripe 后台手工退了、平台没记录时，Operator 把退款号登记到一条退款
+ * 分录上。amount 含 Service Fee，与 gateway_refunds 口径一致。
+ */
+export interface ExternalRefundRegistration {
+  ledgerEntryId: string;
+  jobId: string;
+  paymentIntentId: string;
+  amount: Cents;
+  /** Stripe 退款号，全平台只能登记一次。 */
+  refundId: string;
+  /** Operator 写明的原因（自由文本，不进日志）。 */
+  reason: string;
+  operatorId: string;
+  /** 登记时刻，也是 gateway_refunds 那条记录的 created_at。 */
+  at: Date;
+}
+
+/**
+ * registerExternalRefund 的结果：duplicateRefundId——退款号已登记过或已
+ * 是派发规则写的 gateway_refunds.reference；alreadyRecorded——分录已有
+ * 网关退款、差额或拆分记录。失败时两张表都不写。
+ */
+export type ExternalRefundRegistrationResult =
+  | { ok: true }
+  | { ok: false; reason: "duplicateRefundId" | "alreadyRecorded" };
+
+/** 还没有任何网关记录的退款分录（listRegistrableRefundEntries）。 */
+export interface RegistrableRefundEntry {
+  id: string;
+  amount: Cents;
+  at: Date;
+}
+
 /** 账本只追加（#466 从 Repository 拆出）。 */
 export interface LedgerRepository {
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
@@ -91,6 +126,22 @@ export interface LedgerRepository {
    * （或整理后全是非法形状的 id）直接返回空结果、不查库。顺序不作约定。
    */
   listGatewayRefundParts(jobIds: readonly string[]): Promise<GatewayRefundPartRecord[]>;
+  /**
+   * 网关外退款登记（#1995）：一个事务里写 gateway_refund_registrations
+   * 和 gateway_refunds（reference = 退款号，created_at = input.at）。
+   * 冲突（含并发撞唯一约束）按结果类型返回，不抛错、两张表都不写。
+   */
+  registerExternalRefund(
+    input: ExternalRefundRegistration,
+  ): Promise<ExternalRefundRegistrationResult>;
+  /**
+   * 这个 Job 还能登记的退款分录（#1995）：job_id 等于该 Job、
+   * to = REQUESTER:*、from = SECURED:* 或 FEE（口径同退款派发的
+   * isRefundEntry），且在 gateway_refunds / gateway_refund_shortfalls /
+   * gateway_refund_parts 里都没有记录。一条 SQL，按账本写入顺序；
+   * 非法形状的 jobId 按查无处理、不查库。
+   */
+  listRegistrableRefundEntries(jobId: string): Promise<RegistrableRefundEntry[]>;
   /**
    * 同一事务写一条 additional_bonuses 记录和一条账本条目
    * `BONUS → PAYABLE:<workerId>`（#1017）：任一步失败两者都不留。
