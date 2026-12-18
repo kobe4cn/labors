@@ -189,6 +189,12 @@ function eventFromRow(row: NotificationRow): RowParse {
     case "autoGrabPaused":
       // 没有 params（不带 Reliability 分数等业务数据，#1951），直接 ok。
       return { ok: true, event: { kind: row.kind } };
+    // Ban 的两个 kind（#2011）：读回校验与写入侧（pickNotificationEvent）
+    // 对称，没有 params（理由、到期日不进通知，#27 的红线），直接 ok。
+    case "workerBanned":
+      return { ok: true, event: { kind: row.kind } };
+    case "workerUnbanned":
+      return { ok: true, event: { kind: row.kind } };
     default:
       // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新
       // kind）：认不出就是坏行，跳过并记日志，不静默返回 undefined 事件。

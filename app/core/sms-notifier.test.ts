@@ -689,6 +689,42 @@ describe("SmsNotifier（#647）", () => {
         { userId: "worker-1", event: { kind: "autoGrabPaused" } },
       ]);
     });
+
+    // Ban 的两个 kind（#2011）不发短信：理由、到期日在「我的」页显示，
+    // 短信文本会离开平台（#27 的红线），白名单不加入。
+    it("workerBanned 只写站内通知，sendSms 调用 0 次", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+
+      await h.notifier.publish("worker-1", { kind: "workerBanned" });
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items.map((n) => ({ userId: n.userId, event: n.event }))).toEqual([
+        { userId: "worker-1", event: { kind: "workerBanned" } },
+      ]);
+    });
+
+    it("workerUnbanned 只写站内通知，sendSms 调用 0 次", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+
+      await h.notifier.publish("worker-1", { kind: "workerUnbanned" });
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items.map((n) => ({ userId: n.userId, event: n.event }))).toEqual([
+        { userId: "worker-1", event: { kind: "workerUnbanned" } },
+      ]);
+    });
   });
 
   it("其他事件只写站内通知，不发短信", async () => {

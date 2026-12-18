@@ -50,7 +50,13 @@ export type NotificationEvent =
   // 暂停，不带任何业务数据（不写分数，#27 的红线）。发出事件的是 #1114
   // 的调度规则子票和暂停子票，本票只做存储、文案与跳转。
   | { kind: "autoGrabbed"; jobId: string; assignmentId: string }
-  | { kind: "autoGrabPaused" };
+  | { kind: "autoGrabPaused" }
+  // Ban 的两个站内事件（#2011，#1504 拆 4/5）：Worker 被 Operator 下
+  // Ban / 解除 Ban。都不带业务数据——理由与到期日在「我的」页的暂停
+  // 提示区块显示（锚点 #2009 已落地），不进通知（#27 的红线）；发出
+  // 事件的下 Ban / 解除命令由 #2012 接上，本票只做存储、文案与跳转。
+  | { kind: "workerBanned" }
+  | { kind: "workerUnbanned" };
 
 /**
  * pickNotificationEvent 的字段校验（#1778）：缺字段或字段类型错时抛
@@ -212,6 +218,12 @@ export function pickNotificationEvent(
       };
     case "autoGrabPaused":
       // 没有 params（不带 Reliability 分数等业务数据，#1951）。
+      return { kind: event.kind };
+    case "workerBanned":
+      // 没有 params（理由、到期日不进通知，#27 的红线，#2011）。
+      return { kind: event.kind };
+    case "workerUnbanned":
+      // 没有 params（理由、到期日不进通知，#27 的红线，#2011）。
       return { kind: event.kind };
     default: {
       // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。

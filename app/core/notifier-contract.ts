@@ -220,6 +220,30 @@ export function notifierContract(
         },
         expected: { kind: "autoGrabPaused" },
       },
+      // Ban 的两个 kind（#2011）：不带理由、到期日、Operator 信息，
+      // 多余字段一概不落库（#27 的红线，「我的」页自己显示那两样）。
+      {
+        kind: "workerBanned",
+        event: {
+          kind: "workerBanned",
+          reason: "Repeated no-shows",
+          expiresAt: "2026-12-31T00:00:00.000Z",
+          operatorId: "op-1",
+          street: "12 Kelvin Grove",
+          phone: "0210000002",
+        },
+        expected: { kind: "workerBanned" },
+      },
+      {
+        kind: "workerUnbanned",
+        event: {
+          kind: "workerUnbanned",
+          reason: "Repeated no-shows",
+          expiresAt: "2026-12-31T00:00:00.000Z",
+          operatorId: "op-1",
+        },
+        expected: { kind: "workerUnbanned" },
+      },
     ] as const;
 
     it.each(strippedCases)(
