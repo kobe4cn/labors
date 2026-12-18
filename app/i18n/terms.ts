@@ -70,13 +70,7 @@ export const ZH_CN_TERM_ALLOWLIST: readonly {
   key: MessageKey;
   term: string;
   reason: string;
-}[] = [
-  {
-    key: "requester.postJob.orgError.paymentFailed.title",
-    term: "Job",
-    reason: "Job 在这句里指用户手里的这张单、按 GLOSSARY 保留英文（#1435 后续改文案，#2005）",
-  },
-];
+}[] = [];
 
 /** 正则元字符转义：术语按字面匹配（`-`、空格、括号都不当语法）。 */
 function escapeRegExp(term: string): string {

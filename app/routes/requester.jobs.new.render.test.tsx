@@ -1693,7 +1693,7 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
     [
       "orgPaymentFailed（402）",
       [
-        "这张 Job 没有发布成功",
+        "这张工单没有发布成功",
         "你可以直接重试，或改用个人名义发布。",
       ],
     ],
