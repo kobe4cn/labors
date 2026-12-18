@@ -222,9 +222,11 @@ export function refundDispatchRule(deps: {
     // 致）这笔 PaymentIntent 实际已退的金额（succeeded 与 pending 之
     // 和），和账上口径（已落库已退 + 这次要退的）比：一致就当作本轮
     // 退完、把退款记录补上；对不上说明这笔 PI 的退款状态已经说不清，
-    // 写 refundedAmount 为 0 的差额记录终止重试并告警。核对本身抛错
-    // （listRefunds 网关故障）或差额记录写不成：抛回调用方按「refund
-    // dispatch failed」兜底、下一轮重试，不当成已核对完
+    // 写差额记录终止重试并告警（refundedAmount 是这条分录在本 PI 之前
+    // 各来源已退的合计：原路径 0，拆分路径是之前的 parts 加本轮已退的
+    // 来源，和拆分路径其他差额同口径）。核对本身抛错（listRefunds 网关
+    // 故障）或 refundedAmount 为 0 的差额记录写不成：抛回调用方按
+    // 「refund dispatch failed」兜底、下一轮重试，不当成已核对完
     const reconcileAlreadyCompleted = async (input: {
       entry: LedgerEntry & { jobId: string };
       paymentIntentId: string;
@@ -232,10 +234,18 @@ export function refundDispatchRule(deps: {
       toRefund: Cents;
       /** 账上口径的已退金额（两条路径各用自己的：原路径 refundedByIntent 加本轮已退，拆分路径来源 refunded 加本轮已退）。 */
       refundedOnLedger: Cents;
+      /** 这条分录在本 PI 之前各来源已退的合计，对不上时写进差额记录的 refundedAmount：原路径 0，拆分路径 entry.amount - remaining。 */
+      refundedForEntry: Cents;
       /** 补落退款记录：原路径写 gateway_refunds、拆分路径写 gateway_refund_parts。 */
       record: (reference: string) => Promise<unknown>;
     }): Promise<ReconcileOutcome> => {
-      const { entry, paymentIntentId, toRefund, refundedOnLedger } = input;
+      const {
+        entry,
+        paymentIntentId,
+        toRefund,
+        refundedOnLedger,
+        refundedForEntry,
+      } = input;
       const gatewayRefunds = await deps.payments.listRefunds(paymentIntentId);
       const gatewayTotal = gatewayRefunds
         .filter(
@@ -247,8 +257,12 @@ export function refundDispatchRule(deps: {
         // 对不上：写差额记录终止重试，交人工。告警放在差额写成之后
         // （同「refund capped」的道理）：差额写不成时抛回去兜底、下一
         // 轮重试，不会每轮重复告警。告警只带分录与 PI 的 id，金额、
-        // message 都不写，处理的人凭 id 查库对账
-        await recordShortfall(entry, paymentIntentId, 0);
+        // message 都不写，处理的人凭 id 查库对账。
+        // refundedForEntry 大于 0（拆分路径之前的来源已退过）时差额写
+        // 不成不会抛（recordShortfall 只打日志）：告警与 uncertain 照常，
+        // 下一轮按落库的 parts 重算、重放撞同一个错再核对一次——和拆分
+        // 差额「写不成就每轮告警一次」同一口径
+        await recordShortfall(entry, paymentIntentId, refundedForEntry);
         opsAlert("refund-reconcile-mismatch", {
           ledgerEntryId: entry.id,
           paymentIntentId,
@@ -373,6 +387,9 @@ export function refundDispatchRule(deps: {
                 refundedOnLedger:
                   source.refunded +
                   (roundRefundedByIntent.get(source.paymentIntentId) ?? 0),
+                // 这条分录在本来源之前已退的合计（之前的 parts 加本轮
+                // 已退的来源）：对不上时差额记录照拆分路径的口径写它
+                refundedForEntry: entry.amount - remaining,
                 record: (reference) =>
                   deps.repo.recordGatewayRefundPart({
                     ledgerEntryId: entry.id,
@@ -567,6 +584,8 @@ export function refundDispatchRule(deps: {
                 refundedOnLedger:
                   (refundedByIntent.get(intentId) ?? 0) +
                   (roundRefundedByIntent.get(intentId) ?? 0),
+                // 原路径一条分录只退一个 PI，之前没有已退的份额
+                refundedForEntry: 0,
                 record: (reference) =>
                   deps.repo.recordGatewayRefund({
                     ledgerEntryId: entry.id,

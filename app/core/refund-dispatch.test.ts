@@ -3176,7 +3176,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     expect(refundErrorLines(error.mock.calls)).toHaveLength(1);
   });
 
-  it("拆分路径：核对不一致时对这条分录写 refundedAmount 为 0 的差额记录（记在首次付款的 PI 上）终止重试并告警；同一 PI 后面的分录本轮按 uncertain 跳过", async () => {
+  it("拆分路径：核对不一致时对这条分录写差额记录（记在首次付款的 PI 上，refundedAmount 是这条分录之前各来源已退的合计）终止重试并告警；同一 PI 后面的分录本轮按 uncertain 跳过", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const firstTopUpAt = new Date(NOW.getTime() - 120_000);
     const paid = await publishPaid(marketplace, payments, "r1");
@@ -3227,8 +3227,10 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
 
-    // 差额记录终止这条分录的重试：一分没退成、差额是整条分录金额，
-    // 记在首次付款的 PI 上（#2088 口径）
+    // 差额记录终止这条分录的重试，记在首次付款的 PI 上（#2088 口径）。
+    // refundedAmount 与拆分路径其他差额同口径：这条分录所有来源合计退
+    // 出的金额——Top-up 那份 1262 已退且落了 part，不能写 0，否则人工
+    // 照差额处理会把 1262 再退一遍
     const { shortfalls } = await repo.listGatewayRefundOutcomes([paid.job.id]);
     expect(shortfalls).toEqual([
       {
@@ -3236,8 +3238,8 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         jobId: paid.job.id,
         paymentIntentId: paid.intentId,
         entryAmount: 2_000,
-        refundedAmount: 0,
-        shortfall: 2_000,
+        refundedAmount: 1_262,
+        shortfall: 738,
       },
     ]);
     // parts 不补落：对不上账的不能当成退完（还差 1262 之外的来源份额
