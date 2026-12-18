@@ -151,7 +151,9 @@ const JOB_PUSH_LOCK_NAMESPACE = 0x5055_5348;
  * （写法照 postgres-dispute-store.ts 的 BADF）。与 EXCL / PUSH 以及
  * claimJob 的单参数 hashtext(workerId) 处在不同键空间，互不排队。
  */
-const WORKER_BAN_LOCK_NAMESPACE = 0x4241_4e57;
+// 导出给 scripts/dev-expire-ban.ts：dev CLI 让 Ban 到期也在锁内「读最后
+// 一条事件、判断后追加」，不锁的话与命令层并发会读到中间状态。
+export const WORKER_BAN_LOCK_NAMESPACE = 0x4241_4e57;
 
 type JobRow = typeof schema.jobs.$inferSelect;
 type JobPaymentRow = typeof schema.jobPayments.$inferSelect;
