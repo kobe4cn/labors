@@ -171,21 +171,16 @@ function formStateOf(
     (FORM_ERRORS as readonly string[]).includes(record.error)
       ? (record.error as VerdictFormError)
       : undefined;
-  const echo = record.echo;
+  if (typeof record.echo !== "object" || record.echo === null) {
+    return { error, echo: NO_ECHO };
+  }
+  const echo = record.echo as { kind?: unknown; amount?: unknown };
   return {
     error,
-    echo:
-      typeof echo === "object" && echo !== null
-        ? {
-            kind:
-              parseWarrantyVerdictKind((echo as { kind?: unknown }).kind) ??
-              null,
-            amount:
-              typeof (echo as { amount?: unknown }).amount === "string"
-                ? (echo as { amount: string }).amount
-                : "",
-          }
-        : NO_ECHO,
+    echo: {
+      kind: parseWarrantyVerdictKind(echo.kind) ?? null,
+      amount: typeof echo.amount === "string" ? echo.amount : "",
+    },
   };
 }
 
@@ -266,9 +261,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     });
   }
   // 金额只在退款时读：驳回必须不带金额（core 拒带金额的 reject）。格式
-  // 与上限由 core 的
-  // parseGuaranteeAmount 判（上限 jobCapFor 未导出），任何失败都映射成
-  // 400 金额字段错误，且校验在写库之前完成、不留半个裁决。
+  // 与上限由 core 的 parseGuaranteeAmount 判（上限 jobCapFor 未导出），
+  // 任何失败都映射成 400 金额字段错误，且校验在写库之前完成、不留半个
+  // 裁决。
   const amount =
     kind === "refund" && amounts.length === 1
       ? readAmountField(amounts[0])
