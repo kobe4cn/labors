@@ -109,6 +109,70 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
     ]);
   });
 
+  it("inner 的 changeJobPrice 加价返回 topUpPending 时，包装调 confirmTopUp 改价记账，返回 changed 与新价 Job（#2041）", async () => {
+    const { repo, inner, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput());
+    // 桩调用次数与 confirmTopUp 的入参：证明包装调用时才取 inner 上的
+    // 方法，并按 Top-up 记录上的 id 与 PI id 确认。
+    const realChange = inner.changeJobPrice;
+    const realConfirm = inner.confirmTopUp;
+    let changeCalls = 0;
+    const confirmCalls: [string, string][] = [];
+    inner.changeJobPrice = async (...args) => {
+      changeCalls += 1;
+      return realChange(...args);
+    };
+    inner.confirmTopUp = async (topUpId, paymentIntentId) => {
+      confirmCalls.push([topUpId, paymentIntentId]);
+      return realConfirm(topUpId, paymentIntentId);
+    };
+
+    const result = await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+    expect(changeCalls).toBe(1);
+    const topUps = (await repo.getTopUpsByJobIds([job.id])).get(job.id) ?? [];
+    expect(topUps).toHaveLength(1);
+    const [topUp] = topUps;
+    expect(topUp?.status).toBe("applied");
+    expect(confirmCalls).toEqual([[topUp?.id, topUp?.paymentIntentId]]);
+    expect(result).toEqual({
+      kind: "changed",
+      job: { ...job, price: 20_000 },
+    });
+    // 到账记账：价差 10_000 与 Service Fee 差额 500 两笔（plumbing 5% + $0.30）
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    expect(entries.slice(2).map((entry) => [entry.to, entry.amount])).toEqual([
+      [`SECURED:${job.id}`, 10_000],
+      ["FEE", 500],
+    ]);
+  });
+
+  it("changeJobPrice 降价：inner 的 changed 原样返回，不调 confirmTopUp", async () => {
+    const { inner, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput());
+    let confirmCalls = 0;
+    inner.confirmTopUp = async () => {
+      confirmCalls += 1;
+    };
+
+    const result = await marketplace.changeJobPrice("r1", job.id, 6_000);
+
+    expect(confirmCalls).toBe(0);
+    expect(result).toEqual({ kind: "changed", job: { ...job, price: 6_000 } });
+  });
+
+  it("confirmTopUp 后价格没变成新价（到账被退回）：抛错，不返回旧价 Job", async () => {
+    const { inner, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput());
+    inner.confirmTopUp = async () => {};
+
+    await expect(
+      marketplace.changeJobPrice("r1", job.id, 20_000),
+    ).rejects.toThrow(`job ${job.id} not repriced after top-up confirmation`);
+  });
+
   it("其他方法原样透传：与 inner 上是同一个函数", async () => {
     const { inner, marketplace } = await setup();
 

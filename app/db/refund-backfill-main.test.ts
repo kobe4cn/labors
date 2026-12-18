@@ -91,6 +91,8 @@ class FakeBackfillClient {
     }
     if (sql.includes("FROM ledger_entries")) return { rows: this.entryRows };
     if (sql.includes("FROM gateway_refund_shortfalls")) return { rows: [] };
+    if (sql.includes("FROM gateway_refund_parts")) return { rows: [] };
+    if (sql.includes("FROM top_ups")) return { rows: [] };
     if (sql.includes("FROM gateway_refunds")) return { rows: [] };
     if (sql.includes("FROM job_payments")) return { rows: this.paymentRows };
     if (sql.startsWith("INSERT INTO")) return { rows: [] };
@@ -332,6 +334,8 @@ describe("mainRefundBackfill：成功路径（假池）", () => {
     expect(exitCode).toBe(0);
     expect(client.statements()).toEqual([
       "BEGIN",
+      expect.stringContaining("SELECT"),
+      expect.stringContaining("SELECT"),
       expect.stringContaining("SELECT"),
       expect.stringContaining("SELECT"),
       expect.stringContaining("SELECT"),

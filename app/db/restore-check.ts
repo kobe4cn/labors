@@ -137,12 +137,13 @@ export async function runRestoreCheck(
   });
 
   // 「恢复后的外部资金对账」第 1 类：待派发的退款分录（无网关退款、
-  // 无差额记录），按 seq 排序，照 runbook 原文。
+  // 无差额记录、按资金来源拆的 parts 合计不满额——拆满额即整条已处理，
+  // 只拆一部分的还在续退，仍算待派发），按 seq 排序，照 runbook 原文。
   sections.push({
     title: SECTION_TITLES.pendingRefund,
     rows: (
       await client.query(
-        `SELECT e.id, e.job_id, e.amount, e.at FROM ledger_entries e WHERE e.job_id IS NOT NULL AND e.to_account LIKE 'REQUESTER:%' AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE') AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id) AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id) ORDER BY e.seq`,
+        `SELECT e.id, e.job_id, e.amount, e.at FROM ledger_entries e WHERE e.job_id IS NOT NULL AND e.to_account LIKE 'REQUESTER:%' AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE') AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id) AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id) AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id) < e.amount ORDER BY e.seq`,
       )
     ).rows,
   });

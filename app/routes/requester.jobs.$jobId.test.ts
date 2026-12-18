@@ -3637,6 +3637,13 @@ function jobLedger(jobId: string): Promise<{ memo: string; amount: number }[]> {
     );
 }
 
+/** 网关上 Top-up 的收款意图数（#2041：加价走 Top-up 的 PI，不再 charge）。 */
+function topUpIntentCount(): number {
+  return workerRouteState.gateway!.paymentIntents.filter(
+    (intent) => intent.topUpId !== undefined,
+  ).length;
+}
+
 /**
  * 非法新价的共用断言：400 + invalidPrice 字段错误，价格、扣款、账本都
  * 不动（去掉 action 里的判定这些用例就会变红）。
@@ -3661,6 +3668,7 @@ async function expectInvalidPriceRejected(
   expect(result.data.fieldErrors.price).toBe("invalidPrice");
   expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
   expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+  expect(topUpIntentCount()).toBe(0);
   expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
 }
 
@@ -5025,13 +5033,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     );
     // 降价不调网关：只有发布那笔扣款。
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
   });
 
-  it("加价：302 回本页，网关扣价差 + 费差，账本记两笔补付", async () => {
+  it("加价：302 回本页，Top-up 的 PI 收价差 + 费差（Fake 网关立即到账），账本记两笔补付", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
-    const chargesBefore = workerRouteState.gateway!.charges.length;
 
     const result = await requesterJobDetail.action(
       formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
@@ -5042,12 +5050,14 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(result).toBeInstanceOf(Response);
     expect((result as Response).status).toBe(302);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(13000);
-    // 价差 1000 + 费差 50（13000 的费率重算是 680，已收 630）一笔扣。
-    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore + 1);
-    expect(workerRouteState.gateway!.charges.at(-1)).toEqual({
-      requesterId: "requester-1",
-      amount: 1050,
-    });
+    // 价差 1000 + 费差 50（13000 的费率重算是 680，已收 630）建一笔
+    // Top-up 的 PI（#2041：不再离线 charge）。
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(
+      workerRouteState
+        .gateway!.paymentIntents.filter((intent) => intent.topUpId !== undefined)
+        .map((intent) => ({ jobId: intent.jobId, amount: intent.amount })),
+    ).toEqual([{ jobId: job.id, amount: 1050 }]);
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ memo: "Secured Amount", amount: 1000 }),
@@ -5078,6 +5088,7 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(result.data.priceValue).toBe("130.00");
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -5178,6 +5189,7 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(result.data.fieldErrors.price).toBe(expected[price]);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -5247,6 +5259,7 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(JSON.stringify(result)).not.toContain("cannot");
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -5324,6 +5337,7 @@ describe("/requester/jobs/:jobId action：取消（#394）", () => {
       ]),
     );
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
   });
 
   it("已取消：伪造 POST 返回 409（conflict + intent），不再退款", async () => {
@@ -5819,6 +5833,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect(result.data).toEqual({ conflict: true, intent });
       expect(await latestVariationStatus(assignment.id)).toBe("pending");
       expect(workerRouteState.gateway!.charges).toEqual([]);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -5859,6 +5874,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
     expect(await latestVariationStatus(assignment.id)).toBe("rejected");
     expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -5888,6 +5904,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect(result.data.intent).toBe(intent);
       expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
       expect(workerRouteState.gateway!.charges).toEqual([]);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -5913,6 +5930,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect(result.data.conflict).toBe(true);
       expect(result.data.intent).toBe(intent);
       expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -5938,6 +5956,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
         "open",
       );
       expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -5964,6 +5983,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect(result.init.status).toBe(409);
       expect(result.data).toEqual({ conflict: true, intent: "approveVariation" });
       expect(workerRouteState.gateway!.charges).toEqual([]);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     } finally {
       vi.useRealTimers();
@@ -6015,6 +6035,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       new VariationRejectedError("cumulativeCapExceeded").message,
     );
     expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     // Variation 保持原状：前一条仍 approved、本笔仍 pending，Assignment 仍 checkedIn。
     const current = await workerRouteState.repo!.getAssignment(assignment.id);
@@ -6048,6 +6069,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(caught).toBeInstanceOf(VariationRejectedError);
     expect(caught).toMatchObject({ code: "englishVersionUnavailable" });
     expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
   });
@@ -6087,6 +6109,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(503);
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
     expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -6129,6 +6152,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect((result as Response).status).toBe(302);
     expect(await latestVariationStatus(assignment.id)).toBe("rejected");
     expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(topUpIntentCount()).toBe(0);
   });
 
   it("缺失 intent（空 urlencoded 表单）：400，不动数据", async () => {
@@ -6152,6 +6176,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
     expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -6217,6 +6242,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
         ))!.variations.at(-1)?.status,
       ).toBe("pending");
       expect(workerRouteState.gateway!.charges).toEqual([]);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -6265,6 +6291,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       ),
     ).toBeUndefined();
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
   });
 });
 
@@ -6285,6 +6312,7 @@ describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", (
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -6309,6 +6337,7 @@ describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", (
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -6352,6 +6381,7 @@ describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", (
       "open",
     );
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
   });
 
   it("别人的单（intent=changePrice，.data 请求）：同样 404", async () => {
@@ -6439,6 +6469,7 @@ describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", (
     expect((caught as Response).status).toBe(403);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -6477,6 +6508,7 @@ describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", (
     );
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -6504,6 +6536,7 @@ describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", (
     );
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
@@ -6550,6 +6583,7 @@ describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", (
     );
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(theirs.id)).toHaveLength(ledgerBefore);
   });
 });
