@@ -18,6 +18,11 @@ export interface JobOpenPhase {
   favoriteUntil: Date;
   /** Priority Window 截止：顺接 favoriteUntil（GLOSSARY：接在专属期之后），按 computeOpenPhases 算。 */
   priorityUntil: Date;
+  /**
+   * Job 转 open 的时刻（#2063）；没有时读取方退回 `job.publishedAt`。
+   * 可选：发布路径没写它的调用方（旧行为）读出来是 undefined，不是 null。
+   */
+  startsAt?: Date;
 }
 
 /** Requester 标记的种类（#735，GLOSSARY「Favorite」「Block」）。 */
@@ -94,6 +99,13 @@ export interface OpenPhaseRepository {
   saveJobOpenPhase(jobId: string, phase: JobOpenPhase): Promise<void>;
   /** 该 Job 的开放阶段截止时间；没存过返回 undefined。 */
   getJobOpenPhase(jobId: string): Promise<JobOpenPhase | undefined>;
+  /**
+   * 一次查出多张 Job 的开放阶段（#2077，#1101：查库次数是常数，不随
+   * open Job 数增长）：返回 jobId → 阶段的 Map，没存过的 Job 不在
+   * Map 里；jobIds 为空时返回空 Map、不发查询。值是副本，改手里
+   * 的 Date 不影响已存数据。
+   */
+  listJobOpenPhases(jobIds: readonly string[]): Promise<Map<string, JobOpenPhase>>;
   /** 同一 (ownerId, workerId) 只留一条：后写覆盖（含 kind 改变）。 */
   setRequesterMark(
     ownerId: string,

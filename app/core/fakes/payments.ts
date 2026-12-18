@@ -3,7 +3,8 @@
 // refund 失败旋钮；#1474 退款记录带账本分录 id，同键换了它按参数不同
 // 抛错；#1986 加 Top-up 的意图创建与取消，首次付款与兜底查询都跳过
 // Top-up 的意图；#1987 同键不同参数的冲突归到端口的
-// GatewayIdempotencyConflictError）。
+// GatewayIdempotencyConflictError；#2091 加网关外退款造数
+// seedExternalRefund 与按退款号取退款 getRefund）。
 
 import { randomUUID } from "node:crypto";
 
@@ -16,6 +17,8 @@ import type {
   CancelPaymentIntentResult,
   CreatePaymentIntentInput,
   CreateTopUpPaymentIntentInput,
+  GatewayRefundInfo,
+  GatewayRefundStatus,
   PaymentGateway,
   PaymentIntentInfo,
   PaymentMethodSummary,
@@ -90,6 +93,13 @@ export class FakePaymentGateway implements PaymentGateway {
   private nextOffSessionRequiresAction = false;
   private nextRefundError: Error | undefined;
   private nextReference = 1;
+  /**
+   * 网关上的退款，按退款号（#2091）：refund() 发出的与
+   * seedExternalRefund 造的网关外退款都记在这里，getRefund 查它。
+   * refunds 数组记的是调用记录（含幂等键），这里是网关侧的读回视图，
+   * 两者分开记。
+   */
+  private readonly refundsById = new Map<string, GatewayRefundInfo>();
 
   /** 让下一次 charge 抛错，用于测失败路径。 */
   failNextCharge(): void {
@@ -404,7 +414,46 @@ export class FakePaymentGateway implements PaymentGateway {
       ledgerEntryId: input.ledgerEntryId,
       reference,
     });
+    // 网关侧也记一份：refund() 发出的退款同样按 reference 查得到（#2091）
+    this.refundsById.set(reference, {
+      id: reference,
+      paymentIntentId: input.paymentIntentId,
+      amount: input.amount,
+      status: "succeeded",
+    });
     return { reference };
+  }
+
+  /**
+   * 造一笔网关外退款（#2091）：Stripe 后台手工退的那种——不经过本
+   * fake 的 refund()，没有幂等键和 metadata。退款号是 Stripe 形状的
+   * re_ 开头；不校验 paymentIntentId 是否在本 fake 的意图里，手工退
+   * 可能发生在任意一笔收款上。同一个退款号重复造是测试写错了，抛错。
+   */
+  async seedExternalRefund(input: {
+    id: string;
+    paymentIntentId: string;
+    amount: Cents;
+    status: GatewayRefundStatus;
+  }): Promise<GatewayRefundInfo> {
+    if (!input.id.startsWith("re_")) {
+      throw new Error("seedExternalRefund: refund id must start with re_");
+    }
+    if (this.refundsById.has(input.id)) {
+      throw new Error(`seedExternalRefund: refund ${input.id} already exists`);
+    }
+    const info: GatewayRefundInfo = { ...input };
+    this.refundsById.set(input.id, info);
+    return { ...info };
+  }
+
+  /**
+   * 按退款号取退款（#2091）：网关上没有这个退款号返回 undefined，不抛
+   * 错——手工抄进来的退款号抄错是正常输入，不是故障。
+   */
+  async getRefund(refundId: string): Promise<GatewayRefundInfo | undefined> {
+    const refund = this.refundsById.get(refundId);
+    return refund === undefined ? undefined : { ...refund };
   }
 
   private findIntent(id: string): PaymentIntentInfo {

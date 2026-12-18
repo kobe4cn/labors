@@ -19,8 +19,8 @@
 // 放弃过这张 Job 的 Worker 也不再自动派（#1999，ADR 0014「放弃后回到
 // 可抢」）：他本人手动 Grab 不受限，每轮多 1 次查询。dueRules 的接线
 // 由 marketplace.server.ts 注入（#2000），排在十条规则的最后。每轮批量
-// 读数据每样一次；每张 open Job 另
-// 查 2 次（阶段、Requester 标记），Reliability 只对筛完剩下的候选逐个
+// 读数据每样一次（open Job 的开放阶段也是一次批量查出，#2077）；每张
+// open Job 另查 1 次 Requester 标记，Reliability 只对筛完剩下的候选逐个
 // 查，且同一轮里同一个 Worker 只算一次（本轮 RoundData 内复用，#2076）。
 // 没有启用的规则时整轮提前返回，连全表 Job 都不读（#2076）。单张 Job
 // 兜住异常只记日志：一条失败不拖垮同一轮的其他 Job（安全与部署约定）。
@@ -183,12 +183,19 @@ export function autoGrabRule(deps: {
 
     // 算每张 open Job 当前阶段的开始时刻，过了手动时段的才处理；阶段
     // 记录留给 openPhaseAccess 用，不再二次查库。listJobs 是全表查询，
-    // 状态在这里筛（仓库没有按状态查的方法）。按开始时刻升序处理。
+    // 状态在这里筛（仓库没有按状态查的方法）。开放阶段一次批量查出
+    //（#2077，#1101：查库次数不随 open Job 数增长），没存过的 Job
+    // 不在 Map 里，autoGrabPhaseStartAt 按 undefined 处理。批量调用与
+    // 其他每轮批量读一样在单张 try/catch 之外：失败则整轮失败（语义
+    // 不变）。按开始时刻升序处理。
     const manualUntilMs = config.manualGrabMinutes * MINUTE_MS;
+    const openJobs = jobs.filter((job) => job.status === "open");
+    const phases = await deps.repo.listJobOpenPhases(
+      openJobs.map((job) => job.id),
+    );
     const due: DueJob[] = [];
-    for (const job of jobs) {
-      if (job.status !== "open") continue;
-      const phase = await deps.repo.getJobOpenPhase(job.id);
+    for (const job of openJobs) {
+      const phase = phases.get(job.id);
       const startedAt = autoGrabPhaseStartAt(phase, job, now);
       if (now.getTime() >= startedAt.getTime() + manualUntilMs) {
         due.push({ job, phase, startedAt });

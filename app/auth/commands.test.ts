@@ -6105,6 +6105,71 @@ describe("质保期 Dispute 裁决命令（#1337）", () => {
     );
   });
 
+  it("财务确认 refund 裁决：Claim 变 guaranteed，同一写入写 Guarantee 两条账与一条 Recovery 事件；dispute_loss_events 一张不写（验收标准 1，ADR 0006）", async () => {
+    const ctx = await disputedClaimCtx();
+    // 提交人是另一位 Operator（general）：提交与确认各是各的人（四眼，
+    // #1512 / #1608）
+    const submitter = commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "general" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    await submitter.submitWarrantyDisputeVerdict(ctx.raised.id, {
+      kind: "refund",
+      amount: AMOUNT,
+    });
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    ctx.clock.advance(60_000);
+
+    const confirmed = await operatorCommands(
+      ctx,
+      "finance",
+    ).confirmWarrantyDisputeVerdict(ctx.raised.id);
+
+    expect(confirmed.submittedBy).toBe("operator-2");
+    expect(confirmed.confirmedBy).toBe("operator-1");
+    expect(confirmed.resolvedAt).toEqual(ctx.clock.now());
+    // Claim 结成 guaranteed（确认前是 refused）
+    expect((await ctx.warrantyStore.get(ctx.raised.id))?.status).toBe(
+      "guaranteed",
+    );
+    // Guarantee 两条账：金额 = 提交裁决时的 amountCents（8_000 分），
+    // Requester 收款、原 Worker 产生等额 Recovery（组织单 requesterId
+    // 存的就是 orgId，个人单这里就是 requester-1）
+    const entries = await ctx.repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore.length + 2);
+    const [payout, recovery] = entries.slice(-2);
+    expect(payout).toMatchObject({
+      from: "GUARANTEE",
+      to: `REQUESTER:${USERS.requester.id}`,
+      amount: 8_000,
+      jobId: ctx.raised.jobId,
+    });
+    expect(recovery).toMatchObject({
+      from: `RECOVERY:${USERS.worker.id}`,
+      to: "GUARANTEE",
+      amount: 8_000,
+      jobId: ctx.raised.jobId,
+    });
+    // 恰好一条 Recovery 事件，记在原 Worker 头上
+    expect(
+      await ctx.warrantyStore.recoveryEventsForWorker(USERS.worker.id),
+    ).toEqual([
+      {
+        claimId: ctx.raised.id,
+        workerId: USERS.worker.id,
+        cause: "refused",
+        source: "guarantee",
+        at: ctx.clock.now(),
+      },
+    ]);
+    // 质保期 Dispute 的确认不走 Job Dispute 的败诉事件（#437）：一张都不写
+    expect(await ctx.disputeStore.lossEventsForWorker(USERS.worker.id)).toEqual(
+      [],
+    );
+  });
+
   it("普通运营（含未设权限）确认裁决 403，确认留痕不落（验收标准 2）", async () => {
     const ctx = await disputedClaimCtx();
     await operatorCommands(ctx).submitWarrantyDisputeVerdict(ctx.raised.id, {
@@ -6157,6 +6222,52 @@ describe("质保期 Dispute 裁决命令（#1337）", () => {
     ).confirmWarrantyDisputeVerdict(ctx.raised.id);
     expect(confirmed.submittedBy).toBe("operator-1");
     expect(confirmed.confirmedBy).toBe("operator-2");
+  });
+
+  it("财务确认自己提交的 refund 裁决：抛 DisputeSelfConfirmationError，Dispute 与账本都不变；另一位财务照常确认并写 Guarantee 两条账（验收标准 1，#1512 / #1608）", async () => {
+    const ctx = await disputedClaimCtx();
+    const finance = operatorCommands(ctx, "finance");
+    const submitted = await finance.submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "refund", amount: AMOUNT },
+    );
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      finance.confirmWarrantyDisputeVerdict(ctx.raised.id),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+    // 被拒后什么都不写：账本不多分录，退款裁决仍待确认、确认人未设
+    //（不能被自确认绕成无账结案或写账）
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    const stuck = await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id);
+    expect(stuck).toEqual(submitted);
+    expect(stuck?.resolvedAt).toBeUndefined();
+    // 提交人之外的另一位财务照常确认（种子里 operator-2 是普通运营，
+    // 这里自造第二个财务账号）
+    const confirmed = await commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "finance" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    ).confirmWarrantyDisputeVerdict(ctx.raised.id);
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-2");
+    // Guarantee 两条账：Requester 收款、原 Worker 等额 Recovery
+    const entries = await ctx.repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore.length + 2);
+    const [payout, recovery] = entries.slice(-2);
+    expect(payout).toMatchObject({
+      from: "GUARANTEE",
+      to: `REQUESTER:${USERS.requester.id}`,
+      amount: 8_000,
+      jobId: ctx.raised.jobId,
+    });
+    expect(recovery).toMatchObject({
+      from: `RECOVERY:${USERS.worker.id}`,
+      to: "GUARANTEE",
+      amount: 8_000,
+      jobId: ctx.raised.jobId,
+    });
   });
 });
 

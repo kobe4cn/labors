@@ -1142,6 +1142,62 @@ describePg("listAbandonedWorkers 查库次数（PG 专属，#1999）", () => {
   });
 });
 
+// listJobOpenPhases 给自动抢单规则一次查出多张 Job 的开放阶段用
+//（#2077），#1101：查库次数必须是常数，不是逐张查。
+describePg("listJobOpenPhases 查库次数（PG 专属，#2077）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("多张 Job 一次查出，空数组不发查询", async () => {
+    const jobIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const job = await repo.saveJob({
+        requesterId: "requester-1",
+        title: `开放阶段 ${i}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date("2026-01-05T09:00:00.000Z"),
+          end: new Date("2026-01-05T10:00:00.000Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+      });
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date("2026-01-01T08:30:00.000Z"),
+        priorityUntil: new Date("2026-01-01T08:40:00.000Z"),
+      });
+      jobIds.push(job.id);
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      const phases = await repo.listJobOpenPhases(jobIds);
+      expect(phases.size).toBe(3);
+      // 一条 WHERE job_id IN (...) 拿全部，不随 open Job 数量增长
+      expect(query).toHaveBeenCalledTimes(1);
+      // 空数组不发 SQL
+      expect(await repo.listJobOpenPhases([])).toEqual(new Map());
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // savePayoutWithLines 的事务性（#1307，PG 专属）：任一批次行写失败
 // 整批回滚。内存 fake 没有 FK，契约演不出回滚，只有 PG 能锁住。
 describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {

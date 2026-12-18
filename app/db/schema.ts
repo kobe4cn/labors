@@ -1535,6 +1535,8 @@ export const jobOpenPhases = pgTable("job_open_phases", {
     .references(() => jobs.id),
   favoriteUntil: at("favorite_until"),
   priorityUntil: at("priority_until"),
+  /** Job 转 open 的时刻（#2063），可空：旧行和没写它的调用方存 NULL。 */
+  startsAt: timestamp("starts_at", { withTimezone: true, mode: "date" }),
 });
 
 /**
