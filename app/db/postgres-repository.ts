@@ -3057,7 +3057,12 @@ export class PostgresRepository implements Repository {
     // 按主键 / 外键列排除，查库次数不随全表数据量增长。
     const entries = schema.ledgerEntries;
     const rows = await this.db
-      .select({ id: entries.id, amount: entries.amount, at: entries.at })
+      .select({
+        id: entries.id,
+        amount: entries.amount,
+        at: entries.at,
+        memo: entries.memo,
+      })
       .from(entries)
       .where(
         and(

@@ -1049,6 +1049,17 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
 - **字段**：比 `refund dispatch failed` 多一个 `reference`——Stripe 的退款
   id，拿它可以直接在 Stripe 后台找到这笔退款。
 - **处理**：
+  - **不要再在 Stripe 后台手工退一笔**来「补上这笔退款」：钱已经退出去了，
+    再退就是真的重复退款。正确做法只有两种：等下一轮重放自己补落记录
+    （默认，多数情况一轮就好）；或由财务 Operator 在运营端把告警里的
+    `reference` 退款号登记到这条分录上（Job 详情页的「登记网关外退款」
+    入口，`/operator/jobs/<jobId>/refunds`，#2094）——登记会直接写
+    `gateway_refunds` 并留审计，规则看到分录已有记录就跳过、不再派发。
+    重放眼看要拖过 24 小时、幂等键过期后重放会**真的再退一次**的，更要
+    先把退款号登记上，把这条分录标成已处理。登记页只收金额与分录相等的
+    退款：走拆分路径、只退了部分来源的退款号登记不进（金额对不上会被拒，
+    有 parts 的分录也不在登记列表里），这种按下面的对照表把缺的记录补进
+    `gateway_refund_parts`。
   - 只出现一轮：下一轮已经补上，不用处理。查库确认：
 
     ```sql

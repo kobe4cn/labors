@@ -6882,7 +6882,12 @@ export function repositoryContract(
       it("registerExternalRefund 成功：gateway_refunds 落一条 reference = 退款号的记录，分录不再可登记", async () => {
         const entry = await refundEntry();
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
 
         expect(
@@ -6921,7 +6926,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: second.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: second.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
         // 审计表没多写：换个退款号这条分录照常能登记
         expect(
@@ -6951,7 +6961,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
       });
 
@@ -6976,7 +6991,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
       });
 
@@ -7092,8 +7112,13 @@ export function repositoryContract(
         });
 
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: secured.id, amount: 10_000, at: PUBLISHED_AT },
-          { id: fee.id, amount: 500, at: REGISTERED_AT },
+          {
+            id: secured.id,
+            amount: 10_000,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
+          { id: fee.id, amount: 500, at: REGISTERED_AT, memo: "Refund Service Fee" },
         ]);
         expect(await repo.listRegistrableRefundEntries("job-3")).toEqual([]);
       });

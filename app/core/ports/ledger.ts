@@ -84,6 +84,9 @@ export interface RegistrableRefundEntry {
   id: string;
   amount: Cents;
   at: Date;
+  /** 账本分录的 memo 原文（#2094）：登记页要靠它区分退 Secured Amount
+   * 还是退 Service Fee 的分录，提示财务按分录逐条退款。 */
+  memo: string;
 }
 
 /**

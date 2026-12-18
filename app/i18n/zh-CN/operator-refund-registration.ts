@@ -1,0 +1,68 @@
+// 简体中文文案，key 与 en/operator-refund-registration.ts 一一对应（#2094）。
+import type enOperatorRefundRegistration from "../en/operator-refund-registration";
+
+// 约定：网关外退款是财务在支付网关后台手工退的款（ADR 0006）。整单退款
+// 在账本里记两条分录（工单价格一条、平台服务费一条，#2139），文案里要把
+// 「按分录逐条退款、金额必须等于分录」讲清楚，避免整单金额一次退掉。
+const zhCN: Record<
+  keyof typeof enOperatorRefundRegistration,
+  string
+> = {
+  "operator.refundRegistration.metaTitle": "网关外退款登记 · Labors",
+  "operator.refundRegistration.title": "网关外退款登记",
+  "operator.refundRegistration.description":
+    "本工单账本里还没有网关记录的退款分录，请按 Stripe 退款号逐条登记。",
+  "operator.refundRegistration.hint":
+    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条。请在 Stripe 后台按分录逐条退款（一条分录对应一笔退款），退款金额必须与分录金额完全相等。",
+  "operator.refundRegistration.backToJob": "返回工单",
+  "operator.refundRegistration.column.at": "记账时间",
+  "operator.refundRegistration.column.memo": "摘要",
+  "operator.refundRegistration.column.amount": "金额",
+  "operator.refundRegistration.column.actions": "操作",
+  "operator.refundRegistration.action": "登记退款",
+  "operator.refundRegistration.empty": "没有待登记的退款分录",
+  "operator.refundRegistration.emptyDescription":
+    "本工单的每条退款分录都已有网关记录。",
+  "operator.refundRegistration.form.title": "登记网关外退款",
+  "operator.refundRegistration.form.entryAmount": "分录金额",
+  "operator.refundRegistration.form.refundId": "Stripe 退款号",
+  "operator.refundRegistration.form.refundIdHelp":
+    "Stripe 后台里的退款号，以 re_ 开头。",
+  "operator.refundRegistration.form.refundIdPlaceholder": "re_…",
+  "operator.refundRegistration.form.reason": "原因",
+  "operator.refundRegistration.form.submit": "登记退款",
+  "operator.refundRegistration.form.saving": "登记中…",
+  "operator.refundRegistration.form.reasonRequired": "必须填写原因。",
+  "operator.refundRegistration.form.reasonInvalidCharacters":
+    "原因包含不允许的字符。",
+  "operator.refundRegistration.form.reasonTooLong": "原因太长了。",
+  "operator.refundRegistration.confirm.title": "确认登记",
+  "operator.refundRegistration.confirm.entry": "分录",
+  "operator.refundRegistration.confirm.refundId": "退款号",
+  "operator.refundRegistration.confirm.reason": "原因",
+  "operator.refundRegistration.confirm.button": "确认登记",
+  "operator.refundRegistration.success": "登记成功",
+  // 错误文案按 core 的错误码取固定话术：不回显用户输入和网关原文。
+  "operator.refundRegistration.error.unconfirmed": "请先确认登记再提交。",
+  "operator.refundRegistration.error.invalidInput": "请求不合法。请刷新后重试。",
+  "operator.refundRegistration.error.invalidRefundId":
+    "退款号必须是 re_ 开头，后面是字母、数字或下划线。",
+  "operator.refundRegistration.error.refundNotFound":
+    "支付网关上查无这笔退款号。",
+  "operator.refundRegistration.error.refundNotSucceeded":
+    "这笔退款在支付网关上还未完成。",
+  "operator.refundRegistration.error.paymentNotOfJob":
+    "这笔退款不在本工单的第一笔收款上。",
+  "operator.refundRegistration.error.amountMismatch":
+    "退款金额必须等于所选分录的金额。",
+  "operator.refundRegistration.error.entryNotRegistrable":
+    "这条分录已有网关记录或已不存在。请刷新列表。",
+  "operator.refundRegistration.error.duplicateRefundId":
+    "这个退款号已经登记过。",
+  "operator.refundRegistration.error.alreadyRecorded":
+    "这条分录已有网关退款、差额或拆分记录。",
+  "operator.refundRegistration.error.gatewayUnavailable":
+    "支付网关暂不可用。请稍后重试。",
+};
+
+export default zhCN;
