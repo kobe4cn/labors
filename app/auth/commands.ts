@@ -522,6 +522,10 @@ export interface Commands {
    * 都能调；kind 为 payWorker / refundRequester / split 时走资金类裁决
    * （split 的 workerBps 由 core 校验，提交只留痕、不写账本），kind 为
    * rework 时转调 orderDisputeRework 的同一段逻辑（#548：立即退回返工）。
+   * input 里的 badFaith: { reason }（#1323，可选）原样透传给 core：勾选
+   * 「恶意发起」时随资金类裁决给本单 Requester 打 Bad-faith Flag，理由
+   * 由 core 校验（parseBadFaithReason），不合法抛 DisputeVerdictError、
+   * 不写任何东西；rework 分支不接标记。
    */
   submitDisputeVerdict(
     assignmentId: string,
@@ -1799,9 +1803,13 @@ export function commandsFor(
       if (typeof input !== "object" || input === null) {
         throw new DisputeVerdictError("verdict input must be an object");
       }
-      const { kind, workerBps } = input as {
+      const { kind, workerBps, badFaith } = input as {
         kind?: unknown;
         workerBps?: unknown;
+        // 形状在运行时可能不是对象（表单层透传）：core 用 ?. 取 reason
+        // 并交给 parseBadFaithReason 拒掉，这里不做二次校验（同一规则
+        // 只有 core 一份）。
+        badFaith?: { reason: unknown };
       };
       // rework 不动钱：转调 orderDisputeRework 的同一段逻辑（#548）
       if (kind === "rework") {
@@ -1813,10 +1821,13 @@ export function commandsFor(
         );
       }
       // workerBps 只在 kind === "split" 时有意义，校验由 core 的
-      // parseWorkerBps 做（门面自己调），命令层不重复校验。
+      // parseWorkerBps 做（门面自己调），命令层不重复校验。badFaith
+      //（#1323）原样透传：core 在碰存储前校验理由，不合法抛
+      // DisputeVerdictError、裁决与事件都不写。
       return wired.submitMoneyVerdict(user.id, assignmentId, {
         kind,
         workerBps,
+        badFaith,
       });
     },
     async orderDisputeRework(assignmentId) {

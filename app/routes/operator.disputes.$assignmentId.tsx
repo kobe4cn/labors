@@ -37,6 +37,7 @@ import {
 import type { Route } from "./+types/operator.disputes.$assignmentId";
 
 import { requireOperator } from "../auth/session.server";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import type { DisputeVerdictKind } from "../core/dispute";
 import { mapPointUrl } from "../core/map-link";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
@@ -66,6 +67,7 @@ import {
   splitPreview,
 } from "../operator/dispute-verdict-form";
 import { readFormData } from "../form.server";
+import { parseFreeText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
 import { singleString } from "../operator/category-form";
 import { getServerContentTranslator } from "../translate/translator.server";
@@ -74,7 +76,7 @@ import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
-import { Field, Input } from "../ui/field";
+import { Field, Input, Textarea } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
 import { TextLabel } from "../ui/text-label";
@@ -112,14 +114,21 @@ type ChatRow = {
   sentAt: string;
 };
 
-/** action 回显给表单的回填值（400 / 409 后保留用户输入，写法同 jobs/new）。 */
+/** action 回显给表单的回填值（400 / 409 后保留用户输入，写法同 jobs/new）。
+ *  badFaithChecked 回填「恶意发起」勾选框（#1323）：报错后勾选状态不丢。 */
 type VerdictFormEcho = {
   intent: string;
   workerPercent: string;
+  badFaithChecked: boolean;
 };
 
 /** action 的错误键：只有这几个字典键有对应文案，组件按键取文案。 */
-type VerdictFormError = "invalid_kind" | "invalid_percent" | "conflict";
+type VerdictFormError =
+  | "invalid_kind"
+  | "invalid_percent"
+  | "conflict"
+  | "badFaithReasonRequired"
+  | "badFaithReasonInvalid";
 
 /** action 返回给组件的数据：错误键加可回填的用户输入。 */
 type VerdictFormResult = {
@@ -314,6 +323,8 @@ const FORM_ERRORS: readonly VerdictFormError[] = [
   "invalid_kind",
   "invalid_percent",
   "conflict",
+  "badFaithReasonRequired",
+  "badFaithReasonInvalid",
 ];
 
 /** actionData 过了序列化，防御性读取：键外值回落到无提示，不让页面 500（同 operator.recoveries #226）。 */
@@ -330,12 +341,21 @@ function verdictFormResultOf(actionData: unknown): VerdictFormResult | undefined
   }
   let echo: VerdictFormEcho | undefined;
   if ("echo" in raw && typeof raw.echo === "object" && raw.echo !== null) {
-    const candidate = raw.echo as { intent?: unknown; workerPercent?: unknown };
+    const candidate = raw.echo as {
+      intent?: unknown;
+      workerPercent?: unknown;
+      badFaithChecked?: unknown;
+    };
     if (
       typeof candidate.intent === "string" &&
       typeof candidate.workerPercent === "string"
     ) {
-      echo = { intent: candidate.intent, workerPercent: candidate.workerPercent };
+      echo = {
+        intent: candidate.intent,
+        workerPercent: candidate.workerPercent,
+        // 缺键或非布尔（旧形状、序列化意外）一律按未勾选回显。
+        badFaithChecked: candidate.badFaithChecked === true,
+      };
     }
   }
   return { error: raw.error as VerdictFormError, echo };
@@ -422,7 +442,8 @@ export async function action({ request, params }: Route.ActionArgs) {
         return data(
           {
             error: "conflict",
-            echo: { intent: kind, workerPercent: "" },
+            // Rework 没有勾选框：回填里固定未勾选。
+            echo: { intent: kind, workerPercent: "", badFaithChecked: false },
           } satisfies VerdictFormResult,
           { status: 409 },
         );
@@ -436,6 +457,13 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 拆分才读百分比：先在路由层解析成 bps（格式 + 范围，任何失败 400 且
   // 不进 core、不写库）；其余两种裁决不读这个字段，core 侧也忽略它。
   const workerPercent = singleString(form, "workerPercent") ?? "";
+  // 「恶意发起」勾选框（#1323）：勾选时键恰好一个固定值 "on"；重复键、
+  // File、其他值一律按未勾选处理——裁决照常提交、不写 flag（理由框有
+  // 内容也一样）。checkbox 未勾选时浏览器不带这个键。rework / confirm
+  // 分支在上面已经 return，不带 flag（core 只接资金类裁决的标记）。
+  const badFaithValues = form.getAll("badFaith");
+  const badFaithChecked =
+    badFaithValues.length === 1 && badFaithValues[0] === "on";
   let workerBps: number | undefined;
   if (kind === "split") {
     const parsed = parseWorkerPercent(workerPercent);
@@ -443,32 +471,69 @@ export async function action({ request, params }: Route.ActionArgs) {
       return data(
         {
           error: "invalid_percent",
-          echo: { intent: kind, workerPercent },
+          echo: { intent: kind, workerPercent, badFaithChecked },
         } satisfies VerdictFormResult,
         { status: 400 },
       );
     }
     workerBps = parsed;
   }
+  // 勾选了才读理由：先在路由层清洗（parseFreeText，与 Job 说明同一套
+  // 判定），只有空白 / 超长 / 含控制字符在这里 400 回显，不进 core、
+  // 不写任何东西。parseFreeText 保留的 TAB / LF / CR 由 core 的
+  // parseBadFaithReason 拒（理由是审计记录，不 trim、不规范化），那个
+  // 错在下面按理由错误回显。
+  let badFaithReason: string | undefined;
+  if (badFaithChecked) {
+    const parsed = parseFreeText(
+      singleString(form, "badFaithReason") ?? "",
+      MAX_REJECTION_REASON_LENGTH,
+    );
+    if ("error" in parsed) {
+      return data(
+        {
+          error:
+            parsed.error === "required"
+              ? "badFaithReasonRequired"
+              : "badFaithReasonInvalid",
+          echo: { intent: kind, workerPercent, badFaithChecked: true },
+        } satisfies VerdictFormResult,
+        { status: 400 },
+      );
+    }
+    badFaithReason = parsed.text;
+  }
   try {
-    await commands.submitDisputeVerdict(params.assignmentId, { kind, workerBps });
+    await commands.submitDisputeVerdict(params.assignmentId, {
+      kind,
+      workerBps,
+      // 勾选才带标记：core 在同一步里写裁决与 flag 事件，理由再校验一次
+      //（路由层挡不住 TAB / LF / CR），不合法时不写任何东西。
+      ...(badFaithReason === undefined
+        ? {}
+        : { badFaith: { reason: badFaithReason } }),
+    });
   } catch (error) {
     // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后 class
     // 不是同一个（写法同 requester.jobs.$jobId）。DisputeVerdictError 是
-    // core 的兜底校验（路由层已挡，正常到不了）→ 400；状态不符 / 已提交
-    // 过（终局）或并发落败 → 409，不回显 core 的英文 message。
+    // core 的兜底校验（路由层已挡 kind 与百分比，带勾选时只可能是理由
+    // 里的 TAB / LF / CR）→ 400；状态不符 / 已提交过（终局）或并发落败
+    // → 409，不回显 core 的英文 message。
     const errorName = error instanceof Error ? error.name : undefined;
     if (errorName === "DisputeVerdictError") {
-      return data(
-        { error: "invalid_percent" } satisfies VerdictFormResult,
-        { status: 400 },
-      );
+      const result: VerdictFormResult = badFaithChecked
+        ? {
+            error: "badFaithReasonInvalid",
+            echo: { intent: kind, workerPercent, badFaithChecked: true },
+          }
+        : { error: "invalid_percent" };
+      return data(result, { status: 400 });
     }
     if (errorName === "DisputeStateError") {
       return data(
         {
           error: "conflict",
-          echo: { intent: kind, workerPercent },
+          echo: { intent: kind, workerPercent, badFaithChecked },
         } satisfies VerdictFormResult,
         { status: 409 },
       );
@@ -507,15 +572,36 @@ function verdictLabel(
   return t(lang, "operator.disputeEvidence.ruling.status.reworkOrdered");
 }
 
+/** 「恶意发起」理由的字段错误文案（两个错误键各对应一条，不写嵌套三元）。 */
+function badFaithReasonError(
+  lang: Lang,
+  error: VerdictFormError | undefined,
+): string | undefined {
+  if (error === "badFaithReasonRequired") {
+    return t(
+      lang,
+      "operator.disputeEvidence.form.error.badFaithReasonRequired",
+    );
+  }
+  if (error === "badFaithReasonInvalid") {
+    return t(
+      lang,
+      "operator.disputeEvidence.form.error.badFaithReasonInvalid",
+    );
+  }
+  return undefined;
+}
+
 /**
- * 裁决表单（#1293 资金类；#1294 加要求 Rework）：资金类三个选项，选
- * 「按比例拆分」时输入 Worker 份额并按输入实时预览两边金额（与确认时
- * 落账本同一条拆法，见 dispute-verdict-form.ts）；canOrderRework 为真
- * 时多一个「要求 Rework」选项。出现条件由 loader 判定并在下发前算好；
- * 真正的门禁是 action 与 core 的状态检查，不靠隐藏表单。400 / 409 后
- * 经 actionData 回填用户输入（写法同 jobs/new）。actionData 由页面组件
- * 解析后传入（#1295）：409 冲突提示在裁决卡片层——提交裁决与财务确认
- * 共用，结案后没有本表单也要看得到——这里只留 invalid_kind。
+ * 裁决表单（#1293 资金类；#1294 加要求 Rework；#1323 加「恶意发起」
+ * 勾选框与理由框）：资金类三个选项，选「按比例拆分」时输入 Worker
+ * 份额并按输入实时预览两边金额（与确认时落账本同一条拆法，见
+ * dispute-verdict-form.ts）；canOrderRework 为真时多一个「要求
+ * Rework」选项。出现条件由 loader 判定并在下发前算好；真正的门禁是
+ * action 与 core 的状态检查，不靠隐藏表单。400 / 409 后经 actionData
+ * 回填用户输入（写法同 jobs/new）。actionData 由页面组件解析后传入
+ *（#1295）：409 冲突提示在裁决卡片层——提交裁决与财务确认共用，结案
+ * 后没有本表单也要看得到——这里只留 invalid_kind 与理由错误。
  */
 function VerdictForm({
   lang,
@@ -543,6 +629,17 @@ function VerdictForm({
   const [workerPercent, setWorkerPercent] = useState(
     result?.echo?.workerPercent ?? "",
   );
+  // 「恶意发起」勾选框（#1323）：报错回填后勾选状态不丢。理由文本不回填
+  //（留在服务器侧的只有不合法输入，让操作员重新输入）。
+  const [badFaith, setBadFaith] = useState(
+    result?.echo?.badFaithChecked === true,
+  );
+  const [badFaithReason, setBadFaithReason] = useState("");
+  // 勾选框只在选了资金类裁决时出现：flag 只随资金类裁决写（core 不接
+  // rework 的标记），选 Rework 时连同理由框一起隐藏，避免勾了又被静默
+  // 丢掉。
+  const moneyKindSelected =
+    kind !== null && (MONEY_KINDS as readonly string[]).includes(kind);
   // 只在输入能解析成合法 bps 时预览；解析失败保持安静，等提交时由
   // action 给出同一套文案的错误（预览不重复报错）。
   const previewBps = parseWorkerPercent(workerPercent);
@@ -616,6 +713,51 @@ function VerdictForm({
               baseCents={splitBase}
               settlement={preview}
             />
+          )}
+        </div>
+      )}
+      {moneyKindSelected && (
+        <div className="flex flex-col gap-2">
+          <label className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground">
+            <input
+              type="checkbox"
+              name="badFaith"
+              value="on"
+              checked={badFaith}
+              onChange={(event) => setBadFaith(event.target.checked)}
+              disabled={submitting}
+              className="size-4 accent-primary"
+            />
+            <span>
+              {t(lang, "operator.disputeEvidence.form.badFaith.label")}
+            </span>
+          </label>
+          <p className="text-[13px] text-muted-foreground">
+            {t(lang, "operator.disputeEvidence.form.badFaith.help")}
+          </p>
+          {badFaith && (
+            // 不加 required：理由为空时让 action 回 400 的表单级报错
+            //（勾选状态与裁决选项一并回填），不用浏览器原生提示拦下。
+            <Field
+              label={t(lang, "operator.disputeEvidence.form.badFaith.reason")}
+              help={t(
+                lang,
+                "operator.disputeEvidence.form.badFaith.reasonHelp",
+              )}
+              error={badFaithReasonError(lang, result?.error)}
+              disabled={submitting}
+            >
+              {(control) => (
+                <Textarea
+                  {...control}
+                  name="badFaithReason"
+                  maxLength={MAX_REJECTION_REASON_LENGTH}
+                  autoComplete="off"
+                  value={badFaithReason}
+                  onChange={(event) => setBadFaithReason(event.target.value)}
+                />
+              )}
+            </Field>
           )}
         </div>
       )}
