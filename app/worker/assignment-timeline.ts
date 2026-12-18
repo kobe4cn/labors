@@ -20,8 +20,11 @@
 //   待提交」作 current，「已验收」「已打款」upcoming。
 // - disputed：凭证步 done（没交过凭证时不带时间），打回相关节点之后、
 //   「已验收」之前加「Dispute 中」作 current，「已验收」「已打款」upcoming。
-//   缺口：Dispute 已结案（资金类裁决确认后）但状态仍是 disputed 的单也
-//   显示「Dispute 中」——纯函数拿不到结案信息，留给 #2150。
+//   Dispute 已结案（资金类裁决经财务确认，#2150）的不在此列：调用方把
+//   记录的 resolvedAt 传进来（判定与同页裁决卡共用 workerDisputeView
+//   的口径），结案节点换成「已结案」done 带结案时刻、去掉「已验收」
+//   「已打款」——裁决确认后不会写 acceptedAt，全退 Requester 的单也
+//   没有 Worker 打款，留着 upcoming 会误导；时间线不读账本。
 // current 节点一律不带时间（现有惯例）。
 // 「已打款」一律 upcoming、不带时间：Payout 按 Worker 汇总（账本记到
 // Worker 名下），单张工单拿不到打款时刻，不读账本去推断。
@@ -43,6 +46,9 @@ const REJECTED_LABEL_KEY = "common.status.rejectedByRequester" as const;
 const HANDED_TO_OPERATOR_LABEL_KEY = "common.status.handedToOperator" as const;
 const REWORK_PENDING_LABEL_KEY = "common.status.reworkPending" as const;
 const DISPUTED_LABEL_KEY = "common.status.disputed" as const;
+// 结案节点（#2150）与 Dispute 结案徽章（#2163）共用同一个键：同一个
+// 状态全站一个文案，不另立「争议已结案」之类的近义键。
+const DISPUTE_RESOLVED_LABEL_KEY = "common.status.disputeResolved" as const;
 
 /**
  * 这次 Dispute 是不是「第二次打回直接带进」的（#1174）：Core 的
@@ -100,6 +106,10 @@ export function assignmentTimeline(
   assignment: Assignment,
   lang: Lang,
   isDelivery: boolean,
+  // Dispute 已结案的时刻（DisputeRecord.resolvedAt，#2150）。只认资金类
+  // 裁决财务确认的口径由调用方（loader 的 workerDisputeView）把关；只
+  // 提交未确认、Rework 都没有值，走下面的「Dispute 中」current。
+  disputeResolvedAt?: Date,
 ): TimelineItem[] {
   const { done, current } = STATUS_STEPS[assignment.status];
   // 签到前 Abandonment 进入的 withdrawn（#631）没有 checkedInAt：签到
@@ -153,8 +163,17 @@ export function assignmentTimeline(
   // 之前（打回后重交）只会出现在 evidenceSubmitted 或重交后才进的
   // Dispute：那时 current 节点要在凭证之后，所以分开插。
   let statusNode: TimelineItem | undefined;
+  // 已结案的 disputed 单（#2150）：结案节点 done 带时刻，不是 current。
+  const disputeResolved =
+    assignment.status === "disputed" && disputeResolvedAt !== undefined;
   if (assignment.status === "rejected") {
     statusNode = { label: t(lang, REWORK_PENDING_LABEL_KEY), state: "current" };
+  } else if (disputeResolved) {
+    statusNode = {
+      label: t(lang, DISPUTE_RESOLVED_LABEL_KEY),
+      time: formatDateTime(disputeResolvedAt, lang),
+      state: "done",
+    };
   } else if (assignment.status === "disputed") {
     statusNode = { label: t(lang, DISPUTED_LABEL_KEY), state: "current" };
   }
@@ -164,6 +183,11 @@ export function assignmentTimeline(
   } else {
     steps.splice(2, 0, ...extra);
     if (statusNode) steps.splice(3 + extra.length, 0, statusNode);
+  }
+  // 已结案时去掉末尾的「已验收」「已打款」（#2150）：上面所有插入都在
+  // 「已验收」之前，这两个主线节点总在数组最后两个位置。
+  if (disputeResolved) {
+    steps.splice(steps.length - 2, 2);
   }
   return steps;
 }
