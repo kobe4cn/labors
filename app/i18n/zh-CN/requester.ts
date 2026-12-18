@@ -395,6 +395,31 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.confirmRepair": "确认返修完成",
   "requester.jobDetail.warranty.confirmConflict":
     "这张返修申请现在不能确认，刷新后查看最新状态。",
+  // 发起质保期 Dispute（#1978，#1335 拆 1/2）：refused / timedOut、还在
+  // 质保期内且没有 Dispute 的 Claim 带「发起 Dispute」表单（说明加照片，
+  // 与 Worker 发起 Dispute 同一套规则）；提交后这条 Claim 显示等待运营
+  // 裁决（Operator 按术语表译「运营」，Dispute 不译）。
+  "requester.jobDetail.warranty.dispute.statementLabel": "写明分歧所在（必填）",
+  "requester.jobDetail.warranty.dispute.photoLabel": "添加照片（可选，最多 5 张）",
+  "requester.jobDetail.warranty.dispute.submit": "发起 Dispute",
+  "requester.jobDetail.warranty.dispute.pending": "已提交 Dispute，等待运营裁决",
+  // 说明的字段错误码（与 Worker 发起 Dispute 同一套）：不回显提交的说明。
+  "requester.jobDetail.warranty.dispute.error.statement.required":
+    "请写明分歧所在。",
+  "requester.jobDetail.warranty.dispute.error.statement.invalidCharacters":
+    "说明包含无法保存的字符，请去掉特殊字符后重试。",
+  "requester.jobDetail.warranty.dispute.error.statement.tooLong":
+    "说明不能超过 500 字。",
+  "requester.jobDetail.warranty.dispute.error.photo.tooMany":
+    "最多添加 5 张照片。",
+  "requester.jobDetail.warranty.dispute.error.photo.tooLarge":
+    "有一张照片太大。",
+  "requester.jobDetail.warranty.dispute.error.photo.invalid":
+    "照片读取失败，请重新选择图片文件。",
+  // 发起撞上状态变化的 409：Claim 已不是可争议的状态（被别处处理、
+  // 质保期已过或已有 Dispute）。
+  "requester.jobDetail.warranty.dispute.conflict":
+    "这张返修申请现在不能发起 Dispute，刷新后查看最新状态。",
   // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
   //「Block」，不用「黑名单」「熟人」）：未标记时两个按钮；已标记时显示
   // 当前状态和「取消」（互斥，后写覆盖，UI 只有一个状态）。不带 Worker

@@ -141,7 +141,9 @@ type RejectionView = {
 
 /** #1542 loader 下发的质保区块：endsOnText 是已格式化的到期日；canRaise
  * = 在质保期内且没有未结束的 Claim；claims 是这个 Assignment 的全部
- *  Claim，按发起时间倒序（#1543）。 */
+ *  Claim，按发起时间倒序（#1543）。#1978 起每张还带这张 Claim 的质保期
+ *  Dispute 状态（无记录是 null）与 canRaiseDispute（refused / timedOut、
+ *  期内、还没有 Dispute）。 */
 type WarrantyView = {
   endsOnText: string;
   canRaise: boolean;
@@ -153,6 +155,8 @@ type WarrantyView = {
     status: WarrantyClaimStatus;
     displayStatus: WarrantyClaimStatus | "reassignedRepairSubmitted";
     canConfirm: boolean;
+    dispute: { pending: boolean } | null;
+    canRaiseDispute: boolean;
   }[];
 };
 
@@ -248,6 +252,10 @@ type DetailActionData =
   // #1583 确认返修完成：409 只有一种（这张 Claim 已不是「已提交返修」），
   // 不带 reason。
   | { conflict: true; intent: "confirmWarrantyRepair" }
+  // #1978 发起质保期 Dispute：409 只有一种（这张 Claim 已不可争议），
+  // 400 只有说明 / 照片的错误码。
+  | { conflict: true; intent: "raiseWarrantyDispute" }
+  | { fieldErrors: { disputeStatement?: string; disputePhoto?: string } }
   | { fieldErrors: { description: string } };
 
 function renderDetail(
@@ -3770,6 +3778,14 @@ function hiddenValues(form: string, name: string): string[] {
   ].map((m) => m[0].match(/value="([^"]*)"/)?.[1] ?? "");
 }
 
+/** 发起质保期 Dispute 的表单片段（带 intent=raiseWarrantyDispute 隐藏域
+ *  的 <form>，#1978），按出现顺序；没有时为空数组。 */
+function disputeFormHtmls(html: string): string[] {
+  return [...html.matchAll(/<form[^>]*>[\s\S]*?<\/form>/g)]
+    .map((m) => m[0])
+    .filter((form) => form.includes('value="raiseWarrantyDispute"'));
+}
+
 /** 一条 Claim 停在 status（其余同 RAISED_CLAIM，#1583）：displayStatus 与
  *  canConfirm 按 loader 的算法给（#1595）——原 Worker 返修已提交的带确认
  *  按钮；另派的由调用方自己改写这两个字段。 */
@@ -3805,6 +3821,14 @@ function reassignedClaim(repairSubmitted: boolean): WarrantyView["claims"][numbe
 const CONFIRM_REPAIR = "Confirm repair is done";
 const CONFIRM_CONFLICT =
   "This Warranty Claim can't be confirmed right now. Refresh to see its latest status.";
+// 发起质保期 Dispute（#1978）：可争议 Claim 的表单文案与 409 冲突提示。
+const DISPUTE_STATEMENT_LABEL = "Describe what went wrong (required)";
+const DISPUTE_PHOTO_LABEL = "Add photos (optional, up to 5)";
+const DISPUTE_SUBMIT = "Raise a Dispute";
+const DISPUTE_PENDING =
+  "Dispute submitted, waiting for the Operator's decision";
+const DISPUTE_CONFLICT =
+  "This Warranty Claim can't be disputed right now. Refresh to see its latest status.";
 
 
 const WARRANTY_ENDS_ON = "9 Feb 2027";
@@ -3826,6 +3850,9 @@ const RAISED_CLAIM: WarrantyView = {
       status: "open",
       displayStatus: "open",
       canConfirm: false,
+      // open 不是可争议的状态（#1978），也没有 Dispute 记录。
+      dispute: null,
+      canRaiseDispute: false,
     },
   ],
 };
@@ -3840,6 +3867,9 @@ const CLOSED_CLAIM: WarrantyView["claims"][number] = {
   status: "closed",
   displayStatus: "closed",
   canConfirm: false,
+  // closed 同样不可争议、无记录（#1978）。
+  dispute: null,
+  canRaiseDispute: false,
 };
 const CLAIM_HISTORY: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
@@ -4340,6 +4370,193 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
       "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
     );
   });
+
+  // 发起质保期 Dispute（#1978，#1335 拆 1/2）：表单按 loader 算好的
+  // canRaiseDispute 出现在这条 Claim 里（refused / timedOut、期内、还没
+  // 有 Dispute），带 claimId 指明是哪一条。
+  it("refused 且 canRaiseDispute：这条 Claim 里出现发起 Dispute 表单（说明加照片），带这条的 claimId", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [claimWithStatus("refused", { canRaiseDispute: true })],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    // 先锁住 Claim 本身照常显示（被拒的状态名与说明），再断言表单。
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("Worker declined the repair");
+    expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
+    const forms = disputeFormHtmls(html);
+    expect(forms).toHaveLength(1);
+    expect(hiddenValues(forms[0]!, "claimId")).toEqual(["claim-1"]);
+    // label 断言放在表单片段作用域：卡里还有发起 Claim 表单的 label
+    // （refused 已结束、不拦发起 Claim——canRaise 只看未结束的 Claim），
+    // 两个表单在同一张卡里共存，Dispute 表单自己恰好两个 label。
+    expect(textsOf(forms[0]!, "label")).toEqual([
+      DISPUTE_STATEMENT_LABEL,
+      DISPUTE_PHOTO_LABEL,
+    ]);
+    expect(textsOf(items[0]!, "button")).toEqual([DISPUTE_SUBMIT]);
+    // 说明可以分行（textarea），照片多选、只收图片。
+    expect(items[0]).toContain('name="statement"');
+    expect(items[0]).toMatch(/<textarea[^>]*name="statement"/);
+    expect(items[0]).toMatch(/type="file"[^>]*name="photos"|name="photos"[^>]*type="file"/);
+    expect(items[0]).toContain("multiple");
+    expect(items[0]).toContain('accept="image/*"');
+    // 发起 Claim 表单照常在卡里（同上），确认按钮不出现（Claim 停在 refused）。
+    expect(hasClaimForm(html)).toBe(true);
+    expect(confirmForms(html)).toBe(0);
+  });
+
+  it("timedOut 且 canRaiseDispute：同样出现发起 Dispute 表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [claimWithStatus("timedOut", { canRaiseDispute: true })],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(claimStatusOf(claimItems(cards[0]!)[0]!)).toBe(
+      "Warranty Claim timed out",
+    );
+    expect(disputeFormHtmls(html)).toHaveLength(1);
+    expect(textsOf(html, "button")).toContain(DISPUTE_SUBMIT);
+  });
+
+  it("不可争议的 Claim（canRaiseDispute false）：没有发起 Dispute 表单（已在历史里的 closed 与进行中的 open 都不出现）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: CLAIM_HISTORY,
+    });
+
+    expect(claimItems(warrantyCards(html, "Warranty")[0]!)).toHaveLength(2);
+    expect(disputeFormHtmls(html)).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain(DISPUTE_SUBMIT);
+  });
+
+  it("两张都可争议：两个发起 Dispute 表单各在自己的 Claim 里，claimId 分别是各自的 id", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          claimWithStatus("timedOut", { canRaiseDispute: true }),
+          claimWithStatus("refused", {
+            id: "claim-older",
+            canRaiseDispute: true,
+          }),
+        ],
+      },
+    });
+
+    const forms = disputeFormHtmls(html);
+    expect(forms).toHaveLength(2);
+    expect(forms.map((form) => hiddenValues(form, "claimId"))).toEqual([
+      ["claim-1"],
+      ["claim-older"],
+    ]);
+  });
+
+  it("已提交 Dispute（dispute.pending）：这条 Claim 显示「等待裁决」，表单消失", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          claimWithStatus("refused", {
+            dispute: { pending: true },
+            canRaiseDispute: false,
+          }),
+        ],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    // 先锁住 Claim 行仍唯一（有一条被拒的 Claim），再断言等待文案。
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("Worker declined the repair");
+    // textsOf 不反转义：等待文案里的撇号 SSR 输出成 &#x27;（同
+    // claimDescriptionOf 的还原写法）。
+    expect(
+      textsOf(items[0]!, "p").map((text) => text.replaceAll("&#x27;", "'")),
+    ).toContain(DISPUTE_PENDING);
+    // 有 Dispute 时 Claim 状态仍是 refused：不能再发起，表单消失。
+    expect(disputeFormHtmls(html)).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain(DISPUTE_SUBMIT);
+  });
+
+  it("已裁决的 Dispute（pending false）：既不显示等待裁决，也没有表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          claimWithStatus("refused", {
+            dispute: { pending: false },
+            canRaiseDispute: false,
+          }),
+        ],
+      },
+    });
+
+    expect(textsOf(html, "p")).not.toContain(DISPUTE_PENDING);
+    expect(disputeFormHtmls(html)).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain(DISPUTE_SUBMIT);
+  });
+
+  it("发起的 400（statement required）：说明字段下内联显示错误，说明框 aria-invalid、照片字段不带", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [claimWithStatus("refused", { canRaiseDispute: true })],
+        },
+      },
+      "en",
+      { fieldErrors: { disputeStatement: "required" } },
+    );
+
+    expect(html).toContain("Please describe what went wrong.");
+    expect(disputeFormHtmls(html)).toHaveLength(1);
+    // 只有说明框带 aria-invalid（照片字段没报错）。
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
+    expect(html.match(/<textarea[^>]*name="statement"[^>]*>/)?.[0]).toContain(
+      'aria-invalid="true"',
+    );
+  });
+
+  it("发起撞上状态变化（409）：页面只有 Dispute 专用的一条提示，不是确认或通用编辑冲突", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },
+      "en",
+      { conflict: true, intent: "raiseWarrantyDispute" },
+    );
+
+    expect(alertTexts(html)).toHaveLength(1);
+    expect(alertTexts(html)).toContain(DISPUTE_CONFLICT);
+    expect(alertTexts(html)).not.toContain(CONFIRM_CONFLICT);
+    expect(alertTexts(html)).not.toContain(
+      "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
+    );
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
@@ -4616,5 +4833,87 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
 
     expect(textsOf(html, "h2")).not.toContain("质保");
     expect(hasClaimForm(html)).toBe(false);
+  });
+
+  // 发起质保期 Dispute（#1978）：中文的表单文案、等待文案与 409 提示。
+  it("refused 且 canRaiseDispute：中文的发起 Dispute 表单（说明加照片）出现在这条 Claim 里，英文文案不出现", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [claimWithStatus("refused", { canRaiseDispute: true })],
+        },
+      },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    // 先锁住 Claim 行仍唯一（有一条被拒的 Claim），再断言表单。
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("工人拒绝返修");
+    const forms = disputeFormHtmls(html);
+    expect(forms).toHaveLength(1);
+    expect(hiddenValues(forms[0]!, "claimId")).toEqual(["claim-1"]);
+    // label 断言放在表单片段作用域：卡里还有发起 Claim 表单的 label
+    // （refused 已结束、不拦发起 Claim，两个表单同卡共存）。
+    expect(textsOf(forms[0]!, "label")).toEqual([
+      "写明分歧所在（必填）",
+      "添加照片（可选，最多 5 张）",
+    ]);
+    expect(textsOf(items[0]!, "button")).toEqual(["发起 Dispute"]);
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(html).not.toContain(DISPUTE_STATEMENT_LABEL);
+    expect(html).not.toContain(DISPUTE_SUBMIT);
+  });
+
+  it("已提交 Dispute（dispute.pending）：显示「已提交 Dispute，等待运营裁决」，表单消失", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [
+            claimWithStatus("refused", {
+              dispute: { pending: true },
+              canRaiseDispute: false,
+            }),
+          ],
+        },
+      },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    expect(textsOf(items[0]!, "p")).toContain("已提交 Dispute，等待运营裁决");
+    expect(disputeFormHtmls(html)).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain("发起 Dispute");
+    // 英文等待文案不出现（字典按语言取，不串）。
+    expect(html).not.toContain(DISPUTE_PENDING);
+  });
+
+  it("发起撞上状态变化（409）：页面只有中文的 Dispute 专用提示，不是确认或通用编辑冲突", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },
+      "zh-CN",
+      { conflict: true, intent: "raiseWarrantyDispute" },
+    );
+
+    expect(alertTexts(html)).toHaveLength(1);
+    expect(alertTexts(html)).toContain(
+      "这张返修申请现在不能发起 Dispute，刷新后查看最新状态。",
+    );
+    expect(alertTexts(html)).not.toContain(
+      "这张返修申请现在不能确认，刷新后查看最新状态。",
+    );
+    expect(alertTexts(html)).not.toContain(DISPUTE_CONFLICT);
   });
 });
