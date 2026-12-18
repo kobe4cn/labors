@@ -2372,6 +2372,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    UNION ALL SELECT 'recovery_actions', count(*) FROM recovery_actions
    UNION ALL SELECT 'additional_bonuses', count(*) FROM additional_bonuses
    UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts
+   UNION ALL SELECT 'top_ups', count(*) FROM top_ups
    ORDER BY t;
    ```
 

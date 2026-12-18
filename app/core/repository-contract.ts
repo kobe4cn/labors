@@ -4503,10 +4503,38 @@ export function repositoryContract(
       expect(await repo.voidTopUp(applied.id)).toBe(true);
       expect((await repo.getTopUp(applied.id))?.status).toBe("void");
 
+      // void → refunded（#2038）之后：voidTopUp 仍返回 false、整行不动；
+      // 同槽位再提交新建一笔 pending——refund 那笔不会被「按 Job 找
+      // pending」当成 pending 沿用
+      const { job: voidedJob, topUp: voidThenRefund } =
+        await openJobWithPriceChangeTopUp(repo, 3);
+      expect(await repo.voidTopUp(voidThenRefund.id)).toBe(true);
+      expect(
+        await repo.markTopUpRefunded(voidThenRefund.id, "re_topup_vr"),
+      ).toBe(true);
+      const refundedRow = await repo.getTopUp(voidThenRefund.id);
+      expect(refundedRow).toEqual({
+        ...voidThenRefund,
+        status: "refunded",
+        refundReference: "re_topup_vr",
+        updatedAt: expect.any(Date),
+      });
+      expect(await repo.voidTopUp(voidThenRefund.id)).toBe(false);
+      expect(await repo.getTopUp(voidThenRefund.id)).toEqual(refundedRow);
+      const reissued = await repo.savePendingTopUp({
+        jobId: voidedJob.id,
+        kind: "price_change",
+        newPrice: voidedJob.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      expect(reissued.id).not.toBe(voidThenRefund.id);
+      expect((await repo.getTopUp(reissued.id))?.status).toBe("pending");
+
       expect(await repo.voidTopUp("missing-top-up")).toBe(false);
     });
 
-    it("markTopUpRefunded：pending 与 applied 都能转 refunded 并写退款凭据；从 void 或 refunded 转返回 false（状态不对）且数据不变", async () => {
+    it("markTopUpRefunded：pending、applied 与 void 都能转 refunded 并写退款凭据；已 refunded 的或 id 不存在返回 false 且数据不变", async () => {
       // pending 直接转 refunded（钱到账前作废不了、gateway 已扣的路径）
       const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
       expect(await repo.markTopUpRefunded(topUp.id, "re_topup_1")).toBe(true);
@@ -4524,17 +4552,32 @@ export function repositoryContract(
       );
       expect(await repo.getTopUp(topUp.id)).toEqual(refunded);
 
-      // void 不能转 refunded：状态不对返回 false，整行不动
+      // refunded 也是 voidTopUp 够不着的终态：返回 false
+      expect(await repo.voidTopUp(topUp.id)).toBe(false);
+
+      // void 也能转 refunded（#2038，ADR 0018「到账不能生效就退回」：
+      // 已作废的补付事后才到账，由 #1987 退回）：写 refundReference
       const { topUp: voidedSource } = await openJobWithPriceChangeTopUp(
         repo,
         2,
       );
       expect(await repo.voidTopUp(voidedSource.id)).toBe(true);
-      const afterVoid = await repo.getTopUp(voidedSource.id);
-      expect(await repo.markTopUpRefunded(voidedSource.id, "re_topup_void")).toBe(
-        false,
-      );
-      expect(await repo.getTopUp(voidedSource.id)).toEqual(afterVoid);
+      expect(
+        await repo.markTopUpRefunded(voidedSource.id, "re_topup_void"),
+      ).toBe(true);
+      const voidedRefunded = await repo.getTopUp(voidedSource.id);
+      expect(voidedRefunded).toEqual({
+        ...voidedSource,
+        status: "refunded",
+        refundReference: "re_topup_void",
+        updatedAt: expect.any(Date),
+      });
+
+      // 已是 refunded（从 void 转来的）：再转 false，整行不变
+      expect(
+        await repo.markTopUpRefunded(voidedSource.id, "re_topup_void_again"),
+      ).toBe(false);
+      expect(await repo.getTopUp(voidedSource.id)).toEqual(voidedRefunded);
 
       // applied 转 refunded（到账生效后又作废退回，#1987 的路径）
       const { job, topUp: applied } = await openJobWithPriceChangeTopUp(

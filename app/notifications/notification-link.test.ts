@@ -173,6 +173,16 @@ describe("notificationHref：Requester 的跳转表", () => {
     const event: NotificationEvent = { kind: "autoGrabPaused" };
     expect(notificationHref("requester", event)).toBeNull();
   });
+
+  it("workerBanned：Requester → null（下 Ban 只发给 Worker，#2011）", () => {
+    const event: NotificationEvent = { kind: "workerBanned" };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
+  it("workerUnbanned：Requester → null（解除 Ban 只发给 Worker，#2011）", () => {
+    const event: NotificationEvent = { kind: "workerUnbanned" };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
 });
 
 describe("notificationHref：Worker 的跳转表", () => {
@@ -318,6 +328,16 @@ describe("notificationHref：Worker 的跳转表", () => {
   it("autoGrabPaused → /worker/me/auto-grab（#1951）", () => {
     const event: NotificationEvent = { kind: "autoGrabPaused" };
     expect(notificationHref("worker", event)).toBe("/worker/me/auto-grab");
+  });
+
+  it("workerBanned → /worker/me#ban（#2011）", () => {
+    const event: NotificationEvent = { kind: "workerBanned" };
+    expect(notificationHref("worker", event)).toBe("/worker/me#ban");
+  });
+
+  it("workerUnbanned → /worker/me（#2011）", () => {
+    const event: NotificationEvent = { kind: "workerUnbanned" };
+    expect(notificationHref("worker", event)).toBe("/worker/me");
   });
 });
 
@@ -510,6 +530,18 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
   it("autoGrabPaused（#1951）", () => {
     expect(notificationTextKey({ kind: "autoGrabPaused" })).toBe(
       "notifications.event.autoGrabPaused",
+    );
+  });
+
+  it("workerBanned（#2011）", () => {
+    expect(notificationTextKey({ kind: "workerBanned" })).toBe(
+      "notifications.event.workerBanned",
+    );
+  });
+
+  it("workerUnbanned（#2011）", () => {
+    expect(notificationTextKey({ kind: "workerUnbanned" })).toBe(
+      "notifications.event.workerUnbanned",
     );
   });
 });

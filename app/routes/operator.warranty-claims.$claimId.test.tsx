@@ -1009,6 +1009,8 @@ const DETAIL: LoaderData = {
   canCancel: false,
   // 没有别的 Claim 挡住另派（#1698）。
   blockingClaimId: null,
+  // 手拼数据没有 Dispute：不出「查看 Dispute」链接（#2026）。
+  hasWarrantyDispute: false,
 };
 
 /** reassigned 的详情页数据：带一张 assigned 的返修单。 */

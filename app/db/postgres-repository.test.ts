@@ -8667,6 +8667,9 @@ describePg("PostgresNotifier（#538）", () => {
       // 自动抢单的两个 kind（#1951）：autoGrabPaused 没有 params。
       { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
       { kind: "autoGrabPaused" },
+      // Ban 的两个 kind（#2011）：没有 params（理由、到期日不进通知）。
+      { kind: "workerBanned" },
+      { kind: "workerUnbanned" },
     ];
     for (const event of events) {
       await notifier.publish("u1", event);
@@ -8676,6 +8679,8 @@ describePg("PostgresNotifier（#538）", () => {
       (n) => n.event,
     );
     expect(written).toEqual([
+      { kind: "workerUnbanned" },
+      { kind: "workerBanned" },
       { kind: "autoGrabPaused" },
       { kind: "autoGrabbed", jobId: "job-1", assignmentId: "a-1" },
       {
@@ -11300,6 +11305,8 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
       INSERT INTO worker_bank_accounts (user_id, account_name, account_number_ciphertext, account_number_masked, updated_at) VALUES
         ('rc-w1', 'W One', 'v2:iv:tag:ct', '…1234', '2026-12-01T10:01:00Z'),
         ('rc-w2', 'W Two', 'v3:iv:tag:ct', '…5678', '2026-12-01T10:02:00Z');
+      INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, created_at, updated_at) VALUES
+        ('rc-tu1', 'rc-j1', 'price_change', 12000, 2000, 200, '2026-12-01T11:30:00Z', '2026-12-01T11:31:00Z');
     `);
   }
 
@@ -11316,7 +11323,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     return seq;
   }
 
-  /** 照 runbook 原文手写的第 1 步：13 张表行数。 */
+  /** 照 runbook 原文手写的第 1 步：14 张表行数。 */
   function handwrittenRowCounts(): Promise<{ rows: unknown[] }> {
     return pool.query(
       "SELECT 'users' AS t, count(*) AS count FROM users " +
@@ -11332,6 +11339,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
         "UNION ALL SELECT 'recovery_actions', count(*) FROM recovery_actions " +
         "UNION ALL SELECT 'additional_bonuses', count(*) FROM additional_bonuses " +
         "UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts " +
+        "UNION ALL SELECT 'top_ups', count(*) FROM top_ups " +
         "ORDER BY t",
     );
   }
@@ -11390,8 +11398,9 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
       "待派发退款",
     ]);
 
-    // 行数核对：13 行，测试数据涉及到的表行数非零（先验地断言几行，
+    // 行数核对：14 行，测试数据涉及到的表行数非零（先验地断言几行，
     // 防 toEqual 与同样空的手写 SQL 空过）。
+    expect(sections[0].rows).toHaveLength(14);
     expect(sections[0].rows).toEqual((await handwrittenRowCounts()).rows);
     const counts = Object.fromEntries(
       sections[0].rows.map((row) => [row.t, row.count]),
@@ -11403,6 +11412,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
       ledger_entries: "10",
       payout_lines: "2",
       gateway_refunds: "1",
+      top_ups: "1",
     });
 
     // 账本前缀（全量）：10 条；合计是金额列的代数和（全是正数），

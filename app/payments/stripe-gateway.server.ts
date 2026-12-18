@@ -4,7 +4,7 @@
 // Customer 幂等键与 SetupIntent 不存在的错误分类；#1474 退款的 metadata
 // 带账本分录 id；#1922 幂等冲突归到端口的 GatewayIdempotencyConflictError；
 // #1986 加 Top-up 的收款意图创建与取消，兜底查询跳过 Top-up 的意图，
-// ADR 0018）。
+// ADR 0018；#1987 Top-up 的幂等冲突也归到同一个端口错误）。
 // #1010 起由 app/core/marketplace.server.ts 接线；#1452 起 dev 和生产都用
 // 本适配器（只有 Vitest 经 PAYMENT_GATEWAY=fake 用 Fake）。#1451 起接线处
 // 把可选的 STRIPE_API_BASE 经 parseApiBaseUrl 校验后作为 apiBase 传入：
@@ -364,12 +364,25 @@ export function createStripeGateway(
         // payment_intent_client_secret 进访问日志）
         allowed_payment_method_types: ["card"],
       };
-      const intent = await stripe.paymentIntents.create(params, {
-        // 幂等键按 Top-up 固定：同一个 topUpId 重复创建（重试、重放）
-        // 返回同一个意图。Stripe 幂等键缓存 24 小时，「一笔 Top-up 只
-        // 建一次」的长期去重由调用方按库里的状态负责
-        idempotencyKey: `topup:${input.topUpId}`,
-      });
+      let intent: Stripe.PaymentIntent;
+      try {
+        intent = await stripe.paymentIntents.create(params, {
+          // 幂等键按 Top-up 固定：同一个 topUpId 重复创建（重试、重放）
+          // 返回同一个意图。Stripe 幂等键缓存 24 小时，「一笔 Top-up 只
+          // 建一次」的长期去重由调用方按库里的状态负责
+          idempotencyKey: `topup:${input.topUpId}`,
+        });
+      } catch (error) {
+        // 幂等冲突（#1987）：同一个 topUpId 换了金额再建，Stripe 对后到的
+        // 请求回幂等冲突（判断见 isIdempotencyConflict），口径同
+        // createCustomer。其余错误原样抛，不然网关出故障会被当成可重试
+        // 的冲突。新错误的 message 是固定文案：Stripe 的原始文案带 id，
+        // 会跟着路由层的日志走。
+        if (isIdempotencyConflict(error)) {
+          throw new GatewayIdempotencyConflictError();
+        }
+        throw error;
+      }
       return toPaymentIntentInfo(intent);
     },
 

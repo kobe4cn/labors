@@ -51,6 +51,11 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.autoGrabbed": "你的 Auto-Grab Rule 已为你抢到工单「{title}」。",
   "notifications.event.autoGrabPaused":
     "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
+  // Ban 的两个事件（#2011，#1504 拆 4/5）。Grab → 抢单（译名表）。不带
+  // 理由、到期日等业务数据（#27 的红线，那两样在「我的」页的暂停提示
+  // 区块显示）；解除后提示区块消失，文案要能单独看懂。
+  "notifications.event.workerBanned": "平台已暂停你抢新单，点开查看理由和到期时间。",
+  "notifications.event.workerUnbanned": "平台已解除暂停，你可以重新抢单。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",
