@@ -2670,7 +2670,9 @@ export default function RequesterJobDetailPage() {
                 没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */}
             <div className="grid gap-4 sm:grid-cols-2">
               {acceptance.beforePhotoSrcs.length > 0 && (
-                <section>
+                <section
+                  aria-label={t(lang, "requester.jobDetail.acceptance.before")}
+                >
                   <h3 className="text-sm font-medium">
                     {t(lang, "requester.jobDetail.acceptance.before")}
                   </h3>
@@ -2699,7 +2701,9 @@ export default function RequesterJobDetailPage() {
                   />
                 </section>
               )}
-              <section>
+              <section
+                aria-label={t(lang, "requester.jobDetail.acceptance.after")}
+              >
                 <h3 className="text-sm font-medium">
                   {t(lang, "requester.jobDetail.acceptance.after")}
                 </h3>

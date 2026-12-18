@@ -516,6 +516,44 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     expect(html).not.toContain("too low to grab jobs");
   });
 
+  // e2e 按 region / form 的可访问名称圈出 Tier 卡片和三张表单（#847）：
+  // 删掉任何一个 aria-label，对应定位就找不到；名称随界面语言走字典。
+  it("Tier 卡片外层 section 与三张表单各带一个按语言翻译的 aria-label", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      lang: string;
+    };
+    const cases = [
+      {
+        lang: "en",
+        tier: "Tier",
+        forms: ["Service area", "Text alerts", "Bank account for payouts"],
+      },
+      {
+        lang: "zh-CN",
+        tier: t("zh-CN", "worker.me.tier.section"),
+        forms: [
+          t("zh-CN", "worker.me.section.serviceArea"),
+          t("zh-CN", "worker.me.sms.section"),
+          t("zh-CN", "worker.me.bank.section"),
+        ],
+      },
+    ];
+    for (const { lang, tier, forms } of cases) {
+      const html = renderMe(Page, { ...result, lang });
+      expect(html.match(/<section aria-label="[^"]*">/g)).toEqual([
+        `<section aria-label="${tier}">`,
+      ]);
+      expect(
+        html
+          .match(/<form[^>]*aria-label="[^"]*"/g)
+          ?.map((tag) => /aria-label="([^"]*)"/.exec(tag)?.[1]),
+      ).toEqual(forms);
+    }
+  });
+
   it("三次轻度放弃：85 分、暂停提示带到期日、三条轻度扣分记录，不显示过低", async () => {
     const { loader, commitLogin, Page } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);

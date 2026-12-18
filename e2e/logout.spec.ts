@@ -103,7 +103,7 @@ test("Worker 在「我的」页点「Sign out」：整页回到首页、会话�
   await expect(logoutForm).toHaveCount(1);
   await expect(logoutForm).toHaveAttribute("method", "post");
   await expect(
-    logoutForm.locator("xpath=..").locator(":scope > :last-child[action='/logout']"),
+    page.locator(":has(> form[action='/logout']:last-child)"),
   ).toHaveCount(1);
 
   // 手机视口（验收标准 3）：底栏 TabBar 由外壳渲染、内容区单独滚动。滚到
@@ -112,7 +112,11 @@ test("Worker 在「我的」页点「Sign out」：整页回到首页、会话�
   const tabBar = page.locator(`${SCROLL_AREA} ~ nav`);
   await expect(tabBar).toHaveCount(1);
   await expect(tabBar).toBeVisible();
-  const scrollArea = tabBar.locator("xpath=preceding-sibling::*[1]");
+  // 底栏的前一个兄弟（相邻兄弟选择器，#847 去掉 xpath 上溯）。
+  const scrollArea = page.locator(
+    ':has(+ nav[aria-label="Worker main navigation"])',
+  );
+  await expect(scrollArea).toHaveCount(1);
   await expect(scrollArea).toHaveAttribute("data-scroll-reset", "true");
   await scrollArea.evaluate((element) => {
     element.scrollTo(0, element.scrollHeight);

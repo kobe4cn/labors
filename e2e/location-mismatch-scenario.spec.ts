@@ -219,12 +219,10 @@ async function openRequesterJob(page: Page, job: Job): Promise<void> {
   await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
 }
 
-/** Requester 详情页的验收两栏（heading 所在的 section，两栏都没有
- * role / testid，先定位唯一再断言）。 */
+/** Requester 详情页的验收两栏：section 的可访问名称就是栏标题（#847），
+ * 按 region 定位，先定位唯一再断言。 */
 const sectionOf = (page: Page, name: string) =>
-  page
-    .getByRole("heading", { name, exact: true })
-    .locator("xpath=ancestor::section[1]");
+  page.getByRole("region", { name, exact: true });
 
 /** 验收两栏（Requester）或定位卡两行（Operator）里的距离行与标记：
  * 两者都是没有 role / testid 的元素，先定位唯一再断言，否定断言才不
