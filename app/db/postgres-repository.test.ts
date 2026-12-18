@@ -127,8 +127,8 @@ import { loader as categoryNewLoader } from "../routes/operator.categories.new";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 import { createPgListener } from "./pg-listener";
 import type { ListenerTimers } from "./pg-listener";
-import { allMaliciousStrings } from "../test/malicious-inputs";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
