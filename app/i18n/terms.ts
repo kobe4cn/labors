@@ -74,7 +74,7 @@ export const ZH_CN_TERM_ALLOWLIST: readonly {
   {
     key: "requester.postJob.orgError.paymentFailed.title",
     term: "Job",
-    reason: "票面指定原文照抄（#1435），且 Job 在这句里指用户手里的这张单、按 GLOSSARY 保留英文",
+    reason: "Job 在这句里指用户手里的这张单、按 GLOSSARY 保留英文（#1435 后续改文案，#2005）",
   },
 ];
 

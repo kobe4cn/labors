@@ -105,8 +105,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "这个 Organization 还没有绑定付款方式，请联系管理员",
   "requester.postJob.orgError.noPaymentMethod.body":
     "管理员绑定付款方式后，就能以这个 Organization 的名义发布。",
+  // 402 提示不断言扣款结果（#2005）：有没有扣到钱以详情页真实状态为准。
   "requester.postJob.orgError.paymentFailed.title":
-    "没能用 Organization 的付款方式完成扣款，Job 没有发布",
+    "这张 Job 没有发布成功",
   "requester.postJob.orgError.paymentFailed.body":
     "你可以直接重试，或改用个人名义发布。",
   "requester.postJob.error.required": "请填写这一项。",
