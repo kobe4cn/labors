@@ -76,6 +76,16 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           path: "warranty-claims/:claimId",
           Component: () => null,
         },
+        {
+          id: "routes/operator.workers",
+          path: "workers",
+          Component: () => null,
+        },
+        {
+          id: "routes/operator.workers.$id",
+          path: "workers/:id",
+          Component: () => null,
+        },
       ],
     },
   ]);
@@ -216,7 +226,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(html).not.toMatch(currentLink("/operator/payouts"));
   });
 
-  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → disputes → warranty-claims → categories，finance 在 warranty-claims 后多 payouts、recoveries、reconciliation（#946 验收补测、#1027、#1545、#1498）", () => {
+  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → disputes → warranty-claims → workers → categories，finance 在 warranty-claims 后多 payouts、recoveries、reconciliation（#946 验收补测、#1027、#1545、#1498、#1940）", () => {
     const order = (html: string, hrefs: string[]) =>
       hrefs
         .filter((h) => html.includes(`href="${h}"`))
@@ -228,6 +238,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       "/operator/credentials",
       "/operator/disputes",
       "/operator/warranty-claims",
+      "/operator/workers",
       "/operator/payouts",
       "/operator/recoveries",
       "/operator/reconciliation",
@@ -243,6 +254,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       "/operator/credentials",
       "/operator/disputes",
       "/operator/warranty-claims",
+      "/operator/workers",
       "/operator/categories",
     ]);
 
@@ -255,6 +267,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       "/operator/credentials",
       "/operator/disputes",
       "/operator/warranty-claims",
+      "/operator/workers",
       "/operator/payouts",
       "/operator/recoveries",
       "/operator/reconciliation",
@@ -548,6 +561,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
       ["/operator/credentials", false],
       ["/operator/disputes", false],
       ["/operator/warranty-claims", true],
+      ["/operator/workers", false],
       ["/operator/categories", false],
     ]);
   });
@@ -565,6 +579,89 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
       ["/operator/credentials", false],
       ["/operator/disputes", false],
       ["/operator/warranty-claims", true],
+      ["/operator/workers", false],
+      ["/operator/payouts", false],
+      ["/operator/recoveries", false],
+      ["/operator/reconciliation", false],
+      ["/operator/categories", false],
+    ]);
+  });
+});
+
+describe("/operator 外壳渲染：Worker 入口（#1940）", () => {
+  it("general：导航有唯一 Workers 链接指向 /operator/workers，非 Worker 页不高亮（en）", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+
+    const workers = navLink(html, "/operator/workers");
+    expect(workers).toBeDefined();
+    expect(workers!.name).toBe("Workers");
+    expect(workers!.current).toBe(false);
+    // 此时当前项是 config（先确认在且唯一，否定断言才不空过）。
+    expect(navLink(html, "/operator/categories")!.current).toBe(true);
+  });
+
+  it("finance：导航同样有唯一 Workers 链接，两档权限都可见（en）", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    const workers = navLink(html, "/operator/workers");
+    expect(workers).toBeDefined();
+    expect(workers!.name).toBe("Workers");
+    expect(workers!.current).toBe(false);
+  });
+
+  it("zh-CN：两档权限的入口文案都是「工人」", () => {
+    const general = renderLayout(
+      { lang: "zh-CN", operatorName: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+    expect(navLink(general, "/operator/workers")?.name).toBe("工人");
+
+    const finance = renderLayout(
+      { lang: "zh-CN", operatorName: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+    expect(navLink(finance, "/operator/workers")?.name).toBe("工人");
+  });
+
+  it("/operator/workers：workers 项是当前项，其余项都不高亮（general）", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-2", isFinance: false },
+      "/operator/workers",
+    );
+
+    // 侧栏整表按元素比对：当前项恰好一个且是 workers，其余项不高亮一并断言到。
+    expect(
+      navLinks(html).map((link) => [link.href, link.current]),
+    ).toEqual([
+      ["/operator/jobs", false],
+      ["/operator/credentials", false],
+      ["/operator/disputes", false],
+      ["/operator/warranty-claims", false],
+      ["/operator/workers", true],
+      ["/operator/categories", false],
+    ]);
+  });
+
+  it("/operator/workers/w1：详情页下 workers 项仍是当前项，其余项都不高亮（finance）", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-1", isFinance: true },
+      "/operator/workers/w1",
+    );
+
+    expect(
+      navLinks(html).map((link) => [link.href, link.current]),
+    ).toEqual([
+      ["/operator/jobs", false],
+      ["/operator/credentials", false],
+      ["/operator/disputes", false],
+      ["/operator/warranty-claims", false],
+      ["/operator/workers", true],
       ["/operator/payouts", false],
       ["/operator/recoveries", false],
       ["/operator/reconciliation", false],
