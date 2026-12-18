@@ -219,6 +219,16 @@ function banErrorOf(actionData: unknown): BanFormError | undefined {
 }
 
 /**
+ * 行内表单的 key：Ban 状态变了（下 Ban / 解除成功，或别人改了）就换 key
+ * 让表单重挂，清掉非受控理由框里上一次的内容——否则下 Ban 的理由会留在
+ * 解除表单里，不清空直接点解除就把它当 Worker 可见的解除理由提交出去
+ *（反之亦然）。状态没变（400 / 409 回显错误）key 不变，保留已填内容。
+ */
+export function banFormKeyOf(row: Pick<Row, "id" | "banned">): string {
+  return `${row.id}:${row.banned ? "unban" : "ban"}`;
+}
+
+/**
  * 行内下 Ban / 解除表单：未被 Ban 的行下 Ban（理由 + 可选到期日），已被
  * Ban 的行解除（理由）。理由的标签与提示两份表单复用（解除的理由同样
  * Worker 可见）。错误按 code 挂回：理由与到期日在字段下，其余（目标
@@ -247,7 +257,7 @@ function WorkerBanForm({
       ? errorText(error)
       : undefined;
   return (
-    <Form method="post" className="grid w-64 gap-2">
+    <Form key={banFormKeyOf(row)} method="post" className="grid w-64 gap-2">
       <input type="hidden" name="workerId" value={row.id} />
       <Field
         label={t(lang, "operator.workers.ban.reason")}

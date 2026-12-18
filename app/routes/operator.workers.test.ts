@@ -890,3 +890,19 @@ describe("banExpiresAtOf：表单值 → 到期时刻（#2014）", () => {
     expect(route.banExpiresAtOf(value)).toBe("invalid");
   });
 });
+
+describe("banFormKeyOf：行内表单按 Ban 状态重挂（#2014 浏览器验收）", () => {
+  // 非受控 textarea：下 Ban 成功后同一行换成解除表单，key 不变的话刚填的
+  // Ban 理由会留在解除表单里，不清空直接点解除就用它解除了（反之亦然）。
+  // 仓库没有客户端渲染环境，表单 key 抽成纯函数锁住：状态变了 key 必须变，
+  // 状态没变（400 / 409 回显错误）key 不变、保留已填内容。
+  it("同一行下 Ban 前后 key 不同，状态不变时 key 稳定", async () => {
+    const { route } = await loadRoute();
+    const before = route.banFormKeyOf({ id: "worker-2", banned: false });
+    const after = route.banFormKeyOf({ id: "worker-2", banned: true });
+
+    expect(after).not.toBe(before);
+    expect(route.banFormKeyOf({ id: "worker-2", banned: false })).toBe(before);
+    expect(route.banFormKeyOf({ id: "worker-2", banned: true })).toBe(after);
+  });
+});
