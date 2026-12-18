@@ -34,6 +34,7 @@ import {
 } from "../core/marketplace";
 import { parseExpectedPriceCents } from "../core/expected-price";
 import { minutesUntilOpen } from "../core/open-phase-access";
+import { isBadFaithFlagActive } from "../core/bad-faith-flag";
 import { readFormData } from "../form.server";
 import {
   getServerDisputes,
@@ -78,12 +79,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // disputes 接进 commandsFor（#426）：Dispute 结案后地址只剩 Suburb 和
   // 城市。getJobRequesterRating（#593）也走同一份 commands：可见性判定
   // 与 getJob 共用，不在路由里直接调 ratingSummaryFor。
+  const disputes = getServerDisputes();
   const commands = commandsFor(
     user,
     marketplace,
     undefined,
     undefined,
-    getServerDisputes(),
+    disputes,
   );
   const job = await commands.getJob(params.jobId);
   if (job === undefined) {
@@ -124,6 +126,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     job.status === "open" && myAssignmentId === null
       ? await commands.grabBlockerFor(job.id)
       : undefined;
+  // Requester 的 Bad-faith Flag 中性提示（#439，GLOSSARY「Bad-faith
+  // Flag」）：只在提示会显示时（open 且不是本单 Worker）查，只下发算出
+  // 的布尔值——事件里的理由、operatorId、次数都不进 loader 数据，也不打
+  // 日志。Organization 单的 requesterId 就是 orgId，直接按它查（ADR
+  // 0007，#438 decided）。按 (requester_id, seq) 索引查一次，不随全表
+  // 数据量增长；每次请求现查，不做进程内缓存（多实例约束）。
+  const requesterFlagged =
+    job.status === "open" && myAssignmentId === null
+      ? isBadFaithFlagActive(
+          await disputes.badFaithFlagEventsFor(job.requesterId),
+        )
+      : false;
   // 所需 Credential 的 { id, name }（#501）：类型名单每次请求现查，不做
   // 模块级缓存（多实例约束）。不按 active 过滤——Job 发布后类型被停用，
   // 这项要求仍保留、名称照常显示（#493：停用只是不再接受新申请）；名称
@@ -196,6 +210,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     //（页面不渲染名称行）。
     organizationName: organization?.name ?? null,
     requiredCredentials,
+    requesterFlagged,
   };
 }
 
@@ -316,6 +331,7 @@ export default function WorkerJobDetailPage() {
     opensAt,
     grabBlocker,
     missing,
+    requesterFlagged,
   } = useLoaderData<typeof loader>();
   // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
   // 抢走、unavailable（#1415）＝Job 已取消 / 过期，这两种按钮都变禁用
@@ -481,6 +497,14 @@ export default function WorkerJobDetailPage() {
       {/* 底部固定操作栏（MASTER.md 第 5 节）：sticky 在外壳内容区的滚动
           容器底部贴住，整宽 ≥48px 的 accent 按钮——全站唯一的 accent。 */}
       <div className="sticky bottom-0 -mx-4 -mb-4 mt-auto border-t border-border bg-background px-4 py-3">
+        {/* Bad-faith Flag 的中性提示（#439）：loader 只在 open 且不是本单
+            Worker 时给 true；页面打开后才被抢走 / 取消（action 的 409）
+            时同样收起。muted 小字、允许换行，不用 danger 或 Alert 样式。 */}
+        {requesterFlagged && !taken && !unavailable ? (
+          <p className="mb-2 text-sm break-words text-muted-foreground">
+            {t(lang, "worker.jobDetail.requesterDisputeNotice")}
+          </p>
+        ) : null}
         <BottomAction
           lang={lang}
           myAssignmentId={myAssignmentId}

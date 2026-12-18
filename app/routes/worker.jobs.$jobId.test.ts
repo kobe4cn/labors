@@ -37,6 +37,7 @@ import {
   catchThrown,
   resetWorkerRouteState,
   saveWorkerProfileFixture,
+  seedBadFaithFlag,
   seedClaimedAssignment,
   seedOpenJob,
   seedOrganization,
@@ -516,6 +517,131 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
       detailLoaderArgs(personal.id, { Cookie: cookie }),
     )) as { organizationName: string | null };
     expect(personalResult.organizationName).toBe(null);
+  });
+
+  // #439（GLOSSARY「Bad-faith Flag」）：Requester 标记中时 loader 只下发
+  // requesterFlagged 布尔值（页面中性提示的数据来源），事件里的理由、
+  // operatorId、次数都不进 loader 数据；撤销后回到 false。
+  describe("Requester 的 Bad-faith Flag（#439）", () => {
+    const FLAG_REASON = "Repeated bad-faith dispute flag-reason-439";
+
+    async function loadFlagged(jobId: string, cookie: string) {
+      const { detail } = await loadRoutes();
+      const results: Array<Record<string, unknown>> = [];
+      for (const url of [
+        `http://x/worker/jobs/${jobId}`,
+        `http://x/worker/jobs/${jobId}.data`,
+      ]) {
+        results.push(
+          (await detail.loader({
+            request: new Request(url, { headers: { Cookie: cookie } }),
+            params: { jobId },
+            context: {},
+          } as Route.LoaderArgs)) as Record<string, unknown>,
+        );
+      }
+      return results;
+    }
+
+    it("标记中的 Requester 发布的 open Job：页面请求与 .data 请求都下发 requesterFlagged true，数据不含理由、operatorId、seq、reason 与事件次数", async () => {
+      const { commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      // 两次标记（中间不撤销）：次数 2 也不能以任何形式下发
+      await seedBadFaithFlag(job.requesterId, FLAG_REASON);
+      await seedBadFaithFlag(
+        job.requesterId,
+        FLAG_REASON,
+        "assignment-bad-faith-2",
+      );
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      for (const result of await loadFlagged(job.id, cookie)) {
+        expect(result.requesterFlagged).toBe(true);
+        const text = JSON.stringify(result);
+        expect(text).not.toContain(FLAG_REASON);
+        expect(text).not.toContain("operator-1");
+        expect(text).not.toContain("assignment-bad-faith");
+        for (const key of [
+          '"seq"',
+          '"reason"',
+          '"operatorId"',
+          '"action"',
+          '"events"',
+        ]) {
+          expect(text).not.toContain(key);
+        }
+      }
+    });
+
+    it("没有标记的 Requester：requesterFlagged false（页面请求与 .data 请求同价）", async () => {
+      const { commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      // 别的 Requester 被标记，不影响这张单
+      await seedBadFaithFlag("requester-2", FLAG_REASON);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      for (const result of await loadFlagged(job.id, cookie)) {
+        expect(result.requesterFlagged).toBe(false);
+      }
+    });
+
+    it("标记已撤销：requesterFlagged 回到 false（页面请求与 .data 请求同价）", async () => {
+      const { commitLogin } = await loadRoutes();
+      const { getServerDisputes } = await import("../core/marketplace.server");
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      await seedBadFaithFlag(job.requesterId, FLAG_REASON);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      for (const result of await loadFlagged(job.id, cookie)) {
+        expect(result.requesterFlagged).toBe(true);
+      }
+
+      await getServerDisputes().revokeBadFaithFlag(
+        "operator-1",
+        job.requesterId,
+        "Dispute turned out to be legitimate",
+      );
+
+      for (const result of await loadFlagged(job.id, cookie)) {
+        expect(result.requesterFlagged).toBe(false);
+      }
+    });
+
+    it("Organization 名义发布的 Job：按 Job 的 requesterId（orgId）判断，标记 orgId 时 true（ADR 0007）", async () => {
+      const { commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const org = await seedOrganization(workerRouteState.repo!);
+      const orgJob = await seedOpenJob(workerRouteState.repo!, undefined, {
+        requesterId: org.id,
+        publishedBy: "requester-1",
+      });
+      await seedBadFaithFlag(org.id, FLAG_REASON);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      for (const result of await loadFlagged(orgJob.id, cookie)) {
+        expect(result.requesterFlagged).toBe(true);
+      }
+    });
+
+    it("已被别人抢走的 Job：Requester 标记中也下发 requesterFlagged false（taken 时不显示提示）", async () => {
+      const { commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      await seedBadFaithFlag(job.requesterId, FLAG_REASON);
+      await workerRouteState.repo!.claimJob(
+        job.id,
+        "worker-1",
+        new Date("2027-01-10T09:00:00Z"),
+      );
+      const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+      for (const result of await loadFlagged(job.id, cookie)) {
+        expect(result.taken).toBe(true);
+        expect(result.requesterFlagged).toBe(false);
+      }
+    });
   });
 
   it("已被 worker-1 抢走后，worker-2 打开：status 不是 open、taken true（按钮渲染成「已被抢走」的数据来源）", async () => {

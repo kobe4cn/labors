@@ -643,3 +643,41 @@ export function snapshotOfPreset(id: string): CategorySnapshot {
   }
   return snapshotOf(preset);
 }
+
+/**
+ * 给 requesterId 打一条 Bad-faith Flag（#439 的 loader / 页面测试用）：
+ * 直接在共享的 InMemoryDisputeStore 上建一条 Dispute 记录并提交带标记的
+ * 裁决——与门面 submitMoneyVerdict 落 flag 事件的是同一个存储方法，省掉
+ * 抢单、验收、发起 Dispute 的整条前置流程。assignmentId 只是事件的来源
+ * 标识，不要求真有这张 Assignment；同一 Requester 再标记一次换个 id。
+ */
+export async function seedBadFaithFlag(
+  requesterId: string,
+  reason: string,
+  assignmentId = "assignment-bad-faith-1",
+): Promise<void> {
+  const repo = (workerRouteState.repo ??= new InMemoryRepository());
+  const store = (workerRouteState.disputeStore ??= new InMemoryDisputeStore(
+    repo,
+  ));
+  await store.recordRaise(assignmentId, {
+    jobId: "job-bad-faith-1",
+    raisedBy: "worker-1",
+    statement: { text: "Statement", lang: "en" },
+    photoRefs: [],
+  });
+  const submitted = await store.submitVerdict(
+    assignmentId,
+    {
+      verdictKind: "payWorker",
+      submittedBy: "operator-1",
+      submittedAt: new Date("2027-01-09T08:00:00Z"),
+    },
+    { requesterId, reason },
+  );
+  if (submitted === undefined) {
+    throw new Error(
+      `seedBadFaithFlag: verdict on ${assignmentId} not submitted`,
+    );
+  }
+}
