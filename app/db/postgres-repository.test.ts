@@ -8,6 +8,7 @@ import {
   afterEach,
   beforeAll,
   beforeEach,
+  describe,
   expect,
   it,
   vi,
@@ -81,6 +82,10 @@ import { PostgresNotifier } from "./postgres-notifier";
 import { DisputeAlreadyExistsError, type DisputeRecord } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
+import {
+  activeBanFromEvents,
+  type WorkerBanEvent,
+} from "../core/worker-ban-state";
 import { notifierContract } from "../core/notifier-contract";
 import {
   createWarrantyClaims,
@@ -123,6 +128,15 @@ import { describePg, pgTestUrl, truncateAll } from "./test-db";
 import { createPgListener } from "./pg-listener";
 import type { ListenerTimers } from "./pg-listener";
 import { allMaliciousStrings } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
+import { expireLatestBan } from "../../scripts/dev-expire-ban";
 import {
   PRODUCTION_BANK_ACCOUNT_KEYS,
   testBankAccountKey,
@@ -1014,6 +1028,297 @@ describePg("PostgresRepository 契约", () => {
     repo: new PostgresRepository(pool),
     reset: () => truncateAll(pool),
   }));
+});
+
+// dev-expire-ban.ts（#2073）的 PG 用例：让指定 Worker 当前这条带未来到期日
+// 的 Ban 立刻到期。对只追加的 worker_ban_events（触发器在迁移 0073）做
+// 「读最后一条、判断、追加」，触发器、事务与 advisory lock 的行为只有真实
+// PostgreSQL 对得上。夹具直接用 SQL 建 Worker 与 Ban 事件（不走
+// repo.banWorker：命令层会拒绝「已被 Ban 再 Ban」，夹具要能摆出 CLI 要求的
+// 「最新一条是带未来到期日的 ban」形状）。连测试库的用例只能放在本文件
+// （pg-test-isolation.test.ts 的守卫，#129）；CLI 的输出与退出码在
+// scripts/dev-expire-ban.test.ts 与 dev-expire-ban-cli.test.ts。
+describePg("dev-expire-ban：让指定 Worker 的 Ban 到期（PG，#2073）", () => {
+  let pool: Pool;
+
+  const NOW = new Date("2026-12-18T10:00:00.000Z");
+  const HOUR = 3_600_000;
+  /** 夹具 Worker（号段不与 e2e / 种子共用；truncateAll 每例清库）。 */
+  const WORKER_A = { id: "expire-ban-worker-a", phone: "+64219990001" };
+  const WORKER_B = { id: "expire-ban-worker-b", phone: "+64219990002" };
+  const REQUESTER = { id: "expire-ban-requester", phone: "+64219990003" };
+  const OPERATOR_ID = "expire-ban-operator";
+  const REASON_A = "Repeated no-shows #2073";
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  /** 建账号（最小列：id、phone、role、created_at；seq 等列有默认值）。 */
+  async function seedUser(
+    account: { id: string; phone: string },
+    role: "worker" | "requester" = "worker",
+  ): Promise<void> {
+    await pool.query(
+      "insert into users (id, phone, role, created_at) values ($1, $2, $3, $4)",
+      [account.id, account.phone, role, new Date(NOW.getTime() - 86_400_000)],
+    );
+  }
+
+  /** 追加一条 ban / unban 事件，返回 seq。 */
+  async function seedBanEvent(input: {
+    workerId: string;
+    action?: "ban" | "unban";
+    reason?: string;
+    expiresAt?: Date | null;
+    at: Date;
+  }): Promise<number> {
+    const row = await pool.query<{ seq: string }>(
+      "insert into worker_ban_events (worker_id, action, operator_id, reason, expires_at, at) values ($1, $2, $3, $4, $5, $6) returning seq",
+      [
+        input.workerId,
+        input.action ?? "ban",
+        OPERATOR_ID,
+        input.reason ?? REASON_A,
+        input.expiresAt ?? null,
+        input.at,
+      ],
+    );
+    return Number(row.rows[0]!.seq);
+  }
+
+  /** 读回该 Worker 的全部事件（按 seq 升序），形状同 activeBanFromEvents 入参。 */
+  async function eventsOf(workerId: string): Promise<WorkerBanEvent[]> {
+    const rows = await pool.query<{
+      seq: string;
+      action: string;
+      operator_id: string;
+      reason: string;
+      expires_at: Date | null;
+      at: Date;
+    }>(
+      "select seq, action, operator_id, reason, expires_at, at from worker_ban_events where worker_id = $1 order by seq",
+      [workerId],
+    );
+    return rows.rows.map((row) => ({
+      seq: Number(row.seq),
+      workerId,
+      action: row.action as WorkerBanEvent["action"],
+      operatorId: row.operator_id,
+      reason: row.reason,
+      expiresAt: row.expires_at === null ? null : new Date(row.expires_at),
+      at: new Date(row.at),
+    }));
+  }
+
+  async function eventCount(workerId: string): Promise<number> {
+    const row = await pool.query<{ n: number }>(
+      "select count(*)::int as n from worker_ban_events where worker_id = $1",
+      [workerId],
+    );
+    return row.rows[0]!.n;
+  }
+
+  describe("成功：只追加一条已到期的事件", () => {
+    it("最新一条是带未来到期日的 ban：追加 expires_at 已过去的事件，旧事件一字不动，状态变成未 Ban", async () => {
+      await seedUser(WORKER_A);
+      const firstSeq = await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+
+      const result = await expireLatestBan(pool, WORKER_A.phone, NOW);
+
+      expect(result).toEqual({ ok: true, seq: firstSeq + 1 });
+      const events = await eventsOf(WORKER_A.id);
+      expect(events).toHaveLength(2);
+      // 旧事件不动（只追加，GLOSSARY「Ban」的审计记录）。
+      expect(events[0]).toEqual({
+        seq: firstSeq,
+        workerId: WORKER_A.id,
+        action: "ban",
+        operatorId: OPERATOR_ID,
+        reason: REASON_A,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+      // 新事件照抄 worker / operator / reason，expires_at = now - 1 秒。
+      expect(events[1]).toEqual({
+        seq: firstSeq + 1,
+        workerId: WORKER_A.id,
+        action: "ban",
+        operatorId: OPERATOR_ID,
+        reason: REASON_A,
+        expiresAt: new Date(NOW.getTime() - 1000),
+        at: NOW,
+      });
+      // 到期后按当前时刻判定：不再有生效中的 Ban（Worker 能重新 Grab）。
+      expect(activeBanFromEvents(events, NOW)).toBeNull();
+    });
+
+    it("只碰指定的 Worker：另一个 Worker 的 Ban 不受影响", async () => {
+      await seedUser(WORKER_A);
+      await seedUser(WORKER_B);
+      const expiresB = new Date(NOW.getTime() + 2 * HOUR);
+      await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+      await seedBanEvent({
+        workerId: WORKER_B.id,
+        reason: "Other worker reason",
+        expiresAt: expiresB,
+        at: new Date(NOW.getTime() - HOUR),
+      });
+
+      const result = await expireLatestBan(pool, WORKER_A.phone, NOW);
+
+      expect(result).toEqual({ ok: true, seq: expect.any(Number) });
+      const eventsB = await eventsOf(WORKER_B.id);
+      expect(eventsB).toHaveLength(1);
+      expect(eventsB[0]!.reason).toBe("Other worker reason");
+      const banB = activeBanFromEvents(eventsB, NOW);
+      expect(banB).not.toBeNull();
+      expect(banB!.expiresAt).toEqual(expiresB);
+    });
+  });
+
+  describe("失败：最新事件不是带未来到期日的 ban，报错且不写库", () => {
+    it.each([
+      {
+        // 命令层写的 unban 不带 expires_at，这里故意带上未来的到期日：
+        // 「action 不是 ban」这条检查必须单独挡住这一形状，去掉它（只看
+        // expires_at）这条用例要变红。
+        name: "最新事件是 unban（带了未来的到期日也拒）",
+        seed: () =>
+          seedBanEvent({
+            workerId: WORKER_A.id,
+            action: "unban",
+            expiresAt: new Date(NOW.getTime() + HOUR),
+            at: NOW,
+          }),
+      },
+      {
+        name: "最新事件是不带到期日的 ban",
+        seed: () =>
+          seedBanEvent({ workerId: WORKER_A.id, expiresAt: null, at: NOW }),
+      },
+      {
+        name: "最新事件的 ban 已经到期",
+        seed: () =>
+          seedBanEvent({
+            workerId: WORKER_A.id,
+            expiresAt: new Date(NOW.getTime() - HOUR),
+            at: new Date(NOW.getTime() - 2 * HOUR),
+          }),
+      },
+    ])("$name：返回 no_active_expiring_ban，事件条数不变", async ({ seed }) => {
+      await seedUser(WORKER_A);
+      await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+      await seed();
+
+      const result = await expireLatestBan(pool, WORKER_A.phone, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "no_active_expiring_ban" });
+      expect(await eventCount(WORKER_A.id)).toBe(2);
+      // 最后一条还是夹具里那条（CLI 没有追加自己的事件）。
+      const events = await eventsOf(WORKER_A.id);
+      expect(events.at(-1)!.reason).toBe(REASON_A);
+    });
+  });
+
+  describe("失败：查不到 Worker，报错且不写库", () => {
+    it("手机号未注册：返回 no_worker，不写事件", async () => {
+      await seedUser(WORKER_A);
+
+      const result = await expireLatestBan(pool, "+64219999999", NOW);
+
+      expect(result).toEqual({ ok: false, reason: "no_worker" });
+      expect(await eventCount(WORKER_A.id)).toBe(0);
+    });
+
+    it("手机号是 Requester：返回 no_worker，不写库（Ban 只针对 Worker）", async () => {
+      await seedUser(REQUESTER, "requester");
+
+      const result = await expireLatestBan(pool, REQUESTER.phone, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "no_worker" });
+      const rows = await pool.query(
+        "select count(*)::int as n from worker_ban_events",
+      );
+      expect(rows.rows[0]!.n).toBe(0);
+    });
+  });
+
+  describe("expireLatestBan × 恶意输入用例集", () => {
+    beforeEach(async () => {
+      // 库里有可到期的 Ban：恶意输入也一条不动。
+      await seedUser(WORKER_A);
+      await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+    });
+
+    // 每个类别一个 it.each：一律 invalid_phone，不查库、不写事件。
+    it.each(controlChars)("$label：返回 invalid_phone，不写库", async ({ value }) => {
+      const result = await expireLatestBan(pool, value, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+      expect(await eventCount(WORKER_A.id)).toBe(1);
+    });
+
+    it.each(slashBackslash)("$label：返回 invalid_phone，不写库", async ({ value }) => {
+      const result = await expireLatestBan(pool, value, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+      expect(await eventCount(WORKER_A.id)).toBe(1);
+    });
+
+    it.each(protocolAndAt)("$label：返回 invalid_phone，不写库", async ({ value }) => {
+      const result = await expireLatestBan(pool, value, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+      expect(await eventCount(WORKER_A.id)).toBe(1);
+    });
+
+    it.each(nonAsciiLookalikes)("$label：返回 invalid_phone，不写库", async ({ value }) => {
+      const result = await expireLatestBan(pool, value, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+      expect(await eventCount(WORKER_A.id)).toBe(1);
+    });
+
+    it.each(emptyAndLong)("$label：返回 invalid_phone，不写库", async ({ value }) => {
+      const result = await expireLatestBan(pool, value, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+      expect(await eventCount(WORKER_A.id)).toBe(1);
+    });
+
+    it.each(nonStrings)("$label：返回 invalid_phone，不抛错，不写库", async ({ value }) => {
+      const result = await expireLatestBan(pool, value, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+      expect(await eventCount(WORKER_A.id)).toBe(1);
+    });
+  });
 });
 
 // listAutoGrabsSince 给每天上限与两单间隔的核对用（#1997，#1998 接进
