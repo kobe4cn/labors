@@ -84,6 +84,16 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.statement": "Dispute 说明",
   "operator.warranty.dispute.photos": "照片",
   "operator.warranty.dispute.raisedAt": "发起时间",
+  // 证据页的只读裁决区块（#2106），措辞照 operator.disputeEvidence.ruling.*。
+  "operator.warranty.dispute.verdict.title": "裁决状态",
+  "operator.warranty.dispute.verdict.status": "状态",
+  "operator.warranty.dispute.verdict.status.pending": "未裁决",
+  "operator.warranty.dispute.verdict.status.awaitingConfirmation": "待财务确认",
+  "operator.warranty.dispute.verdict.status.resolved": "已结案",
+  "operator.warranty.dispute.verdict.kind": "裁决内容",
+  "operator.warranty.dispute.verdict.kind.refund": "退款",
+  "operator.warranty.dispute.verdict.kind.reject": "驳回",
+  "operator.warranty.dispute.verdict.amount": "退款金额",
   // Claim 详情页通向证据页的链接（#2026）。
   "operator.warranty.detail.viewDispute": "查看 Dispute",
 };

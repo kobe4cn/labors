@@ -585,6 +585,29 @@ export async function raiseE2eWarrantyDisputeWithPhoto(
 }
 
 /**
+ * Operator 提交质保期 Dispute 的裁决（#2106 证据页裁决区块的造数）：提交
+ * 表单是后续子票，这里走真实命令层 commandsFor(operator)
+ * .submitWarrantyDisputeVerdict——与服务端同一套权限与校验，写同一张
+ * warranty_disputes 表。refund 的 amount 是「元」的十进制字符串。
+ */
+export async function submitE2eWarrantyDisputeVerdict(
+  operatorId: string,
+  claimId: string,
+  input: { kind: "refund" | "reject"; amount?: string },
+) {
+  const operator = await repo.getUser(operatorId);
+  if (operator === undefined) {
+    throw new Error(`种子里没有 ${operatorId}`);
+  }
+  return commandsFor(
+    operator,
+    marketplace(),
+    undefined,
+    warrantyClaims(),
+  ).submitWarrantyDisputeVerdict(claimId, input);
+}
+
+/**
  * Requester 批准待批准的 Variation（#602）：批准要经支付网关补付，e2e
  * 服务跑在生产构建上没有网关（isPaymentGatewayAvailable() 为 false），
  * 详情页不渲染「Approve」按钮（loader 的 paymentAvailable），所以由测试
