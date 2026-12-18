@@ -34,6 +34,7 @@ import {
 } from "../core/marketplace";
 import {
   JobNotHideableError,
+  TopUpAlreadyPendingError,
   type ChangeJobPriceResult,
 } from "../core/marketplace/jobs";
 import {
@@ -887,6 +888,20 @@ describe("命令门面的角色收口", () => {
     const accepted = await requester.accept(assignment.id);
     expect(accepted.status).toBe("accepted");
     expect(otherJob.status).toBe("open");
+  });
+
+  // 已有不能沿用的 pending Top-up 时 core 抛的错原样上抛，不映射成 400/403、
+  // 不吞（#2119 代理验收，票面 Implementation guide）。
+  it("changeJobPrice：core 抛 TopUpAlreadyPendingError 时命令原样上抛同一个错误", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+    const pending = new TopUpAlreadyPendingError(ownJob.id, "topup-1");
+    vi.spyOn(marketplace, "changeJobPrice").mockRejectedValueOnce(pending);
+
+    await expect(requester.changeJobPrice(ownJob.id, 20_000)).rejects.toBe(
+      pending,
+    );
   });
 
   it("cancelJob、changeJobPrice：Requester 自己能走到底（发布 → 改价 → 取消）", async () => {

@@ -6225,6 +6225,76 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     expect(await marketplace.getLedger()).toEqual(ledgerBefore);
   });
 
+  // 差额相同、新价不同（#2119 代理验收）：pending 那一笔是 100→120，降到
+  // 80 后再加到 100，价差和 Service Fee 差额都与那一笔相同，只有 newPrice
+  // 不同。沿用的话到账时 80 + 20 ≠ 120 会被 confirmTopUp 退回，必须拒绝。
+  it("补付期间降过价、再加价的差额与 pending 那一笔相同但新价不同：抛 TopUpAlreadyPendingError，不沿用（#2119 代理验收）", async () => {
+    const { marketplace, payments, repo } = await setup({
+      instantPayment: false,
+    });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    const first = await marketplace.changeJobPrice("r1", awaiting.id, 12_000);
+    assert(first.kind === "topUpPending");
+    const lowered = await marketplace.changeJobPrice("r1", awaiting.id, 8_000);
+    expect(lowered.kind).toBe("changed");
+    const topUpsBefore = await topUpsOf(repo, awaiting.id);
+    const jobBefore = await marketplace.getJob(awaiting.id);
+    const ledgerBefore = await marketplace.getLedger();
+    const getSpy = vi.spyOn(payments, "getPaymentIntent");
+    const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+
+    await expect(
+      marketplace.changeJobPrice("r1", awaiting.id, 10_000),
+    ).rejects.toThrow(TopUpAlreadyPendingError);
+
+    expect(getSpy).toHaveBeenCalledTimes(0);
+    expect(createSpy).toHaveBeenCalledTimes(0);
+    expect(await topUpsOf(repo, awaiting.id)).toEqual(topUpsBefore);
+    expect(topUpsBefore).toMatchObject([
+      { kind: "price_change", status: "pending", newPrice: 12_000 },
+    ]);
+    expect(await marketplace.getJob(awaiting.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  // 只有 Service Fee 差额对不上（#2119 代理验收）：newPrice、价差都相同，
+  // 单独锁住 fee 的比较。直接造一笔 fee 少 1 分的 pending。
+  it("pending 那一笔只有 Service Fee 差额与本次算出的不同：抛 TopUpAlreadyPendingError，不沿用（#2119 代理验收）", async () => {
+    const { marketplace, payments, repo } = await setup({
+      instantPayment: false,
+    });
+    // general-repair 费率 5% + $0.30：10000 → 12000 的 Fee 差额是 100
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "general-repair",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    await repo.savePendingTopUp({
+      jobId: awaiting.id,
+      kind: "price_change",
+      newPrice: 12_000,
+      amount: 2_000,
+      fee: 99,
+    });
+    const topUpsBefore = await topUpsOf(repo, awaiting.id);
+    const jobBefore = await marketplace.getJob(awaiting.id);
+    const ledgerBefore = await marketplace.getLedger();
+    const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+
+    await expect(
+      marketplace.changeJobPrice("r1", awaiting.id, 12_000),
+    ).rejects.toThrow(TopUpAlreadyPendingError);
+
+    expect(createSpy).toHaveBeenCalledTimes(0);
+    expect(await topUpsOf(repo, awaiting.id)).toEqual(topUpsBefore);
+    expect(await marketplace.getJob(awaiting.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
   it.each([
     { label: "负数", price: -100 },
     { label: "小数", price: 100.5 },
