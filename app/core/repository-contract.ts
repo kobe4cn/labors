@@ -9929,7 +9929,7 @@ export function repositoryContract(
       });
     });
 
-    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / setRequesterMark / getRequesterMark / listRequesterMarks / removeRequesterMark）", () => {
+    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / setRequesterMark / getRequesterMark / listRequesterMarks / removeRequesterMark）", () => {
       it("getOpenPhaseConfig 空库（迁移后）返回默认配置，等于 DEFAULT_OPEN_PHASE_CONFIG", async () => {
         expect(await repo.getOpenPhaseConfig()).toEqual({
           ...DEFAULT_OPEN_PHASE_CONFIG,
@@ -10019,6 +10019,47 @@ export function repositoryContract(
         expect((await repo.getJobOpenPhase(job.id))?.favoriteUntil).toEqual(
           second.favoriteUntil,
         );
+      });
+
+      it("listJobOpenPhases 一次查出多张 Job：没存过的不在 Map 里、空数组返回空 Map、读回的是副本（#2077）", async () => {
+        // job_open_phases.job_id 有外键：先建 Job；第三张不存阶段，
+        // 验证它不进结果（#1101 的一次批量读给自动抢单规则用）。
+        const job1 = await repo.saveJob(newJob(5));
+        const job2 = await repo.saveJob(newJob(6));
+        await repo.saveJob(newJob(7));
+        const phase1 = {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+          startsAt: new Date("2026-12-12T07:50:00.000Z"),
+        };
+        const phase2 = {
+          favoriteUntil: new Date("2026-12-12T09:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T09:10:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(job1.id, phase1);
+        await repo.saveJobOpenPhase(job2.id, phase2);
+
+        const phases = await repo.listJobOpenPhases([job1.id, job2.id]);
+        expect(phases.size).toBe(2);
+        expect(phases.get(job1.id)).toEqual(phase1);
+        expect(phases.get(job2.id)).toEqual(phase2);
+
+        // 没存过的 Job 不出现在 Map 里。
+        const missing = await repo.saveJob(newJob(8));
+        const partial = await repo.listJobOpenPhases([job1.id, missing.id]);
+        expect(partial.size).toBe(1);
+        expect(partial.has(job1.id)).toBe(true);
+        expect(partial.has(missing.id)).toBe(false);
+
+        // 空数组返回空 Map。
+        expect(await repo.listJobOpenPhases([])).toEqual(new Map());
+
+        // 读回的是副本：改手里的 Date 不影响再读（同 getJobOpenPhase）。
+        phases.get(job1.id)!.favoriteUntil.setFullYear(2000);
+        expect(
+          (await repo.listJobOpenPhases([job1.id])).get(job1.id)
+            ?.favoriteUntil,
+        ).toEqual(phase1.favoriteUntil);
       });
 
       it("saveJobOpenPhase 带 startsAt 保存后读回一致（Job 转 open 时刻，#2063）", async () => {
