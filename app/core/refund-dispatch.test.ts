@@ -107,6 +107,42 @@ function appendRefundEntry(
   });
 }
 
+/**
+ * 造一笔已 applied、PI 已 succeeded 的加价 Top-up（口径同
+ * repository-contract 的 settledJobWithTopUps）：PI 先在 Fake 网关里
+ * 建出并 succeed，再落 Top-up 记录、落 PI、转 applied。entries 传空：
+ * Top-up 自己的两笔账（Secured Amount、Service Fee）不进账本，不影响
+ * 退款派发扫的分录。currentPrice 是转 applied 前提条件里的 Job 现价。
+ */
+async function applyPaidTopUp(
+  repo: InMemoryRepository,
+  payments: FakePaymentGateway,
+  jobId: string,
+  currentPrice: number,
+  topUp: { amount: number; fee: number },
+): Promise<{ paymentIntentId: string }> {
+  const saved = await repo.savePendingTopUp({
+    jobId,
+    kind: "price_change",
+    newPrice: currentPrice + topUp.amount,
+    amount: topUp.amount,
+    fee: topUp.fee,
+  });
+  const intent = await payments.createTopUpPaymentIntent({
+    jobId,
+    topUpId: saved.id,
+    amount: topUp.amount + topUp.fee,
+  });
+  await payments.succeed(intent.id);
+  await repo.setTopUpPaymentIntent(saved.id, intent.id);
+  await repo.applyTopUpPriceChange(
+    saved.id,
+    { status: "open", price: currentPrice },
+    [],
+  );
+  return { paymentIntentId: intent.id };
+}
+
 describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
   it("取消产生的退款分录（含 Service Fee）在 advance 后原路退回 PaymentIntent，金额等于分录金额；连推两次不重复退款", async () => {
     const { clock, repo, payments, marketplace } = await setup();
@@ -896,6 +932,176 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     expect(error).toHaveBeenCalledTimes(2);
     expect(error).toHaveBeenLastCalledWith(
       `refund capped for entry ${over.id} (job ${job.id}, paymentIntent ${intentId}): shortfall recorded for manual handling`,
+    );
+  });
+});
+
+describe("按资金来源拆退款（ADR 0018）", () => {
+  // 发布价 10_000 + Service Fee 530，Top-up 分别 1_200 + 62 与
+  // 3_400 + 173：三笔来源的实收是 10_530、1_262、3_573，整单退款分录
+  // 15_365 拆三笔正好退完
+  async function setupJobWithTopUps() {
+    const ctx = await setup();
+    const paid = await publishPaid(ctx.marketplace, ctx.payments, "r1");
+    const first = await applyPaidTopUp(
+      ctx.repo,
+      ctx.payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+    );
+    const second = await applyPaidTopUp(
+      ctx.repo,
+      ctx.payments,
+      paid.job.id,
+      11_200,
+      { amount: 3_400, fee: 173 },
+    );
+    return {
+      ...ctx,
+      job: paid.job,
+      initialIntentId: paid.intentId,
+      firstTopUpIntentId: first.paymentIntentId,
+      secondTopUpIntentId: second.paymentIntentId,
+    };
+  }
+
+  it("有首次付款和两笔 applied Top-up 的 Job：一条整单退款分录按「最新 Top-up → 较早 Top-up → 首次付款」拆成三次网关退款，每次金额不超过这笔 PI 的剩余额，幂等键含分录 id 与 PI id、各写一行 gateway_refund_parts；第二轮 advance 不再调网关", async () => {
+    const { clock, repo, payments, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    const entry = await appendRefundEntry(repo, job.id, "r1", 15_365);
+    // 数调用次数而不只数 refunds 记录：Fake 网关对同一幂等键的重放会
+    // 静默去重，只有调用数能证明第二轮真的没有重发
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 三次网关退款，顺序「最新 Top-up → 较早 Top-up → 首次付款」，金额
+    // 各等于该笔来源的实收。每次不超过这笔 PI 的剩余额由 Fake 网关保证：
+    // 累计退款超过实收会抛错，退成功即证未超
+    expect(refundCalls).toHaveBeenCalledTimes(3);
+    expect(
+      payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([
+      [intents.secondTopUpIntentId, 3_573],
+      [intents.firstTopUpIntentId, 1_262],
+      [intents.initialIntentId, 10_530],
+    ]);
+    // 幂等键各不相同，都由分录 id 与对应 PI id 拼成；网关侧 metadata 带
+    // 的 ledgerEntryId 也是这条分录的 id（#1474，对账用）
+    expect(
+      new Set(payments.refunds.map((refund) => refund.idempotencyKey)).size,
+    ).toBe(3);
+    for (const refund of payments.refunds) {
+      expect(refund.idempotencyKey).toBe(
+        `${entry.id}:${refund.paymentIntentId}`,
+      );
+      expect(refund.ledgerEntryId).toBe(entry.id);
+    }
+    // 每次退款各写一行 gateway_refund_parts，记在这条分录上
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(parts).toHaveLength(3);
+    const partByIntent = new Map(
+      parts.map((part) => [part.paymentIntentId, part.amount]),
+    );
+    expect(partByIntent.get(intents.secondTopUpIntentId)).toBe(3_573);
+    expect(partByIntent.get(intents.firstTopUpIntentId)).toBe(1_262);
+    expect(partByIntent.get(intents.initialIntentId)).toBe(10_530);
+    for (const part of parts) {
+      expect(part.ledgerEntryId).toBe(entry.id);
+      expect(part.jobId).toBe(job.id);
+    }
+
+    // 第二轮 advance：分录的 parts 已合计满额，不再调网关
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(3);
+    expect(payments.refunds).toHaveLength(3);
+  });
+
+  it("拆分退款只写 gateway_refund_parts、不为同一笔钱再写 gateway_refunds：getJobFundingSources 每笔来源的 refunded 恰好等于实际退给这笔 PI 的金额，没有翻倍", async () => {
+    const { clock, repo, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    await appendRefundEntry(repo, job.id, "r1", 15_365);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 同一笔钱只记一次：gateway_refunds 没有记录；parts 不进已处理分录
+    // 的并集（那里仍是 gateway_refunds 与差额记录的并集，不改）
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+    // 每笔来源的 refunded 按来源逐笔断言：恰好等于实际退给这笔 PI 的
+    // part 金额。三笔合计 15_365 等于分录金额——翻了倍就会是 30_730
+    const sources = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+    expect(sources).toHaveLength(3);
+    const refundedByIntent = new Map(
+      sources.map((source) => [source.paymentIntentId, source.refunded]),
+    );
+    expect(refundedByIntent.get(intents.secondTopUpIntentId)).toBe(3_573);
+    expect(refundedByIntent.get(intents.firstTopUpIntentId)).toBe(1_262);
+    expect(refundedByIntent.get(intents.initialIntentId)).toBe(10_530);
+    expect(
+      [...refundedByIntent.values()].reduce((sum, n) => sum + n, 0),
+    ).toBe(15_365);
+  });
+
+  it("同一轮里没有 Top-up 的 Job 仍走原路径：幂等键仍是分录 id、仍写 gateway_refunds，与有 Top-up 的 Job 的拆分路径互不影响", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    // r1 有两笔 applied Top-up：走拆分路径
+    const withTopUps = await publishPaid(marketplace, payments, "r1");
+    await applyPaidTopUp(repo, payments, withTopUps.job.id, 10_000, {
+      amount: 1_200,
+      fee: 62,
+    });
+    await applyPaidTopUp(repo, payments, withTopUps.job.id, 11_200, {
+      amount: 3_400,
+      fee: 173,
+    });
+    const splitEntry = await appendRefundEntry(
+      repo,
+      withTopUps.job.id,
+      "r1",
+      15_365,
+    );
+    // r2 没有 Top-up：走原路径
+    const plain = await publishPaid(marketplace, payments, "r2");
+    await marketplace.cancelJob("r2", plain.job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // r2：两张退款分录（Secured Amount 10_000 与 Service Fee 530）都退
+    // 回首次付款 PI，幂等键仍是分录 id，仍写 gateway_refunds
+    const plainEntries = (await marketplace.getLedger()).filter(
+      (ledgerEntry) =>
+        ledgerEntry.jobId === plain.job.id &&
+        ledgerEntry.to === "REQUESTER:r2",
+    );
+    expect(plainEntries).toHaveLength(2);
+    expect(
+      payments.refunds.filter(
+        (refund) => refund.paymentIntentId === plain.intentId,
+      ),
+    ).toHaveLength(2);
+    for (const refund of payments.refunds) {
+      if (refund.paymentIntentId !== plain.intentId) {
+        continue;
+      }
+      expect(plainEntries.some((e) => e.id === refund.idempotencyKey)).toBe(
+        true,
+      );
+      expect(refund.ledgerEntryId).toBe(refund.idempotencyKey);
+    }
+    const refunds = await repo.listGatewayRefunds();
+    expect(refunds).toHaveLength(2);
+    expect(refunds.every((record) => record.jobId === plain.job.id)).toBe(true);
+    // r1：走拆分路径，parts 记在拆分分录上，gateway_refunds 里没有它的记录
+    const parts = await repo.listGatewayRefundParts([withTopUps.job.id]);
+    expect(parts).toHaveLength(3);
+    expect(parts.every((part) => part.ledgerEntryId === splitEntry.id)).toBe(
+      true,
     );
   });
 });

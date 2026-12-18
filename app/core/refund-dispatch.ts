@@ -1,6 +1,11 @@
 import type { LedgerEntry } from "./ledger";
 import type { Cents } from "./money";
-import type { JobPayment, PaymentGateway, Repository } from "./ports";
+import type {
+  JobFundingSource,
+  JobPayment,
+  PaymentGateway,
+  Repository,
+} from "./ports";
 
 /**
  * 退款派发规则（#862）：账本里退给 Requester 的分录（从 SECURED:<job>
@@ -31,6 +36,18 @@ import type { JobPayment, PaymentGateway, Repository } from "./ports";
  * 在 gateway_refunds 与差额记录的并集里，不再派发、不再打日志。可退
  * 余额为 0 时不调网关，只写差额记录。
  *
+ * 按资金来源拆（ADR 0018，#2087）：有 applied Top-up 的 Job，钱来自
+ * 首次付款加几笔 Top-up，一条待退分录按「最新 Top-up → 较早 Top-up →
+ * 首次付款」的顺序拆到各笔 PaymentIntent 上（来源顺序由
+ * getJobFundingSources 排好），每笔最多退到它剩下的金额（含本轮已退）。
+ * 拆分的幂等键是「分录 id:PaymentIntent id」，网关侧 metadata 仍带分录
+ * id；成功后只写 gateway_refund_parts、不写 gateway_refunds（同一笔钱
+ * 只记一次）。listGatewayRefundEntryIds 不含 parts，一条分录的 parts
+ * 合计等于分录金额即整条已处理，这里自己算出来跳过。来源退完还不够、
+ * 或可退余额为 0 时仍走上面的差额分支；中途失败续退的完整口径在 #2088。
+ * 没有 Top-up 的 Job（来源只有 initial_payment 或不在资金来源里）仍走
+ * 下面的原路径。
+ *
  * 注入 createMarketplace 的 dueRules，在 advanceToNow 的
  * exclusive("advance") 锁里执行（结构同 jobExpiryRule）：规则内部不能
  * 再调 repo.exclusive，否则死锁。每条分录单独兜住异常（安全与部署
@@ -43,7 +60,7 @@ export function refundDispatchRule(deps: {
   repo: Repository;
   payments: PaymentGateway;
 }): (now: Date) => Promise<void> {
-  return async () => {
+  return async (now) => {
     const refunded = await deps.repo.listGatewayRefundEntryIds();
     // 筛选条件按账户判断：取消、过期、降价、放弃单、Call-out 结算与
     // Dispute 退款的分录自然纳入，GUARANTEE 出资的被排除
@@ -65,6 +82,30 @@ export function refundDispatchRule(deps: {
         (refundedByIntent.get(record.paymentIntentId) ?? 0) + record.amount,
       );
     }
+    // 这一轮涉及的 Job 的资金来源与已拆退记录，按 jobId 各一次批量查出
+    //（#1101：查库次数不随分录数增长）。来源里有没有 Top-up 决定分录走
+    // 哪条路径；每条分录已拆退的合计与退过的 PI 决定拆分从哪接着退。
+    // 缓存都是这一轮的闭包局部变量（多实例约束，不能放模块级）
+    const jobIds = [...new Set(due.map((entry) => entry.jobId))];
+    const fundingByJob = await deps.repo.getJobFundingSources(jobIds);
+    const partsByEntry = new Map<
+      string,
+      { total: Cents; intents: Set<string> }
+    >();
+    for (const part of await deps.repo.listGatewayRefundParts(jobIds)) {
+      const aggregated = partsByEntry.get(part.ledgerEntryId) ?? {
+        total: 0,
+        intents: new Set<string>(),
+      };
+      aggregated.total += part.amount;
+      aggregated.intents.add(part.paymentIntentId);
+      partsByEntry.set(part.ledgerEntryId, aggregated);
+    }
+    // 拆分路径本轮已退出去的金额，按 PaymentIntent 累加：资金来源快照
+    // 是这一轮开始时查的，同一轮里前面分录退掉的要从封顶里扣掉。与老
+    // 路径的 refundedByIntent 互不重叠：一个 Job 的全部分录要么都走拆
+    // 分、要么都走原路径，两边的 PaymentIntent 不会相同
+    const inRoundByIntent = new Map<string, Cents>();
     // 本轮已退金额不确定的 PaymentIntent：网关调用抛错（例如超时，钱可能
     // 其实已经退出去），或者退款成功但记录没落下。本轮跳过它剩下的分录
     // （不调网关、不打日志），下一轮按落库的记录重算——否则后面的分录会
@@ -111,14 +152,136 @@ export function refundDispatchRule(deps: {
         `refund capped for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): shortfall recorded for manual handling`,
       );
     };
+    // 有 applied Top-up 的 Job：一条分录按资金来源顺序（最新 Top-up 在
+    // 先、首次付款最后，端口已排好）拆着退。parts 是这条分录已拆退的
+    // 合计与退过的 PI；网关抛错抛回给分录级的兜底按「refund dispatch
+    // failed」告警
+    const refundByFundingSource = async (
+      entry: LedgerEntry & { jobId: string },
+      sources: readonly JobFundingSource[],
+      parts: { total: Cents; intents: Set<string> } | undefined,
+    ): Promise<void> => {
+      let remaining = entry.amount - (parts?.total ?? 0);
+      // 这条分录的 parts 已合计满额：整条已处理，下一轮不再派发
+      if (remaining <= 0) {
+        return;
+      }
+      // 差额记录要带 PaymentIntent id：记最后一个来源的（可退余额最先
+      // 耗尽的就是它）。本轮没有来源可退（sources 不会为空：走这条路径
+      // 的 Job 至少有一笔 Top-up）时保持 undefined
+      let shortfallIntentId: string | undefined;
+      // 有来源因为已退金额不确定被跳过时不是「退完」：差额不记，下一轮
+      // 按落库的记录重算后还能接着退
+      let skippedUncertain = false;
+      for (const source of sources) {
+        if (remaining === 0) {
+          break;
+        }
+        shortfallIntentId = source.paymentIntentId;
+        // 这条分录已经退过这笔来源（中途失败的续退）：份额已记上，跳过
+        if (parts?.intents.has(source.paymentIntentId)) {
+          continue;
+        }
+        // 本轮这个 PaymentIntent 的已退金额不确定（前面分录的网关调用
+        // 抛错或落记录失败）：不调网关，差额也不记，下一轮重算
+        if (uncertain.has(source.paymentIntentId)) {
+          skippedUncertain = true;
+          continue;
+        }
+        // 这笔来源还剩下的可退额 = 实收 − 落库已退 − 本轮已退，下限 0
+        const refundable = Math.max(
+          source.amount -
+            source.refunded -
+            (inRoundByIntent.get(source.paymentIntentId) ?? 0),
+          0,
+        );
+        const toRefund = Math.min(remaining, refundable);
+        if (toRefund === 0) {
+          continue;
+        }
+        paymentIntentId = source.paymentIntentId;
+        let reference: string;
+        try {
+          ({ reference } = await deps.payments.refund({
+            paymentIntentId: source.paymentIntentId,
+            amount: toRefund,
+            idempotencyKey: `${entry.id}:${source.paymentIntentId}`,
+            // 分录 id 写进网关退款的 metadata，对账用（#1474）
+            ledgerEntryId: entry.id,
+          }));
+        } catch (error) {
+          // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
+          // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
+          uncertain.add(source.paymentIntentId);
+          throw error;
+        }
+        // 网关一成功就先累计：同一 PaymentIntent 后面的封顶按扣掉这笔算
+        inRoundByIntent.set(
+          source.paymentIntentId,
+          (inRoundByIntent.get(source.paymentIntentId) ?? 0) + toRefund,
+        );
+        // 只写 gateway_refund_parts，不写 gateway_refunds（同一笔钱只记
+        // 一次）。落记录单独兜住：钱已经退了、只是没记上，告警文案同老
+        // 路径（#1035）；放弃这条分录剩下的来源，下一轮同一个幂等键重放
+        // 补落记录
+        try {
+          await deps.repo.recordGatewayRefundPart({
+            ledgerEntryId: entry.id,
+            jobId: entry.jobId,
+            paymentIntentId: source.paymentIntentId,
+            amount: toRefund,
+            reference,
+            createdAt: now,
+          });
+        } catch (error) {
+          const errorName =
+            error instanceof Error ? error.name : typeof error;
+          console.error(
+            `refund succeeded but record failed for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${source.paymentIntentId}, reference ${reference}): ${errorName}`,
+          );
+          uncertain.add(source.paymentIntentId);
+          return;
+        }
+        remaining -= toRefund;
+      }
+      if (
+        remaining > 0 &&
+        !skippedUncertain &&
+        shortfallIntentId !== undefined
+      ) {
+        // 所有来源退完还不够：沿用差额分支，refundedAmount 是这条分录
+        // 已退的合计（含之前的 parts）。完整口径在 #2088
+        await recordShortfall(
+          entry,
+          shortfallIntentId,
+          entry.amount - remaining,
+        );
+      }
+    };
+    // 这条分录当前对应的 PaymentIntent id：拆分路径里随来源推进、原路径
+    // 里查到付款记录之后才有，下面的告警都带上它
+    let paymentIntentId: string | undefined;
     for (const entry of due) {
-      // 这条分录对应的 PaymentIntent id：查到付款记录之后才知道，下面
-      // 的告警都带上它
-      let paymentIntentId: string | undefined;
+      paymentIntentId = undefined;
       // 每条分录单独兜住：一个失败（查付款记录、网关退款抛错）不拖垮
       // 同一轮其他分录，打「refund dispatch failed」，失败的下次推进重试；
       // 退款已发出的几种失败在下面各自单独告警
       try {
+        // 有 applied Top-up 的 Job 走按资金来源拆分的路径；没有 Top-up
+        // 的（来源只有首次付款，或不在资金来源里——付款状态不是
+        // succeeded 的用例靠原路径处理）走下面的原代码不动
+        const funding = fundingByJob.get(entry.jobId);
+        if (
+          funding !== undefined &&
+          funding.some((source) => source.kind === "top_up")
+        ) {
+          await refundByFundingSource(
+            entry,
+            funding,
+            partsByEntry.get(entry.id),
+          );
+          continue;
+        }
         if (!paymentByJob.has(entry.jobId)) {
           paymentByJob.set(
             entry.jobId,
