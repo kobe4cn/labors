@@ -8,14 +8,19 @@
 // loader 只下发付款要素（publishable key 与 client secret），确认走
 // stripe.confirmPayment，回跳 return_url；Job 状态不在这里推进，由
 // webhook（#860）结算。client secret 只经 loader 下发给本人页面：不落库、
-// 不打日志、不进错误信息。
+// 不打日志、不进错误信息。#2123 起支持 ?topUp= 补付分支（ADR 0018）：
+// 对一笔 pending 的 Top-up 分开显示差额与 Service Fee 差额（ADR 0004）、
+// 用这笔 Top-up 自己的 PI 付款；门禁放宽到 Organization 成员（ADR 0010，
+// loadRequesterJobAccess），其余一切照旧。
 import { data, redirect, useLoaderData } from "react-router";
 
 import type { Route } from "./+types/requester.jobs.$jobId.pay";
 
+import type { Cents } from "../core/money";
+import type { Repository, User } from "../core/ports";
 import { requireUser } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
-import { t } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import {
   getServerPaymentGateway,
@@ -24,18 +29,160 @@ import {
   readStripePublishableKey,
 } from "../core/marketplace.server";
 import { readAppOrigin } from "../http.server";
+import { loadRequesterJobAccess } from "../requester/job-access";
 import { Alert } from "../ui/alert";
 import { Card } from "../ui/card";
+import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
 import { requesterNavItems } from "../ui/role-navs";
 import { RequesterShell } from "../ui/shell-requester";
 import { StripePaymentForm } from "../ui/stripe-payment-form";
 
-export async function loader({ request, params }: Route.LoaderArgs) {
+/** 付款要素（首次付款与补付两分支共用，#2123 抽出）：收款开关的完整
+ * 状态与三件套——缺公钥 / 缺 client secret 时只有状态、returnUrl 为空，
+ * 页面据此显示「暂时无法付款」。 */
+interface PaymentElements {
+  paymentsAvailable: boolean;
+  testPaymentMode: boolean;
+  publishableKey?: string;
+  clientSecret?: string;
+  returnUrl?: string;
+}
+
+/** 付款页 loader 数据（#2123 起两分支）：initial 首次付款（Job 价格 /
+ * Service Fee / 合计三行，returnUrl 带 ?paid=1 让详情页进入自动等待）；
+ * topUp 补付（差额与 Service Fee 差额两行，returnUrl 直接回详情页）。 */
+type PayLoaderData = PaymentElements &
+  (
+    | {
+        kind: "initial";
+        lang: Lang;
+        jobPriceCents: Cents;
+        serviceFeeCents: Cents;
+      }
+    | {
+        kind: "topUp";
+        lang: Lang;
+        topUpAmountCents: Cents;
+        topUpFeeCents: Cents;
+      }
+  );
+
+/**
+ * 付款要素（两分支同一套，#2123 前是首次付款分支的内联代码）：先判收款
+ * 开关、再查公钥，最后才调网关（#1452）：收款不可用（如 e2e 配了假的
+ * 测试 key 但没放行）时直接按不可付款返回——拿假 key 调 getPaymentIntent
+ * 会去请求 api.stripe.com（CI 不连外网，#441）。网关查不到（Stripe 短暂
+ * 故障；dev 重启后 Fake 不认识别的进程建的 intent）降级为「暂时无法
+ * 付款」，不 500：金额还能看，重试刷新即可；状态与扣款由 webhook 和
+ * 对账规则兜底（#860、#1033），不在这里推进。returnUrl 用 APP_ORIGIN 拼
+ * 绝对地址（生产 request.url 是反代后的 http，不能当本站来源）。
+ */
+async function paymentElements(
+  request: Request,
+  paymentIntentId: string,
+  returnUrlPath: string,
+): Promise<PaymentElements> {
+  // #1874：开关的完整状态一并下发，testPaymentMode 决定付款页的「测试
+  // 支付」提示（判定与发布表单 / 复核页同一套 paymentCollectionStatus）。
+  const collection = paymentCollectionStatus();
+  const publishableKey = isPaymentCollectionAvailable()
+    ? readStripePublishableKey()
+    : undefined;
+  if (publishableKey === undefined) {
+    return {
+      paymentsAvailable: collection.available,
+      testPaymentMode: collection.testMode,
+      publishableKey: undefined,
+      clientSecret: undefined,
+      returnUrl: undefined,
+    };
+  }
+  let clientSecret: string | undefined;
+  try {
+    const intent =
+      await getServerPaymentGateway().getPaymentIntent(paymentIntentId);
+    // 离线扣款形态的 intent 没有 client secret（Member 以 Organization
+    // 名义发布时才建，个人页走不到，防御性兜底）：同样不渲染付款控件。
+    clientSecret = intent.clientSecret ?? undefined;
+  } catch {
+    clientSecret = undefined;
+  }
+  // confirm 成功后 Stripe 整页回跳到 return_url：末尾带不带 ?paid=1 由
+  // 分支决定（#1874：详情页的「正在确认付款」自动等待只认首次付款的
+  // pendingPayment）。Stripe 回跳时会再追加 payment_intent、
+  // payment_intent_client_secret、redirect_status（secret 不落库、不打
+  // 日志，详情页 loader 只读 paid）。
+  return {
+    paymentsAvailable: collection.available,
+    testPaymentMode: collection.testMode,
+    publishableKey,
+    clientSecret,
+    returnUrl: `${readAppOrigin() ?? new URL(request.url).origin}${returnUrlPath}`,
+  };
+}
+
+/**
+ * ?topUp= 补付分支（#2123，ADR 0018）：对一笔 pending 的 Top-up 下发付款
+ * 要素。门禁用 loadRequesterJobAccess（本人单放行、Organization 单实时查
+ * 成员，ADR 0010），在读 Top-up 之前；之后每条不满足——参数重复、id 查
+ * 不到（形状非法时 getTopUp 直接返回 undefined）、不属于这张 Job、不是
+ * pending、Job 已不是 open、还没补 PI id——都抛同一个 404，不泄露
+ * Top-up 是否存在（口径同首次付款分支，ADR 0007）。
+ */
+async function loaderTopUp(
+  request: Request,
+  lang: Lang,
+  repo: Repository,
+  user: Pick<User, "id" | "role">,
+  jobId: string,
+  topUpIds: readonly string[],
+): Promise<PayLoaderData> {
+  // 非 requester 角色（Worker / Operator）与首次付款分支同一个 404：
+  // 本页是 Requester 的付款页，成员关系也只在 requester 里查。
+  if (user.role !== "requester") {
+    throw data(null, { status: 404 });
+  }
+  const access = await loadRequesterJobAccess(repo, user, jobId);
+  if (access === undefined) {
+    throw data(null, { status: 404 });
+  }
+  const job = access.job;
+  const topUp =
+    topUpIds.length === 1 ? await repo.getTopUp(topUpIds[0]) : undefined;
+  if (
+    topUp === undefined ||
+    topUp.jobId !== job.id ||
+    topUp.status !== "pending" ||
+    topUp.paymentIntentId === undefined ||
+    job.status !== "open"
+  ) {
+    throw data(null, { status: 404 });
+  }
+  // returnUrl 直接回详情页：不带 ?paid=1——详情页的「正在确认付款」
+  // 轮询只认首次付款的 pendingPayment，补付到账由 webhook 推进（Top-up
+  // 转 applied），Job 一直是 open。
+  return {
+    kind: "topUp",
+    lang,
+    topUpAmountCents: topUp.amount,
+    topUpFeeCents: topUp.fee,
+    ...(await paymentElements(request, topUp.paymentIntentId, `/requester/jobs/${job.id}`)),
+  };
+}
+
+export async function loader({ request, params }: Route.LoaderArgs): Promise<PayLoaderData> {
   const user = await requireUser(request);
   const lang = await getLang(request);
   const repo = getServerRepository();
+  // ?topUp= 按参数存在分派（#2123），先于首次付款分支的归属门禁与状态
+  // 判断：值不合法也要走补付分支得 404，不能掉回首次付款流程——比如把
+  // null 当成「没带参数」，未带 topUp 的门禁就会放它进 302 的状态判断。
+  const topUpIds = new URL(request.url).searchParams.getAll("topUp");
+  if (topUpIds.length >= 1) {
+    return loaderTopUp(request, lang, repo, user, params.jobId, topUpIds);
+  }
   const job = await repo.getJob(params.jobId);
   // 门禁在前、状态在后（见文件头注释）：三种情况同一个 404，不暴露
   // id 是否存在、Job 归谁、处于什么状态。Organization 单的 requesterId
@@ -62,78 +209,42 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (payment.status !== "pending" || payment.paymentIntentId === undefined) {
     throw redirect(`/requester/jobs/${job.id}`);
   }
-  // 先判收款开关、再查公钥，最后才调网关（#1452）：收款不可用（如 e2e
-  // 配了假的测试 key 但没放行）时直接按不可付款返回——拿假 key 调
-  // getPaymentIntent 会去请求 api.stripe.com（CI 不连外网，#441）。
-  // #1874：开关的完整状态一并下发，testPaymentMode 决定付款页的「测试
-  // 支付」提示（判定与发布表单 / 复核页同一套 paymentCollectionStatus）。
-  const collection = paymentCollectionStatus();
-  const publishableKey = isPaymentCollectionAvailable()
-    ? readStripePublishableKey()
-    : undefined;
-  if (publishableKey === undefined) {
-    return {
-      lang,
-      jobPriceCents: payment.price,
-      serviceFeeCents: payment.fee,
-      paymentsAvailable: collection.available,
-      testPaymentMode: collection.testMode,
-      publishableKey: undefined,
-      clientSecret: undefined,
-      returnUrl: undefined,
-    };
-  }
-  // 网关查不到（Stripe 短暂故障；dev 重启后 Fake 不认识别的进程建的
-  // intent）降级为「暂时无法付款」，不 500：金额还能看，重试刷新即可；
-  // 状态与扣款由 webhook 和对账规则兜底（#860、#1033），不在这里推进。
-  let clientSecret: string | undefined;
-  try {
-    const intent = await getServerPaymentGateway().getPaymentIntent(
-      payment.paymentIntentId,
-    );
-    // 离线扣款形态的 intent 没有 client secret（Member 以 Organization
-    // 名义发布时才建，个人页走不到，防御性兜底）：同样不渲染付款控件。
-    clientSecret = intent.clientSecret ?? undefined;
-  } catch {
-    clientSecret = undefined;
-  }
-  // confirm 成功后 Stripe 整页回跳到 return_url：必须用 APP_ORIGIN 拼
-  // 绝对地址（生产 request.url 是反代后的 http，不能当本站来源）。末尾
-  // 带 ?paid=1（#1874）：详情页据此进入「正在确认付款」的自动等待；
-  // Stripe 回跳时会再追加 payment_intent、payment_intent_client_secret、
-  // redirect_status（secret 不落库、不打日志，详情页 loader 只读 paid）。
-  const returnUrl = `${readAppOrigin() ?? new URL(request.url).origin}/requester/jobs/${job.id}?paid=1`;
+  // confirm 成功后 Stripe 整页回跳到 return_url：末尾带 ?paid=1（#1874），
+  // 详情页据此进入「正在确认付款」的自动等待；补付分支的 returnUrl 在
+  // loaderTopUp 里拼，不带这个参数。
   return {
+    kind: "initial",
     lang,
     jobPriceCents: payment.price,
     serviceFeeCents: payment.fee,
-    paymentsAvailable: collection.available,
-    testPaymentMode: collection.testMode,
-    publishableKey,
-    clientSecret,
-    returnUrl,
+    ...(await paymentElements(
+      request,
+      payment.paymentIntentId,
+      `/requester/jobs/${job.id}?paid=1`,
+    )),
   };
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
   // 404 / redirect 时框架不走本模块的 meta（root ErrorBoundary 渲染），
   // 但 loaderData 仍是 undefined：回退默认语言 en（写法同 Job 详情页）。
-  return [
-    { title: t(loaderData?.lang ?? "en", "requester.pay.metaTitle") },
-  ];
+  const key =
+    loaderData?.kind === "topUp"
+      ? "requester.pay.topUp.metaTitle"
+      : "requester.pay.metaTitle";
+  return [{ title: t(loaderData?.lang ?? "en", key) }];
 }
 
 export default function RequesterJobPayPage() {
+  const data = useLoaderData<typeof loader>();
   const {
     lang,
-    jobPriceCents,
-    serviceFeeCents,
     paymentsAvailable,
     testPaymentMode,
     publishableKey,
     clientSecret,
     returnUrl,
-  } = useLoaderData<typeof loader>();
+  } = data;
   // Job 价格 / Service Fee 用术语键、合计用价格键（同详情页的 priceLabels
   // 与 dev.ui 的用法），不为本页另写一套标签。
   const priceLabels = {
@@ -166,17 +277,42 @@ export default function RequesterJobPayPage() {
     >
       <div className="flex flex-col gap-4">
         <PageHeader
-          title={t(lang, "requester.pay.title")}
+          title={t(
+            lang,
+            data.kind === "topUp"
+              ? "requester.pay.topUp.title"
+              : "requester.pay.title",
+          )}
           description={t(lang, "requester.pay.description")}
         />
         <Card>
-          <PriceBreakdown
-            audience="requester"
-            jobPriceCents={jobPriceCents}
-            serviceFeeCents={serviceFeeCents}
-            labels={priceLabels}
-            lang={lang}
-          />
+          {data.kind === "topUp" ? (
+            // 补付分支（#2123，ADR 0004）：差额与 Service Fee 差额分两行，
+            // 不与首次付款的三行（含合计）混排；行样式与 PriceBreakdown
+            // 的 Row、详情页的金额行一致（Money 展示，不重算费率）。
+            <div className="text-sm">
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.pay.topUp.amountLabel")}
+                </span>
+                <Money cents={data.topUpAmountCents} lang={lang} />
+              </div>
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.pay.topUp.serviceFeeLabel")}
+                </span>
+                <Money cents={data.topUpFeeCents} lang={lang} />
+              </div>
+            </div>
+          ) : (
+            <PriceBreakdown
+              audience="requester"
+              jobPriceCents={data.jobPriceCents}
+              serviceFeeCents={data.serviceFeeCents}
+              labels={priceLabels}
+              lang={lang}
+            />
+          )}
           {/* #1874：测试支付提示与发布表单 / 复核页同一套判定与文案
               （paymentCollectionStatus 的 testMode）——dev 恒为测试模式，
               生产 live 密钥是真实扣款，不提示。 */}
