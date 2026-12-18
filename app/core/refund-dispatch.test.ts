@@ -705,6 +705,107 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     );
   });
 
+  // #2129：网关外退款事件（Stripe 后台手工退、没登记）也扣可退余额
+  it("首次付款上有一笔网关外退款事件：退款分录按「实收 − 已退 − 外部退款」封顶，网关只调一次，差额写一条差额记录（#2129）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_2129",
+      paymentIntentId: intentId,
+      amount: 3_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    const entry = await appendRefundEntry(repo, job.id, "r1", 8_000);
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 10_530 − 3_000 = 7_530；不扣外部退款的话会照 8_000 去退（Stripe 拒）
+    expect(
+      refundCalls.mock.calls.map(([input]) => [
+        input.paymentIntentId,
+        input.idempotencyKey,
+        input.amount,
+      ]),
+    ).toEqual([[intentId, entry.id, 7_530]]);
+    expect(await repo.listGatewayRefunds()).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: intentId,
+        amount: 7_530,
+        reference: payments.refunds[0]?.reference,
+      },
+    ]);
+    expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: intentId,
+        entryAmount: 8_000,
+        refundedAmount: 7_530,
+        shortfall: 470,
+      },
+    ]);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `refund capped for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): shortfall recorded for manual handling`,
+    );
+  });
+
+  // #2129 / #1996 人的决定：refund.failed 回扣、不自动重新派发
+  it("已登记的平台退款收到 failed 事件：下一轮不给这条分录重发，同一 PaymentIntent 后面的分录的可退余额把失败的那笔加回来（#2129）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const failedEntry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    const failedReference = payments.refunds[0]!.reference;
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([4_000]);
+    // 网关上这笔退款失败、钱回到 PI；webhook 落一条 failed 事件
+    payments.failRefund(failedReference);
+    await repo.recordGatewayRefundEvent({
+      refundId: failedReference,
+      paymentIntentId: intentId,
+      amount: 4_000,
+      origin: "platform",
+      status: "failed",
+      at: clock.now(),
+    });
+
+    const laterEntry = await appendRefundEntry(repo, job.id, "r1", 10_000, clock.now());
+    const refundCalls = vi.spyOn(payments, "refund");
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 可退余额 10_530 − (4_000 − 4_000) = 10_530：后面的分录全额退，
+    // 不加回的话只能退 6_530、写差额。失败那条不重发（调用里没有它）
+    expect(
+      refundCalls.mock.calls.map(([input]) => [input.idempotencyKey, input.amount]),
+    ).toEqual([[laterEntry.id, 10_000]]);
+    expect(
+      (await repo.listGatewayRefunds()).map((record) => [
+        record.ledgerEntryId,
+        record.amount,
+      ]),
+    ).toEqual([
+      [failedEntry.id, 4_000],
+      [laterEntry.id, 10_000],
+    ]);
+    expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+
+    // 再推一轮：两条都已处理，不再调网关
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+  });
+
   it("可退余额为 0（上一轮已经全额退回）：不调网关、不写 gateway_refunds，只写 refundedAmount 为 0 的差额记录并告警一次；下一轮不再派发", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1237,6 +1338,54 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(error).not.toHaveBeenCalled();
     expect(await repo.listGatewayRefundEntryIds()).toEqual(
       new Set([firstEntry.id, secondEntry.id]),
+    );
+  });
+
+  // #2129：拆分路径的来源余额同样扣网关外退款（getJobFundingSources 的 refunded）
+  it("首次付款上有一笔网关外退款事件：拆分到首次付款时按「实收 − 已退 − 外部退款」封顶，每笔 PI 只调一次网关，差额写一条差额记录（#2129）", async () => {
+    const { clock, repo, payments, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_2129_split",
+      paymentIntentId: intents.initialIntentId,
+      amount: 3_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    const entry = await appendRefundEntry(repo, job.id, "r1", 15_365);
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 两笔 Top-up 退满 3_573、1_262；首次付款只剩 10_530 − 3_000 = 7_530
+    expect(
+      refundCalls.mock.calls.map(([input]) => [
+        input.paymentIntentId,
+        input.idempotencyKey,
+        input.amount,
+      ]),
+    ).toEqual([
+      [intents.secondTopUpIntentId, `${entry.id}:${intents.secondTopUpIntentId}`, 3_573],
+      [intents.firstTopUpIntentId, `${entry.id}:${intents.firstTopUpIntentId}`, 1_262],
+      [intents.initialIntentId, `${entry.id}:${intents.initialIntentId}`, 7_530],
+    ]);
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+    expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: intents.initialIntentId,
+        entryAmount: 15_365,
+        refundedAmount: 12_365,
+        shortfall: 3_000,
+      },
+    ]);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `refund capped for entry ${entry.id} (job ${job.id}, paymentIntent ${intents.initialIntentId}): shortfall recorded for manual handling`,
     );
   });
 

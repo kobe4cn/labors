@@ -6,6 +6,7 @@ import type {
   PaymentGateway,
   Repository,
 } from "./ports";
+import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
 
 /**
  * 退款派发规则（#862）：账本里退给 Requester 的分录（从 SECURED:<job>
@@ -30,7 +31,10 @@ import type {
  * 封顶（#863 决定 1B，#1037）：原路径（没有 Top-up 的分录，见下）可退
  * 余额 = PaymentIntent 实收（job_payments 的 price + fee）− 这笔
  * PaymentIntent 已退出的金额（gateway_refunds 与 gateway_refund_parts
- * 的落库合计，再加本轮已退），多条分录按分录顺序累计。取消、Dispute
+ * 的落库合计，按 gateway_refund_events 加上网关外退款、减去失败的落库
+ * 退款，口径见 refund-ledger.ts，#2129；再加本轮已退），多条分录按分录
+ * 顺序累计。失败的落库退款只把钱加回可退余额，那条分录仍按落库记录
+ * 跳过、不自动重发（#1996 人的决定）。取消、Dispute
  * 的退款分录超出可退余额时只退可退余额，差额写一条
  * gateway_refund_shortfalls（终止状态，等人工处理，不重试），写成后
  * 告警一次（「refund capped」）；下一轮这条分录在已处理分录的集合里，
@@ -93,18 +97,6 @@ export function refundDispatchRule(deps: {
       (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
       !refunded.has(entry.id);
     const due = (await deps.repo.listLedgerEntries()).filter(isRefundEntry);
-    // 每个 PaymentIntent 开轮时已经退出去的金额（gateway_refunds 与当时
-    // 已落库的 parts 合计）：整轮冻结，不再累加——本轮两条路径退出去的
-    // 都记到下面的 roundRefundedByIntent，两条路径各扣「落库 + 本轮」
-    // 两笔（#1996）。和付款记录缓存一样只存在于这一轮调用里（多实例
-    // 约束，不能放模块级）
-    const refundedByIntent = new Map<string, Cents>();
-    for (const record of await deps.repo.listGatewayRefunds()) {
-      refundedByIntent.set(
-        record.paymentIntentId,
-        (refundedByIntent.get(record.paymentIntentId) ?? 0) + record.amount,
-      );
-    }
     // 这一轮涉及的 Job 的资金来源与已拆退记录，按 jobId 各一次批量查出
     //（#1101：查库次数不随分录数增长）。每条分录再按「effectiveAt <=
     // 分录 at」从里面筛自己的来源（见上面的固定规则）；每条分录已拆退
@@ -116,8 +108,8 @@ export function refundDispatchRule(deps: {
       string,
       { total: Cents; intents: Set<string> }
     >();
-    const partsByIntent = new Map<string, Cents>();
-    for (const part of await deps.repo.listGatewayRefundParts(jobIds)) {
+    const gatewayRefundParts = await deps.repo.listGatewayRefundParts(jobIds);
+    for (const part of gatewayRefundParts) {
       const aggregated = partsByEntry.get(part.ledgerEntryId) ?? {
         total: 0,
         intents: new Set<string>(),
@@ -125,22 +117,24 @@ export function refundDispatchRule(deps: {
       aggregated.total += part.amount;
       aggregated.intents.add(part.paymentIntentId);
       partsByEntry.set(part.ledgerEntryId, aggregated);
-      partsByIntent.set(
-        part.paymentIntentId,
-        (partsByIntent.get(part.paymentIntentId) ?? 0) + part.amount,
-      );
     }
-    // 原路径的封顶也要算上 parts（#2100 代理验收）：同一笔 PI 可以既有
-    // 原路径的 gateway_refunds、又有拆分路径的 gateway_refund_parts，只
-    // 算前者会高估可退余额、把同一笔钱再退一次（网关会拒）。并进的是
-    // 这一轮开始时已落库的 parts；本轮两条路径刚退的都不在这里，见
-    // roundRefundedByIntent
-    for (const [intentId, amount] of partsByIntent) {
-      refundedByIntent.set(
-        intentId,
-        (refundedByIntent.get(intentId) ?? 0) + amount,
-      );
-    }
+    // 每个 PaymentIntent 开轮时已经退出去的金额：整轮冻结，不再累加——
+    // 本轮两条路径退出去的都记到下面的 roundRefundedByIntent，两条路径
+    // 各扣「落库 + 本轮」两笔（#1996）。口径见 refund-ledger.ts（#2129）：
+    // gateway_refunds 加上这一轮开始时已落库的 parts（同一笔 PI 可以两边
+    // 都有，只算前者会高估可退余额，#2100 代理验收），再按
+    // gateway_refund_events 加网关外退款、减失败的落库退款。三张表各读
+    // 一次，reference 集合从读出来的记录里收集，不逐个 PI 查（#1101）。
+    // 和付款记录缓存一样只存在于这一轮调用里（多实例约束，不能放模块级）
+    const gatewayRefunds = await deps.repo.listGatewayRefunds();
+    const recordedReferences = new Set(
+      [...gatewayRefunds, ...gatewayRefundParts].map((record) => record.reference),
+    );
+    const refundedByIntent = computeRefundedByIntent(
+      [...gatewayRefunds, ...gatewayRefundParts],
+      await deps.repo.listGatewayRefundEvents(),
+      (refundId) => recordedReferences.has(refundId),
+    );
     // 本轮两条路径已经退出去的金额，按 PaymentIntent 累加，网关一成功
     // 就先记。同一笔 PI 在同一轮可以被两条路径都退到：按分录筛来源之
     // 后，同一个 Job 的分录可以一边走原路径、一边走拆分（分录产生在
