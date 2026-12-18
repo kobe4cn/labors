@@ -6,7 +6,7 @@
 // #1338）。不做成 .server.ts：路由测试要注入内存替身。人名与状态文案在
 // 这里按语言拼好，日期保持原始值（Date），由路由 loader 格式化（写法同
 // app/operator/dispute-evidence.ts）。
-import { t, type Lang } from "../i18n";
+import { t, type Lang, type MessageKey } from "../i18n";
 import type { UserRepository } from "../core/ports/user";
 import type {
   WarrantyClaim,
@@ -55,7 +55,8 @@ export interface WarrantyDisputeEvidenceView {
   workerName: string;
   /**
    * Claim 状态文案。claimStatusLabelKey 只给队列的三种状态配了文案，
-   * 其余状态（open / accepted / closed 等）是 null，页面出兜底文案。
+   * guaranteed 另配一条（#2109）；其余状态（open / accepted / closed
+   * 等）是 null，页面出兜底文案。
    */
   statusLabel: string | null;
   /** Dispute 说明原文（用户内容，同上显示原文）。 */
@@ -97,6 +98,20 @@ function verdictOf(dispute: WarrantyDispute): WarrantyDisputeVerdictView {
 }
 
 /**
+ * 证据页的 Claim 状态文案键。退款裁决经财务确认后 Claim 变成 guaranteed
+ *（#2109），只有证据页会看到这个状态，所以单独配键，不扩
+ * CLAIM_STATUS_LABEL_KEYS——那张表限定在队列状态内，Claim 队列也在用。
+ */
+function evidenceClaimStatusLabelKey(
+  status: WarrantyClaim["status"],
+): MessageKey | undefined {
+  if (status === "guaranteed") {
+    return "operator.warranty.dispute.claimStatus.guaranteed";
+  }
+  return claimStatusLabelKey(status);
+}
+
+/**
  * Claim + Dispute + 原 Worker 名拼成视图。纯函数：名字已在外面取好
  * （loadUserNames 批量口径），这里只做字段挑选与状态文案，状态没有文案
  * 时下发 null、不自己造词（那些状态的文案留给后续票定）。
@@ -107,7 +122,7 @@ export function warrantyDisputeEvidenceView(
   workerName: string,
   lang: Lang,
 ): WarrantyDisputeEvidenceView {
-  const statusKey = claimStatusLabelKey(claim.status);
+  const statusKey = evidenceClaimStatusLabelKey(claim.status);
   return {
     claimId: claim.id,
     description: claim.description.text,
