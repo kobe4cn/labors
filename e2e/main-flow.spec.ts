@@ -2585,6 +2585,86 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", job.id);
   });
 
+  // 付款页 ?topUp= 补付分支（#2123，#1988 拆 1/3，ADR 0018 / 0004 / 0007）：
+  // UI 加价走不到 pending Top-up（生产构建不连 Stripe，详情页加价被网关
+  // 开关拦下），夹具直写库造 pending Top-up 并补写 intent（同上一条
+  // #2039）。e2e 没放行收款，付款控件不渲染、显示「暂时无法付款」，但
+  // 差额与 Service Fee 差额两行照常显示。之后几种挡不住的情况——不属于
+  // 这张单、重复键、恶意值、Job 已不是 open——页面与 .data
+  // 请求都 404。
+  test("付款页 ?topUp=：pending Top-up 分开显示差额与 Service Fee，不可信的 topUp 一律 404（#2123）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E top-up pay job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    await repo.setTopUpPaymentIntent(topUp.id, `pi_e2etopuppay${Date.now()}`);
+    const otherJob = await publishE2eJob("requester-1", "E2E top-up pay other job");
+    const payPath = (jobId: string, query: string) =>
+      `/requester/jobs/${jobId}/pay?${query}`;
+    const expect404 = async (p: Page, jobId: string, query: string) => {
+      const response = await p.goto(payPath(jobId, query));
+      expect(response?.status(), query).toBe(404);
+      await expect(
+        p.getByRole("heading", { name: "Page not found" }),
+      ).toBeVisible();
+      const dataResponse = await p.request.get(
+        `/requester/jobs/${jobId}/pay.data?${query}`,
+        { maxRedirects: 0 },
+      );
+      expect(dataResponse.status(), `.data ${query}`).toBe(404);
+    };
+
+    // pending、属于这张 open 单、本人：标题「Pay the top-up」，差额
+    // NZ$30.00 与 Service Fee 差额 NZ$1.50 各一行，没有首次付款的合计行。
+    const ok = await page.goto(payPath(job.id, `topUp=${topUp.id}`));
+    expect(ok?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { name: "Pay the top-up" }),
+    ).toBeVisible();
+    await expect(page).toHaveTitle("Pay the top-up · Labors");
+    await expect(
+      page.getByText("Top-up amount", { exact: true }).locator(".."),
+    ).toContainText("NZ$30.00");
+    await expect(
+      page
+        .getByText("Service Fee for the top-up", { exact: true })
+        .locator(".."),
+    ).toContainText("NZ$1.50");
+    await expect(page.getByText("Total due")).toHaveCount(0);
+    const okData = await page.request.get(
+      `/requester/jobs/${job.id}/pay.data?topUp=${topUp.id}`,
+    );
+    expect(okData.status()).toBe(200);
+
+    // 不属于这张单、重复键、各类恶意值：都 404。
+    await expect404(page, otherJob.id, `topUp=${topUp.id}`);
+    for (const query of [
+      `topUp=${topUp.id}&topUp=${topUp.id}`,
+      "topUp=",
+      "topUp=%20%20",
+      `topUp=${"a".repeat(2000)}`,
+      "topUp=%2F%2Fevil.example",
+      "topUp=%5Cevil",
+      "topUp=javascript%3Aalert(1)%40evil",
+      "topUp=%EF%BC%8Fevil",
+      "topUp=%00%0A",
+      "topUp=null",
+      "topUp=undefined",
+    ]) {
+      await expect404(page, job.id, query);
+    }
+
+    // Job 已不是 open（取消后）：同一笔 Top-up 也 404。
+    await cancelE2eJob("requester-1", job.id);
+    await expect404(page, job.id, `topUp=${topUp.id}`);
+    await cancelE2eJob("requester-1", otherJob.id);
+  });
+
   // Grab 后取消（#632 / #782 / #784 / #893）：#784 起取消入口在 Assignment
   // 处于 grabbed / checkedIn 时也显示，这里走真实 UI（按钮 → 确认框 →
   // 提交）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
