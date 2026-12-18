@@ -1,0 +1,597 @@
+// /operator/disputes/warranty/:claimId 的 loader 契约（#2025，质保 3a/3）：
+// 运营后台的质保期 Dispute 证据页，只读、没有 action。两种权限的
+// Operator 都放行（ADR 0006：非资金功能不区分档位）；未登录 302 到登录
+// 页、Worker / Requester 403（页面与 .data 请求都挡）；claimId 不存在、
+// 或形状非法（控制字符、反斜杠、非 ASCII 近形、空串、超长串）404 而不是
+// 500——必须先过 isPlausibleId，不能拿 %00 查库；Claim 在但还没发起
+// Dispute 也 404。页面以 claimId 为键，/operator/disputes/warranty/
+// <claimId> 要命中本路由而不是 :assignmentId。区块渲染（dt/dd、img src、
+// 状态兜底）在本文件底部按元素断言；数据拼装口径在
+// app/operator/warranty-dispute-evidence.test.ts。mock 与夹具照
+// operator.warranty-claims.$claimId.test.tsx，造数据照 photos.test.ts
+// 的 raise → refuse → raiseDispute。
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub, matchRoutes, type RouteObject } from "react-router";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/operator.disputes.warranty.$claimId";
+import OperatorWarrantyDisputeEvidencePage from "./operator.disputes.warranty.$claimId";
+import routesConfig from "../routes";
+import { snapshotOf, PRESET_CATEGORIES } from "../core/category";
+import { InMemoryRepository } from "../core/fakes";
+import {
+  InMemoryWarrantyClaimStore,
+  type WarrantyDispute,
+} from "../core/warranty-claim";
+import { formatDateTime } from "../i18n/datetime";
+import { PNG_BYTES } from "../test/photo-bytes";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  slashBackslash,
+} from "../test/malicious-inputs";
+
+const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+  // getServerWarrantyClaims 与测试共用的 store：懒建挂到 state——vi.mock
+  // 工厂的结果跨 resetModules 缓存，不能在工厂体里建；beforeEach 清掉即
+  // 与 repo 同轮换新（写法同 operator.warranty-claims.$claimId.test.tsx）。
+  claimStore: undefined as InMemoryWarrantyClaimStore | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+// marketplace.server 拉进 Postgres 连接池、SMS、Stripe 等依赖，mock 成
+// 只提供本路由用的三个取数口：内存组装（与生产同构：单例、共用 repo）。
+vi.mock("../core/marketplace.server", async () => {
+  const { createWarrantyClaims } = await import("../core/warranty-claim");
+  const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  return {
+    getServerWarrantyClaims: () =>
+      createWarrantyClaims({
+        clock: new FakeClock(NOW),
+        repo: state.repo!,
+        store: claimStore(),
+        photos: new InMemoryPhotoStore(),
+      }),
+    getServerWarrantyClaimStore: () => claimStore(),
+  };
+});
+
+/** 测试与 getServerWarrantyClaims 共用的 claim store：懒建。 */
+function claimStore(): InMemoryWarrantyClaimStore {
+  return (state.claimStore ??= new InMemoryWarrantyClaimStore(state.repo));
+}
+
+/**
+ * 路由模块在 resetModules 之后重新导入；建账号、登录、造数据都在它之后
+ * 做（commitLogin 与路由用的是同一份 session 模块）。
+ */
+async function loadRoute() {
+  vi.resetModules();
+  const route = await import("./operator.disputes.warranty.$claimId");
+  const { commitLogin } = await import("../auth/session.server");
+  return { route, commitLogin };
+}
+
+/** 造数据用的门面：走 mock 的单例（与 loader 共用同一份 store），不 reset。 */
+async function warrantyFacade() {
+  const { getServerWarrantyClaims } = await import("../core/marketplace.server");
+  return getServerWarrantyClaims();
+}
+
+function loaderArgs(
+  claimId: string,
+  headers: Record<string, string> = {},
+  // params 携带原始值（框架会把 %00 解码成 NUL），URL 用占位保持可解析。
+  url?: string,
+): Route.LoaderArgs {
+  return {
+    request: new Request(
+      url ?? `http://x/operator/disputes/warranty/claim-id-placeholder`,
+      { headers },
+    ),
+    params: { claimId },
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+const DATA_URL = "http://x/operator/disputes/warranty/claim-id-placeholder.data";
+
+/** 把 loader 抛出的重定向 / 403 / 404 捕下来。 */
+async function catchThrown(fn: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await fn();
+  } catch (error) {
+    caught = error;
+  }
+  return caught;
+}
+
+/** 给已有的账号签会话，返回 Cookie。 */
+async function loginExisting(id: string): Promise<string> {
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
+}
+
+/** 建一个 Operator 账号（权限按入参，undefined = 不设权限列）。 */
+async function createOperator(
+  id: string,
+  phone: string,
+  operatorPermission?: "general" | "finance",
+): Promise<string> {
+  await state.repo!.createUser({
+    id,
+    phone,
+    role: "operator",
+    ...(operatorPermission === undefined ? {} : { operatorPermission }),
+  });
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
+}
+
+/**
+ * 造一条带 1 张照片的质保期 Dispute：Job 带质保品类的快照
+ *（carpet-cleaning，7 天质保），acceptedAt 与门面时钟同为 NOW，恒在质保
+ * 期内；Requester 发起 Claim → 原 Worker refuse → Requester 带照片发起
+ * Dispute。返回 Claim id 与 Dispute 记录（照片 ref、发起时间给断言用）。
+ */
+async function seedWarrantyDispute(): Promise<{
+  claimId: string;
+  dispute: WarrantyDispute;
+}> {
+  const repo = state.repo!;
+  await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
+  await repo.createUser({
+    id: "worker-1",
+    phone: "+64210000002",
+    role: "worker",
+    displayName: "Alice Worker",
+  });
+  const job = await repo.saveJob({
+    requesterId: "requester-1",
+    title: "Fridge move",
+    description: { text: "Move the fridge downstairs", lang: "en" },
+    price: 12000,
+    timeWindow: {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: NOW,
+    category: snapshotOf(
+      PRESET_CATEGORIES.find((c) => c.id === "carpet-cleaning")!,
+    ),
+  });
+  const claimed = await repo.claimJob(job.id, "worker-1", NOW);
+  if (claimed === undefined) {
+    throw new Error("seedWarrantyDispute: claimJob failed");
+  }
+  const accepted = await repo.transitionAssignment(
+    { ...claimed, status: "accepted", acceptedAt: NOW },
+    {
+      status: "grabbed",
+      rejections: 0,
+      variations: 0,
+      variationPending: false,
+      disputed: false,
+    },
+  );
+  if (accepted === undefined) {
+    throw new Error("seedWarrantyDispute: transitionAssignment failed");
+  }
+  const warranty = await warrantyFacade();
+  const claim = await warranty.raise("requester-1", accepted.id, {
+    text: "Tap leaking again",
+    lang: "en",
+  });
+  await warranty.refuse("worker-1", claim.id);
+  const dispute = await warranty.raiseDispute("requester-1", claim.id, {
+    statement: { text: "Worker refused to fix it.\nPlease reassign.", lang: "en" },
+    photos: [PNG_BYTES],
+  });
+  return { claimId: claim.id, dispute };
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+  state.claimStore = undefined;
+});
+
+describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
+  it("未登录：302 到 /login?redirectTo=%2Foperator%2Fdisputes%2Fwarranty%2F…", async () => {
+    const { route } = await loadRoute();
+    await seedWarrantyDispute();
+
+    // request.url 携带的是本路径（params 只是框架解码后的参数），重定向
+    // 按页面地址回落，锁住 redirectTo 指回本页。
+    const caught = await catchThrown(() =>
+      route.loader(
+        loaderArgs("some-claim", {}, "http://x/operator/disputes/warranty/some-claim"),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Foperator%2Fdisputes%2Fwarranty%2Fsome-claim",
+    );
+  });
+
+  // 单页路由的 .data 请求与页面请求走同一个 loader，未登录也要跳登录页。
+  it("未登录用 .data 请求：302 到登录页", async () => {
+    const { route } = await loadRoute();
+    await seedWarrantyDispute();
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs("some-claim", {}, DATA_URL)),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+  });
+
+  it("Worker 登录：403", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await loginExisting("worker-1");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(claimId, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Requester 登录：同样 403", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await loginExisting("requester-1");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(claimId, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  // 单页路由的 .data 请求与页面请求走同一个 loader，门禁不能只挡页面。
+  it("Worker / Requester 用 .data 请求：同样 403", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+
+    for (const userId of ["worker-1", "requester-1"]) {
+      const cookie = await loginExisting(userId);
+      const caught = await catchThrown(() =>
+        route.loader(loaderArgs(claimId, { Cookie: cookie }, DATA_URL)),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+
+  it("general Operator：放行，下发 Claim 与 Dispute 的各字段", async () => {
+    const { route } = await loadRoute();
+    const { claimId, dispute } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+
+    expect(data.lang).toBe("en");
+    expect(data.claimId).toBe(claimId);
+    expect(data.description).toBe("Tap leaking again");
+    // 原 Worker 按 displayName → 种子预置名 → id 取（#1689 口径）。
+    expect(data.workerName).toBe("Alice Worker");
+    expect(data.statusLabel).toBe("Refused");
+    expect(data.statement).toBe("Worker refused to fix it.\nPlease reassign.");
+    // 照片只下发 /photos/<ref> 的 src（写法同 operator.disputes.
+    // $assignmentId），不下发原始 ref。
+    expect(data.photos).toEqual([{ src: `/photos/${dispute.photoRefs[0]}` }]);
+    expect(data.raisedAt).toBe(formatDateTime(dispute.raisedAt, "en"));
+  });
+
+  // ADR 0006：非资金功能不区分档位，财务同样放行（裁决表单在 #1338）。
+  it("finance Operator：同样放行", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator(
+      "operator-finance",
+      "+64210000006",
+      "finance",
+    );
+
+    const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+
+    expect(data.description).toBe("Tap leaking again");
+    expect(data.statusLabel).toBe("Refused");
+  });
+
+  it("zh-CN Operator：状态与发起时间按 zh-CN 拼好", async () => {
+    const { route } = await loadRoute();
+    const { claimId, dispute } = await seedWarrantyDispute();
+    await state.repo!.createUser({
+      id: "operator-zh",
+      phone: "+64210000007",
+      role: "operator",
+      operatorPermission: "general",
+      lang: "zh-CN",
+    });
+    const cookie = await loginExisting("operator-zh");
+
+    const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+
+    expect(data.lang).toBe("zh-CN");
+    expect(data.statusLabel).toBe("已拒绝");
+    expect(data.raisedAt).toBe(formatDateTime(dispute.raisedAt, "zh-CN"));
+  });
+});
+
+describe("/operator/disputes/warranty/:claimId loader：404", () => {
+  it("不存在的 claimId：404", async () => {
+    const { route } = await loadRoute();
+    await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs("no-such-claim", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+  // 形状非法的 claimId 与「不存在」同一个 404：NUL 一类的字节进 PG 的
+  // store 会抛 500，必须被 isPlausibleId 挡在查库之前。用同一份共用
+  // 用例集，每个类别一个 it.each。
+  it.each(
+    [...controlChars, ...slashBackslash].map(({ label, value }) => [label, value] as const),
+  )("非法 claimId（%s）：404 不是 500", async (_label, value) => {
+    const { route } = await loadRoute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(value, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+  it.each(
+    [...nonAsciiLookalikes, ...emptyAndLong].map(({ label, value }) => [label, value] as const),
+  )("非法 claimId（%s）：404 不是 500", async (_label, value) => {
+    const { route } = await loadRoute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(value, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+  // 形状非法的 claimId 必须挡在查库之前（去掉路由里的 isPlausibleId 这条
+  // 会红）：NUL 一类的字节进 PG 的 store 会抛 invalid byte sequence 的
+  // 500，光断言 404 挡不住「进了查库但内存替身碰巧返回 undefined」。
+  it("形状非法的 claimId 不进查库", async () => {
+    const { route } = await loadRoute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const store = claimStore();
+    const orig = store.get.bind(store);
+    const looked: string[] = [];
+    store.get = async (id) => {
+      looked.push(id);
+      return orig(id);
+    };
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs("\u0000", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(looked).toEqual([]);
+  });
+
+  // Claim 在但还没发起 Dispute：路由取不到 Dispute，同样 404。
+  it("Claim 在但还没有 Dispute：404", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
+    await repo.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Fridge move",
+      description: { text: "Move the fridge downstairs", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: NOW,
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((c) => c.id === "carpet-cleaning")!,
+      ),
+    });
+    const claimed = await repo.claimJob(job.id, "worker-1", NOW);
+    const accepted = await repo.transitionAssignment(
+      { ...claimed!, status: "accepted", acceptedAt: NOW },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    const warranty = await warrantyFacade();
+    const claim = await warranty.raise("requester-1", accepted!.id, {
+      text: "Tap leaking again",
+      lang: "en",
+    });
+    await warranty.refuse("worker-1", claim.id);
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(claim.id, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+});
+
+describe("路由登记：/operator/disputes/warranty/<claimId> 命中新路由", () => {
+  // 框架的真实匹配（matchRoutes 的排名）：四段的 warranty 路径要命中
+  // 本路由，不能落进三段的 :assignmentId（assignmentId="warranty" 的
+  // 更长路径它根本匹配不上，这里锁住登记本身）。matchRoutes 只读
+  // path / index / children，RouteConfigEntry 运行时形状满足，类型上
+  // 收窄成 RouteObject 是测试专用断言。
+  function filesFor(pathname: string): string[] {
+    const matches = matchRoutes(
+      routesConfig as unknown as RouteObject[],
+      pathname,
+    );
+    expect(matches).not.toBeNull();
+    return matches!.map(
+      (match) => (match.route as { file?: string }).file ?? "",
+    );
+  }
+
+  it("/operator/disputes/warranty/<claimId> 命中 warranty.$claimId，不命中 :assignmentId", () => {
+    const files = filesFor("/operator/disputes/warranty/claim-1");
+    expect(files.at(-1)).toBe("routes/operator.disputes.warranty.$claimId.tsx");
+    expect(files).not.toContain("routes/operator.disputes.$assignmentId.tsx");
+  });
+
+  // /operator/disputes/warranty 本身（没有 claimId）落进 :assignmentId
+  // 路由并 404，是预期行为（票面 Watch out）：锁住它仍是旧路由。
+  it("/operator/disputes/warranty 本身落进 :assignmentId 路由", () => {
+    const files = filesFor("/operator/disputes/warranty");
+    expect(files.at(-1)).toBe("routes/operator.disputes.$assignmentId.tsx");
+  });
+});
+
+// ---- 渲染（loaderData 手造、不碰库；写法照 operator.warranty-claims.
+// render.test.tsx）：字段按元素断言（<dt>/<dd>、<p>、<img>），不在整段
+// HTML 里搜字。
+
+const VIEW = {
+  lang: "en" as string,
+  claimId: "c-1",
+  description: "Tap leaking again",
+  workerName: "Alice Worker",
+  statusLabel: "Refused" as string | null,
+  statement: "Worker refused to fix it.",
+  photos: [{ src: "/photos/p-1" }],
+  raisedAt: "11 Dec 2026, 8:30 pm",
+};
+
+function renderPage(overrides: Partial<typeof VIEW> = {}): string {
+  const Stub = createRoutesStub([
+    {
+      id: "routes/operator.disputes.warranty.$claimId",
+      path: "/operator/disputes/warranty/:claimId",
+      Component: OperatorWarrantyDisputeEvidencePage,
+    },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: ["/operator/disputes/warranty/c-1"],
+      hydrationData: {
+        loaderData: {
+          "routes/operator.disputes.warranty.$claimId": { ...VIEW, ...overrides },
+        },
+      },
+    }),
+  );
+}
+
+/** 去标签文本。 */
+function text(html: string): string {
+  return html.replace(/<[^>]+>/g, "");
+}
+
+/** 定义列表的 [标签, 值]，按出现顺序（多张卡片连在一起）。 */
+function definitionRows(html: string): Array<[string, string]> {
+  return [
+    ...html.matchAll(
+      /<dt[^>]*>([\s\S]*?)<\/dt><dd[^>]*>([\s\S]*?)<\/dd>/g,
+    ),
+  ].map((match) => [text(match[1]), text(match[2])]);
+}
+
+/** 用户内容段落（whitespace-pre-line 的 <p>）的内部文本。 */
+function userTexts(html: string): string[] {
+  return [...html.matchAll(/<p class="whitespace-pre-line text-sm">([\s\S]*?)<\/p>/g)].map(
+    (match) => match[1],
+  );
+}
+
+describe("/operator/disputes/warranty/:claimId 渲染", () => {
+  it("en：标题、Claim 说明、原工人、状态、Dispute 说明、照片与发起时间按元素断言", () => {
+    const html = renderPage();
+
+    expect(html).toContain(">Warranty dispute</h1>");
+    // 用户内容各成一个 <p>，说明与 Dispute 说明分开。
+    expect(userTexts(html)).toEqual(["Tap leaking again", "Worker refused to fix it."]);
+    expect(definitionRows(html)).toEqual(
+      expect.arrayContaining([
+        ["Original Worker", "Alice Worker"],
+        ["Claim status", "Refused"],
+        ["Raised", "11 Dec 2026, 8:30 pm"],
+      ]),
+    );
+    // 照片按 <img> 断言：src 是 /photos/<ref>，一张。
+    const imgs = [...html.matchAll(/<img[^>]*src="([^"]+)"/g)].map(
+      (match) => match[1],
+    );
+    expect(imgs).toEqual(["/photos/p-1"]);
+  });
+
+  it("状态没有文案时出兜底文案，不空着", () => {
+    const html = renderPage({ statusLabel: null });
+
+    expect(definitionRows(html)).toEqual(
+      expect.arrayContaining([["Claim status", "Other status"]]),
+    );
+    expect(definitionRows(html)).not.toEqual(
+      expect.arrayContaining([["Claim status", ""]]),
+    );
+  });
+
+  it("没有照片：显示占位，不出 <img>", () => {
+    const html = renderPage({ photos: [] });
+
+    expect(html).not.toContain("<img");
+  });
+
+  it("zh-CN：标题、字段标签与状态按 zh-CN 渲染", () => {
+    const html = renderPage({
+      lang: "zh-CN",
+      statusLabel: "已拒绝",
+      raisedAt: "2026/12/11 20:30",
+    });
+
+    expect(html).toContain(">质保期 Dispute</h1>");
+    expect(definitionRows(html)).toEqual(
+      expect.arrayContaining([
+        ["原工人", "Alice Worker"],
+        ["Claim 状态", "已拒绝"],
+        ["发起时间", "2026/12/11 20:30"],
+      ]),
+    );
+    expect(userTexts(html)).toEqual(["Tap leaking again", "Worker refused to fix it."]);
+  });
+});

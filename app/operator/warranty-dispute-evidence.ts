@@ -1,0 +1,99 @@
+// 运营后台质保期 Dispute 证据页的数据拼装（#2025，质保 3a/3）：把一张
+// Warranty Claim 和它至多一条的质保期 Dispute（#432 决定 2A：每个 Claim
+// 至多一条）拼成只读视图，供 /operator/disputes/warranty/:claimId。页面
+// 以 claimId 为键——同一个 Assignment 可以有多张 Claim，不能用
+// assignmentId 定位。已结案的 Dispute 也能打开（只读；裁决表单在
+// #1338）。不做成 .server.ts：路由测试要注入内存替身。人名与状态文案在
+// 这里按语言拼好，日期保持原始值（Date），由路由 loader 格式化（写法同
+// app/operator/dispute-evidence.ts）。
+import { t, type Lang } from "../i18n";
+import type { UserRepository } from "../core/ports/user";
+import type {
+  WarrantyClaim,
+  WarrantyClaims,
+  WarrantyClaimStore,
+  WarrantyDispute,
+} from "../core/warranty-claim";
+import { claimStatusLabelKey } from "./warranty-claims";
+import { loadUserNames } from "./user-names";
+
+/** 证据页需要的门面与 store 方法。 */
+export type WarrantyDisputeEvidenceDeps = {
+  repo: Pick<UserRepository, "getUsersByIds">;
+  claims: Pick<WarrantyClaims, "getForOperator">;
+  store: Pick<WarrantyClaimStore, "getDisputeByClaim">;
+};
+
+/** loader 下发前还要路由自己拼的区块说明见文件头；这里是拼好的只读视图。 */
+export interface WarrantyDisputeEvidenceView {
+  claimId: string;
+  /** Claim 说明原文（用户内容保存原文，页面显示原文、保留换行）。 */
+  description: string;
+  /** 原 Worker 显示名（displayName → 种子预置名 → id 本身，#1689 口径）。 */
+  workerName: string;
+  /**
+   * Claim 状态文案。claimStatusLabelKey 只给队列的三种状态配了文案，
+   * 其余状态（open / accepted / closed 等）是 null，页面出兜底文案。
+   */
+  statusLabel: string | null;
+  /** Dispute 说明原文（用户内容，同上显示原文）。 */
+  statement: string;
+  /** 说明所附照片的 refs（0–5 张），路由拼成 /photos/<ref> 的 src。 */
+  photoRefs: string[];
+  /** Dispute 发起时刻（原始值，路由按语言格式化）。 */
+  raisedAt: Date;
+}
+
+/**
+ * Claim + Dispute + 原 Worker 名拼成视图。纯函数：名字已在外面取好
+ * （loadUserNames 批量口径），这里只做字段挑选与状态文案，状态没有文案
+ * 时下发 null、不自己造词（那些状态的文案留给后续票定）。
+ */
+export function warrantyDisputeEvidenceView(
+  claim: WarrantyClaim,
+  dispute: WarrantyDispute,
+  workerName: string,
+  lang: Lang,
+): WarrantyDisputeEvidenceView {
+  const statusKey = claimStatusLabelKey(claim.status);
+  return {
+    claimId: claim.id,
+    description: claim.description.text,
+    workerName,
+    statusLabel: statusKey === undefined ? null : t(lang, statusKey),
+    statement: dispute.statement.text,
+    photoRefs: [...dispute.photoRefs],
+    raisedAt: dispute.raisedAt,
+  };
+}
+
+/**
+ * 证据页的查数入口：getForOperator（Claim，顺带查了本页不用的返修单）、
+ * getDisputeByClaim、loadUserNames，固定 3 次查库，不随数据量增长
+ *（#1101）。Claim 或 Dispute 任一不存在返回 undefined，由路由抛 404；
+ * 形状非法的 claimId 由路由先过 isPlausibleId，不进这里。
+ */
+export async function loadWarrantyDisputeEvidence(
+  deps: WarrantyDisputeEvidenceDeps,
+  claimId: string,
+  lang: Lang,
+): Promise<WarrantyDisputeEvidenceView | undefined> {
+  const found = await deps.claims.getForOperator(claimId);
+  if (found === undefined) {
+    return undefined;
+  }
+  const dispute = await deps.store.getDisputeByClaim(claimId);
+  if (dispute === undefined) {
+    return undefined;
+  }
+  // 原 Worker 名一定来自 Claim.workerId（提出时从 Assignment 复制，是
+  // 用户 id）；Dispute 的 raisedBy 可能是 Organization id（ADR 0007），
+  // 页面不显示发起人，不进名字集合。
+  const nameOf = await loadUserNames(deps.repo, [found.claim.workerId], lang);
+  return warrantyDisputeEvidenceView(
+    found.claim,
+    dispute,
+    nameOf(found.claim.workerId),
+    lang,
+  );
+}

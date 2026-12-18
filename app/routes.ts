@@ -87,6 +87,14 @@ export default [
       "operator/disputes/:assignmentId",
       "routes/operator.disputes.$assignmentId.tsx",
     ),
+    // 质保期 Dispute 证据页（#2025，质保 3a/3）：以 claimId 为键的只读
+    // 页（同一个 Assignment 可以有多张 Claim），两档 Operator 都放行；
+    // 入口由后两张子票接（Claim 详情页链接 #2026、Dispute 列表阶段列
+    // #2027）。
+    route(
+      "operator/disputes/warranty/:claimId",
+      "routes/operator.disputes.warranty.$claimId.tsx",
+    ),
     // Warranty Claim 队列（#1544，质保 4a/6）：只读，列出 refused /
     // timedOut / reassigned 的 Claim，链接到详情页；侧栏入口在 #1545
     // （质保 4b/6，两档 Operator 都显示），处理表单在 #1546。

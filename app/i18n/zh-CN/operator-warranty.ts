@@ -5,6 +5,9 @@
 // Claim，另一名 Worker 返修的记录称「返修单」；Warranty Claim 与发单方
 // 质保区块（#1542）一致译作「返修申请」（不在术语表的保留英文清单里）。Claim 与返修单的状态用本文件自己的键，不复用
 // common.status.*（那里的 open / accepted 是 Job 与 Assignment 的状态）。
+// operator.warranty.dispute.* 是质保期 Dispute 证据页
+//（/operator/disputes/warranty/:claimId，#2025）的键；detail.viewDispute
+// 是 Claim 详情页通向它的链接，下一张子票（#2026）接线。
 import enOperatorWarranty from "../en/operator-warranty";
 
 const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
@@ -69,6 +72,20 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
     "这张单上已有另一张进行中的返修申请，处理完才能另派。",
   "operator.warranty.form.error.invalid_intent":
     "表单提交不正确，请刷新页面后重试。",
+  // 质保期 Dispute 证据页（#2025）：只读，以 claimId 为键。
+  "operator.warranty.dispute.metaTitle": "质保期 Dispute · Labors",
+  "operator.warranty.dispute.title": "质保期 Dispute",
+  "operator.warranty.dispute.description": "Claim 说明",
+  "operator.warranty.dispute.worker": "原工人",
+  "operator.warranty.dispute.status": "Claim 状态",
+  // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案，
+  // 其余状态兜底显示这段，不空着。
+  "operator.warranty.dispute.statusFallback": "其他状态",
+  "operator.warranty.dispute.statement": "Dispute 说明",
+  "operator.warranty.dispute.photos": "照片",
+  "operator.warranty.dispute.raisedAt": "发起时间",
+  // Claim 详情页通向证据页的链接（#2026）。
+  "operator.warranty.detail.viewDispute": "查看 Dispute",
 };
 
 export default zhCN;
