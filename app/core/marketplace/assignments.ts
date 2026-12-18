@@ -320,13 +320,15 @@ export interface AssignmentCommands {
   getReliability(workerId: string): Promise<ReliabilityAssessment>;
   /**
    * 事先评估该 Worker 现在不能 Grab 该 Job 的全部原因（#746）：逐项与
-   * grab 的判定同口径——credentialMissing 带 missing（缺的类型 id，顺序
+   * grab 的判定同口径——banned 排第一（#1971，只带码不带理由与到期日）、
+   * credentialMissing 带 missing（缺的类型 id，顺序
    * 与 Job 的 requiredCredentials 一致）、suspended / reliabilityLow 复用
    * Reliability 计算的 grabBlock、按当前 Tier 的并发上限、与进行中
    * Assignment 的时间窗重叠。不含 openPhase（Priority Window 由命令层
    * 加，#1049）与 priceChanged（提交时比价，#961）。codes 按
-   * GRAB_BLOCKER_PRIORITY 的顺序排（app/core/grab-eligibility.ts，多个
-   * 原因只显示哪个由 primaryGrabBlocker 取，这里负责收集全）。只读查询、
+   * GRAB_BLOCKER_PRIORITY 的顺序排（app/core/grab-eligibility.ts，banned
+   * 在表里也是第一位，#1971；多个原因只显示哪个由 primaryGrabBlocker
+   * 取，这里负责收集全）。只读查询、
    * 不缓存（多实例约束）：每次按 clock.now() 现算，响应只带原因码与缺的
    * Credential 类型 id，不带分数、暂停到期日、事件详情。Job 不存在或不
    * 是 open 时返回空数组——Job 本来就抢不了，谈不上「不能 Grab 的原因」
