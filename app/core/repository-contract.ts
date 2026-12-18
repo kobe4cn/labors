@@ -7212,6 +7212,60 @@ export function repositoryContract(
           expect(listed[0].updatedAt).toEqual(PUBLISHED_AT);
         },
       );
+
+      // #2143 代理验收补充：下面三条锁住乱序、进入终态之后、返回值隔离
+      it("事件时间早于已存 updated_at 的旧事件不覆盖新状态：previousStatus 照常给出、行原样不动", async () => {
+        const later = new Date("2026-06-01T09:00:00.000Z");
+        const latest = refundEvent("re_late", {
+          status: "succeeded",
+          at: later,
+        });
+        // 首次写入就是较新的事件（webhook 乱序时迟到的 pending 后到）
+        await repo.recordGatewayRefundEvent(latest);
+        expect(
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_late", { status: "pending", at: PUBLISHED_AT }),
+          ),
+        ).toEqual({ previousStatus: "succeeded" });
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          eventRecord(latest),
+        ]);
+      });
+
+      it("从 pending 进入 failed 之后再来的事件也挡住：status 停在 failed", async () => {
+        const t1 = new Date("2026-06-01T09:00:00.000Z");
+        const t2 = new Date("2026-06-01T10:00:00.000Z");
+        await repo.recordGatewayRefundEvent(
+          refundEvent("re_fail", { status: "pending" }),
+        );
+        expect(
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_fail", { status: "failed", at: t1 }),
+          ),
+        ).toEqual({ previousStatus: "pending" });
+        expect(
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_fail", { status: "succeeded", at: t2 }),
+          ),
+        ).toEqual({ previousStatus: "failed" });
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          {
+            ...eventRecord(refundEvent("re_fail", { status: "pending" })),
+            status: "failed",
+            updatedAt: t1,
+          },
+        ]);
+      });
+
+      it("改 listGatewayRefundEvents 的返回值不影响存储", async () => {
+        const input = refundEvent("re_copy");
+        await repo.recordGatewayRefundEvent(input);
+        const [listed] = await repo.listGatewayRefundEvents();
+        listed.status = "failed";
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          eventRecord(input),
+        ]);
+      });
     });
 
     // #1024：Recovery 处理记录与账本条目同一事务写入。fake 不查外键、

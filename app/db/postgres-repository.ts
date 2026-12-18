@@ -2897,21 +2897,17 @@ export class PostgresRepository implements Repository {
   async recordGatewayRefundEvent(
     input: GatewayRefundEventInput,
   ): Promise<{ previousStatus: GatewayRefundStatus | undefined }> {
-    // 先 FOR UPDATE 锁住已有行、读出之前的 status 再 upsert（#1996）：
-    // 同一退款号的两个事件并发到达时，后到的事务等前一个提交后才拿到
-    // 行锁，读到的就是已更新的 status。行还不存在时没有锁可等，并发
-    // 首次写入的后到方由 ON CONFLICT 接住（previousStatus 记 undefined，
-    // 残余窗口同 registerExternalRefund 注释里的口径，靠 webhook 的
-    // 顺序性兜住）。DO UPDATE 只改 status / updated_at——origin /
-    // amount / payment_intent_id 首次写入后不改；setWhere 挡终态：已是
-    // failed / canceled 的不再改回别的状态，行原样不动。
+    // 先 INSERT … ON CONFLICT DO NOTHING 再锁行读旧值（#1996）：同一退款号
+    // 的两个首次事件并发到达时，后到方的 INSERT 会等先到方提交，然后什么
+    // 也不插（返回空），再 FOR UPDATE 锁住先到方已提交的行、读出它的
+    // status——两边不会都拿到 previousStatus undefined，后到方的覆盖也
+    // 走下面同一条带守卫的 UPDATE。UPDATE 只改 status / updated_at
+    // （origin / amount / payment_intent_id 首次写入后不改），守卫两条：
+    // 已是 failed / canceled（终态）的不再改回；事件时间早于已存的
+    // updated_at 的（Stripe webhook 不保证顺序，迟到的旧事件）不覆盖新
+    // 状态。两种情况行都原样不动，previousStatus 照常给出存储里的值。
     return this.db.transaction(async (tx) => {
-      const previous = await tx
-        .select({ status: schema.gatewayRefundEvents.status })
-        .from(schema.gatewayRefundEvents)
-        .where(eq(schema.gatewayRefundEvents.refundId, input.refundId))
-        .for("update");
-      await tx
+      const inserted = await tx
         .insert(schema.gatewayRefundEvents)
         .values({
           refundId: input.refundId,
@@ -2922,11 +2918,24 @@ export class PostgresRepository implements Repository {
           recordedAt: input.at,
           updatedAt: input.at,
         })
-        .onConflictDoUpdate({
-          target: schema.gatewayRefundEvents.refundId,
-          set: { status: input.status, updatedAt: input.at },
-          setWhere: sql`${schema.gatewayRefundEvents.status} not in ('failed', 'canceled')`,
-        });
+        .onConflictDoNothing({ target: schema.gatewayRefundEvents.refundId })
+        .returning({ refundId: schema.gatewayRefundEvents.refundId });
+      if (inserted.length > 0) return { previousStatus: undefined };
+      const previous = await tx
+        .select({ status: schema.gatewayRefundEvents.status })
+        .from(schema.gatewayRefundEvents)
+        .where(eq(schema.gatewayRefundEvents.refundId, input.refundId))
+        .for("update");
+      await tx
+        .update(schema.gatewayRefundEvents)
+        .set({ status: input.status, updatedAt: input.at })
+        .where(
+          and(
+            eq(schema.gatewayRefundEvents.refundId, input.refundId),
+            sql`${schema.gatewayRefundEvents.status} not in ('failed', 'canceled')`,
+            lte(schema.gatewayRefundEvents.updatedAt, input.at),
+          ),
+        );
       return { previousStatus: previous[0]?.status };
     });
   }

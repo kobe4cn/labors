@@ -1278,41 +1278,51 @@ describePg("gateway_refund_events 并发写（PG 专属，#2128）", () => {
     repo = new PostgresRepository(pool);
   });
 
-  it("同一 refundId 两个事件并发写：只落一行，status 是两次写入之一", async () => {
+  it("同一 refundId 两个首次事件并发写：只落一行，只有一方拿到 previousStatus undefined，另一方拿到先落的 status（#2143 代理验收补充）", async () => {
     // 先并发空转几次预热连接池（同 #1432 用例：冷池下后几个事务排不到
     // 真并发，挡不出竞争）
     await Promise.all(
       [1, 2, 3, 4, 5, 6].map(() => repo.listGatewayRefundEvents()),
     );
-    const results = await Promise.allSettled([
-      repo.recordGatewayRefundEvent({
-        refundId: "re_concurrent",
-        paymentIntentId: "pi_test_1",
-        amount: 12_345,
-        origin: "platform",
-        status: "pending",
-        at: AT,
-      }),
-      repo.recordGatewayRefundEvent({
-        refundId: "re_concurrent",
-        paymentIntentId: "pi_test_1",
-        amount: 12_345,
-        origin: "platform",
-        status: "succeeded",
-        at: new Date(AT.getTime() + 1_000),
-      }),
-    ]);
-    // 哪边先落地不定，但两边都不应抛错
-    expect(
-      results.filter((r) => r.status === "rejected").map((r) => r),
-    ).toEqual([]);
+    // 多跑几轮，两种落地顺序都会出现；每轮都要满足同一组断言
+    for (let round = 0; round < 8; round++) {
+      const refundId = `re_concurrent_${round}`;
+      const [pending, succeeded] = await Promise.all([
+        repo.recordGatewayRefundEvent({
+          refundId,
+          paymentIntentId: "pi_test_1",
+          amount: 12_345,
+          origin: "platform",
+          status: "pending",
+          at: AT,
+        }),
+        repo.recordGatewayRefundEvent({
+          refundId,
+          paymentIntentId: "pi_test_1",
+          amount: 12_345,
+          origin: "platform",
+          status: "succeeded",
+          at: new Date(AT.getTime() + 1_000),
+        }),
+      ]);
+      // 先落的一方拿到 undefined，后到的一方拿到先落那一方的 status
+      const results = [
+        { status: "pending", ...pending },
+        { status: "succeeded", ...succeeded },
+      ];
+      const first = results.filter((r) => r.previousStatus === undefined);
+      expect(first).toHaveLength(1);
+      expect(
+        results.find((r) => r.previousStatus !== undefined)?.previousStatus,
+      ).toBe(first[0].status);
+    }
 
     const listed = await repo.listGatewayRefundEvents();
-    expect(listed).toHaveLength(1);
-    expect(listed[0].refundId).toBe("re_concurrent");
-    expect(listed[0].paymentIntentId).toBe("pi_test_1");
-    expect(listed[0].amount).toBe(12_345);
-    expect(["pending", "succeeded"]).toContain(listed[0].status);
+    expect(listed).toHaveLength(8);
+    // succeeded 的事件时间更晚：不论哪边先落，最终都停在 succeeded
+    expect(new Set(listed.map((event) => event.status))).toEqual(
+      new Set(["succeeded"]),
+    );
   });
 
   it("终态（failed）落定后再并发写入：status 仍是 failed、updated_at 不变", async () => {

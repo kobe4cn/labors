@@ -168,7 +168,10 @@ export interface LedgerRepository {
    * 首次写入插入，返回 { previousStatus: undefined }；再写只更新 status
    * 与 updated_at——origin / amount / payment_intent_id 首次写入后不改，
    * 返回写入前的 status。已经是 failed / canceled（终态）的不再改回别的
-   * 状态（行原样不动），previousStatus 照常给出存储里的 status。
+   * 状态（行原样不动），previousStatus 照常给出存储里的 status。事件
+   * 时间 at 早于已存 updated_at 的（webhook 乱序到达的旧事件）同样不改
+   * 行，只返回 previousStatus。同一 refundId 并发首次写入时只有一方拿到
+   * previousStatus undefined，另一方拿到先落那一方的 status。
    */
   recordGatewayRefundEvent(
     input: GatewayRefundEventInput,

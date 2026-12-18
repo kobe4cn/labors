@@ -303,9 +303,14 @@ export class InMemoryLedgerStore implements LedgerRepository {
       return { previousStatus: undefined };
     }
     const previousStatus = existing.status;
-    // failed / canceled 是终态：不再改回别的状态，行原样不动（与 PG 的
-    // ON CONFLICT DO UPDATE … WHERE status not in (…) 同语义）
-    if (previousStatus !== "failed" && previousStatus !== "canceled") {
+    // failed / canceled 是终态：不再改回别的状态；事件时间早于已存
+    // updatedAt 的（迟到的旧事件）不覆盖新状态。两种情况行都原样不动
+    // （与 PG 的 UPDATE … WHERE status not in (…) and updated_at <= at 同语义）
+    if (
+      previousStatus !== "failed" &&
+      previousStatus !== "canceled" &&
+      existing.updatedAt.getTime() <= input.at.getTime()
+    ) {
       existing.status = input.status;
       existing.updatedAt = input.at;
     }
@@ -314,11 +319,14 @@ export class InMemoryLedgerStore implements LedgerRepository {
 
   async listGatewayRefundEvents(): Promise<GatewayRefundEventRecord[]> {
     // 顺序不是契约的一部分，按 updatedAt 再按退款号排，与 PG 同口径
-    return [...this.gatewayRefundEvents.values()].sort(
-      (a, b) =>
-        a.updatedAt.getTime() - b.updatedAt.getTime() ||
-        a.refundId.localeCompare(b.refundId),
-    );
+    // 返回拷贝：调用方改返回值不能污染存储（PG 每次也是新对象）
+    return [...this.gatewayRefundEvents.values()]
+      .map((event) => ({ ...event }))
+      .sort(
+        (a, b) =>
+          a.updatedAt.getTime() - b.updatedAt.getTime() ||
+          a.refundId.localeCompare(b.refundId),
+      );
   }
 
   /** 网关外退款登记（gateway_refund_registrations 的内存版，#1995）。 */
