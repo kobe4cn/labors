@@ -55,6 +55,8 @@ import type {
   WorkerCredential,
   WorkerProfile,
   ExternalRefundRegistration,
+  GatewayRefundEventInput,
+  GatewayRefundEventRecord,
 } from "./ports";
 import type { Cents } from "./money";
 import type { SavedPaymentMethod } from "./ports/payments";
@@ -7101,6 +7103,113 @@ export function repositoryContract(
         async (jobId) => {
           await refundEntry();
           expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([]);
+        },
+      );
+    });
+
+    // #1996 退款派发对账 3/6：Stripe 退款事件表 gateway_refund_events。
+    // #2130（webhook 接退款事件）往里写，#2129（已退金额口径）从里读；
+    // 这一步只有存储层，没有页面。
+    describe("网关退款事件", () => {
+      function refundEvent(
+        refundId: string,
+        overrides: Partial<GatewayRefundEventInput> = {},
+      ): GatewayRefundEventInput {
+        return {
+          refundId,
+          paymentIntentId: "pi_test_1",
+          amount: 12_345,
+          origin: "platform",
+          status: "succeeded",
+          at: PUBLISHED_AT,
+          ...overrides,
+        };
+      }
+
+      function eventRecord(input: GatewayRefundEventInput): GatewayRefundEventRecord {
+        return {
+          refundId: input.refundId,
+          paymentIntentId: input.paymentIntentId,
+          amount: input.amount,
+          origin: input.origin,
+          status: input.status,
+          recordedAt: input.at,
+          updatedAt: input.at,
+        };
+      }
+
+      it("首次写入插入一条事件，返回 previousStatus undefined；listGatewayRefundEvents 原样读回", async () => {
+        const input = refundEvent("re_first");
+        expect(await repo.recordGatewayRefundEvent(input)).toEqual({
+          previousStatus: undefined,
+        });
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          eventRecord(input),
+        ]);
+      });
+
+      it("listGatewayRefundEvents 返回全部退款号的事件，不筛 origin", async () => {
+        const platform = refundEvent("re_platform");
+        const external = refundEvent("re_external", {
+          origin: "external",
+          status: "pending",
+        });
+        await repo.recordGatewayRefundEvent(platform);
+        await repo.recordGatewayRefundEvent(external);
+
+        // 顺序不作契约（端口注释写明），按退款号排后再比
+        const listed = [...await repo.listGatewayRefundEvents()].sort((a, b) =>
+          a.refundId.localeCompare(b.refundId),
+        );
+        expect(listed).toEqual([
+          eventRecord(external),
+          eventRecord(platform),
+        ]);
+      });
+
+      it("同一 refundId 再写只更新 status：返回之前的 status，origin / amount / payment_intent_id 不改", async () => {
+        const input = refundEvent("re_1");
+        await repo.recordGatewayRefundEvent(input);
+        const later = new Date("2026-06-01T09:00:00.000Z");
+        // 再写时换掉 origin / amount / payment_intent_id：都不覆盖首次的
+        const second = await repo.recordGatewayRefundEvent(
+          refundEvent("re_1", {
+            paymentIntentId: "pi_other",
+            amount: 1,
+            origin: "external",
+            status: "pending",
+            at: later,
+          }),
+        );
+        expect(second).toEqual({ previousStatus: "succeeded" });
+
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          {
+            ...eventRecord(input),
+            status: "pending",
+            updatedAt: later,
+          },
+        ]);
+      });
+
+      it.each(["failed", "canceled"] as const)(
+        "已是 %s 的不再改回别的状态：previousStatus 照常给出、status 与 updated_at 原样不动",
+        async (terminal) => {
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_terminal", { status: terminal }),
+          );
+          const later = new Date("2026-06-01T09:00:00.000Z");
+          expect(
+            await repo.recordGatewayRefundEvent(
+              refundEvent("re_terminal", { status: "succeeded", at: later }),
+            ),
+          ).toEqual({ previousStatus: terminal });
+
+          const listed = await repo.listGatewayRefundEvents();
+          expect(listed).toEqual([
+            eventRecord(refundEvent("re_terminal", { status: terminal })),
+          ]);
+          expect(listed[0].updatedAt).toEqual(PUBLISHED_AT);
         },
       );
     });

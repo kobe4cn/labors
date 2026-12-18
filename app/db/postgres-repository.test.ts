@@ -1257,6 +1257,100 @@ describePg("网关外退款登记（PG 专属，#2092）", () => {
   });
 });
 
+// gateway_refund_events（#2128）的 PG 专属部分：同一退款号的事件并发
+// 到达时只落一行（InMemory 单线程没有真并发，只在 PG 跑）。
+describePg("gateway_refund_events 并发写（PG 专属，#2128）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const AT = new Date("2026-06-02T09:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("同一 refundId 两个事件并发写：只落一行，status 是两次写入之一", async () => {
+    // 先并发空转几次预热连接池（同 #1432 用例：冷池下后几个事务排不到
+    // 真并发，挡不出竞争）
+    await Promise.all(
+      [1, 2, 3, 4, 5, 6].map(() => repo.listGatewayRefundEvents()),
+    );
+    const results = await Promise.allSettled([
+      repo.recordGatewayRefundEvent({
+        refundId: "re_concurrent",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        origin: "platform",
+        status: "pending",
+        at: AT,
+      }),
+      repo.recordGatewayRefundEvent({
+        refundId: "re_concurrent",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        origin: "platform",
+        status: "succeeded",
+        at: new Date(AT.getTime() + 1_000),
+      }),
+    ]);
+    // 哪边先落地不定，但两边都不应抛错
+    expect(
+      results.filter((r) => r.status === "rejected").map((r) => r),
+    ).toEqual([]);
+
+    const listed = await repo.listGatewayRefundEvents();
+    expect(listed).toHaveLength(1);
+    expect(listed[0].refundId).toBe("re_concurrent");
+    expect(listed[0].paymentIntentId).toBe("pi_test_1");
+    expect(listed[0].amount).toBe(12_345);
+    expect(["pending", "succeeded"]).toContain(listed[0].status);
+  });
+
+  it("终态（failed）落定后再并发写入：status 仍是 failed、updated_at 不变", async () => {
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_terminal",
+      paymentIntentId: "pi_test_1",
+      amount: 12_345,
+      origin: "platform",
+      status: "failed",
+      at: AT,
+    });
+    await Promise.all([
+      repo.recordGatewayRefundEvent({
+        refundId: "re_terminal",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        origin: "platform",
+        status: "succeeded",
+        at: new Date(AT.getTime() + 1_000),
+      }),
+      repo.recordGatewayRefundEvent({
+        refundId: "re_terminal",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        origin: "external",
+        status: "pending",
+        at: new Date(AT.getTime() + 2_000),
+      }),
+    ]);
+
+    const listed = await repo.listGatewayRefundEvents();
+    expect(listed).toHaveLength(1);
+    expect(listed[0].status).toBe("failed");
+    expect(listed[0].updatedAt).toEqual(AT);
+    expect(listed[0].origin).toBe("platform");
+  });
+});
+
 // listAbandonedWorkers 给自动分配排除放弃者用（#1999），#1101：查库
 // 次数必须是常数，不是对全表逐条查。
 describePg("listAbandonedWorkers 查库次数（PG 专属，#1999）", () => {

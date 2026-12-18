@@ -38,9 +38,12 @@ import type {
   CredentialType,
   ExternalRefundRegistration,
   ExternalRefundRegistrationResult,
+  GatewayRefundEventInput,
+  GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
+  GatewayRefundStatus,
   Job,
   JobFundingSource,
   JobPayment,
@@ -2889,6 +2892,64 @@ export class PostgresRepository implements Repository {
         asc(schema.gatewayRefundParts.paymentIntentId),
       );
     return rows.map(gatewayRefundPartFromRow);
+  }
+
+  async recordGatewayRefundEvent(
+    input: GatewayRefundEventInput,
+  ): Promise<{ previousStatus: GatewayRefundStatus | undefined }> {
+    // 先 FOR UPDATE 锁住已有行、读出之前的 status 再 upsert（#1996）：
+    // 同一退款号的两个事件并发到达时，后到的事务等前一个提交后才拿到
+    // 行锁，读到的就是已更新的 status。行还不存在时没有锁可等，并发
+    // 首次写入的后到方由 ON CONFLICT 接住（previousStatus 记 undefined，
+    // 残余窗口同 registerExternalRefund 注释里的口径，靠 webhook 的
+    // 顺序性兜住）。DO UPDATE 只改 status / updated_at——origin /
+    // amount / payment_intent_id 首次写入后不改；setWhere 挡终态：已是
+    // failed / canceled 的不再改回别的状态，行原样不动。
+    return this.db.transaction(async (tx) => {
+      const previous = await tx
+        .select({ status: schema.gatewayRefundEvents.status })
+        .from(schema.gatewayRefundEvents)
+        .where(eq(schema.gatewayRefundEvents.refundId, input.refundId))
+        .for("update");
+      await tx
+        .insert(schema.gatewayRefundEvents)
+        .values({
+          refundId: input.refundId,
+          paymentIntentId: input.paymentIntentId,
+          amount: input.amount,
+          origin: input.origin,
+          status: input.status,
+          recordedAt: input.at,
+          updatedAt: input.at,
+        })
+        .onConflictDoUpdate({
+          target: schema.gatewayRefundEvents.refundId,
+          set: { status: input.status, updatedAt: input.at },
+          setWhere: sql`${schema.gatewayRefundEvents.status} not in ('failed', 'canceled')`,
+        });
+      return { previousStatus: previous[0]?.status };
+    });
+  }
+
+  async listGatewayRefundEvents(): Promise<GatewayRefundEventRecord[]> {
+    // 顺序不是契约的一部分（端口注释写明），按 updatedAt 再按退款号排，
+    // 与内存 fake 同口径，结果稳定
+    const rows = await this.db
+      .select()
+      .from(schema.gatewayRefundEvents)
+      .orderBy(
+        asc(schema.gatewayRefundEvents.updatedAt),
+        asc(schema.gatewayRefundEvents.refundId),
+      );
+    return rows.map((row) => ({
+      refundId: row.refundId,
+      paymentIntentId: row.paymentIntentId,
+      amount: row.amount,
+      origin: row.origin,
+      status: row.status,
+      recordedAt: row.recordedAt,
+      updatedAt: row.updatedAt,
+    }));
   }
 
   async registerExternalRefund(
