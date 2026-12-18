@@ -7233,6 +7233,7 @@ export function repositoryContract(
         const input = refundEvent("re_first");
         expect(await repo.recordGatewayRefundEvent(input)).toEqual({
           previousStatus: undefined,
+          status: "succeeded",
         });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(input),
@@ -7272,7 +7273,10 @@ export function repositoryContract(
             at: later,
           }),
         );
-        expect(second).toEqual({ previousStatus: "succeeded" });
+        expect(second).toEqual({
+          previousStatus: "succeeded",
+          status: "pending",
+        });
 
         expect(await repo.listGatewayRefundEvents()).toEqual([
           {
@@ -7294,7 +7298,7 @@ export function repositoryContract(
             await repo.recordGatewayRefundEvent(
               refundEvent("re_terminal", { status: "succeeded", at: later }),
             ),
-          ).toEqual({ previousStatus: terminal });
+          ).toEqual({ previousStatus: terminal, status: terminal });
 
           const listed = await repo.listGatewayRefundEvents();
           expect(listed).toEqual([
@@ -7317,7 +7321,7 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_late", { status: "pending", at: PUBLISHED_AT }),
           ),
-        ).toEqual({ previousStatus: "succeeded" });
+        ).toEqual({ previousStatus: "succeeded", status: "succeeded" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(latest),
         ]);
@@ -7333,12 +7337,12 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_fail", { status: "failed", at: t1 }),
           ),
-        ).toEqual({ previousStatus: "pending" });
+        ).toEqual({ previousStatus: "pending", status: "failed" });
         expect(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_fail", { status: "succeeded", at: t2 }),
           ),
-        ).toEqual({ previousStatus: "failed" });
+        ).toEqual({ previousStatus: "failed", status: "failed" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           {
             ...eventRecord(refundEvent("re_fail", { status: "pending" })),
@@ -7356,7 +7360,7 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_tie", { status: "succeeded" }),
           ),
-        ).toEqual({ previousStatus: "pending" });
+        ).toEqual({ previousStatus: "pending", status: "succeeded" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(refundEvent("re_tie", { status: "succeeded" })),
         ]);

@@ -40,6 +40,7 @@ import { tierForWorker } from "../app/core/tier";
 import { maskNzBankAccount } from "../app/worker/bank-account";
 import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
 import {
+  advanceRefunds,
   marketplace,
   moveJobStartToSoon,
   pool,
@@ -48,7 +49,10 @@ import {
   warrantyClaims,
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
-import { stubRequests } from "./support/external-api-stub";
+import {
+  stubRefundRequests,
+  stubRequests,
+} from "./support/external-api-stub";
 import {
   CANDIDATE_FIELDS,
   CANDIDATE_ID,
@@ -2583,6 +2587,145 @@ test.describe.serial("主链路", () => {
 
     // 收尾：取消这张单，不让它留在 Worker 的可抢列表里影响后面的用例。
     await cancelE2eJob("requester-1", job.id);
+  });
+
+  // Stripe 退款事件（#2130，#1996 拆 5/6）：同上一条，用服务进程的
+  // STRIPE_WEBHOOK_SECRET 签名，从浏览器上下文 POST 到真实的 webhook 路由。
+  // 网关外（不带 ledgerEntryId）的 refund.created 计入已退金额，之后取消
+  // 这张单、测试进程推进一次派发：桩只收到扣掉网关外退款后的余额。平台
+  // 退款收到 refund.failed 后落 failed，再推进也不重发。不可信的事件体
+  // 一律 200 且不写库。告警行（opsAlert）在服务进程的 stderr 里，由路由
+  // 单测 app/routes/payments.stripe.webhook.test.ts 断言。
+  test("Stripe 退款 webhook：网关外退款计入、派发按余额封顶，refund.failed 落 failed 不重发，不可信事件体不写库（#2130）", async () => {
+    const page = requesterPage!;
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "whsec_e2e";
+    let eventSeq = 0;
+    const postRefundEvent = async (type: string, refund: unknown) => {
+      eventSeq += 1;
+      const payload = JSON.stringify({
+        id: `evt_e2e_refund_${eventSeq}`,
+        object: "event",
+        type,
+        created: Math.floor(Date.now() / 1000),
+        data: { object: refund },
+      });
+      const response = await page.request.post("/payments/stripe/webhook", {
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": Stripe.webhooks.generateTestHeaderString({
+            payload,
+            secret: webhookSecret,
+          }),
+        },
+        data: payload,
+      });
+      return response.status();
+    };
+    const eventOf = async (refundId: string) =>
+      (await repo.listGatewayRefundEvents()).find(
+        (event) => event.refundId === refundId,
+      );
+    const stubRefundsFor = async (paymentIntent: string) =>
+      (await stubRefundRequests()).filter(
+        (refund) => refund.paymentIntent === paymentIntent,
+      );
+
+    const job = await publishE2eJob("requester-1", "E2E gateway refund event job");
+    const payment = await repo.getJobPayment(job.id);
+    const intentId = payment?.paymentIntentId;
+    if (payment === undefined || intentId === undefined) {
+      throw new Error("publishE2eJob 之后没有这张单的 PaymentIntent");
+    }
+    const paidTotal = payment.price + payment.fee;
+
+    // 网关外退款 NZ$50：200，记成 external / succeeded。
+    const externalId = `re_e2eext${Date.now()}`;
+    expect(
+      await postRefundEvent("refund.created", {
+        id: externalId,
+        object: "refund",
+        payment_intent: intentId,
+        amount: 5000,
+        status: "succeeded",
+        metadata: {},
+      }),
+    ).toBe(200);
+    expect(await eventOf(externalId)).toMatchObject({
+      paymentIntentId: intentId,
+      amount: 5000,
+      origin: "external",
+      status: "succeeded",
+    });
+
+    // 取消后推进一次：桩上这张单的退款合计 = 已付 − 网关外的 NZ$50，
+    // 都带分录 id；再推一次不再发。
+    await cancelE2eJob("requester-1", job.id);
+    expect(await stubRefundsFor(intentId)).toEqual([]);
+    await advanceRefunds();
+    const dispatched = await stubRefundsFor(intentId);
+    expect(dispatched.length).toBeGreaterThan(0);
+    expect(dispatched.reduce((sum, refund) => sum + refund.amount, 0)).toBe(
+      paidTotal - 5000,
+    );
+    expect(dispatched.every((refund) => refund.ledgerEntryId !== null)).toBe(
+      true,
+    );
+    await advanceRefunds();
+    expect(await stubRefundsFor(intentId)).toEqual(dispatched);
+
+    // 平台发出的第一笔退款在网关上失败：refund.failed 200、落 failed /
+    // platform；同一事件重放仍 200；再推进也不给这条分录重发。
+    const platformRecord = (await repo.listGatewayRefunds()).find(
+      (record) =>
+        record.jobId === job.id &&
+        record.ledgerEntryId === dispatched[0]!.ledgerEntryId,
+    );
+    if (platformRecord === undefined) {
+      throw new Error("推进后 gateway_refunds 里没有第一笔退款的记录");
+    }
+    const failedRefund = {
+      id: platformRecord.reference,
+      object: "refund",
+      payment_intent: intentId,
+      amount: platformRecord.amount,
+      status: "failed",
+      metadata: { ledgerEntryId: platformRecord.ledgerEntryId },
+    };
+    for (let i = 0; i < 2; i++) {
+      expect(await postRefundEvent("refund.failed", failedRefund)).toBe(200);
+    }
+    expect(await eventOf(platformRecord.reference)).toMatchObject({
+      origin: "platform",
+      status: "failed",
+    });
+    await advanceRefunds();
+    expect(await stubRefundsFor(intentId)).toEqual(dispatched);
+
+    // 不可信的事件体：退款号不是 re_ 开头、payment_intent 是对象、金额
+    // 不是正整数、status 不在白名单、退款号带换行——都 200，不写库。
+    const badIds = [
+      "e2ebadprefix",
+      "re_e2ebadintent",
+      "re_e2ebadamount",
+      "re_e2ebadstatus",
+      "re_e2ebad\nline",
+    ];
+    const badBodies = [
+      { id: badIds[0], payment_intent: intentId, amount: 100, status: "succeeded" },
+      { id: badIds[1], payment_intent: { id: intentId }, amount: 100, status: "succeeded" },
+      { id: badIds[2], payment_intent: intentId, amount: -100, status: "succeeded" },
+      { id: badIds[3], payment_intent: intentId, amount: 100, status: "refunded" },
+      { id: badIds[4], payment_intent: intentId, amount: 100, status: "failed" },
+    ];
+    for (const body of badBodies) {
+      expect(await postRefundEvent("refund.created", body)).toBe(200);
+    }
+    const stored = (await repo.listGatewayRefundEvents()).map(
+      (event) => event.refundId,
+    );
+    for (const id of badIds) {
+      expect(stored).not.toContain(id);
+    }
   });
 
   // 付款页 ?topUp= 补付分支（#2123，#1988 拆 1/3，ADR 0018 / 0004 / 0007）：
