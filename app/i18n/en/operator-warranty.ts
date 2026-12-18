@@ -80,8 +80,13 @@ export default {
   "operator.warranty.dispute.description": "Claim description",
   "operator.warranty.dispute.worker": "Original Worker",
   "operator.warranty.dispute.status": "Claim status",
-  // claimStatusLabelKey only covers refused / timedOut / reassigned; other
-  // statuses fall back to this instead of showing nothing.
+  // Shown once a confirmed refund ruling has moved the Claim to guaranteed
+  // (#2109); same wording as requester.jobDetail.warranty.status.guaranteed.
+  "operator.warranty.dispute.claimStatus.guaranteed":
+    "Refunded under the Guarantee",
+  // claimStatusLabelKey only covers refused / timedOut / reassigned (plus
+  // guaranteed above); other statuses fall back to this instead of showing
+  // nothing.
   "operator.warranty.dispute.statusFallback": "Other status",
   "operator.warranty.dispute.statement": "Dispute statement",
   "operator.warranty.dispute.photos": "Photos",
