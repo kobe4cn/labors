@@ -42,7 +42,9 @@
 //   其余 undefined）；operator → advanceToNow / submitDisputeVerdict
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）/
 //   orderDisputeRework（#548，Rework 裁决，两种 Operator 权限都能调，
-//   立即退回返工、不动钱）/
+//   立即退回返工、不动钱）/ submitWarrantyDisputeVerdict（#1337，质保
+//   期 Dispute 的 refund / reject 裁决，只留痕不写账，两种 Operator
+//   权限都能调，ADR 0006）/
 //   banWorker / unbanWorker / listWorkersWithBan / workerBanHistory
 //   （#1938，Ban 处理，ADR 0006：普通运营与财务都能下 Ban、附理由
 //   提前解除、查列表与历史；core 校验理由与到期时间，抛的
@@ -106,7 +108,8 @@
 //   命令同样 403。
 // - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim +
 //   #458 assignWarrantyRepair + #459 submitAssignedWarrantyRepair + #758
-//   cancelWarrantyRepair + #1334 raiseWarrantyDispute）走
+//   cancelWarrantyRepair + #1334 raiseWarrantyDispute + #1337
+//   submitWarrantyDisputeVerdict，最后这个普通运营与财务都能调）走
 //   第四个参数 warrantyClaims（服务端从
 //   getServerWarrantyClaims() 拿）：
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
@@ -491,6 +494,20 @@ export interface Commands {
    * （含未设权限）和其他角色 403。
    */
   cancelWarrantyRepair(claimId: string): Promise<WarrantyRepair>;
+  /**
+   * Operator 提交质保期 Dispute 的裁决（#1337，#432 决定 3）：kind 为
+   * refund（amount 是「元」的十进制字符串，可以部分退，上限与
+   * guaranteeWarrantyClaim 同一算法）或 reject（不许带金额）；只记裁决
+   *（verdictKind / amountCents / submittedBy / submittedAt），不改
+   * Claim 状态、不写账本——结案要等财务确认（#1337 后续票）。
+   * general 和 finance 都能调（ADR 0006）；没有 Dispute、已提交过或
+   * 已结案的 Dispute 抛 core 的 WarrantyDisputeVerdictStateError 原样
+   * 透传。
+   */
+  submitWarrantyDisputeVerdict(
+    claimId: string,
+    input: { kind: "refund" | "reject"; amount?: unknown },
+  ): Promise<WarrantyDispute>;
   /**
    * Operator 提交 Dispute 裁决（#424，#22 决定 2A）：general 和 finance
    * 都能调；kind 为 payWorker / refundRequester / split 时走资金类裁决
@@ -1719,6 +1736,25 @@ export function commandsFor(
       //（状态判断、退回哪个状态都在 core）。
       denyIfNotFinance();
       return denyIfNoWarrantyClaims().cancelRepair(user.id, claimId);
+    },
+    async submitWarrantyDisputeVerdict(claimId, input) {
+      // 两种 Operator 权限都能提交（#1337，ADR 0006：裁决只留痕，动钱
+      // 要等财务确认）。denyIfNoWarrantyClaims 在输入校验之前（写法照
+      // Job Dispute 的 #543 跟进项）：未接 warrantyClaims 时 403 优先于
+      // 输入校验。kind 白名单与「input 不是对象」是纯检查、在任何写入
+      // 之前：core 运行时不查 kind（存储层的 CHECK 约束只是兜底），白
+      // 名单外的值必须在命令层挡下，否则会被当成 reject 落库（写法照
+      // Job Dispute 的 submitDisputeVerdict）。
+      denyIfNot("operator");
+      const facade = denyIfNoWarrantyClaims();
+      if (typeof input !== "object" || input === null) {
+        throw new DisputeVerdictError("verdict input must be an object");
+      }
+      const { kind, amount } = input;
+      if (kind !== "refund" && kind !== "reject") {
+        throw new DisputeVerdictError("kind must be either refund or reject");
+      }
+      return facade.submitDisputeVerdict(user.id, claimId, { kind, amount });
     },
     async submitDisputeVerdict(assignmentId, input) {
       // 两种 Operator 权限都能提交（#22 决定 2A）。denyIfNoDisputes 在

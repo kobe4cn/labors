@@ -46,6 +46,7 @@ const ESCALATED_AT = new Date("2026-12-13T08:00:00.000Z");
 const SETTLED_AT = new Date("2026-12-14T08:00:00.000Z");
 const DISPUTE_RAISED_AT = new Date("2026-12-15T08:00:00.000Z");
 const DISPUTE_RAISED_AT_2 = new Date("2026-12-15T09:00:00.000Z");
+const DISPUTE_SUBMITTED_AT = new Date("2026-12-15T10:00:00.000Z");
 const DISPUTE_RESOLVED_AT = new Date("2026-12-16T08:00:00.000Z");
 
 function newClaim(assignmentId: string): NewWarrantyClaim {
@@ -2421,6 +2422,106 @@ export function warrantyClaimStoreContract(
       expect((await store.getRepairByClaim(target.id))?.status).toBe(
         "assigned",
       );
+    });
+
+    // ---- 质保期 Dispute 的裁决（#1337）：条件写入，只记裁决不动别的 ----
+
+    it("submitDisputeVerdict：未提交且未结案的 Dispute 记下 refund 裁决（含金额、提交人与时刻）并读回", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      const updated = await store.submitDisputeVerdict(dispute.id, {
+        kind: "refund",
+        amountCents: 8_000,
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      expect(updated).toEqual({
+        ...dispute,
+        verdictKind: "refund",
+        amountCents: 8_000,
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      expect(await store.getDisputeByClaim(claim.id)).toEqual(updated);
+    });
+
+    it("submitDisputeVerdict：reject 不落金额（amountCents 仍为空），其余裁决字段照记", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      const updated = await store.submitDisputeVerdict(dispute.id, {
+        kind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      expect(updated).toEqual({
+        ...dispute,
+        verdictKind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      expect(updated?.amountCents).toBeUndefined();
+    });
+
+    it("submitDisputeVerdict：已提交再提交返回 undefined，原记录不变（验收标准 2）", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      const first = await store.submitDisputeVerdict(dispute.id, {
+        kind: "refund",
+        amountCents: 8_000,
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      if (first === undefined) {
+        throw new Error("submitDisputeVerdict: first submission failed");
+      }
+
+      await expect(
+        store.submitDisputeVerdict(dispute.id, {
+          kind: "reject",
+          submittedBy: "operator-2",
+          submittedAt: DISPUTE_RAISED_AT_2,
+        }),
+      ).resolves.toBeUndefined();
+      // 被拒的那次不落库：读回的还是第一条裁决
+      expect(await store.getDisputeByClaim(claim.id)).toEqual(first);
+    });
+
+    it("submitDisputeVerdict：已结案（resolvedAt 已设）返回 undefined，原记录不变（验收标准 2）", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute({
+        ...newDispute(claim),
+        resolvedAt: DISPUTE_RESOLVED_AT,
+      });
+
+      await expect(
+        store.submitDisputeVerdict(dispute.id, {
+          kind: "reject",
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_SUBMITTED_AT,
+        }),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.resolvedAt).toEqual(DISPUTE_RESOLVED_AT);
+      expect(stored?.submittedAt).toBeUndefined();
+    });
+
+    it("submitDisputeVerdict：Dispute 不存在（形状合法的未知 id / 恶意形状）返回 undefined，不抛错", async () => {
+      const claim = await refusedClaim("assignment-1");
+      await store.insertDispute(newDispute(claim));
+      await expect(
+        store.submitDisputeVerdict("00000000-0000-4000-8000-000000000000", {
+          kind: "reject",
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_SUBMITTED_AT,
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        store.submitDisputeVerdict("no-such-dispute", {
+          kind: "reject",
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_SUBMITTED_AT,
+        }),
+      ).resolves.toBeUndefined();
     });
   });
 }

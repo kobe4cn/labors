@@ -1,0 +1,172 @@
+// app/operator/warranty-dispute-evidence.ts 的单元测试（#2025，质保
+// 3a/3）：视图的字段组装、状态兜底与查数入口在这里测；路由接线（门禁、
+// 404、照片 src 前缀）在 app/routes/operator.disputes.warranty.$claimId.
+// test.ts。
+import { beforeEach, describe, expect, it } from "vitest";
+
+import {
+  FakeClock,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "../core/fakes";
+import {
+  createWarrantyClaims,
+  InMemoryWarrantyClaimStore,
+  type NewWarrantyClaim,
+  type NewWarrantyDispute,
+} from "../core/warranty-claim";
+import { t } from "../i18n";
+import {
+  loadWarrantyDisputeEvidence,
+  warrantyDisputeEvidenceView,
+} from "./warranty-dispute-evidence";
+
+const CLAIM: NewWarrantyClaim = {
+  assignmentId: "asg-1",
+  jobId: "job-1",
+  requesterId: "requester-1",
+  workerId: "worker-1",
+  description: { text: "Tap still leaking", lang: "en" },
+  status: "refused",
+  raisedAt: new Date("2026-12-10T10:00:00Z"),
+};
+
+const DISPUTE: NewWarrantyDispute = {
+  claimId: "claim-1",
+  assignmentId: "asg-1",
+  jobId: "job-1",
+  raisedBy: "requester-1",
+  raisedAt: new Date("2026-12-11T09:30:00Z"),
+  statement: { text: "Worker refused to fix it.", lang: "en" },
+  photoRefs: ["dispute-photo-1", "dispute-photo-2"],
+};
+
+describe("warrantyDisputeEvidenceView：字段组装", () => {
+  it("Claim 说明、原 Worker 名、Dispute 说明、照片 refs 与发起时间逐字段下发", () => {
+    const claim = { ...CLAIM, id: "claim-1" };
+    const dispute = { ...DISPUTE, id: "dispute-1" };
+    const view = warrantyDisputeEvidenceView(claim, dispute, "Alice", "en");
+
+    expect(view.claimId).toBe("claim-1");
+    expect(view.description).toBe("Tap still leaking");
+    expect(view.workerName).toBe("Alice");
+    expect(view.statement).toBe("Worker refused to fix it.");
+    expect(view.photoRefs).toEqual(["dispute-photo-1", "dispute-photo-2"]);
+    expect(view.raisedAt).toBe(dispute.raisedAt);
+  });
+
+  it("refused 状态按语言取文案：en Refused，zh-CN 已拒绝", () => {
+    const claim = { ...CLAIM, id: "claim-1" };
+    const dispute = { ...DISPUTE, id: "dispute-1" };
+    expect(warrantyDisputeEvidenceView(claim, dispute, "Alice", "en").statusLabel).toBe(
+      t("en", "operator.warranty.claimStatus.refused"),
+    );
+    expect(
+      warrantyDisputeEvidenceView(claim, dispute, "Alice", "zh-CN").statusLabel,
+    ).toBe(t("zh-CN", "operator.warranty.claimStatus.refused"));
+  });
+
+  // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案；
+  // 其余状态（含结案的 closed）下发 null，页面出兜底文案，不自己造词。
+  it("队列外的状态没有文案：statusLabel 为 null", () => {
+    const claim = { ...CLAIM, id: "claim-1", status: "closed" as const };
+    const dispute = { ...DISPUTE, id: "dispute-1" };
+    const view = warrantyDisputeEvidenceView(claim, dispute, "Alice", "en");
+    expect(view.statusLabel).toBeNull();
+  });
+
+  // photoRefs 是副本（store 的读路径返回副本，这里再拷一层）：改返回值
+  // 不能穿透到调用方的对象。
+  it("photoRefs 是副本：改动视图数组不影响原记录", () => {
+    const dispute = { ...DISPUTE, id: "dispute-1" };
+    const view = warrantyDisputeEvidenceView(
+      { ...CLAIM, id: "claim-1" },
+      dispute,
+      "Alice",
+      "en",
+    );
+    view.photoRefs.push("mutated");
+    expect(dispute.photoRefs).toEqual(["dispute-photo-1", "dispute-photo-2"]);
+  });
+});
+
+describe("loadWarrantyDisputeEvidence：查数入口", () => {
+  let repo: InMemoryRepository;
+  let store: InMemoryWarrantyClaimStore;
+
+  /** 插入 Claim 与 Dispute，返回门面与 getUsersByIds 的调用记录。 */
+  async function seed(claim?: Partial<NewWarrantyClaim>) {
+    const inserted = await store.insert({ ...CLAIM, ...claim });
+    await store.insertDispute({ ...DISPUTE, claimId: inserted.id });
+    return inserted;
+  }
+
+  function deps() {
+    const userCalls: string[][] = [];
+    const orig = repo.getUsersByIds.bind(repo);
+    repo.getUsersByIds = async (ids) => {
+      userCalls.push([...ids]);
+      return orig(ids);
+    };
+    const claims = createWarrantyClaims({
+      // 门面只用 clock 记时刻，读路径（getForOperator）不碰它。
+      clock: new FakeClock(new Date("2026-12-12T00:00:00Z")),
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
+    return { deps: { repo, claims, store }, userCalls };
+  }
+
+  beforeEach(() => {
+    repo = new InMemoryRepository();
+    store = new InMemoryWarrantyClaimStore(repo);
+  });
+
+  it("Claim 与 Dispute 都在：拼出视图，名字按 displayName 取，getUsersByIds 只调一次", async () => {
+    const inserted = await seed();
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      displayName: "Alice Worker",
+    });
+    const { deps: d, userCalls } = deps();
+
+    const view = await loadWarrantyDisputeEvidence(d, inserted.id, "en");
+
+    expect(view).not.toBeUndefined();
+    expect(view!.claimId).toBe(inserted.id);
+    expect(view!.workerName).toBe("Alice Worker");
+    expect(view!.statusLabel).toBe("Refused");
+    expect(view!.description).toBe("Tap still leaking");
+    expect(view!.statement).toBe("Worker refused to fix it.");
+    expect(view!.photoRefs).toEqual(["dispute-photo-1", "dispute-photo-2"]);
+    expect(view!.raisedAt).toEqual(new Date("2026-12-11T09:30:00Z"));
+    // 查库次数固定（#1101）：名字一次批量取回，只查原 Worker，不查
+    // Dispute 的发起人（可能是 Organization id，页面不显示）。
+    expect(userCalls).toEqual([["worker-1"]]);
+  });
+
+  it("Claim 不存在：undefined，不查名字", async () => {
+    const { deps: d, userCalls } = deps();
+    expect(await loadWarrantyDisputeEvidence(d, "no-such-claim", "en")).toBeUndefined();
+    expect(userCalls).toEqual([]);
+  });
+
+  // Claim 在但还没发起 Dispute：同样 404（路由层把 undefined 变 404）。
+  it("Claim 在但没有 Dispute：undefined", async () => {
+    const inserted = await store.insert({ ...CLAIM });
+    const { deps: d } = deps();
+    expect(await loadWarrantyDisputeEvidence(d, inserted.id, "en")).toBeUndefined();
+  });
+
+  // 仓库按「不存在」口径漏掉的 id：名字回落 id 本身（#1689 口径）。
+  // worker-1 是种子账号有预置名，回落到 id 要用非种子 id 才测得到。
+  it("原 Worker 查不到用户：名字回落 id 本身", async () => {
+    const inserted = await seed({ workerId: "worker-not-seeded" });
+    const { deps: d } = deps();
+    const view = await loadWarrantyDisputeEvidence(d, inserted.id, "en");
+    expect(view!.workerName).toBe("worker-not-seeded");
+  });
+});

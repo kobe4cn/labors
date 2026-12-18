@@ -14662,6 +14662,147 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // 质保期 Dispute 3a（#2025，#1336 拆 1/3，票面 Browser check 的沉淀）：
+  // Operator 质保期 Dispute 证据页（只读）。造数走真实命令层（同 #1334 的
+  // 用例，换一套手机号和 Job 标题）：验收 → 发起 Claim → 原 Worker 拒绝 →
+  // Requester 带 1 张照片发起 Dispute。普通运营（新建的 general Operator，
+  // 自己的 context，不动整场共用的 operatorPage 会话）打开
+  // /operator/disputes/warranty/<claimId>：Claim 描述、原 Worker（没有
+  // displayName，按 #1536 口径显示 id）、Claim 状态「Refused」、Dispute 说明
+  // （保留换行）、发起时间，恰好 1 张 <img>、src 是 /photos/<ref>；财务
+  // （operator-1，复用 operatorPage）同样看到 Claim 描述；no-such-id 是 404
+  // 页；Worker 打开页面或发 .data 请求都是 403。恶意 claimId 各类别与
+  // Requester 的 403 由 app/routes/operator.disputes.warranty.$claimId.test.ts 覆盖。
+  test("Operator 质保期 Dispute 证据页（只读）：普通运营看到 Claim 描述、原 Worker、Refused、Dispute 说明、1 张照片与发起时间；财务同样放行；未知 claimId 404；Worker 403（#2025）", async ({
+    browser,
+  }) => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000184",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty dispute evidence page";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const description = "The towel rail came loose again";
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      description,
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    const dispute = await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "The worker refused the repair.\nPlease check the photo.",
+    );
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+
+    // 普通运营：新建一个 general Operator，在自己的 context 里登录。
+    const generalPhone = "+64210000188";
+    await repo.createUser({
+      phone: generalPhone,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const generalContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const general = await generalContext.newPage();
+      await login(general, generalPhone, evidenceUrl);
+      await expect(general.getByText("General", { exact: true })).toBeVisible();
+      await expect(
+        general.getByRole("heading", {
+          level: 1,
+          name: "Warranty dispute",
+          exact: true,
+        }),
+      ).toBeVisible();
+      const claimCard = cardOf(general, "Claim");
+      await expect(
+        claimCard.getByRole("paragraph").filter({ hasText: description }),
+      ).toHaveText(description);
+      const claimRows = rowsOf(claimCard);
+      await expect(cell(claimRows, "Original Worker")).toHaveText(
+        claimWorker.id,
+      );
+      await expect(cell(claimRows, "Claim status")).toHaveText(/^Refused$/);
+      const disputeCard = general
+        .getByRole("heading", { level: 2, name: "Warranty dispute", exact: true })
+        .locator("..");
+      // 说明是用户原文，保留换行（innerText 里仍是两行）。
+      const statement = disputeCard
+        .getByRole("paragraph")
+        .filter({ hasText: "The worker refused the repair." });
+      await expect(statement).toHaveCount(1);
+      expect(await statement.innerText()).toBe(
+        "The worker refused the repair.\nPlease check the photo.",
+      );
+      const photos = disputeCard.locator("img");
+      await expect(photos).toHaveCount(1);
+      await expect(photos.nth(0)).toHaveAttribute(
+        "src",
+        `/photos/${dispute.photoRefs[0]}`,
+      );
+      // 照片真的读得回来（naturalWidth > 0，不是破图）。
+      await expect
+        .poll(() =>
+          photos
+            .nth(0)
+            .evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth),
+        )
+        .toBeGreaterThan(0);
+      await expect(cell(rowsOf(disputeCard), "Raised")).toHaveText(/\d{4}/);
+      // 只读：页面主区域没有表单、没有按钮。
+      await expect(general.locator("main form")).toHaveCount(0);
+      await expect(general.getByRole("main").getByRole("button")).toHaveCount(0);
+
+      // 未知 claimId：404 页面。
+      const missing = await general.goto("/operator/disputes/warranty/no-such-id");
+      expect(missing?.status()).toBe(404);
+      await expect(
+        general.getByRole("heading", { level: 1, name: "Page not found" }),
+      ).toBeVisible();
+    } finally {
+      await generalContext.close();
+    }
+
+    // 财务（operator-1）：复用 operatorPage；单跑时落在 /login 或页头不是
+    // Finance 档位才补登（写法同 #1334 的用例）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/categories");
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", "/operator/categories");
+      await operator.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+    const financeResponse = await operator.goto(evidenceUrl);
+    expect(financeResponse?.status()).toBe(200);
+    await expect(
+      cardOf(operator, "Claim")
+        .getByRole("paragraph")
+        .filter({ hasText: description }),
+    ).toHaveText(description);
+
+    // Worker（worker-2）：页面与 .data 都是 403。单跑时没有会话会是 302，先补登。
+    const worker = worker2Page!;
+    const probe = await worker.request.get(evidenceUrl, { maxRedirects: 0 });
+    if (probe.status() === 302) {
+      await login(worker, "+64210000003", "/worker/jobs");
+    }
+    expect(
+      (await worker.request.get(evidenceUrl, { maxRedirects: 0 })).status(),
+    ).toBe(403);
+    expect(
+      (
+        await worker.request.get(`${evidenceUrl}.data`, { maxRedirects: 0 })
+      ).status(),
+    ).toBe(403);
+  });
+
   // 质保期 Dispute 2a（#1978，#1335 拆 1/2，票面 Browser check 的沉淀）：
   // Requester 在 Job 详情页质保区块对 refused 的 Claim 走页面发起 Dispute。
   // 造数走真实命令层（同 #1334 的用例，换一套手机号和 Job 标题）：验收 →

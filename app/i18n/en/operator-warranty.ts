@@ -3,6 +3,9 @@
 // page's reassign / cancel forms, #1544 and #1546) plus the sidebar label
 // common.nav.operator.warranty. The sidebar entry itself is wired in #1545;
 // its key lives here so that ticket does not need to touch the i18n files.
+// operator.warranty.dispute.* is the read-only warranty-dispute evidence
+// page (/operator/disputes/warranty/:claimId, #2025); detail.viewDispute is
+// the Claim detail page's link to it, wired in the next ticket (#2026).
 // Key sets across languages are kept identical via Record<keyof typeof en,
 // string>. Claim and repair statuses use their own keys here: common.status.*
 // names Job / Assignment statuses, where open / accepted mean something else.
@@ -70,4 +73,18 @@ export default {
     "Another warranty claim on this job is still in progress. Finish it before reassigning the repair.",
   "operator.warranty.form.error.invalid_intent":
     "The form wasn't submitted correctly. Refresh the page and try again.",
+  // Warranty-dispute evidence page (#2025): read-only, keyed by claimId.
+  "operator.warranty.dispute.metaTitle": "Warranty dispute · Labors",
+  "operator.warranty.dispute.title": "Warranty dispute",
+  "operator.warranty.dispute.description": "Claim description",
+  "operator.warranty.dispute.worker": "Original Worker",
+  "operator.warranty.dispute.status": "Claim status",
+  // claimStatusLabelKey only covers refused / timedOut / reassigned; other
+  // statuses fall back to this instead of showing nothing.
+  "operator.warranty.dispute.statusFallback": "Other status",
+  "operator.warranty.dispute.statement": "Dispute statement",
+  "operator.warranty.dispute.photos": "Photos",
+  "operator.warranty.dispute.raisedAt": "Raised",
+  // Link from the Claim detail page to this evidence page (#2026).
+  "operator.warranty.detail.viewDispute": "View dispute",
 };

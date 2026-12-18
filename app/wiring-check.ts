@@ -37,6 +37,8 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // 的 Worker 提交返修在返修单页），超时由 advanceToNow 推进。直接
   // Guarantee 入口由 #1337 删除，不再补入口。
   guaranteeWarrantyClaim: "由 #1337 删除",
+  // 质保期 Dispute 的裁决入口（Operator 详情页）由 #1338 接。
+  submitWarrantyDisputeVerdict: "#1338",
   // Organization：入口由 #1478 接上。
   registerOrganization: "#1478",
   addOrganizationMember: "#1478",
@@ -61,6 +63,8 @@ export const PAGE_EXEMPTIONS: Readonly<Record<string, string>> = {
   "/dev/ui": "永久豁免：开发用的组件展示页，只在开发环境可见（生产构建下 404），直接输入地址打开",
   // Worker 列表页（#2013）：导航入口由 #1940 接上，#1940 合并时删掉这项。
   "/operator/workers": "#1940",
+  // 质保期 Dispute 证据页（#2025）：Claim 详情页的入口由 #2026 接上，#2026 合并时删掉这项。
+  "/operator/disputes/warranty/:claimId": "#2026",
 };
 
 const COMMANDS_INTERFACE = "export interface Commands {";
