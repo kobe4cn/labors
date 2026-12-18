@@ -1737,10 +1737,10 @@ test.describe.serial("主链路", () => {
   });
 
   // #1434（#1128 拆 3/4）：发布页「发布名义」下拉。requester-1 是 seed 的
-  // Demo Organization Ltd 管理员（此时还没有别的 Organization）：下拉第一项
-  // 是「以个人名义」且默认选中；选 Organization 后确认步骤显示「以 <名称>
-  // 名义发布」，确认表单的 hidden onBehalfOf 带该 Organization 的 id，提交
-  // publish 时请求体带上它。
+  // Demo Organization Ltd 管理员：「以个人名义」（空值）与该 Organization
+  // 的选项都按 value 定位，不依赖选项顺序；「以个人名义」默认选中。选
+  // Organization 后确认步骤显示「以 <名称>名义发布」，确认表单的 hidden
+  // onBehalfOf 带该 Organization 的 id，提交 publish 时请求体带上它。
   // 生产构建没有支付网关，确认步骤没有发布按钮，按同一张确认表单补
   // intent=publish 提交（与点「发布」的请求体一致）。
   test("发布页：发布名义下拉默认个人，选 Organization 后确认步骤显示名义并带 onBehalfOf（#1434）", async () => {
@@ -1753,10 +1753,14 @@ test.describe.serial("主链路", () => {
 
     const publishAs = page.getByRole("combobox", { name: "发布名义" });
     await expect(publishAs).toHaveCount(1);
-    await expect(publishAs.locator("option")).toHaveText([
-      "以个人名义",
-      "Demo Organization Ltd",
-    ]);
+    // 选项按 value 定位、各断言文本：顺序变了、或多了别的 Organization
+    // 选项时测试不该误红；缺了或文案错了仍会红。
+    const personalOption = publishAs.locator('option[value=""]');
+    await expect(personalOption).toHaveCount(1);
+    await expect(personalOption).toHaveText("以个人名义");
+    const orgOption = publishAs.locator(`option[value="${demoOrg.id}"]`);
+    await expect(orgOption).toHaveCount(1);
+    await expect(orgOption).toHaveText("Demo Organization Ltd");
     await expect(publishAs).toHaveValue("");
 
     await page.getByLabel("工单标题").fill("Publish as org e2e");
@@ -2405,7 +2409,10 @@ test.describe.serial("主链路", () => {
     const cancelAmountsCard = page
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
-    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    // 网关退款还没派发（refund 调度没推进）：应退金额显示处理中行，
+    // 不说「refunded」（#1876）。
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$120.00");
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
     await expect(cancelAmountsCard).toContainText("NZ$6.30");
@@ -6455,9 +6462,11 @@ test.describe.serial("主链路", () => {
       // 放弃的提示和重新发布链接，没有聊天入口（chatHref 只给在岗 Assignment）；
       // 列表页这一行状态是 Expired。
       const main = page.getByRole("main");
+      // 放弃退款刚记账、网关还没派发：提示说处理中，不说「已退回」
+      //（#1876）。
       await expect(
         main.getByText(
-          "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
           { exact: true },
         ),
       ).toBeVisible();
@@ -7951,9 +7960,18 @@ test.describe.serial("主链路", () => {
       warrantyCard.getByText("Repair submitted, waiting for your review"),
     ).toHaveCount(0);
     await expect(confirmButton).toHaveCount(0);
-    await expect(warrantyCard.getByRole("button")).toHaveText([
-      "Request a Warranty Claim",
-    ]);
+    // 这条 closed 的 Claim 里不再有任何按钮；发起表单的提交按钮恰好一个。
+    // 整场跑时第二条是 #1569 拒绝过的 Claim，质保期内可发起 Dispute
+    // （#1978），它那一行带「Raise a Dispute」。
+    await expect(claims.nth(0).getByRole("button")).toHaveCount(0);
+    await expect(
+      warrantyCard.getByRole("button", { name: "Request a Warranty Claim" }),
+    ).toHaveCount(1);
+    if (claimCount === 2) {
+      await expect(
+        claims.nth(1).getByRole("button", { name: "Raise a Dispute" }),
+      ).toHaveCount(1);
+    }
     await expect(requester.getByLabel("What needs fixing")).toBeVisible();
     await requester.reload();
     await expect(warrantyHeading).toHaveCount(1);
@@ -9478,7 +9496,9 @@ test.describe.serial("主链路", () => {
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
     await expect(cancelAmountsCard).toBeVisible();
-    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    // 网关退款还没派发：应退金额显示处理中行（#1876）。
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$80.00");
     await expect(cancelAmountsCard).toContainText(
       "Call-out Fee (paid to worker)",
@@ -14019,7 +14039,14 @@ test.describe.serial("主链路", () => {
   // 发起被拒、不落库。页面上：财务的质保队列这一行仍是 Refused、详情页
   // Status 仍是 Refused 且「Reassign repair」照常；Requester 的 Job 详情
   // 质保区块仍是「Worker declined the repair」。
-  test("requester-1 对 refused 的 Warranty Claim 发起质保期 Dispute（命令层）：warranty_disputes 一条，Claim / Assignment 状态与账本不变，重复发起被拒；运营队列与详情、Requester Job 详情仍显示 Refused（#1334）", async () => {
+  //
+  // #1979（#1335 拆 2/2）：同一张质保期 Dispute 说明照片经 /photos/:ref
+  // 读回——照片只在 warranty_disputes.photo_refs 里，不被任何 Assignment
+  // 或 Acceptance Dispute 引用：本单 Requester 与 Operator 200（image/jpeg），
+  // 别的 Worker（worker-1、worker-2）404，未登录 302 到 /login。组织成员、
+  // 别的 Requester 与「404 时存储 get 没被调用」、查库次数由
+  // app/routes/photos.test.ts 覆盖。
+  test("requester-1 对 refused 的 Warranty Claim 发起质保期 Dispute（命令层）：warranty_disputes 一条，Claim / Assignment 状态与账本不变，重复发起被拒；运营队列与详情、Requester Job 详情仍显示 Refused（#1334）；说明照片经 /photos/:ref 按本单可见性放行（#1979）", async ({ request }) => {
     const claimWorker = await repo.createUser({
       phone: "+64210000182",
       role: "worker",
@@ -14115,6 +14142,132 @@ test.describe.serial("主链路", () => {
       claims.nth(0).getByText("Worker declined the repair", { exact: true }),
     ).toBeVisible();
     await expect(claims.nth(0).getByText(description)).toBeVisible();
+
+    // #1979：质保期 Dispute 说明照片的 /photos/:ref 授权。
+    const photoRef = dispute.photoRefs[0]!;
+    const photoPath = `/photos/${photoRef}`;
+    const ownPhoto = await requester.request.get(photoPath);
+    expect(ownPhoto.status()).toBe(200);
+    expect(ownPhoto.headers()["content-type"]).toBe(
+      PLACEHOLDER_JPEG_PHOTO.mimeType,
+    );
+    expect(ownPhoto.headers()["cache-control"]).toBe("private, no-store");
+    expect((await ownPhoto.body()).equals(PLACEHOLDER_JPEG_PHOTO.buffer)).toBe(
+      true,
+    );
+    const operatorPhoto = await operator.request.get(photoPath);
+    expect(operatorPhoto.status()).toBe(200);
+    expect(operatorPhoto.headers()["content-type"]).toBe(
+      PLACEHOLDER_JPEG_PHOTO.mimeType,
+    );
+    // 别的 Worker：worker-1 / worker-2 都不是这张单的 Worker（本单是
+    // 专用的 claimWorker），与「不存在」同一个 404。单跑时页面没有会话，
+    // 会是 302，先补登再断言。
+    for (const [outsiderPage, phone] of [
+      [workerPage!, "+64210000002"],
+      [worker2Page!, "+64210000003"],
+    ] as const) {
+      const probe = await outsiderPage.request.get(photoPath, {
+        maxRedirects: 0,
+      });
+      if (probe.status() === 302) {
+        await login(outsiderPage, phone, "/worker/jobs");
+      }
+      const outsiderPhoto = await outsiderPage.request.get(photoPath, {
+        maxRedirects: 0,
+      });
+      expect(outsiderPhoto.status()).toBe(404);
+    }
+    // 未登录（不带会话 cookie 的请求上下文）：302 到 /login，带回跳地址。
+    const anonymousPhoto = await request.get(photoPath, { maxRedirects: 0 });
+    expect(anonymousPhoto.status()).toBe(302);
+    expect(anonymousPhoto.headers()["location"]).toBe(
+      `/login?redirectTo=${encodeURIComponent(photoPath)}`,
+    );
+  });
+
+  // 质保期 Dispute 2a（#1978，#1335 拆 1/2，票面 Browser check 的沉淀）：
+  // Requester 在 Job 详情页质保区块对 refused 的 Claim 走页面发起 Dispute。
+  // 造数走真实命令层（同 #1334 的用例，换一套手机号和 Job 标题）：验收 →
+  // 发起 Claim → 原 Worker 拒绝。requester-1 打开详情页：质保区块这张 Claim
+  // 恰好一行、状态「Worker declined the repair」，带「Raise a Dispute」表单；
+  // 填说明、传 1 张照片提交后，这一行显示「Dispute submitted, waiting for
+  // the Operator's decision」，表单消失；刷新后不变（已落库），
+  // warranty_disputes 恰好一条、带 1 张照片，Claim 状态仍是 refused。
+  test("requester-1 在 Job 详情页对 refused 的 Warranty Claim 发起质保期 Dispute（说明 + 1 张照片）：这条 Claim 显示等待 Operator 裁决，表单消失（#1978）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000183",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty dispute via page";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const description = "The cabinet door hinge broke again";
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      description,
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+
+    const requester = requesterPage!;
+    const detailUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(detailUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, detailUrl);
+    }
+    const warrantyCard = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..");
+    const claims = warrantyCard.getByRole("listitem");
+    await expect(claims).toHaveCount(1);
+    const claimRow = claims.nth(0);
+    await expect(
+      claimRow.getByText("Worker declined the repair", { exact: true }),
+    ).toBeVisible();
+    await expect(claimRow.getByText(description)).toBeVisible();
+    const submit = claimRow.getByRole("button", { name: "Raise a Dispute" });
+    await expect(submit).toHaveCount(1);
+
+    await claimRow
+      .getByLabel("Describe what went wrong (required)")
+      .fill("The worker refused to fix the hinge");
+    await claimRow.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+    await submit.click();
+
+    const pendingText = "Dispute submitted, waiting for the Operator's decision";
+    await expect(claims).toHaveCount(1);
+    await expect(claimRow.getByText(pendingText, { exact: true })).toBeVisible();
+    await expect(
+      claimRow.getByRole("button", { name: "Raise a Dispute" }),
+    ).toHaveCount(0);
+    await requester.reload();
+    await expect(claims).toHaveCount(1);
+    await expect(claimRow.getByText(pendingText, { exact: true })).toBeVisible();
+    await expect(
+      claimRow.getByRole("button", { name: "Raise a Dispute" }),
+    ).toHaveCount(0);
+
+    const rows = (
+      await pool.query<{ statement: string; photo_count: number }>(
+        `select statement->>'text' as statement,
+                jsonb_array_length(photo_refs)::int as photo_count
+           from warranty_disputes where claim_id = $1`,
+        [claim.id],
+      )
+    ).rows;
+    expect(rows).toEqual([
+      { statement: "The worker refused to fix the hinge", photo_count: 1 },
+    ]);
+    const claimStatus = (
+      await pool.query<{ status: string }>(
+        `select status from warranty_claims where id = $1`,
+        [claim.id],
+      )
+    ).rows[0]?.status;
+    expect(claimStatus).toBe("refused");
   });
 
   // #1682（#1596 后续，票面 Browser check 的沉淀）：送货类 Job 的返修单页

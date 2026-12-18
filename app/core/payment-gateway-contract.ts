@@ -40,6 +40,16 @@ import type {
  *   拿到同一结果；getPaymentIntent 读回网关上的真实状态（两种都是
  *   requires_payment_method + 同一 declineCode）。
  *
+ * Top-up 的约定（#1986，ADR 0018）：
+ * - createTopUpPaymentIntent 以 topUpId 为幂等键（`topup:<topUpId>`），
+ *   同一 topUpId 重复创建返回同一 id；与同一 Job 的首次付款意图互不
+ *   命中（两套键空间不同）；
+ * - cancelPaymentIntent 未成功时取消成功（canceled 终态），意图已
+ *   succeeded 时返回明确结果 { outcome: "succeeded" } 而不抛未分类的
+ *   错，调用方据此改走退款；
+ * - findSucceededPaymentIntentByJob 跳过带 topUpId 的意图：只有
+ *   Top-up 成功不算首次付款成功。
+ *
  * Stripe 账号的共享状态没法重置，且幂等键缓存 24 小时：jobId 与
  * idempotencyKey 每条用例随机生成，避免跨用例、跨运行互相污染。
  */
@@ -53,6 +63,14 @@ export interface PaymentGatewayHandle {
    * 直接推状态，Stripe 侧用测试卡 confirm。
    */
   completeSetupIntent(id: string): Promise<void>;
+  /**
+   * 等 PaymentIntent Search 把这条意图的当前状态变成按 metadata.jobId
+   * 可查（#1986 的 Top-up 排除用例要用）：Search 数据可查有约 1 分钟
+   * 延迟，不等到「按 Job 能查到这条且已是 succeeded」就断言「只剩
+   * Top-up 成功时返回 undefined」，去掉排除判断的实现在索引跟上之前
+   * 同样返回 undefined，断言空过。Fake 立即可查，直接返回。
+   */
+  waitForPaymentIntentSearch(jobId: string, intentId: string): Promise<void>;
   /**
    * 备好一个已绑定的付款方式，下一次用它离线扣款会被发卡行拒绝，错误码
    * generic_decline（#1122）：Fake 用 declineNextOffSessionPayment 旋钮，
@@ -83,6 +101,10 @@ export function paymentGatewayContract(
     let gateway: PaymentGateway;
     let succeed: (id: string) => Promise<void>;
     let completeSetupIntent: (id: string) => Promise<void>;
+    let waitForPaymentIntentSearch: (
+      jobId: string,
+      intentId: string,
+    ) => Promise<void>;
     let refundLedgerEntryId: (reference: string) => Promise<string | undefined>;
     let handle: PaymentGatewayHandle;
 
@@ -91,6 +113,7 @@ export function paymentGatewayContract(
       gateway = handle.gateway;
       succeed = handle.succeed;
       completeSetupIntent = handle.completeSetupIntent;
+      waitForPaymentIntentSearch = handle.waitForPaymentIntentSearch;
       refundLedgerEntryId = handle.refundLedgerEntryId;
     });
 
@@ -128,6 +151,45 @@ export function paymentGatewayContract(
       expect(second.id).toBe(first.id);
     });
 
+    // #1986：Top-up 按自己的键（topUpId）去重，与首次付款的键（jobId）
+    // 空间不同——同一 Job 的 Top-up 意图与首次付款意图互不命中。故意
+    // 先建 Top-up 再建首次付款：实现若共用一套键（Top-up 的意图混进
+    // 首次付款的去重），第一步就会按「金额不同」抛错。
+    it("createTopUpPaymentIntent：同一 topUpId 重复创建返回同一个 id，且与同一 Job 的首次付款意图互不命中", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const topUpId = `topup-${crypto.randomUUID()}`;
+
+      const topUp = await gateway.createTopUpPaymentIntent({
+        jobId,
+        topUpId,
+        amount: 1_200,
+      });
+      expect(topUp.jobId).toBe(jobId);
+      expect(topUp.amount).toBe(1_200);
+      // 与首次付款的在线路径同形：可凭 clientSecret 去付款页
+      expect(topUp.clientSecret?.startsWith(topUp.id)).toBe(true);
+
+      const replay = await gateway.createTopUpPaymentIntent({
+        jobId,
+        topUpId,
+        amount: 1_200,
+      });
+      expect(replay.id).toBe(topUp.id);
+
+      const first = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      expect(first.id).not.toBe(topUp.id);
+
+      // 首次付款也按 jobId 幂等：重放找回自己那条，不命中 Top-up 的意图
+      const firstAgain = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      expect(firstAgain.id).toBe(first.id);
+    });
+
     it("succeed 后 getPaymentIntent 报告 succeeded，id、jobId、金额不变", async () => {
       const jobId = `job-${crypto.randomUUID()}`;
       const intent = await gateway.createPaymentIntent({
@@ -142,6 +204,42 @@ export function paymentGatewayContract(
       expect(after.id).toBe(intent.id);
       expect(after.jobId).toBe(jobId);
       expect(after.amount).toBe(8_000);
+    });
+
+    // #1986：Top-up 作废时取消还没付的意图（ADR 0018）。取消成功进
+    // canceled 终态，重复取消（已 canceled）照样回 canceled。
+    it("cancelPaymentIntent：未成功的意图取消后进 canceled 终态，重复取消仍是 canceled", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 4_000,
+      });
+
+      const result = await gateway.cancelPaymentIntent(intent.id);
+      expect(result).toEqual({ outcome: "canceled" });
+
+      const read = await gateway.getPaymentIntent(intent.id);
+      expect(read.status).toBe("canceled");
+
+      const again = await gateway.cancelPaymentIntent(intent.id);
+      expect(again).toEqual({ outcome: "canceled" });
+    });
+
+    // #1986：意图已经扣款成功时取消，交回明确的业务结果（不抛未分类
+    // 的错），调用方据此改走退款；状态不被取消动作改动。
+    it("cancelPaymentIntent：意图已 succeeded 时返回 succeeded，状态保持 succeeded 不被改动", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 4_000,
+      });
+      await succeed(intent.id);
+
+      const result = await gateway.cancelPaymentIntent(intent.id);
+
+      expect(result).toEqual({ outcome: "succeeded" });
+      const read = await gateway.getPaymentIntent(intent.id);
+      expect(read.status).toBe("succeeded");
     });
 
     // #1033 的兜底对账查询：付款记录还没落到 intent id 时按 Job 找回
@@ -171,6 +269,35 @@ export function paymentGatewayContract(
       expect(found?.amount).toBe(6_000);
       expect(found?.status).toBe("succeeded");
     }, 120_000);
+
+    // #1986：兜底对账只找回首次付款，带 topUpId 的意图成功了也不算——
+    // 把 Top-up 的钱当首次付款找回会重复记账。先等 Search 把 Top-up 的
+    // 成功状态变成按 Job 可查，再去断言 undefined：不等的话，去掉排除
+    // 判断的实现在索引跟上之前同样返回 undefined，断言空过。Stripe 上
+    // 这道等待最长约 90s（超时放宽到 240s）；Fake 立即可查，不真等。
+    it("findSucceededPaymentIntentByJob：只有 Top-up 成功时返回 undefined；首次付款也成功后找回的是首次付款那条", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const first = await gateway.createPaymentIntent({
+        jobId,
+        amount: 6_000,
+      });
+      const topUp = await gateway.createTopUpPaymentIntent({
+        jobId,
+        topUpId: `topup-${crypto.randomUUID()}`,
+        amount: 1_200,
+      });
+      await succeed(topUp.id);
+      await waitForPaymentIntentSearch(jobId, topUp.id);
+
+      expect(await gateway.findSucceededPaymentIntentByJob(jobId)).toBeUndefined();
+
+      await succeed(first.id);
+      await waitForPaymentIntentSearch(jobId, first.id);
+
+      const found = await gateway.findSucceededPaymentIntentByJob(jobId);
+      expect(found?.id).toBe(first.id);
+      expect(found?.jobId).toBe(jobId);
+    }, 240_000);
 
     it("refund 部分退款返回 reference；同一幂等键重放返回同一 reference，不同键是另一笔", async () => {
       const jobId = `job-${crypto.randomUUID()}`;

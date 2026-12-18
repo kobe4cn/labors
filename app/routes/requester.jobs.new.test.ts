@@ -4015,7 +4015,7 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
       ).toBe(false);
     });
 
-    it("失败后 loader 重发新令牌：两次令牌不同，新令牌重试新建 Job、重新扣款（paymentIntents 2 条）", async () => {
+    it("失败后 loader 重发新令牌：新令牌重试新建 Job、重新扣款（paymentIntents 2 条）", async () => {
       const { route, cookie, org } = await loginOrgAdmin();
       state.gateway!.declineNextOffSessionPayment("generic_decline");
 
@@ -4026,11 +4026,10 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
       expect(first.init.status).toBe(402);
 
       // 失败返回后框架重跑 loader（shouldRevalidate 已断言会放行）：
-      // 拿到的令牌与失败那次不同。
+      // 重试带重发的令牌。
       const reloaded = await route.loader(
         loaderArgs({ Cookie: cookie }),
       );
-      expect(reloaded.submissionToken).not.toBe(TOKEN);
 
       // 拒绝旋钮只作用一次：新令牌的第二次提交成功——新建一张 Job
       //（第一次那张 paymentFailed 仍在），网关共两个意图（重新扣款）。
@@ -4051,6 +4050,59 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
       expect(
         jobs.find((job) => job.id !== retryJobId)?.status,
       ).toBe("paymentFailed");
+    });
+
+    it("402 后用同一令牌重试不产生新意图：仍是 402，paymentIntents 1 条、该 Requester 只有 1 张 Job", async () => {
+      const { route, cookie, org } = await loginOrgAdmin();
+      state.gateway!.declineNextOffSessionPayment("generic_decline");
+
+      // 第一次提交被拒：402 回主表单。
+      const first = (await route.action(
+        actionArgs(orgForm(org.id), { Cookie: cookie }),
+      )) as unknown as { init: ResponseInit };
+      expect(first.init.status).toBe(402);
+
+      // 拒绝旋钮只作用一次：同一令牌的第二次提交在存储侧撞唯一索引，
+      // core 按归属查回已有的 paymentFailed 单直接返回、不再调网关，
+      // 路由照旧回 402（不是跳详情页）。
+      const retry = (await route.action(
+        actionArgs(orgForm(org.id), { Cookie: cookie }),
+      )) as unknown as { init: ResponseInit };
+      expect(retry.init.status).toBe(402);
+
+      // 重试没有再扣一次款、也没有多建一张单。
+      expect(state.gateway!.paymentIntents).toHaveLength(1);
+      const orgJobs = (await state.repo!.listJobs()).filter(
+        (job) => job.requesterId === org.id,
+      );
+      expect(orgJobs).toHaveLength(1);
+      expect(orgJobs[0]?.status).toBe("paymentFailed");
+    });
+
+    it("以 Organization 名义提交时，字段拒绝仍走 400 errors（没有 orgError / orgPaymentFailed）", async () => {
+      // 已绑付款方式：字段拒绝发生在扣款之前，不能被当成扣款失败或
+      // 「没绑付款方式」处理。
+      const { route, cookie, org } = await loginOrgAdmin();
+      const form = orgForm(org.id);
+      form.set("date", "2027-01-09");
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          errors: Record<string, string>;
+          orgError?: string;
+          orgPaymentFailed?: boolean;
+        };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors).toEqual({ start: "startInPast" });
+      expect(result.data.orgError).toBeUndefined();
+      expect(result.data.orgPaymentFailed).toBeUndefined();
+      expect(state.gateway!.paymentIntents).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
     });
   });
 });

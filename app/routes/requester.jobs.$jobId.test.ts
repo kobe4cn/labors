@@ -1180,11 +1180,13 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: { processing: boolean } | null };
 
     expect(data.status).toBe("expired");
     expect(data.canRepublish).toBe(true);
-    expect(data.abandonedAfterStart).toBe(true);
+    // seedOpenJob 没有账本分录（没托管过钱）：放弃退款分录不存在，
+    // 没有钱在途就不夸大成处理中（#1876，processing 为 false）。
+    expect(data.abandonedAfterStart).toEqual({ processing: false });
   });
 
   it("恰好在 timeWindow.start 时刻放弃：abandonedAfterStart 为 true（边界含等号）", async () => {
@@ -1202,10 +1204,10 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; abandonedAfterStart: boolean };
+    )) as { status: string; abandonedAfterStart: { processing: boolean } | null };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(true);
+    expect(data.abandonedAfterStart).toEqual({ processing: false });
   });
 
   it("另一张单开工后被放弃：本单（没有 Assignment、到点过期）abandonedAfterStart 仍为 false", async () => {
@@ -1232,21 +1234,21 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const otherData = (await requesterJobDetail.loader(
       getDetailLoaderArgs(other.id, { Cookie: cookie }),
-    )) as { status: string; abandonedAfterStart: boolean };
+    )) as { status: string; abandonedAfterStart: { processing: boolean } | null };
     expect(otherData.status).toBe("expired");
-    expect(otherData.abandonedAfterStart).toBe(true);
+    expect(otherData.abandonedAfterStart).toEqual({ processing: false });
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
       canRepublish: boolean;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
     };
 
     expect(data.status).toBe("expired");
     expect(data.canRepublish).toBe(true);
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
   });
 
   it("开工前放弃、之后没人抢、到点过期：只显示链接（abandonedAfterStart false）", async () => {
@@ -1273,11 +1275,11 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: { processing: boolean } | null };
 
     expect(data.status).toBe("expired");
     expect(data.canRepublish).toBe(true);
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
   });
 
   it("open 的单：两者都 false", async () => {
@@ -1288,11 +1290,11 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: { processing: boolean } | null };
 
     expect(data.status).toBe("open");
     expect(data.canRepublish).toBe(false);
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
   });
 
   it("Organization Member 代看过期单：canRepublish false（链接不显示）", async () => {
@@ -1338,7 +1340,7 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     )) as {
       status: string;
       canRepublish: boolean;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       organizationName: string | null;
     };
 
@@ -1346,7 +1348,9 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     expect(data.status).toBe("expired");
     expect(data.organizationName).not.toBeNull();
     expect(data.canRepublish).toBe(false);
-    expect(data.abandonedAfterStart).toBe(true);
+    // 这单用 marketplace.publishJob 发布（托管过钱）：放弃退回的分录已
+    // 在账本、网关记录还没有，处理中为 true（#1876）。
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
   });
 });
 
@@ -3765,6 +3769,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: data.cancelRefundCents,
       callOutFeeCents: data.cancelCallOutFeeCents,
       serviceFeeCents: 630,
+      // 网关退款没推进：应退金额全部处理中，已退为 0（#1876）。
+      refundedCents: 0,
+      processingCents: data.cancelRefundCents,
     });
   });
 
@@ -3908,6 +3915,180 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  /** Grab 后取消一张单并返回退款分录（memo "Refund"）的 id，供按
+   *  ledgerEntryId 造网关退款 / 差额记录（#1876）。没 Check-in 就取消：
+   *  托管净额 12000 一笔退回（Call-out Fee 为 0 不写分录）。 */
+  async function cancelledAfterGrabWithRefundEntryId() {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+    const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id && entry.memo === "Refund",
+    );
+    expect(entries.map((entry) => entry.amount)).toEqual([12000]);
+    return {
+      requesterJobDetail,
+      cookie,
+      jobId: job.id,
+      refundEntryId: entries[0]!.id,
+    };
+  }
+
+  it("Grab 后取消：gateway_refunds 有退款分录的记录后，postGrabCancel 按已退实际金额显示（#1876）", async () => {
+    const { requesterJobDetail, cookie, jobId, refundEntryId } =
+      await cancelledAfterGrabWithRefundEntryId();
+    await workerRouteState.repo!.recordGatewayRefund({
+      ledgerEntryId: refundEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      reference: "re_1",
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+        serviceFeeCents: number;
+        refundedCents: number;
+        processingCents: number;
+      } | null;
+    };
+
+    // 网关退了整笔：已退 12000、处理中 0；Call-out Fee（没 Check-in）
+    // 与 Service Fee（Grab 后不退）两行照旧。
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 12000,
+      callOutFeeCents: 0,
+      serviceFeeCents: 630,
+      refundedCents: 12000,
+      processingCents: 0,
+    });
+  });
+
+  it("Grab 后取消：部分退款（shortfall 记差额）已退与处理中分开下发（#1876）", async () => {
+    const { requesterJobDetail, cookie, jobId, refundEntryId } =
+      await cancelledAfterGrabWithRefundEntryId();
+    // 部分退款：网关退了 9000，shortfall 记差额 3000（#1036 的写法）。
+    await workerRouteState.repo!.recordGatewayRefund({
+      ledgerEntryId: refundEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 9000,
+      reference: "re_1",
+    });
+    await workerRouteState.repo!.recordGatewayRefundShortfall({
+      ledgerEntryId: refundEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 9000,
+      shortfall: 3000,
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundedCents: number;
+        processingCents: number;
+      } | null;
+    };
+
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 12000,
+      callOutFeeCents: 0,
+      serviceFeeCents: 630,
+      refundedCents: 9000,
+      processingCents: 3000,
+    });
+  });
+
+  it("开工后放弃：网关退款全部到账后 abandonedAfterStart.processing 翻回 false（#1876）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(job.timeWindow.start.getTime() - clock.now().getTime() + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    // 网关把放弃退款分录（memo "Refund Secured Amount (Abandonment)"）
+    // 退了整笔。
+    const entry = (await repo.listLedgerEntries())
+      .filter(
+        (candidate) =>
+          candidate.jobId === job.id &&
+          candidate.memo === "Refund Secured Amount (Abandonment)",
+      )
+      .at(-1)!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: entry.amount,
+      reference: "re_1",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { abandonedAfterStart: { processing: boolean } | null };
+
+    // 钱已退完：processing 翻回 false，页面恢复「已退回」的现有文案。
+    expect(data.abandonedAfterStart).toEqual({ processing: false });
+  });
+
+  it("开工后放弃：只退了部分（shortfall 记差额）仍是处理中（#1876，#1852 拍板）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(
+      job.timeWindow.start.getTime() - clock.now().getTime() + 60_000,
+    );
+    await marketplace.abandon("worker-1", grabbed.id);
+    const entry = (await repo.listLedgerEntries())
+      .filter(
+        (candidate) =>
+          candidate.jobId === job.id &&
+          candidate.memo === "Refund Secured Amount (Abandonment)",
+      )
+      .at(-1)!;
+    // 网关只退了 1000，shortfall 记下其余差额。
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: 1000,
+      reference: "re_1",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      entryAmount: entry.amount,
+      refundedAmount: 1000,
+      shortfall: entry.amount - 1000,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { abandonedAfterStart: { processing: boolean } | null };
+
+    // 还有差额没退：不能说「已退回」，按处理中提示。
+    expect(entry.amount).toBeGreaterThan(1000);
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
+  });
+
   it("降价再取消：Service Fee 退款取最后一条 Refund Service Fee，不是把退款分录加总", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
@@ -4024,6 +4205,27 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(repoCounted.calls.getJobPayment).toBe(1);
   });
 
+  it("Grab 后取消的单查库次数：listGatewayRefundOutcomes 恰好 1 次（#1876）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { postGrabCancel: unknown };
+
+    // 退款卡的每行都按这一条查询的网关结果对账；条数不随行数或账本增长。
+    expect(data.postGrabCancel).not.toBeNull();
+    expect(repoCounted.calls.listGatewayRefundOutcomes).toBe(1);
+  });
+
   it("open / 到点过期 / Grab 后取消的单都不查付款记录（#695 拆 4d-4）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     // 三张单的数据都在换计数代理之前造好：计数只算 loader 的查询。
@@ -4093,12 +4295,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       refund: RefundCardData | null;
     };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
     // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 630。
     const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
@@ -4153,12 +4355,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       refund: RefundCardData | null;
     };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
     expect(data.refund).toEqual({
       // 还没有网关退款记录（调度没推进）：应退金额全部显示为处理中
       //（#1875）。
@@ -4182,12 +4384,14 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       refund: unknown;
     };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(true);
+    // 托管过钱（publishMyJob）：放弃退回的分录已在账本、网关记录还没有，
+    // 处理中为 true（#1876）。
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
     // ADR 0004：开工后放弃只退 Job 价格，不显示「Job 价格 + Service Fee
     // 两行」的退款卡——那会让人以为 Service Fee 也退了。
     expect(data.refund).toBeNull();
@@ -4220,12 +4424,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       refund: unknown;
     };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(true);
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
     // ADR 0004：开工后放弃的单不显示退款卡，哪怕账本里有降价的两笔退款。
     expect(data.refund).toBeNull();
   });
@@ -4266,6 +4470,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 12000,
       callOutFeeCents: 0,
       serviceFeeCents: 630,
+      // 网关退款没推进：应退金额全部处理中（#1876）。
+      refundedCents: 0,
+      processingCents: 12000,
     });
   });
 
@@ -4309,6 +4516,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 8000,
       callOutFeeCents: 4000,
       serviceFeeCents: 630,
+      // 网关退款没推进：应退金额全部处理中（#1876）。
+      refundedCents: 0,
+      processingCents: 8000,
     });
     expect(data.postGrabCancel!.callOutFeeCents).toBeGreaterThan(0);
   });
@@ -4424,12 +4634,17 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: refundFromLedger,
       callOutFeeCents: callOutFromLedger,
       serviceFeeCents: feeNet,
+      // 网关退款没推进：应退金额全部处理中（#1876）。
+      refundedCents: 0,
+      processingCents: refundFromLedger,
     });
     // 具体金额锚定（general-repair：Call-out Fee 4000，余额 8000 退回）。
     expect(data.postGrabCancel).toEqual({
       refundCents: 8000,
       callOutFeeCents: 4000,
       serviceFeeCents: 630,
+      refundedCents: 0,
+      processingCents: 8000,
     });
 
     // 不下发 Worker 的联系方式：整个 loader 数据里没有 worker-1 的电话。
@@ -5445,6 +5660,9 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       refundCents: 10510,
       callOutFeeCents: 4000,
       serviceFeeCents: 756,
+      // 网关退款没推进：应退金额全部处理中（#1876）。
+      refundedCents: 0,
+      processingCents: 10510,
     });
     expect(
       data.postGrabCancel!.refundCents + data.postGrabCancel!.callOutFeeCents,
@@ -7804,7 +8022,8 @@ async function allClaims(): Promise<WarrantyClaim[]> {
 }
 
 /** loader 下发的质保区块里的一张 Claim（#1543）：id 只给列表项当 React
- *  key；没有译文时不放 translatedDescriptionText 键。 */
+ *  key；没有译文时不放 translatedDescriptionText 键。#1978 起每张还带
+ *  这张 Claim 的 Dispute 状态（无记录是 null）与 canRaiseDispute。 */
 type LoaderClaim = {
   id: string;
   descriptionText: string;
@@ -7813,6 +8032,8 @@ type LoaderClaim = {
   status: WarrantyClaimStatus;
   displayStatus: WarrantyClaimStatus | "reassignedRepairSubmitted";
   canConfirm: boolean;
+  dispute: { pending: boolean } | null;
+  canRaiseDispute: boolean;
 };
 
 /** loader 下发的质保区块：claims 是这个 Assignment 的全部 Claim，按发起
@@ -8014,10 +8235,18 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
       "claims",
       "endsOnText",
     ]);
+    // #1978 起每张 Claim 还带 dispute（这条没有 Dispute，null）和
+    // canRaiseDispute（open 不在可争议的状态，false）。
+    expect(warranty!.claims[0]).toMatchObject({
+      dispute: null,
+      canRaiseDispute: false,
+    });
     expect(Object.keys(warranty!.claims[0]!).sort()).toEqual([
       "canConfirm",
+      "canRaiseDispute",
       "descriptionText",
       "displayStatus",
+      "dispute",
       "id",
       "raisedAtText",
       "status",
@@ -8662,15 +8891,21 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
     });
     // 下发的键集合同确认前：id 只给列表项当 React key（#1543），不带
     // closedAt、整条 Claim 或各方 id。#1595 起多 displayStatus（显示用的
-    // 状态）和 canConfirm（是否带确认按钮）两个派生字段。
+    // 状态）和 canConfirm（是否带确认按钮）两个派生字段；#1978 起再多
+    // dispute（closed 的这条没有 Dispute，null）与 canRaiseDispute
+    //（closed 不在可争议的状态，false）。
     expect(warranty!.claims[0]).toMatchObject({
       displayStatus: "closed",
       canConfirm: false,
+      dispute: null,
+      canRaiseDispute: false,
     });
     expect(Object.keys(warranty!.claims[0]!).sort()).toEqual([
       "canConfirm",
+      "canRaiseDispute",
       "descriptionText",
       "displayStatus",
+      "dispute",
       "id",
       "raisedAtText",
       "status",
@@ -9279,6 +9514,628 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
   });
 });
 
+// ---------------------------------------------------------------------------
+// 质保期 Dispute（#1978，#1335 拆 1/2）：Requester 在详情页的质保卡里对
+// refused / timedOut、还在质保期内、还没有 Dispute 的 Claim 发起 Dispute
+//（说明 + 0–5 张照片），交 Operator 裁决。失败路径逐条断言 Dispute 没有
+// 落库（直读 store，不经过路由）。
+// ---------------------------------------------------------------------------
+describe("/requester/jobs/:jobId action：发起质保期 Dispute（#1978）", () => {
+  const STATEMENT = "Still leaking after the repair visit";
+  const disputeFields = (claimId: string) => ({
+    intent: "raiseWarrantyDispute",
+    claimId,
+    statement: STATEMENT,
+  });
+  const CONFLICT = {
+    status: 409,
+    body: { conflict: true, intent: "raiseWarrantyDispute" },
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** store 里这张 Claim 的 Dispute（没有是 undefined）。 */
+  function disputeOf(claimId: string) {
+    return workerRouteState.warrantyClaimStore?.getDisputeByClaim(claimId);
+  }
+
+  /** 已验收（30 天质保）+ 一张 refused 的 Claim + requester-1 的会话；
+   *  调用起系统时间 = fake clock（写法同发起 Claim 的
+   *  seedAcceptedWithCookie）。 */
+  async function seedRefusedWithCookie() {
+    const routes = await loadRoutes();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const { job, assignment } = await seedAcceptedJob(routes.marketplace);
+    const claim = await routes.warrantyClaims.raise(
+      "requester-1",
+      assignment.id,
+      { text: "Tap in the kitchen is still dripping", lang: "en" },
+    );
+    await routes.warrantyClaims.refuse("worker-1", claim.id);
+    const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
+    return { ...routes, job, assignment, claim, cookie };
+  }
+
+  it("refused 的 Claim 发起：302 回本页，Dispute 落库（说明记原文与界面语言、0 张照片）、Claim 状态与账本不变；loader 随后下发 pending 的 Dispute、收起表单", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+
+    // 发起前：canRaiseDispute 为 true、还没有 Dispute。
+    expect(
+      await loadWarranty(requesterJobDetail, job.id, cookie),
+    ).toMatchObject({
+      claims: [
+        { id: claim.id, status: "refused", dispute: null, canRaiseDispute: true },
+      ],
+    });
+    const ledgerBefore = await jobLedger(job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}`,
+    );
+
+    const dispute = await disputeOf(claim.id);
+    expect(dispute).toMatchObject({
+      claimId: claim.id,
+      assignmentId: claim.assignmentId,
+      jobId: job.id,
+      raisedBy: "requester-1",
+      statement: { text: STATEMENT, lang: "en" },
+      photoRefs: [],
+    });
+    // 发起不改 Claim 状态、不动账本（#432 决定 2A）。
+    expect(
+      (await workerRouteState.warrantyClaimStore!.get(claim.id))?.status,
+    ).toBe("refused");
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+
+    // loader：这张 Claim 带上 pending 的 Dispute、canRaiseDispute 变
+    // false；Claim 的键集合不变（不下发整条 Dispute 记录）。
+    const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(warranty!.claims[0]).toMatchObject({
+      id: claim.id,
+      status: "refused",
+      dispute: { pending: true },
+      canRaiseDispute: false,
+    });
+    expect(Object.keys(warranty!.claims[0]!).sort()).toEqual([
+      "canConfirm",
+      "canRaiseDispute",
+      "descriptionText",
+      "displayStatus",
+      "dispute",
+      "id",
+      "raisedAtText",
+      "status",
+    ]);
+  });
+
+  it("Dispute 已裁决（resolvedAt 有值）：loader 下发 pending=false、不再带「发起 Dispute」表单（#1978）", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+    const raised = await requesterJobDetail.action(
+      formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect((raised as Response).status).toBe(302);
+
+    // 裁决入口由后续子票接上（#1337）；这里把已落库的 Dispute 读出来、
+    // 补上 resolvedAt 再交给 loader，锁定「pending 按 resolvedAt 判断」。
+    const store = workerRouteState.warrantyClaimStore!;
+    const rows = await store.listDisputesByAssignment(claim.assignmentId);
+    expect(rows).toHaveLength(1);
+    vi.spyOn(store, "listDisputesByAssignment").mockResolvedValue(
+      rows.map(({ dispute, claim: row }) => ({
+        dispute: { ...dispute, resolvedAt: new Date() },
+        claim: row,
+      })),
+    );
+
+    const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(warranty!.claims).toHaveLength(1);
+    expect(warranty!.claims[0]).toMatchObject({
+      id: claim.id,
+      status: "refused",
+      dispute: { pending: false },
+      canRaiseDispute: false,
+    });
+  });
+
+  it("界面语言是 zh-CN 时发起：Dispute 说明记的原文语言是 zh-CN", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+    const zhCookie = `${cookie}; ${await serializeLangCookie("zh-CN")}`;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "raiseWarrantyDispute", claimId: claim.id, statement: "修完还在漏水" },
+        { Cookie: zhCookie },
+      ),
+    );
+    expect((result as Response).status).toBe(302);
+    expect(await disputeOf(claim.id)).toMatchObject({
+      statement: { text: "修完还在漏水", lang: "zh-CN" },
+    });
+  });
+
+  it("带一张照片：302，Dispute 记下照片 ref（put 在 Core 里做，路由不碰 photo-store）", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+    const fd = new FormData();
+    fd.set("intent", "raiseWarrantyDispute");
+    fd.set("claimId", claim.id);
+    fd.set("statement", STATEMENT);
+    fd.append(
+      "photos",
+      new File([new Uint8Array([1, 2, 3])], "leak.jpg", { type: "image/jpeg" }),
+    );
+
+    const result = await runAction(
+      requesterJobDetail,
+      multipartActionArgs(job.id, fd, { Cookie: cookie }),
+    );
+    expect(result.status).toBe(302);
+    const dispute = await disputeOf(claim.id);
+    expect(dispute?.photoRefs).toHaveLength(1);
+    expect(dispute?.photoRefs[0]).toMatch(/^photo-/);
+  });
+
+  it("跨站 POST（外站 Origin）：403，不落库", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+
+    const outcome = await runAction(
+      requesterJobDetail,
+      formActionArgs(job.id, disputeFields(claim.id), {
+        Cookie: cookie,
+        Origin: "https://evil.example",
+      }),
+    );
+    expect(outcome.status).toBe(403);
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  it.each(["worker-1", "operator-1"] as const)(
+    "%s 提交（页面请求与 .data 请求）：403，不落库",
+    async (userId) => {
+      const { requesterJobDetail, job, claim } = await seedRefusedWithCookie();
+      const cookie = await commitLoginFor(userId);
+      const dataUrl = `http://x/requester/jobs/${job.id}.data`;
+
+      expect(
+        (
+          await runAction(
+            requesterJobDetail,
+            formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await runAction(
+            requesterJobDetail,
+            formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }, dataUrl),
+          )
+        ).status,
+      ).toBe(403);
+      expect(await disputeOf(claim.id)).toBeUndefined();
+    },
+  );
+
+  it("别的 Requester 提交：404（与 loader 同一个门），不落库、响应不带说明", async () => {
+    const { requesterJobDetail, job, claim } = await seedRefusedWithCookie();
+    const cookie = await commitLoginFor("requester-2", {
+      phone: "+64210000009",
+      role: "requester",
+    });
+
+    const outcome = await runAction(
+      requesterJobDetail,
+      formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect(outcome.status).toBe(404);
+    expect(JSON.stringify(outcome.body ?? {})).not.toContain("Still leaking");
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  it("本人另一张单的 claimId 提交到这张单：404，不落库（表单只作用于本单）", async () => {
+    const { requesterJobDetail, marketplace, claim, cookie } =
+      await seedRefusedWithCookie();
+    const { job: otherJob } = await seedAcceptedJob(marketplace);
+
+    const outcome = await runAction(
+      requesterJobDetail,
+      formActionArgs(otherJob.id, disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect(outcome.status).toBe(404);
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  it("别的 Requester 在自己的单上提交本单 Claim 的 claimId：404，不落库", async () => {
+    const { requesterJobDetail, marketplace, claim } =
+      await seedRefusedWithCookie();
+    const cookie = await commitLoginFor("requester-2", {
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const { job: ownJob } = await seedAcceptedJob(marketplace, "requester-2");
+
+    const outcome = await runAction(
+      requesterJobDetail,
+      formActionArgs(ownJob.id, disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect(outcome.status).toBe(404);
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  it("不存在的 Job：404，不落库", async () => {
+    const { requesterJobDetail, claim, cookie } = await seedRefusedWithCookie();
+
+    const outcome = await runAction(
+      requesterJobDetail,
+      formActionArgs("nonexistent", disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect(outcome.status).toBe(404);
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  describe.each([
+    ["控制字符", controlChars],
+    ["反斜杠与斜杠", slashBackslash],
+    ["非 ASCII 近形字符", nonAsciiLookalikes],
+    ["空串与超长", emptyAndLong],
+  ] as const)("claimId 过恶意输入用例集：%s", (_, cases) => {
+    it.each([...cases])("$label：404（形状不合法按不存在拒），不落库", async ({ value }) => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedRefusedWithCookie();
+
+      const outcome = await runAction(
+        requesterJobDetail,
+        formActionArgs(
+          job.id,
+          { intent: "raiseWarrantyDispute", claimId: value, statement: STATEMENT },
+          { Cookie: cookie },
+        ),
+      );
+      expect(outcome.status).toBe(404);
+      // 真实的那张 Claim 没有被写进 Dispute。
+      expect(await disputeOf(claim.id)).toBeUndefined();
+    });
+  });
+
+  it("claimId 是文件条目（multipart 的 File）、缺失、重复字段：都是 404，不落库", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+    const post = async (setClaimId: (fd: FormData) => void) => {
+      const fd = new FormData();
+      fd.set("intent", "raiseWarrantyDispute");
+      fd.set("statement", STATEMENT);
+      setClaimId(fd);
+      return runAction(
+        requesterJobDetail,
+        multipartActionArgs(job.id, fd, { Cookie: cookie }),
+      );
+    };
+
+    expect(
+      (
+        await post((fd) =>
+          fd.set("claimId", new File(["c1"], "c.txt", { type: "text/plain" })),
+        )
+      ).status,
+    ).toBe(404);
+    expect((await post(() => {})).status).toBe(404);
+    // 恰好一个字符串才算数：重复字段（getAll 有两个）同样拒。
+    expect(
+      (
+        await post((fd) => {
+          fd.set("claimId", claim.id);
+          fd.append("claimId", claim.id);
+        })
+      ).status,
+    ).toBe(404);
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  describe.each([
+    ["控制字符", controlChars],
+    ["反斜杠与斜杠", slashBackslash],
+    ["协议与 @", protocolAndAt],
+    ["非 ASCII 近形字符", nonAsciiLookalikes],
+    ["空串与超长", emptyAndLong],
+  ] as const)("说明字段过恶意输入用例集：%s", (_, cases) => {
+    it.each([...cases])(
+      "$label：返回字段错误或按普通文本落库，不 500",
+      async ({ value }) => {
+        const { requesterJobDetail, job, claim, cookie } =
+          await seedRefusedWithCookie();
+
+        const outcome = await runAction(
+          requesterJobDetail,
+          formActionArgs(
+            job.id,
+            { intent: "raiseWarrantyDispute", claimId: claim.id, statement: value },
+            { Cookie: cookie },
+          ),
+        );
+        // 路由没先挡时 Core 的 validateDisputeRaiseInput 抛普通 Error
+        //（500）：这里必须不是 500。
+        expect(outcome.status).not.toBe(500);
+        const dispute = await disputeOf(claim.id);
+        if (outcome.status === 400) {
+          // 400 只带固定错误码：不回显提交的说明。
+          const body = outcome.body as {
+            fieldErrors: { disputeStatement: string };
+          };
+          expect(body).toEqual({
+            fieldErrors: { disputeStatement: expect.any(String) },
+          });
+          expect(["required", "invalidCharacters", "tooLong"]).toContain(
+            body.fieldErrors.disputeStatement,
+          );
+          if (value.trim() !== "") {
+            expect(JSON.stringify(outcome.body)).not.toContain(value.trim());
+          }
+          expect(dispute).toBeUndefined();
+          return;
+        }
+        // 普通文本（斜杠、协议、@、近形字符）：302，原样（trim 后）落库；
+        // 说明可以分行，CR / CRLF 先归一成 LF（#1328 / #1374）。
+        expect(outcome.status).toBe(302);
+        expect(dispute).toMatchObject({
+          statement: { text: value.trim().replace(/\r\n?/g, "\n") },
+        });
+      },
+    );
+  });
+
+  it("说明缺失或是文件条目（multipart 的 File）：400 required，不落库", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+    const post = async (setStatement: (fd: FormData) => void) => {
+      const fd = new FormData();
+      fd.set("intent", "raiseWarrantyDispute");
+      fd.set("claimId", claim.id);
+      setStatement(fd);
+      return runAction(
+        requesterJobDetail,
+        multipartActionArgs(job.id, fd, { Cookie: cookie }),
+      );
+    };
+
+    expect((await post(() => {})).status).toBe(400);
+    const withFile = await post((fd) =>
+      fd.set("statement", new File(["not a statement"], "s.txt", { type: "text/plain" })),
+    );
+    expect(withFile).toEqual({
+      status: 400,
+      body: { fieldErrors: { disputeStatement: "required" } },
+    });
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  it("照片字段的错误：字符串条目 400 invalid、超过 5 张 400 tooMany，都不落库", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+    const postWithPhotos = async (photos: FormDataEntryValue[]) => {
+      const fd = new FormData();
+      fd.set("intent", "raiseWarrantyDispute");
+      fd.set("claimId", claim.id);
+      fd.set("statement", STATEMENT);
+      for (const photo of photos) {
+        fd.append("photos", photo);
+      }
+      return runAction(
+        requesterJobDetail,
+        multipartActionArgs(job.id, fd, { Cookie: cookie }),
+      );
+    };
+    const file = () => new File([new Uint8Array([1])], "a.jpg", { type: "image/jpeg" });
+
+    expect(
+      await postWithPhotos(["tampered-string", file()]),
+    ).toEqual({ status: 400, body: { fieldErrors: { disputePhoto: "invalid" } } });
+    expect(
+      await postWithPhotos(Array.from({ length: 6 }, file)),
+    ).toEqual({ status: 400, body: { fieldErrors: { disputePhoto: "tooMany" } } });
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  /** 已验收（30 天质保）+ requester-1 的会话（不带 Claim：open /
+   *  timedOut 的冲突用例自己发起并推状态）。 */
+  async function seedAcceptedWithCookie() {
+    const routes = await loadRoutes();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const { job, assignment } = await seedAcceptedJob(routes.marketplace);
+    const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
+    return { ...routes, job, assignment, cookie };
+  }
+
+  it("Claim 还没被拒（open）：409 冲突，不落库", async () => {
+    const { requesterJobDetail, warrantyClaims, job, assignment, cookie } =
+      await seedAcceptedWithCookie();
+    const claim = await warrantyClaims.raise("requester-1", assignment.id, {
+      text: "Tap in the kitchen is still dripping",
+      lang: "en",
+    });
+
+    // 对照：open 时 loader 不给发起表单。
+    expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
+      claims: [{ id: claim.id, status: "open", canRaiseDispute: false }],
+    });
+    expect(
+      await runAction(
+        requesterJobDetail,
+        formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+      ),
+    ).toEqual(CONFLICT);
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  it("质保期外（时钟推过到期日）：409 冲突，不落库；loader 收起表单", async () => {
+    const routes = await loadRoutes();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const { job, assignment } = await seedAcceptedJob(routes.marketplace);
+    const claim = await routes.warrantyClaims.raise("requester-1", assignment.id, {
+      text: "Tap in the kitchen is still dripping",
+      lang: "en",
+    });
+    await routes.warrantyClaims.refuse("worker-1", claim.id);
+    // general-repair 快照 30 天质保：推 31 天，到期次日的 NZ 00:00 已过。
+    // 会话有时效：过了期再登录，免得先被登出（302 去登录页）。
+    workerRouteState.clock!.advance(31 * 24 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
+    const { requesterJobDetail } = routes;
+
+    expect(
+      await runAction(
+        requesterJobDetail,
+        formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+      ),
+    ).toEqual(CONFLICT);
+    expect(await disputeOf(claim.id)).toBeUndefined();
+    expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
+      claims: [{ id: claim.id, canRaiseDispute: false }],
+    });
+  });
+
+  it("已有 Dispute（重复发起）：409 冲突，原记录不被改写", async () => {
+    const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
+      await seedRefusedWithCookie();
+    await warrantyClaims.raiseDispute("requester-1", claim.id, {
+      statement: { text: "First dispute", lang: "en" },
+      photos: [],
+    });
+    const raisedAt = (await disputeOf(claim.id))?.raisedAt;
+    // 拨动时钟：重复发起若落到 Core，raisedAt 会被改写成别的时刻。
+    workerRouteState.clock!.advance(60_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+
+    expect(
+      await runAction(
+        requesterJobDetail,
+        formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+      ),
+    ).toEqual(CONFLICT);
+    const dispute = await disputeOf(claim.id);
+    expect(dispute?.statement).toEqual({ text: "First dispute", lang: "en" });
+    expect(dispute?.raisedAt).toEqual(raisedAt);
+  });
+
+  it("timedOut 的 Claim 发起：302（超时与被拒一样可争议），Dispute 落库", async () => {
+    const { requesterJobDetail, warrantyClaims, job, assignment, cookie } =
+      await seedAcceptedWithCookie();
+    const claim = await warrantyClaims.raise("requester-1", assignment.id, {
+      text: "Tap in the kitchen is still dripping",
+      lang: "en",
+    });
+    // 5 个工作日超时规则（warrantyClaimTimeoutRule）推到点的那次写入：
+    // 同一个前置状态（open）与同一组字段，直接走 store 的条件更新。
+    await workerRouteState.warrantyClaimStore!.transition(
+      claim.id,
+      ["open"],
+      { status: "timedOut", closedAt: workerRouteState.clock!.now() },
+    );
+    expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
+      claims: [{ id: claim.id, status: "timedOut", canRaiseDispute: true }],
+    });
+
+    expect(
+      (
+        await runAction(
+          requesterJobDetail,
+          formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+        )
+      ).status,
+    ).toBe(302);
+    expect(await disputeOf(claim.id)).toMatchObject({
+      claimId: claim.id,
+      raisedBy: "requester-1",
+    });
+  });
+
+  describe("Organization 的单（ADR 0007）", () => {
+    /** 造 Organization（requester-1 当 admin）与 requester-2，并在
+     * Organization 名下验收一张单、发起并拒绝一张 Claim；member 为
+     * false 时不加 requester-2。 */
+    async function seedOrgRefused(member: boolean) {
+      const routes = await loadRoutes();
+      const repo = workerRouteState.repo!;
+      await seedWorkerRouteUsers(repo);
+      await repo.createUser({
+        id: "requester-2",
+        phone: "+64210000009",
+        role: "requester",
+      });
+      const org = await seedOrganization(repo);
+      if (member) {
+        await repo.addOrganizationMember({
+          orgId: org.id,
+          userId: "requester-2",
+          role: "member",
+        });
+      }
+      const { job, assignment } = await seedEvidenceSubmitted(routes.marketplace, org.id);
+      await routes.marketplace.accept(org.id, assignment.id);
+      const claim = await routes.warrantyClaims.raise(org.id, assignment.id, {
+        text: "Tap in the kitchen is still dripping",
+        lang: "en",
+      });
+      await routes.warrantyClaims.refuse("worker-1", claim.id);
+      const cookie = await routes.commitLogin(new Request("http://x/"), "requester-2");
+      return { ...routes, org, job, claim, cookie };
+    }
+
+    it("Member 代发：302，Dispute 的 raisedBy 是 orgId（以 Organization 名义）", async () => {
+      const { requesterJobDetail, org, job, claim, cookie } =
+        await seedOrgRefused(true);
+
+      expect(
+        (
+          await runAction(
+            requesterJobDetail,
+            formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+          )
+        ).status,
+      ).toBe(302);
+      expect(await disputeOf(claim.id)).toMatchObject({
+        raisedBy: org.id,
+        statement: { text: STATEMENT },
+      });
+      // 区块里这张 Claim 也带上 pending 的 Dispute（Member 打开同一页）。
+      expect(await loadWarranty(requesterJobDetail, job.id, cookie)).toMatchObject({
+        claims: [{ id: claim.id, dispute: { pending: true }, canRaiseDispute: false }],
+      });
+    });
+
+    it("非成员提交：404，不落库", async () => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedOrgRefused(false);
+
+      expect(
+        (
+          await runAction(
+            requesterJobDetail,
+            formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+          )
+        ).status,
+      ).toBe(404);
+      expect(await disputeOf(claim.id)).toBeUndefined();
+    });
+  });
+});
+
 describe("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
   it("未验收的 Job（evidenceSubmitted）：warranty 为 null（不显示区块）", async () => {
     const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
@@ -9583,7 +10440,8 @@ describe("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）
     expect(withSix.claimTexts).toEqual(["Viewed job's claim"]);
     expect(storeCounted.calls).toEqual(withOne.store);
     expect(repoCounted.calls).toEqual(withOne.repo);
-    expect(storeCounted.calls).toEqual({ listByAssignment: 1 });
+    // #1978 起区块还查 Dispute：同样按 assignment 一次查回。
+    expect(storeCounted.calls).toEqual({ listByAssignment: 1, listDisputesByAssignment: 1 });
   });
 
   // #1543 验收标准 3：Claim 数量变多的是「这一单自己的」——1 张（未结束）
@@ -9652,7 +10510,7 @@ describe("/requester/jobs/:jobId loader：质保区块的查库次数（#1542）
     ]);
     expect(storeCounted.calls).toEqual(withOne.store);
     expect(repoCounted.calls).toEqual(withOne.repo);
-    expect(storeCounted.calls).toEqual({ listByAssignment: 1 });
+    expect(storeCounted.calls).toEqual({ listByAssignment: 1, listDisputesByAssignment: 1 });
   });
 });
 

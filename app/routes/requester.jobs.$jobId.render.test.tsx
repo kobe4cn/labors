@@ -59,6 +59,9 @@ const DETAIL_BASE = {
     refundCents: number;
     callOutFeeCents: number;
     serviceFeeCents: number;
+    // #1876 loader 新增：按网关结果拆的已退 / 处理中两格。
+    refundedCents: number;
+    processingCents: number;
   } | null,
   // #695 拆 4d-4 loader 新增：发布时金额卡（只有 Grab 前取消的单非
   // null；到点过期、Grab 后取消都是 null）。
@@ -71,7 +74,9 @@ const DETAIL_BASE = {
   // abandonedAfterStart = 开工后 Abandonment 过期（才显示退款提示）。
   jobId: "job-1",
   canRepublish: false,
-  abandonedAfterStart: false,
+  // #1876 loader 改形状：null 是没有开工后放弃；processing = 放弃退款
+  // 还有在途（显示处理中文案），false = 已退完（恢复「已退回」文案）。
+  abandonedAfterStart: null as { processing: boolean } | null,
   // #1482 loader 新增：本人待付款的单的「去付款」入口（canPay =
   // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
   // false），按钮在价格卡里。
@@ -136,7 +141,9 @@ type RejectionView = {
 
 /** #1542 loader 下发的质保区块：endsOnText 是已格式化的到期日；canRaise
  * = 在质保期内且没有未结束的 Claim；claims 是这个 Assignment 的全部
- *  Claim，按发起时间倒序（#1543）。 */
+ *  Claim，按发起时间倒序（#1543）。#1978 起每张还带这张 Claim 的质保期
+ *  Dispute 状态（无记录是 null）与 canRaiseDispute（refused / timedOut、
+ *  期内、还没有 Dispute）。 */
 type WarrantyView = {
   endsOnText: string;
   canRaise: boolean;
@@ -148,6 +155,8 @@ type WarrantyView = {
     status: WarrantyClaimStatus;
     displayStatus: WarrantyClaimStatus | "reassignedRepairSubmitted";
     canConfirm: boolean;
+    dispute: { pending: boolean } | null;
+    canRaiseDispute: boolean;
   }[];
 };
 
@@ -243,6 +252,10 @@ type DetailActionData =
   // #1583 确认返修完成：409 只有一种（这张 Claim 已不是「已提交返修」），
   // 不带 reason。
   | { conflict: true; intent: "confirmWarrantyRepair" }
+  // #1978 发起质保期 Dispute：409 只有一种（这张 Claim 已不可争议），
+  // 400 只有说明 / 照片的错误码。
+  | { conflict: true; intent: "raiseWarrantyDispute" }
+  | { fieldErrors: { disputeStatement?: string; disputePhoto?: string } }
   | { fieldErrors: { description: string } };
 
 function renderDetail(
@@ -2063,6 +2076,9 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
         refundCents: 2000,
         callOutFeeCents: 8000,
         serviceFeeCents: 530,
+        // 网关已退整笔：显示已退行（#1876 两格）。
+        refundedCents: 2000,
+        processingCents: 0,
       },
     });
 
@@ -2098,6 +2114,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
         refundCents: 12000,
         callOutFeeCents: 0,
         serviceFeeCents: 630,
+        refundedCents: 12000,
+        processingCents: 0,
       },
     });
 
@@ -2120,6 +2138,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
         refundCents: 10510,
         callOutFeeCents: 4000,
         serviceFeeCents: 756,
+        refundedCents: 10510,
+        processingCents: 0,
       },
     });
 
@@ -2143,6 +2163,127 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(callOutRow).not.toContain("NZ$105.10");
   });
 
+  // #1876（#1852 拆 5）：退回的 Job 价格按网关结果拆两行——处理中行在
+  // 网关退款派发前显示，不说「refunded」；三种状态各有用例。
+  it("Grab 后取消、退款还在处理中：显示处理中行，不出现「Job price refunded」（#1876）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 12000,
+        callOutFeeCents: 0,
+        serviceFeeCents: 630,
+        refundedCents: 0,
+        processingCents: 12000,
+      },
+    });
+
+    // 处理中行（标签 + 应退金额同行）在金额卡里。
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    expect(card).toContain("Job price refund processing");
+    expect(card).toContain("NZ$120.00");
+    // 网关没退：处理中时不出现「refunded」字样的行（票面验收标准 1）。
+    expect(card).not.toContain("Job price refunded");
+    // 整页（含取消确认块等）也不出现整词「Refunded」的退款行标签。
+    expect(html).not.toContain("Job price refunded");
+  });
+
+  it("Grab 后取消、网关已退：按实际退款金额显示已退行（#1876）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 12000,
+        callOutFeeCents: 0,
+        serviceFeeCents: 630,
+        refundedCents: 12000,
+        processingCents: 0,
+      },
+    });
+
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    expect(card).toContain("Job price refunded");
+    expect(card).toContain("NZ$120.00");
+    // 全部退完：处理中行不出现。
+    expect(card).not.toContain("Job price refund processing");
+  });
+
+  it("Grab 后取消、部分退款（shortfall）：已退与处理中两行分开、金额各归各行（#1876）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 12000,
+        callOutFeeCents: 0,
+        serviceFeeCents: 630,
+        refundedCents: 9000,
+        processingCents: 3000,
+      },
+    });
+
+    // 两行都在；按行断言金额不串行（NZ$90 已退行、NZ$30 处理中行）。
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    const rows =
+      card!.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g) ??
+      [];
+    const refundedRow = rows.find((row) =>
+      row.includes("Job price refunded"),
+    );
+    expect(refundedRow).toBeDefined();
+    expect(refundedRow).toContain("NZ$90.00");
+    expect(refundedRow).not.toContain("NZ$30.00");
+    const processingRow = rows.find((row) =>
+      row.includes("Job price refund processing"),
+    );
+    expect(processingRow).toBeDefined();
+    expect(processingRow).toContain("NZ$30.00");
+    expect(processingRow).not.toContain("NZ$90.00");
+  });
+
+  // Call-out Fee ≥ 托管净额时账本里没有 "Refund" 分录，两格都是 0：
+  // 照现状只显示一行 NZ$0.00 的已退行，不撑出处理中行（#1876）。
+  it("Grab 后取消、没有退款分录（两格都是 0）：只显示 NZ$0.00 已退行，没有处理中行（#1876）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 0,
+        callOutFeeCents: 12000,
+        serviceFeeCents: 630,
+        refundedCents: 0,
+        processingCents: 0,
+      },
+    });
+
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    const refundedRow = card!.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g)
+      ?.find((row) => row.includes("Job price refunded"));
+    // 去掉 `processingCents === 0` 的回落条件这一行就消失，断言会红。
+    expect(refundedRow).toBeDefined();
+    expect(refundedRow).toContain("NZ$0.00");
+    expect(card).not.toContain("Job price refund processing");
+  });
+
   it("已取消且没有已批准 Variation：不渲染 PriceBreakdown 卡，页面上没有空卡（#1065 拆 2，#894）", () => {
     const html = renderDetail({
       ...DETAIL,
@@ -2154,6 +2295,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
         refundCents: 10510,
         callOutFeeCents: 4000,
         serviceFeeCents: 756,
+        refundedCents: 10510,
+        processingCents: 0,
       },
     });
 
@@ -2332,6 +2475,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
           refundCents: 2000,
           callOutFeeCents: 8000,
           serviceFeeCents: 530,
+          refundedCents: 2000,
+          processingCents: 0,
         },
       },
       "zh-CN",
@@ -2541,6 +2686,8 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
         refundCents: 10500,
         callOutFeeCents: 4000,
         serviceFeeCents: 1025,
+        refundedCents: 10500,
+        processingCents: 0,
       },
     });
 
@@ -3224,6 +3371,9 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
   // 票面提示文案（requester.jobDetail.republish.hint，撇号转义后断言）。
   const HINT_EN =
     "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.";
+  // 网关退款还没派发（或只退了部分）时的处理中文案（#1876）。
+  const HINT_PROCESSING_EN =
+    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.";
 
   it("开工后 Abandonment 过期：显示退款提示和「Re-publish this job」链接，href 带 ?from=", () => {
     const html = renderDetail({
@@ -3232,7 +3382,8 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: true,
-      abandonedAfterStart: true,
+      // 网关已退完（processing false）：显示现有「已退回」文案（#1876）。
+      abandonedAfterStart: { processing: false },
     });
 
     // 提示按 <p> 元素断言完整文案（#1101：不在整页里搜子串），且只有一处。
@@ -3249,13 +3400,14 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: true,
-      abandonedAfterStart: false,
+      abandonedAfterStart: null,
     });
 
     // 先断言链接存在（#1101：否定断言前目标要先存在）。
     expect(html).toContain('href="/requester/jobs/new?from=job-1"');
     expect(textsOf(html, "a")).toContain("Re-publish this job");
     expect(textsOf(html, "p")).not.toContain(HINT_EN);
+    expect(textsOf(html, "p")).not.toContain(HINT_PROCESSING_EN);
     expect(html).not.toContain("Service Fee is not refunded");
   });
 
@@ -3266,7 +3418,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: false,
-      abandonedAfterStart: true,
+      abandonedAfterStart: { processing: false },
     });
 
     // 提示还在（Member 也该知道钱退了），链接不能出现——发布页不预填，
@@ -3285,7 +3437,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: true,
-      abandonedAfterStart: true,
+      abandonedAfterStart: { processing: false },
     });
 
     // 先断言这确实是开工后放弃过期的页面（提示恰好一处、链接在），
@@ -3296,18 +3448,42 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
     expect(html).not.toContain("NZ$6.30");
   });
 
-  it("进行中的单（canRepublish / abandonedAfterStart 都 false）：提示和链接都不出现", () => {
+  it("进行中的单（canRepublish false、abandonedAfterStart null）：提示和链接都不出现", () => {
     const html = renderDetail(DETAIL);
 
     expect(textsOf(html, "a")).not.toContain("Re-publish this job");
     expect(html).not.toContain("/requester/jobs/new?from=");
     expect(html).not.toContain("Service Fee is not refunded");
   });
+
+  // #1876：网关退款还没派发（或只退了部分）时提示处理中，不说「已退回」；
+  // 拍板（评论）：processingCents > 0 就用处理中文案。
+  it("开工后 Abandonment 过期、退款还在处理中：显示处理中文案，不说「has been refunded」", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "expired" as BadgeStatus,
+      canEdit: false,
+      canCancel: false,
+      canRepublish: true,
+      abandonedAfterStart: { processing: true },
+    });
+
+    // 处理中文案按 <p> 元素断言恰好一处；「已退回」的旧文案不出现。
+    expect(
+      textsOf(html, "p").filter((text) => text === HINT_PROCESSING_EN),
+    ).toHaveLength(1);
+    expect(textsOf(html, "p")).not.toContain(HINT_EN);
+    expect(html).not.toContain("has been refunded");
+    // 链接照旧（处理中的单也可以先重新发布）。
+    expect(html.match(/href="\/requester\/jobs\/new\?from=job-1"/g)).toHaveLength(1);
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () => {
   const HINT_ZH =
     "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布";
+  const HINT_PROCESSING_ZH =
+    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布";
 
   it("开工后 Abandonment 过期：中文提示与「重新发布」链接都在", () => {
     const html = renderDetail(
@@ -3317,7 +3493,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
         canEdit: false,
         canCancel: false,
         canRepublish: true,
-        abandonedAfterStart: true,
+        abandonedAfterStart: { processing: false },
       },
       "zh-CN",
     );
@@ -3327,6 +3503,25 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     expect(textsOf(html, "a")).toContain("重新发布");
     // 英文文案不出现（字典按语言取，不串）。
     expect(html).not.toContain("Re-publish this job");
+  });
+
+  // #1876：网关退款没派发时中文提示也是处理中的说法。
+  it("退款还在处理中：中文提示说「退款处理中」，不说「已退回」", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "expired" as BadgeStatus,
+        canEdit: false,
+        canCancel: false,
+        canRepublish: true,
+        abandonedAfterStart: { processing: true },
+      },
+      "zh-CN",
+    );
+
+    expect(textsOf(html, "p")).toContain(HINT_PROCESSING_ZH);
+    expect(textsOf(html, "p")).not.toContain(HINT_ZH);
+    expect(html).not.toContain("已退回");
   });
 });
 
@@ -3340,7 +3535,7 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     canEdit: false,
     canCancel: false,
     canRepublish: true,
-    abandonedAfterStart: false,
+    abandonedAfterStart: null,
     // 网关退款已派发（gateway_refunds 两条都有）：全部显示 Refunded（#1875）。
     refund: {
       jobPrice: { refundedCents: 12000, processingCents: 0 },
@@ -3583,6 +3778,14 @@ function hiddenValues(form: string, name: string): string[] {
   ].map((m) => m[0].match(/value="([^"]*)"/)?.[1] ?? "");
 }
 
+/** 发起质保期 Dispute 的表单片段（带 intent=raiseWarrantyDispute 隐藏域
+ *  的 <form>，#1978），按出现顺序；没有时为空数组。 */
+function disputeFormHtmls(html: string): string[] {
+  return [...html.matchAll(/<form[^>]*>[\s\S]*?<\/form>/g)]
+    .map((m) => m[0])
+    .filter((form) => form.includes('value="raiseWarrantyDispute"'));
+}
+
 /** 一条 Claim 停在 status（其余同 RAISED_CLAIM，#1583）：displayStatus 与
  *  canConfirm 按 loader 的算法给（#1595）——原 Worker 返修已提交的带确认
  *  按钮；另派的由调用方自己改写这两个字段。 */
@@ -3618,6 +3821,14 @@ function reassignedClaim(repairSubmitted: boolean): WarrantyView["claims"][numbe
 const CONFIRM_REPAIR = "Confirm repair is done";
 const CONFIRM_CONFLICT =
   "This Warranty Claim can't be confirmed right now. Refresh to see its latest status.";
+// 发起质保期 Dispute（#1978）：可争议 Claim 的表单文案与 409 冲突提示。
+const DISPUTE_STATEMENT_LABEL = "Describe what went wrong (required)";
+const DISPUTE_PHOTO_LABEL = "Add photos (optional, up to 5)";
+const DISPUTE_SUBMIT = "Raise a Dispute";
+const DISPUTE_PENDING =
+  "Dispute submitted, waiting for the Operator's decision";
+const DISPUTE_CONFLICT =
+  "This Warranty Claim can't be disputed right now. Refresh to see its latest status.";
 
 
 const WARRANTY_ENDS_ON = "9 Feb 2027";
@@ -3639,6 +3850,9 @@ const RAISED_CLAIM: WarrantyView = {
       status: "open",
       displayStatus: "open",
       canConfirm: false,
+      // open 不是可争议的状态（#1978），也没有 Dispute 记录。
+      dispute: null,
+      canRaiseDispute: false,
     },
   ],
 };
@@ -3653,6 +3867,9 @@ const CLOSED_CLAIM: WarrantyView["claims"][number] = {
   status: "closed",
   displayStatus: "closed",
   canConfirm: false,
+  // closed 同样不可争议、无记录（#1978）。
+  dispute: null,
+  canRaiseDispute: false,
 };
 const CLAIM_HISTORY: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
@@ -4153,6 +4370,193 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
       "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
     );
   });
+
+  // 发起质保期 Dispute（#1978，#1335 拆 1/2）：表单按 loader 算好的
+  // canRaiseDispute 出现在这条 Claim 里（refused / timedOut、期内、还没
+  // 有 Dispute），带 claimId 指明是哪一条。
+  it("refused 且 canRaiseDispute：这条 Claim 里出现发起 Dispute 表单（说明加照片），带这条的 claimId", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [claimWithStatus("refused", { canRaiseDispute: true })],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    // 先锁住 Claim 本身照常显示（被拒的状态名与说明），再断言表单。
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("Worker declined the repair");
+    expect(items.map(claimDescriptionOf)).toEqual([CLAIM_TEXT]);
+    const forms = disputeFormHtmls(html);
+    expect(forms).toHaveLength(1);
+    expect(hiddenValues(forms[0]!, "claimId")).toEqual(["claim-1"]);
+    // label 断言放在表单片段作用域：卡里还有发起 Claim 表单的 label
+    // （refused 已结束、不拦发起 Claim——canRaise 只看未结束的 Claim），
+    // 两个表单在同一张卡里共存，Dispute 表单自己恰好两个 label。
+    expect(textsOf(forms[0]!, "label")).toEqual([
+      DISPUTE_STATEMENT_LABEL,
+      DISPUTE_PHOTO_LABEL,
+    ]);
+    expect(textsOf(items[0]!, "button")).toEqual([DISPUTE_SUBMIT]);
+    // 说明可以分行（textarea），照片多选、只收图片。
+    expect(items[0]).toContain('name="statement"');
+    expect(items[0]).toMatch(/<textarea[^>]*name="statement"/);
+    expect(items[0]).toMatch(/type="file"[^>]*name="photos"|name="photos"[^>]*type="file"/);
+    expect(items[0]).toContain("multiple");
+    expect(items[0]).toContain('accept="image/*"');
+    // 发起 Claim 表单照常在卡里（同上），确认按钮不出现（Claim 停在 refused）。
+    expect(hasClaimForm(html)).toBe(true);
+    expect(confirmForms(html)).toBe(0);
+  });
+
+  it("timedOut 且 canRaiseDispute：同样出现发起 Dispute 表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [claimWithStatus("timedOut", { canRaiseDispute: true })],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(claimStatusOf(claimItems(cards[0]!)[0]!)).toBe(
+      "Warranty Claim timed out",
+    );
+    expect(disputeFormHtmls(html)).toHaveLength(1);
+    expect(textsOf(html, "button")).toContain(DISPUTE_SUBMIT);
+  });
+
+  it("不可争议的 Claim（canRaiseDispute false）：没有发起 Dispute 表单（已在历史里的 closed 与进行中的 open 都不出现）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: CLAIM_HISTORY,
+    });
+
+    expect(claimItems(warrantyCards(html, "Warranty")[0]!)).toHaveLength(2);
+    expect(disputeFormHtmls(html)).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain(DISPUTE_SUBMIT);
+  });
+
+  it("两张都可争议：两个发起 Dispute 表单各在自己的 Claim 里，claimId 分别是各自的 id", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          claimWithStatus("timedOut", { canRaiseDispute: true }),
+          claimWithStatus("refused", {
+            id: "claim-older",
+            canRaiseDispute: true,
+          }),
+        ],
+      },
+    });
+
+    const forms = disputeFormHtmls(html);
+    expect(forms).toHaveLength(2);
+    expect(forms.map((form) => hiddenValues(form, "claimId"))).toEqual([
+      ["claim-1"],
+      ["claim-older"],
+    ]);
+  });
+
+  it("已提交 Dispute（dispute.pending）：这条 Claim 显示「等待裁决」，表单消失", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          claimWithStatus("refused", {
+            dispute: { pending: true },
+            canRaiseDispute: false,
+          }),
+        ],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    // 先锁住 Claim 行仍唯一（有一条被拒的 Claim），再断言等待文案。
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("Worker declined the repair");
+    // textsOf 不反转义：等待文案里的撇号 SSR 输出成 &#x27;（同
+    // claimDescriptionOf 的还原写法）。
+    expect(
+      textsOf(items[0]!, "p").map((text) => text.replaceAll("&#x27;", "'")),
+    ).toContain(DISPUTE_PENDING);
+    // 有 Dispute 时 Claim 状态仍是 refused：不能再发起，表单消失。
+    expect(disputeFormHtmls(html)).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain(DISPUTE_SUBMIT);
+  });
+
+  it("已裁决的 Dispute（pending false）：既不显示等待裁决，也没有表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          claimWithStatus("refused", {
+            dispute: { pending: false },
+            canRaiseDispute: false,
+          }),
+        ],
+      },
+    });
+
+    expect(textsOf(html, "p")).not.toContain(DISPUTE_PENDING);
+    expect(disputeFormHtmls(html)).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain(DISPUTE_SUBMIT);
+  });
+
+  it("发起的 400（statement required）：说明字段下内联显示错误，说明框 aria-invalid、照片字段不带", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [claimWithStatus("refused", { canRaiseDispute: true })],
+        },
+      },
+      "en",
+      { fieldErrors: { disputeStatement: "required" } },
+    );
+
+    expect(html).toContain("Please describe what went wrong.");
+    expect(disputeFormHtmls(html)).toHaveLength(1);
+    // 只有说明框带 aria-invalid（照片字段没报错）。
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
+    expect(html.match(/<textarea[^>]*name="statement"[^>]*>/)?.[0]).toContain(
+      'aria-invalid="true"',
+    );
+  });
+
+  it("发起撞上状态变化（409）：页面只有 Dispute 专用的一条提示，不是确认或通用编辑冲突", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },
+      "en",
+      { conflict: true, intent: "raiseWarrantyDispute" },
+    );
+
+    expect(alertTexts(html)).toHaveLength(1);
+    expect(alertTexts(html)).toContain(DISPUTE_CONFLICT);
+    expect(alertTexts(html)).not.toContain(CONFIRM_CONFLICT);
+    expect(alertTexts(html)).not.toContain(
+      "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
+    );
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
@@ -4429,5 +4833,87 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
 
     expect(textsOf(html, "h2")).not.toContain("质保");
     expect(hasClaimForm(html)).toBe(false);
+  });
+
+  // 发起质保期 Dispute（#1978）：中文的表单文案、等待文案与 409 提示。
+  it("refused 且 canRaiseDispute：中文的发起 Dispute 表单（说明加照片）出现在这条 Claim 里，英文文案不出现", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [claimWithStatus("refused", { canRaiseDispute: true })],
+        },
+      },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const items = claimItems(card);
+    // 先锁住 Claim 行仍唯一（有一条被拒的 Claim），再断言表单。
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("工人拒绝返修");
+    const forms = disputeFormHtmls(html);
+    expect(forms).toHaveLength(1);
+    expect(hiddenValues(forms[0]!, "claimId")).toEqual(["claim-1"]);
+    // label 断言放在表单片段作用域：卡里还有发起 Claim 表单的 label
+    // （refused 已结束、不拦发起 Claim，两个表单同卡共存）。
+    expect(textsOf(forms[0]!, "label")).toEqual([
+      "写明分歧所在（必填）",
+      "添加照片（可选，最多 5 张）",
+    ]);
+    expect(textsOf(items[0]!, "button")).toEqual(["发起 Dispute"]);
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(html).not.toContain(DISPUTE_STATEMENT_LABEL);
+    expect(html).not.toContain(DISPUTE_SUBMIT);
+  });
+
+  it("已提交 Dispute（dispute.pending）：显示「已提交 Dispute，等待运营裁决」，表单消失", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [
+            claimWithStatus("refused", {
+              dispute: { pending: true },
+              canRaiseDispute: false,
+            }),
+          ],
+        },
+      },
+      "zh-CN",
+    );
+
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    expect(textsOf(items[0]!, "p")).toContain("已提交 Dispute，等待运营裁决");
+    expect(disputeFormHtmls(html)).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain("发起 Dispute");
+    // 英文等待文案不出现（字典按语言取，不串）。
+    expect(html).not.toContain(DISPUTE_PENDING);
+  });
+
+  it("发起撞上状态变化（409）：页面只有中文的 Dispute 专用提示，不是确认或通用编辑冲突", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },
+      "zh-CN",
+      { conflict: true, intent: "raiseWarrantyDispute" },
+    );
+
+    expect(alertTexts(html)).toHaveLength(1);
+    expect(alertTexts(html)).toContain(
+      "这张返修申请现在不能发起 Dispute，刷新后查看最新状态。",
+    );
+    expect(alertTexts(html)).not.toContain(
+      "这张返修申请现在不能确认，刷新后查看最新状态。",
+    );
+    expect(alertTexts(html)).not.toContain(DISPUTE_CONFLICT);
   });
 });

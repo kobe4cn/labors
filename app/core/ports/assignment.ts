@@ -263,8 +263,13 @@ export interface AssignmentRepository {
    * #854 起可选传 expectedPrice（Worker 看到的价格）：与 Job 当前
    * price 不等时抛 GrabRejectedError（code priceChanged），抛错回滚、
    * Job 保持 open、不建 Assignment——改价插不进「读到价格」和「占单」
-   * 之间。检查也在原子段里，顺序固定为 open → priceChanged → 重叠
-   * → 并发上限（契约用例锁定）；不传就不比价。
+   * 之间。检查也在原子段里，顺序固定为 open → banned → priceChanged
+   * → 重叠 → 并发上限（契约用例锁定）；不传就不比价。
+   * #1962（Ban 2b-1）起 open 之后还查 Ban：有生效中的 Ban（到期按
+   * 入参 at，expiresAt ≤ at 算已到期）就抛 GrabRejectedError（code
+   * banned）。与下 Ban 并发时按谁先提交来裁定：Grab 先提交、Ban 随后
+   * 生效，这单已有 Assignment、照常做完；Ban 先提交则 Grab 被拒——
+   * 不会出现「Ban 已生效、Grab 仍成功」。
    * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
    */
   claimJob(
