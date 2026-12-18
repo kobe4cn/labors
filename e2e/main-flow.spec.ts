@@ -2749,6 +2749,20 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
+  //（页面与 .data）。worker-1 上面已登录、已切回英文。
+  test("Worker 列表：worker-1 访问 /operator/workers 与 .data 都是 403（#2013）", async () => {
+    const page = workerPage!;
+    const response = await page.goto("/operator/workers");
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const dataResponse = await page.request.get(`${origin}/operator/workers.data`);
+    expect(dataResponse.status()).toBe(403);
+  });
+
   // #1319 / #1390：付款方式 action（intent=start / confirm / remove）的门禁，
   // 文档 POST 与页面实际发的 .data POST 都测。
   // - Worker：角色门禁在前，403。
@@ -4595,6 +4609,26 @@ test.describe.serial("主链路", () => {
       await login(page, "+64210000005", "/operator/categories");
     }
     await expectPaymentMethodPageForbidden(page, path);
+  });
+
+  // #2013（票面 Browser check）：Operator「Worker」只读列表。operator-2
+  //（general）沿用上面的会话；单跑时落在 /login 才补登录。断言 Worker 2
+  // 一行存在且唯一、状态未被 Ban，页面不下发手机号（ADR 0013）。
+  test("Worker 列表：operator-2（general）看到 Worker 2 未被 Ban，不下发手机号（#2013）", async () => {
+    const page = operatorPage!;
+    const response = await page.goto("/operator/workers");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/workers");
+    } else {
+      expect(response?.status()).toBe(200);
+    }
+    await expect(page.getByRole("heading", { name: "Workers", level: 1 })).toBeVisible();
+    const row = page.getByRole("row", { name: /^Worker 2\b/ });
+    await expect(row).toHaveCount(1);
+    await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
+    const html = await page.content();
+    expect(html).not.toContain(WORKER2_PHONE);
+    expect(html).not.toContain(WORKER2_PHONE.replace("+64", "0"));
   });
 
   // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
@@ -8930,6 +8964,18 @@ test.describe.serial("主链路", () => {
         .getByRole("navigation", { name: "Operator main navigation" })
         .getByRole("link", { name: "Credential review" }),
     ).toBeVisible();
+  });
+
+  // #2013（票面 Browser check）：财务 Operator（operator-1，#374 用例末已
+  // 登录）同样能打开 Worker 列表。
+  test("Worker 列表：operator-1（finance）同样看到 Worker 列表（#2013）", async () => {
+    const page = operatorPage!;
+    const response = await page.goto("/operator/workers");
+    expect(response?.status()).toBe(200);
+    await expect(page.getByRole("heading", { name: "Workers", level: 1 })).toBeVisible();
+    await expect(page.getByText("Finance", { exact: true })).toBeVisible();
+    await expect(page.getByRole("row", { name: /^Worker 1\b/ })).toHaveCount(1);
+    await expect(page.getByRole("row", { name: /^Worker 2\b/ })).toHaveCount(1);
   });
 
   // #376（历史行抽屉 + 页面执行的 Payout；原 #375 的执行打款并到这里）：
