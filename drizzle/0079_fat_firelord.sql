@@ -1,0 +1,1 @@
+ALTER TABLE "job_open_phases" ADD COLUMN "starts_at" timestamp with time zone;
