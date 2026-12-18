@@ -96,6 +96,7 @@ import {
   type NewWarrantyDispute,
   type NewWarrantyRepair,
   type WarrantyClaim,
+  type WarrantyDispute,
 } from "../core/warranty-claim";
 import { warrantyClaimStoreContract } from "../core/warranty-claim-contract";
 import { RECOVERY_STALE_MS, recoveryStaleRule } from "../core/recovery";
@@ -7724,6 +7725,153 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       amount: 8_000,
       jobId: raised.jobId,
     });
+  });
+
+  it("端到端 + 并发（#1337 拆 4c-1）：提交驳回裁决后两个连接同时财务确认，恰好一个成功，账本一条不多", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+    await claims.raiseDispute("r1", raised.id, {
+      statement: { text: "Refused but the tap still leaks.", lang: "en" },
+      photos: [],
+    });
+    const submitted = await claims.submitDisputeVerdict("op-1", raised.id, {
+      kind: "reject",
+    });
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const [first, second] = await Promise.all([
+        store.confirmDispute(submitted.id, {
+          confirmedBy: "op-finance-1",
+          resolvedAt: clock.now(),
+        }),
+        new PostgresWarrantyClaimStore(poolB).confirmDispute(submitted.id, {
+          confirmedBy: "op-finance-2",
+          resolvedAt: clock.now(),
+        }),
+      ]);
+      // 恰好一个拿到确认后的记录，另一个在行锁后重判条件得 0 行拿
+      // undefined（确认是终局动作，不存在第二次写入）
+      expect([first, second].filter((r) => r !== undefined)).toHaveLength(1);
+    } finally {
+      await poolB.end();
+    }
+
+    const stored = await store.getDisputeByClaim(raised.id);
+    const winner = stored?.confirmedBy;
+    expect(winner === "op-finance-1" || winner === "op-finance-2").toBe(true);
+    expect(stored?.submittedBy).toBe("op-1");
+    expect(stored?.resolvedAt).toBeInstanceOf(Date);
+    // 确认只留痕：账本一条不多（驳回结案不写账，验收标准 1）
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("「同一人」的判断在条件 UPDATE 里、不先读再写（#1337 拆 4c-1）：确认的 UPDATE 等行锁期间提交人被改成确认人本人，放行后重新判定，返回 undefined、确认留痕不动", async () => {
+    await seedContractAssignments();
+    const claim = await store.insert(claimOf("assignment-1"));
+    const refused = await store.transition(claim.id, ["open"], {
+      status: "refused",
+      respondedAt: CLAIM_NOW,
+    });
+    assert(refused !== undefined);
+    const dispute = await store.insertDispute({
+      claimId: refused.id,
+      assignmentId: "assignment-1",
+      jobId: `job-${"assignment-1"}`,
+      raisedBy: "requester-1",
+      raisedAt: CLAIM_NOW,
+      statement: { text: "Refused but the tap still leaks", lang: "en" },
+      photoRefs: [],
+    });
+    // 提交时是另一个人：先读再写的实现会按这份快照放行，等到行锁之后
+    // 照常写入确认。去掉 confirmDispute 的 where 里的 submitted_by <>
+    // confirmedBy（改成先 SELECT 再判断），这条用例变红。
+    await store.submitDisputeVerdict(dispute.id, {
+      kind: "reject",
+      submittedBy: "op-2",
+      submittedAt: CLAIM_NOW,
+    });
+    const ledger = new PostgresRepository(pool);
+    const ledgerBefore = await ledger.listLedgerEntries();
+    // 确认走独立的连接池并带 application_name：同库里可能还有别的用例
+    //（含并行 worker）的连接在等锁，按名字只数被测的这一条（写法照
+    // Job Dispute 的 #1608 验收标准 3 用例）。
+    const APP = "warranty-dispute-four-eyes";
+    const poolB = new Pool({
+      connectionString: pgTestUrl(),
+      max: 1,
+      application_name: APP,
+    });
+    const lockerPool = new Pool({ connectionString: pgTestUrl(), max: 1 });
+    type ConfirmOutcome =
+      | { ok: true; value: WarrantyDispute | undefined }
+      | { ok: false; error: unknown };
+    try {
+      const storeB = new PostgresWarrantyClaimStore(poolB);
+      // 预热连接（写法同 #247 的并发用例）：冷启动建连接的耗时会错开并发
+      await poolB.query("select 1");
+      const locker = await lockerPool.connect();
+      let outcome: Promise<ConfirmOutcome> | undefined;
+      let released = false;
+      try {
+        // 另一条连接把提交人改成确认人本人，先不提交：持有这一行的锁
+        await locker.query("BEGIN");
+        await locker.query(
+          "UPDATE warranty_disputes SET submitted_by = 'op-finance' WHERE id = $1",
+          [dispute.id],
+        );
+        outcome = storeB
+          .confirmDispute(dispute.id, {
+            confirmedBy: "op-finance",
+            resolvedAt: CLAIM_NOW,
+          })
+          .then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({ ok: false as const, error }),
+          );
+        // 确认的 UPDATE 卡在行锁上，才说明判断落在写入这一步
+        await vi.waitFor(async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE application_name = $1 AND wait_event_type = 'Lock'`,
+            [APP],
+          );
+          expect(rows[0].n).toBe(1);
+        }, { timeout: 5_000 });
+        await locker.query("COMMIT");
+        released = true;
+
+        // 放行后按改过的提交人重新判定：拒绝，什么都不写
+        expect(await outcome).toEqual({ ok: true, value: undefined });
+        const after = await store.getDisputeByClaim(refused.id);
+        expect(after?.submittedBy).toBe("op-finance");
+        expect(after?.confirmedBy).toBeUndefined();
+        expect(after?.resolvedAt).toBeUndefined();
+        expect(await ledger.listLedgerEntries()).toEqual(ledgerBefore);
+      } finally {
+        if (!released) {
+          await locker.query("ROLLBACK").catch(() => {});
+        }
+        locker.release();
+        // 行锁放开后确认才结束：不论成败都等它，不留悬空的事务
+        await outcome?.catch(() => {});
+      }
+    } finally {
+      await Promise.all([poolB.end(), lockerPool.end()]);
+    }
   });
 
   it("端到端 + 并发（#421）：同一 Assignment 两张 Claim 各 60.00 同时 guarantee，累计上限只放一个过，合计不超 Job 价格", async () => {

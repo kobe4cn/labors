@@ -4,8 +4,10 @@ import {
   desc,
   eq,
   inArray,
+  isNotNull,
   isNull,
   like,
+  ne,
   notExists,
   or,
   sql,
@@ -1009,5 +1011,52 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       )
       .returning();
     return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+  }
+
+  // 条件写入财务确认（#1337 拆 4c-1，确认即结案）：单条 UPDATE 只在已
+  // 提交、未结案且提交人 ≠ 确认人时命中（submitted_at IS NOT NULL、
+  // resolved_at IS NULL、submitted_by <> confirmed_by——submitted_by 为
+  // NULL 时 <> 是 NULL、同样 0 行，fail-closed）。并发下第二个确认先在
+  // Assignment 行锁上排队，放行后重判条件得 0 行，按 undefined 返回。
+  // 只写确认留痕：不动 Claim / Assignment、不写账本（写法同 submit 时
+  // 的注释：形状不对的 id 不碰数据库；refund 参数给下一张子票预留，
+  // 本票门面对 refund 裁决先拒，不会带进来）。
+  async confirmDispute(
+    disputeId: string,
+    confirm: { confirmedBy: string; resolvedAt: Date },
+    _refund?: { cap: GuaranteeCap },
+  ): Promise<WarrantyDispute | undefined> {
+    if (!isPlausibleId(disputeId)) return undefined;
+    return this.db.transaction(async (tx) => {
+      // 先锁 Claim 对应的 Assignment 行（照 transitionWithEntries）：
+      // 结案放行另派（assignRepair 也锁这行）与并发确认在同一把锁上
+      // 排队，谁先到谁先结案，后到的重判条件拿 0 行。
+      const disputeRows = await tx
+        .select({ assignmentId: schema.warrantyDisputes.assignmentId })
+        .from(schema.warrantyDisputes)
+        .where(eq(schema.warrantyDisputes.id, disputeId));
+      if (disputeRows[0] === undefined) return undefined;
+      await tx
+        .select({ id: schema.assignments.id })
+        .from(schema.assignments)
+        .where(eq(schema.assignments.id, disputeRows[0].assignmentId))
+        .for("update");
+      const rows = await tx
+        .update(schema.warrantyDisputes)
+        .set({
+          confirmedBy: confirm.confirmedBy,
+          resolvedAt: confirm.resolvedAt,
+        })
+        .where(
+          and(
+            eq(schema.warrantyDisputes.id, disputeId),
+            isNotNull(schema.warrantyDisputes.submittedAt),
+            isNull(schema.warrantyDisputes.resolvedAt),
+            ne(schema.warrantyDisputes.submittedBy, confirm.confirmedBy),
+          ),
+        )
+        .returning();
+      return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+    });
   }
 }
