@@ -1190,6 +1190,51 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
   });
 
+  // #2142 代理验收补充：action 带回的 echo 本身也要锁住——渲染单测直接
+  // 喂 actionData，action 回显未过白名单的原值时挡不住
+  it("400 带回显：退款加非法金额回显 refund 与金额原文；恶意种类回显 null；重复金额键回显空串（#2142 代理验收补充）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const badAmount = await route.action(
+      actionArgs(claimId, verdictForm({ amount: "<b>abc</b>" }), {
+        Cookie: cookie,
+      }),
+    );
+    expect((badAmount as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((badAmount as { data: unknown }).data).toEqual({
+      error: "amount",
+      echo: { kind: "refund", amount: "<b>abc</b>" },
+    });
+
+    const badKind = await route.action(
+      actionArgs(claimId, verdictForm({ kind: "refund\u0000", amount: "5" }), {
+        Cookie: cookie,
+      }),
+    );
+    expect((badKind as { data: unknown }).data).toEqual({
+      error: "kind",
+      echo: { kind: null, amount: "5" },
+    });
+
+    const duplicated = verdictForm({ amount: "5" });
+    duplicated.append("amount", "6");
+    const dupAmount = await route.action(
+      actionArgs(claimId, duplicated, { Cookie: cookie }),
+    );
+    expect((dupAmount as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((dupAmount as { data: unknown }).data).toEqual({
+      error: "amount",
+      echo: { kind: "refund", amount: "" },
+    });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
   it("intent 缺失、重复键、confirmVerdict（尚未进白名单）：400 种类字段错误，不写库", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedWarrantyDispute();
