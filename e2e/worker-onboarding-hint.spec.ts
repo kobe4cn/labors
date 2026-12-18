@@ -86,8 +86,7 @@ test("新 Worker 看到资料引导，填完资料后提示消失（#1535）", a
   await page.getByLabel("Service radius (km)").fill("5");
   await page.locator('input[name="categoryIds"]').first().check();
   const profileSave = page
-    .getByRole("heading", { name: "Service area", exact: true })
-    .locator("xpath=ancestor::form")
+    .getByRole("form", { name: "Service area", exact: true })
     .getByRole("button", { name: "Save", exact: true });
   await profileSave.click();
   await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
