@@ -363,6 +363,11 @@ async function callAction(
   return (await route.action(postWebhook(body, signature))) as Response;
 }
 
+/** 告警行的断言辅助（#2067）：console.error 的每次调用拼回一行。 */
+function alertLines(alert: Mock<typeof console.error>): string[] {
+  return alert.mock.calls.map((call) => call.join(" "));
+}
+
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.clock = undefined;
@@ -1067,6 +1072,89 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
     expect(alert).not.toHaveBeenCalled();
   });
 
+  it("带 topUpId 的 succeeded、网关退款失败：action 抛错（框架回 500，Stripe 重投），Top-up 状态不变、Job 价格与账本不动，打一行 topup-refund-error（只写错误名）；重投退款成功转 refunded、不再多打", async () => {
+    state.payments ??= new FakePaymentGateway();
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    // void 到账让 Top-up 不能生效（refundTopUp 的触发条件之一）；网关里
+    // 要有这笔已成功的 PI，重投才退得动（Fake 网关退款要求 PI succeeded）。
+    expect(await state.repo!.voidTopUp(topUpId)).toBe(true);
+    state.payments!.paymentIntents.push({
+      id: TOP_UP_INTENT,
+      jobId,
+      amount: 2_100,
+      status: "succeeded",
+      clientSecret: null,
+    });
+    // 名字照 Stripe SDK 的错误类；message 里的细节不能进告警
+    const failure = new Error("Request to Stripe timed out (sk_live_不进日志)");
+    failure.name = "StripeConnectionError";
+    state.payments!.failNextRefund(failure);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.succeeded",
+        jobId,
+        TOP_UP_INTENT,
+        undefined,
+        undefined,
+        topUpId,
+      ),
+    );
+    await expect(callAction(route, body, signature)).rejects.toThrow(
+      "Request to Stripe timed out",
+    );
+
+    // 网关抛错：没有退款生效，Top-up、Job、账本全不动
+    expect(state.payments!.refunds).toEqual([]);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("void");
+    expect((await state.repo!.getJob(jobId))?.price).toBe(10_000);
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] topup-refund-error jobId=${jobId} topUpId=${topUpId} error=StripeConnectionError`,
+    ]);
+
+    // Stripe 重投同一个事件：退款成功、Top-up 转 refunded，Job 价格与
+    // 账本仍不动，告警只打失败那一次
+    const replay = await callAction(route, body, signature);
+
+    expect(replay.status).toBe(200);
+    expect(state.payments!.refunds).toHaveLength(1);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("refunded");
+    expect((await state.repo!.getJob(jobId))?.price).toBe(10_000);
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] topup-refund-error jobId=${jobId} topUpId=${topUpId} error=StripeConnectionError`,
+    ]);
+  });
+
+  it("带 topUpId 的 succeeded、PI 对不上：回 200，打一行 topup-intent-mismatch，Top-up / Job / 账本不变", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.succeeded",
+        jobId,
+        "pi_topup_other",
+        undefined,
+        undefined,
+        topUpId,
+      ),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] topup-intent-mismatch topUpId=${topUpId} intentId=pi_topup_other`,
+    ]);
+    expect((await state.repo!.getJob(jobId))?.price).toBe(10_000);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("pending");
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+  });
+
   it("带 topUpId 的 canceled：回 200，不调 failJobPayment——Job、付款记录、账本、Top-up 都不变，不打告警", async () => {
     const route = await loadRoute();
     const { jobId, topUpId } = await seedOpenJobWithTopUp();
@@ -1149,10 +1237,6 @@ describe("POST /payments/stripe/webhook：失败后到账（gateway_error）自�
         charged,
       ),
     );
-  }
-
-  function alertLines(alert: Mock<typeof console.error>): string[] {
-    return alert.mock.calls.map((call) => call.join(" "));
   }
 
   it("gateway_error 的 paymentFailed 收到兜底 succeeded：200、补写 intent、网关收到一笔 price + fee 的退款（幂等键 pf-refund:<jobId>），Job 仍 paymentFailed、账本空、不发通知；只打一行 payment-failed-refunded，不打 payment-fallback-mismatch", async () => {

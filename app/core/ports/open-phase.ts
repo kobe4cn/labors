@@ -99,6 +99,13 @@ export interface OpenPhaseRepository {
   saveJobOpenPhase(jobId: string, phase: JobOpenPhase): Promise<void>;
   /** 该 Job 的开放阶段截止时间；没存过返回 undefined。 */
   getJobOpenPhase(jobId: string): Promise<JobOpenPhase | undefined>;
+  /**
+   * 一次查出多张 Job 的开放阶段（#2077，#1101：查库次数是常数，不随
+   * open Job 数增长）：返回 jobId → 阶段的 Map，没存过的 Job 不在
+   * Map 里；jobIds 为空时返回空 Map、不发查询。值是副本，改手里
+   * 的 Date 不影响已存数据。
+   */
+  listJobOpenPhases(jobIds: readonly string[]): Promise<Map<string, JobOpenPhase>>;
   /** 同一 (ownerId, workerId) 只留一条：后写覆盖（含 kind 改变）。 */
   setRequesterMark(
     ownerId: string,
