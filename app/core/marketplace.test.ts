@@ -14350,6 +14350,59 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     expect(topUp?.paymentIntentId).toBe(TOP_UP_INTENT);
   });
 
+  it.each([
+    ["Top-up 已 void、事件 PI 与记录不一致", "void", true],
+    ["Job 已被 Grab、事件 PI 与记录不一致", "pending", true],
+    ["Top-up 已 void、记录上没有 PI", "void", false],
+  ] as const)(
+    "%s：绝不退款（PI 核对在退款判断之前），不抛错，Top-up、Job、账本全不变",
+    async (_case, expectedStatus, withIntent) => {
+      const { marketplace, repo, clock, payments, job } =
+        await seedPaidOpenJob();
+      let topUpId: string;
+      if (withIntent) {
+        ({ topUpId } = await seedPendingTopUp(
+          repo,
+          job.id,
+          undefined,
+          payments,
+        ));
+      } else {
+        topUpId = (
+          await repo.savePendingTopUp({
+            jobId: job.id,
+            kind: "price_change",
+            newPrice: 12_000,
+            amount: 2_000,
+            fee: 100,
+          })
+        ).id;
+      }
+      if (expectedStatus === "void") {
+        expect(await repo.voidTopUp(topUpId)).toBe(true);
+      } else {
+        assert((await repo.claimJob(job.id, "w1", clock.now())) !== undefined);
+      }
+      const before = await repo.getTopUp(topUpId);
+      const jobBefore = await marketplace.getJob(job.id);
+      const ledgerBefore = await marketplace.getLedger();
+      const refundSpy = vi.spyOn(payments, "refund");
+
+      await expect(
+        marketplace.confirmTopUp(topUpId, "pi_other"),
+      ).resolves.toBeUndefined();
+
+      expect(refundSpy).not.toHaveBeenCalled();
+      const after = await repo.getTopUp(topUpId);
+      expect(after).toEqual(before);
+      expect(after?.status).toBe(expectedStatus);
+      expect(await marketplace.getJob(job.id)).toEqual(jobBefore);
+      expect(ledgerRows(await marketplace.getLedger())).toEqual(
+        ledgerRows(ledgerBefore),
+      );
+    },
+  );
+
   it("Top-up 不存在：不抛错、什么都不写", async () => {
     const { marketplace, repo, job } = await seedPaidOpenJob();
     const { topUpId } = await seedPendingTopUp(repo, job.id);
