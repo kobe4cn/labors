@@ -93,6 +93,21 @@ paymentGatewayContract("FakePaymentGateway", async () => {
     },
     refundLedgerEntryId: (reference) =>
       fakeRefundLedgerEntryId(gateway, reference),
+    // #2091：网关外退款造数。Fake 的 seedExternalRefund 要 Stripe 形状
+    // 的退款号（re_ 开头），这里按契约用例的意图生成一个；sandbox 造的
+    // 退款立即 succeeded，与 Stripe 的 handle 一致
+    seedExternalRefund: async (input) =>
+      gateway.seedExternalRefund({
+        ...input,
+        id: `re_${crypto.randomUUID()}`,
+        status: "succeeded",
+      }),
+    // 非 succeeded 的退款只有 Fake 造得出来（sandbox 里退款立即成功）
+    seedRefundWithStatus: async (input) =>
+      gateway.seedExternalRefund({
+        ...input,
+        id: `re_${crypto.randomUUID()}`,
+      }),
   };
 });
 
@@ -138,6 +153,26 @@ describe("FakeNotifier：paymentVerificationRequired 的写入侧白名单（#14
 // 契约之外的 fake 专属行为（错误路径、离线扣款），Stripe 侧不共享：
 // Stripe 的失败语义由 API 决定，接线票（#23 子票 6）再对齐。
 describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
+  // #2091：seedExternalRefund 是测试造数入口，退款号必须是 Stripe 形状
+  // 的 re_ 开头；造重复的退款号是测试写错了，抛错而不是静默覆盖。
+  it("seedExternalRefund：退款号不是 re_ 开头抛错，重复造同一退款号也抛错", async () => {
+    const gateway = new FakePaymentGateway();
+    const input = {
+      paymentIntentId: "pi_2091",
+      amount: 1_000,
+      status: "succeeded" as const,
+    };
+
+    await expect(
+      gateway.seedExternalRefund({ ...input, id: "refund-not-stripe-shaped" }),
+    ).rejects.toThrow(/re_/);
+
+    await gateway.seedExternalRefund({ ...input, id: "re_2091" });
+    await expect(
+      gateway.seedExternalRefund({ ...input, id: "re_2091" }),
+    ).rejects.toThrow(/already exists/);
+  });
+
   it("failNextPaymentIntent 让下一次 createPaymentIntent 抛错，且不留下意图", async () => {
     const gateway = new FakePaymentGateway();
     gateway.failNextPaymentIntent();

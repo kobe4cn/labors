@@ -810,9 +810,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
    * 建这笔 PaymentIntent 时的金额），幂等键按 Top-up 固定，无分录——
    * 这笔钱从没入账（void 到账的补付没记过账，不写冲正，#2038），网关
    * 侧不写 metadata，对账靠幂等键。只在网关退款成功（或网关明确答
-   * 「已全额退款」）后才把 Top-up 转 refunded；其他错误原样上抛
-   * （webhook 回 5xx、网关重投），状态保持原样、下次重投再试，告警由
-   * 后续子票接上（#2040 拆票范围）。
+   * 「已全额退款」）后才把 Top-up 转 refunded；网关抛别的错误打
+   * topup-refund-error 告警后原样上抛（webhook 回 500、网关重投），
+   * 状态保持原样、下次重投再试。告警只在网关退款本身抛错时打：
+   * markTopUpRefunded 落库失败不打它——钱已经退了、只是状态没写成，
+   * 重投时幂等键回放同一个 reference，不会重复退款。
    */
   async function refundTopUp(
     topUp: TopUp,
@@ -831,25 +833,37 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     if (latest?.status === "applied" || latest?.status === "refunded") {
       return;
     }
+    // try 只包网关退款（#2067）：markTopUpRefunded 落库失败时钱其实已
+    // 经退了，打 topup-refund-error 会误报「退款失败」。落库失败照常
+    // 上抛（webhook 回 500、网关重投），重投时幂等键回放同一个
+    // reference，不会重复退款。
+    let reference: string;
     try {
-      const { reference } = await payments.refund({
+      ({ reference } = await payments.refund({
         paymentIntentId,
         amount: assertCents(topUp.amount + topUp.fee),
         idempotencyKey: `topup-refund:${topUp.id}`,
         ledgerEntryId: null,
-      });
-      await repo.markTopUpRefunded(topUp.id, reference);
+      }));
     } catch (error) {
       // 幂等键过期后的重投（Stripe 的键只存 24 小时）：网关明确答「已
       // 全额退款」，钱已经退了，按已退处理、转 refunded，再抛只会让
       // webhook 无限重投。只认端口的这一个类型——别的错误都可能是钱
-      // 还没退。
+      // 还没退：打 topup-refund-error 后原样上抛，靠重投再试。
       if (error instanceof RefundAlreadyCompletedError) {
         await repo.markTopUpRefunded(topUp.id, "already-refunded");
         return;
       }
+      // 告警只带 id 与错误名，不带错误 message（可能含客户、卡信息）。
+      const errorName = error instanceof Error ? error.name : typeof error;
+      opsAlert("topup-refund-error", {
+        jobId: topUp.jobId,
+        topUpId: topUp.id,
+        error: errorName,
+      });
       throw error;
     }
+    await repo.markTopUpRefunded(topUp.id, reference);
   }
 
   // 先建成对象再返回：publishJob 在网关失败时要调同一对象里的
