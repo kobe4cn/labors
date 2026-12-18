@@ -8,14 +8,21 @@
 // 核心，页面展示逻辑是展示层关注点）。
 // done 节点带发生时刻，在服务端就格式化成串——组件里不格式化 Date
 //（SSR 与客户端的时区 / 语言不同会水合不一致，app/ui/timeline.tsx 头注释）。
-// rejected / disputed 的节点判法见 #237 上的 sandcastle:decided 评论
-//（选项 A）：打回后凭证步回到 current、不带时间（旧凭证不作数，轮到
-// Worker 重交）；争议中前三个 done，「已验收」是 current（在等结论）。
-// #1174：打回过的单在凭证步之前多插两个节点——「被打回」（done，时间
-// 取最近一次 rejectedAt）和「已转交运营裁决」（done，时间取 disputedAt，
-// 仅当 Dispute 是第二次打回直接带进的：disputedAt 与最后一次 rejectedAt
-// 同一毫秒；Worker 发起或超时自动进的不显示，判定见
-// rejectionHandedToOperator）。
+// rejected / disputed 的节点方案见 #1288 上的 sandcastle:decided 评论
+//（取代 #237、#1174 的选项 A）：
+// - 「被打回」（done，时间取最近一次 rejectedAt）按时间先后放：凭证的
+//   submittedAt 不晚于最近一次打回（打回的就是这一版凭证）时放在凭证
+//   节点之后；凭证晚于打回（打回后重交）时放在凭证节点之前。第二次打回
+//   直接进 Dispute 时紧跟一个「已转交运营裁决」（done，时间取 disputedAt；
+//   disputedAt 与最后一次 rejectedAt 同一毫秒才算，Worker 发起或超时
+//   自动进的不显示，判定见 rejectionHandedToOperator）。
+// - rejected：凭证步 done（带上一版凭证的提交时刻），打回之后加「返工
+//   待提交」作 current，「已验收」「已打款」upcoming。
+// - disputed：凭证步 done（没交过凭证时不带时间），打回相关节点之后、
+//   「已验收」之前加「Dispute 中」作 current，「已验收」「已打款」upcoming。
+//   缺口：Dispute 已结案（资金类裁决确认后）但状态仍是 disputed 的单也
+//   显示「Dispute 中」——纯函数拿不到结案信息，留给 #2150。
+// current 节点一律不带时间（现有惯例）。
 // 「已打款」一律 upcoming、不带时间：Payout 按 Worker 汇总（账本记到
 // Worker 名下），单张工单拿不到打款时刻，不读账本去推断。
 import type { Assignment, AssignmentStatus } from "../core/ports";
@@ -31,10 +38,11 @@ const STEP_LABEL_KEYS = [
   "common.status.paidOut",
 ] as const;
 
-// #1174 的两个额外节点插在凭证步之前：第一次打回插「被打回」；第二次
-// 打回直接进 Dispute 再插「已转交运营裁决」（见文件头注释）。
+// 打回相关的额外节点与 rejected / disputed 的 current 节点（见文件头注释）。
 const REJECTED_LABEL_KEY = "common.status.rejectedByRequester" as const;
 const HANDED_TO_OPERATOR_LABEL_KEY = "common.status.handedToOperator" as const;
+const REWORK_PENDING_LABEL_KEY = "common.status.reworkPending" as const;
+const DISPUTED_LABEL_KEY = "common.status.disputed" as const;
 
 /**
  * 这次 Dispute 是不是「第二次打回直接带进」的（#1174）：Core 的
@@ -56,14 +64,14 @@ export function rejectionHandedToOperator(assignment: Assignment): boolean {
 }
 
 /**
- * 各状态推到第几步：done 是已完成的前几步（1 = 只有已抢单），current
- * 是当前步（accepted 没有——验收之后没有「下一步」，只剩等打款）。
- * checkedIn 与 rejected 都是前两步 done、第三步 current，差别只在
- * rejected 的凭证步不该带时间（见上）；evidenceSubmitted 与 disputed
- * 的差别也只在 disputed 的凭证可能根本没交过。withdrawn 是另一个终态
- * （两个来源：签到前 Abandonment、签到后放弃 / 免责退出），同 accepted
- * 一样没有 current；签到后放弃 / 免责退出的时刻只记在最后一条 Variation
- * 上（Assignment 本身没有字段），时间线不新增节点。
+ * 各状态在原 5 个主线节点上推到第几步：done 是已完成的前几步（1 = 只有
+ * 已抢单），current 是当前步。accepted 没有 current——验收之后没有「下
+ * 一步」，只剩等打款。rejected / disputed 的主线节点里也没有 current：
+ * 前三步 done，current 是另插的「返工待提交」/「Dispute 中」（见文件头
+ * 注释）。withdrawn 是另一个终态（两个来源：签到前 Abandonment、签到后
+ * 放弃 / 免责退出），同 accepted 一样没有 current；签到后放弃 / 免责退出
+ * 的时刻只记在最后一条 Variation 上（Assignment 本身没有字段），时间线
+ * 不新增节点。
  */
 const STATUS_STEPS: Record<
   AssignmentStatus,
@@ -72,8 +80,8 @@ const STATUS_STEPS: Record<
   grabbed: { done: 1, current: 1 },
   checkedIn: { done: 2, current: 2 },
   evidenceSubmitted: { done: 3, current: 3 },
-  rejected: { done: 2, current: 2 },
-  disputed: { done: 3, current: 3 },
+  rejected: { done: 3 },
+  disputed: { done: 3 },
   accepted: { done: 4 },
   withdrawn: { done: 2 },
 };
@@ -117,17 +125,22 @@ export function assignmentTimeline(
       time: time ? formatDateTime(time, lang) : undefined,
     };
   });
-  // 打回过的单在凭证步之前插「被打回」（done 带最近一次 rejectedAt）：
-  // 打回后重交凭证时，节点顺序与实际发生顺序一致（#1174 decided 选项 A）。
+  // 主线之外另插的节点按顺序收集，一次插进凭证节点（index 2）之前或之后。
+  const extra: TimelineItem[] = [];
   const lastRejection = assignment.rejections.at(-1);
+  const submittedAt = assignment.evidence?.submittedAt;
+  const rejectionAfterEvidence =
+    lastRejection !== undefined &&
+    submittedAt !== undefined &&
+    submittedAt.getTime() <= lastRejection.rejectedAt.getTime();
   if (lastRejection !== undefined) {
-    steps.splice(2, 0, {
+    extra.push({
       label: t(lang, REJECTED_LABEL_KEY),
       state: "done",
       time: formatDateTime(lastRejection.rejectedAt, lang),
     });
     if (rejectionHandedToOperator(assignment)) {
-      steps.splice(3, 0, {
+      extra.push({
         label: t(lang, HANDED_TO_OPERATOR_LABEL_KEY),
         state: "done",
         time: assignment.disputedAt
@@ -135,6 +148,22 @@ export function assignmentTimeline(
           : undefined,
       });
     }
+  }
+  // 返工待提交 / Dispute 中排在打回节点之后、「已验收」之前。打回在凭证
+  // 之前（打回后重交）只会出现在 evidenceSubmitted 或重交后才进的
+  // Dispute：那时 current 节点要在凭证之后，所以分开插。
+  let statusNode: TimelineItem | undefined;
+  if (assignment.status === "rejected") {
+    statusNode = { label: t(lang, REWORK_PENDING_LABEL_KEY), state: "current" };
+  } else if (assignment.status === "disputed") {
+    statusNode = { label: t(lang, DISPUTED_LABEL_KEY), state: "current" };
+  }
+  if (rejectionAfterEvidence) {
+    if (statusNode) extra.push(statusNode);
+    steps.splice(3, 0, ...extra);
+  } else {
+    steps.splice(2, 0, ...extra);
+    if (statusNode) steps.splice(3 + extra.length, 0, statusNode);
   }
   return steps;
 }

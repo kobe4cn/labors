@@ -2,8 +2,9 @@
 // 5 个节点（已抢单 → 已签到 → 已提交完工凭证 → 已验收 → 已打款），
 // 7 种状态各断言节点 state 序列与时间有无（done 步带发生时刻，
 // current / upcoming 不带时间），另断言标签字典序与 en / zh-CN 的
-// 格式化串（NZDT +13）。rejected / disputed 的判法见 #237 上的
-// sandcastle:decided 评论（选项 A）。
+// 格式化串（NZDT +13）。rejected / disputed 的节点方案见 #1288 上的
+// sandcastle:decided 评论：另插「返工待提交」/「Dispute 中」作 current，
+//「被打回」按时间先后放。
 import { describe, expect, it } from "vitest";
 
 import type { Assignment, AssignmentStatus } from "../core/ports";
@@ -20,7 +21,7 @@ const T_ACCEPT = new Date("2027-01-11T22:00:00Z"); // 12 Jan 2027, 11:00 am
 
 /**
  * 各状态真实推进会有的形状：grabbed 只有抢单时刻；checkedIn 起带签到；
- * rejected 的旧凭证仍在（Rework 不删数据），但凭证步不该显示它的时间；
+ * rejected 的旧凭证仍在（Rework 不删数据），凭证步显示它的提交时间；
  * evidenceSubmitted / disputed 带凭证（disputed 里那张是 Worker 重交的
  * 或第一次提交的）；accepted 带验收时刻。
  */
@@ -72,10 +73,16 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
     ["grabbed", ["done", "current", "upcoming", "upcoming", "upcoming"]],
     ["checkedIn", ["done", "done", "current", "upcoming", "upcoming"]],
     ["evidenceSubmitted", ["done", "done", "done", "current", "upcoming"]],
-    // 选项 A：打回后凭证步回到 current、不带时间（旧凭证不作数）。
-    ["rejected", ["done", "done", "current", "upcoming", "upcoming"]],
-    // 选项 A：争议中前三个 done，「已验收」是 current（在等结论）。
-    ["disputed", ["done", "done", "done", "current", "upcoming"]],
+    // #1288：凭证步 done，其后插「返工待提交」current（夹具没有打回记录）。
+    [
+      "rejected",
+      ["done", "done", "done", "current", "upcoming", "upcoming"],
+    ],
+    // #1288：凭证步 done，其后插「Dispute 中」current，「已验收」upcoming。
+    [
+      "disputed",
+      ["done", "done", "done", "current", "upcoming", "upcoming"],
+    ],
     // 前四个 done，「已打款」一律 upcoming：账本按 Worker 汇总，单张
     // 工单拿不到打款时刻。
     ["accepted", ["done", "done", "done", "done", "upcoming"]],
@@ -85,14 +92,16 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
   ] as const)("%s", (status, expected) => {
     // done 步带时间、current / upcoming 不带：按 state 序列同步断言时间
     // 有无，两条断言不会对不上。非送货单（isDelivery=false）。
-    const expectedTimes = expected.map((state) => state === "done");
+    const expectedTimes = (expected as readonly string[]).map(
+      (state) => state === "done",
+    );
     const items = assignmentTimeline(assignmentIn(status), "en", false);
 
     expect(states(items)).toEqual(expected);
     expect(times(items)).toEqual(expectedTimes);
   });
 
-  it("disputed 缺凭证时间（没有 evidence）：凭证步 done 但不带时间", () => {
+  it("disputed 缺凭证时间（没有 evidence）：凭证步 done 但不带时间，In dispute 是 current", () => {
     // disputed 也能从 checkedIn 的第二次打回进入（#102）：那时还没交过
     // 凭证，evidence 不存在。
     const a = assignmentIn("disputed");
@@ -100,14 +109,58 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
 
     const items = assignmentTimeline(a, "en", false);
 
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "In dispute",
+      "Accepted",
+      "Paid out",
+    ]);
     expect(states(items)).toEqual([
       "done",
       "done",
       "done",
       "current",
       "upcoming",
+      "upcoming",
     ]);
-    expect(times(items)).toEqual([true, true, false, false, false]);
+    expect(times(items)).toEqual([true, true, false, false, false, false]);
+  });
+
+  it("disputed、没有打回、没有 Dispute 记录：当前节点是「Dispute 中」，「已验收」upcoming（en）", () => {
+    const items = assignmentTimeline(assignmentIn("disputed"), "en", false);
+
+    expect(items).toHaveLength(6);
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "In dispute",
+      "Accepted",
+      "Paid out",
+    ]);
+    expect(items.filter((item) => item.state === "current")).toEqual([
+      { label: "In dispute", state: "current" },
+    ]);
+    expect(items[4]).toMatchObject({ label: "Accepted", state: "upcoming" });
+    // 凭证步 done 带提交时刻。
+    expect(items[2].time).toBe("11 Jan 2027, 9:15 am");
+  });
+
+  it("disputed、没有打回、没有 Dispute 记录：当前节点是「Dispute 中」（zh-CN）", () => {
+    const items = assignmentTimeline(assignmentIn("disputed"), "zh-CN", false);
+
+    expect(items.map((item) => item.label)).toEqual([
+      "已抢单",
+      "已签到",
+      "已提交完工凭证",
+      "Dispute 中",
+      "已验收",
+      "已打款",
+    ]);
+    expect(items[3].state).toBe("current");
+    expect(items[4].state).toBe("upcoming");
   });
 
   it("签到前放弃（withdrawn，没有 checkedInAt）：只有已抢单 done，没有 current", () => {
@@ -192,18 +245,20 @@ describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", ()
     ]);
   });
 
-  it("打回一次（rejected）：6 个节点，第 3 个是「被打回」done 带该次 rejectedAt（en）", () => {
+  it("打回一次（rejected）：7 个节点，凭证 done → 被打回 done → 返工待提交 current（en）", () => {
     const a = assignmentIn("rejected");
     a.disputedAt = undefined;
     a.rejections = [rejection(T_REJECT_1)];
 
     const items = assignmentTimeline(a, "en", false);
 
+    expect(items).toHaveLength(7);
     expect(items.map((item) => item.label)).toEqual([
       "Grabbed",
       "Checked in",
-      "Sent back",
       "Evidence submitted",
+      "Sent back",
+      "Rework pending",
       "Accepted",
       "Paid out",
     ]);
@@ -211,18 +266,42 @@ describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", ()
       "done",
       "done",
       "done",
+      "done",
       "current",
       "upcoming",
       "upcoming",
     ]);
-    expect(items[2].state).toBe("done");
-    // 打回时刻取最近一次的 rejectedAt，en 按奥克兰本地（NZDT +13）。
-    expect(items[2].time).toBe("11 Jan 2027, 10:00 am");
+    expect(times(items)).toEqual([true, true, true, true, false, false, false]);
+    // 上一版凭证带提交时刻，被打回带最近一次 rejectedAt（奥克兰本地
+    // NZDT +13），时间先后与节点顺序一致。
+    expect(items[2].time).toBe("11 Jan 2027, 9:15 am");
+    expect(items[3].time).toBe("11 Jan 2027, 10:00 am");
+  });
+
+  it("打回一次（rejected）：返工待提交的 zh-CN 标签", () => {
+    const a = assignmentIn("rejected");
+    a.disputedAt = undefined;
+    a.rejections = [rejection(T_REJECT_1)];
+
+    const items = assignmentTimeline(a, "zh-CN", false);
+
+    expect(items.map((item) => item.label)).toEqual([
+      "已抢单",
+      "已签到",
+      "已提交完工凭证",
+      "被打回",
+      "返工待提交",
+      "已验收",
+      "已打款",
+    ]);
+    expect(items[4].state).toBe("current");
   });
 
   it("打回一次后 Worker 重交（evidenceSubmitted）：仍有「被打回」（zh-CN）", () => {
+    // 重交的凭证晚于打回：「被打回」保持在凭证之前（#1288 回归）。
     const a = assignmentIn("evidenceSubmitted");
     a.rejections = [rejection(T_REJECT_1)];
+    a.evidence = { ...a.evidence!, submittedAt: T_ACCEPT };
 
     const items = assignmentTimeline(a, "zh-CN", false);
 
@@ -236,28 +315,34 @@ describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", ()
     ]);
     // zh-CN 时间用年月日 + 24 小时制。
     expect(items[2].time).toBe("2027年1月11日 10:00");
+    expect(states(items)).toEqual([
+      "done",
+      "done",
+      "done",
+      "done",
+      "current",
+      "upcoming",
+    ]);
   });
 
-  it("打回两次直接进 Dispute：7 个节点，「被打回」后是「已转交运营裁决」（en）", () => {
+  it("打回两次直接进 Dispute：8 个节点，凭证 → 被打回 → 已转交运营裁决 → Dispute 中（en）", () => {
     const a = assignmentIn("disputed");
     a.rejections = [rejection(T_REJECT_1), rejection(T_ACCEPT)];
     a.disputedAt = T_ACCEPT;
 
     const items = assignmentTimeline(a, "en", false);
 
+    expect(items).toHaveLength(8);
     expect(items.map((item) => item.label)).toEqual([
       "Grabbed",
       "Checked in",
+      "Evidence submitted",
       "Sent back",
       "Referred to Operator for a decision",
-      "Evidence submitted",
+      "In dispute",
       "Accepted",
       "Paid out",
     ]);
-    expect(items[2].state).toBe("done");
-    expect(items[3].state).toBe("done");
-    expect(items[3].time).toBe("12 Jan 2027, 11:00 am");
-    // 原 5 个节点的 state 判法不变：disputed 的凭证步 done、「已验收」current。
     expect(states(items)).toEqual([
       "done",
       "done",
@@ -266,7 +351,17 @@ describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", ()
       "done",
       "current",
       "upcoming",
+      "upcoming",
     ]);
+    expect(times(items)).toEqual([
+      true, true, true, true, true, false, false, false,
+    ]);
+    // 被打回取最近一次（第二次）rejectedAt，转交取 disputedAt（同一毫秒）。
+    expect(items[3].time).toBe("12 Jan 2027, 11:00 am");
+    expect(items[4].time).toBe("12 Jan 2027, 11:00 am");
+    // 「Dispute 中」是唯一的 current，「已验收」upcoming。
+    expect(items.filter((item) => item.state === "current")).toHaveLength(1);
+    expect(items[6]).toMatchObject({ label: "Accepted", state: "upcoming" });
   });
 
   it("打回一次后 Worker 发起 Dispute：有「被打回」，没有「已转交运营裁决」", () => {
@@ -282,7 +377,25 @@ describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", ()
     expect(items.map((item) => item.label)).not.toContain(
       "Referred to Operator for a decision",
     );
-    expect(items).toHaveLength(6);
+    expect(items).toHaveLength(7);
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Sent back",
+      "In dispute",
+      "Accepted",
+      "Paid out",
+    ]);
+    expect(states(items)).toEqual([
+      "done",
+      "done",
+      "done",
+      "done",
+      "current",
+      "upcoming",
+      "upcoming",
+    ]);
   });
 
   it("rejections 够两条但 disputedAt 不是最后一次 rejectedAt：不显示「已转交运营裁决」", () => {
@@ -299,7 +412,66 @@ describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", ()
     expect(items.map((item) => item.label)).not.toContain(
       "Referred to Operator for a decision",
     );
-    expect(items).toHaveLength(6);
+    expect(items).toHaveLength(7);
+    // 凭证提交与最后一次打回同一时刻（打回的就是这一版）：被打回放在
+    // 凭证之后，「Dispute 中」是唯一的 current。
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Sent back",
+      "In dispute",
+      "Accepted",
+      "Paid out",
+    ]);
+    expect(states(items)).toEqual([
+      "done",
+      "done",
+      "done",
+      "done",
+      "current",
+      "upcoming",
+      "upcoming",
+    ]);
+  });
+
+  it("Rework 裁决送回 rejected（打回两条、凭证是第二版、disputedAt 保留）：凭证 → 被打回 → 返工待提交", () => {
+    // Rework 裁决不新增打回记录、保留 disputedAt；状态回到 rejected，
+    // rejectionHandedToOperator 只认 disputed，不显示转交节点。
+    const a = assignmentIn("rejected");
+    a.rejections = [rejection(T_REJECT_1), rejection(T_ACCEPT)];
+    a.disputedAt = T_ACCEPT;
+
+    const items = assignmentTimeline(a, "en", false);
+
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Sent back",
+      "Rework pending",
+      "Accepted",
+      "Paid out",
+    ]);
+    expect(items[4].state).toBe("current");
+  });
+
+  it("送货单 rejected：第 2 个节点是取货，打回节点仍按时间先后插在凭证之后", () => {
+    const a = assignmentIn("rejected");
+    a.disputedAt = undefined;
+    a.rejections = [rejection(T_REJECT_1)];
+
+    const items = assignmentTimeline(a, "en", true);
+
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Picked up",
+      "Evidence submitted",
+      "Sent back",
+      "Rework pending",
+      "Accepted",
+      "Paid out",
+    ]);
   });
 });
 
