@@ -40,6 +40,12 @@ export default {
   "requester.postJob.publishAs.label": "Publish as",
   "requester.postJob.publishAs.personal": "Personally",
   "requester.postJob.publishAs.review": "Publish as {name}",
+  "requester.postJob.publishAs.unavailable.title":
+    "You can no longer post under this Organization",
+  "requester.postJob.publishAs.unavailable.body":
+    "Your permission may have changed. Choose who to post as again.",
+  "requester.postJob.publishAs.unavailable.option":
+    "Organization no longer available",
   // 送货字段（#598）：Category 选 delivery 时出现。取货地址是现有地址
   // 四字段（#12 的决定 2），送达地址另起一组；label 带前缀区分。
   "requester.postJob.section.pickupAddress": "Pickup address",
