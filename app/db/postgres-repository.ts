@@ -1269,7 +1269,10 @@ export class PostgresRepository implements Repository {
     expectedPrice?: Cents,
     opts?: { auto?: boolean },
   ): Promise<Assignment | undefined> {
-    return this.db.transaction(async (tx) => {
+    // Grab 让 Job 离开 open，抢单列表变化（#2191）：事务提交且真的抢到
+    // （返回有值）后才发 NOTIFY；抢空（条件 UPDATE 更新 0 行）与
+    // GrabRejectedError 回滚都不发。
+    const claimed = await this.db.transaction(async (tx) => {
       // 同一 Worker 的 Grab 串行化（#479）：事务级 advisory lock，事务
       // 结束（含回滚）自动释放。指引原是锁 users 行，但 assignments
       // 的 worker_id 没有 FK 到 users（契约测试用不存在的 worker 直调
@@ -1407,6 +1410,10 @@ export class PostgresRepository implements Repository {
         .returning();
       return assignmentFromRow(rows[0]);
     });
+    if (claimed !== undefined) {
+      await this.notifyJobListChanged(jobId);
+    }
+    return claimed;
   }
 
   async transitionOpenJobWithEntries(
@@ -1417,7 +1424,7 @@ export class PostgresRepository implements Repository {
     // 一个事务（同一连接）里完成条件更新与账本追加：账本写入失败时
     // 状态更新一起回滚，与 InMemoryRepository 的语义一致（#389）。
     // 条件比 status 多一项 price：防改价与取消的并发覆盖（见 ports.ts）。
-    return this.db.transaction(async (tx) => {
+    const moved = await this.db.transaction(async (tx) => {
       // 不含坐标列（jobUpdateColumns，#1831）：坐标只在发布时写入一次。
       const rows = await tx
         .update(schema.jobs)
@@ -1438,6 +1445,16 @@ export class PostgresRepository implements Repository {
       }
       return jobFromRow(rows[0]);
     });
+    // 只有 status 或价格真的变了才发（#2191）：调度进程自己也走这个
+    // 方法写推送标记、提醒计数（newJobPushedAt、expiryReminder*，status
+    // 与价格都不变），无条件发会被自己的写入再触发一轮扫描。
+    if (
+      moved !== undefined &&
+      (moved.status !== expected.status || moved.price !== expected.price)
+    ) {
+      await this.notifyJobListChanged(next.id);
+    }
+    return moved;
   }
 
   // 付款记录（#517，#23 的决定 Q1=A：先落库、后扣款）。
@@ -1635,7 +1652,7 @@ export class PostgresRepository implements Repository {
     // NOTIFY 在事务提交之后才发（#1107）：failed 落成 paymentFailed
     // 不是 open 不发；事务回滚（抛错）时也收不到。
     if (settled && outcome === "succeeded") {
-      await this.notifyJobOpened(jobId);
+      await this.notifyJobListChanged(jobId);
     }
     return settled;
   }
@@ -1685,7 +1702,7 @@ export class PostgresRepository implements Repository {
     });
     // NOTIFY 在事务提交之后才发（#1107）；恢复失败（0 行或回滚）不发。
     if (recovered) {
-      await this.notifyJobOpened(jobId);
+      await this.notifyJobListChanged(jobId);
     }
     return recovered;
   }
@@ -2039,7 +2056,7 @@ export class PostgresRepository implements Repository {
     // 不再成立，返回 undefined。改价的条件写照
     // transitionOpenJobWithEntries：status 与 price 都进条件，防与
     // Grab / 取消 / 并发改价的覆盖。
-    return this.db.transaction(async (tx) => {
+    const changed = await this.db.transaction(async (tx) => {
       const topUpRows = await tx
         .select()
         .from(schema.topUps)
@@ -2095,6 +2112,12 @@ export class PostgresRepository implements Repository {
         );
       return jobFromRow(jobRows[0]);
     });
+    // 涨价成功就是改价成功（价格真的变了，#2191）：提交后发 NOTIFY；
+    // 条件没够着、记账失败回滚（changed 为 undefined 或抛错）不发。
+    if (changed !== undefined && changed.price !== expected.price) {
+      await this.notifyJobListChanged(changed.id);
+    }
+    return changed;
   }
 
   async hideFailedJob(jobId: string, at: Date): Promise<boolean> {
@@ -2307,20 +2330,21 @@ export class PostgresRepository implements Repository {
     // 的转移，#1153 之后 jobTo 还可能是 expired / cancelled，这两种
     // 不发；条件不符回滚（moved 为 undefined）更不发。
     if (moved !== undefined && jobTo === "open") {
-      await this.notifyJobOpened(next.jobId);
+      await this.notifyJobListChanged(next.jobId);
     }
     return moved;
   }
 
   /**
-   * Job 进入可抢状态（open）后的 NOTIFY（#1107 拆 1/3）。channel 与
-   * payload（jobId）见 ./job-events。只在事务提交之后由调用方触发：
-   * 选提交后用独立的 pool 连接发、不放进业务事务（#1107 的 decided
-   * 评论）——pg_notify 一出错会中止整个付款事务，还得再包 savepoint。
-   * 通知只是 #1108 SSE 的变化信号，发不出去不能影响发布或付款确认的
-   * 结果，失败只记 jobId 和错误名，不带其他内容。
+   * 抢单列表变化时的 NOTIFY（#1107、#2191）：Job 进入 open、被 Grab、
+   * 取消 / 过期下架、改价都发。channel 与 payload（jobId）见
+   * ./job-events。只在事务提交之后由调用方触发：选提交后用独立的 pool
+   * 连接发、不放进业务事务（#1107 的 decided 评论）——pg_notify 一出错
+   * 会中止整个付款事务，还得再包 savepoint。通知只是 #1108 SSE 与调度
+   * 进程的变化信号，发不出去不能影响业务方法的结果，失败只记 jobId
+   * 和错误名，不带其他内容。
    */
-  private async notifyJobOpened(jobId: string): Promise<void> {
+  private async notifyJobListChanged(jobId: string): Promise<void> {
     try {
       await this.pool.query("select pg_notify($1, $2)", [
         JOB_OPENED_CHANNEL,
