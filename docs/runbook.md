@@ -960,17 +960,24 @@ Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。四条 `refund �
 
 - **幂等键是分录 id**，同一个 id 还写进 Stripe 退款的
   `metadata.ledgerEntryId`：一条分录最多发一次。Stripe 的幂等键只存
-  24 小时。
-- **已退金额**算 `gateway_refunds` 加 `gateway_refund_parts` 里同一
-  PaymentIntent 的记录（两张表的 `amount` 各自求和后相加；按资金来源拆
-  的退款只写 parts，ADR 0018、#2087）。可退余额 = PaymentIntent 实收
-  （`job_payments` 的 price + fee）− 已退金额 − 本轮前面分录刚退的；
-  分录比余额多的只退余额。
+  24 小时。有 applied Top-up 的 Job 按资金来源拆着退（ADR 0018、#2087），
+  每个来源一笔退款，幂等键是「分录 id:PaymentIntent id」，metadata 同样
+  带 `ledgerEntryId`：一条分录在每个 PaymentIntent 上最多发一次。
+- **已退金额**分两条路径算：
+  - 没有 Top-up 的 Job（原路径）：只算 `gateway_refunds` 里这个
+    PaymentIntent 的记录（`amount` 之和）。可退余额 = PaymentIntent 实收
+    （`job_payments` 的 price + fee）− 已退金额 − 本轮前面分录刚退的；
+    分录比余额多的只退余额。
+  - 按资金来源拆的 Job：拆出来的每笔退款只写 `gateway_refund_parts`，
+    不写 `gateway_refunds`。每个来源的可退余额 = 这笔来源的实收 − 已退
+    （这个 PaymentIntent 在 `gateway_refunds` 与 `gateway_refund_parts`
+    两张表里的合计）− 本轮已退。
 - **分录有了记录就不再派发**：`gateway_refunds`（已退）和
   `gateway_refund_shortfalls`（退不出去的差额，终止状态）都以分录 id 为
-  主键；`gateway_refund_parts` 以（分录 id + PaymentIntent id）为主键，
-  合计等于分录金额即整条已处理、只拆一部分的还会接着拆退。出现任何一种
-  的分录规则都跳过、不再打日志。三张表都没有页面入口，要看记录只能查库。
+  主键，分录出现在其中任何一张里，规则就跳过、不再打日志。
+  `gateway_refund_parts` 以（分录 id + PaymentIntent id）为主键：同一条
+  分录的 parts 合计大于等于分录金额才算整条已处理；只拆了一部分的，下一
+  轮会接着拆没退过的来源。三张表都没有页面入口，要看记录只能查库。
 - **日志不带金额**：只有分录 id、Job id、PaymentIntent id（下文记作
   entry、job、paymentIntent），错误只写错误名（`error.name`）。Stripe SDK
   的错误类不设 `name`，Stripe 拒绝或调用出错时日志末尾只是 `Error`，看不出
@@ -1008,7 +1015,9 @@ refund dispatch failed for entry <entryId> (job <jobId>, paymentIntent <paymentI
 
 ### 告警 `refund succeeded but record failed`
 
-Stripe 已经受理退款，**钱已经退出**，只是 `gateway_refunds` 的记录没落下：
+Stripe 已经受理退款，**钱已经退出**，只是记录没落下（原路径落
+`gateway_refunds`，按资金来源拆的落 `gateway_refund_parts`，两条路径打的
+是同一行告警）：
 
 ```
 refund succeeded but record failed for entry <entryId> (job <jobId>, paymentIntent <paymentIntentId>, reference <Stripe 退款 id>): <错误名>
@@ -1033,7 +1042,13 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
     重放 Stripe 会当成新请求，**真的再退一次**。
   - 恢复后（拖过了 24 小时的尤其要做）人工对账：在 Stripe 后台打开这个
     PaymentIntent 的退款列表，逐笔看 `metadata.ledgerEntryId`，和上面查到
-    的 `gateway_refunds` 对照：
+    的 `gateway_refunds` 对照。先查这条 entry 有没有 parts（同一语句把表名
+    换成 `gateway_refund_parts`、条件换成 `ledger_entry_id = '<entryId>'`）：
+    有 parts 的分录走的是拆分路径，Stripe 上有、表里没有的那笔要补进
+    `gateway_refund_parts`（SQL 见下第二段），**不能**补 `gateway_refunds`，
+    也不能用 `db:refund-backfill`（命令会拒绝）：补进 `gateway_refunds`
+    后规则把整条分录当已处理，剩下没拆完的来源就再也不退了。下面几种
+    情况按同样的办法和对应的表对照：
     - 每笔退款的 `metadata.ledgerEntryId` 在表里都有一条，`reference`
       等于那笔退款的 id：正常。
     - Stripe 上有、表里没有：记录没落下，补一条（SQL 见下），`amount`
@@ -1050,6 +1065,16 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
 
     补上的金额计入这个 PaymentIntent 的已退金额，它后面的分录按扣掉之后的
     余额封顶。
+
+    拆分路径的分录补 parts（`payment_intent_id` 填告警里的
+    `paymentIntent`，即退款所在的那笔 PaymentIntent，不一定是首次付款的）：
+
+    ```sql
+    INSERT INTO gateway_refund_parts
+      (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
+    VALUES
+      ('<entryId>', '<jobId>', '<paymentIntentId>', <amount>, '<Stripe 退款 id>', now());
+    ```
 
 ### 告警 `refund capped`
 
@@ -1183,6 +1208,8 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
     的付款方式）：补一条 `gateway_refunds`，`amount` 和 `reference` 照
     Stripe 上那笔填（SQL 见 `refund succeeded but record failed`）。补上
     后它计入已退金额，同一 PaymentIntent 剩下的分录按真实余额封顶。
+    这条分录已经有 `gateway_refund_parts`（按资金来源拆退过）的，不补
+    `gateway_refunds`，交负责人处理。
   - 表外退款和这条分录对不上，或者这笔钱该退给 Requester 却还没退：写
     一条差额记录，把分录标成终止状态，差额按 `refund capped` 的办法人工
     处理。这样补不上已退金额，同一 PaymentIntent 后面还有分录的话，下一轮
@@ -2499,11 +2526,17 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    的：`pending` 的现在就当已退处理，事后变成 `failed` / `canceled` 再
    交负责人；`failed`、`canceled` 的没退成，不补录。
    逐笔看 metadata 里的 `ledgerEntryId`：
-   - **新库里有这条分录、但没有 `gateway_refunds` 记录**：按下面第 1 类
-     末尾的步骤用补录任务补（`--ledger-entry` 填这个 `ledgerEntryId`，
+   - **新库里有这条分录、但没有 `gateway_refunds` 记录**：先看这条分录
+     在新库有没有 `gateway_refund_parts`，也看这笔退款是不是落在首次付款
+     以外的 PaymentIntent（Top-up）上。两者都没有：按下面第 1 类末尾的
+     步骤用补录任务补（`--ledger-entry` 填这个 `ledgerEntryId`，
      `--refund` 填退款 id `re_…`，`--amount` 填 Stripe 上实际退出的金额，
      `--refunded-at` 填 Stripe 退款时间）。部分退款（退的比分录金额少）
      命令会自动补一行差额（`gateway_refund_shortfalls`），不用单独处理。
+     有任一种：这是按资金来源拆的退款，补录命令会拒绝（有 parts 时），
+     也不该补；按 `refund succeeded but record failed` 一节补
+     `gateway_refund_parts`，`payment_intent_id` 填这笔退款所在的
+     PaymentIntent。
    - **新库里没有这条分录**（取消、降价、过期、Dispute 等发生在恢复点
      之后）：**未决项**。这单的钱在新库里还记在 `SECURED:`，调度一起来
      可能照常推进、再退一次或把钱付给 Worker。在未决项清单里写明 Job、
@@ -2519,8 +2552,10 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    的 `== 待派发退款 ==` 一节（按上面「连接」的 run-task 示例对新库跑，
    不带 `--max-seq`；下面的 SQL 留作对照）——逐条确认 Stripe 上**没有**
    带这个 `ledgerEntryId` 的退款（打开该单 `job_payments.payment_intent_id`
-   对应的 PaymentIntent，看它下面的退款列表）；有的话按上面第一种子项
-   的补录任务步骤补。
+   对应的 PaymentIntent，看它下面的退款列表；这单有 Top-up 的，Top-up 的
+   PaymentIntent 也要逐个看）；有的话按上面第一种子项补。清单里有
+   parts、只拆了一部分的分录，只核对 Stripe 上有没有 parts 里还没记的
+   那几笔，有就补 parts，不用补录命令。
    查出来的分录里没有付款记录或还没有 PaymentIntent 的，调度本来就会
    跳过，属正常：
 

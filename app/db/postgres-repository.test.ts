@@ -11637,7 +11637,7 @@ describePg("runRestoreCheck：每一节与 runbook 手写 SQL 一致", () => {
     expect(sections[1].rows).toEqual(prefix);
     expect(sections[1].rows[0]).toMatchObject({ entry_count: "6" });
     expect(sections[2].rows).toEqual(balances);
-    // 前缀里 rc-e7～rc-e10 不计入：REQUESTER 余额只剩前 6 条的进出。
+    // 前缀里 rc-e7～rc-e12 不计入：REQUESTER 余额只剩前 6 条的进出。
     const limitedBalanceOf = Object.fromEntries(
       sections[2].rows.map((row) => [row.account, row.balance]),
     );
@@ -11917,6 +11917,30 @@ describePg("backfillRefund：逐项校验与写入", () => {
     );
 
     expect(result).toEqual({ ok: false, reason: "alreadyInShortfalls" });
+    expect(await refundRowCounts()).toEqual(before);
+  });
+
+  // 按资金来源拆退的分录（#2087）只写 parts：补录写进 gateway_refunds 会让
+  // 派发规则把整条分录当已处理、剩下的来源不再退，所以拆了一部分也要拒绝
+  // （#2118 代理验收）。
+  it("已有 gateway_refund_parts 记录（只拆了一部分）：拒绝且两张表都不写", async () => {
+    await pool.query(
+      "INSERT INTO gateway_refund_parts (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at) VALUES ('rb-e1', 'rb-j1', 'pi_rb_topup', 4000, 're_part_1', '2026-12-16T00:00:00Z')",
+    );
+    const before = await refundRowCounts();
+
+    const result = await backfillRefund(
+      pool,
+      {
+        ledgerEntryId: "rb-e1",
+        refundId: "re_test_part",
+        amount: 7000,
+        refundedAt: REFUND_AT,
+      },
+      { confirm: true },
+    );
+
+    expect(result).toEqual({ ok: false, reason: "alreadyInRefundParts" });
     expect(await refundRowCounts()).toEqual(before);
   });
 
