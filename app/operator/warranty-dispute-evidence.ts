@@ -68,8 +68,8 @@ export function warrantyDisputeEvidenceView(
 }
 
 /**
- * 证据页的查数入口：getForOperator（Claim，顺带查了本页不用的返修单）、
- * getDisputeByClaim、loadUserNames，固定 3 次查库，不随数据量增长
+ * 证据页的查数入口：getForOperator（Claim，顺带查了本页不用的返修单，
+ * 内部 2 次）、getDisputeByClaim、loadUserNames，固定 4 次查库，不随数据量增长
  *（#1101）。Claim 或 Dispute 任一不存在返回 undefined，由路由抛 404；
  * 形状非法的 claimId 由路由先过 isPlausibleId，不进这里。
  */

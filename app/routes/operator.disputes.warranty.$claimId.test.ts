@@ -269,6 +269,25 @@ describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
   });
 
+  // 门禁先于 claimId 校验：非 Operator 带未知或非法 claimId 也是 403，
+  // 不能靠 404 / 403 的差别探测 claimId 是否存在。
+  it("Worker / Requester 带未知或非法 claimId：仍是 403，不是 404", async () => {
+    const { route } = await loadRoute();
+    // 造一条真实数据只为建好账号；下面用的 claimId 都不是它。
+    await seedWarrantyDispute();
+
+    for (const userId of ["worker-1", "requester-1"]) {
+      const cookie = await loginExisting(userId);
+      for (const claimId of ["no-such-claim", "\u0000"]) {
+        const caught = await catchThrown(() =>
+          route.loader(loaderArgs(claimId, { Cookie: cookie })),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+    }
+  });
+
   // 单页路由的 .data 请求与页面请求走同一个 loader，门禁不能只挡页面。
   it("Worker / Requester 用 .data 请求：同样 403", async () => {
     const { route } = await loadRoute();
@@ -302,6 +321,20 @@ describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
     // $assignmentId），不下发原始 ref。
     expect(data.photos).toEqual([{ src: `/photos/${dispute.photoRefs[0]}` }]);
     expect(data.raisedAt).toBe(formatDateTime(dispute.raisedAt, "en"));
+    // 下发的字段集合锁死：多带一个字段（raisedBy、assignmentId、原始
+    // ref 等）就要先改这里。
+    expect(Object.keys(data).sort()).toEqual(
+      [
+        "claimId",
+        "description",
+        "lang",
+        "photos",
+        "raisedAt",
+        "statement",
+        "statusLabel",
+        "workerName",
+      ].sort(),
+    );
   });
 
   // ADR 0006：非资金功能不区分档位，财务同样放行（裁决表单在 #1338）。
@@ -588,7 +621,7 @@ describe("/operator/disputes/warranty/:claimId 渲染", () => {
     expect(definitionRows(html)).toEqual(
       expect.arrayContaining([
         ["原工人", "Alice Worker"],
-        ["Claim 状态", "已拒绝"],
+        ["返修申请状态", "已拒绝"],
         ["发起时间", "2026/12/11 20:30"],
       ]),
     );

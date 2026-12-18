@@ -75,9 +75,9 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   // 质保期 Dispute 证据页（#2025）：只读，以 claimId 为键。
   "operator.warranty.dispute.metaTitle": "质保期 Dispute · Labors",
   "operator.warranty.dispute.title": "质保期 Dispute",
-  "operator.warranty.dispute.description": "Claim 说明",
+  "operator.warranty.dispute.description": "返修申请说明",
   "operator.warranty.dispute.worker": "原工人",
-  "operator.warranty.dispute.status": "Claim 状态",
+  "operator.warranty.dispute.status": "返修申请状态",
   // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案，
   // 其余状态兜底显示这段，不空着。
   "operator.warranty.dispute.statusFallback": "其他状态",
