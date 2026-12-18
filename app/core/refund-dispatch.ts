@@ -93,8 +93,10 @@ export function refundDispatchRule(deps: {
       (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
       !refunded.has(entry.id);
     const due = (await deps.repo.listLedgerEntries()).filter(isRefundEntry);
-    // 每个 PaymentIntent 已经退出去的金额，从已落库的退款记录起算，本轮
-    // 退出去的随后累加。和付款记录缓存一样只存在于这一轮调用里（多实例
+    // 每个 PaymentIntent 开轮时已经退出去的金额（gateway_refunds 与当时
+    // 已落库的 parts 合计）：整轮冻结，不再累加——本轮两条路径退出去的
+    // 都记到下面的 roundRefundedByIntent，两条路径各扣「落库 + 本轮」
+    // 两笔（#1996）。和付款记录缓存一样只存在于这一轮调用里（多实例
     // 约束，不能放模块级）
     const refundedByIntent = new Map<string, Cents>();
     for (const record of await deps.repo.listGatewayRefunds()) {
@@ -131,26 +133,28 @@ export function refundDispatchRule(deps: {
     // 原路径的封顶也要算上 parts（#2100 代理验收）：同一笔 PI 可以既有
     // 原路径的 gateway_refunds、又有拆分路径的 gateway_refund_parts，只
     // 算前者会高估可退余额、把同一笔钱再退一次（网关会拒）。并进的是
-    // 这一轮开始时已落库的 parts；本轮拆分路径刚退的不并入（两路各自
-    // 扣自己这一路的本轮已退，见 inRoundByIntent），同轮交叠时超出的
-    // 那次网关会拒、下一轮按落库记录重算，钱不会多退
+    // 这一轮开始时已落库的 parts；本轮两条路径刚退的都不在这里，见
+    // roundRefundedByIntent
     for (const [intentId, amount] of partsByIntent) {
       refundedByIntent.set(
         intentId,
         (refundedByIntent.get(intentId) ?? 0) + amount,
       );
     }
-    // 拆分路径本轮已退出去的金额，按 PaymentIntent 累加：资金来源快照
-    // 是这一轮开始时查的，同一轮里前面分录退掉的要从封顶里扣掉。按分
-    // 录筛来源之后，同一个 Job 的分录可以一边走原路径、一边走拆分（分
-    // 录产生在 Top-up 生效前后两边），两边的封顶各自只扣自己这一路的
-    // 本轮已退：同一笔 PI 在同一轮被两条路径都退到时，超出的那次网关会
-    // 拒（可退余额不够，fake 与 Stripe 同样拒绝），按「refund dispatch
-    // failed」告警、下一轮按落库记录重算，不会重复退款
-    const inRoundByIntent = new Map<string, Cents>();
+    // 本轮两条路径已经退出去的金额，按 PaymentIntent 累加，网关一成功
+    // 就先记。同一笔 PI 在同一轮可以被两条路径都退到：按分录筛来源之
+    // 后，同一个 Job 的分录可以一边走原路径、一边走拆分（分录产生在
+    // Top-up 生效前后两边，#1996），两条路径算可退余额时都扣这张表——
+    // 原路径在 refundedByIntent（落库）之外再扣它，拆分路径在来源
+    // refunded（落库）之外扣它。不扣的话交叠的第二条会照没扣的余额调
+    // 网关，超出实收被拒（fake 与 Stripe 同样拒），按「refund dispatch
+    // failed」告警、下一轮按落库记录重算；扣了当轮就封顶，不用等下一
+    // 轮，两条路径也不会互相多退
+    const roundRefundedByIntent = new Map<string, Cents>();
     // 本轮已退金额不确定的 PaymentIntent：网关调用抛错（例如超时，钱可能
     // 其实已经退出去），或者退款成功但记录没落下。本轮跳过它剩下的分录
-    // （不调网关、不打日志），下一轮按落库的记录重算——否则后面的分录会
+    // （不调网关；被挡的分录打一条「refund deferred」，两条路径同口径），
+    // 下一轮按落库的记录重算——否则后面的分录会
     // 按没扣掉这笔的余额去退，下一轮重放时同一个幂等键的金额也会变
     const uncertain = new Set<string>();
     // 一轮内按 jobId 缓存付款记录查询；缓存是闭包局部变量，规则本身
@@ -246,7 +250,7 @@ export function refundDispatchRule(deps: {
         const refundable = Math.max(
           source.amount -
             source.refunded -
-            (inRoundByIntent.get(source.paymentIntentId) ?? 0),
+            (roundRefundedByIntent.get(source.paymentIntentId) ?? 0),
           0,
         );
         const toRefund = Math.min(remaining, refundable);
@@ -269,10 +273,11 @@ export function refundDispatchRule(deps: {
           uncertain.add(source.paymentIntentId);
           throw error;
         }
-        // 网关一成功就先累计：同一 PaymentIntent 后面的封顶按扣掉这笔算
-        inRoundByIntent.set(
+        // 网关一成功就先累计：同一 PaymentIntent 后面的封顶（两条路径
+        // 都算）按扣掉这笔算
+        roundRefundedByIntent.set(
           source.paymentIntentId,
-          (inRoundByIntent.get(source.paymentIntentId) ?? 0) + toRefund,
+          (roundRefundedByIntent.get(source.paymentIntentId) ?? 0) + toRefund,
         );
         // 只写 gateway_refund_parts，不写 gateway_refunds（同一笔钱只记
         // 一次）。落记录单独兜住：钱已经退了、只是没记上，告警文案同老
@@ -360,9 +365,15 @@ export function refundDispatchRule(deps: {
         // id」变回分录 id，网关侧会把同一条分录再退一次。防御（#2100 代
         // 理验收）：来源集合在分录产生时固定、applied 的 Top-up 没有代码
         // 会改掉，现在走不到这里；真出现这种数据（Top-up 被改成非
-        // applied 之类）就整条跳过——不调网关、不落记录、不告警，等人工
-        // 处理（与「没有付款记录」的分录同口径）
-        if (partsByEntry.get(entry.id) !== undefined) {
+        // applied 之类）就整条跳过——不调网关、不落记录，等人工处理（与
+        // 「没有付款记录」的分录同口径）。每轮打一条日志（#1996 验收 6，
+        // 以前静默）：人工处理的信号，文案写明是已有 parts、和本轮
+        // uncertain 挡住的那条区分开；只带分录与 PI id，不写金额
+        const entryParts = partsByEntry.get(entry.id);
+        if (entryParts !== undefined) {
+          console.error(
+            `refund deferred for entry ${entry.id} (paymentIntent ${[...entryParts.intents].join(", ")}): entry already has refund parts, waiting for manual handling`,
+          );
           continue;
         }
         if (!paymentByJob.has(entry.jobId)) {
@@ -372,19 +383,26 @@ export function refundDispatchRule(deps: {
           );
         }
         const payment = paymentByJob.get(entry.jobId);
-        if (
-          payment?.paymentIntentId === undefined ||
-          uncertain.has(payment.paymentIntentId)
-        ) {
+        if (payment?.paymentIntentId === undefined) {
+          continue;
+        }
+        // 被本轮 uncertain 挡住的分录每轮打一条日志（#1996 验收 6，以前
+        // 静默）：与拆分路径的「refund deferred」同口径，只带分录与 PI
+        // 两个 id。下面的局部 paymentIntentId 还没赋值，用付款记录里的
+        if (uncertain.has(payment.paymentIntentId)) {
+          console.error(
+            `refund deferred for entry ${entry.id} (paymentIntent ${payment.paymentIntentId}): refunded amount uncertain this round`,
+          );
           continue;
         }
         paymentIntentId = payment.paymentIntentId;
-        // 可退余额 = PaymentIntent 实收 − 已经退出去的（已落库的记录加
-        // 本轮前面分录退的），下限 0
+        // 可退余额 = PaymentIntent 实收 − 已经退出去的（开轮时已落库的
+        // gateway_refunds 与 parts，加本轮两条路径已退的，#1996），下限 0
         const refundable = Math.max(
           payment.price +
             payment.fee -
-            (refundedByIntent.get(paymentIntentId) ?? 0),
+            (refundedByIntent.get(paymentIntentId) ?? 0) -
+            (roundRefundedByIntent.get(paymentIntentId) ?? 0),
           0,
         );
         const toRefund = Math.min(entry.amount, refundable);
@@ -409,11 +427,12 @@ export function refundDispatchRule(deps: {
           uncertain.add(paymentIntentId);
           throw error;
         }
-        // 网关一成功就先累计：同一 PaymentIntent 后面的分录按扣掉这笔之后
-        // 的余额封顶
-        refundedByIntent.set(
+        // 网关一成功就先累计进本轮已退（#1996）：同一 PaymentIntent 后面
+        // 的分录（两条路径都算）按扣掉这笔之后的余额封顶；落库数留给下
+        // 一轮从 gateway_refunds 起算，refundedByIntent 整轮冻结
+        roundRefundedByIntent.set(
           paymentIntentId,
-          (refundedByIntent.get(paymentIntentId) ?? 0) + toRefund,
+          (roundRefundedByIntent.get(paymentIntentId) ?? 0) + toRefund,
         );
         // 退款成功后才落记录（顺序见类注释的幂等说明）。落记录单独兜住：
         // 钱已经退了、只是没记上，和「退款没发出」的 refund dispatch failed

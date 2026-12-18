@@ -4,7 +4,9 @@
 // 抛错；#1986 加 Top-up 的意图创建与取消，首次付款与兜底查询都跳过
 // Top-up 的意图；#1987 同键不同参数的冲突归到端口的
 // GatewayIdempotencyConflictError；#2091 加网关外退款造数
-// seedExternalRefund 与按退款号取退款 getRefund）。
+// seedExternalRefund 与按退款号取退款 getRefund；#2127 同 topUpId 换了
+// jobId 同样按冲突抛错，端口返回值去掉内部记录的 topUpId、与 Stripe
+// 同形（publicIntent）。
 
 import { randomUUID } from "node:crypto";
 
@@ -181,7 +183,9 @@ export class FakePaymentGateway implements PaymentGateway {
       }
       // 幂等重放：Stripe 原样重放第一次的结果（含被拒的 402 错误），
       // 适配器再按同一规则归一，所以要求验证的重放也回 requires_action
-      return input.customer ? offSessionView(existing) : { ...existing };
+      return input.customer
+        ? offSessionView(publicIntent(existing))
+        : publicIntent(existing);
     }
     // 意图 id 不走 nextReference 自增：e2e / seed-demo 每次组装都 new 一个
     // 本类，跨实例的自增会从头数，同一个库里第二次发布就撞
@@ -213,8 +217,9 @@ export class FakePaymentGateway implements PaymentGateway {
 
   /**
    * 为 Top-up 建收款意图（#1986）：按 topUpId 去重，与首次付款互不命中
-   * （createPaymentIntent 那边也跳过带 topUpId 的意图）。同 topUpId 金额
-   * 不同按「同键不同参数」抛错，与 Stripe 幂等键的语义对齐。
+   * （createPaymentIntent 那边也跳过带 topUpId 的意图）。同 topUpId 换了
+   * 参数（金额、jobId）按「同键不同参数」抛错，与 Stripe 幂等键
+   * `topup:<topUpId>` 的语义对齐（#2127）。
    */
   async createTopUpPaymentIntent(
     input: CreateTopUpPaymentIntentInput,
@@ -223,12 +228,12 @@ export class FakePaymentGateway implements PaymentGateway {
       (intent) => intent.topUpId === input.topUpId,
     );
     if (existing) {
-      if (existing.amount !== input.amount) {
+      if (existing.amount !== input.amount || existing.jobId !== input.jobId) {
         // 同键不同参数（#1987）：归到端口的 GatewayIdempotencyConflictError，
         // 与 Stripe 适配器的口径一致，调用方用一种 instanceof 分辨冲突
         throw new GatewayIdempotencyConflictError();
       }
-      return { ...existing };
+      return publicIntent(existing);
     }
     // 意图 id 的形状与首次付款一致（随机后缀，见 createPaymentIntent 里
     // 的注释）；在线付款，不确认，停在 requires_payment_method
@@ -242,11 +247,11 @@ export class FakePaymentGateway implements PaymentGateway {
       clientSecret: `${id}_secret_fake`,
     };
     this.paymentIntents.push(intent);
-    return { ...intent };
+    return publicIntent(intent);
   }
 
   async getPaymentIntent(id: string): Promise<PaymentIntentInfo> {
-    return { ...this.findIntent(id) };
+    return publicIntent(this.findIntent(id));
   }
 
   async cancelPaymentIntent(id: string): Promise<CancelPaymentIntentResult> {
@@ -456,7 +461,7 @@ export class FakePaymentGateway implements PaymentGateway {
     return refund === undefined ? undefined : { ...refund };
   }
 
-  private findIntent(id: string): PaymentIntentInfo {
+  private findIntent(id: string): FakePaymentIntent {
     const intent = this.paymentIntents.find((item) => item.id === id);
     if (!intent) {
       throw new Error(`payment intent not found: ${id}`);
@@ -528,4 +533,15 @@ function offSessionView(intent: PaymentIntentInfo): PaymentIntentInfo {
     return { ...intent, status: "requires_action" };
   }
   return { ...intent };
+}
+
+/**
+ * 端口返回值与 Stripe 同形（#2127）：内部记录的 topUpId（去重、兜底查询
+ * 按它跳过 Top-up 的意图）是 Fake 的私有实现细节，不带出——调用方要是
+ * 能从返回值读到它，写出的就是只在 Fake 上跑得通的代码。契约用例用
+ * toEqual 锁住键集合。
+ */
+function publicIntent(intent: FakePaymentIntent): PaymentIntentInfo {
+  const { topUpId: _topUpId, ...info } = intent;
+  return info;
 }
