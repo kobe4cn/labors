@@ -87,6 +87,14 @@ export default [
       "operator/disputes/:assignmentId",
       "routes/operator.disputes.$assignmentId.tsx",
     ),
+    // 质保期 Dispute 证据页（#2025，质保 3a/3）：以 claimId 为键的只读
+    // 页（同一个 Assignment 可以有多张 Claim），两档 Operator 都放行；
+    // 入口由后两张子票接（Claim 详情页链接 #2026、Dispute 列表阶段列
+    // #2027）。
+    route(
+      "operator/disputes/warranty/:claimId",
+      "routes/operator.disputes.warranty.$claimId.tsx",
+    ),
     // Warranty Claim 队列（#1544，质保 4a/6）：只读，列出 refused /
     // timedOut / reassigned 的 Claim，链接到详情页；侧栏入口在 #1545
     // （质保 4b/6，两档 Operator 都显示），处理表单在 #1546。
@@ -105,8 +113,10 @@ export default [
     // 导航入口由 #14 的最后一张子票接上。
     route("operator/credentials", "routes/operator.credentials.tsx"),
     // Operator 的 Worker 列表页（#2013，Ban 1c-1）：只读。下 Ban / 解除
-    // 表单由 #2014 加，Ban 历史详情页由 #2015 加；导航入口由 #1940 接上。
+    // 表单由 #2014 加；导航入口由 #1940 接上。
     route("operator/workers", "routes/operator.workers.tsx"),
+    // Ban 历史详情页（#2015，Ban 1c-3）：从列表页点 Worker 名进。
+    route("operator/workers/:id", "routes/operator.workers.$id.tsx"),
   ]),
   // /worker 本身 302 到 /worker/jobs：与 /requester 同理登记在布局之外，
   // 避免布局 loader（角色门禁）与页面 loader 的 redirect / 403 竞争完成

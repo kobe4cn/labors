@@ -14,6 +14,7 @@ import type { RoundedDistanceKm } from "../core/distance-rounding";
 import type { Lang } from "../i18n";
 import { linkHrefsByName, linkTagsByName } from "../test/markup";
 import type { JobSort } from "../worker/open-job-sort";
+import type { WorkerBanView } from "../worker/ban-notice";
 
 // 与 worker.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
 // 第一行有评分、第二行无评分（#490 的两种展示都覆盖）；两行都是个人
@@ -78,6 +79,8 @@ function renderJobs(
   profileIncomplete = false,
   /** 排序（#1829）：loader 下发的当前选中项，与 URL 参数一致。 */
   sort: JobSort = "start",
+  /** 被 Ban 的提示（#2010）：loader 下发的 ban（形状照 /worker/me），默认没被 Ban。 */
+  ban: WorkerBanView | null = null,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -101,7 +104,7 @@ function renderJobs(
       hydrationData={{
         loaderData: {
           "routes/worker": { lang },
-          "routes/worker.jobs": { lang, rows, profileIncomplete, sort },
+          "routes/worker.jobs": { lang, rows, profileIncomplete, sort, ban },
         },
       }}
     />,
@@ -431,5 +434,74 @@ describe("/worker/jobs 资料未填全的引导（#1535）", () => {
     expect(html).not.toContain("Profile incomplete");
     expect(html).not.toContain("Finish your profile to see matched jobs");
     expect(linkHrefsByName(html, "Complete your profile")).toEqual([]);
+  });
+});
+
+// #2010：被 Ban 的 Worker 在接单列表顶部看到与「我的」页同一个提示
+//（WorkerBanNotice，loader 下发 ban）；没被 Ban / 已解除 / 已到期
+//（ban 为 null）时不渲染。列表照常显示（不隐藏 Job），空列表分支
+//（EmptyState）也要能看到提示。
+describe("/worker/jobs 渲染：Ban 提示（#2010）", () => {
+  const BAN: WorkerBanView = {
+    reason: "Repeated no-shows after acceptance",
+    expiresAt: "2027-01-17T08:00:00.000Z",
+  };
+  const UNTIL = "Until 17 Jan 2027, 9:00 pm"; // 08:00Z 是 NZDT +13。
+
+  /** 提示区块内的文本（按 id 切片定位，整页 contain 会撞上别处同样的
+   *  词；区块里只有 Alert，取 id 起一段足够）。 */
+  function notice(html: string): string {
+    const start = html.indexOf('<div id="ban"');
+    if (start === -1) {
+      return "";
+    }
+    return html.slice(start, start + 2000);
+  }
+
+  it("有 ban：提示区块恰好一处，标题、到期行与理由按元素出现，卡片照常渲染", () => {
+    const html = renderJobs(ROWS, "en", false, "start", BAN);
+
+    // 先断言存在且唯一，下面的切片与否定断言才有意义（#1101）。
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    const segment = notice(html);
+    expect(segment).toContain("Paused from grabbing new jobs");
+    expect(segment).toContain(UNTIL);
+    expect(segment).toContain("Reason: Repeated no-shows after acceptance");
+    // 被 Ban 期间列表照常显示（不隐藏 Job）。
+    expect(html).toContain("Garden tidy-up");
+  });
+
+  it("有 ban 不设到期：显示「直到平台解除」", () => {
+    const html = renderJobs(ROWS, "en", false, "start", {
+      reason: "Under investigation",
+      expiresAt: null,
+    });
+
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    const segment = notice(html);
+    expect(segment).toContain("Until the platform lifts it");
+    expect(segment).toContain("Reason: Under investigation");
+    expect(segment).not.toContain("Until 17 Jan 2027");
+  });
+
+  it("无 ban：不渲染提示，列表标题照常显示", () => {
+    const html = renderJobs(ROWS, "en");
+
+    // 先断言列表渲染了（卡片标题恰好一处），否定断言才不是空过（#1101）。
+    expect(html.match(/id="ban"/g) ?? []).toHaveLength(0);
+    expect(html.match(/Garden tidy-up/g)).toHaveLength(1);
+    expect(html).not.toContain("Paused from grabbing new jobs");
+    expect(html).not.toContain(BAN.reason);
+  });
+
+  it("空列表分支也有 ban：提示出现在空状态之前", () => {
+    const html = renderJobs([], "en", false, "start", BAN);
+
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    const segment = notice(html);
+    expect(segment).toContain("Paused from grabbing new jobs");
+    expect(segment).toContain(UNTIL);
+    // 空状态照常渲染。
+    expect(html).toContain("No open jobs right now");
   });
 });

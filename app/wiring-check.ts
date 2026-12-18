@@ -48,8 +48,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   listOrganizationJobs: "#1478",
   // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
-  // Worker Ban：下 Ban / 解除在列表页（#2014）；历史详情页由 #2015 接上。
-  workerBanHistory: "#1939",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:
@@ -63,6 +61,8 @@ export const PAGE_EXEMPTIONS: Readonly<Record<string, string>> = {
   "/dev/ui": "永久豁免：开发用的组件展示页，只在开发环境可见（生产构建下 404），直接输入地址打开",
   // Worker 列表页（#2013）：导航入口由 #1940 接上，#1940 合并时删掉这项。
   "/operator/workers": "#1940",
+  // 质保期 Dispute 证据页（#2025）：Claim 详情页的入口由 #2026 接上，#2026 合并时删掉这项。
+  "/operator/disputes/warranty/:claimId": "#2026",
 };
 
 const COMMANDS_INTERFACE = "export interface Commands {";

@@ -2853,6 +2853,21 @@ test.describe.serial("主链路", () => {
     expect(dataResponse.status()).toBe(403);
   });
 
+  // #2015：Worker 打开 Operator 的 Ban 历史详情页同样 403（页面与 .data）。
+  test("Ban 历史详情：worker-1 访问 /operator/workers/:id 与 .data 都是 403（#2015）", async () => {
+    const page = workerPage!;
+    const response = await page.goto("/operator/workers/worker-2");
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const dataResponse = await page.request.get(
+      `${origin}/operator/workers/worker-2.data`,
+    );
+    expect(dataResponse.status()).toBe(403);
+  });
+
   // #1319 / #1390：付款方式 action（intent=start / confirm / remove）的门禁，
   // 文档 POST 与页面实际发的 .data POST 都测。
   // - Worker：角色门禁在前，403。
@@ -4798,6 +4813,60 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
     expect(await repo.listWorkerBanEvents(banWorker.id)).toHaveLength(2);
+  });
+
+  // #2015（票面 Browser check）：Ban 历史详情页。票面写的是「Worker 2」，
+  // 但共享种子账号不能 Ban，这里沿用上一步的专用 Worker（Ban Target
+  // 2014）：它已有「测试 Ban（明天到期）→ 解除测试」两条事件（第 4 步
+  // 今天到期被拒、没写入）。从列表点 Worker 名进详情页：地址是
+  // /operator/workers/<id>，两行按时间顺序，操作人是 operator-2 的姓名，
+  // 解除行到期日「No expiry」；页面不下发手机号。不存在的 id 得 404。
+  test("Ban 历史详情：operator-2 从列表点 Worker 名进详情，按顺序看到下 Ban 与解除，不存在的 id 404（#2015）", async () => {
+    const page = operatorPage!;
+    const banWorker = await repo.getUserByPhone("+64210002014");
+    expect(banWorker).toBeDefined();
+    const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
+      .toISOString()
+      .slice(0, 10);
+
+    await page.goto("/operator/workers");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/workers");
+    }
+    await page
+      .getByRole("row", { name: /^Ban Target 2014\b/ })
+      .getByRole("link", { name: "Ban Target 2014" })
+      .click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/workers/${banWorker!.id}$`),
+    );
+    await expect(
+      page.getByRole("heading", { name: "Ban history", level: 1 }),
+    ).toBeVisible();
+    await expect(page.getByText("Ban Target 2014", { exact: true })).toBeVisible();
+
+    const rows = page.locator("tbody tr");
+    await expect(rows).toHaveCount(2);
+    const first = rows.nth(0).getByRole("cell");
+    await expect(first.nth(0)).toHaveText("Ban");
+    await expect(first.nth(1)).toHaveText("Operator 2");
+    await expect(first.nth(3)).toHaveText("测试 Ban");
+    await expect(first.nth(4)).toHaveText(tomorrowNz);
+    const second = rows.nth(1).getByRole("cell");
+    await expect(second.nth(0)).toHaveText("Unban");
+    await expect(second.nth(1)).toHaveText("Operator 2");
+    await expect(second.nth(3)).toHaveText("解除测试");
+    await expect(second.nth(4)).toHaveText("No expiry");
+    const html = await page.content();
+    expect(html).not.toContain("+64210002014");
+    expect(html).not.toContain("0210002014");
+
+    const notFound = await page.goto("/operator/workers/no-such-id");
+    expect(notFound?.status()).toBe(404);
+    await expect(
+      page.getByRole("heading", { name: "Page not found" }),
+    ).toBeVisible();
   });
 
   // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
@@ -11876,6 +11945,70 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #2010（票面 Browser check）：被 Ban 的 Worker 在接单列表（/worker/jobs）
+  // 顶部看到与「我的」页同一个暂停接单提示（#2009 的 WorkerBanNotice），
+  // 解除后消失、列表照常渲染。用本用例现建的 Worker（不给 worker-1 /
+  // worker-2 留 Ban）；新 Worker 没填资料，列表走空状态分支，提示照样
+  // 在最顶部。先断言提示存在且唯一，再在解除后做否定断言。
+  test("被 Ban 的 Worker 接单列表顶部显示暂停接单提示与理由，解除后消失（#2010）", async ({
+    browser,
+  }) => {
+    const bannedPhone = "+64212009002";
+    const banned = await repo.createUser({ phone: bannedPhone, role: "worker" });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    try {
+      await login(page, bannedPhone, "/worker/jobs");
+      // 没被 Ban：页面没有提示区块（空状态分支照常渲染，作为已加载标记）。
+      await expect(
+        page.getByText("Finish your profile to see matched jobs"),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).toHaveCount(0);
+
+      await repo.banWorker({
+        workerId: banned.id,
+        operatorId: "operator-2",
+        reason: "Repeated no-shows",
+        expiresAt,
+        at: new Date(),
+      });
+      await page.reload();
+      const notice = page.locator("#ban");
+      await expect(notice).toHaveCount(1);
+      await expect(
+        notice.getByText("Paused from grabbing new jobs"),
+      ).toBeVisible();
+      await expect(
+        notice.getByText(`Until ${formatDateTime(expiresAt, "en")}`, {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(
+        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+      ).toBeVisible();
+      await fullPageScreenshot(page, "test-results/worker-2010-ban-notice-jobs-en.png");
+
+      // 解除后刷新：提示区块不再出现，页面照常渲染。
+      await repo.unbanWorker({
+        workerId: banned.id,
+        operatorId: "operator-2",
+        reason: "E2E unban after jobs notice check",
+        at: new Date(),
+      });
+      await page.reload();
+      await expect(
+        page.getByText("Finish your profile to see matched jobs"),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).toHaveCount(0);
+      await expect(page.getByText("Paused from grabbing new jobs")).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
   // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
   // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在
@@ -14596,6 +14729,147 @@ test.describe.serial("主链路", () => {
     expect(anonymousPhoto.headers()["location"]).toBe(
       `/login?redirectTo=${encodeURIComponent(photoPath)}`,
     );
+  });
+
+  // 质保期 Dispute 3a（#2025，#1336 拆 1/3，票面 Browser check 的沉淀）：
+  // Operator 质保期 Dispute 证据页（只读）。造数走真实命令层（同 #1334 的
+  // 用例，换一套手机号和 Job 标题）：验收 → 发起 Claim → 原 Worker 拒绝 →
+  // Requester 带 1 张照片发起 Dispute。普通运营（新建的 general Operator，
+  // 自己的 context，不动整场共用的 operatorPage 会话）打开
+  // /operator/disputes/warranty/<claimId>：Claim 描述、原 Worker（没有
+  // displayName，按 #1536 口径显示 id）、Claim 状态「Refused」、Dispute 说明
+  // （保留换行）、发起时间，恰好 1 张 <img>、src 是 /photos/<ref>；财务
+  // （operator-1，复用 operatorPage）同样看到 Claim 描述；no-such-id 是 404
+  // 页；Worker 打开页面或发 .data 请求都是 403。恶意 claimId 各类别与
+  // Requester 的 403 由 app/routes/operator.disputes.warranty.$claimId.test.ts 覆盖。
+  test("Operator 质保期 Dispute 证据页（只读）：普通运营看到 Claim 描述、原 Worker、Refused、Dispute 说明、1 张照片与发起时间；财务同样放行；未知 claimId 404；Worker 403（#2025）", async ({
+    browser,
+  }) => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000184",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty dispute evidence page";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const description = "The towel rail came loose again";
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      description,
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    const dispute = await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "The worker refused the repair.\nPlease check the photo.",
+    );
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+
+    // 普通运营：新建一个 general Operator，在自己的 context 里登录。
+    const generalPhone = "+64210000188";
+    await repo.createUser({
+      phone: generalPhone,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const generalContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const general = await generalContext.newPage();
+      await login(general, generalPhone, evidenceUrl);
+      await expect(general.getByText("General", { exact: true })).toBeVisible();
+      await expect(
+        general.getByRole("heading", {
+          level: 1,
+          name: "Warranty dispute",
+          exact: true,
+        }),
+      ).toBeVisible();
+      const claimCard = cardOf(general, "Claim");
+      await expect(
+        claimCard.getByRole("paragraph").filter({ hasText: description }),
+      ).toHaveText(description);
+      const claimRows = rowsOf(claimCard);
+      await expect(cell(claimRows, "Original Worker")).toHaveText(
+        claimWorker.id,
+      );
+      await expect(cell(claimRows, "Claim status")).toHaveText(/^Refused$/);
+      const disputeCard = general
+        .getByRole("heading", { level: 2, name: "Warranty dispute", exact: true })
+        .locator("..");
+      // 说明是用户原文，保留换行（innerText 里仍是两行）。
+      const statement = disputeCard
+        .getByRole("paragraph")
+        .filter({ hasText: "The worker refused the repair." });
+      await expect(statement).toHaveCount(1);
+      expect(await statement.innerText()).toBe(
+        "The worker refused the repair.\nPlease check the photo.",
+      );
+      const photos = disputeCard.locator("img");
+      await expect(photos).toHaveCount(1);
+      await expect(photos.nth(0)).toHaveAttribute(
+        "src",
+        `/photos/${dispute.photoRefs[0]}`,
+      );
+      // 照片真的读得回来（naturalWidth > 0，不是破图）。
+      await expect
+        .poll(() =>
+          photos
+            .nth(0)
+            .evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth),
+        )
+        .toBeGreaterThan(0);
+      await expect(cell(rowsOf(disputeCard), "Raised")).toHaveText(/\d{4}/);
+      // 只读：页面主区域没有表单、没有按钮。
+      await expect(general.locator("main form")).toHaveCount(0);
+      await expect(general.getByRole("main").getByRole("button")).toHaveCount(0);
+
+      // 未知 claimId：404 页面。
+      const missing = await general.goto("/operator/disputes/warranty/no-such-id");
+      expect(missing?.status()).toBe(404);
+      await expect(
+        general.getByRole("heading", { level: 1, name: "Page not found" }),
+      ).toBeVisible();
+    } finally {
+      await generalContext.close();
+    }
+
+    // 财务（operator-1）：复用 operatorPage；单跑时落在 /login 或页头不是
+    // Finance 档位才补登（写法同 #1334 的用例）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/categories");
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", "/operator/categories");
+      await operator.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+    const financeResponse = await operator.goto(evidenceUrl);
+    expect(financeResponse?.status()).toBe(200);
+    await expect(
+      cardOf(operator, "Claim")
+        .getByRole("paragraph")
+        .filter({ hasText: description }),
+    ).toHaveText(description);
+
+    // Worker（worker-2）：页面与 .data 都是 403。单跑时没有会话会是 302，先补登。
+    const worker = worker2Page!;
+    const probe = await worker.request.get(evidenceUrl, { maxRedirects: 0 });
+    if (probe.status() === 302) {
+      await login(worker, "+64210000003", "/worker/jobs");
+    }
+    expect(
+      (await worker.request.get(evidenceUrl, { maxRedirects: 0 })).status(),
+    ).toBe(403);
+    expect(
+      (
+        await worker.request.get(`${evidenceUrl}.data`, { maxRedirects: 0 })
+      ).status(),
+    ).toBe(403);
   });
 
   // 质保期 Dispute 2a（#1978，#1335 拆 1/2，票面 Browser check 的沉淀）：

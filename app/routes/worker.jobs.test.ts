@@ -825,3 +825,109 @@ describe("/worker/jobs loader：资料未填全（#1535）", () => {
     expect(result.profileIncomplete).toBe(true);
   });
 });
+
+// #2010：接单列表与「我的」页共用同一个 Ban 提示（WorkerBanNotice）。
+// 是否被 Ban 在 loader 里走命令层 myActiveBan（按 marketplace 的 clock
+// 判定，测试拨 workerRouteState.clock），下发形状照 /worker/me：只含
+// reason 与 ISO expiresAt，operatorId / bannedAt 不离开服务端。
+describe("/worker/jobs loader：Ban 提示（#2010）", () => {
+  const REASON = "Repeated no-shows after acceptance";
+  // FakeClock 起点（app/test/worker-routes.ts）。
+  const NOW = new Date("2027-01-10T08:00:00Z");
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  /** 有到期日的 Ban：恰好推到到期时刻算已到期（≤ now）。 */
+  const EXPIRES_AT = new Date(NOW.getTime() + 7 * DAY_MS);
+
+  async function seedBan(expiresAt: Date | null) {
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const ok = await repo.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt,
+      at: NOW,
+    });
+    if (!ok) {
+      throw new Error("banWorker 意外返回 false");
+    }
+  }
+
+  it("有到期日：loader 下发完整 ban（整对象只含 reason 与 ISO expiresAt），operatorId / bannedAt 不离开服务端", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: { reason: string; expiresAt: string | null } | null };
+
+    // 整个对象相等：多出 operatorId / bannedAt 会在这条就变红。
+    expect(result.ban).toEqual({
+      reason: REASON,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+  });
+
+  it("不设到期：expiresAt 为 null（持续到解除）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(null);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: { reason: string; expiresAt: string | null } | null };
+
+    expect(result.ban).toEqual({ reason: REASON, expiresAt: null });
+  });
+
+  it("解除后：ban 为 null", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const banned = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: unknown };
+    expect(banned.ban).toEqual({
+      reason: REASON,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+
+    const lifted = await workerRouteState.repo!.unbanWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Appeal accepted",
+      at: new Date(NOW.getTime() + DAY_MS),
+    });
+    expect(lifted).toBe(true);
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: unknown };
+    expect(result.ban).toBeNull();
+  });
+
+  it("时钟推进到到期时刻后：ban 为 null（到期那一刻起不再算 Ban）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const banned = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: unknown };
+    expect(banned.ban).toEqual({
+      reason: REASON,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+
+    // 拨 marketplace 的钟（workerRouteState.clock）：now === expiresAt，
+    // 边界按「到期那一刻起不再拦」（activeBanOf）。
+    workerRouteState.clock!.advance(7 * DAY_MS);
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: unknown };
+    expect(result.ban).toBeNull();
+  });
+});

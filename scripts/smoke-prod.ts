@@ -849,12 +849,17 @@ async function checkAddressLeak(port: number): Promise<void> {
       // 只读，门禁一并挡非 Operator。
       "/operator/disputes",
       "/operator/disputes/x",
+      // 质保期 Dispute 证据页（#2025，质保 3a/3）：只读，门禁一并挡非
+      // Operator。
+      "/operator/disputes/warranty/x",
       // Warranty Claim 队列（#1544，质保 4a/6）与详情页：只读，门禁一并
       // 挡非 Operator。
       "/operator/warranty-claims",
       "/operator/warranty-claims/x",
-      // Worker 列表页（#2013，Ban 1c-1）：只读，门禁一并挡非 Operator。
+      // Worker 列表页（#2013，Ban 1c-1）与 Ban 历史详情页（#2015，1c-3）：
+      // 只读，门禁一并挡非 Operator。
       "/operator/workers",
+      "/operator/workers/x",
       "/worker",
       "/worker/jobs",
       `/worker/jobs/${job.id}`,
@@ -1125,6 +1130,13 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
       { path: "/operator/jobs/%00", session: operatorSession, expectedPost: 405 },
       // Operator Dispute 证据页（#1211）：没有 action，POST 由框架回 405。
       { path: "/operator/disputes/%00", session: operatorSession, expectedPost: 405 },
+      // Operator 质保期 Dispute 证据页（#2025）：没有 action，POST 由框架
+      // 回 405；GET 先过 isPlausibleId，不拿 NUL 查库。
+      {
+        path: "/operator/disputes/warranty/%00",
+        session: operatorSession,
+        expectedPost: 405,
+      },
       // Operator Warranty Claim 详情（#1544）：没有 action，POST 由框架回 405。
       { path: "/operator/warranty-claims/%00", session: operatorSession, expectedPost: 405 },
       // Payout 批次明细页与付款文件 CSV（#1310）：财务门禁在前（上面建的是
