@@ -85,7 +85,13 @@ export class TopUpAlreadyPendingError extends Error {
 export function isTopUpAlreadyPendingError(
   error: unknown,
 ): error is TopUpAlreadyPendingError {
-  return error instanceof TopUpAlreadyPendingError;
+  if (error instanceof TopUpAlreadyPendingError) {
+    return true;
+  }
+  // 路由测试的 vi.resetModules() 会让路由模块与抛错的那份 Core 各持一份
+  // 实例（class 不是同一个），instanceof 失效时按 name 兜底——写法同
+  // rating.ts 的 isRatingRejectedError。
+  return error instanceof Error && error.name === "TopUpAlreadyPendingError";
 }
 
 /**
