@@ -9180,6 +9180,46 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #2094（票面 Browser check 1）：网关外退款登记页只开放给财务 Operator。
+  // 夹具发一张单再由 Requester 取消（走真实 cancelJob），账本里留下两条
+  // 还没派发的退款分录（工单价格 NZ$120.00、平台服务费 NZ$6.30），这张
+  // 单给下面 finance 的用例（#1026 之后）接着用。operator-2（general，
+  // 前面 Category 用例已登录）：详情页没有入口，直接访问登记页与 .data
+  // 都是 403。
+  let refundRegistrationJobId: string | undefined;
+  test("网关外退款登记：general Operator 看不到详情页入口，登记页 403（#2094）", async () => {
+    const page = operatorPage!;
+    const job = await publishE2eJob("requester-1", "E2E external refund job");
+    await cancelE2eJob("requester-1", job.id);
+    refundRegistrationJobId = job.id;
+
+    await page.goto(`/operator/jobs/${job.id}`);
+    // 否定断言前先断言页面主体唯一存在（标题、返回列表链接）。
+    await expect(
+      page.getByRole("heading", { level: 1, name: "E2E external refund job" }),
+    ).toHaveCount(1);
+    await expect(
+      page.getByRole("main").getByRole("link", { name: "Back to jobs" }),
+    ).toHaveCount(1);
+    await expect(
+      page.getByRole("link", { name: "Register external refunds" }),
+    ).toHaveCount(0);
+    await expect(
+      page.locator(`a[href="/operator/jobs/${job.id}/refunds"]`),
+    ).toHaveCount(0);
+
+    const dataStatus = await page.evaluate(
+      (url) => fetch(url).then((r) => r.status),
+      `/operator/jobs/${job.id}/refunds.data`,
+    );
+    expect(dataStatus).toBe(403);
+    const response = await page.goto(`/operator/jobs/${job.id}/refunds`);
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+  });
+
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
   // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
   //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），但
@@ -9427,6 +9467,66 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("row", { name: /Worker 1/ }).getByText("NZ$12.34"),
     ).toBeVisible();
+  });
+
+  // #2094（票面 Browser check 2–4）：operator-1（finance，#374 用例已登录）
+  // 从详情页入口进登记页，两条分录各显示 memo 与金额；原因留空提交只在
+  // 字段下提示、不弹确认框；填好退款号和原因后弹确认框，列出分录金额、
+  // 退款号、原因，点取消后框关、两条分录都还在。成功登记要网关上真有这
+  // 笔退款（e2e 的 Web 进程不连网关），由路由测试覆盖，这里不点确认。
+  test("网关外退款登记：finance 从详情页进登记页，原因必填，确认框可取消（#2094）", async () => {
+    const page = operatorPage!;
+    const jobId = refundRegistrationJobId!;
+    await page.goto(`/operator/jobs/${jobId}`);
+    const entry = page.getByRole("link", { name: "Register external refunds" });
+    await expect(entry).toHaveCount(1);
+    await expect(entry).toHaveAttribute(
+      "href",
+      `/operator/jobs/${jobId}/refunds`,
+    );
+    await entry.click();
+    await expect(page).toHaveURL(new RegExp(`/operator/jobs/${jobId}/refunds$`));
+    await expect(
+      page.getByRole("heading", { level: 2, name: "External refund registration" }),
+    ).toBeVisible();
+
+    const rows = page.getByRole("main").locator("tbody tr");
+    await expect(rows).toHaveCount(2);
+    const securedRow = rows.filter({ hasText: "Refund Secured Amount" });
+    const feeRow = rows.filter({ hasText: "Refund Service Fee" });
+    await expect(securedRow).toHaveCount(1);
+    await expect(securedRow).toContainText("NZ$120.00");
+    await expect(feeRow).toHaveCount(1);
+    await expect(feeRow).toContainText("NZ$6.30");
+
+    // 选工单价格那条分录，表单卡片出现。
+    await securedRow.getByRole("button").click();
+    const refundId = page.getByRole("textbox", { name: "Stripe refund id" });
+    const reason = page.getByRole("textbox", { name: "Reason" });
+    await expect(refundId).toBeVisible();
+    const form = page.locator("form", { has: refundId });
+    const dialog = page.getByRole("dialog");
+
+    // 原因留空：字段下提示必填，不弹确认框。
+    await refundId.fill("re_e2e2094");
+    await form.getByRole("button", { name: "Register refund" }).click();
+    await expect(form.getByText("A reason is required.")).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+
+    // 填好原因：弹确认框，列出分录、金额、退款号、原因。
+    await reason.fill("Refunded manually in Stripe dashboard");
+    await form.getByRole("button", { name: "Register refund" }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Refund Secured Amount");
+    await expect(dialog).toContainText("NZ$120.00");
+    await expect(dialog).toContainText("re_e2e2094");
+    await expect(dialog).toContainText("Refunded manually in Stripe dashboard");
+
+    // 取消：框关，两条分录都还在。
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(rows).toHaveCount(2);
+    await expect(securedRow).toHaveCount(1);
   });
 
   // 账号页（#1030，Operator）：Operator 外壳（operator-1，finance）也能
