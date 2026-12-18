@@ -9618,6 +9618,36 @@ describe("/requester/jobs/:jobId action：发起质保期 Dispute（#1978）", (
     ]);
   });
 
+  it("Dispute 已裁决（resolvedAt 有值）：loader 下发 pending=false、不再带「发起 Dispute」表单（#1978）", async () => {
+    const { requesterJobDetail, job, claim, cookie } =
+      await seedRefusedWithCookie();
+    const raised = await requesterJobDetail.action(
+      formActionArgs(job.id, disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect((raised as Response).status).toBe(302);
+
+    // 裁决入口由后续子票接上（#1337）；这里把已落库的 Dispute 读出来、
+    // 补上 resolvedAt 再交给 loader，锁定「pending 按 resolvedAt 判断」。
+    const store = workerRouteState.warrantyClaimStore!;
+    const rows = await store.listDisputesByAssignment(claim.assignmentId);
+    expect(rows).toHaveLength(1);
+    vi.spyOn(store, "listDisputesByAssignment").mockResolvedValue(
+      rows.map(({ dispute, claim: row }) => ({
+        dispute: { ...dispute, resolvedAt: new Date() },
+        claim: row,
+      })),
+    );
+
+    const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(warranty!.claims).toHaveLength(1);
+    expect(warranty!.claims[0]).toMatchObject({
+      id: claim.id,
+      status: "refused",
+      dispute: { pending: false },
+      canRaiseDispute: false,
+    });
+  });
+
   it("界面语言是 zh-CN 时发起：Dispute 说明记的原文语言是 zh-CN", async () => {
     const { requesterJobDetail, job, claim, cookie } =
       await seedRefusedWithCookie();
@@ -9713,6 +9743,36 @@ describe("/requester/jobs/:jobId action：发起质保期 Dispute（#1978）", (
     );
     expect(outcome.status).toBe(404);
     expect(JSON.stringify(outcome.body ?? {})).not.toContain("Still leaking");
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  it("本人另一张单的 claimId 提交到这张单：404，不落库（表单只作用于本单）", async () => {
+    const { requesterJobDetail, marketplace, claim, cookie } =
+      await seedRefusedWithCookie();
+    const { job: otherJob } = await seedAcceptedJob(marketplace);
+
+    const outcome = await runAction(
+      requesterJobDetail,
+      formActionArgs(otherJob.id, disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect(outcome.status).toBe(404);
+    expect(await disputeOf(claim.id)).toBeUndefined();
+  });
+
+  it("别的 Requester 在自己的单上提交本单 Claim 的 claimId：404，不落库", async () => {
+    const { requesterJobDetail, marketplace, claim } =
+      await seedRefusedWithCookie();
+    const cookie = await commitLoginFor("requester-2", {
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const { job: ownJob } = await seedAcceptedJob(marketplace, "requester-2");
+
+    const outcome = await runAction(
+      requesterJobDetail,
+      formActionArgs(ownJob.id, disputeFields(claim.id), { Cookie: cookie }),
+    );
+    expect(outcome.status).toBe(404);
     expect(await disputeOf(claim.id)).toBeUndefined();
   });
 

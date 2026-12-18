@@ -1551,6 +1551,15 @@ export async function action({ request, params }: Route.ActionArgs) {
       }
       return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
     }
+    // 页面上的表单只作用于本单（口径同确认返修完成）：claimId 必须是
+    // 这张 Job 的 Claim，别的单（即便同一 Requester / 组织）一律 404，
+    // 与「不存在」不可区分，不落库。
+    const targetClaim = await getServerWarrantyClaimStore().get(
+      parsed.value.claimId,
+    );
+    if (targetClaim === undefined || targetClaim.jobId !== job.id) {
+      throw data(null, { status: 404 });
+    }
     try {
       // 归属由 Core 比对 Claim 的 requesterId（ADR 0007：onBehalfOf 时是
       // orgId，组织成员可代发）；状态、质保期（按提交时刻）、有没有
