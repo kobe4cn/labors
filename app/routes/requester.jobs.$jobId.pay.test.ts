@@ -775,25 +775,9 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
   it("Top-up 已 applied（到账即生效的夹具默认行为）：404，页面请求和 .data 请求一样", async () => {
     const { pay, commitLogin } = await loadPayRoute();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    // instantPayment 开着（默认）：加价立即到账，Top-up 转 applied。
+    // instantPayment 开着（publishPaidOpenJob 会打开）：加价立即到账，Top-up 转 applied。
+    const job = await publishPaidOpenJob("requester-1");
     const { getServerMarketplace } = await import("../core/marketplace.server");
-    const job = await getServerMarketplace().publishJob({
-      requesterId: "requester-1",
-      title: "Garden tidy-up",
-      description: { text: "Mow the lawn", lang: "en" },
-      price: 12_000,
-      categoryId: "general-repair",
-      timeWindow: {
-        start: new Date("2027-01-11T20:00:00Z"),
-        end: new Date("2027-01-11T22:00:00Z"),
-      },
-      address: {
-        street: "12 Main Street",
-        suburb: "Mt Wellington",
-        city: "Auckland",
-        postcode: "1060",
-      },
-    });
     const changed = await getServerMarketplace().changeJobPrice(
       "requester-1",
       job.id,
