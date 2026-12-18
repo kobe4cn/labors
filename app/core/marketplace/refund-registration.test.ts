@@ -29,6 +29,8 @@ import {
   controlChars,
   emptyAndLong,
   fullWidthDigits,
+  invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -62,15 +64,22 @@ class TestRepository extends InMemoryRepository {
     fn: () => Promise<T>,
   ): Promise<T> {
     this.lockKeys.push(key);
-    const wasInLock = this.inLock;
-    this.inLock = true;
+    // 在锁真正开始执行时置位（不是调用 exclusive 时）：排队等锁期间
+    // 不算在锁里（#2139 代理验收补充）。
     return super.exclusive(key, async () => {
+      const wasInLock = this.inLock;
+      this.inLock = true;
       try {
         return await fn();
       } finally {
         this.inLock = wasInLock;
       }
     });
+  }
+
+  /** 当前是否在 exclusive 的回调里（网关调用不得发生在锁内）。 */
+  get locked(): boolean {
+    return this.inLock;
   }
 
   override async registerExternalRefund(
@@ -258,6 +267,15 @@ describe("parseStripeRefundId × 恶意输入用例集", () => {
   it.each(nonStrings)("$label：回落 undefined", ({ value }) => {
     expect(parseStripeRefundId(value)).toBeUndefined();
   });
+
+  // 不可见字符与 bidi 控制拼在合法前缀之后：只有白名单正则能挡住
+  // （#2139 代理验收补充）
+  it.each([...invisibleAndBidi, ...invisibleFormatting])(
+    "re_1A 后接 $label：回落 undefined",
+    ({ value }) => {
+      expect(parseStripeRefundId(`re_1A${value}`)).toBeUndefined();
+    },
+  );
 
   it("合法 re_ 退款号：原样返回（字母数字下划线，上限 250 字符）", () => {
     expect(parseStripeRefundId("re_1nAbC_Z09")).toBe("re_1nAbC_Z09");
@@ -601,6 +619,13 @@ describe("registerExternalRefund 核对拒绝（资金来源与金额）", () =>
       amount: 10_000,
       status: "succeeded",
     });
+    // 确认走的是「没有首次付款」这一支，而不是 PI 对不上（#2139 代理
+    // 验收补充）
+    const sources =
+      (await repo.getJobFundingSources([job.id])).get(job.id) ?? [];
+    expect(sources.some((source) => source.kind === "initial_payment")).toBe(
+      false,
+    );
     await expectRejected(
       marketplace,
       repo,
@@ -812,10 +837,20 @@ describe("exclusive(\"advance\") 锁（与退款派发规则同锁，#2133）", 
       payments,
     );
 
+    const getRefund = payments.getRefund.bind(payments);
+    const gatewayCallsInLock: boolean[] = [];
+    vi.spyOn(payments, "getRefund").mockImplementation(async (id) => {
+      gatewayCallsInLock.push(repo.locked);
+      return getRefund(id);
+    });
+
     await marketplace.registerExternalRefund(
       registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
     );
 
+    // 网关调用不在锁内（#2139 代理验收补充）：把 exclusive 外扩到包住
+    // 整个流程，这条就红
+    expect(gatewayCallsInLock).toEqual([false]);
     // 网关核对在锁外（不占锁），写库那次 exclusive 的 key 是 advance，
     // 且存储层被调时已在锁里。去掉命令里的 exclusive 包装，这条就红：
     // lockKeys 变成空数组、registerCallsInLock 变成 [false]
@@ -843,7 +878,10 @@ describe("exclusive(\"advance\") 锁（与退款派发规则同锁，#2133）", 
     const registration = marketplace.registerExternalRefund(
       registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
     );
+    const gatewaySpy = vi.spyOn(payments, "getRefund");
     await flush();
+    // 外层锁没放开时网关已核对过：核对不排在锁后面（#2139 代理验收补充）
+    expect(gatewaySpy).toHaveBeenCalledTimes(1);
     // 派发规则占着 advance 锁（已调网关、还没落记录）时，登记不写库；
     // 去掉命令里的 exclusive 包装，登记会立刻写库，这条就红
     expect(await repo.listGatewayRefunds()).toHaveLength(0);
