@@ -116,12 +116,15 @@ function strArray(values: FormValues, field: AutoGrabRuleField): string[] {
  * 现算（ADR 0014），action 不复用 loader 下发的值。
  */
 async function qualification(repo: ReturnType<typeof getServerRepository>, workerId: string) {
-  const [config, categories, validIds, tier, reliability] = await Promise.all([
+  const [config, categories, validIds, tier, reliability, ban] = await Promise.all([
     repo.getAutoGrabConfig(),
     repo.listCategories(),
     validCredentialTypeIdsFor(repo, workerId, clock.now()),
     tierForWorker(repo, workerId, clock.now()),
     getServerMarketplace().getReliability(workerId),
+    // 每次请求现查（不在 Web 进程缓存 Ban 状态）；到期由 activeBanFor
+    // 按当前时刻判定，到期或解除后自动回到原来的资格（#1963）。
+    repo.activeBanFor(workerId, clock.now()),
   ]);
   return {
     config,
@@ -129,7 +132,7 @@ async function qualification(repo: ReturnType<typeof getServerRepository>, worke
     qualifiedIds: qualifiedCategoryIds(categories, validIds),
     score: reliability.score,
     eligibility: autoGrabEligibility(
-      { tier: tier.tier, reliability: reliability.score },
+      { tier: tier.tier, reliability: reliability.score, banned: ban !== null },
       config.minReliability,
     ),
   };
@@ -155,7 +158,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 保存成功的提示靠 URL 参数（多实例约束，写法同 operator.open-phases）。
     saved: new URL(request.url).searchParams.get("saved") === "1",
     // 可选 Category：只列已获资格的（active 且 Credential 门槛已满足），
-    // 显示名在服务端拼好。查库次数是常数（qualification 内五次并读 +
+    // 显示名在服务端拼好。查库次数是常数（qualification 内六次并读 +
     // 规则、资料两次）。
     categories: qualifiedIds.map((id) => ({
       id,
@@ -285,17 +288,30 @@ export default function WorkerAutoGrabPage() {
           suburb: serviceArea.suburb,
           radius: String(serviceArea.radiusKm),
         });
-  // 「已暂停」的说明（#1908）：reliabilityLow 带当前分数与门槛，
-  // newcomer 一条。paused 蕴含资格不足，eligibility.ok 时不会有说明。
+  // 「已暂停」与「不能启用」的说明（#1908）：reliabilityLow 带当前分数
+  // 与门槛，newcomer 一条；banned（#1963）两处都复用 Grab 被拒的 Ban
+  // 文案，只说被平台暂停接单，不展示理由和到期日（#1971 口径，#1504
+  // 再做）。eligibility.ok 时没有说明。
   let pausedReason: string | undefined;
+  let ineligibleReason: string | undefined;
   if (!eligibility.ok) {
-    pausedReason =
-      eligibility.reason === "reliabilityLow"
-        ? fillTemplate(t(lang, "worker.autoGrab.paused.reliabilityLow"), {
-            score: String(score),
-            min: String(minReliability),
-          })
-        : t(lang, "worker.autoGrab.paused.newcomer");
+    switch (eligibility.reason) {
+      case "banned":
+        pausedReason = t(lang, "worker.jobDetail.grabRejected.banned");
+        ineligibleReason = pausedReason;
+        break;
+      case "newcomer":
+        pausedReason = t(lang, "worker.autoGrab.paused.newcomer");
+        ineligibleReason = t(lang, "worker.autoGrab.ineligible.newcomer");
+        break;
+      case "reliabilityLow":
+        pausedReason = fillTemplate(
+          t(lang, "worker.autoGrab.paused.reliabilityLow"),
+          { score: String(score), min: String(minReliability) },
+        );
+        ineligibleReason = t(lang, "worker.autoGrab.ineligible.reliabilityLow");
+        break;
+    }
   }
 
   return (
@@ -342,9 +358,7 @@ export default function WorkerAutoGrabPage() {
               已在上方已暂停区域里，这里再说「暂时不能启用」与勾选矛盾。 */}
           {!eligibility.ok && !enabled && (
             <p className="mt-1.5 text-[13px] text-muted-foreground">
-              {eligibility.reason === "reliabilityLow"
-                ? t(lang, "worker.autoGrab.ineligible.reliabilityLow")
-                : t(lang, "worker.autoGrab.ineligible.newcomer")}
+              {ineligibleReason}
             </p>
           )}
           {errorFor("enabled") !== undefined && (

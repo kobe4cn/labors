@@ -205,6 +205,20 @@ async function setMinReliability(minReliability: number): Promise<void> {
   });
 }
 
+/**
+ * 给 worker-1 下一条生效中的 Ban（#1963）。路由里的 clock 是模块内的
+ * 真实时钟，不是 workerRouteState.clock，所以下 Ban 时刻取真实当前时间。
+ */
+async function banWorker1(): Promise<void> {
+  await workerRouteState.repo!.banWorker({
+    workerId: "worker-1",
+    operatorId: "operator-1",
+    reason: "Repeated no-shows after acceptance",
+    expiresAt: null,
+    at: new Date(),
+  });
+}
+
 /** createRoutesStub 渲染整页（hydrationData 注入 loaderData / actionData）。 */
 function renderPage(
   Page: ComponentType,
@@ -823,6 +837,127 @@ describe("/worker/me/auto-grab 启停开关与资格（#1908）", () => {
       reads.mockRestore();
     }
   });
+  it("被 Ban：loader 下发 eligibility banned、规则开着 → paused true；newcomer 被 Ban 也报 banned（#1963 验收标准 2）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", { enabled: true }),
+    );
+    await banWorker1();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 种子 worker-1 是 newcomer：Ban 优先，只报 banned。
+    const newcomer = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(newcomer.eligibility).toEqual({ ok: false, reason: "banned" });
+
+    // 升为 skilled 且 Reliability 掉到 40：仍只报 banned，规则开着 → 已暂停。
+    await makeWorker1Eligible();
+    stubReliability40();
+    const banned = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(banned.eligibility).toEqual({ ok: false, reason: "banned" });
+    expect(banned.enabled).toBe(true);
+    expect(banned.paused).toBe(true);
+    // 规则配置保留：库里仍是启用的同一条规则。
+    expect(await workerRouteState.repo!.getAutoGrabRule("worker-1")).toEqual(
+      ruleFor("worker-1", { enabled: true }),
+    );
+  });
+
+  it("Ban 已到期（expiresAt 早于当前时间）：回到原来的判定，ok 且不暂停（#1963 验收标准 1）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await makeWorker1Eligible();
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", { enabled: true }),
+    );
+    const now = Date.now();
+    await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: new Date(now - 60 * 60 * 1000),
+      at: new Date(now - 2 * 60 * 60 * 1000),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(data.eligibility).toEqual({ ok: true });
+    expect(data.paused).toBe(false);
+  });
+
+  it("Ban 解除后：回到原来的判定（skilled → ok；newcomer → newcomer）（#1963 验收标准 1）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", { enabled: true }),
+    );
+    await banWorker1();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const before = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(before.eligibility).toEqual({ ok: false, reason: "banned" });
+
+    await workerRouteState.repo!.unbanWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Appeal accepted",
+      at: new Date(),
+    });
+    const newcomer = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(newcomer.eligibility).toEqual({ ok: false, reason: "newcomer" });
+
+    await makeWorker1Eligible();
+    const resumed = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(resumed.eligibility).toEqual({ ok: true });
+    expect(resumed.paused).toBe(false);
+    expect(resumed.enabled).toBe(true);
+  });
+
+  it("被 Ban 时直接 POST enabled=on：400 notEligible，库里 enabled 仍是 false（#1963）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await makeWorker1Eligible();
+    await workerRouteState.repo!.saveAutoGrabRule(ruleFor("worker-1"));
+    await banWorker1();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = validForm();
+    fd.set("enabled", "on");
+
+    const result = (await action(
+      actionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors).toEqual({ enabled: "notEligible" });
+    expect(await workerRouteState.repo!.getAutoGrabRule("worker-1")).toEqual(
+      ruleFor("worker-1"),
+    );
+  });
+
+  it("每次请求只查一次 Ban（activeBanFor 的 spy 计数为 1，查库次数是常数）（#1963 验收标准 2）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await banWorker1();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const reads = vi.spyOn(workerRouteState.repo!, "activeBanFor");
+    try {
+      await loader(loaderArgs({ Cookie: cookie }));
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(reads.mock.calls[0]![0]).toBe("worker-1");
+    } finally {
+      reads.mockRestore();
+    }
+  });
 });
 
 describe("/worker/me/auto-grab action：非法输入 400 不写库", () => {
@@ -904,6 +1039,8 @@ describe("/worker/me/auto-grab 组件渲染", () => {
       /** 预存一条规则（enabled 用给定值）。 */
       storedEnabled?: boolean;
       minReliability?: number;
+      /** 给 worker-1 下一条生效中的 Ban（#1963）。 */
+      banned?: boolean;
     } = {},
   ): Promise<string> {
     const { loader, commitLogin, Page } = await loadPage();
@@ -922,6 +1059,9 @@ describe("/worker/me/auto-grab 组件渲染", () => {
       await workerRouteState.repo!.saveAutoGrabRule(
         ruleFor("worker-1", { enabled: overrides.storedEnabled }),
       );
+    }
+    if (overrides.banned) {
+      await banWorker1();
     }
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     const data = (await loader(
@@ -1269,4 +1409,63 @@ describe("/worker/me/auto-grab 组件渲染", () => {
       expect(html).toContain(newcomerReason);
     },
   );
+
+  it.each([
+    {
+      lang: "en" as const,
+      title: "Paused",
+      body: "Your account has been banned from grabbing new jobs.",
+      newcomer: "your tier is Newcomer",
+    },
+    {
+      lang: "zh-CN" as const,
+      title: "已暂停",
+      body: "你的账号已被平台暂停接单。",
+      newcomer: "你的 Tier 还是新人",
+    },
+  ])(
+    "$lang：已启用规则被 Ban → 已暂停区域显示标题与 Ban 说明，不落进 newcomer / Reliability 文案（#1963 验收标准 2）",
+    async ({ lang, title, body, newcomer }) => {
+      const html = await renderWithLoader({
+        lang,
+        eligibleTier: true,
+        storedEnabled: true,
+        banned: true,
+      });
+
+      const paused = pausedSection(html);
+      expect(html.match(/data-testid="auto-grab-paused"/g)).toHaveLength(1);
+      expect(
+        paused.match(
+          new RegExp(`<h2 id="auto-grab-paused-title"[^>]*>${title}</h2>`),
+        ),
+      ).toHaveLength(1);
+      expect(
+        paused.match(
+          new RegExp(`<p id="auto-grab-paused-body"[^>]*>${body}</p>`),
+        ),
+      ).toHaveLength(1);
+      expect(paused).not.toContain(newcomer);
+      // 开关仍可操作（已暂停时能停用规则），且仍是开着的。
+      const toggle = enabledInputs(html);
+      expect(toggle).toHaveLength(1);
+      expect(toggle[0]).not.toContain('disabled=""');
+      expect(toggle[0]).toContain('checked=""');
+    },
+  );
+
+  it("被 Ban 且规则未启用：开关 disabled，旁边显示 Ban 说明而不是 newcomer 原因（#1963）", async () => {
+    const html = await renderWithLoader({ banned: true });
+
+    const toggle = enabledInputs(html);
+    expect(toggle).toHaveLength(1);
+    expect(toggle[0]).toContain('disabled=""');
+    expect(pausedSection(html)).toBe("");
+    expect(
+      html.match(
+        /<p class="mt-1\.5 text-\[13px\] text-muted-foreground">Your account has been banned from grabbing new jobs\.<\/p>/g,
+      ),
+    ).toHaveLength(1);
+    expect(html).not.toContain("Newcomers cannot enable Auto-Grab yet");
+  });
 });
