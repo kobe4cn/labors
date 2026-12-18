@@ -2623,6 +2623,9 @@ export function warrantyClaimStoreContract(
       const dispute = await store.insertDispute({
         ...newDispute(claim),
         submittedAt: DISPUTE_SUBMITTED_AT,
+        // 带上驳回类型（4c-2b 起结案条件含裁决类型），让这条用例落在
+        // 「提交人为空」这一分支上，而不是先被类型条件挡掉
+        verdictKind: "reject",
       });
 
       await expect(
