@@ -150,8 +150,10 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     await expect(
       warrantyRow.getByText("Warranty", { exact: true }),
     ).toBeVisible();
-    // 质保行不查 Claim，状态列是「—」。
-    await expect(warrantyRow.getByText("—", { exact: true })).toBeVisible();
+    // 质保行不查 Claim，状态列是「—」；来源列（#1351）对质保行也是「—」。
+    const warrantyCells = warrantyRow.getByRole("cell");
+    await expect(warrantyCells.nth(2)).toHaveText("—");
+    await expect(warrantyCells.nth(3)).toHaveText("—");
 
     await warrantyRow
       .getByRole("link", { name: warrantyTitle, exact: true })
