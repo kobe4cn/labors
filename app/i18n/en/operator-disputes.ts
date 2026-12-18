@@ -3,11 +3,15 @@
 // Record<keyof typeof en, string>. Status names reuse common.status.*.
 export default {
   "operator.disputes.metaTitle": "Disputes · Labors",
-  // Operator disputes list page (#1210, dispute 7a/10): read-only; the
-  // evidence page per row comes in a later sub-ticket.
+  // Operator disputes list page (#1210, dispute 7a/10): read-only. Since
+  // #2027 both phases live here: acceptance-stage rows and open
+  // warranty-period disputes, told apart by the Stage column.
   "operator.disputes.title": "Disputes",
   "operator.disputes.description":
-    "Assignments waiting for an Operator decision, and those with rework still open.",
+    "Assignments waiting for an Operator decision, those with rework still open, and open warranty-period disputes.",
+  "operator.disputes.column.phase": "Stage",
+  "operator.disputes.phase.acceptance": "Acceptance",
+  "operator.disputes.phase.warranty": "Warranty",
   "operator.disputes.column.job": "Job",
   "operator.disputes.column.status": "Status",
   "operator.disputes.empty": "No disputes waiting for a decision.",

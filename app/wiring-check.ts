@@ -39,6 +39,8 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   guaranteeWarrantyClaim: "由 #1337 删除",
   // 质保期 Dispute 的裁决入口（Operator 详情页）由 #1338 接。
   submitWarrantyDisputeVerdict: "#1338",
+  // 财务确认裁决的入口同样由 #1338 接。
+  confirmWarrantyDisputeVerdict: "#1338",
   // Organization：入口由 #1478 接上。
   registerOrganization: "#1478",
   addOrganizationMember: "#1478",

@@ -1,14 +1,19 @@
 // 运营后台 Dispute 列表的数据拼装（#1210，Dispute 7a/10）：从
-// Repository 与 Dispute 门面拼出待处理的行，供 /operator/disputes 只读
-// 列表。不做成 .server.ts：路由测试要注入内存替身。标题只在单次请求里
-// 查一次 Map（多实例部署，不进模块级缓存）；结案口径与
-// app/auth/commands.ts 的 jobIfContactVisible 一致（acceptedAt、
-// resolvedAt、withdrawn 任一有值即结案）。
+// Repository、Dispute 门面与 WarrantyClaimStore 拼出待处理的行，供
+// /operator/disputes 只读列表。Acceptance 阶段与质保期两类 Dispute 并进
+// 同一张列表（#2027，#432 决定 2A）。不做成 .server.ts：路由测试要注入
+// 内存替身。标题只在单次请求里查一次 Map（多实例部署，不进模块级缓存）；
+// Acceptance 行的结案口径与 app/auth/commands.ts 的 jobIfContactVisible
+// 一致（acceptedAt、resolvedAt、withdrawn 任一有值即结案）。
 import type { Disputes, DisputeRecord } from "../core/dispute";
+import type {
+  WarrantyClaimStore,
+} from "../core/warranty-claim";
 import type { Assignment, AssignmentStatus, Repository } from "../core/ports";
 
-/** 列表页的一行：Assignment id（链接证据页）、Job 标题、Assignment 状态。 */
-export interface DisputeRow {
+/** Acceptance 阶段的一行：Assignment id（链接证据页）、Job 标题、状态。 */
+export interface AcceptanceDisputeRow {
+  phase: "acceptance";
   assignmentId: string;
   /** 查标题用；路由 loader 下发给页面的行不带它（页面用不到）。 */
   jobId: string;
@@ -18,7 +23,22 @@ export interface DisputeRow {
 }
 
 /**
- * 待处理行（#1210 验收标准 1）。两类：
+ * 质保期的一行：Claim id（链接证据页 /operator/disputes/warranty/<claimId>）
+ * 与 Job 标题。状态列显示「—」：Claim 状态不在列表查（点了进证据页再看），
+ * 不为每行额外查 Claim。
+ */
+export interface WarrantyDisputeRow {
+  phase: "warranty";
+  claimId: string;
+  jobId: string;
+  title: string;
+}
+
+/** 列表页的一行，按阶段区分（#2027）。 */
+export type DisputeRow = AcceptanceDisputeRow | WarrantyDisputeRow;
+
+/**
+ * Acceptance 阶段的待处理行（#1210 验收标准 1）。两类：
  * 一是 disputed 且未结案——没有 Dispute 记录（第二次打回自动进
  * disputed、还没人建记录），或记录的 resolvedAt 为空（资金类裁决经
  * 财务确认后 Assignment 仍停在 disputed、只有 resolvedAt 有值，已结案，
@@ -34,15 +54,16 @@ export function selectDisputeRows(
   assignments: readonly Assignment[],
   records: readonly DisputeRecord[],
   titles: ReadonlyMap<string, string>,
-): DisputeRow[] {
+): AcceptanceDisputeRow[] {
   const recordByAssignment = new Map(
     records.map((record) => [record.assignmentId, record]),
   );
-  const rows: DisputeRow[] = [];
+  const rows: AcceptanceDisputeRow[] = [];
   for (const assignment of assignments) {
     const record = recordByAssignment.get(assignment.id);
     if (!isPending(assignment, record)) continue;
     rows.push({
+      phase: "acceptance",
       assignmentId: assignment.id,
       jobId: assignment.jobId,
       title: titles.get(assignment.jobId) ?? assignment.jobId,
@@ -70,25 +91,46 @@ function isPending(
 }
 
 /**
- * 列表页的查数入口：listAssignments 与 disputes.listAll 并行各查一次，
- * 选出行后再按选中行的 jobId 查一次标题——固定 3 次查库，不随
- * Assignment / Dispute 数量增长（#1101）。选中行先算一遍才能确定要查
- * 哪些标题，选中结果与 titles 无关，最后整体重算一遍拿到真标题。
+ * 列表页的查数入口：listAssignments、disputes.listAll 与质保的
+ * listOpenDisputes 并行各查一次，选出行后按两类选中行的 jobId 去重合并
+ * 再查一次标题——固定 4 次查库，不随 Assignment / Dispute / Claim 数量
+ * 增长（#1101）。选中行先算一遍才能确定要查哪些标题，选中结果与 titles
+ * 无关，最后整体重算一遍拿到真标题。质保行走 listOpenDisputes（只回
+ * resolvedAt 为空的记录），已结案的自然不进列表；顺序定为 Acceptance
+ * 行在前（assignments 的顺序），质保行接在后面（listOpenDisputes 的
+ * 插入顺序）。
  */
 export async function listDisputeRows(
   repo: Pick<Repository, "listAssignments" | "getJobTitles">,
   disputes: Pick<Disputes, "listAll">,
+  warrantyClaims: Pick<WarrantyClaimStore, "listOpenDisputes">,
 ): Promise<DisputeRow[]> {
-  const [assignments, records] = await Promise.all([
+  const [assignments, records, openDisputes] = await Promise.all([
     repo.listAssignments(),
     disputes.listAll(),
+    warrantyClaims.listOpenDisputes(),
   ]);
   const selected = selectDisputeRows(assignments, records, new Map());
-  if (selected.length === 0) {
+  if (selected.length === 0 && openDisputes.length === 0) {
     return [];
   }
   const titles = await repo.getJobTitles(
-    selected.map((row) => row.jobId),
+    // 去重：两类行可能指向同一张 Job（同一 Assignment 先进 disputed、
+    // 质保期内又发了 Claim），标题只查一次。
+    [
+      ...new Set([
+        ...selected.map((row) => row.jobId),
+        ...openDisputes.map((dispute) => dispute.jobId),
+      ]),
+    ],
   );
-  return selectDisputeRows(assignments, records, titles);
+  return [
+    ...selectDisputeRows(assignments, records, titles),
+    ...openDisputes.map((dispute) => ({
+      phase: "warranty" as const,
+      claimId: dispute.claimId,
+      jobId: dispute.jobId,
+      title: titles.get(dispute.jobId) ?? dispute.jobId,
+    })),
+  ];
 }

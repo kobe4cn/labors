@@ -2523,5 +2523,135 @@ export function warrantyClaimStoreContract(
         }),
       ).resolves.toBeUndefined();
     });
+
+    // ---- 财务确认（#1337 拆 4c-1）：条件写入，只记 confirmedBy / resolvedAt ----
+
+    it("confirmDispute：已提交且未结案的 Dispute 记下确认（confirmedBy / resolvedAt），其余字段不变；账本不动", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      const ledgerBefore = await handle.ledger();
+
+      const confirmed = await store.confirmDispute(dispute.id, {
+        confirmedBy: "operator-2",
+        resolvedAt: DISPUTE_RESOLVED_AT,
+      });
+
+      expect(confirmed).toEqual({
+        ...dispute,
+        verdictKind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+        confirmedBy: "operator-2",
+        resolvedAt: DISPUTE_RESOLVED_AT,
+      });
+      expect(await store.getDisputeByClaim(claim.id)).toEqual(confirmed);
+      // 确认只留痕：不写账
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+    });
+
+    it("confirmDispute：还没提交裁决返回 undefined，原记录不变", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+
+      await expect(
+        store.confirmDispute(dispute.id, {
+          confirmedBy: "operator-2",
+          resolvedAt: DISPUTE_RESOLVED_AT,
+        }),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.submittedAt).toBeUndefined();
+      expect(stored?.confirmedBy).toBeUndefined();
+    });
+
+    it("confirmDispute：已结案（财务已确认过）再确认返回 undefined，原记录不变", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      const first = await store.confirmDispute(dispute.id, {
+        confirmedBy: "operator-2",
+        resolvedAt: DISPUTE_RESOLVED_AT,
+      });
+      if (first === undefined) {
+        throw new Error("confirmDispute: first confirmation failed");
+      }
+
+      await expect(
+        store.confirmDispute(dispute.id, {
+          confirmedBy: "operator-3",
+          resolvedAt: DISPUTE_RAISED_AT_2,
+        }),
+      ).resolves.toBeUndefined();
+      expect(await store.getDisputeByClaim(claim.id)).toEqual(first);
+    });
+
+    it("confirmDispute：同一人（提交人 = 确认人）返回 undefined，确认留痕不落（四眼原则，#1512 / #1608）", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      const ledgerBefore = await handle.ledger();
+
+      await expect(
+        store.confirmDispute(dispute.id, {
+          confirmedBy: "operator-1",
+          resolvedAt: DISPUTE_RESOLVED_AT,
+        }),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+    });
+
+    it("confirmDispute：submitted_by 为空（submittedAt 已设、提交人不明）返回 undefined，fail-closed（四眼原则）", async () => {
+      const claim = await refusedClaim("assignment-1");
+      // 正常路径 submitDisputeVerdict 一定写提交人；「有提交时刻、没有
+      // 提交人」只能走 insertDispute 直接落库造出来（防御非法状态）。
+      const dispute = await store.insertDispute({
+        ...newDispute(claim),
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+
+      await expect(
+        store.confirmDispute(dispute.id, {
+          confirmedBy: "operator-2",
+          resolvedAt: DISPUTE_RESOLVED_AT,
+        }),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.submittedAt).toEqual(DISPUTE_SUBMITTED_AT);
+      expect(stored?.submittedBy).toBeUndefined();
+      expect(stored?.confirmedBy).toBeUndefined();
+    });
+
+    it("confirmDispute：Dispute 不存在（形状合法的未知 id / 恶意形状）返回 undefined，不抛错", async () => {
+      const claim = await refusedClaim("assignment-1");
+      await store.insertDispute(newDispute(claim));
+      await expect(
+        store.confirmDispute("00000000-0000-4000-8000-000000000000", {
+          confirmedBy: "operator-2",
+          resolvedAt: DISPUTE_RESOLVED_AT,
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        store.confirmDispute("no-such-dispute", {
+          confirmedBy: "operator-2",
+          resolvedAt: DISPUTE_RESOLVED_AT,
+        }),
+      ).resolves.toBeUndefined();
+    });
   });
 }

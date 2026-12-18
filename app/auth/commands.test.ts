@@ -766,6 +766,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.submitWarrantyDisputeVerdict("claim-1", { kind: "reject" }),
   },
   {
+    command: "confirmWarrantyDisputeVerdict",
+    roles: ["requester", "worker"],
+    call: (c) => c.confirmWarrantyDisputeVerdict("claim-1"),
+  },
+  {
     command: "submitDisputeVerdict",
     roles: ["requester", "worker"],
     call: (c) => c.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
@@ -1987,7 +1992,7 @@ describe("命令门面的角色收口", () => {
     ).resolves.toEqual([]);
   });
 
-  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / previewPayout / getPayoutBatch / listPayoutLines / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair / cancelWarrantyRepair 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
+  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / previewPayout / getPayoutBatch / listPayoutLines / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair / cancelWarrantyRepair / confirmWarrantyDisputeVerdict 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
     const { marketplace, warrantyClaims } = setup();
     // USERS.operator 没设 operatorPermission：两种普通运营只差有没有键。
     // 门面带全第四个参数：403 只能来自财务检查，不是「未接 WarrantyClaims」。
@@ -2031,6 +2036,9 @@ describe("命令门面的角色收口", () => {
       );
       await expectForbidden("Operator 调 cancelWarrantyRepair", () =>
         commands.cancelWarrantyRepair("claim-1"),
+      );
+      await expectForbidden("Operator 调 confirmWarrantyDisputeVerdict", () =>
+        commands.confirmWarrantyDisputeVerdict("claim-1"),
       );
       // advanceToNow 不分权限：去掉财务判断时这行不能跟着变 403。
       await expect(commands.advanceToNow()).resolves.toBeUndefined();
@@ -6059,6 +6067,97 @@ describe("质保期 Dispute 裁决命令（#1337）", () => {
     "退款金额是%s：校验失败，不落库（验收标准 3）",
     async (_label, value) => expectAmountRejected(value),
   );
+
+  // ── 财务确认（#1337 拆 4c-1）：确认即结案，只有财务能调 ──
+
+  it("财务确认驳回裁决：confirmedBy / resolvedAt 写上；Claim 状态、账本分录数、dispute_loss_events 都不变（验收标准 1，ADR 0006）", async () => {
+    const ctx = await disputedClaimCtx();
+    // 提交人是另一位 Operator（general）：提交与确认各是各的人（四眼，
+    // #1512 / #1608）
+    const submitter = commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "general" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    await submitter.submitWarrantyDisputeVerdict(ctx.raised.id, {
+      kind: "reject",
+    });
+    const claimBefore = await ctx.warrantyStore.get(ctx.raised.id);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    ctx.clock.advance(60_000);
+
+    const confirmed = await operatorCommands(
+      ctx,
+      "finance",
+    ).confirmWarrantyDisputeVerdict(ctx.raised.id);
+
+    expect(confirmed.submittedBy).toBe("operator-2");
+    expect(confirmed.confirmedBy).toBe("operator-1");
+    expect(confirmed.resolvedAt).toEqual(ctx.clock.now());
+    // 逐条断言：确认只留痕，Claim / 账本不动
+    expect(await ctx.warrantyStore.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    // 质保期 Dispute 的确认不走 Job Dispute 的败诉事件（#437）：一张都不写
+    expect(await ctx.disputeStore.lossEventsForWorker("worker-1")).toEqual([]);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      confirmed,
+    );
+  });
+
+  it("普通运营（含未设权限）确认裁决 403，确认留痕不落（验收标准 2）", async () => {
+    const ctx = await disputedClaimCtx();
+    await operatorCommands(ctx).submitWarrantyDisputeVerdict(ctx.raised.id, {
+      kind: "reject",
+    });
+    const before = await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id);
+    if (before === undefined) throw new Error("dispute missing");
+
+    await expectForbidden(
+      "general Operator 调 confirmWarrantyDisputeVerdict",
+      () =>
+        operatorCommands(ctx, "general").confirmWarrantyDisputeVerdict(
+          ctx.raised.id,
+        ),
+    );
+    await expectForbidden(
+      "未设权限 Operator 调 confirmWarrantyDisputeVerdict",
+      () => operatorCommands(ctx).confirmWarrantyDisputeVerdict(ctx.raised.id),
+    );
+    // 被拒的两次不落任何确认
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      before,
+    );
+  });
+
+  it("财务确认自己提交的裁决：抛 DisputeSelfConfirmationError，Dispute 与账本都不变；另一位财务照常确认（验收标准 2，#1512 / #1608）", async () => {
+    const ctx = await disputedClaimCtx();
+    const finance = operatorCommands(ctx, "finance");
+    const submitted = await finance.submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "reject" },
+    );
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      finance.confirmWarrantyDisputeVerdict(ctx.raised.id),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+    // 被拒后什么都不写：账本不多分录，裁决仍待确认、确认人未设
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      submitted,
+    );
+    // 提交人之外的另一位财务照常确认（种子里 operator-2 是普通运营，
+    // 这里自造第二个财务账号）
+    const confirmed = await commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "finance" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    ).confirmWarrantyDisputeVerdict(ctx.raised.id);
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-2");
+  });
 });
 
 describe("Dispute 裁决命令（#424）", () => {
