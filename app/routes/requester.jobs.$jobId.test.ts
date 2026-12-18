@@ -4045,6 +4045,50 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.abandonedAfterStart).toEqual({ processing: false });
   });
 
+  it("开工后放弃：只退了部分（shortfall 记差额）仍是处理中（#1876，#1852 拍板）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(
+      job.timeWindow.start.getTime() - clock.now().getTime() + 60_000,
+    );
+    await marketplace.abandon("worker-1", grabbed.id);
+    const entry = (await repo.listLedgerEntries())
+      .filter(
+        (candidate) =>
+          candidate.jobId === job.id &&
+          candidate.memo === "Refund Secured Amount (Abandonment)",
+      )
+      .at(-1)!;
+    // 网关只退了 1000，shortfall 记下其余差额。
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: 1000,
+      reference: "re_1",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      entryAmount: entry.amount,
+      refundedAmount: 1000,
+      shortfall: entry.amount - 1000,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { abandonedAfterStart: { processing: boolean } | null };
+
+    // 还有差额没退：不能说「已退回」，按处理中提示。
+    expect(entry.amount).toBeGreaterThan(1000);
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
+  });
+
   it("降价再取消：Service Fee 退款取最后一条 Refund Service Fee，不是把退款分录加总", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
