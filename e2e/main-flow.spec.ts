@@ -9073,6 +9073,85 @@ test.describe.serial("主链路", () => {
     await reworkOriginal.close();
   });
 
+  // #1323（票面 Browser check）：证据页裁决表单的「恶意发起」勾选框与
+  // 理由框。自造一张 Dispute（不复用 disputeAssignmentId，那张已被上一
+  // 个用例裁成待确认）：勾选不填理由提交 → 表单报错、勾选保持、仍未
+  // 裁决、库里没有 flag 事件；填理由提交 → 待财务确认、flag 事件落库
+  //（operator-2 是 general，两种权限都能带勾选提交）。
+  test("证据页恶意发起勾选：不填理由被拒且勾选保持，填理由提交后 flag 事件落库（#1323）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E bad faith flag job");
+    const assignment = await grabAndCheckIn("worker-1", job.id);
+    await submitEvidence("worker-1", assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await raiseE2eDisputeWithPhoto("worker-1", assignment.id);
+
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${assignment.id}`);
+    // 单跑（-g 过滤）时前面用例的登录被跳过：落在 /login 才补登录。
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", `/operator/disputes/${assignment.id}`);
+    }
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(rulingCard.getByText("Not ruled")).toBeVisible();
+
+    // 勾选框只在选了资金类裁决后出现（选 Rework 时不下发）：先选全付。
+    await rulingCard
+      .getByRole("radio", { name: "Pay worker in full" })
+      .check();
+    const badFaith = rulingCard.getByRole("checkbox", {
+      name: "Flag the requester for bad faith",
+    });
+    await badFaith.check();
+    // 勾选后理由框出现；不填理由直接提交。
+    await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
+
+    // 表单报错、勾选保持、仍未裁决（裁决与 flag 事件都不写）。
+    await expect(
+      rulingCard.getByText("Enter the reason for the bad-faith flag."),
+    ).toBeVisible();
+    await expect(badFaith).toBeChecked();
+    await expect(rulingCard.getByText("Not ruled")).toBeVisible();
+    const failedAttempts = await pool.query(
+      `select 1 from bad_faith_flag_events where assignment_id = $1`,
+      [assignment.id],
+    );
+    expect(failedAttempts.rowCount).toBe(0);
+
+    // 填理由提交：待财务确认，表单消失。
+    await rulingCard
+      .getByLabel("Reason for the bad-faith flag")
+      .fill("Photos are of a different property; dispute looks abusive.");
+    await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
+    await expect(
+      rulingCard.getByText("Pending finance confirmation"),
+    ).toBeVisible();
+    await expect(
+      rulingCard.getByText("Pay worker in full", { exact: true }),
+    ).toBeVisible();
+
+    // flag 事件落库：这条 Dispute 恰好一条，来源是提交裁决的 operator-2。
+    const { rows } = await pool.query<{
+      requester_id: string;
+      action: string;
+      operator_id: string;
+      reason: string;
+    }>(
+      `select requester_id, action, operator_id, reason
+         from bad_faith_flag_events
+        where assignment_id = $1`,
+      [assignment.id],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      requester_id: "requester-1",
+      action: "flag",
+      operator_id: "operator-2",
+      reason: "Photos are of a different property; dispute looks abusive.",
+    });
+  });
+
   test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
 
   // Requester 详情页的打回 UI（#1094，#768 落地的表单）：独立第三张
@@ -11609,12 +11688,12 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(2);
     const cards = page.locator("div.grid > div");
     // disputed 的单仍在锁定中（含 #658 带照片发起 Dispute 的那张
-    // NZ$120.00；#1182 组织工单照片用例那张 evidenceSubmitted 的
-    // NZ$120.00 也算在内）；欠款已被 #376 的 Payout 扣清：没有「未结
-    // Recovery」这一项。
+    // NZ$120.00、#1323 恶意发起勾选用例的那张 NZ$120.00；#1182 组织
+    // 工单照片用例那张 evidenceSubmitted 的 NZ$120.00 也算在内）；
+    // 欠款已被 #376 的 Payout 扣清：没有「未结 Recovery」这一项。
     await expect(cards).toHaveCount(4);
     await expect(cards.nth(0)).toContainText("Locked in assignments");
-    await expect(cards.nth(0)).toContainText("NZ$1,250.00");
+    await expect(cards.nth(0)).toContainText("NZ$1,370.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
     // 转账中（#1705）：#376 那一批还在「待转账」（PAYOUT_PENDING）。
@@ -11642,17 +11721,17 @@ test.describe.serial("主链路", () => {
     await expect(historyCells.nth(2)).toHaveText("NZ$12.34");
     await expect(historyCells.nth(3)).toHaveText("Pending transfer");
 
-    // 按单列表（#1706）：worker-1 十一行——已验收的 E2E main flow job
+    // 按单列表（#1706）：worker-1 十二行——已验收的 E2E main flow job
     // 的条目在 #376 那批的 pending 批次行里（转账中，金额是 Job 价格
-    // NZ$120.00）；其余十张（五张进行中、两张 disputed、一张 checkedIn、
-    // 一张 rejected、#1182 一张 evidenceSubmitted）已锁定。
+    // NZ$120.00）；其余十一张（五张进行中、三张 disputed、一张
+    // checkedIn、一张 rejected、#1182 一张 evidenceSubmitted）已锁定。
     await expect(
       page.getByRole("heading", { name: "Funds by assignment" }),
     ).toBeVisible();
     const fundsSection = page.locator("section", {
       has: page.getByRole("heading", { name: "Funds by assignment" }),
     });
-    await expect(fundsSection.locator("tbody tr")).toHaveCount(11);
+    await expect(fundsSection.locator("tbody tr")).toHaveCount(12);
     // #1707：标题下注明行金额是 Job 标价，调整类条目只计入上方汇总。
     await expect(
       fundsSection.getByText(
@@ -11675,7 +11754,7 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(
       fundsSection.getByText("Locked", { exact: true }),
-    ).toHaveCount(10);
+    ).toHaveCount(11);
     // 全程没有 Retention 字样（#1314 Scenario）。
     await expect(page.getByText(/Retention/i)).toHaveCount(0);
 

@@ -1035,14 +1035,38 @@ describe("/operator/disputes/:assignmentId loader：404", () => {
   });
 });
 
-/** 资金类裁决表单（#1293）：默认选拆分并带合法百分比。 */
+/** 资金类裁决表单（#1293）：默认选拆分并带合法百分比。#1323 加「恶意
+ *  发起」勾选框与理由框：badFaith 为 true 时带固定值 "on"（理由框默认
+ *  空串，与浏览器空 textarea 一致）；badFaithRaw 给畸形键形状（重复键、
+ *  File、别的值），此时覆盖 badFaith 的正常键。 */
 function verdictForm(
-  fields: { intent?: string; workerPercent?: string; omitPercent?: boolean } = {},
+  fields: {
+    intent?: string;
+    workerPercent?: string;
+    omitPercent?: boolean;
+    badFaith?: boolean;
+    badFaithReason?: string;
+    badFaithRaw?: Array<string | File>;
+  } = {},
 ): FormData {
   const form = new FormData();
   form.set("intent", fields.intent ?? "split");
   if (!fields.omitPercent) {
     form.set("workerPercent", fields.workerPercent ?? "30");
+  }
+  if (fields.badFaith) {
+    form.set("badFaith", "on");
+  }
+  // 理由键：勾选时浏览器总带（空 textarea 也是空串）；未勾选但给了值
+  // 也照样带（验「理由框有内容、未勾选不写 flag」）。
+  if (fields.badFaith || fields.badFaithReason !== undefined) {
+    form.set("badFaithReason", fields.badFaithReason ?? "");
+  }
+  if (fields.badFaithRaw !== undefined) {
+    form.delete("badFaith");
+    for (const value of fields.badFaithRaw) {
+      form.append("badFaith", value);
+    }
   }
   return form;
 }
@@ -1248,9 +1272,14 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
         (result as { data?: { error?: string } }).data?.error,
       ).toBe("invalid_percent");
       expect(
-        (result as { data?: { echo?: { intent?: string; workerPercent?: string } } })
-          .data?.echo,
-      ).toEqual({ intent: "split", workerPercent: value });
+        (
+          result as {
+            data?: {
+              echo?: { intent?: string; workerPercent?: string; badFaithChecked?: boolean };
+            };
+          }
+        ).data?.echo,
+      ).toEqual({ intent: "split", workerPercent: value, badFaithChecked: false });
       await expectLedgerUnchanged(ledgerBefore);
       // 不进 core：连 Dispute 记录都不建。
       expect(await disputeRecord(assignmentId)).toBeUndefined();
@@ -2173,6 +2202,324 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       );
       await expectLedgerUnchanged(ledgerBefore);
       expect(await disputeRecord(assignmentId)).toEqual(beforeRecord);
+    },
+  );
+});
+
+describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发起」勾选（#1323）", () => {
+  /** action 的请求参数：POST 表单，Origin 默认同站（写法同上面的 #1293 describe）。 */
+  function actionArgs(
+    assignmentId: string,
+    body: BodyInit,
+    headers: Record<string, string> = {},
+    options: { url?: string; noOrigin?: boolean } = {},
+  ): Route.ActionArgs {
+    const base: Record<string, string> = options.noOrigin
+      ? {}
+      : { Origin: "http://x" };
+    return {
+      request: new Request(
+        options.url ?? `http://x/operator/disputes/${assignmentId}`,
+        { method: "post", body, headers: { ...base, ...headers } },
+      ),
+      params: { assignmentId },
+      context: {},
+    } as Route.ActionArgs;
+  }
+
+  async function generalCookie(): Promise<string> {
+    return createOperator("operator-2", "+64210000005", "general");
+  }
+
+  async function financeCookie(): Promise<string> {
+    return createOperator("operator-1", "+64210000004", "finance");
+  }
+
+  /** 打标记不动账（账要等财务确认才写）：成功与拒绝路径账本都必须原样。 */
+  async function expectLedgerUnchanged(
+    before: Awaited<ReturnType<InMemoryRepository["listLedgerEntries"]>>,
+  ): Promise<void> {
+    expect(await state.repo!.listLedgerEntries()).toEqual(before);
+  }
+
+  /** 当前 Dispute 记录（经 mocked 的 getServerDisputes）。 */
+  async function disputeRecord(assignmentId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    return getServerDisputes().get(assignmentId);
+  }
+
+  /** Requester 的 Bad-faith Flag 事件（经与 store 同源的 facade 读回）。 */
+  async function badFaithEvents(requesterId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    return getServerDisputes().badFaithFlagEventsFor(requesterId);
+  }
+
+  /** 勾选并填理由的表单体（omitPercent 按裁决种类定）。 */
+  function flaggedForm(intent: string, workerPercent?: string): FormData {
+    return verdictForm({
+      intent,
+      omitPercent: workerPercent === undefined,
+      workerPercent,
+      badFaith: true,
+      badFaithReason: "Keeps rejecting finished work to dodge payment",
+    });
+  }
+
+  it("general 勾选并填理由提交全付 Worker：302，裁决留痕，requester-1 恰好多一条 flag 事件", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(assignmentId, flaggedForm("payWorker"), { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    // 裁决照常留痕；flag 事件恰好一条，对象 / 来源单 / 操作人 / 理由都对。
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(record?.submittedBy).toBe("operator-2");
+    const events = await badFaithEvents("requester-1");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      requesterId: "requester-1",
+      action: "flag",
+      assignmentId,
+      operatorId: "operator-2",
+      reason: "Keeps rejecting finished work to dodge payment",
+      at: expect.any(Date),
+    });
+    // 打标记不动账（账要等财务确认才写）。
+    await expectLedgerUnchanged(ledgerBefore);
+    // 别的 Requester 没有事件。
+    expect(await badFaithEvents("worker-1")).toEqual([]);
+  });
+
+  it("finance 勾选并填理由提交全退 Requester：同样产生 flag 事件（打标记不区分权限档位，ADR 0006）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await financeCookie();
+
+    const response = await route.action(
+      actionArgs(assignmentId, flaggedForm("refundRequester"), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((response as Response).status).toBe(302);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("refundRequester");
+    const events = await badFaithEvents("requester-1");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      requesterId: "requester-1",
+      action: "flag",
+      assignmentId,
+      operatorId: "operator-1",
+    });
+  });
+
+  it("勾选但没填理由：400 badFaithReasonRequired，回填勾选与裁决选项，裁决与事件都不写", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "payWorker", omitPercent: true, badFaith: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "badFaithReasonRequired",
+    );
+    // 回填：勾选状态与裁决选项都保留。
+    expect(
+      (result as { data?: { echo?: Record<string, unknown> } }).data?.echo,
+    ).toEqual({ intent: "payWorker", workerPercent: "", badFaithChecked: true });
+    // 裁决与 flag 事件都不写，账本原样。
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+    expect(await badFaithEvents("requester-1")).toEqual([]);
+    await expectLedgerUnchanged(ledgerBefore);
+  });
+
+  it.each([
+    // 只有空白在路由层就按 required 挡下（parseFreeText 先剥不可见字符
+    // 再 trim 判空）；TAB / LF / CR 是 parseFreeText 留下、由 core 拒的
+    // 一类，走的是 DisputeVerdictError 的映射。
+    ["只有空白", " \t ", "badFaithReasonRequired"],
+    ["超过 500 字符", "x".repeat(501), "badFaithReasonInvalid"],
+    ["含 NUL", "dodges\u0000payment", "badFaithReasonInvalid"],
+    ["含 DEL", "dodges\u007fpayment", "badFaithReasonInvalid"],
+    ["含 TAB（路由层放行、core 拒）", "dodges\tpayment", "badFaithReasonInvalid"],
+    ["含 LF / CR（路由层放行、core 拒）", "dodges\npayment\r", "badFaithReasonInvalid"],
+  ])(
+    "勾选但理由不合法（%s）：400 %s，裁决与事件都不写",
+    async (_label, reason, expectedError) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      const cookie = await generalCookie();
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const result = await route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({
+            intent: "refundRequester",
+            omitPercent: true,
+            badFaith: true,
+            badFaithReason: reason,
+          }),
+          { Cookie: cookie },
+        ),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      expect((result as { data?: { error?: string } }).data?.error).toBe(
+        expectedError,
+      );
+      expect(
+        (result as { data?: { echo?: Record<string, unknown> } }).data?.echo,
+      ).toEqual({
+        intent: "refundRequester",
+        workerPercent: "",
+        badFaithChecked: true,
+      });
+      expect(await disputeRecord(assignmentId)).toBeUndefined();
+      expect(await badFaithEvents("requester-1")).toEqual([]);
+      await expectLedgerUnchanged(ledgerBefore);
+    },
+  );
+
+  it("未勾选时提交（理由框有内容也一样）：裁决照常提交，不产生 flag 事件", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "payWorker",
+          omitPercent: true,
+          badFaithReason: "Keeps rejecting finished work to dodge payment",
+        }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((response as Response).status).toBe(302);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(await badFaithEvents("requester-1")).toEqual([]);
+  });
+
+  it.each([
+    ["重复键", ["on", "on"]],
+    ["File 值", [new File(["on"], "bad-faith")]],
+    ["别的值", ["yes"]],
+    ["空串", [""]],
+  ])("badFaith 键是%s：按未勾选处理，裁决照常提交、不写事件", async (_label, raw) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "payWorker",
+          omitPercent: true,
+          badFaithReason: "Keeps rejecting finished work to dodge payment",
+          badFaithRaw: raw,
+        }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((response as Response).status).toBe(302);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(await badFaithEvents("requester-1")).toEqual([]);
+  });
+
+  it.each(
+    (
+      [
+        ["Worker", () => loginExisting("worker-1")],
+        ["Requester", () => loginExisting("requester-1")],
+      ] as Array<[string, () => Promise<string>]>
+    ).flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].map(
+        (url) => [label, url, login] as const,
+      ),
+    ),
+  )(
+    "%s 带勾选和理由 POST %s：403，裁决与 flag 事件都不写",
+    async (label, url, login) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      const cookie = await login();
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            assignmentId,
+            flaggedForm("payWorker"),
+            { Cookie: cookie },
+            {
+              url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
+            },
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      await expectLedgerUnchanged(ledgerBefore);
+      expect(await disputeRecord(assignmentId)).toBeUndefined();
+      expect(await badFaithEvents("requester-1")).toEqual([]);
+      expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+        "disputed",
+      );
+      void label;
+    },
+  );
+
+  it.each([
+    ["外站 Origin", { Origin: "https://evil.example" }, false],
+    ["只带外站 Referer（无 Origin）", { Referer: "https://evil.example/x" }, true],
+    ["不带任何来源头", {}, true],
+  ])(
+    "跨站 POST（%s）带勾选和理由：403，裁决与 flag 事件都不写",
+    async (_label, headers, noOrigin) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      const cookie = await generalCookie();
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            assignmentId,
+            flaggedForm("payWorker"),
+            { Cookie: cookie, ...headers },
+            // 后两种连 actionArgs 默认补的同站 Origin 也不给。
+            { noOrigin },
+          ),
+        ),
+      );
+
+      expect((caught as Response).status).toBe(403);
+      await expectLedgerUnchanged(ledgerBefore);
+      expect(await disputeRecord(assignmentId)).toBeUndefined();
+      expect(await badFaithEvents("requester-1")).toEqual([]);
     },
   );
 });
