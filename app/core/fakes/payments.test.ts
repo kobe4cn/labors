@@ -1,7 +1,7 @@
 // FakePaymentGateway 的 Top-up 幂等语义（#1987）：与 Stripe 的幂等键
-// 对齐——同一个 topUpId 同参数重放返回同一个意图，换了金额按「同键不同
-// 参数」抛端口的 GatewayIdempotencyConflictError，调用方与真实网关用同
-// 一种方式分辨冲突。去掉这一归类，第二条要红。
+// 对齐——同一个 topUpId 同参数重放返回同一个意图，换了金额或换了 jobId
+//（#2127）按「同键不同参数」抛端口的 GatewayIdempotencyConflictError，
+// 调用方与真实网关用同一种方式分辨冲突。去掉这一归类，后两条要红。
 
 import { describe, expect, it } from "vitest";
 
@@ -39,5 +39,21 @@ describe("FakePaymentGateway.createTopUpPaymentIntent", () => {
     );
     // 冲突的这次调用没有留下新的意图
     expect(gateway.paymentIntents).toHaveLength(1);
+  });
+
+  // #2127：Stripe 的幂等键是 topup:<topUpId>，换 jobId 也是换参数，
+  // 同样是幂等冲突，不能拿旧意图静默顶回
+  it("同一个 topUpId 换了 jobId 再调：抛 GatewayIdempotencyConflictError", async () => {
+    const gateway = new FakePaymentGateway();
+    await gateway.createTopUpPaymentIntent(input);
+
+    const error: unknown = await gateway
+      .createTopUpPaymentIntent({ ...input, jobId: "job-2038" })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(GatewayIdempotencyConflictError);
+    // 冲突的这次调用没有留下新的意图，原意图的 jobId 不被改动
+    expect(gateway.paymentIntents).toHaveLength(1);
+    expect(gateway.paymentIntents[0]?.jobId).toBe(input.jobId);
   });
 });
