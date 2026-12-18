@@ -57,6 +57,10 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.status.rejectedByRequester": "被打回",
   "common.status.handedToOperator": "已转交运营裁决",
   "common.status.disputed": "Dispute 中",
+  // Dispute 结案徽章（#2163，#956 拆）：资金裁决确认结案后的共用徽章状态
+  //（「争议」一律写 Dispute，「结案」与 operator.disputeEvidence 的裁决
+  // 状态一致）。
+  "common.status.disputeResolved": "已结案",
   "common.status.reworkPending": "返工待提交",
   "common.status.withdrawn": "已退出",
   "common.status.pendingPayment": "待付款",

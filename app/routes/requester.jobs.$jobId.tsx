@@ -150,6 +150,7 @@ import { PageHeader } from "../ui/page-header";
 import { VariationNoteText } from "../ui/variation-note-text";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { PriceBreakdown } from "../ui/price-breakdown";
+import { disputeBadgeStatus } from "../ui/dispute-badge";
 import { StatusBadge } from "../ui/status-badge";
 
 /** GeoFix 下发前的串行化：capturedAt 转 ISO 字符串，组件里 new Date 还原
@@ -2097,6 +2098,10 @@ export default function RequesterJobDetailPage() {
     }
   }
 
+  // 标题旁徽章（#2163，#956 拆）：资金裁决经财务确认结案后 Assignment 仍
+  // 停在 disputed（#22 决定 2A），徽章按共用口径换成 disputeResolved。
+  const badgeStatus = disputeBadgeStatus(status, dispute?.kind === "resolved");
+
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -2106,8 +2111,8 @@ export default function RequesterJobDetailPage() {
                 PageHeader 的 h1，原文收进描述区的 <details>（#807）。 */}
             {translatedTitle ?? title}
             <StatusBadge
-              status={status}
-              label={t(lang, requesterStatusKey(status, isDelivery))}
+              status={badgeStatus}
+              label={t(lang, requesterStatusKey(badgeStatus, isDelivery))}
             />
           </span>
         }
