@@ -2049,6 +2049,129 @@ export function warrantyClaimStoreContract(
       );
     });
 
+    // ---- insertDispute 的引用完整性（#1979，#1334 验收留下的后续）----
+    // PG 靠 claim_id / assignment_id 的外键拒绝：Claim 不存在（或形状
+    // 不对，含 NUL 的串直接 invalid byte sequence）都抛原始错误、不落
+    // 行；内存实现挡在写入前，同样拒绝。两种实现的公开行为一致：抛错、
+    // 什么都不写。
+
+    // 两边的错误在调用方眼里必须是同一类（#1979 验收「抛出的错误和 PG
+    // 一致」）：PG 抛驱动的原始外键 / 编码错误，内存实现抛普通 Error，
+    // 都是 Error 实例、都不是 WarrantyDisputeAlreadyExistsError（调用方
+    // 唯一会区分的业务错误），上层一律按 500 处理。SQLSTATE 和消息是
+    // 驱动细节，不在契约里比对（同 saveRating #975 的口径）。
+    async function expectNonDomainRejection(
+      promise: Promise<unknown>,
+    ): Promise<void> {
+      const error = await promise.then(
+        () => undefined,
+        (rejection: unknown) => rejection,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(WarrantyDisputeAlreadyExistsError);
+    }
+
+    it("insertDispute：Claim 不存在（形状合法的未知 id）拒绝插入，不落数据（#1979）", async () => {
+      const claim = await store.insert(newClaim("assignment-1"));
+      const saved = await store.insertDispute(newDispute(claim));
+      const ghostClaimId = "00000000-0000-4000-8000-000000000000";
+      await expectNonDomainRejection(
+        store.insertDispute({ ...newDispute(claim), claimId: ghostClaimId }),
+      );
+      // 被拒的那次不落库：已存的还是原来那一条，幽灵 Claim 下没有记录
+      expect(
+        (await store.listOpenDisputes()).map((dispute) => dispute.id),
+      ).toEqual([saved.id]);
+      expect(await store.getDisputeByClaim(ghostClaimId)).toBeUndefined();
+    });
+
+    it.each(allMaliciousStrings)(
+      "insertDispute：claimId 形状不符合 isPlausibleId（$label）拒绝插入，不落数据（#1979）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        const saved = await store.insertDispute(newDispute(claim));
+        await expectNonDomainRejection(
+          store.insertDispute({
+            ...newDispute(claim),
+            claimId: value as unknown as string,
+          }),
+        );
+        expect(
+          (await store.listOpenDisputes()).map((dispute) => dispute.id),
+        ).toEqual([saved.id]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "insertDispute：claimId 不是字符串（$label）拒绝插入，不落数据（#1979）",
+      async ({ value }) => {
+        const claim = await store.insert(newClaim("assignment-1"));
+        const saved = await store.insertDispute(newDispute(claim));
+        await expectNonDomainRejection(
+          store.insertDispute({
+            ...newDispute(claim),
+            claimId: value as unknown as string,
+          }),
+        );
+        expect(
+          (await store.listOpenDisputes()).map((dispute) => dispute.id),
+        ).toEqual([saved.id]);
+      },
+    );
+
+    it.each(allMaliciousStrings)(
+      "insertDispute：assignmentId 形状不符合 isPlausibleId（$label）拒绝插入，不落数据（#1979）",
+      async ({ value }) => {
+        // 已有的 Dispute 挂在另一张 Claim 上：这张 Claim 还没有 Dispute，
+        // 测的是 assignment_id 这一路，不会先撞 claim_id 唯一约束
+        const other = await store.insert(newClaim("assignment-2"));
+        const saved = await store.insertDispute(newDispute(other));
+        const claim = await store.insert(newClaim("assignment-1"));
+        await expectNonDomainRejection(
+          store.insertDispute({
+            ...newDispute(claim),
+            assignmentId: value as unknown as string,
+          }),
+        );
+        expect(
+          (await store.listOpenDisputes()).map((dispute) => dispute.id),
+        ).toEqual([saved.id]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "insertDispute：assignmentId 不是字符串（$label）拒绝插入，不落数据（#1979）",
+      async ({ value }) => {
+        // 已有的 Dispute 挂在另一张 Claim 上：这张 Claim 还没有 Dispute，
+        // 测的是 assignment_id 这一路，不会先撞 claim_id 唯一约束
+        const other = await store.insert(newClaim("assignment-2"));
+        const saved = await store.insertDispute(newDispute(other));
+        const claim = await store.insert(newClaim("assignment-1"));
+        await expectNonDomainRejection(
+          store.insertDispute({
+            ...newDispute(claim),
+            assignmentId: value as unknown as string,
+          }),
+        );
+        expect(
+          (await store.listOpenDisputes()).map((dispute) => dispute.id),
+        ).toEqual([saved.id]);
+      },
+    );
+
+    it("insertDispute：Claim 已有 Dispute 时，assignmentId 形状不对也按重复发起报 WarrantyDisputeAlreadyExistsError（与 PG 唯一约束先于外键的次序一致，#1979）", async () => {
+      // 并发下两次发起撞车时调用方看到的错误不能因实现而异：PG 的唯一
+      // 约束在插行时检查，外键是行后触发器，所以先报 claim_id 重复
+      const claim = await store.insert(newClaim("assignment-1"));
+      const saved = await store.insertDispute(newDispute(claim));
+      await expect(
+        store.insertDispute({ ...newDispute(claim), assignmentId: "//" }),
+      ).rejects.toBeInstanceOf(WarrantyDisputeAlreadyExistsError);
+      expect(
+        (await store.listOpenDisputes()).map((dispute) => dispute.id),
+      ).toEqual([saved.id]);
+    });
+
     it("getDisputeByClaim：未知 id 返回 undefined", async () => {
       const claim = await store.insert(newClaim("assignment-1"));
       await store.insertDispute(newDispute(claim));

@@ -14025,7 +14025,14 @@ test.describe.serial("主链路", () => {
   // 发起被拒、不落库。页面上：财务的质保队列这一行仍是 Refused、详情页
   // Status 仍是 Refused 且「Reassign repair」照常；Requester 的 Job 详情
   // 质保区块仍是「Worker declined the repair」。
-  test("requester-1 对 refused 的 Warranty Claim 发起质保期 Dispute（命令层）：warranty_disputes 一条，Claim / Assignment 状态与账本不变，重复发起被拒；运营队列与详情、Requester Job 详情仍显示 Refused（#1334）", async () => {
+  //
+  // #1979（#1335 拆 2/2）：同一张质保期 Dispute 说明照片经 /photos/:ref
+  // 读回——照片只在 warranty_disputes.photo_refs 里，不被任何 Assignment
+  // 或 Acceptance Dispute 引用：本单 Requester 与 Operator 200（image/jpeg），
+  // 别的 Worker（worker-1、worker-2）404，未登录 302 到 /login。组织成员、
+  // 别的 Requester 与「404 时存储 get 没被调用」、查库次数由
+  // app/routes/photos.test.ts 覆盖。
+  test("requester-1 对 refused 的 Warranty Claim 发起质保期 Dispute（命令层）：warranty_disputes 一条，Claim / Assignment 状态与账本不变，重复发起被拒；运营队列与详情、Requester Job 详情仍显示 Refused（#1334）；说明照片经 /photos/:ref 按本单可见性放行（#1979）", async ({ request }) => {
     const claimWorker = await repo.createUser({
       phone: "+64210000182",
       role: "worker",
@@ -14121,6 +14128,48 @@ test.describe.serial("主链路", () => {
       claims.nth(0).getByText("Worker declined the repair", { exact: true }),
     ).toBeVisible();
     await expect(claims.nth(0).getByText(description)).toBeVisible();
+
+    // #1979：质保期 Dispute 说明照片的 /photos/:ref 授权。
+    const photoRef = dispute.photoRefs[0]!;
+    const photoPath = `/photos/${photoRef}`;
+    const ownPhoto = await requester.request.get(photoPath);
+    expect(ownPhoto.status()).toBe(200);
+    expect(ownPhoto.headers()["content-type"]).toBe(
+      PLACEHOLDER_JPEG_PHOTO.mimeType,
+    );
+    expect(ownPhoto.headers()["cache-control"]).toBe("private, no-store");
+    expect((await ownPhoto.body()).equals(PLACEHOLDER_JPEG_PHOTO.buffer)).toBe(
+      true,
+    );
+    const operatorPhoto = await operator.request.get(photoPath);
+    expect(operatorPhoto.status()).toBe(200);
+    expect(operatorPhoto.headers()["content-type"]).toBe(
+      PLACEHOLDER_JPEG_PHOTO.mimeType,
+    );
+    // 别的 Worker：worker-1 / worker-2 都不是这张单的 Worker（本单是
+    // 专用的 claimWorker），与「不存在」同一个 404。单跑时页面没有会话，
+    // 会是 302，先补登再断言。
+    for (const [outsiderPage, phone] of [
+      [workerPage!, "+64210000002"],
+      [worker2Page!, "+64210000003"],
+    ] as const) {
+      const probe = await outsiderPage.request.get(photoPath, {
+        maxRedirects: 0,
+      });
+      if (probe.status() === 302) {
+        await login(outsiderPage, phone, "/worker/jobs");
+      }
+      const outsiderPhoto = await outsiderPage.request.get(photoPath, {
+        maxRedirects: 0,
+      });
+      expect(outsiderPhoto.status()).toBe(404);
+    }
+    // 未登录（不带会话 cookie 的请求上下文）：302 到 /login，带回跳地址。
+    const anonymousPhoto = await request.get(photoPath, { maxRedirects: 0 });
+    expect(anonymousPhoto.status()).toBe(302);
+    expect(anonymousPhoto.headers()["location"]).toBe(
+      `/login?redirectTo=${encodeURIComponent(photoPath)}`,
+    );
   });
 
   // #1682（#1596 后续，票面 Browser check 的沉淀）：送货类 Job 的返修单页
