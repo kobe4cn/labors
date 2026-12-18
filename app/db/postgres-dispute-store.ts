@@ -8,6 +8,7 @@ import {
   type BadFaithFlagFields,
   type BadFaithFlagRevocation,
   DisputeAlreadyExistsError,
+  type DisputeEscalation,
   type DisputeLossEvent,
   type DisputeRaiseFields,
   type DisputeRecord,
@@ -65,6 +66,8 @@ function recordFromRow(row: DisputeRow): DisputeRecord {
   if (row.statement !== null) record.statement = row.statement;
   if (row.reworkOrderedBy !== null) record.reworkOrderedBy = row.reworkOrderedBy;
   if (row.reworkOrderedAt !== null) record.reworkOrderedAt = row.reworkOrderedAt;
+  if (row.escalatedBy !== null) record.escalatedBy = row.escalatedBy;
+  if (row.escalatedAt !== null) record.escalatedAt = row.escalatedAt;
   if (row.verdictKind !== null) record.verdictKind = row.verdictKind;
   if (row.workerBps !== null) record.workerBps = row.workerBps;
   if (row.submittedBy !== null) record.submittedBy = row.submittedBy;
@@ -117,6 +120,8 @@ export class PostgresDisputeStore implements DisputeStore {
           photoRefs: [...record.photoRefs],
           reworkOrderedBy: record.reworkOrderedBy ?? null,
           reworkOrderedAt: record.reworkOrderedAt ?? null,
+          escalatedBy: record.escalatedBy ?? null,
+          escalatedAt: record.escalatedAt ?? null,
           verdictKind: record.verdictKind ?? null,
           workerBps: record.workerBps ?? null,
           submittedBy: record.submittedBy ?? null,
@@ -253,6 +258,30 @@ export class PostgresDisputeStore implements DisputeStore {
           eq(schema.disputes.assignmentId, assignmentId),
           isNull(schema.disputes.reworkOrderedAt),
           isNull(schema.disputes.verdictKind),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  async recordEscalation(
+    assignmentId: string,
+    escalation: DisputeEscalation,
+  ): Promise<DisputeRecord | undefined> {
+    if (!isPlausibleId(assignmentId)) return undefined;
+    // 前置：还没交过终裁（escalated_at 为空，同一个 Dispute 只能一次）。
+    // 并发下第二个 UPDATE 被行锁挡住，放行后重新判前置条件得 0 行，返回
+    // undefined
+    const rows = await this.db
+      .update(schema.disputes)
+      .set({
+        escalatedBy: escalation.escalatedBy,
+        escalatedAt: escalation.escalatedAt,
+      })
+      .where(
+        and(
+          eq(schema.disputes.assignmentId, assignmentId),
+          isNull(schema.disputes.escalatedAt),
         ),
       )
       .returning();

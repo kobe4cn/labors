@@ -1121,7 +1121,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     const ctx = await reworkSubmittedCtx();
     const { disputes, repo, store, clock, assignment } = ctx;
 
-    const escalated = await disputes.escalate("r1", ctx.assignmentId);
+    const escalated = await disputes.escalate("r1", ctx.assignmentId, "r1");
 
     // 送回 disputed，沿用原 disputedAt（终裁还是同一次 Dispute）
     expect(escalated.status).toBe("disputed");
@@ -1164,13 +1164,37 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     );
   });
 
+  it("escalate 写终裁留痕 escalatedAt / escalatedBy；进 Dispute（未交终裁）的记录这两项为空（#1349 验收标准 1）", async () => {
+    const ctx = await reworkSubmittedCtx();
+    const { disputes, store, clock } = ctx;
+
+    // 打回两次自动进 Dispute（raiseDispute / ensure 建的记录）没有终裁留痕
+    const before = await store.get(ctx.assignmentId);
+    assertDefined(before);
+    expect(before.escalatedBy).toBeUndefined();
+    expect(before.escalatedAt).toBeUndefined();
+
+    clock.advance(120_000);
+    const escalatedAt = clock.now();
+    await disputes.escalate("r1", ctx.assignmentId, "r1");
+
+    // 留痕等于传入的 actorId 与门面 clock 的当时时间
+    const record = await store.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.escalatedBy).toBe("r1");
+    expect(record.escalatedAt).toEqual(escalatedAt);
+    // 其余留痕字段不动（还是 Rework 那一次的）
+    expect(record.reworkOrderedBy).toBe("operator-1");
+    expect(record.verdictKind).toBeUndefined();
+  });
+
   it("两次 escalate 并发：只成功一次，另一次抛 DisputeStateError，状态是 disputed（#549 审查）", async () => {
     const ctx = await reworkSubmittedCtx();
     const { disputes, repo, store } = ctx;
 
     const results = await Promise.allSettled([
-      disputes.escalate("r1", ctx.assignmentId),
-      disputes.escalate("r1", ctx.assignmentId),
+      disputes.escalate("r1", ctx.assignmentId, "member-a"),
+      disputes.escalate("r1", ctx.assignmentId, "member-b"),
     ]);
 
     // 落败的一方不能拿旧快照当成功返回：条件转移失败必须抛错
@@ -1185,25 +1209,78 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(stored.status).toBe("disputed");
     expect(await store.listAll()).toHaveLength(1);
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    // 并发第二次不覆盖终裁留痕：还是成功那一次的 actorId（#1349 验收标准 1）
+    const winner = results[0].status === "fulfilled" ? "member-a" : "member-b";
+    const record = await store.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.escalatedBy).toBe(winner);
+    expect(record.escalatedAt).toBeDefined();
   });
 
-  it("escalate 非本人 Requester：抛 DisputeAccessError，Assignment 不动（#549，#803 审查）", async () => {
+  it("escalate 转移 Assignment 返回 undefined（已被 72h 自动 Acceptance 推进）：抛 DisputeStateError，不写终裁留痕（#2149 代理验收补充）", async () => {
     const ctx = await reworkSubmittedCtx();
-    const { disputes, repo } = ctx;
+    const { disputes, repo, store } = ctx;
+    const spy = vi
+      .spyOn(repo, "transitionAssignment")
+      .mockResolvedValueOnce(undefined);
 
-    await expect(disputes.escalate("r2", ctx.assignmentId)).rejects.toThrow(
+    await expect(
+      disputes.escalate("r1", ctx.assignmentId, "r1"),
+    ).rejects.toThrow(DisputeStateError);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+
+    // 先改状态再写留痕：转移输了就不能留下「交过终裁」的记录
+    const record = await store.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.escalatedBy).toBeUndefined();
+    expect(record.escalatedAt).toBeUndefined();
+  });
+
+  it("escalate 写终裁留痕失败（库故障）：状态照常送回 disputed 并返回，只记日志（#2149 代理验收补充）", async () => {
+    const ctx = await reworkSubmittedCtx();
+    const { disputes, repo, store } = ctx;
+    const spy = vi
+      .spyOn(store, "recordEscalation")
+      .mockRejectedValueOnce(new Error("connection reset"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const escalated = await disputes.escalate("r1", ctx.assignmentId, "r1");
+
+    expect(escalated.status).toBe("disputed");
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(
+      `dispute escalation trail ${ctx.assignmentId}: Error`,
+    );
+    spy.mockRestore();
+    log.mockRestore();
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("disputed");
+  });
+
+  it("escalate 非本人 Requester：抛 DisputeAccessError，Assignment 不动、不写终裁留痕（#549，#803 审查）", async () => {
+    const ctx = await reworkSubmittedCtx();
+    const { disputes, repo, store } = ctx;
+
+    await expect(disputes.escalate("r2", ctx.assignmentId, "r2")).rejects.toThrow(
       DisputeAccessError,
     );
     const stored = await repo.getAssignment(ctx.assignmentId);
     assertDefined(stored);
     expect(stored.status).toBe("evidenceSubmitted");
+    // 被挡下的 escalate 不写这两项（#1349 验收标准 1）
+    const record = await store.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.escalatedBy).toBeUndefined();
+    expect(record.escalatedAt).toBeUndefined();
   });
 
   it("escalate 不存在的 Assignment：抛 DisputeAccessError，不留任何记录（#803 审查）", async () => {
     const { disputes, store } = await setup();
 
     await expect(
-      disputes.escalate("r1", "missing-assignment"),
+      disputes.escalate("r1", "missing-assignment", "r1"),
     ).rejects.toThrow(DisputeAccessError);
     // escalate 不调 ensure：连空记录都不能留
     expect(await store.listAll()).toEqual([]);
@@ -1217,20 +1294,20 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     // 单子是否存在、处在什么状态。
     const evidenceCtx = await reworkSubmittedCtx();
     const evidenceRejected = await rejectionOf(
-      evidenceCtx.disputes.escalate("r2", evidenceCtx.assignmentId),
+      evidenceCtx.disputes.escalate("r2", evidenceCtx.assignmentId, "r2"),
     );
     const disputedAgain = await disputedCtx();
     const disputedRejected = await rejectionOf(
-      disputedAgain.disputes.escalate("r2", disputedAgain.assignmentId),
+      disputedAgain.disputes.escalate("r2", disputedAgain.assignmentId, "r2"),
     );
     // 同一个 id 在空仓库里当「不存在」调：文字应与「别人的单」完全相同。
     const evidenceMissingCtx = await setup();
     const evidenceMissing = await rejectionOf(
-      evidenceMissingCtx.disputes.escalate("r1", evidenceCtx.assignmentId),
+      evidenceMissingCtx.disputes.escalate("r1", evidenceCtx.assignmentId, "r1"),
     );
     const disputedMissingCtx = await setup();
     const disputedMissing = await rejectionOf(
-      disputedMissingCtx.disputes.escalate("r1", disputedAgain.assignmentId),
+      disputedMissingCtx.disputes.escalate("r1", disputedAgain.assignmentId, "r1"),
     );
 
     expect(evidenceRejected).toBeInstanceOf(DisputeAccessError);
@@ -1254,24 +1331,29 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(disputedStored.status).toBe("disputed");
   });
 
-  it("escalate 还在 rejected（返工没交）：抛 DisputeStateError，Assignment 不动（#549）", async () => {
+  it("escalate 还在 rejected（返工没交）：抛 DisputeStateError，Assignment 不动、不写终裁留痕（#549）", async () => {
     const ctx = await disputedCtx();
-    const { disputes, repo } = ctx;
+    const { disputes, repo, store } = ctx;
     await disputes.orderRework("operator-1", ctx.assignmentId);
 
-    await expect(disputes.escalate("r1", ctx.assignmentId)).rejects.toThrow(
+    await expect(disputes.escalate("r1", ctx.assignmentId, "r1")).rejects.toThrow(
       DisputeStateError,
     );
     const stored = await repo.getAssignment(ctx.assignmentId);
     assertDefined(stored);
     expect(stored.status).toBe("rejected");
+    // 状态不对被挡下时不写终裁留痕（#1349 验收标准 1）
+    const record = await store.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.escalatedBy).toBeUndefined();
+    expect(record.escalatedAt).toBeUndefined();
   });
 
   it("escalate 没 Rework 过的 evidenceSubmitted（首交完工、从未 Dispute）：抛 DisputeStateError，不多建记录（#549）", async () => {
     const ctx = await firstEvidenceCtx();
     const { disputes, store } = ctx;
 
-    await expect(disputes.escalate("r1", ctx.assignmentId)).rejects.toThrow(
+    await expect(disputes.escalate("r1", ctx.assignmentId, "r1")).rejects.toThrow(
       DisputeStateError,
     );
     // escalate 不调 ensure：连空记录都不能留
@@ -1978,7 +2060,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       const ctx = await reworkSubmittedCtx();
       const { disputes, notifier, assignment } = ctx;
 
-      const escalated = await disputes.escalate("r1", ctx.assignmentId);
+      const escalated = await disputes.escalate("r1", ctx.assignmentId, "r1");
       expect(escalated.status).toBe("disputed");
 
       const events = kindEvents(notifier, "disputeOpened");
@@ -2001,14 +2083,14 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       // 别人的单（r2 不是本单 Requester）：Access 错，不暴露状态
       const access = await reworkSubmittedCtx();
       await expect(
-        access.disputes.escalate("r2", access.assignmentId),
+        access.disputes.escalate("r2", access.assignmentId, "r2"),
       ).rejects.toThrow(DisputeAccessError);
       expect(kindEvents(access.notifier, "disputeOpened")).toHaveLength(0);
 
       // 没下过 Rework：没有可 escalate 的单
       const noRework = await disputedCtx();
       await expect(
-        noRework.disputes.escalate("r1", noRework.assignmentId),
+        noRework.disputes.escalate("r1", noRework.assignmentId, "r1"),
       ).rejects.toThrow(DisputeStateError);
       expect(kindEvents(noRework.notifier, "disputeOpened")).toHaveLength(0);
     });

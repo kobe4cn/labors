@@ -570,6 +570,13 @@ export const disputes = pgTable(
       withTimezone: true,
       mode: "date",
     }),
+    /** 交 Operator 终裁（escalate，#1349）：实际操作的用户——以
+     * Organization 名义操作时记 Member 的 user id（ADR 0007），不是 orgId。 */
+    escalatedBy: text("escalated_by"),
+    escalatedAt: timestamp("escalated_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
     verdictKind: text("verdict_kind").$type<DisputeVerdictKind>(),
     /** 拆分比例（基点，1–9999）；只有 verdict_kind = 'split' 时非空。 */
     workerBps: integer("worker_bps"),
