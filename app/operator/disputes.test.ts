@@ -16,11 +16,7 @@ import {
   type NewWarrantyDispute,
   type WarrantyClaim,
 } from "../core/warranty-claim";
-import {
-  disputeOrigin,
-  listDisputeRows,
-  selectDisputeRows,
-} from "./disputes";
+import { disputeOrigin, listDisputeRows, selectDisputeRows } from "./disputes";
 
 /** 造一条最简 Assignment；未给的字段不出现（与存储读回一致）。 */
 function assignment(
@@ -196,7 +192,10 @@ describe("disputeOrigin：Dispute 来源（#1351）", () => {
 
   it("两次打回、没有 Dispute 记录（seed-demo 的形状）：两次打回", () => {
     expect(
-      disputeOrigin(assignment("asg-1", { rejections: TWO_REJECTIONS }), undefined),
+      disputeOrigin(
+        assignment("asg-1", { rejections: TWO_REJECTIONS }),
+        undefined,
+      ),
     ).toBe("twoRejections");
   });
 
@@ -226,7 +225,10 @@ describe("disputeOrigin：Dispute 来源（#1351）", () => {
 
   it("一次打回后 48h 自动进 Dispute（没有记录）：其他", () => {
     expect(
-      disputeOrigin(assignment("asg-1", { rejections: ONE_REJECTION }), undefined),
+      disputeOrigin(
+        assignment("asg-1", { rejections: ONE_REJECTION }),
+        undefined,
+      ),
     ).toBe("other");
   });
 

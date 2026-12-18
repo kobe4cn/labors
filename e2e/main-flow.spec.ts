@@ -8998,7 +8998,9 @@ test.describe.serial("主链路", () => {
         .getByRole("cell", { name: "Escalated after rework", exact: true }),
     ).toBeVisible();
     await expect(
-      disputeRows.nth(0).getByRole("cell", { name: "Rejected twice", exact: true }),
+      disputeRows
+        .nth(0)
+        .getByRole("cell", { name: "Rejected twice", exact: true }),
     ).toHaveCount(0);
     await expect(
       disputeRows

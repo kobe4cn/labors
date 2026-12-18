@@ -48,7 +48,10 @@ export function disputeOrigin(
   record: DisputeRecord | undefined,
 ): DisputeOrigin {
   if (record?.escalatedAt !== undefined) return "escalated";
-  if (assignment.status === "disputed" && record?.reworkOrderedAt !== undefined) {
+  if (
+    assignment.status === "disputed" &&
+    record?.reworkOrderedAt !== undefined
+  ) {
     return "escalated";
   }
   if (
