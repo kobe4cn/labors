@@ -9551,15 +9551,21 @@ describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 
       marketplace,
       payments,
     );
-    const financeOperator = commandsFor(
-      { ...USERS.operator, operatorPermission: "finance" },
-      marketplace,
-    );
+    // 财务用户用独立 id：断言 operatorId 等于它，证明取自会话用户
+    // （#2144 代理验收补充）
+    const financeUser = {
+      ...USERS.operator,
+      id: "op-finance-2144",
+      operatorPermission: "finance" as const,
+    };
+    const financeOperator = commandsFor(financeUser, marketplace);
 
     const registrable = await financeOperator.listRegistrableRefundEntries(
       job.id,
     );
-    expect(registrable).toEqual([{ id: entry.id, amount: 10_000, at: entry.at }]);
+    expect(registrable).toEqual([
+      { id: entry.id, amount: 10_000, at: entry.at },
+    ]);
 
     const storageSpy = vi.spyOn(repo, "registerExternalRefund");
     // 签名上不收 operatorId：多传的参数必须被丢弃，操作者仍是会话用户。
@@ -9570,10 +9576,11 @@ describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 
 
     expect(storageSpy).toHaveBeenCalledTimes(1);
     expect(storageSpy.mock.calls[0]?.[0]).toMatchObject({
-      operatorId: USERS.operator.id,
+      operatorId: financeUser.id,
       jobId: job.id,
       ledgerEntryId: entry.id,
       refundId,
+      reason: REASON,
     });
     expect(await repo.listGatewayRefunds()).toMatchObject([
       { ledgerEntryId: entry.id, reference: refundId, amount: 10_000 },
