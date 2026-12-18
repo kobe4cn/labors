@@ -17,6 +17,7 @@ import { withInstantPayment } from "../../app/core/fakes/instant-payment";
 import { createMarketplace } from "../../app/core/marketplace";
 import { createDisputes } from "../../app/core/dispute";
 import { createWarrantyClaims } from "../../app/core/warranty-claim";
+import { autoGrabRule } from "../../app/core/auto-grab-rule";
 import { jobExpiryRule } from "../../app/core/job-expiry";
 import { refundDispatchRule } from "../../app/core/refund-dispatch";
 import type { PaymentGateway, PhotoStore } from "../../app/core/ports";
@@ -160,6 +161,39 @@ export async function advanceRefunds(): Promise<void> {
     sms: new FakeSmsSender(),
     dueRules: [jobExpiryRule({ repo }), refundDispatchRule({ repo, payments })],
   }).advanceToNow();
+}
+
+/**
+ * 推进一步自动抢单（#2079，#1957 拆 4/4）：e2e 的 Web 进程不推进（run.ts），
+ * 自动成交只能靠测试进程调这里。到期规则照生产组装（app/core/
+ * marketplace.server.ts）只注入 autoGrabRule 一条：成交走手动 Grab 同一个
+ * grab；notifier 照上面 marketplaceWithInbox 用 SmsNotifier 包
+ * PostgresNotifier——autoGrabbed 站内通知写进同一个库，Worker 的通知页才
+ * 看得到；短信出口是 FakeSmsSender。settle 用 let 闭包引用组装结果本身
+ * （写法照 app/core/auto-grab-rule.ts 对 settle 的说明）。时钟只用真实墙
+ * 钟（system_state 是共享的：注入未来时间会让之后的推进抛 clock moved
+ * backwards），同一毫秒内的第二次调用直接返回、不执行规则。
+ */
+export async function advanceAutoGrab(): Promise<void> {
+  const clock = { now: () => new Date() };
+  const sms = new FakeSmsSender();
+  const notifier = new SmsNotifier({
+    inner: new PostgresNotifier(pool),
+    sms,
+    users: repo,
+    clock,
+  });
+  let m: ReturnType<typeof createMarketplace>;
+  m = createMarketplace({
+    clock,
+    repo,
+    payments: new FakePaymentGateway(),
+    notifier,
+    photos: e2ePhotoStore(),
+    sms,
+    dueRules: [autoGrabRule({ repo, notifier, settle: () => m })],
+  });
+  await m.advanceToNow();
 }
 
 /**
