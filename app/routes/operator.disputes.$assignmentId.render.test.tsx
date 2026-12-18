@@ -37,6 +37,9 @@ type LoaderData = {
     submittedAt: string | null;
     confirmedBy: string | null;
     confirmedAt: string | null;
+    /** 交终裁留痕（#1350）：没留痕（含老数据）两项为 null，页面整块不渲染。 */
+    escalatedBy: string | null;
+    escalatedAt: string | null;
     verdictKind: DisputeVerdictKind | null;
     workerBps: number | null;
   };
@@ -111,6 +114,8 @@ const FULL: LoaderData = {
     submittedAt: "14 Dec, 13:30",
     confirmedBy: "Operator 1",
     confirmedAt: "14 Dec, 15:00",
+    escalatedBy: null,
+    escalatedAt: null,
     verdictKind: "payWorker",
     workerBps: null,
   },
@@ -190,6 +195,8 @@ function emptyData(lang: Lang): LoaderData {
       submittedAt: null,
       confirmedBy: null,
       confirmedAt: null,
+      escalatedBy: null,
+      escalatedAt: null,
       verdictKind: null,
       workerBps: null,
     },
@@ -234,6 +241,18 @@ function escalatedAfterReworkData(lang: Lang): LoaderData {
     ...submittableData(lang),
     ruling: { ...submittableData(lang).ruling, reworkOrdered: true },
     canOrderRework: false,
+  };
+}
+
+/** 交终裁留痕已写（#1350）：escalate 后仍未裁决，两项有值待渲染。 */
+function escalatedData(lang: Lang): LoaderData {
+  return {
+    ...escalatedAfterReworkData(lang),
+    ruling: {
+      ...escalatedAfterReworkData(lang).ruling,
+      escalatedBy: "Requester 1",
+      escalatedAt: "14 Dec, 16:05",
+    },
   };
 }
 
@@ -794,6 +813,8 @@ describe("裁决状态区块（#1212，只读）", () => {
         submittedAt: "14 Dec, 13:30",
         confirmedBy: null,
         confirmedAt: null,
+        escalatedBy: null,
+        escalatedAt: null,
         verdictKind: null,
         workerBps: null,
       },
@@ -818,6 +839,8 @@ describe("裁决状态区块（#1212，只读）", () => {
         submittedAt: "2026年12月14日 14:30",
         confirmedBy: null,
         confirmedAt: null,
+        escalatedBy: null,
+        escalatedAt: null,
         verdictKind: null,
         workerBps: null,
       },
@@ -842,6 +865,88 @@ describe("裁决状态区块（#1212，只读）", () => {
   });
 });
 
+// 交终裁留痕（#1350）：escalate 写过留痕时单独渲染「Escalated by /
+// Escalated at」两行（不能放进下面的 <dl>——那个只在 status !== "none"
+// 时出现，而 escalate 之后状态正是 none）；没留痕（两次打回、老数据）
+// 整块不渲染，不占「—」空位。
+describe("交终裁留痕（#1350）", () => {
+  it("有 escalatedAt：单独渲染两行，<dt> 各恰好 1 个、<dd> 内容对（en）", () => {
+    const html = renderPage(escalatedData("en"));
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section.match(/<dt[^>]*>Escalated by<\/dt>/g)).toHaveLength(1);
+    expect(section.match(/<dt[^>]*>Escalated at<\/dt>/g)).toHaveLength(1);
+    expect(section).toMatch(/<dd[^>]*>Requester 1<\/dd>/);
+    expect(section).toMatch(/<dd[^>]*>14 Dec, 16:05<\/dd>/);
+  });
+
+  it("zh-CN：<dt> 用「交终裁人」「交终裁时间」", () => {
+    const html = renderPage({
+      ...escalatedData("zh-CN"),
+      ruling: {
+        ...escalatedData("zh-CN").ruling,
+        escalatedBy: "发单方 1",
+        escalatedAt: "2026年12月14日 16:05",
+      },
+    });
+    const section = sectionOf(html, "裁决状态");
+
+    expect(section.match(/<dt[^>]*>交终裁人<\/dt>/g)).toHaveLength(1);
+    expect(section.match(/<dt[^>]*>交终裁时间<\/dt>/g)).toHaveLength(1);
+    expect(section).toMatch(/<dd[^>]*>发单方 1<\/dd>/);
+    expect(section).toMatch(/<dd[^>]*>2026年12月14日 16:05<\/dd>/);
+  });
+
+  it("escalate 后仍未裁决：推断提示与两行同时出现", () => {
+    const html = renderPage(escalatedData("en"));
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toContain(">Not ruled</p>");
+    expect(section).toContain("A Rework was ordered for this dispute");
+    expect(section.match(/<dt[^>]*>Escalated by<\/dt>/g)).toHaveLength(1);
+  });
+
+  it("结案后留痕不清空：两行仍渲染（推断提示随 Assignment 离开 disputed 消失）", () => {
+    const html = renderPage({
+      ...escalatedData("en"),
+      // 结案后 Assignment 已离开 disputed（提示以它为准，#1294）；
+      canSubmitVerdict: false,
+      status: "accepted",
+      ruling: {
+        ...escalatedData("en").ruling,
+        status: "resolved",
+        submittedBy: "Operator 2",
+        submittedAt: "14 Dec, 17:00",
+        confirmedBy: "Operator 1",
+        confirmedAt: "14 Dec, 18:00",
+        verdictKind: "payWorker",
+      },
+    });
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toContain(">Resolved</p>");
+    expect(section).not.toContain("A Rework was ordered for this dispute");
+    expect(section.match(/<dt[^>]*>Escalated by<\/dt>/g)).toHaveLength(1);
+    expect(section.match(/<dd[^>]*>Requester 1<\/dd>/g)).toHaveLength(1);
+  });
+
+  it.each([
+    ["两次打回自动进 Dispute（没下过 Rework）", submittableData("en")],
+    ["老数据（下过 Rework、escalate 没写留痕）", escalatedAfterReworkData("en")],
+  ])("%s：裁决区存在但不渲染这两行，也没有「—」空位", (_name, data) => {
+    const html = renderPage(data);
+    const section = sectionOf(html, "Ruling status");
+
+    // 先断言裁决区存在且唯一，否定断言才有定位（#1101）。
+    expect(html.split(">Ruling status</h2>").length - 1).toBe(1);
+    expect(section).toContain(">Not ruled</p>");
+    expect(section).not.toContain("Escalated by");
+    expect(section).not.toContain("Escalated at");
+    // 没值整块不渲染：不出现「—」占位（#1293 的空位计数不受影响）。
+    expect(section.match(/<dd[^>]*>—<\/dd>/g)).toBeNull();
+  });
+});
+
 describe("裁决内容与资金类裁决表单（#1293）", () => {
   // 裁决内容行：提交过裁决的两种状态（待确认 / 已结案）显示裁的是什么。
   it("已结案（全付 Worker）：裁决内容行显示「Pay worker in full」", () => {
@@ -863,6 +968,8 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
         submittedAt: "2026年12月14日 13:30",
         confirmedBy: null,
         confirmedAt: null,
+        escalatedBy: null,
+        escalatedAt: null,
         verdictKind: "split",
         workerBps: 1_234,
       },
