@@ -1740,6 +1740,46 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(error).toHaveBeenCalledTimes(1);
   });
 
+  it("落 parts 返回的参考号与本次发出的不一致（金额一致）时也打一条只带分录与 PI 的 mismatch 日志（#2088）", async () => {
+    const { clock, repo, payments, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    const entry = await appendRefundEntry(repo, job.id, "r1", 15_365);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 第一次落 parts 时返回参考号被改过、金额不变的记录；InMemory 的原
+    // 方法先绑出来绕过 spy
+    const realRecordPart = repo.recordGatewayRefundPart.bind(repo);
+    vi.spyOn(repo, "recordGatewayRefundPart").mockImplementationOnce(
+      async (record) => ({
+        ...(await realRecordPart(record)),
+        reference: "re_other",
+      }),
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `refund part record mismatch for entry ${entry.id} (paymentIntent ${intents.secondTopUpIntentId}): recorded amount or reference differs from the dispatched refund`,
+    );
+    const logged = error.mock.calls.flat().join(" ");
+    expect(
+      withoutIds(logged, entry.id, intents.secondTopUpIntentId),
+    ).not.toMatch(/\d/);
+    // 不带参考号：既不带库里返回的，也不带网关发出的
+    expect(logged).not.toContain("re_other");
+    const dispatchedReference = payments.refunds[0]!.reference;
+    expect(logged).not.toContain(dispatchedReference);
+    // 派发不受影响：三笔照常退出
+    expect(
+      payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([
+      [intents.secondTopUpIntentId, 3_573],
+      [intents.firstTopUpIntentId, 1_262],
+      [intents.initialIntentId, 10_530],
+    ]);
+  });
+
   it("已有 part 的来源跳过：续退不会拿这笔来源的幂等键、按重算的金额再退它（删掉跳过判断的变异会被这一条抓住）（#2088）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
