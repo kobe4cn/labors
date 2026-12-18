@@ -79,8 +79,11 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.description": "返修申请说明",
   "operator.warranty.dispute.worker": "原工人",
   "operator.warranty.dispute.status": "返修申请状态",
-  // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案，
-  // 其余状态兜底显示这段，不空着。
+  // 退款裁决经财务确认后 Claim 变成 guaranteed（#2109），措辞同
+  // requester.jobDetail.warranty.status.guaranteed。
+  "operator.warranty.dispute.claimStatus.guaranteed": "已由平台兜底赔付",
+  // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案（另加
+  // 上面的 guaranteed），其余状态兜底显示这段，不空着。
   "operator.warranty.dispute.statusFallback": "其他状态",
   "operator.warranty.dispute.statement": "Dispute 说明",
   "operator.warranty.dispute.photos": "照片",
