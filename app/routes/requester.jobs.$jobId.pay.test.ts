@@ -905,6 +905,72 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
   // String(value) 后放进查询串（null / undefined 不被当成「没带参数」），
   // 页面请求和 .data 请求都得 404。用 open 的单造：掉回首次付款分支会
   // 302（状态不是 pendingPayment），404 证明走的是补付分支的校验。
+  it("几种 404 完全一样：applied、不属于本单、id 非法、非成员与首次付款门禁的 404 抛出物相等（#2136 代理验收补充）", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    // applied：instantPayment 开着时加价立即到账。
+    const appliedJob = await publishPaidOpenJob("requester-1");
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    await getServerMarketplace().changeJobPrice(
+      "requester-1",
+      appliedJob.id,
+      15_000,
+    );
+    const applied = (
+      await workerRouteState.repo!.getTopUpsByJobIds([appliedJob.id])
+    )
+      .get(appliedJob.id)
+      ?.find((topUp) => topUp.status === "applied");
+    expect(applied).toBeDefined();
+    const { job, topUp } = await seedPendingPriceChangeTopUp();
+    const org = await seedOrganization(workerRouteState.repo!);
+    const orgPending = await seedPendingPriceChangeTopUp({
+      requesterId: org.id,
+    });
+    const own = await commitLogin(new Request("http://x/"), "requester-1");
+    const stranger = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const reference = await catchThrown(() =>
+      pay.loader(payLoaderArgs(job.id, { Cookie: stranger })),
+    );
+    expect((reference as { init?: ResponseInit }).init?.status).toBe(404);
+    const cases: Array<[string, string, string]> = [
+      [appliedJob.id, applied!.id, own],
+      [appliedJob.id, topUp.id, own],
+      [job.id, "not-a-uuid", own],
+      [orgPending.job.id, orgPending.topUp.id, stranger],
+    ];
+    for (const [jobId, topUpId, cookie] of cases) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(jobId, { Cookie: cookie }, payTopUpUrl(jobId, topUpId)),
+        ),
+      );
+      expect(caught).toEqual(reference);
+    }
+  });
+
+  it("meta：补付分支用补付标题，首次付款与 404 用原标题（#2136 代理验收补充）", () => {
+    return loadPayRoute().then(({ pay }) => {
+      const title = (loaderData: unknown) =>
+        pay.meta({ loaderData } as unknown as Route.MetaArgs);
+      expect(title({ kind: "topUp", lang: "en" })).toEqual([
+        { title: "Pay the top-up · Labors" },
+      ]);
+      expect(title({ kind: "initial", lang: "en" })).toEqual([
+        { title: "Pay for this job · Labors" },
+      ]);
+      expect(title(undefined)).toEqual([
+        { title: "Pay for this job · Labors" },
+      ]);
+    });
+  });
+
   describe("topUp 参数的恶意输入（复用 app/test/malicious-inputs.ts）", () => {
     /** 一个值的页面请求与 .data 请求都得 404（不是首次付款分支的 302）。 */
     async function expectBoth404(
