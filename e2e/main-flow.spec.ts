@@ -4643,6 +4643,85 @@ test.describe.serial("主链路", () => {
     expect(html).not.toContain(WORKER2_PHONE.replace("+64", "0"));
   });
 
+  // #2014（票面 Browser check）：Worker 列表页行内下 Ban / 解除。票面写的
+  // 是「Worker 2」行，但共享种子账号不能 Ban（后面步骤还要它 Grab），这里
+  // 现建一个专用 Worker，在它那一行走同样四步：理由 + 明天下 Ban → 已被
+  // Ban、到期日是明天；理由留空解除 → 理由错误、仍被 Ban；填理由解除 →
+  // 未被 Ban、到期日「—」；到期日选今天 → 到期日错误、仍未被 Ban、不写入。
+  // operator-2 沿用上面的会话；单跑时落在 /login 才补登录。
+  test("Worker 列表：operator-2 行内下 Ban / 解除，空理由与今天到期被拒（#2014）", async () => {
+    const page = operatorPage!;
+    const banWorker = await repo.createUser({
+      phone: "+64210002014",
+      role: "worker",
+      displayName: "Ban Target 2014",
+    });
+    const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+    const todayNz = localDayKey(new Date());
+    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
+      .toISOString()
+      .slice(0, 10);
+
+    await page.goto("/operator/workers");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/workers");
+    }
+    const row = page.getByRole("row", { name: /^Ban Target 2014\b/ });
+    await expect(row).toHaveCount(1);
+    await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
+    await expect(row.getByText("The worker will see this reason.")).toBeVisible();
+
+    // 1. 理由 + 明天下 Ban。
+    await row.getByLabel("Reason").fill("测试 Ban");
+    await row.getByLabel("Expiry date (optional)").fill(tomorrowNz);
+    await row.getByRole("button", { name: "Ban", exact: true }).click();
+    await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
+    await expect(row.getByRole("cell").nth(2)).toHaveText(tomorrowNz);
+    const afterBan = await repo.listWorkerBanEvents(banWorker.id);
+    expect(afterBan).toHaveLength(1);
+    expect(afterBan[0]).toMatchObject({
+      action: "ban",
+      operatorId: "operator-2",
+      reason: "测试 Ban",
+    });
+
+    // 2. 理由留空解除：理由错误，仍被 Ban，不写入。
+    await row.getByLabel("Reason").fill("");
+    await row.getByRole("button", { name: "Unban", exact: true }).click();
+    await expect(
+      row.getByText(
+        "The reason is invalid. Enter text that is not empty and contains no control characters.",
+      ),
+    ).toBeVisible();
+    await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
+    expect(await repo.listWorkerBanEvents(banWorker.id)).toHaveLength(1);
+
+    // 3. 填理由解除。
+    await row.getByLabel("Reason").fill("解除测试");
+    await row.getByRole("button", { name: "Unban", exact: true }).click();
+    await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
+    await expect(row.getByRole("cell").nth(2)).toHaveText("—");
+    const afterUnban = await repo.listWorkerBanEvents(banWorker.id);
+    expect(afterUnban).toHaveLength(2);
+    expect(afterUnban[1]).toMatchObject({
+      action: "unban",
+      operatorId: "operator-2",
+      reason: "解除测试",
+    });
+
+    // 4. 到期日选今天：到期日错误，仍未被 Ban，不写入。
+    await row.getByLabel("Reason").fill("到期日测试");
+    await row.getByLabel("Expiry date (optional)").fill(todayNz);
+    await row.getByRole("button", { name: "Ban", exact: true }).click();
+    await expect(
+      row.getByText(
+        "The expiry date is invalid. Enter a date after today in NZ time, or leave it empty.",
+      ),
+    ).toBeVisible();
+    await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
+    expect(await repo.listWorkerBanEvents(banWorker.id)).toHaveLength(2);
+  });
+
   // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
   // 步已登录（发码 60 秒限频，整场只登录一次），这里直接复用会话。
   // run.ts 起场会把 newcomer 并发上限放宽到 10（#482 决定 A：主链路里
