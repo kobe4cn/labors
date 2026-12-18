@@ -7955,9 +7955,18 @@ test.describe.serial("主链路", () => {
       warrantyCard.getByText("Repair submitted, waiting for your review"),
     ).toHaveCount(0);
     await expect(confirmButton).toHaveCount(0);
-    await expect(warrantyCard.getByRole("button")).toHaveText([
-      "Request a Warranty Claim",
-    ]);
+    // 这条 closed 的 Claim 里不再有任何按钮；发起表单的提交按钮恰好一个。
+    // 整场跑时第二条是 #1569 拒绝过的 Claim，质保期内可发起 Dispute
+    // （#1978），它那一行带「Raise a Dispute」。
+    await expect(claims.nth(0).getByRole("button")).toHaveCount(0);
+    await expect(
+      warrantyCard.getByRole("button", { name: "Request a Warranty Claim" }),
+    ).toHaveCount(1);
+    if (claimCount === 2) {
+      await expect(
+        claims.nth(1).getByRole("button", { name: "Raise a Dispute" }),
+      ).toHaveCount(1);
+    }
     await expect(requester.getByLabel("What needs fixing")).toBeVisible();
     await requester.reload();
     await expect(warrantyHeading).toHaveCount(1);
