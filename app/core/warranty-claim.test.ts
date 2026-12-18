@@ -1369,6 +1369,60 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterPayout);
   });
 
+  it("timedOut 的 Claim 确认 refund 裁决：Recovery 事件 cause 是 timedOut，closedAt 保留超时时刻（#2083 代理验收）", async () => {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    ctx.clock.set(TIMEOUT_DUE);
+    await ctx.marketplace.advanceToNow();
+    expect((await ctx.store.get(raised.id))?.status).toBe("timedOut");
+    await ctx.claims.raiseDispute("r1", raised.id, {
+      statement: { text: "No one came.", lang: "en" },
+      photos: [],
+    });
+    await ctx.claims.submitDisputeVerdict("operator-1", raised.id, {
+      kind: "refund",
+      amount: "80.00",
+    });
+    ctx.clock.advance(60_000);
+    const at = ctx.clock.now();
+
+    await ctx.claims.confirmDisputeVerdict("operator-2", raised.id);
+
+    const claim = await ctx.store.get(raised.id);
+    expect(claim?.status).toBe("guaranteed");
+    expect(claim?.closedAt).toEqual(TIMEOUT_DUE);
+    expect(await ctx.store.recoveryEventsForWorker("w1")).toEqual([
+      {
+        claimId: raised.id,
+        workerId: "w1",
+        cause: "timedOut",
+        source: "guarantee",
+        at,
+      },
+    ]);
+  });
+
+  it("refund 裁决缺金额（amountCents 为空，正常提交路径不会出现）：fail-closed 抛 WarrantyDisputeConfirmStateError，Dispute 不结案、账本不变（#2083 代理验收）", async () => {
+    const ctx = await openDisputeCtx();
+    const dispute = await ctx.store.getDisputeByClaim(ctx.raised.id);
+    // 绕过门面直接写一条没有金额的 refund 裁决
+    await ctx.store.submitDisputeVerdict(dispute!.id, {
+      kind: "refund",
+      submittedBy: "operator-1",
+      submittedAt: NOW,
+    });
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+    ).rejects.toThrow(WarrantyDisputeConfirmStateError);
+    expect(
+      (await ctx.store.getDisputeByClaim(ctx.raised.id))?.resolvedAt,
+    ).toBeUndefined();
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
   it("refund 确认写账失败：Dispute 与 Claim 都还原，账本与 Recovery 事件不留（写法照 guarantee 的写账失败用例）", async () => {
     const ctx = await refundVerdictCtx();
     const ledgerBefore = await ctx.repo.listLedgerEntries();
