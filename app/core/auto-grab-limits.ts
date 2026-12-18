@@ -40,7 +40,9 @@ export function autoGrabLimitReached(input: AutoGrabLimitInput): boolean {
       todayCount += 1;
       if (todayCount >= cap) return true;
     }
-    if (input.now.getTime() - grab.getTime() < intervalMs) {
+    // 取绝对值：本轮刚追加的成交时刻来自 grab 内部的 clock.now()，可能比
+    // 规则的 now 晚几毫秒；有效间隔为 0 时不能因负差被误拦。
+    if (Math.abs(input.now.getTime() - grab.getTime()) < intervalMs) {
       return true;
     }
   }

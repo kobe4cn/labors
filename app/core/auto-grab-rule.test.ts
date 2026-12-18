@@ -745,6 +745,117 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     );
   });
 
+  it("回看窗口覆盖超过 25 小时的规则间隔：26 小时前的自动成交仍踩 30 小时间隔（#1998）", async () => {
+    const { clock, repo, marketplace, grabCalls } = await setup();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const first = await workerWithProfile(repo, "+64210000002");
+    const second = await workerWithProfile(repo, "+64210000003");
+    await repo.setRequesterMark(requester.id, first.id, "favorite");
+    for (const worker of [first, second]) {
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    }
+    await repo.saveAutoGrabRule({
+      ...ruleFor(first.id),
+      minIntervalMinutes: 30 * 60,
+    });
+    await repo.saveAutoGrabRule(ruleFor(second.id));
+
+    const job1 = await marketplace.publishJob(publishInput(requester.id));
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job1.id)).toEqual([
+      expect.objectContaining({ workerId: first.id }),
+    ]);
+
+    // 26 小时后已是另一本地日（每天上限不拦），但仍在 first 的 30 小时
+    // 间隔内：回看窗口必须取到 26 小时前那单，job2 换 second。
+    clock.set(new Date(NOW.getTime() + 26 * 3600_000));
+    const job2 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(START.getTime() + 24 * 3600_000),
+        end: new Date(END.getTime() + 24 * 3600_000),
+      },
+    });
+    clock.set(new Date(NOW.getTime() + 26 * 3600_000 + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job2.id)).toEqual([
+      expect.objectContaining({ workerId: second.id }),
+    ]);
+    expect(grabCalls).toEqual([first.id, second.id]);
+  });
+
+  it("夏令时结束日：同一本地日 24.5 小时前的自动成交仍计入每天上限（#1998）", async () => {
+    const { clock, repo, marketplace, grabCalls } = await setup();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const first = await workerWithProfile(repo, "+64210000002");
+    const second = await workerWithProfile(repo, "+64210000003");
+    await repo.setRequesterMark(requester.id, first.id, "favorite");
+    for (const worker of [first, second]) {
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    }
+    await repo.saveAutoGrabRule({ ...ruleFor(first.id), dailyCap: 1 });
+    await repo.saveAutoGrabRule(ruleFor(second.id));
+    // helper 的 Credential 在 NOW + 90 天过期，四月要换一份有效的。
+    for (const worker of [first, second]) {
+      await repo.createWorkerCredential({
+        id: `wc-plumber-dst-${worker.id}`,
+        workerId: worker.id,
+        typeId: "plumber",
+        licenceNumber: `PL-DST-${worker.id}`,
+        photoRef: "photo-1",
+        status: "verified",
+        expiresAt: new Date("2028-01-01T00:00:00.000Z"),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+    }
+
+    // 2027-04-04 Auckland 本地日从 2027-04-03T11:00Z（NZDT）到
+    // 2027-04-04T12:00Z（NZST），长 25 小时。第一单在本地零点成交。
+    const dayStart = new Date("2027-04-03T11:00:00.000Z").getTime();
+    const window = {
+      start: new Date("2027-04-10T22:00:00.000Z"),
+      end: new Date("2027-04-10T23:00:00.000Z"),
+    };
+    clock.set(new Date(dayStart - MANUAL_DEADLINE_MS));
+    const job1 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      timeWindow: window,
+    });
+    clock.set(new Date(dayStart));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job1.id)).toEqual([
+      expect.objectContaining({ workerId: first.id }),
+    ]);
+
+    // 24.5 小时后仍是同一本地日：first 的 dailyCap 1 已到，job2 换 second。
+    const later = dayStart + 24.5 * 3600_000;
+    clock.set(new Date(later - MANUAL_DEADLINE_MS));
+    const job2 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(window.start.getTime() + 24 * 3600_000),
+        end: new Date(window.end.getTime() + 24 * 3600_000),
+      },
+    });
+    clock.set(new Date(later));
+    await marketplace.advanceToNow();
+    expect(await assignmentsFor(repo, job2.id)).toEqual([
+      expect.objectContaining({ workerId: second.id }),
+    ]);
+    expect(grabCalls).toEqual([first.id, second.id]);
+  });
+
   it("手动 Grab 的单不计入：先手动抢一张，自动照样成交，手动单不带 autoGrabbedAt（#1998）", async () => {
     const { clock, repo, marketplace, autoNotifier } = await setup();
     const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });

@@ -69,6 +69,19 @@ describe("两单最小间隔（看全部记录，不看本地日）", () => {
       reached([new Date(NOW.getTime() - 3 * 3600_000), new Date(NOW.getTime() - 2 * 3600_000)]),
     ).toBe(false);
   });
+  it("有效间隔为 0：本轮刚成交、时刻比 now 晚几毫秒的单不拦", () => {
+    const justAfter = new Date(NOW.getTime() + 5);
+    expect(
+      reached([justAfter], {
+        rule: { minIntervalMinutes: 0 },
+        config: { minIntervalMinutes: 0 },
+      }),
+    ).toBe(false);
+  });
+
+  it("有效间隔大于 0：比 now 晚的成交同样踩间隔", () => {
+    expect(reached([new Date(NOW.getTime() + 5)])).toBe(true);
+  });
 });
 
 describe("规则值夹到平台值（#1954 决定 1）", () => {
@@ -126,5 +139,17 @@ describe("跨本地午夜（NZDT 下本地零点 = UTC 11:00）", () => {
         rule: { dailyCap: 1 },
       }),
     ).toBe(false);
+  });
+});
+
+describe("夏令时结束日（2027-04-04 Auckland 本地日长 25 小时）", () => {
+  // 本地零点 = 2027-04-03T11:00Z（NZDT +13），次日零点 = 2027-04-04T12:00Z（NZST +12）。
+  it("同一本地日相隔 24h59m 的成交仍计入每天上限", () => {
+    expect(
+      reached([new Date("2027-04-03T11:00:00.000Z")], {
+        now: new Date("2027-04-04T11:59:00.000Z"),
+        rule: { dailyCap: 1 },
+      }),
+    ).toBe(true);
   });
 });
