@@ -81,6 +81,10 @@ const DETAIL_BASE = {
   // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
   // false），按钮在价格卡里。
   canPay: false,
+  // #2124 loader 新增：open 的单有 pending 的 Price Change Top-up 时下发
+  // { id, newPrice }（id 拼付款页链接、newPrice 是到账后生效的新价格）；
+  // applied、Job 不是 open 是 null，页面不渲染待补付区块。
+  pendingTopUp: null as { id: string; newPrice: number } | null,
   // #1414 loader 新增：支付失败且未隐藏的单才有「从我的单里隐藏」卡
   //（canHide = paymentFailed 且 hiddenAt 为空；hiddenAt 不下发，
   // app/core/job-view.ts 把它列为 restricted）。
@@ -2496,6 +2500,101 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(
       textsOf(html, "h2").filter((h) => h === "发布时金额"),
     ).toHaveLength(0);
+  });
+});
+
+// 待补付区块（#2124，ADR 0018）：open 的单有 pending 的 Price Change
+// Top-up 时，价格卡里旧价仍在，徽章旁是新价格，再带去付款页的链接；
+// applied / Job 不是 open 不渲染。按元素断言（#1101）：价格行用
+// priceRows、链接用 linkHrefsByName，否定断言前先确认价格元素存在且
+// 唯一（priceCard 里 toHaveLength(1)）。
+describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
+  const PENDING = {
+    ...DETAIL,
+    pendingTopUp: { id: "top-up-1", newPrice: 13000 },
+  };
+
+  it("open 有 pending Top-up：旧价仍在，徽章旁是新价格，链接去付款页", () => {
+    const html = renderDetail(PENDING);
+
+    const card = priceCard(html, "Job price");
+    // 明细仍是旧价三行；待补付行是徽章文字配新价格（同一段 Card 里）。
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$9.00"],
+      ["Total due", "NZ$129.00"],
+      ["Top-up pending", "NZ$130.00"],
+    ]);
+    // 链接去付款页的 ?topUp= 分支（#2123）：带这笔 Top-up 的 id。
+    expect(linkHrefsByName(html, "Pay the top-up")).toEqual([
+      "/requester/jobs/job-1/pay?topUp=top-up-1",
+    ]);
+  });
+
+  it("Top-up applied（没有 pending）：徽章与链接都不出现，只显示新价格", () => {
+    const html = renderDetail({ ...DETAIL, jobPriceCents: 13000 });
+
+    // 否定断言的前提：价格元素存在且唯一。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$130.00"],
+      ["Service Fee", "NZ$9.00"],
+      ["Total due", "NZ$139.00"],
+    ]);
+    expect(textsOf(html, "span")).not.toContain("Top-up pending");
+    expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
+  });
+
+  it("Job 不是 open（被 Grab）：不渲染徽章与链接，明细照旧", () => {
+    const html = renderDetail({
+      ...PENDING,
+      status: "grabbed",
+      canEdit: false,
+      canCancel: true,
+    });
+
+    // 否定断言的前提：价格元素存在且唯一。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$9.00"],
+      ["Total due", "NZ$129.00"],
+    ]);
+    expect(textsOf(html, "span")).not.toContain("Top-up pending");
+    expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
+  it("open 有 pending Top-up：徽章「待补付」、新价格与「去付款」链接", () => {
+    const html = renderDetail(
+      { ...DETAIL, pendingTopUp: { id: "top-up-1", newPrice: 13000 } },
+      "zh-CN",
+    );
+
+    const card = priceCard(html, "工单价格");
+    expect(priceRows(card)).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$9.00"],
+      ["合计应付", "NZ$129.00"],
+      ["待补付", "NZ$130.00"],
+    ]);
+    expect(linkHrefsByName(html, "去付款")).toEqual([
+      "/requester/jobs/job-1/pay?topUp=top-up-1",
+    ]);
+  });
+
+  it("Top-up applied：不渲染待补付区块（否定断言前先确认价格元素唯一）", () => {
+    const html = renderDetail({ ...DETAIL, jobPriceCents: 13000 }, "zh-CN");
+
+    const card = priceCard(html, "工单价格");
+    expect(priceRows(card)).toEqual([
+      ["工单价格", "NZ$130.00"],
+      ["平台服务费", "NZ$9.00"],
+      ["合计应付", "NZ$139.00"],
+    ]);
+    expect(textsOf(html, "span")).not.toContain("待补付");
+    expect(linkHrefsByName(html, "去付款")).toEqual([]);
   });
 });
 
