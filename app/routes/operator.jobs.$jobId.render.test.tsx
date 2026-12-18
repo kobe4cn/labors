@@ -12,6 +12,8 @@ import type { Lang } from "../i18n";
 
 const BASE = {
   lang: "en" as Lang,
+  jobId: "job-1",
+  isFinance: false,
   title: "Garden tidy-up",
   description: "Trim the hedge",
   address: "12 Main Street, Parnell, Auckland 1010",
@@ -76,5 +78,21 @@ describe("/operator/jobs/:jobId 渲染（#706）", () => {
     expect(org).toContain("Acme Ltd");
     const plain = render();
     expect(plain).not.toContain(">Organization<");
+  });
+
+  // #2094：登记网关外退款的入口只给财务 Operator——链接指向本 Job 的
+  // /refunds 页；普通运营看不到（负面断言前先确认页面本体渲染了）。
+  it("finance Operator：显示指向 /refunds 的登记入口", () => {
+    const html = render({ isFinance: true });
+    expect(html).toContain('href="/operator/jobs/job-1/refunds"');
+    expect(html).toContain("Register external refunds");
+    expect(html).toContain('href="/operator/jobs"');
+  });
+
+  it("general Operator：不显示登记入口", () => {
+    const html = render({ isFinance: false });
+    expect(html).toContain('href="/operator/jobs"');
+    expect(html).not.toContain("/refunds");
+    expect(html).not.toContain("Register external refunds");
   });
 });

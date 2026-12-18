@@ -842,9 +842,11 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator/credentials",
       "/operator/tiers",
       "/operator/open-phases",
-      // Job 列表页（#839，运营人工核对 1a）与详情页（#706）。
+      // Job 列表页（#839，运营人工核对 1a）与详情页（#706）；财务的
+      // 网关外退款登记页（#2094）也挂在详情页下，门禁一并挡非 Operator。
       "/operator/jobs",
       `/operator/jobs/${job.id}`,
+      `/operator/jobs/${job.id}/refunds`,
       // Dispute 列表页（#1210，Dispute 7a/10）与证据页（#1211，7b/10）：
       // 只读，门禁一并挡非 Operator。
       "/operator/disputes",
