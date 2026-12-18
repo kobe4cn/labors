@@ -3649,7 +3649,9 @@ function topUpIntentCount(): number {
 async function pendingPriceChangeTopUp(jobId: string) {
   return (await workerRouteState.repo!.getTopUpsByJobIds([jobId]))
     .get(jobId)
-    ?.find((topUp) => topUp.kind === "price_change" && topUp.status === "pending");
+    ?.find(
+      (topUp) => topUp.kind === "price_change" && topUp.status === "pending",
+    );
 }
 
 /**
@@ -5165,9 +5167,13 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
     workerRouteState.instantPayment = false;
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     const raised = (await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as Response;
     expect(raised.status).toBe(302);
     const pending = await pendingPriceChangeTopUp(job.id);
@@ -5190,9 +5196,13 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
     const job = await publishMyJob(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     );
 
     const data = (await requesterJobDetail.loader(
@@ -5209,9 +5219,13 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
     workerRouteState.instantPayment = false;
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     );
     await pendingPriceChangeTopUp(job.id).then((pending) =>
       expect(pending).toBeDefined(),
@@ -5234,9 +5248,13 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
     workerRouteState.instantPayment = false;
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     const raised = (await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as Response;
     expect(raised.status).toBe(302);
 
@@ -5264,9 +5282,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     const chargesBefore = workerRouteState.gateway!.charges.length;
 
     const result = await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "110.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "110.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     );
 
     expect(result).toBeInstanceOf(Response);
@@ -5295,9 +5317,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const result = await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     );
 
     expect(result).toBeInstanceOf(Response);
@@ -5330,9 +5356,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     const ledgerBefore = await jobLedger(job.id);
 
     const result = await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     );
 
     expect(result).toBeInstanceOf(Response);
@@ -5356,9 +5386,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     // 第一笔：记 pending 的 Top-up、建它的 PI。
     const first = (await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as Response;
     expect(first.status).toBe(302);
     const intentsAfterFirst = topUpIntentCount();
@@ -5367,9 +5401,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     // 第二笔换了价格：Core 拒绝沿用（ADR 0018 一次只有一笔），路由跳
     // 第一笔的付款页。
     const second = (await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "140.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "140.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as Response;
 
     expect(second.status).toBe(302);
@@ -5398,9 +5436,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     const ledgerBefore = (await jobLedger(job.id)).length;
 
     const result = (await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as {
       data: { fieldErrors: { price: string }; priceValue: string };
       init: ResponseInit;
@@ -5425,9 +5467,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
       const charge = vi.spyOn(workerRouteState.gateway!, "charge");
 
       const result = (await requesterJobDetail.action(
-        formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
-          Cookie: cookie,
-        }),
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "130.00" },
+          {
+            Cookie: cookie,
+          },
+        ),
       )) as {
         data: { fieldErrors: { price: string } };
         init: ResponseInit;
@@ -5449,9 +5495,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     const ledgerBefore = (await jobLedger(job.id)).length;
 
     const result = (await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "120.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "120.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as {
       data: { fieldErrors: { price: string } };
       init: ResponseInit;
@@ -5568,9 +5618,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     const ledgerBefore = (await jobLedger(job.id)).length;
 
     const result = (await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "changePrice", price: "110.00" }, {
-        Cookie: cookie,
-      }),
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "110.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as {
       data: { conflict: boolean; intent?: string };
       init: ResponseInit;
@@ -8018,6 +8072,51 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     );
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(topUpIntentCount()).toBe(1);
+  });
+
+  // #2154 代理验收补充：已有一笔待补付时，未授权 Member 再加价先拿到
+  // 403，不会被 TopUpAlreadyPendingError 引到那一笔的付款页（Core 先查
+  // 付款权限、再记 Top-up；顺序调反时这条变红）。
+  it("已有待补付时未授权 Member 加价：403 paymentNotAuthorized，不跳付款页、不另记 Top-up（onBehalfOf）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job } = await seedOrgOpenJob(marketplace);
+    workerRouteState.instantPayment = false;
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const first = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        { Cookie: adminCookie },
+      ),
+    )) as Response;
+    expect(first.status).toBe(302);
+    const pending = await pendingPriceChangeTopUp(job.id);
+    expect(pending).toBeDefined();
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "140.00" },
+        { Cookie: await memberCookie(commitLogin) },
+      ),
+    )) as {
+      data: { fieldErrors: { price: string } };
+      init: ResponseInit;
+    };
+
+    expect(result).not.toBeInstanceOf(Response);
+    expect(result.init.status).toBe(403);
+    expect(result.data.fieldErrors.price).toBe("paymentNotAuthorized");
+    expect(topUpIntentCount()).toBe(1);
+    expect(
+      (await workerRouteState.repo!.getTopUpsByJobIds([job.id]))
+        .get(job.id)!
+        .map((topUp) => topUp.id),
+    ).toEqual([pending!.id]);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
   });
 
   // 页面请求与 .data 请求各测一次（#1038 部分 2 验收标准）：每轮重置

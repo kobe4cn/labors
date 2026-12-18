@@ -2715,8 +2715,12 @@ test.describe.serial("主链路", () => {
     await page.goto(`/requester/jobs/${job.id}`);
     await expect(jobPrice()).toHaveCount(1);
     await expect(jobPrice()).toContainText("NZ$150.00");
-    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "Pay the top-up" })).toHaveCount(0);
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
 
     // Job 不是 open：另一张单留着 pending Top-up 后被 Grab，详情页不显示
     // 待补付与付款链接。
@@ -2744,8 +2748,12 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(jobPrice()).toHaveCount(1);
     await expect(jobPrice()).toContainText("NZ$120.00");
-    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "Pay the top-up" })).toHaveCount(0);
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
   });
 
   // Grab 后取消（#632 / #782 / #784 / #893）：#784 起取消入口在 Assignment
