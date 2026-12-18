@@ -70,6 +70,8 @@ async function setup() {
   // 记录规则查过谁 Reliability：newcomer 要在查 Reliability 之前挡掉
   //（规则的查询预算：Reliability 只对筛完剩下的候选逐个查）。
   const reliabilityCalls: string[] = [];
+  // 让接下来的 remaining 次 Reliability 查询抛错（验收补充：失败不留缓存）。
+  const reliabilityFault = { remaining: 0 };
   // 记录规则调了几次 grab：一人成交后必须停，不再对后面的候选调 grab。
   const grabCalls: string[] = [];
   const raw = createMarketplace({
@@ -94,6 +96,10 @@ async function setup() {
           },
           getReliability: async (workerId: string) => {
             reliabilityCalls.push(workerId);
+            if (reliabilityFault.remaining > 0) {
+              reliabilityFault.remaining -= 1;
+              throw new TypeError("reliability unavailable");
+            }
             return marketplace.getReliability(workerId);
           },
         }),
@@ -109,6 +115,7 @@ async function setup() {
     notifier,
     autoNotifier,
     reliabilityCalls,
+    reliabilityFault,
     grabCalls,
     sms,
     ruleRepoCalls,
@@ -1259,5 +1266,53 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
       expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
     ]);
     expect(reliabilityCalls).toEqual([worker.id, worker.id]);
+  });
+
+  it("同一轮里 Reliability 查询失败不留缓存：这张 Job 只记日志，同一轮后面以同一 Worker 为候选的 Job 重新查、照常成交（#2076 代理验收）", async () => {
+    const { clock, repo, marketplace, reliabilityCalls, reliabilityFault } =
+      await setup();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    await repo.saveAutoGrabConfig({
+      ...DEFAULT_AUTO_GRAB_CONFIG,
+      minIntervalMinutes: 0,
+      dailyCap: 10,
+    });
+    await repo.saveAutoGrabRule({
+      ...ruleFor(worker.id),
+      minIntervalMinutes: 0,
+      dailyCap: 10,
+    });
+    const job1 = await marketplace.publishJob(publishInput(requester.id));
+    const job2 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(START.getTime() + 24 * 3600_000),
+        end: new Date(END.getTime() + 24 * 3600_000),
+      },
+    });
+
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    reliabilityFault.remaining = 1;
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    // 第一次查询失败的那张只记一条日志、不成交；另一张重新查（不复用
+    // 失败的结果）并成交。哪张先处理不重要，只看「恰好一张成交」。
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    expect(reliabilityCalls).toEqual([worker.id, worker.id]);
+    const grabbed = [
+      ...(await assignmentsFor(repo, job1.id)),
+      ...(await assignmentsFor(repo, job2.id)),
+    ].filter((a) => a.status === "grabbed");
+    expect(grabbed).toEqual([
+      expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
+    ]);
+    errorLog.mockRestore();
   });
 });
