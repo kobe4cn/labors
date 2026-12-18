@@ -9032,6 +9032,25 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toBeVisible();
+    // #1350：交终裁留痕（requester-1 在上一个用例点「Refer to the
+    // Operator」交终裁）：裁决区多出「Escalated by / Escalated at」两行，
+    // 人是 Requester 1、时间有值（只核对 en 格式，不写死日期，#1347 同款）。
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rulingCard
+        .getByText("Escalated by", { exact: true })
+        .locator("xpath=following-sibling::dd[1]"),
+    ).toHaveText("Requester 1");
+    await expect(
+      rulingCard.getByText("Escalated at", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rulingCard
+        .getByText("Escalated at", { exact: true })
+        .locator("xpath=following-sibling::dd[1]"),
+    ).toHaveText(/^\d{1,2} [A-Z][a-z]{2} \d{4}, \d{1,2}:\d{2} (am|pm)$/);
     for (const option of [
       "Pay worker in full",
       "Refund requester in full",
