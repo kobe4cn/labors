@@ -13,6 +13,7 @@ import { withInstantPayment } from "./fakes/instant-payment";
 import { balances } from "./ledger";
 import type { Marketplace, PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
+import { assertCents } from "./money";
 import {
   AssignmentNotAcceptedError,
   addWorkingDays,
@@ -25,6 +26,7 @@ import {
   WarrantyClaimAlreadyOpenError,
   WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
+  WarrantyDisputeVerdictStateError,
   WarrantyPeriodEndedError,
   WarrantyRepairWorkerError,
   warrantyClaimTimeoutRule,
@@ -901,6 +903,253 @@ describe("质保期 Dispute（Requester 对 refused / timedOut 的 Claim 发起�
       WarrantyClaimAccessError,
     );
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toBeUndefined();
+  });
+});
+
+describe("质保期 Dispute 裁决（Operator 提交 refund / reject，#1337）", () => {
+  /** 上限即 Job 价格（publishInput 是 10_000 分，variations 恒为空）。 */
+  const AMOUNT = "80.00"; // 8_000 分：上限内的部分退款
+
+  /** refused 的 Claim 已发起质保期 Dispute（裁决的公共起点）。 */
+  async function disputedClaim() {
+    const ctx = await refusedClaim();
+    const dispute = await ctx.claims.raiseDispute("r1", ctx.raised.id, {
+      statement: { text: "Refused but the tap still leaks.", lang: "en" },
+      photos: [],
+    });
+    return { ...ctx, dispute };
+  }
+
+  it("refund：Dispute 记下 verdictKind / amountCents / submittedBy / submittedAt；Claim 状态、Assignment 状态、账本分录数都不变（验收标准 1）", async () => {
+    const ctx = await disputedClaim();
+    const claimBefore = await ctx.store.get(ctx.raised.id);
+    const assignmentBefore = await ctx.repo.getAssignment(ctx.assignmentId);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    ctx.clock.advance(60_000);
+
+    const updated = await ctx.claims.submitDisputeVerdict(
+      "operator-1",
+      ctx.raised.id,
+      { kind: "refund", amount: AMOUNT },
+    );
+
+    expect(updated.verdictKind).toBe("refund");
+    expect(updated.amountCents).toBe(8_000);
+    expect(updated.submittedBy).toBe("operator-1");
+    expect(updated.submittedAt).toEqual(ctx.clock.now());
+    // 逐条断言：裁决只留痕，Claim / Assignment / 账本都不动
+    expect(await ctx.store.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.repo.getAssignment(ctx.assignmentId)).toEqual(
+      assignmentBefore,
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    // 存储里落的就是这条裁决
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(updated);
+  });
+
+  it("reject：amountCents 为空（不落金额），其余裁决字段照记；Claim 状态、账本分录数不变（验收标准 1）", async () => {
+    const ctx = await disputedClaim();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    const claimBefore = await ctx.store.get(ctx.raised.id);
+    ctx.clock.advance(60_000);
+
+    const updated = await ctx.claims.submitDisputeVerdict(
+      "operator-1",
+      ctx.raised.id,
+      { kind: "reject" },
+    );
+
+    expect(updated.verdictKind).toBe("reject");
+    expect(updated.amountCents).toBeUndefined();
+    expect(updated.submittedBy).toBe("operator-1");
+    expect(updated.submittedAt).toEqual(ctx.clock.now());
+    expect(await ctx.store.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(updated);
+  });
+
+  it("金额恰好等于上限放行（可以顶格退）", async () => {
+    const ctx = await disputedClaim();
+    const updated = await ctx.claims.submitDisputeVerdict(
+      "operator-1",
+      ctx.raised.id,
+      { kind: "refund", amount: "100.00" },
+    );
+    expect(updated.amountCents).toBe(10_000);
+  });
+
+  it("金额非法（超上限 1 分、0、负数、三位小数、非数字、全角数字）一律 GuaranteeAmountError，Dispute 不落裁决（验收标准 3）", async () => {
+    const ctx = await disputedClaim();
+
+    for (const bad of [
+      "100.01", // 超上限 1 分
+      "0",
+      "-1",
+      "1.005",
+      "abc",
+      "",
+      "1e3",
+      "１００",
+    ]) {
+      await expect(
+        ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+          kind: "refund",
+          amount: bad,
+        }),
+      ).rejects.toThrow(GuaranteeAmountError);
+    }
+    // 数字 42 也不是合法输入（只认字符串）
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "refund",
+        amount: 42,
+      }),
+    ).rejects.toThrow(GuaranteeAmountError);
+
+    // 被挡下的那次不落任何裁决
+    expect(
+      (await ctx.store.getDisputeByClaim(ctx.raised.id))?.submittedAt,
+    ).toBeUndefined();
+  });
+
+  it("reject 带了 amount：拒绝（GuaranteeAmountError），amount_cents 不落值", async () => {
+    const ctx = await disputedClaim();
+
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "reject",
+        amount: AMOUNT,
+      }),
+    ).rejects.toThrow(GuaranteeAmountError);
+    // 带了 0 也一样拒
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "reject",
+        amount: 0,
+      }),
+    ).rejects.toThrow(GuaranteeAmountError);
+
+    const stored = await ctx.store.getDisputeByClaim(ctx.raised.id);
+    expect(stored?.submittedAt).toBeUndefined();
+    expect(stored?.amountCents).toBeUndefined();
+  });
+
+  it("没有 Dispute 的 Claim：WarrantyDisputeVerdictStateError", async () => {
+    const ctx = await refusedClaim();
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "reject",
+      }),
+    ).rejects.toThrow(WarrantyDisputeVerdictStateError);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toBeUndefined();
+  });
+
+  it("已提交过再提交：WarrantyDisputeVerdictStateError，原记录不变（验收标准 2）", async () => {
+    const ctx = await disputedClaim();
+    await ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+      kind: "reject",
+    });
+    const before = await ctx.store.getDisputeByClaim(ctx.raised.id);
+
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-2", ctx.raised.id, {
+        kind: "refund",
+        amount: AMOUNT,
+      }),
+    ).rejects.toThrow(WarrantyDisputeVerdictStateError);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(before);
+  });
+
+  it("已结案（resolvedAt 已设）再提交：WarrantyDisputeVerdictStateError，原记录不变（验收标准 2）", async () => {
+    const ctx = await refusedClaim();
+    const resolvedAt = new Date(ctx.clock.now().getTime() + 86_400_000);
+    // 结案 = 财务确认（下一张票才接）：这里直接经存储造一条已结案的
+    await ctx.store.insertDispute({
+      claimId: ctx.raised.id,
+      assignmentId: ctx.assignmentId,
+      jobId: ctx.raised.jobId,
+      raisedBy: "r1",
+      raisedAt: ctx.clock.now(),
+      statement: { text: "Refused but the tap still leaks.", lang: "en" },
+      photoRefs: [],
+      resolvedAt,
+    });
+    const before = await ctx.store.getDisputeByClaim(ctx.raised.id);
+
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "reject",
+      }),
+    ).rejects.toThrow(WarrantyDisputeVerdictStateError);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(before);
+  });
+
+  it("不存在的 Claim：WarrantyClaimAccessError（不暴露是否存在）", async () => {
+    const ctx = await disputedClaim();
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", "no-such-claim", {
+        kind: "reject",
+      }),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+    // 存在的 Claim 上裁决照常，互不影响
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "reject",
+      }),
+    ).resolves.toMatchObject({ verdictKind: "reject" });
+  });
+
+  it.each(nonStrings)(
+    "claimId 非字符串（$label）：按 not found 拒（WarrantyClaimAccessError）",
+    async ({ value }) => {
+      const ctx = await disputedClaim();
+      await expect(
+        ctx.claims.submitDisputeVerdict("operator-1", value as never, {
+          kind: "reject",
+        }),
+      ).rejects.toThrow(WarrantyClaimAccessError);
+      // 被拒的那次不碰已有的 Dispute
+      expect(
+        (await ctx.store.getDisputeByClaim(ctx.raised.id))?.submittedAt,
+      ).toBeUndefined();
+    },
+  );
+
+  it("refund 上限含已批准的 Variation（Worker 到手价，ADR 0004）：120.00 放行、120.01 被拒", async () => {
+    // 夹具的 variations 恒为空：这里让 getAssignment 多带一条已批准
+    // 20.00 的 Variation，上限变成 100.00 + 20.00 = 120.00。只按 Job
+    // 价格算上限时 120.00 会被拒。
+    const ctx = await disputedClaim();
+    const original = ctx.repo.getAssignment.bind(ctx.repo);
+    ctx.repo.getAssignment = async (id: string) => {
+      const assignment = await original(id);
+      return assignment === undefined
+        ? undefined
+        : {
+            ...assignment,
+            variations: [
+              ...assignment.variations,
+              {
+                amount: assertCents(2_000),
+                status: "approved",
+                note: { text: "Extra pipe", lang: "en" },
+                proposedAt: new Date(0),
+              },
+            ],
+          };
+    };
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "refund",
+        amount: "120.01",
+      }),
+    ).rejects.toThrow(GuaranteeAmountError);
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "refund",
+        amount: "120.00",
+      }),
+    ).resolves.toMatchObject({ verdictKind: "refund", amountCents: 12_000 });
   });
 });
 

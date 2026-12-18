@@ -31,7 +31,9 @@ import {
   emptyAndLong,
   nonStrings,
 } from "../test/malicious-inputs";
-import { formatDayKey, localDayKey } from "../i18n/datetime";
+import { t } from "../i18n";
+import { formatDateTime, formatDayKey, localDayKey } from "../i18n/datetime";
+import { fillTemplate } from "../i18n/template";
 import {
   bankEchoValue,
   maskNzBankAccount,
@@ -750,6 +752,126 @@ async function acceptedAssignment(
   }
   return transitioned;
 }
+
+/** loader 下发的 Ban 提示形状（#2009）：只有理由与到期（ISO 字符串或
+ *  null），operatorId / bannedAt 不离开服务端。 */
+type LoaderBan = {
+  ban: { reason: string; expiresAt: string | null } | null;
+};
+
+describe("/worker/me：Ban 提示（#2009）", () => {
+  const REASON = "Repeated no-shows after acceptance";
+  /** 有到期日的 Ban：到 T0 + 7 天，恰好推到到期时刻算已到期（≤ now）。 */
+  const EXPIRES_AT = new Date(T0.getTime() + 7 * DAY_MS);
+
+  async function seedBan(expiresAt: Date | null) {
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const ok = await repo.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt,
+      at: T0,
+    });
+    if (!ok) {
+      throw new Error("banWorker 意外返回 false");
+    }
+  }
+
+  it("有到期日：loader 下发完整 ban（整对象只含 reason 与 ISO expiresAt），页面 id=\"ban\" 恰好一处、标题与到期行齐全", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedBan(EXPIRES_AT);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+
+    // 整个对象相等：多出 operatorId / bannedAt 会在这条就变红（只下发
+    // 理由与到期）。
+    expect(result.ban).toEqual({
+      reason: REASON,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+
+    const html = renderMe(Page, result);
+    // 先断言存在且唯一，下面的否定断言才有意义（#1101）。
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    expect(html).toContain(t("en", "worker.ban.title"));
+    expect(html).toContain(
+      fillTemplate(t("en", "worker.ban.until"), {
+        date: formatDateTime(EXPIRES_AT, "en"),
+      }),
+    );
+    expect(html).toContain(REASON);
+  });
+
+  it("不设到期：expiresAt 为 null，页面显示「直到平台解除」", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedBan(null);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+
+    expect(result.ban).toEqual({ reason: REASON, expiresAt: null });
+
+    const html = renderMe(Page, result);
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    expect(html).toContain(t("en", "worker.ban.untilLifted"));
+    expect(html).toContain(REASON);
+  });
+
+  it("unbanWorker 后：ban 为 null，页面不再出现 id=\"ban\"", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedBan(EXPIRES_AT);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const banned = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+    const htmlBanned = renderMe(Page, banned);
+    expect(htmlBanned.match(/id="ban"/g)).toHaveLength(1);
+
+    const lifted = await workerRouteState.repo!.unbanWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Appeal accepted",
+      at: new Date(T0.getTime() + DAY_MS),
+    });
+    expect(lifted).toBe(true);
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+    expect(result.ban).toBeNull();
+    // 零处：match 无命中返回 null，兜成空数组再数。
+    expect(renderMe(Page, result).match(/id="ban"/g) ?? []).toHaveLength(0);
+  });
+
+  it("时钟推进到到期时刻后：ban 为 null（到期那一刻起不再拦）", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedBan(EXPIRES_AT);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const banned = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+    expect(renderMe(Page, banned).match(/id="ban"/g)).toHaveLength(1);
+
+    // 拨 marketplace 的钟（workerRouteState.clock）：推进恰好 7 天，now
+    // === expiresAt，边界按「到期那一刻起不再拦」（activeBanOf）。
+    workerRouteState.clock!.advance(7 * DAY_MS);
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+    expect(result.ban).toBeNull();
+    expect(renderMe(Page, result).match(/id="ban"/g) ?? []).toHaveLength(0);
+  });
+});
 
 describe("/worker/me action：保存", () => {
   it("合法表单：返回 saved，覆盖保存，重新走 loader 看到新值（验收标准 1）", async () => {
