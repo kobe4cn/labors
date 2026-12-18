@@ -6520,6 +6520,9 @@ function gatedPayments() {
     refund(input) {
       return inner.refund(input);
     },
+    getRefund(refundId) {
+      return inner.getRefund(refundId);
+    },
     findSucceededPaymentIntentByJob(jobId) {
       return inner.findSucceededPaymentIntentByJob(jobId);
     },
