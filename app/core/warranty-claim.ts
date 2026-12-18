@@ -235,6 +235,20 @@ export interface WarrantyDispute {
 /** 待持久化的质保期 Dispute，id 由存储分配。 */
 export type NewWarrantyDispute = Omit<WarrantyDispute, "id">;
 
+/**
+ * confirmDispute 的退款确认参数（4c-2a）：与 transitionWithEntries 的
+ * 流转 + 记账同形（expected / update / entries / cap / recoveryEvent），
+ * 随 Dispute 的结案在同一次原子写入里完成。
+ */
+export interface ConfirmDisputeRefund {
+  claimId: string;
+  expected: readonly WarrantyClaimStatus[];
+  update: WarrantyClaimUpdate;
+  entries: NewLedgerEntry[];
+  cap: GuaranteeCap;
+  recoveryEvent: NewWarrantyRecoveryEvent;
+}
+
 /** Warranty Claim 存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。 */
 export interface WarrantyClaimStore {
   /**
@@ -465,21 +479,25 @@ export interface WarrantyClaimStore {
     },
   ): Promise<WarrantyDispute | undefined>;
   /**
-   * 条件写入质保期 Dispute 的财务确认（#1337 拆 4c-1，确认即结案）：
-   * 只在已提交且未结案、且提交人 ≠ 确认人（四眼原则，#1512 / #1608；
-   * submitted_by 为空时 <> 为 NULL、按拒处理，fail-closed）时写
+   * 条件写入质保期 Dispute 的财务确认（#1337 拆 4c-1 / 4c-2a，确认即
+   * 结案）：只在已提交且未结案、且提交人 ≠ 确认人（四眼原则，#1512 /
+   * #1608；submitted_by 为空时 <> 为 NULL、按拒处理，fail-closed）时写
    * confirmedBy / resolvedAt 并返回更新后的 Dispute；Dispute 不存在、
    * 还没提交、已结案或同一人确认都不写、返回 undefined（调用方转成
-   * 业务错误）。不改 Claim / Assignment 的状态、不写账本——驳回结案
-   * 只让 assignRepair 不再被这张 Dispute 拦下（#432 决定 4）。refund
-   * 裁决的确认还要写 Guarantee 两条账与 Recovery 事件（下一张子票）：
-   * refund 参数给那张票预留，本票的调用方（门面）对 refund 裁决先拒，
-   * 走不到存储层。
+   * 业务错误）。驳回结案不改 Claim、不写账本，只让 assignRepair 不再
+   * 被这张 Dispute 拦下（#432 决定 4）。refund（4c-2a）在同一原子写入
+   * 里（ADR 0005：读账本、判断、写全在这里）多做三件事：核对
+   * refund.claimId 的 Claim 仍处于 refund.expected（不符抛
+   * WarrantyClaimStateError）、判同一 Job 的 Guarantee 累计上限
+   *（已赔 / 已出资 + 进行中返修占用 + 本次 entries ≤ refund.cap.limit，
+   * 超了抛 GuaranteeAmountError）、全部通过才流转 Claim（refund.update）、
+   * 写 refund.entries 与 refund.recoveryEvent。两个错误都让 Dispute 的
+   * 结案一起回滚（内存实现先检查后写，PG 抛错回滚事务）。
    */
   confirmDispute(
     disputeId: string,
     confirm: { confirmedBy: string; resolvedAt: Date },
-    refund?: { cap: GuaranteeCap },
+    refund?: ConfirmDisputeRefund,
   ): Promise<WarrantyDispute | undefined>;
 }
 
@@ -1126,13 +1144,29 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   async confirmDispute(
     disputeId: string,
     confirm: { confirmedBy: string; resolvedAt: Date },
-    // refund 参数（下一张子票实现退款路径）本票不会有人传：门面对
-    // refund 裁决先拒，走不到存储层。
-    _refund?: { cap: GuaranteeCap },
+    refund?: ConfirmDisputeRefund,
   ): Promise<WarrantyDispute | undefined> {
+    const ledger = this.ledger;
+    if (refund !== undefined && ledger === undefined) {
+      throw new Error(
+        "confirmDispute with refund requires a ledger repository in the constructor",
+      );
+    }
+    // 读和判断必须在同一次原子写入里（ADR 0005，写法同
+    // transitionWithEntries）：退款确认先取整份账本算该 Job 已赔合计，
+    // 之后查 Dispute、查 Claim 状态、查上限直到 appendLedgerEntries
+    // 之间不再有 await，检查与写入之间没有交错点。驳回结案不碰账本，
+    // 不读。
+    const paidSoFar =
+      refund === undefined || ledger === undefined
+        ? 0
+        : guaranteePaidForJob(
+            await ledger.listLedgerEntries(),
+            refund.cap.jobId,
+          );
     // 检查与写入之间没有 await（写法同 submitDisputeVerdict）：找到
-    // 「已提交、未结案、提交人 ≠ 确认人」的 Dispute 后直接改可写列，
-    // 事件循环不插队，内存实现里判断与写入原子；条件写入对齐 PG 的
+    // 「已提交、未结案、提交人 ≠ 确认人」的 Dispute 才往下走，事件循环
+    // 不插队，内存实现里判断与写入原子；条件写入对齐 PG 的
     // UPDATE ... WHERE submitted_at IS NOT NULL AND resolved_at IS NULL
     // AND submitted_by <> confirmed_by（submitted_by 为空时 <> 是 NULL，
     // 同样拒——fail-closed）。形状不对的 id 按「没有 Dispute」返回
@@ -1148,8 +1182,72 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       return undefined;
     }
+    if (refund === undefined || ledger === undefined) {
+      // 驳回结案（4c-1）：只写确认留痕，Claim 与账本都不动。
+      dispute.confirmedBy = confirm.confirmedBy;
+      dispute.resolvedAt = new Date(confirm.resolvedAt);
+      return copyDispute(dispute);
+    }
+    // 退款结案（4c-2a）：原子核对 Claim 仍在 expected 里（含没有被并发
+    // 先赔付成 guaranteed）——不符直接抛，Dispute 不结案，与 PG 抛错
+    // 回滚整个事务一致（transitionWithEntries 的同位检查是返回
+    // undefined，这里不同：Dispute 的结案已经判定要写，不能只悄悄不动）。
+    const claim = this.claims.find((entry) => entry.id === refund.claimId);
+    if (claim === undefined || !refund.expected.includes(claim.status)) {
+      throw new WarrantyClaimStateError(
+        refund.claimId,
+        `confirming a refund needs the claim in ${refund.expected.join(" / ")}, got ${claim?.status ?? "no claim"}`,
+      );
+    }
+    // 累计上限（#421 / #458）：该 Job 已赔 / 已出资 + 进行中返修占用 +
+    // 本次 ≤ 上限，超了抛 GuaranteeAmountError，Dispute 不结案、账本
+    // 不变（写法同 transitionWithEntries 的 cap 检查）。
+    if (
+      paidSoFar +
+        activeRepairFeesForJob(this.repairs, refund.cap.jobId) +
+        guaranteePaidForJob(refund.entries, refund.cap.jobId) >
+        refund.cap.limit
+    ) {
+      throw new GuaranteeAmountError(
+        `job ${refund.cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${refund.cap.limit}`,
+      );
+    }
+    // 写账失败时 Dispute 的确认留痕与 Claim 的流转列都要还原再抛（对应
+    // PG 的同一事务回滚；applyUpdate 只覆盖 update 提供的键，还原不能
+    // 复用它）。
+    const previousDispute = {
+      confirmedBy: dispute.confirmedBy,
+      resolvedAt: dispute.resolvedAt,
+    };
+    const previousClaim = {
+      status: claim.status,
+      respondedAt: claim.respondedAt,
+      repairSubmittedAt: claim.repairSubmittedAt,
+      closedAt: claim.closedAt,
+    };
     dispute.confirmedBy = confirm.confirmedBy;
     dispute.resolvedAt = new Date(confirm.resolvedAt);
+    this.applyUpdate(claim, refund.update);
+    try {
+      await ledger.appendLedgerEntries(refund.entries);
+    } catch (error) {
+      dispute.confirmedBy = previousDispute.confirmedBy;
+      dispute.resolvedAt = previousDispute.resolvedAt;
+      claim.status = previousClaim.status;
+      claim.respondedAt = previousClaim.respondedAt;
+      claim.repairSubmittedAt = previousClaim.repairSubmittedAt;
+      claim.closedAt = previousClaim.closedAt;
+      throw error;
+    }
+    // Recovery 事件只在账本写成功之后落（同一事务）：上面的失败路径
+    // 不经过这里；workerId 是该 Claim 自己的原 Worker。
+    this.recoveryEvents.push({
+      claimId: refund.claimId,
+      workerId: claim.workerId,
+      cause: refund.recoveryEvent.cause,
+      source: refund.recoveryEvent.source,
+      at: new Date(refund.recoveryEvent.at),
+    });
     return copyDispute(dispute);
   }
 }
@@ -1237,8 +1335,8 @@ export class WarrantyDisputeVerdictStateError extends Error {
 /**
  * 质保期 Dispute 当前状态不允许财务确认（#1337 拆 4c-1）：没有 Dispute、
  * 还没提交裁决（submittedAt 未设）或已结案（resolvedAt 已设，GLOSSARY
- * 「Dispute」：结案 = 财务确认）；退款裁决的确认在下一张子票接上
- * Guarantee 两条账之前也用这个错误先拒。消息固定写 "confirming a
+ * 「Dispute」：结案 = 财务确认）；退款裁决没带金额（正常提交路径不会
+ * 发生）确认时也用它拒（fail-closed）。消息固定写 "confirming a
  * verdict"，不要复用 WarrantyDisputeVerdictStateError（写法同它）。
  */
 export class WarrantyDisputeConfirmStateError extends Error {
@@ -1523,12 +1621,15 @@ export interface WarrantyClaims {
     input: { kind: WarrantyDisputeVerdictKind; amount?: unknown },
   ): Promise<WarrantyDispute>;
   /**
-   * 财务 Operator 确认质保期 Dispute 的裁决（#1337 拆 4c-1，四眼原则
-   * #1512 / #1608：确认人不能是提交人本人）。确认即结案：只写
-   * confirmedBy / resolvedAt，不改 Claim 状态、不写账本；驳回裁决结案
-   * 后 assignRepair 不再被这张 Dispute 拦下（#432 决定 4）。refund 裁决
-   * 的确认要同时写 Guarantee 两条账，下一张子票才接上，本票先按状态
-   * 错误拒（Dispute 与账本都不动）。Claim 不存在或 claimId 形状不对抛
+   * 财务 Operator 确认质保期 Dispute 的裁决（#1337 拆 4c-1 / 4c-2a，
+   * 四眼原则 #1512 / #1608：确认人不能是提交人本人）。确认即结案：
+   * 驳回裁决只写 confirmedBy / resolvedAt，不改 Claim 状态、不写账本，
+   * 结案后 assignRepair 不再被这张 Dispute 拦下（#432 决定 4）；refund
+   * 裁决在同一原子写入里把 Claim 流转为 guaranteed、写 Guarantee 两条
+   * 账（金额 = 提交裁决时的 amountCents）与 Recovery 事件——Claim 已
+   * 不是 refused / timedOut（如已被直接赔付）抛 WarrantyClaimStateError，
+   * 同一 Job 的 Guarantee 累计上限装不下抛 GuaranteeAmountError，两种
+   * 情况 Dispute 都不结案、账本不变。Claim 不存在或 claimId 形状不对抛
    * WarrantyClaimAccessError（不暴露是否存在）；没有 Dispute、还没
    * 提交或已结案抛 WarrantyDisputeConfirmStateError；同一人（含提交人
    * 不明的记录）抛 DisputeSelfConfirmationError。
@@ -1927,28 +2028,76 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
           "has no submitted verdict",
         );
       }
-      // 退款裁决的确认要先写 Guarantee 两条账与 Recovery 事件（下一张
-      // 子票接上）：本票 fail-closed 先拒，Dispute 与账本都不动。
+      // 退款结案（4c-2a）：同一原子写入里结 Dispute、把 Claim 流转为
+      // guaranteed、写 Guarantee 两条账与 Recovery 事件（验收标准 1）。
+      // 快速检查（权威判定在 store 的原子写入里）：Claim 必须仍在
+      // refused / timedOut（guarantee 的前置状态，验收标准 2）——已被
+      // 直接赔付成 guaranteed 的不再接受退款确认；金额缺失 fail-closed
+      // 按状态错误拒（正常提交路径一定写金额）。
+      const at = clock.now();
+      let refund: ConfirmDisputeRefund | undefined;
       if (dispute.verdictKind === "refund") {
-        throw new WarrantyDisputeConfirmStateError(
-          claimId,
-          "refund verdict confirmation lands in the follow-up ticket",
-        );
+        if (claim.status !== "refused" && claim.status !== "timedOut") {
+          throw new WarrantyClaimStateError(
+            claimId,
+            `in status ${claim.status}`,
+          );
+        }
+        if (dispute.amountCents === undefined) {
+          throw new WarrantyDisputeConfirmStateError(
+            claimId,
+            "refund verdict has no amount",
+          );
+        }
+        // 单次上限在这里读 Job / Assignment 算（与 guarantee 同一算法
+        // jobCapFor），累计上限在 store 的原子写入里判（#421，ADR 0005）。
+        const jobCap = await jobCapFor(claim);
+        // 两条账与 guarantee 的同一对：平台 Guarantee 赔给 Requester
+        //（组织单 requesterId 存的就是 orgId），原 Worker 产生等额
+        // Recovery，不从 PAYABLE 预扣（ADR 0004 边界 3）；金额用提交
+        // 裁决时记下的 amountCents，确认时不再解析。
+        refund = {
+          claimId: claim.id,
+          expected: ["refused", "timedOut"],
+          update: { status: "guaranteed" },
+          entries: [
+            {
+              at,
+              from: "GUARANTEE",
+              to: `REQUESTER:${claim.requesterId}`,
+              amount: dispute.amountCents,
+              jobId: claim.jobId,
+              memo: `Guarantee payout for warranty claim ${claim.id} by operator ${operatorId}`,
+            },
+            {
+              at,
+              from: `RECOVERY:${claim.workerId}`,
+              to: "GUARANTEE",
+              amount: dispute.amountCents,
+              jobId: claim.jobId,
+              memo: `Recovery for warranty claim ${claim.id}`,
+            },
+          ],
+          cap: { jobId: claim.jobId, limit: jobCap },
+          recoveryEvent: { cause: claim.status, source: "guarantee", at },
+        };
       }
       // 四眼原则（#1512，#1608）快速检查：确认人不能是提交人，提交人不
       // 明（submittedBy 为空）也拒（fail-closed）。这里按刚读到的记录
       // 省掉后面的条件写入；权威判断在存储层的原子操作里，记录是旧快照
       // 时由下面的重读分支兜住（写法同 dispute.ts 的 confirmVerdict）。
+      // 驳回结案（4c-1）不带 refund，只写确认留痕。
       if (
         dispute.submittedBy === undefined ||
         dispute.submittedBy === operatorId
       ) {
         throw new DisputeSelfConfirmationError(claimId);
       }
-      const confirmed = await store.confirmDispute(dispute.id, {
-        confirmedBy: operatorId,
-        resolvedAt: clock.now(),
-      });
+      const confirmed = await store.confirmDispute(
+        dispute.id,
+        { confirmedBy: operatorId, resolvedAt: at },
+        refund,
+      );
       if (confirmed === undefined) {
         // 存储层拒绝：已结案（终局）、还没提交、并发下同时确认，或四眼
         // 原则。最后一种只有读到的记录是旧快照时才会走到这里（上面的
