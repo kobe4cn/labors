@@ -164,8 +164,14 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     await expect(page).toHaveURL(
       new RegExp(`/operator/disputes/${acceptance.id}$`),
     );
+    // 验收阶段证据页的 h1 是 Job 标题（#1211 的页面按 Assignment 拼标题），
+    // 「Dispute evidence」只在浏览器标签的 metaTitle 里，不是 heading。
     await expect(
-      page.getByRole("heading", { level: 1, name: "Dispute evidence" }),
+      page.getByRole("heading", {
+        level: 1,
+        name: acceptanceTitle,
+        exact: true,
+      }),
     ).toBeVisible();
   });
 });
