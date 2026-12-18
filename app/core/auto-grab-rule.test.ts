@@ -37,7 +37,11 @@ const MINUTE_MS = 60_000;
     属性原样转发。 */
 function ruleRepoCounting(
   repo: InMemoryRepository,
-  calls: { listJobs: number; getJobOpenPhase: number },
+  calls: {
+    listJobs: number;
+    getJobOpenPhase: number;
+    listJobOpenPhases: number;
+  },
 ): InMemoryRepository {
   return new Proxy(repo, {
     get(target, prop) {
@@ -53,6 +57,12 @@ function ruleRepoCounting(
           return target.getJobOpenPhase(jobId);
         };
       }
+      if (prop === "listJobOpenPhases") {
+        return (jobIds: readonly string[]) => {
+          calls.listJobOpenPhases += 1;
+          return target.listJobOpenPhases(jobIds);
+        };
+      }
       return Reflect.get(target, prop, target);
     },
   });
@@ -62,7 +72,7 @@ async function setup() {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   // 规则这轮查了几次全表 Job 与开放阶段：提前返回后两个都是 0（#2076）。
-  const ruleRepoCalls = { listJobs: 0, getJobOpenPhase: 0 };
+  const ruleRepoCalls = { listJobs: 0, getJobOpenPhase: 0, listJobOpenPhases: 0 };
   const notifier = new FakeNotifier();
   const autoNotifier = new FakeNotifier();
   const sms = new FakeSmsSender();
@@ -1130,6 +1140,52 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     spy.mockRestore();
   });
 
+  it("开放阶段一轮只批量查一次 listJobOpenPhases，不再逐张调 getJobOpenPhase，到期判断不变（#2077）", async () => {
+    const { clock, repo, marketplace, ruleRepoCalls } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+    // 间隔清零、上限放宽：两张 due Job 同一轮都成交。
+    await repo.saveAutoGrabConfig({
+      ...DEFAULT_AUTO_GRAB_CONFIG,
+      minIntervalMinutes: 0,
+      dailyCap: 10,
+    });
+    await repo.saveAutoGrabRule({
+      ...ruleFor(worker.id),
+      minIntervalMinutes: 0,
+      dailyCap: 10,
+    });
+    const job1 = await marketplace.publishJob(publishInput(requester.id));
+    // 隔一分钟发布：due 按开始时刻升序处理，两张都到点。
+    clock.advance(MINUTE_MS);
+    const job2 = await marketplace.publishJob({
+      ...publishInput(requester.id),
+      title: "Move a sofa",
+      timeWindow: {
+        start: new Date(START.getTime() + 24 * 3600_000),
+        end: new Date(END.getTime() + 24 * 3600_000),
+      },
+    });
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS + MINUTE_MS));
+    await marketplace.advanceToNow();
+
+    // 多张 open Job 一轮也只批量查一次阶段：逐张的 getJobOpenPhase 是
+    // 0 次（#2077 的查询预算），到期判断照旧——两张都成交。
+    expect(ruleRepoCalls).toEqual({
+      listJobs: 1,
+      getJobOpenPhase: 0,
+      listJobOpenPhases: 1,
+    });
+    expect(await assignmentsFor(repo, job1.id)).toEqual([
+      expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
+    ]);
+    expect(await assignmentsFor(repo, job2.id)).toEqual([
+      expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
+    ]);
+  });
+
   it("单张 Job 出错（抛非预期错误）只记日志、不影响同一轮的其他 Job：出错的不成交、下一轮照常分配（#2076）", async () => {
     const { clock, repo, marketplace } = await setup();
     const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
@@ -1208,7 +1264,11 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
     await marketplace.advanceToNow();
 
-    expect(ruleRepoCalls).toEqual({ listJobs: 0, getJobOpenPhase: 0 });
+    expect(ruleRepoCalls).toEqual({
+      listJobs: 0,
+      getJobOpenPhase: 0,
+      listJobOpenPhases: 0,
+    });
   });
 
   it("同一轮里同一个 Worker 的 Reliability 只算一次（他是两张到期 Job 的候选也只查 1 次），下一轮重新计算（#2076）", async () => {

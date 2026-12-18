@@ -27,6 +27,7 @@ import type {
   Repository,
   SavedPaymentMethod,
   TimeWindow,
+  TopUp,
   WorkerProfile,
 } from "../ports";
 import { callOutFeeFor } from "../variation";
@@ -548,13 +549,24 @@ export interface JobCommands {
    * 是记待补付那一刻定下的），Top-up 转 applied，然后照 changeJobPrice
    * 加价那一支重开 Priority Window（以到账时刻起算，ADR 0018）。
    *
-   * 不能生效时（Top-up 不存在 / kind 不是 price_change / 已不是
-   * pending——含已 applied 的重投与已 void、intent 对不上、Job 已不是
-   * open、价格对不上）什么都不写、直接返回：applied 的重投要幂等，
-   * 到账但已不能生效的退款由后续子票接上（#1987 拆票范围）。记账
-   * 写入失败时整个事务回滚（applyTopUpPriceChange 的语义），可从原
-   * 状态重做。webhook 按 metadata.topUpId 分派到这里，不再落进首次
-   * 付款的 confirmJobPayment，也就不会误报 payment-intent-mismatch。
+   * Top-up 不存在、intent 为空或与事件不一致时打 topup-intent-mismatch
+   * 告警后返回、什么都不写（#2068）——applied 的重投要幂等，也绝不对
+   * 不认识的 intent 退款；kind 不是 price_change（variation 的生效走
+   * 它自己的路径）仍直接返回、不告警。
+   *
+   * 到账时已不能生效就自动全额退回（#2066，ADR 0018「到账时已不能
+   * 生效就自动退回」）：Top-up 已 void、Job 已不是 open（被 Grab /
+   * 取消 / 过期 / 付款失败）、价格对不上（补付期间又降过价，#2030）、
+   * 或生效的条件更新被并发抢走（返回 undefined 且这笔没被别的投递
+   * 生效）时，把这笔 PaymentIntent 全额退回（金额取记录上的
+   * amount + fee，幂等键 topup-refund:<topUpId>，无分录），网关退款
+   * 成功（或答「已全额退款」）后把 Top-up 转 refunded；Job 价格与
+   * 账本不动。已 applied 的重投幂等返回、已 refunded 的不再退第二次。
+   * 退款抛其他错误时原样上抛（webhook 回 5xx、网关重投），Top-up
+   * 保持原状态、下次重投再试。记账写入失败时整个事务回滚
+   * （applyTopUpPriceChange 的语义），可从原状态重做。webhook 按
+   * metadata.topUpId 分派到这里，不再落进首次付款的
+   * confirmJobPayment，也就不会误报 payment-intent-mismatch。
    */
   confirmTopUp(topUpId: string, paymentIntentId: string): Promise<void>;
   /**
@@ -791,6 +803,68 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       opsAlert("payment-failed-refund-error", { ...fields, error: errorName });
       throw error;
     }
+  }
+
+  /**
+   * Top-up 到账但已不能生效时的全额退回（#2066，ADR 0018「到账时已
+   * 不能生效就自动退回」）：金额取 Top-up 记录上的 amount + fee（就是
+   * 建这笔 PaymentIntent 时的金额），幂等键按 Top-up 固定，无分录——
+   * 这笔钱从没入账（void 到账的补付没记过账，不写冲正，#2038），网关
+   * 侧不写 metadata，对账靠幂等键。只在网关退款成功（或网关明确答
+   * 「已全额退款」）后才把 Top-up 转 refunded；网关抛别的错误打
+   * topup-refund-error 告警后原样上抛（webhook 回 500、网关重投），
+   * 状态保持原样、下次重投再试。告警只在网关退款本身抛错时打：
+   * markTopUpRefunded 落库失败不打它——钱已经退了、只是状态没写成，
+   * 重投时幂等键回放同一个 reference，不会重复退款。
+   */
+  async function refundTopUp(
+    topUp: TopUp,
+    paymentIntentId: string,
+  ): Promise<void> {
+    // 调用方只在事件的 intent 与记录上一致后才走到这里，这里拿到的
+    // paymentIntentId 就是这笔 Top-up 的 PI。
+    //
+    // 退款前重读一次 Top-up（#2066 验收）：webhook 没有串行化，同一事件
+    // 的并发重投可能在本次读到 pending 之后先生效。生效把改价与转
+    // applied 放在同一个事务里提交，本次只要读到了涨过的 Job（于是判成
+    // 「价格对不上」），这里重读必然是 applied——已生效的钱绝不能退
+    // （markTopUpRefunded 允许 applied → refunded，挡不住这种情况）；
+    // 已 refunded 的也不再退第二次。
+    const latest = await repo.getTopUp(topUp.id);
+    if (latest?.status === "applied" || latest?.status === "refunded") {
+      return;
+    }
+    // try 只包网关退款（#2067）：markTopUpRefunded 落库失败时钱其实已
+    // 经退了，打 topup-refund-error 会误报「退款失败」。落库失败照常
+    // 上抛（webhook 回 500、网关重投），重投时幂等键回放同一个
+    // reference，不会重复退款。
+    let reference: string;
+    try {
+      ({ reference } = await payments.refund({
+        paymentIntentId,
+        amount: assertCents(topUp.amount + topUp.fee),
+        idempotencyKey: `topup-refund:${topUp.id}`,
+        ledgerEntryId: null,
+      }));
+    } catch (error) {
+      // 幂等键过期后的重投（Stripe 的键只存 24 小时）：网关明确答「已
+      // 全额退款」，钱已经退了，按已退处理、转 refunded，再抛只会让
+      // webhook 无限重投。只认端口的这一个类型——别的错误都可能是钱
+      // 还没退：打 topup-refund-error 后原样上抛，靠重投再试。
+      if (error instanceof RefundAlreadyCompletedError) {
+        await repo.markTopUpRefunded(topUp.id, "already-refunded");
+        return;
+      }
+      // 告警只带 id 与错误名，不带错误 message（可能含客户、卡信息）。
+      const errorName = error instanceof Error ? error.name : typeof error;
+      opsAlert("topup-refund-error", {
+        jobId: topUp.jobId,
+        topUpId: topUp.id,
+        error: errorName,
+      });
+      throw error;
+    }
+    await repo.markTopUpRefunded(topUp.id, reference);
   }
 
   // 先建成对象再返回：publishJob 在网关失败时要调同一对象里的
@@ -1560,29 +1634,54 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
     async confirmTopUp(topUpId, paymentIntentId) {
       // 重投幂等的基准先查 Top-up（查库次数固定：getTopUp + getJob +
-      // applyTopUpPriceChange 的一次事务）。不存在、kind 不是 price_change
-      // （variation 的生效走它自己的路径）、intent 与记录不一致、或已不是
-      // pending（applied 的重投、void / refunded 的作废与退款）时都直接
-      // 返回：已生效的不再生效，不能生效的也什么都不写（退款见后续
-      // 子票），webhook 重放没有副作用。
+      // applyTopUpPriceChange 的一次事务）。查不到说明 Stripe 有一笔带
+      // topUpId 的到账、库里却没有对应记录：钱没生效也没退，不再静默
+      // （#2068），打告警交人工对账；字段只有 id，不带个人数据。
       const topUp = await repo.getTopUp(topUpId);
-      if (
-        topUp === undefined ||
-        topUp.kind !== "price_change" ||
-        topUp.status !== "pending" ||
-        topUp.paymentIntentId !== paymentIntentId
-      ) {
+      if (topUp === undefined) {
+        opsAlert("topup-intent-mismatch", {
+          topUpId,
+          intentId: paymentIntentId,
+        });
+        return;
+      }
+      // kind 不是 price_change（variation 的生效走它自己的路径）：没有
+      // 可生效、也无从退起的对象，webhook 重放没有副作用，照旧静默。
+      if (topUp.kind !== "price_change") {
+        return;
+      }
+      // 已 applied 的重投幂等（别的投递已生效，绝不能再退）；已
+      // refunded 的不再退第二次。
+      if (topUp.status === "applied" || topUp.status === "refunded") {
+        return;
+      }
+      // intent 为空或与事件不一致时打同一个告警再返回（#2068）：绝不
+      // 对不认识的 PI 退款（webhook 事件可能属于别的对象），必须在任何
+      // 退款判断之前。
+      if (topUp.paymentIntentId !== paymentIntentId) {
+        opsAlert("topup-intent-mismatch", {
+          topUpId,
+          intentId: paymentIntentId,
+        });
+        return;
+      }
+      // 已 void（Job 状态已变、这笔补付被作废）的钱已付、事后才到账，
+      // 不能留在平台：退回（ADR 0018）。
+      if (topUp.status === "void") {
+        await refundTopUp(topUp, paymentIntentId);
         return;
       }
       const job = await repo.getJob(topUp.jobId);
-      // Job 已不是 open（被 Grab / 取消 / 付款失败），或当前价加这笔差额
-      // 不等于记录上的 newPrice（补付期间又降过价：差额按「旧价 →
-      // newPrice」收，跳价生效会少收，#2030）时不能生效。
+      // Job 已不是 open（被 Grab / 取消 / 过期 / 付款失败），或当前价加
+      // 这笔差额不等于记录上的 newPrice（补付期间又降过价：差额按
+      // 「旧价 → newPrice」收，跳价生效会少收，#2030）时不能生效：
+      // 全额退回、Top-up 转 refunded，Job 价格与账本不动（#2066）。
       if (
         job === undefined ||
         job.status !== "open" ||
         job.price + topUp.amount !== topUp.newPrice
       ) {
+        await refundTopUp(topUp, paymentIntentId);
         return;
       }
       const now = clock.now();
@@ -1624,6 +1723,15 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         now,
       );
       if (changed === undefined) {
+        // 与 Grab / 取消 / 并发改价并发时只有一方成功：重新读 Top-up，
+        // 已 applied 是别的投递赢下了竞争（幂等返回，绝不退）；还是
+        // 原状态说明上面读到的 Job 已过期、这笔再也不能生效，退回
+        // （#2066）。
+        const latest = await repo.getTopUp(topUpId);
+        if (latest?.status === "applied") {
+          return;
+        }
+        await refundTopUp(topUp, paymentIntentId);
         return;
       }
       // 生效后重开 Priority Window（ADR 0018），口径同 changeJobPrice：

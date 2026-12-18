@@ -624,6 +624,8 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-scheduler-unhealthy` | 调度进程没在推进（连续 2 次不健康） | [小节](#告警-ops-alert-scheduler-unhealthy)：看 scheduler 任务数与 `system_state.last_advanced_at` | `infra/monitoring.tf` |
 | `…-ops-alert-stripe-collection-disabled` | 收款开关因配置错误被关掉 | [小节](#告警-ops-alert-stripe-collection-disabled)：按 `reason=` 换上正确的 live 密钥并重启 | `infra/monitoring.tf` |
 | `…-ops-alert-stripe-webhook-signature-invalid` | webhook 签名验证失败（阈值 10，零星几行多半是扫描器） | [小节](#告警-ops-alert-stripe-webhook-signature-invalid)：持续出现时核对 `STRIPE_WEBHOOK_SECRET` | `infra/monitoring.tf` |
+| `…-ops-alert-topup-intent-mismatch` | 带 `topUpId` 的到账在库里查不到 Top-up 或 PI 为空 / 对不上，钱没自动退 | [小节](#告警-ops-alert-topup-intent-mismatch)：按 `topUpId` / `intentId` 对照 Stripe 后台与 `top_ups` 表，人工决定是否退款 | `infra/monitoring.tf` |
+| `…-ops-alert-topup-refund-error` | Top-up 到账不能生效时的自动全额退款抛错 | [小节](#告警-ops-alert-topup-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
 | `alb-5xx-ratio` | 5xx 占请求量比例连续 2 轮超阈值 | [小节](#告警-alb-5xx-ratio)：先区分 ELB 5xx（入口层）与 target 5xx（应用报错） | `infra/monitoring-alb.tf` |
 | `alb-unhealthy-hosts` | 有 target 连续 5 分钟不健康 | [小节](#告警-alb-unhealthy-hosts)：先查库与 Web 日志里的 `[healthz]` 失败行 | `infra/monitoring-alb.tf` |
 | `alb-no-healthy-hosts` | 健康 target 少于 1，整站请求会 5xx | [小节](#告警-alb-no-healthy-hosts)：查库、ECS 服务事件，必要时回滚最近部署 | `infra/monitoring-alb.tf` |
@@ -769,6 +771,24 @@ scheduler 组）。第一步处理：先看数据库连通性——RDS 实例状
 （`system_state` 表不存在也会这样报）。持续出错 15 分钟时「无输出」
 告警（出错行不算结果行）会跟着一起响：这说明 RunTask 已经成功、命令也
 跑了，仍按本条先查数据库，不用去查 EventBridge 规则与 RunTask。
+
+### 告警 `[ops-alert] topup-intent-mismatch`
+
+Stripe 有一笔带 `topUpId` 的到账，但库里查不到这张 Top-up、记录上没补
+到 PaymentIntent、或补到的 intent 与事件不一致——钱已扣，没有自动退、
+也没有生效（落 web 组）。事件对不上时 webhook 回 200，Stripe 不会重投。
+第一步处理：按 `topUpId` 查 `top_ups` 表、拿 `intentId` 到 Stripe 后台
+核对那笔意图的金额与归属，人工决定是否原路退款。
+
+### 告警 `[ops-alert] topup-refund-error`
+
+Top-up 到账但已不能生效时的自动全额退款抛错（落 web 组），告警后
+webhook 回 500，Stripe 会重投、修好前每轮重试。重投时自动再退一次
+（幂等键 `topup-refund:<topUpId>`，不会重复退款）；期间 Top-up 仍是原
+状态（pending / void），Job 价格和账本没变。第一步处理：按 `error=` 看
+原因——告警行不带 PaymentIntent id，先按 `topUpId` 在 Top-up 记录里查到
+`payment_intent_id`，Stripe 侧的错误再到后台查这个 PaymentIntent 的请求日志，修好后靠
+重投自愈；同一条 topUpId 连续多轮出现才需要人工介入。
 
 ## ALB 告警（#1740）
 

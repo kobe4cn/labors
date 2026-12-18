@@ -34,6 +34,8 @@ locals {
     "scheduler-unhealthy",
     "stripe-collection-disabled",
     "stripe-webhook-signature-invalid",
+    "topup-intent-mismatch",
+    "topup-refund-error",
   ]
 
   # 公网请求就能触发的 key 提高阈值，扫描器打几行不至于发邮件；其余
