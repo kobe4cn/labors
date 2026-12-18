@@ -3928,7 +3928,7 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
       state.gateway!.failNextPaymentIntent();
       const lookupSpy = vi
         .spyOn(state.repo!, "findJobBySubmissionToken")
-        .mockRejectedValue(new Error("db down"));
+        .mockRejectedValue(new TypeError("db down"));
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
         const response = (await route.action(
@@ -3943,7 +3943,7 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
         // 查库错误的 message（比对全文与调用次数，#1096）。
         expect(errorSpy).toHaveBeenCalledTimes(1);
         expect(errorSpy).toHaveBeenCalledWith(
-          "org publish lookup failed: Error / Error",
+          "org publish lookup failed: Error / TypeError",
         );
         // 没有新建第二个付款意图：网关在建意图时就抛了（一个意图都没有），
         // 查库失败跳列表也没有替用户重试再建。
