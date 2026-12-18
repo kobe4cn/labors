@@ -40,6 +40,8 @@ import type {
   RatingSide,
   Rejection,
   Tier,
+  TopUpKind,
+  TopUpStatus,
   UserRole,
   Variation,
   WorkerCredentialStatus,
@@ -261,6 +263,67 @@ export const jobPayments = pgTable(
       "job_payments_status_check",
       sql`${table.status} in ('pending', 'succeeded', 'failed')`,
     ),
+  ],
+);
+
+/**
+ * Top-up 补付记录（#1985，ADR 0018「先记待补付，到账再生效」）：Price
+ * Change 加价或 Variation 获批后 Requester 另付的一笔差额。一次只有一笔
+ * pending：同一个 Job 的 price_change、同一条 Variation
+ * （assignment_id + variation_index）各由一个部分唯一索引挡并发，重复
+ * 提交沿用已有那一笔（savePendingTopUp），pending 之外的状态不受限，
+ * 同一个 Job 历史上可以有多笔 applied。amount 是差额（Worker 到手部分
+ * 的增量）、fee 是对应的 Service Fee，分开存（ADR 0004 价格透明）。
+ * payment_intent_id 先记待补付、后建 PI（NULL），拿到后补写；
+ * refund_reference 是退款的网关凭据，转 refunded 时写。
+ */
+export const topUps = pgTable(
+  "top_ups",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id),
+    kind: text("kind").$type<TopUpKind>().notNull(),
+    // kind=variation 时有值：Variation 没有 id，按它在
+    // Assignment.variations[] 里的下标定位；price_change 时两列都是 NULL。
+    assignmentId: text("assignment_id").references(() => assignments.id),
+    variationIndex: integer("variation_index"),
+    // kind=price_change 时有值：加价后的新价格（Job 到账后将改成的价格）。
+    newPrice: bigint("new_price", { mode: "number" }),
+    amount: cents("amount"),
+    fee: cents("fee"),
+    // 支付网关的 Payment Intent id（NULL）：跨表唯一，一个 intent 至多
+    // 挂在一笔 Top-up 上（同 job_payments 的口径）。
+    paymentIntentId: text("payment_intent_id").unique(),
+    status: text("status").$type<TopUpStatus>().notNull().default("pending"),
+    // 退款的网关凭据（幂等键在调用方，#1987）：转 refunded 时写，可空。
+    refundReference: text("refund_reference"),
+    createdAt: at("created_at"),
+    updatedAt: at("updated_at"),
+  },
+  (table) => [
+    // 存储层兜底（写法同 job_payments_status_check）：状态白名单，越界
+    // 由调用方先挡，这里防绕过 core 直接写库。
+    check(
+      "top_ups_status_check",
+      sql`${table.status} in ('pending', 'applied', 'void', 'refunded')`,
+    ),
+    // 两类来源的形状：price_change 用 new_price 改价、不带 Assignment；
+    // variation 用 assignment_id + variation_index 定位、不带 new_price。
+    check(
+      "top_ups_kind_shape_check",
+      sql`(${table.kind} = 'price_change' and ${table.assignmentId} is null and ${table.variationIndex} is null and ${table.newPrice} is not null) or (${table.kind} = 'variation' and ${table.assignmentId} is not null and ${table.variationIndex} is not null and ${table.newPrice} is null)`,
+    ),
+    // 一次只有一笔 pending（ADR 0018）：两个部分唯一索引，NULL 不参与
+    // 唯一，非 pending 的行不受限。
+    uniqueIndex("top_ups_price_change_pending_unique")
+      .on(table.jobId)
+      .where(sql`kind = 'price_change' and status = 'pending'`),
+    uniqueIndex("top_ups_variation_pending_unique")
+      .on(table.assignmentId, table.variationIndex)
+      .where(sql`kind = 'variation' and status = 'pending'`),
   ],
 );
 

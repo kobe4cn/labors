@@ -7,6 +7,7 @@ import {
   CategoryNotFoundError,
   JobSubmissionDuplicateError,
   PaymentIntentConflictError,
+  TopUpPaymentIntentConflictError,
 } from "../../ports";
 import type {
   CategorySnapshot,
@@ -14,6 +15,9 @@ import type {
   JobPayment,
   JobRepository,
   NewJob,
+  NewTopUp,
+  NewVariationTopUp,
+  TopUp,
 } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
 import { InMemoryCategoryStore } from "./category";
@@ -120,11 +124,40 @@ function copyJobPayment(payment: JobPayment): JobPayment {
   };
 }
 
+/**
+ * Top-up 的深拷贝（#1985）：两枚时间戳换新 Date，调用方改副本不动存储。
+ * 落库的可选键（assignmentId / variationIndex / newPrice /
+ * paymentIntentId / refundReference）没有值时都不带键（同 jobFromRow
+ * 的口径），展开拷贝不会带出 undefined 值的键。
+ */
+function copyTopUp(topUp: TopUp): TopUp {
+  return {
+    ...topUp,
+    createdAt: new Date(topUp.createdAt),
+    updatedAt: new Date(topUp.updatedAt),
+  };
+}
+
+/** variation 的 pending 槽位键：assignment_id + variation_index 定位一条。 */
+function variationSlotKey(topUp: NewVariationTopUp | { assignmentId: string; variationIndex: number }): string {
+  return `${topUp.assignmentId}\u0000${topUp.variationIndex}`;
+}
+
+
 /** Job 层（#466）。 */
 export class InMemoryJobStore extends InMemoryCategoryStore implements JobRepository {
   protected readonly jobs = new Map<string, Job>();
   /** 付款记录（#517）：每个 Job 一行，键是 jobId。读写都复制一份。 */
   protected readonly jobPayments = new Map<string, JobPayment>();
+  /** Top-up（#1985）：读写都复制一份，插入顺序对应 PG 的 seq。 */
+  protected readonly topUps = new Map<string, TopUp>();
+  /**
+   * pending 槽位的索引（#1985）：对应 PG 的两个部分唯一索引
+   * top_ups_price_change_pending_unique / top_ups_variation_pending_unique，
+   * 值是占着这个槽位的 topUpId。Top-up 离开 pending 时删键。
+   */
+  private readonly pendingPriceChangeByJob = new Map<string, string>();
+  private readonly pendingVariations = new Map<string, string>();
   /** 提交令牌 → jobId（#1432）：对应 PG 的 jobs_submission_token_unique。 */
   private readonly submissionTokens = new Map<string, string>();
 
@@ -248,6 +281,254 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       }
     }
     return pending;
+  }
+
+  // Top-up 补付（#1985，ADR 0018 先记待补付、到账再生效）。
+
+  /** 这笔输入要占的 pending 槽位上已有的 Top-up；没有则 undefined。 */
+  private pendingTopUpFor(input: NewTopUp): TopUp | undefined {
+    let topUpId: string | undefined;
+    if (input.kind === "price_change") {
+      topUpId = this.pendingPriceChangeByJob.get(input.jobId);
+    } else {
+      topUpId = this.pendingVariations.get(variationSlotKey(input));
+    }
+    return topUpId === undefined ? undefined : this.topUps.get(topUpId);
+  }
+
+  /** 把 pending 的 Top-up 登记进槽位索引（新建与回滚恢复共用）。 */
+  private indexPendingTopUp(topUp: TopUp): void {
+    if (topUp.status !== "pending") return;
+    if (topUp.kind === "price_change") {
+      this.pendingPriceChangeByJob.set(topUp.jobId, topUp.id);
+    } else {
+      this.pendingVariations.set(variationSlotKey(topUp), topUp.id);
+    }
+  }
+
+  /** Top-up 离开 pending 时把槽位让出来（转 applied / void / refunded）。 */
+  private unindexPendingTopUp(topUp: TopUp): void {
+    if (topUp.kind === "price_change") {
+      // 槽位上的 id 不是这笔（脏数据）就不动：索引只是加速，误删会
+      // 放开「一次只有一笔」的口子。
+      if (this.pendingPriceChangeByJob.get(topUp.jobId) === topUp.id) {
+        this.pendingPriceChangeByJob.delete(topUp.jobId);
+      }
+    } else if (
+      this.pendingVariations.get(variationSlotKey(topUp)) === topUp.id
+    ) {
+      this.pendingVariations.delete(variationSlotKey(topUp));
+    }
+  }
+
+  async savePendingTopUp(topUp: NewTopUp): Promise<TopUp> {
+    // 检查与写入之间不能 await（同 saveJobAwaitingPayment）：并发的第二
+    // 次新建会看到已登记的槽位而沿用，不会建出第二笔 pending（对齐 PG
+    // 撞部分唯一索引后读回先落库那笔）。
+    const existing = this.pendingTopUpFor(topUp);
+    if (existing !== undefined) {
+      // 沿用：传入的金额与新价与已有值不同也不改写（#1987 由调用方比对）
+      return copyTopUp(existing);
+    }
+    const now = new Date();
+    // 两类来源的形状由 NewTopUp 的可辨识联合区分，按 kind 写各自的
+    // 定位键（对齐 PG 的 top_ups_kind_shape_check）。
+    const saved: TopUp =
+      topUp.kind === "price_change"
+        ? {
+            id: crypto.randomUUID(),
+            jobId: topUp.jobId,
+            kind: topUp.kind,
+            newPrice: topUp.newPrice,
+            amount: topUp.amount,
+            fee: topUp.fee,
+            status: "pending",
+            createdAt: now,
+            updatedAt: now,
+          }
+        : {
+            id: crypto.randomUUID(),
+            jobId: topUp.jobId,
+            kind: topUp.kind,
+            assignmentId: topUp.assignmentId,
+            variationIndex: topUp.variationIndex,
+            amount: topUp.amount,
+            fee: topUp.fee,
+            status: "pending",
+            createdAt: now,
+            updatedAt: now,
+          };
+    this.topUps.set(saved.id, copyTopUp(saved));
+    this.indexPendingTopUp(saved);
+    return copyTopUp(saved);
+  }
+
+  async setTopUpPaymentIntent(
+    topUpId: string,
+    paymentIntentId: string,
+  ): Promise<void> {
+    const topUp = this.topUps.get(topUpId);
+    // 同 setJobPaymentIntent：id 不存在时静默不写。
+    if (topUp === undefined) return;
+    // 检查与写入之间不能 await（同 setJobPaymentIntent）：并发补写时
+    // 只有一次能成。两处拒绝：这笔已持有不同的 intent；intent 已被
+    // 别的一笔占用。同一个值重复写入是幂等的。
+    if (
+      topUp.paymentIntentId !== undefined &&
+      topUp.paymentIntentId !== paymentIntentId
+    ) {
+      throw new TopUpPaymentIntentConflictError(topUpId, paymentIntentId);
+    }
+    for (const other of this.topUps.values()) {
+      if (
+        other.id !== topUpId &&
+        other.paymentIntentId === paymentIntentId
+      ) {
+        throw new TopUpPaymentIntentConflictError(topUpId, paymentIntentId);
+      }
+    }
+    this.topUps.set(
+      topUpId,
+      // intent 是补写的凭据、不是业务状态：同值重放（webhook 重投）连
+      // updatedAt 也不动，整行保持逐字段相等。
+      copyTopUp({ ...topUp, paymentIntentId }),
+    );
+  }
+
+  async getTopUp(id: string): Promise<TopUp | undefined> {
+    // 同 getJob（#325）：非法形状按「不存在」处理，不碰存储。
+    if (!isPlausibleId(id)) return undefined;
+    const topUp = this.topUps.get(id);
+    return topUp === undefined ? undefined : copyTopUp(topUp);
+  }
+
+  async getTopUpByPaymentIntent(
+    paymentIntentId: string,
+  ): Promise<TopUp | undefined> {
+    if (!isPlausibleId(paymentIntentId)) return undefined;
+    for (const topUp of this.topUps.values()) {
+      if (topUp.paymentIntentId === paymentIntentId) {
+        return copyTopUp(topUp);
+      }
+    }
+    return undefined;
+  }
+
+  async getTopUpsByJobIds(
+    jobIds: readonly string[],
+  ): Promise<Map<string, TopUp[]>> {
+    // 契约（#1101）：一次遍历出全部结果（这里天然一次；PG 一条 SELECT），
+    // 不存在的（含形状非法的）与重复的 id 不进结果也不抛错，空数组不查。
+    const plausible = new Set(jobIds.filter(isPlausibleId));
+    const grouped = new Map<string, TopUp[]>();
+    // Map 按插入顺序迭代（对齐 PG 的 ORDER BY seq）。
+    for (const topUp of this.topUps.values()) {
+      if (!plausible.has(topUp.jobId)) continue;
+      const list = grouped.get(topUp.jobId);
+      if (list === undefined) {
+        grouped.set(topUp.jobId, [copyTopUp(topUp)]);
+      } else {
+        list.push(copyTopUp(topUp));
+      }
+    }
+    return grouped;
+  }
+
+  async voidTopUp(id: string): Promise<boolean> {
+    return this.transitionTopUp(id, "void");
+  }
+
+  async markTopUpRefunded(id: string, refundReference: string): Promise<boolean> {
+    return this.transitionTopUp(id, "refunded", refundReference);
+  }
+
+  /**
+   * void / refunded 共用的转移（#1985）：只在 pending 或 applied 时
+   * 生效，转过的（终态）与不存在的都返回 false。检查与写入之间不能
+   * await（同 settleJobPayment）：并发转移里只有一方够着 pending /
+   * applied 的行。
+   */
+  private transitionTopUp(
+    id: string,
+    status: "void" | "refunded",
+    refundReference?: string,
+  ): Promise<boolean> {
+    const previous = this.topUps.get(id);
+    if (
+      !isPlausibleId(id) ||
+      previous === undefined ||
+      (previous.status !== "pending" && previous.status !== "applied")
+    ) {
+      return Promise.resolve(false);
+    }
+    this.topUps.set(
+      id,
+      copyTopUp({
+        ...previous,
+        status,
+        updatedAt: new Date(),
+        ...(refundReference === undefined
+          ? {}
+          : { refundReference }),
+      }),
+    );
+    this.unindexPendingTopUp(previous);
+    return Promise.resolve(true);
+  }
+
+  async applyTopUpPriceChange(
+    topUpId: string,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined> {
+    const previousTopUp = this.topUps.get(topUpId);
+    // 检查与写入之间不能 await（同 settleJobPayment）：并发的第二次生效
+    // 会看到已转 applied 的 Top-up 或已改价的 Job 而返回 undefined，
+    // 不重复改价、不重复记账。
+    if (
+      previousTopUp === undefined ||
+      previousTopUp.status !== "pending" ||
+      previousTopUp.kind !== "price_change"
+    ) {
+      return undefined;
+    }
+    const previousJob = this.jobs.get(previousTopUp.jobId);
+    if (
+      previousJob === undefined ||
+      previousJob.status !== expected.status ||
+      previousJob.price !== expected.price
+    ) {
+      return undefined;
+    }
+    // 同 PG 一个事务的语义：改价、Top-up 转 applied 先落，账本随后写，
+    // 账本写入抛错（测试用 failNextLedgerAppend 注入）时三样一起回滚。
+    // 全程同步，没有 await。
+    const nextJob = copyJob({
+      ...previousJob,
+      price: previousTopUp.newPrice,
+    });
+    this.jobs.set(previousTopUp.jobId, nextJob);
+    this.topUps.set(
+      topUpId,
+      copyTopUp({ ...previousTopUp, status: "applied", updatedAt: new Date() }),
+    );
+    this.unindexPendingTopUp(previousTopUp);
+    const appended: LedgerEntry[] = [];
+    try {
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
+    } catch (error) {
+      this.jobs.set(previousTopUp.jobId, previousJob);
+      this.topUps.set(topUpId, previousTopUp);
+      this.indexPendingTopUp(previousTopUp);
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return copyJob(nextJob);
   }
 
   async getJob(id: string): Promise<Job | undefined> {

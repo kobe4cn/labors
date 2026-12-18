@@ -4765,6 +4765,101 @@ describePg("settleJobPayment 事务回滚（#517）", () => {
   });
 });
 
+// applyTopUpPriceChange 的事务回滚（#1985）：真实故障用超出 bigint 的
+// amount 让 INSERT 失败（写法同上 settleJobPayment 的 #517 用例），
+// fake 侧的注入钩子（failNextLedgerAppend）在 app/core/fakes.test.ts。
+// 改价、记账、转 applied 三步在同一事务里：账本写入失败时一起回滚，
+// pending 槽位也空出来（同槽位能再次「新建或沿用」）。
+describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function topUpEntries(jobId: string): NewLedgerEntry[] {
+    const at = new Date("2026-01-03T08:00:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount: 2_000,
+        jobId,
+        memo: "Top-up Secured Amount",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 106,
+        jobId,
+        memo: "Top-up Service Fee",
+      },
+    ];
+  }
+
+  it("账本写入在事务内失败：Job 价格、Top-up 状态一起回滚，pending 槽位还在；重试从改价重做、只记两笔", async () => {
+    const job = await repo.saveJob(openJob("Top-up 结算回滚"));
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 12_001,
+      amount: 2_000,
+      fee: 106,
+    });
+
+    // amount 超出 bigint 范围：INSERT 在事务内真实失败（真实故障，不是
+    // 注入；此时改价的 UPDATE 已在事务里执行过，必须一起回滚）
+    await expect(
+      repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        [{ ...topUpEntries(job.id)[0], amount: 10_000_000_000_000_000_000 }],
+      ),
+    ).rejects.toThrow(/ledger_entries/);
+
+    // 三样都跟着回滚：Job 价格没动、Top-up 还是 pending、账本一条没有
+    expect(await repo.getJob(job.id)).toEqual(job);
+    expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 回滚把 pending 槽位让了出来：同槽位「新建或沿用」拿到原笔
+    expect(
+      await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: 12_001,
+        amount: 2_000,
+        fee: 106,
+      }),
+    ).toEqual(topUp);
+
+    // 重试（金额合法）：三步一起落库
+    expect(
+      await repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        topUpEntries(job.id),
+      ),
+    ).toBeDefined();
+    expect((await repo.getJob(job.id))?.price).toBe(12_001);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
+});
+
 // Job 进入可抢状态（open）时的 NOTIFY（#1107 拆 1/3）：另开一条
 // LISTEN 连接收集 job_opened，断言提交之后才投递、payload 是 jobId。
 // 负面用例都在同一窗口里补一个正面事件（收到另一张 Job 的通知），

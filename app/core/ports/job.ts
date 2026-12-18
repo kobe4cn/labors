@@ -201,6 +201,79 @@ export class JobSubmissionDuplicateError extends Error {
   }
 }
 
+/**
+ * Top-up 的状态（#1985，ADR 0018 先记待补付、到账再生效）：pending
+ * （已记待补付、等付款到账）→ applied（到账，改价或批准已在同一事务
+ * 生效）| void（作废：Job 状态已变、这笔补付不再能生效）|
+ * refunded（钱已原路退回）。void / refunded 都只从 pending 或 applied
+ * 转（作废与退款都可能发生在到账前或到账后），转过的不再变。
+ */
+export type TopUpStatus = "pending" | "applied" | "void" | "refunded";
+
+/** Top-up 的两类来源（#1985，ADR 0018）：Grab 前的 Price Change 加价、Variation 获批。 */
+export type TopUpKind = "price_change" | "variation";
+
+/** Top-up 里两类来源共用的字段：差额、Service Fee、状态与两枚时间戳。 */
+export interface TopUpFields {
+  /** 差额（Worker 到手部分的增量），不含 Service Fee（ADR 0004 价格透明）。 */
+  amount: Cents;
+  /** 这笔差额对应的 Service Fee（平台收）。 */
+  fee: Cents;
+  /** 支付网关的 Payment Intent id：先记待补付、后建 PI，拿到后补写。 */
+  paymentIntentId?: string;
+  status: TopUpStatus;
+  /** 退款的网关凭据：转 refunded 时写入，其余状态为空。 */
+  refundReference?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** 待持久化的 Price Change Top-up（#1985）：id 由 Repository 分配。 */
+export interface NewPriceChangeTopUp {
+  /** 这笔 Top-up 所属的 Job。 */
+  jobId: string;
+  kind: "price_change";
+  /** 加价后的新价格（Job 到账后将改成的价格），旧价格不在记录里。 */
+  newPrice: Cents;
+  amount: Cents;
+  fee: Cents;
+}
+
+/** 待持久化的 Variation Top-up：Variation 没有 id，用下标定位。 */
+export interface NewVariationTopUp {
+  jobId: string;
+  kind: "variation";
+  /** 这条 Variation 所在的 Assignment。 */
+  assignmentId: string;
+  /** 这条 Variation 在 Assignment.variations[] 里的下标。 */
+  variationIndex: number;
+  amount: Cents;
+  fee: Cents;
+}
+
+export type NewTopUp = NewPriceChangeTopUp | NewVariationTopUp;
+
+/** 一笔 Top-up（top_ups，#1985）：读回的形状，可选键没有值时不带。 */
+export type TopUp =
+  | (NewPriceChangeTopUp & TopUpFields & { id: string })
+  | (NewVariationTopUp & TopUpFields & { id: string });
+
+/**
+ * setTopUpPaymentIntent 拒绝写入时抛（#1985，语义同 setJobPaymentIntent
+ * 的 PaymentIntentConflictError）：这笔 Top-up 已持有不同的 Payment
+ * Intent id，或传入的 intent 已被另一笔 Top-up 占用。同一个值重复写入
+ * 是幂等的，不抛。内存版与 PG 版共用（PG 侧对应唯一约束
+ * top_ups_payment_intent_id_unique），调用方用 instanceof 判断。
+ */
+export class TopUpPaymentIntentConflictError extends Error {
+  constructor(readonly topUpId: string, readonly paymentIntentId: string) {
+    super(
+      `setTopUpPaymentIntent: ${paymentIntentId} conflicts with top-up ${topUpId}`,
+    );
+    this.name = "TopUpPaymentIntentConflictError";
+  }
+}
+
 /** Job 的持久化（#466 从 Repository 拆出）。 */
 export interface JobRepository {
   /** job.category 有值且其 categoryId 不存在时抛 CategoryNotFoundError。 */
@@ -336,4 +409,70 @@ export interface JobRepository {
     paymentIntentId: string,
     entries: NewLedgerEntry[],
   ): Promise<boolean>;
+
+  /**
+   * 新建或沿用 pending 的 Top-up（#1985，ADR 0018「一次只有一笔」）：
+   * 该槽位（price_change 按 Job、variation 按 assignmentId +
+   * variationIndex）还没有 pending 时新建（id 由 Repository 分配，
+   * status = pending）；已有 pending 时原样返回已有那笔——传入的
+   * amount / fee / newPrice 与已有值不同也不改写，由调用方比对后决定
+   * 沿用还是放弃（#1987）。同槽位并发新建只落一笔（PG 侧对应两个部分
+   * 唯一索引 top_ups_price_change_pending_unique /
+   * top_ups_variation_pending_unique），两边都拿到同一条记录。
+   */
+  savePendingTopUp(topUp: NewTopUp): Promise<TopUp>;
+  /**
+   * 补写 Top-up 的 Payment Intent id（语义同 setJobPaymentIntent）：
+   * 只在 intent 还是空、或与传入值相同时写入（同值幂等）。已有不同的
+   * intent、或这个 intent 已被另一笔 Top-up 占用时抛
+   * TopUpPaymentIntentConflictError，不写任何数据。id 不存在（含形状
+   * 非法）时不写、不抛。
+   */
+  setTopUpPaymentIntent(topUpId: string, paymentIntentId: string): Promise<void>;
+  /** 按 id 读一笔 Top-up；不存在（含形状非法的 id）返回 undefined。 */
+  getTopUp(id: string): Promise<TopUp | undefined>;
+  /**
+   * 按 Payment Intent id 读 Top-up（webhook 只带 intent id 的路径）：
+   * 没有一笔 Top-up 持有它（或形状非法）返回 undefined。
+   */
+  getTopUpByPaymentIntent(paymentIntentId: string): Promise<TopUp | undefined>;
+  /**
+   * 按一组 jobId 一次查出它们的全部 Top-up（#1101 查库次数约定：详情
+   * 页与列表各只查一次，查询次数不随 Job 数增长）：key 是 jobId，
+   * value 按创建顺序排（InMemory 按插入顺序，PG 按 seq），同一 Job 的
+   * 各状态都在内；不存在的、形状非法的、重复的 id 不进结果也不抛错；
+   * 传空数组时不查库，直接返回空 Map。
+   */
+  getTopUpsByJobIds(jobIds: readonly string[]): Promise<Map<string, TopUp[]>>;
+  /**
+   * 作废一笔 Top-up（#1985，ADR 0018：Job 状态已变、这笔补付不再能
+   * 生效）：只在 status 还是 pending 或 applied 时转 void 并返回
+   * true；已转过（void / refunded）的、id 不存在（含形状非法）返回
+   * false，什么都不写。void 是终态，转过的不能再转。
+   */
+  voidTopUp(id: string): Promise<boolean>;
+  /**
+   * 把一笔 Top-up 记成已退款并写退款凭据（#1985，ADR 0018 退款按资金
+   * 来源退）：只在 status 还是 pending 或 applied 时转 refunded、写入
+   * refundReference 并返回 true；已转过（void / refunded）的、id 不
+   * 存在（含形状非法）返回 false，什么都不写。网关退款失败时调用方
+   * 不调本方法，状态保持原样、下次重投再试（#1987）。
+   */
+  markTopUpRefunded(id: string, refundReference: string): Promise<boolean>;
+  /**
+   * Price Change 的 Top-up 到账生效（#1985，ADR 0018）：一个事务里
+   * 完成「Job 改成这笔 Top-up 的 newPrice、追加给定的账本分录、
+   * Top-up 转 applied」三件事，一起成功（返回推进后的 Job）或一起
+   * 不做。Job 的 status 不是 expected.status 或 price 不等于
+   * expected.price（已被 Grab / 取消 / 并发改价）、或这笔 Top-up 不是
+   * 能生效的 pending price_change（含 id 不存在、形状非法、kind 是
+   * variation、已转过）时返回 undefined，价格、账本、Top-up 都不变，
+   * 可从原状态重做。记账写入失败时整个事务回滚。到账时已不能生效的
+   * 退款由调用方用 markTopUpRefunded 处理（#1987）。
+   */
+  applyTopUpPriceChange(
+    topUpId: string,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined>;
 }
