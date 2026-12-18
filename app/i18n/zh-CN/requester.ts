@@ -462,6 +462,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.pay.topUp.title": "补付差额",
   "requester.pay.topUp.amountLabel": "补付金额",
   "requester.pay.topUp.serviceFeeLabel": "补付的平台服务费",
+  // #2125：这笔补付已不能付（PI 已取消 / 金额对不上 / 补付期间降过价）。
+  "requester.pay.topUp.stale.title": "这笔补付已不能付款",
+  "requester.pay.topUp.stale.body": "请放弃这笔补付后重新加价。",
 };
 
 export default zhCN;

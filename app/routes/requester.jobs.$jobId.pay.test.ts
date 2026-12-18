@@ -1078,3 +1078,131 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     });
   });
 });
+
+/**
+ * 付款页 topUp 分支的 PI 核对（#2125，#1988 拆 3/3）：Core 沿用旧 PI 时不
+ * 检查状态，付款页是唯一防线。PI 已 canceled、PI 金额 ≠ 这笔 Top-up 的
+ * amount + fee、或补付期间降过价（job.price + amount ≠ newPrice）时不下发
+ * client secret（付款要素整体不下发，页面不渲染付款控件），标 topUpStale
+ * 提示放弃后重新加价；requires_payment_method（含付款失败带 declineCode）
+ * 照常可重试。
+ */
+describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）", () => {
+  type TopUpLoaded = {
+    kind?: string;
+    topUpStale?: boolean;
+    topUpAmountCents?: number;
+    topUpFeeCents?: number;
+    publishableKey?: string;
+    clientSecret?: string;
+    returnUrl?: string;
+  };
+
+  async function loadTopUpPage(jobId: string, topUpId: string) {
+    const { pay, commitLogin } = await loadPayRoute();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return (await pay.loader(
+      payLoaderArgs(jobId, { Cookie: cookie }, payTopUpUrl(jobId, topUpId)),
+    )) as TopUpLoaded;
+  }
+
+  async function seedWithKey() {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_2125";
+    const seeded = await seedPendingPriceChangeTopUp();
+    const intent = workerRouteState.gateway!.paymentIntents.find(
+      (item) => item.id === seeded.topUp.paymentIntentId,
+    );
+    expect(intent).toBeDefined();
+    return { ...seeded, intent: intent! };
+  }
+
+  function expectNotPayable(loaded: TopUpLoaded) {
+    expect(loaded.kind).toBe("topUp");
+    expect(loaded.topUpStale).toBe(true);
+    expect(loaded.clientSecret).toBeUndefined();
+    expect(loaded.publishableKey).toBeUndefined();
+    expect(loaded.returnUrl).toBeUndefined();
+  }
+
+  it("PI 正常（requires_payment_method、金额对得上）：照常下发 clientSecret，topUpStale false", async () => {
+    const { job, topUp, intent } = await seedWithKey();
+    expect(intent.status).toBe("requires_payment_method");
+    expect(intent.amount).toBe(topUp.amount + topUp.fee);
+
+    const loaded = await loadTopUpPage(job.id, topUp.id);
+
+    expect(loaded.topUpStale).toBe(false);
+    expect(loaded.clientSecret).toBe(intent.clientSecret);
+  });
+
+  it("PI 已 canceled：不下发 clientSecret，标 topUpStale", async () => {
+    const { job, topUp } = await seedWithKey();
+    const cancelled = await workerRouteState.gateway!.cancelPaymentIntent(
+      topUp.paymentIntentId!,
+    );
+    expect(cancelled.outcome).toBe("canceled");
+
+    expectNotPayable(await loadTopUpPage(job.id, topUp.id));
+  });
+
+  it.each([
+    { label: "少 1 分", delta: -1 },
+    { label: "多 1 分", delta: 1 },
+  ])("PI 金额与 amount + fee 对不上（$label）：不下发 clientSecret，标 topUpStale", async ({ delta }) => {
+    const { job, topUp, intent } = await seedWithKey();
+    intent.amount = topUp.amount + topUp.fee + delta;
+
+    const loaded = await loadTopUpPage(job.id, topUp.id);
+
+    expectNotPayable(loaded);
+    // 金额仍按 Top-up 自己的 amount / fee 展示，Requester 能看到是哪一笔。
+    expect(loaded.topUpAmountCents).toBe(topUp.amount);
+    expect(loaded.topUpFeeCents).toBe(topUp.fee);
+  });
+
+  it("付款失败后 requires_payment_method + declineCode：仍可用同一个 clientSecret 重试", async () => {
+    const { job, topUp, intent } = await seedWithKey();
+    intent.status = "requires_payment_method";
+    intent.declineCode = "card_declined";
+
+    const loaded = await loadTopUpPage(job.id, topUp.id);
+
+    expect(loaded.topUpStale).toBe(false);
+    expect(loaded.clientSecret).toBe(intent.clientSecret);
+    expect(loaded.clientSecret).toEqual(expect.any(String));
+  });
+
+  it("加价 → 补付期间降价（job.price + amount ≠ newPrice）：不下发 clientSecret，标 topUpStale", async () => {
+    const { job, topUp } = await seedWithKey();
+    if (topUp.kind !== "price_change") {
+      throw new Error("expected a price_change top-up");
+    }
+    // 降价走 Core（不调网关、直接改价），pending 的 Top-up 原样留着。
+    const lowered = await (
+      await import("../core/marketplace.server")
+    ).getServerMarketplace().changeJobPrice("requester-1", job.id, 11_000);
+    expect(lowered.kind).not.toBe("topUpPending");
+    const jobNow = await workerRouteState.repo!.getJob(job.id);
+    expect(jobNow?.price).toBe(11_000);
+    const topUpNow = await workerRouteState.repo!.getTopUp(topUp.id);
+    expect(topUpNow?.status).toBe("pending");
+    expect(jobNow!.price + topUp.amount).not.toBe(topUp.newPrice);
+
+    expectNotPayable(await loadTopUpPage(job.id, topUp.id));
+  });
+
+  it("Job 已不是 open（补付期间被 Grab）：PI 正常也不下发 clientSecret（404）", async () => {
+    const { job, topUp } = await seedWithKey();
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-2",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+
+    const caught = await catchThrown(() => loadTopUpPage(job.id, topUp.id));
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(JSON.stringify(caught ?? null)).not.toContain("secret");
+  });
+});

@@ -11,13 +11,16 @@
 // 不打日志、不进错误信息。#2123 起支持 ?topUp= 补付分支（ADR 0018）：
 // 对一笔 pending 的 Top-up 分开显示差额与 Service Fee 差额（ADR 0004）、
 // 用这笔 Top-up 自己的 PI 付款；门禁放宽到 Organization 成员（ADR 0010，
-// loadRequesterJobAccess），其余一切照旧。
+// loadRequesterJobAccess），其余一切照旧。#2125 起补付分支在下发前核对
+// 这笔补付还能不能付（见 topUpIntentUsable 与 loaderTopUp）。
 import { data, redirect, useLoaderData } from "react-router";
 
 import type { Route } from "./+types/requester.jobs.$jobId.pay";
 
 import type { Cents } from "../core/money";
 import type { Repository, User } from "../core/ports";
+import type { PaymentIntentInfo } from "../core/ports/payments";
+import type { TopUp } from "../core/ports/job";
 import { requireUser } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
@@ -66,8 +69,23 @@ type PayLoaderData = PaymentElements &
         lang: Lang;
         topUpAmountCents: Cents;
         topUpFeeCents: Cents;
+        /** 这笔补付已不能付（#2125）：付款要素整体不下发，页面提示
+         * 放弃这笔补付后重新加价。 */
+        topUpStale: boolean;
       }
   );
+
+/** 不下发付款三件套、只带收款开关状态（页面据此不渲染付款控件）。 */
+function noPaymentElements(): PaymentElements {
+  const collection = paymentCollectionStatus();
+  return {
+    paymentsAvailable: collection.available,
+    testPaymentMode: collection.testMode,
+    publishableKey: undefined,
+    clientSecret: undefined,
+    returnUrl: undefined,
+  };
+}
 
 /**
  * 付款要素（两分支同一套，#2123 前是首次付款分支的内联代码）：先判收款
@@ -83,26 +101,27 @@ async function paymentElements(
   request: Request,
   paymentIntentId: string,
   returnUrlPath: string,
-): Promise<PaymentElements> {
+  acceptIntent: (intent: PaymentIntentInfo) => boolean = () => true,
+): Promise<{ elements: PaymentElements; intentRejected: boolean }> {
   // #1874：开关的完整状态一并下发，testPaymentMode 决定付款页的「测试
   // 支付」提示（判定与发布表单 / 复核页同一套 paymentCollectionStatus）。
   const collection = paymentCollectionStatus();
   const publishableKey = isPaymentCollectionAvailable()
     ? readStripePublishableKey()
     : undefined;
+  const withoutElements = noPaymentElements();
   if (publishableKey === undefined) {
-    return {
-      paymentsAvailable: collection.available,
-      testPaymentMode: collection.testMode,
-      publishableKey: undefined,
-      clientSecret: undefined,
-      returnUrl: undefined,
-    };
+    return { elements: withoutElements, intentRejected: false };
   }
   let clientSecret: string | undefined;
   try {
     const intent =
       await getServerPaymentGateway().getPaymentIntent(paymentIntentId);
+    // 调用方核对 intent 不能再付（#2125 补付分支）：三件套一个都不下发，
+    // 由调用方换成「已不能付款」的提示。
+    if (!acceptIntent(intent)) {
+      return { elements: withoutElements, intentRejected: true };
+    }
     // 离线扣款形态的 intent 没有 client secret（Member 以 Organization
     // 名义发布时才建，个人页走不到，防御性兜底）：同样不渲染付款控件。
     clientSecret = intent.clientSecret ?? undefined;
@@ -115,12 +134,26 @@ async function paymentElements(
   // payment_intent_client_secret、redirect_status（secret 不落库、不打
   // 日志，详情页 loader 只读 paid）。
   return {
-    paymentsAvailable: collection.available,
-    testPaymentMode: collection.testMode,
-    publishableKey,
-    clientSecret,
-    returnUrl: `${readAppOrigin() ?? new URL(request.url).origin}${returnUrlPath}`,
+    elements: {
+      paymentsAvailable: collection.available,
+      testPaymentMode: collection.testMode,
+      publishableKey,
+      clientSecret,
+      returnUrl: `${readAppOrigin() ?? new URL(request.url).origin}${returnUrlPath}`,
+    },
+    intentRejected: false,
   };
+}
+
+/**
+ * 补付的 PI 还能不能付（#2125，人的决定见 #2125 评论问题 2）：只有
+ * canceled 与金额对不上（≠ amount + fee）算不能付。requires_payment_method
+ * ——包括付款失败后带 declineCode 的——按 Stripe 的 PaymentIntent 生命
+ * 周期可以用同一个 client secret 重试。Core 沿用旧 PI 时不查状态，这里
+ * 是唯一防线。
+ */
+function topUpIntentUsable(topUp: TopUp, intent: PaymentIntentInfo): boolean {
+  return intent.status !== "canceled" && intent.amount === topUp.amount + topUp.fee;
 }
 
 /**
@@ -160,16 +193,28 @@ async function loaderTopUp(
   ) {
     throw data(null, { status: 404 });
   }
-  // returnUrl 直接回详情页：不带 ?paid=1——详情页的「正在确认付款」
-  // 轮询只认首次付款的 pendingPayment，补付到账由 webhook 推进（Top-up
-  // 转 applied），Job 一直是 open。
-  return {
-    kind: "topUp",
+  const shown = {
+    kind: "topUp" as const,
     lang,
     topUpAmountCents: topUp.amount,
     topUpFeeCents: topUp.fee,
-    ...(await paymentElements(request, topUp.paymentIntentId, `/requester/jobs/${job.id}`)),
   };
+  // 补付期间降过价（#2136 代理验收补充）：差额按「加价时的旧价 →
+  // newPrice」算，现价 + 差额已不等于 newPrice，付完会被 confirmTopUp
+  // 全额退回、白扣一次。不必问网关，直接按不能付处理。
+  if (topUp.kind === "price_change" && job.price + topUp.amount !== topUp.newPrice) {
+    return { ...shown, topUpStale: true, ...noPaymentElements() };
+  }
+  // returnUrl 直接回详情页：不带 ?paid=1——详情页的「正在确认付款」
+  // 轮询只认首次付款的 pendingPayment，补付到账由 webhook 推进（Top-up
+  // 转 applied），Job 一直是 open。
+  const { elements, intentRejected } = await paymentElements(
+    request,
+    topUp.paymentIntentId,
+    `/requester/jobs/${job.id}`,
+    (intent) => topUpIntentUsable(topUp, intent),
+  );
+  return { ...shown, topUpStale: intentRejected, ...elements };
 }
 
 export async function loader({ request, params }: Route.LoaderArgs): Promise<PayLoaderData> {
@@ -217,11 +262,13 @@ export async function loader({ request, params }: Route.LoaderArgs): Promise<Pay
     lang,
     jobPriceCents: payment.price,
     serviceFeeCents: payment.fee,
-    ...(await paymentElements(
-      request,
-      payment.paymentIntentId,
-      `/requester/jobs/${job.id}?paid=1`,
-    )),
+    ...(
+      await paymentElements(
+        request,
+        payment.paymentIntentId,
+        `/requester/jobs/${job.id}?paid=1`,
+      )
+    ).elements,
   };
 }
 
@@ -257,12 +304,40 @@ export default function RequesterJobPayPage() {
   // Operator 会得 403，本页要求 404），自己挂 RequesterShell（写法同
   // 聊天页的 Requester 分支）；布局外的页面没有通知铃铛，可以接受。
   const { nav, mobileNav } = requesterNavItems(lang);
-  // 付款要素齐了才渲染 Payment Element；缺公钥 / 缺 client secret 时只
-  // 显示提示（生产没配 Stripe、或网关上的 intent 没有 client secret）。
-  const paymentReady =
+  // #2125：这笔补付已不能付时只显示「放弃后重新加价」的提示，不显示
+  // 收款开关相关的「测试支付」「暂时无法付款」（说的不是这笔补付）。
+  // 否则付款要素齐了才渲染 Payment Element；缺公钥 / 缺 client secret 时
+  // 只显示提示（生产没配 Stripe、或网关上的 intent 没有 client secret）。
+  const topUpStale = data.kind === "topUp" && data.topUpStale;
+  let paymentArea: React.ReactNode;
+  if (topUpStale) {
+    paymentArea = (
+      <div className="mt-4">
+        <Alert tone="warning" title={t(lang, "requester.pay.topUp.stale.title")}>
+          {t(lang, "requester.pay.topUp.stale.body")}
+        </Alert>
+      </div>
+    );
+  } else if (
     publishableKey !== undefined &&
     clientSecret !== undefined &&
-    returnUrl !== undefined;
+    returnUrl !== undefined
+  ) {
+    paymentArea = (
+      <StripePaymentForm
+        publishableKey={publishableKey}
+        clientSecret={clientSecret}
+        returnUrl={returnUrl}
+        lang={lang}
+      />
+    );
+  } else {
+    paymentArea = (
+      <p className="mt-4 text-sm text-muted-foreground">
+        {t(lang, "requester.pay.unavailable")}
+      </p>
+    );
+  }
   return (
     <RequesterShell
       nav={nav}
@@ -316,7 +391,7 @@ export default function RequesterJobPayPage() {
           {/* #1874：测试支付提示与发布表单 / 复核页同一套判定与文案
               （paymentCollectionStatus 的 testMode）——dev 恒为测试模式，
               生产 live 密钥是真实扣款，不提示。 */}
-          {paymentsAvailable && testPaymentMode && (
+          {!topUpStale && paymentsAvailable && testPaymentMode && (
             <div className="mt-4">
               <Alert
                 tone="warning"
@@ -326,18 +401,7 @@ export default function RequesterJobPayPage() {
               </Alert>
             </div>
           )}
-          {paymentReady ? (
-            <StripePaymentForm
-              publishableKey={publishableKey}
-              clientSecret={clientSecret}
-              returnUrl={returnUrl}
-              lang={lang}
-            />
-          ) : (
-            <p className="mt-4 text-sm text-muted-foreground">
-              {t(lang, "requester.pay.unavailable")}
-            </p>
-          )}
+          {paymentArea}
         </Card>
       </div>
     </RequesterShell>
