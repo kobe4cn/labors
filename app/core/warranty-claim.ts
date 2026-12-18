@@ -426,10 +426,11 @@ export interface WarrantyClaimStore {
   /** 该 Claim 的质保期 Dispute；没有时 undefined。 */
   getDisputeByClaim(claimId: string): Promise<WarrantyDispute | undefined>;
   /**
-   * 该 Assignment 下有质保期 Dispute 的 Claim 及其 Dispute（#1337 的
-   * assignRepair 门禁用），一次查回、按 Dispute 的插入顺序返回；同一
-   * Assignment 的多张 Claim 各自的 Dispute 都在这里。id 形状不对或没有
-   * Dispute 时返回空数组。
+   * 该 Assignment 下有质保期 Dispute 的 Claim 及其 Dispute，一次查回、按
+   * Dispute 的插入顺序返回；同一 Assignment 的多张 Claim 各自的 Dispute
+   * 都在这里（供 Operator 详情页展示，#1335）。assignRepair 的门禁按
+   * Claim 走 getDisputeByClaim（#432 决定 4：只拦被指派那张）。id 形状
+   * 不对或没有 Dispute 时返回空数组。
    */
   listDisputesByAssignment(
     assignmentId: string,
@@ -643,6 +644,14 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
           RAISE_BLOCKING_CLAIM_STATUSES.includes(claim.status),
       )
     ) {
+      return undefined;
+    }
+    // 本张 Claim 有未结案（resolvedAt 为空）的质保期 Dispute 时不能另派
+    // 返修（#432 决定 4）：Dispute 还没定性，另派等于替 Operator 定了
+    // 「驳回」。结案的（驳回结案）不拦，另派恢复可用（#1337 决定 2）。
+    // 与 PG 的 NOT EXISTS 子查询同型；放在上限检查之前，理由同上。
+    const dispute = this.disputeOfClaim(claimId);
+    if (dispute !== undefined && dispute.resolvedAt === undefined) {
       return undefined;
     }
     if (
@@ -953,17 +962,30 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     // assignment_id 形状不符合 isPlausibleId、或 Claim 不存在时拒绝，
     // 与 PG 的外键（warranty_disputes 的 claim_id / assignment_id，原始
     // 错误原样抛出）公开行为一致，写法同 fakes 的 saveRating（#975）。
-    // 检查次序照 PG：形状不对 / 不存在的 claimId 撞不到 claim_id 唯一
-    // 约束，先查；唯一约束在插行时检查、外键是行后触发器，所以 Claim
-    // 已有 Dispute 时先报重复，再轮到 assignmentId——并发下两次发起
-    // 撞车，调用方看到的都是 WarrantyDisputeAlreadyExistsError。
+    // 检查次序照 PG（事务里先锁 Assignment，再复查状态，最后插行）：
+    // 形状不对 / 不存在的 claimId 撞不到 claim_id 唯一约束，先查；然后
+    // 复查 Claim 仍是 refused / timedOut（验收标准 1，发起与另派返修、
+    // 状态流转互斥，并发下可能同时通过 facade 的前置检查，存储层再挡
+    // 一道）；唯一约束在插行时检查、外键是行后触发器，所以 Claim 已有
+    // Dispute 时先报重复，再轮到 assignmentId——并发下两次发起撞车，
+    // 调用方看到的都是 WarrantyDisputeAlreadyExistsError。
     if (!isPlausibleId(dispute.claimId)) {
       throw new Error(
         `insertDispute: claimId ${JSON.stringify(dispute.claimId)} is not a plausible id`,
       );
     }
-    if (!this.claims.some((claim) => claim.id === dispute.claimId)) {
+    const claim = this.claims.find((entry) => entry.id === dispute.claimId);
+    if (claim === undefined) {
       throw new Error(`insertDispute: claim ${dispute.claimId} not found`);
+    }
+    if (
+      claim.status !== "refused" &&
+      claim.status !== "timedOut"
+    ) {
+      throw new WarrantyClaimStateError(
+        dispute.claimId,
+        `in status ${claim.status}`,
+      );
     }
     if (this.disputeOfClaim(dispute.claimId) !== undefined) {
       throw new WarrantyDisputeAlreadyExistsError(dispute.claimId);
@@ -1798,6 +1820,18 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (claim.status !== "refused" && claim.status !== "timedOut") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }
+      // Claim 有未结案（resolvedAt 为空）的质保期 Dispute 时不能另派返修
+      // （#432 决定 4）：Dispute 还没定性，另派等于替 Operator 定了
+      // 「驳回」；结案的（驳回结案）不拦，另派恢复可用（#1337 决定 2）。
+      // 这里只是前置提示，最终判定在 store 的原子写入里（与状态检查同
+      // 处，ADR 0005），并发下发起 Dispute 与指派撞车时由存储层拦下。
+      const dispute = await store.getDisputeByClaim(claimId);
+      if (dispute !== undefined && dispute.resolvedAt === undefined) {
+        throw new WarrantyClaimStateError(
+          claimId,
+          "has an unresolved warranty dispute",
+        );
+      }
       // 被指派者必须是另一名 Worker：原 Worker（Claim 存的 workerId）正是
       // 拒绝 / 超时的那位；账号不存在（getUser 对形状不对的 id 返回
       // undefined，不会冒成数据库错误）或角色不是 Worker 都不行。
@@ -1852,7 +1886,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (next === undefined) {
         throw new WarrantyClaimStateError(
           claim.id,
-          "no longer in refused / timedOut (concurrently reassigned), or another claim on the same assignment blocks reassignment",
+          "no longer in refused / timedOut (concurrently reassigned), another claim on the same assignment blocks reassignment, or the claim got an unresolved warranty dispute",
         );
       }
       return next;

@@ -1,0 +1,56 @@
+// English dictionary, keys for the Operator worker-ban pages
+// (operator.workers.*): the read-only worker list (#2013), the ban / unban
+// forms on that same list (#2014), and the per-worker ban history detail
+// page (#2015). All keys the three tickets need are added in #2013 so the
+// later tickets do not touch the i18n files; the sidebar entry is wired in
+// #1940 (common.nav.operator.workers is not part of this file yet).
+// The term is "Ban" everywhere — never "suspension" (GLOSSARY). Key sets
+// across languages are kept identical via Record<keyof typeof en, string>.
+export default {
+  // List page (#2013): read-only table of every worker.
+  "operator.workers.metaTitle": "Workers · Labors",
+  "operator.workers.title": "Workers",
+  "operator.workers.description":
+    "Every worker on the platform with their current ban status.",
+  "operator.workers.column.worker": "Worker",
+  "operator.workers.column.status": "Status",
+  "operator.workers.column.expires": "Expiry",
+  "operator.workers.status.banned": "Banned",
+  "operator.workers.status.notBanned": "Not banned",
+  "operator.workers.noExpiry": "No expiry",
+  "operator.workers.empty": "No workers yet.",
+  // Ban / unban forms on the list page (#2014); the unban form reuses the
+  // reason label and help from the ban form.
+  "operator.workers.ban.title": "Ban worker",
+  "operator.workers.ban.reason": "Reason",
+  "operator.workers.ban.reasonHelp": "The worker will see this reason.",
+  "operator.workers.ban.expires": "Expiry date (optional)",
+  "operator.workers.ban.expiresHelp":
+    "The ban lasts until the end of this day in NZ time. Leave empty for a ban without an expiry.",
+  "operator.workers.ban.submit": "Ban",
+  "operator.workers.ban.submitting": "Banning…",
+  "operator.workers.unban.submit": "Unban",
+  "operator.workers.unban.submitting": "Unbanning…",
+  // Form errors (#2014), keyed by the core error code (WorkerBanErrorCode).
+  "operator.workers.form.error.invalid_reason":
+    "The reason is invalid. Enter text that is not empty and contains no control characters.",
+  "operator.workers.form.error.invalid_expires_at":
+    "The expiry date is invalid. Enter a date after today in NZ time, or leave it empty.",
+  "operator.workers.form.error.invalid_worker": "This worker does not exist.",
+  "operator.workers.form.error.already_banned":
+    "This worker is already banned.",
+  "operator.workers.form.error.not_banned":
+    "This worker is not currently banned.",
+  // Ban history detail page (#2015): events in order, one row each.
+  "operator.workers.detail.metaTitle": "Ban history · Labors",
+  "operator.workers.detail.title": "Ban history",
+  "operator.workers.detail.back": "Back to workers",
+  "operator.workers.detail.column.action": "Action",
+  "operator.workers.detail.column.operator": "Operator",
+  "operator.workers.detail.column.at": "Time",
+  "operator.workers.detail.column.reason": "Reason",
+  "operator.workers.detail.column.expires": "Expiry",
+  "operator.workers.detail.action.ban": "Ban",
+  "operator.workers.detail.action.unban": "Unban",
+  "operator.workers.detail.empty": "No ban history.",
+};
