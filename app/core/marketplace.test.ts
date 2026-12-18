@@ -14047,7 +14047,7 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
    * 「只多 Top-up 的分录」）。
    */
   async function seedPaidOpenJob() {
-    const { marketplace, repo, clock } = await setup();
+    const { marketplace, repo, clock, payments } = await setup();
     const job = await repo.saveJobAwaitingPayment(repricedJob("r1"), {
       price: 10_000,
       fee: 500,
@@ -14056,18 +14056,23 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     const openJob = await marketplace.getJob(job.id);
     assert(openJob !== undefined);
     assert(openJob.status === "open");
-    return { marketplace, repo, clock, job: openJob };
+    return { marketplace, repo, clock, payments, job: openJob };
   }
 
   /**
    * 直接造一笔 pending 的 Price Change Top-up（newPrice 12_000 =
-   * 旧价 10_000 + amount 2_000，fee 100）并补写 intent，返回 topUpId。
+   * 旧价 10_000 + amount 2_000，fee 100）并补写 intent，返回 topUpId
+   * 与要随事件带回的 intent id。传 payments 时先在网关里建这笔意图并
+   * 标成已支付（退款用例：Fake 网关的退款要求意图已 succeeded），Top-up
+   * 记网关返回的 intent id；不传时记常量 TOP_UP_INTENT（生效用例不碰
+   * 网关）。
    */
   async function seedPendingTopUp(
     repo: InMemoryRepository,
     jobId: string,
     overrides?: { amount?: number; fee?: number; newPrice?: number },
-  ): Promise<string> {
+    payments?: FakePaymentGateway,
+  ): Promise<{ topUpId: string; paymentIntentId: string }> {
     const topUp = await repo.savePendingTopUp({
       jobId,
       kind: "price_change",
@@ -14075,8 +14080,63 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
       amount: overrides?.amount ?? 2_000,
       fee: overrides?.fee ?? 100,
     });
-    await repo.setTopUpPaymentIntent(topUp.id, TOP_UP_INTENT);
-    return topUp.id;
+    let paymentIntentId = TOP_UP_INTENT;
+    if (payments !== undefined) {
+      const intent = await payments.createTopUpPaymentIntent({
+        jobId,
+        topUpId: topUp.id,
+        amount: (overrides?.amount ?? 2_000) + (overrides?.fee ?? 100),
+      });
+      await payments.succeed(intent.id);
+      paymentIntentId = intent.id;
+    }
+    await repo.setTopUpPaymentIntent(topUp.id, paymentIntentId);
+    return { topUpId: topUp.id, paymentIntentId };
+  }
+
+  /**
+   * 退款用例的共用断言（#2066，ADR 0018「到账时已不能生效就退回」）：
+   * 网关收到恰好一笔全额退款——这笔 Top-up 的 intent、金额
+   * amount + fee、幂等键 topup-refund:<topUpId>、无分录（钱从没入账）；
+   * Job 价格不变、账本分录逐条不变；Top-up 转 refunded，凭据取网关
+   * 返回的 reference。
+   */
+  async function expectTopUpRefunded(options: {
+    marketplace: Marketplace;
+    repo: InMemoryRepository;
+    payments: FakePaymentGateway;
+    jobId: string;
+    topUpId: string;
+    paymentIntentId: string;
+    refundedAmount: number;
+    expectedPrice: number;
+    ledgerBefore: Awaited<ReturnType<Marketplace["getLedger"]>>;
+  }): Promise<void> {
+    const {
+      marketplace,
+      repo,
+      payments,
+      jobId,
+      topUpId,
+      paymentIntentId,
+      refundedAmount,
+      expectedPrice,
+      ledgerBefore,
+    } = options;
+    expect(payments.refunds).toHaveLength(1);
+    const refund = payments.refunds[0];
+    assert(refund !== undefined);
+    expect(refund.paymentIntentId).toBe(paymentIntentId);
+    expect(refund.amount).toBe(refundedAmount);
+    expect(refund.idempotencyKey).toBe(`topup-refund:${topUpId}`);
+    expect(refund.ledgerEntryId).toBeNull();
+    expect((await marketplace.getJob(jobId))?.price).toBe(expectedPrice);
+    expect(ledgerRows(await marketplace.getLedger())).toEqual(
+      ledgerRows(ledgerBefore),
+    );
+    const topUp = await repo.getTopUp(topUpId);
+    expect(topUp?.status).toBe("refunded");
+    expect(topUp?.refundReference).toBe(refund.reference);
   }
 
   /** 账本分录收敛成可比对的字段（口径同上面 confirmJobPayment 的用例）。 */
@@ -14096,7 +14156,7 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     // 重开阶段以到账时刻重新起算：把时钟拨到首次付款之后再确认。
     clock.set(new Date("2026-12-08T09:00:00.000Z"));
     assert((await repo.getJobOpenPhase(job.id)) === undefined);
-    const topUpId = await seedPendingTopUp(repo, job.id);
+    const { topUpId } = await seedPendingTopUp(repo, job.id);
 
     await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
 
@@ -14151,7 +14211,7 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
 
   it("fee 为 0 的 Top-up：只写 Secured Amount 一笔（为 0 的不写）", async () => {
     const { marketplace, repo, job } = await seedPaidOpenJob();
-    const topUpId = await seedPendingTopUp(repo, job.id, { fee: 0 });
+    const { topUpId } = await seedPendingTopUp(repo, job.id, { fee: 0 });
 
     await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
 
@@ -14163,21 +14223,66 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     ]);
   });
 
-  it("同一事件重投：Top-up 已 applied 直接返回，账本不再追加", async () => {
-    const { marketplace, repo, job } = await seedPaidOpenJob();
-    const topUpId = await seedPendingTopUp(repo, job.id);
+  it("同一事件重投：Top-up 已 applied 直接返回，账本不再追加，绝不调退款", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId } = await seedPendingTopUp(repo, job.id);
     await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+    expect(payments.refunds).toHaveLength(0);
 
     await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
 
+    expect(payments.refunds).toHaveLength(0);
     expect(await marketplace.getLedger()).toHaveLength(4);
     expect((await marketplace.getJob(job.id))?.price).toBe(12_000);
     expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
   });
 
+  it("网关答已全额退款（幂等键过期后的重投）：按已退处理，Top-up 转 refunded、凭据记 already-refunded", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
+    expect(await repo.voidTopUp(topUpId)).toBe(true);
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    // Fake 网关抛错的那次不记入 refunds：本次退款没被网关受理，但
+    // 「已全额退款」意味着钱已经退了，照已退处理。
+    expect(payments.refunds).toHaveLength(0);
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    const topUp = await repo.getTopUp(topUpId);
+    expect(topUp?.status).toBe("refunded");
+    expect(topUp?.refundReference).toBe("already-refunded");
+  });
+
+  it("同一事件重投、Top-up 已 refunded：直接返回，不再调退款", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
+    expect(await repo.voidTopUp(topUpId)).toBe(true);
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+    expect(payments.refunds).toHaveLength(1);
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    expect(payments.refunds).toHaveLength(1);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("refunded");
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
   it("paymentIntentId 与记录不一致：什么都不写（Job、账本、Top-up 全不变）", async () => {
     const { marketplace, repo, job } = await seedPaidOpenJob();
-    const topUpId = await seedPendingTopUp(repo, job.id);
+    const { topUpId } = await seedPendingTopUp(repo, job.id);
 
     await marketplace.confirmTopUp(topUpId, "pi_other");
 
@@ -14190,7 +14295,7 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
 
   it("Top-up 不存在：不抛错、什么都不写", async () => {
     const { marketplace, repo, job } = await seedPaidOpenJob();
-    const topUpId = await seedPendingTopUp(repo, job.id);
+    const { topUpId } = await seedPendingTopUp(repo, job.id);
 
     await expect(
       marketplace.confirmTopUp("topup-missing", TOP_UP_INTENT),
@@ -14200,22 +14305,95 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
   });
 
-  it("Job 已被 Grab（不是 open）：什么都不写，Top-up 保持 pending", async () => {
-    const { marketplace, repo, clock, job } = await seedPaidOpenJob();
-    const topUpId = await seedPendingTopUp(repo, job.id);
+  it("Job 已被 Grab（不是 open）：全额退回，Top-up 转 refunded，Job 价格与账本不变", async () => {
+    const { marketplace, repo, clock, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
     assert((await repo.claimJob(job.id, "w1", clock.now())) !== undefined);
+    const ledgerBefore = await marketplace.getLedger();
 
-    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
 
     expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
-    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
-    expect(await marketplace.getLedger()).toHaveLength(2);
-    expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+    await expectTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      jobId: job.id,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: 2_100,
+      expectedPrice: 10_000,
+      ledgerBefore,
+    });
   });
 
-  it("价格对不上（补付期间降过价）：什么都不写（生效差额按旧价→newPrice 收，不能跳价）", async () => {
-    const { marketplace, repo, job } = await seedPaidOpenJob();
-    const topUpId = await seedPendingTopUp(repo, job.id);
+  it("Job 已取消（不是 open）：全额退回，Top-up 转 refunded，Job 价格与账本不变", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
+    await repo.updateJob({ ...job, status: "cancelled" });
+    const ledgerBefore = await marketplace.getLedger();
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    await expectTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      jobId: job.id,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: 2_100,
+      expectedPrice: 10_000,
+      ledgerBefore,
+    });
+  });
+
+  it("Job 已过期（不是 open）：全额退回，Top-up 转 refunded，Job 价格与账本不变", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
+    await repo.updateJob({ ...job, status: "expired" });
+    const ledgerBefore = await marketplace.getLedger();
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    await expectTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      jobId: job.id,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: 2_100,
+      expectedPrice: 10_000,
+      ledgerBefore,
+    });
+  });
+
+  it("价格对不上（补付期间降过价）：全额退回，Top-up 转 refunded（生效差额按旧价→newPrice 收，不能跳价，#2030）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
     // 模拟补付期间 Requester 又把价降到 9_000（改价走 transition 的条件
     // 更新，本票的 changeJobPrice 语义不变）。
     await repo.transitionOpenJobWithEntries(
@@ -14223,24 +14401,105 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
       { status: "open", price: job.price },
       [],
     );
+    const ledgerBefore = await marketplace.getLedger();
 
-    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
 
-    expect((await marketplace.getJob(job.id))?.price).toBe(9_000);
-    expect(await marketplace.getLedger()).toHaveLength(2);
-    expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+    await expectTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      jobId: job.id,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: 2_100,
+      expectedPrice: 9_000,
+      ledgerBefore,
+    });
   });
 
-  it("Top-up 已 void：什么都不写（不能生效的补付不生效，退款见后续子票）", async () => {
-    const { marketplace, repo, job } = await seedPaidOpenJob();
-    const topUpId = await seedPendingTopUp(repo, job.id);
+  it("Top-up 已 void：全额退回，Top-up 转 refunded，Job 价格与账本不变（作废过的补付事后才到账，钱不能留在平台）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
     expect(await repo.voidTopUp(topUpId)).toBe(true);
+    const ledgerBefore = await marketplace.getLedger();
 
-    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
 
-    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
-    expect(await marketplace.getLedger()).toHaveLength(2);
-    expect((await repo.getTopUp(topUpId))?.status).toBe("void");
+    await expectTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      jobId: job.id,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: 2_100,
+      expectedPrice: 10_000,
+      ledgerBefore,
+    });
+  });
+
+  it("applyTopUpPriceChange 并发返回 undefined（被 Grab / 取消 / 并发改价抢走）：Top-up 还是 pending 时全额退回", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
+    const ledgerBefore = await marketplace.getLedger();
+    // 模拟条件更新没够着：Job 状态已被并发改掉（这里直接让方法返回
+    // undefined），Top-up 仍是 pending——不是别的投递已生效。
+    const apply = vi
+      .spyOn(repo, "applyTopUpPriceChange")
+      .mockResolvedValue(undefined);
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    apply.mockRestore();
+    await expectTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      jobId: job.id,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: 2_100,
+      expectedPrice: 10_000,
+      ledgerBefore,
+    });
+  });
+
+  it("applyTopUpPriceChange 返回 undefined 但这笔已被别的投递生效：不退款，Top-up 保持 applied", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      undefined,
+      payments,
+    );
+    // 模拟另一个投递赢下竞争：条件更新实际生效（价格、账本、Top-up
+    // 都推进），本次调用仍拿到 undefined。
+    const real = repo.applyTopUpPriceChange.bind(repo);
+    const apply = vi
+      .spyOn(repo, "applyTopUpPriceChange")
+      .mockImplementation(async (...args) => {
+        await real(...(args as Parameters<typeof real>));
+        return undefined;
+      });
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    apply.mockRestore();
+    expect(payments.refunds).toHaveLength(0);
+    expect((await marketplace.getJob(job.id))?.price).toBe(12_000);
+    expect(await marketplace.getLedger()).toHaveLength(4);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
   });
 });
 
