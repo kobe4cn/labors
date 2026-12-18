@@ -611,24 +611,47 @@ describe("质保期 Dispute（Requester 对 refused / timedOut 的 Claim 发起�
 
   /** 造出处于指定（不可发起）状态的 Claim：同一公共起点一路流转过去。 */
   async function claimInStatus(
-    status: "open" | "accepted" | "repairSubmitted" | "closed" | "guaranteed" | "reassigned",
+    status:
+      | "open"
+      | "accepted"
+      | "repairSubmitted"
+      | "closed"
+      | "guaranteed"
+      | "recoveryEscalated"
+      | "reassigned",
   ) {
     const ctx = await acceptedCtx();
     const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
     if (status === "open") return { ...ctx, raised };
-    // guaranteed 与 reassigned 从 refused 起步（#331 / #459：Operator 只
-    // 处理 refused / timedOut 的 Claim），不走 accept → submitRepair。
-    if (status === "guaranteed" || status === "reassigned") {
+    // guaranteed / recoveryEscalated / reassigned 从 refused 起步（#331 /
+    // #459：Operator 只处理 refused / timedOut 的 Claim），不走 accept →
+    // submitRepair。
+    if (
+      status === "guaranteed" ||
+      status === "recoveryEscalated" ||
+      status === "reassigned"
+    ) {
       await ctx.claims.refuse("w1", raised.id);
-      if (status === "guaranteed") {
-        // Operator 赔付：账本条目时刻要比前面的晚，先推时钟
-        ctx.clock.advance(120_000);
-        await ctx.claims.guarantee("operator-1", raised.id, "80.00");
+      if (status === "reassigned") {
+        // reassigned：另派返修（#459）
+        await seedAssignee(ctx);
+        await ctx.claims.assignRepair("operator-1", raised.id, "w2", "80.00");
         return { ...ctx, raised };
       }
-      // reassigned：另派返修（#459）
-      await seedAssignee(ctx);
-      await ctx.claims.assignRepair("operator-1", raised.id, "w2", "80.00");
+      // Operator 赔付：账本条目时刻要比前面的晚，先推时钟
+      ctx.clock.advance(120_000);
+      await ctx.claims.guarantee("operator-1", raised.id, "80.00");
+      if (status === "recoveryEscalated") {
+        // #333 的滞留规则把 guaranteed 标成 recoveryEscalated；规则要等
+        // Recovery 滞留满 90 天，这里走 store.transition 的同一前置条件
+        //（["guaranteed"]），造出规则执行后的状态
+        const escalated = await ctx.store.transition(
+          raised.id,
+          ["guaranteed"],
+          { status: "recoveryEscalated" },
+        );
+        assert(escalated !== undefined);
+      }
       return { ...ctx, raised };
     }
     await ctx.claims.accept("w1", raised.id);
@@ -729,6 +752,7 @@ describe("质保期 Dispute（Requester 对 refused / timedOut 的 Claim 发起�
     "repairSubmitted",
     "closed",
     "guaranteed",
+    "recoveryEscalated",
     "reassigned",
   ] as const)(
     "状态 %s 的 Claim 不能发起（验收标准 2）：拒绝且不落库、不上传照片",
@@ -759,6 +783,81 @@ describe("质保期 Dispute（Requester 对 refused / timedOut 的 Claim 发起�
       }),
     ).rejects.toThrow(WarrantyPeriodEndedError);
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toBeUndefined();
+  });
+
+  it("0 天 Category：拒绝发起且不落库（验收标准 2，#1334 验收留下的补强）", async () => {
+    // 0 天质保的 Job 连 Claim 都发起不了（WarrantyPeriodEndedError）：
+    // store 直接落一张 refused 的 Claim 造出要防御的状态，发起 Dispute
+    // 同样按不在质保期内拒绝（isWithinWarranty 无质保恒 false）
+    const ctx = await acceptedCtx({
+      categoryId: "delivery",
+      address: {
+        street: "12 Penrose Road",
+        suburb: "Mount Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+      delivery: {
+        dropoff: {
+          street: "128 Ponsonby Road",
+          suburb: "Ponsonby",
+          city: "Auckland",
+          postcode: "1011",
+        },
+        pickupReference: "PM-48213",
+        cargoSize: "12 lengths of 4.8 m timber",
+        cargoWeightKg: 180,
+      },
+    });
+    const assignment = await ctx.repo.getAssignment(ctx.assignmentId);
+    assert(assignment !== undefined);
+    const seeded = await ctx.store.insert({
+      assignmentId: ctx.assignmentId,
+      jobId: assignment.jobId,
+      requesterId: "r1",
+      workerId: "w1",
+      description: DESCRIPTION,
+      status: "refused",
+      raisedAt: ctx.clock.now(),
+    });
+
+    await expect(
+      ctx.claims.raiseDispute("r1", seeded.id, {
+        statement: DISPUTE_STATEMENT,
+        photos: [],
+      }),
+    ).rejects.toThrow(WarrantyPeriodEndedError);
+    expect(await ctx.store.getDisputeByClaim(seeded.id)).toBeUndefined();
+  });
+
+  it("Assignment 缺 acceptedAt（非法状态）：按不在质保期内拒绝发起（#1334 验收留下的补强）", async () => {
+    const ctx = await acceptedCtx();
+    const current = await ctx.repo.getAssignment(ctx.assignmentId);
+    assert(current !== undefined);
+    const stripped = await ctx.repo.transitionAssignment(
+      { ...current, acceptedAt: undefined },
+      { status: "accepted", rejections: current.rejections.length, variations: 0, variationPending: false, disputed: false },
+    );
+    assert(stripped !== undefined);
+    // acceptedAt 是发起质保期起算的锚点：非法状态（accepted 却没有
+    // acceptedAt）fail-closed，store 直接落一张 refused 的 Claim 造状态
+    const seeded = await ctx.store.insert({
+      assignmentId: ctx.assignmentId,
+      jobId: current.jobId,
+      requesterId: "r1",
+      workerId: "w1",
+      description: DESCRIPTION,
+      status: "refused",
+      raisedAt: ctx.clock.now(),
+    });
+
+    await expect(
+      ctx.claims.raiseDispute("r1", seeded.id, {
+        statement: DISPUTE_STATEMENT,
+        photos: [],
+      }),
+    ).rejects.toThrow(WarrantyPeriodEndedError);
+    expect(await ctx.store.getDisputeByClaim(seeded.id)).toBeUndefined();
   });
 
   it("同一 Claim 第二次发起：拒绝，库里还是第一条（每个 Claim 至多一次，验收标准 2）", async () => {
@@ -1098,6 +1197,10 @@ describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () =
 describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
   const FEE = "80.00"; // 8_000 分
   const FEE_CENTS = 8_000;
+  const DISPUTE_STATEMENT = {
+    text: "Refused but the tap still leaks.",
+    lang: "en",
+  } as const;
 
   /** 已 accepted 的 ctx 再提出并拒绝一张 Claim（#458 的公共起点）。 */
   async function refusedClaim() {
@@ -1387,6 +1490,51 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
     expect((await ctx.store.get(blocking.id))?.status).toBe("open");
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("Claim 有未结案的质保期 Dispute：assignRepair 被拒，状态、返修单与账本都不变（验收标准 3，#432 决定 4）", async () => {
+    const ctx = await refusedClaim();
+    await ctx.claims.raiseDispute("r1", ctx.raised.id, {
+      statement: DISPUTE_STATEMENT,
+      photos: [],
+    });
+    await seedAssignee(ctx);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("Dispute 已结案（resolvedAt 不为空）：assignRepair 不被拦（验收标准 3）", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    // 造一条已结案的 Dispute：直接走 store 落库并写上 resolvedAt
+    const dispute = await ctx.store.insertDispute({
+      claimId: ctx.raised.id,
+      assignmentId: ctx.assignmentId,
+      jobId: ctx.raised.jobId,
+      raisedBy: "r1",
+      raisedAt: ctx.clock.now(),
+      statement: DISPUTE_STATEMENT,
+      photoRefs: [],
+      resolvedAt: ctx.clock.now(),
+    });
+    expect(dispute.resolvedAt).toBeDefined();
+
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w2",
+      FEE,
+    );
+    expect(reassigned.status).toBe("reassigned");
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.status).toBe(
+      "assigned",
+    );
   });
 
   it("返修费非法：超上限 1 分、0、负数、三位小数、非数字一律 GuaranteeAmountError，且状态与返修单不变", async () => {
