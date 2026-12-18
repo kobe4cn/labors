@@ -6682,8 +6682,12 @@ describe("Dispute 裁决命令（#424）", () => {
     for (const permission of ["general", "finance"] as const) {
       // 两单时间窗错开一天，避开 worker-1 的进行中重叠检查
       const timeWindow = {
-        start: new Date(`2026-12-1${permission === "general" ? 0 : 1}T08:00:00.000Z`),
-        end: new Date(`2026-12-1${permission === "general" ? 0 : 1}T12:00:00.000Z`),
+        start: new Date(
+          `2026-12-1${permission === "general" ? 0 : 1}T08:00:00.000Z`,
+        ),
+        end: new Date(
+          `2026-12-1${permission === "general" ? 0 : 1}T12:00:00.000Z`,
+        ),
       };
       const assignmentId = await disputedAssignmentId(marketplace, timeWindow);
       const ledgerBefore = (await repo.listLedgerEntries()).length;

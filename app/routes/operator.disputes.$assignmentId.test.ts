@@ -1268,18 +1268,26 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       );
 
       expect((result as { init?: ResponseInit }).init?.status).toBe(400);
-      expect(
-        (result as { data?: { error?: string } }).data?.error,
-      ).toBe("invalid_percent");
+      expect((result as { data?: { error?: string } }).data?.error).toBe(
+        "invalid_percent",
+      );
       expect(
         (
           result as {
             data?: {
-              echo?: { intent?: string; workerPercent?: string; badFaithChecked?: boolean };
+              echo?: {
+                intent?: string;
+                workerPercent?: string;
+                badFaithChecked?: boolean;
+              };
             };
           }
         ).data?.echo,
-      ).toEqual({ intent: "split", workerPercent: value, badFaithChecked: false });
+      ).toEqual({
+        intent: "split",
+        workerPercent: value,
+        badFaithChecked: false,
+      });
       await expectLedgerUnchanged(ledgerBefore);
       // 不进 core：连 Dispute 记录都不建。
       expect(await disputeRecord(assignmentId)).toBeUndefined();
@@ -2342,7 +2350,11 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
     // 回填：勾选状态与裁决选项都保留。
     expect(
       (result as { data?: { echo?: Record<string, unknown> } }).data?.echo,
-    ).toEqual({ intent: "payWorker", workerPercent: "", badFaithChecked: true });
+    ).toEqual({
+      intent: "payWorker",
+      workerPercent: "",
+      badFaithChecked: true,
+    });
     // 裁决与 flag 事件都不写，账本原样。
     expect(await disputeRecord(assignmentId)).toBeUndefined();
     expect(await badFaithEvents("requester-1")).toEqual([]);
@@ -2357,8 +2369,16 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
     ["超过 500 字符", "x".repeat(501), "badFaithReasonInvalid"],
     ["含 NUL", "dodges\u0000payment", "badFaithReasonInvalid"],
     ["含 DEL", "dodges\u007fpayment", "badFaithReasonInvalid"],
-    ["含 TAB（路由层放行、core 拒）", "dodges\tpayment", "badFaithReasonInvalid"],
-    ["含 LF / CR（路由层放行、core 拒）", "dodges\npayment\r", "badFaithReasonInvalid"],
+    [
+      "含 TAB（路由层放行、core 拒）",
+      "dodges\tpayment",
+      "badFaithReasonInvalid",
+    ],
+    [
+      "含 LF / CR（路由层放行、core 拒）",
+      "dodges\npayment\r",
+      "badFaithReasonInvalid",
+    ],
   ])(
     "勾选但理由不合法（%s）：400 %s，裁决与事件都不写",
     async (_label, reason, expectedError) => {
@@ -2425,29 +2445,32 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
     ["File 值", [new File(["on"], "bad-faith")]],
     ["别的值", ["yes"]],
     ["空串", [""]],
-  ])("badFaith 键是%s：按未勾选处理，裁决照常提交、不写事件", async (_label, raw) => {
-    const { route } = await loadRoute();
-    const assignmentId = await seedDisputedAssignment();
-    const cookie = await generalCookie();
+  ])(
+    "badFaith 键是%s：按未勾选处理，裁决照常提交、不写事件",
+    async (_label, raw) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      const cookie = await generalCookie();
 
-    const response = await route.action(
-      actionArgs(
-        assignmentId,
-        verdictForm({
-          intent: "payWorker",
-          omitPercent: true,
-          badFaithReason: "Keeps rejecting finished work to dodge payment",
-          badFaithRaw: raw,
-        }),
-        { Cookie: cookie },
-      ),
-    );
+      const response = await route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({
+            intent: "payWorker",
+            omitPercent: true,
+            badFaithReason: "Keeps rejecting finished work to dodge payment",
+            badFaithRaw: raw,
+          }),
+          { Cookie: cookie },
+        ),
+      );
 
-    expect((response as Response).status).toBe(302);
-    const record = await disputeRecord(assignmentId);
-    expect(record?.verdictKind).toBe("payWorker");
-    expect(await badFaithEvents("requester-1")).toEqual([]);
-  });
+      expect((response as Response).status).toBe(302);
+      const record = await disputeRecord(assignmentId);
+      expect(record?.verdictKind).toBe("payWorker");
+      expect(await badFaithEvents("requester-1")).toEqual([]);
+    },
+  );
 
   it.each(
     (
@@ -2456,9 +2479,7 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
         ["Requester", () => loginExisting("requester-1")],
       ] as Array<[string, () => Promise<string>]>
     ).flatMap(([label, login]) =>
-      [PAGE_URL, DATA_URL].map(
-        (url) => [label, url, login] as const,
-      ),
+      [PAGE_URL, DATA_URL].map((url) => [label, url, login] as const),
     ),
   )(
     "%s 带勾选和理由 POST %s：403，裁决与 flag 事件都不写",
@@ -2494,7 +2515,11 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
 
   it.each([
     ["外站 Origin", { Origin: "https://evil.example" }, false],
-    ["只带外站 Referer（无 Origin）", { Referer: "https://evil.example/x" }, true],
+    [
+      "只带外站 Referer（无 Origin）",
+      { Referer: "https://evil.example/x" },
+      true,
+    ],
     ["不带任何来源头", {}, true],
   ])(
     "跨站 POST（%s）带勾选和理由：403，裁决与 flag 事件都不写",
@@ -2522,4 +2547,59 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
       expect(await badFaithEvents("requester-1")).toEqual([]);
     },
   );
+
+  it("按比例拆分并勾选、填理由：302，裁决记下 workerBps，requester-1 恰好一条 flag 事件（#2169 代理验收补充）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(assignmentId, flaggedForm("split", "30"), { Cookie: cookie }),
+    );
+
+    expect((response as Response).status).toBe(302);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("split");
+    expect(record?.workerBps).toBe(3000);
+    const events = await badFaithEvents("requester-1");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ action: "flag", assignmentId });
+  });
+
+  it("伪造 rework 并带勾选与理由：照常要求返工，不产生 flag 事件（#2169 代理验收补充）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(assignmentId, flaggedForm("rework"), { Cookie: cookie }),
+    );
+
+    expect((response as Response).status).toBe(302);
+    expect(await badFaithEvents("requester-1")).toEqual([]);
+  });
+
+  it("带勾选重复提交：第二次 409 conflict，flag 事件仍只有一条（#2169 代理验收补充）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const first = await route.action(
+      actionArgs(assignmentId, flaggedForm("payWorker"), { Cookie: cookie }),
+    );
+    expect((first as Response).status).toBe(302);
+
+    const second = await route.action(
+      actionArgs(assignmentId, flaggedForm("refundRequester"), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((second as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((second as { data?: { error?: string } }).data?.error).toBe(
+      "conflict",
+    );
+    expect((await disputeRecord(assignmentId))?.verdictKind).toBe("payWorker");
+    expect(await badFaithEvents("requester-1")).toHaveLength(1);
+  });
 });
