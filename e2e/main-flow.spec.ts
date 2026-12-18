@@ -11727,6 +11727,76 @@ test.describe.serial("主链路", () => {
     ).toBeEnabled();
   });
 
+  // #2009（票面 Browser check）：被 Ban 的 Worker 在「我的」页 PageHeader
+  // 下方看到 id="ban" 的暂停接单提示（标题、到期日、理由），解除后提示
+  // 消失。Operator 的下 Ban 表单（#2014）未合并，直接调仓库 banWorker /
+  // unbanWorker；用本用例现建的 Worker（不给 worker-1 / worker-2 留 Ban）。
+  // 先断言提示存在且唯一，再在解除后做否定断言。
+  test("被 Ban 的 Worker「我的」页顶部显示暂停接单提示、到期日与理由，解除后消失（#2009）", async ({
+    browser,
+  }) => {
+    const bannedPhone = "+64212009001";
+    const banned = await repo.createUser({ phone: bannedPhone, role: "worker" });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    try {
+      await login(page, bannedPhone, "/worker/me");
+      // 没被 Ban：页面没有提示区块。
+      // 顶栏与 PageHeader 各有一个「My settings」h1，以页面内的
+      // 「My credentials」入口为页面已渲染的标记。
+      await expect(
+        page.getByRole("link", { name: "My credentials" }),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).toHaveCount(0);
+
+      await repo.banWorker({
+        workerId: banned.id,
+        operatorId: "operator-2",
+        reason: "Repeated no-shows",
+        expiresAt,
+        at: new Date(),
+      });
+      await page.reload();
+      const notice = page.locator("#ban");
+      await expect(notice).toHaveCount(1);
+      await expect(notice.getByText("Paused from grabbing new jobs")).toBeVisible();
+      await expect(
+        notice.getByText(`Until ${formatDateTime(expiresAt, "en")}`, {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(
+        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+      ).toBeVisible();
+      // 位置：紧跟在 PageHeader（含 h1）之后。
+      await expect(
+        page.locator("div:has(> div > h1) + #ban"),
+      ).toHaveCount(1);
+      await fullPageScreenshot(page, "test-results/worker-2009-ban-notice-en.png");
+
+      // 解除后刷新：提示区块不再出现。
+      await repo.unbanWorker({
+        workerId: banned.id,
+        operatorId: "operator-2",
+        reason: "E2E unban after notice check",
+        at: new Date(),
+      });
+      await page.reload();
+      // 顶栏与 PageHeader 各有一个「My settings」h1，以页面内的
+      // 「My credentials」入口为页面已渲染的标记。
+      await expect(
+        page.getByRole("link", { name: "My credentials" }),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).toHaveCount(0);
+      await expect(page.getByText("Paused from grabbing new jobs")).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
   // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
   // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在
