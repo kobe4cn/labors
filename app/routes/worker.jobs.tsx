@@ -28,6 +28,7 @@ import {
 } from "../core/distance-rounding";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
+import { WorkerBanNotice } from "../worker/ban-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
 import { Alert } from "../ui/alert";
 import { Briefcase } from "../ui/icons";
@@ -99,10 +100,15 @@ export async function loader({ request }: Route.LoaderArgs) {
   // conventions 的「不直接读 Job」（读的不是 Job，也无地址裁剪问题）。
   const repository = getServerRepository();
   // 资料完整度（#1535）：固定多查 1 次（getWorkerProfile 按 userId 取
-  // 一行，不随数据量增长），每次 loader 现算，不在客户端缓存。
-  const profileIncomplete = !isWorkerProfileComplete(
-    await repository.getWorkerProfile(user.id),
-  );
+  // 一行，不随数据量增长），每次 loader 现算，不在客户端缓存。与 Ban
+  // 提示（#2010）并行查：是否被 Ban 由命令层 myActiveBan 按 marketplace
+  // 的 clock 判定（不拿本页的时刻，测试才拨得动钟；到期那一刻起不再算
+  // Ban），固定多查 1 次，不随 Job 数增长。
+  const [profile, ban] = await Promise.all([
+    repository.getWorkerProfile(user.id),
+    commandsFor(user, marketplace).myActiveBan(),
+  ]);
+  const profileIncomplete = !isWorkerProfileComplete(profile);
   const organizationNames = new Map(
     await Promise.all(
       [...new Set(jobs.map((entry) => entry.job.requesterId))].map(
@@ -165,7 +171,24 @@ export async function loader({ request }: Route.LoaderArgs) {
       rows[index].translatedTitle = translated;
     }
   }
-  return { lang, rows, profileIncomplete, sort };
+  return {
+    lang,
+    rows,
+    profileIncomplete,
+    sort,
+    // 被 Ban 的提示（#2010）：只下发理由与到期（operatorId / bannedAt
+    // 是 Operator 侧审计数据，不离开服务端），形状照 /worker/me（#2009），
+    // expiresAt 转 ISO 供组件按界面语言格式化。被 Ban 时列表照常显示
+    //（不隐藏 Job；Grab 被拦由 #747 的门面负责）。
+    ban:
+      ban === null
+        ? null
+        : {
+            reason: ban.reason,
+            expiresAt:
+              ban.expiresAt === null ? null : ban.expiresAt.toISOString(),
+          },
+  };
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -180,7 +203,7 @@ const SORT_OPTIONS = [
 ] as const;
 
 export default function WorkerJobsPage() {
-  const { lang, rows, profileIncomplete, sort } = useLoaderData<
+  const { lang, rows, profileIncomplete, sort, ban } = useLoaderData<
     typeof loader
   >();
 
@@ -197,6 +220,10 @@ export default function WorkerJobsPage() {
       </p>
     </Alert>
   ) : null;
+  // 被 Ban 的暂停接单提示（#2010）：与「我的」页同一个组件（#2009），
+  // 放在页面最顶部（两个分支都在）；ban 为 null（没 Ban / 已解除 /
+  // 已到期）时组件返回 null。
+  const banNotice = <WorkerBanNotice lang={lang} ban={ban} />;
 
   if (rows.length === 0) {
     const emptyKeys = profileIncomplete
@@ -210,6 +237,7 @@ export default function WorkerJobsPage() {
         } as const;
     return (
       <>
+        {banNotice}
         {hint}
         <EmptyState
           icon={<Briefcase size={24} />}
@@ -224,6 +252,7 @@ export default function WorkerJobsPage() {
   // 切换条和第一张卡片之间的空隙与卡片间距一致（#1829 review）。
   return (
     <div className="flex flex-col gap-3">
+      {banNotice}
       {hint}
       {/* 排序切换（#1829）：纯 GET 导航（链接换 ?sort=），当前项高亮 +
           aria-current，写法同 operator.jobs 的筛选条。空列表不渲染（上面
