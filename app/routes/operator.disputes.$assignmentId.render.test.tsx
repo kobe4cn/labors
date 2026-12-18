@@ -437,6 +437,38 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html.match(/>On my way.</g)).toHaveLength(1);
   });
 
+  // 多行 Dispute 说明（#1375）：说明区块里承载文本的 <p> 原样带 \n 且有
+  // whitespace-pre-line（去掉 class 就变红）；先断言文本在整页恰好一次。
+  it("Dispute 说明多行、没有译文：说明区块里原文按分行渲染（whitespace-pre-line + \\n）", () => {
+    const html = renderPage({
+      ...FULL,
+      dispute: { ...FULL.dispute!, statement: "Line one\nLine two" },
+    });
+
+    expect(html.split("Line one\nLine two").length - 1).toBe(1);
+    const section = sectionOf(html, "Dispute statement");
+    expect(section).toContain('<p class="whitespace-pre-line">Line one\nLine two</p>');
+  });
+
+  it("Dispute 说明多行、有译文（zh-CN）：译文与展开区里的原文都按分行渲染", () => {
+    const html = renderPage({
+      ...FULL,
+      lang: "zh-CN",
+      dispute: {
+        ...FULL.dispute!,
+        statement: "Line one\nLine two",
+        translatedStatement: "第一行\n第二行",
+      },
+    });
+
+    expect(html.split("第一行\n第二行").length - 1).toBe(1);
+    expect(html.split("Line one\nLine two").length - 1).toBe(1);
+    const section = sectionOf(html, "Dispute 说明");
+    expect(section).toContain('<p class="whitespace-pre-line">第一行\n第二行</p>');
+    const details = section.slice(section.indexOf("<details"));
+    expect(details).toContain('<p class="mt-1 whitespace-pre-line">Line one\nLine two</p>');
+  });
+
   it("Variation 显示金额、状态名与说明", () => {
     const html = renderPage(FULL);
 
