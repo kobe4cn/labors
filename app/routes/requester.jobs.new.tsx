@@ -755,6 +755,16 @@ export default function RequesterNewJobPage() {
   // 那项；初值走 fieldValue（edit 返回修改带回原选择）。loader 每次进页
   // 都下发完整列表，不记上次的选择（#1128 的代拍板）。
   const [publishAs, setPublishAs] = useState(fieldValue("onBehalfOf"));
+  // 带回的名义已不在可发布列表里（#2007：填表期间授权被撤销、403 后
+  // loader 重跑）：不静默退回「以个人名义」，下拉保留一项不可用选项并
+  // 保持选中，再提交由命令层照旧 403。每次渲染按最新列表现算，不进
+  // state。回显的 id 是不可信原值，只放进 option 的 value，不进文字。
+  const echoedOrgId = fieldValue("onBehalfOf");
+  const unavailableOrgId =
+    echoedOrgId !== "" &&
+    !organizations.some((organization) => organization.id === echoedOrgId)
+      ? echoedOrgId
+      : undefined;
   // Time Window 的 date / start（#736）：受控才能让右栏的预计公开时间随
   // 输入实时变（非受控读不到当前值）；初值仍走 fieldValue，400 回填与
   // edit 返回修改的回填不变。
@@ -881,6 +891,15 @@ export default function RequesterNewJobPage() {
       {orgAlert !== undefined && (
         <Alert tone="destructive" title={orgAlert.title}>
           {orgAlert.body}
+        </Alert>
+      )}
+      {/* 名义已不可用（#2007）：与 403 的 orgAlert 同时出现时两条都保留。 */}
+      {unavailableOrgId !== undefined && (
+        <Alert
+          tone="warning"
+          title={t(lang, "requester.postJob.publishAs.unavailable.title")}
+        >
+          {t(lang, "requester.postJob.publishAs.unavailable.body")}
         </Alert>
       )}
       {/* PC 两栏：左侧表单（≤640px），右侧汇总卡 + 付款区块；手机单栏，
@@ -1356,10 +1375,11 @@ export default function RequesterNewJobPage() {
           </Card>
           {/* 发布名义（#1128 验收 1，#1434）：默认「以个人名义」（空值），
               后面列 loader 下发的、本人有权以其名义发布的 Organization；
-              不属于任何可发布的 Organization 时（列表为空）整块不渲染。
+              不属于任何可发布的 Organization 时（列表为空）整块不渲染，
+              除非带回的名义已不可用（#2007，仍要保留那项不可用选项）。
               选项只是回显：成员关系与授权在发布时由命令层再查库把关。
               单字段区块：Field 的 label 就是标题，不另配 CardTitle。 */}
-          {organizations.length > 0 && (
+          {(organizations.length > 0 || unavailableOrgId !== undefined) && (
             <Card>
               <Field label={t(lang, "requester.postJob.publishAs.label")}>
                 {(control) => (
@@ -1377,6 +1397,16 @@ export default function RequesterNewJobPage() {
                         {organization.name}
                       </option>
                     ))}
+                    {/* 不能加 disabled：选中的 disabled 选项不会提交，
+                        表单就成了个人发布（#2007）。 */}
+                    {unavailableOrgId !== undefined && (
+                      <option value={unavailableOrgId}>
+                        {t(
+                          lang,
+                          "requester.postJob.publishAs.unavailable.option",
+                        )}
+                      </option>
+                    )}
                   </Select>
                 )}
               </Field>
