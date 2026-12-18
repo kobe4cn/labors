@@ -235,11 +235,10 @@ describe("接线：Commands 接口的每个方法都有路由调用", () => {
     expect(findUncalledCommands(commands, listAppSources().filter((entry) => isRouteSource(entry.file)), COMMAND_EXEMPTIONS)).toEqual([]);
   });
 
-  it("质保命令里只有 guaranteeWarrantyClaim（直接 Guarantee 入口由 #1337 删除）、submitWarrantyDisputeVerdict 与 confirmWarrantyDisputeVerdict（两个 Operator 入口都由 #1338 接）留在豁免名单，其余质保命令（含 #1978 起接线的 raiseWarrantyDispute）只能靠路由调用", () => {
+  it("质保命令里只有 submitWarrantyDisputeVerdict 与 confirmWarrantyDisputeVerdict（两个 Operator 入口都由 #1338 接）留在豁免名单，其余质保命令（含 #1978 起接线的 raiseWarrantyDispute）只能靠路由调用", () => {
     const commands = parseCommandNames(readFileSync(join(appDir, "auth/commands.ts"), "utf8"));
     const warrantyCommands = commands.filter((name) => /Warranty/.test(name));
     // 接口改名时质保命令会一个都筛不出来、下面的断言空过，所以先确认筛到了。
-    expect(warrantyCommands).toContain("guaranteeWarrantyClaim");
     expect(warrantyCommands).toContain("raiseWarrantyClaim");
     expect(warrantyCommands).toContain("raiseWarrantyDispute");
     expect(warrantyCommands).toContain("cancelWarrantyRepair");
@@ -249,11 +248,9 @@ describe("接线：Commands 接口的每个方法都有路由调用", () => {
     expect(
       warrantyCommands.filter((name) => Object.hasOwn(COMMAND_EXEMPTIONS, name)),
     ).toEqual([
-      "guaranteeWarrantyClaim",
       "submitWarrantyDisputeVerdict",
       "confirmWarrantyDisputeVerdict",
     ]);
-    expect(COMMAND_EXEMPTIONS.guaranteeWarrantyClaim).toBe("由 #1337 删除");
     expect(COMMAND_EXEMPTIONS.submitWarrantyDisputeVerdict).toBe("#1338");
     expect(COMMAND_EXEMPTIONS.confirmWarrantyDisputeVerdict).toBe("#1338");
   });
