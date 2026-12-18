@@ -130,7 +130,7 @@ type Row = {
   id: string;
   name: string;
   statusLabel: string;
-  expiresOn: string | null;
+  expiresLabel: string;
 };
 
 async function loadRows(
@@ -247,13 +247,13 @@ describe("/operator/workers loader：列表内容", () => {
         id: "worker-1",
         name: "Worker 1",
         statusLabel: "Not banned",
-        expiresOn: null,
+        expiresLabel: "—",
       },
       {
         id: "worker-2",
         name: "Worker 2",
         statusLabel: "Banned",
-        expiresOn: "2026-12-20",
+        expiresLabel: "2026-12-20",
       },
     ]);
     expect(JSON.stringify(rows)).not.toContain("+64210000002");
@@ -271,18 +271,18 @@ describe("/operator/workers loader：列表内容", () => {
         id: "worker-1",
         name: "Worker 1",
         statusLabel: "Not banned",
-        expiresOn: null,
+        expiresLabel: "—",
       },
       {
         id: "worker-2",
         name: "Worker 2",
         statusLabel: "Banned",
-        expiresOn: "2026-12-20",
+        expiresLabel: "2026-12-20",
       },
     ]);
   });
 
-  it("被 Ban 且无到期日：状态已被 Ban，到期日为 null（页面显示无到期日）", async () => {
+  it("被 Ban 且无到期日：状态已被 Ban，到期日列显示无到期日", async () => {
     await seedWorkers(state.repo!);
     await seedBan(state.repo!, { expiresAt: null });
 
@@ -291,7 +291,7 @@ describe("/operator/workers loader：列表内容", () => {
     const row = rows.find((candidate) => candidate.id === "worker-2");
     expect(row).toBeDefined();
     expect(row!.statusLabel).toBe("Banned");
-    expect(row!.expiresOn).toBeNull();
+    expect(row!.expiresLabel).toBe("No expiry");
   });
 
   it("Ban 已到期：读取时刻起算已不生效，状态回到未被 Ban", async () => {
@@ -306,7 +306,8 @@ describe("/operator/workers loader：列表内容", () => {
     const row = rows.find((candidate) => candidate.id === "worker-2");
     expect(row).toBeDefined();
     expect(row!.statusLabel).toBe("Not banned");
-    expect(row!.expiresOn).toBeNull();
+    // 未被 Ban 的行到期日列显示占位符，不与「无到期日」混淆。
+    expect(row!.expiresLabel).toBe("—");
   });
 
   it("有 displayName 的 Worker：行显示 displayName，不再是种子预置名", async () => {
@@ -330,8 +331,9 @@ describe("/operator/workers loader：列表内容", () => {
     expect(rows[0]!.name).toBe("工人 1");
     expect(rows[0]!.statusLabel).toBe("未被 Ban");
     expect(rows[1]!.name).toBe("工人 2");
+    expect(rows[0]!.expiresLabel).toBe("—");
     expect(rows[1]!.statusLabel).toBe("已被 Ban");
-    expect(rows[1]!.expiresOn).toBe("2026-12-20");
+    expect(rows[1]!.expiresLabel).toBe("2026-12-20");
   });
 
   it("查库次数固定：listWorkersWithBan 1 次、getUsersByIds 0 次，不随 Worker 数增长", async () => {

@@ -27,7 +27,7 @@ type Row = {
   id: string;
   name: string;
   statusLabel: string;
-  expiresOn: string | null;
+  expiresLabel: string;
 };
 
 /** 当前 Ban 的展示状态（未 Ban / 到期都是「未被 Ban」，口径同 core）。 */
@@ -38,10 +38,16 @@ function statusLabelOf(lang: Lang, ban: ActiveBan | null): string {
   return t(lang, "operator.workers.status.banned");
 }
 
-/** 到期日的显示值：无 Ban 或不设到期都是 null（页面显示「无到期日」）。 */
-function expiresOnOf(ban: ActiveBan | null): string | null {
-  if (ban === null || ban.expiresAt === null) {
-    return null;
+/**
+ * 到期日列的显示值：未被 Ban（含已到期）显示占位符「—」；被 Ban 且不设到期
+ * 显示「无到期日」；有到期日显示 Operator 定的那一天（到期时刻退 1 毫秒）。
+ */
+function expiresLabelOf(lang: Lang, ban: ActiveBan | null): string {
+  if (ban === null) {
+    return "—";
+  }
+  if (ban.expiresAt === null) {
+    return t(lang, "operator.workers.noExpiry");
   }
   return localDayKey(new Date(ban.expiresAt.getTime() - 1));
 }
@@ -57,7 +63,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     id: worker.id,
     name: userDisplayName(lang, worker.id, worker.name ?? undefined),
     statusLabel: statusLabelOf(lang, worker.ban),
-    expiresOn: expiresOnOf(worker.ban),
+    expiresLabel: expiresLabelOf(lang, worker.ban),
   }));
   return { lang, rows };
 }
@@ -85,8 +91,7 @@ export default function OperatorWorkersPage() {
     {
       key: "expires",
       header: t(lang, "operator.workers.column.expires"),
-      render: (row) =>
-        row.expiresOn ?? t(lang, "operator.workers.noExpiry"),
+      render: (row) => row.expiresLabel,
     },
   ];
 
