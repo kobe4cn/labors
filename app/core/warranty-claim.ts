@@ -479,12 +479,14 @@ export interface WarrantyClaimStore {
     },
   ): Promise<WarrantyDispute | undefined>;
   /**
-   * 条件写入质保期 Dispute 的财务确认（#1337 拆 4c-1 / 4c-2a，确认即
-   * 结案）：只在已提交且未结案、且提交人 ≠ 确认人（四眼原则，#1512 /
-   * #1608；submitted_by 为空时 <> 为 NULL、按拒处理，fail-closed）时写
-   * confirmedBy / resolvedAt 并返回更新后的 Dispute；Dispute 不存在、
-   * 还没提交、已结案或同一人确认都不写、返回 undefined（调用方转成
-   * 业务错误）。驳回结案不改 Claim、不写账本，只让 assignRepair 不再
+   * 条件写入质保期 Dispute 的财务确认（#1337 拆 4c-1 / 4c-2a / 4c-2b，
+   * 确认即结案）：只在已提交且未结案、且提交人 ≠ 确认人（四眼原则，
+   * #1512 / #1608；submitted_by 为空时 <> 为 NULL、按拒处理，
+   * fail-closed）、且裁决类型与 refund 参数一致（不带 refund 只结
+   * reject 裁决，带 refund 只结 refund 裁决，类型不符同样不写、返回
+   * undefined，4c-2b）时写 confirmedBy / resolvedAt 并返回更新后的
+   * Dispute；Dispute 不存在、还没提交、已结案或同一人确认都不写、返回
+   * undefined（调用方转成业务错误）。驳回结案不改 Claim、不写账本，只让 assignRepair 不再
    * 被这张 Dispute 拦下（#432 决定 4）。refund（4c-2a）在同一原子写入
    * 里（ADR 0005：读账本、判断、写全在这里）多做三件事：核对
    * refund.claimId 的 Claim 仍处于 refund.expected（不符抛
@@ -1165,11 +1167,12 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
             refund.cap.jobId,
           );
     // 检查与写入之间没有 await（写法同 submitDisputeVerdict）：找到
-    // 「已提交、未结案、提交人 ≠ 确认人」的 Dispute 才往下走，事件循环
-    // 不插队，内存实现里判断与写入原子；条件写入对齐 PG 的
-    // UPDATE ... WHERE submitted_at IS NOT NULL AND resolved_at IS NULL
-    // AND submitted_by <> confirmed_by（submitted_by 为空时 <> 是 NULL，
-    // 同样拒——fail-closed）。形状不对的 id 按「没有 Dispute」返回
+    // 「已提交、未结案、提交人 ≠ 确认人、裁决类型与 refund 参数一致」
+    // 的 Dispute 才往下走，事件循环不插队，内存实现里判断与写入原子；
+    // 条件写入对齐 PG 的 UPDATE ... WHERE submitted_at IS NOT NULL AND
+    // resolved_at IS NULL AND submitted_by <> confirmed_by AND
+    // verdict_kind = ...（submitted_by 为空时 <> 是 NULL，同样拒——
+    // fail-closed）。形状不对的 id 按「没有 Dispute」返回
     // undefined（写法同 transition）。
     if (!isPlausibleId(disputeId)) return undefined;
     const dispute = this.disputes.find((entry) => entry.id === disputeId);
@@ -1178,7 +1181,8 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       dispute.submittedAt === undefined ||
       dispute.resolvedAt !== undefined ||
       dispute.submittedBy === undefined ||
-      dispute.submittedBy === confirm.confirmedBy
+      dispute.submittedBy === confirm.confirmedBy ||
+      dispute.verdictKind !== (refund === undefined ? "reject" : "refund")
     ) {
       return undefined;
     }

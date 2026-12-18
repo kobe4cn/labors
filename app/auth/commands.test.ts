@@ -6223,6 +6223,52 @@ describe("质保期 Dispute 裁决命令（#1337）", () => {
     expect(confirmed.submittedBy).toBe("operator-1");
     expect(confirmed.confirmedBy).toBe("operator-2");
   });
+
+  it("财务确认自己提交的 refund 裁决：抛 DisputeSelfConfirmationError，Dispute 与账本都不变；另一位财务照常确认并写 Guarantee 两条账（验收标准 1，#1512 / #1608）", async () => {
+    const ctx = await disputedClaimCtx();
+    const finance = operatorCommands(ctx, "finance");
+    const submitted = await finance.submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "refund", amount: AMOUNT },
+    );
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      finance.confirmWarrantyDisputeVerdict(ctx.raised.id),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+    // 被拒后什么都不写：账本不多分录，退款裁决仍待确认、确认人未设
+    //（不能被自确认绕成无账结案或写账）
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    const stuck = await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id);
+    expect(stuck).toEqual(submitted);
+    expect(stuck?.resolvedAt).toBeUndefined();
+    // 提交人之外的另一位财务照常确认（种子里 operator-2 是普通运营，
+    // 这里自造第二个财务账号）
+    const confirmed = await commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "finance" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    ).confirmWarrantyDisputeVerdict(ctx.raised.id);
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-2");
+    // Guarantee 两条账：Requester 收款、原 Worker 等额 Recovery
+    const entries = await ctx.repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore.length + 2);
+    const [payout, recovery] = entries.slice(-2);
+    expect(payout).toMatchObject({
+      from: "GUARANTEE",
+      to: `REQUESTER:${USERS.requester.id}`,
+      amount: 8_000,
+      jobId: ctx.raised.jobId,
+    });
+    expect(recovery).toMatchObject({
+      from: `RECOVERY:${USERS.worker.id}`,
+      to: "GUARANTEE",
+      amount: 8_000,
+      jobId: ctx.raised.jobId,
+    });
+  });
 });
 
 describe("Dispute 裁决命令（#424）", () => {
