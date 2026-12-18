@@ -54,6 +54,7 @@ export default {
   "common.status.rejectedByRequester": "Sent back",
   "common.status.handedToOperator": "Referred to Operator for a decision",
   "common.status.disputed": "In dispute",
+  "common.status.reworkPending": "Rework pending",
   "common.status.withdrawn": "Withdrawn",
   "common.status.pendingPayment": "Awaiting payment",
   "common.status.paymentFailed": "Payment failed",

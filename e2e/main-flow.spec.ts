@@ -8629,14 +8629,18 @@ test.describe.serial("主链路", () => {
     // 被打回的徽章是「Sent back」（#1259，原 Rejected）。
     await expectJobStatus(page, disputeJobId, "Sent back");
 
-    // #1174：打回一次后 Worker 详情页时间线 6 个节点，「被打回」（done 带
-    // 时间）插在凭证步之前；还没有「已转交运营裁决」。
+    // #1174 / #1288：打回一次后 Worker 详情页时间线 7 个节点，按时间先后
+    // 是凭证 →「被打回」（done 带时间）→「返工待提交」（current）；还没有
+    //「已转交运营裁决」。
     const worker = workerPage!;
     await worker.goto(`/worker/assignments/${assignment.id}`);
     const items = worker.locator("ol li");
-    await expect(items).toHaveCount(6);
-    await expect(items.nth(2)).toContainText("Sent back");
-    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+    await expect(items).toHaveCount(7);
+    await expect(items.nth(2)).toContainText("Evidence submitted");
+    await expect(items.nth(4)).toContainText("Rework pending");
+    await expect(items.nth(4)).toHaveAttribute("aria-current", "step");
+    await expect(items.nth(3)).toContainText("Sent back");
+    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await expect(
@@ -8660,22 +8664,24 @@ test.describe.serial("主链路", () => {
     await rejectOnce("requester-1", assignment.id);
     await expectJobStatus(page, disputeJobId, "In dispute");
 
-    // #1174：第二次打回直接进 Dispute 后时间线 7 个节点，「被打回」之后
-    // 紧跟「已转交运营裁决」，两个都 done 带时间（disputedAt 与第二次
-    // rejectedAt 同一时刻）。
+    // #1174 / #1288：第二次打回直接进 Dispute 后时间线 8 个节点：重交的
+    // 凭证 →「被打回」→「已转交运营裁决」（都 done 带时间，disputedAt 与
+    // 第二次 rejectedAt 同一时刻）→「Dispute 中」（current），「已验收」
+    // 不再是 current。
     await worker.reload();
-    await expect(items).toHaveCount(7);
-    await expect(items.nth(2)).toContainText("Sent back");
-    await expect(items.nth(3)).toContainText(
+    await expect(items).toHaveCount(8);
+    await expect(items.nth(2)).toContainText("Evidence submitted");
+    await expect(items.nth(3)).toContainText("Sent back");
+    await expect(items.nth(4)).toContainText(
       "Referred to Operator for a decision",
     );
-    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
+    await expect(items.nth(4).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
-    // 原 5 个节点的 state 判法不变：disputed 的凭证步 done（重交过的那张）。
-    await expect(items.nth(4)).toContainText("Evidence submitted");
-    await expect(items.nth(5)).toContainText("Accepted");
+    await expect(items.nth(5)).toContainText("In dispute");
     await expect(items.nth(5)).toHaveAttribute("aria-current", "step");
+    await expect(items.nth(6)).toContainText("Accepted");
+    await expect(items.nth(6)).not.toHaveAttribute("aria-current", "step");
 
     // #1214：disputed（还没有 Dispute 记录）显示裁决状态卡「等待 Operator
     // 裁决」，不提前露出「终局」，发起 Dispute 表单消失（与裁决卡互斥）。
@@ -12486,8 +12492,8 @@ test.describe.serial("主链路", () => {
   // 收入页锁定中），排在 #686 收入页用例（写死锁定金额）之后才不改坏它。
   // Category 用 delivery：#384 用例已把 worker-1 的可见 Category 改成只剩
   // delivery（半径 15km），默认类目的单它抢不到；送货单的时间线只是第 2
-  // 个节点换成「Picked up」，打回节点同样插在凭证步之前，节点数与普通单
-  // 一致（#1174）。时间线排序不在本票做（并到 #1288）；用词已统一成
+  // 个节点换成「Picked up」，打回节点同样按时间先后插在凭证步之后，节点数与普通单
+  // 一致（#1174）。时间线排序已按 #1288 改成凭证 → 被打回 → 返工待提交；用词已统一成
   //「Sent back / 被打回」（#1259）：下面断言 h1 里的徽章与时间线节点同词，
   // 整页不再出现「Rejected / 已拒绝」。
   test("打回的工人侧：通知直达详情、打回理由与照片、时间线，390 宽 en/zh 截图（#1177）", async () => {
@@ -12526,8 +12532,8 @@ test.describe.serial("主链路", () => {
     // 点开直达 Assignment 详情（先标记已读再 303 跳转）。
     await expect(worker).toHaveURL(`/worker/assignments/${assignment.id}`);
 
-    // 详情页：打回理由卡片 + 打回照片真加载 + 时间线 6 个节点，「被打回」
-    // 插在凭证步之前、带时间（写法照 #1173 / #1174 用例）。
+    // 详情页：打回理由卡片 + 打回照片真加载 + 时间线 7 个节点，「被打回」
+    // 按时间先后排在凭证步之后、带时间，再是「返工待提交」（#1288）。
     await expect(
       worker.getByRole("heading", { name: "Rejection reason" }),
     ).toBeVisible();
@@ -12540,11 +12546,12 @@ test.describe.serial("主链路", () => {
       )
       .toBeGreaterThan(0);
     const items = worker.locator("ol li");
-    await expect(items).toHaveCount(6);
-    await expect(items.nth(2)).toContainText("Sent back");
-    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+    await expect(items).toHaveCount(7);
+    await expect(items.nth(3)).toContainText("Sent back");
+    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
+    await expect(items.nth(4)).toContainText("Rework pending");
 
     // 徽章与时间线节点同词（#1259）：h1 里的徽章是「Sent back」（限定在
     // h1 里，不和时间线节点互相命中），先断言它恰好一个，再断言整页没有
@@ -12594,9 +12601,10 @@ test.describe.serial("主链路", () => {
           zhPhoto.evaluate((el) => (el as HTMLImageElement).naturalWidth),
         )
         .toBeGreaterThan(0);
-      await expect(items).toHaveCount(6);
-      await expect(items.nth(2)).toContainText("被打回");
-      await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+      await expect(items).toHaveCount(7);
+      await expect(items.nth(4)).toContainText("返工待提交");
+      await expect(items.nth(3)).toContainText("被打回");
+      await expect(items.nth(3).locator("p").nth(1)).toHaveText(
         /^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}$/,
       );
       // 徽章同词（#1259）：h1 里恰好一个「被打回」，整页没有「已拒绝」。
@@ -12651,21 +12659,23 @@ test.describe.serial("主链路", () => {
       }),
     ).toHaveCount(1);
 
-    // 时间线 7 个节点：第 4 个是「已转交运营裁决」，done 带时间；en 与
+    // 时间线 8 个节点（#1288 按时间先后）：凭证 → 被打回 → 第 5 个是
+    //「已转交运营裁决」，done 带时间 → 第 6 个「Dispute 中」current；en 与
     // zh-CN 各断一次（验收标准写的是中文标签）。
     await worker.goto(`/worker/assignments/${assignment.id}`);
-    await expect(items).toHaveCount(7);
-    await expect(items.nth(3)).toContainText(
+    await expect(items).toHaveCount(8);
+    await expect(items.nth(4)).toContainText(
       "Referred to Operator for a decision",
     );
-    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
+    await expect(items.nth(4).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await switchLang(worker, "zh-CN", `/worker/assignments/${assignment.id}`);
-    await expect(items).toHaveCount(7);
-    await expect(items.nth(3)).toContainText("已转交运营裁决");
+    await expect(items).toHaveCount(8);
+    await expect(items.nth(4)).toContainText("已转交运营裁决");
+    await expect(items.nth(5)).toContainText("Dispute 中");
     await switchLang(worker, "en", `/worker/assignments/${assignment.id}`);
-    await expect(items.nth(2)).toContainText("Sent back");
+    await expect(items.nth(3)).toContainText("Sent back");
   });
   // 现场拍照输入（#411）：可见拍照 input 带 capture="environment" +
   // accept="image/*"；分两次各拍 1 张累加成 2 张（「Photos taken: 2
