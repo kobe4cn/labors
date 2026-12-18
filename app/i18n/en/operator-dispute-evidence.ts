@@ -90,6 +90,21 @@ export default {
     "Reason for the bad-faith flag",
   "operator.disputeEvidence.form.badFaith.reasonHelp":
     "Plain text, at most 500 characters, no tabs or line breaks.",
+  // Bad-faith flag card (#2174, GLOSSARY "Bad-faith Flag"): read-only
+  // history of this requester's flag / revocation events and the current
+  // state. The reason is audit-only and is never shown to the worker or the
+  // requester (#439 shows a neutral notice instead). With no records the
+  // card shows only the "Not flagged" badge and the empty text, no table.
+  "operator.disputeEvidence.section.badFaith": "Bad-faith flag",
+  "operator.disputeEvidence.badFaith.status.flagged": "Flagged",
+  "operator.disputeEvidence.badFaith.status.clear": "Not flagged",
+  "operator.disputeEvidence.badFaith.column.action": "Action",
+  "operator.disputeEvidence.badFaith.column.operator": "By",
+  "operator.disputeEvidence.badFaith.column.at": "Time",
+  "operator.disputeEvidence.badFaith.column.reason": "Reason",
+  "operator.disputeEvidence.badFaith.action.flag": "Flag",
+  "operator.disputeEvidence.badFaith.action.revoke": "Revoke",
+  "operator.disputeEvidence.badFaith.empty": "No flag or revocation records.",
   "operator.disputeEvidence.form.submit": "Submit ruling",
   "operator.disputeEvidence.form.saving": "Submitting",
   "operator.disputeEvidence.form.error.invalid_kind":

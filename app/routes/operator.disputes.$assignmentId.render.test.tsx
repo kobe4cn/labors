@@ -60,6 +60,15 @@ type LoaderData = {
   isFinance: boolean;
   /** 待财务确认的裁决是本人提交的（#1609 四眼原则）：确认入口禁用并写明原因。 */
   selfSubmitted: boolean;
+  /** Bad-faith Flag（#2174，GLOSSARY「Bad-faith Flag」）：当前状态与按发生顺序的全部事件。 */
+  badFaithActive: boolean;
+  badFaithEvents: Array<{
+    seq: number;
+    action: "flag" | "revoke";
+    operator: string | null;
+    at: string;
+    reason: string;
+  }>;
   evidence: {
     photos: Array<{ src: string }>;
     note: string;
@@ -138,6 +147,17 @@ const FULL: LoaderData = {
   },
   isFinance: false,
   selfSubmitted: false,
+  // Bad-faith Flag（#2174）：这单 Requester 有一条标记记录，当前已标记。
+  badFaithActive: true,
+  badFaithEvents: [
+    {
+      seq: 1,
+      action: "flag",
+      operator: "Operator 2",
+      at: "14 Dec, 13:30",
+      reason: "Keeps rejecting finished work to dodge payment",
+    },
+  ],
   evidence: {
     photos: [{ src: "/photos/redone-1" }, { src: "/photos/redone-2" }],
     note: "Redone as requested.",
@@ -211,6 +231,9 @@ function emptyData(lang: Lang): LoaderData {
     },
     isFinance: false,
     selfSubmitted: false,
+    // 这个 Requester 从没被标记过（#2174）：只出「未标记」与空态文案。
+    badFaithActive: false,
+    badFaithEvents: [],
     evidence: null,
     rejections: [],
     variations: [],
@@ -253,6 +276,30 @@ function escalatedData(lang: Lang): LoaderData {
       escalatedBy: "Requester 1",
       escalatedAt: "14 Dec, 16:05",
     },
+  };
+}
+
+/** 标记后又撤销（#2174）：当前未标记，记录里一条 flag 一条 revoke。 */
+function revokedFlagData(lang: Lang): LoaderData {
+  return {
+    ...emptyData(lang),
+    badFaithActive: false,
+    badFaithEvents: [
+      {
+        seq: 1,
+        action: "flag",
+        operator: "Operator 2",
+        at: "14 Dec, 13:30",
+        reason: "Keeps rejecting finished work to dodge payment",
+      },
+      {
+        seq: 2,
+        action: "revoke",
+        operator: "Operator 1",
+        at: "14 Dec, 16:05",
+        reason: "Requester showed delivery photos, flag was mistaken",
+      },
+    ],
   };
 }
 
@@ -350,12 +397,14 @@ function renderPage(data: LoaderData, actionData?: unknown): string {
 }
 
 describe("/operator/disputes/:assignmentId 渲染（en）", () => {
-  it("页首是 Job 标题，七个区块标题按 <h2> 断言，返回链接指向列表页", () => {
+  it("页首是 Job 标题，八个区块标题按 <h2> 断言，返回链接指向列表页", () => {
     const html = renderPage(FULL);
 
     expect(html).toContain(">Steam-clean lounge carpet</h1>");
     // 区块标题按元素断言，不在整页 HTML 里搜词（#1101）。
     expect(html).toContain(">Ruling status</h2>");
+    // Bad-faith Flag 卡片（#2174）：在裁决与完工证据之间，恰好一张。
+    expect(html.split(">Bad-faith flag</h2>").length - 1).toBe(1);
     expect(html).toContain(">Completion evidence</h2>");
     expect(html).toContain(">Location</h2>");
     expect(html).toContain(">Rework</h2>");
@@ -518,12 +567,16 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).not.toContain(">No variations on this assignment.<");
     expect(html).not.toContain(">No dispute record or statement yet.<");
     expect(html).not.toContain(">No messages in this assignment.<");
+    // Bad-faith Flag 有一条记录（#2174）：空态文案不出现。
+    expect(html).not.toContain(">No flag or revocation records.<");
   });
 
-  it("全空：六个空态按元素出现，没有照片、金额与消息", () => {
+  it("全空：七个空态按元素出现，没有照片、金额与消息", () => {
     const html = renderPage(emptyData("en"));
 
     expect(html).toContain(">No completion evidence submitted yet.<");
+    // Bad-faith Flag 从没被标记过（#2174）：空态文案出现，没有记录表。
+    expect(html).toContain(">No flag or revocation records.<");
     // 定位两行都没有定位：各显示一次「未提供定位」（#1523）。
     expect(html.split(">Location not provided<").length - 1).toBe(2);
     expect(html).toContain(
@@ -534,6 +587,81 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).toContain(">No messages in this assignment.<");
     expect(html).not.toContain('src="/photos/');
     expect(html).not.toContain(">$50.00<");
+  });
+
+  // #2174：Bad-faith Flag 卡片。区块断言先切出卡片范围（从它的 <h2> 到
+  // 下一个 <h2>），徽章与记录都按元素数个数，不在整页 HTML 里搜词。
+  it("Bad-faith Flag（#2174）：卡片在裁决与完工证据之间，已标记徽章恰好一次，记录表按发生顺序渲染", () => {
+    const html = renderPage(FULL);
+
+    // 卡片位置：裁决区块之后、完工证据区块之前。
+    expect(html.indexOf(">Ruling status</h2>")).toBeLessThan(
+      html.indexOf(">Bad-faith flag</h2>"),
+    );
+    expect(html.indexOf(">Bad-faith flag</h2>")).toBeLessThan(
+      html.indexOf(">Completion evidence</h2>"),
+    );
+    const section = sectionOf(html, "Bad-faith flag");
+    // 当前状态徽章：已标记，恰好一次（与记录行里的动作名 Flag 不同词）。
+    expect(section.split(">Flagged<").length - 1).toBe(1);
+    // 已标记徽章是 destructive 色调（同 disputed 的风险信号）：文字对了、
+    // 状态值传错（配色回落 neutral）也会红。
+    expect(section).toContain("bg-destructive-soft");
+    // 记录表四列的表头按 <th> 断言。
+    expect(section).toContain(">Action</th>");
+    expect(section).toContain(">By</th>");
+    expect(section).toContain(">Time</th>");
+    expect(section).toContain(">Reason</th>");
+    // 一条 flag 记录：动作、操作人、时间与理由原文各一个单元格。
+    expect(section).toContain(">Flag</td>");
+    expect(section).toContain(">Operator 2</td>");
+    expect(section).toContain(">14 Dec, 13:30</td>");
+    expect(
+      section.split(">Keeps rejecting finished work to dodge payment</td>")
+        .length - 1,
+    ).toBe(1);
+    // 记录按发生顺序：flag 行在 revoke 行之前（这里只有一条，撤销场景另测）。
+    expect(section).not.toContain(">Revoke</td>");
+    // 本票只做只读展示：卡片里没有任何表单（撤销表单在后面的子票）。
+    expect(section).not.toContain("<form");
+  });
+
+  it("Bad-faith Flag（#2174）：标记后撤销——徽章回落「Not flagged」，flag 与 revoke 两行按发生顺序排列", () => {
+    const html = renderPage(revokedFlagData("en"));
+
+    const section = sectionOf(html, "Bad-faith flag");
+    // 当前状态看最后一条事件：撤销后未标记，徽章恰好一次。
+    expect(section.split(">Not flagged<").length - 1).toBe(1);
+    expect(section).not.toContain(">Flagged<");
+    // 未标记不是风险态：没有 destructive 徽章（记录表里也没有）。
+    expect(section).not.toContain("bg-destructive-soft");
+    // 两行记录按发生顺序：flag 在前、revoke 在后（存储按 seq 升序返回）。
+    expect(section.indexOf(">Flag</td>")).toBeGreaterThan(-1);
+    expect(section.indexOf(">Revoke</td>")).toBeGreaterThan(
+      section.indexOf(">Flag</td>"),
+    );
+    expect(section).toContain(">Operator 1</td>");
+    expect(
+      section.split(">Requester showed delivery photos, flag was mistaken</td>")
+        .length - 1,
+    ).toBe(1);
+    expect(section).not.toContain("<form");
+  });
+
+  it("Bad-faith Flag（#2174）：没有记录——只出「Not flagged」徽章与空态文案，没有表格也没有表单", () => {
+    const html = renderPage(emptyData("en"));
+
+    const section = sectionOf(html, "Bad-faith flag");
+    expect(section.split(">Not flagged<").length - 1).toBe(1);
+    // 未标记不是风险态：没有 destructive 徽章。
+    expect(section).not.toContain("bg-destructive-soft");
+    // 空态文案在徽章下面，恰好一次；没有 <th>（没渲染记录表）。
+    expect(section.split(">No flag or revocation records.<").length - 1).toBe(
+      1,
+    );
+    expect(section).not.toContain("<th");
+    expect(section).not.toContain("<table");
+    expect(section).not.toContain("<form");
   });
 
   // #1523：定位区块。先断言区块标题存在且唯一，再把断言限定在区块内。
@@ -1443,6 +1571,9 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     const html = renderPage(emptyData("zh-CN"));
 
     expect(html).toContain(">裁决状态</h2>");
+    // Bad-faith Flag 卡片（#2174）：标题与空态文案用 zh-CN。
+    expect(html.split(">恶意发起标记</h2>").length - 1).toBe(1);
+    expect(html).toContain(">暂无标记与撤销记录。<");
     expect(html).toContain(">完工凭证</h2>");
     expect(html).toContain(">打回</h2>");
     expect(html).toContain(">Variation</h2>");
@@ -1462,6 +1593,37 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     expect(html).not.toContain(">还没有提交完工凭证。<");
     expect(html).toContain(">已批准<");
     expect(html).not.toContain(">Approved<");
+    // Bad-faith Flag（#2174）：zh-CN 的徽章、表头与动作名（动作名与徽章
+    // 不同词：标记 vs 已标记，各恰好一处）。
+    const flaggedSection = sectionOf(html, "恶意发起标记");
+    expect(flaggedSection.split(">已标记<").length - 1).toBe(1);
+    expect(flaggedSection).toContain(">动作</th>");
+    expect(flaggedSection).toContain(">操作人</th>");
+    expect(flaggedSection).toContain(">时间</th>");
+    expect(flaggedSection).toContain(">理由</th>");
+    expect(flaggedSection.split(">标记</td>").length - 1).toBe(1);
+    expect(flaggedSection).toContain(">Operator 2</td>");
+  });
+
+  it("Bad-faith Flag（#2174，zh-CN）：标记后撤销与没有记录的两种形态", () => {
+    const revokedSection = sectionOf(
+      renderPage(revokedFlagData("zh-CN")),
+      "恶意发起标记",
+    );
+    expect(revokedSection.split(">未标记<").length - 1).toBe(1);
+    expect(revokedSection).toContain(">撤销</td>");
+    // 理由是审计原文，不翻译。
+    expect(revokedSection).toContain(
+      ">Requester showed delivery photos, flag was mistaken</td>",
+    );
+
+    const emptySection = sectionOf(
+      renderPage(emptyData("zh-CN")),
+      "恶意发起标记",
+    );
+    expect(emptySection.split(">未标记<").length - 1).toBe(1);
+    expect(emptySection).not.toContain("<th");
+    expect(emptySection).not.toContain("<form");
   });
 
   it("财务确认入口与弹窗用 zh-CN 文案（金额仍是 NZ$）", () => {

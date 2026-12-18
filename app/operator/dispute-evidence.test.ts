@@ -154,6 +154,9 @@ describe("loadDisputeEvidence", () => {
     expect(result).toBeDefined();
     expect(result!.title).toBe("Steam-clean lounge carpet");
     expect(result!.status).toBe("disputed");
+    // Bad-faith Flag 的标记对象（#2174）：取这条 Assignment 的 requesterId
+    //（组织单就是 orgId），loader 不为此再查一次 Assignment。
+    expect(result!.requesterId).toBe("requester-1");
     // 当前完工证据是重交后的那一版（旧照片不在这里）。
     expect(result!.evidence).toEqual({
       photos: ["redone-1", "redone-2"],
