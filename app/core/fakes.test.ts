@@ -678,6 +678,25 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
     ]);
   });
 
+  // #2156 代理验收补充：绕过类型传 undefined 时，fake 和 PG 写入处的
+  // `?? null` 一样归一成 null，不存成 undefined。
+  it("recordAdditionalBonus 绕过类型传 undefined：返回值和读出的记录都是 idempotencyKey: null", async () => {
+    const repo = new InMemoryRepository();
+    const { bonus } = await repo.recordAdditionalBonus({
+      workerId: "worker-1",
+      amount: 4_500,
+      reason: "Tier: senior, weekly reward",
+      operatorId: "operator-1",
+      at: new Date("2026-01-05T08:00:00.000Z"),
+      idempotencyKey: undefined as unknown as null,
+    });
+
+    expect(bonus).toHaveProperty("idempotencyKey", null);
+    expect(await repo.listAdditionalBonuses()).toEqual([
+      expect.objectContaining({ idempotencyKey: null }),
+    ]);
+  });
+
   // recordRecoveryAction 的记账失败回滚（#1024）：注入钩子不在 port 上，
   // 契约测不了（写法同上面的 recordAdditionalBonus），PG 侧在
   // app/db/postgres-repository.test.ts 用真实故障各测各的。

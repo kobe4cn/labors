@@ -117,7 +117,12 @@ export class InMemoryLedgerStore implements LedgerRepository {
         throw new AdditionalBonusDuplicateError(idempotencyKey);
       }
     }
-    const bonus: AdditionalBonus = { ...input, id: crypto.randomUUID() };
+    // 归一成 null，与 PG 写入处的 `?? null` 一致（#2156 代理验收补充）。
+    const bonus: AdditionalBonus = {
+      ...input,
+      idempotencyKey: idempotencyKey ?? null,
+      id: crypto.randomUUID(),
+    };
     const entry: LedgerEntry = {
       ...additionalBonusLedgerEntry(bonus),
       id: crypto.randomUUID(),
