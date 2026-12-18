@@ -2549,7 +2549,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    逐笔看 metadata 里的 `ledgerEntryId`：
    - **新库里有这条分录、但没有 `gateway_refunds` 记录**：先在新库按
      「退款派发告警（#863）」一节「路径按分录定」的查询判断这条分录走哪条路径。
-     原路径：按下面第 1 类末尾的
+     原路径：先核对 Stripe 上这笔退款所在的 PaymentIntent 等于新库这单
+     `job_payments.payment_intent_id`（补录只会记在首次付款上）；不相等的
+     一律按拆分路径列为**未决项**。相等的按下面第 1 类末尾的
      步骤用补录任务补（`--ledger-entry` 填这个 `ledgerEntryId`，
      `--refund` 填退款 id `re_…`，`--amount` 填 Stripe 上实际退出的金额，
      `--refunded-at` 填 Stripe 退款时间）。部分退款（退的比分录金额少）
