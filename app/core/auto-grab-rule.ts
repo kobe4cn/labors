@@ -16,7 +16,9 @@
 // 每天上限与两单最小间隔已在筛候选时核对（#1998，ADR 0014「上限和间
 // 隔怎么算」）：同一 Worker 每成交一张就重新核对，超出的跳过、换下一
 // 位候选；只数自动成交的单（手动 Grab 没有 autoGrabbedAt，天然不计）。
-// dueRules 的接线留给 #2000。每轮批量读数据每样一次；每张 open Job 另
+// 放弃过这张 Job 的 Worker 也不再自动派（#1999，ADR 0014「放弃后回到
+// 可抢」）：他本人手动 Grab 不受限，每轮多 1 次查询。dueRules 的接线
+// 留给 #2000。每轮批量读数据每样一次；每张 open Job 另
 // 查 2 次（阶段、Requester 标记），Reliability 只对筛完剩下的候选逐个
 // 查。单张 Job 兜住异常只记日志：一条失败不拖垮同一轮的其他 Job（安全
 // 与部署约定）。
@@ -187,6 +189,22 @@ export function autoGrabRule(deps: {
         a.job.id.localeCompare(b.job.id),
     );
 
+    // 放弃过这些 Job 的 Worker（#1999）：只对 due Job 一次查出（早于
+    // due 计算的批量读不知道哪些 Job 到点，全部 open Job 的 id 会多查）。
+    // 放弃不删行，abandonedAt 有值即可，不按 status 筛。
+    const abandonedByJob = new Map<string, Set<string>>();
+    const abandoned = await deps.repo.listAbandonedWorkers(
+      due.map((d) => d.job.id),
+    );
+    for (const { jobId, workerId } of abandoned) {
+      let workers = abandonedByJob.get(jobId);
+      if (workers === undefined) {
+        workers = new Set();
+        abandonedByJob.set(jobId, workers);
+      }
+      workers.add(workerId);
+    }
+
     for (const { job, phase } of due) {
       try {
         await autoGrabJob({
@@ -198,6 +216,7 @@ export function autoGrabRule(deps: {
           job,
           phase,
           now,
+          abandonedWorkers: abandonedByJob.get(job.id) ?? new Set<string>(),
         });
       } catch (error) {
         // 单张 Job 兜住：不标记、不重试，同一轮的其他 Job 照常处理。
@@ -219,6 +238,8 @@ async function autoGrabJob(input: {
   job: Job;
   phase: JobOpenPhase | undefined;
   now: Date;
+  /** 在这张 Job 上放弃过的 Worker（#1999）：自动分配跳过，grab 不改。 */
+  abandonedWorkers: ReadonlySet<string>;
 }): Promise<void> {
   const { repo, data, job, phase, now } = input;
   // Requester 标记每张 Job 查一次，Block 与 Favorite 从同一份结果拿
@@ -231,6 +252,10 @@ async function autoGrabJob(input: {
     const workerId = rule.workerId;
     if (data.banned.has(workerId)) continue;
     if (workerId === job.requesterId) continue;
+    // 放弃过这张 Job 的不再自动派（#1999，ADR 0014「放弃后回到可抢」）：
+    // 放弃可能是想退出这张单，派回去等于没收他的放弃；手动 Grab 走
+    // grab、不经这里，不受影响。只排除在这张 Job 上放弃过的人。
+    if (input.abandonedWorkers.has(workerId)) continue;
     const profile = data.profileByUser.get(workerId);
     // 资料与 Tier 输入是两条查询、不是同一份快照（同
     // hasPriorityCandidates 的口径）：只有资料的人按零统计、没有

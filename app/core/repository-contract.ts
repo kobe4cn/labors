@@ -1482,6 +1482,71 @@ export function repositoryContract(
       ]);
     });
 
+    // #1999：放弃过（abandonedAt 有值）的 Worker 一次查出，自动分配
+    // 拿它排除。只认 abandonedAt——免责退出 / Grab 后取消（withdrawn
+    // 无 abandonedAt）不算放弃，不能一并排除。
+    it("listAbandonedWorkers 一次查出这些 Job 上放弃过的 Worker：在用的不在、免责退出的 withdrawn 不在、jobIds 之外的 Job 不串、空数组返回 []（#1999）", async () => {
+      // job1：worker-1 放弃（Job 回 open），worker-2 再 Grab 在用
+      //（同一 Job 一条放弃 + 一条在用，#629 的形状）。
+      const job1 = await repo.saveJob(newJob(1));
+      const abandoned1 = await claimOrFail(repo, job1.id, "worker-1");
+      const abandonedAt1 = new Date("2026-01-05T09:30:00.000Z");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...abandoned1, status: "withdrawn", abandonedAt: abandonedAt1 },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toEqual({
+        ...abandoned1,
+        status: "withdrawn",
+        abandonedAt: abandonedAt1,
+      });
+      await claimOrFail(repo, job1.id, "worker-2");
+
+      // job2：worker-1 免责退出（#402）：withdrawn 但没有 abandonedAt。
+      const job2 = await repo.saveJob(newJob(2));
+      const withdrawn2 = await claimOrFail(repo, job2.id, "worker-1");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...withdrawn2, status: "withdrawn" },
+          preWithoutVariations("grabbed", 0),
+          "cancelled",
+          [],
+        ),
+      ).toEqual({ ...withdrawn2, status: "withdrawn" });
+
+      // job3：worker-3 放弃，不进下面第一次查询的 jobIds，验证不串。
+      const job3 = await repo.saveJob(newJob(3));
+      const abandoned3 = await claimOrFail(repo, job3.id, "worker-3");
+      const abandonedAt3 = new Date("2026-01-05T09:31:00.000Z");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...abandoned3, status: "withdrawn", abandonedAt: abandonedAt3 },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toEqual({
+        ...abandoned3,
+        status: "withdrawn",
+        abandonedAt: abandonedAt3,
+      });
+
+      // 放弃者在结果里；同一 Job 在用的、免责退出的 withdrawn 都不在。
+      expect(await repo.listAbandonedWorkers([job1.id, job2.id])).toEqual([
+        { jobId: job1.id, workerId: "worker-1" },
+      ]);
+      // jobIds 之外的 Job 不串：job3 的放弃只随 job3 查出。
+      expect(await repo.listAbandonedWorkers([job3.id])).toEqual([
+        { jobId: job3.id, workerId: "worker-3" },
+      ]);
+      expect(await repo.listAbandonedWorkers([job2.id])).toEqual([]);
+      // 空数组直接空，不碰任何 Job。
+      expect(await repo.listAbandonedWorkers([])).toEqual([]);
+    });
+
     // #581：待付款 / 支付失败的 Job 不是 open，claimJob 一律拿不到，
     // 状态与 Assignment 都不动（对 Worker 按不存在的 Job 处理）。
     it.each(["pendingPayment", "paymentFailed"] as const)(
