@@ -557,7 +557,10 @@ const VIEW = {
   },
 };
 
-function renderPage(overrides: Partial<typeof VIEW> = {}): string {
+function renderPage(
+  overrides: Partial<typeof VIEW> = {},
+  actionData?: unknown,
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.disputes.warranty.$claimId",
@@ -572,6 +575,13 @@ function renderPage(overrides: Partial<typeof VIEW> = {}): string {
         loaderData: {
           "routes/operator.disputes.warranty.$claimId": { ...VIEW, ...overrides },
         },
+        ...(actionData === undefined
+          ? {}
+          : {
+              actionData: {
+                "routes/operator.disputes.warranty.$claimId": actionData,
+              },
+            }),
       },
     }),
   );
@@ -990,6 +1000,28 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     });
   });
 
+  it("驳回时表单仍带着金额字段（先填金额再改选驳回）：金额被忽略，驳回照常落库（#2132 代理验收补充）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ kind: "reject", amount: "10.00" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    const record = await disputeOf(claimId);
+    expect(record?.verdictKind).toBe("reject");
+    expect(record?.amountCents).toBeUndefined();
+  });
+
   it("已提交过再 POST：409，记录不变", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedWarrantyDispute();
@@ -1295,6 +1327,30 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     // 未选退款：没有金额输入框，也没有错误提示。
     expect(html).not.toContain('name="amount"');
     expect(html).not.toContain("aria-invalid");
+  });
+
+  it("action 返回 409 / 种类错误：表单顶部出冲突提示、单选组下出种类错误；键外值不出提示（#2132 代理验收补充）", () => {
+    const conflict = renderPage({}, { error: "conflict" });
+    expect(text(conflict)).toContain(
+      "This dispute has already been ruled on or resolved. Reload the page to see the current state.",
+    );
+    expect(text(conflict)).not.toContain("Choose one of the ruling options.");
+
+    const kind = renderPage({}, { error: "kind" });
+    expect(text(kind)).toContain("Choose one of the ruling options.");
+    expect(text(kind)).not.toContain("already been ruled on");
+
+    const bogus = renderPage({}, { error: "nope" });
+    expect(text(bogus)).not.toContain("Choose one of the ruling options.");
+    expect(text(bogus)).not.toContain("already been ruled on");
+  });
+
+  it("zh-CN：表单标题、两个选项与提交按钮用中文（#2132 代理验收补充）", () => {
+    const html = renderPage({ lang: "zh-CN" });
+    expect(html).toContain(">裁决</legend>");
+    expect(html).toContain("<span>退款</span>");
+    expect(html).toContain("<span>驳回</span>");
+    expect(html).toContain(">提交裁决</button>");
   });
 
   it("待财务确认 / 已结案：表单不再出现", () => {
