@@ -60,6 +60,8 @@
 //   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
 //   Worker 返修，同走 warrantyClaims 参数）/ cancelWarrantyRepair（#758，
 //   取消还没提交的另派返修单，同走 warrantyClaims 参数）/
+//   confirmWarrantyDisputeVerdict（#1337 拆 4c-1，确认质保期 Dispute 的
+//   裁决即结案，同走 warrantyClaims 参数）/
 //   confirmDisputeVerdict（#424，同走 disputes 参数）/
 //   listRecoveries / writeOffRecovery / collectRecovery /
 //   markRecoveryCollecting（#1025，Recovery 处理，ADR 0012）——这些资金命令只有
@@ -109,7 +111,8 @@
 // - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim +
 //   #458 assignWarrantyRepair + #459 submitAssignedWarrantyRepair + #758
 //   cancelWarrantyRepair + #1334 raiseWarrantyDispute + #1337
-//   submitWarrantyDisputeVerdict，最后这个普通运营与财务都能调）走
+//   submitWarrantyDisputeVerdict（普通运营与财务都能调）+ #1337 拆 4c-1
+//   confirmWarrantyDisputeVerdict（只有财务能调））走
 //   第四个参数 warrantyClaims（服务端从
 //   getServerWarrantyClaims() 拿）：
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
@@ -508,6 +511,15 @@ export interface Commands {
     claimId: string,
     input: { kind: "refund" | "reject"; amount?: unknown },
   ): Promise<WarrantyDispute>;
+  /**
+   * 财务 Operator 确认质保期 Dispute 的裁决（#1337 拆 4c-1）：确认即
+   * 结案，只写 confirmedBy / resolvedAt、不改 Claim 状态、不写账本。
+   * 只有财务能调（ADR 0006）；四眼原则在 core 门面与存储层自己判断，
+   * 同一人（含提交人不明的记录）确认抛 core 的
+   * DisputeSelfConfirmationError 原样透传，没提交 / 已结案 / refund
+   * 裁决抛 WarrantyDisputeConfirmStateError 原样透传。
+   */
+  confirmWarrantyDisputeVerdict(claimId: string): Promise<WarrantyDispute>;
   /**
    * Operator 提交 Dispute 裁决（#424，#22 决定 2A）：general 和 finance
    * 都能调；kind 为 payWorker / refundRequester / split 时走资金类裁决
@@ -1755,6 +1767,16 @@ export function commandsFor(
         throw new DisputeVerdictError("kind must be either refund or reject");
       }
       return facade.submitDisputeVerdict(user.id, claimId, { kind, amount });
+    },
+    async confirmWarrantyDisputeVerdict(claimId) {
+      // 只有财务能确认（确认即结案，归财务，ADR 0006）：先挡角色 / 权限，
+      // 再看 warrantyClaims 有没有接，最后进 core。四眼原则（#1512，
+      // #1608：确认人不能是提交人）在 core 的门面和存储层自己判断，这
+      // 层不读记录、不重复检查；DisputeSelfConfirmationError /
+      // WarrantyDisputeConfirmStateError 原样抛出（#1338 的路由按
+      // error.name 映射 403 / 状态提示）。
+      denyIfNotFinance();
+      return denyIfNoWarrantyClaims().confirmDisputeVerdict(user.id, claimId);
     },
     async submitDisputeVerdict(assignmentId, input) {
       // 两种 Operator 权限都能提交（#22 决定 2A）。denyIfNoDisputes 在

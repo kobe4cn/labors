@@ -12,6 +12,10 @@
 import { localDayKey } from "../i18n/datetime";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
+// 与 dispute.ts 相互导入（那边用本模块的 MAX_CLAIM_DESCRIPTION_LENGTH）：
+// ESM 循环里两边都只在函数体内引用对方的绑定，不在模块顶层（extends、
+// 顶层 instanceof）用，运行时没问题（#1337 拆 4c-1 的四眼错误复用它）。
+import { DisputeSelfConfirmationError } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import { isPlausibleId } from "./ids";
 import type { Cents } from "./money";
@@ -459,6 +463,23 @@ export interface WarrantyClaimStore {
       submittedBy: string;
       submittedAt: Date;
     },
+  ): Promise<WarrantyDispute | undefined>;
+  /**
+   * 条件写入质保期 Dispute 的财务确认（#1337 拆 4c-1，确认即结案）：
+   * 只在已提交且未结案、且提交人 ≠ 确认人（四眼原则，#1512 / #1608；
+   * submitted_by 为空时 <> 为 NULL、按拒处理，fail-closed）时写
+   * confirmedBy / resolvedAt 并返回更新后的 Dispute；Dispute 不存在、
+   * 还没提交、已结案或同一人确认都不写、返回 undefined（调用方转成
+   * 业务错误）。不改 Claim / Assignment 的状态、不写账本——驳回结案
+   * 只让 assignRepair 不再被这张 Dispute 拦下（#432 决定 4）。refund
+   * 裁决的确认还要写 Guarantee 两条账与 Recovery 事件（下一张子票）：
+   * refund 参数给那张票预留，本票的调用方（门面）对 refund 裁决先拒，
+   * 走不到存储层。
+   */
+  confirmDispute(
+    disputeId: string,
+    confirm: { confirmedBy: string; resolvedAt: Date },
+    refund?: { cap: GuaranteeCap },
   ): Promise<WarrantyDispute | undefined>;
 }
 
@@ -1101,6 +1122,36 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     dispute.submittedAt = new Date(verdict.submittedAt);
     return copyDispute(dispute);
   }
+
+  async confirmDispute(
+    disputeId: string,
+    confirm: { confirmedBy: string; resolvedAt: Date },
+    // refund 参数（下一张子票实现退款路径）本票不会有人传：门面对
+    // refund 裁决先拒，走不到存储层。
+    _refund?: { cap: GuaranteeCap },
+  ): Promise<WarrantyDispute | undefined> {
+    // 检查与写入之间没有 await（写法同 submitDisputeVerdict）：找到
+    // 「已提交、未结案、提交人 ≠ 确认人」的 Dispute 后直接改可写列，
+    // 事件循环不插队，内存实现里判断与写入原子；条件写入对齐 PG 的
+    // UPDATE ... WHERE submitted_at IS NOT NULL AND resolved_at IS NULL
+    // AND submitted_by <> confirmed_by（submitted_by 为空时 <> 是 NULL，
+    // 同样拒——fail-closed）。形状不对的 id 按「没有 Dispute」返回
+    // undefined（写法同 transition）。
+    if (!isPlausibleId(disputeId)) return undefined;
+    const dispute = this.disputes.find((entry) => entry.id === disputeId);
+    if (
+      dispute === undefined ||
+      dispute.submittedAt === undefined ||
+      dispute.resolvedAt !== undefined ||
+      dispute.submittedBy === undefined ||
+      dispute.submittedBy === confirm.confirmedBy
+    ) {
+      return undefined;
+    }
+    dispute.confirmedBy = confirm.confirmedBy;
+    dispute.resolvedAt = new Date(confirm.resolvedAt);
+    return copyDispute(dispute);
+  }
 }
 
 function copyClaim(claim: WarrantyClaim): WarrantyClaim {
@@ -1180,6 +1231,22 @@ export class WarrantyDisputeVerdictStateError extends Error {
       `warranty dispute ${claimId} does not allow submitting a verdict: ${reason}`,
     );
     this.name = "WarrantyDisputeVerdictStateError";
+  }
+}
+
+/**
+ * 质保期 Dispute 当前状态不允许财务确认（#1337 拆 4c-1）：没有 Dispute、
+ * 还没提交裁决（submittedAt 未设）或已结案（resolvedAt 已设，GLOSSARY
+ * 「Dispute」：结案 = 财务确认）；退款裁决的确认在下一张子票接上
+ * Guarantee 两条账之前也用这个错误先拒。消息固定写 "confirming a
+ * verdict"，不要复用 WarrantyDisputeVerdictStateError（写法同它）。
+ */
+export class WarrantyDisputeConfirmStateError extends Error {
+  constructor(claimId: string, reason: string) {
+    super(
+      `warranty dispute ${claimId} does not allow confirming a verdict: ${reason}`,
+    );
+    this.name = "WarrantyDisputeConfirmStateError";
   }
 }
 
@@ -1454,6 +1521,21 @@ export interface WarrantyClaims {
     operatorId: string,
     claimId: string,
     input: { kind: WarrantyDisputeVerdictKind; amount?: unknown },
+  ): Promise<WarrantyDispute>;
+  /**
+   * 财务 Operator 确认质保期 Dispute 的裁决（#1337 拆 4c-1，四眼原则
+   * #1512 / #1608：确认人不能是提交人本人）。确认即结案：只写
+   * confirmedBy / resolvedAt，不改 Claim 状态、不写账本；驳回裁决结案
+   * 后 assignRepair 不再被这张 Dispute 拦下（#432 决定 4）。refund 裁决
+   * 的确认要同时写 Guarantee 两条账，下一张子票才接上，本票先按状态
+   * 错误拒（Dispute 与账本都不动）。Claim 不存在或 claimId 形状不对抛
+   * WarrantyClaimAccessError（不暴露是否存在）；没有 Dispute、还没
+   * 提交或已结案抛 WarrantyDisputeConfirmStateError；同一人（含提交人
+   * 不明的记录）抛 DisputeSelfConfirmationError。
+   */
+  confirmDisputeVerdict(
+    operatorId: string,
+    claimId: string,
   ): Promise<WarrantyDispute>;
   /** 原 Worker 接受 Claim：open → accepted。 */
   accept(workerId: string, claimId: string): Promise<WarrantyClaim>;
@@ -1815,6 +1897,73 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         );
       }
       return updated;
+    },
+
+    async confirmDisputeVerdict(operatorId, claimId) {
+      // claimId 是不可信输入：形状不合法（含非字符串，如 Symbol——拼进
+      // 错误消息的模板字符串会抛 TypeError）直接按 not found 拒（写法同
+      // submitDisputeVerdict）；Operator 只按 id 读，不存在时一样用
+      // AccessError 拒（不向调用方暴露 id 是否存在）。
+      if (!isPlausibleId(claimId)) {
+        throw new WarrantyClaimAccessError("claim", "<invalid>");
+      }
+      const claim = await store.get(claimId);
+      if (claim === undefined) {
+        throw new WarrantyClaimAccessError("claim", claimId);
+      }
+      // 只有「已提交、未结案」的 Dispute 能确认（#1337 拆 4c-1）：状态
+      // 检查在写库之前完成，这里只做前置提示，权威判定在 store 的条件
+      // 写入里（并发下另一名财务先确认时由存储层拦下）。
+      const dispute = await store.getDisputeByClaim(claimId);
+      if (dispute === undefined) {
+        throw new WarrantyDisputeConfirmStateError(claimId, "has no dispute");
+      }
+      if (dispute.resolvedAt !== undefined) {
+        throw new WarrantyDisputeConfirmStateError(claimId, "already resolved");
+      }
+      if (dispute.submittedAt === undefined) {
+        throw new WarrantyDisputeConfirmStateError(
+          claimId,
+          "has no submitted verdict",
+        );
+      }
+      // 退款裁决的确认要先写 Guarantee 两条账与 Recovery 事件（下一张
+      // 子票接上）：本票 fail-closed 先拒，Dispute 与账本都不动。
+      if (dispute.verdictKind === "refund") {
+        throw new WarrantyDisputeConfirmStateError(
+          claimId,
+          "refund verdict confirmation lands in the follow-up ticket",
+        );
+      }
+      // 四眼原则（#1512，#1608）快速检查：确认人不能是提交人，提交人不
+      // 明（submittedBy 为空）也拒（fail-closed）。这里按刚读到的记录
+      // 省掉后面的条件写入；权威判断在存储层的原子操作里，记录是旧快照
+      // 时由下面的重读分支兜住（写法同 dispute.ts 的 confirmVerdict）。
+      if (
+        dispute.submittedBy === undefined ||
+        dispute.submittedBy === operatorId
+      ) {
+        throw new DisputeSelfConfirmationError(claimId);
+      }
+      const confirmed = await store.confirmDispute(dispute.id, {
+        confirmedBy: operatorId,
+        resolvedAt: clock.now(),
+      });
+      if (confirmed === undefined) {
+        // 存储层拒绝：已结案（终局）、还没提交、并发下同时确认，或四眼
+        // 原则。最后一种只有读到的记录是旧快照时才会走到这里（上面的
+        // 快速检查已经放行），重读一次区分——路由按 error.name 把它和
+        // 「状态不允许」分开映射，不能笼统抛状态错误。
+        const latest = await store.getDisputeByClaim(claimId);
+        if (latest?.submittedBy === operatorId) {
+          throw new DisputeSelfConfirmationError(claimId);
+        }
+        throw new WarrantyDisputeConfirmStateError(
+          claimId,
+          "verdict is not pending confirmation (concurrently submitted or resolved)",
+        );
+      }
+      return confirmed;
     },
 
     async accept(workerId, claimId) {
