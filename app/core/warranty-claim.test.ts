@@ -1156,7 +1156,7 @@ describe("质保期 Dispute 裁决（Operator 提交 refund / reject，#1337）"
   });
 });
 
-describe("质保期 Dispute 财务确认（驳回裁决结案，四眼原则，#1337 拆 4c-1）", () => {
+describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼原则，#1337 拆 4c-1 / 4c-2a）", () => {
   /** refused 的 Claim 已发起质保期 Dispute 且被 operator-1 提交了 reject 裁决。 */
   async function rejectedVerdictCtx() {
     const ctx = await refusedClaim();
@@ -1258,20 +1258,132 @@ describe("质保期 Dispute 财务确认（驳回裁决结案，四眼原则，#
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(confirmed);
   });
 
-  it("退款裁决的确认先拒（Guarantee 两条账下一张子票接）：抛 WarrantyDisputeConfirmStateError，Dispute 与账本都不动（验收标准 1）", async () => {
+  /** refused 的 Claim 已发起质保期 Dispute 且被 operator-1 提交了 refund 裁决（80.00 = 8_000 分）。 */
+  async function refundVerdictCtx() {
     const ctx = await openDisputeCtx();
     const submitted = await ctx.claims.submitDisputeVerdict(
       "operator-1",
       ctx.raised.id,
       { kind: "refund", amount: "80.00" },
     );
-    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    return { ...ctx, submitted };
+  }
+
+  it("财务确认 refund 裁决：Claim 变 guaranteed，同一写入写 Guarantee 两条账与一条 Recovery 事件，Dispute 记下确认（验收标准 1）", async () => {
+    const ctx = await refundVerdictCtx();
+    const ledgerBefore = (await ctx.repo.listLedgerEntries()).length;
+    ctx.clock.advance(60_000);
+    const at = ctx.clock.now();
+
+    const confirmed = await ctx.claims.confirmDisputeVerdict(
+      "operator-2",
+      ctx.raised.id,
+    );
+
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-2");
+    expect(confirmed.resolvedAt).toEqual(at);
+    // Claim 结成 guaranteed；refused 已有的 respondedAt 不被覆盖
+    const claim = await ctx.store.get(ctx.raised.id);
+    expect(claim?.status).toBe("guaranteed");
+    expect(claim?.respondedAt).toEqual(NOW);
+    // 两条账逐条：金额 = 提交裁决时的 amountCents（8_000 分），不是
+    // 确认时重新解析的值
+    const entries = await ctx.repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    const [payout, recovery] = entries.slice(-2);
+    expect(payout).toMatchObject({
+      at,
+      from: "GUARANTEE",
+      to: "REQUESTER:r1",
+      amount: 8_000,
+      jobId: ctx.raised.jobId,
+    });
+    expect(payout.memo).toContain(ctx.raised.id);
+    expect(payout.memo).toContain("operator-2");
+    expect(recovery).toMatchObject({
+      at,
+      from: "RECOVERY:w1",
+      to: "GUARANTEE",
+      amount: 8_000,
+      jobId: ctx.raised.jobId,
+    });
+    expect(recovery.memo).toContain(ctx.raised.id);
+    // 恰好一条 Recovery 事件：cause = 确认前的状态 refused，记在原 Worker 头上
+    expect(await ctx.store.recoveryEventsForWorker("w1")).toEqual([
+      {
+        claimId: ctx.raised.id,
+        workerId: "w1",
+        cause: "refused",
+        source: "guarantee",
+        at,
+      },
+    ]);
+    expect(await ctx.store.recoveryEventsForWorker("w2")).toEqual([]);
+  });
+
+  it("财务确认 refund 超过该 Job 剩余额度：GuaranteeAmountError，Dispute 不结案、账本不变（验收标准 1）", async () => {
+    const ctx = await refusedClaim();
+    // 同一 Job 的第一张 Claim 先直接赔 60.00（上限 10_000 = Job 价格），
+    // 剩 40.00；guaranteed 不算未结，同一 Assignment 可以再开第二张
+    await ctx.claims.guarantee("operator-3", ctx.raised.id, "60.00");
+    const second = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await ctx.claims.refuse("w1", second.id);
+    await ctx.claims.raiseDispute("r1", second.id, {
+      statement: { text: "Refused again.", lang: "en" },
+      photos: [],
+    });
+    await ctx.claims.submitDisputeVerdict("operator-1", second.id, {
+      kind: "refund",
+      amount: "50.00",
+    });
+    const ledgerAfterFirst = await ctx.repo.listLedgerEntries();
+    const disputeBefore = await ctx.store.getDisputeByClaim(second.id);
+
+    await expect(
+      ctx.claims.confirmDisputeVerdict("operator-2", second.id),
+    ).rejects.toThrow(GuaranteeAmountError);
+    // Dispute 仍未结案，账本只有第一次赔付的两条
+    expect(await ctx.store.getDisputeByClaim(second.id)).toEqual(disputeBefore);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterFirst);
+    expect(await ctx.store.recoveryEventsForWorker("w1")).toHaveLength(1);
+  });
+
+  it("Claim 已被直接赔付（guaranteed）后再确认同一 Claim 的 refund 裁决：WarrantyClaimStateError，Dispute 不结案、账本不变（验收标准 2）", async () => {
+    const ctx = await refundVerdictCtx();
+    // 裁决不改 Claim 状态，确认之前 Operator 仍能按 guarantee 直接赔付：
+    // Claim 变 guaranteed，退款确认的前置状态没了（门面快速检查拦下）
+    await ctx.claims.guarantee("operator-3", ctx.raised.id, "80.00");
+    const ledgerAfterPayout = await ctx.repo.listLedgerEntries();
+    const disputeBefore = await ctx.store.getDisputeByClaim(ctx.raised.id);
 
     await expect(
       ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
-    ).rejects.toThrow(WarrantyDisputeConfirmStateError);
-    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(submitted);
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(
+      disputeBefore,
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterPayout);
+  });
+
+  it("refund 确认写账失败：Dispute 与 Claim 都还原，账本与 Recovery 事件不留（写法照 guarantee 的写账失败用例）", async () => {
+    const ctx = await refundVerdictCtx();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    ctx.repo.failNextLedgerAppend();
+
+    await expect(
+      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+    ).rejects.toThrow(/ledger append failed/);
+
+    const dispute = await ctx.store.getDisputeByClaim(ctx.raised.id);
+    expect(dispute?.confirmedBy).toBeUndefined();
+    expect(dispute?.resolvedAt).toBeUndefined();
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.store.recoveryEventsForWorker("w1")).toEqual([]);
   });
 
   it("同一 Operator 确认自己提交的裁决：抛 DisputeSelfConfirmationError，账本不动；另一位 Operator 确认放行（验收标准 2）", async () => {

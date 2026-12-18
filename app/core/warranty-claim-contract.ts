@@ -2653,5 +2653,174 @@ export function warrantyClaimStoreContract(
         }),
       ).resolves.toBeUndefined();
     });
+
+    // ---- 退款裁决的财务确认（#1337 拆 4c-2a）：结案 + Claim 流转 +
+    // 两条账 + Recovery 事件在同一原子写入里 ----
+
+    /** 已提交 refund 裁决（5_000 分）的 Dispute 和它的 refused Claim（refund 用例的公共起点）。 */
+    async function refundVerdictFor(assignmentId: string) {
+      const claim = await refusedClaim(assignmentId);
+      const dispute = await store.insertDispute(newDispute(claim));
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "refund",
+        amountCents: 5_000,
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      return { claim, dispute };
+    }
+
+    /** refund 确认要写的两条账：金额 5_000 分（写法照门面 guarantee 的同一对）。 */
+    function refundEntriesFor(claim: WarrantyClaim): NewLedgerEntry[] {
+      return [
+        {
+          at: DISPUTE_RESOLVED_AT,
+          from: "GUARANTEE",
+          to: `REQUESTER:${claim.requesterId}`,
+          amount: 5_000,
+          jobId: claim.jobId,
+          memo: `Guarantee payout for warranty claim ${claim.id} by operator operator-2`,
+        },
+        {
+          at: DISPUTE_RESOLVED_AT,
+          from: `RECOVERY:${claim.workerId}`,
+          to: "GUARANTEE",
+          amount: 5_000,
+          jobId: claim.jobId,
+          memo: `Recovery for warranty claim ${claim.id}`,
+        },
+      ];
+    }
+
+    it("confirmDispute 带 refund：同一写入里 Dispute 结案、Claim 变 guaranteed、插 Guarantee 两条账、落一条 Recovery 事件", async () => {
+      const { claim, dispute } = await refundVerdictFor("assignment-1");
+      const ledgerBefore = await handle.ledger();
+
+      const confirmed = await store.confirmDispute(
+        dispute.id,
+        { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+        {
+          claimId: claim.id,
+          expected: ["refused", "timedOut"],
+          update: { status: "guaranteed" },
+          entries: refundEntriesFor(claim),
+          cap: { jobId: claim.jobId, limit: 10_000 },
+          recoveryEvent: {
+            cause: "refused",
+            source: "guarantee",
+            at: DISPUTE_RESOLVED_AT,
+          },
+        },
+      );
+
+      expect(confirmed).toEqual({
+        ...dispute,
+        verdictKind: "refund",
+        amountCents: 5_000,
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+        confirmedBy: "operator-2",
+        resolvedAt: DISPUTE_RESOLVED_AT,
+      });
+      // Claim 在同一写入里流转成 guaranteed
+      expect((await store.get(claim.id))?.status).toBe("guaranteed");
+      // 恰好多出两条账（from / to / 金额逐条）
+      const ledger = await handle.ledger();
+      expect(ledger).toHaveLength(ledgerBefore.length + 2);
+      expect(ledger.slice(-2)).toEqual([
+        expect.objectContaining({
+          at: DISPUTE_RESOLVED_AT,
+          from: "GUARANTEE",
+          to: `REQUESTER:${claim.requesterId}`,
+          amount: 5_000,
+          jobId: claim.jobId,
+        }),
+        expect.objectContaining({
+          at: DISPUTE_RESOLVED_AT,
+          from: `RECOVERY:${claim.workerId}`,
+          to: "GUARANTEE",
+          amount: 5_000,
+          jobId: claim.jobId,
+        }),
+      ]);
+      // 恰好一条 Recovery 事件：workerId 是该 Claim 自己的原 Worker
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([
+        {
+          claimId: claim.id,
+          workerId: claim.workerId,
+          cause: "refused",
+          source: "guarantee",
+          at: DISPUTE_RESOLVED_AT,
+        },
+      ]);
+    });
+
+    it("confirmDispute 带 refund：Claim 不在 expected 里抛 WarrantyClaimStateError（直接调 store 的原子核对），Dispute 不结案、账本与事件都不动", async () => {
+      // 契约账本按 assignment 隔离：成功用例在 assignment-1，这里用
+      // assignment-2（同一 Job 已有 Guarantee 分录会占额度）
+      const { claim, dispute } = await refundVerdictFor("assignment-2");
+      const ledgerBefore = await handle.ledger();
+
+      // 绕过门面直接调 store（权威路径）：expected 只收 timedOut，
+      // refused 的 Claim 条件 UPDATE 不命中，必须抛错回滚——返回
+      // undefined 会把 Dispute 的结案一起提交掉
+      await expect(
+        store.confirmDispute(
+          dispute.id,
+          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          {
+            claimId: claim.id,
+            expected: ["timedOut"],
+            update: { status: "guaranteed" },
+            entries: refundEntriesFor(claim),
+            cap: { jobId: claim.jobId, limit: 10_000 },
+            recoveryEvent: {
+              cause: "refused",
+              source: "guarantee",
+              at: DISPUTE_RESOLVED_AT,
+            },
+          },
+        ),
+      ).rejects.toThrow(WarrantyClaimStateError);
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+    });
+
+    it("confirmDispute 带 refund：超过同一 Job 的 Guarantee 累计上限抛 GuaranteeAmountError，Dispute 不结案、账本不动", async () => {
+      const { claim, dispute } = await refundVerdictFor("assignment-2");
+      const ledgerBefore = await handle.ledger();
+
+      await expect(
+        store.confirmDispute(
+          dispute.id,
+          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          {
+            claimId: claim.id,
+            expected: ["refused", "timedOut"],
+            update: { status: "guaranteed" },
+            entries: refundEntriesFor(claim).map((entry) => ({
+              ...entry,
+              amount: 6_000,
+            })),
+            cap: { jobId: claim.jobId, limit: 5_000 },
+            recoveryEvent: {
+              cause: "refused",
+              source: "guarantee",
+              at: DISPUTE_RESOLVED_AT,
+            },
+          },
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+    });
   });
 }

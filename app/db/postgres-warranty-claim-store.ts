@@ -32,6 +32,7 @@ import {
   type WarrantyClaimStatus,
   type WarrantyClaimStore,
   type WarrantyClaimUpdate,
+  type ConfirmDisputeRefund,
   type WarrantyDispute,
   type WarrantyDisputeVerdictKind,
   type WarrantyRecoveryEvent,
@@ -1013,24 +1014,28 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
   }
 
-  // 条件写入财务确认（#1337 拆 4c-1，确认即结案）：单条 UPDATE 只在已
-  // 提交、未结案且提交人 ≠ 确认人时命中（submitted_at IS NOT NULL、
+  // 条件写入财务确认（#1337 拆 4c-1 / 4c-2a，确认即结案）：单条 UPDATE
+  // 只在已提交、未结案且提交人 ≠ 确认人时命中（submitted_at IS NOT NULL、
   // resolved_at IS NULL、submitted_by <> confirmed_by——submitted_by 为
   // NULL 时 <> 是 NULL、同样 0 行，fail-closed）。并发下第二个确认先在
   // Assignment 行锁上排队，放行后重判条件得 0 行，按 undefined 返回。
-  // 只写确认留痕：不动 Claim / Assignment、不写账本（写法同 submit 时
-  // 的注释：形状不对的 id 不碰数据库；refund 参数给下一张子票预留，
-  // 本票门面对 refund 裁决先拒，不会带进来）。
+  // 驳回结案只写确认留痕：不动 Claim / Assignment、不写账本（形状不对
+  // 的 id 不碰数据库，写法同 submit 时的注释）。refund（4c-2a）在 Dispute
+  // 结案的同一个事务里（写法同 transitionWithEntries）：条件 UPDATE
+  // Claim——0 行抛 WarrantyClaimStateError 让事务回滚（直接 return
+  // undefined 会把前面的结案一起提交）；判累计上限，超了抛
+  // GuaranteeAmountError；插 Guarantee 两条账；落 Recovery 事件。
   async confirmDispute(
     disputeId: string,
     confirm: { confirmedBy: string; resolvedAt: Date },
-    _refund?: { cap: GuaranteeCap },
+    refund?: ConfirmDisputeRefund,
   ): Promise<WarrantyDispute | undefined> {
     if (!isPlausibleId(disputeId)) return undefined;
     return this.db.transaction(async (tx) => {
       // 先锁 Claim 对应的 Assignment 行（照 transitionWithEntries）：
-      // 结案放行另派（assignRepair 也锁这行）与并发确认在同一把锁上
-      // 排队，谁先到谁先结案，后到的重判条件拿 0 行。
+      // 结案放行另派（assignRepair 也锁这行）、直接赔付
+      //（transitionWithEntries）与并发确认在同一把锁上排队，谁先到谁
+      // 先改，后到的重判条件拿 0 行。
       const disputeRows = await tx
         .select({ assignmentId: schema.warrantyDisputes.assignmentId })
         .from(schema.warrantyDisputes)
@@ -1056,7 +1061,56 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
           ),
         )
         .returning();
-      return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+      if (rows[0] === undefined) return undefined;
+      if (refund === undefined) {
+        return disputeFromRow(rows[0]);
+      }
+      // 同一事务、同一把 Assignment 行锁内（退款确认与直接赔付互相
+      // 排队）：条件 UPDATE Claim，状态不符（含已被并发先赔付）0 行——
+      // 抛错回滚整个事务，Dispute 的结案一并撤销。
+      const claimRows = await tx
+        .update(schema.warrantyClaims)
+        .set(columnsOf(refund.update))
+        .where(
+          and(
+            eq(schema.warrantyClaims.id, refund.claimId),
+            inArray(schema.warrantyClaims.status, [...refund.expected]),
+          ),
+        )
+        .returning();
+      if (claimRows[0] === undefined) {
+        throw new WarrantyClaimStateError(
+          refund.claimId,
+          `confirming a refund needs the claim in ${refund.expected.join(" / ")}`,
+        );
+      }
+      // 仍在同一事务、同一把锁内：READ COMMITTED 每条语句取新快照，
+      // sum 读到先提交事务已落的账与返修单。已赔 / 已出资 + 进行中返修
+      // 占用 + 本次 ≤ 上限，超了抛，事务回滚、Dispute 不结案（#421 /
+      // #458，ADR 0005）。
+      const occupied = await guaranteeOccupiedForJob(tx, refund.cap.jobId);
+      if (
+        occupied + guaranteePaidForJob(refund.entries, refund.cap.jobId) >
+        refund.cap.limit
+      ) {
+        throw new GuaranteeAmountError(
+          `job ${refund.cap.jobId} already paid ${occupied} cents; this payout would exceed the per-job cap ${refund.cap.limit}`,
+        );
+      }
+      for (const entry of refund.entries) {
+        await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+      }
+      // Recovery 事件与状态、账本同一事务：走到这里说明 Claim 条件
+      // UPDATE 与 cap 检查都已通过；抛错 / 返回 undefined 的路径不经过
+      // 这里。workerId 取 Claim RETURNING 行（该 Claim 自己的原 Worker）。
+      await tx.insert(schema.warrantyRecoveryEvents).values({
+        claimId: refund.claimId,
+        workerId: claimRows[0].workerId,
+        cause: refund.recoveryEvent.cause,
+        source: refund.recoveryEvent.source,
+        at: refund.recoveryEvent.at,
+      });
+      return disputeFromRow(rows[0]);
     });
   }
 }
