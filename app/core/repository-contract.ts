@@ -1808,6 +1808,63 @@ export function repositoryContract(
       expect(await repo.listAssignments()).toEqual([claimed]);
     });
 
+    it("claimJob 对被 Ban 的 Worker 先报 banned，再看价格变动（#1962 顺序：open → banned → priceChanged）", async () => {
+      await repo.createUser({
+        id: "worker-1",
+        phone: "+64211234581",
+        role: "worker",
+      });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      // 传入与当前价格不等的 expectedPrice：两种拒绝都满足时，应报 banned。
+      const rejection = await repo
+        .claimJob(job.id, "worker-1", GRABBED_AT, undefined, job.price + 1)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("banned");
+      }
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+    });
+
+    it("claimJob 在 Job 已不是 open 时，被 Ban 的 Worker 也照旧返回 undefined（#1962 顺序：open 在 banned 之前）", async () => {
+      await repo.createUser({
+        id: "worker-1",
+        phone: "+64211234581",
+        role: "worker",
+      });
+      const job = await repo.saveJob(newJob(1));
+      const other = await claimOrFail(repo, job.id, "worker-2");
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      expect(
+        await repo.claimJob(job.id, "worker-1", GRABBED_AT),
+      ).toBeUndefined();
+      expect(await repo.listAssignments()).toEqual([other]);
+    });
+
     it("transitionAssignment 期望状态不符或 id 不存在返回 undefined；成功时整体覆盖", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");
