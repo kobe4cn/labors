@@ -13,6 +13,7 @@ import type {
 import {
   GuaranteeAmountError,
   WarrantyClaimAlreadyOpenError,
+  WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
 } from "./warranty-claim";
 import { allMaliciousStrings, nonStrings } from "../test/malicious-inputs";
@@ -2026,8 +2027,24 @@ export function warrantyClaimStoreContract(
 
     // ---- 质保期 Dispute（#1334）----
 
+    /**
+     * 把 Claim 推到 refused（#1981）：Dispute 只能对 refused / timedOut 的
+     * Claim 发起（验收标准 1），Dispute 一节的 fixture 一律从这里起步。
+     */
+    async function refusedClaim(assignmentId: string): Promise<WarrantyClaim> {
+      const claim = await store.insert(newClaim(assignmentId));
+      const refused = await store.transition(claim.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      if (refused === undefined) {
+        throw new Error(`refusedClaim: transition of ${claim.id} failed`);
+      }
+      return refused;
+    }
+
     it("insertDispute 分配 id，getDisputeByClaim 把整条 Dispute（含说明、照片与各时间）原样读回", async () => {
-      const claim = await store.insert(newClaim("assignment-1"));
+      const claim = await refusedClaim("assignment-1");
       const saved = await store.insertDispute(newDispute(claim));
       expect(typeof saved.id).toBe("string");
       expect(saved).toEqual({ ...newDispute(claim), id: saved.id });
@@ -2035,7 +2052,7 @@ export function warrantyClaimStoreContract(
     });
 
     it("insertDispute：同一 Claim 第二次发起抛 WarrantyDisputeAlreadyExistsError（每个 Claim 至多一次，#432 决定 2A）且不落库；别的 Claim 照常", async () => {
-      const claim = await store.insert(newClaim("assignment-1"));
+      const claim = await refusedClaim("assignment-1");
       const saved = await store.insertDispute(newDispute(claim));
       await expect(store.insertDispute(newDispute(claim))).rejects.toThrow(
         WarrantyDisputeAlreadyExistsError,
@@ -2043,10 +2060,33 @@ export function warrantyClaimStoreContract(
       // 被拒的那次不落库：读回的还是原来那一条
       expect(await store.getDisputeByClaim(claim.id)).toEqual(saved);
 
-      const other = await store.insert(newClaim("assignment-2"));
+      const other = await refusedClaim("assignment-2");
       expect((await store.insertDispute(newDispute(other))).claimId).toBe(
         other.id,
       );
+    });
+
+    it("insertDispute：Claim 不在可发起状态（open / reassigned）抛 WarrantyClaimStateError，不落库（验收标准 1，#1981）", async () => {
+      const open = await store.insert(newClaim("assignment-1"));
+      await expect(
+        store.insertDispute(newDispute(open)),
+      ).rejects.toThrow(WarrantyClaimStateError);
+      expect(await store.getDisputeByClaim(open.id)).toBeUndefined();
+
+      // reassigned 的也不行：另派返修后 Dispute 通道已关闭
+      const cap: GuaranteeCap = { jobId: "job-assignment-2", limit: 10_000 };
+      const reassigned = await refusedClaim("assignment-2");
+      await store.assignRepair(
+        reassigned.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(reassigned.id, cap.jobId, 5_000),
+        cap,
+      );
+      await expect(
+        store.insertDispute(newDispute(reassigned)),
+      ).rejects.toThrow(WarrantyClaimStateError);
+      expect(await store.getDisputeByClaim(reassigned.id)).toBeUndefined();
     });
 
     // ---- insertDispute 的引用完整性（#1979，#1334 验收留下的后续）----
@@ -2072,7 +2112,7 @@ export function warrantyClaimStoreContract(
     }
 
     it("insertDispute：Claim 不存在（形状合法的未知 id）拒绝插入，不落数据（#1979）", async () => {
-      const claim = await store.insert(newClaim("assignment-1"));
+      const claim = await refusedClaim("assignment-1");
       const saved = await store.insertDispute(newDispute(claim));
       const ghostClaimId = "00000000-0000-4000-8000-000000000000";
       await expectNonDomainRejection(
@@ -2088,7 +2128,7 @@ export function warrantyClaimStoreContract(
     it.each(allMaliciousStrings)(
       "insertDispute：claimId 形状不符合 isPlausibleId（$label）拒绝插入，不落数据（#1979）",
       async ({ value }) => {
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         const saved = await store.insertDispute(newDispute(claim));
         await expectNonDomainRejection(
           store.insertDispute({
@@ -2105,7 +2145,7 @@ export function warrantyClaimStoreContract(
     it.each(nonStrings)(
       "insertDispute：claimId 不是字符串（$label）拒绝插入，不落数据（#1979）",
       async ({ value }) => {
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         const saved = await store.insertDispute(newDispute(claim));
         await expectNonDomainRejection(
           store.insertDispute({
@@ -2124,9 +2164,9 @@ export function warrantyClaimStoreContract(
       async ({ value }) => {
         // 已有的 Dispute 挂在另一张 Claim 上：这张 Claim 还没有 Dispute，
         // 测的是 assignment_id 这一路，不会先撞 claim_id 唯一约束
-        const other = await store.insert(newClaim("assignment-2"));
+        const other = await refusedClaim("assignment-2");
         const saved = await store.insertDispute(newDispute(other));
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         await expectNonDomainRejection(
           store.insertDispute({
             ...newDispute(claim),
@@ -2144,9 +2184,9 @@ export function warrantyClaimStoreContract(
       async ({ value }) => {
         // 已有的 Dispute 挂在另一张 Claim 上：这张 Claim 还没有 Dispute，
         // 测的是 assignment_id 这一路，不会先撞 claim_id 唯一约束
-        const other = await store.insert(newClaim("assignment-2"));
+        const other = await refusedClaim("assignment-2");
         const saved = await store.insertDispute(newDispute(other));
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         await expectNonDomainRejection(
           store.insertDispute({
             ...newDispute(claim),
@@ -2162,7 +2202,7 @@ export function warrantyClaimStoreContract(
     it("insertDispute：Claim 已有 Dispute 时，assignmentId 形状不对也按重复发起报 WarrantyDisputeAlreadyExistsError（与 PG 唯一约束先于外键的次序一致，#1979）", async () => {
       // 并发下两次发起撞车时调用方看到的错误不能因实现而异：PG 的唯一
       // 约束在插行时检查，外键是行后触发器，所以先报 claim_id 重复
-      const claim = await store.insert(newClaim("assignment-1"));
+      const claim = await refusedClaim("assignment-1");
       const saved = await store.insertDispute(newDispute(claim));
       await expect(
         store.insertDispute({ ...newDispute(claim), assignmentId: "//" }),
@@ -2173,7 +2213,7 @@ export function warrantyClaimStoreContract(
     });
 
     it("getDisputeByClaim：未知 id 返回 undefined", async () => {
-      const claim = await store.insert(newClaim("assignment-1"));
+      const claim = await refusedClaim("assignment-1");
       await store.insertDispute(newDispute(claim));
       expect(
         await store.getDisputeByClaim(
@@ -2185,7 +2225,7 @@ export function warrantyClaimStoreContract(
     it.each(allMaliciousStrings)(
       "getDisputeByClaim：非法形状的 claimId（$label）返回 undefined，不抛错（#1334）",
       async ({ value }) => {
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         await store.insertDispute(newDispute(claim));
         await expect(store.getDisputeByClaim(value)).resolves.toBeUndefined();
       },
@@ -2194,7 +2234,7 @@ export function warrantyClaimStoreContract(
     it.each(nonStrings)(
       "getDisputeByClaim：claimId 不是字符串（$label）返回 undefined，不抛错（#1334）",
       async ({ value }) => {
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         await store.insertDispute(newDispute(claim));
         const id = value as unknown as string;
         await expect(store.getDisputeByClaim(id)).resolves.toBeUndefined();
@@ -2202,15 +2242,16 @@ export function warrantyClaimStoreContract(
     );
 
     it("listDisputesByAssignment：一次查回该 Assignment 下每张有 Dispute 的 Claim 及其 Dispute，按 Dispute 的插入顺序；别的 Assignment 与没有 Dispute 的 Claim 不出现", async () => {
-      // 同一 Assignment 可以有多张 Claim（#432 Watch out），先结一张再发
-      // 第二张才能都插进去（内存实现同步挡「同一 Assignment 至多一张未结」）
-      const first = await store.insert(newClaim("assignment-1"));
-      await store.transition(first.id, ["open"], { status: "closed" });
-      const second = await store.insert(newClaim("assignment-1"));
+      // 同一 Assignment 可以有多张 Claim（#432 Watch out）：第一张先发起
+      // Dispute、再结案，第二张（refused）再发起——Dispute 只能对
+      // refused / timedOut 的 Claim 发起，第一张结案后才能开第二张
+      const first = await refusedClaim("assignment-1");
       const dispute1 = await store.insertDispute({
         ...newDispute(first),
         raisedAt: DISPUTE_RAISED_AT,
       });
+      await store.transition(first.id, ["refused"], { status: "closed" });
+      const second = await refusedClaim("assignment-1");
       const dispute2 = await store.insertDispute({
         ...newDispute(second),
         raisedAt: DISPUTE_RAISED_AT_2,
@@ -2224,7 +2265,7 @@ export function warrantyClaimStoreContract(
       expect(rows.map((row) => row.claim.id)).toEqual([first.id, second.id]);
 
       // 别的 Assignment：有 Claim 没 Dispute 返回 []，有 Dispute 只出它的
-      const other = await store.insert(newClaim("assignment-2"));
+      const other = await refusedClaim("assignment-2");
       expect(await store.listDisputesByAssignment("assignment-2")).toEqual([]);
       await store.insertDispute(newDispute(other));
       expect(
@@ -2249,7 +2290,7 @@ export function warrantyClaimStoreContract(
     it.each(allMaliciousStrings)(
       "listDisputesByAssignment：非法形状的 id（$label）返回 []，不抛错（#1334）",
       async ({ value }) => {
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         await store.insertDispute(newDispute(claim));
         await expect(
           store.listDisputesByAssignment(value),
@@ -2260,7 +2301,7 @@ export function warrantyClaimStoreContract(
     it.each(nonStrings)(
       "listDisputesByAssignment：id 不是字符串（$label）返回 []，不抛错（#1334）",
       async ({ value }) => {
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         await store.insertDispute(newDispute(claim));
         const id = value as unknown as string;
         await expect(store.listDisputesByAssignment(id)).resolves.toEqual([]);
@@ -2268,7 +2309,7 @@ export function warrantyClaimStoreContract(
     );
 
     it("findDisputeByPhotoRef：refs 完整相等才命中，子串 / 前缀 / 相似的 ref 不算；返回副本", async () => {
-      const claim = await store.insert(newClaim("assignment-1"));
+      const claim = await refusedClaim("assignment-1");
       const dispute = await store.insertDispute({
         ...newDispute(claim),
         photoRefs: ["photo-1", "photo-2"],
@@ -2292,7 +2333,7 @@ export function warrantyClaimStoreContract(
     it.each(allMaliciousStrings)(
       "findDisputeByPhotoRef：恶意 ref（$label）返回 undefined，不抛错（#1334）",
       async ({ value }) => {
-        const claim = await store.insert(newClaim("assignment-1"));
+        const claim = await refusedClaim("assignment-1");
         await store.insertDispute({
           ...newDispute(claim),
           photoRefs: ["photo-1", "photo-2"],
@@ -2304,11 +2345,11 @@ export function warrantyClaimStoreContract(
     );
 
     it("listOpenDisputes：只列未结案（resolvedAt 为空）的，按插入顺序；结案的不列", async () => {
-      const open1 = await store.insert(newClaim("assignment-1"));
-      const open2 = await store.insert(newClaim("assignment-2"));
+      const open1 = await refusedClaim("assignment-1");
+      const open2 = await refusedClaim("assignment-2");
       const d1 = await store.insertDispute(newDispute(open1));
       const d2 = await store.insertDispute(newDispute(open2));
-      const resolvedClaim = await store.insert(newClaim("assignment-3"));
+      const resolvedClaim = await refusedClaim("assignment-3");
       await store.insertDispute({
         ...newDispute(resolvedClaim),
         resolvedAt: DISPUTE_RESOLVED_AT,
@@ -2318,6 +2359,68 @@ export function warrantyClaimStoreContract(
         d1.id,
         d2.id,
       ]);
+    });
+
+    it("assignRepair：Claim 有未结案的 Dispute 返回 undefined，状态、返修单与账本都不动（验收标准 3，#432 决定 4）", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const target = await refusedClaim("assignment-1");
+      await store.insertDispute(newDispute(target));
+      const before = await handle.ledger();
+
+      await expect(
+        store.assignRepair(
+          target.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(target.id, cap.jobId, 5_000),
+          cap,
+        ),
+      ).resolves.toBeUndefined();
+      expect((await store.get(target.id))?.status).toBe("refused");
+      expect(await store.getRepairByClaim(target.id)).toBeUndefined();
+      expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("assignRepair：Dispute 结案（resolvedAt 不为空）不拦，照常另派（验收标准 3，#1337 决定 2）", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const target = await refusedClaim("assignment-1");
+      await store.insertDispute({
+        ...newDispute(target),
+        resolvedAt: DISPUTE_RESOLVED_AT,
+      });
+
+      const reassigned = await store.assignRepair(
+        target.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(target.id, cap.jobId, 5_000),
+        cap,
+      );
+      expect(reassigned?.status).toBe("reassigned");
+      expect((await store.getRepairByClaim(target.id))?.status).toBe(
+        "assigned",
+      );
+    });
+
+    it("assignRepair：门禁按 Claim（#432 决定 2A）——别的 Claim 上未结案的 Dispute 不拦这张（验收标准 3）", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      // 别的 Claim 先发起 Dispute（未结案）再结案腾出同一 Assignment
+      const other = await refusedClaim("assignment-1");
+      await store.insertDispute(newDispute(other));
+      await store.transition(other.id, ["refused"], { status: "closed" });
+      const target = await refusedClaim("assignment-1");
+
+      const reassigned = await store.assignRepair(
+        target.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(target.id, cap.jobId, 5_000),
+        cap,
+      );
+      expect(reassigned?.status).toBe("reassigned");
+      expect((await store.getRepairByClaim(target.id))?.status).toBe(
+        "assigned",
+      );
     });
   });
 }
