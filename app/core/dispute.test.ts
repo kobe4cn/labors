@@ -1193,8 +1193,8 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     const { disputes, repo, store } = ctx;
 
     const results = await Promise.allSettled([
-      disputes.escalate("r1", ctx.assignmentId, "r1"),
-      disputes.escalate("r1", ctx.assignmentId, "r1"),
+      disputes.escalate("r1", ctx.assignmentId, "member-a"),
+      disputes.escalate("r1", ctx.assignmentId, "member-b"),
     ]);
 
     // 落败的一方不能拿旧快照当成功返回：条件转移失败必须抛错
@@ -1209,10 +1209,11 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(stored.status).toBe("disputed");
     expect(await store.listAll()).toHaveLength(1);
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
-    // 并发第二次不覆盖终裁留痕：还是先到那一次写的（#1349 验收标准 1）
+    // 并发第二次不覆盖终裁留痕：还是成功那一次的 actorId（#1349 验收标准 1）
+    const winner = results[0].status === "fulfilled" ? "member-a" : "member-b";
     const record = await store.get(ctx.assignmentId);
     assertDefined(record);
-    expect(record.escalatedBy).toBe("r1");
+    expect(record.escalatedBy).toBe(winner);
     expect(record.escalatedAt).toBeDefined();
   });
 

@@ -416,12 +416,14 @@ export function disputeStoreContract(
         reworkOrderedBy: "operator-1",
         reworkOrderedAt: SUBMITTED_AT,
       });
+      // 写之前的快照：比对「其余字段不变」不能拿写之后读出的值
+      const before = await store.get("assignment-1");
       const next = await store.recordEscalation("assignment-1", {
         escalatedBy: "requester-1",
         escalatedAt: RESUBMITTED_AT,
       });
       expect(next).toEqual({
-        ...(await store.get("assignment-1")),
+        ...before,
         escalatedBy: "requester-1",
         escalatedAt: RESUBMITTED_AT,
       });
