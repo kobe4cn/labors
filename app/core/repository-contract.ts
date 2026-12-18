@@ -6709,7 +6709,7 @@ export function repositoryContract(
     // #2088：拆分路径只写 parts，合计满额即整条分录处理完——已处理
     // 集合要把它并进来，退款派发才不会每轮把它（和它的 Job）重新查出
     // 来再算一遍。
-    it("parts 合计到分录金额：id 进 listGatewayRefundEntryIds；合计不满额或分录查无：不进", async () => {
+    it("parts 合计到分录金额：id 进 listGatewayRefundEntryIds；合计不满额：不进", async () => {
       const full = await repo.appendLedgerEntry({
         at: PUBLISHED_AT,
         from: "SECURED:job-1",
