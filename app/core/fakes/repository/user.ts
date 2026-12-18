@@ -2,11 +2,13 @@
 
 import type { Lang } from "../../../i18n";
 import { isPlausibleUserId } from "../../ids";
+import { GrabRejectedError } from "../../marketplace/assignments";
+import type { Cents } from "../../money";
 import {
   assertOperatorPermissionAllowed,
   PhoneAlreadyRegisteredError,
 } from "../../ports";
-import type { User, UserRepository } from "../../ports";
+import type { Assignment, User, UserRepository } from "../../ports";
 import {
   activeBanFromEvents,
   type ActiveBan,
@@ -130,6 +132,31 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
     const user = this.users.get(id);
     if (user === undefined || user.sessionVersion !== expectedVersion) return;
     this.users.set(id, copyUser({ ...user, sessionVersion: user.sessionVersion + 1 }));
+  }
+
+  /**
+   * #1962（Ban 2b-1）：open 之后、比价之前查 Ban，与 PG 适配器的原子段
+   * 同顺序（契约用例锁定）。Job 不是 open 时直接走 super，保持原来的
+   * 返回值；到期与解除的判定交给 activeBanFromEvents（expiresAt ≤ at
+   * 算已到期），按入参 at 判断、仓库不取当前时刻（同 activeBanFor）。
+   * 检查与 super 调用之间不能 await（Grab 必须原子，ADR 0005）：同一
+   * Worker 并发抢单时，第二次 claim 才能看到第一次的结果。
+   */
+  async claimJob(
+    jobId: string,
+    workerId: string,
+    at: Date,
+    limits?: { maxConcurrent: number },
+    expectedPrice?: Cents,
+  ): Promise<Assignment | undefined> {
+    const job = this.jobs.get(jobId);
+    if (job === undefined || job.status !== "open") {
+      return super.claimJob(jobId, workerId, at, limits, expectedPrice);
+    }
+    if (activeBanFromEvents(this.banEventsOf(workerId), at) !== null) {
+      throw new GrabRejectedError("banned");
+    }
+    return super.claimJob(jobId, workerId, at, limits, expectedPrice);
   }
 
   /** 该 Worker 的全部 Ban 事件（seq 升序），读写共用。 */
