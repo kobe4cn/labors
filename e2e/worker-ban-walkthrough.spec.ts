@@ -1,4 +1,4 @@
-// Ban 走通检查（#1505 拆 1/2 = #2071 流程 1，拆 2/2 = #2072 流程 2 与截图）：
+// Ban 走通检查（#1505 拆 1/2 = #2071 流程 1，拆 2/2 = #2072/#2073 流程 2）：
 // 流程 1——Operator 从侧栏「Workers」给专用 Worker 下 Ban（带到期日）→
 // Worker 从通知铃进 /worker/me#ban 看到理由与到期日，open Job 的「Grab
 // this job」禁用并只显示通用 Ban 文案（#1960 的设计，理由在列表顶部与
@@ -6,26 +6,32 @@
 // 那张单照常从界面交付（Submit evidence）、Requester 从界面确认验收，
 // 账本对这张 Job 新增与未被 Ban 时一样的结算分录；Operator 在同一行提前
 // 解除，Worker 收到解除通知、回到那张 open Job 的「Grab this job」可点。
-// 流程 2——不解除，到期自动恢复：夹具（测试进程 repo.banWorker）下一个
-// 90 秒后到期的 Ban（不走 Operator 表单，表单下 Ban 已由流程 1 覆盖；
-// 「Operator 界面设到期日 + 时钟推进」的完整版本记在 #2073）。到期前
-// Grab 禁用、Operator 行 Banned、Auto-Grab「Paused」是 Ban 文案；到期后
-// （expect.poll 配合从导航重新进页面，打开的页面不会自动刷新）Grab 可点、
-// Operator 行 Not banned、Paused 块不消失（paused = enabled &&
-// !eligibility.ok）但原因换成 Newcomer 文案（新 Worker 还没做过 Job）。
-// 夹具绕过命令层，Worker 收不到 Ban 通知、到期也没有通知，流程 2 不进
-// 通知铃，从 Jobs 进。
+// 流程 2——不解除，到期自动恢复（#2073）：Operator 从「Workers」表单给
+// worker2 下 Ban、设明天的 NZ 日期（界面上能设的最早到期日；worker2 会
+// 收到 Ban 通知，通知路径流程 1 已断言，流程 2 不进通知铃、从 Jobs 进）。
+// 到期前 Grab 禁用、Operator 行 Banned、Auto-Grab「Paused」是 Ban 文案。
+// 服务端判定用墙钟（serverClock，无可替换的时钟端口），e2e 拨不了时钟：
+// 到期前跑 dev 专用 CLI scripts/dev-expire-ban-cli.ts，给该 Worker 追加一条
+// expires_at 已过去的 ban 事件（不改、不删旧事件；#2073 人的决定：方案 E
+// 不动时钟改数据；CLI 是本文件唯一的旁路），再从导航重新进页面一次性
+// 断言（不再 expect.poll）：Grab 可点并 Grab 成功、Operator 行 Not banned、
+// Paused 块不消失（paused = enabled && !eligibility.ok）但原因换成
+// Newcomer 文案（新 Worker 还没做过 Job）。
 // 每一步在 1280 宽和 390 宽（en）各存一张整页截图到 test-results/，走通
 // 报告按截图文件名列在 #1493。
 // 四个专用账号整场各登录一次（发码有 60 秒 / 号码限频），登录后装
-// forbidDirectNavigation：全程只走导航和页面点击（流程 2 只有夹具下 Ban
-// 走测试进程）。playwright workers=1、共享一个库：不 Ban 种子 worker-1 /
-// worker-2，本文件的 Ban 要么提前解除、要么 90 秒自动到期，用例结束时都
-// 失效。验收会给专用 Worker 记一笔应付，而他没有银行账户：本文件按
-// 字母序必须排在 main-flow 与 payout-walkthrough 之后，否则 main-flow
-// 的「Payables waiting on a bank account」会多出一行（#2071 验收）。
+// forbidDirectNavigation：全程只走导航和页面点击（流程 2 只有 dev CLI 让
+// Ban 到期走子进程）。playwright workers=1、共享一个库：不 Ban 种子
+// worker-1 / worker-2，本文件的 Ban 要么提前解除（流程 1）、要么到期
+// （流程 2 由 CLI 追加的已到期事件推成未 Ban），用例结束时都失效。验收
+// 会给专用 Worker 记一笔应付，而他没有银行账户：本文件按字母序必须排在
+// main-flow 与 payout-walkthrough 之后，否则 main-flow 的「Payables waiting
+// on a bank account」会多出一行（#2071 验收）。
 // 新 Worker 是 newcomer：Auto-Grab 的「Paused」断言要用 Ban 那条文案
 // （banned 排资格判断第一位，#1963），不能只断言标题。
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -41,10 +47,16 @@ import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 
+const TSX = fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url));
+const EXPIRE_BAN_CLI = fileURLToPath(
+  new URL("../scripts/dev-expire-ban-cli.ts", import.meta.url),
+);
+
 /**
  * 本文件独有的账号（号段 +6421000150 开头，不与别的文件共用）：
  * 发码有 60 秒 / 号码的限频，每个账号整场只登录一次。
- * worker2 只给流程 2 用：被夹具 Ban 到期，没有通知可点。
+ * worker2 只给流程 2 用：Operator 表单下 Ban（有通知可点，流程 2 不进
+ * 通知铃）、dev CLI 让它到期后从导航进入 Grab。
  */
 const ACCOUNTS = {
   requester: { id: "requester-2071", phone: "+64210001502", role: "requester" },
@@ -133,6 +145,34 @@ test.afterAll(async () => {
     await context.close();
   }
 });
+
+/** NZ 时区的「明天」ISO 日期（YYYY-MM-DD）：Operator 表单能设的最早到期日。
+ *  Workers 行的到期日显示的就是这一天（expiresLabelOf 取
+ *  localDayKey(expiresAt - 1ms)），两个流程的表单都用它。 */
+function tomorrowNzIso(): string {
+  const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+  return new Date(Date.UTC(y!, m! - 1, d! + 1)).toISOString().slice(0, 10);
+}
+
+/** 跑 dev 专用 CLI 让指定手机号 Worker 的 Ban 到期（#2073）：流程 2 全程
+ *  唯一的旁路，其余只走导航和页面点击。用 Playwright 进程自己的 env
+ *  （DATABASE_URL 等由 e2e/run.ts 注入；测试进程没设 NODE_ENV=production，
+ *  只有 run.ts 起的服务进程设了，CLI 的 isProduction() 不会拒绝运行）。 */
+function runExpireBanCli(
+  phone: string,
+): { status: number; stdout: string; stderr: string } {
+  const result = spawnSync(TSX, [EXPIRE_BAN_CLI, phone], {
+    encoding: "utf8",
+    timeout: 60_000,
+    env: process.env,
+  });
+  if (result.error) throw result.error;
+  return {
+    status: result.status ?? -1,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
+}
 
 /** Operator：窄屏（lg 以下）侧栏收起，先点 ☰ 展开（展开后它的标签变成
  *  Collapse sidebar）；宽屏没有这个按钮。 */
@@ -365,10 +405,7 @@ test.describe.serial("Ban 走通检查", () => {
     const ledgerBefore = await ledgerBaseline(inProgressJob.id);
     // Operator 表单填 NZ 的「明天」；Workers 行的到期日显示的就是这一天
     // （expiresLabelOf 取 localDayKey(expiresAt - 1ms)）。
-    const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
-    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
-      .toISOString()
-      .slice(0, 10);
+    const tomorrowNz = tomorrowNzIso();
 
     const flow = "flow1";
     const step = (step: Step) => walkthrough(flow, DESKTOP, step);
@@ -704,20 +741,18 @@ test.describe.serial("Ban 走通检查", () => {
     });
   });
 
-  test("流程 2：不解除，到期后自动恢复接单（#2072）", async () => {
+  test("流程 2：不解除，到期后自动恢复接单（#2073）", async () => {
     // —— 夹具（测试进程）：给专用 Worker 补资料（#387，ADR 0009，没资料
     //    什么 Job 都不可见），发一张自己的 open Job，预置一条已启用的
-    //    Auto-Grab Rule（到期后 Paused 块要换成 Newcomer 文案可断言）；
-    //    再直接 repo.banWorker 下一个 90 秒后到期的 Ban。不走 Operator
-    //    表单：表单下 Ban 已由流程 1 覆盖；「Operator 在界面上设到期日、
-    //    时钟推进到那天」的完整版本记在 #2073。判定用墙钟
-    //    （serverClock，无可替换的时钟端口），e2e 拨不了服务端时钟，
-    //    界面上的到期日最早是明天，所以到期时刻只留 90 秒：到期前各步
-    //    （两种宽度 × Job 详情 / Auto-Grab / Operator 行）在 20–40 秒内
-    //    截完，余下的用 expect.poll 等到期。到期前后的断言都靠重新导航：
-    //    打开的页面不会自动刷新，loader 也没有缓存。不往 system_state 写
-    //    未来时间（之后会抛 clock moved backwards），worker_ban_events
-    //    的触发器也只许插入、不许改。
+    //    Auto-Grab Rule（到期后 Paused 块要换成 Newcomer 文案可断言）。
+    //    Ban 走 Operator「Workers」表单、设明天的 NZ 日期（见 step 0，
+    //    与流程 1 同一入口）；判定用墙钟（serverClock，无可替换的时钟
+    //    端口），e2e 拨不了服务端时钟：到期由 dev 专用 CLI 追加一条
+    //    expires_at 已过去的 ban 事件（不改、不删旧事件，#2073 决定
+    //    方案 E）。到期前后的断言都靠重新导航：打开的页面不会自动刷新，
+    //    loader 也没有缓存。不往 system_state 写未来时间（之后会抛
+    //    clock moved backwards），worker_ban_events 的触发器也只许插入、
+    //    不许改。
     await repo.saveWorkerProfile({
       userId: ACCOUNTS.worker2.id,
       homeSuburb: "Ōtāhuhu",
@@ -741,24 +776,44 @@ test.describe.serial("Ban 走通检查", () => {
       minIntervalMinutes: autoGrabConfig.minIntervalMinutes,
       enabled: true,
     });
-    const banned = await repo.banWorker({
-      workerId: ACCOUNTS.worker2.id,
-      // operator_id 没有外键，直接用本文件的 Operator 账号。
-      operatorId: ACCOUNTS.operator.id,
-      reason: BAN_REASON_2,
-      expiresAt: new Date(Date.now() + 90_000),
-      at: new Date(),
-    });
-    expect(banned).toBe(true);
 
     const flow = "flow2";
     const step = (step: Step) => walkthrough(flow, DESKTOP, step);
+    // 只算一次（#2207 代理验收补充）：跑的过程中跨过 NZ 午夜时，填表与
+    // 后面断言用的日期不会对不上
+    const banExpiry = tomorrowNzIso();
 
-    // 0–3. 到期前：Jobs 列表顶部有 Ban 提示；Job 详情「Grab this job」
-    //      禁用、只有通用 Ban 文案；Me → Auto-Grab「Paused」是 Ban 文案；
-    //      Operator「Workers」该行是 Banned。
+    // 0. Operator「Workers」：worker2 那行先是 Not banned；填 Reason、
+    //    NZ 明天到期 → Ban，行状态变 Banned、到期日是所填的那天（写法
+    //    同流程 1 的 step 0）。
     await step({
-      shot: "00-worker-jobs-banned",
+      shot: "00-operator-not-banned",
+      page: operator,
+      enter: () => openOperatorWorkers(operator),
+      verify: async () => {
+        const row = operator.getByRole("row", {
+          name: new RegExp(`^${WORKER2_NAME}\\b`),
+        });
+        await expect(row).toHaveCount(1);
+        await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
+      },
+      act: async () => {
+        const row = operator.getByRole("row", {
+          name: new RegExp(`^${WORKER2_NAME}\\b`),
+        });
+        await row.getByLabel("Reason").fill(BAN_REASON_2);
+        await row.getByLabel("Expiry date (optional)").fill(banExpiry);
+        await row.getByRole("button", { name: "Ban", exact: true }).click();
+        await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
+        await expect(row.getByRole("cell").nth(2)).toHaveText(banExpiry);
+      },
+    });
+
+    // 1–4. 到期前：Jobs 列表顶部有 Ban 提示；Job 详情「Grab this job」
+    //      禁用、只有通用 Ban 文案；Me → Auto-Grab「Paused」是 Ban 文案；
+    //      Operator「Workers」该行是 Banned、到期日是所填的那天。
+    await step({
+      shot: "01-worker-jobs-banned",
       page: worker2,
       enter: () => openWorkerJobs(worker2),
       verify: async () => {
@@ -776,7 +831,7 @@ test.describe.serial("Ban 走通检查", () => {
       },
     });
     await step({
-      shot: "01-worker-job-grab-disabled",
+      shot: "02-worker-job-grab-disabled",
       page: worker2,
       enter: () => openWorkerOpenJob(worker2, openJob.id),
       verify: async () => {
@@ -794,7 +849,7 @@ test.describe.serial("Ban 走通检查", () => {
       },
     });
     await step({
-      shot: "02-worker-auto-grab-paused",
+      shot: "03-worker-auto-grab-paused",
       page: worker2,
       enter: () => openWorkerAutoGrab(worker2),
       verify: async () => {
@@ -810,7 +865,7 @@ test.describe.serial("Ban 走通检查", () => {
       },
     });
     await step({
-      shot: "03-operator-banned",
+      shot: "04-operator-banned",
       page: operator,
       enter: () => openOperatorWorkers(operator),
       verify: async () => {
@@ -819,30 +874,27 @@ test.describe.serial("Ban 走通检查", () => {
         });
         await expect(row).toHaveCount(1);
         await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
+        await expect(row.getByRole("cell").nth(2)).toHaveText(banExpiry);
       },
     });
 
-    // 4. 到期后（expiresAt ≤ now 即失效，读的时候才判定）：expect.poll 里
-    //    从导航重新进 Jobs → 详情，直到「Grab this job」可点。轮询体里的
-    //    断言失败（含导航前还没到期）会整段重试，不写死等待。
-    await expect.poll(
-      async () => {
-        await openWorkerOpenJob(worker2, openJob.id);
-        return worker2.getByRole("button", { name: "Grab this job" }).isEnabled();
-      },
-      { timeout: 120_000, intervals: [5_000, 15_000, 30_000] },
-    ).toBe(true);
-    await expect(
-      worker2.getByRole("button", { name: "Grab this job" }),
-    ).toBeEnabled();
-    await expect(worker2.getByRole("alert")).toHaveCount(0);
+    // 5. dev 专用 CLI 让这条 Ban 到期（#2073 决定：方案 E，不动时钟改
+    //    数据；全程唯一的旁路）：给 worker2 追加一条 expires_at 已过去的
+    //    ban 事件，不改、不删旧事件。退出码 0、stderr 为空才算到期；
+    //    输出文案是脚本自己的固定一行（不含手机号）。
+    const expire = runExpireBanCli(ACCOUNTS.worker2.phone);
+    expect(expire.status).toBe(0);
+    expect(expire.stderr).toBe("");
+    expect(expire.stdout).toContain("已让这条 Ban 到期");
 
-    // 5–7. 到期后：Job 详情 Grab 可点、没有 Ban 提示；Me → Auto-Grab 的
-    //      Paused 块不消失（paused = enabled && !eligibility.ok），原因从
-    //      Ban 换成 Newcomer 文案（先断言块存在且唯一，再做否定断言）；
-    //      Operator「Workers」该行回到 Not banned、到期日清空。
+    // 6–8. 到期后（expiresAt ≤ now 即失效，读的时候才判定；CLI 追加的
+    //      事件已过去，一次性断言，不再 expect.poll）：Job 详情 Grab
+    //      可点；Me → Auto-Grab 的 Paused 块不消失（paused = enabled &&
+    //      !eligibility.ok），原因从 Ban 换成 Newcomer 文案（先断言块
+    //      存在且唯一，再做否定断言）；Operator「Workers」该行回到
+    //      Not banned、到期日清空。
     await step({
-      shot: "04-worker-job-grab-enabled",
+      shot: "05-worker-job-grab-enabled",
       page: worker2,
       enter: () => openWorkerOpenJob(worker2, openJob.id),
       verify: async () => {
@@ -857,7 +909,7 @@ test.describe.serial("Ban 走通检查", () => {
       },
     });
     await step({
-      shot: "05-worker-auto-grab-newcomer",
+      shot: "06-worker-auto-grab-newcomer",
       page: worker2,
       enter: () => openWorkerAutoGrab(worker2),
       verify: async () => {
@@ -873,7 +925,7 @@ test.describe.serial("Ban 走通检查", () => {
       },
     });
     await step({
-      shot: "06-operator-not-banned",
+      shot: "07-operator-not-banned",
       page: operator,
       enter: () => openOperatorWorkers(operator),
       verify: async () => {
@@ -883,6 +935,32 @@ test.describe.serial("Ban 走通检查", () => {
         await expect(row).toHaveCount(1);
         await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
         await expect(row.getByRole("cell").nth(2)).toHaveText("—");
+      },
+    });
+
+    // 9. 到期后 Worker 从导航进入能 Grab：点「Grab this job」成功 302 到
+    //    Assignment 详情、状态徽章 Grabbed（写法同 main-flow.spec.ts）。
+    //    放在最后的独立步骤：Grab 之后 worker2 有了进行中的单，别影响
+    //    上面 Auto-Grab / Operator 行的断言。
+    await step({
+      shot: "08-worker-job-grabbed",
+      page: worker2,
+      enter: () => openWorkerOpenJob(worker2, openJob.id),
+      verify: async () => {
+        const grabButton = worker2.getByRole("button", {
+          name: "Grab this job",
+        });
+        await expect(grabButton).toHaveCount(1);
+        await expect(grabButton).toBeEnabled();
+      },
+      act: async () => {
+        await worker2.getByRole("button", { name: "Grab this job" }).click();
+        await expect(worker2).toHaveURL(/\/worker\/assignments\/[0-9a-f-]+$/);
+        await expect(
+          worker2
+            .getByRole("heading", { level: 1 })
+            .locator("span", { hasText: /^Grabbed$/ }),
+        ).toBeVisible();
       },
     });
   });
