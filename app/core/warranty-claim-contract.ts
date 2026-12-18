@@ -325,6 +325,85 @@ export function warrantyClaimStoreContract(
       ]);
     });
 
+    it("历史 guaranteed Claim（#1984 删掉 guaranteeWarrantyClaim 之前直接退款留下的，transitionWithEntries 造、带两条账）读回状态、时间与账本都不变", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const before = await handle.ledger();
+      const guaranteed = await store.transitionWithEntries(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        [
+          {
+            at: RAISED_AT,
+            from: "GUARANTEE",
+            to: "REQUESTER:requester-1",
+            amount: 8_000,
+            jobId: "job-assignment-1",
+            memo: `Guarantee ${saved.id}`,
+          },
+          {
+            at: RAISED_AT,
+            from: "RECOVERY:worker-1",
+            to: "GUARANTEE",
+            amount: 8_000,
+            jobId: "job-assignment-1",
+            memo: `Recovery ${saved.id}`,
+          },
+        ],
+      );
+      expect(guaranteed?.status).toBe("guaranteed");
+
+      // 各读法读回的都是同一张 guaranteed Claim，字段与写入时一致。
+      const read = await store.get(saved.id);
+      expect(read).toEqual(guaranteed);
+      expect(read?.status).toBe("guaranteed");
+      expect(read?.respondedAt).toEqual(RAISED_AT);
+      expect(read?.raisedAt).toEqual(RAISED_AT);
+      expect(await store.listByAssignment("assignment-1")).toEqual([guaranteed]);
+      expect(await store.listByStatuses(["guaranteed"])).toEqual([guaranteed]);
+      // 新增的账恰好这两条，方向、金额、所属 Job 完整比对（金额只存在账本里）。
+      const ledger = await handle.ledger();
+      expect(
+        ledger.slice(before.length).map(({ from, to, amount, jobId, memo }) => ({
+          from,
+          to,
+          amount,
+          jobId,
+          memo,
+        })),
+      ).toEqual([
+        {
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount: 8_000,
+          jobId: "job-assignment-1",
+          memo: `Guarantee ${saved.id}`,
+        },
+        {
+          from: "RECOVERY:worker-1",
+          to: "GUARANTEE",
+          amount: 8_000,
+          jobId: "job-assignment-1",
+          memo: `Recovery ${saved.id}`,
+        },
+      ]);
+      // 已结案：不能再走 Guarantee 或返修，账本不再增加。
+      expect(
+        await store.transitionWithEntries(
+          saved.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          [],
+        ),
+      ).toBeUndefined();
+      expect(await handle.ledger()).toEqual(ledger);
+      expect((await store.get(saved.id))?.status).toBe("guaranteed");
+    });
+
     it("transitionWithEntries：前置状态不满足时返回 undefined，状态与账本都不动", async () => {
       const saved = await store.insert(newClaim("assignment-1"));
       const before = await handle.ledger();

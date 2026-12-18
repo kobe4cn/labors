@@ -56,8 +56,7 @@
 //   PayoutResultInputError / PayoutLineNotFoundError /
 //   PayoutLineAlreadySettledError 原样抛出）/ listPayoutLineResults
 //   （#1440，只读查询）/ getLedger / grantAdditionalBonus（#1018，发放即写
-//   账本）/ guaranteeWarrantyClaim（#331，Guarantee
-//   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
+//   账本）/ assignWarrantyRepair（#458，另派
 //   Worker 返修，同走 warrantyClaims 参数）/ cancelWarrantyRepair（#758，
 //   取消还没提交的另派返修单，同走 warrantyClaims 参数）/
 //   confirmWarrantyDisputeVerdict（#1337 拆 4c-1，确认质保期 Dispute 的
@@ -108,14 +107,14 @@
 //   publishedBy 是会话用户。commandsFor 的第三个参数 organizations 不传
 //   时（#9 的决定，现有路由都是两参调用）这些操作一律 403，组织管理
 //   命令同样 403。
-// - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim +
-//   #458 assignWarrantyRepair + #459 submitAssignedWarrantyRepair + #758
-//   cancelWarrantyRepair + #1334 raiseWarrantyDispute + #1337
+// - Warranty Claim 的命令（#356 五个 + #458 assignWarrantyRepair + #459
+//   submitAssignedWarrantyRepair + #758 cancelWarrantyRepair + #1334 raiseWarrantyDispute + #1337
 //   submitWarrantyDisputeVerdict（普通运营与财务都能调）+ #1337 拆 4c-1
 //   confirmWarrantyDisputeVerdict（只有财务能调））走
 //   第四个参数 warrantyClaims（服务端从
 //   getServerWarrantyClaims() 拿）：
-//   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
+//   不传时一律 403；#331 的直接退款入口 guaranteeWarrantyClaim 已由 #1984
+//   删除，Operator 只能经质保期 Dispute 的提交与另一位财务的确认退款；core 抛的错（WarrantyClaimAccessError、描述校验错）
 //   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
 //   级的当事人判断在 core。
 // - Dispute 的四个命令（#424 资金类两个，#548 Rework 一个，#549 Requester
@@ -467,22 +466,11 @@ export interface Commands {
    */
   submitAssignedWarrantyRepair(claimId: string): Promise<WarrantyRepair>;
   /**
-   * 财务 Operator（ADR 0006，#331 决定 1A）对 refused / timedOut 的
-   * Claim 执行 Guarantee 退款：金额是「元」的十进制字符串，上限为
-   * workerPayableOnAcceptance(Job 价格 + 已批准 Variation)；只记账
-   *（GUARANTEE → REQUESTER:<id>，RECOVERY:<workerId> → GUARANTEE），
-   * 不发起真实退款（决定 2A）。普通运营（含未设权限）和其他角色 403。
-   */
-  guaranteeWarrantyClaim(
-    claimId: string,
-    amount: unknown,
-  ): Promise<WarrantyClaim>;
-  /**
    * 财务 Operator（ADR 0006，#458，#332 决定 4A）对 refused / timedOut 的
    * Claim 指派另一名 Worker 返修：Claim 变 reassigned、落一张 assigned
    * 返修单；指派只占用 Guarantee 累计额度、不记账（返修费在 Requester
    * 确认后才入账，4b）。返修费是「元」的十进制字符串，上限与
-   * guaranteeWarrantyClaim 同一算法（workerPayableOnAcceptance）。普通
+   * core `guarantee` 同一算法（workerPayableOnAcceptance）。普通
    * 运营（含未设权限）和其他角色 403。
    */
   assignWarrantyRepair(
@@ -500,7 +488,7 @@ export interface Commands {
   /**
    * Operator 提交质保期 Dispute 的裁决（#1337，#432 决定 3）：kind 为
    * refund（amount 是「元」的十进制字符串，可以部分退，上限与
-   * guaranteeWarrantyClaim 同一算法）或 reject（不许带金额）；只记裁决
+   * core `guarantee` 同一算法（workerPayableOnAcceptance））或 reject（不许带金额）；只记裁决
    *（verdictKind / amountCents / submittedBy / submittedAt），不改
    * Claim 状态、不写账本——结案要等财务确认（#1337 后续票）。
    * general 和 finance 都能调（ADR 0006）；没有 Dispute、已提交过或
@@ -1723,12 +1711,6 @@ export function commandsFor(
       // 不暴露 Claim / 返修单是否存在），这层只挡角色。
       denyIfNot("worker");
       return denyIfNoWarrantyClaims().submitAssignedRepair(user.id, claimId);
-    },
-    async guaranteeWarrantyClaim(claimId, amount) {
-      // 财务专属（#331 决定 1A）：Guarantee 写账本、产生 Recovery，按
-      // ADR 0006 只归财务；先挡角色 / 权限，再进 core。
-      denyIfNotFinance();
-      return denyIfNoWarrantyClaims().guarantee(user.id, claimId, amount);
     },
     async assignWarrantyRepair(claimId, workerId, fee) {
       // 财务专属（#458，#332 决定 4A）：指派占用 Guarantee 累计额度
