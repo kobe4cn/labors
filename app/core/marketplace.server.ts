@@ -28,9 +28,12 @@
 // 规则排在 Job 过期规则之前，兜底对齐网关与本地状态；#863：#862 的退款
 // 派发规则注入 dueRules，排在 Job 过期规则之后，同一轮里过期产生的退款
 // 分录当轮原路退回 PaymentIntent；#2000：#1953 的自动抢单规则
-// （autoGrabRule）也注入 dueRules，排在九条规则的最后——同一轮里对账、
+// （autoGrabRule）也注入 dueRules，排在十条规则的最后——同一轮里对账、
 // 过期、推送先跑完，已过期 / 已被抢的 Job 不会再自动抢，手动时段
-// （manualGrabMinutes）内也不抢。从这张票起 npm run scheduler 跑的
+// （manualGrabMinutes）内也不抢。#1956：Reliability 掉到门槛以下的暂停
+// 通知规则（autoGrabPauseRule）排在自动抢单之前，同一轮里先把暂停通知
+// 发出去、清掉恢复资格者的标记，自动抢单再按资格排除已暂停的 Worker。
+// 从这张票起 npm run scheduler 跑的
 // advanceToNow 才真正执行自动抢单（ADR 0014）。
 // 顶层不建实例：路由模块在 `npm run build` 时会被静态执行（collect
 // exports），顶层组装会在构建期就建出数据库连接等副作用（写法同
@@ -59,6 +62,7 @@ import { paymentReconcileRule } from "./payment-reconcile";
 import { createMarketplace, type Marketplace } from "./marketplace";
 import { newJobPushRule } from "./new-job-push-rule";
 import { autoGrabRule } from "./auto-grab-rule";
+import { autoGrabPauseRule } from "./auto-grab-pause-rule";
 import { createOrganizations, type Organizations } from "./organization";
 import { opsAlert } from "./ops-alert";
 import { recoveryStaleRule } from "./recovery";
@@ -221,11 +225,12 @@ export function getServerMarketplace(): Marketplace {
     // 5 个工作日超时规则、#333 的 Recovery 90 天滞留规则、#1127 的离线扣款
     // PaymentIntent 重放补存规则、#1033 的待付款超时对账规则、#391 的 Job
     // 过期规则（#393 接线）、#862 的退款派发规则（#863 接线）、#825 的新
-    // Job 推送规则（#826 接线）、#1953 的自动抢单规则（#2000 接线）：都在
+    // Job 推送规则（#826 接线）、#1953 的自动抢单规则（#2000 接线）、
+    // #1114 的暂停通知规则（#1956 接线）：都在
     // advanceToNow 的 exclusive("advance") 锁里执行，规则内部不能再包
     // repo.exclusive。store 与
     // getServerWarrantyClaims 用同一个单例，repo 与 getServerRepository
-    // 共享账本。九条规则里重放补存排在超时
+    // 共享账本。十条规则里重放补存排在超时
     // 对账之前：24 小时内补上 intent id 后，同一轮对账规则可以直接按
     // getPaymentIntent 接着处理；对账规则排在 Job 过期规则之前：Time Window
     // 已开始的超时单这一轮先确认成 open 并记账、再被过期规则转 expired 整单
@@ -234,7 +239,9 @@ export function getServerMarketplace(): Marketplace {
     // Time Window 的 Job 先 expired，推送规则只认 open，不会推出刚过期的
     // Job；对账、过期、推送先跑完，已过期 / 已被抢的 Job 不会再自动抢，
     // 手动时段（manualGrabMinutes）内也不抢。推送不在发布请求里同步执行
-    //（#649 的决定），只在调度轮里跑。
+    //（#649 的决定），只在调度轮里跑。#1956：暂停通知规则排在自动抢单
+    // 之前——同一轮里先把暂停通知发出去、清掉恢复资格者的标记，自动
+    // 抢单再按资格排除已暂停的 Worker。
     // 退款派发规则（#863）排在 Job 过期规则之后，和 marketplace 共用上面
     // 取的同一个支付网关实例：过期规则同一轮写出的退款分录当轮就原路
     // 退回 PaymentIntent（排在它前面的要等下一轮）。规则只照账本分录调
@@ -266,6 +273,15 @@ export function getServerMarketplace(): Marketplace {
         repo: getServerRepository(),
         notifier,
         clock: serverClock,
+      }),
+      // #1956：暂停通知规则排在自动抢单之前（见上）。notifier 与
+      // autoGrabRule 共用同一个 SmsNotifier（autoGrabPaused 站内通知一条
+      // 出口）；settle 懒取组装结果（写法同 paymentReconcileRule），资格
+      // 判定走 getReliability。
+      autoGrabPauseRule({
+        repo: getServerRepository(),
+        notifier,
+        settle: () => assembled,
       }),
       // #2000：自动抢单排最后（见上）。notifier 与 createMarketplace 的
       // notifier: 共用同一个 SmsNotifier（autoGrabbed 站内通知 + 短信一条

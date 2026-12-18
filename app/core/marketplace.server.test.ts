@@ -29,6 +29,7 @@ import type {
   PaymentIntentInfo,
   RefundInput,
 } from "./ports";
+import { DEFAULT_AUTO_GRAB_CONFIG } from "./ports/open-phase";
 import type { SmsNotifierDeps } from "./sms-notifier";
 import type { WarrantyClaimStore } from "./warranty-claim";
 
@@ -2304,6 +2305,65 @@ describe("自动抢单规则的服务端组装（#2000）", () => {
           n.event.jobId === job.id,
       ),
     ).toHaveLength(1);
+  });
+
+  it("生产的 dueRules 注入了 autoGrabPauseRule：Reliability 掉到门槛以下 advanceToNow 后 Worker 收到恰好一条 autoGrabPaused，规则仍是启用", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(PUBLISHED_AT);
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+
+    const worker = await createMatchingWorker();
+    // Tier 历史的 Requester 与 Job 发布者分开建：历史单只经仓库直接
+    // claim，不走发布与可见性。
+    const historyRequester = await state.repo!.createUser({
+      phone: "+64210000003",
+      role: "requester",
+    });
+    await giveCompletedJobs(state.repo!, worker.id, historyRequester.id, 10, 4.0);
+    // 一条开始后放弃：扣 30，Reliability 70（仍够 grab 自己的 60 分下限，
+    // 只有规则门槛这一层挡得住）。
+    const abandonedDay = new Date(PUBLISHED_AT.getTime() - 5 * 24 * 3600_000);
+    const abandonedJob = await state.repo!.saveJob(
+      historyJob(historyRequester.id, "abandoned-0", abandonedDay),
+    );
+    const claimed = await state.repo!.claimJob(abandonedJob.id, worker.id, PUBLISHED_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+    await state.repo!.transitionAssignment(
+      { ...claimed, abandonedAt: new Date(abandonedDay.getTime() + 3600_000) },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    await state.repo!.saveAutoGrabRule(ruleFor(worker.id));
+    // 门槛抬到 90：70 < 90，掉到门槛以下。
+    await state.repo!.saveAutoGrabConfig({
+      ...DEFAULT_AUTO_GRAB_CONFIG,
+      minReliability: 90,
+    });
+
+    await marketplace.advanceToNow();
+
+    // 同一轮里同一个 FakeNotifier 还会收到别的规则的通知：按 kind /
+    // userId 过滤，不 toEqual 整个列表。
+    const paused = notifier.items.filter(
+      (n) => n.userId === worker.id && n.event.kind === "autoGrabPaused",
+    );
+    expect(paused).toHaveLength(1);
+    // 事件不带业务数据（不写分数，#1951）。
+    expect(paused[0]?.event).toEqual({ kind: "autoGrabPaused" });
+    // 「已暂停」不改 enabled（#1908）：页面显示「已暂停」不是「已停用」。
+    expect((await state.repo!.getAutoGrabRule(worker.id))?.enabled).toBe(true);
   });
 });
 
