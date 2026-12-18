@@ -180,8 +180,10 @@ export function refundDispatchRule(deps: {
         if (refundedAmount === 0) {
           throw error;
         }
-        // 网关退款记录已经写成，这条分录下一轮会被跳过，差额标记只能
-        // 人工补：必须在这里告警。只写错误类型，不写金额和 message
+        // 已经退过钱：原路径的 gateway_refunds 已写成，这条分录下一轮会被
+        // 跳过，差额标记只能人工补；拆分路径的 parts 不满额，下一轮会按
+        // 落库的 parts 重算、再写一次差额（写不成就每轮告警一次）。两种
+        // 都必须在这里告警。只写错误类型，不写金额和 message
         const errorName =
           error instanceof Error ? error.name : typeof error;
         console.error(

@@ -6759,6 +6759,28 @@ export function repositoryContract(
       expect(await repo.listGatewayRefundEntryIds()).toEqual(
         new Set([full.id]),
       );
+
+      // 超额的那条（#2120 代理验收）：parts 合计 15_001 超过分录金额，
+      // 同样算处理完，进集合（只认「等于」会让它每轮被重新查出来）
+      const over = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-3",
+        to: "REQUESTER:requester-1",
+        amount: 15_000,
+        jobId: "job-3",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: over.id,
+        jobId: "job-3",
+        paymentIntentId: "pi_over",
+        amount: 15_001,
+        reference: "re_over",
+        createdAt: PUBLISHED_AT,
+      });
+      expect(await repo.listGatewayRefundEntryIds()).toEqual(
+        new Set([full.id, over.id]),
+      );
     });
 
     it("listGatewayRefundParts 只返回给定 Job 的拆分；空 jobIds 返回空结果", async () => {

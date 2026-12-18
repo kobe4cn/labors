@@ -176,7 +176,8 @@ export class InMemoryLedgerStore implements LedgerRepository {
     }
     if (partsByEntry.size > 0) {
       for (const entry of this.ledger) {
-        // 金额比不了（列可空）与 PG 的 HAVING 同语义：不算满额
+        // 防御：PG 里 amount 非空、parts 有外键指向分录，这两种都不会出现；
+        // InMemory 的类型允许 null，比不了就不算满额
         if (
           entry.amount !== null &&
           (partsByEntry.get(entry.id) ?? 0) >= entry.amount
