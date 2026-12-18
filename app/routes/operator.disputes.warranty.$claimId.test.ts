@@ -732,6 +732,42 @@ describe("/operator/disputes/warranty/:claimId 裁决状态区块", () => {
     ]);
   });
 
+  it("loader 下发的裁决只有状态、种类与格式化好的金额，不带经手人 id（#2116 代理验收）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const warranty = await warrantyFacade();
+    await warranty.submitDisputeVerdict("operator-1", claimId, {
+      kind: "refund",
+      amount: "10.00",
+    });
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+    const submitted = await route.loader(
+      loaderArgs(claimId, { Cookie: cookie }),
+    );
+    expect(submitted.verdict).toStrictEqual({
+      status: "awaitingConfirmation",
+      kind: "refund",
+      amount: "NZ$10.00",
+    });
+
+    await warranty.confirmDisputeVerdict("finance-2", claimId);
+    const resolved = await route.loader(
+      loaderArgs(claimId, { Cookie: cookie }),
+    );
+    expect(resolved.verdict).toStrictEqual({
+      status: "resolved",
+      kind: "refund",
+      amount: "NZ$10.00",
+    });
+    // 经手人 id 一个字都不进页面数据。
+    expect(JSON.stringify(resolved)).not.toContain("operator-1");
+    expect(JSON.stringify(resolved)).not.toContain("finance-2");
+  });
+
   it("zh-CN：未裁决 / 待财务确认 / 退款 / 驳回 / 已结案按 zh-CN 渲染", () => {
     expect(
       definitionRows(verdictBlock(renderPage({ lang: "zh-CN" }))),
