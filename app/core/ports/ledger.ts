@@ -139,7 +139,7 @@ export interface LedgerRepository {
   listGatewayRefunds(): Promise<GatewayRefundRecord[]>;
   /**
    * 待派发的退款分录（#1014），即退款派发规则每一轮的输入，按条件查出、
-   * 不全表读。口径：①形状同退款分派发——jobId 非空、to 以 REQUESTER:
+   * 不全表读。口径：①形状同原退款派发规则——jobId 非空、to 以 REQUESTER:
    * 开头、from 以 SECURED: 开头或等于 FEE（GUARANTEE 出资的不在内）；
    * ②还没有处理完——不在 gateway_refunds、不在 gateway_refund_shortfalls，
    * 且 gateway_refund_parts 合计 < 分录金额（与 listGatewayRefundEntryIds
