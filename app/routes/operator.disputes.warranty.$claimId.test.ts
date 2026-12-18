@@ -30,6 +30,7 @@ import {
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
+  nonStrings,
   slashBackslash,
 } from "../test/malicious-inputs";
 
@@ -165,10 +166,11 @@ async function createOperator(
  * 期内；Requester 发起 Claim → 原 Worker refuse → Requester 带照片发起
  * Dispute。返回 Claim id 与 Dispute 记录（照片 ref、发起时间给断言用）。
  */
-async function seedWarrantyDispute(): Promise<{
-  claimId: string;
-  dispute: WarrantyDispute;
-}> {
+/**
+ * 造到「有 Claim、原 Worker 已拒绝、还没有 Dispute」为止：loader 与
+ * action 的 404 用例（#2108 拆 5c-1）都用这一层。
+ */
+async function seedWarrantyClaim(): Promise<{ claimId: string }> {
   const repo = state.repo!;
   await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
   await repo.createUser({
@@ -215,11 +217,21 @@ async function seedWarrantyDispute(): Promise<{
     lang: "en",
   });
   await warranty.refuse("worker-1", claim.id);
-  const dispute = await warranty.raiseDispute("requester-1", claim.id, {
+  return { claimId: claim.id };
+}
+
+/** seedWarrantyClaim 之上再由 Requester 带 1 张照片发起质保期 Dispute。 */
+async function seedWarrantyDispute(): Promise<{
+  claimId: string;
+  dispute: WarrantyDispute;
+}> {
+  const warranty = await warrantyFacade();
+  const { claimId } = await seedWarrantyClaim();
+  const dispute = await warranty.raiseDispute("requester-1", claimId, {
     statement: { text: "Worker refused to fix it.\nPlease reassign.", lang: "en" },
     photos: [PNG_BYTES],
   });
-  return { claimId: claim.id, dispute };
+  return { claimId, dispute };
 }
 
 beforeEach(() => {
@@ -461,45 +473,11 @@ describe("/operator/disputes/warranty/:claimId loader：404", () => {
   // Claim 在但还没发起 Dispute：路由取不到 Dispute，同样 404。
   it("Claim 在但还没有 Dispute：404", async () => {
     const { route } = await loadRoute();
-    const repo = state.repo!;
-    await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
-    await repo.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
-    const job = await repo.saveJob({
-      requesterId: "requester-1",
-      title: "Fridge move",
-      description: { text: "Move the fridge downstairs", lang: "en" },
-      price: 12000,
-      timeWindow: {
-        start: new Date("2027-01-08T20:00:00Z"),
-        end: new Date("2027-01-08T22:00:00Z"),
-      },
-      status: "open",
-      publishedAt: NOW,
-      category: snapshotOf(
-        PRESET_CATEGORIES.find((c) => c.id === "carpet-cleaning")!,
-      ),
-    });
-    const claimed = await repo.claimJob(job.id, "worker-1", NOW);
-    const accepted = await repo.transitionAssignment(
-      { ...claimed!, status: "accepted", acceptedAt: NOW },
-      {
-        status: "grabbed",
-        rejections: 0,
-        variations: 0,
-        variationPending: false,
-        disputed: false,
-      },
-    );
-    const warranty = await warrantyFacade();
-    const claim = await warranty.raise("requester-1", accepted!.id, {
-      text: "Tap leaking again",
-      lang: "en",
-    });
-    await warranty.refuse("worker-1", claim.id);
+    const { claimId } = await seedWarrantyClaim();
     const cookie = await createOperator("operator-2", "+64210000005", "general");
 
     const caught = await catchThrown(() =>
-      route.loader(loaderArgs(claim.id, { Cookie: cookie })),
+      route.loader(loaderArgs(claimId, { Cookie: cookie })),
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
@@ -606,6 +584,11 @@ function userTexts(html: string): string[] {
   return [...html.matchAll(/<p class="whitespace-pre-line text-sm">([\s\S]*?)<\/p>/g)].map(
     (match) => match[1],
   );
+}
+
+/** 金额输入框的标签（不存在时 null）：按 name 从服务端渲染 HTML 里抽。 */
+function amountInputOf(html: string): string | null {
+  return html.match(/<input[^>]*name="amount"[^>]*>/)?.[0] ?? null;
 }
 
 describe("/operator/disputes/warranty/:claimId 渲染", () => {
@@ -1303,12 +1286,34 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     // 真 Claim 不受影响，仍未裁决。
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
   });
+
+  it("Claim 在但还没有 Dispute：action 与 loader 同一个 404，不写库（#2108 拆 5c-1）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyClaim();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    // 表单带金额提交（看起来像一次合法的退款裁决）也是 404：预检挡在
+    // 读表单与命令层之前。
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, verdictForm({ amount: "10.00" }), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    // 没有留下 Dispute 记录，账本一条不多。
+    expect(await disputeOf(claimId)).toBeUndefined();
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+  });
 });
 
 // ---- 裁决表单的渲染（#2107）：静态渲染按元素断言表单的存在与收起。
 
 describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
-  it("待裁：区块后出表单——隐藏 intent、两个选项、提交按钮；金额框选了退款才出", () => {
+  it("待裁：区块后出表单——隐藏 intent、两个选项、提交按钮；金额框常驻且不带 required（不开 JS 可用，#2108 拆 5c-1），默认都不选中", () => {
     const html = renderPage();
 
     expect(html.match(/data-testid="warranty-verdict-form"/g)).toHaveLength(1);
@@ -1324,10 +1329,77 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     expect(html).toContain(">Submit ruling</button>");
     // 单选组的 legend 是「Ruling」（zh-CN 由裁决区块的渲染用例覆盖）。
     expect(html).toContain(">Ruling</legend>");
-    // 未选退款：没有金额输入框，也没有错误提示。
-    expect(html).not.toContain('name="amount"');
+    // 金额框服务端渲染的 HTML 里就有、不带 required（不开 JS 时选
+    // 「驳回」提交不被浏览器校验挡住，#2108 拆 5c-1）。
+    const amountInput = amountInputOf(html);
+    expect(amountInput).not.toBeNull();
+    expect(amountInput!).not.toContain("required");
     expect(html).not.toContain("aria-invalid");
   });
+
+  it("action 返回 400 金额错误带回显：退款 radio 选中、金额原样回显、金额字段错误出现（#2108 拆 5c-1）", () => {
+    const html = renderPage(
+      {},
+      { error: "amount", echo: { kind: "refund", amount: "abc" } },
+    );
+
+    // 两个 radio 都在（否定断言前先断言存在），退款的选中、驳回的不选。
+    const radios = [...html.matchAll(/<input[^>]*type="radio"[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    expect(radios).toHaveLength(2);
+    expect(radios.find((tag) => tag.includes('value="refund"'))).toContain(
+      "checked",
+    );
+    expect(radios.find((tag) => tag.includes('value="reject"'))).not.toContain(
+      "checked",
+    );
+    // 金额回显字符串原文，交给 React 转义；字段错误标在金额框上。
+    const amountInput = amountInputOf(html);
+    expect(amountInput).toContain('value="abc"');
+    expect(amountInput).toContain('aria-invalid="true"');
+    expect(text(html)).toContain(
+      "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+    );
+  });
+
+  it.each(
+    [...controlChars, ...nonAsciiLookalikes, ...emptyAndLong, ...nonStrings],
+  )("echo.kind 恶意值（$label）：两个 radio 都不选中（#2108 拆 5c-1）", ({
+    value,
+  }) => {
+    const html = renderPage(
+      {},
+      { error: "kind", echo: { kind: value, amount: "" } },
+    );
+
+    const radios = [...html.matchAll(/<input[^>]*type="radio"[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    expect(radios).toHaveLength(2);
+    expect(radios.join("\n")).not.toContain("checked");
+  });
+
+  it.each(nonStrings)(
+    "echo.amount 非字符串（$label）：金额框回显为空，退款 radio 仍选中（#2108 拆 5c-1）",
+    ({ value }) => {
+      const html = renderPage(
+        {},
+        { error: "amount", echo: { kind: "refund", amount: value } },
+      );
+
+      const amountInput = amountInputOf(html);
+      expect(amountInput).not.toBeNull();
+      expect(amountInput!.match(/value="([^"]*)"/)?.[1] ?? "").toBe("");
+      const radios = [...html.matchAll(/<input[^>]*type="radio"[^>]*>/g)].map(
+        (match) => match[0],
+      );
+      expect(radios).toHaveLength(2);
+      expect(radios.find((tag) => tag.includes('value="refund"'))).toContain(
+        "checked",
+      );
+    },
+  );
 
   it("action 返回 409 / 种类错误：表单顶部出冲突提示、单选组下出种类错误；键外值不出提示（#2132 代理验收补充）", () => {
     const conflict = renderPage({}, { error: "conflict" });

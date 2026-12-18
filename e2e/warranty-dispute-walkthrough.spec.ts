@@ -14,7 +14,7 @@
 // 后面的用例（没有别的文件按行数断言 Dispute 列表）。
 import { expect, test, type Page } from "@playwright/test";
 
-import { cardOf } from "./support/detail-rows";
+import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import {
   acceptAssignment,
   grabAndCheckIn,
@@ -31,9 +31,11 @@ import { clickNav, forbidDirectNavigation } from "./support/navigation";
 
 const OPERATOR_NAV = "Operator main navigation";
 // 本文件独有的账号（#2027：199–203 号段当前没人用）：Worker 不登录（造数
-// 走夹具），只有 Operator 登录一次。
+// 走夹具），只有 Operator 登录一次。第二个用例（#2137）再占 201 / 202。
 const WORKER_PHONE = "+64210000199";
 const OPERATOR_PHONE = "+64210000200";
+const VERDICT_WORKER_PHONE = "+64210000201";
+const VERDICT_OPERATOR_PHONE = "+64210000202";
 
 test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
   let generalPage: Page | undefined;
@@ -173,6 +175,123 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
         exact: true,
       }),
     ).toBeVisible();
+  });
+
+  // #2108 拆 5c-1：裁决表单不开 JS 也可用。造数同上一个用例的夹具，换
+  // 手机号和 Job 标题；关掉 JS 的 context 靠 storageState 带会话（login
+  // 辅助走 page.evaluate，无 JS 下用不了，写法同 main-flow #1613 的无 JS
+  // 用例）。整页 POST：金额填 abc 提交后页面是 400 的响应重渲染——退款
+  // 仍选中、金额回显 abc、错误挂在金额框上、记录没写；改填 10.00 再提交
+  // 后区块显示待财务确认与 NZ$10.00，表单收起。
+  test("不开 JS 提交裁决：金额框服务端渲染就有、不带 required；金额 abc 提交回显种类与金额并报金额错误、记录不变；改填 10.00 提交后待财务确认 NZ$10.00、表单收起（#2108 拆 5c-1）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: VERDICT_WORKER_PHONE,
+      role: "worker",
+    });
+    const verdictTitle = "E2E warranty verdict without JS";
+    const job = await publishE2eJob("requester-1", verdictTitle);
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await submitEvidence(worker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The gate latch came loose again",
+    );
+    await refuseWarrantyClaim(worker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "Latch still broken after the repair visit.",
+    );
+    await repo.createUser({
+      phone: VERDICT_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+
+    // 登录要靠 page.evaluate（无 JS 下用不了）：先在带 JS 的 context 登录，
+    // 再把会话 storageState 带进关掉 JS 的 context（写法同 main-flow
+    // #1613 的无 JS 用例）。
+    const loginContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const loginPage = await loginContext.newPage();
+      await login(
+        loginPage,
+        VERDICT_OPERATOR_PHONE,
+        `/operator/disputes/warranty/${claim.id}`,
+      );
+      const noJsContext = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+        javaScriptEnabled: false,
+        storageState: await loginPage.context().storageState(),
+      });
+      try {
+        const noJs = await noJsContext.newPage();
+        const response = await noJs.goto(
+          `/operator/disputes/warranty/${claim.id}`,
+        );
+        expect(response?.status()).toBe(200);
+        const form = noJs.getByTestId("warranty-verdict-form");
+        await expect(form).toHaveCount(1);
+        const refund = form.getByRole("radio", { name: "Refund" });
+        const reject = form.getByRole("radio", { name: "Reject" });
+        const amount = form.getByRole("textbox", {
+          name: "Refund amount (NZD)",
+        });
+        // 不开 JS：服务端渲染的 HTML 里金额框就在、不带 required（选
+        // 「驳回」提交不被浏览器校验挡住）；radio 默认都不选。
+        await expect(amount).toBeVisible();
+        await expect(amount).not.toHaveAttribute("required");
+        await expect(refund).not.toBeChecked();
+        await expect(reject).not.toBeChecked();
+
+        // 选「退款」、金额填 abc 整页提交：回到本页（400 响应），退款
+        // 仍是选中状态、金额框里是 abc、错误挂在金额框上；裁决区块仍是
+        // Not ruled（记录没写）。
+        await refund.check();
+        await amount.fill("abc");
+        await form.getByRole("button", { name: "Submit ruling" }).click();
+        await expect(noJs).toHaveURL(
+          new RegExp(`/operator/disputes/warranty/${claim.id}$`),
+        );
+        await expect(refund).toBeChecked();
+        await expect(reject).not.toBeChecked();
+        await expect(amount).toHaveValue("abc");
+        await expect(amount).toHaveAttribute("aria-invalid", "true");
+        await expect(
+          form.getByText(
+            "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+          ),
+        ).toBeVisible();
+        const verdictRows = rowsOf(cardOf(noJs, "Ruling status"));
+        await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
+
+        // 改填 10.00 再整页提交：区块显示待财务确认、Refund、NZ$10.00，
+        // 表单不再出现。
+        await amount.fill("10.00");
+        await form.getByRole("button", { name: "Submit ruling" }).click();
+        await expect(noJs).toHaveURL(
+          new RegExp(`/operator/disputes/warranty/${claim.id}$`),
+        );
+        await expect(cell(verdictRows, "Status")).toHaveText(
+          /^Pending finance confirmation$/,
+        );
+        await expect(cell(verdictRows, "Ruling")).toHaveText(/^Refund$/);
+        await expect(cell(verdictRows, "Refund amount")).toHaveText(
+          /^NZ\$10\.00$/,
+        );
+        await expect(form).toHaveCount(0);
+      } finally {
+        await noJsContext.close();
+      }
+    } finally {
+      await loginContext.close();
+    }
   });
 });
 
