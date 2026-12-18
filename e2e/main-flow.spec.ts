@@ -21,8 +21,10 @@ import {
   type Page,
 } from "@playwright/test";
 import { createCookie } from "react-router";
+import Stripe from "stripe";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
+import { assertCents } from "../app/core/money";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import type { GeoFix } from "../app/core/ports";
 import {
@@ -2429,6 +2431,157 @@ test.describe.serial("主链路", () => {
     await expect(listRow.getByRole("cell").nth(1)).toContainText("Cancelled");
     await expect(listRow.getByRole("cell").nth(3)).toContainText("NZ$110.00");
     await expect(listRow.getByRole("cell").nth(4)).toContainText("NZ$5.80");
+  });
+
+  // Price Change 的 Top-up 到账（#2039，#1987 拆 3/5，ADR 0018）：e2e 跑
+  // 生产构建、不连 Stripe，从 UI 走不到补付；夹具直写库造 pending 的
+  // Top-up 并补写 intent（同 marketplace.test.ts 的造法，不经
+  // changeJobPrice——它目前还是加价立即生效），再用和服务进程同一个
+  // STRIPE_WEBHOOK_SECRET（e2e/run.ts 显式给的 whsec_e2e）签名，从浏览器
+  // 上下文 POST 到真实的 webhook 路由。
+  test("Top-up 到账 webhook：带 topUpId 的 succeeded 改价记两笔、重放不重复记账，failed / canceled 什么都不动（#2039）", async () => {
+    const page = requesterPage!;
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "whsec_e2e";
+    const postIntentEvent = async (
+      type: string,
+      intentId: string,
+      metadata: Record<string, string>,
+      eventId: string,
+    ) => {
+      const payload = JSON.stringify({
+        id: eventId,
+        object: "event",
+        type,
+        data: {
+          object: {
+            id: intentId,
+            object: "payment_intent",
+            amount: 3150,
+            currency: "nzd",
+            customer: null,
+            metadata,
+          },
+        },
+      });
+      const response = await page.request.post("/payments/stripe/webhook", {
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": Stripe.webhooks.generateTestHeaderString({
+            payload,
+            secret: webhookSecret,
+          }),
+        },
+        data: payload,
+      });
+      return response.status();
+    };
+    const ledgerOf = async (jobId: string) =>
+      (await repo.listLedgerEntries())
+        .filter((entry) => entry.jobId === jobId)
+        .map((entry) => `${entry.memo}:${entry.amount}`);
+
+    // 到账前：NZ$120 的单（fee NZ$6.30），pending Top-up 加价到 NZ$150
+    //（差额 NZ$30、Service Fee NZ$1.50）。
+    const job = await publishE2eJob("requester-1", "E2E top-up job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    const intentId = `pi_e2etopup${Date.now()}`;
+    await repo.setTopUpPaymentIntent(topUp.id, intentId);
+    const ledgerBefore = await ledgerOf(job.id);
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$120.00");
+
+    // succeeded（带 topUpId）：200；Job 改成 NZ$150、账本多 Secured
+    // Amount NZ$30 与 Service Fee NZ$1.50 两笔、Top-up 转 applied。
+    const metadata = { jobId: job.id, topUpId: topUp.id };
+    expect(
+      await postIntentEvent(
+        "payment_intent.succeeded",
+        intentId,
+        metadata,
+        "evt_e2e_topup_succeeded",
+      ),
+    ).toBe(200);
+    expect(await ledgerOf(job.id)).toEqual([
+      ...ledgerBefore,
+      "Secured Amount:3000",
+      "Service Fee:150",
+    ]);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+    expect((await repo.getJob(job.id))?.price).toBe(15000);
+
+    // 同一事件重放两次：两次都 200，账本仍只多那两笔。
+    for (let i = 0; i < 2; i++) {
+      expect(
+        await postIntentEvent(
+          "payment_intent.succeeded",
+          intentId,
+          metadata,
+          "evt_e2e_topup_succeeded",
+        ),
+      ).toBe(200);
+    }
+    expect(await ledgerOf(job.id)).toEqual([
+      ...ledgerBefore,
+      "Secured Amount:3000",
+      "Service Fee:150",
+    ]);
+
+    // Requester 详情页按新价显示：NZ$150.00，Service Fee 6.30 + 1.50。
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$150.00");
+    await expect(
+      page.getByText("Service Fee", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$7.80");
+    await expect(page.getByText("Total due").locator("..")).toContainText(
+      "NZ$157.80",
+    );
+
+    // 第二笔 pending Top-up 的 failed / canceled（带 topUpId）：都 200，
+    // 不走 failJobPayment——Job 仍 open、价格不变，付款记录、账本、
+    // Top-up 都不变。
+    const second = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(17000),
+      amount: assertCents(2000),
+      fee: assertCents(100),
+    });
+    const secondIntent = `pi_e2etopupfail${Date.now()}`;
+    await repo.setTopUpPaymentIntent(second.id, secondIntent);
+    const paymentBefore = await repo.getJobPayment(job.id);
+    const ledgerAfterApply = await ledgerOf(job.id);
+    for (const type of [
+      "payment_intent.payment_failed",
+      "payment_intent.canceled",
+    ]) {
+      expect(
+        await postIntentEvent(
+          type,
+          secondIntent,
+          { jobId: job.id, topUpId: second.id },
+          `evt_e2e_topup_${type}`,
+        ),
+      ).toBe(200);
+    }
+    const jobAfter = await repo.getJob(job.id);
+    expect(jobAfter?.status).toBe("open");
+    expect(jobAfter?.price).toBe(15000);
+    expect(await repo.getJobPayment(job.id)).toEqual(paymentBefore);
+    expect(await ledgerOf(job.id)).toEqual(ledgerAfterApply);
+    expect((await repo.getTopUp(second.id))?.status).toBe("pending");
+
+    // 收尾：取消这张单，不让它留在 Worker 的可抢列表里影响后面的用例。
+    await cancelE2eJob("requester-1", job.id);
   });
 
   // Grab 后取消（#632 / #782 / #784 / #893）：#784 起取消入口在 Assignment
