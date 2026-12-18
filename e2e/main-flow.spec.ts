@@ -2853,6 +2853,21 @@ test.describe.serial("主链路", () => {
     expect(dataResponse.status()).toBe(403);
   });
 
+  // #2015：Worker 打开 Operator 的 Ban 历史详情页同样 403（页面与 .data）。
+  test("Ban 历史详情：worker-1 访问 /operator/workers/:id 与 .data 都是 403（#2015）", async () => {
+    const page = workerPage!;
+    const response = await page.goto("/operator/workers/worker-2");
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const dataResponse = await page.request.get(
+      `${origin}/operator/workers/worker-2.data`,
+    );
+    expect(dataResponse.status()).toBe(403);
+  });
+
   // #1319 / #1390：付款方式 action（intent=start / confirm / remove）的门禁，
   // 文档 POST 与页面实际发的 .data POST 都测。
   // - Worker：角色门禁在前，403。
@@ -4798,6 +4813,60 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
     expect(await repo.listWorkerBanEvents(banWorker.id)).toHaveLength(2);
+  });
+
+  // #2015（票面 Browser check）：Ban 历史详情页。票面写的是「Worker 2」，
+  // 但共享种子账号不能 Ban，这里沿用上一步的专用 Worker（Ban Target
+  // 2014）：它已有「测试 Ban（明天到期）→ 解除测试」两条事件（第 4 步
+  // 今天到期被拒、没写入）。从列表点 Worker 名进详情页：地址是
+  // /operator/workers/<id>，两行按时间顺序，操作人是 operator-2 的姓名，
+  // 解除行到期日「No expiry」；页面不下发手机号。不存在的 id 得 404。
+  test("Ban 历史详情：operator-2 从列表点 Worker 名进详情，按顺序看到下 Ban 与解除，不存在的 id 404（#2015）", async () => {
+    const page = operatorPage!;
+    const banWorker = await repo.getUserByPhone("+64210002014");
+    expect(banWorker).toBeDefined();
+    const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
+      .toISOString()
+      .slice(0, 10);
+
+    await page.goto("/operator/workers");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/workers");
+    }
+    await page
+      .getByRole("row", { name: /^Ban Target 2014\b/ })
+      .getByRole("link", { name: "Ban Target 2014" })
+      .click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/workers/${banWorker!.id}$`),
+    );
+    await expect(
+      page.getByRole("heading", { name: "Ban history", level: 1 }),
+    ).toBeVisible();
+    await expect(page.getByText("Ban Target 2014", { exact: true })).toBeVisible();
+
+    const rows = page.locator("tbody tr");
+    await expect(rows).toHaveCount(2);
+    const first = rows.nth(0).getByRole("cell");
+    await expect(first.nth(0)).toHaveText("Ban");
+    await expect(first.nth(1)).toHaveText("Operator 2");
+    await expect(first.nth(3)).toHaveText("测试 Ban");
+    await expect(first.nth(4)).toHaveText(tomorrowNz);
+    const second = rows.nth(1).getByRole("cell");
+    await expect(second.nth(0)).toHaveText("Unban");
+    await expect(second.nth(1)).toHaveText("Operator 2");
+    await expect(second.nth(3)).toHaveText("解除测试");
+    await expect(second.nth(4)).toHaveText("No expiry");
+    const html = await page.content();
+    expect(html).not.toContain("+64210002014");
+    expect(html).not.toContain("0210002014");
+
+    const notFound = await page.goto("/operator/workers/no-such-id");
+    expect(notFound?.status()).toBe(404);
+    await expect(
+      page.getByRole("heading", { name: "Page not found" }),
+    ).toBeVisible();
   });
 
   // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
