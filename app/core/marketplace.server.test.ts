@@ -22,7 +22,9 @@ import { FakeNotifier, InMemoryRepository } from "./fakes";
 import { preconditionOf } from "./marketplace/shared";
 import type { Marketplace } from "./marketplace";
 import type {
+  AutoGrabRule,
   CreatePaymentIntentInput,
+  NewJob,
   PaymentGateway,
   PaymentIntentInfo,
   RefundInput,
@@ -2037,59 +2039,65 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
   });
 });
 
+// 匹配的 Worker：资料照 new-job-push-rule.test.ts 的 baseProfile
+// （Mount Eden → Ōtāhuhu 约 10.5 km、半径 15），Category 换成本票发布
+// 用的 general-repair；Job 不要求设备，equipment 留空。#826 与 #2000 的
+// 接线用例共用（提到 describe 外）。
+async function createMatchingWorker() {
+  const worker = await state.repo!.createUser({
+    phone: "+64210000002",
+    role: "worker",
+  });
+  await state.repo!.saveWorkerProfile({
+    userId: worker.id,
+    homeSuburb: "Mount Eden",
+    homeCity: "Auckland",
+    radiusKm: 15,
+    categoryIds: ["general-repair"],
+    equipment: [],
+  });
+  return worker;
+}
+
+// #393 的 publishOpenJob 不带地址，不会匹配任何 Worker：这里发布带
+// 地址的 Job。默认 start 离发布 25 小时：推进时刻早于 start（过期规则
+// 不动它），也早于 start-24h（过期前 24 小时的加价提醒不触发），站内
+// 通知里只会有新 Job 推送。要换 Time Window（#2000 的自动抢单用例要
+// 落在奥克兰本地的周六 09:00–10:00）就传 timeWindow，同样注意 start
+// 距发布超过 24 小时，别把加价提醒引进通知列表。
+async function publishOpenJobWithAddress(
+  marketplace: Marketplace,
+  timeWindow: { start: Date; end: Date } = {
+    start: new Date("2026-12-11T09:00:00.000Z"),
+    end: new Date("2026-12-11T12:00:00.000Z"),
+  },
+) {
+  await state.repo!.createUser({
+    id: "requester-1",
+    phone: "+64210000001",
+    role: "requester",
+  });
+  return marketplace.publishJob({
+    requesterId: "requester-1",
+    title: "Garden tidy-up",
+    description: { text: "Mow the lawn", lang: "en" },
+    price: 15_000,
+    categoryId: "general-repair",
+    timeWindow,
+    address: {
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+    },
+  });
+}
+
 describe("新 Job 推送规则的服务端组装（#826）", () => {
   // serverClock 读系统时间，同 #393：只 fake Date 推时间。
   afterEach(() => {
     vi.useRealTimers();
   });
-
-  // 匹配的 Worker：资料照 new-job-push-rule.test.ts 的 baseProfile
-  // （Mount Eden → Ōtāhuhu 约 10.5 km、半径 15），Category 换成本票发布
-  // 用的 general-repair；Job 不要求设备，equipment 留空。
-  async function createMatchingWorker() {
-    const worker = await state.repo!.createUser({
-      phone: "+64210000002",
-      role: "worker",
-    });
-    await state.repo!.saveWorkerProfile({
-      userId: worker.id,
-      homeSuburb: "Mount Eden",
-      homeCity: "Auckland",
-      radiusKm: 15,
-      categoryIds: ["general-repair"],
-      equipment: [],
-    });
-    return worker;
-  }
-
-  // #393 的 publishOpenJob 不带地址，不会匹配任何 Worker：这里发布带
-  // 地址的 Job。start 离发布 25 小时：推进时刻早于 start（过期规则不
-  // 动它），也早于 start-24h（过期前 24 小时的加价提醒不触发），站内
-  // 通知里只会有新 Job 推送。
-  async function publishOpenJobWithAddress(marketplace: Marketplace) {
-    await state.repo!.createUser({
-      id: "requester-1",
-      phone: "+64210000001",
-      role: "requester",
-    });
-    return marketplace.publishJob({
-      requesterId: "requester-1",
-      title: "Garden tidy-up",
-      description: { text: "Mow the lawn", lang: "en" },
-      price: 15_000,
-      categoryId: "general-repair",
-      timeWindow: {
-        start: new Date("2026-12-11T09:00:00.000Z"),
-        end: new Date("2026-12-11T12:00:00.000Z"),
-      },
-      address: {
-        street: "2/15 Queen St",
-        suburb: "Ōtāhuhu",
-        city: "Auckland",
-        postcode: "1062",
-      },
-    });
-  }
 
   it("生产的 dueRules 注入了 newJobPushRule：publishJob 不同步推，advanceToNow 后匹配的 Worker 收到 newJobAvailable；与 createMarketplace 共用同一个 SmsNotifier", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -2141,6 +2149,161 @@ describe("新 Job 推送规则的服务端组装（#826）", () => {
 
     expect((await marketplace.getJob(job.id))?.status).toBe("expired");
     expect(notifier.items.filter((n) => n.userId === worker.id)).toEqual([]);
+  });
+});
+
+describe("自动抢单规则的服务端组装（#2000）", () => {
+  // serverClock 读系统时间，同 #393：只 fake Date 推时间。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // 组装与发布时刻（奥克兰 12-10 周四 21:00）：giveCompletedJobs 的历史
+  // 单日期都在它之前；Job 的 Time Window 在 36 小时后。
+  const PUBLISHED_AT = new Date("2026-12-10T08:00:00.000Z");
+
+  // Tier 历史照 auto-grab-rule.test.ts 的 giveCompletedJobs（没导出，
+  // 这里照抄）：真实 Assignment 造 accepted 单 + 一条 Requester 评分。
+  // 10 张 accepted 单、平均分 4.0 是 skilled（DEFAULT_TIER_RULES），
+  // 够自动抢单的启用资格；accepted 不在 IN_PROGRESS_STATUSES，不占
+  // Tier 并发上限，历史 Time Window 也都在过去、互不重叠。
+  async function giveCompletedJobs(
+    repo: InMemoryRepository,
+    workerId: string,
+    requesterId: string,
+    count: number,
+    ratingScore: number | null,
+  ) {
+    let lastAssignmentId: string | undefined;
+    for (let i = 0; i < count; i += 1) {
+      const day = new Date(PUBLISHED_AT.getTime() - (i + 1) * 24 * 3600_000);
+      const job = await repo.saveJob(historyJob(requesterId, `history-${i}`, day));
+      const claimed = await repo.claimJob(job.id, workerId, day);
+      if (claimed === undefined) {
+        throw new Error(`前置 claimJob 意外返回 undefined（${i}）`);
+      }
+      const next = await repo.transitionAssignment(
+        { ...claimed, status: "accepted", acceptedAt: day },
+        {
+          status: "grabbed",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+          disputed: false,
+        },
+      );
+      if (next === undefined) {
+        throw new Error(`前置 transitionAssignment 意外返回 undefined（${i}）`);
+      }
+      lastAssignmentId = next.id;
+    }
+    if (ratingScore !== null && lastAssignmentId !== undefined) {
+      await repo.saveRating({
+        assignmentId: lastAssignmentId,
+        raterSide: "requester",
+        raterId: requesterId,
+        rateeId: workerId,
+        score: ratingScore,
+        createdAt: PUBLISHED_AT,
+      });
+    }
+  }
+
+  /** 历史 / 抛弃用的过去单（照 auto-grab-rule.test.ts）：只经仓库直接
+      claim，不走发布与可见性；无 Category、无地址，任何规则都匹配不上。 */
+  function historyJob(requesterId: string, title: string, day: Date): NewJob {
+    return {
+      requesterId,
+      title,
+      description: { text: "history", lang: "en" },
+      price: 10_000,
+      timeWindow: { start: day, end: new Date(day.getTime() + 3600_000) },
+      status: "open",
+      publishedAt: day,
+    };
+  }
+
+  /** 启用的自动抢单规则：general-repair、沿用 Worker 资料的 Service
+      Area、只周六 09:00–18:00（奥克兰本地）——Job 的 Time Window
+      2026-12-11T20:00Z–21:00Z = 奥克兰 12-12 周六 09:00–10:00 落在里面
+      （不能照抄别的用例的 09:00Z–12:00Z：那是奥克兰 22:00–次日 01:00，
+      跨本地日，autoGrabRuleMatches 一律判 slot 不符）。 */
+  function ruleFor(workerId: string): AutoGrabRule {
+    return {
+      workerId,
+      categoryIds: ["general-repair"],
+      areaMode: "serviceArea",
+      minPriceCents: 5000,
+      days: [6],
+      startTime: "09:00",
+      endTime: "18:00",
+      dailyCap: 3,
+      minIntervalMinutes: 60,
+      enabled: true,
+    };
+  }
+
+  it("生产的 dueRules 注入了 autoGrabRule：发布后立即推进（手动时段内）不抢，过了手动时段 advanceToNow 后符合条件的 Job 被自动抢到，Worker 收到 autoGrabbed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(PUBLISHED_AT);
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+
+    const worker = await createMatchingWorker();
+    // Tier 历史的 Requester 与 Job 发布者分开建：历史单只经仓库直接
+    // claim，不走发布与可见性。
+    const historyRequester = await state.repo!.createUser({
+      phone: "+64210000003",
+      role: "requester",
+    });
+    await giveCompletedJobs(state.repo!, worker.id, historyRequester.id, 10, 4.0);
+    await state.repo!.saveAutoGrabRule(ruleFor(worker.id));
+
+    // 奥克兰本地周六 09:00–10:00、同一本地日；start 距发布 36 小时，
+    // 不会触发过期前 24 小时的加价提醒。
+    const job = await publishOpenJobWithAddress(marketplace, {
+      start: new Date("2026-12-11T20:00:00.000Z"),
+      end: new Date("2026-12-11T21:00:00.000Z"),
+    });
+    expect(job.status).toBe("open");
+
+    // 发布后立即推进：还在手动时段（manualGrabMinutes = 2 分钟，阶段被
+    // 压缩成直接公开后从发布时刻起算）内，接线好的规则也不抢这张 Job。
+    await marketplace.advanceToNow();
+    expect(
+      (await state.repo!.listAssignments()).filter(
+        (assignment) => assignment.jobId === job.id,
+      ),
+    ).toEqual([]);
+
+    // 推进到发布后 30 分钟：手动时段已过，规则替启用了规则的 Worker
+    // 自动成交（走手动 Grab 同一个 grab），并给 Worker 发 autoGrabbed。
+    vi.setSystemTime(new Date("2026-12-10T08:30:00.000Z"));
+    await marketplace.advanceToNow();
+
+    const assignments = (await state.repo!.listAssignments()).filter(
+      (assignment) => assignment.jobId === job.id,
+    );
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0]?.workerId).toBe(worker.id);
+    expect(assignments[0]?.autoGrabbedAt).toEqual(
+      new Date("2026-12-10T08:30:00.000Z"),
+    );
+    // 同一轮里同一个 FakeNotifier 还收到 newJobAvailable（推送规则）、
+    // jobGrabbed（给 Requester）：按 kind / userId 过滤，不 toEqual 整个
+    // 列表。
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === worker.id &&
+          n.event.kind === "autoGrabbed" &&
+          n.event.jobId === job.id,
+      ),
+    ).toHaveLength(1);
   });
 });
 

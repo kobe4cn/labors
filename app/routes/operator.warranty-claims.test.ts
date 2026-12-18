@@ -6,6 +6,9 @@
 // app/operator/warranty-claims.test.ts，这里只测路由接线：三种队列状态的
 // 行、详情的说明与返修单、Claim 不存在的 404。mock 写法照
 // app/routes/operator.disputes.test.ts。
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route as ListRoute } from "./+types/operator.warranty-claims";
@@ -13,10 +16,12 @@ import type { Route as DetailRoute } from "./+types/operator.warranty-claims.$cl
 import {
   InMemoryWarrantyClaimStore,
   type NewWarrantyClaim,
+  type NewWarrantyDispute,
   type WarrantyClaim,
 } from "../core/warranty-claim";
 import { InMemoryRepository } from "../core/fakes";
 import { countingProxy } from "../test/counting-proxy";
+import { headingTagsByName, linkHrefsByName } from "../test/markup";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -94,6 +99,34 @@ function listArgs(
     params: {},
     context: {},
   } as ListRoute.LoaderArgs;
+}
+
+type DetailRoutes = Awaited<ReturnType<typeof loadRoutes>>["detail"];
+type DetailLoaderData = Awaited<ReturnType<DetailRoutes["loader"]>>;
+
+/** 用 loader 的真实输出渲染详情页静态标记（写法照
+ *  operator.disputes.warranty.$claimId.test.ts 的 renderPage）。 */
+function renderDetailPage(
+  component: ComponentType,
+  loaderData: DetailLoaderData,
+): string {
+  const Stub = createRoutesStub([
+    {
+      id: "routes/operator.warranty-claims.$claimId",
+      path: "/operator/warranty-claims/:claimId",
+      Component: component,
+    },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: [`/operator/warranty-claims/${loaderData.claimId}`],
+      hydrationData: {
+        loaderData: {
+          "routes/operator.warranty-claims.$claimId": loaderData,
+        },
+      },
+    }),
+  );
 }
 
 /** 把 loader 抛出的重定向 / 403 / 404 捕下来。 */
@@ -177,6 +210,10 @@ const RAISED_AT = new Date("2026-12-08T08:00:00.000Z");
 // en：9 Dec 2026, 9:00 pm。
 const ASSIGNED_AT = new Date("2026-12-09T08:00:00.000Z");
 const DESCRIPTION = "Tap is leaking again after the repair.";
+// Dispute 的发起时间与说明：说明不下发到详情页，断言在整份 loader 输出里
+// 搜不到它（#2026）。
+const DISPUTE_RAISED_AT = new Date("2026-12-10T08:00:00.000Z");
+const DISPUTE_STATEMENT = "Worker broke the tap instead of fixing it.";
 
 /** 造 Claim 所属的 Job（标题给列表与详情用）。 */
 async function seedJob(title = "Fix kitchen tap"): Promise<void> {
@@ -243,6 +280,27 @@ async function seedRepair(
     { jobId: jobId, limit: 1_000_000 },
   );
   expect(reassigned?.status).toBe("reassigned");
+}
+
+/**
+ * 直接走 store 端口给 Claim 造一条质保期 Dispute：不走门面 raiseDispute
+ *（本文件的 FakeClock、Assignment 不全，过不了质保期判断）。发起人不传
+ * 就是 Claim 的 Requester；传 resolvedAt / verdictKind 即已结案。
+ */
+async function seedDispute(
+  claim: WarrantyClaim,
+  overrides: Partial<NewWarrantyDispute> = {},
+): Promise<void> {
+  await claimStore().insertDispute({
+    claimId: claim.id,
+    assignmentId: claim.assignmentId,
+    jobId: claim.jobId,
+    raisedBy: claim.requesterId,
+    raisedAt: DISPUTE_RAISED_AT,
+    statement: { text: DISPUTE_STATEMENT, lang: "en" },
+    photoRefs: [],
+    ...overrides,
+  });
 }
 
 beforeEach(() => {
@@ -711,10 +769,14 @@ describe("/operator/warranty-claims/:claimId loader：名字口径（#1690）", 
     expect(JSON.stringify(data)).not.toContain("Unknown user");
   });
 
-  it("查库次数固定：三处 id 去重后一次批量取回，getUsersByIds 只调 1 次（#1690）", async () => {
+  it("查库次数固定：三处 id 去重后一次批量取回，getUsersByIds 只调 1 次；Dispute 一次 getDisputeByClaim，不随 Claim、Dispute 的数量增长（#1690、#2026）", async () => {
     await seedJob();
     const claim = await seedClaim();
     await seedRepair(claim.id);
+    // 另两张 Claim 各带一条 Dispute：详情页的查库次数不该随之增长。
+    for (const workerId of ["worker-3", "worker-4"]) {
+      await seedDispute(await seedClaim({ workerId }));
+    }
     const routes = await loadRoutes();
     const cookie = await createOperator(
       "operator-2",
@@ -725,6 +787,10 @@ describe("/operator/warranty-claims/:claimId loader：名字口径（#1690）", 
     // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
     const counted = countingProxy(state.repo!);
     state.repo = counted.proxy;
+    // claim store 另包一层：门面每次调用时才取 store，换上 proxy 后的
+    // getDisputeByClaim 计得进来（#2026）。
+    const countedStore = countingProxy(claimStore());
+    state.claimStore = countedStore.proxy;
 
     const data = await routes.detail.loader(
       detailArgs(claim.id, "", { Cookie: cookie }),
@@ -732,6 +798,7 @@ describe("/operator/warranty-claims/:claimId loader：名字口径（#1690）", 
 
     expect(data.workerName).toBe("Worker 1");
     expect(counted.calls.getUsersByIds).toBe(1);
+    expect(countedStore.calls.getDisputeByClaim).toBe(1);
   });
 });
 
@@ -768,6 +835,8 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       canAssign: true,
       canCancel: false,
       blockingClaimId: null,
+      // Claim 没有质保期 Dispute：不出「查看 Dispute」链接（#2026）。
+      hasWarrantyDispute: false,
     });
   });
 
@@ -810,6 +879,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       canCancel: true,
       // 挡住另派的是这张 Claim 自己（reassigned），不算别的 Claim（#1698）。
       blockingClaimId: null,
+      hasWarrantyDispute: false,
     });
   });
 
@@ -891,6 +961,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       canAssign: false,
       canCancel: true,
       blockingClaimId: null,
+      hasWarrantyDispute: false,
     });
   });
 
@@ -950,5 +1021,82 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+});
+
+describe("/operator/warranty-claims/:claimId 渲染：查看 Dispute 的链接（#2026）", () => {
+  it("general Operator：Claim 有未结案的质保期 Dispute：Claim 卡片出「View dispute」链接指向证据页，Dispute 的说明不下发到本页", async () => {
+    await seedJob();
+    const claim = await seedClaim();
+    await seedDispute(claim);
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await routes.detail.loader(
+      detailArgs(claim.id, "", { Cookie: cookie }),
+    );
+
+    // loader 只下发布尔：Dispute 的说明留在证据页（#2025），不进本页数据。
+    expect(data.hasWarrantyDispute).toBe(true);
+    expect(JSON.stringify(data)).not.toContain(DISPUTE_STATEMENT);
+
+    const html = renderDetailPage(routes.detail.default, data);
+    expect(linkHrefsByName(html, "View dispute")).toEqual([
+      `/operator/disputes/warranty/${claim.id}`,
+    ]);
+  });
+
+  it("finance Operator：已结案的质保期 Dispute 也算：链接照常出（证据页只读）", async () => {
+    await seedJob();
+    const claim = await seedClaim();
+    await seedDispute(claim, {
+      verdictKind: "refund",
+      amountCents: 5000,
+      submittedBy: "operator-1",
+      submittedAt: DISPUTE_RAISED_AT,
+      confirmedBy: "operator-1",
+      resolvedAt: DISPUTE_RAISED_AT,
+    });
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await routes.detail.loader(
+      detailArgs(claim.id, "", { Cookie: cookie }),
+    );
+
+    expect(data.hasWarrantyDispute).toBe(true);
+    const html = renderDetailPage(routes.detail.default, data);
+    expect(linkHrefsByName(html, "View dispute")).toEqual([
+      `/operator/disputes/warranty/${claim.id}`,
+    ]);
+  });
+
+  it("没有 Dispute：Claim 卡片存在且唯一，没有「View dispute」链接", async () => {
+    await seedJob();
+    const claim = await seedClaim();
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await routes.detail.loader(
+      detailArgs(claim.id, "", { Cookie: cookie }),
+    );
+
+    expect(data.hasWarrantyDispute).toBe(false);
+    const html = renderDetailPage(routes.detail.default, data);
+    // 否定断言前先确认 Claim 卡片渲染出来了（存在且唯一），不算空过。
+    expect(headingTagsByName(html, 2, "Claim")).toHaveLength(1);
+    expect(linkHrefsByName(html, "View dispute")).toEqual([]);
   });
 });
