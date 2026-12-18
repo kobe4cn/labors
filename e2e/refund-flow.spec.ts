@@ -484,7 +484,7 @@ test("Grab 后取消：取消金额卡先显示 Job 价格退款处理中 → �
   // 列表，不共用共享 Worker；号码全库没出现过）。Grab 后还没 Check-in：
   // 取消退整笔托管净额，没有 Call-out Fee 行。
   const grabber = await repo.createUser({
-    phone: "+64210000191",
+    phone: "+64210000291",
     role: "worker",
   });
   await grab(grabber.id, job.id);
