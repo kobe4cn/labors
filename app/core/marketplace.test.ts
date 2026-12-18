@@ -10,7 +10,11 @@ import {
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
-import { JobNotHideableError } from "./marketplace/jobs";
+import {
+  JobNotHideableError,
+  TopUpAlreadyPendingError,
+  type ChangeJobPriceResult,
+} from "./marketplace/jobs";
 import type { SavedPaymentMethod } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
@@ -5615,20 +5619,104 @@ function changeJobPriceUntrusted(
   requesterId: string,
   jobId: string,
   newPrice: unknown,
-): Promise<Job> {
+): Promise<ChangeJobPriceResult> {
   const untrusted = marketplace as {
     changeJobPrice(
       requesterId: string,
       jobId: string,
       newPrice: unknown,
-    ): Promise<Job>;
+    ): Promise<ChangeJobPriceResult>;
   };
   return untrusted.changeJobPrice(requesterId, jobId, newPrice);
 }
 
+/**
+ * 默认 setup 包了 withInstantPayment（#2041）：加价立即到账生效、返回
+ * changed；拿到别的结果说明包装没生效，直接让用例失败。
+ */
+function changedJob(result: ChangeJobPriceResult): Job {
+  if (result.kind !== "changed") {
+    throw new Error(`expected changed, got ${result.kind}`);
+  }
+  return result.job;
+}
+
+/** 加价建的 Top-up 收款意图（#2041：加价走 Top-up 的 PI，不再 charge）。 */
+function topUpIntents(payments: FakePaymentGateway) {
+  return payments.paymentIntents
+    .filter((intent) => intent.topUpId !== undefined)
+    .map((intent) => ({
+      jobId: intent.jobId,
+      topUpId: intent.topUpId,
+      amount: intent.amount,
+    }));
+}
+
+/** 这张 Job 的全部 Top-up（按创建顺序）。 */
+async function topUpsOf(repo: InMemoryRepository, jobId: string) {
+  return (await repo.getTopUpsByJobIds([jobId])).get(jobId) ?? [];
+}
+
 describe("changeJobPrice：Grab 前改价（#390）", () => {
-  it("加价：先向网关 charge 价差 + Service Fee 差额，追加两笔进账分录，Job 价格更新", async () => {
-    const { marketplace, payments, clock } = await setup();
+  it("加价：记 pending 的 Price Change Top-up（价差与 Service Fee 差额分开存）、建 PI 并落库，Job 价格、账本、阶段都不变，不 charge，旧价仍可 Grab（#2041）", async () => {
+    const { marketplace, payments, clock, repo } = await setup({
+      instantPayment: false,
+    });
+    // general-repair 预置费率 5% + $0.30（10000 的 Service Fee = 530），
+    // 不要求证照，w1 能直接 Grab
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "general-repair",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    const job = await marketplace.getJob(awaiting.id);
+    assert(job !== undefined && job.status === "open");
+    const ledgerBefore = await marketplace.getLedger();
+    expect(ledgerBefore).toHaveLength(2);
+    const phaseBefore = await repo.getJobOpenPhase(job.id);
+
+    clock.advance(60_000);
+    const result = await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+    // 20000 的 Service Fee = 1030：价差 10000、Fee 差额 500 分开记
+    assert(result.kind === "topUpPending");
+    expect(result.topUp).toMatchObject({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 20_000,
+      amount: 10_000,
+      fee: 500,
+      status: "pending",
+    });
+    const intent = payments.paymentIntents.find(
+      (i) => i.topUpId === result.topUp.id,
+    );
+    assert(intent !== undefined);
+    expect(intent).toMatchObject({ jobId: job.id, amount: 10_500 });
+    expect(result.topUp.paymentIntentId).toBe(intent.id);
+    expect(result.clientSecret).toBe(intent.clientSecret);
+    // PI id 立刻落库
+    expect((await repo.getTopUp(result.topUp.id))?.paymentIntentId).toBe(
+      intent.id,
+    );
+    expect(await topUpsOf(repo, job.id)).toHaveLength(1);
+    // 不再离线 charge
+    expect(payments.charges).toEqual([]);
+    // Job 价格、状态、账本、开放阶段都不变
+    expect(await marketplace.getJob(job.id)).toEqual(job);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(await repo.getJobOpenPhase(job.id)).toEqual(phaseBefore);
+
+    // 按旧价可 Grab
+    const assignment = await marketplace.grab("w1", job.id);
+    expect(assignment.jobId).toBe(job.id);
+    const grabbed = await marketplace.getJob(job.id);
+    expect(grabbed?.status).toBe("grabbed");
+    expect(grabbed?.price).toBe(10_000);
+  });
+
+  it("加价（默认 setup 包 withInstantPayment）：Top-up 立即到账，返回 changed，追加两笔进账分录，Job 价格更新", async () => {
+    const { marketplace, payments, clock, repo } = await setup();
     // plumbing 预置费率 5% + $0.30：10000 的 Service Fee = 530
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
@@ -5636,14 +5724,17 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     });
 
     clock.advance(60_000);
-    const changed = await marketplace.changeJobPrice("r1", job.id, 20_000);
+    const result = await marketplace.changeJobPrice("r1", job.id, 20_000);
 
-    // 20000 的 Service Fee = 1030，差额 500；charge = 价差 10000 + 500
-    //（发布不再 charge，只创建金额 10000 + 530 的 PaymentIntent）
-    expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 10_500 },
+    // 20000 的 Service Fee = 1030，差额 500；Top-up 的 PI = 价差 10000 + 500
+    expect(payments.charges).toEqual([]);
+    const [topUp] = await topUpsOf(repo, job.id);
+    assert(topUp !== undefined);
+    expect(topUp).toMatchObject({ status: "applied", amount: 10_000, fee: 500 });
+    expect(topUpIntents(payments)).toEqual([
+      { jobId: job.id, topUpId: topUp.id, amount: 10_500 },
     ]);
-    expect(changed).toEqual({ ...job, price: 20_000 });
+    expect(result).toEqual({ kind: "changed", job: { ...job, price: 20_000 } });
     expect((await marketplace.getJob(job.id))?.price).toBe(20_000);
 
     const entries = await marketplace.getLedger();
@@ -5679,12 +5770,13 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     });
 
     clock.advance(60_000);
-    const changed = await marketplace.changeJobPrice("r1", job.id, 6_000);
+    const result = await marketplace.changeJobPrice("r1", job.id, 6_000);
 
     // 降价退款在 #24 前只记账、不调网关；发布也只创建 PaymentIntent
-    //（金额 10000 + 530）不 charge：全程没有 charge
+    //（金额 10000 + 530）不 charge：全程没有 charge，也不建 Top-up
     expect(payments.charges).toEqual([]);
-    expect(changed).toEqual({ ...job, price: 6_000 });
+    expect(topUpIntents(payments)).toEqual([]);
+    expect(result).toEqual({ kind: "changed", job: { ...job, price: 6_000 } });
 
     const entries = await marketplace.getLedger();
     expect(entries).toHaveLength(4);
@@ -5720,11 +5812,10 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     await marketplace.changeJobPrice("r1", job.id, 15_000);
     await marketplace.changeJobPrice("r1", job.id, 12_000);
 
-    // 只有加价那次 charge：15000 的 Fee = 780、差额 250，charge 5000 + 250；
-    // 第二次降价不调网关，发布也不再 charge
-    expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 5_250 },
-    ]);
+    // 只有加价那次建 Top-up 的 PI：15000 的 Fee = 780、差额 250，
+    // 金额 5000 + 250；第二次降价不调网关，全程不 charge
+    expect(payments.charges).toEqual([]);
+    expect(topUpIntents(payments).map((i) => i.amount)).toEqual([5_250]);
 
     const after = balances(await marketplace.getLedger());
     expect(after.get(`SECURED:${job.id}`)).toBe(12_000);
@@ -5738,10 +5829,9 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
 
     await marketplace.changeJobPrice("r1", job.id, 12_000);
 
-    // 零费率：charges 只有加价 2000 那一笔（发布不 charge）
-    expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 2_000 },
-    ]);
+    // 零费率：Top-up 的 PI 只有价差 2000（Fee 差额 0），不 charge
+    expect(payments.charges).toEqual([]);
+    expect(topUpIntents(payments).map((i) => i.amount)).toEqual([2_000]);
     const entries = await marketplace.getLedger();
     expect(entries).toHaveLength(3);
     // Fee 差额为 0 不写新分录：Service Fee 只有发布那笔 0 元的
@@ -5834,8 +5924,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     ).rejects.toThrow(/cannot be changed/);
   });
 
-  it("加价超过单张付款上限：扣款之前拒绝，不 charge、不记账、价格不变（#867）", async () => {
-    const { marketplace, payments } = await setup();
+  it("加价超过单张付款上限：记 Top-up 之前拒绝，不建 Top-up 和 PI、不记账、价格不变（#867）", async () => {
+    const { marketplace, payments, repo } = await setup();
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
       categoryId: "plumbing",
@@ -5851,6 +5941,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore.length);
     expect(payments.charges).toEqual([]);
+    expect(topUpIntents(payments)).toEqual([]);
+    expect(await topUpsOf(repo, job.id)).toEqual([]);
   });
 
   it("加价恰好等于单张付款上限：照常改价（含边界值本身，#867）", async () => {
@@ -5860,18 +5952,13 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       categoryId: "plumbing",
     });
 
-    const changed = await marketplace.changeJobPrice(
-      "r1",
-      job.id,
-      20_000,
-      21_030,
+    const changed = changedJob(
+      await marketplace.changeJobPrice("r1", job.id, 20_000, 21_030),
     );
 
     expect(changed.price).toBe(20_000);
-    // 价差 10_000 + Service Fee 差额 500
-    expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 10_500 },
-    ]);
+    // Top-up 的 PI：价差 10_000 + Service Fee 差额 500
+    expect(topUpIntents(payments).map((i) => i.amount)).toEqual([10_500]);
   });
 
   it("降价不受单张付款上限约束：上限比现价还小也照降（#867）", async () => {
@@ -5881,7 +5968,9 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       categoryId: "plumbing",
     });
 
-    const changed = await marketplace.changeJobPrice("r1", job.id, 6_000, 1);
+    const changed = changedJob(
+      await marketplace.changeJobPrice("r1", job.id, 6_000, 1),
+    );
 
     expect(changed.price).toBe(6_000);
     // 降价不调网关（#24 前只记账）
@@ -5923,9 +6012,14 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     }
   });
 
-  it("changeJobPrice 读账本时插入 Grab：改价被拒，Job 按原价 grabbed，账本不动（#482）", async () => {
-    const { marketplace, repo } = await setup();
-    const job = await marketplace.publishJob(publishInput("r1"));
+  it("changeJobPrice 加价读账本时插入 Grab：只留下 pending 的 Top-up，Job 按原价 grabbed，账本不动（#482，#2041）", async () => {
+    // 未包装：加价只记待补付，到账时 confirmTopUp 见 Job 已 grabbed 会退回
+    //（#2040），这里只看 core 层记下的状态。
+    const { marketplace, repo } = await setup({ instantPayment: false });
+    const awaiting = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.confirmJobPayment(awaiting.id);
+    const job = await marketplace.getJob(awaiting.id);
+    assert(job !== undefined && job.status === "open");
     const original = repo.listLedgerEntries.bind(repo);
     vi.spyOn(repo, "listLedgerEntries").mockImplementationOnce(async () => {
       const snapshot = await original();
@@ -5933,32 +6027,202 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       return snapshot;
     });
 
-    await expect(
-      marketplace.changeJobPrice("r1", job.id, 12_000),
-    ).rejects.toThrow(/no longer open/);
+    const result = await marketplace.changeJobPrice("r1", job.id, 12_000);
 
+    expect(result.kind).toBe("topUpPending");
     const current = await marketplace.getJob(job.id);
     expect(current?.status).toBe("grabbed");
     expect(current?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(2);
+    const topUps = await topUpsOf(repo, job.id);
+    expect(topUps.map((t) => t.status)).toEqual(["pending"]);
   });
 
-  it("网关扣款失败：价格和账本都不动", async () => {
-    const { marketplace, payments } = await setup();
+  it("网关建 Top-up 的 PI 失败：Top-up 没留下 PI id，价格和账本都不动", async () => {
+    const { marketplace, payments, repo } = await setup();
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
       categoryId: "plumbing",
     });
 
-    payments.failNextCharge();
+    vi.spyOn(payments, "createTopUpPaymentIntent").mockRejectedValueOnce(
+      new Error("gateway down"),
+    );
     await expect(
       marketplace.changeJobPrice("r1", job.id, 20_000),
-    ).rejects.toThrow(/charge failed/);
+    ).rejects.toThrow(/gateway down/);
 
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(2);
-    // 失败的那次 charge 不入账；发布也只创建 PaymentIntent 不 charge
     expect(payments.charges).toHaveLength(0);
+    expect(topUpIntents(payments)).toEqual([]);
+    const topUps = await topUpsOf(repo, job.id);
+    expect(topUps).toHaveLength(1);
+    expect(topUps[0]?.status).toBe("pending");
+    expect(topUps[0]?.paymentIntentId).toBeUndefined();
+  });
+
+  it("沿用没有 PI id 的 pending Top-up（上次建 PI 前中断）：再建一次并补写落库", async () => {
+    const { marketplace, payments, repo } = await setup({
+      instantPayment: false,
+    });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    vi.spyOn(payments, "createTopUpPaymentIntent").mockRejectedValueOnce(
+      new Error("gateway down"),
+    );
+    await expect(
+      marketplace.changeJobPrice("r1", awaiting.id, 20_000),
+    ).rejects.toThrow(/gateway down/);
+
+    const result = await marketplace.changeJobPrice("r1", awaiting.id, 20_000);
+
+    assert(result.kind === "topUpPending");
+    const [intent] = payments.paymentIntents.filter(
+      (i) => i.topUpId === result.topUp.id,
+    );
+    assert(intent !== undefined);
+    expect(result.clientSecret).toBe(intent.clientSecret);
+    expect((await repo.getTopUp(result.topUp.id))?.paymentIntentId).toBe(
+      intent.id,
+    );
+    expect(await topUpsOf(repo, awaiting.id)).toHaveLength(1);
+  });
+
+  it("加价但账上已收的 Service Fee 偏多（Fee 差额为负）：记 Top-up 之前拒绝，不建 Top-up 和 PI、价格和账本不变（#2041）", async () => {
+    const { marketplace, payments, repo, clock } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    // 多收 600 的 Service Fee：新价 11_000 的 Fee = 580，账上已收 530 + 600
+    await repo.appendLedgerEntry({
+      at: clock.now(),
+      from: "REQUESTER:r1",
+      to: "FEE",
+      amount: 600,
+      jobId: job.id,
+      memo: "Service Fee",
+    });
+    const ledgerBefore = await marketplace.getLedger();
+
+    await expect(
+      marketplace.changeJobPrice("r1", job.id, 11_000),
+    ).rejects.toThrow(/ledger is inconsistent/);
+
+    expect(await topUpsOf(repo, job.id)).toEqual([]);
+    expect(topUpIntents(payments)).toEqual([]);
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("已有 pending 的 Top-up、同价再加价：沿用那一笔，用 getPaymentIntent 取回 PI，不再建 PI（#2041）", async () => {
+    const { marketplace, payments, repo } = await setup({
+      instantPayment: false,
+    });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    const first = await marketplace.changeJobPrice("r1", awaiting.id, 20_000);
+    assert(first.kind === "topUpPending");
+    const ledgerBefore = await marketplace.getLedger();
+    const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+    const getSpy = vi.spyOn(payments, "getPaymentIntent");
+
+    const second = await marketplace.changeJobPrice("r1", awaiting.id, 20_000);
+
+    assert(second.kind === "topUpPending");
+    expect(createSpy).toHaveBeenCalledTimes(0);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy).toHaveBeenCalledWith(first.topUp.paymentIntentId);
+    expect(second.topUp.id).toBe(first.topUp.id);
+    expect(second.topUp.paymentIntentId).toBe(first.topUp.paymentIntentId);
+    expect(second.clientSecret).toBe(first.clientSecret);
+    expect(topUpIntents(payments)).toHaveLength(1);
+    expect(await topUpsOf(repo, awaiting.id)).toHaveLength(1);
+    expect((await marketplace.getJob(awaiting.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("沿用的 PI 读回 clientSecret 为 null：抛错，不返回空串", async () => {
+    const { marketplace, payments } = await setup({ instantPayment: false });
+    const awaiting = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.confirmJobPayment(awaiting.id);
+    const first = await marketplace.changeJobPrice("r1", awaiting.id, 12_000);
+    assert(first.kind === "topUpPending");
+    const real = await payments.getPaymentIntent(
+      first.topUp.paymentIntentId ?? "",
+    );
+    vi.spyOn(payments, "getPaymentIntent").mockResolvedValueOnce({
+      ...real,
+      clientSecret: null,
+    });
+
+    await expect(
+      marketplace.changeJobPrice("r1", awaiting.id, 12_000),
+    ).rejects.toThrow(/no client secret/);
+  });
+
+  it("已有 pending 的 Top-up、换一个价再加价：抛 TopUpAlreadyPendingError，Top-up、Job、账本都不变（#2041）", async () => {
+    const { marketplace, payments, repo } = await setup({
+      instantPayment: false,
+    });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    const first = await marketplace.changeJobPrice("r1", awaiting.id, 20_000);
+    assert(first.kind === "topUpPending");
+    const topUpsBefore = await topUpsOf(repo, awaiting.id);
+    const jobBefore = await marketplace.getJob(awaiting.id);
+    const ledgerBefore = await marketplace.getLedger();
+    const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+
+    await expect(
+      marketplace.changeJobPrice("r1", awaiting.id, 25_000),
+    ).rejects.toThrow(TopUpAlreadyPendingError);
+
+    expect(createSpy).toHaveBeenCalledTimes(0);
+    expect(await topUpsOf(repo, awaiting.id)).toEqual(topUpsBefore);
+    expect(await marketplace.getJob(awaiting.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("补付期间降过价、再加回 pending 那一笔的同价：差额已过期，抛 TopUpAlreadyPendingError，Top-up、Job、账本都不变（#2041）", async () => {
+    const { marketplace, payments, repo } = await setup({
+      instantPayment: false,
+    });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    const first = await marketplace.changeJobPrice("r1", awaiting.id, 12_000);
+    assert(first.kind === "topUpPending");
+    // 降价不看 pending Top-up，照旧立即生效
+    const lowered = await marketplace.changeJobPrice("r1", awaiting.id, 9_000);
+    expect(lowered.kind).toBe("changed");
+    expect((await marketplace.getJob(awaiting.id))?.price).toBe(9_000);
+    const topUpsBefore = await topUpsOf(repo, awaiting.id);
+    const jobBefore = await marketplace.getJob(awaiting.id);
+    const ledgerBefore = await marketplace.getLedger();
+    const getSpy = vi.spyOn(payments, "getPaymentIntent");
+
+    await expect(
+      marketplace.changeJobPrice("r1", awaiting.id, 12_000),
+    ).rejects.toThrow(TopUpAlreadyPendingError);
+
+    expect(getSpy).toHaveBeenCalledTimes(0);
+    expect(await topUpsOf(repo, awaiting.id)).toEqual(topUpsBefore);
+    expect(topUpsBefore.map((t) => t.status)).toEqual(["pending"]);
+    expect(await marketplace.getJob(awaiting.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
   });
 
   it.each([
@@ -6163,7 +6427,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     );
   });
 
-  it("网关扣款失败：阶段记录不变（照「网关扣款失败：价格和账本都不动」写法）", async () => {
+  it("网关建 Top-up 的 PI 失败：阶段记录不变（照「网关建 Top-up 的 PI 失败」写法）", async () => {
     const { repo, marketplace, payments, clock } = await setup();
     await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
     await grantCertifiedCredential(repo, "w-senior", "wc-745-d");
@@ -6176,10 +6440,12 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
 
       // 拨一分钟：否则重开算出的阶段与发布时那条相同，阶段被错写也测不出
       clock.advance(60_000);
-      payments.failNextCharge();
+      vi.spyOn(payments, "createTopUpPaymentIntent").mockRejectedValueOnce(
+        new Error("gateway down"),
+      );
       await expect(
         marketplace.changeJobPrice("r1", job.id, 20_000),
-      ).rejects.toThrow(/charge failed/);
+      ).rejects.toThrow(/gateway down/);
 
       expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
       expect(await repo.getJobOpenPhase(job.id)).toEqual(before);
@@ -6279,8 +6545,9 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     // 发布 2 笔 + 插入的加价 2 笔 + 降价 2 笔，被测改价没有写分录
     expect(await marketplace.getLedger()).toHaveLength(6);
-    // 只有插入的加价 charge 一笔，被测改价没有扣款（发布不 charge）
-    expect(payments.charges).toHaveLength(1);
+    // 只有插入的加价建过 Top-up 的 PI，被测改价没有建（全程不 charge）
+    expect(payments.charges).toEqual([]);
+    expect(topUpIntents(payments)).toHaveLength(1);
     await expectInvariant(marketplace, job.id);
   });
 

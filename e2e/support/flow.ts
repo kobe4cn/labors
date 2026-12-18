@@ -258,18 +258,25 @@ export function seedE2eOrganization(
 }
 
 /** Requester 在 Grab 前改价（#855 的 priceChanged 用例）：走真实
- *  changeJobPrice（加价经 fake 网关补付、账本补记），不直接写 jobs 表。
- *  newPriceCents 是整数分。 */
-export function changeE2eJobPrice(
+ *  changeJobPrice，不直接写 jobs 表。加价在 core 里只记待补付
+ *  （#2041），e2e 夹具包了 withInstantPayment，加价立即到账生效、
+ *  返回 changed。newPriceCents 是整数分。 */
+export async function changeE2eJobPrice(
   requesterId: string,
   jobId: string,
   newPriceCents: number,
 ): Promise<Job> {
-  return marketplace().changeJobPrice(
+  const result = await marketplace().changeJobPrice(
     requesterId,
     jobId,
     assertCents(newPriceCents),
   );
+  if (result.kind !== "changed") {
+    throw new Error(
+      `changeE2eJobPrice: job ${jobId} top-up still pending; e2e marketplace must be wrapped with withInstantPayment`,
+    );
+  }
+  return result.job;
 }
 
 /** Requester 在 Grab 前取消 Job（#1415 的「无法抢单」用例）：走真实

@@ -65,6 +65,39 @@ export class PaymentLimitExceededError extends Error {
 }
 
 /**
+ * changeJobPrice 加价因「这张 Job 已有一笔 pending 的 Top-up、不能沿用」
+ * 拒绝（#2041，ADR 0018「一次只有一笔」）：那一笔的 newPrice 与本次
+ * 新价格不同，或同价但它的 amount / fee 已不等于按当前价格算出的差额
+ * （补付期间又降过价，沿用到账也会被 confirmTopUp 退回）。记 Top-up、
+ * 建 PaymentIntent 之外什么都不写：Top-up、Job、账本都不变。
+ */
+export class TopUpAlreadyPendingError extends Error {
+  readonly jobId: string;
+  readonly topUpId: string;
+  constructor(jobId: string, topUpId: string) {
+    super(`job ${jobId} already has pending top-up ${topUpId}`);
+    this.name = "TopUpAlreadyPendingError";
+    this.jobId = jobId;
+    this.topUpId = topUpId;
+  }
+}
+
+export function isTopUpAlreadyPendingError(
+  error: unknown,
+): error is TopUpAlreadyPendingError {
+  return error instanceof TopUpAlreadyPendingError;
+}
+
+/**
+ * changeJobPrice 的结果（#2041，ADR 0018）：降价立即生效返回 changed；
+ * 加价只记待补付，返回 topUpPending——Job 价格不变，客户端凭
+ * clientSecret 在付款页完成补付，到账由 confirmTopUp 改价记账。
+ */
+export type ChangeJobPriceResult =
+  | { kind: "changed"; job: Job }
+  | { kind: "topUpPending"; topUp: TopUp; clientSecret: string };
+
+/**
  * hideJob 因「Job 不是本人名下的、不存在或状态不是 paymentFailed」拒绝
  * （#1413，#695 决定 Q2=A：支付失败的单只读、可隐藏，重试走重新发布）：
  * 写 hiddenAt 之前抛，Job 不动。重复隐藏已隐藏的单不算这条——那是幂等
@@ -476,8 +509,14 @@ export interface JobCommands {
    */
   hideJob(requesterId: string, jobId: string): Promise<void>;
   /**
-   * 该 Job 的 Requester 在 Grab 前改价（#390）：加价先向网关补付
-   * （价差 + Service Fee 差额），降价退还差额（#24 前只记账）；
+   * 该 Job 的 Requester 在 Grab 前改价（#390）：降价立即生效、退还差额
+   * （#24 前只记账），返回 changed；加价先记待补付（#2041，ADR 0018）——
+   * 记一笔 pending 的 Price Change Top-up（amount 是价差、fee 是 Service
+   * Fee 差额，分开存），建 Top-up 的 PaymentIntent 并立刻把 id 落库，返回
+   * topUpPending；Job 价格、账本、开放阶段都不变，到账由 confirmTopUp
+   * 改价记账。已有 pending 时：同价且差额仍对得上就沿用那一笔（有 PI id
+   * 就 getPaymentIntent 取回、不重建）；否则抛 TopUpAlreadyPendingError。
+   * PI id 落库复用，不靠网关只缓存 24 小时的幂等键防重复扣款。
    * Service Fee 按快照费率对新价重算、以账本已收净额多退少补
    * （ADR 0004 第 27 行补充：Grab 前改价按新价重算）。已 Grab /
    * 已取消 / 不存在 / 别人的 Job 抛错；与 Grab 并发时只有一方成功。
@@ -485,7 +524,7 @@ export interface JobCommands {
    *
    * paymentLimitCents（#867，ADR 0010）只约束加价：新价重算的
    * 「价格 + Service Fee」总额超过上限时抛 PaymentLimitExceededError
-   * （扣款之前：不 charge、不记账、价格不动），恰好等于上限放行；
+   * （记 Top-up 之前：不建 PI、不记账、价格不动），恰好等于上限放行；
    * 降价不受限。缺省（个人 Requester / 管理员 / 未授权 Member）
    * 不检查。
    */
@@ -494,7 +533,7 @@ export interface JobCommands {
     jobId: string,
     newPrice: Cents,
     paymentLimitCents?: Cents,
-  ): Promise<Job>;
+  ): Promise<ChangeJobPriceResult>;
   /**
    * 支付成功结算（#692，#517 / #523 的决定 Q1=A：先落库、webhook 推进）：
    * 只对 pendingPayment 的 Job 生效——按付款记录（getJobPayment）的
@@ -546,8 +585,8 @@ export interface JobCommands {
    * Job 仍 open 且 job.price + topUp.amount === topUp.newPrice 时，同一
    * 事务里把 Job 改成 newPrice、按记录上的 amount / fee 追加 Secured
    * Amount 与 Service Fee 两笔分录（为 0 的不写、不按费率重算——费率
-   * 是记待补付那一刻定下的），Top-up 转 applied，然后照 changeJobPrice
-   * 加价那一支重开 Priority Window（以到账时刻起算，ADR 0018）。
+   * 是记待补付那一刻定下的），Top-up 转 applied，然后重开 Priority Window
+   * （以到账时刻起算，ADR 0018）。
    *
    * Top-up 不存在、intent 为空或与事件不一致时打 topup-intent-mismatch
    * 告警后返回、什么都不写（#2068）——applied 的重投要幂等，也绝不对
@@ -641,9 +680,72 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   }
 
   /**
+   * changeJobPrice 的加价分支（#2041，ADR 0018「先记待补付，到账再生效」）：
+   * 只记 pending 的 Price Change Top-up 并建 PaymentIntent，不改 Job、不写
+   * 分录、不重开阶段——这些由 confirmTopUp 在到账时做；Grab 仍按旧价、
+   * 靠 claimJob 的 expectedPrice 防改价竞争。PI id 建好立刻落库，下次
+   * 沿用时用 getPaymentIntent 取回，不靠网关只缓存 24 小时的幂等键防
+   * 重复扣款（#1987）。上次在建 PI 前中断、记录上没有 PI id 时再建一次
+   * （按 topUpId 幂等）并补写。
+   */
+  async function requestPriceChangeTopUp(
+    job: Job,
+    newPrice: Cents,
+    priceDelta: number,
+    feeDelta: number,
+  ): Promise<ChangeJobPriceResult> {
+    // 账上已收的 Service Fee 偏多时 Fee 差额为负：Top-up 不存负数
+    //（confirmTopUp 的 assertCents 也会拒），记 Top-up 之前就拒绝。
+    if (feeDelta < 0) {
+      throw new Error(
+        `job ${job.id} ledger is inconsistent with its price; cannot reprice`,
+      );
+    }
+    const amount = assertCents(priceDelta);
+    const fee = assertCents(feeDelta);
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice,
+      amount,
+      fee,
+    });
+    // savePendingTopUp 已有 pending 时原样返回那一笔：价格或差额对不上
+    // 就不能沿用（差额过期的那笔到账也会被退回），拒绝而不是另开付款。
+    if (
+      topUp.kind !== "price_change" ||
+      topUp.newPrice !== newPrice ||
+      topUp.amount !== amount ||
+      topUp.fee !== fee
+    ) {
+      throw new TopUpAlreadyPendingError(job.id, topUp.id);
+    }
+    let intent: PaymentIntentInfo;
+    if (topUp.paymentIntentId !== undefined) {
+      intent = await payments.getPaymentIntent(topUp.paymentIntentId);
+    } else {
+      intent = await payments.createTopUpPaymentIntent({
+        jobId: job.id,
+        topUpId: topUp.id,
+        amount: assertCents(amount + fee),
+      });
+      await repo.setTopUpPaymentIntent(topUp.id, intent.id);
+    }
+    if (intent.clientSecret === null) {
+      throw new Error(
+        `payment intent ${intent.id} for top-up ${topUp.id} has no client secret`,
+      );
+    }
+    return {
+      kind: "topUpPending",
+      topUp: { ...topUp, paymentIntentId: intent.id },
+      clientSecret: intent.clientSecret,
+    };
+  }
+
+  /**
    * 加价生效后重开 Priority Window（#745，ADR 0018：到账改价也重开）：
-   * changeJobPrice（加价立即生效）与 confirmTopUp（Top-up 到账生效）
-   * 共用。以生效时刻为起点重新起算、只开 Priority Window（算与存的
+   * confirmTopUp（Top-up 到账生效）调用。以生效时刻为起点重新起算、只开 Priority Window（算与存的
    * 口径同发布时，见 open-phase-candidates）。写在生效事务成功之后、
    * 不进事务：这里出错时钱已扣、价已改，抛错会让调用方误以为改价
    * 失败，所以只记日志不抛（口径同 publishJob），没有阶段记录的 Job
@@ -1435,8 +1537,8 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // Member 的单张付款上限（#867，ADR 0010）：只约束加价——降价花的
       // 钱只会更少，即使管理员事后把上限调低，旧单也照样能降（人的
       // 决定见 #867）。比的是按新价重算的「价格 + Service Fee」总额
-      // （与发布的口径一致），恰好等于上限放行。扣款之前抛：不
-      // charge、不记账、价格不动。
+      // （与发布的口径一致），恰好等于上限放行。记 Top-up 之前抛：不
+      // 建 PaymentIntent、不记账、价格不动。
       if (
         paymentLimitCents !== undefined &&
         price > job.price &&
@@ -1453,74 +1555,41 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       const feeDelta = newFee - feeNet;
       // 价差同样对账本净额算（检查通过后等于 job.price），与 feeNet 同口径
       const priceDelta = price - securedNet;
+      if (priceDelta > 0) {
+        return requestPriceChangeTopUp(job, price, priceDelta, feeDelta);
+      }
       // 降价不调网关：Service Fee 差额此时必须是退或不变，否则会记一笔
       // 没有扣款对应的 Service Fee 进账（如发布时 Fee 那笔没写进账本）。
-      if (priceDelta < 0 && feeDelta > 0) {
+      if (feeDelta > 0) {
         throw new Error(
           `job ${jobId} ledger is inconsistent with its price; cannot reprice`,
         );
       }
       const now = clock.now();
-      const entries: NewLedgerEntry[] = [];
+      const entries: NewLedgerEntry[] = [
+        {
+          at: now,
+          from: `SECURED:${job.id}`,
+          to: `REQUESTER:${requesterId}`,
+          amount: assertCents(-priceDelta),
+          jobId: job.id,
+          memo: "Refund Secured Amount",
+        },
+      ];
       // 差额为 0 的那笔不写（零费率 Job 改价只有 Secured Amount 一笔）
-      if (priceDelta !== 0) {
-        entries.push(
-          priceDelta > 0
-            ? {
-                at: now,
-                from: `REQUESTER:${requesterId}`,
-                to: `SECURED:${job.id}`,
-                amount: assertCents(priceDelta),
-                jobId: job.id,
-                memo: "Secured Amount",
-              }
-            : {
-                at: now,
-                from: `SECURED:${job.id}`,
-                to: `REQUESTER:${requesterId}`,
-                amount: assertCents(-priceDelta),
-                jobId: job.id,
-                memo: "Refund Secured Amount",
-              },
-        );
-      }
       if (feeDelta !== 0) {
-        entries.push(
-          feeDelta > 0
-            ? {
-                at: now,
-                from: `REQUESTER:${requesterId}`,
-                to: "FEE",
-                amount: assertCents(feeDelta),
-                jobId: job.id,
-                memo: "Service Fee",
-              }
-            : {
-                at: now,
-                from: "FEE",
-                to: `REQUESTER:${requesterId}`,
-                amount: assertCents(-feeDelta),
-                jobId: job.id,
-                memo: "Refund Service Fee",
-              },
-        );
-      }
-      // 加价先向网关补付（价差 + Service Fee 差额），失败时不写任何
-      // 分录、价格不动；降价不调网关（退款在 #24 前只记账）。已知缺口：
-      // charge 成功但下面的条件更新返回 undefined（并发被 Grab / 取消
-      // 抢先）时钱已扣、未回退——网关没有 refund，接入后由 #24 处理。
-      if (priceDelta > 0) {
-        // 扣款额过 assertCents 并必须为正：不把 0、负数或非整数交给网关
-        const chargeAmount = assertCents(priceDelta + feeDelta);
-        if (chargeAmount <= 0) {
-          throw new Error(
-            `job ${jobId} reprice charge must be positive, got ${chargeAmount}`,
-          );
-        }
-        await payments.charge(requesterId, chargeAmount);
+        entries.push({
+          at: now,
+          from: "FEE",
+          to: `REQUESTER:${requesterId}`,
+          amount: assertCents(-feeDelta),
+          jobId: job.id,
+          memo: "Refund Service Fee",
+        });
       }
       // 条件更新（status + price）把改价与差额记账绑在同一个事务里：
       // 与 Grab、取消并发时只有一方成功，账本写入失败时价格一起回滚。
+      // 降价不重开 Priority Window，阶段记录保持原样。
       const changed = await repo.transitionOpenJobWithEntries(
         { ...job, price },
         { status: "open", price: job.price },
@@ -1529,16 +1598,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       if (changed === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
       }
-      // 加价重开 Priority Window（#745）：每次加价都重开一次（#15 的
-      // 决定），按改价时刻重新起算、只开 Priority Window（算与存的口径
-      // 同发布时，见 open-phase-candidates）。降价（及价格不变、上面已
-      // 抛错）不写，阶段记录保持原样。写在改价事务成功之后、不进事务：
-      // 扣款失败在上面 charge 就抛出，不会留下新阶段；出错只记日志不
-      // 抛的口径见 reopenPriorityWindowForReprice。
-      if (price > job.price) {
-        await reopenPriorityWindowForReprice(job, now);
-      }
-      return changed;
+      return { kind: "changed", job: changed };
     },
 
     async confirmJobPayment(jobId, paymentIntentId, charged) {
@@ -1718,7 +1778,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
       const now = clock.now();
       const entries: NewLedgerEntry[] = [];
-      // memo 口径同 changeJobPrice 加价那一支；金额直接用 Top-up 记录上
+      // memo 口径同发布与改价的分录；金额直接用 Top-up 记录上
       // 的 amount / fee，不按费率重算（费率是记待补付那一刻定下的）。
       // 为 0 的那笔不写（零费率 Job 的 Top-up 只有 Secured Amount 一笔）。
       if (topUp.amount !== 0) {
@@ -1766,7 +1826,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         await refundTopUp(topUp, paymentIntentId);
         return;
       }
-      // 生效后重开 Priority Window（ADR 0018），口径同 changeJobPrice：
+      // 生效后重开 Priority Window（ADR 0018）：
       // 传改价前的快照（openPhaseForReprice 只用 timeWindow 与 id）。
       await reopenPriorityWindowForReprice(job, now);
     },
