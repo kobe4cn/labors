@@ -1070,6 +1070,77 @@ describePg("listAutoGrabsSince 查库次数（PG 专属，#1997）", () => {
   });
 });
 
+// listAbandonedWorkers 给自动分配排除放弃者用（#1999），#1101：查库
+// 次数必须是常数，不是对全表逐条查。
+describePg("listAbandonedWorkers 查库次数（PG 专属，#1999）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("多张 Job 一次查出，空数组不发查询", async () => {
+    // 造 3 条放弃：同一 Worker 时间窗错开（已放弃的行不参与重叠拦截），
+    // claim 后走 transition 转 withdrawn + abandonedAt（Job 回 open）。
+    const jobIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const startHour = 9 + i * 4;
+      const job = await repo.saveJob({
+        requesterId: "requester-1",
+        title: `放弃单 ${i}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date(`2026-01-05T${String(startHour).padStart(2, "0")}:00:00.000Z`),
+          end: new Date(`2026-01-05T${String(startHour + 1).padStart(2, "0")}:00:00.000Z`),
+        },
+        status: "open",
+        publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+      });
+      const claimed = await repo.claimJob(
+        job.id,
+        "worker-1",
+        new Date("2026-01-05T08:30:00.000Z"),
+      );
+      if (claimed === undefined) throw new Error("claimJob 意外返回 undefined");
+      const abandonedAt = new Date(`2026-01-05T09:0${i}:00.000Z`);
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimed, status: "withdrawn", abandonedAt },
+          { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      jobIds.push(job.id);
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      const abandoned = await repo.listAbandonedWorkers(jobIds);
+      expect(abandoned).toHaveLength(3);
+      // 一条 WHERE job_id IN (...) AND abandoned_at IS NOT NULL 拿全部，
+      // 不随 Job 或 Worker 数量增长
+      expect(query).toHaveBeenCalledTimes(1);
+      // 空数组不发 SQL
+      expect(await repo.listAbandonedWorkers([])).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // savePayoutWithLines 的事务性（#1307，PG 专属）：任一批次行写失败
 // 整批回滚。内存 fake 没有 FK，契约演不出回滚，只有 PG 能锁住。
 describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
