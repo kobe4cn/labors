@@ -446,6 +446,35 @@ export default {
   "requester.jobDetail.warranty.confirmRepair": "Confirm repair is done",
   "requester.jobDetail.warranty.confirmConflict":
     "This Warranty Claim can't be confirmed right now. Refresh to see its latest status.",
+  // 发起质保期 Dispute（#1978，#1335 拆 1/2）：refused / timedOut、还在
+  // 质保期内且没有 Dispute 的 Claim 带「发起 Dispute」表单（说明加照片，
+  // 与 Worker 发起 Dispute 同一套规则）；提交后这条 Claim 显示等待
+  // Operator 裁决。一律写完整的「Dispute」（GLOSSARY「Dispute」把 Claim
+  // 列为要避免的词）。照片是辅证、可选（0–5 张）。
+  "requester.jobDetail.warranty.dispute.statementLabel":
+    "Describe what went wrong (required)",
+  "requester.jobDetail.warranty.dispute.photoLabel":
+    "Add photos (optional, up to 5)",
+  "requester.jobDetail.warranty.dispute.submit": "Raise a Dispute",
+  "requester.jobDetail.warranty.dispute.pending":
+    "Dispute submitted, waiting for the Operator's decision",
+  // 说明的字段错误码（与 Worker 发起 Dispute 同一套）：不回显提交的说明。
+  "requester.jobDetail.warranty.dispute.error.statement.required":
+    "Please describe what went wrong.",
+  "requester.jobDetail.warranty.dispute.error.statement.invalidCharacters":
+    "The description contains characters that cannot be saved. Remove special characters and try again.",
+  "requester.jobDetail.warranty.dispute.error.statement.tooLong":
+    "The description must be 500 characters or fewer.",
+  "requester.jobDetail.warranty.dispute.error.photo.tooMany":
+    "You can add up to 5 photos.",
+  "requester.jobDetail.warranty.dispute.error.photo.tooLarge":
+    "One of the photos is too large.",
+  "requester.jobDetail.warranty.dispute.error.photo.invalid":
+    "The photos couldn't be read. Please choose image files again.",
+  // 发起撞上状态变化的 409：Claim 已不是可争议的状态（被别处处理、
+  // 质保期已过或已有 Dispute）。
+  "requester.jobDetail.warranty.dispute.conflict":
+    "This Warranty Claim can't be disputed right now. Refresh to see its latest status.",
   // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
   //「Block」）：未标记时两个按钮；已标记时显示当前状态和「取消」
   //（互斥，后写覆盖，UI 只有一个状态）。不带 Worker 名字。

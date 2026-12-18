@@ -114,6 +114,7 @@ import { parseRejectForm } from "../requester/reject-form";
 import { refundLineDisplay, type RefundLineDisplay } from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
+import { parseWarrantyDisputeForm } from "../requester/warranty-dispute-form";
 import {
   warrantyClaimStatusText,
   type WarrantyClaimDisplayStatus,
@@ -134,7 +135,7 @@ import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
-import { Field, Input } from "../ui/field";
+import { Field, Input, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
@@ -683,7 +684,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 规则同 #1685 的 Core（#1699）：看有没有挡住再发起的 Claim——
   // RAISE_BLOCKING_CLAIM_STATUSES 比「未结束」多 reassigned（另派返修
   // 进行中也不给发），查回来在内存里判断。只下发
-  // 格式化好的串、状态、id（只给列表项当 React key）和 canRaise：不带
+  // 格式化好的串、状态、id（只给列表项当 React key）、canRaise，和 #1978
+  // 起逐条 Claim 的 Dispute 状态（dispute / canRaiseDispute）：不带
   // Date、workerId、requesterId、assignmentId 或整条 Claim（loader 数据
   // 要过 JSON 序列化）。「现在」用生产时钟 new Date()（同上面 Variation
   // 的过期判断）；提交时是否仍在期内由 action 调 Core 再判一次。
@@ -707,9 +709,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       : await getServerWarrantyClaimStore().listByAssignment(
           acceptedAssignment.id,
         );
+  // 质保期 Dispute（#1978，#1335 拆 1/2）：每次请求与 Claim 一样一次查回
+  //（listDisputesByAssignment，不随 Claim 数量增长），按 claimId 建 Map，
+  // 逐条 Claim 判断有没有 Dispute、还在等裁决。
+  const assignmentDisputes =
+    acceptedAssignment === undefined || warrantyDayKey === null
+      ? []
+      : await getServerWarrantyClaimStore().listDisputesByAssignment(
+          acceptedAssignment.id,
+        );
+  const disputeByClaim = new Map(
+    assignmentDisputes.map(({ dispute, claim }) => [claim.id, dispute]),
+  );
   const openClaim = assignmentClaims.find((claim) =>
     RAISE_BLOCKING_CLAIM_STATUSES.includes(claim.status),
   );
+  // 「还在质保期内」按页面加载时刻算（生产时钟 new Date()，同上面的
+  // Variation 过期判断）；提交时是否仍在期内由 action 调 Core 再判一次。
+  // 发起 Dispute 的表单按它逐条 Claim 下发 canRaiseDispute。
+  const warrantyActiveNow =
+    acceptedAt !== undefined &&
+    isWithinWarranty(acceptedAt, job.category?.warrantyDays, new Date());
   // 新的在前：store 按写入顺序返回，这里按发起时间倒序（同刻按 id，
   // 比较写法同 app/requester/job-rows.ts）。说明是用户内容：原文下发，
   // 译文按阅读者语言算（#807），逐条串行 await（#806 的决定）。
@@ -730,6 +750,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         : undefined;
     const repairSubmitted =
       claim.status === "reassigned" && repair?.status === "submitted";
+    // 这张 Claim 的质保期 Dispute（#1978）：有记录就下发 { pending }——
+    // 「等待裁决」按 Dispute 存在且 resolvedAt 为空判断，不看 Claim 状态
+    //（有 Dispute 时 Claim 仍是 refused）；「等待裁决」之外（没有记录）
+    // 是 null。canRaiseDispute 的口径同 Core 的 raiseDispute（#432 决定
+    // 2A）：refused / timedOut、还在质保期内、还没有 Dispute。
+    const claimDispute = disputeByClaim.get(claim.id) ?? null;
     claimViews.push({
       id: claim.id,
       descriptionText: claim.description.text,
@@ -741,6 +767,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       status: claim.status,
       displayStatus: repairSubmitted ? "reassignedRepairSubmitted" : claim.status,
       canConfirm: claim.status === "repairSubmitted" || repairSubmitted,
+      dispute:
+        claimDispute === null
+          ? null
+          : {
+              pending:
+                claimDispute.resolvedAt === undefined,
+            },
+      canRaiseDispute:
+        (claim.status === "refused" || claim.status === "timedOut") &&
+        warrantyActiveNow &&
+        claimDispute === null,
     });
   }
   const warranty =
@@ -874,6 +911,7 @@ const KNOWN_INTENTS = new Set([
   "reject",
   "raiseWarrantyClaim",
   "confirmWarrantyRepair",
+  "raiseWarrantyDispute",
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的四个（等于原价、
@@ -940,6 +978,13 @@ type WarrantyClaimView = {
   /** 是否带「确认返修完成」按钮（#1595）：原 Worker 返修已提交，或另派
    *  返修的返修单已提交。 */
   canConfirm: boolean;
+  /** 这张 Claim 的质保期 Dispute（#1978）：有记录时 { pending }——
+   *  pending 按 resolvedAt 为空判断（不看 Claim 状态）；没有记录是
+   *  null。整条 Dispute 不下发。 */
+  dispute: { pending: boolean } | null;
+  /** 是否带「发起 Dispute」表单（#1978）：refused / timedOut、还在质保
+   *  期内（按页面加载时刻）、还没有 Dispute。 */
+  canRaiseDispute: boolean;
 };
 
 /** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
@@ -970,6 +1015,17 @@ const WARRANTY_CLAIM_CONFLICT_REASONS: readonly WarrantyClaimConflictReason[] =
 function confirmRepairConflictData() {
   return data(
     { conflict: true, intent: "confirmWarrantyRepair" as const },
+    { status: 409 },
+  );
+}
+
+/** 发起质保期 Dispute 撞上状态变化的 409（#1978；形状同确认返修完成：
+ *  conflict + intent，不带 reason——Claim 已不是可争议的状态（被别处
+ *  处理、质保期已过或已有 Dispute）时都用这一条，不回显 Core 的英文
+ *  message）。 */
+function warrantyDisputeConflictData() {
+  return data(
+    { conflict: true, intent: "raiseWarrantyDispute" as const },
     { status: 409 },
   );
 }
@@ -1478,6 +1534,55 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
   }
+  if (intent === "raiseWarrantyDispute") {
+    // 发起质保期 Dispute（#1978，#1335 拆 1/2）：对 refused / timedOut、
+    // 还在质保期内且没有 Dispute 的 Claim 交 Operator 裁决。表单先整体
+    // 校验再动任何东西：claimId 同确认返修完成（getAll 挡重复字段与
+    // File，isPlausibleId 挡控制字符、斜杠、非 ASCII 近形字符、超长串），
+    // 不合格 404、不回显提交值；说明与照片走 parseWarrantyDisputeForm
+    //（包 Worker 发起 Dispute 的同一层解析）——Core 的
+    // validateDisputeRaiseInput 抛普通 Error，不先挡会冒成 500，400 只
+    // 带固定错误码。
+    const lang = await getLang(request);
+    const parsed = await parseWarrantyDisputeForm(form, lang);
+    if (!parsed.ok) {
+      if (parsed.kind === "claimId") {
+        throw data(null, { status: 404 });
+      }
+      return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
+    }
+    try {
+      // 归属由 Core 比对 Claim 的 requesterId（ADR 0007：onBehalfOf 时是
+      // orgId，组织成员可代发）；状态、质保期（按提交时刻）、有没有
+      // Dispute 都由 Core 按当前数据判定。照片 put 在 Core 里做，路由不
+      // 调 photo-store；发起不改 Claim / Assignment 状态、不动账本
+      //（#432 决定 2A）。
+      await commands.raiseWarrantyDispute(
+        parsed.value.claimId,
+        { statement: parsed.value.statement, photos: parsed.value.photos },
+        { onBehalfOf },
+      );
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // 映射按 error.name 判断、不用 instanceof（写法同发起 Claim 分支）。
+      // 不存在与非本人（WarrantyClaimAccessError）→ 404：归属门之外的
+      // 第二道防线；状态不对（WarrantyClaimStateError）、质保期已过
+      //（WarrantyPeriodEndedError）、已有 Dispute（含并发落败，
+      // WarrantyDisputeAlreadyExistsError）→ 409；其他错误原样抛出。
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "WarrantyClaimAccessError") {
+        throw data(null, { status: 404 });
+      }
+      if (
+        errorName === "WarrantyClaimStateError" ||
+        errorName === "WarrantyPeriodEndedError" ||
+        errorName === "WarrantyDisputeAlreadyExistsError"
+      ) {
+        return warrantyDisputeConflictData();
+      }
+      throw error;
+    }
+  }
   // 收藏 / 拉黑接单的 Worker（#739）：目标 Worker 取自服务端读到的本单
   // 在用的 Assignment（写法同 rate 分支），表单不提交 workerId——夹带的
   // 字段被忽略。kind 用 getAll 取（挡重复字段与 File，写法同 rate 的
@@ -1802,6 +1907,30 @@ export default function RequesterJobDetailPage() {
           `requester.jobDetail.warranty.error.${actionData.fieldErrors.description}`,
         )
       : undefined;
+  // 发起质保期 Dispute 表单（#1978）的字段错误：同上按
+  // disputeStatement / disputePhoto 键收窄（fieldErrors 是本页各表单的
+  // 联合，键不重叠）。照片错误码与 Worker 完工表单同一套
+  //（collectPhotos），文案用 requester 自己的键。
+  const disputeStatementError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    "disputeStatement" in actionData.fieldErrors &&
+    actionData.fieldErrors.disputeStatement !== undefined
+      ? t(
+          lang,
+          `requester.jobDetail.warranty.dispute.error.statement.${actionData.fieldErrors.disputeStatement}`,
+        )
+      : undefined;
+  const disputePhotoError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    "disputePhoto" in actionData.fieldErrors &&
+    actionData.fieldErrors.disputePhoto !== undefined
+      ? t(
+          lang,
+          `requester.jobDetail.warranty.dispute.error.photo.${actionData.fieldErrors.disputePhoto}`,
+        )
+      : undefined;
   // 发起表单和「已结束」提示只跟挡住再发起的 Claim 互斥（#1543，#1699
   // 改用 RAISE_BLOCKING_CLAIM_STATUSES、与 Core 同口径）：区块列出全部
   // Claim 之后，已结束（含另派取消退回 refused）的不拦表单，reassigned
@@ -1844,6 +1973,10 @@ export default function RequesterJobDetailPage() {
     } else if (actionData.intent === "confirmWarrantyRepair") {
       // 确认返修完成的冲突（#1583）一条文案：不能落到通用的 editConflict。
       conflictText = t(lang, "requester.jobDetail.warranty.confirmConflict");
+    } else if (actionData.intent === "raiseWarrantyDispute") {
+      // 发起质保期 Dispute 的冲突（#1978）一条文案：Claim 已不是可争议
+      // 的状态（被别处处理、质保期已过或已有 Dispute）。
+      conflictText = t(lang, "requester.jobDetail.warranty.dispute.conflict");
     } else if (claimConflict !== undefined) {
       // 发起 Warranty Claim 的三种冲突（#1542）按 reason 各一条文案。
       conflictText = t(
@@ -2826,7 +2959,9 @@ export default function RequesterJobDetailPage() {
           Input：Core 拒绝 TAB / 换行，不用 textarea。assignmentId 不从
           表单取（服务端按 jobId 找本单在用的 Assignment）。409 的冲突
           文案在上方冲突区——409 会强制重读 loader，表单可能已换成
-          Claim 或「已结束」。以后 #1335 在这里加「发起 Dispute」表单。 */}
+          Claim 或「已结束」。#1978 起 refused / timedOut、还在质保期内、
+          还没有 Dispute 的 Claim 带「发起 Dispute」表单（说明加照片），
+          已提交的说「等待 Operator 裁决」。 */}
       {warranty !== null && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -2887,6 +3022,81 @@ export default function RequesterJobDetailPage() {
                         {t(lang, "requester.jobDetail.warranty.confirmRepair")}
                       </Button>
                     </Form>
+                  )}
+                  {/* 发起质保期 Dispute（#1978，#1335 拆 1/2）：按 loader
+                      算好的 canRaiseDispute 出现——refused / timedOut、
+                      还在质保期内、还没有 Dispute 的那条。同一单可能同时
+                      有多条这样的 Claim，表单带 claimId 指明是哪一条。
+                      说明可以分行（Textarea），照片是辅证、0–5 张；状态
+                      被别处推进时 409，文案在上方冲突区——409 会强制重读
+                      loader，表单可能已换成「等待裁决」。字段错误只带固
+                      定错误码、不回显提交值。 */}
+                  {claim.canRaiseDispute && (
+                    <Form
+                      method="post"
+                      encType="multipart/form-data"
+                      className="flex flex-col gap-3"
+                    >
+                      <input
+                        type="hidden"
+                        name="intent"
+                        value="raiseWarrantyDispute"
+                      />
+                      <input type="hidden" name="claimId" value={claim.id} />
+                      <Field
+                        label={t(
+                          lang,
+                          "requester.jobDetail.warranty.dispute.statementLabel",
+                        )}
+                        error={disputeStatementError}
+                      >
+                        {(control) => (
+                          <Textarea
+                            name="statement"
+                            required
+                            maxLength={MAX_CLAIM_DESCRIPTION_LENGTH}
+                            {...control}
+                          />
+                        )}
+                      </Field>
+                      <Field
+                        label={t(
+                          lang,
+                          "requester.jobDetail.warranty.dispute.photoLabel",
+                        )}
+                        error={disputePhotoError}
+                      >
+                        {(control) => (
+                          <Input
+                            type="file"
+                            name="photos"
+                            accept="image/*"
+                            multiple
+                            {...control}
+                          />
+                        )}
+                      </Field>
+                      <div>
+                        <Button type="submit" disabled={busy}>
+                          {t(
+                            lang,
+                            "requester.jobDetail.warranty.dispute.submit",
+                          )}
+                        </Button>
+                      </div>
+                    </Form>
+                  )}
+                  {/* 已提交 Dispute、还没裁决（#1978）：按 loader 下发的
+                      dispute.pending 显示——有 Dispute 时 Claim 状态仍是
+                      refused，不能拿 Claim 状态判断。裁决由后续子票接上
+                      （#1335 拆 2/2）。 */}
+                  {claim.dispute?.pending && (
+                    <p className="text-sm text-muted-foreground">
+                      {t(
+                        lang,
+                        "requester.jobDetail.warranty.dispute.pending",
+                      )}
+                    </p>
                   )}
                 </li>
               ))}
