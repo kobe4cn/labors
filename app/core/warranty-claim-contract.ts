@@ -2790,29 +2790,64 @@ export function warrantyClaimStoreContract(
       expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
     });
 
-    it("confirmDispute 带 refund：超过同一 Job 的 Guarantee 累计上限抛 GuaranteeAmountError，Dispute 不结案、账本不动", async () => {
-      const { claim, dispute } = await refundVerdictFor("assignment-2");
-      const ledgerBefore = await handle.ledger();
+    it("confirmDispute 带 refund：同一 Job 已有 Guarantee 占用，加上本次才超累计上限时抛 GuaranteeAmountError，Dispute 不结案、账本与事件都不动；剩余额度内成功", async () => {
+      // 契约账本共享：成功用例在 assignment-1，这里用 assignment-2。
+      // 先给同一 Assignment 的另一张 Claim 赔 60.00，占住同一 Job 的额度
+      const earlier = await refusedClaim("assignment-2");
+      const jobId = earlier.jobId;
+      const occupiedEntries: NewLedgerEntry[] = [
+        {
+          at: RAISED_AT,
+          from: "GUARANTEE",
+          to: `REQUESTER:${earlier.requesterId}`,
+          amount: 6_000,
+          jobId,
+          memo: `Guarantee ${earlier.id}`,
+        },
+        {
+          at: RAISED_AT,
+          from: `RECOVERY:${earlier.workerId}`,
+          to: "GUARANTEE",
+          amount: 6_000,
+          jobId,
+          memo: `Recovery ${earlier.id}`,
+        },
+      ];
+      expect(
+        (
+          await store.transitionWithEntries(
+            earlier.id,
+            ["refused", "timedOut"],
+            { status: "guaranteed" },
+            occupiedEntries,
+            { jobId, limit: 10_000 },
+          )
+        )?.status,
+      ).toBe("guaranteed");
 
+      // guaranteed 不算未结：同一 Assignment 再开一张并提交 50.00 的退款裁决
+      const { claim, dispute } = await refundVerdictFor("assignment-2");
+      expect(claim.jobId).toBe(jobId);
+      const ledgerBefore = await handle.ledger();
+      const refundWithLimit = (limit: number) => ({
+        claimId: claim.id,
+        expected: ["refused", "timedOut"] as const,
+        update: { status: "guaranteed" as const },
+        entries: refundEntriesFor(claim),
+        cap: { jobId, limit },
+        recoveryEvent: {
+          cause: "refused" as const,
+          source: "guarantee" as const,
+          at: DISPUTE_RESOLVED_AT,
+        },
+      });
+
+      // 本次 50.00 单独不超 100.00，加上已占用的 60.00 才超
       await expect(
         store.confirmDispute(
           dispute.id,
           { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
-          {
-            claimId: claim.id,
-            expected: ["refused", "timedOut"],
-            update: { status: "guaranteed" },
-            entries: refundEntriesFor(claim).map((entry) => ({
-              ...entry,
-              amount: 6_000,
-            })),
-            cap: { jobId: claim.jobId, limit: 5_000 },
-            recoveryEvent: {
-              cause: "refused",
-              source: "guarantee",
-              at: DISPUTE_RESOLVED_AT,
-            },
-          },
+          refundWithLimit(10_000),
         ),
       ).rejects.toThrow(GuaranteeAmountError);
       const stored = await store.getDisputeByClaim(claim.id);
@@ -2820,7 +2855,19 @@ export function warrantyClaimStoreContract(
       expect(stored?.resolvedAt).toBeUndefined();
       expect((await store.get(claim.id))?.status).toBe("refused");
       expect(await handle.ledger()).toEqual(ledgerBefore);
+      // 占额度那笔没带 recoveryEvent，失败的确认也不能落事件
       expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+
+      // 对照：上限 110.00 时 60.00 + 50.00 恰好用满，确认成功
+      const confirmed = await store.confirmDispute(
+        dispute.id,
+        { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+        refundWithLimit(11_000),
+      );
+      expect(confirmed?.confirmedBy).toBe("operator-2");
+      expect(confirmed?.resolvedAt).toEqual(DISPUTE_RESOLVED_AT);
+      expect((await store.get(claim.id))?.status).toBe("guaranteed");
+      expect(await handle.ledger()).toHaveLength(ledgerBefore.length + 2);
     });
   });
 }
