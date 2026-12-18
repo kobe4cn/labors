@@ -13686,7 +13686,6 @@ describe("grantAdditionalBonus（#161）", () => {
       "01234567-89ab-cdef-0123-456789abcdef",
     );
     expect(await repo.listAdditionalBonuses()).toEqual([bonus]);
-    expect(await repo.listAdditionalBonuses()).toEqual([bonus]);
     const entries = await marketplace.getLedger();
     // Bonus 这一条：平台专户 BONUS 出资，不挂 Job（ADR 0004 边界 2）
     expect(entries.at(-1)).toMatchObject({
