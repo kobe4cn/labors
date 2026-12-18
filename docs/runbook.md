@@ -620,6 +620,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-payment-reconcile-amount-mismatch` | 超时对账找回的意图金额与付款记录不一致 | [小节](#告警-ops-alert-payment-reconcile-amount-mismatch)：核对实际金额与归属，多收的人工退回 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-reconcile-error` | 超时对账推进抛错 | [小节](#告警-ops-alert-payment-reconcile-error)：按 `error=` 看原因，每轮都出现要人工介入 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-reconcile-no-intent` | 超时对账时记录与网关都没有已扣款的意图 | [小节](#告警-ops-alert-payment-reconcile-no-intent)：确认没扣款就让它走正常的过期失败 | `infra/monitoring.tf` |
+| `…-ops-alert-refund-failed` | Stripe 上一笔退款失败或被取消，钱回到 PaymentIntent、Requester 没收到 | [小节](#告警-ops-alert-refund-failed)：按 `refundId` 到 Stripe 后台看失败原因，人工决定怎么补退 | `infra/monitoring.tf` |
 | `…-ops-alert-scheduler-health-error` | 健康检查命令自己抛错（多半连不上库） | [小节](#告警-ops-alert-scheduler-health-error)：先查数据库连通性与迁移 | `infra/monitoring.tf` |
 | `…-ops-alert-scheduler-unhealthy` | 调度进程没在推进（连续 2 次不健康） | [小节](#告警-ops-alert-scheduler-unhealthy)：看 scheduler 任务数与 `system_state.last_advanced_at` | `infra/monitoring.tf` |
 | `…-ops-alert-stripe-collection-disabled` | 收款开关因配置错误被关掉 | [小节](#告警-ops-alert-stripe-collection-disabled)：按 `reason=` 换上正确的 live 密钥并重启 | `infra/monitoring.tf` |
@@ -789,6 +790,53 @@ webhook 回 500，Stripe 会重投、修好前每轮重试。重投时自动再�
 原因——告警行不带 PaymentIntent id，先按 `topUpId` 在 Top-up 记录里查到
 `payment_intent_id`，Stripe 侧的错误再到后台查这个 PaymentIntent 的请求日志，修好后靠
 重投自愈；同一条 topUpId 连续多轮出现才需要人工介入。
+
+### 告警 `[ops-alert] refund-failed`
+
+Stripe 上的一笔退款转成了 failed 或 canceled（#2130）：钱回到了
+PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
+`refund.failed`，或状态为 failed / canceled 的 `refund.updated`，写进
+`gateway_refund_events` 后打这一行，落 web 组：
+
+```
+[ops-alert] refund-failed refundId=<Stripe 退款 id> paymentIntentId=<paymentIntentId> origin=<platform|external>
+```
+
+- **一笔退款只打一次**：是不是「第一次失败」按写入之后库里存的状态判断，
+  不看事件本身。同一事件重投、failed 之后又来 canceled（终止状态之间不
+  互相覆盖），都不再打；乱序到达、库里已经是更新的 succeeded 时，旧的
+  failed 事件写不进去，也不打。顺序按 Stripe 事件的 `created`（秒）比：
+  **同一秒内到达的两个事件按到达顺序覆盖**，后到的生效，与 Stripe 的
+  实际先后不一定一致。
+- **系统已经做了的**：失败的金额已从这个 PaymentIntent 的已退金额里扣
+  回来（口径见下面「退款派发告警（#863）」的「已退金额」），同一
+  PaymentIntent 之后的退款分录按加回来的余额封顶。**不会自动重新退**：
+  这条分录的 `gateway_refunds` / `gateway_refund_parts` 记录还在，派发
+  规则照旧跳过它（人的决定，#1996）。
+- **字段**：`refundId` 是 Stripe 退款号，`origin=platform` 表示退款
+  metadata 带 `ledgerEntryId`，是退款派发规则发出的；`origin=external`
+  表示没带：Stripe 后台手工退款，或 `pf-refund:` / `topup-refund:` 幂等键
+  的自动全额退款（Web 日志里同一 PaymentIntent 前面有
+  `payment-failed-refunded`、或 Top-up 退款的那一行）。
+- **第一步处理**：拿 `refundId` 到 Stripe 后台看这笔退款的失败原因
+  （`failure_reason`，常见是卡已注销、过期），再找到它对应的分录：
+
+  ```sql
+  SELECT 'refunds' AS source, ledger_entry_id, job_id, amount
+  FROM gateway_refunds WHERE reference = '<refundId>'
+  UNION ALL
+  SELECT 'parts', ledger_entry_id, job_id, amount
+  FROM gateway_refund_parts WHERE reference = '<refundId>';
+  ```
+
+  两张表都查不到的是 `origin=external`（没有分录可挂）。钱怎么补给
+  Requester 由人决定，系统里没有入口。要让规则按原路径重发一条
+  `origin=platform` 的分录：等首次退款满 24 小时（Stripe 幂等键过期）后
+  删掉它的 `gateway_refunds` 记录，下一轮按原幂等键重新派发；在
+  `gateway_refund_parts` 里的（拆分路径）不要删，交负责人处理。
+- **前提**：Stripe 控制台里这个 webhook endpoint 必须订阅
+  `refund.created`、`refund.updated`、`refund.failed` 三个事件，少订一个
+  就收不到对应的退款状态，既不计入也不告警（见「已知对账缺口」）。
 
 ## ALB 告警（#1740）
 
@@ -991,6 +1039,12 @@ Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。四条 `refund �
     不写 `gateway_refunds`。每个来源的可退余额 = 这笔来源的实收 − 已退
     （这个 PaymentIntent 在 `gateway_refunds` 与 `gateway_refund_parts`
     两张表里的合计）− 本轮已退。
+  - 两条路径的「已退」都再按 `gateway_refund_events`（webhook 收到的
+    Stripe 退款事件，#2130）调整（#2129）：加上网关外退款（`origin` 为
+    `external`、没失败、退款号不在两张退款表的 `reference` 里），减去
+    两张表里已记录、后来失败或被取消的退款。失败的那笔回到可退余额，
+    但它那条分录**不会自动重发**，见 ops-alert 的
+    [「告警 `[ops-alert] refund-failed`」](#告警-ops-alert-refund-failed)。
 - **分录有了记录就不再派发**：`gateway_refunds`（已退）和
   `gateway_refund_shortfalls`（退不出去的差额，终止状态）都以分录 id 为
   主键，分录出现在其中任何一张里，规则就跳过、不再打日志。
@@ -1049,6 +1103,17 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
 - **字段**：比 `refund dispatch failed` 多一个 `reference`——Stripe 的退款
   id，拿它可以直接在 Stripe 后台找到这笔退款。
 - **处理**：
+  - **不要再在 Stripe 后台手工退一笔**来「补上这笔退款」：钱已经退出去了，
+    再退就是真的重复退款。正确做法只有两种：等下一轮重放自己补落记录
+    （默认，多数情况一轮就好）；或由财务 Operator 在运营端把告警里的
+    `reference` 退款号登记到这条分录上（Job 详情页的「登记网关外退款」
+    入口，`/operator/jobs/<jobId>/refunds`，#2094）——登记会直接写
+    `gateway_refunds` 并留审计，规则看到分录已有记录就跳过、不再派发。
+    重放眼看要拖过 24 小时、幂等键过期后重放会**真的再退一次**的，更要
+    先把退款号登记上，把这条分录标成已处理。登记页只收金额与分录相等的
+    退款：走拆分路径、只退了部分来源的退款号登记不进（金额对不上会被拒，
+    有 parts 的分录也不在登记列表里），这种按下面的对照表把缺的记录补进
+    `gateway_refund_parts`。
   - 只出现一轮：下一轮已经补上，不用处理。查库确认：
 
     ```sql
@@ -1191,17 +1256,25 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
 
 ### 已知对账缺口（#1547、#1556 验收后续）
 
-下面两条只记识别和人工处理。修复（把站外退款计入已退、处理
-`refund.failed`）属于 #1491 或后续票；按资金来源拆退款已落地（ADR 0018，
-#2087），拆退在中途失败后怎么接着退的完整口径在 #2088。
+自 #2130 起这两条由 webhook 自动处理：Stripe 的 `refund.created`、
+`refund.updated`、`refund.failed` 事件写进 `gateway_refund_events`，网关
+外退款自动计入已退金额，`refund.failed` 自动回扣并告警。**前提是 Stripe
+控制台里这个 webhook endpoint 订阅了这三个事件**；上线前、或漏订期间
+发生的退款仍然是下面的缺口，识别和人工处理照旧。按资金来源拆退款已落地
+（ADR 0018，#2087），拆退在中途失败后怎么接着退的完整口径在 #2088。
 
-**1. `gateway_refunds` 与 `gateway_refund_parts` 之外的退款不计入已退
-金额。** Stripe 后台手工退款、`refundFailedJobPayment` 的自动全额退款
-（Job 付款失败后钱又到账时，由 Webhook 原路全额退回，幂等键
-`pf-refund:<jobId>`，没有分录、两张退款表里都不记录）都不在表里，规则
-算出的可退余额比 Stripe 实际能退的多。
-同一 PaymentIntent 后面还有退款分录时，网关会按超额拒绝，表现为每轮一条
-`refund dispatch failed`，不会自己停。
+**1. 网关外退款：webhook 自动记录。** Stripe 后台手工退款、
+`refundFailedJobPayment` 的自动全额退款（Job 付款失败后钱又到账时，由
+Webhook 原路全额退回，幂等键 `pf-refund:<jobId>`，没有分录、两张退款表
+里都不记录）不在 `gateway_refunds` 与 `gateway_refund_parts` 里。webhook
+收到它们的退款事件时按 `origin=external` 写进 `gateway_refund_events`
+（退款 metadata 没有 `ledgerEntryId` 的都算网关外），计入已退金额，同一
+PaymentIntent 后面的退款分录按真实余额封顶，差额走 `refund capped`。
+没收到事件的（漏订事件、上线前的退款），规则算出的可退余额仍比 Stripe
+实际能退的多：同一 PaymentIntent 后面还有退款分录时，网关会按超额拒绝，
+表现为每轮一条 `refund dispatch failed`，不会自己停。下面的识别与处理
+针对这种情况；先按退款号查一下 `gateway_refund_events`，有行说明事件
+已收到、已计入。
 
 - **识别**：
   - 调度进程日志里同一条 entry 每轮一行 `refund dispatch failed`，
@@ -1245,16 +1318,20 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
     WHERE id = '<entryId>';
     ```
 
-**2. 不处理 Stripe 异步的 `refund.failed`。** 规则只要 Stripe 受理退款
-（`refunds.create` 返回）就写 `gateway_refunds`；退款之后在 Stripe 侧
-异步失败时，代码不处理这个事件（Webhook 只认 `payment_intent.succeeded`、
-`payment_intent.payment_failed`、`payment_intent.canceled`），已退金额
-不会回扣。没有告警、没有重试，钱其实还在平台账户里，Requester 没收到。
+**2. Stripe 异步的 `refund.failed`：webhook 自动回扣并告警。** 规则只要
+Stripe 受理退款（`refunds.create` 返回）就写 `gateway_refunds`；退款之后
+在 Stripe 侧异步失败时，webhook 收到 `refund.failed`（或状态为 failed /
+canceled 的 `refund.updated`），把状态写进 `gateway_refund_events`，已退
+金额回扣，并打一行
+[`[ops-alert] refund-failed`](#告警-ops-alert-refund-failed)。不自动重试：
+钱还在平台账户里，Requester 没收到，要人处理。没收到事件的（漏订事件、
+上线前的退款）仍然没有告警、不回扣：
 
-- **识别**：只能靠人工对账。在 Stripe 后台按 `reference` 核对
-  `gateway_refunds` 里的每一笔，退款状态是 failed 的就是这类（按
-  `metadata.ledgerEntryId` 也能反查到分录）。
-- **处理**：发现后由人决定怎么补退，系统里没有入口。要让规则重发这条
+- **识别**：收到告警的，告警行里就有退款号。没收到事件的只能靠人工
+  对账：在 Stripe 后台按 `reference` 核对 `gateway_refunds` 里的每一笔，
+  退款状态是 failed 的就是这类（按 `metadata.ledgerEntryId` 也能反查到
+  分录）。
+- **处理**：由人决定怎么补退，系统里没有入口。要让规则重发这条
   分录，删掉它的 `gateway_refunds` 记录，下一轮会按原幂等键重新派发；
   幂等键还在 24 小时有效期内时重放拿回的还是原来那一笔，所以要等首次
   退款满 24 小时之后再删。

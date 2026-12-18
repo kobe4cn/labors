@@ -1,0 +1,585 @@
+// /operator/jobs/:jobId/refunds（#2094，#1995 拆 4/5）：财务 Operator 的
+// 网关外退款登记页。网关外退款是财务在 Stripe 后台手工退的款（#2139 补充：
+// 整单退款在账本里是两条分录——工单价格一条、平台服务费一条，要按分录
+// 逐条退、一笔退款对应一条分录），退完把 Stripe 退款号登记回来，派发
+// 对账才能把这条例入已退。列表来自 listRegistrableRefundEntries（有网关
+// 记录的分录不出现），登记走 registerExternalRefund（core 里查网关、
+// 锁、写 gateway_refunds + 审计）。财务门禁（ADR 0006）：布局 loader 只
+// 挡非 Operator，这里 loader / action 都自己 requireOperator(request,
+// "finance")；普通运营访问 403。
+import { useEffect, useState } from "react";
+import { data, Link, useFetcher, useLoaderData } from "react-router";
+import type { Route } from "./+types/operator.jobs.$jobId.refunds";
+
+import { commandsFor } from "../auth/commands";
+import { requireOperator } from "../auth/session.server";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import { isRefundRegistrationError } from "../core/marketplace/refund-registration";
+import { getServerMarketplace } from "../core/marketplace.server";
+import type { Cents } from "../core/money";
+import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
+import { parseStrictText } from "../form-text";
+import { rejectCrossSitePost } from "../http.server";
+import { t } from "../i18n";
+import { formatDateTime } from "../i18n/datetime";
+import { getLang } from "../i18n/lang.server";
+import { singleString } from "../operator/category-form";
+import { loadOperatorJobDetail } from "../operator/job-detail";
+import { Alert } from "../ui/alert";
+import { Banknote } from "../ui/icons";
+import { Button } from "../ui/button";
+import { Card, CardTitle } from "../ui/card";
+import { ConfirmDialog } from "../ui/dialog";
+import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { EmptyState } from "../ui/empty-state";
+import { Field, Input } from "../ui/field";
+import { Money } from "../ui/money";
+import { PageHeader } from "../ui/page-header";
+
+export async function loader({ request, params }: Route.LoaderArgs) {
+  const user = await requireOperator(request, "finance");
+  const lang = await getLang(request);
+  // Job 不存在时 404，口径照详情页（loadOperatorJobDetail，路由文件不直
+  // 接 repo.getJob，#203 的 JOB_READ_EXEMPT 不用加）；标题顺路取自详情。
+  const detail = await loadOperatorJobDetail(
+    getServerRepository(),
+    params.jobId,
+    new Date(),
+  );
+  if (detail === undefined) {
+    throw data(null, { status: 404 });
+  }
+  const commands = commandsFor(user, getServerMarketplace());
+  const entries = await commands.listRegistrableRefundEntries(params.jobId);
+  return {
+    lang,
+    jobId: params.jobId,
+    jobTitle: detail.title,
+    // 时间展示串在服务端按语言拼好；金额仍下发 cents，由组件的 Money
+    // 统一加 NZ$ 前缀。memo 是账本分录原文（Refund Secured Amount 等），
+    // 原样显示，财务靠它区分退的是工单价格还是平台服务费。
+    entries: entries.map((entry) => ({
+      id: entry.id,
+      memo: entry.memo,
+      amount: entry.amount,
+      at: formatDateTime(entry.at, lang),
+    })),
+  };
+}
+
+/** action 返回的错误码：core 的 RefundRegistrationError 十一个 code，加
+ *  路由层的 unconfirmed 门禁和 parseStrictText 的三个 reason 错误。组件
+ *  按它映射提示文案（operator.refundRegistration.error.* / form.reason*）。 */
+const REGISTRATION_FORM_ERRORS = [
+  "unconfirmed",
+  "invalidInput",
+  "invalidRefundId",
+  "invalidReason",
+  "entryNotRegistrable",
+  "refundNotFound",
+  "refundNotSucceeded",
+  "paymentNotOfJob",
+  "amountMismatch",
+  "duplicateRefundId",
+  "alreadyRecorded",
+  "gatewayUnavailable",
+  "required",
+  "invalidCharacters",
+  "tooLong",
+] as const;
+
+export type RefundRegistrationFormError =
+  (typeof REGISTRATION_FORM_ERRORS)[number];
+
+type RefundRegistrationFormResult = {
+  error: RefundRegistrationFormError;
+  field?: "refundId" | "reason";
+};
+
+/** actionData 过了序列化，error 只能当 string 读：字典外的值（正常不
+ *  会出现）回落到无提示，不让页面 500（同 operator.recoveries #226）。 */
+function formResultOf(
+  actionData: unknown,
+): RefundRegistrationFormResult | undefined {
+  if (typeof actionData !== "object" || actionData === null) {
+    return undefined;
+  }
+  if (!("error" in actionData) || typeof actionData.error !== "string") {
+    return undefined;
+  }
+  const raw = actionData as { error: string; field?: unknown };
+  if (!(REGISTRATION_FORM_ERRORS as readonly string[]).includes(raw.error)) {
+    return undefined;
+  }
+  const error = raw.error as RefundRegistrationFormError;
+  const field =
+    raw.field === "refundId" || raw.field === "reason" ? raw.field : undefined;
+  return field === undefined ? { error } : { error, field };
+}
+
+export async function action({ request, params }: Route.ActionArgs) {
+  // 检查顺序固定：跨站 → 权限 → 表单 → core，任何拒绝都发生在写库之前。
+  // 403 要 throw 交给 root ErrorBoundary：return 裸 Response 会变成
+  // actionData，组件里取属性就 500（同 operator.recoveries #226）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireOperator(request, "finance");
+  const form = await readFormData(request);
+  // 二次确认是服务端门禁：confirmed 不是严格相等的 "yes"（缺、空串、
+  // 别的值、重复键）一律 400，不进 core、不写库。前端首提交只弹确认框，
+  // 用户在框里确认后才带 confirmed=yes 真正提交。
+  if (singleString(form, "confirmed") !== "yes") {
+    return data(
+      { error: "unconfirmed" } satisfies RefundRegistrationFormResult,
+      { status: 400 },
+    );
+  }
+  // 原因先在路由层清洗（parseStrictText 挡零宽字符与一切控制字符，比
+  // core 的校验更严），失败直接 400 加字段错误，不进 core、不进锁
+  //（同 operator.recoveries）。表单里的非字符串值（File、重复键）按空串
+  // 处理。原因不进任何日志（安全约束）。
+  const reason = parseStrictText(
+    singleString(form, "reason") ?? "",
+    MAX_REJECTION_REASON_LENGTH,
+  );
+  if ("error" in reason) {
+    return data(
+      {
+        error: reason.error,
+        field: "reason",
+      } satisfies RefundRegistrationFormResult,
+      { status: 400 },
+    );
+  }
+  const ledgerEntryId = singleString(form, "ledgerEntryId") ?? "";
+  const refundId = singleString(form, "refundId") ?? "";
+  const commands = commandsFor(user, getServerMarketplace());
+  try {
+    await commands.registerExternalRefund(
+      params.jobId,
+      ledgerEntryId,
+      refundId,
+      reason.text,
+    );
+    return data(null);
+  } catch (error) {
+    // core 的业务拒绝：4xx + 固定错误码，gateway_refunds 与审计都没落；
+    // 并发抢到前面（重复登记 / 派发重放先落记录）是状态冲突用 409，网关
+    // 暂不可用用 503，其余（含抄错的退款号这种正常输入）用 400。文案在
+    // 组件里按 code 映射固定话术，不回显用户输入和网关原文。
+    if (isRefundRegistrationError(error)) {
+      let status = 400;
+      if (
+        error.code === "entryNotRegistrable" ||
+        error.code === "duplicateRefundId" ||
+        error.code === "alreadyRecorded"
+      ) {
+        status = 409;
+      } else if (error.code === "gatewayUnavailable") {
+        status = 503;
+      }
+      // 退款号相关的拒绝挂在退款号字段下（amountMismatch 也是：金额是
+      // 从退款号查出来的），原因相关挂原因字段下，其余作为表单级提示。
+      let field: "refundId" | "reason" | undefined;
+      if (
+        error.code === "invalidRefundId" ||
+        error.code === "refundNotFound" ||
+        error.code === "refundNotSucceeded" ||
+        error.code === "paymentNotOfJob" ||
+        error.code === "amountMismatch"
+      ) {
+        field = "refundId";
+      } else if (error.code === "invalidReason") {
+        field = "reason";
+      }
+      const result: RefundRegistrationFormResult =
+        field === undefined
+          ? { error: error.code }
+          : { error: error.code, field };
+      return data(result, { status });
+    }
+    throw error;
+  }
+}
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  // 404 / 403 时框架不走本模块的 meta，loaderData 回退默认语言 en。
+  return [
+    {
+      title: t(
+        loaderData?.lang ?? "en",
+        "operator.refundRegistration.metaTitle",
+      ),
+    },
+  ];
+}
+
+/** 原因字段的错误文案：路由层 parseStrictText 的三类加 core 防御性的
+ *  invalidReason（路由层已挡，正常到不了 core 这条）。 */
+function reasonErrorMessage(lang: "en" | "zh-CN", error: string): string {
+  if (error === "tooLong") {
+    return t(lang, "operator.refundRegistration.form.reasonTooLong");
+  }
+  if (error === "invalidCharacters") {
+    return t(lang, "operator.refundRegistration.form.reasonInvalidCharacters");
+  }
+  return t(lang, "operator.refundRegistration.form.reasonRequired");
+}
+
+/** 错误文案：switch 显式映射错误码到固定话术，不拼模板键。 */
+function formErrorMessage(
+  lang: "en" | "zh-CN",
+  error: RefundRegistrationFormError,
+): string {
+  switch (error) {
+    case "unconfirmed":
+      return t(lang, "operator.refundRegistration.error.unconfirmed");
+    case "invalidInput":
+      return t(lang, "operator.refundRegistration.error.invalidInput");
+    case "invalidRefundId":
+      return t(lang, "operator.refundRegistration.error.invalidRefundId");
+    case "refundNotFound":
+      return t(lang, "operator.refundRegistration.error.refundNotFound");
+    case "refundNotSucceeded":
+      return t(lang, "operator.refundRegistration.error.refundNotSucceeded");
+    case "paymentNotOfJob":
+      return t(lang, "operator.refundRegistration.error.paymentNotOfJob");
+    case "amountMismatch":
+      return t(lang, "operator.refundRegistration.error.amountMismatch");
+    case "entryNotRegistrable":
+      return t(lang, "operator.refundRegistration.error.entryNotRegistrable");
+    case "duplicateRefundId":
+      return t(lang, "operator.refundRegistration.error.duplicateRefundId");
+    case "alreadyRecorded":
+      return t(lang, "operator.refundRegistration.error.alreadyRecorded");
+    case "gatewayUnavailable":
+      return t(lang, "operator.refundRegistration.error.gatewayUnavailable");
+    case "invalidReason":
+    case "required":
+      return t(lang, "operator.refundRegistration.form.reasonRequired");
+    case "invalidCharacters":
+      return t(
+        lang,
+        "operator.refundRegistration.form.reasonInvalidCharacters",
+      );
+    case "tooLong":
+      return t(lang, "operator.refundRegistration.form.reasonTooLong");
+  }
+}
+
+/** 一条待登记分录：时间展示串在服务端拼好，金额仍是 cents。 */
+type EntryRow = {
+  id: string;
+  memo: string;
+  amount: Cents;
+  at: string;
+};
+
+/**
+ * 选中分录下的登记表单：首提交不发货——前端先查原因必填（空 / 空白时
+ * 字段下提示、不弹确认框），再把退款号、原因暂存起来打开确认框；用户在
+ * 框里确认（金额、退款号、原因都在框里写明，涉及资金的操作必须二次确认，
+ * MASTER.md 第 7 节）才 fetcher.submit 带 confirmed=yes 真正提交。服务端
+ * 另有 confirmed 门禁兜底（无 JS 或绕过页面的直发都到不了 core）。
+ */
+function RegistrationForm({
+  entry,
+  lang,
+  onDone,
+}: {
+  entry: EntryRow;
+  lang: "en" | "zh-CN";
+  onDone: () => void;
+}) {
+  const fetcher = useFetcher<typeof action>();
+  // 确认框里暂存的退款号与原因；null 关闭确认框。
+  const [draft, setDraft] = useState<{
+    refundId: string;
+    reason: string;
+  } | null>(null);
+  // 首提交时前端查出的原因必填错误（服务端还没见到这次提交）。
+  const [clientReasonError, setClientReasonError] = useState<
+    string | undefined
+  >(undefined);
+  const submitting = fetcher.state !== "idle";
+  const result = formResultOf(fetcher.data);
+  const refundIdError =
+    result !== undefined && result.field === "refundId"
+      ? formErrorMessage(lang, result.error)
+      : undefined;
+  const serverReasonError =
+    result !== undefined && result.field === "reason"
+      ? reasonErrorMessage(lang, result.error)
+      : undefined;
+  const reasonError = serverReasonError ?? clientReasonError;
+  const formError =
+    result !== undefined && result.field === undefined
+      ? formErrorMessage(lang, result.error)
+      : undefined;
+  // fetcher.data 初始为 undefined，成功是 null：idle + null 即成功。
+  // 成功后 loader 重验证，这条分录从列表里消失，父组件关掉表单。
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data === null) {
+      onDone();
+    }
+  }, [fetcher.state, fetcher.data, onDone]);
+
+  function handleFirstSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    const refundId = values.get("refundId");
+    const reason = values.get("reason");
+    if (typeof reason !== "string" || reason.trim() === "") {
+      setClientReasonError(
+        t(lang, "operator.refundRegistration.form.reasonRequired"),
+      );
+      return;
+    }
+    setClientReasonError(undefined);
+    setDraft({
+      refundId: typeof refundId === "string" ? refundId : "",
+      reason,
+    });
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <fetcher.Form
+        method="post"
+        action="."
+        onSubmit={handleFirstSubmit}
+        className="flex flex-col gap-3"
+      >
+        <input type="hidden" name="ledgerEntryId" value={entry.id} />
+        {formError ? <Alert tone="destructive">{formError}</Alert> : null}
+        <p className="flex items-baseline justify-between gap-4 text-sm">
+          <span className="min-w-0">{entry.memo}</span>
+          <span className="shrink-0 tabular-nums">
+            <Money cents={entry.amount} lang={lang} />
+          </span>
+        </p>
+        <Field
+          label={t(lang, "operator.refundRegistration.form.refundId")}
+          error={refundIdError}
+          disabled={submitting}
+        >
+          {(control) => (
+            <Input
+              {...control}
+              name="refundId"
+              type="text"
+              autoComplete="off"
+              placeholder={t(
+                lang,
+                "operator.refundRegistration.form.refundIdPlaceholder",
+              )}
+            />
+          )}
+        </Field>
+        <p className="text-xs text-muted-foreground">
+          {t(lang, "operator.refundRegistration.form.refundIdHelp")}
+        </p>
+        <Field
+          label={t(lang, "operator.refundRegistration.form.reason")}
+          error={reasonError}
+          disabled={submitting}
+        >
+          {(control) => (
+            <Input
+              {...control}
+              name="reason"
+              type="text"
+              maxLength={MAX_REJECTION_REASON_LENGTH}
+              autoComplete="off"
+            />
+          )}
+        </Field>
+        <Button
+          type="submit"
+          loading={submitting}
+          loadingLabel={t(lang, "operator.refundRegistration.form.saving")}
+        >
+          {t(lang, "operator.refundRegistration.form.submit")}
+        </Button>
+      </fetcher.Form>
+      <ConfirmDialog
+        open={draft !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDraft(null);
+          }
+        }}
+        title={t(lang, "operator.refundRegistration.confirm.title")}
+        confirmLabel={t(lang, "operator.refundRegistration.confirm.button")}
+        cancelLabel={t(lang, "common.ui.cancel")}
+        onConfirm={() => {
+          if (draft === null) {
+            return;
+          }
+          // action 要显式给 "."（提交到本路由）：不指定 action 时解析不出
+          // 目标，POST 发不出去（同 disputes 页）。
+          fetcher.submit(
+            {
+              ledgerEntryId: entry.id,
+              refundId: draft.refundId,
+              reason: draft.reason,
+              confirmed: "yes",
+            },
+            { method: "post", action: "." },
+          );
+          setDraft(null);
+        }}
+      >
+        {/* 确认信息照 disputes 页的结算预览：dl 两列、标签弱化、数值等宽。 */}
+        <dl className="flex flex-col gap-1 rounded-control bg-muted p-3 text-sm">
+          <div className="flex gap-3">
+            <dt className="shrink-0 text-muted-foreground">
+              {t(lang, "operator.refundRegistration.confirm.entry")}
+            </dt>
+            <dd className="font-semibold">{entry.memo}</dd>
+          </div>
+          <div className="flex gap-3">
+            <dt className="shrink-0 text-muted-foreground">
+              {t(lang, "operator.refundRegistration.form.entryAmount")}
+            </dt>
+            <dd className="tabular-nums font-semibold">
+              <Money cents={entry.amount} lang={lang} />
+            </dd>
+          </div>
+          <div className="flex gap-3">
+            <dt className="shrink-0 text-muted-foreground">
+              {t(lang, "operator.refundRegistration.confirm.refundId")}
+            </dt>
+            <dd className="break-all font-semibold">{draft?.refundId}</dd>
+          </div>
+          <div className="flex gap-3">
+            <dt className="shrink-0 text-muted-foreground">
+              {t(lang, "operator.refundRegistration.confirm.reason")}
+            </dt>
+            <dd className="font-semibold">{draft?.reason}</dd>
+          </div>
+        </dl>
+      </ConfirmDialog>
+    </div>
+  );
+}
+
+export default function OperatorRefundRegistrationPage() {
+  const { lang, jobId, jobTitle, entries } = useLoaderData<typeof loader>();
+  // 表单卡片里正在登记的分录；null 关卡片。
+  const [selected, setSelected] = useState<EntryRow | null>(null);
+  // 登记成功提示（分录列表已因 loader 重验证少一条）。
+  const [registered, setRegistered] = useState(false);
+
+  const columns: DataTableColumn<EntryRow>[] = [
+    {
+      key: "at",
+      header: t(lang, "operator.refundRegistration.column.at"),
+      render: (row) => (
+        <span className="whitespace-nowrap tabular-nums">{row.at}</span>
+      ),
+    },
+    {
+      key: "memo",
+      header: t(lang, "operator.refundRegistration.column.memo"),
+      render: (row) => row.memo,
+    },
+    {
+      key: "amount",
+      header: t(lang, "operator.refundRegistration.column.amount"),
+      align: "right",
+      render: (row) => <Money cents={row.amount} lang={lang} />,
+    },
+    {
+      key: "actions",
+      header: t(lang, "operator.refundRegistration.column.actions"),
+      render: (row) => (
+        <Button
+          type="button"
+          variant="secondary"
+          onClick={() => {
+            setSelected(row);
+            setRegistered(false);
+          }}
+        >
+          {t(lang, "operator.refundRegistration.action")}
+        </Button>
+      ),
+    },
+  ];
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        title={jobTitle}
+        description={t(lang, "operator.refundRegistration.description")}
+        actions={
+          <Link
+            to={`/operator/jobs/${jobId}`}
+            className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          >
+            {t(lang, "operator.refundRegistration.backToJob")}
+          </Link>
+        }
+      />
+      <Card>
+        <CardTitle>{t(lang, "operator.refundRegistration.title")}</CardTitle>
+        {/* #2139：提示按分录逐条退款（一条分录对应一笔退款），金额要含
+            平台服务费那条分录，别把整单金额一次退掉。 */}
+        <div className="mt-3">
+          <Alert tone="info">
+            {t(lang, "operator.refundRegistration.hint")}
+          </Alert>
+        </div>
+        {registered && (
+          <div className="mt-3">
+            <Alert tone="success">
+              {t(lang, "operator.refundRegistration.success")}
+            </Alert>
+          </div>
+        )}
+        <div className="mt-3">
+          <DataTable
+            columns={columns}
+            rows={entries}
+            getRowKey={(row) => row.id}
+            empty={
+              <EmptyState
+                icon={<Banknote size={24} />}
+                title={t(lang, "operator.refundRegistration.empty")}
+                description={t(
+                  lang,
+                  "operator.refundRegistration.emptyDescription",
+                )}
+              />
+            }
+          />
+        </div>
+      </Card>
+      {/* 登记表单卡片：分录从列表消失（登记成功）后 selected 一起关掉。 */}
+      {selected !== null && (
+        <Card>
+          <CardTitle>
+            {t(lang, "operator.refundRegistration.form.title")}
+          </CardTitle>
+          <div className="mt-3">
+            {/* key：换一条分录就换一个表单实例，上一条的错误提示和已填的
+                退款号不串到下一条（#2160 代理验收）。 */}
+            <RegistrationForm
+              key={selected.id}
+              entry={selected}
+              lang={lang}
+              onDone={() => {
+                setSelected(null);
+                setRegistered(true);
+              }}
+            />
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}

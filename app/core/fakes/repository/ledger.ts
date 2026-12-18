@@ -12,6 +12,7 @@ import type {
   ExternalRefundRegistration,
   ExternalRefundRegistrationResult,
   GatewayRefundEventInput,
+  GatewayRefundEventWriteResult,
   GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
@@ -22,8 +23,15 @@ import type {
 } from "../../ports";
 import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
 
-/** 账本层（InMemoryRepository 继承链的最底层，#466）。 */
-export class InMemoryLedgerStore implements LedgerRepository {
+/**
+ * 账本层（InMemoryRepository 继承链的最底层，#466）。listPendingRefundEntries
+ * 排除在 implements 之外（#1014）：它的条件③要查付款记录的 PaymentIntent，
+ * 状态在继承链上层的 InMemoryJobStore 里，方法实现在那一层；组合后的
+ * InMemoryRepository implements Repository 仍会整链校验。
+ */
+export class InMemoryLedgerStore
+  implements Omit<LedgerRepository, "listPendingRefundEntries">
+{
   protected readonly ledger: LedgerEntry[] = [];
 
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
@@ -287,7 +295,7 @@ export class InMemoryLedgerStore implements LedgerRepository {
 
   async recordGatewayRefundEvent(
     input: GatewayRefundEventInput,
-  ): Promise<{ previousStatus: GatewayRefundStatus | undefined }> {
+  ): Promise<GatewayRefundEventWriteResult> {
     const existing = this.gatewayRefundEvents.get(input.refundId);
     // 首次写入：插入，origin / amount / payment_intent_id 落定后不再改
     if (!existing) {
@@ -300,7 +308,7 @@ export class InMemoryLedgerStore implements LedgerRepository {
         recordedAt: new Date(input.at),
         updatedAt: new Date(input.at),
       });
-      return { previousStatus: undefined };
+      return { previousStatus: undefined, status: input.status };
     }
     const previousStatus = existing.status;
     // failed / canceled 是终态：不再改回别的状态；事件时间早于已存
@@ -314,7 +322,7 @@ export class InMemoryLedgerStore implements LedgerRepository {
       existing.status = input.status;
       existing.updatedAt = new Date(input.at);
     }
-    return { previousStatus };
+    return { previousStatus, status: existing.status };
   }
 
   async listGatewayRefundEvents(): Promise<GatewayRefundEventRecord[]> {
@@ -395,6 +403,11 @@ export class InMemoryLedgerStore implements LedgerRepository {
           (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
           !this.hasGatewayRecord(entry.id),
       )
-      .map((entry) => ({ id: entry.id, amount: entry.amount, at: entry.at }));
+      .map((entry) => ({
+        id: entry.id,
+        amount: entry.amount,
+        at: entry.at,
+        memo: entry.memo,
+      }));
   }
 }

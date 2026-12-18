@@ -1604,6 +1604,138 @@ describe("publishJob 开放阶段（#741）", () => {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
   });
+
+  // #1008：Priority 候选还要持有 Job 要求的全部有效 Credential（口径
+  // 同 grab 的拦截，missingCredentials）。plumbing 的 Category 预置
+  // ["plumber"]，发布时已并进 job.requiredCredentials。可见性不判
+  // Credential（worker-visibility）：报了 plumbing、持 electrician 判到
+  // certified 的人照样可见，但缺 plumber 抢不了，不算候选。
+  it("Job 要求 plumber 而 certified 候选只有 electrician：缺 Credential 不算 Priority 候选，Priority Window 跳过", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-no-plumber", categoryIds: ["plumbing"] }),
+      );
+      // 有效的 electrician：hasCredential 成立、判到 certified。
+      await grantCertifiedCredential(repo, "w-no-plumber", "wc-1008-a");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("同一个候选持有效 plumber：算 Priority 候选（反例对照）", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-plumber", categoryIds: ["plumbing"] }),
+      );
+      await repo.createWorkerCredential({
+        id: "wc-1008-b",
+        workerId: "w-plumber",
+        typeId: "plumber",
+        licenceNumber: "PW-1008-b",
+        photoRef: "photo-1008-b",
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1008：提前量不足 1 小时（computeOpenPhases 的两段必为 0）时不
+  // 扫描 Worker：就算 Favorite 与 certified 候选都在，四个读取也 0 次。
+  it("Time Window 开始前不足 1 小时：不扫描 Worker（四个读取 0 次），两段都等于发布时刻", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+      await repo.setRequesterMark("r1", "w-fav", "favorite");
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-cert" }));
+      await grantCertifiedCredential(repo, "w-cert", "wc-1008-c");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      // 开始在发布后 59 分钟：不足 MIN_LEAD_BEFORE_START_MS（60 分钟）。
+      const scans = [
+        vi.spyOn(repo, "listWorkerProfiles"),
+        vi.spyOn(repo, "listWorkerTierInputs"),
+        vi.spyOn(repo, "listRequesterMarks"),
+        vi.spyOn(repo, "getWorkerProfile"),
+      ];
+      try {
+        const job = await marketplace.publishJob({
+          ...candidateJobInput(),
+          timeWindow: {
+            start: new Date(NOW.getTime() + 59 * 60_000),
+            end: new Date(NOW.getTime() + 24 * 3600_000),
+          },
+        });
+        for (const read of scans) {
+          expect(read).not.toHaveBeenCalled();
+        }
+        // 直接公开：不是 30 / 40 分钟的阶段。
+        expect(await repo.getJobOpenPhase(job.id)).toEqual({
+          favoriteUntil: NOW,
+          priorityUntil: NOW,
+        });
+      } finally {
+        for (const read of scans) read.mockRestore();
+      }
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // 边界（#1008 的 Watch out）：正好 60 分钟与 computeOpenPhases 的
+  // 阈值一致，用 < 不用 <=，仍然要扫描（有 Favorite 候选就找得到）。
+  // 60 分钟提前量下两段压缩为 0，阶段值与直接公开相同，只能靠读取
+  // 发生过来区分。
+  it("Time Window 开始前正好 1 小时：仍然扫描 Worker（不提前返回）", async () => {
+    const { repo, marketplace } = await setup();
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+
+    const marks = vi.spyOn(repo, "listRequesterMarks");
+    try {
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        timeWindow: {
+          start: new Date(NOW.getTime() + 60 * 60_000),
+          end: new Date(NOW.getTime() + 24 * 3600_000),
+        },
+      });
+      expect(marks).toHaveBeenCalled();
+      // computeOpenPhases 的口径：可用时长 0，两段都压到发布时刻。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: NOW,
+        priorityUntil: NOW,
+      });
+    } finally {
+      marks.mockRestore();
+    }
+  });
 });
 
 describe("开放阶段访问判定 openPhaseAccessFor / requesterMarkFor（#742）", () => {
@@ -6376,6 +6508,117 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
           priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
         });
       });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1008：加价重开走同一道 Credential 过滤（口径同发布）。缺 plumber
+  // 的 certified 候选重开不出 Priority Window；持有效 plumber 的照常
+  // 重开（反例对照）。
+  it("加价重开时 Job 要求 plumber 而候选只有 electrician：priorityUntil = 改价时刻", async () => {
+    const { repo, marketplace, clock } = await setup();
+    try {
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-no-plumber", categoryIds: ["plumbing"] }),
+      );
+      await grantCertifiedCredential(repo, "w-no-plumber", "wc-1008-d");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+      // 发布时同样不算候选：两段都等于发布时刻。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: NOW,
+        priorityUntil: NOW,
+      });
+
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+      // 缺 Credential：重开不出 Priority Window。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 60_000),
+        priorityUntil: new Date(NOW.getTime() + 60_000),
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("加价重开时候选持有效 plumber：以改价时刻重开 Priority Window（反例对照）", async () => {
+    const { repo, marketplace, clock } = await setup();
+    try {
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-plumber", categoryIds: ["plumbing"] }),
+      );
+      await repo.createWorkerCredential({
+        id: "wc-1008-e",
+        workerId: "w-plumber",
+        typeId: "plumber",
+        licenceNumber: "PW-1008-e",
+        photoRef: "photo-1008-e",
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 60_000),
+        priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1008：加价重开同样在提前量不足 1 小时时不扫描 Worker。
+  it("加价重开时距 Time Window 开始不足 1 小时：不扫描 Worker（四个读取 0 次），两段都等于改价时刻", async () => {
+    const { repo, marketplace, clock } = await setup();
+    try {
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+      await repo.setRequesterMark("r1", "w-fav", "favorite");
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-cert" }));
+      await grantCertifiedCredential(repo, "w-cert", "wc-1008-f");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      // 拨到距 Time Window 开始 55 分钟（24 小时 − 23 小时 5 分钟）。
+      clock.advance(23 * 3600_000 + 5 * 60_000);
+      const repricedAt = new Date(NOW.getTime() + 23 * 3600_000 + 5 * 60_000);
+      const scans = [
+        vi.spyOn(repo, "listWorkerProfiles"),
+        vi.spyOn(repo, "listWorkerTierInputs"),
+        vi.spyOn(repo, "listRequesterMarks"),
+        vi.spyOn(repo, "getWorkerProfile"),
+      ];
+      try {
+        await marketplace.changeJobPrice("r1", job.id, 20_000);
+        for (const read of scans) {
+          expect(read).not.toHaveBeenCalled();
+        }
+        // 直接公开：不是 10 分钟的 Priority Window。
+        expect(await repo.getJobOpenPhase(job.id)).toEqual({
+          favoriteUntil: repricedAt,
+          priorityUntil: repricedAt,
+        });
+      } finally {
+        for (const read of scans) read.mockRestore();
+      }
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }

@@ -297,10 +297,20 @@ export async function action({ request }: Route.ActionArgs) {
         ).some((org) => org.id === onBehalfOf)
           ? onBehalfOf
           : user.id;
+      // Credential 口径同发布（#1008）：表单勾选的加上 Category 预置的
+      // 那一项。缺了它，唯一的 certified 候选缺 Credential 时确认步骤
+      // 仍按「有 Priority 候选」估算公开时间，发布后却跳过 Priority Window。
+      const categoryCredential = (
+        await repo.getCategory(parsed.input.categoryId)
+      )?.requiredCredential;
       const candidateJob = {
         requesterId: owner,
         category: { categoryId: parsed.input.categoryId },
         requiredEquipment: parsed.input.requiredEquipment,
+        requiredCredentials:
+          categoryCredential === undefined
+            ? parsed.requiredCredentials
+            : [...parsed.requiredCredentials, categoryCredential],
         addressSuburb: parsed.input.address.suburb,
         addressCity: parsed.input.address.city,
       };

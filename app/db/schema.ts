@@ -881,7 +881,11 @@ export const gatewayRefunds = pgTable("gateway_refunds", {
   amount: cents("amount"),
   reference: text("reference").notNull(),
   createdAt: at("created_at"),
-});
+}, (table) => [
+  // getJobFundingSources 对每行退款事件用 EXISTS 按退款号比对 reference
+  // （#2130），不加索引就随全表退款记录线性扫描
+  index("gateway_refunds_reference_idx").on(table.reference),
+]);
 
 /**
  * 退款差额（#1036）：退款分录超出 PaymentIntent 可退余额、没退出去的
@@ -927,6 +931,8 @@ export const gatewayRefundParts = pgTable("gateway_refund_parts", {
   createdAt: at("created_at"),
 }, (table) => [
   primaryKey({ columns: [table.ledgerEntryId, table.paymentIntentId] }),
+  // 同 gateway_refunds_reference_idx：EXISTS 按退款号比对（#2130）
+  index("gateway_refund_parts_reference_idx").on(table.reference),
 ]);
 
 /**
