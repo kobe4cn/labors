@@ -133,6 +133,10 @@ type Row = {
   expiresLabel: string;
 };
 
+// 最近一次 loadRows 拿到的整份 loader 返回值：手机号断言要覆盖整份
+// 下发数据，而不只是 rows（以后顶层多一个字段也查得到）。
+let lastLoaderData: unknown;
+
 async function loadRows(
   operatorPermission: "general" | "finance",
   lang?: "zh-CN",
@@ -147,6 +151,7 @@ async function loadRows(
   const data = (await route.loader(
     loaderArgs({ Cookie: cookieHeader }),
   )) as { rows: Row[] };
+  lastLoaderData = data;
   return data.rows;
 }
 
@@ -256,8 +261,8 @@ describe("/operator/workers loader：列表内容", () => {
         expiresLabel: "2026-12-20",
       },
     ]);
-    expect(JSON.stringify(rows)).not.toContain("+64210000002");
-    expect(JSON.stringify(rows)).not.toContain("+64210000003");
+    expect(JSON.stringify(lastLoaderData)).not.toContain("+64210000002");
+    expect(JSON.stringify(lastLoaderData)).not.toContain("+64210000003");
   });
 
   it("finance Operator：同样放行，看到同一份数据（不区分权限档位）", async () => {
