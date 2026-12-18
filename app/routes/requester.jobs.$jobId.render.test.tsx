@@ -2959,6 +2959,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(html).not.toContain(
       "This variation can no longer be responded to here.",
     );
+    expect(html).toContain('name="intent" value="rejectVariation"');
     expect(html).toContain(">Reject</button>");
   });
 
@@ -3079,6 +3080,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
       "已批准的 Variation 加上这笔的合计会超过这单的价格，无法批准，可以选择拒绝。",
     );
     expect(html).not.toContain("这条 Variation 已无法在这里回应");
+    expect(html).toContain('name="intent" value="rejectVariation"');
     expect(html).toContain(">拒绝</button>");
   });
 
