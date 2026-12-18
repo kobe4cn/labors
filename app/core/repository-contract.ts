@@ -4248,6 +4248,65 @@ export function repositoryContract(
       ];
     }
 
+    /**
+     * 资金来源用例共用的前置（#2043）：首次付款落成 succeeded、带 PI
+     * （Job 转 open），再按给定差额逐笔加已 applied 的 Price Change
+     * Top-up。一次只有一笔 pending，下一笔要等上一笔生效后用新价再建；
+     * 不能用 openJobWithPriceChangeTopUp（它走 saveJob，没有付款记录）。
+     * applyTopUpPriceChange 的 entries 传 []，退款记录要的账本分录由
+     * 用例自己补。effectiveAt 在生效后重读：updated_at 是 apply 时写的，
+     * savePendingTopUp 返回的对象还带着创建时的旧值。
+     */
+    async function settledJobWithTopUps(
+      repo: Repository,
+      n: number,
+      topUps: ReadonlyArray<{ amount: number; fee: number }>,
+    ): Promise<{
+      job: Job;
+      initialPaymentIntentId: string;
+      initialAmount: number;
+      applied: { topUp: TopUp; paymentIntentId: string; effectiveAt: Date }[];
+    }> {
+      const price = 10_000 + n;
+      const fee = 500;
+      const job = await repo.saveJobAwaitingPayment(newJob(n), { price, fee });
+      const initialPaymentIntentId = `pi_funding_initial_${n}`;
+      await repo.setJobPaymentIntent(job.id, initialPaymentIntentId);
+      expect(await repo.settleJobPayment(job.id, "succeeded", [])).toBe(true);
+      const applied: { topUp: TopUp; paymentIntentId: string; effectiveAt: Date }[] = [];
+      let currentPrice = price;
+      for (const [i, { amount, fee: topUpFee }] of topUps.entries()) {
+        const topUp = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "price_change",
+          newPrice: currentPrice + amount,
+          amount,
+          fee: topUpFee,
+        });
+        const paymentIntentId = `pi_funding_topup_${n}_${i}`;
+        await repo.setTopUpPaymentIntent(topUp.id, paymentIntentId);
+        expect(
+          await repo.applyTopUpPriceChange(
+            topUp.id,
+            { status: "open", price: currentPrice },
+            [],
+          ),
+        ).toBeDefined();
+        applied.push({
+          topUp,
+          paymentIntentId,
+          effectiveAt: (await repo.getTopUp(topUp.id))!.updatedAt,
+        });
+        currentPrice += amount;
+      }
+      return {
+        job,
+        initialPaymentIntentId,
+        initialAmount: price + fee,
+        applied,
+      };
+    }
+
     it("savePendingTopUp 新建 pending：price_change 带 newPrice、variation 带 Assignment 与下标；读回形状一致", async () => {
       const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
       expect(topUp).toEqual({
@@ -4820,9 +4879,283 @@ export function repositoryContract(
             [],
           ),
         ).toBeUndefined();
+        // 资金来源查询同口径（#2043）：脏 id 按查无处理，返回空 Map
+        expect(await repo.getJobFundingSources([value])).toEqual(new Map());
         expect(await repo.listLedgerEntries()).toEqual([]);
       },
     );
+
+    // 资金来源查询（#2043，ADR 0018 退款按资金来源退）：给 #1992 的退
+    // 款派发按「最新 Top-up 在先、首次付款最后」拆分退款用。金额含
+    // Service Fee（与收款、网关退款口径一致）；已退金额是
+    // gateway_refunds 与 gateway_refund_parts 记在这笔 PI 上的合计。
+    it("getJobFundingSources 没有 Top-up 的 Job：只有一条首次付款，amount 是 price + fee、refunded 是 0、没有 topUpId", async () => {
+      const { job, initialPaymentIntentId, initialAmount } =
+        await settledJobWithTopUps(repo, 1, []);
+
+      const sources = await repo.getJobFundingSources([job.id]);
+      expect([...sources.keys()]).toEqual([job.id]);
+      const list = sources.get(job.id)!;
+      expect(list).toHaveLength(1);
+      expect(list[0]).toEqual({
+        kind: "initial_payment",
+        paymentIntentId: initialPaymentIntentId,
+        amount: initialAmount,
+        effectiveAt: (await repo.getJobPayment(job.id))?.createdAt,
+        refunded: 0,
+      });
+      expect(list[0]).not.toHaveProperty("topUpId");
+    });
+
+    it("getJobFundingSources 有两笔 Top-up：顺序是第二笔、第一笔、首次付款，逐项带各自的 PI、金额与生效时间", async () => {
+      const { job, initialPaymentIntentId, initialAmount, applied } =
+        await settledJobWithTopUps(repo, 2, [
+          { amount: 1_200, fee: 62 },
+          { amount: 3_400, fee: 173 },
+        ]);
+
+      const list = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+      expect(list).toHaveLength(3);
+      // 最新 Top-up 在前：两笔可能在同一毫秒生效，靠创建顺序的新→旧兜
+      // 底（PG 的 seq、InMemory 的插入顺序）分出先后
+      expect(list[0]).toEqual({
+        kind: "top_up",
+        topUpId: applied[1].topUp.id,
+        paymentIntentId: applied[1].paymentIntentId,
+        amount: 3_400 + 173,
+        effectiveAt: applied[1].effectiveAt,
+        refunded: 0,
+      });
+      expect(list[1]).toEqual({
+        kind: "top_up",
+        topUpId: applied[0].topUp.id,
+        paymentIntentId: applied[0].paymentIntentId,
+        amount: 1_200 + 62,
+        effectiveAt: applied[0].effectiveAt,
+        refunded: 0,
+      });
+      // 首次付款放最后
+      expect(list[2]).toEqual({
+        kind: "initial_payment",
+        paymentIntentId: initialPaymentIntentId,
+        amount: initialAmount,
+        effectiveAt: (await repo.getJobPayment(job.id))?.createdAt,
+        refunded: 0,
+      });
+    });
+
+    it("getJobFundingSources 已有部分退款：refunded 是记在这笔 PI 上的 gateway_refunds 与 gateway_refund_parts 合计，没退过的来源是 0", async () => {
+      const { job, initialPaymentIntentId, applied } =
+        await settledJobWithTopUps(repo, 3, [
+          { amount: 1_200, fee: 62 },
+          { amount: 3_400, fee: 173 },
+        ]);
+      // 退款记录要挂在账本分录上（gateway_refunds 与 gateway_refund_parts
+      // 的外键）：一条退款分录拆到首次付款与第一笔 Top-up 两笔 PI 上
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:requester-1",
+        amount: 5_700,
+        jobId: job.id,
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: initialPaymentIntentId,
+        amount: 5_000,
+        reference: "re_funding_initial",
+      });
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: applied[0].paymentIntentId,
+        amount: 700,
+        reference: "re_funding_topup",
+        createdAt: PUBLISHED_AT,
+      });
+
+      const list = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+      expect(list).toHaveLength(3);
+      expect(list[0]).toMatchObject({
+        kind: "top_up",
+        topUpId: applied[1].topUp.id,
+        refunded: 0,
+      });
+      expect(list[1]).toMatchObject({
+        kind: "top_up",
+        topUpId: applied[0].topUp.id,
+        paymentIntentId: applied[0].paymentIntentId,
+        refunded: 700,
+      });
+      expect(list[2]).toMatchObject({
+        kind: "initial_payment",
+        paymentIntentId: initialPaymentIntentId,
+        refunded: 5_000,
+      });
+    });
+
+    it("getJobFundingSources：pending 的 Top-up、succeeded 无 PI 的首次付款、没有资金来源的 Job 都不进结果；空数组与脏 id 返回空 Map、不抛错", async () => {
+      // succeeded 但没落 PI 的首次付款：PI 是空的不算资金来源，Job 不进 Map
+      const noIntent = await repo.saveJobAwaitingPayment(newJob(4), {
+        price: 10_004,
+        fee: 500,
+      });
+      expect(await repo.settleJobPayment(noIntent.id, "succeeded", [])).toBe(
+        true,
+      );
+      // pending 的 Top-up（PI 已落、没到账）：不出现，Job 只剩首次付款
+      const { job, initialPaymentIntentId, initialAmount } =
+        await settledJobWithTopUps(repo, 5, []);
+      const pending = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: 10_005 + 2_000,
+        amount: 2_000,
+        fee: 100,
+      });
+      await repo.setTopUpPaymentIntent(pending.id, "pi_funding_pending");
+      // 既没付款记录也没 Top-up 的 Job（走 saveJob）：不进 Map
+      const plain = await repo.saveJob(newJob(6));
+
+      // 脏 id（控制字符、空串、非 ASCII 近形字符）与不存在的 id 按查无
+      // 处理，与 getJobPayments 一类的按 id 批量读同语义
+      const sources = await repo.getJobFundingSources([
+        job.id,
+        noIntent.id,
+        plain.id,
+        "missing-job",
+        "",
+        "\u0000bad",
+        "job／1",
+      ]);
+      expect([...sources.keys()]).toEqual([job.id]);
+      expect(sources.get(job.id)).toEqual([
+        {
+          kind: "initial_payment",
+          paymentIntentId: initialPaymentIntentId,
+          amount: initialAmount,
+          effectiveAt: (await repo.getJobPayment(job.id))?.createdAt,
+          refunded: 0,
+        },
+      ]);
+
+      // 空数组（与整理后全为脏 id 的数组）不查库，直接返回空 Map
+      expect(await repo.getJobFundingSources([])).toEqual(new Map());
+      expect(
+        await repo.getJobFundingSources(["\u0000bad", "", "job／1"]),
+      ).toEqual(new Map());
+    });
+
+    it("getJobFundingSources 一次查多个 Job：各自列表与已退金额互不串；同一 PI 上的 gateway_refunds 与 parts 累加；void / refunded / 没有付款单号的 Top-up 与 failed 的首次付款不进结果", async () => {
+      // 代理验收补充（#2043）：同一 PI 两张表都有记录时要相加而不是覆盖；
+      // 两个 Job 一起查时来源不归错、退款不串到另一个 Job。
+      const a = await settledJobWithTopUps(repo, 7, [
+        { amount: 1_000, fee: 50 },
+      ]);
+      const b = await settledJobWithTopUps(repo, 8, [
+        { amount: 2_000, fee: 100 },
+        { amount: 3_000, fee: 150 },
+      ]);
+      const refundEntry = async (jobId: string, amount: number) =>
+        repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      // Job a 的首次付款 PI：一条 gateway_refunds 加一条 parts，合计 900
+      const first = await refundEntry(a.job.id, 400);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: first.id,
+        jobId: a.job.id,
+        paymentIntentId: a.initialPaymentIntentId,
+        amount: 400,
+        reference: "re_funding_a_1",
+      });
+      const second = await refundEntry(a.job.id, 500);
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: second.id,
+        jobId: a.job.id,
+        paymentIntentId: a.initialPaymentIntentId,
+        amount: 500,
+        reference: "re_funding_a_2",
+        createdAt: PUBLISHED_AT,
+      });
+      // Job b：第一笔 Top-up 作废、第二笔记成已退款，都不再是资金来源
+      expect(await repo.voidTopUp(b.applied[0].topUp.id)).toBe(true);
+      expect(
+        await repo.markTopUpRefunded(
+          b.applied[1].topUp.id,
+          "re_funding_b_topup",
+        ),
+      ).toBe(true);
+      // 首次付款 failed 的 Job：不进结果
+      const failed = await repo.saveJobAwaitingPayment(newJob(9), {
+        price: 10_009,
+        fee: 500,
+      });
+      await repo.setJobPaymentIntent(failed.id, "pi_funding_failed_9");
+      expect(
+        await repo.settleJobPayment(failed.id, "failed", [], "card_declined"),
+      ).toBe(true);
+
+      // 生效了却没落付款单号的 Top-up（脏数据）：不算资金来源，退不出去
+      const c = await settledJobWithTopUps(repo, 10, []);
+      const noPi = await repo.savePendingTopUp({
+        jobId: c.job.id,
+        kind: "price_change",
+        newPrice: 10_010 + 700,
+        amount: 700,
+        fee: 35,
+      });
+      expect(
+        await repo.applyTopUpPriceChange(
+          noPi.id,
+          { status: "open", price: 10_010 },
+          [],
+        ),
+      ).toBeDefined();
+
+      const sources = await repo.getJobFundingSources([
+        b.job.id,
+        a.job.id,
+        failed.id,
+        c.job.id,
+      ]);
+      expect(new Set(sources.keys())).toEqual(
+        new Set([a.job.id, b.job.id, c.job.id]),
+      );
+      expect(sources.get(c.job.id)).toEqual([
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: c.initialPaymentIntentId,
+        }),
+      ]);
+      expect(sources.get(a.job.id)).toEqual([
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: a.applied[0].topUp.id,
+          refunded: 0,
+        }),
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: a.initialPaymentIntentId,
+          refunded: 900,
+        }),
+      ]);
+      expect(sources.get(b.job.id)).toEqual([
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: b.initialPaymentIntentId,
+          amount: b.initialAmount,
+          refunded: 0,
+        }),
+      ]);
+    });
 
     // hiddenAt 的读写口径（#1409）：getJob / listJobs 读得出；整体写入
     // 不碰这一列——updateJob 传入的 Job 是隐藏前读出的副本时，也不能把
