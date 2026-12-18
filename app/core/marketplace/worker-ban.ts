@@ -189,7 +189,7 @@ export interface WorkerBanCommands {
 }
 
 export function createWorkerBanCommands(ctx: MarketplaceContext): WorkerBanCommands {
-  const { clock, repo } = ctx;
+  const { clock, repo, notifier } = ctx;
 
   return {
     async banWorker(input) {
@@ -217,6 +217,14 @@ export function createWorkerBanCommands(ctx: MarketplaceContext): WorkerBanComma
           `worker ${workerId} is already banned`,
         );
       }
+      // 通知写入失败不影响 Ban 结果（#2012，与 #468 / #536 一致）：只记
+      // 一条日志，不打理由、不打错误文本。事件不带业务数据（#27）。
+      try {
+        await notifier.publish(workerId, { kind: "workerBanned" });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(`notification workerBanned ${workerId}: ${errorName}`);
+      }
       return { workerId, action: "ban", operatorId: input.operatorId, reason, expiresAt, at: now };
     },
 
@@ -238,6 +246,12 @@ export function createWorkerBanCommands(ctx: MarketplaceContext): WorkerBanComma
           "not_banned",
           `worker ${workerId} is not banned`,
         );
+      }
+      try {
+        await notifier.publish(workerId, { kind: "workerUnbanned" });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(`notification workerUnbanned ${workerId}: ${errorName}`);
       }
       return { workerId, action: "unban", operatorId: input.operatorId, reason, expiresAt: null, at: now };
     },
