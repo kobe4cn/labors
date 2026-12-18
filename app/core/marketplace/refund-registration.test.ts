@@ -536,7 +536,8 @@ describe("registerExternalRefund 核对拒绝（资金来源与金额）", () =>
     const saved = await repo.savePendingTopUp({
       jobId,
       kind: "price_change",
-      newPrice: 10_500,
+      // 转 applied 的前提：期望现价 + amount 必须正好等于 newPrice
+      newPrice: 10_000 + 5_000,
       amount: 5_000,
       fee: 280,
     });
@@ -547,11 +548,18 @@ describe("registerExternalRefund 核对拒绝（资金来源与金额）", () =>
     });
     await payments.succeed(intent.id);
     await repo.setTopUpPaymentIntent(saved.id, intent.id);
-    await repo.applyTopUpPriceChange(
+    const applied = await repo.applyTopUpPriceChange(
       saved.id,
       { status: "open", price: 10_000 },
       [],
       new Date(clock.now().getTime() + 60_000),
+    );
+    // Top-up 确实生效：否则拒绝只说明 PI 不在资金来源里，测不到
+    // 「PI 是 Top-up 的、不是首次付款」
+    expect(applied).toBeDefined();
+    const sources = (await repo.getJobFundingSources([jobId])).get(jobId) ?? [];
+    expect(sources).toContainEqual(
+      expect.objectContaining({ kind: "top_up", paymentIntentId: intent.id }),
     );
     // 退款退在 Top-up 的 PI 上，金额与分录相等：走到资金来源核对才拒
     const refundId = refundIdLike();
