@@ -10,7 +10,9 @@ import {
   AdditionalBonusInputError,
   isAdditionalBonusInputError,
   MAX_ADDITIONAL_BONUS_CENTS,
+  MAX_ADDITIONAL_BONUS_IDEMPOTENCY_KEY_LENGTH,
   parseAdditionalBonusAmount,
+  parseAdditionalBonusIdempotencyKey,
   validateAdditionalBonusReason,
 } from "../core/additional-bonus";
 import { EQUIPMENT_IDS, isEquipmentId } from "../core/equipment";
@@ -821,6 +823,79 @@ describe("parseAdditionalBonusAmount × 恶意输入用例集", () => {
     );
     // trim 后解析：两端空白容忍，值按入库口径去空白
     expect(parseAdditionalBonusAmount(" 25.50 ")).toBe(2550);
+  });
+});
+
+describe("parseAdditionalBonusIdempotencyKey × 恶意输入用例集", () => {
+  // 发放表单的幂等键（#1282）：表单隐藏字段带来的 nonce，只放行
+  // ^[A-Za-z0-9-]{1,100}$（crypto.randomUUID 的字符集）。其余一律抛
+  // AdditionalBonusInputError（code "idempotencyKey"），不回落安全值
+  // ——键非法宁可拒绝发放，也不能让两笔 Bonus 共用一个键。
+  it.each(controlChars)("$label：抛 AdditionalBonusInputError", ({ value }) => {
+    expect(() => parseAdditionalBonusIdempotencyKey(value)).toThrow(
+      AdditionalBonusInputError,
+    );
+  });
+
+  it.each(slashBackslash)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusIdempotencyKey(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it.each(protocolAndAt)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusIdempotencyKey(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusIdempotencyKey(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it.each(emptyAndLong)("$label：抛 AdditionalBonusInputError", ({ value }) => {
+    expect(() => parseAdditionalBonusIdempotencyKey(value)).toThrow(
+      AdditionalBonusInputError,
+    );
+  });
+
+  it.each(nonStrings)(
+    "$label：抛 AdditionalBonusInputError，不抛 TypeError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusIdempotencyKey(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it("边界：randomUUID 放行；100 字符放行、101 字符拒绝；错误带 code idempotencyKey", () => {
+    expect(parseAdditionalBonusIdempotencyKey("01234567-89ab-cdef-0123-456789abcdef")).toBe(
+      "01234567-89ab-cdef-0123-456789abcdef",
+    );
+    const max = "a".repeat(MAX_ADDITIONAL_BONUS_IDEMPOTENCY_KEY_LENGTH);
+    expect(parseAdditionalBonusIdempotencyKey(max)).toBe(max);
+    expect(() =>
+      parseAdditionalBonusIdempotencyKey(`${max}a`),
+    ).toThrow(AdditionalBonusInputError);
+    let caught: unknown;
+    try {
+      parseAdditionalBonusIdempotencyKey("");
+    } catch (error) {
+      caught = error;
+    }
+    expect(isAdditionalBonusInputError(caught)).toBe(true);
+    expect((caught as AdditionalBonusInputError).code).toBe("idempotencyKey");
   });
 });
 

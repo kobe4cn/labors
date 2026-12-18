@@ -9259,6 +9259,14 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toHaveCount(0);
+    // #1350（票面 Browser check 3）：两次打回自动进的 Dispute 没有交终裁
+    // 留痕，裁决区不渲染「Escalated by / Escalated at」两行。
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      rulingCard.getByText("Escalated at", { exact: true }),
+    ).toHaveCount(0);
     await reworkOption.check();
     await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
 
@@ -9350,6 +9358,25 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toBeVisible();
+    // #1350：交终裁留痕（requester-1 在上一个用例点「Refer to the
+    // Operator」交终裁）：裁决区多出「Escalated by / Escalated at」两行，
+    // 人是 Requester 1、时间有值（只核对 en 格式，不写死日期，#1347 同款）。
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rulingCard
+        .getByText("Escalated by", { exact: true })
+        .locator("xpath=following-sibling::dd[1]"),
+    ).toHaveText("Requester 1");
+    await expect(
+      rulingCard.getByText("Escalated at", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rulingCard
+        .getByText("Escalated at", { exact: true })
+        .locator("xpath=following-sibling::dd[1]"),
+    ).toHaveText(/^\d{1,2} [A-Z][a-z]{2} \d{4}, \d{1,2}:\d{2} (am|pm)$/);
     for (const option of [
       "Pay worker in full",
       "Refund requester in full",
@@ -14340,6 +14367,109 @@ test.describe.serial("主链路", () => {
     await expect(badge).toHaveCount(1);
     await expect(badge).toHaveText("In dispute");
     await expect(badge).not.toHaveClass(/\bbg-muted\b/);
+  });
+
+  // #2150（票面 Browser check 的沉淀）：Worker Assignment 详情页时间线——
+  // 资金裁决经财务确认结案后，最后一个节点是「Resolved」（zh-CN「已结案」，
+  // 与 #2163 徽章共用 common.status.disputeResolved），done、带结案时刻，
+  // 没有「In dispute」「Accepted」「Paid out」节点；只提交、未经财务确认的
+  // 单仍以「In dispute」为当前节点，「Accepted」「Paid out」upcoming。两张
+  // 单复用上面造好的 #1295（Worker +64210000094）与 #1609（Worker
+  // +64210000165）单，两位 Worker 都没在页面登录过，各开一个新上下文登录，
+  // 不撞发码限频。单跑（-g 过滤）时前面用例被跳过、没有这两张单，本用例
+  // 不适用。
+  test("Worker 详情页时间线：Dispute 结案后最后一个节点是 Resolved / 已结案（done、带时刻），未确认的仍是 In dispute（#2150）", async ({
+    browser,
+  }) => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const assignmentOf = async (id: string) => {
+      const rows = await pool.query<{ id: string }>(
+        `select id from assignments where job_id = $1`,
+        [id],
+      );
+      expect(rows.rows).toHaveLength(1);
+      return rows.rows[0].id;
+    };
+    const resolvedAssignmentId = await assignmentOf(financeConfirmedJobId);
+    const ongoingAssignmentId = await assignmentOf(selfSubmittedRulingJobId);
+    const resolvedAt = await pool.query<{ resolved_at: Date }>(
+      `select resolved_at from disputes where assignment_id = $1`,
+      [resolvedAssignmentId],
+    );
+    expect(resolvedAt.rows).toHaveLength(1);
+
+    const openAs = async (phone: string, path: string) => {
+      const context = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      const page = await context.newPage();
+      await login(page, phone, path);
+      await expect(page).toHaveURL(new RegExp(`${path}$`));
+      return { context, page };
+    };
+
+    // 结案单：6 个节点全 done，最后是 Resolved + 结案时刻（en 格式）。
+    const resolvedPath = `/worker/assignments/${resolvedAssignmentId}`;
+    const resolved = await openAs("+64210000094", resolvedPath);
+    try {
+      const page = resolved.page;
+      const items = page.locator("ol li");
+      await expect(items).toHaveCount(6);
+      // 每个节点 innerText 第一行是标签（第二行是时间）。
+      const labels = (await items.allInnerTexts()).map((t) => t.split("\n")[0]);
+      expect(labels).toEqual([
+        "Grabbed",
+        "Checked in",
+        "Evidence submitted",
+        "Sent back",
+        "Referred to Operator for a decision",
+        "Resolved",
+      ]);
+      await expect(page.locator('ol li[aria-current="step"]')).toHaveCount(0);
+      const last = items.last();
+      await expect(last).toContainText(
+        formatDateTime(resolvedAt.rows[0].resolved_at, "en"),
+      );
+      await expect(last.locator("svg.text-success")).toHaveCount(1);
+      const timeline = page.locator("ol");
+      await expect(timeline).not.toContainText("In dispute");
+      await expect(timeline).not.toContainText("Accepted");
+      await expect(timeline).not.toContainText("Paid out");
+
+      await switchLang(page, "zh-CN", resolvedPath);
+      await expect(items).toHaveCount(6);
+      await expect(items.last()).toContainText("已结案");
+      await expect(items.last()).toContainText(
+        formatDateTime(resolvedAt.rows[0].resolved_at, "zh-CN"),
+      );
+      await switchLang(page, "en", resolvedPath);
+    } finally {
+      await resolved.context.close();
+    }
+
+    // 只提交未确认：当前节点仍是 In dispute，Accepted / Paid out upcoming。
+    const ongoingPath = `/worker/assignments/${ongoingAssignmentId}`;
+    const ongoing = await openAs("+64210000165", ongoingPath);
+    try {
+      const page = ongoing.page;
+      const items = page.locator("ol li");
+      await expect(items).toHaveCount(8);
+      const current = page.locator('ol li[aria-current="step"]');
+      await expect(current).toHaveCount(1);
+      await expect(current).toContainText("In dispute");
+      await expect(items.nth(6)).toContainText("Accepted");
+      await expect(items.nth(7)).toContainText("Paid out");
+      for (const i of [6, 7]) {
+        await expect(items.nth(i)).not.toHaveAttribute("aria-current", "step");
+        await expect(
+          items.nth(i).locator("svg.text-muted-foreground"),
+        ).toHaveCount(1);
+      }
+      await expect(page.locator("ol")).not.toContainText("Resolved");
+    } finally {
+      await ongoing.context.close();
+    }
   });
 
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只

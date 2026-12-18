@@ -46,6 +46,9 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.ruling.submittedAt": "提交时间",
   "operator.disputeEvidence.ruling.confirmedBy": "确认人",
   "operator.disputeEvidence.ruling.confirmedAt": "确认时间",
+  // #1350：Requester 交终裁的留痕（#1349 写入），有值才渲染。
+  "operator.disputeEvidence.ruling.escalatedBy": "交终裁人",
+  "operator.disputeEvidence.ruling.escalatedAt": "交终裁时间",
   "operator.disputeEvidence.ruling.empty": "—",
   // 裁决表单（#1293 资金类；#1294 要求 Rework；#1295 财务确认）：普通
   // 运营与财务都能提交，只有财务能确认资金类裁决。百分比是 Worker 份额，
