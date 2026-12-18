@@ -13,6 +13,7 @@ import { withInstantPayment } from "./fakes/instant-payment";
 import { balances } from "./ledger";
 import type { Marketplace, PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
+import { assertCents } from "./money";
 import {
   AssignmentNotAcceptedError,
   addWorkingDays,
@@ -1113,6 +1114,43 @@ describe("质保期 Dispute 裁决（Operator 提交 refund / reject，#1337）"
       ).toBeUndefined();
     },
   );
+
+  it("refund 上限含已批准的 Variation（Worker 到手价，ADR 0004）：120.00 放行、120.01 被拒", async () => {
+    // 夹具的 variations 恒为空：这里让 getAssignment 多带一条已批准
+    // 20.00 的 Variation，上限变成 100.00 + 20.00 = 120.00。只按 Job
+    // 价格算上限时 120.00 会被拒。
+    const ctx = await disputedClaim();
+    const original = ctx.repo.getAssignment.bind(ctx.repo);
+    ctx.repo.getAssignment = async (id: string) => {
+      const assignment = await original(id);
+      return assignment === undefined
+        ? undefined
+        : {
+            ...assignment,
+            variations: [
+              ...assignment.variations,
+              {
+                amount: assertCents(2_000),
+                status: "approved",
+                note: { text: "Extra pipe", lang: "en" },
+                proposedAt: new Date(0),
+              },
+            ],
+          };
+    };
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "refund",
+        amount: "120.01",
+      }),
+    ).rejects.toThrow(GuaranteeAmountError);
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "refund",
+        amount: "120.00",
+      }),
+    ).resolves.toMatchObject({ verdictKind: "refund", amountCents: 12_000 });
+  });
 });
 
 describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () => {

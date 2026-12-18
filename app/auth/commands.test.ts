@@ -1142,6 +1142,22 @@ describe("命令门面的角色收口", () => {
     expect(disputePhotos.puts).toEqual([]);
   });
 
+  it("submitWarrantyDisputeVerdict：WarrantyClaims 没接进门面时 Operator 也 403，且 403 先于输入校验（#1337）", async () => {
+    const { marketplace } = setup();
+    for (const user of [
+      { ...USERS.operator, operatorPermission: "general" as const },
+      { ...USERS.operator, operatorPermission: "finance" as const },
+    ]) {
+      const commands = commandsFor(user, marketplace);
+      await expectForbidden("未接 warrantyClaims、合法输入", () =>
+        commands.submitWarrantyDisputeVerdict("claim-1", { kind: "reject" }),
+      );
+      await expectForbidden("未接 warrantyClaims、非法输入", () =>
+        commands.submitWarrantyDisputeVerdict("claim-1", null as never),
+      );
+    }
+  });
+
   it("raiseDispute 带 input 但 Disputes 没接进门面时 403，不带 input 的旧调用照常（#657 验收标准 1）", async () => {
     const { repo, marketplace } = setup();
     const { worker, assignmentId } = await rejectedForDisputeRaise(
