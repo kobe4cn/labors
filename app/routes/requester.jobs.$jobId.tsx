@@ -52,6 +52,7 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import type { Assignment, GeoFix, Job, VariationStatus } from "../core/ports";
+import type { Cents } from "../core/money";
 import type {
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
@@ -252,11 +253,13 @@ async function acceptanceDistanceRow(
   }
 }
 
-/** 网关退款与差额记录的一次查询结果（listGatewayRefundOutcomes 的返回，
- * #1873）。 */
+/** 网关退款与差额记录（listGatewayRefundOutcomes 的返回，#1873），加上
+ * 按资金来源拆退的 parts 按 ledgerEntryId 汇总的合计（#2090：有 Top-up
+ * 的 Job 只写 parts、不写 refunds）。 */
 interface GatewayRefundOutcomes {
   readonly refunds: readonly GatewayRefundRecord[];
   readonly shortfalls: readonly GatewayRefundShortfallRecord[];
+  readonly partsCentsByEntry: ReadonlyMap<string, Cents>;
 }
 
 /**
@@ -278,6 +281,9 @@ function refundLineOf(
     line.cents,
     match(outcomes.refunds),
     match(outcomes.shortfalls),
+    line.ledgerEntryId === undefined
+      ? undefined
+      : outcomes.partsCentsByEntry.get(line.ledgerEntryId),
   );
 }
 
@@ -469,13 +475,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 网关结果区分已退 / 处理中。
   const abandoned = abandonedAfterStart(job, assignments);
   // 网关结果一次查询（#1875、#1876）：退款卡、Grab 后取消卡、开工后
-  // 放弃的提示三者互斥，每次请求最多命中一个；命中才查（两张表各一条
-  // SQL，不随全表增长），不命中不查。只按分录 id 配对算金额，网关原始
-  // 记录（shortfall、paymentIntentId 等）不进 Requester 页面。
-  const outcomes =
+  // 放弃的提示三者互斥，每次请求最多命中一个；命中才查（refunds、
+  // shortfalls、parts 三张表各一条 SQL，不随全表增长），不命中不查。只按
+  // 分录 id 配对算金额，网关原始记录（shortfall、paymentIntentId 等）不进
+  // Requester 页面；parts 只留每条分录的合计（#2090）。
+  const outcomes: GatewayRefundOutcomes =
     refundCard !== null || postGrabCancelBase !== null || abandoned
-      ? await repo.listGatewayRefundOutcomes([job.id])
-      : { refunds: [], shortfalls: [] };
+      ? await (async () => {
+          const [{ refunds, shortfalls }, parts] = await Promise.all([
+            repo.listGatewayRefundOutcomes([job.id]),
+            repo.listGatewayRefundParts([job.id]),
+          ]);
+          const partsCentsByEntry = new Map<string, Cents>();
+          for (const part of parts) {
+            partsCentsByEntry.set(
+              part.ledgerEntryId,
+              (partsCentsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
+            );
+          }
+          return { refunds, shortfalls, partsCentsByEntry };
+        })()
+      : { refunds: [], shortfalls: [], partsCentsByEntry: new Map() };
   const refund =
     refundCard === null
       ? null
