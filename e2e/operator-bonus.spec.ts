@@ -20,7 +20,7 @@ async function worker1BonusEntries() {
   );
 }
 
-test("财务 Operator 发放 Additional Bonus：成功提示与账本条目；金额 0 显示字段错误不写库", async ({
+test("财务 Operator 发放 Additional Bonus：成功提示与账本条目；成功后表单清空换新键，旧键重放得 409", async ({
   page,
 }) => {
   const before = await worker1BonusEntries();
@@ -38,6 +38,13 @@ test("财务 Operator 发放 Additional Bonus：成功提示与账本条目；�
   );
   await expect(page.getByText("Payouts not available yet")).toHaveCount(0);
 
+  // 幂等键（#1282）在 loader 生成、放进隐藏字段。
+  const idempotencyKeyInput = page.locator(
+    'input[name="idempotencyKey"]',
+  );
+  await expect(idempotencyKeyInput).toHaveCount(1);
+  const firstKey = await idempotencyKeyInput.inputValue();
+
   await page.getByLabel("Worker id").fill("worker-1");
   await page.getByLabel("Amount (NZD)").fill("25.00");
   await page.getByLabel("Reason").fill("Weekend overtime");
@@ -51,25 +58,78 @@ test("财务 Operator 发放 Additional Bonus：成功提示与账本条目；�
   expect(granted.at(-1)?.amount).toBe(2_500);
   expect(granted.at(-1)?.jobId).toBeUndefined();
 
-  // 金额 0：字段错误就近显示，账本不再增加（400 不写库）。
+  // 成功后表单清空、换上新 nonce（#1223 验收发现的多发问题）：三个
+  // 输入框都为空，隐藏字段不再是第一次提交用的键。
+  await expect(page.getByLabel("Worker id")).toHaveValue("");
+  await expect(page.getByLabel("Amount (NZD)")).toHaveValue("");
+  await expect(page.getByLabel("Reason")).toHaveValue("");
+  const secondKey = await idempotencyKeyInput.inputValue();
+  expect(secondKey).not.toBe(firstKey);
+
+  // 清空后直接点提交：被 required 挡住，不发请求、不写库——必填校验
+  // 命中（valueMissing）说明浏览器拦下了这次提交，没有新的 action 结果。
+  await page.getByRole("button", { name: "Grant bonus" }).click();
+  expect(
+    await page
+      .getByLabel("Worker id")
+      .evaluate((el) => (el as HTMLInputElement).validity.valueMissing),
+  ).toBe(true);
+  await expect(
+    page.getByText(
+      "This bonus was already granted. Refresh the page and try again.",
+    ),
+  ).toHaveCount(0);
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 1);
+
+  // 带旧键重发（#1282）：同一个键第二次发放得 409，页面显示重复提示，
+  // 账本不变。走页面所在 context 的 request（带同一份登录 cookie），
+  // Origin 照 main-flow 的同源表单提交带上。
+  const replay = await page.request.post(page.url(), {
+    form: {
+      intent: "grantBonus",
+      idempotencyKey: firstKey,
+      workerId: "worker-1",
+      amount: "25.00",
+      reason: "Weekend overtime",
+    },
+    headers: { Origin: new URL(page.url()).origin },
+  });
+  expect(replay.status()).toBe(409);
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 1);
+
+  // 三项重新填写后提交：再成功一笔（新键放行，不被旧键挡）。
+  await page.getByLabel("Worker id").fill("worker-1");
+  await page.getByLabel("Amount (NZD)").fill("25.00");
+  await page.getByLabel("Reason").fill("Second bonus");
+  await page.getByRole("button", { name: "Grant bonus" }).click();
+  await expect(page.getByText("Additional Bonus granted.")).toBeVisible();
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 2);
+  // 又换上新 nonce：下一笔不会再撞键。
+  expect(await idempotencyKeyInput.inputValue()).not.toBe(secondKey);
+
+  // 金额 0：字段错误就近显示，账本不再增加（400 不写库）。成功后表单
+  // 已清空，三项都要重填。
+  await page.getByLabel("Worker id").fill("worker-1");
   await page.getByLabel("Amount (NZD)").fill("0");
+  await page.getByLabel("Reason").fill("Zero amount");
   await page.getByRole("button", { name: "Grant bonus" }).click();
   await expect(
     page.getByText("Enter an amount between NZ$0.01 and NZ$1,000."),
   ).toBeVisible();
   await expect(page.getByText("Additional Bonus granted.")).toHaveCount(0);
-  expect(await worker1BonusEntries()).toHaveLength(before.length + 1);
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 2);
 
   // Worker 不存在：命令层的 404 在生产构建里映射成 Worker 字段错误，不写库。
   await page.getByLabel("Worker id").fill("worker-999");
   await page.getByLabel("Amount (NZD)").fill("25.00");
+  await page.getByLabel("Reason").fill("Weekend overtime");
   await page.getByRole("button", { name: "Grant bonus" }).click();
   await expect(
     page.getByText(
       "No Worker with this id was found. Check the id and try again.",
     ),
   ).toBeVisible();
-  expect(await worker1BonusEntries()).toHaveLength(before.length + 1);
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 2);
 });
 
 test("general Operator 打开打款页：403，发放表单不渲染", async ({ page }) => {

@@ -6,6 +6,7 @@ import {
   REWORK_WINDOW_MS,
 } from "./acceptance";
 import {
+  AdditionalBonusDuplicateError,
   AdditionalBonusInputError,
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
@@ -13670,6 +13671,7 @@ describe("grantAdditionalBonus（#161）", () => {
       "w1",
       "25.50",
       "周末加班",
+      "01234567-89ab-cdef-0123-456789abcdef",
     );
 
     expect(bonus).toMatchObject({
@@ -13678,8 +13680,12 @@ describe("grantAdditionalBonus（#161）", () => {
       reason: "周末加班",
       operatorId: "op-1",
     });
-    // 暂不带幂等键（#1281）：返回值和读出的记录都显式是 null
-    expect(bonus).toHaveProperty("idempotencyKey", null);
+    // 传入的幂等键（#1282）原样写进返回值和记录
+    expect(bonus).toHaveProperty(
+      "idempotencyKey",
+      "01234567-89ab-cdef-0123-456789abcdef",
+    );
+    expect(await repo.listAdditionalBonuses()).toEqual([bonus]);
     expect(await repo.listAdditionalBonuses()).toEqual([bonus]);
     const entries = await marketplace.getLedger();
     // Bonus 这一条：平台专户 BONUS 出资，不挂 Job（ADR 0004 边界 2）
@@ -13701,7 +13707,13 @@ describe("grantAdditionalBonus（#161）", () => {
     const { marketplace, repo } = await setup();
     await createUser(repo, "w1", "worker");
     await saveBankAccount(repo, "w1");
-    await marketplace.grantAdditionalBonus("op-1", "w1", "25.50", "周末加班");
+    await marketplace.grantAdditionalBonus(
+      "op-1",
+      "w1",
+      "25.50",
+      "周末加班",
+      "bonus-key-payout-1",
+    );
     await marketplace.runPayout("op-1");
     const ledgerCount = (await marketplace.getLedger()).length;
 
@@ -13734,7 +13746,7 @@ describe("grantAdditionalBonus（#161）", () => {
       note: { text: "Fridge moved.", lang: "en" },
     });
     await marketplace.accept("r1", assignment.id);
-    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
+    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班", "bonus-key-merge-1");
 
     const payout = await marketplace.runPayout("op-2");
 
@@ -13746,7 +13758,7 @@ describe("grantAdditionalBonus（#161）", () => {
     await createUser(repo, "w1", "worker");
     await saveBankAccount(repo, "w1");
     await oweRecovery(repo, "w1");
-    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
+    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班", "bonus-key-recovery-1");
 
     const payout = await marketplace.runPayout("op-2");
 
@@ -13766,7 +13778,7 @@ describe("grantAdditionalBonus（#161）", () => {
 
     for (const amount of ["0", "-1", "1000.01", "abc", "1e3", 42]) {
       await expect(
-        marketplace.grantAdditionalBonus("op-1", "w1", amount, "加班"),
+        marketplace.grantAdditionalBonus("op-1", "w1", amount, "加班", "bonus-key-amount-1"),
       ).rejects.toBeInstanceOf(AdditionalBonusInputError);
     }
 
@@ -13781,7 +13793,7 @@ describe("grantAdditionalBonus（#161）", () => {
 
     for (const reason of ["", "   ", "あ".repeat(501), "加班\u0000"]) {
       await expect(
-        marketplace.grantAdditionalBonus("op-1", "w1", "20.00", reason),
+        marketplace.grantAdditionalBonus("op-1", "w1", "20.00", reason, "bonus-key-reason-1"),
       ).rejects.toBeInstanceOf(AdditionalBonusInputError);
     }
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
@@ -13793,6 +13805,7 @@ describe("grantAdditionalBonus（#161）", () => {
       "w1",
       "20.00",
       "  周末加班\t第二行\n",
+      "bonus-key-reason-2",
     );
     expect(bonus.reason).toBe("周末加班\t第二行");
   });
@@ -13808,7 +13821,7 @@ describe("grantAdditionalBonus（#161）", () => {
     // 形状关卡这条会变红）
     for (const workerId of ["w\u00001", "w1/..", 42]) {
       await expect(
-        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班"),
+        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班", "bonus-key-worker-1"),
       ).rejects.toThrow(/invalid id shape/);
     }
     await expect(
@@ -13817,13 +13830,57 @@ describe("grantAdditionalBonus（#161）", () => {
         "no-such-worker",
         "20.00",
         "加班",
+        "bonus-key-worker-1",
       ),
     ).rejects.toBeInstanceOf(AdditionalBonusWorkerNotFoundError);
     // 角色不符：Requester / Operator 都不能收 Bonus
     for (const workerId of ["someone", "op-9"]) {
       await expect(
-        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班"),
+        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班", "bonus-key-worker-1"),
       ).rejects.toThrow(/has role/);
+    }
+
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual([]);
+  });
+
+  it("同一个幂等键第二次发放抛 AdditionalBonusDuplicateError，Bonus 记录与账本条数都不变（#1282）", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    const key = "01234567-89ab-cdef-0123-456789abcdef";
+
+    await marketplace.grantAdditionalBonus("op-1", "w1", "25.00", "周末加班", key);
+    const ledgerAfterFirst = (await marketplace.getLedger()).length;
+
+    await expect(
+      marketplace.grantAdditionalBonus("op-1", "w1", "25.00", "周末加班", key),
+    ).rejects.toBeInstanceOf(AdditionalBonusDuplicateError);
+
+    // 不悄悄去重也不重复发放：重放的调用什么都没写
+    expect(await repo.listAdditionalBonuses()).toHaveLength(1);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerAfterFirst);
+  });
+
+  it("幂等键不合法抛 AdditionalBonusInputError，不写库（#1282）", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+
+    for (const key of [
+      "",
+      "   ",
+      "k".repeat(101),
+      "key\ttab",
+      "key\nlf",
+      "key/slash",
+      "key\\backslash",
+      "ｋｅｙ-fullwidth",
+      null,
+      42,
+    ]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班", key),
+      ).rejects.toBeInstanceOf(AdditionalBonusInputError);
     }
 
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
