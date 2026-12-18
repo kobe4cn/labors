@@ -2,7 +2,8 @@
 // 按 Job 找已扣款意图的兜底查询；#1122 加 Organization 绑定付款方式的
 // SetupIntent 操作与离线扣款结果，ADR 0010；#1317 加 SetupIntent 不存在
 // 的错误类型；#1341 加「已全额退款」的错误类型；#1474 退款带账本分录 id；
-// #1986 加 Top-up 的收款意图创建、取消与兜底查询的 Top-up 排除，ADR 0018）。
+// #1986 加 Top-up 的收款意图创建、取消与兜底查询的 Top-up 排除，ADR 0018；
+// #2091 加按退款号取退款 getRefund，退款对账用）。
 
 import type { Cents } from "../money";
 
@@ -127,6 +128,30 @@ export interface PaymentMethodSummary {
   last4: string;
 }
 
+/**
+ * Stripe Refund 的状态全集（与 SDK 的 Refund.Status 同名同义）。getRefund
+ * 不筛状态：退款对账要看网关上这笔退款现在到底是什么状态，pending /
+ * failed 原样交回调用方，不像 findSucceededPaymentIntentByJob 只找
+ * succeeded。
+ */
+export type GatewayRefundStatus =
+  | "succeeded"
+  | "pending"
+  | "failed"
+  | "canceled"
+  | "requires_action";
+
+/**
+ * getRefund 读回的退款信息（#2091）：金额单位分；paymentIntentId 是这笔
+ * 退款退的是哪笔收款意图（Stripe 的 payment_intent，统一取 id）。
+ */
+export interface GatewayRefundInfo {
+  id: string;
+  paymentIntentId: string;
+  amount: Cents;
+  status: GatewayRefundStatus;
+}
+
 /** 支付网关：真实实现涉及真实资金，红线外另票处理；Core 只面对接口。 */
 export interface PaymentGateway {
   charge(requesterId: string, amount: Cents): Promise<{ reference: string }>;
@@ -189,6 +214,17 @@ export interface PaymentGateway {
    * 当成重放返回旧的 reference。
    */
   refund(input: RefundInput): Promise<{ reference: string }>;
+
+  /**
+   * 按 Stripe 退款号取退款（#2091，退款对账 1/5）：对账入口拿 Stripe
+   * 后台手工退的退款号核对——退款在不在、退的是哪笔收款意图、金额
+   * 多少、现在什么状态。只读，不带幂等键；真实适配器不缓存退款（多
+   * 实例约束），每次都读网关。refund() 发出的退款同样按它的 reference
+   * 查得到。网关上没有这个退款号时返回 undefined 而不抛错：手工抄进来
+   * 的退款号抄错是正常输入，不是故障；网关自己的故障（网络、鉴权等）
+   * 照旧原样抛，不归成「不存在」。
+   */
+  getRefund(refundId: string): Promise<GatewayRefundInfo | undefined>;
 
   /**
    * 为 Organization 建网关侧的 Customer（ADR 0010：每个 Organization 一个

@@ -4,7 +4,8 @@
 // Customer 幂等键与 SetupIntent 不存在的错误分类；#1474 退款的 metadata
 // 带账本分录 id；#1922 幂等冲突归到端口的 GatewayIdempotencyConflictError；
 // #1986 加 Top-up 的收款意图创建与取消，兜底查询跳过 Top-up 的意图，
-// ADR 0018；#1987 Top-up 的幂等冲突也归到同一个端口错误）。
+// ADR 0018；#1987 Top-up 的幂等冲突也归到同一个端口错误；#2091 加按
+// 退款号取退款 getRefund，退款对账读侧）。
 // #1010 起由 app/core/marketplace.server.ts 接线；#1452 起 dev 和生产都用
 // 本适配器（只有 Vitest 经 PAYMENT_GATEWAY=fake 用 Fake）。#1451 起接线处
 // 把可选的 STRIPE_API_BASE 经 parseApiBaseUrl 校验后作为 apiBase 传入：
@@ -31,6 +32,8 @@ import type {
   CreatePaymentIntentInput,
   CreateTopUpPaymentIntentInput,
   GatewayIntentStatus,
+  GatewayRefundInfo,
+  GatewayRefundStatus,
   PaymentGateway,
   PaymentIntentInfo,
   PaymentMethodSummary,
@@ -50,6 +53,22 @@ const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<GatewayIntentStatus
 
 function isPortStatus(status: string): status is GatewayIntentStatus {
   return PAYMENT_INTENT_STATUSES.has(status);
+}
+
+/**
+ * Refund 的状态全集（见 ports/payments.ts 的 GatewayRefundStatus），
+ * SDK 状态先过这一关再用。
+ */
+const GATEWAY_REFUND_STATUSES: ReadonlySet<string> = new Set<GatewayRefundStatus>([
+  "succeeded",
+  "pending",
+  "failed",
+  "canceled",
+  "requires_action",
+]);
+
+function isRefundStatus(status: string): status is GatewayRefundStatus {
+  return GATEWAY_REFUND_STATUSES.has(status);
 }
 
 /**
@@ -214,6 +233,31 @@ function isTopUpIntent(intent: {
 }): boolean {
   const topUpId = intent.metadata?.topUpId;
   return typeof topUpId === "string" && topUpId !== "";
+}
+
+/**
+ * 退款转对外信息（#2091）：状态不筛——对账要看网关上这笔退款现在的
+ * 真实状态，pending / failed 原样交回调用方。payment_intent 不 expand
+ * 时是 id 字符串、expand 了是对象，统一取 id；读不出说明不是本平台
+ * 流程里的退款，抛错不编造。
+ */
+function toGatewayRefundInfo(refund: Stripe.Refund): GatewayRefundInfo {
+  const { payment_intent: paymentIntent } = refund;
+  const paymentIntentId =
+    typeof paymentIntent === "string" ? paymentIntent : paymentIntent?.id;
+  if (typeof paymentIntentId !== "string" || paymentIntentId === "") {
+    throw new Error(`Refund ${refund.id} has no payment_intent`);
+  }
+  const status = refund.status;
+  if (status === null || !isRefundStatus(status)) {
+    throw new Error(`unexpected Refund status: ${String(status)}`);
+  }
+  return {
+    id: refund.id,
+    paymentIntentId,
+    amount: refund.amount,
+    status,
+  };
 }
 
 /**
@@ -481,6 +525,30 @@ export function createStripeGateway(
         throw error;
       }
       return { reference: refund.id };
+    },
+
+    // #2091：按退款号取退款，退款对账的读侧。只读、不带幂等键；不缓存
+    // （多实例约束，Web 进程里不保存跨请求状态），每次都读网关。
+    async getRefund(
+      refundId: string,
+    ): Promise<GatewayRefundInfo | undefined> {
+      let refund: Stripe.Refund;
+      try {
+        refund = await stripe.refunds.retrieve(refundId);
+      } catch (error) {
+        // resource_missing 是 Stripe 明确回答「没有这个退款号」（#2091）：
+        // 手工抄进来的退款号抄错是正常输入，返回 undefined 由调用方按
+        // 「网关上没有这笔退款」处理。只认这一种——鉴权、限流、网络故障、
+        // 别的参数错都原样抛，不然网关出故障会被当成「对不上账」。
+        if (
+          error instanceof Stripe.errors.StripeInvalidRequestError &&
+          error.code === "resource_missing"
+        ) {
+          return undefined;
+        }
+        throw error;
+      }
+      return toGatewayRefundInfo(refund);
     },
 
     // #1122：Organization 绑定付款方式（ADR 0010）。每个 Organization

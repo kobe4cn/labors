@@ -1160,6 +1160,163 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
     );
   });
 
+  // #2091：getRefund 按退款号取退款，退款对账的读侧。resource_missing
+  // 归成 undefined（手工抄错退款号是正常输入，不是故障），网关自己的
+  // 故障照旧原样抛——归成 undefined 的话网关出故障会被当成「对不上账」。
+  describe("getRefund（离线打桩）", () => {
+    const sdk = new Stripe("sk_test_构造不调用 API");
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    // SDK 桩读回的退款对象：payment_intent 不 expand 时是 id 字符串。
+    // retrieve 的返回类型带 lastResponse（SDK 附加的响应元数据），桩对象
+    // 不需要它，按本文件打桩的既有写法断言转型
+    function stubbedRefund(
+      overrides: Partial<Stripe.Refund> = {},
+    ): Awaited<ReturnType<Stripe.RefundResource["retrieve"]>> {
+      return {
+        id: "re_2091",
+        object: "refund",
+        amount: 10_500,
+        payment_intent: "pi_2091",
+        status: "succeeded",
+        ...overrides,
+      } as unknown as Awaited<
+        ReturnType<Stripe.RefundResource["retrieve"]>
+      >;
+    }
+
+    it("getRefund：按退款号 retrieve，返回收款意图、金额与状态", async () => {
+      const retrieve = vi
+        .spyOn(protoOf(sdk.refunds), "retrieve")
+        .mockResolvedValue(stubbedRefund());
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const refund = await gateway.getRefund("re_2091");
+
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(retrieve.mock.calls[0][0]).toBe("re_2091");
+      expect(refund).toEqual({
+        id: "re_2091",
+        paymentIntentId: "pi_2091",
+        amount: 10_500,
+        status: "succeeded",
+      });
+    });
+
+    it("getRefund：payment_intent 是展开的对象时统一取 id", async () => {
+      vi.spyOn(protoOf(sdk.refunds), "retrieve").mockResolvedValue(
+        stubbedRefund({
+          payment_intent: {
+            id: "pi_2091",
+          } as unknown as Stripe.PaymentIntent,
+        }),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect((await gateway.getRefund("re_2091"))?.paymentIntentId).toBe(
+        "pi_2091",
+      );
+    });
+
+    it.each(["pending", "failed", "canceled", "requires_action"] as const)(
+      "getRefund：状态 %s 原样返回，不筛成 succeeded（#2091）",
+      async (status) => {
+        vi.spyOn(protoOf(sdk.refunds), "retrieve").mockResolvedValue(
+          stubbedRefund({ status }),
+        );
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        expect((await gateway.getRefund("re_2091"))?.status).toBe(status);
+      },
+    );
+
+    it.each([
+      { label: "null", status: null },
+      { label: "SDK 之外的状态", status: "unexpected_refund_status" },
+    ])("getRefund：状态是 $label 抛错，不编造状态", async ({ status }) => {
+      vi.spyOn(protoOf(sdk.refunds), "retrieve").mockResolvedValue(
+        stubbedRefund({ status: status as Stripe.Refund["status"] }),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await expect(gateway.getRefund("re_2091")).rejects.toThrow(
+        /unexpected Refund status/,
+      );
+    });
+
+    it("getRefund：payment_intent 读不出抛错，不编造收款意图", async () => {
+      vi.spyOn(protoOf(sdk.refunds), "retrieve").mockResolvedValue(
+        stubbedRefund({ payment_intent: null }),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await expect(gateway.getRefund("re_2091")).rejects.toThrow(
+        /has no payment_intent/,
+      );
+    });
+
+    it("getRefund 查网关上不存在的退款号：resource_missing 归成 undefined，不抛错", async () => {
+      const retrieve = vi
+        .spyOn(protoOf(sdk.refunds), "retrieve")
+        .mockRejectedValue(
+          new Stripe.errors.StripeInvalidRequestError({
+            message: "No such refund: 're_missing'",
+            code: "resource_missing",
+          }),
+        );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.getRefund("re_missing")).toBeUndefined();
+      expect(retrieve).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      {
+        label: "code 不是 resource_missing 的 StripeInvalidRequestError",
+        error: new Stripe.errors.StripeInvalidRequestError({
+          message: "Charge pi_2091 has already been refunded.",
+          code: "charge_already_refunded",
+        }),
+      },
+      {
+        label: "没带 code 的 StripeInvalidRequestError",
+        error: new Stripe.errors.StripeInvalidRequestError({
+          message: "Invalid request.",
+        }),
+      },
+      {
+        label: "网络故障 StripeConnectionError",
+        error: new Stripe.errors.StripeConnectionError({
+          message: "connection error",
+        }),
+      },
+      {
+        label: "密钥不对 StripeAuthenticationError",
+        error: new Stripe.errors.StripeAuthenticationError({
+          message: "Invalid API Key provided.",
+        }),
+      },
+      {
+        label: "限流 StripeRateLimitError",
+        error: new Stripe.errors.StripeRateLimitError({
+          message: "Too many requests.",
+        }),
+      },
+      { label: "非 Stripe 错误", error: new Error("boom") },
+    ])(
+      "getRefund 遇其他错误原样抛，不归成「不存在」：$label（#2091）",
+      async ({ error }) => {
+        vi.spyOn(protoOf(sdk.refunds), "retrieve").mockRejectedValue(error);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        await expect(gateway.getRefund("re_2091")).rejects.toBe(error);
+      },
+    );
+  });
+
   // 审查意见：Fake 的 getPaymentIntent 读回 declineCode，Stripe 也要从
   // last_payment_error 按同一规则（decline_code，没有时取 code，不取
   // message）读出来，否则业务代码按它判断被拒时 Fake 绿、生产拿不到。
@@ -1454,6 +1611,29 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
     // 没写这个键时 Stripe 回空对象，读出 undefined
     refundLedgerEntryId: async (reference) =>
       (await stripe().refunds.retrieve(reference)).metadata?.ledgerEntryId,
+    // #2091：网关外退款造数——用 SDK 直接 create，平台 refund() 不经过
+    // 它（没有幂等键和 metadata），等价于 Stripe 后台手工退。sandbox 里
+    // 退款立即 succeeded；不是的话抛错，别让用例拿假数据空过。
+    seedExternalRefund: async ({ paymentIntentId, amount }) => {
+      const refund = await stripe().refunds.create({
+        payment_intent: paymentIntentId,
+        amount,
+      });
+      if (refund.status !== "succeeded") {
+        throw new Error(
+          `sandbox 造的退款状态是 ${String(refund.status)}，不是 succeeded`,
+        );
+      }
+      if (typeof refund.payment_intent !== "string") {
+        throw new Error("sandbox 造的退款 payment_intent 不是 id 字符串");
+      }
+      return {
+        id: refund.id,
+        paymentIntentId: refund.payment_intent,
+        amount: refund.amount,
+        status: "succeeded",
+      };
+    },
   }));
 
   // Stripe 特有的结构断言（#23 验收 7）：端口看不到这些字段，
