@@ -1149,16 +1149,35 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
   it.each([
     { label: "少 1 分", delta: -1 },
     { label: "多 1 分", delta: 1 },
-  ])("PI 金额与 amount + fee 对不上（$label）：不下发 clientSecret，标 topUpStale", async ({ delta }) => {
-    const { job, topUp, intent } = await seedWithKey();
-    intent.amount = topUp.amount + topUp.fee + delta;
+  ])(
+    "PI 金额与 amount + fee 对不上（$label）：不下发 clientSecret，标 topUpStale",
+    async ({ delta }) => {
+      const { job, topUp, intent } = await seedWithKey();
+      intent.amount = topUp.amount + topUp.fee + delta;
+
+      const loaded = await loadTopUpPage(job.id, topUp.id);
+
+      expectNotPayable(loaded);
+      // 金额仍按 Top-up 自己的 amount / fee 展示，Requester 能看到是哪一笔。
+      expect(loaded.topUpAmountCents).toBe(topUp.amount);
+      expect(loaded.topUpFeeCents).toBe(topUp.fee);
+    },
+  );
+
+  it("补付分支网关查 PI 抛错：不下发 clientSecret，也不标 topUpStale（#2170 代理验收补充）", async () => {
+    const { job, topUp } = await seedWithKey();
+    vi.spyOn(workerRouteState.gateway!, "getPaymentIntent").mockRejectedValue(
+      new Error("gateway down"),
+    );
 
     const loaded = await loadTopUpPage(job.id, topUp.id);
 
-    expectNotPayable(loaded);
-    // 金额仍按 Top-up 自己的 amount / fee 展示，Requester 能看到是哪一笔。
-    expect(loaded.topUpAmountCents).toBe(topUp.amount);
-    expect(loaded.topUpFeeCents).toBe(topUp.fee);
+    // 网关故障不是「这笔补付不能付」：退回「暂时无法付款」，不让 Requester
+    // 去放弃一笔其实还能付的补付。
+    expect(loaded.kind).toBe("topUp");
+    expect(loaded.topUpStale).toBe(false);
+    expect(loaded.clientSecret).toBeUndefined();
+    expect(loaded.publishableKey).toBe("pk_test_2125");
   });
 
   it("付款失败后 requires_payment_method + declineCode：仍可用同一个 clientSecret 重试", async () => {
@@ -1181,7 +1200,9 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
     // 降价走 Core（不调网关、直接改价），pending 的 Top-up 原样留着。
     const lowered = await (
       await import("../core/marketplace.server")
-    ).getServerMarketplace().changeJobPrice("requester-1", job.id, 11_000);
+    )
+      .getServerMarketplace()
+      .changeJobPrice("requester-1", job.id, 11_000);
     expect(lowered.kind).not.toBe("topUpPending");
     const jobNow = await workerRouteState.repo!.getJob(job.id);
     expect(jobNow?.price).toBe(11_000);

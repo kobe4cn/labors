@@ -2716,8 +2716,11 @@ test.describe.serial("主链路", () => {
       `/requester/jobs/${job.id}/pay.data?topUp=${topUp.id}`,
     );
     expect(staleData.status()).toBe(200);
-    expect(await staleData.text()).toContain("topUpStale\",true");
-    await fullPageScreenshot(page, "test-results/requester-pay-top-up-stale.png");
+    expect(await staleData.text()).toContain('topUpStale",true');
+    await fullPageScreenshot(
+      page,
+      "test-results/requester-pay-top-up-stale.png",
+    );
 
     await cancelE2eJob("requester-1", job.id);
   });

@@ -153,7 +153,9 @@ async function paymentElements(
  * 是唯一防线。
  */
 function topUpIntentUsable(topUp: TopUp, intent: PaymentIntentInfo): boolean {
-  return intent.status !== "canceled" && intent.amount === topUp.amount + topUp.fee;
+  return (
+    intent.status !== "canceled" && intent.amount === topUp.amount + topUp.fee
+  );
 }
 
 /**
@@ -202,7 +204,10 @@ async function loaderTopUp(
   // 补付期间降过价（#2136 代理验收补充）：差额按「加价时的旧价 →
   // newPrice」算，现价 + 差额已不等于 newPrice，付完会被 confirmTopUp
   // 全额退回、白扣一次。不必问网关，直接按不能付处理。
-  if (topUp.kind === "price_change" && job.price + topUp.amount !== topUp.newPrice) {
+  if (
+    topUp.kind === "price_change" &&
+    job.price + topUp.amount !== topUp.newPrice
+  ) {
     return { ...shown, topUpStale: true, ...noPaymentElements() };
   }
   // returnUrl 直接回详情页：不带 ?paid=1——详情页的「正在确认付款」
@@ -313,7 +318,10 @@ export default function RequesterJobPayPage() {
   if (topUpStale) {
     paymentArea = (
       <div className="mt-4">
-        <Alert tone="warning" title={t(lang, "requester.pay.topUp.stale.title")}>
+        <Alert
+          tone="warning"
+          title={t(lang, "requester.pay.topUp.stale.title")}
+        >
           {t(lang, "requester.pay.topUp.stale.body")}
         </Alert>
       </div>
