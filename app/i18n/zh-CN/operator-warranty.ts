@@ -6,8 +6,9 @@
 // 质保区块（#1542）一致译作「返修申请」（不在术语表的保留英文清单里）。Claim 与返修单的状态用本文件自己的键，不复用
 // common.status.*（那里的 open / accepted 是 Job 与 Assignment 的状态）。
 // operator.warranty.dispute.* 是质保期 Dispute 证据页
-//（/operator/disputes/warranty/:claimId，#2025）的键；detail.viewDispute
-// 是 Claim 详情页通向它的链接，下一张子票（#2026）接线。
+//（/operator/disputes/warranty/:claimId，#2025）与其裁决表单（#2107）
+// 的键；detail.viewDispute 是 Claim 详情页通向它的链接，下一张子票
+//（#2026）接线。
 import enOperatorWarranty from "../en/operator-warranty";
 
 const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
@@ -94,6 +95,22 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.verdict.kind.refund": "退款",
   "operator.warranty.dispute.verdict.kind.reject": "驳回",
   "operator.warranty.dispute.verdict.amount": "退款金额",
+  // 证据页的裁决表单（#2107）：普通运营与财务都能提交，只有退款带金额；
+  // 措辞照 operator.disputeEvidence.form.*。
+  "operator.warranty.dispute.verdict.form.title": "提交裁决",
+  "operator.warranty.dispute.verdict.form.kindLabel": "裁决",
+  "operator.warranty.dispute.verdict.form.kind.refund": "退款",
+  "operator.warranty.dispute.verdict.form.kind.reject": "驳回",
+  "operator.warranty.dispute.verdict.form.amount": "退款金额（NZD）",
+  "operator.warranty.dispute.verdict.form.amountHelp":
+    "大于 NZ$0，且不超过本单应付工人的金额。驳回不带金额。",
+  "operator.warranty.dispute.verdict.form.submit": "提交裁决",
+  "operator.warranty.dispute.verdict.form.saving": "提交中",
+  "operator.warranty.dispute.verdict.form.error.amount":
+    "退款金额请填大于 NZ$0、且不超过本单应付工人金额的数字。",
+  "operator.warranty.dispute.verdict.form.error.kind": "请选择一种裁决。",
+  "operator.warranty.dispute.verdict.form.error.conflict":
+    "这条 Dispute 已提交裁决或已结案，请刷新页面查看最新状态。",
   // Claim 详情页通向证据页的链接（#2026）。
   "operator.warranty.detail.viewDispute": "查看 Dispute",
 };

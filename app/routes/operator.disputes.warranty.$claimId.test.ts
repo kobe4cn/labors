@@ -1,15 +1,15 @@
-// /operator/disputes/warranty/:claimId 的 loader 契约（#2025，质保 3a/3）：
-// 运营后台的质保期 Dispute 证据页，只读、没有 action。两种权限的
-// Operator 都放行（ADR 0006：非资金功能不区分档位）；未登录 302 到登录
-// 页、Worker / Requester 403（页面与 .data 请求都挡）；claimId 不存在、
-// 或形状非法（控制字符、反斜杠、非 ASCII 近形、空串、超长串）404 而不是
-// 500——必须先过 isPlausibleId，不能拿 %00 查库；Claim 在但还没发起
-// Dispute 也 404。页面以 claimId 为键，/operator/disputes/warranty/
-// <claimId> 要命中本路由而不是 :assignmentId。区块渲染（dt/dd、img src、
-// 状态兜底）在本文件底部按元素断言；数据拼装口径在
-// app/operator/warranty-dispute-evidence.test.ts。mock 与夹具照
-// operator.warranty-claims.$claimId.test.tsx，造数据照 photos.test.ts
-// 的 raise → refuse → raiseDispute。
+// /operator/disputes/warranty/:claimId 的 loader 与 action 契约（#2025，
+// 质保 3a/3；#2107 加裁决表单的 action）：运营后台的质保期 Dispute 证据
+// 页。两种权限的 Operator 都放行（ADR 0006：非资金功能不区分档位）；未
+// 登录 302 到登录页、Worker / Requester 403（页面、.data 与 POST 都挡）；
+// claimId 不存在、或形状非法（控制字符、反斜杠、非 ASCII 近形、空串、
+// 超长串）404 而不是 500——必须先过 isPlausibleId，不能拿 %00 查库；
+// Claim 在但还没发起 Dispute 也 404。页面以 claimId 为键，
+// /operator/disputes/warranty/<claimId> 要命中本路由而不是
+// :assignmentId。区块渲染（dt/dd、img src、状态兜底）在本文件底部按
+// 元素断言；数据拼装口径在 app/operator/warranty-dispute-evidence.test.ts。
+// mock 与夹具照 operator.warranty-claims.$claimId.test.tsx，造数据照
+// photos.test.ts 的 raise → refuse → raiseDispute。
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub, matchRoutes, type RouteObject } from "react-router";
@@ -52,10 +52,19 @@ vi.mock("../db/repository.server", async () => {
 });
 
 // marketplace.server 拉进 Postgres 连接池、SMS、Stripe 等依赖，mock 成
-// 只提供本路由用的三个取数口：内存组装（与生产同构：单例、共用 repo）。
+// 只提供本路由用的四个取数口：内存组装（与生产同构：单例、共用 repo；
+// action 经 commandsFor 还要 getServerMarketplace，写法照
+// operator.warranty-claims.$claimId.test.tsx）。
 vi.mock("../core/marketplace.server", async () => {
   const { createWarrantyClaims } = await import("../core/warranty-claim");
-  const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  const { createMarketplace } = await import("../core/marketplace");
+  const {
+    FakeClock,
+    FakeNotifier,
+    FakePaymentGateway,
+    FakeSmsSender,
+    InMemoryPhotoStore,
+  } = await import("../core/fakes");
   return {
     getServerWarrantyClaims: () =>
       createWarrantyClaims({
@@ -65,6 +74,15 @@ vi.mock("../core/marketplace.server", async () => {
         photos: new InMemoryPhotoStore(),
       }),
     getServerWarrantyClaimStore: () => claimStore(),
+    getServerMarketplace: () =>
+      createMarketplace({
+        clock: new FakeClock(NOW),
+        repo: state.repo!,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
   };
 });
 
@@ -539,7 +557,10 @@ const VIEW = {
   },
 };
 
-function renderPage(overrides: Partial<typeof VIEW> = {}): string {
+function renderPage(
+  overrides: Partial<typeof VIEW> = {},
+  actionData?: unknown,
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.disputes.warranty.$claimId",
@@ -554,6 +575,13 @@ function renderPage(overrides: Partial<typeof VIEW> = {}): string {
         loaderData: {
           "routes/operator.disputes.warranty.$claimId": { ...VIEW, ...overrides },
         },
+        ...(actionData === undefined
+          ? {}
+          : {
+              actionData: {
+                "routes/operator.disputes.warranty.$claimId": actionData,
+              },
+            }),
       },
     }),
   );
@@ -855,5 +883,489 @@ describe("/operator/disputes/warranty/:claimId 裁决状态区块", () => {
 
     expect(after).toEqual(before);
     expect(after["store.getDisputeByClaim"]).toBe(1);
+  });
+});
+
+// ---- 裁决表单的 action（#2107，#1338 拆 2/4）：general / finance 都能
+// 提交「退款（填金额）」或「驳回」，提交只留痕（账本不变）。金额与种类
+// 先在路由层挡（字段错误 400、不落库），状态类错误映射 409，外站 /
+// 非 Operator 挡在门禁。PRG：成功 302 回本页。
+
+describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
+  /** action 的请求参数：POST 表单，Origin 默认同站（写法同 operator.disputes.$assignmentId）。 */
+  function actionArgs(
+    claimId: string,
+    body: BodyInit,
+    headers: Record<string, string> = {},
+    options: { url?: string; noOrigin?: boolean } = {},
+  ): Route.ActionArgs {
+    const base: Record<string, string> = options.noOrigin
+      ? {}
+      : { Origin: "http://x" };
+    return {
+      request: new Request(
+        options.url ?? `http://x/operator/disputes/warranty/${claimId}`,
+        { method: "post", body, headers: { ...base, ...headers } },
+      ),
+      params: { claimId },
+      context: {},
+    } as Route.ActionArgs;
+  }
+
+  /**
+   * 裁决表单：默认退款 + 金额 10.00。kind / intent 传 null 表示整个
+   * 字段缺失；重复键在用例里直接用 append 拼。
+   */
+  function verdictForm(
+    fields: { intent?: string | null; kind?: string | null; amount?: string } = {},
+  ): FormData {
+    const form = new FormData();
+    if (fields.intent !== null) {
+      form.append("intent", fields.intent ?? "submitVerdict");
+    }
+    if (fields.kind !== null) {
+      form.append("kind", fields.kind ?? "refund");
+    }
+    if (fields.amount !== undefined) {
+      form.append("amount", fields.amount);
+    }
+    return form;
+  }
+
+  /** 当前 Dispute 记录（经 mocked 的 getServerWarrantyClaimStore）。 */
+  async function disputeOf(claimId: string) {
+    const { getServerWarrantyClaimStore } = await import(
+      "../core/marketplace.server"
+    );
+    return getServerWarrantyClaimStore().getDisputeByClaim(claimId);
+  }
+
+  it("general 退款 10.00：302 回本页，记录种类 / 金额 / 提交人，账本不变，loader 变待财务确认", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ amount: "10.00" }), { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/warranty/${claimId}`,
+    );
+    const record = await disputeOf(claimId);
+    expect(record?.verdictKind).toBe("refund");
+    expect(record?.amountCents).toBe(1000);
+    expect(record?.submittedBy).toBe("operator-2");
+    expect(record?.submittedAt).toBeDefined();
+    expect(record?.confirmedBy).toBeUndefined();
+    expect(record?.resolvedAt).toBeUndefined();
+    // 提交只留痕（ADR 0006）：账本一条不多。
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    // loader 重跑：待财务确认 + 退款 + NZ$10.00（组件据 status 收起表单）。
+    const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+    expect(data.verdict).toStrictEqual({
+      status: "awaitingConfirmation",
+      kind: "refund",
+      amount: "NZ$10.00",
+    });
+  });
+
+  it("finance 驳回（不带金额）：verdictKind=reject、amountCents 空", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const response = await route.action(
+      actionArgs(
+        claimId,
+        verdictForm({ kind: "reject" }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    const record = await disputeOf(claimId);
+    expect(record?.verdictKind).toBe("reject");
+    expect(record?.amountCents).toBeUndefined();
+    expect(record?.submittedBy).toBe("operator-1");
+    const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+    expect(data.verdict).toStrictEqual({
+      status: "awaitingConfirmation",
+      kind: "reject",
+      amount: null,
+    });
+  });
+
+  it("驳回时表单仍带着金额字段（先填金额再改选驳回）：金额被忽略，驳回照常落库（#2132 代理验收补充）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ kind: "reject", amount: "10.00" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    const record = await disputeOf(claimId);
+    expect(record?.verdictKind).toBe("reject");
+    expect(record?.amountCents).toBeUndefined();
+  });
+
+  it("已提交过再 POST：409，记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    await route.action(
+      actionArgs(claimId, verdictForm({ amount: "10.00" }), { Cookie: cookie }),
+    );
+    const before = await disputeOf(claimId);
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ kind: "reject" }), { Cookie: cookie }),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(response).toMatchObject({ data: { error: "conflict" } });
+    expect(await disputeOf(claimId)).toStrictEqual(before);
+  });
+
+  it.each(controlChars)("金额控制字符（$label）：400 金额字段错误，不落库", async ({
+    value,
+  }) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const response = await route.action(
+      actionArgs(
+        claimId,
+        verdictForm({ amount: value }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(response).toMatchObject({ data: { error: "amount" } });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it.each(nonAsciiLookalikes)("金额近形字符（$label）：400 金额字段错误，不落库", async ({
+    value,
+  }) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ amount: value }), { Cookie: cookie }),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(response).toMatchObject({ data: { error: "amount" } });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it.each(emptyAndLong)("金额空串 / 超长串（$label）：400 金额字段错误，不落库", async ({
+    value,
+  }) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ amount: value }), { Cookie: cookie }),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(response).toMatchObject({ data: { error: "amount" } });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("金额 0、-1、120.01（种子 Job 价格 12000，上限 120.00）：400 金额字段错误，不落库", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    for (const amount of ["0", "-1", "120.01"]) {
+      const response = await route.action(
+        actionArgs(claimId, verdictForm({ amount }), { Cookie: cookie }),
+      );
+      expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+      expect(response).toMatchObject({ data: { error: "amount" } });
+    }
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("金额恰为上限 120.00：成功，amountCents=12000", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ amount: "120.00" }), { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((await disputeOf(claimId))?.amountCents).toBe(12000);
+  });
+
+  it.each(controlChars)("种类控制字符（$label）：400 种类字段错误，不落库", async ({
+    value,
+  }) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ kind: value }), { Cookie: cookie }),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(response).toMatchObject({ data: { error: "kind" } });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it.each(nonAsciiLookalikes)("种类近形字符（$label）：400 种类字段错误，不落库", async ({
+    value,
+  }) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ kind: value }), { Cookie: cookie }),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(response).toMatchObject({ data: { error: "kind" } });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it.each(emptyAndLong)("种类空串 / 超长串（$label）：400 种类字段错误，不落库", async ({
+    value,
+  }) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ kind: value }), { Cookie: cookie }),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(response).toMatchObject({ data: { error: "kind" } });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("种类不 trim、不改大小写：Refund / refund 带空白都是 400 种类字段错误", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    for (const kind of ["Refund", " refund", "reject ", "REFUND"]) {
+      const response = await route.action(
+        actionArgs(claimId, verdictForm({ kind }), { Cookie: cookie }),
+      );
+      expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+      expect(response).toMatchObject({ data: { error: "kind" } });
+    }
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("种类字段缺失 / 重复键：400 种类字段错误，不落库", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const missing = await route.action(
+      actionArgs(claimId, verdictForm({ kind: null }), { Cookie: cookie }),
+    );
+    expect((missing as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(missing).toMatchObject({ data: { error: "kind" } });
+
+    const duplicated = new FormData();
+    duplicated.append("intent", "submitVerdict");
+    duplicated.append("kind", "refund");
+    duplicated.append("kind", "reject");
+    duplicated.append("amount", "10.00");
+    const duplicate = await route.action(
+      actionArgs(claimId, duplicated, { Cookie: cookie }),
+    );
+    expect((duplicate as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(duplicate).toMatchObject({ data: { error: "kind" } });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("intent 缺失、重复键、confirmVerdict（尚未进白名单）：400 种类字段错误，不写库", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const missing = await route.action(
+      actionArgs(claimId, verdictForm({ intent: null }), { Cookie: cookie }),
+    );
+    expect((missing as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(missing).toMatchObject({ data: { error: "kind" } });
+
+    const duplicated = new FormData();
+    duplicated.append("intent", "submitVerdict");
+    duplicated.append("intent", "submitVerdict");
+    duplicated.append("kind", "refund");
+    duplicated.append("amount", "10.00");
+    const duplicate = await route.action(
+      actionArgs(claimId, duplicated, { Cookie: cookie }),
+    );
+    expect((duplicate as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(duplicate).toMatchObject({ data: { error: "kind" } });
+
+    const confirm = await route.action(
+      actionArgs(
+        claimId,
+        verdictForm({ intent: "confirmVerdict" }),
+        { Cookie: cookie },
+      ),
+    );
+    expect((confirm as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(confirm).toMatchObject({ data: { error: "kind" } });
+
+    const record = await disputeOf(claimId);
+    expect(record?.submittedAt).toBeUndefined();
+    expect(record?.confirmedBy).toBeUndefined();
+  });
+
+  it("外站 Origin：抛出 403，不写库", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          claimId,
+          verdictForm({ amount: "10.00" }),
+          { Cookie: cookie, Origin: "http://evil" },
+        ),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("Requester / Worker POST：403", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+
+    for (const userId of ["requester-1", "worker-1"]) {
+      const cookie = await loginExisting(userId);
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(claimId, verdictForm(), { Cookie: cookie }),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("claimId 未知或形状非法：404（不存在与非法同一个 404）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const unknown = await catchThrown(() =>
+      route.action(
+        actionArgs("no-such-claim", verdictForm(), { Cookie: cookie }),
+      ),
+    );
+    expect((unknown as { init?: ResponseInit }).init?.status).toBe(404);
+
+    const malformed = await catchThrown(() =>
+      route.action(
+        actionArgs("\u0000", verdictForm(), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+    expect((malformed as { init?: ResponseInit }).init?.status).toBe(404);
+    // 真 Claim 不受影响，仍未裁决。
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+});
+
+// ---- 裁决表单的渲染（#2107）：静态渲染按元素断言表单的存在与收起。
+
+describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
+  it("待裁：区块后出表单——隐藏 intent、两个选项、提交按钮；金额框选了退款才出", () => {
+    const html = renderPage();
+
+    expect(html.match(/data-testid="warranty-verdict-form"/g)).toHaveLength(1);
+    expect(html).toContain('name="intent" value="submitVerdict"');
+    // 两个选项各是一个 radio，默认都不选。
+    const radios = [...html.matchAll(/<input[^>]*type="radio"[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    expect(radios).toHaveLength(2);
+    expect(radios.join("\n")).toContain('value="refund"');
+    expect(radios.join("\n")).toContain('value="reject"');
+    expect(radios.join("\n")).not.toContain("checked");
+    expect(html).toContain(">Submit ruling</button>");
+    // 单选组的 legend 是「Ruling」（zh-CN 由裁决区块的渲染用例覆盖）。
+    expect(html).toContain(">Ruling</legend>");
+    // 未选退款：没有金额输入框，也没有错误提示。
+    expect(html).not.toContain('name="amount"');
+    expect(html).not.toContain("aria-invalid");
+  });
+
+  it("action 返回 409 / 种类错误：表单顶部出冲突提示、单选组下出种类错误；键外值不出提示（#2132 代理验收补充）", () => {
+    const conflict = renderPage({}, { error: "conflict" });
+    expect(text(conflict)).toContain(
+      "This dispute has already been ruled on or resolved. Reload the page to see the current state.",
+    );
+    expect(text(conflict)).not.toContain("Choose one of the ruling options.");
+
+    const kind = renderPage({}, { error: "kind" });
+    expect(text(kind)).toContain("Choose one of the ruling options.");
+    expect(text(kind)).not.toContain("already been ruled on");
+
+    const bogus = renderPage({}, { error: "nope" });
+    expect(text(bogus)).not.toContain("Choose one of the ruling options.");
+    expect(text(bogus)).not.toContain("already been ruled on");
+  });
+
+  it("zh-CN：表单标题、两个选项与提交按钮用中文（#2132 代理验收补充）", () => {
+    const html = renderPage({ lang: "zh-CN" });
+    expect(html).toContain(">裁决</legend>");
+    expect(html).toContain("<span>退款</span>");
+    expect(html).toContain("<span>驳回</span>");
+    expect(html).toContain(">提交裁决</button>");
+  });
+
+  it("待财务确认 / 已结案：表单不再出现", () => {
+    for (const verdict of [
+      {
+        status: "awaitingConfirmation" as const,
+        kind: "refund" as const,
+        amount: "NZ$10.00",
+      },
+      { status: "resolved" as const, kind: "reject" as const, amount: null },
+    ]) {
+      const html = renderPage({ verdict });
+      expect(verdictBlock(html)).toBeDefined();
+      expect(html).not.toContain('data-testid="warranty-verdict-form"');
+      expect(html).not.toContain('type="radio"');
+    }
   });
 });
