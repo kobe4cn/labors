@@ -1307,14 +1307,14 @@ describePg("gateway_refund_events 并发写（PG 专属，#2128）", () => {
       ]);
       // 先落的一方拿到 undefined，后到的一方拿到先落那一方的 status
       const results = [
-        { status: "pending", ...pending },
-        { status: "succeeded", ...succeeded },
+        { written: "pending", ...pending },
+        { written: "succeeded", ...succeeded },
       ];
       const first = results.filter((r) => r.previousStatus === undefined);
       expect(first).toHaveLength(1);
       expect(
         results.find((r) => r.previousStatus !== undefined)?.previousStatus,
-      ).toBe(first[0].status);
+      ).toBe(first[0].written);
     }
 
     const listed = await repo.listGatewayRefundEvents();
@@ -1358,6 +1358,40 @@ describePg("gateway_refund_events 并发写（PG 专属，#2128）", () => {
     expect(listed[0].status).toBe("failed");
     expect(listed[0].updatedAt).toEqual(AT);
     expect(listed[0].origin).toBe("platform");
+  });
+
+  it("pending 落定后两条 failed 并发写：只有一方满足首次转失败（写入前不是终态、写入后是），两方返回的 status 都是 failed（#2159 代理验收补充）", async () => {
+    await Promise.all(
+      [1, 2, 3, 4, 5, 6].map(() => repo.listGatewayRefundEvents()),
+    );
+    for (let round = 0; round < 8; round++) {
+      const refundId = `re_failed_race_${round}`;
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        origin: "platform",
+        status: "pending",
+        at: AT,
+      });
+      const failedEvent = {
+        refundId,
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        origin: "platform" as const,
+        status: "failed" as const,
+        at: new Date(AT.getTime() + 1_000),
+      };
+      const results = await Promise.all([
+        repo.recordGatewayRefundEvent(failedEvent),
+        repo.recordGatewayRefundEvent(failedEvent),
+      ]);
+      expect(results.map((r) => r.status)).toEqual(["failed", "failed"]);
+      expect(results.map((r) => r.previousStatus).sort()).toEqual([
+        "failed",
+        "pending",
+      ]);
+    }
   });
 });
 

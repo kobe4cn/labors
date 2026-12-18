@@ -67,8 +67,11 @@ const GATEWAY_REFUND_STATUSES: ReadonlySet<string> = new Set<GatewayRefundStatus
   "requires_action",
 ]);
 
-function isRefundStatus(status: string): status is GatewayRefundStatus {
-  return GATEWAY_REFUND_STATUSES.has(status);
+/** 也给 webhook 的退款事件判型用（#2130）：同一种校验全仓只有一份。 */
+export function isGatewayRefundStatus(
+  status: unknown,
+): status is GatewayRefundStatus {
+  return typeof status === "string" && GATEWAY_REFUND_STATUSES.has(status);
 }
 
 /**
@@ -249,7 +252,7 @@ function toGatewayRefundInfo(refund: Stripe.Refund): GatewayRefundInfo {
     throw new Error(`Refund ${refund.id} has no payment_intent`);
   }
   const status = refund.status;
-  if (status === null || !isRefundStatus(status)) {
+  if (status === null || !isGatewayRefundStatus(status)) {
     throw new Error(`unexpected Refund status: ${String(status)}`);
   }
   return {

@@ -38,8 +38,25 @@
 // 0018），路由按它分派到 Top-up 的推进（#1987），所以解析结果带出
 // 可选的 topUpId——metadata 里是非空字符串才带，否则不带（jobId 缺失
 // 时 ignored 的现有规则不变：Top-up 的意图创建时也写了 metadata.jobId）。
+//
+// 退款事件（#2130，#1996 人的决定）：refund.created / refund.updated /
+// refund.failed → refund，交给 core 的 recordGatewayRefundEvent 落
+// gateway_refund_events。退款对象上没有 metadata.jobId（已退口径按
+// PaymentIntent 汇总），上面「缺 jobId 就 ignored」不适用；metadata 带
+// 非空字符串 ledgerEntryId 的是退款派发规则发出的（stripe-gateway 的
+// refund 写进去），其余按平台外。逐字段判型，任一不合格整条 ignored
+// （不写库、回 200）：退款号要 re_ 开头、payment_intent 要 pi_ 开头
+// （Stripe 展开成对象时不认，只认字符串）、两者之后只能是字母数字、
+// _ 和 -，且有长度上限——它们会落库、进告警行；amount 是正的安全整数；
+// status 在 GatewayRefundStatus 里；event.created（秒）是正的安全整数，
+// 作为事件时间 at——同一退款号的乱序守卫按它比先后（Stripe 不保证投递
+// 顺序），不用收到的时刻。
 
 import Stripe from "stripe";
+
+import type { Cents } from "../core/money";
+import type { GatewayRefundStatus } from "../core/ports";
+import { isGatewayRefundStatus } from "./stripe-gateway.server";
 
 /** 验签通过后路由要推进的动作（ignored = 返回 200 且什么都不做）。 */
 export type StripeWebhookEvent =
@@ -66,7 +83,74 @@ export type StripeWebhookEvent =
        * （那就是首次付款的意图）。
        */
       topUpId?: string;
+    }
+  | {
+      kind: "refund";
+      /** Stripe 退款号（re_…）。 */
+      refundId: string;
+      paymentIntentId: string;
+      amount: Cents;
+      status: GatewayRefundStatus;
+      /** 退款 metadata 里的账本分录 id：带它是退款派发规则发出的退款。 */
+      ledgerEntryId?: string;
+      /** 事件时间：Stripe 事件的 created。 */
+      at: Date;
     };
+
+const REFUND_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "refund.created",
+  "refund.updated",
+  "refund.failed",
+]);
+
+/** Stripe 对象 id 的形状：前缀之后只允许字母数字、_ 和 -，有长度上限。 */
+const MAX_STRIPE_ID_LENGTH = 255;
+const STRIPE_ID_BODY = /^[A-Za-z0-9_-]+$/;
+
+function isStripeId(value: unknown, prefix: string): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > prefix.length &&
+    value.length <= MAX_STRIPE_ID_LENGTH &&
+    value.startsWith(prefix) &&
+    STRIPE_ID_BODY.test(value.slice(prefix.length))
+  );
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function parseRefundEvent(
+  object: unknown,
+  createdSeconds: unknown,
+): StripeWebhookEvent {
+  if (!isRecord(object) || !isPositiveSafeInteger(createdSeconds)) {
+    return { kind: "ignored" };
+  }
+  const { id, payment_intent: paymentIntent, amount, status } = object;
+  if (
+    !isStripeId(id, "re_") ||
+    !isStripeId(paymentIntent, "pi_") ||
+    !isPositiveSafeInteger(amount) ||
+    !isGatewayRefundStatus(status)
+  ) {
+    return { kind: "ignored" };
+  }
+  const metadata: unknown = object.metadata;
+  const ledgerEntryId: unknown = isRecord(metadata)
+    ? metadata.ledgerEntryId
+    : undefined;
+  return {
+    kind: "refund",
+    refundId: id,
+    paymentIntentId: paymentIntent,
+    amount,
+    status,
+    ...(isNonEmptyString(ledgerEntryId) ? { ledgerEntryId } : {}),
+    at: new Date(createdSeconds * 1000),
+  };
+}
 
 const KIND_BY_EVENT_TYPE: ReadonlyMap<string, "succeeded" | "failed"> = new Map(
   [
@@ -101,6 +185,11 @@ export function parseStripeEvent(
     signature ?? "",
     secret,
   );
+  if (REFUND_EVENT_TYPES.has(event.type)) {
+    // 同下：data.object 与 created 都是不可信输入，收窄成 unknown 判型
+    const created: unknown = event.created;
+    return parseRefundEvent(event.data.object, created);
+  }
   const kind = KIND_BY_EVENT_TYPE.get(event.type);
   if (kind === undefined) {
     return { kind: "ignored" };
