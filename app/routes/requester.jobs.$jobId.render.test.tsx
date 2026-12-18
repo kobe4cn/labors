@@ -3369,6 +3369,103 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
   });
 });
 
+/** 标题旁的徽章元素（StatusBadge 渲染的 span；页面上带 rounded-full 的
+ *  span 只有徽章，待补付徽章只在 open 单出现，fixture 不带）。照
+ *  dev.ui.test.tsx 的 badges() / badgeText()（未导出，复制到本文件）。 */
+function badges(html: string): string[] {
+  return html.match(/<span class="[^"]*rounded-full[^"]*">[\s\S]*?<\/span>/g) ?? [];
+}
+
+/** 徽章元素里的文字（去掉 svg 图标等标签）。 */
+function badgeText(badge: string): string {
+  return badge.replace(/<[^>]+>/g, "");
+}
+
+describe("/requester/jobs/:jobId 渲染：Dispute 结案徽章（#2163，en / zh-CN）", () => {
+  it("disputed 且已结案：徽章显示 Resolved、neutral 底（bg-muted），loaderData 的 status 仍是 disputed", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        // 结案后 Assignment 不改状态（#22 决定 2A）：徽章换口径是纯展示。
+        status: "disputed",
+        canEdit: false,
+        canCancel: false,
+        dispute: {
+          kind: "resolved",
+          verdictKind: "split",
+          refundCents: 7200,
+        },
+      },
+      "en",
+    );
+
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0])).toBe("Resolved");
+    expect(badge[0]).toContain("bg-muted");
+    // 与裁决状态卡并存：结案文案仍在（卡片逻辑不因徽章变化）。
+    expect(html).toContain("This decision is final.");
+  });
+
+  it("disputed 且已结案（zh-CN）：徽章显示「已结案」", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "disputed",
+        canEdit: false,
+        canCancel: false,
+        dispute: {
+          kind: "resolved",
+          verdictKind: "split",
+          refundCents: 7200,
+        },
+      },
+      "zh-CN",
+    );
+
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0])).toBe("已结案");
+    expect(badge[0]).toContain("bg-muted");
+  });
+
+  it("disputed 但未结案（awaitingOperator）：徽章仍是 In dispute，不含 bg-muted", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "disputed",
+        canEdit: false,
+        canCancel: false,
+        dispute: { kind: "awaitingOperator" },
+      },
+      "en",
+    );
+
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0])).toBe("In dispute");
+    expect(badge[0]).not.toContain("bg-muted");
+  });
+
+  it("没有 dispute 视图（dispute: null）：徽章按 status 原样显示", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "evidenceSubmitted",
+        canEdit: false,
+        canCancel: false,
+        dispute: null,
+      },
+      "en",
+    );
+
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0])).toBe("Evidence submitted");
+    expect(badge[0]).not.toContain("bg-muted");
+  });
+});
+
 describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，en）", () => {
   const GRABBED: DetailData = {
     ...DETAIL,
