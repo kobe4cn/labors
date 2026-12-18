@@ -6674,6 +6674,101 @@ describe("Dispute 裁决命令（#424）", () => {
     // 在命令层挡下：这里断言被挡后连 Dispute 记录都没建。
     expect(await disputes.get(assignmentId)).toBeUndefined();
   });
+
+  // 「恶意发起」透传（#1323）：命令层只负责把 badFaith 原样递给 core，
+  // 规则（非空、≤500 字符、无控制字符）只有 core parseBadFaithReason 一份。
+  it("general 与 finance 带恶意发起理由提交：flag 事件落库，裁决照常待确认", async () => {
+    const { repo, marketplace, disputes } = setup();
+    for (const permission of ["general", "finance"] as const) {
+      // 两单时间窗错开一天，避开 worker-1 的进行中重叠检查
+      const timeWindow = {
+        start: new Date(
+          `2026-12-1${permission === "general" ? 0 : 1}T08:00:00.000Z`,
+        ),
+        end: new Date(
+          `2026-12-1${permission === "general" ? 0 : 1}T12:00:00.000Z`,
+        ),
+      };
+      const assignmentId = await disputedAssignmentId(marketplace, timeWindow);
+      const ledgerBefore = (await repo.listLedgerEntries()).length;
+      const operator = commandsFor(
+        { ...USERS.operator, operatorPermission: permission },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+
+      await operator.submitDisputeVerdict(assignmentId, {
+        kind: "payWorker",
+        badFaith: { reason: "Worker faked the photos." },
+      });
+
+      const events = await disputes.badFaithFlagEventsFor("requester-1");
+      expect(
+        events.filter((event) => event.assignmentId === assignmentId),
+      ).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject({
+        action: "flag",
+        requesterId: "requester-1",
+        assignmentId,
+        operatorId: "operator-1",
+        reason: "Worker faked the photos.",
+      });
+      // 裁决照常落库待确认；flag 事件不写账本。
+      expect((await disputes.get(assignmentId))?.verdictKind).toBe("payWorker");
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    }
+  });
+
+  it("不带 badFaith 提交资金裁决：不产生 flag 事件", async () => {
+    const { marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const generalOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    await generalOperator.submitDisputeVerdict(assignmentId, {
+      kind: "refundRequester",
+    });
+
+    expect(await disputes.badFaithFlagEventsFor("requester-1")).toHaveLength(0);
+  });
+
+  it("恶意发起理由不合法：抛 DisputeVerdictError，裁决、Dispute 记录与 flag 事件都不写（core 校验先于建记录）", async () => {
+    const { marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const badReasons = [
+      ["只有空白", " \t "],
+      ["超过 500 字符", "x".repeat(501)],
+      ["含 TAB", "dodges\tpayment"],
+      ["非字符串", 42],
+    ] as const;
+
+    for (const [label, reason] of badReasons) {
+      await expect(
+        financeOperator.submitDisputeVerdict(assignmentId, {
+          kind: "payWorker",
+          badFaith: { reason },
+        }),
+        `${label} 的理由应被拒`,
+      ).rejects.toBeInstanceOf(DisputeVerdictError);
+    }
+    // 被拒后什么都不写：没有 Dispute 记录、没有 flag 事件。
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+    expect(await disputes.badFaithFlagEventsFor("requester-1")).toHaveLength(0);
+  });
 });
 
 describe("Ban 命令（#1938）", () => {

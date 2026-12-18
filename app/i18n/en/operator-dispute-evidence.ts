@@ -76,12 +76,27 @@ export default {
   "operator.disputeEvidence.form.preview.base": "Split base",
   "operator.disputeEvidence.form.preview.worker": "Worker receives",
   "operator.disputeEvidence.form.preview.requester": "Refunded to requester",
+  // Bad-faith flag checkbox (#1323, GLOSSARY "Bad-faith Flag"): shown only
+  // with a money verdict; the reason is audit-only and never shown to the
+  // worker or the requester (#439 shows a neutral notice instead).
+  "operator.disputeEvidence.form.badFaith.label":
+    "Flag the requester for bad faith",
+  "operator.disputeEvidence.form.badFaith.help":
+    "Records a bad-faith flag against this requester. The reason is kept for audit and is never shown to the worker or the requester.",
+  "operator.disputeEvidence.form.badFaith.reason":
+    "Reason for the bad-faith flag",
+  "operator.disputeEvidence.form.badFaith.reasonHelp":
+    "Plain text, at most 500 characters, no tabs or line breaks.",
   "operator.disputeEvidence.form.submit": "Submit ruling",
   "operator.disputeEvidence.form.saving": "Submitting",
   "operator.disputeEvidence.form.error.invalid_kind":
     "Choose one of the ruling options.",
   "operator.disputeEvidence.form.error.invalid_percent":
     "Enter the worker share as a percentage more than 0 and less than 100, with at most two decimal places.",
+  "operator.disputeEvidence.form.error.badFaithReasonRequired":
+    "Enter the reason for the bad-faith flag.",
+  "operator.disputeEvidence.form.error.badFaithReasonInvalid":
+    "The reason contains characters that are not allowed or is too long.",
   "operator.disputeEvidence.form.error.conflict":
     "This dispute has already been ruled on or is no longer disputed. Reload the page to see the current state.",
   "operator.disputeEvidence.confirm.submit": "Confirm ruling",
