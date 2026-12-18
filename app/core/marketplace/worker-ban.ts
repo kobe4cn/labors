@@ -180,6 +180,12 @@ export interface WorkerBanCommands {
   >;
   /** 某 Worker 的 Ban 历史审计，按发生顺序（seq）升序。 */
   workerBanHistory(workerId: unknown): Promise<WorkerBanEvent[]>;
+  /**
+   * 某 Worker 当前生效的 Ban（#1504 Worker 侧提示），按读取时刻判定；
+   * 没 Ban / 已解除 / 已到期返回 null。workerId 由门面取会话用户，
+   * 不是用户输入，所以不走 requireBanTarget（省一次查用户）。
+   */
+  activeBanOf(workerId: string): Promise<ActiveBan | null>;
 }
 
 export function createWorkerBanCommands(ctx: MarketplaceContext): WorkerBanCommands {
@@ -240,6 +246,10 @@ export function createWorkerBanCommands(ctx: MarketplaceContext): WorkerBanComma
       // 读取时刻决定「生效中」：到期时间 ≤ 现在算未 Ban，不需要定时
       // 任务（worker-ban-state.ts 的判定口径）。
       return repo.listWorkersWithBan(clock.now());
+    },
+
+    activeBanOf(workerId) {
+      return repo.activeBanFor(workerId, clock.now());
     },
 
     async workerBanHistory(workerId) {
