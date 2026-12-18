@@ -74,15 +74,9 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
     ["checkedIn", ["done", "done", "current", "upcoming", "upcoming"]],
     ["evidenceSubmitted", ["done", "done", "done", "current", "upcoming"]],
     // #1288：凭证步 done，其后插「返工待提交」current（夹具没有打回记录）。
-    [
-      "rejected",
-      ["done", "done", "done", "current", "upcoming", "upcoming"],
-    ],
+    ["rejected", ["done", "done", "done", "current", "upcoming", "upcoming"]],
     // #1288：凭证步 done，其后插「Dispute 中」current，「已验收」upcoming。
-    [
-      "disputed",
-      ["done", "done", "done", "current", "upcoming", "upcoming"],
-    ],
+    ["disputed", ["done", "done", "done", "current", "upcoming", "upcoming"]],
     // 前四个 done，「已打款」一律 upcoming：账本按 Worker 汇总，单张
     // 工单拿不到打款时刻。
     ["accepted", ["done", "done", "done", "done", "upcoming"]],
@@ -354,7 +348,14 @@ describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", ()
       "upcoming",
     ]);
     expect(times(items)).toEqual([
-      true, true, true, true, true, false, false, false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
     ]);
     // 被打回取最近一次（第二次）rejectedAt，转交取 disputedAt（同一毫秒）。
     expect(items[3].time).toBe("12 Jan 2027, 11:00 am");
