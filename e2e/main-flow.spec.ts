@@ -80,7 +80,6 @@ import {
   publishE2eOverlappingJob,
   raiseE2eDisputeWithPhoto,
   raiseE2eWarrantyDisputeWithPhoto,
-  submitE2eWarrantyDisputeVerdict,
   raiseWarrantyClaim,
   refuseWarrantyClaim,
   rejectOnce,
@@ -14887,18 +14886,20 @@ test.describe.serial("主链路", () => {
     );
   });
 
-  // 质保期 Dispute 3a（#2025，#1336 拆 1/3，票面 Browser check 的沉淀）：
-  // Operator 质保期 Dispute 证据页（只读）。造数走真实命令层（同 #1334 的
-  // 用例，换一套手机号和 Job 标题）：验收 → 发起 Claim → 原 Worker 拒绝 →
-  // Requester 带 1 张照片发起 Dispute。普通运营（新建的 general Operator，
-  // 自己的 context，不动整场共用的 operatorPage 会话）打开
-  // /operator/disputes/warranty/<claimId>：Claim 描述、原 Worker（没有
-  // displayName，按 #1536 口径显示 id）、Claim 状态「Refused」、Dispute 说明
-  // （保留换行）、发起时间，恰好 1 张 <img>、src 是 /photos/<ref>；财务
-  // （operator-1，复用 operatorPage）同样看到 Claim 描述；no-such-id 是 404
-  // 页；Worker 打开页面或发 .data 请求都是 403。恶意 claimId 各类别与
-  // Requester 的 403 由 app/routes/operator.disputes.warranty.$claimId.test.ts 覆盖。
-  test("Operator 质保期 Dispute 证据页（只读）：普通运营看到 Claim 描述、原 Worker、Refused、Dispute 说明、1 张照片与发起时间；财务同样放行；未知 claimId 404；Worker 403（#2025）；裁决区块从列表进入显示 Not ruled，提交退款后显示待财务确认与 NZ$10.00（#2106）", async ({
+  // 质保期 Dispute 3a（#2025，#1336 拆 1/3，票面 Browser check 的沉淀）+
+  // 5b（#2107，裁决表单）：Operator 质保期 Dispute 证据页。造数走真实命
+  // 令层（同 #1334 的用例，换一套手机号和 Job 标题）：验收 → 发起
+  // Claim → 原 Worker 拒绝 → Requester 带 1 张照片发起 Dispute。普通运营
+  //（新建的 general Operator，自己的 context，不动整场共用的
+  // operatorPage 会话）打开 /operator/disputes/warranty/<claimId>：
+  // Claim 描述、原 Worker（没有 displayName，按 #1536 口径显示 id）、
+  // Claim 状态「Refused」、Dispute 说明（保留换行）、发起时间，恰好 1 张
+  // <img>、src 是 /photos/<ref>；财务（operator-1，复用 operatorPage）
+  // 同样看到 Claim 描述；no-such-id 是 404 页；Worker 打开页面或发 .data
+  // 请求都是 403。恶意 claimId 各类别、Requester 的 403 与裁决表单的
+  // 恶意金额 / 种类、跨站、intent 由
+  // app/routes/operator.disputes.warranty.$claimId.test.ts 覆盖。
+  test("Operator 质保期 Dispute 证据页：普通运营看到 Claim 描述、原 Worker、Refused、Dispute 说明、1 张照片与发起时间；财务同样放行；未知 claimId 404；Worker 403（#2025）；裁决区块从列表进入显示 Not ruled，表单选退款填全角数字提交报金额错误、记录不变，填 10.00 提交后显示待财务确认与 NZ$10.00 且表单不再出现（#2106、#2107）", async ({
     browser,
   }) => {
     const claimWorker = await repo.createUser({
@@ -14926,7 +14927,7 @@ test.describe.serial("主链路", () => {
 
     // 普通运营：新建一个 general Operator，在自己的 context 里登录。
     const generalPhone = "+64210000188";
-    const generalOperator = await repo.createUser({
+    await repo.createUser({
       phone: generalPhone,
       role: "operator",
       operatorPermission: "general",
@@ -15002,13 +15003,39 @@ test.describe.serial("主链路", () => {
       await expect(cell(verdictRows, "Ruling")).toHaveCount(0);
       await expect(cell(verdictRows, "Refund amount")).toHaveCount(0);
 
-      // 命令提交退款 10.00（提交表单在后续子票）后刷新：待财务确认、退款、
-      // NZ$10.00。驳回 / 已结案与 zh-CN 文案由路由渲染用例覆盖。
-      await submitE2eWarrantyDisputeVerdict(generalOperator.id, claim.id, {
-        kind: "refund",
-        amount: "10.00",
+      // 裁决表单（#2107）：待裁时区块后出表单，「Refund」「Reject」两个
+      // 选项；金额框选了退款才出现。
+      const verdictForm = general.getByTestId("warranty-verdict-form");
+      await expect(verdictForm).toHaveCount(1);
+      const refundRadio = verdictForm.getByRole("radio", { name: "Refund" });
+      const rejectRadio = verdictForm.getByRole("radio", { name: "Reject" });
+      await expect(refundRadio).toBeVisible();
+      await expect(rejectRadio).toBeVisible();
+      await expect(
+        verdictForm.getByRole("textbox", { name: "Refund amount (NZD)" }),
+      ).toHaveCount(0);
+      await refundRadio.check();
+      const amountInput = verdictForm.getByRole("textbox", {
+        name: "Refund amount (NZD)",
       });
-      await general.reload();
+      await expect(amountInput).toBeVisible();
+      // 全角数字被 core 拒（parseGuaranteeAmount 只认 ASCII 数字）：金额
+      // 字段下出错误提示、输入标 aria-invalid，表单还在，区块仍是
+      // Not ruled（记录没写）。
+      await amountInput.fill("１０");
+      await verdictForm.getByRole("button", { name: "Submit ruling" }).click();
+      await expect(
+        verdictForm.getByText(
+          "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+        ),
+      ).toBeVisible();
+      await expect(amountInput).toHaveAttribute("aria-invalid", "true");
+      await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
+
+      // 填 10.00 再提交：裁决区块显示待财务确认与 NZ$10.00，表单不再出现。
+      // 驳回 / 已结案与 zh-CN 文案由路由渲染用例覆盖。
+      await amountInput.fill("10.00");
+      await verdictForm.getByRole("button", { name: "Submit ruling" }).click();
       await expect(verdictSection).toHaveCount(1);
       await expect(cell(verdictRows, "Status")).toHaveText(
         /^Pending finance confirmation$/,
@@ -15017,8 +15044,9 @@ test.describe.serial("主链路", () => {
       await expect(cell(verdictRows, "Refund amount")).toHaveText(
         /^NZ\$10\.00$/,
       );
+      await expect(verdictForm).toHaveCount(0);
 
-      // 只读：页面主区域没有表单、没有按钮。
+      // 提交后：页面主区域没有表单、没有按钮。
       await expect(general.locator("main form")).toHaveCount(0);
       await expect(general.getByRole("main").getByRole("button")).toHaveCount(0);
 
