@@ -749,14 +749,14 @@ test.describe.serial("Operator 名字走通检查", () => {
           // 发送人那行是 li 的直接子 <p>（正文在里层的 div 里还有自己的
           // <p>，不限定会取到两个）；发送人与时间之间的「·」是独立 span
           //（JSX 换行不吃进文本），名字后面允许没有空格。
-          await expect(fromWorker.locator("xpath=./p")).toHaveText(
+          await expect(fromWorker.locator(":scope > p")).toHaveText(
             new RegExp(`^${ACCOUNTS.workerPlain.id}\\s*·`),
           );
           const fromRequester = chatCard
             .locator("ul > li")
             .filter({ hasText: CHAT_FROM_REQUESTER });
           await expect(fromRequester).toHaveCount(1);
-          await expect(fromRequester.locator("xpath=./p")).toHaveText(
+          await expect(fromRequester.locator(":scope > p")).toHaveText(
             new RegExp(`^${SEED_REQUESTER_DISPLAY}\\s*·`),
           );
           await expectNoUnknownUserOrPhone(operator);

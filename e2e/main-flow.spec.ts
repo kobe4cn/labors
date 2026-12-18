@@ -6869,14 +6869,11 @@ test.describe.serial("主链路", () => {
     //    run.ts 放宽后的 10 不是默认 3——上限按 tierForWorker 顺带带回
     //    的当前档规则算（#1160 起「我的」页只读一次 Tier 规则），丢了
     //    规则会回落默认 3，这条断言就红。行定位写法同 #489 用例的 stat。
-    const tierCard = page
-      .getByRole("heading", { level: 2, name: "Tier", exact: true })
-      .locator("xpath=..");
+    const tierCard = page.getByRole("region", { name: "Tier", exact: true });
+    // dd 在 Playwright 里不能按可访问名称取（definition 角色禁止命名），
+    // 按「直接子 dt 整串等于标签」的那一行取它的 dd。
     const stat = (label: string) =>
-      tierCard
-        .getByText(label, { exact: true })
-        .locator("xpath=..")
-        .locator("dd");
+      tierCard.locator(`div:has(> dt:text-is("${label}")) > dd`);
     await expect(stat("Current tier")).toHaveText("Newcomer");
     await expect(stat("Concurrent job limit")).toHaveText("10");
   });
@@ -7629,12 +7626,14 @@ test.describe.serial("主链路", () => {
 
     // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
     // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。
-    const beforeSection = page
-      .getByRole("heading", { name: "Before start" })
-      .locator("xpath=ancestor::section[1]");
-    const afterSection = page
-      .getByRole("heading", { name: "After completion" })
-      .locator("xpath=ancestor::section[1]");
+    const beforeSection = page.getByRole("region", {
+      name: "Before start",
+      exact: true,
+    });
+    const afterSection = page.getByRole("region", {
+      name: "After completion",
+      exact: true,
+    });
     const originalViewport = page.viewportSize();
     await page.setViewportSize({ width: 1280, height: 900 });
     try {
@@ -9620,15 +9619,15 @@ test.describe.serial("主链路", () => {
     //「待转账」，「实付合计」是 NZ$0.00。两处各断言各的格：数值抄错一处
     // 就对不上另一处。标签与金额是每行 <p> 的头尾两个直接子 span：金额
     // 那个里面 <Money> 还有一层 span，`span:first-child` 会连它一起匹配
-    //（6 个元素），所以按 XPath 取直接子元素。
+    //（6 个元素），所以用 `:scope >` 只取直接子元素。
     const drawerTotals = drawer.locator("p").filter({ hasText: /^Total/ });
     await expect(drawerTotals).toHaveCount(3);
-    await expect(drawerTotals.locator("xpath=span[1]")).toHaveText([
+    await expect(drawerTotals.locator(":scope > span:first-child")).toHaveText([
       "Total paid",
       "Total pending transfer",
       "Total failed",
     ]);
-    await expect(drawerTotals.locator("xpath=span[last()]")).toHaveText([
+    await expect(drawerTotals.locator(":scope > span:last-child")).toHaveText([
       "NZ$0.00",
       "NZ$107.66",
       "NZ$0.00",
@@ -10504,8 +10503,7 @@ test.describe.serial("主链路", () => {
     // #651 起页面有两张表单、两个「Save」按钮：从「Service area」卡片
     // 所在的 form 圈出资料表单自己的保存按钮。
     const profileSave = page
-      .getByRole("heading", { name: "Service area", exact: true })
-      .locator("xpath=ancestor::form")
+      .getByRole("form", { name: "Service area", exact: true })
       .getByRole("button", { name: "Save", exact: true });
     for (let i = 1; i < 15; i++) {
       await categories.nth(i).uncheck();
@@ -10552,17 +10550,12 @@ test.describe.serial("主链路", () => {
     await login(page, WORKER_PHONE, "/worker/me");
     await page.goto("/worker/me");
 
-    // 卡片从自己的标题圈出来：三个输入框初始为空（种子资料没设偏好）。
-    const smsCard = page
-      .getByRole("heading", { name: "Text alerts", exact: true })
-      .locator("xpath=..");
-    const quietStart = smsCard.getByLabel("Quiet hours start");
-    const quietEnd = smsCard.getByLabel("Quiet hours end");
-    const dailyLimit = smsCard.getByLabel("Daily text limit");
-    const smsSave = page
-      .getByRole("heading", { name: "Text alerts", exact: true })
-      .locator("xpath=ancestor::form")
-      .getByRole("button", { name: "Save", exact: true });
+    // 按表单的可访问名称圈出卡片：三个输入框初始为空（种子资料没设偏好）。
+    const smsForm = page.getByRole("form", { name: "Text alerts", exact: true });
+    const quietStart = smsForm.getByLabel("Quiet hours start");
+    const quietEnd = smsForm.getByLabel("Quiet hours end");
+    const dailyLimit = smsForm.getByLabel("Daily text limit");
+    const smsSave = smsForm.getByRole("button", { name: "Save", exact: true });
     await expect(quietStart).toHaveValue("");
     await expect(quietEnd).toHaveValue("");
     await expect(dailyLimit).toHaveValue("");
@@ -10593,8 +10586,7 @@ test.describe.serial("主链路", () => {
     const radius = page.getByLabel("Service radius (km)");
     await radius.fill("30");
     await page
-      .getByRole("heading", { name: "Service area", exact: true })
-      .locator("xpath=ancestor::form")
+      .getByRole("form", { name: "Service area", exact: true })
       .getByRole("button", { name: "Save", exact: true })
       .click();
     await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
@@ -10844,11 +10836,10 @@ test.describe.serial("主链路", () => {
     await page.goto("/worker/me");
 
     // 卡片从自己的标题圈出来。
-    const heading = page.getByRole("heading", {
+    const form = page.getByRole("form", {
       name: "Bank account for payouts",
       exact: true,
     });
-    const form = heading.locator("xpath=ancestor::form");
     const accountName = form.getByLabel("Account name", { exact: true });
     const accountNumber = form.getByLabel("Bank account number", {
       exact: true,
@@ -10876,7 +10867,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Bank account saved.")).toBeVisible();
     await expect(mask).toHaveCount(1);
     await expect(
-      heading.locator("xpath=..").getByText("Test Worker", { exact: true }),
+      form.getByText("Test Worker", { exact: true }),
     ).toBeVisible();
     await expect(accountNumber).toHaveValue("");
     // 完整账号的数字段不进页面：上面的可见断言等到 action 完成并重新
@@ -10952,7 +10943,10 @@ test.describe.serial("主链路", () => {
       name: "Bank account for payouts",
       exact: true,
     });
-    const form = heading.locator("xpath=ancestor::form");
+    const form = page.getByRole("form", {
+      name: "Bank account for payouts",
+      exact: true,
+    });
     const accountName = form.getByLabel("Account name", { exact: true });
     const accountNumber = form.getByLabel("Bank account number", {
       exact: true,
@@ -11013,11 +11007,10 @@ test.describe.serial("主链路", () => {
     try {
       const noJs = await noJsContext.newPage();
       await noJs.goto("/worker/me");
-      const noJsHeading = noJs.getByRole("heading", {
+      const noJsForm = noJs.getByRole("form", {
         name: "Bank account for payouts",
         exact: true,
       });
-      const noJsForm = noJsHeading.locator("xpath=ancestor::form");
       const noJsName = noJsForm.getByLabel("Account name", {
         exact: true,
       });
@@ -11080,7 +11073,10 @@ test.describe.serial("主链路", () => {
     await expect(zhHeading).toBeVisible();
     try {
       await page.setViewportSize({ width: 390, height: 844 });
-      const zhForm = zhHeading.locator("xpath=ancestor::form");
+      const zhForm = page.getByRole("form", {
+        name: "收款银行账户",
+        exact: true,
+      });
       const zhName = zhForm.getByLabel("收款户名", { exact: true });
       const zhNumber = zhForm.getByLabel("银行账号", { exact: true });
       const zhSave = zhForm.getByRole("button", { name: "保存", exact: true });
@@ -11134,11 +11130,10 @@ test.describe.serial("主链路", () => {
       .click();
     await expect(page).toHaveURL(/\/worker\/me$/);
 
-    const heading = page.getByRole("heading", {
+    const form = page.getByRole("form", {
       name: "Bank account for payouts",
       exact: true,
     });
-    const form = heading.locator("xpath=ancestor::form");
     const accountName = form.getByLabel("Account name", { exact: true });
     const accountNumber = form.getByLabel("Bank account number", {
       exact: true,
@@ -11223,7 +11218,10 @@ test.describe.serial("主链路", () => {
     });
     await expect(zhHeading).toBeVisible();
     try {
-      const zhForm = zhHeading.locator("xpath=ancestor::form");
+      const zhForm = page.getByRole("form", {
+        name: "收款银行账户",
+        exact: true,
+      });
       const zhName = zhForm.getByLabel("收款户名", { exact: true });
       const zhNumber = zhForm.getByLabel("银行账号", { exact: true });
       const zhSave = zhForm.getByRole("button", { name: "保存", exact: true });
@@ -11249,7 +11247,7 @@ test.describe.serial("主链路", () => {
       // 切回英文：后面的用例（#761 等）还在断言英文文案。
       await switchLang(page, "en", "/worker/me");
     }
-    await expect(heading).toBeVisible();
+    await expect(form).toBeVisible();
   });
 
   // #761（Credential 11b/11，「我的」页的「我的 Credential」链接与提醒
@@ -11301,17 +11299,17 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     await page.goto("/worker/me");
 
-    // 卡片标题 h2 是「Tier」，资料表单的三个 h2 不含这个词；从标题上
-    // 到卡片容器再断言内容，避免整页文本误命中。
-    const tierCard = page
-      .getByRole("heading", { name: "Tier", exact: true })
-      .locator("xpath=..");
+    // 卡片外层 section 的可访问名称是「Tier」，按 region 圈出卡片再断言
+    // 内容，避免整页文本误命中。
+    const tierCard = page.getByRole("region", { name: "Tier", exact: true });
     await expect(tierCard).toContainText("Current tier");
     await expect(tierCard).toContainText("Newcomer");
     // 统计行的值按标签定位（已完成单数等多处都是「1」，整卡按文本找
     // 会命中多个元素）。
+    // dd 在 Playwright 里不能按可访问名称取（definition 角色禁止命名），
+    // 按「直接子 dt 整串等于标签」的那一行取它的 dd。
     const stat = (label: string) =>
-      tierCard.getByText(label, { exact: true }).locator("xpath=..").locator("dd");
+      tierCard.locator(`div:has(> dt:text-is("${label}")) > dd`);
     await expect(stat("Completed jobs")).toHaveText("1");
     await expect(stat("Average rating")).toHaveText("No ratings yet");
     await expect(stat("Number of ratings")).toHaveText("0");
@@ -13028,10 +13026,10 @@ test.describe.serial("主链路", () => {
       await expect(drawer).toBeVisible();
       const drawerTotals = drawer.locator("p").filter({ hasText: /^Total/ });
       await expect(drawerTotals).toHaveCount(3);
-      await expect(drawerTotals.locator("xpath=span[1]")).toHaveText(
+      await expect(drawerTotals.locator(":scope > span:first-child")).toHaveText(
         totalLabels,
       );
-      await expect(drawerTotals.locator("xpath=span[last()]")).toHaveText(amounts);
+      await expect(drawerTotals.locator(":scope > span:last-child")).toHaveText(amounts);
       await page.keyboard.press("Escape");
       await expect(drawer).toBeHidden();
     }
@@ -15785,9 +15783,7 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
 
     const sectionOf = (name: string) =>
-      requester
-        .getByRole("heading", { name, exact: true })
-        .locator("xpath=ancestor::section[1]");
+      requester.getByRole("region", { name, exact: true });
     const expectRows = async (labels: {
       before: string;
       after: string;
@@ -16485,10 +16481,14 @@ test.describe.serial("主链路", () => {
     await expect(dropoffRow.locator("span")).toHaveText(
       "128 Ponsonby Road, Ponsonby, Auckland, 1011",
     );
-    // 两行在同一张卡里（地址卡唯一）。
-    await expect(
-      pickupRow.locator("xpath=..").locator("p"),
-    ).toHaveCount(2);
+    // 两行在同一张卡里（地址卡唯一）：卡片是两行相邻的直接父元素，地址卡
+    // 没有标题、不进可访问性树，按结构定位（#847 去掉 xpath 上溯）。
+    const addressCard = requester
+      .locator(":has(> p + p)")
+      .filter({ has: pickupRow })
+      .filter({ has: dropoffRow });
+    await expect(addressCard).toHaveCount(1);
+    await expect(addressCard.locator("p")).toHaveCount(2);
 
     // 坐标不下发：HTML 与 .data 都没有坐标字段名，也没有该 Job 的坐标值。
     // 先从库读回确认补的四个坐标都写进去了（#1912）：这是否定断言的

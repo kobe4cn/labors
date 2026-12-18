@@ -14,7 +14,7 @@ export function cardOf(page: Page, title: string): Locator {
  * <dialog> 不进可访问性树，但 DOM 在卡里）里还有同名的行。
  */
 export function rowsOf(card: Locator): Locator {
-  return card.locator("xpath=./dl");
+  return card.locator(":scope > dl");
 }
 
 /**

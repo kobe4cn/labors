@@ -559,9 +559,13 @@ export default function WorkerMePage() {
       </div>
       {/* Tier 卡片是只读展示，不进下面的表单（#489）；Reliability 卡片
           同样只读（#635）。 */}
-      <TierCard lang={lang} tier={tier} />
+      {/* Card 不透传属性：外包一层带名称的 section，e2e 才能按 region 定位
+          （#847，写法同 worker.credentials）。 */}
+      <section aria-label={t(lang, "worker.me.tier.section")}>
+        <TierCard lang={lang} tier={tier} />
+      </section>
       <ReliabilityCard lang={lang} reliability={reliability} />
-      <Form method="post">
+      <Form method="post" aria-label={t(lang, "worker.me.section.serviceArea")}>
         <div className="flex flex-col gap-6">
           <Card>
             <CardTitle>{t(lang, "worker.me.section.serviceArea")}</CardTitle>
@@ -692,7 +696,7 @@ export default function WorkerMePage() {
       </Form>
       {/* 短信推送（#651）：独立的表单卡片——与资料表单分开提交，资料表单
           的 400 回显不会被这张卡片打乱，反之亦然。 */}
-      <Form method="post">
+      <Form method="post" aria-label={t(lang, "worker.me.sms.section")}>
         <input type="hidden" name="intent" value="sms-preferences" />
         <Card>
           <CardTitle>{t(lang, "worker.me.sms.section")}</CardTitle>
@@ -768,7 +772,7 @@ export default function WorkerMePage() {
       {/* 收款银行账户（#1306，ADR 0015）：与另外两张表单分开提交。已存
           的账户只显示户名和掩码，账号输入框不预填；校验失败时两个框回填
           Worker 刚提交的原串（#1613）。 */}
-      <Form method="post">
+      <Form method="post" aria-label={t(lang, "worker.me.bank.section")}>
         <input type="hidden" name="intent" value="bank-account" />
         <Card>
           <CardTitle>{t(lang, "worker.me.bank.section")}</CardTitle>
