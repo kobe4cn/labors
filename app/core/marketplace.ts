@@ -30,6 +30,12 @@ import {
   type RequesterMarkCommands,
 } from "./marketplace/requester-marks";
 import {
+  createRefundRegistrationCommands,
+  RefundRegistrationError,
+  isRefundRegistrationError,
+  type RefundRegistrationCommands,
+} from "./marketplace/refund-registration";
+import {
   createWorkerBanCommands,
   isWorkerBanError,
   WorkerBanError,
@@ -56,6 +62,11 @@ export {
 } from "./marketplace/jobs";
 export { isNothingToPayError, NothingToPayError } from "./marketplace/payouts";
 export { RequesterMarkWorkerNotFoundError } from "./marketplace/requester-marks";
+export {
+  RefundRegistrationError,
+  isRefundRegistrationError,
+  parseStripeRefundId,
+} from "./marketplace/refund-registration";
 export { isWorkerBanError, WorkerBanError } from "./marketplace/worker-ban";
 export type {
   AcceptanceCommands,
@@ -66,6 +77,7 @@ export type {
   PayoutCommands,
   RecoveryCommands,
   RecoverySummary,
+  RefundRegistrationCommands,
   RequesterMarkCommands,
   WorkerBanCommands,
   WorkerBanWriteResult,
@@ -80,6 +92,7 @@ export interface Marketplace
     AdvanceCommands,
     PayoutCommands,
     RecoveryCommands,
+    RefundRegistrationCommands,
     RequesterMarkCommands,
     WorkerBanCommands {}
 
@@ -93,6 +106,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     ...createAdvanceCommands(ctx),
     ...createPayoutCommands(ctx),
     ...createRecoveryActionCommands(ctx),
+    ...createRefundRegistrationCommands(ctx),
     ...createRequesterMarkCommands(ctx),
     ...createWorkerBanCommands(ctx),
   };
