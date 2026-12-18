@@ -961,13 +961,16 @@ Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。四条 `refund �
 - **幂等键是分录 id**，同一个 id 还写进 Stripe 退款的
   `metadata.ledgerEntryId`：一条分录最多发一次。Stripe 的幂等键只存
   24 小时。
-- **已退金额**只算 `gateway_refunds` 里同一 PaymentIntent 的记录
-  （`amount` 之和）。可退余额 = PaymentIntent 实收（`job_payments` 的
-  price + fee）− 已退金额 − 本轮前面分录刚退的；分录比余额多的只退余额。
+- **已退金额**算 `gateway_refunds` 加 `gateway_refund_parts` 里同一
+  PaymentIntent 的记录（两张表的 `amount` 各自求和后相加；按资金来源拆
+  的退款只写 parts，ADR 0018、#2087）。可退余额 = PaymentIntent 实收
+  （`job_payments` 的 price + fee）− 已退金额 − 本轮前面分录刚退的；
+  分录比余额多的只退余额。
 - **分录有了记录就不再派发**：`gateway_refunds`（已退）和
   `gateway_refund_shortfalls`（退不出去的差额，终止状态）都以分录 id 为
-  主键，出现在任何一张里的分录规则都跳过、不再打日志。两张表都没有页面
-  入口，要看记录只能查库。
+  主键；`gateway_refund_parts` 以（分录 id + PaymentIntent id）为主键，
+  合计等于分录金额即整条已处理、只拆一部分的还会接着拆退。出现任何一种
+  的分录规则都跳过、不再打日志。三张表都没有页面入口，要看记录只能查库。
 - **日志不带金额**：只有分录 id、Job id、PaymentIntent id（下文记作
   entry、job、paymentIntent），错误只写错误名（`error.name`）。Stripe SDK
   的错误类不设 `name`，Stripe 拒绝或调用出错时日志末尾只是 `Error`，看不出
@@ -1143,12 +1146,14 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
 ### 已知对账缺口（#1547、#1556 验收后续）
 
 下面两条只记识别和人工处理。修复（把站外退款计入已退、处理
-`refund.failed`、按资金来源拆退款）属于 #1491 或后续票。
+`refund.failed`）属于 #1491 或后续票；按资金来源拆退款已落地（ADR 0018，
+#2087），拆退在中途失败后怎么接着退的完整口径在 #2088。
 
-**1. `gateway_refunds` 之外的退款不计入已退金额。** Stripe 后台手工退款、
-`refundFailedJobPayment` 的自动全额退款（Job 付款失败后钱又到账时，由
-Webhook 原路全额退回，幂等键 `pf-refund:<jobId>`，没有分录、不写
-`gateway_refunds`）都不在表里，规则算出的可退余额比 Stripe 实际能退的多。
+**1. `gateway_refunds` 与 `gateway_refund_parts` 之外的退款不计入已退
+金额。** Stripe 后台手工退款、`refundFailedJobPayment` 的自动全额退款
+（Job 付款失败后钱又到账时，由 Webhook 原路全额退回，幂等键
+`pf-refund:<jobId>`，没有分录、两张退款表里都不记录）都不在表里，规则
+算出的可退余额比 Stripe 实际能退的多。
 同一 PaymentIntent 后面还有退款分录时，网关会按超额拒绝，表现为每轮一条
 `refund dispatch failed`，不会自己停。
 
@@ -1159,8 +1164,9 @@ Webhook 原路全额退回，幂等键 `pf-refund:<jobId>`，没有分录、不�
     日志末尾只是 `Error`（Stripe SDK 的错误类不设 `name`），在 Stripe 后台
     的请求日志里能看到被拒的退款请求。
   - 在 Stripe 后台逐笔看这个 PaymentIntent 的退款，和 `gateway_refunds`
-    （SQL 见 `refund succeeded but record failed`）对照：Stripe 上有、
-    表里没有的就是表外退款。
+    加 `gateway_refund_parts` 对照（查询见 `refund succeeded but record failed`
+    一节，同一语句把表名换成 `gateway_refund_parts` 再查一遍）：Stripe
+    上有、两张表里都没有的就是表外退款。
   - 表外退款再分两种。metadata 里没有 `ledgerEntryId`、Web 实例的日志里
     搜得到下面这行的，是 `refundFailedJobPayment` 的自动全额退款：
 
@@ -2526,6 +2532,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE')
      AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id)
      AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id)
+     AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id) < e.amount
    ORDER BY e.seq;
    ```
 

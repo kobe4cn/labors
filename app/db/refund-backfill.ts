@@ -7,7 +7,11 @@
 // 道，所以金额、退款 id、退款时间全部由参数给，不从库里或 now() 推。
 // 待派发条件与 restore-check 的「待派发退款」一节、refundDispatchRule
 // 的 isRefundEntry 同一口径：job_id 非空、to_account 以 REQUESTER: 开头、
-// from_account 以 SECURED: 开头或等于 FEE。校验全部在事务里、写之前逐
+// from_account 以 SECURED: 开头或等于 FEE。restore-check 与派发规则还会
+// 排除已处理过的分录（gateway_refunds / shortfalls 有行，#2087 起 parts
+// 合计满额也算已处理），这里只查前两张表：补录以 Stripe 退款为准，补的
+// 就是这两张表缺的行，parts 不在补录范围内（拆退的行由派发规则自己续）。
+// 校验全部在事务里、写之前逐
 // 项做，任一不满足返回拒绝原因并回滚。写语句用普通 INSERT（不带
 // ON CONFLICT DO NOTHING）：主键撞上说明补录前后有并发写入（派发调度
 // 已经起来了），静默跳过会让值班以为补成了，冲突要报出来。
