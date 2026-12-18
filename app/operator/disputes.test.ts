@@ -391,11 +391,11 @@ describe("listDisputeRows：查库次数固定", () => {
 });
 
 describe("listDisputeRows：质保期 Dispute（#2027）", () => {
-  /** 造一个带一条 refused Claim 的内存存储（Dispute 只能对 refused 发起）。 */
-  async function storeWithRefusedClaim(
+  /** 在给定内存存储里插一条 refused Claim（Dispute 只能对 refused 发起）。 */
+  async function insertRefusedClaim(
+    store: InMemoryWarrantyClaimStore,
     assignmentId: string,
-  ): Promise<{ store: InMemoryWarrantyClaimStore; claim: WarrantyClaim }> {
-    const store = new InMemoryWarrantyClaimStore();
+  ): Promise<WarrantyClaim> {
     const claim = await store.insert({
       assignmentId,
       jobId: `job-${assignmentId}`,
@@ -410,9 +410,9 @@ describe("listDisputeRows：质保期 Dispute（#2027）", () => {
       respondedAt: RAISED,
     });
     if (refused === undefined) {
-      throw new Error("storeWithRefusedClaim: transition failed");
+      throw new Error("insertRefusedClaim: transition failed");
     }
-    return { store, claim: refused };
+    return refused;
   }
 
   function disputeOf(claim: WarrantyClaim): NewWarrantyDispute {
@@ -429,19 +429,19 @@ describe("listDisputeRows：质保期 Dispute（#2027）", () => {
 
   it("已结案的质保期 Dispute（resolvedAt 有值）不列：存储过滤后 listDisputeRows 不再列", async () => {
     // 用真 InMemory 存储而不是计数替身：替身返回什么列什么，测不出
-    // 「结案的不列」（listOpenDisputes 的过滤在存储层，契约测试覆盖）。
-    // 这里锁的是 listDisputeRows 取数走 listOpenDisputes：改成调别的
-    // 不过滤的端口，这条就红。
-    const open = await storeWithRefusedClaim("asg-open");
-    const openDispute = await open.store.insertDispute(disputeOf(open.claim));
-    const resolved = await storeWithRefusedClaim("asg-resolved");
-    await resolved.store.insertDispute({
-      ...disputeOf(resolved.claim),
+    // 「结案的不列」。两条 Dispute 放进同一个存储，已结案那条确实在被查的
+    // 存储里：存储不过滤 resolvedAt，这条就红。
+    const store = new InMemoryWarrantyClaimStore();
+    const openClaim = await insertRefusedClaim(store, "asg-open");
+    const resolvedClaim = await insertRefusedClaim(store, "asg-resolved");
+    const openDispute = await store.insertDispute(disputeOf(openClaim));
+    await store.insertDispute({
+      ...disputeOf(resolvedClaim),
       resolvedAt: RESOLVED,
     });
 
     const { repo, disputes } = countingDeps([], []);
-    const rows = await listDisputeRows(repo, disputes, open.store);
+    const rows = await listDisputeRows(repo, disputes, store);
 
     expect(rows).toEqual([
       {
