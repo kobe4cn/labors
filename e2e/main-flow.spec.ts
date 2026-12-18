@@ -80,6 +80,7 @@ import {
   publishE2eOverlappingJob,
   raiseE2eDisputeWithPhoto,
   raiseE2eWarrantyDisputeWithPhoto,
+  submitE2eWarrantyDisputeVerdict,
   raiseWarrantyClaim,
   refuseWarrantyClaim,
   rejectOnce,
@@ -14897,7 +14898,7 @@ test.describe.serial("主链路", () => {
   // （operator-1，复用 operatorPage）同样看到 Claim 描述；no-such-id 是 404
   // 页；Worker 打开页面或发 .data 请求都是 403。恶意 claimId 各类别与
   // Requester 的 403 由 app/routes/operator.disputes.warranty.$claimId.test.ts 覆盖。
-  test("Operator 质保期 Dispute 证据页（只读）：普通运营看到 Claim 描述、原 Worker、Refused、Dispute 说明、1 张照片与发起时间；财务同样放行；未知 claimId 404；Worker 403（#2025）", async ({
+  test("Operator 质保期 Dispute 证据页（只读）：普通运营看到 Claim 描述、原 Worker、Refused、Dispute 说明、1 张照片与发起时间；财务同样放行；未知 claimId 404；Worker 403（#2025）；裁决区块从列表进入显示 Not ruled，提交退款后显示待财务确认与 NZ$10.00（#2106）", async ({
     browser,
   }) => {
     const claimWorker = await repo.createUser({
@@ -14925,7 +14926,7 @@ test.describe.serial("主链路", () => {
 
     // 普通运营：新建一个 general Operator，在自己的 context 里登录。
     const generalPhone = "+64210000188";
-    await repo.createUser({
+    const generalOperator = await repo.createUser({
       phone: generalPhone,
       role: "operator",
       operatorPermission: "general",
@@ -14979,6 +14980,44 @@ test.describe.serial("主链路", () => {
         )
         .toBeGreaterThan(0);
       await expect(cell(rowsOf(disputeCard), "Raised")).toHaveText(/\d{4}/);
+
+      // 裁决状态区块（#2106，票面 Browser check）：从 Dispute 列表点
+      // Warranty 行进入证据页，区块恰好一个、显示「Not ruled」，待裁时没有
+      // 裁决种类和金额行（否定断言前先断言区块唯一）。
+      await general.goto("/operator/disputes");
+      const warrantyRow = general
+        .getByRole("row")
+        .filter({ has: general.getByRole("link", { name: jobTitle, exact: true }) });
+      await expect(warrantyRow).toHaveCount(1);
+      await expect(warrantyRow.getByRole("cell").nth(0)).toHaveText("Warranty");
+      await warrantyRow.getByRole("link", { name: jobTitle, exact: true }).click();
+      await expect(general).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      const verdictSection = general.getByTestId("warranty-verdict");
+      await expect(verdictSection).toHaveCount(1);
+      await expect(
+        general.getByRole("region", { name: "Ruling status", exact: true }),
+      ).toHaveCount(1);
+      const verdictRows = rowsOf(cardOf(general, "Ruling status"));
+      await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
+      await expect(cell(verdictRows, "Ruling")).toHaveCount(0);
+      await expect(cell(verdictRows, "Refund amount")).toHaveCount(0);
+
+      // 命令提交退款 10.00（提交表单在后续子票）后刷新：待财务确认、退款、
+      // NZ$10.00。驳回 / 已结案与 zh-CN 文案由路由渲染用例覆盖。
+      await submitE2eWarrantyDisputeVerdict(generalOperator.id, claim.id, {
+        kind: "refund",
+        amount: "10.00",
+      });
+      await general.reload();
+      await expect(verdictSection).toHaveCount(1);
+      await expect(cell(verdictRows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(cell(verdictRows, "Ruling")).toHaveText(/^Refund$/);
+      await expect(cell(verdictRows, "Refund amount")).toHaveText(
+        /^NZ\$10\.00$/,
+      );
+
       // 只读：页面主区域没有表单、没有按钮。
       await expect(general.locator("main form")).toHaveCount(0);
       await expect(general.getByRole("main").getByRole("button")).toHaveCount(0);
