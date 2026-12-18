@@ -18,6 +18,7 @@ import {
   getServerWarrantyClaimStore,
   getServerWarrantyClaims,
 } from "../core/marketplace.server";
+import type { WarrantyDisputeVerdictKind } from "../core/warranty-claim";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
@@ -39,7 +40,7 @@ type PhotoView = { src: string };
  */
 type VerdictView = {
   status: WarrantyDisputeVerdictStatus;
-  kind: "refund" | "reject" | null;
+  kind: WarrantyDisputeVerdictKind | null;
   amount: string | null;
 };
 
