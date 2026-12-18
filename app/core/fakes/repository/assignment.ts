@@ -135,6 +135,10 @@ function copyAssignment(assignment: Assignment): Assignment {
     ...(assignment.abandonedAt === undefined
       ? {}
       : { abandonedAt: new Date(assignment.abandonedAt) }),
+    // 自动成交时刻（#1997）只在有值时拷贝（新 Date），手动单不放键
+    ...(assignment.autoGrabbedAt === undefined
+      ? {}
+      : { autoGrabbedAt: new Date(assignment.autoGrabbedAt) }),
     // 值 >0 才放键；0 与省略等价，都不放
     ...(acceptanceReminderAttempts === undefined ||
     acceptanceReminderAttempts === 0
@@ -163,6 +167,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     at: Date,
     limits?: { maxConcurrent: number },
     expectedPrice?: Cents,
+    opts?: { auto?: boolean },
   ): Promise<Assignment | undefined> {
     const job = this.jobs.get(jobId);
     if (job === undefined || job.status !== "open") {
@@ -212,6 +217,8 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       grabbedAt: new Date(at),
       variations: [],
       rejections: [],
+      // 自动成交（#1997，ADR 0014）才记 autoGrabbedAt，手动单不放键
+      ...(opts?.auto === true ? { autoGrabbedAt: new Date(at) } : {}),
     };
     this.assignments.push(assignment);
     return copyAssignment(assignment);
@@ -323,6 +330,28 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
 
   async listAssignments(): Promise<Assignment[]> {
     return this.assignments.map(copyAssignment);
+  }
+
+  async listAutoGrabsSince(
+    since: Date,
+  ): Promise<Array<{ workerId: string; autoGrabbedAt: Date }>> {
+    // 只数有 autoGrabbedAt 的行，边界当刻算在内（>=）；排序与 PG 一致
+    //（autoGrabbedAt 升序），单次遍历，不随数据量分次查。
+    const grabs: Array<{ workerId: string; autoGrabbedAt: Date }> = [];
+    for (const assignment of this.assignments) {
+      if (
+        assignment.autoGrabbedAt !== undefined &&
+        assignment.autoGrabbedAt.getTime() >= since.getTime()
+      ) {
+        grabs.push({
+          workerId: assignment.workerId,
+          autoGrabbedAt: new Date(assignment.autoGrabbedAt),
+        });
+      }
+    }
+    return grabs.sort(
+      (a, b) => a.autoGrabbedAt.getTime() - b.autoGrabbedAt.getTime(),
+    );
   }
 
   async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
