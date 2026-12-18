@@ -6,7 +6,8 @@
 // GatewayIdempotencyConflictError；#2091 加网关外退款造数
 // seedExternalRefund 与按退款号取退款 getRefund；#2127 同 topUpId 换了
 // jobId 同样按冲突抛错，端口返回值去掉内部记录的 topUpId、与 Stripe
-// 同形（publicIntent）。
+// 同形（publicIntent）；#2131 加按收款意图列退款的 listRefunds，重放核对
+// 用。
 
 import { randomUUID } from "node:crypto";
 
@@ -97,7 +98,9 @@ export class FakePaymentGateway implements PaymentGateway {
   private nextReference = 1;
   /**
    * 网关上的退款，按退款号（#2091）：refund() 发出的与
-   * seedExternalRefund 造的网关外退款都记在这里，getRefund 查它。
+   * seedExternalRefund 造的网关外退款都记在这里，getRefund 查它，按
+   * paymentIntentId 过滤就是 listRefunds（#2131）。平台退款带
+   * ledgerEntryId（对应真实网关的退款 metadata），网关外的没有。
    * refunds 数组记的是调用记录（含幂等键），这里是网关侧的读回视图，
    * 两者分开记。
    */
@@ -425,13 +428,19 @@ export class FakePaymentGateway implements PaymentGateway {
       ledgerEntryId: input.ledgerEntryId,
       reference,
     });
-    // 网关侧也记一份：refund() 发出的退款同样按 reference 查得到（#2091）
-    this.refundsById.set(reference, {
+    // 网关侧也记一份：refund() 发出的退款同样按 reference 查得到（#2091）。
+    // 分录 id 非空时记进 ledgerEntryId（#2131），对应真实网关把
+    // RefundInput.ledgerEntryId 写进退款的 metadata；null 的路径整个不写
+    const gatewaySide: GatewayRefundInfo = {
       id: reference,
       paymentIntentId: input.paymentIntentId,
       amount: input.amount,
       status: "succeeded",
-    });
+    };
+    if (input.ledgerEntryId !== null) {
+      gatewaySide.ledgerEntryId = input.ledgerEntryId;
+    }
+    this.refundsById.set(reference, gatewaySide);
     return { reference };
   }
 
@@ -486,6 +495,20 @@ export class FakePaymentGateway implements PaymentGateway {
   async getRefund(refundId: string): Promise<GatewayRefundInfo | undefined> {
     const refund = this.refundsById.get(refundId);
     return refund === undefined ? undefined : { ...refund };
+  }
+
+  // #2131：按收款意图列出全部退款，幂等键过期后重放的核对用。网关外的
+  // 退款（seedExternalRefund）一样在列表里；顺序按记录先后，契约用例不
+  // 依赖顺序。
+  async listRefunds(paymentIntentId: string): Promise<GatewayRefundInfo[]> {
+    const refunds: GatewayRefundInfo[] = [];
+    for (const refund of this.refundsById.values()) {
+      if (refund.paymentIntentId !== paymentIntentId) {
+        continue;
+      }
+      refunds.push({ ...refund });
+    }
+    return refunds;
   }
 
   private findIntent(id: string): FakePaymentIntent {
