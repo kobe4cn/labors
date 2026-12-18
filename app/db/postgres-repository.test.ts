@@ -11954,6 +11954,48 @@ describePg("PostgresWarrantyClaimStore 并发加固（#1981）", () => {
 
   // ---- 验收标准 3：发起 vs 另派返修在同一把 Assignment 行锁上互斥 ----
 
+  it("insertDispute 先在 Assignment 行锁上排队：锁被另一事务占着时不落库；对方改掉 Claim 状态并提交后，锁后复查拒绝（确定性，不靠时序）", async () => {
+    await seedAssignment("assignment-1");
+    const claim = await seedRefusedClaim("assignment-1");
+
+    const holder = await pool.connect();
+    try {
+      // 模拟另派返修先拿到同一行锁：占着锁、在锁内把 Claim 改成 reassigned
+      await holder.query("BEGIN");
+      await holder.query(
+        "SELECT id FROM assignments WHERE id = $1 FOR UPDATE",
+        ["assignment-1"],
+      );
+      await holder.query(
+        "UPDATE warranty_claims SET status = 'reassigned' WHERE id = $1",
+        [claim.id],
+      );
+
+      const poolB = new Pool({ connectionString: pgTestUrl() });
+      try {
+        const storeB = new PostgresWarrantyClaimStore(poolB);
+        let settled = false;
+        const pending = storeB.insertDispute(disputeOf(claim)).finally(() => {
+          settled = true;
+        });
+        pending.catch(() => {});
+        // 锁没放：发起必须在锁上等着，既没完成也没落库
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(settled).toBe(false);
+
+        await holder.query("COMMIT");
+        // 锁放了：发起拿到锁后复查看到 reassigned，抛状态错误、不插行
+        await expect(pending).rejects.toBeInstanceOf(WarrantyClaimStateError);
+        expect(await store.getDisputeByClaim(claim.id)).toBeUndefined();
+      } finally {
+        await poolB.end();
+      }
+    } finally {
+      await holder.query("ROLLBACK").catch(() => {});
+      holder.release();
+    }
+  });
+
   it("refused 的 Claim 上发起 Dispute 与另派返修并发（两个连接，多轮）：恰好一边成功，账本始终为空", async () => {
     for (let round = 0; round < 4; round++) {
       const assignmentId = `assignment-${round + 1}`;
