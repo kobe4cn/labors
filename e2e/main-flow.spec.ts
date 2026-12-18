@@ -1820,6 +1820,84 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "en", "/requester/jobs/new");
   });
 
+  // #2007（#1977 拆 4/4，#1977 的 Scenario）：Requester 在发布页选中
+  // Organization 进确认步骤，之后授权被撤销（直接删成员关系：requester-1
+  // 是唯一 admin，走 removeMember 会抛 LastOrganizationAdminError），点
+  //「返回修改价格」回到表单：给出名义已不可用的提示，下拉仍是那个
+  // Organization 的 id（不静默退回「以个人名义」的 ""）。用新造的
+  // Organization，不动 #1434 等用例依赖的 Demo Organization Ltd。
+  test("发布页：确认步骤后 Organization 授权被撤销，返回修改时提示名义不可用且不切回个人（#2007）", async () => {
+    const page = requesterPage!;
+    const org = await seedE2eOrganization("E2E Revoked Org Ltd");
+    await page.goto("/requester/jobs/new");
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    try {
+      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+
+      const publishAs = page.getByRole("combobox", { name: "发布名义" });
+      await expect(publishAs).toHaveCount(1);
+      await page.getByLabel("工单标题").fill("Revoked org e2e");
+      await page.getByLabel("工单描述").fill("Tidy up the office garden.");
+      await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      await page.getByLabel("街道地址").fill("1 Main St");
+      await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
+      await page.getByLabel("城市", { exact: true }).fill("Auckland");
+      await page.getByLabel("邮编").fill("1062");
+      await page.getByLabel("工单价格").fill("150");
+      await publishAs.selectOption({ label: "E2E Revoked Org Ltd" });
+      await expect(publishAs).toHaveValue(org.id);
+
+      const reviewed = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      expect((await reviewed).status()).toBe(200);
+      await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+      await expect(
+        page.getByText("以 E2E Revoked Org Ltd 名义发布", { exact: true }),
+      ).toBeVisible();
+
+      await pool.query(
+        "delete from organization_members where org_id = $1 and user_id = 'requester-1'",
+        [org.id],
+      );
+
+      const edited = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page.getByRole("button", { name: "返回修改价格" }).click();
+      expect((await edited).status()).toBe(200);
+      // 等回到表单（价格框重新出现）之后再查提示与下拉。
+      await expect(page.getByLabel("工单价格")).toHaveValue("150");
+
+      const unavailableAlert = page
+        .getByRole("alert")
+        .filter({ hasText: "你已不能以这个 Organization 的名义发布" });
+      await expect(unavailableAlert).toHaveCount(1);
+      await expect(unavailableAlert).toContainText(
+        "你的权限可能已变更，请重新选择发布名义。",
+      );
+      await expect(publishAs).toHaveCount(1);
+      await expect(publishAs).toHaveValue(org.id);
+      const staleOption = publishAs.locator(`option[value="${org.id}"]`);
+      await expect(staleOption).toHaveCount(1);
+      await expect(staleOption).toHaveText("已不可用的 Organization");
+      await expect(staleOption).not.toContainText(org.id);
+    } finally {
+      await pool.query(
+        "delete from organization_members where org_id = $1 and user_id = 'requester-1'",
+        [org.id],
+      );
+      await switchLang(page, "en", "/requester/jobs/new");
+    }
+  });
+
   // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
   // Saved workers / Billing，手机底栏只剩 Jobs 与 Post 两项（Favorites /
   //「我的」没有页面）；发布项自 #799 起链接到发布页，不再是禁用项。
