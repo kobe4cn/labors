@@ -30,12 +30,13 @@ import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 
 const OPERATOR_NAV = "Operator main navigation";
-// 本文件独有的账号（#2027：199–203 号段当前没人用）：Worker 不登录（造数
-// 走夹具），只有 Operator 登录一次。第二个用例（#2137）再占 201 / 202。
+// 本文件独有的账号（#2027）：Worker 不登录（造数走夹具），只有 Operator
+// 登录一次。第一个用例用 199 / 200；第二个用例（#2137）用 203 / 204——
+// 201 / 202 已被 auto-grab-scenario.spec.ts 占用，整套 e2e 一起跑会撞号。
 const WORKER_PHONE = "+64210000199";
 const OPERATOR_PHONE = "+64210000200";
-const VERDICT_WORKER_PHONE = "+64210000201";
-const VERDICT_OPERATOR_PHONE = "+64210000202";
+const VERDICT_WORKER_PHONE = "+64210000203";
+const VERDICT_OPERATOR_PHONE = "+64210000204";
 
 test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
   let generalPage: Page | undefined;
