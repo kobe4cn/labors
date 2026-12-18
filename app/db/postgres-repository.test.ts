@@ -5925,7 +5925,7 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
   it("pg_notify 失败只记日志：settle 仍返回 true、Job 照常 open", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     // drizzle 的事务走从池里借出的 client，不经过 pool.query：这个
-    // spy 只拦得住 notifyJobOpened 的 pg_notify。
+    // spy 只拦得住 notifyJobListChanged 的 pg_notify。
     const original = pool.query.bind(pool);
     const querySpy = vi.spyOn(pool, "query");
     querySpy.mockImplementation(async (text: unknown, values?: unknown[]) => {
