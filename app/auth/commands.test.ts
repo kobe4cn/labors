@@ -6247,11 +6247,10 @@ describe("myActiveBan（#2008）", () => {
 
     const expiresAt = new Date(NOW.getTime() + 7 * 24 * 60 * 60_000);
     await operator.banWorker("worker-1", { reason: "Repeated no-shows", expiresAt });
+    // 只给理由与到期时刻：操作人 id、下 Ban 时刻不下发给 Worker（#1493 Q5）
     expect(await worker.myActiveBan()).toEqual({
       reason: "Repeated no-shows",
       expiresAt,
-      bannedAt: NOW,
-      operatorId: "operator-1",
     });
 
     await operator.unbanWorker("worker-1", { reason: "Appeal accepted" });
