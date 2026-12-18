@@ -657,7 +657,9 @@ export async function seedBadFaithFlag(
   assignmentId = "assignment-bad-faith-1",
 ): Promise<void> {
   const repo = (workerRouteState.repo ??= new InMemoryRepository());
-  const store = (workerRouteState.disputeStore ??= new InMemoryDisputeStore(repo));
+  const store = (workerRouteState.disputeStore ??= new InMemoryDisputeStore(
+    repo,
+  ));
   await store.recordRaise(assignmentId, {
     jobId: "job-bad-faith-1",
     raisedBy: "worker-1",
@@ -674,6 +676,8 @@ export async function seedBadFaithFlag(
     { requesterId, reason },
   );
   if (submitted === undefined) {
-    throw new Error(`seedBadFaithFlag: verdict on ${assignmentId} not submitted`);
+    throw new Error(
+      `seedBadFaithFlag: verdict on ${assignmentId} not submitted`,
+    );
   }
 }

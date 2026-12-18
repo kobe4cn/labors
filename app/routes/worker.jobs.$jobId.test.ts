@@ -562,7 +562,13 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
         expect(text).not.toContain(FLAG_REASON);
         expect(text).not.toContain("operator-1");
         expect(text).not.toContain("assignment-bad-faith");
-        for (const key of ['"seq"', '"reason"', '"operatorId"', '"action"', '"events"']) {
+        for (const key of [
+          '"seq"',
+          '"reason"',
+          '"operatorId"',
+          '"action"',
+          '"events"',
+        ]) {
           expect(text).not.toContain(key);
         }
       }

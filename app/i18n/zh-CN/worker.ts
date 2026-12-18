@@ -58,7 +58,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.requesterRating": "发单方评分",
   "worker.jobDetail.ratingCountUnit": "条评分",
   "worker.jobDetail.noRating": "暂无评分",
-  "worker.jobDetail.requesterDisputeNotice": "该发单方有 Dispute 记录，请确认要求后再抢单",
+  "worker.jobDetail.requesterDisputeNotice":
+    "该发单方有 Dispute 记录，请确认要求后再抢单",
   // Grab 被平台限制拦下的原因（#483）；Tier／时间窗口沿用既有译名，
   // 不带具体上限数值（t 不支持插值）。
   "worker.jobDetail.grabRejected.timeWindowOverlap":
