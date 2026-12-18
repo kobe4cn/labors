@@ -128,6 +128,12 @@ export default [
   // 避免布局 loader（角色门禁）与页面 loader 的 redirect / 403 竞争完成
   // 顺序（见上）。
   route("worker", "routes/worker.index.tsx"),
+  // Worker 抢单列表的 SSE 变化信号（#2192，#1108 拆 2/5）：资源路由，没有
+  // 页面组件，只发固定的变化信号帧、不带任何业务数据（PROJECT.md「安全与
+  // 部署 → 推送连接」）。登记在 Worker 布局之外：布局 loader 是页面门禁，
+  // 资源路由不走它，未登录 401 / 非 Worker 403 由接口自己挡（先例是上面
+  // 的 requester/address-lookup）。
+  route("worker/job-list-events", "routes/worker.job-list-events.ts"),
   layout("routes/worker.tsx", [
     route("worker/jobs", "routes/worker.jobs.tsx"),
     route("worker/jobs/:jobId", "routes/worker.jobs.$jobId.tsx"),
