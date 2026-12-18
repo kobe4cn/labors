@@ -1747,6 +1747,115 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #2167（#1008 后续）：确认步骤判 Favorite 候选也要求持有 Job 所需的
+  // 有效 Credential。requester-1 把 worker-1（此时还是种子的全部
+  // Category、Ōtāhuhu 半径 50km，plumbing 单可见）标为 Favorite；
+  // plumbing 预置 plumber。worker-1 没有 / 已过期 / 未核验的 plumber 时
+  // Favorite 不算候选，两段都跳过，显示「As soon as it's posted」；补上
+  // 有效 plumber 后照常开 Favorite 专属期，显示具体时刻（worker-1 是
+  // newcomer，Priority 仍无候选）。对照：gardening 不要求 Credential，
+  // 缺 Credential 的 Favorite 照样算候选。收尾删掉 mark 和 Credential，
+  // 不影响后面 #1612 口径的用例和 #497 的空审核队列。
+  test("发布页确认步骤：Favorite 缺 Job 所需的有效 Credential 时不算候选（#2167）", async () => {
+    const page = requesterPage!;
+    const credentialId = "cred-e2e-2167";
+
+    async function reviewRow(categoryId: string) {
+      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+      await page.getByLabel("Job title").fill("Favorite credential e2e");
+      await page
+        .getByLabel("Description")
+        .fill("Favorite must hold the required credential.");
+      await page.locator('select[name="categoryId"]').selectOption(categoryId);
+      await page.getByLabel("Street address").fill("1 Main St");
+      await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
+      await page.getByLabel("City", { exact: true }).fill("Auckland");
+      await page.getByLabel("Postcode").fill("1062");
+      await page.getByLabel("Job price").fill("150");
+      const submitted = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      expect((await submitted).status()).toBe(200);
+      await expect(
+        page.getByText("Review your job", { exact: true }),
+      ).toBeVisible();
+      await expect(page.locator('input[name="categoryId"]')).toHaveValue(
+        categoryId,
+      );
+      const row = page.locator("div.flex.items-baseline", {
+        hasText: "Expected to go public",
+      });
+      await expect(row).toBeVisible();
+      return row;
+    }
+
+    async function expectImmediate(categoryId: string) {
+      const row = await reviewRow(categoryId);
+      await expect(row).toContainText("As soon as it's posted");
+      expect(await row.innerText()).not.toMatch(/\d/);
+    }
+
+    async function expectFavoriteWindow(categoryId: string) {
+      const row = await reviewRow(categoryId);
+      await expect(row).not.toContainText("As soon as it's posted");
+      // 具体时刻（如「19 Dec 2026, 12:29 pm」）。
+      await expect(row).toContainText(/\d{1,2}:\d{2}\s*(am|pm)/);
+    }
+
+    const yearMs = 365 * 24 * 3_600_000;
+    async function savePlumber(
+      status: "verified" | "pending",
+      expiresAt: Date,
+    ) {
+      await pool.query(`delete from worker_credentials where id = $1`, [
+        credentialId,
+      ]);
+      await repo.createWorkerCredential({
+        id: credentialId,
+        workerId: "worker-1",
+        typeId: "plumber",
+        licenceNumber: "PL-E2E-2167",
+        photoRef: "photo-e2e-2167",
+        status,
+        expiresAt,
+        ...(status === "verified"
+          ? { reviewedBy: "operator-1", reviewedAt: new Date() }
+          : {}),
+        submittedAt: new Date(),
+      });
+    }
+
+    await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+    await repo.setRequesterMark("requester-1", "worker-1", "favorite");
+    try {
+      // 没有 Credential：plumbing 立即公开；gardening 对照开专属期。
+      await expectImmediate("plumbing");
+      await expectFavoriteWindow("gardening");
+
+      // 已过期的 verified plumber：仍立即公开。
+      await savePlumber("verified", new Date(Date.now() - 24 * 3_600_000));
+      await expectImmediate("plumbing");
+
+      // 未核验（pending）的 plumber：仍立即公开。
+      await savePlumber("pending", new Date(Date.now() + yearMs));
+      await expectImmediate("plumbing");
+
+      // 有效 plumber：照常开 Favorite 专属期。
+      await savePlumber("verified", new Date(Date.now() + yearMs));
+      await expectFavoriteWindow("plumbing");
+    } finally {
+      await repo.removeRequesterMark("requester-1", "worker-1");
+      await pool.query(`delete from worker_credentials where id = $1`, [
+        credentialId,
+      ]);
+    }
+  });
+
   // #1434（#1128 拆 3/4）：发布页「发布名义」下拉。requester-1 是 seed 的
   // Demo Organization Ltd 管理员：「以个人名义」（空值）与该 Organization
   // 的选项都按 value 定位，不依赖选项顺序；「以个人名义」默认选中。选
@@ -14258,6 +14367,109 @@ test.describe.serial("主链路", () => {
     await expect(badge).toHaveCount(1);
     await expect(badge).toHaveText("In dispute");
     await expect(badge).not.toHaveClass(/\bbg-muted\b/);
+  });
+
+  // #2150（票面 Browser check 的沉淀）：Worker Assignment 详情页时间线——
+  // 资金裁决经财务确认结案后，最后一个节点是「Resolved」（zh-CN「已结案」，
+  // 与 #2163 徽章共用 common.status.disputeResolved），done、带结案时刻，
+  // 没有「In dispute」「Accepted」「Paid out」节点；只提交、未经财务确认的
+  // 单仍以「In dispute」为当前节点，「Accepted」「Paid out」upcoming。两张
+  // 单复用上面造好的 #1295（Worker +64210000094）与 #1609（Worker
+  // +64210000165）单，两位 Worker 都没在页面登录过，各开一个新上下文登录，
+  // 不撞发码限频。单跑（-g 过滤）时前面用例被跳过、没有这两张单，本用例
+  // 不适用。
+  test("Worker 详情页时间线：Dispute 结案后最后一个节点是 Resolved / 已结案（done、带时刻），未确认的仍是 In dispute（#2150）", async ({
+    browser,
+  }) => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const assignmentOf = async (id: string) => {
+      const rows = await pool.query<{ id: string }>(
+        `select id from assignments where job_id = $1`,
+        [id],
+      );
+      expect(rows.rows).toHaveLength(1);
+      return rows.rows[0].id;
+    };
+    const resolvedAssignmentId = await assignmentOf(financeConfirmedJobId);
+    const ongoingAssignmentId = await assignmentOf(selfSubmittedRulingJobId);
+    const resolvedAt = await pool.query<{ resolved_at: Date }>(
+      `select resolved_at from disputes where assignment_id = $1`,
+      [resolvedAssignmentId],
+    );
+    expect(resolvedAt.rows).toHaveLength(1);
+
+    const openAs = async (phone: string, path: string) => {
+      const context = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      const page = await context.newPage();
+      await login(page, phone, path);
+      await expect(page).toHaveURL(new RegExp(`${path}$`));
+      return { context, page };
+    };
+
+    // 结案单：6 个节点全 done，最后是 Resolved + 结案时刻（en 格式）。
+    const resolvedPath = `/worker/assignments/${resolvedAssignmentId}`;
+    const resolved = await openAs("+64210000094", resolvedPath);
+    try {
+      const page = resolved.page;
+      const items = page.locator("ol li");
+      await expect(items).toHaveCount(6);
+      // 每个节点 innerText 第一行是标签（第二行是时间）。
+      const labels = (await items.allInnerTexts()).map((t) => t.split("\n")[0]);
+      expect(labels).toEqual([
+        "Grabbed",
+        "Checked in",
+        "Evidence submitted",
+        "Sent back",
+        "Referred to Operator for a decision",
+        "Resolved",
+      ]);
+      await expect(page.locator('ol li[aria-current="step"]')).toHaveCount(0);
+      const last = items.last();
+      await expect(last).toContainText(
+        formatDateTime(resolvedAt.rows[0].resolved_at, "en"),
+      );
+      await expect(last.locator("svg.text-success")).toHaveCount(1);
+      const timeline = page.locator("ol");
+      await expect(timeline).not.toContainText("In dispute");
+      await expect(timeline).not.toContainText("Accepted");
+      await expect(timeline).not.toContainText("Paid out");
+
+      await switchLang(page, "zh-CN", resolvedPath);
+      await expect(items).toHaveCount(6);
+      await expect(items.last()).toContainText("已结案");
+      await expect(items.last()).toContainText(
+        formatDateTime(resolvedAt.rows[0].resolved_at, "zh-CN"),
+      );
+      await switchLang(page, "en", resolvedPath);
+    } finally {
+      await resolved.context.close();
+    }
+
+    // 只提交未确认：当前节点仍是 In dispute，Accepted / Paid out upcoming。
+    const ongoingPath = `/worker/assignments/${ongoingAssignmentId}`;
+    const ongoing = await openAs("+64210000165", ongoingPath);
+    try {
+      const page = ongoing.page;
+      const items = page.locator("ol li");
+      await expect(items).toHaveCount(8);
+      const current = page.locator('ol li[aria-current="step"]');
+      await expect(current).toHaveCount(1);
+      await expect(current).toContainText("In dispute");
+      await expect(items.nth(6)).toContainText("Accepted");
+      await expect(items.nth(7)).toContainText("Paid out");
+      for (const i of [6, 7]) {
+        await expect(items.nth(i)).not.toHaveAttribute("aria-current", "step");
+        await expect(
+          items.nth(i).locator("svg.text-muted-foreground"),
+        ).toHaveCount(1);
+      }
+      await expect(page.locator("ol")).not.toContainText("Resolved");
+    } finally {
+      await ongoing.context.close();
+    }
   });
 
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只

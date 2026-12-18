@@ -1322,6 +1322,160 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
     );
   });
 
+  // #2131：listRefunds 按收款意图列退款，幂等键过期后重放的核对用。
+  // 契约用例锁字段形状（fakes.test.ts 跑 Fake、沙箱组跑 Stripe），这里
+  // 离线打桩锁对账依赖的三个结构点：按 payment_intent 过滤 + 单页上限、
+  // has_more 翻页取全（少一页就是把「对得上」错报成「对不上」）、
+  // metadata.ledgerEntryId 非空字符串才带（网关侧数据，不盲信形状）。
+  describe("listRefunds（离线打桩）", () => {
+    const sdk = new Stripe("sk_test_构造不调用 API");
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    // SDK 桩读回的退款对象：payment_intent 不 expand 时是 id 字符串。
+    // retrieve 的返回类型带 lastResponse（SDK 附加的响应元数据），桩对象
+    // 不需要它，按本文件打桩的既有写法断言转型
+    function stubbedRefund(
+      overrides: Partial<Stripe.Refund> = {},
+    ): Stripe.Refund {
+      return {
+        id: `re_${crypto.randomUUID()}`,
+        object: "refund",
+        amount: 1_000,
+        payment_intent: "pi_2131",
+        status: "succeeded",
+        ...overrides,
+      } as unknown as Stripe.Refund;
+    }
+
+    function stubbedPage(data: Stripe.Refund[], hasMore: boolean) {
+      return {
+        object: "list",
+        data,
+        has_more: hasMore,
+      } as unknown as Awaited<ReturnType<Stripe.RefundResource["list"]>>;
+    }
+
+    it("listRefunds：按 payment_intent 列表，单页拉满 100，返回读回的退款", async () => {
+      const refunds = [stubbedRefund(), stubbedRefund()];
+      const list = vi
+        .spyOn(protoOf(sdk.refunds), "list")
+        .mockResolvedValue(stubbedPage(refunds, false));
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const read = await gateway.listRefunds("pi_2131");
+
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(list.mock.calls[0][0]).toEqual({
+        payment_intent: "pi_2131",
+        limit: 100,
+      });
+      expect(read.map(({ id }) => id)).toEqual(refunds.map(({ id }) => id));
+    });
+
+    it("listRefunds：has_more 时按上一页最后一笔的 id 翻页，取全才返回", async () => {
+      const firstPage = [stubbedRefund(), stubbedRefund()];
+      const secondPage = [stubbedRefund()];
+      const list = vi
+        .spyOn(protoOf(sdk.refunds), "list")
+        .mockResolvedValueOnce(stubbedPage(firstPage, true))
+        .mockResolvedValueOnce(stubbedPage(secondPage, false));
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const read = await gateway.listRefunds("pi_2131");
+
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(list.mock.calls[1][0]).toEqual({
+        payment_intent: "pi_2131",
+        limit: 100,
+        // 翻页从上一页最后一笔接着取：漏了这一页，核对会把「对得上」
+        // 错报成「对不上」
+        starting_after: firstPage[1]!.id,
+      });
+      expect(read).toHaveLength(3);
+    });
+
+    it("listRefunds：空页返回空数组，不再翻页", async () => {
+      const list = vi
+        .spyOn(protoOf(sdk.refunds), "list")
+        .mockResolvedValue(stubbedPage([], true));
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.listRefunds("pi_2131")).toEqual([]);
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { label: "没有 metadata", metadata: undefined },
+      { label: "metadata 没有 ledgerEntryId", metadata: {} },
+      {
+        label: "ledgerEntryId 是空串",
+        metadata: { ledgerEntryId: "" },
+      },
+      {
+        label: "ledgerEntryId 不是字符串",
+        metadata: { ledgerEntryId: 123 },
+      },
+      {
+        label: "ledgerEntryId 是 null",
+        metadata: { ledgerEntryId: null },
+      },
+    ])(
+      "listRefunds：metadata 的 ledgerEntryId $label 时不带这个字段",
+      async ({ metadata }) => {
+        // metadata 的形状由 Stripe 保证，这里的脏值测的是适配器自己判型：
+        // 桩对象的类型标注按 SDK 形状写，脏值显式断言进去
+        vi.spyOn(protoOf(sdk.refunds), "list").mockResolvedValue(
+          stubbedPage(
+            [
+              stubbedRefund({
+                metadata: metadata as Stripe.Refund["metadata"],
+              }),
+            ],
+            false,
+          ),
+        );
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        const [refund] = await gateway.listRefunds("pi_2131");
+        expect(refund?.ledgerEntryId).toBeUndefined();
+      },
+    );
+
+    it("listRefunds：metadata.ledgerEntryId 是非空字符串时带上（#1474 写入的对账标记）", async () => {
+      vi.spyOn(protoOf(sdk.refunds), "list").mockResolvedValue(
+        stubbedPage(
+          [stubbedRefund({ metadata: { ledgerEntryId: "entry-2131" } })],
+          false,
+        ),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.listRefunds("pi_2131")).toEqual([
+        {
+          id: expect.any(String),
+          paymentIntentId: "pi_2131",
+          amount: 1_000,
+          status: "succeeded",
+          ledgerEntryId: "entry-2131",
+        },
+      ]);
+    });
+
+    it("listRefunds：网关自己的故障原样抛，调用方据此和「对不上账」分开", async () => {
+      vi.spyOn(protoOf(sdk.refunds), "list").mockRejectedValue(
+        new Error("gateway down"),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await expect(gateway.listRefunds("pi_2131")).rejects.toThrow(
+        "gateway down",
+      );
+    });
+  });
+
   // 审查意见：Fake 的 getPaymentIntent 读回 declineCode，Stripe 也要从
   // last_payment_error 按同一规则（decline_code，没有时取 code，不取
   // message）读出来，否则业务代码按它判断被拒时 Fake 绿、生产拿不到。

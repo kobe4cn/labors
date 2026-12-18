@@ -468,6 +468,7 @@ describe("getServerMarketplace", () => {
       cancelPaymentIntent: notUsed,
       refund: notUsed,
       getRefund: notUsed,
+      listRefunds: notUsed,
       createCustomer: notUsed,
       createSetupIntent: notUsed,
       getSetupIntent: notUsed,
@@ -1767,6 +1768,7 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
         return { reference: `re_fake_${refundCalls.length}` };
       },
       getRefund: notUsed,
+      listRefunds: notUsed,
       createPaymentIntent: async (input: CreatePaymentIntentInput) => {
         intent.jobId = input.jobId;
         intent.amount = input.amount;
@@ -1881,6 +1883,7 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
         return { reference: `re_fake_${refundCalls.length}` };
       },
       getRefund: notUsed,
+      listRefunds: notUsed,
       createPaymentIntent: async (input: CreatePaymentIntentInput) => {
         createCalls.push(input);
         intent.jobId = input.jobId;
@@ -1988,6 +1991,7 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
       payout: notUsed,
       refund: notUsed,
       getRefund: notUsed,
+      listRefunds: notUsed,
       createPaymentIntent: async (input: CreatePaymentIntentInput) => ({
         id: "pi_test_fake_1127_action",
         jobId: input.jobId,

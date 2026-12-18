@@ -1,11 +1,13 @@
 import type { LedgerEntry } from "./ledger";
 import type { Cents } from "./money";
+import { opsAlert } from "./ops-alert";
 import type {
   JobFundingSource,
   JobPayment,
   PaymentGateway,
   Repository,
 } from "./ports";
+import { RefundAlreadyCompletedError } from "./ports";
 import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
 
 /**
@@ -87,6 +89,14 @@ import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
  * 用 deps.limit 覆盖。
  */
 export const REFUND_DISPATCH_BATCH_LIMIT = 50;
+
+/**
+ * 「这笔已全额退款」重放的核对结果（#2131）：recorded——网关已退金额与
+ * 账上对上，退款记录已补落，当作本轮退完；recordFailed——对上了但补落
+ * 记录没写成，下一轮重放再核对、再补落；mismatch——对不上，差额记录
+ * 已写、告警已打，这条分录交人工。后两种都不再继续本条分录剩下的派发。
+ */
+type ReconcileOutcome = "recorded" | "recordFailed" | "mismatch";
 
 export function refundDispatchRule(deps: {
   repo: Repository;
@@ -205,6 +215,98 @@ export function refundDispatchRule(deps: {
         `refund capped for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): shortfall recorded for manual handling`,
       );
     };
+    // 幂等键过期后的重放：网关答「这笔已全额退款」（端口错误
+    // RefundAlreadyCompletedError，#1341），钱多半是已经退过——但账上
+    // 也可能有一笔不知道的网关外退款（Stripe 后台手工退、webhook 漏
+    // 掉），不能直接当成退完。向网关核对（listRefunds，列表接口强一
+    // 致）这笔 PaymentIntent 实际已退的金额（succeeded 与 pending 之
+    // 和），和账上口径（已落库已退 + 这次要退的）比：一致就当作本轮
+    // 退完、把退款记录补上；对不上说明这笔 PI 的退款状态已经说不清，
+    // 写差额记录终止重试并告警（refundedAmount 是这条分录在本 PI 之前
+    // 各来源已退的合计：原路径 0，拆分路径是之前的 parts 加本轮已退的
+    // 来源，和拆分路径其他差额同口径）。核对本身抛错（listRefunds 网关
+    // 故障）或 refundedAmount 为 0 的差额记录写不成：抛回调用方按
+    // 「refund dispatch failed」兜底、下一轮重试，不当成已核对完
+    const reconcileAlreadyCompleted = async (input: {
+      entry: LedgerEntry & { jobId: string };
+      paymentIntentId: string;
+      /** 这次重放要退的金额：核对基准 = 账上已退 + 它。 */
+      toRefund: Cents;
+      /** 账上口径的已退金额（两条路径各用自己的：原路径 refundedByIntent 加本轮已退，拆分路径来源 refunded 加本轮已退）。 */
+      refundedOnLedger: Cents;
+      /** 这条分录在本 PI 之前各来源已退的合计，对不上时写进差额记录的 refundedAmount：原路径 0，拆分路径 entry.amount - remaining。 */
+      refundedForEntry: Cents;
+      /** 补落退款记录：原路径写 gateway_refunds、拆分路径写 gateway_refund_parts。 */
+      record: (reference: string) => Promise<unknown>;
+    }): Promise<ReconcileOutcome> => {
+      const {
+        entry,
+        paymentIntentId,
+        toRefund,
+        refundedOnLedger,
+        refundedForEntry,
+      } = input;
+      const gatewayRefunds = await deps.payments.listRefunds(paymentIntentId);
+      const gatewayTotal = gatewayRefunds
+        .filter(
+          (refund) =>
+            refund.status === "succeeded" || refund.status === "pending",
+        )
+        .reduce((total, refund) => total + refund.amount, 0);
+      if (gatewayTotal !== refundedOnLedger + toRefund) {
+        // 对不上：写差额记录终止重试，交人工。告警放在差额写成之后
+        // （同「refund capped」的道理）：差额写不成时抛回去兜底、下一
+        // 轮重试，不会每轮重复告警。告警只带分录与 PI 的 id，金额、
+        // message 都不写，处理的人凭 id 查库对账。
+        // refundedForEntry 大于 0（拆分路径之前的来源已退过）时差额写
+        // 不成不会抛（recordShortfall 只打日志）：告警与 uncertain 照常，
+        // 下一轮按落库的 parts 重算、重放撞同一个错再核对一次——和拆分
+        // 差额「写不成就每轮告警一次」同一口径
+        await recordShortfall(entry, paymentIntentId, refundedForEntry);
+        opsAlert("refund-reconcile-mismatch", {
+          ledgerEntryId: entry.id,
+          paymentIntentId,
+        });
+        uncertain.add(paymentIntentId);
+        return "mismatch";
+      }
+      // 一致：网关已退的就是账上已退加这次要退的，当作本轮退完。
+      // reference 优先用网关侧带本分录 id 的那笔退款（规则发的退款
+      // metadata 都带分录 id，#1474），找的还是这笔 PI 上的——同一条
+      // 分录拆分到同一 PI 只有一份；查不到（合计里有网关外退款、没有
+      // metadata）用 reconciled:<PI> 占位，处理的人凭前缀能看出这条
+      // 记录来自对账而非直接派发。只认 succeeded / pending 的那笔（#2210
+      // 代理验收）：已 failed / canceled 的自家退款不计入合计，它的退款
+      // 号一旦落成 reference，refund-ledger 会按「失败的落库退款」把金额
+      // 减掉，账上已退被少算、同一 PI 后面的分录可能被误判一致
+      const reference =
+        gatewayRefunds.find(
+          (refund) =>
+            refund.ledgerEntryId === entry.id &&
+            refund.paymentIntentId === paymentIntentId &&
+            (refund.status === "succeeded" || refund.status === "pending"),
+        )?.id ?? `reconciled:${paymentIntentId}`;
+      // 与正常路径同序：先累计本轮已退再落记录，同一 PaymentIntent
+      // 后面的封顶按扣掉这笔算
+      roundRefundedByIntent.set(
+        paymentIntentId,
+        (roundRefundedByIntent.get(paymentIntentId) ?? 0) + toRefund,
+      );
+      // 补落单独兜住：钱确实退了、只是没记上，下一轮重放同一幂等键
+      // 会再核对一次、再补落，自愈；本轮把它当 uncertain，同一 PI
+      // 剩下的分录跳过
+      try {
+        await input.record(reference);
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `refund succeeded but record failed for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}, reference ${reference}): ${errorName}`,
+        );
+        uncertain.add(paymentIntentId);
+        return "recordFailed";
+      }
+      return "recorded";
+    };
     // 有 applied Top-up 的 Job：一条分录按资金来源顺序（最新 Top-up 在
     // 先、首次付款最后，端口已排好）拆着退。parts 是这条分录已拆退的
     // 合计与退过的 PI；网关抛错抛回给分录级的兜底按「refund dispatch
@@ -273,6 +375,47 @@ export function refundDispatchRule(deps: {
             ledgerEntryId: entry.id,
           }));
         } catch (error) {
+          // 幂等键过期后的重放（#2131）：网关答「这笔已全额退款」时不当
+          // 成失败——向网关核对这笔来源的 PI 实际已退金额，一致当作这
+          // 份退完（记进本轮已退、按网关那笔退款补落 part）、续退分录
+          // 剩下的来源；对不上（差额已写、告警已打）或补落没写成，本
+          // 条分录剩下的来源本轮放弃，下一轮按落库记录重算（recordFailed
+          // 的下一轮重放同一幂等键会再核对一次、再补落）
+          if (error instanceof RefundAlreadyCompletedError) {
+            let reconciled: ReconcileOutcome;
+            try {
+              reconciled = await reconcileAlreadyCompleted({
+                entry,
+                paymentIntentId: source.paymentIntentId,
+                toRefund,
+                refundedOnLedger:
+                  source.refunded +
+                  (roundRefundedByIntent.get(source.paymentIntentId) ?? 0),
+                // 这条分录在本来源之前已退的合计（之前的 parts 加本轮
+                // 已退的来源）：对不上时差额记录照拆分路径的口径写它
+                refundedForEntry: entry.amount - remaining,
+                record: (reference) =>
+                  deps.repo.recordGatewayRefundPart({
+                    ledgerEntryId: entry.id,
+                    jobId: entry.jobId,
+                    paymentIntentId: source.paymentIntentId,
+                    amount: toRefund,
+                    reference,
+                    createdAt: now,
+                  }),
+              });
+            } catch (reconcileError) {
+              // 核对本身抛错：已退金额不确定，与普通网关错误同口径——
+              // 标记 uncertain 再抛给分录级的兜底告警，下一轮重试
+              uncertain.add(source.paymentIntentId);
+              throw reconcileError;
+            }
+            if (reconciled === "recorded") {
+              remaining -= toRefund;
+              continue;
+            }
+            return;
+          }
           // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
           // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
           uncertain.add(source.paymentIntentId);
@@ -427,6 +570,49 @@ export function refundDispatchRule(deps: {
             ledgerEntryId: entry.id,
           }));
         } catch (error) {
+          // 幂等键过期后的重放（#2131）：网关答「这笔已全额退款」时不当
+          // 成失败重试——重试只会每轮撞同一个错。向网关核对实际已退金
+          // 额：一致当作退完、补落记录（下一轮分录进已处理集合，不再
+          // 调网关）；对不上写差额终止并告警。核对吞掉的几种结果都不进
+          // 下面的兜底
+          if (error instanceof RefundAlreadyCompletedError) {
+            // 局部常量：下面的 record 闭包取不到外层变量的收窄（let 声明
+            // 在闭包里会退回 string | undefined）
+            const intentId = paymentIntentId;
+            let reconciled: ReconcileOutcome;
+            try {
+              reconciled = await reconcileAlreadyCompleted({
+                entry,
+                paymentIntentId: intentId,
+                toRefund,
+                refundedOnLedger:
+                  (refundedByIntent.get(intentId) ?? 0) +
+                  (roundRefundedByIntent.get(intentId) ?? 0),
+                // 原路径一条分录只退一个 PI，之前没有已退的份额
+                refundedForEntry: 0,
+                record: (reference) =>
+                  deps.repo.recordGatewayRefund({
+                    ledgerEntryId: entry.id,
+                    jobId: entry.jobId,
+                    paymentIntentId: intentId,
+                    amount: toRefund,
+                    reference,
+                  }),
+              });
+            } catch (reconcileError) {
+              // 核对本身抛错（listRefunds 网关故障、差额记录写不成）：
+              // 已退金额不确定，与普通网关错误同口径——标记 uncertain 再
+              // 抛给分录级的兜底告警，下一轮重试
+              uncertain.add(intentId);
+              throw reconcileError;
+            }
+            // 照常走差额分支：本来就不满额的分录（可退余额封顶过的）
+            // 差额记录在这里补上
+            if (reconciled === "recorded" && toRefund < entry.amount) {
+              await recordShortfall(entry, intentId, toRefund);
+            }
+            continue;
+          }
           // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
           // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
           uncertain.add(paymentIntentId);

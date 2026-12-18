@@ -59,6 +59,9 @@ import type {
  * - getRefund 按退款号取退款：refund() 发出的退款按它的 reference 查
  *   得到；网关上没有这个退款号返回 undefined 而不是抛错（手工抄进来的
  *   退款号抄错是正常输入）；状态不筛，非 succeeded 原样交回。
+ * - listRefunds 列出这笔收款意图上的全部退款（#2131）：refund() 发出的
+ *   带 metadata 里的分录 id（ledgerEntryId），网关外退款不带；非
+ *   succeeded 的状态原样交回，筛选由调用方做。
  *
  * Stripe 账号的共享状态没法重置，且幂等键缓存 24 小时：jobId 与
  * idempotencyKey 每条用例随机生成，避免跨用例、跨运行互相污染。
@@ -609,6 +612,114 @@ export function paymentGatewayContract(
         amount: 700,
         status: "pending",
       });
+    });
+
+    // #2131：listRefunds 列出这笔收款意图上的全部退款，幂等键过期后重放
+    // 的核对用。refund() 发出的退款带 metadata 里的分录 id，传 null 的和
+    // 网关外退款没有这个字段；别的收款意图的退款不掺进来。列表顺序两个
+    // 实现不约定（Stripe 按创建时间倒序），按退款号找。
+    it("listRefunds 列出收款意图上的全部退款：平台退款带分录 id、网关外退款不带，其他收款意图的不掺进来", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      await succeed(intent.id);
+      const otherJobId = `job-${crypto.randomUUID()}`;
+      const otherIntent = await gateway.createPaymentIntent({
+        jobId: otherJobId,
+        amount: 5_000,
+      });
+      await succeed(otherIntent.id);
+
+      const ledgerEntryId = `entry-${crypto.randomUUID()}`;
+      const withEntry = await gateway.refund({
+        paymentIntentId: intent.id,
+        amount: 2_000,
+        idempotencyKey: `refund-${crypto.randomUUID()}`,
+        ledgerEntryId,
+      });
+      const withoutEntry = await gateway.refund({
+        paymentIntentId: intent.id,
+        amount: 1_000,
+        idempotencyKey: `refund-${crypto.randomUUID()}`,
+        ledgerEntryId: null,
+      });
+      await gateway.refund({
+        paymentIntentId: otherIntent.id,
+        amount: 500,
+        idempotencyKey: `refund-${crypto.randomUUID()}`,
+        ledgerEntryId: null,
+      });
+      const external = await seedExternalRefund({
+        paymentIntentId: intent.id,
+        amount: 700,
+      });
+
+      const refunds = await gateway.listRefunds(intent.id);
+      expect(refunds).toHaveLength(3);
+      const byId = new Map(refunds.map((refund) => [refund.id, refund]));
+      expect(byId.get(withEntry.reference)).toEqual({
+        id: withEntry.reference,
+        paymentIntentId: intent.id,
+        amount: 2_000,
+        status: "succeeded",
+        ledgerEntryId,
+      });
+      expect(byId.get(withoutEntry.reference)).toEqual({
+        id: withoutEntry.reference,
+        paymentIntentId: intent.id,
+        amount: 1_000,
+        status: "succeeded",
+      });
+      expect(byId.get(withoutEntry.reference)?.ledgerEntryId).toBeUndefined();
+      expect(byId.get(external.id)).toEqual({
+        id: external.id,
+        paymentIntentId: intent.id,
+        amount: 700,
+        status: "succeeded",
+      });
+      // 别的收款意图的退款（500 那笔）不在列表里：toHaveLength(3) 已断言
+    });
+
+    it("listRefunds 没有退款的收款意图返回空数组", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      await succeed(intent.id);
+
+      expect(await gateway.listRefunds(intent.id)).toEqual([]);
+    });
+
+    // 非 succeeded 的退款也在列表里、状态原样交回：对账按
+    // succeeded / pending 求和，failed / canceled 不算，筛选由调用方做，
+    // 这里不筛。sandbox 里造不出这样的退款（测试模式下退款立即成功），
+    // 只有 Fake 的造数入口能造：Stripe 侧运行时跳过这一条，状态透传由
+    // SDK 桩用例覆盖（app/payments/stripe-gateway.test.ts 的
+    // 「listRefunds（离线打桩）」，CI 里跑），空跳不是断言空过。
+    it("listRefunds 非 succeeded 状态原样返回（造数）", async (ctx) => {
+      const seed = seedRefundWithStatus;
+      if (seed === undefined) {
+        ctx.skip("Stripe sandbox 造不出非 succeeded 的退款");
+        // ctx.skip 抛错不再往下走；return 让 TS 收窄后面的 seed
+        return;
+      }
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      await succeed(intent.id);
+
+      const seeded = await seed({
+        paymentIntentId: intent.id,
+        amount: 700,
+        status: "failed",
+      });
+
+      expect(await gateway.listRefunds(intent.id)).toEqual([seeded]);
     });
 
     // #1122：Organization 绑定付款方式（ADR 0010）。建 Customer → 建
