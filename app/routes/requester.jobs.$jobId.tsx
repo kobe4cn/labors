@@ -51,7 +51,14 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
-import type { Assignment, GeoFix, Job, VariationStatus } from "../core/ports";
+import { isTopUpAlreadyPendingError } from "../core/marketplace";
+import type {
+  Assignment,
+  GeoFix,
+  Job,
+  TopUp,
+  VariationStatus,
+} from "../core/ports";
 import type { Cents } from "../core/money";
 import type {
   GatewayRefundRecord,
@@ -815,6 +822,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             ),
           claims: claimViews,
         };
+  // 待补付（#2124，ADR 0018）：open 的单才有——补付期间 Job 仍按旧价
+  // 开放、可抢；Grab 后（row.status 已取 Assignment 的）页面不再显示
+  // 待补付与付款链接，库里留着的 pending Top-up 由到账 / 退款流程照常
+  // 推进。一次 getTopUpsByJobIds 查回（#1101：不按全表逐个查），只挑
+  // Price Change 加价那一笔（ADR 0018：一次只有一笔 pending）。
+  const pendingPriceChangeTopUp =
+    row.status === "open"
+      ? ((await repo.getTopUpsByJobIds([job.id]))
+          .get(job.id)
+          ?.find(
+            (topUp): topUp is Extract<TopUp, { kind: "price_change" }> =>
+              topUp.kind === "price_change" && topUp.status === "pending",
+          ) ?? null)
+      : null;
   return {
     lang,
     title: row.title,
@@ -876,6 +897,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     cancelCallOutFeeCents,
     cancelRefundCents,
     paymentAvailable: isPaymentGatewayAvailable(),
+    // 待补付（#2124）：id 拼付款页链接、newPrice 显示到账后生效的新价格；
+    // 非 open 不查、不下发（null 时页面不渲染区块）。
+    pendingTopUp:
+      pendingPriceChangeTopUp === null
+        ? null
+        : {
+            id: pendingPriceChangeTopUp.id,
+            newPrice: pendingPriceChangeTopUp.newPrice,
+          },
     refund,
     postGrabCancel,
     // 发布时金额（#695 拆 4d-4）：只有 Grab 前取消的单非 null。
@@ -1139,9 +1169,26 @@ export async function action({ request, params }: Route.ActionArgs) {
     try {
       // Organization 名下的单以 onBehalfOf 发到命令层（#767 拆 2+3）；
       // 个人单它是 undefined，行为不变。
-      await commands.changeJobPrice(job.id, parsed.cents, { onBehalfOf });
-      return redirect(`/requester/jobs/${params.jobId}`);
+      const result = await commands.changeJobPrice(job.id, parsed.cents, {
+        onBehalfOf,
+      });
+      // 加价只记待补付（#2041，ADR 0018）：跳付款页的 ?topUp= 分支完成
+      // 补付（#2123、#2124）；降价立即生效，照旧回本页。
+      return result.kind === "topUpPending"
+        ? redirect(
+            `/requester/jobs/${params.jobId}/pay?topUp=${encodeURIComponent(result.topUp.id)}`,
+          )
+        : redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
+      // 已有另一笔待补付（ADR 0018 一次只有一笔）：跳那一笔的付款页继续
+      // 付款，不是 500。Core 记 Top-up、建 PI 之外什么都不写（topUpId 是
+      // 构造函数带上的那一笔），直接跳转即可；放在状态码映射与重读核对
+      // 之前——此时 Job 还是 open，落到下面的核对会被原样抛成 500。
+      if (isTopUpAlreadyPendingError(error)) {
+        return redirect(
+          `/requester/jobs/${params.jobId}/pay?topUp=${encodeURIComponent(error.topUpId)}`,
+        );
+      }
       // 先按状态码回表单字段错误（#1038 决定 B、#867）：未授权 Member
       // 以 Organization 名义加价 403、已授权 Member 超本人上限 400——
       // 命令层抛的是 data(null, { status })（DataWithResponseInit 不是
@@ -1770,6 +1817,7 @@ export default function RequesterJobDetailPage() {
     cancelCallOutFeeCents,
     cancelRefundCents,
     paymentAvailable,
+    pendingTopUp,
     refund,
     postGrabCancel,
     originalAmounts,
@@ -1797,9 +1845,9 @@ export default function RequesterJobDetailPage() {
   const navigation = useNavigation();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
-  // 提交期间禁用改价与取消（已知缺口：扣款发生在 Core 条件写之前，
-  // 并发两次加价会扣两次款，#24）：ConfirmDialog 没有 pending 属性，
-  // 在弹窗外先禁用触发按钮。
+  // 提交期间禁用改价与取消（#24 的并发双扣已由 #1491 / #2041 修掉：
+  // 加价只记待补付、PI 按幂等键建，重复提交不再各扣一次）：
+  // ConfirmDialog 没有 pending 属性，在弹窗外先禁用触发按钮。
   const busy = navigation.state !== "idle";
 
   // 改价的客户端判定（#394）与发布页共用 parsePrice（同一判定、同一
@@ -2183,6 +2231,30 @@ export default function RequesterJobDetailPage() {
               <Button as="link" to={`/requester/jobs/${jobId}/pay`}>
                 {t(lang, "requester.jobDetail.payNow")}
               </Button>
+            </div>
+          )}
+          {/* 待补付（#2124，ADR 0018）：加价只记待补付期间，明细仍是
+             旧价；下方一行「待补付」徽章 + 到账后生效的新价格，再给去
+             付款页的链接（差额与确认都在付款页，这里只放入口）。Top-up
+             applied 后 loader 不再下发，区块消失、只剩新价格；Job 不是
+             open（被 Grab 等）时 loader 也不下发，组件再按状态挡一道——
+             库里留着的 pending 由到账 / 退款流程照常推进，页面不显示。 */}
+          {pendingTopUp !== null && status === "open" && (
+            <div className="mt-3 border-t border-border pt-3 text-sm">
+              <div className="flex items-center justify-between gap-4 py-1.5">
+                <span className="inline-flex items-center whitespace-nowrap rounded-full bg-warning-soft px-2.5 py-1 text-[13px] font-semibold text-warning">
+                  {t(lang, "requester.jobDetail.topUp.pendingBadge")}
+                </span>
+                <Money cents={pendingTopUp.newPrice} lang={lang} />
+              </div>
+              <div className="mt-2">
+                <Button
+                  as="link"
+                  to={`/requester/jobs/${jobId}/pay?topUp=${encodeURIComponent(pendingTopUp.id)}`}
+                >
+                  {t(lang, "requester.jobDetail.topUp.payLink")}
+                </Button>
+              </div>
             </div>
           )}
           {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写两行
@@ -2670,7 +2742,9 @@ export default function RequesterJobDetailPage() {
                 没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */}
             <div className="grid gap-4 sm:grid-cols-2">
               {acceptance.beforePhotoSrcs.length > 0 && (
-                <section>
+                <section
+                  aria-label={t(lang, "requester.jobDetail.acceptance.before")}
+                >
                   <h3 className="text-sm font-medium">
                     {t(lang, "requester.jobDetail.acceptance.before")}
                   </h3>
@@ -2699,7 +2773,9 @@ export default function RequesterJobDetailPage() {
                   />
                 </section>
               )}
-              <section>
+              <section
+                aria-label={t(lang, "requester.jobDetail.acceptance.after")}
+              >
                 <h3 className="text-sm font-medium">
                   {t(lang, "requester.jobDetail.acceptance.after")}
                 </h3>

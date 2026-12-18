@@ -2664,6 +2664,98 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", otherJob.id);
   });
 
+  // 详情页待补付（#2124，#1988 拆 2/3，ADR 0018）：UI 加价走不到 pending
+  // Top-up（生产构建不连 Stripe，加价被网关开关拦下，见上一条 #2123），
+  // 夹具直写库造 pending Top-up 并补写 intent。pending 时价格明细仍是旧
+  // 价，下方「Top-up pending」徽章 + 新价格 + 去付款页的链接；到账
+  // （confirmTopUp，与 webhook 同一命令）后只剩新价格；Job 被 Grab 后
+  // 即使库里还留着 pending 也不显示。否定断言前先断言价格元素唯一。
+  test("详情页待补付：pending 显示旧价、徽章、新价格与付款链接，到账后只显示新价格，被 Grab 后不显示（#2124）", async () => {
+    const page = requesterPage!;
+    // 取消确认框（关着）里也有一行 Job price，只数可见的那一个。
+    const jobPrice = () =>
+      page
+        .getByText("Job price", { exact: true })
+        .filter({ visible: true })
+        .locator("..");
+
+    // pending：旧价 NZ$120.00 仍在明细里，徽章旁是新价格 NZ$150.00，
+    // 链接指向这笔 Top-up 的付款页，点进去是补付分支。
+    const job = await publishE2eJob("requester-1", "E2E top-up detail job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    const intentId = `pi_e2etopupdetail${Date.now()}`;
+    await repo.setTopUpPaymentIntent(topUp.id, intentId);
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$120.00");
+    const badge = page.getByText("Top-up pending", { exact: true });
+    await expect(badge).toBeVisible();
+    await expect(badge.locator("..")).toContainText("NZ$150.00");
+    const payLink = page.getByRole("link", { name: "Pay the top-up" });
+    await expect(payLink).toHaveAttribute(
+      "href",
+      `/requester/jobs/${job.id}/pay?topUp=${topUp.id}`,
+    );
+    await payLink.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/requester/jobs/${job.id}/pay\\?topUp=${topUp.id}$`),
+    );
+    await expect(
+      page.getByRole("heading", { name: "Pay the top-up" }),
+    ).toBeVisible();
+
+    // 到账：Job 改成 NZ$150.00，徽章与付款链接都不在。
+    await marketplace().confirmTopUp(topUp.id, intentId);
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$150.00");
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+
+    // Job 不是 open：另一张单留着 pending Top-up 后被 Grab，详情页不显示
+    // 待补付与付款链接。
+    const grabbedJob = await publishE2eJob(
+      "requester-1",
+      "E2E top-up grabbed job",
+    );
+    await repo.savePendingTopUp({
+      jobId: grabbedJob.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    const grabber = await repo.createUser({
+      phone: "+64210000084",
+      role: "worker",
+    });
+    await grab(grabber.id, grabbedJob.id);
+    await page.goto(`/requester/jobs/${grabbedJob.id}`);
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .getByText("Worker assigned", { exact: true }),
+    ).toBeVisible();
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$120.00");
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+  });
+
   // Grab 后取消（#632 / #782 / #784 / #893）：#784 起取消入口在 Assignment
   // 处于 grabbed / checkedIn 时也显示，这里走真实 UI（按钮 → 确认框 →
   // 提交）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
@@ -6869,14 +6961,11 @@ test.describe.serial("主链路", () => {
     //    run.ts 放宽后的 10 不是默认 3——上限按 tierForWorker 顺带带回
     //    的当前档规则算（#1160 起「我的」页只读一次 Tier 规则），丢了
     //    规则会回落默认 3，这条断言就红。行定位写法同 #489 用例的 stat。
-    const tierCard = page
-      .getByRole("heading", { level: 2, name: "Tier", exact: true })
-      .locator("xpath=..");
+    const tierCard = page.getByRole("region", { name: "Tier", exact: true });
+    // dd 在 Playwright 里不能按可访问名称取（definition 角色禁止命名），
+    // 按「直接子 dt 整串等于标签」的那一行取它的 dd。
     const stat = (label: string) =>
-      tierCard
-        .getByText(label, { exact: true })
-        .locator("xpath=..")
-        .locator("dd");
+      tierCard.locator(`div:has(> dt:text-is("${label}")) > dd`);
     await expect(stat("Current tier")).toHaveText("Newcomer");
     await expect(stat("Concurrent job limit")).toHaveText("10");
   });
@@ -7147,9 +7236,11 @@ test.describe.serial("主链路", () => {
   // 数据隔离：e2e 清库不清 credential_types（PRESERVED_TABLES，#492 预置
   // 只在迁移里），id 带 Date.now 后缀，并以 test- 开头：复用库也是 Vitest
   // 的测试库，postgres-repository.test.ts 的预置断言按 test- 前缀过滤残留
-  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，不需要恢复——
-  // 发布页（#500）会把这个列表整个渲染出来，它的计数按 value 过滤
-  // test- 前缀。排序断言只比五个预置类型的相对顺序，
+  // 行，非 test- 前缀的残留会让它失败。本用例不在收尾删行：e2e/run.ts
+  // 复用库清表时删掉 credential_types 里 test- 前缀的行（同时覆盖 Vitest
+  // 契约测试的残留，#1079），临时库每次新建，所以残留活不过一轮。同一轮
+  // 内发布页（#500）的计数另按 value 过滤 test- 前缀。
+  // 排序断言只比五个预置类型的相对顺序，
   // 不锁绝对行号（复用库里可能有历史残留行）。
   test("Operator 维护 Credential 类型：预置列表、新增、停用 / 启用、重复 id 报错（#493）", async () => {
     const suffix = Date.now().toString(36);
@@ -7629,12 +7720,14 @@ test.describe.serial("主链路", () => {
 
     // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
     // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。
-    const beforeSection = page
-      .getByRole("heading", { name: "Before start" })
-      .locator("xpath=ancestor::section[1]");
-    const afterSection = page
-      .getByRole("heading", { name: "After completion" })
-      .locator("xpath=ancestor::section[1]");
+    const beforeSection = page.getByRole("region", {
+      name: "Before start",
+      exact: true,
+    });
+    const afterSection = page.getByRole("region", {
+      name: "After completion",
+      exact: true,
+    });
     const originalViewport = page.viewportSize();
     await page.setViewportSize({ width: 1280, height: 900 });
     try {
@@ -8536,14 +8629,18 @@ test.describe.serial("主链路", () => {
     // 被打回的徽章是「Sent back」（#1259，原 Rejected）。
     await expectJobStatus(page, disputeJobId, "Sent back");
 
-    // #1174：打回一次后 Worker 详情页时间线 6 个节点，「被打回」（done 带
-    // 时间）插在凭证步之前；还没有「已转交运营裁决」。
+    // #1174 / #1288：打回一次后 Worker 详情页时间线 7 个节点，按时间先后
+    // 是凭证 →「被打回」（done 带时间）→「返工待提交」（current）；还没有
+    //「已转交运营裁决」。
     const worker = workerPage!;
     await worker.goto(`/worker/assignments/${assignment.id}`);
     const items = worker.locator("ol li");
-    await expect(items).toHaveCount(6);
-    await expect(items.nth(2)).toContainText("Sent back");
-    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+    await expect(items).toHaveCount(7);
+    await expect(items.nth(2)).toContainText("Evidence submitted");
+    await expect(items.nth(4)).toContainText("Rework pending");
+    await expect(items.nth(4)).toHaveAttribute("aria-current", "step");
+    await expect(items.nth(3)).toContainText("Sent back");
+    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await expect(
@@ -8567,22 +8664,24 @@ test.describe.serial("主链路", () => {
     await rejectOnce("requester-1", assignment.id);
     await expectJobStatus(page, disputeJobId, "In dispute");
 
-    // #1174：第二次打回直接进 Dispute 后时间线 7 个节点，「被打回」之后
-    // 紧跟「已转交运营裁决」，两个都 done 带时间（disputedAt 与第二次
-    // rejectedAt 同一时刻）。
+    // #1174 / #1288：第二次打回直接进 Dispute 后时间线 8 个节点：重交的
+    // 凭证 →「被打回」→「已转交运营裁决」（都 done 带时间，disputedAt 与
+    // 第二次 rejectedAt 同一时刻）→「Dispute 中」（current），「已验收」
+    // 不再是 current。
     await worker.reload();
-    await expect(items).toHaveCount(7);
-    await expect(items.nth(2)).toContainText("Sent back");
-    await expect(items.nth(3)).toContainText(
+    await expect(items).toHaveCount(8);
+    await expect(items.nth(2)).toContainText("Evidence submitted");
+    await expect(items.nth(3)).toContainText("Sent back");
+    await expect(items.nth(4)).toContainText(
       "Referred to Operator for a decision",
     );
-    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
+    await expect(items.nth(4).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
-    // 原 5 个节点的 state 判法不变：disputed 的凭证步 done（重交过的那张）。
-    await expect(items.nth(4)).toContainText("Evidence submitted");
-    await expect(items.nth(5)).toContainText("Accepted");
+    await expect(items.nth(5)).toContainText("In dispute");
     await expect(items.nth(5)).toHaveAttribute("aria-current", "step");
+    await expect(items.nth(6)).toContainText("Accepted");
+    await expect(items.nth(6)).not.toHaveAttribute("aria-current", "step");
 
     // #1214：disputed（还没有 Dispute 记录）显示裁决状态卡「等待 Operator
     // 裁决」，不提前露出「终局」，发起 Dispute 表单消失（与裁决卡互斥）。
@@ -9720,15 +9819,15 @@ test.describe.serial("主链路", () => {
     //「待转账」，「实付合计」是 NZ$0.00。两处各断言各的格：数值抄错一处
     // 就对不上另一处。标签与金额是每行 <p> 的头尾两个直接子 span：金额
     // 那个里面 <Money> 还有一层 span，`span:first-child` 会连它一起匹配
-    //（6 个元素），所以按 XPath 取直接子元素。
+    //（6 个元素），所以用 `:scope >` 只取直接子元素。
     const drawerTotals = drawer.locator("p").filter({ hasText: /^Total/ });
     await expect(drawerTotals).toHaveCount(3);
-    await expect(drawerTotals.locator("xpath=span[1]")).toHaveText([
+    await expect(drawerTotals.locator(":scope > span:first-child")).toHaveText([
       "Total paid",
       "Total pending transfer",
       "Total failed",
     ]);
-    await expect(drawerTotals.locator("xpath=span[last()]")).toHaveText([
+    await expect(drawerTotals.locator(":scope > span:last-child")).toHaveText([
       "NZ$0.00",
       "NZ$107.66",
       "NZ$0.00",
@@ -10604,8 +10703,7 @@ test.describe.serial("主链路", () => {
     // #651 起页面有两张表单、两个「Save」按钮：从「Service area」卡片
     // 所在的 form 圈出资料表单自己的保存按钮。
     const profileSave = page
-      .getByRole("heading", { name: "Service area", exact: true })
-      .locator("xpath=ancestor::form")
+      .getByRole("form", { name: "Service area", exact: true })
       .getByRole("button", { name: "Save", exact: true });
     for (let i = 1; i < 15; i++) {
       await categories.nth(i).uncheck();
@@ -10652,17 +10750,12 @@ test.describe.serial("主链路", () => {
     await login(page, WORKER_PHONE, "/worker/me");
     await page.goto("/worker/me");
 
-    // 卡片从自己的标题圈出来：三个输入框初始为空（种子资料没设偏好）。
-    const smsCard = page
-      .getByRole("heading", { name: "Text alerts", exact: true })
-      .locator("xpath=..");
-    const quietStart = smsCard.getByLabel("Quiet hours start");
-    const quietEnd = smsCard.getByLabel("Quiet hours end");
-    const dailyLimit = smsCard.getByLabel("Daily text limit");
-    const smsSave = page
-      .getByRole("heading", { name: "Text alerts", exact: true })
-      .locator("xpath=ancestor::form")
-      .getByRole("button", { name: "Save", exact: true });
+    // 按表单的可访问名称圈出卡片：三个输入框初始为空（种子资料没设偏好）。
+    const smsForm = page.getByRole("form", { name: "Text alerts", exact: true });
+    const quietStart = smsForm.getByLabel("Quiet hours start");
+    const quietEnd = smsForm.getByLabel("Quiet hours end");
+    const dailyLimit = smsForm.getByLabel("Daily text limit");
+    const smsSave = smsForm.getByRole("button", { name: "Save", exact: true });
     await expect(quietStart).toHaveValue("");
     await expect(quietEnd).toHaveValue("");
     await expect(dailyLimit).toHaveValue("");
@@ -10693,8 +10786,7 @@ test.describe.serial("主链路", () => {
     const radius = page.getByLabel("Service radius (km)");
     await radius.fill("30");
     await page
-      .getByRole("heading", { name: "Service area", exact: true })
-      .locator("xpath=ancestor::form")
+      .getByRole("form", { name: "Service area", exact: true })
       .getByRole("button", { name: "Save", exact: true })
       .click();
     await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
@@ -10944,11 +11036,10 @@ test.describe.serial("主链路", () => {
     await page.goto("/worker/me");
 
     // 卡片从自己的标题圈出来。
-    const heading = page.getByRole("heading", {
+    const form = page.getByRole("form", {
       name: "Bank account for payouts",
       exact: true,
     });
-    const form = heading.locator("xpath=ancestor::form");
     const accountName = form.getByLabel("Account name", { exact: true });
     const accountNumber = form.getByLabel("Bank account number", {
       exact: true,
@@ -10976,7 +11067,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Bank account saved.")).toBeVisible();
     await expect(mask).toHaveCount(1);
     await expect(
-      heading.locator("xpath=..").getByText("Test Worker", { exact: true }),
+      form.getByText("Test Worker", { exact: true }),
     ).toBeVisible();
     await expect(accountNumber).toHaveValue("");
     // 完整账号的数字段不进页面：上面的可见断言等到 action 完成并重新
@@ -11052,7 +11143,10 @@ test.describe.serial("主链路", () => {
       name: "Bank account for payouts",
       exact: true,
     });
-    const form = heading.locator("xpath=ancestor::form");
+    const form = page.getByRole("form", {
+      name: "Bank account for payouts",
+      exact: true,
+    });
     const accountName = form.getByLabel("Account name", { exact: true });
     const accountNumber = form.getByLabel("Bank account number", {
       exact: true,
@@ -11113,11 +11207,10 @@ test.describe.serial("主链路", () => {
     try {
       const noJs = await noJsContext.newPage();
       await noJs.goto("/worker/me");
-      const noJsHeading = noJs.getByRole("heading", {
+      const noJsForm = noJs.getByRole("form", {
         name: "Bank account for payouts",
         exact: true,
       });
-      const noJsForm = noJsHeading.locator("xpath=ancestor::form");
       const noJsName = noJsForm.getByLabel("Account name", {
         exact: true,
       });
@@ -11180,7 +11273,10 @@ test.describe.serial("主链路", () => {
     await expect(zhHeading).toBeVisible();
     try {
       await page.setViewportSize({ width: 390, height: 844 });
-      const zhForm = zhHeading.locator("xpath=ancestor::form");
+      const zhForm = page.getByRole("form", {
+        name: "收款银行账户",
+        exact: true,
+      });
       const zhName = zhForm.getByLabel("收款户名", { exact: true });
       const zhNumber = zhForm.getByLabel("银行账号", { exact: true });
       const zhSave = zhForm.getByRole("button", { name: "保存", exact: true });
@@ -11234,11 +11330,10 @@ test.describe.serial("主链路", () => {
       .click();
     await expect(page).toHaveURL(/\/worker\/me$/);
 
-    const heading = page.getByRole("heading", {
+    const form = page.getByRole("form", {
       name: "Bank account for payouts",
       exact: true,
     });
-    const form = heading.locator("xpath=ancestor::form");
     const accountName = form.getByLabel("Account name", { exact: true });
     const accountNumber = form.getByLabel("Bank account number", {
       exact: true,
@@ -11323,7 +11418,10 @@ test.describe.serial("主链路", () => {
     });
     await expect(zhHeading).toBeVisible();
     try {
-      const zhForm = zhHeading.locator("xpath=ancestor::form");
+      const zhForm = page.getByRole("form", {
+        name: "收款银行账户",
+        exact: true,
+      });
       const zhName = zhForm.getByLabel("收款户名", { exact: true });
       const zhNumber = zhForm.getByLabel("银行账号", { exact: true });
       const zhSave = zhForm.getByRole("button", { name: "保存", exact: true });
@@ -11349,7 +11447,7 @@ test.describe.serial("主链路", () => {
       // 切回英文：后面的用例（#761 等）还在断言英文文案。
       await switchLang(page, "en", "/worker/me");
     }
-    await expect(heading).toBeVisible();
+    await expect(form).toBeVisible();
   });
 
   // #761（Credential 11b/11，「我的」页的「我的 Credential」链接与提醒
@@ -11401,17 +11499,17 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     await page.goto("/worker/me");
 
-    // 卡片标题 h2 是「Tier」，资料表单的三个 h2 不含这个词；从标题上
-    // 到卡片容器再断言内容，避免整页文本误命中。
-    const tierCard = page
-      .getByRole("heading", { name: "Tier", exact: true })
-      .locator("xpath=..");
+    // 卡片外层 section 的可访问名称是「Tier」，按 region 圈出卡片再断言
+    // 内容，避免整页文本误命中。
+    const tierCard = page.getByRole("region", { name: "Tier", exact: true });
     await expect(tierCard).toContainText("Current tier");
     await expect(tierCard).toContainText("Newcomer");
     // 统计行的值按标签定位（已完成单数等多处都是「1」，整卡按文本找
     // 会命中多个元素）。
+    // dd 在 Playwright 里不能按可访问名称取（definition 角色禁止命名），
+    // 按「直接子 dt 整串等于标签」的那一行取它的 dd。
     const stat = (label: string) =>
-      tierCard.getByText(label, { exact: true }).locator("xpath=..").locator("dd");
+      tierCard.locator(`div:has(> dt:text-is("${label}")) > dd`);
     await expect(stat("Completed jobs")).toHaveText("1");
     await expect(stat("Average rating")).toHaveText("No ratings yet");
     await expect(stat("Number of ratings")).toHaveText("0");
@@ -12475,8 +12573,8 @@ test.describe.serial("主链路", () => {
   // 收入页锁定中），排在 #686 收入页用例（写死锁定金额）之后才不改坏它。
   // Category 用 delivery：#384 用例已把 worker-1 的可见 Category 改成只剩
   // delivery（半径 15km），默认类目的单它抢不到；送货单的时间线只是第 2
-  // 个节点换成「Picked up」，打回节点同样插在凭证步之前，节点数与普通单
-  // 一致（#1174）。时间线排序不在本票做（并到 #1288）；用词已统一成
+  // 个节点换成「Picked up」，打回节点同样按时间先后插在凭证步之后，节点数与普通单
+  // 一致（#1174）。时间线排序已按 #1288 改成凭证 → 被打回 → 返工待提交；用词已统一成
   //「Sent back / 被打回」（#1259）：下面断言 h1 里的徽章与时间线节点同词，
   // 整页不再出现「Rejected / 已拒绝」。
   test("打回的工人侧：通知直达详情、打回理由与照片、时间线，390 宽 en/zh 截图（#1177）", async () => {
@@ -12515,8 +12613,8 @@ test.describe.serial("主链路", () => {
     // 点开直达 Assignment 详情（先标记已读再 303 跳转）。
     await expect(worker).toHaveURL(`/worker/assignments/${assignment.id}`);
 
-    // 详情页：打回理由卡片 + 打回照片真加载 + 时间线 6 个节点，「被打回」
-    // 插在凭证步之前、带时间（写法照 #1173 / #1174 用例）。
+    // 详情页：打回理由卡片 + 打回照片真加载 + 时间线 7 个节点，「被打回」
+    // 按时间先后排在凭证步之后、带时间，再是「返工待提交」（#1288）。
     await expect(
       worker.getByRole("heading", { name: "Rejection reason" }),
     ).toBeVisible();
@@ -12529,11 +12627,12 @@ test.describe.serial("主链路", () => {
       )
       .toBeGreaterThan(0);
     const items = worker.locator("ol li");
-    await expect(items).toHaveCount(6);
-    await expect(items.nth(2)).toContainText("Sent back");
-    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+    await expect(items).toHaveCount(7);
+    await expect(items.nth(3)).toContainText("Sent back");
+    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
+    await expect(items.nth(4)).toContainText("Rework pending");
 
     // 徽章与时间线节点同词（#1259）：h1 里的徽章是「Sent back」（限定在
     // h1 里，不和时间线节点互相命中），先断言它恰好一个，再断言整页没有
@@ -12583,9 +12682,10 @@ test.describe.serial("主链路", () => {
           zhPhoto.evaluate((el) => (el as HTMLImageElement).naturalWidth),
         )
         .toBeGreaterThan(0);
-      await expect(items).toHaveCount(6);
-      await expect(items.nth(2)).toContainText("被打回");
-      await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+      await expect(items).toHaveCount(7);
+      await expect(items.nth(4)).toContainText("返工待提交");
+      await expect(items.nth(3)).toContainText("被打回");
+      await expect(items.nth(3).locator("p").nth(1)).toHaveText(
         /^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}$/,
       );
       // 徽章同词（#1259）：h1 里恰好一个「被打回」，整页没有「已拒绝」。
@@ -12640,21 +12740,23 @@ test.describe.serial("主链路", () => {
       }),
     ).toHaveCount(1);
 
-    // 时间线 7 个节点：第 4 个是「已转交运营裁决」，done 带时间；en 与
+    // 时间线 8 个节点（#1288 按时间先后）：凭证 → 被打回 → 第 5 个是
+    //「已转交运营裁决」，done 带时间 → 第 6 个「Dispute 中」current；en 与
     // zh-CN 各断一次（验收标准写的是中文标签）。
     await worker.goto(`/worker/assignments/${assignment.id}`);
-    await expect(items).toHaveCount(7);
-    await expect(items.nth(3)).toContainText(
+    await expect(items).toHaveCount(8);
+    await expect(items.nth(4)).toContainText(
       "Referred to Operator for a decision",
     );
-    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
+    await expect(items.nth(4).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await switchLang(worker, "zh-CN", `/worker/assignments/${assignment.id}`);
-    await expect(items).toHaveCount(7);
-    await expect(items.nth(3)).toContainText("已转交运营裁决");
+    await expect(items).toHaveCount(8);
+    await expect(items.nth(4)).toContainText("已转交运营裁决");
+    await expect(items.nth(5)).toContainText("Dispute 中");
     await switchLang(worker, "en", `/worker/assignments/${assignment.id}`);
-    await expect(items.nth(2)).toContainText("Sent back");
+    await expect(items.nth(3)).toContainText("Sent back");
   });
   // 现场拍照输入（#411）：可见拍照 input 带 capture="environment" +
   // accept="image/*"；分两次各拍 1 张累加成 2 张（「Photos taken: 2
@@ -13128,10 +13230,10 @@ test.describe.serial("主链路", () => {
       await expect(drawer).toBeVisible();
       const drawerTotals = drawer.locator("p").filter({ hasText: /^Total/ });
       await expect(drawerTotals).toHaveCount(3);
-      await expect(drawerTotals.locator("xpath=span[1]")).toHaveText(
+      await expect(drawerTotals.locator(":scope > span:first-child")).toHaveText(
         totalLabels,
       );
-      await expect(drawerTotals.locator("xpath=span[last()]")).toHaveText(amounts);
+      await expect(drawerTotals.locator(":scope > span:last-child")).toHaveText(amounts);
       await page.keyboard.press("Escape");
       await expect(drawer).toBeHidden();
     }
@@ -15885,9 +15987,7 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
 
     const sectionOf = (name: string) =>
-      requester
-        .getByRole("heading", { name, exact: true })
-        .locator("xpath=ancestor::section[1]");
+      requester.getByRole("region", { name, exact: true });
     const expectRows = async (labels: {
       before: string;
       after: string;
@@ -16585,10 +16685,14 @@ test.describe.serial("主链路", () => {
     await expect(dropoffRow.locator("span")).toHaveText(
       "128 Ponsonby Road, Ponsonby, Auckland, 1011",
     );
-    // 两行在同一张卡里（地址卡唯一）。
-    await expect(
-      pickupRow.locator("xpath=..").locator("p"),
-    ).toHaveCount(2);
+    // 两行在同一张卡里（地址卡唯一）：卡片是两行相邻的直接父元素，地址卡
+    // 没有标题、不进可访问性树，按结构定位（#847 去掉 xpath 上溯）。
+    const addressCard = requester
+      .locator(":has(> p + p)")
+      .filter({ has: pickupRow })
+      .filter({ has: dropoffRow });
+    await expect(addressCard).toHaveCount(1);
+    await expect(addressCard.locator("p")).toHaveCount(2);
 
     // 坐标不下发：HTML 与 .data 都没有坐标字段名，也没有该 Job 的坐标值。
     // 先从库读回确认补的四个坐标都写进去了（#1912）：这是否定断言的

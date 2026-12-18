@@ -8057,6 +8057,13 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       onBehalfOf: org.id,
     });
     expect(escalated.status).toBe("disputed");
+
+    // 终裁留痕记实际操作的 Member 的 user id，不是 orgId（#1349，ADR 0007）
+    const record = await disputes.get(assignment.id);
+    expect(record).toBeDefined();
+    expect(record?.escalatedBy).toBe(userB.id);
+    expect(record?.escalatedBy).not.toBe(org.id);
+    expect(record?.escalatedAt).toBeDefined();
   });
 
   it("不是 Member 的 requester 带 onBehalfOf 一律 403；未接 Organizations 的两参 commandsFor，以 Organization 名义的操作和组织管理一律 403（AC2、#9）", async () => {

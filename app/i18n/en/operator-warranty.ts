@@ -80,8 +80,13 @@ export default {
   "operator.warranty.dispute.description": "Claim description",
   "operator.warranty.dispute.worker": "Original Worker",
   "operator.warranty.dispute.status": "Claim status",
-  // claimStatusLabelKey only covers refused / timedOut / reassigned; other
-  // statuses fall back to this instead of showing nothing.
+  // Shown once a confirmed refund ruling has moved the Claim to guaranteed
+  // (#2109); same wording as requester.jobDetail.warranty.status.guaranteed.
+  "operator.warranty.dispute.claimStatus.guaranteed":
+    "Refunded under the Guarantee",
+  // claimStatusLabelKey only covers refused / timedOut / reassigned (plus
+  // guaranteed above); other statuses fall back to this instead of showing
+  // nothing.
   "operator.warranty.dispute.statusFallback": "Other status",
   "operator.warranty.dispute.statement": "Dispute statement",
   "operator.warranty.dispute.photos": "Photos",
@@ -116,6 +121,13 @@ export default {
     "Choose one of the ruling options.",
   "operator.warranty.dispute.verdict.form.error.conflict":
     "This dispute has already been ruled on or resolved. Reload the page to see the current state.",
+  // Finance confirmation on the evidence page (#2138): only a finance
+  // operator other than the submitter sees the button. Wording follows
+  // operator.disputeEvidence.confirm.*.
+  "operator.warranty.dispute.verdict.confirm.button": "Confirm ruling",
+  "operator.warranty.dispute.verdict.confirm.saving": "Confirming",
+  "operator.warranty.dispute.verdict.confirm.selfSubmitted":
+    "A ruling you submitted must be confirmed by another finance operator.",
   // Link from the Claim detail page to this evidence page (#2026).
   "operator.warranty.detail.viewDispute": "View dispute",
 };

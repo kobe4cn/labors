@@ -508,12 +508,13 @@ export interface Commands {
     input: { kind: "refund" | "reject"; amount?: unknown },
   ): Promise<WarrantyDispute>;
   /**
-   * 财务 Operator 确认质保期 Dispute 的裁决（#1337 拆 4c-1）：确认即
-   * 结案，只写 confirmedBy / resolvedAt、不改 Claim 状态、不写账本。
-   * 只有财务能调（ADR 0006）；四眼原则在 core 门面与存储层自己判断，
-   * 同一人（含提交人不明的记录）确认抛 core 的
-   * DisputeSelfConfirmationError 原样透传，没提交 / 已结案 / refund
-   * 裁决抛 WarrantyDisputeConfirmStateError 原样透传。
+   * 财务 Operator 确认质保期 Dispute 的裁决（#1337 拆 4c；入口是证据页，
+   * #2138）：确认即结案。驳回只写 confirmedBy / resolvedAt；退款在同一
+   * 原子写入里把 Claim 改成 guaranteed、写两条 Guarantee 账（GUARANTEE →
+   * REQUESTER、RECOVERY:<worker> → GUARANTEE）。只有财务能调（ADR
+   * 0006）；四眼原则在 core 门面与存储层自己判断，同一人（含提交人不明
+   * 的记录）确认抛 core 的 DisputeSelfConfirmationError 原样透传，没提交
+   * / 已结案抛 WarrantyDisputeConfirmStateError 原样透传。
    */
   confirmWarrantyDisputeVerdict(claimId: string): Promise<WarrantyDispute>;
   /**
@@ -1500,11 +1501,14 @@ export function commandsFor(
     },
     async escalateDispute(assignmentId, opts) {
       // #549：返工提交证据后只有 Requester 能交终裁（可 Organization 代发，
-      // 名下 Job 的 requesterId 是 orgId，与 requesterIdFor 的结果对得上）
+      // 名下 Job 的 requesterId 是 orgId，与 requesterIdFor 的结果对得上）。
+      // 留痕记实际操作的会话用户（#1349，ADR 0007）：以 Organization 名义
+      // 操作时是 Member 的 user id，不是 orgId。
       denyIfNot("requester");
       return denyIfNoDisputes().escalate(
         await requesterIdFor(opts),
         assignmentId,
+        user.id,
       );
     },
     async grab(jobId, opts) {

@@ -22,6 +22,7 @@ import {
 } from "../core/additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
+import { refundedByIntent } from "../core/refund-ledger";
 import { PayoutLineAlreadySettledError } from "../core/payout-result";
 import type {
   NewRecoveryAction,
@@ -552,18 +553,16 @@ function ledgerEntryFromRow(row: LedgerRow): LedgerEntry {
 }
 
 function additionalBonusFromRow(row: AdditionalBonusRow): AdditionalBonus {
-  const bonus: AdditionalBonus = {
+  return {
     id: row.id,
     workerId: row.workerId,
     amount: row.amount,
     reason: row.reason,
     operatorId: row.operatorId,
     at: row.createdAt,
+    // 列可空：旧行和不带键写入的读出 null，属性总在（#1281）。
+    idempotencyKey: row.idempotencyKey,
   };
-  // 列可空：null 时省略属性，与 fake 的不带键记录一致（契约的
-  // toEqual 忽略 undefined 不忽略 null，写法同 ledgerEntryFromRow）。
-  if (row.idempotencyKey !== null) bonus.idempotencyKey = row.idempotencyKey;
-  return bonus;
 }
 
 function recoveryActionFromRow(row: RecoveryActionRow): RecoveryAction {
@@ -739,7 +738,7 @@ function payoutLineResultFromRow(row: PayoutLineResultRow): PayoutLineResult {
     at: row.at,
   };
   // 列可空：null 时省略属性，与 fake 的不带键记录一致（写法同
-  // additionalBonusFromRow）。
+  // ledgerEntryFromRow）。
   if (row.bankReference !== null) result.bankReference = row.bankReference;
   if (row.reason !== null) result.reason = row.reason;
   return result;
@@ -1862,7 +1861,7 @@ export class PostgresRepository implements Repository {
     jobIds: readonly string[],
   ): Promise<Map<string, JobFundingSource[]>> {
     // 同 getTopUpsByJobIds（#325 / #1101）：非法 id 先滤掉再去重，整理后
-    // 为空直接返回空 Map、不发 SQL。固定 4 条查询，不按 Job 循环。
+    // 为空直接返回空 Map、不发 SQL。固定 5 条查询，不按 Job 循环。
     const plausible = plausibleIds(jobIds);
     if (plausible.length === 0) {
       return new Map();
@@ -1870,7 +1869,7 @@ export class PostgresRepository implements Repository {
     // 首次付款只认 succeeded 且落了 PI 的（PI 是空的不算资金来源）；
     // Top-up 只认 applied 且落了 PI 的（pending 没收到钱、void 不生效、
     // refunded 的钱已退回，都不能再往上退）。
-    const [paymentRows, topUpRows, refundRows, partRows] = await Promise.all([
+    const [paymentRows, topUpRows, refundRows, partRows, eventRows] = await Promise.all([
       this.db
         .select()
         .from(schema.jobPayments)
@@ -1902,16 +1901,50 @@ export class PostgresRepository implements Repository {
         .select()
         .from(schema.gatewayRefundParts)
         .where(inArray(schema.gatewayRefundParts.jobId, plausible)),
+      // 这些 Job 的资金来源 PI 上的退款事件（#2129）。退款号是否落过库
+      // 在同一条 SQL 里用 EXISTS 全表判断（reference 不按 Job 筛），与
+      // 派发规则、内存 fake 同口径；PI 范围用子查询圈定，不先查来源再查
+      // 事件，查库次数不变。
+      this.db
+        .select({
+          refundId: schema.gatewayRefundEvents.refundId,
+          paymentIntentId: schema.gatewayRefundEvents.paymentIntentId,
+          amount: schema.gatewayRefundEvents.amount,
+          origin: schema.gatewayRefundEvents.origin,
+          status: schema.gatewayRefundEvents.status,
+          recorded: sql<boolean>`(exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.reference} = ${schema.gatewayRefundEvents.refundId}) or exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.reference} = ${schema.gatewayRefundEvents.refundId}))`,
+        })
+        .from(schema.gatewayRefundEvents)
+        .where(
+          or(
+            inArray(
+              schema.gatewayRefundEvents.paymentIntentId,
+              this.db
+                .select({ paymentIntentId: schema.jobPayments.paymentIntentId })
+                .from(schema.jobPayments)
+                .where(inArray(schema.jobPayments.jobId, plausible)),
+            ),
+            inArray(
+              schema.gatewayRefundEvents.paymentIntentId,
+              this.db
+                .select({ paymentIntentId: schema.topUps.paymentIntentId })
+                .from(schema.topUps)
+                .where(inArray(schema.topUps.jobId, plausible)),
+            ),
+          ),
+        ),
     ]);
-    // 已退金额按 PI 汇总：两张表都只记「这笔 PI 退了多少」，一个 PI 可
-    // 以两边都有（一条分录封顶后退一部分、拆分退剩下的，#1036、#2042）。
-    const refundedByPi = new Map<string, number>();
-    for (const row of [...refundRows, ...partRows]) {
-      refundedByPi.set(
-        row.paymentIntentId,
-        (refundedByPi.get(row.paymentIntentId) ?? 0) + row.amount,
-      );
-    }
+    // 已退金额按 PI 汇总，口径见 refund-ledger.ts（#2129）：两张表都只记
+    // 「这笔 PI 退了多少」，一个 PI 可以两边都有（一条分录封顶后退一部
+    // 分、拆分退剩下的，#1036、#2042），再按退款事件调整。
+    const recordedRefundIds = new Set(
+      eventRows.filter((row) => row.recorded).map((row) => row.refundId),
+    );
+    const refundedByPi = refundedByIntent(
+      [...refundRows, ...partRows],
+      eventRows,
+      (refundId) => recordedRefundIds.has(refundId),
+    );
     const grouped = new Map<string, JobFundingSource[]>();
     const push = (jobId: string, source: JobFundingSource) => {
       const list = grouped.get(jobId);

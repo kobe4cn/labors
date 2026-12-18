@@ -337,6 +337,8 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
         reason: text,
         operatorId,
         at: ctx.clock.now(),
+        // 暂不带键，行为同 #1222 之前；#1282 换成表单传来的真实幂等键。
+        idempotencyKey: null,
       });
       return bonus;
     },

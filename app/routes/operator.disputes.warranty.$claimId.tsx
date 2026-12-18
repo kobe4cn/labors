@@ -6,7 +6,9 @@
 // Dispute 的说明、照片与发起时间；已结案的 Dispute 也能打开；页面末尾
 // 是裁决状态区块（#2106：待裁 / 待财务确认 / 已结案），待裁时区块后出
 // 裁决表单：普通运营与财务都能提交「退款（填金额）」或「驳回」，提交
-// 只留痕、不写账本（ADR 0006），财务确认按钮由 #1338 拆 5c 接。表单不
+// 只留痕、不写账本（ADR 0006）。待财务确认时，非提交人的财务在区块后
+// 看到「确认裁决」按钮（#2138，纯表单、不开 JS 可用），确认才写账本、
+// 结案；提交人本人只看到「须由另一位财务确认」的提示。表单不
 // 开 JS 也可用（#2137）：金额框常驻、全 uncontrolled，提交失败按 echo
 // 回显所选种类与已填金额。普通运营和财务都放行（ADR 0006：非资金功能
 // 不区分档位）；布局
@@ -23,7 +25,7 @@ import {
 } from "react-router";
 import type { Route } from "./+types/operator.disputes.warranty.$claimId";
 
-import { commandsFor } from "../auth/commands";
+import { commandsFor, type Commands } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
 import { isPlausibleId } from "../core/ids";
 import {
@@ -82,8 +84,8 @@ const VERDICT_KIND_KEY = {
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡。不传 permission：
-  // 普通运营和财务都能看（ADR 0006）。
-  await requireOperator(request);
+  // 普通运营和财务都能看（ADR 0006）；档位只决定下面的确认入口。
+  const viewer = await requireOperator(request);
   const lang = await getLang(request);
   // 形状非法的 claimId 与「不存在」同一个 404，且必须挡在查库之前：
   // NUL 一类的字节进 PG 的 store 会抛 invalid byte sequence 的 500。
@@ -108,6 +110,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const photos: PhotoView[] = evidence.photoRefs.map((ref) => ({
     src: `/photos/${ref}`,
   }));
+  const awaiting = evidence.verdict.status === "awaitingConfirmation";
+  const submittedByViewer = evidence.verdict.submittedBy === viewer.id;
   const verdict: VerdictView = {
     status: evidence.verdict.status,
     kind: evidence.verdict.kind ?? null,
@@ -126,6 +130,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     photos,
     raisedAt: formatDateTime(evidence.raisedAt, lang),
     verdict,
+    // 确认入口（#2138）只对「非提交人的财务 + 裁决待确认」下发（ADR
+    // 0006：账本只归财务；四眼原则）。权限严格相等：权限列是脏值或没设
+    // 时都是 false，命令层同样按非财务拒绝（403）。两个值放在顶层、只下发
+    // 布尔：提交人 id 只在服务端比较，不进 verdict，也不进页面数据。
+    canConfirm: awaiting && !submittedByViewer &&
+      viewer.operatorPermission === "finance",
+    // 提交人本人（不论档位）看到「须由另一位财务确认」的提示。
+    selfSubmitted: awaiting && submittedByViewer,
   };
 }
 
@@ -185,10 +197,10 @@ function formStateOf(
 }
 
 /**
- * action 接受的 intent 全集：目前只有提交裁决；财务确认由 #1338 拆 5c
- * 加进这个数组（动作里同样按 intent 分流）。
+ * action 接受的 intent 全集：提交裁决与财务确认裁决（#2138），动作里按
+ * intent 分流。
  */
-const FORM_INTENTS = ["submitVerdict"] as const;
+const FORM_INTENTS = ["submitVerdict", "confirmVerdict"] as const;
 
 /** intent 严格相等且恰好一个：空串、大小写变体、File、重复键都是 undefined。 */
 function formIntentOf(
@@ -215,7 +227,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     throw forbidden;
   }
   // general 和 finance 都能提交裁决（#22 决定 2A；ADR 0006：提交只留痕、
-  // 动钱要等财务确认，确认入口由拆 5c 接）。requireOperator 不传
+  // 动钱要等财务确认）。确认分支的财务门禁在命令层 denyIfNotFinance
+  //（#2138）。requireOperator 不传
   // permission：真正的门禁是命令层与 core 的状态检查，不靠隐藏表单。
   const user = await requireOperator(request);
   // 形状非法的 claimId 与「不存在」同一个 404，挡在读表单与查库之前
@@ -235,12 +248,23 @@ export async function action({ request, params }: Route.ActionArgs) {
     throw data(null, { status: 404 });
   }
   const form = await readFormData(request);
+  const intent = formIntentOf(form);
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    undefined,
+    getServerWarrantyClaims(),
+  );
+  // 确认分支先于解析裁决种类分流：确认表单没有 kind，不能被当成 400 种类
+  // 错误挡掉。
+  if (intent === "confirmVerdict") {
+    return confirmVerdict(commands, params.claimId);
+  }
   // intent 与裁决种类都要求严格相等且恰好一个。intent 缺失 / 重复 /
-  // 白名单外（含拆 5c 的 confirmVerdict）与种类缺失 / 重复共用 kind 字段
+  // 白名单外与种类缺失 / 重复共用 kind 字段
   // 错误：隐藏字段坏了不可能由正常操作触发（写法同
   // operator.disputes.$assignmentId 的 invalid_kind）。种类先在路由层
   // 用白名单挡掉，不合法直接 400 字段错误、不进命令层。
-  const intent = formIntentOf(form);
   const kinds = form.getAll("kind");
   // 回显取表单原值，kind 与 amount 各取一次（#2137）：kind 过白名单，
   // 其他值一律不选中；amount 是字符串就原样带回。重复键与下面的解析
@@ -268,12 +292,6 @@ export async function action({ request, params }: Route.ActionArgs) {
     kind === "refund" && amounts.length === 1
       ? readAmountField(amounts[0])
       : undefined;
-  const commands = commandsFor(
-    user,
-    getServerMarketplace(),
-    undefined,
-    getServerWarrantyClaims(),
-  );
   try {
     await commands.submitWarrantyDisputeVerdict(params.claimId, {
       kind,
@@ -298,6 +316,49 @@ export async function action({ request, params }: Route.ActionArgs) {
   // PRG：重定向回本页，loader 重跑后裁决区块显示「待财务确认」，表单
   // 不再出现。
   return redirect(`/operator/disputes/warranty/${params.claimId}`);
+}
+
+/**
+ * 财务确认裁决（#2138）。错误按 error.name 映射，直接写在这里、不复用
+ * warrantyVerdictErrorOf：那里把 GuaranteeAmountError 当提交时的 400
+ * 金额错误，确认时它只可能来自状态变化，应是 409。
+ * - 非财务（含权限列没设、脏值）：命令层 denyIfNotFinance 抛 403，原样
+ *   冒泡，不接成 actionData；
+ * - 四眼原则：提交人本人确认时 core 抛 DisputeSelfConfirmationError →
+ *   throw 403。core 先判已结案（409）再判本人，所以本人对已结案的裁决
+ *   再 POST 是 409；
+ * - 已结案、还没提交裁决、Claim 已不在可赔付状态、金额已越过上限：409，
+ *   不带 echo（确认表单没有可回填的输入），不写账；
+ * - Claim 不可达：与 loader 同一个 404。
+ * 确认表单不带回页面加载时的裁决：裁决提交后不能改，页面过期只有「已
+ * 被别人确认」与「Claim 状态已变」，都由 core 判 409、不写账。
+ */
+async function confirmVerdict(
+  commands: Commands,
+  claimId: string,
+) {
+  try {
+    await commands.confirmWarrantyDisputeVerdict(claimId);
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : undefined;
+    switch (errorName) {
+      case "DisputeSelfConfirmationError":
+        throw data(null, { status: 403 });
+      case "WarrantyDisputeConfirmStateError":
+      case "WarrantyClaimStateError":
+      case "GuaranteeAmountError":
+        return data({ error: "conflict" } satisfies VerdictFormResult, {
+          status: 409,
+        });
+      case "WarrantyClaimAccessError":
+        throw data(null, { status: 404 });
+      default:
+        throw error;
+    }
+  }
+  // PRG：重定向回本页，loader 重跑后裁决区块显示「已结案」，确认按钮
+  // 消失。
+  return redirect(`/operator/disputes/warranty/${claimId}`);
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -378,6 +439,8 @@ export default function OperatorWarrantyDisputeEvidencePage() {
     photos,
     raisedAt,
     verdict,
+    canConfirm,
+    selfSubmitted,
   } = useLoaderData<typeof loader>();
   const { error: formError, echo } = formStateOf(useActionData<typeof action>());
   return (
@@ -426,6 +489,20 @@ export default function OperatorWarrantyDisputeEvidencePage() {
           action 与命令层，不靠隐藏表单。 */}
       {verdict.status === "pending" && (
         <VerdictForm lang={lang} error={formError} echo={echo} />
+      )}
+      {/* 确认失败的 409 提示（#2138）：待裁时提示在裁决表单里；不开 JS
+          时 POST 后 loader 重跑，裁决可能已结案、确认按钮已收起，提示
+          不能跟着按钮一起消失。 */}
+      {verdict.status !== "pending" && formError === "conflict" && (
+        <Alert tone="destructive">
+          {t(lang, "operator.warranty.dispute.verdict.form.error.conflict")}
+        </Alert>
+      )}
+      {canConfirm && <ConfirmVerdictForm lang={lang} />}
+      {selfSubmitted && (
+        <p className="text-sm text-muted-foreground">
+          {t(lang, "operator.warranty.dispute.verdict.confirm.selfSubmitted")}
+        </p>
       )}
     </div>
   );
@@ -578,5 +655,28 @@ function VerdictForm({
         </Form>
       </Card>
     </section>
+  );
+}
+
+/**
+ * 财务确认裁决（#2138）：纯 <Form>，只带隐藏的 intent，点一下直接提交，
+ * 不开 JS 也能确认（与 #2137 的裁决表单同一口径；要加二次确认弹窗时
+ * 包一层即可）。只在 loader 下发 canConfirm 时渲染；真正的门禁是命令层
+ * 的财务检查与 core 的四眼原则，不靠隐藏按钮。
+ */
+function ConfirmVerdictForm({ lang }: { lang: Lang }) {
+  const navigation = useNavigation();
+  const submitting = navigation.state !== "idle";
+  return (
+    <Form method="post" data-testid="warranty-verdict-confirm">
+      <input type="hidden" name="intent" value="confirmVerdict" />
+      <Button
+        type="submit"
+        loading={submitting}
+        loadingLabel={t(lang, "operator.warranty.dispute.verdict.confirm.saving")}
+      >
+        {t(lang, "operator.warranty.dispute.verdict.confirm.button")}
+      </Button>
+    </Form>
   );
 }

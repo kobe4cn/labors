@@ -22,6 +22,7 @@ import type {
 } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
 import { InMemoryCategoryStore } from "./category";
+import { refundedByIntent } from "../../refund-ledger";
 
 /** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
 export function copyJob(job: Job): Job {
@@ -454,23 +455,20 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     if (plausible.size === 0) {
       return new Map();
     }
-    // 已退金额按 PI 汇总：gatewayRefunds（key 是分录 id）与
-    // gatewayRefundParts（key 是分录 id + NUL + PI id）都按值遍历。
-    const refundedByPi = new Map<string, number>();
-    for (const refund of this.gatewayRefunds.values()) {
-      if (!plausible.has(refund.jobId)) continue;
-      refundedByPi.set(
-        refund.paymentIntentId,
-        (refundedByPi.get(refund.paymentIntentId) ?? 0) + refund.amount,
-      );
-    }
-    for (const part of this.gatewayRefundParts.values()) {
-      if (!plausible.has(part.jobId)) continue;
-      refundedByPi.set(
-        part.paymentIntentId,
-        (refundedByPi.get(part.paymentIntentId) ?? 0) + part.amount,
-      );
-    }
+    // 已退金额按 PI 汇总，口径同退款派发（refund-ledger.ts，#2129）：
+    // gatewayRefunds 与 gatewayRefundParts 的合计，再按退款事件调整。这里
+    // 不按 Job 筛记录——结果只取来源 PI 的值，reference 集合对齐 PG 的
+    // EXISTS（全表判断退款号是否落过库）。
+    const recorded = [
+      ...this.gatewayRefunds.values(),
+      ...this.gatewayRefundParts.values(),
+    ];
+    const recordedReferences = new Set(recorded.map((record) => record.reference));
+    const refundedByPi = refundedByIntent(
+      recorded,
+      this.gatewayRefundEvents.values(),
+      (refundId) => recordedReferences.has(refundId),
+    );
     const grouped = new Map<string, JobFundingSource[]>();
     const push = (jobId: string, source: JobFundingSource) => {
       const list = grouped.get(jobId);

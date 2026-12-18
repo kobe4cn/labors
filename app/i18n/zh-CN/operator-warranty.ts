@@ -79,8 +79,11 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.description": "返修申请说明",
   "operator.warranty.dispute.worker": "原工人",
   "operator.warranty.dispute.status": "返修申请状态",
-  // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案，
-  // 其余状态兜底显示这段，不空着。
+  // 退款裁决经财务确认后 Claim 变成 guaranteed（#2109），措辞同
+  // requester.jobDetail.warranty.status.guaranteed。
+  "operator.warranty.dispute.claimStatus.guaranteed": "已由平台兜底赔付",
+  // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案（另加
+  // 上面的 guaranteed），其余状态兜底显示这段，不空着。
   "operator.warranty.dispute.statusFallback": "其他状态",
   "operator.warranty.dispute.statement": "Dispute 说明",
   "operator.warranty.dispute.photos": "照片",
@@ -111,6 +114,12 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.verdict.form.error.kind": "请选择一种裁决。",
   "operator.warranty.dispute.verdict.form.error.conflict":
     "这条 Dispute 已提交裁决或已结案，请刷新页面查看最新状态。",
+  // 证据页的财务确认（#2138）：只有提交人以外的财务看到按钮；措辞照
+  // operator.disputeEvidence.confirm.*。
+  "operator.warranty.dispute.verdict.confirm.button": "确认裁决",
+  "operator.warranty.dispute.verdict.confirm.saving": "确认中",
+  "operator.warranty.dispute.verdict.confirm.selfSubmitted":
+    "你提交的裁决须由另一位财务确认。",
   // Claim 详情页通向证据页的链接（#2026）。
   "operator.warranty.detail.viewDispute": "查看 Dispute",
 };

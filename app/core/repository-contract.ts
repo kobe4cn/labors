@@ -5048,6 +5048,106 @@ export function repositoryContract(
       });
     });
 
+    // 已退金额算上退款事件（#2129，口径见 refund-ledger.ts）：PG 用 SQL
+    // 查出事件与「退款号是否落过库」，InMemory 走同一个纯函数，这里对齐
+    it("getJobFundingSources 的 refunded 按退款事件调整：加没登记的网关外退款，登记过的不重复计，platform 与失败的网关外事件不计，失败的落库退款减回，下限 0，别的 Job 的事件不串", async () => {
+      const { job, initialPaymentIntentId, applied } =
+        await settledJobWithTopUps(repo, 4, [
+          { amount: 1_200, fee: 62 },
+          { amount: 3_400, fee: 173 },
+        ]);
+      const other = await settledJobWithTopUps(repo, 5, []);
+      const refundEntry = (amount: number) =>
+        repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${job.id}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId: job.id,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      const event = (
+        refundId: string,
+        paymentIntentId: string,
+        amount: number,
+        origin: "platform" | "external",
+        status: "succeeded" | "pending" | "failed" | "canceled",
+      ) =>
+        repo.recordGatewayRefundEvent({
+          refundId,
+          paymentIntentId,
+          amount,
+          origin,
+          status,
+          at: PUBLISHED_AT,
+        });
+      // 首次付款：派发退 5_000（re_ev_dispatched），手工登记 300
+      //（re_ev_registered，#2093 已写进 gateway_refunds）
+      const dispatched = await refundEntry(5_000);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: dispatched.id,
+        jobId: job.id,
+        paymentIntentId: initialPaymentIntentId,
+        amount: 5_000,
+        reference: "re_ev_dispatched",
+      });
+      const registered = await refundEntry(300);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: registered.id,
+        jobId: job.id,
+        paymentIntentId: initialPaymentIntentId,
+        amount: 300,
+        reference: "re_ev_registered",
+      });
+      await event("re_ev_dispatched", initialPaymentIntentId, 5_000, "platform", "succeeded");
+      await event("re_ev_registered", initialPaymentIntentId, 300, "external", "succeeded");
+      await event("re_ev_external", initialPaymentIntentId, 800, "external", "succeeded");
+      await event("re_ev_external_pending", initialPaymentIntentId, 50, "external", "pending");
+      await event("re_ev_external_failed", initialPaymentIntentId, 400, "external", "failed");
+      await event("re_ev_platform_unrecorded", initialPaymentIntentId, 900, "platform", "succeeded");
+      // 较早 Top-up：拆分退 700 后失败，钱回到 PI 上
+      const split = await refundEntry(800);
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: split.id,
+        jobId: job.id,
+        paymentIntentId: applied[0].paymentIntentId,
+        amount: 700,
+        reference: "re_ev_part",
+        createdAt: PUBLISHED_AT,
+      });
+      await event("re_ev_part", applied[0].paymentIntentId, 700, "platform", "failed");
+      // 最新 Top-up：落库 100，失败事件金额更大——结果按 0，不出负数
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: split.id,
+        jobId: job.id,
+        paymentIntentId: applied[1].paymentIntentId,
+        amount: 100,
+        reference: "re_ev_part_small",
+        createdAt: PUBLISHED_AT,
+      });
+      await event("re_ev_part_small", applied[1].paymentIntentId, 500, "platform", "canceled");
+      // 另一个 Job 的 PI 上的网关外退款只算到它自己头上
+      await event("re_ev_other", other.initialPaymentIntentId, 250, "external", "succeeded");
+
+      const sources = await repo.getJobFundingSources([job.id, other.job.id]);
+      const refunded = (jobId: string) =>
+        new Map(
+          sources.get(jobId)!.map((source) => [source.paymentIntentId, source.refunded]),
+        );
+      expect(refunded(job.id)).toEqual(
+        new Map([
+          [applied[1].paymentIntentId, 0],
+          [applied[0].paymentIntentId, 0],
+          // 5_000 + 300 + 800 + 50：dispatched / registered 不重复计，
+          // 失败的网关外退款与没落库的 platform 事件不计
+          [initialPaymentIntentId, 6_150],
+        ]),
+      );
+      expect(refunded(other.job.id)).toEqual(
+        new Map([[other.initialPaymentIntentId, 250]]),
+      );
+    });
+
     it("getJobFundingSources：pending 的 Top-up、succeeded 无 PI 的首次付款、没有资金来源的 Job 都不进结果；空数组与脏 id 返回空 Map、不抛错", async () => {
       // succeeded 但没落 PI 的首次付款：PI 是空的不算资金来源，Job 不进 Map
       const noIntent = await repo.saveJobAwaitingPayment(newJob(4), {
@@ -6223,6 +6323,7 @@ export function repositoryContract(
         reason: "Tier: senior, weekly reward",
         operatorId: operator.id,
         at: PUBLISHED_AT,
+        idempotencyKey: null,
       });
       expect(typeof bonus.id).toBe("string");
       expect(bonus).toEqual({
@@ -6232,6 +6333,7 @@ export function repositoryContract(
         reason: "Tier: senior, weekly reward",
         operatorId: operator.id,
         at: PUBLISHED_AT,
+        idempotencyKey: null,
       });
 
       const entries = await repo.listLedgerEntries();
@@ -6268,6 +6370,7 @@ export function repositoryContract(
       };
 
       const first = await repo.recordAdditionalBonus(input);
+      expect(first.bonus.idempotencyKey).toBe("bonus-2026-W51-worker");
       await expect(
         repo.recordAdditionalBonus(input),
       ).rejects.toBeInstanceOf(AdditionalBonusDuplicateError);
@@ -6278,7 +6381,7 @@ export function repositoryContract(
       expect(entries[0].memo).toContain(first.bonus.id);
     });
 
-    it("recordAdditionalBonus 不带幂等键（undefined / null）互不冲突，各记一笔", async () => {
+    it("recordAdditionalBonus 幂等键为 null 的多笔互不冲突，各记一笔；读出的记录都带 idempotencyKey: null", async () => {
       const worker = await repo.createUser({
         phone: "+64211234602",
         role: "worker",
@@ -6294,35 +6397,23 @@ export function repositoryContract(
         reason: "Tier: senior, weekly reward",
         operatorId: operator.id,
         at: PUBLISHED_AT,
+        idempotencyKey: null,
       };
 
-      const withoutKey = await repo.recordAdditionalBonus(base);
-      const withNull = await repo.recordAdditionalBonus({
-        ...base,
-        idempotencyKey: null,
-      });
-      expect(withNull.bonus.id).not.toBe(withoutKey.bonus.id);
-      // 连续两次同为 undefined / 同为 null 也互不冲突（查重漏了
-      // 「键为空不查」时，两个 undefined 会被当成同一个键）
-      const withoutKeyAgain = await repo.recordAdditionalBonus(base);
-      const withNullAgain = await repo.recordAdditionalBonus({
-        ...base,
-        idempotencyKey: null,
-      });
+      // 连续三次同为 null 也互不冲突（查重漏了「键为 null 不查」时，
+      // 两个 null 会被当成同一个键）
+      const first = await repo.recordAdditionalBonus(base);
+      const second = await repo.recordAdditionalBonus(base);
+      const third = await repo.recordAdditionalBonus(base);
       expect(
-        new Set([
-          withoutKey.bonus.id,
-          withNull.bonus.id,
-          withoutKeyAgain.bonus.id,
-          withNullAgain.bonus.id,
-        ]).size,
-      ).toBe(4);
+        new Set([first.bonus.id, second.bonus.id, third.bonus.id]).size,
+      ).toBe(3);
 
-      // 不带键的记录不带 idempotencyKey 属性（toEqual 忽略 undefined
-      // 不忽略 null，两边适配器一致才过）
-      expect(withoutKey.bonus).not.toHaveProperty("idempotencyKey");
-      expect(withNull.bonus).not.toHaveProperty("idempotencyKey");
-      expect(await repo.listLedgerEntries()).toHaveLength(4);
+      // 属性总在且为 null（#1281）：适配器漏映射时读出 undefined，这里变红
+      for (const { bonus } of [first, second, third]) {
+        expect(bonus).toHaveProperty("idempotencyKey", null);
+      }
+      expect(await repo.listLedgerEntries()).toHaveLength(3);
     });
 
     it("recordGatewayRefund 落记录后 id 出现在 listGatewayRefundEntryIds；同一 id 重复记录不报错、不重复", async () => {
