@@ -239,9 +239,10 @@ describe("confirmabilityOf", () => {
       claimStatus: overrides.claimStatus ?? ("refused" as const),
       viewerId: overrides.viewerId ?? "finance-2",
       // 显式传 undefined（没设权限列）要保留，不能用 ?? 回落 finance。
-      viewerPermission: "viewerPermission" in overrides
-        ? overrides.viewerPermission
-        : ("finance" as const),
+      viewerPermission:
+        "viewerPermission" in overrides
+          ? overrides.viewerPermission
+          : ("finance" as const),
     };
   }
 
@@ -308,9 +309,7 @@ describe("confirmabilityOf", () => {
   });
 
   it("提交人本人：不可确认，selfSubmitted true", () => {
-    expect(
-      confirmabilityOf(input({ viewerId: "operator-1" })),
-    ).toEqual({
+    expect(confirmabilityOf(input({ viewerId: "operator-1" }))).toEqual({
       canConfirm: false,
       selfSubmitted: true,
       blockedReason: null,
@@ -321,9 +320,7 @@ describe("confirmabilityOf", () => {
   it.each(["general", undefined] as const)(
     "权限为 %j：不可确认，也无 selfSubmitted",
     (viewerPermission) => {
-      expect(
-        confirmabilityOf(input({ viewerPermission })),
-      ).toEqual({
+      expect(confirmabilityOf(input({ viewerPermission }))).toEqual({
         canConfirm: false,
         selfSubmitted: false,
         blockedReason: null,

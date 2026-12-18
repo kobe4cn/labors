@@ -123,7 +123,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   // 退款裁决的 Claim 已不在可赔付状态时永远确认不了（core 返回 409），
   // 给出原因而不是没有出路的按钮（#2145）。
   "operator.warranty.dispute.verdict.confirm.claimNotRefundable":
-    "这张退款裁决无法确认：Claim 已不在拒绝或超时状态（例如已直接赔付或已改派）。",
+    "这张退款裁决无法确认：返修申请已不在拒绝或超时状态（例如已由平台兜底赔付或已另派）。",
   // Claim 详情页通向证据页的链接（#2026）。
   "operator.warranty.detail.viewDispute": "查看 Dispute",
 };

@@ -1564,21 +1564,24 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
   // 错误页）；服务端门禁不变——直接 POST 仍是 403，账本与记录不动。
   it("提交人不明的旧记录：loader 的 canConfirm false，POST 确认仍 403，账本与 Dispute 记录不变", async () => {
     const { route } = await loadRoute();
-    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const { claimId } = await seedSubmittedVerdict({
+      kind: "refund",
+      amount: "10.00",
+    });
     const cookie = await createOperator("finance-2", "+64210000006", "finance");
     const before = await disputeOf(claimId);
     const ledgerBefore = await state.repo!.listLedgerEntries();
     // loader 走同一条读路径：把读到的记录改成 submittedBy 为空。
     const store = claimStore();
     const getDisputeByClaim = store.getDisputeByClaim.bind(store);
-    const spy = vi.spyOn(store, "getDisputeByClaim").mockImplementation(
-      async (id) => {
+    const spy = vi
+      .spyOn(store, "getDisputeByClaim")
+      .mockImplementation(async (id) => {
         const dispute = await getDisputeByClaim(id);
         return dispute === undefined
           ? dispute
           : { ...dispute, submittedBy: undefined };
-      },
-    );
+      });
 
     const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
 
@@ -1606,7 +1609,10 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
   // 账本与 Dispute 记录不动。
   it("退款裁决但 Claim 已 guaranteed：loader canConfirm false 且下发 claimNotRefundable，POST 确认仍 409，账本与 Dispute 记录不变", async () => {
     const { route } = await loadRoute();
-    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const { claimId } = await seedSubmittedVerdict({
+      kind: "refund",
+      amount: "10.00",
+    });
     const cookie = await createOperator("finance-2", "+64210000006", "finance");
     const store = claimStore();
     const get = store.get.bind(store);
@@ -1663,7 +1669,10 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
   // WarrantyClaimAccessError，路由映射 404——不是 500。
   it("Claim 不可达（WarrantyClaimAccessError）POST 确认：404，账本与 Dispute 记录不变", async () => {
     const { route } = await loadRoute();
-    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const { claimId } = await seedSubmittedVerdict({
+      kind: "refund",
+      amount: "10.00",
+    });
     const cookie = await createOperator("finance-2", "+64210000006", "finance");
     const ledgerBefore = await state.repo!.listLedgerEntries();
     const before = await disputeOf(claimId);
@@ -2018,7 +2027,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       confirmBlockedReason: "claimNotRefundable",
     });
     expect(text(html)).toContain(
-      "这张退款裁决无法确认：Claim 已不在拒绝或超时状态（例如已直接赔付或已改派）。",
+      "这张退款裁决无法确认：返修申请已不在拒绝或超时状态（例如已由平台兜底赔付或已另派）。",
     );
     expect(confirmForms(html)).toHaveLength(0);
   });

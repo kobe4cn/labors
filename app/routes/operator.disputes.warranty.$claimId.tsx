@@ -85,10 +85,7 @@ const VERDICT_KIND_KEY = {
 } as const;
 
 /** 确认入口被挡住的原因 → 说明文案（#2145）；值域由 loader 锁死。 */
-const CONFIRM_BLOCKED_KEY: Record<
-  WarrantyConfirmBlockedReason,
-  MessageKey
-> = {
+const CONFIRM_BLOCKED_KEY: Record<WarrantyConfirmBlockedReason, MessageKey> = {
   claimNotRefundable:
     "operator.warranty.dispute.verdict.confirm.claimNotRefundable",
 };
@@ -694,8 +691,7 @@ function ConfirmVerdictForm({ lang }: { lang: Lang }) {
   const navigation = useNavigation();
   // loading 只跟本表单的提交走（#2145）：页面其他表单（裁决表单）提交
   // 或普通导航转页时，确认按钮不能跟着转圈。
-  const submitting =
-    navigation.formData?.get("intent") === "confirmVerdict";
+  const submitting = navigation.formData?.get("intent") === "confirmVerdict";
   return (
     <Form method="post" data-testid="warranty-verdict-confirm">
       <input type="hidden" name="intent" value="confirmVerdict" />

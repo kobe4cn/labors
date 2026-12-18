@@ -7,10 +7,7 @@
 // 这里按语言拼好，日期保持原始值（Date），由路由 loader 格式化（写法同
 // app/operator/dispute-evidence.ts）。
 import { t, type Lang, type MessageKey } from "../i18n";
-import type {
-  OperatorPermission,
-  UserRepository,
-} from "../core/ports/user";
+import type { OperatorPermission, UserRepository } from "../core/ports/user";
 import type {
   WarrantyClaim,
   WarrantyClaims,
@@ -182,9 +179,7 @@ export function confirmabilityOf(input: {
     input.claimStatus !== "refused" &&
     input.claimStatus !== "timedOut";
   const selfSubmitted =
-    awaiting &&
-    submittedBy !== undefined &&
-    submittedBy === input.viewerId;
+    awaiting && submittedBy !== undefined && submittedBy === input.viewerId;
   return {
     canConfirm:
       awaiting &&

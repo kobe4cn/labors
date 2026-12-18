@@ -43,10 +43,8 @@ vi.mock("../db/repository.server", async () => {
 });
 
 vi.mock("../core/marketplace.server", async () => {
-  const {
-    createWarrantyClaims,
-    InMemoryWarrantyClaimStore,
-  } = await import("../core/warranty-claim");
+  const { createWarrantyClaims, InMemoryWarrantyClaimStore } =
+    await import("../core/warranty-claim");
   const { createMarketplace } = await import("../core/marketplace");
   const {
     FakeClock,
@@ -152,9 +150,9 @@ describe("确认裁决按钮的忙碌态", () => {
     expect(buttons(html)).toEqual([
       { text: "Confirm ruling", disabled: true, loading: true },
     ]);
-    expect(html.match(/<span class="sr-only">Confirming<\/span>/g)).toHaveLength(
-      1,
-    );
+    expect(
+      html.match(/<span class="sr-only">Confirming<\/span>/g),
+    ).toHaveLength(1);
   });
 
   // 旧实现用 navigation.state !== "idle"：裁决表单提交时确认按钮也跟着
