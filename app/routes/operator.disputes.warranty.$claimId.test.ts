@@ -21,6 +21,7 @@ import routesConfig from "../routes";
 import { snapshotOf, PRESET_CATEGORIES } from "../core/category";
 import { InMemoryRepository } from "../core/fakes";
 import {
+  GuaranteeAmountError,
   InMemoryWarrantyClaimStore,
   type WarrantyDispute,
 } from "../core/warranty-claim";
@@ -30,6 +31,7 @@ import {
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
+  nonStrings,
   slashBackslash,
 } from "../test/malicious-inputs";
 
@@ -165,10 +167,11 @@ async function createOperator(
  * 期内；Requester 发起 Claim → 原 Worker refuse → Requester 带照片发起
  * Dispute。返回 Claim id 与 Dispute 记录（照片 ref、发起时间给断言用）。
  */
-async function seedWarrantyDispute(): Promise<{
-  claimId: string;
-  dispute: WarrantyDispute;
-}> {
+/**
+ * 造到「有 Claim、原 Worker 已拒绝、还没有 Dispute」为止：loader 与
+ * action 的 404 用例（#2108 拆 5c-1）都用这一层。
+ */
+async function seedWarrantyClaim(): Promise<{ claimId: string }> {
   const repo = state.repo!;
   await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
   await repo.createUser({
@@ -215,11 +218,21 @@ async function seedWarrantyDispute(): Promise<{
     lang: "en",
   });
   await warranty.refuse("worker-1", claim.id);
-  const dispute = await warranty.raiseDispute("requester-1", claim.id, {
+  return { claimId: claim.id };
+}
+
+/** seedWarrantyClaim 之上再由 Requester 带 1 张照片发起质保期 Dispute。 */
+async function seedWarrantyDispute(): Promise<{
+  claimId: string;
+  dispute: WarrantyDispute;
+}> {
+  const warranty = await warrantyFacade();
+  const { claimId } = await seedWarrantyClaim();
+  const dispute = await warranty.raiseDispute("requester-1", claimId, {
     statement: { text: "Worker refused to fix it.\nPlease reassign.", lang: "en" },
     photos: [PNG_BYTES],
   });
-  return { claimId: claim.id, dispute };
+  return { claimId, dispute };
 }
 
 beforeEach(() => {
@@ -343,9 +356,11 @@ describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
     // ref 等）就要先改这里。
     expect(Object.keys(data).sort()).toEqual(
       [
+        "canConfirm",
         "claimId",
         "description",
         "lang",
+        "selfSubmitted",
         "photos",
         "raisedAt",
         "statement",
@@ -461,45 +476,11 @@ describe("/operator/disputes/warranty/:claimId loader：404", () => {
   // Claim 在但还没发起 Dispute：路由取不到 Dispute，同样 404。
   it("Claim 在但还没有 Dispute：404", async () => {
     const { route } = await loadRoute();
-    const repo = state.repo!;
-    await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
-    await repo.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
-    const job = await repo.saveJob({
-      requesterId: "requester-1",
-      title: "Fridge move",
-      description: { text: "Move the fridge downstairs", lang: "en" },
-      price: 12000,
-      timeWindow: {
-        start: new Date("2027-01-08T20:00:00Z"),
-        end: new Date("2027-01-08T22:00:00Z"),
-      },
-      status: "open",
-      publishedAt: NOW,
-      category: snapshotOf(
-        PRESET_CATEGORIES.find((c) => c.id === "carpet-cleaning")!,
-      ),
-    });
-    const claimed = await repo.claimJob(job.id, "worker-1", NOW);
-    const accepted = await repo.transitionAssignment(
-      { ...claimed!, status: "accepted", acceptedAt: NOW },
-      {
-        status: "grabbed",
-        rejections: 0,
-        variations: 0,
-        variationPending: false,
-        disputed: false,
-      },
-    );
-    const warranty = await warrantyFacade();
-    const claim = await warranty.raise("requester-1", accepted!.id, {
-      text: "Tap leaking again",
-      lang: "en",
-    });
-    await warranty.refuse("worker-1", claim.id);
+    const { claimId } = await seedWarrantyClaim();
     const cookie = await createOperator("operator-2", "+64210000005", "general");
 
     const caught = await catchThrown(() =>
-      route.loader(loaderArgs(claim.id, { Cookie: cookie })),
+      route.loader(loaderArgs(claimId, { Cookie: cookie })),
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
@@ -555,6 +536,8 @@ const VIEW = {
     kind: null as "refund" | "reject" | null,
     amount: null as string | null,
   },
+  canConfirm: false,
+  selfSubmitted: false,
 };
 
 function renderPage(
@@ -606,6 +589,11 @@ function userTexts(html: string): string[] {
   return [...html.matchAll(/<p class="whitespace-pre-line text-sm">([\s\S]*?)<\/p>/g)].map(
     (match) => match[1],
   );
+}
+
+/** 金额输入框的标签（不存在时 null）：按 name 从服务端渲染 HTML 里抽。 */
+function amountInputOf(html: string): string | null {
+  return html.match(/<input[^>]*name="amount"[^>]*>/)?.[0] ?? null;
 }
 
 describe("/operator/disputes/warranty/:claimId 渲染", () => {
@@ -1207,7 +1195,52 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
   });
 
-  it("intent 缺失、重复键、confirmVerdict（尚未进白名单）：400 种类字段错误，不写库", async () => {
+  // #2142 代理验收补充：action 带回的 echo 本身也要锁住——渲染单测直接
+  // 喂 actionData，action 回显未过白名单的原值时挡不住
+  it("400 带回显：退款加非法金额回显 refund 与金额原文；恶意种类回显 null；重复金额键回显空串（#2142 代理验收补充）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const badAmount = await route.action(
+      actionArgs(claimId, verdictForm({ amount: "<b>abc</b>" }), {
+        Cookie: cookie,
+      }),
+    );
+    expect((badAmount as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((badAmount as { data: unknown }).data).toEqual({
+      error: "amount",
+      echo: { kind: "refund", amount: "<b>abc</b>" },
+    });
+
+    const badKind = await route.action(
+      actionArgs(claimId, verdictForm({ kind: "refund\u0000", amount: "5" }), {
+        Cookie: cookie,
+      }),
+    );
+    expect((badKind as { data: unknown }).data).toEqual({
+      error: "kind",
+      echo: { kind: null, amount: "5" },
+    });
+
+    const duplicated = verdictForm({ amount: "5" });
+    duplicated.append("amount", "6");
+    const dupAmount = await route.action(
+      actionArgs(claimId, duplicated, { Cookie: cookie }),
+    );
+    expect((dupAmount as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((dupAmount as { data: unknown }).data).toEqual({
+      error: "amount",
+      echo: { kind: "refund", amount: "" },
+    });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("intent 缺失、重复键：400 种类字段错误，不写库", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedWarrantyDispute();
     const cookie = await createOperator("operator-2", "+64210000005", "general");
@@ -1228,16 +1261,6 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     );
     expect((duplicate as { init?: ResponseInit }).init?.status).toBe(400);
     expect(duplicate).toMatchObject({ data: { error: "kind" } });
-
-    const confirm = await route.action(
-      actionArgs(
-        claimId,
-        verdictForm({ intent: "confirmVerdict" }),
-        { Cookie: cookie },
-      ),
-    );
-    expect((confirm as { init?: ResponseInit }).init?.status).toBe(400);
-    expect(confirm).toMatchObject({ data: { error: "kind" } });
 
     const record = await disputeOf(claimId);
     expect(record?.submittedAt).toBeUndefined();
@@ -1303,12 +1326,350 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     // 真 Claim 不受影响，仍未裁决。
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
   });
+
+  it("Claim 在但还没有 Dispute：action 与 loader 同一个 404，不写库（#2108 拆 5c-1）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyClaim();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    // 表单带金额提交（看起来像一次合法的退款裁决）也是 404：预检挡在
+    // 读表单与命令层之前。
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, verdictForm({ amount: "10.00" }), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    // 没有留下 Dispute 记录，账本一条不多。
+    expect(await disputeOf(claimId)).toBeUndefined();
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  // ---- 财务确认裁决（#2138，#2108 拆 5c-2）：四眼原则——提交人 operator-1
+  // 由 core 门面造，确认人是另一名财务 finance-2（或下面的 finance-3）。
+
+  /** 确认表单：只有隐藏的 intent。 */
+  function confirmForm(): FormData {
+    const form = new FormData();
+    form.append("intent", "confirmVerdict");
+    return form;
+  }
+
+  /** 抛出物的状态码：Response 或 data() 的 DataWithResponseInit。 */
+  function thrownStatus(caught: unknown): number | undefined {
+    if (caught instanceof Response) {
+      return caught.status;
+    }
+    return (caught as { init?: ResponseInit } | undefined)?.init?.status;
+  }
+
+  /** 造到「operator-1（finance）已提交裁决、待财务确认」为止。 */
+  async function seedSubmittedVerdict(
+    verdict: { kind: "refund"; amount: string } | { kind: "reject" },
+  ): Promise<{ claimId: string }> {
+    const { claimId } = await seedWarrantyDispute();
+    await state.repo!.createUser({
+      id: "operator-1",
+      phone: "+64210000004",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await (await warrantyFacade()).submitDisputeVerdict("operator-1", claimId, {
+      kind: verdict.kind,
+      amount: verdict.kind === "refund" ? verdict.amount : undefined,
+    });
+    return { claimId };
+  }
+
+  it("loader 顶层下发 canConfirm / selfSubmitted：非提交人的 finance 能确认；general、提交人本人不能；提交人本人 selfSubmitted；已结案后都为 false", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const finance = await createOperator("finance-2", "+64210000006", "finance");
+    const general = await createOperator("operator-2", "+64210000005", "general");
+    const submitter = await loginExisting("operator-1");
+
+    const asFinance = await route.loader(loaderArgs(claimId, { Cookie: finance }));
+    expect(asFinance.canConfirm).toBe(true);
+    expect(asFinance.selfSubmitted).toBe(false);
+
+    const asGeneral = await route.loader(loaderArgs(claimId, { Cookie: general }));
+    expect(asGeneral.canConfirm).toBe(false);
+    expect(asGeneral.selfSubmitted).toBe(false);
+
+    const asSubmitter = await route.loader(loaderArgs(claimId, { Cookie: submitter }));
+    expect(asSubmitter.canConfirm).toBe(false);
+    expect(asSubmitter.selfSubmitted).toBe(true);
+    // 提交人 id 不进页面数据（只在服务端比较）。
+    expect(JSON.stringify(asSubmitter)).not.toContain("operator-1");
+
+    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId);
+    for (const cookie of [finance, submitter]) {
+      const resolved = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+      expect(resolved.canConfirm).toBe(false);
+      expect(resolved.selfSubmitted).toBe(false);
+    }
+  });
+
+  it("待裁（还没提交裁决）：finance 的 canConfirm / selfSubmitted 都为 false", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const finance = await createOperator("finance-2", "+64210000006", "finance");
+
+    const loaded = await route.loader(loaderArgs(claimId, { Cookie: finance }));
+    expect(loaded.canConfirm).toBe(false);
+    expect(loaded.selfSubmitted).toBe(false);
+  });
+
+  it.each([
+    ["null（空值）", null],
+    ['"Finance"（大小写不对）', "Finance"],
+    ['" finance "（带空白）', " finance "],
+    ['"admin"（未知值）', "admin"],
+  ] as const)("权限列为 %s 的 Operator：canConfirm 为 false，POST 确认 403，账本与 Dispute 记录不变", async (_label, permission) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("operator-dirty", "+64210000009");
+    // 写法同 operator.disputes.$assignmentId.test.ts：InMemoryRepository 走
+    // 类型约束，脏值经 getUser 的 spy 注入。
+    const repo = state.repo!;
+    const getUser = repo.getUser.bind(repo);
+    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+      const user = await getUser(id);
+      return user === undefined
+        ? user
+        : { ...user, operatorPermission: permission as never };
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const loaded = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+    expect(loaded.canConfirm).toBe(false);
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie })),
+    );
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it("finance 确认退款 10.00：302 回本页，记下 confirmedBy / resolvedAt，账本多两条 Guarantee 分录，Claim 变 guaranteed，loader 变已结案", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/warranty/${claimId}`,
+    );
+    const record = await disputeOf(claimId);
+    expect(record?.confirmedBy).toBe("finance-2");
+    expect(record?.resolvedAt).toEqual(NOW);
+    const ledgerAfter = await state.repo!.listLedgerEntries();
+    expect(ledgerAfter).toHaveLength(ledgerBefore.length + 2);
+    const added = ledgerAfter.slice(ledgerBefore.length);
+    expect(added).toEqual([
+      expect.objectContaining({ from: "GUARANTEE", to: "REQUESTER:requester-1", amount: 1000 }),
+      expect.objectContaining({ from: "RECOVERY:worker-1", to: "GUARANTEE", amount: 1000 }),
+    ]);
+    expect((await claimStore().get(claimId))?.status).toBe("guaranteed");
+    const loaded = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+    expect(loaded.verdict.status).toBe("resolved");
+    expect(loaded.canConfirm).toBe(false);
+  });
+
+  it("finance 确认驳回：302 回本页，记下 confirmedBy / resolvedAt，账本与 Claim 状态不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const claimBefore = await claimStore().get(claimId);
+
+    const response = await route.action(
+      actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+    );
+
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/warranty/${claimId}`,
+    );
+    const record = await disputeOf(claimId);
+    expect(record?.confirmedBy).toBe("finance-2");
+    expect(record?.resolvedAt).toEqual(NOW);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect((await claimStore().get(claimId))?.status).toBe(claimBefore?.status);
+    expect(claimBefore?.status).not.toBe("guaranteed");
+  });
+
+  it.each(
+    (["refund", "reject"] as const).flatMap((kind) =>
+      (["page", "data"] as const).map((via) => [kind, via] as const),
+    ),
+  )("general POST 确认（%s，%s 请求）：403，账本与 Dispute 记录不变", async (kind, via) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict(
+      kind === "refund" ? { kind, amount: "10.00" } : { kind },
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, confirmForm(), { Cookie: cookie }, {
+          url:
+            via === "data"
+              ? `http://x/operator/disputes/warranty/${claimId}.data`
+              : undefined,
+        }),
+      ),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+    expect(before?.confirmedBy).toBeUndefined();
+  });
+
+  it("提交人本人（finance）POST 确认：403（四眼原则），账本与 Dispute 记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await loginExisting("operator-1");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+    expect(before?.confirmedBy).toBeUndefined();
+  });
+
+  it("已结案后另一位财务再确认：409 冲突，账本与 Dispute 记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    await createOperator("finance-2", "+64210000006", "finance");
+    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId);
+    const cookie = await createOperator("finance-3", "+64210000007", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const result = await route.action(
+      actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(result).toMatchObject({ data: { error: "conflict" } });
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it("还没提交裁决时 finance POST 确认：409 冲突，不写库", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(result).toMatchObject({ data: { error: "conflict" } });
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect((await disputeOf(claimId))?.resolvedAt).toBeUndefined();
+  });
+
+  // 页面过期时确认退款：Claim 已不在 refused / timedOut（core 的快速检查
+  // 抛 WarrantyClaimStateError），或累计上限在存储层原子写入里被越过
+  //（GuaranteeAmountError）。两者都映射成 409 冲突，不能冒成 500
+  //（#2148 代理验收补充）。
+  it.each([
+    [
+      "Claim 已不在可赔付状态",
+      () => {
+        const store = claimStore();
+        const get = store.get.bind(store);
+        vi.spyOn(store, "get").mockImplementation(async (id) => {
+          const claim = await get(id);
+          return claim === undefined
+            ? claim
+            : { ...claim, status: "guaranteed" as const };
+        });
+      },
+    ],
+    [
+      "累计上限在原子写入里被越过",
+      () => {
+        vi.spyOn(claimStore(), "confirmDispute").mockRejectedValue(
+          new GuaranteeAmountError("exceeds cumulative cap"),
+        );
+      },
+    ],
+  ] as const)(
+    "确认退款时%s：409 冲突，账本与 Dispute 记录不变",
+    async (_label, arrange) => {
+      const { route } = await loadRoute();
+      const { claimId } = await seedSubmittedVerdict({
+        kind: "refund",
+        amount: "10.00",
+      });
+      const cookie = await createOperator(
+        "finance-2",
+        "+64210000006",
+        "finance",
+      );
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+      const before = await disputeOf(claimId);
+      arrange();
+
+      const result = await route.action(
+        actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+      expect(result).toMatchObject({ data: { error: "conflict" } });
+      expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+      expect(await disputeOf(claimId)).toEqual(before);
+    },
+  );
+
+  it("外站 Origin POST 确认：403，账本与 Dispute 记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, confirmForm(), { Cookie: cookie, Origin: "http://evil" }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
 });
 
 // ---- 裁决表单的渲染（#2107）：静态渲染按元素断言表单的存在与收起。
 
 describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
-  it("待裁：区块后出表单——隐藏 intent、两个选项、提交按钮；金额框选了退款才出", () => {
+  it("待裁：区块后出表单——隐藏 intent、两个选项、提交按钮；金额框常驻且不带 required（不开 JS 可用，#2108 拆 5c-1），默认都不选中", () => {
     const html = renderPage();
 
     expect(html.match(/data-testid="warranty-verdict-form"/g)).toHaveLength(1);
@@ -1324,10 +1685,77 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     expect(html).toContain(">Submit ruling</button>");
     // 单选组的 legend 是「Ruling」（zh-CN 由裁决区块的渲染用例覆盖）。
     expect(html).toContain(">Ruling</legend>");
-    // 未选退款：没有金额输入框，也没有错误提示。
-    expect(html).not.toContain('name="amount"');
+    // 金额框服务端渲染的 HTML 里就有、不带 required（不开 JS 时选
+    // 「驳回」提交不被浏览器校验挡住，#2108 拆 5c-1）。
+    const amountInput = amountInputOf(html);
+    expect(amountInput).not.toBeNull();
+    expect(amountInput!).not.toContain("required");
     expect(html).not.toContain("aria-invalid");
   });
+
+  it("action 返回 400 金额错误带回显：退款 radio 选中、金额原样回显、金额字段错误出现（#2108 拆 5c-1）", () => {
+    const html = renderPage(
+      {},
+      { error: "amount", echo: { kind: "refund", amount: "abc" } },
+    );
+
+    // 两个 radio 都在（否定断言前先断言存在），退款的选中、驳回的不选。
+    const radios = [...html.matchAll(/<input[^>]*type="radio"[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    expect(radios).toHaveLength(2);
+    expect(radios.find((tag) => tag.includes('value="refund"'))).toContain(
+      "checked",
+    );
+    expect(radios.find((tag) => tag.includes('value="reject"'))).not.toContain(
+      "checked",
+    );
+    // 金额回显字符串原文，交给 React 转义；字段错误标在金额框上。
+    const amountInput = amountInputOf(html);
+    expect(amountInput).toContain('value="abc"');
+    expect(amountInput).toContain('aria-invalid="true"');
+    expect(text(html)).toContain(
+      "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+    );
+  });
+
+  it.each(
+    [...controlChars, ...nonAsciiLookalikes, ...emptyAndLong, ...nonStrings],
+  )("echo.kind 恶意值（$label）：两个 radio 都不选中（#2108 拆 5c-1）", ({
+    value,
+  }) => {
+    const html = renderPage(
+      {},
+      { error: "kind", echo: { kind: value, amount: "" } },
+    );
+
+    const radios = [...html.matchAll(/<input[^>]*type="radio"[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    expect(radios).toHaveLength(2);
+    expect(radios.join("\n")).not.toContain("checked");
+  });
+
+  it.each(nonStrings)(
+    "echo.amount 非字符串（$label）：金额框回显为空，退款 radio 仍选中（#2108 拆 5c-1）",
+    ({ value }) => {
+      const html = renderPage(
+        {},
+        { error: "amount", echo: { kind: "refund", amount: value } },
+      );
+
+      const amountInput = amountInputOf(html);
+      expect(amountInput).not.toBeNull();
+      expect(amountInput!.match(/value="([^"]*)"/)?.[1] ?? "").toBe("");
+      const radios = [...html.matchAll(/<input[^>]*type="radio"[^>]*>/g)].map(
+        (match) => match[0],
+      );
+      expect(radios).toHaveLength(2);
+      expect(radios.find((tag) => tag.includes('value="refund"'))).toContain(
+        "checked",
+      );
+    },
+  );
 
   it("action 返回 409 / 种类错误：表单顶部出冲突提示、单选组下出种类错误；键外值不出提示（#2132 代理验收补充）", () => {
     const conflict = renderPage({}, { error: "conflict" });
@@ -1367,5 +1795,81 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       expect(html).not.toContain('data-testid="warranty-verdict-form"');
       expect(html).not.toContain('type="radio"');
     }
+  });
+
+  // ---- 财务确认按钮（#2138）：按 canConfirm / selfSubmitted 渲染。
+
+  const AWAITING = {
+    status: "awaitingConfirmation" as const,
+    kind: "refund" as const,
+    amount: "NZ$10.00",
+  };
+
+  /** 确认表单：数出现次数，否定断言前先确认裁决区块唯一。 */
+  function confirmForms(html: string): string[] {
+    return [
+      ...html.matchAll(
+        /<form[^>]*data-testid="warranty-verdict-confirm"[^>]*>([\s\S]*?)<\/form>/g,
+      ),
+    ].map((match) => match[1]);
+  }
+
+  it("canConfirm：出纯 POST 表单——隐藏 intent=confirmVerdict 与「Confirm ruling」提交按钮", () => {
+    const html = renderPage({ verdict: AWAITING, canConfirm: true });
+    verdictBlock(html);
+    const forms = confirmForms(html);
+    expect(forms).toHaveLength(1);
+    const formTag = html.match(/<form[^>]*data-testid="warranty-verdict-confirm"[^>]*>/);
+    expect(formTag?.[0]).toContain('method="post"');
+    expect(forms[0]).toContain(
+      '<input type="hidden" name="intent" value="confirmVerdict"/>',
+    );
+    expect(forms[0]).toMatch(/<button[^>]*type="submit"[^>]*>Confirm ruling<\/button>/);
+  });
+
+  it("zh-CN：按钮是「确认裁决」，提交人本人的提示用中文", () => {
+    const confirm = renderPage({ lang: "zh-CN", verdict: AWAITING, canConfirm: true });
+    expect(confirmForms(confirm)[0]).toMatch(/<button[^>]*>确认裁决<\/button>/);
+    const self = renderPage({ lang: "zh-CN", verdict: AWAITING, selfSubmitted: true });
+    expect(text(self)).toContain("你提交的裁决须由另一位财务确认。");
+  });
+
+  it("general（canConfirm=false）与已结案：没有确认按钮，也没有 confirmVerdict 隐藏域", () => {
+    for (const verdict of [
+      AWAITING,
+      { status: "resolved" as const, kind: "refund" as const, amount: "NZ$10.00" },
+    ]) {
+      const html = renderPage({ verdict, canConfirm: false });
+      verdictBlock(html);
+      expect(confirmForms(html)).toHaveLength(0);
+      expect(html).not.toContain("confirmVerdict");
+      expect(html).not.toContain("Confirm ruling");
+    }
+  });
+
+  it("selfSubmitted：出「须由另一位财务确认」提示，没有确认按钮", () => {
+    const html = renderPage({ verdict: AWAITING, selfSubmitted: true });
+    verdictBlock(html);
+    expect(text(html)).toContain(
+      "A ruling you submitted must be confirmed by another finance operator.",
+    );
+    expect(confirmForms(html)).toHaveLength(0);
+    const other = renderPage({ verdict: AWAITING, canConfirm: true });
+    expect(text(other)).not.toContain("must be confirmed by another finance operator");
+  });
+
+  it("确认返回 409：待财务确认 / 已结案时也出冲突提示（不随按钮收起）", () => {
+    for (const verdict of [
+      AWAITING,
+      { status: "resolved" as const, kind: "refund" as const, amount: "NZ$10.00" },
+    ]) {
+      const html = renderPage({ verdict }, { error: "conflict" });
+      verdictBlock(html);
+      expect(text(html)).toContain(
+        "This dispute has already been ruled on or resolved. Reload the page to see the current state.",
+      );
+    }
+    const none = renderPage({ verdict: AWAITING });
+    expect(text(none)).not.toContain("already been ruled on");
   });
 });

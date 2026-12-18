@@ -1,7 +1,7 @@
 // FakePaymentGateway 的 Top-up 幂等语义（#1987）：与 Stripe 的幂等键
-// 对齐——同一个 topUpId 同参数重放返回同一个意图，换了金额按「同键不同
-// 参数」抛端口的 GatewayIdempotencyConflictError，调用方与真实网关用同
-// 一种方式分辨冲突。去掉这一归类，第二条要红。
+// 对齐——同一个 topUpId 同参数重放返回同一个意图，换了金额或换了 jobId
+//（#2127）按「同键不同参数」抛端口的 GatewayIdempotencyConflictError，
+// 调用方与真实网关用同一种方式分辨冲突。去掉这一归类，后两条要红。
 
 import { describe, expect, it } from "vitest";
 
@@ -39,5 +39,79 @@ describe("FakePaymentGateway.createTopUpPaymentIntent", () => {
     );
     // 冲突的这次调用没有留下新的意图
     expect(gateway.paymentIntents).toHaveLength(1);
+  });
+
+  // #2127：Stripe 的幂等键是 topup:<topUpId>，换 jobId 也是换参数，
+  // 同样是幂等冲突，不能拿旧意图静默顶回
+  it("同一个 topUpId 换了 jobId 再调：抛 GatewayIdempotencyConflictError", async () => {
+    const gateway = new FakePaymentGateway();
+    await gateway.createTopUpPaymentIntent(input);
+
+    const error: unknown = await gateway
+      .createTopUpPaymentIntent({ ...input, jobId: "job-2038" })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(GatewayIdempotencyConflictError);
+    // 冲突的这次调用没有留下新的意图，原意图的 jobId 不被改动
+    expect(gateway.paymentIntents).toHaveLength(1);
+    expect(gateway.paymentIntents[0]?.jobId).toBe(input.jobId);
+  });
+});
+
+// #2129：退款后来失败（failRefund）时钱回到 PaymentIntent，refund() 的
+// 超额检查不再算它——退款派发「失败回扣」的用例靠这条才能退出加回的余额
+describe("FakePaymentGateway.failRefund", () => {
+  async function paidIntent(gateway: FakePaymentGateway) {
+    const intent = await gateway.createTopUpPaymentIntent({
+      jobId: "job-2129",
+      topUpId: "topup-2129",
+      amount: 1_000,
+    });
+    await gateway.succeed(intent.id);
+    return intent.id;
+  }
+
+  it("失败的退款不再占可退额度，getRefund 读回 failed", async () => {
+    const gateway = new FakePaymentGateway();
+    const paymentIntentId = await paidIntent(gateway);
+    const first = await gateway.refund({
+      paymentIntentId,
+      amount: 800,
+      idempotencyKey: "entry-1",
+      ledgerEntryId: "entry-1",
+    });
+    const overRefund = {
+      paymentIntentId,
+      amount: 1_000,
+      idempotencyKey: "entry-2",
+      ledgerEntryId: "entry-2",
+    };
+    await expect(gateway.refund(overRefund)).rejects.toThrow(
+      "refund exceeds paid amount: 1800 > 1000",
+    );
+
+    gateway.failRefund(first.reference);
+
+    expect((await gateway.getRefund(first.reference))?.status).toBe("failed");
+    await expect(gateway.refund(overRefund)).resolves.toEqual({
+      reference: expect.any(String),
+    });
+  });
+
+  it("不是 refund() 发出的退款号抛错", async () => {
+    const gateway = new FakePaymentGateway();
+    const paymentIntentId = await paidIntent(gateway);
+    await gateway.seedExternalRefund({
+      id: "re_manual",
+      paymentIntentId,
+      amount: 100,
+      status: "succeeded",
+    });
+    expect(() => gateway.failRefund("re_manual")).toThrow(
+      "failRefund: refund re_manual was not issued by refund()",
+    );
+    expect(() => gateway.failRefund("refund-404")).toThrow(
+      "failRefund: refund refund-404 was not issued by refund()",
+    );
   });
 });

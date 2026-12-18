@@ -154,7 +154,10 @@ test("Worker 场景（zh-CN、390×844）：首页「登录」→ 登录落到 /
   const signOut = page.getByRole("button", { name: ZH_SIGN_OUT, exact: true });
   await expect(signOut).toHaveCount(1);
   await expect(signOut).toHaveAttribute("type", "submit");
-  const scrollArea = tabBar.locator("xpath=preceding-sibling::*[1]");
+  const scrollArea = page.locator(
+    `:has(+ nav[aria-label="${ZH_WORKER_NAV_LABEL}"])`,
+  );
+  await expect(scrollArea).toHaveCount(1);
   await expect(scrollArea).toHaveAttribute("data-scroll-reset", "true");
   await scrollArea.evaluate((element) => {
     element.scrollTo(0, element.scrollHeight);

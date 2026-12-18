@@ -63,7 +63,9 @@
 //   裁决即结案，同走 warrantyClaims 参数）/
 //   confirmDisputeVerdict（#424，同走 disputes 参数）/
 //   listRecoveries / writeOffRecovery / collectRecovery /
-//   markRecoveryCollecting（#1025，Recovery 处理，ADR 0012）——这些资金命令只有
+//   markRecoveryCollecting（#1025，Recovery 处理，ADR 0012）/
+//   listRegistrableRefundEntries / registerExternalRefund（#2134，
+//   网关外退款登记，ADR 0018）——这些资金命令只有
 //   财务权限能调，普通运营（含未设权限）和其他角色一律 403，
 //   advanceToNow 两种 Operator 权限都能调（ADR 0006，
 //   operator_permission 列见 #216）；getJob / listOpenJobs /
@@ -209,6 +211,9 @@ import type {
   PayoutBatchLine,
   PayoutBatchLineForExport,
   PayoutLineResult,
+  // RegistrableRefundEntry 是待登记退款分录的类型（#2134）：命令门面只
+  // 复用它的类型，错误类型 RefundRegistrationError 原样抛给调用方。
+  RegistrableRefundEntry,
   User,
   UserRole,
 } from "../core/ports";
@@ -503,12 +508,13 @@ export interface Commands {
     input: { kind: "refund" | "reject"; amount?: unknown },
   ): Promise<WarrantyDispute>;
   /**
-   * 财务 Operator 确认质保期 Dispute 的裁决（#1337 拆 4c-1）：确认即
-   * 结案，只写 confirmedBy / resolvedAt、不改 Claim 状态、不写账本。
-   * 只有财务能调（ADR 0006）；四眼原则在 core 门面与存储层自己判断，
-   * 同一人（含提交人不明的记录）确认抛 core 的
-   * DisputeSelfConfirmationError 原样透传，没提交 / 已结案 / refund
-   * 裁决抛 WarrantyDisputeConfirmStateError 原样透传。
+   * 财务 Operator 确认质保期 Dispute 的裁决（#1337 拆 4c；入口是证据页，
+   * #2138）：确认即结案。驳回只写 confirmedBy / resolvedAt；退款在同一
+   * 原子写入里把 Claim 改成 guaranteed、写两条 Guarantee 账（GUARANTEE →
+   * REQUESTER、RECOVERY:<worker> → GUARANTEE）。只有财务能调（ADR
+   * 0006）；四眼原则在 core 门面与存储层自己判断，同一人（含提交人不明
+   * 的记录）确认抛 core 的 DisputeSelfConfirmationError 原样透传，没提交
+   * / 已结案抛 WarrantyDisputeConfirmStateError 原样透传。
    */
   confirmWarrantyDisputeVerdict(claimId: string): Promise<WarrantyDispute>;
   /**
@@ -713,6 +719,22 @@ export interface Commands {
     workerId: unknown,
     reason: unknown,
   ): Promise<RecoveryAction>;
+  /**
+   * 网关外退款登记（#2134，#2093 拆 2/2，ADR 0006 / 0018）：只有财务
+   * Operator 能调（denyIfNotFinance），操作者取会话用户、不从参数拿。
+   * 退款号 / 原因等按不可信输入由 core 校验，所以这里收 unknown；core
+   * 抛的 RefundRegistrationError 原样抛给调用方（#2094 的页面按 code
+   * 映射 4xx），拒绝时不写库。
+   */
+  listRegistrableRefundEntries(
+    jobId: unknown,
+  ): Promise<RegistrableRefundEntry[]>;
+  registerExternalRefund(
+    jobId: unknown,
+    ledgerEntryId: unknown,
+    refundId: unknown,
+    reason: unknown,
+  ): Promise<void>;
   /**
    * Ban 处理（#1938，GLOSSARY「Ban」，ADR 0006）：普通运营与财务都能调。
    * 理由为空 / 只有空白 / 超长（>500）/ 含控制字符 / 非字符串、到期
@@ -1897,6 +1919,27 @@ export function commandsFor(
         workerId,
         kind: "collecting",
         amount: undefined,
+        reason,
+        operatorId: user.id,
+      });
+    },
+    async listRegistrableRefundEntries(jobId) {
+      // 财务专属（#2134，ADR 0018）：查可登记的退款分录是退款对账的
+      // 一环，按 ADR 0006 只归财务；先挡角色 / 权限再进 core（403 不
+      // return，恶意输入到不了 core）。
+      denyIfNotFinance();
+      return marketplace.listRegistrableRefundEntries(jobId);
+    },
+    async registerExternalRefund(jobId, ledgerEntryId, refundId, reason) {
+      // 财务专属（#2134，ADR 0018）：登记即写 gateway_refunds 与审计表，
+      // 按 ADR 0006 只归财务；先挡角色 / 权限再进 core，操作者取会话
+      // 用户、不从参数拿。退款号 / 原因的校验在 core，抛的
+      // RefundRegistrationError 原样透传，拒绝时不写库。
+      denyIfNotFinance();
+      return marketplace.registerExternalRefund({
+        jobId,
+        ledgerEntryId,
+        refundId,
         reason,
         operatorId: user.id,
       });

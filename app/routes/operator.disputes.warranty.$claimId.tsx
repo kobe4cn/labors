@@ -6,12 +6,15 @@
 // Dispute 的说明、照片与发起时间；已结案的 Dispute 也能打开；页面末尾
 // 是裁决状态区块（#2106：待裁 / 待财务确认 / 已结案），待裁时区块后出
 // 裁决表单：普通运营与财务都能提交「退款（填金额）」或「驳回」，提交
-// 只留痕、不写账本（ADR 0006），财务确认按钮由 #1338 拆 5c 接。普通运
-// 营和财务都放行（ADR 0006：非资金功能不区分档位）；布局
+// 只留痕、不写账本（ADR 0006）。待财务确认时，非提交人的财务在区块后
+// 看到「确认裁决」按钮（#2138，纯表单、不开 JS 可用），确认才写账本、
+// 结案；提交人本人只看到「须由另一位财务确认」的提示。表单不
+// 开 JS 也可用（#2137）：金额框常驻、全 uncontrolled，提交失败按 echo
+// 回显所选种类与已填金额。普通运营和财务都放行（ADR 0006：非资金功能
+// 不区分档位）；布局
 // loader 与页面 loader 并行执行，本页必须自己挡。入口由后两张子票接：
 // Claim 详情页链接（拆 2/3）与 Dispute 列表的阶段列（拆 3/3）。数据拼
 // 装在 app/operator/warranty-dispute-evidence.ts。
-import { useState } from "react";
 import {
   data,
   Form,
@@ -22,7 +25,7 @@ import {
 } from "react-router";
 import type { Route } from "./+types/operator.disputes.warranty.$claimId";
 
-import { commandsFor } from "../auth/commands";
+import { commandsFor, type Commands } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
 import { isPlausibleId } from "../core/ids";
 import {
@@ -81,8 +84,8 @@ const VERDICT_KIND_KEY = {
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡。不传 permission：
-  // 普通运营和财务都能看（ADR 0006）。
-  await requireOperator(request);
+  // 普通运营和财务都能看（ADR 0006）；档位只决定下面的确认入口。
+  const viewer = await requireOperator(request);
   const lang = await getLang(request);
   // 形状非法的 claimId 与「不存在」同一个 404，且必须挡在查库之前：
   // NUL 一类的字节进 PG 的 store 会抛 invalid byte sequence 的 500。
@@ -107,6 +110,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const photos: PhotoView[] = evidence.photoRefs.map((ref) => ({
     src: `/photos/${ref}`,
   }));
+  const awaiting = evidence.verdict.status === "awaitingConfirmation";
+  const submittedByViewer = evidence.verdict.submittedBy === viewer.id;
   const verdict: VerdictView = {
     status: evidence.verdict.status,
     kind: evidence.verdict.kind ?? null,
@@ -125,6 +130,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     photos,
     raisedAt: formatDateTime(evidence.raisedAt, lang),
     verdict,
+    // 确认入口（#2138）只对「非提交人的财务 + 裁决待确认」下发（ADR
+    // 0006：账本只归财务；四眼原则）。权限严格相等：权限列是脏值或没设
+    // 时都是 false，命令层同样按非财务拒绝（403）。两个值放在顶层、只下发
+    // 布尔：提交人 id 只在服务端比较，不进 verdict，也不进页面数据。
+    canConfirm: awaiting && !submittedByViewer &&
+      viewer.operatorPermission === "finance",
+    // 提交人本人（不论档位）看到「须由另一位财务确认」的提示。
+    selfSubmitted: awaiting && submittedByViewer,
   };
 }
 
@@ -137,25 +150,57 @@ const FORM_ERRORS: readonly VerdictFormError[] = [
   "conflict",
 ];
 
-type VerdictFormResult = { error: VerdictFormError };
+type VerdictFormResult = { error: VerdictFormError; echo?: VerdictFormEcho };
 
-/** useActionData 的值过了序列化，防御性读取：键外值回落到无提示（写法同 operator.warranty-claims.$claimId #226）。 */
-function formErrorOf(raw: unknown): VerdictFormError | undefined {
-  if (typeof raw !== "object" || raw === null || !("error" in raw)) {
-    return undefined;
+/**
+ * 回显进表单的形状（#2137）：上次提交所选的种类与已填金额。kind 是
+ * null 表示没有可回显的种类（两个 radio 都不选）。
+ */
+type VerdictFormEcho = {
+  kind: WarrantyVerdictKind | null;
+  amount: string;
+};
+
+/** 没有可回显的提交：两个 radio 都不选、金额为空。 */
+const NO_ECHO: VerdictFormEcho = { kind: null, amount: "" };
+
+/**
+ * useActionData 的值过了序列化，防御性读取（写法同
+ * operator.warranty-claims.$claimId #226）：error 键外值回落到无提示；
+ * echo 只用于回显——kind 不在白名单就是 null（不选中）、amount 不是
+ * 字符串就是空串，字符串原样交给 React 转义。回显值不参与校验：恶意
+ * 金额再提交时照 5b 的规则变成 400 金额字段错误、不落库。
+ */
+function formStateOf(
+  raw: unknown,
+): { error: VerdictFormError | undefined; echo: VerdictFormEcho } {
+  if (typeof raw !== "object" || raw === null) {
+    return { error: undefined, echo: NO_ECHO };
   }
-  const value = (raw as { error: unknown }).error;
-  return typeof value === "string" &&
-    (FORM_ERRORS as readonly string[]).includes(value)
-    ? (value as VerdictFormError)
-    : undefined;
+  const record = raw as { error?: unknown; echo?: unknown };
+  const error =
+    typeof record.error === "string" &&
+    (FORM_ERRORS as readonly string[]).includes(record.error)
+      ? (record.error as VerdictFormError)
+      : undefined;
+  if (typeof record.echo !== "object" || record.echo === null) {
+    return { error, echo: NO_ECHO };
+  }
+  const echo = record.echo as { kind?: unknown; amount?: unknown };
+  return {
+    error,
+    echo: {
+      kind: parseWarrantyVerdictKind(echo.kind) ?? null,
+      amount: typeof echo.amount === "string" ? echo.amount : "",
+    },
+  };
 }
 
 /**
- * action 接受的 intent 全集：目前只有提交裁决；财务确认由 #1338 拆 5c
- * 加进这个数组（动作里同样按 intent 分流）。
+ * action 接受的 intent 全集：提交裁决与财务确认裁决（#2138），动作里按
+ * intent 分流。
  */
-const FORM_INTENTS = ["submitVerdict"] as const;
+const FORM_INTENTS = ["submitVerdict", "confirmVerdict"] as const;
 
 /** intent 严格相等且恰好一个：空串、大小写变体、File、重复键都是 undefined。 */
 function formIntentOf(
@@ -173,16 +218,17 @@ function formIntentOf(
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
-  // 检查顺序固定：跨站 → 权限 → claimId → 表单 → 命令层，任何拒绝都发生
-  // 在写库之前（写法同 operator.disputes.$assignmentId）。403 / 404 要
-  // throw 交给 root ErrorBoundary：return 裸 Response 会变成 actionData，
-  // 组件里取属性就 500（#226）。
+  // 检查顺序固定：跨站 → 权限 → claimId → Dispute 存在 → 表单 → 命令
+  // 层，任何拒绝都发生在写库之前（写法同 operator.disputes.
+  // $assignmentId）。403 / 404 要 throw 交给 root ErrorBoundary：return
+  // 裸 Response 会变成 actionData，组件里取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
     throw forbidden;
   }
   // general 和 finance 都能提交裁决（#22 决定 2A；ADR 0006：提交只留痕、
-  // 动钱要等财务确认，确认入口由拆 5c 接）。requireOperator 不传
+  // 动钱要等财务确认）。确认分支的财务门禁在命令层 denyIfNotFinance
+  //（#2138）。requireOperator 不传
   // permission：真正的门禁是命令层与 core 的状态检查，不靠隐藏表单。
   const user = await requireOperator(request);
   // 形状非法的 claimId 与「不存在」同一个 404，挡在读表单与查库之前
@@ -190,20 +236,51 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (!isPlausibleId(params.claimId)) {
     throw data(null, { status: 404 });
   }
+  // Claim 在但没有 Dispute 时与 loader 同一个 404（口径一致，#2108 拆
+  // 5c-1）：命令层对「没有 Dispute」抛的状态错误映射成 409，那条路应该
+  // 只有「已提交过 / 已结案」（含并发落败）走。Claim 不存在时
+  // getDisputeByClaim 同样返回 undefined，预检先于读表单与命令层，不
+  // 写库；#1338 拆 5c 的 intent 分流加进来时也要保持在分流之前。
+  const dispute = await getServerWarrantyClaimStore().getDisputeByClaim(
+    params.claimId,
+  );
+  if (dispute === undefined) {
+    throw data(null, { status: 404 });
+  }
   const form = await readFormData(request);
+  const intent = formIntentOf(form);
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    undefined,
+    getServerWarrantyClaims(),
+  );
+  // 确认分支先于解析裁决种类分流：确认表单没有 kind，不能被当成 400 种类
+  // 错误挡掉。
+  if (intent === "confirmVerdict") {
+    return confirmVerdict(commands, params.claimId);
+  }
   // intent 与裁决种类都要求严格相等且恰好一个。intent 缺失 / 重复 /
-  // 白名单外（含拆 5c 的 confirmVerdict）与种类缺失 / 重复共用 kind 字段
+  // 白名单外与种类缺失 / 重复共用 kind 字段
   // 错误：隐藏字段坏了不可能由正常操作触发（写法同
   // operator.disputes.$assignmentId 的 invalid_kind）。种类先在路由层
   // 用白名单挡掉，不合法直接 400 字段错误、不进命令层。
-  const intent = formIntentOf(form);
   const kinds = form.getAll("kind");
+  // 回显取表单原值，kind 与 amount 各取一次（#2137）：kind 过白名单，
+  // 其他值一律不选中；amount 是字符串就原样带回。重复键与下面的解析
+  // 同一口径：恰好一个才取。
+  const amounts = form.getAll("amount");
+  const echo: VerdictFormEcho = {
+    kind:
+      kinds.length === 1 ? (parseWarrantyVerdictKind(kinds[0]) ?? null) : null,
+    amount: amounts.length === 1 ? (readAmountField(amounts[0]) ?? "") : "",
+  };
   const kind =
     intent === undefined || kinds.length !== 1
       ? undefined
       : parseWarrantyVerdictKind(kinds[0]);
   if (kind === undefined) {
-    return data({ error: "kind" } satisfies VerdictFormResult, {
+    return data({ error: "kind", echo } satisfies VerdictFormResult, {
       status: 400,
     });
   }
@@ -211,17 +288,10 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 与上限由 core 的 parseGuaranteeAmount 判（上限 jobCapFor 未导出），
   // 任何失败都映射成 400 金额字段错误，且校验在写库之前完成、不留半个
   // 裁决。
-  const amounts = form.getAll("amount");
   const amount =
     kind === "refund" && amounts.length === 1
       ? readAmountField(amounts[0])
       : undefined;
-  const commands = commandsFor(
-    user,
-    getServerMarketplace(),
-    undefined,
-    getServerWarrantyClaims(),
-  );
   try {
     await commands.submitWarrantyDisputeVerdict(params.claimId, {
       kind,
@@ -237,14 +307,58 @@ export async function action({ request, params }: Route.ActionArgs) {
       // Claim 不存在或不可达与 loader 同一个 404。
       throw data(null, { status: 404 });
     }
+    // 400 / 409 带回显（#2137）：提交失败后表单回到所选种类与已填金额。
     return data(
-      { error: mapped.field ?? "conflict" } satisfies VerdictFormResult,
+      { error: mapped.field ?? "conflict", echo } satisfies VerdictFormResult,
       { status: mapped.status },
     );
   }
   // PRG：重定向回本页，loader 重跑后裁决区块显示「待财务确认」，表单
   // 不再出现。
   return redirect(`/operator/disputes/warranty/${params.claimId}`);
+}
+
+/**
+ * 财务确认裁决（#2138）。错误按 error.name 映射，直接写在这里、不复用
+ * warrantyVerdictErrorOf：那里把 GuaranteeAmountError 当提交时的 400
+ * 金额错误，确认时它只可能来自状态变化，应是 409。
+ * - 非财务（含权限列没设、脏值）：命令层 denyIfNotFinance 抛 403，原样
+ *   冒泡，不接成 actionData；
+ * - 四眼原则：提交人本人确认时 core 抛 DisputeSelfConfirmationError →
+ *   throw 403。core 先判已结案（409）再判本人，所以本人对已结案的裁决
+ *   再 POST 是 409；
+ * - 已结案、还没提交裁决、Claim 已不在可赔付状态、金额已越过上限：409，
+ *   不带 echo（确认表单没有可回填的输入），不写账；
+ * - Claim 不可达：与 loader 同一个 404。
+ * 确认表单不带回页面加载时的裁决：裁决提交后不能改，页面过期只有「已
+ * 被别人确认」与「Claim 状态已变」，都由 core 判 409、不写账。
+ */
+async function confirmVerdict(
+  commands: Commands,
+  claimId: string,
+) {
+  try {
+    await commands.confirmWarrantyDisputeVerdict(claimId);
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : undefined;
+    switch (errorName) {
+      case "DisputeSelfConfirmationError":
+        throw data(null, { status: 403 });
+      case "WarrantyDisputeConfirmStateError":
+      case "WarrantyClaimStateError":
+      case "GuaranteeAmountError":
+        return data({ error: "conflict" } satisfies VerdictFormResult, {
+          status: 409,
+        });
+      case "WarrantyClaimAccessError":
+        throw data(null, { status: 404 });
+      default:
+        throw error;
+    }
+  }
+  // PRG：重定向回本页，loader 重跑后裁决区块显示「已结案」，确认按钮
+  // 消失。
+  return redirect(`/operator/disputes/warranty/${claimId}`);
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -325,8 +439,10 @@ export default function OperatorWarrantyDisputeEvidencePage() {
     photos,
     raisedAt,
     verdict,
+    canConfirm,
+    selfSubmitted,
   } = useLoaderData<typeof loader>();
-  const formError = formErrorOf(useActionData<typeof action>());
+  const { error: formError, echo } = formStateOf(useActionData<typeof action>());
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -372,7 +488,21 @@ export default function OperatorWarrantyDisputeEvidencePage() {
       {/* 待裁才出表单（提交后由 loader 的裁决状态收起）；真正的门禁在
           action 与命令层，不靠隐藏表单。 */}
       {verdict.status === "pending" && (
-        <VerdictForm lang={lang} error={formError} />
+        <VerdictForm lang={lang} error={formError} echo={echo} />
+      )}
+      {/* 确认失败的 409 提示（#2138）：待裁时提示在裁决表单里；不开 JS
+          时 POST 后 loader 重跑，裁决可能已结案、确认按钮已收起，提示
+          不能跟着按钮一起消失。 */}
+      {verdict.status !== "pending" && formError === "conflict" && (
+        <Alert tone="destructive">
+          {t(lang, "operator.warranty.dispute.verdict.form.error.conflict")}
+        </Alert>
+      )}
+      {canConfirm && <ConfirmVerdictForm lang={lang} />}
+      {selfSubmitted && (
+        <p className="text-sm text-muted-foreground">
+          {t(lang, "operator.warranty.dispute.verdict.confirm.selfSubmitted")}
+        </p>
       )}
     </div>
   );
@@ -420,23 +550,27 @@ const VERDICT_FORM_KIND_KEY = {
 } as const;
 
 /**
- * 裁决表单（#2107）：只在待裁时渲染（组件外判 verdict.status）。单选
- * 「退款 / 驳回」，选退款才出金额输入——驳回必须不带金额（core 拒带
- * 金额的 reject）。字段错误显示在对应字段下，409 冲突提示在表单顶部。
- * 输入受控：400 / 409 后页面重渲染、组件不重挂，用户的选择与已填金额
- * 都保留。真正的门禁是 action 与命令层，不靠隐藏表单。
+ * 裁决表单（#2107，#2137 改为不开 JS 可用）：只在待裁时渲染（组件外判
+ * verdict.status）。单选「退款 / 驳回」；金额框常驻、不带 required——
+ * 不开 JS 时选「驳回」也能提交，驳回的金额在 action 里不读（core 拒带
+ * 金额的 reject）。全 uncontrolled：radio 用 defaultChecked、金额用
+ * defaultValue 回显 action 带回的 echo，服务端渲染的 HTML 里就带着上次
+ * 提交的种类与金额；开 JS 时 400 / 409 后组件不重挂，DOM 保留用户输入，
+ * 回显只在整页响应（无 JS 或水合）时起作用。字段错误显示在对应字段
+ * 下，409 冲突提示在表单顶部。真正的门禁是 action 与命令层，不靠隐藏
+ * 表单。
  */
 function VerdictForm({
   lang,
   error,
+  echo,
 }: {
   lang: Lang;
   error: VerdictFormError | undefined;
+  echo: VerdictFormEcho;
 }) {
   const navigation = useNavigation();
   const submitting = navigation.state !== "idle";
-  const [kind, setKind] = useState<WarrantyVerdictKind | null>(null);
-  const [amount, setAmount] = useState("");
   const title = t(lang, "operator.warranty.dispute.verdict.form.title");
   return (
     <section aria-label={title} data-testid="warranty-verdict-form">
@@ -462,8 +596,7 @@ function VerdictForm({
                   type="radio"
                   name="kind"
                   value={value}
-                  checked={kind === value}
-                  onChange={() => setKind(value)}
+                  defaultChecked={echo.kind === value}
                   required
                   disabled={submitting}
                   className="size-4 accent-primary"
@@ -477,39 +610,36 @@ function VerdictForm({
               {t(lang, "operator.warranty.dispute.verdict.form.error.kind")}
             </p>
           )}
-          {kind === "refund" && (
-            <Field
-              label={t(lang, "operator.warranty.dispute.verdict.form.amount")}
-              help={t(
-                lang,
-                "operator.warranty.dispute.verdict.form.amountHelp",
-              )}
-              error={
-                error === "amount"
-                  ? t(
-                      lang,
-                      "operator.warranty.dispute.verdict.form.error.amount",
-                    )
-                  : undefined
-              }
-              disabled={submitting}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="amount"
-                  inputMode="decimal"
-                  autoComplete="off"
-                  // 与 core 的 parseGuaranteeAmount 输入长度上限同数量级，
-                  // 只是输入提示，真正的上限在 core。
-                  maxLength={32}
-                  value={amount}
-                  onChange={(event) => setAmount(event.target.value)}
-                  required
-                />
-              )}
-            </Field>
-          )}
+          <Field
+            label={t(lang, "operator.warranty.dispute.verdict.form.amount")}
+            help={t(
+              lang,
+              "operator.warranty.dispute.verdict.form.amountHelp",
+            )}
+            error={
+              error === "amount"
+                ? t(
+                    lang,
+                    "operator.warranty.dispute.verdict.form.error.amount",
+                  )
+                : undefined
+            }
+            disabled={submitting}
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="amount"
+                inputMode="decimal"
+                autoComplete="off"
+                // 与 core 的 parseGuaranteeAmount 输入长度上限同数量级，
+                // 只是输入提示，真正的上限在 core。不带 required：不开
+                // JS 时选「驳回」也能提交（驳回不带金额是合法裁决）。
+                maxLength={32}
+                defaultValue={echo.amount}
+              />
+            )}
+          </Field>
           <div>
             <Button
               type="submit"
@@ -525,5 +655,28 @@ function VerdictForm({
         </Form>
       </Card>
     </section>
+  );
+}
+
+/**
+ * 财务确认裁决（#2138）：纯 <Form>，只带隐藏的 intent，点一下直接提交，
+ * 不开 JS 也能确认（与 #2137 的裁决表单同一口径；要加二次确认弹窗时
+ * 包一层即可）。只在 loader 下发 canConfirm 时渲染；真正的门禁是命令层
+ * 的财务检查与 core 的四眼原则，不靠隐藏按钮。
+ */
+function ConfirmVerdictForm({ lang }: { lang: Lang }) {
+  const navigation = useNavigation();
+  const submitting = navigation.state !== "idle";
+  return (
+    <Form method="post" data-testid="warranty-verdict-confirm">
+      <input type="hidden" name="intent" value="confirmVerdict" />
+      <Button
+        type="submit"
+        loading={submitting}
+        loadingLabel={t(lang, "operator.warranty.dispute.verdict.confirm.saving")}
+      >
+        {t(lang, "operator.warranty.dispute.verdict.confirm.button")}
+      </Button>
+    </Form>
   );
 }

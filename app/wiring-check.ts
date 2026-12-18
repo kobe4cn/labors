@@ -31,13 +31,6 @@ export type RouteEntry = { path: string; file: string };
 // 带票号的项是已知的缺口：那张票合并时把对应的项删掉，不删会被下面的真实仓库用例
 // 报成「已不是缺口」。
 export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
-  // 质保：其余质保命令已有路由调用（发起 Claim / 确认 / 发起质保期
-  // Dispute 在 Requester 的 Job 详情页，接受 / 拒绝 / 提交返修在 Worker
-  // 的 Assignment 详情页，另派 / 取消另派在财务的 Claim 详情页，被另派
-  // 的 Worker 提交返修在返修单页，提交质保期 Dispute 裁决在证据页
-  // /operator/disputes/warranty/:claimId），超时由 advanceToNow 推进。
-  // 财务确认质保期 Dispute 裁决的入口（Operator 证据页）由 #1338 拆 5c 接。
-  confirmWarrantyDisputeVerdict: "#1338",
   // Organization：入口由 #1478 接上。
   registerOrganization: "#1478",
   addOrganizationMember: "#1478",
@@ -47,6 +40,9 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   listOrganizationJobs: "#1478",
   // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
+  // 网关外退款登记（#2093）：命令已接到 commandsFor（#2134），财务登记页由 #2094 接。
+  listRegistrableRefundEntries: "#2094",
+  registerExternalRefund: "#2094",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:
