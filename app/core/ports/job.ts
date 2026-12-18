@@ -205,8 +205,11 @@ export class JobSubmissionDuplicateError extends Error {
  * Top-up 的状态（#1985，ADR 0018 先记待补付、到账再生效）：pending
  * （已记待补付、等付款到账）→ applied（到账，改价或批准已在同一事务
  * 生效）| void（作废：Job 状态已变、这笔补付不再能生效）|
- * refunded（钱已原路退回）。void / refunded 都只从 pending 或 applied
- * 转（作废与退款都可能发生在到账前或到账后），转过的不再变。
+ * refunded（钱已原路退回）。void 只从 pending 或 applied 转；refunded
+ * 从 pending、applied 或 void 转（作废与退款都可能发生在到账前或到账
+ * 后；void → refunded 是「到账不能生效就退回」：作废过的补付事后才
+ * 到账，#2038、#1987）。转过的不再变：pending / applied 都到不了已
+ * 终态的行，refunded 也转不回 void。
  */
 export type TopUpStatus = "pending" | "applied" | "void" | "refunded";
 
@@ -454,10 +457,12 @@ export interface JobRepository {
   voidTopUp(id: string): Promise<boolean>;
   /**
    * 把一笔 Top-up 记成已退款并写退款凭据（#1985，ADR 0018 退款按资金
-   * 来源退）：只在 status 还是 pending 或 applied 时转 refunded、写入
-   * refundReference 并返回 true；已转过（void / refunded）的、id 不
-   * 存在（含形状非法）返回 false，什么都不写。网关退款失败时调用方
-   * 不调本方法，状态保持原样、下次重投再试（#1987）。
+   * 来源退）：status 是 pending、applied 或 void 时转 refunded、写入
+   * refundReference 并返回 true——void 允许转是因为「到账不能生效就
+   * 退回」（ADR 0018）：作废过的补付事后才到账，钱不能留在平台
+   * （#1987）。refunded 是终态：已 refunded 的、id 不存在（含形状非
+   * 法）返回 false，什么都不写。网关退款失败时调用方不调本方法，状
+   * 态保持原样、下次重投再试（#1987）。
    */
   markTopUpRefunded(id: string, refundReference: string): Promise<boolean>;
   /**

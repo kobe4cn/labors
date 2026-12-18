@@ -17,6 +17,7 @@ import type {
   NewJob,
   NewTopUp,
   TopUp,
+  TopUpStatus,
 } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
 import { InMemoryCategoryStore } from "./category";
@@ -452,21 +453,27 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   }
 
   /**
-   * void / refunded 共用的转移（#1985）：只在 pending 或 applied 时
-   * 生效，转过的（终态）与不存在的都返回 false。检查与写入之间不能
-   * await（同 settleJobPayment）：并发转移里只有一方够着 pending /
-   * applied 的行。
+   * void / refunded 共用的转移（#1985）：允许的源状态按目标区分——转
+   * void 只认 pending / applied（void 是终态，转过的不能再转）；转
+   * refunded 认 pending / applied / void（#2038，ADR 0018「到账不能生
+   * 效就退回」：作废过的补付事后到账由 #1987 退回）。refunded 也是终
+   * 态，两个方向都转不回去。检查与写入之间不能 await（同
+   * settleJobPayment）：并发转移里只有一方够着源状态的行。
    */
   private transitionTopUp(
     id: string,
     status: "void" | "refunded",
     refundReference?: string,
   ): Promise<boolean> {
+    const allowedSources: readonly TopUpStatus[] =
+      status === "void"
+        ? ["pending", "applied"]
+        : ["pending", "applied", "void"];
     const previous = this.topUps.get(id);
     if (
       !isPlausibleId(id) ||
       previous === undefined ||
-      (previous.status !== "pending" && previous.status !== "applied")
+      !allowedSources.includes(previous.status)
     ) {
       return Promise.resolve(false);
     }

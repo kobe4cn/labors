@@ -1842,7 +1842,10 @@ export class PostgresRepository implements Repository {
 
   // void / refunded 共用的转移（#1985）：一条条件 UPDATE，returning 有
   // 行才算本次生效（写法同 hideFailedJob）；并发的两次转移里，后拿到
-  // 行锁的那次条件重估后更新 0 行、返回 false，不会把终态改回去。
+  // 行锁的那次条件重估后更新 0 行、返回 false，不会把终态改回去。允
+  // 许的源状态按目标区分：转 void 只认 pending / applied；转 refunded
+  // 认 pending / applied / void（#2038，ADR 0018「到账不能生效就退
+  // 回」，给 #1987 的退款子票用）。
   private async transitionTopUp(
     id: string,
     status: "void" | "refunded",
@@ -1856,7 +1859,12 @@ export class PostgresRepository implements Repository {
       .where(
         and(
           eq(schema.topUps.id, id),
-          inArray(schema.topUps.status, ["pending", "applied"]),
+          inArray(
+            schema.topUps.status,
+            status === "void"
+              ? ["pending", "applied"]
+              : ["pending", "applied", "void"],
+          ),
         ),
       )
       .returning({ id: schema.topUps.id });
