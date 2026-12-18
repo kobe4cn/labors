@@ -777,7 +777,8 @@ Top-up 到账但已不能生效时的自动全额退款抛错（落 web 组）�
 webhook 回 500，Stripe 会重投、修好前每轮重试。重投时自动再退一次
 （幂等键 `topup-refund:<topUpId>`，不会重复退款）；期间 Top-up 仍是原
 状态（pending / void），Job 价格和账本没变。第一步处理：按 `error=` 看
-原因——Stripe 侧的错误到后台查这个 PaymentIntent 的请求日志，修好后靠
+原因——告警行不带 PaymentIntent id，先按 `topUpId` 在 Top-up 记录里查到
+`payment_intent_id`，Stripe 侧的错误再到后台查这个 PaymentIntent 的请求日志，修好后靠
 重投自愈；同一条 topUpId 连续多轮出现才需要人工介入。
 
 ## ALB 告警（#1740）

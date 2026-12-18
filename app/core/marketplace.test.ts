@@ -14247,8 +14247,15 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
     );
     expect(await repo.voidTopUp(topUpId)).toBe(true);
     payments.failNextRefund(new RefundAlreadyCompletedError());
+    // 钱已经退了，不是「退款失败」：不打 topup-refund-error（#2067）。
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+    try {
+      await marketplace.confirmTopUp(topUpId, paymentIntentId);
+      expect(errorSpy.mock.calls).toEqual([]);
+    } finally {
+      errorSpy.mockRestore();
+    }
 
     // Fake 网关抛错的那次不记入 refunds：本次退款没被网关受理，但
     // 「已全额退款」意味着钱已经退了，照已退处理。
