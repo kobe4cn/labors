@@ -10259,6 +10259,119 @@ test.describe.serial("主链路", () => {
     await expect(dailyCap).toHaveValue(String(config.dailyCap));
   });
 
+  // #1963（票面 Browser check）：被 Ban 期间 Auto-Grab Rule 显示「已暂停」。
+  // 种子 worker-1 是 newcomer：开场把 skilled 门槛临时降到 0（写法照
+  // auto-grab-rule.spec.ts），直接存一条已启用的规则，再调仓库 banWorker
+  // 下一个不设到期的 Ban（Operator 下 Ban 的页面还没有）。页面显示
+  // 「Paused」+ Ban 说明、规则条件仍在（en / zh-CN 各一次）；解除 Ban 后
+  // 刷新，已暂停区域消失、规则仍启用。finally 解除 Ban、停用规则、写回
+  // tier_rules 快照（tier_rules 不进 truncateAll），切回 en。
+  test("worker-1 被 Ban：Auto-Grab Rule 显示已暂停与 Ban 说明，解除后恢复（#1963）", async () => {
+    const page = workerPage!;
+    await login(page, WORKER_PHONE, "/worker/me");
+    const tierSnapshot = await repo.listTierRules();
+    const existing = await repo.getAutoGrabRule("worker-1");
+    const rule = {
+      workerId: "worker-1",
+      categoryIds: ["gardening"],
+      areaMode: "serviceArea" as const,
+      minPriceCents: 5000,
+      days: [1, 2, 3, 4, 5],
+      startTime: "09:00",
+      endTime: "17:00",
+      dailyCap: (await repo.getAutoGrabConfig()).dailyCap,
+      minIntervalMinutes: (await repo.getAutoGrabConfig()).minIntervalMinutes,
+      ...existing,
+      enabled: true,
+    };
+    let banned = false;
+    try {
+      await repo.saveTierRules(
+        tierSnapshot.map((r) =>
+          r.tier === "skilled"
+            ? { ...r, minCompletedJobs: 0, minAverageRating: null }
+            : r,
+        ),
+      );
+      await repo.saveAutoGrabRule(rule);
+      await repo.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-2",
+        reason: "E2E ban for auto-grab check",
+        expiresAt: null,
+        at: new Date(),
+      });
+      banned = true;
+
+      const enableToggle = page.getByRole("checkbox", {
+        name: "Enable Auto-Grab Rule",
+        exact: true,
+      });
+      const gardening = page.locator(
+        'input[name="categoryIds"][value="gardening"]',
+      );
+      const paused = page.getByTestId("auto-grab-paused");
+
+      // en：已暂停标题 + Ban 说明（不落进 newcomer 文案），规则仍启用、条件仍在。
+      await page.goto("/worker/me/auto-grab");
+      await expect(paused).toHaveCount(1);
+      await expect(paused.getByText("Paused", { exact: true })).toBeVisible();
+      await expect(
+        paused.getByText(
+          "Your account has been banned from grabbing new jobs.",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(page.getByText(/^Newcomers cannot/)).toHaveCount(0);
+      await expect(enableToggle).toBeChecked();
+      await expect(gardening).toBeChecked();
+      await expect(page.getByLabel("Minimum Job price (NZ$)")).toHaveValue(
+        String(rule.minPriceCents / 100),
+      );
+      await fullPageScreenshot(page, "test-results/worker-1963-auto-grab-banned-en.png");
+
+      // zh-CN：「已暂停」+「你的账号已被平台暂停接单。」。
+      await switchLang(page, "zh-CN", "/worker/me/auto-grab");
+      await expect(paused.getByText("已暂停", { exact: true })).toBeVisible();
+      await expect(
+        paused.getByText("你的账号已被平台暂停接单。", { exact: true }),
+      ).toBeVisible();
+      await fullPageScreenshot(page, "test-results/worker-1963-auto-grab-banned-zh.png");
+
+      // 解除 Ban 后刷新：已暂停区域消失，规则仍启用。
+      await repo.unbanWorker({
+        workerId: "worker-1",
+        operatorId: "operator-2",
+        reason: "E2E unban after auto-grab check",
+        at: new Date(),
+      });
+      banned = false;
+      await page.reload();
+      await expect(
+        page.getByRole("checkbox", { name: "启用 Auto-Grab Rule", exact: true }),
+      ).toBeChecked();
+      await expect(paused).toHaveCount(0);
+      await expect(page.getByText("你的账号已被平台暂停接单。")).toHaveCount(0);
+    } finally {
+      // 恢复失败不能顶掉 try 里原本的失败信息，只记日志不抛。
+      try {
+        if (banned) {
+          await repo.unbanWorker({
+            workerId: "worker-1",
+            operatorId: "operator-2",
+            reason: "E2E unban after auto-grab check",
+            at: new Date(),
+          });
+        }
+        await repo.saveAutoGrabRule({ ...rule, enabled: false });
+        await repo.saveTierRules(tierSnapshot);
+        await switchLang(page, "en", "/worker/me");
+      } catch (error) {
+        console.error(`#1963 收尾失败：${String(error)}`);
+      }
+    }
+  });
+
   // #1306（/worker/me 收款银行账户卡片，ADR 0015）：第三张独立表单。
   // 填户名和账号保存后，卡片只显示户名和掩码、账号输入框清空，整页
   //（含序列化进 <script> 的 loaderData / actionData）不含完整账号的
