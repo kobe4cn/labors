@@ -14,6 +14,7 @@ import {
   Settings,
   ShieldCheck,
   User,
+  Users,
   Wallet,
 } from "./icons";
 import type { NavItem } from "./nav";
@@ -94,10 +95,11 @@ export function requesterNavItems(lang: Lang): {
 /**
  * Operator 侧栏：顺序照 app/routes/dev.ui.tsx 的 operatorNav（jobs、
  * credentials、disputes、payouts 在 config 之前）；Jobs（#840）、资质审核
- * （credentials）、Dispute（#1292）与质保（#1545，紧接 Dispute 之后）两档
- * Operator 都显示，财务专属入口（Payouts 与 Recovery，#375、#1027）只对
- * finance 显示、排在质保之后，权限判断（user.operatorPermission ===
- * "finance"，未设按 general，ADR 0006）由调用方做完再把 isFinance 传进来。
+ * （credentials）、Dispute（#1292）、质保（#1545，紧接 Dispute 之后）与
+ * Worker（#1940，紧接质保之后）两档 Operator 都显示，财务专属入口
+ *（Payouts 与 Recovery，#375、#1027）只对 finance 显示、排在 Worker 之后，
+ * 权限判断（user.operatorPermission === "finance"，未设按 general，
+ * ADR 0006）由调用方做完再把 isFinance 传进来。
  */
 export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
   const nav: NavItem[] = [];
@@ -124,6 +126,14 @@ export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
     label: t(lang, "common.nav.operator.warranty"),
     icon: ClipboardList,
     to: "/operator/warranty-claims",
+  });
+  // Worker 列表（#2013）与 Ban 历史（#2015）的入口（#1940）：文案复用
+  // operator.workers.title（en "Workers"、zh-CN「工人」）。
+  nav.push({
+    key: "workers",
+    label: t(lang, "operator.workers.title"),
+    icon: Users,
+    to: "/operator/workers",
   });
   if (isFinance) {
     nav.push({

@@ -7,10 +7,8 @@
 // 种子预置名 → id 的口径一次批量取（loadUserNames），动作、时间、到期日都
 // 在服务端按语言拼好；不下发手机号（ADR 0013）。到期日的显示口径同列表页：
 // 到期时刻是「最后有效日次日的 NZ 00:00」，显示 Operator 定的那一天要往前
-// 退 1 毫秒再取日期。不放返回列表的链接：字面量链接会让 wiring-check 把
-// /operator/workers 的入口豁免判成过期，返回链接由 #1940 和侧栏入口一起加
-//（#2015 的 decided 评论选了方案 A）。
-import { data, useLoaderData } from "react-router";
+// 退 1 毫秒再取日期。页头有返回列表的链接（#1940），写法照 Claim 详情页。
+import { Link, data, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.workers.$id";
 
 import { commandsFor } from "../auth/commands";
@@ -138,6 +136,14 @@ export default function OperatorWorkerBanHistoryPage() {
         title={t(lang, "operator.workers.detail.title")}
         // Worker 名给运营对照（照 Claim 详情页把 Claim id 放在标题旁）。
         description={workerName}
+        actions={
+          <Link
+            to="/operator/workers"
+            className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          >
+            {t(lang, "operator.workers.detail.back")}
+          </Link>
+        }
       />
       <DataTable
         columns={columns}
