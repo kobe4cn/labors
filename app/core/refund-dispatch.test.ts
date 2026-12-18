@@ -1508,4 +1508,55 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(keys).not.toContain(`${second.id}:${initialIntentId}`);
     expect(error).toHaveBeenCalledTimes(1);
   });
+
+  it("拆分时某笔来源退款成功但落记录失败：本轮不再碰后面的来源，下一轮先按同一个键重放这笔、补上记录再接着退（#2100 代理验收）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const job = paid.job;
+    const initialIntentId = paid.intentId;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    // 来源 [Y（1_262）, 首次付款]，分录 2_000 要拆到两笔上
+    const topUpY = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    const entry = await appendRefundEntry(repo, job.id, "r1", 2_000);
+
+    // 第一轮：Y 上退款成功、落记录失败，本轮停在 Y
+    vi.spyOn(repo, "recordGatewayRefundPart").mockRejectedValueOnce(
+      new Error("db down"),
+    );
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(String(error.mock.calls[0]?.[0])).toContain(
+      "refund succeeded but record failed",
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(
+      refundCalls.mock.calls.map((call) => [
+        call[0]?.idempotencyKey,
+        call[0]?.amount,
+      ]),
+    ).toEqual([
+      [`${entry.id}:${topUpY.paymentIntentId}`, 1_262],
+      [`${entry.id}:${topUpY.paymentIntentId}`, 1_262],
+      [`${entry.id}:${initialIntentId}`, 738],
+    ]);
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(parts.map((part) => [part.paymentIntentId, part.amount])).toEqual([
+      [topUpY.paymentIntentId, 1_262],
+      [initialIntentId, 738],
+    ]);
+    expect(error).toHaveBeenCalledTimes(1);
+  });
 });
