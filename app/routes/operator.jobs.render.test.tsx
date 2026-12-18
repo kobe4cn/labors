@@ -88,8 +88,10 @@ describe("/operator/jobs 渲染（zh-CN）", () => {
     const html = renderJobs(ROWS, "zh-CN");
 
     expect(html).not.toContain("接单 Worker");
-    // PC 表头一个 <th>、手机卡片标签一个 <span>，文本节点都恰好是工人。
-    expect(html.match(/>工人</g)).toHaveLength(2);
+    // PC 表头一个 <th>、手机卡片标签一个 <span>，文本节点都恰好是工人；
+    // 外壳侧栏的「工人」导航项（#1940，operator.workers.title）再占一个。
+    expect(html.match(/>工人</g)).toHaveLength(3);
+    expect(html).toMatch(/href="\/operator\/workers"[^>]*>[\s\S]*?>工人</);
   });
 
   it("价格列表头是「工单价格」（#1170）", () => {
