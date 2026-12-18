@@ -46,9 +46,7 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   listOrganizationJobs: "#1478",
   // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
-  // Worker Ban：页面由 #1939 接上。
-  banWorker: "#1939",
-  unbanWorker: "#1939",
+  // Worker Ban：下 Ban / 解除在列表页（#2014）；历史详情页由 #2015 接上。
   workerBanHistory: "#1939",
   // Worker 读自己当前的 Ban：「我的」页提示由 #2009 接上。
   myActiveBan: "#2009",
