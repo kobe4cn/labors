@@ -476,6 +476,33 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     expect(result.timeWindowText).toBe("12 Jan 2027, 9:00 am – 11:00 am");
   });
 
+  it("被 Ban（未到期）的 Worker 仍能看自己的单（#2008，#1493 Q4/Q6）：loader 照常返回标题、状态与时间窗", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    await marketplace.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows",
+      // 到期按共享的 FakeClock 算（resetWorkerRouteState 停在 2027-01-10）。
+      expiresAt: new Date(workerRouteState.clock!.now().getTime() + 7 * 24 * 60 * 60_000),
+    });
+    // 前置条件：Ban 确实生效中，否则这条回归测试会空过。
+    expect(await marketplace.activeBanOf("worker-1")).toMatchObject({
+      reason: "Repeated no-shows",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { assignmentId: string; title: string; status: string; timeWindowText: string };
+
+    expect(result.assignmentId).toBe(assignment.id);
+    expect(result.title).toBe("Garden tidy-up");
+    expect(result.status).toBe("grabbed");
+    expect(result.timeWindowText).toBe("12 Jan 2027, 9:00 am – 11:00 am");
+  });
+
   // #1528：详情页「聊天」入口的 href 要 Assignment id，从 loader 下发
   //（组件不用 useParams，渲染数据统一走 loader，写法同 requester 详情的
   // jobId）；必须是库里这张单的 id。

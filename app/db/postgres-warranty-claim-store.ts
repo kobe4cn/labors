@@ -1,4 +1,15 @@
-import { and, asc, desc, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  like,
+  notExists,
+  or,
+  sql,
+} from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -7,6 +18,7 @@ import {
   ACTIVE_WARRANTY_REPAIR_STATUSES,
   GuaranteeAmountError,
   WarrantyClaimAlreadyOpenError,
+  WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
   guaranteePaidForJob,
   type GuaranteeCap,
@@ -365,7 +377,10 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
           .for("update");
         // 拿到锁后先做带前置状态的条件 UPDATE，再查占用（顺序与内存实现
         // 一致）：状态不符时返回 undefined，不因占用已满误抛
-        // GuaranteeAmountError。
+        // GuaranteeAmountError。WHERE 里的 NOT EXISTS（#1981，验收标准 3）
+        // 是「Claim 有未结案（resolved_at 为空）的质保期 Dispute」的门禁：
+        // 检查在锁后、并进同一条 UPDATE（ADR 0005，不能先读再判），按
+        // Claim 过滤（#432 决定 2A）——别的 Claim 上的 Dispute 不拦这张。
         const rows = await tx
           .update(schema.warrantyClaims)
           .set(columnsOf(update))
@@ -373,6 +388,17 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
             and(
               eq(schema.warrantyClaims.id, claimId),
               inArray(schema.warrantyClaims.status, [...expected]),
+              notExists(
+                tx
+                  .select({ one: sql`1` })
+                  .from(schema.warrantyDisputes)
+                  .where(
+                    and(
+                      eq(schema.warrantyDisputes.claimId, claimId),
+                      isNull(schema.warrantyDisputes.resolvedAt),
+                    ),
+                  ),
+              ),
             ),
           )
           .returning();
@@ -813,29 +839,71 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
 
   async insertDispute(dispute: NewWarrantyDispute): Promise<WarrantyDispute> {
     try {
-      const rows = await this.db
-        .insert(schema.warrantyDisputes)
-        .values({
-          id: crypto.randomUUID(),
-          claimId: dispute.claimId,
-          assignmentId: dispute.assignmentId,
-          jobId: dispute.jobId,
-          raisedBy: dispute.raisedBy,
-          raisedAt: dispute.raisedAt,
-          statement: dispute.statement,
-          photoRefs: [...dispute.photoRefs],
-          verdictKind: dispute.verdictKind ?? null,
-          amountCents: dispute.amountCents ?? null,
-          submittedBy: dispute.submittedBy ?? null,
-          submittedAt: dispute.submittedAt ?? null,
-          confirmedBy: dispute.confirmedBy ?? null,
-          resolvedAt: dispute.resolvedAt ?? null,
-        })
-        .returning();
-      return disputeFromRow(rows[0]!);
+      return await this.db.transaction(async (tx) => {
+        // 先按 claimId 找到 Claim 的 Assignment 行并锁住（#1981，验收标准
+        // 1）：与 assignRepair / insert（Claim）锁同一行，发起 Dispute 与
+        // 另派返修、开新 Claim 在同一把锁上排队，之后的状态复查才是「锁后
+        // 复查」（ADR 0005）。锁的是 Claim 自己的 assignment_id（不是
+        // payload 里的）——这正是 assignRepair 锁的那一行，payload 的
+        // assignment_id 留给插行时的外键去验。Claim 不存在时没有行可锁，
+        // 跳过状态检查，插行时撞外键抛原始错误（#1979 口径）；claimId
+        // 形状不对（含 NUL 等）这条查询就抛原始错误，到不了后面。
+        const claimRows = await tx
+          .select({ assignmentId: schema.warrantyClaims.assignmentId })
+          .from(schema.warrantyClaims)
+          .where(eq(schema.warrantyClaims.id, dispute.claimId));
+        if (claimRows[0] !== undefined) {
+          await tx
+            .select({ id: schema.assignments.id })
+            .from(schema.assignments)
+            .where(eq(schema.assignments.id, claimRows[0].assignmentId))
+            .for("update");
+          // 拿到锁后复查 Claim 仍是 refused / timedOut：并发下可能同时
+          // 通过上层（facade）的前置检查，存储层再挡一道（与内存实现
+          // 同型，core 转成同款业务错误）。状态要在锁之后重读——上面
+          // 那条查询是拿锁地址用的，读到的状态可能已被排队的事务改掉。
+          const statusRows = await tx
+            .select({ status: schema.warrantyClaims.status })
+            .from(schema.warrantyClaims)
+            .where(eq(schema.warrantyClaims.id, dispute.claimId));
+          const status = statusRows[0]?.status;
+          if (
+            status !== undefined &&
+            status !== "refused" &&
+            status !== "timedOut"
+          ) {
+            throw new WarrantyClaimStateError(
+              dispute.claimId,
+              `in status ${status}`,
+            );
+          }
+        }
+        const rows = await tx
+          .insert(schema.warrantyDisputes)
+          .values({
+            id: crypto.randomUUID(),
+            claimId: dispute.claimId,
+            assignmentId: dispute.assignmentId,
+            jobId: dispute.jobId,
+            raisedBy: dispute.raisedBy,
+            raisedAt: dispute.raisedAt,
+            statement: dispute.statement,
+            photoRefs: [...dispute.photoRefs],
+            verdictKind: dispute.verdictKind ?? null,
+            amountCents: dispute.amountCents ?? null,
+            submittedBy: dispute.submittedBy ?? null,
+            submittedAt: dispute.submittedAt ?? null,
+            confirmedBy: dispute.confirmedBy ?? null,
+            resolvedAt: dispute.resolvedAt ?? null,
+          })
+          .returning();
+        return disputeFromRow(rows[0]!);
+      });
     } catch (error) {
       // 并发下两次发起同时插入：claim_id 的唯一约束只放一张过（#432
-      // 决定 2A），转成与内存实现相同的业务错误
+      // 决定 2A），转成与内存实现相同的业务错误。唯一约束在插行时检查、
+      // 外键是行后触发器，所以重复发起先于 assignment_id 的外键报错
+      //（与内存实现的检查次序一致，#1979）。
       if (isUniqueViolationOn(error, "warranty_disputes_claim_id_unique")) {
         throw new WarrantyDisputeAlreadyExistsError(dispute.claimId);
       }
