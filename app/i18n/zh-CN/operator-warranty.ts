@@ -111,6 +111,12 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.verdict.form.error.kind": "请选择一种裁决。",
   "operator.warranty.dispute.verdict.form.error.conflict":
     "这条 Dispute 已提交裁决或已结案，请刷新页面查看最新状态。",
+  // 证据页的财务确认（#2138）：只有提交人以外的财务看到按钮；措辞照
+  // operator.disputeEvidence.confirm.*。
+  "operator.warranty.dispute.verdict.confirm.button": "确认裁决",
+  "operator.warranty.dispute.verdict.confirm.saving": "确认中",
+  "operator.warranty.dispute.verdict.confirm.selfSubmitted":
+    "你提交的裁决须由另一位财务确认。",
   // Claim 详情页通向证据页的链接（#2026）。
   "operator.warranty.detail.viewDispute": "查看 Dispute",
 };

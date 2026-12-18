@@ -25,7 +25,7 @@ import {
   rejectOnce,
   submitEvidence,
 } from "./support/flow";
-import { repo } from "./support/db";
+import { pool, repo } from "./support/db";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 
@@ -37,6 +37,10 @@ const WORKER_PHONE = "+64210000199";
 const OPERATOR_PHONE = "+64210000200";
 const VERDICT_WORKER_PHONE = "+64210000203";
 const VERDICT_OPERATOR_PHONE = "+64210000204";
+// 第三个用例（#2138）：Worker 不登录；普通运营提交裁决，另一位财务确认。
+const CONFIRM_WORKER_PHONE = "+64210000205";
+const CONFIRM_GENERAL_PHONE = "+64210000206";
+const CONFIRM_FINANCE_PHONE = "+64210000207";
 
 test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
   let generalPage: Page | undefined;
@@ -293,6 +297,136 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     } finally {
       await loginContext.close();
     }
+  });
+
+  // #2108 拆 5c-2（#2138 Browser check）：普通运营提交退款 10.00 后看不到
+  // 「Confirm ruling」按钮（只看到「须由另一位财务确认」的提示）；换财务
+  // 打开同一页有按钮，点了回本页、区块变 Resolved、按钮消失；账本多两条
+  // Guarantee 分录（GUARANTEE → REQUESTER、RECOVERY:<w> → GUARANTEE），
+  // Claim 变 guaranteed。
+  test("普通运营提交退款后看不到确认按钮；财务点「Confirm ruling」后区块变 Resolved、按钮消失，账本多两条 Guarantee 分录、Claim 变 guaranteed（#2138）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: CONFIRM_WORKER_PHONE,
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E warranty verdict confirmation",
+    );
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await submitEvidence(worker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The fence gate hinge broke again",
+    );
+    await refuseWarrantyClaim(worker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "Worker refused to come back and fix the hinge.",
+    );
+    await repo.createUser({
+      phone: CONFIRM_GENERAL_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const finance = await repo.createUser({
+      phone: CONFIRM_FINANCE_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+
+    // ---- 普通运营：提交退款 10.00 → 待财务确认，没有确认按钮。----
+    const generalContext = await browser.newContext();
+    try {
+      const general = await generalContext.newPage();
+      await login(general, CONFIRM_GENERAL_PHONE, evidenceUrl);
+      const form = general.getByTestId("warranty-verdict-form");
+      await form.getByRole("radio", { name: "Refund" }).check();
+      await form
+        .getByRole("textbox", { name: "Refund amount (NZD)" })
+        .fill("10.00");
+      await form.getByRole("button", { name: "Submit ruling" }).click();
+      const rows = rowsOf(cardOf(general, "Ruling status"));
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(cell(rows, "Refund amount")).toHaveText(/^NZ\$10\.00$/);
+      // 提交人本人只看到提示；按钮和确认表单都不在。
+      await expect(
+        general.getByText(
+          "A ruling you submitted must be confirmed by another finance operator.",
+        ),
+      ).toBeVisible();
+      await expect(
+        general.getByRole("button", { name: "Confirm ruling" }),
+      ).toHaveCount(0);
+      await expect(general.getByTestId("warranty-verdict-confirm")).toHaveCount(
+        0,
+      );
+    } finally {
+      await generalContext.close();
+    }
+
+    // ---- 财务：同一页有按钮，点了回本页、Resolved、按钮消失。----
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const financeContext = await browser.newContext();
+    try {
+      const page = await financeContext.newPage();
+      await login(page, CONFIRM_FINANCE_PHONE, evidenceUrl);
+      const rows = rowsOf(cardOf(page, "Ruling status"));
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      const confirm = page.getByRole("button", { name: "Confirm ruling" });
+      await expect(confirm).toBeVisible();
+      await confirm.click();
+      await expect(page).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      await expect(cell(rows, "Status")).toHaveText(/^Resolved$/);
+      await expect(cell(rows, "Ruling")).toHaveText(/^Refund$/);
+      await expect(confirm).toHaveCount(0);
+      await expect(page.getByTestId("warranty-verdict-confirm")).toHaveCount(0);
+    } finally {
+      await financeContext.close();
+    }
+
+    // 账本多两条 Guarantee 分录，Claim 变 guaranteed，记下确认人。
+    const entries = await repo.listLedgerEntries();
+    expect(entries.length).toBe(ledgerBefore + 2);
+    // 两条分录的 memo 都带 claim id（写法见 app/core/warranty-claim.ts）。
+    const added = entries
+      .filter((e) => e.memo.includes(claim.id))
+      .map((e) => ({
+      from: e.from,
+      to: e.to,
+      amount: e.amount,
+    }));
+    expect(added).toHaveLength(2);
+    expect(added).toEqual(
+      expect.arrayContaining([
+        { from: "GUARANTEE", to: "REQUESTER:requester-1", amount: 1000 },
+        { from: `RECOVERY:${worker.id}`, to: "GUARANTEE", amount: 1000 },
+      ]),
+    );
+    const { rows: disputeRows } = await pool.query<{
+      confirmed_by: string | null;
+      resolved_at: Date | null;
+      status: string;
+    }>(
+      `select d.confirmed_by, d.resolved_at, c.status
+         from warranty_disputes d join warranty_claims c on c.id = d.claim_id
+        where d.claim_id = $1`,
+      [claim.id],
+    );
+    expect(disputeRows).toHaveLength(1);
+    expect(disputeRows[0].confirmed_by).toBe(finance.id);
+    expect(disputeRows[0].resolved_at).not.toBeNull();
+    expect(disputeRows[0].status).toBe("guaranteed");
   });
 });
 
