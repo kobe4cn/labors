@@ -319,6 +319,32 @@ export interface AssignmentRepository {
     entries: NewLedgerEntry[],
   ): Promise<Assignment | undefined>;
   /**
+   * Variation Top-up 的到账生效（#1989，ADR 0018「到账再生效」）：在
+   * 同一个原子写入里条件更新 Assignment（批准最新一条 Variation，整体
+   * 覆盖）、追加多笔账本条目、把这笔 Top-up 从 pending 转 applied。
+   * 前提：Top-up 存在、status 是 pending、kind 是 variation、
+   * assignmentId 等于 next.id，且该 Assignment 满足 expected（同
+   * transitionAssignment）；expected 里最后一条 Variation 必须 pending、
+   * 且下标等于 Top-up 的 variationIndex（旧 Variation 被拒后它的 Top-up
+   * 晚到，不能批准新提的那条，#2205 代理验收补充）；任一不符就整体不写（Top-up 状态、
+   * Assignment、账本都不动）、返回 undefined。Top-up 的 updatedAt 写
+   * 传入的 appliedAt（同 applyTopUpPriceChange，getJobFundingSources
+   * 拿它当 effectiveAt）。同一笔 Top-up 第二次调用（webhook 重投）因
+   * 已不是 pending 而返回 undefined，不重复记账。ConfirmTopUp 的
+   * Variation 分支走它；transitionAssignmentWithEntries 不处理
+   * Top-up、applyTopUpPriceChange 只认 price_change，所以单独一条。
+   * 不改 Job 价格：Variation 的差额在 Acceptance 计入 Worker 应付
+   *（ADR 0004）。PostgreSQL 适配器用一个事务（同一连接）实现，fake
+   * 在同步段里完成。
+   */
+  applyVariationTopUp(
+    topUpId: string,
+    next: Assignment,
+    expected: AssignmentPrecondition,
+    entries: NewLedgerEntry[],
+    appliedAt: Date,
+  ): Promise<Assignment | undefined>;
+  /**
    * 条件更新 Assignment，并在同一原子写入里把它的 Job 从 grabbed
    * 转成 jobTo、追加多笔账本条目（#629，Worker Abandonment 的存储
    * 基础，命令是 AssignmentCommands.abandon，#631）：Job 用 next.jobId

@@ -6,6 +6,7 @@ import {
   REWORK_WINDOW_MS,
 } from "./acceptance";
 import {
+  AdditionalBonusDuplicateError,
   AdditionalBonusInputError,
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
@@ -1602,6 +1603,138 @@ describe("publishJob 开放阶段（#741）", () => {
       });
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1008：Priority 候选还要持有 Job 要求的全部有效 Credential（口径
+  // 同 grab 的拦截，missingCredentials）。plumbing 的 Category 预置
+  // ["plumber"]，发布时已并进 job.requiredCredentials。可见性不判
+  // Credential（worker-visibility）：报了 plumbing、持 electrician 判到
+  // certified 的人照样可见，但缺 plumber 抢不了，不算候选。
+  it("Job 要求 plumber 而 certified 候选只有 electrician：缺 Credential 不算 Priority 候选，Priority Window 跳过", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-no-plumber", categoryIds: ["plumbing"] }),
+      );
+      // 有效的 electrician：hasCredential 成立、判到 certified。
+      await grantCertifiedCredential(repo, "w-no-plumber", "wc-1008-a");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("同一个候选持有效 plumber：算 Priority 候选（反例对照）", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-plumber", categoryIds: ["plumbing"] }),
+      );
+      await repo.createWorkerCredential({
+        id: "wc-1008-b",
+        workerId: "w-plumber",
+        typeId: "plumber",
+        licenceNumber: "PW-1008-b",
+        photoRef: "photo-1008-b",
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1008：提前量不足 1 小时（computeOpenPhases 的两段必为 0）时不
+  // 扫描 Worker：就算 Favorite 与 certified 候选都在，四个读取也 0 次。
+  it("Time Window 开始前不足 1 小时：不扫描 Worker（四个读取 0 次），两段都等于发布时刻", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+      await repo.setRequesterMark("r1", "w-fav", "favorite");
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-cert" }));
+      await grantCertifiedCredential(repo, "w-cert", "wc-1008-c");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      // 开始在发布后 59 分钟：不足 MIN_LEAD_BEFORE_START_MS（60 分钟）。
+      const scans = [
+        vi.spyOn(repo, "listWorkerProfiles"),
+        vi.spyOn(repo, "listWorkerTierInputs"),
+        vi.spyOn(repo, "listRequesterMarks"),
+        vi.spyOn(repo, "getWorkerProfile"),
+      ];
+      try {
+        const job = await marketplace.publishJob({
+          ...candidateJobInput(),
+          timeWindow: {
+            start: new Date(NOW.getTime() + 59 * 60_000),
+            end: new Date(NOW.getTime() + 24 * 3600_000),
+          },
+        });
+        for (const read of scans) {
+          expect(read).not.toHaveBeenCalled();
+        }
+        // 直接公开：不是 30 / 40 分钟的阶段。
+        expect(await repo.getJobOpenPhase(job.id)).toEqual({
+          favoriteUntil: NOW,
+          priorityUntil: NOW,
+        });
+      } finally {
+        for (const read of scans) read.mockRestore();
+      }
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // 边界（#1008 的 Watch out）：正好 60 分钟与 computeOpenPhases 的
+  // 阈值一致，用 < 不用 <=，仍然要扫描（有 Favorite 候选就找得到）。
+  // 60 分钟提前量下两段压缩为 0，阶段值与直接公开相同，只能靠读取
+  // 发生过来区分。
+  it("Time Window 开始前正好 1 小时：仍然扫描 Worker（不提前返回）", async () => {
+    const { repo, marketplace } = await setup();
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+
+    const marks = vi.spyOn(repo, "listRequesterMarks");
+    try {
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        timeWindow: {
+          start: new Date(NOW.getTime() + 60 * 60_000),
+          end: new Date(NOW.getTime() + 24 * 3600_000),
+        },
+      });
+      expect(marks).toHaveBeenCalled();
+      // computeOpenPhases 的口径：可用时长 0，两段都压到发布时刻。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: NOW,
+        priorityUntil: NOW,
+      });
+    } finally {
+      marks.mockRestore();
     }
   });
 });
@@ -6376,6 +6509,117 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
           priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
         });
       });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1008：加价重开走同一道 Credential 过滤（口径同发布）。缺 plumber
+  // 的 certified 候选重开不出 Priority Window；持有效 plumber 的照常
+  // 重开（反例对照）。
+  it("加价重开时 Job 要求 plumber 而候选只有 electrician：priorityUntil = 改价时刻", async () => {
+    const { repo, marketplace, clock } = await setup();
+    try {
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-no-plumber", categoryIds: ["plumbing"] }),
+      );
+      await grantCertifiedCredential(repo, "w-no-plumber", "wc-1008-d");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+      // 发布时同样不算候选：两段都等于发布时刻。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: NOW,
+        priorityUntil: NOW,
+      });
+
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+      // 缺 Credential：重开不出 Priority Window。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 60_000),
+        priorityUntil: new Date(NOW.getTime() + 60_000),
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("加价重开时候选持有效 plumber：以改价时刻重开 Priority Window（反例对照）", async () => {
+    const { repo, marketplace, clock } = await setup();
+    try {
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-plumber", categoryIds: ["plumbing"] }),
+      );
+      await repo.createWorkerCredential({
+        id: "wc-1008-e",
+        workerId: "w-plumber",
+        typeId: "plumber",
+        licenceNumber: "PW-1008-e",
+        photoRef: "photo-1008-e",
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 60_000),
+        priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  // #1008：加价重开同样在提前量不足 1 小时时不扫描 Worker。
+  it("加价重开时距 Time Window 开始不足 1 小时：不扫描 Worker（四个读取 0 次），两段都等于改价时刻", async () => {
+    const { repo, marketplace, clock } = await setup();
+    try {
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+      await repo.setRequesterMark("r1", "w-fav", "favorite");
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-cert" }));
+      await grantCertifiedCredential(repo, "w-cert", "wc-1008-f");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      // 拨到距 Time Window 开始 55 分钟（24 小时 − 23 小时 5 分钟）。
+      clock.advance(23 * 3600_000 + 5 * 60_000);
+      const repricedAt = new Date(NOW.getTime() + 23 * 3600_000 + 5 * 60_000);
+      const scans = [
+        vi.spyOn(repo, "listWorkerProfiles"),
+        vi.spyOn(repo, "listWorkerTierInputs"),
+        vi.spyOn(repo, "listRequesterMarks"),
+        vi.spyOn(repo, "getWorkerProfile"),
+      ];
+      try {
+        await marketplace.changeJobPrice("r1", job.id, 20_000);
+        for (const read of scans) {
+          expect(read).not.toHaveBeenCalled();
+        }
+        // 直接公开：不是 10 分钟的 Priority Window。
+        expect(await repo.getJobOpenPhase(job.id)).toEqual({
+          favoriteUntil: repricedAt,
+          priorityUntil: repricedAt,
+        });
+      } finally {
+        for (const read of scans) read.mockRestore();
+      }
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
@@ -13670,6 +13914,7 @@ describe("grantAdditionalBonus（#161）", () => {
       "w1",
       "25.50",
       "周末加班",
+      "01234567-89ab-cdef-0123-456789abcdef",
     );
 
     expect(bonus).toMatchObject({
@@ -13678,8 +13923,11 @@ describe("grantAdditionalBonus（#161）", () => {
       reason: "周末加班",
       operatorId: "op-1",
     });
-    // 暂不带幂等键（#1281）：返回值和读出的记录都显式是 null
-    expect(bonus).toHaveProperty("idempotencyKey", null);
+    // 传入的幂等键（#1282）原样写进返回值和记录
+    expect(bonus).toHaveProperty(
+      "idempotencyKey",
+      "01234567-89ab-cdef-0123-456789abcdef",
+    );
     expect(await repo.listAdditionalBonuses()).toEqual([bonus]);
     const entries = await marketplace.getLedger();
     // Bonus 这一条：平台专户 BONUS 出资，不挂 Job（ADR 0004 边界 2）
@@ -13701,7 +13949,13 @@ describe("grantAdditionalBonus（#161）", () => {
     const { marketplace, repo } = await setup();
     await createUser(repo, "w1", "worker");
     await saveBankAccount(repo, "w1");
-    await marketplace.grantAdditionalBonus("op-1", "w1", "25.50", "周末加班");
+    await marketplace.grantAdditionalBonus(
+      "op-1",
+      "w1",
+      "25.50",
+      "周末加班",
+      "bonus-key-payout-1",
+    );
     await marketplace.runPayout("op-1");
     const ledgerCount = (await marketplace.getLedger()).length;
 
@@ -13734,7 +13988,7 @@ describe("grantAdditionalBonus（#161）", () => {
       note: { text: "Fridge moved.", lang: "en" },
     });
     await marketplace.accept("r1", assignment.id);
-    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
+    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班", "bonus-key-merge-1");
 
     const payout = await marketplace.runPayout("op-2");
 
@@ -13746,7 +14000,7 @@ describe("grantAdditionalBonus（#161）", () => {
     await createUser(repo, "w1", "worker");
     await saveBankAccount(repo, "w1");
     await oweRecovery(repo, "w1");
-    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
+    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班", "bonus-key-recovery-1");
 
     const payout = await marketplace.runPayout("op-2");
 
@@ -13766,7 +14020,7 @@ describe("grantAdditionalBonus（#161）", () => {
 
     for (const amount of ["0", "-1", "1000.01", "abc", "1e3", 42]) {
       await expect(
-        marketplace.grantAdditionalBonus("op-1", "w1", amount, "加班"),
+        marketplace.grantAdditionalBonus("op-1", "w1", amount, "加班", "bonus-key-amount-1"),
       ).rejects.toBeInstanceOf(AdditionalBonusInputError);
     }
 
@@ -13781,7 +14035,7 @@ describe("grantAdditionalBonus（#161）", () => {
 
     for (const reason of ["", "   ", "あ".repeat(501), "加班\u0000"]) {
       await expect(
-        marketplace.grantAdditionalBonus("op-1", "w1", "20.00", reason),
+        marketplace.grantAdditionalBonus("op-1", "w1", "20.00", reason, "bonus-key-reason-1"),
       ).rejects.toBeInstanceOf(AdditionalBonusInputError);
     }
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
@@ -13793,6 +14047,7 @@ describe("grantAdditionalBonus（#161）", () => {
       "w1",
       "20.00",
       "  周末加班\t第二行\n",
+      "bonus-key-reason-2",
     );
     expect(bonus.reason).toBe("周末加班\t第二行");
   });
@@ -13808,7 +14063,7 @@ describe("grantAdditionalBonus（#161）", () => {
     // 形状关卡这条会变红）
     for (const workerId of ["w\u00001", "w1/..", 42]) {
       await expect(
-        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班"),
+        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班", "bonus-key-worker-1"),
       ).rejects.toThrow(/invalid id shape/);
     }
     await expect(
@@ -13817,13 +14072,57 @@ describe("grantAdditionalBonus（#161）", () => {
         "no-such-worker",
         "20.00",
         "加班",
+        "bonus-key-worker-1",
       ),
     ).rejects.toBeInstanceOf(AdditionalBonusWorkerNotFoundError);
     // 角色不符：Requester / Operator 都不能收 Bonus
     for (const workerId of ["someone", "op-9"]) {
       await expect(
-        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班"),
+        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班", "bonus-key-worker-1"),
       ).rejects.toThrow(/has role/);
+    }
+
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual([]);
+  });
+
+  it("同一个幂等键第二次发放抛 AdditionalBonusDuplicateError，Bonus 记录与账本条数都不变（#1282）", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    const key = "01234567-89ab-cdef-0123-456789abcdef";
+
+    await marketplace.grantAdditionalBonus("op-1", "w1", "25.00", "周末加班", key);
+    const ledgerAfterFirst = (await marketplace.getLedger()).length;
+
+    await expect(
+      marketplace.grantAdditionalBonus("op-1", "w1", "25.00", "周末加班", key),
+    ).rejects.toBeInstanceOf(AdditionalBonusDuplicateError);
+
+    // 不悄悄去重也不重复发放：重放的调用什么都没写
+    expect(await repo.listAdditionalBonuses()).toHaveLength(1);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerAfterFirst);
+  });
+
+  it("幂等键不合法抛 AdditionalBonusInputError，不写库（#1282）", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+
+    for (const key of [
+      "",
+      "   ",
+      "k".repeat(101),
+      "key\ttab",
+      "key\nlf",
+      "key/slash",
+      "key\\backslash",
+      "ｋｅｙ-fullwidth",
+      null,
+      42,
+    ]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班", key),
+      ).rejects.toBeInstanceOf(AdditionalBonusInputError);
     }
 
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);

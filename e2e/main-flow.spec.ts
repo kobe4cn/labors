@@ -40,6 +40,7 @@ import { tierForWorker } from "../app/core/tier";
 import { maskNzBankAccount } from "../app/worker/bank-account";
 import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
 import {
+  advanceRefunds,
   marketplace,
   moveJobStartToSoon,
   pool,
@@ -48,7 +49,10 @@ import {
   warrantyClaims,
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
-import { stubRequests } from "./support/external-api-stub";
+import {
+  stubRefundRequests,
+  stubRequests,
+} from "./support/external-api-stub";
 import {
   CANDIDATE_FIELDS,
   CANDIDATE_ID,
@@ -84,6 +88,7 @@ import {
   refuseWarrantyClaim,
   rejectOnce,
   rejectVariation,
+  orderRework,
   proposeVariation,
   proposeVariationWithNoteEn,
   seedE2eOrganization,
@@ -447,6 +452,10 @@ test.describe.serial("主链路", () => {
   // #1295 用例里被全额付款的 Worker：名下有一笔应付、没有银行账户，#1441
   // 另建一批（走「转账失败」）时给它存银行账户。
   let financeConfirmedWorkerId = "";
+  // #2163：#1295 用例财务确认结案的单、#1609 用例只提交未确认的单——
+  // Requester Job 页标题旁徽章分别是 Resolved 与 In dispute。
+  let financeConfirmedJobId = "";
+  let selfSubmittedRulingJobId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -2584,6 +2593,145 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", job.id);
   });
 
+  // Stripe 退款事件（#2130，#1996 拆 5/6）：同上一条，用服务进程的
+  // STRIPE_WEBHOOK_SECRET 签名，从浏览器上下文 POST 到真实的 webhook 路由。
+  // 网关外（不带 ledgerEntryId）的 refund.created 计入已退金额，之后取消
+  // 这张单、测试进程推进一次派发：桩只收到扣掉网关外退款后的余额。平台
+  // 退款收到 refund.failed 后落 failed，再推进也不重发。不可信的事件体
+  // 一律 200 且不写库。告警行（opsAlert）在服务进程的 stderr 里，由路由
+  // 单测 app/routes/payments.stripe.webhook.test.ts 断言。
+  test("Stripe 退款 webhook：网关外退款计入、派发按余额封顶，refund.failed 落 failed 不重发，不可信事件体不写库（#2130）", async () => {
+    const page = requesterPage!;
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "whsec_e2e";
+    let eventSeq = 0;
+    const postRefundEvent = async (type: string, refund: unknown) => {
+      eventSeq += 1;
+      const payload = JSON.stringify({
+        id: `evt_e2e_refund_${eventSeq}`,
+        object: "event",
+        type,
+        created: Math.floor(Date.now() / 1000),
+        data: { object: refund },
+      });
+      const response = await page.request.post("/payments/stripe/webhook", {
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": Stripe.webhooks.generateTestHeaderString({
+            payload,
+            secret: webhookSecret,
+          }),
+        },
+        data: payload,
+      });
+      return response.status();
+    };
+    const eventOf = async (refundId: string) =>
+      (await repo.listGatewayRefundEvents()).find(
+        (event) => event.refundId === refundId,
+      );
+    const stubRefundsFor = async (paymentIntent: string) =>
+      (await stubRefundRequests()).filter(
+        (refund) => refund.paymentIntent === paymentIntent,
+      );
+
+    const job = await publishE2eJob("requester-1", "E2E gateway refund event job");
+    const payment = await repo.getJobPayment(job.id);
+    const intentId = payment?.paymentIntentId;
+    if (payment === undefined || intentId === undefined) {
+      throw new Error("publishE2eJob 之后没有这张单的 PaymentIntent");
+    }
+    const paidTotal = payment.price + payment.fee;
+
+    // 网关外退款 NZ$50：200，记成 external / succeeded。
+    const externalId = `re_e2eext${Date.now()}`;
+    expect(
+      await postRefundEvent("refund.created", {
+        id: externalId,
+        object: "refund",
+        payment_intent: intentId,
+        amount: 5000,
+        status: "succeeded",
+        metadata: {},
+      }),
+    ).toBe(200);
+    expect(await eventOf(externalId)).toMatchObject({
+      paymentIntentId: intentId,
+      amount: 5000,
+      origin: "external",
+      status: "succeeded",
+    });
+
+    // 取消后推进一次：桩上这张单的退款合计 = 已付 − 网关外的 NZ$50，
+    // 都带分录 id；再推一次不再发。
+    await cancelE2eJob("requester-1", job.id);
+    expect(await stubRefundsFor(intentId)).toEqual([]);
+    await advanceRefunds();
+    const dispatched = await stubRefundsFor(intentId);
+    expect(dispatched.length).toBeGreaterThan(0);
+    expect(dispatched.reduce((sum, refund) => sum + refund.amount, 0)).toBe(
+      paidTotal - 5000,
+    );
+    expect(dispatched.every((refund) => refund.ledgerEntryId !== null)).toBe(
+      true,
+    );
+    await advanceRefunds();
+    expect(await stubRefundsFor(intentId)).toEqual(dispatched);
+
+    // 平台发出的第一笔退款在网关上失败：refund.failed 200、落 failed /
+    // platform；同一事件重放仍 200；再推进也不给这条分录重发。
+    const platformRecord = (await repo.listGatewayRefunds()).find(
+      (record) =>
+        record.jobId === job.id &&
+        record.ledgerEntryId === dispatched[0]!.ledgerEntryId,
+    );
+    if (platformRecord === undefined) {
+      throw new Error("推进后 gateway_refunds 里没有第一笔退款的记录");
+    }
+    const failedRefund = {
+      id: platformRecord.reference,
+      object: "refund",
+      payment_intent: intentId,
+      amount: platformRecord.amount,
+      status: "failed",
+      metadata: { ledgerEntryId: platformRecord.ledgerEntryId },
+    };
+    for (let i = 0; i < 2; i++) {
+      expect(await postRefundEvent("refund.failed", failedRefund)).toBe(200);
+    }
+    expect(await eventOf(platformRecord.reference)).toMatchObject({
+      origin: "platform",
+      status: "failed",
+    });
+    await advanceRefunds();
+    expect(await stubRefundsFor(intentId)).toEqual(dispatched);
+
+    // 不可信的事件体：退款号不是 re_ 开头、payment_intent 是对象、金额
+    // 不是正整数、status 不在白名单、退款号带换行——都 200，不写库。
+    const badIds = [
+      "e2ebadprefix",
+      "re_e2ebadintent",
+      "re_e2ebadamount",
+      "re_e2ebadstatus",
+      "re_e2ebad\nline",
+    ];
+    const badBodies = [
+      { id: badIds[0], payment_intent: intentId, amount: 100, status: "succeeded" },
+      { id: badIds[1], payment_intent: { id: intentId }, amount: 100, status: "succeeded" },
+      { id: badIds[2], payment_intent: intentId, amount: -100, status: "succeeded" },
+      { id: badIds[3], payment_intent: intentId, amount: 100, status: "refunded" },
+      { id: badIds[4], payment_intent: intentId, amount: 100, status: "failed" },
+    ];
+    for (const body of badBodies) {
+      expect(await postRefundEvent("refund.created", body)).toBe(200);
+    }
+    const stored = (await repo.listGatewayRefundEvents()).map(
+      (event) => event.refundId,
+    );
+    for (const id of badIds) {
+      expect(stored).not.toContain(id);
+    }
+  });
+
   // 付款页 ?topUp= 补付分支（#2123，#1988 拆 1/3，ADR 0018 / 0004 / 0007）：
   // UI 加价走不到 pending Top-up（生产构建不连 Stripe，详情页加价被网关
   // 开关拦下），夹具直写库造 pending Top-up 并补写 intent（同上一条
@@ -2662,6 +2810,67 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", job.id);
     await expect404(page, job.id, `topUp=${topUp.id}`);
     await cancelE2eJob("requester-1", otherJob.id);
+  });
+
+  // 付款页核对补付还能不能付（#2125，#1988 拆 3/3）：加价 → 补付期间
+  // 降价后，现价 + 差额 ≠ newPrice，付完会被 confirmTopUp 全额退回，付款页
+  // 不下发付款要素、提示放弃后重新加价。降价走真实 changeJobPrice（不调
+  // 网关），pending Top-up 仍直写库造（同上一条 #2123）。PI canceled / 金额
+  // 对不上要网关返回真实 PI，e2e 不连 Stripe，由
+  // app/routes/requester.jobs.$jobId.pay.test.ts 的 #2125 用例覆盖。
+  test("付款页 ?topUp=：加价后补付期间降价，提示这笔补付已不能付款、不发起付款（#2125）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E stale top-up job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    await repo.setTopUpPaymentIntent(topUp.id, `pi_e2etopupstale${Date.now()}`);
+    const payPath = `/requester/jobs/${job.id}/pay?topUp=${topUp.id}`;
+    const staleTitle = page.getByText("This top-up can no longer be paid");
+
+    // 降价前对得上：不出现「已不能付款」，只是 e2e 没放行收款。
+    await page.goto(payPath);
+    await expect(
+      page.getByRole("heading", { name: "Pay the top-up" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Online payment is temporarily unavailable"),
+    ).toBeVisible();
+    await expect(staleTitle).toHaveCount(0);
+
+    // 补付期间降价到 NZ$110：Top-up 仍 pending，110 + 30 ≠ 150。
+    await changeE2eJobPrice("requester-1", job.id, 11000);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+
+    // 付款页：差额两行照常，唯一一条提示让 Requester 放弃后重新加价；没有
+    // 「暂时无法付款」「测试支付」、没有 Pay now 按钮。
+    await page.goto(payPath);
+    await expect(staleTitle).toBeVisible();
+    await expect(
+      page.getByText("Cancel this top-up, then change the price again."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Top-up amount", { exact: true }).locator(".."),
+    ).toContainText("NZ$30.00");
+    await expect(
+      page.getByText("Online payment is temporarily unavailable"),
+    ).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Pay now" })).toHaveCount(0);
+    const staleData = await page.request.get(
+      `/requester/jobs/${job.id}/pay.data?topUp=${topUp.id}`,
+    );
+    expect(staleData.status()).toBe(200);
+    expect(await staleData.text()).toContain('topUpStale",true');
+    await fullPageScreenshot(
+      page,
+      "test-results/requester-pay-top-up-stale.png",
+    );
+
+    await cancelE2eJob("requester-1", job.id);
   });
 
   // 详情页待补付（#2124，#1988 拆 2/3，ADR 0018）：UI 加价走不到 pending
@@ -8941,6 +9150,14 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toHaveCount(0);
+    // #1350（票面 Browser check 3）：两次打回自动进的 Dispute 没有交终裁
+    // 留痕，裁决区不渲染「Escalated by / Escalated at」两行。
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      rulingCard.getByText("Escalated at", { exact: true }),
+    ).toHaveCount(0);
     await reworkOption.check();
     await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
 
@@ -9032,6 +9249,25 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toBeVisible();
+    // #1350：交终裁留痕（requester-1 在上一个用例点「Refer to the
+    // Operator」交终裁）：裁决区多出「Escalated by / Escalated at」两行，
+    // 人是 Requester 1、时间有值（只核对 en 格式，不写死日期，#1347 同款）。
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rulingCard
+        .getByText("Escalated by", { exact: true })
+        .locator("xpath=following-sibling::dd[1]"),
+    ).toHaveText("Requester 1");
+    await expect(
+      rulingCard.getByText("Escalated at", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rulingCard
+        .getByText("Escalated at", { exact: true })
+        .locator("xpath=following-sibling::dd[1]"),
+    ).toHaveText(/^\d{1,2} [A-Z][a-z]{2} \d{4}, \d{1,2}:\d{2} (am|pm)$/);
     for (const option of [
       "Pay worker in full",
       "Refund requester in full",
@@ -9377,6 +9613,46 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #2094（票面 Browser check 1）：网关外退款登记页只开放给财务 Operator。
+  // 夹具发一张单再由 Requester 取消（走真实 cancelJob），账本里留下两条
+  // 还没派发的退款分录（工单价格 NZ$120.00、平台服务费 NZ$6.30），这张
+  // 单给下面 finance 的用例（#1026 之后）接着用。operator-2（general，
+  // 前面 Category 用例已登录）：详情页没有入口，直接访问登记页与 .data
+  // 都是 403。
+  let refundRegistrationJobId: string | undefined;
+  test("网关外退款登记：general Operator 看不到详情页入口，登记页 403（#2094）", async () => {
+    const page = operatorPage!;
+    const job = await publishE2eJob("requester-1", "E2E external refund job");
+    await cancelE2eJob("requester-1", job.id);
+    refundRegistrationJobId = job.id;
+
+    await page.goto(`/operator/jobs/${job.id}`);
+    // 否定断言前先断言页面主体唯一存在（标题、返回列表链接）。
+    await expect(
+      page.getByRole("heading", { level: 1, name: "E2E external refund job" }),
+    ).toHaveCount(1);
+    await expect(
+      page.getByRole("main").getByRole("link", { name: "Back to jobs" }),
+    ).toHaveCount(1);
+    await expect(
+      page.getByRole("link", { name: "Register external refunds" }),
+    ).toHaveCount(0);
+    await expect(
+      page.locator(`a[href="/operator/jobs/${job.id}/refunds"]`),
+    ).toHaveCount(0);
+
+    const dataStatus = await page.evaluate(
+      (url) => fetch(url).then((r) => r.status),
+      `/operator/jobs/${job.id}/refunds.data`,
+    );
+    expect(dataStatus).toBe(403);
+    const response = await page.goto(`/operator/jobs/${job.id}/refunds`);
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+  });
+
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
   // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
   //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），但
@@ -9624,6 +9900,71 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("row", { name: /Worker 1/ }).getByText("NZ$12.34"),
     ).toBeVisible();
+  });
+
+  // #2094（票面 Browser check 2–4）：operator-1（finance，#374 用例已登录）
+  // 从详情页入口进登记页，两条分录各显示 memo 与金额；原因留空提交只在
+  // 字段下提示、不弹确认框；填好退款号和原因后弹确认框，列出分录金额、
+  // 退款号、原因，点取消后框关、两条分录都还在。成功登记要网关上真有这
+  // 笔退款（e2e 的 Web 进程不连网关），由路由测试覆盖，这里不点确认。
+  test("网关外退款登记：finance 从详情页进登记页，原因必填，确认框可取消（#2094）", async () => {
+    const page = operatorPage!;
+    const jobId = refundRegistrationJobId!;
+    await page.goto(`/operator/jobs/${jobId}`);
+    const entry = page.getByRole("link", { name: "Register external refunds" });
+    await expect(entry).toHaveCount(1);
+    await expect(entry).toHaveAttribute(
+      "href",
+      `/operator/jobs/${jobId}/refunds`,
+    );
+    await entry.click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/jobs/${jobId}/refunds$`),
+    );
+    await expect(
+      page.getByRole("heading", {
+        level: 2,
+        name: "External refund registration",
+      }),
+    ).toBeVisible();
+
+    const rows = page.getByRole("main").locator("tbody tr");
+    await expect(rows).toHaveCount(2);
+    const securedRow = rows.filter({ hasText: "Refund Secured Amount" });
+    const feeRow = rows.filter({ hasText: "Refund Service Fee" });
+    await expect(securedRow).toHaveCount(1);
+    await expect(securedRow).toContainText("NZ$120.00");
+    await expect(feeRow).toHaveCount(1);
+    await expect(feeRow).toContainText("NZ$6.30");
+
+    // 选工单价格那条分录，表单卡片出现。
+    await securedRow.getByRole("button").click();
+    const refundId = page.getByRole("textbox", { name: "Stripe refund id" });
+    const reason = page.getByRole("textbox", { name: "Reason" });
+    await expect(refundId).toBeVisible();
+    const form = page.locator("form", { has: refundId });
+    const dialog = page.getByRole("dialog");
+
+    // 原因留空：字段下提示必填，不弹确认框。
+    await refundId.fill("re_e2e2094");
+    await form.getByRole("button", { name: "Register refund" }).click();
+    await expect(form.getByText("A reason is required.")).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+
+    // 填好原因：弹确认框，列出分录、金额、退款号、原因。
+    await reason.fill("Refunded manually in Stripe dashboard");
+    await form.getByRole("button", { name: "Register refund" }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Refund Secured Amount");
+    await expect(dialog).toContainText("NZ$120.00");
+    await expect(dialog).toContainText("re_e2e2094");
+    await expect(dialog).toContainText("Refunded manually in Stripe dashboard");
+
+    // 取消：框关，两条分录都还在。
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(rows).toHaveCount(2);
+    await expect(securedRow).toHaveCount(1);
   });
 
   // 账号页（#1030，Operator）：Operator 外壳（operator-1，finance）也能
@@ -12210,6 +12551,65 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1394（#1331 后续）：Rework 后 Worker 重交，状态回到 evidenceSubmitted、
+  // disputedAt 保留，算不出裁决状态（disputeView 为 null）——裁决卡不渲染，
+  // loader 也不再取、不再翻译、不再下发 Worker 自己写的 Dispute 说明。排在
+  // #1330 之后：复用同一条 Dispute（worker-2 发起、说明是两段英文原文），
+  // 先在 Rework 待重交时确认说明照旧显示，再重交、断言页面和 loader 数据里
+  // 都没有说明原文。zh-CN 阅读者才会去调 Translator，断言用 zh-CN 读，完后
+  // 切回 en。
+  test("Rework 后重交（裁决卡不渲染）：Worker 详情页与 loader 数据都不含自己写的 Dispute 说明（#1394）", async () => {
+    const page = worker2Page!;
+    const detailUrl = `/worker/assignments/${raiseDisputeAssignmentId}`;
+    await orderRework("operator-2", raiseDisputeAssignmentId);
+
+    // Rework 待重交：裁决卡「已要求返工」里照旧显示说明（回归）。
+    await switchLang(page, "zh-CN", detailUrl);
+    await expect(
+      page.getByRole("heading", { name: "已要求返工" }),
+    ).toBeVisible();
+    const reworkCard = page
+      .getByRole("heading", { name: "已要求返工" })
+      .locator("..");
+    await expect(
+      reworkCard.getByText("你提交的 Dispute 说明", { exact: true }),
+    ).toHaveCount(1);
+    await expectStatementWithLineBreaks(reworkCard);
+
+    // 重交：evidenceSubmitted、disputedAt 保留。徽章变「已提交完工凭证」，
+    // 裁决卡的几种标题和说明小标题、原文都不出现。
+    await submitEvidence("worker-2", raiseDisputeAssignmentId);
+    await page.goto(detailUrl);
+    await expect(
+      page.getByRole("heading", { level: 1 }).getByText("已提交完工凭证"),
+    ).toBeVisible();
+    for (const heading of ["等待运营裁决", "已要求返工"]) {
+      await expect(page.getByRole("heading", { name: heading })).toHaveCount(0);
+    }
+    await expect(page.getByText("你提交的 Dispute 说明")).toHaveCount(0);
+    for (const line of RAISE_DISPUTE_STATEMENT_LINES) {
+      await expect(page.getByText(line)).toHaveCount(0);
+    }
+
+    // loader 数据（single fetch 的 .data）里也没有说明原文：不只是没渲染，
+    // 而是根本没下发。先断言数据里有本页别的内容，排除空响应的空过。
+    const response = await page.request.get(
+      new URL(`${detailUrl}.data`, page.url()).toString(),
+    );
+    expect(response.status()).toBe(200);
+    const data = await response.text();
+    expect(data).toContain("All done, photos attached.");
+    for (const line of RAISE_DISPUTE_STATEMENT_LINES) {
+      expect(data).not.toContain(line);
+    }
+
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(page, "en", detailUrl);
+    await expect(
+      page.getByRole("heading", { level: 1 }).getByText("Evidence submitted"),
+    ).toBeVisible();
+  });
+
   // #1960（票面 Browser check），#1971 起改从列表入口与事先评估断言：
   // Operator 下 Ban 的页面（#1939）未合并，直接调仓库 banWorker 给
   // worker-2 下一个不设到期的 Ban。Ban 进了 GRAB_BLOCKER_PRIORITY 首位
@@ -12834,6 +13234,7 @@ test.describe.serial("主链路", () => {
       "requester-1",
       "E2E finance confirm dispute job",
     );
+    financeConfirmedJobId = job.id;
     const assignment = await grabAndCheckIn(disputeWorker.id, job.id);
     await submitEvidence(disputeWorker.id, assignment.id);
     await rejectOnce("requester-1", assignment.id);
@@ -13689,6 +14090,7 @@ test.describe.serial("主链路", () => {
       "requester-1",
       "E2E self-submitted ruling job",
     );
+    selfSubmittedRulingJobId = job.id;
     const assignment = await grabAndCheckIn(disputeWorker.id, job.id);
     await submitEvidence(disputeWorker.id, assignment.id);
     await rejectOnce("requester-1", assignment.id);
@@ -13796,6 +14198,66 @@ test.describe.serial("主链路", () => {
     expect(ledgerAfter).toEqual(ledgerBefore);
     // 上面的比对要有内容才作数：发布工单时托管资金的分录已经在了。
     expect(ledgerBefore.length).toBeGreaterThan(0);
+  });
+
+  // #2163（票面 Browser check 的沉淀，#956 拆）：Requester Job 页标题旁
+  // 徽章按共用口径 disputeBadgeStatus——资金裁决经财务确认结案后显示
+  //「Resolved」（zh-CN「已结案」）、neutral 灰（bg-muted）；只提交、未经
+  // 财务确认的仍是「In dispute」。两张单都由上面的用例造好：#1295 确认
+  // 结案的单、#1609 只提交未确认的单（不另造单：新的资金裁决会改动后面
+  // 用例的 Payout 行数与 Dispute 列表）。结案后 Assignment 仍停在
+  // disputed（#22 决定 2A）。入口照票面：从导航「My jobs」按 href 点进
+  // 详情，不 goto 详情页。单跑（-g 过滤）时前面用例被跳过、没有这两张
+  // 单，本用例不适用。
+  test("Requester Job 页：Dispute 结案后标题旁徽章显示 Resolved / 已结案（neutral），未经财务确认的仍是 In dispute（#2163）", async () => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+    }
+    const nav = page.getByRole("navigation", {
+      name: "Requester main navigation",
+    });
+    const openFromMyJobs = async (id: string) => {
+      await nav.getByRole("link", { name: "My jobs" }).click();
+      await expect(page).toHaveURL(/\/requester\/jobs$/);
+      await page.locator(`main a[href="/requester/jobs/${id}"]`).first().click();
+      await expect(page).toHaveURL(new RegExp(`/requester/jobs/${id}$`));
+    };
+    // 标题旁的徽章：h1 里 rounded-full 的 span（StatusBadge），先断言恰好
+    // 一个，再断言文案与色调。
+    const heading = page.getByRole("heading", { level: 1 });
+    const badge = heading.locator("span.rounded-full");
+
+    await openFromMyJobs(financeConfirmedJobId);
+    await expect(heading).toContainText("E2E finance confirm dispute job");
+    await expect(badge).toHaveCount(1);
+    await expect(badge).toHaveText("Resolved");
+    await expect(badge).toHaveClass(/\bbg-muted\b/);
+    // 只改展示：结案后 Assignment 仍停在 disputed（#22 决定 2A）。
+    const statuses = await pool.query(
+      `select status from assignments where job_id = $1`,
+      [financeConfirmedJobId],
+    );
+    expect(statuses.rows).toEqual([{ status: "disputed" }]);
+
+    const detailUrl = `/requester/jobs/${financeConfirmedJobId}`;
+    await switchLang(page, "zh-CN", detailUrl);
+    try {
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("已结案");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
+    } finally {
+      await switchLang(page, "en", detailUrl);
+    }
+
+    await openFromMyJobs(selfSubmittedRulingJobId);
+    await expect(heading).toContainText("E2E self-submitted ruling job");
+    await expect(badge).toHaveCount(1);
+    await expect(badge).toHaveText("In dispute");
+    await expect(badge).not.toHaveClass(/\bbg-muted\b/);
   });
 
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只

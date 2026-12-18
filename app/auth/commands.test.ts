@@ -9420,6 +9420,7 @@ describe("grantAdditionalBonus 只有财务能调（#1018，ADR 0006）", () => 
       "worker-1",
       "10.00",
       "加班",
+      "bonus-key-success-1",
     );
 
     // 命令层不接 operatorId 参数：操作者记录为会话用户
@@ -9440,14 +9441,14 @@ describe("grantAdditionalBonus 只有财务能调（#1018，ADR 0006）", () => 
       marketplace,
     );
     // 财务先成功发一笔当基准，被拒的调用不得多记任何一笔
-    await financeOperator.grantAdditionalBonus("worker-1", "10.00", "加班");
+    await financeOperator.grantAdditionalBonus("worker-1", "10.00", "加班", "bonus-key-baseline-1");
     const ledgerBefore = (await repo.listLedgerEntries()).length;
     const bonusesBefore = await repo.listAdditionalBonuses();
 
     for (const [label, user] of NON_FINANCE_USERS) {
       const commands = commandsFor(user, marketplace);
       await expectForbidden(`${label} 发放 Additional Bonus`, () =>
-        commands.grantAdditionalBonus("worker-1", "10.00", "加班"),
+        commands.grantAdditionalBonus("worker-1", "10.00", "加班", "bonus-key-forbidden-1"),
       );
     }
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
@@ -9468,16 +9469,37 @@ describe("grantAdditionalBonus 只有财务能调（#1018，ADR 0006）", () => 
     );
 
     await expectStatus("workerId 指向 Requester 得 404", 404, () =>
-      financeOperator.grantAdditionalBonus(USERS.requester.id, "10.00", "加班"),
+      financeOperator.grantAdditionalBonus(USERS.requester.id, "10.00", "加班", "bonus-key-404-1"),
     );
     await expectStatus("金额为 0 得 400", 400, () =>
-      financeOperator.grantAdditionalBonus("worker-1", "0", "加班"),
+      financeOperator.grantAdditionalBonus("worker-1", "0", "加班", "bonus-key-400-1"),
     );
     await expectStatus("原因只有空白得 400", 400, () =>
-      financeOperator.grantAdditionalBonus("worker-1", "10.00", "  "),
+      financeOperator.grantAdditionalBonus("worker-1", "10.00", "  ", "bonus-key-400-2"),
     );
     // 404 / 400 都不写 Bonus 记录
     expect(await repo.listAdditionalBonuses()).toEqual([]);
+  });
+
+  it("同一个幂等键第二次发放得 409，Bonus 记录与账本条数都不变（#1282）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1");
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+    const key = "01234567-89ab-cdef-0123-456789abcdef";
+
+    await financeOperator.grantAdditionalBonus("worker-1", "10.00", "加班", key);
+    const ledgerAfterFirst = (await repo.listLedgerEntries()).length;
+
+    await expectStatus("同一键重放得 409", 409, () =>
+      financeOperator.grantAdditionalBonus("worker-1", "10.00", "加班", key),
+    );
+
+    // 不悄悄去重也不重复发放：重放的调用什么都没写
+    expect(await repo.listAdditionalBonuses()).toHaveLength(1);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerAfterFirst);
   });
 });
 
@@ -9666,7 +9688,12 @@ describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 
       job.id,
     );
     expect(registrable).toEqual([
-      { id: entry.id, amount: 10_000, at: entry.at },
+      {
+        id: entry.id,
+        amount: 10_000,
+        at: entry.at,
+        memo: "Refund Secured Amount",
+      },
     ]);
 
     const storageSpy = vi.spyOn(repo, "registerExternalRefund");

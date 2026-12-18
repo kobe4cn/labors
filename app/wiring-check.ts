@@ -40,9 +40,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   listOrganizationJobs: "#1478",
   // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
-  // 网关外退款登记（#2093）：命令已接到 commandsFor（#2134），财务登记页由 #2094 接。
-  listRegistrableRefundEntries: "#2094",
-  registerExternalRefund: "#2094",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:

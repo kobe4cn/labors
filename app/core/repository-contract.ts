@@ -4229,19 +4229,69 @@ export function repositoryContract(
       return { job, assignment, topUp };
     }
 
+    /**
+     * 把待批准的 Variation 写进 Assignment（#2184，形态同
+     * proposeVariation 之后：storage 层没有 propose 命令，直接条件写入）。
+     * 金额用这笔 Top-up 的差额（grabbedJobWithVariationTopUp 的 1_500）。
+     */
+    async function withPendingVariation(
+      repo: Repository,
+      base: { assignment: Assignment },
+    ): Promise<Assignment> {
+      const pending: Assignment = {
+        ...base.assignment,
+        variations: [
+          {
+            amount: 1_500,
+            status: "pending",
+            note: { text: "Extra room", lang: "en" },
+            proposedAt: new Date("2026-01-02T10:00:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          pending,
+          preconditionOf("grabbed", base.assignment),
+        ),
+      ).toEqual(pending);
+      return pending;
+    }
+
+    /** 到账生效要写的 Assignment：批准最新一条 Variation，respondedAt 写生效时刻。 */
+    function approvedVariationOf(
+      pending: Assignment,
+      appliedAt: Date,
+    ): Assignment {
+      return {
+        ...pending,
+        variations: pending.variations.map((v, i) =>
+          i === pending.variations.length - 1
+            ? { ...v, status: "approved", respondedAt: appliedAt }
+            : v,
+        ),
+      };
+    }
+
     /** Top-up 到账要记的两笔分录（差额进托管、Service Fee 进 FEE，ADR 0004）。 */
     // applyTopUpPriceChange 的生效时间（#2087 review）：显式传入，不再用宿主机时间——
     // getJobFundingSources 的 top_up 来源拿 updated_at 当 effectiveAt，用例要能断言
     // 它等于传入值
     const APPLIED_AT = new Date("2026-01-03T08:30:00.000Z");
-    function topUpEntries(jobId: string): NewLedgerEntry[] {
+    // 金额默认是 Price Change 用例的差额与 Service Fee；Variation 用例传
+    // 自己的（savePendingTopUp 里的 1_500 / 80），分录金额要和 Top-up 一致
+    function topUpEntries(
+      jobId: string,
+      amount = 2_000,
+      fee = 106,
+    ): NewLedgerEntry[] {
       const at = new Date("2026-01-03T08:00:00.000Z");
       return [
         {
           at,
           from: "REQUESTER:requester-1",
           to: `SECURED:${jobId}`,
-          amount: 2_000,
+          amount,
           jobId,
           memo: "Top-up Secured Amount",
         },
@@ -4249,7 +4299,7 @@ export function repositoryContract(
           at,
           from: "REQUESTER:requester-1",
           to: "FEE",
-          amount: 106,
+          amount: fee,
           jobId,
           memo: "Top-up Service Fee",
         },
@@ -4931,11 +4981,354 @@ export function repositoryContract(
             APPLIED_AT,
           ),
         ).toBeUndefined();
+        // Variation Top-up 的生效同口径（#2184）：脏 id 不写、不抛错。
+        // 造一笔真的 pending，脏 id 调用后它要原样留在存储里
+        const { job, assignment, topUp } = await grabbedJobWithVariationTopUp(
+          repo,
+          9,
+        );
+        const pending = await withPendingVariation(repo, { assignment });
+        expect(
+          await repo.applyVariationTopUp(
+            value,
+            approvedVariationOf(pending, APPLIED_AT),
+            preconditionOf("grabbed", pending),
+            topUpEntries(job.id, 1_500, 80),
+            APPLIED_AT,
+          ),
+        ).toBeUndefined();
+        expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+        expect(await repo.getAssignment(assignment.id)).toEqual(pending);
         // 资金来源查询同口径（#2043）：脏 id 按查无处理，返回空 Map
         expect(await repo.getJobFundingSources([value])).toEqual(new Map());
         expect(await repo.listLedgerEntries()).toEqual([]);
       },
     );
+
+    // Variation Top-up 的到账生效（#2184，ADR 0018「到账再生效」）：批准
+    // 最新一条 Variation、记账、Top-up 转 applied 三件事在一个原子写入里。
+    // 本票只做存储层；confirmTopUp 的 Variation 分支由 #1989 的下一张子票接。
+    it("applyVariationTopUp 成功：返回批准后的 Assignment、两笔分录落账、Top-up 转 applied 且 updatedAt 等于传入的 appliedAt，Job 价格不变；重复生效返回 undefined、不再记账", async () => {
+      const { job, assignment, topUp } = await grabbedJobWithVariationTopUp(
+        repo,
+        2,
+      );
+      const pending = await withPendingVariation(repo, { assignment });
+      const approved = approvedVariationOf(pending, APPLIED_AT);
+      const entries = topUpEntries(job.id, 1_500, 80);
+      const updated = await repo.applyVariationTopUp(
+        topUp.id,
+        approved,
+        preconditionOf("grabbed", pending),
+        entries,
+        APPLIED_AT,
+      );
+      expect(updated).toEqual(approved);
+      expect(await repo.getAssignment(assignment.id)).toEqual(approved);
+      // Top-up 转 applied，updatedAt 写传入的 appliedAt（同
+      // applyTopUpPriceChange：getJobFundingSources 拿它当 effectiveAt）
+      expect(await repo.getTopUp(topUp.id)).toEqual({
+        ...topUp,
+        status: "applied",
+        updatedAt: APPLIED_AT,
+      });
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entries[0], id: expect.any(String) },
+        { ...entries[1], id: expect.any(String) },
+      ]);
+      // Variation 不改 Job 价格：差额在 Acceptance 计入 Worker 应付
+      //（ADR 0004 / 0018），Job 还停在 grabbed 的原价
+      expect(await repo.getJob(job.id)).toEqual({ ...job, status: "grabbed" });
+
+      // 重复生效（webhook 重投）：Top-up 已不是 pending，返回 undefined、
+      // 不重复记账、Assignment 不被再覆盖
+      const afterAssignment = await repo.getAssignment(assignment.id);
+      expect(
+        await repo.applyVariationTopUp(
+          topUp.id,
+          approvedVariationOf(afterAssignment!, APPLIED_AT),
+          preconditionOf("grabbed", afterAssignment!),
+          entries,
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(assignment.id)).toEqual(afterAssignment);
+      expect(await repo.getTopUp(topUp.id)).toEqual({
+        ...topUp,
+        status: "applied",
+        updatedAt: APPLIED_AT,
+      });
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // 生效后让出待补付槽位（#2205 代理验收补充，同上面转 void 的口径）：
+      // 部分唯一索引只限 pending，同槽位再提交新建一笔，不沿用已 applied
+      // 的那笔——fake 漏掉让出槽位时会把 applied 的旧记录原样返回
+      const again = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 1_500,
+        fee: 80,
+      });
+      expect(again.id).not.toBe(topUp.id);
+      expect(again.status).toBe("pending");
+    });
+
+    // #2205 代理验收补充：webhook 并发重投两次，恰好一次生效、只记一轮账
+    it("同一笔 Variation Top-up 并发两次 applyVariationTopUp：恰好一次生效，账本只记一轮、Top-up 只转一次 applied", async () => {
+      const { job, assignment, topUp } = await grabbedJobWithVariationTopUp(
+        repo,
+        13,
+      );
+      const pending = await withPendingVariation(repo, { assignment });
+      const approved = approvedVariationOf(pending, APPLIED_AT);
+      const entries = topUpEntries(job.id, 1_500, 80);
+      const results = await Promise.all([
+        repo.applyVariationTopUp(
+          topUp.id,
+          approved,
+          preconditionOf("grabbed", pending),
+          entries,
+          APPLIED_AT,
+        ),
+        repo.applyVariationTopUp(
+          topUp.id,
+          approved,
+          preconditionOf("grabbed", pending),
+          entries,
+          APPLIED_AT,
+        ),
+      ]);
+      expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+      expect(results.filter((r) => r === undefined)).toHaveLength(1);
+      expect(await repo.getAssignment(assignment.id)).toEqual(approved);
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    // #2205 代理验收补充：Variation 0 被拒后它的 Top-up 没被作废，
+    // Worker 又提了 Variation 1；Variation 0 那笔的到账晚到时不能拿它批准
+    // Variation 1（金额与归属都对不上）。整体不写、返回 undefined。
+    it("applyVariationTopUp 的 Top-up 对应的不是当前待批准的那条 Variation：返回 undefined，Top-up、Assignment、账本都不变", async () => {
+      const { job, assignment, topUp } = await grabbedJobWithVariationTopUp(
+        repo,
+        12,
+      );
+      expect(topUp).toMatchObject({ kind: "variation", variationIndex: 0 });
+      const twoVariations: Assignment = {
+        ...assignment,
+        variations: [
+          {
+            amount: 1_500,
+            status: "rejected",
+            note: { text: "Extra room", lang: "en" },
+            proposedAt: new Date("2026-01-02T10:00:00.000Z"),
+          },
+          {
+            amount: 1_500,
+            status: "pending",
+            note: { text: "Another room", lang: "en" },
+            proposedAt: new Date("2026-01-02T11:00:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          twoVariations,
+          preconditionOf("grabbed", assignment),
+        ),
+      ).toEqual(twoVariations);
+      const stored = (await repo.getAssignment(assignment.id))!;
+
+      expect(
+        await repo.applyVariationTopUp(
+          topUp.id,
+          approvedVariationOf(stored, APPLIED_AT),
+          preconditionOf("grabbed", stored),
+          topUpEntries(job.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+      expect(await repo.getAssignment(assignment.id)).toEqual(stored);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+    });
+
+    it("applyVariationTopUp 前提不符：Top-up 已 applied / void / refunded、kind 是 price_change、Assignment 不满足 expected、挂在别的 Assignment 上、id 不存在，都返回 undefined，Top-up、Assignment、账本一样都不变", async () => {
+      // 已 applied：再调一次（webhook 重投的另一形态）
+      const {
+        job: j1,
+        assignment: a1,
+        topUp: t1,
+      } = await grabbedJobWithVariationTopUp(repo, 1);
+      const pending1 = await withPendingVariation(repo, { assignment: a1 });
+      const approved1 = approvedVariationOf(pending1, APPLIED_AT);
+      expect(
+        await repo.applyVariationTopUp(
+          t1.id,
+          approved1,
+          preconditionOf("grabbed", pending1),
+          topUpEntries(j1.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeDefined();
+      const appliedTopUp = await repo.getTopUp(t1.id);
+      const appliedAssignment = await repo.getAssignment(a1.id);
+      expect(
+        await repo.applyVariationTopUp(
+          t1.id,
+          approvedVariationOf(appliedAssignment!, APPLIED_AT),
+          preconditionOf("grabbed", appliedAssignment!),
+          topUpEntries(j1.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(t1.id)).toEqual(appliedTopUp);
+      expect(await repo.getAssignment(a1.id)).toEqual(appliedAssignment);
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // 已 void
+      const {
+        job: j2,
+        assignment: a2,
+        topUp: t2,
+      } = await grabbedJobWithVariationTopUp(repo, 3);
+      const pending2 = await withPendingVariation(repo, { assignment: a2 });
+      expect(await repo.voidTopUp(t2.id)).toBe(true);
+      const voidedTopUp = await repo.getTopUp(t2.id);
+      expect(
+        await repo.applyVariationTopUp(
+          t2.id,
+          approvedVariationOf(pending2, APPLIED_AT),
+          preconditionOf("grabbed", pending2),
+          topUpEntries(j2.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(t2.id)).toEqual(voidedTopUp);
+      expect(await repo.getAssignment(a2.id)).toEqual(pending2);
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // 已 refunded
+      const {
+        job: j3,
+        assignment: a3,
+        topUp: t3,
+      } = await grabbedJobWithVariationTopUp(repo, 4);
+      const pending3 = await withPendingVariation(repo, { assignment: a3 });
+      expect(await repo.markTopUpRefunded(t3.id, "re_variation_1")).toBe(true);
+      const refundedTopUp = await repo.getTopUp(t3.id);
+      expect(
+        await repo.applyVariationTopUp(
+          t3.id,
+          approvedVariationOf(pending3, APPLIED_AT),
+          preconditionOf("grabbed", pending3),
+          topUpEntries(j3.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(t3.id)).toEqual(refundedTopUp);
+      expect(await repo.getAssignment(a3.id)).toEqual(pending3);
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // kind 是 price_change：改价的生效走 applyTopUpPriceChange，这里不批
+      const { topUp: pcTopUp } = await openJobWithPriceChangeTopUp(repo, 5);
+      const pcTopUpBefore = await repo.getTopUp(pcTopUp.id);
+      const { assignment: a6 } = await grabbedJobWithVariationTopUp(repo, 6);
+      const pending6 = await withPendingVariation(repo, { assignment: a6 });
+      expect(
+        await repo.applyVariationTopUp(
+          pcTopUp.id,
+          approvedVariationOf(pending6, APPLIED_AT),
+          preconditionOf("grabbed", pending6),
+          topUpEntries(a6.jobId, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(pcTopUp.id)).toEqual(pcTopUpBefore);
+      expect(await repo.getAssignment(a6.id)).toEqual(pending6);
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // Assignment 不满足 expected（快照过期：expected 还是没提 Variation
+      // 时的形态，variations 条数与 variationPending 都对不上）
+      const {
+        job: j7,
+        assignment: a7,
+        topUp: t7,
+      } = await grabbedJobWithVariationTopUp(repo, 7);
+      const pending7 = await withPendingVariation(repo, { assignment: a7 });
+      expect(
+        await repo.applyVariationTopUp(
+          t7.id,
+          approvedVariationOf(pending7, APPLIED_AT),
+          preconditionOf("grabbed", a7),
+          topUpEntries(j7.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(t7.id)).toEqual(t7);
+      expect(await repo.getAssignment(a7.id)).toEqual(pending7);
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // Assignment 不满足 expected（状态不符：expected 写了别的状态）
+      const {
+        job: j8,
+        assignment: a8,
+        topUp: t8,
+      } = await grabbedJobWithVariationTopUp(repo, 8);
+      const pending8 = await withPendingVariation(repo, { assignment: a8 });
+      expect(
+        await repo.applyVariationTopUp(
+          t8.id,
+          approvedVariationOf(pending8, APPLIED_AT),
+          preconditionOf("checkedIn", pending8),
+          topUpEntries(j8.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(t8.id)).toEqual(t8);
+      expect(await repo.getAssignment(a8.id)).toEqual(pending8);
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // Top-up 挂在别的 Assignment 上（assignmentId 不等于 next.id）：
+      // 不许改另一条 Assignment
+      const { assignment: a9, topUp: t9 } = await grabbedJobWithVariationTopUp(
+        repo,
+        10,
+      );
+      const pending9 = await withPendingVariation(repo, { assignment: a9 });
+      const { assignment: a10 } = await grabbedJobWithVariationTopUp(repo, 11);
+      expect(
+        await repo.applyVariationTopUp(
+          t9.id,
+          { ...a10, status: "checkedIn" },
+          preconditionOf("grabbed", a10),
+          topUpEntries(a9.jobId, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(t9.id)).toEqual(t9);
+      expect(await repo.getAssignment(a9.id)).toEqual(pending9);
+      expect(await repo.getAssignment(a10.id)).toEqual(a10);
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // id 不存在
+      const { assignment: a11 } = await grabbedJobWithVariationTopUp(repo, 12);
+      expect(
+        await repo.applyVariationTopUp(
+          "missing-top-up",
+          approvedVariationOf(
+            await withPendingVariation(repo, { assignment: a11 }),
+            APPLIED_AT,
+          ),
+          preconditionOf("grabbed", a11),
+          [],
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
 
     // 资金来源查询（#2043，ADR 0018 退款按资金来源退）：给 #1992 的退
     // 款派发按「最新 Top-up 在先、首次付款最后」拆分退款用。金额含
@@ -6936,6 +7329,184 @@ export function repositoryContract(
       ).toEqual([]);
     });
 
+    // #1014：退款派发每轮的输入改为按条件查（listPendingRefundEntries），
+    // 不再全表读账本和 gateway_refunds。口径：①形状同退款派发——jobId
+    // 非空、to = REQUESTER:*、from = SECURED:* 或 FEE；②还没处理完——
+    // 不在 gateway_refunds、不在 shortfalls、parts 合计不满额（与
+    // listGatewayRefundEntryIds 互补）；③Job 的付款记录带 PaymentIntent
+    // （没有的话限量之后会每轮占住名额，后面的分录饿死）。按写入顺序取
+    // 前 limit 条。
+    describe("listPendingRefundEntries（#1014 待派发退款分录）", () => {
+      /** 条件③的前提：一张付款记录带 PaymentIntent 的 Job。 */
+      async function paidJob(n: number, paymentIntentId: string) {
+        const job = await repo.saveJobAwaitingPayment(newJob(n), {
+          price: 10_000,
+          fee: 530,
+        });
+        await repo.setJobPaymentIntent(job.id, paymentIntentId);
+        return job.id;
+      }
+
+      /** 不经业务命令直接种一条分录；from 与 jobId 可覆盖来破坏形状。 */
+      async function seedEntry(input: {
+        jobId?: string;
+        amount?: Cents;
+        from?: string;
+        to?: string;
+      }) {
+        return repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: input.from ?? `SECURED:${input.jobId}`,
+          to: input.to ?? "REQUESTER:requester-1",
+          amount: input.amount ?? 5_000,
+          ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
+      it("退款形状之外的分录不进结果：SECURED→PAYABLE、GUARANTEE 出资、没有 jobId 的都排除", async () => {
+        const jobId = await paidJob(1, "pi_pending_shape");
+        await seedEntry({ jobId, to: "PAYABLE:worker-1", amount: 5_000 });
+        await seedEntry({ jobId, from: "GUARANTEE", amount: 2_000 });
+        // 没有 jobId 的退款形状分录（造不出来但库是脏的时可能混进）也排除
+        await seedEntry({ from: "FEE", amount: 300 });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      it("已有 gateway_refunds 或 shortfall 的分录排除，都没有的保留", async () => {
+        const jobId = await paidJob(1, "pi_pending_recorded");
+        const refunded = await seedEntry({ jobId });
+        const shortfalled = await seedEntry({ jobId });
+        const pending = await seedEntry({ jobId });
+        await repo.recordGatewayRefund({
+          ledgerEntryId: refunded.id,
+          jobId,
+          paymentIntentId: "pi_pending_recorded",
+          amount: 5_000,
+          reference: "re_pending_recorded",
+        });
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: shortfalled.id,
+          jobId,
+          paymentIntentId: "pi_pending_recorded",
+          entryAmount: 5_000,
+          refundedAmount: 0,
+          shortfall: 5_000,
+        });
+        // 结果是完整分录（含金额、memo），不是只有 id
+        expect(await repo.listPendingRefundEntries(50)).toEqual([pending]);
+      });
+
+      it("parts 合计满额的排除，不满额的仍算待派发（与已处理集合互补）", async () => {
+        const jobId = await paidJob(1, "pi_pending_parts");
+        const full = await seedEntry({ jobId, amount: 15_000 });
+        const partial = await seedEntry({ jobId, amount: 15_000 });
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: full.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts",
+          amount: 15_000,
+          reference: "re_pending_full",
+          createdAt: PUBLISHED_AT,
+        });
+        // 满额的那条不回来，还没拆分过的那条在
+        expect(await repo.listPendingRefundEntries(50)).toEqual([partial]);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: partial.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts",
+          amount: 5_000,
+          reference: "re_pending_partial",
+          createdAt: PUBLISHED_AT,
+        });
+        // parts 不满额的仍在（下一轮按落库 parts 续退）
+        expect(await repo.listPendingRefundEntries(50)).toEqual([partial]);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: partial.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts_2",
+          amount: 10_000,
+          reference: "re_pending_partial_2",
+          createdAt: PUBLISHED_AT,
+        });
+        // 补满之后整条算处理完，不再回来
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      it("付款记录没有 PaymentIntent 的排除，没有付款记录的也排除；拿到 PI 后进结果", async () => {
+        const noIntent = await repo.saveJobAwaitingPayment(newJob(1), {
+          price: 10_000,
+          fee: 530,
+        });
+        const noPayment = await repo.saveJob(newJob(2));
+        const intentJobId = await paidJob(3, "pi_pending_intent");
+        const noIntentEntry = await seedEntry({ jobId: noIntent.id });
+        const noPaymentEntry = await seedEntry({ jobId: noPayment.id });
+        const intentEntry = await seedEntry({ jobId: intentJobId });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([intentEntry]);
+
+        await repo.setJobPaymentIntent(noIntent.id, "pi_pending_late");
+        expect(await repo.listPendingRefundEntries(50)).toEqual([
+          noIntentEntry,
+          intentEntry,
+        ]);
+      });
+
+      it("limit 生效：按写入顺序取前 N 条；不是正整数（0、负数、小数）返回空数组", async () => {
+        const first = await seedEntry({
+          jobId: await paidJob(1, "pi_pending_limit_1"),
+        });
+        const second = await seedEntry({
+          jobId: await paidJob(2, "pi_pending_limit_2"),
+        });
+        const third = await seedEntry({
+          jobId: await paidJob(3, "pi_pending_limit_3"),
+        });
+        expect(
+          (await repo.listPendingRefundEntries(2)).map((entry) => entry.id),
+        ).toEqual([first.id, second.id]);
+        expect(
+          (await repo.listPendingRefundEntries(1)).map((entry) => entry.id),
+        ).toEqual([first.id]);
+        // 超过存量时全量返回，顺序同账本写入顺序
+        expect(
+          (await repo.listPendingRefundEntries(50)).map((entry) => entry.id),
+        ).toEqual([first.id, second.id, third.id]);
+        for (const bad of [0, -1, 1.5]) {
+          expect(await repo.listPendingRefundEntries(bad)).toEqual([]);
+        }
+      });
+
+      it("FEE 出资、有 jobId 的 Service Fee 退款分录进结果（#2189 代理验收补充）", async () => {
+        const jobId = await paidJob(1, "pi_pending_fee");
+        const feeEntry = await seedEntry({ jobId, from: "FEE", amount: 530 });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([feeEntry]);
+      });
+
+      it("先过滤再限量：排在前面的已处理、没有 PI 的分录不占名额（#2189 代理验收补充）", async () => {
+        const refundedJobId = await paidJob(1, "pi_pending_order_done");
+        const refunded = await seedEntry({ jobId: refundedJobId });
+        await repo.recordGatewayRefund({
+          ledgerEntryId: refunded.id,
+          jobId: refundedJobId,
+          paymentIntentId: "pi_pending_order_done",
+          amount: 5_000,
+          reference: "re_pending_order_done",
+        });
+        const noIntent = await repo.saveJobAwaitingPayment(newJob(2), {
+          price: 10_000,
+          fee: 530,
+        });
+        await seedEntry({ jobId: noIntent.id });
+        const due = await seedEntry({
+          jobId: await paidJob(3, "pi_pending_order_due"),
+        });
+        expect(
+          (await repo.listPendingRefundEntries(1)).map((entry) => entry.id),
+        ).toEqual([due.id]);
+      });
+    });
+
     // #1995 拆 2/5：网关外退款登记。钱已在 Stripe 后台手工退了，Operator
     // 把退款号登记到分录上——审计记录与 gateway_refunds 同一事务写入。
     // 审计表没有列表方法：失败时「审计表没写」用「同一退款号随后还能
@@ -6973,7 +7544,12 @@ export function repositoryContract(
       it("registerExternalRefund 成功：gateway_refunds 落一条 reference = 退款号的记录，分录不再可登记", async () => {
         const entry = await refundEntry();
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
 
         expect(
@@ -7012,7 +7588,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: second.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: second.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
         // 审计表没多写：换个退款号这条分录照常能登记
         expect(
@@ -7042,7 +7623,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
       });
 
@@ -7067,7 +7653,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
       });
 
@@ -7183,8 +7774,18 @@ export function repositoryContract(
         });
 
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: secured.id, amount: 10_000, at: PUBLISHED_AT },
-          { id: fee.id, amount: 500, at: REGISTERED_AT },
+          {
+            id: secured.id,
+            amount: 10_000,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
+          {
+            id: fee.id,
+            amount: 500,
+            at: REGISTERED_AT,
+            memo: "Refund Service Fee",
+          },
         ]);
         expect(await repo.listRegistrableRefundEntries("job-3")).toEqual([]);
       });
@@ -7233,6 +7834,7 @@ export function repositoryContract(
         const input = refundEvent("re_first");
         expect(await repo.recordGatewayRefundEvent(input)).toEqual({
           previousStatus: undefined,
+          status: "succeeded",
         });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(input),
@@ -7272,7 +7874,10 @@ export function repositoryContract(
             at: later,
           }),
         );
-        expect(second).toEqual({ previousStatus: "succeeded" });
+        expect(second).toEqual({
+          previousStatus: "succeeded",
+          status: "pending",
+        });
 
         expect(await repo.listGatewayRefundEvents()).toEqual([
           {
@@ -7294,7 +7899,7 @@ export function repositoryContract(
             await repo.recordGatewayRefundEvent(
               refundEvent("re_terminal", { status: "succeeded", at: later }),
             ),
-          ).toEqual({ previousStatus: terminal });
+          ).toEqual({ previousStatus: terminal, status: terminal });
 
           const listed = await repo.listGatewayRefundEvents();
           expect(listed).toEqual([
@@ -7317,7 +7922,7 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_late", { status: "pending", at: PUBLISHED_AT }),
           ),
-        ).toEqual({ previousStatus: "succeeded" });
+        ).toEqual({ previousStatus: "succeeded", status: "succeeded" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(latest),
         ]);
@@ -7333,12 +7938,12 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_fail", { status: "failed", at: t1 }),
           ),
-        ).toEqual({ previousStatus: "pending" });
+        ).toEqual({ previousStatus: "pending", status: "failed" });
         expect(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_fail", { status: "succeeded", at: t2 }),
           ),
-        ).toEqual({ previousStatus: "failed" });
+        ).toEqual({ previousStatus: "failed", status: "failed" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           {
             ...eventRecord(refundEvent("re_fail", { status: "pending" })),
@@ -7356,7 +7961,7 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_tie", { status: "succeeded" }),
           ),
-        ).toEqual({ previousStatus: "pending" });
+        ).toEqual({ previousStatus: "pending", status: "succeeded" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(refundEvent("re_tie", { status: "succeeded" })),
         ]);

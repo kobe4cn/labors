@@ -132,7 +132,7 @@ function copyJobPayment(payment: JobPayment): JobPayment {
  * paymentIntentId / refundReference）没有值时都不带键（同 jobFromRow
  * 的口径），展开拷贝不会带出 undefined 值的键。
  */
-function copyTopUp(topUp: TopUp): TopUp {
+export function copyTopUp(topUp: TopUp): TopUp {
   return {
     ...topUp,
     createdAt: new Date(topUp.createdAt),
@@ -273,6 +273,37 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return payments;
   }
 
+  async listPendingRefundEntries(
+    limit: number,
+  ): Promise<(LedgerEntry & { jobId: string })[]> {
+    // 与 PG 同口径：不是正整数就不派发任何分录
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    // 已处理集合（gateway_refunds、shortfalls、满额 parts）整个用现成
+    // 方法算；账本 this.listLedgerEntries() 的顺序就是插入顺序，对应
+    // PG 的 seq。hasGatewayRecord 在父类里是 private，不走它
+    const refunded = await this.listGatewayRefundEntryIds();
+    const pending: (LedgerEntry & { jobId: string })[] = [];
+    for (const entry of await this.listLedgerEntries()) {
+      if (pending.length >= limit) break;
+      const { jobId } = entry;
+      if (
+        jobId === undefined ||
+        !entry.to.startsWith("REQUESTER:") ||
+        !(entry.from.startsWith("SECURED:") || entry.from === "FEE") ||
+        refunded.has(entry.id)
+      ) {
+        continue;
+      }
+      // 条件③（#1014）：付款记录还没拿到 PaymentIntent 的分录派发不了，
+      // 不进结果——否则限量之后它每轮占住一个名额，后面的分录饿死
+      if (this.jobPayments.get(jobId)?.paymentIntentId === undefined) {
+        continue;
+      }
+      pending.push({ ...entry, jobId });
+    }
+    return pending;
+  }
+
   async listPendingPaymentsWithoutIntent(): Promise<JobPayment[]> {
     const pending: JobPayment[] = [];
     for (const payment of this.jobPayments.values()) {
@@ -301,7 +332,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   }
 
   /** 把 pending 的 Top-up 登记进槽位索引（新建与回滚恢复共用）。 */
-  private indexPendingTopUp(topUp: TopUp): void {
+  protected indexPendingTopUp(topUp: TopUp): void {
     if (topUp.status !== "pending") return;
     if (topUp.kind === "price_change") {
       this.pendingPriceChangeByJob.set(topUp.jobId, topUp.id);
@@ -311,7 +342,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   }
 
   /** Top-up 离开 pending 时把槽位让出来（转 applied / void / refunded）。 */
-  private unindexPendingTopUp(topUp: TopUp): void {
+  protected unindexPendingTopUp(topUp: TopUp): void {
     if (topUp.kind === "price_change") {
       // 槽位上的 id 不是这笔（脏数据）就不动：索引只是加速，误删会
       // 放开「一次只有一笔」的口子。

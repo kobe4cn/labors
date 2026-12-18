@@ -55,6 +55,9 @@ export default {
   "operator.disputeEvidence.ruling.submittedAt": "Submitted at",
   "operator.disputeEvidence.ruling.confirmedBy": "Confirmed by",
   "operator.disputeEvidence.ruling.confirmedAt": "Confirmed at",
+  // #1350：Requester 交终裁的留痕（#1349 写入），有值才渲染。
+  "operator.disputeEvidence.ruling.escalatedBy": "Escalated by",
+  "operator.disputeEvidence.ruling.escalatedAt": "Escalated at",
   "operator.disputeEvidence.ruling.empty": "—",
   // Ruling form (#1293 money kinds; #1294 adds Rework; #1295 adds finance
   // confirmation): both general and finance operators may submit; only

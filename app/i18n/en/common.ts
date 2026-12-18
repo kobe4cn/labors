@@ -54,6 +54,9 @@ export default {
   "common.status.rejectedByRequester": "Sent back",
   "common.status.handedToOperator": "Referred to Operator for a decision",
   "common.status.disputed": "In dispute",
+  // Dispute 结案徽章（#2163，#956 拆）：资金裁决确认结案后的共用徽章状态，
+  // 文案与 operator.disputeEvidence.ruling.status.resolved 一致。
+  "common.status.disputeResolved": "Resolved",
   "common.status.reworkPending": "Rework pending",
   "common.status.withdrawn": "Withdrawn",
   "common.status.pendingPayment": "Awaiting payment",

@@ -45,6 +45,10 @@ const CONFIRM_FINANCE_PHONE = "+64210000207";
 const SCENARIO_WORKER_PHONE = "+64210000208";
 const SCENARIO_GENERAL_PHONE = "+64210000209";
 const SCENARIO_FINANCE_PHONE = "+64210000210";
+// 第五个用例（#2145）：确认按钮只在可确认时出现。
+const BLOCKED_WORKER_PHONE = "+64210000211";
+const BLOCKED_GENERAL_PHONE = "+64210000212";
+const BLOCKED_FINANCE_PHONE = "+64210000213";
 
 test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
   let generalPage: Page | undefined;
@@ -545,6 +549,123 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
           (await warrantyClaims().getForOperator(claim.id))?.claim.status,
       )
       .toBe("guaranteed");
+  });
+
+  // #2145 Browser check：普通运营提交退款裁决后，财务打开证据页有
+  // 「Confirm ruling」；把 Claim 改成 guaranteed 后刷新：没有按钮，出
+  // claimNotRefundable 那行说明；恢复 refused、把 submitted_by 置空后
+  // 刷新：没有按钮、也没有说明，不进错误页。库里两种状态都是直接 SQL
+  // 改的（页面走不到），全程账本不变、Dispute 不被确认。
+  test("财务只在可确认时看到「Confirm ruling」：Claim 已不在 refused 时出说明、提交人为空时不出按钮也不进错误页（#2145）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: BLOCKED_WORKER_PHONE,
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E warranty verdict not confirmable",
+    );
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await submitEvidence(worker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The sofa leg was scratched during the move",
+    );
+    await refuseWarrantyClaim(worker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "Worker refused to fix the scratch.",
+    );
+    const general = await repo.createUser({
+      phone: BLOCKED_GENERAL_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await repo.createUser({
+      phone: BLOCKED_FINANCE_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    // 提交裁决走真实命令（UI 提交已由 #2138 的用例覆盖）。
+    await warrantyClaims().submitDisputeVerdict(general.id, claim.id, {
+      kind: "refund",
+      amount: "10.00",
+    });
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+    const ledgerBefore = await repo.listLedgerEntries();
+    const blockedNote =
+      "This refund verdict can't be confirmed: the claim is no longer refused or timed out (e.g. already guaranteed or reassigned).";
+
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await login(page, BLOCKED_FINANCE_PHONE, evidenceUrl);
+      const rows = rowsOf(cardOf(page, "Ruling status"));
+      const confirm = page.getByRole("button", { name: "Confirm ruling" });
+
+      // 可确认：有按钮，没有说明。
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(confirm).toBeVisible();
+      await expect(page.getByText(blockedNote)).toHaveCount(0);
+
+      // Claim 已 guaranteed（退款裁决）：说明唯一出现，按钮和表单都不在。
+      await pool.query(
+        `update warranty_claims set status = 'guaranteed' where id = $1`,
+        [claim.id],
+      );
+      await page.reload();
+      await expect(page.getByText(blockedNote)).toHaveCount(1);
+      await expect(page.getByText(blockedNote)).toBeVisible();
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(confirm).toHaveCount(0);
+      await expect(page.getByTestId("warranty-verdict-confirm")).toHaveCount(0);
+
+      // 恢复 refused、提交人置空（旧记录）：不进错误页，没有按钮也没有说明。
+      await pool.query(
+        `update warranty_claims set status = 'refused' where id = $1`,
+        [claim.id],
+      );
+      await pool.query(
+        `update warranty_disputes set submitted_by = null where claim_id = $1`,
+        [claim.id],
+      );
+      await page.reload();
+      await expect(
+        page.getByRole("heading", {
+          level: 1,
+          name: "Warranty dispute",
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(confirm).toHaveCount(0);
+      await expect(page.getByTestId("warranty-verdict-confirm")).toHaveCount(0);
+      await expect(page.getByText(blockedNote)).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+
+    // 账本不变，Dispute 没被确认。
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    const { rows: disputeRows } = await pool.query<{
+      confirmed_by: string | null;
+      resolved_at: Date | null;
+    }>(
+      `select confirmed_by, resolved_at from warranty_disputes where claim_id = $1`,
+      [claim.id],
+    );
+    expect(disputeRows).toEqual([{ confirmed_by: null, resolved_at: null }]);
   });
 });
 

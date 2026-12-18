@@ -20,7 +20,9 @@
 // 人看到的「确认裁决」按钮禁用并写明原因，绕过页面直接 POST 由 core
 // 拒绝（DisputeSelfConfirmationError）、这里映射成 403，不写账、不结案。
 // Rework 后经 escalate 回 disputed 的单子显示「Rework 后终裁」提示，
-// 靠 reworkOrderedAt 与 Assignment 状态推断（#1294，不新增字段）。
+// 靠 reworkOrderedAt 与 Assignment 状态推断（#1294，不新增字段）；
+// #1349 起 escalate 还会写留痕 escalatedAt / escalatedBy，#1350 把交终裁
+// 的人与时间一并显示，老数据（留痕为空）只出推断提示。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
 // 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须自己挡。
 import { useState } from "react";
@@ -153,10 +155,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (evidence === undefined) {
     throw data(null, { status: 404 });
   }
-  // 名字口径（#1536 2/3，#1689 同口径）：裁决的提交 / 确认人与聊天发送人
-  // 按 displayName → 种子预置名 → id 本身取。提交 / 确认人可能缺省
-  //（未裁决、Rework），undefined 不进集合；聊天发送人可能是 Worker、
-  // Requester 或组织 Member，三类 id 都进同一次批量集合。
+  // 名字口径（#1536 2/3，#1689 同口径）：裁决的提交 / 确认人、交终裁人
+  //（#1350）与聊天发送人按 displayName → 种子预置名 → id 本身取。提交 /
+  // 确认人可能缺省（未裁决、Rework），交终裁人可能没留痕（老数据），
+  // undefined 不进集合；聊天发送人可能是 Worker、Requester 或组织
+  // Member，三类 id 都进同一次批量集合。
   const nameOf = await loadUserNames(
     getServerRepository(),
     [
@@ -166,6 +169,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ...(evidence.ruling.confirmedBy === undefined
         ? []
         : [evidence.ruling.confirmedBy]),
+      ...(evidence.ruling.escalatedBy === undefined
+        ? []
+        : [evidence.ruling.escalatedBy]),
       ...evidence.chat.map((message) => message.senderId),
     ],
     lang,
@@ -224,6 +230,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       submittedAt: formattedAt(evidence.ruling.submittedAt),
       confirmedBy: personName(evidence.ruling.confirmedBy),
       confirmedAt: formattedAt(evidence.ruling.confirmedAt),
+      // 交终裁留痕（#1350）：没留痕（含老数据）两项下发 null，页面整块
+      // 不渲染（不占「—」空位，#1293 的空位计数断言不受影响）。
+      escalatedBy: personName(evidence.ruling.escalatedBy),
+      escalatedAt: formattedAt(evidence.ruling.escalatedAt),
       verdictKind: evidence.ruling.verdictKind ?? null,
       workerBps: evidence.ruling.workerBps ?? null,
     },
@@ -1112,11 +1122,13 @@ export default function OperatorDisputeEvidencePage() {
       </div>
 
       {/* 裁决状态区块（#1212 只读区块；#1293 加裁决内容与表单；#1294
-          区分 Rework 后终裁）：状态名；有裁决的三种状态带裁决内容与
-          提交 / 确认留痕，还没有的值显示「—」。未裁决时记录里没有留痕，
-          不渲染这些行；「disputed + 下过 Rework」时显示 Rework 后终裁
-          的提示（escalate 不写记录，靠 reworkOrdered 与状态推断；资金
-          裁决提交后待确认期间提示也不消失）。表单只在 disputed 且未裁决
+          区分 Rework 后终裁；#1350 加交终裁人与时间）：状态名；有裁决的
+          三种状态带裁决内容与提交 / 确认留痕，还没有的值显示「—」。未裁决
+          时记录里没有裁决留痕，不渲染这些行；「disputed + 下过 Rework」时
+          显示 Rework 后终裁的提示（老数据没有交终裁留痕，靠 reworkOrdered
+          与状态推断兜底；资金裁决提交后待确认期间提示也不消失）。交终裁
+          的人与时间只在 escalate 写过留痕（#1349）时单独渲染，没留痕整块
+          不出现。表单只在 disputed 且未裁决
           且拆分基数可读时出现；待财务确认时 finance 另有确认入口
           （#1295），提交与确认的 409 冲突提示在这里只显示一遍。 */}
       <Card>
@@ -1129,6 +1141,21 @@ export default function OperatorDisputeEvidencePage() {
             <p className="text-xs text-muted-foreground">
               {t(lang, "operator.disputeEvidence.ruling.reworkHint")}
             </p>
+          )}
+          {/* 交终裁人与时间（#1350）：单独一个 <dl>——下面的 <dl> 只在
+              status !== "none" 时出现，而 escalate 之后状态正是 none。 */}
+          {ruling.escalatedAt !== null && (
+            <dl className="flex flex-col gap-1 text-sm">
+              <RulingDetail
+                label={t(lang, "operator.disputeEvidence.ruling.escalatedBy")}
+                value={ruling.escalatedBy ?? empty}
+              />
+              <RulingDetail
+                label={t(lang, "operator.disputeEvidence.ruling.escalatedAt")}
+                value={ruling.escalatedAt}
+                time
+              />
+            </dl>
           )}
           {ruling.status !== "none" && (
             <dl className="flex flex-col gap-1 text-sm">
