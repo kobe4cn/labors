@@ -5,7 +5,8 @@
 // /operator/disputes/warranty/<claimId>（#2025）；行拼装与结案口径在
 // app/operator/disputes.ts。普通运营和财务都放行（ADR 0006：非资金功能
 // 不区分档位）；布局 loader 虽然也调了 requireOperator，但两个 loader
-// 并行执行，本页必须自己挡。只读页面：不导出 action。
+// 并行执行，本页必须自己挡。只读页面：不导出 action。「来源」列（#1351）
+// 区分两次打回、Rework 后交终裁与其他，分类在 disputeOrigin。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.disputes";
 
@@ -15,7 +16,7 @@ import { getServerDisputes, getServerWarrantyClaimStore } from "../core/marketpl
 import { getServerRepository } from "../db/repository.server";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
-import { listDisputeRows } from "../operator/disputes";
+import { listDisputeRows, type DisputeOrigin } from "../operator/disputes";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
@@ -30,6 +31,7 @@ type Row =
       assignmentId: string;
       title: string;
       status: AssignmentStatus;
+      origin: DisputeOrigin;
     }
   | { phase: "warranty"; claimId: string; title: string };
 
@@ -52,6 +54,7 @@ export async function loader({ request }: Route.LoaderArgs) {
             assignmentId: row.assignmentId,
             title: row.title,
             status: row.status,
+            origin: row.origin,
           }
         : { phase: row.phase, claimId: row.claimId, title: row.title },
     ),
@@ -102,6 +105,18 @@ export default function OperatorDisputesPage() {
             status={row.status}
             label={t(lang, `common.status.${row.status}`)}
           />
+        ),
+    },
+    {
+      key: "origin",
+      header: t(lang, "operator.disputes.column.origin"),
+      // 来源只对 Acceptance 行有意义（#1351）；质保行只有 Requester 发起
+      // 一种来源，与状态列一样显示「—」。
+      render: (row) =>
+        row.phase === "warranty" ? (
+          <span className="text-muted-foreground">—</span>
+        ) : (
+          t(lang, `operator.disputes.origin.${row.origin}`)
         ),
     },
   ];
