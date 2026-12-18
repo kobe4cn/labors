@@ -48,6 +48,8 @@ const DETAIL = {
   // 事先评估的唯一原因（#746）：loader 总会下发，无原因两个都是 null。
   grabBlocker: null as GrabRejectedCode | null,
   missing: null as string[] | null,
+  // Requester 的 Bad-faith Flag（#439）：loader 总会下发，未标记是 false。
+  requesterFlagged: false,
 };
 
 const DELIVERY = {
@@ -185,6 +187,72 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     // 个人单（organizationName null）没有名称行。
     const personal = renderDetail(DETAIL);
     expect(personal).not.toContain("Kiwi Plumbing Ltd");
+  });
+
+  // #439（GLOSSARY「Bad-faith Flag」）：Requester 标记中时，底部操作栏里
+  // 抢单按钮上方一行中性提示（muted 小字）；整句不带次数、理由。
+  describe("Requester 的 Bad-faith Flag 中性提示（#439）", () => {
+    const NOTICE_EN =
+      "This requester has a dispute record. Please confirm the requirements before grabbing.";
+    const NOTICE_ZH = "该发单方有 Dispute 记录，请确认要求后再抢单";
+
+    /** 提示所在的 <p> 元素（整句即元素全部内容）出现的次数。 */
+    function noticeParagraphs(html: string, text: string): string[] {
+      return [...html.matchAll(/<p[^>]*>([^<]*)<\/p>/g)]
+        .filter((match) => match[1] === text)
+        .map((match) => match[0]);
+    }
+
+    it.each([
+      ["en", NOTICE_EN, "Grab this job"],
+      ["zh-CN", NOTICE_ZH, "抢单"],
+    ] as const)(
+      "%s：requesterFlagged true 时抢单按钮上方恰好一条完整提示，muted 样式",
+      (lang, notice, grabLabel) => {
+        const html = renderDetail({ ...DETAIL, requesterFlagged: true }, lang);
+
+        const paragraphs = noticeParagraphs(html, notice);
+        expect(paragraphs).toHaveLength(1);
+        expect(html.split(notice)).toHaveLength(2);
+        expect(paragraphs[0]).toContain("text-muted-foreground");
+        expect(paragraphs[0]).not.toContain("danger");
+        // 在底部操作栏里、抢单按钮（form）之前
+        const barAt = html.indexOf("sticky bottom-0");
+        const noticeAt = html.indexOf(notice);
+        const formAt = html.indexOf("<form");
+        expect(barAt).toBeGreaterThan(-1);
+        expect(noticeAt).toBeGreaterThan(barAt);
+        expect(formAt).toBeGreaterThan(noticeAt);
+        expect(html).toContain(`>${grabLabel}</button>`);
+      },
+    );
+
+    it("requesterFlagged false：抢单按钮照常在，没有提示", () => {
+      const html = renderDetail(DETAIL);
+
+      expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+      expect(html).toContain("Grab this job");
+      expect(html).not.toContain(NOTICE_EN);
+      expect(html).not.toContain("dispute record");
+    });
+
+    it("页面打开后才被抢走（action 409 taken）：提示收起，按钮变「已被抢走」", () => {
+      const html = renderDetail({ ...DETAIL, requesterFlagged: true }, "en", {
+        taken: true,
+      });
+
+      expect(html).toContain("Already grabbed");
+      expect(html).not.toContain(NOTICE_EN);
+    });
+
+    it("页面打开后才被取消（action 409 unavailable）：提示收起", () => {
+      const html = renderDetail({ ...DETAIL, requesterFlagged: true }, "en", {
+        unavailable: true,
+      });
+
+      expect(html).not.toContain("Grab this job");
+      expect(html).not.toContain(NOTICE_EN);
+    });
   });
 
   it("未被抓走：底部是唯一的抢单按钮（一个 form，POST 提交）", () => {
