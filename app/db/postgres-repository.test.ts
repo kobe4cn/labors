@@ -1307,14 +1307,14 @@ describePg("gateway_refund_events 并发写（PG 专属，#2128）", () => {
       ]);
       // 先落的一方拿到 undefined，后到的一方拿到先落那一方的 status
       const results = [
-        { status: "pending", ...pending },
-        { status: "succeeded", ...succeeded },
+        { written: "pending", ...pending },
+        { written: "succeeded", ...succeeded },
       ];
       const first = results.filter((r) => r.previousStatus === undefined);
       expect(first).toHaveLength(1);
       expect(
         results.find((r) => r.previousStatus !== undefined)?.previousStatus,
-      ).toBe(first[0].status);
+      ).toBe(first[0].written);
     }
 
     const listed = await repo.listGatewayRefundEvents();

@@ -7,15 +7,18 @@
 //
 // 幂等不在这层做：confirmJobPayment / failJobPayment 靠 Job 状态的
 // 条件转移挡住重放（#859），confirmTopUp 靠 Top-up 的状态与 intent
-// 比对（#1987），不另建事件表。
+// 比对（#1987），不另建事件表；退款事件靠 gateway_refund_events 的主键
+// 与状态守卫（#2130）。
 // 事件带回的金额、币种与 Stripe Customer（#1126、#1400）原样交给 Core：
 // 付款记录没有 intent 时 Core 按 metadata.jobId 找到本单、核对状态、
 // 金额、币种和 Customer 后兜底关联，路由这一层不做判断。未知事件、找不到 Job 的
 // 事件一律 200 忽略——返回错误只会让 Stripe 无意义地重投。
 import { existsSync } from "node:fs";
 
+import { recordGatewayRefundEvent } from "../core/gateway-refund-events";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { opsAlert } from "../core/ops-alert";
+import { getServerRepository } from "../db/repository.server";
 import {
   isStripeSignatureError,
   parseStripeEvent,
@@ -97,6 +100,12 @@ export async function action({
             customer: event.customer,
           },
         );
+        break;
+      case "refund":
+        // 退款事件（#2130）只落 gateway_refund_events、首次转失败时告警；
+        // 不调网关、不触发派发——已退口径由下一轮退款派发读到。幂等靠
+        // 表的主键（退款号）与终态 / 乱序守卫，重放不重复计入、不重复告警。
+        await recordGatewayRefundEvent({ repo: getServerRepository() }, event);
         break;
       case "ignored":
         break;
