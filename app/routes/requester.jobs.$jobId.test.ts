@@ -4139,6 +4139,65 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.abandonedAfterStart).toEqual({ processing: false });
   });
 
+  it("Grab 后取消：gateway_refund_parts 某笔 PI 还没退时已退与处理中按 parts 合计拆开（#2121 代理验收补充）", async () => {
+    const { requesterJobDetail, cookie, jobId, refundEntryId } =
+      await cancelledAfterGrabWithRefundEntryId();
+    // 按资金来源拆退只写 parts：原始 PI 退了 10000，Top-up 那笔 2000 还没退
+    await recordPart(refundEntryId, jobId, "pi_original", 10000);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundedCents: number;
+        processingCents: number;
+      } | null;
+    };
+
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 12000,
+      callOutFeeCents: 0,
+      serviceFeeCents: 630,
+      refundedCents: 10000,
+      processingCents: 2000,
+    });
+  });
+
+  it("开工后放弃：gateway_refund_parts 合计不足时仍是处理中，退满后翻回 false（#2121 代理验收补充）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(
+      job.timeWindow.start.getTime() - clock.now().getTime() + 60_000,
+    );
+    await marketplace.abandon("worker-1", grabbed.id);
+    const entry = (await repo.listLedgerEntries())
+      .filter(
+        (candidate) =>
+          candidate.jobId === job.id &&
+          candidate.memo === "Refund Secured Amount (Abandonment)",
+      )
+      .at(-1)!;
+    expect(entry.amount).toBeGreaterThan(1);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const load = async () =>
+      (
+        (await requesterJobDetail.loader(
+          getDetailLoaderArgs(job.id, { Cookie: cookie }),
+        )) as { abandonedAfterStart: { processing: boolean } | null }
+      ).abandonedAfterStart;
+
+    // 只退了原始 PI 那一部分：还在处理中
+    await recordPart(entry.id, job.id, "pi_original", entry.amount - 1);
+    expect(await load()).toEqual({ processing: true });
+
+    // Top-up 那笔也退了，parts 合计满额：页面恢复「已退回」
+    await recordPart(entry.id, job.id, "pi_top_up", 1);
+    expect(await load()).toEqual({ processing: false });
+  });
+
   it("开工后放弃：只退了部分（shortfall 记差额）仍是处理中（#1876，#1852 拍板）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const repo = workerRouteState.repo!;
