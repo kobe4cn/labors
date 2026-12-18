@@ -1,6 +1,9 @@
 // /operator/warranty-claims/:claimId（#1544，质保 4a/6；#1546，质保 4c/6
 // 加处理表单）：运营后台的 Warranty Claim 详情页：Claim 的说明原文（标原文
 // 语言）和返修单（Worker、返修费、状态、指派时间；没有返修单时整块不渲染）。
+// Claim 有质保期 Dispute 时（#2026），Claim 卡片出「查看 Dispute」链接，
+// 指向只读证据页 /operator/disputes/warranty/:claimId（#2025）；只下发
+// 有没有，Dispute 的说明、照片仍归证据页。
 // 查数走 loadWarrantyClaimDetail（app/operator/warranty-claims.ts），Claim
 // 不存在抛 404。普通运营和财务都能看（ADR 0006：非资金功能不区分档位）；
 // 布局 loader 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须
@@ -126,6 +129,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     claim,
     await getServerWarrantyClaimStore().listByAssignment(claim.assignmentId),
   );
+  // 有没有质保期 Dispute（#2026）：未结案和已结案都算（证据页只读，
+  // 已结案的也能点进去看）。固定一次 getDisputeByClaim，不随 Claim、
+  // Dispute 的数量增长。
+  const hasWarrantyDispute =
+    (await getServerWarrantyClaimStore().getDisputeByClaim(claim.id)) !==
+    undefined;
   return {
     lang,
     claimId: claim.id,
@@ -163,6 +172,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canCancel: claim.status === "reassigned" && repair?.status === "assigned",
     // 挡住另派的那张 Claim（#1698）：没有时 null，组件照常出表单。
     blockingClaimId: blockingClaim?.id ?? null,
+    // Claim 卡片的「查看 Dispute」链接只看这个布尔（#2026）。
+    hasWarrantyDispute,
   };
 }
 
@@ -493,6 +504,7 @@ export default function OperatorWarrantyClaimDetailPage() {
     canAssign,
     canCancel,
     blockingClaimId,
+    hasWarrantyDispute,
   } = useLoaderData<typeof loader>();
   const error = formErrorOf(useActionData<typeof action>());
   const submitting = useNavigation().state !== "idle";
@@ -559,6 +571,16 @@ export default function OperatorWarrantyClaimDetailPage() {
             )}
           </DetailRow>
         </dl>
+        {/* 质保期 Dispute 的只读证据页（#2025）：有 Dispute 才出链接，
+            未结案和已结案都算；写模板插值是给 wiring-check 认入口（#2026）。 */}
+        {hasWarrantyDispute && (
+          <Link
+            to={`/operator/disputes/warranty/${claimId}`}
+            className="mt-2 inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          >
+            {t(lang, "operator.warranty.detail.viewDispute")}
+          </Link>
+        )}
       </Card>
       {/* 没有返修单时整块不渲染。 */}
       {repair !== null && (
