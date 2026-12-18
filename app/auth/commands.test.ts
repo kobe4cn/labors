@@ -6147,6 +6147,39 @@ describe("质保期 Dispute 裁决命令（#1337）", () => {
     );
   });
 
+  it("权限脏值与带 finance 的 Worker / Requester 确认 refund 裁决：一律 403，Dispute、Claim、账本都不变（#2113 代理验收）", async () => {
+    const ctx = await disputedClaimCtx();
+    // 待确认的是 refund 裁决：一旦放行就会写 Guarantee 两条账。
+    await operatorCommands(ctx, "general").submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "refund", amount: AMOUNT },
+    );
+    const disputeBefore = await ctx.warrantyStore.getDisputeByClaim(
+      ctx.raised.id,
+    );
+    if (disputeBefore === undefined) throw new Error("dispute missing");
+    const claimBefore = await ctx.warrantyStore.get(ctx.raised.id);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    for (const [label, user] of NON_FINANCE_USERS) {
+      // 换掉 id：不让四眼规则（自确认）先于权限检查把调用挡下。
+      const commands = commandsFor(
+        { ...user, id: `confirm-${label}` },
+        ctx.marketplace,
+        undefined,
+        ctx.warrantyClaims,
+      );
+      await expectForbidden(`${label} 调 confirmWarrantyDisputeVerdict`, () =>
+        commands.confirmWarrantyDisputeVerdict(ctx.raised.id),
+      );
+    }
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      disputeBefore,
+    );
+    expect(await ctx.warrantyStore.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
   it("财务确认自己提交的裁决：抛 DisputeSelfConfirmationError，Dispute 与账本都不变；另一位财务照常确认（验收标准 2，#1512 / #1608）", async () => {
     const ctx = await disputedClaimCtx();
     const finance = operatorCommands(ctx, "finance");
