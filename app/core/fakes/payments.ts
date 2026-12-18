@@ -403,8 +403,14 @@ export class FakePaymentGateway implements PaymentGateway {
         `payment intent ${input.paymentIntentId} is ${intent.status}, only succeeded intents can be refunded`,
       );
     }
+    // 失败的退款（failRefund）钱已回到 PaymentIntent 上，不再占可退额度，
+    // 与 Stripe 一致
     const refunded = this.refunds
-      .filter((refund) => refund.paymentIntentId === input.paymentIntentId)
+      .filter(
+        (refund) =>
+          refund.paymentIntentId === input.paymentIntentId &&
+          !this.isFailedRefund(refund.reference),
+      )
       .reduce((sum, refund) => sum + refund.amount, 0);
     if (refunded + input.amount > intent.amount) {
       throw new Error(
@@ -450,6 +456,27 @@ export class FakePaymentGateway implements PaymentGateway {
     const info: GatewayRefundInfo = { ...input };
     this.refundsById.set(input.id, info);
     return { ...info };
+  }
+
+  /**
+   * 把 refund() 发出的一笔退款改成 failed（#2129）：模拟 Stripe 上退款
+   * 后来失败、钱回到 PaymentIntent。之后 refund() 的超额检查不再算它，
+   * getRefund 读回 failed。退款号不是 refund() 发出的是测试写错了，抛错。
+   */
+  failRefund(reference: string): void {
+    const refund = this.refundsById.get(reference);
+    if (
+      refund === undefined ||
+      !this.refunds.some((sent) => sent.reference === reference)
+    ) {
+      throw new Error(`failRefund: refund ${reference} was not issued by refund()`);
+    }
+    this.refundsById.set(reference, { ...refund, status: "failed" });
+  }
+
+  private isFailedRefund(reference: string): boolean {
+    const status = this.refundsById.get(reference)?.status;
+    return status === "failed" || status === "canceled";
   }
 
   /**
