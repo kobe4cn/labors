@@ -72,15 +72,16 @@ describe("两单最小间隔（看全部记录，不看本地日）", () => {
 });
 
 describe("规则值夹到平台值（#1954 决定 1）", () => {
+  // 上限两条的成交都比间隔老（≥ 60 分钟），只靠每天上限判超。
   it("规则上限比平台严：按规则", () => {
     expect(
-      reached([new Date(NOW.getTime() - 30 * MINUTE_MS)], { rule: { dailyCap: 1 } }),
+      reached([new Date(NOW.getTime() - 90 * MINUTE_MS)], { rule: { dailyCap: 1 } }),
     ).toBe(true);
   });
 
   it("平台上限比规则严：按平台", () => {
     expect(
-      reached([NOW, new Date(NOW.getTime() - 3 * 3600_000), new Date(NOW.getTime() - 5 * 3600_000)], {
+      reached([new Date(NOW.getTime() - 90 * MINUTE_MS), new Date(NOW.getTime() - 3 * 3600_000), new Date(NOW.getTime() - 5 * 3600_000)], {
         rule: { dailyCap: 5 },
       }),
     ).toBe(true);
