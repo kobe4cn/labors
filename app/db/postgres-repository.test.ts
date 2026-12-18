@@ -11944,6 +11944,58 @@ describePg("backfillRefund：逐项校验与写入", () => {
     expect(await refundRowCounts()).toEqual(before);
   });
 
+  // 拆分路径的第一笔就没落下记录时还没有 parts：路径按分录定（分录 at
+  // 之前已 applied、带 PI 的 Top-up），口径同 refund-dispatch（#2118 代理验收）。
+  it("分录产生前这单已有生效的 Top-up（还没有 parts）：拒绝且两张表都不写", async () => {
+    await pool.query(
+      "INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, created_at, updated_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, 'pi_rb_topup', 'applied', '2026-12-02T09:00:00Z', '2026-12-02T10:00:00Z')",
+    );
+    const before = await refundRowCounts();
+
+    const result = await backfillRefund(
+      pool,
+      {
+        ledgerEntryId: "rb-e1",
+        refundId: "re_test_split",
+        amount: 11000,
+        refundedAt: REFUND_AT,
+      },
+      { confirm: true },
+    );
+
+    expect(result).toEqual({ ok: false, reason: "fundingSplitEntry" });
+    expect(await refundRowCounts()).toEqual(before);
+  });
+
+  // 反面：Top-up 晚于分录生效、还是 pending、或没有 PI，这条分录仍走原
+  // 路径，补录照常写入。
+  it.each([
+    ["晚于分录生效", "applied", "'pi_rb_topup'", "2026-12-02T10:00:01Z"],
+    ["还是 pending", "pending", "'pi_rb_topup'", "2026-12-02T09:30:00Z"],
+    ["applied 但没有 PI", "applied", "NULL", "2026-12-02T09:30:00Z"],
+  ] as const)(
+    "Top-up %s：不算拆分路径，补录照常写入 gateway_refunds",
+    async (_name, status, intent, updatedAt) => {
+      await pool.query(
+        `INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, created_at, updated_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, ${intent}, '${status}', '2026-12-02T09:00:00Z', '${updatedAt}')`,
+      );
+
+      const result = await backfillRefund(
+        pool,
+        {
+          ledgerEntryId: "rb-e1",
+          refundId: "re_test_orig",
+          amount: 11000,
+          refundedAt: REFUND_AT,
+        },
+        { confirm: true },
+      );
+
+      expect(result).toMatchObject({ ok: true, dryRun: false });
+      expect(await refundRowCounts()).toEqual({ refunds: 1, shortfalls: 0 });
+    },
+  );
+
   it("预演（不带 confirm）全额：返回将写入的一行，两张表行数不变", async () => {
     const result = await backfillRefund(
       pool,

@@ -10,8 +10,9 @@
 // from_account 以 SECURED: 开头或等于 FEE。restore-check 与派发规则还会
 // 排除已处理过的分录（gateway_refunds / shortfalls 有行，#2087 起 parts
 // 合计满额也算已处理）。补录以 Stripe 退款为准，补的是前两张表缺的行；
-// 已有 gateway_refund_parts 的分录直接拒绝：这种分录走按资金来源拆的路径
-// （#2087），每笔退款落在自己的 PaymentIntent 上，补录只能写首次付款的
+// 走按资金来源拆的路径（#2087）的分录直接拒绝——已有 gateway_refund_parts，
+// 或分录产生前这单已有生效的 Top-up（第一笔就没落下记录时还没有
+// parts）：每笔退款落在自己的 PaymentIntent 上，补录只能写首次付款的
 // PI，而且写进 gateway_refunds 之后派发规则把整条分录当已处理，剩下没拆
 // 完的来源就再也不退了。拆退缺的记录由派发规则用同一幂等键重放补上，
 // 人工处理见 runbook「refund succeeded but record failed」。
@@ -76,6 +77,7 @@ export type RefundBackfillRejection =
   | "alreadyInGatewayRefunds"
   | "alreadyInShortfalls"
   | "alreadyInRefundParts"
+  | "fundingSplitEntry"
   | "paymentMissing"
   | "paymentIntentMissing"
   | "amountOutOfRange";
@@ -95,6 +97,8 @@ export const REFUND_BACKFILL_REJECTION_MESSAGES: Record<
   alreadyInShortfalls: "补录被拒：gateway_refund_shortfalls 已有这条分录的记录",
   alreadyInRefundParts:
     "补录被拒：gateway_refund_parts 已有这条分录的记录（按资金来源拆退的分录不用补录命令，见 runbook「refund succeeded but record failed」）",
+  fundingSplitEntry:
+    "补录被拒：分录产生前这单已有生效的 Top-up，走按资金来源拆的路径，不用补录命令（见 runbook「路径按分录定」）",
   paymentMissing: "补录被拒：job_payments 没有这单的付款记录",
   paymentIntentMissing:
     "补录被拒：付款记录还没有 payment_intent_id（还没拿到网关 PaymentIntent，派发调度本来就会跳过它）",
@@ -162,6 +166,14 @@ async function runBackfill(
     [input.ledgerEntryId],
   );
   if (existingParts.rows.length > 0) return rejected("alreadyInRefundParts");
+  // 路径口径同 refund-dispatch：分录 at 之前已 applied、带 PI 的 Top-up
+  // 存在即走拆分路径。拆分路径的第一笔没落下记录时还没有 parts，只查
+  // parts 挡不住。
+  const splitSource = await client.query(
+    "SELECT 1 FROM top_ups t JOIN ledger_entries e ON e.job_id = t.job_id WHERE e.id = $1 AND t.status = 'applied' AND t.payment_intent_id IS NOT NULL AND t.updated_at <= e.at LIMIT 1",
+    [input.ledgerEntryId],
+  );
+  if (splitSource.rows.length > 0) return rejected("fundingSplitEntry");
 
   const payment = await client.query(
     "SELECT payment_intent_id FROM job_payments WHERE job_id = $1",
