@@ -2936,7 +2936,9 @@ export class PostgresRepository implements Repository {
       if (isUniqueViolationOn(error, "gateway_refunds_pkey")) {
         return { ok: false, reason: "alreadyRecorded" };
       }
-      throw error;
+      // 其他写库错误（如分录不存在撞外键）的 message / stack 带着全部查询
+      // 参数，其中有 Operator 填的 reason——剥掉，#1307 的红线。
+      throw redactedDbError("registerExternalRefund", error);
     }
   }
 

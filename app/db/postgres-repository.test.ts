@@ -1161,6 +1161,27 @@ describePg("网关外退款登记（PG 专属，#2092）", () => {
     expect(await registrationRows()).toEqual(before);
   });
 
+  it("非唯一约束的写库错误（如分录不存在撞外键）走脱敏错误：不带 reason，两表都不写", async () => {
+    const secretReason = "secret-reason-text";
+    const caught = await repo
+      .registerExternalRefund({
+        ...registration("ledger-entry-does-not-exist"),
+        reason: secretReason,
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(caught).toBeInstanceOf(Error);
+    const error = caught as Error;
+    expect(error.name).toBe("RedactedDbError");
+    expect(error.message).not.toContain(secretReason);
+    expect(error.stack ?? "").not.toContain(secretReason);
+    expect(await registrationRows()).toEqual([]);
+    const { rows } = await pool.query("SELECT 1 FROM gateway_refunds");
+    expect(rows).toEqual([]);
+  });
+
   it("listRegistrableRefundEntries 一条 SQL，不随分录数增长", async () => {
     for (let i = 0; i < 3; i += 1) {
       await refundEntry();
