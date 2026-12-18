@@ -37,6 +37,8 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // 的 Worker 提交返修在返修单页），超时由 advanceToNow 推进。直接
   // Guarantee 入口由 #1337 删除，不再补入口。
   guaranteeWarrantyClaim: "由 #1337 删除",
+  // 质保期 Dispute 的裁决入口（Operator 详情页）由 #1338 接。
+  submitWarrantyDisputeVerdict: "#1338",
   // Organization：入口由 #1478 接上。
   registerOrganization: "#1478",
   addOrganizationMember: "#1478",
