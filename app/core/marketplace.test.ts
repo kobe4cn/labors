@@ -1666,6 +1666,163 @@ describe("publishJob 开放阶段（#741）", () => {
     }
   });
 
+  // #2167：Favorite 候选同样要求持有 Job 所需的全部有效 Credential
+  //（口径同 Priority / grab 的拦截，missingCredentials）。plumbing 的
+  // Category 预置 ["plumber"]，发布时已并进 job.requiredCredentials。
+  // owner 标为 Favorite 的唯一 Worker 缺有效 plumber 时不算候选，
+  // Favorite 专属期被跳过（favoriteUntil 等于发布时刻），Job 不白等。
+  const missingPlumberCases = [
+    {
+      label: "没有任何 Credential",
+      grant: undefined,
+    },
+    {
+      label: "Credential 已过期",
+      grant: {
+        id: "wc-2167-expired",
+        typeId: "plumber",
+        status: "verified" as const,
+        expiresAt: new Date(NOW.getTime() - 60_000),
+      },
+    },
+    {
+      label: "Credential 未核验（还是 pending）",
+      grant: {
+        id: "wc-2167-pending",
+        typeId: "plumber",
+        status: "pending" as const,
+        expiresAt: undefined,
+      },
+    },
+  ];
+  it.each(missingPlumberCases)(
+    "Job 要求 plumber 而 owner 唯一的 Favorite $label：缺有效 Credential 不算 Favorite 候选，Favorite 专属期跳过",
+    async ({ grant }) => {
+      const { repo, marketplace } = await setup();
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-fav", categoryIds: ["plumbing"] }),
+      );
+      await repo.setRequesterMark("r1", "w-fav", "favorite");
+      if (grant !== undefined) {
+        await repo.createWorkerCredential({
+          id: grant.id,
+          workerId: "w-fav",
+          typeId: grant.typeId,
+          licenceNumber: `PW-${grant.id}`,
+          photoRef: `photo-${grant.id}`,
+          status: grant.status,
+          expiresAt: grant.expiresAt,
+          reviewedBy: grant.status === "verified" ? "operator-1" : undefined,
+          reviewedAt: grant.status === "verified" ? NOW : undefined,
+          submittedAt: NOW,
+        });
+      }
+
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+
+      // 不算候选：两段都等于发布时刻（这段也没有 Priority 候选——
+      // 没有完成记录判不到 senior / certified）。
+      const phase = await repo.getJobOpenPhase(job.id);
+      expect(phase).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+      );
+      expect(phase?.favoriteUntil).toEqual(NOW);
+    },
+  );
+
+  it("owner 唯一的 Favorite 持有效 plumber：照常开 Favorite 专属期（反例对照）", async () => {
+    const { repo, marketplace } = await setup();
+    await repo.saveWorkerProfile(
+      candidateProfile({ userId: "w-fav", categoryIds: ["plumbing"] }),
+    );
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+    await repo.createWorkerCredential({
+      id: "wc-2167-valid",
+      workerId: "w-fav",
+      typeId: "plumber",
+      licenceNumber: "PW-2167-valid",
+      photoRef: "photo-2167-valid",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+
+    const job = await marketplace.publishJob({
+      ...candidateJobInput(),
+      categoryId: "plumbing",
+    });
+
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase).toEqual(expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false));
+    // 绝对时刻锚定：Favorite 专属期从发布时刻起 30 分钟。
+    expect(phase?.favoriteUntil).toEqual(
+      new Date(NOW.getTime() + 30 * 60_000),
+    );
+  });
+
+  // #2167：判 Favorite 候选也不逐人查（#1611 的口径）——openPhaseForNewJob
+  // 的两个判定共用一次批量读取：getWorkerProfile 与 listWorkerCredentials
+  // 都是 0 次，listWorkerTierInputs 正好 1 次。不算候选的 mark 排在前面
+  //（第一个不可见、第二个可见但缺有效 plumber），否则逐人查也只查一次
+  // 就命中，spy 抓不到。
+  it("多个 Favorite mark 时判候选不逐人查：getWorkerProfile 与 listWorkerCredentials 都是 0 次，listWorkerTierInputs 1 次", async () => {
+    const { repo, marketplace } = await setup();
+    // 第一个 favorite：不做 plumbing，对这张单不可见。
+    await repo.saveWorkerProfile(
+      candidateProfile({ userId: "w-other", categoryIds: ["cleaning"] }),
+    );
+    await repo.setRequesterMark("r1", "w-other", "favorite");
+    // 第二个 favorite：可见但只有有效的 electrician，缺 plumber。
+    await repo.saveWorkerProfile(
+      candidateProfile({ userId: "w-no-plumber", categoryIds: ["plumbing"] }),
+    );
+    await grantCertifiedCredential(repo, "w-no-plumber", "wc-2167-batch-a");
+    await repo.setRequesterMark("r1", "w-no-plumber", "favorite");
+    // 第三个 favorite：可见且持有效 plumber，判定扫到他才命中。
+    await repo.saveWorkerProfile(
+      candidateProfile({ userId: "w-plumber", categoryIds: ["plumbing"] }),
+    );
+    await repo.createWorkerCredential({
+      id: "wc-2167-batch-b",
+      workerId: "w-plumber",
+      typeId: "plumber",
+      licenceNumber: "PW-2167-batch-b",
+      photoRef: "photo-2167-batch-b",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    await repo.setRequesterMark("r1", "w-plumber", "favorite");
+
+    const perWorker = [
+      vi.spyOn(repo, "getWorkerProfile"),
+      vi.spyOn(repo, "listWorkerCredentials"),
+    ];
+    const batch = vi.spyOn(repo, "listWorkerTierInputs");
+    try {
+      const job = await marketplace.publishJob({
+        ...candidateJobInput(),
+        categoryId: "plumbing",
+      });
+      const phase = await repo.getJobOpenPhase(job.id);
+      for (const read of perWorker) {
+        expect(read).not.toHaveBeenCalled();
+      }
+      // 正好 1 次：Favorite 与 Priority 两个判定共用，没有各读一批。
+      expect(batch).toHaveBeenCalledTimes(1);
+      expect(phase).toEqual(expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false));
+    } finally {
+      for (const read of [...perWorker, batch]) read.mockRestore();
+    }
+  });
+
   // #1008：提前量不足 1 小时（computeOpenPhases 的两段必为 0）时不
   // 扫描 Worker：就算 Favorite 与 certified 候选都在，四个读取也 0 次。
   it("Time Window 开始前不足 1 小时：不扫描 Worker（四个读取 0 次），两段都等于发布时刻", async () => {
