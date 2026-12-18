@@ -18,9 +18,9 @@
 // 共享 e2e 库的还原（含失败时，finally）：这张 Job 仍 open 就取消（否则
 // 会留在种子 Worker 的可抢列表里，影响后面的 main-flow）；停用这位 Worker
 // 的规则；tier、auto_grab_config、open_phase_config 三份开场快照原样写回
-// ——tier_rules 不进 truncateAll（run.ts PRESERVED_TABLES）；auto_grab_config
-// 与 open_phase_config 复用库时会被清空、读取时回落默认值，但本 spec 改过
-// 它们，照样要写回（同 operator-auto-grab-config.spec.ts 的口径）。
+// ——tier_rules、open_phase_config 不进 truncateAll（run.ts
+// PRESERVED_TABLES）；auto_grab_config 复用库时会被清空、读取时回落默认值，
+// 但本 spec 改过它，照样要写回（同 operator-auto-grab-config.spec.ts 的口径）。
 //
 // 必须用新的 Requester：requester-1 的 Favorite 会开专属期，grab 给
 // Requester 发 jobGrabbed 通知还会打乱 main-flow.spec.ts 的通知条数断言。
