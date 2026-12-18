@@ -25,6 +25,7 @@ import {
   isAdditionalBonusInputError,
   MAX_ADDITIONAL_BONUS_REASON_LENGTH,
   parseAdditionalBonusAmount,
+  parseAdditionalBonusIdempotencyKey,
 } from "../core/additional-bonus";
 import type { Cents } from "../core/money";
 import { getServerMarketplace } from "../core/marketplace.server";
@@ -162,6 +163,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   });
   return {
     lang,
+    // 发放表单的幂等键 nonce（#1282）：每次渲染新值，成功后表单随
+    // key={nonce} 整个重建、拿到新键；4xx 后 loader 不重跑，沿用旧键
+    // 没有代价（400 不写库）。只在 loader 生成，客户端生成会 SSR 与
+    // 水合对不上。
+    bonusNonce: crypto.randomUUID(),
     // 应付总额（统计卡「待打款总额」）
     total,
     recoveredTotal,
@@ -290,8 +296,8 @@ async function readFormIfPresent(
 
 /** action 的发放分支错误码：组件按它映射提示文案
  *（operator.payouts.bonus.error.*）。与打款的 PAYOUT_ACTION_ERRORS 分开
- * 两份，两个 fetcher 各读各的，不会误显示。duplicate 本票不返回，
- * 数据层幂等键（#1224）接 409 时才用，键先占住。 */
+ * 两份，两个 fetcher 各读各的，不会误显示。duplicate 由幂等键（#1282）
+ * 的 409 返回。 */
 const BONUS_ACTION_ERRORS = [
   "amount",
   "reason",
@@ -326,6 +332,23 @@ export type BonusActionData =
  * 状态映射错误码；403 等其余错误原样 throw（#226）。
  */
 async function grantBonus(form: FormData, commands: Commands) {
+  // 幂等键（#1282）最前面校验：表单隐藏字段带来的不可信输入，形状
+  // 不对（缺失、空串、控制字符、斜杠、近形字符、超长、File、重复
+  // 字段）一律 400 不写库，不进命令层。键不回落安全值：宁可拒绝，
+  // 也不能让两笔 Bonus 共用一个键。
+  const rawKey = singleString(form, "idempotencyKey");
+  let idempotencyKey: string;
+  try {
+    idempotencyKey = parseAdditionalBonusIdempotencyKey(rawKey);
+  } catch {
+    return data(
+      {
+        intent: "grantBonus",
+        error: "invalidIntent",
+      } satisfies BonusActionData,
+      { status: 400 },
+    );
+  }
   const workerId = singleString(form, "workerId");
   if (workerId === null) {
     return data(
@@ -359,7 +382,7 @@ async function grantBonus(form: FormData, commands: Commands) {
     );
   }
   try {
-    await commands.grantAdditionalBonus(workerId, amount, reason.text);
+    await commands.grantAdditionalBonus(workerId, amount, reason.text, idempotencyKey);
     return data({ intent: "grantBonus", granted: true } satisfies BonusActionData);
   } catch (error) {
     const status = bonusErrorStatus(error);
@@ -372,10 +395,20 @@ async function grantBonus(form: FormData, commands: Commands) {
         { status: 404 },
       );
     }
+    if (status === 409) {
+      // 同一幂等键的重复发放（#1282）：命令层把 core 的
+      // AdditionalBonusDuplicateError 映射成 init.status = 409（按 name
+      // 兜底），这里不给 bonusErrorStatus 加按 name 的第二份兜底——
+      // 测试只有走 init.status 这条分支才能拿到 409。
+      return data(
+        { intent: "grantBonus", error: "duplicate" } satisfies BonusActionData,
+        { status: 409 },
+      );
+    }
     if (status === 400) {
-      // 命令层的 400 只有金额 / 原因两类，路由层已用同一份（金额）或
-      // 更严（原因）的规则挡过，到这里说明两边校验不一致——不给字段
-      // 错误（分不出字段），回落无提示体的 400，页面按 invalidIntent
+      // 命令层的 400 只有金额 / 原因 / 键三类，路由层已用同一份（金额、
+      // 键）或更严（原因）的规则挡过，到这里说明两边校验不一致——不给
+      // 字段错误（分不出字段），回落无提示体的 400，页面按 invalidIntent
       // 提示刷新重试。
       return data(null, { status: 400 });
     }
@@ -440,8 +473,12 @@ export function meta({ loaderData }: Route.MetaArgs) {
 /** 发放 Additional Bonus 表单（#1020 拆 3/3，#1223）：独立的 useFetcher，
  *  不与打款 fetcher 共用（两边都 POST 本路由，data 形状不同）。校验都在
  *  action，组件只按错误码就近显示；invalidIntent / duplicate 是表单级
- *  提示。发放走平台自有资金，与打款批次互不影响（ADR 0004 边界 2）。 */
-function GrantBonusForm({ lang }: { lang: "en" | "zh-CN" }) {
+ *  提示。发放走平台自有资金，与打款批次互不影响（ADR 0004 边界 2）。
+ *  幂等键（#1282）：loader 每次渲染发一个 nonce，作为隐藏字段随表单
+ *  提交；key={nonce} 让发放成功（loader 重跑、换新 nonce）后整个表单
+ *  重建——三个输入框清空、换上新键，再点一次不会多发一笔。useFetcher
+ *  留在带 key 的元素外面，成功提示不跟着表单一起被重置。 */
+function GrantBonusForm({ lang, nonce }: { lang: "en" | "zh-CN"; nonce: string }) {
   const fetcher = useFetcher<typeof action>();
   const submitting = fetcher.state !== "idle";
   const result = bonusResultOf(fetcher.data);
@@ -483,11 +520,15 @@ function GrantBonusForm({ lang }: { lang: "en" | "zh-CN" }) {
         </Alert>
       ) : null}
       <fetcher.Form
+        key={nonce}
         method="post"
         action="."
         className="flex max-w-md flex-col gap-3"
       >
         <input type="hidden" name="intent" value="grantBonus" />
+        {/* 幂等键（#1282）：键只在 loader 生成，不回填 400 时用户提交的
+            不可信原值——非法键回填后每次提交都会 400。 */}
+        <input type="hidden" name="idempotencyKey" value={nonce} />
         <Field
           label={t(lang, "operator.payouts.bonus.workerId")}
           help={t(lang, "operator.payouts.bonus.workerIdHelp")}
@@ -678,6 +719,7 @@ export default function OperatorPayoutsPage() {
     missingBankAccount,
     lastPayoutAt,
     rows,
+    bonusNonce,
   } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -829,7 +871,7 @@ export default function OperatorPayoutsPage() {
         </Alert>
       ) : null}
       {/* 发放 Additional Bonus（#1223）：财务手动单笔发放，与打款互不影响。 */}
-      <GrantBonusForm lang={lang} />
+      <GrantBonusForm lang={lang} nonce={bonusNonce} />
       <section className="flex flex-col gap-3">
         <h2 className="text-base font-semibold">
           {t(lang, "operator.payouts.history.title")}

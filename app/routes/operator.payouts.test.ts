@@ -80,13 +80,15 @@ function actionArgs(
   } as Route.ActionArgs;
 }
 
-/** 发放 Additional Bonus 的表单体（#1223）：intent + 三个字段，默认全
- *  合法；fields 里的键用 undefined 表示从表单里去掉（缺失字段的用例）。 */
+/** 发放 Additional Bonus 的表单体（#1223）：intent + 幂等键 + 三个字段，
+ *  默认全合法；fields 里的键用 undefined 表示从表单里去掉（缺失字段
+ *  的用例）。 */
 function bonusBody(
   fields: Record<string, string | undefined> = {},
 ): URLSearchParams {
   const body = new URLSearchParams({
     intent: "grantBonus",
+    idempotencyKey: "01234567-89ab-cdef-0123-456789abcdef",
     workerId: "worker-1",
     amount: "25.00",
     reason: "Weekend overtime",
@@ -274,6 +276,28 @@ describe("/operator/payouts loader：财务门禁", () => {
     expect(data.rows).toEqual([]);
     // 没有应付：缺银行账户列表也是空的（键总是下发，组件不用判空）。
     expect(data.missingBankAccount).toEqual([]);
+  });
+
+  it("每次渲染发一个新的 bonusNonce，形状是 UUID（#1282）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const first = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    const second = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+
+    const uuidShape = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    expect(first.bonusNonce).toMatch(uuidShape);
+    expect(second.bonusNonce).toMatch(uuidShape);
+    // 两次 loader 各发各的键：nonce 不复用，成功后表单换新键。
+    expect(second.bonusNonce).not.toBe(first.bonusNonce);
   });
 });
 describe("/operator/payouts loader：统计卡与历史表格", () => {
@@ -1252,6 +1276,61 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
     expect(await state.repo!.listPayouts()).toEqual([]);
   });
 
+  it("同一个 idempotencyKey 第二次提交：409 + error duplicate，Bonus 记录与账本各只多一条（#1282）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+    const body = bonusBody();
+
+    const first = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body }),
+    )) as { data: unknown; init?: ResponseInit };
+    expect(first.init?.status ?? 200).toBe(200);
+
+    // 同一个键原样重放：路由测试的 vi.resetModules() 会让 fake 抛出的
+    // Duplicate 错误与命令层引用的不是同一份类——409 必须从命令层的
+    // init.status 这条分支走通（bonusErrorStatus 不加按 name 的兜底）。
+    const second = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body }),
+    )) as { data: unknown; init: ResponseInit };
+    expect(second.init.status).toBe(409);
+    expect(second.data).toEqual({ intent: "grantBonus", error: "duplicate" });
+
+    // 不悄悄吞掉第二笔，也不多发：Bonus 与账本各只有第一笔那条
+    expect(await state.repo!.listAdditionalBonuses()).toHaveLength(1);
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(
+      ledgerBefore + 1,
+    );
+  });
+
+  it("换一个 idempotencyKey 重新提交：再成功一笔（#1282）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+
+    await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: bonusBody() }),
+    );
+    const second = (await operatorPayouts.action(
+      actionArgs(
+        { Cookie: cookie },
+        {
+          body: bonusBody({
+            idempotencyKey: "99999999-9999-9999-9999-999999999999",
+          }),
+        },
+      ),
+    )) as { data: unknown; init?: ResponseInit };
+
+    expect(second.init?.status ?? 200).toBe(200);
+    expect(await state.repo!.listAdditionalBonuses()).toHaveLength(2);
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(
+      ledgerBefore + 2,
+    );
+  });
+
   it("网关不可用（生产环境）：grantBonus 仍成功；不带 intent 的 POST 不被当成 grantBonus，走打款分支", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await loginFinance();
@@ -1346,6 +1425,80 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
   });
 
   it.each([
+    ["键缺失", { idempotencyKey: undefined }],
+    ["键空串", { idempotencyKey: "" }],
+    ["键只有空白", { idempotencyKey: "   " }],
+    ["键超过 100 字符", { idempotencyKey: "k".repeat(101) }],
+    ["键含 TAB", { idempotencyKey: "key\ttab" }],
+    ["键含 LF", { idempotencyKey: "key\nlf" }],
+    ["键含 CR", { idempotencyKey: "key\rcr" }],
+    ["键含 NUL", { idempotencyKey: "key\u0000nul" }],
+    ["键含 DEL", { idempotencyKey: "key\u007fdel" }],
+    ["键含斜杠", { idempotencyKey: "//evil" }],
+    ["键含路径形斜杠", { idempotencyKey: "key/sub" }],
+    ["键含反斜杠", { idempotencyKey: "key\\backslash" }],
+    ["键含全角字符", { idempotencyKey: "ｋｅｙ-fullwidth" }],
+    ["键含非 ASCII 近形字符", { idempotencyKey: "kéy-accent" }],
+  ])("%s：400 + error invalidIntent，不写库（#1282）", async (_label, fields) => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: bonusBody(fields) }),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        intent: "grantBonus",
+        error: "invalidIntent",
+      });
+    });
+  });
+
+  it("idempotencyKey 是 File（非字符串）：400 + error invalidIntent，不写库（#1282）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    const form = new FormData();
+    form.set("intent", "grantBonus");
+    form.set("idempotencyKey", new File(["x"], "x.txt"));
+    form.set("workerId", "worker-1");
+    form.set("amount", "25.00");
+    form.set("reason", "Weekend overtime");
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: form }),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        intent: "grantBonus",
+        error: "invalidIntent",
+      });
+    });
+  });
+
+  it("idempotencyKey 重复字段：400 + error invalidIntent，不写库（#1282）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    const body = bonusBody();
+    body.append("idempotencyKey", "01234567-89ab-cdef-0123-456789abcdef");
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body }),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        intent: "grantBonus",
+        error: "invalidIntent",
+      });
+    });
+  });
+
+  it.each([
     ["不存在的 id", bonusBody({ workerId: "ghost" })],
     ["指向 Requester 账号", bonusBody({ workerId: "requester-1" })],
   ])("workerId %s：404 + error workerNotFound，不写库", async (_label, body) => {
@@ -1376,6 +1529,8 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
     await createWorker();
     const form = new FormData();
     form.set("intent", "grantBonus");
+    // 幂等键给合法值：本用例挡的是 workerId，键的 File 用例在 #1282 单测。
+    form.set("idempotencyKey", "01234567-89ab-cdef-0123-456789abcdef");
     form.set("workerId", new File(["x"], "x.txt"));
     form.set("amount", "25.00");
     form.set("reason", "Weekend overtime");

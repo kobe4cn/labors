@@ -4,6 +4,7 @@ import {
   AdditionalBonusWorkerNotFoundError,
   type AdditionalBonus,
   parseAdditionalBonusAmount,
+  parseAdditionalBonusIdempotencyKey,
   validateAdditionalBonusReason,
 } from "../additional-bonus";
 import { isPlausibleId, isPlausibleUserId } from "../ids";
@@ -157,7 +158,9 @@ export interface PayoutCommands {
    * 照现有规则被 Recovery 扣（#161 决定 3A）。目标必须是 Worker 账号
    *（否则 AdditionalBonusWorkerNotFoundError）；金额 0 < x ≤ 单笔上限、
    * 原因非空且不含控制字符（否则 AdditionalBonusInputError）；校验
-   * 不过不写记录不记账。调用方是不是财务 Operator 由命令层把关
+   * 不过不写记录不记账。幂等键必填（#1282）：同一键重复发放抛
+   * AdditionalBonusDuplicateError（数据库唯一索引兜底），不悄悄去重。
+   * 调用方是不是财务 Operator 由命令层把关
    *（ADR 0006），core 不重复判断角色。
    */
   grantAdditionalBonus(
@@ -165,6 +168,7 @@ export interface PayoutCommands {
     workerId: unknown,
     amount: unknown,
     reason: unknown,
+    idempotencyKey: unknown,
   ): Promise<AdditionalBonus>;
 }
 
@@ -303,7 +307,7 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       return results.filter((result) => lineIds.has(result.payoutLineId));
     },
 
-    async grantAdditionalBonus(operatorId, workerId, amount, reason) {
+    async grantAdditionalBonus(operatorId, workerId, amount, reason, idempotencyKey) {
       if (operatorId === "") {
         throw new Error("operator id must not be empty");
       }
@@ -331,14 +335,17 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       }
       const cents = parseAdditionalBonusAmount(amount);
       const text = validateAdditionalBonusReason(reason);
+      // 幂等键（#1282）：必填，形状在这里校验（其余输入同样先校验完再
+      // 写库，任何一项不合格都不留部分副作用）。键冲突由 Repository 转
+      // 成 AdditionalBonusDuplicateError 原样往上抛，不在这里吞。
+      const key = parseAdditionalBonusIdempotencyKey(idempotencyKey);
       const { bonus } = await repo.recordAdditionalBonus({
         workerId,
         amount: cents,
         reason: text,
         operatorId,
         at: ctx.clock.now(),
-        // 暂不带键，行为同 #1222 之前；#1282 换成表单传来的真实幂等键。
-        idempotencyKey: null,
+        idempotencyKey: key,
       });
       return bonus;
     },

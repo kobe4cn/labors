@@ -452,6 +452,10 @@ test.describe.serial("主链路", () => {
   // #1295 用例里被全额付款的 Worker：名下有一笔应付、没有银行账户，#1441
   // 另建一批（走「转账失败」）时给它存银行账户。
   let financeConfirmedWorkerId = "";
+  // #2163：#1295 用例财务确认结案的单、#1609 用例只提交未确认的单——
+  // Requester Job 页标题旁徽章分别是 Resolved 与 In dispute。
+  let financeConfirmedJobId = "";
+  let selfSubmittedRulingJobId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -9146,6 +9150,14 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toHaveCount(0);
+    // #1350（票面 Browser check 3）：两次打回自动进的 Dispute 没有交终裁
+    // 留痕，裁决区不渲染「Escalated by / Escalated at」两行。
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      rulingCard.getByText("Escalated at", { exact: true }),
+    ).toHaveCount(0);
     await reworkOption.check();
     await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
 
@@ -9237,6 +9249,25 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toBeVisible();
+    // #1350：交终裁留痕（requester-1 在上一个用例点「Refer to the
+    // Operator」交终裁）：裁决区多出「Escalated by / Escalated at」两行，
+    // 人是 Requester 1、时间有值（只核对 en 格式，不写死日期，#1347 同款）。
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rulingCard
+        .getByText("Escalated by", { exact: true })
+        .locator("xpath=following-sibling::dd[1]"),
+    ).toHaveText("Requester 1");
+    await expect(
+      rulingCard.getByText("Escalated at", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rulingCard
+        .getByText("Escalated at", { exact: true })
+        .locator("xpath=following-sibling::dd[1]"),
+    ).toHaveText(/^\d{1,2} [A-Z][a-z]{2} \d{4}, \d{1,2}:\d{2} (am|pm)$/);
     for (const option of [
       "Pay worker in full",
       "Refund requester in full",
@@ -13203,6 +13234,7 @@ test.describe.serial("主链路", () => {
       "requester-1",
       "E2E finance confirm dispute job",
     );
+    financeConfirmedJobId = job.id;
     const assignment = await grabAndCheckIn(disputeWorker.id, job.id);
     await submitEvidence(disputeWorker.id, assignment.id);
     await rejectOnce("requester-1", assignment.id);
@@ -14058,6 +14090,7 @@ test.describe.serial("主链路", () => {
       "requester-1",
       "E2E self-submitted ruling job",
     );
+    selfSubmittedRulingJobId = job.id;
     const assignment = await grabAndCheckIn(disputeWorker.id, job.id);
     await submitEvidence(disputeWorker.id, assignment.id);
     await rejectOnce("requester-1", assignment.id);
@@ -14165,6 +14198,66 @@ test.describe.serial("主链路", () => {
     expect(ledgerAfter).toEqual(ledgerBefore);
     // 上面的比对要有内容才作数：发布工单时托管资金的分录已经在了。
     expect(ledgerBefore.length).toBeGreaterThan(0);
+  });
+
+  // #2163（票面 Browser check 的沉淀，#956 拆）：Requester Job 页标题旁
+  // 徽章按共用口径 disputeBadgeStatus——资金裁决经财务确认结案后显示
+  //「Resolved」（zh-CN「已结案」）、neutral 灰（bg-muted）；只提交、未经
+  // 财务确认的仍是「In dispute」。两张单都由上面的用例造好：#1295 确认
+  // 结案的单、#1609 只提交未确认的单（不另造单：新的资金裁决会改动后面
+  // 用例的 Payout 行数与 Dispute 列表）。结案后 Assignment 仍停在
+  // disputed（#22 决定 2A）。入口照票面：从导航「My jobs」按 href 点进
+  // 详情，不 goto 详情页。单跑（-g 过滤）时前面用例被跳过、没有这两张
+  // 单，本用例不适用。
+  test("Requester Job 页：Dispute 结案后标题旁徽章显示 Resolved / 已结案（neutral），未经财务确认的仍是 In dispute（#2163）", async () => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+    }
+    const nav = page.getByRole("navigation", {
+      name: "Requester main navigation",
+    });
+    const openFromMyJobs = async (id: string) => {
+      await nav.getByRole("link", { name: "My jobs" }).click();
+      await expect(page).toHaveURL(/\/requester\/jobs$/);
+      await page.locator(`main a[href="/requester/jobs/${id}"]`).first().click();
+      await expect(page).toHaveURL(new RegExp(`/requester/jobs/${id}$`));
+    };
+    // 标题旁的徽章：h1 里 rounded-full 的 span（StatusBadge），先断言恰好
+    // 一个，再断言文案与色调。
+    const heading = page.getByRole("heading", { level: 1 });
+    const badge = heading.locator("span.rounded-full");
+
+    await openFromMyJobs(financeConfirmedJobId);
+    await expect(heading).toContainText("E2E finance confirm dispute job");
+    await expect(badge).toHaveCount(1);
+    await expect(badge).toHaveText("Resolved");
+    await expect(badge).toHaveClass(/\bbg-muted\b/);
+    // 只改展示：结案后 Assignment 仍停在 disputed（#22 决定 2A）。
+    const statuses = await pool.query(
+      `select status from assignments where job_id = $1`,
+      [financeConfirmedJobId],
+    );
+    expect(statuses.rows).toEqual([{ status: "disputed" }]);
+
+    const detailUrl = `/requester/jobs/${financeConfirmedJobId}`;
+    await switchLang(page, "zh-CN", detailUrl);
+    try {
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("已结案");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
+    } finally {
+      await switchLang(page, "en", detailUrl);
+    }
+
+    await openFromMyJobs(selfSubmittedRulingJobId);
+    await expect(heading).toContainText("E2E self-submitted ruling job");
+    await expect(badge).toHaveCount(1);
+    await expect(badge).toHaveText("In dispute");
+    await expect(badge).not.toHaveClass(/\bbg-muted\b/);
   });
 
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只
