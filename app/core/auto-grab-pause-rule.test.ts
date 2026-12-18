@@ -414,4 +414,22 @@ describe("autoGrabPauseRule（#1956）", () => {
     expect(paused[0]?.event).toEqual({ kind: "autoGrabPaused" });
     expect((await repo.getAutoGrabRule(worker.id))?.enabled).toBe(true);
   });
+
+  it("对照：同一套夹具门槛降到 60 时会被自动分配，也不发暂停通知", async () => {
+    // 正向对照：确认上一条用例没有 Assignment 是因为资格被暂停，而不是
+    // 夹具本身匹配不上或自动抢单没跑。
+    const { clock, repo, marketplace, ruleNotifier } = await setup({ autoGrab: true });
+    const { requester, worker } = await droppedWorker(repo);
+    await repo.saveAutoGrabConfig({ ...DEFAULT_AUTO_GRAB_CONFIG, minReliability: 60 });
+    await seedFullPhases(repo, requester.id);
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    const assignments = await assignmentsFor(repo, job.id);
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0]?.workerId).toBe(worker.id);
+    expect(pausedFor(ruleNotifier, worker.id)).toHaveLength(0);
+  });
 });
