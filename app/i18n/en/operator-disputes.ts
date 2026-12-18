@@ -14,5 +14,10 @@ export default {
   "operator.disputes.phase.warranty": "Warranty",
   "operator.disputes.column.job": "Job",
   "operator.disputes.column.status": "Status",
+  // Origin column (#1351): how the dispute reached the Operator.
+  "operator.disputes.column.origin": "Origin",
+  "operator.disputes.origin.escalated": "Escalated after rework",
+  "operator.disputes.origin.twoRejections": "Rejected twice",
+  "operator.disputes.origin.other": "Other",
   "operator.disputes.empty": "No disputes waiting for a decision.",
 };

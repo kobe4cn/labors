@@ -8643,6 +8643,13 @@ test.describe.serial("主链路", () => {
     await expect(
       rows.nth(0).getByText("In dispute", { exact: true }),
     ).toBeVisible();
+    // #1351：两次打回自动进的 Dispute，来源列显示「Rejected twice」。
+    await expect(
+      table.getByRole("columnheader", { name: "Origin", exact: true }),
+    ).toBeVisible();
+    await expect(
+      rows.nth(0).getByRole("cell", { name: "Rejected twice", exact: true }),
+    ).toBeVisible();
     await expect(
       rows.nth(0).getByRole("link", { name: "E2E dispute job" }),
     ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
@@ -8891,6 +8898,16 @@ test.describe.serial("主链路", () => {
     await expect(
       disputeRows.nth(0).getByText("In dispute", { exact: true }),
     ).toBeVisible();
+    // #1351：Rework 后交终裁（escalatedAt 已留痕），来源列从「Rejected
+    // twice」变成「Escalated after rework」。
+    await expect(
+      disputeRows
+        .nth(0)
+        .getByRole("cell", { name: "Escalated after rework", exact: true }),
+    ).toBeVisible();
+    await expect(
+      disputeRows.nth(0).getByRole("cell", { name: "Rejected twice", exact: true }),
+    ).toHaveCount(0);
     await expect(
       disputeRows
         .nth(0)

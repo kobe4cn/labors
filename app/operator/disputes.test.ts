@@ -17,6 +17,7 @@ import {
   type WarrantyClaim,
 } from "../core/warranty-claim";
 import {
+  disputeOrigin,
   listDisputeRows,
   selectDisputeRows,
 } from "./disputes";
@@ -52,6 +53,22 @@ function record(
   };
 }
 
+/** 造一条打回记录（只有条数参与来源判断）。 */
+function rejection(at: string): Assignment["rejections"][number] {
+  return {
+    reason: { text: "Not finished.", lang: "en" },
+    photoRefs: [],
+    rejectedAt: new Date(at),
+    evidencePhotoRefs: [],
+  };
+}
+
+const TWO_REJECTIONS = [
+  rejection("2026-12-02T00:00:00Z"),
+  rejection("2026-12-03T00:00:00Z"),
+];
+const ONE_REJECTION = [rejection("2026-12-02T00:00:00Z")];
+
 const RESOLVED = new Date("2026-12-10T00:00:00Z");
 const REWORKED = new Date("2026-12-09T00:00:00Z");
 const RAISED = new Date("2026-12-05T00:00:00Z");
@@ -59,7 +76,7 @@ const RAISED = new Date("2026-12-05T00:00:00Z");
 describe("selectDisputeRows：在列表里的三种", () => {
   it("disputed 且没有 Dispute 记录（第二次打回自动进 disputed）", () => {
     const rows = selectDisputeRows(
-      [assignment("asg-1")],
+      [assignment("asg-1", { rejections: TWO_REJECTIONS })],
       [],
       new Map(),
     );
@@ -71,6 +88,7 @@ describe("selectDisputeRows：在列表里的三种", () => {
         jobId: "job-asg-1",
         title: "job-asg-1",
         status: "disputed",
+        origin: "twoRejections",
       },
     ]);
   });
@@ -129,6 +147,109 @@ describe("selectDisputeRows：在列表里的三种", () => {
     expect(rows.map((row) => [row.jobId, row.title])).toEqual([
       ["job-x", "job-x"],
       ["job-y", "Water-blast exterior walls"],
+    ]);
+  });
+});
+
+describe("disputeOrigin：Dispute 来源（#1351）", () => {
+  it("escalatedAt 有值：Rework 后交终裁", () => {
+    expect(
+      disputeOrigin(
+        assignment("asg-1", { rejections: TWO_REJECTIONS }),
+        record("asg-1", {
+          reworkOrderedAt: REWORKED,
+          escalatedAt: RESOLVED,
+          escalatedBy: "requester-1",
+        }),
+      ),
+    ).toBe("escalated");
+  });
+
+  it("escalatedAt 有值但状态已不是 disputed（如结案前停在别的状态）：仍算交终裁", () => {
+    expect(
+      disputeOrigin(
+        assignment("asg-1", { status: "evidenceSubmitted" }),
+        record("asg-1", { reworkOrderedAt: REWORKED, escalatedAt: RESOLVED }),
+      ),
+    ).toBe("escalated");
+  });
+
+  it("老数据：disputed 且只有 reworkOrderedAt（没有 escalatedAt）也算交终裁", () => {
+    expect(
+      disputeOrigin(
+        assignment("asg-1", { rejections: TWO_REJECTIONS }),
+        record("asg-1", { reworkOrderedAt: REWORKED }),
+      ),
+    ).toBe("escalated");
+  });
+
+  it("Rework 已下达、还在返工（rejected / evidenceSubmitted）：不算交终裁，也不算两次打回", () => {
+    for (const status of ["rejected", "evidenceSubmitted"] as const) {
+      expect(
+        disputeOrigin(
+          assignment("asg-1", { status, rejections: TWO_REJECTIONS }),
+          record("asg-1", { reworkOrderedAt: REWORKED }),
+        ),
+      ).toBe("other");
+    }
+  });
+
+  it("两次打回、没有 Dispute 记录（seed-demo 的形状）：两次打回", () => {
+    expect(
+      disputeOrigin(assignment("asg-1", { rejections: TWO_REJECTIONS }), undefined),
+    ).toBe("twoRejections");
+  });
+
+  it("两次打回、有空记录或已提交裁决但没有 Rework：两次打回", () => {
+    expect(
+      disputeOrigin(
+        assignment("asg-1", { rejections: TWO_REJECTIONS }),
+        record("asg-1", { verdictKind: "refundRequester" }),
+      ),
+    ).toBe("twoRejections");
+  });
+
+  it("Worker 发起（raisedBy 有值）：其他，即使打回条数 ≥ 2 也不算两次打回", () => {
+    expect(
+      disputeOrigin(
+        assignment("asg-1", { rejections: ONE_REJECTION }),
+        record("asg-1", { raisedBy: "worker-1" }),
+      ),
+    ).toBe("other");
+    expect(
+      disputeOrigin(
+        assignment("asg-1", { rejections: TWO_REJECTIONS }),
+        record("asg-1", { raisedBy: "worker-1" }),
+      ),
+    ).toBe("other");
+  });
+
+  it("一次打回后 48h 自动进 Dispute（没有记录）：其他", () => {
+    expect(
+      disputeOrigin(assignment("asg-1", { rejections: ONE_REJECTION }), undefined),
+    ).toBe("other");
+  });
+
+  it("selectDisputeRows 每行带上 origin，与 disputeOrigin 一致", () => {
+    const rows = selectDisputeRows(
+      [
+        assignment("asg-esc"),
+        assignment("asg-two", { rejections: TWO_REJECTIONS }),
+        assignment("asg-worker", { rejections: ONE_REJECTION }),
+        assignment("asg-auto", { rejections: ONE_REJECTION }),
+      ],
+      [
+        record("asg-esc", { reworkOrderedAt: REWORKED, escalatedAt: RESOLVED }),
+        record("asg-worker", { raisedBy: "worker-1" }),
+      ],
+      new Map(),
+    );
+
+    expect(rows.map((row) => [row.assignmentId, row.origin])).toEqual([
+      ["asg-esc", "escalated"],
+      ["asg-two", "twoRejections"],
+      ["asg-worker", "other"],
+      ["asg-auto", "other"],
     ]);
   });
 });
@@ -293,6 +414,7 @@ describe("listDisputeRows：查库次数固定", () => {
         jobId: "job-asg-1",
         title: "title-job-asg-1",
         status: "disputed",
+        origin: "escalated",
       },
       {
         phase: "warranty",
