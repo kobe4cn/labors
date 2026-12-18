@@ -1729,9 +1729,15 @@ export class PostgresRepository implements Repository {
     topUpId: string,
     paymentIntentId: string,
   ): Promise<void> {
-    // 形状非法（含 NUL 等）按「不存在」处理、不写不抛（端口约定），
-    // 不让 PG 抛 invalid byte sequence（#2030 验收）。
-    if (!isPlausibleId(topUpId) || !isPlausibleId(paymentIntentId)) return;
+    // 形状非法（含 NUL 等）不碰数据库、不让 PG 抛 invalid byte sequence
+    //（#2030 验收）：intent 来自网关，形状不对是 bug，抛错；Top-up id 按
+    // 「不存在」处理、不写不抛（端口约定）。
+    if (!isPlausibleId(paymentIntentId)) {
+      throw new Error(
+        `setTopUpPaymentIntent: invalid payment intent id for top-up ${topUpId}`,
+      );
+    }
+    if (!isPlausibleId(topUpId)) return;
     // 条件更新（写法同 setJobPaymentIntent，#519 真实收款 5a）：只在
     // intent 还是空或与传入值相同时写入（同值幂等）。并发下靠行锁 +
     // 条件重估：先到的写入提交后，后到的 UPDATE 够不着这行（0 行），

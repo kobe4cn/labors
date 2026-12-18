@@ -4521,14 +4521,14 @@ export function repositoryContract(
       ).toBeDefined();
     });
 
-    it("setTopUpPaymentIntent 形状非法（含 NUL）的 Top-up id 或 intent：不写、不抛", async () => {
+    it("setTopUpPaymentIntent 形状非法（含 NUL）：Top-up id 不写不抛；intent 抛错不写", async () => {
       const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
       await expect(
         repo.setTopUpPaymentIntent("bad\u0000id", "pi_ok"),
       ).resolves.toBeUndefined();
       await expect(
         repo.setTopUpPaymentIntent(topUp.id, "pi_\u0000bad"),
-      ).resolves.toBeUndefined();
+      ).rejects.toThrow(/invalid payment intent id/);
       expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
       expect(await repo.getTopUpByPaymentIntent("pi_ok")).toBeUndefined();
     });

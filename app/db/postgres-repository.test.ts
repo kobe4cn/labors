@@ -1708,9 +1708,6 @@ describePg("getJobPayments SQL 次数（PG 专属）", () => {
   });
 });
 
-// clearJobCoordinates 的 SQL 次数（#1831）：契约只看结果，这里 spy 连接池
-// 证明「空数组一条 SQL 都不发、一次调用只发一条 SQL」——定位清理的查库
-// 次数不随 Job 数量增长。
 describePg("top_ups PG 专属：查库次数与金额 CHECK（#2030 验收）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
@@ -1783,9 +1780,36 @@ describePg("top_ups PG 专属：查库次数与金额 CHECK（#2030 验收）", 
     );
     // 对照：合法金额照常落库
     expect(await repo.savePendingTopUp(base)).toMatchObject({ amount: 1_000 });
+
+    // Variation 一侧：下标为负被拒；new_price 为空、下标 0 照常落库
+    const grabbed = await repo.saveJob(openJob("补付下标"));
+    const assignment = await repo.claimJob(grabbed.id, "worker-1", GRAB_AT);
+    assert(assignment !== undefined);
+    const variation = {
+      jobId: grabbed.id,
+      kind: "variation" as const,
+      assignmentId: assignment.id,
+      amount: 500,
+      fee: 25,
+    };
+    const negative = await repo
+      .savePendingTopUp({ ...variation, variationIndex: -1 })
+      .then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+    expect(
+      String((negative as { cause?: unknown } | undefined)?.cause),
+    ).toMatch(/top_ups_amount_check/);
+    expect(
+      await repo.savePendingTopUp({ ...variation, variationIndex: 0 }),
+    ).toMatchObject({ variationIndex: 0 });
   });
 });
 
+// clearJobCoordinates 的 SQL 次数（#1831）：契约只看结果，这里 spy 连接池
+// 证明「空数组一条 SQL 都不发、一次调用只发一条 SQL」——定位清理的查库
+// 次数不随 Job 数量增长。
 describePg("clearJobCoordinates SQL 次数（PG 专属）", () => {
   let pool: Pool;
   let repo: PostgresRepository;

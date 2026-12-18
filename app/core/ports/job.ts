@@ -426,7 +426,8 @@ export interface JobRepository {
    * 只在 intent 还是空、或与传入值相同时写入（同值幂等）。已有不同的
    * intent、或这个 intent 已被另一笔 Top-up 占用时抛
    * TopUpPaymentIntentConflictError，不写任何数据。id 不存在（含形状
-   * 非法）时不写、不抛。
+   * 非法）时不写、不抛。paymentIntentId 形状非法时抛错、不写：intent
+   * 来自网关，形状不对只会是适配器或调用方的 bug，不静默吞掉（#2030）。
    */
   setTopUpPaymentIntent(topUpId: string, paymentIntentId: string): Promise<void>;
   /** 按 id 读一笔 Top-up；不存在（含形状非法的 id）返回 undefined。 */
@@ -464,7 +465,9 @@ export interface JobRepository {
    * 完成「Job 改成这笔 Top-up 的 newPrice、追加给定的账本分录、
    * Top-up 转 applied」三件事，一起成功（返回推进后的 Job）或一起
    * 不做。Job 的 status 不是 expected.status 或 price 不等于
-   * expected.price（已被 Grab / 取消 / 并发改价）、或这笔 Top-up 不是
+   * expected.price（已被 Grab / 取消 / 并发改价）、expected.price 加
+   * 这笔的 amount 不等于它的 newPrice（差额是按「旧价 → newPrice」收
+   * 的，补付期间降过价时不能生效，否则少收；#2030）、或这笔 Top-up 不是
    * 能生效的 pending price_change（含 id 不存在、形状非法、kind 是
    * variation、已转过）时返回 undefined，价格、账本、Top-up 都不变，
    * 可从原状态重做。记账写入失败时整个事务回滚。到账时已不能生效的

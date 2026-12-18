@@ -368,8 +368,14 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     topUpId: string,
     paymentIntentId: string,
   ): Promise<void> {
-    // 同 PG：形状非法按「不存在」处理、不写不抛（#2030 验收）
-    if (!isPlausibleId(topUpId) || !isPlausibleId(paymentIntentId)) return;
+    // 同 PG：intent 形状非法抛错；Top-up id 形状非法按「不存在」处理
+    //（#2030 验收）
+    if (!isPlausibleId(paymentIntentId)) {
+      throw new Error(
+        `setTopUpPaymentIntent: invalid payment intent id for top-up ${topUpId}`,
+      );
+    }
+    if (!isPlausibleId(topUpId)) return;
     const topUp = this.topUps.get(topUpId);
     // 同 setJobPaymentIntent：id 不存在时静默不写。
     if (topUp === undefined) return;
