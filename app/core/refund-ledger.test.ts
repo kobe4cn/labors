@@ -117,6 +117,27 @@ describe("refundedByIntent（#2129 已退金额口径）", () => {
     expect(result.get("pi_2")).toBe(0);
   });
 
+  it("下限 0 只在全部调整完之后取：先被失败扣成负数、再加网关外退款，结果仍是 0（#2151 代理验收补充）", () => {
+    const records = [
+      { paymentIntentId: "pi_3", amount: 500, reference: "re_p3" },
+    ];
+    const recordedP3 = (refundId: string) => refundId === "re_p3";
+    const events = [
+      event({
+        refundId: "re_p3",
+        paymentIntentId: "pi_3",
+        amount: 800,
+        origin: "platform",
+        status: "failed",
+      }),
+      event({ refundId: "re_ext3", paymentIntentId: "pi_3", amount: 200 }),
+    ];
+    // 500 − 800 + 200 = −100 → 0；每步都截断会得到 200
+    expect(refundedByIntent(records, events, recordedP3)).toEqual(
+      new Map([["pi_3", 0]]),
+    );
+  });
+
   it("判断落库用调用方给的 isRecordedReference，不自己从 recorded 收集", () => {
     const result = refundedByIntent(
       [],
