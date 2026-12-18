@@ -3082,6 +3082,41 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     expect(logged).not.toContain("refund-reconcile-mismatch");
   });
 
+  it("原路径：自家那笔退款已 failed、合计由网关外退款凑齐时，补落的 reference 不取那笔 failed 的退款号，改用 reconciled 占位（#2210 代理验收补充）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const record = vi
+      .spyOn(repo, "recordGatewayRefund")
+      .mockRejectedValueOnce(new Error("db down"));
+
+    // 第一轮：网关退成功、落记录失败
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    const ownReference = payments.refunds[0]!.reference;
+
+    // 之后自家那笔退款失败了，运营在网关后台手工补退了同样金额（webhook
+    // 漏掉，账上不知道）
+    payments.failRefund(ownReference);
+    await payments.seedExternalRefund({
+      id: "re_ext_2210",
+      paymentIntentId: intentId,
+      amount: 4_000,
+      status: "succeeded",
+    });
+
+    // 第二轮重放撞「已全额退款」：合计 4000（failed 的不计）= 账上 0 +
+    // 这次要退的 4000，核对一致
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(record).toHaveBeenCalledTimes(2);
+    expect(record.mock.calls[1]![0].reference).not.toBe(ownReference);
+    expect(record.mock.calls[1]![0].reference).toBe(`reconciled:${intentId}`);
+  });
+
   it("核对本身抛错（listRefunds 网关故障）：退回「refund dispatch failed」兜底并标记 uncertain——同一 PI 后面的分录本轮打 refund deferred 跳过，下一轮重放补落", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const { job, intentId } = await publishPaid(marketplace, payments, "r1");

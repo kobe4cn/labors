@@ -275,12 +275,16 @@ export function refundDispatchRule(deps: {
       // metadata 都带分录 id，#1474），找的还是这笔 PI 上的——同一条
       // 分录拆分到同一 PI 只有一份；查不到（合计里有网关外退款、没有
       // metadata）用 reconciled:<PI> 占位，处理的人凭前缀能看出这条
-      // 记录来自对账而非直接派发
+      // 记录来自对账而非直接派发。只认 succeeded / pending 的那笔（#2210
+      // 代理验收）：已 failed / canceled 的自家退款不计入合计，它的退款
+      // 号一旦落成 reference，refund-ledger 会按「失败的落库退款」把金额
+      // 减掉，账上已退被少算、同一 PI 后面的分录可能被误判一致
       const reference =
         gatewayRefunds.find(
           (refund) =>
             refund.ledgerEntryId === entry.id &&
-            refund.paymentIntentId === paymentIntentId,
+            refund.paymentIntentId === paymentIntentId &&
+            (refund.status === "succeeded" || refund.status === "pending"),
         )?.id ?? `reconciled:${paymentIntentId}`;
       // 与正常路径同序：先累计本轮已退再落记录，同一 PaymentIntent
       // 后面的封顶按扣掉这笔算
