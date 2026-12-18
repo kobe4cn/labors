@@ -54,7 +54,9 @@ import type {
   TopUp,
   WorkerCredential,
   WorkerProfile,
+  ExternalRefundRegistration,
 } from "./ports";
+import type { Cents } from "./money";
 import type { SavedPaymentMethod } from "./ports/payments";
 import { DEFAULT_TIER_RULES, TierRulesInvalidError } from "./tier";
 import {
@@ -6839,6 +6841,268 @@ export function repositoryContract(
           "job／1",
         ]),
       ).toEqual([]);
+    });
+
+    // #1995 拆 2/5：网关外退款登记。钱已在 Stripe 后台手工退了，Operator
+    // 把退款号登记到分录上——审计记录与 gateway_refunds 同一事务写入。
+    // 审计表没有列表方法：失败时「审计表没写」用「同一退款号随后还能
+    // 登记到另一条干净分录上」观察（写了就会是 duplicateRefundId）。
+    describe("网关外退款登记", () => {
+      const REGISTERED_AT = new Date("2026-06-02T09:30:00.000Z");
+
+      async function refundEntry(jobId = "job-1", amount: Cents = 12_345) {
+        return repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
+      function registration(
+        ledgerEntryId: string,
+        refundId = "re_manual_1",
+      ): ExternalRefundRegistration {
+        return {
+          ledgerEntryId,
+          jobId: "job-1",
+          paymentIntentId: "pi_test_1",
+          amount: 12_345,
+          refundId,
+          reason: "Refunded in Stripe dashboard",
+          operatorId: "operator-1",
+          at: REGISTERED_AT,
+        };
+      }
+
+      it("registerExternalRefund 成功：gateway_refunds 落一条 reference = 退款号的记录，分录不再可登记", async () => {
+        const entry = await refundEntry();
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
+          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+        ]);
+
+        expect(
+          await repo.registerExternalRefund(registration(entry.id)),
+        ).toEqual({ ok: true });
+
+        expect(await repo.listGatewayRefunds()).toEqual([
+          {
+            ledgerEntryId: entry.id,
+            jobId: "job-1",
+            paymentIntentId: "pi_test_1",
+            amount: 12_345,
+            reference: "re_manual_1",
+          },
+        ]);
+        expect(await repo.listGatewayRefundEntryIds()).toEqual(
+          new Set([entry.id]),
+        );
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([]);
+        // 审计表写了：同一退款号再登记到另一条干净分录上被拒
+        const other = await refundEntry();
+        expect(
+          await repo.registerExternalRefund(registration(other.id)),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+      });
+
+      it("退款号已登记过：返回 duplicateRefundId，两张表都不写", async () => {
+        const first = await refundEntry();
+        await repo.registerExternalRefund(registration(first.id));
+        const second = await refundEntry();
+        const before = await repo.listGatewayRefunds();
+
+        expect(
+          await repo.registerExternalRefund(registration(second.id)),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+
+        expect(await repo.listGatewayRefunds()).toEqual(before);
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
+          { id: second.id, amount: 12_345, at: PUBLISHED_AT },
+        ]);
+        // 审计表没多写：换个退款号这条分录照常能登记
+        expect(
+          await repo.registerExternalRefund(
+            registration(second.id, "re_manual_2"),
+          ),
+        ).toEqual({ ok: true });
+      });
+
+      it("退款号已是派发规则写的 gateway_refunds.reference：返回 duplicateRefundId，两张表都不写", async () => {
+        const dispatched = await refundEntry();
+        await repo.recordGatewayRefund({
+          ledgerEntryId: dispatched.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_test_1",
+          amount: 12_345,
+          reference: "re_dispatched",
+        });
+        const entry = await refundEntry();
+        const before = await repo.listGatewayRefunds();
+
+        expect(
+          await repo.registerExternalRefund(
+            registration(entry.id, "re_dispatched"),
+          ),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+
+        expect(await repo.listGatewayRefunds()).toEqual(before);
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
+          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+        ]);
+      });
+
+      it("退款号已是派发规则拆分路径写的 gateway_refund_parts.reference：返回 duplicateRefundId，两张表都不写（#2122 代理验收补充）", async () => {
+        // 拆分路径的退款号只落在 parts 里；同一笔 Stripe 退款再登记到另一
+        // 条分录上，资金来源的已退会把它算两次
+        const split = await refundEntry();
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: split.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_top_up",
+          amount: 5_000,
+          reference: "re_split",
+          createdAt: PUBLISHED_AT,
+        });
+        const entry = await refundEntry();
+        const before = await repo.listGatewayRefunds();
+
+        expect(
+          await repo.registerExternalRefund(registration(entry.id, "re_split")),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+
+        expect(await repo.listGatewayRefunds()).toEqual(before);
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
+          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+        ]);
+      });
+
+      it.each([
+        ["已有网关退款记录", "refund"],
+        ["已有差额记录", "shortfall"],
+        ["已有拆分记录", "part"],
+      ] as const)("分录%s：返回 alreadyRecorded，两张表都不写", async (_label, kind) => {
+        const entry = await refundEntry();
+        switch (kind) {
+          case "refund":
+            await repo.recordGatewayRefund({
+              ledgerEntryId: entry.id,
+              jobId: "job-1",
+              paymentIntentId: "pi_test_1",
+              amount: 12_345,
+              reference: "re_dispatched",
+            });
+            break;
+          case "shortfall":
+            await repo.recordGatewayRefundShortfall({
+              ledgerEntryId: entry.id,
+              jobId: "job-1",
+              paymentIntentId: "pi_test_1",
+              entryAmount: 12_345,
+              refundedAmount: 0,
+              shortfall: 12_345,
+            });
+            break;
+          case "part":
+            await repo.recordGatewayRefundPart({
+              ledgerEntryId: entry.id,
+              jobId: "job-1",
+              paymentIntentId: "pi_top_up",
+              amount: 5_000,
+              reference: "re_part",
+              createdAt: PUBLISHED_AT,
+            });
+            break;
+        }
+        const before = await repo.listGatewayRefunds();
+
+        expect(
+          await repo.registerExternalRefund(registration(entry.id)),
+        ).toEqual({ ok: false, reason: "alreadyRecorded" });
+
+        expect(await repo.listGatewayRefunds()).toEqual(before);
+        // 审计表没写：同一退款号还能登记到另一条干净分录上
+        const clean = await refundEntry();
+        expect(
+          await repo.registerExternalRefund(registration(clean.id)),
+        ).toEqual({ ok: true });
+      });
+
+      it("listRegistrableRefundEntries 只列本 Job 未记录的退款分录（SECURED 与 FEE 出资），按写入顺序", async () => {
+        const secured = await refundEntry("job-1", 10_000);
+        const fee = await repo.appendLedgerEntry({
+          at: REGISTERED_AT,
+          from: "FEE",
+          to: "REQUESTER:requester-1",
+          amount: 500,
+          jobId: "job-1",
+          memo: "Refund Service Fee",
+        } satisfies NewLedgerEntry);
+        // 反例：别的 Job 的退款分录
+        await refundEntry("job-2", 1_000);
+        // 反例：GUARANTEE 出资的退款（不是退 Secured Amount / Service Fee）
+        await repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount: 2_000,
+          jobId: "job-1",
+          memo: "Guarantee refund",
+        } satisfies NewLedgerEntry);
+        // 反例：不是退给 Requester 的分录
+        await repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: "SECURED:job-1",
+          to: "PAYABLE:worker-1",
+          amount: 3_000,
+          jobId: "job-1",
+          memo: "Release",
+        } satisfies NewLedgerEntry);
+        // 反例：已派发的退款分录
+        const dispatched = await refundEntry("job-1", 4_000);
+        await repo.recordGatewayRefund({
+          ledgerEntryId: dispatched.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_test_1",
+          amount: 4_000,
+          reference: "re_dispatched",
+        });
+        // 反例：已有差额记录的退款分录
+        const shortfallEntry = await refundEntry("job-1", 6_000);
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: shortfallEntry.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_test_1",
+          entryAmount: 6_000,
+          refundedAmount: 0,
+          shortfall: 6_000,
+        });
+        // 反例：已有拆分记录的退款分录（代拍板 1：parts 也算已记录）
+        const partEntry = await refundEntry("job-1", 7_000);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: partEntry.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_top_up",
+          amount: 5_000,
+          reference: "re_part",
+          createdAt: PUBLISHED_AT,
+        });
+
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
+          { id: secured.id, amount: 10_000, at: PUBLISHED_AT },
+          { id: fee.id, amount: 500, at: REGISTERED_AT },
+        ]);
+        expect(await repo.listRegistrableRefundEntries("job-3")).toEqual([]);
+      });
+
+      it.each(["job\u00001", "job/1", "job／1", ""])(
+        "listRegistrableRefundEntries 对非法形状的 jobId %j 按查无处理",
+        async (jobId) => {
+          await refundEntry();
+          expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([]);
+        },
+      );
     });
 
     // #1024：Recovery 处理记录与账本条目同一事务写入。fake 不查外键、

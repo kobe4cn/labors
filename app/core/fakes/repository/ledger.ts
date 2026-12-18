@@ -9,10 +9,13 @@ import {
 import { isPlausibleId } from "../../ids";
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type {
+  ExternalRefundRegistration,
+  ExternalRefundRegistrationResult,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   LedgerRepository,
+  RegistrableRefundEntry,
 } from "../../ports";
 import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
 
@@ -271,5 +274,70 @@ export class InMemoryLedgerStore implements LedgerRepository {
     return [...this.gatewayRefundParts.values()].filter((record) =>
       ids.has(record.jobId),
     );
+  }
+
+  /** 网关外退款登记（gateway_refund_registrations 的内存版，#1995）。 */
+  protected readonly externalRefundRegistrations: ExternalRefundRegistration[] =
+    [];
+
+  /** 分录在退款、差额、拆分三处任一处有记录（与 PG 同口径）。 */
+  private hasGatewayRecord(ledgerEntryId: string): boolean {
+    return (
+      this.gatewayRefunds.has(ledgerEntryId) ||
+      this.gatewayRefundShortfalls.has(ledgerEntryId) ||
+      [...this.gatewayRefundParts.values()].some(
+        (part) => part.ledgerEntryId === ledgerEntryId,
+      )
+    );
+  }
+
+  async registerExternalRefund(
+    input: ExternalRefundRegistration,
+  ): Promise<ExternalRefundRegistrationResult> {
+    // 判断顺序与 PG 一致：先退款号、再分录；全部判断完才写，两处一起写
+    // （方法体同步，对齐 PG 的同一个事务）
+    const refundIdTaken =
+      this.externalRefundRegistrations.some(
+        (registration) => registration.refundId === input.refundId,
+      ) ||
+      [...this.gatewayRefunds.values()].some(
+        (record) => record.reference === input.refundId,
+      ) ||
+      // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts
+      [...this.gatewayRefundParts.values()].some(
+        (part) => part.reference === input.refundId,
+      );
+    if (refundIdTaken) {
+      return { ok: false, reason: "duplicateRefundId" };
+    }
+    if (this.hasGatewayRecord(input.ledgerEntryId)) {
+      return { ok: false, reason: "alreadyRecorded" };
+    }
+    this.externalRefundRegistrations.push({ ...input });
+    this.gatewayRefunds.set(input.ledgerEntryId, {
+      ledgerEntryId: input.ledgerEntryId,
+      jobId: input.jobId,
+      paymentIntentId: input.paymentIntentId,
+      amount: input.amount,
+      reference: input.refundId,
+    });
+    return { ok: true };
+  }
+
+  async listRegistrableRefundEntries(
+    jobId: string,
+  ): Promise<RegistrableRefundEntry[]> {
+    if (!isPlausibleId(jobId)) {
+      return [];
+    }
+    return this.ledger
+      .filter(
+        (entry) =>
+          entry.jobId === jobId &&
+          entry.to.startsWith("REQUESTER:") &&
+          (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
+          !this.hasGatewayRecord(entry.id),
+      )
+      .map((entry) => ({ id: entry.id, amount: entry.amount, at: entry.at }));
   }
 }
