@@ -14,6 +14,7 @@ import {
   data,
   Form,
   redirect,
+  type ShouldRevalidateFunctionArgs,
   useActionData,
   useLoaderData,
   useNavigation,
@@ -178,6 +179,19 @@ export async function action({ request }: Route.ActionArgs) {
   }
   // 成功回列表，loader 重新验证，这一行的状态与到期日立即更新。
   return redirect("/operator/workers");
+}
+
+// action 返回 409 时 React Router 默认不重跑 loader：别的标签页或别的
+// Operator 已改了这一行的 Ban 状态，页面还停在旧状态、再点仍是 409。
+// 409 时强制重读，行内表单随新状态重挂（写法同 requester.jobs.$jobId.tsx）。
+export function shouldRevalidate({
+  actionStatus,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (actionStatus === 409) {
+    return true;
+  }
+  return defaultShouldRevalidate;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {

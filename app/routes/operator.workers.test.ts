@@ -685,6 +685,68 @@ describe("/operator/workers action：业务拒绝（不写入）（#2014）", ()
     expect(await banHistory("worker-2")).toHaveLength(0);
   });
 
+  it("目标是 Requester：400 invalid_worker，不写入（#2044 验收）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await state.repo!.createUser({
+      id: "requester-x",
+      phone: "+64210002015",
+      role: "requester",
+    });
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(banForm("requester-x", { expiresOn: TOMORROW_NZ }), {
+        Cookie: cookie,
+      }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({
+      workerId: "requester-x",
+      error: "invalid_worker",
+    });
+    expect(await banHistory("requester-x")).toHaveLength(0);
+  });
+
+  it.each([
+    ["缺失", (form: FormData) => form.delete("workerId")],
+    ["重复键", (form: FormData) => form.append("workerId", "worker-2")],
+    [
+      "File",
+      (form: FormData) => form.set("workerId", new File(["worker-1"], "w.txt")),
+    ],
+  ])("workerId %s：400，不写入（#2044 验收）", async (_label, mutate) => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+    const form = banForm("worker-1", { expiresOn: TOMORROW_NZ });
+    mutate(form);
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(400);
+    expect(await banHistory("worker-1")).toHaveLength(0);
+    expect(await banHistory("worker-2")).toHaveLength(0);
+  });
+
+  it("表单夹带 operatorId 不生效：历史记的是会话里的 Operator（#2044 验收）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+    const form = banForm("worker-2", { expiresOn: TOMORROW_NZ });
+    form.set("operatorId", "operator-evil");
+
+    const result = await route.action(actionArgs(form, { Cookie: cookie }));
+
+    expect((result as Response).status).toBe(302);
+    const events = await banHistory("worker-2");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ operatorId: "operator-test" });
+  });
+
   it("解除理由为空：400 invalid_reason，历史仍只有 seedBan 一条", async () => {
     const { route, commitLogin } = await loadRoute();
     await seedWorkers(state.repo!);
@@ -904,5 +966,23 @@ describe("banFormKeyOf：行内表单按 Ban 状态重挂（#2014 浏览器验�
     expect(after).not.toBe(before);
     expect(route.banFormKeyOf({ id: "worker-2", banned: false })).toBe(before);
     expect(route.banFormKeyOf({ id: "worker-2", banned: true })).toBe(after);
+  });
+});
+
+describe("shouldRevalidate：409 时强制重读列表（#2044 验收）", () => {
+  it("409（别处已改了 Ban 状态）重跑 loader，其余按默认", async () => {
+    const { route } = await loadRoute();
+    const base = {
+      defaultShouldRevalidate: false,
+    } as Parameters<typeof route.shouldRevalidate>[0];
+    expect(route.shouldRevalidate({ ...base, actionStatus: 409 })).toBe(true);
+    expect(route.shouldRevalidate({ ...base, actionStatus: 400 })).toBe(false);
+    expect(
+      route.shouldRevalidate({
+        ...base,
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(true);
   });
 });
