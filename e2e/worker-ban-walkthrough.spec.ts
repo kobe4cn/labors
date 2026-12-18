@@ -13,7 +13,9 @@
 // Auto-Grab Rule）走测试进程；下 Ban、解除、交付、验收都走界面。
 // playwright workers=1、
 // 共享一个库：不 Ban 种子 worker-1 / worker-2，本用例的 Ban 在用例内
-// 解除干净。新 Worker 是 newcomer：Auto-Grab 的「Paused」断言要用 Ban
+// 解除干净。验收会给专用 Worker 记一笔应付，而他没有银行账户：本文件按
+// 字母序必须排在 main-flow 与 payout-walkthrough 之后，否则 main-flow
+// 的「Payables waiting on a bank account」会多出一行（#2071 验收）。新 Worker 是 newcomer：Auto-Grab 的「Paused」断言要用 Ban
 // 那条文案（banned 排资格判断第一位，#1963），不能只断言标题。
 // 截图与两条流程的走通报告由 #2072 补，本票的步骤写成可复用的顺序。
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
