@@ -316,6 +316,12 @@ export const topUps = pgTable(
       "top_ups_kind_shape_check",
       sql`(${table.kind} = 'price_change' and ${table.assignmentId} is null and ${table.variationIndex} is null and ${table.newPrice} is not null) or (${table.kind} = 'variation' and ${table.assignmentId} is not null and ${table.variationIndex} is not null and ${table.newPrice} is null)`,
     ),
+    // 金额取值兜底（同 payout_lines_amount_check，#2030 验收）：差额必须
+    // 为正、Service Fee 不为负、新价为正、Variation 下标不为负。
+    check(
+      "top_ups_amount_check",
+      sql`${table.amount} > 0 and ${table.fee} >= 0 and (${table.newPrice} is null or ${table.newPrice} > 0) and (${table.variationIndex} is null or ${table.variationIndex} >= 0)`,
+    ),
     // 一次只有一笔 pending（ADR 0018）：两个部分唯一索引，NULL 不参与
     // 唯一，非 pending 的行不受限。
     uniqueIndex("top_ups_price_change_pending_unique")

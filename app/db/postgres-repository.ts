@@ -1729,6 +1729,9 @@ export class PostgresRepository implements Repository {
     topUpId: string,
     paymentIntentId: string,
   ): Promise<void> {
+    // 形状非法（含 NUL 等）按「不存在」处理、不写不抛（端口约定），
+    // 不让 PG 抛 invalid byte sequence（#2030 验收）。
+    if (!isPlausibleId(topUpId) || !isPlausibleId(paymentIntentId)) return;
     // 条件更新（写法同 setJobPaymentIntent，#519 真实收款 5a）：只在
     // intent 还是空或与传入值相同时写入（同值幂等）。并发下靠行锁 +
     // 条件重估：先到的写入提交后，后到的 UPDATE 够不着这行（0 行），
@@ -1880,6 +1883,13 @@ export class PostgresRepository implements Repository {
       }
       if (topUp.newPrice === null) {
         // CHECK 兜不住的脏行：按「不是能生效的 Top-up」处理
+        return undefined;
+      }
+      // 表里不存旧价：差额是按「旧价 → newPrice」收的，期望价加上实收
+      // 差额必须正好等于 newPrice（#2030 验收）。补付期间 Requester 降过
+      // 价、调用方拿降后的当前价来生效时，这里不符就不改价，否则 Job 会
+      // 跳到 newPrice、实收却只有原差额（少收）。
+      if (expected.price + topUp.amount !== topUp.newPrice) {
         return undefined;
       }
       const jobRows = await tx

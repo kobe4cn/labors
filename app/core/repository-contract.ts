@@ -4464,6 +4464,75 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toEqual([]);
     });
 
+    it("applyTopUpPriceChange 期望价加实收差额不等于 newPrice（补付期间降过价，拿降后的当前价来生效）：返回 undefined，价格、账本、Top-up 都不变", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      // 差额 2_000 是按 job.price → job.price + 2_000 收的；假设 Requester
+      // 期间把价降了 1_000，调用方拿降后的价当期望价：Job 的 status 与
+      // price 在这里都对得上（下面用一张价格本就是降后价的 Job 造出来）
+      const lowered = await repo.saveJob({
+        ...newJob(5),
+        price: job.price - 1_000,
+      });
+      const stale = await repo.savePendingTopUp({
+        jobId: lowered.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      expect(
+        await repo.applyTopUpPriceChange(
+          stale.id,
+          { status: "open", price: lowered.price },
+          topUpEntries(lowered.id),
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(lowered.id)).toEqual(lowered);
+      expect(await repo.getTopUp(stale.id)).toEqual(stale);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      // 期望价与 Top-up 自洽、但 Job 实际价格已变（期间被别处改过价）：
+      // 改价的 price 条件挡住，同样什么都不写
+      const moved = await repo.saveJob({ ...newJob(6), price: 9_999 });
+      const consistent = await repo.savePendingTopUp({
+        jobId: moved.id,
+        kind: "price_change",
+        newPrice: 12_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      expect(
+        await repo.applyTopUpPriceChange(
+          consistent.id,
+          { status: "open", price: 10_000 },
+          topUpEntries(moved.id),
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(moved.id)).toEqual(moved);
+      expect(await repo.getTopUp(consistent.id)).toEqual(consistent);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 对照：一致的那笔照常生效
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+        ),
+      ).toBeDefined();
+    });
+
+    it("setTopUpPaymentIntent 形状非法（含 NUL）的 Top-up id 或 intent：不写、不抛", async () => {
+      const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      await expect(
+        repo.setTopUpPaymentIntent("bad\u0000id", "pi_ok"),
+      ).resolves.toBeUndefined();
+      await expect(
+        repo.setTopUpPaymentIntent(topUp.id, "pi_\u0000bad"),
+      ).resolves.toBeUndefined();
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+      expect(await repo.getTopUpByPaymentIntent("pi_ok")).toBeUndefined();
+    });
+
     it("同一笔 Top-up 并发两次 applyTopUpPriceChange：恰好一次生效，价格改一次、账本只记一轮、Top-up 只转一次 applied", async () => {
       const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
       const entries = topUpEntries(job.id);

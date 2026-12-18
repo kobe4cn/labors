@@ -368,6 +368,8 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     topUpId: string,
     paymentIntentId: string,
   ): Promise<void> {
+    // 同 PG：形状非法按「不存在」处理、不写不抛（#2030 验收）
+    if (!isPlausibleId(topUpId) || !isPlausibleId(paymentIntentId)) return;
     const topUp = this.topUps.get(topUpId);
     // 同 setJobPaymentIntent：id 不存在时静默不写。
     if (topUp === undefined) return;
@@ -489,7 +491,9 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     if (
       previousTopUp === undefined ||
       previousTopUp.status !== "pending" ||
-      previousTopUp.kind !== "price_change"
+      previousTopUp.kind !== "price_change" ||
+      // 同 PG：期望价加实收差额必须正好等于 newPrice（#2030 验收）
+      expected.price + previousTopUp.amount !== previousTopUp.newPrice
     ) {
       return undefined;
     }

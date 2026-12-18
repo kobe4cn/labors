@@ -1711,6 +1711,81 @@ describePg("getJobPayments SQL 次数（PG 专属）", () => {
 // clearJobCoordinates 的 SQL 次数（#1831）：契约只看结果，这里 spy 连接池
 // 证明「空数组一条 SQL 都不发、一次调用只发一条 SQL」——定位清理的查库
 // 次数不随 Job 数量增长。
+describePg("top_ups PG 专属：查库次数与金额 CHECK（#2030 验收）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("getTopUpsByJobIds：三张 Job 一次调用只发一条 SQL，不随 Job 数增长；空数组不发 SQL", async () => {
+    const jobs = [];
+    for (const title of ["补付甲", "补付乙", "补付丙"]) {
+      const job = await repo.saveJob(openJob(title));
+      await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 1_000,
+        amount: 1_000,
+        fee: 50,
+      });
+      jobs.push(job);
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect((await repo.getTopUpsByJobIds([])).size).toBe(0);
+      expect(query).not.toHaveBeenCalled();
+      const byJob = await repo.getTopUpsByJobIds(jobs.map((job) => job.id));
+      expect(byJob.size).toBe(3);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("金额 CHECK：差额为 0 或负、Service Fee 为负、新价不为正都被存储层拒绝，不落行", async () => {
+    const job = await repo.saveJob(openJob("补付金额"));
+    const base = {
+      jobId: job.id,
+      kind: "price_change" as const,
+      newPrice: job.price + 1_000,
+      amount: 1_000,
+      fee: 50,
+    };
+    for (const bad of [
+      { amount: 0 },
+      { amount: -1_000 },
+      { fee: -1 },
+      { newPrice: 0 },
+    ]) {
+      // drizzle 把驱动错误包成 Failed query，约束名在 cause 里
+      const error = await repo.savePendingTopUp({ ...base, ...bad }).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      expect(String((error as { cause?: unknown } | undefined)?.cause)).toMatch(
+        /top_ups_amount_check/,
+      );
+    }
+    expect((await repo.getTopUpsByJobIds([job.id])).get(job.id) ?? []).toEqual(
+      [],
+    );
+    // 对照：合法金额照常落库
+    expect(await repo.savePendingTopUp(base)).toMatchObject({ amount: 1_000 });
+  });
+});
+
 describePg("clearJobCoordinates SQL 次数（PG 专属）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
@@ -4815,7 +4890,7 @@ describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
     const topUp = await repo.savePendingTopUp({
       jobId: job.id,
       kind: "price_change",
-      newPrice: 12_001,
+      newPrice: 12_000,
       amount: 2_000,
       fee: 106,
     });
@@ -4840,7 +4915,7 @@ describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
       await repo.savePendingTopUp({
         jobId: job.id,
         kind: "price_change",
-        newPrice: 12_001,
+        newPrice: 12_000,
         amount: 2_000,
         fee: 106,
       }),
@@ -4854,7 +4929,7 @@ describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
         topUpEntries(job.id),
       ),
     ).toBeDefined();
-    expect((await repo.getJob(job.id))?.price).toBe(12_001);
+    expect((await repo.getJob(job.id))?.price).toBe(12_000);
     expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
     expect(await repo.listLedgerEntries()).toHaveLength(2);
   });

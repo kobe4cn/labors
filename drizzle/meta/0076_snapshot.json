@@ -1,5 +1,5 @@
 {
-  "id": "72f18d2c-6067-46fc-ab79-7858bed29463",
+  "id": "7e747ff5-fe3a-46b2-b602-c939eef1888f",
   "prevId": "1d7d58ef-02d5-4726-a5a7-aba600fba13f",
   "version": "7",
   "dialect": "postgresql",
@@ -2968,6 +2968,10 @@
         "top_ups_kind_shape_check": {
           "name": "top_ups_kind_shape_check",
           "value": "(\"top_ups\".\"kind\" = 'price_change' and \"top_ups\".\"assignment_id\" is null and \"top_ups\".\"variation_index\" is null and \"top_ups\".\"new_price\" is not null) or (\"top_ups\".\"kind\" = 'variation' and \"top_ups\".\"assignment_id\" is not null and \"top_ups\".\"variation_index\" is not null and \"top_ups\".\"new_price\" is null)"
+        },
+        "top_ups_amount_check": {
+          "name": "top_ups_amount_check",
+          "value": "\"top_ups\".\"amount\" > 0 and \"top_ups\".\"fee\" >= 0 and (\"top_ups\".\"new_price\" is null or \"top_ups\".\"new_price\" > 0) and (\"top_ups\".\"variation_index\" is null or \"top_ups\".\"variation_index\" >= 0)"
         }
       },
       "isRLSEnabled": false
