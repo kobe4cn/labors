@@ -953,16 +953,13 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     // assignment_id 形状不符合 isPlausibleId、或 Claim 不存在时拒绝，
     // 与 PG 的外键（warranty_disputes 的 claim_id / assignment_id，原始
     // 错误原样抛出）公开行为一致，写法同 fakes 的 saveRating（#975）。
-    // 形状不对的 claimId 撞不到 claim_id 唯一约束，先查形状与存在性、
-    // 后查重复，与 PG 的失败次序一致。
+    // 检查次序照 PG：形状不对 / 不存在的 claimId 撞不到 claim_id 唯一
+    // 约束，先查；唯一约束在插行时检查、外键是行后触发器，所以 Claim
+    // 已有 Dispute 时先报重复，再轮到 assignmentId——并发下两次发起
+    // 撞车，调用方看到的都是 WarrantyDisputeAlreadyExistsError。
     if (!isPlausibleId(dispute.claimId)) {
       throw new Error(
         `insertDispute: claimId ${JSON.stringify(dispute.claimId)} is not a plausible id`,
-      );
-    }
-    if (!isPlausibleId(dispute.assignmentId)) {
-      throw new Error(
-        `insertDispute: assignmentId ${JSON.stringify(dispute.assignmentId)} is not a plausible id`,
       );
     }
     if (!this.claims.some((claim) => claim.id === dispute.claimId)) {
@@ -970,6 +967,11 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     }
     if (this.disputeOfClaim(dispute.claimId) !== undefined) {
       throw new WarrantyDisputeAlreadyExistsError(dispute.claimId);
+    }
+    if (!isPlausibleId(dispute.assignmentId)) {
+      throw new Error(
+        `insertDispute: assignmentId ${JSON.stringify(dispute.assignmentId)} is not a plausible id`,
+      );
     }
     const saved: WarrantyDispute = {
       ...dispute,
