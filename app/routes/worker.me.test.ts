@@ -546,9 +546,11 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
       expect(html.match(/<section aria-label="[^"]*">/g)).toEqual([
         `<section aria-label="${tier}">`,
       ]);
-      expect(html.match(/<form[^>]*aria-label="[^"]*"/g)?.map(
-        (tag) => /aria-label="([^"]*)"/.exec(tag)?.[1],
-      )).toEqual(forms);
+      expect(
+        html
+          .match(/<form[^>]*aria-label="[^"]*"/g)
+          ?.map((tag) => /aria-label="([^"]*)"/.exec(tag)?.[1]),
+      ).toEqual(forms);
     }
   });
 
