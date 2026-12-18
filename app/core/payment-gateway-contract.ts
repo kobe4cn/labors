@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import type { Cents } from "./money";
 import { SetupIntentNotFoundError } from "./ports";
 import type {
+  GatewayRefundInfo,
+  GatewayRefundStatus,
   PaymentGateway,
   PaymentIntentInfo,
   SavedPaymentMethod,
@@ -50,6 +53,11 @@ import type {
  * - findSucceededPaymentIntentByJob 跳过带 topUpId 的意图：只有
  *   Top-up 成功不算首次付款成功。
  *
+ * 退款对账读侧的约定（#2091）：
+ * - getRefund 按退款号取退款：refund() 发出的退款按它的 reference 查
+ *   得到；网关上没有这个退款号返回 undefined 而不是抛错（手工抄进来的
+ *   退款号抄错是正常输入）；状态不筛，非 succeeded 原样交回。
+ *
  * Stripe 账号的共享状态没法重置，且幂等键缓存 24 小时：jobId 与
  * idempotencyKey 每条用例随机生成，避免跨用例、跨运行互相污染。
  */
@@ -91,6 +99,30 @@ export interface PaymentGatewayHandle {
    * retrieve（不存在的 id 由 SDK 抛错）。
    */
   refundLedgerEntryId(reference: string): Promise<string | undefined>;
+  /**
+   * 造一笔网关外退款（#2091）：不是本网关 refund() 发出的退款——Fake
+   * 用 seedExternalRefund 记入，Stripe 用 SDK 直接 create（平台 refund()
+   * 不经过它，等价于 Stripe 后台手工退）。sandbox 里退款立即 succeeded，
+   * 返回网关上这笔退款的实际信息。
+   */
+  seedExternalRefund(input: {
+    paymentIntentId: string;
+    amount: Cents;
+  }): Promise<GatewayRefundInfo>;
+  /**
+   * 造一笔指定状态的网关外退款：「getRefund 非 succeeded 状态原样返回」
+   * 那条用例要用。Stripe sandbox 造不出非 succeeded 的退款（测试模式下
+   * 退款立即成功），只有 Fake 实现；为 undefined 时该用例运行时跳过，
+   * Stripe 的状态透传由 SDK 桩用例覆盖（app/payments/stripe-gateway.test.ts
+   * 的「getRefund（离线打桩）」，CI 里跑）。
+   */
+  seedRefundWithStatus?(
+    input: {
+      paymentIntentId: string;
+      amount: Cents;
+      status: GatewayRefundStatus;
+    },
+  ): Promise<GatewayRefundInfo>;
 }
 
 export function paymentGatewayContract(
@@ -106,6 +138,8 @@ export function paymentGatewayContract(
       intentId: string,
     ) => Promise<void>;
     let refundLedgerEntryId: (reference: string) => Promise<string | undefined>;
+    let seedExternalRefund: PaymentGatewayHandle["seedExternalRefund"];
+    let seedRefundWithStatus: PaymentGatewayHandle["seedRefundWithStatus"];
     let handle: PaymentGatewayHandle;
 
     beforeEach(async () => {
@@ -115,6 +149,8 @@ export function paymentGatewayContract(
       completeSetupIntent = handle.completeSetupIntent;
       waitForPaymentIntentSearch = handle.waitForPaymentIntentSearch;
       refundLedgerEntryId = handle.refundLedgerEntryId;
+      seedExternalRefund = handle.seedExternalRefund;
+      seedRefundWithStatus = handle.seedRefundWithStatus;
     });
 
     it("createPaymentIntent 返回入参的 jobId 与金额，初始 requires_payment_method，clientSecret 以 id 开头；getPaymentIntent 读回同一条", async () => {
@@ -373,6 +409,92 @@ export function paymentGatewayContract(
       });
 
       expect(await refundLedgerEntryId(reference)).toBeUndefined();
+    });
+
+    // #2091：getRefund 按退款号取退款，退款对账的读侧。refund() 发出的
+    // 退款按它的 reference 查得到。
+    it("getRefund 查 refund() 发出的退款：按 reference 返回收款意图、金额与 succeeded 状态", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      await succeed(intent.id);
+
+      const { reference } = await gateway.refund({
+        paymentIntentId: intent.id,
+        amount: 2_000,
+        idempotencyKey: `refund-${crypto.randomUUID()}`,
+        ledgerEntryId: null,
+      });
+
+      expect(await gateway.getRefund(reference)).toEqual({
+        id: reference,
+        paymentIntentId: intent.id,
+        amount: 2_000,
+        status: "succeeded",
+      });
+    });
+
+    // 手工抄进来的退款号抄错是正常输入，不是故障：返回 undefined 而不是
+    // 抛错；网关自己的故障照旧原样抛，好让调用方把「没有这笔退款」和
+    // 「网关出故障」分开。
+    it("getRefund 查网关上不存在的退款号：返回 undefined，不抛错", async () => {
+      expect(
+        await gateway.getRefund(`re_missing_${crypto.randomUUID()}`),
+      ).toBeUndefined();
+    });
+
+    // 网关外退款（Stripe 后台手工退的那种）也读得回来：对账入口拿后台
+    // 退款号核对的就是这一类。
+    it("getRefund 读网关外造的退款：id、收款意图、金额与状态原样读回", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      await succeed(intent.id);
+
+      const seeded = await seedExternalRefund({
+        paymentIntentId: intent.id,
+        amount: 1_000,
+      });
+      expect(seeded.status).toBe("succeeded");
+
+      expect(await gateway.getRefund(seeded.id)).toEqual(seeded);
+    });
+
+    // 非 succeeded 的状态原样交回（对账要看网关上的真实状态，不筛）。
+    // sandbox 里造不出这样的退款（测试模式下退款立即成功），只有 Fake
+    // 的造数入口能造：Stripe 侧运行时跳过这一条，状态透传由 SDK 桩用例
+    // 覆盖（app/payments/stripe-gateway.test.ts 的「getRefund（离线
+    // 打桩）」，CI 里跑），空跳不是断言空过。
+    it("getRefund 非 succeeded 状态原样返回（造数）", async (ctx) => {
+      const seed = seedRefundWithStatus;
+      if (seed === undefined) {
+        ctx.skip("Stripe sandbox 造不出非 succeeded 的退款");
+        // ctx.skip 抛错不再往下走；return 让 TS 收窄后面的 seed
+        return;
+      }
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+      });
+      await succeed(intent.id);
+
+      const seeded = await seed({
+        paymentIntentId: intent.id,
+        amount: 700,
+        status: "pending",
+      });
+
+      expect(await gateway.getRefund(seeded.id)).toEqual({
+        id: seeded.id,
+        paymentIntentId: intent.id,
+        amount: 700,
+        status: "pending",
+      });
     });
 
     // #1122：Organization 绑定付款方式（ADR 0010）。建 Customer → 建
