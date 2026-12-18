@@ -4174,6 +4174,23 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : jobOpenPhaseFromRow(rows[0]);
   }
 
+  async listJobOpenPhases(
+    jobIds: readonly string[],
+  ): Promise<Map<string, JobOpenPhase>> {
+    // 形状非法的 id 先滤掉再去重（同 getJobTitles / getJobPayments，
+    // #1409——含 NUL 的串 PG 直接抛错）；滤完为空直接返回空 Map、
+    // 不发 SQL（inArray 空数组生成不了合法的 IN 列表）。
+    const ids = plausibleIds(jobIds);
+    if (ids.length === 0) return new Map();
+    // 一条 IN 查询拿全部（#2077，#1101：查库次数不随 open Job 数增长）。
+    // 结果建 Map，调用方对顺序无要求，不加排序。
+    const rows = await this.db
+      .select()
+      .from(schema.jobOpenPhases)
+      .where(inArray(schema.jobOpenPhases.jobId, ids));
+    return new Map(rows.map((row) => [row.jobId, jobOpenPhaseFromRow(row)]));
+  }
+
   async setRequesterMark(
     ownerId: string,
     workerId: string,

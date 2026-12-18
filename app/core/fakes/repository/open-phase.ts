@@ -87,6 +87,19 @@ export class InMemoryOpenPhaseStore
     return stored === undefined ? undefined : copyJobOpenPhase(stored);
   }
 
+  async listJobOpenPhases(
+    jobIds: readonly string[],
+  ): Promise<Map<string, JobOpenPhase>> {
+    // 一次批量读（#2077）：没存过的 jobId 跳过，值是副本
+    // （同 getJobOpenPhase），调用方改手里的 Date 不动存储。
+    const phases = new Map<string, JobOpenPhase>();
+    for (const jobId of jobIds) {
+      const stored = this.jobOpenPhases.get(jobId);
+      if (stored !== undefined) phases.set(jobId, copyJobOpenPhase(stored));
+    }
+    return phases;
+  }
+
   async setRequesterMark(
     ownerId: string,
     workerId: string,
