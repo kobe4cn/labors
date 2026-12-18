@@ -5059,12 +5059,109 @@ export function repositoryContract(
         updatedAt: APPLIED_AT,
       });
       expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // 生效后让出待补付槽位（#2205 代理验收补充，同上面转 void 的口径）：
+      // 部分唯一索引只限 pending，同槽位再提交新建一笔，不沿用已 applied
+      // 的那笔——fake 漏掉让出槽位时会把 applied 的旧记录原样返回
+      const again = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 1_500,
+        fee: 80,
+      });
+      expect(again.id).not.toBe(topUp.id);
+      expect(again.status).toBe("pending");
+    });
+
+    // #2205 代理验收补充：webhook 并发重投两次，恰好一次生效、只记一轮账
+    it("同一笔 Variation Top-up 并发两次 applyVariationTopUp：恰好一次生效，账本只记一轮、Top-up 只转一次 applied", async () => {
+      const { job, assignment, topUp } = await grabbedJobWithVariationTopUp(
+        repo,
+        13,
+      );
+      const pending = await withPendingVariation(repo, { assignment });
+      const approved = approvedVariationOf(pending, APPLIED_AT);
+      const entries = topUpEntries(job.id, 1_500, 80);
+      const results = await Promise.all([
+        repo.applyVariationTopUp(
+          topUp.id,
+          approved,
+          preconditionOf("grabbed", pending),
+          entries,
+          APPLIED_AT,
+        ),
+        repo.applyVariationTopUp(
+          topUp.id,
+          approved,
+          preconditionOf("grabbed", pending),
+          entries,
+          APPLIED_AT,
+        ),
+      ]);
+      expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+      expect(results.filter((r) => r === undefined)).toHaveLength(1);
+      expect(await repo.getAssignment(assignment.id)).toEqual(approved);
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    // #2205 代理验收补充：Variation 0 被拒后它的 Top-up 没被作废，
+    // Worker 又提了 Variation 1；Variation 0 那笔的到账晚到时不能拿它批准
+    // Variation 1（金额与归属都对不上）。整体不写、返回 undefined。
+    it("applyVariationTopUp 的 Top-up 对应的不是当前待批准的那条 Variation：返回 undefined，Top-up、Assignment、账本都不变", async () => {
+      const { job, assignment, topUp } = await grabbedJobWithVariationTopUp(
+        repo,
+        12,
+      );
+      expect(topUp).toMatchObject({ kind: "variation", variationIndex: 0 });
+      const twoVariations: Assignment = {
+        ...assignment,
+        variations: [
+          {
+            amount: 1_500,
+            status: "rejected",
+            note: { text: "Extra room", lang: "en" },
+            proposedAt: new Date("2026-01-02T10:00:00.000Z"),
+          },
+          {
+            amount: 1_500,
+            status: "pending",
+            note: { text: "Another room", lang: "en" },
+            proposedAt: new Date("2026-01-02T11:00:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          twoVariations,
+          preconditionOf("grabbed", assignment),
+        ),
+      ).toEqual(twoVariations);
+      const stored = (await repo.getAssignment(assignment.id))!;
+
+      expect(
+        await repo.applyVariationTopUp(
+          topUp.id,
+          approvedVariationOf(stored, APPLIED_AT),
+          preconditionOf("grabbed", stored),
+          topUpEntries(job.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+      expect(await repo.getAssignment(assignment.id)).toEqual(stored);
+      expect(await repo.listLedgerEntries()).toEqual([]);
     });
 
     it("applyVariationTopUp 前提不符：Top-up 已 applied / void / refunded、kind 是 price_change、Assignment 不满足 expected、挂在别的 Assignment 上、id 不存在，都返回 undefined，Top-up、Assignment、账本一样都不变", async () => {
       // 已 applied：再调一次（webhook 重投的另一形态）
-      const { job: j1, assignment: a1, topUp: t1 } =
-        await grabbedJobWithVariationTopUp(repo, 1);
+      const {
+        job: j1,
+        assignment: a1,
+        topUp: t1,
+      } = await grabbedJobWithVariationTopUp(repo, 1);
       const pending1 = await withPendingVariation(repo, { assignment: a1 });
       const approved1 = approvedVariationOf(pending1, APPLIED_AT);
       expect(
@@ -5092,8 +5189,11 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toHaveLength(2);
 
       // 已 void
-      const { job: j2, assignment: a2, topUp: t2 } =
-        await grabbedJobWithVariationTopUp(repo, 3);
+      const {
+        job: j2,
+        assignment: a2,
+        topUp: t2,
+      } = await grabbedJobWithVariationTopUp(repo, 3);
       const pending2 = await withPendingVariation(repo, { assignment: a2 });
       expect(await repo.voidTopUp(t2.id)).toBe(true);
       const voidedTopUp = await repo.getTopUp(t2.id);
@@ -5111,8 +5211,11 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toHaveLength(2);
 
       // 已 refunded
-      const { job: j3, assignment: a3, topUp: t3 } =
-        await grabbedJobWithVariationTopUp(repo, 4);
+      const {
+        job: j3,
+        assignment: a3,
+        topUp: t3,
+      } = await grabbedJobWithVariationTopUp(repo, 4);
       const pending3 = await withPendingVariation(repo, { assignment: a3 });
       expect(await repo.markTopUpRefunded(t3.id, "re_variation_1")).toBe(true);
       const refundedTopUp = await repo.getTopUp(t3.id);
@@ -5149,8 +5252,11 @@ export function repositoryContract(
 
       // Assignment 不满足 expected（快照过期：expected 还是没提 Variation
       // 时的形态，variations 条数与 variationPending 都对不上）
-      const { job: j7, assignment: a7, topUp: t7 } =
-        await grabbedJobWithVariationTopUp(repo, 7);
+      const {
+        job: j7,
+        assignment: a7,
+        topUp: t7,
+      } = await grabbedJobWithVariationTopUp(repo, 7);
       const pending7 = await withPendingVariation(repo, { assignment: a7 });
       expect(
         await repo.applyVariationTopUp(
@@ -5166,8 +5272,11 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toHaveLength(2);
 
       // Assignment 不满足 expected（状态不符：expected 写了别的状态）
-      const { job: j8, assignment: a8, topUp: t8 } =
-        await grabbedJobWithVariationTopUp(repo, 8);
+      const {
+        job: j8,
+        assignment: a8,
+        topUp: t8,
+      } = await grabbedJobWithVariationTopUp(repo, 8);
       const pending8 = await withPendingVariation(repo, { assignment: a8 });
       expect(
         await repo.applyVariationTopUp(
@@ -5209,7 +5318,10 @@ export function repositoryContract(
       expect(
         await repo.applyVariationTopUp(
           "missing-top-up",
-          approvedVariationOf(await withPendingVariation(repo, { assignment: a11 }), APPLIED_AT),
+          approvedVariationOf(
+            await withPendingVariation(repo, { assignment: a11 }),
+            APPLIED_AT,
+          ),
           preconditionOf("grabbed", a11),
           [],
           APPLIED_AT,

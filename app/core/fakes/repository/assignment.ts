@@ -295,6 +295,10 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       previousTopUp.kind !== "variation" ||
       // 挂在别的 Assignment 上的 Variation Top-up 不许改这一条
       previousTopUp.assignmentId !== next.id ||
+      // 只许批准这笔 Top-up 对应的那条 Variation（#2205 代理验收补充，
+      // 同 PostgreSQL 实现）
+      !expected.variationPending ||
+      previousTopUp.variationIndex !== expected.variations - 1 ||
       index === -1 ||
       !matchesPrecondition(this.assignments[index], expected)
     ) {

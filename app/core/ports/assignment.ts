@@ -324,7 +324,9 @@ export interface AssignmentRepository {
    * 覆盖）、追加多笔账本条目、把这笔 Top-up 从 pending 转 applied。
    * 前提：Top-up 存在、status 是 pending、kind 是 variation、
    * assignmentId 等于 next.id，且该 Assignment 满足 expected（同
-   * transitionAssignment）；任一不符就整体不写（Top-up 状态、
+   * transitionAssignment）；expected 里最后一条 Variation 必须 pending、
+   * 且下标等于 Top-up 的 variationIndex（旧 Variation 被拒后它的 Top-up
+   * 晚到，不能批准新提的那条，#2205 代理验收补充）；任一不符就整体不写（Top-up 状态、
    * Assignment、账本都不动）、返回 undefined。Top-up 的 updatedAt 写
    * 传入的 appliedAt（同 applyTopUpPriceChange，getJobFundingSources
    * 拿它当 effectiveAt）。同一笔 Top-up 第二次调用（webhook 重投）因

@@ -2223,7 +2223,13 @@ export class PostgresRepository implements Repository {
         // 挂在别的 Assignment 上的 Variation Top-up 不许改这一条；
         // assignment_id 为 NULL（脏行兜不住 CHECK 的口径同
         // applyTopUpPriceChange 的 newPrice）也在这里挡下
-        topUp.assignmentId !== next.id
+        topUp.assignmentId !== next.id ||
+        // 只许批准这笔 Top-up 对应的那条 Variation（#2205 代理验收补充）：
+        // 快照里最后一条必须是 pending、且下标等于 Top-up 的
+        // variationIndex。旧 Variation 被拒 / 撤回后它的 Top-up 没被作废、
+        // webhook 晚到时，不能拿旧钱批准新提的那条
+        !expected.variationPending ||
+        topUp.variationIndex !== expected.variations - 1
       ) {
         return undefined;
       }
