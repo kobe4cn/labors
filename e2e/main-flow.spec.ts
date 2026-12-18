@@ -15084,21 +15084,19 @@ test.describe.serial("主链路", () => {
       await expect(cell(verdictRows, "Refund amount")).toHaveCount(0);
 
       // 裁决表单（#2107）：待裁时区块后出表单，「Refund」「Reject」两个
-      // 选项；金额框选了退款才出现。
+      // 选项；金额框常驻（#2137：不开 JS 也可用，选驳回也能提交），不再
+      // 是选了退款才出现。
       const verdictForm = general.getByTestId("warranty-verdict-form");
       await expect(verdictForm).toHaveCount(1);
       const refundRadio = verdictForm.getByRole("radio", { name: "Refund" });
       const rejectRadio = verdictForm.getByRole("radio", { name: "Reject" });
       await expect(refundRadio).toBeVisible();
       await expect(rejectRadio).toBeVisible();
-      await expect(
-        verdictForm.getByRole("textbox", { name: "Refund amount (NZD)" }),
-      ).toHaveCount(0);
-      await refundRadio.check();
       const amountInput = verdictForm.getByRole("textbox", {
         name: "Refund amount (NZD)",
       });
       await expect(amountInput).toBeVisible();
+      await refundRadio.check();
       // 全角数字被 core 拒（parseGuaranteeAmount 只认 ASCII 数字）：金额
       // 字段下出错误提示、输入标 aria-invalid，表单还在，区块仍是
       // Not ruled（记录没写）。

@@ -34,10 +34,13 @@ export function readAmountField(value: unknown): string | undefined {
 export type WarrantyVerdictFormField = "amount" | "kind";
 
 /**
- * 命令层错误的页面映射：金额错与种类错是字段错误 400；没有 Dispute、
- * 已提交过或已结案（含并发落败）是 409；Claim 不存在或不可达与 loader
- * 同一个 404。其余（命令层的 403 Response 等）返回 undefined，由调用方
- * 原样抛出。
+ * 命令层错误的页面映射：金额错与种类错是字段错误 400；已提交过或已
+ * 结案（含并发落败）是 409；Claim 不存在或不可达与 loader 同一个
+ * 404。「没有 Dispute」也按 404 处理——由路由在进命令层之前预检
+ *（getDisputeByClaim，#2108 拆 5c-1，与 loader 口径一致），core 的
+ * WarrantyDisputeVerdictStateError("has no dispute") 仍在、只是路由已
+ * 先挡掉，这里的 409 映射不负责它。其余（命令层的 403 Response 等）
+ * 返回 undefined，由调用方原样抛出。
  */
 export type WarrantyVerdictErrorInfo =
   | { status: 400; field: WarrantyVerdictFormField }
