@@ -1104,4 +1104,118 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       true,
     );
   });
+
+  it("同一轮里同一个 Job 有两条待退分录：第一条把最新 Top-up 部分退掉，第二条从最新 Top-up 剩下的部分接着退、再退较早的来源，每笔不超过剩余额", async () => {
+    const { clock, repo, payments, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 第一条 2_000 只退掉最新 Top-up（实收 3_573）的一部分；第二条 5_000
+    // 要先接着退最新 Top-up 剩下的 1_573，再退较早 Top-up 1_262，最后
+    // 首次付款 2_165。不扣本轮已退的话第二条会向最新 Top-up 再退 3_573
+    const firstEntry = await appendRefundEntry(repo, job.id, "r1", 2_000);
+    const secondEntry = await appendRefundEntry(repo, job.id, "r1", 5_000);
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(refundCalls).toHaveBeenCalledTimes(4);
+    expect(
+      payments.refunds.map((refund) => [
+        refund.ledgerEntryId,
+        refund.paymentIntentId,
+        refund.amount,
+      ]),
+    ).toEqual([
+      [firstEntry.id, intents.secondTopUpIntentId, 2_000],
+      [secondEntry.id, intents.secondTopUpIntentId, 1_573],
+      [secondEntry.id, intents.firstTopUpIntentId, 1_262],
+      [secondEntry.id, intents.initialIntentId, 2_165],
+    ]);
+    // 每次退款各一行 parts，记在各自的分录上
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(
+      parts
+        .map((part) => [part.ledgerEntryId, part.paymentIntentId, part.amount])
+        .sort(),
+    ).toEqual(
+      [
+        [firstEntry.id, intents.secondTopUpIntentId, 2_000],
+        [secondEntry.id, intents.secondTopUpIntentId, 1_573],
+        [secondEntry.id, intents.firstTopUpIntentId, 1_262],
+        [secondEntry.id, intents.initialIntentId, 2_165],
+      ].sort(),
+    );
+    // 每笔来源的 refunded：最新 Top-up 恰好退满、没有超额
+    const sources = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+    const refundedByIntent = new Map(
+      sources.map((source) => [source.paymentIntentId, source.refunded]),
+    );
+    expect(refundedByIntent.get(intents.secondTopUpIntentId)).toBe(3_573);
+    expect(refundedByIntent.get(intents.firstTopUpIntentId)).toBe(1_262);
+    expect(refundedByIntent.get(intents.initialIntentId)).toBe(2_165);
+    // 没有「refund dispatch failed」，也没有差额记录与封顶告警
+    expect(error).not.toHaveBeenCalled();
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+  });
+
+  it("本轮开始前来源已有退款记录：这笔来源只退「实收 − 已退」，不够的部分顺延到下一个来源", async () => {
+    const { clock, repo, payments, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 上一轮：4_000 退满最新 Top-up 3_573、较早 Top-up 退掉 427，落下
+    // parts，本轮开始时这两笔来源的 refunded 分别是 3_573 与 427
+    const earlierEntry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(
+      payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([
+      [intents.secondTopUpIntentId, 3_573],
+      [intents.firstTopUpIntentId, 427],
+    ]);
+
+    // 本轮：5_000 跳过已退满的最新 Top-up，较早 Top-up 只退剩下的 835，
+    // 余下 4_165 顺延到首次付款
+    const laterEntry = await appendRefundEntry(repo, job.id, "r1", 5_000);
+    const refundCalls = vi.spyOn(payments, "refund");
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(
+      payments.refunds
+        .slice(2)
+        .map((refund) => [
+          refund.ledgerEntryId,
+          refund.paymentIntentId,
+          refund.amount,
+        ]),
+    ).toEqual([
+      [laterEntry.id, intents.firstTopUpIntentId, 835],
+      [laterEntry.id, intents.initialIntentId, 4_165],
+    ]);
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(
+      parts
+        .map((part) => [part.ledgerEntryId, part.paymentIntentId, part.amount])
+        .sort(),
+    ).toEqual(
+      [
+        [earlierEntry.id, intents.secondTopUpIntentId, 3_573],
+        [earlierEntry.id, intents.firstTopUpIntentId, 427],
+        [laterEntry.id, intents.firstTopUpIntentId, 835],
+        [laterEntry.id, intents.initialIntentId, 4_165],
+      ].sort(),
+    );
+    const sources = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+    const refundedByIntent = new Map(
+      sources.map((source) => [source.paymentIntentId, source.refunded]),
+    );
+    expect(refundedByIntent.get(intents.secondTopUpIntentId)).toBe(3_573);
+    expect(refundedByIntent.get(intents.firstTopUpIntentId)).toBe(1_262);
+    expect(refundedByIntent.get(intents.initialIntentId)).toBe(4_165);
+    expect(error).not.toHaveBeenCalled();
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+  });
 });
