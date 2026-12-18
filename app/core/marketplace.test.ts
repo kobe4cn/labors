@@ -14018,6 +14018,232 @@ describe("confirm / fail 的边界：数据异常与已结算的 Job 都是安�
   });
 });
 
+/**
+ * confirmTopUp（#1987，ADR 0018）：Price Change Top-up 到账生效的入口，
+ * 供 webhook 按 metadata.topUpId 分派调用。Job 用 saveJobAwaitingPayment
+ * + confirmJobPayment 造到已付款 open（首次付款两笔分录在账上），Top-up
+ * 用 savePendingTopUp + setTopUpPaymentIntent 直接造（不经
+ * changeJobPrice：它本票仍是加价立即生效）。
+ */
+describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
+  /** Top-up 的意图 id（setTopUpPaymentIntent 补写、事件带回的要一致）。 */
+  const TOP_UP_INTENT = "pi_topup_1987";
+
+  function repricedJob(requesterId: string): NewJob {
+    return {
+      requesterId,
+      title: "Paint a fence",
+      description: { text: "Front fence.", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open" as const,
+      publishedAt: NOW,
+    };
+  }
+
+  /**
+   * 造一张已付款 open 的 Job（price 10_000，账上有首次付款的 Secured
+   * Amount + Service Fee 两笔），返回 job 与当时的账本（供各用例断言
+   * 「只多 Top-up 的分录」）。
+   */
+  async function seedPaidOpenJob() {
+    const { marketplace, repo, clock } = await setup();
+    const job = await repo.saveJobAwaitingPayment(repricedJob("r1"), {
+      price: 10_000,
+      fee: 500,
+    });
+    await marketplace.confirmJobPayment(job.id);
+    const openJob = await marketplace.getJob(job.id);
+    assert(openJob !== undefined);
+    assert(openJob.status === "open");
+    return { marketplace, repo, clock, job: openJob };
+  }
+
+  /**
+   * 直接造一笔 pending 的 Price Change Top-up（newPrice 12_000 =
+   * 旧价 10_000 + amount 2_000，fee 100）并补写 intent，返回 topUpId。
+   */
+  async function seedPendingTopUp(
+    repo: InMemoryRepository,
+    jobId: string,
+    overrides?: { amount?: number; fee?: number; newPrice?: number },
+  ): Promise<string> {
+    const topUp = await repo.savePendingTopUp({
+      jobId,
+      kind: "price_change",
+      newPrice: overrides?.newPrice ?? 12_000,
+      amount: overrides?.amount ?? 2_000,
+      fee: overrides?.fee ?? 100,
+    });
+    await repo.setTopUpPaymentIntent(topUp.id, TOP_UP_INTENT);
+    return topUp.id;
+  }
+
+  /** 账本分录收敛成可比对的字段（口径同上面 confirmJobPayment 的用例）。 */
+  function ledgerRows(entries: Awaited<ReturnType<Marketplace["getLedger"]>>) {
+    return entries.map((e) => ({
+      at: e.at,
+      from: e.from,
+      to: e.to,
+      amount: e.amount,
+      jobId: e.jobId,
+      memo: e.memo,
+    }));
+  }
+
+  it("到账：Job 改成 newPrice、追加 Secured Amount 与 Service Fee 两笔（金额用 Top-up 记录上的 amount / fee）、Top-up 转 applied、重开 Priority Window", async () => {
+    const { marketplace, repo, clock, job } = await seedPaidOpenJob();
+    // 重开阶段以到账时刻重新起算：把时钟拨到首次付款之后再确认。
+    clock.set(new Date("2026-12-08T09:00:00.000Z"));
+    assert((await repo.getJobOpenPhase(job.id)) === undefined);
+    const topUpId = await seedPendingTopUp(repo, job.id);
+
+    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+
+    const current = await marketplace.getJob(job.id);
+    expect(current?.status).toBe("open");
+    expect(current?.price).toBe(12_000);
+    const entries = await marketplace.getLedger();
+    // 首次付款两笔在前，Top-up 追加两笔在后：金额直接用记录上的
+    // amount / fee（2_000 / 100，不按费率重算），memo 口径同加价记账。
+    expect(ledgerRows(entries)).toEqual([
+      {
+        at: NOW,
+        from: "REQUESTER:r1",
+        to: `SECURED:${job.id}`,
+        amount: 10_000,
+        jobId: job.id,
+        memo: "Secured Amount",
+      },
+      {
+        at: NOW,
+        from: "REQUESTER:r1",
+        to: "FEE",
+        amount: 500,
+        jobId: job.id,
+        memo: "Service Fee",
+      },
+      {
+        at: clock.now(),
+        from: "REQUESTER:r1",
+        to: `SECURED:${job.id}`,
+        amount: 2_000,
+        jobId: job.id,
+        memo: "Secured Amount",
+      },
+      {
+        at: clock.now(),
+        from: "REQUESTER:r1",
+        to: "FEE",
+        amount: 100,
+        jobId: job.id,
+        memo: "Service Fee",
+      },
+    ]);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
+    // 重开 Priority Window（ADR 0018）：以到账时刻起算。空仓库没有
+    // Favorite / Priority 候选，两段立即结束（都等于到账时刻）。
+    expect(await repo.getJobOpenPhase(job.id)).toEqual({
+      favoriteUntil: clock.now(),
+      priorityUntil: clock.now(),
+    });
+  });
+
+  it("fee 为 0 的 Top-up：只写 Secured Amount 一笔（为 0 的不写）", async () => {
+    const { marketplace, repo, job } = await seedPaidOpenJob();
+    const topUpId = await seedPendingTopUp(repo, job.id, { fee: 0 });
+
+    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(12_000);
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(3);
+    expect(entries.slice(2).map((e) => [e.to, e.amount, e.memo])).toEqual([
+      [`SECURED:${job.id}`, 2_000, "Secured Amount"],
+    ]);
+  });
+
+  it("同一事件重投：Top-up 已 applied 直接返回，账本不再追加", async () => {
+    const { marketplace, repo, job } = await seedPaidOpenJob();
+    const topUpId = await seedPendingTopUp(repo, job.id);
+    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+
+    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+
+    expect(await marketplace.getLedger()).toHaveLength(4);
+    expect((await marketplace.getJob(job.id))?.price).toBe(12_000);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
+  });
+
+  it("paymentIntentId 与记录不一致：什么都不写（Job、账本、Top-up 全不变）", async () => {
+    const { marketplace, repo, job } = await seedPaidOpenJob();
+    const topUpId = await seedPendingTopUp(repo, job.id);
+
+    await marketplace.confirmTopUp(topUpId, "pi_other");
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    const topUp = await repo.getTopUp(topUpId);
+    expect(topUp?.status).toBe("pending");
+    expect(topUp?.paymentIntentId).toBe(TOP_UP_INTENT);
+  });
+
+  it("Top-up 不存在：不抛错、什么都不写", async () => {
+    const { marketplace, repo, job } = await seedPaidOpenJob();
+    const topUpId = await seedPendingTopUp(repo, job.id);
+
+    await expect(
+      marketplace.confirmTopUp("topup-missing", TOP_UP_INTENT),
+    ).resolves.toBeUndefined();
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+  });
+
+  it("Job 已被 Grab（不是 open）：什么都不写，Top-up 保持 pending", async () => {
+    const { marketplace, repo, clock, job } = await seedPaidOpenJob();
+    const topUpId = await seedPendingTopUp(repo, job.id);
+    assert((await repo.claimJob(job.id, "w1", clock.now())) !== undefined);
+
+    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+  });
+
+  it("价格对不上（补付期间降过价）：什么都不写（生效差额按旧价→newPrice 收，不能跳价）", async () => {
+    const { marketplace, repo, job } = await seedPaidOpenJob();
+    const topUpId = await seedPendingTopUp(repo, job.id);
+    // 模拟补付期间 Requester 又把价降到 9_000（改价走 transition 的条件
+    // 更新，本票的 changeJobPrice 语义不变）。
+    await repo.transitionOpenJobWithEntries(
+      { ...job, price: 9_000 },
+      { status: "open", price: job.price },
+      [],
+    );
+
+    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(9_000);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+  });
+
+  it("Top-up 已 void：什么都不写（不能生效的补付不生效，退款见后续子票）", async () => {
+    const { marketplace, repo, job } = await seedPaidOpenJob();
+    const topUpId = await seedPendingTopUp(repo, job.id);
+    expect(await repo.voidTopUp(topUpId)).toBe(true);
+
+    await marketplace.confirmTopUp(topUpId, TOP_UP_INTENT);
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("void");
+  });
+});
+
 describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回 open（#859，#519 决定 A）", () => {
   function awaitingPaymentJob(requesterId: string): NewJob {
     return {
