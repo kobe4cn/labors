@@ -16,7 +16,6 @@ import type {
   JobRepository,
   NewJob,
   NewTopUp,
-  NewVariationTopUp,
   TopUp,
 } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
@@ -139,10 +138,12 @@ function copyTopUp(topUp: TopUp): TopUp {
 }
 
 /** variation 的 pending 槽位键：assignment_id + variation_index 定位一条。 */
-function variationSlotKey(topUp: NewVariationTopUp | { assignmentId: string; variationIndex: number }): string {
+function variationSlotKey(topUp: {
+  assignmentId: string;
+  variationIndex: number;
+}): string {
   return `${topUp.assignmentId}\u0000${topUp.variationIndex}`;
 }
-
 
 /** Job 层（#466）。 */
 export class InMemoryJobStore extends InMemoryCategoryStore implements JobRepository {
