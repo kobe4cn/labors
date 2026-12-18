@@ -1395,24 +1395,26 @@ export function repositoryContract(
     // #1997：给每天上限和两单最小间隔的核对（#1998 接进调度规则），
     // 一次查出；只含自动单，边界当刻算在内、早 1ms 的不算。
     it("listAutoGrabsSince 一次查出 autoGrabbedAt >= since 的自动成交：边界当刻在内、早 1ms 不算，手动单不在结果（#1997）", async () => {
-      // 同一 Worker 的两张单时间窗错开，避开重叠拦截（#479）。
+      // 同一 Worker 的两张单时间窗错开，避开重叠拦截（#479）。较晚的
+      // t2 先成交、较早的 t1 后成交：插入顺序与时刻顺序相反，结果仍按
+      // autoGrabbedAt 升序才锁得住排序（#2036 验收）。
       const first = await repo.saveJob(newJobWithWindow(1, 9, 10));
       const second = await repo.saveJob(newJobWithWindow(2, 11, 12));
       const manualJob = await repo.saveJob(newJobWithWindow(3, 9, 10));
       const t1 = new Date("2026-02-01T03:00:00.000Z");
       const t2 = new Date(t1.getTime() + 1);
-      const auto1 = await repo.claimJob(
-        first.id,
-        "worker-1",
-        t1,
-        undefined,
-        undefined,
-        { auto: true },
-      );
       const auto2 = await repo.claimJob(
         second.id,
         "worker-1",
         t2,
+        undefined,
+        undefined,
+        { auto: true },
+      );
+      const auto1 = await repo.claimJob(
+        first.id,
+        "worker-1",
+        t1,
         undefined,
         undefined,
         { auto: true },
@@ -1422,9 +1424,9 @@ export function repositoryContract(
       expect(auto1).toBeDefined();
       expect(auto2).toBeDefined();
 
-      // 早 1ms 的不算：只有 t2 之后（含）的成交
+      // since 早于全部成交：两单都在，按 autoGrabbedAt 升序
       expect(
-        await repo.listAutoGrabsSince(new Date(t2.getTime() - 1)),
+        await repo.listAutoGrabsSince(new Date(t1.getTime() - 1)),
       ).toEqual([
         { workerId: "worker-1", autoGrabbedAt: t1 },
         { workerId: "worker-1", autoGrabbedAt: t2 },
@@ -1434,6 +1436,7 @@ export function repositoryContract(
         { workerId: "worker-1", autoGrabbedAt: t1 },
         { workerId: "worker-1", autoGrabbedAt: t2 },
       ]);
+      // 早 1ms 的不算：since = t2 时 t1 那单（早 1ms）不在结果里
       expect(await repo.listAutoGrabsSince(t2)).toEqual([
         { workerId: "worker-1", autoGrabbedAt: t2 },
       ]);

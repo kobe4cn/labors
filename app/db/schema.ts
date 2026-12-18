@@ -426,6 +426,12 @@ export const assignments = pgTable(
     uniqueIndex("assignments_job_id_active_unique")
       .on(table.jobId)
       .where(sql`abandoned_at IS NULL`),
+    // listAutoGrabsSince（#1997）按 auto_grabbed_at 取一段时间内的自动
+    // 成交，调度进程每轮都查（#1998）；部分索引只收自动单（手动 Grab
+    // 为 NULL），表再大也不用扫全表。
+    index("assignments_auto_grabbed_at_idx")
+      .on(table.autoGrabbedAt)
+      .where(sql`auto_grabbed_at IS NOT NULL`),
   ],
 );
 
