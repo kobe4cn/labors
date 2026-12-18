@@ -133,6 +133,14 @@ export interface LedgerRepository {
    * 网关外退款登记（#1995）：一个事务里写 gateway_refund_registrations
    * 和 gateway_refunds（reference = 退款号，created_at = input.at）。
    * 冲突（含并发撞唯一约束）按结果类型返回，不抛错、两张表都不写。
+   *
+   * 调用方必须在 exclusive("advance") 锁内调用（与退款派发规则
+   * refundDispatchRule 同一把锁，#2133）：派发已调网关、还没落记录时
+   * 并发登记，登记先写、派发的 recordGatewayRefund 会被 ON CONFLICT
+   * 静默吞掉——网关侧退了两次钱，记录只剩手工那次。同锁串行后两头
+   * 都有兜底：登记先写则派发按已处理集合跳过该分录，派发先写则登记
+   * 按 alreadyRecorded 拒。不能在 advance 规则里调本方法（锁不能嵌套，
+   * 见 exclusive 的注释）。
    */
   registerExternalRefund(
     input: ExternalRefundRegistration,
