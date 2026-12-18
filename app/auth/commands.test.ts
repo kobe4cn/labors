@@ -32,7 +32,11 @@ import {
   NothingToPayError,
   type Marketplace,
 } from "../core/marketplace";
-import { JobNotHideableError } from "../core/marketplace/jobs";
+import {
+  JobNotHideableError,
+  TopUpAlreadyPendingError,
+  type ChangeJobPriceResult,
+} from "../core/marketplace/jobs";
 import {
   PayoutLineAlreadySettledError,
   PayoutLineNotFoundError,
@@ -106,6 +110,17 @@ function openCheckInClock(job: { timeWindow: TimeWindow }): void {
   if (activeClock.now().getTime() < opensAt.getTime()) {
     activeClock.set(opensAt);
   }
+}
+
+/**
+ * 默认 setup 包了 withInstantPayment（#2041）：加价立即到账生效，
+ * changeJobPrice 返回 changed；别的结果说明包装没生效，直接让用例失败。
+ */
+function changedJob(result: ChangeJobPriceResult): Job {
+  if (result.kind !== "changed") {
+    throw new Error(`expected changed, got ${result.kind}`);
+  }
+  return result.job;
 }
 
 function setup(opts?: { sharePhotos?: boolean }) {
@@ -875,12 +890,26 @@ describe("命令门面的角色收口", () => {
     expect(otherJob.status).toBe("open");
   });
 
+  // 已有不能沿用的 pending Top-up 时 core 抛的错原样上抛，不映射成 400/403、
+  // 不吞（#2119 代理验收，票面 Implementation guide）。
+  it("changeJobPrice：core 抛 TopUpAlreadyPendingError 时命令原样上抛同一个错误", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+    const pending = new TopUpAlreadyPendingError(ownJob.id, "topup-1");
+    vi.spyOn(marketplace, "changeJobPrice").mockRejectedValueOnce(pending);
+
+    await expect(requester.changeJobPrice(ownJob.id, 20_000)).rejects.toBe(
+      pending,
+    );
+  });
+
   it("cancelJob、changeJobPrice：Requester 自己能走到底（发布 → 改价 → 取消）", async () => {
     const { marketplace } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
     const ownJob = await requester.publishJob(publishInput());
 
-    const changed = await requester.changeJobPrice(ownJob.id, 20_000);
+    const changed = changedJob(await requester.changeJobPrice(ownJob.id, 20_000));
     expect(changed.price).toBe(20_000);
     expect(changed.status).toBe("open");
 
@@ -7777,40 +7806,49 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
     // 失败无副作用：不扣款、不记账、价格不变。
     expect(payments.charges).toEqual([]);
+    // 加价走 Top-up（#2041）：被拒时也没有建 Top-up 的 PaymentIntent。
+    expect(payments.paymentIntents.filter((i) => i.topUpId !== undefined)).toEqual([]);
     expect((await marketplace.getLedger())).toHaveLength(ledgerBefore);
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
 
     // 管理员 A 加到同一个价：不受上限约束，照常放行（操作人的上限，
     // 不是发布人的——这张单本来就是 A 发布的）。
-    const changed = await a.changeJobPrice(job.id, 12_000, {
+    const changed = changedJob(await a.changeJobPrice(job.id, 12_000, {
       onBehalfOf: org.id,
-    });
+    }));
     expect(changed.price).toBe(12_000);
-    // 价差 2_000 + Service Fee 差额 100，扣的是 Organization。
-    expect(payments.charges).toEqual([
-      { requesterId: org.id, amount: 2_100 },
-    ]);
+    // 加价走 Top-up 的 PaymentIntent（#2041）：价差 2_000 + Service Fee
+    // 差额 100，不再离线 charge。
+    expect(payments.charges).toEqual([]);
+    expect(
+      payments.paymentIntents
+        .filter((intent) => intent.topUpId !== undefined)
+        .map((intent) => ({ jobId: intent.jobId, amount: intent.amount })),
+    ).toEqual([{ jobId: job.id, amount: 2_100 }]);
     expect((await marketplace.getLedger())).toHaveLength(ledgerBefore + 2);
 
     // 降价不检查上限（#867 决定）：上限比现价还小也照降。
-    const lowered = await b.changeJobPrice(job.id, 6_000, {
+    const lowered = changedJob(await b.changeJobPrice(job.id, 6_000, {
       onBehalfOf: org.id,
-    });
+    }));
     expect(lowered.price).toBe(6_000);
-    expect(payments.charges).toHaveLength(1);
+    expect(payments.charges).toEqual([]);
+    expect(
+      payments.paymentIntents.filter((intent) => intent.topUpId !== undefined),
+    ).toHaveLength(1);
 
     // 上限每次实时读成员表：A 把 B 的上限提到恰好等于新总额
     //（12_000 + 630 = 12_630）后，B 加价放行。
     await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12630");
-    const raised = await b.changeJobPrice(job.id, 12_000, {
+    const raised = changedJob(await b.changeJobPrice(job.id, 12_000, {
       onBehalfOf: org.id,
-    });
+    }));
     expect(raised.price).toBe(12_000);
 
     // 个人名义（不带 onBehalfOf）不受上限影响：B 自己的个人单，
     // 上限再小也照常加价。
     const personal = await b.publishJob(publishInput());
-    const personalRaised = await b.changeJobPrice(personal.id, 20_000);
+    const personalRaised = changedJob(await b.changeJobPrice(personal.id, 20_000));
     expect(personalRaised.price).toBe(20_000);
     expect(personalRaised.requesterId).toBe("requester-2");
   });
@@ -7905,13 +7943,15 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     // 无副作用：没扣款、没记账、价格不变（删掉命令层的 0 上限或 403
     // 映射，这里的任何一个断言都会变红）。
     expect(payments.charges).toEqual([]);
+    // 加价走 Top-up（#2041）：被拒时也没有建 Top-up 的 PaymentIntent。
+    expect(payments.paymentIntents.filter((i) => i.topUpId !== undefined)).toEqual([]);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
 
     // 同一人降价放行（决定 B 只拦加价），降价不扣款。
-    const lowered = await b.changeJobPrice(job.id, 9_000, {
+    const lowered = changedJob(await b.changeJobPrice(job.id, 9_000, {
       onBehalfOf: org.id,
-    });
+    }));
     expect(lowered.price).toBe(9_000);
     expect(payments.charges).toEqual([]);
   });
@@ -7943,6 +7983,8 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       b.changeJobPrice(job.id, 12_000, { onBehalfOf: org.id }),
     );
     expect(payments.charges).toEqual([]);
+    // 加价走 Top-up（#2041）：被拒时也没有建 Top-up 的 PaymentIntent。
+    expect(payments.paymentIntents.filter((i) => i.topUpId !== undefined)).toEqual([]);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
   });
@@ -8039,6 +8081,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
     // 无副作用：不扣款、价格不变、账本不动、hiddenAt 没写。
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents.filter((i) => i.topUpId !== undefined)).toEqual([]);
     expect((await marketplace.getJob(orgJob.id))?.price).toBe(10_000);
     expect((await marketplace.getJob(orgJob.id))?.hiddenAt).toBeUndefined();
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);

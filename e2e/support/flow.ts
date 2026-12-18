@@ -258,18 +258,25 @@ export function seedE2eOrganization(
 }
 
 /** Requester 在 Grab 前改价（#855 的 priceChanged 用例）：走真实
- *  changeJobPrice（加价经 fake 网关补付、账本补记），不直接写 jobs 表。
- *  newPriceCents 是整数分。 */
-export function changeE2eJobPrice(
+ *  changeJobPrice，不直接写 jobs 表。加价在 core 里只记待补付
+ *  （#2041），e2e 夹具包了 withInstantPayment，加价立即到账生效、
+ *  返回 changed。newPriceCents 是整数分。 */
+export async function changeE2eJobPrice(
   requesterId: string,
   jobId: string,
   newPriceCents: number,
 ): Promise<Job> {
-  return marketplace().changeJobPrice(
+  const result = await marketplace().changeJobPrice(
     requesterId,
     jobId,
     assertCents(newPriceCents),
   );
+  if (result.kind !== "changed") {
+    throw new Error(
+      `changeE2eJobPrice: job ${jobId} top-up still pending; e2e marketplace must be wrapped with withInstantPayment`,
+    );
+  }
+  return result.job;
 }
 
 /** Requester 在 Grab 前取消 Job（#1415 的「无法抢单」用例）：走真实
@@ -575,6 +582,29 @@ export async function raiseE2eWarrantyDisputeWithPhoto(
       },
     ],
   });
+}
+
+/**
+ * Operator 提交质保期 Dispute 的裁决（#2106 证据页裁决区块的造数）：提交
+ * 表单是后续子票，这里走真实命令层 commandsFor(operator)
+ * .submitWarrantyDisputeVerdict——与服务端同一套权限与校验，写同一张
+ * warranty_disputes 表。refund 的 amount 是「元」的十进制字符串。
+ */
+export async function submitE2eWarrantyDisputeVerdict(
+  operatorId: string,
+  claimId: string,
+  input: { kind: "refund" | "reject"; amount?: string },
+) {
+  const operator = await repo.getUser(operatorId);
+  if (operator === undefined) {
+    throw new Error(`种子里没有 ${operatorId}`);
+  }
+  return commandsFor(
+    operator,
+    marketplace(),
+    undefined,
+    warrantyClaims(),
+  ).submitWarrantyDisputeVerdict(claimId, input);
 }
 
 /**

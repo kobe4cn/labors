@@ -3076,5 +3076,141 @@ export function warrantyClaimStoreContract(
       expect(await handle.ledger()).toEqual(ledgerBefore);
       expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
     });
+
+    // refund 参数与 Dispute 绑定（4d-2）：存储层确认退款前核对 refund
+    // 确实属于这张 Dispute——claimId 一致、entries 非空、赔付合计等于
+    // 裁决金额。不绑定返回 undefined、什么都不写（写法同上面的类型不
+    // 符），防止绕过门面用退款裁决 X 流转 Claim Y 或无账结案。
+
+    it("confirmDispute 带 refund：refund.claimId 不是这张 Dispute 的 Claim 返回 undefined，两张 Claim、Dispute 与账本都不动（4d-2）", async () => {
+      const { claim, dispute } = await refundVerdictFor("assignment-1");
+      // 另一张 refused 的 Claim：把它的 id 填进 refund.claimId，试图用
+      // assignment-1 的退款裁决流转它
+      const other = await refusedClaim("assignment-2");
+      const ledgerBefore = await handle.ledger();
+
+      await expect(
+        store.confirmDispute(
+          dispute.id,
+          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          {
+            claimId: other.id,
+            expected: ["refused", "timedOut"],
+            update: { status: "guaranteed" },
+            entries: refundEntriesFor(claim),
+            cap: { jobId: claim.jobId, limit: 10_000 },
+            recoveryEvent: {
+              cause: "refused",
+              source: "guarantee",
+              at: DISPUTE_RESOLVED_AT,
+            },
+          },
+        ),
+      ).resolves.toBeUndefined();
+      // 两张 Claim 的状态都没变：裁决没被挪到别的 Claim 上
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect((await store.get(other.id))?.status).toBe("refused");
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+    });
+
+    it("confirmDispute 带 refund：entries 为空返回 undefined——不允许无账结案，Dispute 不结案、Claim 状态不变（4d-2）", async () => {
+      const { claim, dispute } = await refundVerdictFor("assignment-2");
+      const ledgerBefore = await handle.ledger();
+
+      await expect(
+        store.confirmDispute(
+          dispute.id,
+          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          {
+            claimId: claim.id,
+            expected: ["refused", "timedOut"],
+            update: { status: "guaranteed" },
+            entries: [],
+            cap: { jobId: claim.jobId, limit: 10_000 },
+            recoveryEvent: {
+              cause: "refused",
+              source: "guarantee",
+              at: DISPUTE_RESOLVED_AT,
+            },
+          },
+        ),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+    });
+
+    it("confirmDispute 带 refund：确认人 = 提交人返回 undefined（四眼由存储层把关，#1512 / #1608），不结案、Claim 与账本都不动（4d-2）", async () => {
+      // refundVerdictFor 提交人是 operator-1，这里用同一人带 refund 确认
+      const { claim, dispute } = await refundVerdictFor("assignment-4");
+      const ledgerBefore = await handle.ledger();
+
+      await expect(
+        store.confirmDispute(
+          dispute.id,
+          { confirmedBy: "operator-1", resolvedAt: DISPUTE_RESOLVED_AT },
+          {
+            claimId: claim.id,
+            expected: ["refused", "timedOut"],
+            update: { status: "guaranteed" },
+            entries: refundEntriesFor(claim),
+            cap: { jobId: claim.jobId, limit: 10_000 },
+            recoveryEvent: {
+              cause: "refused",
+              source: "guarantee",
+              at: DISPUTE_RESOLVED_AT,
+            },
+          },
+        ),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+    });
+
+    it("confirmDispute 带 refund：赔付合计 ≠ 裁决金额返回 undefined，不结案、Claim 与账本都不动（4d-2）", async () => {
+      const { claim, dispute } = await refundVerdictFor("assignment-3");
+      const ledgerBefore = await handle.ledger();
+      // 赔付 40.00（4_000 分）≠ 裁决金额 50.00（5_000 分）：少赔的确认
+      const shortEntries = refundEntriesFor(claim).map((entry) => ({
+        ...entry,
+        amount: 4_000,
+      }));
+
+      await expect(
+        store.confirmDispute(
+          dispute.id,
+          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          {
+            claimId: claim.id,
+            expected: ["refused", "timedOut"],
+            update: { status: "guaranteed" },
+            entries: shortEntries,
+            cap: { jobId: claim.jobId, limit: 10_000 },
+            recoveryEvent: {
+              cause: "refused",
+              source: "guarantee",
+              at: DISPUTE_RESOLVED_AT,
+            },
+          },
+        ),
+      ).resolves.toBeUndefined();
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+    });
   });
 }

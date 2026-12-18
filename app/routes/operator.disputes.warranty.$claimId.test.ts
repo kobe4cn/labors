@@ -332,9 +332,12 @@ describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
         "raisedAt",
         "statement",
         "statusLabel",
+        "verdict",
         "workerName",
       ].sort(),
     );
+    // 裁决只下发状态、种类与格式化好的金额，不带经手人 id（#2106）。
+    expect(data.verdict).toEqual({ status: "pending", kind: null, amount: null });
   });
 
   // ADR 0006：非资金功能不区分档位，财务同样放行（裁决表单在 #1338）。
@@ -529,6 +532,11 @@ const VIEW = {
   statement: "Worker refused to fix it.",
   photos: [{ src: "/photos/p-1" }],
   raisedAt: "11 Dec 2026, 8:30 pm",
+  verdict: {
+    status: "pending" as "pending" | "awaitingConfirmation" | "resolved",
+    kind: null as "refund" | "reject" | null,
+    amount: null as string | null,
+  },
 };
 
 function renderPage(overrides: Partial<typeof VIEW> = {}): string {
@@ -626,5 +634,226 @@ describe("/operator/disputes/warranty/:claimId 渲染", () => {
       ]),
     );
     expect(userTexts(html)).toEqual(["Tap leaking again", "Worker refused to fix it."]);
+  });
+});
+
+// ---- 裁决状态区块（#2106，质保 5a）：裁决用 core 门面造（与命令层
+// submitWarrantyDisputeVerdict / confirmWarrantyDisputeVerdict 同一段
+// 逻辑），loader 的返回值直接喂给渲染，区块内按 <dt>/<dd> 断言。
+
+/** 裁决区块：先断言恰好一个，再返回它的 HTML（否定断言不空过）。 */
+function verdictBlock(html: string): string {
+  const blocks = [
+    ...html.matchAll(
+      /<section[^>]*data-testid="warranty-verdict"[^>]*>([\s\S]*?)<\/section>/g,
+    ),
+  ];
+  expect(blocks).toHaveLength(1);
+  return blocks[0][1];
+}
+
+/** 跑 loader 再把它的返回值渲染成页面。 */
+async function loadAndRender(claimId: string, cookie: string): Promise<string> {
+  const { route } = await loadRoute();
+  const loaderData = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+  return renderPage(loaderData as unknown as Partial<typeof VIEW>);
+}
+
+/** 区块内的金额行：退款裁决才有。 */
+function hasAmountRow(block: string, label: string): boolean {
+  return definitionRows(block).some(([dt]) => dt === label);
+}
+
+describe("/operator/disputes/warranty/:claimId 裁决状态区块", () => {
+  it("待裁：区块唯一，状态「Not ruled」，没有种类与金额行", async () => {
+    await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const block = verdictBlock(await loadAndRender(claimId, cookie));
+
+    expect(definitionRows(block)).toEqual([["Status", "Not ruled"]]);
+  });
+
+  it("提交退款 10.00 后：Pending finance confirmation、Refund、NZ$10.00", async () => {
+    await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    await (await warrantyFacade()).submitDisputeVerdict("operator-1", claimId, {
+      kind: "refund",
+      amount: "10.00",
+    });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const block = verdictBlock(await loadAndRender(claimId, cookie));
+
+    expect(definitionRows(block)).toEqual([
+      ["Status", "Pending finance confirmation"],
+      ["Ruling", "Refund"],
+      ["Refund amount", "NZ$10.00"],
+    ]);
+  });
+
+  it("提交驳回后：Pending finance confirmation、Reject，不显示金额", async () => {
+    await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    await (await warrantyFacade()).submitDisputeVerdict("operator-1", claimId, {
+      kind: "reject",
+      amount: undefined,
+    });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const block = verdictBlock(await loadAndRender(claimId, cookie));
+
+    expect(definitionRows(block)).toEqual([
+      ["Status", "Pending finance confirmation"],
+      ["Ruling", "Reject"],
+    ]);
+    expect(hasAmountRow(block, "Refund amount")).toBe(false);
+    expect(block).not.toContain("NZ$");
+  });
+
+  // 四眼原则：提交人 operator-1，另一名财务 finance-2 确认。
+  it("财务确认后：Resolved", async () => {
+    await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const warranty = await warrantyFacade();
+    await warranty.submitDisputeVerdict("operator-1", claimId, {
+      kind: "reject",
+      amount: undefined,
+    });
+    await warranty.confirmDisputeVerdict("finance-2", claimId);
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const block = verdictBlock(await loadAndRender(claimId, cookie));
+
+    expect(definitionRows(block)).toEqual([
+      ["Status", "Resolved"],
+      ["Ruling", "Reject"],
+    ]);
+  });
+
+  it("loader 下发的裁决只有状态、种类与格式化好的金额，不带经手人 id（#2116 代理验收）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const warranty = await warrantyFacade();
+    await warranty.submitDisputeVerdict("operator-1", claimId, {
+      kind: "refund",
+      amount: "10.00",
+    });
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+    const submitted = await route.loader(
+      loaderArgs(claimId, { Cookie: cookie }),
+    );
+    expect(submitted.verdict).toStrictEqual({
+      status: "awaitingConfirmation",
+      kind: "refund",
+      amount: "NZ$10.00",
+    });
+
+    await warranty.confirmDisputeVerdict("finance-2", claimId);
+    const resolved = await route.loader(
+      loaderArgs(claimId, { Cookie: cookie }),
+    );
+    expect(resolved.verdict).toStrictEqual({
+      status: "resolved",
+      kind: "refund",
+      amount: "NZ$10.00",
+    });
+    // 经手人 id 一个字都不进页面数据。
+    expect(JSON.stringify(resolved)).not.toContain("operator-1");
+    expect(JSON.stringify(resolved)).not.toContain("finance-2");
+  });
+
+  it("zh-CN：未裁决 / 待财务确认 / 退款 / 驳回 / 已结案按 zh-CN 渲染", () => {
+    expect(
+      definitionRows(verdictBlock(renderPage({ lang: "zh-CN" }))),
+    ).toEqual([["状态", "未裁决"]]);
+    expect(
+      definitionRows(
+        verdictBlock(
+          renderPage({
+            lang: "zh-CN",
+            verdict: {
+              status: "awaitingConfirmation",
+              kind: "refund",
+              amount: "NZ$10.00",
+            },
+          }),
+        ),
+      ),
+    ).toEqual([
+      ["状态", "待财务确认"],
+      ["裁决内容", "退款"],
+      ["退款金额", "NZ$10.00"],
+    ]);
+    expect(
+      definitionRows(
+        verdictBlock(
+          renderPage({
+            lang: "zh-CN",
+            verdict: { status: "resolved", kind: "reject", amount: null },
+          }),
+        ),
+      ),
+    ).toEqual([
+      ["状态", "已结案"],
+      ["裁决内容", "驳回"],
+    ]);
+  });
+
+  // 查库次数不变（#1101）：裁决从已读到的 Dispute 推导，已结案与待裁
+  // 走同样的 store 调用，getDisputeByClaim 只调一次。
+  it("loader 查库次数不变：已结案与待裁的 store / 用户查询调用相同", async () => {
+    await loadRoute();
+    const pending = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    async function countCalls(claimId: string): Promise<Record<string, number>> {
+      const store = claimStore() as unknown as Record<string, unknown>;
+      const repo = state.repo! as unknown as Record<string, unknown>;
+      const calls: Record<string, number> = {};
+      const restore: Array<() => void> = [];
+      const targets: Array<[string, Record<string, unknown>, object]> = [
+        ["store", store, InMemoryWarrantyClaimStore.prototype],
+        ["repo", repo, InMemoryRepository.prototype],
+      ];
+      for (const [prefix, obj, proto] of targets) {
+        for (const name of Object.getOwnPropertyNames(proto)) {
+          const fn = obj[name];
+          if (name === "constructor" || typeof fn !== "function") continue;
+          obj[name] = (...args: unknown[]) => {
+            const key = `${prefix}.${name}`;
+            calls[key] = (calls[key] ?? 0) + 1;
+            return (fn as (...a: unknown[]) => unknown).apply(obj, args);
+          };
+          restore.push(() => {
+            delete obj[name];
+          });
+        }
+      }
+      try {
+        const { route } = await loadRoute();
+        await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+      } finally {
+        restore.forEach((undo) => undo());
+      }
+      return calls;
+    }
+
+    const before = await countCalls(pending.claimId);
+    const warranty = await warrantyFacade();
+    await warranty.submitDisputeVerdict("operator-1", pending.claimId, {
+      kind: "reject",
+      amount: undefined,
+    });
+    await warranty.confirmDisputeVerdict("finance-2", pending.claimId);
+    const after = await countCalls(pending.claimId);
+
+    expect(after).toEqual(before);
+    expect(after["store.getDisputeByClaim"]).toBe(1);
   });
 });

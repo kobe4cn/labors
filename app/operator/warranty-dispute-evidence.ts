@@ -13,6 +13,7 @@ import type {
   WarrantyClaims,
   WarrantyClaimStore,
   WarrantyDispute,
+  WarrantyDisputeVerdictKind,
 } from "../core/warranty-claim";
 import { claimStatusLabelKey } from "./warranty-claims";
 import { loadUserNames } from "./user-names";
@@ -23,6 +24,27 @@ export type WarrantyDisputeEvidenceDeps = {
   claims: Pick<WarrantyClaims, "getForOperator">;
   store: Pick<WarrantyClaimStore, "getDisputeByClaim">;
 };
+
+/**
+ * 裁决区块的状态（#2106，质保 5a）：待裁 → 待财务确认 → 已结案，与
+ * Dispute 的 submittedAt / resolvedAt 一一对应。
+ */
+export type WarrantyDisputeVerdictStatus =
+  | "pending"
+  | "awaitingConfirmation"
+  | "resolved";
+
+/**
+ * 只读的裁决视图。经手人下发原始 id（后续票决定是否显示名字）；金额是
+ * 分，由路由按语言格式化。pending 时只有 status。
+ */
+export interface WarrantyDisputeVerdictView {
+  status: WarrantyDisputeVerdictStatus;
+  kind?: WarrantyDisputeVerdictKind;
+  amountCents?: number;
+  submittedBy?: string;
+  confirmedBy?: string;
+}
 
 /** loader 下发前还要路由自己拼的区块说明见文件头；这里是拼好的只读视图。 */
 export interface WarrantyDisputeEvidenceView {
@@ -42,6 +64,36 @@ export interface WarrantyDisputeEvidenceView {
   photoRefs: string[];
   /** Dispute 发起时刻（原始值，路由按语言格式化）。 */
   raisedAt: Date;
+  /** 裁决状态区块（#2106）。 */
+  verdict: WarrantyDisputeVerdictView;
+}
+
+/**
+ * 从已读到的 Dispute 推导裁决状态，不另查库。先看 resolvedAt 再看
+ * submittedAt：结案的记录两者都有值。字段只在有值时下发。
+ */
+function verdictOf(dispute: WarrantyDispute): WarrantyDisputeVerdictView {
+  let status: WarrantyDisputeVerdictStatus;
+  if (dispute.resolvedAt !== undefined) {
+    status = "resolved";
+  } else if (dispute.submittedAt !== undefined) {
+    status = "awaitingConfirmation";
+  } else {
+    return { status: "pending" };
+  }
+  return {
+    status,
+    ...(dispute.verdictKind === undefined ? {} : { kind: dispute.verdictKind }),
+    ...(dispute.amountCents === undefined
+      ? {}
+      : { amountCents: dispute.amountCents }),
+    ...(dispute.submittedBy === undefined
+      ? {}
+      : { submittedBy: dispute.submittedBy }),
+    ...(dispute.confirmedBy === undefined
+      ? {}
+      : { confirmedBy: dispute.confirmedBy }),
+  };
 }
 
 /**
@@ -64,6 +116,7 @@ export function warrantyDisputeEvidenceView(
     statement: dispute.statement.text,
     photoRefs: [...dispute.photoRefs],
     raisedAt: dispute.raisedAt,
+    verdict: verdictOf(dispute),
   };
 }
 
