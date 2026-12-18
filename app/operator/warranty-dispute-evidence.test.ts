@@ -14,11 +14,14 @@ import {
   InMemoryWarrantyClaimStore,
   type NewWarrantyClaim,
   type NewWarrantyDispute,
+  type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import { t } from "../i18n";
 import {
+  confirmabilityOf,
   loadWarrantyDisputeEvidence,
   warrantyDisputeEvidenceView,
+  type WarrantyDisputeVerdictView,
 } from "./warranty-dispute-evidence";
 
 const CLAIM: NewWarrantyClaim = {
@@ -53,6 +56,8 @@ describe("warrantyDisputeEvidenceView：字段组装", () => {
     expect(view.statement).toBe("Worker refused to fix it.");
     expect(view.photoRefs).toEqual(["dispute-photo-1", "dispute-photo-2"]);
     expect(view.raisedAt).toBe(dispute.raisedAt);
+    // 原始 Claim 状态给 loader 算确认入口用（#2145），不下发到页面。
+    expect(view.claimStatus).toBe("refused");
   });
 
   it("refused 状态按语言取文案：en Refused，zh-CN 已拒绝", () => {
@@ -206,6 +211,144 @@ describe("warrantyDisputeEvidenceView：裁决状态", () => {
       amountCents: 2500,
       submittedBy: "operator-1",
       confirmedBy: "finance-2",
+    });
+  });
+});
+
+// 确认入口的纯函数（#2145）：判定与 core confirmDisputeVerdict 一致——
+// 退款先看 Claim 状态（409）再看四眼原则（403）。每条条件都有
+// 「去掉就变红」的用例：删掉任意一个条件，对应用例必然失败。
+describe("confirmabilityOf", () => {
+  /** 基准：退款裁决待确认、提交人是别人、Claim 在 refused、财务视角。 */
+  const AWAITING_REFUND = {
+    status: "awaitingConfirmation" as const,
+    kind: "refund" as const,
+    amountCents: 1000,
+    submittedBy: "operator-1",
+  };
+  function input(
+    overrides: Partial<{
+      verdict: WarrantyDisputeVerdictView;
+      claimStatus: WarrantyClaimStatus;
+      viewerId: string;
+      viewerPermission: "general" | "finance" | undefined;
+    }> = {},
+  ) {
+    return {
+      verdict: overrides.verdict ?? { ...AWAITING_REFUND },
+      claimStatus: overrides.claimStatus ?? ("refused" as const),
+      viewerId: overrides.viewerId ?? "finance-2",
+      // 显式传 undefined（没设权限列）要保留，不能用 ?? 回落 finance。
+      viewerPermission: "viewerPermission" in overrides
+        ? overrides.viewerPermission
+        : ("finance" as const),
+    };
+  }
+
+  it("非提交人的 finance、Claim 仍在可赔付状态：canConfirm true，无说明", () => {
+    expect(confirmabilityOf(input())).toEqual({
+      canConfirm: true,
+      selfSubmitted: false,
+      blockedReason: null,
+    });
+  });
+
+  // 可赔付状态是 refused / timedOut 两个（core 的快速检查同一口径）。
+  it.each(["refused", "timedOut"] as const)(
+    "Claim %s：同样可确认",
+    (claimStatus) => {
+      expect(confirmabilityOf(input({ claimStatus }))).toEqual({
+        canConfirm: true,
+        selfSubmitted: false,
+        blockedReason: null,
+      });
+    },
+  );
+
+  it.each(["guaranteed", "reassigned"] as const)(
+    "退款裁决但 Claim 已 %s：不可确认，blockedReason claimNotRefundable",
+    (claimStatus) => {
+      expect(confirmabilityOf(input({ claimStatus }))).toEqual({
+        canConfirm: false,
+        selfSubmitted: false,
+        blockedReason: "claimNotRefundable",
+      });
+    },
+  );
+
+  // claimNotRefundable 只对退款生效：驳回裁决不碰 Claim 的可赔付状态
+  //（core 对 reject 不做状态检查），同样的 Claim 状态照样可确认。
+  it("驳回裁决在同样不可赔付的 Claim 状态：仍可确认，无说明", () => {
+    const reject = {
+      status: "awaitingConfirmation" as const,
+      kind: "reject" as const,
+      submittedBy: "operator-1",
+    };
+    expect(
+      confirmabilityOf(input({ verdict: reject, claimStatus: "guaranteed" })),
+    ).toEqual({
+      canConfirm: true,
+      selfSubmitted: false,
+      blockedReason: null,
+    });
+  });
+
+  // 提交人不明的旧记录（#2145）：core 按 fail-closed 返回 403，页面
+  // 不出按钮，也不出 selfSubmitted 或 claimNotRefundable 说明。
+  it("submittedBy 为空（提交人不明的旧记录）：不可确认，无任何说明", () => {
+    expect(
+      confirmabilityOf(
+        input({ verdict: { ...AWAITING_REFUND, submittedBy: undefined } }),
+      ),
+    ).toEqual({
+      canConfirm: false,
+      selfSubmitted: false,
+      blockedReason: null,
+    });
+  });
+
+  it("提交人本人：不可确认，selfSubmitted true", () => {
+    expect(
+      confirmabilityOf(input({ viewerId: "operator-1" })),
+    ).toEqual({
+      canConfirm: false,
+      selfSubmitted: true,
+      blockedReason: null,
+    });
+  });
+
+  // 权限严格相等（与 loader 旧口径一致）：general 与没设权限列都不出按钮。
+  it.each(["general", undefined] as const)(
+    "权限为 %j：不可确认，也无 selfSubmitted",
+    (viewerPermission) => {
+      expect(
+        confirmabilityOf(input({ viewerPermission })),
+      ).toEqual({
+        canConfirm: false,
+        selfSubmitted: false,
+        blockedReason: null,
+      });
+    },
+  );
+
+  it("待裁与已结案：都不可确认，无说明", () => {
+    const pending = { status: "pending" as const };
+    expect(confirmabilityOf(input({ verdict: pending }))).toEqual({
+      canConfirm: false,
+      selfSubmitted: false,
+      blockedReason: null,
+    });
+    const resolved = {
+      status: "resolved" as const,
+      kind: "refund" as const,
+      amountCents: 1000,
+      submittedBy: "operator-1",
+      confirmedBy: "finance-2",
+    };
+    expect(confirmabilityOf(input({ verdict: resolved }))).toEqual({
+      canConfirm: false,
+      selfSubmitted: false,
+      blockedReason: null,
     });
   });
 });

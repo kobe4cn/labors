@@ -36,7 +36,7 @@ import {
 import type { WarrantyDisputeVerdictKind } from "../core/warranty-claim";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
-import { t, type Lang } from "../i18n";
+import { t, type Lang, type MessageKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
@@ -47,7 +47,9 @@ import {
   type WarrantyVerdictKind,
 } from "../operator/warranty-dispute-verdict-form";
 import {
+  confirmabilityOf,
   loadWarrantyDisputeEvidence,
+  type WarrantyConfirmBlockedReason,
   type WarrantyDisputeVerdictStatus,
 } from "../operator/warranty-dispute-evidence";
 import { Alert } from "../ui/alert";
@@ -82,6 +84,15 @@ const VERDICT_KIND_KEY = {
   reject: "operator.warranty.dispute.verdict.kind.reject",
 } as const;
 
+/** 确认入口被挡住的原因 → 说明文案（#2145）；值域由 loader 锁死。 */
+const CONFIRM_BLOCKED_KEY: Record<
+  WarrantyConfirmBlockedReason,
+  MessageKey
+> = {
+  claimNotRefundable:
+    "operator.warranty.dispute.verdict.confirm.claimNotRefundable",
+};
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡。不传 permission：
   // 普通运营和财务都能看（ADR 0006）；档位只决定下面的确认入口。
@@ -110,8 +121,6 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const photos: PhotoView[] = evidence.photoRefs.map((ref) => ({
     src: `/photos/${ref}`,
   }));
-  const awaiting = evidence.verdict.status === "awaitingConfirmation";
-  const submittedByViewer = evidence.verdict.submittedBy === viewer.id;
   const verdict: VerdictView = {
     status: evidence.verdict.status,
     kind: evidence.verdict.kind ?? null,
@@ -120,6 +129,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         ? null
         : formatNzd(evidence.verdict.amountCents, lang),
   };
+  // 确认入口（#2138/#2145）：confirmabilityOf 与 core 的判定顺序一致
+  //（退款先看 Claim 状态 409，再看四眼原则 403——提交人不明的旧记录
+  // fail-closed 同拒）。权限严格相等：权限列是脏值或没设时都是 false，
+  // 命令层同样按非财务拒绝（403）。只下发布尔与一个枚举值：提交人 id
+  // 只在服务端比较，原始 Claim 状态不出 loader，都不进页面数据。
+  const confirmability = confirmabilityOf({
+    verdict: evidence.verdict,
+    claimStatus: evidence.claimStatus,
+    viewerId: viewer.id,
+    viewerPermission: viewer.operatorPermission,
+  });
   return {
     lang,
     claimId: evidence.claimId,
@@ -130,14 +150,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     photos,
     raisedAt: formatDateTime(evidence.raisedAt, lang),
     verdict,
-    // 确认入口（#2138）只对「非提交人的财务 + 裁决待确认」下发（ADR
-    // 0006：账本只归财务；四眼原则）。权限严格相等：权限列是脏值或没设
-    // 时都是 false，命令层同样按非财务拒绝（403）。两个值放在顶层、只下发
-    // 布尔：提交人 id 只在服务端比较，不进 verdict，也不进页面数据。
-    canConfirm: awaiting && !submittedByViewer &&
-      viewer.operatorPermission === "finance",
+    canConfirm: confirmability.canConfirm,
     // 提交人本人（不论档位）看到「须由另一位财务确认」的提示。
-    selfSubmitted: awaiting && submittedByViewer,
+    selfSubmitted: confirmability.selfSubmitted,
+    confirmBlockedReason: confirmability.blockedReason,
   };
 }
 
@@ -441,6 +457,7 @@ export default function OperatorWarrantyDisputeEvidencePage() {
     verdict,
     canConfirm,
     selfSubmitted,
+    confirmBlockedReason,
   } = useLoaderData<typeof loader>();
   const { error: formError, echo } = formStateOf(useActionData<typeof action>());
   return (
@@ -499,7 +516,16 @@ export default function OperatorWarrantyDisputeEvidencePage() {
         </Alert>
       )}
       {canConfirm && <ConfirmVerdictForm lang={lang} />}
-      {selfSubmitted && (
+      {/* 确认不了的原因（#2145）：优先于 selfSubmitted 提示——与 core
+          的判定顺序一致（Claim 状态 409 先于四眼 403），两个原因同时
+          成立时财务看到的是真正挡住确认的那条。所有 Operator 都能看到
+          （#2145 决定 2）。 */}
+      {confirmBlockedReason !== null && (
+        <p className="text-sm text-muted-foreground">
+          {t(lang, CONFIRM_BLOCKED_KEY[confirmBlockedReason])}
+        </p>
+      )}
+      {confirmBlockedReason === null && selfSubmitted && (
         <p className="text-sm text-muted-foreground">
           {t(lang, "operator.warranty.dispute.verdict.confirm.selfSubmitted")}
         </p>
@@ -666,7 +692,10 @@ function VerdictForm({
  */
 function ConfirmVerdictForm({ lang }: { lang: Lang }) {
   const navigation = useNavigation();
-  const submitting = navigation.state !== "idle";
+  // loading 只跟本表单的提交走（#2145）：页面其他表单（裁决表单）提交
+  // 或普通导航转页时，确认按钮不能跟着转圈。
+  const submitting =
+    navigation.formData?.get("intent") === "confirmVerdict";
   return (
     <Form method="post" data-testid="warranty-verdict-confirm">
       <input type="hidden" name="intent" value="confirmVerdict" />

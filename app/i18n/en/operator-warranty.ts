@@ -128,6 +128,11 @@ export default {
   "operator.warranty.dispute.verdict.confirm.saving": "Confirming",
   "operator.warranty.dispute.verdict.confirm.selfSubmitted":
     "A ruling you submitted must be confirmed by another finance operator.",
+  // Refund verdict whose claim has moved past refused/timedOut can never
+  // be confirmed (core rejects with 409) — say so instead of showing a
+  // dead-end button (#2145).
+  "operator.warranty.dispute.verdict.confirm.claimNotRefundable":
+    "This refund verdict can't be confirmed: the claim is no longer refused or timed out (e.g. already guaranteed or reassigned).",
   // Link from the Claim detail page to this evidence page (#2026).
   "operator.warranty.detail.viewDispute": "View dispute",
 };
