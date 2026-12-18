@@ -8,11 +8,12 @@
 // 定的那一天要往前退 1 毫秒再取日期（同 worker.credentials）。未被 Ban
 // 的行内下 Ban（理由 + 可选到期日），已被 Ban 的行内解除（理由）；理由
 // 与到期日的校验在 core（worker-ban.ts），到期日的「表单值 → Date」
-// 转换在路由层做，错误按 workerId 落回对应行。Ban 历史详情页在 #2015，
-// 侧栏入口在 #1940。
+// 转换在路由层做，错误按 workerId 落回对应行。Ban 历史详情页在
+// operator.workers.$id（#2015），侧栏入口在 #1940。
 import {
   data,
   Form,
+  Link,
   redirect,
   type ShouldRevalidateFunctionArgs,
   useActionData,
@@ -346,8 +347,16 @@ export default function OperatorWorkersPage() {
     {
       key: "worker",
       header: t(lang, "operator.workers.column.worker"),
-      // 进 Ban 历史详情页的链接由 #2015 接上。
-      render: (row) => row.name,
+      // 行名链到 Ban 历史详情页（operator.workers.$id）。模板插值的写法
+      // 是 wiring-check 认入口的依据（#2015）。
+      render: (row) => (
+        <Link
+          to={`/operator/workers/${row.id}`}
+          className="font-medium text-primary hover:underline"
+        >
+          {row.name}
+        </Link>
+      ),
     },
     {
       key: "status",
