@@ -37,6 +37,7 @@ import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
+import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
 import { Wallet } from "../ui/icons";
 import { PageHeader } from "../ui/page-header";
@@ -265,6 +266,23 @@ export function noticeFromActionData(
   return undefined;
 }
 
+/**
+ * remove 的 fetcher 返回体 → 提示 + 是否关掉替换表单（#1943）。没有 jsdom
+ * （#52），「fetcher.data → 提示 / 关表单」的接线抽成纯函数，effect 只调它：
+ * 解绑成功（removeSuccess）要关掉替换表单——setupSecret 是旧卡的
+ * SetupIntent，卡已解绑，表单开着只会误导；409（paymentMethodChanged）只
+ * 提示刷新重试、不关表单，revalidate 后按并发方的新状态显示。没有可识别
+ * 标记的返回体与 undefined（fetcher 还没提交过）什么都不变；remove 的
+ * 403 / 500 是抛出的、由错误页接住，到不了这里。
+ */
+export function removeOutcome(actionData: unknown): {
+  notice: Notice | undefined;
+  closeSetupForm: boolean;
+} {
+  const notice = noticeFromActionData(actionData);
+  return { notice, closeSetupForm: notice === "removeSuccess" };
+}
+
 // 导出给渲染测试：fetcher 驱动的提示在 SSR 静态标记里不出现（先例：
 // operator.payouts.tsx 的 PayoutTotals）。
 export function NoticeAlert({ notice, lang }: { notice: Notice; lang: Lang }) {
@@ -327,6 +345,8 @@ export default function OrganizationPaymentMethodPage() {
   // clientSecret 只放在客户端 state 里：不进 loader、不进 URL。
   const [setupSecret, setSetupSecret] = useState<string | undefined>(undefined);
   const [notice, setNotice] = useState<Notice | undefined>(undefined);
+  // 解绑的确认框开关（#1943）：只在本页客户端 state 里，不碰服务端状态。
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
 
   // fetcher.submit 不返回 promise，结果到了在这里接：拿到 clientSecret 才
   // 渲染 Payment Element；收款未开启（503）与幂等冲突（409，#1923）留在
@@ -369,15 +389,21 @@ export default function OrganizationPaymentMethodPage() {
     }
   }, [confirmFetcher.data]);
 
-  // remove 成功或撞上并发替换：提示按 removeFetcher.data 在 effect 里写进
-  // state，不被随后的 revalidate 清掉——409 后页面刷成并发方的卡，提示
-  // 仍然留在页面上。被拒（403 / 500）由错误页接住，不在这里显示文案。
+  // remove 成功或撞上并发替换：提示与「关掉替换表单」按 removeOutcome
+  // （#1943）在 effect 里写进 state，不被随后的 revalidate 清掉——409 后
+  // 页面刷成并发方的卡，提示仍然留在页面上；解绑成功后旧卡的 SetupIntent
+  // 表单没有意义，顺手关掉。被拒（403 / 500）由错误页接住，不在这里显示
+  // 文案。
   useEffect(() => {
     const result = removeFetcher.data;
     if (result === undefined) {
       return;
     }
-    setNotice(noticeFromActionData(result));
+    const { notice: removeNotice, closeSetupForm } = removeOutcome(result);
+    setNotice(removeNotice);
+    if (closeSetupForm) {
+      setSetupSecret(undefined);
+    }
   }, [removeFetcher.data]);
 
   function handleStartClick() {
@@ -442,18 +468,48 @@ export default function OrganizationPaymentMethodPage() {
                   </dd>
                 </div>
               </dl>
-              <removeFetcher.Form method="post" action=".">
-                <input type="hidden" name="intent" value="remove" />
+              <div>
                 <Button
-                  type="submit"
+                  type="button"
                   variant="destructive"
                   disabled={removeFetcher.state !== "idle"}
+                  // 解绑先确认（#1943）：误点一下不直接执行，确认后才提交。
+                  onClick={() => setConfirmRemoveOpen(true)}
                 >
                   {removeFetcher.state !== "idle"
                     ? t(lang, "organizationPaymentMethod.action.removing")
                     : t(lang, "organizationPaymentMethod.action.remove")}
                 </Button>
-              </removeFetcher.Form>
+              </div>
+              {/* 解绑是破坏性操作（MASTER.md 第 7 节）：解绑后这个
+                  Organization 就没有付款方式了，确认按钮也用 destructive。 */}
+              <ConfirmDialog
+                open={confirmRemoveOpen}
+                onOpenChange={setConfirmRemoveOpen}
+                tone="destructive"
+                title={t(
+                  lang,
+                  "organizationPaymentMethod.confirmRemove.title",
+                )}
+                confirmLabel={t(
+                  lang,
+                  "organizationPaymentMethod.confirmRemove.confirm",
+                )}
+                cancelLabel={t(lang, "common.ui.cancel")}
+                // action 要显式给 "."（提交到本路由）：target 传 null 时
+                // getFormSubmissionInfo 解析不出 action，POST 根本发不出去
+                //（operator.payouts.tsx 同款注释）。
+                onConfirm={() =>
+                  removeFetcher.submit(
+                    { intent: "remove" },
+                    { method: "post", action: "." },
+                  )
+                }
+              >
+                <p>
+                  {t(lang, "organizationPaymentMethod.confirmRemove.body")}
+                </p>
+              </ConfirmDialog>
             </div>
           )}
           {setupSecret !== undefined && publishableKey !== undefined ? (

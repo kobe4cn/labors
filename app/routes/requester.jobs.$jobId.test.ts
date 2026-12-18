@@ -1180,11 +1180,13 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: { processing: boolean } | null };
 
     expect(data.status).toBe("expired");
     expect(data.canRepublish).toBe(true);
-    expect(data.abandonedAfterStart).toBe(true);
+    // seedOpenJob 没有账本分录（没托管过钱）：放弃退款分录不存在，
+    // 没有钱在途就不夸大成处理中（#1876，processing 为 false）。
+    expect(data.abandonedAfterStart).toEqual({ processing: false });
   });
 
   it("恰好在 timeWindow.start 时刻放弃：abandonedAfterStart 为 true（边界含等号）", async () => {
@@ -1202,10 +1204,10 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; abandonedAfterStart: boolean };
+    )) as { status: string; abandonedAfterStart: { processing: boolean } | null };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(true);
+    expect(data.abandonedAfterStart).toEqual({ processing: false });
   });
 
   it("另一张单开工后被放弃：本单（没有 Assignment、到点过期）abandonedAfterStart 仍为 false", async () => {
@@ -1232,21 +1234,21 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const otherData = (await requesterJobDetail.loader(
       getDetailLoaderArgs(other.id, { Cookie: cookie }),
-    )) as { status: string; abandonedAfterStart: boolean };
+    )) as { status: string; abandonedAfterStart: { processing: boolean } | null };
     expect(otherData.status).toBe("expired");
-    expect(otherData.abandonedAfterStart).toBe(true);
+    expect(otherData.abandonedAfterStart).toEqual({ processing: false });
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
       canRepublish: boolean;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
     };
 
     expect(data.status).toBe("expired");
     expect(data.canRepublish).toBe(true);
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
   });
 
   it("开工前放弃、之后没人抢、到点过期：只显示链接（abandonedAfterStart false）", async () => {
@@ -1273,11 +1275,11 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: { processing: boolean } | null };
 
     expect(data.status).toBe("expired");
     expect(data.canRepublish).toBe(true);
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
   });
 
   it("open 的单：两者都 false", async () => {
@@ -1288,11 +1290,11 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: { processing: boolean } | null };
 
     expect(data.status).toBe("open");
     expect(data.canRepublish).toBe(false);
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
   });
 
   it("Organization Member 代看过期单：canRepublish false（链接不显示）", async () => {
@@ -1338,7 +1340,7 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     )) as {
       status: string;
       canRepublish: boolean;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       organizationName: string | null;
     };
 
@@ -1346,7 +1348,9 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     expect(data.status).toBe("expired");
     expect(data.organizationName).not.toBeNull();
     expect(data.canRepublish).toBe(false);
-    expect(data.abandonedAfterStart).toBe(true);
+    // 这单用 marketplace.publishJob 发布（托管过钱）：放弃退回的分录已
+    // 在账本、网关记录还没有，处理中为 true（#1876）。
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
   });
 });
 
@@ -3765,6 +3769,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: data.cancelRefundCents,
       callOutFeeCents: data.cancelCallOutFeeCents,
       serviceFeeCents: 630,
+      // 网关退款没推进：应退金额全部处理中，已退为 0（#1876）。
+      refundedCents: 0,
+      processingCents: data.cancelRefundCents,
     });
   });
 
@@ -3908,6 +3915,180 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  /** Grab 后取消一张单并返回退款分录（memo "Refund"）的 id，供按
+   *  ledgerEntryId 造网关退款 / 差额记录（#1876）。没 Check-in 就取消：
+   *  托管净额 12000 一笔退回（Call-out Fee 为 0 不写分录）。 */
+  async function cancelledAfterGrabWithRefundEntryId() {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+    const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id && entry.memo === "Refund",
+    );
+    expect(entries.map((entry) => entry.amount)).toEqual([12000]);
+    return {
+      requesterJobDetail,
+      cookie,
+      jobId: job.id,
+      refundEntryId: entries[0]!.id,
+    };
+  }
+
+  it("Grab 后取消：gateway_refunds 有退款分录的记录后，postGrabCancel 按已退实际金额显示（#1876）", async () => {
+    const { requesterJobDetail, cookie, jobId, refundEntryId } =
+      await cancelledAfterGrabWithRefundEntryId();
+    await workerRouteState.repo!.recordGatewayRefund({
+      ledgerEntryId: refundEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      reference: "re_1",
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+        serviceFeeCents: number;
+        refundedCents: number;
+        processingCents: number;
+      } | null;
+    };
+
+    // 网关退了整笔：已退 12000、处理中 0；Call-out Fee（没 Check-in）
+    // 与 Service Fee（Grab 后不退）两行照旧。
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 12000,
+      callOutFeeCents: 0,
+      serviceFeeCents: 630,
+      refundedCents: 12000,
+      processingCents: 0,
+    });
+  });
+
+  it("Grab 后取消：部分退款（shortfall 记差额）已退与处理中分开下发（#1876）", async () => {
+    const { requesterJobDetail, cookie, jobId, refundEntryId } =
+      await cancelledAfterGrabWithRefundEntryId();
+    // 部分退款：网关退了 9000，shortfall 记差额 3000（#1036 的写法）。
+    await workerRouteState.repo!.recordGatewayRefund({
+      ledgerEntryId: refundEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 9000,
+      reference: "re_1",
+    });
+    await workerRouteState.repo!.recordGatewayRefundShortfall({
+      ledgerEntryId: refundEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 9000,
+      shortfall: 3000,
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundedCents: number;
+        processingCents: number;
+      } | null;
+    };
+
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 12000,
+      callOutFeeCents: 0,
+      serviceFeeCents: 630,
+      refundedCents: 9000,
+      processingCents: 3000,
+    });
+  });
+
+  it("开工后放弃：网关退款全部到账后 abandonedAfterStart.processing 翻回 false（#1876）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(job.timeWindow.start.getTime() - clock.now().getTime() + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    // 网关把放弃退款分录（memo "Refund Secured Amount (Abandonment)"）
+    // 退了整笔。
+    const entry = (await repo.listLedgerEntries())
+      .filter(
+        (candidate) =>
+          candidate.jobId === job.id &&
+          candidate.memo === "Refund Secured Amount (Abandonment)",
+      )
+      .at(-1)!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: entry.amount,
+      reference: "re_1",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { abandonedAfterStart: { processing: boolean } | null };
+
+    // 钱已退完：processing 翻回 false，页面恢复「已退回」的现有文案。
+    expect(data.abandonedAfterStart).toEqual({ processing: false });
+  });
+
+  it("开工后放弃：只退了部分（shortfall 记差额）仍是处理中（#1876，#1852 拍板）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(
+      job.timeWindow.start.getTime() - clock.now().getTime() + 60_000,
+    );
+    await marketplace.abandon("worker-1", grabbed.id);
+    const entry = (await repo.listLedgerEntries())
+      .filter(
+        (candidate) =>
+          candidate.jobId === job.id &&
+          candidate.memo === "Refund Secured Amount (Abandonment)",
+      )
+      .at(-1)!;
+    // 网关只退了 1000，shortfall 记下其余差额。
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: 1000,
+      reference: "re_1",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      entryAmount: entry.amount,
+      refundedAmount: 1000,
+      shortfall: entry.amount - 1000,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { abandonedAfterStart: { processing: boolean } | null };
+
+    // 还有差额没退：不能说「已退回」，按处理中提示。
+    expect(entry.amount).toBeGreaterThan(1000);
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
+  });
+
   it("降价再取消：Service Fee 退款取最后一条 Refund Service Fee，不是把退款分录加总", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
@@ -4024,6 +4205,27 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(repoCounted.calls.getJobPayment).toBe(1);
   });
 
+  it("Grab 后取消的单查库次数：listGatewayRefundOutcomes 恰好 1 次（#1876）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { postGrabCancel: unknown };
+
+    // 退款卡的每行都按这一条查询的网关结果对账；条数不随行数或账本增长。
+    expect(data.postGrabCancel).not.toBeNull();
+    expect(repoCounted.calls.listGatewayRefundOutcomes).toBe(1);
+  });
+
   it("open / 到点过期 / Grab 后取消的单都不查付款记录（#695 拆 4d-4）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     // 三张单的数据都在换计数代理之前造好：计数只算 loader 的查询。
@@ -4093,12 +4295,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       refund: RefundCardData | null;
     };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
     // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 630。
     const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
@@ -4153,12 +4355,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       refund: RefundCardData | null;
     };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(false);
+    expect(data.abandonedAfterStart).toBeNull();
     expect(data.refund).toEqual({
       // 还没有网关退款记录（调度没推进）：应退金额全部显示为处理中
       //（#1875）。
@@ -4182,12 +4384,14 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       refund: unknown;
     };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(true);
+    // 托管过钱（publishMyJob）：放弃退回的分录已在账本、网关记录还没有，
+    // 处理中为 true（#1876）。
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
     // ADR 0004：开工后放弃只退 Job 价格，不显示「Job 价格 + Service Fee
     // 两行」的退款卡——那会让人以为 Service Fee 也退了。
     expect(data.refund).toBeNull();
@@ -4220,12 +4424,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       status: string;
-      abandonedAfterStart: boolean;
+      abandonedAfterStart: { processing: boolean } | null;
       refund: unknown;
     };
 
     expect(data.status).toBe("expired");
-    expect(data.abandonedAfterStart).toBe(true);
+    expect(data.abandonedAfterStart).toEqual({ processing: true });
     // ADR 0004：开工后放弃的单不显示退款卡，哪怕账本里有降价的两笔退款。
     expect(data.refund).toBeNull();
   });
@@ -4266,6 +4470,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 12000,
       callOutFeeCents: 0,
       serviceFeeCents: 630,
+      // 网关退款没推进：应退金额全部处理中（#1876）。
+      refundedCents: 0,
+      processingCents: 12000,
     });
   });
 
@@ -4309,6 +4516,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 8000,
       callOutFeeCents: 4000,
       serviceFeeCents: 630,
+      // 网关退款没推进：应退金额全部处理中（#1876）。
+      refundedCents: 0,
+      processingCents: 8000,
     });
     expect(data.postGrabCancel!.callOutFeeCents).toBeGreaterThan(0);
   });
@@ -4424,12 +4634,17 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: refundFromLedger,
       callOutFeeCents: callOutFromLedger,
       serviceFeeCents: feeNet,
+      // 网关退款没推进：应退金额全部处理中（#1876）。
+      refundedCents: 0,
+      processingCents: refundFromLedger,
     });
     // 具体金额锚定（general-repair：Call-out Fee 4000，余额 8000 退回）。
     expect(data.postGrabCancel).toEqual({
       refundCents: 8000,
       callOutFeeCents: 4000,
       serviceFeeCents: 630,
+      refundedCents: 0,
+      processingCents: 8000,
     });
 
     // 不下发 Worker 的联系方式：整个 loader 数据里没有 worker-1 的电话。
@@ -5445,6 +5660,9 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       refundCents: 10510,
       callOutFeeCents: 4000,
       serviceFeeCents: 756,
+      // 网关退款没推进：应退金额全部处理中（#1876）。
+      refundedCents: 0,
+      processingCents: 10510,
     });
     expect(
       data.postGrabCancel!.refundCents + data.postGrabCancel!.callOutFeeCents,

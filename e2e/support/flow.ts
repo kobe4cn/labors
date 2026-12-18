@@ -547,6 +547,37 @@ export async function raiseE2eDisputeWithPhoto(
 }
 
 /**
+ * Requester 对 refused / timedOut 的 Warranty Claim 发起质保期 Dispute，
+ * 附说明和一张照片（#1334）。发起入口的页面由后续子票接，这里走真实的
+ * 命令层 commandsFor(requester).raiseWarrantyDispute——与服务端同一套
+ * 门禁、输入校验和照片上传，写同一张 warranty_disputes 表。返回 Dispute。
+ */
+export async function raiseE2eWarrantyDisputeWithPhoto(
+  requesterId: string,
+  claimId: string,
+  statement: string,
+) {
+  const requester = await repo.getUser(requesterId);
+  if (requester === undefined) {
+    throw new Error(`种子里没有 ${requesterId}`);
+  }
+  return commandsFor(
+    requester,
+    marketplace(),
+    undefined,
+    warrantyClaims(),
+  ).raiseWarrantyDispute(claimId, {
+    statement: en(statement),
+    photos: [
+      {
+        data: Uint8Array.from(PLACEHOLDER_JPEG_PHOTO.buffer),
+        contentType: PLACEHOLDER_JPEG_PHOTO.mimeType,
+      },
+    ],
+  });
+}
+
+/**
  * Requester 批准待批准的 Variation（#602）：批准要经支付网关补付，e2e
  * 服务跑在生产构建上没有网关（isPaymentGatewayAvailable() 为 false），
  * 详情页不渲染「Approve」按钮（loader 的 paymentAvailable），所以由测试

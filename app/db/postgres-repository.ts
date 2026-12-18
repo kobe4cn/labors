@@ -3428,6 +3428,42 @@ export class PostgresRepository implements Repository {
     return rows.map(autoGrabRuleFromRow);
   }
 
+  async markAutoGrabPauseNotified(workerId: string, at: Date): Promise<boolean> {
+    // 形状非法的 workerId 按不存在处理（同 getAutoGrabRule），不查库。
+    if (!isPlausibleUserId(workerId)) return false;
+    try {
+      // 条件 UPDATE（ADR 0005）：只放行「规则存在且标记为空」，并发调用
+      // 只有一个更新到行。时间一律用调用方传入的 at。
+      const rows = await this.db
+        .update(schema.autoGrabRules)
+        .set({ pauseNotifiedAt: at })
+        .where(
+          and(
+            eq(schema.autoGrabRules.userId, workerId),
+            isNull(schema.autoGrabRules.pauseNotifiedAt),
+          ),
+        )
+        .returning({ userId: schema.autoGrabRules.userId });
+      return rows.length > 0;
+    } catch (error) {
+      // 剥离查询参数（同 saveAutoGrabRule 的红线）。
+      throw redactedDbError("markAutoGrabPauseNotified", error);
+    }
+  }
+
+  async clearAutoGrabPauseNotified(workerId: string): Promise<void> {
+    // 形状非法的 workerId 按不存在处理，不查库（与 mark 同口径）。
+    if (!isPlausibleUserId(workerId)) return;
+    try {
+      await this.db
+        .update(schema.autoGrabRules)
+        .set({ pauseNotifiedAt: null })
+        .where(eq(schema.autoGrabRules.userId, workerId));
+    } catch (error) {
+      throw redactedDbError("clearAutoGrabPauseNotified", error);
+    }
+  }
+
   async claimJobPush(input: {
     jobId: string;
     workerId: string;

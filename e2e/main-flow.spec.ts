@@ -77,6 +77,7 @@ import {
   publishE2eJobWithOpenWindow,
   publishE2eOverlappingJob,
   raiseE2eDisputeWithPhoto,
+  raiseE2eWarrantyDisputeWithPhoto,
   raiseWarrantyClaim,
   refuseWarrantyClaim,
   rejectOnce,
@@ -626,8 +627,9 @@ test.describe.serial("主链路", () => {
   // 到不了 action：requireRole 抛 302。文档 POST 是 HTTP 302；.data POST 是
   // 单次抓取，重定向不算错误，HTTP 状态是 202，302 和目标地址在响应体里
   //（"redirect" 描述符）。用独立的未登录 context，不依赖主链路里
-  // requesterPage 当时的登录状态。
-  test("付款方式页：未登录直接 POST 绑定流程跳登录页（#1319）", async ({
+  // requesterPage 当时的登录状态。（#1390：解绑走同一个 action，同样被门禁
+  // 挡下。）
+  test("付款方式页：未登录直接 POST 绑定流程跳登录页（#1319、#1390）", async ({
     browser,
   }) => {
     const path =
@@ -1735,10 +1737,10 @@ test.describe.serial("主链路", () => {
   });
 
   // #1434（#1128 拆 3/4）：发布页「发布名义」下拉。requester-1 是 seed 的
-  // Demo Organization Ltd 管理员（此时还没有别的 Organization）：下拉第一项
-  // 是「以个人名义」且默认选中；选 Organization 后确认步骤显示「以 <名称>
-  // 名义发布」，确认表单的 hidden onBehalfOf 带该 Organization 的 id，提交
-  // publish 时请求体带上它。
+  // Demo Organization Ltd 管理员：「以个人名义」（空值）与该 Organization
+  // 的选项都按 value 定位，不依赖选项顺序；「以个人名义」默认选中。选
+  // Organization 后确认步骤显示「以 <名称>名义发布」，确认表单的 hidden
+  // onBehalfOf 带该 Organization 的 id，提交 publish 时请求体带上它。
   // 生产构建没有支付网关，确认步骤没有发布按钮，按同一张确认表单补
   // intent=publish 提交（与点「发布」的请求体一致）。
   test("发布页：发布名义下拉默认个人，选 Organization 后确认步骤显示名义并带 onBehalfOf（#1434）", async () => {
@@ -1751,10 +1753,14 @@ test.describe.serial("主链路", () => {
 
     const publishAs = page.getByRole("combobox", { name: "发布名义" });
     await expect(publishAs).toHaveCount(1);
-    await expect(publishAs.locator("option")).toHaveText([
-      "以个人名义",
-      "Demo Organization Ltd",
-    ]);
+    // 选项按 value 定位、各断言文本：顺序变了、或多了别的 Organization
+    // 选项时测试不该误红；缺了或文案错了仍会红。
+    const personalOption = publishAs.locator('option[value=""]');
+    await expect(personalOption).toHaveCount(1);
+    await expect(personalOption).toHaveText("以个人名义");
+    const orgOption = publishAs.locator(`option[value="${demoOrg.id}"]`);
+    await expect(orgOption).toHaveCount(1);
+    await expect(orgOption).toHaveText("Demo Organization Ltd");
     await expect(publishAs).toHaveValue("");
 
     await page.getByLabel("工单标题").fill("Publish as org e2e");
@@ -1888,6 +1894,16 @@ test.describe.serial("主链路", () => {
   });
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
+
+  // #1435（#1128 拆 4/4）：以 Organization 名义发布被拒（403 / 400 / 409）
+  // 与扣款失败（402）回主表单显示统一的 Alert。e2e 跑生产构建、收款关闭，
+  // intent=publish 在进命令层之前就返回 503（见上面 #1434 的用例），走不到
+  // 这些提示；沙箱 dev 服务（假 Stripe key、测试收款）下的 409 截图见该票
+  // 的 .browser-check，其余由 requester.jobs.new.test.ts 与
+  // requester.jobs.new.render.test.tsx 覆盖。主链路接上收款网关后补成真实
+  // 步骤：选 Demo Organization Ltd（没绑付款方式）发布 → 仍在发布页，顶部
+  // Alert「这个 Organization 还没有绑定付款方式，请联系管理员」，标题回填。
+  test.fixme("发布页：以 Organization 名义发布被拒时回主表单显示统一提示（#1435，需要在线支付网关）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
     const page = requesterPage!;
@@ -2388,7 +2404,10 @@ test.describe.serial("主链路", () => {
     const cancelAmountsCard = page
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
-    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    // 网关退款还没派发（refund 调度没推进）：应退金额显示处理中行，
+    // 不说「refunded」（#1876）。
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$120.00");
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
     await expect(cancelAmountsCard).toContainText("NZ$6.30");
@@ -6438,9 +6457,11 @@ test.describe.serial("主链路", () => {
       // 放弃的提示和重新发布链接，没有聊天入口（chatHref 只给在岗 Assignment）；
       // 列表页这一行状态是 Expired。
       const main = page.getByRole("main");
+      // 放弃退款刚记账、网关还没派发：提示说处理中，不说「已退回」
+      //（#1876）。
       await expect(
         main.getByText(
-          "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
           { exact: true },
         ),
       ).toBeVisible();
@@ -9461,7 +9482,9 @@ test.describe.serial("主链路", () => {
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
     await expect(cancelAmountsCard).toBeVisible();
-    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    // 网关退款还没派发：应退金额显示处理中行（#1876）。
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$80.00");
     await expect(cancelAmountsCard).toContainText(
       "Call-out Fee (paid to worker)",
@@ -13992,6 +14015,112 @@ test.describe.serial("主链路", () => {
     expect(claimsAfterClose).toHaveLength(2);
     expect(claimsAfterClose[0]).toEqual([claimId, "closed"]);
     expect(claimsAfterClose[1]?.[1]).toBe("open");
+  });
+
+  // 质保期 Dispute 1/5（#1334，#432 拆 1/5）：发起入口的页面由后续子票
+  // 接，本票只有命令层，没有可点的入口。这里沉淀浏览器回归：requester-1
+  // 对一张被原 Worker 拒绝（refused）的 Claim 走真实命令层发起质保期
+  // Dispute（说明 + 一张照片），warranty_disputes 恰好一条、裁决列为空；
+  // Claim / Assignment 状态和这张单的账本条数都不变；同一 Claim 第二次
+  // 发起被拒、不落库。页面上：财务的质保队列这一行仍是 Refused、详情页
+  // Status 仍是 Refused 且「Reassign repair」照常；Requester 的 Job 详情
+  // 质保区块仍是「Worker declined the repair」。
+  test("requester-1 对 refused 的 Warranty Claim 发起质保期 Dispute（命令层）：warranty_disputes 一条，Claim / Assignment 状态与账本不变，重复发起被拒；运营队列与详情、Requester Job 详情仍显示 Refused（#1334）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000182",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty dispute job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const description = "The shelf bracket has come off again";
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      description,
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    const ledgerBefore = await ledgerEntryCountOf(job.id);
+
+    const dispute = await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "The worker refused to fix the bracket",
+    );
+    expect(dispute.claimId).toBe(claim.id);
+    expect(dispute.photoRefs).toHaveLength(1);
+    const rows = (
+      await pool.query<{ claim_id: string; verdict_kind: string | null }>(
+        `select claim_id, verdict_kind from warranty_disputes
+          where claim_id = $1`,
+        [claim.id],
+      )
+    ).rows;
+    expect(rows).toEqual([{ claim_id: claim.id, verdict_kind: null }]);
+    // 发起不改 Claim、Assignment 状态，也不动账本（三项各断言一次）。
+    const claimStatus = (
+      await pool.query<{ status: string }>(
+        `select status from warranty_claims where id = $1`,
+        [claim.id],
+      )
+    ).rows[0]?.status;
+    expect(claimStatus).toBe("refused");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("accepted");
+    expect(await ledgerEntryCountOf(job.id)).toBe(ledgerBefore);
+    // 同一 Claim 第二次发起被拒，不落库。
+    await expect(
+      raiseE2eWarrantyDisputeWithPhoto("requester-1", claim.id, "Again"),
+    ).rejects.toMatchObject({ name: "WarrantyDisputeAlreadyExistsError" });
+    const count = (
+      await pool.query<{ n: number }>(
+        `select count(*)::int as n from warranty_disputes where claim_id = $1`,
+        [claim.id],
+      )
+    ).rows[0]?.n;
+    expect(count).toBe(1);
+
+    // 财务（operator-1）质保队列：这一行仍是 Refused；详情页 Status 仍是
+    // Refused，「Reassign repair」照常。复用登好的 operatorPage；单跑时
+    // 落在 /login 或页头不是 Finance 档位才补登（写法同 #1546）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/categories");
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", "/operator/categories");
+      await operator.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+    await operator.goto("/operator/warranty-claims");
+    const row = operator.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    await expect(row.locator("td").nth(3)).toHaveText(/^Refused$/);
+    await row.locator("td").nth(0).getByRole("link", { name: jobTitle }).click();
+    await expect(operator).toHaveURL(
+      new RegExp(`/operator/warranty-claims/${claim.id}$`),
+    );
+    const claimRows = rowsOf(cardOf(operator, "Claim"));
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(cardOf(operator, "Reassign repair")).toBeVisible();
+
+    // Requester 的 Job 详情：质保区块仍是这张 Claim，状态「Worker declined
+    // the repair」，说明原文在。
+    const requester = requesterPage!;
+    const detailUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(detailUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, detailUrl);
+    }
+    const warrantyCard = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..");
+    const claims = warrantyCard.getByRole("listitem");
+    await expect(claims).toHaveCount(1);
+    await expect(
+      claims.nth(0).getByText("Worker declined the repair", { exact: true }),
+    ).toBeVisible();
+    await expect(claims.nth(0).getByText(description)).toBeVisible();
   });
 
   // #1682（#1596 后续，票面 Browser check 的沉淀）：送货类 Job 的返修单页

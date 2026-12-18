@@ -1,8 +1,10 @@
 // 退款链走通的浏览器验收（#1501）：已付款的 Job 退款 → 测试进程推进一次 →
 // Stripe（run.ts 起的进程内外部服务桩）收到退款请求 → Requester 详情页
-// 显示已退款，账本这张单抵平。两条路径各一个用例：
+// 显示已退款，账本这张单抵平。三条路径各一个用例：
 // - 取消后退款（#1573，拆 1/3）：Requester 在详情页 Grab 前取消。
 // - 过期后退款（#1574，拆 2/3）：一直没人抢，开工时间到点自动过期。
+// - Grab 后取消（#1876，#1852 拆 5）：Grab 后在详情页取消，取消金额卡
+//   按网关结果显示处理中 → 已退（Service Fee 不退，桩上只有一笔）。
 //
 // 付款这一步用夹具 publishE2eJob 代替：e2e 用生产构建、收款开关关着
 //（Payment Element 要从 js.stripe.com 加载，沙箱不连外网），真实付款页的
@@ -14,7 +16,7 @@ import { netForJob } from "../app/core/job-refund";
 import type { LedgerEntry } from "../app/core/ledger";
 import type { Job } from "../app/core/ports";
 import { advanceRefunds, moveJobStartToPast, pool, repo } from "./support/db";
-import { publishE2eJob } from "./support/flow";
+import { grab, publishE2eJob } from "./support/flow";
 import {
   stubRefundRequests,
   type StubRefundRequest,
@@ -464,4 +466,111 @@ test("过期后退款：开工时间到点 → 推进一次 → Job 过期，Str
   await expect(
     page.getByRole("heading", { name: "Refund processing", exact: true }),
   ).toHaveCount(0);
+});
+
+// Grab 后取消（#1876，#1852 拆 5）：取消金额卡的「退回工单价格」行按
+// 网关结果显示——推进前是处理中行（不说 refunded），推进一次后 Stripe
+// 桩收到这笔退款、gateway_refunds 落库，卡里换成已退实际金额。Grab 后
+// Service Fee 不退（ADR 0004），桩上只有这一笔退款请求。
+test("Grab 后取消：取消金额卡先显示 Job 价格退款处理中 → 推进一次 → Stripe 桩收到一笔退款，卡里换成已退实际金额（#1876）", async ({
+  page,
+}) => {
+  const job = await publishE2eJob(
+    "requester-1",
+    "E2E refund after post-grab cancel job",
+  );
+  const paid = await paidIntentOf(job.id);
+  // 抢单用现建的 Worker（withdrawn Assignment 会进 Worker 的「已完成」
+  // 列表，不共用共享 Worker；号码全库没出现过）。Grab 后还没 Check-in：
+  // 取消退整笔托管净额，没有 Call-out Fee 行。
+  const grabber = await repo.createUser({
+    phone: "+64210000291",
+    role: "worker",
+  });
+  await grab(grabber.id, job.id);
+
+  await openJobDetailFromMyJobs(page, job);
+
+  // 取消：按钮 → 确认框 → 确认按钮。等提交回合完成（金额卡只在 loader
+  // 重读到 cancelled 后出现）再断言。
+  const cancelButton = page.getByRole("button", { name: "Cancel job" });
+  await expect(cancelButton).toHaveCount(1);
+  await cancelButton.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel job" }).click();
+  await expect(
+    page.getByText("Amounts after cancelling", { exact: true }),
+  ).toBeVisible();
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+
+  // 推进前：卡里是处理中行 + 应退金额，没有「refunded」字样的行（票面
+  // 验收标准 1）。金额按行断言——取消确认块里同样的金额会出现，整页
+  // toContain 抓不住是哪一行。
+  const cancelAmountsCard = page
+    .getByText("Amounts after cancelling", { exact: true })
+    .locator("..");
+  await expect(
+    cancelAmountsCard
+      .getByText("Job price refund processing", { exact: true })
+      .locator(".."),
+  ).toContainText(nzd(paid.price));
+  await expect(
+    cancelAmountsCard.getByText("Job price refunded", { exact: true }),
+  ).toHaveCount(0);
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-flow-1876-1-postgrab-cancel-processing-desktop-en.png",
+  );
+
+  // 取消本身不碰 Stripe：推进之前桩上这张单的 PaymentIntent 一笔退款
+  // 都没有（下面这一笔只能是推进发出去的）。
+  expect(await refundRequestsFor(paid.paymentIntent)).toEqual([]);
+
+  // 推进一次：退款派发规则把「Refund」分录发给 Stripe。
+  const advancedAfter = await advanceOnce();
+
+  // 桩上恰好一笔，金额等于发布时付的 Job 价格，metadata 带分录 id；
+  // gateway_refunds 落了这条分录的记录（Service Fee 不退，没有第二笔）。
+  const refunds = await refundRequestsFor(paid.paymentIntent);
+  expect(refunds).toHaveLength(1);
+  const ledger = await repo.listLedgerEntries();
+  const refundEntry = refundEntryOf(ledger, job.id, "Refund");
+  expect(refundEntry.amount).toBe(paid.price);
+  expect(refunds[0]!.ledgerEntryId).toBe(refundEntry.id);
+  expect(refunds[0]!.amount).toBe(paid.price);
+  const records = await gatewayRefundsFor(job.id);
+  expect(records).toHaveLength(1);
+  expect(records[0]!.ledgerEntryId).toBe(refundEntry.id);
+  expect(records[0]!.amount).toBe(paid.price);
+  expect(records[0]!.paymentIntentId).toBe(paid.paymentIntent);
+
+  // 账本这张单：SECURED 抵平；FEE 净额还是 Service Fee（Grab 后不退）。
+  expect(netForJob(job.id, await repo.listLedgerEntries())).toEqual({
+    securedNet: 0,
+    feeNet: paid.fee,
+  });
+
+  // 推进后：卡里换成已退实际金额的一行，处理中行不再出现（验收标准 1
+  // 的「gateway_refunds 有记录后显示已退实际金额」）。
+  await page.reload();
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+  const refundedCard = page
+    .getByText("Amounts after cancelling", { exact: true })
+    .locator("..");
+  await expect(
+    refundedCard
+      .getByText("Job price refunded", { exact: true })
+      .locator(".."),
+  ).toContainText(nzd(paid.price));
+  await expect(
+    refundedCard.getByText("Job price refund processing", { exact: true }),
+  ).toHaveCount(0);
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-flow-1876-2-postgrab-cancel-refunded-desktop-en.png",
+  );
+
+  // 再推进不重复退款：同一分录不会派发第二次。
+  await expectNoFurtherRefunds(paid.paymentIntent, refunds, advancedAfter);
 });

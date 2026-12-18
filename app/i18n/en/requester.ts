@@ -95,6 +95,27 @@ export default {
     "Online payments are not available yet",
   "requester.postJob.paymentsUnavailable.body":
     "Online payment hasn't launched yet — you'll be able to post jobs with payment once it goes live.",
+  // 以 Organization 名义发布的拒绝与扣款失败（#1435）：四种失败都回主
+  // 表单顶部一条 Alert，文案只有固定字典键——不拼网关的 declineCode、
+  // error message，也不出现付款方式 id / Customer id。Organization、Job
+  // 按术语表保留英文。扣款失败的正文不承诺「扣没扣到钱」：网关抛错时
+  // 可能已扣成、由 webhook 退款，页面上说不了这个准。
+  "requester.postJob.orgError.forbidden.title":
+    "You don't have permission to post on behalf of this Organization",
+  "requester.postJob.orgError.forbidden.body":
+    "Ask an admin of this Organization to authorize you, or post under your own name.",
+  "requester.postJob.orgError.overLimit.title":
+    "This amount is over the Organization's per-job limit for you",
+  "requester.postJob.orgError.overLimit.body":
+    "Post at a lower price, or ask an admin to raise your limit.",
+  "requester.postJob.orgError.noPaymentMethod.title":
+    "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+  "requester.postJob.orgError.noPaymentMethod.body":
+    "Once a payment method is added, you can post under this Organization's name.",
+  "requester.postJob.orgError.paymentFailed.title":
+    "We couldn't charge the Organization's payment method, so the Job wasn't posted",
+  "requester.postJob.orgError.paymentFailed.body":
+    "You can try again, or post under your own name.",
   "requester.postJob.error.required": "This field is required.",
   "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。
@@ -288,14 +309,21 @@ export default {
   // e2e 靠它断言退款区出现 0 次。分行展示，不加合计（ADR 0004 第 4 条）。
   "requester.jobDetail.postGrabCancel.title": "Amounts after cancelling",
   "requester.jobDetail.postGrabCancel.refund": "Job price refunded",
+  // 网关还没退（或差额没退出去）时的同一行（#1876）：不含完整单词
+  // "Refunded"，退款还没派发时不许显示「Refunded」（#1852）。
+  "requester.jobDetail.postGrabCancel.refundProcessing":
+    "Job price refund processing",
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee (paid to worker)",
   "requester.jobDetail.postGrabCancel.serviceFeeKept":
     "Service Fee (not refunded)",
   // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
   // ?from= 预填发布页）。提示里 Job 价格与 Service Fee 分开写、不合并
-  // 成一个金额（ADR 0004）。
+  // 成一个金额（ADR 0004）。网关还没退时用 processing 变体（#1876），
+  // 不在钱没退全时说「has been refunded」（#1852）。
   "requester.jobDetail.republish.hint":
     "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.hintProcessing":
+    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。

@@ -29,6 +29,13 @@ import {
   createRequesterMarkCommands,
   type RequesterMarkCommands,
 } from "./marketplace/requester-marks";
+import {
+  createWorkerBanCommands,
+  isWorkerBanError,
+  WorkerBanError,
+  type WorkerBanCommands,
+  type WorkerBanWriteResult,
+} from "./marketplace/worker-ban";
 
 export type { MarketplaceDeps, PhotoUpload } from "./marketplace/context";
 export type {
@@ -49,6 +56,7 @@ export {
 } from "./marketplace/jobs";
 export { isNothingToPayError, NothingToPayError } from "./marketplace/payouts";
 export { RequesterMarkWorkerNotFoundError } from "./marketplace/requester-marks";
+export { isWorkerBanError, WorkerBanError } from "./marketplace/worker-ban";
 export type {
   AcceptanceCommands,
   AdvanceCommands,
@@ -59,6 +67,8 @@ export type {
   RecoveryCommands,
   RecoverySummary,
   RequesterMarkCommands,
+  WorkerBanCommands,
+  WorkerBanWriteResult,
 };
 
 /** Marketplace Core 的全部命令：各业务模块命令接口的组合（#466）。 */
@@ -70,7 +80,8 @@ export interface Marketplace
     AdvanceCommands,
     PayoutCommands,
     RecoveryCommands,
-    RequesterMarkCommands {}
+    RequesterMarkCommands,
+    WorkerBanCommands {}
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   const ctx = createMarketplaceContext(deps);
@@ -83,5 +94,6 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     ...createPayoutCommands(ctx),
     ...createRecoveryActionCommands(ctx),
     ...createRequesterMarkCommands(ctx),
+    ...createWorkerBanCommands(ctx),
   };
 }

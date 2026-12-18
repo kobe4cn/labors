@@ -258,6 +258,81 @@ describe("parseStripeEvent：succeeded / failed 带出 Stripe Customer（#1400�
   );
 });
 
+describe("parseStripeEvent：topUpId 的带出（#1986）", () => {
+  // metadata 带 topUpId 的意图是 Top-up 的补付（ADR 0018），路由按它
+  // 分派到 Top-up 的推进（#1987）。三种事件都要带：Top-up 到账是
+  // succeeded，作废未付是 canceled / payment_failed（离线扣款才会有
+  // payment_failed；在线的 Top-up 被拒不判失败）。
+  it.each([
+    { type: "payment_intent.succeeded", kind: "succeeded" },
+    { type: "payment_intent.canceled", kind: "failed" },
+  ])(
+    "$type 的 metadata 带 topUpId → $kind，带出 topUpId",
+    ({ type, kind }) => {
+      const { body, signature } = signedEvent(
+        intentEvent(type, {
+          metadata: { jobId: "job-860", topUpId: "topup-1986" },
+        }),
+      );
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+        kind,
+        jobId: "job-860",
+        paymentIntentId: "pi_860",
+        topUpId: "topup-1986",
+      });
+    },
+  );
+
+  it("payment_intent.payment_failed 带 customer 与 topUpId → failed，两者都带出", () => {
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.payment_failed", {
+        customer: "cus_x",
+        metadata: { jobId: "job-860", topUpId: "topup-1986" },
+      }),
+    );
+    expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+      kind: "failed",
+      jobId: "job-860",
+      paymentIntentId: "pi_860",
+      customer: "cus_x",
+      topUpId: "topup-1986",
+    });
+  });
+
+  // 首次付款的意图 metadata 没有 topUpId：解析结果不出现这个键
+  it("metadata 只有 jobId → 不带 topUpId", () => {
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.succeeded"),
+    );
+    expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+      kind: "succeeded",
+      jobId: "job-860",
+      paymentIntentId: "pi_860",
+    });
+  });
+
+  // 每一种「不是非空字符串」的取值：只省略 topUpId，事件不判 ignored
+  //（jobId 还在，推进照常）。
+  it.each([
+    { label: "空串", value: "" },
+    ...nonStrings,
+  ])(
+    "metadata.topUpId 是「$label」（不是非空字符串）→ 省略 topUpId，事件照常解析",
+    ({ value }) => {
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.succeeded", {
+          metadata: { jobId: "job-860", topUpId: value },
+        }),
+      );
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+        kind: "succeeded",
+        jobId: "job-860",
+        paymentIntentId: "pi_860",
+      });
+    },
+  );
+});
+
 describe("parseStripeEvent：metadata.jobId 与 PaymentIntent id 的判型", () => {
   it("没有 metadata 键、metadata 是 null、jobId 是空串 → ignored", () => {
     for (const metadata of [undefined, null, { jobId: "" }, {}]) {

@@ -15,6 +15,7 @@ import {
   type Lang,
   type MessageKey,
 } from "./index";
+import { ZH_CN_TERM_ALLOWLIST } from "./terms";
 
 describe("i18n 字典", () => {
   // 遍历 SUPPORTED_LANGS 里每种非英文语言（#504）：以后加新语言时
@@ -190,15 +191,22 @@ describe("i18n 字典", () => {
   // #1168（术语统一 1/5）：Requester 字典的 zh-CN 值不再出现「译成中文」
   // 栏的英文术语；Dispute、Variation、Call-out Fee、Organization 等保留的
   // 专有词不匹配。键前缀覆盖 requester.ts 与其他字典里 requester. 开头的键。
+  // terms.ts 的允许清单（(key, term) 成对、带理由）按对放行：命中的词
+  // 减去放行的词之后必须为空——同 key 的其他术语照常报。
   it("Requester 字典的 zh-CN 值不含 Job / Worker / Requester / Operator / Assignment（#1168）", () => {
     const scoped = Object.entries(dictionaries["zh-CN"]).filter(([key]) =>
       key.startsWith("requester."),
     );
     expect(scoped.length).toBeGreaterThan(0);
     for (const [key, message] of scoped) {
-      expect(message, `${key} 仍含英文术语`).not.toMatch(
-        /Job|Worker|Requester|Operator|Assignment/,
+      const hits = new Set(
+        message.match(/Job|Worker|Requester|Operator|Assignment/g) ?? [],
       );
+      const allowed = new Set(
+        ZH_CN_TERM_ALLOWLIST.filter((a) => a.key === key).map((a) => a.term),
+      );
+      const remaining = [...hits].filter((term) => !allowed.has(term));
+      expect(remaining, `${key} 仍含英文术语`).toEqual([]);
     }
   });
 
