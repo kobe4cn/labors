@@ -1557,6 +1557,75 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
       ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
     ).resolves.toMatchObject({ confirmedBy: "operator-2" });
   });
+
+  /**
+   * 数 store.confirmDispute 调用次数（#2104 验收补充）：四眼的快速检查
+   * 应拦在存储层之前，自确认时条件写入根本不该被发起。写法照上面
+   * racedClaims 的 Proxy 包装，confirmDispute 照常透传、只记次数。
+   */
+  function countConfirmDispute(
+    ctx: Awaited<ReturnType<typeof rejectedVerdictCtx>>,
+  ) {
+    let calls = 0;
+    const store = new Proxy(ctx.store, {
+      get(target, prop, receiver) {
+        if (prop === "confirmDispute") {
+          return async (...args: Parameters<typeof target.confirmDispute>) => {
+            calls += 1;
+            return target.confirmDispute(...args);
+          };
+        }
+        const value: unknown = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return {
+      claims: createWarrantyClaims({
+        clock: ctx.clock,
+        repo: ctx.repo,
+        store,
+        photos: ctx.photos,
+      }),
+      calls: () => calls,
+    };
+  }
+
+  it("自确认快速检查：提交人自己确认 refund 裁决抛 DisputeSelfConfirmationError，根本不调用 store.confirmDispute（#2104 验收补充）", async () => {
+    const ctx = await refundVerdictCtx();
+    const { claims, calls } = countConfirmDispute(ctx);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      claims.confirmDisputeVerdict("operator-1", ctx.raised.id),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+    // 快速检查拦在存储层之前：去掉快速检查这条会红——存储层四眼只拒
+    // 绝写入、不拦调用，confirmDispute 会被调一次再靠重读兜底
+    expect(calls()).toBe(0);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    // 被拒后 Dispute 不结案、Claim 状态不变
+    const dispute = await ctx.store.getDisputeByClaim(ctx.raised.id);
+    expect(dispute?.confirmedBy).toBeUndefined();
+    expect(dispute?.resolvedAt).toBeUndefined();
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+  });
+
+  it("自确认快速检查：提交人自己确认 reject 裁决同样抛 DisputeSelfConfirmationError，根本不调用 store.confirmDispute（#2104 验收补充）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const { claims, calls } = countConfirmDispute(ctx);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      claims.confirmDisputeVerdict("operator-1", ctx.raised.id),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+    expect(calls()).toBe(0);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    // 被拒后 Dispute 不结案（仍有提交时刻）、Claim 状态不变
+    const dispute = await ctx.store.getDisputeByClaim(ctx.raised.id);
+    expect(dispute?.submittedAt).not.toBeUndefined();
+    expect(dispute?.confirmedBy).toBeUndefined();
+    expect(dispute?.resolvedAt).toBeUndefined();
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+  });
 });
 
 describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () => {
