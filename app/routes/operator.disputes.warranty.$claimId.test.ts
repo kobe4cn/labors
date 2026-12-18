@@ -358,6 +358,7 @@ describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
       [
         "canConfirm",
         "claimId",
+        "confirmBlockedReason",
         "description",
         "lang",
         "selfSubmitted",
@@ -538,6 +539,7 @@ const VIEW = {
   },
   canConfirm: false,
   selfSubmitted: false,
+  confirmBlockedReason: null as "claimNotRefundable" | null,
 };
 
 function renderPage(
@@ -1557,6 +1559,135 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(before?.confirmedBy).toBeUndefined();
   });
 
+  // 提交人不明的旧记录（#2145）：loader 读到 submittedBy 为空的记录时
+  // canConfirm 必须 false（旧实现误判为 true，一点就进 core 的 403
+  // 错误页）；服务端门禁不变——直接 POST 仍是 403，账本与记录不动。
+  it("提交人不明的旧记录：loader 的 canConfirm false，POST 确认仍 403，账本与 Dispute 记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({
+      kind: "refund",
+      amount: "10.00",
+    });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const before = await disputeOf(claimId);
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    // loader 走同一条读路径：把读到的记录改成 submittedBy 为空。
+    const store = claimStore();
+    const getDisputeByClaim = store.getDisputeByClaim.bind(store);
+    const spy = vi
+      .spyOn(store, "getDisputeByClaim")
+      .mockImplementation(async (id) => {
+        const dispute = await getDisputeByClaim(id);
+        return dispute === undefined
+          ? dispute
+          : { ...dispute, submittedBy: undefined };
+      });
+
+    const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+
+    expect(data.canConfirm).toBe(false);
+    expect(data.selfSubmitted).toBe(false);
+    expect(data.confirmBlockedReason).toBeNull();
+    // 提交人 id 不进页面数据（本来就在服务端比较）。
+    expect(JSON.stringify(data)).not.toContain("operator-1");
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    // spy 复原后再比对记录：spied 读路径会剥掉 submittedBy，比对要在
+    // 原始记录上进行。
+    spy.mockRestore();
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+    expect(before?.confirmedBy).toBeUndefined();
+  });
+
+  // 退款裁决但 Claim 已不在可赔付状态（#2145）：loader 不出确认按钮、
+  // 下发 claimNotRefundable；服务端门禁不变——直接 POST 仍 409 冲突，
+  // 账本与 Dispute 记录不动。
+  it("退款裁决但 Claim 已 guaranteed：loader canConfirm false 且下发 claimNotRefundable，POST 确认仍 409，账本与 Dispute 记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({
+      kind: "refund",
+      amount: "10.00",
+    });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const store = claimStore();
+    const get = store.get.bind(store);
+    vi.spyOn(store, "get").mockImplementation(async (id) => {
+      const claim = await get(id);
+      return claim === undefined
+        ? claim
+        : { ...claim, status: "guaranteed" as const };
+    });
+
+    const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+
+    expect(data.canConfirm).toBe(false);
+    expect(data.selfSubmitted).toBe(false);
+    expect(data.confirmBlockedReason).toBe("claimNotRefundable");
+    // 原始 Claim 状态值不进页面数据（状态文案的 label 除外，那是给
+    // 页面显示的）。
+    expect(JSON.stringify(data)).not.toContain("guaranteed");
+
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const result = await route.action(
+      actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(result).toMatchObject({ data: { error: "conflict" } });
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  // 驳回裁决的四眼原则（#2145）：reject 不走 Claim 状态检查，403 直接
+  // 来自四眼原则；提交人本人确认被拒且无副作用。
+  it("驳回裁决由提交人本人 POST 确认：403（四眼原则），账本与 Dispute 记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await loginExisting("operator-1");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+    expect(before?.confirmedBy).toBeUndefined();
+  });
+
+  // Claim 不可达（#2145）：action 预检走 getDisputeByClaim（不动），
+  // core 的 confirmDisputeVerdict 再 get 时读不到，抛
+  // WarrantyClaimAccessError，路由映射 404——不是 500。
+  it("Claim 不可达（WarrantyClaimAccessError）POST 确认：404，账本与 Dispute 记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({
+      kind: "refund",
+      amount: "10.00",
+    });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+    vi.spyOn(claimStore(), "get").mockResolvedValue(undefined);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(404);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+    expect(before?.confirmedBy).toBeUndefined();
+  });
+
   it("已结案后另一位财务再确认：409 冲突，账本与 Dispute 记录不变", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
@@ -1856,6 +1987,49 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     expect(confirmForms(html)).toHaveLength(0);
     const other = renderPage({ verdict: AWAITING, canConfirm: true });
     expect(text(other)).not.toContain("must be confirmed by another finance operator");
+  });
+
+  // 确认不了的原因说明（#2145）：退款裁决的 Claim 已不在可赔付状态时，
+  // 出这一行说明而不是没有出路的确认按钮；优先于 selfSubmitted 提示，
+  // 两个原因同时成立时只显示挡住确认的那条（与 core 判定顺序一致）。
+  it("confirmBlockedReason：出 claimNotRefundable 说明（唯一）、没有确认按钮，selfSubmitted 提示被它压住", () => {
+    const html = renderPage({
+      verdict: AWAITING,
+      confirmBlockedReason: "claimNotRefundable",
+    });
+    verdictBlock(html);
+    // 按元素断言存在且唯一：说明是唯一的那个 muted <p>。撇号在静态
+    // HTML 里是转义后的 &#x27;（React 转义，不经过 text() 反转义）。
+    const notes = [
+      ...html.matchAll(
+        /<p class="text-sm text-muted-foreground">([^<]*)<\/p>/g,
+      ),
+    ].map((match) => match[1]);
+    expect(notes).toEqual([
+      "This refund verdict can&#x27;t be confirmed: the claim is no longer refused or timed out (e.g. already guaranteed or reassigned).",
+    ]);
+    expect(confirmForms(html)).toHaveLength(0);
+    expect(html).not.toContain("Confirm ruling");
+    const both = renderPage({
+      verdict: AWAITING,
+      selfSubmitted: true,
+      confirmBlockedReason: "claimNotRefundable",
+    });
+    expect(text(both)).not.toContain(
+      "must be confirmed by another finance operator",
+    );
+  });
+
+  it("zh-CN：claimNotRefundable 说明用中文", () => {
+    const html = renderPage({
+      lang: "zh-CN",
+      verdict: AWAITING,
+      confirmBlockedReason: "claimNotRefundable",
+    });
+    expect(text(html)).toContain(
+      "这张退款裁决无法确认：返修申请已不在拒绝或超时状态（例如已由平台兜底赔付或已另派）。",
+    );
+    expect(confirmForms(html)).toHaveLength(0);
   });
 
   it("确认返回 409：待财务确认 / 已结案时也出冲突提示（不随按钮收起）", () => {

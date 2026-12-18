@@ -7,10 +7,11 @@
 // 这里按语言拼好，日期保持原始值（Date），由路由 loader 格式化（写法同
 // app/operator/dispute-evidence.ts）。
 import { t, type Lang, type MessageKey } from "../i18n";
-import type { UserRepository } from "../core/ports/user";
+import type { OperatorPermission, UserRepository } from "../core/ports/user";
 import type {
   WarrantyClaim,
   WarrantyClaims,
+  WarrantyClaimStatus,
   WarrantyClaimStore,
   WarrantyDispute,
   WarrantyDisputeVerdictKind,
@@ -67,6 +68,11 @@ export interface WarrantyDisputeEvidenceView {
   raisedAt: Date;
   /** 裁决状态区块（#2106）。 */
   verdict: WarrantyDisputeVerdictView;
+  /**
+   * Claim 的原始状态（#2145）：只给 loader 算确认入口用，不下发到
+   * 页面——页面只拿 confirmabilityOf 的结论（布尔与一个枚举值）。
+   */
+  claimStatus: WarrantyClaimStatus;
 }
 
 /**
@@ -132,6 +138,57 @@ export function warrantyDisputeEvidenceView(
     photoRefs: [...dispute.photoRefs],
     raisedAt: dispute.raisedAt,
     verdict: verdictOf(dispute),
+    claimStatus: claim.status,
+  };
+}
+
+/**
+ * 「确认裁决」被挡住的原因（#2145）：只把枚举值下发给页面，原始 Claim
+ * 状态与提交人 id 留在服务端。
+ */
+export type WarrantyConfirmBlockedReason = "claimNotRefundable";
+
+/** confirmabilityOf 的结论：页面据此出按钮与说明。 */
+export interface WarrantyVerdictConfirmability {
+  canConfirm: boolean;
+  selfSubmitted: boolean;
+  blockedReason: WarrantyConfirmBlockedReason | null;
+}
+
+/**
+ * 证据页的确认入口（#2145）：与 core confirmDisputeVerdict 的判定顺序
+ * 一致——退款裁决先看 Claim 是否仍在 refused / timedOut（409），再看
+ * 四眼原则（403，提交人不明的旧记录 fail-closed 同拒）——所以财务看到
+ * 的原因就是真正挡住确认的那一条。可赔付状态只有 refused / timedOut：
+ * guaranteed（已兜底赔付）与 reassigned（已另派）都说明这张退款裁决
+ * 永远确认不了，出 claimNotRefundable 说明而不是没有出路的按钮；
+ * claimNotRefundable 不要求提交人身份（普通运营也能看到裁决停着的
+ * 原因，#2145 决定 2），但 canConfirm 的其余条件不变。
+ */
+export function confirmabilityOf(input: {
+  verdict: WarrantyDisputeVerdictView;
+  claimStatus: WarrantyClaimStatus;
+  viewerId: string;
+  viewerPermission: OperatorPermission | undefined;
+}): WarrantyVerdictConfirmability {
+  const awaiting = input.verdict.status === "awaitingConfirmation";
+  const submittedBy = input.verdict.submittedBy;
+  const claimNotRefundable =
+    awaiting &&
+    input.verdict.kind === "refund" &&
+    input.claimStatus !== "refused" &&
+    input.claimStatus !== "timedOut";
+  const selfSubmitted =
+    awaiting && submittedBy !== undefined && submittedBy === input.viewerId;
+  return {
+    canConfirm:
+      awaiting &&
+      submittedBy !== undefined &&
+      submittedBy !== input.viewerId &&
+      input.viewerPermission === "finance" &&
+      !claimNotRefundable,
+    selfSubmitted,
+    blockedReason: claimNotRefundable ? "claimNotRefundable" : null,
   };
 }
 
