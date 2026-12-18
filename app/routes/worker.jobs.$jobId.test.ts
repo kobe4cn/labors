@@ -960,6 +960,58 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
     ).toHaveLength(0);
   });
 
+  it("被 Ban 且缺 Credential（#1971）：loader 只下发 banned、missing 是 null；直接 POST 409 同码且不带 missing，Job 仍 open、无 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const target = await seedOpenJob(repo);
+    await repo.updateJob({ ...target, requiredCredentials: ["electrician"] });
+    await repo.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+      at: new Date("2027-01-09T08:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // loader：页面请求与 .data 请求同价（#483 起的口径）。
+    for (const url of [
+      `http://x/worker/jobs/${target.id}`,
+      `http://x/worker/jobs/${target.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: target.id },
+        context: {},
+      } as Route.LoaderArgs)) as Record<string, unknown>;
+      expect(result.grabBlocker).toBe("banned");
+      // missing 只属于 credentialMissing（#1971）：Ban 排首位后不下发
+      //（loader 把 undefined 转成 null；requiredCredentials 里仍列 Job
+      // 自己的要求，那不是 missing）。
+      expect(result.missing).toBe(null);
+    }
+
+    // 直接 POST（AC3）：409 同码，data 里没有 missing。
+    for (const args of [
+      actionArgs(target.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(target.id, cookie, GRAB_FORM),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: Record<string, unknown>;
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data).toEqual({ grabRejected: "banned" });
+    }
+    // 拒绝不留副作用：目标单仍 open、没有针对它的 Assignment。
+    const jobs = await repo.listJobs();
+    expect(jobs.find((row) => row.id === target.id)?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+    ).toHaveLength(0);
+  });
+
   it("可抢、没有任何原因：grabBlocker 与 missing 都是 null（页面渲染可点的抢单按钮）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -1388,9 +1440,9 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(await workerRouteState.repo!.listAssignments()).toHaveLength(1);
   });
 
-  // #1960：被 Ban 的 Worker 手动 Grab 被拒。命令层的 primaryGrabBlocker
-  // 暂不认 banned（排序在 #747 的下一张子票），拒绝由 Core grab 的快速
-  // 拒绝抛出、action 转 409：这条用例锁的是「命令层不吞掉 banned、
+  // #1960：被 Ban 的 Worker 手动 Grab 被拒。#1971 起 Ban 进了
+  // GRAB_BLOCKER_PRIORITY 首位，拒绝由命令层的事先评估（与详情页同一
+  // 套口径）抛出、action 转 409：这条用例锁的是「命令层不吞掉 banned、
   // 409 带原因码回到页面」这一段接线。
   it("被 Ban 的 Worker 抢单被拦（#1960）：页面请求与 .data 请求都返回 409 和 grabRejected: banned，Job 仍 open、无新 Assignment", async () => {
     const { detail, commitLogin } = await loadRoutes();

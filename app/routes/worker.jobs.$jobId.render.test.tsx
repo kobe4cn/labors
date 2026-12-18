@@ -578,6 +578,60 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
     expect(html).not.toContain("Already grabbed");
   });
 
+  // #1971：Ban 进了优先级表首位后的事先评估——Ban 与缺 Credential 同时
+  // 成立时只显示 Ban 的原因。先断言 Ban 提示元素唯一，再做否定断言
+  //（定位不到时否定断言会空过）。
+  it("banned（en）：按钮禁用、恰好一条 Ban 提示、无 form；不出现缺 Credential 的文案（只显示一个）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "banned",
+        requiredCredentials: [
+          { id: "electrician", name: "Licensed Electrician" },
+        ],
+      },
+      "en",
+    );
+
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<button"),
+    );
+    expect(alert).toContain(
+      "Your account has been banned from grabbing new jobs.",
+    );
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+    // 只显示一个原因：缺 Credential 的引导语与去申请链接都不在。
+    expect(html).not.toContain("You don&#x27;t have the credentials");
+    expect(html).not.toContain("Apply for credentials");
+    expect(html).not.toContain("Already grabbed");
+  });
+
+  it("banned（zh-CN）：按钮禁用、恰好一条 Ban 提示、无 form；不出现缺 Credential 的文案", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "banned",
+        requiredCredentials: [{ id: "electrician", name: "持牌电工" }],
+      },
+      "zh-CN",
+    );
+
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<button"),
+    );
+    expect(alert).toContain("你的账号已被平台暂停接单。");
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("你没有这张单要求的资质");
+    expect(html).not.toContain("去申请资质");
+    expect(html).not.toContain("已被抢走");
+  });
+
   it("credentialMissing（zh-CN）：alert 列缺少项名称 + 去申请链接，按钮禁用、无 form（#501 的事先评估版）", () => {
     const html = renderDetail(
       {

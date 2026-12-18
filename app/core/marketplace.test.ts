@@ -5249,8 +5249,8 @@ describe("grab 按 Reliability 拦截（#898）", () => {
 
 // #747 / #1960：被 Ban 的 Worker 手动 Grab 被拒（原因码 banned）。
 // 生效与否用 activeBanFor 按读取时刻的 clock.now() 判断：到期即失效，
-// 不需要定时任务。原因排序与「已有 Assignment 照常」在 #747 的下一张
-// 子票；这里只锁 grab 入口的快速拒绝。
+// 不需要定时任务。原因排序（Ban 排在首位）与「已有 Assignment 照常」
+// 由 #1971 在本 describe 补齐。
 describe("grab 按 Ban 拦截（#1960）", () => {
   // banWorker 对不存在的用户抛错（#1937），Ban 用例必须先 createUser。
   // 每个 it 都有独立的 setup()，固定手机号不会跨用例撞唯一约束。
@@ -5338,6 +5338,101 @@ describe("grab 按 Ban 拦截（#1960）", () => {
     await expect(marketplace.grabBlockersFor("w1", job.id)).resolves.toEqual({
       codes: [],
     });
+  });
+
+  // #1971（#1493 决定 4）：Ban 只拦新 Grab，不溯及已有 Assignment——
+  // Grab 之后再下 Ban，签到与提交完工照常走完。
+  it("Ban 之前 Grab 的 Assignment：Ban 之后照常签到、提交完工", async () => {
+    const { marketplace, repo, clock } = await setup();
+    const worker = await repo.createUser({
+      phone: "+64219600002",
+      role: "worker",
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const assignment = await marketplace.grab(worker.id, job.id);
+
+    // Grab 之后再下 Ban（不设到期）：已有 Assignment 不受影响。
+    await repo.banWorker({
+      workerId: worker.id,
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+      at: clock.now(),
+    });
+
+    // 签到时间规则（#1541）：拨到开放时刻再签到（写法照 #479 的用例）。
+    clock.set(checkInOpensAt(job.timeWindow));
+    const checkedIn = await marketplace.checkIn(worker.id, assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    const completed = await marketplace.submitCompletionEvidence(
+      worker.id,
+      assignment.id,
+      {
+        photos: [
+          withCapture("after-photo-bytes-1"),
+          withCapture("after-photo-bytes-2"),
+        ],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+    expect(completed.status).toBe("evidenceSubmitted");
+  });
+
+  // #1971（AC：Ban 和暂停期同时成立时报 banned）：暂停照 #898 的口径
+  // 造（7 天内放弃 3 次，light 档），再下 Ban 让两种原因同时成立。
+  // marketplace.grab 的快速拒绝先查 Ban（占单原子段的判定顺序不动），
+  // 事先评估的 codes 按 GRAB_BLOCKER_PRIORITY 排——banned 在 suspended
+  // 之前。
+  it("Ban 与暂停期同时成立：grab 报 banned，grabBlockersFor 的 codes 是 [banned, suspended]，不发 jobGrabbed 通知", async () => {
+    const { marketplace, repo, clock, notifier } = await setup();
+    const worker = await repo.createUser({
+      phone: "+64219600003",
+      role: "worker",
+    });
+    // 7 天内放弃 3 次（开工前恰 24 小时，light）：触发 Reliability 暂停。
+    for (let i = 0; i < 3; i += 1) {
+      const suspensionJob = await marketplace.publishJob(publishInput("r1"));
+      const suspensionAssignment = await marketplace.grab(
+        worker.id,
+        suspensionJob.id,
+      );
+      await marketplace.abandon(worker.id, suspensionAssignment.id);
+    }
+    // 暂停成立后再下 Ban：两种原因同时存在。
+    await repo.banWorker({
+      workerId: worker.id,
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+      at: clock.now(),
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    notifier.items.length = 0;
+
+    const rejection = await marketplace.grab(worker.id, job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("banned");
+    }
+    await expect(
+      marketplace.grabBlockersFor(worker.id, job.id),
+    ).resolves.toEqual({ codes: ["banned", "suspended"] });
+    // 被拒不发 jobGrabbed。
+    expect(
+      notifier.items.filter((n) => n.event.kind === "jobGrabbed"),
+    ).toEqual([]);
+    // 拒绝不留副作用：Job 仍 open、没有新 Assignment。
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+    ).toHaveLength(0);
   });
 });
 
