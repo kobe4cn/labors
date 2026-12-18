@@ -646,3 +646,93 @@ describe("parseBanExpiresAt（纯函数）", () => {
     expect(() => parseBanExpiresAt(expiresAt, NOW)).toThrow(WorkerBanError);
   });
 });
+
+describe("activeBanOf", () => {
+  const EXPIRES = new Date(NOW.getTime() + 60_000);
+
+  async function ban(
+    workerBan: ReturnType<typeof setup>["workerBan"],
+    reason: string,
+    expiresAt: Date | null,
+  ) {
+    await workerBan.banWorker({ workerId: "worker-1", operatorId: "operator-1", reason, expiresAt });
+  }
+
+  it("从未 Ban：返回 null", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    expect(await workerBan.activeBanOf("worker-1")).toBeNull();
+  });
+
+  it("生效中：返回理由、到期时刻、下 Ban 时刻与操作人的完整值", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo);
+    await ban(workerBan, REASON, EXPIRES);
+    expect(await workerBan.activeBanOf("worker-1")).toEqual({
+      reason: REASON,
+      expiresAt: EXPIRES,
+      bannedAt: NOW,
+      operatorId: "operator-1",
+    });
+  });
+
+  it("只返回该 Worker 自己的 Ban：别的 Worker 被 Ban 不影响", async () => {
+    const { repo, workerBan } = setup();
+    await seedWorker(repo, "worker-1", "+64210000002");
+    await seedWorker(repo, "worker-2", "+64210000003");
+    await workerBan.banWorker({
+      workerId: "worker-2",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: null,
+    });
+    expect(await workerBan.activeBanOf("worker-1")).toBeNull();
+    expect(await workerBan.activeBanOf("worker-2")).toMatchObject({ reason: REASON });
+  });
+
+  it("不设到期：expiresAt 为 null，时钟走多久都仍生效", async () => {
+    const { clock, repo, workerBan } = setup();
+    await seedWorker(repo);
+    await ban(workerBan, REASON, null);
+    clock.advance(365 * 24 * 60 * 60_000);
+    const active = await workerBan.activeBanOf("worker-1");
+    expect(active).toMatchObject({ reason: REASON, expiresAt: null });
+  });
+
+  it("到期前 1ms 仍生效；恰好到期（now = expiresAt）返回 null；之后仍为 null", async () => {
+    const { clock, repo, workerBan } = setup();
+    await seedWorker(repo);
+    await ban(workerBan, REASON, EXPIRES);
+
+    clock.set(new Date(EXPIRES.getTime() - 1));
+    expect(await workerBan.activeBanOf("worker-1")).toMatchObject({ reason: REASON });
+
+    clock.set(EXPIRES);
+    expect(await workerBan.activeBanOf("worker-1")).toBeNull();
+
+    clock.advance(1);
+    expect(await workerBan.activeBanOf("worker-1")).toBeNull();
+  });
+
+  it("解除后返回 null；解除后再 Ban 返回新理由与新到期", async () => {
+    const { clock, repo, workerBan } = setup();
+    await seedWorker(repo);
+    await ban(workerBan, REASON, EXPIRES);
+    await workerBan.unbanWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Appeal accepted",
+    });
+    expect(await workerBan.activeBanOf("worker-1")).toBeNull();
+
+    clock.advance(1_000);
+    const secondExpires = new Date(NOW.getTime() + 120_000);
+    await ban(workerBan, "Second offence", secondExpires);
+    expect(await workerBan.activeBanOf("worker-1")).toEqual({
+      reason: "Second offence",
+      expiresAt: secondExpires,
+      bannedAt: new Date(NOW.getTime() + 1_000),
+      operatorId: "operator-1",
+    });
+  });
+});
