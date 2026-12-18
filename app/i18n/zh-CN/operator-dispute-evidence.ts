@@ -68,11 +68,24 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.form.preview.base": "拆分基数",
   "operator.disputeEvidence.form.preview.worker": "工人得到",
   "operator.disputeEvidence.form.preview.requester": "退给发单方",
+  // 「恶意发起」勾选框与理由框（#1323，GLOSSARY「Bad-faith Flag」）：只
+  // 随资金类裁决出现；理由只作审计记录，不展示给工人和发单方（#439 只
+  // 做中性提示）。术语按译名表：Worker 译「工人」、Requester 译「发单方」。
+  "operator.disputeEvidence.form.badFaith.label": "标记恶意发起",
+  "operator.disputeEvidence.form.badFaith.help":
+    "给这单的发单方记一条恶意发起标记。理由只作审计记录，不展示给工人和发单方。",
+  "operator.disputeEvidence.form.badFaith.reason": "恶意发起理由",
+  "operator.disputeEvidence.form.badFaith.reasonHelp":
+    "纯文本，最多 500 字，不能含制表符或换行。",
   "operator.disputeEvidence.form.submit": "提交裁决",
   "operator.disputeEvidence.form.saving": "提交中",
   "operator.disputeEvidence.form.error.invalid_kind": "请选择一种裁决。",
   "operator.disputeEvidence.form.error.invalid_percent":
     "工人份额请填大于 0、小于 100 的百分比，最多两位小数。",
+  "operator.disputeEvidence.form.error.badFaithReasonRequired":
+    "勾选了恶意发起就必须填写理由。",
+  "operator.disputeEvidence.form.error.badFaithReasonInvalid":
+    "理由包含不允许的字符或过长。",
   "operator.disputeEvidence.form.error.conflict":
     "这单 Dispute 已有裁决、或已不在 Dispute 中，请刷新页面查看最新状态。",
   "operator.disputeEvidence.confirm.submit": "确认裁决",
