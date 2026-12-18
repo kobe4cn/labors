@@ -2955,8 +2955,10 @@ export default function RequesterJobDetailPage() {
             {t(lang, "requester.jobDetail.rejections.title")}
           </h2>
           <ol className="mt-3 list-decimal space-y-5 pl-5">
-            {rejections.map((rejection) => (
-              <li key={rejection.rejectedAtText + rejection.reason}>
+            {/* 打回记录只追加、不重排，用下标作 key：同一分钟内用同一条理由
+                打回两次时，时间串 + 理由会撞 key（#2163 浏览器验收）。 */}
+            {rejections.map((rejection, index) => (
+              <li key={index}>
                 <h3 className="text-sm font-medium">
                   {t(lang, "requester.jobDetail.rejections.rejectedAtPrefix")}
                   {rejection.rejectedAtText}
