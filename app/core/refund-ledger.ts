@@ -1,0 +1,58 @@
+import type { Cents } from "./money";
+import type { GatewayRefundEventRecord } from "./ports";
+
+/**
+ * 每笔 PaymentIntent 的已退金额口径（#2129，#1996 拆 4/6）。退款派发的
+ * 原路径封顶、getJobFundingSources 的 refunded（InMemory 与 PG）共用这一
+ * 份；PG 那边按同一口径查出数据后也调这里，靠契约测试对齐。
+ *
+ * 已退 = 落库记录（gateway_refunds 与 gateway_refund_parts 的金额合计），
+ * 再按 gateway_refund_events 调整，结果下限 0：
+ * - 加上网关外退款：origin 为 external、状态不是 failed / canceled、退款号
+ *   也不是任何落库记录的 reference 的事件。#2093 手工登记过的网关外退款
+ *   已经在 gateway_refunds 里（reference 就是退款号），同一笔钱只计一次。
+ * - 减去失败的落库退款：状态为 failed / canceled、退款号是落库记录
+ *   reference 的事件——平台发起或已登记的退款后来失败了，钱回到了
+ *   PaymentIntent 上。落库记录本身不删，派发规则照旧按它跳过那条分录
+ *   （人的决定：refund.failed 回扣、不自动重新派发）。
+ *
+ * origin 为 platform、状态正常的事件一律不计：它的钱已经在落库记录里；
+ * webhook 可能比 recordGatewayRefund 先到，按 origin 判断就不会重复计。
+ * 没落库的 platform 失败事件也不减（本来就没计入）。
+ *
+ * isRecordedReference 由调用方给：派发规则与 InMemory 从读出来的落库记录
+ * 收集 reference 集合，PG 在查事件的同一条 SQL 里用 EXISTS 判断。
+ */
+export function refundedByIntent(
+  recorded: Iterable<{ paymentIntentId: string; amount: Cents }>,
+  events: Iterable<
+    Pick<
+      GatewayRefundEventRecord,
+      "refundId" | "paymentIntentId" | "amount" | "origin" | "status"
+    >
+  >,
+  isRecordedReference: (refundId: string) => boolean,
+): Map<string, Cents> {
+  const totals = new Map<string, Cents>();
+  const add = (paymentIntentId: string, amount: Cents) => {
+    totals.set(paymentIntentId, (totals.get(paymentIntentId) ?? 0) + amount);
+  };
+  for (const record of recorded) {
+    add(record.paymentIntentId, record.amount);
+  }
+  for (const event of events) {
+    const failed = event.status === "failed" || event.status === "canceled";
+    const isRecorded = isRecordedReference(event.refundId);
+    if (failed && isRecorded) {
+      add(event.paymentIntentId, -event.amount);
+    } else if (!failed && !isRecorded && event.origin === "external") {
+      add(event.paymentIntentId, event.amount);
+    }
+  }
+  for (const [paymentIntentId, amount] of totals) {
+    if (amount < 0) {
+      totals.set(paymentIntentId, 0);
+    }
+  }
+  return totals;
+}

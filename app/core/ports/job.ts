@@ -251,7 +251,11 @@ export interface JobFundingSource {
    * updated_at，不另设列）；首次付款取付款记录的 createdAt。
    */
   effectiveAt: Date;
-  /** 已退的金额：gateway_refunds 与 gateway_refund_parts 记在这笔 PI 上的合计。 */
+  /**
+   * 已退的金额：gateway_refunds 与 gateway_refund_parts 记在这笔 PI 上的
+   * 合计，再按 gateway_refund_events 加上没登记的网关外退款、减去失败的
+   * 落库退款，下限 0（口径见 refund-ledger.ts，#2129）。
+   */
   refunded: Cents;
 }
 
