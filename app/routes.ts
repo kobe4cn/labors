@@ -79,6 +79,12 @@ export default [
     route("operator/jobs", "routes/operator.jobs.tsx"),
     // Job 详情页（#706，运营人工核对 2/3）：双方电话、当前 Worker、404。
     route("operator/jobs/:jobId", "routes/operator.jobs.$jobId.tsx"),
+    // 网关外退款登记页（#2094，退款对账 4/5）：财务 Operator 按 Stripe
+    // 退款号登记网关外退款，入口是详情页的财务专属链接。
+    route(
+      "operator/jobs/:jobId/refunds",
+      "routes/operator.jobs.$jobId.refunds.tsx",
+    ),
     // Dispute 列表页（#1210，Dispute 7a/10）：只读待处理清单，链接到
     // 证据页 /operator/disputes/:assignmentId（#1211，Dispute 7b/10，
     // 历史区块只读；裁决状态区块在下一张子票）。

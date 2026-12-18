@@ -9,7 +9,11 @@ import {
   isStripeSignatureError,
   parseStripeEvent,
 } from "./stripe-webhook.server";
-import { nonStrings } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  nonStrings,
+} from "../test/malicious-inputs";
 
 const SECRET = "whsec_单元测试";
 
@@ -517,6 +521,234 @@ describe("parseStripeEvent：succeeded 的金额取 amount_received（#1400）",
       ...SUCCEEDED,
       amount: value,
     });
+  });
+});
+
+/**
+ * 一个退款事件体（#2130）：Stripe Refund 对象的最小结构。overrides 里
+ * 点名的字段原样写进去（undefined 被 JSON.stringify 丢掉，即缺失形态）。
+ */
+const REFUND_CREATED_AT = 1_780_000_000;
+
+function refundEvent(
+  type: string,
+  overrides: {
+    id?: unknown;
+    paymentIntent?: unknown;
+    amount?: unknown;
+    status?: unknown;
+    metadata?: unknown;
+    created?: unknown;
+  } = {},
+): Record<string, unknown> {
+  return {
+    id: "evt_2130",
+    type,
+    created: "created" in overrides ? overrides.created : REFUND_CREATED_AT,
+    data: {
+      object: {
+        object: "refund",
+        id: "id" in overrides ? overrides.id : "re_2130",
+        payment_intent:
+          "paymentIntent" in overrides ? overrides.paymentIntent : "pi_2130",
+        amount: "amount" in overrides ? overrides.amount : 1_500,
+        status: "status" in overrides ? overrides.status : "succeeded",
+        metadata: "metadata" in overrides ? overrides.metadata : {},
+      },
+    },
+  };
+}
+
+function parseRefund(event: Record<string, unknown>) {
+  const { body, signature } = signedEvent(event);
+  return parseStripeEvent(body, signature, SECRET);
+}
+
+describe("parseStripeEvent：退款事件（#2130）", () => {
+  it("refund.created 不带 metadata.ledgerEntryId → refund，不带 ledgerEntryId，at 取 event.created", () => {
+    expect(parseRefund(refundEvent("refund.created"))).toEqual({
+      kind: "refund",
+      refundId: "re_2130",
+      paymentIntentId: "pi_2130",
+      amount: 1_500,
+      status: "succeeded",
+      at: new Date(REFUND_CREATED_AT * 1000),
+    });
+  });
+
+  it("metadata.ledgerEntryId 是非空字符串 → 带出 ledgerEntryId", () => {
+    expect(
+      parseRefund(
+        refundEvent("refund.updated", {
+          status: "pending",
+          metadata: { ledgerEntryId: "le-1" },
+        }),
+      ),
+    ).toEqual({
+      kind: "refund",
+      refundId: "re_2130",
+      paymentIntentId: "pi_2130",
+      amount: 1_500,
+      status: "pending",
+      ledgerEntryId: "le-1",
+      at: new Date(REFUND_CREATED_AT * 1000),
+    });
+  });
+
+  it.each(nonStrings.filter((c) => c.value !== undefined))(
+    "metadata.ledgerEntryId 不是字符串（$label）→ 不带 ledgerEntryId（按平台外记）",
+    ({ value }) => {
+      const parsed = parseRefund(
+        refundEvent("refund.created", { metadata: { ledgerEntryId: value } }),
+      );
+      expect(parsed).toMatchObject({ kind: "refund", refundId: "re_2130" });
+      expect(parsed).not.toHaveProperty("ledgerEntryId");
+    },
+  );
+
+  it.each(["failed", "canceled", "requires_action"] as const)(
+    "refund.failed / refund.updated 的 status 原样带出：%s",
+    (status) => {
+      expect(
+        parseRefund(refundEvent("refund.failed", { status })),
+      ).toMatchObject({ kind: "refund", status });
+    },
+  );
+
+  it("charge.refunded 等别的退款相关事件 → ignored", () => {
+    expect(parseRefund(refundEvent("charge.refunded"))).toEqual({
+      kind: "ignored",
+    });
+  });
+
+  it("退款事件不要求 metadata.jobId（退款对象上没有）", () => {
+    expect(parseRefund(refundEvent("refund.created"))).toMatchObject({
+      kind: "refund",
+    });
+  });
+});
+
+describe("parseStripeEvent：退款事件体逐字段判型（#2130）", () => {
+  const ignored = { kind: "ignored" };
+
+  describe("退款 id", () => {
+    it.each(nonStrings)("非字符串（$label）→ ignored", ({ value }) => {
+      expect(parseRefund(refundEvent("refund.created", { id: value }))).toEqual(
+        ignored,
+      );
+    });
+    it.each(emptyAndLong)("$label → ignored（裸值与 re_ 前缀后）", ({ value }) => {
+      expect(parseRefund(refundEvent("refund.created", { id: value }))).toEqual(
+        ignored,
+      );
+      expect(
+        parseRefund(refundEvent("refund.created", { id: `re_${value}` })),
+      ).toEqual(ignored);
+    });
+    it.each(controlChars)("$label → ignored（夹在 re_ 之后也挡）", ({ value }) => {
+      expect(
+        parseRefund(refundEvent("refund.created", { id: `re_${value}` })),
+      ).toEqual(ignored);
+      expect(
+        parseRefund(refundEvent("refund.created", { id: `re_a${value}b` })),
+      ).toEqual(ignored);
+    });
+    it("不以 re_ 开头（pyr_、ch_）→ ignored", () => {
+      for (const id of ["pyr_123", "ch_123", "RE_123"]) {
+        expect(parseRefund(refundEvent("refund.created", { id }))).toEqual(
+          ignored,
+        );
+      }
+    });
+  });
+
+  describe("payment_intent", () => {
+    it.each(nonStrings)("非字符串（$label）→ ignored", ({ value }) => {
+      expect(
+        parseRefund(refundEvent("refund.created", { paymentIntent: value })),
+      ).toEqual(ignored);
+    });
+    it("展开成对象（{ id: 'pi_…' }）也只认字符串 → ignored", () => {
+      expect(
+        parseRefund(
+          refundEvent("refund.created", { paymentIntent: { id: "pi_2130" } }),
+        ),
+      ).toEqual(ignored);
+    });
+    it.each(emptyAndLong)("$label → ignored（裸值与 pi_ 前缀后）", ({ value }) => {
+      expect(
+        parseRefund(refundEvent("refund.created", { paymentIntent: value })),
+      ).toEqual(ignored);
+      expect(
+        parseRefund(
+          refundEvent("refund.created", { paymentIntent: `pi_${value}` }),
+        ),
+      ).toEqual(ignored);
+    });
+    it.each(controlChars)("$label → ignored（夹在 pi_ 之后也挡）", ({ value }) => {
+      expect(
+        parseRefund(
+          refundEvent("refund.created", { paymentIntent: `pi_a${value}b` }),
+        ),
+      ).toEqual(ignored);
+    });
+  });
+
+  describe("amount", () => {
+    it.each([
+      { label: "0", value: 0 },
+      { label: "负数", value: -1 },
+      { label: "小数", value: 1.5 },
+      { label: "超出安全整数", value: 2 ** 53 },
+      { label: "数字字符串", value: "1500" },
+      // nonStrings 里的数字 42 本身是合法的正整数，不算恶意输入
+      ...nonStrings.filter((c) => typeof c.value !== "number"),
+    ])("$label → ignored", ({ value }) => {
+      expect(
+        parseRefund(refundEvent("refund.created", { amount: value })),
+      ).toEqual(ignored);
+    });
+  });
+
+  describe("status", () => {
+    it.each(nonStrings)("非字符串（$label）→ ignored", ({ value }) => {
+      expect(
+        parseRefund(refundEvent("refund.created", { status: value })),
+      ).toEqual(ignored);
+    });
+    it.each([...emptyAndLong, ...controlChars])("$label → ignored", ({ value }) => {
+      expect(
+        parseRefund(refundEvent("refund.created", { status: value })),
+      ).toEqual(ignored);
+    });
+    it("不在 GatewayRefundStatus 里（大小写不同、带空格、未知值）→ ignored", () => {
+      for (const status of ["Succeeded", " failed", "failed ", "refunded"]) {
+        expect(
+          parseRefund(refundEvent("refund.created", { status })),
+        ).toEqual(ignored);
+      }
+    });
+  });
+
+  describe("event.created", () => {
+    it.each([
+      { label: "0", value: 0 },
+      { label: "负数", value: -1 },
+      { label: "小数", value: 1.5 },
+      { label: "数字字符串", value: "1780000000" },
+      // nonStrings 里的数字 42 本身是合法的正整数，不算恶意输入
+      ...nonStrings.filter((c) => typeof c.value !== "number"),
+    ])("$label → ignored", ({ value }) => {
+      expect(
+        parseRefund(refundEvent("refund.created", { created: value })),
+      ).toEqual(ignored);
+    });
+  });
+
+  it("data.object 不是对象 → ignored", () => {
+    const event = refundEvent("refund.created");
+    event.data = { object: "re_2130" };
+    expect(parseRefund(event)).toEqual(ignored);
   });
 });
 

@@ -2601,6 +2601,117 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(refundedByIntent.get(topUpY.paymentIntentId)).toBe(1_262);
   });
 
+  // #2151 代理验收补充（#2130）：parts 上的退款失败，两条路径的封顶都把它加回来
+  async function splitRefundThenFailInitialPart() {
+    const ctx = await setup();
+    const paid = await publishPaid(ctx.marketplace, ctx.payments, "r1");
+    const topUpY = await applyPaidTopUp(
+      ctx.repo,
+      ctx.payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    // 拆分路径的分录：3_000 拆成 Y 1_262 + 首次付款 1_738，第一轮退完
+    const splitEntry = await appendRefundEntry(ctx.repo, paid.job.id, "r1", 3_000);
+    ctx.clock.advance(3_600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(
+      ctx.payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([
+      [topUpY.paymentIntentId, 1_262],
+      [paid.intentId, 1_738],
+    ]);
+    // 首次付款上那笔 parts 退款在网关上失败、钱回到 PI；webhook 落 failed
+    const failedReference = ctx.payments.refunds[1]!.reference;
+    expect(
+      (await ctx.repo.listGatewayRefundParts([paid.job.id])).map(
+        (part) => part.reference,
+      ),
+    ).toContain(failedReference);
+    ctx.payments.failRefund(failedReference);
+    await ctx.repo.recordGatewayRefundEvent({
+      refundId: failedReference,
+      paymentIntentId: paid.intentId,
+      amount: 1_738,
+      origin: "platform",
+      status: "failed",
+      at: ctx.clock.now(),
+    });
+    return {
+      ...ctx,
+      job: paid.job,
+      initialIntentId: paid.intentId,
+      splitEntry,
+    };
+  }
+
+  it("拆分路径上已落库的 parts 退款收到 failed 事件：这条分录不重退，同一 PI 后面拆分分录的可退余额把失败那笔加回来（#2130）", async () => {
+    const { clock, repo, payments, marketplace, job, initialIntentId, splitEntry } =
+      await splitRefundThenFailInitialPart();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 同样走拆分（产生在 Top-up 生效之后）：Y 已退满，首次付款可退
+    // 10_530 − 1_738 + 1_738 = 10_530；不加回的话只能退 8_792 并写差额
+    const laterEntry = await appendRefundEntry(repo, job.id, "r1", 10_530, clock.now());
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(
+      refundCalls.mock.calls.map(([input]) => [
+        input.paymentIntentId,
+        input.amount,
+        input.ledgerEntryId,
+      ]),
+    ).toEqual([[initialIntentId, 10_530, laterEntry.id]]);
+    expect(
+      refundCalls.mock.calls.some(([input]) => input.ledgerEntryId === splitEntry.id),
+    ).toBe(false);
+    expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+
+    // 再推一轮：失败那条仍不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+  });
+
+  it("原路径的封顶把 parts 上失败的退款加回来：退款号落在 gateway_refund_parts.reference 的 failed 事件同样计入（#2130）", async () => {
+    const { clock, repo, payments, marketplace, job, initialIntentId, splitEntry } =
+      await splitRefundThenFailInitialPart();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 原路径的分录（产生在 Top-up 生效之前）：只落在首次付款上，封顶
+    // 10_530 − 1_738 + 1_738 = 10_530，全额退、不写差额；不加回的话只退
+    // 8_792 并写差额
+    const beforeEntry = await appendRefundEntry(
+      repo,
+      job.id,
+      "r1",
+      10_530,
+      new Date(NOW.getTime() - 120_000),
+    );
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(refundCalls.mock.calls.map(([input]) => input)).toEqual([
+      {
+        paymentIntentId: initialIntentId,
+        amount: 10_530,
+        idempotencyKey: beforeEntry.id,
+        ledgerEntryId: beforeEntry.id,
+      },
+    ]);
+    expect(
+      refundCalls.mock.calls.some(([input]) => input.ledgerEntryId === splitEntry.id),
+    ).toBe(false);
+    expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+  });
+
   it("有 parts 的分录不再走原路径（防御）：来源集合里已经没有 Top-up 时也不调网关、不查付款记录（#2088）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");

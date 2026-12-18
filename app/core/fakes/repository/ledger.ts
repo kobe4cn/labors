@@ -12,6 +12,7 @@ import type {
   ExternalRefundRegistration,
   ExternalRefundRegistrationResult,
   GatewayRefundEventInput,
+  GatewayRefundEventWriteResult,
   GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
@@ -294,7 +295,7 @@ export class InMemoryLedgerStore
 
   async recordGatewayRefundEvent(
     input: GatewayRefundEventInput,
-  ): Promise<{ previousStatus: GatewayRefundStatus | undefined }> {
+  ): Promise<GatewayRefundEventWriteResult> {
     const existing = this.gatewayRefundEvents.get(input.refundId);
     // 首次写入：插入，origin / amount / payment_intent_id 落定后不再改
     if (!existing) {
@@ -307,7 +308,7 @@ export class InMemoryLedgerStore
         recordedAt: new Date(input.at),
         updatedAt: new Date(input.at),
       });
-      return { previousStatus: undefined };
+      return { previousStatus: undefined, status: input.status };
     }
     const previousStatus = existing.status;
     // failed / canceled 是终态：不再改回别的状态；事件时间早于已存
@@ -321,7 +322,7 @@ export class InMemoryLedgerStore
       existing.status = input.status;
       existing.updatedAt = new Date(input.at);
     }
-    return { previousStatus };
+    return { previousStatus, status: existing.status };
   }
 
   async listGatewayRefundEvents(): Promise<GatewayRefundEventRecord[]> {
@@ -402,6 +403,11 @@ export class InMemoryLedgerStore
           (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
           !this.hasGatewayRecord(entry.id),
       )
-      .map((entry) => ({ id: entry.id, amount: entry.amount, at: entry.at }));
+      .map((entry) => ({
+        id: entry.id,
+        amount: entry.amount,
+        at: entry.at,
+        memo: entry.memo,
+      }));
   }
 }

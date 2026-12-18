@@ -84,6 +84,9 @@ export interface RegistrableRefundEntry {
   id: string;
   amount: Cents;
   at: Date;
+  /** 账本分录的 memo 原文（#2094）：登记页要靠它区分退 Secured Amount
+   * 还是退 Service Fee 的分录，提示财务按分录逐条退款。 */
+  memo: string;
 }
 
 /**
@@ -104,6 +107,15 @@ export interface GatewayRefundEventInput {
   status: GatewayRefundStatus;
   /** 事件时间：首次写入落 recorded_at，之后再写落 updated_at（早于已存 updated_at 的不落）。 */
   at: Date;
+}
+
+/**
+ * recordGatewayRefundEvent 的结果：previousStatus 是写入前存储里的
+ * status（首次写入为 undefined），status 是写入后存储里的 status。
+ */
+export interface GatewayRefundEventWriteResult {
+  previousStatus: GatewayRefundStatus | undefined;
+  status: GatewayRefundStatus;
 }
 
 /** 已落库的退款事件：领域字段同 GatewayRefundEventInput，at 落成 recordedAt / updatedAt。 */
@@ -190,11 +202,13 @@ export interface LedgerRepository {
    * 一方拿到 previousStatus undefined，其余各方拿到写入前最近一次落定的
    * status。注意 previousStatus 不代表本次写入已生效：被终态或乱序守卫
    * 挡住时同样返回，调用方不能用「previousStatus !== 入参 status」判断
-   * 状态发生了迁移，要以 listGatewayRefundEvents 读到的为准。
+   * 状态发生了迁移，要以同时返回的 status（本次写入之后存储里的
+   * status，被守卫挡住时就是原值）为准（#2130）：同一事务里读出，不用
+   * 另查全表。
    */
   recordGatewayRefundEvent(
     input: GatewayRefundEventInput,
-  ): Promise<{ previousStatus: GatewayRefundStatus | undefined }>;
+  ): Promise<GatewayRefundEventWriteResult>;
   /**
    * 全部落库的退款事件（#1996）：#2129 的已退金额口径从这里读。
    * 顺序不作约定。
