@@ -715,6 +715,13 @@ export interface Commands {
   /** 某 Worker 的 Ban 历史审计，按发生顺序（seq）升序。 */
   workerBanHistory(workerId: unknown): Promise<WorkerBanEvent[]>;
   /**
+   * Worker 读自己当前生效的 Ban（#1504，#1493 Q5、Q6）：理由与到期时刻
+   * 只给本人看——Operator 写理由时就知道 Worker 会看到。不收 workerId
+   * 参数，只能查会话用户自己；没 Ban / 已解除 / 已到期返回 null。
+   * 只有 Worker 能调，其他角色 403。
+   */
+  myActiveBan(): Promise<ActiveBan | null>;
+  /**
    * 以下查询所有登录用户都可调；getJob / listOpenJobs 按查看者裁剪地址
    * （#164），getAssignment 按查看者裁剪定位、照片与备注（#167、#236，
    * 见 app/core/assignment-view.ts；Organization 单的 Member 完整，
@@ -1870,6 +1877,10 @@ export function commandsFor(
     async workerBanHistory(workerId) {
       denyIfNot("operator");
       return marketplace.workerBanHistory(workerId);
+    },
+    async myActiveBan() {
+      denyIfNot("worker");
+      return marketplace.activeBanOf(user.id);
     },
     async getJob(id) {
       const visible = await visibleJobAndAssignment(id);
