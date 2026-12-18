@@ -169,6 +169,9 @@ export interface DisputeRecord {
   /** Rework 指令的下达人与时刻（#548，#22 决定 2A：立即生效、不动钱）。 */
   reworkOrderedBy?: string;
   reworkOrderedAt?: Date;
+  /** Requester 交 Operator 终裁的下达人与时刻（#1349）：escalatedBy 是实际操作的用户。 */
+  escalatedBy?: string;
+  escalatedAt?: Date;
   /** 已提交的裁决（#22 人工决定 2A：general 和 finance 都能提交）；未提交时 undefined。 */
   verdictKind?: DisputeVerdictKind;
   /** 拆分比例（基点）；只有 verdictKind === "split" 时有值。 */
@@ -202,6 +205,13 @@ export interface DisputeVerdictConfirmation {
 export interface DisputeReworkOrder {
   reworkOrderedBy: string;
   reworkOrderedAt: Date;
+}
+
+/** 交终裁（escalate）的留痕（#1349）：只补写，同一个 Dispute 至多一次。 */
+export interface DisputeEscalation {
+  /** 实际操作的用户；以 Organization 名义操作时是 Member 的 user id（ADR 0007）。 */
+  escalatedBy: string;
+  escalatedAt: Date;
 }
 
 /**
@@ -544,6 +554,16 @@ export interface DisputeStore {
     order: DisputeReworkOrder,
   ): Promise<boolean>;
   /**
+   * 交终裁的留痕（#1349）：只有该 Assignment 的记录 escalated_at 还是
+   * 空时才写入并返回新值；已交过（同一个 Dispute 只能一次）或记录
+   * 不存在时返回 undefined，什么都不写。前置（本人、状态）由门面检查，
+   * 存储层只兜并发。
+   */
+  recordEscalation(
+    assignmentId: string,
+    escalation: DisputeEscalation,
+  ): Promise<DisputeRecord | undefined>;
+  /**
    * 财务确认 + 追加分录是一个原子操作：只有记录已提交
    *（submitted_at 非空）且未确认（confirmed_at 为空）时才写 confirm 并
    * 逐条插入 entries、返回新值；前置不满足或记录不存在时返回
@@ -706,6 +726,19 @@ export class InMemoryDisputeStore implements DisputeStore {
     return copyDisputeRecord(found);
   }
 
+  async recordEscalation(
+    assignmentId: string,
+    escalation: DisputeEscalation,
+  ): Promise<DisputeRecord | undefined> {
+    const found = this.find(assignmentId);
+    if (found === undefined || found.escalatedAt !== undefined) {
+      return undefined;
+    }
+    found.escalatedBy = escalation.escalatedBy;
+    found.escalatedAt = new Date(escalation.escalatedAt);
+    return copyDisputeRecord(found);
+  }
+
   async clearReworkOrder(
     assignmentId: string,
     order: DisputeReworkOrder,
@@ -842,6 +875,9 @@ function copyDisputeRecord(record: DisputeRecord): DisputeRecord {
     ...(record.reworkOrderedAt === undefined
       ? {}
       : { reworkOrderedAt: new Date(record.reworkOrderedAt) }),
+    ...(record.escalatedAt === undefined
+      ? {}
+      : { escalatedAt: new Date(record.escalatedAt) }),
     ...(record.submittedAt === undefined
       ? {}
       : { submittedAt: new Date(record.submittedAt) }),
@@ -937,13 +973,22 @@ export interface Disputes {
   orderRework(operatorId: string, assignmentId: string): Promise<DisputeRecord>;
   /**
    * 返工提交证据后，Requester 把单子交 Operator 终裁（#549）：Assignment
-   * 从 evidenceSubmitted 送回 disputed，沿用同一条 Dispute 记录（不新建、
-   * 不写任何字段），保留原 disputedAt。之后 Operator 只能提交资金类裁决
-   * （reworkOrderedAt 已设，store.orderRework 会拒绝）。
+   * 从 evidenceSubmitted 送回 disputed，沿用同一条 Dispute 记录（不新建），
+   * 保留原 disputedAt，并在记录上写下交终裁的留痕 escalatedAt /
+   * escalatedBy（#1349；escalatedBy 是实际操作的 actorId，以 Organization
+   * 名义操作时是 Member 的 user id）。转移成功后才写留痕（顺序反了会撞
+   * 72h 自动 Acceptance，留下「交过终裁」但单子没进 disputed 的错记录）；
+   * 写留痕撞上已交过（并发第二次）时静默跳过——状态已推进，留痕由先到的
+   * 那次持有。之后 Operator 只能提交资金类裁决（reworkOrderedAt 已设，
+   * store.orderRework 会拒绝）。
    * Assignment 不存在或非本单 Requester 抛 DisputeAccessError（同一个错，
    * 不暴露 id 是否存在，#803 审查）；其余前置不符抛 DisputeStateError。
    */
-  escalate(requesterId: string, assignmentId: string): Promise<Assignment>;
+  escalate(
+    requesterId: string,
+    assignmentId: string,
+    actorId: string,
+  ): Promise<Assignment>;
   /**
    * 财务确认已提交的资金类裁决：以 clock.now() 为 at 算出
    * disputeSettlementEntries 的分录，与确认留痕（confirmedBy /
@@ -1194,11 +1239,11 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       return next;
     },
 
-    async escalate(requesterId, assignmentId) {
+    async escalate(requesterId, assignmentId, actorId) {
       // 前置全部检查完才碰仓库：被挡下时不留任何写入。不调 ensure、
-      // 不新建记录（终裁沿用 Rework 时 ensure 建的那一条），也不写
-      // Dispute 记录的任何字段——「escalate 过」由 reworkOrderedAt 加
-      // Assignment 状态推断（多实例下只靠持久化状态，不在进程内记）。
+      // 不新建记录（终裁沿用 Rework 时 ensure 建的那一条）。「escalate
+      // 过」的权威留痕是记录上的 escalatedAt / escalatedBy（#1349），
+      // 读取端另有 #1294 的状态推断兜底（多实例下只靠持久化状态）。
       const assignment = await repo.getAssignment(assignmentId);
       // 不存在与非本人同一个错、放在状态检查之前（#803 审查）：别人的
       // 单不论处在什么状态，都只拿到 Access 错，拿不到状态信息。
@@ -1237,6 +1282,15 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           "assignment is no longer evidenceSubmitted",
         );
       }
+      // 先改状态再写留痕（#1349）：顺序反了会撞 72h 自动 Acceptance，留下
+      // 「交过终裁」但单子没进 disputed 的错记录。写留痕撞上已交过（并发
+      // 第二次，状态已由先到的那次推进）时返回 undefined，静默跳过——
+      // 不需要 orderRework 那样的撤回逻辑；写不进去（库故障）时读取端
+      // 仍有 #1294 的推断兜底。
+      await store.recordEscalation(assignmentId, {
+        escalatedBy: actorId,
+        escalatedAt: clock.now(),
+      });
       // Requester 主动送回 Dispute 也算一条进入路径（#1781）：通知双方
       await notifyDisputeEvent(deps.notifier, repo, assignment, "disputeOpened");
       return moved;

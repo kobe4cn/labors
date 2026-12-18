@@ -409,6 +409,73 @@ export function disputeStoreContract(
       expect(record?.reworkOrderedAt).toEqual(SUBMITTED_AT);
     });
 
+    it("recordEscalation：没有交过终裁时写入留痕，其余字段不变（#1349 验收标准 1）", async () => {
+      await store.create(newRecord("assignment-1"));
+      // 先下过 Rework（escalate 的前置），留痕照写
+      await store.orderRework("assignment-1", {
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      });
+      const next = await store.recordEscalation("assignment-1", {
+        escalatedBy: "requester-1",
+        escalatedAt: RESUBMITTED_AT,
+      });
+      expect(next).toEqual({
+        ...(await store.get("assignment-1")),
+        escalatedBy: "requester-1",
+        escalatedAt: RESUBMITTED_AT,
+      });
+      expect(await store.get("assignment-1")).toEqual(next);
+    });
+
+    it("recordEscalation：已交过终裁或记录不存在时返回 undefined，不改动（#1349 验收标准 1）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.recordEscalation("assignment-1", {
+        escalatedBy: "requester-1",
+        escalatedAt: RESUBMITTED_AT,
+      });
+      // 同一个 Dispute 只能交一次终裁（换一个人也不行）
+      expect(
+        await store.recordEscalation("assignment-1", {
+          escalatedBy: "requester-2",
+          escalatedAt: SUBMITTED_AT,
+        }),
+      ).toBeUndefined();
+      const kept = await store.get("assignment-1");
+      expect(kept?.escalatedBy).toBe("requester-1");
+      expect(kept?.escalatedAt).toEqual(RESUBMITTED_AT);
+
+      // 记录不存在
+      expect(
+        await store.recordEscalation("assignment-404", {
+          escalatedBy: "requester-1",
+          escalatedAt: RESUBMITTED_AT,
+        }),
+      ).toBeUndefined();
+    });
+
+    it("并发两次 recordEscalation：恰好一次成功，留痕只有一份（#1349 验收标准 1）", async () => {
+      await store.create(newRecord("assignment-1"));
+      const results = await Promise.allSettled([
+        store.recordEscalation("assignment-1", {
+          escalatedBy: "requester-1",
+          escalatedAt: RESUBMITTED_AT,
+        }),
+        store.recordEscalation("assignment-1", {
+          escalatedBy: "requester-2",
+          escalatedAt: RESUBMITTED_AT,
+        }),
+      ]);
+      expect(
+        results.filter((r) => r.status === "fulfilled" && r.value !== undefined),
+      ).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected")).toHaveLength(0);
+      // 留痕只有一份，落在先到的那个人名下
+      const record = await store.get("assignment-1");
+      expect(["requester-1", "requester-2"]).toContain(record?.escalatedBy);
+      expect(record?.escalatedAt).toEqual(RESUBMITTED_AT);
+    });
+
     it("confirmWithEntries：已提交且未确认时写确认留痕并原子追加账本分录", async () => {
       await store.create(newRecord("assignment-1"));
       await store.submitVerdict("assignment-1", {
