@@ -57,6 +57,7 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.status.rejectedByRequester": "被打回",
   "common.status.handedToOperator": "已转交运营裁决",
   "common.status.disputed": "Dispute 中",
+  "common.status.reworkPending": "返工待提交",
   "common.status.withdrawn": "已退出",
   "common.status.pendingPayment": "待付款",
   "common.status.paymentFailed": "支付失败",

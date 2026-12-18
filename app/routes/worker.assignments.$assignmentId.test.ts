@@ -893,7 +893,7 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
 // Dispute 再多「已转交运营裁决」。纯函数判定在
 // app/worker/assignment-timeline.test.ts，这里走 loader 断言真实数据。
 describe("/worker/assignments/:assignmentId loader：打回节点（#1174）", () => {
-  it("打回一次后 Worker 发起 Dispute：6 个节点，第 3 个是 Sent back done 带时间，没有转交运营裁决", async () => {
+  it("打回一次后 Worker 发起 Dispute：7 个节点，凭证之后是 Sent back done 带时间、In dispute current，没有转交运营裁决", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     // seedDisputedAssignment：打回一次后 Worker 自己 raiseDispute——
@@ -905,7 +905,7 @@ describe("/worker/assignments/:assignmentId loader：打回节点（#1174）", (
       assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
     )) as { timeline: TimelineData };
 
-    expect(result.timeline).toHaveLength(6);
+    expect(result.timeline).toHaveLength(7);
     // 先断言「被打回」存在且唯一，再做否定断言。
     const sentBack = result.timeline.filter(
       (item) => item.label === "Sent back",
@@ -918,18 +918,29 @@ describe("/worker/assignments/:assignmentId loader：打回节点（#1174）", (
     expect(result.timeline.map((item) => item.label)).not.toContain(
       "Referred to Operator for a decision",
     );
-    // 节点顺序：被打回插在凭证步之前，凭证步之后仍按原 5 节点。
+    // 节点顺序（#1288）：打回的是这一版凭证，被打回放在凭证之后，再是
+    //「Dispute 中」current，「已验收」upcoming。
     expect(result.timeline.map((item) => item.label)).toEqual([
       "Grabbed",
       "Checked in",
-      "Sent back",
       "Evidence submitted",
+      "Sent back",
+      "In dispute",
       "Accepted",
       "Paid out",
     ]);
+    expect(result.timeline.map((item) => item.state)).toEqual([
+      "done",
+      "done",
+      "done",
+      "done",
+      "current",
+      "upcoming",
+      "upcoming",
+    ]);
   });
 
-  it("打回两次直接进 Dispute：7 个节点，Sent back 之后是 Referred to Operator for a decision，都 done 带时间", async () => {
+  it("打回两次直接进 Dispute：8 个节点，凭证 → Sent back → Referred to Operator for a decision → In dispute current", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const disputed = await seedDisputedBySecondRejection(marketplace);
@@ -940,22 +951,21 @@ describe("/worker/assignments/:assignmentId loader：打回节点（#1174）", (
       assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
     )) as { timeline: TimelineData };
 
-    expect(result.timeline).toHaveLength(7);
+    expect(result.timeline).toHaveLength(8);
     expect(result.timeline.map((item) => item.label)).toEqual([
       "Grabbed",
       "Checked in",
+      "Evidence submitted",
       "Sent back",
       "Referred to Operator for a decision",
-      "Evidence submitted",
+      "In dispute",
       "Accepted",
       "Paid out",
     ]);
-    expect(result.timeline[2]!.state).toBe("done");
-    expect(result.timeline[3]!.state).toBe("done");
     // 第二次打回与 disputedAt 同一时刻（nextAfterRejection 用同一个 now）。
-    expect(result.timeline[2]!.time).toBe("10 Jan 2027, 9:00 pm");
     expect(result.timeline[3]!.time).toBe("10 Jan 2027, 9:00 pm");
-    // 原 5 个节点的 state 判法不变：disputed 的凭证步 done、「已验收」current。
+    expect(result.timeline[4]!.time).toBe("10 Jan 2027, 9:00 pm");
+    //「Dispute 中」是唯一的 current、不带时间，「已验收」upcoming。
     expect(result.timeline.map((item) => item.state)).toEqual([
       "done",
       "done",
@@ -964,7 +974,46 @@ describe("/worker/assignments/:assignmentId loader：打回节点（#1174）", (
       "done",
       "current",
       "upcoming",
+      "upcoming",
     ]);
+    expect(result.timeline[5]!.time).toBeUndefined();
+  });
+
+  it("打回一次（rejected）：7 个节点，凭证 done 带时间 → Sent back done 带时间 → Rework pending current", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    expect(rejected.status).toBe("rejected");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(rejected.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData };
+
+    expect(result.timeline).toHaveLength(7);
+    expect(result.timeline.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Sent back",
+      "Rework pending",
+      "Accepted",
+      "Paid out",
+    ]);
+    expect(result.timeline.map((item) => item.state)).toEqual([
+      "done",
+      "done",
+      "done",
+      "done",
+      "current",
+      "upcoming",
+      "upcoming",
+    ]);
+    // 凭证提交与打回都在 FakeClock 的同一时刻（奥克兰本地 21:00）：先后
+    // 不晚于，被打回排在凭证之后；返工待提交是 current、不带时间。
+    expect(result.timeline[2]!.time).toBe("10 Jan 2027, 9:00 pm");
+    expect(result.timeline[3]!.time).toBe("10 Jan 2027, 9:00 pm");
+    expect(result.timeline[4]!.time).toBeUndefined();
   });
 });
 
