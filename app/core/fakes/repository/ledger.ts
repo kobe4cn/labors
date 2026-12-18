@@ -11,9 +11,12 @@ import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type {
   ExternalRefundRegistration,
   ExternalRefundRegistrationResult,
+  GatewayRefundEventInput,
+  GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
+  GatewayRefundStatus,
   LedgerRepository,
   RegistrableRefundEntry,
 } from "../../ports";
@@ -274,6 +277,60 @@ export class InMemoryLedgerStore implements LedgerRepository {
     return [...this.gatewayRefundParts.values()].filter((record) =>
       ids.has(record.jobId),
     );
+  }
+
+  /** 退款事件（gateway_refund_events 的内存版，#1996），key 是退款号。 */
+  protected readonly gatewayRefundEvents = new Map<
+    string,
+    GatewayRefundEventRecord
+  >();
+
+  async recordGatewayRefundEvent(
+    input: GatewayRefundEventInput,
+  ): Promise<{ previousStatus: GatewayRefundStatus | undefined }> {
+    const existing = this.gatewayRefundEvents.get(input.refundId);
+    // 首次写入：插入，origin / amount / payment_intent_id 落定后不再改
+    if (!existing) {
+      this.gatewayRefundEvents.set(input.refundId, {
+        refundId: input.refundId,
+        paymentIntentId: input.paymentIntentId,
+        amount: input.amount,
+        origin: input.origin,
+        status: input.status,
+        recordedAt: new Date(input.at),
+        updatedAt: new Date(input.at),
+      });
+      return { previousStatus: undefined };
+    }
+    const previousStatus = existing.status;
+    // failed / canceled 是终态：不再改回别的状态；事件时间早于已存
+    // updatedAt 的（迟到的旧事件）不覆盖新状态。两种情况行都原样不动
+    // （与 PG 的 UPDATE … WHERE status not in (…) and updated_at <= at 同语义）
+    if (
+      previousStatus !== "failed" &&
+      previousStatus !== "canceled" &&
+      existing.updatedAt.getTime() <= input.at.getTime()
+    ) {
+      existing.status = input.status;
+      existing.updatedAt = new Date(input.at);
+    }
+    return { previousStatus };
+  }
+
+  async listGatewayRefundEvents(): Promise<GatewayRefundEventRecord[]> {
+    // 顺序不是契约的一部分，按 updatedAt 再按退款号排，与 PG 同口径
+    // 返回拷贝：调用方改返回值不能污染存储（PG 每次也是新对象）
+    return [...this.gatewayRefundEvents.values()]
+      .map((event) => ({
+        ...event,
+        recordedAt: new Date(event.recordedAt),
+        updatedAt: new Date(event.updatedAt),
+      }))
+      .sort(
+        (a, b) =>
+          a.updatedAt.getTime() - b.updatedAt.getTime() ||
+          a.refundId.localeCompare(b.refundId),
+      );
   }
 
   /** 网关外退款登记（gateway_refund_registrations 的内存版，#1995）。 */
