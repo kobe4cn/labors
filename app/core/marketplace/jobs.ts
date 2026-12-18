@@ -549,9 +549,10 @@ export interface JobCommands {
    * 是记待补付那一刻定下的），Top-up 转 applied，然后照 changeJobPrice
    * 加价那一支重开 Priority Window（以到账时刻起算，ADR 0018）。
    *
-   * Top-up 不存在、kind 不是 price_change（variation 的生效走它自己的
-   * 路径）、intent 为空或与事件不一致时直接返回、什么都不写——applied
-   * 的重投要幂等，也绝不对不认识的 intent 退款。
+   * Top-up 不存在、intent 为空或与事件不一致时打 topup-intent-mismatch
+   * 告警后返回、什么都不写（#2068）——applied 的重投要幂等，也绝不对
+   * 不认识的 intent 退款；kind 不是 price_change（variation 的生效走
+   * 它自己的路径）仍直接返回、不告警。
    *
    * 到账时已不能生效就自动全额退回（#2066，ADR 0018「到账时已不能
    * 生效就自动退回」）：Top-up 已 void、Job 已不是 open（被 Grab /
@@ -1633,11 +1634,20 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
     async confirmTopUp(topUpId, paymentIntentId) {
       // 重投幂等的基准先查 Top-up（查库次数固定：getTopUp + getJob +
-      // applyTopUpPriceChange 的一次事务）。不存在、kind 不是
-      // price_change（variation 的生效走它自己的路径）时直接返回：没有
-      // 可生效、也无从退起的对象，webhook 重放没有副作用。
+      // applyTopUpPriceChange 的一次事务）。查不到说明 Stripe 有一笔带
+      // topUpId 的到账、库里却没有对应记录：钱没生效也没退，不再静默
+      // （#2068），打告警交人工对账；字段只有 id，不带个人数据。
       const topUp = await repo.getTopUp(topUpId);
-      if (topUp === undefined || topUp.kind !== "price_change") {
+      if (topUp === undefined) {
+        opsAlert("topup-intent-mismatch", {
+          topUpId,
+          intentId: paymentIntentId,
+        });
+        return;
+      }
+      // kind 不是 price_change（variation 的生效走它自己的路径）：没有
+      // 可生效、也无从退起的对象，webhook 重放没有副作用，照旧静默。
+      if (topUp.kind !== "price_change") {
         return;
       }
       // 已 applied 的重投幂等（别的投递已生效，绝不能再退）；已
@@ -1645,9 +1655,14 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       if (topUp.status === "applied" || topUp.status === "refunded") {
         return;
       }
-      // intent 为空或与事件不一致时直接返回：绝不对不认识的 PI 退款
-      // （webhook 事件可能属于别的对象），必须在任何退款判断之前。
+      // intent 为空或与事件不一致时打同一个告警再返回（#2068）：绝不
+      // 对不认识的 PI 退款（webhook 事件可能属于别的对象），必须在任何
+      // 退款判断之前。
       if (topUp.paymentIntentId !== paymentIntentId) {
+        opsAlert("topup-intent-mismatch", {
+          topUpId,
+          intentId: paymentIntentId,
+        });
         return;
       }
       // 已 void（Job 状态已变、这笔补付被作废）的钱已付、事后才到账，
