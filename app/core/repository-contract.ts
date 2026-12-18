@@ -1727,6 +1727,144 @@ export function repositoryContract(
       expect((await repo.getJob(third.id))?.status).toBe("grabbed");
     });
 
+    // #1962（Ban 2b-1）：claimJob 的原子段里也查 Ban。marketplace 的
+    // grab 在入口先拦 banned，直接调 claimJob 才碰得到这一层；契约在
+    // InMemory 与 PG 两边都跑，锁定两个实现同拒绝、同顺序（open 之后、
+    // priceChanged 之前）。
+    it("claimJob 拒绝被 Ban 的 Worker（GrabRejectedError banned），Job 仍 open、无 Assignment（#1962）", async () => {
+      // banWorker 有外键兜底：契约里的 "worker-1" 默认不是真实用户，先建。
+      await repo.createUser({ id: "worker-1", phone: "+64211234581", role: "worker" });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      const rejection = await repo
+        .claimJob(job.id, "worker-1", GRABBED_AT)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("banned");
+      }
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([]);
+    });
+
+    it("claimJob 在 Ban 到期后（expiresAt ≤ at）照常成交（#1962，边界按到期那一刻起不再拦）", async () => {
+      await repo.createUser({ id: "worker-1", phone: "+64211234581", role: "worker" });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          // 到期时刻即 GRABBED_AT：claim 按入参 at 判断，恰好在边界上
+          expiresAt: GRABBED_AT,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRABBED_AT);
+      expect(claimed?.status).toBe("grabbed");
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      expect(await repo.listAssignments()).toEqual([claimed]);
+    });
+
+    it("claimJob 在 Ban 解除后照常成交（#1962）", async () => {
+      await repo.createUser({ id: "worker-1", phone: "+64211234581", role: "worker" });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+      expect(
+        await repo.unbanWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Cleared after appeal",
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRABBED_AT);
+      expect(claimed?.status).toBe("grabbed");
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      expect(await repo.listAssignments()).toEqual([claimed]);
+    });
+
+    it("claimJob 对被 Ban 的 Worker 先报 banned，再看价格变动（#1962 顺序：open → banned → priceChanged）", async () => {
+      await repo.createUser({
+        id: "worker-1",
+        phone: "+64211234581",
+        role: "worker",
+      });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      // 传入与当前价格不等的 expectedPrice：两种拒绝都满足时，应报 banned。
+      const rejection = await repo
+        .claimJob(job.id, "worker-1", GRABBED_AT, undefined, job.price + 1)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("banned");
+      }
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+    });
+
+    it("claimJob 在 Job 已不是 open 时，被 Ban 的 Worker 也照旧返回 undefined（#1962 顺序：open 在 banned 之前）", async () => {
+      await repo.createUser({
+        id: "worker-1",
+        phone: "+64211234581",
+        role: "worker",
+      });
+      const job = await repo.saveJob(newJob(1));
+      const other = await claimOrFail(repo, job.id, "worker-2");
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      expect(
+        await repo.claimJob(job.id, "worker-1", GRABBED_AT),
+      ).toBeUndefined();
+      expect(await repo.listAssignments()).toEqual([other]);
+    });
+
     it("transitionAssignment 期望状态不符或 id 不存在返回 undefined；成功时整体覆盖", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");

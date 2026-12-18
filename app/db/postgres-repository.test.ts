@@ -2749,6 +2749,69 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     }
   });
 
+  it("claimJob 在 BANW 锁后读 Ban（#1962）：另一事务锁内插入的 Ban 提交后，被阻塞的 claim 解锁后被拒（banned），Job 仍 open、无 Assignment", async () => {
+    // 用另一条连接确定性地占住 BANW 锁（双 int 键，写法照上面的
+    // banWorker #1937 用例），在锁内插入 Ban 再 COMMIT。claimJob 的
+    // Worker 锁与读 Job 都不被它挡住，只有 BANW 那步在等：去掉
+    // claimJob 里的取锁 + Ban 检查这条就变红（claim 会照常占单）。
+    // 占锁事务必须 COMMIT——ROLLBACK 会丢掉 Ban，解锁后 claim 拿不到
+    // 拒绝；Read Committed 下取锁语句返回后单独发一条 SELECT，才能
+    // 读到刚提交的事件（不能并进取锁语句或 CTE）。
+    const worker = await repo.createUser({
+      phone: "+64219999904",
+      role: "worker",
+    });
+    const job = await repo.saveJob(openJob("Ban 竞争的单"));
+    const holder = await pool.connect();
+    let released = false;
+    try {
+      await holder.query("BEGIN");
+      // 命名空间与实现的 WORKER_BAN_LOCK_NAMESPACE（"BANW"）一致
+      await holder.query("SELECT pg_advisory_xact_lock($1::int, hashtext($2))", [
+        0x4241_4e57,
+        worker.id,
+      ]);
+      await holder.query(
+        "INSERT INTO worker_ban_events (worker_id, action, operator_id, reason, expires_at, at) VALUES ($1, 'ban', 'operator-1', 'Repeated no-shows', NULL, $2)",
+        [worker.id, GRAB_AT.toISOString()],
+      );
+
+      let settled = false;
+      // 拒绝处理器必须在创建时就挂上：claimJob 可能在 COMMIT 的响应回到
+      // 测试之前就 reject，晚挂会被 Vitest 记成未处理的拒绝而整轮失败。
+      const outcome = repo
+        .claimJob(job.id, worker.id, GRAB_AT)
+        .finally(() => {
+          settled = true;
+        })
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([]);
+
+      await holder.query("COMMIT");
+      released = true;
+      const rejection = await outcome;
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("banned");
+      }
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([]);
+    } finally {
+      if (!released) {
+        await holder.query("ROLLBACK");
+      }
+      holder.release();
+    }
+  });
+
   it("claimJobPush 带 dailyLimit 时先拿按 Worker 的 advisory xact lock 再计数（#648）：锁被别的事务占着时阻塞、不同 Worker 不受影响，锁释放后照常完成", async () => {
     // 双 int 键 (JOB_PUSH_LOCK_NAMESPACE, hashtext(workerId))：与 claimJob
     // 的单参数 hashtext(workerId)（#479）处在不同键空间。这里用另一条
