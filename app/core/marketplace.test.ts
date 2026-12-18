@@ -6395,6 +6395,12 @@ function gatedPayments() {
     createPaymentIntent(input) {
       return inner.createPaymentIntent(input);
     },
+    createTopUpPaymentIntent(input) {
+      return inner.createTopUpPaymentIntent(input);
+    },
+    cancelPaymentIntent(id) {
+      return inner.cancelPaymentIntent(id);
+    },
     getPaymentIntent(id) {
       return inner.getPaymentIntent(id);
     },

@@ -1737,10 +1737,10 @@ test.describe.serial("主链路", () => {
   });
 
   // #1434（#1128 拆 3/4）：发布页「发布名义」下拉。requester-1 是 seed 的
-  // Demo Organization Ltd 管理员（此时还没有别的 Organization）：下拉第一项
-  // 是「以个人名义」且默认选中；选 Organization 后确认步骤显示「以 <名称>
-  // 名义发布」，确认表单的 hidden onBehalfOf 带该 Organization 的 id，提交
-  // publish 时请求体带上它。
+  // Demo Organization Ltd 管理员：「以个人名义」（空值）与该 Organization
+  // 的选项都按 value 定位，不依赖选项顺序；「以个人名义」默认选中。选
+  // Organization 后确认步骤显示「以 <名称>名义发布」，确认表单的 hidden
+  // onBehalfOf 带该 Organization 的 id，提交 publish 时请求体带上它。
   // 生产构建没有支付网关，确认步骤没有发布按钮，按同一张确认表单补
   // intent=publish 提交（与点「发布」的请求体一致）。
   test("发布页：发布名义下拉默认个人，选 Organization 后确认步骤显示名义并带 onBehalfOf（#1434）", async () => {
@@ -1753,10 +1753,14 @@ test.describe.serial("主链路", () => {
 
     const publishAs = page.getByRole("combobox", { name: "发布名义" });
     await expect(publishAs).toHaveCount(1);
-    await expect(publishAs.locator("option")).toHaveText([
-      "以个人名义",
-      "Demo Organization Ltd",
-    ]);
+    // 选项按 value 定位、各断言文本：顺序变了、或多了别的 Organization
+    // 选项时测试不该误红；缺了或文案错了仍会红。
+    const personalOption = publishAs.locator('option[value=""]');
+    await expect(personalOption).toHaveCount(1);
+    await expect(personalOption).toHaveText("以个人名义");
+    const orgOption = publishAs.locator(`option[value="${demoOrg.id}"]`);
+    await expect(orgOption).toHaveCount(1);
+    await expect(orgOption).toHaveText("Demo Organization Ltd");
     await expect(publishAs).toHaveValue("");
 
     await page.getByLabel("工单标题").fill("Publish as org e2e");
@@ -2400,7 +2404,10 @@ test.describe.serial("主链路", () => {
     const cancelAmountsCard = page
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
-    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    // 网关退款还没派发（refund 调度没推进）：应退金额显示处理中行，
+    // 不说「refunded」（#1876）。
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$120.00");
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
     await expect(cancelAmountsCard).toContainText("NZ$6.30");
@@ -6450,9 +6457,11 @@ test.describe.serial("主链路", () => {
       // 放弃的提示和重新发布链接，没有聊天入口（chatHref 只给在岗 Assignment）；
       // 列表页这一行状态是 Expired。
       const main = page.getByRole("main");
+      // 放弃退款刚记账、网关还没派发：提示说处理中，不说「已退回」
+      //（#1876）。
       await expect(
         main.getByText(
-          "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
           { exact: true },
         ),
       ).toBeVisible();
@@ -9473,7 +9482,9 @@ test.describe.serial("主链路", () => {
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
     await expect(cancelAmountsCard).toBeVisible();
-    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    // 网关退款还没派发：应退金额显示处理中行（#1876）。
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$80.00");
     await expect(cancelAmountsCard).toContainText(
       "Call-out Fee (paid to worker)",

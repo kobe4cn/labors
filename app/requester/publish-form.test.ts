@@ -1859,9 +1859,10 @@ describe("parsePublishForm：onBehalfOf（#1434）", () => {
     ({ value }) => expectInvalid(formWithOrg(value, TOKEN)),
   );
 
-  it.each(emptyAndLong.filter(({ label }) => !label.includes("空") && !label.includes("空白")))(
-    "空串/超长之外的超长串 $label → invalidOnBehalfOf",
-    ({ value }) => expectInvalid(formWithOrg(value, TOKEN)),
+  it.each(
+    emptyAndLong.filter(({ value }) => typeof value === "string" && value.trim() !== ""),
+  )("超长串 $label → invalidOnBehalfOf", ({ value }) =>
+    expectInvalid(formWithOrg(value, TOKEN)),
   );
 
   it.each([

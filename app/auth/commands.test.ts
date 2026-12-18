@@ -590,6 +590,31 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.markRecoveryCollecting("worker-1", "催收中"),
   },
   {
+    // worker-1 在 repo 里不存在：去掉角色检查后命令进 core 报
+    // invalid_worker（不是 403），这条才会变红（守得住 denyIfNot 在最前）。
+    command: "banWorker",
+    roles: ["worker", "requester"],
+    call: (c) => c.banWorker("worker-1", { reason: "No-shows", expiresAt: null }),
+  },
+  {
+    // 同上：worker-1 不存在时去掉角色检查是 invalid_worker（不是 403）。
+    command: "unbanWorker",
+    roles: ["worker", "requester"],
+    call: (c) => c.unbanWorker("worker-1", { reason: "Appeal accepted" }),
+  },
+  {
+    // 空列表照常 resolve（不抛错）：403 只能来自角色检查。
+    command: "listWorkersWithBan",
+    roles: ["worker", "requester"],
+    call: (c) => c.listWorkersWithBan(),
+  },
+  {
+    // 同 banWorker：worker-1 不存在时去掉角色检查是 invalid_worker（不是 403）。
+    command: "workerBanHistory",
+    roles: ["worker", "requester"],
+    call: (c) => c.workerBanHistory("worker-1"),
+  },
+  {
     command: "registerOrganization",
     roles: ["worker", "operator"],
     call: (c) =>
@@ -6053,6 +6078,73 @@ describe("Dispute 裁决命令（#424）", () => {
     // submitMoneyVerdict 运行时不查 kind，乱写的值也会落库——白名单必须
     // 在命令层挡下：这里断言被挡后连 Dispute 记录都没建。
     expect(await disputes.get(assignmentId)).toBeUndefined();
+  });
+});
+
+describe("Ban 命令（#1938）", () => {
+  // 两档 Operator（ADR 0006）：普通运营与财务都能调四个 Ban 命令。
+  // USERS.operator 本身没设权限档（按普通运营对待），两行都显式设。
+  const TIERS = [
+    ["general", { ...USERS.operator, operatorPermission: "general" as const }],
+    ["finance", { ...USERS.operator, operatorPermission: "finance" as const }],
+  ] as const;
+
+  it.each(TIERS)(
+    "%s Operator 能走完下 Ban → 查列表 → 查历史 → 解除",
+    async (_label, operator) => {
+      const { repo, marketplace } = setup();
+      await createWorker(repo, "worker-1", "+64210000002");
+      const commands = commandsFor(operator, marketplace);
+      const expiresAt = new Date(NOW.getTime() + 7 * 24 * 60 * 60_000);
+
+      const banned = await commands.banWorker("worker-1", {
+        reason: "Repeated no-shows",
+        expiresAt,
+      });
+      expect(banned).toMatchObject({
+        workerId: "worker-1",
+        action: "ban",
+        operatorId: "operator-1",
+        reason: "Repeated no-shows",
+        expiresAt,
+      });
+
+      const rows = await commands.listWorkersWithBan();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ id: "worker-1", name: null });
+      expect(rows[0].ban).toMatchObject({
+        reason: "Repeated no-shows",
+        expiresAt,
+      });
+
+      const history = await commands.workerBanHistory("worker-1");
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({ action: "ban", operatorId: "operator-1" });
+
+      const unbanned = await commands.unbanWorker("worker-1", {
+        reason: "Appeal accepted",
+      });
+      expect(unbanned).toMatchObject({ workerId: "worker-1", action: "unban" });
+      expect(await commands.workerBanHistory("worker-1")).toHaveLength(2);
+    },
+  );
+
+  it("操作人取会话用户 id，不从输入读：命令签名上就不收 operatorId，事件记录会话里的 operator", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    const commands = commandsFor(
+      { ...USERS.operator, id: "operator-2" },
+      marketplace,
+    );
+
+    await commands.banWorker("worker-1", { reason: "No-shows", expiresAt: null });
+    await commands.unbanWorker("worker-1", { reason: "Appeal accepted" });
+
+    const events = await repo.listWorkerBanEvents("worker-1");
+    expect(events.map((event) => event.operatorId)).toEqual([
+      "operator-2",
+      "operator-2",
+    ]);
   });
 });
 
