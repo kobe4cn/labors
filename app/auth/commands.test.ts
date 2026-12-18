@@ -6237,6 +6237,55 @@ describe("Ban 命令（#1938）", () => {
   });
 });
 
+describe("myActiveBan（#2008）", () => {
+  it("Worker 读到自己当前生效的 Ban（理由、到期时刻）；没 Ban、解除后为 null", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+    expect(await worker.myActiveBan()).toBeNull();
+
+    const expiresAt = new Date(NOW.getTime() + 7 * 24 * 60 * 60_000);
+    await operator.banWorker("worker-1", { reason: "Repeated no-shows", expiresAt });
+    // 只给理由与到期时刻：操作人 id、下 Ban 时刻不下发给 Worker（#1493 Q5）
+    expect(await worker.myActiveBan()).toEqual({
+      reason: "Repeated no-shows",
+      expiresAt,
+    });
+
+    await operator.unbanWorker("worker-1", { reason: "Appeal accepted" });
+    expect(await worker.myActiveBan()).toBeNull();
+  });
+
+  it("只查会话用户自己：别的 Worker 被 Ban 时本人仍为 null", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await createWorker(repo, "worker-2", "+64210000004");
+    await commandsFor(USERS.operator, marketplace).banWorker("worker-2", {
+      reason: "No-shows",
+      expiresAt: null,
+    });
+    const worker1 = commandsFor(USERS.worker, marketplace);
+    const worker2 = commandsFor(
+      { ...USERS.worker, id: "worker-2", phone: "+64210000004" },
+      marketplace,
+    );
+    expect(await worker1.myActiveBan()).toBeNull();
+    expect(await worker2.myActiveBan()).toMatchObject({ reason: "No-shows", expiresAt: null });
+  });
+
+  const FORBIDDEN = [
+    ["requester", USERS.requester],
+    ["general Operator", { ...USERS.operator, operatorPermission: "general" as const }],
+    ["finance Operator", { ...USERS.operator, operatorPermission: "finance" as const }],
+  ] as const;
+
+  it.each(FORBIDDEN)("%s 调用抛 403", async (label, user) => {
+    const { marketplace } = setup();
+    await expectForbidden(label, () => commandsFor(user, marketplace).myActiveBan());
+  });
+});
+
 describe("Dispute 结案后的地址可见性（#426）", () => {
   /**
    * 把一个带地址的 Job 推到 disputed：disputedAssignmentId 发布时不带

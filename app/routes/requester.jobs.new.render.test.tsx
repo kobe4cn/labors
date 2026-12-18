@@ -1540,6 +1540,142 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
     expect(body).not.toMatch(/<option value=""[^>]*selected/);
   });
 
+  // #2007：带回的名义已不在可发布列表里时给提示、保留并选中不可用选项。
+  const STALE_ORG_ID = "9c1d2e3f-4a5b-4c6d-8e7f-a0b1c2d3e4f5";
+  const onBehalfOfOptions = (html: string): string[] => {
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    expect(selects).toHaveLength(1);
+    const start = html.indexOf(selects[0]!);
+    const body = html.slice(start, html.indexOf("</select>", start));
+    return body.match(/<option[^>]*>[^<]*<\/option>/g) ?? [];
+  };
+
+  it.each([
+    ["id 不在非空列表里", ORGS],
+    ["列表为空", []],
+  ])(
+    "名义已不可用（%s）：恰好一条提示，下拉选中原 id 的不可用选项，文字不含 id",
+    (_label, organizations) => {
+      const html = renderNewJob(
+        true,
+        "en",
+        { errors: {}, values: { onBehalfOf: STALE_ORG_ID } },
+        { organizations },
+        false,
+      );
+
+      expect(alertTexts(html)).toEqual([
+        {
+          title: "You can no longer post under this Organization",
+          body: "Your permission may have changed. Choose who to post as again.",
+        },
+      ]);
+      const options = onBehalfOfOptions(html);
+      const stale = options.filter((option) =>
+        option.startsWith(`<option value="${STALE_ORG_ID}"`),
+      );
+      expect(stale).toHaveLength(1);
+      expect(stale[0]).toMatch(
+        /^<option value="[^"]+" selected="">Organization no longer available<\/option>$/,
+      );
+      expect(stale[0]!.replace(`value="${STALE_ORG_ID}"`, "")).not.toContain(
+        STALE_ORG_ID,
+      );
+      // 只有这一项被选中，没有静默回到「Personally」。
+      expect(options.filter((option) => option.includes("selected"))).toEqual(
+        stale,
+      );
+      expect(options[0]).toBe('<option value="">Personally</option>');
+      // 不可用选项不能 disabled：选中的 disabled 选项不会随表单提交。
+      expect(stale[0]).not.toContain("disabled");
+      // 文字与提示里都不出现回显的 id（只在 option 的 value 里出现一次）。
+      expect(html.split(STALE_ORG_ID)).toHaveLength(2);
+    },
+  );
+
+  it("名义已不可用（zh-CN）：提示与不可用选项用中文文案", () => {
+    const html = renderNewJob(
+      true,
+      "zh-CN",
+      { errors: {}, values: { onBehalfOf: STALE_ORG_ID } },
+      { organizations: ORGS },
+      false,
+    );
+
+    expect(alertTexts(html)).toEqual([
+      {
+        title: "你已不能以这个 Organization 的名义发布",
+        body: "你的权限可能已变更，请重新选择发布名义。",
+      },
+    ]);
+    expect(onBehalfOfOptions(html)).toContain(
+      `<option value="${STALE_ORG_ID}" selected="">已不可用的 Organization</option>`,
+    );
+  });
+
+  it("确认步骤「修改」带回（edit）的名义已不可用：同样提示并保持选中", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { edit: { onBehalfOf: STALE_ORG_ID } },
+      { organizations: [] },
+      false,
+    );
+
+    expect(alertTexts(html).map((alert) => alert.title)).toEqual([
+      "You can no longer post under this Organization",
+    ]);
+    expect(onBehalfOfOptions(html)).toContain(
+      `<option value="${STALE_ORG_ID}" selected="">Organization no longer available</option>`,
+    );
+  });
+
+  it("名义 id 在列表里：没有不可用提示，也没有不可用选项", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { onBehalfOf: ORG_ID } },
+      { organizations: ORGS },
+      false,
+    );
+
+    const options = onBehalfOfOptions(html);
+    expect(options).toHaveLength(3);
+    expect(options[1]).toBe(
+      `<option value="${ORG_ID}" selected="">Kiwi Plumbing Ltd</option>`,
+    );
+    expect(alertTexts(html)).toEqual([]);
+    expect(html).not.toContain("Organization no longer available");
+  });
+
+  it("个人名义（空串）且列表为空：不渲染名义下拉，也没有不可用提示", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { onBehalfOf: "" } },
+      { organizations: [] },
+      false,
+    );
+
+    expect(html).toContain('name="title"');
+    expect(html).not.toContain('name="onBehalfOf"');
+    expect(alertTexts(html)).toEqual([]);
+  });
+
+  it("与 403 的 orgAlert 同时出现：两条提示都保留", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { orgError: "forbidden", values: { onBehalfOf: STALE_ORG_ID } },
+      { organizations: [] },
+      false,
+    );
+
+    const titles = alertTexts(html).map((alert) => alert.title);
+    expect(titles).toHaveLength(2);
+    expect(titles).toContain("You can no longer post under this Organization");
+  });
+
   it("确认步骤：zh-CN 显示「以 Kiwi Plumbing Ltd 名义发布」", () => {
     const html = renderNewJob(
       true,
