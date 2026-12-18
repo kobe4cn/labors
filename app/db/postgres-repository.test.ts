@@ -1257,6 +1257,79 @@ describePg("网关外退款登记（PG 专属，#2092）", () => {
   });
 });
 
+// listPendingRefundEntries（#1014）的 PG 专属部分：退款派发每轮的输入
+// 改为按条件查，一条 SQL，查库次数不随分录数增长（口径同
+// listRegistrableRefundEntries 那条「一条 SQL」用例）。
+describePg("listPendingRefundEntries（PG 专属，#1014）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const AT = new Date("2026-06-02T09:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 一张付款记录带 PI 的 Job 加一条退款形状的分录，返回分录 id。 */
+  async function seedPending(n: number) {
+    const job = await repo.saveJobAwaitingPayment(openJob(`待派发 ${n}`), {
+      price: 10_000,
+      fee: 500,
+    });
+    await repo.setJobPaymentIntent(job.id, `pi_pending_${n}`);
+    const entry = await repo.appendLedgerEntry({
+      at: AT,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 12_345,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    return entry.id;
+  }
+
+  it("一条 SQL，不随分录数增长；不是正整数的 limit 不发 SQL", async () => {
+    const first = await seedPending(1);
+    const second = await seedPending(2);
+    const third = await seedPending(3);
+    const query = vi.spyOn(pool, "query");
+    try {
+      // 按写入顺序（seq）取，全量在 limit 之内；3 条分录恰好一次查询
+      expect(
+        (await repo.listPendingRefundEntries(50)).map((entry) => entry.id),
+      ).toEqual([first, second, third]);
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      // 分录翻倍：seed 的写入语句不算，方法自己仍是一次查询
+      const fourth = await seedPending(4);
+      const fifth = await seedPending(5);
+      const sixth = await seedPending(6);
+      query.mockClear();
+      expect(
+        (await repo.listPendingRefundEntries(50)).map((entry) => entry.id),
+      ).toEqual([first, second, third, fourth, fifth, sixth]);
+      expect(query).toHaveBeenCalledTimes(1);
+
+      // 不是正整数的 limit：直接空数组，不发 SQL
+      expect(await repo.listPendingRefundEntries(0)).toEqual([]);
+      expect(await repo.listPendingRefundEntries(-2)).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // gateway_refund_events（#2128）的 PG 专属部分：同一退款号的事件并发
 // 到达时只落一行（InMemory 单线程没有真并发，只在 PG 跑）。
 describePg("gateway_refund_events 并发写（PG 专属，#2128）", () => {

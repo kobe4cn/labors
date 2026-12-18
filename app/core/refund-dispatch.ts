@@ -76,27 +76,34 @@ import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
  * 再调 repo.exclusive，否则死锁。每条分录单独兜住异常（安全与部署
  * 约定）：一条失败不拖垮同轮其他分录；一旦异常抛出规则，
  * saveSystemState 不会执行，整轮下次重跑。没有付款记录（本功能上线前
- * 发布的 Job）或还没拿到 PaymentIntent id 的分录直接跳过、不落记录，
- * 每轮重新扫一遍，可接受。
+ * 发布的 Job）或还没拿到 PaymentIntent id 的分录不进待派发列表
+ * （listPendingRefundEntries 的条件③，#1014）——限量之后让它们留在
+ * 列表前面的话，每轮都会占住名额，后面的分录饿死。
  */
+
+/**
+ * 每轮派发的分录上限（#1014）：一笔退款要串行调一次网关，限量把每轮
+ * 的持锁时间压住，积压的留到下一轮继续派。要调整只改这个常量；测试里
+ * 用 deps.limit 覆盖。
+ */
+export const REFUND_DISPATCH_BATCH_LIMIT = 50;
+
 export function refundDispatchRule(deps: {
   repo: Repository;
   payments: PaymentGateway;
+  /** 每轮派发上限，只给测试覆盖用；生产接线不传，走上面的常量。 */
+  limit?: number;
 }): (now: Date) => Promise<void> {
   return async (now) => {
-    const refunded = await deps.repo.listGatewayRefundEntryIds();
-    // 集合里除了 gateway_refunds 与差额记录，还有 parts 合计满额的分录
-    //（#2088）：拆分退满的整条已处理，不再出现在下面的待派发列表里
-    // 筛选条件按账户判断：取消、过期、降价、放弃单、Call-out 结算与
-    // Dispute 退款的分录自然纳入，GUARANTEE 出资的被排除
-    const isRefundEntry = (
-      entry: LedgerEntry,
-    ): entry is LedgerEntry & { jobId: string } =>
-      entry.jobId !== undefined &&
-      entry.to.startsWith("REQUESTER:") &&
-      (entry.from.startsWith("SECURED:") || entry.from === "FEE") &&
-      !refunded.has(entry.id);
-    const due = (await deps.repo.listLedgerEntries()).filter(isRefundEntry);
+    // 待派发分录按条件查出、每轮限量（#1014）：不在 gateway_refunds 与
+    // 差额记录里、parts 不满额（已处理集合 listGatewayRefundEntryIds 的
+    // 互补，#2088）、Job 的付款记录带 PaymentIntent 的才进来；取消、
+    // 过期、降价、放弃单、Call-out 结算与 Dispute 退款的分录自然纳入，
+    // GUARANTEE 出资的被排除。同一分录只退一次靠的就是已处理的不进
+    // 这个列表，超出 limit 的下一轮接着派
+    const due = await deps.repo.listPendingRefundEntries(
+      deps.limit ?? REFUND_DISPATCH_BATCH_LIMIT,
+    );
     // 这一轮涉及的 Job 的资金来源与已拆退记录，按 jobId 各一次批量查出
     //（#1101：查库次数不随分录数增长）。每条分录再按「effectiveAt <=
     // 分录 at」从里面筛自己的来源（见上面的固定规则）；每条分录已拆退
@@ -123,10 +130,14 @@ export function refundDispatchRule(deps: {
     // 各扣「落库 + 本轮」两笔（#1996）。口径见 refund-ledger.ts（#2129）：
     // gateway_refunds 加上这一轮开始时已落库的 parts（同一笔 PI 可以两边
     // 都有，只算前者会高估可退余额，#2100 代理验收），再按
-    // gateway_refund_events 加网关外退款、减失败的落库退款。三张表各读
-    // 一次，reference 集合从读出来的记录里收集，不逐个 PI 查（#1101）。
-    // 和付款记录缓存一样只存在于这一轮调用里（多实例约束，不能放模块级）
-    const gatewayRefunds = await deps.repo.listGatewayRefunds();
+    // gateway_refund_events 加网关外退款、减失败的落库退款。落库退款按
+    // 本批 Job 一次查出（#1014）：一个 PaymentIntent 只属于一个 Job，
+    // 待派发分录涉及的 PI 都在里头，与全表读等价；reference 集合从读
+    // 出来的记录里收集，不逐个 PI 查（#1101）。和付款记录缓存一样只
+    // 存在于这一轮调用里（多实例约束，不能放模块级）
+    const gatewayRefunds = (
+      await deps.repo.listGatewayRefundOutcomes(jobIds)
+    ).refunds;
     const recordedReferences = new Set(
       [...gatewayRefunds, ...gatewayRefundParts].map((record) => record.reference),
     );

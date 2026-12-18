@@ -5,8 +5,9 @@
 //
 // 事故切换的窗口里新库停在恢复点，恢复点之后退出去多少只有 Stripe 知
 // 道，所以金额、退款 id、退款时间全部由参数给，不从库里或 now() 推。
-// 待派发条件与 restore-check 的「待派发退款」一节、refundDispatchRule
-// 的 isRefundEntry 同一口径：job_id 非空、to_account 以 REQUESTER: 开头、
+// 待派发条件与 restore-check 的「待派发退款」一节、退款派发的待派发查询
+// listPendingRefundEntries（#1014）的形状条件同一口径：job_id 非空、
+// to_account 以 REQUESTER: 开头、
 // from_account 以 SECURED: 开头或等于 FEE。restore-check 与派发规则还会
 // 排除已处理过的分录（gateway_refunds / shortfalls 有行，#2087 起 parts
 // 合计满额也算已处理）。补录以 Stripe 退款为准，补的是前两张表缺的行；

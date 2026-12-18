@@ -2754,6 +2754,48 @@ export class PostgresRepository implements Repository {
     );
   }
 
+  async listPendingRefundEntries(
+    limit: number,
+  ): Promise<(LedgerEntry & { jobId: string })[]> {
+    // 与 fake 同口径：不是正整数就什么都不派发，不发 SQL
+    if (!Number.isInteger(limit) || limit <= 0) {
+      return [];
+    }
+    // 一条 SQL（#1014）：按条件查待派发的退款分录，不再全表读账本和
+    // gateway_refunds。形状条件照 listRegistrableRefundEntries；三张记录
+    // 表按主键 / 前缀列排除，parts 那路用合计 < 分录金额（与
+    // listGatewayRefundEntryIds 的「满额即已处理」互补，不满额的仍算
+    // 待派发）；job_payments 用 EXISTS 替代原来规则里逐条 getJobPayment
+    // 的「没有 PI 就跳过」，没有 PI 的分录不占限量的名额。seq 有唯一
+    // 索引，按它排序取前 limit 条
+    const entries = schema.ledgerEntries;
+    const rows = await this.db
+      .select()
+      .from(entries)
+      .where(
+        and(
+          isNotNull(entries.jobId),
+          sql`${entries.toAccount} like 'REQUESTER:%'`,
+          or(
+            sql`${entries.fromAccount} like 'SECURED:%'`,
+            eq(entries.fromAccount, "FEE"),
+          ),
+          sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id})`,
+          sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
+          sql`coalesce((select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id}), 0) < ${entries.amount}`,
+          sql`exists (select 1 from ${schema.jobPayments} where ${schema.jobPayments.jobId} = ${entries.jobId} and ${schema.jobPayments.paymentIntentId} is not null)`,
+        ),
+      )
+      .orderBy(entries.seq)
+      .limit(limit);
+    return rows.flatMap((row) =>
+      // where 里已过滤 job_id is not null，这里只是把类型上的可空收窄掉
+      row.jobId === null
+        ? []
+        : [{ ...ledgerEntryFromRow(row), jobId: row.jobId }],
+    );
+  }
+
   async listGatewayRefunds(): Promise<GatewayRefundRecord[]> {
     const rows = await this.db
       .select()

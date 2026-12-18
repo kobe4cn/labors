@@ -22,8 +22,15 @@ import type {
 } from "../../ports";
 import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
 
-/** 账本层（InMemoryRepository 继承链的最底层，#466）。 */
-export class InMemoryLedgerStore implements LedgerRepository {
+/**
+ * 账本层（InMemoryRepository 继承链的最底层，#466）。listPendingRefundEntries
+ * 排除在 implements 之外（#1014）：它的条件③要查付款记录的 PaymentIntent，
+ * 状态在继承链上层的 InMemoryJobStore 里，方法实现在那一层；组合后的
+ * InMemoryRepository implements Repository 仍会整链校验。
+ */
+export class InMemoryLedgerStore
+  implements Omit<LedgerRepository, "listPendingRefundEntries">
+{
   protected readonly ledger: LedgerEntry[] = [];
 
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {

@@ -6936,6 +6936,155 @@ export function repositoryContract(
       ).toEqual([]);
     });
 
+    // #1014：退款派发每轮的输入改为按条件查（listPendingRefundEntries），
+    // 不再全表读账本和 gateway_refunds。口径：①形状同退款派发——jobId
+    // 非空、to = REQUESTER:*、from = SECURED:* 或 FEE；②还没处理完——
+    // 不在 gateway_refunds、不在 shortfalls、parts 合计不满额（与
+    // listGatewayRefundEntryIds 互补）；③Job 的付款记录带 PaymentIntent
+    // （没有的话限量之后会每轮占住名额，后面的分录饿死）。按写入顺序取
+    // 前 limit 条。
+    describe("listPendingRefundEntries（#1014 待派发退款分录）", () => {
+      /** 条件③的前提：一张付款记录带 PaymentIntent 的 Job。 */
+      async function paidJob(n: number, paymentIntentId: string) {
+        const job = await repo.saveJobAwaitingPayment(newJob(n), {
+          price: 10_000,
+          fee: 530,
+        });
+        await repo.setJobPaymentIntent(job.id, paymentIntentId);
+        return job.id;
+      }
+
+      /** 不经业务命令直接种一条分录；from 与 jobId 可覆盖来破坏形状。 */
+      async function seedEntry(input: {
+        jobId?: string;
+        amount?: Cents;
+        from?: string;
+        to?: string;
+      }) {
+        return repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: input.from ?? `SECURED:${input.jobId}`,
+          to: input.to ?? "REQUESTER:requester-1",
+          amount: input.amount ?? 5_000,
+          ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
+      it("退款形状之外的分录不进结果：SECURED→PAYABLE、GUARANTEE 出资、没有 jobId 的都排除", async () => {
+        const jobId = await paidJob(1, "pi_pending_shape");
+        await seedEntry({ jobId, to: "PAYABLE:worker-1", amount: 5_000 });
+        await seedEntry({ jobId, from: "GUARANTEE", amount: 2_000 });
+        // 没有 jobId 的退款形状分录（造不出来但库是脏的时可能混进）也排除
+        await seedEntry({ from: "FEE", amount: 300 });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      it("已有 gateway_refunds 或 shortfall 的分录排除，都没有的保留", async () => {
+        const jobId = await paidJob(1, "pi_pending_recorded");
+        const refunded = await seedEntry({ jobId });
+        const shortfalled = await seedEntry({ jobId });
+        const pending = await seedEntry({ jobId });
+        await repo.recordGatewayRefund({
+          ledgerEntryId: refunded.id,
+          jobId,
+          paymentIntentId: "pi_pending_recorded",
+          amount: 5_000,
+          reference: "re_pending_recorded",
+        });
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: shortfalled.id,
+          jobId,
+          paymentIntentId: "pi_pending_recorded",
+          entryAmount: 5_000,
+          refundedAmount: 0,
+          shortfall: 5_000,
+        });
+        // 结果是完整分录（含金额、memo），不是只有 id
+        expect(await repo.listPendingRefundEntries(50)).toEqual([pending]);
+      });
+
+      it("parts 合计满额的排除，不满额的仍算待派发（与已处理集合互补）", async () => {
+        const jobId = await paidJob(1, "pi_pending_parts");
+        const full = await seedEntry({ jobId, amount: 15_000 });
+        const partial = await seedEntry({ jobId, amount: 15_000 });
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: full.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts",
+          amount: 15_000,
+          reference: "re_pending_full",
+          createdAt: PUBLISHED_AT,
+        });
+        // 满额的那条不回来，还没拆分过的那条在
+        expect(await repo.listPendingRefundEntries(50)).toEqual([partial]);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: partial.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts",
+          amount: 5_000,
+          reference: "re_pending_partial",
+          createdAt: PUBLISHED_AT,
+        });
+        // parts 不满额的仍在（下一轮按落库 parts 续退）
+        expect(await repo.listPendingRefundEntries(50)).toEqual([partial]);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: partial.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts_2",
+          amount: 10_000,
+          reference: "re_pending_partial_2",
+          createdAt: PUBLISHED_AT,
+        });
+        // 补满之后整条算处理完，不再回来
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      it("付款记录没有 PaymentIntent 的排除，没有付款记录的也排除；拿到 PI 后进结果", async () => {
+        const noIntent = await repo.saveJobAwaitingPayment(newJob(1), {
+          price: 10_000,
+          fee: 530,
+        });
+        const noPayment = await repo.saveJob(newJob(2));
+        const intentJobId = await paidJob(3, "pi_pending_intent");
+        const noIntentEntry = await seedEntry({ jobId: noIntent.id });
+        const noPaymentEntry = await seedEntry({ jobId: noPayment.id });
+        const intentEntry = await seedEntry({ jobId: intentJobId });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([intentEntry]);
+
+        await repo.setJobPaymentIntent(noIntent.id, "pi_pending_late");
+        expect(await repo.listPendingRefundEntries(50)).toEqual([
+          noIntentEntry,
+          intentEntry,
+        ]);
+      });
+
+      it("limit 生效：按写入顺序取前 N 条；不是正整数（0、负数、小数）返回空数组", async () => {
+        const first = await seedEntry({
+          jobId: await paidJob(1, "pi_pending_limit_1"),
+        });
+        const second = await seedEntry({
+          jobId: await paidJob(2, "pi_pending_limit_2"),
+        });
+        const third = await seedEntry({
+          jobId: await paidJob(3, "pi_pending_limit_3"),
+        });
+        expect(
+          (await repo.listPendingRefundEntries(2)).map((entry) => entry.id),
+        ).toEqual([first.id, second.id]);
+        expect(
+          (await repo.listPendingRefundEntries(1)).map((entry) => entry.id),
+        ).toEqual([first.id]);
+        // 超过存量时全量返回，顺序同账本写入顺序
+        expect(
+          (await repo.listPendingRefundEntries(50)).map((entry) => entry.id),
+        ).toEqual([first.id, second.id, third.id]);
+        for (const bad of [0, -1, 1.5]) {
+          expect(await repo.listPendingRefundEntries(bad)).toEqual([]);
+        }
+      });
+    });
+
     // #1995 拆 2/5：网关外退款登记。钱已在 Stripe 后台手工退了，Operator
     // 把退款号登记到分录上——审计记录与 gateway_refunds 同一事务写入。
     // 审计表没有列表方法：失败时「审计表没写」用「同一退款号随后还能
