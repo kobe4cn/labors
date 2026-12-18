@@ -3,7 +3,7 @@
 // 解除的可区分错误。存储层行为（并发恰好一次成功、已到期可再 Ban、
 // 事件按 seq 升序）在 #1937 的仓库契约与两侧测试里。
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   controlChars,
@@ -32,7 +32,7 @@ import {
 const NOW = new Date("2026-12-13T08:00:00.000Z");
 const REASON = "Repeated no-shows after check-in";
 
-function setup() {
+function setup(notifier: FakeNotifier = new FakeNotifier()) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const workerBan = createWorkerBanCommands(
@@ -40,12 +40,12 @@ function setup() {
       clock,
       repo,
       payments: new FakePaymentGateway(),
-      notifier: new FakeNotifier(),
+      notifier,
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     }),
   );
-  return { clock, repo, workerBan };
+  return { clock, repo, notifier, workerBan };
 }
 
 /** 建一个 Worker 账号（setup 的 repo 里没有用户，命令层要先查到角色）。 */
@@ -63,7 +63,7 @@ async function seedRequester(repo: InMemoryRepository, id: string) {
 
 describe("banWorker：理由校验", () => {
   it("合法理由：写一条 ban 事件，理由原样保存，返回带 workerId 的写入结果", async () => {
-    const { clock, repo, workerBan } = setup();
+    const { clock, repo, notifier, workerBan } = setup();
     await seedWorker(repo);
     const expiresAt = new Date(NOW.getTime() + 7 * 24 * 60 * 60_000);
 
@@ -92,6 +92,10 @@ describe("banWorker：理由校验", () => {
       expiresAt,
       at: NOW,
     });
+    // 恰好一条 workerBanned 站内通知，事件不带业务数据（#27）。
+    expect(notifier.items).toHaveLength(1);
+    expect(notifier.items[0]).toMatchObject({ userId: "worker-1" });
+    expect(notifier.items[0].event).toEqual({ kind: "workerBanned" });
   });
 
   it("expiresAt 传 null：不设到期（持续到解除），事件里 expiresAt 为 null", async () => {
@@ -110,9 +114,9 @@ describe("banWorker：理由校验", () => {
   });
 
   it.each(controlChars)(
-    "理由 × 控制字符（$label）：invalid_reason，不写事件",
+    "理由 × 控制字符（$label）：invalid_reason，不写事件、不发通知",
     async ({ value }) => {
-      const { repo, workerBan } = setup();
+      const { repo, notifier, workerBan } = setup();
       await seedWorker(repo);
       await expect(
         workerBan.banWorker({
@@ -123,13 +127,14 @@ describe("banWorker：理由校验", () => {
         }),
       ).rejects.toMatchObject({ code: "invalid_reason" });
       expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+      expect(notifier.items).toHaveLength(0);
     },
   );
 
   it.each(emptyAndLong)(
-    "理由 × 空 / 空白 / 超长（$label）：invalid_reason，不写事件",
+    "理由 × 空 / 空白 / 超长（$label）：invalid_reason，不写事件、不发通知",
     async ({ value }) => {
-      const { repo, workerBan } = setup();
+      const { repo, notifier, workerBan } = setup();
       await seedWorker(repo);
       await expect(
         workerBan.banWorker({
@@ -140,13 +145,14 @@ describe("banWorker：理由校验", () => {
         }),
       ).rejects.toMatchObject({ code: "invalid_reason" });
       expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+      expect(notifier.items).toHaveLength(0);
     },
   );
 
   it.each(nonStrings)(
-    "理由 × 非字符串（$label）：invalid_reason，不抛 TypeError",
+    "理由 × 非字符串（$label）：invalid_reason，不抛 TypeError、不发通知",
     async ({ value }) => {
-      const { repo, workerBan } = setup();
+      const { repo, notifier, workerBan } = setup();
       await seedWorker(repo);
       await expect(
         workerBan.banWorker({
@@ -157,6 +163,7 @@ describe("banWorker：理由校验", () => {
         }),
       ).rejects.toMatchObject({ code: "invalid_reason" });
       expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+      expect(notifier.items).toHaveLength(0);
     },
   );
 
@@ -337,8 +344,8 @@ describe("banWorker：目标必须是 Worker 账号", () => {
 });
 
 describe("banWorker：重复下 Ban", () => {
-  it("已被 Ban（未到期）再下 Ban：already_banned，事件数不变", async () => {
-    const { repo, workerBan } = setup();
+  it("已被 Ban（未到期）再下 Ban：already_banned，事件数不变、不发通知", async () => {
+    const { repo, notifier, workerBan } = setup();
     await seedWorker(repo);
     await workerBan.banWorker({
       workerId: "worker-1",
@@ -356,6 +363,9 @@ describe("banWorker：重复下 Ban", () => {
       }),
     ).rejects.toMatchObject({ code: "already_banned" });
     expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(1);
+    // 第二次（失败）的尝试不发通知：条数仍是第一次成功 Ban 的那一条。
+    expect(notifier.items).toHaveLength(1);
+    expect(notifier.items[0].event).toEqual({ kind: "workerBanned" });
   });
 
   it("上一次 Ban 已到期（按命令层的当前时刻判断）：可以再下 Ban", async () => {
@@ -381,9 +391,69 @@ describe("banWorker：重复下 Ban", () => {
   });
 });
 
+/** publish 直接 reject 的 Notifier（通知失败不拖垮下 Ban / 解除的用例）。 */
+class PublishFailsNotifier extends FakeNotifier {
+  publish(): Promise<void> {
+    return Promise.reject(new Error("notification channel down"));
+  }
+}
+
+describe("通知写入失败", () => {
+  it("通知写入失败不影响下 Ban：命令照常返回写入结果，错误只记一条日志且不带理由、不带错误文本（#2012）", async () => {
+    const { repo, workerBan } = setup(new PublishFailsNotifier());
+    await seedWorker(repo);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const result = await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: null,
+    });
+
+    expect(result).toMatchObject({ workerId: "worker-1", action: "ban" });
+    expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志完整文案只有 kind 和 id，没有理由、没有错误 message。
+    expect(error.mock.calls.flat().map(String).join(" ")).toBe(
+      "notification workerBanned worker-1: Error",
+    );
+    error.mockRestore();
+  });
+
+  it("通知写入失败不影响解除：命令照常返回写入结果，错误只记一条日志且不带理由、不带错误文本（#2012）", async () => {
+    const { repo, workerBan } = setup(new PublishFailsNotifier());
+    await seedWorker(repo);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await workerBan.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: null,
+    });
+    error.mockClear();
+
+    const result = await workerBan.unbanWorker({
+      workerId: "worker-1",
+      operatorId: "operator-2",
+      reason: "Appeal accepted",
+    });
+
+    expect(result).toMatchObject({ workerId: "worker-1", action: "unban" });
+    const events = await repo.listWorkerBanEvents("worker-1");
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ action: "unban" });
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls.flat().map(String).join(" ")).toBe(
+      "notification workerUnbanned worker-1: Error",
+    );
+    error.mockRestore();
+  });
+});
+
 describe("unbanWorker", () => {
   it("生效中的 Ban 被解除：写一条 unban 事件，理由原样，返回带 workerId 的写入结果", async () => {
-    const { repo, workerBan } = setup();
+    const { repo, notifier, workerBan } = setup();
     await seedWorker(repo);
     await workerBan.banWorker({
       workerId: "worker-1",
@@ -414,10 +484,16 @@ describe("unbanWorker", () => {
       reason: "Appeal accepted",
       expiresAt: null,
     });
+    // Ban、解除各一条，第二条是 workerUnbanned；事件不带业务数据（#27）。
+    expect(notifier.items).toHaveLength(2);
+    expect(notifier.items[0].userId).toBe("worker-1");
+    expect(notifier.items[0].event).toEqual({ kind: "workerBanned" });
+    expect(notifier.items[1].userId).toBe("worker-1");
+    expect(notifier.items[1].event).toEqual({ kind: "workerUnbanned" });
   });
 
-  it("没有 Ban（从未 Ban）：not_banned，不写事件", async () => {
-    const { repo, workerBan } = setup();
+  it("没有 Ban（从未 Ban）：not_banned，不写事件、不发通知", async () => {
+    const { repo, notifier, workerBan } = setup();
     await seedWorker(repo);
     await expect(
       workerBan.unbanWorker({
@@ -427,6 +503,7 @@ describe("unbanWorker", () => {
       }),
     ).rejects.toMatchObject({ code: "not_banned" });
     expect(await repo.listWorkerBanEvents("worker-1")).toHaveLength(0);
+    expect(notifier.items).toHaveLength(0);
   });
 
   it("Ban 已到期后再解除：not_banned（已到期算未 Ban）", async () => {
