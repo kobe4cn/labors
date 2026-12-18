@@ -105,8 +105,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "这个 Organization 还没有绑定付款方式，请联系管理员",
   "requester.postJob.orgError.noPaymentMethod.body":
     "管理员绑定付款方式后，就能以这个 Organization 的名义发布。",
+  // 402 提示不断言扣款结果（#2005）：有没有扣到钱以详情页真实状态为准。
   "requester.postJob.orgError.paymentFailed.title":
-    "没能用 Organization 的付款方式完成扣款，Job 没有发布",
+    "这张工单没有发布成功",
   "requester.postJob.orgError.paymentFailed.body":
     "你可以直接重试，或改用个人名义发布。",
   "requester.postJob.error.required": "请填写这一项。",
@@ -280,13 +281,17 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // （ADR 0004 第 4 条）。
   "requester.jobDetail.postGrabCancel.title": "取消后的金额",
   "requester.jobDetail.postGrabCancel.refund": "退回工单价格",
+  // 网关还没退（或差额没退出去）时的同一行（#1876）。
+  "requester.jobDetail.postGrabCancel.refundProcessing": "工单价格退款处理中",
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给工人）",
   "requester.jobDetail.postGrabCancel.serviceFeeKept": "平台服务费（不退）",
   // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
   // ?from= 预填发布页）。提示里工单价格与平台服务费分开写、不合并成一
-  // 个金额（ADR 0004）。
+  // 个金额（ADR 0004）。网关还没退时用 processing 变体（#1876）。
   "requester.jobDetail.republish.hint":
     "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
+  "requester.jobDetail.republish.hintProcessing":
+    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
@@ -391,6 +396,31 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.confirmRepair": "确认返修完成",
   "requester.jobDetail.warranty.confirmConflict":
     "这张返修申请现在不能确认，刷新后查看最新状态。",
+  // 发起质保期 Dispute（#1978，#1335 拆 1/2）：refused / timedOut、还在
+  // 质保期内且没有 Dispute 的 Claim 带「发起 Dispute」表单（说明加照片，
+  // 与 Worker 发起 Dispute 同一套规则）；提交后这条 Claim 显示等待运营
+  // 裁决（Operator 按术语表译「运营」，Dispute 不译）。
+  "requester.jobDetail.warranty.dispute.statementLabel": "写明分歧所在（必填）",
+  "requester.jobDetail.warranty.dispute.photoLabel": "添加照片（可选，最多 5 张）",
+  "requester.jobDetail.warranty.dispute.submit": "发起 Dispute",
+  "requester.jobDetail.warranty.dispute.pending": "已提交 Dispute，等待运营裁决",
+  // 说明的字段错误码（与 Worker 发起 Dispute 同一套）：不回显提交的说明。
+  "requester.jobDetail.warranty.dispute.error.statement.required":
+    "请写明分歧所在。",
+  "requester.jobDetail.warranty.dispute.error.statement.invalidCharacters":
+    "说明包含无法保存的字符，请去掉特殊字符后重试。",
+  "requester.jobDetail.warranty.dispute.error.statement.tooLong":
+    "说明不能超过 500 字。",
+  "requester.jobDetail.warranty.dispute.error.photo.tooMany":
+    "最多添加 5 张照片。",
+  "requester.jobDetail.warranty.dispute.error.photo.tooLarge":
+    "有一张照片太大。",
+  "requester.jobDetail.warranty.dispute.error.photo.invalid":
+    "照片读取失败，请重新选择图片文件。",
+  // 发起撞上状态变化的 409：Claim 已不是可争议的状态（被别处处理、
+  // 质保期已过或已有 Dispute）。
+  "requester.jobDetail.warranty.dispute.conflict":
+    "这张返修申请现在不能发起 Dispute，刷新后查看最新状态。",
   // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
   //「Block」，不用「黑名单」「熟人」）：未标记时两个按钮；已标记时显示
   // 当前状态和「取消」（互斥，后写覆盖，UI 只有一个状态）。不带 Worker

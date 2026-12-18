@@ -1727,6 +1727,144 @@ export function repositoryContract(
       expect((await repo.getJob(third.id))?.status).toBe("grabbed");
     });
 
+    // #1962（Ban 2b-1）：claimJob 的原子段里也查 Ban。marketplace 的
+    // grab 在入口先拦 banned，直接调 claimJob 才碰得到这一层；契约在
+    // InMemory 与 PG 两边都跑，锁定两个实现同拒绝、同顺序（open 之后、
+    // priceChanged 之前）。
+    it("claimJob 拒绝被 Ban 的 Worker（GrabRejectedError banned），Job 仍 open、无 Assignment（#1962）", async () => {
+      // banWorker 有外键兜底：契约里的 "worker-1" 默认不是真实用户，先建。
+      await repo.createUser({ id: "worker-1", phone: "+64211234581", role: "worker" });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      const rejection = await repo
+        .claimJob(job.id, "worker-1", GRABBED_AT)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("banned");
+      }
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([]);
+    });
+
+    it("claimJob 在 Ban 到期后（expiresAt ≤ at）照常成交（#1962，边界按到期那一刻起不再拦）", async () => {
+      await repo.createUser({ id: "worker-1", phone: "+64211234581", role: "worker" });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          // 到期时刻即 GRABBED_AT：claim 按入参 at 判断，恰好在边界上
+          expiresAt: GRABBED_AT,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRABBED_AT);
+      expect(claimed?.status).toBe("grabbed");
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      expect(await repo.listAssignments()).toEqual([claimed]);
+    });
+
+    it("claimJob 在 Ban 解除后照常成交（#1962）", async () => {
+      await repo.createUser({ id: "worker-1", phone: "+64211234581", role: "worker" });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+      expect(
+        await repo.unbanWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Cleared after appeal",
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRABBED_AT);
+      expect(claimed?.status).toBe("grabbed");
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      expect(await repo.listAssignments()).toEqual([claimed]);
+    });
+
+    it("claimJob 对被 Ban 的 Worker 先报 banned，再看价格变动（#1962 顺序：open → banned → priceChanged）", async () => {
+      await repo.createUser({
+        id: "worker-1",
+        phone: "+64211234581",
+        role: "worker",
+      });
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      const job = await repo.saveJob(newJob(1));
+      // 传入与当前价格不等的 expectedPrice：两种拒绝都满足时，应报 banned。
+      const rejection = await repo
+        .claimJob(job.id, "worker-1", GRABBED_AT, undefined, job.price + 1)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("banned");
+      }
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+    });
+
+    it("claimJob 在 Job 已不是 open 时，被 Ban 的 Worker 也照旧返回 undefined（#1962 顺序：open 在 banned 之前）", async () => {
+      await repo.createUser({
+        id: "worker-1",
+        phone: "+64211234581",
+        role: "worker",
+      });
+      const job = await repo.saveJob(newJob(1));
+      const other = await claimOrFail(repo, job.id, "worker-2");
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "Repeated no-shows",
+          expiresAt: null,
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+
+      expect(
+        await repo.claimJob(job.id, "worker-1", GRABBED_AT),
+      ).toBeUndefined();
+      expect(await repo.listAssignments()).toEqual([other]);
+    });
+
     it("transitionAssignment 期望状态不符或 id 不存在返回 undefined；成功时整体覆盖", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");
@@ -8173,6 +8311,89 @@ export function repositoryContract(
         // 同一 Worker 存成停用后不再列出（覆盖写语义同一份）。
         await repo.saveAutoGrabRule({ ...enabled, enabled: false });
         expect(await repo.listEnabledAutoGrabRules()).toEqual([]);
+      });
+
+      // #1955：「暂停已通知」标记。存储层只保证「同一次下跌只通知一次」
+      // 的去重语义；用标记发通知的是 #1114 的暂停子票。
+      describe("暂停已通知标记（markAutoGrabPauseNotified / clearAutoGrabPauseNotified）", () => {
+        it("没有规则时 mark 得 false；首存规则后首次 mark 得 true、再次 mark 得 false（同一次下跌只通知一次）", async () => {
+          const workerId = await newWorker("+64211234567");
+          const at = new Date("2026-12-17T05:00:00.000Z");
+          expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(
+            false,
+          );
+
+          await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+          expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(true);
+          expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(
+            false,
+          );
+
+          // 其他 Worker 的规则不受影响：没规则的第二个 Worker 仍是 false。
+          const other = await newWorker("+64211234568");
+          expect(await repo.markAutoGrabPauseNotified(other, at)).toBe(false);
+        });
+
+        it("clear 之后 mark 再得 true（Worker 恢复资格后，下次再跌时能再通知）；标记为空的 clear 也是幂等的", async () => {
+          const workerId = await newWorker("+64211234567");
+          await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+          expect(
+            await repo.markAutoGrabPauseNotified(
+              workerId,
+              new Date("2026-12-17T05:00:00.000Z"),
+            ),
+          ).toBe(true);
+
+          // 规则还在（clear 只清标记）；再 mark 重新放行。
+          await repo.clearAutoGrabPauseNotified(workerId);
+          expect(await repo.getAutoGrabRule(workerId)).toEqual(
+            maxDistanceRule(workerId),
+          );
+          expect(
+            await repo.markAutoGrabPauseNotified(
+              workerId,
+              new Date("2026-12-17T06:00:00.000Z"),
+            ),
+          ).toBe(true);
+
+          // 没写过标记的 Worker 上 clear 不报错、也没有副作用。
+          const other = await newWorker("+64211234568");
+          await repo.clearAutoGrabPauseNotified(other);
+          await repo.saveAutoGrabRule(maxDistanceRule(other));
+          expect(await repo.markAutoGrabPauseNotified(other, new Date())).toBe(
+            true,
+          );
+        });
+
+        it("mark 之后再 saveAutoGrabRule 覆盖保存，标记不被清掉：再 mark 仍得 false", async () => {
+          const workerId = await newWorker("+64211234567");
+          await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+          expect(await repo.markAutoGrabPauseNotified(workerId, new Date())).toBe(
+            true,
+          );
+
+          // 覆盖保存（字段有变化）不动标记：同一次下跌里 Worker 改规则
+          // 也不会被再通知一次。
+          await repo.saveAutoGrabRule({
+            ...maxDistanceRule(workerId),
+            minPriceCents: 6000,
+          });
+          expect(await repo.markAutoGrabPauseNotified(workerId, new Date())).toBe(
+            false,
+          );
+        });
+
+        it("workerId 形状非法：mark 得 false、clear 直接返回，都没有副作用", async () => {
+          const workerId = await newWorker("+64211234567");
+          await repo.saveAutoGrabRule(maxDistanceRule(workerId));
+          const at = new Date("2026-12-17T05:00:00.000Z");
+          for (const badId of ["", "bad\0id", "../worker-1", "worker\nid"]) {
+            expect(await repo.markAutoGrabPauseNotified(badId, at)).toBe(false);
+            await repo.clearAutoGrabPauseNotified(badId);
+          }
+          // 非法调用没碰已存的标记：合法 Worker 首次 mark 仍得 true。
+          expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(true);
+        });
       });
     });
 

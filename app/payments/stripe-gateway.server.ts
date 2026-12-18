@@ -2,7 +2,9 @@
 // 不用 on_behalf_of，也不用 transfer_data；#515 收款三方法；#1122 加
 // Organization 绑定付款方式的 SetupIntent 操作与离线扣款结果；#1317 加
 // Customer 幂等键与 SetupIntent 不存在的错误分类；#1474 退款的 metadata
-// 带账本分录 id；#1922 幂等冲突归到端口的 GatewayIdempotencyConflictError）。
+// 带账本分录 id；#1922 幂等冲突归到端口的 GatewayIdempotencyConflictError；
+// #1986 加 Top-up 的收款意图创建与取消，兜底查询跳过 Top-up 的意图，
+// ADR 0018）。
 // #1010 起由 app/core/marketplace.server.ts 接线；#1452 起 dev 和生产都用
 // 本适配器（只有 Vitest 经 PAYMENT_GATEWAY=fake 用 Fake）。#1451 起接线处
 // 把可选的 STRIPE_API_BASE 经 parseApiBaseUrl 校验后作为 apiBase 传入：
@@ -12,8 +14,9 @@
 // 专用主机，不受它影响；本适配器目前用不到这些接口，以后接入时要另想
 // 怎么指向替身。
 //
-// charge（改价、加价的补扣）与 payout（真实 Payout，#24）不在 #23 范围内，
-// 调用直接抛错，不做任何替代实现。
+// charge（改价的补扣）与 payout（真实 Payout，#24）不在 #23 范围内，调用
+// 直接抛错，不做任何替代实现；加价补付（Top-up）不走 charge，走
+// createTopUpPaymentIntent 的在线付款（#1491 / #1986，ADR 0018）。
 
 import Stripe from "stripe";
 
@@ -24,7 +27,9 @@ import {
   SetupIntentNotFoundError,
 } from "../core/ports";
 import type {
+  CancelPaymentIntentResult,
   CreatePaymentIntentInput,
+  CreateTopUpPaymentIntentInput,
   GatewayIntentStatus,
   PaymentGateway,
   PaymentIntentInfo,
@@ -200,6 +205,18 @@ function toPaymentIntentInfo(intent: Stripe.PaymentIntent): PaymentIntentInfo {
 }
 
 /**
+ * 是否 Top-up 的意图（#1986）：本适配器为 Top-up 建意图时在 metadata
+ * 里写了非空的 topUpId。事件体、Search 结果里的 metadata 都是不可信
+ * 输入，只有非空字符串才算数。
+ */
+function isTopUpIntent(intent: {
+  metadata?: Stripe.Metadata | null;
+}): boolean {
+  const topUpId = intent.metadata?.topUpId;
+  return typeof topUpId === "string" && topUpId !== "";
+}
+
+/**
  * 把地址翻成 SDK 的构造配置：只取协议、主机、端口（路径由 SDK 自己拼）。
  * 端口总是显式给：SDK 不传 port 时固定连 443、不分协议，http 地址没写
  * 端口（按 URL 的含义是 80）就会被连到 443。
@@ -327,8 +344,67 @@ export function createStripeGateway(
       }
     },
 
+    /**
+     * 为 Top-up 建收款意图（#1986，ADR 0018）：在线付款，只开卡、不
+     * confirm，客户端凭 clientSecret 在付款页完成；metadata 带 jobId 与
+     * topUpId，幂等键 `topup:<topUpId>`——与首次付款的键（jobId）空间
+     * 不同，同一 Job 的两笔意图互不命中。
+     */
+    async createTopUpPaymentIntent(
+      input: CreateTopUpPaymentIntentInput,
+    ): Promise<PaymentIntentInfo> {
+      const params: Stripe.PaymentIntentCreateParams = {
+        amount: input.amount,
+        currency: "nzd",
+        // 与首次付款同一对账分组：Top-up 也是这个 Job 的钱
+        transfer_group: input.jobId,
+        metadata: { jobId: input.jobId, topUpId: input.topUpId },
+        // 不开 automatic_payment_methods，理由同首次付款的在线路径
+        //（它开着时带出 Klarna 等跳转式付款方式，回跳 URL 带
+        // payment_intent_client_secret 进访问日志）
+        allowed_payment_method_types: ["card"],
+      };
+      const intent = await stripe.paymentIntents.create(params, {
+        // 幂等键按 Top-up 固定：同一个 topUpId 重复创建（重试、重放）
+        // 返回同一个意图。Stripe 幂等键缓存 24 小时，「一笔 Top-up 只
+        // 建一次」的长期去重由调用方按库里的状态负责
+        idempotencyKey: `topup:${input.topUpId}`,
+      });
+      return toPaymentIntentInfo(intent);
+    },
+
     async getPaymentIntent(id: string): Promise<PaymentIntentInfo> {
       return toPaymentIntentInfo(await stripe.paymentIntents.retrieve(id));
+    },
+
+    async cancelPaymentIntent(id: string): Promise<CancelPaymentIntentResult> {
+      try {
+        await stripe.paymentIntents.cancel(id);
+      } catch (error) {
+        // 已扣款成功的意图取消不了：Stripe 对状态不符的操作回 400
+        // payment_intent_unexpected_state（webhook 与本调用并发时，意图
+        // 可能刚好已经成功，#1986）。这是业务结果不是异常：只有明确
+        // 回答这个码才读回真实状态分类——已成功交回 succeeded（调用方
+        // 改走退款，ADR 0018），已取消交回 canceled；其余状态（如
+        // processing）不是「能取消而取消失败」，原样抛，不冒充业务结果。
+        // 别的码（鉴权、网络、限流）也照旧原样抛。
+        if (
+          !(error instanceof Stripe.errors.StripeInvalidRequestError) ||
+          error.code !== "payment_intent_unexpected_state"
+        ) {
+          throw error;
+        }
+        const intent = await stripe.paymentIntents.retrieve(id);
+        if (intent.status === "succeeded") {
+          return { outcome: "succeeded" };
+        }
+        if (intent.status === "canceled") {
+          return { outcome: "canceled" };
+        }
+        throw error;
+      }
+      // 取消成功的意图 Stripe 回 canceled 终态
+      return { outcome: "canceled" };
     },
 
     async findSucceededPaymentIntentByJob(
@@ -350,7 +426,12 @@ export function createStripeGateway(
       const page = await stripe.paymentIntents.search({
         query: `metadata['jobId']:'${jobId}'`,
       });
-      const intent = page.data.find((item) => item.status === "succeeded");
+      // Top-up 的意图（metadata 带 topUpId，#1986）不是首次付款：只有
+      // Top-up 成功不算这个 Job 首次付款成功，把它当首次付款找回会重复
+      // 记账。metadata 是不可信输入，判型同 isTopUpIntent
+      const intent = page.data.find(
+        (item) => item.status === "succeeded" && !isTopUpIntent(item),
+      );
       return intent === undefined ? undefined : toPaymentIntentInfo(intent);
     },
 

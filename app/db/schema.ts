@@ -1266,6 +1266,12 @@ export const autoGrabRules = pgTable(
     dailyCap: integer("daily_cap").notNull(),
     minIntervalMinutes: integer("min_interval_minutes").notNull(),
     enabled: boolean("enabled").notNull().default(false),
+    // 「暂停已通知」标记（#1955）：Reliability 掉到门槛以下、规则自动暂停
+    // 并通知过 Worker 一次的时刻。只是通知去重用的标记，不是「已暂停」的
+    // 事实来源（#1113：已暂停按 enabled 加资格实时算出）。saveAutoGrabRule
+    // 的 upsert 不写这一列（覆盖保存规则不清标记），由
+    // markAutoGrabPauseNotified / clearAutoGrabPauseNotified 维护。
+    pauseNotifiedAt: timestamp("pause_notified_at", { withTimezone: true }),
     updatedAt: at("updated_at"),
   },
   (table) => [

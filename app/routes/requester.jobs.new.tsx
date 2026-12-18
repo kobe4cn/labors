@@ -46,7 +46,7 @@ import {
   getServerOrganizations,
   paymentCollectionStatus,
 } from "../core/marketplace.server";
-import type { ServiceFeeRate } from "../core/ports";
+import type { Job, ServiceFeeRate } from "../core/ports";
 import type { OpenPhaseConfig } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
@@ -439,29 +439,45 @@ export async function action({ request }: Route.ActionArgs) {
       if (status === 400) {
         return orgFailureData(form, { orgError: "overLimit" }, 400);
       }
-      // 409 有两个来源（本票 decided）：别人的提交令牌（core 归属比对
-      // 不过）按令牌查得到 Job，照旧往外抛；Organization 没绑付款方式
-      // （发生在建单之前，查不到）给可读提示。
+      // 409 有两个来源，按命令层给的 reason 区分（#2006）：没绑付款方式
+      // 带 reason=noPaymentMethod，给可读提示；别人的提交令牌（core 归属
+      // 比对不过，data 为 null）照旧往外抛。不再按令牌查库反推——令牌
+      // 已落库又没绑付款方式时，反推会把可读提示吞掉。
       if (status === 409) {
-        const token = parsed.input.submissionToken;
         if (
-          token !== undefined &&
-          (await getServerRepository().findJobBySubmissionToken(token)) !==
-            undefined
+          (error as { data?: { reason?: string } | null } | null)?.data
+            ?.reason === "noPaymentMethod"
         ) {
-          throw error;
+          return orgFailureData(form, { orgError: "noPaymentMethod" }, 409);
         }
-        return orgFailureData(form, { orgError: "noPaymentMethod" }, 409);
+        throw error;
       }
       // 其余错误（网关抛错等，core 对离线扣款已先把 Job 结成
       // paymentFailed）统一按扣款失败回 402：不跳转、不 500。日志固定
       // 文案只带 jobId 与错误名，不带 error.message / declineCode。
-      const token = parsed.input.submissionToken;
-      const failedJob =
-        token === undefined
-          ? undefined
-          : await getServerRepository().findJobBySubmissionToken(token);
       const errorName = error instanceof Error ? error.name : typeof error;
+      const token = parsed.input.submissionToken;
+      // 反推用的查库自己抛错时看不出 Job 的真实状态（#2006）：不 500、
+      // 也不回 402（回 402 会换新令牌，用户重试可能再扣一次），跳 Job
+      // 列表让用户看真实状态，与下面「不是 paymentFailed 就去详情页」
+      // 同一处理方向。日志固定文案只带两个错误名，不带 message。
+      let failedJob: Job | undefined;
+      if (token !== undefined) {
+        try {
+          failedJob = await getServerRepository().findJobBySubmissionToken(
+            token,
+          );
+        } catch (lookupError) {
+          const lookupErrorName =
+            lookupError instanceof Error
+              ? lookupError.name
+              : typeof lookupError;
+          console.error(
+            `org publish lookup failed: ${errorName} / ${lookupErrorName}`,
+          );
+          return redirect("/requester/jobs");
+        }
+      }
       // 没落库就没走到扣款（建单在建意图之前）：不是扣款失败，照常往外
       // 抛，不伪装成「扣款失败」。
       if (failedJob === undefined) {

@@ -52,6 +52,10 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import type { Assignment, GeoFix, Job, VariationStatus } from "../core/ports";
+import type {
+  GatewayRefundRecord,
+  GatewayRefundShortfallRecord,
+} from "../core/ports/ledger";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { capturedAtByRef } from "../core/photo-captured-at";
 import {
@@ -99,15 +103,18 @@ import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
 import {
   abandonedAfterStart,
+  abandonmentRefundLine,
   postGrabCancelAmounts,
   refundCardAmounts,
+  type RefundCardLine,
 } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
-import { refundLineDisplay } from "../requester/refund-status";
+import { refundLineDisplay, type RefundLineDisplay } from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
+import { parseWarrantyDisputeForm } from "../requester/warranty-dispute-form";
 import {
   warrantyClaimStatusText,
   type WarrantyClaimDisplayStatus,
@@ -128,7 +135,7 @@ import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
-import { Field, Input } from "../ui/field";
+import { Field, Input, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
@@ -243,6 +250,35 @@ async function acceptanceDistanceRow(
     default:
       return check;
   }
+}
+
+/** 网关退款与差额记录的一次查询结果（listGatewayRefundOutcomes 的返回，
+ * #1873）。 */
+interface GatewayRefundOutcomes {
+  readonly refunds: readonly GatewayRefundRecord[];
+  readonly shortfalls: readonly GatewayRefundShortfallRecord[];
+}
+
+/**
+ * 一条退款分录按网关结果拆成 Refunded / Refund processing 两格（#1875）。
+ * 分录 id 未知（没有退款分录）时不去配对，按无网关记录处理；网关原始
+ * 记录不出这个函数，只有两格金额往下走（#1875 约定）。
+ */
+function refundLineOf(
+  line: RefundCardLine,
+  outcomes: GatewayRefundOutcomes,
+): RefundLineDisplay {
+  const match = <T extends { ledgerEntryId: string }>(
+    records: readonly T[],
+  ): T | undefined =>
+    line.ledgerEntryId === undefined
+      ? undefined
+      : records.find((record) => record.ledgerEntryId === line.ledgerEntryId);
+  return refundLineDisplay(
+    line.cents,
+    match(outcomes.refunds),
+    match(outcomes.shortfalls),
+  );
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -417,46 +453,71 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 显示，或只给重新发布的退款提示。金额与分录 id 都由 refundCardAmounts
   // 算（与 My jobs 列表两格同一口径）；每行再按网关结果拆成 Refunded /
   // Refund processing 两格（#1875，#1852 拆 4/6）：账本记了退款分录、
-  // 网关还没退时显示处理中。只查一次、只在退款卡非 null 时查，不随全表
-  // 增长；只下发两格金额，不下发网关原始记录（shortfall、
-  // paymentIntentId 等内部字样不进 Requester 页面）。
+  // 网关还没退时显示处理中。
   const refundCard = refundCardAmounts(job, assignments, ledger);
-  const refund = await (async () => {
-    if (refundCard === null) return null;
-    const outcomes = await repo.listGatewayRefundOutcomes([job.id]);
-    const line = (cardLine: typeof refundCard.jobPrice) => {
-      // 分录 id 未知（没有退款分录，如 0 元 Service Fee）时不去配对，
-      // 按无网关记录处理。
-      const match = <T extends { ledgerEntryId: string }>(
-        records: readonly T[],
-      ): T | undefined =>
-        cardLine.ledgerEntryId === undefined
-          ? undefined
-          : records.find((r) => r.ledgerEntryId === cardLine.ledgerEntryId);
-      return refundLineDisplay(
-        cardLine.cents,
-        match(outcomes.refunds),
-        match(outcomes.shortfalls),
-      );
-    };
-    return {
-      jobPrice: line(refundCard.jobPrice),
-      serviceFee: line(refundCard.serviceFee),
-    };
-  })();
   // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
   //（#963 起免责退出的单 Job 同样是 cancelled，自动进来；Abandonment
   // 回 open 的不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
   // job.price，不能按价格推算；Service Fee 用 row.serviceFeeCents（账本
-  // FEE 净额，含追加部分），Grab 后一律不退（ADR 0004）。只下发金额
-  // 数字（loader 数据要过 JSON 序列化）。
-  const postGrabCancel =
+  // FEE 净额，含追加部分），Grab 后一律不退（ADR 0004）。退回的每笔
+  // 分录在 refundLines 里（#1876），下面按网关结果拆成两格金额。
+  const postGrabCancelBase =
     row.status === "cancelled" && assignment !== undefined
-      ? {
-          ...postGrabCancelAmounts(job.id, ledger),
-          serviceFeeCents: row.serviceFeeCents,
-        }
+      ? postGrabCancelAmounts(job.id, ledger)
       : null;
+  // 开工后放弃（#631）：决定重新发布区要不要退款提示；#1876 起提示按
+  // 网关结果区分已退 / 处理中。
+  const abandoned = abandonedAfterStart(job, assignments);
+  // 网关结果一次查询（#1875、#1876）：退款卡、Grab 后取消卡、开工后
+  // 放弃的提示三者互斥，每次请求最多命中一个；命中才查（两张表各一条
+  // SQL，不随全表增长），不命中不查。只按分录 id 配对算金额，网关原始
+  // 记录（shortfall、paymentIntentId 等）不进 Requester 页面。
+  const outcomes =
+    refundCard !== null || postGrabCancelBase !== null || abandoned
+      ? await repo.listGatewayRefundOutcomes([job.id])
+      : { refunds: [], shortfalls: [] };
+  const refund =
+    refundCard === null
+      ? null
+      : {
+          jobPrice: refundLineOf(refundCard.jobPrice, outcomes),
+          serviceFee: refundLineOf(refundCard.serviceFee, outcomes),
+        };
+  // Grab 后取消卡的退回行按网关结果拆两格加总（#1876）：金额口径仍是
+  // 账本分录的合计，多笔分录逐行配对后相加。只下发金额数字（loader
+  // 数据要过 JSON 序列化）。
+  const postGrabCancel = (() => {
+    if (postGrabCancelBase === null) return null;
+    let refundedCents = 0;
+    let processingCents = 0;
+    for (const line of postGrabCancelBase.refundLines) {
+      const display = refundLineOf(line, outcomes);
+      refundedCents += display.refundedCents;
+      processingCents += display.processingCents;
+    }
+    return {
+      refundCents: postGrabCancelBase.refundCents,
+      callOutFeeCents: postGrabCancelBase.callOutFeeCents,
+      serviceFeeCents: row.serviceFeeCents,
+      refundedCents,
+      processingCents,
+    };
+  })();
+  // 开工后放弃的退款提示（#1876）：有网关记录且差额退完（两格都是 0，
+  // processingCents 不大于 0）才说「已退回」；还没有网关记录、或只退了
+  // 部分（shortfall），提示处理中（#1852 拍板：不新增「部分已退」文案，
+  // processingCents > 0 即处理中）。没有退款分录（托管净额 0）同样按
+  // 已退处理——没有钱在途，不夸大成处理中。
+  const abandonedAfterStartHint = abandoned
+    ? {
+        processing: (() => {
+          const line = abandonmentRefundLine(job.id, ledger);
+          return line !== null
+            ? refundLineOf(line, outcomes).processingCents > 0
+            : false;
+        })(),
+      }
+    : null;
   // 发布时金额（#695 拆 4d-4，#1412）：Grab 前取消的单显示发布那一刻的
   // Job 价格与 Service Fee，让 Requester 看到「当初付了多少」。条件不能
   // 只看 refundCard：没人抢、到点过期的单也有退款卡（#1574），不在本票
@@ -623,7 +684,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 规则同 #1685 的 Core（#1699）：看有没有挡住再发起的 Claim——
   // RAISE_BLOCKING_CLAIM_STATUSES 比「未结束」多 reassigned（另派返修
   // 进行中也不给发），查回来在内存里判断。只下发
-  // 格式化好的串、状态、id（只给列表项当 React key）和 canRaise：不带
+  // 格式化好的串、状态、id（只给列表项当 React key）、canRaise，和 #1978
+  // 起逐条 Claim 的 Dispute 状态（dispute / canRaiseDispute）：不带
   // Date、workerId、requesterId、assignmentId 或整条 Claim（loader 数据
   // 要过 JSON 序列化）。「现在」用生产时钟 new Date()（同上面 Variation
   // 的过期判断）；提交时是否仍在期内由 action 调 Core 再判一次。
@@ -647,9 +709,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       : await getServerWarrantyClaimStore().listByAssignment(
           acceptedAssignment.id,
         );
+  // 质保期 Dispute（#1978，#1335 拆 1/2）：每次请求与 Claim 一样一次查回
+  //（listDisputesByAssignment，不随 Claim 数量增长），按 claimId 建 Map，
+  // 逐条 Claim 判断有没有 Dispute、还在等裁决。
+  const assignmentDisputes =
+    acceptedAssignment === undefined || warrantyDayKey === null
+      ? []
+      : await getServerWarrantyClaimStore().listDisputesByAssignment(
+          acceptedAssignment.id,
+        );
+  const disputeByClaim = new Map(
+    assignmentDisputes.map(({ dispute, claim }) => [claim.id, dispute]),
+  );
   const openClaim = assignmentClaims.find((claim) =>
     RAISE_BLOCKING_CLAIM_STATUSES.includes(claim.status),
   );
+  // 「还在质保期内」按页面加载时刻算（生产时钟 new Date()，同上面的
+  // Variation 过期判断）；提交时是否仍在期内由 action 调 Core 再判一次。
+  // 发起 Dispute 的表单按它逐条 Claim 下发 canRaiseDispute。
+  const warrantyActiveNow =
+    acceptedAt !== undefined &&
+    isWithinWarranty(acceptedAt, job.category?.warrantyDays, new Date());
   // 新的在前：store 按写入顺序返回，这里按发起时间倒序（同刻按 id，
   // 比较写法同 app/requester/job-rows.ts）。说明是用户内容：原文下发，
   // 译文按阅读者语言算（#807），逐条串行 await（#806 的决定）。
@@ -670,6 +750,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         : undefined;
     const repairSubmitted =
       claim.status === "reassigned" && repair?.status === "submitted";
+    // 这张 Claim 的质保期 Dispute（#1978）：有记录就下发 { pending }——
+    // 「等待裁决」按 Dispute 存在且 resolvedAt 为空判断，不看 Claim 状态
+    //（有 Dispute 时 Claim 仍是 refused）；「等待裁决」之外（没有记录）
+    // 是 null。canRaiseDispute 的口径同 Core 的 raiseDispute（#432 决定
+    // 2A）：refused / timedOut、还在质保期内、还没有 Dispute。
+    const claimDispute = disputeByClaim.get(claim.id) ?? null;
     claimViews.push({
       id: claim.id,
       descriptionText: claim.description.text,
@@ -681,6 +767,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       status: claim.status,
       displayStatus: repairSubmitted ? "reassignedRepairSubmitted" : claim.status,
       canConfirm: claim.status === "repairSubmitted" || repairSubmitted,
+      dispute:
+        claimDispute === null
+          ? null
+          : {
+              pending:
+                claimDispute.resolvedAt === undefined,
+            },
+      canRaiseDispute:
+        (claim.status === "refused" || claim.status === "timedOut") &&
+        warrantyActiveNow &&
+        claimDispute === null,
     });
   }
   const warranty =
@@ -767,7 +864,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // useParams，渲染数据统一走 loader）。
     jobId: job.id,
     canRepublish,
-    abandonedAfterStart: abandonedAfterStart(job, assignments),
+    // 开工后放弃的提示数据（#1876）：null 是没有放弃（只显示链接），
+    // processing 区分「已退回」与「处理中」两种提示文案。
+    abandonedAfterStart: abandonedAfterStartHint,
     // 去付款按钮（#1482）：href 用同一个 jobId 拼。
     canPay,
     // 隐藏支付失败的单（#1414）：只下发布尔值，不下发 hiddenAt
@@ -812,6 +911,7 @@ const KNOWN_INTENTS = new Set([
   "reject",
   "raiseWarrantyClaim",
   "confirmWarrantyRepair",
+  "raiseWarrantyDispute",
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的四个（等于原价、
@@ -878,6 +978,13 @@ type WarrantyClaimView = {
   /** 是否带「确认返修完成」按钮（#1595）：原 Worker 返修已提交，或另派
    *  返修的返修单已提交。 */
   canConfirm: boolean;
+  /** 这张 Claim 的质保期 Dispute（#1978）：有记录时 { pending }——
+   *  pending 按 resolvedAt 为空判断（不看 Claim 状态）；没有记录是
+   *  null。整条 Dispute 不下发。 */
+  dispute: { pending: boolean } | null;
+  /** 是否带「发起 Dispute」表单（#1978）：refused / timedOut、还在质保
+   *  期内（按页面加载时刻）、还没有 Dispute。 */
+  canRaiseDispute: boolean;
 };
 
 /** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
@@ -908,6 +1015,17 @@ const WARRANTY_CLAIM_CONFLICT_REASONS: readonly WarrantyClaimConflictReason[] =
 function confirmRepairConflictData() {
   return data(
     { conflict: true, intent: "confirmWarrantyRepair" as const },
+    { status: 409 },
+  );
+}
+
+/** 发起质保期 Dispute 撞上状态变化的 409（#1978；形状同确认返修完成：
+ *  conflict + intent，不带 reason——Claim 已不是可争议的状态（被别处
+ *  处理、质保期已过或已有 Dispute）时都用这一条，不回显 Core 的英文
+ *  message）。 */
+function warrantyDisputeConflictData() {
+  return data(
+    { conflict: true, intent: "raiseWarrantyDispute" as const },
     { status: 409 },
   );
 }
@@ -1416,6 +1534,64 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
   }
+  if (intent === "raiseWarrantyDispute") {
+    // 发起质保期 Dispute（#1978，#1335 拆 1/2）：对 refused / timedOut、
+    // 还在质保期内且没有 Dispute 的 Claim 交 Operator 裁决。表单先整体
+    // 校验再动任何东西：claimId 同确认返修完成（getAll 挡重复字段与
+    // File，isPlausibleId 挡控制字符、斜杠、非 ASCII 近形字符、超长串），
+    // 不合格 404、不回显提交值；说明与照片走 parseWarrantyDisputeForm
+    //（包 Worker 发起 Dispute 的同一层解析）——Core 的
+    // validateDisputeRaiseInput 抛普通 Error，不先挡会冒成 500，400 只
+    // 带固定错误码。
+    const lang = await getLang(request);
+    const parsed = await parseWarrantyDisputeForm(form, lang);
+    if (!parsed.ok) {
+      if (parsed.kind === "claimId") {
+        throw data(null, { status: 404 });
+      }
+      return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
+    }
+    // 页面上的表单只作用于本单（口径同确认返修完成）：claimId 必须是
+    // 这张 Job 的 Claim，别的单（即便同一 Requester / 组织）一律 404，
+    // 与「不存在」不可区分，不落库。
+    const targetClaim = await getServerWarrantyClaimStore().get(
+      parsed.value.claimId,
+    );
+    if (targetClaim === undefined || targetClaim.jobId !== job.id) {
+      throw data(null, { status: 404 });
+    }
+    try {
+      // 归属由 Core 比对 Claim 的 requesterId（ADR 0007：onBehalfOf 时是
+      // orgId，组织成员可代发）；状态、质保期（按提交时刻）、有没有
+      // Dispute 都由 Core 按当前数据判定。照片 put 在 Core 里做，路由不
+      // 调 photo-store；发起不改 Claim / Assignment 状态、不动账本
+      //（#432 决定 2A）。
+      await commands.raiseWarrantyDispute(
+        parsed.value.claimId,
+        { statement: parsed.value.statement, photos: parsed.value.photos },
+        { onBehalfOf },
+      );
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // 映射按 error.name 判断、不用 instanceof（写法同发起 Claim 分支）。
+      // 不存在与非本人（WarrantyClaimAccessError）→ 404：归属门之外的
+      // 第二道防线；状态不对（WarrantyClaimStateError）、质保期已过
+      //（WarrantyPeriodEndedError）、已有 Dispute（含并发落败，
+      // WarrantyDisputeAlreadyExistsError）→ 409；其他错误原样抛出。
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "WarrantyClaimAccessError") {
+        throw data(null, { status: 404 });
+      }
+      if (
+        errorName === "WarrantyClaimStateError" ||
+        errorName === "WarrantyPeriodEndedError" ||
+        errorName === "WarrantyDisputeAlreadyExistsError"
+      ) {
+        return warrantyDisputeConflictData();
+      }
+      throw error;
+    }
+  }
   // 收藏 / 拉黑接单的 Worker（#739）：目标 Worker 取自服务端读到的本单
   // 在用的 Assignment（写法同 rate 分支），表单不提交 workerId——夹带的
   // 字段被忽略。kind 用 getAll 取（挡重复字段与 File，写法同 rate 的
@@ -1740,6 +1916,30 @@ export default function RequesterJobDetailPage() {
           `requester.jobDetail.warranty.error.${actionData.fieldErrors.description}`,
         )
       : undefined;
+  // 发起质保期 Dispute 表单（#1978）的字段错误：同上按
+  // disputeStatement / disputePhoto 键收窄（fieldErrors 是本页各表单的
+  // 联合，键不重叠）。照片错误码与 Worker 完工表单同一套
+  //（collectPhotos），文案用 requester 自己的键。
+  const disputeStatementError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    "disputeStatement" in actionData.fieldErrors &&
+    actionData.fieldErrors.disputeStatement !== undefined
+      ? t(
+          lang,
+          `requester.jobDetail.warranty.dispute.error.statement.${actionData.fieldErrors.disputeStatement}`,
+        )
+      : undefined;
+  const disputePhotoError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    "disputePhoto" in actionData.fieldErrors &&
+    actionData.fieldErrors.disputePhoto !== undefined
+      ? t(
+          lang,
+          `requester.jobDetail.warranty.dispute.error.photo.${actionData.fieldErrors.disputePhoto}`,
+        )
+      : undefined;
   // 发起表单和「已结束」提示只跟挡住再发起的 Claim 互斥（#1543，#1699
   // 改用 RAISE_BLOCKING_CLAIM_STATUSES、与 Core 同口径）：区块列出全部
   // Claim 之后，已结束（含另派取消退回 refused）的不拦表单，reassigned
@@ -1782,6 +1982,10 @@ export default function RequesterJobDetailPage() {
     } else if (actionData.intent === "confirmWarrantyRepair") {
       // 确认返修完成的冲突（#1583）一条文案：不能落到通用的 editConflict。
       conflictText = t(lang, "requester.jobDetail.warranty.confirmConflict");
+    } else if (actionData.intent === "raiseWarrantyDispute") {
+      // 发起质保期 Dispute 的冲突（#1978）一条文案：Claim 已不是可争议
+      // 的状态（被别处处理、质保期已过或已有 Dispute）。
+      conflictText = t(lang, "requester.jobDetail.warranty.dispute.conflict");
     } else if (claimConflict !== undefined) {
       // 发起 Warranty Claim 的三种冲突（#1542）按 reason 各一条文案。
       conflictText = t(
@@ -2299,19 +2503,34 @@ export default function RequesterJobDetailPage() {
       {/* Grab 后取消的金额卡（#893）：退回的 Job 价格、Check-in 后付给
           Worker 的 Call-out Fee、不退的 Service Fee 各一行，金额全部
           取自账本（loader 的 postGrabCancel），不加合计行（ADR 0004
-          第 4 条）。Call-out Fee 为 0（没 Check-in 就取消）时不出该行。 */}
+          第 4 条）。Call-out Fee 为 0（没 Check-in 就取消）时不出该行。
+          退回的 Job 价格按网关结果拆两行（#1876，#1852 拆 5）：网关退了
+          的部分显示已退金额；还没退（或只退了部分）的另显示处理中行，
+          和退款卡同一规则；两格都是 0（Call-out Fee ≥ 托管净额，没有
+          退款分录）照旧只显示 NZ$0.00 的已退行。 */}
       {postGrabCancel !== null && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.postGrabCancel.title")}
           </h2>
           <div className="mt-2 text-sm">
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <span className="text-muted-foreground">
-                {t(lang, "requester.jobDetail.postGrabCancel.refund")}
-              </span>
-              <Money cents={postGrabCancel.refundCents} lang={lang} />
-            </div>
+            {(postGrabCancel.refundedCents > 0 ||
+              postGrabCancel.processingCents === 0) && (
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.postGrabCancel.refund")}
+                </span>
+                <Money cents={postGrabCancel.refundedCents} lang={lang} />
+              </div>
+            )}
+            {postGrabCancel.processingCents > 0 && (
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.postGrabCancel.refundProcessing")}
+                </span>
+                <Money cents={postGrabCancel.processingCents} lang={lang} />
+              </div>
+            )}
             {postGrabCancel.callOutFeeCents > 0 && (
               <div className="flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">
@@ -2331,18 +2550,22 @@ export default function RequesterJobDetailPage() {
       )}
       {/* 重新发布（#637）：过期单给「重新发布」链接（发布页按 ?from=
           预填原内容，日期 / 时段重新选）；开工后 Abandonment 过期的另外
-          提示退款说明（工单价格与 Service Fee 分开写，ADR 0004）。开工前
-          放弃、之后没人抢而过期的单只显示链接。Organization Member 代看
-          的单不显示链接（loader 的 canRepublish 已挡），退款提示照常显示。 */}
-      {(canRepublish || abandonedAfterStart) && (
+          提示退款说明（工单价格与 Service Fee 分开写，ADR 0004）。网关
+          退款还没派发（或只退了部分）时提示处理中（#1876，#1852 拆 5），
+          不在钱没退全时说「已退回」。开工前放弃、之后没人抢而过期的单
+          只显示链接。Organization Member 代看的单不显示链接（loader 的
+          canRepublish 已挡），退款提示照常显示。 */}
+      {(canRepublish || abandonedAfterStart !== null) && (
         <Card>
-          {abandonedAfterStart && (
+          {abandonedAfterStart !== null && (
             <p className="text-sm text-muted-foreground">
-              {t(lang, "requester.jobDetail.republish.hint")}
+              {abandonedAfterStart.processing
+                ? t(lang, "requester.jobDetail.republish.hintProcessing")
+                : t(lang, "requester.jobDetail.republish.hint")}
             </p>
           )}
           {canRepublish && (
-            <div className={abandonedAfterStart ? "mt-3" : undefined}>
+            <div className={abandonedAfterStart !== null ? "mt-3" : undefined}>
               <Button
                 as="link"
                 variant="secondary"
@@ -2745,7 +2968,9 @@ export default function RequesterJobDetailPage() {
           Input：Core 拒绝 TAB / 换行，不用 textarea。assignmentId 不从
           表单取（服务端按 jobId 找本单在用的 Assignment）。409 的冲突
           文案在上方冲突区——409 会强制重读 loader，表单可能已换成
-          Claim 或「已结束」。以后 #1335 在这里加「发起 Dispute」表单。 */}
+          Claim 或「已结束」。#1978 起 refused / timedOut、还在质保期内、
+          还没有 Dispute 的 Claim 带「发起 Dispute」表单（说明加照片），
+          已提交的说「等待 Operator 裁决」。 */}
       {warranty !== null && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -2806,6 +3031,81 @@ export default function RequesterJobDetailPage() {
                         {t(lang, "requester.jobDetail.warranty.confirmRepair")}
                       </Button>
                     </Form>
+                  )}
+                  {/* 发起质保期 Dispute（#1978，#1335 拆 1/2）：按 loader
+                      算好的 canRaiseDispute 出现——refused / timedOut、
+                      还在质保期内、还没有 Dispute 的那条。同一单可能同时
+                      有多条这样的 Claim，表单带 claimId 指明是哪一条。
+                      说明可以分行（Textarea），照片是辅证、0–5 张；状态
+                      被别处推进时 409，文案在上方冲突区——409 会强制重读
+                      loader，表单可能已换成「等待裁决」。字段错误只带固
+                      定错误码、不回显提交值。 */}
+                  {claim.canRaiseDispute && (
+                    <Form
+                      method="post"
+                      encType="multipart/form-data"
+                      className="flex flex-col gap-3"
+                    >
+                      <input
+                        type="hidden"
+                        name="intent"
+                        value="raiseWarrantyDispute"
+                      />
+                      <input type="hidden" name="claimId" value={claim.id} />
+                      <Field
+                        label={t(
+                          lang,
+                          "requester.jobDetail.warranty.dispute.statementLabel",
+                        )}
+                        error={disputeStatementError}
+                      >
+                        {(control) => (
+                          <Textarea
+                            name="statement"
+                            required
+                            maxLength={MAX_CLAIM_DESCRIPTION_LENGTH}
+                            {...control}
+                          />
+                        )}
+                      </Field>
+                      <Field
+                        label={t(
+                          lang,
+                          "requester.jobDetail.warranty.dispute.photoLabel",
+                        )}
+                        error={disputePhotoError}
+                      >
+                        {(control) => (
+                          <Input
+                            type="file"
+                            name="photos"
+                            accept="image/*"
+                            multiple
+                            {...control}
+                          />
+                        )}
+                      </Field>
+                      <div>
+                        <Button type="submit" disabled={busy}>
+                          {t(
+                            lang,
+                            "requester.jobDetail.warranty.dispute.submit",
+                          )}
+                        </Button>
+                      </div>
+                    </Form>
+                  )}
+                  {/* 已提交 Dispute、还没裁决（#1978）：按 loader 下发的
+                      dispute.pending 显示——有 Dispute 时 Claim 状态仍是
+                      refused，不能拿 Claim 状态判断。裁决由后续子票接上
+                      （#1335 拆 2/2）。 */}
+                  {claim.dispute?.pending && (
+                    <p className="text-sm text-muted-foreground">
+                      {t(
+                        lang,
+                        "requester.jobDetail.warranty.dispute.pending",
+                      )}
+                    </p>
                   )}
                 </li>
               ))}

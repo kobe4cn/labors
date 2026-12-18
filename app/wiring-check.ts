@@ -31,14 +31,12 @@ export type RouteEntry = { path: string; file: string };
 // 带票号的项是已知的缺口：那张票合并时把对应的项删掉，不删会被下面的真实仓库用例
 // 报成「已不是缺口」。
 export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
-  // 质保：其余质保命令已有路由调用（发起 / 确认在 Requester 的 Job 详情页，
-  // 接受 / 拒绝 / 提交返修在 Worker 的 Assignment 详情页，另派 / 取消另派
-  // 在财务的 Claim 详情页，被另派的 Worker 提交返修在返修单页），超时由
-  // advanceToNow 推进。直接 Guarantee 入口由 #1337 删除，不再补入口。
+  // 质保：其余质保命令已有路由调用（发起 Claim / 确认 / 发起质保期
+  // Dispute 在 Requester 的 Job 详情页，接受 / 拒绝 / 提交返修在 Worker
+  // 的 Assignment 详情页，另派 / 取消另派在财务的 Claim 详情页，被另派
+  // 的 Worker 提交返修在返修单页），超时由 advanceToNow 推进。直接
+  // Guarantee 入口由 #1337 删除，不再补入口。
   guaranteeWarrantyClaim: "由 #1337 删除",
-  // 质保期 Dispute：#1334（拆票 1/5）只做建表、core 与命令层，发起入口
-  // （Requester / 组织成员对 refused / timedOut 的 Claim）由后续子票接线。
-  raiseWarrantyDispute: "#1334 后续子票",
   // Organization：入口由 #1478 接上。
   registerOrganization: "#1478",
   addOrganizationMember: "#1478",
