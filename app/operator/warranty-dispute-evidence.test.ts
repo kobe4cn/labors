@@ -81,9 +81,9 @@ describe("warrantyDisputeEvidenceView：字段组装", () => {
   it("guaranteed 状态有文案：en、zh-CN 都与 Requester 页面的 guaranteed 文案一致", () => {
     const claim = { ...CLAIM, id: "claim-1", status: "guaranteed" as const };
     const dispute = { ...DISPUTE, id: "dispute-1" };
-    expect(warrantyDisputeEvidenceView(claim, dispute, "Alice", "en").statusLabel).toBe(
-      "Refunded under the Guarantee",
-    );
+    expect(
+      warrantyDisputeEvidenceView(claim, dispute, "Alice", "en").statusLabel,
+    ).toBe("Refunded under the Guarantee");
     expect(
       warrantyDisputeEvidenceView(claim, dispute, "Alice", "zh-CN").statusLabel,
     ).toBe("已由平台兜底赔付");
@@ -102,7 +102,9 @@ describe("warrantyDisputeEvidenceView：字段组装", () => {
   ] as const)("队列状态 %s 的文案不变：en %s，zh-CN %s", (status, en, zh) => {
     const claim = { ...CLAIM, id: "claim-1", status };
     const dispute = { ...DISPUTE, id: "dispute-1" };
-    expect(warrantyDisputeEvidenceView(claim, dispute, "Alice", "en").statusLabel).toBe(en);
+    expect(
+      warrantyDisputeEvidenceView(claim, dispute, "Alice", "en").statusLabel,
+    ).toBe(en);
     expect(
       warrantyDisputeEvidenceView(claim, dispute, "Alice", "zh-CN").statusLabel,
     ).toBe(zh);

@@ -539,7 +539,8 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
 
     await expect
       .poll(
-        async () => (await warrantyClaims().getForOperator(claim.id))?.claim.status,
+        async () =>
+          (await warrantyClaims().getForOperator(claim.id))?.claim.status,
       )
       .toBe("guaranteed");
   });
