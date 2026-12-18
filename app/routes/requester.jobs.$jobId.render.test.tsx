@@ -1820,6 +1820,38 @@ describe("/requester/jobs/:jobId 渲染：打回记录（#1614）", () => {
     expect(textsOf(cards[0]!, "p")).not.toContain("Location not provided");
   });
 
+  it("同一分钟内用同一条理由打回两次：两条记录都渲染（#2163）", () => {
+    const same: RejectionView = {
+      reason: "Still not fitted properly",
+      reasonLang: "en",
+      rejectedAtText: "10 Jan 2027, 9:30 am",
+      photos: [],
+    };
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      rejections: [same, { ...same }],
+    });
+
+    expectPageBody(html);
+    const cards = rejectionCards(html, "Rejection history");
+    expect(cards).toHaveLength(1);
+    expect(entriesOf(cards[0]!)).toEqual([
+      {
+        heading: ["Rejected on 10 Jan 2027, 9:30 am"],
+        reason: ["Still not fitted properly"],
+        photoSrcs: [],
+      },
+      {
+        heading: ["Rejected on 10 Jan 2027, 9:30 am"],
+        reason: ["Still not fitted properly"],
+        photoSrcs: [],
+      },
+    ]);
+  });
+
   it.each(["rejected", "evidenceSubmitted", "accepted"] as const)(
     "%s：只要有记录就显示（验收区此时不在 / 另行渲染，记录块不受它影响）",
     (status) => {
