@@ -90,6 +90,91 @@ describe("warrantyDisputeEvidenceView：字段组装", () => {
   });
 });
 
+// 裁决状态（#2106，质保 5a）：只从已读到的 Dispute 推导，判断顺序是
+// resolvedAt → submittedAt → 待裁；结案时 submittedAt 也有值，顺序反了
+// 会把已结案显示成待财务确认。
+describe("warrantyDisputeEvidenceView：裁决状态", () => {
+  const claim = { ...CLAIM, id: "claim-1" };
+
+  it("没提交裁决：pending，不带种类、金额与经手人", () => {
+    const view = warrantyDisputeEvidenceView(
+      claim,
+      { ...DISPUTE, id: "dispute-1" },
+      "Alice",
+      "en",
+    );
+    expect(view.verdict).toEqual({ status: "pending" });
+  });
+
+  it("提交了退款、未确认：awaitingConfirmation，kind refund、amountCents 1000", () => {
+    const view = warrantyDisputeEvidenceView(
+      claim,
+      {
+        ...DISPUTE,
+        id: "dispute-1",
+        verdictKind: "refund",
+        amountCents: 1000,
+        submittedBy: "operator-1",
+        submittedAt: new Date("2026-12-12T01:00:00Z"),
+      },
+      "Alice",
+      "en",
+    );
+    expect(view.verdict).toEqual({
+      status: "awaitingConfirmation",
+      kind: "refund",
+      amountCents: 1000,
+      submittedBy: "operator-1",
+    });
+  });
+
+  it("提交了驳回、未确认：awaitingConfirmation，kind reject、没有 amountCents", () => {
+    const view = warrantyDisputeEvidenceView(
+      claim,
+      {
+        ...DISPUTE,
+        id: "dispute-1",
+        verdictKind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: new Date("2026-12-12T01:00:00Z"),
+      },
+      "Alice",
+      "en",
+    );
+    expect(view.verdict).toEqual({
+      status: "awaitingConfirmation",
+      kind: "reject",
+      submittedBy: "operator-1",
+    });
+    expect(view.verdict.amountCents).toBeUndefined();
+  });
+
+  it("财务已确认：resolved，带种类、金额、提交人与确认人", () => {
+    const view = warrantyDisputeEvidenceView(
+      claim,
+      {
+        ...DISPUTE,
+        id: "dispute-1",
+        verdictKind: "refund",
+        amountCents: 2500,
+        submittedBy: "operator-1",
+        submittedAt: new Date("2026-12-12T01:00:00Z"),
+        confirmedBy: "finance-2",
+        resolvedAt: new Date("2026-12-12T02:00:00Z"),
+      },
+      "Alice",
+      "en",
+    );
+    expect(view.verdict).toEqual({
+      status: "resolved",
+      kind: "refund",
+      amountCents: 2500,
+      submittedBy: "operator-1",
+      confirmedBy: "finance-2",
+    });
+  });
+});
+
 describe("loadWarrantyDisputeEvidence：查数入口", () => {
   let repo: InMemoryRepository;
   let store: InMemoryWarrantyClaimStore;

@@ -23,6 +23,7 @@ import {
   WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
   guaranteePaidForJob,
+  refundBindsDispute,
   type GuaranteeCap,
   type NewWarrantyClaim,
   type NewWarrantyDispute,
@@ -1039,7 +1040,11 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       //（transitionWithEntries）与并发确认在同一把锁上排队，谁先到谁
       // 先改，后到的重判条件拿 0 行。
       const disputeRows = await tx
-        .select({ assignmentId: schema.warrantyDisputes.assignmentId })
+        .select({
+          assignmentId: schema.warrantyDisputes.assignmentId,
+          claimId: schema.warrantyDisputes.claimId,
+          amountCents: schema.warrantyDisputes.amountCents,
+        })
         .from(schema.warrantyDisputes)
         .where(eq(schema.warrantyDisputes.id, disputeId));
       if (disputeRows[0] === undefined) return undefined;
@@ -1048,6 +1053,22 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
         .from(schema.assignments)
         .where(eq(schema.assignments.id, disputeRows[0].assignmentId))
         .for("update");
+      // refund 参数与 Dispute 绑定（4d-2）：claimId 不是这张 Dispute 的
+      // Claim、entries 为空或赔付合计对不上裁决金额，都不结案、不写。
+      // 必须在下面的条件 UPDATE 之前判——UPDATE 一旦执行再 return
+      // undefined 会把结案一起提交。
+      if (
+        refund !== undefined &&
+        !refundBindsDispute(
+          {
+            claimId: disputeRows[0].claimId,
+            amountCents: disputeRows[0].amountCents ?? undefined,
+          },
+          refund,
+        )
+      ) {
+        return undefined;
+      }
       const rows = await tx
         .update(schema.warrantyDisputes)
         .set({
