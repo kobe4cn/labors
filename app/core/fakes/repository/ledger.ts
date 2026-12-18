@@ -297,8 +297,8 @@ export class InMemoryLedgerStore implements LedgerRepository {
         amount: input.amount,
         origin: input.origin,
         status: input.status,
-        recordedAt: input.at,
-        updatedAt: input.at,
+        recordedAt: new Date(input.at),
+        updatedAt: new Date(input.at),
       });
       return { previousStatus: undefined };
     }
@@ -312,7 +312,7 @@ export class InMemoryLedgerStore implements LedgerRepository {
       existing.updatedAt.getTime() <= input.at.getTime()
     ) {
       existing.status = input.status;
-      existing.updatedAt = input.at;
+      existing.updatedAt = new Date(input.at);
     }
     return { previousStatus };
   }
@@ -321,7 +321,11 @@ export class InMemoryLedgerStore implements LedgerRepository {
     // 顺序不是契约的一部分，按 updatedAt 再按退款号排，与 PG 同口径
     // 返回拷贝：调用方改返回值不能污染存储（PG 每次也是新对象）
     return [...this.gatewayRefundEvents.values()]
-      .map((event) => ({ ...event }))
+      .map((event) => ({
+        ...event,
+        recordedAt: new Date(event.recordedAt),
+        updatedAt: new Date(event.updatedAt),
+      }))
       .sort(
         (a, b) =>
           a.updatedAt.getTime() - b.updatedAt.getTime() ||

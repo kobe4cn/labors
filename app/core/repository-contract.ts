@@ -7257,11 +7257,26 @@ export function repositoryContract(
         ]);
       });
 
+      it("事件时间与已存 updated_at 相等时后到者覆盖", async () => {
+        await repo.recordGatewayRefundEvent(
+          refundEvent("re_tie", { status: "pending" }),
+        );
+        expect(
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_tie", { status: "succeeded" }),
+          ),
+        ).toEqual({ previousStatus: "pending" });
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          eventRecord(refundEvent("re_tie", { status: "succeeded" })),
+        ]);
+      });
+
       it("改 listGatewayRefundEvents 的返回值不影响存储", async () => {
         const input = refundEvent("re_copy");
         await repo.recordGatewayRefundEvent(input);
         const [listed] = await repo.listGatewayRefundEvents();
         listed.status = "failed";
+        listed.updatedAt.setTime(0);
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(input),
         ]);

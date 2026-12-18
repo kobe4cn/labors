@@ -102,7 +102,7 @@ export interface GatewayRefundEventInput {
   amount: Cents;
   origin: "platform" | "external";
   status: GatewayRefundStatus;
-  /** 事件时间：首次写入落 recorded_at，之后再写落 updated_at。 */
+  /** 事件时间：首次写入落 recorded_at，之后再写落 updated_at（早于已存 updated_at 的不落）。 */
   at: Date;
 }
 
@@ -170,8 +170,12 @@ export interface LedgerRepository {
    * 返回写入前的 status。已经是 failed / canceled（终态）的不再改回别的
    * 状态（行原样不动），previousStatus 照常给出存储里的 status。事件
    * 时间 at 早于已存 updated_at 的（webhook 乱序到达的旧事件）同样不改
-   * 行，只返回 previousStatus。同一 refundId 并发首次写入时只有一方拿到
-   * previousStatus undefined，另一方拿到先落那一方的 status。
+   * 行，只返回 previousStatus；at 与已存 updated_at 相等时后到者覆盖，
+   * 所以调用方给的 at 要足以区分先后。同一 refundId 并发首次写入时只有
+   * 一方拿到 previousStatus undefined，其余各方拿到写入前最近一次落定的
+   * status。注意 previousStatus 不代表本次写入已生效：被终态或乱序守卫
+   * 挡住时同样返回，调用方不能用「previousStatus !== 入参 status」判断
+   * 状态发生了迁移，要以 listGatewayRefundEvents 读到的为准。
    */
   recordGatewayRefundEvent(
     input: GatewayRefundEventInput,
