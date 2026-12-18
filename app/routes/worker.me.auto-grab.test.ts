@@ -1421,7 +1421,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
       lang: "zh-CN" as const,
       title: "已暂停",
       body: "你的账号已被平台暂停接单。",
-      newcomer: "Newcomer",
+      newcomer: "你的 Tier 还是新人",
     },
   ])(
     "$lang：已启用规则被 Ban → 已暂停区域显示标题与 Ban 说明，不落进 newcomer / Reliability 文案（#1963 验收标准 2）",
