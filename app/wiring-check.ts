@@ -61,8 +61,6 @@ export const PAGE_EXEMPTIONS: Readonly<Record<string, string>> = {
   "/dev/ui": "永久豁免：开发用的组件展示页，只在开发环境可见（生产构建下 404），直接输入地址打开",
   // Worker 列表页（#2013）：导航入口由 #1940 接上，#1940 合并时删掉这项。
   "/operator/workers": "#1940",
-  // 质保期 Dispute 证据页（#2025）：Claim 详情页的入口由 #2026 接上，#2026 合并时删掉这项。
-  "/operator/disputes/warranty/:claimId": "#2026",
 };
 
 const COMMANDS_INTERFACE = "export interface Commands {";
