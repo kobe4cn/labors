@@ -973,6 +973,7 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     // 数调用次数而不只数 refunds 记录：Fake 网关对同一幂等键的重放会
     // 静默去重，只有调用数能证明第二轮真的没有重发
     const refundCalls = vi.spyOn(payments, "refund");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
@@ -1018,6 +1019,10 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     await marketplace.advanceToNow();
     expect(refundCalls).toHaveBeenCalledTimes(3);
     expect(payments.refunds).toHaveLength(3);
+    // 已退满的分录不能被当成「来源退完还不够」：不写差额记录（已处理
+    // 分录的并集仍为空），也不打「refund capped」等任何告警
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+    expect(error).not.toHaveBeenCalled();
   });
 
   it("拆分退款只写 gateway_refund_parts、不为同一笔钱再写 gateway_refunds：getJobFundingSources 每笔来源的 refunded 恰好等于实际退给这笔 PI 的金额，没有翻倍", async () => {
