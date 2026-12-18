@@ -2,7 +2,7 @@
 // 定时器，不连库、不靠真实等待（写法同 app/db/pg-listener.test.ts）。
 // 帧按完整字节串断言：事件只是变化信号，多一个字节（比如透传 NOTIFY
 // payload 里的 jobId）都算违背 PROJECT.md「推送连接」的边界。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { PgListener } from "../db/pg-listener";
 import {
@@ -182,6 +182,52 @@ describe("createJobListHub（#2192）", () => {
     expect(t.hub.connectionCount()).toBe(1);
 
     await reader.cancel("下游不要了");
+
+    expect(t.hub.connectionCount()).toBe(0);
+    expect(t.timerCount()).toBe(0);
+    controller.abort();
+  });
+
+  it("broadcast 写入出错：登记回到 0、心跳定时器被清、abort 监听摘掉，不抛错", () => {
+    const t = setup();
+    const controller = new AbortController();
+    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
+    t.hub.connect("worker-1", controller.signal);
+    expect(t.hub.connectionCount()).toBe(1);
+    expect(t.timerCount()).toBe(1);
+    const enqueue = vi
+      .spyOn(ReadableStreamDefaultController.prototype, "enqueue")
+      .mockImplementation(() => {
+        throw new TypeError("写不进去");
+      });
+
+    try {
+      expect(() => t.hub.broadcast()).not.toThrow();
+    } finally {
+      enqueue.mockRestore();
+    }
+
+    expect(t.hub.connectionCount()).toBe(0);
+    expect(t.timerCount()).toBe(0);
+    expect(removeListener).toHaveBeenCalledWith("abort", expect.any(Function));
+    controller.abort();
+  });
+
+  it("心跳写入出错：登记回到 0、不再排下一轮心跳", () => {
+    const t = setup();
+    const controller = new AbortController();
+    t.hub.connect("worker-1", controller.signal);
+    const enqueue = vi
+      .spyOn(ReadableStreamDefaultController.prototype, "enqueue")
+      .mockImplementation(() => {
+        throw new TypeError("写不进去");
+      });
+
+    try {
+      expect(() => t.advance(HEARTBEAT_MS)).not.toThrow();
+    } finally {
+      enqueue.mockRestore();
+    }
 
     expect(t.hub.connectionCount()).toBe(0);
     expect(t.timerCount()).toBe(0);

@@ -54,6 +54,8 @@ interface HubConnection {
   controller: ReadableStreamDefaultController<Uint8Array>;
   heartbeat: unknown;
   closed: boolean;
+  /** 摘掉挂在 request.signal 上的 abort 监听（三路清理共用）。 */
+  detach: () => void;
 }
 
 const defaultTimers: HubTimers = {
@@ -132,6 +134,7 @@ export function createJobListHub(opts: {
   function close(connection: HubConnection): void {
     if (connection.closed) return;
     connection.closed = true;
+    connection.detach();
     if (connection.heartbeat !== undefined) {
       timers.clearTimeout(connection.heartbeat);
       connection.heartbeat = undefined;
@@ -177,9 +180,12 @@ export function createJobListHub(opts: {
       controller: undefined as unknown as ReadableStreamDefaultController<Uint8Array>,
       heartbeat: undefined,
       closed: false,
+      detach: () => signal.removeEventListener("abort", onAbort),
     };
     register(connection);
-    const onAbort = () => close(connection);
+    function onAbort() {
+      close(connection);
+    }
     signal.addEventListener("abort", onAbort, { once: true });
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -187,7 +193,6 @@ export function createJobListHub(opts: {
         scheduleHeartbeat(connection);
       },
       cancel() {
-        signal.removeEventListener("abort", onAbort);
         close(connection);
       },
     });
