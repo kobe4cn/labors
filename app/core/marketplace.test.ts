@@ -14140,7 +14140,15 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
         memo: "Service Fee",
       },
     ]);
-    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
+    const applied = await repo.getTopUp(topUpId);
+    expect(applied?.status).toBe("applied");
+    // 生效时间取注入时钟、与上面两笔分录的 at 相同（#2087 review）：退款
+    // 派发按「effectiveAt <= 分录 at」筛来源，写宿主机时间的话两边不同源
+    expect(applied?.updatedAt).toEqual(clock.now());
+    const funding = (await repo.getJobFundingSources([job.id])).get(job.id);
+    expect(
+      funding?.filter((source) => source.kind === "top_up").map((source) => source.effectiveAt),
+    ).toEqual([clock.now()]);
     // 重开 Priority Window（ADR 0018）：以到账时刻起算。空仓库没有
     // Favorite / Priority 候选，两段立即结束（都等于到账时刻）。
     expect(await repo.getJobOpenPhase(job.id)).toEqual({
