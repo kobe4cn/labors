@@ -3264,4 +3264,121 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       `refund deferred for entry ${second.id} (paymentIntent ${paid.intentId}): refunded amount uncertain this round`,
     );
   });
+
+  // 验收：网关已退取 status 为 succeeded / pending 的金额之和。pending
+  // 的钱已经在路上、要算进合计；failed 的钱回到了 PI、不能算。下面两条
+  // 用 seed 出来的 pending 与 failed 退款锁住这个口径：只认 succeeded
+  // 或把 failed 也算进去，合计都对不上、会走差额告警
+  it("原路径：网关已退按 succeeded / pending 之和算——pending 的金额算进合计、failed 的不算，对上时补落 gateway_refunds、不告警", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+
+    // 网关上一笔还在处理中的退款，金额恰好是这条分录要退的；另一笔
+    // 已失败的退款（钱回到 PI）
+    await payments.seedExternalRefund({
+      id: "re_ext_2131_pending",
+      paymentIntentId: intentId,
+      amount: 4_000,
+      status: "pending",
+    });
+    await payments.seedExternalRefund({
+      id: "re_ext_2131_failed",
+      paymentIntentId: intentId,
+      amount: 1_000,
+      status: "failed",
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const record = vi.spyOn(repo, "recordGatewayRefund");
+    const refundCalls = vi.spyOn(payments, "refund");
+    const listCalls = vi.spyOn(payments, "listRefunds");
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(listCalls).toHaveBeenCalledTimes(1);
+    // 合计 = pending 4000（failed 1000 不算）= 账上已退 0 + 这次要退的
+    // 4000：对上，补落
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0]).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: intentId,
+        amount: 4_000,
+        reference: `reconciled:${intentId}`,
+      },
+    ]);
+    expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual(
+      [],
+    );
+    expect(refundErrorLines(error.mock.calls)).toHaveLength(0);
+  });
+
+  it("拆分路径：网关已退按 succeeded / pending 之和算——Top-up 来源上 pending 的金额算进合计、failed 的不算，对上时补落 part、续退首次付款、不告警", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const firstTopUpAt = new Date(NOW.getTime() - 120_000);
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const { paymentIntentId: topUpIntentId } = await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      firstTopUpAt,
+    );
+    // 分录 2000，按来源拆成 Top-up 1262 + 首次付款 738
+    const entry = await appendRefundEntry(repo, paid.job.id, "r1", 2_000);
+
+    await payments.seedExternalRefund({
+      id: "re_ext_2131_split_pending",
+      paymentIntentId: topUpIntentId,
+      amount: 1_262,
+      status: "pending",
+    });
+    await payments.seedExternalRefund({
+      id: "re_ext_2131_split_failed",
+      paymentIntentId: topUpIntentId,
+      amount: 300,
+      status: "failed",
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const record = vi.spyOn(repo, "recordGatewayRefundPart");
+    const refundCalls = vi.spyOn(payments, "refund");
+    const listCalls = vi.spyOn(payments, "listRefunds");
+    // 第一次网关调用（Top-up 来源）撞「已全额退款」
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(listCalls).toHaveBeenCalledTimes(1);
+    expect(listCalls).toHaveBeenCalledWith(topUpIntentId);
+    // 合计 = pending 1262（failed 300 不算）= 账上已退 0 + 1262：对上，
+    // 补落 Top-up 的 part，再续退首次付款 738
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(refundCalls.mock.calls[1]).toEqual([
+      {
+        paymentIntentId: paid.intentId,
+        amount: 738,
+        idempotencyKey: `${entry.id}:${paid.intentId}`,
+        ledgerEntryId: entry.id,
+      },
+    ]);
+    expect(record).toHaveBeenCalledTimes(2);
+    expect(record.mock.calls[0]).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: paid.job.id,
+        paymentIntentId: topUpIntentId,
+        amount: 1_262,
+        reference: `reconciled:${topUpIntentId}`,
+        createdAt: expect.any(Date),
+      },
+    ]);
+    expect(
+      (await repo.listGatewayRefundOutcomes([paid.job.id])).shortfalls,
+    ).toEqual([]);
+    expect(refundErrorLines(error.mock.calls)).toHaveLength(0);
+  });
 });
