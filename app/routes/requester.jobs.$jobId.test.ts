@@ -11,6 +11,9 @@
 // 错误且不扣款不记账，非 open 的伪造 POST 409。repository.server /
 // marketplace.server 都换成内存 fake，夹具复用 app/test/worker-routes.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
 import { InMemoryRepository, InMemoryPhotoStore } from "../core/fakes";
@@ -10856,4 +10859,128 @@ describe("/requester/jobs/:jobId action：隐藏支付失败的单（#1414）", 
       expect((await readJob(theirs.id))?.hiddenAt).toBeUndefined();
     },
   );
+});
+
+// #2010（#1493 Q8 钉住）：Requester 侧看不出 Worker 被 Ban。Ban 存在
+// 独立表 worker_ban_events，User 类型不带 Ban 字段；本页 loader 不读
+// Ban，本用例锁住「加进去就变红」：只要 loader 数据多出 ban 相关键、
+// 理由文本或任何与 Ban 前不同的值，这里就失败。
+describe("/requester/jobs/:jobId loader：Worker 被 Ban 时 Requester 侧看不出（#2010）", () => {
+  const BAN_REASON = "BAN-REASON-1504";
+  // FakeClock 起点（app/test/worker-routes.ts），不设到期（持续到解除）。
+  const BAN_AT = new Date("2027-01-10T08:00:00Z");
+
+  /** 造一张已被 worker-1 Grab 的本人单（Grab 后 Job 进 grabbed）。 */
+  async function seedGrabbedByWorker1(marketplace: Marketplace) {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await marketplace.grab("worker-1", job.id);
+    return job;
+  }
+
+  /** 递归收集对象 / 数组里出现过的全部键（判「有没有 ban 相关键」用）。 */
+  function collectKeys(value: unknown, into: string[] = []): string[] {
+    if (value === null || typeof value !== "object") {
+      return into;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        collectKeys(item, into);
+      }
+      return into;
+    }
+    for (const [key, item] of Object.entries(value)) {
+      into.push(key);
+      collectKeys(item, into);
+    }
+    return into;
+  }
+
+  /** createRoutesStub 渲染整页（布局 + 页面两层，写法同
+   *  requester.jobs.$jobId.render.test.tsx 的 renderDetail）；本文件是
+   *  .ts，用 createElement 挂。布局在用例里动态 import（loadRoutes 已
+   *  resetModules；静态 import 会抢在 mock 夹具前拉起真实 server 模块）。 */
+  function renderDetail(
+    Page: ComponentType,
+    Layout: ComponentType,
+    loaderData: unknown,
+  ): string {
+    const jobId =
+      typeof (loaderData as { jobId?: unknown }).jobId === "string"
+        ? (loaderData as { jobId: string }).jobId
+        : "job-1";
+    const Stub = createRoutesStub([
+      {
+        id: "routes/requester",
+        path: "/requester",
+        Component: Layout,
+        children: [
+          {
+            id: "routes/requester.jobs.$jobId",
+            path: "jobs/:jobId",
+            Component: Page,
+          },
+        ],
+      },
+    ]);
+    return renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: [`/requester/jobs/${jobId}`],
+        hydrationData: {
+          loaderData: {
+            "routes/requester": { lang: "en" },
+            "routes/requester.jobs.$jobId": loaderData,
+          },
+        },
+      }),
+    );
+  }
+
+  it("本单 Worker 被 Ban（含理由）：loader 数据不含理由文本与 ban 相关键，字段集合与值和 Ban 前相同，渲染结果也不含理由", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { default: RequesterLayout } = await import("./requester");
+    const job = await seedGrabbedByWorker1(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const before = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+    // Worker 信息确实在数据里（避免空过）：canMarkWorker / 聊天入口 /
+    // 标记序号都由「有未放弃 Assignment」驱动，Ban 前必须已经为真。
+    expect(before.canMarkWorker).toBe(true);
+    expect(before.chatHref).toMatch(/^\/assignments\//);
+    expect(before.markWorkerSeq).toBe(1);
+
+    const ok = await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: BAN_REASON,
+      expiresAt: null,
+      at: BAN_AT,
+    });
+    expect(ok).toBe(true);
+
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    // 理由文本不出现在 loader 数据里。
+    expect(JSON.stringify(after)).not.toContain(BAN_REASON);
+    // ban 相关键一个都没有（abandonedAfterStart 含 "ban" 子串是
+    // Abandonment 的键，不在此列；键名按整键比对）。
+    const keys = collectKeys(after);
+    expect(keys).not.toContain("ban");
+    expect(keys).not.toContain("bannedAt");
+    expect(keys).not.toContain("expiresAt");
+    expect(keys).not.toContain("reason");
+    // 与未 Ban 时下发的字段集合和值完全相同（Ban 前后两次 loader 对比）。
+    expect(after).toEqual(before);
+
+    // 渲染结果同样不含理由文本与提示区块（先断言页面渲染了标题，
+    // 否定断言才不空过，#1101）。
+    const html = renderDetail(requesterJobDetail.default, RequesterLayout, after);
+    expect(html).toContain("Garden tidy-up");
+    expect(html.match(/id="ban"/g) ?? []).toHaveLength(0);
+    expect(html).not.toContain(BAN_REASON);
+  });
 });
