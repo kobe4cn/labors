@@ -1618,6 +1618,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         topUpId,
         { status: "open", price: job.price },
         entries,
+        // 生效时间与上面两笔分录的 at 取自同一次读时钟（now）：退款派发
+        // 按「Top-up 的 effectiveAt <= 分录 at」筛每条分录的来源，两边
+        // 时钟必须同源，重试之间的路径才稳定
+        now,
       );
       if (changed === undefined) {
         return;

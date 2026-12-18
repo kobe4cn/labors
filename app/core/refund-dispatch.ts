@@ -45,6 +45,17 @@ import type {
  * 只记一次）。listGatewayRefundEntryIds 不含 parts，一条分录的 parts
  * 合计等于分录金额即整条已处理，这里自己算出来跳过。来源退完还不够、
  * 或可退余额为 0 时仍走上面的差额分支；中途失败续退的完整口径在 #2088。
+ *
+ * 分录的路径与来源集合在它产生时固定（#2087 review）：每条分录只用
+ * 首次付款，加上 effectiveAt 不晚于分录 at 的 Top-up——Top-up 的
+ * effectiveAt 是生效时写入的 appliedAt，与分录的 at 取自同一个注入
+ * 时钟。筛完没有 Top-up 的分录照走原路径，哪怕这个 Job 现在已经有了
+ * Top-up。原因：重试之间幂等键必须稳定。第一轮原路径退款抛错（钱可
+ * 能其实已退、记录没落）后 Top-up 才生效的话，换路径就是换键，旧键
+ * 永远不再重放；拆分路径里更新的 Top-up 插队到前面同理，都会重复退
+ * 款。按「effectiveAt <= 分录 at」筛，分录产生之后生效的 Top-up 既不
+ * 改它的路径，也不插进它的来源顺序。
+ *
  * 没有 Top-up 的 Job（来源只有 initial_payment 或不在资金来源里）仍走
  * 下面的原路径。
  *
@@ -83,9 +94,10 @@ export function refundDispatchRule(deps: {
       );
     }
     // 这一轮涉及的 Job 的资金来源与已拆退记录，按 jobId 各一次批量查出
-    //（#1101：查库次数不随分录数增长）。来源里有没有 Top-up 决定分录走
-    // 哪条路径；每条分录已拆退的合计与退过的 PI 决定拆分从哪接着退。
-    // 缓存都是这一轮的闭包局部变量（多实例约束，不能放模块级）
+    //（#1101：查库次数不随分录数增长）。每条分录再按「effectiveAt <=
+    // 分录 at」从里面筛自己的来源（见上面的固定规则）；每条分录已拆退
+    // 的合计与退过的 PI 决定拆分从哪接着退。缓存都是这一轮的闭包局部
+    // 变量（多实例约束，不能放模块级）
     const jobIds = [...new Set(due.map((entry) => entry.jobId))];
     const fundingByJob = await deps.repo.getJobFundingSources(jobIds);
     const partsByEntry = new Map<
@@ -102,9 +114,12 @@ export function refundDispatchRule(deps: {
       partsByEntry.set(part.ledgerEntryId, aggregated);
     }
     // 拆分路径本轮已退出去的金额，按 PaymentIntent 累加：资金来源快照
-    // 是这一轮开始时查的，同一轮里前面分录退掉的要从封顶里扣掉。与老
-    // 路径的 refundedByIntent 互不重叠：一个 Job 的全部分录要么都走拆
-    // 分、要么都走原路径，两边的 PaymentIntent 不会相同
+    // 是这一轮开始时查的，同一轮里前面分录退掉的要从封顶里扣掉。按分
+    // 录筛来源之后，同一个 Job 的分录可以一边走原路径、一边走拆分（分
+    // 录产生在 Top-up 生效前后两边），两边的封顶各自只扣自己这一路的
+    // 本轮已退：同一笔 PI 在同一轮被两条路径都退到时，超出的那次网关会
+    // 拒（可退余额不够，fake 与 Stripe 同样拒绝），按「refund dispatch
+    // failed」告警、下一轮按落库记录重算，不会重复退款
     const inRoundByIntent = new Map<string, Cents>();
     // 本轮已退金额不确定的 PaymentIntent：网关调用抛错（例如超时，钱可能
     // 其实已经退出去），或者退款成功但记录没落下。本轮跳过它剩下的分录
@@ -267,10 +282,18 @@ export function refundDispatchRule(deps: {
       // 同一轮其他分录，打「refund dispatch failed」，失败的下次推进重试；
       // 退款已发出的几种失败在下面各自单独告警
       try {
-        // 有 applied Top-up 的 Job 走按资金来源拆分的路径；没有 Top-up
-        // 的（来源只有首次付款，或不在资金来源里——付款状态不是
-        // succeeded 的用例靠原路径处理）走下面的原代码不动
-        const funding = fundingByJob.get(entry.jobId);
+        // 这条分录可用的来源：首次付款加上 effectiveAt 不晚于分录 at 的
+        // Top-up（路径与来源集合在分录产生时固定，见文件头注释）。筛完
+        // 有 Top-up 的走按资金来源拆分的路径；没有 Top-up 的（产生时还
+        // 没有，或不在资金来源里——付款状态不是 succeeded 的用例靠原路
+        // 径处理）走下面的原代码不动，哪怕这个 Job 现在已经有了 Top-up
+        const funding = fundingByJob
+          .get(entry.jobId)
+          ?.filter(
+            (source) =>
+              source.kind === "initial_payment" ||
+              source.effectiveAt.getTime() <= entry.at.getTime(),
+          );
         if (
           funding !== undefined &&
           funding.some((source) => source.kind === "top_up")

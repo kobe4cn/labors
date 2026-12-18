@@ -723,6 +723,8 @@ describe("InMemoryRepository applyTopUpPriceChange 写账失败回滚（#1985）
     };
   }
 
+  // applyTopUpPriceChange 的生效时间（#2087 review）：显式传入，不再用宿主机时间
+  const APPLIED_AT = new Date("2026-01-03T08:30:00.000Z");
   function topUpEntries(jobId: string): NewLedgerEntry[] {
     const at = new Date("2026-01-03T08:00:00.000Z");
     return [
@@ -763,6 +765,7 @@ describe("InMemoryRepository applyTopUpPriceChange 写账失败回滚（#1985）
         topUp.id,
         { status: "open", price: job.price },
         entries,
+        APPLIED_AT,
       ),
     ).rejects.toThrow(/ledger append failed/);
     expect(await repo.getJob(job.id)).toEqual(job);
@@ -787,6 +790,7 @@ describe("InMemoryRepository applyTopUpPriceChange 写账失败回滚（#1985）
         topUp.id,
         { status: "open", price: job.price },
         entries,
+        APPLIED_AT,
       ),
     ).toBeDefined();
     expect((await repo.getJob(job.id))?.price).toBe(12_001);

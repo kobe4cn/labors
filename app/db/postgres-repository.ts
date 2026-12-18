@@ -1981,6 +1981,7 @@ export class PostgresRepository implements Repository {
     topUpId: string,
     expected: { status: "open"; price: Cents },
     entries: NewLedgerEntry[],
+    appliedAt: Date,
   ): Promise<Job | undefined> {
     // 同 getTopUp（#325）：非法形状按「不存在」处理。
     if (!isPlausibleId(topUpId)) return undefined;
@@ -2038,7 +2039,7 @@ export class PostgresRepository implements Repository {
       }
       await tx
         .update(schema.topUps)
-        .set({ status: "applied", updatedAt: new Date() })
+        .set({ status: "applied", updatedAt: appliedAt })
         .where(
           and(
             eq(schema.topUps.id, topUpId),

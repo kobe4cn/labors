@@ -578,6 +578,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     topUpId: string,
     expected: { status: "open"; price: Cents },
     entries: NewLedgerEntry[],
+    appliedAt: Date,
   ): Promise<Job | undefined> {
     const previousTopUp = this.topUps.get(topUpId);
     // 检查与写入之间不能 await（同 settleJobPayment）：并发的第二次生效
@@ -610,7 +611,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     this.jobs.set(previousTopUp.jobId, nextJob);
     this.topUps.set(
       topUpId,
-      copyTopUp({ ...previousTopUp, status: "applied", updatedAt: new Date() }),
+      copyTopUp({ ...previousTopUp, status: "applied", updatedAt: appliedAt }),
     );
     this.unindexPendingTopUp(previousTopUp);
     const appended: LedgerEntry[] = [];

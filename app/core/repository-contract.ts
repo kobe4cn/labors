@@ -4226,6 +4226,10 @@ export function repositoryContract(
     }
 
     /** Top-up 到账要记的两笔分录（差额进托管、Service Fee 进 FEE，ADR 0004）。 */
+    // applyTopUpPriceChange 的生效时间（#2087 review）：显式传入，不再用宿主机时间——
+    // getJobFundingSources 的 top_up 来源拿 updated_at 当 effectiveAt，用例要能断言
+    // 它等于传入值
+    const APPLIED_AT = new Date("2026-01-03T08:30:00.000Z");
     function topUpEntries(jobId: string): NewLedgerEntry[] {
       const at = new Date("2026-01-03T08:00:00.000Z");
       return [
@@ -4290,6 +4294,7 @@ export function repositoryContract(
             topUp.id,
             { status: "open", price: currentPrice },
             [],
+            new Date(APPLIED_AT.getTime() + i * 60_000),
           ),
         ).toBeDefined();
         applied.push({
@@ -4496,6 +4501,7 @@ export function repositoryContract(
           topUp.id,
           { status: "open", price: job.price },
           topUpEntries(job.id),
+          APPLIED_AT,
         ),
       ).toBeDefined();
       const second = await repo.savePendingTopUp({
@@ -4557,6 +4563,7 @@ export function repositoryContract(
           applied.id,
           { status: "open", price: job.price },
           topUpEntries(job.id),
+          APPLIED_AT,
         ),
       ).toBeDefined();
       expect(await repo.voidTopUp(applied.id)).toBe(true);
@@ -4648,6 +4655,7 @@ export function repositoryContract(
           applied.id,
           { status: "open", price: job.price },
           topUpEntries(job.id),
+          APPLIED_AT,
         ),
       ).toBeDefined();
       expect(await repo.markTopUpRefunded(applied.id, "re_topup_2")).toBe(
@@ -4683,14 +4691,16 @@ export function repositoryContract(
         topUp.id,
         { status: "open", price: job.price },
         entries,
+        APPLIED_AT,
       );
       expect(updated?.status).toBe("open");
       expect(updated?.price).toBe(job.price + 2_000);
       expect(await repo.getJob(job.id)).toEqual(updated);
+      // updated_at 写的是传入的 appliedAt（#2087 review），不再是宿主机时间
       expect(await repo.getTopUp(topUp.id)).toEqual({
         ...topUp,
         status: "applied",
-        updatedAt: expect.any(Date),
+        updatedAt: APPLIED_AT,
       });
       expect(await repo.listLedgerEntries()).toEqual([
         { ...entries[0], id: expect.any(String) },
@@ -4704,10 +4714,38 @@ export function repositoryContract(
           topUp.id,
           { status: "open", price: job.price + 2_000 },
           entries,
+          APPLIED_AT,
         ),
       ).toBeUndefined();
       expect((await repo.getJob(job.id))?.price).toBe(job.price + 2_000);
       expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    // #2087 review：生效时间写调用方传的 appliedAt（不用宿主机时间），
+    // getJobFundingSources 的 top_up 来源拿它当 effectiveAt。退款派发按
+    // 「effectiveAt <= 分录 at」筛每条分录的来源，两边必须是同一个时钟，
+    // 两个读数都要能和传入值精确比对。
+    it("applyTopUpPriceChange 写入的生效时间：getTopUp 的 updatedAt 与 getJobFundingSources 的 effectiveAt 都等于传入的 appliedAt", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      const appliedAt = new Date("2026-01-03T09:15:00.000Z");
+      // 资金来源只认落了 PI 的 Top-up，先补上
+      await repo.setTopUpPaymentIntent(topUp.id, "pi_applied_at_check");
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          [],
+          appliedAt,
+        ),
+      ).toBeDefined();
+      expect((await repo.getTopUp(topUp.id))?.updatedAt).toEqual(appliedAt);
+      const sources = (await repo.getJobFundingSources([job.id])).get(job.id);
+      expect(sources).toHaveLength(1);
+      expect(sources![0]).toMatchObject({
+        kind: "top_up",
+        topUpId: topUp.id,
+        effectiveAt: appliedAt,
+      });
     });
 
     it("applyTopUpPriceChange 条件不符：价格不符、Job 不是 open、Top-up 已 void、kind 是 variation 都返回 undefined，价格、账本、Top-up 都不变", async () => {
@@ -4720,6 +4758,7 @@ export function repositoryContract(
           topUp.id,
           { status: "open", price: job.price + 1 },
           entries,
+          APPLIED_AT,
         ),
       ).toBeUndefined();
       expect(await repo.getJob(job.id)).toEqual(job);
@@ -4732,6 +4771,7 @@ export function repositoryContract(
           topUp.id,
           { status: "open", price: job.price },
           entries,
+          APPLIED_AT,
         ),
       ).toBeUndefined();
       expect((await repo.getJob(job.id))?.status).toBe("grabbed");
@@ -4748,6 +4788,7 @@ export function repositoryContract(
           voidedTopUp.id,
           { status: "open", price: openJob.price },
           topUpEntries(openJob.id),
+          APPLIED_AT,
         ),
       ).toBeUndefined();
       expect(await repo.getJob(openJob.id)).toEqual(openJob);
@@ -4761,6 +4802,7 @@ export function repositoryContract(
           variationTopUp.id,
           { status: "open", price: grabbed.price },
           topUpEntries(grabbed.id),
+          APPLIED_AT,
         ),
       ).toBeUndefined();
       expect(await repo.getJob(grabbed.id)).toMatchObject({
@@ -4791,6 +4833,7 @@ export function repositoryContract(
           stale.id,
           { status: "open", price: lowered.price },
           topUpEntries(lowered.id),
+          APPLIED_AT,
         ),
       ).toBeUndefined();
       expect(await repo.getJob(lowered.id)).toEqual(lowered);
@@ -4811,6 +4854,7 @@ export function repositoryContract(
           consistent.id,
           { status: "open", price: 10_000 },
           topUpEntries(moved.id),
+          APPLIED_AT,
         ),
       ).toBeUndefined();
       expect(await repo.getJob(moved.id)).toEqual(moved);
@@ -4823,6 +4867,7 @@ export function repositoryContract(
           topUp.id,
           { status: "open", price: job.price },
           topUpEntries(job.id),
+          APPLIED_AT,
         ),
       ).toBeDefined();
     });
@@ -4847,11 +4892,13 @@ export function repositoryContract(
           topUp.id,
           { status: "open", price: job.price },
           entries,
+          APPLIED_AT,
         ),
         repo.applyTopUpPriceChange(
           topUp.id,
           { status: "open", price: job.price },
           entries,
+          APPLIED_AT,
         ),
       ]);
       // 恰好一次成功（写法同 settleJobPayment 的并发用例）
@@ -4877,6 +4924,7 @@ export function repositoryContract(
             value,
             { status: "open", price: 10_001 },
             [],
+            APPLIED_AT,
           ),
         ).toBeUndefined();
         // 资金来源查询同口径（#2043）：脏 id 按查无处理，返回空 Map
@@ -5117,6 +5165,7 @@ export function repositoryContract(
           noPi.id,
           { status: "open", price: 10_010 },
           [],
+          APPLIED_AT,
         ),
       ).toBeDefined();
 
