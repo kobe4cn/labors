@@ -306,6 +306,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   //（raisedBy === user.id）且记录带说明的；第二次打回自动进的 Dispute
   // 没有记录、照片上传失败时记录里没有说明，都是 undefined（页面不显示
   // 这一块）。整条记录不下发，译文在下面与别的用户内容一起串行取。
+  // 裁决状态卡不渲染（disputeView 为 null，例如 Rework 后重交回到
+  // evidenceSubmitted、disputedAt 保留）时不取说明、不翻译（#1394）。
   let ownStatement: LocalizedText | undefined = undefined;
   if (assignment.disputedAt !== undefined) {
     const dispute = await disputes.get(assignment.id);
@@ -320,7 +322,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     } else if (view !== null) {
       disputeView = view;
     }
-    if (dispute?.raisedBy === user.id && dispute.statement !== undefined) {
+    if (
+      disputeView !== null &&
+      dispute?.raisedBy === user.id &&
+      dispute.statement !== undefined
+    ) {
       ownStatement = dispute.statement;
     }
   }

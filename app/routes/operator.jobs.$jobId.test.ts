@@ -248,6 +248,58 @@ describe("/operator/jobs/:jobId loader：权限门禁", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
   });
+
+  // #2094：登记入口的可见性只在本 loader 下发 isFinance（真正的门禁在
+  // 登记页自己身上）；组件只在 isFinance 时渲染「登记网关外退款」链接。
+  describe("isFinance（#2094 登记入口的可见性）", () => {
+    it("finance Operator：isFinance 为 true，其余字段照常", async () => {
+      const { route } = await loadRoute();
+      const job = await seedJob();
+      const cookie = await createOperator(
+        "operator-1",
+        "+64210000004",
+        "finance",
+      );
+
+      const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+      expect(data.isFinance).toBe(true);
+      expect(data.title).toBe("Garden tidy-up");
+    });
+
+    it("general Operator：isFinance 为 false", async () => {
+      const { route } = await loadRoute();
+      const job = await seedJob();
+      const cookie = await createOperator(
+        "operator-2",
+        "+64210000005",
+        "general",
+      );
+
+      const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+      expect(data.isFinance).toBe(false);
+    });
+
+    it("未设权限的 Operator：isFinance 为 false（按最小权限处理）", async () => {
+      const { route } = await loadRoute();
+      const job = await seedJob();
+      await state.repo!.createUser({
+        id: "operator-none",
+        phone: "+64219941099",
+        role: "operator",
+      });
+      const { commitLogin } = await import("../auth/session.server");
+      const cookie = await commitLogin(
+        new Request("http://x/"),
+        "operator-none",
+      );
+
+      const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+      expect(data.isFinance).toBe(false);
+    });
+  });
 });
 
 describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {

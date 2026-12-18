@@ -273,6 +273,37 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return payments;
   }
 
+  async listPendingRefundEntries(
+    limit: number,
+  ): Promise<(LedgerEntry & { jobId: string })[]> {
+    // 与 PG 同口径：不是正整数就不派发任何分录
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    // 已处理集合（gateway_refunds、shortfalls、满额 parts）整个用现成
+    // 方法算；账本 this.listLedgerEntries() 的顺序就是插入顺序，对应
+    // PG 的 seq。hasGatewayRecord 在父类里是 private，不走它
+    const refunded = await this.listGatewayRefundEntryIds();
+    const pending: (LedgerEntry & { jobId: string })[] = [];
+    for (const entry of await this.listLedgerEntries()) {
+      if (pending.length >= limit) break;
+      const { jobId } = entry;
+      if (
+        jobId === undefined ||
+        !entry.to.startsWith("REQUESTER:") ||
+        !(entry.from.startsWith("SECURED:") || entry.from === "FEE") ||
+        refunded.has(entry.id)
+      ) {
+        continue;
+      }
+      // 条件③（#1014）：付款记录还没拿到 PaymentIntent 的分录派发不了，
+      // 不进结果——否则限量之后它每轮占住一个名额，后面的分录饿死
+      if (this.jobPayments.get(jobId)?.paymentIntentId === undefined) {
+        continue;
+      }
+      pending.push({ ...entry, jobId });
+    }
+    return pending;
+  }
+
   async listPendingPaymentsWithoutIntent(): Promise<JobPayment[]> {
     const pending: JobPayment[] = [];
     for (const payment of this.jobPayments.values()) {

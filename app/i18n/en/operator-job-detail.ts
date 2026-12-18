@@ -6,6 +6,8 @@ export default {
   "operator.jobDetail.description":
     "Read-only job details for manual phone checks.",
   "operator.jobDetail.backToList": "Back to jobs",
+  // Finance-only entry to the external refund registration page (#2094).
+  "operator.jobDetail.registerExternalRefund": "Register external refunds",
   "operator.jobDetail.section.job": "Job",
   "operator.jobDetail.section.requester": "Requester",
   "operator.jobDetail.section.worker": "Current worker",

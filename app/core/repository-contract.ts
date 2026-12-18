@@ -6936,6 +6936,184 @@ export function repositoryContract(
       ).toEqual([]);
     });
 
+    // #1014：退款派发每轮的输入改为按条件查（listPendingRefundEntries），
+    // 不再全表读账本和 gateway_refunds。口径：①形状同退款派发——jobId
+    // 非空、to = REQUESTER:*、from = SECURED:* 或 FEE；②还没处理完——
+    // 不在 gateway_refunds、不在 shortfalls、parts 合计不满额（与
+    // listGatewayRefundEntryIds 互补）；③Job 的付款记录带 PaymentIntent
+    // （没有的话限量之后会每轮占住名额，后面的分录饿死）。按写入顺序取
+    // 前 limit 条。
+    describe("listPendingRefundEntries（#1014 待派发退款分录）", () => {
+      /** 条件③的前提：一张付款记录带 PaymentIntent 的 Job。 */
+      async function paidJob(n: number, paymentIntentId: string) {
+        const job = await repo.saveJobAwaitingPayment(newJob(n), {
+          price: 10_000,
+          fee: 530,
+        });
+        await repo.setJobPaymentIntent(job.id, paymentIntentId);
+        return job.id;
+      }
+
+      /** 不经业务命令直接种一条分录；from 与 jobId 可覆盖来破坏形状。 */
+      async function seedEntry(input: {
+        jobId?: string;
+        amount?: Cents;
+        from?: string;
+        to?: string;
+      }) {
+        return repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: input.from ?? `SECURED:${input.jobId}`,
+          to: input.to ?? "REQUESTER:requester-1",
+          amount: input.amount ?? 5_000,
+          ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
+      it("退款形状之外的分录不进结果：SECURED→PAYABLE、GUARANTEE 出资、没有 jobId 的都排除", async () => {
+        const jobId = await paidJob(1, "pi_pending_shape");
+        await seedEntry({ jobId, to: "PAYABLE:worker-1", amount: 5_000 });
+        await seedEntry({ jobId, from: "GUARANTEE", amount: 2_000 });
+        // 没有 jobId 的退款形状分录（造不出来但库是脏的时可能混进）也排除
+        await seedEntry({ from: "FEE", amount: 300 });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      it("已有 gateway_refunds 或 shortfall 的分录排除，都没有的保留", async () => {
+        const jobId = await paidJob(1, "pi_pending_recorded");
+        const refunded = await seedEntry({ jobId });
+        const shortfalled = await seedEntry({ jobId });
+        const pending = await seedEntry({ jobId });
+        await repo.recordGatewayRefund({
+          ledgerEntryId: refunded.id,
+          jobId,
+          paymentIntentId: "pi_pending_recorded",
+          amount: 5_000,
+          reference: "re_pending_recorded",
+        });
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: shortfalled.id,
+          jobId,
+          paymentIntentId: "pi_pending_recorded",
+          entryAmount: 5_000,
+          refundedAmount: 0,
+          shortfall: 5_000,
+        });
+        // 结果是完整分录（含金额、memo），不是只有 id
+        expect(await repo.listPendingRefundEntries(50)).toEqual([pending]);
+      });
+
+      it("parts 合计满额的排除，不满额的仍算待派发（与已处理集合互补）", async () => {
+        const jobId = await paidJob(1, "pi_pending_parts");
+        const full = await seedEntry({ jobId, amount: 15_000 });
+        const partial = await seedEntry({ jobId, amount: 15_000 });
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: full.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts",
+          amount: 15_000,
+          reference: "re_pending_full",
+          createdAt: PUBLISHED_AT,
+        });
+        // 满额的那条不回来，还没拆分过的那条在
+        expect(await repo.listPendingRefundEntries(50)).toEqual([partial]);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: partial.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts",
+          amount: 5_000,
+          reference: "re_pending_partial",
+          createdAt: PUBLISHED_AT,
+        });
+        // parts 不满额的仍在（下一轮按落库 parts 续退）
+        expect(await repo.listPendingRefundEntries(50)).toEqual([partial]);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: partial.id,
+          jobId,
+          paymentIntentId: "pi_pending_parts_2",
+          amount: 10_000,
+          reference: "re_pending_partial_2",
+          createdAt: PUBLISHED_AT,
+        });
+        // 补满之后整条算处理完，不再回来
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      it("付款记录没有 PaymentIntent 的排除，没有付款记录的也排除；拿到 PI 后进结果", async () => {
+        const noIntent = await repo.saveJobAwaitingPayment(newJob(1), {
+          price: 10_000,
+          fee: 530,
+        });
+        const noPayment = await repo.saveJob(newJob(2));
+        const intentJobId = await paidJob(3, "pi_pending_intent");
+        const noIntentEntry = await seedEntry({ jobId: noIntent.id });
+        const noPaymentEntry = await seedEntry({ jobId: noPayment.id });
+        const intentEntry = await seedEntry({ jobId: intentJobId });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([intentEntry]);
+
+        await repo.setJobPaymentIntent(noIntent.id, "pi_pending_late");
+        expect(await repo.listPendingRefundEntries(50)).toEqual([
+          noIntentEntry,
+          intentEntry,
+        ]);
+      });
+
+      it("limit 生效：按写入顺序取前 N 条；不是正整数（0、负数、小数）返回空数组", async () => {
+        const first = await seedEntry({
+          jobId: await paidJob(1, "pi_pending_limit_1"),
+        });
+        const second = await seedEntry({
+          jobId: await paidJob(2, "pi_pending_limit_2"),
+        });
+        const third = await seedEntry({
+          jobId: await paidJob(3, "pi_pending_limit_3"),
+        });
+        expect(
+          (await repo.listPendingRefundEntries(2)).map((entry) => entry.id),
+        ).toEqual([first.id, second.id]);
+        expect(
+          (await repo.listPendingRefundEntries(1)).map((entry) => entry.id),
+        ).toEqual([first.id]);
+        // 超过存量时全量返回，顺序同账本写入顺序
+        expect(
+          (await repo.listPendingRefundEntries(50)).map((entry) => entry.id),
+        ).toEqual([first.id, second.id, third.id]);
+        for (const bad of [0, -1, 1.5]) {
+          expect(await repo.listPendingRefundEntries(bad)).toEqual([]);
+        }
+      });
+
+      it("FEE 出资、有 jobId 的 Service Fee 退款分录进结果（#2189 代理验收补充）", async () => {
+        const jobId = await paidJob(1, "pi_pending_fee");
+        const feeEntry = await seedEntry({ jobId, from: "FEE", amount: 530 });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([feeEntry]);
+      });
+
+      it("先过滤再限量：排在前面的已处理、没有 PI 的分录不占名额（#2189 代理验收补充）", async () => {
+        const refundedJobId = await paidJob(1, "pi_pending_order_done");
+        const refunded = await seedEntry({ jobId: refundedJobId });
+        await repo.recordGatewayRefund({
+          ledgerEntryId: refunded.id,
+          jobId: refundedJobId,
+          paymentIntentId: "pi_pending_order_done",
+          amount: 5_000,
+          reference: "re_pending_order_done",
+        });
+        const noIntent = await repo.saveJobAwaitingPayment(newJob(2), {
+          price: 10_000,
+          fee: 530,
+        });
+        await seedEntry({ jobId: noIntent.id });
+        const due = await seedEntry({
+          jobId: await paidJob(3, "pi_pending_order_due"),
+        });
+        expect(
+          (await repo.listPendingRefundEntries(1)).map((entry) => entry.id),
+        ).toEqual([due.id]);
+      });
+    });
+
     // #1995 拆 2/5：网关外退款登记。钱已在 Stripe 后台手工退了，Operator
     // 把退款号登记到分录上——审计记录与 gateway_refunds 同一事务写入。
     // 审计表没有列表方法：失败时「审计表没写」用「同一退款号随后还能
@@ -6973,7 +7151,12 @@ export function repositoryContract(
       it("registerExternalRefund 成功：gateway_refunds 落一条 reference = 退款号的记录，分录不再可登记", async () => {
         const entry = await refundEntry();
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
 
         expect(
@@ -7012,7 +7195,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: second.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: second.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
         // 审计表没多写：换个退款号这条分录照常能登记
         expect(
@@ -7042,7 +7230,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
       });
 
@@ -7067,7 +7260,12 @@ export function repositoryContract(
 
         expect(await repo.listGatewayRefunds()).toEqual(before);
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: entry.id, amount: 12_345, at: PUBLISHED_AT },
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
         ]);
       });
 
@@ -7183,8 +7381,18 @@ export function repositoryContract(
         });
 
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
-          { id: secured.id, amount: 10_000, at: PUBLISHED_AT },
-          { id: fee.id, amount: 500, at: REGISTERED_AT },
+          {
+            id: secured.id,
+            amount: 10_000,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+          },
+          {
+            id: fee.id,
+            amount: 500,
+            at: REGISTERED_AT,
+            memo: "Refund Service Fee",
+          },
         ]);
         expect(await repo.listRegistrableRefundEntries("job-3")).toEqual([]);
       });
@@ -7233,6 +7441,7 @@ export function repositoryContract(
         const input = refundEvent("re_first");
         expect(await repo.recordGatewayRefundEvent(input)).toEqual({
           previousStatus: undefined,
+          status: "succeeded",
         });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(input),
@@ -7272,7 +7481,10 @@ export function repositoryContract(
             at: later,
           }),
         );
-        expect(second).toEqual({ previousStatus: "succeeded" });
+        expect(second).toEqual({
+          previousStatus: "succeeded",
+          status: "pending",
+        });
 
         expect(await repo.listGatewayRefundEvents()).toEqual([
           {
@@ -7294,7 +7506,7 @@ export function repositoryContract(
             await repo.recordGatewayRefundEvent(
               refundEvent("re_terminal", { status: "succeeded", at: later }),
             ),
-          ).toEqual({ previousStatus: terminal });
+          ).toEqual({ previousStatus: terminal, status: terminal });
 
           const listed = await repo.listGatewayRefundEvents();
           expect(listed).toEqual([
@@ -7317,7 +7529,7 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_late", { status: "pending", at: PUBLISHED_AT }),
           ),
-        ).toEqual({ previousStatus: "succeeded" });
+        ).toEqual({ previousStatus: "succeeded", status: "succeeded" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(latest),
         ]);
@@ -7333,12 +7545,12 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_fail", { status: "failed", at: t1 }),
           ),
-        ).toEqual({ previousStatus: "pending" });
+        ).toEqual({ previousStatus: "pending", status: "failed" });
         expect(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_fail", { status: "succeeded", at: t2 }),
           ),
-        ).toEqual({ previousStatus: "failed" });
+        ).toEqual({ previousStatus: "failed", status: "failed" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           {
             ...eventRecord(refundEvent("re_fail", { status: "pending" })),
@@ -7356,7 +7568,7 @@ export function repositoryContract(
           await repo.recordGatewayRefundEvent(
             refundEvent("re_tie", { status: "succeeded" }),
           ),
-        ).toEqual({ previousStatus: "pending" });
+        ).toEqual({ previousStatus: "pending", status: "succeeded" });
         expect(await repo.listGatewayRefundEvents()).toEqual([
           eventRecord(refundEvent("re_tie", { status: "succeeded" })),
         ]);

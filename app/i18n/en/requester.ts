@@ -518,4 +518,9 @@ export default {
   "requester.pay.topUp.title": "Pay the top-up",
   "requester.pay.topUp.amountLabel": "Top-up amount",
   "requester.pay.topUp.serviceFeeLabel": "Service Fee for the top-up",
+  // #2125：这笔补付已不能付（PI 已取消 / 金额对不上 / 补付期间降过价）。
+  // 「放弃补付」的入口由 #1990 接，本票只给提示。
+  "requester.pay.topUp.stale.title": "This top-up can no longer be paid",
+  "requester.pay.topUp.stale.body":
+    "Cancel this top-up, then change the price again.",
 } as const;

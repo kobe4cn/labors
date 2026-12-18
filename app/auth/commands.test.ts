@@ -9688,7 +9688,12 @@ describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 
       job.id,
     );
     expect(registrable).toEqual([
-      { id: entry.id, amount: 10_000, at: entry.at },
+      {
+        id: entry.id,
+        amount: 10_000,
+        at: entry.at,
+        memo: "Refund Secured Amount",
+      },
     ]);
 
     const storageSpy = vi.spyOn(repo, "registerExternalRefund");

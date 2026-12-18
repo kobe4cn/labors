@@ -38,8 +38,10 @@ type WorkerView = {
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
-  // 不传 permission：普通运营和财务都能核对（ADR 0006）。
-  await requireOperator(request);
+  // 不传 permission：普通运营和财务都能核对（ADR 0006）；权限只用来决定
+  // 要不要显示「登记网关外退款」入口（#2094，真正的门禁在登记页自己身上，
+  // 这里只是入口可见性）。
+  const user = await requireOperator(request);
   const lang = await getLang(request);
   const detail = await loadOperatorJobDetail(
     getServerRepository(),
@@ -66,6 +68,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         };
   return {
     lang,
+    jobId: params.jobId,
+    // 财务 Operator 才显示网关外退款登记入口（写法同 operator.tsx 的
+    // isFinance）；普通运营不显示，直接访问登记页仍会被那里的 loader 挡。
+    isFinance: user.operatorPermission === "finance",
     title: detail.title,
     description: detail.descriptionText,
     address: detail.address ?? null,
@@ -121,6 +127,8 @@ function DetailRow({
 export default function OperatorJobDetailPage() {
   const {
     lang,
+    jobId,
+    isFinance,
     title,
     description,
     address,
@@ -140,12 +148,23 @@ export default function OperatorJobDetailPage() {
         title={title}
         description={t(lang, "operator.jobDetail.description")}
         actions={
-          <Link
-            to="/operator/jobs"
-            className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
-          >
-            {t(lang, "operator.jobDetail.backToList")}
-          </Link>
+          <div className="flex items-center gap-4">
+            {/* 财务 Operator 的网关外退款登记入口（#2094）：普通运营不显示。 */}
+            {isFinance && (
+              <Link
+                to={`/operator/jobs/${jobId}/refunds`}
+                className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+              >
+                {t(lang, "operator.jobDetail.registerExternalRefund")}
+              </Link>
+            )}
+            <Link
+              to="/operator/jobs"
+              className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+            >
+              {t(lang, "operator.jobDetail.backToList")}
+            </Link>
+          </div>
         }
       />
       <Card>

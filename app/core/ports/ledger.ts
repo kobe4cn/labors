@@ -84,6 +84,9 @@ export interface RegistrableRefundEntry {
   id: string;
   amount: Cents;
   at: Date;
+  /** 账本分录的 memo 原文（#2094）：登记页要靠它区分退 Secured Amount
+   * 还是退 Service Fee 的分录，提示财务按分录逐条退款。 */
+  memo: string;
 }
 
 /**
@@ -104,6 +107,15 @@ export interface GatewayRefundEventInput {
   status: GatewayRefundStatus;
   /** 事件时间：首次写入落 recorded_at，之后再写落 updated_at（早于已存 updated_at 的不落）。 */
   at: Date;
+}
+
+/**
+ * recordGatewayRefundEvent 的结果：previousStatus 是写入前存储里的
+ * status（首次写入为 undefined），status 是写入后存储里的 status。
+ */
+export interface GatewayRefundEventWriteResult {
+  previousStatus: GatewayRefundStatus | undefined;
+  status: GatewayRefundStatus;
 }
 
 /** 已落库的退款事件：领域字段同 GatewayRefundEventInput，at 落成 recordedAt / updatedAt。 */
@@ -137,6 +149,21 @@ export interface LedgerRepository {
    * 已退金额（#1036）。顺序不作约定；差额记录不在其中。
    */
   listGatewayRefunds(): Promise<GatewayRefundRecord[]>;
+  /**
+   * 待派发的退款分录（#1014），即退款派发规则每一轮的输入，按条件查出、
+   * 不全表读。口径：①形状同原退款派发规则——jobId 非空、to 以 REQUESTER:
+   * 开头、from 以 SECURED: 开头或等于 FEE（GUARANTEE 出资的不在内）；
+   * ②还没有处理完——不在 gateway_refunds、不在 gateway_refund_shortfalls，
+   * 且 gateway_refund_parts 合计 < 分录金额（与 listGatewayRefundEntryIds
+   * 互补：那边是已处理集合，parts 不满额的仍算待派发）；③该 Job 有
+   * paymentIntentId 不为空的付款记录——没有 PI 的分录派发不了，不排除
+   * 的话限量之后会每轮占住前 limit 个名额，后面的分录饿死。按账本写入
+   * 顺序（seq 升序）取前 limit 条；limit 不是正整数时直接返回空数组、
+   * 不查库。
+   */
+  listPendingRefundEntries(
+    limit: number,
+  ): Promise<(LedgerEntry & { jobId: string })[]>;
   /**
    * 按 Job 一次查出网关退款与退款差额记录（#1873）：详情页按每条退款
    * 分录的网关结果显示 Refunded / Refund processing。只返回给定 Job 的
@@ -175,11 +202,13 @@ export interface LedgerRepository {
    * 一方拿到 previousStatus undefined，其余各方拿到写入前最近一次落定的
    * status。注意 previousStatus 不代表本次写入已生效：被终态或乱序守卫
    * 挡住时同样返回，调用方不能用「previousStatus !== 入参 status」判断
-   * 状态发生了迁移，要以 listGatewayRefundEvents 读到的为准。
+   * 状态发生了迁移，要以同时返回的 status（本次写入之后存储里的
+   * status，被守卫挡住时就是原值）为准（#2130）：同一事务里读出，不用
+   * 另查全表。
    */
   recordGatewayRefundEvent(
     input: GatewayRefundEventInput,
-  ): Promise<{ previousStatus: GatewayRefundStatus | undefined }>;
+  ): Promise<GatewayRefundEventWriteResult>;
   /**
    * 全部落库的退款事件（#1996）：#2129 的已退金额口径从这里读。
    * 顺序不作约定。
@@ -207,8 +236,8 @@ export interface LedgerRepository {
   ): Promise<ExternalRefundRegistrationResult>;
   /**
    * 这个 Job 还能登记的退款分录（#1995）：job_id 等于该 Job、
-   * to = REQUESTER:*、from = SECURED:* 或 FEE（口径同退款派发的
-   * isRefundEntry），且在 gateway_refunds / gateway_refund_shortfalls /
+   * to = REQUESTER:*、from = SECURED:* 或 FEE（形状口径同
+   * listPendingRefundEntries 的条件①），且在 gateway_refunds / gateway_refund_shortfalls /
    * gateway_refund_parts 里都没有记录。一条 SQL，按账本写入顺序；
    * 非法形状的 jobId 按查无处理、不查库。
    */

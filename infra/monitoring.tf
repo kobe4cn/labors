@@ -30,6 +30,7 @@ locals {
     "payment-reconcile-amount-mismatch",
     "payment-reconcile-error",
     "payment-reconcile-no-intent",
+    "refund-failed",
     "scheduler-health-error",
     "scheduler-unhealthy",
     "stripe-collection-disabled",
