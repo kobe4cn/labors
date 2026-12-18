@@ -1725,6 +1725,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
 
 describe("/photos/:ref loader × 恶意 ref 用例集", () => {
   let findSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let warrantyFindSpy: ReturnType<typeof vi.spyOn> | undefined;
 
   /**
    * 当事人已登录、Assignment 已引用照片：挡在 ref 校验和授权之间，
@@ -1746,6 +1747,12 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     // findByPhotoRef。先物化 Dispute store，再 spy。
     routes.getServerDisputes();
     findSpy = vi.spyOn(state.disputeStore!, "findByPhotoRef");
+    // 质保期 Dispute 的查询（#1979）同样不能先于 ref 校验。
+    routes.getServerWarrantyClaimStore();
+    warrantyFindSpy = vi.spyOn(
+      state.warrantyClaimStore!,
+      "findDisputeByPhotoRef",
+    );
     return { cookie, getSpy };
   }
 
@@ -1757,6 +1764,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     expect(await catchStatus(routes!, value, cookie)).toBe(404);
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
+    expect(warrantyFindSpy).not.toHaveBeenCalled();
   }
 
   it.each(controlChars)("$label：404 且不读存储", async ({ value }) => {
@@ -1796,6 +1804,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     );
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
+    expect(warrantyFindSpy).not.toHaveBeenCalled();
   });
 
   it.each(invisibleAndBidi)("$label：404 且不读存储", async ({ value }) => {
@@ -1805,6 +1814,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     );
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
+    expect(warrantyFindSpy).not.toHaveBeenCalled();
   });
 
   it.each(invisibleFormatting)("$label：404 且不读存储", async ({ value }) => {
@@ -1814,6 +1824,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     );
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
+    expect(warrantyFindSpy).not.toHaveBeenCalled();
   });
 
   it.each(nonStrings)("$label：404 且不读存储", async ({ value }) => {
@@ -1823,6 +1834,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     ).toBe(404);
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
+    expect(warrantyFindSpy).not.toHaveBeenCalled();
   });
 });
 
