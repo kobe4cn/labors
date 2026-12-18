@@ -55,6 +55,8 @@ import type {
   WorkerCredential,
   WorkerProfile,
   ExternalRefundRegistration,
+  GatewayRefundEventInput,
+  GatewayRefundEventRecord,
 } from "./ports";
 import type { Cents } from "./money";
 import type { SavedPaymentMethod } from "./ports/payments";
@@ -7103,6 +7105,182 @@ export function repositoryContract(
           expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([]);
         },
       );
+    });
+
+    // #1996 退款派发对账 3/6：Stripe 退款事件表 gateway_refund_events。
+    // #2130（webhook 接退款事件）往里写，#2129（已退金额口径）从里读；
+    // 这一步只有存储层，没有页面。
+    describe("网关退款事件", () => {
+      function refundEvent(
+        refundId: string,
+        overrides: Partial<GatewayRefundEventInput> = {},
+      ): GatewayRefundEventInput {
+        return {
+          refundId,
+          paymentIntentId: "pi_test_1",
+          amount: 12_345,
+          origin: "platform",
+          status: "succeeded",
+          at: PUBLISHED_AT,
+          ...overrides,
+        };
+      }
+
+      function eventRecord(input: GatewayRefundEventInput): GatewayRefundEventRecord {
+        return {
+          refundId: input.refundId,
+          paymentIntentId: input.paymentIntentId,
+          amount: input.amount,
+          origin: input.origin,
+          status: input.status,
+          recordedAt: input.at,
+          updatedAt: input.at,
+        };
+      }
+
+      it("首次写入插入一条事件，返回 previousStatus undefined；listGatewayRefundEvents 原样读回", async () => {
+        const input = refundEvent("re_first");
+        expect(await repo.recordGatewayRefundEvent(input)).toEqual({
+          previousStatus: undefined,
+        });
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          eventRecord(input),
+        ]);
+      });
+
+      it("listGatewayRefundEvents 返回全部退款号的事件，不筛 origin", async () => {
+        const platform = refundEvent("re_platform");
+        const external = refundEvent("re_external", {
+          origin: "external",
+          status: "pending",
+        });
+        await repo.recordGatewayRefundEvent(platform);
+        await repo.recordGatewayRefundEvent(external);
+
+        // 顺序不作契约（端口注释写明），按退款号排后再比
+        const listed = [...await repo.listGatewayRefundEvents()].sort((a, b) =>
+          a.refundId.localeCompare(b.refundId),
+        );
+        expect(listed).toEqual([
+          eventRecord(external),
+          eventRecord(platform),
+        ]);
+      });
+
+      it("同一 refundId 再写只更新 status：返回之前的 status，origin / amount / payment_intent_id 不改", async () => {
+        const input = refundEvent("re_1");
+        await repo.recordGatewayRefundEvent(input);
+        const later = new Date("2026-06-01T09:00:00.000Z");
+        // 再写时换掉 origin / amount / payment_intent_id：都不覆盖首次的
+        const second = await repo.recordGatewayRefundEvent(
+          refundEvent("re_1", {
+            paymentIntentId: "pi_other",
+            amount: 1,
+            origin: "external",
+            status: "pending",
+            at: later,
+          }),
+        );
+        expect(second).toEqual({ previousStatus: "succeeded" });
+
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          {
+            ...eventRecord(input),
+            status: "pending",
+            updatedAt: later,
+          },
+        ]);
+      });
+
+      it.each(["failed", "canceled"] as const)(
+        "已是 %s 的不再改回别的状态：previousStatus 照常给出、status 与 updated_at 原样不动",
+        async (terminal) => {
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_terminal", { status: terminal }),
+          );
+          const later = new Date("2026-06-01T09:00:00.000Z");
+          expect(
+            await repo.recordGatewayRefundEvent(
+              refundEvent("re_terminal", { status: "succeeded", at: later }),
+            ),
+          ).toEqual({ previousStatus: terminal });
+
+          const listed = await repo.listGatewayRefundEvents();
+          expect(listed).toEqual([
+            eventRecord(refundEvent("re_terminal", { status: terminal })),
+          ]);
+          expect(listed[0].updatedAt).toEqual(PUBLISHED_AT);
+        },
+      );
+
+      // #2143 代理验收补充：下面三条锁住乱序、进入终态之后、返回值隔离
+      it("事件时间早于已存 updated_at 的旧事件不覆盖新状态：previousStatus 照常给出、行原样不动", async () => {
+        const later = new Date("2026-06-01T09:00:00.000Z");
+        const latest = refundEvent("re_late", {
+          status: "succeeded",
+          at: later,
+        });
+        // 首次写入就是较新的事件（webhook 乱序时迟到的 pending 后到）
+        await repo.recordGatewayRefundEvent(latest);
+        expect(
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_late", { status: "pending", at: PUBLISHED_AT }),
+          ),
+        ).toEqual({ previousStatus: "succeeded" });
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          eventRecord(latest),
+        ]);
+      });
+
+      it("从 pending 进入 failed 之后再来的事件也挡住：status 停在 failed", async () => {
+        const t1 = new Date("2026-06-01T09:00:00.000Z");
+        const t2 = new Date("2026-06-01T10:00:00.000Z");
+        await repo.recordGatewayRefundEvent(
+          refundEvent("re_fail", { status: "pending" }),
+        );
+        expect(
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_fail", { status: "failed", at: t1 }),
+          ),
+        ).toEqual({ previousStatus: "pending" });
+        expect(
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_fail", { status: "succeeded", at: t2 }),
+          ),
+        ).toEqual({ previousStatus: "failed" });
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          {
+            ...eventRecord(refundEvent("re_fail", { status: "pending" })),
+            status: "failed",
+            updatedAt: t1,
+          },
+        ]);
+      });
+
+      it("事件时间与已存 updated_at 相等时后到者覆盖", async () => {
+        await repo.recordGatewayRefundEvent(
+          refundEvent("re_tie", { status: "pending" }),
+        );
+        expect(
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_tie", { status: "succeeded" }),
+          ),
+        ).toEqual({ previousStatus: "pending" });
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          eventRecord(refundEvent("re_tie", { status: "succeeded" })),
+        ]);
+      });
+
+      it("改 listGatewayRefundEvents 的返回值不影响存储", async () => {
+        const input = refundEvent("re_copy");
+        await repo.recordGatewayRefundEvent(input);
+        const [listed] = await repo.listGatewayRefundEvents();
+        listed.status = "failed";
+        listed.updatedAt.setTime(0);
+        expect(await repo.listGatewayRefundEvents()).toEqual([
+          eventRecord(input),
+        ]);
+      });
     });
 
     // #1024：Recovery 处理记录与账本条目同一事务写入。fake 不查外键、

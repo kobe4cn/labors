@@ -7147,9 +7147,11 @@ test.describe.serial("主链路", () => {
   // 数据隔离：e2e 清库不清 credential_types（PRESERVED_TABLES，#492 预置
   // 只在迁移里），id 带 Date.now 后缀，并以 test- 开头：复用库也是 Vitest
   // 的测试库，postgres-repository.test.ts 的预置断言按 test- 前缀过滤残留
-  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，不需要恢复——
-  // 发布页（#500）会把这个列表整个渲染出来，它的计数按 value 过滤
-  // test- 前缀。排序断言只比五个预置类型的相对顺序，
+  // 行，非 test- 前缀的残留会让它失败。本用例不在收尾删行：e2e/run.ts
+  // 复用库清表时删掉 credential_types 里 test- 前缀的行（同时覆盖 Vitest
+  // 契约测试的残留，#1079），临时库每次新建，所以残留活不过一轮。同一轮
+  // 内发布页（#500）的计数另按 value 过滤 test- 前缀。
+  // 排序断言只比五个预置类型的相对顺序，
   // 不锁绝对行号（复用库里可能有历史残留行）。
   test("Operator 维护 Credential 类型：预置列表、新增、停用 / 启用、重复 id 报错（#493）", async () => {
     const suffix = Date.now().toString(36);

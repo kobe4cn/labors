@@ -3,6 +3,8 @@
 // Marketplace 用内存 fake 组装，夹具写法同 app/core/marketplace.test.ts。
 // #250 的 PostgreSQL 用例（非法 id 不冒成 PG 原始错误）按 #129 守卫放在
 // app/db/postgres-repository.test.ts。
+import { randomUUID } from "node:crypto";
+
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -607,6 +609,17 @@ const FORBIDDEN_CELLS: Array<{
     command: "markRecoveryCollecting",
     roles: ["requester", "worker"],
     call: (c) => c.markRecoveryCollecting("worker-1", "催收中"),
+  },
+  {
+    command: "listRegistrableRefundEntries",
+    roles: ["requester", "worker"],
+    call: (c) => c.listRegistrableRefundEntries("job-1"),
+  },
+  {
+    // denyIfNotFinance 先挡角色：参数随便给也进不了 core。
+    command: "registerExternalRefund",
+    roles: ["requester", "worker"],
+    call: (c) => c.registerExternalRefund("job-1", "entry-1", "re_x", "登记"),
   },
   {
     // worker-1 在 repo 里不存在：去掉角色检查后命令进 core 报
@@ -9486,6 +9499,114 @@ describe("Recovery 处理命令只有财务 Operator 能调（#1025，ADR 0006 /
     // 403 全部发生在进 core 之前：账本与处理记录一条都不多
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
     expect(await repo.listRecoveryActions()).toEqual(actionsBefore);
+  });
+});
+
+describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 0006 / 0018）", () => {
+  const REASON = "Refunded manually in the Stripe dashboard";
+
+  /**
+   * 造「门禁去掉就能登记成功」的数据（口径同
+   * refund-registration.test.ts 的 seedRegistrable）：已付款 Job +
+   * 一条退给 Requester 的分录（to = REQUESTER:*、from = SECURED:*，
+   * listRegistrableRefundEntries 认的形状）+ 网关上一笔已成功、退在
+   * 该 Job 首次付款上的外退款。分录金额与 Job 价格一致（全额退款）。
+   */
+  async function seedRegistrable(
+    repo: InMemoryRepository,
+    marketplace: Marketplace,
+    payments: FakePaymentGateway,
+  ) {
+    const requester = commandsFor(USERS.requester, marketplace);
+    const job = await requester.publishJob(publishInput());
+    const intent = payments.paymentIntents.find(
+      (item) => item.jobId === job.id,
+    );
+    if (intent === undefined) {
+      throw new Error(`payment intent for job ${job.id} not found`);
+    }
+    await payments.succeed(intent.id);
+    const entry = await repo.appendLedgerEntry({
+      at: NOW,
+      from: `SECURED:${job.id}`,
+      to: `REQUESTER:${USERS.requester.id}`,
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    const refundId = `re_${randomUUID().replaceAll("-", "")}`;
+    await payments.seedExternalRefund({
+      id: refundId,
+      paymentIntentId: intent.id,
+      amount: 10_000,
+      status: "succeeded",
+    });
+    return { job, entry, refundId };
+  }
+
+  it("finance 放行：待登记分录能查到，登记成功写库，operatorId 是会话用户、多传的参数进不去", async () => {
+    const { repo, marketplace, payments } = setup();
+    const { job, entry, refundId } = await seedRegistrable(
+      repo,
+      marketplace,
+      payments,
+    );
+    // 财务用户用独立 id：断言 operatorId 等于它，证明取自会话用户
+    // （#2144 代理验收补充）
+    const financeUser = {
+      ...USERS.operator,
+      id: "op-finance-2144",
+      operatorPermission: "finance" as const,
+    };
+    const financeOperator = commandsFor(financeUser, marketplace);
+
+    const registrable = await financeOperator.listRegistrableRefundEntries(
+      job.id,
+    );
+    expect(registrable).toEqual([
+      { id: entry.id, amount: 10_000, at: entry.at },
+    ]);
+
+    const storageSpy = vi.spyOn(repo, "registerExternalRefund");
+    // 签名上不收 operatorId：多传的参数必须被丢弃，操作者仍是会话用户。
+    const register = financeOperator.registerExternalRefund as (
+      ...args: unknown[]
+    ) => Promise<void>;
+    await register(job.id, entry.id, refundId, REASON, "op-smuggled");
+
+    expect(storageSpy).toHaveBeenCalledTimes(1);
+    expect(storageSpy.mock.calls[0]?.[0]).toMatchObject({
+      operatorId: financeUser.id,
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId,
+      reason: REASON,
+    });
+    expect(await repo.listGatewayRefunds()).toMatchObject([
+      { ledgerEntryId: entry.id, reference: refundId, amount: 10_000 },
+    ]);
+  });
+
+  it("general、未设、null、脏权限（FINANCE / 大小写不同 / 带空格 / 未知值）与 Worker / Requester 一律 403：两个命令都不写库", async () => {
+    const { repo, marketplace, payments } = setup();
+    const { job, entry, refundId } = await seedRegistrable(
+      repo,
+      marketplace,
+      payments,
+    );
+    const refundsBefore = await repo.listGatewayRefunds();
+
+    for (const [label, user] of NON_FINANCE_USERS) {
+      const commands = commandsFor(user, marketplace);
+      await expectForbidden(`${label} 查待登记分录`, () =>
+        commands.listRegistrableRefundEntries(job.id),
+      );
+      await expectForbidden(`${label} 登记网关外退款`, () =>
+        commands.registerExternalRefund(job.id, entry.id, refundId, REASON),
+      );
+    }
+    // 403 全部发生在进 core 之前：gateway_refunds 一条不多。
+    expect(await repo.listGatewayRefunds()).toEqual(refundsBefore);
   });
 });
 

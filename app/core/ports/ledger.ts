@@ -4,6 +4,7 @@ import type { AdditionalBonus, NewAdditionalBonus } from "../additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
 import type { NewRecoveryAction, RecoveryAction } from "../recovery-actions";
+import type { GatewayRefundStatus } from "./payments";
 
 /** 已对 PaymentIntent 发出的网关退款（gateway_refunds，#862）。 */
 export interface GatewayRefundRecord {
@@ -85,6 +86,39 @@ export interface RegistrableRefundEntry {
   at: Date;
 }
 
+/**
+ * Stripe 退款事件（gateway_refund_events，#1996 退款派发对账 3/6）：每个
+ * Stripe 退款号一行，记 PaymentIntent、金额、发起方和最新状态。origin 是
+ * 发起方：platform——退款 metadata 带 ledgerEntryId，是退款派发规则发出
+ * 的；external——没带，例如 Stripe 后台手工退款、refundFailedJobPayment
+ * 的自动全额退款。#2130（webhook 接退款事件）往里写，#2129（已退金额
+ * 口径）从里读。
+ */
+export interface GatewayRefundEventInput {
+  /** Stripe 退款号（re_…），全平台唯一。 */
+  refundId: string;
+  paymentIntentId: string;
+  /** 退款金额（分，含 Service Fee，与 gateway_refunds 口径一致）。 */
+  amount: Cents;
+  origin: "platform" | "external";
+  status: GatewayRefundStatus;
+  /** 事件时间：首次写入落 recorded_at，之后再写落 updated_at（早于已存 updated_at 的不落）。 */
+  at: Date;
+}
+
+/** 已落库的退款事件：领域字段同 GatewayRefundEventInput，at 落成 recordedAt / updatedAt。 */
+export interface GatewayRefundEventRecord {
+  refundId: string;
+  paymentIntentId: string;
+  amount: Cents;
+  origin: "platform" | "external";
+  status: GatewayRefundStatus;
+  /** 首次写入那条事件的时间。 */
+  recordedAt: Date;
+  /** 最近一次事件的时间；进入 failed / canceled 后不再变。 */
+  updatedAt: Date;
+}
+
 /** 账本只追加（#466 从 Repository 拆出）。 */
 export interface LedgerRepository {
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
@@ -129,6 +163,28 @@ export interface LedgerRepository {
    * （或整理后全是非法形状的 id）直接返回空结果、不查库。顺序不作约定。
    */
   listGatewayRefundParts(jobIds: readonly string[]): Promise<GatewayRefundPartRecord[]>;
+  /**
+   * 落一条 Stripe 退款事件（gateway_refund_events，#1996）：同一 refundId
+   * 首次写入插入，返回 { previousStatus: undefined }；再写只更新 status
+   * 与 updated_at——origin / amount / payment_intent_id 首次写入后不改，
+   * 返回写入前的 status。已经是 failed / canceled（终态）的不再改回别的
+   * 状态（行原样不动），previousStatus 照常给出存储里的 status。事件
+   * 时间 at 早于已存 updated_at 的（webhook 乱序到达的旧事件）同样不改
+   * 行，只返回 previousStatus；at 与已存 updated_at 相等时后到者覆盖，
+   * 所以调用方给的 at 要足以区分先后。同一 refundId 并发首次写入时只有
+   * 一方拿到 previousStatus undefined，其余各方拿到写入前最近一次落定的
+   * status。注意 previousStatus 不代表本次写入已生效：被终态或乱序守卫
+   * 挡住时同样返回，调用方不能用「previousStatus !== 入参 status」判断
+   * 状态发生了迁移，要以 listGatewayRefundEvents 读到的为准。
+   */
+  recordGatewayRefundEvent(
+    input: GatewayRefundEventInput,
+  ): Promise<{ previousStatus: GatewayRefundStatus | undefined }>;
+  /**
+   * 全部落库的退款事件（#1996）：#2129 的已退金额口径从这里读。
+   * 顺序不作约定。
+   */
+  listGatewayRefundEvents(): Promise<GatewayRefundEventRecord[]>;
   /**
    * 网关外退款登记（#1995）：一个事务里写 gateway_refund_registrations
    * 和 gateway_refunds（reference = 退款号，created_at = input.at）。
