@@ -10848,16 +10848,17 @@ describe("Variation 提出（#18）", () => {
         expect(after?.variations[0].status).toBe("rejected");
       });
 
-      it("批准记下 Top-up 后推进把 Variation 视为拒绝：没扣款、没记账，Top-up 留待 #2187 作废（旧「扣款未记账」缺口随 #2186 消失）", async () => {
+      it("批准记下 Top-up 后推进把 Variation 视为拒绝：同时取消 Top-up 的 PI 并作废（Top-up 转 void、PI canceled），不扣款、不记账（#2278）", async () => {
         // 关掉立即到账：包装版会在批准后立即 confirmTopUp 生效，看不到
         // 「记了 Top-up 还没到账」的中间态
         const { marketplace, repo, payments, clock, assignment } =
           await pendingVariationOn("plumbing", { instantPayment: false });
         // 截止前发起批准：校验都过，只记 pending Top-up 与 PI（#2186 起
-        // 不再 charge）——这正是 #528 PR #599 审查指出的「拒绝抢先落库
-        // 时已扣款未记账」缺口的确定性前身；缺口随扣款一起消失
+        // 不再 charge）——窗口过了没到账，推进拒绝时要连 PI 一起取消
         const approve = await marketplace.approveVariation("r1", assignment.id);
         assert(approve.kind === "topUpPending");
+        const paymentIntentId = approve.topUp.paymentIntentId;
+        assert(paymentIntentId !== undefined);
         clock.advance(VARIATION_RESPONSE_WINDOW_MS);
         await marketplace.advanceToNow();
 
@@ -10866,15 +10867,238 @@ describe("Variation 提出（#18）", () => {
         expect(current?.variations[0].status).toBe("rejected");
         expect(current?.variations[0].respondedAt).toEqual(clock.now());
 
-        // 不 charge、不记 Variation 分录：账本与 FEE 余额不变。留着的
-        // pending Top-up 由 #2187 作废；若在作废前有人付了它，
-        // confirmTopUp 会因最后一条已不是 pending 全额退回（#2185）
+        // Top-up 作废、PI 取消：晚到的钱不再扣款，也不会再生效
+        const topUp = await repo.getTopUp(approve.topUp.id);
+        expect(topUp?.status).toBe("void");
+        expect(topUp?.paymentIntentId).toBe(paymentIntentId);
+        expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+          "canceled",
+        );
+
+        // 不 charge、不记 Variation 分录：账本与 FEE 余额不变
         expect(payments.charges).toHaveLength(0);
         const entries = await marketplace.getLedger();
         expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH);
         expect(balances(entries).get("FEE")).toBe(530);
-        expect(await topUpsOf(repo, assignment.jobId)).toHaveLength(1);
       });
+
+      it("取消时网关报 PI 已成功：Variation 照样拒绝，Top-up 留 pending 等 confirmTopUp 退回，PI 保持 succeeded、不退款（#2278）", async () => {
+        const { marketplace, repo, payments, clock, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        const approve = await marketplace.approveVariation("r1", assignment.id);
+        assert(approve.kind === "topUpPending");
+        const paymentIntentId = approve.topUp.paymentIntentId;
+        assert(paymentIntentId !== undefined);
+        // 窗口内钱已扣到网关（Requester 刚在付款页付完），作废前取消
+        // 撞上已成功
+        await payments.succeed(paymentIntentId);
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.variations[0].status).toBe("rejected");
+        // 不作废：钱已在网关到账，留 pending 交给 confirmTopUp 全额退回
+        const topUp = await repo.getTopUp(approve.topUp.id);
+        expect(topUp?.status).toBe("pending");
+        expect(topUp?.paymentIntentId).toBe(paymentIntentId);
+        expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+          "succeeded",
+        );
+        expect(payments.refunds).toHaveLength(0);
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("取消时网关出错：打恰好一条固定告警，Variation 照样拒绝，Top-up 留 pending、PI 不动，推进不抛错（#2278）", async () => {
+        const { marketplace, repo, payments, clock, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        const approve = await marketplace.approveVariation("r1", assignment.id);
+        assert(approve.kind === "topUpPending");
+        const topUpId = approve.topUp.id;
+        const paymentIntentId = approve.topUp.paymentIntentId;
+        assert(paymentIntentId !== undefined);
+        const cancelSpy = vi
+          .spyOn(payments, "cancelPaymentIntent")
+          .mockRejectedValueOnce(new Error("gateway unavailable"));
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        try {
+          await marketplace.advanceToNow();
+
+          // 整行精确相等：恰好一条告警，只有 topUpId、intentId 与错误名
+          // （断言放在 restore 之前：mockRestore 会清空 mock.calls）
+          expect(error.mock.calls).toEqual([
+            [
+              `[ops-alert] variation-topup-cancel-failed topUpId=${topUpId} intentId=${paymentIntentId} error=Error`,
+            ],
+          ]);
+          expect(cancelSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          error.mockRestore();
+        }
+
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.variations[0].status).toBe("rejected");
+        // PI 状态未知就留在 pending：晚到的钱由 confirmTopUp 退回兜底
+        expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+        expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+          "requires_payment_method",
+        );
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("没建 PI 的待补付 Top-up：推进被拒时直接作废，不碰网关（#2278）", async () => {
+        const { marketplace, repo, payments, clock, job, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+        // 直接造一笔没 PI 的 pending Variation Top-up（绕过批准路径）
+        const saved = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "variation",
+          assignmentId: assignment.id,
+          variationIndex: 0,
+          amount: 2_500,
+          fee: 125,
+        });
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        expect((await repo.getTopUp(saved.id))?.status).toBe("void");
+        expect(cancelSpy).not.toHaveBeenCalled();
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("一轮推进两条到期 Assignment：pending Top-up 只批量查一次（按两条 jobIds），两条都被拒、两笔 Top-up 都作废（#1101、#2278）", async () => {
+        const { marketplace, repo, clock } = await setup({
+          instantPayment: false,
+        });
+        await grantPlumberCredential(repo, "w1");
+        await grantPlumberCredential(repo, "w2");
+        // 两个 Job 用两个 Worker：同一 Time Window 重叠，一个 Worker
+        // Grab 不了第二张（#13）
+        const jobIds: string[] = [];
+        const topUpIds: string[] = [];
+        for (const workerId of ["w1", "w2"] as const) {
+          const job = await marketplace.publishJob({
+            ...publishInput("r1"),
+            categoryId: "plumbing",
+          });
+          await marketplace.confirmJobPayment(job.id);
+          const grabbed = await marketplace.grab(workerId, job.id);
+          clock.set(checkInOpensAt(job.timeWindow));
+          await marketplace.checkIn(workerId, grabbed.id, {
+            beforePhotos: [withCapture("before-photo-bytes")],
+          });
+          const proposed = await marketplace.proposeVariation(
+            workerId,
+            grabbed.id,
+            variationInput(),
+          );
+          const saved = await repo.savePendingTopUp({
+            jobId: job.id,
+            kind: "variation",
+            assignmentId: proposed.id,
+            variationIndex: 0,
+            amount: 2_500,
+            fee: 125,
+          });
+          jobIds.push(job.id);
+          topUpIds.push(saved.id);
+        }
+        const querySpy = vi.spyOn(repo, "getTopUpsByJobIds");
+        const ledgerBefore = await marketplace.getLedger();
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        // pending Top-up 只批量查一次，jobIds 一并传入
+        expect(querySpy).toHaveBeenCalledTimes(1);
+        expect(querySpy.mock.calls[0]?.[0]).toEqual(jobIds);
+        for (const jobId of jobIds) {
+          const assignment = (await repo.listAssignments()).find(
+            (a) => a.jobId === jobId,
+          );
+          assert(assignment !== undefined);
+          expect(assignment.variations[0].status).toBe("rejected");
+        }
+        for (const topUpId of topUpIds) {
+          expect((await repo.getTopUp(topUpId))?.status).toBe("void");
+        }
+        // 推进本身不记账：两条都被拒，账本分录不变
+        expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+      });
+
+      it.each([
+        ["取消时网关报 PI 已成功", true],
+        ["取消时网关出错、之后钱才到账", false],
+      ] as const)(
+        "%s：超时被拒之后到账的钱由 confirmTopUp 全额退回——Top-up 转 refunded、Variation 保持拒绝、账本不变、不发批准通知（#2278）",
+        async (_label, gatewaySaysSucceeded) => {
+          const { marketplace, repo, payments, notifier, clock, assignment } =
+            await pendingVariationOn("plumbing", { instantPayment: false });
+          const approve = await marketplace.approveVariation(
+            "r1",
+            assignment.id,
+          );
+          assert(approve.kind === "topUpPending");
+          const topUpId = approve.topUp.id;
+          const paymentIntentId = approve.topUp.paymentIntentId;
+          assert(paymentIntentId !== undefined);
+          if (gatewaySaysSucceeded) {
+            // 取消撞上已成功：窗口内 Requester 已在付款页付完
+            await payments.succeed(paymentIntentId);
+          }
+          const error = vi.spyOn(console, "error").mockImplementation(() => {});
+          clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+          try {
+            await marketplace.advanceToNow();
+          } finally {
+            error.mockRestore();
+          }
+          const rejectedBefore = await repo.getAssignment(assignment.id);
+          assert(rejectedBefore !== undefined);
+          expect(rejectedBefore.variations[0].status).toBe("rejected");
+          if (!gatewaySaysSucceeded) {
+            // 取消失败后钱晚到：网关把 PI 扣款成功（canceled 的 PI 不会
+            // 扣款，所以晚到只发生在留 pending 的这两条路径）
+            await payments.succeed(paymentIntentId);
+          }
+          const ledgerBefore = await marketplace.getLedger();
+          // 推进本身会发一条 approved:false 的 variationResponded，
+          // notificationsBefore 要在推进之后取
+          const notificationsBefore = notifier.items.length;
+
+          await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+          // 全额退款：恰好一笔、amount + fee、幂等键按 Top-up、无分录
+          expect(payments.refunds).toHaveLength(1);
+          const refund = payments.refunds[0];
+          assert(refund !== undefined);
+          expect(refund.paymentIntentId).toBe(paymentIntentId);
+          expect(refund.amount).toBe(2_625);
+          expect(refund.idempotencyKey).toBe(`topup-refund:${topUpId}`);
+          expect(refund.ledgerEntryId).toBeNull();
+          const topUp = await repo.getTopUp(topUpId);
+          expect(topUp?.status).toBe("refunded");
+          expect(topUp?.refundReference).toBe(refund.reference);
+          // Variation 保持拒绝：整条 Assignment 逐字不变
+          expect(await repo.getAssignment(assignment.id)).toEqual(
+            rejectedBefore,
+          );
+          // 账本不变
+          expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+          // 不发批准通知：推进那条 approved:false 之后一条不加
+          expect(notifier.items).toHaveLength(notificationsBefore);
+          expect(
+            notifier.items.some(
+              (n) =>
+                n.event.kind === "variationResponded" && n.event.approved,
+            ),
+          ).toBe(false);
+        },
+      );
     });
 
     describe("Variation 被拒后免责退出（#402）", () => {
