@@ -4,9 +4,10 @@
 // （isJobVisibleToWorker：Category / Equipment / Service Area 都通过）
 // 的 Worker——Favorite 阶段看该 owner（job.requesterId，ADR 0007：可能
 // 是 userId 也可能是 orgId）标为 favorite、且持有 Job 要求的全部有效
-// Credential（missingCredentials 判，口径同 grab 的拦截，#2167）的人，
-// Priority 阶段看 Tier 为 senior / certified、未被该 owner 标 block、
-// 同样持有所需全部有效 Credential 的人。
+// Credential（missingCredentials 判，口径同 grab 的拦截，#2167）、当前
+// 不在生效中 Ban（#2215，批量 listWorkersWithBan 判，口径同 grab 的
+// banned 拦截）的人，Priority 阶段看 Tier 为 senior / certified、未被
+// 该 owner 标 block、同样持有所需全部有效 Credential 的人。
 // Time Window 开始前的提前量不足 1 小时（computeOpenPhases 的两段必为
 // 0）时，openPhaseForNewJob / openPhaseForReprice 不扫描 Worker 直接
 // 返回（#1008 的性能口径）。
@@ -45,8 +46,9 @@ export type CandidateJob = VisibilityJob & {
  * 候选判定的共享输入（#2167）：Favorite 与 Priority 判定共用一次读取
  * ——可见性要完整资料（listWorkerTierInputs 不含 Category /
  * Service Area / Equipment），Credential 有效性用 tierInputs，marks
- * 拆成 favorite / block 两组，rules 给 tierOf。四个读取并发一批，
- * 查库次数固定、不随 Worker / mark 数增长，不逐人读 getWorkerProfile /
+ * 拆成 favorite / block 两组，rules 给 tierOf，Ban 状态一次批量读出
+ * （#2215，不逐人调 activeBanFor）。五个读取并发一批，查库次数固定、
+ * 不随 Worker / mark 数增长，不逐人读 getWorkerProfile /
  * workerTierStats / listWorkerCredentials（#1611）。
  */
 type CandidateInputs = {
@@ -54,6 +56,8 @@ type CandidateInputs = {
   tierInputByUser: Map<string, WorkerTierInput>;
   favoriteWorkerIds: string[];
   blockedWorkerIds: ReadonlySet<string>;
+  /** 当前（loadCandidateInputs 的 now）生效中 Ban 的 Worker id。 */
+  bannedWorkerIds: ReadonlySet<string>;
   rules: Awaited<ReturnType<Repository["listTierRules"]>>;
 };
 
@@ -63,18 +67,22 @@ type CandidateRepo = Pick<
   | "listWorkerTierInputs"
   | "listRequesterMarks"
   | "listTierRules"
+  | "listWorkersWithBan"
 >;
 
 async function loadCandidateInputs(
   repo: CandidateRepo,
   job: CandidateJob,
+  now: Date,
 ): Promise<CandidateInputs> {
-  const [profiles, tierInputs, marks, rules] = await Promise.all([
-    repo.listWorkerProfiles(),
-    repo.listWorkerTierInputs(),
-    repo.listRequesterMarks(job.requesterId),
-    repo.listTierRules(),
-  ]);
+  const [profiles, tierInputs, marks, rules, workersWithBan] =
+    await Promise.all([
+      repo.listWorkerProfiles(),
+      repo.listWorkerTierInputs(),
+      repo.listRequesterMarks(job.requesterId),
+      repo.listTierRules(),
+      repo.listWorkersWithBan(now),
+    ]);
   return {
     profiles,
     tierInputByUser: new Map(tierInputs.map((input) => [input.userId, input])),
@@ -83,6 +91,11 @@ async function loadCandidateInputs(
       .map((mark) => mark.workerId),
     blockedWorkerIds: new Set(
       marks.filter((mark) => mark.kind === "block").map((mark) => mark.workerId),
+    ),
+    bannedWorkerIds: new Set(
+      workersWithBan
+        .filter((worker) => worker.ban !== null)
+        .map((worker) => worker.id),
     ),
     rules,
   };
@@ -122,10 +135,12 @@ function validCredentialTypeIds(
 
 /**
  * 有没有 Favorite 候选（#15 的口径）：owner（job.requesterId）标为
- * favorite、这张 Job 对其可见、且持有 Job 要求的全部有效 Credential
- * 的 Worker（#2167：全缺时 Favorite 专属期被跳过，Job 不白等）。同一
- * (owner, worker) 只留一条标记（#735 的存储约束）：标了 favorite 的
- * 人不会被同一 owner 再标 block，这里不用排除 block。job 收窄成
+ * favorite、这张 Job 对其可见、且持有 Job 要求的全部有效 Credential、
+ * 当前不在生效中 Ban（#2215：到期 ≤ now 算已到期，口径同 grab 的
+ * banned 拦截；Requester 看不到 Worker 被 Ban，这里只影响专属期开不
+ * 开）的 Worker（#2167：全缺时 Favorite 专属期被跳过，Job 不白等）。
+ * 同一 (owner, worker) 只留一条标记（#735 的存储约束）：标了 favorite
+ * 的人不会被同一 owner 再标 block，这里不用排除 block。job 收窄成
  * CandidateJob（#1612）：发布前的确认步骤只有表单值。查询次数与
  * Priority 共用一次批量读取（loadCandidateInputs，#1611）。
  */
@@ -134,7 +149,11 @@ export async function hasFavoriteCandidates(
   job: CandidateJob,
   now: Date,
 ): Promise<boolean> {
-  return hasFavoriteCandidateIn(await loadCandidateInputs(repo, job), job, now);
+  return hasFavoriteCandidateIn(
+    await loadCandidateInputs(repo, job, now),
+    job,
+    now,
+  );
 }
 
 /**
@@ -150,6 +169,9 @@ function hasFavoriteCandidateIn(
     inputs.profiles.map((profile) => [profile.userId, profile]),
   );
   for (const workerId of inputs.favoriteWorkerIds) {
+    // 生效中 Ban 的不算候选（#2215）：批量读出的 Set 里查一下就跳过，
+    // 不逐人查 activeBanFor。
+    if (inputs.bannedWorkerIds.has(workerId)) continue;
     // 标记指向的人没存过资料：同 getWorkerProfile 返回 undefined，
     // 所有 Job 都不可见。
     if (!isJobVisibleToWorker(profileByUser.get(workerId), job)) continue;
@@ -184,7 +206,11 @@ export async function hasPriorityCandidates(
   job: CandidateJob,
   now: Date,
 ): Promise<boolean> {
-  return hasPriorityCandidateIn(await loadCandidateInputs(repo, job), job, now);
+  return hasPriorityCandidateIn(
+    await loadCandidateInputs(repo, job, now),
+    job,
+    now,
+  );
 }
 
 /**
@@ -232,6 +258,7 @@ export async function openPhaseForNewJob(
     | "listWorkerTierInputs"
     | "listRequesterMarks"
     | "listTierRules"
+    | "listWorkersWithBan"
   >,
   job: Job,
   now: Date,
@@ -251,7 +278,7 @@ export async function openPhaseForNewJob(
   }
   // 两个判定共用一次批量读取（#2167）：分别调两个薄包装会读两批，
   // 查库次数翻倍。
-  const inputs = await loadCandidateInputs(repo, job);
+  const inputs = await loadCandidateInputs(repo, job, now);
   return computeOpenPhases({
     publishedAt: now,
     timeWindowStart: job.timeWindow.start,
@@ -280,6 +307,7 @@ export async function openPhaseForReprice(
     | "listWorkerTierInputs"
     | "listRequesterMarks"
     | "listTierRules"
+    | "listWorkersWithBan"
   >,
   job: Job,
   now: Date,

@@ -24,6 +24,10 @@ const TONE_BY_STATUS: Record<BadgeStatus, string> = {
   fundsPayable: "info",
   fundsInTransfer: "warning",
   disputeResolved: "neutral",
+  // Bad-faith Flag（#2174）：标记中是 destructive（同 disputed 的风险
+  // 信号），未标记是 neutral（正常态，不是过错）。
+  badFaithFlagged: "destructive",
+  badFaithClear: "neutral",
 };
 
 // 每种色调的底色与文字类；neutral 用 muted 灰（withdrawn）。
@@ -38,8 +42,8 @@ const TONE_CLASSES: Record<string, [string, string]> = {
 const ALL_STATUSES = Object.keys(TONE_BY_STATUS) as BadgeStatus[];
 
 describe("StatusBadge", () => {
-  it("覆盖全部 17 个状态", () => {
-    expect(ALL_STATUSES).toHaveLength(17);
+  it("覆盖全部 19 个状态", () => {
+    expect(ALL_STATUSES).toHaveLength(19);
   });
 
   for (const status of ALL_STATUSES) {

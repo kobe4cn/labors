@@ -40,6 +40,7 @@ import type { Route } from "./+types/operator.disputes.$assignmentId";
 
 import { requireOperator } from "../auth/session.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import { isBadFaithFlagActive } from "../core/bad-faith-flag";
 import type { DisputeVerdictKind } from "../core/dispute";
 import { mapPointUrl } from "../core/map-link";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
@@ -76,6 +77,7 @@ import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
+import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
 import { Field, Input, Textarea } from "../ui/field";
@@ -143,10 +145,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 不传 permission：普通运营和财务都能看（ADR 0006）。
   const viewer = await requireOperator(request);
   const lang = await getLang(request);
+  const disputes = getServerDisputes();
   const evidence = await loadDisputeEvidence(
     {
       repo: getServerRepository(),
-      disputes: getServerDisputes(),
+      disputes,
       chat: getServerChat(),
     },
     viewer,
@@ -155,11 +158,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (evidence === undefined) {
     throw data(null, { status: 404 });
   }
+  // Bad-faith Flag 记录（#2174，GLOSSARY「Bad-faith Flag」）：这单
+  // Requester（组织单就是 orgId，ADR 0007）的全部标记 / 撤销事件按
+  // (requester_id, seq) 索引一次查出，不随全表数据量增长；每次请求现查，
+  // 不做进程内缓存（多实例约束）。当前状态由 isBadFaithFlagActive 按 seq
+  // 最大事件算。理由是审计内容，只进本 Operator 页的 loader，Worker /
+  // Requester 的 loader 不带（#439 在 Grab 前只给中性提示）。
+  const badFaithEvents = await disputes.badFaithFlagEventsFor(
+    evidence.requesterId,
+  );
   // 名字口径（#1536 2/3，#1689 同口径）：裁决的提交 / 确认人、交终裁人
-  //（#1350）与聊天发送人按 displayName → 种子预置名 → id 本身取。提交 /
-  // 确认人可能缺省（未裁决、Rework），交终裁人可能没留痕（老数据），
-  // undefined 不进集合；聊天发送人可能是 Worker、Requester 或组织
-  // Member，三类 id 都进同一次批量集合。
+  //（#1350）、Bad-faith Flag 的操作人与聊天发送人按 displayName → 种子
+  // 预置名 → id 本身取。提交 / 确认人可能缺省（未裁决、Rework），交终裁
+  // 人可能没留痕（老数据），undefined 不进集合；聊天发送人可能是 Worker、
+  // Requester 或组织 Member，三类 id 都进同一次批量集合。
   const nameOf = await loadUserNames(
     getServerRepository(),
     [
@@ -172,6 +184,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ...(evidence.ruling.escalatedBy === undefined
         ? []
         : [evidence.ruling.escalatedBy]),
+      ...badFaithEvents.map((event) => event.operatorId),
       ...evidence.chat.map((message) => message.senderId),
     ],
     lang,
@@ -237,6 +250,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       verdictKind: evidence.ruling.verdictKind ?? null,
       workerBps: evidence.ruling.workerBps ?? null,
     },
+    // Bad-faith Flag（#2174）：当前状态与按 seq 升序的全部事件（存储按
+    // seq 排好返回）。操作人在服务端翻成显示名（照 ruling 区块的
+    // submittedBy，批量的同一次取名），时间已按语言格式化；理由是操作
+    // 员写入的审计原文，页面只读展示。
+    badFaithActive: isBadFaithFlagActive(badFaithEvents),
+    badFaithEvents: badFaithEvents.map((event) => ({
+      seq: event.seq,
+      action: event.action,
+      operator: personName(event.operatorId),
+      at: formatDateTime(event.at, lang),
+      reason: event.reason,
+    })),
     canSubmitVerdict: canSubmit,
     canOrderRework: canRework,
     // 确认裁决的入口只对财务下发（ADR 0006）。严格相等：权限列是脏值
@@ -315,6 +340,42 @@ export function meta({ loaderData }: Route.MetaArgs) {
 
 /** 资金类裁决的三个选项（Rework 单独一个值）。 */
 const MONEY_KINDS = ["payWorker", "refundRequester", "split"] as const;
+
+/** Bad-faith Flag 卡片的记录行（#2174）：时间与操作人已在 loader 拼好。 */
+type BadFaithEventRow = {
+  seq: number;
+  action: "flag" | "revoke";
+  operator: string | null;
+  at: string;
+  reason: string;
+};
+
+/** 记录表的四列（动作、操作人、时间、理由）：表头与动作名按语言取。 */
+function badFaithColumns(lang: Lang): DataTableColumn<BadFaithEventRow>[] {
+  return [
+    {
+      key: "action",
+      header: t(lang, "operator.disputeEvidence.badFaith.column.action"),
+      render: (event) =>
+        t(lang, `operator.disputeEvidence.badFaith.action.${event.action}`),
+    },
+    {
+      key: "operator",
+      header: t(lang, "operator.disputeEvidence.badFaith.column.operator"),
+      render: (event) => event.operator,
+    },
+    {
+      key: "at",
+      header: t(lang, "operator.disputeEvidence.badFaith.column.at"),
+      render: (event) => event.at,
+    },
+    {
+      key: "reason",
+      header: t(lang, "operator.disputeEvidence.badFaith.column.reason"),
+      render: (event) => event.reason,
+    },
+  ];
+}
 
 /**
  * 裁决表单的 intent 全集：三种资金类裁决 + 要求 Rework（#1294）。Rework
@@ -1068,6 +1129,8 @@ export default function OperatorDisputeEvidencePage() {
     title,
     status,
     ruling,
+    badFaithActive,
+    badFaithEvents,
     // 字段名与本模块导入的 canSubmitVerdict / canOrderRework 同名，改名
     // 避免遮蔽。
     canSubmitVerdict: canSubmitRuling,
@@ -1206,6 +1269,43 @@ export default function OperatorDisputeEvidencePage() {
               workerBps={ruling.workerBps}
               settlement={settlement}
               selfSubmitted={selfSubmitted}
+            />
+          )}
+        </div>
+      </Card>
+
+      {/* Bad-faith Flag 卡片（#2174，GLOSSARY「Bad-faith Flag」）：这单
+          Requester（组织单就是 orgId）的当前状态与全部标记 / 撤销记录，
+          只读——撤销表单在后续子票。记录按发生顺序（seq 升序），理由是
+          操作员写入的审计原文，只在本页出现。没有记录时只出「未标记」
+          状态与空态文案，不出表格。 */}
+      <Card>
+        <CardTitle>{t(lang, "operator.disputeEvidence.section.badFaith")}</CardTitle>
+        <div className="mt-2 flex flex-col gap-2">
+          {/* self-start：不被 flex-col 默认的 stretch 拉成整行宽，保持和页首
+              状态徽章一样的胶囊宽度（MASTER.md）；不给整个容器加 items-start，
+              否则记录表也会缩到内容宽。 */}
+          <div className="self-start">
+            <StatusBadge
+              status={badFaithActive ? "badFaithFlagged" : "badFaithClear"}
+              label={t(
+                lang,
+                badFaithActive
+                  ? "operator.disputeEvidence.badFaith.status.flagged"
+                  : "operator.disputeEvidence.badFaith.status.clear",
+              )}
+            />
+          </div>
+          {badFaithEvents.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              {t(lang, "operator.disputeEvidence.badFaith.empty")}
+            </p>
+          ) : (
+            <DataTable
+              columns={badFaithColumns(lang)}
+              rows={badFaithEvents}
+              getRowKey={(event) => `bf-${event.seq}`}
+              empty={t(lang, "operator.disputeEvidence.badFaith.empty")}
             />
           )}
         </div>

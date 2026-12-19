@@ -30,8 +30,17 @@ import type {
   TopUp,
   WorkerProfile,
 } from "../ports";
-import { callOutFeeFor } from "../variation";
+import {
+  callOutFeeFor,
+  hasPendingVariation,
+  isVariationExpired,
+  respondToLatestVariation,
+} from "../variation";
 import type { MarketplaceContext } from "./context";
+import {
+  notifyVariationApproved,
+  variationApprovalEntries,
+} from "./acceptance";
 import { adminsOf, preconditionOf, recipientsFor } from "./shared";
 import { PublishJobRejectedError } from "../publish-job-rejected";
 import {
@@ -586,31 +595,45 @@ export interface JobCommands {
     charged?: ChargedAmount,
   ): Promise<void>;
   /**
-   * Price Change 的 Top-up 到账生效（#1987，ADR 0018「到账才生效」）：
-   * Top-up 是 pending、paymentIntentId 与记录上存的一致（严格相等）、
-   * Job 仍 open 且 job.price + topUp.amount === topUp.newPrice 时，同一
-   * 事务里把 Job 改成 newPrice、按记录上的 amount / fee 追加 Secured
-   * Amount 与 Service Fee 两笔分录（为 0 的不写、不按费率重算——费率
-   * 是记待补付那一刻定下的），Top-up 转 applied，然后重开 Priority Window
-   * （以到账时刻起算，ADR 0018）。
+   * Top-up 的到账生效（#1987、#1989，ADR 0018「到账才生效」），按 kind
+   * 分两条路径：
+   *
+   * Price Change（#1987）：Top-up 是 pending、paymentIntentId 与记录上
+   * 存的一致（严格相等）、Job 仍 open 且 job.price + topUp.amount ===
+   * topUp.newPrice 时，同一事务里把 Job 改成 newPrice、按记录上的
+   * amount / fee 追加 Secured Amount 与 Service Fee 两笔分录（为 0 的
+   * 不写、不按费率重算——费率是记待补付那一刻定下的），Top-up 转
+   * applied，然后重开 Priority Window（以到账时刻起算，ADR 0018）。
+   *
+   * Variation（#1989）：Top-up 是 pending、intent 一致、Assignment 仍
+   * checkedIn、最新一条 Variation 仍待回应、Top-up 对应最新一条
+   *（variationIndex === variations.length - 1）且没过 2 小时窗口
+   *（isVariationExpired，推进还没跑也算过期）时，同一事务里批准这条
+   * Variation、按记录上的 amount / fee 追加 Variation 与 Variation
+   * Service Fee 两笔分录（FEE 为 0 也写），Top-up 转 applied，然后发
+   * 与 approveVariation 相同的批准通知（生效成功才发，重投不再发）。
+   * 不改 Job 价格：Variation 的差额在 Acceptance 计入 Worker 应付
+   *（ADR 0004）。
    *
    * Top-up 不存在、intent 为空或与事件不一致时打 topup-intent-mismatch
-   * 告警后返回、什么都不写（#2068）——applied 的重投要幂等，也绝不对
-   * 不认识的 intent 退款；kind 不是 price_change（variation 的生效走
-   * 它自己的路径）仍直接返回、不告警。
+   * 告警后返回、什么都不写（#2068）——applied / refunded 的重投要幂等，
+   * 也绝不对不认识的 intent 退款。
    *
    * 到账时已不能生效就自动全额退回（#2066，ADR 0018「到账时已不能
-   * 生效就自动退回」）：Top-up 已 void、Job 已不是 open（被 Grab /
-   * 取消 / 过期 / 付款失败）、价格对不上（补付期间又降过价，#2030）、
-   * 或生效的条件更新被并发抢走（返回 undefined 且这笔没被别的投递
-   * 生效）时，把这笔 PaymentIntent 全额退回（金额取记录上的
-   * amount + fee，幂等键 topup-refund:<topUpId>，无分录），网关退款
-   * 成功（或答「已全额退款」）后把 Top-up 转 refunded；Job 价格与
-   * 账本不动。已 applied 的重投幂等返回、已 refunded 的不再退第二次。
+   * 生效就自动退回」）：Price Change 的 Top-up 已 void、Job 已不是
+   * open（被 Grab / 取消 / 过期 / 付款失败）、价格对不上（补付期间又
+   * 降过价，#2030）；Variation 的 Top-up 已 void、Assignment 已不是
+   * checkedIn、Variation 已被拒或已不是待回应、Top-up 不是最新一条
+   * Variation 的、已过 2 小时；或生效的条件更新被并发抢走（返回
+   * undefined 且这笔没被别的投递生效）时，把这笔 PaymentIntent 全额
+   * 退回（金额取记录上的 amount + fee，幂等键 topup-refund:<topUpId>，
+   * 无分录），网关退款成功（或答「已全额退款」）后把 Top-up 转
+   * refunded；Job 价格、Assignment 的 Variation 状态与账本不动，不发
+   * 批准通知。已 applied 的重投幂等返回、已 refunded 的不再退第二次。
    * 退款抛其他错误时原样上抛（webhook 回 5xx、网关重投），Top-up
    * 保持原状态、下次重投再试。记账写入失败时整个事务回滚
-   * （applyTopUpPriceChange 的语义），可从原状态重做。webhook 按
-   * metadata.topUpId 分派到这里，不再落进首次付款的
+   *（applyTopUpPriceChange / applyVariationTopUp 的语义），可从原状态
+   * 重做。webhook 按 metadata.topUpId 分派到这里，不再落进首次付款的
    * confirmJobPayment，也就不会误报 payment-intent-mismatch。
    */
   confirmTopUp(topUpId: string, paymentIntentId: string): Promise<void>;
@@ -1000,6 +1023,98 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       throw error;
     }
     await repo.markTopUpRefunded(topUp.id, reference);
+  }
+
+  /**
+   * Variation Top-up 的到账生效与退回（#1989，ADR 0018）：调用方已确认
+   * Top-up 存在。顺序与退款口径同 Price Change 分支。查库次数固定：
+   * getAssignment + applyVariationTopUp 的一次事务（生效），返回
+   * undefined 时再加一次 getTopUp 重读；不查 Job（Variation 不改 Job
+   * 价格）。
+   */
+  async function confirmVariationTopUp(
+    topUp: TopUp & { kind: "variation" },
+    paymentIntentId: string,
+  ): Promise<void> {
+    // 已 applied 的重投幂等（别的投递已生效，绝不能再退）；已
+    // refunded 的不再退第二次。
+    if (topUp.status === "applied" || topUp.status === "refunded") {
+      return;
+    }
+    // intent 为空或与事件不一致时打同一个告警再返回（#2068）：绝不
+    // 对不认识的 PI 退款（webhook 事件可能属于别的对象），必须在任何
+    // 退款判断之前。
+    if (topUp.paymentIntentId !== paymentIntentId) {
+      opsAlert("topup-intent-mismatch", {
+        topUpId: topUp.id,
+        intentId: paymentIntentId,
+      });
+      return;
+    }
+    // 已 void（Variation 已被拒 / 撤回、这笔补付被作废）的钱已付、
+    // 事后才到账，不能留在平台：退回（ADR 0018）。
+    if (topUp.status === "void") {
+      await refundTopUp(topUp, paymentIntentId);
+      return;
+    }
+    const assignment = await repo.getAssignment(topUp.assignmentId);
+    // 时钟只读一次：分录的 at、respondedAt、appliedAt 与窗口判断都用
+    // 它（退款派发按「Top-up 的 effectiveAt <= 分录 at」筛每条分录的
+    // 来源，两边时钟必须同源，重试之间的路径才稳定）。
+    const now = clock.now();
+    // 到账时已不能生效（#2066）就全额退回：Assignment 查不到或已不是
+    // checkedIn、最新一条 Variation 已被拒 / 已不是待回应、这笔 Top-up
+    // 不对应最新一条（旧 Variation 被拒后新提的那条，不能拿旧钱批准
+    // 新账）、已过 2 小时（推进还没跑也算；isVariationExpired 只在
+    // checkedIn + pending 时判窗口，前两个条件要单独核对）任一成立
+    // 都退回：Top-up 转 refunded，Variation 状态不变、账本不动、不发
+    // 批准通知。
+    if (
+      assignment === undefined ||
+      assignment.status !== "checkedIn" ||
+      !hasPendingVariation(assignment) ||
+      topUp.variationIndex !== assignment.variations.length - 1 ||
+      isVariationExpired(assignment, now)
+    ) {
+      await refundTopUp(topUp, paymentIntentId);
+      return;
+    }
+    // memo 口径同 approveVariation 的分录；金额直接用 Top-up 记录上的
+    // amount / fee，不按费率重算（费率是记待补付那一刻定下的）；FEE
+    // 为 0 也写（照 approveVariation，与 Price Change「为 0 不写」不同）。
+    const entries = variationApprovalEntries({
+      requesterId: assignment.requesterId,
+      jobId: assignment.jobId,
+      amount: topUp.amount,
+      fee: topUp.fee,
+      at: now,
+    });
+    // 条件更新（status + variations 条数 + pending 标志）把批准、记账
+    // 与 Top-up 转 applied 绑在同一个事务里（ADR 0018）：与拒绝 /
+    // 提交完工 / 并发响应竞争时只有一方成功，返回 undefined（没够着）
+    // 时上面读到的状态已过期。上面的条件核对已保证最后一条 pending，
+    // respondToLatestVariation 不会抛。
+    const approved = await repo.applyVariationTopUp(
+      topUp.id,
+      respondToLatestVariation(assignment, "approved", now),
+      preconditionOf("checkedIn", assignment),
+      entries,
+      now,
+    );
+    if (approved === undefined) {
+      // 与拒绝 / 并发响应竞争时只有一方成功：重新读 Top-up，已 applied
+      // 是别的投递赢下了竞争（幂等返回，绝不退）；还是 pending 说明
+      // 上面读到的 Assignment 已过期、这笔再也不能生效，退回（#2066）。
+      const latest = await repo.getTopUp(topUp.id);
+      if (latest?.status === "applied") {
+        return;
+      }
+      await refundTopUp(topUp, paymentIntentId);
+      return;
+    }
+    // 生效成功才发批准通知（拿到 approved 之后，事件取批准后的
+    // Assignment）。重投在前面已被 applied 挡下，只发一次。
+    await notifyVariationApproved(notifier, approved);
   }
 
   // 先建成对象再返回：publishJob 在网关失败时要调同一对象里的
@@ -1731,10 +1846,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     },
 
     async confirmTopUp(topUpId, paymentIntentId) {
-      // 重投幂等的基准先查 Top-up（查库次数固定：getTopUp + getJob +
-      // applyTopUpPriceChange 的一次事务）。查不到说明 Stripe 有一笔带
-      // topUpId 的到账、库里却没有对应记录：钱没生效也没退，不再静默
-      // （#2068），打告警交人工对账；字段只有 id，不带个人数据。
+      // 重投幂等的基准先查 Top-up（查库次数固定：getTopUp + 各分支自己的
+      // 读与一次事务，见 confirmVariationTopUp 与下面 Price Change 分支）。
+      // 查不到说明 Stripe 有一笔带 topUpId 的到账、库里却没有对应记录：
+      // 钱没生效也没退，不再静默（#2068），打告警交人工对账；字段只有
+      // id，不带个人数据。
       const topUp = await repo.getTopUp(topUpId);
       if (topUp === undefined) {
         opsAlert("topup-intent-mismatch", {
@@ -1743,8 +1859,14 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         });
         return;
       }
-      // kind 不是 price_change（variation 的生效走它自己的路径）：没有
-      // 可生效、也无从退起的对象，webhook 重放没有副作用，照旧静默。
+      // Variation 的生效走它自己的分支（#1989）：条件不满足时钱要退回，
+      // 不能照旧静默。
+      if (topUp.kind === "variation") {
+        await confirmVariationTopUp(topUp, paymentIntentId);
+        return;
+      }
+      // 不认识的 kind（类型上到不了）：没有可生效、也无从退起的对象，
+      // webhook 重放没有副作用，照旧静默。
       if (topUp.kind !== "price_change") {
         return;
       }
