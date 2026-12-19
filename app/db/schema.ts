@@ -230,6 +230,25 @@ export const jobs = pgTable("jobs", {
 ]);
 
 /**
+ * Job 发布时附的照片 ref（#2264，#1492 拆 1/6）：发布时写一次，之后不增
+ * 不改；Job 取消或过期也不删（#1492 Q3，S3 对象同样保留）。放独立表而
+ * 不是 jobs 加数组列：`photos/:ref` 要按 ref 反查 Job（ref 唯一索引），
+ * 且不改 Job 类型与 jobColumns。主键 (job_id, position)：同一 Job 的
+ * 并发第二次写入撞主键，整条批量 insert 回滚。
+ */
+export const jobPhotos = pgTable(
+  "job_photos",
+  {
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id),
+    ref: text("ref").notNull().unique(),
+    position: integer("position").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.jobId, table.position] })],
+);
+
+/**
  * Job 的付款记录（#517，#23 的决定 Q1=A：先落库、后扣款）：每个 Job 一行，
  * 与 Job 在同一事务里落库（saveJobAwaitingPayment）；支付结果由支付网关
  * 的 webhook 推进（settleJobPayment）。price 是 Job 价格（Worker 到手）、
