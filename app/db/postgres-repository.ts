@@ -3291,6 +3291,17 @@ export class PostgresRepository implements Repository {
           reference: input.refundId,
           createdAt: input.at,
         });
+        if (input.shortfall !== undefined) {
+          await tx.insert(schema.gatewayRefundShortfalls).values({
+            ledgerEntryId: input.ledgerEntryId,
+            jobId: input.jobId,
+            paymentIntentId: input.paymentIntentId,
+            entryAmount: input.shortfall.entryAmount,
+            refundedAmount: input.shortfall.refundedAmount,
+            shortfall: input.shortfall.shortfall,
+            createdAt: input.at,
+          });
+        }
         return { ok: true } as const;
       });
     } catch (error) {
@@ -3302,7 +3313,10 @@ export class PostgresRepository implements Repository {
       ) {
         return { ok: false, reason: "duplicateRefundId" };
       }
-      if (isUniqueViolationOn(error, "gateway_refunds_pkey")) {
+      if (
+        isUniqueViolationOn(error, "gateway_refunds_pkey") ||
+        isUniqueViolationOn(error, "gateway_refund_shortfalls_pkey")
+      ) {
         return { ok: false, reason: "alreadyRecorded" };
       }
       // 其他写库错误（如分录不存在撞外键）的 message / stack 带着全部查询

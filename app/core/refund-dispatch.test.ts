@@ -2727,6 +2727,53 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     );
   });
 
+  it("首次付款上登记了差额（部分退款，#2274）的分录：派发不再派发它，网关退款调用 0 次；对照组的未登记分录照常派发", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const registered = await publishPaid(marketplace, payments, "r1");
+    const control = await publishPaid(marketplace, payments, "r2");
+    const entry = await appendRefundEntry(repo, registered.job.id, "r1", 10_530);
+    const controlEntry = await appendRefundEntry(
+      repo,
+      control.job.id,
+      "r2",
+      10_530,
+    );
+    const refundId = `re_${randomUUID().replaceAll("-", "")}`;
+    await payments.seedExternalRefund({
+      id: refundId,
+      paymentIntentId: registered.intentId,
+      amount: 10_000,
+      status: "succeeded",
+    });
+    await marketplace.registerExternalRefund({
+      jobId: registered.job.id,
+      ledgerEntryId: entry.id,
+      refundId,
+      reason: "Refunded manually in the Stripe dashboard",
+      operatorId: "op1",
+      acceptShortfall: true,
+    });
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 差额是终止状态：登记差额的分录对网关 0 次调用，只派发对照组那条
+    expect(
+      refundCalls.mock.calls.filter(
+        ([call]) => call.ledgerEntryId === entry.id,
+      ),
+    ).toEqual([]);
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(refundCalls.mock.calls[0]?.[0]).toMatchObject({
+      paymentIntentId: control.intentId,
+      ledgerEntryId: controlEntry.id,
+    });
+    const outcomes = await repo.listGatewayRefundOutcomes([registered.job.id]);
+    expect(outcomes.refunds.map((refund) => refund.amount)).toEqual([10_000]);
+    expect(outcomes.shortfalls.map((item) => item.shortfall)).toEqual([530]);
+  });
+
   it("网关外登记占住 Top-up 来源：派发只向其余来源退款，不再对已登记的 PI 调网关；登满后分录从候选消失（#2096）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");

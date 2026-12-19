@@ -63,6 +63,7 @@ import type {
   Assignment,
   AutoGrabRule,
   Clock,
+  ExternalRefundRegistration,
   NewJob,
   NewPayoutBatchLine,
   NotificationEvent,
@@ -1595,7 +1596,12 @@ describePg("网关外退款登记（PG 专属，#2092）", () => {
    * 它（READ COMMITTED），插入时卡在唯一索引上；确认卡住后提交另一个
    * 连接，插入随之撞唯一约束 / 主键——模拟两个登记并发、都过了预检。
    */
-  async function raceAgainst(conflictSql: string, params: unknown[], entryId: string) {
+  async function raceAgainst(
+    conflictSql: string,
+    params: unknown[],
+    entryId: string,
+    input: ExternalRefundRegistration = registration(entryId),
+  ) {
     const other = await pool.connect();
     try {
       await other.query("BEGIN");
@@ -1603,7 +1609,7 @@ describePg("网关外退款登记（PG 专属，#2092）", () => {
       const otherPid = (
         await other.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
       ).rows[0].pid;
-      const result = repo.registerExternalRefund(registration(entryId));
+      const result = repo.registerExternalRefund(input);
       await vi.waitFor(async () => {
         const { rows } = await pool.query<{ n: number }>(
           `SELECT count(*)::int AS n FROM pg_stat_activity
@@ -1648,6 +1654,64 @@ describePg("网关外退款登记（PG 专属，#2092）", () => {
     expect((await repo.listGatewayRefunds()).map((r) => r.reference)).toEqual([
       "re_dispatched",
     ]);
+  });
+
+  it("并发：带 shortfall 登记时另一边先提交了这条分录的差额——最后一步撞 gateway_refund_shortfalls 主键返回 alreadyRecorded，前两张表的行随事务回滚（#2274）", async () => {
+    const entry = await refundEntry();
+    const result = await raceAgainst(
+      `INSERT INTO gateway_refund_shortfalls (ledger_entry_id, job_id, payment_intent_id, entry_amount, refunded_amount, shortfall, created_at)
+       VALUES ($1, 'job-1', 'pi_test_1', 12345, 10000, 2345, now())`,
+      [entry.id],
+      entry.id,
+      {
+        ...registration(entry.id),
+        amount: 12_000,
+        shortfall: { entryAmount: 12_345, refundedAmount: 12_000, shortfall: 345 },
+      },
+    );
+    expect(result).toEqual({ ok: false, reason: "alreadyRecorded" });
+    expect(await registrationRows()).toEqual([]);
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+    const { rows } = await pool.query(
+      "SELECT refunded_amount FROM gateway_refund_shortfalls",
+    );
+    expect(rows).toEqual([{ refunded_amount: "10000" }]);
+  });
+
+  it("带 shortfall 时非唯一约束的写库错误（分录不存在撞外键）走脱敏错误，三张表都不写（#2274）", async () => {
+    const caught = await repo
+      .registerExternalRefund({
+        ...registration("ledger-entry-does-not-exist"),
+        amount: 12_000,
+        shortfall: { entryAmount: 12_345, refundedAmount: 12_000, shortfall: 345 },
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).name).toBe("RedactedDbError");
+    expect(await registrationRows()).toEqual([]);
+    expect((await pool.query("SELECT 1 FROM gateway_refunds")).rows).toEqual([]);
+    expect(
+      (await pool.query("SELECT 1 FROM gateway_refund_shortfalls")).rows,
+    ).toEqual([]);
+  });
+
+  it("带 shortfall 成功时差额行的 created_at 等于登记时刻（#2274）", async () => {
+    const entry = await refundEntry();
+    expect(
+      await repo.registerExternalRefund({
+        ...registration(entry.id),
+        amount: 12_000,
+        shortfall: { entryAmount: 12_345, refundedAmount: 12_000, shortfall: 345 },
+      }),
+    ).toEqual({ ok: true });
+    const { rows } = await pool.query(
+      "SELECT created_at FROM gateway_refund_shortfalls WHERE ledger_entry_id = $1",
+      [entry.id],
+    );
+    expect(rows).toEqual([{ created_at: AT }]);
   });
 });
 
