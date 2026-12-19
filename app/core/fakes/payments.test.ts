@@ -115,3 +115,37 @@ describe("FakePaymentGateway.failRefund", () => {
     );
   });
 });
+
+// #2345：幂等键过期旋钮——过期前同键重放拿回旧退款号；过期后同键新开
+// 一笔、拿到新退款号。重新派发回归（refund-dispatch.test.ts）靠它。
+describe("FakePaymentGateway.expireIdempotencyKeys", () => {
+  it("过期前同键重放返回旧退款号；过期后同键新开一笔退款、退款号不同", async () => {
+    const gateway = new FakePaymentGateway();
+    const intent = await gateway.createTopUpPaymentIntent({
+      jobId: "job-2345",
+      topUpId: "topup-2345",
+      amount: 1_000,
+    });
+    await gateway.succeed(intent.id);
+    const input = {
+      paymentIntentId: intent.id,
+      amount: 400,
+      idempotencyKey: "entry-2345",
+      ledgerEntryId: "entry-2345",
+    };
+    const first = await gateway.refund(input);
+    expect(await gateway.refund(input)).toEqual(first);
+    expect(gateway.refunds).toHaveLength(1);
+
+    gateway.expireIdempotencyKeys();
+    const renewed = await gateway.refund(input);
+
+    expect(renewed.reference).not.toBe(first.reference);
+    expect(gateway.refunds.map((refund) => refund.reference)).toEqual([
+      first.reference,
+      renewed.reference,
+    ]);
+    // 新开的那笔之后照常幂等
+    expect(await gateway.refund(input)).toEqual(renewed);
+  });
+});

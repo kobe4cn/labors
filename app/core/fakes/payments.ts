@@ -386,8 +386,12 @@ export class FakePaymentGateway implements PaymentGateway {
       throw error;
     }
     const intent = this.findIntent(input.paymentIntentId);
+    // 幂等键已过期（expireIdempotencyKeys）的旧退款不参与重放：同一个
+    // 键会新开一笔退款、拿到新退款号，对应 Stripe 24 小时后键失效。
     const replay = this.refunds.find(
-      (refund) => refund.idempotencyKey === input.idempotencyKey,
+      (refund) =>
+        refund.idempotencyKey === input.idempotencyKey &&
+        !this.expiredRefunds.has(refund),
     );
     if (replay) {
       if (
@@ -481,6 +485,20 @@ export class FakePaymentGateway implements PaymentGateway {
       throw new Error(`failRefund: refund ${reference} was not issued by refund()`);
     }
     this.refundsById.set(reference, { ...refund, status: "failed" });
+  }
+
+  /** expireIdempotencyKeys 标过期的退款：refund() 的幂等重放不再认它们。 */
+  private readonly expiredRefunds = new Set<RefundCall>();
+
+  /**
+   * 测试旋钮（#2345）：把到目前为止 refund() 发出的退款的幂等键全部标成
+   * 过期，模拟 Stripe 幂等键 24 小时后失效。之后用同一个键调 refund()
+   * 会新开一笔退款、生成新的退款号，而不是重放拿回旧退款号。
+   */
+  expireIdempotencyKeys(): void {
+    for (const refund of this.refunds) {
+      this.expiredRefunds.add(refund);
+    }
   }
 
   private isFailedRefund(reference: string): boolean {

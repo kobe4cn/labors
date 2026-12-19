@@ -10026,6 +10026,88 @@ describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 
   });
 });
 
+describe("网关退款作废命令只有财务 Operator 能调（#2345，ADR 0006）", () => {
+  const REASON = "Refund failed on Stripe, re-dispatching";
+
+  /**
+   * 造「门禁去掉就能作废成功」的数据：一条平台退款（createdAt = NOW）
+   * 带 failed 事件，时钟推进满 24 小时。
+   */
+  async function seedVoidable(
+    repo: InMemoryRepository,
+    clock: FakeClock,
+  ) {
+    const jobId = randomUUID();
+    const ledgerEntryId = randomUUID();
+    const refundId = "refund-void-2345";
+    await repo.recordGatewayRefund({
+      ledgerEntryId,
+      jobId,
+      paymentIntentId: "pi_void",
+      amount: 10_000,
+      reference: refundId,
+      createdAt: NOW,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId,
+      paymentIntentId: "pi_void",
+      amount: 10_000,
+      origin: "platform",
+      status: "failed",
+      at: NOW,
+    });
+    clock.advance(24 * 60 * 60 * 1000);
+    return { jobId, ledgerEntryId, refundId };
+  }
+
+  it("finance 放行：作废成功，operatorId 是会话用户、多传的参数进不去", async () => {
+    const { repo, clock, marketplace } = setup();
+    const { jobId, ledgerEntryId, refundId } = await seedVoidable(repo, clock);
+    const financeUser = {
+      ...USERS.operator,
+      id: "op-finance-2345",
+      operatorPermission: "finance" as const,
+    };
+    const storageSpy = vi.spyOn(repo, "voidGatewayRefund");
+    const voidRefund = commandsFor(financeUser, marketplace)
+      .voidGatewayRefund as (...args: unknown[]) => Promise<void>;
+
+    await voidRefund(jobId, ledgerEntryId, refundId, REASON, "op-smuggled");
+
+    expect(storageSpy).toHaveBeenCalledTimes(1);
+    expect(storageSpy.mock.calls[0]?.[0]).toMatchObject({
+      operatorId: financeUser.id,
+      ledgerEntryId,
+      refundId,
+      reason: REASON,
+    });
+    expect(await repo.listVoidableGatewayRefunds(jobId)).toEqual([]);
+  });
+
+  it("general、未设、null、脏权限（FINANCE / Finance / 带空格 / admin）与 Worker / Requester 一律 403，不写库", async () => {
+    const { repo, clock, marketplace } = setup();
+    const { jobId, ledgerEntryId, refundId } = await seedVoidable(repo, clock);
+    const storageSpy = vi.spyOn(repo, "voidGatewayRefund");
+    const voidableBefore = await repo.listVoidableGatewayRefunds(jobId);
+    expect(voidableBefore).toHaveLength(1);
+
+    for (const [label, user] of NON_FINANCE_USERS) {
+      await expectForbidden(`${label} 作废网关退款`, () =>
+        commandsFor(user, marketplace).voidGatewayRefund(
+          jobId,
+          ledgerEntryId,
+          refundId,
+          REASON,
+        ),
+      );
+    }
+    expect(storageSpy).not.toHaveBeenCalled();
+    expect(await repo.listVoidableGatewayRefunds(jobId)).toEqual(
+      voidableBefore,
+    );
+  });
+});
+
 describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 0006 / 0015）", () => {
   type LineResultInput = Parameters<Commands["recordPayoutLineResult"]>[1];
   type BatchResultInput = Parameters<Commands["recordPayoutBatchResult"]>[1];
