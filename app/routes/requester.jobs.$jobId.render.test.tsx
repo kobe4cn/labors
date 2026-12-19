@@ -3315,7 +3315,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
     expect(html).not.toContain('name="intent"');
   });
 
-  it("resolved 拆分：显示退给 Requester 的份额", () => {
+  it("resolved 拆分：显示退给 Requester 的份额，并写明 Service Fee 不退", () => {
     const html = renderDetail({
       ...DETAIL,
       status: "disputed",
@@ -3324,8 +3324,11 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       dispute: { kind: "resolved", verdictKind: "split", refundCents: 7200 },
     });
 
+    // 前缀和正文是相邻的两个 JSX 表达式，renderToString 会在中间插注释
+    // 节点，照全退用例分开断言。
+    expect(html).toContain("Decision confirmed: ");
     expect(html).toContain(
-      "the amount was split (refunded to you NZ$72.00).",
+      "the amount was split (refunded to you NZ$72.00, Service Fee not refunded).",
     );
     expect(html).toContain("This decision is final.");
     expect(html).not.toContain('name="intent"');
@@ -3439,6 +3442,24 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
     expect(refunded).toContain("裁决已确认：");
     expect(refunded).toContain("全额退给你（NZ$120.00，平台服务费不退）。");
     expect(refunded).toContain("裁决为终局");
+  });
+
+  it("拆分结案：写明退给 Requester 的份额，平台服务费不退", () => {
+    const split = renderDetail(
+      {
+        ...DETAIL,
+        status: "disputed",
+        canEdit: false,
+        canCancel: false,
+        dispute: { kind: "resolved", verdictKind: "split", refundCents: 7200 },
+      },
+      "zh-CN",
+    );
+
+    // 前缀和正文分开断言（相邻 JSX 表达式之间会插注释节点）。
+    expect(split).toContain("裁决已确认：");
+    expect(split).toContain("按比例拆分（退给你 NZ$72.00，平台服务费不退）。");
+    expect(split).toContain("裁决为终局");
   });
 
   it("reworkSubmitted：验收区「确认验收」与「交运营终裁」两个中文按钮，没有打回表单（#768）", () => {

@@ -114,6 +114,14 @@ export function refundDispatchRule(deps: {
     const due = await deps.repo.listPendingRefundEntries(
       deps.limit ?? REFUND_DISPATCH_BATCH_LIMIT,
     );
+    // 本轮是否有分录推进（#2202）：差额记录插入成功、对账补落成功、两条
+    // 路径的退款记录落库成功都算；refund deferred、refund dispatch
+    // failed、同 PaymentIntent 失败后跳过、静默跳过、「退款成功但落记录
+    // 失败」都不算。置位都放在落库 await 成功之后，不能放在网关调用成功
+    // 之后（roundRefundedByIntent 在落库前就累加，拿它判断会虚报推进）。
+    // 轮末取满上限且零推进时打 stalled 告警交值班按 runbook 人工处理。
+    // 闭包局部变量，不放模块级（多实例约束）
+    let advanced = false;
     // 这一轮涉及的 Job 的资金来源与已拆退记录，按 jobId 各一次批量查出
     //（#1101：查库次数不随分录数增长）。每条分录再按「effectiveAt <=
     // 分录 at」从里面筛自己的来源（见上面的固定规则）；每条分录已拆退
@@ -210,6 +218,9 @@ export function refundDispatchRule(deps: {
         );
         return;
       }
+      // 插入成功才算推进（refundedAmount=0 时插入失败会在上面抛出，到
+      // 不了这里）；插入失败时本轮不算，让 stalled 告警能反映积压
+      advanced = true;
       // 不写金额和错误 message：只凭分录 id、job id、PaymentIntent id 查库
       console.error(
         `refund capped for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): shortfall recorded for manual handling`,
@@ -305,6 +316,8 @@ export function refundDispatchRule(deps: {
         uncertain.add(paymentIntentId);
         return "recordFailed";
       }
+      // 补落成功：本轮算有推进（recordFailed 不算，下一轮重放再核对）
+      advanced = true;
       return "recorded";
     };
     // 有 applied Top-up 的 Job：一条分录按资金来源顺序（最新 Top-up 在
@@ -440,6 +453,9 @@ export function refundDispatchRule(deps: {
             reference,
             createdAt: now,
           });
+          // 落库成功即算推进（只写成一笔 part 也算）：part mismatch 只是
+          // 打日志交人工对账，落库已成功、不改变派发
+          advanced = true;
           // 幂等返回的是已落的那条：金额或参考号和这次发出的不一致，说
           // 明库里的记录与网关对不上（脏数据、并发写），打日志交人工对
           // 账，不改变派发（#2088）。只带分录与 PaymentIntent 两个 id，
@@ -636,6 +652,8 @@ export function refundDispatchRule(deps: {
             amount: toRefund,
             reference,
           });
+          // 落库成功才算推进；退款成功但落记录失败不算（下一轮重放）
+          advanced = true;
         } catch (error) {
           // 不往外抛：下一轮同一个幂等键重放补落记录。只写分录 id、
           // job id、PaymentIntent id、reference 与错误类型：message、金额
@@ -665,6 +683,21 @@ export function refundDispatchRule(deps: {
           `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorName}`,
         );
       }
+    }
+    // 一轮取满上限且零推进（#2202）：积压在前面的分录被持续挡住（失败、
+    // deferred、跳过），后面的分录在本轮没机会派发，一直这样积下去。打
+    // 一条 stalled 告警交值班按 runbook 人工处理；有任意一条推进就不打，
+    // 查询阶段整体抛错时循环没跑、也到不了这里。只带本轮条数与被挡住的
+    // 第一条分录 id，不带金额、message。告警不改变派发行为，stalled 期间
+    // 每轮重复打（这正是要人工介入的信号）
+    if (
+      due.length > 0 &&
+      due.length === (deps.limit ?? REFUND_DISPATCH_BATCH_LIMIT) &&
+      !advanced
+    ) {
+      console.error(
+        `refund dispatch batch stalled for entry ${due[0].id} (${due.length} entries this round): no entry advanced`,
+      );
     }
   };
 }
