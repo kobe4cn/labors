@@ -642,7 +642,9 @@ function getUrl(
         // 等变化信号），等 end 会挂到 15 秒超时、整个冒烟失败。响应头一到
         // 就按已收到的 body（此刻为空串）结算并掐断请求；泄露检查只比对
         // 内容，空串照常走。其他响应行为不变。
-        if ((res.headers["content-type"] ?? "").startsWith("text/event-stream")) {
+        if (
+          (res.headers["content-type"] ?? "").startsWith("text/event-stream")
+        ) {
           resolve({
             status: res.statusCode ?? 0,
             headers: res.headers,

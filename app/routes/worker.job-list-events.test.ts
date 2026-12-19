@@ -7,7 +7,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.job-list-events";
-import { catchThrown, resetWorkerRouteState, seedWorkerRouteUsers, workerRouteRepositoryModule, workerRouteState } from "../test/worker-routes";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedWorkerRouteUsers,
+  workerRouteRepositoryModule,
+  workerRouteState,
+} from "../test/worker-routes";
 
 vi.mock("../db/repository.server", async () => ({
   ...(await workerRouteRepositoryModule()),
@@ -145,7 +151,8 @@ describe("/worker/job-list-events loader：Worker 的 SSE 响应", () => {
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).status).toBe(404);
     // 挡在登记之前：hub 里不留连接（404 的请求不占推送名额）。
-    const { getJobListHub } = await import("../realtime/job-list-events.server");
+    const { getJobListHub } =
+      await import("../realtime/job-list-events.server");
     expect(getJobListHub().connectionCount()).toBe(0);
   });
 });

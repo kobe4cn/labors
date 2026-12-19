@@ -1,5 +1,9 @@
 import { JOB_OPENED_CHANNEL } from "../db/job-events";
-import { createPgListener, type ListenerTimers, type PgListener } from "../db/pg-listener";
+import {
+  createPgListener,
+  type ListenerTimers,
+  type PgListener,
+} from "../db/pg-listener";
 import { getDatabaseUrl } from "../db/repository.server";
 
 /**
@@ -64,14 +68,16 @@ const defaultTimers: HubTimers = {
     clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-export function createJobListHub(opts: {
-  /** 测试注入：造 LISTEN 监听器；断言「N 条连接只建一条」数调用次数。 */
-  createListener?: CreatePgListener;
-  /** 测试注入：心跳定时器，默认全局 setTimeout / clearTimeout。 */
-  timers?: HubTimers;
-  /** 日志（LISTEN 首连失败等），默认 console.error。 */
-  log?: (line: string) => void;
-} = {}): JobListHub {
+export function createJobListHub(
+  opts: {
+    /** 测试注入：造 LISTEN 监听器；断言「N 条连接只建一条」数调用次数。 */
+    createListener?: CreatePgListener;
+    /** 测试注入：心跳定时器，默认全局 setTimeout / clearTimeout。 */
+    timers?: HubTimers;
+    /** 日志（LISTEN 首连失败等），默认 console.error。 */
+    log?: (line: string) => void;
+  } = {},
+): JobListHub {
   const log = opts.log ?? ((line: string) => console.error(line));
   const timers = opts.timers ?? defaultTimers;
   const createListener = opts.createListener;
@@ -172,12 +178,16 @@ export function createJobListHub(opts: {
     }
   }
 
-  function connect(userId: string, signal: AbortSignal): ReadableStream<Uint8Array> {
+  function connect(
+    userId: string,
+    signal: AbortSignal,
+  ): ReadableStream<Uint8Array> {
     ensureListener();
     const connection: HubConnection = {
       userId,
       // start 在构造 ReadableStream 时同步执行，返回前必然已赋值。
-      controller: undefined as unknown as ReadableStreamDefaultController<Uint8Array>,
+      controller:
+        undefined as unknown as ReadableStreamDefaultController<Uint8Array>,
       heartbeat: undefined,
       closed: false,
       detach: () => signal.removeEventListener("abort", onAbort),
