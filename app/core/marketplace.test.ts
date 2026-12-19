@@ -7866,6 +7866,83 @@ describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
     );
   });
 
+  // 以 Organization 名义放弃（#2351）：成员行由命令层现查后传进来；这里
+  // 直接用 r1 当 orgId（canPayTopUp 只比对 member.orgId 与 job.requesterId）。
+  // 新价 20_000 + 费 1_030 = 21_030。
+  it.each([
+    ["没有上限键的普通 Member", { orgId: "r1", userId: "u2", role: "member" }],
+    [
+      "上限比新总额少 1 分的 Member",
+      { orgId: "r1", userId: "u2", role: "member", paymentLimitCents: 21_029 },
+    ],
+  ] as const)(
+    "%s 放弃补付：抛 PaymentLimitExceededError，不调网关、Top-up 仍 pending、PI 未取消（#2351）",
+    async (_label, member) => {
+      const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+      const pending = await seedPendingIncrease(marketplace, job.id);
+      const paymentIntentId = pending.topUp.paymentIntentId;
+      assert(paymentIntentId !== undefined);
+      const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+
+      await expect(
+        marketplace.abandonTopUp("r1", job.id, member),
+      ).rejects.toThrow(PaymentLimitExceededError);
+
+      expect(cancelSpy).toHaveBeenCalledTimes(0);
+      expect((await repo.getTopUp(pending.topUp.id))?.status).toBe("pending");
+      expect(
+        (await payments.getPaymentIntent(paymentIntentId)).status,
+      ).not.toBe("canceled");
+    },
+  );
+
+  it.each([
+    ["admin", { orgId: "r1", userId: "u1", role: "admin" }],
+    [
+      "上限恰好等于新总额的 Member",
+      { orgId: "r1", userId: "u2", role: "member", paymentLimitCents: 21_030 },
+    ],
+  ] as const)(
+    "%s 放弃补付：照常取消 PI、Top-up 转 void（#2351）",
+    async (_label, member) => {
+      const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+      const pending = await seedPendingIncrease(marketplace, job.id);
+      const paymentIntentId = pending.topUp.paymentIntentId;
+      assert(paymentIntentId !== undefined);
+
+      await marketplace.abandonTopUp("r1", job.id, member);
+
+      expect((await repo.getTopUp(pending.topUp.id))?.status).toBe("void");
+      expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+        "canceled",
+      );
+    },
+  );
+
+  // #2358 代理验收补充：补付期间降过价（stale）的补付，权限照样按这笔的
+  // newPrice 判，不按「现价 + 差额」。加价到 20_000（新总额 21_030）后降到
+  // 9_000：现价 + 差额 = 19_000（总额 19_980）。上限 20_000 够付后者、
+  // 不够付前者，必须拦下。
+  it("补付期间降过价的 stale 补付：权限按这笔的 newPrice 判，上限只够「现价 + 差额」的 Member 仍被拦下（#2358 代理验收补充）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const pending = await seedPendingIncrease(marketplace, job.id);
+    const lowered = await marketplace.changeJobPrice("r1", job.id, 9_000);
+    expect(lowered.kind).toBe("changed");
+    const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+
+    await expect(
+      marketplace.abandonTopUp("r1", job.id, {
+        orgId: "r1",
+        userId: "u2",
+        role: "member",
+        paymentLimitCents: 20_000,
+      }),
+    ).rejects.toThrow(PaymentLimitExceededError);
+
+    expect(cancelSpy).toHaveBeenCalledTimes(0);
+    expect((await repo.getTopUp(pending.topUp.id))?.status).toBe("pending");
+  });
+
   it("只有 pending 的 Variation Top-up：不能经 abandonTopUp 放弃，不调网关、Top-up 仍是 pending（只放弃 Price Change，#2323 代理验收）", async () => {
     const { marketplace, repo, payments, job } = await seedPaidOpenJob();
     const variation = await repo.savePendingTopUp({

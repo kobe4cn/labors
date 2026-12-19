@@ -329,7 +329,9 @@ export interface Commands {
    * confirmTopUp 退回，放弃后可以再加价。取消时 PI 已扣款成功（Requester
    * 正在付款的竞态）core 抛的 TopUpAlreadyPaidError 原样上抛；没有
    * pending 的补付或不是这张 Job 的 Requester 时 core 拒绝，同样原样
-   * 上抛。onBehalfOf 时以 Organization 名义（同上）。
+   * 上抛。onBehalfOf 时以 Organization 名义（同上），并按付款权限放行
+   * （#2351）：没被授予上限、或上限不够付这笔补付新总额的 Member 403，
+   * 不调网关、Top-up 仍 pending；admin 不限额。
    */
   abandonTopUp(jobId: string, opts?: OnBehalfOfOpts): Promise<void>;
   /**
@@ -1150,6 +1152,21 @@ export function commandsFor(
   }
 
   /**
+   * 操作者此刻在 onBehalfOf 里的成员行（角色与上限），每次现查、不缓存，
+   * 动钱的权限只认它（输入里夹带的值到不了 core）。orgIdIfMember 刚查
+   * 过成员关系，两次查询之间被移出 Organization → 403（#867 验收补：
+   * 原先在这里返回 undefined，会不设限直接扣款）。
+   */
+  async function liveMemberOf(onBehalfOf: string): Promise<OrganizationMember> {
+    const member = await denyIfNoOrganizations().getMember(
+      onBehalfOf,
+      user.id,
+    );
+    if (member === undefined) throw data(null, { status: 403 });
+    return member;
+  }
+
+  /**
    * 操作者以 Organization 名义动钱时的单张付款上限（#866，ADR 0010；
    * #867 起加价共用；批准 Variation 自 #1038 B1 起不再走这里——任何
    * Member 都不设单张上限）：成员行实时查库（orgIdIfMember
@@ -1169,13 +1186,7 @@ export function commandsFor(
     onBehalfOf: string,
     strict: boolean,
   ): Promise<{ limitCents: Cents | undefined; unauthorized: boolean }> {
-    const member = await denyIfNoOrganizations().getMember(
-      onBehalfOf,
-      user.id,
-    );
-    // 两次查询之间被移出 Organization：两种模式都 403（#867 验收补：
-    // 宽松模式原先在这里返回 undefined，会不设限直接扣款）。
-    if (member === undefined) throw data(null, { status: 403 });
+    const member = await liveMemberOf(onBehalfOf);
     const unauthorized =
       member.role === "member" && !Object.hasOwn(member, "paymentLimitCents");
     if (strict && unauthorized) {
@@ -1557,7 +1568,23 @@ export function commandsFor(
     },
     async abandonTopUp(jobId, opts) {
       denyIfNot("requester");
-      return marketplace.abandonTopUp(await requesterIdFor(opts), jobId);
+      const requesterId = await requesterIdFor(opts);
+      // 放弃补付按付款权限放行（#2351，#2172 人的决定「谁有权发起这笔
+      // 补付，谁就能付」）：以 Organization 名义时现查成员行交给 core
+      // 判（canPayTopUp，与加价同一个上限口径）；个人名义不传。
+      const member =
+        opts?.onBehalfOf === undefined
+          ? undefined
+          : await liveMemberOf(opts.onBehalfOf);
+      try {
+        return await marketplace.abandonTopUp(requesterId, jobId, member);
+      } catch (error) {
+        // 没被授予上限或上限不够付这笔补付：是权限问题，一律 403。
+        if (isPaymentLimitExceededError(error)) {
+          throw data(null, { status: 403 });
+        }
+        throw error;
+      }
     },
     async cancelJob(jobId, opts) {
       denyIfNot("requester");

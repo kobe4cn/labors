@@ -82,6 +82,7 @@ describe("loadRequesterJobAccess", () => {
     expect(access).toBeDefined();
     expect(access!.job.id).toBe(mine.id);
     expect(access!.onBehalfOf).toBeUndefined();
+    expect(access!.member).toBeUndefined();
     expect(access!.row.title).toBe("My personal job");
     expect(access!.row.jobPriceCents).toBe(12000);
   });
@@ -93,6 +94,11 @@ describe("loadRequesterJobAccess", () => {
 
     expect(access).toBeDefined();
     expect(access!.onBehalfOf).toBe(orgId);
+    expect(access!.member).toEqual({
+      orgId,
+      userId: "requester-1",
+      role: "admin",
+    });
     expect(access!.row.title).toBe("Org-owned job");
     expect(access!.row.jobPriceCents).toBe(8000);
   });
@@ -110,6 +116,27 @@ describe("loadRequesterJobAccess", () => {
     expect(access).toBeDefined();
     expect(access!.onBehalfOf).toBe(orgId);
     expect(access!.row.id).toBe(orgJob.id);
+  });
+
+  it("带上限的 member：带出归属门查到的成员行（含 paymentLimitCents），不多查库（#2351）", async () => {
+    const { orgJob } = await seedJobs();
+    await repo.addOrganizationMember({
+      orgId,
+      userId: "requester-2",
+      role: "member",
+    });
+    await repo.setOrganizationMemberPaymentLimit(orgId, "requester-2", 15780);
+    const memberSpy = vi.spyOn(repo, "getOrganizationMember");
+
+    const access = await loadRequesterJobAccess(repo, { id: "requester-2" }, orgJob.id);
+
+    expect(access!.member).toEqual({
+      orgId,
+      userId: "requester-2",
+      role: "member",
+      paymentLimitCents: 15780,
+    });
+    expect(memberSpy).toHaveBeenCalledTimes(1);
   });
 
   it("非成员：undefined（响应可与其余 404 同一处理）", async () => {
