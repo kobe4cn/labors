@@ -49,6 +49,11 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   部分唯一索引，紧接着同名重建、WHERE 多加 reassigned。删索引不删数据；
  *   新索引的状态集合是旧集合的超集，约束只收紧不放宽；前一句 DO 守卫在
  *   数据冲突时整批中止，同一事务里重建失败也会回滚、不会留下无索引状态。
+ * - 0085（#2342，票面决定 Q1=b）：删除 gateway_refunds 的主键
+ *   （ledger_entry_id）。删约束不删数据：作废功能要求同一分录在作旧退
+ *   款后能再写新行，主键要换成 WHERE voided_at IS NULL 的部分唯一索引。
+ *   同一迁移先建部分唯一索引再删旧主键（写法同 0030），未作废的行仍然
+ *   每个分录至多一条，中途也没有失去唯一约束的窗口。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -97,6 +102,11 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
     filePrefix: "0064_",
     statement: 'DROP INDEX "warranty_claims_one_open_per_assignment"',
+  },
+  {
+    filePrefix: "0085_",
+    statement:
+      'ALTER TABLE "gateway_refunds" DROP CONSTRAINT "gateway_refunds_pkey"',
   },
 ];
 

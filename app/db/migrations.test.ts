@@ -407,3 +407,57 @@ describe("迁移白名单只放行 0064 的那一句 DROP INDEX（#1685 按新�
     expect(sql.match(/statement-breakpoint/g)).toHaveLength(2);
   });
 });
+
+describe("迁移白名单只放行 0085 的那一句 DROP CONSTRAINT（#2342 决定 Q1=b）", () => {
+  const whitelistedSql = [
+    'ALTER TABLE "gateway_refunds" ADD COLUMN "voided_at" timestamp with time zone;--> statement-breakpoint',
+    'CREATE UNIQUE INDEX "gateway_refunds_active_entry_unique" ON "gateway_refunds" USING btree ("ledger_entry_id") WHERE voided_at is null;--> statement-breakpoint',
+    'ALTER TABLE "gateway_refunds" DROP CONSTRAINT "gateway_refunds_pkey";',
+  ].join("\n");
+
+  it("白名单句子在 0085_ 文件里放行（先建部分唯一索引后删主键）", () => {
+    expect(forbiddenIn("0085_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（含 0030_，两条 DROP CONSTRAINT 白名单不串用）", () => {
+    for (const file of ["0086_next_one.sql", "0030_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("换一个约束名、改大小写或加 IF EXISTS 都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace('"gateway_refunds_pkey"', '"gateway_refunds_fkey"'),
+      whitelistedSql.replace("DROP CONSTRAINT", "DROP constraint"),
+      whitelistedSql.replace(
+        "DROP CONSTRAINT",
+        "DROP CONSTRAINT IF EXISTS",
+      ),
+    ]) {
+      expect(forbiddenIn("0085_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一条 DROP 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "gateway_refunds";`;
+    expect(forbiddenIn("0085_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0085 迁移依赖白名单，且先建部分唯一索引后删主键", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0085_"));
+    expect(files, "drizzle/ 下应有且只有一个 0085_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(0);
+    // 先接上替代约束（部分唯一索引）再拆旧主键
+    const addColumn = sql.indexOf('ADD COLUMN "voided_at"');
+    const create = sql.indexOf('CREATE UNIQUE INDEX "gateway_refunds_active_entry_unique"');
+    const drop = sql.indexOf('DROP CONSTRAINT "gateway_refunds_pkey"');
+    expect(addColumn).toBeGreaterThan(-1);
+    expect(addColumn).toBeLessThan(create);
+    expect(create).toBeLessThan(drop);
+    expect(sql).toContain("gateway_refund_voids is append-only");
+  });
+});

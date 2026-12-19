@@ -886,25 +886,67 @@ export const ledgerEntries = pgTable("ledger_entries", {
 
 /**
  * 已对 PaymentIntent 发出的网关退款（#862）：幂等键是 ledger_entry_id
- * （主键，外键指向 ledger_entries），退款派发规则靠它保证一条退款分录
- * 只发一次。金额等于账本分录金额（含 Service Fee，Stripe 手续费由
- * 平台承担）。
+ * （外键指向 ledger_entries），退款派发规则靠它保证一条退款分录只发
+ * 一次。金额等于账本分录金额（含 Service Fee，Stripe 手续费由平台
+ * 承担）。
+ *
+ * 作废（#2342，refund.failed 重新派发的存储层）：refund.failed 之后把
+ * 这条退款作废，行不删（#2096 Q3=C）、置 voided_at；作废的行不再算已
+ * 处理，派发规则下一轮重新派发这条分录。「一条分录一条未作废退款」
+ * 由部分唯一索引约束：UNIQUE (ledger_entry_id) WHERE voided_at IS
+ * NULL——作废后同一分录能再写进新的退款记录。表上因此没有主键，
+ * 「一个分录一行」的假设只对未作废行成立。谁、何时、为什么作废，
+ * 只追加记 gateway_refund_voids。
  */
 export const gatewayRefunds = pgTable("gateway_refunds", {
-  /** 主键就是 ledger_entry_id：一条退款分录最多一条网关退款记录。 */
+  /** 一条退款分录最多一条未作废的网关退款记录（部分唯一索引约束）。 */
   ledgerEntryId: text("ledger_entry_id")
-    .primaryKey()
+    .notNull()
     .references(() => ledgerEntries.id),
   jobId: text("job_id").notNull(),
   paymentIntentId: text("payment_intent_id").notNull(),
   amount: cents("amount"),
   reference: text("reference").notNull(),
   createdAt: at("created_at"),
+  /** 作废时刻（#2342）：非空即这条退款已作废，所有读路径跳过。 */
+  voidedAt: timestamp("voided_at", { withTimezone: true, mode: "date" }),
 }, (table) => [
+  // 只约束未作废行：作废行不参与唯一，同一分录作废后能写进新的记录
+  uniqueIndex("gateway_refunds_active_entry_unique")
+    .on(table.ledgerEntryId)
+    .where(sql`voided_at is null`),
   // getJobFundingSources 对每行退款事件用 EXISTS 按退款号比对 reference
   // （#2130），不加索引就随全表退款记录线性扫描
   index("gateway_refunds_reference_idx").on(table.reference),
 ]);
+
+/**
+ * 网关退款作废记录（#2342）：refund.failed 后 Operator 作废一条已发出
+ * 的网关退款，refund.failed 重新派发流程的审计记录。只追加：UPDATE /
+ * DELETE 由迁移 0085 的触发器拒绝（写法同 gateway_refund_registrations）。
+ * gateway_refunds 的行不删（#2096 Q3=C），只置 voided_at，本表记下被
+ * 作废的是哪笔退款（refund_id，即它的 reference）、谁（operator_id）、
+ * 何时（at）、为什么（reason，不进日志）。refunded_at 是被作废那条
+ * 记录的 created_at。同一分录作废后再派发、再作废，就再追加一条，
+ * 所以 refund_id 不设唯一。job_id 不加外键，同 gateway_refunds 口径。
+ */
+export const gatewayRefundVoids = pgTable("gateway_refund_voids", {
+  id: text("id").primaryKey(),
+  ledgerEntryId: text("ledger_entry_id")
+    .notNull()
+    .references(() => ledgerEntries.id),
+  /** 被作废的那笔退款号（gateway_refunds 的 reference）。 */
+  refundId: text("refund_id").notNull(),
+  /** 被作废的退款金额（含 Service Fee，与 gateway_refunds 口径一致）。 */
+  amount: cents("amount"),
+  /** 被作废那条记录的 created_at。 */
+  refundedAt: at("refunded_at"),
+  operatorId: text("operator_id").notNull(),
+  /** Operator 写明的作废原因（自由文本，不进日志）。 */
+  reason: text("reason").notNull(),
+  /** 作废时刻。 */
+  at: at("at"),
+});
 
 /**
  * 退款差额（#1036）：退款分录超出 PaymentIntent 可退余额、没退出去的
