@@ -2565,6 +2565,140 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #2181（票面 Browser check）：成员页设置、撤销单人付款上限。本场自建
+  // Organization（requester-1 唯一管理员 + 一个 Member，不动种子组织）：
+  // Member 行有上限表单、显示「Not authorised」，管理员行唯一且没有表单；
+  // 给 Member 输入 500 →「NZ$500.00」，仓库里是 50000 分；再输入 -1 →
+  // 错误提示（400），仍是 NZ$500.00、仓库不变；点「Revoke」→ 变回「Not
+  // authorised」、仓库为空。最后 Member 自己提交设置 / 撤销请求得 403，
+  // 管理员对自己设上限得 400，上限都不变。
+  test("Organization 成员页：管理员给 Member 设置、撤销单人付款上限，非法输入与越权被拒（#2181）", async ({
+    browser,
+  }) => {
+    await repo.createUser({
+      phone: "+64210002181",
+      role: "requester",
+      displayName: "E2E Limit Member",
+    });
+    const organization = await seedE2eOrganization("E2E Org Limit Ltd");
+    const member = (await repo.getUserByPhone("+64210002181"))!;
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const membersPath = `/requester/organizations/${organization.id}/members`;
+    const memberLimit = async () =>
+      (await repo.listOrganizationMembers(organization.id)).find(
+        (entry) => entry.userId === member.id,
+      )?.paymentLimitCents;
+
+    const page = requesterPage!;
+    await page.goto(membersPath);
+    const rows = page.locator("tbody tr");
+    await expect(rows).toHaveCount(2);
+    const adminRow = rows.filter({ hasText: "+64210000001" });
+    await expect(adminRow).toHaveCount(1);
+    await expect(adminRow).toContainText("Not limited (admin)");
+    await expect(adminRow.locator('input[name="limit"]')).toHaveCount(0);
+    await expect(
+      adminRow.getByRole("button", { name: "Set limit" }),
+    ).toHaveCount(0);
+
+    const memberRow = rows.filter({ hasText: "+64210002181" });
+    await expect(memberRow).toHaveCount(1);
+    await expect(memberRow.locator("[data-payment-limit]")).toHaveText(
+      "Not authorised",
+    );
+    const limitInput = memberRow.getByLabel("Payment limit per job (NZD)");
+    const setLimit = memberRow.getByRole("button", { name: "Set limit" });
+    await expect(limitInput).toBeVisible();
+    await expect(memberRow.getByRole("button", { name: "Revoke" })).toHaveCount(
+      0,
+    );
+
+    await limitInput.fill("500");
+    await setLimit.click();
+    await expect(
+      page.getByText("Payment limit updated", { exact: true }),
+    ).toBeVisible();
+    await expect(memberRow.locator("[data-payment-limit]")).toHaveText(
+      "NZ$500.00",
+    );
+    expect(await memberLimit()).toBe(50000);
+
+    await limitInput.fill("-1");
+    const invalidResponse = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith(membersPath),
+    );
+    await setLimit.click();
+    expect((await invalidResponse).status()).toBe(400);
+    await expect(
+      page.getByText(
+        "Enter an amount in NZD between NZ$0.01 and NZ$2,000,000.00, with at most 2 decimal places",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(memberRow.locator("[data-payment-limit]")).toHaveText(
+      "NZ$500.00",
+    );
+    expect(await memberLimit()).toBe(50000);
+
+    await memberRow.getByRole("button", { name: "Revoke" }).click();
+    await expect(
+      page.getByText("Payment limit revoked", { exact: true }),
+    ).toBeVisible();
+    await expect(memberRow.locator("[data-payment-limit]")).toHaveText(
+      "Not authorised",
+    );
+    expect(await memberLimit()).toBeUndefined();
+
+    // 管理员对自己设上限：400，管理员仍没有上限。
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const adminSelf = await page.request.post(`${origin}${membersPath}`, {
+      form: { intent: "setLimit", userId: "requester-1", limit: "500" },
+      headers: { Origin: origin },
+    });
+    expect(adminSelf.status()).toBe(400);
+    expect(
+      (await repo.listOrganizationMembers(organization.id)).find(
+        (entry) => entry.userId === "requester-1",
+      )?.paymentLimitCents,
+    ).toBeUndefined();
+
+    // 先由管理员设一个上限，Member 自己的设置 / 撤销请求都是 403、不变。
+    await limitInput.fill("500.50");
+    await setLimit.click();
+    await expect(memberRow.locator("[data-payment-limit]")).toHaveText(
+      "NZ$500.50",
+    );
+    expect(await memberLimit()).toBe(50050);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberPage = await context.newPage();
+    try {
+      await login(memberPage, "+64210002181", "/requester/organizations");
+      const forms: Record<string, string>[] = [
+        { intent: "setLimit", userId: member.id, limit: "1000" },
+        { intent: "revokeLimit", userId: member.id },
+      ];
+      for (const form of forms) {
+        const response = await memberPage.request.post(
+          `${origin}${membersPath}`,
+          { form, headers: { Origin: origin } },
+        );
+        expect(response.status()).toBe(403);
+      }
+      expect(await memberLimit()).toBe(50050);
+    } finally {
+      await context.close();
+    }
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   // #1435（#1128 拆 4/4）：以 Organization 名义发布被拒（403 / 400 / 409）
