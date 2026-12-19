@@ -1,6 +1,8 @@
 // 简体中文字典，/requester/organizations 与 Requester 导航「Organization」项的键
 //（organizations.*，#2177）、注册页 /requester/organizations/new 的键
-//（organizations.new.*，#2178），与 en/organizations.ts 的键集合一致
+//（organizations.new.*，#2178）、组织工单页
+// /requester/organizations/:orgId/jobs 的键（organizations.jobs.*，#2182），
+// 与 en/organizations.ts 的键集合一致
 //（Record<keyof typeof enOrganizations, string> 强制齐全）。
 import enOrganizations from "../en/organizations";
 
@@ -13,6 +15,12 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.role.admin": "管理员",
   "organizations.role.member": "Member",
   "organizations.paymentMethodLink": "付款方式",
+  "organizations.jobsLink": "工单",
+  "organizations.jobs.metaTitle": "Organization 工单 · Labors",
+  "organizations.jobs.title": "Organization 工单",
+  "organizations.jobs.description":
+    "这个 Organization 名下发布的全部工单，最新的在最前面。",
+  "organizations.jobs.empty": "这个 Organization 还没有工单",
   "organizations.new.metaTitle": "注册 Organization · Labors",
   "organizations.new.title": "注册 Organization",
   "organizations.new.description":

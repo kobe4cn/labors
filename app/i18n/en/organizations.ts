@@ -1,6 +1,8 @@
 // English dictionary, keys for /requester/organizations (organizations.*,
 // #2177), its registration page /requester/organizations/new
-// (organizations.new.*, #2178) and the Requester nav item that links there.
+// (organizations.new.*, #2178), the per-Organization jobs page
+// /requester/organizations/:orgId/jobs (organizations.jobs.*, #2182) and the
+// Requester nav item that links there.
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
   "organizations.nav": "Organization",
@@ -12,6 +14,12 @@ export default {
   "organizations.role.admin": "Admin",
   "organizations.role.member": "Member",
   "organizations.paymentMethodLink": "Payment method",
+  "organizations.jobsLink": "Jobs",
+  "organizations.jobs.metaTitle": "Organization jobs · Labors",
+  "organizations.jobs.title": "Organization jobs",
+  "organizations.jobs.description":
+    "All jobs published under this Organization, newest first.",
+  "organizations.jobs.empty": "No jobs in this Organization yet",
   "organizations.new.metaTitle": "Register an Organization · Labors",
   "organizations.new.title": "Register an Organization",
   "organizations.new.description":
