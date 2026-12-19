@@ -231,7 +231,7 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
 
     // 网关收到恰好一笔全额退款（amount 2_000 + fee 100），幂等键
-    // topup-<topUpId>；Job 价格不变、账本分录不变；Top-up 转 refunded
+    // topup-refund:<topUpId>；Job 价格不变、账本分录不变；Top-up 转 refunded
     expect(payments.refunds).toHaveLength(1);
     const refund = payments.refunds[0];
     assert(refund !== undefined);
