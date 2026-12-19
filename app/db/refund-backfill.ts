@@ -153,7 +153,7 @@ async function runBackfill(
   }
 
   const existingRefund = await client.query(
-    "SELECT 1 FROM gateway_refunds WHERE ledger_entry_id = $1",
+    "SELECT 1 FROM gateway_refunds WHERE ledger_entry_id = $1 AND voided_at IS NULL",
     [input.ledgerEntryId],
   );
   if (existingRefund.rows.length > 0) return rejected("alreadyInGatewayRefunds");
@@ -163,7 +163,7 @@ async function runBackfill(
   );
   if (existingShortfall.rows.length > 0) return rejected("alreadyInShortfalls");
   const existingParts = await client.query(
-    "SELECT 1 FROM gateway_refund_parts WHERE ledger_entry_id = $1 LIMIT 1",
+    "SELECT 1 FROM gateway_refund_parts WHERE ledger_entry_id = $1 AND voided_at IS NULL LIMIT 1",
     [input.ledgerEntryId],
   );
   if (existingParts.rows.length > 0) return rejected("alreadyInRefundParts");

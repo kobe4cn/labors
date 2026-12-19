@@ -896,10 +896,10 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
 
   ```sql
   SELECT 'refunds' AS source, ledger_entry_id, job_id, amount
-  FROM gateway_refunds WHERE reference = '<refundId>'
+  FROM gateway_refunds WHERE reference = '<refundId>' AND voided_at IS NULL
   UNION ALL
   SELECT 'parts', ledger_entry_id, job_id, amount
-  FROM gateway_refund_parts WHERE reference = '<refundId>';
+  FROM gateway_refund_parts WHERE reference = '<refundId>' AND voided_at IS NULL;
   ```
 
   两张表都查不到的是 `origin=external`（没有分录可挂）。钱怎么补给
@@ -1236,7 +1236,7 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
     ```sql
     SELECT ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at
     FROM gateway_refunds
-    WHERE payment_intent_id = '<paymentIntentId>';
+    WHERE payment_intent_id = '<paymentIntentId>' AND voided_at IS NULL;
     ```
 
   - 同一条 entry 连续多轮出现：记录一直落不下，按错误名查库这边的原因，
@@ -1373,7 +1373,7 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
          l.amount, r.amount, l.amount - r.amount, now()
   FROM gateway_refunds r
   JOIN ledger_entries l ON l.id = r.ledger_entry_id
-  WHERE r.ledger_entry_id = '<entryId>';
+  WHERE r.ledger_entry_id = '<entryId>' AND r.voided_at IS NULL;
   ```
 
   补完之后这条分录照样不再派发，差额按 `refund capped` 的办法人工处理。
@@ -1432,11 +1432,11 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
     AND e.to_account LIKE 'REQUESTER:%'
     AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE')
     AND NOT EXISTS (SELECT 1 FROM gateway_refunds r
-                    WHERE r.ledger_entry_id = e.id)
+                    WHERE r.ledger_entry_id = e.id AND r.voided_at IS NULL)
     AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s
                     WHERE s.ledger_entry_id = e.id)
     AND coalesce((SELECT sum(p.amount) FROM gateway_refund_parts p
-                  WHERE p.ledger_entry_id = e.id), 0) < e.amount
+                  WHERE p.ledger_entry_id = e.id AND p.voided_at IS NULL), 0) < e.amount
     AND EXISTS (SELECT 1 FROM job_payments j
                 WHERE j.job_id = e.job_id
                   AND j.payment_intent_id IS NOT NULL)
@@ -2850,6 +2850,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    UNION ALL SELECT 'gateway_refunds', count(*) FROM gateway_refunds
    UNION ALL SELECT 'gateway_refund_shortfalls', count(*) FROM gateway_refund_shortfalls
    UNION ALL SELECT 'gateway_refund_parts', count(*) FROM gateway_refund_parts
+   UNION ALL SELECT 'gateway_refund_voids', count(*) FROM gateway_refund_voids
    UNION ALL SELECT 'recovery_actions', count(*) FROM recovery_actions
    UNION ALL SELECT 'additional_bonuses', count(*) FROM additional_bonuses
    UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts
@@ -2994,9 +2995,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    WHERE e.job_id IS NOT NULL
      AND e.to_account LIKE 'REQUESTER:%'
      AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE')
-     AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id)
+     AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id AND r.voided_at IS NULL)
      AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id)
-     AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id) < e.amount
+     AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id AND p.voided_at IS NULL) < e.amount
    ORDER BY e.seq;
    ```
 
