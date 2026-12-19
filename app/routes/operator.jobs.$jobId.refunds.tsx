@@ -15,7 +15,6 @@ import {
   data,
   Link,
   useFetcher,
-  useFetchers,
   useLoaderData,
 } from "react-router";
 import type { Route } from "./+types/operator.jobs.$jobId.refunds";
@@ -408,14 +407,17 @@ function RegistrationForm({
   entry,
   lang,
   onDone,
+  onSubmittingChange,
 }: {
   entry: EntryRow;
   lang: "en" | "zh-CN";
   onDone: () => void;
+  onSubmittingChange: (submitting: boolean) => void;
 }) {
   // 不带 key 的匿名 fetcher：每换一条分录挂载的都是全新实例，上一条
   // 提交失败留下的错误提示不会带进新表单（named fetcher 的 data 会跨
-  // 卸载存活，会把 A 条的错误显示在 B 条的表单上）。
+  // 卸载存活，会把 A 条的错误显示在 B 条的表单上）。提交状态经
+  // onSubmittingChange 上报父组件（行按钮禁用只看它，#2321）。
   const fetcher = useFetcher<typeof action>();
   // 确认框里暂存的退款号与原因；null 关闭确认框。
   const [draft, setDraft] = useState<{
@@ -440,6 +442,13 @@ function RegistrationForm({
       onDone();
     }
   }, [fetcher.state, fetcher.data, onDone]);
+  // 行按钮的禁用只跟表单自己的提交状态走（#2321）：提交结束（成功或
+  // 失败）报回 false，行按钮恢复可点；cleanup 也报 false，提交途中表单
+  // 卸载（换选 / 登记成功收卡）不把父组件卡在禁用。
+  useEffect(() => {
+    onSubmittingChange(fetcher.state !== "idle");
+    return () => onSubmittingChange(false);
+  }, [fetcher.state, onSubmittingChange]);
 
   function handleFirstSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -699,11 +708,11 @@ export default function OperatorRefundRegistrationPage() {
   // 登记成功提示（分录列表已因 loader 重验证少一条）。
   const [registered, setRegistered] = useState(false);
   // 登记提交是否进行中：提交期间表格各行的「登记退款」按钮全部禁用
-  // （#2196）。本页（含 shell）只有登记表单一个 fetcher，所以
-  // useFetchers() 看到的就是它；表单是匿名 fetcher，实例随 selected
-  // 换人重新挂载，busy 期间行按钮禁用、表单卡片也没有关闭入口，提交
-  // 途中表单不会卸载，父组件读到的进行中状态不会中途丢。
-  const busy = useFetchers().some((fetcher) => fetcher.state !== "idle");
+  // （#2196）。状态只来自登记表单自己的上报（#2321）：页面上别的
+  // fetcher（如 shell 的语言切换）非 idle 时行按钮不再连带禁用；busy
+  // 期间行按钮禁用、表单卡片也没有关闭入口，提交途中表单不会卸载，
+  // 表单上报的进行中状态不会中途丢。
+  const [busy, setBusy] = useState(false);
 
   return (
     <div className="flex flex-col gap-6">
@@ -760,6 +769,7 @@ export default function OperatorRefundRegistrationPage() {
               key={selected.id}
               entry={selected}
               lang={lang}
+              onSubmittingChange={setBusy}
               onDone={() => {
                 setSelected(null);
                 setRegistered(true);
