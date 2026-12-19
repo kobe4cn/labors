@@ -371,8 +371,8 @@ npm run scheduler
     不退出。
   - 退款派发规则的告警单独成行、不以 `[advance]` 开头，行首是
     `refund dispatch failed`、`refund succeeded but record failed`、
-    `refund capped`、`refund shortfall record failed`、`refund deferred`
-    或 `refund dispatch batch stalled`。单条分录失败
+    `refund capped`、`refund shortfall record failed`、`refund deferred`、
+    `refund part record mismatch` 或 `refund dispatch batch stalled`。单条分录失败
     各自兜住，不打上面那一行；含义和处理方式见「退款派发告警（#863）」。
   - 启动时配置有错（缺 `DATABASE_URL`、必填的 `S3_*` / `AWS_SMS_*` /
     翻译 / 地址补全 / Stripe 变量缺一、`PAYMENT_GATEWAY` 在生产被设值、
@@ -1032,7 +1032,7 @@ Requester 发布 Job 得到 503（页面上是「在线支付尚未开放」）�
 账本里退给 Requester 的分录（从 `SECURED:<jobId>` 或 `FEE` 转入
 `REQUESTER:`，下面叫退款分录）不在业务请求里退：调度进程每轮
 `advanceToNow` 时由退款派发规则（`app/core/refund-dispatch.ts`）逐条调
-Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。六条 `refund …` 告警
+Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。七条 `refund …` 告警
 都是这个规则用 `console.error` 打的，落在**调度进程**的 stderr：每轮
 （默认 60 秒，另有 `job_opened` NOTIFY 触发的轮次，见「定时推进调度进程
 （#560）」）都可能打，行首是 `refund `，不带 `[advance]` 前缀。先记住下面
@@ -1259,6 +1259,26 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
   ```
 
   补完之后这条分录照样不再派发，差额按 `refund capped` 的办法人工处理。
+
+### 告警 `refund part record mismatch`
+
+拆分路径（按 PaymentIntent 逐笔退）上，Stripe 退款成功后写
+`gateway_refund_parts` 时，库里已经有同一分录、同一 PaymentIntent 的
+记录，而且金额或参考号和这次发出去的不一样时打（#2088）：
+
+```
+refund part record mismatch for entry <entryId> (paymentIntent <paymentIntentId>): recorded amount or reference differs from the dispatched refund
+```
+
+- **字段**：只带分录 id 和 PaymentIntent id，不带金额和参考号，要靠这两个
+  id 去库里查。
+- **含义**：库里的记录和网关对不上，常见原因是脏数据或并发写。告警
+  **不改变派发**：已有那条记录照样算数，这一笔算作推进，不会触发
+  `refund dispatch batch stalled`。
+- **处理**：人工对账。按分录 id 和 PaymentIntent id 查
+  `gateway_refund_parts` 里那一行的 `amount`、`reference`，到 Stripe 后台
+  对照这个 PaymentIntent 下的退款记录，以 Stripe 为准；逐笔对照的办法照
+  「`refund succeeded but record failed`」一节。
 
 ### 告警 `refund dispatch batch stalled`
 
