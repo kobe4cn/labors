@@ -17,6 +17,10 @@ const zhCN: Record<keyof typeof enRequesterWorkers, string> = {
   "requester.workers.kind.block": "拉黑",
   "requester.workers.noJob": "没有可显示的工单",
   "requester.workers.empty": "你还没有标记过工人。",
+  "requester.workers.column.actions": "操作",
+  "requester.workers.unmark": "撤销",
+  "requester.workers.unmarkConflict":
+    "名单在你打开页面后有变化，请查看刷新后的名单再操作。",
 };
 
 export default zhCN;
