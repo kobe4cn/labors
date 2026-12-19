@@ -9843,6 +9843,9 @@ describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 
         at: entry.at,
         memo: "Refund Secured Amount",
         source: "jobPrice",
+        path: "original",
+        registeredAmount: 0,
+        remainingAmount: 10_000,
       },
     ]);
 

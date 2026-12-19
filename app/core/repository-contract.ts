@@ -7677,6 +7677,69 @@ export function repositoryContract(
         };
       }
 
+      /**
+       * 拆分路径用例的前置（#2096，口径同资金来源用例的
+       * settledJobWithTopUps）：真实 Job 行（top_ups 有外键指向 jobs）、
+       * 首次付款已结算带 PI（实收 initialAmount = newJob 的价 + 500），
+       * 一笔已 applied、带 PI 的 Price Change Top-up（实收 2_106）。
+       * appliedAt 写进 updated_at，是资金来源口径的 effectiveAt；账本
+       * 分录由用例自己补，用 at 控制落在生效时间之前（原路径）还是
+       * 之后（拆分路径）。
+       */
+      async function jobWithAppliedTopUp(
+        n: number,
+        appliedAt: Date,
+      ): Promise<{
+        jobId: string;
+        initialIntentId: string;
+        topUpIntentId: string;
+        initialAmount: number;
+      }> {
+        const price = 10_000 + n;
+        const job = await repo.saveJobAwaitingPayment(newJob(n), {
+          price,
+          fee: 500,
+        });
+        const initialIntentId = `pi_split_initial_${n}`;
+        await repo.setJobPaymentIntent(job.id, initialIntentId);
+        expect(await repo.settleJobPayment(job.id, "succeeded", [])).toBe(true);
+        const topUp = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "price_change",
+          newPrice: price + 2_000,
+          amount: 2_000,
+          fee: 106,
+        });
+        const topUpIntentId = `pi_split_topup_${n}`;
+        await repo.setTopUpPaymentIntent(topUp.id, topUpIntentId);
+        expect(
+          await repo.applyTopUpPriceChange(
+            topUp.id,
+            { status: "open", price },
+            [],
+            appliedAt,
+          ),
+        ).toBeDefined();
+        return {
+          jobId: job.id,
+          initialIntentId,
+          topUpIntentId,
+          initialAmount: price + 500,
+        };
+      }
+
+      /** 拆分路径用例的退款分录：at 由用例给，形状同 refundEntry。 */
+      async function splitRefundEntry(jobId: string, at: Date, amount: Cents) {
+        return repo.appendLedgerEntry({
+          at,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
       it("registerExternalRefund 成功：gateway_refunds 落一条 reference = 退款号的记录，分录不再可登记", async () => {
         const entry = await refundEntry();
         expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
@@ -7686,6 +7749,9 @@ export function repositoryContract(
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
             source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 12_345,
           },
         ]);
 
@@ -7731,6 +7797,9 @@ export function repositoryContract(
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
             source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 12_345,
           },
         ]);
         // 审计表没多写：换个退款号这条分录照常能登记
@@ -7767,6 +7836,9 @@ export function repositoryContract(
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
             source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 12_345,
           },
         ]);
       });
@@ -7798,6 +7870,9 @@ export function repositoryContract(
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
             source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 12_345,
           },
         ]);
       });
@@ -7920,6 +7995,9 @@ export function repositoryContract(
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
             source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 10_000,
           },
           {
             id: fee.id,
@@ -7927,6 +8005,9 @@ export function repositoryContract(
             at: REGISTERED_AT,
             memo: "Refund Service Fee",
             source: "serviceFee",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 500,
           },
         ]);
         expect(await repo.listRegistrableRefundEntries("job-3")).toEqual([]);
@@ -7960,6 +8041,9 @@ export function repositoryContract(
             at: PUBLISHED_AT,
             memo: "Refund Service Fee",
             source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 10_000,
           },
           {
             id: fee.id,
@@ -7967,6 +8051,9 @@ export function repositoryContract(
             at: REGISTERED_AT,
             memo: "Refund Secured Amount",
             source: "serviceFee",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 500,
           },
         ]);
       });
@@ -7978,6 +8065,405 @@ export function repositoryContract(
           expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([]);
         },
       );
+
+      // #2096 拆分路径：该 Job 有 effectiveAt 不晚于分录 at 的已生效
+      // Top-up 的分录走拆分登记，候选带路径与已登记 / 剩余金额。判断看
+      // Top-up 的生效时间，不看有没有 parts——第一笔 part 还没落时
+      // path 已经是 split。
+      it("listRegistrableRefundEntries 拆分路径：path 按有没有 effectiveAt 不晚于分录 at 的已生效 Top-up 逐条判定", async () => {
+        const appliedAt = new Date(PUBLISHED_AT.getTime() + 60_000);
+        const { jobId, initialAmount } = await jobWithAppliedTopUp(
+          30,
+          appliedAt,
+        );
+        const total = initialAmount + 2_106;
+        const before = await splitRefundEntry(
+          jobId,
+          PUBLISHED_AT,
+          initialAmount,
+        );
+        const after = await splitRefundEntry(
+          jobId,
+          new Date(appliedAt.getTime() + 60_000),
+          total,
+        );
+
+        expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([
+          {
+            id: before.id,
+            amount: initialAmount,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: initialAmount,
+          },
+          {
+            id: after.id,
+            amount: total,
+            at: new Date(appliedAt.getTime() + 60_000),
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "split",
+            registeredAmount: 0,
+            remainingAmount: total,
+          },
+        ]);
+      });
+
+      it("listRegistrableRefundEntries 拆分路径只看本 Job 的 Top-up：别的 Job 有已生效 Top-up 时，本 Job 的分录仍走原路径（#2305 代理验收）", async () => {
+        const appliedAt = new Date(PUBLISHED_AT.getTime() + 60_000);
+        await jobWithAppliedTopUp(31, appliedAt);
+        const plain = await repo.saveJobAwaitingPayment(newJob(32), {
+          price: 10_032,
+          fee: 500,
+        });
+        await repo.setJobPaymentIntent(plain.id, "pi_plain_initial_32");
+        expect(await repo.settleJobPayment(plain.id, "succeeded", [])).toBe(
+          true,
+        );
+        const at = new Date(appliedAt.getTime() + 60_000);
+        const entry = await splitRefundEntry(plain.id, at, 10_532);
+
+        expect(await repo.listRegistrableRefundEntries(plain.id)).toEqual([
+          {
+            id: entry.id,
+            amount: 10_532,
+            at,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 10_532,
+          },
+        ]);
+      });
+
+      it("listRegistrableRefundEntries 拆分路径：已有 parts 的分录带已登记/剩余金额，满额后从候选消失；原路径有 parts 仍排除", async () => {
+        const appliedAt = new Date(PUBLISHED_AT.getTime() + 60_000);
+        const { jobId, topUpIntentId, initialIntentId, initialAmount } =
+          await jobWithAppliedTopUp(31, appliedAt);
+        const total = initialAmount + 2_106;
+        const after = new Date(appliedAt.getTime() + 60_000);
+        const original = await splitRefundEntry(
+          jobId,
+          PUBLISHED_AT,
+          initialAmount,
+        );
+        const split = await splitRefundEntry(jobId, after, total);
+        // 拆分分录落第一笔 part（派发规则写的）：不满额，仍在候选
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: split.id,
+          jobId,
+          paymentIntentId: topUpIntentId,
+          amount: 2_106,
+          reference: "re_dispatch_part_1",
+          createdAt: appliedAt,
+        });
+
+        expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([
+          {
+            id: original.id,
+            amount: initialAmount,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: initialAmount,
+          },
+          {
+            id: split.id,
+            amount: total,
+            at: after,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "split",
+            registeredAmount: 2_106,
+            remainingAmount: initialAmount,
+          },
+        ]);
+
+        // 原路径分录有 parts 仍算已记录（代拍板 1），从候选消失
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: original.id,
+          jobId,
+          paymentIntentId: initialIntentId,
+          amount: 1_000,
+          reference: "re_original_part",
+          createdAt: PUBLISHED_AT,
+        });
+        expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([
+          {
+            id: split.id,
+            amount: total,
+            at: after,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "split",
+            registeredAmount: 2_106,
+            remainingAmount: initialAmount,
+          },
+        ]);
+
+        // 第二笔 part 补满拆分分录：合计到分录金额，候选清空、进已处理集合
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: split.id,
+          jobId,
+          paymentIntentId: initialIntentId,
+          amount: initialAmount,
+          reference: "re_dispatch_part_2",
+          createdAt: after,
+        });
+        expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([]);
+        // 已处理集合：parts 合计到分录金额的拆分分录；原路径分录的 part
+        // 只有 1_000（没到金额）不算处理完，只是不再可登记
+        expect(await repo.listGatewayRefundEntryIds()).toEqual(
+          new Set([split.id]),
+        );
+      });
+
+      it("registerExternalRefundPart 成功：parts 与审计表一起落库，分录留在候选里且剩余金额递减，满额后消失", async () => {
+        const appliedAt = new Date(PUBLISHED_AT.getTime() + 60_000);
+        const { jobId, topUpIntentId, initialIntentId, initialAmount } =
+          await jobWithAppliedTopUp(32, appliedAt);
+        const total = initialAmount + 2_106;
+        const after = new Date(appliedAt.getTime() + 60_000);
+        const entry = await splitRefundEntry(jobId, after, total);
+
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: entry.id,
+            jobId,
+            paymentIntentId: topUpIntentId,
+            amount: 2_106,
+            refundId: "re_manual_split_1",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: true });
+
+        expect(await repo.listGatewayRefundParts([jobId])).toEqual([
+          {
+            ledgerEntryId: entry.id,
+            jobId,
+            paymentIntentId: topUpIntentId,
+            amount: 2_106,
+            reference: "re_manual_split_1",
+            createdAt: REGISTERED_AT,
+          },
+        ]);
+        // 拆分路径没退满：分录仍在候选里，已登记 / 剩余金额已更新
+        expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([
+          {
+            id: entry.id,
+            amount: total,
+            at: after,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "split",
+            registeredAmount: 2_106,
+            remainingAmount: initialAmount,
+          },
+        ]);
+
+        // 审计表写了：同一退款号再登记到另一条干净分录上被拒
+        const other = await splitRefundEntry(jobId, after, initialAmount);
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: other.id,
+            jobId,
+            paymentIntentId: initialIntentId,
+            amount: initialAmount,
+            refundId: "re_manual_split_1",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+
+        // 同一分录、不同 PaymentIntent 的已有 part 不冲突：补首次付款的份额
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: entry.id,
+            jobId,
+            paymentIntentId: initialIntentId,
+            amount: initialAmount,
+            refundId: "re_manual_split_2",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: true });
+        // 两处都写满：分录从候选消失、进已处理集合；另一条分录没动
+        expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([
+          {
+            id: other.id,
+            amount: initialAmount,
+            at: after,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "split",
+            registeredAmount: 0,
+            remainingAmount: initialAmount,
+          },
+        ]);
+        expect(await repo.listGatewayRefundEntryIds()).toEqual(
+          new Set([entry.id]),
+        );
+      });
+
+      it("registerExternalRefundPart 的冲突：退款号已落在 parts、同 (分录, PI) 已有 part、分录已整条退过、parts 合计会超分录金额 → 两张表都不写", async () => {
+        const appliedAt = new Date(PUBLISHED_AT.getTime() + 60_000);
+        const { jobId, topUpIntentId, initialIntentId, initialAmount } =
+          await jobWithAppliedTopUp(33, appliedAt);
+        const total = initialAmount + 2_106;
+        const after = new Date(appliedAt.getTime() + 60_000);
+        const entry = await splitRefundEntry(jobId, after, total);
+        // 派发规则已在该 (分录, Top-up PI) 落了一笔 part
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: topUpIntentId,
+          amount: 2_106,
+          reference: "re_dispatched",
+          createdAt: appliedAt,
+        });
+
+        // 退款号已是 parts 的 reference：换个 PI 也不行
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: entry.id,
+            jobId,
+            paymentIntentId: initialIntentId,
+            amount: initialAmount,
+            refundId: "re_dispatched",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+
+        // 该 (分录, PI) 已有 part
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: entry.id,
+            jobId,
+            paymentIntentId: topUpIntentId,
+            amount: 2_106,
+            refundId: "re_manual_same_pi",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: false, reason: "alreadyRecorded" });
+
+        // 分录已有 gateway_refunds（原路径已整条退过）
+        const refunded = await splitRefundEntry(jobId, after, initialAmount);
+        await repo.recordGatewayRefund({
+          ledgerEntryId: refunded.id,
+          jobId,
+          paymentIntentId: initialIntentId,
+          amount: initialAmount,
+          reference: "re_full_dispatch",
+        });
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: refunded.id,
+            jobId,
+            paymentIntentId: topUpIntentId,
+            amount: 500,
+            refundId: "re_manual_after_full",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: false, reason: "alreadyRecorded" });
+
+        // parts 合计加上这笔会超过分录金额（校验与写库之间被派发规则
+        // 抢先拆满的并发兜底）：超 1 分都拒，正好到分录金额不拒
+        const full = await splitRefundEntry(jobId, after, total);
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: full.id,
+          jobId,
+          paymentIntentId: topUpIntentId,
+          amount: 2_106,
+          reference: "re_part_a",
+          createdAt: appliedAt,
+        });
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: full.id,
+            jobId,
+            paymentIntentId: initialIntentId,
+            amount: initialAmount + 1,
+            refundId: "re_manual_overflow",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: false, reason: "alreadyRecorded" });
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: full.id,
+            jobId,
+            paymentIntentId: initialIntentId,
+            amount: initialAmount,
+            refundId: "re_manual_exact",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: true });
+
+        // 被拒的几笔都没写：成功落库的只有原本那笔派发 part、re_part_a
+        // 和 re_manual_exact；审计表也没留下被拒的退款号（re_manual_same_pi
+        // 还能登记到干净分录上）。顺序不作契约，按退款号排后再比。
+        const parts = await repo.listGatewayRefundParts([jobId]);
+        expect(
+          parts.sort((a, b) => a.reference.localeCompare(b.reference)),
+        ).toEqual([
+          {
+            ledgerEntryId: entry.id,
+            jobId,
+            paymentIntentId: topUpIntentId,
+            amount: 2_106,
+            reference: "re_dispatched",
+            createdAt: appliedAt,
+          },
+          {
+            ledgerEntryId: full.id,
+            jobId,
+            paymentIntentId: initialIntentId,
+            amount: initialAmount,
+            reference: "re_manual_exact",
+            createdAt: REGISTERED_AT,
+          },
+          {
+            ledgerEntryId: full.id,
+            jobId,
+            paymentIntentId: topUpIntentId,
+            amount: 2_106,
+            reference: "re_part_a",
+            createdAt: appliedAt,
+          },
+        ]);
+        const clean = await splitRefundEntry(jobId, after, initialAmount);
+        expect(
+          await repo.registerExternalRefundPart({
+            ledgerEntryId: clean.id,
+            jobId,
+            paymentIntentId: initialIntentId,
+            amount: initialAmount,
+            refundId: "re_manual_same_pi",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: REGISTERED_AT,
+          }),
+        ).toEqual({ ok: true });
+      });
     });
 
     // #1996 退款派发对账 3/6：Stripe 退款事件表 gateway_refund_events。

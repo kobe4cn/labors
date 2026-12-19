@@ -311,6 +311,39 @@ describe("/requester/workers：名单", () => {
   });
 });
 
+describe("/requester/workers：名单行的 React key", () => {
+  it("有 jobId 的行返回该 jobId；没有 jobId 的行返回带 i- 前缀的下标", () => {
+    expect(
+      route.workerMarkRowKey(
+        {
+          kind: "favorite",
+          markedAt: "12 Jan 2027",
+          jobId: "job-1",
+          title: "Fence repair",
+        },
+        0,
+      ),
+    ).toBe("job-1");
+    expect(
+      route.workerMarkRowKey({ kind: "block", markedAt: "13 Jan 2027" }, 2),
+    ).toBe("i-2");
+  });
+
+  it("同一组混合行的 key 两两不同：下标 key 与 jobId 不会撞在一起", () => {
+    const rows = [
+      { kind: "block", markedAt: "a" },
+      { kind: "favorite", markedAt: "b", jobId: "job-x", title: "X" },
+      { kind: "block", markedAt: "c" },
+      { kind: "favorite", markedAt: "d", jobId: "job-y", title: "Y" },
+    ] as const;
+
+    const keys = rows.map((row, index) => route.workerMarkRowKey(row, index));
+
+    expect(keys).toEqual(["i-0", "job-x", "i-2", "job-y"]);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+});
+
 describe("/requester/workers：查库次数固定", () => {
   it("1 条与 5 条标记时，listRequesterMarks 与 listLatestJobsForWorkers 都只调一次", async () => {
     await seedActors();
