@@ -5,6 +5,9 @@
  * 由 confirm 把账记上、转成 open，不包的话 Job 停在 pendingPayment。
  * changeJobPrice 加价（#2041）只记 pending 的 Top-up 并返回 topUpPending，
  * 这里立即调 confirmTopUp 改价记账，再读 Job 返回 changed；降价原样透传。
+ * approveVariation（#2186）同样只记 pending 的 Top-up 并返回 topUpPending，
+ * 这里立即调 confirmTopUp 让补付到账生效（Variation 被批准、账本记账、
+ * Worker 收到批准通知），重读 Assignment 返回 approved。
  *
  * 正式代码（marketplace.server.ts、smoke-prod.ts）引用本文件由
  * no-fakes-in-production 的允许名单点名放行。生产网关由 webhook 推进，
@@ -12,10 +15,12 @@
  * 调用时才取 inner 上的引用，桩用例可以先替换 inner 的方法再调用。
  */
 
+import type { ApproveVariationResult } from "../marketplace/acceptance";
 import type { Marketplace, PublishJobInput } from "../marketplace";
 import type { ChangeJobPriceResult } from "../marketplace/jobs";
 import type { Cents } from "../money";
-import type { Job } from "../ports";
+import type { Assignment, Job } from "../ports";
+import { hasPendingVariation } from "../variation";
 
 export function withInstantPayment(inner: Marketplace): Marketplace {
   return {
@@ -54,6 +59,35 @@ export function withInstantPayment(inner: Marketplace): Marketplace {
         throw new Error(`job ${jobId} not repriced after top-up confirmation`);
       }
       return { kind: "changed", job: changed };
+    },
+    async approveVariation(
+      requesterId: string,
+      assignmentId: string,
+    ): Promise<ApproveVariationResult> {
+      const result = await inner.approveVariation(requesterId, assignmentId);
+      if (result.kind !== "topUpPending") {
+        return result;
+      }
+      const { topUp } = result;
+      if (topUp.paymentIntentId === undefined) {
+        throw new Error(`top-up ${topUp.id} has no payment intent`);
+      }
+      // 不调网关的 succeed：confirmTopUp 不查网关状态，批准由它落库——
+      // 写法照 changeJobPrice 的包装（#2041 起）。到账被退回（校验不过
+      // 转 refunded）时批准没发生，重读能看出来，抛错不让调用方误以为
+      // 批准成功。
+      await inner.confirmTopUp(topUp.id, topUp.paymentIntentId);
+      const next = await inner.getAssignment(assignmentId);
+      if (
+        next === undefined ||
+        hasPendingVariation(next) ||
+        next.variations[next.variations.length - 1].status !== "approved"
+      ) {
+        throw new Error(
+          `variation on assignment ${assignmentId} not approved after top-up confirmation`,
+        );
+      }
+      return { kind: "approved", assignment: next };
     },
   };
 }

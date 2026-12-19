@@ -36,6 +36,9 @@
 // 2/2 起含已结束的，新的在上）；仍在质保期内且没有未结束的 Claim 时给
 // 发起表单。说明在表单层先挡成 400 字段错误，未验收 /
 // 质保期已过 / 已有未结束的 Claim 是 409（conflict + intent + reason）。
+// #2186 起批准 Variation 改为先记待补付（ADR 0018）：Fake 网关下经
+// withInstantPayment 立即到账照旧回本页，其他网关返回 topUpPending 时
+// 跳付款页的 ?topUp= 分支完成补付；已有另一笔待补付时跳那一笔的付款页。
 import { useState } from "react";
 import {
   data,
@@ -1347,28 +1350,55 @@ export async function action({ request, params }: Route.ActionArgs) {
     ) {
       return data({ conflict: true, intent }, { status: 409 });
     }
-    // 批准要向网关补付追加金额：网关未接入（生产）时在调命令前拦下
-    //（同 changePrice 加价的思路），Core 的 charge 会抛错冒成 500。
-    // 拒绝不扣款，不查网关。
+    // 批准要走网关建 PaymentIntent（#2186 起 ADR 0018 先记待补付）：
+    // 网关未接入（生产）时在调命令前拦下（同 changePrice 加价的思路），
+    // Core 的 createTopUpPaymentIntent 会抛错冒成 500。拒绝不碰网关，
+    // 不查。
     if (intent === "approveVariation" && !isPaymentGatewayAvailable()) {
       throw data(null, { status: 503 });
     }
     try {
-      await commands[intent](assignment.id, { onBehalfOf });
+      // 批准只记待补付（#2186，ADR 0018）：跳付款页的 ?topUp= 分支完成
+      // 补付，到账由 confirmTopUp 批准 Variation（#2185）；Fake 网关下
+      // withInstantPayment 立即到账，返回 approved，照旧回本页。拒绝
+      // 立即生效，照旧回本页。
+      if (intent === "approveVariation") {
+        const result = await commands.approveVariation(assignment.id, {
+          onBehalfOf,
+        });
+        if (result.kind === "topUpPending") {
+          return redirect(
+            `/requester/jobs/${params.jobId}/pay?topUp=${encodeURIComponent(result.topUp.id)}`,
+          );
+        }
+      } else {
+        await commands.rejectVariation(assignment.id, { onBehalfOf });
+      }
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
+      // 同槽位已有金额对不上的待补付（ADR 0018 一次只有一笔）：Core 这
+      // 次什么都不写（不另记 Top-up、不建 PI），跳已有那一笔的付款页继续
+      // 付款，不是 500；topUpId 就是已有那一笔。放在状态码映射与重读核对
+      // 之前——此时 Assignment 仍是带待批准 Variation 的 checkedIn，落到
+      // 下面的核对会被原样抛成 500。
+      if (isTopUpAlreadyPendingError(error)) {
+        return redirect(
+          `/requester/jobs/${params.jobId}/pay?topUp=${encodeURIComponent(error.topUpId)}`,
+        );
+      }
       // Core 抛普通 Error（同 accept）：重读 Assignment，已不是带待批准
       // Variation 的 checkedIn → 409 + 字典文案；满 2 小时已视为拒绝、
-      // 推进还没跑到的（Core 在扣款前拒批准，#529）同样是状态已变 →
-      // 409（生产时钟就是 new Date()，见 marketplace.server.ts）；仍可
-      // 回应（如网关扣款失败）→ 原样抛出。
+      // 推进还没跑到的（Core 在记 Top-up 前拒批准，#529）同样是状态已变
+      // → 409（生产时钟就是 new Date()，见 marketplace.server.ts）；仍可
+      // 回应（如网关建 PI 失败）→ 原样抛出。
       //
       // 批准时超出累计上限（#643 的防御路径，#727）要先认出来：Core 在
-      // 扣款之前抛 VariationRejectedError，这时 Assignment 仍是带待批准
-      // Variation 的 checkedIn，落到下面的重读会一路走到原样抛出（500）。
-      // 只收 cumulativeCapExceeded，返回固定错误码 + intent，不带 conflict
-      // 键（页面按它显示「状态已变」的冲突文案），也不回显英文 message。
-      // englishVersionUnavailable 是提出时的拒绝码，批准走不到；其他错误照旧。
+      // 记 Top-up 之前抛 VariationRejectedError，这时 Assignment 仍是带
+      // 待批准 Variation 的 checkedIn，落到下面的重读会一路走到原样抛出
+      //（500）。只收 cumulativeCapExceeded，返回固定错误码 + intent，
+      // 不带 conflict 键（页面按它显示「状态已变」的冲突文案），也不回显
+      // 英文 message。englishVersionUnavailable 是提出时的拒绝码，批准
+      // 走不到；其他错误照旧。
       if (
         isVariationRejectedError(error) &&
         error.code === "cumulativeCapExceeded"

@@ -37,6 +37,7 @@ import {
   respondToLatestVariation,
 } from "../variation";
 import type { MarketplaceContext } from "./context";
+import { TopUpAlreadyPendingError } from "./top-up-already-pending";
 import {
   notifyVariationApproved,
   variationApprovalEntries,
@@ -73,35 +74,13 @@ export class PaymentLimitExceededError extends Error {
   }
 }
 
-/**
- * changeJobPrice 加价因「这张 Job 已有一笔 pending 的 Top-up、不能沿用」
- * 拒绝（#2041，ADR 0018「一次只有一笔」）：那一笔的 newPrice 与本次
- * 新价格不同，或同价但它的 amount / fee 已不等于按当前价格算出的差额
- * （补付期间又降过价，沿用到账也会被 confirmTopUp 退回）。记 Top-up、
- * 建 PaymentIntent 之外什么都不写：Top-up、Job、账本都不变。
- */
-export class TopUpAlreadyPendingError extends Error {
-  readonly jobId: string;
-  readonly topUpId: string;
-  constructor(jobId: string, topUpId: string) {
-    super(`job ${jobId} already has pending top-up ${topUpId}`);
-    this.name = "TopUpAlreadyPendingError";
-    this.jobId = jobId;
-    this.topUpId = topUpId;
-  }
-}
-
-export function isTopUpAlreadyPendingError(
-  error: unknown,
-): error is TopUpAlreadyPendingError {
-  if (error instanceof TopUpAlreadyPendingError) {
-    return true;
-  }
-  // 路由测试的 vi.resetModules() 会让路由模块与抛错的那份 Core 各持一份
-  // 实例（class 不是同一个），instanceof 失效时按 name 兜底——写法同
-  // rating.ts 的 isRatingRejectedError。
-  return error instanceof Error && error.name === "TopUpAlreadyPendingError";
-}
+// TopUpAlreadyPendingError / isTopUpAlreadyPendingError 原地定义在
+// #2186 前在这里；现在放独立模块（acceptance.ts 的 approveVariation 也
+// 要抛它，反向 import jobs.ts 会成环），这里原样再导出，对外入口不变。
+export {
+  TopUpAlreadyPendingError,
+  isTopUpAlreadyPendingError,
+} from "./top-up-already-pending";
 
 /**
  * changeJobPrice 的结果（#2041，ADR 0018）：降价立即生效返回 changed；

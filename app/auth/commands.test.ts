@@ -1407,7 +1407,7 @@ describe("命令门面的角色收口", () => {
     expect(await repo.listLedgerEntries()).toHaveLength(2);
   });
 
-  it("approveVariation：Requester 自己能批准（提出 → 批准，扣款一笔、账本两笔）（#401）", async () => {
+  it("approveVariation：Requester 自己能批准（提出 → 批准，Fake 网关立即到账，账本两笔）（#401、#2186）", async () => {
     const { repo, marketplace, payments } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
     const requester = commandsFor(USERS.requester, marketplace);
@@ -1429,19 +1429,21 @@ describe("命令门面的角色收口", () => {
 
     const approved = await requester.approveVariation(assignment.id);
 
+    // Fake 网关下批准立即到账（#693）：返回 approved。
+    if (approved.kind !== "approved") {
+      throw new Error(`expected approved, got ${approved.kind}`);
+    }
     // 批准不动 Assignment 状态（仍是 checkedIn，等 Worker 提交完工），
     // 最后一条 Variation 变 approved。
-    expect(approved.status).toBe("checkedIn");
-    expect(approved.variations).toHaveLength(1);
-    expect(approved.variations[0]).toMatchObject({ status: "approved" });
-    // 扣款一笔：追加金额 5000 + 追加的 Service Fee 250（5%，不收固定
-    // 部分，#18 的决定）。
-    expect(payments.charges).toHaveLength(chargesBefore + 1);
-    expect(payments.charges.at(-1)).toEqual({
-      requesterId: "requester-1",
-      amount: 5250,
+    expect(approved.assignment.status).toBe("checkedIn");
+    expect(approved.assignment.variations).toHaveLength(1);
+    expect(approved.assignment.variations[0]).toMatchObject({
+      status: "approved",
     });
-    // 账本两笔：Variation 进 SECURED、Variation Service Fee 进 FEE。
+    // 不再 charge（#2186：批准只记待补付，补付走 Top-up 的 PI）。
+    expect(payments.charges).toHaveLength(chargesBefore);
+    // 账本两笔：Variation 进 SECURED、Variation Service Fee 进 FEE
+    //（到账由 confirmTopUp 记，#2185）。
     const memos = (await repo.listLedgerEntries()).map((e) => e.memo);
     expect(memos.filter((m) => m === "Variation")).toHaveLength(1);
     expect(memos.filter((m) => m === "Variation Service Fee")).toHaveLength(1);
@@ -7661,7 +7663,12 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expect(b.approveVariation(first.id)).rejects.toThrow();
     expect(payments.charges).toHaveLength(chargesAtStart);
     const approved = await b.approveVariation(first.id, { onBehalfOf: org.id });
-    expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
+    if (approved.kind !== "approved") {
+      throw new Error(`expected approved, got ${approved.kind}`);
+    }
+    expect(approved.assignment.variations.at(-1)).toMatchObject({
+      status: "approved",
+    });
     await finish(first.id);
 
     const second = await pendingVariation();
@@ -7975,7 +7982,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(personalRaised.requesterId).toBe("requester-2");
   });
 
-  it("已授权的 Member 以 Organization 名义批准 Variation：累计总额超本人上限也照常成功、照常扣款——#1038 B1 撤掉 #867 的单张上限检查（含已授权 Member）", async () => {
+  it("已授权的 Member 以 Organization 名义批准 Variation：累计总额超本人上限也照常成功——#1038 B1 撤掉 #867 的单张上限检查（含已授权 Member）", async () => {
     const { marketplace, payments, a, b, userB, org } = await orgWithMemberB();
     const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
     const assignment = await marketplace.grab("worker-1", job.id);
@@ -7999,15 +8006,19 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       // 按成员表的 1 分上限拒绝、本用例变红。
       paymentLimitCents: 999_999_999,
     } as unknown as OnBehalfOfOpts);
-    expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
-    // 扣款一笔收 2_000 + 100，账本两笔：补付进 SECURED、追加费进 FEE。
-    expect(payments.charges).toEqual([
-      { requesterId: org.id, amount: 2_100 },
-    ]);
+    if (approved.kind !== "approved") {
+      throw new Error(`expected approved, got ${approved.kind}`);
+    }
+    expect(approved.assignment.variations.at(-1)).toMatchObject({
+      status: "approved",
+    });
+    // 不 charge（#2186：批准只记待补付，补付走 Top-up 的 PI），账本两
+    // 笔：补付进 SECURED、追加费进 FEE（Fake 网关立即到账，#693）。
+    expect(payments.charges).toHaveLength(0);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 2);
 
     // 第二笔：累计 = 10_530 + 已批准 2_100 + 本笔 2_100 = 14_730，
-    // 更超 B 的上限，也照常成功、照常扣款。
+    // 更超 B 的上限，也照常成功。
     await marketplace.proposeVariation("worker-1", assignment.id, {
       amount: 2000,
       note: { text: "Another panel.", lang: "en" },
@@ -8015,11 +8026,13 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     const second = await b.approveVariation(assignment.id, {
       onBehalfOf: org.id,
     });
-    expect(second.variations.at(-1)).toMatchObject({ status: "approved" });
-    expect(payments.charges).toEqual([
-      { requesterId: org.id, amount: 2_100 },
-      { requesterId: org.id, amount: 2_100 },
-    ]);
+    if (second.kind !== "approved") {
+      throw new Error(`expected approved, got ${second.kind}`);
+    }
+    expect(second.assignment.variations.at(-1)).toMatchObject({
+      status: "approved",
+    });
+    expect(payments.charges).toHaveLength(0);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 4);
   });
 
@@ -8042,11 +8055,15 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     const approved = await b.approveVariation(assignment.id, {
       onBehalfOf: org.id,
     });
-    expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
-    // 扣款一笔收 2_000 + 100，账本两笔：补付进 SECURED、追加费进 FEE。
-    expect(payments.charges).toEqual([
-      { requesterId: org.id, amount: 2_100 },
-    ]);
+    if (approved.kind !== "approved") {
+      throw new Error(`expected approved, got ${approved.kind}`);
+    }
+    expect(approved.assignment.variations.at(-1)).toMatchObject({
+      status: "approved",
+    });
+    // 不 charge（#2186：批准只记待补付，补付走 Top-up 的 PI），账本两
+    // 笔：补付进 SECURED、追加费进 FEE（Fake 网关立即到账，#693）。
+    expect(payments.charges).toHaveLength(0);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 2);
   });
 

@@ -605,29 +605,46 @@ export async function raiseE2eWarrantyDisputeWithPhoto(
  * Requester 批准待批准的 Variation（#602）：批准要经支付网关补付，e2e
  * 服务跑在生产构建上没有网关（isPaymentGatewayAvailable() 为 false），
  * 详情页不渲染「Approve」按钮（loader 的 paymentAvailable），所以由测试
- * 进程直调真实 approveVariation（fake 网关扣款、真实账本落库），UI 只
- * 断言批准后的展示；拒绝不需要网关，仍走页面按钮。
+ * 进程直调真实 approveVariation（fake 网关补付、真实账本落库），UI 只
+ * 断言批准后的展示；拒绝不需要网关，仍走页面按钮。批准只记待补付
+ *（#2186，ADR 0018），e2e 夹具包了 withInstantPayment：补付立即到账
+ * 生效、返回 approved（Variation 当场被批准、Worker 收到一次批准通知）。
  */
-export function approveVariationE2e(
+export async function approveVariationE2e(
   requesterId: string,
   assignmentId: string,
 ): Promise<Assignment> {
-  return marketplace().approveVariation(requesterId, assignmentId);
+  const result = await marketplace().approveVariation(
+    requesterId,
+    assignmentId,
+  );
+  if (result.kind !== "approved") {
+    throw new Error(
+      `approveVariationE2e: assignment ${assignmentId} top-up still pending; e2e marketplace must be wrapped with withInstantPayment`,
+    );
+  }
+  return result.assignment;
 }
 
 /**
  * 批准 Variation 并把站内通知真实落库（#1780）：同 approveVariationE2e
  * 直调真实 approveVariation（UI 的「Approve」要网关），但通知渠道照生产
- * 组装写进 PostgreSQL，Worker 通知页能看到 variationResponded；返回短信
- * 出口记下的条数，供断言「批准不发短信」。
+ * 组装写进 PostgreSQL，Worker 通知页能看到 variationResponded（#2186 起
+ * 通知由 confirmTopUp 在到账时发）；返回短信出口记下的条数，供断言
+ * 「批准不发短信」。
  */
 export async function approveVariationWithInboxE2e(
   requesterId: string,
   assignmentId: string,
 ): Promise<{ assignment: Assignment; smsSent: number }> {
   const { commands, sms } = marketplaceWithInbox();
-  const assignment = await commands.approveVariation(requesterId, assignmentId);
-  return { assignment, smsSent: sms.sent.length };
+  const result = await commands.approveVariation(requesterId, assignmentId);
+  if (result.kind !== "approved") {
+    throw new Error(
+      `approveVariationWithInboxE2e: assignment ${assignmentId} top-up still pending; e2e marketplace must be wrapped with withInstantPayment`,
+    );
+  }
+  return { assignment: result.assignment, smsSent: sms.sent.length };
 }
 
 /**

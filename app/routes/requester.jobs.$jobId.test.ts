@@ -3746,6 +3746,16 @@ async function pendingPriceChangeTopUp(jobId: string) {
     );
 }
 
+/** 这张 Job 名下 pending 的 Variation Top-up（#2186 的跳付款页断言用；
+ *  ADR 0018 一次只有一笔，找不到是 undefined）。 */
+async function pendingVariationTopUp(jobId: string) {
+  return (await workerRouteState.repo!.getTopUpsByJobIds([jobId]))
+    .get(jobId)
+    ?.find(
+      (topUp) => topUp.kind === "variation" && topUp.status === "pending",
+    );
+}
+
 /**
  * 非法新价的共用断言：400 + invalidPrice 字段错误，价格、扣款、账本都
  * 不动（去掉 action 里的判定这些用例就会变红）。
@@ -6215,7 +6225,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     return found!.variations.at(-1)?.status;
   }
 
-  it("批准：302 回本页，Variation 变 approved，补付进 SECURED、追加 Service Fee 记账、网关扣追加总额", async () => {
+  it("批准：302 回本页，Variation 变 approved，补付进 SECURED、追加 Service Fee 记账，不 charge（Fake 网关立即到账，#2186）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedPendingVariation(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -6230,7 +6240,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
     expect(await latestVariationStatus(assignment.id)).toBe("approved");
     // general-repair 快照 500bps+30：追加 2500 的 Service Fee 只收比例
-    // 部分 125（#18 的决定），网关一笔扣 2625。
+    // 部分 125（#18 的决定），随补付一起在到账时记账（#2185）。
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -6243,9 +6253,10 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
         }),
       ]),
     );
-    expect(workerRouteState.gateway!.charges).toEqual([
-      { requesterId: "requester-1", amount: 2625 },
-    ]);
+    // 不 charge（#2186：批准只记待补付），补付走 Top-up 的 PI——
+    // withInstantPayment 模拟 webhook，到账即生效。
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(topUpIntentCount()).toBe(1);
   });
 
   // #775：原 Worker 放弃、worker-2 重新 Grab 后，审批作用于在用的新
@@ -6307,7 +6318,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     },
   );
 
-  it("带回的 variationIndex 与当前最后一条相符：照常批准（302、扣追加总额）", async () => {
+  it("带回的 variationIndex 与当前最后一条相符：照常批准（302、不 charge）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedPendingVariation(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -6322,9 +6333,9 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
 
     expect((result as Response).status).toBe(302);
     expect(await latestVariationStatus(assignment.id)).toBe("approved");
-    expect(workerRouteState.gateway!.charges).toEqual([
-      { requesterId: "requester-1", amount: 2625 },
-    ]);
+    // 不 charge（#2186：补付走 Top-up 的 PI，Fake 网关下到账即生效）。
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(topUpIntentCount()).toBe(1);
   });
 
   it("拒绝：302 回本页，Variation 变 rejected，不扣款、不记账", async () => {
@@ -6379,7 +6390,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
   );
 
   it.each(["approveVariation", "rejectVariation"] as const)(
-    "已回应过后再次提交（intent=%s）：409，不扣款、不记账",
+    "已回应过后再次提交（intent=%s）：409，不扣款、不记账、不另建 PI",
     async (intent) => {
       const { requesterJobDetail, commitLogin, marketplace } =
         await loadRoutes();
@@ -6390,6 +6401,8 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       );
       const chargesBefore = workerRouteState.gateway!.charges.length;
       const ledgerBefore = (await jobLedger(job.id)).length;
+      // approveVariation 首次提交已建补付 PI：再次提交不得再建新 PI。
+      const intentsBefore = topUpIntentCount();
 
       const result = (await requesterJobDetail.action(
         formActionArgs(job.id, { intent }, { Cookie: cookie }),
@@ -6399,7 +6412,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect(result.data.conflict).toBe(true);
       expect(result.data.intent).toBe(intent);
       expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
-      expect(topUpIntentCount()).toBe(0);
+      expect(topUpIntentCount()).toBe(intentsBefore);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -6519,7 +6532,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
   // 累计上限不计 rejected（variationCapExceeded 只数 status !== "rejected"，
   // app/core/variation.ts）：前面有一条单独看就超过 Job 价格的 rejected
   // 大额 Variation，本笔 pending 不超限，照常批准（#2162）。
-  it("前面有 rejected 的大额 Variation（不计入累计上限）：本笔 pending 照常批准（302、变 approved、网关扣本笔）", async () => {
+  it("前面有 rejected 的大额 Variation（不计入累计上限）：本笔 pending 照常批准（302、变 approved、不 charge，#2186）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedPendingVariation(marketplace);
     // rejected 一条 12001（单独看就超过 Job 价格 12000）：若上限把它计入，
@@ -6559,13 +6572,11 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
     expect(await latestVariationStatus(assignment.id)).toBe("approved");
-    // 只按本笔扣款：2500 + 追加 Service Fee 125（general-repair 快照
-    // 500bps+30 只收比例部分），网关一笔 2625。
-    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore + 1);
-    expect(workerRouteState.gateway!.charges.at(-1)).toEqual({
-      requesterId: "requester-1",
-      amount: 2625,
-    });
+    // 不再 charge：批准先记待补付（ADR 0018），Fake 网关经
+    // withInstantPayment 立即到账生效，补付 2500 + 追加 Service Fee 125
+    // 走 PI（general-repair 快照 500bps+30 只收比例部分）。
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(topUpIntentCount()).toBe(1);
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ memo: "Variation", amount: 2500 }),
@@ -6607,21 +6618,31 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
   });
 
-  it("网关扣款失败（仍可回应）：错误原样抛出，Variation 仍 pending，不记账", async () => {
+  it("网关建补付 PI 失败（仍可回应）：错误原样抛出，Variation 仍 pending，不记账，待补付留着可重试（#2186）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedPendingVariation(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     const ledgerBefore = (await jobLedger(job.id)).length;
-    workerRouteState.gateway!.failNextCharge();
+    // 批准不再 charge（ADR 0018）：失败点改为建补付 PI。
+    vi.spyOn(
+      workerRouteState.gateway!,
+      "createTopUpPaymentIntent",
+    ).mockRejectedValueOnce(
+      new Error("payment gateway createTopUpPaymentIntent failed"),
+    );
 
     await expect(
       requesterJobDetail.action(
         formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
       ),
-    ).rejects.toThrow(Error);
+    ).rejects.toThrow("payment gateway createTopUpPaymentIntent failed");
 
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    // 先记的待补付留在原地：再批准时同槽位沿用它重试建 PI，不重复记。
+    const pending = await pendingVariationTopUp(job.id);
+    expect(pending).toBeDefined();
+    expect(topUpIntentCount()).toBe(0);
   });
 
   it("网关不可用时批准：503，不扣款、不记账", async () => {
@@ -6826,6 +6847,116 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     ).toBeUndefined();
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
     expect(topUpIntentCount()).toBe(0);
+  });
+
+  // 批准先记待补付（ADR 0018）：关掉 Fake 网关的立即到账，Core 返回
+  // topUpPending，路由跳付款页（写法照加价的 ?topUp= 分支，#2123）。
+  it("批准（关掉立即到账）：302 到付款页 ?topUp=，Variation 仍 pending，账本不记补付（#2186）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    // 跳付款页：参数是库里 pending 的那一笔 Variation Top-up。
+    const pending = await pendingVariationTopUp(job.id);
+    expect(response.headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}/pay?topUp=${pending!.id}`,
+    );
+    // 只记了待补付（ADR 0018）：Variation 未批、账本不记补付。
+    expect(await latestVariationStatus(assignment.id)).toBe("pending");
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+    expect(topUpIntentCount()).toBe(1);
+    // 差额与对应的 Service Fee 分开记（plumbing 5% 只收比例部分）。
+    expect(pending).toMatchObject({ amount: 2500, fee: 125 });
+  });
+
+  // 同一条 Variation 再点一次批准（页面重复提交）：Core 沿用同一笔
+  // 待补付，路由照旧跳它的付款页，不新建 Top-up 和 PI。
+  it("同一条 Variation 再点一次批准：仍 302 到同一笔的付款页，不新建 Top-up 和 PI（#2186）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const first = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, {
+        Cookie: cookie,
+      }),
+    )) as Response;
+    expect(first.status).toBe(302);
+    const firstTopUpId = new URL(first.headers.get("Location")!, "http://x")
+      .searchParams.get("topUp");
+    expect(firstTopUpId).not.toBeNull();
+
+    const second = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(second.status).toBe(302);
+    expect(second.headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}/pay?topUp=${firstTopUpId}`,
+    );
+    // 还是那一笔 Top-up、还是那一个 PI；Variation 仍 pending。
+    expect(await pendingVariationTopUp(job.id)).toMatchObject({
+      id: firstTopUpId,
+      status: "pending",
+    });
+    expect(topUpIntentCount()).toBe(1);
+    expect(await latestVariationStatus(assignment.id)).toBe("pending");
+  });
+
+  // 槽位被别的金额占着（并发双开的另一单先落库）：Core 抛
+  // TopUpAlreadyPendingError，路由跳已有那一笔的付款页而不是 500
+  // （写法照加价的同款用例；槽位按 assignmentId+variationIndex）。
+  it("批准撞上金额对不上的已有待补付（TopUpAlreadyPendingError）：302 到那一笔的付款页，不是 500，不另建 PI（#2186）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+    // 同槽位（assignmentId + variationIndex 0）先落一笔金额不同的
+    // pending：批准时 Core 沿用它但金额对不上，抛 TopUpAlreadyPendingError。
+    const seeded = await workerRouteState.repo!.savePendingTopUp({
+      jobId: job.id,
+      kind: "variation",
+      assignmentId: assignment.id,
+      variationIndex: 0,
+      amount: 999,
+      fee: 5,
+    });
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}/pay?topUp=${seeded.id}`,
+    );
+    // 不另建 PI；那一笔仍是 pending，Variation 与账本都不动。
+    expect(topUpIntentCount()).toBe(0);
+    expect(await pendingVariationTopUp(job.id)).toMatchObject({
+      id: seeded.id,
+      amount: 999,
+      fee: 5,
+    });
+    expect(await latestVariationStatus(assignment.id)).toBe("pending");
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 });
 
@@ -8512,8 +8643,8 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
         org.id,
       );
       const cookie = await memberCookie(commitLogin);
-      // 生产外网关可用（fake 网关）：批准走扣款路径。网关不可用的拦截
-      // 与本人单共用，不在本 describe 重复。
+      // 生产外网关可用（fake 网关）：批准先记待补付、立即到账（#2186）。
+      // 网关不可用的拦截与本人单共用，不在本 describe 重复。
       const chargesBefore = workerRouteState.gateway!.charges.length;
 
       const result = await requesterJobDetail.action(
@@ -8527,10 +8658,9 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
         intent === "approveVariation" ? "approved" : "rejected",
       );
       if (intent === "approveVariation") {
-        // 批准扣追加总额（Job 差额 2500 + 追加 Service Fee 125）。
-        expect(workerRouteState.gateway!.charges.length).toBe(
-          chargesBefore + 1,
-        );
+        // 批准不再 charge：补付走 Top-up PI（Fake 网关立即到账）。
+        expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+        expect(topUpIntentCount()).toBe(1);
       }
     },
   );

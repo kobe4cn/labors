@@ -10,7 +10,11 @@
  * 接口与工厂，这里不用改。
  */
 
-import { createAcceptanceCommands, type AcceptanceCommands } from "./marketplace/acceptance";
+import {
+  createAcceptanceCommands,
+  type AcceptanceCommands,
+  type ApproveVariationResult,
+} from "./marketplace/acceptance";
 import { createAdvanceCommands, type AdvanceCommands } from "./marketplace/advance";
 import { createAssignmentCommands, type AssignmentCommands } from "./marketplace/assignments";
 import {
@@ -74,6 +78,7 @@ export { isWorkerBanError, WorkerBanError } from "./marketplace/worker-ban";
 export type {
   AcceptanceCommands,
   AdvanceCommands,
+  ApproveVariationResult,
   AssignmentCommands,
   DisputeCommands,
   JobCommands,

@@ -7358,6 +7358,34 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$120.00")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
 
+    // 4b. 生产入口仍关着（#2186，ADR 0018 先记待补付；由 #1993 打开）：
+    //    绕过 UI 在页面里同源 POST intent=approveVariation，网关不可用时
+    //    action 在调命令前回 503，不记 Top-up、不跳付款页；刷新后 Variation
+    //    仍是待批准，「Reject」还在。
+    const approveStatus = await requester.evaluate(async (jobId) => {
+      const body = new FormData();
+      body.set("intent", "approveVariation");
+      const response = await fetch(`/requester/jobs/${jobId}`, {
+        method: "POST",
+        body,
+        redirect: "manual",
+      });
+      return response.status;
+    }, variationJob.id);
+    expect(approveStatus).toBe(503);
+    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    await expect(
+      requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toBeVisible();
+    await expect(
+      requester
+        .locator("#variation")
+        .getByRole("button", { name: "Reject" }),
+    ).toBeVisible();
+    await expect(
+      requester.getByText("Approved additional amount"),
+    ).toHaveCount(0);
+
     // 5. 批准（#602）：UI 按钮要网关，由测试进程直调真实
     //    approveVariation（support/flow 夹具的通行做法），断言批准后的展示：
     //    Job 价格 NZ$120.00、发布时 Service Fee NZ$6.30、已批准的追加
