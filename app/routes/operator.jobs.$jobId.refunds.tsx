@@ -708,8 +708,8 @@ export default function OperatorRefundRegistrationPage() {
   // 登记成功提示（分录列表已因 loader 重验证少一条）。
   const [registered, setRegistered] = useState(false);
   // 登记提交是否进行中：提交期间表格各行的「登记退款」按钮全部禁用
-  // （#2196）。状态只来自登记表单自己的上报（#2321）：页面上别的
-  // fetcher（如 shell 的语言切换）非 idle 时行按钮不再连带禁用；busy
+  // （#2196）。状态只来自登记表单自己的上报（#2321）：以后页面或
+  // shell 加了别的 fetcher，它非 idle 时行按钮也不会连带禁用；busy
   // 期间行按钮禁用、表单卡片也没有关闭入口，提交途中表单不会卸载，
   // 表单上报的进行中状态不会中途丢。
   const [busy, setBusy] = useState(false);
