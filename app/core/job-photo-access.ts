@@ -11,7 +11,8 @@
 // assignment-view.ts 的 canViewAssignmentNow。
 import { isValidOrgId } from "./ids";
 import { canViewAssignmentNow } from "./assignment-view";
-import type { Job, JobStatus, User } from "./ports";
+import { workerCanSeeOpenJob } from "./worker-open-job-access";
+import type { Job, JobStatus, Repository, User } from "./ports";
 
 /**
  * Worker 分支的放行依据（#2267）：路由把同一请求引用扫描已取出的
@@ -23,6 +24,29 @@ export interface WorkerJobPhotoAccess {
   assignment?: { requesterId: string; workerId: string };
   /** Job 仍 open 且无 Assignment 时按抢单列表口径判断。 */
   canSeeOpenJob: () => Promise<boolean>;
+}
+
+/**
+ * 路由侧组装 Worker 分支的放行依据（#2267 的 /photos/:ref 与 #2268 的
+ * Worker 详情页共用）：assignment 由调用方给——photos.tsx 从引用扫描
+ * 已取出的列表里找本单那条，详情页用 getAssignmentForJob 的结果，两边
+ * 都不含已放弃的；非 Worker 角色返回 undefined，canViewJobPhoto 的
+ * Requester / Operator 分支用不到它。canSeeOpenJob 懒调用，调用时刻
+ * 才取 now。
+ */
+export function workerPhotoAccessFor(
+  repo: Repository,
+  job: Job,
+  viewer: User,
+  assignment: WorkerJobPhotoAccess["assignment"],
+): WorkerJobPhotoAccess | undefined {
+  if (viewer.role !== "worker") {
+    return undefined;
+  }
+  return {
+    assignment,
+    canSeeOpenJob: () => workerCanSeeOpenJob(repo, job, viewer.id, new Date()),
+  };
 }
 
 /** Worker 不可见的终局状态：支付没完成、或 Grab 前后已取消 / 过期。 */

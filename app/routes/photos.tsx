@@ -29,9 +29,8 @@ import { canViewAssignmentNow } from "../core/assignment-view";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import {
   canViewJobPhoto,
-  type WorkerJobPhotoAccess,
+  workerPhotoAccessFor,
 } from "../core/job-photo-access";
-import { workerCanSeeOpenJob } from "../core/worker-open-job-access";
 import {
   getServerDisputes,
   getServerWarrantyClaimStore,
@@ -128,24 +127,26 @@ export async function loader({ params, request }: Route.LoaderArgs) {
         // Job 发布照片（#2266 / #2267，#1492 拆）：按 ref 查一条
         // job_photos 记录（每请求固定 1 次），命中且 Job 存在、
         // canViewJobPhoto 放行（本单 Requester、组织单的现任 Member、
-        // Operator；Worker 见上面的文件头注释）就取图。Worker 的本单
-        // Assignment 从引用扫描已取的列表里找（不额外查库；已放弃的
-        // 排除——Job 回到 open 后原 Worker 不再是本单 Worker），开放
-        // 阶段 / Credential / Block 按抢单列表口径在 canSeeOpenJob 里
-        // 懒查，只有 open 且无 Assignment 才发生。不放行或 Job 不存在
-        // 时落到证件照分支，最终与「不存在」同一个 404。
+        // Operator；Worker 见上面的文件头注释）就取图。不放行或 Job
+        // 不存在时落到证件照分支，最终与「不存在」同一个 404。
         const jobId = await repo.findJobIdByPhotoRef(ref);
         const job = jobId === undefined ? undefined : await repo.getJob(jobId);
-        let workerAccess: WorkerJobPhotoAccess | undefined;
-        if (job !== undefined && user.role === "worker") {
-          workerAccess = {
-            assignment: assignments.find(
-              (a) => a.jobId === job.id && a.abandonedAt === undefined,
-            ),
-            canSeeOpenJob: () =>
-              workerCanSeeOpenJob(repo, job, user.id, new Date()),
-          };
-        }
+        // Worker 分支的放行依据与 Worker 详情页共用 workerPhotoAccessFor
+        //（#2268）：本单 Assignment 从引用扫描已取的列表里找（不额外
+        // 查库；已放弃的排除——Job 回到 open 后原 Worker 不再是本单
+        // Worker），开放阶段 / Credential / Block 按抢单列表口径懒查，
+        // 只有 open 且无 Assignment 才发生。
+        const workerAccess =
+          job === undefined
+            ? undefined
+            : workerPhotoAccessFor(
+                repo,
+                job,
+                user,
+                assignments.find(
+                  (a) => a.jobId === job.id && a.abandonedAt === undefined,
+                ),
+              );
         if (
           job === undefined ||
           !(await canViewJobPhoto(user, job, isOrgMember, workerAccess))

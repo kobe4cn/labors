@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import WorkerLayout from "./worker";
 import WorkerJobDetailPage from "./worker.jobs.$jobId";
+import { headingTagsByName } from "../test/markup";
 import type { GrabRejectedCode } from "../core/marketplace";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
@@ -50,6 +51,8 @@ const DETAIL = {
   missing: null as string[] | null,
   // Requester 的 Bad-faith Flag（#439）：loader 总会下发，未标记是 false。
   requesterFlagged: false,
+  // Job 发布照片（#2268）：loader 总会下发，不可见 / 没有照片是空数组。
+  photoSrcs: [] as string[],
 };
 
 const DELIVERY = {
@@ -881,4 +884,60 @@ describe("/worker/jobs/:jobId 渲染：开放阶段（#744）", () => {
     expect(html).not.toContain("Opens in");
     expect(html).not.toContain("分钟后开放");
   });
+});
+
+// Job 发布照片（#2268）：区块与描述 / 所需资质同级（h3 小节，不是
+// Card），每张图按顺序带序号 alt；写法照 requester.jobs.$jobId.render.
+// test.tsx 的 #2266 describe。
+describe("/worker/jobs/:jobId 渲染：Job 发布照片（#2268）", () => {
+  const SRCS = [
+    "/photos/9b2c1e4a-0000-4000-8000-000000000003",
+    "/photos/1a2b3c4d-0000-4000-8000-000000000001",
+  ];
+  const COPY = {
+    en: { description: "Description", title: "Photos", alt: "Job photo" },
+    "zh-CN": { description: "工作内容", title: "照片", alt: "工单照片" },
+  } as const;
+
+  /** 页面上所有 <img> 的 [src, alt]，按出现顺序。 */
+  function images(html: string): string[][] {
+    return [...html.matchAll(/<img\b[^>]*>/g)].map((m) => [
+      /src="([^"]*)"/.exec(m[0])?.[1] ?? "",
+      /alt="([^"]*)"/.exec(m[0])?.[1] ?? "",
+    ]);
+  }
+
+  it.each(["en", "zh-CN"] as const)(
+    "%s：有照片时照片区块标题唯一，按顺序是每张照片的 <img>（src、带序号的 alt），排在描述小节之后",
+    (lang) => {
+      const copy = COPY[lang];
+      const html = renderDetail({ ...DETAIL, photoSrcs: SRCS }, lang);
+
+      const photoHeadings = headingTagsByName(html, 3, copy.title);
+      expect(photoHeadings).toHaveLength(1);
+      expect(images(html)).toEqual([
+        [SRCS[0], `${copy.alt} 1`],
+        [SRCS[1], `${copy.alt} 2`],
+      ]);
+      // 描述小节在、且排在照片区块之前（次序同 Requester 详情页）。
+      const descriptionHeadings = headingTagsByName(html, 3, copy.description);
+      expect(descriptionHeadings).toHaveLength(1);
+      expect(html.indexOf(photoHeadings[0]!)).toBeGreaterThan(
+        html.indexOf(descriptionHeadings[0]!),
+      );
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "%s：没有照片时描述小节在，照片区块标题和 <img> 都不渲染",
+    (lang) => {
+      const copy = COPY[lang];
+      const html = renderDetail({ ...DETAIL, photoSrcs: [] }, lang);
+
+      // 先断言页面主体在，否定断言才不空过（#1101）。
+      expect(headingTagsByName(html, 3, copy.description)).toHaveLength(1);
+      expect(headingTagsByName(html, 3, copy.title)).toEqual([]);
+      expect(images(html)).toEqual([]);
+    },
+  );
 });
