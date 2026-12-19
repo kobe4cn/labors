@@ -91,19 +91,23 @@ export default {
   "operator.disputeEvidence.form.badFaith.reasonHelp":
     "Plain text, at most 500 characters, no tabs or line breaks.",
   // 理由的字段错误码（parseStrictText 的三种，#2175）：裁决表单与撤销
-  // 理由表单（#1324 拆 3/3）共用这一组键，措辞照
-  // requester.jobDetail.reject.error.reason.*，主语是 bad-faith 理由。
+  // 理由表单（#1324 拆 3/3）共用这一组键。措辞中性（#1324 拆 3/3）：
+  // 两个表单的主语不同（打标记的理由 / 撤销的理由），文案不带具体
+  // 主语，共用才不串味；#2175 原措辞照
+  // requester.jobDetail.reject.error.reason.*，已废弃。
   "operator.disputeEvidence.badFaithReason.error.required":
-    "Enter a reason for the bad-faith flag.",
+    "Enter a reason.",
   "operator.disputeEvidence.badFaithReason.error.invalidCharacters":
     "The reason can't contain control characters such as tabs or line breaks.",
   "operator.disputeEvidence.badFaithReason.error.tooLong":
     "The reason must be 500 characters or fewer.",
-  // Bad-faith flag card (#2174, GLOSSARY "Bad-faith Flag"): read-only
-  // history of this requester's flag / revocation events and the current
-  // state. The reason is audit-only and is never shown to the worker or the
+  // Bad-faith flag card (#2174, GLOSSARY "Bad-faith Flag"): history of
+  // this requester's flag / revocation events and the current state. The
+  // reason is audit-only and is never shown to the worker or the
   // requester (#439 shows a neutral notice instead). With no records the
-  // card shows only the "Not flagged" badge and the empty text, no table.
+  // card shows only the "Not flagged" badge and the empty text, no table;
+  // while the flag is active the card also carries the revoke form
+  // (#1324, part 3/3).
   "operator.disputeEvidence.section.badFaith": "Bad-faith flag",
   "operator.disputeEvidence.badFaith.status.flagged": "Flagged",
   "operator.disputeEvidence.badFaith.status.clear": "Not flagged",
@@ -114,6 +118,17 @@ export default {
   "operator.disputeEvidence.badFaith.action.flag": "Flag",
   "operator.disputeEvidence.badFaith.action.revoke": "Revoke",
   "operator.disputeEvidence.badFaith.empty": "No flag or revocation records.",
+  // Revoke form (#1324, part 3/3): shown in the card while the flag is
+  // active; reason help text is shared with the verdict form's reason
+  // (form.badFaith.reasonHelp). The success notice is brought back via a
+  // URL parameter after the redirect (no in-process flash).
+  "operator.disputeEvidence.badFaith.revoke.title": "Revoke this flag",
+  "operator.disputeEvidence.badFaith.revoke.reason":
+    "Reason for revocation",
+  "operator.disputeEvidence.badFaith.revoke.submit": "Revoke flag",
+  "operator.disputeEvidence.badFaith.revoke.saving": "Revoking",
+  "operator.disputeEvidence.badFaith.revoke.success":
+    "Flag revoked. This requester is no longer flagged.",
   "operator.disputeEvidence.form.submit": "Submit ruling",
   "operator.disputeEvidence.form.saving": "Submitting",
   "operator.disputeEvidence.form.error.invalid_kind":
@@ -126,6 +141,10 @@ export default {
     "The reason contains characters that are not allowed or is too long.",
   "operator.disputeEvidence.form.error.conflict":
     "This dispute has already been ruled on or is no longer disputed. Reload the page to see the current state.",
+  // Revoke-specific conflict (#1324, part 3/3): separate from the ruling's
+  // conflict — the two forms share the page, the notices must not mix.
+  "operator.disputeEvidence.form.error.revokeConflict":
+    "This requester is no longer flagged, so there is nothing to revoke. Reload the page to see the current state.",
   "operator.disputeEvidence.confirm.submit": "Confirm ruling",
   "operator.disputeEvidence.confirm.title": "Confirm ruling",
   "operator.disputeEvidence.confirm.verdict": "Ruling: ",

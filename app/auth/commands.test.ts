@@ -810,6 +810,14 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.orderDisputeRework("assignment-1"),
   },
   {
+    // requester-1 没有被标记：去掉角色检查后进 core 抛
+    // BadFaithFlagStateError（不是 403），这条才会变红（守得住
+    // denyIfNot 在最前，与 submitDisputeVerdict 同款）。
+    command: "revokeBadFaithFlag",
+    roles: ["requester", "worker"],
+    call: (c) => c.revokeBadFaithFlag("requester-1", "flag was mistaken"),
+  },
+  {
     command: "escalateDispute",
     roles: ["worker", "operator"],
     call: (c) => c.escalateDispute("assignment-1"),
