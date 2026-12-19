@@ -93,6 +93,7 @@ import {
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
+  refundEntrySource,
   TopUpPaymentIntentConflictError,
 } from "../core/ports";
 import {
@@ -3239,6 +3240,7 @@ export class PostgresRepository implements Repository {
         amount: entries.amount,
         at: entries.at,
         memo: entries.memo,
+        fromAccount: entries.fromAccount,
       })
       .from(entries)
       .where(
@@ -3252,7 +3254,15 @@ export class PostgresRepository implements Repository {
         ),
       )
       .orderBy(entries.seq);
-    return rows;
+    // source 按 from 账户判定（where 已把 fromAccount 限到 SECURED:% / FEE），
+    // 映射与内存实现共用 refundEntrySource。
+    return rows.map((row) => ({
+      id: row.id,
+      amount: row.amount,
+      at: row.at,
+      memo: row.memo,
+      source: refundEntrySource(row.fromAccount),
+    }));
   }
 
   async recordRecoveryAction(

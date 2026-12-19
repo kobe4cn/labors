@@ -7549,6 +7549,7 @@ export function repositoryContract(
             amount: 12_345,
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
+            source: "jobPrice",
           },
         ]);
 
@@ -7593,6 +7594,7 @@ export function repositoryContract(
             amount: 12_345,
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
+            source: "jobPrice",
           },
         ]);
         // 审计表没多写：换个退款号这条分录照常能登记
@@ -7628,6 +7630,7 @@ export function repositoryContract(
             amount: 12_345,
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
+            source: "jobPrice",
           },
         ]);
       });
@@ -7658,6 +7661,7 @@ export function repositoryContract(
             amount: 12_345,
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
+            source: "jobPrice",
           },
         ]);
       });
@@ -7779,15 +7783,56 @@ export function repositoryContract(
             amount: 10_000,
             at: PUBLISHED_AT,
             memo: "Refund Secured Amount",
+            source: "jobPrice",
           },
           {
             id: fee.id,
             amount: 500,
             at: REGISTERED_AT,
             memo: "Refund Service Fee",
+            source: "serviceFee",
           },
         ]);
         expect(await repo.listRegistrableRefundEntries("job-3")).toEqual([]);
+      });
+
+      // #2196：来源按分录的 from 账户判定，不按 memo 字符串——两条分录的
+      // memo 故意互换（账本里还有 "Refund Secured Amount (Abandonment)"
+      // 这样的变体），按 memo 映射的实现会在这里变红。
+      it("同一个 Job 的 SECURED: 与 FEE 退款分录：source 按 from 账户判定，不按 memo", async () => {
+        const secured = await repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: "SECURED:job-1",
+          to: "REQUESTER:requester-1",
+          amount: 10_000,
+          jobId: "job-1",
+          memo: "Refund Service Fee",
+        } satisfies NewLedgerEntry);
+        const fee = await repo.appendLedgerEntry({
+          at: REGISTERED_AT,
+          from: "FEE",
+          to: "REQUESTER:requester-1",
+          amount: 500,
+          jobId: "job-1",
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
+          {
+            id: secured.id,
+            amount: 10_000,
+            at: PUBLISHED_AT,
+            memo: "Refund Service Fee",
+            source: "jobPrice",
+          },
+          {
+            id: fee.id,
+            amount: 500,
+            at: REGISTERED_AT,
+            memo: "Refund Secured Amount",
+            source: "serviceFee",
+          },
+        ]);
       });
 
       it.each(["job\u00001", "job/1", "job／1", ""])(
