@@ -6036,8 +6036,8 @@ test.describe.serial("主链路", () => {
 
   // #2014（票面 Browser check）：Worker 列表页行内下 Ban / 解除。票面写的
   // 是「Worker 2」行，但共享种子账号不能 Ban（后面步骤还要它 Grab），这里
-  // 现建一个专用 Worker，在它那一行走同样四步：理由 + 明天下 Ban → 已被
-  // Ban、到期日是明天；理由留空解除 → 理由错误、仍被 Ban；填理由解除 →
+  // 现建一个专用 Worker，在它那一行走同样四步：理由 + 后天下 Ban → 已被
+  // Ban、到期日是后天；理由留空解除 → 理由错误、仍被 Ban；填理由解除 →
   // 未被 Ban、到期日「—」；到期日选今天 → 到期日错误、仍未被 Ban、不写入。
   // operator-2 沿用上面的会话；单跑时落在 /login 才补登录。
   test("Worker 列表：operator-2 行内下 Ban / 解除，空理由与今天到期被拒（#2014）", async () => {
@@ -6049,7 +6049,9 @@ test.describe.serial("主链路", () => {
     });
     const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
     const todayNz = localDayKey(new Date());
-    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
+    // 到期日取 NZ 后天、不取明天（#2299）：取值和提交之间跨过 NZ 午夜
+    // 时，「明天」变成今天，服务端按「必须晚于今天」挡成 400
+    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 2))
       .toISOString()
       .slice(0, 10);
 
@@ -6062,7 +6064,7 @@ test.describe.serial("主链路", () => {
     await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
     await expect(row.getByText("The worker will see this reason.")).toBeVisible();
 
-    // 1. 理由 + 明天下 Ban。
+    // 1. 理由 + 后天下 Ban。
     await row.getByLabel("Reason").fill("测试 Ban");
     await row.getByLabel("Expiry date (optional)").fill(tomorrowNz);
     await row.getByRole("button", { name: "Ban", exact: true }).click();
@@ -6115,7 +6117,7 @@ test.describe.serial("主链路", () => {
 
   // #2015（票面 Browser check）：Ban 历史详情页。票面写的是「Worker 2」，
   // 但共享种子账号不能 Ban，这里沿用上一步的专用 Worker（Ban Target
-  // 2014）：它已有「测试 Ban（明天到期）→ 解除测试」两条事件（第 4 步
+  // 2014）：它已有「测试 Ban（后天到期）→ 解除测试」两条事件（第 4 步
   // 今天到期被拒、没写入）。从列表点 Worker 名进详情页：地址是
   // /operator/workers/<id>，两行按时间顺序，操作人是 operator-2 的姓名，
   // 解除行到期日「No expiry」；页面不下发手机号。不存在的 id 得 404。
@@ -6124,7 +6126,9 @@ test.describe.serial("主链路", () => {
     const banWorker = await repo.getUserByPhone("+64210002014");
     expect(banWorker).toBeDefined();
     const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
-    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
+    // 到期日取 NZ 后天、不取明天（#2299）：取值和提交之间跨过 NZ 午夜
+    // 时，「明天」变成今天，服务端按「必须晚于今天」挡成 400
+    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 2))
       .toISOString()
       .slice(0, 10);
 
