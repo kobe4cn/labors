@@ -516,6 +516,16 @@ export interface JobRepository {
    */
   voidTopUp(id: string): Promise<boolean>;
   /**
+   * 只作废仍是 pending 的 Top-up（#2326，ADR 0018）：条件更新——
+   * status 还是 pending 时才转 void 并返回 true；applied / void /
+   * refunded、id 不存在（含形状非法）都返回 false，什么都不写。
+   * 「取消 PI 再作废」（cancelAndVoidTopUp）专用，不走允许
+   * applied → void 的 voidTopUp：调用方手里的 pending 快照可能已经
+   * 过时——同价改价沿用了这笔（补写 PI）、到账转 applied——把已生效
+   * 的补付作废会动到真金白银。转没转成以返回值为准，不先读后写。
+   */
+  voidPendingTopUp(id: string): Promise<boolean>;
+  /**
    * 把一笔 Top-up 记成已退款并写退款凭据（#1985，ADR 0018 退款按资金
    * 来源退）：status 是 pending、applied 或 void 时转 refunded、写入
    * refundReference 并返回 true——void 允许转是因为「到账不能生效就
