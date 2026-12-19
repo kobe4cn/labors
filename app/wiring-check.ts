@@ -44,8 +44,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
 // 页面豁免名单：键是路由表里的路径（含 :param），值是补入口的票号或永久豁免的原因。
 export const PAGE_EXEMPTIONS: Readonly<Record<string, string>> = {
   "/dev/ui": "永久豁免：开发用的组件展示页，只在开发环境可见（生产构建下 404），直接输入地址打开",
-  // Requester 的 Favorite / Block 名单页（#2260）：导航入口由 #2262 接上。
-  "/requester/workers": "#2262",
 };
 
 const COMMANDS_INTERFACE = "export interface Commands {";
