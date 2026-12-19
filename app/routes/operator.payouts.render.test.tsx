@@ -476,6 +476,78 @@ describe("打款页：名字口径（#1396）", () => {
   });
 });
 
+// #2281（#2258 问题 3 选 A）：1280 宽下抽屉（w-96）放不下四列，逐行明细
+// 表的单元格一律不折行，表格在 DataTable 自带的 overflow-auto 容器里横滚
+// （不改 DataTable 本身）。「去掉 nowrap 就变红」：下面的断言直接在格子的
+// HTML 里找 whitespace-nowrap，实现里去掉 span 测试即失败。
+describe("打款页：抽屉明细表 1280 宽单元格不折行（#2281）", () => {
+  const NOWRAP_LINES: LoaderData["rows"][number]["lines"] = [
+    {
+      workerId: "worker-1",
+      workerName: "Worker 1",
+      amount: 10_000,
+      recovered: null,
+      status: "paid",
+    },
+    {
+      workerId: "worker-3",
+      workerName: "王大锤",
+      amount: 6_000,
+      recovered: 100,
+      status: "pending",
+    },
+    // 旧批次行：扣回与状态都没有，两格都是「—」，也要包住不折行。
+    { workerId: "w9", workerName: "w9", amount: 500, recovered: null },
+  ];
+
+  const renderNowrapLines = (lang: Lang) =>
+    renderToStaticMarkup(
+      <PayoutDrawerLines lines={NOWRAP_LINES} totals={null} lang={lang} />,
+    );
+
+  /** 按行分组取每个数据格（<td>）的原始 HTML；表头与合计（<p>/<span>）不在内。 */
+  function drawerDataRows(html: string): string[][] {
+    return [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/gs)]
+      .map((row) => [...row[1]!.matchAll(/<td\b[^>]*>(.*?)<\/td>/gs)].map((cell) => cell[1]!))
+      .filter((cells) => cells.length > 0);
+  }
+
+  function drawerCellTexts(html: string): string[][] {
+    return drawerDataRows(html).map((cells) => cells.map((cell) => stripTags(cell)));
+  }
+
+  it.each([
+    ["en", "Transferred", "Pending transfer"],
+    ["zh-CN", "已转账", "待转账"],
+  ] as const)(
+    "%s：Worker、实付 / 扣回金额、Status 单元格内容带 whitespace-nowrap，表格外层是 DataTable 的 overflow-auto 容器",
+    (lang, paidLabel, pendingLabel) => {
+      const html = renderNowrapLines(lang);
+
+      // 先确认三行、每行四格、内容逐格对上（含旧批次的「—」），下面的
+      // nowrap 断言才不是对不存在的格子空过。
+      expect(drawerCellTexts(html)).toEqual([
+        ["Worker 1", "NZ$100.00", "—", paidLabel],
+        ["王大锤", "NZ$60.00", "NZ$1.00", pendingLabel],
+        ["w9", "NZ$5.00", "—", "—"],
+      ]);
+
+      const rows = drawerDataRows(html);
+      for (const cells of rows) {
+        expect(cells).toHaveLength(4);
+        for (const cell of cells) {
+          // 内容包在 <span class="whitespace-nowrap"> 里；金额格内层还有
+          // Money 的 tabular-nums span。
+          expect(cell).toContain(`class="whitespace-nowrap"`);
+        }
+      }
+
+      // 表格放不下时由 DataTable 自己的横向滚动容器兜住，不撑破抽屉。
+      expect(html).toMatch(/<div class="overflow-auto[^"]*"><table/);
+    },
+  );
+});
+
 // #1443（人决定方案 B）：抽屉底部的合计拆成「实付合计（已转账）/ 待转账
 // 合计 / 转账失败合计」三行，和历史行的三列是同一个 totals。项目没装
 // jsdom，抽屉要选中行才渲染，所以直接渲染导出的 PayoutTotals 组件。
