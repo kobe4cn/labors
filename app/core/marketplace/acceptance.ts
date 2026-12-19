@@ -12,6 +12,7 @@ import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
 import { assertCents } from "../money";
 import type { Cents } from "../money";
+import { opsAlert } from "../ops-alert";
 import type {
   Assignment,
   LocalizedText,
@@ -310,20 +311,22 @@ export async function remindDue(
 /**
  * 2 小时未回应视为拒绝（#400 拆 2/2）：advanceToNow 内置规则，在
  * 剩 12 小时验收提醒（remindDue）之后、过期前 24 小时加价提醒
- * （remindExpiryDue）之前执行。超时拒绝与手动拒绝同一口径：不调
- * payments、不写账本，拒绝（含超时拒绝）不退 Service Fee（ADR 0004），
- * 0 元的「拒绝」账目也不写（#18 的决定），respondedAt 记推进时刻；
- * 落库成功后给 Worker 发站内通知 variationResponded（approved:
- * false，#1784 拆），文案与跳转同手动拒绝，只发站内不发短信。
- * transitionAssignment 返回 undefined 说明并发下已被 Requester 先
- * 回应（批准 / 拒绝）或提交完工抢先落库，跳过（也不发通知）而不是
- * 抛错中断整个推进。
+ * （remindExpiryDue）之前执行。超时拒绝与手动拒绝同一口径：不写账本，
+ * 拒绝（含超时拒绝）不退 Service Fee（ADR 0004），0 元的「拒绝」账目
+ * 也不写（#18 的决定），respondedAt 记推进时刻；落库成功后给 Worker
+ * 发站内通知 variationResponded（approved: false，#1784 拆），文案与
+ * 跳转同手动拒绝，只发站内不发短信。transitionAssignment 返回
+ * undefined 说明并发下已被 Requester 先回应（批准 / 拒绝）或提交完工
+ * 抢先落库，跳过（也不发通知、也不碰它的 Top-up）而不是抛错中断整个
+ * 推进。落库成功的，名下待补付的 Variation Top-up 由
+ * cancelRejectedVariationTopUps 取消 PI 并作废（#2278）。
  */
 export async function autoRejectVariationDue(
   ctx: MarketplaceContext,
   now: Date,
 ): Promise<void> {
   const { repo, notifier } = ctx;
+  const rejected: Assignment[] = [];
   for (const current of await repo.listAssignments()) {
     if (!isVariationExpired(current, now)) {
       continue;
@@ -346,6 +349,7 @@ export async function autoRejectVariationDue(
     if (next === undefined) {
       continue;
     }
+    rejected.push(next);
     // 通知在自动拒绝的 try 外单独包一层（口径同手动拒绝）：通知失败
     // 只记日志，不能记成 auto-reject failed，也不能拖垮本轮推进的
     // 后续规则与 saveSystemState。
@@ -359,6 +363,82 @@ export async function autoRejectVariationDue(
     } catch (error) {
       const errorName = error instanceof Error ? error.name : typeof error;
       console.error(`notification variationResponded ${next.id}: ${errorName}`);
+    }
+  }
+  await cancelRejectedVariationTopUps(ctx, rejected);
+}
+
+/**
+ * 超时被拒的 Variation 名下待补付 Top-up 一并取消并作废（#2278，ADR
+ * 0018）：Variation 已拒，这笔补付再也不能生效，取消 PI 让晚到的钱
+ * 不再扣款，作废挡住到账后生效。按被拒 Assignment 的 jobId 批量查
+ * 一次 Top-up（#1101：一轮推进只查一次，查库次数不随全表数据量
+ * 增长），只碰 kind=variation、status=pending、assignmentId 与
+ * variationIndex 都对得上被拒那条的；Price Change 的 Top-up 与别的
+ * 状态不动。有 PI 的先取消：canceled → 作废；succeeded（取消前已
+ * 扣款）→ 不动，Top-up 留 pending，晚到的钱由 confirmTopUp 全额退回
+ *（#2185）；网关抛错只记告警、留 pending（PI 状态未知，留在 pending
+ * 才能让晚到的钱走退回路径）。没 PI 的直接作废。取消段任何单条失败
+ * 只记告警，不让整轮推进抛错（saveSystemState 照常落库）。
+ */
+async function cancelRejectedVariationTopUps(
+  ctx: MarketplaceContext,
+  rejected: readonly Assignment[],
+): Promise<void> {
+  if (rejected.length === 0) {
+    return;
+  }
+  const { repo } = ctx;
+  const jobIds = [...new Set(rejected.map((a) => a.jobId))];
+  let topUpsByJob: Map<string, TopUp[]>;
+  try {
+    topUpsByJob = await repo.getTopUpsByJobIds(jobIds);
+  } catch (error) {
+    // 查不出来就没法取消：全部留在 pending，晚到的钱由 confirmTopUp
+    // 退回兜底。这些 Variation 已不再是 pending，之后的推进不会再选中、
+    // 不会重试，所以按同一个 key 告警交人工（#2290 代理验收），带被拒
+    // 的 Assignment id；只写错误类型：message 可能含隐私
+    const errorName = error instanceof Error ? error.name : typeof error;
+    opsAlert("variation-topup-cancel-failed", {
+      assignmentIds: rejected.map((a) => a.id).join(","),
+      error: errorName,
+    });
+    return;
+  }
+  for (const a of rejected) {
+    // 被拒的就是最后一条（respondToLatestVariation 只改最后一条）
+    const variationIndex = a.variations.length - 1;
+    const matching = (topUpsByJob.get(a.jobId) ?? []).filter(
+      (topUp) =>
+        topUp.kind === "variation" &&
+        topUp.status === "pending" &&
+        topUp.assignmentId === a.id &&
+        topUp.variationIndex === variationIndex,
+    );
+    for (const topUp of matching) {
+      try {
+        if (topUp.paymentIntentId !== undefined) {
+          const outcome = await ctx.payments.cancelPaymentIntent(
+            topUp.paymentIntentId,
+          );
+          // 取消前已扣款成功：取消不了，Top-up 留 pending，晚到的钱由
+          // confirmTopUp 全额退回（#2185），这里不动
+          if (outcome.outcome === "succeeded") {
+            continue;
+          }
+        }
+        // 没 PI 的直接作废；取消成功的作废
+        await repo.voidTopUp(topUp.id);
+      } catch (error) {
+        // 告警只带 id 与错误名，不带错误 message（可能含隐私）
+        const errorName = error instanceof Error ? error.name : typeof error;
+        const fields: Record<string, string> = { topUpId: topUp.id };
+        if (topUp.paymentIntentId !== undefined) {
+          fields.intentId = topUp.paymentIntentId;
+        }
+        fields.error = errorName;
+        opsAlert("variation-topup-cancel-failed", fields);
+      }
     }
   }
 }
