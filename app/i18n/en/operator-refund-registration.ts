@@ -14,7 +14,7 @@ export default {
     "A full refund is recorded as two entries: one for the job price, one for the service fee. Refund each entry separately in the Stripe dashboard (one refund per entry); the refund amount must equal the entry amount exactly.",
   "operator.refundRegistration.backToJob": "Back to job",
   "operator.refundRegistration.column.at": "Recorded at",
-  // #2196：摘要列按分录来源显示本地化标签（Job price / Service Fee），
+  // #2196：来源列按分录来源显示本地化标签（Job price / Service Fee），
   // 列头不再叫 Memo。
   "operator.refundRegistration.column.source": "Source",
   "operator.refundRegistration.column.amount": "Amount",
