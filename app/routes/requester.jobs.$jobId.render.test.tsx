@@ -654,9 +654,6 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
   });
 });
 
-// #1529 聊天入口 2/3：页头操作区的「聊天」链接，排在「返回我的工单」
-// 前面（写法同 Worker 的 Assignment 详情页，#1528）。地址由 loader 下发
-// （chatHref）：有未放弃的 Assignment 才有值，没有就是 null、不渲染。
 describe("/requester/jobs/:jobId 渲染：Job 发布照片（#2266）", () => {
   const SRCS = [
     "/photos/9b2c1e4a-0000-4000-8000-000000000003",
@@ -714,6 +711,9 @@ describe("/requester/jobs/:jobId 渲染：Job 发布照片（#2266）", () => {
   );
 });
 
+// #1529 聊天入口 2/3：页头操作区的「聊天」链接，排在「返回我的工单」
+// 前面（写法同 Worker 的 Assignment 详情页，#1528）。地址由 loader 下发
+// （chatHref）：有未放弃的 Assignment 才有值，没有就是 null、不渲染。
 describe("/requester/jobs/:jobId 渲染：聊天入口（#1529）", () => {
   const BACK_LABEL = {
     en: "Back to my jobs",
