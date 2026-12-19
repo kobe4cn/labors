@@ -17329,8 +17329,14 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
   });
 
   it("批准通知写入失败：生效不受影响——Top-up applied、Variation approved、账本照记、不退款，只打一行日志", async () => {
-    const { marketplace, repo, payments, assignment, topUpId, paymentIntentId } =
-      await seedPendingVariationOn({ notifier: new PublishFailsNotifier() });
+    const {
+      marketplace,
+      repo,
+      payments,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn({ notifier: new PublishFailsNotifier() });
     // 造数阶段的 checkIn / proposeVariation 通知也会失败并打日志，所以
     // console spy 只包住 confirmTopUp 这一句
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
