@@ -1036,6 +1036,7 @@ describe("registerExternalRefund 首次付款上的部分退款（#2274）", () 
       paymentIntentId: intentId,
       amount: 9_900,
       reference: refundId,
+      createdAt: NOW,
     });
     expect(repo.gatewayRefundShortfallList()).toEqual([
       {
@@ -1503,6 +1504,7 @@ describe("registerExternalRefund 成功", () => {
       paymentIntentId: intentId,
       amount: entryAmount,
       reference: refundId,
+      createdAt: NOW,
     });
     const registrations = repo.externalRefundRegistrationList();
     expect(registrations).toHaveLength(1);

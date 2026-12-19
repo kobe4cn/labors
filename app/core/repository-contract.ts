@@ -58,6 +58,7 @@ import type {
   ExternalRefundRegistration,
   GatewayRefundEventInput,
   GatewayRefundEventRecord,
+  GatewayRefundVoidInput,
 } from "./ports";
 import type { Cents } from "./money";
 import type { SavedPaymentMethod } from "./ports/payments";
@@ -7167,6 +7168,7 @@ export function repositoryContract(
         paymentIntentId: "pi_test_1",
         amount: 12_345,
         reference: "refund-1",
+        createdAt: PUBLISHED_AT,
       };
       await repo.recordGatewayRefund(record);
       expect(await repo.listGatewayRefunds()).toEqual([record]);
@@ -7198,6 +7200,7 @@ export function repositoryContract(
         paymentIntentId: "pi_test_2",
         amount: 7_000,
         reference: "refund-2",
+        createdAt: PUBLISHED_AT,
       };
       await repo.recordGatewayRefund(otherRecord);
 
@@ -7228,6 +7231,7 @@ export function repositoryContract(
         paymentIntentId: "pi_test_1",
         amount: 12_345,
         reference: "refund-1",
+        createdAt: PUBLISHED_AT,
       };
       await repo.recordGatewayRefund(record);
       await repo.recordGatewayRefundShortfall({
@@ -7263,6 +7267,7 @@ export function repositoryContract(
         paymentIntentId: "pi_test_1",
         amount: 12_345,
         reference: "refund-1",
+        createdAt: PUBLISHED_AT,
       };
       await repo.recordGatewayRefund(refund);
       const shortfallEntry = await repo.appendLedgerEntry({
@@ -7356,6 +7361,7 @@ export function repositoryContract(
         paymentIntentId: "pi_test_1",
         amount: 12_345,
         reference: "refund-1",
+        createdAt: PUBLISHED_AT,
       };
       await repo.recordGatewayRefund(refund);
       const shortfall = {
@@ -7601,6 +7607,451 @@ export function repositoryContract(
           "job／1",
         ]),
       ).toEqual([]);
+    });
+
+    // #2342（refund.failed 重新派发的存储层）：作废一条已发出的网关退款。
+    // 行不删（#2096 Q3=C），置 voided_at；所有读路径跳过作废行，分录回
+    // 到待派发 / 可登记。作废记录只追加进 gateway_refund_voids——契约层
+    // 没有读方法（命令子票才接），表内容与只追加触发器在
+    // postgres-repository.test.ts 直接查库验证。
+    describe("网关退款作废（voidGatewayRefund）", () => {
+      const VOID_AT = new Date("2026-06-03T10:00:00.000Z");
+      const OLD_RECORDED_AT = new Date("2026-06-02T09:00:00.000Z");
+
+      /** 退款形状的分录（不经业务命令直接种），金额可覆盖。 */
+      async function refundEntry(jobId: string, amount: Cents = 12_345) {
+        return repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
+      /**
+       * 付款已结算带 PI 的 Job：listPendingRefundEntries 的条件③只要求
+       * 付款记录带 PI，getJobFundingSources 还要求 status 是 succeeded。
+       */
+      async function paidJob(n: number, paymentIntentId: string) {
+        const job = await repo.saveJobAwaitingPayment(newJob(n), {
+          price: 10_000,
+          fee: 530,
+        });
+        await repo.setJobPaymentIntent(job.id, paymentIntentId);
+        expect(await repo.settleJobPayment(job.id, "succeeded", [])).toBe(true);
+        return job.id;
+      }
+
+      function voidInput(
+        ledgerEntryId: string,
+        refundId: string,
+      ): GatewayRefundVoidInput {
+        return {
+          ledgerEntryId,
+          refundId,
+          operatorId: "operator-1",
+          reason: "refund.failed, redispatch this entry",
+          at: VOID_AT,
+        };
+      }
+
+      it("作废成功返回 true：作废行从所有读路径消失，分录回到待派发与可登记，refunded 归 0", async () => {
+        const jobId = await paidJob(1, "pi_void_skip");
+        const entry = await refundEntry(jobId);
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_void_skip",
+          amount: 12_345,
+          reference: "re_void_skip",
+          createdAt: OLD_RECORDED_AT,
+        });
+
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_void_skip")),
+        ).toBe(true);
+
+        // 已发出记录：作废行不再返回（读出带 createdAt，写进的日期原样回）
+        expect(await repo.listGatewayRefunds()).toEqual([]);
+        // 已处理集合：作废行不计，分录不再算已处理
+        expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+        // 详情页的网关结果：作废行不计
+        expect((await repo.listGatewayRefundOutcomes([jobId])).refunds).toEqual(
+          [],
+        );
+        // 回到待派发（下一轮重新派发这条分录）
+        expect(await repo.listPendingRefundEntries(50)).toEqual([entry]);
+        // 回到可登记（原路径口径，registeredAmount 0）
+        expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([
+          {
+            id: entry.id,
+            amount: 12_345,
+            at: PUBLISHED_AT,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 12_345,
+          },
+        ]);
+        // 资金来源：refunded 不再含作废行的金额
+        const sources = (await repo.getJobFundingSources([jobId])).get(jobId);
+        expect(sources).toHaveLength(1);
+        expect(sources![0]).toMatchObject({
+          kind: "initial_payment",
+          paymentIntentId: "pi_void_skip",
+          refunded: 0,
+        });
+      });
+
+      it("退款号不匹配返回 false：两张表都不写，读路径原样", async () => {
+        const jobId = await paidJob(1, "pi_void_mismatch");
+        const entry = await refundEntry(jobId);
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_void_mismatch",
+          amount: 12_345,
+          reference: "re_void_mismatch",
+          createdAt: OLD_RECORDED_AT,
+        });
+        const before = await repo.listGatewayRefunds();
+
+        // 退款号是别的分录的（或任意不存在的）：不作废这一条
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_other_entry")),
+        ).toBe(false);
+
+        expect(await repo.listGatewayRefunds()).toEqual(before);
+        expect(await repo.listGatewayRefundEntryIds()).toEqual(
+          new Set([entry.id]),
+        );
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      // #2355 代理验收补充：退款号确实属于另一条分录时也不能跨分录作废
+      // （PG 的条件 UPDATE 必须同时按分录与退款号定位）。
+      it("退款号是另一条分录的：返回 false，两条分录的退款都原样（#2355 代理验收补充）", async () => {
+        const entryA = await refundEntry("job-void-cross-a");
+        const entryB = await refundEntry("job-void-cross-b");
+        for (const [entry, jobId, reference] of [
+          [entryA, "job-void-cross-a", "re_void_cross_a"],
+          [entryB, "job-void-cross-b", "re_void_cross_b"],
+        ] as const) {
+          await repo.recordGatewayRefund({
+            ledgerEntryId: entry.id,
+            jobId,
+            paymentIntentId: `pi_${jobId}`,
+            amount: 12_345,
+            reference,
+            createdAt: OLD_RECORDED_AT,
+          });
+        }
+        const before = await repo.listGatewayRefunds();
+
+        expect(
+          await repo.voidGatewayRefund(voidInput(entryA.id, "re_void_cross_b")),
+        ).toBe(false);
+
+        expect(await repo.listGatewayRefunds()).toEqual(before);
+        expect(await repo.listGatewayRefundEntryIds()).toEqual(
+          new Set([entryA.id, entryB.id]),
+        );
+      });
+
+      it("已作废再作废返回 false：不能对同一条退款写出第二次作废", async () => {
+        const jobId = await paidJob(1, "pi_void_twice");
+        const entry = await refundEntry(jobId);
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_void_twice",
+          amount: 12_345,
+          reference: "re_void_twice",
+          createdAt: OLD_RECORDED_AT,
+        });
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_void_twice")),
+        ).toBe(true);
+
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_void_twice")),
+        ).toBe(false);
+
+        // 第二次作废不产生任何可见变化：作废行仍然跳过、分录仍待派发
+        expect(await repo.listGatewayRefunds()).toEqual([]);
+        expect(await repo.listPendingRefundEntries(50)).toEqual([entry]);
+      });
+
+      it("本来就没发过的分录返回 false：没有可作废的未作废行", async () => {
+        const entry = await refundEntry("job-void-never");
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_never")),
+        ).toBe(false);
+        expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+        expect(await repo.listGatewayRefunds()).toEqual([]);
+      });
+
+      it("作废后能写进新的退款记录：refunded 只算新那笔，旧退款号的 failed 事件不再扣回；同一分录已有未作废行时再写仍忽略", async () => {
+        const jobId = await paidJob(1, "pi_void_redispatch");
+        const entry = await refundEntry(jobId, 12_345);
+        const refundedOf = async () =>
+          (
+            (await repo.getJobFundingSources([jobId])).get(jobId) ?? []
+          ).map((source) => source.refunded);
+
+        // 派发退 5_000、网关报 failed（作废前的真实时序）：已退 5_000
+        // 按事件扣回，refunded 是 0
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_void_redispatch",
+          amount: 5_000,
+          reference: "re_void_old",
+          createdAt: OLD_RECORDED_AT,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId: "re_void_old",
+          paymentIntentId: "pi_void_redispatch",
+          amount: 5_000,
+          origin: "platform",
+          status: "failed",
+          at: OLD_RECORDED_AT,
+        });
+        expect(await refundedOf()).toEqual([0]);
+
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_void_old")),
+        ).toBe(true);
+        // 作废行不计、它的 failed 事件不再扣回（本来就没从作废行收钱）：
+        // refunded 仍是 0
+        expect(await refundedOf()).toEqual([0]);
+        expect(await repo.listPendingRefundEntries(50)).toEqual([entry]);
+
+        // 重新派发退 3_000、网关确认 succeeded：refunded 只算新那笔
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_void_redispatch",
+          amount: 3_000,
+          reference: "re_void_new",
+          createdAt: VOID_AT,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId: "re_void_new",
+          paymentIntentId: "pi_void_redispatch",
+          amount: 3_000,
+          origin: "platform",
+          status: "succeeded",
+          at: VOID_AT,
+        });
+        expect(await refundedOf()).toEqual([3_000]);
+        expect(await repo.listGatewayRefunds()).toEqual([
+          {
+            ledgerEntryId: entry.id,
+            jobId,
+            paymentIntentId: "pi_void_redispatch",
+            amount: 3_000,
+            reference: "re_void_new",
+            createdAt: VOID_AT,
+          },
+        ]);
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+
+        // 同一分录已有未作废行时再落仍然忽略（幂等目标只算未作废行）
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_void_redispatch",
+          amount: 9_999,
+          reference: "re_void_third",
+        });
+        expect(await repo.listGatewayRefunds()).toEqual([
+          expect.objectContaining({ reference: "re_void_new" }),
+        ]);
+        expect(await refundedOf()).toEqual([3_000]);
+      });
+
+      it("recordGatewayRefund 不传 createdAt：读出时也有（写入当时）；作废记录能拿到它（refunded_at 的来源）", async () => {
+        const entry = await refundEntry("job-void-createdat");
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: "job-void-createdat",
+          paymentIntentId: "pi_void_createdat",
+          amount: 12_345,
+          reference: "re_void_createdat",
+        });
+        const [record] = await repo.listGatewayRefunds();
+        expect(record).toMatchObject({ reference: "re_void_createdat" });
+        expect(record?.createdAt).toBeInstanceOf(Date);
+
+        // 作废成功：refunded_at 取读出来的 createdAt（PG 侧直接查库验证）
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_void_createdat")),
+        ).toBe(true);
+        expect(await repo.listGatewayRefunds()).toEqual([]);
+      });
+
+      it("registerExternalRefund 作废后同一分录能登记；作废过的退款号仍算已用过；分录有了新的未作废行再登记按 alreadyRecorded 拒", async () => {
+        const entry = await refundEntry("job-void-register");
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: "job-void-register",
+          paymentIntentId: "pi_void_register",
+          amount: 12_345,
+          reference: "re_void_failed",
+          createdAt: OLD_RECORDED_AT,
+        });
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_void_failed")),
+        ).toBe(true);
+
+        // 作废行的退款号已经发到过网关：不能当作新的手工退款再登记
+        expect(
+          await repo.registerExternalRefund({
+            ledgerEntryId: entry.id,
+            jobId: "job-void-register",
+            paymentIntentId: "pi_void_register",
+            amount: 12_345,
+            refundId: "re_void_failed",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: VOID_AT,
+          }),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+
+        // 新退款号登记成功（冲突映射走部分唯一索引；审计表写了的观察
+        // 同网关外退款登记用例：同一退款号再登记别的分录被拒）
+        expect(
+          await repo.registerExternalRefund({
+            ledgerEntryId: entry.id,
+            jobId: "job-void-register",
+            paymentIntentId: "pi_void_register",
+            amount: 12_345,
+            refundId: "re_void_manual",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: VOID_AT,
+          }),
+        ).toEqual({ ok: true });
+        expect(await repo.listGatewayRefunds()).toEqual([
+          {
+            ledgerEntryId: entry.id,
+            jobId: "job-void-register",
+            paymentIntentId: "pi_void_register",
+            amount: 12_345,
+            reference: "re_void_manual",
+            createdAt: VOID_AT,
+          },
+        ]);
+
+        // 分录现在有了未作废行：再登记按 alreadyRecorded 拒
+        expect(
+          await repo.registerExternalRefund({
+            ledgerEntryId: entry.id,
+            jobId: "job-void-register",
+            paymentIntentId: "pi_void_register",
+            amount: 12_345,
+            refundId: "re_void_manual_2",
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: VOID_AT,
+          }),
+        ).toEqual({ ok: false, reason: "alreadyRecorded" });
+      });
+
+      // #2355 代理验收补充：拆分登记的「原路径已整条退过」同样只看未作废
+      // 的行（Fake 作废即移出 Map，PG 查询带 voided_at is null），作废前
+      // 被挡、作废后同一分录能登记 part。
+      it("registerExternalRefundPart 作废前按 alreadyRecorded 拒、作废后同一分录能登记，作废过的退款号仍算已用过（#2355 代理验收补充）", async () => {
+        const entry = await refundEntry("job-void-part");
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: "job-void-part",
+          paymentIntentId: "pi_void_part",
+          amount: 12_345,
+          reference: "re_void_part_old",
+          createdAt: OLD_RECORDED_AT,
+        });
+        const part = (refundId: string) =>
+          repo.registerExternalRefundPart({
+            ledgerEntryId: entry.id,
+            jobId: "job-void-part",
+            paymentIntentId: "pi_void_part",
+            amount: 2_000,
+            refundId,
+            reason: "Refunded in Stripe dashboard",
+            operatorId: "operator-1",
+            at: VOID_AT,
+          });
+
+        expect(await part("re_void_part_before")).toEqual({
+          ok: false,
+          reason: "alreadyRecorded",
+        });
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_void_part_old")),
+        ).toBe(true);
+        // 作废行的退款号发到过网关：不能当作新的手工 part 再登记
+        expect(await part("re_void_part_old")).toEqual({
+          ok: false,
+          reason: "duplicateRefundId",
+        });
+        expect(await part("re_void_part_after")).toEqual({ ok: true });
+        expect(await repo.listGatewayRefundParts(["job-void-part"])).toEqual([
+          {
+            ledgerEntryId: entry.id,
+            jobId: "job-void-part",
+            paymentIntentId: "pi_void_part",
+            amount: 2_000,
+            reference: "re_void_part_after",
+            createdAt: VOID_AT,
+          },
+        ]);
+      });
+
+      it("listGatewayRefundOutcomes 的差额记录不受作废影响：同一分录退款作废、差额保留", async () => {
+        const jobId = await paidJob(1, "pi_void_shortfall");
+        const entry = await refundEntry(jobId);
+        // 封顶后部分退款（#1036）：退款 5_000、差额 7_345
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_void_shortfall",
+          amount: 5_000,
+          reference: "re_void_shortfall",
+          createdAt: OLD_RECORDED_AT,
+        });
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_void_shortfall",
+          entryAmount: 12_345,
+          refundedAmount: 5_000,
+          shortfall: 7_345,
+        });
+
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_void_shortfall")),
+        ).toBe(true);
+
+        // 退款行作废后不计，差额记录原样（差额表的作废是下一张子票）
+        expect(await repo.listGatewayRefundOutcomes([jobId])).toEqual({
+          refunds: [],
+          shortfalls: [
+            {
+              ledgerEntryId: entry.id,
+              jobId,
+              paymentIntentId: "pi_void_shortfall",
+              entryAmount: 12_345,
+              refundedAmount: 5_000,
+              shortfall: 7_345,
+            },
+          ],
+        });
+      });
     });
 
     // #1014：退款派发每轮的输入改为按条件查（listPendingRefundEntries），
@@ -7904,6 +8355,7 @@ export function repositoryContract(
             paymentIntentId: "pi_test_1",
             amount: 12_345,
             reference: "re_manual_1",
+            createdAt: REGISTERED_AT,
           },
         ]);
         expect(await repo.listGatewayRefundEntryIds()).toEqual(
@@ -7940,6 +8392,7 @@ export function repositoryContract(
               paymentIntentId: "pi_test_1",
               amount: 12_000,
               reference: "re_manual_1",
+              createdAt: REGISTERED_AT,
             },
           ],
           shortfalls: [

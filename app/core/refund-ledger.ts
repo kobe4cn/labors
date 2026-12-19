@@ -15,6 +15,9 @@ import type { GatewayRefundEventRecord } from "./ports";
  *   reference 的事件——平台发起或已登记的退款后来失败了，钱回到了
  *   PaymentIntent 上。落库记录本身不删，派发规则照旧按它跳过那条分录
  *   （人的决定：refund.failed 回扣、不自动重新派发）。
+ * - 已作废的落库退款（gateway_refunds.voided_at 非空，#2342）不算落库
+ *   记录：金额不计入，退款号也不在 isRecordedReference 的集合里，它的
+ *   failed 事件既不加也不减；分录回到待派发，重新派发写出的新行照常计入。
  *
  * origin 为 platform、状态正常的事件一律不计：它的钱已经在落库记录里；
  * webhook 可能比 recordGatewayRefund 先到，按 origin 判断就不会重复计。
