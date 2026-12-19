@@ -19,6 +19,7 @@ import {
   redirect,
   useActionData,
   useLoaderData,
+  type ShouldRevalidateFunctionArgs,
 } from "react-router";
 
 import type { Route } from "./+types/requester.workers";
@@ -129,6 +130,19 @@ export async function action({ request }: Route.ActionArgs) {
   }
   await commands.unmarkWorker(workerId);
   return redirect("/requester/workers");
+}
+
+// action 返回 409（页面过期）时 React Router 默认不重跑 loader：名单还停
+// 在旧行，提示却说「查看刷新后的名单」，再点仍是 409。409 时强制重读（写法
+// 同 operator.workers.tsx，#2314 代理验收）。
+export function shouldRevalidate({
+  actionStatus,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (actionStatus === 409) {
+    return true;
+  }
+  return defaultShouldRevalidate;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {

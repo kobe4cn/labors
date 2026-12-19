@@ -830,3 +830,20 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
     });
   });
 });
+
+describe("/requester/workers shouldRevalidate：409 时强制重读名单（#2314 代理验收）", () => {
+  it("409（页面过期）重跑 loader，其余按默认", () => {
+    const base = {
+      defaultShouldRevalidate: false,
+    } as Parameters<typeof route.shouldRevalidate>[0];
+    expect(route.shouldRevalidate({ ...base, actionStatus: 409 })).toBe(true);
+    expect(route.shouldRevalidate({ ...base, actionStatus: 404 })).toBe(false);
+    expect(
+      route.shouldRevalidate({
+        ...base,
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(true);
+  });
+});
