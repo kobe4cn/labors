@@ -292,6 +292,42 @@ export function formErrorMessage(
   }
 }
 
+/** 提交结果（服务端校验失败）的三处错误文案：退款号字段、原因字段、
+ * 表单级，各按 result.field 落位，amountMismatch 按 path 选口径（#2309）。
+ * 抽成导出纯函数：仓库没有 jsdom，RegistrationForm 里的 useFetcher 没法
+ * 静态渲染，组件层直接断言「文案按所选分录 path 选择」这件事。 */
+export function registrationFormErrors(
+  result: RefundRegistrationFormResult | undefined,
+  path: EntryRow["path"],
+  lang: "en" | "zh-CN",
+): {
+  refundIdError: string | undefined;
+  reasonError: string | undefined;
+  formError: string | undefined;
+} {
+  if (result === undefined) {
+    return {
+      refundIdError: undefined,
+      reasonError: undefined,
+      formError: undefined,
+    };
+  }
+  return {
+    refundIdError:
+      result.field === "refundId"
+        ? formErrorMessage(lang, result.error, path)
+        : undefined,
+    reasonError:
+      result.field === "reason"
+        ? reasonErrorMessage(lang, result.error)
+        : undefined,
+    formError:
+      result.field === undefined
+        ? formErrorMessage(lang, result.error, path)
+        : undefined,
+  };
+}
+
 /** 一条待登记分录：时间展示串在服务端拼好，金额仍是 cents。source 是
  * 分录的出资来源（工单价格 / 平台服务费），摘要按它显示本地化标签。 */
 export type EntryRow = {
@@ -327,6 +363,27 @@ function SplitAmounts({ entry, lang }: { entry: EntryRow; lang: "en" | "zh-CN" }
         </dd>
       </div>
     </dl>
+  );
+}
+
+/** 表单里的分录摘要一行：来源标签、金额，拆分路径附已登记 / 剩余
+ * （#2309，复用表格金额格的 SplitAmounts）。抽成导出的展示组件：静态
+ * 渲染测试能直接断言「已登记 / 剩余只在拆分分录出现」这件事。 */
+export function RegistrationFormSummary({
+  entry,
+  lang,
+}: {
+  entry: EntryRow;
+  lang: "en" | "zh-CN";
+}) {
+  return (
+    <div className="flex items-baseline justify-between gap-4 text-sm">
+      <span className="min-w-0">{sourceLabel(entry.source, lang)}</span>
+      <span className="shrink-0 text-right tabular-nums">
+        <Money cents={entry.amount} lang={lang} />
+        <SplitAmounts entry={entry} lang={lang} />
+      </span>
+    </div>
   );
 }
 
@@ -371,19 +428,9 @@ function RegistrationForm({
   >(undefined);
   const submitting = fetcher.state !== "idle";
   const result = formResultOf(fetcher.data);
-  const refundIdError =
-    result !== undefined && result.field === "refundId"
-      ? formErrorMessage(lang, result.error, entry.path)
-      : undefined;
-  const serverReasonError =
-    result !== undefined && result.field === "reason"
-      ? reasonErrorMessage(lang, result.error)
-      : undefined;
+  const { refundIdError, reasonError: serverReasonError, formError } =
+    registrationFormErrors(result, entry.path, lang);
   const reasonError = serverReasonError ?? clientReasonError;
-  const formError =
-    result !== undefined && result.field === undefined
-      ? formErrorMessage(lang, result.error, entry.path)
-      : undefined;
   // fetcher.data 初始为 undefined，成功是 null：idle + null 即成功。
   // 成功后 loader 重验证：原路径这条分录从列表里消失；拆分路径没登满时
   // 还在列表里，但父组件照样关掉表单（#2309）——selected 是提交前的快照，
@@ -422,13 +469,7 @@ function RegistrationForm({
       >
         <input type="hidden" name="ledgerEntryId" value={entry.id} />
         {formError ? <Alert tone="destructive">{formError}</Alert> : null}
-        <div className="flex items-baseline justify-between gap-4 text-sm">
-          <span className="min-w-0">{sourceLabel(entry.source, lang)}</span>
-          <span className="shrink-0 text-right tabular-nums">
-            <Money cents={entry.amount} lang={lang} />
-            <SplitAmounts entry={entry} lang={lang} />
-          </span>
-        </div>
+        <RegistrationFormSummary entry={entry} lang={lang} />
         <Field
           label={t(lang, "operator.refundRegistration.form.refundId")}
           error={refundIdError}

@@ -13,6 +13,8 @@ import {
   default as OperatorRefundRegistrationPage,
   formErrorMessage,
   RegistrationConfirmDetails,
+  RegistrationFormSummary,
+  registrationFormErrors,
   RegistrationTable,
   type EntryRow,
 } from "./operator.jobs.$jobId.refunds";
@@ -177,7 +179,7 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
       "A regular entry is refunded once on the first payment, and the refund amount must equal the entry amount.",
     );
     expect(hint).toContain(
-      "each refund must equal the smaller of what that payment could still refund at the time and the entry&#x27;s remaining amount, so the payment you register first changes the amount owed on the next one.",
+      "each refund must equal the smaller of the amount that payment could still refund at registration time and the entry&#x27;s remaining amount, so the payment you register first changes the amount owed on the next one.",
     );
     expect(hint).not.toContain("must equal the entry amount exactly");
   });
@@ -186,9 +188,10 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     const hints = statusTexts(render({ lang: "zh-CN" }));
     expect(hints).toHaveLength(1);
     const hint = hints[0]!;
-    expect(hint).toContain("普通分录一次退在首次付款上，退款金额必须与分录金额完全相等。");
+    expect(hint).toContain("普通分录一次退在首次付款上，退款金额必须与分录金额相等。");
+    expect(hint).not.toContain("完全相等");
     expect(hint).toContain(
-      "每笔应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+      "每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
     );
     expect(hint).not.toContain("一条分录对应一笔退款");
   });
@@ -257,17 +260,92 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
   // #2309：core 的 amountMismatch 只有 code，页面按所选分录的 path 选文案。
   it("amountMismatch：拆分分录用拆分口径的文案，原路径保留「必须等于分录金额」（en / zh-CN）", () => {
     expect(formErrorMessage("en", "amountMismatch", "split")).toBe(
-      "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.",
+      "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.",
     );
     expect(formErrorMessage("en", "amountMismatch", "original")).toBe(
       "The refund amount must equal the selected entry amount exactly.",
     );
     expect(formErrorMessage("zh-CN", "amountMismatch", "split")).toBe(
-      "拆分登记的分录，每笔退款应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
+      "拆分登记的分录，每笔退款应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
     );
     expect(formErrorMessage("zh-CN", "amountMismatch", "original")).toBe(
       "退款金额必须等于所选分录的金额。",
     );
+  });
+
+  // #2320：文案按所选分录 path 选这件事之前只有 e2e 抓得到，补组件层
+  // 断言（比对完整固定文案，不用 toContain）。amountMismatch 实际返回
+  // 时挂在退款号字段下。
+  it("registrationFormErrors：amountMismatch 挂在退款号字段下，path=split 时退款号错误是拆分口径的完整文案（en / zh-CN）", () => {
+    const en = registrationFormErrors(
+      { error: "amountMismatch", field: "refundId" },
+      "split",
+      "en",
+    );
+    expect(en.refundIdError).toBe(
+      "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.",
+    );
+    expect(en.reasonError).toBeUndefined();
+    expect(en.formError).toBeUndefined();
+    const zh = registrationFormErrors(
+      { error: "amountMismatch", field: "refundId" },
+      "split",
+      "zh-CN",
+    );
+    expect(zh.refundIdError).toBe(
+      "拆分登记的分录，每笔退款应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
+    );
+  });
+
+  it("registrationFormErrors：同一个 amountMismatch 结果，path=original 时退款号错误是原路径的完整文案（en / zh-CN）", () => {
+    const en = registrationFormErrors(
+      { error: "amountMismatch", field: "refundId" },
+      "original",
+      "en",
+    );
+    expect(en.refundIdError).toBe(
+      "The refund amount must equal the selected entry amount exactly.",
+    );
+    expect(en.reasonError).toBeUndefined();
+    expect(en.formError).toBeUndefined();
+    const zh = registrationFormErrors(
+      { error: "amountMismatch", field: "refundId" },
+      "original",
+      "zh-CN",
+    );
+    expect(zh.refundIdError).toBe("退款金额必须等于所选分录的金额。");
+  });
+
+  // #2320：表单摘要的已登记 / 剩余金额按所选分录 path 选择，补组件层
+  // 断言（之前只有 e2e 抓得到）。
+  it("RegistrationFormSummary：拆分分录显示已登记 / 剩余各恰好 1 个，金额正确（en / zh-CN）", () => {
+    const en = renderToStaticMarkup(
+      <RegistrationFormSummary entry={SPLIT_ENTRY} lang="en" />,
+    );
+    expect(dtCount(en, "Registered")).toBe(1);
+    expect(dtCount(en, "Remaining")).toBe(1);
+    expect(ddAfter(en, "Registered")).toBe("NZ$52.80");
+    expect(ddAfter(en, "Remaining")).toBe("NZ$97.20");
+    const zh = renderToStaticMarkup(
+      <RegistrationFormSummary entry={SPLIT_ENTRY} lang="zh-CN" />,
+    );
+    expect(dtCount(zh, "已登记")).toBe(1);
+    expect(dtCount(zh, "剩余")).toBe(1);
+    expect(ddAfter(zh, "已登记")).toBe("NZ$52.80");
+    expect(ddAfter(zh, "剩余")).toBe("NZ$97.20");
+  });
+
+  it("RegistrationFormSummary：原路径分录的摘要存在且唯一，但没有已登记 / 剩余", () => {
+    const html = renderToStaticMarkup(
+      <RegistrationFormSummary entry={ENTRIES[0]!} lang="en" />,
+    );
+    // 摘要容器存在且唯一（来源标签与金额都在），否定断言才不是空过。
+    expect(html.match(/<div class="flex items-baseline justify-between gap-4 text-sm">/g))
+      .toHaveLength(1);
+    expect(html).toContain("Job price");
+    expect(html).toContain("$100.00");
+    expect(dtCount(html, "Registered")).toBe(0);
+    expect(dtCount(html, "Remaining")).toBe(0);
   });
 
   it("busy=true：表格里每个「登记退款」按钮都禁用（#2196）", () => {
@@ -307,5 +385,36 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     expect(html).toContain("No refund entries to register");
     expect(buttonTagsByName(html, "Register refund")).toHaveLength(0);
     expect(html).not.toContain("Refund Secured Amount");
+  });
+
+  // #2320：空状态不再说「每条分录都已有网关记录」——拆分登记的分录是
+  // 登满才算完，两种口径下都成立的说法是「已登记完」。
+  it("空状态说明按拆分口径改准：已登记完，不再说都已有网关记录（en / zh-CN）", () => {
+    const en = render({ entries: [] });
+    expect(en).toContain(
+      "Every refund entry of this job has been registered in full.",
+    );
+    expect(en).not.toContain("already has a gateway record");
+    const zh = render({ lang: "zh-CN", entries: [] });
+    expect(zh).toContain("本工单的每条退款分录都已登记完。");
+    expect(zh).not.toContain("都已有网关记录");
+  });
+
+  // #2320：paymentNotOfJob / entryNotRegistrable 不再只对原路径成立
+  // （拆分路径可登在已生效的补付上；拆分分录登满也算不可登），比对完整
+  // 固定文案。
+  it("paymentNotOfJob 与 entryNotRegistrable 的文案按拆分路径口径（en / zh-CN 完整文案）", () => {
+    expect(formErrorMessage("en", "paymentNotOfJob", "original")).toBe(
+      "This refund is not on a payment this entry can be registered against: a regular entry registers on the job's first payment, a split entry on the first payment or a top-up that has taken effect.",
+    );
+    expect(formErrorMessage("zh-CN", "paymentNotOfJob", "original")).toBe(
+      "这笔退款不在本分录可登记的收款上：普通分录登在本工单的首次付款上，拆分登记的分录登在首次付款或已生效的补付上。",
+    );
+    expect(formErrorMessage("en", "entryNotRegistrable", "split")).toBe(
+      "This entry already has a gateway record, has already been registered in full, or no longer exists. Refresh the list.",
+    );
+    expect(formErrorMessage("zh-CN", "entryNotRegistrable", "split")).toBe(
+      "这条分录已有网关记录、已登记完或已不存在。请刷新列表。",
+    );
   });
 });

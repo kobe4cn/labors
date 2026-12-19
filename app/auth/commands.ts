@@ -3,8 +3,9 @@
 // - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
 //   输入里即使夹带 requesterId / publishedBy 也会被覆盖），不信任表单。
 // - 角色映射：requester → publishJob（可选以 Organization 名义）/ accept /
-//   changeJobPrice（可选以 Organization 名义，#390）/ cancelJob（可选以
-//   Organization 名义，#389）/ reject（可选以 Organization 名义）/
+//   changeJobPrice（可选以 Organization 名义，#390）/ abandonTopUp（#2293，
+//   放弃自己单上 pending 的补付，可选以 Organization 名义）/ cancelJob
+//   （可选以 Organization 名义，#389）/ reject（可选以 Organization 名义）/
 //   rateWorker（#590，给自己已可评 Assignment 的 Worker 打 1–5 分，可选
 //   以 Organization 名义）/
 //   approveVariation / rejectVariation（#401，批准 / 拒绝自己单上待批准
@@ -322,6 +323,15 @@ export interface Commands {
     newPrice: Cents,
     opts?: OnBehalfOfOpts,
   ): Promise<ChangeJobPriceResult>;
+  /**
+   * Requester 放弃自己 Job 上 pending 的补付（#2293，ADR 0018）：取消
+   * PaymentIntent、Top-up 转 void，价格与账本不变；放弃之后再到账的钱由
+   * confirmTopUp 退回，放弃后可以再加价。取消时 PI 已扣款成功（Requester
+   * 正在付款的竞态）core 抛的 TopUpAlreadyPaidError 原样上抛；没有
+   * pending 的补付或不是这张 Job 的 Requester 时 core 拒绝，同样原样
+   * 上抛。onBehalfOf 时以 Organization 名义（同上）。
+   */
+  abandonTopUp(jobId: string, opts?: OnBehalfOfOpts): Promise<void>;
   /**
    * Requester 在 Grab 前取消自己的 Job（#389）：整单退款记账；
    * onBehalfOf 时以 Organization 名义（同上）。
@@ -1538,6 +1548,10 @@ export function commandsFor(
         }
         throw error;
       }
+    },
+    async abandonTopUp(jobId, opts) {
+      denyIfNot("requester");
+      return marketplace.abandonTopUp(await requesterIdFor(opts), jobId);
     },
     async cancelJob(jobId, opts) {
       denyIfNot("requester");

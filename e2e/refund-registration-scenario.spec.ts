@@ -24,6 +24,7 @@ import {
   publishE2eJob,
 } from "./support/flow";
 import { registerStubRefund, stubRequests } from "./support/external-api-stub";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
 
@@ -354,7 +355,7 @@ test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 
   await expect(ddAfter(dialog, "Remaining")).toHaveText(nzd(priceEntry.amount));
   await confirm.click();
   const mismatch = page.getByText(
-    "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.",
+    "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.",
     { exact: true },
   );
   await expect(mismatch).toHaveCount(1);
@@ -418,4 +419,40 @@ test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 
     ]),
   );
   expect(parts).toHaveLength(2);
+
+  // #2320：没有待登记分录的 Job（付款后未取消，账本里没有退款分录），
+  // 登记页空状态说明按「登记完」口径——原路径有网关记录、拆分登满都算。
+  const settled = await publishE2eJob(
+    "requester-1",
+    "E2E refund registration empty job",
+  );
+  await page.goto(`/operator/jobs/${settled.id}/refunds`);
+  await expect(page.getByText("No refund entries to register")).toHaveCount(1);
+  await expect(
+    page.getByText(
+      "Every refund entry of this job has been registered in full.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(page.getByText("already has a gateway record")).toHaveCount(0);
+
+  // zh-CN 顶部说明：普通分录那句不含「完全」，拆分口径写明「登记时该笔
+  // 付款还能退的金额」；空状态说明同步。看完切回 en。
+  await switchLang(page, "zh-CN", `/operator/jobs/${settled.id}/refunds`);
+  const zhHint = page.getByText(
+    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额必须与分录金额相等。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+    { exact: true },
+  );
+  await expect(zhHint).toHaveCount(1);
+  await expect(zhHint).toBeVisible();
+  await expect(zhHint).not.toContainText("完全");
+  await expect(
+    page.getByText("本工单的每条退款分录都已登记完。", { exact: true }),
+  ).toBeVisible();
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2320-empty-desktop-zh-CN.png",
+  );
+  await switchLang(page, "en", `/operator/jobs/${settled.id}/refunds`);
+  await expect(page.getByText("No refund entries to register")).toHaveCount(1);
 });

@@ -165,6 +165,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "照片只支持 JPEG、PNG 或 WebP 格式。",
   "requester.postJob.error.photoEmpty": "这张照片是空的。",
   "requester.postJob.error.photoTooLarge": "单张照片不能超过 10 MB。",
+  // 照片错误回到主表单时的补充提示（#2301）：照片控件在确认步骤，400
+  // 回来后已选照片已丢失，告诉用户回确认步骤重选。
+  "requester.postJob.error.photosRetake":
+    "照片在确认步骤选择——请回到确认步骤重新选择照片。",
   // Price Guide 区间与偏低提示（#395）：金额与百分比在代码里拼在前后半句之间。
   "requester.postJob.priceGuide.rangePrefix": "建议价格区间：",
   "requester.postJob.priceGuide.belowPrefix": "这一价格比建议区间下限低 ",
@@ -174,6 +178,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.review.belowTitle": "价格低于建议区间",
   "requester.postJob.review.publish": "仍按此价发布",
   "requester.postJob.review.edit": "返回修改价格",
+  // 照片控件（#2301，#1492 评论 Q4/Q5）：随发布那次请求一起提交；Q5 只是
+  // 提示不拍门牌等可定位内容，服务端不识别照片内容。
+  "requester.postJob.review.photos.label": "照片（选填，最多 5 张）",
+  "requester.postJob.review.photos.help":
+    "不要拍门牌等能定位到精确地址的内容。",
   // 预计公开时间（#396）：开放阶段（#15）实现前发布即公开。
   "requester.postJob.publicAt.label": "预计公开时间",
   "requester.postJob.publicAt.immediate": "发布后立即公开",
