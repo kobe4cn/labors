@@ -5530,6 +5530,58 @@ test.describe.serial("主链路", () => {
     await expect(page.locator("tbody tr")).toHaveCount(0);
   });
 
+  // #2307（#2261 拆 3b，票面 Browser check）：名单页按 jobId 撤销。上一条
+  // 收尾已把标记清零：在主单详情页拉黑 worker-1，名单页出现一行 Block、
+  // 行内有 Remove 按钮，表单只带 jobId（不带 workerId，#739）；点 Remove
+  // 后回到 /requester/workers、这一行消失、显示空状态；详情页的标记按钮
+  // 回来（标记确实删了）。整场结束时标记清零，不影响后面的步骤。
+  test("requester-1 名单页撤销：拉黑接单 Worker 后在名单页点 Remove，行消失回到空状态（#2307）", async () => {
+    const page = requesterPage!;
+    await page.goto(`/requester/jobs/${jobId}`);
+    await page.getByRole("button", { name: "Block this worker" }).click();
+    await expect(page.getByText("Blocked", { exact: true })).toBeVisible();
+
+    try {
+      await page.goto("/requester/workers");
+      const rows = page.locator("tbody tr");
+      await expect(rows).toHaveCount(1);
+      const row = rows.first();
+      await expect(row.locator("td").first()).toHaveText("Block");
+      const remove = row.getByRole("button", { name: "Remove" });
+      await expect(remove).toBeVisible();
+      // 表单只提交一个 hidden 的 jobId，值是这一行的 Job。
+      const fields = await row
+        .locator("form input")
+        .evaluateAll((inputs) =>
+          inputs.map((i) => [
+            (i as HTMLInputElement).name,
+            (i as HTMLInputElement).value,
+          ]),
+        );
+      expect(fields).toEqual([["jobId", jobId]]);
+
+      await remove.click();
+      await expect(page).toHaveURL("/requester/workers");
+      await expect(
+        page.getByText("You have not marked any workers yet."),
+      ).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(0);
+    } finally {
+      // 失败时也把标记清零：已撤销则详情页直接是两个标记按钮。
+      await page.goto(`/requester/jobs/${jobId}`);
+      const removeOnDetail = page.getByRole("button", { name: "Remove" });
+      if ((await removeOnDetail.count()) > 0) {
+        await removeOnDetail.click();
+      }
+    }
+    await expect(
+      page.getByRole("button", { name: "Block this worker" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Favorite this worker" }),
+    ).toBeVisible();
+  });
+
   // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，
   // 卡片链接到 Assignment 详情；此时还没验收，「已完成」是空状态。
   // 同名单按卡片链接的 href 区分（同上）。
