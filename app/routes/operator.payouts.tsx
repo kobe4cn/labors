@@ -675,7 +675,9 @@ export function PayoutDrawerLines({
     {
       key: "workerName",
       header: t(lang, "operator.payouts.drawer.column.worker"),
-      render: (line) => <span className="whitespace-nowrap">{line.workerName}</span>,
+      render: (line) => (
+        <span className="whitespace-nowrap">{line.workerName}</span>
+      ),
     },
     {
       key: "amount",
