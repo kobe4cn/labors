@@ -379,8 +379,9 @@ export default {
   "requester.jobDetail.variation.capExceeded":
     "Approving this variation would make the total of approved variations, including this one, exceed the job price. You can reject it instead.",
   // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
-  // 拼（t 不支持插值，写法同验收的 payPrefix）；全退要写明 Service Fee
-  // 不退（#22 决定 1A），三条都注明裁决为终局（GLOSSARY「Dispute」）。
+  // 拼（t 不支持插值，写法同验收的 payPrefix）；全退和拆分都写明
+  // Service Fee 不退（ADR 0004：Grab 之后 Service Fee 一律不退），三条
+  // 都注明裁决为终局（GLOSSARY「Dispute」）。
   "requester.jobDetail.dispute.title": "Dispute",
   "requester.jobDetail.dispute.awaitingOperator":
     "Waiting for the Operator's decision",
@@ -395,7 +396,8 @@ export default {
     ", Service Fee not refunded).",
   "requester.jobDetail.dispute.resolved.splitPrefix":
     "the amount was split (refunded to you ",
-  "requester.jobDetail.dispute.resolved.splitSuffix": ").",
+  "requester.jobDetail.dispute.resolved.splitSuffix":
+    ", Service Fee not refunded).",
   "requester.jobDetail.dispute.final": "This decision is final.",
   // Rework 后 Worker 再交证据时，验收区里「确认」之外的另一个操作。
   "requester.jobDetail.dispute.escalate": "Refer to the Operator",
