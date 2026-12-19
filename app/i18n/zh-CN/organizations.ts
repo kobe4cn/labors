@@ -31,8 +31,11 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.members.column.member": "成员",
   "organizations.members.column.phone": "手机号",
   "organizations.members.column.role": "角色",
+  "organizations.members.column.actions": "操作",
   "organizations.members.noDisplayName": "未设置名称",
   "organizations.members.empty": "这个 Organization 还没有成员",
+  "organizations.members.remove": "移除",
+  "organizations.members.removing": "移除中…",
   "organizations.members.add.heading": "添加成员",
   "organizations.members.field.phone": "手机号",
   "organizations.members.field.phoneHelp":
@@ -40,9 +43,12 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.members.submit": "添加成员",
   "organizations.members.submitting": "添加中…",
   "organizations.members.added": "已添加成员",
+  "organizations.members.removed": "已移除成员",
   "organizations.members.error.alreadyMember": "该手机号已是成员",
   "organizations.members.error.addFailed":
     "未能添加成员：请确认手机号已注册、对方是发单方，且还不是这个 Organization 的成员。",
+  "organizations.members.error.lastAdmin": "不能移除最后一个管理员",
+  "organizations.members.error.removeFailed": "未能移除该成员。",
   "organizations.new.metaTitle": "注册 Organization · Labors",
   "organizations.new.title": "注册 Organization",
   "organizations.new.description":

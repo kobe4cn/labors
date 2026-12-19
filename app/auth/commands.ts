@@ -601,8 +601,12 @@ export interface Commands {
    * 不存在与无权；查库次数固定，不随成员数增长。
    */
   listOrganizationMembers(orgId: string): Promise<OrganizationMemberView[]>;
-  /** 管理员移除 Member（不能移除最后一个管理员）。 */
-  removeOrganizationMember(orgId: string, userId: string): Promise<void>;
+  /**
+   * 管理员移除 Member（不能移除最后一个管理员，#2180）。userId 是表单值
+   *（不可信，写法同 addOrganizationMember 的 phone）：isPlausibleUserId
+   * 在命令层挡下非字符串与形状非法的值（403），不会到达仓库。
+   */
+  removeOrganizationMember(orgId: string, userId: unknown): Promise<void>;
   /**
    * 管理员授权 Member 使用 Organization 的共享付款方式并设单张上限
    *（#865，ADR 0010）：limitCents 是表单值（不可信字符串），非法

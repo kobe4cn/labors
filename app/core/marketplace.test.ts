@@ -69,6 +69,16 @@ import { VariationRejectedError } from "./variation-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
 import type { PhotoUpload } from "./marketplace/context";
 import { MAX_PHOTOS } from "./photo-limits";
+import { MAX_JOB_PHOTO_BYTES, type JobPhotoRejectedCode } from "./job-photos";
+import {
+  GIF_BYTES,
+  HTML_BYTES,
+  JPEG_BYTES,
+  PNG_BYTES,
+  WEBP_BYTES,
+  concat,
+  isobmffBytes,
+} from "../test/photo-bytes";
 import { DEFAULT_TIER_RULES, tierForWorker, type TierMemo } from "./tier";
 import { VARIATION_RESPONSE_WINDOW_MS } from "./variation";
 import { computeOpenPhases } from "./open-phase";
@@ -90,6 +100,7 @@ import type {
   WorkerProfile,
 } from "./ports";
 import { CategoryNotFoundError, RefundAlreadyCompletedError } from "./ports";
+import { JOB_PHOTO_LIMIT } from "./ports/job";
 import {
   allMaliciousStrings,
   controlChars,
@@ -2777,6 +2788,251 @@ describe("publishJob 拒绝 0 元价格（#1436）", () => {
     expect(job.status).toBe("open");
     expect(payments.paymentIntents).toHaveLength(1);
     expect(await repo.listJobs()).toHaveLength(1);
+  });
+});
+
+describe("publishJob 的照片（#2300）", () => {
+  // publishJob 接受可选的 photos（0–5 张 PhotoUpload）：validateJobPhotos
+  //（app/core/job-photos.ts）在任何写入之前按字节魔数整批校验，不合法
+  // 整单拒绝；Job 落库、重复令牌检查都通过之后按提交顺序 put 进
+  // PhotoStore、再 saveJobPhotoRefs 记到 Job 上（#2300 拍板 A：写照片
+  // 失败只记日志不抛，口径同开放阶段的降级）。发布页的文件控件在下一
+  // 张子票，这里直接调命令。字节样本与魔数识别的测试共用
+  // （app/test/photo-bytes.ts）。
+
+  /** 照片被拒的公共断言（照 expectZeroPriceRejected）：整单拒绝、零痕迹。 */
+  // photos 在运行时是未校验的外部输入，恶意形状（数字、字符串）也要能
+  // 传进来断言拒绝，所以放宽成 unknown——与 validateJobPhotos 的口径一致。
+  async function expectPhotosRejected(
+    input: Omit<PublishJobInput, "photos"> & { photos?: unknown },
+    code: JobPhotoRejectedCode,
+  ) {
+    const { repo, payments, photos, marketplace } = await setup({
+      instantPayment: false,
+    });
+    const getCategory = vi.spyOn(repo, "getCategory");
+    // 恶意形状是运行时才会出现的输入，静态类型挡不住它（HTTP 直通），
+    // 这里显式放宽回 PublishJobInput 交给核心的运行时校验。
+    const error = await marketplace.publishJob(input as PublishJobInput).then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    if (!isPublishJobRejectedError(error)) {
+      throw new Error(`expected PublishJobRejectedError, got ${String(error)}`);
+    }
+    expect(error.field).toBe("photos");
+    expect(error.code).toBe(code);
+    // 整单拒绝：不建 Job、不建 PaymentIntent、不写 PhotoStore、账本不动。
+    expect(await repo.listJobs()).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
+    expect(photos.puts).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    // 校验在一切之前：连 Category 都不查。
+    expect(getCategory).not.toHaveBeenCalled();
+  }
+
+  it("不带 photos：照常发布，不 put、不调 saveJobPhotoRefs", async () => {
+    const { repo, photos, marketplace } = await setup();
+    const saveJobPhotoRefs = vi.spyOn(repo, "saveJobPhotoRefs");
+    const job = await marketplace.publishJob(publishInput("r1"));
+    expect(job.status).toBe("open");
+    expect(photos.puts).toEqual([]);
+    expect(await repo.listJobPhotoRefs(job.id)).toEqual([]);
+    expect(saveJobPhotoRefs).not.toHaveBeenCalled();
+  });
+
+  it("photos 空数组：同不带 photos", async () => {
+    const { repo, photos, marketplace } = await setup();
+    const saveJobPhotoRefs = vi.spyOn(repo, "saveJobPhotoRefs");
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      photos: [],
+    });
+    expect(job.status).toBe("open");
+    expect(photos.puts).toEqual([]);
+    expect(await repo.listJobPhotoRefs(job.id)).toEqual([]);
+    expect(saveJobPhotoRefs).not.toHaveBeenCalled();
+  });
+
+  it("带 3 张合法照片（JPEG / PNG / WebP）：按提交顺序 put，contentType 用嗅探出的类型，refs 顺序一致", async () => {
+    const { repo, photos, marketplace } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      photos: [JPEG_BYTES, PNG_BYTES, WEBP_BYTES],
+    });
+    expect(job.status).toBe("open");
+    expect(photos.puts.map((put) => put.contentType)).toEqual([
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+    ]);
+    expect(await repo.listJobPhotoRefs(job.id)).toEqual(
+      photos.puts.map((put) => put.ref),
+    );
+  });
+
+  it(`带 5 张（JOB_PHOTO_LIMIT）合法照片：照常发布，refs 全记上`, async () => {
+    const { repo, photos, marketplace } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      photos: [JPEG_BYTES, PNG_BYTES, WEBP_BYTES, JPEG_BYTES, PNG_BYTES],
+    });
+    expect(job.status).toBe("open");
+    expect(photos.puts).toHaveLength(5);
+    expect(await repo.listJobPhotoRefs(job.id)).toHaveLength(5);
+  });
+
+  it(`6 张（超过 JOB_PHOTO_LIMIT）：抛 tooManyPhotos，不建单、不建 PaymentIntent、不写 PhotoStore`, () =>
+    expectPhotosRejected(
+      {
+        ...publishInput("r1"),
+        photos: Array.from({ length: JOB_PHOTO_LIMIT + 1 }, () => JPEG_BYTES),
+      },
+      "tooManyPhotos",
+    ));
+
+  it("HEIC 字节 + contentType 谎报 image/jpeg：抛 photoTypeInvalid，不写 PhotoStore", () =>
+    expectPhotosRejected(
+      {
+        ...publishInput("r1"),
+        photos: [{ data: isobmffBytes("heic"), contentType: "image/jpeg" }],
+      },
+      "photoTypeInvalid",
+    ));
+
+  it("GIF 字节：抛 photoTypeInvalid", () =>
+    expectPhotosRejected(
+      { ...publishInput("r1"), photos: [GIF_BYTES] },
+      "photoTypeInvalid",
+    ));
+
+  it("HTML 页面字节：抛 photoTypeInvalid", () =>
+    expectPhotosRejected(
+      { ...publishInput("r1"), photos: [HTML_BYTES] },
+      "photoTypeInvalid",
+    ));
+
+  it("0 字节：抛 photoEmpty", () =>
+    expectPhotosRejected(
+      { ...publishInput("r1"), photos: [new Uint8Array(0)] },
+      "photoEmpty",
+    ));
+
+  it("超过 10MB：抛 photoTooLarge", () =>
+    expectPhotosRejected(
+      {
+        ...publishInput("r1"),
+        photos: [
+          concat(JPEG_BYTES, new Uint8Array(MAX_JOB_PHOTO_BYTES - JPEG_BYTES.length + 1)),
+        ],
+      },
+      "photoTooLarge",
+    ));
+
+  it("photos 不是数组（数字）：抛 photosInvalid", () =>
+    expectPhotosRejected({ ...publishInput("r1"), photos: 42 }, "photosInvalid"));
+
+  it("照片元素是字符串（旧形式）：抛 photosInvalid", () =>
+    expectPhotosRejected(
+      { ...publishInput("r1"), photos: ["a string is not byte data"] },
+      "photosInvalid",
+    ));
+
+  it("photos 非法 + price 0：先报 photos，照片校验在价格之前（校验区最前面）", () =>
+    expectPhotosRejected(
+      { ...publishInput("r1"), price: 0, photos: [GIF_BYTES] },
+      "photoTypeInvalid",
+    ));
+
+  it("同一提交令牌第二次提交：返回已有 Job，不 put、不重复记 refs", async () => {
+    const { repo, payments, photos, marketplace } = await setup({
+      instantPayment: false,
+    });
+    const input: PublishJobInput = {
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      submissionToken: "01234567-89ab-cdef-0123-456789abcdef",
+      photos: [JPEG_BYTES, PNG_BYTES],
+    };
+    const saveRefs = vi.spyOn(repo, "saveJobPhotoRefs");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const first = await marketplace.publishJob(input);
+    expect(photos.puts).toHaveLength(2);
+
+    const second = await marketplace.publishJob(input);
+    expect(second.id).toBe(first.id);
+    // 第二次在落库那步提前返回：不再 put，refs 也不重写（
+    // JobPhotosAlreadySavedError 不会出现）。
+    expect(photos.puts).toHaveLength(2);
+    expect(await repo.listJobPhotoRefs(first.id)).toEqual(
+      photos.puts.map((put) => put.ref),
+    );
+    expect(payments.paymentIntents).toHaveLength(1);
+    // 直接钉住：saveJobPhotoRefs 总共只调一次，第二次也没有走到被吞掉的
+    // AlreadySaved 日志（#2312 代理验收）。
+    expect(saveRefs).toHaveBeenCalledTimes(1);
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("对象形式谎报 contentType 但字节合法：put 用嗅探出的类型，不听客户端（#2312 代理验收）", async () => {
+    const { repo, photos, marketplace } = await setup();
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      photos: [{ data: PNG_BYTES, contentType: "image/jpeg" }],
+    });
+
+    expect(photos.puts.map((put) => put.contentType)).toEqual(["image/png"]);
+    expect(await repo.listJobPhotoRefs(job.id)).toEqual(
+      photos.puts.map((put) => put.ref),
+    );
+  });
+
+  it("put 抛错：只记一行固定文案的日志，Job 照常走开放阶段和付款", async () => {
+    const { repo, payments, photos, marketplace } = await setup();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(photos, "put").mockRejectedValue(new Error("storage down"));
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      photos: [JPEG_BYTES],
+    });
+
+    // 完整文案 + 调用次数：jobId 与错误名之外不写任何东西（无照片内容）。
+    expect(log).toHaveBeenCalledTimes(1);
+    // 只有这一个参数：不把错误对象或照片数据作为第二个参数带出去。
+    expect(log.mock.calls[0]).toEqual([
+      `job photos for new job ${job.id}: Error`,
+    ]);
+    expect(await repo.listJobPhotoRefs(job.id)).toEqual([]);
+    // Job 照常走后面的开放阶段和付款流程（withInstantPayment 下发布即 open）。
+    expect(job.status).toBe("open");
+    expect(payments.paymentIntents).toHaveLength(1);
+    log.mockRestore();
+  });
+
+  it("saveJobPhotoRefs 抛错：同样只记日志，put 留下的孤儿对象可接受，Job 照常发布", async () => {
+    const { repo, payments, photos, marketplace } = await setup();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(repo, "saveJobPhotoRefs").mockRejectedValue(new Error("db down"));
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      photos: [JPEG_BYTES],
+    });
+
+    expect(log).toHaveBeenCalledTimes(1);
+    // 只有这一个参数：不把错误对象或照片数据作为第二个参数带出去。
+    expect(log.mock.calls[0]).toEqual([
+      `job photos for new job ${job.id}: Error`,
+    ]);
+    expect(photos.puts).toHaveLength(1);
+    expect(await repo.listJobPhotoRefs(job.id)).toEqual([]);
+    expect(job.status).toBe("open");
+    expect(payments.paymentIntents).toHaveLength(1);
+    log.mockRestore();
   });
 });
 
