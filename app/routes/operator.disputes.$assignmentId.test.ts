@@ -758,6 +758,152 @@ describe("/operator/disputes/:assignmentId loader：交终裁留痕（#1350）",
   });
 });
 
+// Bad-faith Flag 记录（#2174，GLOSSARY「Bad-faith Flag」）：证据页下发
+// 这单 Requester（组织单就是 orgId）的当前状态与全部标记 / 撤销事件。
+// 事件按 (requester_id, seq) 一次查出（不随全表增长），操作人并入同一
+// 次批量取名；理由是审计内容，只进这个 Operator 页的 loader。
+describe("/operator/disputes/:assignmentId loader：Bad-faith Flag 记录（#2174）", () => {
+  const FLAG_REASON = "Keeps rejecting finished work to dodge payment";
+  const REVOKE_REASON = "Requester showed delivery photos, flag was mistaken";
+
+  /** 给这单 Requester 打标记（经与生产同构的 facade，事件随裁决落）。 */
+  async function flagRequester(assignmentId: string, operatorId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().submitMoneyVerdict(operatorId, assignmentId, {
+      kind: "payWorker",
+      badFaith: { reason: FLAG_REASON },
+    });
+  }
+
+  /** 撤销标记（facade 校验当前处于标记中后追加 revoke 事件）。 */
+  async function revokeFlag(operatorId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().revokeBadFaithFlag(
+      operatorId,
+      "requester-1",
+      REVOKE_REASON,
+    );
+  }
+
+  it("没有记录：badFaithActive false、事件为空数组（页面显示「未标记」）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.badFaithActive).toBe(false);
+    expect(data.badFaithEvents).toEqual([]);
+  });
+
+  it("有一条 flag 事件：badFaithActive true，事件带动作、操作人显示名、格式化时间与理由原文", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    // 操作人用带 displayName 的非种子账号：预置名映射（userNameKey）盖不
+    // 住它，操作人名只有进 loadUserNames 的批量集合才显示得出来——这条
+    // 断言锁住「事件的 operatorId 并进同一次批量取名」。
+    await state.repo!.createUser({
+      id: "operator-named",
+      phone: "+64219941097",
+      role: "operator",
+    });
+    await state.repo!.updateUserDisplayName("operator-named", "Ada");
+    await flagRequester(assignmentId, "operator-named");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.badFaithActive).toBe(true);
+    expect(data.badFaithEvents).toHaveLength(1);
+    expect(data.badFaithEvents[0]).toEqual({
+      seq: expect.any(Number),
+      action: "flag",
+      operator: "Ada",
+      // 时刻是 facade 的 FakeClock 现取的当前时间，只断言已在服务端格式化。
+      at: expect.any(String),
+      reason: FLAG_REASON,
+    });
+  });
+
+  it("标记后撤销：事件按发生顺序（seq 升序）返回，badFaithActive 回落 false", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    // 撤销人用带 displayName 的非种子账号：撤销人不是裁决提交人，名字
+    // 只能来自事件的 operatorId 进 loadUserNames 的批量集合——这条断言
+    // 锁住合并，删掉合并就显示 id 本身（变红）。
+    await state.repo!.createUser({
+      id: "operator-named",
+      phone: "+64219941097",
+      role: "operator",
+    });
+    await state.repo!.updateUserDisplayName("operator-named", "Ada");
+    await flagRequester(assignmentId, "operator-2");
+    await revokeFlag("operator-named");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.badFaithActive).toBe(false);
+    expect(data.badFaithEvents.map((event) => event.action)).toEqual([
+      "flag",
+      "revoke",
+    ]);
+    // 各自的操作人：flag 是 operator-2（种子预置名 Operator 2）、撤销是
+    // 带 displayName 的 operator-named。
+    expect(data.badFaithEvents.map((event) => event.operator)).toEqual([
+      "Operator 2",
+      "Ada",
+    ]);
+    expect(data.badFaithEvents.map((event) => event.reason)).toEqual([
+      FLAG_REASON,
+      REVOKE_REASON,
+    ]);
+  });
+
+  it("查库次数固定：badFaithFlagEventsFor 只调 1 次、参数是这单的 requesterId，操作人并入同一次批量取名（getUsersByIds 仍 1 次）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await flagRequester(assignmentId, "operator-2");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    // 造数的调用不计入：spy 在造数之后挂上，跑 loader 前换上 repo proxy。
+    const eventsSpy = vi.spyOn(state.disputeStore!, "badFaithFlagEventsFor");
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    expect(eventsSpy).toHaveBeenCalledWith("requester-1");
+    expect(data.badFaithEvents).toHaveLength(1);
+    expect(counted.calls.getUsersByIds).toBe(1);
+  });
+});
+
 // #1523（#40 决定 2）：证据页下发 Check-in 与完工定位的经纬度，地图
 // 链接在 loader 里拼好（mapPointUrl）。期望的链接在这里手写（不调
 // mapPointUrl 算期望值），锁住链接格式：6 位小数。定位是隐私数据，

@@ -11,7 +11,8 @@ import { callOutSettlementEntries } from "../call-out-settlement";
 import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
 import { assertCents } from "../money";
-import type { Assignment, LocalizedText } from "../ports";
+import type { Cents } from "../money";
+import type { Assignment, LocalizedText, Notifier } from "../ports";
 import {
   callOutFeeFor,
   hasPendingVariation,
@@ -339,6 +340,67 @@ export async function autoRejectVariationDue(
   }
 }
 
+/**
+ * Variation 获批要记的两笔分录（#1989 从 approveVariation 抽出，给
+ * confirmTopUp 的 Variation 分支复用）：补付的差额进 SECURED:<jobId>，
+ * 追加的 Service Fee 进 FEE。FEE 为 0 也写（照 approveVariation 的
+ * 口径，与 changeJobPrice「差额为 0 不写」不同）；金额用调用方传入的
+ * 值、不按费率重算——confirmTopUp 用 Top-up 记录上的 amount / fee
+ *（费率是记待补付那一刻定下的，ADR 0018）。memo 与 from 的口径同
+ * approveVariation 原来的分录。
+ */
+export function variationApprovalEntries(input: {
+  requesterId: string;
+  jobId: string;
+  amount: Cents;
+  fee: Cents;
+  at: Date;
+}): NewLedgerEntry[] {
+  return [
+    {
+      at: input.at,
+      from: `REQUESTER:${input.requesterId}`,
+      to: `SECURED:${input.jobId}`,
+      amount: assertCents(input.amount),
+      jobId: input.jobId,
+      memo: "Variation",
+    },
+    {
+      at: input.at,
+      from: `REQUESTER:${input.requesterId}`,
+      to: "FEE",
+      amount: assertCents(input.fee),
+      jobId: input.jobId,
+      memo: "Variation Service Fee",
+    },
+  ];
+}
+
+/**
+ * Variation 获批后给本单 Worker 发站内通知（#1989 从 approveVariation
+ * 抽出，confirmTopUp 生效后发同一个事件）：事件不带追加金额（#27 的
+ * 红线：参数只放 id 和布尔值）。通知写入失败不影响批准结果（同
+ * evidenceRejected，#468）：只记一条日志，kind 与 id，不打错误文本。
+ */
+export async function notifyVariationApproved(
+  notifier: Notifier,
+  approved: Assignment,
+): Promise<void> {
+  try {
+    await notifier.publish(approved.workerId, {
+      kind: "variationResponded",
+      jobId: approved.jobId,
+      assignmentId: approved.id,
+      approved: true,
+    });
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : typeof error;
+    console.error(
+      `notification variationResponded ${approved.id}: ${errorName}`,
+    );
+  }
+}
+
 export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCommands {
   const { clock, repo, photos, payments, notifier } = ctx;
 
@@ -475,24 +537,13 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       const at = clock.now();
       // 两笔一次原子写入（transitionAssignmentWithEntries 的同一事务）：
       // 补付进 SECURED:<jobId>，追加的 Service Fee 进 FEE
-      const entries: NewLedgerEntry[] = [
-        {
-          at,
-          from: `REQUESTER:${requesterId}`,
-          to: `SECURED:${current.jobId}`,
-          amount: assertCents(amount),
-          jobId: job.id,
-          memo: "Variation",
-        },
-        {
-          at,
-          from: `REQUESTER:${requesterId}`,
-          to: "FEE",
-          amount: fee,
-          jobId: job.id,
-          memo: "Variation Service Fee",
-        },
-      ];
+      const entries = variationApprovalEntries({
+        requesterId,
+        jobId: job.id,
+        amount,
+        fee,
+        at,
+      });
       // 先扣款后转移，顺序照 changeJobPrice（jobs.ts）。已知缺口：
       // charge 成功但下面的条件更新返回 undefined（并发被拒绝抢先
       // 落库）时钱已扣、未记账、不退款——charge 只返回 reference，网关的
@@ -514,22 +565,8 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         );
       }
       // 批准通知只发给落库成功的那次并发请求（收件人与事件取 next），
-      // 事件不带追加金额（#27 的红线：参数只放 id 和布尔值）。通知写入
-      // 失败不影响批准结果（同 evidenceRejected，#468）：只记一条日志，
-      // kind 与 id，不打错误文本。
-      try {
-        await notifier.publish(next.workerId, {
-          kind: "variationResponded",
-          jobId: next.jobId,
-          assignmentId: next.id,
-          approved: true,
-        });
-      } catch (error) {
-        const errorName = error instanceof Error ? error.name : typeof error;
-        console.error(
-          `notification variationResponded ${next.id}: ${errorName}`,
-        );
-      }
+      // 通知写入失败不影响批准结果（口径见 notifyVariationApproved）。
+      await notifyVariationApproved(notifier, next);
       return next;
     },
 
