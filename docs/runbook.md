@@ -861,7 +861,8 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
   和 `gateway_refunds`、`gateway_refund_parts`（查询见
   `refund succeeded but record failed` 一节）加 `gateway_refund_events`
   对照：有 `metadata.ledgerEntryId` 等于告警里 entry 的退款缺记录的，
-  按 `refund succeeded but record failed` 一节的 SQL 补上；都对不上的，
+  按下面「幂等键过期后重放」一节处理第 2 步手工补上（这时分录已有差额
+  记录，登记入口不收，见那一步）；都对不上的，
   按实际退到的金额写差额记录、缺的部分由人决定怎么退——完整四步见
   「幂等键过期后重放」一节的处理。
 - **前提**：核对用网关的列表接口（强一致），对 webhook 订阅没有额外
@@ -1169,22 +1170,22 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
     差额。下面几种情况按同样的办法和对应的表对照：
     - 每笔退款的 `metadata.ledgerEntryId` 在表里都有一条，`reference`
       等于那笔退款的 id：正常。
-    - Stripe 上有、表里没有：记录没落下，补一条（SQL 见下），`amount`
-      （单位是分）和 `reference` 照 Stripe 上那笔退款填。
+    - Stripe 上有、表里没有：记录没落下。原路径的分录（这条只适用原
+      路径，拆分路径见下一段）由财务 Operator 走运营端的
+      「登记网关外退款」入口补上（#2094）：打开运营端这张 Job 的详情页 →
+      点「登记网关外退款」→ 选这条分录、填告警里的 `reference`（Stripe
+      退款号，`re_…`）和原因 → 在确认框里核对分录、金额与退款号后确认。
+      系统先向网关核对这笔退款——存在、已成功、属于这张单首次付款的
+      PaymentIntent、金额与分录相等——任一条不满足都拒绝登记、不写库；
+      通过后写 `gateway_refunds` 并留一条审计记录
+      （`gateway_refund_registrations`）。补上的金额计入这个 PaymentIntent
+      的已退金额，它后面的分录按扣掉之后的余额封顶。
     - 同一个 `metadata.ledgerEntryId` 对应两笔退款：重复退款，多退了一笔。
       表里只会有其中一笔，多退的钱怎么追回由人处理。
 
-    ```sql
-    INSERT INTO gateway_refunds
-      (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
-    VALUES
-      ('<entryId>', '<jobId>', '<paymentIntentId>', <amount>, '<Stripe 退款 id>', now());
-    ```
-
-    补上的金额计入这个 PaymentIntent 的已退金额，它后面的分录按扣掉之后的
-    余额封顶。
-
-    拆分路径的分录补 parts（`payment_intent_id` 填告警里的
+    拆分路径的分录这个入口登记不了（入口只收首次付款上金额与分录相等的
+    退款，Top-up 退款暂不支持，见 #2096），照旧手工补 parts
+    （`payment_intent_id` 填告警里的
     `paymentIntent`，即退款所在的那笔 PaymentIntent，不一定是首次付款的）：
 
     ```sql
@@ -1217,7 +1218,8 @@ refund capped for entry <entryId> (job <jobId>, paymentIntent <paymentIntentId>)
   WHERE payment_intent_id = '<paymentIntentId>';
   ```
 
-- **处理**：差额不会自己退，系统里也没有入口，要人工决定怎么把这部分钱退
+- **处理**：差额不会自己退，系统里也没有入口（登记入口只收金额与分录
+  相等的全额退款，部分退款和差额暂不支持，见 #2096），要人工决定怎么把这部分钱退
   给 Requester。原因分两类，动手前先分清：
   - PaymentIntent 的余额被 `gateway_refunds` 之外的退款占掉了：见下面
     「已知对账缺口」第 1 条，先确认钱是不是已经从 Stripe 退过了。
@@ -1305,9 +1307,21 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
      按「这一笔没退」终止了，其实钱已退：原路径差额记录里的
      `refunded_amount` 是 0；拆分路径是这条分录之前各来源已退的合计，
      不含这笔）。按
-     `refund succeeded but record failed` 一节的 SQL 补记录（整单退的补
-     `gateway_refunds`，部分来源的补 `gateway_refund_parts`；金额与分录
-     相等的也可以走运营端「登记网关外退款」入口，#2094）。补上后下一轮
+     下面的办法手工补记录。这时分录已经有差额记录，运营端「登记网关外
+     退款」入口不收（待登记列表只列 `gateway_refunds`、
+     `gateway_refund_parts`、`gateway_refund_shortfalls` 三张表都还没有
+     记录的分录），只能直接写库：整单退的补 `gateway_refunds`，`amount`
+     （单位是分）和 `reference` 照 Stripe 上那笔退款填：
+
+     ```sql
+     INSERT INTO gateway_refunds
+       (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
+     VALUES
+       ('<entryId>', '<jobId>', '<paymentIntentId>', <amount>, '<Stripe 退款 id>', now());
+     ```
+
+     部分来源的补 `gateway_refund_parts`（SQL 见
+     `refund succeeded but record failed` 一节）。补上后下一轮
      告警停止；这条分录到底算退够没退够，用差额记录里的
      `refunded_amount` 加上补的金额去和分录金额（`entry_amount`）比，
      缺的部分照 `refund capped` 的办法处理。
@@ -1367,13 +1381,15 @@ PaymentIntent 后面的退款分录按真实余额封顶，差额走 `refund cap
     这笔钱从没入账、没有分录可挂，表里本来就不会有它，不用补记录。搜不到
     这一行的表外退款是 Stripe 后台手工退款。
 - **处理**：先在 Stripe 后台确认这个 PaymentIntent 实际还能退多少，再对
-  退不出去的分录二选一（都是直接写库，写完下一轮起告警停止）：
+  退不出去的分录二选一（写完下一轮起告警停止）：
   - 那笔表外退款退的就是这条分录的钱（金额对得上，钱已经回到 Requester
-    的付款方式）：补一条 `gateway_refunds`，`amount` 和 `reference` 照
-    Stripe 上那笔填（SQL 见 `refund succeeded but record failed`）。补上
+    的付款方式）：由财务 Operator 走运营端「登记网关外退款」入口补上
+    （步骤见 `refund succeeded but record failed` 一节，#2094）：入口会
+    拿退款号向网关核对（存在、已成功、属于首次付款、金额与分录相等），
+    通过后写 `gateway_refunds` 并留审计记录。补上
     后它计入已退金额，同一 PaymentIntent 剩下的分录按真实余额封顶。
-    这条分录走拆分路径的（判断见「路径按分录定」），不补
-    `gateway_refunds`，交负责人处理。
+    这条分录走拆分路径的（判断见「路径按分录定」），入口登记不了
+    （见 #2096），交负责人处理。
   - 表外退款和这条分录对不上，或者这笔钱该退给 Requester 却还没退：写
     一条差额记录，把分录标成终止状态，差额按 `refund capped` 的办法人工
     处理。这样补不上已退金额，同一 PaymentIntent 后面还有分录的话，下一轮
@@ -1401,7 +1417,8 @@ canceled 的 `refund.updated`），把状态写进 `gateway_refund_events`，已
   对账：在 Stripe 后台按 `reference` 核对 `gateway_refunds` 里的每一笔，
   退款状态是 failed 的就是这类（按 `metadata.ledgerEntryId` 也能反查到
   分录）。
-- **处理**：由人决定怎么补退，系统里没有入口。要让规则重发这条
+- **处理**：由人决定怎么补退，系统里没有入口（登记入口只收已成功的
+  退款，`refund.failed` 暂不支持，见 #2096）。要让规则重发这条
   分录，删掉它的 `gateway_refunds` 记录，下一轮会按原幂等键重新派发；
   幂等键还在 24 小时有效期内时重放拿回的还是原来那一笔，所以要等首次
   退款满 24 小时之后再删。
