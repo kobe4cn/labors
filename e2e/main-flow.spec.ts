@@ -634,6 +634,16 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // #2177：「我的 Organization」列表页的门禁之一——未登录直接访问跳登录页
+  //（此刻 requesterPage 还没有会话 cookie）。
+  test("我的 Organization：未登录直接访问跳登录页（#2177）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/organizations");
+    await expect(page).toHaveURL(
+      /\/login\?redirectTo=%2Frequester%2Forganizations$/,
+    );
+  });
+
   // #1319：绑定流程 action 的门禁之一。未登录直接 POST intent=start / confirm
   // 到不了 action：requireRole 抛 302。文档 POST 是 HTTP 302；.data POST 是
   // 单次抓取，重定向不算错误，HTTP 状态是 202，302 和目标地址在响应体里
@@ -2028,7 +2038,9 @@ test.describe.serial("主链路", () => {
     const nav = page.getByRole("navigation", {
       name: "Requester main navigation",
     });
-    await expect(nav.getByRole("link")).toHaveCount(2);
+    // #2177 起多了「Organization」项：My jobs、Post a job、Organization。
+    await expect(nav.getByRole("link")).toHaveCount(3);
+    await expect(nav.getByRole("link", { name: "Organization" })).toHaveCount(1);
     await expect(nav.getByText("Saved workers")).toHaveCount(0);
     await expect(nav.getByText("Billing")).toHaveCount(0);
 
@@ -2037,7 +2049,10 @@ test.describe.serial("主链路", () => {
     const mobileNav = page.locator(
       'nav[aria-label="Requester mobile navigation"]',
     );
-    await expect(mobileNav.locator("a")).toHaveCount(2);
+    await expect(mobileNav.locator("a")).toHaveCount(3);
+    await expect(
+      mobileNav.locator('a[href="/requester/organizations"]'),
+    ).toHaveCount(1);
     await expect(mobileNav.getByText("Saved")).toHaveCount(0);
     await expect(mobileNav.getByText("Me")).toHaveCount(0);
   });
@@ -2089,6 +2104,97 @@ test.describe.serial("主链路", () => {
       page.locator("header nav").getByRole("link", { name: "发布工单" }),
     ).toHaveAttribute("aria-current", "page");
     await switchLang(page, "en", "/requester/jobs/new");
+  });
+
+  // #2177（票面 Browser check）：Requester 导航「Organization」进「我的
+  // Organization」列表，PC 顶栏与手机底栏都高亮该项；requester-1 是 Demo
+  // Organization Ltd 的管理员，该行显示 Admin 并链到付款方式页（只断言
+  // href，生产构建收款关闭、付款方式页 503，不点进去）。主链路里
+  // requester-1 还可能是别的 E2E Organization 的管理员，按名称筛出唯一一行。
+  test("我的 Organization：导航进入列表并高亮，管理员行有付款方式链接（#2177）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+    await clickNav(page, /^Requester main navigation$/, /^Organization$/);
+    await expect(page).toHaveURL(/\/requester\/organizations$/);
+
+    const nav = page.getByRole("navigation", {
+      name: "Requester main navigation",
+    });
+    await expect(
+      nav.getByRole("link", { name: "Organization" }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "My jobs" }),
+    ).not.toHaveAttribute("aria-current", "page");
+    const mobileNav = page.locator(
+      'nav[aria-label="Requester mobile navigation"]',
+    );
+    await expect(mobileNav.locator('a[aria-current="page"]')).toHaveAttribute(
+      "href",
+      "/requester/organizations",
+    );
+
+    await expect(
+      page.getByRole("heading", { name: "My Organizations" }),
+    ).toBeVisible();
+    const demoOrg = await demoOrganization();
+    const row = page
+      .locator("[data-organization-row]")
+      .filter({ hasText: "Demo Organization Ltd" });
+    await expect(row).toHaveCount(1);
+    await expect(row.locator("[data-organization-role]")).toHaveText("Admin");
+    await expect(
+      row.getByRole("link", { name: "Payment method" }),
+    ).toHaveAttribute(
+      "href",
+      `/requester/organizations/${demoOrg.id}/payment-method`,
+    );
+  });
+
+  // #2177：不属于任何 Organization 的 Requester 看到空状态；加成某个
+  // Organization 的 Member 后刷新，该行显示 Member、没有付款方式链接
+  //（先断言该行存在且唯一，再断言链接不存在）。手机号 …2177 整场唯一。
+  test("我的 Organization：无组织时空状态，Member 行不显示付款方式链接（#2177）", async ({
+    browser,
+  }) => {
+    const member = await repo.createUser({
+      phone: "+64210002177",
+      role: "requester",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210002177", "/requester/organizations");
+      await expect(
+        page.getByText("You haven't joined any Organization yet"),
+      ).toBeVisible();
+      await expect(page.locator("[data-organization-row]")).toHaveCount(0);
+
+      // 新建一个 Organization 再加 Member，不动别的用例依赖的 Demo
+      // Organization Ltd 的成员集合（成员通知等会随之变化）。
+      const organization = await seedE2eOrganization("E2E Member List Org Ltd");
+      await repo.addOrganizationMember({
+        orgId: organization.id,
+        userId: member.id,
+        role: "member",
+      });
+      await page.reload();
+      const row = page
+        .locator("[data-organization-row]")
+        .filter({ hasText: "E2E Member List Org Ltd" });
+      await expect(row).toHaveCount(1);
+      await expect(row.locator("[data-organization-role]")).toHaveText(
+        "Member",
+      );
+      await expect(row.getByRole("link")).toHaveCount(0);
+      await expect(
+        page.getByRole("link", { name: "Payment method" }),
+      ).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
   });
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
@@ -3480,6 +3586,14 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByRole("heading", { name: "Something went wrong" }),
     ).toBeVisible();
+  });
+
+  // #2177：Worker 打开「我的 Organization」列表页与 .data 都是 403。
+  test("我的 Organization：worker-1 访问页面与 .data 都是 403（#2177）", async () => {
+    await expectPaymentMethodPageForbidden(
+      workerPage!,
+      "/requester/organizations",
+    );
   });
 
   // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
@@ -5357,6 +5471,17 @@ test.describe.serial("主链路", () => {
       await login(page, "+64210000005", "/operator/categories");
     }
     await expectPaymentMethodPageForbidden(page, path);
+  });
+
+  // #2177：Operator 打开「我的 Organization」列表页与 .data 都是 403。
+  // operator-2 沿用上一步的会话；单跑时落在 /login 才补登录。
+  test("我的 Organization：Operator 访问页面与 .data 都是 403（#2177）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/categories");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/categories");
+    }
+    await expectPaymentMethodPageForbidden(page, "/requester/organizations");
   });
 
   // #2013（票面 Browser check）：Operator「Worker」只读列表。operator-2
@@ -10209,7 +10334,8 @@ test.describe.serial("主链路", () => {
   });
 
   // #2094（票面 Browser check 2–4）：operator-1（finance，#374 用例已登录）
-  // 从详情页入口进登记页，两条分录各显示 memo 与金额；原因留空提交只在
+  // 从详情页入口进登记页，两条分录各显示来源标签（#2196：Job price /
+  // Service Fee，不显示账本 memo 原文）与金额；原因留空提交只在
   // 字段下提示、不弹确认框；填好退款号和原因后弹确认框，列出分录金额、
   // 退款号、原因，点取消后框关、两条分录都还在。成功登记要网关上真有这
   // 笔退款（e2e 的 Web 进程不连网关），由路由测试覆盖，这里不点确认。
@@ -10236,8 +10362,19 @@ test.describe.serial("主链路", () => {
 
     const rows = page.getByRole("main").locator("tbody tr");
     await expect(rows).toHaveCount(2);
-    const securedRow = rows.filter({ hasText: "Refund Secured Amount" });
-    const feeRow = rows.filter({ hasText: "Refund Service Fee" });
+    // #2196：摘要列按分录来源显示本地化标签，不出现 memo 原文。
+    await expect(
+      page.getByRole("columnheader", { name: "Source", exact: true }),
+    ).toHaveCount(1);
+    const securedRow = rows.filter({
+      has: page.getByRole("cell", { name: "Job price", exact: true }),
+    });
+    const feeRow = rows.filter({
+      has: page.getByRole("cell", { name: "Service Fee", exact: true }),
+    });
+    await expect(
+      rows.filter({ hasText: /Refund (Secured Amount|Service Fee)/ }),
+    ).toHaveCount(0);
     await expect(securedRow).toHaveCount(1);
     await expect(securedRow).toContainText("NZ$120.00");
     await expect(feeRow).toHaveCount(1);
@@ -10261,7 +10398,11 @@ test.describe.serial("主链路", () => {
     await reason.fill("Refunded manually in Stripe dashboard");
     await form.getByRole("button", { name: "Register refund" }).click();
     await expect(dialog).toBeVisible();
-    await expect(dialog).toContainText("Refund Secured Amount");
+    // 确认框的分录一项显示来源标签（#2196），不显示 memo 原文。
+    await expect(
+      dialog.getByRole("definition").filter({ hasText: /^Job price$/ }),
+    ).toHaveCount(1);
+    await expect(dialog).not.toContainText("Refund Secured Amount");
     await expect(dialog).toContainText("NZ$120.00");
     await expect(dialog).toContainText("re_e2e2094");
     await expect(dialog).toContainText("Refunded manually in Stripe dashboard");
@@ -14656,10 +14797,21 @@ test.describe.serial("主链路", () => {
       await expect(timeline).not.toContainText("In dispute");
       await expect(timeline).not.toContainText("Accepted");
       await expect(timeline).not.toContainText("Paid out");
+      // #2165（票面 Browser check 1）：标题旁徽章恰好一个，显示 Resolved、
+      // neutral 灰（bg-muted）；Assignment 仍是 disputed（#22 决定 2A）。
+      const badge = page
+        .getByRole("heading", { level: 1 })
+        .locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("Resolved");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
 
       await switchLang(page, "zh-CN", resolvedPath);
       await expect(items).toHaveCount(6);
       await expect(items.last()).toContainText("已结案");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("已结案");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
       await expect(items.last()).toContainText(
         formatDateTime(resolvedAt.rows[0].resolved_at, "zh-CN"),
       );
@@ -14687,8 +14839,74 @@ test.describe.serial("主链路", () => {
         ).toHaveCount(1);
       }
       await expect(page.locator("ol")).not.toContainText("Resolved");
+      // #2165（票面 Browser check 2）：未经财务确认的单徽章仍是 In dispute。
+      const badge = page
+        .getByRole("heading", { level: 1 })
+        .locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("In dispute");
+      await expect(badge).not.toHaveClass(/\bbg-muted\b/);
     } finally {
       await ongoing.context.close();
+    }
+  });
+
+  // #2165（票面 Browser check 3、4）：Operator 证据页标题下方的 Assignment
+  // 状态徽章——资金裁决经财务确认结案后显示 Resolved、neutral 灰
+  //（bg-muted），只提交待财务确认的仍是 In dispute。复用 #1295 / #1609
+  // 用例造好的两张单；以普通运营 operator-2（general）新开上下文登录。
+  // 页首徽章是 assignmentId 小字前紧邻的 span.rounded-full（Bad-faith
+  // 卡片另有自己的胶囊，不能混进来）。单跑（-g 过滤）时没有这两张单，
+  // 本用例不适用。
+  test("Operator 证据页：Dispute 结案后状态徽章显示 Resolved（neutral），待财务确认的仍是 In dispute（#2165）", async ({
+    browser,
+  }) => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const assignmentOf = async (id: string) => {
+      const rows = await pool.query<{ id: string }>(
+        `select id from assignments where job_id = $1`,
+        [id],
+      );
+      expect(rows.rows).toHaveLength(1);
+      return rows.rows[0].id;
+    };
+    const resolvedAssignmentId = await assignmentOf(financeConfirmedJobId);
+    const ongoingAssignmentId = await assignmentOf(selfSubmittedRulingJobId);
+    const headerBadge = (page: Page, assignmentId: string) =>
+      page
+        .locator("span.text-xs.text-muted-foreground")
+        .filter({ hasText: new RegExp(`^${assignmentId}$`) })
+        .locator(
+          "xpath=preceding-sibling::span[1][contains(@class, 'rounded-full')]",
+        );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      const resolvedPath = `/operator/disputes/${resolvedAssignmentId}`;
+      await login(page, "+64210000005", resolvedPath);
+      await expect(page).toHaveURL(new RegExp(`${resolvedPath}$`));
+      const resolvedBadge = headerBadge(page, resolvedAssignmentId);
+      await expect(resolvedBadge).toHaveCount(1);
+      await expect(resolvedBadge).toHaveText("Resolved");
+      await expect(resolvedBadge).toHaveClass(/\bbg-muted\b/);
+      // 只改展示：Assignment 仍停在 disputed。
+      const statuses = await pool.query(
+        `select status from assignments where id = $1`,
+        [resolvedAssignmentId],
+      );
+      expect(statuses.rows).toEqual([{ status: "disputed" }]);
+
+      await page.goto(`/operator/disputes/${ongoingAssignmentId}`);
+      const ongoingBadge = headerBadge(page, ongoingAssignmentId);
+      await expect(ongoingBadge).toHaveCount(1);
+      await expect(ongoingBadge).toHaveText("In dispute");
+      await expect(ongoingBadge).not.toHaveClass(/\bbg-muted\b/);
+    } finally {
+      await context.close();
     }
   });
 

@@ -8,7 +8,13 @@
 // 挡非 Operator，这里 loader / action 都自己 requireOperator(request,
 // "finance")；普通运营访问 403。
 import { useEffect, useState } from "react";
-import { data, Link, useFetcher, useLoaderData } from "react-router";
+import {
+  data,
+  Link,
+  useFetcher,
+  useFetchers,
+  useLoaderData,
+} from "react-router";
 import type { Route } from "./+types/operator.jobs.$jobId.refunds";
 
 import { commandsFor } from "../auth/commands";
@@ -17,6 +23,7 @@ import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { isRefundRegistrationError } from "../core/marketplace/refund-registration";
 import { getServerMarketplace } from "../core/marketplace.server";
 import type { Cents } from "../core/money";
+import type { RefundEntrySource } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { parseStrictText } from "../form-text";
@@ -57,11 +64,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     jobId: params.jobId,
     jobTitle: detail.title,
     // 时间展示串在服务端按语言拼好；金额仍下发 cents，由组件的 Money
-    // 统一加 NZ$ 前缀。memo 是账本分录原文（Refund Secured Amount 等），
-    // 原样显示，财务靠它区分退的是工单价格还是平台服务费。
+    // 统一加 NZ$ 前缀。#2196：分录摘要下发 source（Repository 按 from
+    // 账户判定），页面据此显示本地化标签，不再下发 memo 原文——中文
+    // 界面显示 "Refund Secured Amount" 就是漏翻译。
     entries: entries.map((entry) => ({
       id: entry.id,
-      memo: entry.memo,
+      source: entry.source,
       amount: entry.amount,
       at: formatDateTime(entry.at, lang),
     })),
@@ -270,13 +278,24 @@ function formErrorMessage(
   }
 }
 
-/** 一条待登记分录：时间展示串在服务端拼好，金额仍是 cents。 */
-type EntryRow = {
+/** 一条待登记分录：时间展示串在服务端拼好，金额仍是 cents。source 是
+ * 分录的出资来源（工单价格 / 平台服务费），摘要按它显示本地化标签。 */
+export type EntryRow = {
   id: string;
-  memo: string;
+  source: RefundEntrySource;
   amount: Cents;
   at: string;
 };
+
+/** 分录摘要的本地化标签：SECURED: 出资是工单价格、FEE 出资是平台服务费
+ * （判定在 Repository 的 refundEntrySource，#2196）。表格、表单摘要与
+ * 确认框都用这一个来源，不显示账本 memo 原文。 */
+function sourceLabel(source: RefundEntrySource, lang: "en" | "zh-CN"): string {
+  return t(
+    lang,
+    source === "serviceFee" ? "common.term.serviceFee" : "common.term.jobPrice",
+  );
+}
 
 /**
  * 选中分录下的登记表单：首提交不发货——前端先查原因必填（空 / 空白时
@@ -294,6 +313,9 @@ function RegistrationForm({
   lang: "en" | "zh-CN";
   onDone: () => void;
 }) {
+  // 不带 key 的匿名 fetcher：每换一条分录挂载的都是全新实例，上一条
+  // 提交失败留下的错误提示不会带进新表单（named fetcher 的 data 会跨
+  // 卸载存活，会把 A 条的错误显示在 B 条的表单上）。
   const fetcher = useFetcher<typeof action>();
   // 确认框里暂存的退款号与原因；null 关闭确认框。
   const [draft, setDraft] = useState<{
@@ -356,7 +378,7 @@ function RegistrationForm({
         <input type="hidden" name="ledgerEntryId" value={entry.id} />
         {formError ? <Alert tone="destructive">{formError}</Alert> : null}
         <p className="flex items-baseline justify-between gap-4 text-sm">
-          <span className="min-w-0">{entry.memo}</span>
+          <span className="min-w-0">{sourceLabel(entry.source, lang)}</span>
           <span className="shrink-0 tabular-nums">
             <Money cents={entry.amount} lang={lang} />
           </span>
@@ -434,46 +456,79 @@ function RegistrationForm({
         }}
       >
         {/* 确认信息照 disputes 页的结算预览：dl 两列、标签弱化、数值等宽。 */}
-        <dl className="flex flex-col gap-1 rounded-control bg-muted p-3 text-sm">
-          <div className="flex gap-3">
-            <dt className="shrink-0 text-muted-foreground">
-              {t(lang, "operator.refundRegistration.confirm.entry")}
-            </dt>
-            <dd className="font-semibold">{entry.memo}</dd>
-          </div>
-          <div className="flex gap-3">
-            <dt className="shrink-0 text-muted-foreground">
-              {t(lang, "operator.refundRegistration.form.entryAmount")}
-            </dt>
-            <dd className="tabular-nums font-semibold">
-              <Money cents={entry.amount} lang={lang} />
-            </dd>
-          </div>
-          <div className="flex gap-3">
-            <dt className="shrink-0 text-muted-foreground">
-              {t(lang, "operator.refundRegistration.confirm.refundId")}
-            </dt>
-            <dd className="break-all font-semibold">{draft?.refundId}</dd>
-          </div>
-          <div className="flex gap-3">
-            <dt className="shrink-0 text-muted-foreground">
-              {t(lang, "operator.refundRegistration.confirm.reason")}
-            </dt>
-            <dd className="font-semibold">{draft?.reason}</dd>
-          </div>
-        </dl>
+        <RegistrationConfirmDetails
+          entry={entry}
+          draft={draft ?? undefined}
+          lang={lang}
+        />
       </ConfirmDialog>
     </div>
   );
 }
 
-export default function OperatorRefundRegistrationPage() {
-  const { lang, jobId, jobTitle, entries } = useLoaderData<typeof loader>();
-  // 表单卡片里正在登记的分录；null 关卡片。
-  const [selected, setSelected] = useState<EntryRow | null>(null);
-  // 登记成功提示（分录列表已因 loader 重验证少一条）。
-  const [registered, setRegistered] = useState(false);
+/**
+ * 确认框里的分录信息：来源标签、金额、退款号与原因（涉及资金的操作必须
+ * 二次确认，MASTER.md 第 7 节）。抽成导出的展示组件：静态渲染测试没有
+ * jsdom，弹窗要靠浏览器事件才打开，直接渲染它断言 <dd> 里的标签文字。
+ */
+export function RegistrationConfirmDetails({
+  entry,
+  draft,
+  lang,
+}: {
+  entry: EntryRow;
+  draft: { refundId: string; reason: string } | undefined;
+  lang: "en" | "zh-CN";
+}) {
+  return (
+    <dl className="flex flex-col gap-1 rounded-control bg-muted p-3 text-sm">
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.confirm.entry")}
+        </dt>
+        <dd className="font-semibold">{sourceLabel(entry.source, lang)}</dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.form.entryAmount")}
+        </dt>
+        <dd className="tabular-nums font-semibold">
+          <Money cents={entry.amount} lang={lang} />
+        </dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.confirm.refundId")}
+        </dt>
+        <dd className="break-all font-semibold">{draft?.refundId}</dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.confirm.reason")}
+        </dt>
+        <dd className="font-semibold">{draft?.reason}</dd>
+      </div>
+    </dl>
+  );
+}
 
+/**
+ * 待登记分录表：记账时间、摘要（来源的本地化标签）、金额与每行的
+ * 「登记退款」按钮。busy 时行按钮全部禁用（提交进行中，#2196）。抽成
+ * 导出的展示组件：静态渲染测试没有 jsdom，禁用态靠 busy 参数直接渲染
+ * 断言，不靠浏览器事件。
+ */
+export function RegistrationTable({
+  entries,
+  lang,
+  busy,
+  onSelect,
+}: {
+  entries: EntryRow[];
+  lang: "en" | "zh-CN";
+  busy: boolean;
+  onSelect: (entry: EntryRow) => void;
+}) {
   const columns: DataTableColumn<EntryRow>[] = [
     {
       key: "at",
@@ -483,9 +538,9 @@ export default function OperatorRefundRegistrationPage() {
       ),
     },
     {
-      key: "memo",
-      header: t(lang, "operator.refundRegistration.column.memo"),
-      render: (row) => row.memo,
+      key: "source",
+      header: t(lang, "operator.refundRegistration.column.source"),
+      render: (row) => sourceLabel(row.source, lang),
     },
     {
       key: "amount",
@@ -500,16 +555,43 @@ export default function OperatorRefundRegistrationPage() {
         <Button
           type="button"
           variant="secondary"
-          onClick={() => {
-            setSelected(row);
-            setRegistered(false);
-          }}
+          disabled={busy}
+          onClick={() => onSelect(row)}
         >
           {t(lang, "operator.refundRegistration.action")}
         </Button>
       ),
     },
   ];
+
+  return (
+    <DataTable
+      columns={columns}
+      rows={entries}
+      getRowKey={(row) => row.id}
+      empty={
+        <EmptyState
+          icon={<Banknote size={24} />}
+          title={t(lang, "operator.refundRegistration.empty")}
+          description={t(lang, "operator.refundRegistration.emptyDescription")}
+        />
+      }
+    />
+  );
+}
+
+export default function OperatorRefundRegistrationPage() {
+  const { lang, jobId, jobTitle, entries } = useLoaderData<typeof loader>();
+  // 表单卡片里正在登记的分录；null 关卡片。
+  const [selected, setSelected] = useState<EntryRow | null>(null);
+  // 登记成功提示（分录列表已因 loader 重验证少一条）。
+  const [registered, setRegistered] = useState(false);
+  // 登记提交是否进行中：提交期间表格各行的「登记退款」按钮全部禁用
+  // （#2196）。本页（含 shell）只有登记表单一个 fetcher，所以
+  // useFetchers() 看到的就是它；表单是匿名 fetcher，实例随 selected
+  // 换人重新挂载，busy 期间行按钮禁用、表单卡片也没有关闭入口，提交
+  // 途中表单不会卸载，父组件读到的进行中状态不会中途丢。
+  const busy = useFetchers().some((fetcher) => fetcher.state !== "idle");
 
   return (
     <div className="flex flex-col gap-6">
@@ -542,20 +624,14 @@ export default function OperatorRefundRegistrationPage() {
           </div>
         )}
         <div className="mt-3">
-          <DataTable
-            columns={columns}
-            rows={entries}
-            getRowKey={(row) => row.id}
-            empty={
-              <EmptyState
-                icon={<Banknote size={24} />}
-                title={t(lang, "operator.refundRegistration.empty")}
-                description={t(
-                  lang,
-                  "operator.refundRegistration.emptyDescription",
-                )}
-              />
-            }
+          <RegistrationTable
+            entries={entries}
+            lang={lang}
+            busy={busy}
+            onSelect={(row) => {
+              setSelected(row);
+              setRegistered(false);
+            }}
           />
         </div>
       </Card>
