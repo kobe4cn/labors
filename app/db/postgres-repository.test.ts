@@ -70,6 +70,7 @@ import type {
   Repository,
   User,
 } from "../core/ports";
+import { JobPhotosAlreadySavedError } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
 import { commandsFor, type PublishJobCommand } from "../auth/commands";
@@ -205,6 +206,7 @@ describePg("迁移", () => {
     expect(names).toEqual(
       expect.arrayContaining([
         "jobs",
+        "job_photos",
         "categories",
         "assignments",
         "ratings",
@@ -1646,6 +1648,61 @@ describePg("网关外退款登记（PG 专属，#2092）", () => {
     expect((await repo.listGatewayRefunds()).map((r) => r.reference)).toEqual([
       "re_dispatched",
     ]);
+  });
+});
+
+// Job 照片（#2264）的 PG 专属部分：两次写入都过了「本单已有照片」的预检
+// 时，后到的批量 insert 撞主键 (job_id, position)，要转成
+// JobPhotosAlreadySavedError 而不是脱敏后的原始错误。契约里的并发用例在
+// 连接池上未必真能交错，这里用另一个连接的未提交插入确定地造出竞态。
+describePg("saveJobPhotoRefs 并发撞主键（PG 专属，#2264）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("另一边先提交了同一 Job 的照片：本次抛 JobPhotosAlreadySavedError，只留另一边那批", async () => {
+    const job = await repo.saveJob(openJob("photo race"));
+    const other = await pool.connect();
+    try {
+      await other.query("BEGIN");
+      await other.query(
+        "INSERT INTO job_photos (job_id, ref, position) VALUES ($1, 'photo/jp-theirs', 0)",
+        [job.id],
+      );
+      const otherPid = (
+        await other.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      const result = repo.saveJobPhotoRefs(job.id, ["photo/jp-mine"]);
+      // 等本次的 insert 卡在主键上（预检已经过了，看不到未提交的行）。
+      await vi.waitFor(async () => {
+        const { rows } = await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND pid <> $1 AND wait_event_type = 'Lock'`,
+          [otherPid],
+        );
+        expect(rows[0].n).toBe(1);
+      }, { timeout: 5_000 });
+      await other.query("COMMIT");
+      await expect(result).rejects.toBeInstanceOf(JobPhotosAlreadySavedError);
+    } finally {
+      await other.query("ROLLBACK").catch(() => {});
+      other.release();
+    }
+    expect(await repo.listJobPhotoRefs(job.id)).toEqual(["photo/jp-theirs"]);
+    expect(await repo.findJobIdByPhotoRef("photo/jp-mine")).toBeUndefined();
   });
 });
 

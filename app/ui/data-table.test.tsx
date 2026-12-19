@@ -1,9 +1,9 @@
 // DataTable 渲染测试：表头 sticky、数字列右对齐 tabular-nums、空数据渲染全宽空态、
-// 横向滚动时首列固定（MASTER.md 第 7 节，#1623）。
+// 横向滚动时首列固定、超出宽度时右侧渐隐提示（MASTER.md 第 7 节，#1623）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { DataTable } from "./data-table";
+import { DataTable, hasMoreToRight, ScrollHint } from "./data-table";
 
 // 逐个元素取 class：不在整段 HTML 里搜子串，别的元素碰巧带同样的词会漏判（#1101）。
 function tagAttrs(html: string, tag: string): string[] {
@@ -152,5 +152,67 @@ describe("DataTable", () => {
 
     // 首列 td 的 hover 变色靠行上的 group 生效。
     expect(html).toMatch(/<tr[^>]*class="[^"]*\bgroup\b/);
+  });
+
+  it("SSR 首屏不渲染横滚提示；外层只带 relative，内层滚动容器 class 不变（#1623）", () => {
+    const html = renderToStaticMarkup(
+      <DataTable
+        columns={COLUMNS}
+        rows={[{ id: "r1", name: "Row one", amount: "12.00" }]}
+        getRowKey={(row) => row.id}
+      />,
+    );
+
+    const divs = tagAttrs(html, "div");
+    // 只有外层 relative 和内层滚动容器两个 div，提示 div 不在 SSR 输出里。
+    expect(divs).toHaveLength(2);
+    expect(classAttr(divs[0]!)).toBe("relative");
+    expect(classAttr(divs[1]!)).toBe(
+      "overflow-auto rounded-control border border-border",
+    );
+    expect(html).not.toContain("table-scroll-hint");
+    // 表格在内层滚动容器里：外层 div 紧接内层 div，内层紧接 table。
+    expect(html).toMatch(/^<div class="relative"><div class="[^"]*"><table\b/);
+  });
+});
+
+describe("hasMoreToRight", () => {
+  it.each([
+    ["内容不超出（差值 0）", 600, 600, 0, false],
+    ["只差 1px（小数像素容差内）", 601, 600, 0, false],
+    ["差 1.5px", 601.5, 600, 0, true],
+    ["超出且在最左", 900, 390, 0, true],
+    ["滚到中间", 900, 390, 200, true],
+    ["滚到最右", 900, 390, 510, false],
+    ["scrollLeft 带小数、差 0.5px 视为到底", 900, 390, 509.5, false],
+  ])("%s → %s", (_label, scrollWidth, clientWidth, scrollLeft, expected) => {
+    expect(hasMoreToRight(scrollWidth, clientWidth, scrollLeft)).toBe(expected);
+  });
+});
+
+describe("ScrollHint", () => {
+  it("visible：渲染一个纯装饰的右侧渐隐边，层级压过首列表头（z-20）", () => {
+    const html = renderToStaticMarkup(<ScrollHint visible />);
+    const divs = tagAttrs(html, "div");
+    expect(divs).toHaveLength(1);
+    const attrs = divs[0]!;
+    expect(attrs).toContain('aria-hidden="true"');
+    expect(attrs).toContain('data-testid="table-scroll-hint"');
+    const cls = classAttr(attrs).split(" ");
+    for (const token of [
+      "pointer-events-none",
+      "absolute",
+      "right-px",
+      "z-30",
+      "bg-linear-to-l",
+      "from-background",
+      "to-transparent",
+    ]) {
+      expect(cls).toContain(token);
+    }
+  });
+
+  it("不 visible：什么都不渲染", () => {
+    expect(renderToStaticMarkup(<ScrollHint visible={false} />)).toBe("");
   });
 });

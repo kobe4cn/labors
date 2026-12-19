@@ -67,7 +67,12 @@ _Avoid_: 区域、Zone、Territory
 ### 工作
 
 **Job**:
-Requester 发布的一项工作，写明工作内容、地址和一口价。
+Requester 发布的一项工作，写明工作内容、地址和一口价。发布时可以附照片（Job 照片）：最多 5 张，只收 JPEG、PNG、WebP，不要求现场拍摄（与 Evidence 不同）；只在发布时写一次，之后不增不改。可见范围随 Job 所处阶段变化：
+- 开放阶段（还没被 Grab）：抢单列表能看到这张 Job 的 Worker（与抢单列表同一套判断：Category、Service Area、Credential 等）、本单 Requester（含同一 Organization 的成员）、Operator 可见。
+- Grab 之后：只有本单 Worker、本单 Requester、Operator 可见，其他 Worker 不再可见。
+- 取消或过期之后：照片保留，只有本单 Requester 和 Operator 可见；照片文件不删除。
+- 未登录一律不可见。
+
 _Avoid_: 订单、Order、需求、Task、单子
 
 **Time Window**:
