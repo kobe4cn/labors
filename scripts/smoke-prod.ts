@@ -67,6 +67,7 @@ import { randomInt } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { join } from "node:path";
+import { createGunzip, constants as zlibConstants } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
 
@@ -86,6 +87,7 @@ import { createDisputes } from "../app/core/dispute";
 import type { User } from "../app/core/ports";
 import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { PostgresRepository } from "../app/db/postgres-repository";
+import { JOB_OPENED_CHANNEL } from "../app/db/job-events";
 import { runMigrations } from "../app/db/migrate";
 import { createS3Client, S3PhotoStore } from "../app/photos/s3-photo-store";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
@@ -118,15 +120,15 @@ const PLACEHOLDER_DATABASE_URL =
   "postgres://placeholder@localhost:5432/placeholder";
 /**
  * 实际传给子进程的连接串：宿主机配了（含 CI 的真实库）就用它，没配或是空串
- * 就用占位串。口径同 [4/11] 的 hasDatabase（Boolean），日志泄露检查也查它。
+ * 就用占位串。口径同 [4/12] 的 hasDatabase（Boolean），日志泄露检查也查它。
  */
 const SMOKE_DATABASE_URL = process.env.DATABASE_URL || PLACEHOLDER_DATABASE_URL;
-/** [7/11] 给生产服务设的支付替身开关的值：带标记，断言日志不回显它。 */
+/** [7/12] 给生产服务设的支付替身开关的值：带标记，断言日志不回显它。 */
 const SMOKE_FAKE_GATEWAY_MARKER = "smoke-payment-gateway-marker";
-/** [7/11] 给生产服务设的、格式不对的银行账号加密密钥：带标记，断言日志不回显它。 */
+/** [7/12] 给生产服务设的、格式不对的银行账号加密密钥：带标记，断言日志不回显它。 */
 const SMOKE_BAD_BANK_KEYS_MARKER = "smoke-bank-keys-marker";
 /**
- * [6/11] 照片存储的 4 个必填 S3 变量（#1357），按启动判定列出的顺序；
+ * [6/12] 照片存储的 4 个必填 S3 变量（#1357），按启动判定列出的顺序；
  * 「只缺密钥」那台服务上已配的是另外三个。不 import 名单：冒烟是对构建
  * 产物的黑盒检查。
  */
@@ -281,7 +283,7 @@ function isAllowedExternalSpecifier(
 }
 
 /**
- * [3/11] 调度产物直跑检查（#1710）：build/scheduler/ 下全部 .js（多入口会
+ * [3/12] 调度产物直跑检查（#1710）：build/scheduler/ 下全部 .js（多入口会
  * 拆共享 chunk 到 assets/）里非相对的 import 说明符只能是 node: 内置模块
  * 或 package.json dependencies 里的包——产物在 node 上直跑（operator:create
  * 是部署后手动执行的一次性命令），生产镜像没有 devDependencies，打到 tsx、
@@ -440,8 +442,8 @@ class ProdServer {
           // marketplace.server 的 readStripeEnv 在缺键时会读本地 .env；
           // 配了假值（sk_test_/pk_test_ 测试密钥）生产发布要能走收款分支，
           // 必须同时给 STRIPE_ALLOW_TEST_KEYS=true 显式放行测试密钥并配
-          // STRIPE_WEBHOOK_SECRET，否则 #1179 起发布会 503，[10/11] / [11/11]
-          // 期望 400 的用例全挂。假密钥只会被 [10/11] / [11/11] 的 400 用例
+          // STRIPE_WEBHOOK_SECRET，否则 #1179 起发布会 503，[10/12] / [11/12]
+          // 期望 400 的用例全挂。假密钥只会被 [10/12] / [11/12] 的 400 用例
           // 碰到，两条分别在 Core 的 Category 校验和表单层的字符校验就被
           // 拒，不会真连 Stripe。
           STRIPE_SECRET_KEY: "sk_test_smoke_fake",
@@ -450,7 +452,7 @@ class ProdServer {
           STRIPE_WEBHOOK_SECRET: "whsec_smoke_fake",
           // PAYMENT_GATEWAY 显式置空（#1352，#1302 的 D1）：它是只给 Vitest 的
           // 支付替身开关，生产设了任何非空值都拒绝启动。置空后冒烟结果不受
-          // 开发者 shell 里有没有导出它的影响；[7/11] 用 envOverrides 显式设。
+          // 开发者 shell 里有没有导出它的影响；[7/12] 用 envOverrides 显式设。
           PAYMENT_GATEWAY: "",
           // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
           // 密钥都拒绝启动。显式给一把合法的测试密钥，宿主机 shell 里导出的
@@ -1228,7 +1230,7 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
     // 断言放在所有请求之后：hasLogged 查的是启动以来的全部输出。%00 被
     // isPlausibleId 挡下、查库都发生不了，这些回显都不该出现；#327 后 PG
     // 错误日志也只输出 SQLSTATE 等结构化字段。不断言「没有任何错误日志」：
-    // [4/11] 里 /login 在没有 DATABASE_URL 的环境（占位连接串连不上库）打出
+    // [4/12] 里 /login 在没有 DATABASE_URL 的环境（占位连接串连不上库）打出
     // 500，也在日志里。
     check(
       "服务端日志不回显 %00 的参数值",
@@ -1412,17 +1414,151 @@ async function checkPublishInvalidCharacters(port: number): Promise<void> {
   }
 }
 
+/** 发 NOTIFY 后等 data: changed 的上限（#2193 验收：3 秒内）。 */
+const SSE_DELIVERY_TIMEOUT_MS = 3_000;
+/** 等 LISTEN 连接就位的上限：hub 在第一条 SSE 连接时才建 LISTEN。 */
+const SSE_LISTEN_READY_TIMEOUT_MS = 5_000;
+
+/**
+ * Worker 抢单列表 SSE 的生产实测（#2193）：react-router-serve 自带
+ * compression，若它缓冲 SSE 输出，变化信号会攒在服务端发不出去。以
+ * Worker 会话连上 /worker/job-list-events（带 Accept-Encoding: gzip，让
+ * compression 真正参与），读到连接注释帧、确认 LISTEN 已就位后在
+ * JOB_OPENED_CHANNEL 上发一条 NOTIFY，3 秒内读到 data: changed 就立刻
+ * 断开；超时算失败。没有 DATABASE_URL 时跳过（同 checkAddressLeak）。
+ */
+async function checkJobListEventsDelivery(port: number): Promise<void> {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
+    console.log("  （没有 DATABASE_URL：跳过 SSE 送达检查）");
+    return;
+  }
+  const pool = new Pool({ connectionString: databaseUrl });
+  let req: ReturnType<typeof httpRequest> | undefined;
+  try {
+    await runMigrations(pool);
+    const repo = new PostgresRepository(pool);
+    const randomPhone = () => `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
+    const worker = await repo.createUser({ phone: randomPhone(), role: "worker" });
+    const session = await loginAs(port, repo, worker);
+    if (session === undefined) {
+      return;
+    }
+
+    let text = "";
+    let contentEncoding = "(无)";
+    let status = 0;
+    const waiters: Array<() => void> = [];
+    const onText = () => {
+      for (const waiter of waiters.splice(0)) waiter();
+    };
+    /** 等 text 里出现 needle，超时返回 false。 */
+    const waitFor = (needle: string, ms: number): Promise<boolean> =>
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(text.includes(needle)), ms);
+        const poll = () => {
+          if (text.includes(needle)) {
+            clearTimeout(timer);
+            resolve(true);
+            return;
+          }
+          waiters.push(poll);
+        };
+        poll();
+      });
+
+    req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/worker/job-list-events",
+        method: "GET",
+        headers: {
+          Host: HOST_HEADER,
+          "X-Forwarded-Proto": "https",
+          Cookie: session,
+          Accept: "text/event-stream",
+          "Accept-Encoding": "gzip",
+        },
+      },
+      (res) => {
+        status = res.statusCode ?? 0;
+        contentEncoding = String(res.headers["content-encoding"] ?? "(无)");
+        // compression 若压缩了也必须逐帧 flush：按 SYNC_FLUSH 解压，
+        // 收到多少解多少，攒着不发的话这里同样读不到。
+        const body =
+          contentEncoding === "gzip"
+            ? res.pipe(createGunzip({ flush: zlibConstants.Z_SYNC_FLUSH }))
+            : res;
+        body.on("data", (chunk: Buffer) => {
+          text += chunk.toString("utf8");
+          onText();
+        });
+        body.on("error", () => {});
+      },
+    );
+    req.on("error", () => {});
+    req.end();
+
+    const connected = await waitFor(": connected", SSE_DELIVERY_TIMEOUT_MS);
+    check(
+      "生产构建：Worker 会话连上 /worker/job-list-events → 200 且立刻收到连接注释帧",
+      status === 200 && connected,
+      `期望 200 且 3 秒内读到「: connected」，实际 ${status}，Content-Encoding ${contentEncoding}，已收到 ${JSON.stringify(text.slice(0, 200))}`,
+    );
+    if (!connected) {
+      return;
+    }
+
+    // hub 在第一条连接时才建 LISTEN（[8/12] 的泄露检查已连过一次，一般
+    // 早就就位）：等库里出现这条 LISTEN 再发 NOTIFY，免得信号落空误报。
+    const listenDeadline = Date.now() + SSE_LISTEN_READY_TIMEOUT_MS;
+    let listening = false;
+    while (!listening && Date.now() < listenDeadline) {
+      const result = await pool.query<{ n: number }>(
+        "select count(*)::int as n from pg_stat_activity where query = $1 and state = 'idle'",
+        [`LISTEN "${JOB_OPENED_CHANNEL}"`],
+      );
+      listening = (result.rows[0]?.n ?? 0) > 0;
+      if (!listening) await sleep(100);
+    }
+    check(
+      `生产构建：Web 进程在 ${JOB_OPENED_CHANNEL} 上建好 LISTEN`,
+      listening,
+      `${SSE_LISTEN_READY_TIMEOUT_MS} 毫秒内 pg_stat_activity 里没有 LISTEN "${JOB_OPENED_CHANNEL}" 的连接`,
+    );
+    if (!listening) {
+      return;
+    }
+
+    const sentAt = Date.now();
+    await pool.query("select pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "smoke"]);
+    const delivered = await waitFor("data: changed", SSE_DELIVERY_TIMEOUT_MS);
+    const elapsed = Date.now() - sentAt;
+    check(
+      `生产构建：NOTIFY 后 ${SSE_DELIVERY_TIMEOUT_MS / 1000} 秒内读到 data: changed（compression 没有缓冲 SSE 输出）`,
+      delivered && !text.includes("smoke"),
+      delivered
+        ? `读到了信号，但帧里带出了 NOTIFY payload：${JSON.stringify(text.slice(0, 200))}`
+        : `${elapsed} 毫秒内没读到 data: changed（Content-Encoding ${contentEncoding}）：可能是 compression 或中间层在缓冲 SSE 输出，检查响应头 Cache-Control: no-transform 是否还在；已收到 ${JSON.stringify(text.slice(0, 200))}`,
+    );
+  } finally {
+    req?.destroy();
+    await pool.end();
+  }
+}
+
 async function main(): Promise<void> {
   const hasDatabase = Boolean(process.env.DATABASE_URL);
 
-  console.log("[1/11] npm run build（APP_ORIGIN=https://app.example）");
+  console.log("[1/12] npm run build（APP_ORIGIN=https://app.example）");
   const build = await run("npm", ["run", "build"], { ...process.env, APP_ORIGIN });
   if (!build.ok) {
     failures.push(`构建失败（退出码非 0）：\n${build.output}`);
     return;
   }
 
-  console.log("[2/11] 检查构建产物的 allowedActionOrigins");
+  console.log("[2/12] 检查构建产物的 allowedActionOrigins");
   const bundle = await readFile(join(ROOT, "build", "server", "index.js"), "utf8");
   check(
     "构建产物导出的 allowedActionOrigins 包含 app.example",
@@ -1435,7 +1571,7 @@ async function main(): Promise<void> {
   // 执行：这里同时验「产物不依赖 devDependencies」和「入口能跑、缺参时
   // 干净地报用法」。不带参数在碰仓库之前就被用法校验拦下，占位连接串
   // 不会被真的连上；stdout 为空，output 就是 stderr。
-  console.log("[3/11] 调度产物直跑检查（#1710：operator:create 不依赖 devDependencies）");
+  console.log("[3/12] 调度产物直跑检查（#1710：operator:create 不依赖 devDependencies）");
   await checkSchedulerBuildImports();
   const operatorCreateNoArgs = await run(
     "node",
@@ -1450,7 +1586,7 @@ async function main(): Promise<void> {
       + `${operatorCreateNoArgs.exitCode}，输出 ${JSON.stringify(operatorCreateNoArgs.output.slice(0, 300))}`,
   );
 
-  console.log(`[4/11] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
+  console.log(`[4/12] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
   const port = await freePort();
   const normal = await ProdServer.start("server(APP_ORIGIN=https://app.example)", port, APP_ORIGIN);
 
@@ -1653,7 +1789,7 @@ async function main(): Promise<void> {
   // 不再是「先启动、第一个请求才 500」，而是 react-router-serve 加载 build
   // 时统一判定就抛错、进程以退出码 1 退出。
   console.log(
-    "[5/11] APP_ORIGIN 为空串的服务（#1711：Web 核心配置缺了启动即退出）",
+    "[5/12] APP_ORIGIN 为空串的服务（#1711：Web 核心配置缺了启动即退出）",
   );
   const emptyOrigin = await ProdServer.startExpectingExit(
     'server(APP_ORIGIN="")',
@@ -1677,7 +1813,7 @@ async function main(): Promise<void> {
     emptyOrigin.log(),
   );
 
-  console.log("[5/11] SESSION_SECRET 为空串的服务（#1711）");
+  console.log("[5/12] SESSION_SECRET 为空串的服务（#1711）");
   const emptySecret = await ProdServer.startExpectingExit(
     'server(SESSION_SECRET="")',
     await freePort(),
@@ -1702,7 +1838,7 @@ async function main(): Promise<void> {
     emptySecret.log(),
   );
 
-  console.log('[6/11] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
+  console.log('[6/12] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
   const missingSmsPort = await freePort();
   const missingSms = await ProdServer.startExpectingExit(
     'server(AWS_SMS_SECRET_ACCESS_KEY="")',
@@ -1736,7 +1872,7 @@ async function main(): Promise<void> {
   // 退路，生产缺配置和短信同一个形状——启动判定里就拦下，不是等第一次
   // 读 /photos/:ref 才 500。变量名在这里写死不 import：冒烟是对构建产物的
   // 黑盒检查。
-  console.log("[6/11] 照片存储缺配置的服务（#1357：缺配置启动即退出）");
+  console.log("[6/12] 照片存储缺配置的服务（#1357：缺配置启动即退出）");
   const missingS3 = await ProdServer.startExpectingExit(
     'server(S3_SECRET_ACCESS_KEY="")',
     await freePort(),
@@ -1783,7 +1919,7 @@ async function main(): Promise<void> {
     missingAllS3.log(),
   );
 
-  console.log("[7/11] 生产设了支付替身开关的服务（#1352：设了 PAYMENT_GATEWAY 启动即退出）");
+  console.log("[7/12] 生产设了支付替身开关的服务（#1352：设了 PAYMENT_GATEWAY 启动即退出）");
   const fakeGatewayPort = await freePort();
   const fakeGateway = await ProdServer.startExpectingExit(
     `server(PAYMENT_GATEWAY="${SMOKE_FAKE_GATEWAY_MARKER}")`,
@@ -1809,7 +1945,7 @@ async function main(): Promise<void> {
   );
 
   console.log(
-    "[7/11] 生产银行账号加密密钥配错的服务（#1380：没配、格式不对、等于开发回退密钥都启动即退出）",
+    "[7/12] 生产银行账号加密密钥配错的服务（#1380：没配、格式不对、等于开发回退密钥都启动即退出）",
   );
   // 三种坏配置各起一个服务，其余配置都是能正常启动的值。secret 是这个值
   // 里不能进日志的那一段：没配时值是空串，没有可泄漏的内容，不查。
@@ -1854,17 +1990,20 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log("[8/11] 地址泄露检查（#203，Grab 前后各一遍）");
+  console.log("[8/12] 地址泄露检查（#203，Grab 前后各一遍）");
   await checkAddressLeak(port);
 
-  console.log("[9/11] %00 id 检查（#281 的验收 4）");
+  console.log("[9/12] %00 id 检查（#281 的验收 4）");
   await checkMalformedIds(port, normal);
 
-  console.log("[10/11] 发布页 400 检查（#1010：生产配了假 Stripe 密钥）");
+  console.log("[10/12] 发布页 400 检查（#1010：生产配了假 Stripe 密钥）");
   await checkPublishUnknownCategory(port);
 
-  console.log("[11/11] 发布页字符校验检查（#525：%FF / RLO / ZWSP）");
+  console.log("[11/12] 发布页字符校验检查（#525：%FF / RLO / ZWSP）");
   await checkPublishInvalidCharacters(port);
+
+  console.log("[12/12] Worker 抢单列表 SSE 在生产构建下及时送达（#2193）");
+  await checkJobListEventsDelivery(port);
 }
 
 try {
