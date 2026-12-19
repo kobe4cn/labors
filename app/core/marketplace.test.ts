@@ -13,6 +13,7 @@ import {
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
 import {
   JobNotHideableError,
+  TopUpAlreadyPaidError,
   TopUpAlreadyPendingError,
   type ChangeJobPriceResult,
 } from "./marketplace/jobs";
@@ -7583,6 +7584,242 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
+  });
+});
+
+describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
+  /**
+   * 造一张已付款 open 的 Job（price 10_000、general-repair 费率
+   * 5% + $0.30，账上有首次付款的 Secured Amount + Service Fee 两笔），
+   * 不加价——pending 由各用例自己造。
+   */
+  async function seedPaidOpenJob() {
+    const { marketplace, repo, clock, payments } = await setup({
+      instantPayment: false,
+    });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "general-repair",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    const job = await marketplace.getJob(awaiting.id);
+    assert(job !== undefined && job.status === "open");
+    return { marketplace, repo, clock, payments, job };
+  }
+
+  /** 造一笔加价 pending（10_000 → 20_000：amount 10_000、fee 差 500）。 */
+  async function seedPendingIncrease(
+    marketplace: Marketplace,
+    jobId: string,
+  ) {
+    const pending = await marketplace.changeJobPrice("r1", jobId, 20_000);
+    assert(pending.kind === "topUpPending");
+    return pending;
+  }
+
+  it("放弃：取消 PI、Top-up 转 void，Job 价格、账本、开放阶段都不变（#1990）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const pending = await seedPendingIncrease(marketplace, job.id);
+    const paymentIntentId = pending.topUp.paymentIntentId;
+    assert(paymentIntentId !== undefined);
+    const ledgerBefore = await marketplace.getLedger();
+    const jobBefore = await marketplace.getJob(job.id);
+    const phaseBefore = await repo.getJobOpenPhase(job.id);
+
+    await marketplace.abandonTopUp("r1", job.id);
+
+    const topUp = await repo.getTopUp(pending.topUp.id);
+    expect(topUp?.status).toBe("void");
+    expect(topUp?.paymentIntentId).toBe(paymentIntentId);
+    expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+      "canceled",
+    );
+    expect(await marketplace.getJob(job.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(await repo.getJobOpenPhase(job.id)).toEqual(phaseBefore);
+    expect(payments.charges).toHaveLength(0);
+    expect(payments.refunds).toHaveLength(0);
+  });
+
+  it("放弃后同价再加价：新建一笔 Top-up、建新 PI，不再沿用已作废那一笔（pending 不能把 Job 卡死，#1990、#2119 补充）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const first = await seedPendingIncrease(marketplace, job.id);
+    await marketplace.abandonTopUp("r1", job.id);
+
+    const second = await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+    assert(second.kind === "topUpPending");
+    expect(second.topUp.id).not.toBe(first.topUp.id);
+    expect(second.topUp).toMatchObject({
+      kind: "price_change",
+      newPrice: 20_000,
+      amount: 10_000,
+      fee: 500,
+      status: "pending",
+    });
+    expect(second.topUp.paymentIntentId).not.toBe(first.topUp.paymentIntentId);
+    expect(second.clientSecret).not.toBe(first.clientSecret);
+    expect(topUpIntents(payments)).toHaveLength(2);
+    expect((await topUpsOf(repo, job.id)).map((t) => t.status)).toEqual([
+      "void",
+      "pending",
+    ]);
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+  });
+
+  it("补付期间降过价、放弃后再加价：差额按降价后的价格重新算（#1990，#2119 补充）", async () => {
+    const { marketplace, repo, job } = await seedPaidOpenJob();
+    const first = await marketplace.changeJobPrice("r1", job.id, 12_000);
+    assert(first.kind === "topUpPending");
+    // 降价不看 pending Top-up，照旧立即生效（Job 价格 9_000、Fee 净额 480）
+    const lowered = await marketplace.changeJobPrice("r1", job.id, 9_000);
+    expect(lowered.kind).toBe("changed");
+    expect((await marketplace.getJob(job.id))?.price).toBe(9_000);
+    await marketplace.abandonTopUp("r1", job.id);
+
+    const again = await marketplace.changeJobPrice("r1", job.id, 12_000);
+
+    assert(again.kind === "topUpPending");
+    // 差额对账本净额算：价差 12_000 − 9_000 = 3_000，Fee 差 630 − 480 = 150
+    expect(again.topUp).toMatchObject({
+      kind: "price_change",
+      newPrice: 12_000,
+      amount: 3_000,
+      fee: 150,
+      status: "pending",
+    });
+    expect(again.topUp.id).not.toBe(first.topUp.id);
+    expect(again.clientSecret).not.toBe(first.clientSecret);
+    expect((await topUpsOf(repo, job.id)).map((t) => t.status)).toEqual([
+      "void",
+      "pending",
+    ]);
+    expect((await marketplace.getJob(job.id))?.price).toBe(9_000);
+  });
+
+  it("PI 已在网关侧被取消（fail）：放弃照常作废，再加价拿到新的 clientSecret（#1990，#2119 补充）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const first = await seedPendingIncrease(marketplace, job.id);
+    const paymentIntentId = first.topUp.paymentIntentId;
+    assert(paymentIntentId !== undefined);
+    await payments.fail(paymentIntentId);
+    expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+      "canceled",
+    );
+
+    await marketplace.abandonTopUp("r1", job.id);
+
+    expect(await repo.getTopUp(first.topUp.id)).toMatchObject({
+      status: "void",
+    });
+    const second = await marketplace.changeJobPrice("r1", job.id, 20_000);
+    assert(second.kind === "topUpPending");
+    expect(second.clientSecret).not.toBe(first.clientSecret);
+    expect(second.topUp.paymentIntentId).not.toBe(paymentIntentId);
+  });
+
+  it("放弃后 PI 才到账：confirmTopUp 全额退回（amount + fee），Top-up 转 refunded，价格与账本不变（#1990）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const pending = await seedPendingIncrease(marketplace, job.id);
+    const paymentIntentId = pending.topUp.paymentIntentId;
+    assert(paymentIntentId !== undefined);
+    await marketplace.abandonTopUp("r1", job.id);
+    const ledgerBefore = await marketplace.getLedger();
+
+    // 放弃后钱才到网关（晚到的成功事件），confirmTopUp 退回
+    await payments.succeed(paymentIntentId);
+    await marketplace.confirmTopUp(pending.topUp.id, paymentIntentId);
+
+    expect(payments.refunds).toHaveLength(1);
+    const refund = payments.refunds[0];
+    assert(refund !== undefined);
+    expect(refund.paymentIntentId).toBe(paymentIntentId);
+    expect(refund.amount).toBe(10_500);
+    expect(refund.idempotencyKey).toBe(`topup-refund:${pending.topUp.id}`);
+    expect(await repo.getTopUp(pending.topUp.id)).toMatchObject({
+      status: "refunded",
+      refundReference: refund.reference,
+    });
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("取消时网关说 PI 已扣款成功：抛 TopUpAlreadyPaidError，不作废、Top-up 留 pending（钱由 confirmTopUp 生效或退回，#1990）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const pending = await seedPendingIncrease(marketplace, job.id);
+    const paymentIntentId = pending.topUp.paymentIntentId;
+    assert(paymentIntentId !== undefined);
+    // Requester 刚在付款页付完，放弃撞上已成功
+    await payments.succeed(paymentIntentId);
+    const topUpsBefore = await topUpsOf(repo, job.id);
+    const ledgerBefore = await marketplace.getLedger();
+
+    await expect(marketplace.abandonTopUp("r1", job.id)).rejects.toThrow(
+      TopUpAlreadyPaidError,
+    );
+
+    expect(await topUpsOf(repo, job.id)).toEqual(topUpsBefore);
+    expect(await repo.getTopUp(pending.topUp.id)).toMatchObject({
+      status: "pending",
+    });
+    expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+      "succeeded",
+    );
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(payments.refunds).toHaveLength(0);
+  });
+
+  it("取消时网关抛错：原样上抛，Top-up 留 pending、PI 状态不动（#1990）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const pending = await seedPendingIncrease(marketplace, job.id);
+    const paymentIntentId = pending.topUp.paymentIntentId;
+    assert(paymentIntentId !== undefined);
+    const cancelSpy = vi
+      .spyOn(payments, "cancelPaymentIntent")
+      .mockRejectedValueOnce(new Error("gateway unavailable"));
+
+    await expect(marketplace.abandonTopUp("r1", job.id)).rejects.toThrow(
+      "gateway unavailable",
+    );
+
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(cancelSpy).toHaveBeenCalledWith(paymentIntentId);
+    expect(await repo.getTopUp(pending.topUp.id)).toMatchObject({
+      status: "pending",
+    });
+    expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+      "requires_payment_method",
+    );
+    expect(payments.refunds).toHaveLength(0);
+  });
+
+  it("没有 pending 的 Price Change Top-up、不是这张 Job 的 Requester：拒绝且不调网关（#1990）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+
+    // 从没加过价
+    await expect(marketplace.abandonTopUp("r1", job.id)).rejects.toThrow(
+      /no pending price change top-up/,
+    );
+    // 别人的 Job
+    await expect(marketplace.abandonTopUp("r2", job.id)).rejects.toThrow(
+      /cannot be abandoned/,
+    );
+    // 不存在的 Job
+    await expect(marketplace.abandonTopUp("r1", "missing")).rejects.toThrow(
+      /not found/,
+    );
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    // 已放弃过（Top-up 已 void）：再放弃也没有 pending 可放弃，只有
+    // 第一次真的取消过 PI
+    const pending = await seedPendingIncrease(marketplace, job.id);
+    await marketplace.abandonTopUp("r1", job.id);
+    await expect(marketplace.abandonTopUp("r1", job.id)).rejects.toThrow(
+      /no pending price change top-up/,
+    );
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(await topUpsOf(repo, job.id)).toHaveLength(1);
   });
 });
 

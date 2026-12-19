@@ -38,7 +38,9 @@ import {
   respondToLatestVariation,
 } from "../variation";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
+import { TopUpAlreadyPaidError } from "./top-up-already-paid";
 import { TopUpAlreadyPendingError } from "./top-up-already-pending";
+import { cancelAndVoidTopUp } from "./top-up-void";
 import {
   notifyVariationApproved,
   variationApprovalEntries,
@@ -82,6 +84,13 @@ export {
   TopUpAlreadyPendingError,
   isTopUpAlreadyPendingError,
 } from "./top-up-already-pending";
+// TopUpAlreadyPaidError / isTopUpAlreadyPaidError 同上放独立模块
+// （top-up-void.ts 的 "paid" 结果在 abandonTopUp 里转成它），这里原样
+// 再导出，对外入口不变。
+export {
+  TopUpAlreadyPaidError,
+  isTopUpAlreadyPaidError,
+} from "./top-up-already-paid";
 
 /**
  * changeJobPrice 的结果（#2041，ADR 0018）：降价立即生效返回 changed；
@@ -539,6 +548,21 @@ export interface JobCommands {
     newPrice: Cents,
     paymentLimitCents?: Cents,
   ): Promise<ChangeJobPriceResult>;
+  /**
+   * 该 Job 的 Requester 放弃一笔 pending 的 Price Change Top-up（#2293，
+   * ADR 0018「Requester 也可以自己放弃」）：取消它的 PaymentIntent 并把
+   * Top-up 转 void——Job 价格、账本、开放阶段都不变；放弃之后再到账的
+   * 钱由 confirmTopUp 全额退回。放弃解开了「一次只有一笔」的 pending
+   * 槽位：之后再加价（同价或按新价）能新建一笔 Top-up 和新 PI（差额按
+   * 当前的价格与账本净额重算）。
+   *
+   * 取消时网关说 PI 已经扣款成功（Requester 正在付款的竞态）就不作废，
+   * 抛 TopUpAlreadyPaidError——那笔钱会被 confirmTopUp 生效或全额退回。
+   * 没有 pending 的 Price Change Top-up（包括已 void / applied /
+   * refunded 的）、不是这张 Job 的 Requester、Job 不存在时抛普通 Error
+   * 且不调网关（归属检查在读 Top-up 与调网关之前）。
+   */
+  abandonTopUp(requesterId: string, jobId: string): Promise<void>;
   /**
    * 支付成功结算（#692，#517 / #523 的决定 Q1=A：先落库、webhook 推进）：
    * 只对 pendingPayment 的 Job 生效——按付款记录（getJobPayment）的
@@ -1744,6 +1768,41 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new Error(`job ${jobId} is no longer open`);
       }
       return { kind: "changed", job: changed };
+    },
+
+    async abandonTopUp(requesterId, jobId) {
+      // 归属检查在读 Top-up 与调网关之前（照 changeJobPrice）：不存在的
+      // Job、别人的单都抛普通 Error，不调网关、不写任何数据。
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if (job.requesterId !== requesterId) {
+        throw new Error(
+          `job ${jobId} cannot be abandoned by requester ${requesterId}`,
+        );
+      }
+      // 放弃的对象只能是「现在还是 pending 的那笔 Price Change Top-up」：
+      // applied 的已生效（钱已入账、价格已变），void / refunded 没有可
+      // 放弃的东西。取不到就拒绝，网关一个调用都不发。
+      const topUps = await repo.getTopUpsByJobIds([jobId]);
+      const topUp = (topUps.get(jobId) ?? []).find(
+        (candidate) =>
+          candidate.kind === "price_change" && candidate.status === "pending",
+      );
+      if (topUp === undefined) {
+        throw new Error(
+          `job ${jobId} has no pending price change top-up to abandon`,
+        );
+      }
+      // 取消 PI 再作废是共用步骤（Variation 过期作废与 due rule 子票
+      // 复用）。取消回 succeeded 是 Requester 正在付款的竞态：绝不作废
+      // （那笔钱会被 confirmTopUp 生效或全额退回），抛业务错；网关抛错
+      // 原样上抛，Top-up 留 pending 交给 confirmTopUp 兜底。
+      const outcome = await cancelAndVoidTopUp({ repo, payments }, topUp);
+      if (outcome === "paid") {
+        throw new TopUpAlreadyPaidError(jobId, topUp.id);
+      }
     },
 
     async confirmJobPayment(jobId, paymentIntentId, charged) {
