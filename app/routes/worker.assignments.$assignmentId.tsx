@@ -309,11 +309,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 裁决状态卡不渲染（disputeView 为 null，例如 Rework 后重交回到
   // evidenceSubmitted、disputedAt 保留）时不取说明、不翻译（#1394）。
   let ownStatement: LocalizedText | undefined = undefined;
+  // 时间线的结案时刻（#2150）：与上面的 disputeView 同一个口径——只认
+  // 资金类裁决经财务确认（view.kind === "resolved"）的记录，把
+  // resolvedAt 交给 assignmentTimeline；只提交未确认、Rework 都没有值，
+  // 时间线维持「Dispute 中」。不新增查库（复用这次 disputes.get）。
+  let disputeResolvedAt: Date | undefined = undefined;
   if (assignment.disputedAt !== undefined) {
     const dispute = await disputes.get(assignment.id);
     canRate = isRatable(assignment, dispute);
     const view = workerDisputeView(assignment, dispute, job);
     if (view?.kind === "resolved") {
+      disputeResolvedAt = dispute?.resolvedAt;
       disputeView = {
         kind: "resolved",
         verdict: view.verdict,
@@ -508,7 +514,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     title: job.title,
     translatedTitle,
     status: assignment.status,
-    timeline: assignmentTimeline(assignment, lang, isDelivery),
+    timeline: assignmentTimeline(assignment, lang, isDelivery, disputeResolvedAt),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
     // 签到未开放时的提示时间（#1619）：服务端按 Pacific/Auckland 格式化，
     // 同一天只写时间、跨天带日期（写法同 timeWindowText）。

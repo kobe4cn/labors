@@ -5,7 +5,8 @@
 // 带账本分录 id；#1922 幂等冲突归到端口的 GatewayIdempotencyConflictError；
 // #1986 加 Top-up 的收款意图创建与取消，兜底查询跳过 Top-up 的意图，
 // ADR 0018；#1987 Top-up 的幂等冲突也归到同一个端口错误；#2091 加按
-// 退款号取退款 getRefund，退款对账读侧）。
+// 退款号取退款 getRefund，退款对账读侧；#2131 加按收款意图列退款的
+// listRefunds（列表接口强一致、翻页取全），重放核对用）。
 // #1010 起由 app/core/marketplace.server.ts 接线；#1452 起 dev 和生产都用
 // 本适配器（只有 Vitest 经 PAYMENT_GATEWAY=fake 用 Fake）。#1451 起接线处
 // 把可选的 STRIPE_API_BASE 经 parseApiBaseUrl 校验后作为 apiBase 传入：
@@ -255,12 +256,21 @@ function toGatewayRefundInfo(refund: Stripe.Refund): GatewayRefundInfo {
   if (status === null || !isGatewayRefundStatus(status)) {
     throw new Error(`unexpected Refund status: ${String(status)}`);
   }
-  return {
+  const info: GatewayRefundInfo = {
     id: refund.id,
     paymentIntentId,
     amount: refund.amount,
     status,
   };
+  // metadata.ledgerEntryId 是退款派发写进网关的对账标记（#1474）：
+  // listRefunds 读回时据此认出「这笔退款是规则退的」（#2131）。metadata
+  // 是网关侧数据，不盲信形状：非空字符串才带上，其余（缺键、null、空串、
+  // 非字符串）按「没有这个 metadata」处理
+  const { ledgerEntryId } = refund.metadata ?? {};
+  if (typeof ledgerEntryId === "string" && ledgerEntryId !== "") {
+    info.ledgerEntryId = ledgerEntryId;
+  }
+  return info;
 }
 
 /**
@@ -552,6 +562,37 @@ export function createStripeGateway(
         throw error;
       }
       return toGatewayRefundInfo(refund);
+    },
+
+    // #2131：按收款意图列出全部退款，幂等键过期后重放的核对用：网关答
+    // 「已全额退款」时，派发规则向网关查实际已退了多少，和账上核对后
+    // 决定补落记录还是告警停手。用列表接口不用 Search：Search 数据可查
+    // 有约 1 分钟延迟，对账要的是当下强一致的答案。翻页取全——核对比
+    // 的是总额，少一页就是把「对得上」错报成「对不上」。只读、不缓存
+    // （多实例约束）；网关自己的故障照旧原样抛，调用方据此把「核对
+    // 不了」和「对不上账」分开。
+    async listRefunds(paymentIntentId: string): Promise<GatewayRefundInfo[]> {
+      const refunds: GatewayRefundInfo[] = [];
+      let startingAfter: string | undefined;
+      for (;;) {
+        const page = await stripe.refunds.list({
+          payment_intent: paymentIntentId,
+          // Stripe 单页上限就是 100
+          limit: 100,
+          ...(startingAfter === undefined
+            ? {}
+            : { starting_after: startingAfter }),
+        });
+        for (const refund of page.data) {
+          refunds.push(toGatewayRefundInfo(refund));
+        }
+        // 空页还报 has_more 就停： 防 startsAfter 取不到、死循环
+        const last = page.data[page.data.length - 1];
+        if (!page.has_more || last === undefined) {
+          return refunds;
+        }
+        startingAfter = last.id;
+      }
     },
 
     // #1122：Organization 绑定付款方式（ADR 0010）。每个 Organization

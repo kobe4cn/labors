@@ -3,7 +3,8 @@
 // SetupIntent 操作与离线扣款结果，ADR 0010；#1317 加 SetupIntent 不存在
 // 的错误类型；#1341 加「已全额退款」的错误类型；#1474 退款带账本分录 id；
 // #1986 加 Top-up 的收款意图创建、取消与兜底查询的 Top-up 排除，ADR 0018；
-// #2091 加按退款号取退款 getRefund，退款对账用）。
+// #2091 加按退款号取退款 getRefund，退款对账用；#2131 加按收款意图列
+// 退款的 listRefunds，幂等键过期后重放的核对用）。
 
 import type { Cents } from "../money";
 
@@ -142,14 +143,21 @@ export type GatewayRefundStatus =
   | "requires_action";
 
 /**
- * getRefund 读回的退款信息（#2091）：金额单位分；paymentIntentId 是这笔
- * 退款退的是哪笔收款意图（Stripe 的 payment_intent，统一取 id）。
+ * getRefund / listRefunds 读回的退款信息（#2091）：金额单位分；
+ * paymentIntentId 是这笔退款退的是哪笔收款意图（Stripe 的
+ * payment_intent，统一取 id）。
  */
 export interface GatewayRefundInfo {
   id: string;
   paymentIntentId: string;
   amount: Cents;
   status: GatewayRefundStatus;
+  /**
+   * 退款 metadata 里的账本分录 id（#2131）：退款派发发出的退款网关侧都
+   * 带（#1474），listRefunds 读回时据此认出「这笔退款是规则退的」；没有
+   * 这个 metadata 的退款（网关外退款、没有分录的路径）不带这个字段。
+   */
+  ledgerEntryId?: string;
 }
 
 /** 支付网关：真实实现涉及真实资金，红线外另票处理；Core 只面对接口。 */
@@ -225,6 +233,17 @@ export interface PaymentGateway {
    * 照旧原样抛，不归成「不存在」。
    */
   getRefund(refundId: string): Promise<GatewayRefundInfo | undefined>;
+
+  /**
+   * 列出这笔收款意图上的全部退款（#2131，退款派发对账 6/6）：幂等键
+   * 过期后重放、网关答「已全额退款」时，派发规则向网关查这笔收款实际
+   * 已退了多少（succeeded / pending 的金额之和），和账上核对后决定补落
+   * 记录还是告警停手。列表接口强一致（Search 数据可查有约 1 分钟延迟，
+   * 对账不能用），真实实现翻页取全：少一页就是把「对得上」错报成
+   * 「对不上」。只读，不缓存退款（多实例约束）；网关自己的故障（网络、
+   * 鉴权等）照旧原样抛，调用方据此把「核对不了」和「对不上账」分开。
+   */
+  listRefunds(paymentIntentId: string): Promise<GatewayRefundInfo[]>;
 
   /**
    * 为 Organization 建网关侧的 Customer（ADR 0010：每个 Organization 一个

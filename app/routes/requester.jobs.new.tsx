@@ -314,9 +314,10 @@ export async function action({ request }: Route.ActionArgs) {
         addressSuburb: parsed.input.address.suburb,
         addressCity: parsed.input.address.city,
       };
+      const now = new Date();
       const [favorite, priority] = await Promise.all([
-        hasFavoriteCandidates(repo, candidateJob),
-        hasPriorityCandidates(repo, candidateJob, new Date()),
+        hasFavoriteCandidates(repo, candidateJob, now),
+        hasPriorityCandidates(repo, candidateJob, now),
       ]);
       publicPhaseCandidates = { favorite, priority };
     } catch (candidateError) {

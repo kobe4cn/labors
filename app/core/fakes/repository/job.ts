@@ -132,7 +132,7 @@ function copyJobPayment(payment: JobPayment): JobPayment {
  * paymentIntentId / refundReference）没有值时都不带键（同 jobFromRow
  * 的口径），展开拷贝不会带出 undefined 值的键。
  */
-function copyTopUp(topUp: TopUp): TopUp {
+export function copyTopUp(topUp: TopUp): TopUp {
   return {
     ...topUp,
     createdAt: new Date(topUp.createdAt),
@@ -332,7 +332,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   }
 
   /** 把 pending 的 Top-up 登记进槽位索引（新建与回滚恢复共用）。 */
-  private indexPendingTopUp(topUp: TopUp): void {
+  protected indexPendingTopUp(topUp: TopUp): void {
     if (topUp.status !== "pending") return;
     if (topUp.kind === "price_change") {
       this.pendingPriceChangeByJob.set(topUp.jobId, topUp.id);
@@ -342,7 +342,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   }
 
   /** Top-up 离开 pending 时把槽位让出来（转 applied / void / refunded）。 */
-  private unindexPendingTopUp(topUp: TopUp): void {
+  protected unindexPendingTopUp(topUp: TopUp): void {
     if (topUp.kind === "price_change") {
       // 槽位上的 id 不是这笔（脏数据）就不动：索引只是加速，误删会
       // 放开「一次只有一笔」的口子。
