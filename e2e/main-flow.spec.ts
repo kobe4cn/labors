@@ -10012,7 +10012,8 @@ test.describe.serial("主链路", () => {
   });
 
   // #2094（票面 Browser check 2–4）：operator-1（finance，#374 用例已登录）
-  // 从详情页入口进登记页，两条分录各显示 memo 与金额；原因留空提交只在
+  // 从详情页入口进登记页，两条分录各显示来源标签（#2196：Job price /
+  // Service Fee，不显示账本 memo 原文）与金额；原因留空提交只在
   // 字段下提示、不弹确认框；填好退款号和原因后弹确认框，列出分录金额、
   // 退款号、原因，点取消后框关、两条分录都还在。成功登记要网关上真有这
   // 笔退款（e2e 的 Web 进程不连网关），由路由测试覆盖，这里不点确认。
@@ -10039,8 +10040,19 @@ test.describe.serial("主链路", () => {
 
     const rows = page.getByRole("main").locator("tbody tr");
     await expect(rows).toHaveCount(2);
-    const securedRow = rows.filter({ hasText: "Refund Secured Amount" });
-    const feeRow = rows.filter({ hasText: "Refund Service Fee" });
+    // #2196：摘要列按分录来源显示本地化标签，不出现 memo 原文。
+    await expect(
+      page.getByRole("columnheader", { name: "Source", exact: true }),
+    ).toHaveCount(1);
+    const securedRow = rows.filter({
+      has: page.getByRole("cell", { name: "Job price", exact: true }),
+    });
+    const feeRow = rows.filter({
+      has: page.getByRole("cell", { name: "Service Fee", exact: true }),
+    });
+    await expect(
+      rows.filter({ hasText: /Refund (Secured Amount|Service Fee)/ }),
+    ).toHaveCount(0);
     await expect(securedRow).toHaveCount(1);
     await expect(securedRow).toContainText("NZ$120.00");
     await expect(feeRow).toHaveCount(1);
@@ -10064,7 +10076,11 @@ test.describe.serial("主链路", () => {
     await reason.fill("Refunded manually in Stripe dashboard");
     await form.getByRole("button", { name: "Register refund" }).click();
     await expect(dialog).toBeVisible();
-    await expect(dialog).toContainText("Refund Secured Amount");
+    // 确认框的分录一项显示来源标签（#2196），不显示 memo 原文。
+    await expect(
+      dialog.getByRole("definition").filter({ hasText: /^Job price$/ }),
+    ).toHaveCount(1);
+    await expect(dialog).not.toContainText("Refund Secured Amount");
     await expect(dialog).toContainText("NZ$120.00");
     await expect(dialog).toContainText("re_e2e2094");
     await expect(dialog).toContainText("Refunded manually in Stripe dashboard");
