@@ -12,6 +12,7 @@ import type {
   Assignment,
   Job,
   JobPayment,
+  OrganizationMember,
   Repository,
   User,
 } from "../core/ports";
@@ -24,6 +25,10 @@ export interface RequesterJobAccess {
   row: RequesterJobRow;
   /** Organization 名义放行时的 orgId；本人单为 undefined。 */
   onBehalfOf?: string;
+  /** Organization 名义放行时，归属门刚现查到的成员行（角色与付款上限，
+   *  #2351 供付款页、详情页判 canPayTopUp，不再多查一次）；本人单为
+   *  undefined。 */
+  member?: OrganizationMember;
   assignments: readonly Assignment[];
   ledger: readonly LedgerEntry[];
 }
@@ -49,6 +54,7 @@ export async function loadRequesterJobAccess(
     return undefined;
   }
   let onBehalfOf: string | undefined = undefined;
+  let member: OrganizationMember | undefined = undefined;
   if (job.requesterId !== user.id) {
     // 不是本人的单：只有 Organization 名下的（requesterId 是合法 orgId
     // 且当前用户此刻是它的 Member）才放行；别人的 user id 过不了
@@ -56,7 +62,7 @@ export async function loadRequesterJobAccess(
     if (!isValidOrgId(job.requesterId)) {
       return undefined;
     }
-    const member = await repo.getOrganizationMember(job.requesterId, user.id);
+    member = await repo.getOrganizationMember(job.requesterId, user.id);
     if (member === undefined) {
       return undefined;
     }
@@ -86,5 +92,5 @@ export async function loadRequesterJobAccess(
   if (row === undefined) {
     return undefined;
   }
-  return { job, row, onBehalfOf, assignments, ledger };
+  return { job, row, onBehalfOf, member, assignments, ledger };
 }

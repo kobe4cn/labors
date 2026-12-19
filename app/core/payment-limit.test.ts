@@ -10,6 +10,8 @@ import {
   slashBackslash,
 } from "../test/malicious-inputs";
 import {
+  canPayTopUp,
+  exceedsPaymentLimit,
   MAX_PAYMENT_LIMIT_CENTS,
   parsePaymentLimitCents,
 } from "./payment-limit";
@@ -81,5 +83,97 @@ describe("parsePaymentLimitCents（数值边界，AC2）", () => {
       MAX_PAYMENT_LIMIT_CENTS,
     );
     expect(MAX_PAYMENT_LIMIT_CENTS).toBe(200_000_000);
+  });
+});
+/**
+ * Top-up 的付款权限（#2351，#2172 人的决定「谁有权发起这笔补付，谁就
+ * 能付」）：Price Change 补付与加价同一口径（新价 + 按新价重算的
+ * Service Fee 不超过上限），Variation 任何 Member 都可以（ADR 0010）。
+ * 测试数据：$120 → $150，费率 5% + 30 分，新总额 15000 + 780 = 15780。
+ */
+describe("exceedsPaymentLimit", () => {
+  const rate = { bps: 500, fixed: 30 };
+
+  it("新总额恰好等于上限：不超限", () => {
+    expect(exceedsPaymentLimit(15000, rate, 15780)).toBe(false);
+  });
+
+  it("上限少 1 分：超限", () => {
+    expect(exceedsPaymentLimit(15000, rate, 15779)).toBe(true);
+  });
+
+  it("上限为 undefined：不限额", () => {
+    expect(exceedsPaymentLimit(15000, rate, undefined)).toBe(false);
+  });
+
+  it("上限 0：任何正价都超限", () => {
+    expect(exceedsPaymentLimit(1, rate, 0)).toBe(true);
+  });
+});
+
+describe("canPayTopUp", () => {
+  const job = {
+    requesterId: "org_1",
+    category: {
+      categoryId: "cleaning",
+      name: "Cleaning",
+      serviceFeeRate: { bps: 500, fixed: 30 },
+    },
+  } as const;
+  const priceChange = { kind: "price_change", newPrice: 15000 } as const;
+  const variation = { kind: "variation" } as const;
+  const member = (extra: { paymentLimitCents?: number } = {}) =>
+    ({ orgId: "org_1", userId: "u_2", role: "member", ...extra }) as const;
+
+  it("个人单（没有成员身份）：放行", () => {
+    expect(canPayTopUp(undefined, priceChange, job)).toBe(true);
+  });
+
+  it("admin：不限额放行", () => {
+    expect(
+      canPayTopUp(
+        { orgId: "org_1", userId: "u_1", role: "admin" },
+        priceChange,
+        job,
+      ),
+    ).toBe(true);
+  });
+
+  it("没有上限键的普通 Member：Price Change 拦下", () => {
+    expect(canPayTopUp(member(), priceChange, job)).toBe(false);
+  });
+
+  it("上限恰好等于新总额的 Member：放行", () => {
+    expect(
+      canPayTopUp(member({ paymentLimitCents: 15780 }), priceChange, job),
+    ).toBe(true);
+  });
+
+  it("上限少 1 分的 Member：拦下", () => {
+    expect(
+      canPayTopUp(member({ paymentLimitCents: 15779 }), priceChange, job),
+    ).toBe(false);
+  });
+
+  it("Variation：没有上限键的普通 Member 也放行", () => {
+    expect(canPayTopUp(member(), variation, job)).toBe(true);
+  });
+
+  it("Job 没有 Category 快照：按不能付处理，不抛", () => {
+    expect(
+      canPayTopUp(member({ paymentLimitCents: 99999999 }), priceChange, {
+        requesterId: "org_1",
+      }),
+    ).toBe(false);
+  });
+
+  it("成员身份属于别的 Organization：拦下", () => {
+    expect(
+      canPayTopUp(
+        { orgId: "org_2", userId: "u_1", role: "admin" },
+        priceChange,
+        job,
+      ),
+    ).toBe(false);
   });
 });

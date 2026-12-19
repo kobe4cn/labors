@@ -16,6 +16,7 @@ import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
 import type { Cents } from "../money";
 import { opsAlert } from "../ops-alert";
+import { canPayTopUp, exceedsPaymentLimit } from "../payment-limit";
 import { PaymentIntentConflictError, RefundAlreadyCompletedError } from "../ports";
 import type {
   CategorySnapshot,
@@ -24,6 +25,7 @@ import type {
   JobPayment,
   LocalizedText,
   NotificationEvent,
+  OrganizationMember,
   PaymentIntentInfo,
   Repository,
   SavedPaymentMethod,
@@ -561,8 +563,17 @@ export interface JobCommands {
    * 没有 pending 的 Price Change Top-up（包括已 void / applied /
    * refunded 的）、不是这张 Job 的 Requester、Job 不存在时抛普通 Error
    * 且不调网关（归属检查在读 Top-up 与调网关之前）。
+   *
+   * member（#2351）：以 Organization 名义放弃时，操作者此刻的成员行
+   * （调用方每次现查，不来自表单）；个人名下的单不传。按 canPayTopUp
+   * 判（与加价同一个上限口径），不能付的抛 PaymentLimitExceededError，
+   * 不调网关、Top-up 仍 pending。
    */
-  abandonTopUp(requesterId: string, jobId: string): Promise<void>;
+  abandonTopUp(
+    requesterId: string,
+    jobId: string,
+    member?: OrganizationMember,
+  ): Promise<void>;
   /**
    * 支付成功结算（#692，#517 / #523 的决定 Q1=A：先落库、webhook 推进）：
    * 只对 pendingPayment 的 Job 生效——按付款记录（getJobPayment）的
@@ -1708,10 +1719,14 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // 决定见 #867）。比的是按新价重算的「价格 + Service Fee」总额
       // （与发布的口径一致），恰好等于上限放行。记 Top-up 之前抛：不
       // 建 PaymentIntent、不记账、价格不动。
+      // 判定与 Top-up 补付共用 exceedsPaymentLimit（#2351）。
       if (
-        paymentLimitCents !== undefined &&
         price > job.price &&
-        price + newFee > paymentLimitCents
+        exceedsPaymentLimit(
+          price,
+          job.category.serviceFeeRate,
+          paymentLimitCents,
+        )
       ) {
         throw new PaymentLimitExceededError();
       }
@@ -1770,7 +1785,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       return { kind: "changed", job: changed };
     },
 
-    async abandonTopUp(requesterId, jobId) {
+    async abandonTopUp(requesterId, jobId, member) {
       // 归属检查在读 Top-up 与调网关之前（照 changeJobPrice）：不存在的
       // Job、别人的单都抛普通 Error，不调网关、不写任何数据。
       const job = await repo.getJob(jobId);
@@ -1794,6 +1809,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new Error(
           `job ${jobId} has no pending price change top-up to abandon`,
         );
+      }
+      // 放弃补付按付款权限放行（#2351）：判在调网关之前，拦下时 Top-up
+      // 仍 pending、PI 不取消。
+      if (!canPayTopUp(member, topUp, job)) {
+        throw new PaymentLimitExceededError();
       }
       // 取消 PI 再作废是共用步骤（顺序照 Variation 过期作废，due rule
       // 子票复用）。取消回

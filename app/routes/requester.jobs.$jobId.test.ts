@@ -8796,6 +8796,13 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     expect(raised.status).toBe(302);
     const pending = await pendingPriceChangeTopUp(job.id);
     expect(pending).toBeDefined();
+    // #2351 起放弃补付按付款权限放行：给 requester-2 恰好等于新总额
+    //（13000 + 650 + 30 = 13680）的上限，等于上限放行。
+    await workerRouteState.repo!.setOrganizationMemberPaymentLimit(
+      job.requesterId,
+      "requester-2",
+      13_680,
+    );
     const cancelSpy = vi.spyOn(
       workerRouteState.gateway!,
       "cancelPaymentIntent",
@@ -8816,6 +8823,112 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
       status: "void",
     });
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+  });
+
+  // #2351：Organization 名下 Job 的 Price Change 补付，只有 admin 或上限
+  // 够付新总额的 Member 能放弃。每轮重置内存仓库，页面与 .data 各测一次；
+  // 表单里夹带的大额上限字段不被读取（上限每次现查成员行）。
+  it.each([
+    ["没被授予上限的普通 Member", null],
+    ["上限比新总额少 1 分的 Member", 13_679],
+  ] as const)(
+    "%s 放弃补付：403，Top-up 仍 pending、PI 未取消（页面与 .data 请求，#2351）",
+    async (_label, limit) => {
+      for (const suffix of ["", ".data"]) {
+        resetWorkerRouteState();
+        const { requesterJobDetail, marketplace, commitLogin } =
+          await loadRoutes();
+        const { org, job } = await seedOrgOpenJob(marketplace);
+        workerRouteState.instantPayment = false;
+        const raised = (await requesterJobDetail.action(
+          formActionArgs(
+            job.id,
+            { intent: "changePrice", price: "130.00" },
+            {
+              Cookie: await commitLogin(new Request("http://x/"), "requester-1"),
+            },
+          ),
+        )) as Response;
+        expect(raised.status, suffix).toBe(302);
+        const pending = await pendingPriceChangeTopUp(job.id);
+        expect(pending, suffix).toBeDefined();
+        if (limit !== null) {
+          await workerRouteState.repo!.setOrganizationMemberPaymentLimit(
+            org.id,
+            "requester-2",
+            limit,
+          );
+        }
+        const cookie = await memberCookie(commitLogin);
+        const cancelSpy = vi.spyOn(
+          workerRouteState.gateway!,
+          "cancelPaymentIntent",
+        );
+
+        const caught = await catchThrown(() =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              {
+                intent: "abandonTopUp",
+                paymentLimitCents: "99999999",
+                limitCents: "99999999",
+              },
+              { Cookie: cookie },
+              `http://x/requester/jobs/${job.id}${suffix}`,
+            ),
+          ),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status, suffix).toBe(
+          403,
+        );
+        expect(cancelSpy, suffix).toHaveBeenCalledTimes(0);
+        expect(
+          await workerRouteState.repo!.getTopUp(pending!.id),
+          suffix,
+        ).toMatchObject({ status: "pending" });
+        expect(
+          (await workerRouteState.repo!.getJob(job.id))!.price,
+          suffix,
+        ).toBe(12000);
+        cancelSpy.mockRestore();
+      }
+    },
+  );
+
+  it("admin 放弃 Organization 名下的补付：302 回本页，Top-up 转 void、PI 取消（不限额，#2351）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job } = await seedOrgOpenJob(marketplace);
+    workerRouteState.instantPayment = false;
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        { Cookie: adminCookie },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+    const pending = await pendingPriceChangeTopUp(job.id);
+    expect(pending).toBeDefined();
+    const cancelSpy = vi.spyOn(
+      workerRouteState.gateway!,
+      "cancelPaymentIntent",
+    );
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "abandonTopUp" }, { Cookie: adminCookie }),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    expect(cancelSpy).toHaveBeenCalledWith(pending!.paymentIntentId);
+    expect(await workerRouteState.repo!.getTopUp(pending!.id)).toMatchObject({
+      status: "void",
+    });
   });
 
   // #2154 代理验收补充：已有一笔待补付时，未授权 Member 再加价先拿到

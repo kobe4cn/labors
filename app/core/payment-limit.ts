@@ -3,8 +3,10 @@
 // 的表单值（字符串），按不可信处理。不改数据库语义——授权与清空只
 // 走 setOrganizationMemberPaymentLimit 一个入口（见 ports/organization.ts）。
 
+import { serviceFeeFor } from "./category";
 import { MAX_JOB_PRICE_CENTS } from "./money";
 import type { Cents } from "./money";
+import type { OrganizationMember, ServiceFeeRate } from "./ports";
 
 /**
  * 单张上限的最大值（含）：2 × MAX_JOB_PRICE_CENTS（Job 价格顶格时，
@@ -42,4 +44,62 @@ export function parsePaymentLimitCents(raw: unknown): Cents | undefined {
   }
   const cents = Number(raw);
   return cents <= MAX_PAYMENT_LIMIT_CENTS ? cents : undefined;
+}
+/**
+ * 按新价算的「Job 价格 + Service Fee」总额是否超过单张上限（#867 加价、
+ * #2351 Top-up 补付共用一个口径，与发布一致）：恰好等于上限不算超；
+ * limitCents 为 undefined 表示不限额。
+ */
+export function exceedsPaymentLimit(
+  newPrice: Cents,
+  serviceFeeRate: ServiceFeeRate,
+  limitCents: Cents | undefined,
+): boolean {
+  if (limitCents === undefined) {
+    return false;
+  }
+  return newPrice + serviceFeeFor(newPrice, serviceFeeRate) > limitCents;
+}
+
+/** canPayTopUp 只看 Top-up 的这几个键（TopUp 结构上满足）。 */
+export type TopUpPaymentScope =
+  | { kind: "variation" }
+  | { kind: "price_change"; newPrice: Cents };
+
+/**
+ * 谁能付（以及放弃）这笔 Top-up（#2351，#2172 人的决定「谁有权发起这笔
+ * 补付，谁就能付」，ADR 0010）：
+ * - member 为 undefined：个人名下的单，归属已由调用方校验 → 放行；
+ * - 成员身份不属于这张单的 Organization → 拦下（防调用方传错）；
+ * - Variation：任何 Member 都可以批准，也就都能付；
+ * - Price Change：admin 不限额；没有上限键的普通 Member 不能；有上限
+ *   的按新价重算的总额判（stale 的补付同样按 newPrice）。
+ * Job 没有 Category 快照时费率无从取，按不能付处理，不抛。
+ * member 必须是调用方每次现查的成员行，不能来自表单。
+ */
+export function canPayTopUp(
+  member: OrganizationMember | undefined,
+  topUp: TopUpPaymentScope,
+  job: { requesterId: string; category?: { serviceFeeRate: ServiceFeeRate } },
+): boolean {
+  if (member === undefined) {
+    return true;
+  }
+  if (member.orgId !== job.requesterId) {
+    return false;
+  }
+  if (topUp.kind === "variation" || member.role === "admin") {
+    return true;
+  }
+  // 键不存在即未授权；键在但值是 undefined 同样按未授权，绝不能落到
+  // exceedsPaymentLimit 的「undefined = 不限额」。
+  const limitCents = member.paymentLimitCents;
+  if (limitCents === undefined || job.category === undefined) {
+    return false;
+  }
+  return !exceedsPaymentLimit(
+    topUp.newPrice,
+    job.category.serviceFeeRate,
+    limitCents,
+  );
 }
