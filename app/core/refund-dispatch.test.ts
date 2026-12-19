@@ -4382,7 +4382,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     );
   });
 
-  it("limit=1 时拆分路径第一轮落 part 失败零推进、打 stalled 告警；第二轮对账补落成功算推进、续退完剩下的来源，不再打 stalled 告警（#2225 代理验收补充）", async () => {
+  it("limit=1 时拆分路径第一轮落 part 失败零推进、打 stalled 告警；第二轮对账补落成功但续退首次付款失败，只靠对账补落算推进、不再打 stalled 告警；第三轮重发成功（#2225 代理验收补充）", async () => {
     const { clock, repo, payments, marketplace } = await setup({ limit: 1 });
     const firstTopUpAt = new Date(NOW.getTime() - 120_000);
     const paid = await publishPaid(marketplace, payments, "r1");
@@ -4419,18 +4419,57 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       `refund dispatch batch stalled for entry ${entry.id} (1 entries this round): no entry advanced`,
     ]);
 
-    // 第二轮：重放撞「已全额退款」，对账补落成功——算推进，续退首次
-    // 付款的份额，分录进已处理集合
+    // 第二轮：重放撞「已全额退款」，对账补落成功；接着续退首次付款的
+    // 份额时网关故障——本轮唯一的推进就是拆分路径的对账补落，不打
+    // stalled。原实现从原型上取：payments.refund 此时已是 spy，bind 它
+    // 会递归
     payments.failNextRefund(new RefundAlreadyCompletedError());
+    refundCalls
+      .mockImplementationOnce((input) =>
+        FakePaymentGateway.prototype.refund.call(payments, input),
+      )
+      .mockRejectedValueOnce(new Error("gateway unavailable"));
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
     expect(listCalls).toHaveBeenCalledTimes(1);
     expect(listCalls).toHaveBeenCalledWith(topUpIntentId);
     expect(refundCalls).toHaveBeenCalledTimes(3);
+    // stalled 告警仍只有第一轮那一条
+    expect(stalledLines()).toEqual([
+      `refund dispatch batch stalled for entry ${entry.id} (1 entries this round): no entry advanced`,
+    ]);
+    expect(
+      refundErrorLines(error.mock.calls).filter((line) =>
+        line.startsWith("refund dispatch failed"),
+      ),
+    ).toEqual([
+      `refund dispatch failed for entry ${entry.id} (job ${paid.job.id}, paymentIntent ${paid.intentId}): Error`,
+    ]);
+    expect(
+      (await repo.listGatewayRefundParts([paid.job.id])).map((part) => [
+        part.paymentIntentId,
+        part.amount,
+      ]),
+    ).toEqual([[topUpIntentId, 1_262]]);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+
+    // 第三轮：Top-up 份额已落库（跳过不重发），首次付款份额重发成功，
+    // 分录进已处理集合；stalled 仍只有第一轮那一条
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(4);
     expect(await repo.listGatewayRefundEntryIds()).toEqual(
       new Set([entry.id]),
     );
-    // stalled 告警仍只有第一轮那一条
+    expect(
+      (await repo.listGatewayRefundParts([paid.job.id])).map((part) => [
+        part.paymentIntentId,
+        part.amount,
+      ]),
+    ).toEqual([
+      [topUpIntentId, 1_262],
+      [paid.intentId, 738],
+    ]);
     expect(stalledLines()).toHaveLength(1);
   });
 
