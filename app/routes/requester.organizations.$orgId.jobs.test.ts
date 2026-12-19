@@ -344,14 +344,27 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
       "Admin personal job",
       new Date("2027-01-06T00:00:00Z"),
     );
-    return { first, second, pending, otherOrgJob, memberPersonal, adminPersonal };
+    return {
+      first,
+      second,
+      pending,
+      otherOrgJob,
+      memberPersonal,
+      adminPersonal,
+    };
   }
 
   it("管理员：只列本组织名下的 Job，行字段齐全；别的组织和个人名下的单不出现", async () => {
     const { loader, commitLogin } = await loadRoute();
     const org = await seedOrgActors();
-    const { first, second, pending, otherOrgJob, memberPersonal, adminPersonal } =
-      await seedMixedJobs(org.id);
+    const {
+      first,
+      second,
+      pending,
+      otherOrgJob,
+      memberPersonal,
+      adminPersonal,
+    } = await seedMixedJobs(org.id);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
@@ -363,7 +376,10 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
       first.id,
     ]);
     // 待付款的组织单也在列表里，状态徽章照常显示。
-    expect(data.rows[1]).toMatchObject({ id: pending.id, status: "pendingPayment" });
+    expect(data.rows[1]).toMatchObject({
+      id: pending.id,
+      status: "pendingPayment",
+    });
     // 行字段：标题、状态、价格（Job 价格与 Service Fee 分开，ADR 0004）、
     // 时间窗口已在服务端格式化成展示串。
     expect(data.rows[2]).toMatchObject({
@@ -397,8 +413,14 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
   it("普通 Member：看到的列表与管理员一致", async () => {
     const { loader, commitLogin } = await loadRoute();
     const org = await seedOrgActors();
-    const { first, second, pending, otherOrgJob, memberPersonal, adminPersonal } =
-      await seedMixedJobs(org.id);
+    const {
+      first,
+      second,
+      pending,
+      otherOrgJob,
+      memberPersonal,
+      adminPersonal,
+    } = await seedMixedJobs(org.id);
     const cookie = await commitLogin(
       new Request("http://x/"),
       "requester-member",
@@ -423,22 +445,19 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
   it.each([
     { lang: "zh-CN" as const, empty: "这个 Organization 还没有工单" },
     { lang: "en" as const, empty: "No jobs in this Organization yet" },
-  ])(
-    "$lang：没有 Job 时显示空状态，没有表格行",
-    async ({ lang, empty }) => {
-      const { loader, commitLogin } = await loadRoute();
-      const org = await seedOrgActors();
-      await workerRouteState.repo!.updateUserLang("requester-1", lang);
-      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+  ])("$lang：没有 Job 时显示空状态，没有表格行", async ({ lang, empty }) => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    await workerRouteState.repo!.updateUserLang("requester-1", lang);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
-      const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
-      expect(data.rows).toEqual([]);
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(data.rows).toEqual([]);
 
-      const html = renderPage(org.id, data);
-      expect(html).toMatch(new RegExp(`<p[^>]*>${empty}</p>`));
-      expect(html).not.toContain("<table");
-    },
-  );
+    const html = renderPage(org.id, data);
+    expect(html).toMatch(new RegExp(`<p[^>]*>${empty}</p>`));
+    expect(html).not.toContain("<table");
+  });
 });
 
 describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {

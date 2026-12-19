@@ -68,7 +68,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 
 export function meta({ loaderData }: Route.MetaArgs) {
   // 302 / 403 时框架不走本模块的 meta，loaderData 回落默认语言 en。
-  return [{ title: t(loaderData?.lang ?? "en", "organizations.jobs.metaTitle") }];
+  return [
+    { title: t(loaderData?.lang ?? "en", "organizations.jobs.metaTitle") },
+  ];
 }
 
 /** 标题列：链接到 Job 详情页。 */

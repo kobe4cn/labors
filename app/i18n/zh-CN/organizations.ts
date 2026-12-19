@@ -18,7 +18,8 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.jobsLink": "工单",
   "organizations.jobs.metaTitle": "Organization 工单 · Labors",
   "organizations.jobs.title": "Organization 工单",
-  "organizations.jobs.description": "这个 Organization 名下发布的全部工单，最新的在最前面。",
+  "organizations.jobs.description":
+    "这个 Organization 名下发布的全部工单，最新的在最前面。",
   "organizations.jobs.empty": "这个 Organization 还没有工单",
   "organizations.new.metaTitle": "注册 Organization · Labors",
   "organizations.new.title": "注册 Organization",
