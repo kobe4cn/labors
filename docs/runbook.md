@@ -403,7 +403,8 @@ npm run scheduler
     不退出。
   - 退款派发规则的告警单独成行、不以 `[advance]` 开头，行首是
     `refund dispatch failed`、`refund succeeded but record failed`、
-    `refund capped` 或 `refund shortfall record failed`。单条分录失败
+    `refund capped`、`refund shortfall record failed`、`refund deferred`、
+    `refund part record mismatch` 或 `refund dispatch batch stalled`。单条分录失败
     各自兜住，不打上面那一行；含义和处理方式见「退款派发告警（#863）」。
   - 启动时配置有错（缺 `DATABASE_URL`、必填的 `S3_*` / `AWS_SMS_*` /
     翻译 / 地址补全 / Stripe 变量缺一、`PAYMENT_GATEWAY` 在生产被设值、
@@ -1063,7 +1064,7 @@ Requester 发布 Job 得到 503（页面上是「在线支付尚未开放」）�
 账本里退给 Requester 的分录（从 `SECURED:<jobId>` 或 `FEE` 转入
 `REQUESTER:`，下面叫退款分录）不在业务请求里退：调度进程每轮
 `advanceToNow` 时由退款派发规则（`app/core/refund-dispatch.ts`）逐条调
-Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。四条 `refund …` 告警
+Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。七条 `refund …` 告警
 都是这个规则用 `console.error` 打的，落在**调度进程**的 stderr：每轮
 （默认 60 秒，另有 `job_opened` NOTIFY 触发的轮次，见「定时推进调度进程
 （#560）」）都可能打，行首是 `refund `，不带 `[advance]` 前缀。先记住下面
@@ -1290,6 +1291,105 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
   ```
 
   补完之后这条分录照样不再派发，差额按 `refund capped` 的办法人工处理。
+
+### 告警 `refund part record mismatch`
+
+拆分路径（按 PaymentIntent 逐笔退）上，Stripe 退款成功后写
+`gateway_refund_parts` 时，库里已经有同一分录、同一 PaymentIntent 的
+记录，而且金额或参考号和这次发出去的不一样时打（#2088）：
+
+```
+refund part record mismatch for entry <entryId> (paymentIntent <paymentIntentId>): recorded amount or reference differs from the dispatched refund
+```
+
+- **字段**：只带分录 id 和 PaymentIntent id，不带金额和参考号，要靠这两个
+  id 去库里查。
+- **含义**：库里的记录和网关对不上，常见原因是脏数据或并发写。告警
+  **不改变派发**：已有那条记录照样算数，这一笔算作推进，不会触发
+  `refund dispatch batch stalled`。
+- **处理**：人工对账。按分录 id 和 PaymentIntent id 查
+  `gateway_refund_parts` 里那一行的 `amount`、`reference`，到 Stripe 后台
+  对照这个 PaymentIntent 下的退款记录，以 Stripe 为准；逐笔对照的办法照
+  「`refund succeeded but record failed`」一节。
+
+### 告警 `refund dispatch batch stalled`
+
+一轮取满了派发上限（50 条，`REFUND_DISPATCH_BATCH_LIMIT`，
+`app/core/refund-dispatch.ts`）却一条都没「推进」时打（#2202）。待派发
+分录按 `ledger_entries.seq` 升序、每轮只取前 50 条派发（积压的留到下一
+轮继续派）：排在前面的分录被持续挡住时，同一批里排在后面的退款本轮根本
+没有机会被派，一直这样积下去。待派发分录取不满 50 条时，哪怕一条都没
+推进也不打：
+
+```
+refund dispatch batch stalled for entry <entryId> (<n> entries this round): no entry advanced
+```
+
+- **字段**：`<n>` 是本轮取到的分录条数（取满上限才打，生产里恒为 50），
+  entry 是本轮排在最前面的那条分录 id。只带这两个，不带金额、不带错误
+  信息；哪条分录为什么被挡，要看同一轮的其他 `refund …` 行。告警本身
+  **不改变派发行为**，stalled 期间每轮重复打——这正是要人工介入的信号。
+- **什么算「推进」**：差额记录插入成功、幂等键过期后重放的网关核对补落
+  记录成功、两条路径的退款记录落库成功，都算；`refund deferred`（见本
+  节末）、`refund dispatch failed`、同一 PaymentIntent 失败后本轮剩下
+  的分录跳过、「没有付款记录」的静默跳过、`refund succeeded but record
+  failed`（钱已退、记录没落）都不算。有任意一条推进就不打。
+- **查出卡住的分录**（只读）：和派发用同一个条件
+  （`app/db/postgres-repository.ts` 的 `listPendingRefundEntries`），
+  查出来的前 50 条就是告警里那一批，排最前的就是告警里的 entry；长期
+  停在最前面的几条就是挡住整批的原因。金额单位是分：
+
+  ```sql
+  SELECT e.seq, e.id, e.job_id, e.amount, e.at
+  FROM ledger_entries e
+  WHERE e.job_id IS NOT NULL
+    AND e.to_account LIKE 'REQUESTER:%'
+    AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE')
+    AND NOT EXISTS (SELECT 1 FROM gateway_refunds r
+                    WHERE r.ledger_entry_id = e.id)
+    AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s
+                    WHERE s.ledger_entry_id = e.id)
+    AND coalesce((SELECT sum(p.amount) FROM gateway_refund_parts p
+                  WHERE p.ledger_entry_id = e.id), 0) < e.amount
+    AND EXISTS (SELECT 1 FROM job_payments j
+                WHERE j.job_id = e.job_id
+                  AND j.payment_intent_id IS NOT NULL)
+  ORDER BY e.seq
+  LIMIT 50;
+  ```
+
+- **处理**：这条告警只说明「一批整体没推进」，不指出原因。逐条看被挡
+  分录自己的告警行，按对应小节处理：Stripe 已受理、记录没落下的照
+  「`refund succeeded but record failed`」一节补记录；差额记录没写成的
+  照「`refund shortfall record failed`」一节补差额；Stripe 拒绝或调用
+  出错的照「`refund dispatch failed`」一节查原因。
+- **自动恢复**：分录进了 `gateway_refunds` / `gateway_refund_shortfalls`
+  （拆分路径的 parts 合计满额也算，见本节开头「分录有了记录就不再
+  派发」）就不再被上面的查询查出；下一轮只要有分录推进、或待派发分录
+  取不满 50 条，告警自动消失，派发自动恢复，不用重启调度进程。
+- **`refund deferred`**：被挡分录常见的一条，两种文案含义不同：
+  - 分录已有 parts、本轮却没走拆分路径（要人工处理）：
+
+    ```text
+    refund deferred for entry <entryId> (paymentIntent <一个或多个 PaymentIntent id，逗号分隔>): entry already has refund parts, waiting for manual handling
+    ```
+
+    这条分录已有 `gateway_refund_parts`（拆分路径落下的），但按「路径按
+    分录定」（见本节开头）本轮判到了原路径上。正常数据走不到这一支，是
+    防御分支：改走原路径会把幂等键从「分录 id:PaymentIntent id」变回
+    分录 id，网关侧会把同一条分录再退一次，所以规则整条跳过——不调
+    网关、不落记录。要人工处理，逐笔对照的办法照「`refund succeeded
+    but record failed`」一节。
+  - 本轮已退金额不确定（不用处理，下一轮自动重试）：
+
+    ```text
+    refund deferred for entry <entryId> (paymentIntent <paymentIntentId>): refunded amount uncertain this round
+    ```
+
+    本轮这个 PaymentIntent 的已退金额不确定：同一轮里更前面的分录网关
+    调用抛错或退款记录落库失败，本轮同一 PaymentIntent 剩下的分录就不
+    调网关、差额也不记，下一轮按落库的记录重算、自动重试。uncertain 的
+    口径见「告警 `[ops-alert] refund-reconcile-mismatch`」一节。
 
 ### 幂等键过期后重放：规则自动向网关核对，对不上出 `refund-reconcile-mismatch` 告警（#1567、#2131）
 
