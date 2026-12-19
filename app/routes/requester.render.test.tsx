@@ -38,6 +38,17 @@ function renderLayout(
           path: "jobs/:jobId",
           Component: () => null,
         },
+        // #2177：「我的 Organization」与付款方式页也在布局下。
+        {
+          id: "routes/requester.organizations",
+          path: "organizations",
+          Component: () => null,
+        },
+        {
+          id: "routes/requester.organizations.$orgId.payment-method",
+          path: "organizations/:orgId/payment-method",
+          Component: () => null,
+        },
         // #1051：通知页也在布局下，stub 里要能匹配到 /requester/notifications。
         {
           id: "routes/requester.notifications",
@@ -186,5 +197,48 @@ describe("/requester 外壳渲染：顶栏退出登录按钮（#1480 拆 3/4，#
     const formAt = html.indexOf('action="/logout"');
     expect(formAt).toBeGreaterThan(html.indexOf("<header"));
     expect(html.indexOf("</header>")).toBeGreaterThan(formAt);
+  });
+});
+
+/** 指向 href 的 <a> 整段（开标签到 </a>），用来断言链接文字。 */
+const linkElements = (html: string, href: string): string[] =>
+  html.match(new RegExp(`<a[^>]*href="${href}"[^>]*>.*?</a>`, "g")) ?? [];
+
+describe("/requester 外壳渲染：Organization 导航项（#2177）", () => {
+  it.each([
+    { lang: "en" as const, label: "Organization" },
+    { lang: "zh-CN" as const, label: "Organization" },
+  ])(
+    "$lang：PC 顶栏与手机底栏各有一个指向 /requester/organizations 的「$label」链接",
+    ({ lang, label }) => {
+      const html = renderLayout(lang, "/requester/jobs");
+      const links = linkElements(html, "/requester/organizations");
+
+      expect(links).toHaveLength(2);
+      for (const link of links) {
+        expect(link).toContain(`>${label}<`);
+      }
+      // 不在 Organization 页时不高亮。
+      expect(html).not.toMatch(currentLink("/requester/organizations"));
+    },
+  );
+
+  it("/requester/organizations：Organization 项是当前项（PC 与手机各一次），「我的工单」不高亮", () => {
+    const html = renderLayout("en", "/requester/organizations");
+
+    expect(html.match(/aria-current="page"/g)).toHaveLength(2);
+    expect(html.match(currentLink("/requester/organizations"))).toHaveLength(2);
+    expect(html).not.toMatch(currentLink("/requester/jobs"));
+  });
+
+  it("付款方式页 /requester/organizations/:orgId/payment-method 同样高亮 Organization 项", () => {
+    const html = renderLayout(
+      "en",
+      "/requester/organizations/00000000-0000-0000-0000-000000000001/payment-method",
+    );
+
+    expect(html.match(/aria-current="page"/g)).toHaveLength(2);
+    expect(html.match(currentLink("/requester/organizations"))).toHaveLength(2);
+    expect(html).not.toMatch(currentLink("/requester/jobs"));
   });
 });

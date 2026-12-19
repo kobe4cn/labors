@@ -723,6 +723,12 @@ const FORBIDDEN_CELLS: Array<{
       ),
   },
   {
+    // 空列表照常 resolve（不抛错）：403 只能来自角色检查（#2177）。
+    command: "listMyOrganizations",
+    roles: ["worker", "operator"],
+    call: (c) => c.listMyOrganizations(),
+  },
+  {
     command: "listOrganizationJobs",
     roles: ["worker", "operator"],
     call: (c) => c.listOrganizationJobs("00000000-0000-0000-0000-000000000000"),
@@ -10141,5 +10147,132 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
     }
     // 403 全部发生在进 core 之前：账本、批次行、登记记录一条都不多。
     expect(await storedState(repo)).toEqual(before);
+  });
+});
+
+describe("listMyOrganizations：「我的 Organization」列表（#2177）", () => {
+  /**
+   * 统计 repo 上所有 async 方法（仓库接口的查库方法；同步的私有读
+   * helper 不算查库）的调用次数，作为查库次数的代理指标。
+   */
+  function countRepoCalls(repo: InMemoryRepository): () => number {
+    // InMemoryRepository 由多层基类拼成：沿原型链收集全部方法名。
+    const names = new Set<string>();
+    for (
+      let proto = Object.getPrototypeOf(repo) as object | null;
+      proto !== null && proto !== Object.prototype;
+      proto = Object.getPrototypeOf(proto) as object | null
+    ) {
+      for (const name of Object.getOwnPropertyNames(proto)) names.add(name);
+    }
+    const spies = [...names]
+      .filter(
+        (name) =>
+          name !== "constructor" &&
+          isAsyncFunction((repo as unknown as Record<string, unknown>)[name]),
+      )
+      .map((name) =>
+        vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
+      );
+    return () => spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+  }
+
+  function isAsyncFunction(v: unknown): boolean {
+    return typeof v === "function" && v.constructor.name === "AsyncFunction";
+  }
+
+  it("只列本人所属的 Organization，带名称与本人角色（管理员 / Member），按加入顺序", async () => {
+    const { repo, marketplace, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const outsider = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const b = commandsFor(userB, marketplace, organizations);
+    const acme = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    await a.addOrganizationMember(acme.id, userB.phone);
+    const beta = await b.registerOrganization({
+      name: "Beta Ltd",
+      nzbn: "1234567890124",
+    });
+    // 别人的、本人不在其中的 Organization 不出现。
+    await commandsFor(
+      outsider,
+      marketplace,
+      organizations,
+    ).registerOrganization({ name: "Other Ltd", nzbn: "1234567890125" });
+
+    expect(await a.listMyOrganizations()).toEqual([
+      { orgId: acme.id, name: "Acme Ltd", role: "admin" },
+    ]);
+    expect(await b.listMyOrganizations()).toEqual([
+      { orgId: acme.id, name: "Acme Ltd", role: "member" },
+      { orgId: beta.id, name: "Beta Ltd", role: "admin" },
+    ]);
+  });
+
+  it("不属于任何 Organization 时返回空数组", async () => {
+    const { marketplace, organizations } = setup();
+    expect(
+      await commandsFor(
+        USERS.requester,
+        marketplace,
+        organizations,
+      ).listMyOrganizations(),
+    ).toEqual([]);
+  });
+
+  it("查库次数固定：1 个和 5 个 Organization 都只调一次仓库", async () => {
+    const { repo, marketplace, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    await a.registerOrganization({ name: "Org 0 Ltd", nzbn: "1234567890100" });
+    let calls = countRepoCalls(repo);
+    expect(await a.listMyOrganizations()).toHaveLength(1);
+    expect(calls()).toBe(1);
+    vi.restoreAllMocks();
+
+    for (let i = 1; i < 5; i++) {
+      await a.registerOrganization({
+        name: `Org ${i} Ltd`,
+        nzbn: `123456789010${i}`,
+      });
+    }
+    calls = countRepoCalls(repo);
+    expect(await a.listMyOrganizations()).toHaveLength(5);
+    expect(calls()).toBe(1);
+    vi.restoreAllMocks();
+  });
+
+  it.each(["worker", "operator"] as const)(
+    "%s 调用时 403（接了 Organizations 门面，403 只能来自角色检查），不查成员关系",
+    async (role) => {
+      const { repo, marketplace, organizations } = setup();
+      const memberships = vi.spyOn(repo, "listOrganizationMembershipsForUser");
+      await expectForbidden(`${role} 列我的 Organization`, () =>
+        commandsFor(
+          USERS[role],
+          marketplace,
+          organizations,
+        ).listMyOrganizations(),
+      );
+      expect(memberships).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
+    },
+  );
+
+  it("没接 Organizations 门面（两参调用）时 403", async () => {
+    const { marketplace } = setup();
+    await expectForbidden("两参调用列我的 Organization", () =>
+      commandsFor(USERS.requester, marketplace).listMyOrganizations(),
+    );
   });
 });
