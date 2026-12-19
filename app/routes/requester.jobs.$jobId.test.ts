@@ -5567,6 +5567,25 @@ describe("/requester/jobs/:jobId action：放弃补付（#2294）", () => {
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
+  it("网关取消抛未知错误、这笔仍是 pending：照常抛出，不当成功跳回（#2350 代理验收补充）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    vi.spyOn(
+      workerRouteState.gateway!,
+      "cancelPaymentIntent",
+    ).mockRejectedValueOnce(new Error("gateway down"));
+
+    await expect(
+      requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "abandonTopUp" }, { Cookie: cookie }),
+      ),
+    ).rejects.toThrow("gateway down");
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "pending",
+    });
+  });
+
   it("重复提交（这笔已不是 pending）：302 回本页，价格与账本不动", async () => {
     const routes = await loadRoutes();
     const { requesterJobDetail } = routes;
@@ -8755,6 +8774,48 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     );
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(topUpIntentCount()).toBe(1);
+  });
+
+  // #2350 代理验收补充：放弃补付以 Organization 名义走 onBehalfOf；漏传时
+  // Core 按本人比对 job.requesterId，Member 放弃会抛错。
+  it("Member 放弃补付：302 回本页，Top-up 转 void、PI 取消、价格不动（onBehalfOf）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job } = await seedOrgOpenJob(marketplace);
+    workerRouteState.instantPayment = false;
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        { Cookie: adminCookie },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+    const pending = await pendingPriceChangeTopUp(job.id);
+    expect(pending).toBeDefined();
+    const cancelSpy = vi.spyOn(
+      workerRouteState.gateway!,
+      "cancelPaymentIntent",
+    );
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp" },
+        { Cookie: await memberCookie(commitLogin) },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(cancelSpy).toHaveBeenCalledWith(pending!.paymentIntentId);
+    expect(await workerRouteState.repo!.getTopUp(pending!.id)).toMatchObject({
+      status: "void",
+    });
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
   });
 
   // #2154 代理验收补充：已有一笔待补付时，未授权 Member 再加价先拿到
