@@ -5719,7 +5719,7 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     await page.goto("/requester/workers");
     await expect(
-      page.getByRole("heading", { level: 1, name: "Favorite & Block list" }),
+      page.getByRole("heading", { level: 1, name: "Favorites & blocks" }),
     ).toBeVisible();
     await expect(
       page.getByText("You have not marked any workers yet."),
