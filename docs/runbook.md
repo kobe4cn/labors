@@ -854,10 +854,11 @@ Job 已不是 open（被 Grab、取消、过期）后，调度规则（#2328）�
 没有的直接作废。这一步对某张 Top-up 抛错时打这条告警（落在 scheduler
 组），不影响整轮推进，也不影响同一轮的其他 Top-up；告警带 `topUpId`、
 有 PI 时带 `intentId`，`error=` 只是错误类名。这张 Top-up 留在 pending：
-PI 状态未知，晚到的钱仍会由 confirmTopUp 生效或全额退回，不会让改价
-生效。下一轮调度会自动再试；修不好再看第一步：按 `intentId` 到 Stripe
+PI 状态未知，晚到的钱会由 confirmTopUp 全额退回（Job 已不是 open，
+不会让改价生效）。PI 还在 processing 时网关取消会报错，每轮都会打这条
+告警，属正常现象，等 PI 落定即可。下一轮调度会自动再试；修不好再看第一步：按 `intentId` 到 Stripe
 后台看这笔 PI——还没扣款就在后台手动取消，再按 `topUpId` 把 `top_ups`
-记录作废；已扣款的等到账后的生效或自动退款（失败会另报
+记录作废；已扣款的等到账后自动全额退款（失败会另报
 `topup-refund-error`）。没带 `intentId` 的是作废本身失败，先查数据库。
 
 ### 告警 `[ops-alert] refund-failed`

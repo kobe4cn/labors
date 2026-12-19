@@ -100,7 +100,8 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
 
   it("Job 被取消后：待补付转 void；Job 还是 open 的不动", async () => {
     const { clock, repo, payments, marketplace } = await setup();
-    const { jobId, topUpId } = await paidOpenJobWithPendingTopUp(marketplace);
+    const { jobId, topUpId, paymentIntentId } =
+      await paidOpenJobWithPendingTopUp(marketplace);
     // open 的对照：另一张已加价待补付、仍 open 的 Job
     const open = await paidOpenJobWithPendingTopUp(marketplace);
 
@@ -108,6 +109,10 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     await topUpVoidRule({ repo, payments })(clock.now());
 
     expect((await repo.getTopUp(topUpId))?.status).toBe("void");
+    // 网关上的 PI 也已取消（#2338 代理验收补充）
+    expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
+      "canceled",
+    );
     expect((await repo.getTopUp(open.topUpId))?.status).toBe("pending");
     expect((await marketplace.getJob(open.jobId))?.status).toBe("open");
   });
@@ -123,25 +128,37 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     expect((await repo.getTopUp(topUpId))?.status).toBe("void");
   });
 
-  it("网关说 PI 已扣款成功：不作废，Top-up 留 pending 交给 confirmTopUp 生效或退回，不告警", async () => {
+  it("网关说 PI 已扣款成功：不作废、不告警，Top-up 留 pending；到账后 confirmTopUp 全额退回，价格与账本不变", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const { jobId, topUpId, paymentIntentId } =
       await paidOpenJobWithPendingTopUp(marketplace);
     await marketplace.grab("w1", jobId);
     // Requester 正在付款的竞态：规则跑之前钱已扣到网关
     await payments.succeed(paymentIntentId);
+    const ledgerBefore = (await marketplace.getLedger()).length;
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await topUpVoidRule({ repo, payments })(clock.now());
+      // 断言放在 restore 之前：mockRestore 会清空 mock.calls
+      //（#2338 代理验收更正：原先放在 restore 之后，永远通过）
+      expect(error).not.toHaveBeenCalled();
     } finally {
       error.mockRestore();
     }
-    expect(error).not.toHaveBeenCalled();
 
     expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
     expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
       "succeeded",
     );
+
+    // 真实网关上的到账链路（#2338 代理验收补充）：PI 先成功、规则跳过，
+    // webhook 到后 confirmTopUp 因 Job 已不是 open 全额退回
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("refunded");
+    expect(payments.refunds).toHaveLength(1);
+    expect(payments.refunds[0]?.amount).toBe(2_100);
+    expect((await marketplace.getJob(jobId))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
   });
 
   it("取消时网关出错：打恰好一条固定告警，Top-up 留 pending、PI 不动，规则不抛错；恢复后再跑一轮转 void", async () => {
@@ -178,6 +195,46 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     // 下一轮恢复：同一笔再被选中，这次转 void
     await topUpVoidRule({ repo, payments })(clock.now());
     expect((await repo.getTopUp(topUpId))?.status).toBe("void");
+  });
+
+  it("没建 PI 的待补付作废时库抛错：告警只带 topUpId 与错误名、不带 intentId，留 pending；同一轮后面那笔照常作废（#2338 代理验收补充）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    // 第一笔：Job 已被 Grab、待补付没建 PI（建 PI 前中断）
+    const first = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.confirmJobPayment(first.id);
+    await marketplace.grab("w1", first.id);
+    const noIntent = await repo.savePendingTopUp({
+      jobId: first.id,
+      kind: "price_change",
+      newPrice: 12_000,
+      amount: 2_000,
+      fee: 100,
+    });
+    // 第二笔：另一张被取消的 Job，带 PI
+    const second = await paidOpenJobWithPendingTopUp(marketplace);
+    await marketplace.cancelJob("r1", second.jobId);
+    const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+    const voidSpy = vi
+      .spyOn(repo, "voidPendingTopUp")
+      .mockRejectedValueOnce(new Error("db unavailable"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await topUpVoidRule({ repo, payments })(clock.now());
+
+      expect(error.mock.calls).toEqual([
+        [`[ops-alert] topup-void-failed topUpId=${noIntent.id} error=Error`],
+      ]);
+      expect(voidSpy).toHaveBeenCalledTimes(2);
+      // 没 PI 的不碰网关，只有第二笔取消了 PI
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).toHaveBeenCalledWith(second.paymentIntentId);
+    } finally {
+      error.mockRestore();
+    }
+
+    expect((await repo.getTopUp(noIntent.id))?.status).toBe("pending");
+    expect((await repo.getTopUp(second.topUpId))?.status).toBe("void");
   });
 
   it("候选一次查出：listPendingTopUpsForInactiveJobs 只调一次，不扫全表 Job、不按 Job 逐个查 Top-up（#1101）", async () => {
