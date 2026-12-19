@@ -7686,7 +7686,10 @@ export function repositoryContract(
        * 分录由用例自己补，用 at 控制落在生效时间之前（原路径）还是
        * 之后（拆分路径）。
        */
-      async function jobWithAppliedTopUp(n: number, appliedAt: Date): Promise<{
+      async function jobWithAppliedTopUp(
+        n: number,
+        appliedAt: Date,
+      ): Promise<{
         jobId: string;
         initialIntentId: string;
         topUpIntentId: string;
@@ -7726,11 +7729,7 @@ export function repositoryContract(
       }
 
       /** 拆分路径用例的退款分录：at 由用例给，形状同 refundEntry。 */
-      async function splitRefundEntry(
-        jobId: string,
-        at: Date,
-        amount: Cents,
-      ) {
+      async function splitRefundEntry(jobId: string, at: Date, amount: Cents) {
         return repo.appendLedgerEntry({
           at,
           from: `SECURED:${jobId}`,
@@ -8073,9 +8072,16 @@ export function repositoryContract(
       // path 已经是 split。
       it("listRegistrableRefundEntries 拆分路径：path 按有没有 effectiveAt 不晚于分录 at 的已生效 Top-up 逐条判定", async () => {
         const appliedAt = new Date(PUBLISHED_AT.getTime() + 60_000);
-        const { jobId, initialAmount } = await jobWithAppliedTopUp(30, appliedAt);
+        const { jobId, initialAmount } = await jobWithAppliedTopUp(
+          30,
+          appliedAt,
+        );
         const total = initialAmount + 2_106;
-        const before = await splitRefundEntry(jobId, PUBLISHED_AT, initialAmount);
+        const before = await splitRefundEntry(
+          jobId,
+          PUBLISHED_AT,
+          initialAmount,
+        );
         const after = await splitRefundEntry(
           jobId,
           new Date(appliedAt.getTime() + 60_000),
@@ -8106,13 +8112,45 @@ export function repositoryContract(
         ]);
       });
 
+      it("listRegistrableRefundEntries 拆分路径只看本 Job 的 Top-up：别的 Job 有已生效 Top-up 时，本 Job 的分录仍走原路径（#2305 代理验收）", async () => {
+        const appliedAt = new Date(PUBLISHED_AT.getTime() + 60_000);
+        await jobWithAppliedTopUp(31, appliedAt);
+        const plain = await repo.saveJobAwaitingPayment(newJob(32), {
+          price: 10_032,
+          fee: 500,
+        });
+        await repo.setJobPaymentIntent(plain.id, "pi_plain_initial_32");
+        expect(await repo.settleJobPayment(plain.id, "succeeded", [])).toBe(
+          true,
+        );
+        const at = new Date(appliedAt.getTime() + 60_000);
+        const entry = await splitRefundEntry(plain.id, at, 10_532);
+
+        expect(await repo.listRegistrableRefundEntries(plain.id)).toEqual([
+          {
+            id: entry.id,
+            amount: 10_532,
+            at,
+            memo: "Refund Secured Amount",
+            source: "jobPrice",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 10_532,
+          },
+        ]);
+      });
+
       it("listRegistrableRefundEntries 拆分路径：已有 parts 的分录带已登记/剩余金额，满额后从候选消失；原路径有 parts 仍排除", async () => {
         const appliedAt = new Date(PUBLISHED_AT.getTime() + 60_000);
         const { jobId, topUpIntentId, initialIntentId, initialAmount } =
           await jobWithAppliedTopUp(31, appliedAt);
         const total = initialAmount + 2_106;
         const after = new Date(appliedAt.getTime() + 60_000);
-        const original = await splitRefundEntry(jobId, PUBLISHED_AT, initialAmount);
+        const original = await splitRefundEntry(
+          jobId,
+          PUBLISHED_AT,
+          initialAmount,
+        );
         const split = await splitRefundEntry(jobId, after, total);
         // 拆分分录落第一笔 part（派发规则写的）：不满额，仍在候选
         await repo.recordGatewayRefundPart({

@@ -3445,16 +3445,23 @@ export class PostgresRepository implements Repository {
     // gateway_refunds / 差额，parts 合计到分录金额（含超出的脏数据）
     // 的排除，没满额的带着已登记 / 剩余金额留在候选里。
     const entries = schema.ledgerEntries;
+    // 外层列必须写死表名：drizzle 在 select 字段里渲染列引用时不带表名，
+    // 子查询里的 "job_id" = "job_id" 会解析成 top_ups 自己的列（恒真），
+    // 库里任何一张 Job 有已生效 Top-up 就把所有分录判成拆分路径（#2305
+    // 代理验收）。内层列不带表名时按最内层作用域解析，落在子查询的表上。
+    const outerJobId = sql.raw('"ledger_entries"."job_id"');
+    const outerAt = sql.raw('"ledger_entries"."at"');
+    const outerId = sql.raw('"ledger_entries"."id"');
     const splitPath = sql`exists (
       select 1 from ${schema.topUps}
-      where ${schema.topUps.jobId} = ${entries.jobId}
+      where ${schema.topUps.jobId} = ${outerJobId}
         and ${schema.topUps.status} = 'applied'
         and ${schema.topUps.paymentIntentId} is not null
-        and ${schema.topUps.updatedAt} <= ${entries.at}
+        and ${schema.topUps.updatedAt} <= ${outerAt}
     )`;
     const partsTotal = sql<number>`coalesce((
       select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts}
-      where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id}
+      where ${schema.gatewayRefundParts.ledgerEntryId} = ${outerId}
     ), 0)::int`;
     const rows = await this.db
       .select({
