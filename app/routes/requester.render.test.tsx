@@ -227,9 +227,7 @@ describe("/requester 外壳渲染：Organization 导航项（#2177）", () => {
     const html = renderLayout("en", "/requester/organizations");
 
     expect(html.match(/aria-current="page"/g)).toHaveLength(2);
-    expect(html.match(currentLink("/requester/organizations"))).toHaveLength(
-      2,
-    );
+    expect(html.match(currentLink("/requester/organizations"))).toHaveLength(2);
     expect(html).not.toMatch(currentLink("/requester/jobs"));
   });
 
@@ -240,9 +238,7 @@ describe("/requester 外壳渲染：Organization 导航项（#2177）", () => {
     );
 
     expect(html.match(/aria-current="page"/g)).toHaveLength(2);
-    expect(html.match(currentLink("/requester/organizations"))).toHaveLength(
-      2,
-    );
+    expect(html.match(currentLink("/requester/organizations"))).toHaveLength(2);
     expect(html).not.toMatch(currentLink("/requester/jobs"));
   });
 });

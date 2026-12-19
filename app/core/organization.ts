@@ -717,8 +717,7 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
     },
 
     async listMyOrganizations(userId) {
-      const memberships =
-        await repo.listOrganizationMembershipsForUser(userId);
+      const memberships = await repo.listOrganizationMembershipsForUser(userId);
       return memberships.map(({ organization, member }) => ({
         orgId: organization.id,
         name: organization.name,

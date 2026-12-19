@@ -10169,9 +10169,7 @@ describe("listMyOrganizations：「我的 Organization」列表（#2177）", () 
       .filter(
         (name) =>
           name !== "constructor" &&
-          isAsyncFunction(
-            (repo as unknown as Record<string, unknown>)[name],
-          ),
+          isAsyncFunction((repo as unknown as Record<string, unknown>)[name]),
       )
       .map((name) =>
         vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
@@ -10207,9 +10205,11 @@ describe("listMyOrganizations：「我的 Organization」列表（#2177）", () 
       nzbn: "1234567890124",
     });
     // 别人的、本人不在其中的 Organization 不出现。
-    await commandsFor(outsider, marketplace, organizations).registerOrganization(
-      { name: "Other Ltd", nzbn: "1234567890125" },
-    );
+    await commandsFor(
+      outsider,
+      marketplace,
+      organizations,
+    ).registerOrganization({ name: "Other Ltd", nzbn: "1234567890125" });
 
     expect(await a.listMyOrganizations()).toEqual([
       { orgId: acme.id, name: "Acme Ltd", role: "admin" },
@@ -10258,7 +10258,11 @@ describe("listMyOrganizations：「我的 Organization」列表（#2177）", () 
       const { repo, marketplace, organizations } = setup();
       const memberships = vi.spyOn(repo, "listOrganizationMembershipsForUser");
       await expectForbidden(`${role} 列我的 Organization`, () =>
-        commandsFor(USERS[role], marketplace, organizations).listMyOrganizations(),
+        commandsFor(
+          USERS[role],
+          marketplace,
+          organizations,
+        ).listMyOrganizations(),
       );
       expect(memberships).not.toHaveBeenCalled();
       vi.restoreAllMocks();

@@ -1,7 +1,7 @@
 // Requester 区的布局路由（142）：loader 挡住未登录与非 Requester，
 // 组件渲染 RequesterShell 并把页面放进 <Outlet/>。导航项照 MASTER.md 第 6 节
 //（结构同 app/routes/dev.ui.tsx 的 requesterNav / requesterMobileNav）：
-// 已实现的页面（我的工单、发布）给 to，没有页面的（收藏、账单）不进导航。
+// 已实现的页面（我的工单、发布、Organization，#2177）给 to，没有页面的（收藏、账单）不进导航。
 // #837 起顶栏右侧（发布按钮与用户菜单之间）挂通知铃铛（未读数角标），
 // loader 每次导航都查一次未读数（一条 count 查询，不在进程里缓存——
 // 多实例约束）。#1526 起顶栏用户菜单旁有「退出登录」：外壳不 import 字典，

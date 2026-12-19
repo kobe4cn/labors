@@ -231,7 +231,10 @@ describe("/requester/organizations：列表与空状态", () => {
 
   it.each([
     { lang: "zh-CN" as const, empty: "你还没有加入任何 Organization" },
-    { lang: "en" as const, empty: "You haven&#x27;t joined any Organization yet" },
+    {
+      lang: "en" as const,
+      empty: "You haven&#x27;t joined any Organization yet",
+    },
   ])(
     "$lang：不属于任何 Organization 的 Requester 看到空状态，没有列表行",
     async ({ lang, empty }) => {
@@ -323,7 +326,9 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
     expect(all).toHaveLength(1);
     expect(all[0]).toContain("Demo Organization Ltd");
     expect(all[0]).not.toContain("payment-method");
-    expect(html).not.toContain(`/requester/organizations/${org.id}/payment-method`);
+    expect(html).not.toContain(
+      `/requester/organizations/${org.id}/payment-method`,
+    );
     expect(html).not.toContain("<a");
   });
 });
@@ -331,9 +336,13 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
 describe("/requester/organizations meta", () => {
   it("标题随语言切换，缺省回落 en", () => {
     const title = (lang: unknown) =>
-      (route.meta({ loaderData: lang === undefined ? undefined : { lang } } as never) as {
-        title?: string;
-      }[])[0]?.title;
+      (
+        route.meta({
+          loaderData: lang === undefined ? undefined : { lang },
+        } as never) as {
+          title?: string;
+        }[]
+      )[0]?.title;
     expect(title("zh-CN")).toBe("我的 Organization · Labors");
     expect(title("en")).toBe("My Organizations · Labors");
     expect(title(undefined)).toBe("My Organizations · Labors");
