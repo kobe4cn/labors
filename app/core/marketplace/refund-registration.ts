@@ -372,6 +372,15 @@ export function createRefundRegistrationCommands(
       // 会被派发规则永久跳过，所以要 Operator 明确确认差额（人已拍板，
       // #2096 Q2：只对首次付款开放）；确认后同一事务写差额记录，差额是
       // 终止状态，不自动补退。
+      // 网关给的退款金额必须是正的整数分（#2313 代理验收）：下面拆成
+      // 「大于 / 小于」两次比较后，NaN 两边都不成立、会落到相等分支照常
+      // 写库（原来的 !== 会拒），这里先挡掉；口径同 refund-backfill。
+      if (!Number.isSafeInteger(refund.amount) || refund.amount <= 0) {
+        throw new RefundRegistrationError(
+          "amountMismatch",
+          "refund amount is not a positive integer",
+        );
+      }
       if (refund.amount > entry.amount) {
         throw new RefundRegistrationError(
           "amountMismatch",
