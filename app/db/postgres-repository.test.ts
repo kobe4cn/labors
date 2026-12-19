@@ -1685,7 +1685,13 @@ describePg("saveJobPhotoRefs 并发撞主键（PG 专属，#2264）", () => {
       const otherPid = (
         await other.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
       ).rows[0].pid;
-      const result = repo.saveJobPhotoRefs(job.id, ["photo/jp-mine"]);
+      // 立刻挂上处理：COMMIT 之后，本次 insert 的报错可能比 COMMIT 的
+      // 应答先回来，那时还没 await 它就成了未处理的 rejection，整轮测试
+      // 会被 Vitest 判失败（#2298 的 CI 碰到过）。
+      const outcome = repo.saveJobPhotoRefs(job.id, ["photo/jp-mine"]).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
       // 等本次的 insert 卡在主键上（预检已经过了，看不到未提交的行）。
       await vi.waitFor(async () => {
         const { rows } = await pool.query<{ n: number }>(
@@ -1696,7 +1702,7 @@ describePg("saveJobPhotoRefs 并发撞主键（PG 专属，#2264）", () => {
         expect(rows[0].n).toBe(1);
       }, { timeout: 5_000 });
       await other.query("COMMIT");
-      await expect(result).rejects.toBeInstanceOf(JobPhotosAlreadySavedError);
+      expect(await outcome).toBeInstanceOf(JobPhotosAlreadySavedError);
     } finally {
       await other.query("ROLLBACK").catch(() => {});
       other.release();
