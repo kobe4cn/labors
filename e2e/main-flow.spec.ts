@@ -324,6 +324,51 @@ const PAYMENT_METHOD_ACTION_FORMS = [
 const PAYMENT_METHOD_ACTION_TARGETS = ["", ".data"] as const;
 
 /**
+ * 打款明细抽屉的逐行明细表（#2281，#2258 问题 3 选 A）：1280 宽下每个
+ * 数据格的内容都在一行（不折行：内容 span 的 white-space 是 nowrap，高度
+ * 不超过一行），表格外层是 DataTable 的 overflow-auto 容器、表格放不下时
+ * 在容器内横滚；抽屉本身不被撑宽（仍是 w-96），页面没有横向滚动。
+ */
+async function expectDrawerLinesNoWrap(page: Page, drawer: Locator) {
+  expect(page.viewportSize()?.width).toBe(1280);
+  const cells = drawer.locator("tbody td");
+  await expect(cells.first()).toBeVisible();
+  const layout = await drawer.evaluate((dialog) => {
+    const table = dialog.querySelector("table")!;
+    const wrapper = table.parentElement!;
+    return {
+      drawerWidth: dialog.getBoundingClientRect().width,
+      wrapperOverflowX: getComputedStyle(wrapper).overflowX,
+      wrapperFitsDrawer:
+        wrapper.getBoundingClientRect().right <=
+        dialog.getBoundingClientRect().right,
+      pageScrolls:
+        document.documentElement.scrollWidth >
+        document.documentElement.clientWidth,
+      cells: [...table.querySelectorAll("tbody td")].map((td) => {
+        const span = td.querySelector(":scope > span");
+        if (!span) return { text: td.textContent, nowrap: false, oneLine: false };
+        const style = getComputedStyle(span);
+        return {
+          text: td.textContent,
+          nowrap: style.whiteSpace === "nowrap",
+          oneLine:
+            span.getBoundingClientRect().height <= parseFloat(style.lineHeight),
+        };
+      }),
+    };
+  });
+  expect(layout.cells.length).toBeGreaterThan(0);
+  for (const cell of layout.cells) {
+    expect(cell, String(cell.text)).toMatchObject({ nowrap: true, oneLine: true });
+  }
+  expect(layout.wrapperOverflowX).toBe("auto");
+  expect(layout.wrapperFitsDrawer).toBe(true);
+  expect(layout.drawerWidth).toBe(384);
+  expect(layout.pageScrolls).toBe(false);
+}
+
+/**
  * 付款方式页 action（#1319）被门禁挡下：状态码符合预期，并且不带
  * Set-Cookie（被拒的请求不能动会话 cookie）。
  *
@@ -11150,6 +11195,8 @@ test.describe.serial("主链路", () => {
       "NZ$12.34",
       "Pending transfer",
     ]);
+    // #2281：1280 宽下明细格不折行，放不下时在抽屉内横滚。
+    await expectDrawerLinesNoWrap(page, drawer);
     // 抽屉底部的三项合计（#1443 方案 B）：按元素断言三行的标签与金额，
     // 顺序是已转账、待转账、转账失败，与历史行三列是同一个数——整笔还在
     //「待转账」，「实付合计」是 NZ$0.00。两处各断言各的格：数值抄错一处
@@ -11222,6 +11269,27 @@ test.describe.serial("主链路", () => {
       .toBe(viewportHeight);
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
+
+    // #2281：zh-CN 界面下抽屉明细格同样不折行；验完切回 en，后面照旧按
+    // 英文文案断言。切语言整页重载，也顺带清掉上面 Esc 关抽屉的还焦事件。
+    await switchLang(page, "zh-CN", "/operator/payouts");
+    await expect(page.locator("h1")).toHaveText("打款与对账");
+    // historyRow 按英文标题「Payout history」定位，中文界面另取。
+    await page
+      .locator("section")
+      .filter({ has: page.getByRole("heading", { name: "打款历史" }) })
+      .locator("tbody tr")
+      .first()
+      .click();
+    await expect(drawer.getByRole("heading", { name: "打款明细" })).toBeVisible();
+    await expect(drawer.locator("tbody tr").first().getByRole("cell").nth(3)).toHaveText(
+      "待转账",
+    );
+    await expectDrawerLinesNoWrap(page, drawer);
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+    await switchLang(page, "en", "/operator/payouts");
+    await expect(page.locator("h1")).toHaveText("Payouts & reconciliation");
 
     // 批次链接（#1310）：历史行最后一格（七列，#1443 起是第 7 格）有且只有
     // 一个链接 P<seq>，指向批次明细页。行本身可点击（开抽屉），键盘激活链接时
