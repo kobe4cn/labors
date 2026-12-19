@@ -83,9 +83,14 @@ describe("/worker/job-list-events loader：门禁", () => {
     },
   );
 
-  it.each(["general", "finance"] as const)(
-    "%s Operator 登录：403（两档权限都不放行）",
-    async (operatorPermission) => {
+  it.each([
+    ["general", "/worker/job-list-events"],
+    ["general", "/worker/job-list-events.data"],
+    ["finance", "/worker/job-list-events"],
+    ["finance", "/worker/job-list-events.data"],
+  ] as const)(
+    "%s Operator 登录：%s 返回 403（两档权限都不放行）",
+    async (operatorPermission, path) => {
       const { loader, commitLogin } = await loadEvents();
       const repo = workerRouteState.repo!;
       await seedWorkerRouteUsers(repo);
@@ -103,7 +108,7 @@ describe("/worker/job-list-events loader：门禁", () => {
       const cookie = await commitLogin(new Request("http://x/"), id);
 
       const caught = await catchThrown(() =>
-        loader(eventsLoaderArgs({ Cookie: cookie })),
+        loader(eventsLoaderArgs({ Cookie: cookie }, undefined, path)),
       );
 
       expect(caught).toBeInstanceOf(Response);

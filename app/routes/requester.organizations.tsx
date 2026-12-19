@@ -1,10 +1,11 @@
 // Requester 的「我的 Organization」列表页（#2177，#1478 拆 1/7；ADR 0007）：
 // 列出会话用户所属的每个 Organization——名称与本人角色（管理员 / Member）。
-// 本人是管理员的行链到付款方式页；Member 的行不给这个链接（付款方式页本身
-// 也只对管理员放行，这里不显示是为了不给一个必然 403 的入口）。成员关系每次
-// 实时查（ADR 0007），只走命令层一次按用户查出的读命令，查库次数不随
-// Organization 数量增长。布局 loader 与本页 loader 并行执行，.data 请求直达
-// 本页 loader，所以角色门禁在本模块里自己做。
+// 每一行都有「工单」链接，指向该 Organization 名下的 Job 列表页（#2182，
+// 全体 Member 可见）；管理员的行再保留付款方式页链接——Member 的行不给
+// 这个链接（付款方式页本身也只对管理员放行，这里不显示是为了不给一个必然
+// 403 的入口）。成员关系每次实时查（ADR 0007），只走命令层一次按用户查出
+// 的读命令，查库次数不随 Organization 数量增长。布局 loader 与本页 loader
+// 并行执行，.data 请求直达本页 loader，所以角色门禁在本模块里自己做。
 import { Link, useLoaderData } from "react-router";
 
 import type { Route } from "./+types/requester.organizations";
@@ -61,6 +62,17 @@ export default function RequesterOrganizations() {
       <PageHeader
         title={t(lang, "organizations.title")}
         description={t(lang, "organizations.description")}
+        actions={
+          // 入口链接：写法同行内链接（#338），文案复用注册页标题键（同
+          // operator.categories 的「新增」，不另加 i18n 键），指向注册页
+          //（#2178）。
+          <Link
+            to="/requester/organizations/new"
+            className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          >
+            {t(lang, "organizations.new.title")}
+          </Link>
+        }
       />
       <Card>
         {organizations.length === 0 ? (
@@ -85,14 +97,24 @@ export default function RequesterOrganizations() {
                     {roleLabel(lang, org.role)}
                   </span>
                 </div>
-                {org.role === "admin" ? (
+                {/* 工单链接全员可见（#2182）；付款方式链接只给管理员。
+                    路径写成模板字符串，wiring-check 的页面入口检查才认得出。 */}
+                <div className="flex items-center gap-4">
                   <Link
-                    to={`/requester/organizations/${encodeURIComponent(org.orgId)}/payment-method`}
+                    to={`/requester/organizations/${encodeURIComponent(org.orgId)}/jobs`}
                     className="text-sm font-medium text-primary hover:underline"
                   >
-                    {t(lang, "organizations.paymentMethodLink")}
+                    {t(lang, "organizations.jobsLink")}
                   </Link>
-                ) : null}
+                  {org.role === "admin" ? (
+                    <Link
+                      to={`/requester/organizations/${encodeURIComponent(org.orgId)}/payment-method`}
+                      className="text-sm font-medium text-primary hover:underline"
+                    >
+                      {t(lang, "organizations.paymentMethodLink")}
+                    </Link>
+                  ) : null}
+                </div>
               </li>
             ))}
           </ul>

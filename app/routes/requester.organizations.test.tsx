@@ -4,7 +4,9 @@
 // 2. 列表：只列本人所属的 Organization，每行名称 + 本人角色（管理员 /
 //    Member）；不属于任何 Organization 时显示空状态。loader 只调一次按用户
 //    查成员关系的仓库方法，不随 Organization 数量增长。
-// 3. 管理员行有指向付款方式页的链接，Member 行没有。
+// 3. 每一行都有指向该 Organization 工单页 /requester/organizations/<id>/jobs
+//    的「工单」链接（#2182，全体 Member 可见）；管理员行再保留付款方式页
+//    链接，Member 行没有付款方式链接。
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -329,7 +331,38 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
     expect(html).not.toContain(
       `/requester/organizations/${org.id}/payment-method`,
     );
-    expect(html).not.toContain("<a");
+    // 页头有「注册 Organization」入口链接（#2178）；Member 行只有工单链接。
+    expect(html).toContain("/requester/organizations/new");
+  });
+
+  it("管理员行和 Member 行都有指向 /requester/organizations/<id>/jobs 的「工单」链接（#2182）", async () => {
+    const org = await seedActors();
+    const repo = workerRouteState.repo!;
+    // 管理员看中文、Member 看英文：链接文案随语言，地址相同。
+    await repo.updateUserLang("requester-1", "zh-CN");
+    const linkPattern = (label: string) =>
+      new RegExp(
+        `<a[^>]*href="/requester/organizations/${org.id}/jobs"[^>]*>${label}</a>`,
+      );
+
+    for (const [userId, label] of [
+      ["requester-1", "工单"],
+      ["requester-member", "Jobs"],
+    ] as const) {
+      const cookie = await cookieFor(userId);
+      const html = renderPage(
+        await route.loader(loaderArgs({ Cookie: cookie })),
+      );
+
+      const all = rows(html);
+      expect(all, userId).toHaveLength(1);
+      // 工单链接按 <a> 元素断言，每个角色的行上恰好一个。
+      expect(all[0]).toMatch(linkPattern(label));
+      // 管理员行另有付款方式链接；Member 行只有这一个（#2182 代理验收补充）。
+      expect(all[0]!.match(/<a\b/g), userId).toHaveLength(
+        userId === "requester-1" ? 2 : 1,
+      );
+    }
   });
 });
 

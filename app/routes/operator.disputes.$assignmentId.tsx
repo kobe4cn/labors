@@ -70,8 +70,12 @@ import {
   splitPreview,
 } from "../operator/dispute-verdict-form";
 import { readFormData } from "../form.server";
-import { parseFreeText } from "../form-text";
+import type { TextErrorCode } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
+import {
+  badFaithReasonErrorKey,
+  parseBadFaithReasonField,
+} from "../operator/bad-faith-reason";
 import { singleString } from "../operator/category-form";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
@@ -80,7 +84,7 @@ import { Card, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
-import { Field, Input, Textarea } from "../ui/field";
+import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { disputeBadgeStatus } from "../ui/dispute-badge";
 import { StatusBadge } from "../ui/status-badge";
@@ -132,8 +136,16 @@ type VerdictFormError =
   | "invalid_kind"
   | "invalid_percent"
   | "conflict"
-  | "badFaithReasonRequired"
-  | "badFaithReasonInvalid";
+  // 恶意发起理由的字段错误码（#2175）：与 parseBadFaithReasonField 的
+  // TextErrorCode 一一对应，文案经 badFaithReasonErrorKey 取共用键
+  //（撤销理由表单 #1324 拆 3/3 用同一组）。
+  | TextErrorCode
+  // 只留给 core 的兜底路径：理由的错误路由层已全部挡住，走不到。
+  | "badFaithReasonInvalid"
+  // 撤销表单的冲突键（#1324 拆 3/3）：当前不在标记状态（从未标记、已
+  // 撤销过、并发撤销落败）。独立于裁决的 conflict——两个表单同页，
+  // 提示不能混用。
+  | "revokeConflict";
 
 /** action 返回给组件的数据：错误键加可回填的用户输入。 */
 type VerdictFormResult = {
@@ -146,6 +158,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 不传 permission：普通运营和财务都能看（ADR 0006）。
   const viewer = await requireOperator(request);
   const lang = await getLang(request);
+  // 撤销成功的提示参数（#1324 拆 3/3）：撤销 action PRG 回本页时带上，
+  // 组件据此显示成功提示（严格相等，别的值不算；写法同
+  // worker.me.auto-grab 的 ?saved=1）。
+  const badFaithRevoked =
+    new URL(request.url).searchParams.get("badFaithRevoked") === "1";
   const disputes = getServerDisputes();
   const evidence = await loadDisputeEvidence(
     {
@@ -251,13 +268,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       verdictKind: evidence.ruling.verdictKind ?? null,
       workerBps: evidence.ruling.workerBps ?? null,
     },
-    // Bad-faith Flag（#2174）：当前状态与按 seq 升序的全部事件（存储按
-    // seq 排好返回）。操作人在服务端翻成显示名（照 ruling 区块的
-    // submittedBy，批量的同一次取名），时间已按语言格式化；理由是操作
-    // 员写入的审计原文，页面只读展示。
+    // Bad-faith Flag（#2174）：当前状态与发生顺序的全部事件（存储按 seq
+    // 排好返回）。操作人在服务端翻成显示名（照 ruling 区块的 submittedBy，
+    // 批量的同一次取名），时间已按语言格式化；理由是操作员写入的审计
+    // 原文，页面只读展示。不下发 seq（#2213）：行 key 用事件内容拼
+    // （见 badFaithColumns 的调用处），seq 是库里的自增序号，下发它反而
+    // 给「按行号定位审计记录」留口子。
+    badFaithRevoked,
     badFaithActive: isBadFaithFlagActive(badFaithEvents),
     badFaithEvents: badFaithEvents.map((event) => ({
-      seq: event.seq,
       action: event.action,
       operator: personName(event.operatorId),
       at: formatDateTime(event.at, lang),
@@ -342,9 +361,9 @@ export function meta({ loaderData }: Route.MetaArgs) {
 /** 资金类裁决的三个选项（Rework 单独一个值）。 */
 const MONEY_KINDS = ["payWorker", "refundRequester", "split"] as const;
 
-/** Bad-faith Flag 卡片的记录行（#2174）：时间与操作人已在 loader 拼好。 */
+/** Bad-faith Flag 卡片的记录行（#2174）：时间与操作人已在 loader 拼好。
+ *  不带 seq（#2213）：行 key 用事件内容拼，不按库里的行号定位记录。 */
 type BadFaithEventRow = {
-  seq: number;
   action: "flag" | "revoke";
   operator: string | null;
   at: string;
@@ -385,18 +404,22 @@ function badFaithColumns(lang: Lang): DataTableColumn<BadFaithEventRow>[] {
 const FORM_KINDS = [...MONEY_KINDS, "rework"] as const;
 
 /**
- * action 接受的 intent 全集：裁决表单的四种加财务确认（#1295）。confirm
- * 不进 FORM_KINDS——那同时也是裁决表单渲染 radio 的清单。
+ * action 接受的 intent 全集：裁决表单的四种加财务确认（#1295）加撤销
+ * 标记（#1324 拆 3/3）。confirm 与 revokeBadFaith 不进 FORM_KINDS——那
+ * 同时也是裁决表单渲染 radio 的清单。
  */
-const FORM_INTENTS = [...FORM_KINDS, "confirm"] as const;
+const FORM_INTENTS = [...FORM_KINDS, "confirm", "revokeBadFaith"] as const;
 
 /** action 的错误键全集（组件按 includes 防御序列化后的 actionData）。 */
 const FORM_ERRORS: readonly VerdictFormError[] = [
   "invalid_kind",
   "invalid_percent",
   "conflict",
-  "badFaithReasonRequired",
+  "required",
+  "invalidCharacters",
+  "tooLong",
   "badFaithReasonInvalid",
+  "revokeConflict",
 ];
 
 /** actionData 过了序列化，防御性读取：键外值回落到无提示，不让页面 500（同 operator.recoveries #226）。 */
@@ -431,6 +454,30 @@ function verdictFormResultOf(actionData: unknown): VerdictFormResult | undefined
     }
   }
   return { error: raw.error as VerdictFormError, echo };
+}
+
+/** 撤销表单的字段错误码：与裁决理由框共用的一组（文案键同一份）加
+ *  core 兜底的笼统键。 */
+const REVOKE_FIELD_ERRORS: readonly VerdictFormError[] = [
+  "required",
+  "invalidCharacters",
+  "tooLong",
+  "badFaithReasonInvalid",
+];
+
+/**
+ * 错误归属（#1324 拆 3/3）：撤销表单与裁决表单同页，错误不能串门——
+ * 撤销特有的冲突提示，或 echo.intent 标明来自撤销表单的字段错误，归
+ * Bad-faith 卡片；其余（含不带 echo 的裁决类错误）归裁决卡片。
+ */
+function isRevokeFormResult(result: VerdictFormResult): boolean {
+  if (result.error === "revokeConflict") {
+    return true;
+  }
+  return (
+    result.echo?.intent === "revokeBadFaith" &&
+    (REVOKE_FIELD_ERRORS as readonly string[]).includes(result.error)
+  );
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
@@ -526,6 +573,64 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 消失，裁决区块显示「已要求 Rework」。
     return redirect(`/operator/disputes/${params.assignmentId}`);
   }
+  // 撤销标记（#1324 拆 3/3，GLOSSARY「Bad-faith Flag」）：general 与
+  // finance 都能撤（不动钱，ADR 0006）。requesterId 由服务端从
+  // Assignment 取（组织单是 orgId，ADR 0007），不从表单读；查不到回
+  // 404。理由校验在路由层（与裁决理由同一组规则与文案键）、「当前是否
+  // 标记中」由存储层在锁内判——不在标记状态（从未标记、已撤销过、
+  // 并发撤销落败）抛 BadFaithFlagStateError → 409（都按 error.name
+  // 判断，不用 instanceof：理由见下面提交裁决处的注释）。撤销是追加的
+  // 审计事件，不删不改旧记录。
+  if (kind === "revokeBadFaith") {
+    const reason = parseBadFaithReasonField(
+      singleString(form, "badFaithReason"),
+    );
+    if ("error" in reason) {
+      // 撤销表单没有勾选框与裁决选项：echo 固定未勾选，intent 标明
+      // 错误归撤销卡片（组件按 isRevokeFormResult 分流）。
+      return data(
+        {
+          error: reason.error,
+          echo: { intent: kind, workerPercent: "", badFaithChecked: false },
+        } satisfies VerdictFormResult,
+        { status: 400 },
+      );
+    }
+    const assignment = await getServerRepository().getAssignment(
+      params.assignmentId,
+    );
+    if (assignment === undefined) {
+      throw data(null, { status: 404 });
+    }
+    try {
+      await commands.revokeBadFaithFlag(assignment.requesterId, reason.text);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "BadFaithFlagStateError") {
+        return data(
+          { error: "revokeConflict" } satisfies VerdictFormResult,
+          { status: 409 },
+        );
+      }
+      // DisputeVerdictError 是 core 对理由的兜底（路由层已挡同样的规则，
+      // 正常走不到），回落笼统的理由错误提示，不 500。
+      if (errorName === "DisputeVerdictError") {
+        return data(
+          {
+            error: "badFaithReasonInvalid",
+            echo: { intent: kind, workerPercent: "", badFaithChecked: false },
+          } satisfies VerdictFormResult,
+          { status: 400 },
+        );
+      }
+      throw error;
+    }
+    // PRG：重定向回本页带成功提示参数（多实例约束下成功提示只能走
+    // URL，写法同 worker.me.auto-grab 的 ?saved=1；组件见 Bad-faith 卡片）。
+    return redirect(
+      `/operator/disputes/${params.assignmentId}?badFaithRevoked=1`,
+    );
+  }
   // 拆分才读百分比：先在路由层解析成 bps（格式 + 范围，任何失败 400 且
   // 不进 core、不写库）；其余两种裁决不读这个字段，core 侧也忽略它。
   const workerPercent = singleString(form, "workerPercent") ?? "";
@@ -550,24 +655,19 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     workerBps = parsed;
   }
-  // 勾选了才读理由：先在路由层清洗（parseFreeText，与 Job 说明同一套
-  // 判定），只有空白 / 超长 / 含控制字符在这里 400 回显，不进 core、
-  // 不写任何东西。parseFreeText 保留的 TAB / LF / CR 由 core 的
-  // parseBadFaithReason 拒（理由是审计记录，不 trim、不规范化），那个
-  // 错在下面按理由错误回显。
+  // 勾选了才读理由：先在路由层清洗（parseBadFaithReasonField，单行文本
+  // 的 parseStrictText），只有空白 / 超长 / 含控制字符（含 TAB / LF /
+  // CR）在这里按错误码 400 回显对应的字段错误，不进 core、不写任何
+  // 东西。非字符串（键缺失、重复键或 File）按 required 处理。
   let badFaithReason: string | undefined;
   if (badFaithChecked) {
-    const parsed = parseFreeText(
-      singleString(form, "badFaithReason") ?? "",
-      MAX_REJECTION_REASON_LENGTH,
+    const parsed = parseBadFaithReasonField(
+      singleString(form, "badFaithReason"),
     );
     if ("error" in parsed) {
       return data(
         {
-          error:
-            parsed.error === "required"
-              ? "badFaithReasonRequired"
-              : "badFaithReasonInvalid",
+          error: parsed.error,
           echo: { intent: kind, workerPercent, badFaithChecked: true },
         } satisfies VerdictFormResult,
         { status: 400 },
@@ -580,7 +680,8 @@ export async function action({ request, params }: Route.ActionArgs) {
       kind,
       workerBps,
       // 勾选才带标记：core 在同一步里写裁决与 flag 事件，理由再校验一次
-      //（路由层挡不住 TAB / LF / CR），不合法时不写任何东西。
+      //（同一上限；路由层的 parseStrictText 已先挡一遍），不合法时不写
+      // 任何东西。
       ...(badFaithReason === undefined
         ? {}
         : { badFaith: { reason: badFaithReason } }),
@@ -588,9 +689,9 @@ export async function action({ request, params }: Route.ActionArgs) {
   } catch (error) {
     // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后 class
     // 不是同一个（写法同 requester.jobs.$jobId）。DisputeVerdictError 是
-    // core 的兜底校验（路由层已挡 kind 与百分比，带勾选时只可能是理由
-    // 里的 TAB / LF / CR）→ 400；状态不符 / 已提交过（终局）或并发落败
-    // → 409，不回显 core 的英文 message。
+    // core 的兜底校验（#2175 起理由的错误路由层已全部挡住，带勾选时这
+    // 条走不到，只作防御）→ 400，仍按理由的笼统错误回显；状态不符 /
+    // 已提交过（终局）或并发落败 → 409，不回显 core 的英文 message。
     const errorName = error instanceof Error ? error.name : undefined;
     if (errorName === "DisputeVerdictError") {
       const result: VerdictFormResult = badFaithChecked
@@ -644,24 +745,26 @@ function verdictLabel(
   return t(lang, "operator.disputeEvidence.ruling.status.reworkOrdered");
 }
 
-/** 「恶意发起」理由的字段错误文案（两个错误键各对应一条，不写嵌套三元）。 */
+/** 「恶意发起」理由的字段错误文案：三个错误码经共用的
+ * badFaithReasonErrorKey 取文案（撤销表单同一组键）；badFaithReasonInvalid
+ * 只留给 core 兜底的走不到路径，不写嵌套三元。 */
 function badFaithReasonError(
   lang: Lang,
   error: VerdictFormError | undefined,
 ): string | undefined {
-  if (error === "badFaithReasonRequired") {
-    return t(
-      lang,
-      "operator.disputeEvidence.form.error.badFaithReasonRequired",
-    );
+  switch (error) {
+    case "required":
+    case "invalidCharacters":
+    case "tooLong":
+      return t(lang, badFaithReasonErrorKey(error));
+    case "badFaithReasonInvalid":
+      return t(
+        lang,
+        "operator.disputeEvidence.form.error.badFaithReasonInvalid",
+      );
+    default:
+      return undefined;
   }
-  if (error === "badFaithReasonInvalid") {
-    return t(
-      lang,
-      "operator.disputeEvidence.form.error.badFaithReasonInvalid",
-    );
-  }
-  return undefined;
 }
 
 /**
@@ -820,7 +923,10 @@ function VerdictForm({
               disabled={submitting}
             >
               {(control) => (
-                <Textarea
+                // 单行 Input（#2175）：理由是单行文本，路由层的
+                // parseStrictText 拒 TAB / LF / CR，textarea 会引着用户
+                // 填进换行再被打回。
+                <Input
                   {...control}
                   name="badFaithReason"
                   maxLength={MAX_REJECTION_REASON_LENGTH}
@@ -840,6 +946,59 @@ function VerdictForm({
           loadingLabel={t(lang, "operator.disputeEvidence.form.saving")}
         >
           {t(lang, "operator.disputeEvidence.form.submit")}
+        </Button>
+      </div>
+    </Form>
+  );
+}
+
+/**
+ * 撤销表单（#1324 拆 3/3，GLOSSARY「Bad-faith Flag」）：被标记时出现在
+ * Bad-faith 卡片里，单行理由（#2175 同一规则：parseStrictText 拒制表符
+ * 与换行，超长拒，Input 不加 required——理由为空让 action 回 400 的表
+ * 单级报错）。理由不回填：不合法输入不留服务端，同裁决理由框。字段错
+ * 误与冲突提示都归这张卡片（见页面的错误分流）。
+ */
+function RevokeBadFaithForm({
+  lang,
+  result,
+}: {
+  lang: Lang;
+  result: VerdictFormResult | undefined;
+}) {
+  const navigation = useNavigation();
+  const submitting = navigation.state !== "idle";
+  return (
+    <Form method="post" className="flex flex-col gap-2">
+      <input type="hidden" name="intent" value="revokeBadFaith" />
+      <p className="text-sm font-medium text-foreground">
+        {t(lang, "operator.disputeEvidence.badFaith.revoke.title")}
+      </p>
+      <Field
+        label={t(lang, "operator.disputeEvidence.badFaith.revoke.reason")}
+        help={t(lang, "operator.disputeEvidence.form.badFaith.reasonHelp")}
+        error={badFaithReasonError(lang, result?.error)}
+        disabled={submitting}
+      >
+        {(control) => (
+          <Input
+            {...control}
+            name="badFaithReason"
+            maxLength={MAX_REJECTION_REASON_LENGTH}
+            autoComplete="off"
+          />
+        )}
+      </Field>
+      <div>
+        <Button
+          type="submit"
+          loading={submitting}
+          loadingLabel={t(
+            lang,
+            "operator.disputeEvidence.badFaith.revoke.saving",
+          )}
+        >
+          {t(lang, "operator.disputeEvidence.badFaith.revoke.submit")}
         </Button>
       </div>
     </Form>
@@ -1130,6 +1289,7 @@ export default function OperatorDisputeEvidencePage() {
     title,
     status,
     ruling,
+    badFaithRevoked,
     badFaithActive,
     badFaithEvents,
     // 字段名与本模块导入的 canSubmitVerdict / canOrderRework 同名，改名
@@ -1153,6 +1313,13 @@ export default function OperatorDisputeEvidencePage() {
   // 财务确认共用，放这里只显示一遍——结案后没有提交表单，提示不能留在
   // 表单里。
   const result = verdictFormResultOf(useActionData<typeof action>());
+  // 错误分流（#1324 拆 3/3）：撤销表单与裁决表单同页，字段错误与冲突
+  // 提示各归各的卡片（isRevokeFormResult），不能让撤销的报错出现在裁决
+  // 表单里、反之亦然。
+  const revokeResult =
+    result !== undefined && isRevokeFormResult(result) ? result : undefined;
+  const verdictResult =
+    result !== undefined && !isRevokeFormResult(result) ? result : undefined;
   // 财务确认入口展示的资金去向：待财务确认、有资金类裁决、拆分基数读得
   // 到且（拆分时）带比例才有值；算不出金额就不出确认入口。
   const settlement =
@@ -1262,7 +1429,7 @@ export default function OperatorDisputeEvidencePage() {
               lang={lang}
               splitBase={splitBase}
               canOrderRework={canRework}
-              result={result}
+              result={verdictResult}
             />
           )}
           {isFinance && settlement !== undefined && ruling.verdictKind !== null && (
@@ -1280,9 +1447,9 @@ export default function OperatorDisputeEvidencePage() {
 
       {/* Bad-faith Flag 卡片（#2174，GLOSSARY「Bad-faith Flag」）：这单
           Requester（组织单就是 orgId）的当前状态与全部标记 / 撤销记录，
-          只读——撤销表单在后续子票。记录按发生顺序（seq 升序），理由是
-          操作员写入的审计原文，只在本页出现。没有记录时只出「未标记」
-          状态与空态文案，不出表格。 */}
+          理由是操作员写入的审计原文，只在本页出现。被标记时出撤销表单
+         （#1324 拆 3/3，general 与 finance 都能撤）；没有记录时只出
+          「未标记」状态与空态文案，不出表格（DataTable 不带空态行）。 */}
       <Card>
         <CardTitle>{t(lang, "operator.disputeEvidence.section.badFaith")}</CardTitle>
         <div className="mt-2 flex flex-col gap-2">
@@ -1300,6 +1467,24 @@ export default function OperatorDisputeEvidencePage() {
               )}
             />
           </div>
+          {/* 撤销成功的提示（#1324 拆 3/3）：PRG 后经 URL 参数带回
+             （多实例约束下成功提示只能走 URL）。页面上还有别的表单提交
+              400 时 actionData 在，成功提示让位给字段错误（写法同
+              worker.me.auto-grab）。 */}
+          {/* 仍处于标记状态时不出（代理验收）：手拼的 ?badFaithRevoked=1、
+              或撤销后又被重新标记，都不能和「已标记」并排出现。 */}
+          {badFaithRevoked && !badFaithActive && result === undefined && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {t(lang, "operator.disputeEvidence.badFaith.revoke.success")}
+            </p>
+          )}
+          {/* 冲突提示放卡片层（写法同裁决卡片的 conflict）：页面过期
+              （已被别人撤销）时表单已不渲染，提示也得看得到。 */}
+          {revokeResult?.error === "revokeConflict" && (
+            <Alert tone="warning">
+              {t(lang, "operator.disputeEvidence.form.error.revokeConflict")}
+            </Alert>
+          )}
           {badFaithEvents.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               {t(lang, "operator.disputeEvidence.badFaith.empty")}
@@ -1308,9 +1493,15 @@ export default function OperatorDisputeEvidencePage() {
             <DataTable
               columns={badFaithColumns(lang)}
               rows={badFaithEvents}
-              getRowKey={(event) => `bf-${event.seq}`}
-              empty={t(lang, "operator.disputeEvidence.badFaith.empty")}
+              // 行 key 用事件内容拼（#2213）：不按库里的行号定位记录，
+              // 表空时整块不渲染，也就没有走得到的空态。
+              getRowKey={(event) =>
+                `bf-${event.action}-${event.operator}-${event.at}-${event.reason}`
+              }
             />
+          )}
+          {badFaithActive && (
+            <RevokeBadFaithForm lang={lang} result={revokeResult} />
           )}
         </div>
       </Card>

@@ -1182,6 +1182,202 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(state.gateway!.charges).toEqual([]);
   });
 
+  // #2217：确认步骤的候选口径与发布一致，排除生效中 Ban 的 Worker
+  // （#2215、#2216；到期 ≤ now 算已到期）。action 用真实当前时刻判，
+  // Ban 时刻按 Date.now() 前后错开。被 Ban 的必须是真实 worker 用户
+  // （listWorkersWithBan 只列 role='worker' 的 users，banWorker 对不存在
+  // 的用户抛错）；表单是 plumbing（Category 预置 plumber）/ Ōtāhuhu，
+  // 候选都给一条有效 plumber，免得被 Credential 条件挡掉测不出 Ban。
+  // 夹具断言 banWorker / unbanWorker 返回 true：撞状态时返回 false，
+  // 不断言会静默测成没 Ban 的情形。
+  describe("intent=review：唯一候选被 Ban 时与发布口径一致（#2217）", () => {
+    const HOUR_MS = 3_600_000;
+    const banStateCases = [
+      {
+        label: "被 Ban 且无到期日",
+        ban: () => ({ at: new Date(Date.now() - HOUR_MS), expiresAt: null }),
+        unbanAt: undefined as (() => Date) | undefined,
+        candidate: false,
+      },
+      {
+        label: "被 Ban 且到期日在未来",
+        ban: () => ({
+          at: new Date(Date.now() - HOUR_MS),
+          expiresAt: new Date(Date.now() + HOUR_MS),
+        }),
+        unbanAt: undefined as (() => Date) | undefined,
+        candidate: false,
+      },
+      {
+        label: "被 Ban 但已到期",
+        ban: () => ({
+          at: new Date(Date.now() - 2 * HOUR_MS),
+          expiresAt: new Date(Date.now() - HOUR_MS),
+        }),
+        unbanAt: undefined as (() => Date) | undefined,
+        candidate: true,
+      },
+      {
+        label: "被 Ban 后已解除",
+        ban: () => ({
+          at: new Date(Date.now() - 2 * HOUR_MS),
+          expiresAt: null,
+        }),
+        unbanAt: (() => new Date(Date.now() - HOUR_MS)) as
+          | (() => Date)
+          | undefined,
+        candidate: true,
+      },
+    ];
+
+    /** 建一个对这张单可见、持有效 plumber 的真实 worker 用户。 */
+    async function createVisibleWorker(): Promise<string> {
+      const worker = await state.repo!.createUser({
+        phone: "+64219622171",
+        role: "worker",
+      });
+      await state.repo!.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Mount Eden",
+        homeCity: "Auckland",
+        radiusKm: 15,
+        categoryIds: ["plumbing"],
+        equipment: [],
+      });
+      await state.repo!.createWorkerCredential({
+        id: "wc-2217-plumber",
+        workerId: worker.id,
+        typeId: "plumber",
+        licenceNumber: "L-wc-2217-plumber",
+        photoRef: "photo-wc-2217-plumber",
+        status: "verified",
+        expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+        reviewedBy: "operator-1",
+        reviewedAt: new Date("2027-01-01T00:00:00.000Z"),
+        submittedAt: new Date("2027-01-01T00:00:00.000Z"),
+      });
+      return worker.id;
+    }
+
+    async function seedBanState(
+      workerId: string,
+      ban: { at: Date; expiresAt: Date | null },
+      unbanAt: Date | undefined,
+    ): Promise<void> {
+      expect(
+        await state.repo!.banWorker({
+          workerId,
+          operatorId: "operator-1",
+          reason: "Repeated no-shows after acceptance",
+          expiresAt: ban.expiresAt,
+          at: ban.at,
+        }),
+      ).toBe(true);
+      if (unbanAt !== undefined) {
+        expect(
+          await state.repo!.unbanWorker({
+            workerId,
+            operatorId: "operator-1",
+            reason: "Appeal upheld",
+            at: unbanAt,
+          }),
+        ).toBe(true);
+      }
+    }
+
+    async function reviewCandidates(
+      cookie: string,
+      route: Awaited<ReturnType<typeof loadRoutes>>["route"],
+    ) {
+      const result = (await route.action(
+        actionArgs(reviewForm("review"), { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          publicPhaseCandidates: { favorite: boolean; priority: boolean };
+        };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(200);
+      return result.data.publicPhaseCandidates;
+    }
+
+    it.each(banStateCases)(
+      "owner 唯一的 Favorite $label：favorite 下发 $candidate",
+      async ({ ban, unbanAt, candidate }) => {
+        const { route, cookie } = await loginRequester();
+        const workerId = await createVisibleWorker();
+        await state.repo!.setRequesterMark("requester-1", workerId, "favorite");
+        await seedBanState(workerId, ban(), unbanAt?.());
+
+        // 他没有完成记录（默认规则判不到 senior），Priority 恒为 false。
+        expect(await reviewCandidates(cookie, route)).toEqual({
+          favorite: candidate,
+          priority: false,
+        });
+        // 确认步骤不动库：不建单、不扣款。
+        expect(await state.repo!.listJobs()).toEqual([]);
+        expect(state.gateway!.charges).toEqual([]);
+      },
+    );
+
+    it.each(banStateCases)(
+      "唯一的 senior 候选 $label：priority 下发 $candidate",
+      async ({ ban, unbanAt, candidate }) => {
+        const { route, cookie } = await loginRequester();
+        // 规则同 #2171 用例：零单起步、持有效 Credential 就判到 senior。
+        await state.repo!.saveTierRules(
+          DEFAULT_TIER_RULES.map((rule) => ({
+            ...rule,
+            minCompletedJobs: 0,
+            minAverageRating: null,
+            requiresCredential:
+              rule.tier === "senior" || rule.tier === "certified",
+          })),
+        );
+        const workerId = await createVisibleWorker();
+        await seedBanState(workerId, ban(), unbanAt?.());
+
+        // 没有 Favorite 标记，favorite 恒为 false。
+        expect(await reviewCandidates(cookie, route)).toEqual({
+          favorite: false,
+          priority: candidate,
+        });
+        expect(await state.repo!.listJobs()).toEqual([]);
+        expect(state.gateway!.charges).toEqual([]);
+      },
+    );
+
+    // 两个判定共用一次批量读取：分别调两个包装会各读一批，两个计数都
+    // 变成 2。Favorite 与 Priority 都有候选，两段判定都真的跑到。
+    it("一次 review 请求里 listWorkerTierInputs 与 listWorkersWithBan 各只调 1 次", async () => {
+      const { route, cookie } = await loginRequester();
+      await state.repo!.saveTierRules(
+        DEFAULT_TIER_RULES.map((rule) => ({
+          ...rule,
+          minCompletedJobs: 0,
+          minAverageRating: null,
+          requiresCredential:
+            rule.tier === "senior" || rule.tier === "certified",
+        })),
+      );
+      const workerId = await createVisibleWorker();
+      await state.repo!.setRequesterMark("requester-1", workerId, "favorite");
+      const tierInputs = vi.spyOn(state.repo!, "listWorkerTierInputs");
+      const withBan = vi.spyOn(state.repo!, "listWorkersWithBan");
+      try {
+        expect(await reviewCandidates(cookie, route)).toEqual({
+          favorite: true,
+          priority: true,
+        });
+        expect(tierInputs).toHaveBeenCalledTimes(1);
+        expect(withBan).toHaveBeenCalledTimes(1);
+      } finally {
+        tierInputs.mockRestore();
+        withBan.mockRestore();
+      }
+    });
+  });
+
   it("intent=review：候选查库出错不挡确认步骤，照常 200、不下发候选标志（页面退回上限估计，#1612）", async () => {
     const { route, cookie } = await loginRequester();
     const listMarks = vi

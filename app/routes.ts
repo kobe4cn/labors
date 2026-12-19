@@ -30,10 +30,18 @@ export default [
     route("requester/notifications", "routes/requester.notifications.tsx"),
     // Requester 的「我的 Organization」列表（#2177，#1478 拆 1/7）。
     route("requester/organizations", "routes/requester.organizations.tsx"),
+    // 注册 Organization 页（#2178，#1478 拆 2/7）：静态段 new 排在将来的
+    // :orgId 动态段之前（同 operator/categories 的登记注释）。
+    route("requester/organizations/new", "routes/requester.organizations.new.tsx"),
     // Organization 管理员的付款方式页（#1316，#1124 拆 1/5）：骨架、门禁与只读掩码显示。
     route(
       "requester/organizations/:orgId/payment-method",
       "routes/requester.organizations.$orgId.payment-method.tsx",
+    ),
+    // Organization 名下的 Job 列表页（#2182，#1478 拆 6/7）：全体 Member 可见。
+    route(
+      "requester/organizations/:orgId/jobs",
+      "routes/requester.organizations.$orgId.jobs.tsx",
     ),
   ]),
   // 个人 Requester 的付款页（#1011，#520 拆）：登记在 Requester 布局之外——
