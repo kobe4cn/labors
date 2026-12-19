@@ -4178,19 +4178,21 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       status: "succeeded",
       at: NOW,
     });
+    // 别的 PI 那笔故意排在第一个：选 reference 时若不看 PI、只按分录 id
+    // 取第一笔，reference 就会变成 re_ext_2218_decoy，下面的断言会变红
     const listCalls = vi.spyOn(payments, "listRefunds").mockResolvedValue([
-      {
-        id: ownReference,
-        paymentIntentId: paid.intentId,
-        amount: 738,
-        status: "succeeded",
-        ledgerEntryId: entry.id,
-      },
       {
         // 别的 PI（Top-up）上带同一分录 id 的退款：不能当成 reference
         id: "re_ext_2218_decoy",
         paymentIntentId: topUpIntentId,
         amount: 900,
+        status: "succeeded",
+        ledgerEntryId: entry.id,
+      },
+      {
+        id: ownReference,
+        paymentIntentId: paid.intentId,
+        amount: 738,
         status: "succeeded",
         ledgerEntryId: entry.id,
       },
