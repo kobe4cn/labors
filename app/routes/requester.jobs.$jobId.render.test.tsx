@@ -2760,6 +2760,25 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     ]);
   });
 
+  it("409 abandonFirst 提示在待补付区块之外：pendingTopUp null 时提示仍可见（#2353）", () => {
+    const html = renderDetail(
+      { ...DETAIL, jobPriceCents: 13000 },
+      "en",
+      { topUpError: "abandonFirst" },
+    );
+
+    // 区块不再渲染（否定断言的前提：价格元素存在且唯一）。
+    const card = priceCard(html, "Job price");
+    expect(
+      priceRows(card).filter(([label]) => label === "Top-up pending"),
+    ).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain("Abandon top-up");
+    // 提示仍然可见。
+    expect(alertTexts(html)).toEqual([
+      "There is a stale top-up pending; abandon it before changing the price again",
+    ]);
+  });
+
   it("Top-up applied（没有 pending）：徽章与链接都不出现，只显示新价格", () => {
     const html = renderDetail({ ...DETAIL, jobPriceCents: 13000 });
 
