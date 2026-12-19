@@ -28,7 +28,7 @@
 // 规则排在 Job 过期规则之前，兜底对齐网关与本地状态；#863：#862 的退款
 // 派发规则注入 dueRules，排在 Job 过期规则之后，同一轮里过期产生的退款
 // 分录当轮原路退回 PaymentIntent；#2000：#1953 的自动抢单规则
-// （autoGrabRule）也注入 dueRules，排在十条规则的最后——同一轮里对账、
+// （autoGrabRule）也注入 dueRules，排在十一条规则的最后——同一轮里对账、
 // 过期、推送先跑完，已过期 / 已被抢的 Job 不会再自动抢，手动时段
 // （manualGrabMinutes）内也不抢。#1956：Reliability 掉到门槛以下的暂停
 // 通知规则（autoGrabPauseRule）排在自动抢单之前，同一轮里先把暂停通知
@@ -60,7 +60,9 @@ import { jobExpiryRule } from "./job-expiry";
 import { paymentIntentReplayRule } from "./payment-intent-replay";
 import { paymentReconcileRule } from "./payment-reconcile";
 import { createMarketplace, type Marketplace } from "./marketplace";
+import { notifyJobListChanged } from "../db/job-events";
 import { newJobPushRule } from "./new-job-push-rule";
+import { openPhasePushRule } from "./open-phase-push-rule";
 import { autoGrabRule } from "./auto-grab-rule";
 import { autoGrabPauseRule } from "./auto-grab-pause-rule";
 import { createOrganizations, type Organizations } from "./organization";
@@ -225,12 +227,13 @@ export function getServerMarketplace(): Marketplace {
     // 5 个工作日超时规则、#333 的 Recovery 90 天滞留规则、#1127 的离线扣款
     // PaymentIntent 重放补存规则、#1033 的待付款超时对账规则、#391 的 Job
     // 过期规则（#393 接线）、#862 的退款派发规则（#863 接线）、#825 的新
-    // Job 推送规则（#826 接线）、#1953 的自动抢单规则（#2000 接线）、
+    // Job 推送规则（#826 接线）、#652 拆 2/3 的开放阶段推送规则（#1230
+    // 接线）、#1953 的自动抢单规则（#2000 接线）、
     // #1114 的暂停通知规则（#1956 接线）：都在
     // advanceToNow 的 exclusive("advance") 锁里执行，规则内部不能再包
     // repo.exclusive。store 与
     // getServerWarrantyClaims 用同一个单例，repo 与 getServerRepository
-    // 共享账本。十条规则里重放补存排在超时
+    // 共享账本。十一条规则里重放补存排在超时
     // 对账之前：24 小时内补上 intent id 后，同一轮对账规则可以直接按
     // getPaymentIntent 接着处理；对账规则排在 Job 过期规则之前：Time Window
     // 已开始的超时单这一轮先确认成 open 并记账、再被过期规则转 expired 整单
@@ -273,6 +276,22 @@ export function getServerMarketplace(): Marketplace {
         repo: getServerRepository(),
         notifier,
         clock: serverClock,
+      }),
+      // #652 拆 2/3（#1230）：Job 进入下一开放阶段（只靠时间推进，库里
+      // 没有写入）时给新获得资格的匹配 Worker 补推。排在新 Job 推送之后：
+      // 首轮推送归上面的规则，本规则只处理 newJobPushedAt 已有的 Job。
+      // #1231：跨过边界时再发一条「列表有变化」NOTIFY（#1108 的 SSE 与
+      // 调度进程的变化信号），channel 与 payload 复用 job-events 的同一
+      // 份发送函数、走 getServerPool；阶段推进没有数据库写入，规则里
+      // 直接发即满足「事务提交后发」的约定。发出的 NOTIFY 会被调度进程
+      // 自己的 LISTEN 收到、多触发一轮 advanceToNow：规则幂等（边界已
+      // 进窗 from、claimJobPush 去重），不会再发第二条。
+      openPhasePushRule({
+        repo: getServerRepository(),
+        notifier,
+        clock: serverClock,
+        onPhaseAdvanced: (jobId) =>
+          notifyJobListChanged(getServerPool(), jobId),
       }),
       // #1956：暂停通知规则排在自动抢单之前（见上）。notifier 与
       // autoGrabRule 共用同一个 SmsNotifier（autoGrabPaused 站内通知一条
