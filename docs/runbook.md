@@ -1438,8 +1438,11 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
   1. Stripe 上 `metadata.ledgerEntryId` 等于本分录的那笔自家退款 id；
   2. 否则合计里恰好有一笔金额相等的网关外退款时，用它的退款号——
      条件是状态 succeeded / pending、没带分录 id（不是规则退的那笔）、
-     挂在本 PaymentIntent 上、金额等于这次要退的（封顶后）金额、本轮
-     还没被更前面的分录用掉；
+     挂在本 PaymentIntent 上、金额等于这次要退的（封顶后）金额、退款号
+     不是已有落库记录的 reference（含 #2093 手工登记过的、本轮更前面的
+     分录刚用掉的）、也没有作为网关外退款事件（`gateway_refund_events`
+     origin=external）落过库——落过的已计入账上已退，不可能是凑出这次
+     要退的那笔钱，取它会让账上已退少算一笔（#2302 代理验收）；
   3. 自家退款没有、金额相等的网关外退款有 0 笔或多于 1 笔时，说不清
      是哪笔，记占位 `reconciled:<paymentIntentId>`。
   补上退款号的（第 2 种）之后同一笔退款以 `gateway_refund_events`

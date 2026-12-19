@@ -159,10 +159,22 @@ export function refundDispatchRule(deps: {
     const recordedReferences = new Set(
       [...gatewayRefunds, ...gatewayRefundParts].map((record) => record.reference),
     );
+    const gatewayRefundEvents = await deps.repo.listGatewayRefundEvents();
     const refundedByIntent = computeRefundedByIntent(
       [...gatewayRefunds, ...gatewayRefundParts],
-      await deps.repo.listGatewayRefundEvents(),
+      gatewayRefundEvents,
       (refundId) => recordedReferences.has(refundId),
+    );
+    // 已作为 external 事件落库的网关外退款号。核对一致时，开轮已计入
+    // 账上已退的那些已在「账上已退」那一侧，不可能是凑出「这次要退的」
+    // 那笔钱，不能当补落 reference 的候选（#2302 代理验收）。这里只按
+    // origin 收集：事件已 failed / canceled 的，网关列表上同一笔也不是
+    // 有效状态；退款号已是落库 reference 的，候选条件本来就排除——两
+    // 种都由候选筛选的其它条件挡下，和 refund-ledger 的计入口径一致
+    const countedExternalRefundIds = new Set(
+      gatewayRefundEvents
+        .filter((event) => event.origin === "external")
+        .map((event) => event.refundId),
     );
     // 本轮两条路径已经退出去的金额，按 PaymentIntent 累加，网关一成功
     // 就先记。同一笔 PI 在同一轮可以被两条路径都退到：按分录筛来源之
@@ -319,8 +331,12 @@ export function refundDispatchRule(deps: {
       // 掉」且金额等于这次要退的退款，就用它的退款号——之后那笔退款的
       // 事件（origin=external）到达时，refund-ledger 按退款号已是落库
       // reference 排除，账上已退不翻倍，事件之后 failed 也能把已退减回。
-      // 已作为 external 事件落库的候选不排除（#2211 sandcastle:decided）：
-      // 事件只进账上口径，不影响它作 reference。候选为 0 笔或多于 1 笔
+      // 开轮时已作为 external 事件计入账上已退的退款排除（#2302 代理
+      // 验收，推翻 #2211 拆票时「不排除」的取舍）：核对一致说明合计 = 账上
+      // 已退 + 这次要退的，它已在账上那一侧，凑出这次要退的是别的钱；
+      // 取它的退款号会让下一轮按 reference 把它的事件也排除，账上已退少
+      // 算一笔，同一 PI 后面的分录再撞「已全额退款」会被误判一致、吞掉
+      // 本该写的差额。候选为 0 笔或多于 1 笔
       // （说不清合计是哪笔钱凑的）用 reconciled:<PI> 占位，处理的人凭前
       // 缀能看出这条记录来自对账而非直接派发，占位时的口径偏差见
       // runbook「幂等键过期后重放」
@@ -334,6 +350,7 @@ export function refundDispatchRule(deps: {
             (refund.status === "succeeded" || refund.status === "pending") &&
             refund.ledgerEntryId === undefined &&
             !recordedReferences.has(refund.id) &&
+            !countedExternalRefundIds.has(refund.id) &&
             refund.amount === toRefund,
         );
         reference =
