@@ -2462,6 +2462,109 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #2180（票面 Watch out）：成员页移除成员。用本场自建的 Organization
+  //（requester-1 唯一管理员 + 两个 Member，不动种子组织）：先让 Member B
+  // 登录确认「我的 Organization」里有这家组织（后面的「不再有」才不是空
+  // 断言）；requester-1 移除 B → 行消失 +「Member removed」，B 那边刷新后
+  // 组织也没了；requester-1 移除自己（最后一个管理员）→「Can't remove the
+  // last admin of this Organization」（409），行数不变；用仓库把 Member A
+  // 提成管理员（命令层没有改角色的命令）后再移除自己 → 移除成功，跳回
+  // 「我的 Organization」列表、这家组织不在列表里（#2311 代理验收），
+  // 仓库里只剩 A。
+  test("Organization 成员页：移除 Member 后行消失，最后一个管理员移除自己被拒（#2180）", async ({
+    browser,
+  }) => {
+    await repo.createUser({
+      phone: "+64210002180",
+      role: "requester",
+      displayName: "E2E Remove Member",
+    });
+    await repo.createUser({ phone: "+64210012180", role: "requester" });
+    const organization = await seedE2eOrganization("E2E Org Remove Ltd");
+    const memberA = (await repo.getUserByPhone("+64210002180"))!;
+    const memberB = (await repo.getUserByPhone("+64210012180"))!;
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: memberA.id,
+      role: "member",
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: memberB.id,
+      role: "member",
+    });
+    const membersPath = `/requester/organizations/${organization.id}/members`;
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberBPage = await context.newPage();
+    try {
+      await login(memberBPage, "+64210012180", "/requester/organizations");
+      await expect(
+        memberBPage
+          .locator("[data-organization-row]")
+          .filter({ hasText: "E2E Org Remove Ltd" }),
+      ).toHaveCount(1);
+
+      const page = requesterPage!;
+      await page.goto(membersPath);
+      const rows = page.locator("tbody tr");
+      await expect(rows).toHaveCount(3);
+
+      const memberBRow = rows.filter({ hasText: "+64210012180" });
+      await memberBRow.getByRole("button", { name: "Remove" }).click();
+      await expect(
+        page.getByText("Member removed", { exact: true }),
+      ).toBeVisible();
+      await expect(rows).toHaveCount(2);
+      await expect(rows.filter({ hasText: "+64210012180" })).toHaveCount(0);
+      await memberBPage.reload();
+      await expect(
+        memberBPage
+          .locator("[data-organization-row]")
+          .filter({ hasText: "E2E Org Remove Ltd" }),
+      ).toHaveCount(0);
+
+      const adminRow = rows.filter({ hasText: "+64210000001" });
+      await adminRow.getByRole("button", { name: "Remove" }).click();
+      await expect(
+        page.getByText("Can't remove the last admin of this Organization", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(rows).toHaveCount(2);
+      await expect(rows.filter({ hasText: "+64210000001" })).toHaveCount(1);
+
+      await repo.removeOrganizationMember(organization.id, memberA.id);
+      await repo.addOrganizationMember({
+        orgId: organization.id,
+        userId: memberA.id,
+        role: "admin",
+      });
+      await adminRow.getByRole("button", { name: "Remove" }).click();
+      // 移除自己后回到「我的 Organization」列表，不落 403 错误页（#2311
+      // 代理验收）。
+      await expect(page).toHaveURL(/\/requester\/organizations$/);
+      await expect(
+        page.getByRole("heading", {
+          name: "You don't have access to this page",
+        }),
+      ).toHaveCount(0);
+      const remaining = await repo.listOrganizationMembers(organization.id);
+      expect(remaining.map((entry) => [entry.userId, entry.role])).toEqual([
+        [memberA.id, "admin"],
+      ]);
+      await expect(
+        page
+          .locator("[data-organization-row]")
+          .filter({ hasText: "E2E Org Remove Ltd" }),
+      ).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   // #1435（#1128 拆 4/4）：以 Organization 名义发布被拒（403 / 400 / 409）
@@ -5520,6 +5623,14 @@ test.describe.serial("主链路", () => {
         page.getByRole("button", { name: "Favorite this worker" }),
       ).toBeVisible();
     }
+
+    // #2306：撤销后行数减少（1 → 0），名单页重新渲染成空状态、没有残留
+    // 的行（行 key 改用 jobId 后，行数变化不再靠下标对齐）。
+    await page.goto("/requester/workers");
+    await expect(
+      page.getByText("You have not marked any workers yet."),
+    ).toBeVisible();
+    await expect(page.locator("tbody tr")).toHaveCount(0);
   });
 
   // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，

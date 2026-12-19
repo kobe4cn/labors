@@ -22,6 +22,7 @@ import { createMarketplace, type Marketplace, type PublishJobInput } from "../ma
 import {
   type RefundRegistrationErrorCode,
   type RegisterExternalRefundInput,
+  expectedSplitPartAmount,
   isRefundRegistrationError,
   parseStripeRefundId,
 } from "./refund-registration";
@@ -89,6 +90,19 @@ class TestRepository extends InMemoryRepository {
   > {
     this.registerCallsInLock.push(this.inLock);
     return super.registerExternalRefund(input);
+  }
+
+  /** registerExternalRefundPart 的锁内标记（口径同 registerCallsInLock）。 */
+  readonly registerPartCallsInLock: boolean[] = [];
+
+  /** 拆分路径（#2096）的写库出口：同样记录是否在锁里。 */
+  override async registerExternalRefundPart(
+    input: ExternalRefundRegistration,
+  ): Promise<
+    { ok: true } | { ok: false; reason: "duplicateRefundId" | "alreadyRecorded" }
+  > {
+    this.registerPartCallsInLock.push(this.inLock);
+    return super.registerExternalRefundPart(input);
   }
 
   /** 审计表 gateway_refund_registrations 的测试出口。 */
@@ -194,6 +208,58 @@ async function seedRegistrable(
   return { jobId: job.id, entryId: entry.id, intentId, refundId, entryAmount };
 }
 
+/**
+ * 拆分路径的标准种子（#2096）：已付款的 Job + 一笔在分录产生前已生效、
+ * PI 已 succeeded 的加价 Top-up（实收 5_280）+ 一条金额 10_000 的待登记
+ * 退款分录（分录 at = NOW > 生效时间 → path = split）+ 网关上一笔已
+ * 成功、退在该 Top-up PI 上的外退款（金额 = 该来源本应退的 5_280）。
+ */
+async function seedSplitRegistrable(
+  repo: TestRepository,
+  marketplace: Marketplace,
+  payments: FakePaymentGateway,
+  overrides: { topUpAppliedAt?: Date; refundAmount?: number } = {},
+) {
+  const { job } = await publishPaid(marketplace, payments, "r1");
+  const saved = await repo.savePendingTopUp({
+    jobId: job.id,
+    kind: "price_change",
+    // 转 applied 的前提：期望现价 + amount 必须正好等于 newPrice
+    newPrice: 10_000 + 5_000,
+    amount: 5_000,
+    fee: 280,
+  });
+  const topUpIntent = await payments.createTopUpPaymentIntent({
+    jobId: job.id,
+    topUpId: saved.id,
+    amount: 5_000 + 280,
+  });
+  await payments.succeed(topUpIntent.id);
+  await repo.setTopUpPaymentIntent(saved.id, topUpIntent.id);
+  const applied = await repo.applyTopUpPriceChange(
+    saved.id,
+    { status: "open", price: 10_000 },
+    [],
+    overrides.topUpAppliedAt ?? new Date(NOW.getTime() - 60_000),
+  );
+  // Top-up 确实生效：否则后面登记的拒绝 / 成功都说明不了拆分路径
+  expect(applied).toBeDefined();
+  const entry = await appendRefundEntry(repo, job.id, "r1", 10_000);
+  const refundId = refundIdLike();
+  await payments.seedExternalRefund({
+    id: refundId,
+    paymentIntentId: topUpIntent.id,
+    amount: overrides.refundAmount ?? 5_280,
+    status: "succeeded",
+  });
+  return {
+    jobId: job.id,
+    entryId: entry.id,
+    topUpIntentId: topUpIntent.id,
+    refundId,
+  };
+}
+
 function registrationInput(overrides: {
   jobId?: unknown;
   ledgerEntryId?: unknown;
@@ -233,6 +299,40 @@ async function expectRejected(
     isRefundRegistrationError(error) ? error.code : undefined,
   ).toBe(code);
   expect(await repo.listGatewayRefunds()).toEqual(refundsBefore);
+  expect(repo.externalRefundRegistrationList()).toHaveLength(
+    registrationsBefore,
+  );
+  expect(storageSpy).not.toHaveBeenCalled();
+}
+
+/**
+ * 拆分路径的拒绝断言（口径同 expectRejected）：错误类型与 code，且
+ * parts、gateway_refunds 与审计表都没写、存储层的
+ * registerExternalRefundPart 没被调。
+ */
+async function expectSplitRejected(
+  marketplace: Marketplace,
+  repo: TestRepository,
+  input: RegisterExternalRefundInput,
+  code: RefundRegistrationErrorCode,
+  jobId: string,
+) {
+  const refundsBefore = await repo.listGatewayRefunds();
+  const partsBefore = await repo.listGatewayRefundParts([jobId]);
+  const storageSpy = vi.spyOn(repo, "registerExternalRefundPart");
+  const registrationsBefore = repo.externalRefundRegistrationList().length;
+  const error: unknown = await marketplace
+    .registerExternalRefund(input)
+    .then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+  expect(isRefundRegistrationError(error)).toBe(true);
+  expect(
+    isRefundRegistrationError(error) ? error.code : undefined,
+  ).toBe(code);
+  expect(await repo.listGatewayRefunds()).toEqual(refundsBefore);
+  expect(await repo.listGatewayRefundParts([jobId])).toEqual(partsBefore);
   expect(repo.externalRefundRegistrationList()).toHaveLength(
     registrationsBefore,
   );
@@ -299,6 +399,66 @@ describe("parseStripeRefundId × 恶意输入用例集", () => {
     { label: "只有 re_ 前缀", value: "re_" },
   ])("$label：回落 undefined", ({ value }) => {
     expect(parseStripeRefundId(value)).toBeUndefined();
+  });
+});
+
+describe("expectedSplitPartAmount（#2096，续退重算的同一口径，#2088）", () => {
+  const base = {
+    sourceAmount: 5_280,
+    sourceRefunded: 0,
+    entryRemaining: 10_000,
+    countedRefund: false,
+    refundAmount: 5_280,
+  };
+
+  it("来源没退过：该来源本应退的就是实收 5_280", () => {
+    expect(expectedSplitPartAmount(base)).toBe(5_280);
+  });
+
+  it("来源已退过一部分：只补实收减已退的差额", () => {
+    expect(
+      expectedSplitPartAmount({ ...base, sourceRefunded: 1_000 }),
+    ).toBe(4_280);
+  });
+
+  it("分录剩余更小时封顶到剩余：来源的余额留给派发规则接着退", () => {
+    expect(
+      expectedSplitPartAmount({ ...base, entryRemaining: 2_000 }),
+    ).toBe(2_000);
+  });
+
+  it("webhook 先到（这笔已被 external 事件计入已退）：把这笔加回来，不扣第二次", () => {
+    expect(
+      expectedSplitPartAmount({
+        ...base,
+        sourceRefunded: 5_280,
+        countedRefund: true,
+      }),
+    ).toBe(5_280);
+  });
+
+  it("已退超过实收（超退的极端数据）：可退余额下限 0，不再算出负数", () => {
+    expect(
+      expectedSplitPartAmount({ ...base, sourceRefunded: 6_000 }),
+    ).toBe(0);
+    // webhook 计入时按加回这笔之后算：5_280 − 6_000 + 5_280 = 4_560
+    expect(
+      expectedSplitPartAmount({
+        ...base,
+        sourceRefunded: 6_000,
+        countedRefund: true,
+      }),
+    ).toBe(4_560);
+  });
+
+  it("两个约束同时起作用：取可退余额与分录剩余里更小的那个", () => {
+    expect(
+      expectedSplitPartAmount({
+        ...base,
+        sourceRefunded: 3_000,
+        entryRemaining: 1_500,
+      }),
+    ).toBe(1_500);
   });
 });
 
@@ -542,7 +702,7 @@ describe("registerExternalRefund 核对拒绝（向网关核对）", () => {
 });
 
 describe("registerExternalRefund 核对拒绝（资金来源与金额）", () => {
-  it("退款退在 Top-up 的付款上（该 Job 也有首次付款）：paymentNotOfJob", async () => {
+  it("原路径仍只认首次付款：Top-up 在分录产生之后才生效（#2087 固定规则），退在它的 PI 上：paymentNotOfJob", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const { jobId, entryId, entryAmount } = await seedRegistrable(
       repo,
@@ -550,7 +710,8 @@ describe("registerExternalRefund 核对拒绝（资金来源与金额）", () =>
       payments,
     );
     // 造一笔已 applied、PI 已 succeeded 的加价 Top-up（口径同
-    // refund-dispatch.test.ts 的 applyPaidTopUp）
+    // refund-dispatch.test.ts 的 applyPaidTopUp），生效时间晚于分录 at
+    //（NOW）：分录按固定规则走原路径，只认首次付款
     const saved = await repo.savePendingTopUp({
       jobId,
       kind: "price_change",
@@ -572,14 +733,20 @@ describe("registerExternalRefund 核对拒绝（资金来源与金额）", () =>
       [],
       new Date(clock.now().getTime() + 60_000),
     );
-    // Top-up 确实生效：否则拒绝只说明 PI 不在资金来源里，测不到
-    // 「PI 是 Top-up 的、不是首次付款」
+    // Top-up 确实生效（只是晚于分录）：拒绝说明的是「生效晚于分录的
+    // Top-up 不进这条分录的资金来源」，不是 PI 对不上
     expect(applied).toBeDefined();
     const sources = (await repo.getJobFundingSources([jobId])).get(jobId) ?? [];
     expect(sources).toContainEqual(
       expect.objectContaining({ kind: "top_up", paymentIntentId: intent.id }),
     );
-    // 退款退在 Top-up 的 PI 上，金额与分录相等：走到资金来源核对才拒
+    // 分录是原路径（path = original）；退款退在 Top-up 的 PI 上、金额
+    // 与分录相等：走到资金来源核对才拒
+    expect(
+      (await repo.listRegistrableRefundEntries(jobId)).find(
+        (candidate) => candidate.id === entryId,
+      )?.path,
+    ).toBe("original");
     const refundId = refundIdLike();
     await payments.seedExternalRefund({
       id: refundId,
@@ -699,6 +866,306 @@ describe("registerExternalRefund 核对拒绝（资金来源与金额）", () =>
       registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
       "amountMismatch",
     );
+  });
+});
+
+describe("registerExternalRefund 拆分路径（#2096）", () => {
+  it("候选带 path=split 与已登记/剩余金额；核对通过后写 gateway_refund_parts 与审计表，原路径那张表不写", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { jobId, entryId, topUpIntentId, refundId } =
+      await seedSplitRegistrable(repo, marketplace, payments);
+
+    // 拆分路径的候选形状：Top-up 生效（NOW − 60s）早于分录 at（NOW）
+    const candidates = await repo.listRegistrableRefundEntries(jobId);
+    expect(candidates).toEqual([
+      {
+        id: entryId,
+        amount: 10_000,
+        at: NOW,
+        memo: "Refund Secured Amount",
+        source: "jobPrice",
+        path: "split",
+        registeredAmount: 0,
+        remainingAmount: 10_000,
+      },
+    ]);
+
+    await marketplace.registerExternalRefund(
+      registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
+    );
+
+    // gateway_refund_parts 落一条：金额是该来源本应退的 5_280（实收
+    // 5000 + 280），reference 是退款号，created_at 是登记时刻
+    expect(await repo.listGatewayRefundParts([jobId])).toEqual([
+      {
+        ledgerEntryId: entryId,
+        jobId,
+        paymentIntentId: topUpIntentId,
+        amount: 5_280,
+        reference: refundId,
+        createdAt: clock.now(),
+      },
+    ]);
+    // 原路径的 gateway_refunds 不写
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+    // 审计表照写
+    const registrations = repo.externalRefundRegistrationList();
+    expect(registrations).toHaveLength(1);
+    expect(registrations[0]).toMatchObject({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: topUpIntentId,
+      amount: 5_280,
+      refundId,
+      reason: REASON,
+      operatorId: OPERATOR,
+      at: clock.now(),
+    });
+    // 没退满：分录仍在候选里，带已登记 / 剩余金额
+    expect(await repo.listRegistrableRefundEntries(jobId)).toEqual([
+      {
+        id: entryId,
+        amount: 10_000,
+        at: NOW,
+        memo: "Refund Secured Amount",
+        source: "jobPrice",
+        path: "split",
+        registeredAmount: 5_280,
+        remainingAmount: 4_720,
+      },
+    ]);
+  });
+
+  it("退款退在生效晚于分录 at 的 Top-up 上（不进这条分录的资金来源）：paymentNotOfJob", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const { job } = await publishPaid(marketplace, payments, "r1");
+    // 已生效的 Top-up A（分录的资金来源里有它）
+    await (async () => {
+      const saved = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: 10_000 + 5_000,
+        amount: 5_000,
+        fee: 280,
+      });
+      const intent = await payments.createTopUpPaymentIntent({
+        jobId: job.id,
+        topUpId: saved.id,
+        amount: 5_280,
+      });
+      await payments.succeed(intent.id);
+      await repo.setTopUpPaymentIntent(saved.id, intent.id);
+      expect(
+        await repo.applyTopUpPriceChange(
+          saved.id,
+          { status: "open", price: 10_000 },
+          [],
+          new Date(NOW.getTime() - 60_000),
+        ),
+      ).toBeDefined();
+    })();
+    const entry = await appendRefundEntry(repo, job.id, "r1", 10_000);
+    // 生效晚于分录 at 的 Top-up B：整 Job 的资金来源里有它，这条分录的
+    // 资金来源里没有（固定规则按分录 at 筛，#2087）
+    const savedB = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 15_000 + 1_000,
+      amount: 1_000,
+      fee: 56,
+    });
+    const intentB = await payments.createTopUpPaymentIntent({
+      jobId: job.id,
+      topUpId: savedB.id,
+      amount: 1_056,
+    });
+    await payments.succeed(intentB.id);
+    await repo.setTopUpPaymentIntent(savedB.id, intentB.id);
+    expect(
+      await repo.applyTopUpPriceChange(
+        savedB.id,
+        { status: "open", price: 15_000 },
+        [],
+        new Date(NOW.getTime() + 60_000),
+      ),
+    ).toBeDefined();
+    // 分录确实是拆分路径（A 已生效），B 的 PI 也确实在整 Job 的资金
+    // 来源里：拒绝说明的是生效时间筛掉它，不是退款退在别人的钱上
+    expect(
+      (await repo.listRegistrableRefundEntries(job.id)).find(
+        (candidate) => candidate.id === entry.id,
+      )?.path,
+    ).toBe("split");
+    const allSources =
+      (await repo.getJobFundingSources([job.id])).get(job.id) ?? [];
+    expect(allSources).toContainEqual(
+      expect.objectContaining({
+        kind: "top_up",
+        paymentIntentId: intentB.id,
+      }),
+    );
+    const refundId = refundIdLike();
+    await payments.seedExternalRefund({
+      id: refundId,
+      paymentIntentId: intentB.id,
+      amount: 1_056,
+      status: "succeeded",
+    });
+    await expectSplitRejected(
+      marketplace,
+      repo,
+      registrationInput({ jobId: job.id, ledgerEntryId: entry.id, refundId }),
+      "paymentNotOfJob",
+      job.id,
+    );
+  });
+
+  it("该 PaymentIntent 已有 part：alreadyRecorded，parts 与审计表都不多写", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const { jobId, entryId, topUpIntentId, refundId } =
+      await seedSplitRegistrable(repo, marketplace, payments);
+    await marketplace.registerExternalRefund(
+      registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
+    );
+    const partsAfterFirst = await repo.listGatewayRefundParts([jobId]);
+    expect(partsAfterFirst).toHaveLength(1);
+
+    // 同一来源的第二笔退款（新退款号）：该 PI 已有 part，份额已记上
+    const secondRefundId = refundIdLike();
+    await payments.seedExternalRefund({
+      id: secondRefundId,
+      paymentIntentId: topUpIntentId,
+      amount: 5_280,
+      status: "succeeded",
+    });
+    await expectSplitRejected(
+      marketplace,
+      repo,
+      registrationInput({ jobId, ledgerEntryId: entryId, refundId: secondRefundId }),
+      "alreadyRecorded",
+      jobId,
+    );
+    expect(repo.externalRefundRegistrationList()).toHaveLength(1);
+  });
+
+  it.each([
+    ["小于", 5_000],
+    ["大于", 5_281],
+  ] as const)("网关退款金额%s该来源本应退的 5_280：amountMismatch", async (_label, refundAmount) => {
+    const { repo, payments, marketplace } = await setup();
+    const { jobId, entryId, refundId } = await seedSplitRegistrable(
+      repo,
+      marketplace,
+      payments,
+      { refundAmount },
+    );
+    await expectSplitRejected(
+      marketplace,
+      repo,
+      registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
+      "amountMismatch",
+      jobId,
+    );
+  });
+
+  it("站外退款的 webhook 已把这笔计入已退（external 事件先到）：把这笔加回来，登记照样成功", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { jobId, entryId, topUpIntentId, refundId } =
+      await seedSplitRegistrable(repo, marketplace, payments);
+    // webhook 先到：refund-ledger 口径下该来源的 refunded 已含这笔 5_280
+    await repo.recordGatewayRefundEvent({
+      refundId,
+      paymentIntentId: topUpIntentId,
+      amount: 5_280,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    const sources =
+      (await repo.getJobFundingSources([jobId])).get(jobId) ?? [];
+    expect(
+      sources.find((source) => source.paymentIntentId === topUpIntentId)
+        ?.refunded,
+    ).toBe(5_280);
+
+    // 不加回来的话 expected = 5_280 − 5_280 = 0，金额核对会把登记拒掉
+    await marketplace.registerExternalRefund(
+      registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
+    );
+
+    expect(await repo.listGatewayRefundParts([jobId])).toEqual([
+      {
+        ledgerEntryId: entryId,
+        jobId,
+        paymentIntentId: topUpIntentId,
+        amount: 5_280,
+        reference: refundId,
+        createdAt: clock.now(),
+      },
+    ]);
+  });
+
+  it("同一退款号登记到第二条分录：进锁前就按 amountMismatch 拒（该来源的已退已含第一笔 part，本应退的金额成了 0），parts 与审计表都不多写", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const { jobId, entryId, topUpIntentId, refundId } =
+      await seedSplitRegistrable(repo, marketplace, payments);
+    await marketplace.registerExternalRefund(
+      registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
+    );
+    const partsAfterFirst = await repo.listGatewayRefundParts([jobId]);
+
+    // 存储层的 duplicateRefundId 在这里到不了：第一笔 part 已把该来源
+    // 的已退推到 5_280，金额核对（锁外）先算出 expected = 0 ≠ 5_280。
+    // 退款号防重的最后防线在存储层（并发登记、契约测试覆盖），命令层
+    // 的核对顺序是先金额后写库。
+    const secondEntry = await appendRefundEntry(repo, jobId, "r1", 10_000);
+    const error: unknown = await marketplace
+      .registerExternalRefund(
+        registrationInput({ jobId, ledgerEntryId: secondEntry.id, refundId }),
+      )
+      .then(
+        () => undefined,
+        (thrown: unknown) => thrown,
+      );
+    expect(isRefundRegistrationError(error)).toBe(true);
+    expect(
+      isRefundRegistrationError(error) ? error.code : undefined,
+    ).toBe("amountMismatch");
+    expect(await repo.listGatewayRefundParts([jobId])).toEqual(
+      partsAfterFirst,
+    );
+    expect(repo.externalRefundRegistrationList()).toHaveLength(1);
+    // 第二条分录自己没被写坏：还是干净的候选
+    expect(
+      (await repo.listRegistrableRefundEntries(jobId)).find(
+        (candidate) => candidate.id === secondEntry.id,
+      ),
+    ).toMatchObject({ path: "split", registeredAmount: 0, remainingAmount: 10_000 });
+  });
+
+  it("写库在 advance 锁内执行、网关核对在锁外（口径同原路径）", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const { jobId, entryId, refundId } = await seedSplitRegistrable(
+      repo,
+      marketplace,
+      payments,
+    );
+
+    const getRefund = payments.getRefund.bind(payments);
+    const gatewayCallsInLock: boolean[] = [];
+    vi.spyOn(payments, "getRefund").mockImplementation(async (id) => {
+      gatewayCallsInLock.push(repo.locked);
+      return getRefund(id);
+    });
+
+    await marketplace.registerExternalRefund(
+      registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
+    );
+
+    expect(gatewayCallsInLock).toEqual([false]);
+    expect(repo.lockKeys).toEqual(["advance"]);
+    expect(repo.registerPartCallsInLock).toEqual([true]);
+    expect(repo.registerCallsInLock).toEqual([]);
   });
 });
 

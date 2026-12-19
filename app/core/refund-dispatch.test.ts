@@ -3,6 +3,8 @@
 // createMarketplace 的 dueRules 注入，与 jobExpiryRule 同一轮执行，测试
 // 用 FakeClock 推进后调 advanceToNow 验证（结构同 job-expiry.test.ts）。
 // 生产 dueRules 的接入在 marketplace.server.test.ts 验证（#863）。
+import { randomUUID } from "node:crypto";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -2719,6 +2721,153 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     ).toEqual([
       [topUpY.paymentIntentId, 500],
       [initialIntentId, 1_000],
+    ]);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(
+      new Set([entry.id]),
+    );
+  });
+
+  it("网关外登记占住 Top-up 来源：派发只向其余来源退款，不再对已登记的 PI 调网关；登满后分录从候选消失（#2096）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const job = paid.job;
+    const initialIntentId = paid.intentId;
+    const refundCalls = vi.spyOn(payments, "refund");
+    // 拆分路径：Top-up Y 在分录产生前已生效，分录 15_810 = Y 5_280 +
+    // 首次付款 10_530
+    const topUpY = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 5_000, fee: 280 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    const entry = await appendRefundEntry(repo, job.id, "r1", 15_810);
+    // Y 上的退款已在 Stripe 后台手工退掉并登记：金额是该来源本应退的
+    // 5_280（实收 5_000 + 280），核对与写库走登记命令
+    const refundId = `re_${randomUUID().replaceAll("-", "")}`;
+    await payments.seedExternalRefund({
+      id: refundId,
+      paymentIntentId: topUpY.paymentIntentId,
+      amount: 5_280,
+      status: "succeeded",
+    });
+    await marketplace.registerExternalRefund({
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId,
+      reason: "Refunded manually in the Stripe dashboard",
+      operatorId: "op1",
+    });
+    // 登记后候选带已登记 / 剩余金额
+    expect(await repo.listRegistrableRefundEntries(job.id)).toEqual([
+      {
+        id: entry.id,
+        amount: 15_810,
+        at: NOW,
+        memo: "Refund Secured Amount",
+        source: "jobPrice",
+        path: "split",
+        registeredAmount: 5_280,
+        remainingAmount: 10_530,
+      },
+    ]);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 派发只退首次付款 10_530：Y 已有 part 被跳过，不对它调网关——
+    // 调用数与 PI 都断言（数 refunds 记录会被幂等去重糊弄过去）
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(refundCalls.mock.calls[0]?.[0]).toEqual({
+      paymentIntentId: initialIntentId,
+      amount: 10_530,
+      idempotencyKey: `${entry.id}:${initialIntentId}`,
+      ledgerEntryId: entry.id,
+    });
+    expect(
+      payments.refunds.filter(
+        (refund) => refund.paymentIntentId === topUpY.paymentIntentId,
+      ),
+    ).toEqual([]);
+    // 手工登记的 part 原样在，派发补上首次付款的 part：合计满额
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(
+      parts.map((part) => [part.paymentIntentId, part.amount]),
+    ).toEqual([
+      [topUpY.paymentIntentId, 5_280],
+      [initialIntentId, 10_530],
+    ]);
+    // 全部来源登满：分录从候选消失、进已处理集合
+    expect(await repo.listRegistrableRefundEntries(job.id)).toEqual([]);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(
+      new Set([entry.id]),
+    );
+  });
+
+  it("全部来源都在网关外登满：分录先从候选消失，派发不再对它调网关（#2096）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const job = paid.job;
+    const initialIntentId = paid.intentId;
+    const refundCalls = vi.spyOn(payments, "refund");
+    const topUpY = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 5_000, fee: 280 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    const entry = await appendRefundEntry(repo, job.id, "r1", 15_810);
+    // 两个来源都手工退掉并登记：Y 5_280 + 首次付款 10_530 = 分录全额
+    const refundY = `re_${randomUUID().replaceAll("-", "")}`;
+    await payments.seedExternalRefund({
+      id: refundY,
+      paymentIntentId: topUpY.paymentIntentId,
+      amount: 5_280,
+      status: "succeeded",
+    });
+    const refundInitial = `re_${randomUUID().replaceAll("-", "")}`;
+    await payments.seedExternalRefund({
+      id: refundInitial,
+      paymentIntentId: initialIntentId,
+      amount: 10_530,
+      status: "succeeded",
+    });
+    await marketplace.registerExternalRefund({
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId: refundY,
+      reason: "Refunded manually in the Stripe dashboard",
+      operatorId: "op1",
+    });
+    await marketplace.registerExternalRefund({
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId: refundInitial,
+      reason: "Refunded manually in the Stripe dashboard",
+      operatorId: "op1",
+    });
+    // 登满即处理完：派发还没跑，候选就已经空了
+    expect(await repo.listRegistrableRefundEntries(job.id)).toEqual([]);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 派发不再对这条分录调网关：两个 PI 都没有新的退款调用
+    expect(refundCalls).not.toHaveBeenCalled();
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(
+      // 顺序不作契约，按金额排后再比
+      parts
+        .map((part) => [part.paymentIntentId, part.amount] as const)
+        .sort((a, b) => a[1] - b[1]),
+    ).toEqual([
+      [topUpY.paymentIntentId, 5_280],
+      [initialIntentId, 10_530],
     ]);
     expect(await repo.listGatewayRefundEntryIds()).toEqual(
       new Set([entry.id]),

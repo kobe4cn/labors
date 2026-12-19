@@ -1,15 +1,17 @@
 // 网关外退款登记的 core 命令（#2093 拆 1/2，#1995，ADR 0018）：财务
 // Operator 给出 Job、退款分录、Stripe 退款号与原因，命令向网关
-// （getRefund，#2091）核对这笔退款确实存在且已成功、属于该 Job 的首次
-// 付款、金额与分录相等，通过后才在 exclusive("advance") 锁内调存储层
-// registerExternalRefund（#2092）写 gateway_refunds 与审计表
-// gateway_refund_registrations。网关调用与资金来源核对都在锁外（不在
-// advance 锁里调 Stripe）；核对与写库之间被派发规则抢先时，存储层的
-// alreadyRecorded / duplicateRefundId 兜住并发冲突。财务权限门禁在命令
-// 层之上（ADR 0006 / 0012），由下一张子票接到 commandsFor；页面见
-// #2094。本入口只登记首次付款上的全额退款（#1995 的 sandcastle:decided）：
-// Top-up 付款上的退款（gateway_refund_parts）、部分退款 / 差额、
-// refund.failed 去 #2096。
+// （getRefund，#2091）核对这笔退款确实存在且已成功、退在该分录的资金
+// 来源上、金额与该来源本应退的金额相等，通过后才在 exclusive("advance")
+// 锁内调存储层写 gateway_refund_parts（拆分路径，#2096）或
+// gateway_refunds（原路径）与审计表 gateway_refund_registrations。网关
+// 调用与资金来源核对都在锁外（不在 advance 锁里调 Stripe）；核对与写
+// 库之间被派发规则抢先时，存储层的 alreadyRecorded / duplicateRefundId
+// 兜住并发冲突。财务权限门禁在命令层之上（ADR 0006 / 0012），由下一张
+// 子票接到 commandsFor；页面见 #2094。原路径（分录产生时没有已生效
+// Top-up）登记首次付款上的全额退款；拆分路径（有 effectiveAt 不晚于
+// 分录 at 的已生效 Top-up，与退款派发 #2087 的固定规则同一口径）按
+// PaymentIntent 逐笔登记到 gateway_refund_parts，其余来源留给派发规则
+// 接着退（ADR 0018）。部分退款 / 差额、refund.failed 去 #2096。
 
 import { MAX_REJECTION_REASON_LENGTH } from "../acceptance";
 import type { RegistrableRefundEntry } from "../ports";
@@ -30,13 +32,15 @@ export type RefundRegistrationErrorCode =
   | "refundNotFound"
   /** 退款在网关上还没成功（pending / failed 等）。 */
   | "refundNotSucceeded"
-  /** 退款不在该 Job 的首次付款上（Top-up 的付款、别的 Job、或该 Job 还没有首次付款）。 */
+  /** 退款不在该分录的资金来源上（原路径：首次付款；拆分路径：首次付款
+   * 加 effectiveAt 不晚于分录 at 的 Top-up。别的 Job、还没生效的
+   * Top-up、或该 Job 还没有首次付款都算）。 */
   | "paymentNotOfJob"
-  /** 网关退款金额与分录金额不相等。 */
+  /** 网关退款金额与分录金额不相等（原路径），或与该来源本应退的金额不相等（拆分路径）。 */
   | "amountMismatch"
   /** 退款号已登记过（全平台只能登记一次）。 */
   | "duplicateRefundId"
-  /** 分录已有网关退款、差额或拆分记录。 */
+  /** 分录已有网关退款、差额或拆分记录（拆分路径：该 PaymentIntent 已有 part）。 */
   | "alreadyRecorded"
   /** 向网关核对时网关故障（不回显网关原文）。 */
   | "gatewayUnavailable";
@@ -93,15 +97,45 @@ export interface RegisterExternalRefundInput {
 export interface RefundRegistrationCommands {
   /**
    * 登记一笔网关外退款：先校验全部输入，再向网关核对（存在、已成功、
-   * 属于该 Job 的首次付款、金额与分录相等），通过才在
-   * exclusive("advance") 锁内写库。任一步不通过抛
-   * RefundRegistrationError，不写库。
+   * 退在该分录的资金来源上、金额与该来源本应退的金额相等），通过才在
+   * exclusive("advance") 锁内写库——原路径写 gateway_refunds、拆分路径
+   * 写 gateway_refund_parts。任一步不通过抛 RefundRegistrationError，
+   * 不写库。
    */
   registerExternalRefund(input: RegisterExternalRefundInput): Promise<void>;
   /** 该 Job 还能登记的退款分录（给登记页选分录用）；jobId 不是字符串按查无处理。 */
   listRegistrableRefundEntries(
     jobId: unknown,
   ): Promise<RegistrableRefundEntry[]>;
+}
+
+/**
+ * 拆分路径上该来源本应退的金额（#2096，续退重算的同一口径，#2088）：
+ * min(该来源可退余额, 分录剩余金额)。可退余额 = 实收 − 已退；
+ * countedRefund 为真时这笔退款已被 gateway_refund_events 的 external
+ * 事件计入已退（站外退款的 webhook 先到），把它加回来——登记落下的
+ * part 会正式记一次，不能再扣第二次。填小了剩余部分没有来源可退
+ * （part 已占住该 PaymentIntent），填大了把同一来源的已退算两次。
+ */
+export function expectedSplitPartAmount(input: {
+  /** 该来源实收金额（含 Service Fee）。 */
+  sourceAmount: number;
+  /** 该来源按 refund-ledger 口径已退的金额。 */
+  sourceRefunded: number;
+  /** 分录剩余可登记金额。 */
+  entryRemaining: number;
+  /** 这笔退款是否已被 external 事件计入 sourceRefunded。 */
+  countedRefund: boolean;
+  /** 这笔网关退款的金额。 */
+  refundAmount: number;
+}): number {
+  const refundable = Math.max(
+    input.sourceAmount -
+      input.sourceRefunded +
+      (input.countedRefund ? input.refundAmount : 0),
+    0,
+  );
+  return Math.min(refundable, input.entryRemaining);
 }
 
 /** 校验登记原因（外部输入）：parseStrictText 之上再拒空串 / 只有空白。 */
@@ -198,17 +232,115 @@ export function createRefundRegistrationCommands(
         );
       }
 
-      // 必须退在该 Job 的首次付款上：jobId 填错会把已退算到别的 Job。
-      // Job 没有首次付款（付款记录还没拿到 PI）或只有 Top-up 匹配都拒；
-      // Top-up 上的退款去 #2096 的拆分路径。
+      // 资金来源核对按分录的路径分流（#2096）：原路径只认首次付款、金额
+      // 与分录相等；拆分路径按退款的 PaymentIntent 在该分录的资金来源
+      // （首次付款 + effectiveAt 不晚于分录 at 的 Top-up，#2087 固定
+      // 规则）里逐笔登记。
       const sources =
         (await repo.getJobFundingSources([jobId])).get(jobId) ?? [];
+      const paymentIntentId = refund.paymentIntentId;
+      if (entry.path === "split") {
+        const source = sources.find(
+          (candidate) =>
+            (candidate.kind === "initial_payment" ||
+              candidate.effectiveAt.getTime() <= entry.at.getTime()) &&
+            candidate.paymentIntentId === paymentIntentId,
+        );
+        // PI 不在该分录的资金来源里：jobId 填错、退在还没生效的 Top-up
+        // 上、或该来源还没有 PI，都会把已退算到不该算的地方。
+        if (source === undefined) {
+          throw new RefundRegistrationError(
+            "paymentNotOfJob",
+            "refund is not on a funding source of this entry",
+          );
+        }
+        // 该 PaymentIntent 已有 part：份额已记上（登记与派发都可能写），
+        // 同一来源不登记第二次。
+        const parts = (await repo.listGatewayRefundParts([jobId])).filter(
+          (part) => part.ledgerEntryId === entry.id,
+        );
+        if (
+          parts.some((part) => part.paymentIntentId === paymentIntentId)
+        ) {
+          throw new RefundRegistrationError(
+            "alreadyRecorded",
+            "this payment intent already has a refund part on this entry",
+          );
+        }
+        // 站外退款的 webhook 可能已把这笔退款作为 external 事件算进来源
+        // 的 refunded（refund-ledger 口径，#2129）：确认计入时把这笔加
+        // 回来，不扣第二次。判定与 refund-ledger 同口径——事件落在同一
+        // PI 上、origin external、非失败、退款号还没落库（reference 只
+        // 收本 Job 的落库记录；登记到别的 Job 的极端数据由存储层的
+        // duplicateRefundId 兜住）。
+        const [outcomes, events] = await Promise.all([
+          repo.listGatewayRefundOutcomes([jobId]),
+          repo.listGatewayRefundEvents(),
+        ]);
+        const recordedReferences = new Set(
+          [...outcomes.refunds, ...parts].map((record) => record.reference),
+        );
+        const event = events.find((item) => item.refundId === refundId);
+        const counted =
+          event !== undefined &&
+          event.paymentIntentId === paymentIntentId &&
+          event.origin === "external" &&
+          event.status !== "failed" &&
+          event.status !== "canceled" &&
+          !recordedReferences.has(refundId);
+
+        // 金额必须等于该来源本应退的金额（#2088 续退重算的同一口径）。
+        if (
+          refund.amount !==
+          expectedSplitPartAmount({
+            sourceAmount: source.amount,
+            sourceRefunded: source.refunded,
+            entryRemaining: entry.remainingAmount,
+            countedRefund: counted,
+            refundAmount: refund.amount,
+          })
+        ) {
+          throw new RefundRegistrationError(
+            "amountMismatch",
+            "refund amount differs from the amount this source owes",
+          );
+        }
+
+        // 只有写库进 advance 锁（与退款派发规则同一把锁）：派发已调网关、
+        // 还没落记录时并发登记，登记先写、派发的 recordGatewayRefundPart
+        // 会被幂等语义吞掉——网关侧退了两次钱，记录只剩手工那次。锁内
+        // 不再调网关；校验与写库之间被派发规则抢先拆满时，存储层的
+        // alreadyRecorded 兜住（parts 合计不超分录金额）。
+        const result = await repo.exclusive("advance", () =>
+          repo.registerExternalRefundPart({
+            ledgerEntryId,
+            jobId,
+            paymentIntentId,
+            amount: refund.amount,
+            refundId,
+            reason,
+            operatorId,
+            at: clock.now(),
+          }),
+        );
+        if (!result.ok) {
+          throw new RefundRegistrationError(
+            result.reason,
+            "registration conflicts with an existing record",
+          );
+        }
+        return;
+      }
+
+      // 原路径（分录产生时没有已生效 Top-up）：必须退在该 Job 的首次
+      // 付款上，金额与分录相等。jobId 填错会把已退算到别的 Job；Job
+      // 没有首次付款（付款记录还没拿到 PI）或只有 Top-up 匹配都拒。
       const initialPayment = sources.find(
         (source) => source.kind === "initial_payment",
       );
       if (
         initialPayment === undefined ||
-        initialPayment.paymentIntentId !== refund.paymentIntentId
+        initialPayment.paymentIntentId !== paymentIntentId
       ) {
         throw new RefundRegistrationError(
           "paymentNotOfJob",
@@ -225,7 +357,6 @@ export function createRefundRegistrationCommands(
         );
       }
 
-      const paymentIntentId = refund.paymentIntentId;
       const amount = entry.amount;
       // 只有写库进 advance 锁（与退款派发规则同一把锁）：派发已调网关、
       // 还没落记录时并发登记，登记先写、派发的 recordGatewayRefund 会被

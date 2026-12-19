@@ -86,9 +86,19 @@ export type ExternalRefundRegistrationResult =
 export type RefundEntrySource = "jobPrice" | "serviceFee";
 
 /** 按 from 账户判定出资来源：FEE 是平台服务费，SECURED: 前缀（托管给本
- * Job 的工单价格）是工单价格。PG 适配器与内存实现共用这一份映射。 */
+ * Job 的工单价格）是工单价格，其他来源抛错——候选查询的 where 已把
+ * fromAccount 限到这两类，走到别的值说明形状口径漏了，显式失败而不是
+ * 默认归到工单价格（#2230）。PG 适配器与内存实现共用这一份映射。 */
 export function refundEntrySource(fromAccount: string): RefundEntrySource {
-  return fromAccount === "FEE" ? "serviceFee" : "jobPrice";
+  if (fromAccount === "FEE") {
+    return "serviceFee";
+  }
+  if (fromAccount.startsWith("SECURED:")) {
+    return "jobPrice";
+  }
+  throw new Error(
+    `refund entry source is unknown for from account ${JSON.stringify(fromAccount)}`,
+  );
 }
 
 /** 还没有任何网关记录的退款分录（listRegistrableRefundEntries）。 */
@@ -101,6 +111,19 @@ export interface RegistrableRefundEntry {
   memo: string;
   /** 出资来源（refundEntrySource 的判定结果）。 */
   source: RefundEntrySource;
+  /**
+   * 登记路径（#2096）：original——原路径，分录产生时没有已生效 Top-up，
+   * 一次登记全额退在首次付款上；split——拆分路径，该 Job 有 effectiveAt
+   * 不晚于分录 at 的已生效 Top-up（与退款派发 #2087 的固定规则同一
+   * 口径），按 PaymentIntent 逐笔登记到 gateway_refund_parts。判断看
+   * Top-up 的生效时间，不看有没有 parts——拆分路径第一笔还没落记录时
+   * 没有 parts。
+   */
+  path: "original" | "split";
+  /** 已登记的金额：原路径 0；拆分路径是 gateway_refund_parts 的合计。 */
+  registeredAmount: Cents;
+  /** 还能登记的金额 = amount - registeredAmount。 */
+  remainingAmount: Cents;
 }
 
 /**
@@ -249,11 +272,34 @@ export interface LedgerRepository {
     input: ExternalRefundRegistration,
   ): Promise<ExternalRefundRegistrationResult>;
   /**
-   * 这个 Job 还能登记的退款分录（#1995）：job_id 等于该 Job、
-   * to = REQUESTER:*、from = SECURED:* 或 FEE（形状口径同
-   * listPendingRefundEntries 的条件①），且在 gateway_refunds / gateway_refund_shortfalls /
-   * gateway_refund_parts 里都没有记录。一条 SQL，按账本写入顺序；
-   * 非法形状的 jobId 按查无处理、不查库。
+   * 网关外退款登记的拆分路径（#2096 拆 1/2，ADR 0018）：一个事务里写
+   * gateway_refund_registrations 和 gateway_refund_parts（reference =
+   * 退款号，created_at = input.at），登记到分录资金来源里的某一笔
+   * PaymentIntent 上，其余来源留给退款派发规则接着退。冲突（含并发撞
+   * 唯一约束）按结果类型返回，不抛错、两张表都不写：
+   * duplicateRefundId——退款号已登记过或已是任何落库记录（两张表的
+   * reference）的退款号；alreadyRecorded——该 (分录, PaymentIntent)
+   * 已有 part、分录已有 gateway_refunds / 差额记录（原路径已整条
+   * 退过），或已有 parts 合计加上这笔会超过分录金额（校验与写库之间
+   * 被派发规则抢先拆满的并发，同一把锁内的兜底）。同一分录、不同
+   * PaymentIntent 的已有 part 不冲突：拆分路径本来就是逐笔来源登记。
+   *
+   * 调用方必须在 exclusive("advance") 锁内调用，锁内外的兜底语义与
+   * registerExternalRefund 相同（#2133）；不能在 advance 规则里调本
+   * 方法（锁不能嵌套，见 exclusive 的注释）。
+   */
+  registerExternalRefundPart(
+    input: ExternalRefundRegistration,
+  ): Promise<ExternalRefundRegistrationResult>;
+  /**
+   * 这个 Job 还能登记的退款分录（#1995，#2096 起带路径）：job_id 等于
+   * 该 Job、to = REQUESTER:*、from = SECURED:* 或 FEE（形状口径同
+   * listPendingRefundEntries 的条件①）。原路径（无已生效 Top-up）仍
+   * 要求 gateway_refunds / gateway_refund_shortfalls / gateway_refund_parts
+   * 里都没有记录；拆分路径（有 effectiveAt 不晚于分录 at 的已生效
+   * Top-up）不再排除已有 parts 的分录——parts 合计小于分录金额的仍在
+   * 候选里，带已登记金额与剩余金额，合计到满额的才算处理完。一条
+   * SQL，按账本写入顺序；非法形状的 jobId 按查无处理、不查库。
    */
   listRegistrableRefundEntries(
     jobId: string,
