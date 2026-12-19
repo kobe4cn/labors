@@ -1903,7 +1903,9 @@ describe("publishJob 开放阶段（#741）", () => {
     const job = await marketplace.publishJob(candidateJobInput());
 
     const phase = await repo.getJobOpenPhase(job.id);
-    expect(phase).toEqual(expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false));
+    expect(phase).toEqual(
+      expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false),
+    );
     expect(phase?.favoriteUntil).toEqual(new Date(NOW.getTime() + 30 * 60_000));
   });
 
@@ -1913,7 +1915,10 @@ describe("publishJob 开放阶段（#741）", () => {
   it.each([
     {
       label: "发布时 Ban 生效、确认时已到期：照常开 Favorite 专属期",
-      banBeforePublish: { at: NOW, expiresAt: new Date(NOW.getTime() + 5 * 60_000) },
+      banBeforePublish: {
+        at: NOW,
+        expiresAt: new Date(NOW.getTime() + 5 * 60_000),
+      },
       banAfterPublishAt: undefined as Date | undefined,
       opensAtPublish: false,
       opensAtConfirm: true,
@@ -1927,8 +1932,15 @@ describe("publishJob 开放阶段（#741）", () => {
     },
   ])(
     "付款晚到转 open：$label",
-    async ({ banBeforePublish, banAfterPublishAt, opensAtPublish, opensAtConfirm }) => {
-      const { repo, clock, marketplace } = await setup({ instantPayment: false });
+    async ({
+      banBeforePublish,
+      banAfterPublishAt,
+      opensAtPublish,
+      opensAtConfirm,
+    }) => {
+      const { repo, clock, marketplace } = await setup({
+        instantPayment: false,
+      });
       const worker = await repo.createUser({
         phone: "+64219600002",
         role: "worker",
@@ -2028,8 +2040,16 @@ describe("publishJob 开放阶段（#741）", () => {
   // priorityUntil 等于 Favorite 段的结束时刻。Ban 已解除的对照组证明
   // 这位 certified Worker 本来是 Priority 候选。
   it.each([
-    { label: "Ban 生效中：跳过 Priority Window", unbanAt: undefined, priorityOpens: false },
-    { label: "Ban 已解除：照常开 Priority Window", unbanAt: new Date(NOW.getTime() - HOUR_MS), priorityOpens: true },
+    {
+      label: "Ban 生效中：跳过 Priority Window",
+      unbanAt: undefined,
+      priorityOpens: false,
+    },
+    {
+      label: "Ban 已解除：照常开 Priority Window",
+      unbanAt: new Date(NOW.getTime() - HOUR_MS),
+      priorityOpens: true,
+    },
   ])(
     "唯一的 certified 候选 $label，priorityUntil 接在 Favorite 段之后",
     async ({ unbanAt, priorityOpens }) => {
