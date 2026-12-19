@@ -251,6 +251,9 @@ export type PublishJobCommand = Omit<
   "requesterId" | "publishedBy" | "paymentLimitCents" | "customer"
 > & { onBehalfOf?: string };
 type ChangeJobPriceResult = Awaited<ReturnType<Marketplace["changeJobPrice"]>>;
+type ApproveVariationResult = Awaited<
+  ReturnType<Marketplace["approveVariation"]>
+>;
 type CheckInInput = Parameters<Marketplace["checkIn"]>[2];
 type EvidenceInput = Parameters<Marketplace["submitCompletionEvidence"]>[2];
 type RejectInput = Parameters<Marketplace["reject"]>[2];
@@ -320,18 +323,21 @@ export interface Commands {
     opts?: OnBehalfOfOpts,
   ): Promise<Assignment>;
   /**
-   * Requester 批准自己单上待批准的 Variation（#401）：补付追加金额与
-   * 追加的 Service Fee（onBehalfOf 时以 Organization 名义，Assignment
-   * 存的 requesterId 是 orgId，ADR 0007）。#1038 B1：任何 Member 都
-   * 可以 Organization 名义批准，不设单张付款上限——已授权的 Member
-   * 累计总额超过本人上限也照常成功、照常扣款（#867 的单张上限检查
-   * 已撤）；Variation 自身的累计上限照旧（#530）。状态不对 / 没有
-   * 待批准项由 Core 抛普通 Error（同 accept）。
+   * Requester 批准自己单上待批准的 Variation（#401，#2186 起 ADR 0018
+   * 「先记待补付，到账再生效」）：只记 pending 的 Variation Top-up 并建
+   * PaymentIntent，返回 topUpPending——Variation 与账本都不变、不扣款
+   * （onBehalfOf 时以 Organization 名义，Assignment 存的 requesterId 是
+   * orgId，ADR 0007）。客户端凭 clientSecret 在付款页完成补付，到账由
+   * confirmTopUp 批准 Variation 记账；Fake 网关下由 withInstantPayment
+   * 包装成立即到账，返回 approved。#1038 B1：任何 Member 都可以
+   * Organization 名义批准，不设单张付款上限；Variation 自身的累计上限
+   * 照旧（#530）。状态不对 / 没有待批准项由 Core 抛普通 Error（同
+   * accept）。
    */
   approveVariation(
     assignmentId: string,
     opts?: OnBehalfOfOpts,
-  ): Promise<Assignment>;
+  ): Promise<ApproveVariationResult>;
   /**
    * Requester 拒绝自己单上待批准的 Variation（#401）：不扣款、不记账
    * （onBehalfOf 语义同上）。

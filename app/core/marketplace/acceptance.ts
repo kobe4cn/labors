@@ -12,7 +12,13 @@ import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
 import { assertCents } from "../money";
 import type { Cents } from "../money";
-import type { Assignment, LocalizedText, Notifier } from "../ports";
+import type {
+  Assignment,
+  LocalizedText,
+  Notifier,
+  PaymentIntentInfo,
+  TopUp,
+} from "../ports";
 import {
   callOutFeeFor,
   hasPendingVariation,
@@ -30,6 +36,19 @@ import {
   recipientsFor,
   sendSmsToRequesterSide,
 } from "./shared";
+import { TopUpAlreadyPendingError } from "./top-up-already-pending";
+
+/**
+ * approveVariation 的结果（#2186，ADR 0018「先记待补付，到账再生效」）：
+ * 批准只记一笔 pending 的 Variation Top-up 并建 PaymentIntent，返回
+ * topUpPending——Assignment、Variation 与账本都不变，客户端凭
+ * clientSecret 在付款页完成补付，到账由 confirmTopUp（#2185）批准
+ * Variation 记账。approved 只由 Fake 网关的即时到账包装
+ *（withInstantPayment，#693）返回。
+ */
+export type ApproveVariationResult =
+  | { kind: "approved"; assignment: Assignment }
+  | { kind: "topUpPending"; topUp: TopUp; clientSecret: string };
 
 /** 验收相关命令（#466）。 */
 export interface AcceptanceCommands {
@@ -47,26 +66,29 @@ export interface AcceptanceCommands {
     input: { reason: LocalizedText; photos: PhotoUpload[] },
   ): Promise<Assignment>;
   /**
-   * 该 Job 的 Requester 批准待批准的 Variation（#400 拆 1/2）：补付
-   * （追加金额记入 SECURED:<jobId>）与追加的 Service Fee 两笔账本
-   * 一次原子写入，扣款一笔收「追加金额 + 追加的 Service Fee」。
-   * 追加的 Service Fee 按发布时快照的同一费率只收比例部分、不收
-   * 固定部分（#18 的决定），零费率也照写一笔 0 元的 FEE。追加金额
-   * 的累计上限在提出时校验（#642：已批准 + 待批准 + 本笔不超过该
-   * Job 的 Job 价格），批准时再校验一次作为防御（#643：已批准 +
-   * 本笔不超过 Job 价格）。越权、状态不对、超出累计上限、没有
-   * Category 快照的旧 Job（费率无从取）都在扣款之前抛错：不扣款、
-   * 不记账。2 小时未回应由 advanceToNow 的 autoRejectVariationDue
+   * 该 Job 的 Requester 批准待批准的 Variation（#400 拆 1/2，#2186 起
+   * ADR 0018「先记待补付，到账再生效」）：只记一笔 pending 的
+   * Variation Top-up（追加金额与对应的 Service Fee 分开记）并建
+   * PaymentIntent，返回 topUpPending——Variation 保持 pending、账本
+   * 不变、不发批准通知，也不设单张付款上限（#1038 B1 的决定：任何
+   * Member 以 Organization 名义批准也照常放行）。客户端凭 clientSecret
+   * 在付款页完成补付，到账由 confirmTopUp 批准 Variation、把追加金额
+   * 记入 SECURED:<jobId> 并发批准通知（#2185）；Fake 网关下由
+   * withInstantPayment 包装成立即到账，返回 approved。追加的 Service
+   * Fee 按发布时快照的同一费率只收比例部分、不收固定部分（#18 的
+   * 决定）。追加金额的累计上限在提出时校验（#642：已批准 + 待批准 +
+   * 本笔不超过该 Job 的 Job 价格），批准时再校验一次作为防御（#643）。
+   * 越权、状态不对、超出累计上限、没有 Category 快照的旧 Job（费率
+   * 无从取）都在记 Top-up 之前抛错：不记 Top-up、不建 PaymentIntent、
+   * 不记账。同一 Variation 已有 pending 的 Top-up 时沿用那一笔（金额
+   * 或 fee 对不上则抛 TopUpAlreadyPendingError，#2041「一次只有
+   * 一笔」）。2 小时未回应由 advanceToNow 的 autoRejectVariationDue
    * 视为拒绝（#400 拆 2/2）。
-   *
-   * 不设单张付款上限（#1038 B1 的决定：任何 Member 以 Organization
-   * 名义批准也照常放行）；Variation 自身的累计上限照旧在提出时与
-   * 批准时各校验一次（#530、#643）。
    */
   approveVariation(
     requesterId: string,
     assignmentId: string,
-  ): Promise<Assignment>;
+  ): Promise<ApproveVariationResult>;
   /**
    * 该 Job 的 Requester 拒绝待批准的 Variation（#400 拆 1/2）：不扣款、
    * 不记账、不退 Service Fee（Grab 之后一律不退，ADR 0004），没有
@@ -83,7 +105,8 @@ export interface AcceptanceCommands {
    * Reliability、不写任何处罚记录、不调 payments、不发通知。Call-out
    * Fee 前提是 Worker 在 Time Window 内带定位 Check-in 过（判定在
    * callOutFeeFor），从 Secured Amount 的账本净额里付（上限 Job 价格），
-   * 余额全额退回 Requester——两笔都只记账，网关退款在 #24。Service Fee
+   * 余额全额退回 Requester——两笔都只记账，网关退款由退款派发规则按
+   * 分录原路退回（#863，#1491 起对账含 Top-up 来源）。Service Fee
    * 不退（ADR 0004）。越权（非本人的 Worker、Requester）、状态不是
    * checkedIn、最后一条不是 rejected（pending 且未超时、approved、没有
    * Variation）都在记账之前抛错：不记账、不转移。
@@ -497,8 +520,7 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       const current = await repo.getAssignment(assignmentId);
       ensureVariationRespondable(current, assignmentId, requesterId);
       // 满 2 小时未回应已视为拒绝（#529），即使推进还没跑到也不能再批准：
-      // 在扣款之前拒掉，把「批准扣款中被超时拒绝抢先落库」的窗口收窄到
-      // 「截止前发起、扣款途中跨过截止点且推进恰好落在这几秒」。
+      // 在记 Top-up 之前拒掉，免得记下一笔永远到不了账的补付。
       if (isVariationExpired(current, clock.now())) {
         throw new Error(
           `variation on assignment ${assignmentId} has expired and counts as rejected`,
@@ -519,55 +541,72 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       }
       // 追加金额是提出时校验过的正整数分；追加的 Service Fee 只收
       // 比例部分、不收固定部分（#18 的决定），零费率 Category 为 0
-      //（也照写一笔 0 元的 FEE，与 changeJobPrice「差额为 0 不写」不同）。
-      const amount = current.variations[current.variations.length - 1].amount;
+      //（Top-up 的 fee 照记 0，到账时也照写一笔 0 元的 FEE，与
+      // changeJobPrice「差额为 0 不记」不同）。
+      const variationIndex = current.variations.length - 1;
+      const amount = current.variations[variationIndex].amount;
       // 批准时再校验一次累计上限（#530 的决定，#643）：提出时已校验过
       //（#642），这里是防御路径，正常流程走不到超限。只能传「除本笔
       // 以外」的 variations：纯函数会把所有非 rejected 的金额都计入
-      //（pending 也算在内），传全部再加本笔会把本笔算两次。超限在扣款
-      // 之前抛错：不扣款、不记账，Variation 保持原状。
+      //（pending 也算在内），传全部再加本笔会把本笔算两次。超限在记
+      // Top-up 之前抛错：不记 Top-up、不建 PaymentIntent、不记账，
+      // Variation 保持原状。
       if (
         variationCapExceeded(job.price, current.variations.slice(0, -1), amount)
       ) {
         throw new VariationRejectedError("cumulativeCapExceeded");
       }
       const fee = variationServiceFee(amount, job.category.serviceFeeRate);
-      // 不设单张付款上限（#1038 B1：任何 Member 以 Organization 名义
-      // 批准都放行，连已授权的 Member 也不查本人上限）。
-      const at = clock.now();
-      // 两笔一次原子写入（transitionAssignmentWithEntries 的同一事务）：
-      // 补付进 SECURED:<jobId>，追加的 Service Fee 进 FEE
-      const entries = variationApprovalEntries({
-        requesterId,
+      // ADR 0018「先记待补付，到账再生效」（#2186）：批准只记 pending 的
+      // Variation Top-up 并建 PaymentIntent，不改 Assignment、不写分录、
+      // 不发通知——这些由 confirmTopUp 在到账时做（#2185）。不设单张
+      // 付款上限（#1038 B1：任何 Member 以 Organization 名义批准都
+      // 放行，连已授权的 Member 也不查本人上限）。PI id 建好立刻落库，
+      // 下次沿用时用 getPaymentIntent 取回，不靠网关只缓存 24 小时的
+      // 幂等键防重复扣款（#1987）。
+      const topUp = await repo.savePendingTopUp({
         jobId: job.id,
+        kind: "variation",
+        assignmentId: current.id,
+        variationIndex,
         amount,
         fee,
-        at,
       });
-      // 先扣款后转移，顺序照 changeJobPrice（jobs.ts）。已知缺口：
-      // charge 成功但下面的条件更新返回 undefined（并发被拒绝抢先
-      // 落库）时钱已扣、未记账、不退款——charge 只返回 reference，网关的
-      // refund 需要 PaymentIntent、退不了这笔，接入后由
-      // #24 处理，本票与 changeJobPrice 同一口径。金额与费率都在安全
-      // 整数内，过 assertCents 只是兜底（不把非整数交给网关）。
-      const chargeAmount = assertCents(amount + fee);
-      await payments.charge(requesterId, chargeAmount);
-      // 条件更新带 variations 条数与 pending 标志（preconditionOf）：
-      // 与并发的拒绝 / 提交完工互斥，恰好一方成功。
-      const next = await repo.transitionAssignmentWithEntries(
-        respondToLatestVariation(current, "approved", at),
-        preconditionOf("checkedIn", current),
-        entries,
-      );
-      if (next === undefined) {
+      // savePendingTopUp 已有 pending 时原样返回那一笔：属性对不上就
+      // 不能沿用（另一条 Variation 的补付到账也会被 confirmTopUp 退回），
+      // 拒绝而不是另开付款。
+      if (
+        topUp.kind !== "variation" ||
+        topUp.assignmentId !== current.id ||
+        topUp.variationIndex !== variationIndex ||
+        topUp.amount !== amount ||
+        topUp.fee !== fee
+      ) {
+        throw new TopUpAlreadyPendingError(job.id, topUp.id);
+      }
+      // 金额与费率都在安全整数内，过 assertCents 只是兜底（不把非整数
+      // 交给网关）。
+      let intent: PaymentIntentInfo;
+      if (topUp.paymentIntentId !== undefined) {
+        intent = await payments.getPaymentIntent(topUp.paymentIntentId);
+      } else {
+        intent = await payments.createTopUpPaymentIntent({
+          jobId: job.id,
+          topUpId: topUp.id,
+          amount: assertCents(amount + fee),
+        });
+        await repo.setTopUpPaymentIntent(topUp.id, intent.id);
+      }
+      if (intent.clientSecret === null) {
         throw new Error(
-          `assignment ${assignmentId} is no longer checkedIn with a pending variation`,
+          `payment intent ${intent.id} for top-up ${topUp.id} has no client secret`,
         );
       }
-      // 批准通知只发给落库成功的那次并发请求（收件人与事件取 next），
-      // 通知写入失败不影响批准结果（口径见 notifyVariationApproved）。
-      await notifyVariationApproved(notifier, next);
-      return next;
+      return {
+        kind: "topUpPending",
+        topUp: { ...topUp, paymentIntentId: intent.id },
+        clientSecret: intent.clientSecret,
+      };
     },
 
     async rejectVariation(requesterId, assignmentId) {
