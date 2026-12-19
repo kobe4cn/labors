@@ -1931,6 +1931,99 @@ describePg("listAbandonedWorkers 查库次数（PG 专属，#1999）", () => {
   });
 });
 
+// listLatestJobsForWorkers 给 Favorite / Block 名单页一次取齐每位
+// Worker 的最近一张 Job 用（#2259），#1101：查库次数必须是常数，
+// 不是逐个 Worker 查。
+describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("多张 Job 多个 Worker 一次查出（1 条 SQL），workerIds 为空、形状不合法、ownerId 形状不合法都不发查询", async () => {
+    // 同一 Worker 两张 Job 窗口错开（绕开 Time Window 重叠拦截），
+    // 验证取的是最近那张；另加一个 Worker 湊两个结果。
+    const at = (hhmm: string) => new Date(`2026-01-05T${hhmm}:00.000Z`);
+    const saveJob = (n: number, startHour: number) =>
+      repo.saveJob({
+        requesterId: "requester-1",
+        title: `最近一张 ${n}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date(`2026-01-05T${String(startHour).padStart(2, "0")}:00:00.000Z`),
+          end: new Date(`2026-01-05T${String(startHour + 1).padStart(2, "0")}:00:00.000Z`),
+        },
+        status: "open",
+        publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+      });
+    const earlier = await saveJob(1, 9);
+    const later = await saveJob(2, 13);
+    const other = await saveJob(3, 9);
+    expect(await repo.claimJob(earlier.id, "worker-1", at("08:00"))).toBeDefined();
+    expect(await repo.claimJob(later.id, "worker-1", at("08:20"))).toBeDefined();
+    expect(await repo.claimJob(other.id, "worker-2", at("08:10"))).toBeDefined();
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      const latest = await repo.listLatestJobsForWorkers(
+        "requester-1",
+        ["worker-1", "worker-2"],
+      );
+      expect(latest.get("worker-1")).toEqual({
+        jobId: later.id,
+        title: "最近一张 2",
+        grabbedAt: at("08:20"),
+      });
+      expect(latest.get("worker-2")?.jobId).toBe(other.id);
+      expect(latest.size).toBe(2);
+      // 一条 DISTINCT ON 查询拿全部，不随 Worker 或 Job 数量增长
+      expect(query).toHaveBeenCalledTimes(1);
+
+      // workerIds 为空不发 SQL
+      expect(await repo.listLatestJobsForWorkers("requester-1", [])).toEqual(
+        new Map(),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+
+      // 形状不合法的 id 直接过滤、不报错：混着合法的一起查，合法的
+      // 照常返回；只剩不合法的返回空 Map，不发 SQL
+      const mixed = await repo.listLatestJobsForWorkers("requester-1", [
+        "worker-1",
+        "worker-1\n",
+        "",
+      ]);
+      expect(mixed.size).toBe(1);
+      expect(mixed.has("worker-1")).toBe(true);
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(
+        await repo.listLatestJobsForWorkers("requester-1", ["worker-1\n", ""]),
+      ).toEqual(new Map());
+      expect(query).toHaveBeenCalledTimes(2);
+
+      // ownerId 形状不合法直接空 Map，不发 SQL
+      expect(
+        await repo.listLatestJobsForWorkers("requester-1\n", ["worker-1"]),
+      ).toEqual(new Map());
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // listJobOpenPhases 给自动抢单规则一次查出多张 Job 的开放阶段用
 //（#2077），#1101：查库次数必须是常数，不是逐张查。
 describePg("listJobOpenPhases 查库次数（PG 专属，#2077）", () => {

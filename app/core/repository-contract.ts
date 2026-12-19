@@ -1551,6 +1551,141 @@ export function repositoryContract(
       expect(await repo.listAbandonedWorkers([])).toEqual([]);
     });
 
+    // #2259：Favorite / Block 名单页按 owner 一次查出每位 Worker 最近
+    // 一张 Job。口径见端口注释：requesterId 是这位 owner、abandonedAt
+    // 无值才算，同刻按后 Grab 的（seq 大者）打平；放弃的那条必须排除，
+    // 否则名单页按 jobId 撤销标记会撤到别的 Worker 的 Job。
+    // 每个用例的窗口错开（[9,12) 与 [13,14)），绕开同一 Worker 不能
+    // 同时持有重叠 Time Window 的 Grab 拦截。
+    const at = (hhmm: string) => new Date(`2026-01-05T${hhmm}:00.000Z`);
+    async function saveJobFor(
+      n: number,
+      owner: string,
+      startHour: number,
+    ): Promise<Job> {
+      return repo.saveJob({
+        ...newJobWithWindow(n, startHour, startHour + 1),
+        requesterId: owner,
+      });
+    }
+    async function abandon(claimed: Assignment, abandonedAt: Date): Promise<void> {
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimed, status: "withdrawn", abandonedAt },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+    }
+
+    it("listLatestJobsForWorkers 取每位 Worker 最近一张 Job：先 Grab 的不在结果里，grabbedAt 是那次 Grab 的时刻（#2259）", async () => {
+      const earlier = await saveJobFor(1, "requester-1", 9);
+      const later = await saveJobFor(2, "requester-1", 13);
+      expect(
+        await repo.claimJob(earlier.id, "worker-1", at("08:00")),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(later.id, "worker-1", at("08:20")),
+      ).toBeDefined();
+      const latest = await repo.listLatestJobsForWorkers("requester-1", [
+        "worker-1",
+      ]);
+      expect(latest.get("worker-1")).toEqual({
+        jobId: later.id,
+        title: "Job 2",
+        grabbedAt: at("08:20"),
+      });
+    });
+
+    it("listLatestJobsForWorkers 的同刻打平：Grab 时间相同的两条取后 Grab 的（seq 大者）（#2259）", async () => {
+      const first = await saveJobFor(1, "requester-1", 9);
+      const second = await saveJobFor(2, "requester-1", 13);
+      const sameAt = at("08:15");
+      expect(
+        await repo.claimJob(first.id, "worker-1", sameAt),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(second.id, "worker-1", sameAt),
+      ).toBeDefined();
+      const latest = await repo.listLatestJobsForWorkers("requester-1", [
+        "worker-1",
+      ]);
+      expect(latest.get("worker-1")).toEqual({
+        jobId: second.id,
+        title: "Job 2",
+        grabbedAt: sameAt,
+      });
+    });
+
+    it("listLatestJobsForWorkers 不算已放弃的 Assignment：放弃后另 Grab 的 Job 才是最近一张，只有放弃的 Worker 不在结果里（#2259）", async () => {
+      // worker-2：先 Grab 放弃（Job 回 open），再 Grab 另一张在用。
+      const abandonedJob = await saveJobFor(1, "requester-1", 9);
+      const abandoned = await repo.claimJob(
+        abandonedJob.id,
+        "worker-2",
+        at("08:40"),
+      );
+      if (abandoned === undefined) throw new Error("claimJob 意外返回 undefined");
+      await abandon(abandoned, at("08:45"));
+      const active = await saveJobFor(2, "requester-1", 13);
+      expect(
+        await repo.claimJob(active.id, "worker-2", at("08:50")),
+      ).toBeDefined();
+      // worker-5：只有一条放弃的 Assignment，没有在用的，不进结果。
+      const onlyAbandonedJob = await saveJobFor(3, "requester-1", 9);
+      const onlyAbandoned = await repo.claimJob(
+        onlyAbandonedJob.id,
+        "worker-5",
+        at("08:10"),
+      );
+      if (onlyAbandoned === undefined)
+        throw new Error("claimJob 意外返回 undefined");
+      await abandon(onlyAbandoned, at("08:12"));
+
+      const latest = await repo.listLatestJobsForWorkers("requester-1", [
+        "worker-2",
+        "worker-5",
+      ]);
+      // 最近的是放弃之后另 Grab 的那张，不是放弃的那张（否则按 jobId
+      // 撤销标记会撤到别的 Worker）。
+      expect(latest.get("worker-2")).toEqual({
+        jobId: active.id,
+        title: "Job 2",
+        grabbedAt: at("08:50"),
+      });
+      expect(latest.has("worker-5")).toBe(false);
+      expect(latest.size).toBe(1);
+    });
+
+    it("listLatestJobsForWorkers 别的 owner 的 Job 不串：requesterId 不是这位 owner 的不进结果（#2259）", async () => {
+      const otherOwner = await saveJobFor(1, "requester-2", 9);
+      expect(
+        await repo.claimJob(otherOwner.id, "worker-3", at("08:30")),
+      ).toBeDefined();
+      const latest = await repo.listLatestJobsForWorkers("requester-1", [
+        "worker-3",
+      ]);
+      expect(latest.has("worker-3")).toBe(false);
+      expect(latest.size).toBe(0);
+    });
+
+    it("listLatestJobsForWorkers 没有 Job 的 Worker 不在结果里、workerIds 为空返回空 Map（#2259）", async () => {
+      const job = await saveJobFor(1, "requester-1", 9);
+      expect(
+        await repo.claimJob(job.id, "worker-1", at("08:00")),
+      ).toBeDefined();
+      const latest = await repo.listLatestJobsForWorkers("requester-1", [
+        "worker-1",
+        "worker-4",
+      ]);
+      expect(latest.has("worker-4")).toBe(false);
+      expect(latest.size).toBe(1);
+      expect(await repo.listLatestJobsForWorkers("requester-1", [])).toEqual(
+        new Map(),
+      );
+    });
+
     // #581：待付款 / 支付失败的 Job 不是 open，claimJob 一律拿不到，
     // 状态与 Assignment 都不动（对 Worker 按不存在的 Job 处理）。
     it.each(["pendingPayment", "paymentFailed"] as const)(
