@@ -596,8 +596,11 @@ function BatchRecordForms({
  *  术语在上、说明在下单栏竖排（#1607）：1280px 下登记列只有约 195px，
  *  左右两栏时 nowrap 的术语（en 的 "Bank reference"）占掉大半列宽，说明
  *  被挤到约 30px、拆成每行三四个字符；竖排后说明占满列宽、按词折行。
- *  术语不 nowrap，不把列的最小宽度顶上去；break-words / break-all 兜住
- *  没有空格的超长值，不横向溢出格子。 */
+ *  术语不 nowrap，不把列的最小宽度顶上去；break-words 兜住没有空格的
+ *  操作人、时间与原因，不横向溢出格子。
+ *  流水号是例外：#2258 问题 4 拍板选 A，整段 nowrap 不折行（#1607 当时
+ *  给它 break-all 是为了不撑宽列，以 #2258 为准），列放不下时表格靠
+ *  DataTable 的横向滚动容器滚出来看。 */
 function LineRecord({
   record,
   lang,
@@ -620,7 +623,7 @@ function LineRecord({
           <dt className="text-muted-foreground [&:not(:first-child)]:mt-1.5">
             {t(lang, "operator.payoutBatch.record.reference")}
           </dt>
-          <dd className="break-all font-mono">{record.bankReference}</dd>
+          <dd className="whitespace-nowrap font-mono">{record.bankReference}</dd>
         </>
       ) : null}
       {record.reason !== undefined ? (
