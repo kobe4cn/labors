@@ -18,7 +18,11 @@ import { expect, test, type Page } from "@playwright/test";
 
 import type { LedgerEntry } from "../app/core/ledger";
 import { pool, repo } from "./support/db";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import {
+  cancelE2eJob,
+  changeE2eJobPrice,
+  publishE2eJob,
+} from "./support/flow";
 import { registerStubRefund, stubRequests } from "./support/external-api-stub";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
@@ -242,4 +246,176 @@ test("退款登记入口场景：财务 Operator 从详情页入口登记站外�
   await expect(
     page.getByRole("link", { name: "Register external refunds" }),
   ).toHaveCount(0);
+});
+
+// #2309：拆分路径（退款前 Top-up 已生效）的号段 +64210000216 起。
+const SPLIT_FINANCE_OPERATOR_PHONE = "+64210000216";
+
+/** 这张 Job 的资金来源（首次付款 / 已生效的 Top-up，各恰好一个）：
+ * Top-up 的 PaymentIntent id 与两边实收额都从这里取，不写死费率。 */
+async function fundingSourcesOf(jobId: string) {
+  const sources = (await repo.getJobFundingSources([jobId])).get(jobId) ?? [];
+  const initial = sources.filter((source) => source.kind === "initial_payment");
+  const topUps = sources.filter((source) => source.kind === "top_up");
+  expect(initial).toHaveLength(1);
+  expect(topUps).toHaveLength(1);
+  return { initial: initial[0]!, topUp: topUps[0]! };
+}
+
+/** 行或确认框里 <dt>label</dt> 紧跟的 <dd>（已登记 / 剩余金额）。 */
+function ddAfter(scope: ReturnType<Page["locator"]>, label: string) {
+  return scope
+    .locator("dt", { hasText: new RegExp(`^${label}$`) })
+    .locator("xpath=following-sibling::dd[1]");
+}
+
+test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 PaymentIntent 逐笔登记，显示已登记 / 剩余，登满才消失（#2309）", async ({
+  page,
+}) => {
+  // 付款 → 加价（Top-up 即时到账生效）→ Grab 前取消：退款分录 at 晚于
+  // Top-up 生效时间，走拆分路径。
+  const published = await publishE2eJob(
+    "requester-1",
+    "E2E split refund registration job",
+  );
+  await changeE2eJobPrice("requester-1", published.id, published.price + 5_000);
+  await cancelE2eJob("requester-1", published.id);
+  const jobId = published.id;
+  const priceEntry = await refundEntryOf(jobId, "Refund Secured Amount");
+  const { initial, topUp } = await fundingSourcesOf(jobId);
+  // 应登口径：先登 Top-up——min(Top-up 实收, 分录剩余) = Top-up 实收；
+  // 再登首次付款——分录剩下的部分。前提是 Top-up 实收小于分录金额。
+  const topUpPart = topUp.amount;
+  const initialPart = priceEntry.amount - topUpPart;
+  expect(topUpPart).toBeLessThan(priceEntry.amount);
+  expect(initialPart).toBeLessThanOrEqual(initial.amount);
+
+  const stamp = Date.now().toString(36);
+  const wrongRefundId = `re_e2e_split_wrong_${stamp}`;
+  const topUpRefundId = `re_e2e_split_topup_${stamp}`;
+  const initialRefundId = `re_e2e_split_initial_${stamp}`;
+  const reason = "Refunded per payment in the Stripe dashboard";
+  await registerStubRefund({
+    id: wrongRefundId,
+    paymentIntent: topUp.paymentIntentId,
+    amount: topUpPart - 1,
+    status: "succeeded",
+  });
+  await registerStubRefund({
+    id: topUpRefundId,
+    paymentIntent: topUp.paymentIntentId,
+    amount: topUpPart,
+    status: "succeeded",
+  });
+  await registerStubRefund({
+    id: initialRefundId,
+    paymentIntent: initial.paymentIntentId,
+    amount: initialPart,
+    status: "succeeded",
+  });
+  expect(await repo.listGatewayRefundParts([jobId])).toEqual([]);
+
+  await repo.createUser({
+    id: "operator-2309-finance",
+    phone: SPLIT_FINANCE_OPERATOR_PHONE,
+    role: "operator",
+    operatorPermission: "finance",
+  });
+  await login(page, SPLIT_FINANCE_OPERATOR_PHONE, `/operator/jobs/${jobId}`);
+  const entryLink = page.getByRole("link", {
+    name: "Register external refunds",
+  });
+  await expect(entryLink).toHaveCount(1);
+  await entryLink.click();
+  await expect(page).toHaveURL(new RegExp(`/operator/jobs/${jobId}/refunds$`));
+
+  // 工单价格那一行：已登记 0、剩余等于分录金额。
+  let priceRow = await entryRow(page, "Job price");
+  await expect(ddAfter(priceRow, "Registered")).toHaveText(nzd(0));
+  await expect(ddAfter(priceRow, "Remaining")).toHaveText(
+    nzd(priceEntry.amount),
+  );
+
+  const refundIdInput = page.getByLabel("Stripe refund id", { exact: true });
+  const reasonInput = page.getByLabel("Reason", { exact: true });
+  const formSubmit = page
+    .locator("form")
+    .getByRole("button", { name: "Register refund" });
+  const dialog = page.getByRole("dialog");
+  const confirm = dialog.getByRole("button", { name: "Confirm registration" });
+
+  // 金额不对的 Top-up 退款：拆分口径的错误提示，不写 parts。
+  await priceRow.getByRole("button", { name: "Register refund" }).click();
+  await refundIdInput.fill(wrongRefundId);
+  await reasonInput.fill(reason);
+  await formSubmit.click();
+  await expect(confirm).toBeVisible();
+  await expect(ddAfter(dialog, "Registered")).toHaveText(nzd(0));
+  await expect(ddAfter(dialog, "Remaining")).toHaveText(nzd(priceEntry.amount));
+  await confirm.click();
+  const mismatch = page.getByText(
+    "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.",
+    { exact: true },
+  );
+  await expect(mismatch).toHaveCount(1);
+  await expect(mismatch).toBeVisible();
+  expect(await repo.listGatewayRefundParts([jobId])).toEqual([]);
+
+  // 改填金额等于应登额的 Top-up 退款：确认后成功提示，行仍在，剩余减少。
+  await refundIdInput.fill(topUpRefundId);
+  await formSubmit.click();
+  await expect(confirm).toBeVisible();
+  await confirm.click();
+  const success = page.getByRole("status").filter({
+    hasText: "Refund registered",
+  });
+  await expect(success).toHaveCount(1);
+  await expect(
+    page.getByRole("heading", { name: "Register an external refund" }),
+  ).toHaveCount(0);
+  priceRow = await entryRow(page, "Job price");
+  await expect(ddAfter(priceRow, "Registered")).toHaveText(nzd(topUpPart));
+  await expect(ddAfter(priceRow, "Remaining")).toHaveText(nzd(initialPart));
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2309-split-partial-desktop-en.png",
+  );
+
+  // 再登首次付款上剩下的那笔：这一行登满后从列表消失，平台服务费那行还在。
+  await priceRow.getByRole("button", { name: "Register refund" }).click();
+  await refundIdInput.fill(initialRefundId);
+  await reasonInput.fill(reason);
+  await formSubmit.click();
+  await expect(confirm).toBeVisible();
+  await expect(ddAfter(dialog, "Registered")).toHaveText(nzd(topUpPart));
+  await expect(ddAfter(dialog, "Remaining")).toHaveText(nzd(initialPart));
+  await confirm.click();
+  await expect(success).toHaveCount(1);
+  await expect(
+    page.getByRole("row").filter({ hasText: "Job price" }),
+  ).toHaveCount(0);
+  await entryRow(page, "Service Fee");
+
+  const parts = (await repo.listGatewayRefundParts([jobId]))
+    .filter((part) => part.ledgerEntryId === priceEntry.id)
+    .map((part) => ({
+      paymentIntentId: part.paymentIntentId,
+      amount: part.amount,
+      reference: part.reference,
+    }));
+  expect(parts).toEqual(
+    expect.arrayContaining([
+      {
+        paymentIntentId: topUp.paymentIntentId,
+        amount: topUpPart,
+        reference: topUpRefundId,
+      },
+      {
+        paymentIntentId: initial.paymentIntentId,
+        amount: initialPart,
+        reference: initialRefundId,
+      },
+    ]),
+  );
+  expect(parts).toHaveLength(2);
 });

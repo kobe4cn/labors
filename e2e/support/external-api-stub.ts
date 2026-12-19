@@ -99,9 +99,11 @@ export async function stubRefundRequests(): Promise<StubRefundRequest[]> {
 export async function registerStubRefund(refund: {
   /** Stripe 退款号（re_ 开头），要本场唯一（全平台一个退款号只能登记一次）。 */
   id: string;
-  /** 退款所在的 PaymentIntent，要等于这张 Job 首次付款的。 */
+  /** 退款所在的 PaymentIntent：原路径分录要等于这张 Job 首次付款的；
+   * 拆分路径分录（#2309）可以是首次付款或分录前已生效的 Top-up 的。 */
   paymentIntent: string;
-  /** 退款金额（分），要等于分录金额。 */
+  /** 退款金额（分）：原路径要等于分录金额；拆分路径要等于
+   * min(该 PaymentIntent 当时可退额, 分录剩余金额)。 */
   amount: number;
   status: string;
 }): Promise<void> {
