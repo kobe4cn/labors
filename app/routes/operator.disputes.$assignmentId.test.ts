@@ -3160,6 +3160,8 @@ describe("/operator/disputes/:assignmentId action：撤销 Bad-faith 标记（#1
     const assignmentId = await seedDisputedAssignment();
     await flagRequester(assignmentId, "operator-1");
     const cookie = await generalCookie();
+    // 基线在 action 之前取（代理验收：原来拿当前账本比当前账本，恒通过）。
+    const ledgerBefore = await state.repo!.listLedgerEntries();
 
     const response = await route.action(
       actionArgs(assignmentId, revokeForm({ reason: REVOKE_REASON }), {
@@ -3189,7 +3191,32 @@ describe("/operator/disputes/:assignmentId action：撤销 Bad-faith 标记（#1
       operatorId: "operator-1",
       reason: FLAG_REASON,
     });
-    await expectLedgerUnchanged(await state.repo!.listLedgerEntries());
+    await expectLedgerUnchanged(ledgerBefore);
+  });
+
+  it("撤销对象只从 Assignment 取：表单里伪造 requesterId / assignmentId 不起作用（代理验收）", async () => {
+    const { route } = await loadRoute();
+    const ownId = await seedDisputedAssignment();
+    const otherId = await seedDisputedAssignment({}, {}, "requester-2");
+    await flagRequester(ownId, "operator-1");
+    await flagRequester(otherId, "operator-1");
+    const cookie = await generalCookie();
+    const form = revokeForm({ reason: REVOKE_REASON });
+    form.set("requesterId", "requester-2");
+    form.set("assignmentId", otherId);
+
+    const response = await route.action(
+      actionArgs(ownId, form, { Cookie: cookie }),
+    );
+
+    expect((response as Response).status).toBe(302);
+    expect((await badFaithEvents("requester-1")).map((e) => e.action)).toEqual([
+      "flag",
+      "revoke",
+    ]);
+    expect((await badFaithEvents("requester-2")).map((e) => e.action)).toEqual([
+      "flag",
+    ]);
   });
 
   it("finance 撤销：同样成功（撤销不动钱，不设财务门槛，ADR 0006）", async () => {

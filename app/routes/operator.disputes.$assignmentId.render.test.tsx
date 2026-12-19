@@ -659,6 +659,15 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
       "Flag revoked. This requester is no longer flagged.",
     );
 
+    // 参数还在、但这位发单方又处于标记状态（手拼参数，或撤销后被重新
+    // 标记）：不出成功提示，免得和「已标记」矛盾（代理验收）。
+    const reflagged = sectionOf(
+      renderPage({ ...FULL, badFaithRevoked: true }),
+      "Bad-faith flag",
+    );
+    expect(reflagged).not.toContain('role="status"');
+    expect(reflagged).not.toContain("Flag revoked.");
+
     // URL 参数还在、但页面带了一个表单报错（operator 又提交了撤销但
     // 落了 409）：成功提示让位给冲突提示，两个不并排。
     const withActionData = renderPage(
@@ -1856,7 +1865,13 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
 
   it("撤销成功的提示（zh-CN）：带参数时出 role=status 文案", () => {
     const section = sectionOf(
-      renderPage({ ...FULL, lang: "zh-CN", badFaithRevoked: true }),
+      renderPage({
+        ...FULL,
+        lang: "zh-CN",
+        badFaithRevoked: true,
+        badFaithActive: false,
+        badFaithEvents: revokedFlagData("zh-CN").badFaithEvents,
+      }),
       "恶意发起标记",
     );
     expect(section).toContain(

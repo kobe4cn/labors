@@ -1471,7 +1471,9 @@ export default function OperatorDisputeEvidencePage() {
              （多实例约束下成功提示只能走 URL）。页面上还有别的表单提交
               400 时 actionData 在，成功提示让位给字段错误（写法同
               worker.me.auto-grab）。 */}
-          {badFaithRevoked && result === undefined && (
+          {/* 仍处于标记状态时不出（代理验收）：手拼的 ?badFaithRevoked=1、
+              或撤销后又被重新标记，都不能和「已标记」并排出现。 */}
+          {badFaithRevoked && !badFaithActive && result === undefined && (
             <p role="status" className="text-sm text-muted-foreground">
               {t(lang, "operator.disputeEvidence.badFaith.revoke.success")}
             </p>
