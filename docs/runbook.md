@@ -1434,10 +1434,26 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
 
 - **对上了**（网关已退 = 账上已退 + 这次要退的）：钱确实都退出去了，
   当作本轮退完，把退款记录补上（原路径补 `gateway_refunds`、拆分路径补
-  `gateway_refund_parts`），`reference` 用 Stripe 那笔
-  `metadata.ledgerEntryId` 等于本分录的退款 id；合计里有网关外退款凑数、
-  找不到这样的退款时记 `reconciled:<paymentIntentId>`。下一轮起分录在
-  已处理集合里，不再调网关、不再打日志。
+  `gateway_refund_parts`）。`reference` 按下面的顺序取（#2221）：
+  1. Stripe 上 `metadata.ledgerEntryId` 等于本分录的那笔自家退款 id；
+  2. 否则合计里恰好有一笔金额相等的网关外退款时，用它的退款号——
+     条件是状态 succeeded / pending、没带分录 id（不是规则退的那笔）、
+     挂在本 PaymentIntent 上、金额等于这次要退的（封顶后）金额、退款号
+     不是已有落库记录的 reference（含 #2093 手工登记过的、本轮更前面的
+     分录刚用掉的）、也没有作为网关外退款事件（`gateway_refund_events`
+     origin=external）落过库——状态有效的已计入账上已退，不可能是凑出
+     这次要退的那笔钱；已 failed 的取了会被当失败的落库退款减掉。两种
+     都会让账上已退少算一笔（#2302 代理验收）；
+  3. 自家退款没有、满足上述条件的网关外退款有 0 笔或多于 1 笔时，说不清
+     是哪笔，记占位 `reconciled:<paymentIntentId>`。
+  补上退款号的（第 2 种）之后同一笔退款以 `gateway_refund_events`
+  （origin=external）到达时不会重复计，事件改 failed 也照常减回。
+  占位的（第 3 种）有个口径偏差：那笔退款事后才以事件到达的话，账上
+  已退会把它再计一次（报表偏高、后续分录可能被封顶写差额），事件改
+  failed 也减不回；可退余额下限截到 0，不会多付。同一轮同一
+  PaymentIntent 的多条分录先后核对时，退款号只被第一条用掉，后面的
+  分录照旧记占位。下一轮起分录在已处理集合里，
+  不再调网关、不再打日志。
 - **对不上**（账上不知道的退款混了进来，比如漏掉了 webhook 的手工
   退款）：写一条差额记录终止这条分录（下一轮不再派发），并打下面的
   告警。差额记录的 `refunded_amount`：原路径是 0；拆分路径是这条分录
