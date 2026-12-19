@@ -50,6 +50,30 @@ export default {
   "organizations.members.error.lastAdmin":
     "Can't remove the last admin of this Organization",
   "organizations.members.error.removeFailed": "Couldn't remove this member.",
+  "organizations.members.column.paymentLimit":
+    "Payment limit",
+  "organizations.members.limit.admin":
+    "Not limited (admin)",
+  "organizations.members.limit.none":
+    "Not authorised",
+  "organizations.members.limit.field":
+    "Payment limit per job (NZD)",
+  "organizations.members.limit.set":
+    "Set limit",
+  "organizations.members.limit.saving":
+    "Saving…",
+  "organizations.members.limit.revoke":
+    "Revoke",
+  "organizations.members.limit.revoking":
+    "Revoking…",
+  "organizations.members.limit.updated":
+    "Payment limit updated",
+  "organizations.members.limit.revoked":
+    "Payment limit revoked",
+  "organizations.members.error.limitInvalid":
+    "Enter an amount in NZD between NZ$0.01 and NZ$2,000,000.00, with at most 2 decimal places",
+  "organizations.members.error.limitFailed":
+    "Couldn't update this member's payment limit.",
   "organizations.new.metaTitle": "Register an Organization · Labors",
   "organizations.new.title": "Register an Organization",
   "organizations.new.description":

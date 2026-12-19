@@ -285,8 +285,7 @@ export type JobAddress = Omit<JobContact, "phone">;
 /**
  * 成员页一行的视图（#2179）：只带决定要显示的字段——组织角色与身份
  *（显示名 + 完整手机号，人已拍板 2026-12-19：成员页只有管理员能打开，
- * 管理员加人时本来就要核对完整号码）。付款上限等字段后续子票要用时
- * 再加，这里不下发。
+ * 管理员加人时本来就要核对完整号码），以及单人付款上限（#2181）。
  */
 export interface OrganizationMemberView {
   userId: string;
@@ -294,6 +293,12 @@ export interface OrganizationMemberView {
   /** 没有设置显示名时 undefined，页面显示「未设置名称」（ADR 0013）。 */
   displayName: string | undefined;
   phone: string;
+  /**
+   * 单人付款上限（分，#2181，ADR 0010）：null 表示未授权（仓库里没有
+   * paymentLimitCents 键）。管理员不受上限约束，core 拒绝给管理员设
+   * 上限，管理员行因此总是 null。
+   */
+  paymentLimitCents: number | null;
 }
 
 export interface Commands {
@@ -611,17 +616,21 @@ export interface Commands {
    * 管理员授权 Member 使用 Organization 的共享付款方式并设单张上限
    *（#865，ADR 0010）：limitCents 是表单值（不可信字符串），非法
    * 400；目标是管理员 400（管理员不受上限约束）；目标不是 Member
-   * 404；非管理员 403，一律不写。
+   * 404；非管理员 403，一律不写。userId 是表单值（不可信，写法同
+   * removeOrganizationMember）：形状非法 403，不会到达仓库。
    */
   setOrganizationMemberPaymentLimit(
     orgId: string,
-    userId: string,
+    userId: unknown,
     limitCents: unknown,
   ): Promise<void>;
-  /** 管理员撤销 Member 的付款方式授权（清空上限，键消失）。 */
+  /**
+   * 管理员撤销 Member 的付款方式授权（清空上限，键消失）。目标是管理员
+   * 400、不是 Member 404、非管理员 403；userId 同上按不可信处理。
+   */
   revokeOrganizationMemberPaymentLimit(
     orgId: string,
-    userId: string,
+    userId: unknown,
   ): Promise<void>;
   /**
    * Organization 管理员发起绑定付款方式（#1242，ADR 0010）：返回
@@ -2256,12 +2265,13 @@ export function commandsFor(
       const orgs = denyIfNoOrganizations();
       try {
         const rows = await orgs.listMembers(user, orgId);
-        // 显式白名单映射：只下发角色与身份，不带付款上限等字段。
+        // 显式白名单映射：只下发角色、身份与付款上限（#2181）。
         return rows.map(({ member, user: memberUser }) => ({
           userId: member.userId,
           role: member.role,
           displayName: memberUser.displayName,
           phone: memberUser.phone,
+          paymentLimitCents: member.paymentLimitCents ?? null,
         }));
       } catch (error) {
         throw organizationErrorResponse(error);
