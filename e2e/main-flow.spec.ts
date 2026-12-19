@@ -3882,6 +3882,129 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", staleJob.id);
   });
 
+  // 补付权限（#2353，#2172 拆 3/4，ADR 0010 / 0018）：Organization 单的
+  // Price Change 待补付——admin（requester-1）看到「去付款」「放弃补付」，
+  // 放弃确认框写明这笔待补付的金额（差额 NZ$30 + Service Fee NZ$1.50 =
+  // NZ$31.50）；没被授予额度的普通 Member 仍看到待补付与金额，两个按钮
+  // 换成一行提示，中英两套。pending Top-up 夹具直写库造（UI 加价被网关
+  // 开关拦下走不到）。否定断言前先断言待补付区块存在且唯一。额度足够 /
+  // 不够的 Member 只在路由单测里覆盖。
+  test("Organization 待补付按付款权限显示：admin 有「去付款」「放弃补付」、确认框写金额，无额度 Member 只见提示，中英两套（#2353）", async ({
+    browser,
+  }) => {
+    const organization = await seedE2eOrganization("E2E Top-up Permission Org Ltd");
+    const member = await repo.createUser({
+      phone: "+64210002353",
+      role: "requester",
+      displayName: "E2E Top-up Member",
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const orgJob = await publishE2eJob(
+      organization.id,
+      "E2E org top-up permission job",
+    );
+    const topUp = await repo.savePendingTopUp({
+      jobId: orgJob.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    const topUpBadge = (page: Page, label: string) =>
+      page.getByText(label, { exact: true }).filter({ visible: true });
+
+    // admin：区块唯一，两个按钮都在；确认框正文后跟金额行。
+    const page = requesterPage!;
+    await page.goto(`/requester/jobs/${orgJob.id}`);
+    await expect(topUpBadge(page, "Top-up pending")).toHaveCount(1);
+    await expect(topUpBadge(page, "Top-up pending").locator("..")).toContainText(
+      "NZ$150.00",
+    );
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toBeVisible();
+    const abandon = page.getByRole("button", { name: "Abandon top-up" });
+    await expect(abandon).toHaveCount(1);
+    await expect(
+      page.getByText(
+        "This top-up needs to be completed by a member with permission to pay",
+      ),
+    ).toHaveCount(0);
+    await abandon.click();
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("heading", { name: "Abandon this top-up?" }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByText("Top-up amount (incl. Service Fee)").locator(".."),
+    ).toContainText("NZ$31.50");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toHaveCount(0);
+
+    await switchLang(page, "zh-CN", `/requester/jobs/${orgJob.id}`);
+    await expect(topUpBadge(page, "待补付")).toHaveCount(1);
+    await expect(page.getByRole("link", { name: "去付款" })).toBeVisible();
+    const abandonZh = page.getByRole("button", { name: "放弃补付" });
+    await expect(abandonZh).toHaveCount(1);
+    await abandonZh.click();
+    const dialogZh = page.getByRole("dialog");
+    await expect(
+      dialogZh.getByRole("heading", { name: "确定放弃这笔补付吗？" }),
+    ).toBeVisible();
+    await expect(
+      dialogZh.getByText("待补付金额（含平台服务费）").locator(".."),
+    ).toContainText("NZ$31.50");
+    await dialogZh.getByRole("button", { name: "取消" }).click();
+    await expect(dialogZh).toHaveCount(0);
+    await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
+
+    // 没有额度的 Member：区块与金额在，两个按钮都没有，换成一行提示。
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberPage = await context.newPage();
+    try {
+      await login(memberPage, "+64210002353", "/");
+      await memberPage.goto(`/requester/jobs/${orgJob.id}`);
+      await expect(topUpBadge(memberPage, "Top-up pending")).toHaveCount(1);
+      await expect(
+        topUpBadge(memberPage, "Top-up pending").locator(".."),
+      ).toContainText("NZ$150.00");
+      await expect(
+        memberPage.getByText(
+          "This top-up needs to be completed by a member with permission to pay",
+        ),
+      ).toBeVisible();
+      await expect(
+        memberPage.getByRole("link", { name: "Pay the top-up" }),
+      ).toHaveCount(0);
+      await expect(
+        memberPage.getByRole("button", { name: "Abandon top-up" }),
+      ).toHaveCount(0);
+
+      await switchLang(memberPage, "zh-CN", `/requester/jobs/${orgJob.id}`);
+      await expect(topUpBadge(memberPage, "待补付")).toHaveCount(1);
+      await expect(
+        memberPage.getByText("需要由有付款权限的成员完成补付"),
+      ).toBeVisible();
+      await expect(memberPage.getByRole("link", { name: "去付款" })).toHaveCount(
+        0,
+      );
+      await expect(
+        memberPage.getByRole("button", { name: "放弃补付" }),
+      ).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+
+    await cancelE2eJob(organization.id, orgJob.id);
+  });
+
   // 放弃补付场景 e2e（#2297，#1990 拆 5/5，ADR 0018）：照父票 Scenario 从
   // 「我的 Job」列表点进详情走完整场景（#2294 的用例是直接打开详情页，不
   // 走入口）。pending Top-up 夹具直写库造、不补写 intent（同 #2294：没有
