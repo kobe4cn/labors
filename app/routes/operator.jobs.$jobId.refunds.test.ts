@@ -967,6 +967,129 @@ describe("/operator/jobs/:jobId/refunds action：部分退款的差额确认（#
     await expectNoRecords(jobId);
   });
 
+  // #2339 代理验收补充：第二次提交重新向网关核对，以网关金额为准；页面
+  // 夹带的金额 / 差额字段不被当成事实。
+  it("确认后再提交时网关金额已变：按网关当前金额登记，页面夹带的金额与差额字段被忽略（#2339 代理验收补充）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, intentId, entryId, refundId } =
+      await seedPartialRegistrable();
+    const cookie = await financeCookie();
+
+    const first = (await route.action(
+      actionArgs(jobId, refundForm({ ledgerEntryId: entryId, refundId }), {
+        Cookie: cookie,
+      }),
+    )) as ActionData;
+    expect(first.data).toEqual({
+      pendingShortfall: true,
+      refundAmount: 9_900,
+      shortfall: 100,
+    });
+
+    const original = state.gateway!.getRefund.bind(state.gateway!);
+    vi.spyOn(state.gateway!, "getRefund").mockImplementation(async (id) => {
+      const info = await original(id);
+      return info === undefined ? undefined : { ...info, amount: 9_800 };
+    });
+    const form = refundForm({
+      ledgerEntryId: entryId,
+      refundId,
+      acceptShortfall: "yes",
+    });
+    form.set("refundAmount", "9900");
+    form.set("shortfall", "100");
+    form.set("amount", "9900");
+    const second = (await route.action(
+      actionArgs(jobId, form, { Cookie: cookie }),
+    )) as ActionData;
+    expect(second.data).toBeNull();
+
+    const outcomes = await state.repo!.listGatewayRefundOutcomes([jobId]);
+    expect(outcomes.refunds.map((r) => r.amount)).toEqual([9_800]);
+    expect(outcomes.shortfalls).toEqual([
+      {
+        ledgerEntryId: entryId,
+        jobId,
+        paymentIntentId: intentId,
+        entryAmount: 10_000,
+        refundedAmount: 9_800,
+        shortfall: 200,
+      },
+    ]);
+  });
+
+  it("core 要求确认差额但分录已不在待登记列表（并发登记走）：400 amountMismatch，不出确认步骤、不 500（#2339 代理验收补充）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId, refundId } = await seedPartialRegistrable();
+    const cookie = await financeCookie();
+    const original = state.repo!.listRegistrableRefundEntries.bind(state.repo!);
+    let calls = 0;
+    vi.spyOn(state.repo!, "listRegistrableRefundEntries").mockImplementation(
+      async (id) => {
+        calls += 1;
+        // core 第一次查到分录并抛待确认；路由补算差额那次查不到
+        return calls === 1 ? original(id) : [];
+      },
+    );
+
+    const result = (await route.action(
+      actionArgs(jobId, refundForm({ ledgerEntryId: entryId, refundId }), {
+        Cookie: cookie,
+      }),
+    )) as ActionData;
+    expect(calls).toBe(2);
+    expect(result.data).toEqual({ error: "amountMismatch", field: "refundId" });
+    expect(result.init?.status).toBe(400);
+    await expectNoRecords(jobId);
+  });
+
+  it("acceptShortfall=yes 不能绕过金额核对：网关金额大于分录仍是 amountMismatch、不写库（#2339 代理验收补充）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, intentId } = await setupPaidJob();
+    const entry = await appendRefundEntry(jobId);
+    const refundId = seedGatewayRefund(intentId, 10_001);
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        refundForm({
+          ledgerEntryId: entry.id,
+          refundId,
+          acceptShortfall: "yes",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(result.data).toEqual({ error: "amountMismatch", field: "refundId" });
+    expect(result.init?.status).toBe(400);
+    await expectNoRecords(jobId);
+  });
+
+  it("acceptShortfall=yes 且金额与分录相等：照常登记，差额表不写行（#2339 代理验收补充）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, intentId } = await setupPaidJob();
+    const entry = await appendRefundEntry(jobId);
+    const refundId = seedGatewayRefund(intentId, 10_000);
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        refundForm({
+          ledgerEntryId: entry.id,
+          refundId,
+          acceptShortfall: "yes",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(result.data).toBeNull();
+    const outcomes = await state.repo!.listGatewayRefundOutcomes([jobId]);
+    expect(outcomes.refunds.map((r) => r.amount)).toEqual([10_000]);
+    expect(outcomes.shortfalls).toEqual([]);
+  });
+
   // 票面：带确认参数的提交照旧被财务门禁挡住（页面与 .data 请求都测），
   // 其他非财务角色同理——不能借确认参数绕过权限。
   it.each(
@@ -1177,7 +1300,7 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
   // #2139：金额必须等于所选分录——网关退款金额与分录不相等时拒绝，文案
   // 两种语言都要把这一点写明。#2334：小于分录的部分退款走差额确认（另测），
   // 这里改用大于分录的金额——它没有确认步骤，仍是错误。
-  it("原路径：网关退款金额大于分录：400 amountMismatch（不出确认步骤）；原路径文案写明金额必须等于所选分录", async () => {
+  it("原路径：网关退款金额大于分录：400 amountMismatch（不出确认步骤）；原路径文案写明金额不能超过所选分录", async () => {
     const { route } = await loadRoutes();
     const { jobId, entryId } = await seedRegistrable();
     const cookie = await financeCookie();
@@ -1205,10 +1328,10 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
     const { t } = await import("../i18n");
     expect(
       t("en", "operator.refundRegistration.error.amountMismatch"),
-    ).toContain("must equal the selected entry amount");
+    ).toContain("must not exceed the selected entry amount");
     expect(
       t("zh-CN", "operator.refundRegistration.error.amountMismatch"),
-    ).toContain("金额必须等于所选分录");
+    ).toContain("金额不能超过所选分录");
   });
 
   // #2309：拆分路径应登金额 = min(该 PaymentIntent 当时可退额, 分录剩余

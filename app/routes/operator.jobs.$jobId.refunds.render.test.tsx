@@ -177,7 +177,7 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     const hint = hints[0]!;
     expect(hint).toContain("Refund each entry separately in the Stripe dashboard.");
     expect(hint).toContain(
-      "A regular entry is refunded once on the first payment, and the refund amount must equal the entry amount.",
+      "A regular entry is refunded once on the first payment; the refund amount must not exceed the entry amount, and a smaller refund can be registered only after you confirm the shortfall, which will not be refunded automatically.",
     );
     expect(hint).toContain(
       "each refund must equal the smaller of the amount that payment could still refund at registration time and the entry&#x27;s remaining amount, so the payment you register first changes the amount owed on the next one.",
@@ -189,7 +189,7 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     const hints = statusTexts(render({ lang: "zh-CN" }));
     expect(hints).toHaveLength(1);
     const hint = hints[0]!;
-    expect(hint).toContain("普通分录一次退在首次付款上，退款金额必须与分录金额相等。");
+    expect(hint).toContain("普通分录一次退在首次付款上，退款金额不能超过分录金额；比分录少时须先确认差额才能登记，差额不会再自动退。");
     expect(hint).not.toContain("完全相等");
     expect(hint).toContain(
       "每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
@@ -297,18 +297,18 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
   });
 
   // #2309：core 的 amountMismatch 只有 code，页面按所选分录的 path 选文案。
-  it("amountMismatch：拆分分录用拆分口径的文案，原路径保留「必须等于分录金额」（en / zh-CN）", () => {
+  it("amountMismatch：拆分分录用拆分口径的文案，原路径为「不能超过分录金额」（en / zh-CN）", () => {
     expect(formErrorMessage("en", "amountMismatch", "split")).toBe(
       "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.",
     );
     expect(formErrorMessage("en", "amountMismatch", "original")).toBe(
-      "The refund amount must equal the selected entry amount exactly.",
+      "The refund amount must not exceed the selected entry amount.",
     );
     expect(formErrorMessage("zh-CN", "amountMismatch", "split")).toBe(
       "拆分登记的分录，每笔退款应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
     );
     expect(formErrorMessage("zh-CN", "amountMismatch", "original")).toBe(
-      "退款金额必须等于所选分录的金额。",
+      "退款金额不能超过所选分录的金额。",
     );
   });
 
@@ -343,7 +343,7 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
       "en",
     );
     expect(en.refundIdError).toBe(
-      "The refund amount must equal the selected entry amount exactly.",
+      "The refund amount must not exceed the selected entry amount.",
     );
     expect(en.reasonError).toBeUndefined();
     expect(en.formError).toBeUndefined();
@@ -352,7 +352,7 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
       "original",
       "zh-CN",
     );
-    expect(zh.refundIdError).toBe("退款金额必须等于所选分录的金额。");
+    expect(zh.refundIdError).toBe("退款金额不能超过所选分录的金额。");
   });
 
   // #2334：待确认结果不是错误——registrationFormErrors 收到它时返回全

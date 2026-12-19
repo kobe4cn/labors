@@ -440,7 +440,7 @@ test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 
   // 付款还能退的金额」；空状态说明同步。看完切回 en。
   await switchLang(page, "zh-CN", `/operator/jobs/${settled.id}/refunds`);
   const zhHint = page.getByText(
-    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额必须与分录金额相等。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额不能超过分录金额；比分录少时须先确认差额才能登记，差额不会再自动退。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
     { exact: true },
   );
   await expect(zhHint).toHaveCount(1);
@@ -518,7 +518,7 @@ test("行按钮只随登记表单的提交状态禁用，换选后新表单不�
     .getByRole("dialog")
     .getByRole("button", { name: "Confirm registration" });
   const mismatch = page.getByText(
-    "The refund amount must equal the selected entry amount exactly.",
+    "The refund amount must not exceed the selected entry amount.",
     { exact: true },
   );
 
