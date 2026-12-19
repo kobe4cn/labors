@@ -427,6 +427,48 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     return abandoned;
   }
 
+  async listLatestJobsForWorkers(
+    ownerId: string,
+    workerIds: readonly string[],
+  ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>> {
+    // 单次遍历（#1101：查库次数不随数据量分次查）。只认 requesterId
+    // 是这位 owner、abandonedAt 无值的 Assignment（口径同端口注释）；
+    // 没有 Job 的 Worker 不放键。数组是插入顺序，与 PG 的 seq 同序，
+    // Grab 时刻相同时按下标大的（后 Grab 的）打平，两个实现一致。
+    const ids = new Set(workerIds);
+    const latest = new Map<
+      string,
+      { jobId: string; title: string; grabbedAt: Date }
+    >();
+    for (let index = 0; index < this.assignments.length; index += 1) {
+      const assignment = this.assignments[index];
+      if (
+        assignment.requesterId !== ownerId ||
+        assignment.abandonedAt !== undefined ||
+        !ids.has(assignment.workerId)
+      ) {
+        continue;
+      }
+      const current = latest.get(assignment.workerId);
+      if (
+        current !== undefined &&
+        current.grabbedAt.getTime() > assignment.grabbedAt.getTime()
+      ) {
+        continue;
+      }
+      const job = this.jobs.get(assignment.jobId);
+      if (job === undefined) {
+        continue;
+      }
+      latest.set(assignment.workerId, {
+        jobId: assignment.jobId,
+        title: job.title,
+        grabbedAt: new Date(assignment.grabbedAt),
+      });
+    }
+    return latest;
+  }
+
   async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
     // 同步段内完成去键（同 claimJob 的约定，避免与 transition 交错）。
     // 用 delete 而不是赋 undefined：约定是「未提供时无此键」，

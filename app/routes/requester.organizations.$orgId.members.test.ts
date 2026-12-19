@@ -1,0 +1,615 @@
+// /requester/organizations/:orgId/members 的 loader / action / 页面契约
+//（#2179，#1478 拆 3/7）：
+// 1. 门禁（页面与 .data 请求）：未登录 302 到 /login；Worker、Operator
+//    （finance / general / 空权限 / 脏权限）、同一 Organization 的普通
+//    Member、非成员 Requester、不存在的 orgId、恶意 orgId 都是 403（不
+//    区分不存在与无权）。只有管理员能打开（人已拍板 2026-12-19）。
+// 2. 名单：管理员看到每个成员的显示名（没有显示名的显示「未设置名称」）、
+//    完整手机号与组织角色；查库次数固定，不随成员数增长。
+// 3. action（intent=add）：同源校验与角色门禁在前，拒绝不写库；管理员按
+//    手机号把已注册 Requester 加为 Member（本地写法 021… 同样命中）；
+//    已是成员 409 提示「已是成员」，手机号未注册 / 格式非法 / 对方不是
+//    Requester 统一提示且同为 404——失败都留在本页、成员
+//    数不变；恶意输入逐类拒绝且不查用户表。
+import { randomUUID } from "node:crypto";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { OperatorPermission } from "../core/ports";
+import {
+  allMaliciousStrings,
+  type MaliciousCase,
+} from "../test/malicious-inputs";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedWorkerRouteUsers,
+  workerRouteMarketplaceModule,
+  workerRouteRepositoryModule,
+  workerRouteState,
+} from "../test/worker-routes";
+import type { Route } from "./+types/requester.organizations.$orgId.members";
+
+import { commitLogin } from "../auth/session.server";
+import * as route from "./requester.organizations.$orgId.members";
+
+vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+beforeEach(() => {
+  resetWorkerRouteState();
+});
+
+async function loadRoute() {
+  return {
+    loader: route.loader,
+    action: route.action,
+    Page: route.default,
+    commitLogin,
+  };
+}
+
+function loaderArgs(
+  orgId: string,
+  headers: Record<string, string> = {},
+  options: { dataRequest?: boolean } = {},
+): Route.LoaderArgs {
+  const suffix = options.dataRequest ? ".data" : "";
+  const encoded = encodeURIComponent(orgId);
+  return {
+    request: new Request(
+      `http://x/requester/organizations/${encoded}/members${suffix}`,
+      { headers },
+    ),
+    params: { orgId },
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+function actionArgs(
+  orgId: string,
+  body: URLSearchParams | FormData,
+  options: {
+    cookie?: string;
+    /** null 表示不带 Origin（「拿不到同源证据」的用例）；默认同站 http://x。 */
+    origin?: string | null;
+  } = {},
+): Route.ActionArgs {
+  const headers: Record<string, string> = {};
+  if (options.cookie !== undefined) {
+    headers.Cookie = options.cookie;
+  }
+  if (options.origin !== null) {
+    headers.Origin = options.origin ?? "http://x";
+  }
+  return {
+    request: new Request(
+      `http://x/requester/organizations/${encodeURIComponent(orgId)}/members`,
+      { method: "post", body, headers },
+    ),
+    params: { orgId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+function addForm(phone: string): URLSearchParams {
+  return new URLSearchParams({ intent: "add", phone });
+}
+
+/** 建演示 Organization：requester-1 为 admin，另加普通 Member 与非成员 Requester。 */
+async function seedOrgActors() {
+  const repo = workerRouteState.repo!;
+  await seedWorkerRouteUsers(repo);
+  await repo.createUser({
+    id: "operator-2",
+    phone: "+64210000005",
+    role: "operator",
+    operatorPermission: "general",
+  });
+  // 显示名只在 requester-member 上设置：页面「未设置名称」的回落有对照。
+  await repo.createUser({
+    id: "requester-member",
+    phone: "+64210000011",
+    role: "requester",
+    displayName: "有名字的成员",
+  });
+  await repo.createUser({
+    id: "requester-outsider",
+    phone: "+64210000012",
+    role: "requester",
+  });
+  const org = await repo.createOrganizationWithAdmin(
+    {
+      name: "Harbour Trades Ltd",
+      nzbn: "9429035681278",
+      createdAt: new Date("2026-06-01T08:00:00Z"),
+    },
+    "requester-1",
+  );
+  await repo.addOrganizationMember({
+    orgId: org.id,
+    userId: "requester-member",
+    role: "member",
+  });
+  return org;
+}
+
+/** 组织当前成员数（加人用例的「成员数不变」断言）。 */
+async function memberCount(orgId: string): Promise<number> {
+  return (await workerRouteState.repo!.listOrganizationMembers(orgId)).length;
+}
+
+function dataOf(result: unknown): {
+  data: unknown;
+  init: ResponseInit | null | undefined;
+} {
+  if (typeof result !== "object" || result === null || !("data" in result)) {
+    throw new Error("预期返回 data()，实际是 Response");
+  }
+  const payload = result as { data: unknown; init?: ResponseInit };
+  return { data: payload.data, init: payload.init };
+}
+
+type LoaderData = Awaited<ReturnType<typeof route.loader>>;
+
+function renderPage(orgId: string, hydration: LoaderData): string {
+  const Stub = createRoutesStub([
+    {
+      id: "page",
+      path: "/requester/organizations/:orgId/members",
+      Component: route.default as ComponentType,
+    },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: [
+        `/requester/organizations/${encodeURIComponent(orgId)}/members`,
+      ],
+      hydrationData: { loaderData: { page: hydration } },
+    }),
+  );
+}
+
+describe("/requester/organizations/:orgId/members loader：门禁", () => {
+  it.each([
+    { label: "页面请求", dataRequest: false },
+    { label: ".data 请求", dataRequest: true },
+  ])(
+    "未登录（$label）：302 到 /login，Location 带回跳地址",
+    async ({ dataRequest }) => {
+      const { loader } = await loadRoute();
+      const org = await seedOrgActors();
+
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, {}, { dataRequest })),
+      );
+
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(/^\/login/);
+      expect(response.headers.get("Location")).toContain(
+        encodeURIComponent(`/requester/organizations/${org.id}/members`),
+      );
+    },
+  );
+
+  it.each([
+    { label: "Worker", userId: "worker-1" },
+    { label: "Operator（finance）", userId: "operator-1" },
+    { label: "Operator（general）", userId: "operator-2" },
+    { label: "非成员 Requester", userId: "requester-outsider" },
+    // 成员页与工单页（#2182）的关键差别：普通 Member 也不能看名单。
+    { label: "普通 Member（非管理员）", userId: "requester-member" },
+  ])("$label：页面请求与 .data 请求都是 403", async ({ userId }) => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), userId);
+
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, { Cookie: cookie }, { dataRequest })),
+      );
+
+      expect(
+        (caught as { init?: ResponseInit }).init?.status,
+        `${userId} dataRequest=${String(dataRequest)}`,
+      ).toBe(403);
+    }
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it("Operator 权限列为空值或脏值（大小写 / 空格 / 未知值）：页面与 .data 请求均为 403", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "op-empty",
+      phone: "+64210000021",
+      role: "operator",
+    });
+    const emptyCookie = await commitLogin(new Request("http://x/"), "op-empty");
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, { Cookie: emptyCookie }, { dataRequest })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    // 模拟数据库存在绕过校验的脏权限列值（大小写不同 / 带空格 / 未知值）。
+    const baseOp = (await repo.getUser("operator-1"))!;
+    const opCookie = await commitLogin(new Request("http://x/"), "operator-1");
+    for (const dirty of ["FINANCE", " finance ", "superadmin"]) {
+      const spy = vi.spyOn(repo, "getUser").mockResolvedValue({
+        ...baseOp,
+        operatorPermission: dirty as OperatorPermission,
+      });
+      try {
+        for (const dataRequest of [false, true]) {
+          const caught = await catchThrown(() =>
+            loader(loaderArgs(org.id, { Cookie: opCookie }, { dataRequest })),
+          );
+          expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  it("不存在的 orgId（合法 UUID）：管理员请求页面与 .data 均为 403", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    await seedOrgActors();
+    const missingId = randomUUID();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(missingId, { Cookie: cookie }, { dataRequest })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+
+  it.each(allMaliciousStrings)(
+    "恶意 orgId $label：403 且不查成员关系（碰库前挡下）",
+    async ({ value }: MaliciousCase<string>) => {
+      const { loader, commitLogin } = await loadRoute();
+      await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const getMember = vi.spyOn(
+        workerRouteState.repo!,
+        "getOrganizationMember",
+      );
+
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(value, { Cookie: cookie })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(getMember).not.toHaveBeenCalled();
+    },
+  );
+
+  it("管理员能打开：loader 返回全部成员（角色与身份）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(data.members.map((row) => [row.userId, row.role])).toEqual([
+      ["requester-1", "admin"],
+      ["requester-member", "member"],
+    ]);
+    // 身份只带显示名与完整手机号（人已拍板的显示决定），不含别的字段。
+    expect(data.members[1]).toEqual({
+      userId: "requester-member",
+      role: "member",
+      displayName: "有名字的成员",
+      phone: "+64210000011",
+    });
+  });
+});
+
+describe("/requester/organizations/:orgId/members：名单内容", () => {
+  it("每行显示显示名（没有的显示「未设置名称」）、完整手机号与角色徽章", async () => {
+    const { loader, commitLogin, Page } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const hydration = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    const html = renderPage(org.id, hydration);
+
+    // 表头按元素断言（#1101）：三列齐全（th 带 DataTable 的样式类）。
+    expect(html).toContain(">Member</th>");
+    expect(html).toContain(">Phone</th>");
+    expect(html).toContain(">Role</th>");
+    // 成员身份：显示名 / 回落、完整手机号原样出现（只有管理员能看）。
+    expect(html).toContain("有名字的成员");
+    expect(html).toContain("No name set");
+    expect(html).toContain("+64210000001");
+    expect(html).toContain("+64210000011");
+    // 角色徽章按属性断言，两行各一次（admin / member 各一）。
+    expect(html.split('data-member-role="admin"').length - 1).toBe(1);
+    expect(html.split('data-member-role="member"').length - 1).toBe(1);
+    expect(Page).toBeDefined();
+  });
+});
+
+describe("/requester/organizations/:orgId/members action：门禁", () => {
+  it("未登录：302 到 /login，不写库", async () => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(org.id, addForm("+64210000012"))),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toMatch(
+      /\/login\?redirectTo=/,
+    );
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it.each([
+    { label: "Worker", userId: "worker-1" },
+    { label: "Operator（finance）", userId: "operator-1" },
+    { label: "Operator（general）", userId: "operator-2" },
+  ])("$label：403，不写库", async ({ userId }) => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), userId);
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(org.id, addForm("+64210000012"), { cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it.each([
+    { label: "普通 Member（非管理员）", userId: "requester-member" },
+    { label: "非成员 Requester", userId: "requester-outsider" },
+  ])(
+    "$label 提交合法号码：403 addFailed 留在本页，不写库",
+    async ({ userId }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      const result = dataOf(
+        await action(actionArgs(org.id, addForm("+64210000012"), { cookie })),
+      );
+
+      expect(result.init?.status).toBe(403);
+      expect(result.data).toEqual({ addFailed: true });
+      expect(await memberCount(org.id)).toBe(2);
+    },
+  );
+
+  it.each([
+    { label: "外站 Origin", origin: "https://evil.example" },
+    { label: "Origin: null", origin: "null" },
+    { label: "没有任何同源证据的头", origin: null },
+  ])(
+    "跨站 POST（$label）：403 Response，管理员身份也不写库",
+    async ({ origin }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const caught = await catchThrown(() =>
+        action(actionArgs(org.id, addForm("+64210000012"), { cookie, origin })),
+      );
+
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(403);
+      expect(response.headers.get("Set-Cookie")).toBeNull();
+      expect(await memberCount(org.id)).toBe(2);
+    },
+  );
+
+  it("intent 不是 add（含缺失）：400，不写库", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const body of [
+      new URLSearchParams({ intent: "remove", phone: "+64210000012" }),
+      new URLSearchParams({ phone: "+64210000012" }),
+    ]) {
+      const caught = await catchThrown(() =>
+        action(actionArgs(org.id, body, { cookie })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    }
+    expect(await memberCount(org.id)).toBe(2);
+  });
+});
+
+describe("/requester/organizations/:orgId/members action：添加成员", () => {
+  it("管理员按手机号加已注册的 Requester：返回 added，名单多一行 Member（021 本地写法同一人）", async () => {
+    const { loader, action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(actionArgs(org.id, addForm("+64210000012"), { cookie })),
+    );
+    // 成功路径不带显式状态码，只认标记本身。
+    expect(result.data).toEqual({ added: true });
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(data.members.map((row) => [row.userId, row.role])).toEqual([
+      ["requester-1", "admin"],
+      ["requester-member", "member"],
+      ["requester-outsider", "member"],
+    ]);
+
+    // 本地写法（021 …）归一化后命中同一个人：不重复加（已是成员 409 在
+    // 下面单独测），这里只证明两条写法指向同一个号码。
+    const local = dataOf(
+      await action(actionArgs(org.id, addForm("021 000 0012"), { cookie })),
+    );
+    expect(local.init?.status).toBe(409);
+    expect(await memberCount(org.id)).toBe(3);
+  });
+
+  it("已是成员：409 alreadyMember 提示留在本页，成员数不变", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(actionArgs(org.id, addForm("+64210000011"), { cookie })),
+    );
+
+    expect(result.init?.status).toBe(409);
+    expect(result.data).toEqual({ alreadyMember: true });
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it.each([
+    {
+      label: "手机号未注册（合法格式）",
+      phone: "+6499999999",
+    },
+    {
+      label: "格式非法",
+      phone: "not-a-phone",
+    },
+    {
+      label: "phone 键缺失",
+      phone: null,
+    },
+  ])(
+    "$label：404 统一提示 addFailed 留在本页，成员数不变",
+    async ({ phone }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const body = new URLSearchParams({ intent: "add" });
+      if (typeof phone === "string") {
+        body.set("phone", phone);
+      }
+      const result = dataOf(await action(actionArgs(org.id, body, { cookie })));
+
+      expect(result.init?.status).toBe(404);
+      expect(result.data).toEqual({ addFailed: true });
+      expect(await memberCount(org.id)).toBe(2);
+    },
+  );
+
+  it("对方不是 Requester（Worker 的手机号）：与未注册同为 404 addFailed，成员数不变", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(actionArgs(org.id, addForm("+64210000002"), { cookie })),
+    );
+
+    // #2288 代理验收：状态码与「未注册」一致，不能凭它探测号码是不是 Worker。
+    expect(result.init?.status).toBe(404);
+    expect(result.data).toEqual({ addFailed: true });
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it("表单里 phone 是 File（非字符串经 HTTP 可达的形态）：404 addFailed，成员数不变", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const form = new FormData();
+    form.set("intent", "add");
+    form.set("phone", new File(["evil"], "evil.txt", { type: "text/plain" }));
+    const result = dataOf(await action(actionArgs(org.id, form, { cookie })));
+
+    expect(result.init?.status).toBe(404);
+    expect(result.data).toEqual({ addFailed: true });
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it.each(allMaliciousStrings)(
+    "恶意手机号 $label：404 addFailed、不查用户表、成员数不变",
+    async ({ value }: MaliciousCase<string>) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const getByPhone = vi.spyOn(workerRouteState.repo!, "getUserByPhone");
+
+      const result = dataOf(
+        await action(actionArgs(org.id, addForm(value), { cookie })),
+      );
+
+      expect(result.init?.status).toBe(404);
+      expect(result.data).toEqual({ addFailed: true });
+      // 格式非法在 normalizePhone 挡下，不该拿输入去探测注册表。
+      expect(getByPhone).not.toHaveBeenCalled();
+      expect(await memberCount(org.id)).toBe(2);
+    },
+  );
+});
+
+describe("/requester/organizations/:orgId/members：查库次数固定", () => {
+  it("2 个与 5 个成员时，成员关系、名单与身份批量取回各只查一次", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const repo = workerRouteState.repo!;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const total of [2, 5]) {
+      // 本组织补到 total 个成员；号码避开夹具里已用的号段。
+      let n = 30;
+      while ((await memberCount(org.id)) < total) {
+        const phone = `+642100${String(n).padStart(5, "0")}`;
+        await repo.createUser({
+          id: `requester-extra-${n}`,
+          phone,
+          role: "requester",
+        });
+        await repo.addOrganizationMember({
+          orgId: org.id,
+          userId: `requester-extra-${n}`,
+          role: "member",
+        });
+        n += 1;
+      }
+
+      const spies = [
+        "getOrganizationMember",
+        "listOrganizationMembers",
+        "getUsersByIds",
+      ].map((name) =>
+        vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
+      );
+      try {
+        const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+        expect(data.members).toHaveLength(total);
+        for (const spy of spies) {
+          expect(spy).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
+      }
+    }
+  });
+});
+
+describe("成员页响应头（#2288 代理验收）", () => {
+  it("页面下发完整手机号：headers 声明 private, no-store", async () => {
+    const { headers } =
+      await import("./requester.organizations.$orgId.members");
+    expect(headers()).toEqual({ "Cache-Control": "private, no-store" });
+  });
+});

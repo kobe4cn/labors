@@ -309,6 +309,67 @@ describe("addMember", () => {
   });
 });
 
+describe("listMembers（#2179）", () => {
+  it("管理员读到全部成员（按加入顺序），行带组织角色与用户身份（手机号、显示名）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const colleague = await requester(2);
+    await repo.updateUserDisplayName(colleague.id, "Collegate Ltd 的同事");
+    await orgs.addMember(owner, organization.id, "+64210000002");
+
+    const rows = await orgs.listMembers(owner, organization.id);
+    expect(rows.map(({ member }) => [member.userId, member.role])).toEqual([
+      [owner.id, "admin"],
+      [colleague.id, "member"],
+    ]);
+    expect(rows[0].user.phone).toBe("+64210000001");
+    expect(rows[0].user.displayName).toBeUndefined();
+    expect(rows[1].user.phone).toBe("+64210000002");
+    expect(rows[1].user.displayName).toBe("Collegate Ltd 的同事");
+  });
+
+  it("普通 Member、非成员、别的 org 的管理员、不存在的 org 都拒绝，成员行一次都不读", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    const otherAdmin = await requester(3);
+    await registerOrg(otherAdmin, "Other Ltd");
+
+    const listSpy = vi.spyOn(repo, "listOrganizationMembers");
+    for (const [actor, org] of [
+      [member, organization],
+      [otherAdmin, organization],
+      [owner, { id: "00000000-0000-4000-8000-000000000000" }],
+    ] as const) {
+      await expect(orgs.listMembers(actor, org.id)).rejects.toBeInstanceOf(
+        OrganizationAdminRequiredError,
+      );
+    }
+    expect(listSpy).not.toHaveBeenCalled();
+    // 管理员本人照常读到（上面的拒绝没有影响正常路径）。
+    expect((await orgs.listMembers(owner, organization.id)).length).toBe(2);
+  });
+
+  it("身份一次批量取回：查库次数固定，不随成员数增长", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    for (const n of [2, 3, 4]) {
+      await requester(n);
+      await orgs.addMember(owner, organization.id, `+6421000000${n}`);
+    }
+    const listSpy = vi.spyOn(repo, "listOrganizationMembers");
+    const usersSpy = vi.spyOn(repo, "getUsersByIds");
+    try {
+      const rows = await orgs.listMembers(owner, organization.id);
+      expect(rows).toHaveLength(4);
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(usersSpy).toHaveBeenCalledTimes(1);
+      expect(usersSpy.mock.calls[0]?.[0]).toHaveLength(4);
+    } finally {
+      listSpy.mockRestore();
+      usersSpy.mockRestore();
+    }
+  });
+});
+
 describe("removeMember", () => {
   it("管理员移除 Member（含其他管理员）后，实时查询立即返回「不是 Member」", async () => {
     const { owner, organization } = await ownerWithOrg();

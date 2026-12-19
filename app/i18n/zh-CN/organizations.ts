@@ -1,7 +1,9 @@
 // 简体中文字典，/requester/organizations 与 Requester 导航「Organization」项的键
 //（organizations.*，#2177）、注册页 /requester/organizations/new 的键
 //（organizations.new.*，#2178）、组织工单页
-// /requester/organizations/:orgId/jobs 的键（organizations.jobs.*，#2182），
+// /requester/organizations/:orgId/jobs 的键（organizations.jobs.*，#2182）、
+// 成员页 /requester/organizations/:orgId/members 的键
+//（organizations.members.*，#2179），
 // 与 en/organizations.ts 的键集合一致
 //（Record<keyof typeof enOrganizations, string> 强制齐全）。
 import enOrganizations from "../en/organizations";
@@ -16,11 +18,31 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.role.member": "Member",
   "organizations.paymentMethodLink": "付款方式",
   "organizations.jobsLink": "工单",
+  "organizations.membersLink": "成员",
   "organizations.jobs.metaTitle": "Organization 工单 · Labors",
   "organizations.jobs.title": "Organization 工单",
   "organizations.jobs.description":
     "这个 Organization 名下发布的全部工单，最新的在最前面。",
   "organizations.jobs.empty": "这个 Organization 还没有工单",
+  "organizations.members.metaTitle": "Organization 成员 · Labors",
+  "organizations.members.title": "Organization 成员",
+  "organizations.members.description":
+    "这个 Organization 的全部成员，可按手机号把已注册的发单方加进来。",
+  "organizations.members.column.member": "成员",
+  "organizations.members.column.phone": "手机号",
+  "organizations.members.column.role": "角色",
+  "organizations.members.noDisplayName": "未设置名称",
+  "organizations.members.empty": "这个 Organization 还没有成员",
+  "organizations.members.add.heading": "添加成员",
+  "organizations.members.field.phone": "手机号",
+  "organizations.members.field.phoneHelp":
+    "已注册发单方的号码，如 021 234 5678",
+  "organizations.members.submit": "添加成员",
+  "organizations.members.submitting": "添加中…",
+  "organizations.members.added": "已添加成员",
+  "organizations.members.error.alreadyMember": "该手机号已是成员",
+  "organizations.members.error.addFailed":
+    "未能添加成员：请确认手机号已注册、对方是发单方，且还不是这个 Organization 的成员。",
   "organizations.new.metaTitle": "注册 Organization · Labors",
   "organizations.new.title": "注册 Organization",
   "organizations.new.description":
