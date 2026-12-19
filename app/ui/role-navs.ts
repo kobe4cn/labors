@@ -14,6 +14,7 @@ import {
   Scale,
   Settings,
   ShieldCheck,
+  Star,
   User,
   Users,
   Wallet,
@@ -54,8 +55,9 @@ export function workerNavItems(lang: Lang): NavItem[] {
 /**
  * Requester 的两套导航：PC 顶栏与手机底栏是同一组入口的两套摆法；
  * 「我的工单」与发布项两边 key 相同（postJob），发布页两边同时高亮
- * （#799）。收藏、账单、手机「我的」还没有页面，随 #797 先隐藏
- * （字典键保留，/dev/ui 演示与 #686 还要用）。
+ * （#799）。名单入口（Favorite / Block 名单页，#2318）两边都有链接，
+ * 顺序照 MASTER.md 第 6 节排在发布项之后；账单、手机「我的」还没有
+ * 页面，仍不进导航（字典键保留，/dev/ui 演示与 #686 还要用）。
  */
 export function requesterNavItems(lang: Lang): {
   nav: NavItem[];
@@ -74,6 +76,13 @@ export function requesterNavItems(lang: Lang): {
         label: t(lang, "common.nav.requester.postJob"),
         icon: Plus,
         to: "/requester/jobs/new",
+      },
+      // #2318：Favorite / Block 名单页，名单页与该前缀下的子页面高亮这一项。
+      {
+        key: "favorites",
+        label: t(lang, "common.nav.requester.favorites"),
+        icon: Star,
+        to: "/requester/workers",
       },
       // #2177：「我的 Organization」列表；付款方式页也在这个前缀下。
       {
@@ -95,6 +104,13 @@ export function requesterNavItems(lang: Lang): {
         label: t(lang, "common.nav.requesterMobile.post"),
         icon: Plus,
         to: "/requester/jobs/new",
+      },
+      // #2318：Favorite / Block 名单页，名单页与该前缀下的子页面高亮这一项。
+      {
+        key: "favorites",
+        label: t(lang, "common.nav.requesterMobile.favorites"),
+        icon: Star,
+        to: "/requester/workers",
       },
       // #2177：「我的 Organization」列表；付款方式页也在这个前缀下。
       {
