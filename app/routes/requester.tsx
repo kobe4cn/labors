@@ -34,7 +34,8 @@ export default function RequesterLayout() {
   // app/ui/role-navs.ts）。当前项按页面切换（#799）：发布页高亮发布项，
   // 其余 Requester 页面高亮「我的工单」。发布页用精确匹配——不能比前缀，
   // /requester/jobs/:jobId 也以 /requester/jobs 开头。通知页不在两套导航
-  // 的任何一项里，一项都不高亮（activeKey 为 null，#1051）。
+  // 的任何一项里，一项都不高亮（activeKey 为 null，#1051）。/requester/
+  // organizations 及其子页面高亮 Organization 项（#2177）。
   const { nav, mobileNav } = requesterNavItems(lang);
   const path = pathname.replace(/\/+$/, "");
   let activeKey: string | null;
@@ -42,6 +43,12 @@ export default function RequesterLayout() {
     activeKey = "postJob";
   } else if (path.startsWith("/requester/notifications")) {
     activeKey = null;
+  } else if (
+    path === "/requester/organizations" ||
+    path.startsWith("/requester/organizations/")
+  ) {
+    // #2177：列表页与其下的付款方式页都高亮 Organization 项。
+    activeKey = "organizations";
   } else {
     activeKey = "myJobs";
   }

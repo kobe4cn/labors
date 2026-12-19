@@ -303,6 +303,15 @@ export interface Organizations {
     userId: string,
   ): Promise<{ id: string; name: string }[]>;
   /**
+   * 本人所属的全部 Organization 及本人角色（#2177，「我的 Organization」
+   * 列表页）：按加入顺序，只带 id、名称和角色——付款方式、额度等字段
+   * 不出门面。只调一次按用户查成员关系的仓库方法，查库次数不随
+   * Organization 数量增长；实时查库（ADR 0007），调用方不得缓存结果。
+   */
+  listMyOrganizations(
+    userId: string,
+  ): Promise<{ orgId: string; name: string; role: "admin" | "member" }[]>;
+  /**
    * Organization 名下的全部 Job（#186，ADR 0007）：所有 Member 发布的
    * （requesterId = orgId），不含 Member 以个人名义发布的。成员校验不
    * 在 core（放命令层），这里不做权限判断。
@@ -705,6 +714,16 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
           id: organization.id,
           name: organization.name,
         }));
+    },
+
+    async listMyOrganizations(userId) {
+      const memberships =
+        await repo.listOrganizationMembershipsForUser(userId);
+      return memberships.map(({ organization, member }) => ({
+        orgId: organization.id,
+        name: organization.name,
+        role: member.role,
+      }));
     },
 
     async listJobRows(orgId) {
