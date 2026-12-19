@@ -38,6 +38,11 @@ export default [
       "requester/organizations/:orgId/payment-method",
       "routes/requester.organizations.$orgId.payment-method.tsx",
     ),
+    // Organization 管理员的成员页（#2179，#1478 拆 3/7）：看成员名单、按手机号加 Member。
+    route(
+      "requester/organizations/:orgId/members",
+      "routes/requester.organizations.$orgId.members.tsx",
+    ),
     // Organization 名下的 Job 列表页（#2182，#1478 拆 6/7）：全体 Member 可见。
     route(
       "requester/organizations/:orgId/jobs",

@@ -1,8 +1,10 @@
 // English dictionary, keys for /requester/organizations (organizations.*,
 // #2177), its registration page /requester/organizations/new
 // (organizations.new.*, #2178), the per-Organization jobs page
-// /requester/organizations/:orgId/jobs (organizations.jobs.*, #2182) and the
-// Requester nav item that links there.
+// /requester/organizations/:orgId/jobs (organizations.jobs.*, #2182), the
+// members page /requester/organizations/:orgId/members
+// (organizations.members.*, #2179) and the Requester nav item that links
+// there.
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
   "organizations.nav": "Organization",
@@ -15,11 +17,32 @@ export default {
   "organizations.role.member": "Member",
   "organizations.paymentMethodLink": "Payment method",
   "organizations.jobsLink": "Jobs",
+  "organizations.membersLink": "Members",
   "organizations.jobs.metaTitle": "Organization jobs · Labors",
   "organizations.jobs.title": "Organization jobs",
   "organizations.jobs.description":
     "All jobs published under this Organization, newest first.",
   "organizations.jobs.empty": "No jobs in this Organization yet",
+  "organizations.members.metaTitle": "Organization members · Labors",
+  "organizations.members.title": "Organization members",
+  "organizations.members.description":
+    "Everyone in this Organization. Add registered Requesters by phone number.",
+  "organizations.members.column.member": "Member",
+  "organizations.members.column.phone": "Phone",
+  "organizations.members.column.role": "Role",
+  "organizations.members.noDisplayName": "No name set",
+  "organizations.members.empty": "No members in this Organization yet",
+  "organizations.members.add.heading": "Add a member",
+  "organizations.members.field.phone": "Phone number",
+  "organizations.members.field.phoneHelp":
+    "Number of a registered Requester, e.g. 021 234 5678",
+  "organizations.members.submit": "Add member",
+  "organizations.members.submitting": "Adding…",
+  "organizations.members.added": "Member added",
+  "organizations.members.error.alreadyMember":
+    "This phone number is already a member",
+  "organizations.members.error.addFailed":
+    "Couldn't add this member. Check the number belongs to a registered Requester who isn't in this Organization yet.",
   "organizations.new.metaTitle": "Register an Organization · Labors",
   "organizations.new.title": "Register an Organization",
   "organizations.new.description":
