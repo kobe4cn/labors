@@ -533,6 +533,16 @@ export interface Commands {
     input: unknown,
   ): Promise<DisputeRecord>;
   /**
+   * Operator 撤销 Requester 的 Bad-faith Flag（#1324 拆 3/3，GLOSSARY
+   * 「Bad-faith Flag」）：general 和 finance 都能调（不动钱，ADR 0006）。
+   * requesterId 由调用方从 Assignment 取（组织单是 orgId，ADR 0007），
+   * 不从表单读；理由由 core 校验（parseBadFaithReason），不合法抛
+   * DisputeVerdictError、不写事件；当前不在标记状态（从未标记 / 已撤销
+   * 过 / 并发撤销落败）抛 BadFaithFlagStateError，事件不变——打和撤都
+   * 是追加的审计记录，撤销不删不改旧事件。
+   */
+  revokeBadFaithFlag(requesterId: string, reason: string): Promise<void>;
+  /**
    * Operator 下 Rework 裁决（#548，#22 决定 2A）：general 和 finance 都
    * 能调（不动钱，不设财务门槛）；立即生效——Assignment 从 disputed
    * 退回 rejected，账本不变；同一个 Dispute 只能 Rework 一次。
@@ -1846,6 +1856,19 @@ export function commandsFor(
         workerBps,
         badFaith,
       });
+    },
+    async revokeBadFaithFlag(requesterId, reason) {
+      // 两种 Operator 权限都能撤销（#1324 拆 3/3）：撤销不动钱，不设
+      // 财务门槛（ADR 0006）。denyIfNoDisputes 在理由校验之前（#543
+      // 跟进项）：未接 disputes 时 403 优先于输入校验。理由与状态的
+      // 校验都在 core（门面先 parseBadFaithReason，存储层在锁内看最后
+      // 一条事件），这层不重复检查。
+      denyIfNot("operator");
+      return denyIfNoDisputes().revokeBadFaithFlag(
+        user.id,
+        requesterId,
+        reason,
+      );
     },
     async orderDisputeRework(assignmentId) {
       return orderDisputeRework(assignmentId);

@@ -35,8 +35,6 @@ import {
   nonAsciiLookalikes,
   slashBackslash,
 } from "../test/malicious-inputs";
-import { badFaithReasonErrorKey } from "../operator/bad-faith-reason";
-import type { TextErrorCode } from "../form-text";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -207,12 +205,23 @@ async function seedDisputedAssignment(
   // Job 的改写（#1902 定位核对要地址与品类）：默认的 Job 没有地址，
   // 定位核对选不出对比点。
   jobOverrides: Partial<NewJob> = {},
+  // 发单方（#1324 拆 3/3）：组织单传 orgId（ADR 0007），Bad-faith 事件
+  // 按 assignment.requesterId 归档。发单方用户只为默认的 requester-1
+  // 预置（loader 不读发单方用户，换 id 时由调用方自己建）。
+  requesterId = "requester-1",
 ): Promise<string> {
   const repo = state.repo!;
-  await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
-  await repo.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
+  if (
+    requesterId === "requester-1" &&
+    (await repo.getUser("requester-1")) === undefined
+  ) {
+    await repo.createUser({ id: "requester-1", phone: "+64210000001", role: "requester" });
+  }
+  if ((await repo.getUser("worker-1")) === undefined) {
+    await repo.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
+  }
   const job = await repo.saveJob({
-    requesterId: "requester-1",
+    requesterId,
     title: "Steam-clean lounge carpet",
     description: en("Lounge carpet about 25 m²."),
     price: 22000,
@@ -769,11 +778,15 @@ describe("/operator/disputes/:assignmentId loader：Bad-faith Flag 记录（#217
   const REVOKE_REASON = "Requester showed delivery photos, flag was mistaken";
 
   /** 给这单 Requester 打标记（经与生产同构的 facade，事件随裁决落）。 */
-  async function flagRequester(assignmentId: string, operatorId: string) {
+  async function flagRequester(
+    assignmentId: string,
+    operatorId: string,
+    reason: string = FLAG_REASON,
+  ) {
     const { getServerDisputes } = await import("../core/marketplace.server");
     await getServerDisputes().submitMoneyVerdict(operatorId, assignmentId, {
       kind: "payWorker",
-      badFaith: { reason: FLAG_REASON },
+      badFaith: { reason },
     });
   }
 
@@ -830,13 +843,21 @@ describe("/operator/disputes/:assignmentId loader：Bad-faith Flag 记录（#217
     expect(data.badFaithActive).toBe(true);
     expect(data.badFaithEvents).toHaveLength(1);
     expect(data.badFaithEvents[0]).toEqual({
-      seq: expect.any(Number),
       action: "flag",
       operator: "Ada",
       // 时刻是 facade 的 FakeClock 现取的当前时间，只断言已在服务端格式化。
       at: expect.any(String),
       reason: FLAG_REASON,
     });
+    // 事件对象只含这四个键（#2213）：seq 是库里的自增序号，不下发给
+    // 页面——渲染 key 用事件内容（见 DataTable 的 getRowKey），下发它
+    // 反而给「按行号定位记录」留口子。
+    expect(Object.keys(data.badFaithEvents[0]!).sort()).toEqual([
+      "action",
+      "at",
+      "operator",
+      "reason",
+    ]);
   });
 
   it("标记后撤销：事件按发生顺序（seq 升序）返回，badFaithActive 回落 false", async () => {
@@ -903,6 +924,83 @@ describe("/operator/disputes/:assignmentId loader：Bad-faith Flag 记录（#217
     expect(eventsSpy).toHaveBeenCalledWith("requester-1");
     expect(data.badFaithEvents).toHaveLength(1);
     expect(counted.calls.getUsersByIds).toBe(1);
+  });
+
+  it("组织单：按 assignment.requesterId（即 orgId，ADR 0007）查事件，页面照常下发（#2213）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment({}, {}, "org-1");
+    await flagRequester(assignmentId, "operator-2");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const eventsSpy = vi.spyOn(state.disputeStore!, "badFaithFlagEventsFor");
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(eventsSpy).toHaveBeenCalledWith("org-1");
+    expect(data.badFaithActive).toBe(true);
+    expect(data.badFaithEvents.map((event) => event.reason)).toEqual([
+      FLAG_REASON,
+    ]);
+  });
+
+  it("其他 Requester 的标记不混入：每单页面只看到自己发单方的事件（#2213）", async () => {
+    const { route } = await loadRoute();
+    const ownId = await seedDisputedAssignment();
+    const otherId = await seedDisputedAssignment({}, {}, "requester-2");
+    await flagRequester(ownId, "operator-2");
+    await flagRequester(otherId, "operator-2", "Spam grading, not real work");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const eventsSpy = vi.spyOn(state.disputeStore!, "badFaithFlagEventsFor");
+    const own = await route.loader(loaderArgs(ownId, { Cookie: cookie }));
+    const other = await route.loader(loaderArgs(otherId, { Cookie: cookie }));
+
+    // 每次页面加载只查本单发单方：事件按 requesterId 归档，互不串页。
+    expect(eventsSpy.mock.calls.map((call) => call[0])).toEqual([
+      "requester-1",
+      "requester-2",
+    ]);
+    expect(own.badFaithEvents.map((event) => event.reason)).toEqual([
+      FLAG_REASON,
+    ]);
+    expect(other.badFaithEvents.map((event) => event.reason)).toEqual([
+      "Spam grading, not real work",
+    ]);
+  });
+
+  it("财务运营与普通运营看到同样的标记数据（#2213）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await flagRequester(assignmentId, "operator-2");
+    const generalCookie = await createOperator(
+      "operator-general",
+      "+64219941096",
+      "general",
+    );
+    const financeCookie = await createOperator(
+      "operator-finance",
+      "+64219941097",
+      "finance",
+    );
+
+    const asGeneral = await route.loader(
+      loaderArgs(assignmentId, { Cookie: generalCookie }),
+    );
+    const asFinance = await route.loader(
+      loaderArgs(assignmentId, { Cookie: financeCookie }),
+    );
+
+    expect(asFinance.badFaithActive).toBe(asGeneral.badFaithActive);
+    expect(asFinance.badFaithEvents).toEqual(asGeneral.badFaithEvents);
   });
 });
 
@@ -2641,15 +2739,11 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
       );
 
       expect((result as { init?: ResponseInit }).init?.status).toBe(400);
-      const returnedError = (result as { data?: { error?: string } }).data
-        ?.error;
-      expect(returnedError).toBe(expectedError);
-      // 断言的是路由层的具体文案键（三个错误码共用的那组），不是
-      // badFaithReasonInvalid 的笼统文案：去掉路由层检查后 TAB / LF /
-      // CR 由 core 兜底回旧键，这条会红。
-      expect(badFaithReasonErrorKey(returnedError as TextErrorCode)).toBe(
-        `operator.disputeEvidence.badFaithReason.error.${expectedError}`,
-      );
+      // 错误码本身即断言：文案键的映射归 bad-faith-reason.test.ts
+      //（#1324 拆 3/3 后这里是错误码对错误码，不在路由测试里绕文案键）。
+      expect(
+        (result as { data?: { error?: string } }).data?.error,
+      ).toBe(expectedError);
       expect(
         (result as { data?: { echo?: Record<string, unknown> } }).data?.echo,
       ).toEqual({
@@ -2662,6 +2756,68 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
       await expectLedgerUnchanged(ledgerBefore);
     },
   );
+
+  it.each([
+    ["缺键", undefined],
+    ["重复键", ["a", "b"]],
+  ] as Array<[string, Array<string> | undefined]>)(
+    "裁决表单的理由键是%s（勾选着但非字符串）：按必填 400，裁决与事件都不写",
+    async (_label, raw) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      const cookie = await generalCookie();
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      // verdictForm 只会 set 理由键；缺键 / 重复键在这里手工拼。
+      const form = new FormData();
+      form.set("intent", "payWorker");
+      form.set("workerPercent", "30");
+      form.set("badFaith", "on");
+      if (raw !== undefined) {
+        for (const value of raw) {
+          form.append("badFaithReason", value);
+        }
+      }
+
+      const result = await route.action(
+        actionArgs(assignmentId, form, { Cookie: cookie }),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      expect((result as { data?: { error?: string } }).data?.error).toBe(
+        "required",
+      );
+      expect(await disputeRecord(assignmentId)).toBeUndefined();
+      expect(await badFaithEvents("requester-1")).toEqual([]);
+      await expectLedgerUnchanged(ledgerBefore);
+    },
+  );
+
+  it("裁决理由带首尾空白：flag 事件入库为 trim 后的值", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "payWorker",
+          omitPercent: true,
+          badFaith: true,
+          badFaithReason: "  Keeps rejecting finished work to dodge payment  ",
+        }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((response as Response).status).toBe(302);
+    const events = await badFaithEvents("requester-1");
+    expect(events).toHaveLength(1);
+    expect(events[0]?.reason).toBe(
+      "Keeps rejecting finished work to dodge payment",
+    );
+  });
 
   it("未勾选时提交（理由框有内容也一样）：裁决照常提交，不产生 flag 事件", async () => {
     const { route } = await loadRoute();
@@ -2847,5 +3003,414 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
     );
     expect((await disputeRecord(assignmentId))?.verdictKind).toBe("payWorker");
     expect(await badFaithEvents("requester-1")).toHaveLength(1);
+  });
+});
+
+// 撤销标记（#1324 拆 3/3，GLOSSARY「Bad-faith Flag」）：证据页在被标记
+// 时出撤销表单（intent=revokeBadFaith，单行理由）。requesterId 由服务端
+// 从 Assignment 取（组织单是 orgId，ADR 0007），不从表单读；理由校验在
+// 路由层（parseStrictText 同一规则），「当前是否标记中」在存储层锁内判。
+// general 与 finance 都能撤（不动钱，ADR 0006）；撤销是追加的审计事件，
+// 不删不改旧记录；成功 PRG 回本页带撤销成功提示参数。
+describe("/operator/disputes/:assignmentId action：撤销 Bad-faith 标记（#1324 拆 3/3）", () => {
+  const FLAG_REASON = "Keeps rejecting finished work to dodge payment";
+  const REVOKE_REASON = "Requester showed delivery photos, flag was mistaken";
+
+  /** action 的请求参数：POST 表单，Origin 默认同站（写法同上面的 describe）。 */
+  function actionArgs(
+    assignmentId: string,
+    body: BodyInit,
+    headers: Record<string, string> = {},
+    options: { url?: string; noOrigin?: boolean } = {},
+  ): Route.ActionArgs {
+    const base: Record<string, string> = options.noOrigin
+      ? {}
+      : { Origin: "http://x" };
+    return {
+      request: new Request(
+        options.url ?? `http://x/operator/disputes/${assignmentId}`,
+        { method: "post", body, headers: { ...base, ...headers } },
+      ),
+      params: { assignmentId },
+      context: {},
+    } as Route.ActionArgs;
+  }
+
+  async function generalCookie(): Promise<string> {
+    return createOperator("operator-2", "+64210000005", "general");
+  }
+
+  async function financeCookie(): Promise<string> {
+    return createOperator("operator-1", "+64210000004", "finance");
+  }
+
+  /** 打标记不动账（账要等财务确认才写）：成功与拒绝路径账本都必须原样。 */
+  async function expectLedgerUnchanged(
+    before: Awaited<ReturnType<InMemoryRepository["listLedgerEntries"]>>,
+  ): Promise<void> {
+    expect(await state.repo!.listLedgerEntries()).toEqual(before);
+  }
+
+  /** Requester 的 Bad-faith Flag 事件（经与 store 同源的 facade 读回）。 */
+  async function badFaithEvents(requesterId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    return getServerDisputes().badFaithFlagEventsFor(requesterId);
+  }
+
+  /** 给这单 Requester 打标记（经 facade，随裁决落 flag 事件）。 */
+  async function flagRequester(assignmentId: string, operatorId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().submitMoneyVerdict(operatorId, assignmentId, {
+      kind: "payWorker",
+      badFaith: { reason: FLAG_REASON },
+    });
+  }
+
+  /** 撤销表单体：固定 intent + 理由键（reason 缺省 = 缺键；raw 覆盖键值）。 */
+  function revokeForm(
+    fields: { reason?: string; raw?: Array<string | File> } = {},
+  ): FormData {
+    const form = new FormData();
+    form.set("intent", "revokeBadFaith");
+    if (fields.raw !== undefined) {
+      for (const value of fields.raw) {
+        form.append("badFaithReason", value);
+      }
+    } else if (fields.reason !== undefined) {
+      form.set("badFaithReason", fields.reason);
+    }
+    return form;
+  }
+
+  it.each(
+    (
+      [
+        ["Worker", () => loginExisting("worker-1")],
+        ["Requester", () => loginExisting("requester-1")],
+      ] as Array<[string, () => Promise<string>]>
+    ).flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, login] as const),
+    ),
+  )(
+    "%s POST %s 撤销表单：403，事件不变、Assignment 仍 disputed",
+    async (label, url, login) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      await flagRequester(assignmentId, "operator-2");
+      const cookie = await login();
+      const eventsBefore = await badFaithEvents("requester-1");
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            assignmentId,
+            revokeForm({ reason: REVOKE_REASON }),
+            { Cookie: cookie },
+            {
+              url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
+            },
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(await badFaithEvents("requester-1")).toEqual(eventsBefore);
+      expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+        "disputed",
+      );
+      void label;
+    },
+  );
+
+  it.each([
+    ["外站 Origin", { Origin: "https://evil.example" }, false],
+    [
+      "只带外站 Referer（无 Origin）",
+      { Referer: "https://evil.example/x" },
+      true,
+    ],
+    ["不带任何来源头", {}, true],
+  ])(
+    "跨站 POST 撤销表单（%s）：403，事件不变",
+    async (_label, headers, noOrigin) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      await flagRequester(assignmentId, "operator-2");
+      const cookie = await generalCookie();
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            assignmentId,
+            revokeForm({ reason: REVOKE_REASON }),
+            { Cookie: cookie, ...headers },
+            // 后两种连 actionArgs 默认补的同站 Origin 也不给。
+            { noOrigin },
+          ),
+        ),
+      );
+
+      expect((caught as Response).status).toBe(403);
+      expect(await badFaithEvents("requester-1")).toHaveLength(1);
+    },
+  );
+
+  it("general 撤销：302 带成功提示参数，追加一条 revoke 事件（操作人、理由、发单方对），恰好 +1", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await flagRequester(assignmentId, "operator-1");
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(assignmentId, revokeForm({ reason: REVOKE_REASON }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/${assignmentId}?badFaithRevoked=1`,
+    );
+    const events = await badFaithEvents("requester-1");
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({
+      requesterId: "requester-1",
+      action: "revoke",
+      // 撤销事件不挂在某一单上（打标记时才有的 Assignment 关联）。
+      assignmentId: null,
+      operatorId: "operator-2",
+      reason: REVOKE_REASON,
+      at: expect.any(Date),
+    });
+    // 旧事件原样（追加，不删不改）。
+    expect(events[0]).toMatchObject({
+      action: "flag",
+      operatorId: "operator-1",
+      reason: FLAG_REASON,
+    });
+    await expectLedgerUnchanged(await state.repo!.listLedgerEntries());
+  });
+
+  it("finance 撤销：同样成功（撤销不动钱，不设财务门槛，ADR 0006）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await flagRequester(assignmentId, "operator-2");
+    const cookie = await financeCookie();
+
+    const response = await route.action(
+      actionArgs(assignmentId, revokeForm({ reason: REVOKE_REASON }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((response as Response).status).toBe(302);
+    const events = await badFaithEvents("requester-1");
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({
+      action: "revoke",
+      operatorId: "operator-1",
+      reason: REVOKE_REASON,
+    });
+  });
+
+  it("当前不在标记状态（从未标记）：409 revokeConflict，不写事件", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const result = await route.action(
+      actionArgs(assignmentId, revokeForm({ reason: REVOKE_REASON }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "revokeConflict",
+    );
+    expect(await badFaithEvents("requester-1")).toEqual([]);
+  });
+
+  it("已撤销过再撤：同样 409 revokeConflict，事件仍只有两条", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await flagRequester(assignmentId, "operator-2");
+    const cookie = await generalCookie();
+    const first = await route.action(
+      actionArgs(assignmentId, revokeForm({ reason: REVOKE_REASON }), {
+        Cookie: cookie,
+      }),
+    );
+    expect((first as Response).status).toBe(302);
+
+    const second = await route.action(
+      actionArgs(assignmentId, revokeForm({ reason: "Second try" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((second as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((second as { data?: { error?: string } }).data?.error).toBe(
+      "revokeConflict",
+    );
+    const events = await badFaithEvents("requester-1");
+    expect(events).toHaveLength(2);
+    expect(events.map((event) => event.action)).toEqual(["flag", "revoke"]);
+  });
+
+  it("理由不合法时 400 先于状态检查：没标记也回 400 required 而不是 409，不写事件", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const result = await route.action(
+      actionArgs(assignmentId, revokeForm({ reason: "  \t " }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "required",
+    );
+    // 撤销表单的错误归撤销卡片：echo.intent 标明来源。
+    expect(
+      (result as { data?: { echo?: Record<string, unknown> } }).data?.echo,
+    ).toEqual({
+      intent: "revokeBadFaith",
+      workerPercent: "",
+      badFaithChecked: false,
+    });
+    expect(await badFaithEvents("requester-1")).toEqual([]);
+  });
+
+  it("Assignment 查不到：404（requesterId 由服务端从 Assignment 取，不从表单读），已有事件不变", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await flagRequester(assignmentId, "operator-2");
+    const cookie = await generalCookie();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs("asg-missing", revokeForm({ reason: REVOKE_REASON }), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await badFaithEvents("requester-1")).toHaveLength(1);
+  });
+
+  it.each(
+    controlChars.map((malicious) => [malicious.label, malicious.value] as const),
+  )(
+    "撤销理由是控制字符（%s）：400 字段错误、事件不变",
+    async (_label, reason) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      await flagRequester(assignmentId, "operator-2");
+      const cookie = await generalCookie();
+
+      const result = await route.action(
+        actionArgs(assignmentId, revokeForm({ reason }), { Cookie: cookie }),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      // 剥不掉的（trim 后非空）按含不可见字符拒，剥完为空按必填拒。
+      expect((result as { data?: { error?: string } }).data?.error).toBe(
+        reason.trim() === "" ? "required" : "invalidCharacters",
+      );
+      expect(await badFaithEvents("requester-1")).toHaveLength(1);
+    },
+  );
+
+  it.each(
+    emptyAndLong.map((malicious) => [malicious.label, malicious.value] as const),
+  )(
+    "撤销理由（%s）：400 字段错误、事件不变",
+    async (_label, reason) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      await flagRequester(assignmentId, "operator-2");
+      const cookie = await generalCookie();
+
+      const result = await route.action(
+        actionArgs(assignmentId, revokeForm({ reason }), { Cookie: cookie }),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      expect((result as { data?: { error?: string } }).data?.error).toBe(
+        reason.trim() === "" ? "required" : "tooLong",
+      );
+      expect(await badFaithEvents("requester-1")).toHaveLength(1);
+    },
+  );
+
+  it.each(
+    [...slashBackslash, ...nonAsciiLookalikes].map(
+      (malicious) => [malicious.label, malicious.value] as const,
+    ),
+  )(
+    "撤销理由是斜杠 / 近形字符（%s）：合法放行，事件原文落库",
+    async (_label, reason) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      await flagRequester(assignmentId, "operator-2");
+      const cookie = await generalCookie();
+
+      const response = await route.action(
+        actionArgs(assignmentId, revokeForm({ reason }), { Cookie: cookie }),
+      );
+
+      expect((response as Response).status).toBe(302);
+      const events = await badFaithEvents("requester-1");
+      expect(events).toHaveLength(2);
+      expect(events[1]?.reason).toBe(reason);
+    },
+  );
+
+  it.each([
+    ["缺键", []],
+    ["重复键", ["a", "b"]],
+    ["File 值", [new File(["x"], "reason.txt")]],
+  ] as Array<[string, Array<string | File>]>)(
+    "撤销表单的理由键是%s（非字符串）：按必填 400，事件不变",
+    async (_label, raw) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      await flagRequester(assignmentId, "operator-2");
+      const cookie = await generalCookie();
+
+      const result = await route.action(
+        actionArgs(assignmentId, revokeForm({ raw }), { Cookie: cookie }),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      expect((result as { data?: { error?: string } }).data?.error).toBe(
+        "required",
+      );
+      expect(await badFaithEvents("requester-1")).toHaveLength(1);
+    },
+  );
+
+  it("撤销理由带首尾空白：入库为 trim 后的值", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await flagRequester(assignmentId, "operator-2");
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        revokeForm({ reason: `  ${REVOKE_REASON}  ` }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((response as Response).status).toBe(302);
+    const events = await badFaithEvents("requester-1");
+    expect(events[1]?.reason).toBe(REVOKE_REASON);
   });
 });

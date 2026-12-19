@@ -9700,10 +9700,9 @@ test.describe.serial("主链路", () => {
     await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
 
     // 表单报错、勾选保持、仍未裁决（裁决与 flag 事件都不写）。文案是
-    // 裁决 / 撤销理由共用的 required 键（#2175）。
-    await expect(
-      rulingCard.getByText("Enter a reason for the bad-faith flag."),
-    ).toBeVisible();
+    // 裁决 / 撤销理由共用的 required 键（#2175），#1324 拆 3/3 起措辞
+    // 改成中性的「Enter a reason.」，两个表单同一句。
+    await expect(rulingCard.getByText("Enter a reason.")).toBeVisible();
     await expect(badFaith).toBeChecked();
     await expect(rulingCard.getByText("Not ruled")).toBeVisible();
     const failedAttempts = await pool.query(
@@ -9745,8 +9744,11 @@ test.describe.serial("主链路", () => {
     });
 
     // #2174（票面 Browser check 1）：刷新后 Bad-faith Flag 卡片显示「Flagged」，
-    // 记录表里恰好一行「Flag」，操作人 Operator 2（种子预置名），带理由。
-    // 卡片是只读的：本票不渲染撤销表单。
+    // 记录表里有「Flag」行，操作人 Operator 2（种子预置名），带理由。
+    // 总行数对齐 requester-1 的事件总数（#1324 拆 3/3）：卡片按 requester
+    // 出全部历史，库里带着历史 Run 的行，「恰好一行」数行数站不住；本票
+    // 的行按理由文本定位（验收标准 5）。被标记时撤销表单下发（#1324 拆
+    // 3/3），交互细节在下一用例展开。
     await page.reload();
     await expect(
       page.getByRole("heading", { name: "Bad-faith flag", exact: true }),
@@ -9757,15 +9759,184 @@ test.describe.serial("主链路", () => {
     await expect(
       flagTable.getByRole("columnheader", { name: "Reason" }),
     ).toBeVisible();
-    const flagRows = flagTable.locator("tbody tr");
-    await expect(flagRows).toHaveCount(1);
-    await expect(flagRows.first().getByRole("cell")).toHaveText([
+    const history = await pool.query(
+      `select 1 from bad_faith_flag_events where requester_id = 'requester-1'`,
+    );
+    await expect(flagTable.locator("tbody tr")).toHaveCount(
+      history.rowCount ?? 0,
+    );
+    const thisFlagRow = flagTable
+      .locator("tbody tr")
+      .filter({
+        hasText: "Photos are of a different property; dispute looks abusive.",
+      })
+      .first();
+    await expect(thisFlagRow.getByRole("cell")).toHaveText([
       "Flag",
       "Operator 2",
       /\d{4}/,
       "Photos are of a different property; dispute looks abusive.",
     ]);
-    await expect(flagCard.locator("form")).toHaveCount(0);
+    await expect(flagCard.locator("form")).toHaveCount(1);
+  });
+
+  // #1324 拆 3/3（票面 Browser check）：撤销 Bad-faith Flag。从 Dispute
+  // 列表页点进证据页（入口跟列表页验收走），复用上一条用例（#1323）标记
+  // 的 requester-1；单跑（-g 过滤）时那单不存在，现造一份同样的被标记
+  // 状态（#686 收入页基线的查库兜底写法）。
+  test("证据页撤销 Bad-faith Flag：空理由报必填，填理由后回落 Not flagged、记录多一行 Revoke、表单消失（#1324 拆 3/3）", async () => {
+    // requester-1 当前处于被标记状态、标题对得上的那张 Dispute 单（上一条
+    // 用例刚留下的；历史 Run 的已撤销单被「最新事件是 flag」条件滤掉）。
+    const flagged = await pool.query<{ id: string }>(
+      `select a.id from assignments a join jobs j on j.id = a.job_id
+        where j.title = 'E2E bad faith flag job'
+          and a.requester_id = 'requester-1'
+          and (
+            select e.action from bad_faith_flag_events e
+             where e.requester_id = a.requester_id
+             order by e.seq desc limit 1
+          ) = 'flag'
+        limit 1`,
+    );
+    let assignmentId = flagged.rows[0]?.id;
+    if (assignmentId === undefined) {
+      const job = await publishE2eJob("requester-1", "E2E bad faith flag job");
+      const assignment = await grabAndCheckIn("worker-1", job.id);
+      await submitEvidence("worker-1", assignment.id);
+      await rejectOnce("requester-1", assignment.id);
+      await raiseE2eDisputeWithPhoto("worker-1", assignment.id);
+      const operator = operatorPage!;
+      await operator.goto(`/operator/disputes/${assignment.id}`);
+      if (operator.url().includes("/login")) {
+        await login(
+          operator,
+          "+64210000005",
+          `/operator/disputes/${assignment.id}`,
+        );
+      }
+      const rulingCard = operator
+        .getByRole("heading", { name: "Ruling status" })
+        .locator("..");
+      await rulingCard
+        .getByRole("radio", { name: "Pay worker in full" })
+        .check();
+      await rulingCard
+        .getByRole("checkbox", { name: "Flag the requester for bad faith" })
+        .check();
+      await rulingCard
+        .getByLabel("Reason for the bad-faith flag")
+        .fill("Photos are of a different property; dispute looks abusive.");
+      await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
+      await expect(
+        rulingCard.getByText("Pending finance confirmation"),
+      ).toBeVisible();
+      assignmentId = assignment.id;
+    }
+
+    // 从 /operator/disputes 列表点进证据页：列表行按 Job 标题链到证据页。
+    const page = operatorPage!;
+    await page.goto("/operator/disputes");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/disputes");
+    }
+    const listRow = page
+      .locator("table tbody tr")
+      .filter({
+        has: page.locator(`a[href='/operator/disputes/${assignmentId}']`),
+      })
+      .first();
+    await expect(listRow).toBeVisible();
+    await listRow.getByRole("link", { name: "E2E bad faith flag job" }).click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/disputes/${assignmentId}$`),
+    );
+
+    // 已标记：徽章 Flagged、记录表里有 Flag 行、撤销表单在。
+    const flagCard = cardOf(page, "Bad-faith flag");
+    await expect(flagCard.getByText("Flagged", { exact: true })).toBeVisible();
+    await expect(
+      flagCard
+        .locator("tbody tr")
+        .filter({
+          hasText: "Photos are of a different property; dispute looks abusive.",
+        })
+        .first(),
+    ).toBeVisible();
+    const revokeForm = flagCard.locator("form");
+    await expect(revokeForm).toHaveCount(1);
+
+    // 事件基线（按 requester_id 数：撤销事件不带 assignment_id）。
+    const before = await pool.query(
+      `select 1 from bad_faith_flag_events where requester_id = 'requester-1'`,
+    );
+
+    // 空理由提交：必填报错、表单还在、徽章不回落、事件不写。
+    await flagCard.getByRole("button", { name: "Revoke flag" }).click();
+    await expect(
+      flagCard.getByText("Enter a reason.", { exact: true }),
+    ).toBeVisible();
+    await expect(flagCard.getByText("Flagged", { exact: true })).toBeVisible();
+    await expect(flagCard.getByRole("textbox")).toBeVisible();
+    const afterRequired = await pool.query(
+      `select 1 from bad_faith_flag_events where requester_id = 'requester-1'`,
+    );
+    expect(afterRequired.rowCount).toBe(before.rowCount);
+
+    // 填理由提交：PRG 落回本页带 badFaithRevoked=1，成功提示出现，徽章
+    // 回落 Not flagged、记录多一行「Revoke」、撤销表单消失。
+    const revokeReason =
+      "Delivery photos confirmed the work was done; flag withdrawn.";
+    await flagCard.getByLabel("Reason for revocation").fill(revokeReason);
+    await flagCard.getByRole("button", { name: "Revoke flag" }).click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/disputes/${assignmentId}\\?badFaithRevoked=1`),
+    );
+    const revokedCard = cardOf(page, "Bad-faith flag");
+    await expect(
+      revokedCard.getByText("Not flagged", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      revokedCard.getByText("Flag revoked. This requester is no longer flagged."),
+    ).toBeVisible();
+    const rowsAfter = await pool.query(
+      `select 1 from bad_faith_flag_events where requester_id = 'requester-1'`,
+    );
+    expect(rowsAfter.rowCount).toBe((before.rowCount ?? 0) + 1);
+    await expect(revokedCard.locator("tbody tr")).toHaveCount(
+      rowsAfter.rowCount ?? 0,
+    );
+    const revokeRow = revokedCard
+      .locator("tbody tr")
+      .filter({ hasText: revokeReason })
+      .first();
+    await expect(revokeRow.getByRole("cell")).toHaveText([
+      "Revoke",
+      "Operator 2",
+      /\d{4}/,
+      revokeReason,
+    ]);
+    await expect(revokedCard.locator("form")).toHaveCount(0);
+
+    // 库里核对（验收标准 1）：最新事件是 revoke、操作人是提交的 operator-2、
+    // 撤销事件不带 assignment_id（flag 事件才带）。
+    const events = await pool.query<{
+      action: string;
+      operator_id: string;
+      reason: string;
+      assignment_id: string | null;
+    }>(
+      `select action, operator_id, reason, assignment_id
+         from bad_faith_flag_events
+        where requester_id = 'requester-1'
+        order by seq desc limit 2`,
+    );
+    expect(events.rows[0]).toMatchObject({
+      action: "revoke",
+      operator_id: "operator-2",
+      reason: revokeReason,
+      assignment_id: null,
+    });
+    expect(events.rows[1]).toMatchObject({ action: "flag" });
   });
 
   // #2174（票面 Browser check 2）：没被标记过的 Requester（Organization 单的

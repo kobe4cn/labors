@@ -24,8 +24,10 @@ export function DataTable<T>({
   columns: DataTableColumn<T>[];
   rows: T[];
   getRowKey: (row: T) => string;
-  /** rows 为空时渲染在一行 colSpan 全宽单元格里的空态内容。 */
-  empty: React.ReactNode;
+  /** rows 为空时渲染在一行 colSpan 全宽单元格里的空态内容；不传时
+      空表只渲染表头（调用方自己管空态，#1324 拆 3/3：Bad-faith 卡片
+      空表整块不渲染，走不到的空态行不传）。 */
+  empty?: React.ReactNode;
   /** 传入时数据行可点击（tabIndex + Enter 同 onClick，供行点开抽屉等）。 */
   onRowClick?: (row: T) => void;
 }) {
@@ -50,7 +52,7 @@ export function DataTable<T>({
           </tr>
         </thead>
         <tbody>
-          {rows.length === 0 ? (
+          {rows.length === 0 && empty !== undefined ? (
             <tr>
               <td
                 colSpan={columns.length}

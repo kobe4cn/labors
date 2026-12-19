@@ -60,10 +60,11 @@ type LoaderData = {
   isFinance: boolean;
   /** 待财务确认的裁决是本人提交的（#1609 四眼原则）：确认入口禁用并写明原因。 */
   selfSubmitted: boolean;
-  /** Bad-faith Flag（#2174，GLOSSARY「Bad-faith Flag」）：当前状态与按发生顺序的全部事件。 */
+  /** Bad-faith Flag（#2174，GLOSSARY「Bad-faith Flag」）：当前状态与按发生顺序的全部事件。
+   *  撤销成功的提示参数（#1324 拆 3/3）由 action 重定向带回。 */
+  badFaithRevoked: boolean;
   badFaithActive: boolean;
   badFaithEvents: Array<{
-    seq: number;
     action: "flag" | "revoke";
     operator: string | null;
     at: string;
@@ -148,10 +149,10 @@ const FULL: LoaderData = {
   isFinance: false,
   selfSubmitted: false,
   // Bad-faith Flag（#2174）：这单 Requester 有一条标记记录，当前已标记。
+  badFaithRevoked: false,
   badFaithActive: true,
   badFaithEvents: [
     {
-      seq: 1,
       action: "flag",
       operator: "Operator 2",
       at: "14 Dec, 13:30",
@@ -232,6 +233,7 @@ function emptyData(lang: Lang): LoaderData {
     isFinance: false,
     selfSubmitted: false,
     // 这个 Requester 从没被标记过（#2174）：只出「未标记」与空态文案。
+    badFaithRevoked: false,
     badFaithActive: false,
     badFaithEvents: [],
     evidence: null,
@@ -286,14 +288,12 @@ function revokedFlagData(lang: Lang): LoaderData {
     badFaithActive: false,
     badFaithEvents: [
       {
-        seq: 1,
         action: "flag",
         operator: "Operator 2",
         at: "14 Dec, 13:30",
         reason: "Keeps rejecting finished work to dodge payment",
       },
       {
-        seq: 2,
         action: "revoke",
         operator: "Operator 1",
         at: "14 Dec, 16:05",
@@ -625,8 +625,106 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     ).toBe(1);
     // 记录按发生顺序：flag 行在 revoke 行之前（这里只有一条，撤销场景另测）。
     expect(section).not.toContain(">Revoke</td>");
-    // 本票只做只读展示：卡片里没有任何表单（撤销表单在后面的子票）。
-    expect(section).not.toContain("<form");
+    // 被标记时卡片里出撤销表单（#1324 拆 3/3）：固定 intent、单行理由
+    // Input、提交按钮；理由框不加 required（空理由让 action 回 400）。
+    expect(section).toMatch(/<input type="hidden" name="intent" value="revokeBadFaith"/);
+    expect(section).toContain(">Revoke this flag</p>");
+    expect(section).toContain(">Reason for revocation</label>");
+    expect(section).toMatch(/<input[^>]*name="badFaithReason"/);
+    expect(section).toMatch(/maxLength="500"[^>]*name="badFaithReason"/);
+    expect(section).not.toMatch(/<textarea[^>]*name="badFaithReason"/);
+    expect(section).toContain(">Revoke flag</button>");
+    // 没在标记态才有的冲突与成功提示。
+    expect(section).not.toContain("nothing to revoke");
+    expect(section).not.toContain('role="status"');
+  });
+
+  it("撤销表单只在标记中出现（#1324 拆 3/3）：已撤销 / 没记录时不渲染", () => {
+    for (const data of [revokedFlagData("en"), emptyData("en")]) {
+      const html = renderPage(data);
+      const section = sectionOf(html, "Bad-faith flag");
+      expect(section).not.toContain('value="revokeBadFaith"');
+      expect(section).not.toContain(">Revoke this flag</p>");
+      expect(section).not.toContain(">Revoke flag</button>");
+      expect(section).not.toContain("<form");
+    }
+  });
+
+  it("撤销成功的提示（#1324 拆 3/3）：带参数且没有表单报错时出 role=status，有表单报错时让位", () => {
+    const flagged = { ...FULL, badFaithActive: false, badFaithEvents: revokedFlagData("en").badFaithEvents };
+    const quiet = renderPage({ ...flagged, badFaithRevoked: true });
+    const section = sectionOf(quiet, "Bad-faith flag");
+    expect(section.split('role="status"').length - 1).toBe(1);
+    expect(section).toContain(
+      "Flag revoked. This requester is no longer flagged.",
+    );
+
+    // URL 参数还在、但页面带了一个表单报错（operator 又提交了撤销但
+    // 落了 409）：成功提示让位给冲突提示，两个不并排。
+    const withActionData = renderPage(
+      { ...flagged, badFaithRevoked: true },
+      { error: "revokeConflict" },
+    );
+    const conflictSection = sectionOf(withActionData, "Bad-faith flag");
+    expect(conflictSection).not.toContain('role="status"');
+    expect(conflictSection).toContain(
+      "This requester is no longer flagged, so there is nothing to revoke.",
+    );
+  });
+
+  it("撤销表单的字段错误归 Bad-faith 卡片（#1324 拆 3/3）：不泄漏进裁决表单，反之亦然", () => {
+    // 未裁决 + 已标记：两个表单同页。
+    const data = {
+      ...submittableData("en"),
+      badFaithActive: true,
+      badFaithEvents: FULL.badFaithEvents,
+    };
+    const html = renderPage(data, {
+      error: "required",
+      echo: { intent: "revokeBadFaith", workerPercent: "", badFaithChecked: false },
+    });
+
+    const badFaithSection = sectionOf(html, "Bad-faith flag");
+    expect(badFaithSection).toContain("Enter a reason.");
+    // 撤销理由框就近报错：整个卡片恰好一处 aria-invalid（Input 上）。
+    expect(badFaithSection.split('aria-invalid="true"').length - 1).toBe(1);
+    expect(badFaithSection).toMatch(/<input[^>]*name="badFaithReason"/);
+
+    // 裁决表单没有任何理由报错（错误不串门）；勾选框也不被带出来。
+    const rulingSection = sectionOf(html, "Ruling status");
+    expect(rulingSection).not.toContain("Enter a reason.");
+    expect(rulingSection).not.toContain("aria-invalid");
+    expect(rulingSection).not.toContain('name="badFaith"');
+  });
+
+  it("撤销冲突提示（409）：在卡片层显示，表单已被撤销掉（未标记）也看得到", () => {
+    const html = renderPage(revokedFlagData("en"), {
+      error: "revokeConflict",
+    });
+    const section = sectionOf(html, "Bad-faith flag");
+    expect(section).toContain(
+      "This requester is no longer flagged, so there is nothing to revoke.",
+    );
+    // 没带 echo：裁决表单（这里本来也没有）与撤销表单都不报字段错。
+    expect(section).not.toContain("aria-invalid");
+  });
+
+  it("记录理由里的 HTML 特殊字符被转义（#2213）：< 与 & 按文本显示，不进标签", () => {
+    const html = renderPage({
+      ...FULL,
+      badFaithEvents: [
+        {
+          action: "flag",
+          operator: "Operator 2",
+          at: "14 Dec, 13:30",
+          reason: "<script> & friends",
+        },
+      ],
+    });
+    const section = sectionOf(html, "Bad-faith flag");
+    // renderToStaticMarkup 的转义：& → &amp;，< → &lt;。
+    expect(section).toContain("&lt;script&gt; &amp; friends</td>");
+    expect(section).not.toContain("<script>");
   });
 
   it("Bad-faith Flag（#2174）：标记后撤销——徽章回落「Not flagged」，flag 与 revoke 两行按发生顺序排列", () => {
@@ -1572,7 +1670,7 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
     });
     const section = sectionOf(html, "Ruling status");
 
-    expect(section).toContain("Enter a reason for the bad-faith flag.");
+    expect(section).toContain("Enter a reason.");
     // 单行 Input（#2175），不是 textarea。
     expect(section).toMatch(/<input[^>]*name="badFaithReason"/);
     expect(section).not.toMatch(/<textarea[^>]*name="badFaithReason"/);
@@ -1634,7 +1732,7 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
     expect(requiredSection).toContain(
       "纯文本，最多 500 字，不能含制表符或换行。",
     );
-    expect(requiredSection).toContain("请填写恶意发起理由。");
+    expect(requiredSection).toContain("请填写理由。");
 
     const invalidCharacters = renderPage(submittableData("zh-CN"), {
       error: "invalidCharacters",
@@ -1719,6 +1817,51 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     expect(emptySection.split(">未标记<").length - 1).toBe(1);
     expect(emptySection).not.toContain("<th");
     expect(emptySection).not.toContain("<form");
+  });
+
+  it("撤销表单（#1324 拆 3/3，zh-CN）：标记中时出现，标题、理由 label、按钮与帮助文案齐全", () => {
+    const section = sectionOf(
+      renderPage({ ...FULL, lang: "zh-CN" }),
+      "恶意发起标记",
+    );
+
+    expect(section).toContain(">撤销这条标记</p>");
+    expect(section).toContain(">撤销理由</label>");
+    expect(section).toContain("纯文本，最多 500 字，不能含制表符或换行。");
+    expect(section).toContain(">撤销标记</button>");
+  });
+
+  it("撤销的字段错误与冲突提示（zh-CN）：各归 Bad-faith 卡片", () => {
+    const requiredSection = sectionOf(
+      renderPage({ ...FULL, lang: "zh-CN" }, {
+        error: "required",
+        echo: {
+          intent: "revokeBadFaith",
+          workerPercent: "",
+          badFaithChecked: false,
+        },
+      }),
+      "恶意发起标记",
+    );
+    expect(requiredSection).toContain("请填写理由。");
+
+    const conflictSection = sectionOf(
+      renderPage({ ...FULL, lang: "zh-CN" }, { error: "revokeConflict" }),
+      "恶意发起标记",
+    );
+    expect(conflictSection).toContain(
+      "该发单方已不在标记状态，无法撤销，请刷新页面查看最新状态。",
+    );
+  });
+
+  it("撤销成功的提示（zh-CN）：带参数时出 role=status 文案", () => {
+    const section = sectionOf(
+      renderPage({ ...FULL, lang: "zh-CN", badFaithRevoked: true }),
+      "恶意发起标记",
+    );
+    expect(section).toContain(
+      "已撤销标记，该发单方回到未标记状态。",
+    );
   });
 
   it("财务确认入口与弹窗用 zh-CN 文案（金额仍是 NZ$）", () => {
