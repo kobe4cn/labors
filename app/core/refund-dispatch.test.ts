@@ -4479,6 +4479,90 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     expect(record).toHaveBeenCalledTimes(3);
   });
 
+  it("拆分路径：核对时账上已有网关外退款（gateway_refund_events），按「账上已退 + 这次要退」判一致并补落 part（#2247 代理验收补充）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const firstTopUpAt = new Date(NOW.getTime() - 120_000);
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      firstTopUpAt,
+    );
+    // 分录 2000，按来源拆成 Top-up 1262 + 首次付款 738
+    const entry = await appendRefundEntry(repo, paid.job.id, "r1", 2_000);
+
+    // 第一轮：两笔拆分退款都发出去，首次付款那笔落记录失败
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const recordOriginal = repo.recordGatewayRefundPart.bind(repo);
+    let recordAttempts = 0;
+    const record = vi
+      .spyOn(repo, "recordGatewayRefundPart")
+      .mockImplementation(async (input) => {
+        recordAttempts += 1;
+        if (recordAttempts === 2) {
+          throw new Error("db down");
+        }
+        return recordOriginal(input);
+      });
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(record).toHaveBeenCalledTimes(2);
+
+    // 两轮之间首次付款的 PI 上来了一笔网关外退款 900，事件已落库：账上
+    // 已退 900。网关列表同时有这笔 900（没有分录 id）和本分录自家的 738，
+    // 合计 1638 = 账上 900 + 这次要退的 738，应判一致、补落 738。核对时
+    // 「账上已退」若漏算网关外退款事件（只算本轮已退），738 ≠ 1638 会被
+    // 误判对不上、写差额并告警，这里变红
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ext_2247_ledger",
+      paymentIntentId: paid.intentId,
+      amount: 900,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    const ownReference = payments.refunds.find(
+      (refund) => refund.paymentIntentId === paid.intentId,
+    )!.reference;
+    const listCalls = vi.spyOn(payments, "listRefunds").mockResolvedValue([
+      {
+        id: "re_ext_2247_ledger",
+        paymentIntentId: paid.intentId,
+        amount: 900,
+        status: "succeeded",
+      },
+      {
+        id: ownReference,
+        paymentIntentId: paid.intentId,
+        amount: 738,
+        status: "succeeded",
+        ledgerEntryId: entry.id,
+      },
+    ]);
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(listCalls).toHaveBeenCalledTimes(1);
+    expect(listCalls).toHaveBeenCalledWith(paid.intentId);
+    expect(record).toHaveBeenCalledTimes(3);
+    expect(record.mock.calls[2]).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: paid.job.id,
+        paymentIntentId: paid.intentId,
+        amount: 738,
+        reference: ownReference,
+        createdAt: expect.any(Date),
+      },
+    ]);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));
+    expect(error.mock.calls.flat().join(" ")).not.toContain("[ops-alert]");
+  });
+
   it("limit=1 时拆分路径写成一笔 part 后后面的来源失败：落 part 算推进，不打 stalled 告警（#2225 代理验收补充）", async () => {
     const { clock, repo, payments, marketplace } = await setup({ limit: 1 });
     const firstTopUpAt = new Date(NOW.getTime() - 120_000);
