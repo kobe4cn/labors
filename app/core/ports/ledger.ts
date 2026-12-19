@@ -79,14 +79,28 @@ export interface ExternalRefundRegistration {
 export type ExternalRefundRegistrationResult =
   { ok: true } | { ok: false; reason: "duplicateRefundId" | "alreadyRecorded" };
 
+/** 退款分录的出资来源（#2196）：按分录的 from 账户判定，不按账本 memo
+ * 字符串——memo 还有 "Refund Secured Amount (Abandonment)" 这样的变体。
+ * 登记页按它显示本地化标签（common.term.jobPrice / common.term.serviceFee），
+ * 不再显示 memo 原文。 */
+export type RefundEntrySource = "jobPrice" | "serviceFee";
+
+/** 按 from 账户判定出资来源：FEE 是平台服务费，SECURED: 前缀（托管给本
+ * Job 的工单价格）是工单价格。PG 适配器与内存实现共用这一份映射。 */
+export function refundEntrySource(fromAccount: string): RefundEntrySource {
+  return fromAccount === "FEE" ? "serviceFee" : "jobPrice";
+}
+
 /** 还没有任何网关记录的退款分录（listRegistrableRefundEntries）。 */
 export interface RegistrableRefundEntry {
   id: string;
   amount: Cents;
   at: Date;
-  /** 账本分录的 memo 原文（#2094）：登记页要靠它区分退 Secured Amount
-   * 还是退 Service Fee 的分录，提示财务按分录逐条退款。 */
+  /** 账本分录的 memo 原文（#2094）。#2196 起登记页不再显示它（改按
+   * source 显示本地化标签），保留给测试与对账查询。 */
   memo: string;
+  /** 出资来源（refundEntrySource 的判定结果）。 */
+  source: RefundEntrySource;
 }
 
 /**

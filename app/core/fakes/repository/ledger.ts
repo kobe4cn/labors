@@ -8,6 +8,7 @@ import {
 } from "../../additional-bonus";
 import { isPlausibleId } from "../../ids";
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
+import { refundEntrySource } from "../../ports";
 import type {
   ExternalRefundRegistration,
   ExternalRefundRegistrationResult,
@@ -408,6 +409,7 @@ export class InMemoryLedgerStore
         amount: entry.amount,
         at: entry.at,
         memo: entry.memo,
+        source: refundEntrySource(entry.from),
       }));
   }
 }
