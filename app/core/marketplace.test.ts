@@ -16401,20 +16401,48 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
   // 1_500 × 5% = 75，固定额 $0.30 不计入（同 approveVariation）
   const VARIATION_FEE = 75;
 
+  /** seedPendingVariationOn 的返回（withIntent=false 时 paymentIntentId 缺省）。 */
+  interface SeedPendingVariationResult {
+    marketplace: Marketplace;
+    repo: InMemoryRepository;
+    clock: FakeClock;
+    payments: FakePaymentGateway;
+    notifier: FakeNotifier;
+    job: Job;
+    assignment: Assignment;
+    topUpId: string;
+    paymentIntentId: string | undefined;
+  }
+
+  interface SeedPendingVariationOptions {
+    categoryId?: string;
+    amount?: number;
+    fee?: number;
+    variationIndex?: number;
+    /** false 时跳过建 PI、标已支付、回写三步：Top-up 落库后没有 paymentIntentId。 */
+    withIntent?: boolean;
+    /** 覆盖通知渠道（如让 publish 失败）；setup 返回的仍是默认 FakeNotifier。 */
+    notifier?: Notifier;
+  }
+
   /**
    * 造「checkedIn + 最新一条 Variation 待回应 + 一笔已付款的 pending
    * Variation Top-up」：plumbing 发布并付款 → Grab（先补 plumber
    * Credential 过 #717 门槛）→ Check-in → 提一笔 Variation → 直接造
    * pending Top-up 并把网关意图标成已支付（退款要求意图已 succeeded）。
    */
-  async function seedPendingVariationOn(options?: {
-    categoryId?: string;
-    amount?: number;
-    fee?: number;
-    variationIndex?: number;
-  }) {
+  async function seedPendingVariationOn(
+    options?: SeedPendingVariationOptions & { withIntent?: true },
+  ): Promise<SeedPendingVariationResult & { paymentIntentId: string }>;
+  async function seedPendingVariationOn(
+    options: SeedPendingVariationOptions & { withIntent: false },
+  ): Promise<SeedPendingVariationResult>;
+  async function seedPendingVariationOn(
+    options?: SeedPendingVariationOptions,
+  ): Promise<SeedPendingVariationResult> {
     const { marketplace, repo, clock, payments, notifier } = await setup({
       instantPayment: false,
+      notifier: options?.notifier,
     });
     const categoryId = options?.categoryId ?? "plumbing";
     await grantPlumberCredential(repo);
@@ -16443,13 +16471,17 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
       amount,
       fee,
     });
-    const intent = await payments.createTopUpPaymentIntent({
-      jobId: job.id,
-      topUpId: topUp.id,
-      amount: amount + fee,
-    });
-    await payments.succeed(intent.id);
-    await repo.setTopUpPaymentIntent(topUp.id, intent.id);
+    let paymentIntentId: string | undefined;
+    if (options?.withIntent !== false) {
+      const intent = await payments.createTopUpPaymentIntent({
+        jobId: job.id,
+        topUpId: topUp.id,
+        amount: amount + fee,
+      });
+      await payments.succeed(intent.id);
+      await repo.setTopUpPaymentIntent(topUp.id, intent.id);
+      paymentIntentId = intent.id;
+    }
     return {
       marketplace,
       repo,
@@ -16459,7 +16491,7 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
       job,
       assignment,
       topUpId: topUp.id,
-      paymentIntentId: intent.id,
+      paymentIntentId,
     };
   }
 
@@ -16921,7 +16953,8 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
       notificationsBefore,
     });
 
-    // 已 refunded 的重投不再退第二次（refundTopUp 重读挡下）
+    // 已 refunded 的重投不再退第二次：开头已 refunded 直接 return
+    // （jobs.ts:1021，根本走不到退款）
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
     expect(payments.refunds).toHaveLength(1);
     expect((await repo.getTopUp(topUpId))?.status).toBe("refunded");
@@ -17058,8 +17091,10 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
       paymentIntentId,
     } = await seedPendingVariationOn();
     // 本次投递 getTopUp 读到 pending 之后、getAssignment 之前，另一次
-    // 投递跑完整个生效（批准、记账、转 applied、发通知）；本次的条件
-    // 更新返回 undefined，重读已是 applied。
+    // 投递跑完整个生效（批准、记账、转 applied、发通知）；spy 的
+    // getAssignment 读到的已是批准过的 Assignment，没有待回应
+    // Variation，进退款分支，被 refundTopUp 重读（jobs.ts:970）看到
+    // applied 挡下；不会调 applyVariationTopUp。
     const realGetAssignment = repo.getAssignment.bind(repo);
     let raced = false;
     const getAssignment = vi
@@ -17094,6 +17129,234 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
       assignmentId: assignment.id,
       approved: true,
     });
+  });
+
+  it("恰好满 2 小时（>= 边界）：到账已不能批准，全额退回，Variation 保持 pending 留给推进去拒", async () => {
+    const {
+      marketplace,
+      repo,
+      clock,
+      payments,
+      notifier,
+      job,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn();
+    // proposedAt 是 proposeVariation 当时的时钟：从 seed 结束直接推进
+    // VARIATION_RESPONSE_WINDOW_MS 正好落在边界（isVariationExpired 用
+    // >= 比较，恰好满 2 小时也算过期）
+    clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+    const stale = await marketplace.getAssignment(assignment.id);
+    assert(stale !== undefined);
+    expect(stale.variations[0]?.status).toBe("pending");
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    await expectVariationTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      jobId: job.id,
+      assignmentBefore: stale,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: VARIATION_AMOUNT + VARIATION_FEE,
+      ledgerBefore,
+      notificationsBefore,
+    });
+  });
+
+  it("Assignment 查不到：全额退回，状态与账本不变、不发批准通知", async () => {
+    const {
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      job,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn();
+    const before = await marketplace.getAssignment(assignment.id);
+    assert(before !== undefined);
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+    // 内存造不出「库里有 pending Top-up、Assignment 却查不到」：用 spy 造
+    const getAssignment = vi
+      .spyOn(repo, "getAssignment")
+      .mockResolvedValueOnce(undefined);
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    // expectVariationTopUpRefunded 内部也调 repo.getAssignment，先还原
+    getAssignment.mockRestore();
+    await expectVariationTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      jobId: job.id,
+      assignmentBefore: before,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: VARIATION_AMOUNT + VARIATION_FEE,
+      ledgerBefore,
+      notificationsBefore,
+    });
+  });
+
+  it("Assignment 不是 checkedIn 但最新一条 Variation 仍待回应（真实走不到的中间态）：也全额退回", async () => {
+    const {
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      job,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn();
+    const before = await marketplace.getAssignment(assignment.id);
+    assert(before !== undefined);
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+    // 内存造不出这个状态（提交完工前必须先拒掉 pending 的 Variation）：
+    // 用 spy 造「evidenceSubmitted + Variation 仍 pending」。删掉
+    // checkedIn 判断这条会变红——isVariationExpired 对非 checkedIn
+    // 一律返回 false，窗口判断拦不住它。
+    const notCheckedIn: Assignment = {
+      ...assignment,
+      status: "evidenceSubmitted",
+    };
+    const getAssignment = vi
+      .spyOn(repo, "getAssignment")
+      .mockResolvedValueOnce(notCheckedIn);
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    // expectVariationTopUpRefunded 内部也调 repo.getAssignment，先还原；
+    // 库里的 Assignment 仍是 checkedIn + pending，状态逐字不变
+    getAssignment.mockRestore();
+    await expectVariationTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      jobId: job.id,
+      assignmentBefore: before,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: VARIATION_AMOUNT + VARIATION_FEE,
+      ledgerBefore,
+      notificationsBefore,
+    });
+  });
+
+  it("记录上没有 paymentIntentId：只打一行 topup-intent-mismatch 返回，不退款、Top-up 仍 pending（#2068 口径）", async () => {
+    const { marketplace, repo, payments, notifier, assignment, topUpId } =
+      await seedPendingVariationOn({ withIntent: false });
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+    const refundSpy = vi.spyOn(payments, "refund");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await marketplace.confirmTopUp(topUpId, "pi_late");
+      // 整行精确相等：只有 topUpId 与事件的 intentId，不带别的字段
+      expect(error.mock.calls).toEqual([
+        [
+          `[ops-alert] topup-intent-mismatch topUpId=${topUpId} intentId=pi_late`,
+        ],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+
+    expect(refundSpy).not.toHaveBeenCalled();
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+    // Variation 状态不变
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toEqual(assignment.variations);
+  });
+
+  it("applyVariationTopUp 返回 undefined 且重读是 void（这笔已被作废）：全额退回", async () => {
+    const {
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      job,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn();
+    const before = await marketplace.getAssignment(assignment.id);
+    assert(before !== undefined);
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+    // 条件更新没够着、这笔又已被作废（Variation 被拒时的 void 抢先）：
+    // 重读不是 applied，钱要退回（内存仓库允许 void → refunded，#2038）
+    const apply = vi
+      .spyOn(repo, "applyVariationTopUp")
+      .mockImplementation(async (id) => {
+        await repo.voidTopUp(id);
+        return undefined;
+      });
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    apply.mockRestore();
+    await expectVariationTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      jobId: job.id,
+      assignmentBefore: before,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: VARIATION_AMOUNT + VARIATION_FEE,
+      ledgerBefore,
+      notificationsBefore,
+    });
+  });
+
+  it("批准通知写入失败：生效不受影响——Top-up applied、Variation approved、账本照记、不退款，只打一行日志", async () => {
+    const {
+      marketplace,
+      repo,
+      payments,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn({ notifier: new PublishFailsNotifier() });
+    // 造数阶段的 checkIn / proposeVariation 通知也会失败并打日志，所以
+    // console spy 只包住 confirmTopUp 这一句
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await marketplace.confirmTopUp(topUpId, paymentIntentId);
+      // 整行精确相等（acceptance.ts 的兜底日志，只带错误名不带 message）
+      expect(error.mock.calls).toEqual([
+        [`notification variationResponded ${assignment.id}: Error`],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+
+    expect(payments.refunds).toHaveLength(0);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations[0]?.status,
+    ).toBe("approved");
+    expect(await marketplace.getLedger()).toHaveLength(4);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
   });
 });
 

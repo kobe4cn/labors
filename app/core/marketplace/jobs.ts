@@ -1006,10 +1006,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
   /**
    * Variation Top-up 的到账生效与退回（#1989，ADR 0018）：调用方已确认
-   * Top-up 存在。顺序与退款口径同 Price Change 分支。查库次数固定：
-   * getAssignment + applyVariationTopUp 的一次事务（生效），返回
-   * undefined 时再加一次 getTopUp 重读；不查 Job（Variation 不改 Job
-   * 价格）。
+   * Top-up 存在。顺序与退款口径同 Price Change 分支。查库次数：生效走
+   * getAssignment + applyVariationTopUp 的一次事务；返回 undefined 时
+   * 本处 getTopUp 重读一次，重读不是 applied 时 refundTopUp 里再重读
+   * 一次；条件不满足直接退回时 refundTopUp 里同样多一次 getTopUp。
+   * 不查 Job（Variation 不改 Job 价格）。
    */
   async function confirmVariationTopUp(
     topUp: TopUp & { kind: "variation" },
