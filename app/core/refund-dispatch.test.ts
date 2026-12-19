@@ -516,7 +516,7 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
       `refund dispatch batch stalled for entry ${entries[0]?.id} (2 entries this round): no entry advanced`,
     );
     // 告警不带 job id、PaymentIntent id、message 是靠上面按完整文案的
-    // 比对锁住的（整行只有分录 id 与条数）；这里只再锁金额：id 先去掉
+    // 比对锁住的（整行只有分录 id 与条数）；这里再锁金额与 message：id 先去掉
     // ——UUID 可能碰巧带和金额相同的数字串，金额断言才不会被误判
     const stalledLine = errorLog.mock.calls
       .flat()
@@ -4189,15 +4189,17 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     expect(record).toHaveBeenCalledTimes(2);
     expect(refundErrorLines(error.mock.calls)).toHaveLength(1);
 
-    // 第二轮：首次付款的 PI 上有一笔账上不知道的网关外退款（900，事件
-    // 已落库），而列表里还混进一笔挂在 Top-up PI 上、带同一分录 id 的
-    // 退款（Fake 的列表按 PI 过滤，跨 PI 的行只能注入列表模拟）。核对
-    // 合计 1638 = 账上 900 + 这次要退的 738：对得上
+    // 第二轮：列表里混进一笔挂在 Top-up PI 上、带同一分录 id 的退款
+    // （Fake 的列表按 PI 过滤，跨 PI 的行只能注入列表模拟）。注意现状：
+    // 核对合计只按状态过滤、不按 PI 过滤，这笔 900 会算进网关合计；为
+    // 让本用例只锁「reference 只取本 PI」，在首次付款的 PI 上落一笔 900
+    // 的网关外退款事件把账上已退抬到 900，合计 1638 = 账上 900 + 这次
+    // 要退的 738。合计若改成按 PI 过滤，这里要同步调整（#2235 代理验收）
     const ownReference = payments.refunds.find(
       (refund) => refund.paymentIntentId === paid.intentId,
     )!.reference;
     await repo.recordGatewayRefundEvent({
-      refundId: "re_ext_2218_decoy",
+      refundId: "re_ext_2218_ledger",
       paymentIntentId: paid.intentId,
       amount: 900,
       origin: "external",
