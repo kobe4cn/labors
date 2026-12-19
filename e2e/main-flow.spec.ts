@@ -1757,6 +1757,57 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // 发布页确认步骤「Expected to go public」一行（#2167、#2217 共用）：以
+  // requester-1 填一张 Ōtāhuhu 单提交到确认步骤，返回这一行。立即公开时
+  // 行内只有「As soon as it's posted」、没有数字；开 Favorite 专属期时
+  // 显示具体时刻。
+  async function reviewPublicAtRow(page: Page, categoryId: string) {
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    await page.getByLabel("Job title").fill("Favorite candidate e2e");
+    await page
+      .getByLabel("Description")
+      .fill("Expected public time follows the candidates.");
+    await page.locator('select[name="categoryId"]').selectOption(categoryId);
+    await page.getByLabel("Street address").fill("1 Main St");
+    await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
+    await page.getByLabel("City", { exact: true }).fill("Auckland");
+    await page.getByLabel("Postcode").fill("1062");
+    await page.getByLabel("Job price").fill("150");
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(200);
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    await expect(page.locator('input[name="categoryId"]')).toHaveValue(
+      categoryId,
+    );
+    const row = page.locator("div.flex.items-baseline", {
+      hasText: "Expected to go public",
+    });
+    await expect(row).toBeVisible();
+    return row;
+  }
+
+  async function expectPublicImmediately(page: Page, categoryId: string) {
+    const row = await reviewPublicAtRow(page, categoryId);
+    await expect(row).toContainText("As soon as it's posted");
+    expect(await row.innerText()).not.toMatch(/\d/);
+  }
+
+  async function expectFavoriteWindow(page: Page, categoryId: string) {
+    const row = await reviewPublicAtRow(page, categoryId);
+    await expect(row).not.toContainText("As soon as it's posted");
+    // 具体时刻（如「19 Dec 2026, 12:29 pm」）。
+    await expect(row).toContainText(/\d{1,2}:\d{2}\s*(am|pm)/);
+  }
+
   // #2167（#1008 后续）：确认步骤判 Favorite 候选也要求持有 Job 所需的
   // 有效 Credential。requester-1 把 worker-1（此时还是种子的全部
   // Category、Ōtāhuhu 半径 50km，plumbing 单可见）标为 Favorite；
@@ -1769,53 +1820,6 @@ test.describe.serial("主链路", () => {
   test("发布页确认步骤：Favorite 缺 Job 所需的有效 Credential 时不算候选（#2167）", async () => {
     const page = requesterPage!;
     const credentialId = "cred-e2e-2167";
-
-    async function reviewRow(categoryId: string) {
-      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
-      await page.getByLabel("Job title").fill("Favorite credential e2e");
-      await page
-        .getByLabel("Description")
-        .fill("Favorite must hold the required credential.");
-      await page.locator('select[name="categoryId"]').selectOption(categoryId);
-      await page.getByLabel("Street address").fill("1 Main St");
-      await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
-      await page.getByLabel("City", { exact: true }).fill("Auckland");
-      await page.getByLabel("Postcode").fill("1062");
-      await page.getByLabel("Job price").fill("150");
-      const submitted = page.waitForResponse(
-        (response) =>
-          response.request().method() === "POST" &&
-          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
-      );
-      await page
-        .locator('form:has(input[name="price"])')
-        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
-      expect((await submitted).status()).toBe(200);
-      await expect(
-        page.getByText("Review your job", { exact: true }),
-      ).toBeVisible();
-      await expect(page.locator('input[name="categoryId"]')).toHaveValue(
-        categoryId,
-      );
-      const row = page.locator("div.flex.items-baseline", {
-        hasText: "Expected to go public",
-      });
-      await expect(row).toBeVisible();
-      return row;
-    }
-
-    async function expectImmediate(categoryId: string) {
-      const row = await reviewRow(categoryId);
-      await expect(row).toContainText("As soon as it's posted");
-      expect(await row.innerText()).not.toMatch(/\d/);
-    }
-
-    async function expectFavoriteWindow(categoryId: string) {
-      const row = await reviewRow(categoryId);
-      await expect(row).not.toContainText("As soon as it's posted");
-      // 具体时刻（如「19 Dec 2026, 12:29 pm」）。
-      await expect(row).toContainText(/\d{1,2}:\d{2}\s*(am|pm)/);
-    }
 
     const yearMs = 365 * 24 * 3_600_000;
     async function savePlumber(
@@ -1844,25 +1848,69 @@ test.describe.serial("主链路", () => {
     await repo.setRequesterMark("requester-1", "worker-1", "favorite");
     try {
       // 没有 Credential：plumbing 立即公开；gardening 对照开专属期。
-      await expectImmediate("plumbing");
-      await expectFavoriteWindow("gardening");
+      await expectPublicImmediately(page, "plumbing");
+      await expectFavoriteWindow(page, "gardening");
 
       // 已过期的 verified plumber：仍立即公开。
       await savePlumber("verified", new Date(Date.now() - 24 * 3_600_000));
-      await expectImmediate("plumbing");
+      await expectPublicImmediately(page, "plumbing");
 
       // 未核验（pending）的 plumber：仍立即公开。
       await savePlumber("pending", new Date(Date.now() + yearMs));
-      await expectImmediate("plumbing");
+      await expectPublicImmediately(page, "plumbing");
 
       // 有效 plumber：照常开 Favorite 专属期。
       await savePlumber("verified", new Date(Date.now() + yearMs));
-      await expectFavoriteWindow("plumbing");
+      await expectFavoriteWindow(page, "plumbing");
     } finally {
       await repo.removeRequesterMark("requester-1", "worker-1");
       await pool.query(`delete from worker_credentials where id = $1`, [
         credentialId,
       ]);
+    }
+  });
+
+  // #2217（#2209 Scenario）：requester-1 唯一的 Favorite worker-1 被 Ban
+  // 时不算候选（口径同发布，#2215），确认步骤显示「As soon as it's
+  // posted」；解除 Ban 后照常开 Favorite 专属期，显示具体时刻。用不要求
+  // Credential 的 gardening，免得 Credential 条件干扰；worker-1 是
+  // newcomer，Priority 仍无候选。worker-1 被后面的用例使用，mark 与 Ban
+  // 都在 finally 里清掉。
+  test("发布页确认步骤：唯一的 Favorite 被 Ban 时立即公开，解除 Ban 后显示专属期时刻（#2217）", async () => {
+    const page = requesterPage!;
+    await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+    await repo.setRequesterMark("requester-1", "worker-1", "favorite");
+    try {
+      // 断言 Ban 真的写进去了：撞状态返回 false 时会静默测成没 Ban。
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "E2E ban for public phase candidates",
+          expiresAt: null,
+          at: new Date(),
+        }),
+      ).toBe(true);
+      await expectPublicImmediately(page, "gardening");
+
+      expect(
+        await repo.unbanWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "E2E unban",
+          at: new Date(),
+        }),
+      ).toBe(true);
+      await expectFavoriteWindow(page, "gardening");
+    } finally {
+      await repo.removeRequesterMark("requester-1", "worker-1");
+      // 已解除时返回 false、不写事件；中途失败时把 Ban 解掉。
+      await repo.unbanWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: "E2E cleanup",
+        at: new Date(),
+      });
     }
   });
 
@@ -2192,6 +2240,66 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("link", { name: "Payment method" }),
       ).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2178（票面 Browser check）：不属于任何 Organization 的 Requester 从列表
+  // 页点「注册 Organization」进注册页；名称 + 13 位 NZBN（GST 号留空）提交后
+  // 回到列表，新组织一行角色是「管理员」；再进注册页 NZBN 填 abc 提交：NZBN
+  // 字段下出现错误、URL 不变，组织数不变。手机号 …2178 整场唯一；中文界面
+  // 按票面文案断言，用完切回英文。
+  test("注册 Organization：列表页入口进注册页，注册后本人是管理员，NZBN 非法时字段报错（#2178）", async ({
+    browser,
+  }) => {
+    const registrant = await repo.createUser({
+      phone: "+64210002178",
+      role: "requester",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210002178", "/requester/organizations");
+      await switchLang(page, "zh-CN", "/requester/organizations");
+      await expect(page.locator("[data-organization-row]")).toHaveCount(0);
+
+      await page.getByRole("link", { name: "注册 Organization" }).click();
+      await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
+      await expect(
+        page.getByRole("heading", { name: "注册 Organization", level: 1 }),
+      ).toBeVisible();
+
+      await page.getByLabel("Organization 名称").fill("Test Org Ltd");
+      await page.getByLabel("NZBN").fill("9429041234567");
+      await page.getByRole("button", { name: "注册", exact: true }).click();
+      await expect(page).toHaveURL(/\/requester\/organizations$/);
+      const row = page
+        .locator("[data-organization-row]")
+        .filter({ hasText: "Test Org Ltd" });
+      await expect(row).toHaveCount(1);
+      await expect(row.locator("[data-organization-role]")).toHaveText(
+        "管理员",
+      );
+      const organizations = await repo.listOrganizationsForUser(registrant.id);
+      expect(organizations.map((org) => org.name)).toEqual(["Test Org Ltd"]);
+
+      await page.goto("/requester/organizations/new");
+      await page.getByLabel("Organization 名称").fill("Bad Nzbn Ltd");
+      await page.getByLabel("NZBN").fill("abc");
+      await page.getByRole("button", { name: "注册", exact: true }).click();
+      const nzbn = page.getByLabel("NZBN");
+      await expect(nzbn).toHaveAttribute("aria-invalid", "true");
+      await expect(nzbn).toHaveAccessibleDescription(/NZBN 必须是 13 位数字/);
+      await expect(page.getByLabel("Organization 名称")).not.toHaveAttribute(
+        "aria-invalid",
+        "true",
+      );
+      await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
+      expect(await repo.listOrganizationsForUser(registrant.id)).toHaveLength(1);
+      await switchLang(page, "en", "/requester/organizations");
     } finally {
       await context.close();
     }
@@ -3594,6 +3702,11 @@ test.describe.serial("主链路", () => {
       workerPage!,
       "/requester/organizations",
     );
+    // #2178：注册页同样 403（页面与 .data）。
+    await expectPaymentMethodPageForbidden(
+      workerPage!,
+      "/requester/organizations/new",
+    );
   });
 
   // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
@@ -3783,6 +3896,111 @@ test.describe.serial("主链路", () => {
     await expect(card).toContainText("No ratings yet");
     // 卡片是整卡链接，不带抢单按钮（抢单只在详情页底部操作栏）。
     await expect(card.getByRole("button")).toHaveCount(0);
+  });
+
+  // 抢单列表实时更新（#2194，#1108 拆 4/5，票面 Browser check）：列表页连
+  // /worker/job-list-events（200、text/event-stream），首次 open 不重新加载；
+  // 1 秒内三次 pg_notify('job_opened') 只多一条 /worker/jobs.data；
+  // visibilityState 变 hidden 不加载、变回 visible 再多一条。另开一个同
+  // context 的标签页（共用 worker-1 的会话），用 init script 包一层
+  // EventSource 记录 open 次数——只有连上之后发的通知才会推到这条连接。
+  // 无头浏览器切标签不改 visibilityState，所以直接改属性并派发事件。
+  //
+  // 「不该加载」的计数不能动作后立刻读（request 事件异步送回，改坏了也可能
+  // 读到旧值）：每条都等后一个正向动作发出的请求到达再用 expect.poll 断言
+  // 总数恰好为 N。同一页面的 request 事件按发出顺序送达，后一个请求的事件
+  // 到了，之前多出来的请求事件一定已经在 dataRequests 里。后一个请求按记录
+  // 时刻认（晚于正向动作开始的时刻），不会被多出来的那条冒充。
+  test("worker-1 可抢列表：收到变化信号防抖后重新加载一次，切回前台再加载一次（#2194）", async () => {
+    const page = await workerPage!.context().newPage();
+    try {
+      await page.addInitScript(() => {
+        const w = window as unknown as {
+          __jobListOpens: number;
+          EventSource: typeof EventSource;
+        };
+        w.__jobListOpens = 0;
+        const Native = w.EventSource;
+        w.EventSource = class extends Native {
+          constructor(url: string | URL, init?: EventSourceInit) {
+            super(url, init);
+            this.addEventListener("open", () => {
+              w.__jobListOpens += 1;
+            });
+          }
+        };
+      });
+      const dataRequests: { url: string; at: number }[] = [];
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/worker/jobs.data") {
+          dataRequests.push({ url: request.url(), at: Date.now() });
+        }
+      });
+      // 等一条在 since 之后记录到的 .data 请求（正向动作发出的那条）。
+      const waitForDataSince = (since: number) =>
+        expect
+          .poll(() => dataRequests.filter((entry) => entry.at >= since).length)
+          .toBeGreaterThanOrEqual(1);
+
+      const [events] = await Promise.all([
+        page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === "/worker/job-list-events",
+        ),
+        page.goto("/worker/jobs"),
+      ]);
+      expect(events.status()).toBe(200);
+      expect(events.headers()["content-type"]).toContain("text/event-stream");
+      await expect(
+        page.locator(`a[href="/worker/jobs/${jobId}"]`),
+      ).toBeVisible();
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __jobListOpens: number }).__jobListOpens,
+          ),
+        )
+        .toBe(1);
+
+      // 1 秒内三次变化信号 → 防抖后恰好一条 .data；同时锁住首次 open 不触发
+      // 重新加载（否则总数是 2）。防抖那条最早在最后一次通知后 1 秒发出，
+      // 按「通知发完 + 半个防抖窗口」认它：首次 open 若误触发，那条在通知
+      // 之前就发了，认不成它。
+      for (let i = 0; i < 3; i += 1) {
+        await pool.query("select pg_notify('job_opened', 'e2e')");
+      }
+      await waitForDataSince(Date.now() + 500);
+      await expect.poll(() => dataRequests.length).toBe(1);
+
+      const setVisibility = (state: "hidden" | "visible") =>
+        page.evaluate((value) => {
+          Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            get: () => value,
+          });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, state);
+
+      // 变 hidden 不触发：之后再来一次变化信号，等它防抖后的那条到达，
+      // 总数恰好 2（hidden 若误触发是 3）。用防抖请求当同步点，hidden 误触
+      // 发的请求比它早 1 秒以上发出，不会被后来的重新加载取消掉。
+      await setVisibility("hidden");
+      await pool.query("select pg_notify('job_opened', 'e2e')");
+      await waitForDataSince(Date.now() + 500);
+      await expect.poll(() => dataRequests.length).toBe(2);
+
+      // 变回 visible 触发恰好一条。
+      const visibleSince = Date.now();
+      await setVisibility("visible");
+      await waitForDataSince(visibleSince);
+      await expect.poll(() => dataRequests.length).toBe(3);
+      await expect(
+        page.locator(`a[href="/worker/jobs/${jobId}"]`),
+      ).toBeVisible();
+    } finally {
+      await page.close();
+    }
   });
 
   // 大约距离（#1828，票面 Browser check）：worker-1 常驻 Ōtāhuhu，夹具单在
@@ -5482,6 +5700,11 @@ test.describe.serial("主链路", () => {
       await login(page, "+64210000005", "/operator/categories");
     }
     await expectPaymentMethodPageForbidden(page, "/requester/organizations");
+    // #2178：注册页同样 403（页面与 .data）。
+    await expectPaymentMethodPageForbidden(
+      page,
+      "/requester/organizations/new",
+    );
   });
 
   // #2013（票面 Browser check）：Operator「Worker」只读列表。operator-2

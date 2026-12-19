@@ -30,6 +30,7 @@ import { getServerContentTranslator } from "../translate/translator.server";
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { WorkerBanNotice } from "../worker/ban-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
+import { useJobListLive } from "../worker/use-job-list-live";
 import { Alert } from "../ui/alert";
 import { Briefcase } from "../ui/icons";
 import { Card, CardHeader, CardTitle } from "../ui/card";
@@ -206,6 +207,11 @@ export default function WorkerJobsPage() {
   const { lang, rows, profileIncomplete, sort, ban } = useLoaderData<
     typeof loader
   >();
+
+  // 实时更新（#2194，#1108 拆 4/5）：浏览器端连变化信号通道（#2192），
+  // 收到信号防抖后重跑列表 loader，数据仍由本 loader 判断谁能看到什么。
+  // hook 必须在下面的 rows.length === 0 提前 return 之前调用。
+  useJobListLive();
 
   // 资料未填全的引导（#1535）：按资料状态显示，不看列表是否为空——
   // 填全前即使列表有单（少见，资料决定可见性）也要提示。链接文字避开
