@@ -8335,6 +8335,121 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
   });
 
+  // #2179（人已拍板 2026-12-19）：成员名单只有管理员能读——普通 Member、
+  // 非成员 Requester、Worker / Operator、不存在的 org、形状非法的 id 都
+  // 是 403，不区分不存在与无权；读到的行只带角色与身份（显示名 + 完整
+  // 手机号），不带付款上限等字段。
+  it("listOrganizationMembers：只有管理员能读（403 一组），行带角色与身份", async () => {
+    const { repo, marketplace, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    // 名单要连用户资料一起读：管理员本人也得在用户表里（PG 有外键，
+    // 内存 fake 不拦，这里照真实顺序先建人再注册组织）。
+    await repo.createUser({
+      id: USERS.requester.id,
+      phone: USERS.requester.phone,
+      role: "requester",
+    });
+
+    // 组织不存在（形状合法的未知 orgId）与非法 id → 同为 403。
+    await expectStatus("组织不存在", 403, () =>
+      a.listOrganizationMembers(
+        "00000000-0000-0000-0000-000000000000",
+      ),
+    );
+    await expectStatus("id 形状非法", 403, () =>
+      a.listOrganizationMembers("a\u0000b"),
+    );
+
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+      displayName: "乙",
+    });
+    const workerUser = await repo.createUser({
+      id: "worker-9",
+      phone: "+64210000012",
+      role: "worker",
+    });
+    await a.addOrganizationMember(org.id, userB.phone);
+
+    const rows = await a.listOrganizationMembers(org.id);
+    expect(rows).toEqual([
+      {
+        userId: USERS.requester.id,
+        role: "admin",
+        displayName: USERS.requester.displayName,
+        phone: USERS.requester.phone,
+      },
+      {
+        userId: userB.id,
+        role: "member",
+        displayName: "乙",
+        phone: userB.phone,
+      },
+    ]);
+
+    // 普通 Member（非管理员）→ 403。
+    const b = commandsFor(userB, marketplace, organizations);
+    await expectStatus("非管理员读成员名单", 403, () =>
+      b.listOrganizationMembers(org.id),
+    );
+    // 非成员 Requester → 403。
+    const outsider = await repo.createUser({
+      id: "requester-9",
+      phone: "+64210000019",
+      role: "requester",
+    });
+    await expectStatus("非成员 Requester 读成员名单", 403, () =>
+      commandsFor(outsider, marketplace, organizations).listOrganizationMembers(
+        org.id,
+      ),
+    );
+    // Worker / Operator → 403（角色门禁在最前）。
+    await expectStatus("Worker 读成员名单", 403, () =>
+      commandsFor(workerUser, marketplace, organizations).listOrganizationMembers(
+        org.id,
+      ),
+    );
+    await expectStatus("Operator 读成员名单", 403, () =>
+      commandsFor(USERS.operator, marketplace, organizations).listOrganizationMembers(
+        org.id,
+      ),
+    );
+  });
+
+  // #2179：加成员的手机号按不可信处理——非字符串（含数组、Symbol）与
+  // 一切格式非法的输入都是同一个 404，不查用户表、成员数不变。
+  it("addOrganizationMember 的手机号是非字符串（含数组）时拒绝：404、成员数不变", async () => {
+    const { repo, marketplace, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const getByPhone = vi.spyOn(repo, "getUserByPhone");
+    const orgId = org.id;
+    for (const { label, value } of nonStrings) {
+      await expectStatus(`非字符串手机号（${label}）`, 404, () =>
+        a.addOrganizationMember(orgId, value),
+      );
+    }
+    expect(getByPhone).not.toHaveBeenCalled();
+    expect(await repo.listOrganizationMembers(orgId)).toHaveLength(1);
+    // 合法输入照常能加（上面的拒绝没有破坏正常路径）。
+    await a.addOrganizationMember(orgId, userB.phone);
+    expect(await repo.listOrganizationMembers(orgId)).toHaveLength(2);
+  });
+
   it("付款方式授权命令（#865，ADR 0010）：非法上限 / 目标是管理员 400、非管理员 403、非成员 404；成功路径设 → 改 → 撤销后读值生效", async () => {
     const { repo, a, b, userB, org } = await orgWithMemberB();
 
