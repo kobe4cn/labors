@@ -566,7 +566,9 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 东西。非字符串（键缺失、重复键或 File）按 required 处理。
   let badFaithReason: string | undefined;
   if (badFaithChecked) {
-    const parsed = parseBadFaithReasonField(singleString(form, "badFaithReason"));
+    const parsed = parseBadFaithReasonField(
+      singleString(form, "badFaithReason"),
+    );
     if ("error" in parsed) {
       return data(
         {

@@ -14,7 +14,10 @@ import {
   nonStrings,
   slashBackslash,
 } from "../test/malicious-inputs";
-import { badFaithReasonErrorKey, parseBadFaithReasonField } from "./bad-faith-reason";
+import {
+  badFaithReasonErrorKey,
+  parseBadFaithReasonField,
+} from "./bad-faith-reason";
 
 type ParseResult = { text?: string; error?: TextErrorCode };
 
@@ -34,11 +37,12 @@ describe("parseBadFaithReasonField × 恶意输入用例集", () => {
     },
   );
 
-  it.each(
-    controlChars.filter((c) => ["\t", "\n", "\r"].includes(c.value)),
-  )("单独的 $label：trim 后是空串，回 required", ({ value }) => {
-    expect(errorOf(value)).toBe("required");
-  });
+  it.each(controlChars.filter((c) => ["\t", "\n", "\r"].includes(c.value)))(
+    "单独的 $label：trim 后是空串，回 required",
+    ({ value }) => {
+      expect(errorOf(value)).toBe("required");
+    },
+  );
 
   it.each(emptyAndLong)("$label：required / tooLong", ({ value }) => {
     expect(errorOf(value)).toBe(value.trim() === "" ? "required" : "tooLong");
@@ -66,8 +70,9 @@ describe("parseBadFaithReasonField × 恶意输入用例集", () => {
     expect(errorOf("x".repeat(MAX_REJECTION_REASON_LENGTH + 1))).toBe(
       "tooLong",
     );
-    expect(parseBadFaithReasonField("x".repeat(MAX_REJECTION_REASON_LENGTH)))
-      .toEqual({ text: "x".repeat(MAX_REJECTION_REASON_LENGTH) });
+    expect(
+      parseBadFaithReasonField("x".repeat(MAX_REJECTION_REASON_LENGTH)),
+    ).toEqual({ text: "x".repeat(MAX_REJECTION_REASON_LENGTH) });
   });
 });
 
