@@ -269,10 +269,11 @@ describe("openPhasePushRule（advanceToNow 注入 dueRules）", () => {
       phone: "+64210000001",
       role: "requester",
     });
-    // 免打扰 21:00–23:00：首轮（21:00）命中，第二轮（22:05）已醒。
+    // 免打扰 21:00–22:00：首轮（21:00）命中，第二轮（22:05）已醒——
+    // 第二轮只能靠差集挡住 Favorite，不是免打扰碰巧挡下。
     const favorite = await workerWithProfile(repo, "+64210000002", {
       quietStart: "21:00",
-      quietEnd: "23:00",
+      quietEnd: "22:00",
     });
     const certified = await workerWithProfile(repo, "+64210000003");
     certifyWorker(repo, certified.id);
