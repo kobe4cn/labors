@@ -33,6 +33,7 @@ import {
 } from "../core/marketplace.server";
 import { readAppOrigin } from "../http.server";
 import { loadRequesterJobAccess } from "../requester/job-access";
+import { canPayTopUp } from "../core/payment-limit";
 import { Alert } from "../ui/alert";
 import { Card } from "../ui/card";
 import { Money } from "../ui/money";
@@ -182,7 +183,9 @@ function topUpPayableAtStatus(
  * 成员，ADR 0010），在读 Top-up 之前；之后每条不满足——参数重复、id 查
  * 不到（形状非法时 getTopUp 直接返回 undefined）、不属于这张 Job、不是
  * pending、Job 状态不让付（按 kind 分开判，见 topUpPayableAtStatus）、
- * 还没补 PI id——都抛同一个 404，不泄露
+ * 还没补 PI id、付这笔补付的权限不够（#2352，canPayTopUp：Variation
+ * 任何 Member 都能付，Price Change 的普通 Member 要有覆盖新总额的额度，
+ * admin 不限）——都抛同一个 404，不泄露
  * Top-up 是否存在（口径同首次付款分支，ADR 0007）。
  */
 async function loaderTopUp(
@@ -212,6 +215,13 @@ async function loaderTopUp(
     topUp.paymentIntentId === undefined ||
     !topUpPayableAtStatus(topUp.kind, job.status)
   ) {
+    throw data(null, { status: 404 });
+  }
+  // 付款权限（#2352，ADR 0010 与 #2172 人的决定）：没被授予额度或额度
+  // 不够的普通 Member 付不了 Price Change 补付，同一个 404。放在 stale
+  // 判断之前——stale 的补付 canPayTopUp 同样按 newPrice 判，没权限的人
+  // 不能从 stale 提示探出补付存在；也在调网关之前，不下发付款要素。
+  if (!canPayTopUp(access.member, topUp, job)) {
     throw data(null, { status: 404 });
   }
   const shown = {
