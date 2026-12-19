@@ -2236,7 +2236,13 @@ test.describe.serial("主链路", () => {
       await expect(row.locator("[data-organization-role]")).toHaveText(
         "Member",
       );
-      await expect(row.getByRole("link")).toHaveCount(0);
+      // #2182 起 Member 行也有「Jobs」链接（全员可见），付款方式链接仍只给
+      // 管理员：该行只有 Jobs 这一个链接。
+      await expect(row.getByRole("link")).toHaveCount(1);
+      await expect(row.getByRole("link", { name: "Jobs" })).toHaveAttribute(
+        "href",
+        `/requester/organizations/${organization.id}/jobs`,
+      );
       await expect(
         page.getByRole("link", { name: "Payment method" }),
       ).toHaveCount(0);
@@ -3707,6 +3713,99 @@ test.describe.serial("主链路", () => {
       workerPage!,
       "/requester/organizations/new",
     );
+  });
+
+  // #2182（票面 Browser check）：Organization 名下 Job 列表页。新建一个
+  // Organization（requester-1 管理员）再加一个 Member（手机号 …2182 整场
+  // 唯一）：组织下还没单时显示空状态；以组织名义发一张单、Member 个人名下
+  // 发一张、Demo Organization Ltd 名下发一张后，Member 从「我的
+  // Organization」点该行的「Jobs」进 /requester/organizations/<id>/jobs，
+  // 本组织那一行存在且唯一（标题链到详情页、带状态徽章与价格），另外两张
+  // 不出现；点标题进 /requester/jobs/<jobId>。最后 worker-1（上面已登录、
+  // 已切回英文）访问页面与 .data 都是 403。
+  test("Organization Job 列表：Member 从列表页进入只看到本组织的单，空状态，worker-1 403（#2182）", async ({
+    browser,
+  }) => {
+    const member = await repo.createUser({
+      phone: "+64210002182",
+      role: "requester",
+    });
+    const organization = await seedE2eOrganization("E2E Org Jobs Ltd");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const jobsPath = `/requester/organizations/${organization.id}/jobs`;
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210002182", jobsPath);
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Organization jobs" }),
+      ).toBeVisible();
+      await expect(
+        page.getByText("No jobs in this Organization yet"),
+      ).toBeVisible();
+      await expect(page.locator("table")).toHaveCount(0);
+
+      const orgJob = await publishE2eJob(
+        organization.id,
+        "E2E org jobs list job",
+      );
+      const personalJob = await publishE2eJob(
+        member.id,
+        "E2E org jobs personal job",
+      );
+      const demoOrg = await demoOrganization();
+      const otherOrgJob = await publishE2eJob(
+        demoOrg.id,
+        "E2E org jobs other org job",
+      );
+
+      await page.goto("/requester/organizations");
+      const orgRow = page
+        .locator("[data-organization-row]")
+        .filter({ hasText: "E2E Org Jobs Ltd" });
+      await expect(orgRow).toHaveCount(1);
+      await orgRow.getByRole("link", { name: "Jobs" }).click();
+      await expect(page).toHaveURL(new RegExp(`${jobsPath}$`));
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Organization jobs" }),
+      ).toBeVisible();
+
+      const orgLink = page.locator(`a[href="/requester/jobs/${orgJob.id}"]`);
+      await expect(orgLink).toHaveCount(1);
+      await expect(orgLink).toHaveText("E2E org jobs list job");
+      const row = page.getByRole("row").filter({ has: orgLink });
+      await expect(
+        row.getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      await expect(row.getByText("NZ$120.00", { exact: true })).toBeVisible();
+      await expect(row.getByText("NZ$6.30", { exact: true })).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(1);
+      await expect(
+        page.locator(`a[href="/requester/jobs/${personalJob.id}"]`),
+      ).toHaveCount(0);
+      await expect(
+        page.locator(`a[href="/requester/jobs/${otherOrgJob.id}"]`),
+      ).toHaveCount(0);
+
+      await orgLink.click();
+      await expect(page).toHaveURL(new RegExp(`/requester/jobs/${orgJob.id}$`));
+      await expect(
+        page
+          .getByRole("heading", { level: 1 })
+          .getByText("E2E org jobs list job"),
+      ).toBeVisible();
+    } finally {
+      await context.close();
+    }
+
+    await expectPaymentMethodPageForbidden(workerPage!, jobsPath);
   });
 
   // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
