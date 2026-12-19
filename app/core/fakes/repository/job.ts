@@ -5,6 +5,8 @@ import type { Cents } from "../../money";
 import { isPlausibleId } from "../../ids";
 import {
   CategoryNotFoundError,
+  JOB_PHOTO_LIMIT,
+  JobPhotosAlreadySavedError,
   JobSubmissionDuplicateError,
   PaymentIntentConflictError,
   TopUpPaymentIntentConflictError,
@@ -164,6 +166,10 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   private readonly pendingVariations = new Map<string, string>();
   /** 提交令牌 → jobId（#1432）：对应 PG 的 jobs_submission_token_unique。 */
   private readonly submissionTokens = new Map<string, string>();
+  // Job 照片（#2264）：jobId → 按 position 排好的 ref；另存 ref → jobId
+  // 的反查（对应 PG 的 ref 唯一索引）。
+  private readonly jobPhotoRefs = new Map<string, readonly string[]>();
+  private readonly jobIdByPhotoRef = new Map<string, string>();
 
   async saveJob(job: NewJob): Promise<Job> {
     // 与 PG 的外键 jobs_category_id_categories_id_fk 对齐：categoryId
@@ -222,6 +228,44 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       this.submissionTokens.set(payment.submissionToken, saved.id);
     }
     return copyJob(saved);
+  }
+
+  async saveJobPhotoRefs(
+    jobId: string,
+    refs: readonly string[],
+  ): Promise<void> {
+    // 检查与写入之间不能 await（同 saveJobAwaitingPayment）：并发的第二
+    // 次写入必须看到第一次的结果。全部检查完才写，失败时一条都不留
+    // （对齐 PG 一条批量 insert 整体回滚）。
+    if (refs.length === 0) return;
+    if (refs.length > JOB_PHOTO_LIMIT) {
+      throw new Error(`saveJobPhotoRefs: more than ${JOB_PHOTO_LIMIT} photos`);
+    }
+    if (!this.jobs.has(jobId)) {
+      throw new Error(`saveJobPhotoRefs: job not found: ${jobId}`);
+    }
+    if (this.jobPhotoRefs.has(jobId)) {
+      throw new JobPhotosAlreadySavedError(jobId);
+    }
+    const unique = new Set(refs);
+    if (unique.size !== refs.length) {
+      throw new Error("saveJobPhotoRefs: duplicate ref in batch");
+    }
+    for (const ref of refs) {
+      if (this.jobIdByPhotoRef.has(ref)) {
+        throw new Error(`saveJobPhotoRefs: ref already used: ${ref}`);
+      }
+    }
+    this.jobPhotoRefs.set(jobId, [...refs]);
+    for (const ref of refs) this.jobIdByPhotoRef.set(ref, jobId);
+  }
+
+  async listJobPhotoRefs(jobId: string): Promise<string[]> {
+    return [...(this.jobPhotoRefs.get(jobId) ?? [])];
+  }
+
+  async findJobIdByPhotoRef(ref: string): Promise<string | undefined> {
+    return this.jobIdByPhotoRef.get(ref);
   }
 
   async findJobBySubmissionToken(token: string): Promise<Job | undefined> {
