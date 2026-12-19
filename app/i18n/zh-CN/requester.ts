@@ -196,6 +196,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.review.outOfAreaBody": "工人可能看不到这一单。",
   "requester.jobDetail.metaTitle": "工单详情 · Labors",
   "requester.jobDetail.descriptionTitle": "工单描述",
+  "requester.jobDetail.photosTitle": "照片",
+  "requester.jobDetail.photoAlt": "工单照片",
   "requester.jobDetail.backToList": "返回我的工单",
   // Organization 名义的单在页头显示归属组织（#767 拆 2+3）：按术语表
   // Organization 当专有词（写法同 zh-CN/operator-job-detail.ts）。

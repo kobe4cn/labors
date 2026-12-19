@@ -11,7 +11,7 @@ import RequesterJobDetailPage from "./requester.jobs.$jobId";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 import type { WarrantyClaimStatus } from "../core/warranty-claim";
-import { linkHrefsByName } from "../test/markup";
+import { headingTagsByName, linkHrefsByName } from "../test/markup";
 
 /** 退款卡下发数据（#1875）：每行按网关结果拆 Refunded / Refund
  *  processing 两格，只有金额、没有网关原始记录。 */
@@ -30,6 +30,9 @@ const DETAIL_BASE = {
   // 描述显示译文，原文收进「查看原文」。
   translatedTitle: undefined as string | undefined,
   translatedDescription: undefined as string | undefined,
+  // #2266 loader 新增：Job 发布照片的地址（按 listJobPhotoRefs 顺序）；
+  // 默认没有照片（照片区块不渲染），要照片的用例自己带值。
+  photoSrcs: [] as string[],
   status: "open" as BadgeStatus,
   // 送货类 Job：checkedIn 的徽章换取货文案（#958 拆 3）。
   isDelivery: false,
@@ -654,6 +657,63 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
 // #1529 聊天入口 2/3：页头操作区的「聊天」链接，排在「返回我的工单」
 // 前面（写法同 Worker 的 Assignment 详情页，#1528）。地址由 loader 下发
 // （chatHref）：有未放弃的 Assignment 才有值，没有就是 null、不渲染。
+describe("/requester/jobs/:jobId 渲染：Job 发布照片（#2266）", () => {
+  const SRCS = [
+    "/photos/9b2c1e4a-0000-4000-8000-000000000003",
+    "/photos/1a2b3c4d-0000-4000-8000-000000000001",
+  ];
+  const COPY = {
+    en: { description: "Description", title: "Photos", alt: "Job photo" },
+    "zh-CN": { description: "工单描述", title: "照片", alt: "工单照片" },
+  } as const;
+
+  /** 页面上所有 <img> 的 [src, alt]，按出现顺序。 */
+  function images(html: string): string[][] {
+    return [...html.matchAll(/<img\b[^>]*>/g)].map((m) => [
+      /src="([^"]*)"/.exec(m[0])?.[1] ?? "",
+      /alt="([^"]*)"/.exec(m[0])?.[1] ?? "",
+    ]);
+  }
+
+  it.each(["en", "zh-CN"] as const)(
+    "%s：有照片时照片区块标题唯一，区块里按顺序是每张照片的 <img>（src、带序号的 alt），排在描述卡之后",
+    (lang) => {
+      const copy = COPY[lang];
+      const html = renderDetail({ ...DETAIL, photoSrcs: SRCS }, lang);
+
+      expect(headingTagsByName(html, 2, copy.title)).toHaveLength(1);
+      const cards = cardContents(html);
+      const photoCards = cards.filter(
+        (card) => headingTagsByName(card, 2, copy.title).length === 1,
+      );
+      expect(photoCards).toHaveLength(1);
+      expect(images(photoCards[0]!)).toEqual([
+        [SRCS[0], `${copy.alt} 1`],
+        [SRCS[1], `${copy.alt} 2`],
+      ]);
+      // 整页也只有这两张（没有水印层之类的额外 <img>）。
+      expect(images(html)).toHaveLength(2);
+      expect(
+        cards.findIndex(
+          (card) => headingTagsByName(card, 2, copy.description).length === 1,
+        ),
+      ).toBeLessThan(cards.indexOf(photoCards[0]!));
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "%s：没有照片时描述卡在，照片区块标题和 <img> 都不渲染",
+    (lang) => {
+      const copy = COPY[lang];
+      const html = renderDetail({ ...DETAIL, photoSrcs: [] }, lang);
+
+      expect(headingTagsByName(html, 2, copy.description)).toHaveLength(1);
+      expect(headingTagsByName(html, 2, copy.title)).toEqual([]);
+      expect(images(html)).toEqual([]);
+    },
+  );
+});
+
 describe("/requester/jobs/:jobId 渲染：聊天入口（#1529）", () => {
   const BACK_LABEL = {
     en: "Back to my jobs",
