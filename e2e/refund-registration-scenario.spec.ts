@@ -24,6 +24,7 @@ import {
   publishE2eJob,
 } from "./support/flow";
 import { registerStubRefund, stubRequests } from "./support/external-api-stub";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
 
@@ -354,7 +355,7 @@ test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 
   await expect(ddAfter(dialog, "Remaining")).toHaveText(nzd(priceEntry.amount));
   await confirm.click();
   const mismatch = page.getByText(
-    "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.",
+    "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.",
     { exact: true },
   );
   await expect(mismatch).toHaveCount(1);
@@ -418,4 +419,171 @@ test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 
     ]),
   );
   expect(parts).toHaveLength(2);
+
+  // #2320：没有待登记分录的 Job（付款后未取消，账本里没有退款分录），
+  // 登记页空状态说明按「登记完」口径——原路径有网关记录、拆分登满都算。
+  const settled = await publishE2eJob(
+    "requester-1",
+    "E2E refund registration empty job",
+  );
+  await page.goto(`/operator/jobs/${settled.id}/refunds`);
+  await expect(page.getByText("No refund entries to register")).toHaveCount(1);
+  await expect(
+    page.getByText(
+      "Every refund entry of this job has been registered in full.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(page.getByText("already has a gateway record")).toHaveCount(0);
+
+  // zh-CN 顶部说明：普通分录那句不含「完全」，拆分口径写明「登记时该笔
+  // 付款还能退的金额」；空状态说明同步。看完切回 en。
+  await switchLang(page, "zh-CN", `/operator/jobs/${settled.id}/refunds`);
+  const zhHint = page.getByText(
+    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额必须与分录金额相等。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+    { exact: true },
+  );
+  await expect(zhHint).toHaveCount(1);
+  await expect(zhHint).toBeVisible();
+  await expect(zhHint).not.toContainText("完全");
+  await expect(
+    page.getByText("本工单的每条退款分录都已登记完。", { exact: true }),
+  ).toBeVisible();
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2320-empty-desktop-zh-CN.png",
+  );
+  await switchLang(page, "en", `/operator/jobs/${settled.id}/refunds`);
+  await expect(page.getByText("No refund entries to register")).toHaveCount(1);
+});
+
+// #2321：行按钮禁用与换选不带旧错误的号段 +64210000240 起。
+const SCENARIO_FINANCE_OPERATOR_PHONE = "+64210000240";
+
+test("行按钮只随登记表单的提交状态禁用，换选后新表单不带上一条的错误（#2321）", async ({
+  page,
+}) => {
+  // 原路径（整单取消、无 Top-up）：金额不符走 amountMismatch，不是拆分
+  // 口径的 amountMismatchSplit。
+  const job = await publishE2eJob(
+    "requester-1",
+    "E2E refund registration 2321 job",
+  );
+  await cancelE2eJob("requester-1", job.id);
+  const paymentIntent = await paidIntentOf(job.id);
+  const priceEntry = await refundEntryOf(job.id, "Refund Secured Amount");
+
+  // 金额差 1 分、挂在首次付款上、已成功：登记页的其他核对（存在、已
+  // 成功、属于首次付款）都过，只卡金额相等这一条。
+  const refundId = `re_e2e_2321_${Date.now().toString(36)}`;
+  const reason = "Refunded manually, one cent short of the entry amount";
+  await registerStubRefund({
+    id: refundId,
+    paymentIntent,
+    amount: priceEntry.amount - 1,
+    status: "succeeded",
+  });
+
+  await repo.createUser({
+    id: "operator-2321-finance",
+    phone: SCENARIO_FINANCE_OPERATOR_PHONE,
+    role: "operator",
+    operatorPermission: "finance",
+  });
+
+  // 入口：财务 Operator 从 Job 详情页的「登记网关外退款」进登记页。
+  await login(page, SCENARIO_FINANCE_OPERATOR_PHONE, `/operator/jobs/${job.id}`);
+  const entryLink = page.getByRole("link", {
+    name: "Register external refunds",
+  });
+  await expect(entryLink).toHaveCount(1);
+  await entryLink.click();
+  await expect(page).toHaveURL(new RegExp(`/operator/jobs/${job.id}/refunds$`));
+  const priceRow = await entryRow(page, "Job price");
+  const feeRow = await entryRow(page, "Service Fee");
+
+  const refundIdInput = page.getByLabel("Stripe refund id", { exact: true });
+  const reasonInput = page.getByLabel("Reason", { exact: true });
+  // shell 里还有语言切换、登出的 form，登记表单按「带退款号输入框」
+  // 从页面所有 form 里挑出来，唯一性断言也落在它身上。
+  const registrationForm = page.locator("form").filter({
+    has: page.getByLabel("Stripe refund id", { exact: true }),
+  });
+  const formSubmit = registrationForm.getByRole("button", {
+    name: "Register refund",
+  });
+  const dialogConfirm = page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Confirm registration" });
+  const mismatch = page.getByText(
+    "The refund amount must equal the selected entry amount exactly.",
+    { exact: true },
+  );
+
+  // 选工单价格行，提交金额不符的退款号，确认后表单里出现 amountMismatch
+  // 完整文案（不是拆分口径那句）。
+  await priceRow.getByRole("button", { name: "Register refund" }).click();
+  await refundIdInput.fill(refundId);
+  await reasonInput.fill(reason);
+  await formSubmit.click();
+  await expect(dialogConfirm).toBeVisible();
+  // 扣住这次登记请求，锁住「提交进行中行按钮禁用」的接线（#2332 代理
+  // 验收补充）：表单上报 submitting 后两行行按钮都禁用，放行后再恢复。
+  let releaseSubmission!: () => void;
+  const submissionHeld = new Promise<void>((resolve) => {
+    releaseSubmission = resolve;
+  });
+  const refundsRoute = `**/operator/jobs/${job.id}/refunds*`;
+  await page.route(refundsRoute, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await submissionHeld;
+    await route.fallback();
+  });
+  await dialogConfirm.click();
+  await expect(
+    priceRow.getByRole("button", { name: "Register refund" }),
+  ).toBeDisabled();
+  await expect(
+    feeRow.getByRole("button", { name: "Register refund" }),
+  ).toBeDisabled();
+  releaseSubmission();
+  await expect(mismatch).toHaveCount(1);
+  await page.unroute(refundsRoute);
+  await expect(mismatch).toBeVisible();
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2321-mismatch-desktop-en.png",
+  );
+
+  // 提交结束（失败也算结束）后，表单提交按钮和两行的「登记退款」行
+  // 按钮都恢复可点。
+  await expect(formSubmit).toBeEnabled();
+  await expect(
+    priceRow.getByRole("button", { name: "Register refund" }),
+  ).toBeEnabled();
+  await expect(
+    feeRow.getByRole("button", { name: "Register refund" }),
+  ).toBeEnabled();
+
+  // 换选平台服务费行：新表单恰好一个，上一条提交失败的错误不出现，
+  // 退款号与原因都是空的（匿名 fetcher 随 key 换人重新挂载）。
+  await expect(
+    page.getByRole("heading", { name: "Register an external refund" }),
+  ).toHaveCount(1);
+  await feeRow.getByRole("button", { name: "Register refund" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Register an external refund" }),
+  ).toHaveCount(1);
+  await expect(registrationForm).toHaveCount(1);
+  await expect(mismatch).toHaveCount(0);
+  await expect(refundIdInput).toHaveValue("");
+  await expect(reasonInput).toHaveValue("");
+
+  // 表单开着但没提交时行按钮保持可点：busy 只随提交状态，不随选中。
+  await expect(
+    priceRow.getByRole("button", { name: "Register refund" }),
+  ).toBeEnabled();
+  await expect(
+    feeRow.getByRole("button", { name: "Register refund" }),
+  ).toBeEnabled();
 });

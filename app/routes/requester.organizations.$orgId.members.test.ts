@@ -1020,7 +1020,7 @@ describe("/requester/organizations/:orgId/members：付款上限的显示与表�
     expect(member).not.toContain("revokeLimit");
   });
 
-  it("提示：设置 / 撤销成功、上限非法、操作失败各有文案", async () => {
+  it("提示：设置 / 撤销成功、上限非法、管理员不受限、操作失败各有文案", async () => {
     const { loader, commitLogin } = await loadRoute();
     const org = await seedOrgActors();
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -1035,6 +1035,13 @@ describe("/requester/organizations/:orgId/members：付款上限的显示与表�
     expect(renderPage(org.id, hydration, { limitInvalid: true })).toContain(
       ">Enter an amount in NZD between NZ$0.01 and NZ$2,000,000.00, with at most 2 decimal places</div>",
     );
+    // 撤销目标是管理员时不走金额格式文案（#2316 代理验收）：完整固定
+    // 文案断言，与 limitInvalid 那句互不包含。
+    const adminNotice = renderPage(org.id, hydration, { limitAdmin: true });
+    expect(adminNotice).toContain(
+      ">Admins are not subject to a payment limit</div>",
+    );
+    expect(adminNotice).not.toContain(">Enter an amount in NZD");
     expect(renderPage(org.id, hydration, { limitFailed: true })).toContain(
       ">Couldn&#x27;t update this member&#x27;s payment limit.</div>",
     );
@@ -1157,11 +1164,19 @@ describe("/requester/organizations/:orgId/members action：设置与撤销付款
   });
 
   it.each([
-    { label: "设置", form: () => setLimitForm("requester-1", "500") },
-    { label: "撤销", form: () => revokeLimitForm("requester-1") },
+    {
+      label: "设置",
+      form: () => setLimitForm("requester-1", "500"),
+      expected: { limitInvalid: true },
+    },
+    {
+      label: "撤销",
+      form: () => revokeLimitForm("requester-1"),
+      expected: { limitAdmin: true },
+    },
   ])(
-    "对管理员 $label 上限：400 limitInvalid，管理员仍没有上限键",
-    async ({ form }) => {
+    "对管理员 $label 上限：400，管理员仍没有上限键（#2316 代理验收：撤销回 limitAdmin 不是金额格式）",
+    async ({ form, expected }) => {
       const { action, commitLogin } = await loadRoute();
       const org = await seedOrgActors();
       const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -1169,7 +1184,7 @@ describe("/requester/organizations/:orgId/members action：设置与撤销付款
       const result = dataOf(await action(actionArgs(org.id, form(), { cookie })));
 
       expect(result.init?.status).toBe(400);
-      expect(result.data).toEqual({ limitInvalid: true });
+      expect(result.data).toEqual(expected);
       expect(await limitOf(org.id, "requester-1")).toBeUndefined();
     },
   );

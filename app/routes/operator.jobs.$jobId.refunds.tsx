@@ -15,7 +15,6 @@ import {
   data,
   Link,
   useFetcher,
-  useFetchers,
   useLoaderData,
 } from "react-router";
 import type { Route } from "./+types/operator.jobs.$jobId.refunds";
@@ -292,6 +291,42 @@ export function formErrorMessage(
   }
 }
 
+/** 提交结果（服务端校验失败）的三处错误文案：退款号字段、原因字段、
+ * 表单级，各按 result.field 落位，amountMismatch 按 path 选口径（#2309）。
+ * 抽成导出纯函数：仓库没有 jsdom，RegistrationForm 里的 useFetcher 没法
+ * 静态渲染，组件层直接断言「文案按所选分录 path 选择」这件事。 */
+export function registrationFormErrors(
+  result: RefundRegistrationFormResult | undefined,
+  path: EntryRow["path"],
+  lang: "en" | "zh-CN",
+): {
+  refundIdError: string | undefined;
+  reasonError: string | undefined;
+  formError: string | undefined;
+} {
+  if (result === undefined) {
+    return {
+      refundIdError: undefined,
+      reasonError: undefined,
+      formError: undefined,
+    };
+  }
+  return {
+    refundIdError:
+      result.field === "refundId"
+        ? formErrorMessage(lang, result.error, path)
+        : undefined,
+    reasonError:
+      result.field === "reason"
+        ? reasonErrorMessage(lang, result.error)
+        : undefined,
+    formError:
+      result.field === undefined
+        ? formErrorMessage(lang, result.error, path)
+        : undefined,
+  };
+}
+
 /** 一条待登记分录：时间展示串在服务端拼好，金额仍是 cents。source 是
  * 分录的出资来源（工单价格 / 平台服务费），摘要按它显示本地化标签。 */
 export type EntryRow = {
@@ -330,6 +365,27 @@ function SplitAmounts({ entry, lang }: { entry: EntryRow; lang: "en" | "zh-CN" }
   );
 }
 
+/** 表单里的分录摘要一行：来源标签、金额，拆分路径附已登记 / 剩余
+ * （#2309，复用表格金额格的 SplitAmounts）。抽成导出的展示组件：静态
+ * 渲染测试能直接断言「已登记 / 剩余只在拆分分录出现」这件事。 */
+export function RegistrationFormSummary({
+  entry,
+  lang,
+}: {
+  entry: EntryRow;
+  lang: "en" | "zh-CN";
+}) {
+  return (
+    <div className="flex items-baseline justify-between gap-4 text-sm">
+      <span className="min-w-0">{sourceLabel(entry.source, lang)}</span>
+      <span className="shrink-0 text-right tabular-nums">
+        <Money cents={entry.amount} lang={lang} />
+        <SplitAmounts entry={entry} lang={lang} />
+      </span>
+    </div>
+  );
+}
+
 /** 分录摘要的本地化标签：SECURED: 出资是工单价格、FEE 出资是平台服务费
  * （判定在 Repository 的 refundEntrySource，#2196）。表格、表单摘要与
  * 确认框都用这一个来源，不显示账本 memo 原文。 */
@@ -351,14 +407,17 @@ function RegistrationForm({
   entry,
   lang,
   onDone,
+  onSubmittingChange,
 }: {
   entry: EntryRow;
   lang: "en" | "zh-CN";
   onDone: () => void;
+  onSubmittingChange: (submitting: boolean) => void;
 }) {
   // 不带 key 的匿名 fetcher：每换一条分录挂载的都是全新实例，上一条
   // 提交失败留下的错误提示不会带进新表单（named fetcher 的 data 会跨
-  // 卸载存活，会把 A 条的错误显示在 B 条的表单上）。
+  // 卸载存活，会把 A 条的错误显示在 B 条的表单上）。提交状态经
+  // onSubmittingChange 上报父组件（行按钮禁用只看它，#2321）。
   const fetcher = useFetcher<typeof action>();
   // 确认框里暂存的退款号与原因；null 关闭确认框。
   const [draft, setDraft] = useState<{
@@ -371,19 +430,9 @@ function RegistrationForm({
   >(undefined);
   const submitting = fetcher.state !== "idle";
   const result = formResultOf(fetcher.data);
-  const refundIdError =
-    result !== undefined && result.field === "refundId"
-      ? formErrorMessage(lang, result.error, entry.path)
-      : undefined;
-  const serverReasonError =
-    result !== undefined && result.field === "reason"
-      ? reasonErrorMessage(lang, result.error)
-      : undefined;
+  const { refundIdError, reasonError: serverReasonError, formError } =
+    registrationFormErrors(result, entry.path, lang);
   const reasonError = serverReasonError ?? clientReasonError;
-  const formError =
-    result !== undefined && result.field === undefined
-      ? formErrorMessage(lang, result.error, entry.path)
-      : undefined;
   // fetcher.data 初始为 undefined，成功是 null：idle + null 即成功。
   // 成功后 loader 重验证：原路径这条分录从列表里消失；拆分路径没登满时
   // 还在列表里，但父组件照样关掉表单（#2309）——selected 是提交前的快照，
@@ -393,6 +442,13 @@ function RegistrationForm({
       onDone();
     }
   }, [fetcher.state, fetcher.data, onDone]);
+  // 行按钮的禁用只跟表单自己的提交状态走（#2321）：提交结束（成功或
+  // 失败）报回 false，行按钮恢复可点；cleanup 也报 false，提交途中表单
+  // 卸载（换选 / 登记成功收卡）不把父组件卡在禁用。
+  useEffect(() => {
+    onSubmittingChange(fetcher.state !== "idle");
+    return () => onSubmittingChange(false);
+  }, [fetcher.state, onSubmittingChange]);
 
   function handleFirstSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -422,13 +478,7 @@ function RegistrationForm({
       >
         <input type="hidden" name="ledgerEntryId" value={entry.id} />
         {formError ? <Alert tone="destructive">{formError}</Alert> : null}
-        <div className="flex items-baseline justify-between gap-4 text-sm">
-          <span className="min-w-0">{sourceLabel(entry.source, lang)}</span>
-          <span className="shrink-0 text-right tabular-nums">
-            <Money cents={entry.amount} lang={lang} />
-            <SplitAmounts entry={entry} lang={lang} />
-          </span>
-        </div>
+        <RegistrationFormSummary entry={entry} lang={lang} />
         <Field
           label={t(lang, "operator.refundRegistration.form.refundId")}
           error={refundIdError}
@@ -658,11 +708,11 @@ export default function OperatorRefundRegistrationPage() {
   // 登记成功提示（分录列表已因 loader 重验证少一条）。
   const [registered, setRegistered] = useState(false);
   // 登记提交是否进行中：提交期间表格各行的「登记退款」按钮全部禁用
-  // （#2196）。本页（含 shell）只有登记表单一个 fetcher，所以
-  // useFetchers() 看到的就是它；表单是匿名 fetcher，实例随 selected
-  // 换人重新挂载，busy 期间行按钮禁用、表单卡片也没有关闭入口，提交
-  // 途中表单不会卸载，父组件读到的进行中状态不会中途丢。
-  const busy = useFetchers().some((fetcher) => fetcher.state !== "idle");
+  // （#2196）。状态只来自登记表单自己的上报（#2321）：以后页面或
+  // shell 加了别的 fetcher，它非 idle 时行按钮也不会连带禁用；busy
+  // 期间行按钮禁用、表单卡片也没有关闭入口，提交途中表单不会卸载，
+  // 表单上报的进行中状态不会中途丢。
+  const [busy, setBusy] = useState(false);
 
   return (
     <div className="flex flex-col gap-6">
@@ -719,6 +769,7 @@ export default function OperatorRefundRegistrationPage() {
               key={selected.id}
               entry={selected}
               lang={lang}
+              onSubmittingChange={setBusy}
               onDone={() => {
                 setSelected(null);
                 setRegistered(true);
