@@ -1,6 +1,7 @@
 // 数据表基础版（MASTER.md 第 7 节，Operator 页为主）：外层 overflow-auto 容器、
-// 表头 sticky、数字列右对齐 + tabular-nums、行 hover、空数据渲染一行全宽空态。
-// 分页与手机宽度转卡片列表留给后续按需扩展。文案由调用方传入，组件不 import 字典。
+// 表头 sticky、数字列右对齐 + tabular-nums、行 hover、空数据渲染一行全宽空态、
+// 窄屏横向滚动时首列固定（#1623）。
+// 分页留给后续按需扩展。文案由调用方传入，组件不 import 字典。
 export type DataTableColumn<T> = {
   key: string;
   header: React.ReactNode;
@@ -36,7 +37,7 @@ export function DataTable<T>({
       <table className="w-full text-sm">
         <thead>
           <tr>
-            {columns.map((column) => (
+            {columns.map((column, index) => (
               <th
                 key={column.key}
                 // sticky 放在 th 上：Chrome 不支持 thead/tr 的 position: sticky。
@@ -44,7 +45,9 @@ export function DataTable<T>({
                 // 侧栏的 <1024 区间）表头不折成一字一行，溢出交给外层
                 // overflow-auto 容器横滚（#814）；宽屏保持可折行——无条件
                 // nowrap 会让表比宽屏容器还宽（tiers 在 1280 溢出 55px）。
-                className={`sticky top-0 bg-muted px-3 py-2 text-left font-semibold max-lg:whitespace-nowrap ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
+                // 首列再加 left-0 横向固定（#1623）：z-20 压住其他 sticky 表头
+                // （z-10）和横滚过来的首列数据格（z-[1]），角落重叠时表头在上。
+                className={`sticky top-0 bg-muted px-3 py-2 text-left font-semibold max-lg:whitespace-nowrap ${index === 0 ? "left-0 z-20" : "z-10"} ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
               >
                 {column.header}
               </th>
@@ -65,7 +68,7 @@ export function DataTable<T>({
             rows.map((row) => (
               <tr
                 key={getRowKey(row)}
-                className={`border-t border-border hover:bg-muted${onRowClick ? " cursor-pointer" : ""}`}
+                className={`group border-t border-border hover:bg-muted${onRowClick ? " cursor-pointer" : ""}`}
                 tabIndex={onRowClick ? 0 : undefined}
                 onClick={onRowClick ? () => onRowClick(row) : undefined}
                 onKeyDown={
@@ -85,10 +88,13 @@ export function DataTable<T>({
                     : undefined
                 }
               >
-                {columns.map((column) => (
+                {columns.map((column, index) => (
                   <td
                     key={column.key}
-                    className={`px-3 py-2 ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
+                    // 首列随横滚固定（#1623）：bg-background 与外壳 main、Drawer
+                    // 一致，宽屏下看不出差别，滚动时盖住后面的列；不透明底会盖住
+                    // 行的 hover 色，所以再用 group-hover:bg-muted 跟着行变色。
+                    className={`px-3 py-2 ${index === 0 ? "sticky left-0 z-[1] bg-background group-hover:bg-muted" : ""} ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
                   >
                     {column.render(row)}
                   </td>
