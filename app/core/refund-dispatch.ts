@@ -159,10 +159,28 @@ export function refundDispatchRule(deps: {
     const recordedReferences = new Set(
       [...gatewayRefunds, ...gatewayRefundParts].map((record) => record.reference),
     );
+    const gatewayRefundEvents = await deps.repo.listGatewayRefundEvents();
     const refundedByIntent = computeRefundedByIntent(
       [...gatewayRefunds, ...gatewayRefundParts],
-      await deps.repo.listGatewayRefundEvents(),
+      gatewayRefundEvents,
       (refundId) => recordedReferences.has(refundId),
+    );
+    // 已作为 external 事件落库的网关外退款号，都不当补落 reference 的候
+    // 选（#2302 代理验收）：
+    // - 状态有效的已计入账上已退，核对一致时在「账上已退」那一侧，不可
+    //   能是凑出「这次要退的」那笔钱；取它会让下一轮按 reference 把它的
+    //   事件也排除，账上已退少算一笔。
+    // - 已 failed / canceled 的（网关列表上同一笔通常也不是有效状态，已
+    //   被候选条件挡下；两边不一致时由这里挡）：取它会被 refund-ledger
+    //   当「失败的落库退款」减掉，同样少算。
+    // 拆分路径的 source.refunded 比这里早读一次事件：两次读之间刚落库的
+    // external 事件会被这里排除而 source.refunded 没计它，结果落占位、
+    // 下一轮多算一笔——方向是多算（最多被封顶写差额），不会多退，和占
+    // 位的口径偏差同类；反过来先读事件会变成少算。
+    const countedExternalRefundIds = new Set(
+      gatewayRefundEvents
+        .filter((event) => event.origin === "external")
+        .map((event) => event.refundId),
     );
     // 本轮两条路径已经退出去的金额，按 PaymentIntent 累加，网关一成功
     // 就先记。同一笔 PI 在同一轮可以被两条路径都退到：按分录筛来源之
@@ -314,10 +332,38 @@ export function refundDispatchRule(deps: {
       }
       // 一致：网关已退的就是账上已退加这次要退的，当作本轮退完。
       // reference 优先用上面找到的自家有效退款——同一条分录拆分到同一
-      // PI 只有一份；查不到（合计里有网关外退款、没有 metadata）用
-      // reconciled:<PI> 占位，处理的人凭前缀能看出这条记录来自对账而非
-      // 直接派发
-      const reference = ownRefund?.id ?? `reconciled:${paymentIntentId}`;
+      // PI 只有一份。查不到自家退款时（#2221）：合计里恰好一笔「有效状
+      // 态、没有分录 id（网关外退款）、挂本 PI、退款号还没被落库记录用
+      // 掉」且金额等于这次要退的退款，就用它的退款号——之后那笔退款的
+      // 事件（origin=external）到达时，refund-ledger 按退款号已是落库
+      // reference 排除，账上已退不翻倍，事件之后 failed 也能把已退减回。
+      // 开轮时已作为 external 事件计入账上已退的退款排除（#2302 代理
+      // 验收，推翻 #2211 拆票时「不排除」的取舍）：核对一致说明合计 = 账上
+      // 已退 + 这次要退的，它已在账上那一侧，凑出这次要退的是别的钱；
+      // 取它的退款号会让下一轮按 reference 把它的事件也排除，账上已退少
+      // 算一笔，同一 PI 后面的分录再撞「已全额退款」会被误判一致、吞掉
+      // 本该写的差额。候选为 0 笔或多于 1 笔
+      // （说不清合计是哪笔钱凑的）用 reconciled:<PI> 占位，处理的人凭前
+      // 缀能看出这条记录来自对账而非直接派发，占位时的口径偏差见
+      // runbook「幂等键过期后重放」
+      let reference: string;
+      if (ownRefund !== undefined) {
+        reference = ownRefund.id;
+      } else {
+        const externalCandidates = gatewayRefunds.filter(
+          (refund) =>
+            refund.paymentIntentId === paymentIntentId &&
+            (refund.status === "succeeded" || refund.status === "pending") &&
+            refund.ledgerEntryId === undefined &&
+            !recordedReferences.has(refund.id) &&
+            !countedExternalRefundIds.has(refund.id) &&
+            refund.amount === toRefund,
+        );
+        reference =
+          externalCandidates.length === 1
+            ? externalCandidates[0]!.id
+            : `reconciled:${paymentIntentId}`;
+      }
       // 与正常路径同序：先累计本轮已退再落记录，同一 PaymentIntent
       // 后面的封顶按扣掉这笔算
       roundRefundedByIntent.set(
@@ -339,6 +385,12 @@ export function refundDispatchRule(deps: {
       }
       // 补落成功：本轮算有推进（recordFailed 不算，下一轮重放再核对）
       advanced = true;
+      // 退款号记进本轮已用掉的集合（#2221）：同一轮同一 PI 后面的分录再
+      // 核对时不再把它当候选，不会两条分录落同一个 reference。对开轮时
+      // 已算完的 refundedByIntent 没有影响——这笔钱刚补落进落库记录，本
+      // 来就在「账上已退 + 本轮已退」的封顶口径里（roundRefundedByIntent
+      // 已在落库前累加）
+      recordedReferences.add(reference);
       return "recorded";
     };
     // 有 applied Top-up 的 Job：一条分录按资金来源顺序（最新 Top-up 在
