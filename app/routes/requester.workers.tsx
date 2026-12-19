@@ -34,6 +34,14 @@ type WorkerMarkRow = {
   title?: string;
 };
 
+/** 名单行的 React key：有 jobId 的行用 jobId，没有的退回带 i- 前缀的下标。
+ * 不能用 workerId 当 key（不下发给 Requester，#739）；撤销让行数减少后，
+ * 裸下标 key 会让 React 把行的状态复用到错的行上，前缀也保证下标 key
+ * 不会和某个 jobId 相同。 */
+export function workerMarkRowKey(row: WorkerMarkRow, index: number): string {
+  return row.jobId !== undefined ? row.jobId : `i-${index}`;
+}
+
 export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "requester");
   const marks = await commandsFor(
@@ -116,8 +124,8 @@ export default function RequesterWorkersPage() {
         <DataTable
           columns={columns}
           rows={rows}
-          // 没有稳定 id：不能用 workerId（不下发），jobId 也可能没有。
-          getRowKey={(_row, index) => String(index)}
+          // 有 jobId 的行用 jobId 当 key，没有的退回带前缀的下标。
+          getRowKey={workerMarkRowKey}
           empty={null}
         />
       ) : (
