@@ -329,7 +329,9 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
     expect(html).not.toContain(
       `/requester/organizations/${org.id}/payment-method`,
     );
-    expect(html).not.toContain("<a");
+    // 页头有「注册 Organization」入口链接（#2178）；行本身仍然没有链接。
+    expect(html).toContain("/requester/organizations/new");
+    expect(all[0]).not.toContain("<a");
   });
 });
 
