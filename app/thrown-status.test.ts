@@ -21,7 +21,9 @@ describe("thrownDataStatus", () => {
   });
 
   it("Response、普通错误、init 形状不对时返回 undefined", () => {
-    expect(thrownDataStatus(new Response(null, { status: 403 }))).toBeUndefined();
+    expect(
+      thrownDataStatus(new Response(null, { status: 403 })),
+    ).toBeUndefined();
     expect(thrownDataStatus(new Error("x"))).toBeUndefined();
     expect(thrownDataStatus({ type: "DataWithResponseInit" })).toBeUndefined();
     expect(
@@ -31,7 +33,10 @@ describe("thrownDataStatus", () => {
       thrownDataStatus({ type: "DataWithResponseInit", init: "409" }),
     ).toBeUndefined();
     expect(
-      thrownDataStatus({ type: "DataWithResponseInit", init: { status: "409" } }),
+      thrownDataStatus({
+        type: "DataWithResponseInit",
+        init: { status: "409" },
+      }),
     ).toBeUndefined();
   });
 });

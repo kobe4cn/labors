@@ -8311,8 +8311,9 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectStatus("手机号未注册", 404, () =>
       a.addOrganizationMember(org.id, "+6499999999"),
     );
-    // 被加的用户不是 requester → 403。
-    await expectStatus("worker 不能成为 Member", 403, () =>
+    // 被加的用户不是 requester → 404，与未注册同一状态码（#2288 代理验收：
+    // 不能凭状态码探测某号码是不是 Worker / Operator）。
+    await expectStatus("worker 不能成为 Member", 404, () =>
       a.addOrganizationMember(org.id, workerUser.phone),
     );
     // 正常加入后重复加入 → 409。
@@ -8352,9 +8353,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
 
     // 组织不存在（形状合法的未知 orgId）与非法 id → 同为 403。
     await expectStatus("组织不存在", 403, () =>
-      a.listOrganizationMembers(
-        "00000000-0000-0000-0000-000000000000",
-      ),
+      a.listOrganizationMembers("00000000-0000-0000-0000-000000000000"),
     );
     await expectStatus("id 形状非法", 403, () =>
       a.listOrganizationMembers("a\u0000b"),
@@ -8411,14 +8410,18 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
     // Worker / Operator → 403（角色门禁在最前）。
     await expectStatus("Worker 读成员名单", 403, () =>
-      commandsFor(workerUser, marketplace, organizations).listOrganizationMembers(
-        org.id,
-      ),
+      commandsFor(
+        workerUser,
+        marketplace,
+        organizations,
+      ).listOrganizationMembers(org.id),
     );
     await expectStatus("Operator 读成员名单", 403, () =>
-      commandsFor(USERS.operator, marketplace, organizations).listOrganizationMembers(
-        org.id,
-      ),
+      commandsFor(
+        USERS.operator,
+        marketplace,
+        organizations,
+      ).listOrganizationMembers(org.id),
     );
   });
 

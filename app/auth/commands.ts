@@ -2230,6 +2230,13 @@ export function commandsFor(
       try {
         return await orgs.addMember(user, orgId, phone);
       } catch (error) {
+        // #2288 代理验收：对方注册了但不是 Requester（Worker / Operator）
+        // 与号码未注册、格式非法同为 404，不能凭状态码区分，避免任何
+        // 自建 Organization 的 Requester 借加人探测某号码是不是 Worker /
+        // Operator。权限不足（OrganizationAdminRequiredError）仍是 403。
+        if (error instanceof RequesterRoleRequiredError) {
+          throw data(null, { status: 404 });
+        }
         throw organizationErrorResponse(error);
       }
     },

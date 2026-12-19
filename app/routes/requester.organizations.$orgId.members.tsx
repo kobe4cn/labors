@@ -69,6 +69,13 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
+// 页面下发成员的完整手机号（#2288 代理验收）：页面与 .data 响应都不进
+// 任何缓存。loader 抛的 302 / 403 不带名单，路由的 headers 只对成功响应
+// 生效，不用管。写法同 operator.payouts 详情页（下发完整银行账号）。
+export function headers() {
+  return { "Cache-Control": "private, no-store" };
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 顺序：同源校验 → 角色门禁 → 读表单。前两步的 403 直接抛出，不在
   // 下面的 try 里：它们不是故障，不记日志。

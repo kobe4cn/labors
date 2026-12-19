@@ -2378,9 +2378,7 @@ test.describe.serial("主链路", () => {
     await submit.click();
     await expect(page.getByText(/^Couldn't add this member\./)).toBeVisible();
     await expect(rows).toHaveCount(3);
-    expect(
-      await repo.listOrganizationMembers(organization.id),
-    ).toHaveLength(3);
+    expect(await repo.listOrganizationMembers(organization.id)).toHaveLength(3);
 
     const context = await browser.newContext({
       baseURL: process.env.E2E_BASE_URL,
