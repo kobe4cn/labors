@@ -90,6 +90,15 @@ export default {
     "Reason for the bad-faith flag",
   "operator.disputeEvidence.form.badFaith.reasonHelp":
     "Plain text, at most 500 characters, no tabs or line breaks.",
+  // 理由的字段错误码（parseStrictText 的三种，#2175）：裁决表单与撤销
+  // 理由表单（#1324 拆 3/3）共用这一组键，措辞照
+  // requester.jobDetail.reject.error.reason.*，主语是 bad-faith 理由。
+  "operator.disputeEvidence.badFaithReason.error.required":
+    "Enter a reason for the bad-faith flag.",
+  "operator.disputeEvidence.badFaithReason.error.invalidCharacters":
+    "The reason can't contain control characters such as tabs or line breaks.",
+  "operator.disputeEvidence.badFaithReason.error.tooLong":
+    "The reason must be 500 characters or fewer.",
   // Bad-faith flag card (#2174, GLOSSARY "Bad-faith Flag"): read-only
   // history of this requester's flag / revocation events and the current
   // state. The reason is audit-only and is never shown to the worker or the
@@ -111,8 +120,8 @@ export default {
     "Choose one of the ruling options.",
   "operator.disputeEvidence.form.error.invalid_percent":
     "Enter the worker share as a percentage more than 0 and less than 100, with at most two decimal places.",
-  "operator.disputeEvidence.form.error.badFaithReasonRequired":
-    "Enter the reason for the bad-faith flag.",
+  // 只留给 core 的兜底路径（#2175：理由的错误在路由层按错误码逐个报，
+  // 这条走不到的路径保留笼统文案）。
   "operator.disputeEvidence.form.error.badFaithReasonInvalid":
     "The reason contains characters that are not allowed or is too long.",
   "operator.disputeEvidence.form.error.conflict":
