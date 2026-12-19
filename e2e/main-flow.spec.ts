@@ -4303,6 +4303,93 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // Worker 的 Job 详情页显示照片（#2268，#1492 拆 5/6，票面 Browser
+  // check）：Job 由 publishE2eJob 发（Mount Wellington），照片经
+  // e2ePhotoStore 放进 S3 桩再 saveJobPhotoRefs。现建一个 Worker（号码
+  // 整场唯一，资料同 #2267 用例），新 context 登录：带照片的开放单详情页
+  // 有「Photos」区块、恰 1 张图（alt「Job photo 1」）且真加载；没照片的
+  // 开放单先断言 Description 在、再断言没有照片区块；Grab 后本单 Worker
+  // 仍看到照片。loader 判不可见时返回空 photoSrcs 由
+  // app/routes/worker.jobs.$jobId.test.ts 覆盖。
+  test("Worker 详情页显示 Job 照片：开放单有图 / 无照片单无区块 / Grab 后仍可见（#2268）", async ({
+    browser,
+  }) => {
+    const photoJob = await publishE2eJob(
+      "requester-1",
+      "E2E worker detail photo job",
+    );
+    const ref = await e2ePhotoStore().put(
+      Uint8Array.from(PLACEHOLDER_PHOTO.buffer),
+      "image/png",
+    );
+    await repo.saveJobPhotoRefs(photoJob.id, [ref]);
+    const plainJob = await publishE2eJob(
+      "requester-1",
+      "E2E worker detail plain job",
+    );
+
+    const viewer = await repo.createUser({
+      phone: "+64210002268",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: viewer.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    const expectOnePhoto = async () => {
+      const photosHeading = page.getByRole("heading", {
+        name: "Photos",
+        exact: true,
+      });
+      await expect(photosHeading).toBeVisible();
+      const photos = photosHeading.locator("..").locator("img");
+      await expect(photos).toHaveCount(1);
+      await expect(photos.first()).toHaveAttribute("src", `/photos/${ref}`);
+      await expect(photos.first()).toHaveAttribute("alt", "Job photo 1");
+      await expect
+        .poll(() =>
+          photos
+            .first()
+            .evaluate((el) => (el as HTMLImageElement).naturalWidth),
+        )
+        .toBeGreaterThan(0);
+    };
+    try {
+      await login(page, "+64210002268", `/worker/jobs/${photoJob.id}`);
+      await expect(
+        page.getByRole("heading", { name: "E2E worker detail photo job" }),
+      ).toBeVisible();
+      await expectOnePhoto();
+      await fullPageScreenshot(page, "test-results/worker-2268-job-photos.png");
+
+      // 没照片的开放单：页面主体在，照片区块不在。
+      const response = await page.goto(`/worker/jobs/${plainJob.id}`);
+      expect(response?.status()).toBe(200);
+      await expect(
+        page.getByRole("heading", { name: "Description", exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Photos", exact: true }),
+      ).toHaveCount(0);
+
+      // Grab 后本单 Worker 打开详情页仍看到照片。
+      await grab(viewer.id, photoJob.id);
+      await page.goto(`/worker/jobs/${photoJob.id}`);
+      await expectOnePhoto();
+    } finally {
+      await context.close();
+    }
+  });
+
   // #1316：Organization 管理员的付款方式页，对象是 seed 建的演示
   // Organization（requester-1 当管理员；主链路的 "E2E Organization Ltd" 是
   // 另一个组织，按名字区分）。生产构建没配 Stripe 密钥：Worker 是 403
