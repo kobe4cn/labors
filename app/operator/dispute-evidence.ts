@@ -270,6 +270,11 @@ export interface DisputeEvidence {
   jobId: string;
   title: string;
   status: AssignmentStatus;
+  /**
+   * 这单的 Requester（组织单就是 orgId，ADR 0007）：Bad-faith Flag 的标记
+   * 打在它身上（#2174）。Assignment 读出时已带上，不为此再查一次。
+   */
+  requesterId: string;
   ruling: DisputeRulingView;
   evidence?: EvidenceView;
   rejections: RejectionView[];
@@ -345,6 +350,7 @@ export async function loadDisputeEvidence(
     jobId: assignment.jobId,
     title: titles.get(assignment.jobId) ?? assignment.jobId,
     status: assignment.status,
+    requesterId: assignment.requesterId,
     ruling: rulingView(record, assignment.status),
     splitBase:
       job === undefined
