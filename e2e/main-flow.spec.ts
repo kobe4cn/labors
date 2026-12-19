@@ -14775,10 +14775,21 @@ test.describe.serial("主链路", () => {
       await expect(timeline).not.toContainText("In dispute");
       await expect(timeline).not.toContainText("Accepted");
       await expect(timeline).not.toContainText("Paid out");
+      // #2165（票面 Browser check 1）：标题旁徽章恰好一个，显示 Resolved、
+      // neutral 灰（bg-muted）；Assignment 仍是 disputed（#22 决定 2A）。
+      const badge = page
+        .getByRole("heading", { level: 1 })
+        .locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("Resolved");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
 
       await switchLang(page, "zh-CN", resolvedPath);
       await expect(items).toHaveCount(6);
       await expect(items.last()).toContainText("已结案");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("已结案");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
       await expect(items.last()).toContainText(
         formatDateTime(resolvedAt.rows[0].resolved_at, "zh-CN"),
       );
@@ -14806,8 +14817,74 @@ test.describe.serial("主链路", () => {
         ).toHaveCount(1);
       }
       await expect(page.locator("ol")).not.toContainText("Resolved");
+      // #2165（票面 Browser check 2）：未经财务确认的单徽章仍是 In dispute。
+      const badge = page
+        .getByRole("heading", { level: 1 })
+        .locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("In dispute");
+      await expect(badge).not.toHaveClass(/\bbg-muted\b/);
     } finally {
       await ongoing.context.close();
+    }
+  });
+
+  // #2165（票面 Browser check 3、4）：Operator 证据页标题下方的 Assignment
+  // 状态徽章——资金裁决经财务确认结案后显示 Resolved、neutral 灰
+  //（bg-muted），只提交待财务确认的仍是 In dispute。复用 #1295 / #1609
+  // 用例造好的两张单；以普通运营 operator-2（general）新开上下文登录。
+  // 页首徽章是 assignmentId 小字前紧邻的 span.rounded-full（Bad-faith
+  // 卡片另有自己的胶囊，不能混进来）。单跑（-g 过滤）时没有这两张单，
+  // 本用例不适用。
+  test("Operator 证据页：Dispute 结案后状态徽章显示 Resolved（neutral），待财务确认的仍是 In dispute（#2165）", async ({
+    browser,
+  }) => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const assignmentOf = async (id: string) => {
+      const rows = await pool.query<{ id: string }>(
+        `select id from assignments where job_id = $1`,
+        [id],
+      );
+      expect(rows.rows).toHaveLength(1);
+      return rows.rows[0].id;
+    };
+    const resolvedAssignmentId = await assignmentOf(financeConfirmedJobId);
+    const ongoingAssignmentId = await assignmentOf(selfSubmittedRulingJobId);
+    const headerBadge = (page: Page, assignmentId: string) =>
+      page
+        .locator("span.text-xs.text-muted-foreground")
+        .filter({ hasText: new RegExp(`^${assignmentId}$`) })
+        .locator(
+          "xpath=preceding-sibling::span[1][contains(@class, 'rounded-full')]",
+        );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      const resolvedPath = `/operator/disputes/${resolvedAssignmentId}`;
+      await login(page, "+64210000005", resolvedPath);
+      await expect(page).toHaveURL(new RegExp(`${resolvedPath}$`));
+      const resolvedBadge = headerBadge(page, resolvedAssignmentId);
+      await expect(resolvedBadge).toHaveCount(1);
+      await expect(resolvedBadge).toHaveText("Resolved");
+      await expect(resolvedBadge).toHaveClass(/\bbg-muted\b/);
+      // 只改展示：Assignment 仍停在 disputed。
+      const statuses = await pool.query(
+        `select status from assignments where id = $1`,
+        [resolvedAssignmentId],
+      );
+      expect(statuses.rows).toEqual([{ status: "disputed" }]);
+
+      await page.goto(`/operator/disputes/${ongoingAssignmentId}`);
+      const ongoingBadge = headerBadge(page, ongoingAssignmentId);
+      await expect(ongoingBadge).toHaveCount(1);
+      await expect(ongoingBadge).toHaveText("In dispute");
+      await expect(ongoingBadge).not.toHaveClass(/\bbg-muted\b/);
+    } finally {
+      await context.close();
     }
   });
 
