@@ -5520,6 +5520,14 @@ test.describe.serial("主链路", () => {
         page.getByRole("button", { name: "Favorite this worker" }),
       ).toBeVisible();
     }
+
+    // #2306：撤销后行数减少（1 → 0），名单页重新渲染成空状态、没有残留
+    // 的行（行 key 改用 jobId 后，行数变化不再靠下标对齐）。
+    await page.goto("/requester/workers");
+    await expect(
+      page.getByText("You have not marked any workers yet."),
+    ).toBeVisible();
+    await expect(page.locator("tbody tr")).toHaveCount(0);
   });
 
   // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，
