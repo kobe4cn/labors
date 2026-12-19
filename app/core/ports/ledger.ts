@@ -69,12 +69,23 @@ export interface ExternalRefundRegistration {
   operatorId: string;
   /** 登记时刻，也是 gateway_refunds 那条记录的 created_at。 */
   at: Date;
+  /**
+   * 首次付款上的部分退款（#2274）：Stripe 退款金额小于分录金额、Operator
+   * 已确认差额时带上，registerExternalRefund 同一事务写
+   * gateway_refund_shortfalls。差额是终止状态，不自动补退。此时 amount
+   * 等于 refundedAmount。registerExternalRefundPart 不读这个字段。
+   */
+  shortfall?: {
+    entryAmount: Cents;
+    refundedAmount: Cents;
+    shortfall: Cents;
+  };
 }
 
 /**
  * registerExternalRefund 的结果：duplicateRefundId——退款号已登记过或已
  * 是派发规则写的 gateway_refunds.reference；alreadyRecorded——分录已有
- * 网关退款、差额或拆分记录。失败时两张表都不写。
+ * 网关退款、差额或拆分记录。失败时什么都不写。
  */
 export type ExternalRefundRegistrationResult =
   { ok: true } | { ok: false; reason: "duplicateRefundId" | "alreadyRecorded" };
@@ -253,8 +264,11 @@ export interface LedgerRepository {
   listGatewayRefundEvents(): Promise<GatewayRefundEventRecord[]>;
   /**
    * 网关外退款登记（#1995）：一个事务里写 gateway_refund_registrations
-   * 和 gateway_refunds（reference = 退款号，created_at = input.at）。
-   * 冲突（含并发撞唯一约束）按结果类型返回，不抛错、两张表都不写。
+   * 和 gateway_refunds（reference = 退款号，created_at = input.at）；
+   * 带 shortfall 时（首次付款上的部分退款，#2274）同一事务再写
+   * gateway_refund_shortfalls（created_at = input.at），共三张表。
+   * 冲突（含并发撞唯一约束）按结果类型返回，不抛错、三张表都不写；
+   * 任一写失败三张表都不留行。
    *
    * 调用方必须在 exclusive("advance") 锁内调用（与退款派发规则
    * refundDispatchRule 同一把锁，#2133）：派发已调网关、还没落记录时

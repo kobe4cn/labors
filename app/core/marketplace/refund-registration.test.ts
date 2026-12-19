@@ -17,9 +17,13 @@ import {
   InMemoryRepository,
 } from "../fakes";
 import { withInstantPayment } from "../fakes/instant-payment";
-import type { ExternalRefundRegistration } from "../ports";
+import type {
+  ExternalRefundRegistration,
+  GatewayRefundShortfallRecord,
+} from "../ports";
 import { createMarketplace, type Marketplace, type PublishJobInput } from "../marketplace";
 import {
+  type RefundRegistrationError,
   type RefundRegistrationErrorCode,
   type RegisterExternalRefundInput,
   expectedSplitPartAmount,
@@ -108,6 +112,11 @@ class TestRepository extends InMemoryRepository {
   /** 审计表 gateway_refund_registrations 的测试出口。 */
   externalRefundRegistrationList(): readonly ExternalRefundRegistration[] {
     return this.externalRefundRegistrations;
+  }
+
+  /** 差额表 gateway_refund_shortfalls 的测试出口（#2274）。 */
+  gatewayRefundShortfallList(): GatewayRefundShortfallRecord[] {
+    return [...this.gatewayRefundShortfalls.values()];
   }
 }
 
@@ -265,6 +274,7 @@ function registrationInput(overrides: {
   ledgerEntryId?: unknown;
   refundId?: unknown;
   reason?: unknown;
+  acceptShortfall?: unknown;
 }): RegisterExternalRefundInput {
   return {
     jobId: overrides.jobId,
@@ -272,20 +282,25 @@ function registrationInput(overrides: {
     refundId: overrides.refundId,
     reason: overrides.reason ?? REASON,
     operatorId: OPERATOR,
+    ...("acceptShortfall" in overrides
+      ? { acceptShortfall: overrides.acceptShortfall }
+      : {}),
   };
 }
 
 /**
- * 断言拒绝：错误类型与 code，且两张表（gateway_refunds 与审计表）都
- * 没写、存储层的 registerExternalRefund 没被调（核对在进锁前就拒绝）。
+ * 断言拒绝：错误类型与 code，且三张表（gateway_refunds、差额表与审计
+ * 表）都没写、存储层的 registerExternalRefund 没被调（核对在进锁前就
+ * 拒绝）。返回抛出的错误，供调用方再断言 refundAmount 等附带字段。
  */
 async function expectRejected(
   marketplace: Marketplace,
   repo: TestRepository,
   input: RegisterExternalRefundInput,
   code: RefundRegistrationErrorCode,
-) {
+): Promise<RefundRegistrationError> {
   const refundsBefore = await repo.listGatewayRefunds();
+  const shortfallsBefore = repo.gatewayRefundShortfallList();
   const storageSpy = vi.spyOn(repo, "registerExternalRefund");
   const registrationsBefore = repo.externalRefundRegistrationList().length;
   const error: unknown = await marketplace
@@ -299,10 +314,15 @@ async function expectRejected(
     isRefundRegistrationError(error) ? error.code : undefined,
   ).toBe(code);
   expect(await repo.listGatewayRefunds()).toEqual(refundsBefore);
+  expect(repo.gatewayRefundShortfallList()).toEqual(shortfallsBefore);
   expect(repo.externalRefundRegistrationList()).toHaveLength(
     registrationsBefore,
   );
   expect(storageSpy).not.toHaveBeenCalled();
+  if (!isRefundRegistrationError(error)) {
+    throw new Error("unreachable: asserted above");
+  }
+  return error;
 }
 
 /**
@@ -824,29 +844,81 @@ describe("registerExternalRefund 核对拒绝（资金来源与金额）", () =>
     );
   });
 
-  it("网关退款金额大于分录金额：amountMismatch", async () => {
-    const { repo, payments, marketplace } = await setup();
-    const { jobId, entryId, intentId } = await seedRegistrable(
-      repo,
-      marketplace,
-      payments,
-    );
-    const refundId = refundIdLike();
-    await payments.seedExternalRefund({
-      id: refundId,
-      paymentIntentId: intentId,
-      amount: 10_100,
-      status: "succeeded",
-    });
-    await expectRejected(
-      marketplace,
-      repo,
-      registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
-      "amountMismatch",
-    );
-  });
+  // 10_001 是只多 1 分的边界（#2313 代理验收补）：「大于」判断写松
+  // 一分，这笔就会既不算大于也不算小于、按退款金额落库。
+  it.each([
+    ["不带 acceptShortfall", {}, 10_100],
+    ["带 acceptShortfall: true", { acceptShortfall: true }, 10_100],
+    ["不带 acceptShortfall、只多 1 分", {}, 10_001],
+    ["带 acceptShortfall: true、只多 1 分", { acceptShortfall: true }, 10_001],
+  ] as const)(
+    "网关退款金额大于分录金额（%s）：amountMismatch、不可确认、不写库",
+    async (_label, extra, refundAmount) => {
+      const { repo, payments, marketplace } = await setup();
+      const { jobId, entryId, intentId } = await seedRegistrable(
+        repo,
+        marketplace,
+        payments,
+      );
+      const refundId = refundIdLike();
+      await payments.seedExternalRefund({
+        id: refundId,
+        paymentIntentId: intentId,
+        amount: refundAmount,
+        status: "succeeded",
+      });
+      const error = await expectRejected(
+        marketplace,
+        repo,
+        registrationInput({
+          jobId,
+          ledgerEntryId: entryId,
+          refundId,
+          ...extra,
+        }),
+        "amountMismatch",
+      );
+      expect(error.shortfallConfirmable).toBeUndefined();
+      expect(error.refundAmount).toBe(refundAmount);
+    },
+  );
 
-  it("网关退款金额小于分录金额：amountMismatch", async () => {
+  it.each([
+    ["NaN", Number.NaN],
+    ["0", 0],
+    ["小数", 9_999.5],
+  ])(
+    "网关退款金额不是正整数（%s）：amountMismatch、不可确认、不写库（#2313 代理验收）",
+    async (_label, refundAmount) => {
+      const { repo, payments, marketplace } = await setup();
+      const { jobId, entryId, intentId } = await seedRegistrable(
+        repo,
+        marketplace,
+        payments,
+      );
+      const refundId = refundIdLike();
+      await payments.seedExternalRefund({
+        id: refundId,
+        paymentIntentId: intentId,
+        amount: refundAmount,
+        status: "succeeded",
+      });
+      const error = await expectRejected(
+        marketplace,
+        repo,
+        registrationInput({
+          jobId,
+          ledgerEntryId: entryId,
+          refundId,
+          acceptShortfall: true,
+        }),
+        "amountMismatch",
+      );
+      expect(error.shortfallConfirmable).toBeUndefined();
+    },
+  );
+
+  it("网关退款金额小于分录金额、未确认：amountMismatch，错误带 refundAmount 与可确认标记", async () => {
     const { repo, payments, marketplace } = await setup();
     const { jobId, entryId, intentId } = await seedRegistrable(
       repo,
@@ -860,12 +932,159 @@ describe("registerExternalRefund 核对拒绝（资金来源与金额）", () =>
       amount: 9_900,
       status: "succeeded",
     });
-    await expectRejected(
+    const error = await expectRejected(
       marketplace,
       repo,
       registrationInput({ jobId, ledgerEntryId: entryId, refundId }),
       "amountMismatch",
     );
+    expect(error.refundAmount).toBe(9_900);
+    expect(error.shortfallConfirmable).toBe(true);
+  });
+
+  it.each([
+    ["字符串 \"yes\"", "yes"],
+    ["字符串 \"true\"", "true"],
+    ["数字 1", 1],
+    ["数组 [true]", [true]],
+    ["布尔 false", false],
+    ["null", null],
+  ] as const)("acceptShortfall 是非 true 的值（%s）：按未确认处理，amountMismatch、不写库", async (_label, acceptShortfall) => {
+    const { repo, payments, marketplace } = await setup();
+    const { jobId, entryId, intentId } = await seedRegistrable(
+      repo,
+      marketplace,
+      payments,
+    );
+    const refundId = refundIdLike();
+    await payments.seedExternalRefund({
+      id: refundId,
+      paymentIntentId: intentId,
+      amount: 9_900,
+      status: "succeeded",
+    });
+    const error = await expectRejected(
+      marketplace,
+      repo,
+      registrationInput({
+        jobId,
+        ledgerEntryId: entryId,
+        refundId,
+        acceptShortfall,
+      }),
+      "amountMismatch",
+    );
+    expect(error.shortfallConfirmable).toBe(true);
+  });
+
+  it("退款不在首次付款上时，即使带 acceptShortfall: true 也按 paymentNotOfJob 拒、不写库", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const { jobId, entryId } = await seedRegistrable(repo, marketplace, payments);
+    const other = await publishPaid(marketplace, payments, "r2");
+    const refundId = refundIdLike();
+    await payments.seedExternalRefund({
+      id: refundId,
+      paymentIntentId: other.intentId,
+      amount: 9_900,
+      status: "succeeded",
+    });
+    await expectRejected(
+      marketplace,
+      repo,
+      registrationInput({
+        jobId,
+        ledgerEntryId: entryId,
+        refundId,
+        acceptShortfall: true,
+      }),
+      "paymentNotOfJob",
+    );
+  });
+});
+
+describe("registerExternalRefund 首次付款上的部分退款（#2274）", () => {
+  it("确认差额后同一次写 gateway_refunds（amount = 退款金额）、差额记录与审计表", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { jobId, entryId, intentId } = await seedRegistrable(
+      repo,
+      marketplace,
+      payments,
+    );
+    const refundId = refundIdLike();
+    await payments.seedExternalRefund({
+      id: refundId,
+      paymentIntentId: intentId,
+      amount: 9_900,
+      status: "succeeded",
+    });
+    const refundsBefore = await repo.listGatewayRefunds();
+
+    await marketplace.registerExternalRefund(
+      registrationInput({
+        jobId,
+        ledgerEntryId: entryId,
+        refundId,
+        acceptShortfall: true,
+      }),
+    );
+
+    const refunds = await repo.listGatewayRefunds();
+    expect(refunds).toHaveLength(refundsBefore.length + 1);
+    expect(refunds.find((item) => item.ledgerEntryId === entryId)).toEqual({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: intentId,
+      amount: 9_900,
+      reference: refundId,
+    });
+    expect(repo.gatewayRefundShortfallList()).toEqual([
+      {
+        ledgerEntryId: entryId,
+        jobId,
+        paymentIntentId: intentId,
+        entryAmount: 10_000,
+        refundedAmount: 9_900,
+        shortfall: 100,
+      },
+    ]);
+    const registrations = repo.externalRefundRegistrationList();
+    expect(registrations).toHaveLength(1);
+    expect(registrations[0]).toMatchObject({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: intentId,
+      amount: 9_900,
+      refundId,
+      reason: REASON,
+      operatorId: OPERATOR,
+      at: clock.now(),
+    });
+    // 差额是终止状态：分录不再出现在待登记列表里
+    const after = await repo.listRegistrableRefundEntries(jobId);
+    expect(after.map((entry) => entry.id)).not.toContain(entryId);
+  });
+
+  it("金额相等时带 acceptShortfall: true 也不写差额记录", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const { jobId, entryId, refundId } = await seedRegistrable(
+      repo,
+      marketplace,
+      payments,
+    );
+    await marketplace.registerExternalRefund(
+      registrationInput({
+        jobId,
+        ledgerEntryId: entryId,
+        refundId,
+        acceptShortfall: true,
+      }),
+    );
+    expect(repo.gatewayRefundShortfallList()).toEqual([]);
+    expect(
+      (await repo.listGatewayRefunds()).find(
+        (item) => item.ledgerEntryId === entryId,
+      )?.amount,
+    ).toBe(10_000);
   });
 });
 
@@ -1066,6 +1285,29 @@ describe("registerExternalRefund 拆分路径（#2096）", () => {
       "amountMismatch",
       jobId,
     );
+  });
+
+  it("网关退款金额小于该来源本应退的金额时，即使带 acceptShortfall: true 也按 amountMismatch 拒，三张表都不写", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const { jobId, entryId, refundId } = await seedSplitRegistrable(
+      repo,
+      marketplace,
+      payments,
+      { refundAmount: 5_000 },
+    );
+    await expectSplitRejected(
+      marketplace,
+      repo,
+      registrationInput({
+        jobId,
+        ledgerEntryId: entryId,
+        refundId,
+        acceptShortfall: true,
+      }),
+      "amountMismatch",
+      jobId,
+    );
+    expect(repo.gatewayRefundShortfallList()).toEqual([]);
   });
 
   it("站外退款的 webhook 已把这笔计入已退（external 事件先到）：把这笔加回来，登记照样成功", async () => {
