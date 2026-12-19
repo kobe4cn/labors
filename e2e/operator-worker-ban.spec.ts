@@ -70,9 +70,11 @@ test("Operator 从导航「Workers」进入：下 Ban（带到期日）→ 列�
   await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
   await expect(row.getByRole("cell").nth(2)).toHaveText("—");
 
-  // 2. 理由 + NZ 明天下 Ban：该行显示已被 Ban、到期日是所填的那天。
+  // 2. 理由 + NZ 后天下 Ban：该行显示已被 Ban、到期日是所填的那天。
   const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
-  const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
+  // 到期日取 NZ 后天、不取明天（#2299）：取值和提交之间跨过 NZ 午夜
+  // 时，「明天」变成今天，服务端按「必须晚于今天」挡成 400
+  const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 2))
     .toISOString()
     .slice(0, 10);
   await row.getByLabel("Reason").fill(BAN_REASON);

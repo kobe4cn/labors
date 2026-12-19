@@ -7,7 +7,7 @@
 // 账本对这张 Job 新增与未被 Ban 时一样的结算分录；Operator 在同一行提前
 // 解除，Worker 收到解除通知、回到那张 open Job 的「Grab this job」可点。
 // 流程 2——不解除，到期自动恢复（#2073）：Operator 从「Workers」表单给
-// worker2 下 Ban、设明天的 NZ 日期（界面上能设的最早到期日；worker2 会
+// worker2 下 Ban、设 NZ 后天的日期（见 banExpiryNzIso；worker2 会
 // 收到 Ban 通知，通知路径流程 1 已断言，流程 2 不进通知铃、从 Jobs 进）。
 // 到期前 Grab 禁用、Operator 行 Banned、Auto-Grab「Paused」是 Ban 文案。
 // 服务端判定用墙钟（serverClock，无可替换的时钟端口），e2e 拨不了时钟：
@@ -146,12 +146,14 @@ test.afterAll(async () => {
   }
 });
 
-/** NZ 时区的「明天」ISO 日期（YYYY-MM-DD）：Operator 表单能设的最早到期日。
+/** NZ 时区「后天」的 ISO 日期（YYYY-MM-DD），两个流程的 Ban 到期日都用它。
  *  Workers 行的到期日显示的就是这一天（expiresLabelOf 取
- *  localDayKey(expiresAt - 1ms)），两个流程的表单都用它。 */
-function tomorrowNzIso(): string {
+ *  localDayKey(expiresAt - 1ms)）。不取表单能设的最早一天「明天」
+ *  （#2299）：取值和提交之间跨过 NZ 午夜时，「明天」变成今天，服务端按
+ *  「必须晚于今天」挡成 400，行状态停在 Not banned。 */
+function banExpiryNzIso(): string {
   const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
-  return new Date(Date.UTC(y!, m! - 1, d! + 1)).toISOString().slice(0, 10);
+  return new Date(Date.UTC(y!, m! - 1, d! + 2)).toISOString().slice(0, 10);
 }
 
 /** 跑 dev 专用 CLI 让指定手机号 Worker 的 Ban 到期（#2073）：流程 2 全程
@@ -403,14 +405,14 @@ test.describe.serial("Ban 走通检查", () => {
     });
     // 结算断言的基线：发布已记 Secured Amount + Service Fee 两笔。
     const ledgerBefore = await ledgerBaseline(inProgressJob.id);
-    // Operator 表单填 NZ 的「明天」；Workers 行的到期日显示的就是这一天
+    // Operator 表单填 NZ 的「后天」；Workers 行的到期日显示的就是这一天
     // （expiresLabelOf 取 localDayKey(expiresAt - 1ms)）。
-    const tomorrowNz = tomorrowNzIso();
+    const banExpiry = banExpiryNzIso();
 
     const flow = "flow1";
     const step = (step: Step) => walkthrough(flow, DESKTOP, step);
 
-    // 0–1. Operator「Workers」：该行先是 Not banned；填 Reason、NZ 明天
+    // 0–1. Operator「Workers」：该行先是 Not banned；填 Reason、NZ 后天
     //      到期 → Ban，行状态变 Banned、到期日是所填的那天（重新进页面
     //      仍在）。
     await step({
@@ -429,10 +431,10 @@ test.describe.serial("Ban 走通检查", () => {
           name: new RegExp(`^${WORKER_NAME}\\b`),
         });
         await row.getByLabel("Reason").fill(BAN_REASON);
-        await row.getByLabel("Expiry date (optional)").fill(tomorrowNz);
+        await row.getByLabel("Expiry date (optional)").fill(banExpiry);
         await row.getByRole("button", { name: "Ban", exact: true }).click();
         await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
-        await expect(row.getByRole("cell").nth(2)).toHaveText(tomorrowNz);
+        await expect(row.getByRole("cell").nth(2)).toHaveText(banExpiry);
       },
     });
     await step({
@@ -445,7 +447,7 @@ test.describe.serial("Ban 走通检查", () => {
         });
         await expect(row).toHaveCount(1);
         await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
-        await expect(row.getByRole("cell").nth(2)).toHaveText(tomorrowNz);
+        await expect(row.getByRole("cell").nth(2)).toHaveText(banExpiry);
       },
     });
 
@@ -745,7 +747,7 @@ test.describe.serial("Ban 走通检查", () => {
     // —— 夹具（测试进程）：给专用 Worker 补资料（#387，ADR 0009，没资料
     //    什么 Job 都不可见），发一张自己的 open Job，预置一条已启用的
     //    Auto-Grab Rule（到期后 Paused 块要换成 Newcomer 文案可断言）。
-    //    Ban 走 Operator「Workers」表单、设明天的 NZ 日期（见 step 0，
+    //    Ban 走 Operator「Workers」表单、设 NZ 后天的日期（见 step 0，
     //    与流程 1 同一入口）；判定用墙钟（serverClock，无可替换的时钟
     //    端口），e2e 拨不了服务端时钟：到期由 dev 专用 CLI 追加一条
     //    expires_at 已过去的 ban 事件（不改、不删旧事件，#2073 决定
@@ -781,10 +783,10 @@ test.describe.serial("Ban 走通检查", () => {
     const step = (step: Step) => walkthrough(flow, DESKTOP, step);
     // 只算一次（#2207 代理验收补充）：跑的过程中跨过 NZ 午夜时，填表与
     // 后面断言用的日期不会对不上
-    const banExpiry = tomorrowNzIso();
+    const banExpiry = banExpiryNzIso();
 
     // 0. Operator「Workers」：worker2 那行先是 Not banned；填 Reason、
-    //    NZ 明天到期 → Ban，行状态变 Banned、到期日是所填的那天（写法
+    //    NZ 后天到期 → Ban，行状态变 Banned、到期日是所填的那天（写法
     //    同流程 1 的 step 0）。
     await step({
       shot: "00-operator-not-banned",
