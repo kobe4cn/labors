@@ -942,6 +942,7 @@ describe("refundDispatchRule 纳入范围与超额（#971 验收补测）", () =
         paymentIntentId: first.intentId,
         amount: 10_530,
         reference: gatewayRefund.reference,
+        createdAt: expect.any(Date),
       },
     ]);
     // 差额 1470 写一条 gateway_refund_shortfalls（终止状态）
@@ -1022,6 +1023,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
         paymentIntentId: intentId,
         amount: 8_000,
         reference: payments.refunds[0]?.reference,
+        createdAt: expect.any(Date),
       },
       {
         ledgerEntryId: second.id,
@@ -1029,6 +1031,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
         paymentIntentId: intentId,
         amount: 2_530,
         reference: payments.refunds[1]?.reference,
+        createdAt: expect.any(Date),
       },
     ]);
     // 只有被封顶的第二条有差额记录：8000 - 2530 = 5470
@@ -1082,6 +1085,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
         paymentIntentId: intentId,
         amount: 7_530,
         reference: payments.refunds[0]?.reference,
+        createdAt: expect.any(Date),
       },
     ]);
     expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual([
@@ -5746,6 +5750,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         reference: payments.refunds.find(
           (refund) => refund.paymentIntentId === paid.intentId,
         )?.reference,
+        createdAt: expect.any(Date),
       },
     ]);
     // 先断言日志集合非空（capped 与告警各一条），再做否定断言：early

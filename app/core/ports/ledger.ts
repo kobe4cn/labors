@@ -8,13 +8,35 @@ import type { GatewayRefundStatus } from "./payments";
 
 /** 已对 PaymentIntent 发出的网关退款（gateway_refunds，#862）。 */
 export interface GatewayRefundRecord {
-  /** 幂等键就是分录 id：一条退款分录最多发一次。 */
+  /** 一条退款分录最多一条未作废的退款记录（部分唯一索引约束，#2342）。 */
   ledgerEntryId: string;
   jobId: string;
   paymentIntentId: string;
   amount: Cents;
   /** 网关返回的退款参考号。 */
   reference: string;
+  /**
+   * 退款发出时刻（#2342）：recordGatewayRefund 不传时是写入当时，登记
+   * 外部退款时是登记时刻（at）。作废记录的 refunded_at 取它。
+   */
+  createdAt?: Date;
+}
+
+/**
+ * voidGatewayRefund 的输入（gateway_refund_voids，#2342）：refund.failed
+ * 之后把一条已发出的网关退款作废，分录回到待派发、下一轮重新派发。
+ */
+export interface GatewayRefundVoidInput {
+  /** 要作废的退款分录。 */
+  ledgerEntryId: string;
+  /** 要作废的那笔退款：该分录当前未作废行的 reference。 */
+  refundId: string;
+  /** 执行作废的 Operator。 */
+  operatorId: string;
+  /** Operator 写明的原因（自由文本，不进日志）。 */
+  reason: string;
+  /** 作废时刻，写进 gateway_refunds.voided_at 与 gateway_refund_voids.at。 */
+  at: Date;
 }
 
 /**
@@ -193,15 +215,17 @@ export interface LedgerRepository {
    */
   listGatewayRefundEntryIds(): Promise<Set<string>>;
   /**
-   * 全部已发出的网关退款记录，调用方按 paymentIntentId 自行汇总出
-   * 已退金额（#1036）。顺序不作约定；差额记录不在其中。
+   * 全部已发出的网关退款记录（#2342 起不含已作废的行），调用方按
+   * paymentIntentId 自行汇总出已退金额（#1036）。顺序不作约定；差额
+   * 记录不在其中。
    */
   listGatewayRefunds(): Promise<GatewayRefundRecord[]>;
   /**
    * 待派发的退款分录（#1014），即退款派发规则每一轮的输入，按条件查出、
    * 不全表读。口径：①形状同原退款派发规则——jobId 非空、to 以 REQUESTER:
    * 开头、from 以 SECURED: 开头或等于 FEE（GUARANTEE 出资的不在内）；
-   * ②还没有处理完——不在 gateway_refunds、不在 gateway_refund_shortfalls，
+   * ②还没有处理完——不在 gateway_refunds（已作废的行不算，#2342）、
+   * 不在 gateway_refund_shortfalls，
    * 且 gateway_refund_parts 合计 < 分录金额（与 listGatewayRefundEntryIds
    * 互补：那边是已处理集合，parts 不满额的仍算待派发）；③该 Job 有
    * paymentIntentId 不为空的付款记录——没有 PI 的分录派发不了，不排除
@@ -223,8 +247,25 @@ export interface LedgerRepository {
     refunds: GatewayRefundRecord[];
     shortfalls: GatewayRefundShortfallRecord[];
   }>;
-  /** 落一条网关退款记录；同一 ledgerEntryId 重复落幂等，不报错。 */
+  /**
+   * 落一条网关退款记录；同一 ledgerEntryId 已有未作废记录时重复落幂等，
+   * 不报错。作废后（该分录没有未作废行了）再落，写出的是一条新记录
+   * （#2342，冲突目标只算未作废行的部分唯一索引）。
+   */
   recordGatewayRefund(record: GatewayRefundRecord): Promise<void>;
+  /**
+   * 作废一条已发出的网关退款（gateway_refund_voids，#2342）：refund.failed
+   * 之后把这条退款作废，分录回到待派发，派发规则下一轮重新派发。行不
+   * 删（#2096 Q3=C），只置 voided_at，并在 gateway_refund_voids 追加一条
+   * 作废记录（谁、何时、为什么），两处写进同一个事务。只在该分录的未
+   * 作废行 reference = refundId 时作废，返回 true；退款号不匹配或该分录
+   * 已没有未作废行（已作废、或本来就没发过）时返回 false，两张表都不
+   * 写。作废记录里留一份被作废的金额与 created_at（refunded_at）。
+   *
+   * 不校验操作者权限、24 小时窗口与退款事件状态——这些由命令层做；
+   * gateway_refund_parts 的作废不在这里（下一张子票）。
+   */
+  voidGatewayRefund(input: GatewayRefundVoidInput): Promise<boolean>;
   /** 落一条退款差额记录；同一 ledgerEntryId 重复落幂等，不报错。 */
   recordGatewayRefundShortfall(record: GatewayRefundShortfallRecord): Promise<void>;
   /**

@@ -43,6 +43,10 @@ export default {
   "worker.jobDetail.metaTitle": "Job details · Labors",
   "worker.jobDetail.youReceive": "You receive",
   "worker.jobDetail.descriptionTitle": "Description",
+  // Job 发布照片区块（#2268）：标题与每张图的 alt（带序号拼，写法同
+  // requester.jobDetail.photoAlt）。
+  "worker.jobDetail.photosTitle": "Photos",
+  "worker.jobDetail.photoAlt": "Job photo",
   // 所需 Credential 列表的标题（#501）；空列表整块不显示。
   "worker.jobDetail.requiredCredentials": "Required credentials",
   "worker.jobDetail.grab": "Grab this job",

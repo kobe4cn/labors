@@ -3882,6 +3882,150 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", staleJob.id);
   });
 
+  // 放弃补付场景 e2e（#2297，#1990 拆 5/5，ADR 0018）：照父票 Scenario 从
+  // 「我的 Job」列表点进详情走完整场景（#2294 的用例是直接打开详情页，不
+  // 走入口）。pending Top-up 夹具直写库造、不补写 intent（同 #2294：没有
+  // PI 放弃就不调网关，e2e 的 Stripe 桩没有取消 PI 的路由）；UI 加价被
+  // 网关开关拦下走不到 pending。按钮与文案的中英两套由 #2294 的用例覆盖，
+  // 这里按场景断言入口、放弃前后与失效分支。
+  test("放弃补付场景：从「我的 Job」点进待补付详情，放弃并确认后待补付与付款链接消失、价格仍是旧价（#2297）", async () => {
+    const page = requesterPage!;
+    const jobPrice = () =>
+      page
+        .getByText("Job price", { exact: true })
+        .filter({ visible: true })
+        .locator("..");
+
+    const job = await publishE2eJob("requester-1", "E2E abandon scenario job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+
+    // 入口：「我的 Job」列表这一行点标题链接进详情。
+    await page.goto("/requester/jobs");
+    const listRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E abandon scenario job" });
+    await expect(listRow).toHaveCount(1);
+    await listRow
+      .getByRole("link", { name: "E2E abandon scenario job" })
+      .click();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
+
+    // 场景第 1 步：旧价、「待补付」徽章旁的新价格、「去付款」与「放弃补付」都在。
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$120.00");
+    const badge = page.getByText("Top-up pending", { exact: true });
+    await expect(badge).toBeVisible();
+    await expect(badge.locator("..")).toContainText("NZ$150.00");
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toBeVisible();
+    const abandon = page.getByRole("button", { name: "Abandon top-up" });
+    await expect(abandon).toHaveCount(1);
+
+    // 场景第 2 步：放弃并确认后回详情页，「待补付」与付款链接消失，价格
+    // 仍是旧价，库里转 void。
+    await abandon.click();
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("heading", { name: "Abandon this top-up?" }),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Abandon top-up" }).click();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Abandon top-up" }),
+    ).toHaveCount(0);
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$120.00");
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("void");
+    expect((await repo.getJob(job.id))?.price).toBe(12000);
+
+    await cancelE2eJob("requester-1", job.id);
+  });
+
+  test("放弃补付场景：补付期间降过价的待补付显示失效、只能放弃，放弃后只显示当前价格（#2297）", async () => {
+    const page = requesterPage!;
+    const jobPrice = () =>
+      page
+        .getByText("Job price", { exact: true })
+        .filter({ visible: true })
+        .locator("..");
+
+    // 加价到 NZ$150 的 pending Top-up，补付期间降价到 NZ$110：110 + 30 ≠ 150，
+    // Top-up 仍 pending（降价不动它，由详情页按 stale 显示）。
+    const job = await publishE2eJob("requester-1", "E2E stale scenario job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    await changeE2eJobPrice("requester-1", job.id, 11000);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+
+    // 入口同上：「我的 Job」列表点进详情。
+    await page.goto("/requester/jobs");
+    const listRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E stale scenario job" });
+    await expect(listRow).toHaveCount(1);
+    await listRow.getByRole("link", { name: "E2E stale scenario job" }).click();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
+
+    // 场景第 3 步：不给「去付款」，只有失效说明与「放弃补付」。
+    await expect(
+      page.getByText("Top-up pending", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("The price has changed; this top-up no longer applies"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+    const abandon = page.getByRole("button", { name: "Abandon top-up" });
+    await expect(abandon).toHaveCount(1);
+
+    // 放弃后恢复成只显示当前价格：徽章、失效说明、放弃按钮、付款链接都消失。
+    await abandon.click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Abandon top-up" })
+      .click();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByText("The price has changed; this top-up no longer applies"),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Abandon top-up" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$110.00");
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("void");
+    expect((await repo.getJob(job.id))?.price).toBe(11000);
+
+    await cancelE2eJob("requester-1", job.id);
+  });
+
   // Grab 后取消（#632 / #782 / #784 / #893）：#784 起取消入口在 Assignment
   // 处于 grabbed / checkedIn 时也显示，这里走真实 UI（按钮 → 确认框 →
   // 提交）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
@@ -4404,6 +4548,93 @@ test.describe.serial("主链路", () => {
       await cancelE2eJob("requester-1", job.id);
       await expectPhoto(page, 404);
       await expectPhoto(requesterPage!, 200);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // Worker 的 Job 详情页显示照片（#2268，#1492 拆 5/6，票面 Browser
+  // check）：Job 由 publishE2eJob 发（Mount Wellington），照片经
+  // e2ePhotoStore 放进 S3 桩再 saveJobPhotoRefs。现建一个 Worker（号码
+  // 整场唯一，资料同 #2267 用例），新 context 登录：带照片的开放单详情页
+  // 有「Photos」区块、恰 1 张图（alt「Job photo 1」）且真加载；没照片的
+  // 开放单先断言 Description 在、再断言没有照片区块；Grab 后本单 Worker
+  // 仍看到照片。loader 判不可见时返回空 photoSrcs 由
+  // app/routes/worker.jobs.$jobId.test.ts 覆盖。
+  test("Worker 详情页显示 Job 照片：开放单有图 / 无照片单无区块 / Grab 后仍可见（#2268）", async ({
+    browser,
+  }) => {
+    const photoJob = await publishE2eJob(
+      "requester-1",
+      "E2E worker detail photo job",
+    );
+    const ref = await e2ePhotoStore().put(
+      Uint8Array.from(PLACEHOLDER_PHOTO.buffer),
+      "image/png",
+    );
+    await repo.saveJobPhotoRefs(photoJob.id, [ref]);
+    const plainJob = await publishE2eJob(
+      "requester-1",
+      "E2E worker detail plain job",
+    );
+
+    const viewer = await repo.createUser({
+      phone: "+64210002268",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: viewer.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    const expectOnePhoto = async () => {
+      const photosHeading = page.getByRole("heading", {
+        name: "Photos",
+        exact: true,
+      });
+      await expect(photosHeading).toBeVisible();
+      const photos = photosHeading.locator("..").locator("img");
+      await expect(photos).toHaveCount(1);
+      await expect(photos.first()).toHaveAttribute("src", `/photos/${ref}`);
+      await expect(photos.first()).toHaveAttribute("alt", "Job photo 1");
+      await expect
+        .poll(() =>
+          photos
+            .first()
+            .evaluate((el) => (el as HTMLImageElement).naturalWidth),
+        )
+        .toBeGreaterThan(0);
+    };
+    try {
+      await login(page, "+64210002268", `/worker/jobs/${photoJob.id}`);
+      await expect(
+        page.getByRole("heading", { name: "E2E worker detail photo job" }),
+      ).toBeVisible();
+      await expectOnePhoto();
+      await fullPageScreenshot(page, "test-results/worker-2268-job-photos.png");
+
+      // 没照片的开放单：页面主体在，照片区块不在。
+      const response = await page.goto(`/worker/jobs/${plainJob.id}`);
+      expect(response?.status()).toBe(200);
+      await expect(
+        page.getByRole("heading", { name: "Description", exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Photos", exact: true }),
+      ).toHaveCount(0);
+
+      // Grab 后本单 Worker 打开详情页仍看到照片。
+      await grab(viewer.id, photoJob.id);
+      await page.goto(`/worker/jobs/${photoJob.id}`);
+      await expectOnePhoto();
     } finally {
       await context.close();
     }

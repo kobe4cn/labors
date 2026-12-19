@@ -46,6 +46,7 @@ import type {
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
+  GatewayRefundVoidInput,
   Job,
   JobFundingSource,
   JobPayment,
@@ -2001,7 +2002,13 @@ export class PostgresRepository implements Repository {
       this.db
         .select()
         .from(schema.gatewayRefunds)
-        .where(inArray(schema.gatewayRefunds.jobId, plausible)),
+        .where(
+          and(
+            inArray(schema.gatewayRefunds.jobId, plausible),
+            // 已作废的退款不算已退（#2342）：钱会随重新派发再退一次
+            isNull(schema.gatewayRefunds.voidedAt),
+          ),
+        ),
       this.db
         .select()
         .from(schema.gatewayRefundParts)
@@ -2017,7 +2024,9 @@ export class PostgresRepository implements Repository {
           amount: schema.gatewayRefundEvents.amount,
           origin: schema.gatewayRefundEvents.origin,
           status: schema.gatewayRefundEvents.status,
-          recorded: sql<boolean>`(exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.reference} = ${schema.gatewayRefundEvents.refundId}) or exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.reference} = ${schema.gatewayRefundEvents.refundId}))`,
+          // 落库的判断不含已作废的退款（#2342）：作废行的退款号不在
+          // 集合里，它的 failed 事件不再扣回金额（口径见 refund-ledger.ts）
+          recorded: sql<boolean>`(exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.reference} = ${schema.gatewayRefundEvents.refundId} and ${schema.gatewayRefunds.voidedAt} is null) or exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.reference} = ${schema.gatewayRefundEvents.refundId}))`,
         })
         .from(schema.gatewayRefundEvents)
         .where(
@@ -2945,7 +2954,9 @@ export class PostgresRepository implements Repository {
     // 集合。三条都是全表聚合，查询次数不随分录数增长（#1101）
     const refunded = await this.db
       .select({ ledgerEntryId: schema.gatewayRefunds.ledgerEntryId })
-      .from(schema.gatewayRefunds);
+      .from(schema.gatewayRefunds)
+      // 已作废的行不算已处理（#2342）：分录要回到待派发重新发
+      .where(isNull(schema.gatewayRefunds.voidedAt));
     const shortfalls = await this.db
       .select({
         ledgerEntryId: schema.gatewayRefundShortfalls.ledgerEntryId,
@@ -3000,7 +3011,8 @@ export class PostgresRepository implements Repository {
             sql`${entries.fromAccount} like 'SECURED:%'`,
             eq(entries.fromAccount, "FEE"),
           ),
-          sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id})`,
+          // 作废的行不算已处理（#2342）：分录回到待派发
+          sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
           sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
           sql`coalesce((select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id}), 0) < ${entries.amount}`,
           sql`exists (select 1 from ${schema.jobPayments} where ${schema.jobPayments.jobId} = ${entries.jobId} and ${schema.jobPayments.paymentIntentId} is not null)`,
@@ -3020,8 +3032,11 @@ export class PostgresRepository implements Repository {
     const rows = await this.db
       .select()
       .from(schema.gatewayRefunds)
+      // 已作废的行不算已发出的退款（#2342）
+      .where(isNull(schema.gatewayRefunds.voidedAt))
       // 顺序不是契约的一部分（端口注释写明），这里只保证结果稳定：
-      // created_at 精度到毫秒，同一毫秒的记录按主键排
+      // created_at 精度到毫秒，同一毫秒的记录按分录 id 排（表上没有
+      // 主键，#2342）
       .orderBy(
         asc(schema.gatewayRefunds.createdAt),
         asc(schema.gatewayRefunds.ledgerEntryId),
@@ -3032,12 +3047,14 @@ export class PostgresRepository implements Repository {
       paymentIntentId: row.paymentIntentId,
       amount: row.amount,
       reference: row.reference,
+      createdAt: row.createdAt,
     }));
   }
 
   async recordGatewayRefund(record: GatewayRefundRecord): Promise<void> {
-    // 同一 ledgerEntryId 重复落记录幂等（onConflictDoNothing），对齐
-    // 内存 fake 的 Map 写入语义
+    // 同一 ledgerEntryId 已有未作废记录时重复落记录幂等（ON CONFLICT
+    // DO NOTHING 只对未作废行的部分唯一索引生效，#2342），对齐内存
+    // fake 的 Map 写入语义；作废后再落写出的是一条新记录
     await this.db
       .insert(schema.gatewayRefunds)
       .values({
@@ -3046,9 +3063,58 @@ export class PostgresRepository implements Repository {
         paymentIntentId: record.paymentIntentId,
         amount: record.amount,
         reference: record.reference,
-        createdAt: new Date(),
+        createdAt: record.createdAt ?? new Date(),
       })
-      .onConflictDoNothing();
+      .onConflictDoNothing({
+        target: schema.gatewayRefunds.ledgerEntryId,
+        where: sql`voided_at is null`,
+      });
+  }
+
+  async voidGatewayRefund(input: GatewayRefundVoidInput): Promise<boolean> {
+    // 作废与作废记录在同一个事务里（#2342）：条件 UPDATE 只命中该分录
+    // 未作废、reference 等于传入退款号的那条（部分唯一索引保证未作废
+    // 行至多一条），影响行数为 1 才追加作废记录；命中 0 行（退款号不
+    // 匹配、已作废、本来就没发过）时两张表都不写、返回 false。并发
+    // 作废同一行：后到的 UPDATE 等锁、醒来后按已提交的新值重判条件，
+    // voided_at 已非空、命中 0 行，作废记录也只会有一条。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const voided = await tx
+          .update(schema.gatewayRefunds)
+          .set({ voidedAt: input.at })
+          .where(
+            and(
+              eq(schema.gatewayRefunds.ledgerEntryId, input.ledgerEntryId),
+              eq(schema.gatewayRefunds.reference, input.refundId),
+              isNull(schema.gatewayRefunds.voidedAt),
+            ),
+          )
+          .returning({
+            amount: schema.gatewayRefunds.amount,
+            createdAt: schema.gatewayRefunds.createdAt,
+          });
+        if (voided.length !== 1) {
+          return false;
+        }
+        const record = voided[0]!;
+        await tx.insert(schema.gatewayRefundVoids).values({
+          id: crypto.randomUUID(),
+          ledgerEntryId: input.ledgerEntryId,
+          refundId: input.refundId,
+          amount: record.amount,
+          refundedAt: record.createdAt,
+          operatorId: input.operatorId,
+          reason: input.reason,
+          at: input.at,
+        });
+        return true;
+      });
+    } catch (error) {
+      // 作废记录带着 Operator 填的 reason，其他写库错误的 message /
+      // stack 会带上它——剥掉，#1307 的红线。
+      throw redactedDbError("voidGatewayRefund", error);
+    }
   }
 
   async recordGatewayRefundShortfall(
@@ -3086,7 +3152,13 @@ export class PostgresRepository implements Repository {
     const refundRows = await this.db
       .select()
       .from(schema.gatewayRefunds)
-      .where(inArray(schema.gatewayRefunds.jobId, plausible))
+      .where(
+        and(
+          inArray(schema.gatewayRefunds.jobId, plausible),
+          // 已作废的行不算已发出的退款（#2342）
+          isNull(schema.gatewayRefunds.voidedAt),
+        ),
+      )
       .orderBy(
         asc(schema.gatewayRefunds.createdAt),
         asc(schema.gatewayRefunds.ledgerEntryId),
@@ -3106,6 +3178,7 @@ export class PostgresRepository implements Repository {
         paymentIntentId: row.paymentIntentId,
         amount: row.amount,
         reference: row.reference,
+        createdAt: row.createdAt,
       })),
       shortfalls: shortfallRows.map((row) => ({
         ledgerEntryId: row.ledgerEntryId,
@@ -3272,7 +3345,7 @@ export class PostgresRepository implements Repository {
     // 先在事务里逐项查冲突再插入（普通 INSERT，不用 ON CONFLICT DO
     // NOTHING——那是派发规则的幂等语义，这里冲突要报出来）。并发时两边
     // 都可能先查过：后到的那边撞 refund_id 唯一约束或 gateway_refunds
-    // 主键，事务整体回滚，同样映射成两种结果，不冒成 500。
+    // 的部分唯一索引，事务整体回滚，同样映射成两种结果，不冒成 500。
     try {
       return await this.db.transaction(async (tx) => {
         const takenByRegistration = await tx
@@ -3301,6 +3374,7 @@ export class PostgresRepository implements Repository {
         const recorded = await tx.execute(sql`
           select 1 from ${schema.gatewayRefunds}
             where ${schema.gatewayRefunds.ledgerEntryId} = ${input.ledgerEntryId}
+              and ${schema.gatewayRefunds.voidedAt} is null
           union all
           select 1 from ${schema.gatewayRefundShortfalls}
             where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${input.ledgerEntryId}
@@ -3354,7 +3428,8 @@ export class PostgresRepository implements Repository {
         return { ok: false, reason: "duplicateRefundId" };
       }
       if (
-        isUniqueViolationOn(error, "gateway_refunds_pkey") ||
+        // 同一分录的未作废行已有记录（部分唯一索引，#2342 起不再有主键）
+        isUniqueViolationOn(error, "gateway_refunds_active_entry_unique") ||
         isUniqueViolationOn(error, "gateway_refund_shortfalls_pkey")
       ) {
         return { ok: false, reason: "alreadyRecorded" };
@@ -3400,6 +3475,7 @@ export class PostgresRepository implements Repository {
         const recorded = await tx.execute(sql`
           select 1 from ${schema.gatewayRefunds}
             where ${schema.gatewayRefunds.ledgerEntryId} = ${input.ledgerEntryId}
+              and ${schema.gatewayRefunds.voidedAt} is null
           union all
           select 1 from ${schema.gatewayRefundShortfalls}
             where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${input.ledgerEntryId}
@@ -3533,7 +3609,8 @@ export class PostgresRepository implements Repository {
           eq(entries.jobId, jobId),
           sql`${entries.toAccount} like 'REQUESTER:%'`,
           or(sql`${entries.fromAccount} like 'SECURED:%'`, eq(entries.fromAccount, "FEE")),
-          sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id})`,
+          // 作废的行不算已处理（#2342）：分录回到可登记的候选里
+          sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
           sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
           sql`((${splitPath} and ${partsTotal} < ${entries.amount}) or (not ${splitPath} and not exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id})))`,
         ),

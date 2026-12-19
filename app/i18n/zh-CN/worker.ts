@@ -37,6 +37,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.metaTitle": "工单详情 · Labors",
   "worker.jobDetail.youReceive": "到手金额",
   "worker.jobDetail.descriptionTitle": "工作内容",
+  // Job 发布照片区块（#2268）：标题与每张图的 alt（带序号拼，写法同
+  // requester.jobDetail.photoAlt）。
+  "worker.jobDetail.photosTitle": "照片",
+  "worker.jobDetail.photoAlt": "工单照片",
   // 所需 Credential 列表的标题（#501）；空列表整块不显示。
   "worker.jobDetail.requiredCredentials": "所需资质",
   "worker.jobDetail.grab": "抢单",

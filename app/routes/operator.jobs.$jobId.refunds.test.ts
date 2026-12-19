@@ -881,6 +881,7 @@ describe("/operator/jobs/:jobId/refunds action：部分退款的差额确认（#
         paymentIntentId: intentId,
         amount: 9_900,
         reference: refundId,
+        createdAt: NOW,
       },
     ]);
     expect(await state.repo!.listGatewayRefundOutcomes([jobId])).toEqual({
@@ -1461,6 +1462,7 @@ describe("/operator/jobs/:jobId/refunds action：登记成功与重复登记", (
         paymentIntentId: intentId,
         amount: 10_000,
         reference: refundId,
+        createdAt: NOW,
       },
     ]);
 
