@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   default as OperatorRefundRegistrationPage,
+  formErrorMessage,
   RegistrationConfirmDetails,
   RegistrationTable,
   type EntryRow,
@@ -19,9 +20,37 @@ import { buttonTagsByName } from "../test/markup";
 import type { Lang } from "../i18n";
 
 const ENTRIES: EntryRow[] = [
-  { id: "entry-1", source: "jobPrice", amount: 10_000, at: "8 Dec, 8:00 pm" },
-  { id: "entry-2", source: "serviceFee", amount: 1_100, at: "8 Dec, 8:00 pm" },
+  {
+    id: "entry-1",
+    source: "jobPrice",
+    amount: 10_000,
+    at: "8 Dec, 8:00 pm",
+    path: "original",
+    registeredAmount: 0,
+    remainingAmount: 10_000,
+  },
+  {
+    id: "entry-2",
+    source: "serviceFee",
+    amount: 1_100,
+    at: "8 Dec, 8:00 pm",
+    path: "original",
+    registeredAmount: 0,
+    remainingAmount: 1_100,
+  },
 ];
+
+/** 拆分路径的分录（#2309）：已在 Top-up 上登记 52.80，剩 97.20。单独放，
+ * 不并进 ENTRIES——那边的用例按「Job price 单元格恰好一个」断言。 */
+const SPLIT_ENTRY: EntryRow = {
+  id: "entry-3",
+  source: "jobPrice",
+  amount: 15_000,
+  at: "9 Dec, 8:00 pm",
+  path: "split",
+  registeredAmount: 5_280,
+  remainingAmount: 9_720,
+};
 
 const BASE = {
   lang: "en" as Lang,
@@ -55,6 +84,35 @@ function render(overrides: Partial<typeof BASE> = {}): string {
  * 这里的标签文字没有正则特殊字符。 */
 function cellTags(html: string, text: string): string[] {
   return html.match(new RegExp(`<td[^>]*>${text}</td>`, "g")) ?? [];
+}
+
+/** 表格里含 marker 文字的 <tr>（整行标记）。 */
+function rowsContaining(html: string, marker: string): string[] {
+  return (html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/g) ?? []).filter((row) =>
+    row.includes(marker),
+  );
+}
+
+/** 文字等于 text 的 <dt> 个数。 */
+function dtCount(html: string, text: string): number {
+  return html.match(new RegExp(`<dt[^>]*>${text}</dt>`, "g"))?.length ?? 0;
+}
+
+/** <dt>label</dt> 紧跟的 <dd> 里的文字（去标签）。 */
+function ddAfter(html: string, label: string): string | undefined {
+  const match = new RegExp(
+    `<dt[^>]*>${label}</dt><dd[^>]*>([\\s\\S]*?)</dd>`,
+  ).exec(html);
+  return match?.[1]!.replace(/<[^>]+>/g, "");
+}
+
+/** 页面顶部 info 提示（Alert tone="info" → role="status"）的正文。 */
+function statusTexts(html: string): string[] {
+  return [
+    ...html.matchAll(
+      /<div role="status"[^>]*>[\s\S]*?<div class="text-sm">(?:<p class="font-semibold">[\s\S]*?<\/p>)?<div>([\s\S]*?)<\/div>/g,
+    ),
+  ].map((match) => match[1]!);
 }
 
 describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
@@ -108,11 +166,108 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     expect(html).not.toContain("Refund Service Fee");
   });
 
-  // #2139：提示要写明按分录逐条退款、金额必须等于分录。
-  it("页面顶部有按分录逐条退款的提示", () => {
-    const html = render();
-    expect(html).toContain("one refund per entry");
-    expect(html).toContain("must equal the entry amount exactly");
+  // #2139：提示按分录分别退款；#2309：两种金额口径都讲清，不再笼统写
+  // 「退款金额必须与分录完全相等」（只对原路径成立）。
+  it("en：页面顶部提示分别讲原路径与拆分路径的应登口径", () => {
+    const hints = statusTexts(render());
+    expect(hints).toHaveLength(1);
+    const hint = hints[0]!;
+    expect(hint).toContain("Refund each entry separately in the Stripe dashboard.");
+    expect(hint).toContain(
+      "A regular entry is refunded once on the first payment, and the refund amount must equal the entry amount.",
+    );
+    expect(hint).toContain(
+      "each refund must equal the smaller of what that payment could still refund at the time and the entry&#x27;s remaining amount, so the payment you register first changes the amount owed on the next one.",
+    );
+    expect(hint).not.toContain("must equal the entry amount exactly");
+  });
+
+  it("zh-CN：页面顶部提示分别讲原路径与拆分路径的应登口径", () => {
+    const hints = statusTexts(render({ lang: "zh-CN" }));
+    expect(hints).toHaveLength(1);
+    const hint = hints[0]!;
+    expect(hint).toContain("普通分录一次退在首次付款上，退款金额必须与分录金额完全相等。");
+    expect(hint).toContain(
+      "每笔应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+    );
+    expect(hint).not.toContain("一条分录对应一笔退款");
+  });
+
+  it("en：拆分行的金额格显示已登记 / 剩余金额，原路径行不显示", () => {
+    const html = render({ entries: [...ENTRIES, SPLIT_ENTRY] });
+    const splitRows = rowsContaining(html, "NZ$150.00");
+    expect(splitRows).toHaveLength(1);
+    const splitRow = splitRows[0]!;
+    expect(ddAfter(splitRow, "Registered")).toBe("NZ$52.80");
+    expect(ddAfter(splitRow, "Remaining")).toBe("NZ$97.20");
+    // 整张表只有拆分那一行有这两项。
+    expect(dtCount(html, "Registered")).toBe(1);
+    expect(dtCount(html, "Remaining")).toBe(1);
+    const originalRows = rowsContaining(html, "NZ$100.00");
+    expect(originalRows).toHaveLength(1);
+    expect(dtCount(originalRows[0]!, "Registered")).toBe(0);
+    expect(dtCount(originalRows[0]!, "Remaining")).toBe(0);
+  });
+
+  it("zh-CN：拆分行的金额格显示 已登记 / 剩余", () => {
+    const html = render({ lang: "zh-CN", entries: [...ENTRIES, SPLIT_ENTRY] });
+    const splitRows = rowsContaining(html, "NZ$150.00");
+    expect(splitRows).toHaveLength(1);
+    expect(ddAfter(splitRows[0]!, "已登记")).toBe("NZ$52.80");
+    expect(ddAfter(splitRows[0]!, "剩余")).toBe("NZ$97.20");
+    expect(dtCount(html, "已登记")).toBe(1);
+  });
+
+  it("en：拆分分录的确认框显示已登记 / 剩余金额；原路径分录的确认框不显示", () => {
+    const split = renderToStaticMarkup(
+      <RegistrationConfirmDetails
+        entry={SPLIT_ENTRY}
+        draft={{ refundId: "re_split_1", reason: "Refunded in Stripe" }}
+        lang="en"
+      />,
+    );
+    expect(ddAfter(split, "Entry amount")).toBe("NZ$150.00");
+    expect(ddAfter(split, "Registered")).toBe("NZ$52.80");
+    expect(ddAfter(split, "Remaining")).toBe("NZ$97.20");
+
+    const original = renderToStaticMarkup(
+      <RegistrationConfirmDetails
+        entry={ENTRIES[0]!}
+        draft={{ refundId: "re_original_1", reason: "Refunded in Stripe" }}
+        lang="en"
+      />,
+    );
+    expect(dtCount(original, "Entry amount")).toBe(1);
+    expect(dtCount(original, "Registered")).toBe(0);
+    expect(dtCount(original, "Remaining")).toBe(0);
+  });
+
+  it("zh-CN：拆分分录的确认框显示 已登记 / 剩余", () => {
+    const html = renderToStaticMarkup(
+      <RegistrationConfirmDetails
+        entry={SPLIT_ENTRY}
+        draft={{ refundId: "re_split_2", reason: "Stripe 后台手工退" }}
+        lang="zh-CN"
+      />,
+    );
+    expect(ddAfter(html, "已登记")).toBe("NZ$52.80");
+    expect(ddAfter(html, "剩余")).toBe("NZ$97.20");
+  });
+
+  // #2309：core 的 amountMismatch 只有 code，页面按所选分录的 path 选文案。
+  it("amountMismatch：拆分分录用拆分口径的文案，原路径保留「必须等于分录金额」（en / zh-CN）", () => {
+    expect(formErrorMessage("en", "amountMismatch", "split")).toBe(
+      "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.",
+    );
+    expect(formErrorMessage("en", "amountMismatch", "original")).toBe(
+      "The refund amount must equal the selected entry amount exactly.",
+    );
+    expect(formErrorMessage("zh-CN", "amountMismatch", "split")).toBe(
+      "拆分登记的分录，每笔退款应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
+    );
+    expect(formErrorMessage("zh-CN", "amountMismatch", "original")).toBe(
+      "退款金额必须等于所选分录的金额。",
+    );
   });
 
   it("busy=true：表格里每个「登记退款」按钮都禁用（#2196）", () => {

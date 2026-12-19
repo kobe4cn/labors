@@ -3,8 +3,11 @@
 // 整单退款在账本里是两条分录——工单价格一条、平台服务费一条，要按分录
 // 逐条退、一笔退款对应一条分录），退完把 Stripe 退款号登记回来，派发
 // 对账才能把这条例入已退。列表来自 listRegistrableRefundEntries（有网关
-// 记录的分录不出现），登记走 registerExternalRefund（core 里查网关、
-// 锁、写 gateway_refunds + 审计）。财务门禁（ADR 0006）：布局 loader 只
+// 记录的分录不出现，拆分路径的分录登满才消失），登记走
+// registerExternalRefund（core 里查网关、锁，原路径写 gateway_refunds、
+// 拆分路径按 PaymentIntent 逐笔写 gateway_refund_parts，外加审计）。
+// #2309：拆分路径的分录在表格、表单摘要与确认框里显示已登记 / 剩余
+// 金额，金额不符的提示按 entry.path 选口径。财务门禁（ADR 0006）：布局 loader 只
 // 挡非 Operator，这里 loader / action 都自己 requireOperator(request,
 // "finance")；普通运营访问 403。
 import { useEffect, useState } from "react";
@@ -72,6 +75,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       source: entry.source,
       amount: entry.amount,
       at: formatDateTime(entry.at, lang),
+      path: entry.path,
+      registeredAmount: entry.registeredAmount,
+      remainingAmount: entry.remainingAmount,
     })),
   };
 }
@@ -237,10 +243,13 @@ function reasonErrorMessage(lang: "en" | "zh-CN", error: string): string {
   return t(lang, "operator.refundRegistration.form.reasonRequired");
 }
 
-/** 错误文案：switch 显式映射错误码到固定话术，不拼模板键。 */
-function formErrorMessage(
+/** 错误文案：switch 显式映射错误码到固定话术，不拼模板键。core 的
+ * amountMismatch 只有 code，原路径和拆分路径的应登口径不同（#2309），
+ * 只能按表单所选分录的 path 选文案。 */
+export function formErrorMessage(
   lang: "en" | "zh-CN",
   error: RefundRegistrationFormError,
+  path: EntryRow["path"],
 ): string {
   switch (error) {
     case "unconfirmed":
@@ -256,7 +265,12 @@ function formErrorMessage(
     case "paymentNotOfJob":
       return t(lang, "operator.refundRegistration.error.paymentNotOfJob");
     case "amountMismatch":
-      return t(lang, "operator.refundRegistration.error.amountMismatch");
+      return t(
+        lang,
+        path === "split"
+          ? "operator.refundRegistration.error.amountMismatchSplit"
+          : "operator.refundRegistration.error.amountMismatch",
+      );
     case "entryNotRegistrable":
       return t(lang, "operator.refundRegistration.error.entryNotRegistrable");
     case "duplicateRefundId":
@@ -285,7 +299,36 @@ export type EntryRow = {
   source: RefundEntrySource;
   amount: Cents;
   at: string;
+  /** 登记路径（#2096）：split 按 PaymentIntent 逐笔登记，登满才离开列表。 */
+  path: "original" | "split";
+  /** 已登记金额：原路径恒为 0，页面只对拆分路径显示。 */
+  registeredAmount: Cents;
+  remainingAmount: Cents;
 };
+
+/** 拆分路径分录的已登记 / 剩余金额（#2309），表格金额格与表单摘要共用；
+ * 原路径不渲染（一次登满，已登记恒为 0，显示了只是噪音）。 */
+function SplitAmounts({ entry, lang }: { entry: EntryRow; lang: "en" | "zh-CN" }) {
+  if (entry.path !== "split") {
+    return null;
+  }
+  return (
+    <dl className="mt-1 flex flex-col gap-0.5 text-xs text-muted-foreground">
+      <div className="flex justify-end gap-2">
+        <dt>{t(lang, "operator.refundRegistration.registered")}</dt>
+        <dd className="tabular-nums">
+          <Money cents={entry.registeredAmount} lang={lang} />
+        </dd>
+      </div>
+      <div className="flex justify-end gap-2">
+        <dt>{t(lang, "operator.refundRegistration.remaining")}</dt>
+        <dd className="tabular-nums">
+          <Money cents={entry.remainingAmount} lang={lang} />
+        </dd>
+      </div>
+    </dl>
+  );
+}
 
 /** 分录摘要的本地化标签：SECURED: 出资是工单价格、FEE 出资是平台服务费
  * （判定在 Repository 的 refundEntrySource，#2196）。表格、表单摘要与
@@ -330,7 +373,7 @@ function RegistrationForm({
   const result = formResultOf(fetcher.data);
   const refundIdError =
     result !== undefined && result.field === "refundId"
-      ? formErrorMessage(lang, result.error)
+      ? formErrorMessage(lang, result.error, entry.path)
       : undefined;
   const serverReasonError =
     result !== undefined && result.field === "reason"
@@ -339,10 +382,12 @@ function RegistrationForm({
   const reasonError = serverReasonError ?? clientReasonError;
   const formError =
     result !== undefined && result.field === undefined
-      ? formErrorMessage(lang, result.error)
+      ? formErrorMessage(lang, result.error, entry.path)
       : undefined;
   // fetcher.data 初始为 undefined，成功是 null：idle + null 即成功。
-  // 成功后 loader 重验证，这条分录从列表里消失，父组件关掉表单。
+  // 成功后 loader 重验证：原路径这条分录从列表里消失；拆分路径没登满时
+  // 还在列表里，但父组件照样关掉表单（#2309）——selected 是提交前的快照，
+  // 留着会显示过期的已登记 / 剩余金额，要再登就从表格重新选一次。
   useEffect(() => {
     if (fetcher.state === "idle" && fetcher.data === null) {
       onDone();
@@ -377,12 +422,13 @@ function RegistrationForm({
       >
         <input type="hidden" name="ledgerEntryId" value={entry.id} />
         {formError ? <Alert tone="destructive">{formError}</Alert> : null}
-        <p className="flex items-baseline justify-between gap-4 text-sm">
+        <div className="flex items-baseline justify-between gap-4 text-sm">
           <span className="min-w-0">{sourceLabel(entry.source, lang)}</span>
-          <span className="shrink-0 tabular-nums">
+          <span className="shrink-0 text-right tabular-nums">
             <Money cents={entry.amount} lang={lang} />
+            <SplitAmounts entry={entry} lang={lang} />
           </span>
-        </p>
+        </div>
         <Field
           label={t(lang, "operator.refundRegistration.form.refundId")}
           error={refundIdError}
@@ -496,6 +542,26 @@ export function RegistrationConfirmDetails({
           <Money cents={entry.amount} lang={lang} />
         </dd>
       </div>
+      {entry.path === "split" ? (
+        <>
+          <div className="flex gap-3">
+            <dt className="shrink-0 text-muted-foreground">
+              {t(lang, "operator.refundRegistration.registered")}
+            </dt>
+            <dd className="tabular-nums font-semibold">
+              <Money cents={entry.registeredAmount} lang={lang} />
+            </dd>
+          </div>
+          <div className="flex gap-3">
+            <dt className="shrink-0 text-muted-foreground">
+              {t(lang, "operator.refundRegistration.remaining")}
+            </dt>
+            <dd className="tabular-nums font-semibold">
+              <Money cents={entry.remainingAmount} lang={lang} />
+            </dd>
+          </div>
+        </>
+      ) : null}
       <div className="flex gap-3">
         <dt className="shrink-0 text-muted-foreground">
           {t(lang, "operator.refundRegistration.confirm.refundId")}
@@ -546,7 +612,12 @@ export function RegistrationTable({
       key: "amount",
       header: t(lang, "operator.refundRegistration.column.amount"),
       align: "right",
-      render: (row) => <Money cents={row.amount} lang={lang} />,
+      render: (row) => (
+        <>
+          <Money cents={row.amount} lang={lang} />
+          <SplitAmounts entry={row} lang={lang} />
+        </>
+      ),
     },
     {
       key: "actions",
@@ -609,8 +680,8 @@ export default function OperatorRefundRegistrationPage() {
       />
       <Card>
         <CardTitle>{t(lang, "operator.refundRegistration.title")}</CardTitle>
-        {/* #2139：提示按分录逐条退款（一条分录对应一笔退款），金额要含
-            平台服务费那条分录，别把整单金额一次退掉。 */}
+        {/* #2139：提示按分录分别退款，金额要含平台服务费那条分录，别把
+            整单金额一次退掉；#2309：原路径与拆分路径的应登口径分开讲。 */}
         <div className="mt-3">
           <Alert tone="info">
             {t(lang, "operator.refundRegistration.hint")}

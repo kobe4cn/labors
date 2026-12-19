@@ -264,6 +264,59 @@ async function seedRegistrable() {
   return { jobId, intentId, entryId: entry.id, refundId };
 }
 
+/** 拆分路径 amountMismatch 的完整文案（#2309，渲染测试同一口径）。 */
+const SPLIT_MISMATCH_EN =
+  "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.";
+const SPLIT_MISMATCH_ZH =
+  "拆分登记的分录，每笔退款应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。";
+
+/**
+ * 拆分路径种子（#2096 / #2309，照 refund-registration.test.ts 的
+ * seedSplitRegistrable 移植）：已付款的 Job（首次付款 PI）+ 一笔在分录
+ * 产生前已生效、PI 已 succeeded 的加价 Top-up（实收 5_280）+ 一条金额
+ * 10_000 的工单价格退款分录（path = split）+ 网关上一笔退在 Top-up PI
+ * 上的外退款（默认 5_280 = 该来源本应退的金额）。
+ */
+async function seedSplitRegistrable(overrides: { refundAmount?: number } = {}) {
+  const { jobId, intentId } = await setupPaidJob();
+  const repo = state.repo!;
+  const payments = state.gateway!;
+  const saved = await repo.savePendingTopUp({
+    jobId,
+    kind: "price_change",
+    newPrice: 10_000 + 5_000,
+    amount: 5_000,
+    fee: 280,
+  });
+  const topUpIntent = await payments.createTopUpPaymentIntent({
+    jobId,
+    topUpId: saved.id,
+    amount: 5_000 + 280,
+  });
+  await payments.succeed(topUpIntent.id);
+  await repo.setTopUpPaymentIntent(saved.id, topUpIntent.id);
+  const applied = await repo.applyTopUpPriceChange(
+    saved.id,
+    { status: "open", price: 10_000 },
+    [],
+    new Date(NOW.getTime() - 60_000),
+  );
+  // Top-up 确实生效：否则后面的断言说明不了拆分路径
+  expect(applied).toBeDefined();
+  const entry = await appendRefundEntry(jobId);
+  const refundId = seedGatewayRefund(
+    topUpIntent.id,
+    overrides.refundAmount ?? 5_280,
+  );
+  return {
+    jobId,
+    intentId,
+    topUpIntentId: topUpIntent.id,
+    entryId: entry.id,
+    refundId,
+  };
+}
+
 /** 一份登记表单（默认全合法）。 */
 function refundForm(
   fields: {
@@ -432,12 +485,18 @@ describe("/operator/jobs/:jobId/refunds loader：待登记分录列表", () => {
         source: "jobPrice",
         amount: 10_000,
         at: formatDateTime(NOW, "en"),
+        path: "original",
+        registeredAmount: 0,
+        remainingAmount: 10_000,
       },
       {
         id: fee.id,
         source: "serviceFee",
         amount: 1_100,
         at: formatDateTime(NOW, "en"),
+        path: "original",
+        registeredAmount: 0,
+        remainingAmount: 1_100,
       },
     ]);
   });
@@ -908,7 +967,7 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
 
   // #2139：金额必须等于所选分录——网关退款金额与分录不相等时拒绝，文案
   // 两种语言都要把这一点写明。
-  it("网关退款金额与分录不相等：400 amountMismatch；文案写明金额必须等于所选分录", async () => {
+  it("原路径：网关退款金额与分录不相等：400 amountMismatch；原路径文案写明金额必须等于所选分录", async () => {
     const { route } = await loadRoutes();
     const { jobId, entryId } = await seedRegistrable();
     const cookie = await financeCookie();
@@ -940,6 +999,42 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
     expect(
       t("zh-CN", "operator.refundRegistration.error.amountMismatch"),
     ).toContain("金额必须等于所选分录");
+  });
+
+  // #2309：拆分路径应登金额 = min(该 PaymentIntent 当时可退额, 分录剩余
+  // 金额)，金额对不上时页面用拆分路径的专用文案（组件按 entry.path 选），
+  // action 返回的错误码仍是 amountMismatch。
+  it("拆分路径：退在 Top-up 上的金额不等于应登额：400 amountMismatch，不写库；拆分文案讲清应登口径（en / zh-CN 完整文案）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId, refundId } = await seedSplitRegistrable({
+      refundAmount: 5_000,
+    });
+    const cookie = await financeCookie();
+
+    const parts = await state.repo!.listGatewayRefundParts([jobId]);
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(jobId, refundForm({ ledgerEntryId: entryId, refundId }), {
+          Cookie: cookie,
+        }),
+      )) as ActionData;
+
+      expect(result.data).toEqual({
+        error: "amountMismatch",
+        field: "refundId",
+      });
+      expect(result.init?.status).toBe(400);
+    });
+    expect(parts).toEqual([]);
+    expect(await state.repo!.listGatewayRefundParts([jobId])).toEqual([]);
+
+    const { t } = await import("../i18n");
+    expect(t("en", "operator.refundRegistration.error.amountMismatchSplit")).toBe(
+      SPLIT_MISMATCH_EN,
+    );
+    expect(
+      t("zh-CN", "operator.refundRegistration.error.amountMismatchSplit"),
+    ).toBe(SPLIT_MISMATCH_ZH);
   });
 
   it("分录不属于该 Job 的待登记分录（伪造 entryId）：409 entryNotRegistrable，不写库", async () => {
@@ -1070,5 +1165,72 @@ describe("/operator/jobs/:jobId/refunds action：登记成功与重复登记", (
 
     expect(state.repo!.externalRefundRegistrationList()).toHaveLength(1);
     expect(await state.repo!.listGatewayRefunds()).toHaveLength(1);
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds 拆分路径的已登记 / 剩余金额（#2309）", () => {
+  it("loader：拆分分录下发 path = split、已登记 0、剩余等于分录金额", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId } = await seedSplitRegistrable();
+    const cookie = await financeCookie();
+
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+
+    expect(data.entries).toEqual([
+      {
+        id: entryId,
+        source: "jobPrice",
+        amount: 10_000,
+        at: formatDateTime(NOW, "en"),
+        path: "split",
+        registeredAmount: 0,
+        remainingAmount: 10_000,
+      },
+    ]);
+  });
+
+  it("登记 Top-up 上的一笔后该行仍在、已登记 5_280 / 剩余 4_720；再登记首次付款上的 4_720 后该行消失", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, intentId, entryId, refundId } = await seedSplitRegistrable();
+    const cookie = await financeCookie();
+
+    const first = (await route.action(
+      actionArgs(jobId, refundForm({ ledgerEntryId: entryId, refundId }), {
+        Cookie: cookie,
+      }),
+    )) as ActionData;
+    expect(first.data).toBeNull();
+
+    const afterFirst = await route.loader(
+      loaderArgs(jobId, { Cookie: cookie }),
+    );
+    expect(afterFirst.entries).toHaveLength(1);
+    expect(afterFirst.entries[0]).toMatchObject({
+      id: entryId,
+      path: "split",
+      amount: 10_000,
+      registeredAmount: 5_280,
+      remainingAmount: 4_720,
+    });
+
+    const secondRefundId = seedGatewayRefund(intentId, 4_720);
+    const second = (await route.action(
+      actionArgs(
+        jobId,
+        refundForm({ ledgerEntryId: entryId, refundId: secondRefundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(second.data).toBeNull();
+    expect(
+      (await state.repo!.listGatewayRefundParts([jobId])).map(
+        (part) => part.amount,
+      ),
+    ).toEqual([5_280, 4_720]);
+
+    const afterSecond = await route.loader(
+      loaderArgs(jobId, { Cookie: cookie }),
+    );
+    expect(afterSecond.entries).toEqual([]);
   });
 });

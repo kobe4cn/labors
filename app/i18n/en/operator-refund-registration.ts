@@ -6,12 +6,15 @@ export default {
     "External refund registration · Labors",
   "operator.refundRegistration.title": "External refund registration",
   "operator.refundRegistration.description":
-    "Ledger refund entries of this job that have no gateway record yet. Register each one by its Stripe refund id.",
+    "Ledger refund entries of this job that are not fully registered yet. Register each refund by its Stripe refund id; an entry leaves the list once its whole amount is registered.",
   // A full refund is two ledger entries (Secured Amount and Service Fee,
-  // #2139): finance refunds each entry separately in the Stripe dashboard,
-  // and the refund amount must equal the entry exactly.
+  // #2139). Two amount rules (#2309): an original entry is refunded once on
+  // the first payment and must match the entry exactly; a split entry (a
+  // Top-up took effect before the refund, #2096) is refunded and registered
+  // per payment, each refund = min(what that payment could still refund,
+  // entry remaining) — same rule as expectedSplitPartAmount in core.
   "operator.refundRegistration.hint":
-    "A full refund is recorded as two entries: one for the job price, one for the service fee. Refund each entry separately in the Stripe dashboard (one refund per entry); the refund amount must equal the entry amount exactly.",
+    "A full refund is recorded as two entries: one for the job price, one for the service fee. Refund each entry separately in the Stripe dashboard. A regular entry is refunded once on the first payment, and the refund amount must equal the entry amount. A split entry (shown with registered and remaining amounts; the job had a top-up before the refund) is refunded and registered payment by payment: each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount, so the payment you register first changes the amount owed on the next one.",
   "operator.refundRegistration.backToJob": "Back to job",
   "operator.refundRegistration.column.at": "Recorded at",
   // #2196：来源列按分录来源显示本地化标签（Job price / Service Fee），
@@ -25,6 +28,10 @@ export default {
     "Every refund entry of this job already has a gateway record.",
   "operator.refundRegistration.form.title": "Register an external refund",
   "operator.refundRegistration.form.entryAmount": "Entry amount",
+  // Split entries only (#2309): how much is already registered as parts and
+  // how much is still left to register.
+  "operator.refundRegistration.registered": "Registered",
+  "operator.refundRegistration.remaining": "Remaining",
   "operator.refundRegistration.form.refundId": "Stripe refund id",
   "operator.refundRegistration.form.refundIdHelp":
     "The refund id from the Stripe dashboard, starting with re_.",
@@ -59,6 +66,9 @@ export default {
     "This refund is not on the first payment of this job.",
   "operator.refundRegistration.error.amountMismatch":
     "The refund amount must equal the selected entry amount exactly.",
+  // Split entries use this one instead (chosen by entry path in the page).
+  "operator.refundRegistration.error.amountMismatchSplit":
+    "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.",
   "operator.refundRegistration.error.entryNotRegistrable":
     "This entry already has a gateway record or no longer exists. Refresh the list.",
   "operator.refundRegistration.error.duplicateRefundId":
