@@ -321,6 +321,42 @@ describe("/requester/workers：名单", () => {
   });
 });
 
+// h1 与 meta title（#2317，#2262 拆 4a）：与导航入口一致的用词。
+// renderToStaticMarkup 会把 `&` 转义成 `&amp;`（写法照 dev.ui.test.tsx），
+// h1 恰好一个（存在且唯一，#1101）。
+describe("/requester/workers：h1 与 meta title（#2317）", () => {
+  function h1s(html: string): string[] {
+    return [...html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g)].map((m) =>
+      textOf(m[1]),
+    );
+  }
+
+  it("英文界面：h1 是「Favorites & blocks」", async () => {
+    await seedActors();
+    const cookie = await requesterCookie();
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(h1s(renderPage(data))).toEqual(["Favorites &amp; blocks"]);
+  });
+
+  it("中文界面：h1 是「收藏与拉黑」", async () => {
+    await seedActors();
+    await workerRouteState.repo!.updateUserLang("requester-1", "zh-CN");
+    const cookie = await requesterCookie();
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(h1s(renderPage(data))).toEqual(["收藏与拉黑"]);
+  });
+
+  it("meta title：en「Favorites & blocks · Labors」，zh-CN「收藏与拉黑 · Labors」", () => {
+    const metasOf = (lang: "en" | "zh-CN") =>
+      route.meta({
+        loaderData: { lang, rows: [] },
+        matches: [],
+      } as unknown as Route.MetaArgs);
+    expect(metasOf("en")).toEqual([{ title: "Favorites & blocks · Labors" }]);
+    expect(metasOf("zh-CN")).toEqual([{ title: "收藏与拉黑 · Labors" }]);
+  });
+});
+
 describe("/requester/workers：名单行的 React key", () => {
   it("有 jobId 的行返回该 jobId；没有 jobId 的行返回带 i- 前缀的下标", () => {
     expect(
