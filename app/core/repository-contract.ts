@@ -8286,6 +8286,43 @@ export function repositoryContract(
         }
       });
 
+      it("registerExternalRefund 的「已登记」判断只算未作废的 part：作废前按 alreadyRecorded 拒，作废后换新退款号能登记", async () => {
+        const entry = await refundEntry("job-pvoid-regfull");
+        await repo.recordGatewayRefundPart(
+          part(entry, "job-pvoid-regfull", "pi_pvoid_regfull", 12_345, "re_pvoid_regfull_old", OLD_RECORDED_AT),
+        );
+        const registration = (refundId: string) => ({
+          ledgerEntryId: entry.id,
+          jobId: "job-pvoid-regfull",
+          paymentIntentId: "pi_pvoid_regfull",
+          amount: 12_345,
+          refundId,
+          reason: "Refunded in Stripe dashboard",
+          operatorId: "operator-1",
+          at: VOID_AT,
+        });
+
+        // 作废前：分录已有未作废的 part，按 alreadyRecorded 拒
+        expect(
+          await repo.registerExternalRefund(
+            registration("re_pvoid_regfull_before"),
+          ),
+        ).toEqual({ ok: false, reason: "alreadyRecorded" });
+
+        expect(
+          await repo.voidGatewayRefund(
+            voidInput(entry.id, "re_pvoid_regfull_old"),
+          ),
+        ).toBe(true);
+
+        // 作废后：作废的 part 不再算已登记，换一个新退款号能登记
+        expect(
+          await repo.registerExternalRefund(
+            registration("re_pvoid_regfull_after"),
+          ),
+        ).toEqual({ ok: true });
+      });
+
       it("listVoidableGatewayRefunds 返回本 Job 未作废的 refunds 与 parts 两类：状态取退款号的事件、没事件为 null、不含作废行、别的 Job 不进列表", async () => {
         // 别的 Job 的一笔 part：不该出现在本 Job 的列表里
         const otherEntry = await refundEntry("job-pvoid-other");
