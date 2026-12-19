@@ -16954,7 +16954,7 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
     });
 
     // 已 refunded 的重投不再退第二次：开头已 refunded 直接 return
-    // （jobs.ts:1020，根本走不到退款）
+    // （jobs.ts:1021，根本走不到退款）
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
     expect(payments.refunds).toHaveLength(1);
     expect((await repo.getTopUp(topUpId))?.status).toBe("refunded");
