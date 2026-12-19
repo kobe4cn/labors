@@ -85,6 +85,7 @@ describe("parsePaymentLimitCents（数值边界，AC2）", () => {
     expect(MAX_PAYMENT_LIMIT_CENTS).toBe(200_000_000);
   });
 });
+
 /**
  * Top-up 的付款权限（#2351，#2172 人的决定「谁有权发起这笔补付，谁就
  * 能付」）：Price Change 补付与加价同一口径（新价 + 按新价重算的
