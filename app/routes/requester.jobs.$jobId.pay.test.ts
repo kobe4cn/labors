@@ -1378,7 +1378,7 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
     expect(loaded.clientSecret).toEqual(expect.any(String));
   });
 
-  it("加价 → 补付期间降价（job.price + amount ≠ newPrice）：不下发 clientSecret，标 topUpStale", async () => {
+  it("加价 → 补付期间降价（job.price + amount ≠ newPrice）：不下发 clientSecret，标 topUpStale（#2294 AC3 确认用例）", async () => {
     const { job, topUp } = await seedWithKey();
     if (topUp.kind !== "price_change") {
       throw new Error("expected a price_change top-up");

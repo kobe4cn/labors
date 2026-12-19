@@ -5339,11 +5339,52 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as { pendingTopUp: { id: string; newPrice: number } | null };
 
-    expect(data.pendingTopUp).toEqual({ id: pending!.id, newPrice: 13000 });
+    expect(data.pendingTopUp).toEqual({
+      id: pending!.id,
+      newPrice: 13000,
+      stale: false,
+    });
     // 价格本身仍是旧价（补付到账前 Job 按旧价开放，ADR 0018）。
     expect(
       (data as unknown as { jobPriceCents: number }).jobPriceCents,
     ).toBe(12000);
+  });
+
+  it("补付期间降过价：pendingTopUp 带 stale true（页面不再给付款链接，只给放弃）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+    // 降价走 Core（不调网关），pending 的 Top-up 原样留着——现价 + 差额
+    // 已不等于 newPrice（11000 + 1000 ≠ 13000）。
+    const lowered = await marketplace.changeJobPrice(
+      "requester-1",
+      job.id,
+      11_000,
+    );
+    expect(lowered.kind).toBe("changed");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      pendingTopUp: { id: string; newPrice: number; stale: boolean } | null;
+    };
+
+    expect(data.pendingTopUp).toEqual({
+      id: (await pendingPriceChangeTopUp(job.id))!.id,
+      newPrice: 13000,
+      stale: true,
+    });
   });
 
   it("Top-up applied 后：不下发 pendingTopUp", async () => {
@@ -5427,6 +5468,306 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
     await marketplace.grab("worker-1", job.id);
     const grabbed = await countLoader();
     expect(grabbed.getTopUpsByJobIds).toBeUndefined();
+  });
+});
+
+describe("/requester/jobs/:jobId action：放弃补付（#2294）", () => {
+  // 夹具：关掉立即到账加价（写法同上面 #2124 的 loader 用例），留一笔
+  // pending 的 Price Change Top-up；返回提交 abandonTopUp 要用的 cookie。
+  async function seedPendingTopUp(routes: Awaited<ReturnType<typeof loadRoutes>>) {
+    const { requesterJobDetail, commitLogin, marketplace } = routes;
+    const job = await publishMyJob(marketplace);
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+    const pending = await pendingPriceChangeTopUp(job.id);
+    expect(pending).toBeDefined();
+    return { job, cookie, pending: pending! };
+  }
+
+  it("放弃补付：Top-up 转 void、PI 取消，302 回本页，「待补付」消失、价格仍是旧价", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    const ledgerBefore = await jobLedger(job.id);
+    const cancelSpy = vi.spyOn(
+      workerRouteState.gateway!,
+      "cancelPaymentIntent",
+    );
+    expect(pending.paymentIntentId).toBeDefined();
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}`,
+    );
+    // 先取消 PI 再作废（#2293）：取消的是这一笔的 PI。
+    expect(cancelSpy).toHaveBeenCalledWith(pending.paymentIntentId);
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "void",
+    });
+    // 价格与账本不动（ADR 0018：补付期间 Job 按旧价开放）。
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+    // 跳回详情页：「待补付」不再下发。
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { pendingTopUp: unknown };
+    expect(data.pendingTopUp).toBeNull();
+  });
+
+  it("网关说 PI 已扣款成功（放弃失败）：409 topUpError=abandonFailed，「待补付」仍在、价格不动、不记账", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    // Requester 正在付款的竞态：取消回 succeeded，作废不了（#2293）。
+    await workerRouteState.gateway!.succeed(pending.paymentIntentId!);
+    const ledgerBefore = await jobLedger(job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp" },
+        { Cookie: cookie },
+      ),
+    );
+
+    // 不是 302：页面不跳、「待补付」仍在，只显示一行错误提示。
+    expect(result).not.toBeInstanceOf(Response);
+    const data = result as {
+      data: { topUpError: string };
+      init: ResponseInit;
+    };
+    expect(data.init.status).toBe(409);
+    expect(data.data.topUpError).toBe("abandonFailed");
+    // Top-up 留 pending（晚到的钱由 confirmTopUp 生效或退回），价格与
+    // 账本都不动。
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "pending",
+    });
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("重复提交（这笔已不是 pending）：302 回本页，价格与账本不动", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    const first = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(first.status).toBe(302);
+
+    // 第二次提交：Core 抛「没有可放弃的 pending」，路由重读后已没有
+    // pending → 幂等成功，302 回本页。
+    const second = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(second.status).toBe(302);
+    expect(second.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "void",
+    });
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+  });
+
+  it("加价撞上一笔失效的待补付（补付期间降过价）：409 topUpError=abandonFirst，不跳付款页", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie } = await seedPendingTopUp(routes);
+    // 降价让那笔 pending 失效（11000 + 1000 ≠ 13000），再加价回 130：
+    // Core 拒绝沿用（差额对不上，TopUpAlreadyPendingError）。
+    const lowered = await marketplace.changeJobPrice(
+      "requester-1",
+      job.id,
+      11_000,
+    );
+    expect(lowered.kind).toBe("changed");
+    const pending = await pendingPriceChangeTopUp(job.id);
+    expect(pending).toBeDefined();
+    const intentsBefore = topUpIntentCount();
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
+    );
+
+    // 不是 302 到付款页（那笔已付不出去，付款页也不下发表单）。
+    expect(result).not.toBeInstanceOf(Response);
+    const data = result as {
+      data: { topUpError: string };
+      init: ResponseInit;
+    };
+    expect(data.init.status).toBe(409);
+    expect(data.data.topUpError).toBe("abandonFirst");
+    // 没有为这次加价另建 PI；那笔 Top-up 仍 pending，价格不动。
+    expect(topUpIntentCount()).toBe(intentsBefore);
+    expect(await workerRouteState.repo!.getTopUp(pending!.id)).toMatchObject({
+      status: "pending",
+    });
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(11000);
+  });
+
+  it.each([
+    { id: "worker-1", label: "Worker" },
+    { id: "operator-1", label: "Operator（财务）" },
+    { id: "operator-2", label: "Operator（普通运营）" },
+  ])(
+    "$label 提交 intent=abandonTopUp（页面与 .data 请求）：403，Top-up 仍 pending、不取消 PI",
+    async ({ id }) => {
+      const routes = await loadRoutes();
+      const { requesterJobDetail, commitLogin } = routes;
+      const { job, pending } = await seedPendingTopUp(routes);
+      // seedWorkerRouteUsers 只建 finance 档的 operator-1：general 档的
+      // operator-2 在这里补（requireRole 与权限无关，两种档位都是 403）。
+      if (id === "operator-2") {
+        await workerRouteState.repo!.createUser({
+          id: "operator-2",
+          phone: "+64210000005",
+          role: "operator",
+          operatorPermission: "general",
+        });
+      }
+      const cookie = await commitLogin(new Request("http://x/"), id);
+      const cancelSpy = vi.spyOn(
+        workerRouteState.gateway!,
+        "cancelPaymentIntent",
+      );
+
+      for (const url of [
+        `http://x/requester/jobs/${job.id}`,
+        `http://x/requester/jobs/${job.id}.data`,
+      ]) {
+        const caught = await catchThrown(() =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "abandonTopUp" },
+              { Cookie: cookie },
+              url,
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+
+      // 门禁挡在网关之前：没有取消 PI，Top-up 仍是 pending，价格不动。
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+        status: "pending",
+      });
+      expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    },
+  );
+
+  it("别人的单（intent=abandonTopUp，页面与 .data 请求）：同样 404，Top-up 不动、不取消 PI", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, commitLogin, marketplace } = routes;
+    // requester-2 的单：关掉立即到账加价，留一笔 pending 的 Top-up。
+    // 先 publishMyJob 铺种子用户（写法同门禁 describe 的别人的单用例）。
+    await publishMyJob(marketplace);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await marketplace.publishJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    workerRouteState.instantPayment = false;
+    const theirsCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        theirs.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: theirsCookie,
+        },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+    const pending = await pendingPriceChangeTopUp(theirs.id);
+    expect(pending).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const cancelSpy = vi.spyOn(
+      workerRouteState.gateway!,
+      "cancelPaymentIntent",
+    );
+
+    for (const url of [
+      `http://x/requester/jobs/${theirs.id}`,
+      `http://x/requester/jobs/${theirs.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(
+            theirs.id,
+            { intent: "abandonTopUp" },
+            { Cookie: cookie },
+            url,
+          ),
+        ),
+      );
+      // 沿用归属门口径：别人的单一律 404，不泄露 Job 存在。
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      expect(JSON.stringify(caught)).not.toContain("Someone else's job");
+    }
+
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(await workerRouteState.repo!.getTopUp(pending!.id)).toMatchObject({
+      status: "pending",
+    });
+    expect(
+      (await workerRouteState.repo!.getJob(theirs.id))!.price,
+    ).toBe(9000);
   });
 });
 
