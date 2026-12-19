@@ -3439,6 +3439,62 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       at: new Date(NOW.getTime() + 1_000),
     });
     expect((await refundedFor()).get(intentId)).toBe(8_000);
+    // a 之后改 failed：它不是落库 reference，按网关外退款失败不再计入，
+    // 已退回到 b 那笔的 4000
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ext_2221_two_a",
+      paymentIntentId: intentId,
+      amount: 4_000,
+      origin: "external",
+      status: "failed",
+      at: new Date(NOW.getTime() + 2_000),
+    });
+    expect((await refundedFor()).get(intentId)).toBe(4_000);
+  });
+
+  it("原路径：唯一一笔金额相等的网关外退款开轮时已作为 external 事件计入账上已退时，它不是候选，补落用 reconciled 占位；下一轮已退不少算（#2302 代理验收）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+
+    // x（4000）已按事件落库，账上已退 4000；另两笔网关外退款 1500 +
+    // 2500 凑出这次要退的 4000，事件都还没到。网关合计 8000 = 账上
+    // 4000 + 4000，核对一致。金额等于 4000 的只有 x，但它已在账上那一
+    // 侧——取它的话下一轮它的事件被按 reference 排除，已退只剩 4000
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ext_2302_x",
+      paymentIntentId: intentId,
+      amount: 4_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    for (const [id, amount] of [
+      ["re_ext_2302_x", 4_000],
+      ["re_ext_2302_y", 1_500],
+      ["re_ext_2302_z", 2_500],
+    ] as const) {
+      await payments.seedExternalRefund({
+        id,
+        paymentIntentId: intentId,
+        amount,
+        status: "succeeded",
+      });
+    }
+    const record = vi.spyOn(repo, "recordGatewayRefund");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0]![0].reference).toBe(`reconciled:${intentId}`);
+    const sources = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+    expect(
+      new Map(sources.map((s) => [s.paymentIntentId, s.refunded])).get(
+        intentId,
+      ),
+    ).toBe(8_000);
   });
 
   it("原路径：两笔金额相等、都没计入账上的网关外退款都够格当候选时，说不清是哪笔，补落仍用 reconciled 占位（#2221）", async () => {

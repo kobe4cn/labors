@@ -165,12 +165,18 @@ export function refundDispatchRule(deps: {
       gatewayRefundEvents,
       (refundId) => recordedReferences.has(refundId),
     );
-    // 已作为 external 事件落库的网关外退款号。核对一致时，开轮已计入
-    // 账上已退的那些已在「账上已退」那一侧，不可能是凑出「这次要退的」
-    // 那笔钱，不能当补落 reference 的候选（#2302 代理验收）。这里只按
-    // origin 收集：事件已 failed / canceled 的，网关列表上同一笔也不是
-    // 有效状态；退款号已是落库 reference 的，候选条件本来就排除——两
-    // 种都由候选筛选的其它条件挡下，和 refund-ledger 的计入口径一致
+    // 已作为 external 事件落库的网关外退款号，都不当补落 reference 的候
+    // 选（#2302 代理验收）：
+    // - 状态有效的已计入账上已退，核对一致时在「账上已退」那一侧，不可
+    //   能是凑出「这次要退的」那笔钱；取它会让下一轮按 reference 把它的
+    //   事件也排除，账上已退少算一笔。
+    // - 已 failed / canceled 的（网关列表上同一笔通常也不是有效状态，已
+    //   被候选条件挡下；两边不一致时由这里挡）：取它会被 refund-ledger
+    //   当「失败的落库退款」减掉，同样少算。
+    // 拆分路径的 source.refunded 比这里早读一次事件：两次读之间刚落库的
+    // external 事件会被这里排除而 source.refunded 没计它，结果落占位、
+    // 下一轮多算一笔——方向是多算（最多被封顶写差额），不会多退，和占
+    // 位的口径偏差同类；反过来先读事件会变成少算。
     const countedExternalRefundIds = new Set(
       gatewayRefundEvents
         .filter((event) => event.origin === "external")

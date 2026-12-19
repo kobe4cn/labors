@@ -1441,9 +1441,10 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
      挂在本 PaymentIntent 上、金额等于这次要退的（封顶后）金额、退款号
      不是已有落库记录的 reference（含 #2093 手工登记过的、本轮更前面的
      分录刚用掉的）、也没有作为网关外退款事件（`gateway_refund_events`
-     origin=external）落过库——落过的已计入账上已退，不可能是凑出这次
-     要退的那笔钱，取它会让账上已退少算一笔（#2302 代理验收）；
-  3. 自家退款没有、金额相等的网关外退款有 0 笔或多于 1 笔时，说不清
+     origin=external）落过库——状态有效的已计入账上已退，不可能是凑出
+     这次要退的那笔钱；已 failed 的取了会被当失败的落库退款减掉。两种
+     都会让账上已退少算一笔（#2302 代理验收）；
+  3. 自家退款没有、满足上述条件的网关外退款有 0 笔或多于 1 笔时，说不清
      是哪笔，记占位 `reconciled:<paymentIntentId>`。
   补上退款号的（第 2 种）之后同一笔退款以 `gateway_refund_events`
   （origin=external）到达时不会重复计，事件改 failed 也照常减回。
