@@ -638,6 +638,21 @@ function getUrl(
         timeout: 15_000,
       },
       (res) => {
+        // SSE（#2192 Worker 抢单列表的推送接口）：响应不会 end（连接保持
+        // 等变化信号），等 end 会挂到 15 秒超时、整个冒烟失败。响应头一到
+        // 就按已收到的 body（此刻为空串）结算并掐断请求；泄露检查只比对
+        // 内容，空串照常走。其他响应行为不变。
+        if (
+          (res.headers["content-type"] ?? "").startsWith("text/event-stream")
+        ) {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: "",
+          });
+          req.destroy();
+          return;
+        }
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
@@ -865,6 +880,10 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker",
       "/worker/jobs",
       `/worker/jobs/${job.id}`,
+      // Worker 抢单列表的 SSE 变化信号（#2192）：未登录 401、非 Worker
+      // 403、Worker 200 推流（getUrl 对 text/event-stream 按空 body 结算），
+      // 帧里只有变化信号、不含业务数据。
+      "/worker/job-list-events",
       "/worker/assignments",
       "/worker/assignments/x",
       "/worker/me",

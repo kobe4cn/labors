@@ -9612,6 +9612,66 @@ test.describe.serial("主链路", () => {
       operator_id: "operator-2",
       reason: "Photos are of a different property; dispute looks abusive.",
     });
+
+    // #2174（票面 Browser check 1）：刷新后 Bad-faith Flag 卡片显示「Flagged」，
+    // 记录表里恰好一行「Flag」，操作人 Operator 2（种子预置名），带理由。
+    // 卡片是只读的：本票不渲染撤销表单。
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Bad-faith flag", exact: true }),
+    ).toHaveCount(1);
+    const flagCard = cardOf(page, "Bad-faith flag");
+    await expect(flagCard.getByText("Flagged", { exact: true })).toBeVisible();
+    const flagTable = flagCard.getByRole("table");
+    await expect(
+      flagTable.getByRole("columnheader", { name: "Reason" }),
+    ).toBeVisible();
+    const flagRows = flagTable.locator("tbody tr");
+    await expect(flagRows).toHaveCount(1);
+    await expect(flagRows.first().getByRole("cell")).toHaveText([
+      "Flag",
+      "Operator 2",
+      /\d{4}/,
+      "Photos are of a different property; dispute looks abusive.",
+    ]);
+    await expect(flagCard.locator("form")).toHaveCount(0);
+  });
+
+  // #2174（票面 Browser check 2）：没被标记过的 Requester（Organization 单的
+  // Requester 是 orgId）的证据页，Bad-faith Flag 卡片只显示「Not flagged」
+  // 与空态文案，没有记录表、没有撤销表单。复用 #1182 用例造的组织单；
+  // 单跑（-g 过滤）时那单不存在，现造一张。
+  test("证据页 Bad-faith Flag 卡片：未标记的 Requester 只显示 Not flagged，没有撤销表单（#2174）", async () => {
+    const existing = await pool.query<{ id: string }>(
+      `select a.id from assignments a join jobs j on j.id = a.job_id
+        where j.title = 'E2E org photo job' limit 1`,
+    );
+    let assignmentId = existing.rows[0]?.id;
+    if (assignmentId === undefined) {
+      const organization = await seedE2eOrganization("E2E Photo Org Ltd");
+      const orgJob = await publishE2eJob(organization.id, "E2E org photo job");
+      assignmentId = (await grabAndCheckIn("worker-1", orgJob.id)).id;
+    }
+
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${assignmentId}`);
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", `/operator/disputes/${assignmentId}`);
+    }
+    await expect(
+      page.getByRole("heading", { name: "Bad-faith flag", exact: true }),
+    ).toHaveCount(1);
+    const flagCard = cardOf(page, "Bad-faith flag");
+    await expect(
+      flagCard.getByText("Not flagged", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      flagCard.getByText("No flag or revocation records.", { exact: true }),
+    ).toBeVisible();
+    await expect(flagCard.getByRole("table")).toHaveCount(0);
+    await expect(flagCard.locator("form")).toHaveCount(0);
+    await expect(flagCard.getByRole("textbox")).toHaveCount(0);
+    await expect(flagCard.getByRole("button")).toHaveCount(0);
   });
 
   test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
@@ -9760,6 +9820,137 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "You don't have access to this page" }),
     ).toBeVisible();
+  });
+
+  // #2192（抢单列表实时更新 2/5）：Worker 抢单列表的 SSE 推送接口
+  // /worker/job-list-events。在浏览器里请求页面入口与 .data 入口（fetch 拿
+  // 到响应头就 abort，推流不会结束）：未登录 401，Requester / Operator
+  // 403，Worker 页面入口 200 + text/event-stream 三件套，.data 入口 404
+  //（票上代拍板 C）。Worker 再读一段流、由测试进程发 NOTIFY（payload 带
+  // jobId），收到的只有固定帧 data: changed，不透传 jobId。心跳（25 秒）、
+  // 断开清登记、多连接只建一条 LISTEN 由
+  // app/realtime/job-list-events.server.test.ts 覆盖，这里不等 25 秒。
+  const JOB_LIST_EVENTS_PATH = "/worker/job-list-events";
+  async function probeJobListEvents(page: Page) {
+    return page.evaluate(async (path) => {
+      const out: {
+        path: string;
+        status: number;
+        contentType: string | null;
+        cacheControl: string | null;
+        accelBuffering: string | null;
+      }[] = [];
+      for (const target of [path, `${path}.data`]) {
+        const controller = new AbortController();
+        const response = await fetch(target, { signal: controller.signal });
+        out.push({
+          path: target,
+          status: response.status,
+          contentType: response.headers.get("content-type"),
+          cacheControl: response.headers.get("cache-control"),
+          accelBuffering: response.headers.get("x-accel-buffering"),
+        });
+        controller.abort();
+      }
+      return out;
+    }, JOB_LIST_EVENTS_PATH);
+  }
+
+  test("抢单列表 SSE 接口：未登录 401、Requester 与 general Operator 403，Worker 200 推流且 NOTIFY 只转发固定变化帧（#2192）", async ({
+    browser,
+  }) => {
+    const anonymous = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const anonPage = await anonymous.newPage();
+      await anonPage.goto("/login");
+      const anon = await probeJobListEvents(anonPage);
+      expect(anon.map((r) => r.status)).toEqual([401, 401]);
+    } finally {
+      await anonymous.close();
+    }
+
+    // requester-1（前面用例已登录；单跑时补登录）。
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+    expect((await probeJobListEvents(requester)).map((r) => r.status)).toEqual([
+      403, 403,
+    ]);
+
+    // operator-2（general，前面 Category / Dispute 用例已登录；单跑时补登录）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/jobs");
+    if (operator.url().includes("/login")) {
+      await login(operator, "+64210000005", "/operator/jobs");
+    }
+    expect((await probeJobListEvents(operator)).map((r) => r.status)).toEqual([
+      403, 403,
+    ]);
+
+    // worker-1：页面入口 200 + 三个响应头，.data 入口 404。
+    const worker = workerPage!;
+    await worker.goto("/worker/jobs");
+    if (worker.url().includes("/login")) {
+      await login(worker, WORKER_PHONE, "/worker/jobs");
+    }
+    const [page200, data404] = await probeJobListEvents(worker);
+    expect(page200).toMatchObject({
+      status: 200,
+      cacheControl: "no-cache, no-transform",
+      accelBuffering: "no",
+    });
+    expect(page200.contentType).toMatch(/^text\/event-stream/);
+    expect(data404.status).toBe(404);
+
+    // 开一条流持续读；LISTEN 在第一条连接时才惰性建立、ready 是异步的，
+    // 所以轮询发 NOTIFY 直到收到第一帧（每次 NOTIFY 都会转发一帧）。
+    await worker.evaluate(async (path) => {
+      const controller = new AbortController();
+      const response = await fetch(path, { signal: controller.signal });
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      const state = { text: "", controller };
+      (window as unknown as { __jobListEvents: typeof state }).__jobListEvents =
+        state;
+      void (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            state.text += decoder.decode(value, { stream: true });
+          }
+        } catch {
+          // abort 后 read 抛错，正常结束。
+        }
+      })();
+    }, JOB_LIST_EVENTS_PATH);
+    const fakeJobId = "11111111-2222-3333-4444-555555555555";
+    await expect
+      .poll(async () => {
+        await pool.query("SELECT pg_notify('job_opened', $1)", [fakeJobId]);
+        return worker.evaluate(
+          () =>
+            (window as unknown as { __jobListEvents: { text: string } })
+              .__jobListEvents.text,
+        );
+      })
+      .toContain("data: changed\n\n");
+    const received = await worker.evaluate(() => {
+      const state = (
+        window as unknown as {
+          __jobListEvents: { text: string; controller: AbortController };
+        }
+      ).__jobListEvents;
+      state.controller.abort();
+      return state.text;
+    });
+    // 只有固定变化帧（偶尔可能夹一帧心跳注释），不带 jobId 等业务数据。
+    expect(received).not.toContain(fakeJobId);
+    expect(received).toMatch(/^(?:data: changed\n\n|: heartbeat\n\n)+$/);
   });
 
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
@@ -10773,6 +10964,29 @@ test.describe.serial("主链路", () => {
         await page.setViewportSize(original);
       }
     }
+  });
+
+  // #2192：finance Operator 请求抢单列表 SSE 接口也是 403（页面与 .data）。
+  // 放在 #374 之后：operatorPage 此刻登录的是 operator-1（finance）。
+  test("抢单列表 SSE 接口：finance Operator 页面与 .data 都是 403（#2192）", async () => {
+    const page = operatorPage!;
+    const payouts = await page.goto("/operator/payouts");
+    // 单跑（-g 过滤）时前面用例的登录被跳过：未登录（落在 /login）或此刻
+    // 是 general（财务页 403）才补登录 operator-1。
+    if (page.url().includes("/login") || payouts?.status() === 403) {
+      await login(page, "+64210000004", "/operator/payouts");
+    }
+    // 确认此刻是 finance 档（财务页标题可见才是 finance）。
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name: "Payouts & reconciliation",
+        exact: true,
+      }),
+    ).toBeVisible();
+    expect((await probeJobListEvents(page)).map((r) => r.status)).toEqual([
+      403, 403,
+    ]);
   });
 
   // #497（Credential 6/11，票面 Browser check）：Operator 审核队列。
