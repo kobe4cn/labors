@@ -48,6 +48,8 @@ export default [
       "requester/organizations/:orgId/jobs",
       "routes/requester.organizations.$orgId.jobs.tsx",
     ),
+    // Requester 的 Favorite / Block 名单页（#2260，#1479 拆 2/4）：只读查看。
+    route("requester/workers", "routes/requester.workers.tsx"),
   ]),
   // 个人 Requester 的付款页（#1011，#520 拆）：登记在 Requester 布局之外——
   // 布局 loader 的 requireRole(request, "requester") 会让 Worker / Operator
