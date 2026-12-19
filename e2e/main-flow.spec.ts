@@ -4166,10 +4166,10 @@ test.describe.serial("主链路", () => {
   // 新单（需要在线支付网关），Job 由 publishE2eJob 发、照片经 e2ePhotoStore
   // 放进 S3 桩再 saveJobPhotoRefs 挂到单上（与发布页保存照片同一个端口）。
   // requester-1 打开详情页：照片区块标题可见、区块里恰 1 张图且真加载；
-  // 没照片的单：Description 在、照片区块标题不在。worker-1（上一步已
-  // 登录）直接请求同一张图的 /photos/:ref：404。Org 成员 / Operator /
-  // 其他 Requester 的放行矩阵由 app/routes/photos.test.ts 覆盖。
-  test("Requester 详情页显示 Job 照片，Worker 请求该照片 404（#2266）", async () => {
+  // 没照片的单：Description 在、照片区块标题不在。Org 成员 / Operator /
+  // 其他 Requester 的放行矩阵由 app/routes/photos.test.ts 覆盖；Worker
+  // 的放行规则（#2267）见下一个用例。
+  test("Requester 详情页显示 Job 照片（#2266）", async () => {
     const page = requesterPage!;
     const photoJob = await publishE2eJob("requester-1", "E2E job photo job");
     const ref = await e2ePhotoStore().put(
@@ -4210,10 +4210,97 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "Photos", exact: true }),
     ).toHaveCount(0);
+  });
 
-    // Worker：与「不存在」同一个 404，不暴露存在性。
-    const workerResponse = await workerPage!.goto(`/photos/${ref}`);
-    expect(workerResponse?.status()).toBe(404);
+  // Job 照片按 Job 可见性对 Worker 放行（#2267，#1492 拆 4/6）：沙箱 /
+  // 生产构建发布不了新单，Job 由 publishE2eJob 发（requester-1、
+  // general-repair、Mount Wellington），照片经 e2ePhotoStore 放进 S3 桩。
+  // 现建一个 Worker（号码整场唯一；资料同 seed：常驻 Ōtāhuhu 半径 50km、
+  // 全部 Category，见 WORKER3_PHONE 用例的说明），新 context 登录：
+  // 开放阶段按抢单列表口径——可见 200 image/png；Service Area 改到
+  // Christchurch、被 requester-1 Block 时都 404（与「不存在」同一个
+  // 404），改回 / 解除后又是 200。Grab 后本单 Worker 200、worker-1（不是
+  // 本单 Worker）404；取消后连本单 Worker 也 404，requester-1 仍 200。
+  // 缺 Credential 一格由 app/routes/photos.test.ts 覆盖。
+  test("Worker 按 Job 可见性取 Job 照片：开放可见 / 出 Service Area / 被 Block / Grab 后 / 取消后（#2267）", async ({
+    browser,
+  }) => {
+    const job = await publishE2eJob("requester-1", "E2E worker job photo job");
+    const ref = await e2ePhotoStore().put(
+      Uint8Array.from(PLACEHOLDER_PHOTO.buffer),
+      "image/png",
+    );
+    await repo.saveJobPhotoRefs(job.id, [ref]);
+    const photoPath = `/photos/${ref}`;
+
+    const viewer = await repo.createUser({
+      phone: "+64210002267",
+      role: "worker",
+    });
+    const profile = {
+      userId: viewer.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    };
+    await repo.saveWorkerProfile(profile);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    const expectPhoto = async (target: Page, status: 200 | 404) => {
+      const response = await target.request.get(photoPath);
+      expect(response.status()).toBe(status);
+      if (status === 200) {
+        expect(response.headers()["content-type"]).toBe("image/png");
+        expect((await response.body()).byteLength).toBe(
+          PLACEHOLDER_PHOTO.buffer.byteLength,
+        );
+      }
+    };
+    try {
+      await login(page, "+64210002267", "/worker/jobs");
+      // 抢单列表能看到这张单——照片与列表同一套口径。
+      await expect(
+        page.locator(`a[href="/worker/jobs/${job.id}"]`),
+      ).not.toHaveCount(0);
+      await expectPhoto(page, 200);
+      // 浏览器直接打开原图地址：200，渲染出图片。
+      const navigation = await page.goto(photoPath);
+      expect(navigation?.status()).toBe(200);
+      expect(navigation?.headers()["content-type"]).toBe("image/png");
+
+      // 出 Service Area：常驻改到 Christchurch → 404；改回 → 200。
+      await repo.saveWorkerProfile({
+        ...profile,
+        homeSuburb: "Riccarton",
+        homeCity: "Christchurch",
+      });
+      await expectPhoto(page, 404);
+      await repo.saveWorkerProfile(profile);
+      await expectPhoto(page, 200);
+
+      // 被 Requester Block → 404；解除 → 200。
+      await repo.setRequesterMark("requester-1", viewer.id, "block");
+      await expectPhoto(page, 404);
+      await repo.removeRequesterMark("requester-1", viewer.id);
+      await expectPhoto(page, 200);
+
+      // Grab 后：本单 Worker 200，worker-1（不是本单 Worker）404。
+      await grab(viewer.id, job.id);
+      await expectPhoto(page, 200);
+      await expectPhoto(workerPage!, 404);
+
+      // 取消后：连本单 Worker 也 404；本单 Requester 仍 200。
+      await cancelE2eJob("requester-1", job.id);
+      await expectPhoto(page, 404);
+      await expectPhoto(requesterPage!, 200);
+    } finally {
+      await context.close();
+    }
   });
 
   // #1316：Organization 管理员的付款方式页，对象是 seed 建的演示

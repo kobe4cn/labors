@@ -10,8 +10,10 @@
 // warranty_disputes.photoRefs，#432 decided 第 5 条）都按对应
 // Assignment 的同一份 canViewAssignmentNow 放行；Job 发布照片（#2266，
 // job_photos）按 app/core/job-photo-access.ts 的 canViewJobPhoto 放行
-//（本单 Requester、组织单的现任 Member、Operator，Worker 一律不放行，
-// Worker 的规则由 #1492 的下一张子票加）；Worker Credential 的
+//（本单 Requester、组织单的现任 Member、Operator；Worker 按 #1492
+// 评论 Q1–Q3 的决定：开放且无 Assignment 时按抢单列表同一套口径、
+// Grab 后按 canViewAssignmentNow 的本单 Worker，其余状态一律不放行）；
+// Worker Credential 的
 // 证件照片（#496，worker_credentials.photoRef）只给 Operator
 //（general / finance 两档都放：审核 Credential 归普通运营），上传照片的 Worker 本人、别的
 // Worker、Requester 一律 404（#14 决定 4）。打回照片与返工前的历史
@@ -25,7 +27,11 @@ import type { Route } from "./+types/photos";
 import { requireUser } from "../auth/session.server";
 import { canViewAssignmentNow } from "../core/assignment-view";
 import { beforePhotoRefsOf } from "../core/before-photos";
-import { canViewJobPhoto } from "../core/job-photo-access";
+import {
+  canViewJobPhoto,
+  type WorkerJobPhotoAccess,
+} from "../core/job-photo-access";
+import { workerCanSeeOpenJob } from "../core/worker-open-job-access";
 import {
   getServerDisputes,
   getServerWarrantyClaimStore,
@@ -70,7 +76,10 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   // 同步规则放行时不查（canViewAssignmentNow 内部短路）。
   const isOrgMember = (orgId: string, userId: string): Promise<boolean> =>
     repo.getOrganizationMember(orgId, userId).then((m) => m !== undefined);
-  const referencing = (await repo.listAssignments()).find(
+  // 引用扫描只查一次（#2267）：Job 照片分支给 Worker 找本单
+  // Assignment 也用这一份结果，不再查库。
+  const assignments = await repo.listAssignments();
+  const referencing = assignments.find(
     (a) =>
       beforePhotoRefsOf(a).includes(ref) ||
       a.evidence?.photoRefs.includes(ref) === true ||
@@ -116,16 +125,30 @@ export async function loader({ params, request }: Route.LoaderArgs) {
         warrantyAssignment === undefined ||
         !(await canViewAssignmentNow(user, warrantyAssignment, isOrgMember))
       ) {
-        // Job 发布照片（#2266，#1492 拆 3/6）：按 ref 查一条 job_photos
-        // 记录（每请求固定 1 次），命中且 Job 存在、canViewJobPhoto 放行
-        //（本单 Requester、组织单的现任 Member、Operator）就取图；
-        // Worker 本票一律不放行。不放行或 Job 不存在时落到证件照分支，
-        // 最终与「不存在」同一个 404。
+        // Job 发布照片（#2266 / #2267，#1492 拆）：按 ref 查一条
+        // job_photos 记录（每请求固定 1 次），命中且 Job 存在、
+        // canViewJobPhoto 放行（本单 Requester、组织单的现任 Member、
+        // Operator；Worker 见上面的文件头注释）就取图。Worker 的本单
+        // Assignment 从引用扫描已取的列表里找（不额外查库；已放弃的
+        // 排除——Job 回到 open 后原 Worker 不再是本单 Worker），开放
+        // 阶段 / Credential / Block 按抢单列表口径在 canSeeOpenJob 里
+        // 懒查，只有 open 且无 Assignment 才发生。不放行或 Job 不存在
+        // 时落到证件照分支，最终与「不存在」同一个 404。
         const jobId = await repo.findJobIdByPhotoRef(ref);
         const job = jobId === undefined ? undefined : await repo.getJob(jobId);
+        let workerAccess: WorkerJobPhotoAccess | undefined;
+        if (job !== undefined && user.role === "worker") {
+          workerAccess = {
+            assignment: assignments.find(
+              (a) => a.jobId === job.id && a.abandonedAt === undefined,
+            ),
+            canSeeOpenJob: () =>
+              workerCanSeeOpenJob(repo, job, user.id, new Date()),
+          };
+        }
         if (
           job === undefined ||
-          !(await canViewJobPhoto(user, job, isOrgMember))
+          !(await canViewJobPhoto(user, job, isOrgMember, workerAccess))
         ) {
           const credential =
             user.role === "operator"

@@ -52,7 +52,7 @@ const JOB_READ_EXEMPT = new Map<string, string>([
   ],
   [
     "routes/photos.tsx",
-    "照片读取路由的 Job 照片分支（#2266）：按 job_photos 命中的 jobId 读 Job，只取 requesterId 交给 canViewJobPhoto 判权，Job 字段一律不下发（响应只有照片字节），没有要按查看者裁剪的地址",
+    "照片读取路由的 Job 照片分支（#2266 / #2267）：按 job_photos 命中的 jobId 读 Job，只取 requesterId 与 status（Worker 分支要按状态挡终局状态、认 open）交给 canViewJobPhoto 判权，Job 字段一律不下发（响应只有照片字节），没有要按查看者裁剪的地址",
   ],
   [
     "routes/worker.warranty-repairs.$claimId.tsx",
