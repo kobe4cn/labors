@@ -8364,7 +8364,9 @@ describe("/worker/assignments/:assignmentId 页面：Dispute 结案徽章（#216
    *  的 badges() / badgeText()。 */
   function titleBadges(html: string): string[] {
     const h1 = html.match(/<h1[^>]*>[\s\S]*?<\/h1>/)?.[0] ?? "";
-    return h1.match(/<span class="[^"]*rounded-full[^"]*">[\s\S]*?<\/span>/g) ?? [];
+    return (
+      h1.match(/<span class="[^"]*rounded-full[^"]*">[\s\S]*?<\/span>/g) ?? []
+    );
   }
 
   function badgeText(badge: string): string {

@@ -926,7 +926,9 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
   }
 
   function badgeText(badge: string): string {
-    return badge.replace(/<span class="text-xs[\s\S]*$/, "").replace(/<[^>]+>/g, "");
+    return badge
+      .replace(/<span class="text-xs[\s\S]*$/, "")
+      .replace(/<[^>]+>/g, "");
   }
 
   it("已结案（ruling.status 为 resolved，Assignment 仍是 disputed）：状态徽章显示 Resolved、neutral 底（bg-muted）（#2165）", () => {

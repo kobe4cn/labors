@@ -14730,7 +14730,9 @@ test.describe.serial("主链路", () => {
       page
         .locator("span.text-xs.text-muted-foreground")
         .filter({ hasText: new RegExp(`^${assignmentId}$`) })
-        .locator("xpath=preceding-sibling::span[1][contains(@class, 'rounded-full')]");
+        .locator(
+          "xpath=preceding-sibling::span[1][contains(@class, 'rounded-full')]",
+        );
 
     const context = await browser.newContext({
       baseURL: process.env.E2E_BASE_URL,

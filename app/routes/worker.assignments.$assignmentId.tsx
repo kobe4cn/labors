@@ -1670,7 +1670,10 @@ export default function WorkerAssignmentPage() {
 
   // 标题旁徽章（#2165，#956 拆）：资金裁决经财务确认结案后 Assignment 仍
   // 停在 disputed（#22 决定 2A），徽章按共用口径换成 disputeResolved。
-  const badgeStatus = disputeBadgeStatus(status, disputeView?.kind === "resolved");
+  const badgeStatus = disputeBadgeStatus(
+    status,
+    disputeView?.kind === "resolved",
+  );
 
   return (
     <div className="flex flex-col gap-4">
