@@ -118,7 +118,6 @@ test("退款登记入口场景：财务 Operator 从详情页入口登记站外�
   // 基线：登记前后查库与桩记录都只比增量（整场共用库和桩）。
   const refundsBefore = await gatewayRefundsFor(job.id);
   const registrationsBefore = await refundRegistrationsFor(job.id);
-  const stubRequestsBefore = await stubRequests();
   expect(refundsBefore).toEqual([]);
   expect(registrationsBefore).toEqual([]);
 
