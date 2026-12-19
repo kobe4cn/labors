@@ -294,8 +294,8 @@ export function formErrorMessage(
 
 /** 提交结果（服务端校验失败）的三处错误文案：退款号字段、原因字段、
  * 表单级，各按 result.field 落位，amountMismatch 按 path 选口径（#2309）。
- * 抽成导出纯函数：仓库没有 jsdom，RegistrationForm 里的 useFetcher 没有
- * 法静态渲染，组件层直接断言「文案按所选分录 path 选择」这件事。 */
+ * 抽成导出纯函数：仓库没有 jsdom，RegistrationForm 里的 useFetcher 没法
+ * 静态渲染，组件层直接断言「文案按所选分录 path 选择」这件事。 */
 export function registrationFormErrors(
   result: RefundRegistrationFormResult | undefined,
   path: EntryRow["path"],
