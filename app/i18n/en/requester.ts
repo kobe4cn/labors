@@ -221,6 +221,9 @@ export default {
     "Workers may not be able to see this job.",
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
+  // Job 发布照片区块（#2266）：alt 后面由页面拼序号（从 1 起）。
+  "requester.jobDetail.photosTitle": "Photos",
+  "requester.jobDetail.photoAlt": "Job photo",
   "requester.jobDetail.backToList": "Back to my jobs",
   // Organization 名义的单在页头显示归属组织（#767 拆 2+3）：按术语表
   // Organization 当专有词，en / zh-CN 写法一致。
