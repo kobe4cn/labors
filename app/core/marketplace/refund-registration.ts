@@ -11,7 +11,9 @@
 // Top-up）登记首次付款上的全额退款；拆分路径（有 effectiveAt 不晚于
 // 分录 at 的已生效 Top-up，与退款派发 #2087 的固定规则同一口径）按
 // PaymentIntent 逐笔登记到 gateway_refund_parts，其余来源留给派发规则
-// 接着退（ADR 0018）。部分退款 / 差额、refund.failed 去 #2096。
+// 接着退（ADR 0018）。原路径上的部分退款（首次付款、金额小于分录）
+// 要 Operator 确认差额，确认后同一事务写 gateway_refund_shortfalls
+// （#2274）；refund.failed 去 #2096。
 
 import { MAX_REJECTION_REASON_LENGTH } from "../acceptance";
 import type { RegistrableRefundEntry } from "../ports";
@@ -36,7 +38,10 @@ export type RefundRegistrationErrorCode =
    * 加 effectiveAt 不晚于分录 at 的 Top-up。别的 Job、还没生效的
    * Top-up、或该 Job 还没有首次付款都算）。 */
   | "paymentNotOfJob"
-  /** 网关退款金额与分录金额不相等（原路径），或与该来源本应退的金额不相等（拆分路径）。 */
+  /** 网关退款金额与分录金额不相等（原路径），或与该来源本应退的金额不相等（拆分路径）。
+   * 原路径上退款金额小于分录金额时错误带 refundAmount 与
+   * shortfallConfirmable: true，Operator 确认差额（acceptShortfall: true）
+   * 后可以登记（#2274）。 */
   | "amountMismatch"
   /** 退款号已登记过（全平台只能登记一次）。 */
   | "duplicateRefundId"
@@ -47,11 +52,21 @@ export type RefundRegistrationErrorCode =
 
 export class RefundRegistrationError extends Error {
   readonly code: RefundRegistrationErrorCode;
+  /** amountMismatch 时网关上的退款金额（含 Service Fee），供页面出确认步骤。 */
+  readonly refundAmount?: number;
+  /** 只有「原路径、首次付款、退款金额小于分录金额」时为 true：确认差额后可登记。 */
+  readonly shortfallConfirmable?: boolean;
 
-  constructor(code: RefundRegistrationErrorCode, message: string) {
+  constructor(
+    code: RefundRegistrationErrorCode,
+    message: string,
+    details?: { refundAmount?: number; shortfallConfirmable?: boolean },
+  ) {
     super(`refund registration rejected (${code}): ${message}`);
     this.name = "RefundRegistrationError";
     this.code = code;
+    this.refundAmount = details?.refundAmount;
+    this.shortfallConfirmable = details?.shortfallConfirmable;
   }
 }
 
@@ -91,6 +106,11 @@ export interface RegisterExternalRefundInput {
   reason: unknown;
   /** 调用方已确认的操作人（requireUser 得到，非用户输入）。 */
   operatorId: string;
+  /**
+   * Operator 确认接受差额（#2274）：只认布尔 true，其他值（"yes"、1、
+   * 数组等）一律按未确认处理。只对原路径、首次付款上的部分退款起作用。
+   */
+  acceptShortfall?: unknown;
 }
 
 /** 网关外退款登记命令（#2133 挂到 createMarketplace）。 */
@@ -348,16 +368,36 @@ export function createRefundRegistrationCommands(
         );
       }
 
-      // 金额必须与分录相等：填小了剩余部分会被派发规则永久跳过，填大
-      // 了会把已退算到别的 Job。
-      if (refund.amount !== entry.amount) {
+      // 金额大于分录一律拒：会把已退算到别的 Job。小于分录时剩余部分
+      // 会被派发规则永久跳过，所以要 Operator 明确确认差额（人已拍板，
+      // #2096 Q2：只对首次付款开放）；确认后同一事务写差额记录，差额是
+      // 终止状态，不自动补退。
+      if (refund.amount > entry.amount) {
         throw new RefundRegistrationError(
           "amountMismatch",
-          "refund amount differs from ledger entry amount",
+          "refund amount exceeds ledger entry amount",
+          { refundAmount: refund.amount },
         );
       }
+      let shortfall:
+        | { entryAmount: number; refundedAmount: number; shortfall: number }
+        | undefined;
+      if (refund.amount < entry.amount) {
+        if (input.acceptShortfall !== true) {
+          throw new RefundRegistrationError(
+            "amountMismatch",
+            "refund amount is less than ledger entry amount",
+            { refundAmount: refund.amount, shortfallConfirmable: true },
+          );
+        }
+        shortfall = {
+          entryAmount: entry.amount,
+          refundedAmount: refund.amount,
+          shortfall: entry.amount - refund.amount,
+        };
+      }
 
-      const amount = entry.amount;
+      const amount = refund.amount;
       // 只有写库进 advance 锁（与退款派发规则同一把锁）：派发已调网关、
       // 还没落记录时并发登记，登记先写、派发的 recordGatewayRefund 会被
       // ON CONFLICT 静默吞掉——网关侧退了两次钱，记录只剩手工那次。锁
@@ -372,6 +412,7 @@ export function createRefundRegistrationCommands(
           reason,
           operatorId,
           at: clock.now(),
+          ...(shortfall === undefined ? {} : { shortfall }),
         }),
       );
       if (!result.ok) {

@@ -363,7 +363,7 @@ export class InMemoryLedgerStore
   async registerExternalRefund(
     input: ExternalRefundRegistration,
   ): Promise<ExternalRefundRegistrationResult> {
-    // 判断顺序与 PG 一致：先退款号、再分录；全部判断完才写，两处一起写
+    // 判断顺序与 PG 一致：先退款号、再分录；全部判断完才写，几处一起写
     // （方法体同步，对齐 PG 的同一个事务）
     const refundIdTaken =
       this.externalRefundRegistrations.some(
@@ -390,6 +390,14 @@ export class InMemoryLedgerStore
       amount: input.amount,
       reference: input.refundId,
     });
+    if (input.shortfall !== undefined) {
+      this.gatewayRefundShortfalls.set(input.ledgerEntryId, {
+        ledgerEntryId: input.ledgerEntryId,
+        jobId: input.jobId,
+        paymentIntentId: input.paymentIntentId,
+        ...input.shortfall,
+      });
+    }
     return { ok: true };
   }
 
