@@ -523,6 +523,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.changeJobPrice("job-1", 20_000),
   },
   {
+    command: "abandonTopUp",
+    roles: ["worker", "operator"],
+    call: (c) => c.abandonTopUp("job-1"),
+  },
+  {
     command: "cancelJob",
     roles: ["worker", "operator"],
     call: (c) => c.cancelJob("job-1"),
@@ -943,6 +948,39 @@ describe("命令门面的角色收口", () => {
     const cancelled = await requester.cancelJob(ownJob.id);
     expect(cancelled.status).toBe("cancelled");
     expect(cancelled.price).toBe(20_000);
+  });
+
+  it("abandonTopUp：Requester 自己能走到底（pending 补付 → 放弃 → 再加价）", async () => {
+    const { marketplace, repo, payments } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+    // withInstantPayment 会把加价立即确认生效、造不出 pending，直接在
+    // 仓库与网关里造一笔（口径同 marketplace.test.ts 的 seedPendingTopUp）
+    const topUp = await repo.savePendingTopUp({
+      jobId: ownJob.id,
+      kind: "price_change",
+      newPrice: 20_000,
+      amount: 10_000,
+      fee: 500,
+    });
+    const intent = await payments.createTopUpPaymentIntent({
+      jobId: ownJob.id,
+      topUpId: topUp.id,
+      amount: 10_500,
+    });
+    await repo.setTopUpPaymentIntent(topUp.id, intent.id);
+
+    await requester.abandonTopUp(ownJob.id);
+
+    expect(await repo.getTopUp(topUp.id)).toMatchObject({ status: "void" });
+    expect((await payments.getPaymentIntent(intent.id)).status).toBe(
+      "canceled",
+    );
+
+    // 放弃解开了 pending 槽位：再加价不再卡在已作废的那笔上
+    const changed = changedJob(await requester.changeJobPrice(ownJob.id, 20_000));
+    expect(changed.price).toBe(20_000);
+    expect(changed.status).toBe("open");
   });
 
   it("hideJob：Requester 能隐藏自己支付失败的单（#1413）；finance Operator 同样被拒", async () => {

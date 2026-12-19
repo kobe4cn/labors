@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 
 import type { Route } from "./+types/requester.jobs.new";
+import { MAX_JOB_PHOTO_BYTES } from "../core/job-photos";
 import { PRESET_CATEGORIES } from "../core/category";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
@@ -18,6 +19,7 @@ import {
   FakeAddressLookup,
   FakeClock,
   FakePaymentGateway,
+  InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
@@ -31,6 +33,15 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
+import {
+  GIF_BYTES,
+  HEIC_BRANDS,
+  HTML_BYTES,
+  isobmffBytes,
+  JPEG_BYTES,
+  PNG_BYTES,
+  WEBP_BYTES,
+} from "../test/photo-bytes";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -57,6 +68,9 @@ const state = vi.hoisted(() => ({
   // 的 detailsIds 断言调没调详情）；不置值回退真模块——「loader 不读地址
   // 补全配置」的用例（真模块 + vi.stubEnv）不受 mock 影响。
   lookup: undefined as FakeAddressLookup | undefined,
+  // 照片存储替身（#2301）：放进共享 state，断言 puts 与 listJobPhotoRefs
+  // 才能对上同一实例（mock 每次调用各建一个就断言不了）。
+  photoStore: undefined as InMemoryPhotoStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -117,7 +131,7 @@ vi.mock("../core/marketplace.server", async () => {
         repo: (state.repo ??= new InMemoryRepository()),
         payments: (state.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
-        photos: new InMemoryPhotoStore(),
+        photos: (state.photoStore ??= new InMemoryPhotoStore()),
         sms: new FakeSmsSender(),
       });
       // #1010：生产分支不包 withInstantPayment（真实网关由 webhook 推进），
@@ -221,6 +235,7 @@ beforeEach(() => {
   state.publishCheckAvailable = undefined;
   state.rejectPublish = undefined;
   state.lookup = undefined;
+  state.photoStore = new InMemoryPhotoStore();
 });
 
 afterEach(() => {
@@ -279,6 +294,161 @@ describe("/requester/jobs/new action：主路径", () => {
     expect(result.data.values.price).toBe("abc");
     expect(await state.repo!.listJobs()).toEqual([]);
   });
+});
+
+describe("/requester/jobs/new action：照片随发布提交（#2301）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  /** 带类型与文件名的 File（浏览器提交的样子）。 */
+  function photoFile(
+    bytes: Uint8Array,
+    name = "a.jpg",
+    type = "image/jpeg",
+  ): File {
+    return new File([bytes as BlobPart], name, { type });
+  }
+
+  it("没选照片：照常发布 302，PhotoStore 没有写入，listJobPhotoRefs 为空", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const response = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    expect(state.photoStore!.puts).toEqual([]);
+    expect(await state.repo!.listJobPhotoRefs(jobId!)).toEqual([]);
+  });
+
+  it("multipart 带 5 张合法照片（上限）：302，listJobPhotoRefs 按提交顺序返回 ref", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    const types = [
+      { bytes: JPEG_BYTES, name: "a.jpg", type: "image/jpeg" },
+      { bytes: PNG_BYTES, name: "b.png", type: "image/png" },
+      { bytes: WEBP_BYTES, name: "c.webp", type: "image/webp" },
+      { bytes: JPEG_BYTES, name: "d.jpg", type: "image/jpeg" },
+      { bytes: PNG_BYTES, name: "e.png", type: "image/png" },
+    ];
+    for (const photo of types) {
+      form.append("photos", photoFile(photo.bytes, photo.name, photo.type));
+    }
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    // put 按提交顺序逐张进行，Job 上记下的 refs 与 put 顺序一致。
+    const refs = await state.repo!.listJobPhotoRefs(jobId!);
+    expect(refs).toHaveLength(5);
+    expect(state.photoStore!.puts.map((photo) => photo.ref)).toEqual(refs);
+    // contentType 是 Core 按字节魔数嗅探出的值，不是客户端报的。
+    expect(state.photoStore!.puts.map((photo) => photo.contentType)).toEqual([
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+      "image/jpeg",
+      "image/png",
+    ]);
+  });
+
+  it.each([
+    {
+      label: "超过 5 张（6 张 JPEG）",
+      build(form: FormData) {
+        for (let index = 0; index <= 5; index += 1) {
+          form.append("photos", photoFile(JPEG_BYTES, `${index}.jpg`));
+        }
+      },
+      code: "tooManyPhotos",
+    },
+    {
+      label: "HEIC（major brand heic，File.type 谎报 image/jpeg）",
+      build(form: FormData) {
+        form.append(
+          "photos",
+          photoFile(isobmffBytes(HEIC_BRANDS[0]), "a.jpg", "image/jpeg"),
+        );
+      },
+      code: "photoTypeInvalid",
+    },
+    {
+      label: "GIF（File.type 谎报 image/jpeg）",
+      build(form: FormData) {
+        form.append(
+          "photos",
+          photoFile(GIF_BYTES, "a.jpg", "image/jpeg"),
+        );
+      },
+      code: "photoTypeInvalid",
+    },
+    {
+      label: "改了扩展名的文本（File.type 谎报 image/jpeg）",
+      build(form: FormData) {
+        form.append(
+          "photos",
+          photoFile(HTML_BYTES, "evil.html.jpg", "image/jpeg"),
+        );
+      },
+      code: "photoTypeInvalid",
+    },
+    {
+      label: "0 字节文件",
+      build(form: FormData) {
+        form.append("photos", new File([], "empty.jpg", { type: "image/jpeg" }));
+      },
+      code: "photoEmpty",
+    },
+    {
+      label: "单张超过 10MB（10MB + 1 字节）",
+      build(form: FormData) {
+        form.append(
+          "photos",
+          photoFile(new Uint8Array(MAX_JOB_PHOTO_BYTES + 1)),
+        );
+      },
+      code: "photoTooLarge",
+    },
+    {
+      label: "photos 字段是字符串而不是文件",
+      build(form: FormData) {
+        form.append("photos", "not-a-file");
+      },
+      code: "photosInvalid",
+    },
+  ])(
+    "$label → 400 errors.photos = $code，不建 Job、不扣款、PhotoStore 没有写入",
+    async ({ build, code }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      build(form);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: { errors: { photos: string } };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors.photos).toBe(code);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.photoStore!.puts).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+    },
+  );
 });
 
 describe("/requester/jobs/new action：金额精度、上限与控制字符在扣款前拒绝（#168 PR #193 打回 1、2）", () => {
