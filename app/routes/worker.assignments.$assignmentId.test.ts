@@ -8358,6 +8358,83 @@ describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）"
   });
 });
 
+describe("/worker/assignments/:assignmentId 页面：Dispute 结案徽章（#2165，#956 拆）", () => {
+  /** 标题 h1 里的徽章元素（span.rounded-full）。只在 h1 里找：页面别处
+   *  （裁决卡等）的胶囊不算标题徽章。照 requester.jobs.$jobId.render.test
+   *  的 badges() / badgeText()。 */
+  function titleBadges(html: string): string[] {
+    const h1 = html.match(/<h1[^>]*>[\s\S]*?<\/h1>/)?.[0] ?? "";
+    return (
+      h1.match(/<span class="[^"]*rounded-full[^"]*">[\s\S]*?<\/span>/g) ?? []
+    );
+  }
+
+  function badgeText(badge: string): string {
+    return badge.replace(/<[^>]+>/g, "");
+  }
+
+  it("财务确认结案后：loaderData 的 status 仍是 disputed、disputeView 为 resolved，徽章显示 Resolved、neutral 底（bg-muted）", async () => {
+    const { loader, commitLogin, marketplace, Page } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    await verdictDispute(disputed.id, { confirm: true, kind: "payWorker" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      disputeView: { kind: "resolved"; verdict: string; workerAmount: string };
+    };
+
+    // 结案后 Assignment 不改状态（#22 决定 2A）：徽章换口径是纯展示。
+    expect(result.status).toBe("disputed");
+    expect(result.disputeView.kind).toBe("resolved");
+
+    const html = renderPage(Page, {
+      status: result.status,
+      lang: "en",
+      disputeView: result.disputeView,
+    });
+    const badge = titleBadges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("Resolved");
+    expect(badge[0]).toContain("bg-muted");
+  });
+
+  it("已结案（zh-CN）：徽章显示「已结案」、bg-muted", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: {
+        kind: "resolved",
+        verdict: "split",
+        workerAmount: "NZ$48.00",
+      },
+    });
+
+    const badge = titleBadges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("已结案");
+    expect(badge[0]).toContain("bg-muted");
+  });
+
+  it("未结案（awaiting）：徽章仍显示 In dispute、不是 neutral 底", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "disputed",
+      lang: "en",
+      disputeView: { kind: "awaiting" },
+    });
+
+    const badge = titleBadges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("In dispute");
+    expect(badge[0]).not.toContain("bg-muted");
+  });
+});
+
 /** 照片 src → 紧跟在 img 后的水印 <p> 完整文字；没有文字层时不含该 src。 */
 function watermarkTexts(html: string): Record<string, string> {
   const texts: Record<string, string> = {};
