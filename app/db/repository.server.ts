@@ -44,24 +44,31 @@ export function createServerPool(url: string): Pool {
  * 不要各自 createServerPool 再建第二个。同样懒加载：不读 env、
  * 不建池，直到第一次调用。
  */
-export function getServerPool(): Pool {
-  if (singletonPool) {
-    return singletonPool;
-  }
-  // Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读
-  //（写法同 drizzle.config.ts）。只在 undefined 时读：测试把值 stub 成
-  // "" 时不能被本地 .env 覆盖。
+/**
+ * 服务端的 PostgreSQL 连接串（DATABASE_URL）：连接池与实时推送的 LISTEN
+ * 连接（app/realtime/job-list-events.server.ts）共用同一份读取逻辑。
+ * Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读
+ *（写法同 drizzle.config.ts）。只在 undefined 时读：测试把值 stub 成
+ * "" 时不能被本地 .env 覆盖。没设置时抛错；连接串含密码，不能进错误信息。
+ */
+export function getDatabaseUrl(): string {
   if (process.env.DATABASE_URL === undefined && existsSync(".env")) {
     process.loadEnvFile(".env");
   }
   const url = process.env.DATABASE_URL;
   if (!url) {
-    // 连接串含密码，不能进错误信息。
     throw new Error(
       "未设置 DATABASE_URL：请配置 PostgreSQL 连接串（本地写在 .env），并先跑 npm run db:migrate 建表",
     );
   }
-  singletonPool = createServerPool(url);
+  return url;
+}
+
+export function getServerPool(): Pool {
+  if (singletonPool) {
+    return singletonPool;
+  }
+  singletonPool = createServerPool(getDatabaseUrl());
   return singletonPool;
 }
 
