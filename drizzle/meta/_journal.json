@@ -589,6 +589,13 @@
       "when": 1797621448439,
       "tag": "0083_wise_justice",
       "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "7",
+      "when": 1797671735550,
+      "tag": "0084_job_photos",
+      "breakpoints": true
     }
   ]
 }

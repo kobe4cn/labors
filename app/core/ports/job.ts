@@ -202,6 +202,19 @@ export class JobSubmissionDuplicateError extends Error {
 }
 
 /**
+ * saveJobPhotoRefs 给已有照片的 Job 再写一次时抛（#2264）：Job 照片只在
+ * 发布时写一次，之后不增不改（#1492 的拍板）。存储侧保证第二次的 ref
+ * 一条都不落库；PG 侧并发的第二次写入撞 job_photos 主键 (job_id,
+ * position)，同样转成这个错误。
+ */
+export class JobPhotosAlreadySavedError extends Error {
+  constructor(readonly jobId: string) {
+    super(`saveJobPhotoRefs: photos already saved for job: ${jobId}`);
+    this.name = "JobPhotosAlreadySavedError";
+  }
+}
+
+/**
  * Top-up 的状态（#1985，ADR 0018 先记待补付、到账再生效）：pending
  * （已记待补付、等付款到账）→ applied（到账，改价或批准已在同一事务
  * 生效）| void（作废：Job 状态已变、这笔补付不再能生效）|
@@ -363,6 +376,22 @@ export interface JobRepository {
    * 索引保证）；不存在时返回 undefined。
    */
   findJobBySubmissionToken(token: string): Promise<Job | undefined>;
+  /**
+   * 写入 Job 发布时附的照片 ref（#2264）：按 refs 的顺序记 position，
+   * 一次写完（PG 一条批量 insert）。只写一次——该 Job 已有照片时抛
+   * JobPhotosAlreadySavedError、不写任何数据；refs 为空时不写、不抛。
+   * Job 不存在、ref 已被任一 Job 用过（含同一批里重复）时抛错，同样
+   * 一条都不写。调用方先存 Job 再写照片（job_id 外键）。
+   */
+  saveJobPhotoRefs(jobId: string, refs: readonly string[]): Promise<void>;
+  /** Job 的照片 ref，按 position 升序；没有照片时返回空数组。返回副本。 */
+  listJobPhotoRefs(jobId: string): Promise<string[]>;
+  /**
+   * 按照片 ref 精确查它属于哪张 Job（#2264，供 `photos/:ref` 授权用）：
+   * 未知 ref（含空串）返回 undefined。可见范围的判断不在这里，见
+   * GLOSSARY「Job」。
+   */
+  findJobIdByPhotoRef(ref: string): Promise<string | undefined>;
   /**
    * 补写付款记录的 Payment Intent id：只在记录的 intent 还是空、或与
    * 传入值相同时写入（同值幂等）。已有不同的 intent、或这个 intent 已

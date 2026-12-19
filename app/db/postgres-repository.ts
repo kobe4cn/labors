@@ -88,6 +88,7 @@ import {
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
   isOperatorPermission,
+  JobPhotosAlreadySavedError,
   JobSubmissionDuplicateError,
   OrganizationMemberExistsError,
   PaymentIntentConflictError,
@@ -1522,6 +1523,51 @@ export class PostgresRepository implements Repository {
       }
       throw error;
     }
+  }
+
+  // Job 照片（#2264）：发布时写一次。先查本单是否已有行（有就抛），再一
+  // 条批量 insert 写完——同一 statement 里任一行撞约束整条回滚，不留半
+  // 批。并发的两次写入都可能通过前面的查询，后到的撞主键 (job_id,
+  // position)，转成同一个领域错误。其他失败（ref 被占用、Job 不存在）
+  // 不是调用方能处理的业务情况，只脱敏后抛出。查库次数固定 2 次。
+  async saveJobPhotoRefs(jobId: string, refs: readonly string[]): Promise<void> {
+    if (refs.length === 0) return;
+    const existing = await this.db
+      .select({ jobId: schema.jobPhotos.jobId })
+      .from(schema.jobPhotos)
+      .where(eq(schema.jobPhotos.jobId, jobId))
+      .limit(1);
+    if (existing.length > 0) throw new JobPhotosAlreadySavedError(jobId);
+    try {
+      await this.db
+        .insert(schema.jobPhotos)
+        .values(refs.map((ref, position) => ({ jobId, ref, position })));
+    } catch (error) {
+      if (isUniqueViolationOn(error, "job_photos_job_id_position_pk")) {
+        throw new JobPhotosAlreadySavedError(jobId);
+      }
+      throw redactedDbError("saveJobPhotoRefs", error);
+    }
+  }
+
+  async listJobPhotoRefs(jobId: string): Promise<string[]> {
+    const rows = await this.db
+      .select({ ref: schema.jobPhotos.ref })
+      .from(schema.jobPhotos)
+      .where(eq(schema.jobPhotos.jobId, jobId))
+      .orderBy(asc(schema.jobPhotos.position));
+    return rows.map((row) => row.ref);
+  }
+
+  // 同 findWorkerCredentialByPhotoRef：按 ref 精确查，不做形状过滤；
+  // ref 有唯一约束，limit 1 只是明示至多一行。
+  async findJobIdByPhotoRef(ref: string): Promise<string | undefined> {
+    const rows = await this.db
+      .select({ jobId: schema.jobPhotos.jobId })
+      .from(schema.jobPhotos)
+      .where(eq(schema.jobPhotos.ref, ref))
+      .limit(1);
+    return rows[0]?.jobId;
   }
 
   async setJobPaymentIntent(
