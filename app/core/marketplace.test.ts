@@ -10906,7 +10906,9 @@ describe("Variation 提出（#18）", () => {
           "succeeded",
         );
         expect(payments.refunds).toHaveLength(0);
-        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+        expect(await marketplace.getLedger()).toHaveLength(
+          LEDGER_AFTER_PUBLISH,
+        );
       });
 
       it("取消时网关出错：打恰好一条固定告警，Variation 照样拒绝，Top-up 留 pending、PI 不动，推进不抛错（#2278）", async () => {
@@ -10945,7 +10947,9 @@ describe("Variation 提出（#18）", () => {
         expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
           "requires_payment_method",
         );
-        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+        expect(await marketplace.getLedger()).toHaveLength(
+          LEDGER_AFTER_PUBLISH,
+        );
       });
 
       it("没建 PI 的待补付 Top-up：推进被拒时直接作废，不碰网关（#2278）", async () => {
@@ -10967,7 +10971,82 @@ describe("Variation 提出（#18）", () => {
 
         expect((await repo.getTopUp(saved.id))?.status).toBe("void");
         expect(cancelSpy).not.toHaveBeenCalled();
-        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+        expect(await marketplace.getLedger()).toHaveLength(
+          LEDGER_AFTER_PUBLISH,
+        );
+      });
+
+      it("只作废被拒那条 Variation 的槽位：同一 Job 的 Price Change 待补付、别的 variationIndex 的待补付都留 pending（#2290 代理验收）", async () => {
+        const { marketplace, repo, payments, clock, job, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+        const priceChange = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "price_change",
+          newPrice: 20_000,
+          amount: 2_500,
+          fee: 125,
+        });
+        // 槽位不同（variationIndex 1 不是当前末尾那条 0）：不该被碰
+        const otherIndex = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "variation",
+          assignmentId: assignment.id,
+          variationIndex: 1,
+          amount: 2_500,
+          fee: 125,
+        });
+        const current = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "variation",
+          assignmentId: assignment.id,
+          variationIndex: 0,
+          amount: 2_500,
+          fee: 125,
+        });
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        expect((await repo.getTopUp(current.id))?.status).toBe("void");
+        expect((await repo.getTopUp(priceChange.id))?.status).toBe("pending");
+        expect((await repo.getTopUp(otherIndex.id))?.status).toBe("pending");
+        expect(cancelSpy).not.toHaveBeenCalled();
+      });
+
+      it("批量查 Top-up 出错：按同一个 key 打恰好一条告警（带被拒的 Assignment id），Variation 照样拒绝、Top-up 留 pending、不碰网关、推进不抛错（#2290 代理验收）", async () => {
+        const { marketplace, repo, payments, clock, job, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+        const saved = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "variation",
+          assignmentId: assignment.id,
+          variationIndex: 0,
+          amount: 2_500,
+          fee: 125,
+        });
+        vi.spyOn(repo, "getTopUpsByJobIds").mockRejectedValueOnce(
+          new Error("db down"),
+        );
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        try {
+          await marketplace.advanceToNow();
+          expect(error.mock.calls).toEqual([
+            [
+              `[ops-alert] variation-topup-cancel-failed assignmentIds=${assignment.id} error=Error`,
+            ],
+          ]);
+        } finally {
+          error.mockRestore();
+        }
+
+        const after = await marketplace.getAssignment(assignment.id);
+        expect(after?.variations[0].status).toBe("rejected");
+        expect((await repo.getTopUp(saved.id))?.status).toBe("pending");
+        expect(cancelSpy).not.toHaveBeenCalled();
       });
 
       it("一轮推进两条到期 Assignment：pending Top-up 只批量查一次（按两条 jobIds），两条都被拒、两笔 Top-up 都作废（#1101、#2278）", async () => {
@@ -11049,17 +11128,37 @@ describe("Variation 提出（#18）", () => {
           if (gatewaySaysSucceeded) {
             // 取消撞上已成功：窗口内 Requester 已在付款页付完
             await payments.succeed(paymentIntentId);
+          } else {
+            // 网关出错（#2290 代理验收：不 mock 的话 Fake 会真把 PI 取消、
+            // Top-up 转 void，测到的是 void 退款分支而不是本组声称的
+            // 「留 pending 后晚到账」）
+            vi.spyOn(payments, "cancelPaymentIntent").mockRejectedValueOnce(
+              new Error("gateway unavailable"),
+            );
           }
           const error = vi.spyOn(console, "error").mockImplementation(() => {});
           clock.advance(VARIATION_RESPONSE_WINDOW_MS);
           try {
             await marketplace.advanceToNow();
+            // 已成功：不告警；出错：恰好一条固定告警（restore 前断言）
+            expect(error.mock.calls).toEqual(
+              gatewaySaysSucceeded
+                ? []
+                : [
+                    [
+                      `[ops-alert] variation-topup-cancel-failed topUpId=${topUpId} intentId=${paymentIntentId} error=Error`,
+                    ],
+                  ],
+            );
           } finally {
             error.mockRestore();
           }
           const rejectedBefore = await repo.getAssignment(assignment.id);
           assert(rejectedBefore !== undefined);
           expect(rejectedBefore.variations[0].status).toBe("rejected");
+          // 两条路径推进后 Top-up 都留在 pending，晚到的钱才走「Variation
+          // 已拒」的退回分支（不是 void 分支）
+          expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
           if (!gatewaySaysSucceeded) {
             // 取消失败后钱晚到：网关把 PI 扣款成功（canceled 的 PI 不会
             // 扣款，所以晚到只发生在留 pending 的这两条路径）
@@ -11093,8 +11192,7 @@ describe("Variation 提出（#18）", () => {
           expect(notifier.items).toHaveLength(notificationsBefore);
           expect(
             notifier.items.some(
-              (n) =>
-                n.event.kind === "variationResponded" && n.event.approved,
+              (n) => n.event.kind === "variationResponded" && n.event.approved,
             ),
           ).toBe(false);
         },

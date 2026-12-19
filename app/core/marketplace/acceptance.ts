@@ -395,9 +395,14 @@ async function cancelRejectedVariationTopUps(
     topUpsByJob = await repo.getTopUpsByJobIds(jobIds);
   } catch (error) {
     // 查不出来就没法取消：全部留在 pending，晚到的钱由 confirmTopUp
-    // 退回兜底。只写错误类型：message 可能含隐私
+    // 退回兜底。这些 Variation 已不再是 pending，之后的推进不会再选中、
+    // 不会重试，所以按同一个 key 告警交人工（#2290 代理验收），带被拒
+    // 的 Assignment id；只写错误类型：message 可能含隐私
     const errorName = error instanceof Error ? error.name : typeof error;
-    console.error(`variation top-up cancel failed: ${errorName}`);
+    opsAlert("variation-topup-cancel-failed", {
+      assignmentIds: rejected.map((a) => a.id).join(","),
+      error: errorName,
+    });
     return;
   }
   for (const a of rejected) {
