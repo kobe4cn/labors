@@ -31,8 +31,6 @@ export type RouteEntry = { path: string; file: string };
 // 带票号的项是已知的缺口：那张票合并时把对应的项删掉，不删会被下面的真实仓库用例
 // 报成「已不是缺口」。
 export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
-  // 放弃补付（#2293 只做核心命令）：详情页按钮由 #2294 接上。
-  abandonTopUp: "#2294",
   // 永久豁免：路由不直接调用，各有原因。
   advanceToNow: "永久豁免：内部命令，由调度进程调用（app/scheduler-cli.ts），路由不调",
   getPayoutBatch:
