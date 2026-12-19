@@ -2061,6 +2061,59 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     expect(getSpy).not.toHaveBeenCalled();
   });
 
+  it("在别的 Job 上有 Assignment 不等于本单：出了 Service Area 的 Worker 读另一张 open Job 的照片 404（#2347 代理验收补充）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    // 挪出 Service Area：若路由不按 jobId 找本单 Assignment，Job B 上
+    // 的 Assignment 会经 canViewAssignmentNow 放行 Job A 的照片
+    await saveWorkerProfileFixture(state.repo!, "worker-1", {
+      suburb: "Riccarton",
+      city: "Christchurch",
+    });
+    const jobA = await seedVisibleJobPhoto("requester-1");
+    const jobB = await seedVisibleJobPhoto("requester-1");
+    const claimed = await state.repo!.claimJob(jobB.jobId, "worker-1", NOW);
+    if (claimed === undefined) {
+      throw new Error("claimJob failed");
+    }
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, jobA.ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+    // 对照：自己那张 Job B 照常 200
+    expect((await routes.loader(loadPhoto(jobB.ref, cookie))).status).toBe(200);
+  });
+
+  it("Grab 后 Job 过期（Assignment 没放弃）：本单 Worker 也拿不到（#2347 代理验收补充）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+    const { ref, jobId } = await seedVisibleJobPhoto("requester-1");
+    const claimed = await state.repo!.claimJob(jobId, "worker-1", NOW);
+    if (claimed === undefined) {
+      throw new Error("claimJob failed");
+    }
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
+
+    const job = await state.repo!.getJob(jobId);
+    if (job === undefined) {
+      throw new Error("getJob failed");
+    }
+    await state.repo!.updateJob({ ...job, status: "expired" });
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
   it("Worker 读 open Job 照片的查库次数固定：会话 + 引用扫描 + 两个 Dispute 按 ref 各 1 次 + 按 ref 查照片 1 次 + getJob 1 次 + 资料 / 标记 / 阶段各 1 次；listOpenJobs 0 次", async () => {
     stubS3Env();
     const counting = countingProxy(state.repo!);
