@@ -1778,18 +1778,20 @@ describe("publishJob 开放阶段（#741）", () => {
   // grab 拦截 describe 的 createBannedWorker；每个 it 都有独立的
   // setup()，固定手机号不会跨用例撞唯一约束。
   const HOUR_MS = 3_600_000;
-  const bannedFavoriteCases = [
+  // banActive：发布时刻（NOW）这条 Ban 是否生效。Favorite（#2215）与
+  // Priority（#2216）两段共用这张表。
+  const banStateCases = [
     {
       label: "被 Ban 且无到期日（持续到解除）",
       ban: { at: NOW, expiresAt: null as Date | null },
       unbanAt: undefined as Date | undefined,
-      favoriteOpens: false,
+      banActive: true,
     },
     {
       label: "被 Ban 且到期日在未来",
       ban: { at: NOW, expiresAt: new Date(NOW.getTime() + HOUR_MS) },
       unbanAt: undefined as Date | undefined,
-      favoriteOpens: false,
+      banActive: true,
     },
     {
       label: "被 Ban 但已到期（expiresAt 在过去）",
@@ -1798,24 +1800,57 @@ describe("publishJob 开放阶段（#741）", () => {
         expiresAt: new Date(NOW.getTime() - HOUR_MS),
       },
       unbanAt: undefined as Date | undefined,
-      favoriteOpens: true,
+      banActive: false,
     },
     {
       label: "被 Ban 但到期时刻正好是发布时刻（≤ now 算已到期）",
       ban: { at: new Date(NOW.getTime() - HOUR_MS), expiresAt: NOW },
       unbanAt: undefined as Date | undefined,
-      favoriteOpens: true,
+      banActive: false,
     },
     {
       label: "被 Ban 后已解除",
       ban: { at: new Date(NOW.getTime() - 2 * HOUR_MS), expiresAt: null },
       unbanAt: new Date(NOW.getTime() - HOUR_MS),
-      favoriteOpens: true,
+      banActive: false,
     },
   ];
-  it.each(bannedFavoriteCases)(
+
+  /**
+   * 按表里的一行写 Ban（及解除）事件。断言夹具写进去了：banWorker /
+   * unbanWorker 撞状态时返回 false，不断言的话用例会静默测成没 Ban 的
+   * 情形。
+   */
+  async function seedBanState(
+    repo: InMemoryRepository,
+    workerId: string,
+    ban: { at: Date; expiresAt: Date | null },
+    unbanAt?: Date,
+  ): Promise<void> {
+    expect(
+      await repo.banWorker({
+        workerId,
+        operatorId: "operator-1",
+        reason: "Repeated no-shows after acceptance",
+        expiresAt: ban.expiresAt,
+        at: ban.at,
+      }),
+    ).toBe(true);
+    if (unbanAt !== undefined) {
+      expect(
+        await repo.unbanWorker({
+          workerId,
+          operatorId: "operator-1",
+          reason: "Appeal upheld",
+          at: unbanAt,
+        }),
+      ).toBe(true);
+    }
+  }
+
+  it.each(banStateCases)(
     "owner 唯一的 Favorite $label：Ban 生效中不算 Favorite 候选，专属期跳过；已到期 / 已解除照常开",
-    async ({ ban, unbanAt, favoriteOpens }) => {
+    async ({ ban, unbanAt, banActive }) => {
       const { repo, marketplace } = await setup();
       const worker = await repo.createUser({
         phone: "+64219600002",
@@ -1823,32 +1858,12 @@ describe("publishJob 开放阶段（#741）", () => {
       });
       await repo.saveWorkerProfile(candidateProfile({ userId: worker.id }));
       await repo.setRequesterMark("r1", worker.id, "favorite");
-      // 断言夹具写进去了：banWorker / unbanWorker 撞状态时返回 false，
-      // 不断言的话用例会静默测成没 Ban 的情形。
-      expect(
-        await repo.banWorker({
-          workerId: worker.id,
-          operatorId: "operator-1",
-          reason: "Repeated no-shows after acceptance",
-          expiresAt: ban.expiresAt,
-          at: ban.at,
-        }),
-      ).toBe(true);
-      if (unbanAt !== undefined) {
-        expect(
-          await repo.unbanWorker({
-            workerId: worker.id,
-            operatorId: "operator-1",
-            reason: "Appeal upheld",
-            at: unbanAt,
-          }),
-        ).toBe(true);
-      }
+      await seedBanState(repo, worker.id, ban, unbanAt);
 
       const job = await marketplace.publishJob(candidateJobInput());
 
       const phase = await repo.getJobOpenPhase(job.id);
-      if (!favoriteOpens) {
+      if (banActive) {
         // 生效中 Ban：不算候选，两段都等于发布时刻（这段也没有
         // Priority 候选——没有完成记录判不到 senior / certified）。
         expect(phase).toEqual(
@@ -1864,6 +1879,193 @@ describe("publishJob 开放阶段（#741）", () => {
         expect(phase?.favoriteUntil).toEqual(
           new Date(NOW.getTime() + 30 * 60_000),
         );
+      }
+    },
+  );
+
+  // #2216（#2224 代理验收补充）：逐个跳过而不是整体判否——被 Ban 的
+  // Favorite 排在判定顺序的前面（listRequesterMarks 按 workerId 升序，
+  // 所以取 id 较小的那个当被 Ban 的），后面还有一个正常的 Favorite，
+  // 专属期照常开。改成「遇到被 Ban 的就判否」或「只看第一个」都会变红。
+  it("多个 Favorite 里一个被 Ban、另一个正常：照常开 Favorite 专属期", async () => {
+    const { repo, marketplace } = await setup();
+    const [banned, normal] = [
+      await repo.createUser({ phone: "+64219600002", role: "worker" }),
+      await repo.createUser({ phone: "+64219600003", role: "worker" }),
+    ].sort((a, b) => (a.id < b.id ? -1 : 1));
+    assert(banned !== undefined && normal !== undefined);
+    await repo.saveWorkerProfile(candidateProfile({ userId: banned.id }));
+    await repo.saveWorkerProfile(candidateProfile({ userId: normal.id }));
+    await repo.setRequesterMark("r1", banned.id, "favorite");
+    await repo.setRequesterMark("r1", normal.id, "favorite");
+    await seedBanState(repo, banned.id, { at: NOW, expiresAt: null });
+
+    const job = await marketplace.publishJob(candidateJobInput());
+
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase).toEqual(expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false));
+    expect(phase?.favoriteUntil).toEqual(new Date(NOW.getTime() + 30 * 60_000));
+  });
+
+  // #2216（#2224 代理验收补充）：付款晚到转 open（#2070）按确认时刻重算
+  // 阶段，Ban 也按确认时刻判。发布时的阶段先断言成相反结果，证明是
+  // 确认时刻的判定改变了专属期，而不是沿用发布时的。
+  it.each([
+    {
+      label: "发布时 Ban 生效、确认时已到期：照常开 Favorite 专属期",
+      banBeforePublish: { at: NOW, expiresAt: new Date(NOW.getTime() + 5 * 60_000) },
+      banAfterPublishAt: undefined as Date | undefined,
+      opensAtPublish: false,
+      opensAtConfirm: true,
+    },
+    {
+      label: "发布后才被 Ban：确认时跳过 Favorite 专属期",
+      banBeforePublish: undefined,
+      banAfterPublishAt: new Date(NOW.getTime() + 5 * 60_000),
+      opensAtPublish: true,
+      opensAtConfirm: false,
+    },
+  ])(
+    "付款晚到转 open：$label",
+    async ({ banBeforePublish, banAfterPublishAt, opensAtPublish, opensAtConfirm }) => {
+      const { repo, clock, marketplace } = await setup({ instantPayment: false });
+      const worker = await repo.createUser({
+        phone: "+64219600002",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(candidateProfile({ userId: worker.id }));
+      await repo.setRequesterMark("r1", worker.id, "favorite");
+      if (banBeforePublish !== undefined) {
+        await seedBanState(repo, worker.id, banBeforePublish);
+      }
+
+      const job = await marketplace.publishJob(candidateJobInput());
+      expect(job.status).toBe("pendingPayment");
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, opensAtPublish, false),
+      );
+
+      if (banAfterPublishAt !== undefined) {
+        clock.set(banAfterPublishAt);
+        await seedBanState(repo, worker.id, {
+          at: banAfterPublishAt,
+          expiresAt: null,
+        });
+      }
+      const confirmedAt = new Date(NOW.getTime() + 10 * 60_000);
+      clock.set(confirmedAt);
+      await marketplace.confirmJobPayment(job.id);
+      expect((await marketplace.getJob(job.id))?.status).toBe("open");
+
+      const phase = await repo.getJobOpenPhase(job.id);
+      expect(phase).toEqual({
+        ...computeOpenPhases({
+          publishedAt: confirmedAt,
+          timeWindowStart: validTimeWindow().start,
+          config: DEFAULT_OPEN_PHASE_CONFIG,
+          hasFavoriteCandidates: opensAtConfirm,
+          hasPriorityCandidates: false,
+        }),
+        startsAt: confirmedAt,
+      });
+      expect(phase?.favoriteUntil).toEqual(
+        opensAtConfirm
+          ? new Date(confirmedAt.getTime() + 30 * 60_000)
+          : confirmedAt,
+      );
+    },
+  );
+
+  // #2216：生效中 Ban 的 Worker 不能进 Priority Window（GLOSSARY「Ban」），
+  // 口径同 Favorite（到期 ≤ now 算已到期）。唯一的 Priority 候选是真实
+  // 用户（listWorkersWithBan 只列 role='worker' 的 users），规则同
+  // 「Tier 档位」用例：没有 Credential 也判到 senior。没有 Favorite
+  // 候选，所以 Priority 被跳过时 priorityUntil 等于发布时刻。
+  it.each(banStateCases)(
+    "唯一的 senior 候选 $label：Ban 生效中跳过 Priority Window；已到期 / 已解除照常开",
+    async ({ ban, unbanAt, banActive }) => {
+      const { repo, marketplace } = await setup();
+      try {
+        const worker = await repo.createUser({
+          phone: "+64219600002",
+          role: "worker",
+        });
+        await repo.saveWorkerProfile(candidateProfile({ userId: worker.id }));
+        await repo.saveTierRules(
+          DEFAULT_TIER_RULES.map((rule) => ({
+            ...rule,
+            minCompletedJobs: 0,
+            minAverageRating: null,
+            requiresCredential: rule.tier === "certified",
+          })),
+        );
+        await seedBanState(repo, worker.id, ban, unbanAt);
+
+        const job = await marketplace.publishJob(candidateJobInput());
+
+        const phase = await repo.getJobOpenPhase(job.id);
+        if (banActive) {
+          expect(phase).toEqual(
+            expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+          );
+          expect(phase?.priorityUntil).toEqual(NOW);
+        } else {
+          expect(phase).toEqual(
+            expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+          );
+          expect(phase?.priorityUntil).toEqual(
+            new Date(NOW.getTime() + 10 * 60_000),
+          );
+        }
+      } finally {
+        await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+      }
+    },
+  );
+
+  // #2216：certified 路径同样排除。另有一个没有 Credential 的 Favorite
+  //（规则下只到 skilled，不算 Priority 候选）：Priority 被跳过时
+  // priorityUntil 等于 Favorite 段的结束时刻。Ban 已解除的对照组证明
+  // 这位 certified Worker 本来是 Priority 候选。
+  it.each([
+    { label: "Ban 生效中：跳过 Priority Window", unbanAt: undefined, priorityOpens: false },
+    { label: "Ban 已解除：照常开 Priority Window", unbanAt: new Date(NOW.getTime() - HOUR_MS), priorityOpens: true },
+  ])(
+    "唯一的 certified 候选 $label，priorityUntil 接在 Favorite 段之后",
+    async ({ unbanAt, priorityOpens }) => {
+      const { repo, marketplace } = await setup();
+      try {
+        await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+        await repo.setRequesterMark("r1", "w-fav", "favorite");
+        const worker = await repo.createUser({
+          phone: "+64219600002",
+          role: "worker",
+        });
+        await repo.saveWorkerProfile(candidateProfile({ userId: worker.id }));
+        await grantCertifiedCredential(repo, worker.id, "wc-2216");
+        await repo.saveTierRules(credentialGatedTierRules());
+        await seedBanState(
+          repo,
+          worker.id,
+          { at: new Date(NOW.getTime() - 2 * HOUR_MS), expiresAt: null },
+          unbanAt,
+        );
+
+        const job = await marketplace.publishJob(candidateJobInput());
+
+        const phase = await repo.getJobOpenPhase(job.id);
+        expect(phase).toEqual(
+          expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, priorityOpens),
+        );
+        const favoriteEnd = new Date(NOW.getTime() + 30 * 60_000);
+        expect(phase?.favoriteUntil).toEqual(favoriteEnd);
+        expect(phase?.priorityUntil).toEqual(
+          priorityOpens
+            ? new Date(favoriteEnd.getTime() + 10 * 60_000)
+            : favoriteEnd,
+        );
+      } finally {
+        await repo.saveTierRules([...DEFAULT_TIER_RULES]);
       }
     },
   );

@@ -7,7 +7,8 @@
 // Credential（missingCredentials 判，口径同 grab 的拦截，#2167）、当前
 // 不在生效中 Ban（#2215，批量 listWorkersWithBan 判，口径同 grab 的
 // banned 拦截）的人，Priority 阶段看 Tier 为 senior / certified、未被
-// 该 owner 标 block、同样持有所需全部有效 Credential 的人。
+// 该 owner 标 block、同样持有所需全部有效 Credential、同样不在生效中
+// Ban（#2216）的人。
 // Time Window 开始前的提前量不足 1 小时（computeOpenPhases 的两段必为
 // 0）时，openPhaseForNewJob / openPhaseForReprice 不扫描 Worker 直接
 // 返回（#1008 的性能口径）。
@@ -191,8 +192,9 @@ function hasFavoriteCandidateIn(
 
 /**
  * 有没有 Priority 候选（#15 的口径）：这张 Job 对其可见、未被该
- * owner 标 block、Tier 为 senior / certified、且持有 Job 要求的全部
- * 有效 Credential 的 Worker（#1008：缺一个就抢不了，不算候选——唯一
+ * owner 标 block、Tier 为 senior / certified、当前不在生效中 Ban
+ * （#2216，GLOSSARY「Ban」）、且持有 Job 要求的全部有效 Credential
+ * 的 Worker（#1008：缺一个就抢不了，不算候选——唯一
  * 的 senior / certified 候选缺 Credential 时跳过 Priority Window，
  * Job 不白等）。Job 的 Requester 自己不算（照 pushNewJob 的口径，
  * 哪怕资料匹配）。可见性与 block 是纯内存筛。Tier 输入（统计与
@@ -226,6 +228,9 @@ function hasPriorityCandidateIn(
     if (profile.userId === job.requesterId) continue;
     if (!isJobVisibleToWorker(profile, job)) continue;
     if (inputs.blockedWorkerIds.has(profile.userId)) continue;
+    // 生效中 Ban 的不能进 Priority Window（GLOSSARY「Ban」，#2216）：
+    // 沿用 Favorite 的同一份批量 Set，不新增查询。
+    if (inputs.bannedWorkerIds.has(profile.userId)) continue;
     const input = tierInputOf(inputs, profile.userId);
     // 有效的 typeId 集合（写法照 auto-grab-rule 的自动派单候选）：
     // 先判 Job 的 Credential 要求，缺的人不算候选，再拿集合大小当
