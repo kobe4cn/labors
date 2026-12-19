@@ -222,19 +222,28 @@ test("组织走通：注册组织、加 Member 并设付款上限，Member 以�
         response.request().method() === "POST" &&
         new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
     );
-    await hidden.evaluate((input) => {
+    // 确认步骤的表单是 multipart（#2322 照片随发布提交），Chromium 不把带
+    // 文件字段的 multipart 请求体交给 Playwright（postData 为空），改在提交
+    // 前读出这次要提交的字段（写法同 main-flow 的 #1434 用例）。
+    const body = await hidden.evaluate((input) => {
       const form = (input as HTMLInputElement).form!;
       const intent = document.createElement("input");
       intent.type = "hidden";
       intent.name = "intent";
       intent.value = "publish";
       form.appendChild(intent);
+      const fields = new FormData(form);
       form.requestSubmit();
+      return {
+        intent: fields.get("intent"),
+        onBehalfOf: fields.get("onBehalfOf"),
+        enctype: form.enctype,
+      };
     });
     const response = await published;
-    const body = new URLSearchParams(response.request().postData() ?? "");
-    expect(body.get("intent")).toBe("publish");
-    expect(body.get("onBehalfOf")).toBe(orgId);
+    expect(body.enctype).toBe("multipart/form-data");
+    expect(body.intent).toBe("publish");
+    expect(body.onBehalfOf).toBe(orgId);
     expect(response.status()).toBe(503);
   } finally {
     await memberContext.close();
