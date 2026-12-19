@@ -98,6 +98,13 @@ test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无�
     amount: assertCents(TOP_UP_AMOUNT_CENTS),
     fee: assertCents(TOP_UP_FEE_CENTS),
   });
+  // 补写 PaymentIntent id（#2363 代理验收补充）：没有 PI 的待补付付款页
+  // 先按「还没发起付款」404，权限门禁根本走不到，第 3 步的 404 就和权限
+  // 无关。写法同 main-flow #2352 的用例。
+  await repo.setTopUpPaymentIntent(
+    topUp.id,
+    `pi_e2etopupscenario${Date.now()}`,
+  );
 
   const adminContext = await browser.newContext({
     baseURL: process.env.E2E_BASE_URL,
@@ -146,6 +153,16 @@ test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无�
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
     expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+
+    // 对照（#2363 代理验收补充）：admin 打开同一个付款页是 200，下面
+    // Member 的 404 才是权限门禁给的，不是夹具缺了什么。
+    const adminPay = await adminPage.goto(
+      `/requester/jobs/${job.id}/pay?topUp=${topUp.id}`,
+    );
+    expect(adminPay?.status()).toBe(200);
+    await expect(
+      adminPage.getByRole("heading", { name: "Pay the top-up" }),
+    ).toBeVisible();
 
     // ---- 无额度 Member：同一个入口（「My jobs」）进同一张单，待补付
     // 金额与提示在，两个操作都没有 ----
