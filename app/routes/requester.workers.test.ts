@@ -7,6 +7,11 @@
 //    loader 数据里不出现 workerId（ADR 0013、#739）。
 // 3. 查库次数固定：1 条与 5 条标记时，listRequesterMarks 与
 //    listLatestJobsForWorkers 都只调一次。
+// 4. 撤销 action（#2307，#2261 拆 3b）：表单只带 jobId，服务端按这张 Job
+//    在用的 Assignment 找 Worker 再撤销（夹带的 workerId 被忽略）；非法 /
+//    别人的 / Organization 名下的 jobId 404，没有在用的 Assignment 409，
+//    页面过期（接单的人没被标记或最近 Job 已不是这张）409，均不改标记；
+//    跨站 POST 与非 Requester 角色 403。
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -16,6 +21,7 @@ import {
   catchThrown,
   resetWorkerRouteState,
   seedOpenJob,
+  seedOrganization,
   seedWorkerRouteUsers,
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
@@ -24,6 +30,8 @@ import {
 import type { Route } from "./+types/requester.workers";
 
 import { commitLogin } from "../auth/session.server";
+import { getServerMarketplace } from "../core/marketplace.server";
+import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
 import * as route from "./requester.workers";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
@@ -215,6 +223,7 @@ describe("/requester/workers：名单", () => {
       "Block",
       data.rows[0].markedAt,
       "No job to show",
+      "",
     ]);
     expect(rows[0][2].links).toEqual([]);
     // 第二行：Favorite，标题链到 /requester/jobs/<jobId>。
@@ -222,6 +231,7 @@ describe("/requester/workers：名单", () => {
       "Favorite",
       data.rows[1].markedAt,
       "Fence repair",
+      "Remove",
     ]);
     expect(rows[1][2].links).toEqual([
       { href: `/requester/jobs/${jobId}`, text: "Fence repair" },
@@ -380,5 +390,443 @@ describe("/requester/workers：查库次数固定", () => {
         }
       }
     }
+  });
+});
+
+/** 撤销 action 的参数：urlencoded（或给定的 FormData）请求体，默认带同源
+ * Origin；.data 请求把 URL 换成 /requester/workers.data。 */
+function actionArgs(
+  body: URLSearchParams | FormData,
+  headers: Record<string, string> = {},
+  options: { dataRequest?: boolean } = {},
+): Route.ActionArgs {
+  const suffix = options.dataRequest ? ".data" : "";
+  return {
+    request: new Request(`http://x/requester/workers${suffix}`, {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body,
+    }),
+    params: {},
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** requester-1 的全部标记（workerId → kind），断言「标记不变」用。 */
+async function marksSnapshot(): Promise<Record<string, string>> {
+  const marks = await workerRouteState.repo!.listRequesterMarks("requester-1");
+  return Object.fromEntries(marks.map((mark) => [mark.workerId, mark.kind]));
+}
+
+/** worker-1 抢到 requester-1 的单后放弃、worker-2 重新 Grab（写法同
+ * requester.jobs.$jobId.test.ts 的 seedAbandonedAndRegrabbed）。 */
+async function seedAbandonedAndRegrabbed(): Promise<string> {
+  const marketplace = getServerMarketplace();
+  const job = await seedOpenJob(workerRouteState.repo!);
+  const abandoned = await marketplace.grab("worker-1", job.id);
+  await marketplace.abandon("worker-1", abandoned.id);
+  await marketplace.grab("worker-2", job.id);
+  return job.id;
+}
+
+function statusOf(result: unknown): number | undefined {
+  if (result instanceof Response) {
+    return result.status;
+  }
+  return (result as { init?: ResponseInit } | undefined)?.init?.status;
+}
+
+describe("/requester/workers action：按 jobId 撤销标记", () => {
+  it("撤销某一行：这条标记被删除，302 回 /requester/workers，别的行不受影响", async () => {
+    await seedActors();
+    const job1 = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    const job2 = await seedJobDoneBy("worker-2", 1, "Gutter clean");
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    await markAt("worker-2", "favorite", "2027-01-13T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId: job1 }), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      "/requester/workers",
+    );
+    expect(await marksSnapshot()).toEqual({ "worker-2": "favorite" });
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(data.rows).toEqual([
+      {
+        kind: "favorite",
+        markedAt: expect.any(String),
+        jobId: job2,
+        title: "Gutter clean",
+      },
+    ]);
+  });
+
+  it("夹带别的 Worker 的 workerId 被忽略：撤销的仍是这张 Job 的接单 Worker", async () => {
+    await seedActors();
+    const job1 = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    await seedJobDoneBy("worker-2", 1, "Gutter clean");
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    await markAt("worker-2", "favorite", "2027-01-13T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId: job1, workerId: "worker-2" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot()).toEqual({ "worker-2": "favorite" });
+  });
+
+  describe("非法 jobId：404，标记不变", () => {
+    async function expect404(body: URLSearchParams | FormData) {
+      await seedActors();
+      await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+      const before = await marksSnapshot();
+      expect(before).toEqual({ "worker-1": "block" });
+
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(body, { Cookie: cookie })),
+      );
+
+      expect(statusOf(caught)).toBe(404);
+      expect(await marksSnapshot()).toEqual(before);
+    }
+
+    it.each(emptyAndLong)("空串与超长串：$label", async ({ value }) => {
+      await expect404(new URLSearchParams({ jobId: value }));
+    });
+
+    it.each(nonStrings)("非字符串：$label", async ({ value }) => {
+      // 表单字段只能是字符串或 File：数组按多个同名字段提交，null /
+      // undefined 按缺字段，其余按浏览器的字符串化提交。
+      const form = new FormData();
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          form.append("jobId", String(item));
+        }
+      } else if (value !== null && value !== undefined) {
+        form.append("jobId", String(value));
+      }
+      await expect404(form);
+    });
+
+    it("jobId 以文件形式提交（File）", async () => {
+      await seedActors();
+      const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+      const form = new FormData();
+      form.append("jobId", new File([jobId], jobId));
+
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(form, { Cookie: cookie })),
+      );
+
+      expect(statusOf(caught)).toBe(404);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
+
+    it("重复的 jobId 字段（两个都是本人这张合法的 Job）", async () => {
+      await seedActors();
+      const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+      const body = new URLSearchParams();
+      body.append("jobId", jobId);
+      body.append("jobId", jobId);
+
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(body, { Cookie: cookie })),
+      );
+
+      expect(statusOf(caught)).toBe(404);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
+
+    it("没有请求体、没有 content-type 的空 POST", async () => {
+      await seedActors();
+      await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+
+      const caught = await catchThrown(() =>
+        route.action({
+          request: new Request("http://x/requester/workers", {
+            method: "post",
+            headers: { Origin: "http://x", Cookie: cookie },
+          }),
+          params: {},
+          context: {},
+        } as Route.ActionArgs),
+      );
+
+      expect(statusOf(caught)).toBe(404);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
+
+    it("不存在的 jobId", async () => {
+      await expect404(new URLSearchParams({ jobId: "job-does-not-exist" }));
+    });
+
+    it("别的 Requester 的 Job（接单的 Worker 正被本人标记）", async () => {
+      await seedActors();
+      const repo = workerRouteState.repo!;
+      await repo.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
+      const other = await seedOpenJob(repo, undefined, {
+        requesterId: "requester-2",
+      });
+      await repo.claimJob(other.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(new URLSearchParams({ jobId: other.id }), {
+            Cookie: cookie,
+          }),
+        ),
+      );
+
+      expect(statusOf(caught)).toBe(404);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
+
+    it("本人是 Member 的 Organization 名下的 Job（留给 #2263）", async () => {
+      await seedActors();
+      const repo = workerRouteState.repo!;
+      const org = await seedOrganization(repo);
+      const orgJob = await seedOpenJob(repo, undefined, {
+        requesterId: org.id,
+      });
+      await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(new URLSearchParams({ jobId: orgJob.id }), {
+            Cookie: cookie,
+          }),
+        ),
+      );
+
+      expect(statusOf(caught)).toBe(404);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
+  });
+
+  it("这张 Job 没有在用的 Assignment：409，标记不变", async () => {
+    await seedActors();
+    const marketplace = getServerMarketplace();
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.abandon("worker-1", grabbed.id);
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId: job.id }), { Cookie: cookie }),
+    );
+
+    expect(statusOf(result)).toBe(409);
+    expect((result as { data?: unknown }).data).toEqual({ conflict: true });
+    expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+  });
+
+  it("页面过期：原 Worker 放弃、没被标记的 worker-2 接单后用旧 jobId 提交，409，两人的标记都不变", async () => {
+    await seedActors();
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    const jobId = await seedAbandonedAndRegrabbed();
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId }), { Cookie: cookie }),
+    );
+
+    expect(statusOf(result)).toBe(409);
+    expect((result as { data?: unknown }).data).toEqual({ conflict: true });
+    expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+  });
+
+  it("页面过期：接单的 Worker 被标记，但他的最近一张 Job 已不是表单里的 jobId，409，标记不变", async () => {
+    await seedActors();
+    const older = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-11T01:00:00Z"));
+    let newer: string;
+    try {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot: 1,
+        content: { title: "Gutter clean", text: "Clean", lang: "en" },
+      });
+      await workerRouteState.repo!.claimJob(
+        job.id,
+        "worker-1",
+        new Date("2027-01-11T09:00:00Z"),
+      );
+      newer = job.id;
+    } finally {
+      vi.useRealTimers();
+    }
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+    const latest = await workerRouteState.repo!.listLatestJobsForWorkers(
+      "requester-1",
+      ["worker-1"],
+    );
+    // 前提：worker-1 的最近 Job 是后接的那张，旧 jobId 已过期。
+    expect(latest.get("worker-1")?.jobId).toBe(newer);
+    expect(newer).not.toBe(older);
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId: older }), { Cookie: cookie }),
+    );
+
+    expect(statusOf(result)).toBe(409);
+    expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+  });
+
+  it("放弃后换人接单、新接单的 worker-2 被标记：撤销的是 worker-2（跳过放弃的旧 Assignment），worker-1 的标记不动", async () => {
+    await seedActors();
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    const jobId = await seedAbandonedAndRegrabbed();
+    await markAt("worker-2", "block", "2027-01-13T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId }), { Cookie: cookie }),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot()).toEqual({ "worker-1": "favorite" });
+  });
+
+  it("409 后页面显示过期提示（英文 / 中文）", async () => {
+    await seedActors();
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    for (const [lang, text] of [
+      ["en", "This list has changed since you opened it. Check the refreshed list and try again."],
+      ["zh-CN", "名单在你打开页面后有变化，请查看刷新后的名单再操作。"],
+    ] as const) {
+      const Stub = createRoutesStub([
+        {
+          id: "page",
+          path: "/requester/workers",
+          Component: route.default as ComponentType,
+        },
+      ]);
+      const html = renderToStaticMarkup(
+        createElement(Stub, {
+          initialEntries: ["/requester/workers"],
+          hydrationData: {
+            loaderData: { page: { ...data, lang } },
+            actionData: { page: { conflict: true } },
+          },
+        }),
+      );
+      const alerts = [
+        ...html.matchAll(/<div[^>]*role="alert"[^>]*>([\s\S]*?)<\/div><\/div>/g),
+      ].map((m) => textOf(m[1]));
+      expect(alerts).toEqual([text]);
+    }
+    // 没有 actionData 时不显示。
+    expect(renderPage(data)).not.toContain('role="alert"');
+  });
+
+  it("页面上的撤销按钮：只给有 jobId 的行渲染，表单只带 jobId 一个隐藏字段", async () => {
+    await seedActors();
+    const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    await markAt("worker-2", "block", "2027-01-13T01:00:00Z");
+    const cookie = await requesterCookie();
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    const html = renderPage(data);
+    const forms = [...html.matchAll(/<form\b[^>]*>([\s\S]*?)<\/form>/g)];
+    expect(forms).toHaveLength(1);
+    expect(forms[0][0]).toMatch(/method="post"/);
+    const inputs = [...forms[0][1].matchAll(/<input\b([^>]*)>/g)].map(
+      (m) => m[1],
+    );
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]).toMatch(/type="hidden"/);
+    expect(inputs[0]).toMatch(/name="jobId"/);
+    expect(inputs[0]).toContain(`value="${jobId}"`);
+    const buttons = [...forms[0][1].matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
+    expect(buttons.map((b) => textOf(b[1]))).toEqual(["Remove"]);
+    // 第一行（worker-2，查不到 Job）没有表单。
+    const rows = bodyRows(html);
+    expect(rows).toHaveLength(2);
+    expect(rows[0][3].text).toBe("");
+    expect(rows[1][3].text).toBe("Remove");
+  });
+
+  describe("门禁：标记不变", () => {
+    it.each([
+      { label: "跨站 Origin", headers: { Origin: "https://evil.example" } },
+      { label: "Origin: null", headers: { Origin: "null" } },
+    ])("跨站 POST（$label）：403", async ({ headers }) => {
+      await seedActors();
+      const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(new URLSearchParams({ jobId }), {
+            Cookie: cookie,
+            ...headers,
+          }),
+        ),
+      );
+
+      expect(statusOf(caught)).toBe(403);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
+
+    it.each([
+      { label: "Worker", userId: "worker-1" },
+      { label: "Operator（finance）", userId: "operator-1" },
+      { label: "Operator（general）", userId: "operator-2" },
+    ])("$label：页面请求与 .data 请求都是 403", async ({ userId }) => {
+      await seedActors();
+      const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      for (const dataRequest of [false, true]) {
+        const caught = await catchThrown(() =>
+          route.action(
+            actionArgs(
+              new URLSearchParams({ jobId }),
+              { Cookie: cookie },
+              { dataRequest },
+            ),
+          ),
+        );
+
+        expect(
+          statusOf(caught),
+          `${userId} dataRequest=${String(dataRequest)}`,
+        ).toBe(403);
+      }
+      expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
   });
 });

@@ -15,4 +15,8 @@ export default {
   "requester.workers.kind.block": "Block",
   "requester.workers.noJob": "No job to show",
   "requester.workers.empty": "You have not marked any workers yet.",
+  "requester.workers.column.actions": "Actions",
+  "requester.workers.unmark": "Remove",
+  "requester.workers.unmarkConflict":
+    "This list has changed since you opened it. Check the refreshed list and try again.",
 };
