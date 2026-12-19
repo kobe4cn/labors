@@ -13,7 +13,8 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
     "整单退款在账本里记两条分录：工单价格一条、平台服务费一条。请在 Stripe 后台按分录逐条退款（一条分录对应一笔退款），退款金额必须与分录金额完全相等。",
   "operator.refundRegistration.backToJob": "返回工单",
   "operator.refundRegistration.column.at": "记账时间",
-  "operator.refundRegistration.column.memo": "摘要",
+  // #2196：来源列按分录来源显示本地化标签（工单价格 / 平台服务费）。
+  "operator.refundRegistration.column.source": "来源",
   "operator.refundRegistration.column.amount": "金额",
   "operator.refundRegistration.column.actions": "操作",
   "operator.refundRegistration.action": "登记退款",
