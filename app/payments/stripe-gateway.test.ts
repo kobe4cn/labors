@@ -1464,6 +1464,36 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       ]);
     });
 
+    // 契约用例「listRefunds 非 succeeded 状态原样返回」在 Stripe 侧运行时
+    // 跳过，状态透传靠这一条：适配器要是只留 succeeded，对账会漏算
+    // pending、把 failed / canceled 当成没有过的退款
+    it.each(["pending", "failed", "canceled", "requires_action"] as const)(
+      "listRefunds：状态 %s 原样交回，不被筛掉（#2219）",
+      async (status) => {
+        const succeeded = stubbedRefund({ amount: 600 });
+        const other = stubbedRefund({ amount: 400, status });
+        vi.spyOn(protoOf(sdk.refunds), "list").mockResolvedValue(
+          stubbedPage([succeeded, other], false),
+        );
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        expect(await gateway.listRefunds("pi_2131")).toEqual([
+          {
+            id: succeeded.id,
+            paymentIntentId: "pi_2131",
+            amount: 600,
+            status: "succeeded",
+          },
+          {
+            id: other.id,
+            paymentIntentId: "pi_2131",
+            amount: 400,
+            status,
+          },
+        ]);
+      },
+    );
+
     it("listRefunds：网关自己的故障原样抛，调用方据此和「对不上账」分开", async () => {
       vi.spyOn(protoOf(sdk.refunds), "list").mockRejectedValue(
         new Error("gateway down"),

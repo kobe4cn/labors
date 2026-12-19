@@ -698,7 +698,8 @@ export function paymentGatewayContract(
     // 这里不筛。sandbox 里造不出这样的退款（测试模式下退款立即成功），
     // 只有 Fake 的造数入口能造：Stripe 侧运行时跳过这一条，状态透传由
     // SDK 桩用例覆盖（app/payments/stripe-gateway.test.ts 的
-    // 「listRefunds（离线打桩）」，CI 里跑），空跳不是断言空过。
+    // 「listRefunds（离线打桩）」里「listRefunds：状态 %s 原样交回，不被
+    // 筛掉」，CI 里跑），空跳不是断言空过。
     it("listRefunds 非 succeeded 状态原样返回（造数）", async (ctx) => {
       const seed = seedRefundWithStatus;
       if (seed === undefined) {
