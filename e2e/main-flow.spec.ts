@@ -3776,6 +3776,112 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // 放弃补付（#2294，#1990 拆 2/5，ADR 0018）：夹具直写库造 pending
+  // Top-up（同 #2124，UI 加价走不到）。不补写 intent：放弃时没有 PI 就
+  // 不调网关、直接作废，e2e 的 Stripe 桩没有取消 PI 的路由。第一张单：
+  // 「放弃补付」→ 确认框 → 确认，回详情页，徽章与付款链接都消失、价格
+  // 仍是旧价、库里转 void。第二张单：加价后补付期间降价（110 + 30 ≠
+  // 150），详情页不给付款链接，只有失效说明与「放弃补付」，zh-CN 同步。
+  // 否定断言前先断言「放弃补付」按钮唯一。
+  test("详情页放弃补付：确认后回详情页、待补付消失价格不变；补付期间降过价只给失效说明与放弃按钮，中英两套（#2294）", async () => {
+    const page = requesterPage!;
+    const jobPrice = () =>
+      page
+        .getByText("Job price", { exact: true })
+        .filter({ visible: true })
+        .locator("..");
+
+    const job = await publishE2eJob("requester-1", "E2E abandon top-up job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    await page.goto(`/requester/jobs/${job.id}`);
+    const abandon = page.getByRole("button", { name: "Abandon top-up" });
+    await expect(abandon).toHaveCount(1);
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toBeVisible();
+    await expect(jobPrice()).toContainText("NZ$120.00");
+    await abandon.click();
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("heading", { name: "Abandon this top-up?" }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByText(
+        "This cancels the pending payment. The job stays at its current price.",
+      ),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Abandon top-up" }).click();
+    await expect(page.getByText("Top-up pending", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Abandon top-up" }),
+    ).toHaveCount(0);
+    await expect(jobPrice()).toHaveCount(1);
+    await expect(jobPrice()).toContainText("NZ$120.00");
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("void");
+    expect((await repo.getJob(job.id))?.price).toBe(12000);
+
+    // 失效的待补付：加价到 NZ$150 后降价到 NZ$110。
+    const staleJob = await publishE2eJob(
+      "requester-1",
+      "E2E stale abandon top-up job",
+    );
+    const staleTopUp = await repo.savePendingTopUp({
+      jobId: staleJob.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    await changeE2eJobPrice("requester-1", staleJob.id, 11000);
+    await page.goto(`/requester/jobs/${staleJob.id}`);
+    await expect(
+      page.getByRole("button", { name: "Abandon top-up" }),
+    ).toHaveCount(1);
+    await expect(
+      page.getByText("The price has changed; this top-up no longer applies"),
+    ).toBeVisible();
+    await expect(page.getByText("Top-up pending", { exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Pay the top-up" }),
+    ).toHaveCount(0);
+
+    await switchLang(page, "zh-CN", `/requester/jobs/${staleJob.id}`);
+    const abandonZh = page.getByRole("button", { name: "放弃补付" });
+    await expect(abandonZh).toHaveCount(1);
+    await expect(page.getByText("价格已变，这笔补付已失效")).toBeVisible();
+    await expect(page.getByRole("link", { name: "去付款" })).toHaveCount(0);
+    await fullPageScreenshot(
+      page,
+      "test-results/requester-detail-top-up-stale-zh.png",
+    );
+    // 中文界面放弃这笔失效的补付：回详情页，待补付消失，价格仍是降价后的。
+    await abandonZh.click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "放弃补付" })
+      .click();
+    await expect(page.getByText("待补付", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("价格已变，这笔补付已失效")).toHaveCount(0);
+    expect((await repo.getTopUp(staleTopUp.id))?.status).toBe("void");
+    await switchLang(page, "en", `/requester/jobs/${staleJob.id}`);
+    await expect(jobPrice()).toContainText("NZ$110.00");
+
+    await cancelE2eJob("requester-1", job.id);
+    await cancelE2eJob("requester-1", staleJob.id);
+  });
+
   // Grab 后取消（#632 / #782 / #784 / #893）：#784 起取消入口在 Assignment
   // 处于 grabbed / checkedIn 时也显示，这里走真实 UI（按钮 → 确认框 →
   // 提交）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），

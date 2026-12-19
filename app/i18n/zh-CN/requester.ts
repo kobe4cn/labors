@@ -291,6 +291,17 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   //（#2123 的付款页同一口径）。
   "requester.jobDetail.topUp.pendingBadge": "待补付",
   "requester.jobDetail.topUp.payLink": "去付款",
+  // 放弃补付（#2294，ADR 0018）：详情页的按钮与二次确认；stale 是补付
+  // 期间降过价——不再给付款链接，只给放弃。abandonFailed 是放弃时 PI
+  // 已扣款成功（不能作废，confirmTopUp 兜底）；abandonFirst 是加价撞上
+  // 一笔已失效的待补付。
+  "requester.jobDetail.topUp.abandon": "放弃补付",
+  "requester.jobDetail.topUp.abandonConfirmTitle": "确定放弃这笔补付吗？",
+  "requester.jobDetail.topUp.abandonConfirmBody":
+    "将取消这笔待补付的付款，工单价格保持不变。",
+  "requester.jobDetail.topUp.stale": "价格已变，这笔补付已失效",
+  "requester.jobDetail.topUp.abandonFailed": "这笔补付已经付款成功，无法放弃",
+  "requester.jobDetail.topUp.abandonFirst": "已有一笔失效的待补付，请先放弃再改价",
   "requester.jobDetail.cancelJob.submit": "取消工单",
   "requester.jobDetail.cancelJob.confirmTitle": "取消这一单",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。

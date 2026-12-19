@@ -87,7 +87,13 @@ const DETAIL_BASE = {
   // #2124 loader 新增：open 的单有 pending 的 Price Change Top-up 时下发
   // { id, newPrice }（id 拼付款页链接、newPrice 是到账后生效的新价格）；
   // applied、Job 不是 open 是 null，页面不渲染待补付区块。
-  pendingTopUp: null as { id: string; newPrice: number } | null,
+  pendingTopUp: null as {
+    id: string;
+    newPrice: number;
+    // #2294 loader 新增：补付期间降过价（现价 + 差额 ≠ newPrice）——
+    // 页面不给付款链接，只给放弃。
+    stale: boolean;
+  } | null,
   // #1414 loader 新增：支付失败且未隐藏的单才有「从我的单里隐藏」卡
   //（canHide = paymentFailed 且 hiddenAt 为空；hiddenAt 不下发，
   // app/core/job-view.ts 把它列为 restricted）。
@@ -250,6 +256,8 @@ type DetailActionData =
   | { fieldErrors: { price: string }; priceValue: string }
   | { fieldErrors: { score: string } }
   | { fieldErrors: { reason?: string; photo?: string } }
+  // #2294 放弃补付的 409：机器码 → 待补付区块里的一行提示。
+  | { topUpError: "abandonFailed" | "abandonFirst" }
   // #1542 发起 Warranty Claim：409 带冲突原因，400 只有说明字段的错误码。
   | {
       conflict: true;
@@ -2596,17 +2604,29 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
 });
 
 // 待补付区块（#2124，ADR 0018）：open 的单有 pending 的 Price Change
-// Top-up 时，价格卡里旧价仍在，徽章旁是新价格，再带去付款页的链接；
-// applied / Job 不是 open 不渲染。按元素断言（#1101）：价格行用
-// priceRows、链接用 linkHrefsByName，否定断言前先确认价格元素存在且
-// 唯一（priceCard 里 toHaveLength(1)）。
+// Top-up 时，价格卡里旧价仍在，徽章旁是新价格，再带去付款页的链接与
+//「放弃补付」按钮（#2294）；applied / Job 不是 open 不渲染。补付期间
+// 降过价（stale，#2154）不给付款链接、只给放弃。按元素断言（#1101）：
+// 价格行用 priceRows、链接用 linkHrefsByName、提示用 alertTexts，否定
+// 断言前先确认价格元素存在且唯一（priceCard 里 toHaveLength(1)）、
+// 放弃入口存在且唯一。
 describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
   const PENDING = {
     ...DETAIL,
-    pendingTopUp: { id: "top-up-1", newPrice: 13000 },
+    pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: false },
   };
+  const ABANDON = "Abandon top-up";
 
-  it("open 有 pending Top-up：旧价仍在，徽章旁是新价格，链接去付款页", () => {
+  /** 放弃入口存在且唯一（否定断言的前提）：触发按钮与确认框的确认
+   *  按钮各一个（ConfirmDialog 关闭态也渲染内容，SSR 里都在）。 */
+  function expectAbandonEntries(html: string) {
+    expect(
+      textsOf(html, "button").filter((b) => b === ABANDON),
+    ).toHaveLength(2);
+    expect(textsOf(html, "h2")).toContain("Abandon this top-up?");
+  }
+
+  it("open 有 pending Top-up：旧价仍在，徽章旁是新价格，链接去付款页，旁边有放弃按钮", () => {
     const html = renderDetail(PENDING);
 
     const card = priceCard(html, "Job price");
@@ -2621,6 +2641,57 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     expect(linkHrefsByName(html, "Pay the top-up")).toEqual([
       "/requester/jobs/job-1/pay?topUp=top-up-1",
     ]);
+    // 放弃入口与二次确认弹窗（#2294）都在。
+    expectAbandonEntries(html);
+    // 没降过价：没有失效说明。
+    expect(textsOf(html, "p")).not.toContain(
+      "The price has changed; this top-up no longer applies",
+    );
+  });
+
+  it("补付期间降过价（stale）：没有付款链接，显示失效说明，只给放弃", () => {
+    const html = renderDetail({
+      ...PENDING,
+      pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true },
+    });
+
+    // 否定断言的前提：放弃入口存在且唯一。
+    expectAbandonEntries(html);
+    // 失效说明是区块里的段落，按元素比对文案（#2154）。
+    expect(textsOf(html, "p")).toContain(
+      "The price has changed; this top-up no longer applies",
+    );
+    expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
+  });
+
+  it("放弃失败（409 topUpError=abandonFailed）：role=alert 一行提示，待补付区块仍在", () => {
+    const html = renderDetail(PENDING, "en", { topUpError: "abandonFailed" });
+
+    expect(alertTexts(html)).toEqual([
+      "This top-up has already been paid, so it can no longer be abandoned",
+    ]);
+    expectAbandonEntries(html);
+  });
+
+  it("加价撞上失效的待补付（409 topUpError=abandonFirst）：role=alert 提示先放弃", () => {
+    const html = renderDetail(
+      {
+        ...PENDING,
+        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true },
+      },
+      "en",
+      { topUpError: "abandonFirst" },
+    );
+
+    expect(alertTexts(html)).toEqual([
+      "There is a stale top-up pending; abandon it before changing the price again",
+    ]);
+    // 失效说明与放弃入口都在，付款链接仍然没有。
+    expect(textsOf(html, "p")).toContain(
+      "The price has changed; this top-up no longer applies",
+    );
+    expectAbandonEntries(html);
+    expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
   });
 
   it("Top-up applied（没有 pending）：徽章与链接都不出现，只显示新价格", () => {
@@ -2658,9 +2729,12 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
 });
 
 describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
-  it("open 有 pending Top-up：徽章「待补付」、新价格与「去付款」链接", () => {
+  it("open 有 pending Top-up：徽章「待补付」、新价格与「去付款」链接，旁边有放弃按钮", () => {
     const html = renderDetail(
-      { ...DETAIL, pendingTopUp: { id: "top-up-1", newPrice: 13000 } },
+      {
+        ...DETAIL,
+        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: false },
+      },
       "zh-CN",
     );
 
@@ -2674,6 +2748,45 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
     expect(linkHrefsByName(html, "去付款")).toEqual([
       "/requester/jobs/job-1/pay?topUp=top-up-1",
     ]);
+    // 放弃入口（触发按钮 + 确认框确认按钮各一）与二次确认弹窗。
+    expect(
+      textsOf(html, "button").filter((b) => b === "放弃补付"),
+    ).toHaveLength(2);
+    expect(textsOf(html, "h2")).toContain("确定放弃这笔补付吗？");
+  });
+
+  it("补付期间降过价（stale）：没有「去付款」链接，显示失效说明，只给放弃", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true },
+      },
+      "zh-CN",
+    );
+
+    // 否定断言的前提：放弃入口存在且唯一。
+    expect(
+      textsOf(html, "button").filter((b) => b === "放弃补付"),
+    ).toHaveLength(2);
+    expect(textsOf(html, "h2")).toContain("确定放弃这笔补付吗？");
+    expect(textsOf(html, "p")).toContain("价格已变，这笔补付已失效");
+    expect(linkHrefsByName(html, "去付款")).toEqual([]);
+  });
+
+  it("放弃失败：role=alert「这笔补付已经付款成功，无法放弃」", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: false },
+      },
+      "zh-CN",
+      { topUpError: "abandonFailed" },
+    );
+
+    expect(alertTexts(html)).toEqual(["这笔补付已经付款成功，无法放弃"]);
+    expect(
+      textsOf(html, "button").filter((b) => b === "放弃补付"),
+    ).toHaveLength(2);
   });
 
   it("Top-up applied：不渲染待补付区块（否定断言前先确认价格元素唯一）", () => {

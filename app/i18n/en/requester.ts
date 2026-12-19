@@ -317,6 +317,20 @@ export default {
   // 去付款页的入口；金额行在下面的链接上方。
   "requester.jobDetail.topUp.pendingBadge": "Top-up pending",
   "requester.jobDetail.topUp.payLink": "Pay the top-up",
+  // 放弃补付（#2294，ADR 0018）：详情页的按钮与二次确认；stale 是补付
+  // 期间降过价——不再给付款链接，只给放弃。abandonFailed 是放弃时 PI
+  // 已扣款成功（不能作废，confirmTopUp 兜底）；abandonFirst 是加价撞上
+  // 一笔已失效的待补付。
+  "requester.jobDetail.topUp.abandon": "Abandon top-up",
+  "requester.jobDetail.topUp.abandonConfirmTitle": "Abandon this top-up?",
+  "requester.jobDetail.topUp.abandonConfirmBody":
+    "This cancels the pending payment. The job stays at its current price.",
+  "requester.jobDetail.topUp.stale":
+    "The price has changed; this top-up no longer applies",
+  "requester.jobDetail.topUp.abandonFailed":
+    "This top-up has already been paid, so it can no longer be abandoned",
+  "requester.jobDetail.topUp.abandonFirst":
+    "There is a stale top-up pending; abandon it before changing the price again",
   "requester.jobDetail.cancelJob.submit": "Cancel job",
   "requester.jobDetail.cancelJob.confirmTitle": "Cancel this job",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
@@ -546,7 +560,7 @@ export default {
   "requester.pay.topUp.amountLabel": "Top-up amount",
   "requester.pay.topUp.serviceFeeLabel": "Service Fee for the top-up",
   // #2125：这笔补付已不能付（PI 已取消 / 金额对不上 / 补付期间降过价）。
-  // 「放弃补付」的入口由 #1990 接，本票只给提示。
+  // 「放弃补付」的入口在工单详情页（#2294）。
   "requester.pay.topUp.stale.title": "This top-up can no longer be paid",
   "requester.pay.topUp.stale.body":
     "Cancel this top-up, then change the price again.",
