@@ -89,7 +89,7 @@
 | PriceBreakdown | Job 价格与 Service Fee **分两行**，合计单独一行加粗（ADR 0004）。Worker 端只显示 Job 价格（他的到手金额）。 |
 | Timeline / Stepper | Assignment 进度：已抢单 → 已签到 → 已提交完工凭证 → 已验收 → 已打款，当前步高亮，带时间戳。 |
 | PhotoUploader / PhotoGrid | 拍照优先（`capture="environment"`），缩略图网格，开工前 / 完工后分组，支持前后对比查看。 |
-| DataTable（Operator） | 表头 sticky、行 hover、数字右对齐、空态、分页；手机宽度下转为卡片列表。Job 列表页（`/operator/jobs`）例外：小于 1280px（xl）就转卡片。 |
+| DataTable（Operator） | 表头 sticky、行 hover、数字右对齐、空态、分页；手机宽度下保持横向滚动，首列固定，并有可横向滚动的提示。Job 列表页（`/operator/jobs`）例外：小于 1280px（xl）就转卡片。 |
 | Drawer / Dialog | Operator 详情用右侧抽屉；**涉及资金的操作必须二次确认弹窗**，写明金额与对象。 |
 | PageHeader | 标题 + 说明 + 右侧主操作。 |
 | EmptyState | 图标 + 一句话 + 下一步操作按钮。 |

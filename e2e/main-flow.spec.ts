@@ -15749,6 +15749,149 @@ test.describe.serial("主链路", () => {
     await expect(main.getByText("Unknown user")).toHaveCount(0);
   });
 
+  // #2270（#1623 拆 1/2，票面 Browser check 的沉淀）：DataTable 首列横滚
+  // 固定。390×844 下质保队列表格比容器宽，滚到最右后首列 Job 那一格仍贴
+  // 着容器左边缘、Status 与 Raised 列也在容器内；1280×800 下没有横向溢出，
+  // 首列数据格的背景与第二列透出的页面底色一致。另建一个 Worker 造一张
+  // refused 的 Claim（写法照上面 #1544 的用例，Claim id 换一个不撞），复用
+  // operatorPage（两档 Operator 都能看质保页），单跑时落在 /login 才补登
+  // 录；改了视口在 finally 里还原，不影响后面用例。
+  test("运营质保队列在 390 宽横滚到最右时首列 Job 仍固定在左边缘，1280 宽下不溢出且首列背景与页面一致（#2270）", async () => {
+    const worker = await repo.createUser({
+      phone: "+64210000985",
+      role: "worker",
+    });
+    const jobTitle = "E2E sticky first column job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ('e2e-wc-sticky-2270', $1, $2, 'requester-1', $3,
+          '{"text":"Door still sticks","lang":"en"}'::jsonb, 'refused', now())`,
+      [assignment.id, job.id, worker.id],
+    );
+
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto("/operator/warranty-claims");
+      if (new URL(page.url()).pathname === "/login") {
+        await login(page, "+64210000004", "/operator/warranty-claims");
+      }
+      await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+
+      const tableWrap = page.locator(
+        "div.overflow-auto.rounded-control.border.border-border",
+      );
+      await expect(tableWrap).toHaveCount(1);
+      const row = page.locator("table tbody tr").filter({ hasText: jobTitle });
+      await expect(row).toHaveCount(1);
+      const firstCell = row.locator("td").nth(0);
+      const headers = page.locator("table thead th");
+      await expect(headers).toHaveText([
+        "Job",
+        "Requester",
+        "Original Worker",
+        "Status",
+        "Raised",
+      ]);
+      // 390 下表格比容器宽（有横向溢出可滚）。
+      await expect
+        .poll(() => tableWrap.evaluate((el) => el.scrollWidth - el.clientWidth))
+        .toBeGreaterThan(0);
+
+      // 滚到最右：scrollLeft 到顶（scrollWidth − clientWidth）。
+      await tableWrap.evaluate((el) => {
+        el.scrollLeft = el.scrollWidth;
+      });
+      await expect
+        .poll(() =>
+          tableWrap.evaluate(
+            (el) => el.scrollWidth - el.clientWidth - el.scrollLeft,
+          ),
+        )
+        .toBeLessThanOrEqual(1);
+
+      // 首列表头和本行首格的左边缘仍贴着容器左内沿（±1px 亚像素舍入）；
+      // 容器左边缘处点到的仍是首列格子（后面的列从它下面滑过）。
+      const leftOf = (locator: Locator) =>
+        locator.evaluate((el) => el.getBoundingClientRect().left);
+      const wrapInnerLeft = await tableWrap.evaluate(
+        (el) => el.getBoundingClientRect().left + el.clientLeft,
+      );
+      await expect
+        .poll(() => leftOf(firstCell))
+        .toBeCloseTo(wrapInnerLeft, 0);
+      await expect
+        .poll(() => leftOf(headers.nth(0)))
+        .toBeCloseTo(wrapInnerLeft, 0);
+      await expect(firstCell).toBeVisible();
+      expect(
+        await firstCell.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const hit = document.elementFromPoint(box.left + 5, box.top + 5);
+          return hit !== null && el.contains(hit);
+        }),
+      ).toBe(true);
+      // Status、Raised 列在容器可视范围内。
+      const wrapRight = await tableWrap.evaluate(
+        (el) => el.getBoundingClientRect().left + el.clientLeft + el.clientWidth,
+      );
+      for (const index of [3, 4]) {
+        const box = await headers.nth(index).evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return { left: rect.left, right: rect.right };
+        });
+        expect(box.left).toBeGreaterThanOrEqual(wrapInnerLeft - 1);
+        expect(box.right).toBeLessThanOrEqual(wrapRight + 1);
+      }
+      // 首格背景不透明（不是 rgba(0, 0, 0, 0)），后面的列滑过时被盖住。
+      expect(
+        await firstCell.evaluate((el) => getComputedStyle(el).backgroundColor),
+      ).not.toBe("rgba(0, 0, 0, 0)");
+
+      // 1280×800：没有横向溢出；首列数据格背景与页面底色（第二列透明，
+      // 透出 body 的底色）一致，没有边框和阴影。
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect
+        .poll(() => tableWrap.evaluate((el) => el.scrollWidth - el.clientWidth))
+        .toBeLessThanOrEqual(0);
+      await page.mouse.move(0, 0);
+      const bodyBg = await page.evaluate(
+        () => getComputedStyle(document.body).backgroundColor,
+      );
+      const firstStyle = await firstCell.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return {
+          bg: style.backgroundColor,
+          borderLeft: style.borderLeftWidth,
+          borderRight: style.borderRightWidth,
+          shadow: style.boxShadow,
+        };
+      });
+      expect(firstStyle).toEqual({
+        bg: bodyBg,
+        borderLeft: "0px",
+        borderRight: "0px",
+        shadow: "none",
+      });
+      expect(
+        await row
+          .locator("td")
+          .nth(1)
+          .evaluate((el) => getComputedStyle(el).backgroundColor),
+      ).toBe("rgba(0, 0, 0, 0)");
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
   // #1570（#1486 拆 3/3，照 #1486 的 Scenario 从列表走到接受，票面
   // Browser check 的沉淀）：Requester 发起 Claim 后，worker-1 从导航进
   //「我的工单」，这一行带「质保待处理」徽章（对照行没有）；点进详情是
