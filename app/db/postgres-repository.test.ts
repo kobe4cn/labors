@@ -74,7 +74,7 @@ import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
 import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
-import { JOB_OPENED_CHANNEL } from "./job-events";
+import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
 import { isUniqueViolationOn, PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresTranslationCache } from "./postgres-translation-cache";
@@ -14115,5 +14115,43 @@ describePg("PostgresWarrantyClaimStore 并发加固（#1981）", () => {
     );
     expect(reassigned?.status).toBe("reassigned");
     expect((await store.getRepairByClaim(claim.id))?.status).toBe("assigned");
+  });
+});
+
+// notifyJobListChanged 是 PostgresRepository 与调度进程开放阶段推送规则
+// （#1230 / #1231）共用的「列表有变化」信号：真的经 PG 发到 job_opened、
+// payload 是 jobId；发送失败只记日志、不抛（不能拖垮调用它的规则 / 业务
+// 方法）。只用 pg_notify，不碰任何表，所以不跑迁移、不清表。
+describePg("notifyJobListChanged 发出 job_opened NOTIFY（#1231）", () => {
+  let pool: Pool;
+
+  beforeAll(() => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("另开连接 LISTEN job_opened，收到 payload 为 jobId 的通知", async () => {
+    const client = new Client({ connectionString: pgTestUrl() });
+    // 不挂 error 监听时连接错误会变成未处理事件、让进程退出。
+    client.on("error", () => {});
+    const received: { channel: string; payload: string | undefined }[] = [];
+    try {
+      await client.connect();
+      await client.query(`LISTEN ${JOB_OPENED_CHANNEL}`);
+      client.on("notification", (message) => {
+        received.push({ channel: message.channel, payload: message.payload });
+      });
+      await notifyJobListChanged(pool, "job-phase-1");
+      await vi.waitFor(() =>
+        expect(received).toEqual([
+          { channel: "job_opened", payload: "job-phase-1" },
+        ]),
+      );
+    } finally {
+      await client.end();
+    }
   });
 });
