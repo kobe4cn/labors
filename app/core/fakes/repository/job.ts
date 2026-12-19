@@ -669,27 +669,35 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return this.transitionTopUp(id, "void");
   }
 
+  async voidPendingTopUp(id: string): Promise<boolean> {
+    return this.transitionTopUp(id, "void", undefined, ["pending"]);
+  }
+
   async markTopUpRefunded(id: string, refundReference: string): Promise<boolean> {
     return this.transitionTopUp(id, "refunded", refundReference);
   }
 
   /**
-   * void / refunded 共用的转移（#1985）：允许的源状态按目标区分——转
-   * void 只认 pending / applied（void 是终态，转过的不能再转）；转
-   * refunded 认 pending / applied / void（#2038，ADR 0018「到账不能生
-   * 效就退回」：作废过的补付事后到账由 #1987 退回）。refunded 也是终
-   * 态，两个方向都转不回去。检查与写入之间不能 await（同
-   * settleJobPayment）：并发转移里只有一方够着源状态的行。
+   * void / refunded 共用的转移（#1985）：允许的源状态默认按目标区分
+   * ——转 void 只认 pending / applied（void 是终态，转过的不能再转）
+   * ；转 refunded 认 pending / applied / void（#2038，ADR 0018「到账
+   * 不能生效就退回」：作废过的补付事后到账由 #1987 退回）；显式传
+   * sourceStatuses 时收窄到给定集合（voidPendingTopUp 只认 pending，
+   * #2326）。refunded 也是终态，两个方向都转不回去。检查与写入之间
+   * 不能 await（同 settleJobPayment）：并发转移里只有一方够着源状态
+   * 的行。
    */
   private transitionTopUp(
     id: string,
     status: "void" | "refunded",
     refundReference?: string,
+    sourceStatuses?: readonly TopUpStatus[],
   ): Promise<boolean> {
     const allowedSources: readonly TopUpStatus[] =
-      status === "void"
+      sourceStatuses ??
+      (status === "void"
         ? ["pending", "applied"]
-        : ["pending", "applied", "void"];
+        : ["pending", "applied", "void"]);
     const previous = this.topUps.get(id);
     if (
       !isPlausibleId(id) ||
