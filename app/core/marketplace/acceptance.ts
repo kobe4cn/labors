@@ -378,8 +378,9 @@ export async function autoRejectVariationDue(
  * variationIndex 都对得上被拒那条的；Price Change 的 Top-up 与别的
  * 状态不动。逐笔走共用的 cancelAndVoidTopUp（#2293）：有 PI 的先取消
  * 再作废，只作废仍是 pending 的那笔（#2326）；回 "paid"（取消前已
- * 扣款）或 "stale"（作废前已转终态）都跳过、不告警，Top-up 留
- * pending，晚到的钱由 confirmTopUp 生效或全额退回（#2185）；网关或
+ * 扣款）或 "stale"（作废前已转终态）都跳过、不告警。"paid" 的 Top-up
+ * 留 pending，Variation 已被拒，晚到的钱由 confirmTopUp 全额退回
+ *（#2185）；"stale" 的已不是 pending，不再动它。网关或
  * 库抛错只记告警、留 pending（PI 状态未知，留在 pending 才能让晚到
  * 的钱走退回路径）。单笔失败只记告警，不让整轮推进抛错
  *（saveSystemState 照常落库）。

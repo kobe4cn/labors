@@ -11670,6 +11670,47 @@ describe("Variation 提出（#18）", () => {
         );
       });
 
+      it("没建 PI 的待补付 Top-up 作废时库抛错：告警只带 topUpId 与错误名、不带 intentId，Top-up 留 pending，推进不抛错（#2333 代理验收补充）", async () => {
+        const { marketplace, repo, payments, clock, job, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+        const saved = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "variation",
+          assignmentId: assignment.id,
+          variationIndex: 0,
+          amount: 2_500,
+          fee: 125,
+        });
+        const voidSpy = vi
+          .spyOn(repo, "voidPendingTopUp")
+          .mockRejectedValueOnce(new Error("db unavailable"));
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        try {
+          await marketplace.advanceToNow();
+
+          // 整行精确相等：没 PI 时字段只有 topUpId 与错误名
+          expect(error.mock.calls).toEqual([
+            [
+              `[ops-alert] variation-topup-cancel-failed topUpId=${saved.id} error=Error`,
+            ],
+          ]);
+          expect(voidSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          error.mockRestore();
+        }
+
+        expect(cancelSpy).not.toHaveBeenCalled();
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.variations[0].status).toBe("rejected");
+        expect((await repo.getTopUp(saved.id))?.status).toBe("pending");
+        expect(await marketplace.getLedger()).toHaveLength(
+          LEDGER_AFTER_PUBLISH,
+        );
+      });
+
       it("只作废被拒那条 Variation 的槽位：同一 Job 的 Price Change 待补付、别的 variationIndex 的待补付都留 pending（#2290 代理验收）", async () => {
         const { marketplace, repo, payments, clock, job, assignment } =
           await pendingVariationOn("plumbing", { instantPayment: false });
