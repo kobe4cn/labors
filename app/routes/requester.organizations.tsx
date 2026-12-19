@@ -107,12 +107,23 @@ export default function RequesterOrganizations() {
                     {t(lang, "organizations.jobsLink")}
                   </Link>
                   {org.role === "admin" ? (
-                    <Link
-                      to={`/requester/organizations/${encodeURIComponent(org.orgId)}/payment-method`}
-                      className="text-sm font-medium text-primary hover:underline"
-                    >
-                      {t(lang, "organizations.paymentMethodLink")}
-                    </Link>
+                    <>
+                      {/* 成员页链接（#2179）：只有管理员能打开，Member 的
+                          行不给（页面本身也只对管理员放行）。路径写成模板
+                          字符串，wiring-check 的页面入口检查才认得出。 */}
+                      <Link
+                        to={`/requester/organizations/${encodeURIComponent(org.orgId)}/members`}
+                        className="text-sm font-medium text-primary hover:underline"
+                      >
+                        {t(lang, "organizations.membersLink")}
+                      </Link>
+                      <Link
+                        to={`/requester/organizations/${encodeURIComponent(org.orgId)}/payment-method`}
+                        className="text-sm font-medium text-primary hover:underline"
+                      >
+                        {t(lang, "organizations.paymentMethodLink")}
+                      </Link>
+                    </>
                   ) : null}
                 </div>
               </li>

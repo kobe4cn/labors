@@ -69,8 +69,11 @@ type PayLoaderData = PaymentElements &
         lang: Lang;
         topUpAmountCents: Cents;
         topUpFeeCents: Cents;
-        /** 这笔补付已不能付（#2125）：付款要素整体不下发，页面提示
-         * 放弃这笔补付后重新加价。 */
+        /** 补付类型（#2280）：stale 提示按类型区分——Price Change 提示
+         * 放弃后重新加价，Variation 提示 2 小时未付按拒绝处理。 */
+        topUpKind: TopUp["kind"];
+        /** 这笔补付已不能付（#2125）：付款要素整体不下发，页面按
+         * topUpKind 给对应提示。 */
         topUpStale: boolean;
       }
   );
@@ -214,6 +217,7 @@ async function loaderTopUp(
   const shown = {
     kind: "topUp" as const,
     lang,
+    topUpKind: topUp.kind,
     topUpAmountCents: topUp.amount,
     topUpFeeCents: topUp.fee,
   };
@@ -330,15 +334,25 @@ export default function RequesterJobPayPage() {
   // 否则付款要素齐了才渲染 Payment Element；缺公钥 / 缺 client secret 时
   // 只显示提示（生产没配 Stripe、或网关上的 intent 没有 client secret）。
   const topUpStale = data.kind === "topUp" && data.topUpStale;
+  // #2280：stale 提示按补付类型区分。Variation 的补付对应一笔已批准的
+  // Variation，放弃补付并不能让加价起死回生，只提示 2 小时未付按拒绝处理；
+  // Price Change 的补付作废后重新加价仍然可行，保持原提示。
+  const staleKeys =
+    data.kind === "topUp" && data.topUpKind === "variation"
+      ? ({
+          title: "requester.pay.topUp.stale.variation.title",
+          body: "requester.pay.topUp.stale.variation.body",
+        } as const)
+      : ({
+          title: "requester.pay.topUp.stale.title",
+          body: "requester.pay.topUp.stale.body",
+        } as const);
   let paymentArea: React.ReactNode;
   if (topUpStale) {
     paymentArea = (
       <div className="mt-4">
-        <Alert
-          tone="warning"
-          title={t(lang, "requester.pay.topUp.stale.title")}
-        >
-          {t(lang, "requester.pay.topUp.stale.body")}
+        <Alert tone="warning" title={t(lang, staleKeys.title)}>
+          {t(lang, staleKeys.body)}
         </Alert>
       </div>
     );

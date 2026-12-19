@@ -207,6 +207,7 @@ import type {
   LocalizedText,
   Organization,
   OrganizationMember,
+  OrganizationMemberRole,
   PaymentMethodSummary,
   Payout,
   PayoutBatchLine,
@@ -280,6 +281,20 @@ export interface JobContact {
 /** Worker 本单地址四字段（#800）：JobContact 去掉电话——详情页只要地址，
  * 用它就查不到 requester 电话（#577：任何时候都不下发）。 */
 export type JobAddress = Omit<JobContact, "phone">;
+
+/**
+ * 成员页一行的视图（#2179）：只带决定要显示的字段——组织角色与身份
+ *（显示名 + 完整手机号，人已拍板 2026-12-19：成员页只有管理员能打开，
+ * 管理员加人时本来就要核对完整号码）。付款上限等字段后续子票要用时
+ * 再加，这里不下发。
+ */
+export interface OrganizationMemberView {
+  userId: string;
+  role: OrganizationMemberRole;
+  /** 没有设置显示名时 undefined，页面显示「未设置名称」（ADR 0013）。 */
+  displayName: string | undefined;
+  phone: string;
+}
 
 export interface Commands {
   /** Requester 发布一口价 Job 并付款；onBehalfOf 时以 Organization 名义。 */
@@ -579,6 +594,13 @@ export interface Commands {
     orgId: string,
     phone: unknown,
   ): Promise<OrganizationMember>;
+  /**
+   * Organization 管理员读成员名单（#2179）：每行带成员的组织角色与
+   * 身份（OrganizationMemberView）。非 requester、非管理员（含普通
+   * Member、非成员）、不存在的 org、id 形状非法一律 403，不区分
+   * 不存在与无权；查库次数固定，不随成员数增长。
+   */
+  listOrganizationMembers(orgId: string): Promise<OrganizationMemberView[]>;
   /** 管理员移除 Member（不能移除最后一个管理员）。 */
   removeOrganizationMember(orgId: string, userId: string): Promise<void>;
   /**
@@ -2207,6 +2229,36 @@ export function commandsFor(
       const orgs = denyIfNoOrganizations();
       try {
         return await orgs.addMember(user, orgId, phone);
+      } catch (error) {
+        // #2288 代理验收：对方注册了但不是 Requester（Worker / Operator）
+        // 与号码未注册、格式非法同为 404，不能凭状态码区分，避免任何
+        // 自建 Organization 的 Requester 借加人探测某号码是不是 Worker /
+        // Operator。权限不足（OrganizationAdminRequiredError）仍是 403。
+        if (error instanceof RequesterRoleRequiredError) {
+          throw data(null, { status: 404 });
+        }
+        throw organizationErrorResponse(error);
+      }
+    },
+    // #2179（人已拍板 2026-12-19）：顺序同其他组织命令——先角色、再
+    // id 形状、再门面（core 里 requireAdmin 实时查成员关系并核对角色，
+    // 非管理员、非成员与不存在的 org 同为 OrganizationAdminRequiredError
+    // → 403，不区分不存在与无权）。
+    async listOrganizationMembers(orgId) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        const rows = await orgs.listMembers(user, orgId);
+        // 显式白名单映射：只下发角色与身份，不带付款上限等字段。
+        return rows.map(({ member, user: memberUser }) => ({
+          userId: member.userId,
+          role: member.role,
+          displayName: memberUser.displayName,
+          phone: memberUser.phone,
+        }));
       } catch (error) {
         throw organizationErrorResponse(error);
       }
