@@ -110,7 +110,9 @@ function removeForm(userId: string): URLSearchParams {
 }
 
 /** 「我的 Organization」列表页 loader（#2180 用它断言被移除成员的名单变化）。 */
-function organizationsLoaderArgs(cookie: string): OrganizationsRoute.LoaderArgs {
+function organizationsLoaderArgs(
+  cookie: string,
+): OrganizationsRoute.LoaderArgs {
   return {
     request: new Request("http://x/requester/organizations", {
       headers: { Cookie: cookie },
@@ -683,9 +685,7 @@ describe("/requester/organizations/:orgId/members action：移除成员（#2180�
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const result = dataOf(
-      await action(
-        actionArgs(org.id, removeForm("requester-1"), { cookie }),
-      ),
+      await action(actionArgs(org.id, removeForm("requester-1"), { cookie })),
     );
 
     expect(result.init?.status).toBe(409);
@@ -699,7 +699,7 @@ describe("/requester/organizations/:orgId/members action：移除成员（#2180�
     expect(await memberCount(org.id)).toBe(2);
   });
 
-  it("还有别的管理员时，管理员可以移除自己：返回 removed，自己从名单消失", async () => {
+  it("还有别的管理员时，管理员可以移除自己：跳回「我的 Organization」列表，自己从名单消失（#2311 代理验收）", async () => {
     const { loader, action, commitLogin } = await loadRoute();
     const org = await seedOrgActors();
     const repo = workerRouteState.repo!;
@@ -711,13 +711,15 @@ describe("/requester/organizations/:orgId/members action：移除成员（#2180�
     });
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
-    const result = dataOf(
-      await action(
-        actionArgs(org.id, removeForm("requester-1"), { cookie }),
-      ),
+    const result = await action(
+      actionArgs(org.id, removeForm("requester-1"), { cookie }),
     );
 
-    expect(result.data).toEqual({ removed: true });
+    // 移除自己后不留在本页（loader 会 403），跳回「我的 Organization」。
+    expect(result).toBeInstanceOf(Response);
+    const response = result as unknown as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/requester/organizations");
     // 自己已不是成员：再打开成员页是 403（门禁实时查成员关系），名单
     // 从仓库看——剩下的两行里自己不在。
     const caught = await catchThrown(() =>
@@ -747,9 +749,7 @@ describe("/requester/organizations/:orgId/members action：移除成员（#2180�
       const cookie = await commitLogin(new Request("http://x/"), userId);
 
       const result = dataOf(
-        await action(
-          actionArgs(org.id, removeForm("requester-1"), { cookie }),
-        ),
+        await action(actionArgs(org.id, removeForm("requester-1"), { cookie })),
       );
 
       expect(result.init?.status).toBe(403);

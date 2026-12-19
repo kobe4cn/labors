@@ -15,6 +15,7 @@
 import {
   data,
   Form,
+  redirect,
   useActionData,
   useLoaderData,
   useNavigation,
@@ -109,11 +110,17 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     // 移除成员：userId 同样按不可信原样传给命令层，isPlausibleUserId
     // 在那里挡下非字符串与形状非法的值（403），路由层不写第二份校验。
+    const userId = form.get("userId");
     await commandsFor(
       user,
       getServerMarketplace(),
       getServerOrganizations(),
-    ).removeOrganizationMember(params.orgId, form.get("userId"));
+    ).removeOrganizationMember(params.orgId, userId);
+    // 管理员移除了自己：已不是成员，留在本页 loader 重新校验只会落到
+    // 403 错误页，改回「我的 Organization」列表（#2311 代理验收）。
+    if (userId === user.id) {
+      return redirect("/requester/organizations");
+    }
     return data<MembersActionData>({ removed: true });
   } catch (error) {
     // 命令层映射好的失败按 intent 转成页面提示、留在本页，不写库的失败

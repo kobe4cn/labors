@@ -2468,9 +2468,9 @@ test.describe.serial("主链路", () => {
   // 断言）；requester-1 移除 B → 行消失 +「Member removed」，B 那边刷新后
   // 组织也没了；requester-1 移除自己（最后一个管理员）→「Can't remove the
   // last admin of this Organization」（409），行数不变；用仓库把 Member A
-  // 提成管理员（命令层没有改角色的命令）后再移除自己 → 移除成功，页面因
-  // 失去访问权变成 403 错误页（action 成功后 loader 重新校验被拒，见
-  // requester.organizations.$orgId.members.test.ts），仓库里只剩 A。
+  // 提成管理员（命令层没有改角色的命令）后再移除自己 → 移除成功，跳回
+  // 「我的 Organization」列表、这家组织不在列表里（#2311 代理验收），
+  // 仓库里只剩 A。
   test("Organization 成员页：移除 Member 后行消失，最后一个管理员移除自己被拒（#2180）", async ({
     browser,
   }) => {
@@ -2543,16 +2543,18 @@ test.describe.serial("主链路", () => {
         role: "admin",
       });
       await adminRow.getByRole("button", { name: "Remove" }).click();
+      // 移除自己后回到「我的 Organization」列表，不落 403 错误页（#2311
+      // 代理验收）。
+      await expect(page).toHaveURL(/\/requester\/organizations$/);
       await expect(
         page.getByRole("heading", {
           name: "You don't have access to this page",
         }),
-      ).toBeVisible();
+      ).toHaveCount(0);
       const remaining = await repo.listOrganizationMembers(organization.id);
-      expect(
-        remaining.map((entry) => [entry.userId, entry.role]),
-      ).toEqual([[memberA.id, "admin"]]);
-      await page.goto("/requester/organizations");
+      expect(remaining.map((entry) => [entry.userId, entry.role])).toEqual([
+        [memberA.id, "admin"],
+      ]);
       await expect(
         page
           .locator("[data-organization-row]")
