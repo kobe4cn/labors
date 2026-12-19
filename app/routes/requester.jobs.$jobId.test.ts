@@ -5337,12 +5337,24 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { pendingTopUp: { id: string; newPrice: number } | null };
+    )) as {
+      pendingTopUp: {
+        id: string;
+        newPrice: number;
+        stale: boolean;
+        canPay: boolean;
+        totalCents: number;
+      } | null;
+    };
 
+    // 个人单的发单方：canPay true；totalCents 是差额 + Service Fee
+    //（1000 + 50：费率差值，固定 30 分发布时已收），确认框写明金额用（#2353）。
     expect(data.pendingTopUp).toEqual({
       id: pending!.id,
       newPrice: 13000,
       stale: false,
+      canPay: true,
+      totalCents: 1050,
     });
     // 价格本身仍是旧价（补付到账前 Job 按旧价开放，ADR 0018）。
     expect(
@@ -5377,14 +5389,182 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
-      pendingTopUp: { id: string; newPrice: number; stale: boolean } | null;
+      pendingTopUp: {
+        id: string;
+        newPrice: number;
+        stale: boolean;
+        canPay: boolean;
+        totalCents: number;
+      } | null;
     };
 
     expect(data.pendingTopUp).toEqual({
       id: (await pendingPriceChangeTopUp(job.id))!.id,
       newPrice: 13000,
       stale: true,
+      canPay: true,
+      totalCents: 1050,
     });
+  });
+
+  // 补付权限（#2353，ADR 0010）：详情页按 canPay 决定给按钮还是给提示。
+  // Organization 单走 marketplace 发布（seedOpenJob 缺扣款与记账，改价会
+  // 被 assertSecuredMatchesPrice 拒，写法同上面 Member 改价的 seedOrgOpenJob）；
+  // general-repair（5% + 30 分）：加价 $120 → $150，新总额 15000 + 780
+  // = 15780（与 payment-limit.test.ts 同一组数）。
+  it("Organization 单：admin 与额度足够的 Member canPay true", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    workerRouteState.instantPayment = false;
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "150.00" },
+        { Cookie: adminCookie },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+    const pending = await pendingPriceChangeTopUp(job.id);
+    expect(pending).toBeDefined();
+
+    const adminData = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: adminCookie }),
+    )) as {
+      pendingTopUp: {
+        id: string;
+        newPrice: number;
+        canPay: boolean;
+        totalCents: number;
+      } | null;
+    };
+    // admin 不限额：canPay true；totalCents 是差额 + Service Fee
+    //（3000 + 150：差额部分的 Service Fee 按快照费率算差值，固定 30 分
+    // 发布时已收，不计入差额）。
+    expect(adminData.pendingTopUp).toEqual({
+      id: pending!.id,
+      newPrice: 15000,
+      stale: false,
+      canPay: true,
+      totalCents: 3150,
+    });
+
+    // 额度恰好等于新总额（15780）：不算超，放行。
+    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 15780);
+    const memberCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+    const memberData = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: memberCookie }),
+    )) as { pendingTopUp: { canPay: boolean; totalCents: number } | null };
+    expect(memberData.pendingTopUp).toEqual({
+      id: pending!.id,
+      newPrice: 15000,
+      stale: false,
+      canPay: true,
+      totalCents: 3150,
+    });
+  });
+
+  it("Organization 单：额度不够或没有额度的 Member canPay false", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    workerRouteState.instantPayment = false;
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "150.00" },
+        { Cookie: adminCookie },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+
+    const memberCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+    // 额度差 1 分（15779 < 15780）：拦下。
+    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 15779);
+    const limited = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: memberCookie }),
+    )) as { pendingTopUp: { canPay: boolean } | null };
+    expect(limited.pendingTopUp).not.toBeNull();
+    expect(limited.pendingTopUp!.canPay).toBe(false);
+
+    // 清空额度（键不存在）：同样按不能付处理（#2351 的口径）。
+    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", null);
+    const unLimited = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: memberCookie }),
+    )) as { pendingTopUp: { canPay: boolean } | null };
+    expect(unLimited.pendingTopUp!.canPay).toBe(false);
   });
 
   it("Top-up applied 后：不下发 pendingTopUp", async () => {
