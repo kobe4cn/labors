@@ -15,7 +15,7 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   // = min(该笔付款当时可退额, 分录剩余金额)，与 core 的
   // expectedSplitPartAmount 同一口径。
   "operator.refundRegistration.hint":
-    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额必须与分录金额完全相等。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额必须与分录金额相等。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
   "operator.refundRegistration.backToJob": "返回工单",
   "operator.refundRegistration.column.at": "记账时间",
   // #2196：来源列按分录来源显示本地化标签（工单价格 / 平台服务费）。
@@ -24,8 +24,10 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   "operator.refundRegistration.column.actions": "操作",
   "operator.refundRegistration.action": "登记退款",
   "operator.refundRegistration.empty": "没有待登记的退款分录",
+  // #2309：原路径分录有网关记录就离开列表，拆分登记的分录要登满才离开，
+  // 「已登记完」两种口径都成立。
   "operator.refundRegistration.emptyDescription":
-    "本工单的每条退款分录都已有网关记录。",
+    "本工单的每条退款分录都已登记完。",
   "operator.refundRegistration.form.title": "登记网关外退款",
   "operator.refundRegistration.form.entryAmount": "分录金额",
   "operator.refundRegistration.registered": "已登记",
@@ -57,14 +59,17 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
     "支付网关上查无这笔退款号。",
   "operator.refundRegistration.error.refundNotSucceeded":
     "这笔退款在支付网关上还未完成。",
+  // #2309：退款能登在哪笔收款上按分录路径分——普通分录登在首次付款上，
+  // 拆分登记的分录还可登在已生效的补付上。
   "operator.refundRegistration.error.paymentNotOfJob":
-    "这笔退款不在本工单的第一笔收款上。",
+    "这笔退款不在本分录可登记的收款上：普通分录登在本工单的首次付款上，拆分登记的分录登在首次付款或已生效的补付上。",
   "operator.refundRegistration.error.amountMismatch":
     "退款金额必须等于所选分录的金额。",
   "operator.refundRegistration.error.amountMismatchSplit":
-    "拆分登记的分录，每笔退款应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
+    "拆分登记的分录，每笔退款应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
+  // #2309：拆分登记的分录登满才离开列表，登满的分录也会走到这里。
   "operator.refundRegistration.error.entryNotRegistrable":
-    "这条分录已有网关记录或已不存在。请刷新列表。",
+    "这条分录已有网关记录、已登记完或已不存在。请刷新列表。",
   "operator.refundRegistration.error.duplicateRefundId":
     "这个退款号已经登记过。",
   "operator.refundRegistration.error.alreadyRecorded":
