@@ -2197,6 +2197,66 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #2178（票面 Browser check）：不属于任何 Organization 的 Requester 从列表
+  // 页点「注册 Organization」进注册页；名称 + 13 位 NZBN（GST 号留空）提交后
+  // 回到列表，新组织一行角色是「管理员」；再进注册页 NZBN 填 abc 提交：NZBN
+  // 字段下出现错误、URL 不变，组织数不变。手机号 …2178 整场唯一；中文界面
+  // 按票面文案断言，用完切回英文。
+  test("注册 Organization：列表页入口进注册页，注册后本人是管理员，NZBN 非法时字段报错（#2178）", async ({
+    browser,
+  }) => {
+    const registrant = await repo.createUser({
+      phone: "+64210002178",
+      role: "requester",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210002178", "/requester/organizations");
+      await switchLang(page, "zh-CN", "/requester/organizations");
+      await expect(page.locator("[data-organization-row]")).toHaveCount(0);
+
+      await page.getByRole("link", { name: "注册 Organization" }).click();
+      await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
+      await expect(
+        page.getByRole("heading", { name: "注册 Organization", level: 1 }),
+      ).toBeVisible();
+
+      await page.getByLabel("Organization 名称").fill("Test Org Ltd");
+      await page.getByLabel("NZBN").fill("9429041234567");
+      await page.getByRole("button", { name: "注册", exact: true }).click();
+      await expect(page).toHaveURL(/\/requester\/organizations$/);
+      const row = page
+        .locator("[data-organization-row]")
+        .filter({ hasText: "Test Org Ltd" });
+      await expect(row).toHaveCount(1);
+      await expect(row.locator("[data-organization-role]")).toHaveText(
+        "管理员",
+      );
+      const organizations = await repo.listOrganizationsForUser(registrant.id);
+      expect(organizations.map((org) => org.name)).toEqual(["Test Org Ltd"]);
+
+      await page.goto("/requester/organizations/new");
+      await page.getByLabel("Organization 名称").fill("Bad Nzbn Ltd");
+      await page.getByLabel("NZBN").fill("abc");
+      await page.getByRole("button", { name: "注册", exact: true }).click();
+      const nzbn = page.getByLabel("NZBN");
+      await expect(nzbn).toHaveAttribute("aria-invalid", "true");
+      await expect(nzbn).toHaveAccessibleDescription(/NZBN 必须是 13 位数字/);
+      await expect(page.getByLabel("Organization 名称")).not.toHaveAttribute(
+        "aria-invalid",
+        "true",
+      );
+      await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
+      expect(await repo.listOrganizationsForUser(registrant.id)).toHaveLength(1);
+      await switchLang(page, "en", "/requester/organizations");
+    } finally {
+      await context.close();
+    }
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   // #1435（#1128 拆 4/4）：以 Organization 名义发布被拒（403 / 400 / 409）
@@ -3593,6 +3653,11 @@ test.describe.serial("主链路", () => {
     await expectPaymentMethodPageForbidden(
       workerPage!,
       "/requester/organizations",
+    );
+    // #2178：注册页同样 403（页面与 .data）。
+    await expectPaymentMethodPageForbidden(
+      workerPage!,
+      "/requester/organizations/new",
     );
   });
 
@@ -5482,6 +5547,11 @@ test.describe.serial("主链路", () => {
       await login(page, "+64210000005", "/operator/categories");
     }
     await expectPaymentMethodPageForbidden(page, "/requester/organizations");
+    // #2178：注册页同样 403（页面与 .data）。
+    await expectPaymentMethodPageForbidden(
+      page,
+      "/requester/organizations/new",
+    );
   });
 
   // #2013（票面 Browser check）：Operator「Worker」只读列表。operator-2
