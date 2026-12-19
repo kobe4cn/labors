@@ -33,6 +33,26 @@ export type JobListLiveTimers = {
   clearTimeout(handle: unknown): void;
 };
 
+/**
+ * 真实全局定时器的包装：每次调用时再取 globalThis 上的函数、以普通函数
+ * 形式调用。不能直接传 `{ setTimeout, clearTimeout }`——纯逻辑按
+ * `deps.timers.setTimeout(...)` 方法调用，this 成了这个普通对象，浏览器
+ * 原生定时器会抛 Illegal invocation，防抖定时器建不起来（#2194 浏览器
+ * 验收）。只在调用时访问全局，模块顶层不碰 window。
+ */
+export function globalTimers(): JobListLiveTimers {
+  return {
+    setTimeout: (callback, ms) => {
+      const native = globalThis.setTimeout;
+      return native(callback, ms);
+    },
+    clearTimeout: (handle) => {
+      const native = globalThis.clearTimeout;
+      native(handle as Parameters<typeof globalThis.clearTimeout>[0]);
+    },
+  };
+}
+
 export type JobListLiveDocument = {
   visibilityState: string;
   addEventListener(type: string, listener: () => void): void;

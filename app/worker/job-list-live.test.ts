@@ -8,6 +8,7 @@ import {
   createJobListLive,
   DEBOUNCE_MS,
   type EventSourceLike,
+  globalTimers,
 } from "./job-list-live";
 
 /** 假 EventSource：记录构造（次数与 URL）、可手动派发事件、记录 close。 */
@@ -255,5 +256,47 @@ describe("createJobListLive", () => {
 
   it("常量锁定：变化信号防抖 1 秒（1 秒内多个信号只重新加载一次）", () => {
     expect(DEBOUNCE_MS).toBe(1000);
+  });
+});
+
+describe("globalTimers", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("不把原生 setTimeout/clearTimeout 当包装对象的方法调用（浏览器会抛 Illegal invocation）", () => {
+    // 模拟浏览器原生定时器：this 不是全局对象（或 undefined）时抛错。
+    const calls: string[] = [];
+    function strictSetTimeout(this: unknown, cb: () => void, ms: number) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      calls.push(`set:${ms}`);
+      void cb;
+      return 42;
+    }
+    function strictClearTimeout(this: unknown, handle: unknown) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      calls.push(`clear:${String(handle)}`);
+    }
+    vi.stubGlobal("setTimeout", strictSetTimeout);
+    vi.stubGlobal("clearTimeout", strictClearTimeout);
+
+    const timers = globalTimers();
+    const live = createJobListLive({
+      createEventSource: (url) => new FakeEventSource(url),
+      revalidate: () => undefined,
+      timers,
+    });
+    live.start();
+    const es = FakeEventSource.constructed.at(-1)!;
+    expect(() => {
+      es.emit("message");
+      es.emit("message");
+    }).not.toThrow();
+    expect(calls).toEqual([`set:${DEBOUNCE_MS}`, "clear:42", `set:${DEBOUNCE_MS}`]);
+    live.stop();
   });
 });

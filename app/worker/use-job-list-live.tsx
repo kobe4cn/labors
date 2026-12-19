@@ -8,7 +8,7 @@
 import { useEffect, useRef } from "react";
 import { useRevalidator } from "react-router";
 
-import { createJobListLive } from "./job-list-live";
+import { createJobListLive, globalTimers } from "./job-list-live";
 
 export function useJobListLive(): void {
   const { revalidate } = useRevalidator();
@@ -26,7 +26,9 @@ export function useJobListLive(): void {
       revalidate: () => {
         revalidateRef.current();
       },
-      timers: { setTimeout, clearTimeout },
+      // 不能直接传 { setTimeout, clearTimeout }：按方法调用时 this 不是
+      // window，浏览器原生定时器抛 Illegal invocation。
+      timers: globalTimers(),
       ...(typeof document === "undefined" ? {} : { document }),
     });
     live.start();
