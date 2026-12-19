@@ -1733,6 +1733,46 @@ describe("退款派发规则的服务端组装（#863）", () => {
   });
 });
 
+describe("补付作废规则的服务端组装（#2328）", () => {
+  // serverClock 读系统时间，同 #393：只 fake Date 推时间。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("生产的 dueRules 注入了 topUpVoidRule 且排在 jobExpiryRule 之后：已加价待补付的 open Job 同一轮 advanceToNow 里先过期、后作废待补付，价格不变", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const job = await publishOpenJob(marketplace);
+    expect(job.status).toBe("open");
+    // 组装包了 withInstantPayment：changeJobPrice 会当场 confirmTopUp
+    // 生效，留不出 pending 的 Top-up——直接落一笔待补付，同 changeJobPrice
+    // 在到账确认前的中间态。费率照 general-repair 5% + $0.30：16000 的
+    // Service Fee 830 − 15000 的 780 = 50
+    const topUp = await state.repo!.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 16_000,
+      amount: 1_000,
+      fee: 50,
+    });
+    // 过期规则会写退款分录、退款派发规则当轮退款：先把收款意图标成
+    // succeeded，否则 Fake 网关的 refund 抛错、按条兜底打日志（同 #393）
+    await succeedPayment(job.id);
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 排在过期规则之前的话，这一轮轮到规则时 Job 还是 open、候选查
+    // 不到，Top-up 要等下一轮——当轮转 void 就是接线与顺序的证据
+    expect((await state.repo!.getTopUp(topUp.id))?.status).toBe("void");
+    // 规则只作废补付：Worker 按旧价成交，Job 保持过期时的旧价
+    expect((await marketplace.getJob(job.id))?.price).toBe(15_000);
+  });
+});
+
 describe("待付款超时对账规则的服务端组装（#1033）", () => {
   // serverClock 读系统时间，同 #393：只 fake Date 推时间。
   afterEach(() => {

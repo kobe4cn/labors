@@ -587,6 +587,26 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return grouped;
   }
 
+  async listPendingTopUpsForInactiveJobs(): Promise<TopUp[]> {
+    // 契约同 PG 实现（#2328、#2296）：一次遍历出全部结果（这里天然
+    // 一次），status = pending 且 price_change 要 Job 不再 open、
+    // variation 要 Job 不再 grabbed；Map 按插入顺序迭代（对齐 PG 的
+    // ORDER BY seq）。
+    const result: TopUp[] = [];
+    for (const topUp of this.topUps.values()) {
+      if (topUp.status !== "pending") continue;
+      const job = this.jobs.get(topUp.jobId);
+      if (job === undefined) continue;
+      if (topUp.kind === "price_change") {
+        if (job.status === "open") continue;
+      } else if (job.status === "grabbed") {
+        continue;
+      }
+      result.push(copyTopUp(topUp));
+    }
+    return result;
+  }
+
   async getJobFundingSources(
     jobIds: readonly string[],
   ): Promise<Map<string, JobFundingSource[]>> {

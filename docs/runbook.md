@@ -666,6 +666,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-topup-intent-mismatch` | 带 `topUpId` 的到账在库里查不到 Top-up 或 PI 为空 / 对不上，钱没自动退 | [小节](#告警-ops-alert-topup-intent-mismatch)：按 `topUpId` / `intentId` 对照 Stripe 后台与 `top_ups` 表，人工决定是否退款 | `infra/monitoring.tf` |
 | `…-ops-alert-topup-refund-error` | Top-up 到账不能生效时的自动全额退款抛错 | [小节](#告警-ops-alert-topup-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
 | `…-ops-alert-variation-topup-cancel-failed` | Variation 超时被拒后取消 / 作废它名下待补付 Top-up 时抛错，Top-up 留 pending | [小节](#告警-ops-alert-variation-topup-cancel-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消 | `infra/monitoring.tf` |
+| `…-ops-alert-topup-void-failed` | 调度规则作废 Job 状态已变的待补付 Top-up（Price Change：Job 不再 open；Variation：Job 不再 grabbed）时抛错，Top-up 留 pending | [小节](#告警-ops-alert-topup-void-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消，下一轮调度会再试 | `infra/monitoring.tf` |
 | `alb-5xx-ratio` | 5xx 占请求量比例连续 2 轮超阈值 | [小节](#告警-alb-5xx-ratio)：先区分 ELB 5xx（入口层）与 target 5xx（应用报错） | `infra/monitoring-alb.tf` |
 | `alb-unhealthy-hosts` | 有 target 连续 5 分钟不健康 | [小节](#告警-alb-unhealthy-hosts)：先查库与 Web 日志里的 `[healthz]` 失败行 | `infra/monitoring-alb.tf` |
 | `alb-no-healthy-hosts` | 健康 target 少于 1，整站请求会 5xx | [小节](#告警-alb-no-healthy-hosts)：查库、ECS 服务事件，必要时回滚最近部署 | `infra/monitoring-alb.tf` |
@@ -845,6 +846,23 @@ confirmTopUp 全额退回，不会让被拒的 Variation 生效。第一步处�
 这些 Assignment 的 Variation 已按超时拒绝，但名下待补付的 Top-up 一张都没取消，之后
 的推进也不会再重试，按 Assignment id 到 `top_ups` 表找 kind=variation、status=pending
 的记录，逐张按上面的步骤处理。
+
+### 告警 `[ops-alert] topup-void-failed`
+
+Job 状态变了之后，调度规则取消它名下的待补付 Top-up 再作废：Price
+Change 的在 Job 不再 open（被 Grab、取消、过期）时（#2328），Variation
+的在 Job 不再 grabbed（被取消、过期，或 Worker 开始前放弃、Job 回到
+open）时（#2296）。有 PaymentIntent 的先向网关取消，
+没有的直接作废。这一步对某张 Top-up 抛错时打这条告警（落在 scheduler
+组），不影响整轮推进，也不影响同一轮的其他 Top-up；告警带 `topUpId`、
+`kind`（price_change / variation），Variation 另带 `assignmentId`、
+`variationIndex`，有 PI 时带 `intentId`，`error=` 只是错误类名。这张 Top-up 留在 pending：
+PI 状态未知，晚到的钱会由 confirmTopUp / confirmVariationTopUp 全额退回
+（Job 状态已变，不会让改价或 Variation 生效）。PI 还在 processing 时网关取消会报错，每轮都会打这条
+告警，属正常现象，等 PI 落定即可。下一轮调度会自动再试；修不好再看第一步：按 `intentId` 到 Stripe
+后台看这笔 PI——还没扣款就在后台手动取消，再按 `topUpId` 把 `top_ups`
+记录作废；已扣款的等到账后自动全额退款（失败会另报
+`topup-refund-error`）。没带 `intentId` 的是作废本身失败，先查数据库。
 
 ### 告警 `[ops-alert] refund-failed`
 
@@ -1278,13 +1296,14 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
        付款和生效不晚于分录记账时间的 Top-up——退在还没生效的 Top-up
        上时等它生效再登记。
     3. 金额不等于应登金额：拆分路径每笔应等于该笔付款当时还能退的金额
-       与分录剩余金额中较小的那个；原路径必须等于分录金额，退款少于
-       分录的差额确认步骤登记页还没做（#2275），页面暂不收。先在 Stripe
-       后台核对该笔退款实退的金额和该来源还能退的金额。拆分路径上钱确实
-       已按另一个金额退掉、确属要补记的，用上面的 SQL 照实退金额手写
-       part（parts 合计不能超过分录金额）；原路径**不能**手写 part（原
-       路径分录上有 parts 是脏数据，规则会挂起这条分录，见第 1 条），交
-       负责人处理。拿不准的都交负责人。
+       与分录剩余金额中较小的那个；原路径不能超过分录金额，退款少于
+       分录（部分退款）时登记页会出差额确认步骤，确认差额后照常登记
+       （差额不会再自动退，#2334）。先在 Stripe 后台核对该笔退款实退的
+       金额和该来源还能退的金额。拆分路径上钱确实已按另一个金额退掉、
+       确属要补记的，用上面的 SQL 照实退金额手写 part（parts 合计不能
+       超过分录金额）；原路径**不能**手写 part（原路径分录上有 parts 是
+       脏数据，规则会挂起这条分录，见第 1 条），交负责人处理。拿不准的
+       都交负责人。
     4. 这笔 PaymentIntent 在这条分录上已有 part、或退款号已在别的分录 /
        Job 上登记过：同一来源只记一次、退款号全平台只能登记一次。先
        核对是不是重复退款（见上一段「同一个 `metadata.ledgerEntryId`
@@ -1317,9 +1336,10 @@ refund capped for entry <entryId> (job <jobId>, paymentIntent <paymentIntentId>)
 
 - **处理**：差额不会自己退，也没有替你退差额的入口：登记入口（#2094）
   收的是网关上已经退出去的款——拆分路径按 PaymentIntent 逐笔登记
-  parts、原路径一次登金额与分录相等的整单（退款少于分录的差额确认
-  步骤登记页还没做，#2275）——而写差额记录后分录已不在待登记列表里，
-  要人工决定怎么把这部分钱退给 Requester。原因分两类，动手前先分清：
+  parts、原路径一次登金额与分录相等的整单，首次付款上退款少于分录的
+  部分退款可以在登记入口确认差额后登记（差额不会再自动退，#2334）
+  ——而写差额记录后分录已不在待登记列表里，要人工决定怎么把这部分钱
+  退给 Requester。原因分两类，动手前先分清：
   - PaymentIntent 的余额被 `gateway_refunds` 之外的退款占掉了：见下面
     「已知对账缺口」第 1 条，先确认钱是不是已经从 Stripe 退过了。
   - 加价、批准 Variation 的补扣走单独的 charge，钱不在这个 PaymentIntent

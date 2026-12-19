@@ -38,6 +38,7 @@ locals {
     "stripe-webhook-signature-invalid",
     "topup-intent-mismatch",
     "topup-refund-error",
+    "topup-void-failed",
     "variation-topup-cancel-failed",
   ]
 
