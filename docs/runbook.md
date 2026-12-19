@@ -244,6 +244,42 @@ secret 的对应键（写法见 `infra/README.md`「写 secret」一步）。
   circuit breaker 回滚时 `services-stable` 照样返回成功，工作流靠
   rolloutState 检查判失败——两种失败都要人来看，不会静默。
 
+## Worker 抢单列表 SSE（#1108）
+
+Worker 抢单列表页通过 `/worker/job-list-events`（SSE）接收「有变化」信
+号后在浏览器里重新加载列表。每个 Web 实例在内存里登记本实例开着的 SSE
+连接，并保持一条独立的 PostgreSQL `LISTEN job_opened` 连接；跨实例的事件
+只经 `NOTIFY` 传递。部署时要满足：
+
+- **负载均衡空闲超时必须大于 25 秒**：服务端每 25 秒给每条 SSE 连接写一
+  帧心跳注释，空闲超时比它短，ALB 会把连接掐断、浏览器反复重连。
+  `infra/alb.tf` 的 `aws_lb.app` 没设 `idle_timeout`，用默认 60 秒，满
+  足；以后要改，不能低于 25 秒（留余量建议不低于 30 秒）。前面另加 CDN
+  或反向代理时同样要放宽它们的读超时，并且不能缓冲 `text/event-stream`
+  响应（响应头已带 `Cache-Control: no-cache, no-transform` 与
+  `X-Accel-Buffering: no`）。
+- **LISTEN 必须直连数据库**：`DATABASE_URL` 不能指向 PgBouncer 的
+  transaction（或 statement）池化模式——LISTEN 绑在服务端会话上，事务一
+  结束连接就被换给别人，信号会丢。要引入连接池代理时，给 Web 进程另配一
+  个直连地址给 LISTEN 用，或者用 session 模式。
+- **连接数**：每个用户同时最多 3 条 SSE 连接，开第 4 条时最旧的一条被服
+  务端关掉（浏览器走 HTTP/1.1 时同一域名只有约 6 条连接）。被挤掉的连接
+  先收到 `retry: 60000`，浏览器隔 60 秒才重连，同时开 4 个以上可见窗口
+  也不会高频轮转（#2251）；这个值会留在那个 EventSource 上，它之后的普
+  通断线也要 60 秒才重连，回到前台时新建的连接不受影响。抢单列表页切到
+  后台会断开 SSE，后台标签页不占连接（#2250）。每个 Web 实例多占数据库
+  1 条连接（LISTEN），扩实例数时把它算进 RDS 连接上限。
+- **断线与退出**：LISTEN 断开后每 5 秒重连一次，重连成功给本实例所有
+  SSE 连接补发一次变化信号（日志 `[pg-listen] job_opened 断线重连成功，
+  补发一次变化信号`）；首连失败记一条 `[pg-listen] job_opened 连接失
+  败，稍后重试：…`，SSE 连接照常保持。实例收到 SIGTERM / SIGINT（ECS 滚
+  动更新）时主动关闭所有 SSE 连接和 LISTEN，浏览器自动重连到别的实例并
+  重新加载列表，不用等 ECS 的 stopTimeout 强杀。
+- **怎么确认生产构建下信号能及时送达**：`npm run smoke:prod`（带
+  `DATABASE_URL`）的 `[12/12]` 一步用 Worker 会话连上接口、发一条
+  `NOTIFY`，3 秒内读不到 `data: changed` 就失败——多半是 compression 或
+  中间层在缓冲输出。
+
 ## 回滚（#1424）
 
 回滚 = 给 `deploy.yml` 的可选输入 `image_tag` 传一个已在 ECR 里的旧提交
