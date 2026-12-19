@@ -9569,9 +9569,10 @@ test.describe.serial("主链路", () => {
     // 勾选后理由框出现；不填理由直接提交。
     await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
 
-    // 表单报错、勾选保持、仍未裁决（裁决与 flag 事件都不写）。
+    // 表单报错、勾选保持、仍未裁决（裁决与 flag 事件都不写）。文案是
+    // 裁决 / 撤销理由共用的 required 键（#2175）。
     await expect(
-      rulingCard.getByText("Enter the reason for the bad-faith flag."),
+      rulingCard.getByText("Enter a reason for the bad-faith flag."),
     ).toBeVisible();
     await expect(badFaith).toBeChecked();
     await expect(rulingCard.getByText("Not ruled")).toBeVisible();

@@ -1512,7 +1512,7 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
 
   it("勾选了但没填理由（400 回填）：理由框就近报错且 aria-invalid，勾选保持", () => {
     const html = renderPage(submittableData("en"), {
-      error: "badFaithReasonRequired",
+      error: "required",
       echo: {
         intent: "refundRequester",
         workerPercent: "",
@@ -1521,15 +1521,40 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
     });
     const section = sectionOf(html, "Ruling status");
 
-    expect(section).toContain("Enter the reason for the bad-faith flag.");
-    expect(section).toMatch(/<textarea[^>]*name="badFaithReason"/);
+    expect(section).toContain("Enter a reason for the bad-faith flag.");
+    // 单行 Input（#2175），不是 textarea。
+    expect(section).toMatch(/<input[^>]*name="badFaithReason"/);
+    expect(section).not.toMatch(/<textarea[^>]*name="badFaithReason"/);
     expect(section.split('aria-invalid="true"').length - 1).toBe(1);
     expect(section).toMatch(
       /<input type="checkbox"[^>]*name="badFaith"[^>]*checked=""/,
     );
   });
 
-  it("理由不合法（400 回填）：报字符或过长错误，勾选保持", () => {
+  it.each([
+    [
+      "invalidCharacters",
+      "The reason can't contain control characters such as tabs or line breaks.",
+    ],
+    ["tooLong", "The reason must be 500 characters or fewer."],
+  ] as const)(
+    "理由不合法（%s，400 回填）：报对应错误码的就近文案，勾选保持",
+    (error, message) => {
+      const html = renderPage(submittableData("en"), {
+        error,
+        echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+      });
+      const section = sectionOf(html, "Ruling status");
+
+      // renderToStaticMarkup 把文案里的 ' 转义成 &#x27;，比对前同样转义。
+      expect(section).toContain(message.replace(/'/g, "&#x27;"));
+      expect(section).toMatch(
+        /<input type="checkbox"[^>]*name="badFaith"[^>]*checked=""/,
+      );
+    },
+  );
+
+  it("core 兜底键 badFaithReasonInvalid（走不到的路径）：仍回笼统文案，勾选保持", () => {
     const html = renderPage(submittableData("en"), {
       error: "badFaithReasonInvalid",
       echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
@@ -1544,9 +1569,9 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
     );
   });
 
-  it("zh-CN：勾选框、理由框与两条错误文案按译名出现", () => {
+  it("zh-CN：勾选框、理由框与各错误码文案按译名出现", () => {
     const required = renderPage(submittableData("zh-CN"), {
-      error: "badFaithReasonRequired",
+      error: "required",
       echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
     });
     const requiredSection = sectionOf(required, "裁决状态");
@@ -1558,13 +1583,27 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
     expect(requiredSection).toContain(
       "纯文本，最多 500 字，不能含制表符或换行。",
     );
-    expect(requiredSection).toContain("勾选了恶意发起就必须填写理由。");
+    expect(requiredSection).toContain("请填写恶意发起理由。");
 
-    const invalid = renderPage(submittableData("zh-CN"), {
+    const invalidCharacters = renderPage(submittableData("zh-CN"), {
+      error: "invalidCharacters",
+      echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+    });
+    expect(sectionOf(invalidCharacters, "裁决状态")).toContain(
+      "理由不能包含制表符、换行等控制字符。",
+    );
+
+    const tooLong = renderPage(submittableData("zh-CN"), {
+      error: "tooLong",
+      echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+    });
+    expect(sectionOf(tooLong, "裁决状态")).toContain("理由不能超过 500 字。");
+
+    const fallback = renderPage(submittableData("zh-CN"), {
       error: "badFaithReasonInvalid",
       echo: { intent: "split", workerPercent: "30", badFaithChecked: true },
     });
-    expect(sectionOf(invalid, "裁决状态")).toContain(
+    expect(sectionOf(fallback, "裁决状态")).toContain(
       "理由包含不允许的字符或过长。",
     );
   });
