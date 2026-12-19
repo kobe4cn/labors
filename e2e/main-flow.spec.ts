@@ -3850,6 +3850,111 @@ test.describe.serial("主链路", () => {
     await expect(card.getByRole("button")).toHaveCount(0);
   });
 
+  // 抢单列表实时更新（#2194，#1108 拆 4/5，票面 Browser check）：列表页连
+  // /worker/job-list-events（200、text/event-stream），首次 open 不重新加载；
+  // 1 秒内三次 pg_notify('job_opened') 只多一条 /worker/jobs.data；
+  // visibilityState 变 hidden 不加载、变回 visible 再多一条。另开一个同
+  // context 的标签页（共用 worker-1 的会话），用 init script 包一层
+  // EventSource 记录 open 次数——只有连上之后发的通知才会推到这条连接。
+  // 无头浏览器切标签不改 visibilityState，所以直接改属性并派发事件。
+  //
+  // 「不该加载」的计数不能动作后立刻读（request 事件异步送回，改坏了也可能
+  // 读到旧值）：每条都等后一个正向动作发出的请求到达再用 expect.poll 断言
+  // 总数恰好为 N。同一页面的 request 事件按发出顺序送达，后一个请求的事件
+  // 到了，之前多出来的请求事件一定已经在 dataRequests 里。后一个请求按记录
+  // 时刻认（晚于正向动作开始的时刻），不会被多出来的那条冒充。
+  test("worker-1 可抢列表：收到变化信号防抖后重新加载一次，切回前台再加载一次（#2194）", async () => {
+    const page = await workerPage!.context().newPage();
+    try {
+      await page.addInitScript(() => {
+        const w = window as unknown as {
+          __jobListOpens: number;
+          EventSource: typeof EventSource;
+        };
+        w.__jobListOpens = 0;
+        const Native = w.EventSource;
+        w.EventSource = class extends Native {
+          constructor(url: string | URL, init?: EventSourceInit) {
+            super(url, init);
+            this.addEventListener("open", () => {
+              w.__jobListOpens += 1;
+            });
+          }
+        };
+      });
+      const dataRequests: { url: string; at: number }[] = [];
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/worker/jobs.data") {
+          dataRequests.push({ url: request.url(), at: Date.now() });
+        }
+      });
+      // 等一条在 since 之后记录到的 .data 请求（正向动作发出的那条）。
+      const waitForDataSince = (since: number) =>
+        expect
+          .poll(() => dataRequests.filter((entry) => entry.at >= since).length)
+          .toBeGreaterThanOrEqual(1);
+
+      const [events] = await Promise.all([
+        page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === "/worker/job-list-events",
+        ),
+        page.goto("/worker/jobs"),
+      ]);
+      expect(events.status()).toBe(200);
+      expect(events.headers()["content-type"]).toContain("text/event-stream");
+      await expect(
+        page.locator(`a[href="/worker/jobs/${jobId}"]`),
+      ).toBeVisible();
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __jobListOpens: number }).__jobListOpens,
+          ),
+        )
+        .toBe(1);
+
+      // 1 秒内三次变化信号 → 防抖后恰好一条 .data；同时锁住首次 open 不触发
+      // 重新加载（否则总数是 2）。防抖那条最早在最后一次通知后 1 秒发出，
+      // 按「通知发完 + 半个防抖窗口」认它：首次 open 若误触发，那条在通知
+      // 之前就发了，认不成它。
+      for (let i = 0; i < 3; i += 1) {
+        await pool.query("select pg_notify('job_opened', 'e2e')");
+      }
+      await waitForDataSince(Date.now() + 500);
+      await expect.poll(() => dataRequests.length).toBe(1);
+
+      const setVisibility = (state: "hidden" | "visible") =>
+        page.evaluate((value) => {
+          Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            get: () => value,
+          });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, state);
+
+      // 变 hidden 不触发：之后再来一次变化信号，等它防抖后的那条到达，
+      // 总数恰好 2（hidden 若误触发是 3）。用防抖请求当同步点，hidden 误触
+      // 发的请求比它早 1 秒以上发出，不会被后来的重新加载取消掉。
+      await setVisibility("hidden");
+      await pool.query("select pg_notify('job_opened', 'e2e')");
+      await waitForDataSince(Date.now() + 500);
+      await expect.poll(() => dataRequests.length).toBe(2);
+
+      // 变回 visible 触发恰好一条。
+      const visibleSince = Date.now();
+      await setVisibility("visible");
+      await waitForDataSince(visibleSince);
+      await expect.poll(() => dataRequests.length).toBe(3);
+      await expect(
+        page.locator(`a[href="/worker/jobs/${jobId}"]`),
+      ).toBeVisible();
+    } finally {
+      await page.close();
+    }
+  });
+
   // 大约距离（#1828，票面 Browser check）：worker-1 常驻 Ōtāhuhu，夹具单在
   // Mount Wellington——suburb 中心点估算约 3.48 km，卡片「~3 km」；送货单
   // 取货 Mount Wellington、送达 Ponsonby（约 11.31 km），卡片写明「to
