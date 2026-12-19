@@ -2976,7 +2976,10 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
         variation: { amount: 2500, noteText: "Stairs", status: "rejected" },
       },
       "en",
-      { variationRejected: "cumulativeCapExceeded", intent: "approveVariation" },
+      {
+        variationRejected: "cumulativeCapExceeded",
+        intent: "approveVariation",
+      },
     );
 
     // 已拒绝卡片仍带 id="variation"（锚点优先级第二），提示在它后面、
@@ -2992,9 +2995,9 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(cardStart).toBeGreaterThanOrEqual(0);
     expect(alertStart).toBeGreaterThan(cardStart);
     expect(html.slice(cardStart, alertStart)).toContain("Rejected");
-    expect(
-      html.slice(cardStart, alertStart),
-    ).not.toContain("Approving this variation");
+    expect(html.slice(cardStart, alertStart)).not.toContain(
+      "Approving this variation",
+    );
   });
 });
 

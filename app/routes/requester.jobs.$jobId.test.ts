@@ -6547,7 +6547,11 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     const ledgerBefore = (await jobLedger(job.id)).length;
 
     const result = await requesterJobDetail.action(
-      formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+      formActionArgs(
+        job.id,
+        { intent: "approveVariation" },
+        { Cookie: cookie },
+      ),
     );
 
     expect(result).toBeInstanceOf(Response);
