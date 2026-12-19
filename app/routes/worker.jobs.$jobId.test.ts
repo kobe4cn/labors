@@ -1383,6 +1383,176 @@ describe("/worker/jobs 可见性（#387，ADR 0009）", () => {
   );
 });
 
+// Job 发布照片（#2268，#1492 拆 5/6）：详情页的可见口径
+//（visibleJobAndAssignment）比照片宽，照片按 /photos/:ref 同一份
+// canViewJobPhoto 另判（#2267），判不可见的 Worker 拿到空 photoSrcs；
+// 放行才查 refs，按 position 顺序拼 /photos/<ref>（同 Requester 详情页
+// #2266 的拼法）。
+describe("/worker/jobs/:jobId loader：Job 发布照片（#2268）", () => {
+  // 有效形状的 ref（photo-ref 的小写 36 位 UUID；不用真写字节：loader
+  // 只拼地址，取字节是 /photos/:ref 的事，#2267 已在那边测过）。
+  const REF_A = "9b2c1e4a-0000-4000-8000-000000000003";
+  const REF_B = "1a2b3c4d-0000-4000-8000-000000000001";
+
+  /** 页面请求与 .data 请求各跑一次 loader，返回两次的结果（同价，#483
+   *  起的口径；.data 的 params 仍是真实 jobId）。detail 由用例传入：
+   *  loadRoutes 在用例开头调用过，这里不再 resetModules。 */
+  async function loadDetailTwice(
+    detail: typeof import("./worker.jobs.$jobId"),
+    jobId: string,
+    cookie: string,
+  ) {
+    return Promise.all(
+      [
+        `http://x/worker/jobs/${jobId}`,
+        `http://x/worker/jobs/${jobId}.data`,
+      ].map((url) =>
+        detail.loader({
+          request: new Request(url, { headers: { Cookie: cookie } }),
+          params: { jobId },
+          context: {},
+        } as Route.LoaderArgs),
+      ),
+    );
+  }
+
+  it("可见 Worker 打开带照片的开放 Job：photoSrcs 按 position 顺序拼 /photos/<ref>（页面请求与 .data 请求同价）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.saveJobPhotoRefs(job.id, [REF_A, REF_B]);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page, dotData] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ photoSrcs: string[] }>;
+    expect(page.photoSrcs).toEqual([`/photos/${REF_A}`, `/photos/${REF_B}`]);
+    expect(dotData.photoSrcs).toEqual([`/photos/${REF_A}`, `/photos/${REF_B}`]);
+  });
+
+  it("没有照片的开放 Job：photoSrcs 是空数组", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ photoSrcs: string[] }>;
+    expect(page.photoSrcs).toEqual([]);
+  });
+
+  it("Grab 后的本单 Worker：详情页仍下发照片", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.saveJobPhotoRefs(job.id, [REF_A, REF_B]);
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ photoSrcs: string[]; myAssignmentId: string | null }>;
+    expect(page.myAssignmentId).not.toBeNull();
+    expect(page.photoSrcs).toEqual([`/photos/${REF_A}`, `/photos/${REF_B}`]);
+  });
+
+  it("被别人抢走（taken）：页面照常打开，photoSrcs 是空数组（页面请求与 .data 请求同价）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.saveJobPhotoRefs(job.id, [REF_A, REF_B]);
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-2",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page, dotData] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ photoSrcs: string[]; taken: boolean }>;
+    expect(page.taken).toBe(true);
+    expect(page.photoSrcs).toEqual([]);
+    expect(dotData.photoSrcs).toEqual([]);
+  });
+
+  it("缺 Credential 的 Worker：详情页仍可见，photoSrcs 是空数组（#1492 评论 Q1–Q3：可见口径比照片宽）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.saveJobPhotoRefs(job.id, [REF_A, REF_B]);
+    await workerRouteState.repo!.updateJob({
+      ...job,
+      requiredCredentials: ["electrician"],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ photoSrcs: string[] }>;
+    expect(page.photoSrcs).toEqual([]);
+  });
+
+  it("Job 已取消：页面照常打开（unavailable），photoSrcs 是空数组", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+      status: "cancelled",
+    });
+    await workerRouteState.repo!.saveJobPhotoRefs(job.id, [REF_A, REF_B]);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ photoSrcs: string[]; unavailable: boolean }>;
+    expect(page.unavailable).toBe(true);
+    expect(page.photoSrcs).toEqual([]);
+  });
+
+  it("Grab 后 Job 过期（Assignment 没放弃）：本单 Worker 也不下发照片（#2267 的终局状态口径）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.saveJobPhotoRefs(job.id, [REF_A, REF_B]);
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const stored = await workerRouteState.repo!.getJob(job.id);
+    if (stored === undefined) {
+      throw new Error("getJob failed");
+    }
+    await workerRouteState.repo!.updateJob({ ...stored, status: "expired" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ photoSrcs: string[]; myAssignmentId: string | null }>;
+    expect(page.myAssignmentId).not.toBeNull();
+    expect(page.photoSrcs).toEqual([]);
+  });
+});
+
 describe("/worker/jobs/:jobId action：抢单", () => {
   it("action 的 getJob 同样接 disputes（#426）：getServerDisputes 被调用，抢单照常成功", async () => {
     const { detail, commitLogin } = await loadRoutes();

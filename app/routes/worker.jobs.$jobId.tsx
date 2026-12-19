@@ -32,6 +32,10 @@ import {
   isGrabRejectedError,
   type GrabRejectedCode,
 } from "../core/marketplace";
+import {
+  canViewJobPhoto,
+  workerPhotoAccessFor,
+} from "../core/job-photo-access";
 import { parseExpectedPriceCents } from "../core/expected-price";
 import { minutesUntilOpen } from "../core/open-phase-access";
 import { isBadFaithFlagActive } from "../core/bad-faith-flag";
@@ -151,6 +155,30 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Organization，下发 null。只下发 name，nzbn / gstNumber 不进 loader
   // 数据。直接读 Organization 不违反 conventions 的「不直接读 Job」。
   const organization = await repository.getOrganization(job.requesterId);
+  // Job 发布照片（#2268，#1492 拆 5/6）：详情页的可见口径
+  //（visibleJobAndAssignment）比照片宽（缺 Credential、Favorite
+  // 专属期等的 Worker 打得开详情，#1492 评论 Q1–Q3），照片按
+  // /photos/:ref 同一份 canViewJobPhoto 另判一次（#2267）：判不可见就
+  // 不查 refs、下发空数组（页面整块不渲染，地址不出 loader）。Worker
+  // 分支的放行依据（上面已查的本单 Assignment——getAssignmentForJob
+  // 跳过已放弃的，开放阶段 / Credential / Block 懒查）与 photos.tsx
+  // 共用 workerPhotoAccessFor；成员关系回调与 photos.tsx 同一份，只有
+  // 非 Worker 分支会用到。listJobPhotoRefs 按 position 升序。
+  const isOrgMember = (orgId: string, userId: string): Promise<boolean> =>
+    repository
+      .getOrganizationMember(orgId, userId)
+      .then((m) => m !== undefined);
+  const photoVisible = await canViewJobPhoto(
+    user,
+    job,
+    isOrgMember,
+    workerPhotoAccessFor(repository, job, user, assignment),
+  );
+  const photoSrcs = photoVisible
+    ? (await repository.listJobPhotoRefs(job.id)).map(
+        (ref) => `/photos/${ref}`,
+      )
+    : [];
   const requiredCredentials = (job.requiredCredentials ?? []).map((id) => {
     const names = credentialTypes.find((type) => type.id === id)?.names;
     return {
@@ -211,6 +239,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     organizationName: organization?.name ?? null,
     requiredCredentials,
     requesterFlagged,
+    // Job 发布照片（#2268）：只下发拼好的地址（ref 不另编码，同
+    // Requester 详情页 #2266），不可见 / 没有照片都是空数组。
+    photoSrcs,
   };
 }
 
@@ -328,6 +359,7 @@ export default function WorkerJobDetailPage() {
     requesterRating,
     organizationName,
     requiredCredentials,
+    photoSrcs,
     opensAt,
     grabBlocker,
     missing,
@@ -450,6 +482,26 @@ export default function WorkerJobDetailPage() {
           />
         </div>
       </section>
+      {/* Job 发布照片（#2268）：不是现场证据，不加 PhotoWatermark；不可见
+          或没有照片的单整块不渲染。区块与描述 / 所需资质同级；网格同
+          Requester 详情页（#2266，sm 以上两栏）。 */}
+      {photoSrcs.length > 0 && (
+        <section>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.jobDetail.photosTitle")}
+          </h3>
+          <div className="mt-1 grid gap-2 sm:grid-cols-2">
+            {photoSrcs.map((src, index) => (
+              <img
+                key={src}
+                src={src}
+                alt={`${t(lang, "worker.jobDetail.photoAlt")} ${index + 1}`}
+                className="h-auto w-full"
+              />
+            ))}
+          </div>
+        </section>
+      )}
       {/* 所需 Credential（#501）：Grab 前就列出这张单要求哪些资质；
           列表为空（不要求，含旧 Job）时整块不显示。名称由 loader 按
           界面语言拼好，这里只渲染。 */}
