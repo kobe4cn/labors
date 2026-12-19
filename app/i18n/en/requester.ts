@@ -528,8 +528,7 @@ export default {
     "Cancel this top-up, then change the price again.",
   // #2280：Variation 的补付作废时不能提示重新加价（放弃补付救不回已批准
   // 的 Variation），改为提示 2 小时未付按拒绝处理。
-  "requester.pay.topUp.stale.variation.title":
-    "This top-up is no longer valid",
+  "requester.pay.topUp.stale.variation.title": "This top-up is no longer valid",
   "requester.pay.topUp.stale.variation.body":
-    "If this Variation top-up isn't paid within 2 hours, the variation is treated as rejected.",
+    "This top-up can no longer be paid. A Variation that isn't paid for within 2 hours is treated as rejected.",
 } as const;

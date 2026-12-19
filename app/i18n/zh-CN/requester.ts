@@ -470,7 +470,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 的 Variation），改为提示 2 小时未付按拒绝处理。
   "requester.pay.topUp.stale.variation.title": "这笔补付已失效",
   "requester.pay.topUp.stale.variation.body":
-    "这笔 Variation 补付到 2 小时还没付款，Variation 会按拒绝处理。",
+    "这笔补付已无法付款。Variation 到 2 小时仍未付款的，会按拒绝处理。",
 };
 
 export default zhCN;

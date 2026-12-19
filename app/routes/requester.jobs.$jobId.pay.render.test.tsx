@@ -288,7 +288,7 @@ describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", ()
     // renderToStaticMarkup 把文案里的 ' 转义成 &#x27;，比对前同样转义
     //（写法同 operator.disputes 详情页渲染测试）。
     expect(shown[0]).toContain(
-      "If this Variation top-up isn't paid within 2 hours, the variation is treated as rejected.".replace(
+      "This top-up can no longer be paid. A Variation that isn't paid for within 2 hours is treated as rejected.".replace(
         /'/g,
         "&#x27;",
       ),
@@ -306,7 +306,7 @@ describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", ()
     expect(shown).toHaveLength(1);
     expect(shown[0]).toContain("这笔补付已失效");
     expect(shown[0]).toContain(
-      "这笔 Variation 补付到 2 小时还没付款，Variation 会按拒绝处理。",
+      "这笔补付已无法付款。Variation 到 2 小时仍未付款的，会按拒绝处理。",
     );
     // 锚：上面的提示存在且唯一。旧的「放弃后重新加价」提示不再出现。
     expect(html).not.toContain("请放弃这笔补付后重新加价。");

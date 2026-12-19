@@ -339,14 +339,14 @@ export default function RequesterJobPayPage() {
   // Price Change 的补付作废后重新加价仍然可行，保持原提示。
   const staleKeys =
     data.kind === "topUp" && data.topUpKind === "variation"
-      ? {
+      ? ({
           title: "requester.pay.topUp.stale.variation.title",
           body: "requester.pay.topUp.stale.variation.body",
-        } as const
-      : {
+        } as const)
+      : ({
           title: "requester.pay.topUp.stale.title",
           body: "requester.pay.topUp.stale.body",
-        } as const;
+        } as const);
   let paymentArea: React.ReactNode;
   if (topUpStale) {
     paymentArea = (
