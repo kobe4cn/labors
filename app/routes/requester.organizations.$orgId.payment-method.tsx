@@ -32,6 +32,7 @@ import { GatewayIdempotencyConflictError } from "../core/ports";
 import type { PaymentMethodSummary } from "../core/ports";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
+import { isErrorResponse, thrownDataStatus } from "../thrown-status";
 import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
@@ -83,30 +84,6 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 
 /** action 返回体上的禁止缓存头：clientSecret 是付款要素，不进任何缓存。 */
 const PRIVATE_NO_STORE = { "Cache-Control": "private, no-store" };
-
-/**
- * 已经带着 HTTP 状态的错误：本 action 或命令层抛出的 Response（302 / 403）
- * 与 data() 生成的 DataWithResponseInit（400 / 403 / 409）。状态已定好；
- * 是否原样抛出由 action 的 catch 决定——confirm 的 400 / 403 / 500 自
- * #1923 起按「绑定失败」返回留在本页，其余照旧抛出。
- */
-function isErrorResponse(error: unknown): boolean {
-  return (
-    error instanceof Response ||
-    (typeof error === "object" &&
-      error !== null &&
-      "type" in error &&
-      (error as { type?: unknown }).type === "DataWithResponseInit")
-  );
-}
-
-/** 命令层 data() 抛出的 HTTP 状态；Response 或普通错误不是这个形状，undefined。 */
-function thrownDataStatus(error: unknown): number | undefined {
-  if (isErrorResponse(error) && !(error instanceof Response)) {
-    return (error as { init?: ResponseInit }).init?.status;
-  }
-  return undefined;
-}
 
 export async function action({ request, params }: Route.ActionArgs) {
   // 顺序：同源校验 → 角色门禁 → 读表单。前两步的 302 / 403 直接抛出，

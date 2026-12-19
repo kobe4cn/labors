@@ -29,6 +29,7 @@ import {
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
+import { isErrorResponse, thrownDataStatus } from "../thrown-status";
 import { t } from "../i18n";
 import type { Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
@@ -45,29 +46,6 @@ export type MembersActionData = {
   alreadyMember?: true;
   addFailed?: true;
 };
-
-/**
- * 已经带着 HTTP 状态的错误：本 action 或命令层抛出的 Response（302 / 403）
- * 与 data() 生成的 DataWithResponseInit（400 / 403 / 404 / 409）。写法同
- * requester.organizations.$orgId.payment-method（#1923）。
- */
-function isErrorResponse(error: unknown): boolean {
-  return (
-    error instanceof Response ||
-    (typeof error === "object" &&
-      error !== null &&
-      "type" in error &&
-      (error as { type?: unknown }).type === "DataWithResponseInit")
-  );
-}
-
-/** 命令层 data() 抛出的 HTTP 状态；Response 或普通错误不是这个形状，undefined。 */
-function thrownDataStatus(error: unknown): number | undefined {
-  if (isErrorResponse(error) && !(error instanceof Response)) {
-    return (error as { init?: ResponseInit }).init?.status;
-  }
-  return undefined;
-}
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 顺序：未登录 302 → 非 requester 403 → 命令层校验 orgId 形状并实时查库
