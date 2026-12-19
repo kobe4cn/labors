@@ -91,7 +91,9 @@ test("拆分结案：Requester 裁决卡写明退给自己的金额且 Service F
   await expect(sentence).toContainText(
     "Decision confirmed: the amount was split (refunded to you NZ$48.00, Service Fee not refunded).",
   );
-  await expect(card.getByText("This decision is final.", { exact: true })).toHaveCount(1);
+  await expect(
+    card.getByText("This decision is final.", { exact: true }),
+  ).toHaveCount(1);
   await fullPageScreenshot(page, `${SHOTS}/01-split-verdict-en.png`);
 
   // zh-CN：切语言回到同一详情页（/lang 表单，不算直接导航），断言完切回 en。
@@ -103,7 +105,9 @@ test("拆分结案：Requester 裁决卡写明退给自己的金额且 Service F
     await expect(zhCard.locator("p").first()).toContainText(
       "裁决已确认：按比例拆分（退给你 NZ$48.00，平台服务费不退）。",
     );
-    await expect(zhCard.getByText("裁决为终局", { exact: true })).toHaveCount(1);
+    await expect(zhCard.getByText("裁决为终局", { exact: true })).toHaveCount(
+      1,
+    );
     await fullPageScreenshot(page, `${SHOTS}/02-split-verdict-zh-CN.png`);
   } finally {
     await switchLang(page, "en", detailUrl);
