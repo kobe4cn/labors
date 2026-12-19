@@ -213,6 +213,57 @@ async function seedOrgJob(member: boolean) {
   return { org, job };
 }
 
+/** 造 Organization（requester-1 当 admin）与 requester-2；member 为 false
+ * 时不把 requester-2 加进去（非成员用例）。 */
+async function seedOrgUsers(member = true) {
+  const repo = workerRouteState.repo!;
+  await seedWorkerRouteUsers(repo);
+  await repo.createUser({
+    id: "requester-2",
+    phone: "+64210000009",
+    role: "requester",
+  });
+  const org = await seedOrganization(repo);
+  if (member) {
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+  }
+  return org;
+}
+
+/** Organization 名义的 open Job（Member 的改价 / 取消用例）：走
+ * marketplace 发布（写法同 publishMyJob），发布完成扣款与 SECURED /
+ * FEE 记账——seedOpenJob 直接 saveJob 两者皆缺，改价 / 取消会被
+ * assertSecuredMatchesPrice 拒，不能当正例。 */
+async function seedOrgOpenJob(
+  marketplace: Marketplace,
+  member = true,
+) {
+  const org = await seedOrgUsers(member);
+  const job = await marketplace.publishJob({
+    requesterId: org.id,
+    publishedBy: "requester-1",
+    title: "Garden tidy-up",
+    description: { text: "Mow the lawn", lang: "en" },
+    price: 12000,
+    categoryId: "general-repair",
+    timeWindow: {
+      start: new Date("2027-01-11T20:00:00Z"),
+      end: new Date("2027-01-11T22:00:00Z"),
+    },
+    address: {
+      street: "12 Main Street",
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: "1060",
+    },
+  });
+  return { org, job };
+}
+
 /** 签到定位（#165 原生字段，normalizeGeoFix 校验；FakeClock 是 2027-01-10T08:00Z）。 */
 const CHECK_IN_LOCATION = {
   lat: -36.8485,
@@ -5409,42 +5460,13 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
 
   // 补付权限（#2353，ADR 0010）：详情页按 canPay 决定给按钮还是给提示。
   // Organization 单走 marketplace 发布（seedOpenJob 缺扣款与记账，改价会
-  // 被 assertSecuredMatchesPrice 拒，写法同上面 Member 改价的 seedOrgOpenJob）；
+  // 被 assertSecuredMatchesPrice 拒，所以用文件顶层的 seedOrgOpenJob）；
   // general-repair（5% + 30 分）：加价 $120 → $150，新总额 15000 + 780
   // = 15780（与 payment-limit.test.ts 同一组数）。
   it("Organization 单：admin 与额度足够的 Member canPay true", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const repo = workerRouteState.repo!;
-    await seedWorkerRouteUsers(repo);
-    await repo.createUser({
-      id: "requester-2",
-      phone: "+64210000009",
-      role: "requester",
-    });
-    const org = await seedOrganization(repo);
-    await repo.addOrganizationMember({
-      orgId: org.id,
-      userId: "requester-2",
-      role: "member",
-    });
-    const job = await marketplace.publishJob({
-      requesterId: org.id,
-      publishedBy: "requester-1",
-      title: "Garden tidy-up",
-      description: { text: "Mow the lawn", lang: "en" },
-      price: 12000,
-      categoryId: "general-repair",
-      timeWindow: {
-        start: new Date("2027-01-11T20:00:00Z"),
-        end: new Date("2027-01-11T22:00:00Z"),
-      },
-      address: {
-        street: "12 Main Street",
-        suburb: "Mt Wellington",
-        city: "Auckland",
-        postcode: "1060",
-      },
-    });
+    const { org, job } = await seedOrgOpenJob(marketplace);
     workerRouteState.instantPayment = false;
     const adminCookie = await commitLogin(
       new Request("http://x/"),
@@ -5503,36 +5525,7 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
   it("Organization 单：额度不够或没有额度的 Member canPay false", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const repo = workerRouteState.repo!;
-    await seedWorkerRouteUsers(repo);
-    await repo.createUser({
-      id: "requester-2",
-      phone: "+64210000009",
-      role: "requester",
-    });
-    const org = await seedOrganization(repo);
-    await repo.addOrganizationMember({
-      orgId: org.id,
-      userId: "requester-2",
-      role: "member",
-    });
-    const job = await marketplace.publishJob({
-      requesterId: org.id,
-      publishedBy: "requester-1",
-      title: "Garden tidy-up",
-      description: { text: "Mow the lawn", lang: "en" },
-      price: 12000,
-      categoryId: "general-repair",
-      timeWindow: {
-        start: new Date("2027-01-11T20:00:00Z"),
-        end: new Date("2027-01-11T22:00:00Z"),
-      },
-      address: {
-        street: "12 Main Street",
-        suburb: "Mt Wellington",
-        city: "Auckland",
-        postcode: "1060",
-      },
-    });
+    const { org, job } = await seedOrgOpenJob(marketplace);
     workerRouteState.instantPayment = false;
     const adminCookie = await commitLogin(
       new Request("http://x/"),
@@ -8835,57 +8828,6 @@ describe("/requester/jobs/:jobId markWorker / unmarkWorker：页面过期防护�
  *（归 #740），不在本 describe。
  */
 describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBehalfOf 操作，#767 拆 2+3）", () => {
-  /** 造 Organization（requester-1 当 admin）与 requester-2；member 为 false
-   * 时不把 requester-2 加进去（非成员用例）。 */
-  async function seedOrgUsers(member = true) {
-    const repo = workerRouteState.repo!;
-    await seedWorkerRouteUsers(repo);
-    await repo.createUser({
-      id: "requester-2",
-      phone: "+64210000009",
-      role: "requester",
-    });
-    const org = await seedOrganization(repo);
-    if (member) {
-      await repo.addOrganizationMember({
-        orgId: org.id,
-        userId: "requester-2",
-        role: "member",
-      });
-    }
-    return org;
-  }
-
-  /** Organization 名义的 open Job（Member 的改价 / 取消用例）：走
-   * marketplace 发布（写法同 publishMyJob），发布完成扣款与 SECURED /
-   * FEE 记账——seedOpenJob 直接 saveJob 两者皆缺，改价 / 取消会被
-   * assertSecuredMatchesPrice 拒，不能当正例。 */
-  async function seedOrgOpenJob(
-    marketplace: Marketplace,
-    member = true,
-  ) {
-    const org = await seedOrgUsers(member);
-    const job = await marketplace.publishJob({
-      requesterId: org.id,
-      publishedBy: "requester-1",
-      title: "Garden tidy-up",
-      description: { text: "Mow the lawn", lang: "en" },
-      price: 12000,
-      categoryId: "general-repair",
-      timeWindow: {
-        start: new Date("2027-01-11T20:00:00Z"),
-        end: new Date("2027-01-11T22:00:00Z"),
-      },
-      address: {
-        street: "12 Main Street",
-        suburb: "Mt Wellington",
-        city: "Auckland",
-        postcode: "1060",
-      },
-    });
-    return { org, job };
-  }
-
   /** Member（requester-2）的会话 cookie（commitLogin 从 loadRoutes 解构）。 */
   async function memberCookie(
     commitLogin: (
