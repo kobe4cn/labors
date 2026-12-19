@@ -1212,7 +1212,7 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支的 Job 状态
     }
   });
 
-  it.each(["open", "expired", "completed", "pendingPayment"] as const)(
+  it.each(["open", "expired", "pendingPayment", "paymentFailed"] as const)(
     "Job 状态为 %s 时 pending 的 Variation Top-up 也 404：门禁只放行 grabbed（#2186 代理验收）",
     async (status) => {
       const { pay, commitLogin } = await loadPayRoute();
