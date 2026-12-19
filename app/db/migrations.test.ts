@@ -461,3 +461,53 @@ describe("迁移白名单只放行 0085 的那一句 DROP CONSTRAINT（#2342 决
     expect(sql).toContain("gateway_refund_voids is append-only");
   });
 });
+
+describe("迁移白名单只放行 0086 的那一句 DROP CONSTRAINT（#2343）", () => {
+  const whitelistedSql = [
+    'ALTER TABLE "gateway_refund_parts" ADD COLUMN "voided_at" timestamp with time zone;--> statement-breakpoint',
+    'CREATE UNIQUE INDEX "gateway_refund_parts_active_unique" ON "gateway_refund_parts" USING btree ("ledger_entry_id","payment_intent_id") WHERE voided_at is null;--> statement-breakpoint',
+    'ALTER TABLE "gateway_refund_parts" DROP CONSTRAINT "gateway_refund_parts_ledger_entry_id_payment_intent_id_pk";',
+  ].join("\n");
+
+  it("白名单句子在 0086_ 文件里放行（先建部分唯一索引后删复合主键）", () => {
+    expect(forbiddenIn("0086_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（0085_ 的 DROP CONSTRAINT 白名单不串用）", () => {
+    for (const file of ["0087_next_one.sql", "0085_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("换一个约束名、改大小写或加 IF EXISTS 都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace("payment_intent_id_pk", "payment_intent_id_fkey"),
+      whitelistedSql.replace("DROP CONSTRAINT", "DROP constraint"),
+      whitelistedSql.replace(
+        "DROP CONSTRAINT",
+        "DROP CONSTRAINT IF EXISTS",
+      ),
+    ]) {
+      expect(forbiddenIn("0086_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("真实的 0086 迁移依赖白名单，且先建部分唯一索引后删复合主键", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0086_"));
+    expect(files, "drizzle/ 下应有且只有一个 0086_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(0);
+    // 先加列、接上替代约束（部分唯一索引），最后拆旧主键
+    const addColumn = sql.indexOf('ADD COLUMN "voided_at"');
+    const create = sql.indexOf('CREATE UNIQUE INDEX "gateway_refund_parts_active_unique"');
+    const drop = sql.indexOf(
+      'DROP CONSTRAINT "gateway_refund_parts_ledger_entry_id_payment_intent_id_pk"',
+    );
+    expect(addColumn).toBeGreaterThan(-1);
+    expect(addColumn).toBeLessThan(create);
+    expect(create).toBeLessThan(drop);
+  });
+});
