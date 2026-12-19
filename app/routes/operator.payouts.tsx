@@ -668,32 +668,45 @@ export function PayoutDrawerLines({
   totals: PayoutLineTotals | null;
   lang: Lang;
 }) {
+  // 1280 宽下抽屉（w-96）放不下四列：单元格一律不折行，溢出交给 DataTable
+  // 自己的 overflow-auto 容器在抽屉内横滚（#2258 问题 3 选 A）。只包内容
+  // 的 span，不给 td 加类——DataTable 的 td 全站共用。
   const columns: DataTableColumn<PayoutRowLine>[] = [
     {
       key: "workerName",
       header: t(lang, "operator.payouts.drawer.column.worker"),
-      render: (line) => line.workerName,
+      render: (line) => <span className="whitespace-nowrap">{line.workerName}</span>,
     },
     {
       key: "amount",
       header: t(lang, "operator.payouts.drawer.column.paid"),
       align: "right",
-      render: (line) => <Money cents={line.amount} lang={lang} />,
+      render: (line) => (
+        <span className="whitespace-nowrap">
+          <Money cents={line.amount} lang={lang} />
+        </span>
+      ),
     },
     {
       key: "recovered",
       header: t(lang, "operator.payouts.drawer.column.recovered"),
       align: "right",
-      render: (line) =>
-        line.recovered === null ? "—" : <Money cents={line.recovered} lang={lang} />,
+      render: (line) => (
+        <span className="whitespace-nowrap">
+          {line.recovered === null ? "—" : <Money cents={line.recovered} lang={lang} />}
+        </span>
+      ),
     },
     {
       key: "status",
       header: t(lang, "operator.payouts.lineStatus.header"),
-      render: (line) =>
-        line.status === undefined
-          ? "—"
-          : t(lang, `operator.payouts.lineStatus.${line.status}`),
+      render: (line) => (
+        <span className="whitespace-nowrap">
+          {line.status === undefined
+            ? "—"
+            : t(lang, `operator.payouts.lineStatus.${line.status}`)}
+        </span>
+      ),
     },
   ];
   return (
