@@ -845,19 +845,30 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
 核对，对不上账时打的告警，落 scheduler 组（派发规则在调度进程跑）：
 
 ```
-[ops-alert] refund-reconcile-mismatch ledgerEntryId=<entryId> paymentIntentId=<paymentIntentId>
+[ops-alert] refund-reconcile-mismatch ledgerEntryId=<entryId> paymentIntentId=<shortfallPaymentIntentId> sourcePaymentIntentId=<sourcePaymentIntentId> ownRefundFound=<yes|no>
 ```
 
-- **字段**：只有分录与 PaymentIntent 两个 id，金额、错误信息不进日志，
-  靠 id 查库对账。
+- **字段**（按这个顺序输出，金额、错误信息不进日志，靠 id 查库对账）：
+  - `ledgerEntryId`：被终止的分录。
+  - `paymentIntentId`：差额记录挂的 PI（`gateway_refund_shortfalls.payment_intent_id`）。
+    原路径就是核对的那笔；拆分路径照 #2088 挂**首次付款的 PI**，即使出
+    问题的是 Top-up 来源；Job 没有首次付款来源时退回挂出问题的来源 PI。
+  - `sourcePaymentIntentId`：本次核对、对不上的那笔 PI（出问题的来源），
+    两条路径都带；原路径和 `paymentIntentId` 相同。
+  - `ownRefundFound`：只是标志、不带金额。网关上这笔来源 PI 已有
+    `metadata.ledgerEntryId` 等于本分录、状态为 succeeded / pending 的
+    退款时是 `yes`——规则自己的退款已经发出去过，**不要按差额再退一遍**；
+    `no` 表示网关上没有本分录自家的有效退款。
 - **系统已经做了的**：写了一条差额记录把这条分录终止——`refunded_amount`
   原路径是 0，拆分路径是这条分录之前各来源已退的合计（之前的 parts 加
   本轮已退的来源）。下一轮不再派发，告警对同一分录只打一次（例外：拆分
   路径 `refunded_amount` 大于 0 时差额记录写不成不会抛错，分录没进已处
   理集合，告警每轮重复打，见下面「幂等键过期后重放」一节）；同一
-  PaymentIntent 本轮剩下的分录按 uncertain 打「refund deferred」跳过。核对的三种结果
+  来源 PaymentIntent（`sourcePaymentIntentId`）本轮剩下的分录按 uncertain
+  打「refund deferred」跳过；差额挂在首次付款 PI 上不影响本轮退到首次付款
+  的其他分录。「refund capped」日志里的 PI 是差额挂的那笔。核对的三种结果
   （一致自动补落、核对故障退回兜底）见下面「幂等键过期后重放」一节。
-- **第一步处理**：拿告警里的 `paymentIntentId` 在 Stripe 后台逐笔看退款，
+- **第一步处理**：拿告警里的 `sourcePaymentIntentId` 在 Stripe 后台逐笔看退款，
   和 `gateway_refunds`、`gateway_refund_parts`（查询见
   `refund succeeded but record failed` 一节）加 `gateway_refund_events`
   对照：有 `metadata.ledgerEntryId` 等于告警里 entry 的退款缺记录的，
@@ -1278,16 +1289,20 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
   退款）：写一条差额记录终止这条分录（下一轮不再派发），并打下面的
   告警。差额记录的 `refunded_amount`：原路径是 0；拆分路径是这条分录
   之前各来源已退的合计（之前的 parts 加本轮已退的来源），和拆分路径
-  其他差额同口径。
+  其他差额同口径。差额记录挂的 PI：原路径是核对的那笔；拆分路径照
+  #2088 挂首次付款的 PI（出问题的是 Top-up 来源也一样，Job 没有首次
+  付款来源时退回挂出问题的来源 PI），出问题的来源 PI 由告警的
+  `sourcePaymentIntentId` 带出，本轮 uncertain 也挡在它上面。
 - **核对本身抛错**（网关故障、`refunded_amount` 为 0 的差额记录没
   写成）：退回 `refund dispatch failed` 的兜底、标记 uncertain，下一轮
   重试，不当成已核对完。
 
-告警一行，只有分录与 PaymentIntent 两个 id（金额、错误信息不进日志，
-靠 id 查库对账）：
+告警一行，只有分录 id、差额挂的 PI、出问题的来源 PI 和一个
+`ownRefundFound` 标志（金额、错误信息不进日志，靠 id 查库对账；字段说明
+见上面「告警 `[ops-alert] refund-reconcile-mismatch`」一节）：
 
 ```
-[ops-alert] refund-reconcile-mismatch ledgerEntryId=<entryId> paymentIntentId=<paymentIntentId>
+[ops-alert] refund-reconcile-mismatch ledgerEntryId=<entryId> paymentIntentId=<shortfallPaymentIntentId> sourcePaymentIntentId=<sourcePaymentIntentId> ownRefundFound=<yes|no>
 ```
 
 - **之后的行为**：同一分录只打一次——差额记录写成后分录就进了已处理
@@ -1297,12 +1312,13 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
   下一轮重放撞同一个错再核对一次、告警**每轮重复打**，直到差额记录写成
   （和拆分路径其他差额「写不成就每轮告警一次」同一口径）。
 - **处理**：
-  1. 拿告警里的 `paymentIntentId` 在 Stripe 后台逐笔看退款，和
+  1. 拿告警里的 `sourcePaymentIntentId` 在 Stripe 后台逐笔看退款，和
      `gateway_refunds`、`gateway_refund_parts` 对照（查询见
      `refund succeeded but record failed` 一节，拆分的把表名换成
      `gateway_refund_parts` 再查一遍），加上 `gateway_refund_events`
      （webhook 收到的表外退款）。
-  2. Stripe 上有一笔 `metadata.ledgerEntryId` 等于告警里 entry 的退款、
+  2. Stripe 上有一笔 `metadata.ledgerEntryId` 等于告警里 entry 的退款
+     （有效状态的这种退款就是告警 `ownRefundFound=yes`）、
      表里却没有记录：这是规则第一次退的那笔、记录一直没落上（差额记录
      按「这一笔没退」终止了，其实钱已退：原路径差额记录里的
      `refunded_amount` 是 0；拆分路径是这条分录之前各来源已退的合计，
@@ -1311,13 +1327,14 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
      退款」入口不收（待登记列表只列 `gateway_refunds`、
      `gateway_refund_parts`、`gateway_refund_shortfalls` 三张表都还没有
      记录的分录），只能直接写库：整单退的补 `gateway_refunds`，`amount`
-     （单位是分）和 `reference` 照 Stripe 上那笔退款填：
+     （单位是分）和 `reference` 照 Stripe 上那笔退款填，`payment_intent_id`
+     填告警的 `sourcePaymentIntentId`（原路径和 `paymentIntentId` 相同）：
 
      ```sql
      INSERT INTO gateway_refunds
        (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
      VALUES
-       ('<entryId>', '<jobId>', '<paymentIntentId>', <amount>, '<Stripe 退款 id>', now());
+       ('<entryId>', '<jobId>', '<sourcePaymentIntentId>', <amount>, '<Stripe 退款 id>', now());
      ```
 
      部分来源的补 `gateway_refund_parts`（SQL 见
