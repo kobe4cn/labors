@@ -665,6 +665,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-stripe-webhook-signature-invalid` | webhook 签名验证失败（阈值 10，零星几行多半是扫描器） | [小节](#告警-ops-alert-stripe-webhook-signature-invalid)：持续出现时核对 `STRIPE_WEBHOOK_SECRET` | `infra/monitoring.tf` |
 | `…-ops-alert-topup-intent-mismatch` | 带 `topUpId` 的到账在库里查不到 Top-up 或 PI 为空 / 对不上，钱没自动退 | [小节](#告警-ops-alert-topup-intent-mismatch)：按 `topUpId` / `intentId` 对照 Stripe 后台与 `top_ups` 表，人工决定是否退款 | `infra/monitoring.tf` |
 | `…-ops-alert-topup-refund-error` | Top-up 到账不能生效时的自动全额退款抛错 | [小节](#告警-ops-alert-topup-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
+| `…-ops-alert-variation-topup-cancel-failed` | Variation 超时被拒后取消 / 作废它名下待补付 Top-up 时抛错，Top-up 留 pending | [小节](#告警-ops-alert-variation-topup-cancel-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消 | `infra/monitoring.tf` |
 | `alb-5xx-ratio` | 5xx 占请求量比例连续 2 轮超阈值 | [小节](#告警-alb-5xx-ratio)：先区分 ELB 5xx（入口层）与 target 5xx（应用报错） | `infra/monitoring-alb.tf` |
 | `alb-unhealthy-hosts` | 有 target 连续 5 分钟不健康 | [小节](#告警-alb-unhealthy-hosts)：先查库与 Web 日志里的 `[healthz]` 失败行 | `infra/monitoring-alb.tf` |
 | `alb-no-healthy-hosts` | 健康 target 少于 1，整站请求会 5xx | [小节](#告警-alb-no-healthy-hosts)：查库、ECS 服务事件，必要时回滚最近部署 | `infra/monitoring-alb.tf` |
@@ -828,6 +829,18 @@ webhook 回 500，Stripe 会重投、修好前每轮重试。重投时自动再�
 原因——告警行不带 PaymentIntent id，先按 `topUpId` 在 Top-up 记录里查到
 `payment_intent_id`，Stripe 侧的错误再到后台查这个 PaymentIntent 的请求日志，修好后靠
 重投自愈；同一条 topUpId 连续多轮出现才需要人工介入。
+
+### 告警 `[ops-alert] variation-topup-cancel-failed`
+
+Variation 超时被拒后（#2278），推进时间顺带取消它名下待补付的 Top-up：
+有 PaymentIntent 的先向网关取消再作废，没有的直接作废。这一步对某张
+Top-up 抛错时打这条告警（取消在推进时间里做，多半落 scheduler 组），
+不影响整轮推进；告警带 `topUpId`、有 PI 时带 `intentId`，`error=` 只是
+错误类名。这张 Top-up 留在 pending：PI 状态未知，晚到的钱仍会由
+confirmTopUp 全额退回，不会让被拒的 Variation 生效。第一步处理：按
+`intentId` 到 Stripe 后台看这笔 PI——还没扣款就在后台手动取消，再按
+`topUpId` 把 `top_ups` 记录作废；已扣款的等到账后的自动退款（失败会另报
+`topup-refund-error`）。没带 `intentId` 的是作废本身失败，先查数据库。
 
 ### 告警 `[ops-alert] refund-failed`
 
