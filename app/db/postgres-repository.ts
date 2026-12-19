@@ -93,6 +93,7 @@ import {
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
+  refundEntrySource,
   TopUpPaymentIntentConflictError,
 } from "../core/ports";
 import {
@@ -112,7 +113,7 @@ import {
   encryptBankAccountNumber,
 } from "../worker/bank-account-crypto.server";
 import { maskNzBankAccount } from "../worker/bank-account";
-import { JOB_OPENED_CHANNEL } from "./job-events";
+import { notifyJobListChanged } from "./job-events";
 import * as schema from "./schema";
 
 /**
@@ -1413,7 +1414,7 @@ export class PostgresRepository implements Repository {
       return assignmentFromRow(rows[0]);
     });
     if (claimed !== undefined) {
-      await this.notifyJobListChanged(jobId);
+      await notifyJobListChanged(this.pool, jobId);
     }
     return claimed;
   }
@@ -1454,7 +1455,7 @@ export class PostgresRepository implements Repository {
       moved !== undefined &&
       (moved.status !== expected.status || moved.price !== expected.price)
     ) {
-      await this.notifyJobListChanged(next.id);
+      await notifyJobListChanged(this.pool, next.id);
     }
     return moved;
   }
@@ -1654,7 +1655,7 @@ export class PostgresRepository implements Repository {
     // NOTIFY 在事务提交之后才发（#1107）：failed 落成 paymentFailed
     // 不是 open 不发；事务回滚（抛错）时也收不到。
     if (settled && outcome === "succeeded") {
-      await this.notifyJobListChanged(jobId);
+      await notifyJobListChanged(this.pool, jobId);
     }
     return settled;
   }
@@ -1704,7 +1705,7 @@ export class PostgresRepository implements Repository {
     });
     // NOTIFY 在事务提交之后才发（#1107）；恢复失败（0 行或回滚）不发。
     if (recovered) {
-      await this.notifyJobListChanged(jobId);
+      await notifyJobListChanged(this.pool, jobId);
     }
     return recovered;
   }
@@ -2117,7 +2118,7 @@ export class PostgresRepository implements Repository {
     // 涨价成功就是改价成功（价格真的变了，#2191）：提交后发 NOTIFY；
     // 条件没够着、记账失败回滚（changed 为 undefined 或抛错）不发。
     if (changed !== undefined && changed.price !== expected.price) {
-      await this.notifyJobListChanged(changed.id);
+      await notifyJobListChanged(this.pool, changed.id);
     }
     return changed;
   }
@@ -2332,30 +2333,9 @@ export class PostgresRepository implements Repository {
     // 的转移，#1153 之后 jobTo 还可能是 expired / cancelled，这两种
     // 不发；条件不符回滚（moved 为 undefined）更不发。
     if (moved !== undefined && jobTo === "open") {
-      await this.notifyJobListChanged(next.jobId);
+      await notifyJobListChanged(this.pool, next.jobId);
     }
     return moved;
-  }
-
-  /**
-   * 抢单列表变化时的 NOTIFY（#1107、#2191）：Job 进入 open、被 Grab、
-   * 取消 / 过期下架、改价都发。channel 与 payload（jobId）见
-   * ./job-events。只在事务提交之后由调用方触发：选提交后用独立的 pool
-   * 连接发、不放进业务事务（#1107 的 decided 评论）——pg_notify 一出错
-   * 会中止整个付款事务，还得再包 savepoint。通知只是 #1108 SSE 与调度
-   * 进程的变化信号，发不出去不能影响业务方法的结果，失败只记 jobId
-   * 和错误名，不带其他内容。
-   */
-  private async notifyJobListChanged(jobId: string): Promise<void> {
-    try {
-      await this.pool.query("select pg_notify($1, $2)", [
-        JOB_OPENED_CHANNEL,
-        jobId,
-      ]);
-    } catch (error) {
-      const name = error instanceof Error ? error.name : "unknown";
-      console.error(`notify job_opened failed (jobId=${jobId}): ${name}`);
-    }
   }
 
   /**
@@ -3239,6 +3219,7 @@ export class PostgresRepository implements Repository {
         amount: entries.amount,
         at: entries.at,
         memo: entries.memo,
+        fromAccount: entries.fromAccount,
       })
       .from(entries)
       .where(
@@ -3252,7 +3233,15 @@ export class PostgresRepository implements Repository {
         ),
       )
       .orderBy(entries.seq);
-    return rows;
+    // source 按 from 账户判定（where 已把 fromAccount 限到 SECURED:% / FEE），
+    // 映射与内存实现共用 refundEntrySource。
+    return rows.map((row) => ({
+      id: row.id,
+      amount: row.amount,
+      at: row.at,
+      memo: row.memo,
+      source: refundEntrySource(row.fromAccount),
+    }));
   }
 
   async recordRecoveryAction(

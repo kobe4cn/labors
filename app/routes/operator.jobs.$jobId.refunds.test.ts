@@ -409,9 +409,10 @@ describe("/operator/jobs/:jobId/refunds loader：财务门禁", () => {
 });
 
 describe("/operator/jobs/:jobId/refunds loader：待登记分录列表", () => {
-  // #2139：整单退款是两条分录（工单价格 + 平台服务费），每条都要带 memo
-  // 与金额显示出来，财务在 Stripe 后台按分录逐条退。
-  it("工单价格与平台服务费两条分录都列出：id、memo、金额、时间都下发", async () => {
+  // #2139：整单退款是两条分录（工单价格 + 平台服务费），每条都要带来源
+  // 标签与金额显示出来，财务在 Stripe 后台按分录逐条退。#2196：下发
+  // source（按 from 账户判定），不再下发 memo 原文。
+  it("工单价格与平台服务费两条分录都列出：id、source、金额、时间都下发，不下发 memo", async () => {
     const { route } = await loadRoutes();
     const { jobId } = await setupPaidJob();
     const secured = await appendRefundEntry(jobId);
@@ -424,16 +425,17 @@ describe("/operator/jobs/:jobId/refunds loader：待登记分录列表", () => {
 
     const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
 
+    // toEqual 整对象比对：多出 memo 键（或别的键）都会失败。
     expect(data.entries).toEqual([
       {
         id: secured.id,
-        memo: "Refund Secured Amount",
+        source: "jobPrice",
         amount: 10_000,
         at: formatDateTime(NOW, "en"),
       },
       {
         id: fee.id,
-        memo: "Refund Service Fee",
+        source: "serviceFee",
         amount: 1_100,
         at: formatDateTime(NOW, "en"),
       },
@@ -459,7 +461,7 @@ describe("/operator/jobs/:jobId/refunds loader：待登记分录列表", () => {
     const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
 
     expect(data.entries).toHaveLength(1);
-    expect(data.entries[0]!.memo).toBe("Refund Secured Amount");
+    expect(data.entries[0]!.source).toBe("jobPrice");
   });
 });
 

@@ -915,10 +915,61 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(section).not.toContain("约 ");
   });
 
-  it("Assignment 状态徽章按状态渲染（disputed）", () => {
+  /** 页首 Assignment 状态徽章：紧跟在 assignmentId 小字前的那个
+   *  span.rounded-full（Bad-faith 区块另有自己的胶囊，不能混进来）。 */
+  function statusBadges(html: string, assignmentId: string): string[] {
+    const pattern = new RegExp(
+      `<span class="[^"]*rounded-full[^"]*">(?:(?!<span)[\\s\\S])*?</span><span class="text-xs text-muted-foreground">${assignmentId}</span>`,
+      "g",
+    );
+    return html.match(pattern) ?? [];
+  }
+
+  function badgeText(badge: string): string {
+    return badge
+      .replace(/<span class="text-xs[\s\S]*$/, "")
+      .replace(/<[^>]+>/g, "");
+  }
+
+  it("已结案（ruling.status 为 resolved，Assignment 仍是 disputed）：状态徽章显示 Resolved、neutral 底（bg-muted）（#2165）", () => {
+    expect(FULL.status).toBe("disputed");
+    expect(FULL.ruling.status).toBe("resolved");
     const html = renderPage(FULL);
 
-    expect(html.match(/>In dispute</g)).toHaveLength(1);
+    const badge = statusBadges(html, FULL.assignmentId);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("Resolved");
+    expect(badge[0]).toContain("bg-muted");
+  });
+
+  it("已结案（zh-CN）：状态徽章显示「已结案」（#2165）", () => {
+    const data = { ...FULL, lang: "zh-CN" as const };
+    const html = renderPage(data);
+
+    const badge = statusBadges(html, data.assignmentId);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("已结案");
+    expect(badge[0]).toContain("bg-muted");
+  });
+
+  it("待财务确认（pendingFinance）：状态徽章仍显示 In dispute（#2165）", () => {
+    const data = pendingFinanceData("en", true);
+    const html = renderPage(data);
+
+    const badge = statusBadges(html, data.assignmentId);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("In dispute");
+    expect(badge[0]).not.toContain("bg-muted");
+  });
+
+  it("可提交裁决（未裁决）：状态徽章仍显示 In dispute（#2165）", () => {
+    const data = submittableData("en");
+    const html = renderPage(data);
+
+    const badge = statusBadges(html, data.assignmentId);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("In dispute");
+    expect(badge[0]).not.toContain("bg-muted");
   });
 });
 
@@ -1512,7 +1563,7 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
 
   it("勾选了但没填理由（400 回填）：理由框就近报错且 aria-invalid，勾选保持", () => {
     const html = renderPage(submittableData("en"), {
-      error: "badFaithReasonRequired",
+      error: "required",
       echo: {
         intent: "refundRequester",
         workerPercent: "",
@@ -1521,15 +1572,40 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
     });
     const section = sectionOf(html, "Ruling status");
 
-    expect(section).toContain("Enter the reason for the bad-faith flag.");
-    expect(section).toMatch(/<textarea[^>]*name="badFaithReason"/);
+    expect(section).toContain("Enter a reason for the bad-faith flag.");
+    // 单行 Input（#2175），不是 textarea。
+    expect(section).toMatch(/<input[^>]*name="badFaithReason"/);
+    expect(section).not.toMatch(/<textarea[^>]*name="badFaithReason"/);
     expect(section.split('aria-invalid="true"').length - 1).toBe(1);
     expect(section).toMatch(
       /<input type="checkbox"[^>]*name="badFaith"[^>]*checked=""/,
     );
   });
 
-  it("理由不合法（400 回填）：报字符或过长错误，勾选保持", () => {
+  it.each([
+    [
+      "invalidCharacters",
+      "The reason can't contain control characters such as tabs or line breaks.",
+    ],
+    ["tooLong", "The reason must be 500 characters or fewer."],
+  ] as const)(
+    "理由不合法（%s，400 回填）：报对应错误码的就近文案，勾选保持",
+    (error, message) => {
+      const html = renderPage(submittableData("en"), {
+        error,
+        echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+      });
+      const section = sectionOf(html, "Ruling status");
+
+      // renderToStaticMarkup 把文案里的 ' 转义成 &#x27;，比对前同样转义。
+      expect(section).toContain(message.replace(/'/g, "&#x27;"));
+      expect(section).toMatch(
+        /<input type="checkbox"[^>]*name="badFaith"[^>]*checked=""/,
+      );
+    },
+  );
+
+  it("core 兜底键 badFaithReasonInvalid（走不到的路径）：仍回笼统文案，勾选保持", () => {
     const html = renderPage(submittableData("en"), {
       error: "badFaithReasonInvalid",
       echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
@@ -1544,9 +1620,9 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
     );
   });
 
-  it("zh-CN：勾选框、理由框与两条错误文案按译名出现", () => {
+  it("zh-CN：勾选框、理由框与各错误码文案按译名出现", () => {
     const required = renderPage(submittableData("zh-CN"), {
-      error: "badFaithReasonRequired",
+      error: "required",
       echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
     });
     const requiredSection = sectionOf(required, "裁决状态");
@@ -1558,13 +1634,27 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
     expect(requiredSection).toContain(
       "纯文本，最多 500 字，不能含制表符或换行。",
     );
-    expect(requiredSection).toContain("勾选了恶意发起就必须填写理由。");
+    expect(requiredSection).toContain("请填写恶意发起理由。");
 
-    const invalid = renderPage(submittableData("zh-CN"), {
+    const invalidCharacters = renderPage(submittableData("zh-CN"), {
+      error: "invalidCharacters",
+      echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+    });
+    expect(sectionOf(invalidCharacters, "裁决状态")).toContain(
+      "理由不能包含制表符、换行等控制字符。",
+    );
+
+    const tooLong = renderPage(submittableData("zh-CN"), {
+      error: "tooLong",
+      echo: { intent: "payWorker", workerPercent: "", badFaithChecked: true },
+    });
+    expect(sectionOf(tooLong, "裁决状态")).toContain("理由不能超过 500 字。");
+
+    const fallback = renderPage(submittableData("zh-CN"), {
       error: "badFaithReasonInvalid",
       echo: { intent: "split", workerPercent: "30", badFaithChecked: true },
     });
-    expect(sectionOf(invalid, "裁决状态")).toContain(
+    expect(sectionOf(fallback, "裁决状态")).toContain(
       "理由包含不允许的字符或过长。",
     );
   });

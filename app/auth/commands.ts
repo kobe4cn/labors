@@ -612,6 +612,14 @@ export interface Commands {
   /** Organization 管理员解绑付款方式（#1243，ADR 0010）。拒绝条件同上。 */
   removeOrganizationPaymentMethod(orgId: string): Promise<void>;
   /**
+   * Requester 列出本人所属的 Organization 及本人角色（#2177）：只看
+   * 会话用户自己的成员关系，没有参数可越权；非 requester、门面没接
+   * Organizations 一律 403。
+   */
+  listMyOrganizations(): Promise<
+    { orgId: string; name: string; role: "admin" | "member" }[]
+  >;
+  /**
    * Member（含管理员）列出 Organization 名下的全部 Job——所有 Member
    * 发布的，不含个人名义发布的（#186，ADR 0007：列表对全体 Member 可
    * 见，成员关系每次实时查）。
@@ -2266,6 +2274,10 @@ export function commandsFor(
       } catch (error) {
         throw organizationErrorResponse(error);
       }
+    },
+    async listMyOrganizations() {
+      denyIfNot("requester");
+      return denyIfNoOrganizations().listMyOrganizations(user.id);
     },
     async listOrganizationJobs(orgId) {
       // 顺序同其他组织命令：先角色、再成员关系（orgIdIfMember 实时查库，

@@ -90,3 +90,32 @@ export async function stubRefundRequests(): Promise<StubRefundRequest[]> {
       };
     });
 }
+
+/**
+ * 往桩里登记一笔 Stripe 退款（控制路由 POST /__stub/stripe-refunds，
+ * #2197）：服务进程的 getRefund（运营端「登记网关外退款」按退款号核对）
+ * 查这个退款号时会得到这笔退款。登记请求本身不计入桩的请求记录。
+ */
+export async function registerStubRefund(refund: {
+  /** Stripe 退款号（re_ 开头），要本场唯一（全平台一个退款号只能登记一次）。 */
+  id: string;
+  /** 退款所在的 PaymentIntent，要等于这张 Job 首次付款的。 */
+  paymentIntent: string;
+  /** 退款金额（分），要等于分录金额。 */
+  amount: number;
+  status: string;
+}): Promise<void> {
+  const response = await fetch(`${stubUrl}/__stub/stripe-refunds`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: refund.id,
+      payment_intent: refund.paymentIntent,
+      amount: refund.amount,
+      status: refund.status,
+    }),
+  });
+  if (response.status !== 200) {
+    throw new Error(`外部服务桩登记退款失败：HTTP ${response.status}`);
+  }
+}

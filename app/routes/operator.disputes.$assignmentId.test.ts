@@ -35,6 +35,8 @@ import {
   nonAsciiLookalikes,
   slashBackslash,
 } from "../test/malicious-inputs";
+import { badFaithReasonErrorKey } from "../operator/bad-faith-reason";
+import type { TextErrorCode } from "../form-text";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -2574,7 +2576,7 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
     });
   });
 
-  it("勾选但没填理由：400 badFaithReasonRequired，回填勾选与裁决选项，裁决与事件都不写", async () => {
+  it("勾选但没填理由：400 required，回填勾选与裁决选项，裁决与事件都不写", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
     const cookie = await generalCookie();
@@ -2590,7 +2592,7 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
 
     expect((result as { init?: ResponseInit }).init?.status).toBe(400);
     expect((result as { data?: { error?: string } }).data?.error).toBe(
-      "badFaithReasonRequired",
+      "required",
     );
     // 回填：勾选状态与裁决选项都保留。
     expect(
@@ -2607,23 +2609,16 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
   });
 
   it.each([
-    // 只有空白在路由层就按 required 挡下（parseFreeText 先剥不可见字符
-    // 再 trim 判空）；TAB / LF / CR 是 parseFreeText 留下、由 core 拒的
-    // 一类，走的是 DisputeVerdictError 的映射。
-    ["只有空白", " \t ", "badFaithReasonRequired"],
-    ["超过 500 字符", "x".repeat(501), "badFaithReasonInvalid"],
-    ["含 NUL", "dodges\u0000payment", "badFaithReasonInvalid"],
-    ["含 DEL", "dodges\u007fpayment", "badFaithReasonInvalid"],
-    [
-      "含 TAB（路由层放行、core 拒）",
-      "dodges\tpayment",
-      "badFaithReasonInvalid",
-    ],
-    [
-      "含 LF / CR（路由层放行、core 拒）",
-      "dodges\npayment\r",
-      "badFaithReasonInvalid",
-    ],
+    // 全部在路由层按错误码拒下（#2175，parseStrictText 先剥不可见字符
+    // 再 trim 判空，单行文本连 TAB / LF / CR 一起拒），不再交给 core
+    // 兜底回笼统提示。
+    ["只有空白", " \t ", "required"],
+    ["超过 500 字符", "x".repeat(501), "tooLong"],
+    ["含 NUL", "dodges\u0000payment", "invalidCharacters"],
+    ["含 DEL", "dodges\u007fpayment", "invalidCharacters"],
+    ["含 TAB（夹在中间）", "dodges\tpayment", "invalidCharacters"],
+    ["含 LF（夹在中间）", "dodges\npayment", "invalidCharacters"],
+    ["含 CR（夹在中间）", "dodges\rpayment", "invalidCharacters"],
   ])(
     "勾选但理由不合法（%s）：400 %s，裁决与事件都不写",
     async (_label, reason, expectedError) => {
@@ -2646,8 +2641,14 @@ describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发�
       );
 
       expect((result as { init?: ResponseInit }).init?.status).toBe(400);
-      expect((result as { data?: { error?: string } }).data?.error).toBe(
-        expectedError,
+      const returnedError = (result as { data?: { error?: string } }).data
+        ?.error;
+      expect(returnedError).toBe(expectedError);
+      // 断言的是路由层的具体文案键（三个错误码共用的那组），不是
+      // badFaithReasonInvalid 的笼统文案：去掉路由层检查后 TAB / LF /
+      // CR 由 core 兜底回旧键，这条会红。
+      expect(badFaithReasonErrorKey(returnedError as TextErrorCode)).toBe(
+        `operator.disputeEvidence.badFaithReason.error.${expectedError}`,
       );
       expect(
         (result as { data?: { echo?: Record<string, unknown> } }).data?.echo,
