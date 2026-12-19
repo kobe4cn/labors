@@ -17,7 +17,7 @@ import {
   getServerOrganizations,
 } from "../core/marketplace.server";
 import type { AssignmentStatus, JobStatus } from "../core/ports";
-import { t, type Lang } from "../i18n";
+import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { DataTable, type DataTableColumn } from "../ui/data-table";

@@ -17,7 +17,6 @@ import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { JobStatus, OperatorPermission } from "../core/ports";
-import type { Lang } from "../i18n";
 import { allMaliciousStrings } from "../test/malicious-inputs";
 import {
   catchThrown,
