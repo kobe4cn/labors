@@ -6115,9 +6115,7 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
       expect(moved?.status).toBe("withdrawn");
       expect((await repo.getJob(job.id))?.status).toBe("open");
       // 两条都是 job.id：#2191 起 Grab 成功也发一条，回到 open 再发一条
-      await vi.waitFor(() =>
-        expect(listener.jobIds).toEqual([job.id, job.id]),
-      );
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id, job.id]));
     } finally {
       await listener.stop();
     }
@@ -6489,11 +6487,11 @@ describePg("抢单列表变化的 NOTIFY（#2191）", () => {
       // 改价（status 不变、价格变了，业务侧降价 app/core/marketplace/jobs.ts）
       const changedJob = await repo.saveJob(openJob("降价通知"));
       const changed = await repo.transitionOpenJobWithEntries(
-        { ...changedJob, price: (changedJob.price) - 1_000 },
+        { ...changedJob, price: changedJob.price - 1_000 },
         { status: "open", price: changedJob.price },
         [],
       );
-      expect(changed?.price).toBe((changedJob.price) - 1_000);
+      expect(changed?.price).toBe(changedJob.price - 1_000);
       expect(changed?.status).toBe("open");
 
       await vi.waitFor(() =>
@@ -6543,7 +6541,7 @@ describePg("抢单列表变化的 NOTIFY（#2191）", () => {
       expect(
         await repo.transitionOpenJobWithEntries(
           { ...job, status: "cancelled" },
-          { status: "open", price: (job.price) + 500 },
+          { status: "open", price: job.price + 500 },
           [],
         ),
       ).toBeUndefined();
@@ -6569,7 +6567,7 @@ describePg("抢单列表变化的 NOTIFY（#2191）", () => {
       const topUp = await repo.savePendingTopUp({
         jobId: job.id,
         kind: "price_change",
-        newPrice: (job.price) + 2_000,
+        newPrice: job.price + 2_000,
         amount: 2_000,
         fee: 106,
       });
@@ -6579,7 +6577,7 @@ describePg("抢单列表变化的 NOTIFY（#2191）", () => {
         topUpEntries(job.id),
         APPLIED_AT,
       );
-      expect(changed?.price).toBe((job.price) + 2_000);
+      expect(changed?.price).toBe(job.price + 2_000);
       await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
     } finally {
       await listener.stop();
@@ -6593,7 +6591,7 @@ describePg("抢单列表变化的 NOTIFY（#2191）", () => {
       const topUp = await repo.savePendingTopUp({
         jobId: job.id,
         kind: "price_change",
-        newPrice: (job.price) + 2_000,
+        newPrice: job.price + 2_000,
         amount: 2_000,
         fee: 106,
       });
@@ -6601,7 +6599,7 @@ describePg("抢单列表变化的 NOTIFY（#2191）", () => {
       expect(
         await repo.applyTopUpPriceChange(
           topUp.id,
-          { status: "open", price: (job.price) + 500 },
+          { status: "open", price: job.price + 500 },
           topUpEntries(job.id),
           APPLIED_AT,
         ),
