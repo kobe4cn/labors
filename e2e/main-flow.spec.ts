@@ -10473,9 +10473,12 @@ test.describe.serial("主链路", () => {
       state.controller.abort();
       return state.text;
     });
-    // 只有固定变化帧（偶尔可能夹一帧心跳注释），不带 jobId 等业务数据。
+    // 先是连接注释帧（#2193），之后只有固定变化帧（偶尔可能夹一帧心跳
+    // 注释），不带 jobId 等业务数据。
     expect(received).not.toContain(fakeJobId);
-    expect(received).toMatch(/^(?:data: changed\n\n|: heartbeat\n\n)+$/);
+    expect(received).toMatch(
+      /^: connected\n\n(?:data: changed\n\n|: heartbeat\n\n)+$/,
+    );
   });
 
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：

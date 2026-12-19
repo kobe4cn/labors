@@ -5,6 +5,7 @@ import {
   type PgListener,
 } from "../db/pg-listener";
 import { getDatabaseUrl } from "../db/repository.server";
+import { isProduction } from "../env.server";
 
 /**
  * Worker 抢单列表实时更新的推送中枢（#2192，#1108 拆 2/5）：登记本实例
@@ -22,6 +23,12 @@ import { getDatabaseUrl } from "../db/repository.server";
  *   重连退避（在 createPgListener 里）。服务端不做防抖、不定期扫描登记。
  * - 登记不是事实来源：丢了不影响正确性，页面重连后重新加载数据就补齐，
  *   所以 LISTEN 失败 / 断开时 SSE 连接照常保持，只记一条日志。
+ * - 每个用户最多 MAX_CONNECTIONS_PER_USER 条（#2193）：浏览器走 HTTP/1.1
+ *   时同一域名只有约 6 条连接，开太多标签页会卡住普通页面跳转；超了关
+ *   最旧的一条（Set 的插入顺序就是新旧顺序），被关的页面自动重连。
+ * - 实例退出（SIGTERM / SIGINT）时主动关掉所有 SSE 流和 LISTEN（#2193）：
+ *   react-router-serve 收到信号只 server.close()，开着的 SSE 不断它就一直
+ *   等到被强杀。退出处理在第一次建 LISTEN 时注册一次，不按连接注册。
  *
  * 单例挂在 globalThis 上（开发模式热更新会重新执行模块，挂在模块顶层会
  * 重复建 LISTEN），路由层经 getJobListHub() 取用。
@@ -29,25 +36,67 @@ import { getDatabaseUrl } from "../db/repository.server";
 
 /** NOTIFY 到来时发给每条连接的完整一帧：只有变化信号，没有任何业务数据。 */
 export const CHANGE_FRAME = "data: changed\n\n";
+/** 连接建立时立即写的注释帧（#2193）：不带业务数据、不触发 EventSource
+ * 事件，只为让开发服务器和中间层马上发出响应头——否则要等第一帧心跳。 */
+export const CONNECTED_FRAME = ": connected\n\n";
 /** 心跳用注释帧：不触发 EventSource 的事件，只防中间层掐空闲连接。 */
 export const HEARTBEAT_FRAME = ": heartbeat\n\n";
 /** 心跳间隔（毫秒）。 */
 export const HEARTBEAT_MS = 25_000;
+/** 每个用户同时登记的 SSE 连接上限（#1108 有写权限的人的评论定的 3）。 */
+export const MAX_CONNECTIONS_PER_USER = 3;
 
 /** hub 用到的那部分定时器（与 pg-listener 的 ListenerTimers 同一契约）。 */
 export type HubTimers = ListenerTimers;
 
-/** 可注入的 LISTEN 工厂（测试用假的；生产经 createPgListener 连真库）。 */
-export type CreatePgListener = () => PgListener;
+/**
+ * 可注入的 LISTEN 工厂（测试用假的；生产经 createPgListener 连真库）。
+ * onNotify 由 hub 给出（接到 broadcast），工厂只管建连接；log 是 hub 的
+ * 日志出口，首连失败的那条日志由监听器经它记（hub 不再另记，免得双份）。
+ */
+export type CreatePgListener = (opts: {
+  onNotify: () => void;
+  log: (line: string) => void;
+}) => PgListener;
+
+/** 可注入的退出信号注册：handler 在实例退出时被调用（至多一次生效）。 */
+export type OnExit = (handler: () => void) => void;
+
+/**
+ * 只在生产注册（调用时读 isProduction()）：生产里 react-router-serve 已经
+ * 自己接管了 SIGTERM / SIGINT（收到就 server.close()），多挂一个监听不改变
+ * 退出行为，只是先把 SSE 和 LISTEN 关掉。开发（npm run dev）下 vite 只处理
+ * SIGTERM、没人处理 SIGINT：一旦挂上监听，Node 就不再按默认行为在 Ctrl-C
+ * 时退出，第一次 Ctrl-C 只关了 SSE，开发服务器还占着端口。所以非生产什么
+ * 都不注册，交给默认信号行为或 vite。
+ */
+const defaultOnExit: OnExit = (handler) => {
+  if (!isProduction()) return;
+  process.once("SIGTERM", handler);
+  process.once("SIGINT", handler);
+};
+
+function defaultCreateListener(opts: {
+  onNotify: () => void;
+  log: (line: string) => void;
+}): PgListener {
+  return createPgListener({
+    connectionString: getDatabaseUrl(),
+    channel: JOB_OPENED_CHANNEL,
+    onNotify: opts.onNotify,
+    log: opts.log,
+  });
+}
 
 export interface JobListHub {
   /**
-   * 登记一条 SSE 连接并返回它的流：signal abort、流被下游 cancel 或写入
-   * 出错时删登记、清心跳定时器。不给流写初始帧——内容为空不是异常。
+   * 登记一条 SSE 连接并返回它的流：先写一帧 CONNECTED_FRAME；signal
+   * abort、流被下游 cancel、写入出错、被同一用户的新连接挤掉或实例退出
+   * 时关流、删登记、清心跳定时器。
    */
   connect(userId: string, signal: AbortSignal): ReadableStream<Uint8Array>;
-  /** 本实例当前登记的连接总数（测试断言清理用）。 */
-  connectionCount(): number;
+  /** 本实例当前登记的连接数（测试断言清理用）；给 userId 时只数这个用户的。 */
+  connectionCount(userId?: string): number;
   /** 收到 NOTIFY（或 LISTEN 重连补发）时给每条已登记连接发一帧变化信号。 */
   broadcast(): void;
 }
@@ -72,6 +121,8 @@ export function createJobListHub(
   opts: {
     /** 测试注入：造 LISTEN 监听器；断言「N 条连接只建一条」数调用次数。 */
     createListener?: CreatePgListener;
+    /** 测试注入：退出信号注册，默认 SIGTERM / SIGINT 各 process.once。 */
+    onExit?: OnExit;
     /** 测试注入：心跳定时器，默认全局 setTimeout / clearTimeout。 */
     timers?: HubTimers;
     /** 日志（LISTEN 首连失败等），默认 console.error。 */
@@ -80,43 +131,37 @@ export function createJobListHub(
 ): JobListHub {
   const log = opts.log ?? ((line: string) => console.error(line));
   const timers = opts.timers ?? defaultTimers;
-  const createListener = opts.createListener;
+  const createListener = opts.createListener ?? defaultCreateListener;
+  const onExit = opts.onExit ?? defaultOnExit;
   const encoder = new TextEncoder();
   /** 本实例登记的连接：userId → 该用户的连接集合。 */
   const byUser = new Map<string, Set<HubConnection>>();
   let listener: PgListener | undefined;
+  let exiting = false;
 
-  /** 同一种失败只用一种错误类型：照 pg-listener 的 logLoss 只拼 message
-   * 与稳定错误码，不打整个错误对象（连接串含密码）。 */
-  function logListenerLoss(error: unknown): void {
-    const code =
-      typeof error === "object" && error !== null && "code" in error
-        ? (error as { code?: unknown }).code
-        : undefined;
-    const suffix =
-      typeof code === "string" && code !== "" ? `（code: ${code}）` : "";
-    const message = error instanceof Error ? error.message : String(error);
-    log(
-      `[job-list-events] LISTEN 连接失败，已开的 SSE 连接保持但收不到变化信号（重连由监听器自己退避）：${message}${suffix}`,
-    );
-  }
-
-  /** 第一条连接才建 LISTEN；ready 首连失败会 reject，不接住就是未处理
-   * 的 rejection、整个进程退出——SSE 连接照常保持（登记不是事实来源），
-   * 只记日志。之后的断线重连由 createPgListener 自己退避，重连成功它会
-   * 再调一次 onNotify（补上断开期间漏掉的信号）。 */
+  /** 第一条连接才建 LISTEN，同时注册一次退出处理。ready 首连失败会
+   * reject，不接住就是未处理的 rejection、整个进程退出——这里只接住：
+   * 失败原因监听器已经经 log 记过一条（不再记第二条），SSE 连接照常保持
+   * （登记不是事实来源）。之后的断线重连由 createPgListener 自己退避，
+   * 重连成功它会再调一次 onNotify，即给所有连接补发一次变化信号。 */
   function ensureListener(): void {
     if (listener !== undefined) return;
-    listener = (createListener ?? defaultCreateListener)();
-    listener.ready.catch(logListenerLoss);
+    listener = createListener({ onNotify: () => broadcast(), log });
+    listener.ready.catch(() => {});
+    onExit(shutdown);
   }
 
-  function defaultCreateListener(): PgListener {
-    return createPgListener({
-      connectionString: getDatabaseUrl(),
-      channel: JOB_OPENED_CHANNEL,
-      onNotify: () => broadcast(),
-      log,
+  /** 退出处理：关掉所有 SSE 流、停掉 LISTEN。SIGTERM 与 SIGINT 各注册了
+   * 一次，两个都来也只做一次。 */
+  function shutdown(): void {
+    if (exiting) return;
+    exiting = true;
+    for (const connections of [...byUser.values()]) {
+      for (const connection of [...connections]) close(connection);
+    }
+    listener?.stop().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      log(`[job-list-events] 退出时停止 LISTEN 出错：${message}`);
     });
   }
 
@@ -136,11 +181,18 @@ export function createJobListHub(
     if (connections.size === 0) byUser.delete(connection.userId);
   }
 
-  /** 幂等清理：删登记、清心跳定时器。abort / cancel / 写入出错三路共用。 */
+  /** 幂等清理：关流、删登记、清心跳定时器。abort / cancel / 写入出错 /
+   * 被挤掉 / 退出共用。流已被 cancel 或出错时 controller.close() 会抛错，
+   * 兜住即可（流本来就结束了）。 */
   function close(connection: HubConnection): void {
     if (connection.closed) return;
     connection.closed = true;
     connection.detach();
+    try {
+      connection.controller.close();
+    } catch {
+      // 流已结束（下游 cancel / 写入出错），无需再关。
+    }
     if (connection.heartbeat !== undefined) {
       timers.clearTimeout(connection.heartbeat);
       connection.heartbeat = undefined;
@@ -182,7 +234,16 @@ export function createJobListHub(
     userId: string,
     signal: AbortSignal,
   ): ReadableStream<Uint8Array> {
+    // 退出中不再接新连接：给一条立刻结束的流，浏览器自动重连到别的实例。
+    if (exiting) {
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.close();
+        },
+      });
+    }
     ensureListener();
+    evictOldest(userId);
     const connection: HubConnection = {
       userId,
       // start 在构造 ReadableStream 时同步执行，返回前必然已赋值。
@@ -200,6 +261,7 @@ export function createJobListHub(
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         connection.controller = controller;
+        controller.enqueue(encoder.encode(CONNECTED_FRAME));
         scheduleHeartbeat(connection);
       },
       cancel() {
@@ -212,7 +274,20 @@ export function createJobListHub(
     return stream;
   }
 
-  function connectionCount(): number {
+  /** 新连接登记前：这个用户已满 MAX_CONNECTIONS_PER_USER 条就关最早登记
+   * 的（Set 按插入顺序迭代），只动这个用户的连接。 */
+  function evictOldest(userId: string): void {
+    const connections = byUser.get(userId);
+    if (connections === undefined) return;
+    while (connections.size >= MAX_CONNECTIONS_PER_USER) {
+      const oldest = connections.values().next().value;
+      if (oldest === undefined) return;
+      close(oldest);
+    }
+  }
+
+  function connectionCount(userId?: string): number {
+    if (userId !== undefined) return byUser.get(userId)?.size ?? 0;
     let count = 0;
     for (const connections of byUser.values()) count += connections.size;
     return count;
