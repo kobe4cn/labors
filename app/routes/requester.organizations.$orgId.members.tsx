@@ -87,7 +87,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     getServerOrganizations(),
   ).listOrganizationMembers(params.orgId);
   const lang = await getLang(request, { user });
-  // 命令层已按视图白名单裁剪（角色 + 身份，不含付款上限），原样下发。
+  // 命令层已按视图白名单裁剪（角色、身份与付款上限，#2181），原样下发。
   return { lang, members };
 }
 
@@ -183,10 +183,11 @@ export async function action({ request, params }: Route.ActionArgs) {
 }
 
 /**
- * 设置 / 撤销单人付款上限（#2181）。上限值先在这里换算并校验，非法直接
- * 400、不调命令（不碰库）；权限、目标角色与上下界由命令层实时判断：
- * 非管理员 403、目标不是 Member 404 → limitFailed（不区分，避免探测成员
- * 表），对管理员设上限与超出上下界 400 → limitInvalid。失败都不写库。
+ * 设置 / 撤销单人付款上限（#2181）。上限值在这里换算，非法时传空串给
+ * 命令层；权限、目标角色与上下界都由命令层实时判断（先权限后输入）：
+ * 非管理员 403、目标不是 Member 404 → limitFailed（同一句提示，状态码
+ * 照实返回），对管理员设上限与非法 / 超出上下界的值 400 → limitInvalid。
+ * 失败都不写库。
  */
 async function limitAction(
   commands: ReturnType<typeof commandsFor>,
@@ -197,10 +198,10 @@ async function limitAction(
   const userId = form.get("userId");
   try {
     if (intent === "setLimit") {
-      const cents = limitCentsFromForm(form);
-      if (cents === null) {
-        return data<MembersActionData>({ limitInvalid: true }, { status: 400 });
-      }
+      // 表单值非法时也交给命令层（传空串，parsePaymentLimitCents 必拒）：
+      // 命令层先查管理员权限再校验上限，非管理员拿非法值只得 403，不先
+      // 回 400 暴露格式与上下界（#2316 代理验收）。
+      const cents = limitCentsFromForm(form) ?? "";
       await commands.setOrganizationMemberPaymentLimit(orgId, userId, cents);
       return data<MembersActionData>({ limitSet: true });
     }

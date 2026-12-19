@@ -1174,6 +1174,78 @@ describe("/requester/organizations/:orgId/members action：设置与撤销付款
     },
   );
 
+  it.each([
+    { label: "负数", limit: "-1" },
+    { label: "空串", limit: "" },
+    { label: "超过两位小数", limit: "1.001" },
+  ])(
+    "非管理员（同组织的普通 Member）提交非法上限（$label）：先挡权限 403 limitFailed，上限不变（#2316 代理验收）",
+    async ({ limit }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgWithLimit();
+      const cookie = await commitLogin(
+        new Request("http://x/"),
+        "requester-member",
+      );
+
+      const result = dataOf(
+        await action(
+          actionArgs(org.id, setLimitForm("requester-member", limit), {
+            cookie,
+          }),
+        ),
+      );
+
+      expect(result.init?.status).toBe(403);
+      expect(result.data).toEqual({ limitFailed: true });
+      expect(await limitOf(org.id, "requester-member")).toBe(30_000);
+    },
+  );
+
+  it.each([
+    { label: "设置", form: () => setLimitForm("requester-b-member", "500") },
+    { label: "撤销", form: () => revokeLimitForm("requester-b-member") },
+  ])(
+    "A 组织管理员在 A 的成员页对 B 组织的 Member $label 上限：404 limitFailed，B 那一行上限不变（#2316 代理验收）",
+    async ({ form }) => {
+      const { action, commitLogin } = await loadRoute();
+      const orgA = await seedOrgActors();
+      const repo = workerRouteState.repo!;
+      await repo.createUser({
+        id: "requester-b-member",
+        phone: "+64219923161",
+        role: "requester",
+      });
+      const orgB = await repo.createOrganizationWithAdmin(
+        {
+          name: "Other Trades Ltd",
+          nzbn: "9429041234567",
+          createdAt: new Date("2026-06-02T08:00:00Z"),
+        },
+        "requester-outsider",
+      );
+      await repo.addOrganizationMember({
+        orgId: orgB.id,
+        userId: "requester-b-member",
+        role: "member",
+      });
+      await repo.setOrganizationMemberPaymentLimit(
+        orgB.id,
+        "requester-b-member",
+        30_000,
+      );
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const result = dataOf(
+        await action(actionArgs(orgA.id, form(), { cookie })),
+      );
+
+      expect(result.init?.status).toBe(404);
+      expect(result.data).toEqual({ limitFailed: true });
+      expect(await limitOf(orgB.id, "requester-b-member")).toBe(30_000);
+    },
+  );
+
   it("给不是成员的用户设上限：404 limitFailed，不新增成员", async () => {
     const { action, commitLogin } = await loadRoute();
     const org = await seedOrgActors();
