@@ -5807,7 +5807,23 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     await page.goto("/requester/workers");
     await expect(
-      page.getByRole("heading", { level: 1, name: "Favorite & Block list" }),
+      page.getByRole("heading", { level: 1, name: "Favorites & blocks" }),
+    ).toBeVisible();
+    // #2317（票面 Browser check）：标签页标题与 h1 同一用词；zh-CN 下 h1 /
+    // 标题是「收藏与拉黑」。走真实 /lang action 切语言，断言完切回英文，
+    // 不把语言偏好漏给后面的步骤。
+    await expect(page).toHaveTitle("Favorites & blocks · Labors");
+    await switchLang(page, "zh-CN", "/requester/workers");
+    try {
+      await expect(
+        page.getByRole("heading", { level: 1, name: "收藏与拉黑" }),
+      ).toBeVisible();
+      await expect(page).toHaveTitle("收藏与拉黑 · Labors");
+    } finally {
+      await switchLang(page, "en", "/requester/workers");
+    }
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Favorites & blocks" }),
     ).toBeVisible();
     await expect(
       page.getByText("You have not marked any workers yet."),

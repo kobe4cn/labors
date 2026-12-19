@@ -71,6 +71,7 @@ import type {
   SystemState,
   TierRule,
   TopUp,
+  TopUpStatus,
   User,
   UserRole,
   Variation,
@@ -2059,6 +2060,13 @@ export class PostgresRepository implements Repository {
     return this.transitionTopUp(id, "void", {});
   }
 
+  // 只作废 pending 的 Top-up（#2326）：「取消 PI 再作废」走这里，不
+  // 走允许 applied → void 的 voidTopUp——调用方手里的 pending 快照
+  // 可能已过时（同价改价沿用、到账转 applied），不能动已生效的补付。
+  async voidPendingTopUp(id: string): Promise<boolean> {
+    return this.transitionTopUp(id, "void", {}, ["pending"]);
+  }
+
   async markTopUpRefunded(
     id: string,
     refundReference: string,
@@ -2069,28 +2077,30 @@ export class PostgresRepository implements Repository {
   // void / refunded 共用的转移（#1985）：一条条件 UPDATE，returning 有
   // 行才算本次生效（写法同 hideFailedJob）；并发的两次转移里，后拿到
   // 行锁的那次条件重估后更新 0 行、返回 false，不会把终态改回去。允
-  // 许的源状态按目标区分：转 void 只认 pending / applied；转 refunded
-  // 认 pending / applied / void（#2038，ADR 0018「到账不能生效就退
-  // 回」，给 #1987 的退款子票用）。
+  // 许的源状态默认按目标区分：转 void 只认 pending / applied；转
+  // refunded 认 pending / applied / void（#2038，ADR 0018「到账不能生
+  // 效就退回」，给 #1987 的退款子票用）；显式传 sourceStatuses 时收窄
+  // 到给定集合（voidPendingTopUp 只认 pending，#2326）。
   private async transitionTopUp(
     id: string,
     status: "void" | "refunded",
     extra: { refundReference?: string },
+    sourceStatuses?: readonly TopUpStatus[],
   ): Promise<boolean> {
     // 同 getTopUp（#325）：非法形状按「不存在」处理。
     if (!isPlausibleId(id)) return false;
+    const allowedSources =
+      sourceStatuses ??
+      (status === "void"
+        ? ["pending", "applied"]
+        : ["pending", "applied", "void"]);
     const rows = await this.db
       .update(schema.topUps)
       .set({ status, updatedAt: new Date(), ...extra })
       .where(
         and(
           eq(schema.topUps.id, id),
-          inArray(
-            schema.topUps.status,
-            status === "void"
-              ? ["pending", "applied"]
-              : ["pending", "applied", "void"],
-          ),
+          inArray(schema.topUps.status, allowedSources),
         ),
       )
       .returning({ id: schema.topUps.id });
