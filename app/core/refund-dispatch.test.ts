@@ -3774,9 +3774,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     await marketplace.advanceToNow();
     expect(refundCalls).toHaveBeenCalledTimes(2);
     expect(listCalls).toHaveBeenCalledTimes(1);
-    expect(await repo.listGatewayRefundEntryIds()).toEqual(
-      new Set([entry.id]),
-    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));
     expect(refundErrorLines(error.mock.calls)).toHaveLength(1);
   });
 
@@ -3827,13 +3825,45 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         reference: payments.refunds[0]!.reference,
       },
     ]);
-    expect(await repo.listGatewayRefundEntryIds()).toEqual(
-      new Set([entry.id]),
-    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));
     expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual(
       [],
     );
     expect(refundErrorLines(error.mock.calls)).toHaveLength(2);
+  });
+
+  it("原路径：核对一致但补落失败（recordFailed）时，同一 PI 本轮剩下的分录按 uncertain 跳过、不调网关（#2235 代理验收补充）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const first = await appendRefundEntry(repo, job.id, "r1", 2_000);
+    clock.advance(1_000);
+    const second = await appendRefundEntry(repo, job.id, "r1", 1_000);
+
+    // 第一轮：first 退款发出但落库失败 → 本轮 uncertain，second 被挡住
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(repo, "recordGatewayRefund")
+      .mockRejectedValueOnce(new Error("db down"))
+      .mockRejectedValueOnce(new Error("db down"));
+    const refundCalls = vi.spyOn(payments, "refund");
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+
+    // 第二轮：first 重放撞「已全额退款」，核对一致但补落又失败（recordFailed）
+    // ——同一 PI 的 second 本轮仍要跳过，不调网关
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    error.mockClear();
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(refundCalls.mock.calls[1]![0]).toMatchObject({
+      paymentIntentId: intentId,
+    });
+    expect(error).toHaveBeenCalledWith(
+      `refund deferred for entry ${second.id} (paymentIntent ${intentId}): refunded amount uncertain this round`,
+    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+    expect(first.id).not.toBe(second.id);
   });
 
   it("拆分路径：核对一致但补落 gateway_refund_parts 失败（recordFailed）：本轮不打告警，下一轮重新核对、补落成功并续退剩下的来源", async () => {
@@ -3895,9 +3925,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       },
     ]);
     expect(record).toHaveBeenCalledTimes(4);
-    expect(await repo.listGatewayRefundEntryIds()).toEqual(
-      new Set([entry.id]),
-    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));
     expect(
       (await repo.listGatewayRefundParts([paid.job.id])).map((part) => [
         part.paymentIntentId,
@@ -4121,9 +4149,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       reference: gatewayReference,
       createdAt: expect.any(Date),
     });
-    expect(await repo.listGatewayRefundEntryIds()).toEqual(
-      new Set([entry.id]),
-    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));
     expect(refundErrorLines(error.mock.calls)).toHaveLength(2);
   });
 
@@ -4216,9 +4242,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         createdAt: expect.any(Date),
       },
     ]);
-    expect(await repo.listGatewayRefundEntryIds()).toEqual(
-      new Set([entry.id]),
-    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));
     expect(refundErrorLines(error.mock.calls)).toHaveLength(1);
     expect(error.mock.calls.flat().join(" ")).not.toContain("[ops-alert]");
 
@@ -4287,9 +4311,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       [topUpIntentId, 1_262],
       [paid.intentId, 738],
     ]);
-    expect(await repo.listGatewayRefundEntryIds()).toEqual(
-      new Set([entry.id]),
-    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));
     expect(stalledLines()).toEqual([]);
   });
 
@@ -4458,9 +4480,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
     expect(refundCalls).toHaveBeenCalledTimes(4);
-    expect(await repo.listGatewayRefundEntryIds()).toEqual(
-      new Set([entry.id]),
-    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));
     expect(
       (await repo.listGatewayRefundParts([paid.job.id])).map((part) => [
         part.paymentIntentId,
