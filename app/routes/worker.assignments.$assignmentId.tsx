@@ -107,6 +107,7 @@ import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { VariationNoteText } from "../ui/variation-note-text";
 import { PhotoWatermark } from "../ui/photo-watermark";
+import { disputeBadgeStatus } from "../ui/dispute-badge";
 import { StatusBadge } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
 import { assignmentTimeline } from "../worker/assignment-timeline";
@@ -1667,6 +1668,10 @@ export default function WorkerAssignmentPage() {
     }
   }
 
+  // 标题旁徽章（#2165，#956 拆）：资金裁决经财务确认结案后 Assignment 仍
+  // 停在 disputed（#22 决定 2A），徽章按共用口径换成 disputeResolved。
+  const badgeStatus = disputeBadgeStatus(status, disputeView?.kind === "resolved");
+
   return (
     <div className="flex flex-col gap-4">
       <PageHeader
@@ -1676,13 +1681,13 @@ export default function WorkerAssignmentPage() {
                 PageHeader 的 h1（#807）。 */}
             {translatedTitle ?? title}
             <StatusBadge
-              status={status}
+              status={badgeStatus}
               // 送货类的 Check-in 是取货（#1060）：徽章只显示当前状态，
               // 所以只有 checkedIn 这一档换文案，其余状态照旧。
               label={
-                isDelivery && status === "checkedIn"
+                isDelivery && badgeStatus === "checkedIn"
                   ? t(lang, "common.status.pickedUp")
-                  : t(lang, `common.status.${status}`)
+                  : t(lang, `common.status.${badgeStatus}`)
               }
             />
           </span>

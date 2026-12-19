@@ -915,10 +915,59 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(section).not.toContain("约 ");
   });
 
-  it("Assignment 状态徽章按状态渲染（disputed）", () => {
+  /** 页首 Assignment 状态徽章：紧跟在 assignmentId 小字前的那个
+   *  span.rounded-full（Bad-faith 区块另有自己的胶囊，不能混进来）。 */
+  function statusBadges(html: string, assignmentId: string): string[] {
+    const pattern = new RegExp(
+      `<span class="[^"]*rounded-full[^"]*">(?:(?!<span)[\\s\\S])*?</span><span class="text-xs text-muted-foreground">${assignmentId}</span>`,
+      "g",
+    );
+    return html.match(pattern) ?? [];
+  }
+
+  function badgeText(badge: string): string {
+    return badge.replace(/<span class="text-xs[\s\S]*$/, "").replace(/<[^>]+>/g, "");
+  }
+
+  it("已结案（ruling.status 为 resolved，Assignment 仍是 disputed）：状态徽章显示 Resolved、neutral 底（bg-muted）（#2165）", () => {
+    expect(FULL.status).toBe("disputed");
+    expect(FULL.ruling.status).toBe("resolved");
     const html = renderPage(FULL);
 
-    expect(html.match(/>In dispute</g)).toHaveLength(1);
+    const badge = statusBadges(html, FULL.assignmentId);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("Resolved");
+    expect(badge[0]).toContain("bg-muted");
+  });
+
+  it("已结案（zh-CN）：状态徽章显示「已结案」（#2165）", () => {
+    const data = { ...FULL, lang: "zh-CN" as const };
+    const html = renderPage(data);
+
+    const badge = statusBadges(html, data.assignmentId);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("已结案");
+    expect(badge[0]).toContain("bg-muted");
+  });
+
+  it("待财务确认（pendingFinance）：状态徽章仍显示 In dispute（#2165）", () => {
+    const data = pendingFinanceData("en", true);
+    const html = renderPage(data);
+
+    const badge = statusBadges(html, data.assignmentId);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("In dispute");
+    expect(badge[0]).not.toContain("bg-muted");
+  });
+
+  it("可提交裁决（未裁决）：状态徽章仍显示 In dispute（#2165）", () => {
+    const data = submittableData("en");
+    const html = renderPage(data);
+
+    const badge = statusBadges(html, data.assignmentId);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("In dispute");
+    expect(badge[0]).not.toContain("bg-muted");
   });
 });
 
