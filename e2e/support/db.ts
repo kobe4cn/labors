@@ -159,7 +159,14 @@ export async function advanceRefunds(): Promise<void> {
     notifier: new FakeNotifier(),
     photos: e2ePhotoStore(),
     sms: new FakeSmsSender(),
-    dueRules: [jobExpiryRule({ repo }), refundDispatchRule({ repo, payments })],
+    // 派发上限放大（#2361 代理验收补充）：e2e 共用一个库，前面用例留下的
+    // 退款分录（没有付款记录等每轮都跳过的）一直占着生产默认的每轮 50
+    // 条名额，用例一多，「推进一次两笔都发出」的断言就会把后面的分录挤到
+    // 下一轮。生产上推进过的分录下一轮让出名额、只会晚一轮，不受影响
+    dueRules: [
+      jobExpiryRule({ repo }),
+      refundDispatchRule({ repo, payments, limit: 5000 }),
+    ],
   }).advanceToNow();
 }
 
