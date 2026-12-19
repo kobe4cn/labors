@@ -2491,6 +2491,61 @@ export class PostgresRepository implements Repository {
     return rows;
   }
 
+  async listLatestJobsForWorkers(
+    ownerId: string,
+    workerIds: readonly string[],
+  ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>> {
+    const result = new Map<
+      string,
+      { jobId: string; title: string; grabbedAt: Date }
+    >();
+    // ownerId 形状不合法按「没有 Job」处理，不发 SQL（同 getJob，#325：
+    // 非法形状的 id 会让 PG 直接抛原始错误）。
+    if (!isPlausibleId(ownerId)) {
+      return result;
+    }
+    // workerIds 先滤掉形状不合法的再去重（#325）；滤完为空直接返回，
+    // 不发 SQL（inArray 空数组生成不了合法的 IN 列表）。
+    const ids = plausibleIds(workerIds);
+    if (ids.length === 0) {
+      return result;
+    }
+    // 一条查询（#1101：名单页一次取齐，查库次数不随 Worker 或 Job 数量
+    // 增长）：DISTINCT ON (worker_id) 每位 Worker 留一条，排序 grabbed_at
+    // 倒序、seq 倒序打平（seq 与写入顺序同序，即后 Grab 的赢）；只认
+    // requester_id 是这位 owner 且 abandoned_at IS NULL 的 Assignment，
+    // 放弃的那条必须排除（否则按 jobId 撤销标记会撤到别的 Worker）。
+    const rows = await this.db
+      .selectDistinctOn([schema.assignments.workerId], {
+        workerId: schema.assignments.workerId,
+        jobId: schema.assignments.jobId,
+        title: schema.jobs.title,
+        grabbedAt: schema.assignments.grabbedAt,
+      })
+      .from(schema.assignments)
+      .innerJoin(schema.jobs, eq(schema.assignments.jobId, schema.jobs.id))
+      .where(
+        and(
+          eq(schema.assignments.requesterId, ownerId),
+          isNull(schema.assignments.abandonedAt),
+          inArray(schema.assignments.workerId, ids),
+        ),
+      )
+      .orderBy(
+        schema.assignments.workerId,
+        desc(schema.assignments.grabbedAt),
+        desc(schema.assignments.seq),
+      );
+    for (const row of rows) {
+      result.set(row.workerId, {
+        jobId: row.jobId,
+        title: row.title,
+        grabbedAt: row.grabbedAt,
+      });
+    }
+    return result;
+  }
+
   async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
     // 空 ids 不发 SQL：inArray 空数组生成不了合法的 IN 列表
     if (ids.length === 0) {
