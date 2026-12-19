@@ -325,12 +325,17 @@ function refundForm(
     reason?: string;
     confirmed?: string;
     dropConfirmed?: boolean;
+    /** 差额确认（#2334）：缺省不带（未确认），给值就 set 一个。 */
+    acceptShortfall?: string;
   } = {},
 ): FormData {
   const form = new FormData();
   form.set("ledgerEntryId", fields.ledgerEntryId ?? "entry-x");
   form.set("refundId", fields.refundId ?? "re_abc123");
   form.set("reason", fields.reason ?? REASON);
+  if (fields.acceptShortfall !== undefined) {
+    form.set("acceptShortfall", fields.acceptShortfall);
+  }
   if (!fields.dropConfirmed) {
     form.set("confirmed", fields.confirmed ?? "yes");
   }
@@ -805,6 +810,210 @@ describe("/operator/jobs/:jobId/refunds action：confirmed 二次确认门禁", 
   });
 });
 
+describe("/operator/jobs/:jobId/refunds action：部分退款的差额确认（#2334，#2274）", () => {
+  // 部分退款种子：分录 10_000、网关退款 9_900（差 100）。等额种子在这里
+  // 反而是坏种子——等额走的是登记成功路径，不出确认步骤。
+  async function seedPartialRegistrable() {
+    const { jobId, intentId } = await setupPaidJob();
+    const entry = await appendRefundEntry(jobId);
+    const refundId = seedGatewayRefund(intentId, 9_900);
+    return { jobId, intentId, entryId: entry.id, refundId };
+  }
+
+  /** 差额确认路径的三张表回归：登记记录、gateway_refunds 与差额表都为
+   *  空（withoutWrite 不查差额表，这里补上）。 */
+  async function expectNoRecords(jobId: string) {
+    expect(state.repo!.externalRefundRegistrationList()).toEqual([]);
+    expect(await state.repo!.listGatewayRefunds()).toEqual([]);
+    expect(await state.repo!.listGatewayRefundOutcomes([jobId])).toEqual({
+      refunds: [],
+      shortfalls: [],
+    });
+  }
+
+  it("未确认（缺 acceptShortfall）提交部分退款：400 待确认结果带退款金额与差额，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId, refundId } = await seedPartialRegistrable();
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(jobId, refundForm({ ledgerEntryId: entryId, refundId }), {
+          Cookie: cookie,
+        }),
+      )) as ActionData;
+
+      expect(result.data).toEqual({
+        pendingShortfall: true,
+        refundAmount: 9_900,
+        shortfall: 100,
+      });
+      expect(result.init?.status).toBe(400);
+    });
+
+    await expectNoRecords(jobId);
+  });
+
+  it("acceptShortfall=yes：登记成功，gateway_refunds 与差额表各一条，分录从列表消失", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, intentId, entryId, refundId } =
+      await seedPartialRegistrable();
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        refundForm({
+          ledgerEntryId: entryId,
+          refundId,
+          acceptShortfall: "yes",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(result.data).toBeNull();
+
+    const refunds = await state.repo!.listGatewayRefunds();
+    expect(refunds).toEqual([
+      {
+        ledgerEntryId: entryId,
+        jobId,
+        paymentIntentId: intentId,
+        amount: 9_900,
+        reference: refundId,
+      },
+    ]);
+    expect(await state.repo!.listGatewayRefundOutcomes([jobId])).toEqual({
+      refunds,
+      shortfalls: [
+        {
+          ledgerEntryId: entryId,
+          jobId,
+          paymentIntentId: intentId,
+          entryAmount: 10_000,
+          refundedAmount: 9_900,
+          shortfall: 100,
+        },
+      ],
+    });
+
+    // 分录从列表消失（loader 重新口径后不再返回它）。
+    const { route: fresh } = await loadRoutes();
+    const data = await fresh.loader(loaderArgs(jobId, { Cookie: cookie }));
+    expect(data.entries).toEqual([]);
+  });
+
+  // #2334 票面：acceptShortfall 只认恰为 "yes"，缺失、空串、大小写变体、
+  // 带空格都按未确认处理——仍返回待确认结果，不写库。
+  it.each([
+    ["缺 acceptShortfall", { acceptShortfall: undefined }],
+    ["acceptShortfall 空串", { acceptShortfall: "" }],
+    ["acceptShortfall 大小写变体 YES", { acceptShortfall: "YES" }],
+    ['acceptShortfall 带空格 " yes"', { acceptShortfall: " yes" }],
+    ['acceptShortfall 带空格 "yes "', { acceptShortfall: "yes " }],
+  ])("%s：仍返回待确认结果，不写库", async (_label, fields) => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId, refundId } = await seedPartialRegistrable();
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          refundForm({
+            ledgerEntryId: entryId,
+            refundId,
+            ...(fields as { acceptShortfall?: string }),
+          }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({
+        pendingShortfall: true,
+        refundAmount: 9_900,
+        shortfall: 100,
+      });
+      expect(result.init?.status).toBe(400);
+    });
+
+    await expectNoRecords(jobId);
+  });
+
+  it("acceptShortfall 重复键（yes + yes）：按未确认处理，仍返回待确认结果，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId, refundId } = await seedPartialRegistrable();
+    const cookie = await financeCookie();
+    const form = refundForm({
+      ledgerEntryId: entryId,
+      refundId,
+      acceptShortfall: "yes",
+    });
+    form.append("acceptShortfall", "yes");
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(jobId, form, { Cookie: cookie }),
+      )) as ActionData;
+
+      expect(result.data).toEqual({
+        pendingShortfall: true,
+        refundAmount: 9_900,
+        shortfall: 100,
+      });
+      expect(result.init?.status).toBe(400);
+    });
+
+    await expectNoRecords(jobId);
+  });
+
+  // 票面：带确认参数的提交照旧被财务门禁挡住（页面与 .data 请求都测），
+  // 其他非财务角色同理——不能借确认参数绕过权限。
+  it.each(
+    [
+      ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+      [
+        "Requester",
+        () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+      ],
+      ["general Operator", () => generalCookie()],
+      [
+        "未设权限的 Operator",
+        () => createOperator("operator-none", "+64219941099"),
+      ],
+    ].flatMap(([label, login]) =>
+      [pageUrl, dataUrl].map((url) => [label, login, url] as const),
+    ),
+  )(
+    "%s 带确认参数（页面与 .data）：403，不写库",
+    async (_label, login, url) => {
+      const { route } = await loadRoutes();
+      const { jobId, entryId, refundId } = await seedPartialRegistrable();
+      const cookie = await (login as () => Promise<string>)();
+
+      await withoutWrite(async () => {
+        const caught = await catchThrown(() =>
+          route.action(
+            actionArgs(
+              jobId,
+              refundForm({
+                ledgerEntryId: entryId,
+                refundId,
+                acceptShortfall: "yes",
+              }),
+              { Cookie: cookie },
+              { url: url(jobId) },
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      });
+
+      await expectNoRecords(jobId);
+    },
+  );
+});
+
 describe("/operator/jobs/:jobId/refunds action：原因的不可信输入", () => {
   it.each([
     ["空串", "", "required"],
@@ -966,21 +1175,22 @@ describe("/operator/jobs/:jobId/refunds action：core 拒绝码的映射", () =>
   });
 
   // #2139：金额必须等于所选分录——网关退款金额与分录不相等时拒绝，文案
-  // 两种语言都要把这一点写明。
-  it("原路径：网关退款金额与分录不相等：400 amountMismatch；原路径文案写明金额必须等于所选分录", async () => {
+  // 两种语言都要把这一点写明。#2334：小于分录的部分退款走差额确认（另测），
+  // 这里改用大于分录的金额——它没有确认步骤，仍是错误。
+  it("原路径：网关退款金额大于分录：400 amountMismatch（不出确认步骤）；原路径文案写明金额必须等于所选分录", async () => {
     const { route } = await loadRoutes();
     const { jobId, entryId } = await seedRegistrable();
     const cookie = await financeCookie();
-    const shortId = seedGatewayRefund(
+    const excessId = seedGatewayRefund(
       state.gateway!.paymentIntents.find((item) => item.jobId === jobId)!.id,
-      9_999,
+      10_001,
     );
 
     await withoutWrite(async () => {
       const result = (await route.action(
         actionArgs(
           jobId,
-          refundForm({ ledgerEntryId: entryId, refundId: shortId }),
+          refundForm({ ledgerEntryId: entryId, refundId: excessId }),
           { Cookie: cookie },
         ),
       )) as ActionData;

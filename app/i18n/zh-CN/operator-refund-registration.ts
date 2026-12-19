@@ -48,6 +48,14 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   "operator.refundRegistration.confirm.refundId": "退款号",
   "operator.refundRegistration.confirm.reason": "原因",
   "operator.refundRegistration.confirm.button": "确认登记",
+  // #2334（#2274）：首次付款上部分退款的差额确认第二步。金额按行显示
+  // （Money 组件），文案里不写死金额。
+  "operator.refundRegistration.confirm.shortfallTitle": "确认部分退款",
+  "operator.refundRegistration.confirm.refundAmount": "退款金额",
+  "operator.refundRegistration.confirm.shortfall": "差额",
+  "operator.refundRegistration.confirm.shortfallWarning":
+    "差额不会再自动退。",
+  "operator.refundRegistration.confirm.shortfallButton": "确认并登记",
   "operator.refundRegistration.success": "登记成功",
   // 错误文案按 core 的错误码取固定话术：不回显用户输入和网关原文。
   "operator.refundRegistration.error.unconfirmed": "请先确认登记再提交。",

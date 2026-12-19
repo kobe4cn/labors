@@ -473,14 +473,16 @@ test("行按钮只随登记表单的提交状态禁用，换选后新表单不�
   const paymentIntent = await paidIntentOf(job.id);
   const priceEntry = await refundEntryOf(job.id, "Refund Secured Amount");
 
-  // 金额差 1 分、挂在首次付款上、已成功：登记页的其他核对（存在、已
-  // 成功、属于首次付款）都过，只卡金额相等这一条。
+  // 金额比分录多 1 分、挂在首次付款上、已成功：登记页的其他核对（存在、
+  // 已成功、属于首次付款）都过，只卡金额相等这一条。#2334 之后退款少于
+  // 分录走差额确认步骤（不再直接报 amountMismatch），所以这里用多 1 分
+  // ——大于分录没有确认步骤，错误照旧。
   const refundId = `re_e2e_2321_${Date.now().toString(36)}`;
-  const reason = "Refunded manually, one cent short of the entry amount";
+  const reason = "Refunded manually, one cent over the entry amount";
   await registerStubRefund({
     id: refundId,
     paymentIntent,
-    amount: priceEntry.amount - 1,
+    amount: priceEntry.amount + 1,
     status: "succeeded",
   });
 

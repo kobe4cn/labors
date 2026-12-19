@@ -51,6 +51,17 @@ export default {
   "operator.refundRegistration.confirm.refundId": "Refund id",
   "operator.refundRegistration.confirm.reason": "Reason",
   "operator.refundRegistration.confirm.button": "Confirm registration",
+  // Second dialog step for a partial refund on the first payment (#2334,
+  // #2274): the gateway refunded less than the entry amount. Amounts are
+  // shown as labeled rows (Money), never baked into copy.
+  "operator.refundRegistration.confirm.shortfallTitle":
+    "Confirm partial refund",
+  "operator.refundRegistration.confirm.refundAmount": "Refund amount",
+  "operator.refundRegistration.confirm.shortfall": "Shortfall",
+  "operator.refundRegistration.confirm.shortfallWarning":
+    "The shortfall will not be refunded automatically.",
+  "operator.refundRegistration.confirm.shortfallButton":
+    "Confirm and register",
   "operator.refundRegistration.success": "Refund registered",
   // Error messages are keyed by the core error code (plus the route-level
   // unconfirmed gate and the three reason parse errors). Fixed copy only:

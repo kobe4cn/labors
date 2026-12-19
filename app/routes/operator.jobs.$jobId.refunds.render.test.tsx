@@ -16,6 +16,7 @@ import {
   RegistrationFormSummary,
   registrationFormErrors,
   RegistrationTable,
+  ShortfallConfirmDetails,
   type EntryRow,
 } from "./operator.jobs.$jobId.refunds";
 import { buttonTagsByName } from "../test/markup";
@@ -257,6 +258,44 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     expect(ddAfter(html, "剩余")).toBe("NZ$97.20");
   });
 
+  // #2334（#2274）：差额确认第二步的信息——分录来源、分录金额、退款金额
+  // 与差额按行显示（Money 组件，字典文案里不写死金额），再加一句「差额
+  // 不会再自动退」的警告。文案明确写明差额不会再自动退（票面）。
+  it("en：差额确认框按行显示分录 / 分录金额 / 退款金额 / 差额，警告整句在，不显示 memo 原文", () => {
+    const html = renderToStaticMarkup(
+      <ShortfallConfirmDetails
+        entry={ENTRIES[0]!}
+        refundAmount={9_900}
+        shortfall={100}
+        lang="en"
+      />,
+    );
+    expect(html.match(/<dd[^>]*>Job price<\/dd>/)).toHaveLength(1);
+    expect(ddAfter(html, "Entry amount")).toBe("NZ$100.00");
+    expect(ddAfter(html, "Refund amount")).toBe("NZ$99.00");
+    expect(ddAfter(html, "Shortfall")).toBe("NZ$1.00");
+    expect(html).toContain(
+      "The shortfall will not be refunded automatically.",
+    );
+    expect(html).not.toContain("Refund Secured Amount");
+  });
+
+  it("zh-CN：差额确认框按行显示 工单价格 / 分录金额 / 退款金额 / 差额，警告整句在", () => {
+    const html = renderToStaticMarkup(
+      <ShortfallConfirmDetails
+        entry={ENTRIES[0]!}
+        refundAmount={9_900}
+        shortfall={100}
+        lang="zh-CN"
+      />,
+    );
+    expect(html.match(/<dd[^>]*>工单价格<\/dd>/)).toHaveLength(1);
+    expect(ddAfter(html, "分录金额")).toBe("NZ$100.00");
+    expect(ddAfter(html, "退款金额")).toBe("NZ$99.00");
+    expect(ddAfter(html, "差额")).toBe("NZ$1.00");
+    expect(html).toContain("差额不会再自动退。");
+  });
+
   // #2309：core 的 amountMismatch 只有 code，页面按所选分录的 path 选文案。
   it("amountMismatch：拆分分录用拆分口径的文案，原路径保留「必须等于分录金额」（en / zh-CN）", () => {
     expect(formErrorMessage("en", "amountMismatch", "split")).toBe(
@@ -314,6 +353,21 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
       "zh-CN",
     );
     expect(zh.refundIdError).toBe("退款金额必须等于所选分录的金额。");
+  });
+
+  // #2334：待确认结果不是错误——registrationFormErrors 收到它时返回全
+  // 空错误，页面流程改走差额确认框，不落任何错误文案。
+  it("registrationFormErrors：pendingShortfall 的待确认结果返回全空错误（en / zh-CN）", () => {
+    for (const lang of ["en", "zh-CN"] as const) {
+      const errors = registrationFormErrors(
+        { pendingShortfall: true, refundAmount: 9_900, shortfall: 100 },
+        "original",
+        lang,
+      );
+      expect(errors.refundIdError).toBeUndefined();
+      expect(errors.reasonError).toBeUndefined();
+      expect(errors.formError).toBeUndefined();
+    }
   });
 
   // #2320：表单摘要的已登记 / 剩余金额按所选分录 path 选择，补组件层
