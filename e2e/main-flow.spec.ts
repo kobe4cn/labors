@@ -2356,6 +2356,93 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #2179（票面 Browser check）：Organization 成员页。新建一个 Organization
+  //（requester-1 管理员）并加一个有显示名的 Member（…2179 整场唯一），再
+  // 注册一个还不是成员的 Requester（…12179）。requester-1 从「我的
+  // Organization」点该行「Members」进 /requester/organizations/<id>/members：
+  // 两行（管理员 + Member，显示名或「No name set」+ 完整手机号 + 角色）；
+  // 按手机号加那个 Requester → 「Member added」，多出一行 Member；再提交
+  // 同一号码 →「already a member」（409），行数不变；worker-1 的号码 →
+  // 统一错误提示，行数不变。最后普通 Member 访问页面与 .data 都是 403。
+  test("Organization 成员页：管理员从列表页进入看到成员，按手机号加 Member，重复与非 Requester 被拒，Member 403（#2179）", async ({
+    browser,
+  }) => {
+    await repo.createUser({
+      phone: "+64210002179",
+      role: "requester",
+      displayName: "E2E Org Member",
+    });
+    await repo.createUser({ phone: "+64210012179", role: "requester" });
+    const organization = await seedE2eOrganization("E2E Org Members Ltd");
+    const member = await repo.getUserByPhone("+64210002179");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member!.id,
+      role: "member",
+    });
+    const membersPath = `/requester/organizations/${organization.id}/members`;
+
+    const page = requesterPage!;
+    await page.goto("/requester/organizations");
+    const orgRow = page
+      .locator("[data-organization-row]")
+      .filter({ hasText: "E2E Org Members Ltd" });
+    await expect(orgRow).toHaveCount(1);
+    await orgRow.getByRole("link", { name: "Members" }).click();
+    await expect(page).toHaveURL(new RegExp(`${membersPath}$`));
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Organization members" }),
+    ).toBeVisible();
+
+    const rows = page.locator("tbody tr");
+    await expect(rows).toHaveCount(2);
+    const adminRow = rows.filter({ hasText: "+64210000001" });
+    await expect(adminRow.locator("[data-member-role]")).toHaveText("Admin");
+    const memberRow = rows.filter({ hasText: "+64210002179" });
+    await expect(memberRow).toContainText("E2E Org Member");
+    await expect(memberRow.locator("[data-member-role]")).toHaveText("Member");
+
+    const phone = page.getByLabel("Phone number");
+    const submit = page.getByRole("button", { name: "Add member" });
+    await phone.fill("021 001 2179");
+    await submit.click();
+    await expect(page.getByText("Member added", { exact: true })).toBeVisible();
+    await expect(rows).toHaveCount(3);
+    const addedRow = rows.filter({ hasText: "+64210012179" });
+    await expect(addedRow).toContainText("No name set");
+    await expect(addedRow.locator("[data-member-role]")).toHaveText("Member");
+
+    await phone.fill("021 001 2179");
+    await submit.click();
+    await expect(
+      page.getByText("This phone number is already a member", { exact: true }),
+    ).toBeVisible();
+    await expect(rows).toHaveCount(3);
+
+    await phone.fill(WORKER_PHONE);
+    await submit.click();
+    await expect(page.getByText(/^Couldn't add this member\./)).toBeVisible();
+    await expect(rows).toHaveCount(3);
+    expect(await repo.listOrganizationMembers(organization.id)).toHaveLength(3);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberPage = await context.newPage();
+    try {
+      await login(memberPage, "+64210002179", "/requester/organizations");
+      await expect(
+        memberPage
+          .locator("[data-organization-row]")
+          .filter({ hasText: "E2E Org Members Ltd" })
+          .getByRole("link", { name: "Members" }),
+      ).toHaveCount(0);
+      await expectPaymentMethodPageForbidden(memberPage, membersPath);
+    } finally {
+      await context.close();
+    }
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   // #1435（#1128 拆 4/4）：以 Organization 名义发布被拒（403 / 400 / 409）
