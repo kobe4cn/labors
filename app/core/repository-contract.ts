@@ -4790,6 +4790,53 @@ export function repositoryContract(
       expect(await repo.voidTopUp("missing-top-up")).toBe(false);
     });
 
+    it("voidPendingTopUp：只认 pending——applied / void / refunded、不存在或形状非法的 id 都返回 false 且数据不变（#2326）", async () => {
+      // pending → void：唯一转得动的源状态
+      const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      expect(await repo.voidPendingTopUp(topUp.id)).toBe(true);
+      const voided = await repo.getTopUp(topUp.id);
+      expect(voided).toEqual({
+        ...topUp,
+        status: "void",
+        updatedAt: expect.any(Date),
+      });
+
+      // applied 不转（#2326 要堵的竞态：作废撞上已生效的补付），整行不动
+      const { job, topUp: applied } = await openJobWithPriceChangeTopUp(
+        repo,
+        2,
+      );
+      expect(
+        await repo.applyTopUpPriceChange(
+          applied.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+          APPLIED_AT,
+        ),
+      ).toBeDefined();
+      expect(await repo.voidPendingTopUp(applied.id)).toBe(false);
+      expect(await repo.getTopUp(applied.id)).toEqual({
+        ...applied,
+        status: "applied",
+        updatedAt: APPLIED_AT,
+      });
+
+      // void 是终态：voidPendingTopUp 也不再转
+      expect(await repo.voidPendingTopUp(topUp.id)).toBe(false);
+      expect(await repo.getTopUp(topUp.id)).toEqual(voided);
+
+      // void → refunded（#2038）之后：voidPendingTopUp 同样返回 false
+      expect(await repo.markTopUpRefunded(topUp.id, "re_topup_vp")).toBe(true);
+      const refundedRow = await repo.getTopUp(topUp.id);
+      expect(refundedRow).toMatchObject({ status: "refunded" });
+      expect(await repo.voidPendingTopUp(topUp.id)).toBe(false);
+      expect(await repo.getTopUp(topUp.id)).toEqual(refundedRow);
+
+      // 不存在与形状非法的 id：都不写数据
+      expect(await repo.voidPendingTopUp("missing-top-up")).toBe(false);
+      expect(await repo.voidPendingTopUp("\u0000bad")).toBe(false);
+    });
+
     it("markTopUpRefunded：pending、applied 与 void 都能转 refunded 并写退款凭据；已 refunded 的或 id 不存在返回 false 且数据不变", async () => {
       // pending 直接转 refunded（钱到账前作废不了、gateway 已扣的路径）
       const { topUp } = await openJobWithPriceChangeTopUp(repo, 1);
