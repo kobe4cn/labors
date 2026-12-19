@@ -41,6 +41,7 @@ import { maskNzBankAccount } from "../app/worker/bank-account";
 import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
 import {
   advanceRefunds,
+  e2ePhotoStore,
   marketplace,
   moveJobStartToSoon,
   pool,
@@ -4154,6 +4155,60 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "You don't have access to this page" }),
     ).toBeVisible();
+  });
+
+  // Job 发布照片（#2266，票面 Browser check）：沙箱 / 生产构建发布不了
+  // 新单（需要在线支付网关），Job 由 publishE2eJob 发、照片经 e2ePhotoStore
+  // 放进 S3 桩再 saveJobPhotoRefs 挂到单上（与发布页保存照片同一个端口）。
+  // requester-1 打开详情页：照片区块标题可见、区块里恰 1 张图且真加载；
+  // 没照片的单：Description 在、照片区块标题不在。worker-1（上一步已
+  // 登录）直接请求同一张图的 /photos/:ref：404。Org 成员 / Operator /
+  // 其他 Requester 的放行矩阵由 app/routes/photos.test.ts 覆盖。
+  test("Requester 详情页显示 Job 照片，Worker 请求该照片 404（#2266）", async () => {
+    const page = requesterPage!;
+    const photoJob = await publishE2eJob("requester-1", "E2E job photo job");
+    const ref = await e2ePhotoStore().put(
+      Uint8Array.from(PLACEHOLDER_PHOTO.buffer),
+      "image/png",
+    );
+    await repo.saveJobPhotoRefs(photoJob.id, [ref]);
+
+    const response = await page.goto(`/requester/jobs/${photoJob.id}`);
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { name: "E2E job photo job" }),
+    ).toBeVisible();
+    const photosHeading = page.getByRole("heading", {
+      name: "Photos",
+      exact: true,
+    });
+    await expect(photosHeading).toBeVisible();
+    const photos = photosHeading.locator("..").locator("img");
+    await expect(photos).toHaveCount(1);
+    await expect(photos.first()).toHaveAttribute("src", `/photos/${ref}`);
+    await expect(photos.first()).toHaveAttribute("alt", "Job photo 1");
+    await expect
+      .poll(() =>
+        photos
+          .first()
+          .evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
+    await fullPageScreenshot(page, "test-results/requester-2266-job-photos.png");
+
+    // 没照片的单：先断言页面主体（Description 标题）在，再断言照片区块不在。
+    const plainJob = await publishE2eJob("requester-1", "E2E job without photos");
+    await page.goto(`/requester/jobs/${plainJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: "Description", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Photos", exact: true }),
+    ).toHaveCount(0);
+
+    // Worker：与「不存在」同一个 404，不暴露存在性。
+    const workerResponse = await workerPage!.goto(`/photos/${ref}`);
+    expect(workerResponse?.status()).toBe(404);
   });
 
   // #1316：Organization 管理员的付款方式页，对象是 seed 建的演示
