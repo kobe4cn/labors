@@ -2025,15 +2025,20 @@ export default function RequesterJobDetailPage() {
   // confirmWarrantyRepair（#1583）的各自一条，accept（无 intent）与改价 /
   // 取消沿用各自文案。不用嵌套三元，这里先算好再渲染。
   //
-  // 批准超出累计上限（#727）排在最前：它不是状态冲突（Assignment 没变，
-  // 409 重读 loader 后 Variation 卡片与「拒绝」按钮仍在），action 返回的
-  // 是 variationRejected 而不是 conflict，文案各用各的键，只共用下面同一个
-  // alert 段落。
+  // 批准超出累计上限（#727）的提示单独算（#2162 挪进待批准卡片）：它不是
+  // 状态冲突（Assignment 没变），action 返回的是 variationRejected 而不是
+  // conflict，文案各用各的键。卡片在渲染时（下面 variationActionable &&
+  // variation 非 null，与卡片同一条件）提示显示在卡片内按钮区上方
+  //（decided 选 A）；409 重读 loader 后卡片不再渲染（Variation 过期或已变
+  // rejected，此时已拒绝卡片仍占着 #variation 锚点）时回落到下面共用
+  // alert，不吞掉提示。
+  const capExceededText =
+    actionData !== undefined && "variationRejected" in actionData
+      ? t(lang, "requester.jobDetail.variation.capExceeded")
+      : undefined;
   const claimConflict = claimConflictReason(actionData);
   let conflictText: string | undefined = undefined;
-  if (actionData !== undefined && "variationRejected" in actionData) {
-    conflictText = t(lang, "requester.jobDetail.variation.capExceeded");
-  } else if (actionData !== undefined && "conflict" in actionData) {
+  if (actionData !== undefined && "conflict" in actionData) {
     if (!("intent" in actionData)) {
       conflictText = t(lang, "requester.jobDetail.acceptance.conflict");
     } else if (actionData.intent === "rate") {
@@ -2339,6 +2344,13 @@ export default function RequesterJobDetailPage() {
             {!paymentAvailable && (
               <p className="mt-3 text-sm text-muted-foreground">
                 {t(lang, "requester.jobDetail.variation.approveUnavailable")}
+              </p>
+            )}
+            {/* 批准超出累计上限的 409（#727，#2162 挪进卡片）：显示在按钮
+                区上方；卡片不渲染时由页面底部共用 alert 回落显示。 */}
+            {capExceededText !== undefined && (
+              <p role="alert" className="mt-3 text-sm text-destructive">
+                {capExceededText}
               </p>
             )}
             <div className="mt-3 flex flex-wrap gap-3">
@@ -2699,10 +2711,14 @@ export default function RequesterJobDetailPage() {
       {/* 409 的冲突文案放在操作区外：409 时会强制重读 loader，状态已被别处
           推进，验收 / 评分区随之消失，文案放在里面就看不到了（PR #370
           review）。accept 的 409 不带 intent（acceptance.conflict），改价 /
-          取消 / 评分的各带自己的 intent（conflictText 上面先算好）。 */}
-      {conflictText !== undefined && (
+          取消 / 评分的各带自己的 intent（conflictText 上面先算好）。
+          capExceeded 平时在待批准卡片内显示；卡片不渲染时（#2162，重读后
+          Variation 过期或已变 rejected）回落到这里。 */}
+      {(conflictText !== undefined ||
+        (capExceededText !== undefined &&
+          !(variationActionable && variation !== null))) && (
         <p role="alert" className="text-sm text-destructive">
-          {conflictText}
+          {conflictText ?? capExceededText}
         </p>
       )}
       {/* 裁决状态卡（#824）：三种要显示的状态（等待裁决 / 已要求返工 /

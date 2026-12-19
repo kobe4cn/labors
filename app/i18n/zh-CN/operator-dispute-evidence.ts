@@ -80,6 +80,20 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.form.badFaith.reason": "恶意发起理由",
   "operator.disputeEvidence.form.badFaith.reasonHelp":
     "纯文本，最多 500 字，不能含制表符或换行。",
+  // Bad-faith Flag 卡片（#2174，GLOSSARY「Bad-faith Flag」）：只读展示这单
+  // 发单方（组织单就是 orgId）的标记 / 撤销记录与当前状态。理由只作审计
+  // 记录，不展示给工人和发单方（#439 只做中性提示）。没有记录时只出
+  // 「未标记」状态与空态文案，不出表格。
+  "operator.disputeEvidence.section.badFaith": "恶意发起标记",
+  "operator.disputeEvidence.badFaith.status.flagged": "已标记",
+  "operator.disputeEvidence.badFaith.status.clear": "未标记",
+  "operator.disputeEvidence.badFaith.column.action": "动作",
+  "operator.disputeEvidence.badFaith.column.operator": "操作人",
+  "operator.disputeEvidence.badFaith.column.at": "时间",
+  "operator.disputeEvidence.badFaith.column.reason": "理由",
+  "operator.disputeEvidence.badFaith.action.flag": "标记",
+  "operator.disputeEvidence.badFaith.action.revoke": "撤销",
+  "operator.disputeEvidence.badFaith.empty": "暂无标记与撤销记录。",
   "operator.disputeEvidence.form.submit": "提交裁决",
   "operator.disputeEvidence.form.saving": "提交中",
   "operator.disputeEvidence.form.error.invalid_kind": "请选择一种裁决。",

@@ -339,8 +339,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.variation.conflict":
     "这条 Variation 已无法在这里回应，刷新后查看最新状态。",
   // 批准时超出累计上限的 409（#727、#643）：不是状态冲突，Variation 仍可拒绝。
+  // #2162 起显示在待批准卡片内，文案说明超的是「已批准合计（含本笔）」。
   "requester.jobDetail.variation.capExceeded":
-    "批准后已批准的 Variation 累计金额会超过这单的价格，无法批准，可以选择拒绝。",
+    "已批准的 Variation 加上这笔的合计会超过这单的价格，无法批准，可以选择拒绝。",
   // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
   // 拼（t 不支持插值）；全退要写明平台服务费不退（#22 决定 1A），三条都
   // 注明裁决为终局（GLOSSARY「Dispute」）。

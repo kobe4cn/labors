@@ -6227,7 +6227,8 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
       );
       expect(moved?.status).toBe("withdrawn");
       expect((await repo.getJob(job.id))?.status).toBe("open");
-      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+      // 两条都是 job.id：#2191 起 Grab 成功也发一条，回到 open 再发一条
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id, job.id]));
     } finally {
       await listener.stop();
     }
@@ -6287,9 +6288,17 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
         "open",
         [],
       );
-      await vi.waitFor(() => expect(listener.jobIds).toEqual([openJobRow.id]));
-      expect(listener.jobIds).not.toContain(expiredJob.id);
-      expect(listener.jobIds).not.toContain(cancelledJob.id);
+      // #2191 起 Grab 成功也发一条：expiredJob、cancelledJob 各自的
+      // Grab 信号在列，但转 expired / cancelled 本身不发——各自只出现
+      // 一次（来自 Grab），openJobRow 两条（Grab + 回到 open）
+      await vi.waitFor(() =>
+        expect(listener.jobIds).toEqual([
+          expiredJob.id,
+          cancelledJob.id,
+          openJobRow.id,
+          openJobRow.id,
+        ]),
+      );
     } finally {
       await listener.stop();
     }
@@ -6398,8 +6407,16 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
         "succeeded",
         secureEntries(anchor.id),
       );
+      // #2191 起 Grab 成功也发一条：grabbedJob、expiredJob 的 Grab 信号
+      // 在列，但前置不符回滚与转 expired 本身不发；settled 只有一条
+      //（重投 false）、anchor 是最后的正面锚点
       await vi.waitFor(() =>
-        expect(listener.jobIds).toEqual([settled.id, anchor.id]),
+        expect(listener.jobIds).toEqual([
+          settled.id,
+          grabbedJob.id,
+          expiredJob.id,
+          anchor.id,
+        ]),
       );
     } finally {
       await listener.stop();
@@ -6409,7 +6426,7 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
   it("pg_notify 失败只记日志：settle 仍返回 true、Job 照常 open", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     // drizzle 的事务走从池里借出的 client，不经过 pool.query：这个
-    // spy 只拦得住 notifyJobOpened 的 pg_notify。
+    // spy 只拦得住 notifyJobListChanged 的 pg_notify。
     const original = pool.query.bind(pool);
     const querySpy = vi.spyOn(pool, "query");
     querySpy.mockImplementation(async (text: unknown, values?: unknown[]) => {
@@ -6429,6 +6446,323 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
         await repo.settleJobPayment(job.id, "succeeded", secureEntries(job.id)),
       ).toBe(true);
       expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 日志只写 jobId 和错误名（完整文案 + 恰一次），pg_notify 恰好
+      // 被拦一次（业务事务的 SQL 没有被这个 spy 拦下）
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        `notify job_opened failed (jobId=${job.id}): PgNotifyDown`,
+      );
+      const notified = querySpy.mock.calls.filter(
+        (call) => typeof call[0] === "string" && call[0].includes("pg_notify"),
+      );
+      expect(notified).toHaveLength(1);
+    } finally {
+      querySpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+// 抢单列表变化的 NOTIFY（#2191，#1108 拆 1/5）：Grab、取消 / 过期
+// 下架、改价（含 Top-up 涨价）也让抢单列表变化，同一个 channel、
+// payload 仍是 jobId、都在事务提交后发。写失败 / 回滚、以及只写推送
+// 标记这类 status 与价格都没变的写入（调度进程会自己走
+// transitionOpenJobWithEntries 写标记）不发，否则调度进程被自己的
+// 写入再触发一轮。
+describePg("抢单列表变化的 NOTIFY（#2191）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 同上面 #1107 的 describe：另开一条连接 LISTEN，收集 payload。 */
+  async function startListening(): Promise<{
+    jobIds: string[];
+    stop: () => Promise<void>;
+  }> {
+    const client = new Client({ connectionString: pgTestUrl() });
+    const jobIds: string[] = [];
+    client.on("error", () => {});
+    await client.connect();
+    await client.query(`LISTEN ${JOB_OPENED_CHANNEL}`);
+    client.on("notification", (message) => {
+      if (message.channel === JOB_OPENED_CHANNEL) {
+        jobIds.push(message.payload ?? "");
+      }
+    });
+    return { jobIds, stop: () => client.end() };
+  }
+
+  const APPLIED_AT = new Date("2026-01-05T09:00:00.000Z");
+  function topUpEntries(jobId: string): NewLedgerEntry[] {
+    const at = new Date("2026-01-05T08:55:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount: 2_000,
+        jobId,
+        memo: "Top-up Secured Amount",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 106,
+        jobId,
+        memo: "Top-up Service Fee",
+      },
+    ];
+  }
+
+  it("claimJob 成功（Job 被 Grab）提交后发 NOTIFY，payload 是 jobId", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("Grab 通知"));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+      expect(claimed?.status).toBe("grabbed");
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("claimJob 抢空（已被抢走）与比价失败回滚都不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("抢空不通知"));
+      expect(await repo.claimJob(job.id, "worker-1", GRAB_AT)).toBeDefined();
+      // 抢单冲突：条件 UPDATE 更新 0 行，返回 undefined，不写不通知
+      expect(await repo.claimJob(job.id, "worker-2", GRAB_AT)).toBeUndefined();
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      // 只有第一笔抢到的 Assignment，失败的抢空没有留下写入
+      expect(
+        (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+      ).toHaveLength(1);
+
+      // 比价失败：GrabRejectedError 在事务内抛错回滚，Job 保持 open、
+      // 没有 Assignment
+      const priceJob = await repo.saveJob(openJob("比价失败不通知"));
+      await expect(
+        repo.claimJob(priceJob.id, "worker-3", GRAB_AT, undefined, 999),
+      ).rejects.toThrow(/price changed/);
+      expect((await repo.getJob(priceJob.id))?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.jobId === priceJob.id),
+      ).toHaveLength(0);
+
+      // 正面锚点：另一张单的 Grab 信号到了，说明上面三步若发过也早该到了
+      const anchor = await repo.saveJob(openJob("抢空对照"));
+      await repo.claimJob(anchor.id, "worker-4", GRAB_AT);
+      await vi.waitFor(() =>
+        expect(listener.jobIds).toEqual([job.id, anchor.id]),
+      );
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("transitionOpenJobWithEntries 取消、过期、改价各发一条 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      // 取消（open → cancelled，业务侧 app/core/marketplace/jobs.ts）
+      const cancelledJob = await repo.saveJob(openJob("取消通知"));
+      const cancelled = await repo.transitionOpenJobWithEntries(
+        { ...cancelledJob, status: "cancelled" },
+        { status: "open", price: cancelledJob.price },
+        [],
+      );
+      expect(cancelled?.status).toBe("cancelled");
+
+      // 过期下架（open → expired，业务侧 app/core/job-expiry.ts）
+      const expiredJob = await repo.saveJob(openJob("过期通知"));
+      const expired = await repo.transitionOpenJobWithEntries(
+        { ...expiredJob, status: "expired" },
+        { status: "open", price: expiredJob.price },
+        [],
+      );
+      expect(expired?.status).toBe("expired");
+
+      // 改价（status 不变、价格变了，业务侧降价 app/core/marketplace/jobs.ts）
+      const changedJob = await repo.saveJob(openJob("降价通知"));
+      const changed = await repo.transitionOpenJobWithEntries(
+        { ...changedJob, price: changedJob.price - 1_000 },
+        { status: "open", price: changedJob.price },
+        [],
+      );
+      expect(changed?.price).toBe(changedJob.price - 1_000);
+      expect(changed?.status).toBe("open");
+
+      await vi.waitFor(() =>
+        expect(listener.jobIds).toEqual([
+          cancelledJob.id,
+          expiredJob.id,
+          changedJob.id,
+        ]),
+      );
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("transitionOpenJobWithEntries 只写推送标记（status 与价格都没变）不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      // 调度进程的推送规则（app/core/new-job-push-rule.ts）推完就写
+      // 这个标记：发了会被自己的写入再触发一轮扫描
+      const job = await repo.saveJob(openJob("只写标记不通知"));
+      const marked = await repo.transitionOpenJobWithEntries(
+        { ...job, newJobPushedAt: GRAB_AT },
+        { status: "open", price: job.price },
+        [],
+      );
+      expect(marked?.newJobPushedAt).toEqual(GRAB_AT);
+      expect(marked?.status).toBe("open");
+
+      // 正面锚点：同一窗口取消的信号照常到达
+      const anchor = await repo.saveJob(openJob("只写标记对照"));
+      await repo.transitionOpenJobWithEntries(
+        { ...anchor, status: "cancelled" },
+        { status: "open", price: anchor.price },
+        [],
+      );
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([anchor.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("transitionOpenJobWithEntries 条件没命中（返回 undefined）不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("条件不符不通知"));
+      // 期望价格与当前不符：条件 UPDATE 更新 0 行，什么都不写
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          { ...job, status: "cancelled" },
+          { status: "open", price: job.price + 500 },
+          [],
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 正面锚点：同一窗口取消的信号照常到达
+      const anchor = await repo.saveJob(openJob("条件不符对照"));
+      await repo.transitionOpenJobWithEntries(
+        { ...anchor, status: "cancelled" },
+        { status: "open", price: anchor.price },
+        [],
+      );
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([anchor.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("applyTopUpPriceChange 改价成功提交后发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("Top-up 涨价通知"));
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      const changed = await repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        topUpEntries(job.id),
+        APPLIED_AT,
+      );
+      expect(changed?.price).toBe(job.price + 2_000);
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("applyTopUpPriceChange 条件没命中与记账失败回滚都不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("Top-up 不通知"));
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      // 条件 UPDATE 没命中（期望价与当前不符）：返回 undefined
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price + 500 },
+          topUpEntries(job.id),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      // 记账在事务内真实失败（amount 超出 bigint）：整体回滚
+      await expect(
+        repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          [{ ...topUpEntries(job.id)[0], amount: 10_000_000_000_000_000_000 }],
+          APPLIED_AT,
+        ),
+      ).rejects.toThrow(/ledger_entries/);
+      expect((await repo.getJob(job.id))?.price).toBe(job.price);
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+
+      // 正面锚点：重试成功（金额合法）的信号到了，说明上面两步若发过也早该到了
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+          APPLIED_AT,
+        ),
+      ).toBeDefined();
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("pg_notify 失败只记日志：claimJob 仍返回 Assignment、Job 照常 grabbed", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    // drizzle 的事务走从池里借出的 client，不经过 pool.query：这个
+    // spy 只拦得住 notifyJobListChanged 的 pg_notify。
+    const original = pool.query.bind(pool);
+    const querySpy = vi.spyOn(pool, "query");
+    querySpy.mockImplementation(async (text: unknown, values?: unknown[]) => {
+      if (typeof text === "string" && text.includes("pg_notify")) {
+        const failure = new Error("pg_notify 不可用");
+        failure.name = "PgNotifyDown";
+        throw failure;
+      }
+      return original(text as string, values as unknown[]);
+    });
+    try {
+      const job = await repo.saveJob(openJob("Grab 通知失败照常"));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+      expect(claimed?.status).toBe("grabbed");
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
 
       // 日志只写 jobId 和错误名（完整文案 + 恰一次），pg_notify 恰好
       // 被拦一次（业务事务的 SQL 没有被这个 spy 拦下）
