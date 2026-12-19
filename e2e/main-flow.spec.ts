@@ -2117,19 +2117,28 @@ test.describe.serial("主链路", () => {
         response.request().method() === "POST" &&
         new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
     );
-    await hidden.evaluate((input) => {
+    // 确认步骤的表单是 multipart（#2301 照片随发布提交），Chromium 不把带
+    // 文件字段的 multipart 请求体交给 Playwright（postData 为空），改在提交
+    // 前读出这次要提交的字段。
+    const body = await hidden.evaluate((input) => {
       const form = (input as HTMLInputElement).form!;
       const intent = document.createElement("input");
       intent.type = "hidden";
       intent.name = "intent";
       intent.value = "publish";
       form.appendChild(intent);
+      const fields = new FormData(form);
       form.requestSubmit();
+      return {
+        intent: fields.get("intent"),
+        onBehalfOf: fields.get("onBehalfOf"),
+        enctype: form.enctype,
+      };
     });
     const response = await published;
-    const body = new URLSearchParams(response.request().postData() ?? "");
-    expect(body.get("intent")).toBe("publish");
-    expect(body.get("onBehalfOf")).toBe(demoOrg.id);
+    expect(body.enctype).toBe("multipart/form-data");
+    expect(body.intent).toBe("publish");
+    expect(body.onBehalfOf).toBe(demoOrg.id);
     // 生产构建没有支付网关：action 在进命令层前就返回 503（沙箱 dev 有
     // 网关时这一步是命令层的 409，见 .browser-check 截图）。
     expect(response.status()).toBe(503);
