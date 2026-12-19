@@ -54,6 +54,13 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   款后能再写新行，主键要换成 WHERE voided_at IS NULL 的部分唯一索引。
  *   同一迁移先建部分唯一索引再删旧主键（写法同 0030），未作废的行仍然
  *   每个分录至多一条，中途也没有失去唯一约束的窗口。
+ * - 0086（#2343，#2276 的 sandcastle:decided 拆分路径选 A）：删除
+ *   gateway_refund_parts 的复合主键 (ledger_entry_id, payment_intent_id)。
+ *   删约束不删数据：parts 作废（Top-up 拆分路径的 refund.failed）要求
+ *   同一分录、同一笔付款在作旧 part 后能再写新行，主键要换成 WHERE
+ *   voided_at IS NULL 的部分唯一索引。同一迁移先建部分唯一索引再删旧
+ *   主键（写法同 0085），未作废的行仍然每个 (分录, PI) 至多一条，中途
+ *   也没有失去唯一约束的窗口。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -107,6 +114,11 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0085_",
     statement:
       'ALTER TABLE "gateway_refunds" DROP CONSTRAINT "gateway_refunds_pkey"',
+  },
+  {
+    filePrefix: "0086_",
+    statement:
+      'ALTER TABLE "gateway_refund_parts" DROP CONSTRAINT "gateway_refund_parts_ledger_entry_id_payment_intent_id_pk"',
   },
 ];
 
