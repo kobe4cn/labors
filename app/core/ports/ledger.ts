@@ -75,6 +75,21 @@ export interface GatewayRefundPartRecord {
 }
 
 /**
+ * listVoidableGatewayRefunds 的行（#2343）：一个 Job 里还没作废的网关
+ * 退款（gateway_refunds 和 gateway_refund_parts 两类，作废命令与登记页
+ * 从这里挑要作废的退款）。refundId 是两条表的 reference；status 是该
+ * 退款号在 gateway_refund_events 里的最新状态（refund_id 是主键、一个
+ * 退款号只有一行），没有事件时为 null。
+ */
+export interface VoidableGatewayRefund {
+  ledgerEntryId: string;
+  refundId: string;
+  amount: Cents;
+  createdAt: Date;
+  status: GatewayRefundStatus | null;
+}
+
+/**
  * 网关外退款登记（gateway_refund_registrations，#1995，ADR 0018）：钱已在
  * Stripe 后台手工退了、平台没记录时，Operator 把退款号登记到一条退款
  * 分录上。amount 含 Service Fee，与 gateway_refunds 口径一致。
@@ -257,13 +272,14 @@ export interface LedgerRepository {
    * 作废一条已发出的网关退款（gateway_refund_voids，#2342）：refund.failed
    * 之后把这条退款作废，分录回到待派发，派发规则下一轮重新派发。行不
    * 删（#2096 Q3=C），只置 voided_at，并在 gateway_refund_voids 追加一条
-   * 作废记录（谁、何时、为什么），两处写进同一个事务。只在该分录的未
-   * 作废行 reference = refundId 时作废，返回 true；退款号不匹配或该分录
-   * 已没有未作废行（已作废、或本来就没发过）时返回 false，两张表都不
-   * 写。作废记录里留一份被作废的金额与 created_at（refunded_at）。
+   * 作废记录（谁、何时、为什么），两处写进同一个事务。先在该分录的未
+   * 作废 gateway_refunds 行里找 reference = refundId 的；没有再找该分录
+   * 未作废的 gateway_refund_parts（#2343，Top-up 拆分路径）。找到就作废
+   * 并返回 true；退款号不匹配或该分录已没有未作废行（已作废、或本来
+   * 就没发过）时返回 false，两张表都不写。作废记录里留一份被作废的
+   * 金额与 created_at（refunded_at），parts 的作废金额取 part 金额。
    *
-   * 不校验操作者权限、24 小时窗口与退款事件状态——这些由命令层做；
-   * gateway_refund_parts 的作废不在这里（下一张子票）。
+   * 不校验操作者权限、24 小时窗口与退款事件状态——这些由命令层做。
    */
   voidGatewayRefund(input: GatewayRefundVoidInput): Promise<boolean>;
   /** 落一条退款差额记录；同一 ledgerEntryId 重复落幂等，不报错。 */
@@ -279,6 +295,14 @@ export interface LedgerRepository {
    * （或整理后全是非法形状的 id）直接返回空结果、不查库。顺序不作约定。
    */
   listGatewayRefundParts(jobIds: readonly string[]): Promise<GatewayRefundPartRecord[]>;
+  /**
+   * 按 Job 一次查出可作废的退款（#2343，作废命令与登记页的候选列表）：
+   * 该 Job 未作废的 gateway_refunds 行与 gateway_refund_parts 行，一条
+   * SQL（两路 UNION ALL，各自按退款号 LEFT JOIN gateway_refund_events
+   * 取最新状态，没有事件时 status 为 null）。非法形状的 jobId 返回空
+   * 结果、不查库；查询次数不随全平台数据量增长（#1101）。顺序不作约定。
+   */
+  listVoidableGatewayRefunds(jobId: string): Promise<VoidableGatewayRefund[]>;
   /**
    * 落一条 Stripe 退款事件（gateway_refund_events，#1996）：同一 refundId
    * 首次写入插入，返回 { previousStatus: undefined }；再写只更新 status

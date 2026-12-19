@@ -1977,6 +1977,192 @@ describePg("网关退款作废（PG 专属，#2342）", () => {
   });
 });
 
+// 拆分路径（gateway_refund_parts）的作废与可作废退款列表（#2343）的 PG
+// 专属部分：契约用例锁行为一致，这里锁作废记录行的列内容（金额取 part
+// 金额、refunded_at 取 part 的 created_at）、部分唯一索引只约束未作废
+// 行的直接行为，以及 listVoidableGatewayRefunds 的查库次数。
+describePg("网关退款拆分的作废与列表（PG 专属，#2343）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const RECORDED_AT = new Date("2026-06-02T09:00:00.000Z");
+  const VOID_AT = new Date("2026-06-03T10:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  async function refundEntry(jobId = "job-pvoid") {
+    return repo.appendLedgerEntry({
+      at: RECORDED_AT,
+      from: `SECURED:${jobId}`,
+      to: "REQUESTER:requester-1",
+      amount: 12_345,
+      jobId,
+      memo: "Refund Secured Amount",
+    });
+  }
+
+  async function insertPart(
+    ledgerEntryId: string,
+    paymentIntentId: string,
+    reference: string,
+    amount = 4_000,
+    createdAt: Date = RECORDED_AT,
+  ) {
+    await pool.query(
+      `INSERT INTO gateway_refund_parts (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
+       VALUES ($1, 'job-pvoid', $2, $3, $4, $5)`,
+      [ledgerEntryId, paymentIntentId, amount, reference, createdAt],
+    );
+  }
+
+  async function voidRows() {
+    const { rows } = await pool.query(
+      `SELECT ledger_entry_id, refund_id, amount, refunded_at, operator_id, reason, at
+       FROM gateway_refund_voids ORDER BY at`,
+    );
+    return rows;
+  }
+
+  it("作废 part：voided_at 写进 gateway_refund_parts，作废记录的金额取 part 金额、refunded_at 取 part 的 created_at", async () => {
+    const entry = await refundEntry();
+    await insertPart(entry.id, "pi_pvoid", "re_pvoid_part", 4_000);
+
+    expect(
+      await repo.voidGatewayRefund({
+        ledgerEntryId: entry.id,
+        refundId: "re_pvoid_part",
+        operatorId: "operator-9",
+        reason: "refund.failed, redispatch",
+        at: VOID_AT,
+      }),
+    ).toBe(true);
+
+    expect(
+      (
+        await pool.query(
+          "SELECT voided_at FROM gateway_refund_parts WHERE ledger_entry_id = $1",
+          [entry.id],
+        )
+      ).rows,
+    ).toEqual([{ voided_at: VOID_AT }]);
+    // 分录金额 12_345、part 金额 4_000：作废记录记的是 part 的 4_000
+    expect(await voidRows()).toEqual([
+      {
+        ledger_entry_id: entry.id,
+        refund_id: "re_pvoid_part",
+        amount: "4000",
+        refunded_at: RECORDED_AT,
+        operator_id: "operator-9",
+        reason: "refund.failed, redispatch",
+        at: VOID_AT,
+      },
+    ]);
+  });
+
+  it("退款号不匹配 / 已作废 / 没发过：parts 不作废、不多写作废记录", async () => {
+    const entry = await refundEntry();
+    await insertPart(entry.id, "pi_pvoid", "re_pvoid_once", 4_000);
+    expect(
+      await repo.voidGatewayRefund({
+        ledgerEntryId: entry.id,
+        refundId: "re_pvoid_other_refund",
+        operatorId: "operator-1",
+        reason: "refund.failed",
+        at: VOID_AT,
+      }),
+    ).toBe(false);
+    expect(
+      (
+        await pool.query(
+          "SELECT voided_at FROM gateway_refund_parts WHERE ledger_entry_id = $1",
+          [entry.id],
+        )
+      ).rows,
+    ).toEqual([{ voided_at: null }]);
+    expect(await voidRows()).toEqual([]);
+
+    // 作废过的 part 再作废一次：同样返回 false、不多写
+    expect(
+      await repo.voidGatewayRefund({
+        ledgerEntryId: entry.id,
+        refundId: "re_pvoid_once",
+        operatorId: "operator-1",
+        reason: "refund.failed",
+        at: VOID_AT,
+      }),
+    ).toBe(true);
+    expect(
+      await repo.voidGatewayRefund({
+        ledgerEntryId: entry.id,
+        refundId: "re_pvoid_once",
+        operatorId: "operator-1",
+        reason: "refund.failed",
+        at: VOID_AT,
+      }),
+    ).toBe(false);
+    expect(await voidRows()).toHaveLength(1);
+  });
+
+  it("部分唯一索引只约束未作废行：作废后同一 (分录, PI) 能再插；两条未作废撞新索引名", async () => {
+    const entry = await refundEntry();
+    await insertPart(entry.id, "pi_pvoid", "re_pvoid_first", 4_000);
+    expect(
+      await repo.voidGatewayRefund({
+        ledgerEntryId: entry.id,
+        refundId: "re_pvoid_first",
+        operatorId: "operator-1",
+        reason: "refund.failed",
+        at: VOID_AT,
+      }),
+    ).toBe(true);
+
+    // 作废后同一组键写进新 part：部分唯一索引不看作废行
+    await insertPart(entry.id, "pi_pvoid", "re_pvoid_second", 3_000, VOID_AT);
+    expect(
+      (
+        await pool.query(
+          "SELECT reference, voided_at FROM gateway_refund_parts WHERE ledger_entry_id = $1 ORDER BY created_at",
+          [entry.id],
+        )
+      ).rows,
+    ).toEqual([
+      { reference: "re_pvoid_first", voided_at: VOID_AT },
+      { reference: "re_pvoid_second", voided_at: null },
+    ]);
+
+    // 两条未作废的行撞的是部分唯一索引（迁移 0086 去掉了复合主键，
+    // 索引名改了之后 registerExternalRefundPart 的冲突映射要跟上）
+    await expect(
+      insertPart(entry.id, "pi_pvoid", "re_pvoid_dup", 2_000),
+    ).rejects.toThrow(/gateway_refund_parts_active_unique/);
+  });
+
+  it("listVoidableGatewayRefunds 查库次数是常数，不随全平台退款数增长", async () => {
+    const entry = await refundEntry();
+    await insertPart(entry.id, "pi_pvoid", "re_pvoid_count", 4_000);
+    const query = vi.spyOn(pool, "query");
+    try {
+      const rows = await repo.listVoidableGatewayRefunds("job-pvoid");
+      expect(rows).toHaveLength(1);
+      // 一条 UNION ALL 查询拿全部，不随数据量增长（#1101）
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // Job 照片（#2264）的 PG 专属部分：两次写入都过了「本单已有照片」的预检
 // 时，后到的批量 insert 撞主键 (job_id, position)，要转成
 // JobPhotosAlreadySavedError 而不是脱敏后的原始错误。契约里的并发用例在
