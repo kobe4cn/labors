@@ -265,10 +265,15 @@ export function refundDispatchRule(deps: {
         refundedForEntry,
       } = input;
       const gatewayRefunds = await deps.payments.listRefunds(paymentIntentId);
+      // 端口约定 listRefunds 只返回本 PI 的退款（真实实现与 Fake 版都按
+      // PI 查），合计这里再按 PI 过滤一道只是防御：万一混进别的 PI 的行
+      // （测试用 mock 造得出来），不能抬高了合计、也不能被当成下面的
+      // ownRefund——ownRefund 一直按 PI 过滤
       const gatewayTotal = gatewayRefunds
         .filter(
           (refund) =>
-            refund.status === "succeeded" || refund.status === "pending",
+            refund.paymentIntentId === paymentIntentId &&
+            (refund.status === "succeeded" || refund.status === "pending"),
         )
         .reduce((total, refund) => total + refund.amount, 0);
       // 网关上这笔 PI 里本分录自家发的有效退款（metadata 带分录 id，
