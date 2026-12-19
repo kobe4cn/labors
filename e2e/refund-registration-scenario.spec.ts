@@ -354,7 +354,7 @@ test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 
   await expect(ddAfter(dialog, "Remaining")).toHaveText(nzd(priceEntry.amount));
   await confirm.click();
   const mismatch = page.getByText(
-    "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.",
+    "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.",
     { exact: true },
   );
   await expect(mismatch).toHaveCount(1);

@@ -266,9 +266,9 @@ async function seedRegistrable() {
 
 /** 拆分路径 amountMismatch 的完整文案（#2309，渲染测试同一口径）。 */
 const SPLIT_MISMATCH_EN =
-  "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.";
+  "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.";
 const SPLIT_MISMATCH_ZH =
-  "拆分登记的分录，每笔退款应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。";
+  "拆分登记的分录，每笔退款应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。";
 
 /**
  * 拆分路径种子（#2096 / #2309，照 refund-registration.test.ts 的
