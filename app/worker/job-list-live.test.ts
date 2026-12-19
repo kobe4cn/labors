@@ -203,16 +203,16 @@ describe("createJobListLive", () => {
   });
 
   it("验收标准 3：环境没有 EventSource 时不建连接、不报错、不触发重新加载", () => {
-    const revalidate = vi.fn();
-    const live = createJobListLive(createDeps());
+    const deps = createDeps();
+    const live = createJobListLive(deps);
 
     expect(() => live.start()).not.toThrow();
     expect(FakeEventSource.constructed).toHaveLength(0);
-    expect(revalidate).toHaveBeenCalledTimes(0);
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
 
     // 等过防抖窗口也不会有变化（没有任何信号来源）。
     vi.advanceTimersByTime(DEBOUNCE_MS * 5);
-    expect(revalidate).toHaveBeenCalledTimes(0);
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
   });
 
   it("验收标准 3：连接出错不抛错、不 close（保留浏览器自带重连）、不触发重新加载", () => {
