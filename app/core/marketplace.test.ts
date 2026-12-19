@@ -1693,7 +1693,9 @@ describe("publishJob 开放阶段（#741）", () => {
         id: "wc-2167-pending",
         typeId: "plumber",
         status: "pending" as const,
-        expiresAt: undefined,
+        // #2215：给一个未来的 expiresAt，排除「因为没填到期日而无效」
+        // 的干扰，单独证明 status 判定（pending 不算有效）生效。
+        expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
       },
     },
   ];
@@ -1767,12 +1769,113 @@ describe("publishJob 开放阶段（#741）", () => {
     );
   });
 
+  // #2215：owner 唯一的 Favorite 当前被 Ban 时不算候选，Favorite 专属期
+  // 被跳过；判法与 grab 的 banned 拦截一致（activeBanFromEvents，到期
+  // 时刻 ≤ now 算已到期，边界「到期那一刻起不再拦」）。Job 用默认
+  // test-zero-fee（不要求 Credential），免得被 Credential 条件挡掉测
+  // 不出 Ban。Ban 的 Worker 必须先 createUser（banWorker 对不存在的
+  // 用户抛错，listWorkersWithBan 也只列 role='worker' 的 users），同
+  // grab 拦截 describe 的 createBannedWorker；每个 it 都有独立的
+  // setup()，固定手机号不会跨用例撞唯一约束。
+  const HOUR_MS = 3_600_000;
+  const bannedFavoriteCases = [
+    {
+      label: "被 Ban 且无到期日（持续到解除）",
+      ban: { at: NOW, expiresAt: null as Date | null },
+      unbanAt: undefined as Date | undefined,
+      favoriteOpens: false,
+    },
+    {
+      label: "被 Ban 且到期日在未来",
+      ban: { at: NOW, expiresAt: new Date(NOW.getTime() + HOUR_MS) },
+      unbanAt: undefined as Date | undefined,
+      favoriteOpens: false,
+    },
+    {
+      label: "被 Ban 但已到期（expiresAt 在过去）",
+      ban: {
+        at: new Date(NOW.getTime() - 2 * HOUR_MS),
+        expiresAt: new Date(NOW.getTime() - HOUR_MS),
+      },
+      unbanAt: undefined as Date | undefined,
+      favoriteOpens: true,
+    },
+    {
+      label: "被 Ban 但到期时刻正好是发布时刻（≤ now 算已到期）",
+      ban: { at: new Date(NOW.getTime() - HOUR_MS), expiresAt: NOW },
+      unbanAt: undefined as Date | undefined,
+      favoriteOpens: true,
+    },
+    {
+      label: "被 Ban 后已解除",
+      ban: { at: new Date(NOW.getTime() - 2 * HOUR_MS), expiresAt: null },
+      unbanAt: new Date(NOW.getTime() - HOUR_MS),
+      favoriteOpens: true,
+    },
+  ];
+  it.each(bannedFavoriteCases)(
+    "owner 唯一的 Favorite $label：Ban 生效中不算 Favorite 候选，专属期跳过；已到期 / 已解除照常开",
+    async ({ ban, unbanAt, favoriteOpens }) => {
+      const { repo, marketplace } = await setup();
+      const worker = await repo.createUser({
+        phone: "+64219600002",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(candidateProfile({ userId: worker.id }));
+      await repo.setRequesterMark("r1", worker.id, "favorite");
+      // 断言夹具写进去了：banWorker / unbanWorker 撞状态时返回 false，
+      // 不断言的话用例会静默测成没 Ban 的情形。
+      expect(
+        await repo.banWorker({
+          workerId: worker.id,
+          operatorId: "operator-1",
+          reason: "Repeated no-shows after acceptance",
+          expiresAt: ban.expiresAt,
+          at: ban.at,
+        }),
+      ).toBe(true);
+      if (unbanAt !== undefined) {
+        expect(
+          await repo.unbanWorker({
+            workerId: worker.id,
+            operatorId: "operator-1",
+            reason: "Appeal upheld",
+            at: unbanAt,
+          }),
+        ).toBe(true);
+      }
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      const phase = await repo.getJobOpenPhase(job.id);
+      if (!favoriteOpens) {
+        // 生效中 Ban：不算候选，两段都等于发布时刻（这段也没有
+        // Priority 候选——没有完成记录判不到 senior / certified）。
+        expect(phase).toEqual(
+          expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+        );
+        expect(phase?.favoriteUntil).toEqual(NOW);
+      } else {
+        // 已到期 / 已解除：照常开 Favorite 专属期（同上面的反例对照，
+        // 绝对时刻锚定：发布时刻起 30 分钟）。
+        expect(phase).toEqual(
+          expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false),
+        );
+        expect(phase?.favoriteUntil).toEqual(
+          new Date(NOW.getTime() + 30 * 60_000),
+        );
+      }
+    },
+  );
+
   // #2167：判 Favorite 候选也不逐人查（#1611 的口径）——openPhaseForNewJob
   // 的两个判定共用一次批量读取：getWorkerProfile 与 listWorkerCredentials
   // 都是 0 次，listWorkerTierInputs 正好 1 次。不算候选的 mark 排在前面
   //（第一个不可见、第二个可见但缺有效 plumber），否则逐人查也只查一次
   // 就命中，spy 抓不到。
-  it("多个 Favorite mark 时判候选不逐人查：getWorkerProfile 与 listWorkerCredentials 都是 0 次，listWorkerTierInputs 1 次", async () => {
+  // #2215：Ban 状态同样一次批量读——listWorkersWithBan 正好 1 次
+  //（两个判定共用），activeBanFor 0 次（不逐人查）。
+  it("多个 Favorite mark 时判候选不逐人查：getWorkerProfile 与 listWorkerCredentials 都是 0 次，listWorkerTierInputs 与 listWorkersWithBan 各 1 次、activeBanFor 0 次", async () => {
     const { repo, marketplace } = await setup();
     // 第一个 favorite：不做 plumbing，对这张单不可见。
     await repo.saveWorkerProfile(
@@ -1806,8 +1909,10 @@ describe("publishJob 开放阶段（#741）", () => {
     const perWorker = [
       vi.spyOn(repo, "getWorkerProfile"),
       vi.spyOn(repo, "listWorkerCredentials"),
+      vi.spyOn(repo, "activeBanFor"),
     ];
     const batch = vi.spyOn(repo, "listWorkerTierInputs");
+    const banBatch = vi.spyOn(repo, "listWorkersWithBan");
     try {
       const job = await marketplace.publishJob({
         ...candidateJobInput(),
@@ -1819,15 +1924,17 @@ describe("publishJob 开放阶段（#741）", () => {
       }
       // 正好 1 次：Favorite 与 Priority 两个判定共用，没有各读一批。
       expect(batch).toHaveBeenCalledTimes(1);
+      expect(banBatch).toHaveBeenCalledTimes(1);
       expect(phase).toEqual(expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false));
     } finally {
-      for (const read of [...perWorker, batch]) read.mockRestore();
+      for (const read of [...perWorker, batch, banBatch]) read.mockRestore();
     }
   });
 
   // #1008：提前量不足 1 小时（computeOpenPhases 的两段必为 0）时不
-  // 扫描 Worker：就算 Favorite 与 certified 候选都在，四个读取也 0 次。
-  it("Time Window 开始前不足 1 小时：不扫描 Worker（四个读取 0 次），两段都等于发布时刻", async () => {
+  // 扫描 Worker：就算 Favorite 与 certified 候选都在，五个读取也 0 次
+  //（#2215 起 listWorkersWithBan 也只在这道批量读取里）。
+  it("Time Window 开始前不足 1 小时：不扫描 Worker（五个读取 0 次），两段都等于发布时刻", async () => {
     const { repo, marketplace } = await setup();
     try {
       await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
@@ -1842,6 +1949,7 @@ describe("publishJob 开放阶段（#741）", () => {
         vi.spyOn(repo, "listWorkerTierInputs"),
         vi.spyOn(repo, "listRequesterMarks"),
         vi.spyOn(repo, "getWorkerProfile"),
+        vi.spyOn(repo, "listWorkersWithBan"),
       ];
       try {
         const job = await marketplace.publishJob({
@@ -6745,7 +6853,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
   });
 
   // #1008：加价重开同样在提前量不足 1 小时时不扫描 Worker。
-  it("加价重开时距 Time Window 开始不足 1 小时：不扫描 Worker（四个读取 0 次），两段都等于改价时刻", async () => {
+  it("加价重开时距 Time Window 开始不足 1 小时：不扫描 Worker（五个读取 0 次），两段都等于改价时刻", async () => {
     const { repo, marketplace, clock } = await setup();
     try {
       await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
@@ -6764,6 +6872,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
         vi.spyOn(repo, "listWorkerTierInputs"),
         vi.spyOn(repo, "listRequesterMarks"),
         vi.spyOn(repo, "getWorkerProfile"),
+        vi.spyOn(repo, "listWorkersWithBan"),
       ];
       try {
         await marketplace.changeJobPrice("r1", job.id, 20_000);
