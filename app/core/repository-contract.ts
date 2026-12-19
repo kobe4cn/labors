@@ -7779,6 +7779,85 @@ export function repositoryContract(
         ).toEqual({ ok: false, reason: "duplicateRefundId" });
       });
 
+      it("registerExternalRefund 带 shortfall（首次付款上的部分退款，#2274）：gateway_refunds、差额表与审计表都落，分录不再可登记、不再派发", async () => {
+        const entry = await refundEntry();
+
+        expect(
+          await repo.registerExternalRefund({
+            ...registration(entry.id),
+            amount: 12_000,
+            shortfall: {
+              entryAmount: 12_345,
+              refundedAmount: 12_000,
+              shortfall: 345,
+            },
+          }),
+        ).toEqual({ ok: true });
+
+        expect(await repo.listGatewayRefundOutcomes(["job-1"])).toEqual({
+          refunds: [
+            {
+              ledgerEntryId: entry.id,
+              jobId: "job-1",
+              paymentIntentId: "pi_test_1",
+              amount: 12_000,
+              reference: "re_manual_1",
+            },
+          ],
+          shortfalls: [
+            {
+              ledgerEntryId: entry.id,
+              jobId: "job-1",
+              paymentIntentId: "pi_test_1",
+              entryAmount: 12_345,
+              refundedAmount: 12_000,
+              shortfall: 345,
+            },
+          ],
+        });
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([]);
+        expect(await repo.listGatewayRefundEntryIds()).toEqual(
+          new Set([entry.id]),
+        );
+        // 审计表写了：同一退款号再登记到另一条干净分录上被拒
+        const other = await refundEntry();
+        expect(
+          await repo.registerExternalRefund(registration(other.id)),
+        ).toEqual({ ok: false, reason: "duplicateRefundId" });
+      });
+
+      it("分录已有差额记录时带 shortfall 登记：返回 alreadyRecorded，三张表都不写", async () => {
+        const entry = await refundEntry();
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: entry.id,
+          jobId: "job-1",
+          paymentIntentId: "pi_test_1",
+          entryAmount: 12_345,
+          refundedAmount: 10_000,
+          shortfall: 2_345,
+        });
+        const before = await repo.listGatewayRefundOutcomes(["job-1"]);
+
+        expect(
+          await repo.registerExternalRefund({
+            ...registration(entry.id),
+            amount: 12_000,
+            shortfall: {
+              entryAmount: 12_345,
+              refundedAmount: 12_000,
+              shortfall: 345,
+            },
+          }),
+        ).toEqual({ ok: false, reason: "alreadyRecorded" });
+
+        expect(await repo.listGatewayRefundOutcomes(["job-1"])).toEqual(before);
+        // 审计表没写：同一退款号登记到另一条干净分录照常成功
+        const other = await refundEntry();
+        expect(
+          await repo.registerExternalRefund(registration(other.id)),
+        ).toEqual({ ok: true });
+      });
+
       it("退款号已登记过：返回 duplicateRefundId，两张表都不写", async () => {
         const first = await refundEntry();
         await repo.registerExternalRefund(registration(first.id));
