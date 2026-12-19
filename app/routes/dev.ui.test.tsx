@@ -259,7 +259,7 @@ describe("dev/ui 渲染", () => {
     // Worker 底部 4 项、Requester 导航与手机底栏、Operator 8 项。
     expect(html).toContain("Assignments");
     expect(html).toContain("Earnings");
-    expect(html).toContain("Saved workers");
+    expect(html).toContain("Favorites &amp; blocks");
     expect(html).toContain("Billing");
     expect(html).toContain("Post");
     expect(html).toContain("Overview");
@@ -280,7 +280,7 @@ describe("dev/ui 渲染", () => {
     expect(html.match(/aria-current="page"/g)).toHaveLength(5);
     expect(html).toContain("抢单");
     expect(html).toContain("收入");
-    expect(html).toContain("收藏的工人");
+    expect(html).toContain("收藏与拉黑");
     expect(html).toContain("账单");
     expect(html).toContain("概览");
     expect(html).toContain("履约");

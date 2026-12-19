@@ -1,8 +1,10 @@
 // Requester 外壳渲染测试（#797 验收标准 1、#799 验收标准 1、#837 顶栏通知
-// 铃铛、#1051 通知页不高亮）：没有页面的导航入口先隐藏——PC 顶栏不再出现
-// 收藏的工人 / 账单，手机底栏不再出现收藏 / 我的；有页面的入口（我的工单、
-// 发布）都是链接、没有禁用项；当前项（aria-current="page"）随页面切换：
-// 发布页高亮发布项（#799），其余 Requester 页面高亮「我的工单」；通知页
+// 铃铛、#1051 通知页不高亮、#2318 名单入口恢复）：名单入口（Favorites &
+// blocks）已恢复，PC 顶栏与手机底栏各一个链接；其余没有页面的入口（账单、
+// 手机「我的」）仍不出现；有页面的入口（我的工单、发布、Organization）都是
+// 链接、没有禁用项；当前项（aria-current="page"）随页面切换：
+// 发布页高亮发布项（#799），名单页高亮名单入口（#2318），其余 Requester
+// 页面高亮「我的工单」；通知页
 // 两套导航一项都不高亮（#1051）。#837 起顶栏有通知铃铛：
 // 有未读时角标带数、aria-label 带数，没有未读时两者都不带。写法照
 // app/routes/worker.render.test.tsx（createRoutesStub + hydrationData），
@@ -49,6 +51,19 @@ function renderLayout(
           path: "organizations/:orgId/payment-method",
           Component: () => null,
         },
+        // #2318：名单页也在布局下，stub 里要能匹配到 /requester/workers。
+        {
+          id: "routes/requester.workers",
+          path: "workers",
+          Component: () => null,
+        },
+        // 高亮匹配只认名单页本身或其子页面：给一个以 workers- 开头的
+        // 相邻路径当反例（stub 不加它的话整个 URL 匹配不到路由）。
+        {
+          id: "routes/requester.workers-x",
+          path: "workers-x",
+          Component: () => null,
+        },
         // #1051：通知页也在布局下，stub 里要能匹配到 /requester/notifications。
         {
           id: "routes/requester.notifications",
@@ -73,17 +88,20 @@ function renderLayout(
 const currentLink = (href: string) =>
   new RegExp(`<a[^>]*href="${href}"[^>]*aria-current="page"[^>]*>`, "g");
 
-describe("/requester 外壳渲染：导航只留有页面的入口（#797）", () => {
-  it("en：顶栏与底栏没有 Saved workers / Saved / Billing / Me，我的工单仍是链接", () => {
+describe("/requester 外壳渲染：名单入口恢复，其余没有页面的入口仍不进导航（#797）", () => {
+  it("en：顶栏与底栏各有一个 Favorites & blocks 链接，Billing / Me 仍不出现，我的工单仍是链接", () => {
     const html = renderLayout("en", "/requester/jobs");
 
-    // PC 顶栏与手机底栏的两套入口（文案见 app/i18n/en/common.ts 的
-    // common.nav.requester.* / common.nav.requesterMobile.*）都没有页面，隐藏。
-    expect(html).not.toContain("Saved workers");
-    expect(html).not.toContain("Saved");
-    expect(html).not.toContain("Billing");
+    // 名单入口已恢复（#2318）：PC 顶栏与手机底栏各一个指向
+    // /requester/workers 的链接（文案见 app/i18n/en/common.ts 的
+    // common.nav.requester.favorites / common.nav.requesterMobile.favorites，
+    // 静态渲染后 & 转义成 &amp;）。标签按整段 <span> 断言，不整页搜词。
+    expect(html.match(/<a[^>]*href="\/requester\/workers"/g)).toHaveLength(2);
+    expect(html.match(/<span>Favorites &amp; blocks<\/span>/g)).toHaveLength(2);
+    // 没有页面的入口仍不出现：账单（PC 与手机共用 key billing）、手机「我的」。
     // 手机底栏的 Me 需要用整段 <span> 判别：账户菜单等属性里不含它，
     // 且「我的工单」文案不与之冲突（en 无冲突，zh 见下）。
+    expect(html).not.toContain("Billing");
     expect(html).not.toContain("<span>Me</span>");
     // 已实现的入口仍在：PC 与手机两套导航都链接到 /requester/jobs，
     // 发布项（#799 起有发布页）也都链接到 /requester/jobs/new，没有禁用项。
@@ -91,11 +109,11 @@ describe("/requester 外壳渲染：导航只留有页面的入口（#797）", (
     expect(html).not.toMatch(/<span[^>]*aria-disabled="true"/);
   });
 
-  it("zh-CN：顶栏与底栏没有收藏的工人 / 收藏 / 账单 / 我的（手机），我的工单仍是链接", () => {
+  it("zh-CN：顶栏与底栏各有一个「收藏与拉黑」链接，账单 / 我的（手机）仍不出现，我的工单仍是链接", () => {
     const html = renderLayout("zh-CN", "/requester/jobs");
 
-    expect(html).not.toContain("收藏的工人");
-    expect(html).not.toContain("收藏");
+    expect(html.match(/<a[^>]*href="\/requester\/workers"/g)).toHaveLength(2);
+    expect(html.match(/<span>收藏与拉黑<\/span>/g)).toHaveLength(2);
     expect(html).not.toContain("账单");
     // 「我的工单」包含「我的」三个字里的前两个，不能整页 not.toContain；
     // 用标签文字的整段 <span> 判别手机底栏的「我的」项。
@@ -139,6 +157,27 @@ describe("/requester 外壳渲染：导航高亮按当前页面切换（#799）"
     expect(html).not.toContain('aria-current="page"');
     expect(html).not.toMatch(currentLink("/requester/jobs"));
     expect(html).not.toMatch(currentLink("/requester/jobs/new"));
+  });
+});
+
+describe("/requester 外壳渲染：名单页高亮名单入口（#2318）", () => {
+  it("/requester/workers：名单入口是当前项（PC 顶栏与手机底栏各一次），「我的工单」不高亮", () => {
+    const html = renderLayout("en", "/requester/workers");
+
+    expect(html.match(/aria-current="page"/g)).toHaveLength(2);
+    expect(html.match(currentLink("/requester/workers"))).toHaveLength(2);
+    expect(html).not.toMatch(currentLink("/requester/jobs"));
+    expect(html).not.toMatch(currentLink("/requester/jobs/new"));
+  });
+
+  // 匹配按「等于 /requester/workers 或以其斜杠后缀开头」，不能只比前缀：
+  // /requester/workers-x 不是名单页，仍高亮「我的工单」。
+  it("/requester/workers-x：不高亮名单入口，仍高亮「我的工单」", () => {
+    const html = renderLayout("en", "/requester/workers-x");
+
+    expect(html.match(/aria-current="page"/g)).toHaveLength(2);
+    expect(html.match(currentLink("/requester/jobs"))).toHaveLength(2);
+    expect(html).not.toMatch(currentLink("/requester/workers"));
   });
 });
 

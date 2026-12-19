@@ -2228,20 +2228,23 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
-  // Saved workers / Billing，手机底栏只剩 Jobs 与 Post 两项（Favorites /
-  //「我的」没有页面）；发布项自 #799 起链接到发布页，不再是禁用项。
-  test("Requester 外壳导航：PC 顶栏与手机底栏只留有页面的入口（#797）", async () => {
+  // #797（外壳导航 1/3）+ #2318（名单入口恢复）：PC 顶栏与手机底栏都有
+  // 名单入口（Favorites & blocks）；账单、手机「我的」仍没有页面、不进
+  // 导航；发布项自 #799 起链接到发布页，不再是禁用项。
+  test("Requester 外壳导航：两套导航都有名单入口，没有页面的入口仍不进导航（#797、#2318）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs");
 
     const nav = page.getByRole("navigation", {
       name: "Requester main navigation",
     });
-    // #2177 起多了「Organization」项：My jobs、Post a job、Organization。
-    await expect(nav.getByRole("link")).toHaveCount(3);
+    // #2318 起多了名单入口：My jobs、Post a job、Favorites & blocks、
+    // Organization（#2177）。
+    await expect(nav.getByRole("link")).toHaveCount(4);
     await expect(nav.getByRole("link", { name: "Organization" })).toHaveCount(1);
-    await expect(nav.getByText("Saved workers")).toHaveCount(0);
+    await expect(
+      nav.getByRole("link", { name: "Favorites & blocks" }),
+    ).toHaveAttribute("href", "/requester/workers");
     await expect(nav.getByText("Billing")).toHaveCount(0);
 
     // 手机底栏在桌面视口被 md:hidden 收起来：getByRole 默认不匹配隐藏
@@ -2249,11 +2252,13 @@ test.describe.serial("主链路", () => {
     const mobileNav = page.locator(
       'nav[aria-label="Requester mobile navigation"]',
     );
-    await expect(mobileNav.locator("a")).toHaveCount(3);
+    await expect(mobileNav.locator("a")).toHaveCount(4);
     await expect(
       mobileNav.locator('a[href="/requester/organizations"]'),
     ).toHaveCount(1);
-    await expect(mobileNav.getByText("Saved")).toHaveCount(0);
+    await expect(
+      mobileNav.locator('a[href="/requester/workers"]'),
+    ).toHaveCount(1);
     await expect(mobileNav.getByText("Me")).toHaveCount(0);
   });
 
@@ -5799,7 +5804,8 @@ test.describe.serial("主链路", () => {
 
   // #2260（#1479 拆 2/4，票面 Browser check）：Favorite / Block 名单页
   // /requester/workers 只读查看。上一条收尾已把标记清零：先看到空状态；
-  // 在主单详情页收藏 worker-1 后手动打开名单页（本票不加导航入口），
+  // 在主单详情页收藏 worker-1 后直接打开名单页地址（导航入口由 #2318
+  // 接上，走通场景见下面 #2318 的用例），
   // 表格恰好一行、类型 Favorite、标题链到主单详情；.data 里不含
   // workerId（#739）。点标题跳到详情页。收尾点 Remove 把标记清零，不影响
   // 后面的步骤（Favorite 会改变发布页的专属期判断）。
@@ -5920,6 +5926,59 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Favorite this worker" }),
+    ).toBeVisible();
+  });
+
+  // #2318（#2262 拆 4b，#1479 场景验收）：名单入口恢复后的走通 e2e。
+  // 上一条收尾已把标记清零：在 Job 详情页收藏 worker-1 → 从导航点进名单页，
+  // 看到这一行（标题链接到该 Job）→ 点撤销后这一行消失 → 回到详情页，
+  // Favorite / Block 两个按钮都恢复。整场结束时标记清零，不影响后面的
+  // 步骤（Favorite 会改变发布页的专属期判断）。
+  test("requester-1 名单走通：详情页收藏，从导航进名单页看到该行，撤销后行消失、详情页按钮恢复（#2318）", async () => {
+    const page = requesterPage!;
+    await page.goto(`/requester/jobs/${jobId}`);
+    await page.getByRole("button", { name: "Favorite this worker" }).click();
+    await expect(page.getByText("Favorited", { exact: true })).toBeVisible();
+
+    try {
+      // 从导航点进名单页：导航链接与名单页 h1 同名，限定在 nav 里找。
+      await page
+        .getByRole("navigation", { name: "Requester main navigation" })
+        .getByRole("link", { name: "Favorites & blocks" })
+        .click();
+      await expect(page).toHaveURL("/requester/workers");
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Favorites & blocks" }),
+      ).toBeVisible();
+
+      // 恰好一行、标题链接指向主单（主链路里有多张同名「E2E main flow
+      // job」，按 href 区分）；行渲染出来之后再点行内的 Remove。
+      const rows = page.locator("tbody tr");
+      await expect(rows).toHaveCount(1);
+      const row = rows.first();
+      await expect(row.locator("td").first()).toHaveText("Favorite");
+      const link = row.getByRole("link");
+      await expect(link).toHaveAttribute("href", `/requester/jobs/${jobId}`);
+      const remove = row.getByRole("button", { name: "Remove" });
+      await expect(remove).toBeVisible();
+      await remove.click();
+      await expect(page).toHaveURL("/requester/workers");
+      await expect(rows).toHaveCount(0);
+      await expect(
+        page.getByText("You have not marked any workers yet."),
+      ).toBeVisible();
+    } finally {
+      // 失败时也把标记清零（写法照上面 #2217 用例的 finally）：已撤销则
+      // 名单里已没有这一行，removeRequesterMark 再删一次也不影响。
+      await repo.removeRequesterMark("requester-1", "worker-1");
+    }
+
+    await page.goto(`/requester/jobs/${jobId}`);
+    await expect(
+      page.getByRole("button", { name: "Favorite this worker" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Block this worker" }),
     ).toBeVisible();
   });
 
