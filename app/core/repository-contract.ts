@@ -4728,7 +4728,7 @@ export function repositoryContract(
       expect((await repo.getTopUpsByJobIds([])).size).toBe(0);
     });
 
-    it("listPendingTopUpsForInactiveJobs：一次查出 Job 已不是 open 的 pending Price Change Top-up，按创建顺序；open 的、applied / void / refunded 的与 Variation 的都不进结果（#2328）", async () => {
+    it("listPendingTopUpsForInactiveJobs：一次查出 Job 状态已与其来源不匹配的 pending Top-up——price_change 要 Job 不再 open、variation 要 Job 不再 grabbed——按创建顺序；其余的不进结果（#2328、#2296）", async () => {
       // Job 状态四种：open 不进结果，grabbed / cancelled / expired 都进
       //（#1101 口径：整批候选一条查询，结果集不随全表 Job 数增长）。
       async function openToStatus(
@@ -4754,6 +4754,18 @@ export function repositoryContract(
         );
         return base;
       }
+      // Variation 的 Job 已被 Grab：updateJob 整体覆盖但不碰坐标
+      //（#1831），直接改业务状态造 cancelled / expired。
+      async function grabbedToStatus(
+        base: { job: Job; topUp: TopUp },
+        status: "cancelled" | "expired" | "open",
+      ): Promise<void> {
+        const current = await repo.getJob(base.job.id);
+        if (current === undefined) {
+          throw new Error(`job ${base.job.id} missing after transition`);
+        }
+        await repo.updateJob({ ...current, status });
+      }
       const grabbed = await openToStatus(1, "grabbed");
       const cancelled = await openToStatus(2, "cancelled");
       const expired = await openToStatus(3, "expired");
@@ -4775,12 +4787,18 @@ export function repositoryContract(
       expect(
         await repo.markTopUpRefunded(refunded.topUp.id, "re_contract_2328"),
       ).toBe(true);
-      // Variation 的 pending Top-up（Job 已被 Grab）目前不进结果，
-      // #2296 会把它的条件加进同一个查询
-      const { topUp: variationTopUp } = await grabbedJobWithVariationTopUp(
-        repo,
-        8,
-      );
+      // Variation 的 pending Top-up：Job 不再 grabbed（cancelled /
+      // expired）的进结果；仍是 grabbed 的不进（Variation 在 Grab 之后
+      // 提出，Job 还 grabbed 时仍可能到账生效，#2296）
+      const variationGrabbed = await grabbedJobWithVariationTopUp(repo, 8);
+      const variationCancelled = await grabbedJobWithVariationTopUp(repo, 9);
+      const variationExpired = await grabbedJobWithVariationTopUp(repo, 10);
+      await grabbedToStatus(variationCancelled, "cancelled");
+      await grabbedToStatus(variationExpired, "expired");
+      // Worker 在开始前放弃、Job 回到 open 的 Variation 待补付也进结果
+      //（Job 已不是 grabbed；#2340 代理验收补充）
+      const variationReopened = await grabbedJobWithVariationTopUp(repo, 11);
+      await grabbedToStatus(variationReopened, "open");
 
       const pending = await repo.listPendingTopUpsForInactiveJobs();
       // 按创建顺序排（saveJob 的编号即顺序）
@@ -4788,12 +4806,17 @@ export function repositoryContract(
         grabbed.topUp.id,
         cancelled.topUp.id,
         expired.topUp.id,
+        variationCancelled.topUp.id,
+        variationExpired.topUp.id,
+        variationReopened.topUp.id,
       ]);
       expect(await repo.getTopUp(grabbed.topUp.id)).toEqual(pending[0]);
       // 沿用别的用例的写法：先 await 拿回 Top-up 再取 status
       //（await x?.status 会先在 Promise 上取 .status、恒为 undefined）
       expect((await repo.getTopUp(open.topUp.id))?.status).toBe("pending");
-      expect((await repo.getTopUp(variationTopUp.id))?.status).toBe("pending");
+      expect((await repo.getTopUp(variationGrabbed.topUp.id))?.status).toBe(
+        "pending",
+      );
     });
 
     it("voidTopUp：pending 与 applied 都能转 void；void 是终态、再转返回 false 且数据不变；id 不存在返回 false", async () => {
