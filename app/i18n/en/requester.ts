@@ -183,6 +183,10 @@ export default {
     "Photos must be JPEG, PNG or WebP.",
   "requester.postJob.error.photoEmpty": "This photo is empty.",
   "requester.postJob.error.photoTooLarge": "Each photo must be 10 MB or smaller.",
+  // 照片错误回到主表单时的补充提示（#2301）：照片控件在确认步骤，400
+  // 回来后已选照片已丢失，告诉用户回确认步骤重选。
+  "requester.postJob.error.photosRetake":
+    "Photos are attached at the review step — go to review and choose your photos again.",
   // Price Guide 区间与偏低提示（#395）：t 不支持插值，金额与百分比在代码里
   // 拼在前后半句之间（写法同 acceptance.payPrefix）。
   "requester.postJob.priceGuide.rangePrefix": "Suggested price range: ",
@@ -194,6 +198,11 @@ export default {
   "requester.postJob.review.belowTitle": "Price below the suggested range",
   "requester.postJob.review.publish": "Post at this price",
   "requester.postJob.review.edit": "Change price",
+  // 照片控件（#2301，#1492 评论 Q4/Q5）：随发布那次请求一起提交；Q5 只是
+  // 提示不拍门牌等可定位内容，服务端不识别照片内容。
+  "requester.postJob.review.photos.label": "Photos (optional, up to 5)",
+  "requester.postJob.review.photos.help":
+    "Don't photograph house numbers or anything else that could identify the exact address.",
   // 预计公开时间（#396）：开放阶段（Favorite 专属期、Priority Window，#15）
   // 实现前，发布即对全体 Worker 公开。
   "requester.postJob.publicAt.label": "Expected to go public",
