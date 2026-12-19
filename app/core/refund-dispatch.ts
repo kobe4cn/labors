@@ -291,8 +291,9 @@ export function refundDispatchRule(deps: {
       if (gatewayTotal !== refundedOnLedger + toRefund) {
         // 对不上：写差额记录终止重试，交人工。告警放在差额写成之后
         // （同「refund capped」的道理）：差额写不成时抛回去兜底、下一
-        // 轮重试，不会每轮重复告警。告警只带分录与 PI 的 id，金额、
-        // message 都不写，处理的人凭 id 查库对账。
+        // 轮重试，不会每轮重复告警。告警带分录 id、差额 PI
+        // （paymentIntentId）、来源 PI（sourcePaymentIntentId）和
+        // ownRefundFound，金额、message 都不写，处理的人凭 id 查库对账。
         // refundedForEntry 大于 0（拆分路径之前的来源已退过）时差额写
         // 不成不会抛（recordShortfall 只打日志）：告警与 uncertain 照常，
         // 下一轮按落库的 parts 重算、重放撞同一个错再核对一次——和拆分
