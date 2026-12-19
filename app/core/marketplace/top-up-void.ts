@@ -1,7 +1,7 @@
 // 「取消 PI 再作废」的共用步骤（#2293，ADR 0018「Job 状态一变就作废；
 // Requester 也可以自己放弃」）：Requester 主动放弃补付（abandonTopUp）
-// 与 Variation 过期作废（acceptance.ts）、之后的 due rule 子票都走同一
-// 顺序。放独立模块：jobs.ts 已 import acceptance.ts，反向 import 会成环
+// 调用它，之后的 due rule 子票复用；顺序照 Variation 过期作废
+// （acceptance.ts 目前仍是自己的一份内联实现，没有改走这里）。放独立模块：jobs.ts 已 import acceptance.ts，反向 import 会成环
 // （与 top-up-already-pending.ts 拆出的原因相同）。
 
 import type { PaymentGateway, Repository, TopUp } from "../ports";

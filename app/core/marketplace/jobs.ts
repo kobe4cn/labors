@@ -1795,8 +1795,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           `job ${jobId} has no pending price change top-up to abandon`,
         );
       }
-      // 取消 PI 再作废是共用步骤（Variation 过期作废与 due rule 子票
-      // 复用）。取消回 succeeded 是 Requester 正在付款的竞态：绝不作废
+      // 取消 PI 再作废是共用步骤（顺序照 Variation 过期作废，due rule
+      // 子票复用；acceptance.ts 目前仍是自己的一份内联实现）。取消回
+      // succeeded 是 Requester 正在付款的竞态：绝不作废
       // （那笔钱会被 confirmTopUp 生效或全额退回），抛业务错；网关抛错
       // 原样上抛，Top-up 留 pending 交给 confirmTopUp 兜底。
       const outcome = await cancelAndVoidTopUp({ repo, payments }, topUp);

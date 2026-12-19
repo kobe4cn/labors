@@ -7821,6 +7821,42 @@ describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     expect(await topUpsOf(repo, job.id)).toHaveLength(1);
   });
+
+  it("别人的 Job 上确实有 pending 补付：拒绝，不调网关，Top-up 仍 pending、PI 未取消（#2323 代理验收）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const pending = await seedPendingIncrease(marketplace, job.id);
+    const paymentIntentId = pending.topUp.paymentIntentId;
+    assert(paymentIntentId !== undefined);
+    const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+
+    await expect(marketplace.abandonTopUp("r2", job.id)).rejects.toThrow(
+      /cannot be abandoned/,
+    );
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect((await repo.getTopUp(pending.topUp.id))?.status).toBe("pending");
+    expect((await payments.getPaymentIntent(paymentIntentId)).status).not.toBe(
+      "canceled",
+    );
+  });
+
+  it("只有 pending 的 Variation Top-up：不能经 abandonTopUp 放弃，不调网关、Top-up 仍是 pending（只放弃 Price Change，#2323 代理验收）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    const variation = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "variation",
+      assignmentId: "assignment-for-variation",
+      variationIndex: 0,
+      amount: 2_500,
+      fee: 125,
+    });
+    const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
+
+    await expect(marketplace.abandonTopUp("r1", job.id)).rejects.toThrow(
+      /no pending price change top-up/,
+    );
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect((await repo.getTopUp(variation.id))?.status).toBe("pending");
+  });
 });
 
 describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456 B1）", () => {
