@@ -164,10 +164,7 @@ test("拆分结案后三方页面徽章与文案：结案单 Resolved，待确�
   // 两张单走同一套前置流程进 Dispute：标题不同，Operator 列表按标题定位
   // 才不会混到另一张。
   const splitJob = await publishE2eJob(ACCOUNTS.requester.id, SPLIT_JOB_TITLE);
-  const splitAssignment = await grabAndCheckIn(
-    ACCOUNTS.worker.id,
-    splitJob.id,
-  );
+  const splitAssignment = await grabAndCheckIn(ACCOUNTS.worker.id, splitJob.id);
   await submitEvidence(ACCOUNTS.worker.id, splitAssignment.id);
   await rejectOnce(ACCOUNTS.requester.id, splitAssignment.id);
   await raiseE2eDisputeWithPhoto(ACCOUNTS.worker.id, splitAssignment.id);
@@ -212,7 +209,10 @@ test("拆分结案后三方页面徽章与文案：结案单 Resolved，待确�
     );
     await expectEvidenceBadge(operatorPage, splitAssignment.id, "In dispute");
     // finance Operator 确认 → 结案，同页刷新后徽章换成 Resolved。
-    await confirmMoneyVerdict(ACCOUNTS.confirmingOperator.id, splitAssignment.id);
+    await confirmMoneyVerdict(
+      ACCOUNTS.confirmingOperator.id,
+      splitAssignment.id,
+    );
     await operatorPage.reload();
     await expectEvidenceBadge(operatorPage, splitAssignment.id, "Resolved");
 
