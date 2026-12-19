@@ -101,12 +101,15 @@ export type LookupIdField = (typeof LOOKUP_ID_FIELDS)[number];
  * （values 是单值 Record），错误键单独并入这一份；#597 加送货 7 字段
  * （DeliveryField）。requiredCredentials 同样是多选、单独并入（#499：
  * 表单字段与文案在 #500，Core 的 credentialInvalid 先落到这个键）。
+ * #2300 加 photos：Core 的照片拒绝落到这个键；发布页的照片控件与文案
+ * 在下一张子票，路由的 coreFieldToFormField 对它原样映射。
  */
 export type PublishErrorField =
   | PublishField
   | DeliveryField
   | "requiredEquipment"
-  | "requiredCredentials";
+  | "requiredCredentials"
+  | "photos";
 
 /**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），

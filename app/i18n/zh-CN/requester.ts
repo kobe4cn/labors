@@ -153,6 +153,18 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 文案不回显输入值。
   "requester.postJob.error.deliveryFieldMissing": "请填写这一项。",
   "requester.postJob.error.deliveryFieldInvalid": "请输入有效的内容。",
+  // 工单照片的五个错误码（#2300）：规则在 Core（validateJobPhotos 按字节
+  // 魔数判类型、张数与大小），文案在这里；不回显用户输入。发布页的照片
+  // 控件与错误展示由下一张子票接上，文案先备好（同 #178 的先例）。
+  // photosInvalid 正常路径走不到（发布页只提交自己的文件控件产生的
+  // 字段），直接 POST 篡改才会触发，文案照 invalidSubmissionToken 兜底。
+  "requester.postJob.error.photosInvalid":
+    "这张工单暂时无法提交，请刷新页面后重试。",
+  "requester.postJob.error.tooManyPhotos": "最多附 5 张照片。",
+  "requester.postJob.error.photoTypeInvalid":
+    "照片只支持 JPEG、PNG 或 WebP 格式。",
+  "requester.postJob.error.photoEmpty": "这张照片是空的。",
+  "requester.postJob.error.photoTooLarge": "单张照片不能超过 10 MB。",
   // Price Guide 区间与偏低提示（#395）：金额与百分比在代码里拼在前后半句之间。
   "requester.postJob.priceGuide.rangePrefix": "建议价格区间：",
   "requester.postJob.priceGuide.belowPrefix": "这一价格比建议区间下限低 ",
