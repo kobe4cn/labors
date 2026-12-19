@@ -325,6 +325,13 @@ export default {
   "requester.jobDetail.topUp.abandonConfirmTitle": "Abandon this top-up?",
   "requester.jobDetail.topUp.abandonConfirmBody":
     "This cancels the pending payment. The job stays at its current price.",
+  // 补付权限（#2353，ADR 0010）：没有付款权限的 Member 看到的提示，
+  // 「去付款」「放弃补付」两个按钮都不给；abandonConfirmAmount 是确认
+  // 框里金额行的标签（金额由 <Money> 单独渲染，t 不支持插值）。
+  "requester.jobDetail.topUp.noPermission":
+    "This top-up needs to be completed by a member with permission to pay",
+  "requester.jobDetail.topUp.abandonConfirmAmount":
+    "Top-up amount (incl. Service Fee)",
   "requester.jobDetail.topUp.stale":
     "The price has changed; this top-up no longer applies",
   "requester.jobDetail.topUp.abandonFailed":

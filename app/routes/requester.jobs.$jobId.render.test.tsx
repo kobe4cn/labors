@@ -93,6 +93,12 @@ const DETAIL_BASE = {
     // #2294 loader 新增：补付期间降过价（现价 + 差额 ≠ newPrice）——
     // 页面不给付款链接，只给放弃。
     stale: boolean;
+    // #2353 loader 新增：补付权限（个人单发单方、admin、额度足够的
+    // Member）——false 时按钮换成「需要由有付款权限的成员完成补付」。
+    canPay: boolean;
+    // #2353 loader 新增：这笔待补付的金额（差额 + Service Fee），确认
+    // 框写明用。
+    totalCents: number;
   } | null,
   // #1414 loader 新增：支付失败且未隐藏的单才有「从我的单里隐藏」卡
   //（canHide = paymentFailed 且 hiddenAt 为空；hiddenAt 不下发，
@@ -2613,7 +2619,15 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
 describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
   const PENDING = {
     ...DETAIL,
-    pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: false },
+    // totalCents 1050 = 差额 1000 + Service Fee 差值 50（#2353 确认框
+    // 写明的金额）。
+    pendingTopUp: {
+      id: "top-up-1",
+      newPrice: 13000,
+      stale: false,
+      canPay: true,
+      totalCents: 1050,
+    },
   };
   const ABANDON = "Abandon top-up";
 
@@ -2630,12 +2644,14 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     const html = renderDetail(PENDING);
 
     const card = priceCard(html, "Job price");
-    // 明细仍是旧价三行；待补付行是徽章文字配新价格（同一段 Card 里）。
+    // 明细仍是旧价三行；待补付行是徽章文字配新价格（同一段 Card 里）；
+    // 确认框正文后跟金额行（#2353：写明这笔待补付的金额）。
     expect(priceRows(card)).toEqual([
       ["Job price", "NZ$120.00"],
       ["Service Fee", "NZ$9.00"],
       ["Total due", "NZ$129.00"],
       ["Top-up pending", "NZ$130.00"],
+      ["Top-up amount (incl. Service Fee)", "NZ$10.50"],
     ]);
     // 链接去付款页的 ?topUp= 分支（#2123）：带这笔 Top-up 的 id。
     expect(linkHrefsByName(html, "Pay the top-up")).toEqual([
@@ -2652,7 +2668,7 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
   it("补付期间降过价（stale）：没有付款链接，显示失效说明，只给放弃", () => {
     const html = renderDetail({
       ...PENDING,
-      pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true },
+      pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true, canPay: true, totalCents: 1050 },
     });
 
     // 否定断言的前提：放弃入口存在且唯一。
@@ -2677,7 +2693,7 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     const html = renderDetail(
       {
         ...PENDING,
-        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true },
+        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true, canPay: true, totalCents: 1050 },
       },
       "en",
       { topUpError: "abandonFirst" },
@@ -2692,6 +2708,104 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     );
     expectAbandonEntries(html);
     expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
+  });
+
+  it("没有付款权限的 Member（canPay false）：待补付与金额仍在，按钮换成一行提示（#2353）", () => {
+    const html = renderDetail({
+      ...PENDING,
+      pendingTopUp: {
+        id: "top-up-1",
+        newPrice: 13000,
+        stale: false,
+        canPay: false,
+        totalCents: 1050,
+      },
+    });
+
+    // 否定断言的前提：待补付区块存在且唯一（徽章 + 新价格一对）；
+    // 确认框金额行不在（按钮与确认框都不渲染）。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$9.00"],
+      ["Total due", "NZ$129.00"],
+      ["Top-up pending", "NZ$130.00"],
+    ]);
+    // 两个按钮都不给：「去付款」是链接，「放弃补付」是按钮，各查一处。
+    expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
+    expect(textsOf(html, "button")).not.toContain("Abandon top-up");
+    expect(textsOf(html, "h2")).not.toContain("Abandon this top-up?");
+    // 换成一行提示。
+    expect(textsOf(html, "p")).toContain(
+      "This top-up needs to be completed by a member with permission to pay",
+    );
+  });
+
+  it("失效（stale）的待补付 + 没有付款权限的 Member：失效说明与权限提示都在，「放弃补付」也不给（#2362 代理验收补充）", () => {
+    const html = renderDetail({
+      ...PENDING,
+      pendingTopUp: {
+        id: "top-up-1",
+        newPrice: 13000,
+        stale: true,
+        canPay: false,
+        totalCents: 1050,
+      },
+    });
+
+    // 否定断言的前提：待补付区块存在且唯一（失效说明在区块里）。
+    const card = priceCard(html, "Job price");
+    expect(
+      priceRows(card).filter(([label]) => label === "Top-up pending"),
+    ).toHaveLength(1);
+    expect(textsOf(html, "p")).toContain(
+      "The price has changed; this top-up no longer applies",
+    );
+    // stale 不能让没权限的人拿回放弃入口。
+    expect(textsOf(html, "button")).not.toContain("Abandon top-up");
+    expect(textsOf(html, "h2")).not.toContain("Abandon this top-up?");
+    expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
+    expect(textsOf(html, "p")).toContain(
+      "This top-up needs to be completed by a member with permission to pay",
+    );
+  });
+
+  it("409 提示在待补付区块之外：这笔已转 applied（pendingTopUp null）时提示仍可见（#2353）", () => {
+    const html = renderDetail(
+      { ...DETAIL, jobPriceCents: 13000 },
+      "en",
+      { topUpError: "abandonFailed" },
+    );
+
+    // 区块不再渲染（否定断言的前提：价格元素存在且唯一）。
+    const card = priceCard(html, "Job price");
+    expect(
+      priceRows(card).filter(([label]) => label === "Top-up pending"),
+    ).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain("Abandon top-up");
+    // 提示仍然可见。
+    expect(alertTexts(html)).toEqual([
+      "This top-up has already been paid, so it can no longer be abandoned",
+    ]);
+  });
+
+  it("409 abandonFirst 提示在待补付区块之外：pendingTopUp null 时提示仍可见（#2353）", () => {
+    const html = renderDetail(
+      { ...DETAIL, jobPriceCents: 13000 },
+      "en",
+      { topUpError: "abandonFirst" },
+    );
+
+    // 区块不再渲染（否定断言的前提：价格元素存在且唯一）。
+    const card = priceCard(html, "Job price");
+    expect(
+      priceRows(card).filter(([label]) => label === "Top-up pending"),
+    ).toHaveLength(0);
+    expect(textsOf(html, "button")).not.toContain("Abandon top-up");
+    // 提示仍然可见。
+    expect(alertTexts(html)).toEqual([
+      "There is a stale top-up pending; abandon it before changing the price again",
+    ]);
   });
 
   it("Top-up applied（没有 pending）：徽章与链接都不出现，只显示新价格", () => {
@@ -2733,17 +2847,19 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
-        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: false },
+        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: false, canPay: true, totalCents: 1050 },
       },
       "zh-CN",
     );
 
     const card = priceCard(html, "工单价格");
+    // 确认框正文后跟金额行（#2353：写明这笔待补付的金额）。
     expect(priceRows(card)).toEqual([
       ["工单价格", "NZ$120.00"],
       ["平台服务费", "NZ$9.00"],
       ["合计应付", "NZ$129.00"],
       ["待补付", "NZ$130.00"],
+      ["待补付金额（含平台服务费）", "NZ$10.50"],
     ]);
     expect(linkHrefsByName(html, "去付款")).toEqual([
       "/requester/jobs/job-1/pay?topUp=top-up-1",
@@ -2755,11 +2871,41 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
     expect(textsOf(html, "h2")).toContain("确定放弃这笔补付吗？");
   });
 
+  it("没有付款权限的 Member（canPay false）：按钮换成「需要由有付款权限的成员完成补付」（#2353）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        pendingTopUp: {
+          id: "top-up-1",
+          newPrice: 13000,
+          stale: false,
+          canPay: false,
+          totalCents: 1050,
+        },
+      },
+      "zh-CN",
+    );
+
+    // 否定断言的前提：待补付区块存在且唯一。
+    const card = priceCard(html, "工单价格");
+    expect(
+      priceRows(card).filter(([label]) => label === "待补付"),
+    ).toHaveLength(1);
+    // 两个按钮都不给。
+    expect(linkHrefsByName(html, "去付款")).toEqual([]);
+    expect(
+      textsOf(html, "button").filter((b) => b === "放弃补付"),
+    ).toHaveLength(0);
+    expect(textsOf(html, "h2")).not.toContain("确定放弃这笔补付吗？");
+    // 换成一行提示。
+    expect(textsOf(html, "p")).toContain("需要由有付款权限的成员完成补付");
+  });
+
   it("补付期间降过价（stale）：没有「去付款」链接，显示失效说明，只给放弃", () => {
     const html = renderDetail(
       {
         ...DETAIL,
-        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true },
+        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: true, canPay: true, totalCents: 1050 },
       },
       "zh-CN",
     );
@@ -2777,7 +2923,7 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
-        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: false },
+        pendingTopUp: { id: "top-up-1", newPrice: 13000, stale: false, canPay: true, totalCents: 1050 },
       },
       "zh-CN",
       { topUpError: "abandonFailed" },
