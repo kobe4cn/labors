@@ -314,10 +314,33 @@ export function refundDispatchRule(deps: {
       }
       // 一致：网关已退的就是账上已退加这次要退的，当作本轮退完。
       // reference 优先用上面找到的自家有效退款——同一条分录拆分到同一
-      // PI 只有一份；查不到（合计里有网关外退款、没有 metadata）用
-      // reconciled:<PI> 占位，处理的人凭前缀能看出这条记录来自对账而非
-      // 直接派发
-      const reference = ownRefund?.id ?? `reconciled:${paymentIntentId}`;
+      // PI 只有一份。查不到自家退款时（#2221）：合计里恰好一笔「有效状
+      // 态、没有分录 id（网关外退款）、挂本 PI、退款号还没被落库记录用
+      // 掉」且金额等于这次要退的退款，就用它的退款号——之后那笔退款的
+      // 事件（origin=external）到达时，refund-ledger 按退款号已是落库
+      // reference 排除，账上已退不翻倍，事件之后 failed 也能把已退减回。
+      // 已作为 external 事件落库的候选不排除（#2211 sandcastle:decided）：
+      // 事件只进账上口径，不影响它作 reference。候选为 0 笔或多于 1 笔
+      // （说不清合计是哪笔钱凑的）用 reconciled:<PI> 占位，处理的人凭前
+      // 缀能看出这条记录来自对账而非直接派发，占位时的口径偏差见
+      // runbook「幂等键过期后重放」
+      let reference: string;
+      if (ownRefund !== undefined) {
+        reference = ownRefund.id;
+      } else {
+        const externalCandidates = gatewayRefunds.filter(
+          (refund) =>
+            refund.paymentIntentId === paymentIntentId &&
+            (refund.status === "succeeded" || refund.status === "pending") &&
+            refund.ledgerEntryId === undefined &&
+            !recordedReferences.has(refund.id) &&
+            refund.amount === toRefund,
+        );
+        reference =
+          externalCandidates.length === 1
+            ? externalCandidates[0]!.id
+            : `reconciled:${paymentIntentId}`;
+      }
       // 与正常路径同序：先累计本轮已退再落记录，同一 PaymentIntent
       // 后面的封顶按扣掉这笔算
       roundRefundedByIntent.set(
@@ -339,6 +362,12 @@ export function refundDispatchRule(deps: {
       }
       // 补落成功：本轮算有推进（recordFailed 不算，下一轮重放再核对）
       advanced = true;
+      // 退款号记进本轮已用掉的集合（#2221）：同一轮同一 PI 后面的分录再
+      // 核对时不再把它当候选，不会两条分录落同一个 reference。对开轮时
+      // 已算完的 refundedByIntent 没有影响——这笔钱刚补落进落库记录，本
+      // 来就在「账上已退 + 本轮已退」的封顶口径里（roundRefundedByIntent
+      // 已在落库前累加）
+      recordedReferences.add(reference);
       return "recorded";
     };
     // 有 applied Top-up 的 Job：一条分录按资金来源顺序（最新 Top-up 在
