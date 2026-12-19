@@ -14,7 +14,7 @@ export default {
   // per payment, each refund = min(what that payment could still refund,
   // entry remaining) — same rule as expectedSplitPartAmount in core.
   "operator.refundRegistration.hint":
-    "A full refund is recorded as two entries: one for the job price, one for the service fee. Refund each entry separately in the Stripe dashboard. A regular entry is refunded once on the first payment, and the refund amount must equal the entry amount. A split entry (shown with registered and remaining amounts; the job had a top-up before the refund) is refunded and registered payment by payment: each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount, so the payment you register first changes the amount owed on the next one.",
+    "A full refund is recorded as two entries: one for the job price, one for the service fee. Refund each entry separately in the Stripe dashboard. A regular entry is refunded once on the first payment, and the refund amount must equal the entry amount. A split entry (shown with registered and remaining amounts; the job had a top-up before the refund) is refunded and registered payment by payment: each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount, so the payment you register first changes the amount owed on the next one.",
   "operator.refundRegistration.backToJob": "Back to job",
   "operator.refundRegistration.column.at": "Recorded at",
   // #2196：来源列按分录来源显示本地化标签（Job price / Service Fee），
@@ -24,8 +24,11 @@ export default {
   "operator.refundRegistration.column.actions": "Actions",
   "operator.refundRegistration.action": "Register refund",
   "operator.refundRegistration.empty": "No refund entries to register",
+  // Reached differently per path (#2309): an original entry leaves the list
+  // once it has a gateway record, a split entry only once it is registered
+  // in full — "registered in full" covers both.
   "operator.refundRegistration.emptyDescription":
-    "Every refund entry of this job already has a gateway record.",
+    "Every refund entry of this job has been registered in full.",
   "operator.refundRegistration.form.title": "Register an external refund",
   "operator.refundRegistration.form.entryAmount": "Entry amount",
   // Split entries only (#2309): how much is already registered as parts and
@@ -62,15 +65,20 @@ export default {
     "No refund with this id exists on the payment gateway.",
   "operator.refundRegistration.error.refundNotSucceeded":
     "This refund is not completed on the payment gateway yet.",
+  // Which payment a refund may sit on depends on the entry path (#2309):
+  // original entries register on the first payment, split entries also on a
+  // top-up that has taken effect.
   "operator.refundRegistration.error.paymentNotOfJob":
-    "This refund is not on the first payment of this job.",
+    "This refund is not on a payment this entry can be registered against: a regular entry registers on the job's first payment, a split entry on the first payment or a top-up that has taken effect.",
   "operator.refundRegistration.error.amountMismatch":
     "The refund amount must equal the selected entry amount exactly.",
   // Split entries use this one instead (chosen by entry path in the page).
   "operator.refundRegistration.error.amountMismatchSplit":
-    "For a split entry, each refund must equal the smaller of what that payment could still refund at the time and the entry's remaining amount. Check the refund against that amount.",
+    "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.",
+  // Split entries stay listed until fully registered, so a filled-out split
+  // entry also lands here.
   "operator.refundRegistration.error.entryNotRegistrable":
-    "This entry already has a gateway record or no longer exists. Refresh the list.",
+    "This entry already has a gateway record, has already been registered in full, or no longer exists. Refresh the list.",
   "operator.refundRegistration.error.duplicateRefundId":
     "This refund id has already been registered.",
   "operator.refundRegistration.error.alreadyRecorded":
