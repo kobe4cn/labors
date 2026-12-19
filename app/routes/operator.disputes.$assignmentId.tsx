@@ -82,6 +82,7 @@ import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
 import { Field, Input, Textarea } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+import { disputeBadgeStatus } from "../ui/dispute-badge";
 import { StatusBadge } from "../ui/status-badge";
 import { TextLabel } from "../ui/text-label";
 import { TranslatedText } from "../ui/translated-text";
@@ -1160,6 +1161,7 @@ export default function OperatorDisputeEvidencePage() {
     splitBase !== null
       ? rulingSettlement(ruling.verdictKind, ruling.workerBps, splitBase)
       : undefined;
+  const badgeStatus = disputeBadgeStatus(status, ruling.status === "resolved");
 
   return (
     <div className="flex flex-col gap-6">
@@ -1175,11 +1177,13 @@ export default function OperatorDisputeEvidencePage() {
           </Link>
         }
       />
-      {/* Assignment 当前状态：只读展示，帮助运营定位这单走到哪一步。 */}
+      {/* Assignment 当前状态：只读展示，帮助运营定位这单走到哪一步。结案后
+          Assignment 仍是 disputed（#22 决定 2A），徽章看裁决记录的
+          resolvedAt（ruling.status）换成共用的 disputeResolved（#2165）。 */}
       <div className="flex items-center gap-2">
         <StatusBadge
-          status={status}
-          label={t(lang, `common.status.${status}`)}
+          status={badgeStatus}
+          label={t(lang, `common.status.${badgeStatus}`)}
         />
         <span className="text-xs text-muted-foreground">{assignmentId}</span>
       </div>
