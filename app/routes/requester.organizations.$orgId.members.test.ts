@@ -267,7 +267,7 @@ describe("/requester/organizations/:orgId/members loader：门禁", () => {
   });
 
   it.each(allMaliciousStrings)(
-    "恶意 orgId（%s）：403 且不查成员关系（碰库前挡下）",
+    "恶意 orgId $label：403 且不查成员关系（碰库前挡下）",
     async ({ value }: MaliciousCase<string>) => {
       const { loader, commitLogin } = await loadRoute();
       await seedOrgActors();
@@ -523,7 +523,7 @@ describe("/requester/organizations/:orgId/members action：添加成员", () => 
   });
 
   it.each(allMaliciousStrings)(
-    "恶意手机号（%s）：404 addFailed、不查用户表、成员数不变",
+    "恶意手机号 $label：404 addFailed、不查用户表、成员数不变",
     async ({ value }: MaliciousCase<string>) => {
       const { action, commitLogin } = await loadRoute();
       const org = await seedOrgActors();
