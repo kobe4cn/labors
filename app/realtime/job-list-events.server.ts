@@ -5,6 +5,7 @@ import {
   type PgListener,
 } from "../db/pg-listener";
 import { getDatabaseUrl } from "../db/repository.server";
+import { isProduction } from "../env.server";
 
 /**
  * Worker 抢单列表实时更新的推送中枢（#2192，#1108 拆 2/5）：登记本实例
@@ -61,7 +62,16 @@ export type CreatePgListener = (opts: {
 /** 可注入的退出信号注册：handler 在实例退出时被调用（至多一次生效）。 */
 export type OnExit = (handler: () => void) => void;
 
+/**
+ * 只在生产注册（调用时读 isProduction()）：生产里 react-router-serve 已经
+ * 自己接管了 SIGTERM / SIGINT（收到就 server.close()），多挂一个监听不改变
+ * 退出行为，只是先把 SSE 和 LISTEN 关掉。开发（npm run dev）下 vite 只处理
+ * SIGTERM、没人处理 SIGINT：一旦挂上监听，Node 就不再按默认行为在 Ctrl-C
+ * 时退出，第一次 Ctrl-C 只关了 SSE，开发服务器还占着端口。所以非生产什么
+ * 都不注册，交给默认信号行为或 vite。
+ */
 const defaultOnExit: OnExit = (handler) => {
+  if (!isProduction()) return;
   process.once("SIGTERM", handler);
   process.once("SIGINT", handler);
 };

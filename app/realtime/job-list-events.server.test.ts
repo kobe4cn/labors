@@ -54,6 +54,7 @@ vi.mock("../db/repository.server", () => ({
 afterEach(() => {
   pgOverride.current = undefined;
   vi.mocked(createPgListener).mockClear();
+  vi.unstubAllEnvs();
 });
 
 /** 假 LISTEN 工厂：数调用次数（N 条连接只建一条 LISTEN 靠它断言），
@@ -500,7 +501,9 @@ describe("实例退出（#2193）", () => {
     expect(t.logs).toEqual(["[job-list-events] 退出时停止 LISTEN 出错：boom"]);
   });
 
-  it("默认的退出注册：process.once 注册 SIGTERM 与 SIGINT 各一次、同一个 handler，调用即关流并 stop", async () => {
+  it("默认的退出注册（生产）：process.once 注册 SIGTERM 与 SIGINT 各一次、同一个 handler，调用即关流并 stop", async () => {
+    vi.stubEnv("PROD", false);
+    vi.stubEnv("NODE_ENV", "production");
     const registered: Array<[string, () => void]> = [];
     const once = vi
       .spyOn(process, "once")
@@ -529,6 +532,34 @@ describe("实例退出（#2193）", () => {
       await expectEnded(a.reader);
       expect(hub.connectionCount()).toBe(0);
       expect(listener.stop).toHaveBeenCalledTimes(1);
+    } finally {
+      once.mockRestore();
+    }
+  });
+
+  it("默认的退出注册（非生产）：不经 process.once 注册 SIGTERM / SIGINT，Ctrl-C 行为交给默认或 vite", async () => {
+    vi.stubEnv("PROD", false);
+    vi.stubEnv("NODE_ENV", "development");
+    const registered: string[] = [];
+    const once = vi
+      .spyOn(process, "once")
+      .mockImplementation(((event: string) => {
+        registered.push(event);
+        return process;
+      }) as typeof process.once);
+    try {
+      const listener = fakeListenerFactory();
+      const t = manualTimers();
+      const hub = createJobListHub({
+        createListener: listener.factory,
+        timers: t.timers,
+        log: () => {},
+      });
+      await open(hub, "worker-1");
+
+      expect(listener.calls()).toBe(1);
+      expect(registered).not.toContain("SIGTERM");
+      expect(registered).not.toContain("SIGINT");
     } finally {
       once.mockRestore();
     }
