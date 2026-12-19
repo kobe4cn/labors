@@ -2741,6 +2741,35 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     );
   });
 
+  it("失效（stale）的待补付 + 没有付款权限的 Member：失效说明与权限提示都在，「放弃补付」也不给（#2362 代理验收补充）", () => {
+    const html = renderDetail({
+      ...PENDING,
+      pendingTopUp: {
+        id: "top-up-1",
+        newPrice: 13000,
+        stale: true,
+        canPay: false,
+        totalCents: 1050,
+      },
+    });
+
+    // 否定断言的前提：待补付区块存在且唯一（失效说明在区块里）。
+    const card = priceCard(html, "Job price");
+    expect(
+      priceRows(card).filter(([label]) => label === "Top-up pending"),
+    ).toHaveLength(1);
+    expect(textsOf(html, "p")).toContain(
+      "The price has changed; this top-up no longer applies",
+    );
+    // stale 不能让没权限的人拿回放弃入口。
+    expect(textsOf(html, "button")).not.toContain("Abandon top-up");
+    expect(textsOf(html, "h2")).not.toContain("Abandon this top-up?");
+    expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
+    expect(textsOf(html, "p")).toContain(
+      "This top-up needs to be completed by a member with permission to pay",
+    );
+  });
+
   it("409 提示在待补付区块之外：这笔已转 applied（pendingTopUp null）时提示仍可见（#2353）", () => {
     const html = renderDetail(
       { ...DETAIL, jobPriceCents: 13000 },
