@@ -21,7 +21,8 @@ import {
 // 加 UI 层独有的 paidOut、cancelled；#1706 起加 Worker 收入页按单列表的
 // 资金状态徽章 fundsLocked / fundsPayable / fundsInTransfer（已打款复用
 // paidOut）；#2163 起加 Dispute 结案徽章 disputeResolved（共用口径见
-// dispute-badge.ts，不是 Assignment 状态），共 17 个。
+// dispute-badge.ts，不是 Assignment 状态）；#2174 起加 Bad-faith Flag 的
+// 两个状态 badFaithFlagged / badFaithClear（不是 Assignment 状态），共 19 个。
 export type BadgeStatus =
   | JobStatus
   | AssignmentStatus
@@ -30,14 +31,21 @@ export type BadgeStatus =
   | "fundsLocked"
   | "fundsPayable"
   | "fundsInTransfer"
-  | "disputeResolved";
+  | "disputeResolved"
+  | "badFaithFlagged"
+  | "badFaithClear";
 
 /** 回落到 `common.status.<status>` 取文案的徽章状态。资金状态徽章
- *  （funds*，#1706）的文案在各页自己的字典里（worker.earnings.fundStatus.*），
- *  不进 common.status.*，所以不在这个回落集合里。 */
+ *  （funds*，#1706）与 Bad-faith Flag 的两个状态（#2174）的文案在各页
+ *  自己的字典里（worker.earnings.fundStatus.*、operator.disputeEvidence.
+ *  badFaith.status.*），不进 common.status.*，所以不在这个回落集合里。 */
 export type CommonBadgeStatus = Exclude<
   BadgeStatus,
-  "fundsLocked" | "fundsPayable" | "fundsInTransfer"
+  | "fundsLocked"
+  | "fundsPayable"
+  | "fundsInTransfer"
+  | "badFaithFlagged"
+  | "badFaithClear"
 >;
 
 type Tone = "info" | "warning" | "success" | "destructive" | "neutral";
@@ -66,6 +74,11 @@ const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
   // Assignment 仍停在 disputed（#22 决定 2A），neutral 灰 / check-circle
   // 表示已了结；口径见 dispute-badge.ts，文案 common.status.disputeResolved。
   disputeResolved: { tone: "neutral", Icon: CheckCircle },
+  // Bad-faith Flag（#2174，GLOSSARY「Bad-faith Flag」）：标记中是
+  // destructive / alert-triangle（同 disputed，对运营是风险信号）；未标记
+  // 是 neutral / check-circle（正常态，不是过错）。
+  badFaithFlagged: { tone: "destructive", Icon: AlertTriangle },
+  badFaithClear: { tone: "neutral", Icon: CheckCircle },
   withdrawn: { tone: "neutral", Icon: XCircle },
   pendingPayment: { tone: "warning", Icon: Banknote },
   paymentFailed: { tone: "destructive", Icon: XCircle },
