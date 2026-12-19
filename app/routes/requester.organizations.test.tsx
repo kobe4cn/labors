@@ -1,0 +1,350 @@
+// /requester/organizations（「我的 Organization」列表，#2177）的 loader 与页面：
+// 1. 门禁（页面与 .data 请求）：未登录 302 到 /login；Worker、Operator
+//    （finance / general / 空权限 / 脏权限）403。
+// 2. 列表：只列本人所属的 Organization，每行名称 + 本人角色（管理员 /
+//    Member）；不属于任何 Organization 时显示空状态。loader 只调一次按用户
+//    查成员关系的仓库方法，不随 Organization 数量增长。
+// 3. 管理员行有指向付款方式页的链接，Member 行没有。
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { OperatorPermission } from "../core/ports";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedWorkerRouteUsers,
+  workerRouteMarketplaceModule,
+  workerRouteRepositoryModule,
+  workerRouteState,
+} from "../test/worker-routes";
+import type { Route } from "./+types/requester.organizations";
+
+import { commitLogin } from "../auth/session.server";
+import * as route from "./requester.organizations";
+
+vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+beforeEach(() => {
+  resetWorkerRouteState();
+});
+
+function loaderArgs(
+  headers: Record<string, string> = {},
+  options: { dataRequest?: boolean } = {},
+): Route.LoaderArgs {
+  const suffix = options.dataRequest ? ".data" : "";
+  return {
+    request: new Request(`http://x/requester/organizations${suffix}`, {
+      headers,
+    }),
+    params: {},
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+/** requester-1 是 Demo Organization Ltd 的管理员，requester-member 是 Member，requester-outsider 不属于任何 Organization。 */
+async function seedActors() {
+  const repo = workerRouteState.repo!;
+  await seedWorkerRouteUsers(repo);
+  await repo.createUser({
+    id: "operator-2",
+    phone: "+64210000005",
+    role: "operator",
+    operatorPermission: "general",
+  });
+  await repo.createUser({
+    id: "requester-member",
+    phone: "+64210000011",
+    role: "requester",
+  });
+  await repo.createUser({
+    id: "requester-outsider",
+    phone: "+64210000012",
+    role: "requester",
+  });
+  const org = await repo.createOrganizationWithAdmin(
+    {
+      name: "Demo Organization Ltd",
+      nzbn: "9429035681278",
+      createdAt: new Date("2026-06-01T08:00:00Z"),
+    },
+    "requester-1",
+  );
+  await repo.addOrganizationMember({
+    orgId: org.id,
+    userId: "requester-member",
+    role: "member",
+  });
+  return org;
+}
+
+async function cookieFor(userId: string): Promise<string> {
+  return commitLogin(new Request("http://x/"), userId);
+}
+
+type LoaderData = Awaited<ReturnType<typeof route.loader>>;
+
+function renderPage(hydration: LoaderData): string {
+  const Stub = createRoutesStub([
+    {
+      id: "page",
+      path: "/requester/organizations",
+      Component: route.default as ComponentType,
+    },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: ["/requester/organizations"],
+      hydrationData: { loaderData: { page: hydration } },
+    }),
+  );
+}
+
+/** 列表行：带 data-organization-row 的 <li> 整段。 */
+function rows(html: string): string[] {
+  return html.match(/<li[^>]*data-organization-row[^>]*>.*?<\/li>/g) ?? [];
+}
+
+describe("/requester/organizations loader：门禁", () => {
+  it.each([
+    { label: "页面请求", dataRequest: false },
+    { label: ".data 请求", dataRequest: true },
+  ])("未登录（$label）：302 到 /login，带回跳地址", async ({ dataRequest }) => {
+    await seedActors();
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs({}, { dataRequest })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login/);
+    expect(response.headers.get("Location")).toContain(
+      encodeURIComponent("/requester/organizations"),
+    );
+  });
+
+  it.each([
+    { label: "Worker", userId: "worker-1" },
+    { label: "Operator（finance）", userId: "operator-1" },
+    { label: "Operator（general）", userId: "operator-2" },
+  ])("$label：页面请求与 .data 请求都是 403", async ({ userId }) => {
+    await seedActors();
+    const cookie = await cookieFor(userId);
+
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        route.loader(loaderArgs({ Cookie: cookie }, { dataRequest })),
+      );
+      expect(
+        (caught as { init?: ResponseInit }).init?.status,
+        `${userId} dataRequest=${String(dataRequest)}`,
+      ).toBe(403);
+    }
+  });
+
+  it("Operator 权限列为空值或脏值（大小写 / 空格 / 未知值）：页面与 .data 请求均为 403", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "op-empty",
+      phone: "+64210000021",
+      role: "operator",
+    });
+    const emptyCookie = await cookieFor("op-empty");
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        route.loader(loaderArgs({ Cookie: emptyCookie }, { dataRequest })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    const baseOp = (await repo.getUser("operator-1"))!;
+    const opCookie = await cookieFor("operator-1");
+    for (const dirty of ["FINANCE", " finance ", "superadmin"]) {
+      const spy = vi.spyOn(repo, "getUser").mockResolvedValue({
+        ...baseOp,
+        operatorPermission: dirty as OperatorPermission,
+      });
+      try {
+        for (const dataRequest of [false, true]) {
+          const caught = await catchThrown(() =>
+            route.loader(loaderArgs({ Cookie: opCookie }, { dataRequest })),
+          );
+          expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+});
+
+describe("/requester/organizations：列表与空状态", () => {
+  it.each([
+    { lang: "zh-CN" as const, roleLabel: "管理员" },
+    { lang: "en" as const, roleLabel: "Admin" },
+  ])(
+    "$lang：requester-1 看到唯一一行「Demo Organization Ltd · $roleLabel」，.data 只带 orgId / name / role",
+    async ({ lang, roleLabel }) => {
+      const org = await seedActors();
+      await workerRouteState.repo!.updateUserLang("requester-1", lang);
+      const cookie = await cookieFor("requester-1");
+
+      const pageData = await route.loader(loaderArgs({ Cookie: cookie }));
+      const dataReq = await route.loader(
+        loaderArgs({ Cookie: cookie }, { dataRequest: true }),
+      );
+      expect(pageData).toEqual({
+        lang,
+        organizations: [
+          { orgId: org.id, name: "Demo Organization Ltd", role: "admin" },
+        ],
+      });
+      expect(dataReq).toEqual(pageData);
+
+      const html = renderPage(pageData);
+      const all = rows(html);
+      expect(all).toHaveLength(1);
+      expect(all[0]).toContain("Demo Organization Ltd");
+      expect(all[0]).toMatch(
+        new RegExp(`<span[^>]*data-organization-role[^>]*>${roleLabel}</span>`),
+      );
+    },
+  );
+
+  it("Member 看到同一行，角色是 Member", async () => {
+    await seedActors();
+    const cookie = await cookieFor("requester-member");
+    const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
+
+    const all = rows(html);
+    expect(all).toHaveLength(1);
+    expect(all[0]).toContain("Demo Organization Ltd");
+    expect(all[0]).toMatch(
+      /<span[^>]*data-organization-role[^>]*>Member<\/span>/,
+    );
+  });
+
+  it.each([
+    { lang: "zh-CN" as const, empty: "你还没有加入任何 Organization" },
+    {
+      lang: "en" as const,
+      empty: "You haven&#x27;t joined any Organization yet",
+    },
+  ])(
+    "$lang：不属于任何 Organization 的 Requester 看到空状态，没有列表行",
+    async ({ lang, empty }) => {
+      await seedActors();
+      await workerRouteState.repo!.updateUserLang("requester-outsider", lang);
+      const cookie = await cookieFor("requester-outsider");
+      const data = await route.loader(loaderArgs({ Cookie: cookie }));
+      expect(data.organizations).toEqual([]);
+
+      const html = renderPage(data);
+      expect(html).toMatch(new RegExp(`<p[^>]*>${empty}</p>`));
+      expect(rows(html)).toHaveLength(0);
+    },
+  );
+
+  it("有列表时不显示空状态", async () => {
+    await seedActors();
+    const cookie = await cookieFor("requester-1");
+    const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
+    expect(rows(html)).toHaveLength(1);
+    expect(html).not.toContain("joined any Organization");
+  });
+
+  it("查库次数固定：1 个与 4 个 Organization 时成员关系都只查一次，不逐个查组织或成员", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    const cookie = await cookieFor("requester-1");
+    const spies = [
+      "getOrganization",
+      "isOrganizationMember",
+      "getOrganizationMember",
+      "listOrganizationMembers",
+    ]
+      .filter(
+        (name) =>
+          typeof (repo as unknown as Record<string, unknown>)[name] ===
+          "function",
+      )
+      .map((name) =>
+        vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
+      );
+
+    for (const extra of [0, 3]) {
+      for (let i = 0; i < extra; i++) {
+        await repo.createOrganizationWithAdmin(
+          {
+            name: `Extra ${i} Ltd`,
+            nzbn: `942903568120${i}`,
+            createdAt: new Date("2026-06-02T08:00:00Z"),
+          },
+          "requester-1",
+        );
+      }
+      const memberships = vi.spyOn(repo, "listOrganizationMembershipsForUser");
+      const data = await route.loader(loaderArgs({ Cookie: cookie }));
+      expect(data.organizations).toHaveLength(1 + extra);
+      expect(memberships).toHaveBeenCalledTimes(1);
+      expect(memberships).toHaveBeenCalledWith("requester-1");
+      memberships.mockRestore();
+    }
+    for (const spy of spies) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("/requester/organizations：付款方式链接只给管理员", () => {
+  it("管理员行有指向 /requester/organizations/<id>/payment-method 的「付款方式」链接", async () => {
+    const org = await seedActors();
+    await workerRouteState.repo!.updateUserLang("requester-1", "zh-CN");
+    const cookie = await cookieFor("requester-1");
+    const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
+
+    const all = rows(html);
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatch(
+      new RegExp(
+        `<a[^>]*href="/requester/organizations/${org.id}/payment-method"[^>]*>付款方式</a>`,
+      ),
+    );
+  });
+
+  it("Member 行存在且唯一，但没有付款方式链接", async () => {
+    const org = await seedActors();
+    const cookie = await cookieFor("requester-member");
+    const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
+
+    const all = rows(html);
+    expect(all).toHaveLength(1);
+    expect(all[0]).toContain("Demo Organization Ltd");
+    expect(all[0]).not.toContain("payment-method");
+    expect(html).not.toContain(
+      `/requester/organizations/${org.id}/payment-method`,
+    );
+    expect(html).not.toContain("<a");
+  });
+});
+
+describe("/requester/organizations meta", () => {
+  it("标题随语言切换，缺省回落 en", () => {
+    const title = (lang: unknown) =>
+      (
+        route.meta({
+          loaderData: lang === undefined ? undefined : { lang },
+        } as never) as {
+          title?: string;
+        }[]
+      )[0]?.title;
+    expect(title("zh-CN")).toBe("我的 Organization · Labors");
+    expect(title("en")).toBe("My Organizations · Labors");
+    expect(title(undefined)).toBe("My Organizations · Labors");
+  });
+});
