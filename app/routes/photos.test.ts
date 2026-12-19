@@ -25,6 +25,7 @@ import { FakeClock, InMemoryRepository } from "../core/fakes";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 import { countingProxy } from "../test/counting-proxy";
+import { saveWorkerProfileFixture } from "../test/worker-routes";
 import {
   GIF_BYTES,
   HTML_BYTES,
@@ -1709,7 +1710,12 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
     { viewerLabel: "Operator finance", userId: "operator-finance", org: false },
   ] as const;
 
-  /** 拒绝：别的 Requester、非成员、任意 Worker（含「本单」没有 Worker 的情况）。 */
+  /**
+   * 拒绝：别的 Requester、非成员、任意 Worker（含「本单」没有 Worker
+   * 的情况）。seedJobPhoto 建的 Job 没有 category 和地址，Worker 按
+   * isJobVisibleToWorker 天然看不到；带 Category 的 open Job 对
+   * Worker 的放行规则在下面 Worker 专属的 describe 里测（#2267）。
+   */
   const JOB_PHOTO_NON_VIEWERS = [
     { viewerLabel: "别的 Requester", userId: "requester-2", org: false },
     { viewerLabel: "组织单的非成员", userId: "org-x", org: true },
@@ -1886,6 +1892,209 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
       expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
       expect(warrantyCounting.calls).toEqual({ findDisputeByPhotoRef: 1 });
     }
+  });
+});
+
+describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
+  /**
+   * 带 Category 快照与地址的 Job 照片 seed（#2267）：seedJobPhoto 建的
+   * Job 没有 category 和地址，Worker 按 isJobVisibleToWorker 天然看不
+   * 到。这里建「在 Service Area 内（moving 类、Mt Wellington / Auckland，
+   * 与 saveWorkerProfileFixture 的 Ōtāhuhu 50km 匹配）、不要求
+   * Credential」的 open Job；overrides 覆盖出缺 Credential 的变体。
+   */
+  async function seedVisibleJobPhoto(
+    requesterId: string,
+    overrides: { requiredCredentials?: string[] } = {},
+  ): Promise<{ ref: string; bytes: Uint8Array; jobId: string }> {
+    const store = routes!.getServerPhotoStore();
+    const other = await store.put(new Uint8Array([1, 2, 3]), "image/png");
+    const ref = await store.put(PNG_BYTES, "image/png");
+    const job = await state.repo!.saveJob({
+      requesterId,
+      title: "Fridge move",
+      description: { text: "Move the fridge downstairs", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: NOW,
+      category: snapshotOf(PRESET_CATEGORIES[1]),
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      ...(overrides.requiredCredentials === undefined
+        ? {}
+        : { requiredCredentials: overrides.requiredCredentials }),
+    });
+    await state.repo!.saveJobPhotoRefs(job.id, [other, ref]);
+    return { ref, bytes: PNG_BYTES, jobId: job.id };
+  }
+
+  it("开放阶段可见的 Worker 读 open Job 的照片：200、原字节和 contentType", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+    const { ref, bytes } = await seedVisibleJobPhoto("requester-1");
+    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("image/png");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("缺 Credential 的 Worker：404，存储的 get 没被调用", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+    const { ref } = await seedVisibleJobPhoto("requester-1", {
+      requiredCredentials: ["plumber"],
+    });
+    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("出 Service Area 的 Worker（常驻 Christchurch）：404，存储的 get 没被调用", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1", {
+      suburb: "Riccarton",
+      city: "Christchurch",
+    });
+    const { ref } = await seedVisibleJobPhoto("requester-1");
+    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("被 Requester Block 的 Worker：404，存储的 get 没被调用", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+    const { ref } = await seedVisibleJobPhoto("requester-1");
+    await state.repo!.setRequesterMark("requester-1", "worker-1", "block");
+    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("Grab 后：本单 Worker 拿得到，其他 Worker（同为可见口径）拿不到", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+    await saveWorkerProfileFixture(state.repo!, "worker-2");
+    const { ref, jobId } = await seedVisibleJobPhoto("requester-1");
+    const claimed = await state.repo!.claimJob(jobId, "worker-1", NOW);
+    if (claimed === undefined) {
+      throw new Error("claimJob failed");
+    }
+    const ownCookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const otherCookie = await routes.commitLogin(new Request("http://x/"), "worker-2");
+
+    expect((await routes.loader(loadPhoto(ref, ownCookie))).status).toBe(200);
+    expect(await catchStatus(routes, ref, otherCookie)).toBe(404);
+  });
+
+  it("已放弃的 Assignment 不再算本单（Job 回到 open）：原 Worker 出了 Service Area 就 404", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    // 故意把原 Worker 挪出 Service Area：若已放弃的 Assignment 还被当
+    // 本单，这格会经 canViewAssignmentNow 放行拿到 200，测试变红。
+    await saveWorkerProfileFixture(state.repo!, "worker-1", {
+      suburb: "Riccarton",
+      city: "Christchurch",
+    });
+    const { ref, jobId } = await seedVisibleJobPhoto("requester-1");
+    const claimed = await state.repo!.claimJob(jobId, "worker-1", NOW);
+    if (claimed === undefined) {
+      throw new Error("claimJob failed");
+    }
+    const withdrawn = await state.repo!.transitionAssignment(
+      { ...claimed, status: "withdrawn", abandonedAt: NOW },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (withdrawn === undefined) {
+      throw new Error("transitionAssignment failed");
+    }
+    const job = await state.repo!.getJob(jobId);
+    if (job === undefined) {
+      throw new Error("getJob failed");
+    }
+    await state.repo!.updateJob({ ...job, status: "open" });
+    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+  });
+
+  it("取消后（cancelled）：原来可见的 Worker 也拿不到", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+    const { ref, jobId } = await seedVisibleJobPhoto("requester-1");
+    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
+
+    const job = await state.repo!.getJob(jobId);
+    if (job === undefined) {
+      throw new Error("getJob failed");
+    }
+    await state.repo!.updateJob({ ...job, status: "cancelled" });
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("Worker 读 open Job 照片的查库次数固定：会话 + 引用扫描 + 两个 Dispute 按 ref 各 1 次 + 按 ref 查照片 1 次 + getJob 1 次 + 资料 / 标记 / 阶段各 1 次；listOpenJobs 0 次", async () => {
+    stubS3Env();
+    const counting = countingProxy(state.repo!);
+    state.repo = counting.proxy;
+    const disputeCounting = countingProxy(
+      new InMemoryDisputeStore(counting.proxy),
+    );
+    state.disputeStore = disputeCounting.proxy;
+    const warrantyCounting = countingProxy(
+      new InMemoryWarrantyClaimStore(counting.proxy),
+    );
+    state.warrantyClaimStore = warrantyCounting.proxy;
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+    const { ref } = await seedVisibleJobPhoto("requester-1");
+    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+
+    counting.reset();
+    disputeCounting.reset();
+    warrantyCounting.reset();
+    expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
+    // toEqual 锁死键集合：出现 listOpenJobs（visibleOpenJobsForWorker
+    // 的全表入口）或任何多余的库查都会变红。
+    expect(counting.calls).toEqual({
+      getUser: 1,
+      listAssignments: 1,
+      findJobIdByPhotoRef: 1,
+      getJob: 1,
+      getWorkerProfile: 1,
+      getRequesterMark: 1,
+      getJobOpenPhase: 1,
+    });
+    expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
+    expect(warrantyCounting.calls).toEqual({ findDisputeByPhotoRef: 1 });
   });
 });
 
