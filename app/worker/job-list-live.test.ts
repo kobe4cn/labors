@@ -1,0 +1,259 @@
+// 抢单列表实时更新的纯逻辑测试（#2194，#1108 拆 4/5）：vitest 是 node
+// 环境没有 DOM，EventSource、document、定时器全部注入假件，用 fake
+// timers + advanceTimersByTime 断言 revalidate 调用次数——1 秒尾沿防抖、
+// 首次 open 不触发、重连成功与切回前台各补一次、环境不支持时不动。
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  createJobListLive,
+  DEBOUNCE_MS,
+  type EventSourceLike,
+} from "./job-list-live";
+
+/** 假 EventSource：记录构造（次数与 URL）、可手动派发事件、记录 close。 */
+class FakeEventSource implements EventSourceLike {
+  static constructed: FakeEventSource[] = [];
+
+  readonly url: string;
+  closeCount = 0;
+  private readonly listeners = new Map<string, Array<() => void>>();
+
+  constructor(url: string) {
+    this.url = url;
+    FakeEventSource.constructed.push(this);
+  }
+
+  addEventListener(type: string, listener: () => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  close(): void {
+    this.closeCount += 1;
+  }
+
+  emit(type: string): void {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) {
+      listener();
+    }
+  }
+}
+
+/** 假 document：visibilityState 可改、可派发 visibilitychange。 */
+function createFakeDocument(visibilityState: string) {
+  const listeners = new Map<string, Array<() => void>>();
+  const doc = {
+    visibilityState,
+    addEventListener(type: string, listener: () => void): void {
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+    },
+    removeEventListener(type: string, listener: () => void): void {
+      listeners.set(
+        type,
+        (listeners.get(type) ?? []).filter((entry) => entry !== listener),
+      );
+    },
+    setVisibility(next: string): void {
+      doc.visibilityState = next;
+    },
+    emit(type: string): void {
+      for (const listener of [...(listeners.get(type) ?? [])]) {
+        listener();
+      }
+    },
+  };
+  return doc;
+}
+
+function createDeps(options?: {
+  createEventSource?: (url: string) => EventSourceLike | undefined;
+  visibilityState?: string;
+}) {
+  const revalidate = vi.fn();
+  const document = createFakeDocument(options?.visibilityState ?? "visible");
+  return {
+    ...(options?.createEventSource === undefined
+      ? {}
+      : { createEventSource: options.createEventSource }),
+    revalidate,
+    timers: { setTimeout, clearTimeout },
+    document,
+  };
+}
+
+describe("createJobListLive", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeEventSource.constructed = [];
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("start 后连 /worker/job-list-events：只构造一个 EventSource", () => {
+    const deps = createDeps({
+      createEventSource: (url) => new FakeEventSource(url),
+    });
+    const live = createJobListLive(deps);
+    live.start();
+
+    expect(FakeEventSource.constructed).toHaveLength(1);
+    expect(FakeEventSource.constructed[0].url).toBe("/worker/job-list-events");
+    expect(deps.revalidate).not.toHaveBeenCalled();
+  });
+
+  it("首次 open（第一次连上）不触发重新加载", () => {
+    const deps = createDeps({
+      createEventSource: (url) => new FakeEventSource(url),
+    });
+    const live = createJobListLive(deps);
+    live.start();
+
+    FakeEventSource.constructed[0].emit("open");
+    vi.advanceTimersByTime(DEBOUNCE_MS * 2);
+
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
+  });
+
+  it("验收标准 1：1 秒内连续 3 个变化信号只触发一次重新加载（999ms 时为 0）", () => {
+    const revalidate = vi.fn();
+    const live = createJobListLive({
+      createEventSource: (url) => new FakeEventSource(url),
+      revalidate,
+      timers: { setTimeout, clearTimeout },
+    });
+    live.start();
+    FakeEventSource.constructed[0].emit("open");
+    expect(revalidate).not.toHaveBeenCalled();
+
+    const source = FakeEventSource.constructed[0];
+    source.emit("message");
+    source.emit("message");
+    source.emit("message");
+    expect(revalidate).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(999);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+
+    vi.advanceTimersByTime(1);
+    expect(revalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("验收标准 1：防抖尾沿重置——1 秒内来了第二个信号，窗口从头再等", () => {
+    const revalidate = vi.fn();
+    const live = createJobListLive({
+      createEventSource: (url) => new FakeEventSource(url),
+      revalidate,
+      timers: { setTimeout, clearTimeout },
+    });
+    live.start();
+    const source = FakeEventSource.constructed[0];
+
+    source.emit("message");
+    vi.advanceTimersByTime(DEBOUNCE_MS - 1);
+    source.emit("message");
+    vi.advanceTimersByTime(DEBOUNCE_MS - 1);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+
+    vi.advanceTimersByTime(1);
+    expect(revalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("验收标准 2：断线重连成功（第二次 open）触发一次，第三次再触发一次", () => {
+    const revalidate = vi.fn();
+    const live = createJobListLive({
+      createEventSource: (url) => new FakeEventSource(url),
+      revalidate,
+      timers: { setTimeout, clearTimeout },
+    });
+    live.start();
+    const source = FakeEventSource.constructed[0];
+    source.emit("open");
+    expect(revalidate).toHaveBeenCalledTimes(0);
+
+    source.emit("open");
+    expect(revalidate).toHaveBeenCalledTimes(1);
+
+    source.emit("open");
+    expect(revalidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("验收标准 2：切回前台（visibilitychange → visible）触发一次，hidden 不触发", () => {
+    const deps = createDeps({
+      createEventSource: (url) => new FakeEventSource(url),
+    });
+    const live = createJobListLive(deps);
+    live.start();
+
+    deps.document.setVisibility("hidden");
+    deps.document.emit("visibilitychange");
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
+
+    deps.document.setVisibility("visible");
+    deps.document.emit("visibilitychange");
+    expect(deps.revalidate).toHaveBeenCalledTimes(1);
+
+    deps.document.emit("visibilitychange");
+    expect(deps.revalidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("验收标准 3：环境没有 EventSource 时不建连接、不报错、不触发重新加载", () => {
+    const revalidate = vi.fn();
+    const live = createJobListLive(createDeps());
+
+    expect(() => live.start()).not.toThrow();
+    expect(FakeEventSource.constructed).toHaveLength(0);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+
+    // 等过防抖窗口也不会有变化（没有任何信号来源）。
+    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+  });
+
+  it("验收标准 3：连接出错不抛错、不 close（保留浏览器自带重连）、不触发重新加载", () => {
+    const revalidate = vi.fn();
+    const live = createJobListLive({
+      createEventSource: (url) => new FakeEventSource(url),
+      revalidate,
+      timers: { setTimeout, clearTimeout },
+    });
+    live.start();
+    const source = FakeEventSource.constructed[0];
+
+    expect(() => source.emit("error")).not.toThrow();
+    expect(source.closeCount).toBe(0);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+
+    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+  });
+
+  it("stop：关 EventSource、清防抖定时器、移除 visibilitychange 监听", () => {
+    const revalidate = vi.fn();
+    const deps = createDeps({
+      createEventSource: (url) => new FakeEventSource(url),
+    });
+    const live = createJobListLive(deps);
+    live.start();
+    const source = FakeEventSource.constructed[0];
+
+    source.emit("message");
+    live.stop();
+
+    expect(source.closeCount).toBe(1);
+    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+
+    deps.document.setVisibility("visible");
+    deps.document.emit("visibilitychange");
+    expect(revalidate).toHaveBeenCalledTimes(0);
+  });
+
+  it("常量锁定：变化信号防抖 1 秒（1 秒内多个信号只重新加载一次）", () => {
+    expect(DEBOUNCE_MS).toBe(1000);
+  });
+});
