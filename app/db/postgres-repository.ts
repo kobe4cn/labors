@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -1930,6 +1930,27 @@ export class PostgresRepository implements Repository {
       }
     }
     return grouped;
+  }
+
+  async listPendingTopUpsForInactiveJobs(): Promise<TopUp[]> {
+    // 调度规则的候选集（#2328）：一条 SELECT，只含 status = pending 的
+    // 行（部分唯一索引已保证每个槽位最多一笔），innerJoin jobs 卡
+    // 「Job 已不是 open」——被 Grab、取消、过期都算，结果集不随全表
+    // Job 数增长。kind 当前只取 price_change：#2296 会把 Variation 的
+    // 条件加进同一条查询。行映射同 getTopUpsByJobIds，按 seq 排序。
+    const rows = await this.db
+      .select({ topUp: schema.topUps })
+      .from(schema.topUps)
+      .innerJoin(schema.jobs, eq(schema.topUps.jobId, schema.jobs.id))
+      .where(
+        and(
+          eq(schema.topUps.status, "pending"),
+          eq(schema.topUps.kind, "price_change"),
+          ne(schema.jobs.status, "open"),
+        ),
+      )
+      .orderBy(schema.topUps.seq);
+    return rows.map((row) => topUpFromRow(row.topUp));
   }
 
   async getJobFundingSources(
