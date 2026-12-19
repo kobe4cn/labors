@@ -3137,8 +3137,15 @@ export class PostgresRepository implements Repository {
             amount: schema.gatewayRefundParts.amount,
             createdAt: schema.gatewayRefundParts.createdAt,
           });
-        if (voidedParts.length !== 1) {
+        if (voidedParts.length === 0) {
           return false;
+        }
+        // 同一分录多条未作废 part 共用一个退款号是数据异常（#2359 代理
+        // 验收补充）：抛错让事务回滚，不能改了 voided_at 却不写作废记录
+        if (voidedParts.length > 1) {
+          throw new Error(
+            "voidGatewayRefund: multiple active gateway_refund_parts share this refund id",
+          );
         }
         const part = voidedParts[0]!;
         await tx.insert(schema.gatewayRefundVoids).values({

@@ -260,14 +260,24 @@ export class InMemoryLedgerStore
       });
       return true;
     }
-    const partKey = [...this.gatewayRefundParts.entries()].find(
-      ([, part]) =>
-        part.ledgerEntryId === input.ledgerEntryId &&
-        part.reference === input.refundId,
-    )?.[0];
-    if (partKey === undefined) {
+    const partKeys = [...this.gatewayRefundParts.entries()]
+      .filter(
+        ([, part]) =>
+          part.ledgerEntryId === input.ledgerEntryId &&
+          part.reference === input.refundId,
+      )
+      .map(([key]) => key);
+    if (partKeys.length === 0) {
       return false;
     }
+    // 同一分录多条未作废 part 共用一个退款号是数据异常（#2359 代理验收
+    // 补充）：口径同 PG——抛错、什么都不动，不挑一条作废
+    if (partKeys.length > 1) {
+      throw new Error(
+        "voidGatewayRefund: multiple active gateway_refund_parts share this refund id",
+      );
+    }
+    const partKey = partKeys[0]!;
     const part = this.gatewayRefundParts.get(partKey)!;
     // 必须先从 Map 移除再进作废数组（#2343）：同一键（分录 + PI）作废
     // 后还能写进新 part，留在 Map 里会被当成幂等的旧行返回
