@@ -3311,6 +3311,112 @@ export class PostgresRepository implements Repository {
     }
   }
 
+  async registerExternalRefundPart(
+    input: ExternalRefundRegistration,
+  ): Promise<ExternalRefundRegistrationResult> {
+    // 预检与冲突映射照 registerExternalRefund，落库的表换成
+    // gateway_refund_parts（#2096）：同一分录不同 PaymentIntent 的已有
+    // part 不算冲突（拆分路径本来就是逐笔来源登记），同一 (分录, PI)
+    // 撞主键、或分录已有 gateway_refunds / 差额（原路径已整条退过）
+    // 才是 alreadyRecorded。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const takenByRegistration = await tx
+          .select({ id: schema.gatewayRefundRegistrations.id })
+          .from(schema.gatewayRefundRegistrations)
+          .where(eq(schema.gatewayRefundRegistrations.refundId, input.refundId))
+          .limit(1);
+        const takenByDispatch = await tx
+          .select({ id: schema.gatewayRefunds.ledgerEntryId })
+          .from(schema.gatewayRefunds)
+          .where(eq(schema.gatewayRefunds.reference, input.refundId))
+          .limit(1);
+        const takenBySplit = await tx
+          .select({ id: schema.gatewayRefundParts.ledgerEntryId })
+          .from(schema.gatewayRefundParts)
+          .where(eq(schema.gatewayRefundParts.reference, input.refundId))
+          .limit(1);
+        if (
+          takenByRegistration.length > 0 ||
+          takenByDispatch.length > 0 ||
+          takenBySplit.length > 0
+        ) {
+          return { ok: false, reason: "duplicateRefundId" } as const;
+        }
+        const recorded = await tx.execute(sql`
+          select 1 from ${schema.gatewayRefunds}
+            where ${schema.gatewayRefunds.ledgerEntryId} = ${input.ledgerEntryId}
+          union all
+          select 1 from ${schema.gatewayRefundShortfalls}
+            where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${input.ledgerEntryId}
+          union all
+          select 1 from ${schema.gatewayRefundParts}
+            where ${schema.gatewayRefundParts.ledgerEntryId} = ${input.ledgerEntryId}
+              and ${schema.gatewayRefundParts.paymentIntentId} = ${input.paymentIntentId}
+          limit 1
+        `);
+        if (recorded.rows.length > 0) {
+          return { ok: false, reason: "alreadyRecorded" } as const;
+        }
+        // 已有 parts 合计加上这笔不能超过分录金额（同 registerExternalRefund
+        // 的 any-record 检查同一道理）：校验在锁外、写库在锁内，中间被
+        // 派发规则抢先拆满时，登记不能把同一笔分录再退一遍。分录查无
+        // （金额比不了）不在这里挡，交给插入撞外键。
+        const entryRow = await tx
+          .select({ amount: schema.ledgerEntries.amount })
+          .from(schema.ledgerEntries)
+          .where(eq(schema.ledgerEntries.id, input.ledgerEntryId))
+          .limit(1);
+        if (entryRow.length > 0) {
+          const partsSoFar = await tx
+            .select({ total: sql<number>`coalesce(sum(${schema.gatewayRefundParts.amount}), 0)::int` })
+            .from(schema.gatewayRefundParts)
+            .where(
+              eq(schema.gatewayRefundParts.ledgerEntryId, input.ledgerEntryId),
+            );
+          if ((partsSoFar[0]?.total ?? 0) + input.amount > entryRow[0]!.amount) {
+            return { ok: false, reason: "alreadyRecorded" } as const;
+          }
+        }
+        await tx.insert(schema.gatewayRefundRegistrations).values({
+          id: crypto.randomUUID(),
+          ledgerEntryId: input.ledgerEntryId,
+          jobId: input.jobId,
+          paymentIntentId: input.paymentIntentId,
+          amount: input.amount,
+          refundId: input.refundId,
+          reason: input.reason,
+          operatorId: input.operatorId,
+          at: input.at,
+        });
+        await tx.insert(schema.gatewayRefundParts).values({
+          ledgerEntryId: input.ledgerEntryId,
+          jobId: input.jobId,
+          paymentIntentId: input.paymentIntentId,
+          amount: input.amount,
+          reference: input.refundId,
+          createdAt: input.at,
+        });
+        return { ok: true } as const;
+      });
+    } catch (error) {
+      if (
+        isUniqueViolationOn(
+          error,
+          "gateway_refund_registrations_refund_id_unique",
+        )
+      ) {
+        return { ok: false, reason: "duplicateRefundId" };
+      }
+      if (isUniqueViolationOn(error, "gateway_refund_parts_pkey")) {
+        return { ok: false, reason: "alreadyRecorded" };
+      }
+      // 其他写库错误（如分录不存在撞外键）的 message / stack 带着全部查询
+      // 参数，其中有 Operator 填的 reason——剥掉，#1307 的红线。
+      throw redactedDbError("registerExternalRefundPart", error);
+    }
+  }
+
   async listRegistrableRefundEntries(
     jobId: string,
   ): Promise<RegistrableRefundEntry[]> {
@@ -3319,8 +3425,26 @@ export class PostgresRepository implements Repository {
       return [];
     }
     // 一条 SQL（#1101）：按 job_id 过滤账本，三张记录表用 NOT EXISTS
-    // 按主键 / 外键列排除，查库次数不随全表数据量增长。
+    // 按主键 / 外键列排除，查库次数不随全表数据量增长。拆分路径的判断
+    // 照 refund-dispatch 的固定规则 / refund-backfill 的 SQL：该 Job 有
+    // 已 applied、落了 PI、updated_at 不晚于分录 at 的 Top-up——不能拿
+    // 「有没有 parts」判断，拆分路径第一笔还没落记录时没有 parts。
+    // 原路径维持旧口径：三张表任一有记录就排除（parts 只会出自拆分
+    // 路径，真出现就是脏数据，整条排除等人工）；拆分路径只排除
+    // gateway_refunds / 差额，parts 合计到分录金额（含超出的脏数据）
+    // 的排除，没满额的带着已登记 / 剩余金额留在候选里。
     const entries = schema.ledgerEntries;
+    const splitPath = sql`exists (
+      select 1 from ${schema.topUps}
+      where ${schema.topUps.jobId} = ${entries.jobId}
+        and ${schema.topUps.status} = 'applied'
+        and ${schema.topUps.paymentIntentId} is not null
+        and ${schema.topUps.updatedAt} <= ${entries.at}
+    )`;
+    const partsTotal = sql<number>`coalesce((
+      select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts}
+      where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id}
+    ), 0)::int`;
     const rows = await this.db
       .select({
         id: entries.id,
@@ -3328,6 +3452,8 @@ export class PostgresRepository implements Repository {
         at: entries.at,
         memo: entries.memo,
         fromAccount: entries.fromAccount,
+        split: splitPath,
+        registered: partsTotal,
       })
       .from(entries)
       .where(
@@ -3337,7 +3463,7 @@ export class PostgresRepository implements Repository {
           or(sql`${entries.fromAccount} like 'SECURED:%'`, eq(entries.fromAccount, "FEE")),
           sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id})`,
           sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
-          sql`not exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id})`,
+          sql`((${splitPath} and ${partsTotal} < ${entries.amount}) or (not ${splitPath} and not exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id})))`,
         ),
       )
       .orderBy(entries.seq);
@@ -3349,6 +3475,9 @@ export class PostgresRepository implements Repository {
       at: row.at,
       memo: row.memo,
       source: refundEntrySource(row.fromAccount),
+      path: row.split ? ("split" as const) : ("original" as const),
+      registeredAmount: row.split ? row.registered : 0,
+      remainingAmount: row.amount - (row.split ? row.registered : 0),
     }));
   }
 
