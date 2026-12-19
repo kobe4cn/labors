@@ -6975,6 +6975,75 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     }
   });
 
+  // #2217（#2232 代理验收补充）：加价重开走同一道 Ban 过滤（口径同发布）。
+  // 唯一的 certified 候选在发布后、改价前被 Ban：发布时照常开了 Priority
+  // Window，改价时 Ban 生效中就重开不出；Ban 已解除的对照组照常重开。
+  // 被 Ban 的必须是真实 worker 用户（listWorkersWithBan 只列 users 里
+  // role='worker' 的人，banWorker 对不存在的用户抛错）。
+  it.each([
+    {
+      label: "Ban 生效中（无到期日）：不重开，priorityUntil = 改价时刻",
+      unban: false,
+      reopens: false,
+    },
+    {
+      label: "Ban 已解除：照常重开 Priority Window",
+      unban: true,
+      reopens: true,
+    },
+  ])("加价重开时唯一的 certified 候选 $label", async ({ unban, reopens }) => {
+    const { repo, marketplace, clock } = await setup();
+    try {
+      const worker = await repo.createUser({
+        phone: "+64219622170",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(candidateProfile({ userId: worker.id }));
+      await grantCertifiedCredential(repo, worker.id, "wc-2217-a");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+      // 发布时没被 Ban：照常开 Priority Window（证明他本来是候选）。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
+
+      clock.advance(30_000);
+      expect(
+        await repo.banWorker({
+          workerId: worker.id,
+          operatorId: "operator-1",
+          reason: "Repeated no-shows after acceptance",
+          expiresAt: null,
+          at: new Date(NOW.getTime() + 30_000),
+        }),
+      ).toBe(true);
+      if (unban) {
+        expect(
+          await repo.unbanWorker({
+            workerId: worker.id,
+            operatorId: "operator-1",
+            reason: "Appeal upheld",
+            at: new Date(NOW.getTime() + 40_000),
+          }),
+        ).toBe(true);
+      }
+
+      clock.advance(30_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+      const repricedAt = new Date(NOW.getTime() + 60_000);
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: repricedAt,
+        priorityUntil: reopens
+          ? new Date(repricedAt.getTime() + 10 * 60_000)
+          : repricedAt,
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
   // #1611：重开与发布共用同一处候选判定，查库次数同样不能随 Worker 数
   // 增长。发布之后再装 spy，只数加价重开这一段。
   it("加价重开时判 Priority 候选同样不逐人查 Tier（#1611）：多个 Worker 时 workerTierStats 与 listWorkerCredentials 都是 0 次，listWorkerTierInputs 1 次", async () => {

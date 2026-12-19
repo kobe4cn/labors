@@ -1757,6 +1757,57 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // 发布页确认步骤「Expected to go public」一行（#2167、#2217 共用）：以
+  // requester-1 填一张 Ōtāhuhu 单提交到确认步骤，返回这一行。立即公开时
+  // 行内只有「As soon as it's posted」、没有数字；开 Favorite 专属期时
+  // 显示具体时刻。
+  async function reviewPublicAtRow(page: Page, categoryId: string) {
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    await page.getByLabel("Job title").fill("Favorite candidate e2e");
+    await page
+      .getByLabel("Description")
+      .fill("Expected public time follows the candidates.");
+    await page.locator('select[name="categoryId"]').selectOption(categoryId);
+    await page.getByLabel("Street address").fill("1 Main St");
+    await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
+    await page.getByLabel("City", { exact: true }).fill("Auckland");
+    await page.getByLabel("Postcode").fill("1062");
+    await page.getByLabel("Job price").fill("150");
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(200);
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    await expect(page.locator('input[name="categoryId"]')).toHaveValue(
+      categoryId,
+    );
+    const row = page.locator("div.flex.items-baseline", {
+      hasText: "Expected to go public",
+    });
+    await expect(row).toBeVisible();
+    return row;
+  }
+
+  async function expectPublicImmediately(page: Page, categoryId: string) {
+    const row = await reviewPublicAtRow(page, categoryId);
+    await expect(row).toContainText("As soon as it's posted");
+    expect(await row.innerText()).not.toMatch(/\d/);
+  }
+
+  async function expectFavoriteWindow(page: Page, categoryId: string) {
+    const row = await reviewPublicAtRow(page, categoryId);
+    await expect(row).not.toContainText("As soon as it's posted");
+    // 具体时刻（如「19 Dec 2026, 12:29 pm」）。
+    await expect(row).toContainText(/\d{1,2}:\d{2}\s*(am|pm)/);
+  }
+
   // #2167（#1008 后续）：确认步骤判 Favorite 候选也要求持有 Job 所需的
   // 有效 Credential。requester-1 把 worker-1（此时还是种子的全部
   // Category、Ōtāhuhu 半径 50km，plumbing 单可见）标为 Favorite；
@@ -1769,53 +1820,6 @@ test.describe.serial("主链路", () => {
   test("发布页确认步骤：Favorite 缺 Job 所需的有效 Credential 时不算候选（#2167）", async () => {
     const page = requesterPage!;
     const credentialId = "cred-e2e-2167";
-
-    async function reviewRow(categoryId: string) {
-      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
-      await page.getByLabel("Job title").fill("Favorite credential e2e");
-      await page
-        .getByLabel("Description")
-        .fill("Favorite must hold the required credential.");
-      await page.locator('select[name="categoryId"]').selectOption(categoryId);
-      await page.getByLabel("Street address").fill("1 Main St");
-      await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
-      await page.getByLabel("City", { exact: true }).fill("Auckland");
-      await page.getByLabel("Postcode").fill("1062");
-      await page.getByLabel("Job price").fill("150");
-      const submitted = page.waitForResponse(
-        (response) =>
-          response.request().method() === "POST" &&
-          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
-      );
-      await page
-        .locator('form:has(input[name="price"])')
-        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
-      expect((await submitted).status()).toBe(200);
-      await expect(
-        page.getByText("Review your job", { exact: true }),
-      ).toBeVisible();
-      await expect(page.locator('input[name="categoryId"]')).toHaveValue(
-        categoryId,
-      );
-      const row = page.locator("div.flex.items-baseline", {
-        hasText: "Expected to go public",
-      });
-      await expect(row).toBeVisible();
-      return row;
-    }
-
-    async function expectImmediate(categoryId: string) {
-      const row = await reviewRow(categoryId);
-      await expect(row).toContainText("As soon as it's posted");
-      expect(await row.innerText()).not.toMatch(/\d/);
-    }
-
-    async function expectFavoriteWindow(categoryId: string) {
-      const row = await reviewRow(categoryId);
-      await expect(row).not.toContainText("As soon as it's posted");
-      // 具体时刻（如「19 Dec 2026, 12:29 pm」）。
-      await expect(row).toContainText(/\d{1,2}:\d{2}\s*(am|pm)/);
-    }
 
     const yearMs = 365 * 24 * 3_600_000;
     async function savePlumber(
@@ -1844,25 +1848,69 @@ test.describe.serial("主链路", () => {
     await repo.setRequesterMark("requester-1", "worker-1", "favorite");
     try {
       // 没有 Credential：plumbing 立即公开；gardening 对照开专属期。
-      await expectImmediate("plumbing");
-      await expectFavoriteWindow("gardening");
+      await expectPublicImmediately(page, "plumbing");
+      await expectFavoriteWindow(page, "gardening");
 
       // 已过期的 verified plumber：仍立即公开。
       await savePlumber("verified", new Date(Date.now() - 24 * 3_600_000));
-      await expectImmediate("plumbing");
+      await expectPublicImmediately(page, "plumbing");
 
       // 未核验（pending）的 plumber：仍立即公开。
       await savePlumber("pending", new Date(Date.now() + yearMs));
-      await expectImmediate("plumbing");
+      await expectPublicImmediately(page, "plumbing");
 
       // 有效 plumber：照常开 Favorite 专属期。
       await savePlumber("verified", new Date(Date.now() + yearMs));
-      await expectFavoriteWindow("plumbing");
+      await expectFavoriteWindow(page, "plumbing");
     } finally {
       await repo.removeRequesterMark("requester-1", "worker-1");
       await pool.query(`delete from worker_credentials where id = $1`, [
         credentialId,
       ]);
+    }
+  });
+
+  // #2217（#2209 Scenario）：requester-1 唯一的 Favorite worker-1 被 Ban
+  // 时不算候选（口径同发布，#2215），确认步骤显示「As soon as it's
+  // posted」；解除 Ban 后照常开 Favorite 专属期，显示具体时刻。用不要求
+  // Credential 的 gardening，免得 Credential 条件干扰；worker-1 是
+  // newcomer，Priority 仍无候选。worker-1 被后面的用例使用，mark 与 Ban
+  // 都在 finally 里清掉。
+  test("发布页确认步骤：唯一的 Favorite 被 Ban 时立即公开，解除 Ban 后显示专属期时刻（#2217）", async () => {
+    const page = requesterPage!;
+    await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+    await repo.setRequesterMark("requester-1", "worker-1", "favorite");
+    try {
+      // 断言 Ban 真的写进去了：撞状态返回 false 时会静默测成没 Ban。
+      expect(
+        await repo.banWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "E2E ban for public phase candidates",
+          expiresAt: null,
+          at: new Date(),
+        }),
+      ).toBe(true);
+      await expectPublicImmediately(page, "gardening");
+
+      expect(
+        await repo.unbanWorker({
+          workerId: "worker-1",
+          operatorId: "operator-1",
+          reason: "E2E unban",
+          at: new Date(),
+        }),
+      ).toBe(true);
+      await expectFavoriteWindow(page, "gardening");
+    } finally {
+      await repo.removeRequesterMark("requester-1", "worker-1");
+      // 已解除时返回 false、不写事件；中途失败时把 Ban 解掉。
+      await repo.unbanWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: "E2E cleanup",
+        at: new Date(),
+      });
     }
   });
 
