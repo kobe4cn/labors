@@ -27,6 +27,7 @@ import {
   slashBackslash,
 } from "../test/malicious-inputs";
 import {
+  atCheckInOpen,
   catchThrown,
   resetWorkerRouteState,
   seedOpenJob,
@@ -190,6 +191,62 @@ function payTopUpUrl(jobId: string, topUpValue: string, suffix = ""): string {
   const url = new URL(`http://x/requester/jobs/${jobId}/pay${suffix}`);
   url.searchParams.set("topUp", topUpValue);
   return url.toString();
+}
+
+/** 签到定位（写法同详情页路由测试的同名夹具）：核对窗口内的固定坐标。 */
+const CHECK_IN_LOCATION = {
+  lat: -36.8485,
+  lng: 174.7633,
+  accuracyM: 25,
+  capturedAt: new Date("2027-01-10T07:00:00Z"),
+};
+
+/** 测试照片统一带拍摄时间（#666）：取时钟当前时刻，一定在核对窗口内。 */
+const withCapture = (data: Uint8Array | string) => ({
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: workerRouteState.clock!.now(),
+});
+
+/**
+ * 造一笔 pending 的 Variation Top-up（#2186）：发布已付款的 open 单 →
+ * Grab → Check-in → 提议 Variation，再关掉 instantPayment 批准——批准
+ * 只记 pending 的 Top-up、建 PI（ADR 0018），Variation 仍 pending，Job
+ * 停在 grabbed。approveVariation 走未包装的 marketplace（包装会立即
+ * confirmTopUp 到账，造不出 pending）。
+ */
+async function seedPendingVariationTopUp(): Promise<{
+  job: Job;
+  topUp: TopUp;
+}> {
+  await seedWorkerRouteUsers(workerRouteState.repo!);
+  const job = await publishPaidOpenJob("requester-1");
+  workerRouteState.instantPayment = false;
+  // 开关关掉之后再取 marketplace：getServerMarketplace 每次按 state 现包，
+  // 先取会拿到还包着即时到账的实例。
+  const marketplace = (await import("../core/marketplace.server"))
+    .getServerMarketplace();
+  const grabbed = await marketplace.grab("worker-1", job.id);
+  const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+    marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+      location: CHECK_IN_LOCATION,
+    }),
+  );
+  await marketplace.proposeVariation("worker-1", checkedIn.id, {
+    amount: 2_500,
+    note: { text: "Stairs", lang: "en" },
+  });
+  const result = await marketplace.approveVariation("requester-1", checkedIn.id);
+  if (result.kind !== "topUpPending") {
+    throw new Error(`expected topUpPending, got ${result.kind}`);
+  }
+  // publishPaidOpenJob 返回的是发布时的快照（open）：Grab 后 Job 已是
+  // grabbed，重读仓库里的最新状态。
+  const stored = await workerRouteState.repo!.getJob(job.id);
+  if (stored === undefined) {
+    throw new Error(`job ${job.id} missing after seeding`);
+  }
+  return { job: stored, topUp: result.topUp };
 }
 
 beforeEach(() => {
@@ -1076,6 +1133,87 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
         expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
       }
     });
+  });
+});
+
+/**
+ * topUp 分支的 Job 状态门禁按 Top-up 的 kind 分开（#2186 人的决定）：
+ * price_change 沿用 #2123 的 open 门禁（上面「pending 补付期间被 Grab」
+ * 那条锁的就是它）；variation 只存在于被 Grab 的 Assignment 上，履约
+ * 期间 Job 一直是 grabbed，看 grabbed——cancelled、expired、completed
+ * 等状态照旧 404。
+ */
+describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支的 Job 状态门禁（#2186）", () => {
+  it("grabbed 的 Job 上 pending 的 Variation Top-up：下发付款要素，差额与 Service Fee 分开，clientSecret 用这笔 Top-up 的 PI", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    workerRouteState.stripePublishableKey = "pk_test_2186";
+    const { job, topUp } = await seedPendingVariationTopUp();
+    expect(job.status).toBe("grabbed");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        payTopUpUrl(job.id, topUp.id),
+      ),
+    )) as {
+      kind?: string;
+      topUpAmountCents?: number;
+      topUpFeeCents?: number;
+      clientSecret?: string;
+      returnUrl?: string;
+    };
+
+    // 分支标记 topUp，金额是这笔 Top-up 自己的 amount / fee（ADR 0004
+    // 分开列）：追加 $25，比例费率 5%（只收比例部分）→ Fee $1.25。
+    expect(loaded.kind).toBe("topUp");
+    expect(topUp.amount).toBe(2_500);
+    expect(topUp.fee).toBe(125);
+    expect(loaded.topUpAmountCents).toBe(2_500);
+    expect(loaded.topUpFeeCents).toBe(125);
+    // client secret 是这笔 Top-up 自己的 PI 的。
+    expect(topUp.paymentIntentId).toBeDefined();
+    const intent = await workerRouteState.gateway!.getPaymentIntent(
+      topUp.paymentIntentId!,
+    );
+    expect(loaded.clientSecret).toBe(intent.clientSecret);
+    expect(loaded.returnUrl).toBe(`http://x/requester/jobs/${job.id}`);
+  });
+
+  it("同一笔 Variation Top-up 在 Job 取消后打开 ?topUp=：404，页面请求和 .data 请求一样", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    const { job, topUp } = await seedPendingVariationTopUp();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 对照组：取消前 pending 的那笔照常放行——下面的 404 是 cancelled
+    // 挡的，不是门禁别处失败造成的。
+    const before = (await pay.loader(
+      payLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        payTopUpUrl(job.id, topUp.id),
+      ),
+    )) as { kind?: string };
+    expect(before.kind).toBe("topUp");
+
+    // Job 在履约中被取消（仓库层直接改状态，不经 marketplace 校验）：
+    // pending 的 Variation Top-up 不能再付（到账 confirmTopUp 也会校验
+    // 并全额退回）。
+    await workerRouteState.repo!.updateJob({ ...job, status: "cancelled" });
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, topUp.id, suffix),
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
   });
 });
 

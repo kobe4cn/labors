@@ -20,7 +20,7 @@ import type { Route } from "./+types/requester.jobs.$jobId.pay";
 import type { Cents } from "../core/money";
 import type { Repository, User } from "../core/ports";
 import type { PaymentIntentInfo } from "../core/ports/payments";
-import type { TopUp } from "../core/ports/job";
+import type { Job, TopUp } from "../core/ports/job";
 import { requireUser } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
@@ -159,11 +159,27 @@ function topUpIntentUsable(topUp: TopUp, intent: PaymentIntentInfo): boolean {
 }
 
 /**
+ * 这类 Top-up 在当前 Job 状态下还能不能付（#2186 人的决定）：price_change
+ * 沿用 #2123 的 open 门禁——补付没到账就被 Grab，加价不再能生效，不能
+ * 付；variation 只存在于被 Grab 的 Assignment 上，履约期间 Job 一直是
+ * grabbed，看 grabbed——cancelled、expired、completed 等一律不能付。
+ * 2 小时回应窗口不在这里拦：到账时 confirmTopUp 自会校验并全额退回
+ *（#2185）。
+ */
+function topUpPayableAtStatus(
+  kind: TopUp["kind"],
+  status: Job["status"],
+): boolean {
+  return kind === "variation" ? status === "grabbed" : status === "open";
+}
+
+/**
  * ?topUp= 补付分支（#2123，ADR 0018）：对一笔 pending 的 Top-up 下发付款
  * 要素。门禁用 loadRequesterJobAccess（本人单放行、Organization 单实时查
  * 成员，ADR 0010），在读 Top-up 之前；之后每条不满足——参数重复、id 查
  * 不到（形状非法时 getTopUp 直接返回 undefined）、不属于这张 Job、不是
- * pending、Job 已不是 open、还没补 PI id——都抛同一个 404，不泄露
+ * pending、Job 状态不让付（按 kind 分开判，见 topUpPayableAtStatus）、
+ * 还没补 PI id——都抛同一个 404，不泄露
  * Top-up 是否存在（口径同首次付款分支，ADR 0007）。
  */
 async function loaderTopUp(
@@ -191,7 +207,7 @@ async function loaderTopUp(
     topUp.jobId !== job.id ||
     topUp.status !== "pending" ||
     topUp.paymentIntentId === undefined ||
-    job.status !== "open"
+    !topUpPayableAtStatus(topUp.kind, job.status)
   ) {
     throw data(null, { status: 404 });
   }
@@ -212,7 +228,7 @@ async function loaderTopUp(
   }
   // returnUrl 直接回详情页：不带 ?paid=1——详情页的「正在确认付款」
   // 轮询只认首次付款的 pendingPayment，补付到账由 webhook 推进（Top-up
-  // 转 applied），Job 一直是 open。
+  // 转 applied），Job 状态不在这页推进。
   const { elements, intentRejected } = await paymentElements(
     request,
     topUp.paymentIntentId,
