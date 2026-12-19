@@ -25,7 +25,11 @@ import { isProduction } from "../env.server";
  *   所以 LISTEN 失败 / 断开时 SSE 连接照常保持，只记一条日志。
  * - 每个用户最多 MAX_CONNECTIONS_PER_USER 条（#2193）：浏览器走 HTTP/1.1
  *   时同一域名只有约 6 条连接，开太多标签页会卡住普通页面跳转；超了关
- *   最旧的一条（Set 的插入顺序就是新旧顺序），被关的页面自动重连。
+ *   最旧的一条（Set 的插入顺序就是新旧顺序）。被关的那条先收到
+ *   EVICTED_RETRY_FRAME 再关流（#2251）：浏览器隔 60 秒才重连，同时开 4 个
+ *   以上可见窗口时不会互相挤来挤去高频轮转。retry 帧只在挤掉时写，abort /
+ *   cancel / 写入出错 / 退出走的 close 不写。不用定时器延迟关流：enqueue
+ *   后立刻 close，ReadableStream 会把已入队的帧送完。
  * - 实例退出（SIGTERM / SIGINT）时主动关掉所有 SSE 流和 LISTEN（#2193）：
  *   react-router-serve 收到信号只 server.close()，开着的 SSE 不断它就一直
  *   等到被强杀。退出处理在第一次建 LISTEN 时注册一次，不按连接注册。
@@ -45,6 +49,10 @@ export const HEARTBEAT_FRAME = ": heartbeat\n\n";
 export const HEARTBEAT_MS = 25_000;
 /** 每个用户同时登记的 SSE 连接上限（#1108 有写权限的人的评论定的 3）。 */
 export const MAX_CONNECTIONS_PER_USER = 3;
+/** 挤掉最旧连接时关流前写的一帧（#2251）：SSE 协议的 retry 字段，不带业务
+ * 数据，让被挤掉的 EventSource 隔 60 秒再重连。这个值会留在该 EventSource
+ * 实例上，它之后的普通断线也按 60 秒重连。 */
+export const EVICTED_RETRY_FRAME = "retry: 60000\n\n";
 
 /** hub 用到的那部分定时器（与 pg-listener 的 ListenerTimers 同一契约）。 */
 export type HubTimers = ListenerTimers;
@@ -275,13 +283,15 @@ export function createJobListHub(
   }
 
   /** 新连接登记前：这个用户已满 MAX_CONNECTIONS_PER_USER 条就关最早登记
-   * 的（Set 按插入顺序迭代），只动这个用户的连接。 */
+   * 的（Set 按插入顺序迭代），只动这个用户的连接；关之前先写 retry 帧。 */
   function evictOldest(userId: string): void {
     const connections = byUser.get(userId);
     if (connections === undefined) return;
     while (connections.size >= MAX_CONNECTIONS_PER_USER) {
       const oldest = connections.values().next().value;
       if (oldest === undefined) return;
+      // 写失败时 write 已经调过 close，这里再调一次也无害（幂等）。
+      write(oldest, EVICTED_RETRY_FRAME);
       close(oldest);
     }
   }
