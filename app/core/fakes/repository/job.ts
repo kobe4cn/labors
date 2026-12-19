@@ -5,6 +5,7 @@ import type { Cents } from "../../money";
 import { isPlausibleId } from "../../ids";
 import {
   CategoryNotFoundError,
+  JOB_PHOTO_LIMIT,
   JobPhotosAlreadySavedError,
   JobSubmissionDuplicateError,
   PaymentIntentConflictError,
@@ -229,11 +230,17 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return copyJob(saved);
   }
 
-  async saveJobPhotoRefs(jobId: string, refs: readonly string[]): Promise<void> {
+  async saveJobPhotoRefs(
+    jobId: string,
+    refs: readonly string[],
+  ): Promise<void> {
     // 检查与写入之间不能 await（同 saveJobAwaitingPayment）：并发的第二
     // 次写入必须看到第一次的结果。全部检查完才写，失败时一条都不留
     // （对齐 PG 一条批量 insert 整体回滚）。
     if (refs.length === 0) return;
+    if (refs.length > JOB_PHOTO_LIMIT) {
+      throw new Error(`saveJobPhotoRefs: more than ${JOB_PHOTO_LIMIT} photos`);
+    }
     if (!this.jobs.has(jobId)) {
       throw new Error(`saveJobPhotoRefs: job not found: ${jobId}`);
     }

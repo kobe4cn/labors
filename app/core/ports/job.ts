@@ -207,6 +207,9 @@ export class JobSubmissionDuplicateError extends Error {
  * 一条都不落库；PG 侧并发的第二次写入撞 job_photos 主键 (job_id,
  * position)，同样转成这个错误。
  */
+/** 一张 Job 最多附几张照片（#1492 拍板）；存储层兜底，上传层另有校验。 */
+export const JOB_PHOTO_LIMIT = 5;
+
 export class JobPhotosAlreadySavedError extends Error {
   constructor(readonly jobId: string) {
     super(`saveJobPhotoRefs: photos already saved for job: ${jobId}`);
@@ -380,8 +383,8 @@ export interface JobRepository {
    * 写入 Job 发布时附的照片 ref（#2264）：按 refs 的顺序记 position，
    * 一次写完（PG 一条批量 insert）。只写一次——该 Job 已有照片时抛
    * JobPhotosAlreadySavedError、不写任何数据；refs 为空时不写、不抛。
-   * Job 不存在、ref 已被任一 Job 用过（含同一批里重复）时抛错，同样
-   * 一条都不写。调用方先存 Job 再写照片（job_id 外键）。
+   * Job 不存在、ref 已被任一 Job 用过（含同一批里重复）、refs 超过
+   * JOB_PHOTO_LIMIT 张时抛错，同样一条都不写。调用方先存 Job 再写照片（job_id 外键）。
    */
   saveJobPhotoRefs(jobId: string, refs: readonly string[]): Promise<void>;
   /** Job 的照片 ref，按 position 升序；没有照片时返回空数组。返回副本。 */

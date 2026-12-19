@@ -12087,7 +12087,11 @@ export function repositoryContract(
       it("saveJobPhotoRefs 后 listJobPhotoRefs 按写入顺序（position）返回，不按字典序；各 Job 互不串（#2264）", async () => {
         const job = await repo.saveJob(newJob(1));
         const other = await repo.saveJob(newJob(2));
-        await repo.saveJobPhotoRefs(job.id, ["photo/jp-c", "photo/jp-a", "photo/jp-b"]);
+        await repo.saveJobPhotoRefs(job.id, [
+          "photo/jp-c",
+          "photo/jp-a",
+          "photo/jp-b",
+        ]);
         await repo.saveJobPhotoRefs(other.id, ["photo/jp-z"]);
         expect(await repo.listJobPhotoRefs(job.id)).toEqual([
           "photo/jp-c",
@@ -12125,7 +12129,10 @@ export function repositoryContract(
         await expect(
           repo.saveJobPhotoRefs(job.id, ["photo/jp-3"]),
         ).rejects.toBeInstanceOf(JobPhotosAlreadySavedError);
-        expect(await repo.listJobPhotoRefs(job.id)).toEqual(["photo/jp-1", "photo/jp-2"]);
+        expect(await repo.listJobPhotoRefs(job.id)).toEqual([
+          "photo/jp-1",
+          "photo/jp-2",
+        ]);
         expect(await repo.findJobIdByPhotoRef("photo/jp-3")).toBeUndefined();
       });
 
@@ -12133,10 +12140,15 @@ export function repositoryContract(
         const job = await repo.saveJob(newJob(1));
         const results = await Promise.allSettled(
           [0, 1, 2, 3, 4].map((i) =>
-            repo.saveJobPhotoRefs(job.id, [`photo/jp-${i}-a`, `photo/jp-${i}-b`]),
+            repo.saveJobPhotoRefs(job.id, [
+              `photo/jp-${i}-a`,
+              `photo/jp-${i}-b`,
+            ]),
           ),
         );
-        const fulfilled = results.flatMap((r, i) => (r.status === "fulfilled" ? [i] : []));
+        const fulfilled = results.flatMap((r, i) =>
+          r.status === "fulfilled" ? [i] : [],
+        );
         expect(fulfilled).toHaveLength(1);
         for (const r of results) {
           if (r.status === "rejected") {
@@ -12147,6 +12159,25 @@ export function repositoryContract(
         expect(await repo.listJobPhotoRefs(job.id)).toEqual([
           `photo/jp-${winner}-a`,
           `photo/jp-${winner}-b`,
+        ]);
+      });
+
+      it("saveJobPhotoRefs 恰好 5 张能写；6 张抛错且一条都不写，之后仍可写入一次（#2291 代理验收）", async () => {
+        const five = await repo.saveJob(newJob(1));
+        const fiveRefs = [0, 1, 2, 3, 4].map((i) => `photo/jp-five-${i}`);
+        await repo.saveJobPhotoRefs(five.id, fiveRefs);
+        expect(await repo.listJobPhotoRefs(five.id)).toEqual(fiveRefs);
+
+        const six = await repo.saveJob(newJob(2));
+        const sixRefs = [0, 1, 2, 3, 4, 5].map((i) => `photo/jp-six-${i}`);
+        await expect(repo.saveJobPhotoRefs(six.id, sixRefs)).rejects.toThrow();
+        expect(await repo.listJobPhotoRefs(six.id)).toEqual([]);
+        expect(
+          await repo.findJobIdByPhotoRef("photo/jp-six-0"),
+        ).toBeUndefined();
+        await repo.saveJobPhotoRefs(six.id, ["photo/jp-six-ok"]);
+        expect(await repo.listJobPhotoRefs(six.id)).toEqual([
+          "photo/jp-six-ok",
         ]);
       });
 
@@ -12175,8 +12206,12 @@ export function repositoryContract(
         expect(await repo.findJobIdByPhotoRef("photo/jp-taken")).toBe(other.id);
 
         const ghost = crypto.randomUUID();
-        await expect(repo.saveJobPhotoRefs(ghost, ["photo/jp-ghost"])).rejects.toThrow();
-        expect(await repo.findJobIdByPhotoRef("photo/jp-ghost")).toBeUndefined();
+        await expect(
+          repo.saveJobPhotoRefs(ghost, ["photo/jp-ghost"]),
+        ).rejects.toThrow();
+        expect(
+          await repo.findJobIdByPhotoRef("photo/jp-ghost"),
+        ).toBeUndefined();
 
         // 失败的尝试不算「已有照片」：之后仍可正常写入一次。
         await repo.saveJobPhotoRefs(job.id, ["photo/jp-new"]);
@@ -12192,7 +12227,10 @@ export function repositoryContract(
         const read = await repo.listJobPhotoRefs(job.id);
         read.push("photo/jp-pushed");
         read[1] = "photo/jp-overwritten";
-        expect(await repo.listJobPhotoRefs(job.id)).toEqual(["photo/jp-1", "photo/jp-2"]);
+        expect(await repo.listJobPhotoRefs(job.id)).toEqual([
+          "photo/jp-1",
+          "photo/jp-2",
+        ]);
         expect(await repo.findJobIdByPhotoRef("photo/jp-1")).toBe(job.id);
       });
     });

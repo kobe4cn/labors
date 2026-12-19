@@ -88,6 +88,7 @@ import {
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
   isOperatorPermission,
+  JOB_PHOTO_LIMIT,
   JobPhotosAlreadySavedError,
   JobSubmissionDuplicateError,
   OrganizationMemberExistsError,
@@ -1530,8 +1531,14 @@ export class PostgresRepository implements Repository {
   // 批。并发的两次写入都可能通过前面的查询，后到的撞主键 (job_id,
   // position)，转成同一个领域错误。其他失败（ref 被占用、Job 不存在）
   // 不是调用方能处理的业务情况，只脱敏后抛出。查库次数固定 2 次。
-  async saveJobPhotoRefs(jobId: string, refs: readonly string[]): Promise<void> {
+  async saveJobPhotoRefs(
+    jobId: string,
+    refs: readonly string[],
+  ): Promise<void> {
     if (refs.length === 0) return;
+    if (refs.length > JOB_PHOTO_LIMIT) {
+      throw new Error(`saveJobPhotoRefs: more than ${JOB_PHOTO_LIMIT} photos`);
+    }
     const existing = await this.db
       .select({ jobId: schema.jobPhotos.jobId })
       .from(schema.jobPhotos)
