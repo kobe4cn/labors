@@ -847,6 +847,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/requester/organizations/x/payment-method",
       // Organization 名下的 Job 列表页（#2182）：门禁挡非成员与未登录。
       "/requester/organizations/x/jobs",
+      // Organization 管理员的成员页（#2179）：门禁挡非管理员与未登录。
+      "/requester/organizations/x/members",
       // Requester 的地址查询资源路由（#829）：无页面，只收 POST。
       "/requester/address-lookup",
       "/operator",

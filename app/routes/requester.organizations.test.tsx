@@ -317,9 +317,15 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
         `<a[^>]*href="/requester/organizations/${org.id}/payment-method"[^>]*>付款方式</a>`,
       ),
     );
+    // 管理员的行还有指向成员页的「成员」链接（#2179）。
+    expect(all[0]).toMatch(
+      new RegExp(
+        `<a[^>]*href="/requester/organizations/${org.id}/members"[^>]*>成员</a>`,
+      ),
+    );
   });
 
-  it("Member 行存在且唯一，但没有付款方式链接", async () => {
+  it("Member 行存在且唯一，但没有付款方式与成员链接", async () => {
     const org = await seedActors();
     const cookie = await cookieFor("requester-member");
     const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
@@ -331,6 +337,9 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
     expect(html).not.toContain(
       `/requester/organizations/${org.id}/payment-method`,
     );
+    // 成员页只对管理员放行，Member 的行同样不给这个必然 403 的入口（#2179）。
+    expect(all[0]).not.toContain("/members");
+    expect(html).not.toContain(`/requester/organizations/${org.id}/members`);
     // 页头有「注册 Organization」入口链接（#2178）；Member 行只有工单链接。
     expect(html).toContain("/requester/organizations/new");
   });
@@ -358,9 +367,10 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
       expect(all, userId).toHaveLength(1);
       // 工单链接按 <a> 元素断言，每个角色的行上恰好一个。
       expect(all[0]).toMatch(linkPattern(label));
-      // 管理员行另有付款方式链接；Member 行只有这一个（#2182 代理验收补充）。
+      // 管理员行另有成员页（#2179）与付款方式链接；Member 行只有工单这一个
+      //（#2182 代理验收补充）。
       expect(all[0]!.match(/<a\b/g), userId).toHaveLength(
-        userId === "requester-1" ? 2 : 1,
+        userId === "requester-1" ? 3 : 1,
       );
     }
   });

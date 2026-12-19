@@ -1240,12 +1240,14 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支的 Job 状态
  * 检查状态，付款页是唯一防线。PI 已 canceled、PI 金额 ≠ 这笔 Top-up 的
  * amount + fee、或补付期间降过价（job.price + amount ≠ newPrice）时不下发
  * client secret（付款要素整体不下发，页面不渲染付款控件），标 topUpStale
- * 提示放弃后重新加价；requires_payment_method（含付款失败带 declineCode）
- * 照常可重试。
+ * 提示放弃后重新加价（#2280 起 loader 带出 topUpKind，页面按它区分
+ * Price Change / Variation 的提示文案）；requires_payment_method（含付款
+ * 失败带 declineCode）照常可重试。
  */
 describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）", () => {
   type TopUpLoaded = {
     kind?: string;
+    topUpKind?: string;
     topUpStale?: boolean;
     topUpAmountCents?: number;
     topUpFeeCents?: number;
@@ -1275,6 +1277,7 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
 
   function expectNotPayable(loaded: TopUpLoaded) {
     expect(loaded.kind).toBe("topUp");
+    expect(loaded.topUpKind).toBe("price_change");
     expect(loaded.topUpStale).toBe(true);
     expect(loaded.clientSecret).toBeUndefined();
     expect(loaded.publishableKey).toBeUndefined();
@@ -1300,6 +1303,33 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
     expect(cancelled.outcome).toBe("canceled");
 
     expectNotPayable(await loadTopUpPage(job.id, topUp.id));
+  });
+
+  it("Variation 补付 PI 已 canceled：同样标 topUpStale，topUpKind 为 variation（#2280）", async () => {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_2125";
+    const seeded = await seedPendingVariationTopUp();
+    const intent = workerRouteState.gateway!.paymentIntents.find(
+      (item) => item.id === seeded.topUp.paymentIntentId,
+    );
+    expect(intent).toBeDefined();
+    const cancelled = await workerRouteState.gateway!.cancelPaymentIntent(
+      seeded.topUp.paymentIntentId!,
+    );
+    expect(cancelled.outcome).toBe("canceled");
+
+    const loaded = await loadTopUpPage(seeded.job.id, seeded.topUp.id);
+
+    expect(loaded.kind).toBe("topUp");
+    expect(loaded.topUpStale).toBe(true);
+    expect(loaded.clientSecret).toBeUndefined();
+    expect(loaded.publishableKey).toBeUndefined();
+    expect(loaded.returnUrl).toBeUndefined();
+    // 提示文案按这个 kind 区分（Variation 不再说重新加价），这里锁 loader
+    // 确实带出了 variation。
+    expect(loaded.topUpKind).toBe("variation");
+    expect(loaded.topUpAmountCents).toBe(seeded.topUp.amount);
+    expect(loaded.topUpFeeCents).toBe(seeded.topUp.fee);
   });
 
   it.each([

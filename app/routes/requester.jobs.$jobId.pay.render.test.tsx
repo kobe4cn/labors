@@ -12,6 +12,7 @@ import RequesterLayout from "./requester";
 import RequesterJobPayPage from "./requester.jobs.$jobId.pay";
 import type { Lang } from "../i18n";
 import { formatNzd } from "../i18n/money";
+import type { TopUp } from "../core/ports/job";
 
 // 与 requester.jobs.$jobId.pay.tsx loader 下发的结构一致：金额取付款记录
 // 的快照（$120 + $6.30）；付款要素齐（公钥 + client secret + returnUrl，
@@ -118,6 +119,7 @@ describe("/requester/jobs/:jobId/pay 渲染：测试支付提示（#1874）", ()
 const TOPUP_LOADER_DATA = {
   kind: "topUp" as const,
   lang: "en" as Lang,
+  topUpKind: "price_change" as TopUp["kind"],
   topUpAmountCents: 3_000,
   topUpFeeCents: 150,
   topUpStale: false,
@@ -237,6 +239,13 @@ const STALE_OVERRIDES = {
   returnUrl: undefined,
 };
 
+// #2280：Variation 的补付作废时提示改为「已失效，2 小时未付按拒绝处理」
+//（放弃补付救不回已批准的 Variation），不再提示重新加价。
+const VARIATION_STALE_OVERRIDES = {
+  ...STALE_OVERRIDES,
+  topUpKind: "variation" as TopUp["kind"],
+};
+
 function alerts(html: string): string[] {
   return html.match(/<div role="alert"[\s\S]*?<\/div><\/div>/g) ?? [];
 }
@@ -268,6 +277,40 @@ describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", ()
     expect(shown[0]).toContain("这笔补付已不能付款");
     expect(shown[0]).toContain("请放弃这笔补付后重新加价。");
     expect(html).not.toContain("立即支付");
+  });
+
+  it("英文（Variation）：提示说这笔补付已失效、2 小时未付按拒绝处理，不说重新加价", () => {
+    const html = renderTopUpPage("en", VARIATION_STALE_OVERRIDES);
+
+    const shown = alerts(html);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toContain("This top-up is no longer valid");
+    // renderToStaticMarkup 把文案里的 ' 转义成 &#x27;，比对前同样转义
+    //（写法同 operator.disputes 详情页渲染测试）。
+    expect(shown[0]).toContain(
+      "This top-up can no longer be paid. A Variation that isn't paid for within 2 hours is treated as rejected.".replace(
+        /'/g,
+        "&#x27;",
+      ),
+    );
+    // 锚：上面的提示存在且唯一。旧的「放弃后重新加价」提示不再出现。
+    expect(html).not.toContain(
+      "Cancel this top-up, then change the price again.",
+    );
+  });
+
+  it("中文（Variation）：提示是「这笔补付已失效」，说明 2 小时未付按拒绝处理", () => {
+    const html = renderTopUpPage("zh-CN", VARIATION_STALE_OVERRIDES);
+
+    const shown = alerts(html);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toContain("这笔补付已失效");
+    expect(shown[0]).toContain(
+      "这笔补付已无法付款。Variation 到 2 小时仍未付款的，会按拒绝处理。",
+    );
+    // 锚：上面的提示存在且唯一。旧的「放弃后重新加价」提示不再出现。
+    expect(html).not.toContain("请放弃这笔补付后重新加价。");
+    expect(html).not.toContain("这笔补付已不能付款");
   });
 
   it("可以付（topUpStale false）：不出现这条提示，付款按钮照常", () => {

@@ -2311,6 +2311,93 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #2179（票面 Browser check）：Organization 成员页。新建一个 Organization
+  //（requester-1 管理员）并加一个有显示名的 Member（…2179 整场唯一），再
+  // 注册一个还不是成员的 Requester（…12179）。requester-1 从「我的
+  // Organization」点该行「Members」进 /requester/organizations/<id>/members：
+  // 两行（管理员 + Member，显示名或「No name set」+ 完整手机号 + 角色）；
+  // 按手机号加那个 Requester → 「Member added」，多出一行 Member；再提交
+  // 同一号码 →「already a member」（409），行数不变；worker-1 的号码 →
+  // 统一错误提示，行数不变。最后普通 Member 访问页面与 .data 都是 403。
+  test("Organization 成员页：管理员从列表页进入看到成员，按手机号加 Member，重复与非 Requester 被拒，Member 403（#2179）", async ({
+    browser,
+  }) => {
+    await repo.createUser({
+      phone: "+64210002179",
+      role: "requester",
+      displayName: "E2E Org Member",
+    });
+    await repo.createUser({ phone: "+64210012179", role: "requester" });
+    const organization = await seedE2eOrganization("E2E Org Members Ltd");
+    const member = await repo.getUserByPhone("+64210002179");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member!.id,
+      role: "member",
+    });
+    const membersPath = `/requester/organizations/${organization.id}/members`;
+
+    const page = requesterPage!;
+    await page.goto("/requester/organizations");
+    const orgRow = page
+      .locator("[data-organization-row]")
+      .filter({ hasText: "E2E Org Members Ltd" });
+    await expect(orgRow).toHaveCount(1);
+    await orgRow.getByRole("link", { name: "Members" }).click();
+    await expect(page).toHaveURL(new RegExp(`${membersPath}$`));
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Organization members" }),
+    ).toBeVisible();
+
+    const rows = page.locator("tbody tr");
+    await expect(rows).toHaveCount(2);
+    const adminRow = rows.filter({ hasText: "+64210000001" });
+    await expect(adminRow.locator("[data-member-role]")).toHaveText("Admin");
+    const memberRow = rows.filter({ hasText: "+64210002179" });
+    await expect(memberRow).toContainText("E2E Org Member");
+    await expect(memberRow.locator("[data-member-role]")).toHaveText("Member");
+
+    const phone = page.getByLabel("Phone number");
+    const submit = page.getByRole("button", { name: "Add member" });
+    await phone.fill("021 001 2179");
+    await submit.click();
+    await expect(page.getByText("Member added", { exact: true })).toBeVisible();
+    await expect(rows).toHaveCount(3);
+    const addedRow = rows.filter({ hasText: "+64210012179" });
+    await expect(addedRow).toContainText("No name set");
+    await expect(addedRow.locator("[data-member-role]")).toHaveText("Member");
+
+    await phone.fill("021 001 2179");
+    await submit.click();
+    await expect(
+      page.getByText("This phone number is already a member", { exact: true }),
+    ).toBeVisible();
+    await expect(rows).toHaveCount(3);
+
+    await phone.fill(WORKER_PHONE);
+    await submit.click();
+    await expect(page.getByText(/^Couldn't add this member\./)).toBeVisible();
+    await expect(rows).toHaveCount(3);
+    expect(await repo.listOrganizationMembers(organization.id)).toHaveLength(3);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberPage = await context.newPage();
+    try {
+      await login(memberPage, "+64210002179", "/requester/organizations");
+      await expect(
+        memberPage
+          .locator("[data-organization-row]")
+          .filter({ hasText: "E2E Org Members Ltd" })
+          .getByRole("link", { name: "Members" }),
+      ).toHaveCount(0);
+      await expectPaymentMethodPageForbidden(memberPage, membersPath);
+    } finally {
+      await context.close();
+    }
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   // #1435（#1128 拆 4/4）：以 Organization 名义发布被拒（403 / 400 / 409）
@@ -15679,6 +15766,149 @@ test.describe.serial("主链路", () => {
       "Tama Wiremu",
     );
     await expect(main.getByText("Unknown user")).toHaveCount(0);
+  });
+
+  // #2270（#1623 拆 1/2，票面 Browser check 的沉淀）：DataTable 首列横滚
+  // 固定。390×844 下质保队列表格比容器宽，滚到最右后首列 Job 那一格仍贴
+  // 着容器左边缘、Status 与 Raised 列也在容器内；1280×800 下没有横向溢出，
+  // 首列数据格的背景与第二列透出的页面底色一致。另建一个 Worker 造一张
+  // refused 的 Claim（写法照上面 #1544 的用例，Claim id 换一个不撞），复用
+  // operatorPage（两档 Operator 都能看质保页），单跑时落在 /login 才补登
+  // 录；改了视口在 finally 里还原，不影响后面用例。
+  test("运营质保队列在 390 宽横滚到最右时首列 Job 仍固定在左边缘，1280 宽下不溢出且首列背景与页面一致（#2270）", async () => {
+    const worker = await repo.createUser({
+      phone: "+64210000985",
+      role: "worker",
+    });
+    const jobTitle = "E2E sticky first column job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ('e2e-wc-sticky-2270', $1, $2, 'requester-1', $3,
+          '{"text":"Door still sticks","lang":"en"}'::jsonb, 'refused', now())`,
+      [assignment.id, job.id, worker.id],
+    );
+
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto("/operator/warranty-claims");
+      if (new URL(page.url()).pathname === "/login") {
+        await login(page, "+64210000004", "/operator/warranty-claims");
+      }
+      await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+
+      const tableWrap = page.locator(
+        "div.overflow-auto.rounded-control.border.border-border",
+      );
+      await expect(tableWrap).toHaveCount(1);
+      const row = page.locator("table tbody tr").filter({ hasText: jobTitle });
+      await expect(row).toHaveCount(1);
+      const firstCell = row.locator("td").nth(0);
+      const headers = page.locator("table thead th");
+      await expect(headers).toHaveText([
+        "Job",
+        "Requester",
+        "Original Worker",
+        "Status",
+        "Raised",
+      ]);
+      // 390 下表格比容器宽（有横向溢出可滚）。
+      await expect
+        .poll(() => tableWrap.evaluate((el) => el.scrollWidth - el.clientWidth))
+        .toBeGreaterThan(0);
+
+      // 滚到最右：scrollLeft 到顶（scrollWidth − clientWidth）。
+      await tableWrap.evaluate((el) => {
+        el.scrollLeft = el.scrollWidth;
+      });
+      await expect
+        .poll(() =>
+          tableWrap.evaluate(
+            (el) => el.scrollWidth - el.clientWidth - el.scrollLeft,
+          ),
+        )
+        .toBeLessThanOrEqual(1);
+
+      // 首列表头和本行首格的左边缘仍贴着容器左内沿（±1px 亚像素舍入）；
+      // 容器左边缘处点到的仍是首列格子（后面的列从它下面滑过）。
+      const leftOf = (locator: Locator) =>
+        locator.evaluate((el) => el.getBoundingClientRect().left);
+      const wrapInnerLeft = await tableWrap.evaluate(
+        (el) => el.getBoundingClientRect().left + el.clientLeft,
+      );
+      await expect
+        .poll(() => leftOf(firstCell))
+        .toBeCloseTo(wrapInnerLeft, 0);
+      await expect
+        .poll(() => leftOf(headers.nth(0)))
+        .toBeCloseTo(wrapInnerLeft, 0);
+      await expect(firstCell).toBeVisible();
+      expect(
+        await firstCell.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const hit = document.elementFromPoint(box.left + 5, box.top + 5);
+          return hit !== null && el.contains(hit);
+        }),
+      ).toBe(true);
+      // Status、Raised 列在容器可视范围内。
+      const wrapRight = await tableWrap.evaluate(
+        (el) => el.getBoundingClientRect().left + el.clientLeft + el.clientWidth,
+      );
+      for (const index of [3, 4]) {
+        const box = await headers.nth(index).evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return { left: rect.left, right: rect.right };
+        });
+        expect(box.left).toBeGreaterThanOrEqual(wrapInnerLeft - 1);
+        expect(box.right).toBeLessThanOrEqual(wrapRight + 1);
+      }
+      // 首格背景不透明（不是 rgba(0, 0, 0, 0)），后面的列滑过时被盖住。
+      expect(
+        await firstCell.evaluate((el) => getComputedStyle(el).backgroundColor),
+      ).not.toBe("rgba(0, 0, 0, 0)");
+
+      // 1280×800：没有横向溢出；首列数据格背景与页面底色（第二列透明，
+      // 透出 body 的底色）一致，没有边框和阴影。
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect
+        .poll(() => tableWrap.evaluate((el) => el.scrollWidth - el.clientWidth))
+        .toBeLessThanOrEqual(0);
+      await page.mouse.move(0, 0);
+      const bodyBg = await page.evaluate(
+        () => getComputedStyle(document.body).backgroundColor,
+      );
+      const firstStyle = await firstCell.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return {
+          bg: style.backgroundColor,
+          borderLeft: style.borderLeftWidth,
+          borderRight: style.borderRightWidth,
+          shadow: style.boxShadow,
+        };
+      });
+      expect(firstStyle).toEqual({
+        bg: bodyBg,
+        borderLeft: "0px",
+        borderRight: "0px",
+        shadow: "none",
+      });
+      expect(
+        await row
+          .locator("td")
+          .nth(1)
+          .evaluate((el) => getComputedStyle(el).backgroundColor),
+      ).toBe("rgba(0, 0, 0, 0)");
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
   });
 
   // #1570（#1486 拆 3/3，照 #1486 的 Scenario 从列表走到接受，票面
