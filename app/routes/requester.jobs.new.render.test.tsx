@@ -9,7 +9,12 @@ import { describe, expect, it } from "vitest";
 import RequesterNewJobPage from "./requester.jobs.new";
 import type { Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
-import { alertTexts } from "../test/markup";
+import {
+  alertTexts,
+  descriptionByLabel,
+  formTags,
+  unescapeEntities,
+} from "../test/markup";
 
 // 与 requester.jobs.new.tsx loader 下发的结构一致（#305 起含 categories：
 // id / 界面语言名称 / Service Fee 费率；#395 起含 Price Guide——delivery
@@ -1867,5 +1872,114 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
 
     expect(alertTexts(html)).toEqual([]);
     expect(html).toContain('name="title"');
+  });
+});
+
+// 照片（#2301）：确认步骤的文件控件与 Q5 提示；照片错误 400 回主表单
+// 的回显。控件按属性断言（type / name / accept / multiple），提示文案
+// 按元素断言（label 的 aria-describedby、text-destructive 的 <p>）。
+describe("/requester/jobs/new 渲染：确认步骤照片与照片错误回显（#2301）", () => {
+  /** 全页 <p> 的文本列表：按元素断言文案，不做全页子串匹配（#1101）；
+   *  文本还原 HTML 转义（文案里可能带撇号等）。 */
+  function paragraphTexts(html: string): string[] {
+    return [
+      ...html.matchAll(/<p(?:\s[^>]*)?>([^<]*)<\/p>/g),
+    ].map((match) => unescapeEntities(match[1]!));
+  }
+
+  /** 错误文字（text-destructive 的 <p>）的文本列表。 */
+  function destructiveTexts(html: string): string[] {
+    return [
+      ...html.matchAll(
+        /<p class="[^"]*text-destructive[^"]*"(?:\s[^>]*)?>([^<]*)<\/p>/g,
+      ),
+    ].map((match) => unescapeEntities(match[1]!));
+  }
+
+  it("确认步骤：唯一的表单带 multipart/form-data，照片控件带 name / accept / multiple", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    // 确认视图替换主表单：只有确认步骤这一个表单。
+    const forms = formTags(html);
+    expect(forms).toHaveLength(1);
+    expect(forms[0]).toContain('method="post"');
+    expect(forms[0]).toContain('encType="multipart/form-data"');
+
+    // 恰好一个照片文件控件，accept 是精确的三个类型（不抄别处的 image/*）。
+    const fileInputs = html.match(/<input[^>]*type="file"[^>]*>/g) ?? [];
+    expect(fileInputs).toHaveLength(1);
+    expect(fileInputs[0]).toContain('name="photos"');
+    expect(fileInputs[0]).toContain('accept="image/jpeg,image/png,image/webp"');
+    expect(fileInputs[0]).toContain(' multiple=""');
+  });
+
+  it("确认步骤（en）：照片控件 label 与 Q5 提示按元素渲染", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    expect(
+      unescapeEntities(
+        descriptionByLabel(html, "Photos (optional, up to 5)") ?? "",
+      ),
+    ).toBe(
+      "Don't photograph house numbers or anything else that could identify the exact address.",
+    );
+  });
+
+  it("确认步骤（zh-CN）：照片控件 label 与 Q5 提示是中文", () => {
+    const html = renderNewJob(true, "zh-CN", { review });
+
+    expect(descriptionByLabel(html, "照片（选填，最多 5 张）")).toBe(
+      "不要拍门牌等能定位到精确地址的内容。",
+    );
+  });
+
+  it.each([
+    {
+      lang: "en" as Lang,
+      cases: [
+        { code: "photosInvalid", text: "This posting can't be submitted. Reload the page and try again." },
+        { code: "tooManyPhotos", text: "Attach up to 5 photos." },
+        { code: "photoTypeInvalid", text: "Photos must be JPEG, PNG or WebP." },
+        { code: "photoEmpty", text: "This photo is empty." },
+        { code: "photoTooLarge", text: "Each photo must be 10 MB or smaller." },
+      ],
+      retake: "Photos are attached at the review step — go to review and choose your photos again.",
+    },
+    {
+      lang: "zh-CN" as Lang,
+      cases: [
+        { code: "photosInvalid", text: "这张工单暂时无法提交，请刷新页面后重试。" },
+        { code: "tooManyPhotos", text: "最多附 5 张照片。" },
+        { code: "photoTypeInvalid", text: "照片只支持 JPEG、PNG 或 WebP 格式。" },
+        { code: "photoEmpty", text: "这张照片是空的。" },
+        { code: "photoTooLarge", text: "单张照片不能超过 10 MB。" },
+      ],
+      retake: "照片在确认步骤选择——请回到确认步骤重新选择照片。",
+    },
+  ])(
+    "主表单（$lang）：errors.photos 的五个码各自回显对应文案，且都带重选提示",
+    ({ lang, cases, retake }) => {
+      for (const { code, text } of cases) {
+        const html = renderNewJob(true, lang, {
+          errors: { photos: code },
+          values: { date: "2027-01-10", start: "09:00" },
+        });
+
+        expect(destructiveTexts(html)).toEqual([text]);
+        // 重选提示是普通帮助文字（muted-foreground），不在错误 <p> 里。
+        expect(paragraphTexts(html)).toContain(retake);
+        // 主表单在（不是确认视图）：还能继续走确认。
+        expect(html).toContain('name="title"');
+      }
+    },
+  );
+
+  it("主表单：没有照片错误时不渲染照片错误与重选提示", () => {
+    const html = renderNewJob(true, "en");
+
+    expect(destructiveTexts(html)).toEqual([]);
+    expect(paragraphTexts(html)).not.toContain(
+      "Photos are attached at the review step — go to review and choose your photos again.",
+    );
   });
 });

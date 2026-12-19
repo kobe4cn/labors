@@ -84,6 +84,7 @@ import {
   type PublishField,
   type PublishFormValues,
 } from "../requester/publish-form";
+import { collectJobPhotos } from "../requester/job-photos-form";
 import { rejectCrossSitePost } from "../http.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -343,6 +344,27 @@ export async function action({ request }: Route.ActionArgs) {
       { status: 200 },
     );
   }
+  // 照片（#2301）：发布请求才收照片，multipart 里的文件在这里读出字节，
+  // 类型校验与存储在 Core（#2300）。放在查 lang 与回查坐标之前——照片
+  // 被拒时不去查地址；形状 / 张数 / 大小在表单层已挡，Core 只会在魔数
+  // 上拒绝。4xx 形状与下面 Core 拒绝的一致（回主表单回显），主表单的
+  // 照片错误位置见组件里的 photos 错误块。
+  const collected = await collectJobPhotos(form);
+  if ("error" in collected) {
+    // errors 的类型与下面 Core 拒绝的一致（Partial），否则 actionData
+    // 联合里这一支的 errors 索引不出去（errorText 会报 any）。
+    const errors: Partial<Record<PublishErrorField, PublishJobRejectedCode>> =
+      { photos: collected.error };
+    return data(
+      {
+        errors,
+        values: readPublishFormValues(form),
+        requiredEquipment: readRequiredEquipment(form),
+        requiredCredentials: readRequiredCredentials(form),
+      },
+      { status: 400 },
+    );
+  }
   const lang = await getLang(request);
   try {
     // 坐标回查（#1833，ADR 0017）：只信服务端按候选 id 回查、与提交地址
@@ -399,6 +421,10 @@ export async function action({ request }: Route.ActionArgs) {
       // 送货字段（#598）：表单层已校验过（#597 与 Core 同一组常量，且更
       // 严），只有 delivery 类才有这个键，Core 扣款前再 normalize 一遍。
       delivery: parsed.input.delivery,
+      // 照片（#2301）：随发布那次请求提交的文件，表单层已过形状 / 张数 /
+      // 大小，类型由 Core 按字节魔数整批校验，被拒整单 400（不建 Job、
+      // 不 put、不建 PaymentIntent）。
+      photos: collected.photos,
       // 提交令牌（#1433）：表单层已按小写 UUID 校验；缺失时没有这个键，
       // 命令层与 Core 按「不去重」处理。
       ...(parsed.input.submissionToken === undefined
@@ -931,6 +957,20 @@ export default function RequesterNewJobPage() {
           value={pickupAddress.lookupId}
         />
         <div className="flex flex-col gap-6">
+          {/* 照片错误（#2301）：发布请求带的照片不合规时 400 回主表单。
+              照片控件在确认步骤、主表单没有照片控件，已选的照片也已丢失
+              ——错误文案下补一句回确认步骤重选的提示。写法照字段错误
+              （text-destructive），提示是普通帮助文字、不算错误。 */}
+          {errorText("photos") !== undefined && (
+            <div>
+              <p className="mt-1.5 text-[13px] text-destructive">
+                {errorText("photos")}
+              </p>
+              <p className="mt-1.5 text-[13px] text-muted-foreground">
+                {t(lang, "requester.postJob.error.photosRetake")}
+              </p>
+            </div>
+          )}
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.content")}</CardTitle>
             <div className="mt-4 flex flex-col gap-4">
@@ -1658,7 +1698,12 @@ function ReviewStep({
 
   return (
     // 与表单左栏同宽（640px）的单列：汇总卡 → 偏低警告 → 付款区 → 按钮。
-    <Form method="post" className="flex max-w-[40rem] flex-col gap-6">
+    // 照片（#2301）随这次发布请求一起提交，multipart 不先上传再带 ref。
+    <Form
+      method="post"
+      encType="multipart/form-data"
+      className="flex max-w-[40rem] flex-col gap-6"
+    >
       {/* 提交令牌为空（review 请求本来就没带，如部署前打开的旧页面）时
           不输出这个 hidden：带空串去 publish 会被当成非法令牌 400，而
           hidden 字段没有错误位、页面没有任何提示；不带则按「缺失 = 不
@@ -1817,6 +1862,24 @@ function ReviewStep({
           {t(lang, "requester.postJob.testPayment.body")}
         </Alert>
       )}
+      {/* 照片（#2301，#1492 评论 Q4/Q5）：0–5 张、JPEG / PNG / WebP、允许
+          相册，随发布那次请求一起提交（不先上传再带 ref）；Q5 只提示不
+          拍门牌等可定位内容，服务端不识别照片内容。类型不合法、超过 5
+          张等由 action 拒回主表单并回显（照片控件只在确认步骤）。 */}
+      <Field
+        label={t(lang, "requester.postJob.review.photos.label")}
+        help={t(lang, "requester.postJob.review.photos.help")}
+      >
+        {(control) => (
+          <Input
+            {...control}
+            type="file"
+            name="photos"
+            accept="image/jpeg,image/png,image/webp"
+            multiple
+          />
+        )}
+      </Field>
       {paymentsAvailable ? (
         <>
           <div className="flex flex-col gap-3 sm:flex-row">

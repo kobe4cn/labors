@@ -70,16 +70,21 @@ export function formTags(html: string): string[] {
   return html.match(/<form\b[^>]*>/g) ?? [];
 }
 
-/** 提示文字去标记并还原 HTML 转义（Alert 的 title / body 都走这里）。
- *  转义集合同本文件其他 helper 的可访问名限制：还原顺序 amp 最后。 */
-function alertTextOf(html: string): string {
+/** 还原 React 渲染的 HTML 转义（#2301 起从 alertTextOf 拆出导出）：
+ *  元素文本断言前先用它还原，转义集合同本文件其他 helper 的可访问名
+ *  限制，还原顺序 amp 最后。 */
+export function unescapeEntities(html: string): string {
   return html
-    .replace(/<[^>]+>/g, "")
     .replaceAll("&#x27;", "'")
     .replaceAll("&quot;", '"')
     .replaceAll("&lt;", "<")
     .replaceAll("&gt;", ">")
     .replaceAll("&amp;", "&");
+}
+
+/** 提示文字去标记并还原 HTML 转义（Alert 的 title / body 都走这里）。 */
+function alertTextOf(html: string): string {
+  return unescapeEntities(html.replace(/<[^>]+>/g, ""));
 }
 
 /** 页面上打断性提示（role="alert"，Alert 组件 warning / destructive 色调）
