@@ -527,8 +527,28 @@ test("行按钮只随登记表单的提交状态禁用，换选后新表单不�
   await reasonInput.fill(reason);
   await formSubmit.click();
   await expect(dialogConfirm).toBeVisible();
+  // 扣住这次登记请求，锁住「提交进行中行按钮禁用」的接线（#2332 代理
+  // 验收补充）：表单上报 submitting 后两行行按钮都禁用，放行后再恢复。
+  let releaseSubmission!: () => void;
+  const submissionHeld = new Promise<void>((resolve) => {
+    releaseSubmission = resolve;
+  });
+  const refundsRoute = `**/operator/jobs/${job.id}/refunds*`;
+  await page.route(refundsRoute, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await submissionHeld;
+    await route.fallback();
+  });
   await dialogConfirm.click();
+  await expect(
+    priceRow.getByRole("button", { name: "Register refund" }),
+  ).toBeDisabled();
+  await expect(
+    feeRow.getByRole("button", { name: "Register refund" }),
+  ).toBeDisabled();
+  releaseSubmission();
   await expect(mismatch).toHaveCount(1);
+  await page.unroute(refundsRoute);
   await expect(mismatch).toBeVisible();
   await fullPageScreenshot(
     page,
