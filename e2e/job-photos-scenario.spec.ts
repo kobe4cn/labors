@@ -40,6 +40,7 @@ import {
   publishE2eJob,
   PLACEHOLDER_JPEG_PHOTO,
 } from "./support/flow";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 
@@ -252,6 +253,14 @@ test("Worker：种子 worker-1 从抢单列表点进详情页看到同一张已�
     await workerPage.waitForTimeout(waitMs);
   }
   await login(workerPage, "+64210000002", "/");
+  // error-pages.spec.ts 按字母序紧挨在前面跑，用 switchLang 把 worker-1 的
+  // users.lang 设成了 zh-CN 且不切回；本用例断言的是英文文案（「Jobs」
+  // 「Photos」「Job photo 1」），先走真实的 /lang action 切回英文（写法同
+  // main-flow）。switchLang 跳回 /，再落到角色首页（抢单列表）。
+  await switchLang(workerPage, "en");
+  await expect(
+    workerPage.getByText("Language", { exact: true }),
+  ).toBeVisible();
   await expect(workerPage).toHaveURL(/\/worker\/jobs$/);
   forbidDirectNavigation(workerPage);
   await clickNav(workerPage, /Worker main navigation/, /^Jobs$/);
