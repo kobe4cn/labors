@@ -395,7 +395,9 @@ export async function notifyVariationApproved(
     });
   } catch (error) {
     const errorName = error instanceof Error ? error.name : typeof error;
-    console.error(`notification variationResponded ${approved.id}: ${errorName}`);
+    console.error(
+      `notification variationResponded ${approved.id}: ${errorName}`,
+    );
   }
 }
 

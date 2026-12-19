@@ -6023,7 +6023,12 @@ describePg("applyVariationTopUp 事务回滚（#1989）", () => {
         topUp.id,
         respondToLatestVariation(pending, "approved", VARIATION_APPLIED_AT),
         preconditionOf("grabbed", pending),
-        [{ ...variationEntries(job.id)[0], amount: 10_000_000_000_000_000_000 }],
+        [
+          {
+            ...variationEntries(job.id)[0],
+            amount: 10_000_000_000_000_000_000,
+          },
+        ],
         VARIATION_APPLIED_AT,
       ),
     ).rejects.toThrow(/ledger_entries/);

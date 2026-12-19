@@ -15746,6 +15746,25 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
     }));
   }
 
+  it("到账记账按 Top-up 记录上的 amount / fee，不按费率重算（记录上的 fee 与当前费率结果不同）（#2223 代理验收补充）", async () => {
+    // 记待补付那一刻定下的 fee（120）与按 plumbing 费率重算的 75 不同：
+    // 分录必须取记录上的 120，改成按费率重算会写成 75
+    const { marketplace, job, topUpId, paymentIntentId } =
+      await seedPendingVariationOn({ fee: 120 });
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    const added = (await marketplace.getLedger()).filter(
+      (e) =>
+        e.jobId === job.id &&
+        (e.memo === "Variation" || e.memo === "Variation Service Fee"),
+    );
+    expect(added.map((e) => [e.memo, e.amount])).toEqual([
+      ["Variation", VARIATION_AMOUNT],
+      ["Variation Service Fee", 120],
+    ]);
+  });
+
   it("到账：批准最新一条 Variation（respondedAt 用到账时刻）、写两笔分录、Top-up 转 applied、发一次批准通知；Assignment 仍 checkedIn、Job 价格不变、不再扣款", async () => {
     const {
       marketplace,
@@ -15824,8 +15843,15 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
   });
 
   it("同一事件重投：Top-up 已 applied 直接返回，不重复记账、不重复通知，绝不调退款", async () => {
-    const { marketplace, repo, clock, payments, notifier, topUpId, paymentIntentId } =
-      await seedPendingVariationOn();
+    const {
+      marketplace,
+      repo,
+      clock,
+      payments,
+      notifier,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn();
     clock.advance(90 * 1000);
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
     expect(payments.refunds).toHaveLength(0);
@@ -15889,8 +15915,15 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
   });
 
   it("事件 PI 与记录不同：打同一个告警返回，不退款、什么都不写（#2068 口径同 Price Change）", async () => {
-    const { marketplace, repo, payments, notifier, assignment, topUpId, paymentIntentId } =
-      await seedPendingVariationOn();
+    const {
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn();
     const ledgerBefore = await marketplace.getLedger();
     const notificationsBefore = notifier.items.length;
     const refundSpy = vi.spyOn(payments, "refund");
@@ -15908,9 +15941,9 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
     expect(notifier.items).toHaveLength(notificationsBefore);
     expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
     // Variation 状态不变
-    expect((await marketplace.getAssignment(assignment.id))?.variations).toEqual(
-      assignment.variations,
-    );
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toEqual(assignment.variations);
   });
 
   it("Variation 已被拒：全额退回，Top-up 转 refunded，Variation 状态不变、账本不变、不发批准通知", async () => {
@@ -16144,9 +16177,9 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
     // 回滚把原状态让了出来：重做一次成功
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
     expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
-    expect((await marketplace.getAssignment(assignment.id))?.variations[0]?.status).toBe(
-      "approved",
-    );
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations[0]?.status,
+    ).toBe("approved");
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore.length + 2);
     expect(notifier.items).toHaveLength(notificationsBefore + 1);
     expect(
@@ -16217,9 +16250,9 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
 
     apply.mockRestore();
     expect(payments.refunds).toHaveLength(0);
-    expect((await marketplace.getAssignment(assignment.id))?.variations[0]?.status).toBe(
-      "approved",
-    );
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations[0]?.status,
+    ).toBe("approved");
     expect(await marketplace.getLedger()).toHaveLength(4);
     expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
     // 生效的只有别的那次投递；本次读到 applied 后幂等返回，不再补发通知
@@ -16258,9 +16291,9 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
     getAssignment.mockRestore();
     expect(raced).toBe(true);
     expect(payments.refunds).toHaveLength(0);
-    expect((await marketplace.getAssignment(assignment.id))?.variations[0]?.status).toBe(
-      "approved",
-    );
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations[0]?.status,
+    ).toBe("approved");
     expect(await marketplace.getLedger()).toHaveLength(4);
     expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
     // 只发一次批准通知（赢下竞争的那次投递发的）
