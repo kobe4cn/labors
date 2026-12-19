@@ -3671,6 +3671,96 @@ test.describe.serial("主链路", () => {
     await expect(card.getByRole("button")).toHaveCount(0);
   });
 
+  // 抢单列表实时更新（#2194，#1108 拆 4/5，票面 Browser check）：列表页连
+  // /worker/job-list-events（200、text/event-stream），首次 open 不重新加载；
+  // 1 秒内三次 pg_notify('job_opened') 只多一条 /worker/jobs.data；
+  // visibilityState 变 hidden 不加载、变回 visible 再多一条。另开一个同
+  // context 的标签页（共用 worker-1 的会话），用 init script 包一层
+  // EventSource 记录 open 次数——只有连上之后发的通知才会推到这条连接。
+  // 无头浏览器切标签不改 visibilityState，所以直接改属性并派发事件。
+  test("worker-1 可抢列表：收到变化信号防抖后重新加载一次，切回前台再加载一次（#2194）", async () => {
+    const page = await workerPage!.context().newPage();
+    try {
+      await page.addInitScript(() => {
+        const w = window as unknown as {
+          __jobListOpens: number;
+          EventSource: typeof EventSource;
+        };
+        w.__jobListOpens = 0;
+        const Native = w.EventSource;
+        w.EventSource = class extends Native {
+          constructor(url: string | URL, init?: EventSourceInit) {
+            super(url, init);
+            this.addEventListener("open", () => {
+              w.__jobListOpens += 1;
+            });
+          }
+        };
+      });
+      const dataRequests: string[] = [];
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/worker/jobs.data") {
+          dataRequests.push(request.url());
+        }
+      });
+      const isJobsData = (response: { url(): string }) =>
+        new URL(response.url()).pathname === "/worker/jobs.data";
+
+      const [events] = await Promise.all([
+        page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === "/worker/job-list-events",
+        ),
+        page.goto("/worker/jobs"),
+      ]);
+      expect(events.status()).toBe(200);
+      expect(events.headers()["content-type"]).toContain("text/event-stream");
+      await expect(
+        page.locator(`a[href="/worker/jobs/${jobId}"]`),
+      ).toBeVisible();
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __jobListOpens: number }).__jobListOpens,
+          ),
+        )
+        .toBe(1);
+      // 首次 open 不触发重新加载。
+      expect(dataRequests).toHaveLength(0);
+
+      // 1 秒内三次变化信号 → 防抖后恰好一条 .data。
+      const debounced = page.waitForResponse(isJobsData);
+      for (let i = 0; i < 3; i += 1) {
+        await pool.query("select pg_notify('job_opened', 'e2e')");
+      }
+      await debounced;
+      expect(dataRequests).toHaveLength(1);
+
+      const setVisibility = (state: "hidden" | "visible") =>
+        page.evaluate((value) => {
+          Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            get: () => value,
+          });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, state);
+
+      // 变 hidden 不触发；变回 visible 触发一条。
+      await setVisibility("hidden");
+      expect(dataRequests).toHaveLength(1);
+      const onVisible = page.waitForResponse(isJobsData);
+      await setVisibility("visible");
+      await onVisible;
+      expect(dataRequests).toHaveLength(2);
+      await expect(
+        page.locator(`a[href="/worker/jobs/${jobId}"]`),
+      ).toBeVisible();
+    } finally {
+      await page.close();
+    }
+  });
+
   // 大约距离（#1828，票面 Browser check）：worker-1 常驻 Ōtāhuhu，夹具单在
   // Mount Wellington——suburb 中心点估算约 3.48 km，卡片「~3 km」；送货单
   // 取货 Mount Wellington、送达 Ponsonby（约 11.31 km），卡片写明「to
