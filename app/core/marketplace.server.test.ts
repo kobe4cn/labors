@@ -1692,6 +1692,7 @@ describe("退款派发规则的服务端组装（#863）", () => {
         paymentIntentId: intentId,
         amount: 15_000,
         reference: gateway.refunds[0]?.reference,
+        createdAt: new Date("2026-12-10T09:00:00.000Z"),
       },
       {
         ledgerEntryId: feeEntry.id,
@@ -1699,6 +1700,7 @@ describe("退款派发规则的服务端组装（#863）", () => {
         paymentIntentId: intentId,
         amount: 780,
         reference: gateway.refunds[1]?.reference,
+        createdAt: new Date("2026-12-10T09:00:00.000Z"),
       },
     ]);
 

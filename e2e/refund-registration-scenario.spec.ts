@@ -219,6 +219,8 @@ test("退款登记入口场景：财务 Operator 从详情页入口登记站外�
       paymentIntentId: paymentIntent,
       amount: priceEntry.amount,
       reference: refundId,
+      // 落库时间（#2342 起读路径带出，作废的 24 小时从这里起算）
+      createdAt: expect.any(Date),
     },
   ]);
   const registrationsAfter = await refundRegistrationsFor(job.id);

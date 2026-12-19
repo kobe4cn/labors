@@ -18,8 +18,10 @@ import type {
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
+  GatewayRefundVoidInput,
   LedgerRepository,
 } from "../../ports";
+import type { Cents } from "../../money";
 import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
 
 /**
@@ -178,6 +180,22 @@ export class InMemoryLedgerStore
   /** 已发出的网关退款（gateway_refunds 的内存版），key 是分录 id。 */
   protected readonly gatewayRefunds = new Map<string, GatewayRefundRecord>();
 
+  /**
+   * 已作废的网关退款（gateway_refunds 里 voided_at 非空的行，#2342）。
+   * 行不删（#2096 Q3=C）：PG 里留在表上、读路径按 voided_at 跳过，内存
+   * 版对应地从 Map 移到这里，读 gatewayRefunds 的地方就自动跳过作废行
+   * （包括继承链上层的 listPendingRefundEntries / listRegistrableRefund
+   * Entries / getJobFundingSources，不用各改一遍）。
+   */
+  protected readonly voidedGatewayRefunds: GatewayRefundRecord[] = [];
+
+  /** 作废记录（gateway_refund_voids 的内存版，#2342），只追加。 */
+  protected readonly gatewayRefundVoids: (GatewayRefundVoidInput & {
+    id: string;
+    amount: Cents;
+    refundedAt: Date;
+  })[] = [];
+
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
     const ids = new Set([
       ...this.gatewayRefunds.keys(),
@@ -213,10 +231,33 @@ export class InMemoryLedgerStore
 
   async recordGatewayRefund(record: GatewayRefundRecord): Promise<void> {
     // 同一分录重复落记录幂等：保留第一次的记录，与 PG 的
-    // ON CONFLICT DO NOTHING 一致
+    // ON CONFLICT DO NOTHING 一致。created_at：不传时取写入当时，
+    // 作废记录的 refunded_at 要从读出来的记录拿到它（#2342）
     if (!this.gatewayRefunds.has(record.ledgerEntryId)) {
-      this.gatewayRefunds.set(record.ledgerEntryId, record);
+      this.gatewayRefunds.set(record.ledgerEntryId, {
+        ...record,
+        createdAt: record.createdAt ?? new Date(),
+      });
     }
+  }
+
+  async voidGatewayRefund(input: GatewayRefundVoidInput): Promise<boolean> {
+    // 口径与 PG 一致：只作废该分录的未作废行，且 reference 必须是传入
+    // 的退款号；作废行已移出 Map（等于 voided_at 非空），查无即已作废
+    // 或本来就没发过。两处一起写（方法体同步，对齐 PG 的同一个事务）
+    const record = this.gatewayRefunds.get(input.ledgerEntryId);
+    if (record === undefined || record.reference !== input.refundId) {
+      return false;
+    }
+    this.gatewayRefunds.delete(input.ledgerEntryId);
+    this.voidedGatewayRefunds.push(record);
+    this.gatewayRefundVoids.push({
+      ...input,
+      id: crypto.randomUUID(),
+      amount: record.amount,
+      refundedAt: record.createdAt ?? new Date(),
+    });
+    return true;
   }
 
   /** 退款差额记录（gateway_refund_shortfalls 的内存版），key 是分录 id。 */
@@ -364,12 +405,18 @@ export class InMemoryLedgerStore
     input: ExternalRefundRegistration,
   ): Promise<ExternalRefundRegistrationResult> {
     // 判断顺序与 PG 一致：先退款号、再分录；全部判断完才写，几处一起写
-    // （方法体同步，对齐 PG 的同一个事务）
+    // （方法体同步，对齐 PG 的同一个事务）。退款号的「已用过」按全表
+    // 判断，含已作废的退款（#2342）：发到过网关的退款号不能当作新的
+    // 手工退款再登记一遍。分录的「已有记录」只看未作废的行——作废后
+    // 同一分录能登记。
     const refundIdTaken =
       this.externalRefundRegistrations.some(
         (registration) => registration.refundId === input.refundId,
       ) ||
       [...this.gatewayRefunds.values()].some(
+        (record) => record.reference === input.refundId,
+      ) ||
+      this.voidedGatewayRefunds.some(
         (record) => record.reference === input.refundId,
       ) ||
       // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts
@@ -389,6 +436,8 @@ export class InMemoryLedgerStore
       paymentIntentId: input.paymentIntentId,
       amount: input.amount,
       reference: input.refundId,
+      // created_at = 登记时刻（与 PG 一致，端口注释写明）
+      createdAt: input.at,
     });
     if (input.shortfall !== undefined) {
       this.gatewayRefundShortfalls.set(input.ledgerEntryId, {
@@ -408,11 +457,15 @@ export class InMemoryLedgerStore
     // (分录, PI) 的 part，最后 parts 合计不超分录金额；全部判断完才写，
     // 两处一起写（方法体同步，对齐 PG 的同一个事务）。同一分录、不同
     // PaymentIntent 的已有 part 不算冲突（拆分路径逐笔来源登记）。
+    // 退款号的「已用过」含已作废的退款（#2342，同 registerExternalRefund）
     const refundIdTaken =
       this.externalRefundRegistrations.some(
         (registration) => registration.refundId === input.refundId,
       ) ||
       [...this.gatewayRefunds.values()].some(
+        (record) => record.reference === input.refundId,
+      ) ||
+      this.voidedGatewayRefunds.some(
         (record) => record.reference === input.refundId,
       ) ||
       [...this.gatewayRefundParts.values()].some(
