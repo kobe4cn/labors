@@ -3253,6 +3253,105 @@ test.describe.serial("主链路", () => {
     await expect(listRow.getByRole("cell").nth(4)).toContainText("NZ$5.80");
   });
 
+  // 退款差额按终态显示（#2335 Browser check）：差额记录是终止状态，不会
+  // 自动补退，Requester 详情页单独成「Refund shortfall」卡，写已退与差额
+  // 两个金额，不再算进「Refund processing」。夹具发一张单、Grab 前取消
+  //（账本两条退款分录），直写网关结果：平台服务费全额退出（gateway_refunds），
+  // 工单价格只退 NZ$80.00、差额 NZ$40.00（gateway_refunds +
+  // gateway_refund_shortfalls，同派发封顶的写法）。先 zh-CN 再 English，
+  // 结束时切回 English 不影响后面的用例。
+  test("详情页：退款差额按终态显示「已退 X，差额 Y 不会自动退回」，不算处理中（#2335）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E refund shortfall job");
+    await cancelE2eJob("requester-1", job.id);
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    const priceEntry = entries.find(
+      (entry) => entry.memo === "Refund Secured Amount",
+    );
+    const feeEntry = entries.find((entry) => entry.memo === "Refund Service Fee");
+    if (priceEntry === undefined || feeEntry === undefined) {
+      throw new Error("取消后账本里缺工单价格 / 平台服务费的退款分录");
+    }
+    const paymentIntentId =
+      (await repo.getJobPayment(job.id))?.paymentIntentId ?? "pi_e2e_2335";
+    await repo.recordGatewayRefund({
+      ledgerEntryId: feeEntry.id,
+      jobId: job.id,
+      paymentIntentId,
+      amount: assertCents(feeEntry.amount),
+      reference: "re_e2e_2335_fee",
+    });
+    await repo.recordGatewayRefund({
+      ledgerEntryId: priceEntry.id,
+      jobId: job.id,
+      paymentIntentId,
+      amount: assertCents(8000),
+      reference: "re_e2e_2335_price",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: priceEntry.id,
+      jobId: job.id,
+      paymentIntentId,
+      entryAmount: assertCents(priceEntry.amount),
+      refundedAmount: assertCents(8000),
+      shortfall: assertCents(priceEntry.amount - 8000),
+    });
+
+    const detailPath = `/requester/jobs/${job.id}`;
+    await page.goto(detailPath);
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, detailPath);
+    }
+    try {
+      await switchLang(page, "zh-CN", detailPath);
+      const zhHeading = page.getByRole("heading", {
+        name: "退款差额",
+        exact: true,
+      });
+      await expect(zhHeading).toHaveCount(1);
+      const zhCard = zhHeading.locator("..");
+      await expect(zhCard).toContainText("工单价格");
+      await expect(zhCard).toContainText(
+        "已退 NZ$80.00，差额 NZ$40.00 不会自动退回。",
+      );
+      await expect(page.getByText("退款处理中", { exact: true })).toHaveCount(0);
+      // 平台服务费全额退出，进「已退款」卡。
+      const zhRefunded = page.getByRole("heading", {
+        name: "已退款",
+        exact: true,
+      });
+      await expect(zhRefunded).toHaveCount(1);
+      await expect(zhRefunded.locator("..")).toContainText("NZ$6.30");
+      await expect(zhRefunded.locator("..")).not.toContainText("工单价格");
+
+      await switchLang(page, "en", detailPath);
+      const enHeading = page.getByRole("heading", {
+        name: "Refund shortfall",
+        exact: true,
+      });
+      await expect(enHeading).toHaveCount(1);
+      const enCard = enHeading.locator("..");
+      await expect(enCard).toContainText("Job price");
+      await expect(enCard).toContainText(
+        "Refunded NZ$80.00; NZ$40.00 will not be refunded automatically.",
+      );
+      await expect(
+        page.getByText("Refund processing", { exact: true }),
+      ).toHaveCount(0);
+      const enRefunded = page.getByRole("heading", {
+        name: "Refunded",
+        exact: true,
+      });
+      await expect(enRefunded).toHaveCount(1);
+      await expect(enRefunded.locator("..")).toContainText("Service Fee");
+      await expect(enRefunded.locator("..")).not.toContainText("Job price");
+    } finally {
+      await switchLang(page, "en", detailPath);
+    }
+  });
+
   // Price Change 的 Top-up 到账（#2039，#1987 拆 3/5，ADR 0018）：e2e 跑
   // 生产构建、不连 Stripe，从 UI 走不到补付；夹具直写库造 pending 的
   // Top-up 并补写 intent（同 marketplace.test.ts 的造法，不经
