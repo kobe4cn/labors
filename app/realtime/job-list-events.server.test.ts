@@ -32,8 +32,7 @@ type PgListenerOpts = Parameters<typeof CreatePgListenerFn>[0];
 // pgOverride.current，不设时调用就是测试写错了（会去连 example.invalid）。
 const pgOverride = vi.hoisted(() => ({
   current: undefined as
-    | { createClient: () => unknown; timers: unknown }
-    | undefined,
+    { createClient: () => unknown; timers: unknown } | undefined,
 }));
 vi.mock("../db/pg-listener", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../db/pg-listener")>();
@@ -152,10 +151,7 @@ async function nextFrame(
 }
 
 /** 开一条连接并读掉开头那帧 CONNECTED_FRAME（断言它就是第一帧）。 */
-async function open(
-  hub: ReturnType<typeof createJobListHub>,
-  userId: string,
-) {
+async function open(hub: ReturnType<typeof createJobListHub>, userId: string) {
   const controller = new AbortController();
   const reader = hub.connect(userId, controller.signal).getReader();
   expect(await nextFrame(reader)).toBe(CONNECTED_FRAME);
@@ -505,12 +501,13 @@ describe("实例退出（#2193）", () => {
     vi.stubEnv("PROD", false);
     vi.stubEnv("NODE_ENV", "production");
     const registered: Array<[string, () => void]> = [];
-    const once = vi
-      .spyOn(process, "once")
-      .mockImplementation(((event: string, handler: () => void) => {
-        registered.push([event, handler]);
-        return process;
-      }) as typeof process.once);
+    const once = vi.spyOn(process, "once").mockImplementation(((
+      event: string,
+      handler: () => void,
+    ) => {
+      registered.push([event, handler]);
+      return process;
+    }) as typeof process.once);
     try {
       const listener = fakeListenerFactory();
       const t = manualTimers();
@@ -522,10 +519,7 @@ describe("实例退出（#2193）", () => {
       const a = await open(hub, "worker-1");
       await open(hub, "worker-2");
 
-      expect(registered.map(([event]) => event)).toEqual([
-        "SIGTERM",
-        "SIGINT",
-      ]);
+      expect(registered.map(([event]) => event)).toEqual(["SIGTERM", "SIGINT"]);
       expect(registered[0]![1]).toBe(registered[1]![1]);
 
       registered[0]![1]();
@@ -541,12 +535,12 @@ describe("实例退出（#2193）", () => {
     vi.stubEnv("PROD", false);
     vi.stubEnv("NODE_ENV", "development");
     const registered: string[] = [];
-    const once = vi
-      .spyOn(process, "once")
-      .mockImplementation(((event: string) => {
-        registered.push(event);
-        return process;
-      }) as typeof process.once);
+    const once = vi.spyOn(process, "once").mockImplementation(((
+      event: string,
+    ) => {
+      registered.push(event);
+      return process;
+    }) as typeof process.once);
     try {
       const listener = fakeListenerFactory();
       const t = manualTimers();
@@ -590,7 +584,9 @@ class FakeClient extends EventEmitter implements ListenerClient {
 }
 
 /** 默认 listener 工厂 + 真 createPgListener，pg Client 与退避定时器换假的。 */
-function setupRealListener(failListen: (index: number) => boolean = () => false) {
+function setupRealListener(
+  failListen: (index: number) => boolean = () => false,
+) {
   const clients: FakeClient[] = [];
   const retry = new Map<number, () => void>();
   let nextId = 0;

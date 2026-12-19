@@ -1438,8 +1438,12 @@ async function checkJobListEventsDelivery(port: number): Promise<void> {
   try {
     await runMigrations(pool);
     const repo = new PostgresRepository(pool);
-    const randomPhone = () => `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
-    const worker = await repo.createUser({ phone: randomPhone(), role: "worker" });
+    const randomPhone = () =>
+      `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
+    const worker = await repo.createUser({
+      phone: randomPhone(),
+      role: "worker",
+    });
     const session = await loginAs(port, repo, worker);
     if (session === undefined) {
       return;
@@ -1571,7 +1575,9 @@ async function main(): Promise<void> {
   // 执行：这里同时验「产物不依赖 devDependencies」和「入口能跑、缺参时
   // 干净地报用法」。不带参数在碰仓库之前就被用法校验拦下，占位连接串
   // 不会被真的连上；stdout 为空，output 就是 stderr。
-  console.log("[3/12] 调度产物直跑检查（#1710：operator:create 不依赖 devDependencies）");
+  console.log(
+    "[3/12] 调度产物直跑检查（#1710：operator:create 不依赖 devDependencies）",
+  );
   await checkSchedulerBuildImports();
   const operatorCreateNoArgs = await run(
     "node",
@@ -1586,7 +1592,9 @@ async function main(): Promise<void> {
       + `${operatorCreateNoArgs.exitCode}，输出 ${JSON.stringify(operatorCreateNoArgs.output.slice(0, 300))}`,
   );
 
-  console.log(`[4/12] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
+  console.log(
+    `[4/12] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`,
+  );
   const port = await freePort();
   const normal = await ProdServer.start("server(APP_ORIGIN=https://app.example)", port, APP_ORIGIN);
 
@@ -1838,7 +1846,7 @@ async function main(): Promise<void> {
     emptySecret.log(),
   );
 
-  console.log('[6/12] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
+  console.log("[6/12] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）");
   const missingSmsPort = await freePort();
   const missingSms = await ProdServer.startExpectingExit(
     'server(AWS_SMS_SECRET_ACCESS_KEY="")',
@@ -1919,7 +1927,9 @@ async function main(): Promise<void> {
     missingAllS3.log(),
   );
 
-  console.log("[7/12] 生产设了支付替身开关的服务（#1352：设了 PAYMENT_GATEWAY 启动即退出）");
+  console.log(
+    "[7/12] 生产设了支付替身开关的服务（#1352：设了 PAYMENT_GATEWAY 启动即退出）",
+  );
   const fakeGatewayPort = await freePort();
   const fakeGateway = await ProdServer.startExpectingExit(
     `server(PAYMENT_GATEWAY="${SMOKE_FAKE_GATEWAY_MARKER}")`,
